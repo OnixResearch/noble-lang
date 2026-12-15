@@ -8,6 +8,7 @@
 pub mod bound;
 pub mod live_replay_so;
 pub mod multisym_so;
+pub mod native_refine_cli;
 pub mod npkg;
 pub mod option_b;
 pub mod package_so;
@@ -32,6 +33,12 @@ pub use bound::{derive_bound_theorem_digest, derive_certified_bound_blake3, Boun
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, STATEMENT_CHECKED_UNADMITTED_STATUS};
 pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_certified_bound, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};
+pub use native_refine_cli::{
+    certify_native_refine_from_inputs, run_certify_native_refine_cli, NativeRefineCertifyRequest,
+    VerifiedNativeRefineCliVerdict, DEFAULT_BOUND_MAX_S, DEFAULT_MAX_EXPORT_BYTES,
+    DEFAULT_MAX_STACK_BYTES, NATIVE_REFINE_CERTIFIED_STATUS, NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
+    NATIVE_REFINE_STATEMENT_ONLY_STATUS,
+};
 pub use noble_pcc::release::receipt::VerificationDepth as WitnessVerificationDepth;
 pub use npkg::{parse_lms_pubkey_json, run_verify_npkg_cli, verify_npkg_bytes, NpkgReplayPolicy, NpkgVerifyRequest, VerifiedNpkgSymbol, VerifiedNpkgWitness, FLAG_ELF_DYN, FLAG_ELF_EXEC, FLAG_HAS_APPROVAL, FLAG_HAS_EXEC_TEXT, FLAG_HAS_WITNESS, KNOWN_FLAGS_MASK, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_LIVE_REPLAYED_STATUS, NPKG_MAGIC, NPKG_PAGE_SIZE, NPKG_STATIC_UNREPLAYED_STATUS, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_WITNESS_SCHEMA};
 pub use option_b::{certify_option_b_export_witness, verify_option_b_export_standalone, verify_option_b_export_with_binding, LiveReplayConfig, OptionBStandaloneRequest, VerifiedOptionBExportWitness};
@@ -113,6 +120,7 @@ pub enum VerifiedWitnessCheck {
     PackageSo(VerifiedPackageSoWitness),
     Npkg(VerifiedNpkgWitness),
     OptionBExport(VerifiedOptionBExportWitness),
+    NativeRefine(VerifiedNativeRefineCliVerdict),
 }
 
 /// Sealed verdict minted SOLELY by [`verify_lms_manifest_json`] (`Serialize` ONLY, ZERO `Deserialize`).
@@ -460,7 +468,7 @@ pub struct SelfDisclosure {
     crate_version: &'static str,
     forbid_unsafe_code: bool,
     zero_compiler_deps: bool,
-    allowed_dependencies: [&'static str; 6],
+    allowed_dependencies: [&'static str; 7],
     forbidden_dependencies: [&'static str; 4],
     pinned_trust_model: &'static str,
     pinned_receipt_schema: &'static str,
@@ -493,7 +501,7 @@ pub fn self_disclosure() -> SelfDisclosure {
         crate_version: env!("CARGO_PKG_VERSION"),
         forbid_unsafe_code: true,
         zero_compiler_deps: true,
-        allowed_dependencies: ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "blake3", "serde", "serde_json"],
+        allowed_dependencies: ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "noble-verify-core", "blake3", "serde", "serde_json"],
         forbidden_dependencies: ["noble-lower", "noble-research", "noble-pcc-legacy", "noble-embed"],
         pinned_trust_model: RELEASE_TRUST_MODEL,
         pinned_receipt_schema: RELEASE_RECEIPT_SCHEMA,
@@ -533,7 +541,7 @@ mod tcb_boundary_tests {
         }
         let deps = manifest.split("[dependencies]").nth(1).expect("missing [dependencies]");
         let deps = deps.split('[').next().unwrap_or(deps);
-        let allowed = ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "blake3", "serde", "serde_json"];
+        let allowed = ["noble-pcc", "noble-pcc-elf-core", "noble-ssa-ast", "noble-verify-core", "blake3", "serde", "serde_json"];
         for line in deps.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {

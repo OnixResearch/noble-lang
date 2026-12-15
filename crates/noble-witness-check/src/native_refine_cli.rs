@@ -1,0 +1,541 @@
+#![forbid(unsafe_code)]
+//! One-command consumer CLI & library driver for the automated zero-hand-proof
+//! `@pre`/`@post`/`@inv` VC + `NobleNativeRefine` + `NobleRegionBridge` Option B
+//! certification pipeline (`noble-witness-check certify-native-refine`).
+//!
+//! Strictly delegates all cryptographic binding, `@pre`/`@post`/`@inv` parsing,
+//! fragment validation, `certified_bound_blake3` commitment, and `#![no_std]` CIC
+//! kernel proof verification (`NoStdLeanKernel`) to pure zero-POSIX
+//! `noble_verify_core::vcgen_refine_pipeline`, augmented with `noble_ssa_ast`
+//! alpha-normalized `ssa_blake3` parsing (ZERO compiler dependency).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+
+use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
+use noble_pcc::pqc_lms::{decode_hex, encode_hex};
+use noble_ssa_ast::parse_store_world_ssa;
+use noble_verify_core::lean_kernel_nostd::KernelCheckLimits;
+use noble_verify_core::option_b_dag::decode_hex32_strict;
+use noble_verify_core::vcgen_refine_pipeline::{
+    compiled_in_vcgen_pinned_base_decls, verify_native_refine_export_nostd, AnnotatedNssaSpec,
+    AnnotatedSpecConfig, ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
+    VcGenRefineError, CALLEE_SAVED_VALID_MASK, E_VCGEN_BOUND_MISMATCH, E_VCGEN_SPEC_MISMATCH,
+    E_VCGEN_TAMPERED_BYTES,
+};
+use serde::Serialize;
+
+use crate::{decode_strict_hex_32, parse_strict_json, werr, WitnessCheckError};
+
+/// Schema identifier for receipts emitted by `noble-witness-check certify-native-refine`.
+pub const NATIVE_REFINE_CLI_RECEIPT_SCHEMA: &str = "noble-native-refine-vcgen-receipt/v1";
+
+/// Status string when an Option B export passed both C1 AST/DAG audit and `#![no_std]` CIC kernel.
+pub const NATIVE_REFINE_CERTIFIED_STATUS: &str = "certified_nostd_option_b";
+
+/// Status string when only the consumer-owned statement was generated (no `--export-ndjson` supplied).
+pub const NATIVE_REFINE_STATEMENT_ONLY_STATUS: &str = "statement_generated_unverified";
+
+/// Default upper bound on source measure `S` when `--bound-max-s` is omitted.
+pub const DEFAULT_BOUND_MAX_S: u64 = 1_000_000;
+
+/// Default maximum stack bytes when `--max-stack-bytes` is omitted.
+pub const DEFAULT_MAX_STACK_BYTES: u64 = 4096;
+
+/// Default maximum Option B NDJSON export size (32 MiB).
+pub const DEFAULT_MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+
+/// Sealed CLI / library verdict minted ONLY by [`certify_native_refine_from_inputs`]
+/// (`Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedNativeRefineCliVerdict {
+    schema: &'static str,
+    status: &'static str,
+    admitted: bool,
+    nostd_kernel_verified: bool,
+    fn_name: String,
+    theorem_name: String,
+    spec_id: String,
+    contract_id: String,
+    abi_id: String,
+    claim_id: String,
+    artifact_blake3: String,
+    stmt_blake3: String,
+    certified_bound_blake3: String,
+    bound_a: u64,
+    bound_b: u64,
+    bound_max_s: u64,
+    bound_unit: &'static str,
+    bound_accounting_rule: &'static str,
+    bound_expr_json: String,
+    spill_frame_bytes: u64,
+    callee_saved_mask: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    export_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    kernel_id: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_decls: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_theorems: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checked_defs: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    axioms: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admission_capability_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receipt_blake3: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lean_statement_source: Option<String>,
+}
+
+impl VerifiedNativeRefineCliVerdict {
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+    pub const fn status(&self) -> &'static str {
+        self.status
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn nostd_kernel_verified(&self) -> bool {
+        self.nostd_kernel_verified
+    }
+    pub fn fn_name(&self) -> &str {
+        &self.fn_name
+    }
+    pub fn theorem_name(&self) -> &str {
+        &self.theorem_name
+    }
+    pub fn spec_id(&self) -> &str {
+        &self.spec_id
+    }
+    pub fn contract_id(&self) -> &str {
+        &self.contract_id
+    }
+    pub fn abi_id(&self) -> &str {
+        &self.abi_id
+    }
+    pub fn claim_id(&self) -> &str {
+        &self.claim_id
+    }
+    pub fn artifact_blake3(&self) -> &str {
+        &self.artifact_blake3
+    }
+    pub fn stmt_blake3(&self) -> &str {
+        &self.stmt_blake3
+    }
+    pub fn certified_bound_blake3(&self) -> &str {
+        &self.certified_bound_blake3
+    }
+    pub const fn bound_a(&self) -> u64 {
+        self.bound_a
+    }
+    pub const fn bound_b(&self) -> u64 {
+        self.bound_b
+    }
+    pub fn checked_decls(&self) -> Option<usize> {
+        self.checked_decls
+    }
+    pub fn admission_capability_blake3(&self) -> Option<&str> {
+        self.admission_capability_blake3.as_deref()
+    }
+    pub fn receipt_blake3(&self) -> Option<&str> {
+        self.receipt_blake3.as_deref()
+    }
+}
+
+/// Request parameters for [`certify_native_refine_from_inputs`].
+#[derive(Clone, Debug)]
+pub struct NativeRefineCertifyRequest<'a> {
+    pub nssa_source: &'a str,
+    pub bytes_hex: &'a str,
+    pub hints_json: &'a str,
+    pub export_ndjson: Option<&'a [u8]>,
+    pub bound_a: Option<u64>,
+    pub bound_b: Option<u64>,
+    pub bound_max_s: u64,
+    pub max_stack_bytes: u64,
+    pub expected_certified_bound_blake3_hex: Option<&'a str>,
+    pub pinned_base_decls: Option<BTreeMap<String, [u8; 32]>>,
+}
+
+fn map_vcgen_err(err: VcGenRefineError) -> WitnessCheckError {
+    WitnessCheckError::new(err.code, err.message)
+}
+
+fn extract_bound_directive_from_source(source: &str) -> Result<Option<(u64, u64)>, WitnessCheckError> {
+    for raw_line in source.lines() {
+        let no_comment = match raw_line.split_once("//") {
+            Some((before, _)) => before,
+            None => raw_line,
+        };
+        let line = no_comment.trim();
+        if let Some(rest) = line.strip_prefix("@bound ") {
+            let compact: String = rest.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+            let Some((lhs, rhs)) = compact.split_once("*S+") else {
+                return Err(werr(
+                    E_VCGEN_BOUND_MISMATCH,
+                    format!("malformed `@bound` directive `{rest}` (expected `<A> * S + <B>`)"),
+                ));
+            };
+            let a = lhs
+                .parse::<u64>()
+                .map_err(|_| werr(E_VCGEN_BOUND_MISMATCH, format!("invalid `@bound` slope `{lhs}`")))?;
+            let b = rhs
+                .parse::<u64>()
+                .map_err(|_| werr(E_VCGEN_BOUND_MISMATCH, format!("invalid `@bound` offset `{rhs}`")))?;
+            return Ok(Some((a, b)));
+        }
+    }
+    Ok(None)
+}
+
+fn derive_conservative_linear_bound(
+    hints: &UntrustedLocationHints,
+    max_s: u64,
+) -> Result<LinearInsnBound, WitnessCheckError> {
+    let num_frags = hints.fragment_offsets.len() as u64;
+    let max_frag_len = hints
+        .fragment_offsets
+        .iter()
+        .map(|f| f.len)
+        .max()
+        .unwrap_or(0);
+    let a = num_frags.checked_mul(max_frag_len).ok_or_else(|| {
+        werr(
+            E_VCGEN_BOUND_MISMATCH,
+            "conservative linear bound slope overflowed u64",
+        )
+    })?;
+    LinearInsnBound::new(a, max_frag_len, max_s).map_err(map_vcgen_err)
+}
+
+/// Core consumer pipeline entry point (zero compiler deps):
+/// parses `.nssa` via `noble-ssa-ast` + `AnnotatedNssaSpec`, validates untrusted
+/// `UntrustedLocationHints` against loader-view bytes, builds `ConsumerNativeRefineStatement`,
+/// and (when `export_ndjson` is supplied) verifies the Option B proof via `#![no_std]`
+/// `NoStdLeanKernel` and mints an `AdmissionCapability`-backed receipt verdict.
+pub fn certify_native_refine_from_inputs(
+    req: &NativeRefineCertifyRequest<'_>,
+) -> Result<VerifiedNativeRefineCliVerdict, WitnessCheckError> {
+    let NativeRefineCertifyRequest {
+        nssa_source,
+        bytes_hex,
+        hints_json,
+        export_ndjson,
+        bound_a,
+        bound_b,
+        bound_max_s,
+        max_stack_bytes,
+        expected_certified_bound_blake3_hex,
+        pinned_base_decls,
+    } = req;
+
+    // 1. Strip `@post`/`@inv`/`@bound` directives (which `AnnotatedNssaSpec` validates strictly below)
+    //    and parse the executable `.nssa` body with trusted `noble-ssa-ast` to obtain the exact
+    //    alpha-normalized `ssa_blake3`.
+    let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(nssa_source);
+    let parsed_ssa = parse_store_world_ssa(&exec_nssa).map_err(|e| {
+        werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("trusted noble-ssa-ast parse failed: {e}"),
+        )
+    })?;
+    let authoritative_ssa_blake3 = decode_hex32_strict(parsed_ssa.ssa_blake3()).map_err(|e| {
+        werr(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("invalid ssa_blake3 from noble-ssa-ast: {e}"),
+        )
+    })?;
+
+    // 2. Decode raw native code bytes strictly.
+    let trimmed_hex = bytes_hex.trim();
+    if trimmed_hex.is_empty() {
+        return Err(werr(
+            E_VCGEN_TAMPERED_BYTES,
+            "loader-view `--bytes-hex` must be non-empty",
+        ));
+    }
+    let loader_rx_bytes = decode_hex(trimmed_hex).map_err(|e| {
+        werr(
+            E_VCGEN_TAMPERED_BYTES,
+            format!("invalid hex in `--bytes-hex`: {e}"),
+        )
+    })?;
+
+    // 3. Parse untrusted compiler location hints (strict zero-duplicate-key JSON).
+    let hints = UntrustedLocationHints::parse_strict_json(hints_json).map_err(map_vcgen_err)?;
+
+    // 4. Resolve checked linear native-instruction bound `(A, B)`.
+    let linear_bound = match (*bound_a, *bound_b) {
+        (Some(a), Some(b)) => LinearInsnBound::new(a, b, *bound_max_s).map_err(map_vcgen_err)?,
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(werr(
+                E_VCGEN_BOUND_MISMATCH,
+                "both `--bound-a` and `--bound-b` must be provided together",
+            ));
+        }
+        (None, None) => match extract_bound_directive_from_source(nssa_source)? {
+            Some((a, b)) => LinearInsnBound::new(a, b, *bound_max_s).map_err(map_vcgen_err)?,
+            None => derive_conservative_linear_bound(&hints, *bound_max_s)?,
+        },
+    };
+
+    // 5. Build consumer-parsed `AnnotatedNssaSpec` and `ConsumerNativeRefineStatement`.
+    let spec = AnnotatedNssaSpec::parse_with_config(
+        nssa_source,
+        &AnnotatedSpecConfig {
+            linear_bound,
+            target_abi: "x86_64-sysv",
+            max_stack_bytes: *max_stack_bytes,
+            callee_saved_mask: CALLEE_SAVED_VALID_MASK,
+            authoritative_ssa_blake3: Some(authoritative_ssa_blake3),
+        },
+    )
+    .map_err(map_vcgen_err)?;
+
+    let statement = ConsumerNativeRefineStatement::build(spec, &hints, &loader_rx_bytes)
+        .map_err(map_vcgen_err)?;
+
+    let expected_bound_b3 = match *expected_certified_bound_blake3_hex {
+        Some(hex) => {
+            let parsed = decode_strict_hex_32(hex, "expected_certified_bound_blake3")?;
+            if parsed != statement.certified_bound_blake3() {
+                return Err(werr(
+                    E_VCGEN_BOUND_MISMATCH,
+                    format!(
+                        "expected_certified_bound_blake3 `{hex}` disagrees with consumer-derived `{}`",
+                        encode_hex(&statement.certified_bound_blake3())
+                    ),
+                ));
+            }
+            parsed
+        }
+        None => statement.certified_bound_blake3(),
+    };
+
+    let pb = statement.spec().proven_bound();
+
+    // 6. If `--export-ndjson` is supplied, execute `#![no_std]` C1 + CIC kernel verification!
+    if let Some(raw_ndjson) = *export_ndjson {
+        let pins = match pinned_base_decls {
+            Some(custom) => custom.clone(),
+            None => compiled_in_vcgen_pinned_base_decls(),
+        };
+        let limits = KernelCheckLimits::default_nostd();
+        let receipt = verify_native_refine_export_nostd(
+            &statement,
+            raw_ndjson,
+            pins,
+            &expected_bound_b3,
+            &limits,
+            DEFAULT_MAX_EXPORT_BYTES,
+        )
+        .map_err(map_vcgen_err)?;
+
+        let checked = receipt.checked_export();
+        return Ok(VerifiedNativeRefineCliVerdict {
+            schema: NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
+            status: NATIVE_REFINE_CERTIFIED_STATUS,
+            admitted: true,
+            nostd_kernel_verified: true,
+            fn_name: receipt.fn_name().to_string(),
+            theorem_name: statement.theorem_name().to_string(),
+            spec_id: encode_hex(&receipt.spec_id()),
+            contract_id: encode_hex(&receipt.contract_id()),
+            abi_id: encode_hex(&receipt.abi_id()),
+            claim_id: encode_hex(&receipt.claim_id()),
+            artifact_blake3: encode_hex(&receipt.artifact_blake3()),
+            stmt_blake3: encode_hex(&receipt.stmt_blake3()),
+            certified_bound_blake3: encode_hex(&receipt.certified_bound_blake3()),
+            bound_a: statement.spec().linear_bound().a(),
+            bound_b: statement.spec().linear_bound().b(),
+            bound_max_s: statement.spec().linear_bound().max_s(),
+            bound_unit: pb.unit().as_str(),
+            bound_accounting_rule: pb.accounting_rule().as_str(),
+            bound_expr_json: pb.expr().to_canonical_json(),
+            spill_frame_bytes: statement.spill_frame_bytes(),
+            callee_saved_mask: statement.callee_saved_mask(),
+            export_blake3: Some(encode_hex(&receipt.export_blake3())),
+            kernel_id: Some(checked.kernel_id()),
+            checked_decls: Some(checked.checked_decls()),
+            checked_theorems: Some(checked.checked_theorems()),
+            checked_defs: Some(checked.checked_defs()),
+            axioms: Some(checked.axioms().to_vec()),
+            admission_capability_blake3: Some(encode_hex(
+                &receipt.admission_capability().capability_blake3(),
+            )),
+            receipt_blake3: Some(encode_hex(&receipt.receipt_blake3())),
+            lean_statement_source: None,
+        });
+    }
+
+    // Without `--export-ndjson`: honestly return consumer statement metadata ONLY (`admitted: false`).
+    Ok(VerifiedNativeRefineCliVerdict {
+        schema: NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
+        status: NATIVE_REFINE_STATEMENT_ONLY_STATUS,
+        admitted: false,
+        nostd_kernel_verified: false,
+        fn_name: statement.spec().fn_name().to_string(),
+        theorem_name: statement.theorem_name().to_string(),
+        spec_id: encode_hex(&statement.spec().spec_id()),
+        contract_id: encode_hex(&statement.spec().contract_id()),
+        abi_id: encode_hex(&statement.spec().abi_id()),
+        claim_id: encode_hex(&statement.claim_id()),
+        artifact_blake3: encode_hex(&statement.artifact_blake3()),
+        stmt_blake3: encode_hex(&statement.stmt_blake3()),
+        certified_bound_blake3: encode_hex(&statement.certified_bound_blake3()),
+        bound_a: statement.spec().linear_bound().a(),
+        bound_b: statement.spec().linear_bound().b(),
+        bound_max_s: statement.spec().linear_bound().max_s(),
+        bound_unit: pb.unit().as_str(),
+        bound_accounting_rule: pb.accounting_rule().as_str(),
+        bound_expr_json: pb.expr().to_canonical_json(),
+        spill_frame_bytes: statement.spill_frame_bytes(),
+        callee_saved_mask: statement.callee_saved_mask(),
+        export_blake3: None,
+        kernel_id: None,
+        checked_decls: None,
+        checked_theorems: None,
+        checked_defs: None,
+        axioms: None,
+        admission_capability_blake3: None,
+        receipt_blake3: None,
+        lean_statement_source: Some(statement.lean_statement_source().to_string()),
+    })
+}
+
+fn parse_pinned_base_json(raw_json: &str) -> Result<BTreeMap<String, [u8; 32]>, WitnessCheckError> {
+    let val = parse_strict_json(
+        raw_json,
+        E_VCGEN_SPEC_MISMATCH,
+        E_VCGEN_SPEC_MISMATCH,
+        "pinned-base-json",
+    )?;
+    let obj = val
+        .as_object()
+        .ok_or_else(|| werr(E_VCGEN_SPEC_MISMATCH, "pinned-base-json must be a JSON object"))?;
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let hex = v.as_str().ok_or_else(|| {
+            werr(
+                E_VCGEN_SPEC_MISMATCH,
+                format!("pinned-base-json entry `{k}` must be a 64-char hex string"),
+            )
+        })?;
+        let digest = decode_strict_hex_32(hex, k)?;
+        out.insert(k.clone(), digest);
+    }
+    Ok(out)
+}
+
+fn check_cli_flags(rest: &[String], value_flags: &[&str]) -> Result<(), WitnessCheckError> {
+    let mut seen = BTreeSet::new();
+    let mut idx = 0usize;
+    while idx < rest.len() {
+        let tok = rest[idx].as_str();
+        if value_flags.contains(&tok) {
+            if !seen.insert(tok) {
+                return Err(werr("E_USAGE", format!("certify-native-refine: duplicate flag `{tok}`")));
+            }
+            if idx + 1 >= rest.len() {
+                return Err(werr("E_USAGE", format!("certify-native-refine: flag `{tok}` requires a value")));
+            }
+            idx = idx.saturating_add(2);
+        } else {
+            return Err(werr("E_USAGE", format!("certify-native-refine: unknown argument `{tok}`")));
+        }
+    }
+    Ok(())
+}
+
+/// CLI handler for `noble-witness-check certify-native-refine`.
+pub fn run_certify_native_refine_cli(
+    rest: &[String],
+) -> Result<VerifiedNativeRefineCliVerdict, WitnessCheckError> {
+    check_cli_flags(
+        rest,
+        &[
+            "--nssa",
+            "--bytes-hex",
+            "--hints-json",
+            "--export-ndjson",
+            "--out-receipt",
+            "--bound-a",
+            "--bound-b",
+            "--bound-max-s",
+            "--max-stack-bytes",
+            "--expected-certified-bound-blake3",
+            "--pinned-base-json",
+        ],
+    )?;
+
+    let opt_str = |flag: &str| -> Result<Option<String>, WitnessCheckError> {
+        cli_arg_val_checked(rest, flag).map_err(|e| werr("E_USAGE", e.message))
+    };
+    let req_str = |flag: &str| -> Result<String, WitnessCheckError> {
+        opt_str(flag)?
+            .ok_or_else(|| werr("E_USAGE", format!("certify-native-refine requires {flag} <VALUE>")))
+    };
+
+    let nssa_path = req_str("--nssa")?;
+    let bytes_hex = req_str("--bytes-hex")?;
+    let hints_path = req_str("--hints-json")?;
+    let export_path = opt_str("--export-ndjson")?;
+    let out_receipt_path = opt_str("--out-receipt")?;
+    let bound_a = parse_opt_u64_checked(rest, "--bound-a").map_err(|e| werr("E_USAGE", e.message))?;
+    let bound_b = parse_opt_u64_checked(rest, "--bound-b").map_err(|e| werr("E_USAGE", e.message))?;
+    let bound_max_s = parse_opt_u64_checked(rest, "--bound-max-s")
+        .map_err(|e| werr("E_USAGE", e.message))?
+        .unwrap_or(DEFAULT_BOUND_MAX_S);
+    let max_stack_bytes = parse_opt_u64_checked(rest, "--max-stack-bytes")
+        .map_err(|e| werr("E_USAGE", e.message))?
+        .unwrap_or(DEFAULT_MAX_STACK_BYTES);
+    let expected_bound_hex = opt_str("--expected-certified-bound-blake3")?;
+    let pinned_base_path = opt_str("--pinned-base-json")?;
+
+    let nssa_source = fs::read_to_string(&nssa_path)
+        .map_err(|e| werr("E_IO", format!("failed reading --nssa `{nssa_path}`: {e}")))?;
+    let hints_json = fs::read_to_string(&hints_path)
+        .map_err(|e| werr("E_IO", format!("failed reading --hints-json `{hints_path}`: {e}")))?;
+    let export_bytes = match export_path {
+        Some(p) => Some(
+            fs::read(&p)
+                .map_err(|e| werr("E_IO", format!("failed reading --export-ndjson `{p}`: {e}")))?,
+        ),
+        None => None,
+    };
+    let pinned_base_decls = match pinned_base_path {
+        Some(p) => {
+            let raw = fs::read_to_string(&p)
+                .map_err(|e| werr("E_IO", format!("failed reading --pinned-base-json `{p}`: {e}")))?;
+            Some(parse_pinned_base_json(&raw)?)
+        }
+        None => None,
+    };
+
+    let verdict = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
+        nssa_source: &nssa_source,
+        bytes_hex: &bytes_hex,
+        hints_json: &hints_json,
+        export_ndjson: export_bytes.as_deref(),
+        bound_a,
+        bound_b,
+        bound_max_s,
+        max_stack_bytes,
+        expected_certified_bound_blake3_hex: expected_bound_hex.as_deref(),
+        pinned_base_decls,
+    })?;
+
+    if let Some(out_path) = out_receipt_path {
+        let json = serde_json::to_string_pretty(&verdict)
+            .map_err(|e| werr("E_IO", format!("failed serializing receipt JSON: {e}")))?;
+        fs::write(&out_path, json)
+            .map_err(|e| werr("E_IO", format!("failed writing --out-receipt `{out_path}`: {e}")))?;
+    }
+
+    Ok(verdict)
+}

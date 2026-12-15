@@ -10,9 +10,10 @@ use noble_pcc::pcc_elf::{resolve_default_lean_bin, ToolchainSearchEnv, NOBLE_TOO
 use noble_pcc::pcc_store_world::DEFAULT_STORE_WORLD_INDEPENDENT_KERNEL_TIMEOUT_MS;
 use noble_witness_check::npkg::run_verify_npkg_cli_with_env;
 use noble_witness_check::{
-    parse_lms_pubkey_hex, run_verify_package_so_cli, self_disclosure,
-    verify_lms_manifest_json, verify_option_b_export_standalone, verify_receipt_json,
-    LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions, WitnessCheckError,
+    parse_lms_pubkey_hex, run_certify_native_refine_cli, run_verify_package_so_cli,
+    self_disclosure, verify_lms_manifest_json, verify_option_b_export_standalone,
+    verify_receipt_json, LiveReplayConfig, OptionBStandaloneRequest, ReceiptCheckOptions,
+    WitnessCheckError,
 };
 
 fn capture_toolchain_env() -> ToolchainSearchEnv {
@@ -39,6 +40,8 @@ fn print_usage() {
            verify-npkg            Static/live zero-unsafe verification of single-file .npkg container\n\
            verify-option-b-export Check a statement; --nonvacuous-theorem NAME with --live-replay,\n\
                                   --ssa, --prog-def and --entry-pre-def certifies StoreWorld and emits a receipt\n\
+           certify-native-refine  Verify @pre/@post/@inv NSSA + NobleNativeRefine + NobleRegionBridge\n\
+                                  Option B export via #![no_std] NoStdLeanKernel and emit a receipt\n\
            self-disclosure        Emit exact TCB self-disclosure JSON",
         env!("CARGO_PKG_VERSION")
     );
@@ -225,6 +228,7 @@ fn main() {
         "verify-package-so" => handle_result(run_verify_package_so_cli(rest).map(|v| emit_ok(&v))),
         "verify-npkg" => handle_result(run_verify_npkg_cli_with_env(rest, &capture_toolchain_env()).map(|v| emit_ok(&v))),
         "verify-option-b-export" => handle_result(run_verify_option_b_export(rest)),
+        "certify-native-refine" => handle_result(run_certify_native_refine_cli(rest).map(|v| emit_ok(&v))),
         "self-disclosure" => {
             if !rest.is_empty() {
                 exit_json_err("error", "E_USAGE", &format!("self-disclosure accepts no arguments, got `{}`", rest[0]), 2);
