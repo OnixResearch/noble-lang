@@ -1,0 +1,16 @@
+[package]
+name = "noble-isa-lap"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+description = "Pure bidirectional x86-64 / AVX2 / AVX-512 and AArch64 (ARMv8-A) Adapted LAP instruction encoder, decoder, and symbolic assembler (zero OS/PVH/PCC baggage)."
+
+[lints]
+workspace = true
+
+[lib]
+name = "noble_isa_lap"
+path = "src/lib.rs"
+
+[dependencies]
+noble-ssa = { path = "../noble-ssa" }

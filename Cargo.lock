@@ -106,10 +106,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "noble-isa-lap"
+version = "0.1.0"
+dependencies = [
+ "noble-ssa",
+]
+
+[[package]]
 name = "noble-lower"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "noble-isa-lap",
  "noble-pcc",
  "noble-pcc-elf-core",
  "noble-research",

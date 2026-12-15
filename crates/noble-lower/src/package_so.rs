@@ -13,7 +13,7 @@ use crate::store_world_regalloc::{
 };
 use noble_pcc::loader_image::{DynamicCarrier, LoaderImage};
 use noble_pcc::pcc_elf::extract_elf_dynamic_symbol_text_loader_view_only;
-use noble_pcc::pqc_lms::{
+use noble_verify_core::pqc_lms::{
     verify_lms_signature, LmsPublicKey, LmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
 use noble_pcc::release::custody::{
@@ -3182,7 +3182,7 @@ int main(int argc, char **argv) {
             buf[20..22].copy_from_slice(&i.to_be_bytes());
             buf[22] = j;
             buf[23..55].copy_from_slice(cur);
-            noble_pcc::pqc_lms::shake256_32(&buf)
+            noble_verify_core::pqc_lms::shake256_32(&buf)
         }
 
         fn derive_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
@@ -3192,7 +3192,7 @@ int main(int argc, char **argv) {
             buf[20..22].copy_from_slice(&i.to_be_bytes());
             buf[22] = 0xff;
             buf[23..55].copy_from_slice(seed);
-            noble_pcc::pqc_lms::shake256_32(&buf)
+            noble_verify_core::pqc_lms::shake256_32(&buf)
         }
 
         fn from_seed(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
@@ -3210,13 +3210,13 @@ int main(int argc, char **argv) {
                     }
                     kc_in.extend_from_slice(&tmp);
                 }
-                let kc = noble_pcc::pqc_lms::shake256_32(&kc_in);
+                let kc = noble_verify_core::pqc_lms::shake256_32(&kc_in);
                 let mut leaf_in = [0u8; 54];
                 leaf_in[0..16].copy_from_slice(&tree_i);
                 leaf_in[16..20].copy_from_slice(&(32 + q).to_be_bytes());
                 leaf_in[20..22].copy_from_slice(&[0x82, 0x82]);
                 leaf_in[22..54].copy_from_slice(&kc);
-                nodes[(32 + q) as usize] = noble_pcc::pqc_lms::shake256_32(&leaf_in);
+                nodes[(32 + q) as usize] = noble_verify_core::pqc_lms::shake256_32(&leaf_in);
             }
             for r in (1..32usize).rev() {
                 let mut intr = [0u8; 86];
@@ -3225,15 +3225,15 @@ int main(int argc, char **argv) {
                 intr[20..22].copy_from_slice(&[0x83, 0x83]);
                 intr[22..54].copy_from_slice(&nodes[2 * r]);
                 intr[54..86].copy_from_slice(&nodes[2 * r + 1]);
-                nodes[r] = noble_pcc::pqc_lms::shake256_32(&intr);
+                nodes[r] = noble_verify_core::pqc_lms::shake256_32(&intr);
             }
             Self { tree_i, seed, nodes }
         }
 
         fn pubkey_hex(&self) -> String {
             let mut raw = [0u8; 56];
-            raw[0..4].copy_from_slice(&noble_pcc::pqc_lms::LMS_SHAKE_M32_H5.to_be_bytes());
-            raw[4..8].copy_from_slice(&noble_pcc::pqc_lms::LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw[0..4].copy_from_slice(&noble_verify_core::pqc_lms::LMS_SHAKE_M32_H5.to_be_bytes());
+            raw[4..8].copy_from_slice(&noble_verify_core::pqc_lms::LMOTS_SHAKE_N32_W8.to_be_bytes());
             raw[8..24].copy_from_slice(&self.tree_i);
             raw[24..56].copy_from_slice(&self.nodes[1]);
             LmsPublicKey::from_bytes(&raw).expect("valid pubkey").to_hex()
@@ -3247,7 +3247,7 @@ int main(int argc, char **argv) {
             q_in.extend_from_slice(&[0x81, 0x81]);
             q_in.extend_from_slice(&c);
             q_in.extend_from_slice(msg);
-            let q_hash = noble_pcc::pqc_lms::shake256_32(&q_in);
+            let q_hash = noble_verify_core::pqc_lms::shake256_32(&q_in);
             let mut cksm = 0u16;
             for &b in &q_hash {
                 cksm = cksm.wrapping_add(u16::from(255u8 - b));
@@ -3258,7 +3258,7 @@ int main(int argc, char **argv) {
 
             let mut sig = Vec::with_capacity(1292);
             sig.extend_from_slice(&q_be);
-            sig.extend_from_slice(&noble_pcc::pqc_lms::LMOTS_SHAKE_N32_W8.to_be_bytes());
+            sig.extend_from_slice(&noble_verify_core::pqc_lms::LMOTS_SHAKE_N32_W8.to_be_bytes());
             sig.extend_from_slice(&c);
             for (i, &a) in q_cksm.iter().enumerate() {
                 let mut tmp = Self::derive_secret(&self.seed, &self.tree_i, q, i as u16);
@@ -3267,13 +3267,13 @@ int main(int argc, char **argv) {
                 }
                 sig.extend_from_slice(&tmp);
             }
-            sig.extend_from_slice(&noble_pcc::pqc_lms::LMS_SHAKE_M32_H5.to_be_bytes());
+            sig.extend_from_slice(&noble_verify_core::pqc_lms::LMS_SHAKE_M32_H5.to_be_bytes());
             let mut node_num = (32 + q) as usize;
             for _ in 0..5 {
                 sig.extend_from_slice(&self.nodes[node_num ^ 1]);
                 node_num >>= 1;
             }
-            noble_pcc::pqc_lms::LmsSignature::from_bytes(&sig)
+            noble_verify_core::pqc_lms::LmsSignature::from_bytes(&sig)
                 .expect("valid sig")
                 .to_hex()
         }

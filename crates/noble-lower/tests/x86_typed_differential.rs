@@ -1293,8 +1293,8 @@ fn fail_closed_invalid_operand_and_assembly_refusals() {
 #[test]
 fn pilot_structural_invariants_zero_raw_constructor_and_zero_raw_byte_pushes() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let typed_src =
-        std::fs::read_to_string(manifest_dir.join("src/x86_typed.rs")).expect("read x86_typed.rs");
+    let typed_src = std::fs::read_to_string(manifest_dir.join("../noble-isa-lap/src/x86_typed.rs"))
+        .expect("read noble-isa-lap/src/x86_typed.rs");
     let typed_code: String = typed_src
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -1338,6 +1338,8 @@ fn pilot_structural_invariants_zero_raw_constructor_and_zero_raw_byte_pushes() {
     // and ZERO raw machine-code byte-push / template / patch_rel32 sites across all 5 remaining emitters!
     for rel in [
         "src/x86_typed.rs",
+        "../noble-isa-lap/src/lib.rs",
+        "../noble-isa-lap/src/x86_typed.rs",
         "src/store_world_superopt.rs",
         "src/store_world_emit.rs",
         "src/nssa_call_emit.rs",
@@ -3189,8 +3191,8 @@ fn lap_zero_raw_x86_emitter_sites() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
 
     // 1. x86_typed.rs must NEVER define a Raw(...) constructor and must have 0 #[allow(...)].
-    let typed_src =
-        std::fs::read_to_string(manifest_dir.join("src/x86_typed.rs")).expect("read x86_typed.rs");
+    let typed_src = std::fs::read_to_string(manifest_dir.join("../noble-isa-lap/src/x86_typed.rs"))
+        .expect("read noble-isa-lap/src/x86_typed.rs");
     let typed_code: String = typed_src
         .lines()
         .filter(|l| !l.trim_start().starts_with("//"))
@@ -3204,6 +3206,8 @@ fn lap_zero_raw_x86_emitter_sites() {
     // 2. Zero #[allow(...)] attributes across x86_typed.rs and ALL migrated emitters.
     for rel in [
         "src/x86_typed.rs",
+        "../noble-isa-lap/src/lib.rs",
+        "../noble-isa-lap/src/x86_typed.rs",
         "src/store_world_regalloc.rs",
         "src/store_world_superopt.rs",
         "src/store_world_emit.rs",

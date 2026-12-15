@@ -9,6 +9,7 @@ members = [
     "crates/noble-pcc",
     "crates/noble-witness-check",
     "crates/noble-research",
+    "crates/noble-isa-lap",
     "crates/noble-lower",
     "crates/noble-embed",
     "crates/noble-ci-gates",

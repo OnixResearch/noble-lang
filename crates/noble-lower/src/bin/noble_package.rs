@@ -10,7 +10,7 @@ use noble_lower::package_so::{
     build_boundary_package_with_admission, verify_boundary_manifest, BoundaryAdmissionInputs,
     PackageError,
 };
-use noble_pcc::pqc_lms::LmsPublicKey;
+use noble_verify_core::pqc_lms::LmsPublicKey;
 use std::path::PathBuf;
 use std::process::ExitCode;
 

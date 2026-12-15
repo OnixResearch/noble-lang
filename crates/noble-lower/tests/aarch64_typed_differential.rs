@@ -1088,17 +1088,22 @@ fn lean435_live_aarch64_encoding_differential() {
 fn lap_zero_raw_aarch64_emitter_sites() {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let multi_isa_path = manifest_dir.join("src/bin/noble-multi-isa.rs");
-    let a64_typed_path = manifest_dir.join("src/aarch64_typed.rs");
+    let a64_typed_path = manifest_dir.join("../noble-isa-lap/src/aarch64_typed.rs");
+    let a64_facade_path = manifest_dir.join("src/aarch64_typed.rs");
     let diff_test_path = manifest_dir.join("tests/aarch64_typed_differential.rs");
 
     let multi_isa_src = std::fs::read_to_string(&multi_isa_path).expect("read noble-multi-isa.rs");
-    let a64_typed_src = std::fs::read_to_string(&a64_typed_path).expect("read aarch64_typed.rs");
+    let a64_typed_src =
+        std::fs::read_to_string(&a64_typed_path).expect("read noble-isa-lap/src/aarch64_typed.rs");
+    let a64_facade_src =
+        std::fs::read_to_string(&a64_facade_path).expect("read noble-lower/src/aarch64_typed.rs");
     let diff_test_src =
         std::fs::read_to_string(&diff_test_path).expect("read aarch64_typed_differential.rs");
 
     // 1. Zero #[allow(...)] across all AArch64 LAP & multi-ISA files.
     for (name, src) in [
-        ("aarch64_typed.rs", a64_typed_src.as_str()),
+        ("noble-isa-lap/src/aarch64_typed.rs", a64_typed_src.as_str()),
+        ("noble-lower/src/aarch64_typed.rs", a64_facade_src.as_str()),
         ("noble-multi-isa.rs", multi_isa_src.as_str()),
         ("aarch64_typed_differential.rs", diff_test_src.as_str()),
     ] {

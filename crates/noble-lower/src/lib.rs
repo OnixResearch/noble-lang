@@ -44,6 +44,7 @@ pub mod unikernel_resp;
 pub mod verify_elf;
 pub mod x86_typed;
 
+pub use noble_isa_lap;
 pub use noble_pcc::pcc_elf;
 pub use noble_research::{
     certify, equiv, lower_cuda_hip, lower_gemm_tiled, lower_mlir, lower_mlx, lower_rwkv7_1b5,
