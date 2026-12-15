@@ -395,6 +395,7 @@ EOF
             -p noble-ssa-ast \
             -p noble-verify-core \
             -p noble-store-core \
+            -p noble-isa-lap \
             -p noble-embed \
             -p noble-witness-check \
             -p noble-ci-gates

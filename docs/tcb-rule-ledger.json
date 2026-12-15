@@ -71,7 +71,7 @@
       "title": "Exact Tool-Pin Equality in trust_model & Registration",
       "severity": "P0_SOUNDNESS",
       "enforced_in": [
-        { "path": "crates/noble-pcc/src/pcc_elf/toolchain.rs", "symbol": "PINNED_LEAN_435_BINARY_SHA256" },
+        { "path": "crates/noble-pcc/src/pcc_elf/toolchain.rs", "symbol": "resolve_and_verify_lean_toolchain" },
         { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "RELEASE_TRUST_MODEL" },
         { "path": "crates/noble-pcc/src/release/custody.rs", "symbol": "PinnedToolchain" }
       ],

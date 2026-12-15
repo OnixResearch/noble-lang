@@ -1106,37 +1106,89 @@ pub fn verify_tcb_rule_ledger(
             }
         }
 
-        // Verify pinned toolchain constants directly against Rust TCB sources
+        // Verify pinned toolchain constants directly against single-source `pins/verifier-toolchain.json`
+        // AND confirm `crates/noble-pcc/src/pcc_elf/toolchain.rs` includes the build.rs-generated pins.
         let tc = lock_val.get("pinned_toolchain");
         let pcc_elf_src = reader.read_repo_file("crates/noble-pcc/src/pcc_elf/toolchain.rs");
+        let pins_json_src = reader.read_repo_file("pins/verifier-toolchain.json");
         let custody_src = reader.read_repo_file("crates/noble-pcc/src/release/custody.rs");
         let optb_src = reader.read_repo_file("crates/noble-pcc/src/release/option_b_sandbox.rs");
         let lms_src = reader.read_repo_file("crates/noble-pcc/src/pqc_lms.rs");
 
-        match (tc, pcc_elf_src, custody_src, optb_src, lms_src) {
+        match (tc, pcc_elf_src, pins_json_src, custody_src, optb_src, lms_src) {
             (
                 Some(tc_val),
                 Some(pcc_elf_text),
+                Some(pins_json_text),
                 Some(custody_text),
                 Some(optb_text),
                 Some(lms_text),
             ) => {
-                let pcc_elf_str_consts = [
-                    "PINNED_LEAN_435_STORE_PREFIX",
-                    "PINNED_LEAN_435_BINARY_SHA256",
-                    "PINNED_LIBLEANSHARED_435_SHA256",
-                    "PINNED_LIBINIT_SHARED_435_SHA256",
-                    "PINNED_LEANEXPORT_435_SHA256",
-                    "PINNED_NANODA_435_SHA256",
-                    "PINNED_CON_RON_435_SHA256",
-                    "PINNED_LEANCHECKER_PARANOID_435_SHA256",
-                ];
-                for c_name in pcc_elf_str_consts {
-                    let actual = extract_rust_const_string(&pcc_elf_text, c_name);
-                    let expected = tc_val.get(c_name).and_then(Value::as_str);
-                    if actual.is_none() || actual.as_deref() != expected {
+                if !pcc_elf_text.contains("include!(concat!(env!(\"OUT_DIR\"), \"/verifier_pins.rs\"))") {
+                    errors.push(format!(
+                        "{LOCK_REL}: crates/noble-pcc/src/pcc_elf/toolchain.rs must include build.rs-generated verifier_pins.rs"
+                    ));
+                }
+                match serde_json::from_str::<Value>(&pins_json_text) {
+                    Ok(pins_val) => {
+                        let pin_checks: [(&str, Option<&str>); 8] = [
+                            (
+                                "PINNED_LEAN_435_STORE_PREFIX",
+                                pins_val.get("nix_store_prefix").and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_LEAN_435_BINARY_SHA256",
+                                pins_val.pointer("/binaries/lean/sha256").and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_LIBLEANSHARED_435_SHA256",
+                                pins_val
+                                    .pointer("/binaries/libleanshared/sha256")
+                                    .and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_LIBINIT_SHARED_435_SHA256",
+                                pins_val
+                                    .pointer("/binaries/libInit_shared/sha256")
+                                    .and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_LEANEXPORT_435_SHA256",
+                                pins_val
+                                    .pointer("/binaries/leanexport/sha256")
+                                    .and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_NANODA_435_SHA256",
+                                pins_val
+                                    .pointer("/binaries/nanoda_bin/sha256")
+                                    .and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_CON_RON_435_SHA256",
+                                pins_val
+                                    .pointer("/binaries/con_ron/sha256")
+                                    .and_then(Value::as_str),
+                            ),
+                            (
+                                "PINNED_LEANCHECKER_PARANOID_435_SHA256",
+                                pins_val
+                                    .pointer("/binaries/leanchecker_paranoid/sha256")
+                                    .and_then(Value::as_str),
+                            ),
+                        ];
+                        for (c_name, actual) in pin_checks {
+                            let expected = tc_val.get(c_name).and_then(Value::as_str);
+                            if actual.is_none() || actual != expected {
+                                errors.push(format!(
+                                    "{LOCK_REL}: pinned_toolchain.{c_name} drifted from pins/verifier-toolchain.json"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
                         errors.push(format!(
-                            "{LOCK_REL}: pinned_toolchain.{c_name} drifted from crates/noble-pcc/src/pcc_elf/toolchain.rs"
+                            "{LOCK_REL}: failed to parse pins/verifier-toolchain.json: {err}"
                         ));
                     }
                 }

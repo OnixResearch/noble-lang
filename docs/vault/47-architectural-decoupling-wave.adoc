@@ -1,0 +1,37 @@
+= Architectural Decoupling Wave (Per-Check Flake Closures, Single Toolchain Pins, Shared `#![no_std]` Receipt Wire, `noble-isa-lap` & Upstream `mantle-store-contract`)
+:scope: noble
+:date: 2026-12-15
+:status: verified
+
+== 1. Summary
+
+Closed five high-leverage architectural coupling bottlenecks across Noble and upstream `OnixResearch/mantle` while shrinking `noble-pcc` production LOC (`16,463 -> 16,359`, `-104` LOC) and preserving **8/8** pure-sandbox `nix flake check --offline`, **532/532** Verus, **7/7** Zero-POSIX, and **12/12** TCB hygiene.
+
+== 2. Decoupling Deliverables
+
+1. **Per-Check Transitive `.lean` `fileset` Filtering (`flake.nix`):**
+   * Replaced whole-directory `./verification/gpu-lower/proofs` hashing in `mkLeanTripleKernelCheck` with a pure Nix transitive-import fixed-point resolver (`directLocalLeanImports` + `resolveLeanClosure`) + `lib.fileset.toSource`.
+   * Minimal per-check Lean source closures: `lean-triple-kernel-master` (`74` files), `lean-triple-kernel-universal` (`56` files), `lean-triple-kernel-pqc-cnsa2` (`39` files), `lean-triple-kernel-native-ext-aarch64` (`22` files) — down from `201` files each.
+   * Verified `.drv` isolation: editing `Aarch64LowerRefinement.lean` changes ONLY `lean-triple-kernel-native-ext-aarch64.drvPath` while leaving `master`, `universal`, and `pqc-cnsa2` `.drv` paths bit-identical.
+2. **Single-Source Verifier Toolchain Pins (`pins/verifier-toolchain.json`, `crates/noble-pcc/build.rs`, `toolchain.rs`, `flake.nix`, `tcb_rule_ledger.rs`):**
+   * Consolidated Lean 4.35.0 store prefix and all 7 binary BLAKE3 + 7 SHA-256 digests into `pins/verifier-toolchain.json` (`noble-verifier-toolchain-pins/v1`), read by `flake.nix` (`builtins.fromJSON`), compiled into `crates/noble-pcc/src/pcc_elf/toolchain.rs` via pure-std zero-dep `crates/noble-pcc/build.rs`, and audited by `noble-ci-gates check-tcb-rule-ledger`.
+3. **Shared `#![no_std]` Release Receipt Wire & Digest (`crates/noble-verify-core/src/release_receipt_wire.rs`) + `noble-human-signer` Decoupling:**
+   * Hoisted canonical `RELEASE_RECEIPT_SCHEMA`, `RELEASE_RECEIPT_DIGEST_DOMAIN`, `CERTIFIED_BOUND_COMMITMENT_DOMAIN`, `ReceiptDigestInput`, `compute_certified_bound_blake3`, `compute_proven_bound_commitment`, `compute_receipt_blake3_with_bound`, and strict `#![no_std]` zero-`Deserialize` `ReleaseReceiptWireV2` into `noble-verify-core`.
+   * Both `crates/noble-pcc/src/release/receipt.rs` and `tools/noble-iroh-store/src/witness_adapter.rs` now delegate to the single canonical implementation (eliminating silent v2 receipt-digest drift).
+   * Removed `noble-pcc` completely from `tools/noble-human-signer/Cargo.toml` and `Cargo.lock` (`0` `noble-pcc` edges in `cargo tree`), switching all SP 800-208 LMS/HSS calls directly to `noble_verify_core::pqc_lms`.
+4. **Standalone `crates/noble-isa-lap` Crate Extraction (`Cargo.toml`, `crates/noble-isa-lap/`, `crates/noble-lower/`):**
+   * Extracted pure bidirectional x86-64 and AArch64 Adapted LAP (`x86_typed.rs`, `aarch64_typed.rs`, `#![forbid(unsafe_code)]`, `0 #[allow]`, `0` `Raw` constructors) into `crates/noble-isa-lap` depending solely on `noble-ssa` (zero `noble-pcc`, zero `noble-research`, zero OS/PVH/unikernel baggage), with thin re-export facades in `crates/noble-lower`.
+   * Switched `crates/noble-lower/src/bin/noble_package.rs` and `package_so.rs` from `noble_pcc::pqc_lms` to `noble_verify_core::pqc_lms`.
+5. **Upstream `#![no_std]` `mantle-store-contract` Crate + Noble Parity Lock (`pins/mantle-store-contract.json`, `crates/noble-store-core/tests/mantle_contract_parity.rs`):**
+   * Extracted `#![no_std]` + `alloc` `#![forbid(unsafe_code)]` `crates/mantle-store-contract` upstream in `OnixResearch/mantle` (`fbf7c6b55aa361c7e332f784879cf92c0d9e7e26`), wired `crunch-store/src/{backend.rs,overlay.rs}` to consume it directly (`cargo test -p mantle-store-contract` `4/4` PASS, `x86_64-unknown-none` `build-std` check PASS).
+   * Pinned `pins/mantle-store-contract.json` in Noble with pure-sandbox `mantle_contract_parity` (`4/4` PASS) asserting bit-exact schema/profile/root/error parity against `noble_store_core::mantle_compat`.
+
+== 3. Verification Receipts
+
+* **Independent Adversarial Gate (`gate-decouple`, `gemini-4-hydrogen-xhigh`):** **`VERDICT: PASS`** (`0` P0, `0` P1).
+* **`nix flake check --offline -L`:** **8/8 PASS** (all 4 per-check `fileset` Lean triple-kernel checks + `rust-tcb-lap-and-gates` incl. `noble-isa-lap` & `mantle_contract_parity` + `tcb-hygiene-and-zero-posix` + `verifier-provenance` + `noble-base-oleans`).
+* **`./scripts/verify-verus.sh`:** **532 verified, 0 errors**.
+* **`./scripts/check-zero-posix.sh`:** **7/7 PASS**.
+* **`./scripts/check-tcb-hygiene.sh`:** **12/12 PASS** (`noble-pcc` `prod_loc=16359 <= 16463`, `-104` LOC).
+
+Upstream Friction: OnixResearch/mantle: duplicated store schema/profile/error constants -> extracted #![no_std] crates/mantle-store-contract in fbf7c6b55aa361c7e332f784879cf92c0d9e7e26; kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news bots.claims fallback claim with RFC 3339 UTC ETA and clean RELEASE upon completion
