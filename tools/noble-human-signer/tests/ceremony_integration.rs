@@ -17,7 +17,7 @@ use noble_human_signer::ceremony::{
     E_CEREMONY_LEAF_REUSE, E_CEREMONY_PIN_MISMATCH, E_CEREMONY_VERIFY_FAILED,
 };
 use noble_human_signer::hss_signer::{GitRepoKeyGuard, E_SIGNER_KEY_IN_GIT_REPO};
-use noble_pcc::pqc_lms::{decode_hex, encode_hex, LmsTreeHeight, E_LMS_ROOT_MISMATCH};
+use noble_verify_core::pqc_lms::{decode_hex, encode_hex, LmsTreeHeight, E_LMS_ROOT_MISMATCH};
 
 static CEREMONY_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

@@ -17,7 +17,6 @@ unsafe_code = "forbid"
 [features]
 default = ["posix-host"]
 posix-host = [
-    "dep:noble-pcc",
     "blake3/std",
     "serde/std",
     "serde_json/std",
@@ -45,6 +44,5 @@ required-features = ["posix-host"]
 [dependencies]
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
-noble-pcc = { path = "../../crates/noble-pcc", optional = true }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0.157", default-features = false, features = ["alloc"] }

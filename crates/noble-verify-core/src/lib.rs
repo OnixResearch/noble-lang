@@ -22,6 +22,7 @@ pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
 pub mod proof_index;
+pub mod release_receipt_wire;
 pub mod resource_bound;
 pub mod vcgen_refine_pipeline;
 pub mod witness_envelope;
@@ -82,6 +83,14 @@ pub use proof_index::{
     ClaimKind, ProofIndex, ProofIndexEntry, ProofIndexError, ProofIndexKey, ProofIndexSummary,
     E_PROOF_INDEX_CONFLICTING_ENTRY, E_PROOF_INDEX_INVALID_VARIANT, PROOF_INDEX_DIGEST_DOMAIN,
     PROOF_INDEX_SCHEMA_V1,
+};
+pub use release_receipt_wire::{
+    compute_certified_bound_blake3, compute_proven_bound_commitment,
+    compute_receipt_blake3_with_bound, ReceiptDigestInput, ReleaseReceiptWireError,
+    ReleaseReceiptWireV2, E_RECEIPT_WIRE_DUPLICATE_KEY, E_RECEIPT_WIRE_INVALID_TYPE,
+    E_RECEIPT_WIRE_JSON_SYNTAX, E_RECEIPT_WIRE_MISSING_FIELD, E_RECEIPT_WIRE_TOO_MANY_AXIOMS,
+    E_RECEIPT_WIRE_UNKNOWN_FIELD, E_RECEIPT_WIRE_UTF8, MAX_RECEIPT_AXIOMS,
+    RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA,
 };
 pub use resource_bound::{
     compare_bounds, AccountingRule, BoundExpr, BoundOrder, InputDomain, InputParamRange,

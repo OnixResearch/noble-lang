@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use noble_pcc::pqc_lms::LmsTreeHeight;
+use noble_verify_core::pqc_lms::LmsTreeHeight;
 
 use crate::ceremony::cli::{
     parse_ceremony_delegate, parse_ceremony_init, parse_ceremony_sign_artifact,

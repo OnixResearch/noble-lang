@@ -7,7 +7,7 @@ use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use noble_pcc::pqc_lms::LmsTreeHeight;
+use noble_verify_core::pqc_lms::LmsTreeHeight;
 use serde::{Deserialize, Serialize};
 
 use crate::ceremony::{
@@ -38,6 +38,7 @@ pub(crate) struct StoredCeremonyKey {
     pub key_role: String,
     pub ceremony_id: String,
     pub owner: String,
+    #[serde(with = "crate::serde_lms::height")]
     pub height: LmsTreeHeight,
     pub tree_i_hex: String,
     pub seed_hex: String,
@@ -64,6 +65,7 @@ pub struct IssuedLeafRecord {
 pub struct CeremonyLeafState {
     pub schema: String,
     pub pubkey_blake3: String,
+    #[serde(with = "crate::serde_lms::height")]
     pub height: LmsTreeHeight,
     pub max_leaves: u32,
     pub next_leaf_index: u32,

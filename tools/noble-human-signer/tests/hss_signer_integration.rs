@@ -12,7 +12,7 @@ use noble_human_signer::hss_signer::{
     HssDossierApproval, SignerLeafState, E_HSS_KEY_EXHAUSTED, E_SIGNER_APPROVAL_MISMATCH,
     E_SIGNER_INSECURE_PERMS, E_SIGNER_KEY_ALREADY_EXISTS, E_SIGNER_KEY_IN_GIT_REPO,
 };
-use noble_pcc::pqc_lms::{
+use noble_verify_core::pqc_lms::{
     canonical_approval_signing_message, decode_hex, encode_hex, verify_hss_signature, HssPublicKey,
     HssSignature, LmsTreeHeight, E_HSS_BAD_NSP, E_LMS_ROOT_MISMATCH, HSS_L2_H5_SIGNATURE_BYTES,
     LMS_PUBKEY_BYTES, LMS_SIGNATURE_BYTES,

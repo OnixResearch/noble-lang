@@ -10,6 +10,7 @@
 //! - `FormatValidatedUnreplayed` is explicitly unreplayed offline metadata: it NEVER converts
 //!   into `ReleaseEvidence` or `ReleaseReceipt`!
 
+use noble_verify_core::release_receipt_wire as core_receipt_wire;
 use noble_verify_core::resource_bound::ProvenBound;
 use serde::{Deserialize, Serialize};
 
@@ -27,41 +28,10 @@ use super::custody::{
     ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
 
-/// Canonical schema tag for v2 triple-kernel `ReleaseReceipt`.
-pub const RELEASE_RECEIPT_SCHEMA: &str = "noble-pcc-release-receipt/v2";
-
-/// Domain tag for canonical v2 `receipt_blake3` computation over EVERY field.
-pub const RELEASE_RECEIPT_DIGEST_DOMAIN: &str = "noble-pcc-release-receipt-digest/v2";
-
-/// Domain separator for canonical `ProvenBound` commitment stored inside
-/// `ReleaseReceipt.certified_bound_blake3` (hashed into `receipt_blake3`).
-pub const CERTIFIED_BOUND_COMMITMENT_DOMAIN: &str = "noble-certified-bound-commitment/v1";
-
-/// Compute the canonical `ProvenBound` commitment digest committed inside `certified_bound_blake3`.
-pub fn compute_certified_bound_blake3(
-    claim_id: &[u8; 32], artifact_blake3: &[u8; 32], unit: &str, accounting_rule: &str,
-    execution_model: &str, expr_json: &str, theorem_ref: &str,
-) -> [u8; 32] {
-    let mut h = blake3::Hasher::new();
-    h.update(CERTIFIED_BOUND_COMMITMENT_DOMAIN.as_bytes());
-    h.update(&[0u8]);
-    h.update(claim_id);
-    h.update(artifact_blake3);
-    for field in [unit, accounting_rule, execution_model, expr_json.trim(), theorem_ref.trim()] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
-    }
-    *h.finalize().as_bytes()
-}
-
-/// Compute the canonical `certified_bound_blake3` commitment for a validated [`ProvenBound`].
-pub fn compute_proven_bound_commitment(claim_id: &[u8; 32], artifact_blake3: &[u8; 32], bound: &ProvenBound) -> [u8; 32] {
-    compute_certified_bound_blake3(
-        claim_id, artifact_blake3, bound.unit().as_str(), bound.accounting_rule().as_str(),
-        bound.execution_model().label(), &bound.expr().to_canonical_json(), bound.theorem_ref(),
-    )
-}
+pub use noble_verify_core::release_receipt_wire::{
+    compute_certified_bound_blake3, compute_proven_bound_commitment, ReceiptDigestInput,
+    CERTIFIED_BOUND_COMMITMENT_DOMAIN, RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA,
+};
 
 /// Honest verification depth distinguishing `.nssa` translation validation from behavioral spec
 /// verification (closes Soundness Audit H1).
@@ -167,26 +137,6 @@ fn hex32(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
 }
 
-pub struct ReceiptDigestInput<'a> {
-    pub schema: &'a str,
-    pub subject_kind: &'a str,
-    pub trust_model: &'a str,
-    pub artifact_blake3: &'a str,
-    pub claim_id: &'a str,
-    pub source_closure_blake3: &'a str,
-    pub base_closure_blake3: &'a str,
-    pub export_blake3: &'a str,
-    pub lean_binary_sha256: &'a str,
-    pub libleanshared_sha256: &'a str,
-    pub leanexport_sha256: &'a str,
-    pub nanoda_sha256: &'a str,
-    pub nanoda_stack_size_bytes: u64,
-    pub con_ron_sha256: &'a str,
-    pub con_ron_declarations_checked: usize,
-    pub leanchecker_paranoid_sha256: &'a str,
-    pub axioms: &'a [String],
-}
-
 /// Canonical digest over EVERY receipt field (ZERO `..` wildcards!).
 pub fn compute_receipt_blake3(input: ReceiptDigestInput<'_>) -> String {
     compute_receipt_blake3_with_depth(input, None)
@@ -214,55 +164,19 @@ pub fn compute_receipt_blake3_with_metadata(
 
 /// Canonical digest over EVERY receipt field including optional `VerificationDepth`,
 /// `OptionBStatementAuthority`, and `certified_bound_blake3` (ZERO `..` wildcards!).
-/// Backwards-compatible when `certified_bound_blake3` is `None`.
+/// Delegates directly to `noble_verify_core::release_receipt_wire::compute_receipt_blake3_with_bound`.
 pub fn compute_receipt_blake3_with_bound(
     input: ReceiptDigestInput<'_>,
     verification_depth: Option<VerificationDepth>,
     statement_authority: Option<OptionBStatementAuthority>,
     certified_bound_blake3: Option<&str>,
 ) -> String {
-    let ReceiptDigestInput {
-        schema, subject_kind, trust_model, artifact_blake3, claim_id,
-        source_closure_blake3, base_closure_blake3, export_blake3,
-        lean_binary_sha256, libleanshared_sha256, leanexport_sha256,
-        nanoda_sha256, nanoda_stack_size_bytes, con_ron_sha256,
-        con_ron_declarations_checked, leanchecker_paranoid_sha256, axioms,
-    } = input;
-
-    let mut h = blake3::Hasher::new();
-    h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0u8]);
-    for field in [
-        schema, subject_kind, trust_model, artifact_blake3, claim_id,
-        source_closure_blake3, base_closure_blake3, export_blake3,
-        lean_binary_sha256, libleanshared_sha256, leanexport_sha256,
-        nanoda_sha256, con_ron_sha256, leanchecker_paranoid_sha256,
-    ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.update(&nanoda_stack_size_bytes.to_le_bytes());
-    h.update(&(con_ron_declarations_checked as u64).to_le_bytes());
-    h.update(&(axioms.len() as u64).to_le_bytes());
-    for ax in axioms {
-        h.update(&(ax.len() as u64).to_le_bytes());
-        h.update(ax.as_bytes());
-        h.update(&[0u8]);
-    }
-    for (tag_label, opt_val) in [
-        (&b"verification_depth\0"[..], verification_depth.map(VerificationDepth::as_str)),
-        (&b"statement_authority\0"[..], statement_authority.map(OptionBStatementAuthority::as_str)),
-        (&b"certified_bound_blake3\0"[..], certified_bound_blake3),
-    ] {
-        if let Some(val) = opt_val {
-            h.update(tag_label);
-            h.update(&(val.len() as u64).to_le_bytes());
-            h.update(val.as_bytes());
-            h.update(&[0u8]);
-        }
-    }
-    h.finalize().to_hex().to_string()
+    core_receipt_wire::compute_receipt_blake3_with_bound(
+        input,
+        verification_depth.map(VerificationDepth::as_str),
+        statement_authority.map(OptionBStatementAuthority::as_str),
+        certified_bound_blake3,
+    )
 }
 
 /// Authenticated PCC v2 triple-kernel release receipt.

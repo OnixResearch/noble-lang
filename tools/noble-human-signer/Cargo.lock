@@ -84,42 +84,14 @@ name = "noble-human-signer"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "noble-pcc",
  "noble-verify-core",
  "serde",
  "serde_json",
-]
-
-[[package]]
-name = "noble-pcc"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "noble-pcc-core",
- "noble-pcc-elf-core",
- "noble-ssa-ast",
- "noble-verify-core",
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "noble-pcc-core"
-version = "0.1.0"
-dependencies = [
- "noble-pcc-elf-core",
 ]
 
 [[package]]
 name = "noble-pcc-elf-core"
 version = "0.1.0"
-
-[[package]]
-name = "noble-ssa-ast"
-version = "0.1.0"
-dependencies = [
- "blake3",
-]
 
 [[package]]
 name = "noble-verify-core"

@@ -21,7 +21,7 @@ use alloc::{
 };
 
 #[cfg(feature = "posix-host")]
-use noble_pcc::pqc_lms::{LmsTreeHeight, VerifiedHssAudit, VerifiedLmsSignature};
+use noble_verify_core::pqc_lms::{LmsTreeHeight, VerifiedHssAudit, VerifiedLmsSignature};
 use noble_verify_core::pqc_lms::{
     verify_hss_signature as core_verify_hss_signature,
     verify_lms_signature as core_verify_lms_signature, HssPublicKey as CoreHssPublicKey,
@@ -195,8 +195,11 @@ pub struct VerifiedCeremonyChain {
     delegate_leaf_q: Option<u32>,
     artifact_label: Option<String>,
     artifact_blake3: Option<String>,
+    #[serde(with = "crate::serde_lms::verified_lms")]
     level0_audit: VerifiedLmsSignature,
+    #[serde(with = "crate::serde_lms::verified_lms_opt")]
     level1_audit: Option<VerifiedLmsSignature>,
+    #[serde(with = "crate::serde_lms::verified_hss_opt")]
     hss_l2_audit: Option<VerifiedHssAudit>,
 }
 
@@ -353,7 +356,7 @@ pub fn expected_core_lms_height_u32(height: CoreLmsTreeHeight) -> Result<u32, Si
 
 #[cfg(feature = "posix-host")]
 pub fn expected_lms_height_u32(height: LmsTreeHeight) -> Result<u32, SignerError> {
-    expected_core_lms_height_u32(height.into_core())
+    expected_core_lms_height_u32(height)
 }
 
 /// Pure `#![no_std]` SP 800-208 2-level ceremony chain verifier (`root -> delegate [-> artifact]`)

@@ -14,7 +14,7 @@
 //! - Maintains crash-safe monotonic OTS leaf state (`0o600`, `O_NOFOLLOW`, `create_new`,
 //!   `fsync` + atomic rename + directory `fsync`) advancing BEFORE emitting any signature.
 //! - Emits detached 2-level HSS approvals verified directly by
-//!   `noble_verify_core::pqc_lms::verify_hss_signature` / `noble_pcc::pqc_lms::verify_hss_signature`.
+//!   `noble_verify_core::pqc_lms::verify_hss_signature`.
 
 extern crate alloc;
 #[cfg(all(test, not(feature = "posix-host")))]
@@ -53,3 +53,5 @@ pub mod cli;
 #[cfg(feature = "posix-host")]
 pub mod hss_signer;
 pub mod ports;
+#[cfg(feature = "posix-host")]
+pub(crate) mod serde_lms;

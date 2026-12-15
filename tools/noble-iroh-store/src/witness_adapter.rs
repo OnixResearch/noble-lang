@@ -32,6 +32,9 @@ use noble_verify_core::evidence::{
     SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
     E_ADMISSION_BOUND_REQUIRED, E_ADMISSION_MODEL_ONLY_NOT_ADMITTED,
 };
+use noble_verify_core::release_receipt_wire::{
+    ReleaseReceiptWireV2, RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA,
+};
 use noble_verify_core::resource_bound::{
     AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
 };
@@ -58,10 +61,10 @@ const NPKG_PAGE_SIZE: u64 = 4096;
 pub const NPKG_WITNESS_SCHEMA: &str = "noble-witness-check-npkg/v1";
 
 /// Expected JSON schema emitted by consumer-owned Option B certification (`ReleaseReceipt`).
-pub const RELEASE_RECEIPT_SCHEMA_V2: &str = "noble-pcc-release-receipt/v2";
+pub const RELEASE_RECEIPT_SCHEMA_V2: &str = RELEASE_RECEIPT_SCHEMA;
 
 /// Canonical BLAKE3 domain tag for v2 `ReleaseReceipt` digest verification.
-pub const RELEASE_RECEIPT_DIGEST_DOMAIN_V2: &str = "noble-pcc-release-receipt-digest/v2";
+pub const RELEASE_RECEIPT_DIGEST_DOMAIN_V2: &str = RELEASE_RECEIPT_DIGEST_DOMAIN;
 
 /// Canonical strict triple-kernel trust model required for Option B admission.
 pub const RELEASE_TRUST_MODEL_V2: &str =
@@ -338,34 +341,6 @@ struct OptionBManifestWire {
     abi_id: String,
     max_stack_bytes: u64,
     target_theorem_ast_blake3: String,
-}
-
-/// Untrusted JSON wire struct for `noble-pcc-release-receipt/v2` emitted by
-/// `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay`.
-#[derive(Debug, Deserialize)]
-struct OptionBReleaseReceiptWire {
-    schema: String,
-    subject_kind: String,
-    trust_model: String,
-    verification_depth: String,
-    statement_authority: Option<String>,
-    #[serde(default)]
-    certified_bound_blake3: Option<String>,
-    artifact_blake3: String,
-    claim_id: String,
-    source_closure_blake3: String,
-    base_closure_blake3: String,
-    export_blake3: String,
-    lean_binary_sha256: String,
-    libleanshared_sha256: String,
-    leanexport_sha256: String,
-    nanoda_sha256: String,
-    nanoda_stack_size_bytes: u64,
-    con_ron_sha256: String,
-    con_ron_declarations_checked: usize,
-    leanchecker_paranoid_sha256: String,
-    axioms: Vec<String>,
-    receipt_blake3: String,
 }
 
 /// Probe struct to recognize and explicitly reject statement-replay output.
@@ -1079,81 +1054,6 @@ fn cleanup_staged_file(path: &Path) -> Result<(), String> {
     }
 }
 
-fn recompute_v2_release_receipt_blake3(wire: &OptionBReleaseReceiptWire) -> String {
-    let OptionBReleaseReceiptWire {
-        schema,
-        subject_kind,
-        trust_model,
-        verification_depth,
-        statement_authority,
-        certified_bound_blake3,
-        artifact_blake3,
-        claim_id,
-        source_closure_blake3,
-        base_closure_blake3,
-        export_blake3,
-        lean_binary_sha256,
-        libleanshared_sha256,
-        leanexport_sha256,
-        nanoda_sha256,
-        nanoda_stack_size_bytes,
-        con_ron_sha256,
-        con_ron_declarations_checked,
-        leanchecker_paranoid_sha256,
-        axioms,
-        receipt_blake3: _,
-    } = wire;
-
-    let mut h = blake3::Hasher::new();
-    h.update(RELEASE_RECEIPT_DIGEST_DOMAIN_V2.as_bytes());
-    h.update(&[0u8]);
-    for field in [
-        schema.as_str(),
-        subject_kind.as_str(),
-        trust_model.as_str(),
-        artifact_blake3.as_str(),
-        claim_id.as_str(),
-        source_closure_blake3.as_str(),
-        base_closure_blake3.as_str(),
-        export_blake3.as_str(),
-        lean_binary_sha256.as_str(),
-        libleanshared_sha256.as_str(),
-        leanexport_sha256.as_str(),
-        nanoda_sha256.as_str(),
-        con_ron_sha256.as_str(),
-        leanchecker_paranoid_sha256.as_str(),
-    ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.update(&nanoda_stack_size_bytes.to_le_bytes());
-    h.update(&(*con_ron_declarations_checked as u64).to_le_bytes());
-    h.update(&(axioms.len() as u64).to_le_bytes());
-    for ax in axioms {
-        h.update(&(ax.len() as u64).to_le_bytes());
-        h.update(ax.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.update(b"verification_depth\0");
-    h.update(&(verification_depth.len() as u64).to_le_bytes());
-    h.update(verification_depth.as_bytes());
-    h.update(&[0u8]);
-    if let Some(auth) = statement_authority {
-        h.update(b"statement_authority\0");
-        h.update(&(auth.len() as u64).to_le_bytes());
-        h.update(auth.as_bytes());
-        h.update(&[0u8]);
-    }
-    if let Some(bound_b3) = certified_bound_blake3 {
-        h.update(b"certified_bound_blake3\0");
-        h.update(&(bound_b3.len() as u64).to_le_bytes());
-        h.update(bound_b3.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.finalize().to_hex().to_string()
-}
-
 /// Strictly validate stdout JSON from `noble-witness-check verify-option-b-export --nonvacuous-theorem ... --live-replay`
 /// against the staged LMS-signed `SpecProfileManifest`, `bundle`, and consumer `WitnessCheckConfig`.
 ///
@@ -1201,7 +1101,7 @@ pub fn parse_option_b_certification_output(
         }
     }
 
-    let parsed: OptionBReleaseReceiptWire = match serde_json::from_slice(stdout) {
+    let parsed = match ReleaseReceiptWireV2::from_json_bytes(stdout) {
         Ok(v) => v,
         Err(err) => {
             return AdmissionVerdict::Rejected {
@@ -1267,7 +1167,7 @@ pub fn parse_option_b_certification_output(
         }
     }
 
-    let expected_receipt_b3 = recompute_v2_release_receipt_blake3(&parsed);
+    let expected_receipt_b3 = parsed.recompute_receipt_blake3();
     if parsed.receipt_blake3 != expected_receipt_b3 {
         return AdmissionVerdict::Rejected {
             code: "E_OPTB_RECEIPT_TAMPERED".to_string(),
@@ -1278,7 +1178,16 @@ pub fn parse_option_b_certification_output(
         };
     }
 
-    let spec_verified = match parsed.verification_depth.as_str() {
+    let verification_depth = match parsed.verification_depth.as_deref() {
+        Some(depth) => depth,
+        None => {
+            return AdmissionVerdict::Rejected {
+                code: "E_OPTB_VERIFICATION_DEPTH".to_string(),
+                reason: "Option B receipt omitted required verification_depth".to_string(),
+            };
+        }
+    };
+    let spec_verified = match verification_depth {
         "spec_verified" => true,
         "compilation_verified" => false,
         other => {
@@ -1434,7 +1343,7 @@ pub fn parse_option_b_certification_output(
 
     let summary = format!(
         "noble-witness-check:option-b-certified:depth={}:con_ron={}:rcpt={}",
-        parsed.verification_depth, parsed.con_ron_declarations_checked, parsed.receipt_blake3
+        verification_depth, parsed.con_ron_declarations_checked, parsed.receipt_blake3
     );
 
     authorize_adapter_evidence(AdapterAuthorizationInput {

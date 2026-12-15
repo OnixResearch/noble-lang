@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use noble_pcc::pqc_lms::LmsTreeHeight;
+use noble_verify_core::pqc_lms::LmsTreeHeight;
 
 use crate::ceremony::{
     CeremonyDelegateRequest, CeremonyInitRequest, CeremonySignArtifactRequest,

@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use crate::SignerError;
 
-use noble_pcc::pqc_lms::{
+use noble_verify_core::pqc_lms::{
     canonical_approval_signing_message, decode_hex, encode_hex, shake256_32, verify_hss_signature,
     verify_lms_signature, HssPublicKey, HssSignature, LmsPublicKey, LmsSignature, LmsTreeHeight,
     VerifiedHssAudit, HSS_L2_LEVELS, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_MAX_MSG_BYTES,
@@ -104,6 +104,7 @@ pub struct HssDossierApproval {
 struct StoredRootKey {
     schema: String,
     owner: String,
+    #[serde(with = "crate::serde_lms::height")]
     height: LmsTreeHeight,
     root_tree_i_hex: String,
     root_seed_hex: String,
@@ -120,6 +121,7 @@ struct StoredRootKey {
 pub struct SignerLeafState {
     pub schema: String,
     pub root_pubkey_blake3: String,
+    #[serde(with = "crate::serde_lms::height")]
     pub height: LmsTreeHeight,
     pub next_level0_q: u32,
     pub next_level1_q: u32,
@@ -133,6 +135,7 @@ pub struct SignerLeafState {
 struct StoredActiveChildCache {
     schema: String,
     root_pubkey_blake3: String,
+    #[serde(with = "crate::serde_lms::height")]
     height: LmsTreeHeight,
     child_level0_q: u32,
     child_tree_i_hex: String,
@@ -166,6 +169,7 @@ pub struct VerifiedApprovalReport {
     pub spec_id: String,
     pub contract_id: String,
     pub abi_id: String,
+    #[serde(with = "crate::serde_lms::verified_hss")]
     pub audit: VerifiedHssAudit,
 }
 
@@ -1331,7 +1335,7 @@ fn load_or_rotate_child_cache(
 }
 
 /// Verify a detached 2-level HSS dossier approval against `<PUB.json>` and `<DOSSIER.json>`
-/// using `noble_pcc::pqc_lms::verify_hss_signature`.
+/// using `noble_verify_core::pqc_lms::verify_hss_signature`.
 pub fn verify_dossier_approval(
     pubkey_path: &Path,
     dossier_path: &Path,

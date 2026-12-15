@@ -5,7 +5,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use noble_pcc::pqc_lms::{
+use noble_verify_core::pqc_lms::{
     encode_hex, verify_hss_signature, verify_lms_signature, HssPublicKey, HssSignature,
     LmsPublicKey, LmsSignature, LmsTreeHeight, HSS_L2_LEVELS,
 };
@@ -435,7 +435,7 @@ pub fn ceremony_sign_artifact(
 }
 
 /// Verify a 2-level SP 800-208 `root -> delegate` (and optional `-> artifact`) chain against
-/// a pinned root public key using `noble_pcc::pqc_lms`. Zero classical cryptography permitted.
+/// a pinned root public key using `noble_verify_core::pqc_lms`. Zero classical cryptography permitted.
 pub fn ceremony_verify(req: &CeremonyVerifyRequest) -> Result<VerifiedCeremonyChain, SignerError> {
     let root_raw = fs::read_to_string(&req.root_pubkey_path).map_err(|e| {
         SignerError::new(E_SIGNER_IO, format!("read root pubkey `{}`: {e}", req.root_pubkey_path.display()))
