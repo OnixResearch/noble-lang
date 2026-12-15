@@ -1,0 +1,39 @@
+= Noble Zero-Proof-Loss Cleanup Wave: 1.78 GiB Archive Prune, TCB Downward Ratchet, Full OS-Bridge LAP, Lean Model Burn-Down & Flake Deduplication (`7aa3176b` -> `HEAD`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, cleanup, archive, lap, x86-64, tcb-ratchet, lean-uniqueness, flake, hygiene, receipts
+:updated: 2026-12-14
+
+== 1. Summary
+
+This wave removes ~1.78 GiB of archived pre-NSSA history from `main` (100% preserved verbatim on `origin/legacy` @ `798df0cb`), tightens TCB and Lean uniqueness ratchets, splits `pure_noble_os.rs` and unifies 100% of its x86-64 boot/OS bridge trampolines onto bidirectional Adapted LAP, and deduplicates `flake.nix` — with **zero proofs lost**:
+
+1. **Pre-NSSA Bloat Pruned (`b96d5411`, `-1,776.17 MiB`, `-6,997` files, `-14,733,337` lines):**
+   - Verified 100% of removed files exist verbatim on `origin/legacy` (`798df0cb`).
+   - Removed 167 legacy pre-NSSA directories + 41 legacy top-level files under `verification/` (`1,748.08 MiB`), stale `policy/source-inventory.{json,ncl}` (`24.37 MiB`), and 71 unreferenced historical receipts in `verification/gpu-lower/receipts/` (`3.73 MiB`).
+   - Preserved all active NSSA verification assets: `verification/gpu-lower/proofs/`, `verification/baseline-manifest.json`, `verification/pcc-route-coverage.json`, `verification/{levenshtein,superopt,search}/`, and all 16 live-referenced receipts (including `vermilion-full-tcb-receipt.json`).
+2. **TCB Deduplication & Zero-`#[allow]` / Zero-`#[serde(default)]` Closure (`53343a2e`):**
+   - Slimmed `crates/noble-pcc/src/pqc_lms.rs` facade and deduplicated hex helpers onto `#![no_std]` `noble_verify_core::pqc_lms`, ratcheting `crates/noble-pcc/src/` production LOC downward **`16,716 -> 16,463`** (`PCC_LOC_CEILING` tightened `16,733 -> 16,463`, `-85.32%` from Wave 1).
+   - Eliminated all remaining `#[serde(default...)]` attributes in `crates/noble-witness-check/src/{multisym_so.rs, live_replay_so.rs, package_so/envelope.rs}` (adding fail-closed rejection tests) and removed the last `#[allow(dead_code)]` in `crates/noble-ssa/src/nssa_store_world_ir.rs`.
+   - Burned down all clippy `-D warnings` and Octet errors across `noble-pcc`, `noble-witness-check`, and `noble-ssa` (`0` errors, `0` warnings).
+3. **`pure_noble_os` Modularization & Full Bidirectional LAP OS-Bridge Unification (`55b2c218`):**
+   - Split the `13,364`-LOC monolith `crates/noble-lower/src/pure_noble_os.rs` into 11 focused submodules under `crates/noble-lower/src/pure_noble_os/`.
+   - Added bidirectional `OsBridgeInst` (`encode` + `decode_one_os_bridge` + `decode_stream_os_bridge`, zero `Raw` variant) in `crates/noble-lower/src/x86_typed.rs`, eliminating **all `2,267` raw `a.emit(...)`/`a.emit_u*` sites** across `pure_noble_os/` (leaving only the single irreducible 14-byte 32-bit protected-mode `lgdt; far jmp` helper and `.rodata` slices).
+   - Verified **100% byte-identical** outputs across all 8 OS images (`base_pvh`, `nos4`, `nos7`, `nos10`, `r5_hw`, `uefi`, `composed_root`, `r5_composed`), all **4,227** executable OS-bridge trampoline instructions roundtripping through `decode_stream_os_bridge`, `326/326` `baseline-manifest --check`, and `10/10` live Lean 4.35 `x86_typed_differential` tests.
+   - Removed the final `#[allow(clippy::too_many_arguments)]` in `crates/noble-lower/src/lower_noble_native.rs` (`0` `#[allow]` across `noble-pcc`, `noble-witness-check`, `noble-ssa`, and `noble-lower`).
+4. **Lean Prototype Archival, Core-Type Uniqueness Burn-Down & Whole-Directory Zero-`sorry` Gate (`81b08f8a` + hygiene ratchet):**
+   - Archived the last 2 superseded `bv_decide` prototype files (`X86_64Sem.lean`, `NobleSsaSem.lean`, `-2,203` LOC; preserved verbatim on `origin/legacy` `798df0cb`) while keeping all 28 active standalone pure-kernel proofs intact.
+   - Burned down `LEGACY_FROZEN_CORE_TYPES` in `crates/noble-ci-gates/src/lean_dup_check.rs`: **`19 -> 16`** types (`46 -> 34` defining-file entries, `-26.1%`), promoting `Reg`, `Flags`, and `X86Inst` to strict single-owner `CORE_TYPE_OWNERS` (`21 -> 24`), with all 3 disambiguated standalone modules (`EbpfXdpSem`, `NobleBlockParamBvSem`, `X86_64PccTcbSem`) re-verified by all 3 independent kernels (`nanoda_bin` 8 MiB, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`).
+   - Tightened Gate #6 in `scripts/check-tcb-hygiene.sh` to enforce **zero non-comment `sorry`/`admit`/`native_decide`/`bv_decide` across ALL `197 / 197` `.lean` files** in `verification/gpu-lower/proofs/`.
+5. **`flake.nix` Deduplication & Orphaned `tools/` Pruning (`b6ff90ec`):**
+   - Factored `mkLeanTripleKernelCheck` in `flake.nix` (`-272` net LOC: `1,172 -> 900`), preserving all 6 offline pure-sandbox checks and all 32 flagship theorem triple-kernel exports (`8` master + `24` universal).
+   - Pruned 7 strictly orphaned non-code shell dirs under `tools/` (`-2,996` lines; preserved verbatim on `origin/legacy` `798df0cb`).
+
+== 2. Verification Receipts
+
+* `nix flake check --offline -L`: **6/6 PASS** (`verifier-provenance`, `noble-base-oleans`, `rust-tcb-lap-and-gates`, `tcb-hygiene-and-zero-posix`, `lean-triple-kernel-master`, `lean-triple-kernel-universal`).
+* `./scripts/verify-verus.sh`: **532 verified, 0 errors** (`91/91` named production obligations & reviewed-property pins).
+* `./scripts/check-zero-posix.sh`: **7/7 PASS** across all 10 FCIS `#![no_std]` cores (`x86_64`, `aarch64`, `riscv64gc`) and 3-target freestanding C99.
+* `./scripts/check-tcb-hygiene.sh`: **12/12 PASS** (`prod_loc=16,463 <= 16,463`, `197/197` Lean files zero-`sorry`/`bv_decide`, `0` `.olean`s, `29 <= 29` website `.mjs` closure).
+
+Upstream Friction: OnixResearch/kiln: `aspen1` Kiln fleet store disk full -> fell back to `bots.claims` with RFC 3339 UTC ETA per swarm protocol.

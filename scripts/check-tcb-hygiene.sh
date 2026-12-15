@@ -155,7 +155,7 @@ fi
 # 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs (fail-closed)
 LEAN_EXIT=0
 LEAN_HITS=$(python3 - <<'PY'
-import os, re, sys
+import glob, os, re, sys
 required_files = [
     "verification/gpu-lower/proofs/X86_64MemSem.lean",
     "verification/gpu-lower/proofs/X86_64LoopInv.lean",
@@ -242,6 +242,11 @@ hits = []
 for lf in required_files:
     if not os.path.exists(lf):
         hits.append(f"MISSING required canonical Lean module: {lf}")
+all_proof_files = sorted(set(required_files) | set(glob.glob("verification/gpu-lower/proofs/*.lean")))
+if len(all_proof_files) < len(required_files):
+    hits.append(f"UNEXPECTEDLY FEW Lean proof files: {len(all_proof_files)}")
+for lf in all_proof_files:
+    if not os.path.exists(lf):
         continue
     src = open(lf, encoding="utf-8").read()
     cleaned = re.sub(r'/-.*?-/', '', src, flags=re.S)
@@ -257,7 +262,7 @@ if [ "$LEAN_EXIT" -ne 0 ]; then
   [ -n "$LEAN_HITS" ] && echo "$LEAN_HITS" >&2
   fail "Canonical Lean sorry/admit/native_decide/bv_decide scan failed (exit=$LEAN_EXIT)"
 else
-  pass "6/12 Zero non-comment sorry/admit/native_decide/bv_decide in canonical Lean proofs"
+  pass "6/12 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
 fi
 
 # 7. Mneme vault hygiene gate (zero host-local paths)
@@ -292,8 +297,9 @@ fi
 #     -> 17,269 (Wave 16 Soundness Closure + Carbon Gate P1-1..P1-4: C1/C2 consumer statement builder + statement_authority receipt binding + H1 depth binding + M5 2-level SP 800-208 HSS/LMS; net -94,902 / -84.60% from Wave 1)
 #     -> 17,659 (Wave 17 Track 1: parallel triple-kernel replay + content-addressed verified base `.olean` stage `base_olean_stage.rs` (348 prod LOC); net -94,512 / -84.26% from Wave 1)
 #     -> 17,654 (Wave 21 integrated: `pcc_elf.rs` FCIS split + `noble-pcc-elf-core` extraction + multi-closure `BaseExportCheckpointCache` in `delta_export.rs`; net -94,517 / -84.26% from Wave 1)
-#     -> 16,733 (Wave 24 Zero-POSIX Core: extracted `#![no_std]` `noble-verify-core` SP 800-208 LMS/HSS + `.npkg` binary container verifier out of `noble-pcc`; net -95,438 / -85.08% from Wave 1))
-PCC_LOC_CEILING=16733
+#     -> 16,733 (Wave 24 Zero-POSIX Core: extracted `#![no_std]` `noble-verify-core` SP 800-208 LMS/HSS + `.npkg` binary container verifier out of `noble-pcc`; net -95,438 / -85.08% from Wave 1)
+#     -> 16,463 (Zero-Proof-Loss Cleanup Wave: deduplicated `pqc_lms` facade & hex helpers onto `noble-verify-core`; net -95,708 / -85.32% from Wave 1))
+PCC_LOC_CEILING=16463
 PCC_LOC_EXIT=0
 PCC_LOC_SUMMARY=$(python3 - "$PCC_LOC_CEILING" <<'PY'
 import glob, sys
