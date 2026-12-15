@@ -1092,7 +1092,7 @@ ${verifyModuleCalls}
           }
           {
             name = "NobleRewriteTraceExt";
-            minDecls = 19;
+            minDecls = 21;
             theorems = [
               "NobleRewriteTraceExt.totalCertifiedRewriteRuleCount_ge_20"
               "NobleRewriteTraceExt.replayExtRewriteTrace_sound"
@@ -1104,6 +1104,7 @@ ${verifyModuleCalls}
               "NobleRewriteTraceExt.neg_ext_secret_branch_rejected"
               "NobleRewriteTraceExt.neg_ext_secret_load_addr_rejected"
               "NobleRewriteTraceExt.neg_ext_secret_store_addr_rejected"
+              "NobleRewriteTraceExt.neg_ext_addImm_overflow_rejected"
             ];
           }
         ];
