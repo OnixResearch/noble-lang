@@ -1,0 +1,37 @@
+= Proof-Carrying Derivations (`drvcs` Adaptation): `NobleRecipeV1`, 4-Layer Semantic Early Cutoff, Mantle Recipe Cache & Proved Rewrite Traces
+:scope: noble
+:date: 2026-12-15
+:status: verified
+
+== 1. Summary
+
+Adapted Farid Zakaria's purely functional version control (`drvcs`) concepts into Noble as **Proof-Carrying Derivations**: pure `#![no_std]` content-addressed transformation recipes (`NobleRecipeV1`), a 4-layer Semantic Early Cutoff engine, typed `.nssa` alpha-rename refactors with fail-closed stale-caller detection, Mantle `castore` recipe-indexed realization caching, standing multi-target recipe replay (`noble recipe`), and 5 Lean 4.35-proved length-changing rewrite-trace rules with a separate constant-time gate (`NobleRewriteTraceSem.lean`).
+
+== 2. Delivered Components
+
+=== Track 1 — `#![no_std]` `NobleRecipeV1`, 4-Layer Semantic Early Cutoff & Mantle Recipe Cache
+* `crates/noble-verify-core/src/recipe.rs`: pure `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, `0 #[allow]`, `0` `..` wildcards, `0` `Deserialize` derives (`mini_json` strict parser).
+  - Defines `NobleRecipeV1` (`noble-recipe/v1`, 8 closed `RecipeTransformKind` variants, canonical `recipe_blake3`), `verify_replayed_output`, 4-layer `evaluate_semantic_early_cutoff` (`AstAlphaIdenticalSkipAll`, `ContractPreservedReuseCallers`, `ContractPreservedNewAbi`, `FullReverifyRequired`), fail-closed `verify_caller_import_compatibility`, and token-boundary-safe `alpha_rename_nssa_ident` + `compute_alpha_canonical_ssa_blake3`.
+* `crates/noble-store-core/src/{mantle_compat.rs,mantle_adapter.rs}` + `tests/mantle_recipe_cutoff.rs`:
+  - Added `MantlePayloadKind::{RecipeManifest, RecipeRealization}`, `MantleRecipeCachePointer`, and `MantleFsStore::{put_recipe_realization, get_recipe_realization}` storing tiny recipes + auto-chunked realizations in `mantle/castore/<64-hex>/{content, node.postcard}` with live `casita-trusted-public-keys` + full BLAKE3 re-verification on every read (strictly a reproducible artifact cache — zero execution-admission authority).
+
+=== Track 2 — Proved Rewrite-Trace Rules, Constant-Time Gate & Alpha-Refactor Theorem (`verification/gpu-lower/proofs/NobleRewriteTraceSem.lean`)
+* Pure Lean 4.35 (`31` exported theorems, `0 sorryAx`, `0 bv_decide`, axioms strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0` duplicate core types):
+  - Proved 5 length-changing rewrite rules once in Lean: `rule1_compact_shift_one` (`4->3 B`), `rule2_dead_self_mov_elim` (`3->0 B`), `rule3_double_bswap64_cancel` (`6->0 B`), `rule4_rotate64_fuse` (`14->4 B`), `rule5_redundant_zext32_elim` (`-3 B`).
+  - Proved compositional trace soundness (`replayRewriteTrace_sound`: functional equivalence + monotonic instruction/byte shrinkage), separate final-program constant-time gate (`checkProgramCT_sound`, positive 5-rule `42 B -> 19 B` witness `positive_multi_rule_rewrite_and_ct_sound`, fail-closed functionally-equivalent secret-branch & secret-address rejections `neg_secret_branch_rewrite_rejected` / `neg_secret_addr_rewrite_rejected`), and Semantic Early Cutoff Level 1 (`alphaRefactor_preserves_eval_and_spec`).
+* Verified cold in `nix flake check --offline` (`lean-triple-kernel-native-ext-aarch64`): `nanoda_bin` 8 MiB (`4,899` decls), `con-ron --verified --jobs=1` (`4,487` decls), `leanchecker-paranoid --fresh`.
+
+=== Track 3 — Standing Multi-Target Recipe Runner & `noble recipe` CLI
+* `crates/noble-lower/src/recipe_runner.rs` + `tests/recipe_standing_replay.rs`: strictly untrusted standing recipe runner (`compiler_trust_role: "untrusted"`, `execution_admitted: false`) executing `AstAlphaRefactor`, `LowerAarch64Lap`, `LowerX86Regalloc`, `GenerateWordTable`, `PackFatNpkgV2`, and `replay_standing_branch` with fail-closed stale-caller rejection (`E_RECIPE_STALE_CALLER_CONTRACT`).
+* `crates/noble-tools/src/bin/noble.rs` + `tests/noble_cli_smoke.rs`: added `noble recipe inspect | cutoff | verify | replay-alpha` (`O_NOFOLLOW` bounded regular-file I/O) and registered `noble-recipe/v1` in `noble schemas` (`7/7` frozen golden schemas).
+
+== 3. Verification & Flake Caching Proof
+
+* **Per-Check `fileset` Caching Demonstrated Live:** Adding `NobleRewriteTraceSem.lean` rebuilt ONLY `lean-triple-kernel-native-ext-aarch64` while `lean-triple-kernel-master`, `lean-triple-kernel-universal`, and `lean-triple-kernel-pqc-cnsa2` stayed **100% cached** in Nix!
+* **Independent Read-Only Adversarial Gate (`gate-recipes`, `gemini-4-hydrogen-xhigh`):** **`VERDICT: PASS`** (`0` P0, `0` P1).
+* **`nix flake check --offline -L`:** **8/8 PASS** (incl. `NobleRewriteTraceSem` triple-kernel replay, `recipe_standing_replay`, `mantle_recipe_cutoff`, `noble_cli_smoke`).
+* **`./scripts/verify-verus.sh`:** **532 verified, 0 errors**.
+* **`./scripts/check-zero-posix.sh`:** **7/7 PASS**.
+* **`./scripts/check-tcb-hygiene.sh`:** **12/12 PASS** (`noble-pcc prod_loc=16359 <= 16463`).
+
+Upstream Friction: kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news bots.claims fallback claim with RFC 3339 UTC ETA and clean RELEASE upon completion

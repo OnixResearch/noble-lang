@@ -402,9 +402,9 @@ EOF
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
             -p noble-tools --lib --test noble_cli_smoke
 
-          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E ==="
+          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + Standing Recipes ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential --test aarch64_lower_e2e
+            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential --test aarch64_lower_e2e --test recipe_standing_replay
 
           GATES_BIN="$PWD/$RELEASE_DIR/noble-ci-gates"
           LOWER_BIN="$PWD/$RELEASE_DIR/noble-lower"
@@ -1072,6 +1072,20 @@ ${verifyModuleCalls}
               "Aarch64LowerRefinement.a64_fnv1a_tamper_1bit_rejected"
               "Aarch64LowerRefinement.a64_chacha20_tamper_1bit_rejected"
               "Aarch64LowerRefinement.a64_callee_saved_x19_clobber_rejected"
+            ];
+          }
+          {
+            name = "NobleRewriteTraceSem";
+            minDecls = 25;
+            theorems = [
+              "NobleRewriteTrace.replayRewriteTrace_sound"
+              "NobleRewriteTrace.checkProgramCT_sound"
+              "NobleRewriteTrace.positive_multi_rule_rewrite_and_ct_sound"
+              "NobleRewriteTrace.length_changing_rewrite_alters_fetch_trace"
+              "NobleRewriteTrace.neg_secret_branch_rewrite_rejected"
+              "NobleRewriteTrace.neg_secret_addr_rewrite_rejected"
+              "NobleRewriteTrace.alphaRefactor_preserves_eval_and_spec"
+              "NobleRewriteTrace.demoAlphaRefactor_transfers_spec"
             ];
           }
         ];
