@@ -10,10 +10,12 @@ use noble_embed::npkg::{
     E_NPKG_RECIPE_MISSING_FIELD, E_NPKG_RECIPE_SLICE_MISMATCH,
     E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
 };
+use noble_verify_core::npkg_recipe::E_NPKG_RECIPE_MISSING_SLICE;
 use noble_verify_core::npkg_core::{
     NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE, NPKG_FLAG_ELF_DYN,
     NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
-    NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION_V2,
+    NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION,
+    NPKG_VERSION_V2,
 };
 use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_core::recipe::{
@@ -481,4 +483,241 @@ fn legacy_npkg_without_provenance_fails_upgrade_gate_while_legacy_loader_remains
         evaluate_npkg_upgrade_compatibility(&legacy_npkg, &provenanced_npkg, &contract_hex)
             .expect_err("legacy old_npkg without provenance must fail upgrade gate");
     assert_eq!(err_old_legacy.code, E_NPKG_RECIPE_MISSING_FIELD);
+}
+
+#[test]
+fn gate_p0_regressions_mutated_header_abi_dropped_isa_slice_split_brain_and_empty_v1_fail_closed() {
+    let spec_id = h_bytes(b"upgrade-test/spec/p0-reg");
+    let contract_a = h_bytes(b"upgrade-test/contract/p0-reg-a");
+    let contract_b = h_bytes(b"upgrade-test/contract/p0-reg-b");
+    let contract_a_hex = encode_hex(&contract_a);
+    let contract_b_hex = encode_hex(&contract_b);
+    let abi_a = h_bytes(b"upgrade-test/abi/p0-reg-a");
+    let abi_b = h_bytes(b"upgrade-test/abi/p0-reg-b");
+    let abi_a_hex = encode_hex(&abi_a);
+    let tc = h_hex(b"upgrade-test/toolchain/p0-reg");
+    let ssa = h_hex(b"upgrade-test/ssa/p0-reg");
+
+    let x86_slice = b"\x7fELF-NOBLE-X86-p0-reg";
+    let arm_slice = b"\x7fELF-NOBLE-A64-p0-reg";
+    let (old_npkg, old_prov) =
+        build_provenanced_fat_npkg(spec_id, contract_a, abi_a, &ssa, &tc, x86_slice, arm_slice);
+
+    // 1. P0-2: Mutated header abi_id while retaining stale provenance MUST fail closed before mmap(PROT_EXEC)!
+    let stale_meta = format!(
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+        old_prov.to_canonical_json()
+    );
+    let mut_abi_npkg = assemble_fat_npkg_v2(
+        spec_id,
+        contract_a,
+        abi_b,
+        stale_meta.as_bytes(),
+        x86_slice,
+        arm_slice,
+    );
+    let err_mut_abi =
+        require_hotswap_compatible_npkg_upgrade(&old_npkg, &mut_abi_npkg, &contract_a_hex)
+            .expect_err("mutated header abi_id must fail closed before hotswap");
+    assert_eq!(err_mut_abi.code, E_NPKG_RECIPE_SLICE_MISMATCH);
+
+    // 2. P0-1: Split-brain multi-ISA contract_id in metadata provenance fails closed before hotswap!
+    let mut split_prov = old_prov.clone();
+    split_prov.slice_recipes[1].recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: ssa.clone(),
+        parent_canonical_ssa_blake3: ssa.clone(),
+        parent_contract_id: contract_b_hex.clone(),
+        parent_abi_id: abi_a_hex.clone(),
+        pinned_toolchain_blake3: tc.clone(),
+        transform: RecipeTransformKind::LowerAarch64Lap,
+        rule_hashes: Vec::new(),
+        params_canonical_json: r#"{"kernel":"a64_cap_attenuate"}"#.to_string(),
+        expected_output_blake3: blake3::hash(arm_slice).to_hex().to_string(),
+        expected_canonical_ssa_blake3: ssa.clone(),
+        expected_contract_id: contract_b_hex,
+        expected_abi_id: abi_a_hex.clone(),
+    })
+    .expect("arm split recipe");
+    split_prov.provenance_blake3 = split_prov.recompute_provenance_blake3();
+    let split_meta = format!(
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+        split_prov.to_canonical_json()
+    );
+    let split_npkg = assemble_fat_npkg_v2(
+        spec_id,
+        contract_a,
+        abi_a,
+        split_meta.as_bytes(),
+        x86_slice,
+        arm_slice,
+    );
+    let err_split =
+        require_hotswap_compatible_npkg_upgrade(&old_npkg, &split_npkg, &contract_a_hex)
+            .expect_err("split-brain multi-ISA contract_id must fail closed");
+    assert_eq!(err_split.code, E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE);
+
+    // 3. P0-3: Dropping aarch64-neon slice from a 2-ISA fat .npkg -> ReverifyTargetAbiOnly
+    //    and rejected fail-closed by require_hotswap_compatible_npkg_upgrade!
+    let nfat_x86_only = build_nfat_payload(&[(NpkgCoreIsaProfile::X86_64Baseline, x86_slice)]);
+    let x86_only_pkg_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: ssa.clone(),
+        parent_canonical_ssa_blake3: ssa.clone(),
+        parent_contract_id: contract_a_hex.clone(),
+        parent_abi_id: abi_a_hex.clone(),
+        pinned_toolchain_blake3: tc.clone(),
+        transform: RecipeTransformKind::PackFatNpkgV2,
+        rule_hashes: Vec::new(),
+        params_canonical_json: r#"{"symbol":"noble_mix"}"#.to_string(),
+        expected_output_blake3: blake3::hash(&nfat_x86_only).to_hex().to_string(),
+        expected_canonical_ssa_blake3: ssa.clone(),
+        expected_contract_id: contract_a_hex.clone(),
+        expected_abi_id: abi_a_hex.clone(),
+    })
+    .expect("x86 only pkg recipe");
+    let x86_only_prov = NpkgRecipeProvenanceV1::build(
+        x86_only_pkg_recipe,
+        vec![old_prov.slice_recipes[0].clone()],
+    )
+    .expect("x86 only prov");
+    let x86_only_meta = format!(
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+        x86_only_prov.to_canonical_json()
+    );
+    // Assemble 1-slice fat v2 container
+    let exec_1 = [0x90u8, 0x90, 0x90, 0xc3];
+    let sym_1 = make_symtab_entry("noble_mix", 0, 4, 8, "x86_64-baseline");
+    let mut dropped_npkg = vec![0u8; NPKG_HEADER_SIZE];
+    let symtab_off = dropped_npkg.len() as u64;
+    dropped_npkg.extend_from_slice(&sym_1);
+    let metadata_off = align_up(dropped_npkg.len(), 8);
+    dropped_npkg.resize(metadata_off, 0);
+    dropped_npkg.extend_from_slice(x86_only_meta.as_bytes());
+    let exec_off = align_up(dropped_npkg.len(), NPKG_PAGE_SIZE as usize);
+    dropped_npkg.resize(exec_off, 0);
+    dropped_npkg.extend_from_slice(&exec_1);
+    let payload_off = align_up(dropped_npkg.len(), NPKG_PAGE_SIZE as usize);
+    dropped_npkg.resize(payload_off, 0);
+    dropped_npkg.extend_from_slice(&nfat_x86_only);
+    let total_len = dropped_npkg.len() as u64;
+    let flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN | NPKG_FLAG_FAT_MULTI_ISA;
+    let payload_b3 = *blake3::hash(&nfat_x86_only).as_bytes();
+    let symtab_b3 = *blake3::hash(&sym_1).as_bytes();
+    let meta_b3 = *blake3::hash(x86_only_meta.as_bytes()).as_bytes();
+    let exec_b3 = *blake3::hash(&exec_1).as_bytes();
+    let empty_b3 = *blake3::hash(&[]).as_bytes();
+    dropped_npkg[0..8].copy_from_slice(&NPKG_MAGIC_V2);
+    dropped_npkg[8..12].copy_from_slice(&NPKG_VERSION_V2.to_le_bytes());
+    dropped_npkg[12..16].copy_from_slice(&flags.to_le_bytes());
+    dropped_npkg[16..48].copy_from_slice(&spec_id);
+    dropped_npkg[48..80].copy_from_slice(&contract_a);
+    dropped_npkg[80..112].copy_from_slice(&abi_a);
+    dropped_npkg[112..144].copy_from_slice(&payload_b3);
+    dropped_npkg[144..152].copy_from_slice(&symtab_off.to_le_bytes());
+    dropped_npkg[152..156].copy_from_slice(&1u32.to_le_bytes());
+    dropped_npkg[156..160].copy_from_slice(&(NPKG_SYMTAB_ENTRY_SIZE as u32).to_le_bytes());
+    dropped_npkg[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+    dropped_npkg[168..176].copy_from_slice(&(x86_only_meta.len() as u64).to_le_bytes());
+    dropped_npkg[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+    dropped_npkg[184..192].copy_from_slice(&(nfat_x86_only.len() as u64).to_le_bytes());
+    dropped_npkg[192..200].copy_from_slice(&(exec_off as u64).to_le_bytes());
+    dropped_npkg[200..208].copy_from_slice(&(exec_1.len() as u64).to_le_bytes());
+    dropped_npkg[240..248].copy_from_slice(&total_len.to_le_bytes());
+    dropped_npkg[256..288].copy_from_slice(&symtab_b3);
+    dropped_npkg[288..320].copy_from_slice(&meta_b3);
+    dropped_npkg[320..352].copy_from_slice(&payload_b3);
+    dropped_npkg[352..384].copy_from_slice(&exec_b3);
+    dropped_npkg[384..416].copy_from_slice(&empty_b3);
+    dropped_npkg[416..448].copy_from_slice(&empty_b3);
+    let hdr_b3 = *blake3::hash(&dropped_npkg[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    dropped_npkg[480..512].copy_from_slice(&hdr_b3);
+
+    let dropped_eval =
+        evaluate_npkg_upgrade_compatibility(&old_npkg, &dropped_npkg, &contract_a_hex)
+            .expect("dropping ISA slice returns ReverifyTargetAbiOnly");
+    assert_eq!(
+        dropped_eval.diff.removed_isa_profiles,
+        vec!["aarch64-neon".to_string()]
+    );
+    assert_eq!(
+        dropped_eval.decision,
+        NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+            contract_id: contract_a_hex.clone(),
+            old_abi_id: abi_a_hex.clone(),
+            new_abi_id: abi_a_hex.clone(),
+        }
+    );
+    let err_dropped =
+        require_hotswap_compatible_npkg_upgrade(&old_npkg, &dropped_npkg, &contract_a_hex)
+            .expect_err("dropping ISA slice must be rejected by require_hotswap_compatible_npkg_upgrade");
+    assert_eq!(err_dropped.code, E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE);
+
+    // 4. P0-2: SingleIsaV1 container with empty `slice_recipes: []` fails closed with E_NPKG_RECIPE_MISSING_SLICE!
+    let v1_payload = b"\x7fELF-single-isa-v1-empty-slices";
+    let v1_pkg_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: ssa.clone(),
+        parent_canonical_ssa_blake3: ssa.clone(),
+        parent_contract_id: contract_a_hex.clone(),
+        parent_abi_id: abi_a_hex.clone(),
+        pinned_toolchain_blake3: tc,
+        transform: RecipeTransformKind::LowerX86Regalloc,
+        rule_hashes: Vec::new(),
+        params_canonical_json: r#"{"symbol":"noble_mix"}"#.to_string(),
+        expected_output_blake3: blake3::hash(v1_payload).to_hex().to_string(),
+        expected_canonical_ssa_blake3: ssa,
+        expected_contract_id: contract_a_hex.clone(),
+        expected_abi_id: abi_a_hex,
+    })
+    .expect("v1 pkg recipe");
+    let v1_empty_prov =
+        NpkgRecipeProvenanceV1::build(v1_pkg_recipe, Vec::new()).expect("v1 empty prov");
+    let v1_empty_meta = format!(
+        "{{\"schema\":\"npkg-metadata/v1\",\"recipe_provenance\":{}}}",
+        v1_empty_prov.to_canonical_json()
+    );
+    let mut v1_npkg = vec![0u8; NPKG_HEADER_SIZE];
+    let v1_sym_off = v1_npkg.len() as u64;
+    v1_npkg.extend_from_slice(&sym_1);
+    let v1_meta_off = align_up(v1_npkg.len(), 8);
+    v1_npkg.resize(v1_meta_off, 0);
+    v1_npkg.extend_from_slice(v1_empty_meta.as_bytes());
+    let v1_exec_off = align_up(v1_npkg.len(), NPKG_PAGE_SIZE as usize);
+    v1_npkg.resize(v1_exec_off, 0);
+    v1_npkg.extend_from_slice(&exec_1);
+    let v1_pay_off = align_up(v1_npkg.len(), NPKG_PAGE_SIZE as usize);
+    v1_npkg.resize(v1_pay_off, 0);
+    v1_npkg.extend_from_slice(v1_payload);
+    let v1_total = v1_npkg.len() as u64;
+    let v1_flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN;
+    let v1_pay_b3 = *blake3::hash(v1_payload).as_bytes();
+    let v1_meta_b3 = *blake3::hash(v1_empty_meta.as_bytes()).as_bytes();
+    v1_npkg[0..8].copy_from_slice(&NPKG_MAGIC);
+    v1_npkg[8..12].copy_from_slice(&NPKG_VERSION.to_le_bytes());
+    v1_npkg[12..16].copy_from_slice(&v1_flags.to_le_bytes());
+    v1_npkg[16..48].copy_from_slice(&spec_id);
+    v1_npkg[48..80].copy_from_slice(&contract_a);
+    v1_npkg[80..112].copy_from_slice(&abi_a);
+    v1_npkg[112..144].copy_from_slice(&v1_pay_b3);
+    v1_npkg[144..152].copy_from_slice(&v1_sym_off.to_le_bytes());
+    v1_npkg[152..156].copy_from_slice(&1u32.to_le_bytes());
+    v1_npkg[156..160].copy_from_slice(&(NPKG_SYMTAB_ENTRY_SIZE as u32).to_le_bytes());
+    v1_npkg[160..168].copy_from_slice(&(v1_meta_off as u64).to_le_bytes());
+    v1_npkg[168..176].copy_from_slice(&(v1_empty_meta.len() as u64).to_le_bytes());
+    v1_npkg[176..184].copy_from_slice(&(v1_pay_off as u64).to_le_bytes());
+    v1_npkg[184..192].copy_from_slice(&(v1_payload.len() as u64).to_le_bytes());
+    v1_npkg[192..200].copy_from_slice(&(v1_exec_off as u64).to_le_bytes());
+    v1_npkg[200..208].copy_from_slice(&(exec_1.len() as u64).to_le_bytes());
+    v1_npkg[240..248].copy_from_slice(&v1_total.to_le_bytes());
+    v1_npkg[256..288].copy_from_slice(&symtab_b3);
+    v1_npkg[288..320].copy_from_slice(&v1_meta_b3);
+    v1_npkg[320..352].copy_from_slice(&v1_pay_b3);
+    v1_npkg[352..384].copy_from_slice(&exec_b3);
+    v1_npkg[384..416].copy_from_slice(&empty_b3);
+    v1_npkg[416..448].copy_from_slice(&empty_b3);
+    let v1_hdr_b3 = *blake3::hash(&v1_npkg[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    v1_npkg[480..512].copy_from_slice(&v1_hdr_b3);
+
+    let err_v1_empty =
+        require_hotswap_compatible_npkg_upgrade(&old_npkg, &v1_npkg, &contract_a_hex)
+            .expect_err("SingleIsaV1 with empty slice_recipes must fail closed");
+    assert_eq!(err_v1_empty.code, E_NPKG_RECIPE_MISSING_SLICE);
 }

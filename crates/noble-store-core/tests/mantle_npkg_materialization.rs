@@ -652,11 +652,20 @@ fn mix_words(%a: u64, %b: u64) -> u64 {
     );
 
     // 4f. Tampered slice digest inside .npkg provenance (wrong slice_exec_blake3 vs actual NFAT slice) fails closed!
+    let forged_x86_bytes = b"forged-x86-slice-digest";
     let bad_s_x86 = NpkgSliceRecipeEntry::new(
         "x86_64-baseline",
-        h(b"forged-x86-slice-digest"),
+        h(forged_x86_bytes),
         bundle.x86_slice.len() as u64,
-        bundle.provenance.slice_recipes[0].recipe.clone(),
+        mk_recipe(
+            &orig_canon,
+            &orig_canon,
+            &bundle.recipe.expected_contract_id,
+            &bundle.recipe.expected_abi_id,
+            RecipeTransformKind::LowerX86Regalloc,
+            Vec::new(),
+            forged_x86_bytes,
+        ),
     )
     .expect("bad x86 entry");
     let bad_prov = NpkgRecipeProvenanceV1::build(
@@ -903,6 +912,258 @@ fn mantle_npkg_single_isa_v1_roundtrip_and_thin_fetch() {
         .expect("fetch thin v1");
     assert_eq!(thin.slice_bytes, exec_v1);
     assert!(thin.compact_witness_bytes.is_none());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mantle_npkg_gate_regressions_outer_recipe_binding_header_tamper_and_escaped_compact_witness() {
+    let (dir, mut store) = open_store("gate-regressions", MantleStoreBackend::Casita);
+    let canon_ssa = h(b"mantle-gate-reg/ssa");
+    let bundle = build_fat_v2_bundle_for_ssa(&canon_ssa, true);
+
+    // 1. Mismatched outer recipe expected_contract_id fails closed!
+    let wrong_contract_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &h(b"wrong-outer-contract-id"),
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &bundle.npkg_bytes,
+    );
+    let err_contract = store
+        .put_npkg_recipe_realization(&wrong_contract_recipe, &bundle.npkg_bytes)
+        .expect_err("mismatched outer expected_contract_id must fail closed");
+    assert!(
+        err_contract.to_string().contains("expected_contract_id"),
+        "expected outer contract mismatch error, got: {err_contract}"
+    );
+
+    // 2. Mismatched outer recipe expected_abi_id fails closed!
+    let wrong_abi_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &bundle.recipe.expected_contract_id,
+        &h(b"wrong-outer-abi-id"),
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &bundle.npkg_bytes,
+    );
+    let err_abi = store
+        .put_npkg_recipe_realization(&wrong_abi_recipe, &bundle.npkg_bytes)
+        .expect_err("mismatched outer expected_abi_id must fail closed");
+    assert!(
+        err_abi.to_string().contains("expected_abi_id"),
+        "expected outer abi mismatch error, got: {err_abi}"
+    );
+
+    // 3. Mismatched outer recipe expected_canonical_ssa_blake3 fails closed!
+    let wrong_ssa = h(b"wrong-outer-ssa");
+    let wrong_ssa_recipe = mk_recipe(
+        &wrong_ssa,
+        &wrong_ssa,
+        &bundle.recipe.expected_contract_id,
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &bundle.npkg_bytes,
+    );
+    let err_ssa = store
+        .put_npkg_recipe_realization(&wrong_ssa_recipe, &bundle.npkg_bytes)
+        .expect_err("mismatched outer expected_canonical_ssa_blake3 must fail closed");
+    assert!(
+        err_ssa
+            .to_string()
+            .contains("expected_canonical_ssa_blake3"),
+        "expected outer ssa mismatch error, got: {err_ssa}"
+    );
+
+    // Helper to build a fat v2 .npkg with custom header abi_id or custom witness bytes.
+    let nfat = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Baseline, &bundle.x86_slice),
+        (NpkgCoreIsaProfile::Aarch64Neon, &bundle.arm_slice),
+    ]);
+    let mut exec_v2 = vec![0u8; 4096 + 8];
+    exec_v2[0..4].copy_from_slice(&[0x90, 0x90, 0x90, 0xC3]);
+    exec_v2[4096..4104].copy_from_slice(&[0x1F, 0x20, 0x03, 0xD5, 0xC0, 0x03, 0x5F, 0xD6]);
+    let mut symtab_v2 = Vec::new();
+    symtab_v2.extend_from_slice(&make_symtab_entry("noble_fn", 0, 4, 16, "x86_64-baseline"));
+    symtab_v2.extend_from_slice(&make_symtab_entry("noble_fn", 4096, 8, 16, "aarch64-neon"));
+    let meta_v2 = format!(
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+        bundle.provenance.to_canonical_json()
+    );
+
+    // 4. Mutated container header abi_id with stale provenance fails closed!
+    let mut_abi_npkg = build_npkg_fixture(NpkgFixtureArgs {
+        magic: NPKG_MAGIC_V2,
+        version: NPKG_VERSION_V2,
+        extra_flags: NPKG_FLAG_FAT_MULTI_ISA,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x99u8; 32],
+        symtab: &symtab_v2,
+        symtab_count: 2,
+        metadata: meta_v2.as_bytes(),
+        exec_text: &exec_v2,
+        payload: &nfat,
+        witness: &[],
+    });
+    let mut_abi_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &bundle.recipe.expected_contract_id,
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &mut_abi_npkg,
+    );
+    let err_hdr_abi = store
+        .put_npkg_recipe_realization(&mut_abi_recipe, &mut_abi_npkg)
+        .expect_err("mutated header abi_id must fail closed");
+    assert!(
+        err_hdr_abi
+            .to_string()
+            .contains("E_NPKG_RECIPE_SLICE_MISMATCH"),
+        "expected E_NPKG_RECIPE_SLICE_MISMATCH on mutated header abi_id, got: {err_hdr_abi}"
+    );
+
+    // 5. P1-2: JSON-escaped `\u006eoble-npkg-compact-witness/v1` with tampered digest MUST fail closed (never Ok(None))!
+    let cw_json = bundle.compact_witness.to_canonical_json();
+    let escaped_tampered_cw = cw_json
+        .replacen(
+            "\"schema\":\"noble-npkg-compact-witness/v1\"",
+            "\"schema\":\"\\u006eoble-npkg-compact-witness/v1\"",
+            1,
+        )
+        .replace(&bundle.compact_witness.witness_blake3, &"00".repeat(32));
+    let escaped_cw_npkg = build_npkg_fixture(NpkgFixtureArgs {
+        magic: NPKG_MAGIC_V2,
+        version: NPKG_VERSION_V2,
+        extra_flags: NPKG_FLAG_FAT_MULTI_ISA,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        symtab: &symtab_v2,
+        symtab_count: 2,
+        metadata: meta_v2.as_bytes(),
+        exec_text: &exec_v2,
+        payload: &nfat,
+        witness: escaped_tampered_cw.as_bytes(),
+    });
+    let escaped_cw_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &bundle.recipe.expected_contract_id,
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &escaped_cw_npkg,
+    );
+    let err_escaped = store
+        .put_npkg_recipe_realization(&escaped_cw_recipe, &escaped_cw_npkg)
+        .expect_err("JSON-escaped compact witness with tampered digest must fail closed");
+    assert!(
+        err_escaped
+            .to_string()
+            .contains("embedded compact witness failed strict verification"),
+        "expected compact witness failure, got: {err_escaped}"
+    );
+
+    // 6. P1-2: Truncated/corrupted JSON witness starting with `{` MUST fail closed (never Ok(None))!
+    let truncated_json = br#"{"schema":"noble-npkg-compact-witness/v1","witness_kind":"#;
+    let truncated_npkg = build_npkg_fixture(NpkgFixtureArgs {
+        magic: NPKG_MAGIC_V2,
+        version: NPKG_VERSION_V2,
+        extra_flags: NPKG_FLAG_FAT_MULTI_ISA,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        symtab: &symtab_v2,
+        symtab_count: 2,
+        metadata: meta_v2.as_bytes(),
+        exec_text: &exec_v2,
+        payload: &nfat,
+        witness: truncated_json,
+    });
+    let truncated_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &bundle.recipe.expected_contract_id,
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &truncated_npkg,
+    );
+    assert!(
+        store
+            .put_npkg_recipe_realization(&truncated_recipe, &truncated_npkg)
+            .is_err(),
+        "truncated JSON witness starting with `{{` must fail closed"
+    );
+
+    // 7. P1-2: Duplicate-key schema smuggling (`compact` then `other`) MUST fail closed!
+    let dup_schema_witness = br#"{"schema":"noble-npkg-compact-witness/v1","schema":"noble-option-b-bundle/v1"}"#;
+    let dup_schema_npkg = build_npkg_fixture(NpkgFixtureArgs {
+        magic: NPKG_MAGIC_V2,
+        version: NPKG_VERSION_V2,
+        extra_flags: NPKG_FLAG_FAT_MULTI_ISA,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        symtab: &symtab_v2,
+        symtab_count: 2,
+        metadata: meta_v2.as_bytes(),
+        exec_text: &exec_v2,
+        payload: &nfat,
+        witness: dup_schema_witness,
+    });
+    let dup_schema_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &bundle.recipe.expected_contract_id,
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &dup_schema_npkg,
+    );
+    assert!(
+        store
+            .put_npkg_recipe_realization(&dup_schema_recipe, &dup_schema_npkg)
+            .is_err(),
+        "duplicate-key schema smuggling in witness must fail closed"
+    );
+
+    // 8. Positive control: legacy non-compact JSON witness with a different valid schema still succeeds with has_compact_witness=false!
+    let legacy_optb_json = br#"{"schema":"noble-option-b-export-bundle/v1","format":"legacy"}"#;
+    let legacy_wit_npkg = build_npkg_fixture(NpkgFixtureArgs {
+        magic: NPKG_MAGIC_V2,
+        version: NPKG_VERSION_V2,
+        extra_flags: NPKG_FLAG_FAT_MULTI_ISA,
+        spec_id: [0x11u8; 32],
+        contract_id: [0x22u8; 32],
+        abi_id: [0x33u8; 32],
+        symtab: &symtab_v2,
+        symtab_count: 2,
+        metadata: meta_v2.as_bytes(),
+        exec_text: &exec_v2,
+        payload: &nfat,
+        witness: legacy_optb_json,
+    });
+    let legacy_wit_recipe = mk_recipe(
+        &canon_ssa,
+        &canon_ssa,
+        &bundle.recipe.expected_contract_id,
+        &bundle.recipe.expected_abi_id,
+        RecipeTransformKind::PackFatNpkgV2,
+        Vec::new(),
+        &legacy_wit_npkg,
+    );
+    let legacy_summary = store
+        .put_npkg_recipe_realization(&legacy_wit_recipe, &legacy_wit_npkg)
+        .expect("legacy non-compact JSON witness with distinct schema succeeds");
+    assert!(!legacy_summary.has_compact_witness);
 
     let _ = fs::remove_dir_all(&dir);
 }

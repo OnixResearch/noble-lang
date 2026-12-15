@@ -1492,14 +1492,22 @@ fn freeze_npkg_recipe_provenance_v1_golden_and_fail_closed_controls() {
     // 8. > 16 slices
     let mut over_slices = Vec::with_capacity(MAX_NPKG_PROVENANCE_SLICES + 1);
     for idx in 0..=MAX_NPKG_PROVENANCE_SLICES {
+        let slice_hex = blake3::hash(format!("s-{idx}").as_bytes())
+            .to_hex()
+            .to_string();
         over_slices.push(
             NpkgSliceRecipeEntry::new(
                 format!("isa-freeze-{idx}"),
-                blake3::hash(format!("s-{idx}").as_bytes())
-                    .to_hex()
-                    .to_string(),
+                slice_hex.clone(),
                 16,
-                pkg_recipe.clone(),
+                mk_freeze_recipe(
+                    &ssa_hex,
+                    &contract_hex,
+                    &abi_hex,
+                    RecipeTransformKind::LowerX86Regalloc,
+                    Vec::new(),
+                    &slice_hex,
+                ),
             )
             .expect("entry"),
         );
@@ -1520,8 +1528,21 @@ fn freeze_npkg_recipe_provenance_v1_golden_and_fail_closed_controls() {
             .code,
         E_NPKG_RECIPE_MISSING_SLICE
     );
-    let extra_entry = NpkgSliceRecipeEntry::new("wasm32", "77".repeat(32), 12, pkg_recipe.clone())
-        .expect("extra entry");
+    let extra_hex = "77".repeat(32);
+    let extra_entry = NpkgSliceRecipeEntry::new(
+        "wasm32",
+        extra_hex.clone(),
+        12,
+        mk_freeze_recipe(
+            &ssa_hex,
+            &contract_hex,
+            &abi_hex,
+            RecipeTransformKind::SpecializePolicy,
+            Vec::new(),
+            &extra_hex,
+        ),
+    )
+    .expect("extra entry");
     let extra = NpkgRecipeProvenanceV1::build(
         pkg_recipe.clone(),
         vec![s_x86.clone(), s_arm.clone(), extra_entry],
@@ -1822,8 +1843,88 @@ fn freeze_npkg_compact_witness_v1_and_upgrade_gate_fail_closed() {
     )
     .expect("old prov");
 
-    // Upgraded: x86_64-avx2 shrunk by 12 B (contract preserved), wasm32 removed, aarch64-neon added.
+    // Upgraded (preserving wasm32 + adding aarch64-neon): HotSwapCallersUnaffected
     let new_prov_hotswap = NpkgRecipeProvenanceV1::build(
+        mk_freeze_recipe(
+            &ssa2,
+            &c1,
+            &abi1,
+            RecipeTransformKind::PeepholeRewriteTrace,
+            vec!["91".repeat(32)],
+            &"88".repeat(32),
+        ),
+        vec![
+            NpkgSliceRecipeEntry::new(
+                "x86_64-avx2",
+                "b1".repeat(32),
+                52,
+                mk_freeze_recipe(
+                    &ssa2,
+                    &c1,
+                    &abi1,
+                    RecipeTransformKind::PeepholeRewriteTrace,
+                    vec!["91".repeat(32)],
+                    &"b1".repeat(32),
+                ),
+            )
+            .expect("new x86"),
+            NpkgSliceRecipeEntry::new(
+                "wasm32",
+                "a2".repeat(32),
+                40,
+                mk_freeze_recipe(
+                    &ssa1,
+                    &c1,
+                    &abi1,
+                    RecipeTransformKind::SpecializePolicy,
+                    Vec::new(),
+                    &"a2".repeat(32),
+                ),
+            )
+            .expect("kept wasm"),
+            NpkgSliceRecipeEntry::new(
+                "aarch64-neon",
+                "b2".repeat(32),
+                48,
+                mk_freeze_recipe(
+                    &ssa2,
+                    &c1,
+                    &abi2,
+                    RecipeTransformKind::LowerAarch64Lap,
+                    Vec::new(),
+                    &"b2".repeat(32),
+                ),
+            )
+            .expect("new arm"),
+        ],
+    )
+    .expect("new hotswap prov");
+
+    let diff_hotswap = diff_npkg_provenance(&old_prov, &new_prov_hotswap).expect("diff hotswap");
+    assert_eq!(
+        diff_hotswap.added_isa_profiles,
+        vec!["aarch64-neon".to_string()]
+    );
+    assert!(diff_hotswap.removed_isa_profiles.is_empty());
+    assert!(!diff_hotswap.callers_affected);
+    assert_eq!(diff_hotswap.slice_diffs.len(), 2);
+    assert_eq!(
+        diff_hotswap.package_cutoff,
+        SemanticCutoffDecision::ContractPreservedReuseCallers {
+            contract_id: c1.clone(),
+            abi_id: abi1.clone(),
+        }
+    );
+    assert_eq!(
+        evaluate_npkg_upgrade_gate(&c1, &old_prov, &new_prov_hotswap).expect("hotswap gate"),
+        NpkgUpgradeDecision::HotSwapCallersUnaffected {
+            contract_id: c1.clone(),
+            abi_id: abi1.clone(),
+        }
+    );
+
+    // Dropping an ISA slice (wasm32 removed, aarch64-neon added) -> MUST require ReverifyTargetAbiOnly!
+    let new_prov_removed_isa = NpkgRecipeProvenanceV1::build(
         mk_freeze_recipe(
             &ssa2,
             &c1,
@@ -1863,59 +1964,53 @@ fn freeze_npkg_compact_witness_v1_and_upgrade_gate_fail_closed() {
             .expect("new arm"),
         ],
     )
-    .expect("new prov");
+    .expect("new removed isa prov");
 
-    let diff = diff_npkg_provenance(&old_prov, &new_prov_hotswap).expect("diff");
+    let diff = diff_npkg_provenance(&old_prov, &new_prov_removed_isa).expect("diff");
     assert_eq!(diff.added_isa_profiles, vec!["aarch64-neon".to_string()]);
     assert_eq!(diff.removed_isa_profiles, vec!["wasm32".to_string()]);
     assert!(diff.callers_affected);
     assert_eq!(diff.slice_diffs.len(), 1);
     assert_eq!(diff.slice_diffs[0].byte_len_delta, -12);
     assert_eq!(
-        diff.package_cutoff,
-        SemanticCutoffDecision::ContractPreservedReuseCallers {
+        evaluate_npkg_upgrade_gate(&c1, &old_prov, &new_prov_removed_isa)
+            .expect("removed isa gate"),
+        NpkgUpgradeDecision::ReverifyTargetAbiOnly {
             contract_id: c1.clone(),
-            abi_id: abi1.clone(),
-        }
-    );
-    assert_eq!(
-        evaluate_npkg_upgrade_gate(&c1, &old_prov, &new_prov_hotswap).expect("hotswap gate"),
-        NpkgUpgradeDecision::HotSwapCallersUnaffected {
-            contract_id: c1.clone(),
-            abi_id: abi1.clone(),
+            old_abi_id: abi1.clone(),
+            new_abi_id: abi1.clone(),
         }
     );
 
     // Split-brain attack: package claims contract_id unchanged (c1), but slice x86_64-avx2 changed contract to c2!
-    let split_brain = NpkgRecipeProvenanceV1::build(
-        mk_freeze_recipe(
-            &ssa1,
-            &c1,
-            &abi1,
-            RecipeTransformKind::PackFatNpkgV2,
-            Vec::new(),
-            &"77".repeat(32),
-        ),
-        vec![NpkgSliceRecipeEntry::new(
-            "x86_64-avx2",
-            "b1".repeat(32),
-            64,
-            mk_freeze_recipe(
-                &ssa2,
-                &c2,
-                &abi1,
-                RecipeTransformKind::AstContractRefactor,
-                Vec::new(),
-                &"b1".repeat(32),
-            ),
-        )
-        .expect("split slice")],
-    )
-    .expect("split brain prov");
+    // Rejected immediately at NpkgRecipeProvenanceV1::build!
     assert_eq!(
-        evaluate_npkg_upgrade_gate(&c1, &old_prov, &split_brain)
-            .unwrap_err()
-            .code,
+        NpkgRecipeProvenanceV1::build(
+            mk_freeze_recipe(
+                &ssa1,
+                &c1,
+                &abi1,
+                RecipeTransformKind::PackFatNpkgV2,
+                Vec::new(),
+                &"77".repeat(32),
+            ),
+            vec![NpkgSliceRecipeEntry::new(
+                "x86_64-avx2",
+                "b1".repeat(32),
+                64,
+                mk_freeze_recipe(
+                    &ssa2,
+                    &c2,
+                    &abi1,
+                    RecipeTransformKind::AstContractRefactor,
+                    Vec::new(),
+                    &"b1".repeat(32),
+                ),
+            )
+            .expect("split slice")],
+        )
+        .unwrap_err()
+        .code,
         E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
     );
 }

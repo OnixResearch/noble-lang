@@ -1593,6 +1593,16 @@ fn verify_and_extract_npkg_provenance(
             ),
         ));
     }
+    let header_abi_hex = core_encode_hex(view.abi_id());
+    if header_abi_hex != prov.package_recipe.expected_abi_id {
+        return Err(NpkgRecipeError::new(
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            format!(
+                "{label} container header abi_id `{header_abi_hex}` disagrees with embedded provenance expected_abi_id `{}`",
+                prov.package_recipe.expected_abi_id
+            ),
+        ));
+    }
 
     Ok(prov)
 }
@@ -1653,7 +1663,8 @@ pub fn require_hotswap_compatible_npkg_upgrade(
         } => Err(NpkgRecipeError::new(
             E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
             format!(
-                "hot-swap rejected before mmap(PROT_EXEC): target ABI changed `{old_abi_id}` -> `{new_abi_id}` under contract `{contract_id}`; target ABI reverification required"
+                "hot-swap rejected before mmap(PROT_EXEC): target ABI or ISA slice coverage changed (`{old_abi_id}` -> `{new_abi_id}`, removed_isa_profiles={:?}) under contract `{contract_id}`; target ABI reverification required",
+                report.diff.removed_isa_profiles
             ),
         )),
     }

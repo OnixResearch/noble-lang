@@ -425,6 +425,15 @@ impl NpkgSliceRecipeEntry {
             ));
         }
         recipe.validate().map_err(map_recipe_err)?;
+        if recipe.expected_output_blake3 != *slice_exec_blake3 {
+            return Err(NpkgRecipeError::new(
+                E_NPKG_RECIPE_SLICE_MISMATCH,
+                format!(
+                    "slice `{isa_profile}` recipe.expected_output_blake3 `{}` disagrees with slice_exec_blake3 `{slice_exec_blake3}`",
+                    recipe.expected_output_blake3
+                ),
+            ));
+        }
         Ok(())
     }
 
@@ -577,6 +586,17 @@ impl NpkgRecipeProvenanceV1 {
         let mut seen_isa: BTreeSet<&str> = BTreeSet::new();
         for entry in slice_recipes {
             entry.validate()?;
+            if entry.recipe.expected_contract_id != package_recipe.expected_contract_id {
+                return Err(NpkgRecipeError::new(
+                    E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+                    format!(
+                        "slice `{}` expected_contract_id `{}` disagrees with package_recipe.expected_contract_id `{}`",
+                        entry.isa_profile,
+                        entry.recipe.expected_contract_id,
+                        package_recipe.expected_contract_id
+                    ),
+                ));
+            }
             if !seen_isa.insert(entry.isa_profile.as_str()) {
                 return Err(NpkgRecipeError::new(
                     E_NPKG_RECIPE_DUPLICATE_ISA,
@@ -748,12 +768,19 @@ impl NpkgRecipeProvenanceV1 {
     /// exact `raw_npkg` container bytes:
     /// - Recomputes `provenance_blake3` and every nested `NobleRecipeV1::recompute_recipe_blake3`.
     /// - Verifies `raw_npkg` matches `view`'s total length, header BLAKE3, `exec_text`, and `payload`.
-    /// - For v1 single-ISA containers: if `slice_recipes` is non-empty, requires `slice_recipes.len() == 1`,
-    ///   `slice_exec_blake3 == hex(view.exec_text_blake3())`, and `slice_len_bytes == view.exec_text_len()`.
+    /// - Unconditionally binds container header `contract_id`, `abi_id`, and `artifact_blake3`
+    ///   against `self.package_recipe`.
+    /// - For v1 single-ISA containers: requires `slice_recipes.len() == 1`,
+    ///   `slice_exec_blake3 == hex(view.exec_text_blake3())`,
+    ///   `entry.recipe.expected_output_blake3 == entry.slice_exec_blake3`,
+    ///   `slice_len_bytes == view.exec_text_len()`, and
+    ///   `entry.recipe.expected_contract_id == hex(view.contract_id())`.
     /// - For v1/v2 fat multi-ISA (`NFAT`) containers: requires a 1-to-1 bijection between
     ///   `view.fat_slices()` and `self.slice_recipes` matching `isa_profile`, live slice BLAKE3
-    ///   (`hex(slice.artifact_blake3())`), and `slice_len_bytes == slice.payload_size_bytes()` —
-    ///   failing closed on missing slices, extra unbacked slices, or 1-bit slice substitution.
+    ///   (`hex(slice.artifact_blake3())`), `entry.recipe.expected_output_blake3`,
+    ///   `entry.recipe.expected_contract_id == hex(view.contract_id())`, and
+    ///   `slice_len_bytes == slice.payload_size_bytes()` — failing closed on missing slices,
+    ///   extra unbacked slices, split-brain contracts, or 1-bit slice substitution.
     pub fn verify_against_npkg_view(
         &self,
         view: &NpkgContainerView<'_>,
@@ -812,41 +839,97 @@ impl NpkgRecipeProvenanceV1 {
             ));
         }
 
+        // 2b. Unconditionally bind container header identities to `package_recipe`.
+        let view_contract_hex = encode_hex(view.contract_id());
+        if view_contract_hex != self.package_recipe.expected_contract_id {
+            return Err(NpkgRecipeError::new(
+                E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+                format!(
+                    "container header contract_id `{view_contract_hex}` disagrees with package_recipe.expected_contract_id `{}`",
+                    self.package_recipe.expected_contract_id
+                ),
+            ));
+        }
+        let view_abi_hex = encode_hex(view.abi_id());
+        if view_abi_hex != self.package_recipe.expected_abi_id {
+            return Err(NpkgRecipeError::new(
+                E_NPKG_RECIPE_SLICE_MISMATCH,
+                format!(
+                    "container header abi_id `{view_abi_hex}` disagrees with package_recipe.expected_abi_id `{}`",
+                    self.package_recipe.expected_abi_id
+                ),
+            ));
+        }
+        let view_artifact_hex = encode_hex(view.artifact_blake3());
+        if view_artifact_hex != self.package_recipe.expected_output_blake3 {
+            return Err(NpkgRecipeError::new(
+                E_NPKG_RECIPE_SLICE_MISMATCH,
+                format!(
+                    "container header artifact_blake3 `{view_artifact_hex}` disagrees with package_recipe.expected_output_blake3 `{}`",
+                    self.package_recipe.expected_output_blake3
+                ),
+            ));
+        }
+
         // 3. Enforce format-specific slice bindings exhaustively.
         match view.format() {
             NpkgContainerFormat::SingleIsaV1 => {
-                if !self.slice_recipes.is_empty() {
-                    if self.slice_recipes.len() != 1 {
-                        return Err(NpkgRecipeError::new(
-                            E_NPKG_RECIPE_EXTRA_SLICE,
-                            format!(
-                                "single-ISA v1 container cannot bind {} slice_recipes (expected 0 or 1)",
-                                self.slice_recipes.len()
-                            ),
-                        ));
-                    }
-                    let entry = &self.slice_recipes[0];
-                    let expected_exec_hex = encode_hex(&raw_exec_b3);
-                    if entry.slice_exec_blake3 != expected_exec_hex {
-                        return Err(NpkgRecipeError::new(
-                            E_NPKG_RECIPE_SLICE_MISMATCH,
-                            format!(
-                                "v1 slice `{}` exec BLAKE3 mismatch: provenance `{}`, container `{expected_exec_hex}`",
-                                entry.isa_profile, entry.slice_exec_blake3
-                            ),
-                        ));
-                    }
-                    if entry.slice_len_bytes != view.exec_text_len() {
-                        return Err(NpkgRecipeError::new(
-                            E_NPKG_RECIPE_SLICE_MISMATCH,
-                            format!(
-                                "v1 slice `{}` length mismatch: provenance {} B, container {} B",
-                                entry.isa_profile,
-                                entry.slice_len_bytes,
-                                view.exec_text_len()
-                            ),
-                        ));
-                    }
+                if self.slice_recipes.is_empty() {
+                    return Err(NpkgRecipeError::new(
+                        E_NPKG_RECIPE_MISSING_SLICE,
+                        "single-ISA v1 container requires exactly 1 slice_recipes entry (got 0)",
+                    ));
+                }
+                if self.slice_recipes.len() != 1 {
+                    return Err(NpkgRecipeError::new(
+                        E_NPKG_RECIPE_EXTRA_SLICE,
+                        format!(
+                            "single-ISA v1 container cannot bind {} slice_recipes (expected exactly 1)",
+                            self.slice_recipes.len()
+                        ),
+                    ));
+                }
+                let entry = &self.slice_recipes[0];
+                let expected_exec_hex = encode_hex(&raw_exec_b3);
+                if entry.slice_exec_blake3 != expected_exec_hex {
+                    return Err(NpkgRecipeError::new(
+                        E_NPKG_RECIPE_SLICE_MISMATCH,
+                        format!(
+                            "v1 slice `{}` exec BLAKE3 mismatch: provenance `{}`, container `{expected_exec_hex}`",
+                            entry.isa_profile, entry.slice_exec_blake3
+                        ),
+                    ));
+                }
+                if entry.recipe.expected_output_blake3 != entry.slice_exec_blake3 {
+                    return Err(NpkgRecipeError::new(
+                        E_NPKG_RECIPE_SLICE_MISMATCH,
+                        format!(
+                            "v1 slice `{}` recipe.expected_output_blake3 `{}` disagrees with slice_exec_blake3 `{}`",
+                            entry.isa_profile,
+                            entry.recipe.expected_output_blake3,
+                            entry.slice_exec_blake3
+                        ),
+                    ));
+                }
+                if entry.slice_len_bytes != view.exec_text_len() {
+                    return Err(NpkgRecipeError::new(
+                        E_NPKG_RECIPE_SLICE_MISMATCH,
+                        format!(
+                            "v1 slice `{}` length mismatch: provenance {} B, container {} B",
+                            entry.isa_profile,
+                            entry.slice_len_bytes,
+                            view.exec_text_len()
+                        ),
+                    ));
+                }
+                if entry.recipe.expected_contract_id != view_contract_hex {
+                    return Err(NpkgRecipeError::new(
+                        E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+                        format!(
+                            "v1 slice `{}` expected_contract_id `{}` disagrees with container header contract_id `{view_contract_hex}`",
+                            entry.isa_profile, entry.recipe.expected_contract_id
+                        ),
+                    ));
                 }
                 Ok(())
             }
@@ -865,6 +948,15 @@ impl NpkgRecipeProvenanceV1 {
                             format!("missing slice_recipes provenance entry for NFAT slice `{isa_str}`"),
                         ));
                     };
+                    if entry.recipe.expected_contract_id != view_contract_hex {
+                        return Err(NpkgRecipeError::new(
+                            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+                            format!(
+                                "NFAT slice `{isa_str}` expected_contract_id `{}` disagrees with container header contract_id `{view_contract_hex}`",
+                                entry.recipe.expected_contract_id
+                            ),
+                        ));
+                    }
                     let raw_slice_off = view
                         .payload_off()
                         .checked_add(fat_slice.payload_offset())
@@ -895,6 +987,16 @@ impl NpkgRecipeProvenanceV1 {
                             E_NPKG_RECIPE_SLICE_MISMATCH,
                             format!(
                                 "NFAT slice `{isa_str}` digest mismatch: provenance `{}`, container `{expected_slice_hex}`",
+                                entry.slice_exec_blake3
+                            ),
+                        ));
+                    }
+                    if entry.recipe.expected_output_blake3 != entry.slice_exec_blake3 {
+                        return Err(NpkgRecipeError::new(
+                            E_NPKG_RECIPE_SLICE_MISMATCH,
+                            format!(
+                                "NFAT slice `{isa_str}` recipe.expected_output_blake3 `{}` disagrees with slice_exec_blake3 `{}`",
+                                entry.recipe.expected_output_blake3,
                                 entry.slice_exec_blake3
                             ),
                         ));
@@ -1764,13 +1866,22 @@ pub fn evaluate_npkg_upgrade_gate(
 ) -> Result<NpkgUpgradeDecision, NpkgRecipeError> {
     validate_hex64(caller_expected_contract_id, "caller_expected_contract_id")?;
     let diff = diff_npkg_provenance(old, new)?;
+    let old_id = old.package_recipe.expected_layer_identity();
     let new_id = new.package_recipe.expected_layer_identity();
 
     verify_caller_import_compatibility(caller_expected_contract_id, &new_id)
         .map_err(map_recipe_err)?;
+    for entry in &new.slice_recipes {
+        let entry_id = entry.recipe.expected_layer_identity();
+        verify_caller_import_compatibility(caller_expected_contract_id, &entry_id)
+            .map_err(map_recipe_err)?;
+    }
 
     let mut slice_new_abi: Option<(String, String, String)> = None;
-    let mut slice_requires_hotswap = !diff.added_isa_profiles.is_empty();
+    let package_output_changed =
+        old.package_recipe.expected_output_blake3 != new.package_recipe.expected_output_blake3;
+    let removed_isa_requires_reverify = !diff.removed_isa_profiles.is_empty();
+    let mut slice_requires_hotswap = !diff.added_isa_profiles.is_empty() || package_output_changed;
     for sd in &diff.slice_diffs {
         match &sd.cutoff {
             SemanticCutoffDecision::FullReverifyRequired { reason } => {
@@ -1833,6 +1944,13 @@ pub fn evaluate_npkg_upgrade_gate(
                     new_abi_id,
                 });
             }
+            if removed_isa_requires_reverify {
+                return Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+                    contract_id,
+                    old_abi_id: old_id.abi_id,
+                    new_abi_id: abi_id,
+                });
+            }
             Ok(NpkgUpgradeDecision::HotSwapCallersUnaffected {
                 contract_id,
                 abi_id,
@@ -1846,6 +1964,13 @@ pub fn evaluate_npkg_upgrade_gate(
                     contract_id: s_contract,
                     old_abi_id,
                     new_abi_id,
+                });
+            }
+            if removed_isa_requires_reverify {
+                return Ok(NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+                    contract_id: new_id.contract_id,
+                    old_abi_id: old_id.abi_id,
+                    new_abi_id: new_id.abi_id,
                 });
             }
             if slice_requires_hotswap {
@@ -2194,7 +2319,14 @@ mod tests {
             "x86_64-avx2",
             h(b"unbacked-avx2"),
             16,
-            s_x86.recipe.clone(),
+            mk_recipe(
+                &h(b"ssa-v2"),
+                &encode_hex(&contract),
+                &encode_hex(&abi),
+                RecipeTransformKind::LowerX86Regalloc,
+                Vec::new(),
+                b"unbacked-avx2",
+            ),
         )
         .expect("extra slice");
         let extra_prov = NpkgRecipeProvenanceV1::build(
@@ -2211,8 +2343,20 @@ mod tests {
         );
 
         // 1-bit slice substitution fails closed!
-        let mut swapped_arm = s_arm;
-        swapped_arm.slice_exec_blake3 = h(b"substituted-arm-slice");
+        let swapped_arm = NpkgSliceRecipeEntry::new(
+            "aarch64-neon",
+            h(b"substituted-arm-slice"),
+            s_arm.slice_len_bytes,
+            mk_recipe(
+                &h(b"ssa-v2"),
+                &encode_hex(&contract),
+                &h(b"abi-aarch64"),
+                RecipeTransformKind::LowerAarch64Lap,
+                Vec::new(),
+                b"substituted-arm-slice",
+            ),
+        )
+        .expect("swapped arm entry");
         let subst_prov = NpkgRecipeProvenanceV1::build(fat_pkg_recipe, vec![s_x86, swapped_arm])
             .expect("subst prov");
         assert_eq!(
@@ -2234,7 +2378,15 @@ mod tests {
             Vec::new(),
             b"pkg",
         );
-        let s1 = NpkgSliceRecipeEntry::new("x86_64-baseline", h(b"s1"), 32, pkg.clone())
+        let s1_recipe = mk_recipe(
+            &h(b"ssa"),
+            &h(b"c"),
+            &h(b"a"),
+            RecipeTransformKind::LowerX86Regalloc,
+            Vec::new(),
+            b"s1",
+        );
+        let s1 = NpkgSliceRecipeEntry::new("x86_64-baseline", h(b"s1"), 32, s1_recipe)
             .expect("s1");
         let prov = NpkgRecipeProvenanceV1::build(pkg.clone(), vec![s1.clone()]).expect("prov");
         let json = prov.to_canonical_json();
@@ -2285,12 +2437,21 @@ mod tests {
         // > 16 slices
         let mut too_many = Vec::with_capacity(MAX_NPKG_PROVENANCE_SLICES + 1);
         for i in 0..=MAX_NPKG_PROVENANCE_SLICES {
+            let label = format!("slice-{i}");
+            let r_i = mk_recipe(
+                &h(b"ssa"),
+                &h(b"c"),
+                &h(b"a"),
+                RecipeTransformKind::LowerX86Regalloc,
+                Vec::new(),
+                label.as_bytes(),
+            );
             too_many.push(
                 NpkgSliceRecipeEntry::new(
                     format!("isa-profile-{i}"),
-                    h(format!("slice-{i}").as_bytes()),
+                    h(label.as_bytes()),
                     16,
-                    pkg.clone(),
+                    r_i,
                 )
                 .expect("entry"),
             );
@@ -2592,6 +2753,385 @@ mod tests {
                 .unwrap_err()
                 .code,
             E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
+        );
+    }
+
+    #[test]
+    fn gate_p0_and_p1_regressions_split_brain_header_binding_empty_v1_removed_isa_and_output_drift()
+    {
+        let spec = [0x11u8; 32];
+        let contract_a = [0x22u8; 32];
+        let contract_b = [0x29u8; 32];
+        let contract_a_hex = encode_hex(&contract_a);
+        let contract_b_hex = encode_hex(&contract_b);
+        let abi_a = [0x33u8; 32];
+        let abi_b = [0x39u8; 32];
+        let abi_a_hex = encode_hex(&abi_a);
+        let abi_arm_hex = h(b"abi-aarch64-neon");
+        let ssa1 = h(b"ssa-reg-1");
+
+        let x86_slice = b"\x7fELF-reg-x86-baseline";
+        let arm_slice = b"\x7fELF-reg-aarch64-neon";
+        let nfat = build_nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Baseline, x86_slice),
+            (NpkgCoreIsaProfile::Aarch64Neon, arm_slice),
+        ]);
+        let mut exec_v2 = vec![0u8; 4096 + 8];
+        exec_v2[0..4].copy_from_slice(&[0x90, 0x90, 0x90, 0xc3]);
+        exec_v2[4096..4104].copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]);
+        let mut symtab_v2 = Vec::new();
+        symtab_v2.extend_from_slice(&make_symtab_entry("noble_fn", 0, 4, 8, "x86_64-baseline"));
+        symtab_v2.extend_from_slice(&make_symtab_entry("noble_fn", 4096, 8, 8, "aarch64-neon"));
+
+        let s_x86_a = NpkgSliceRecipeEntry::new(
+            "x86_64-baseline",
+            blake3::hash(x86_slice).to_hex().to_string(),
+            x86_slice.len() as u64,
+            mk_recipe(
+                &ssa1,
+                &contract_a_hex,
+                &abi_a_hex,
+                RecipeTransformKind::LowerX86Regalloc,
+                Vec::new(),
+                x86_slice,
+            ),
+        )
+        .expect("x86 slice a");
+        let s_arm_a = NpkgSliceRecipeEntry::new(
+            "aarch64-neon",
+            blake3::hash(arm_slice).to_hex().to_string(),
+            arm_slice.len() as u64,
+            mk_recipe(
+                &ssa1,
+                &contract_a_hex,
+                &abi_arm_hex,
+                RecipeTransformKind::LowerAarch64Lap,
+                Vec::new(),
+                arm_slice,
+            ),
+        )
+        .expect("arm slice a");
+        let s_arm_b = NpkgSliceRecipeEntry::new(
+            "aarch64-neon",
+            blake3::hash(arm_slice).to_hex().to_string(),
+            arm_slice.len() as u64,
+            mk_recipe(
+                &ssa1,
+                &contract_b_hex,
+                &abi_arm_hex,
+                RecipeTransformKind::LowerAarch64Lap,
+                Vec::new(),
+                arm_slice,
+            ),
+        )
+        .expect("arm slice b");
+
+        let pkg_a = mk_recipe(
+            &ssa1,
+            &contract_a_hex,
+            &abi_a_hex,
+            RecipeTransformKind::PackFatNpkgV2,
+            Vec::new(),
+            &nfat,
+        );
+
+        // P1-1: entry.recipe.expected_output_blake3 != entry.slice_exec_blake3 rejected on construction & JSON parse!
+        let bad_slice_err = NpkgSliceRecipeEntry::new(
+            "x86_64-baseline",
+            h(b"different-slice-digest"),
+            x86_slice.len() as u64,
+            s_x86_a.recipe.clone(),
+        )
+        .unwrap_err();
+        assert_eq!(bad_slice_err.code, E_NPKG_RECIPE_SLICE_MISMATCH);
+
+        let mut forged_slice_mismatch = NpkgRecipeProvenanceV1 {
+            schema: NPKG_RECIPE_PROVENANCE_SCHEMA_V1.to_string(),
+            package_recipe: pkg_a.clone(),
+            slice_recipes: vec![
+                NpkgSliceRecipeEntry {
+                    isa_profile: "x86_64-baseline".to_string(),
+                    slice_exec_blake3: h(b"different-slice-digest"),
+                    slice_len_bytes: x86_slice.len() as u64,
+                    recipe: s_x86_a.recipe.clone(),
+                },
+                s_arm_a.clone(),
+            ],
+            provenance_blake3: String::new(),
+        };
+        forged_slice_mismatch.provenance_blake3 =
+            forged_slice_mismatch.recompute_provenance_blake3();
+        assert_eq!(
+            NpkgRecipeProvenanceV1::from_json_bytes(
+                forged_slice_mismatch.to_canonical_json().as_bytes()
+            )
+            .unwrap_err()
+            .code,
+            E_NPKG_RECIPE_SLICE_MISMATCH
+        );
+
+        // P0-1: Split-brain multi-ISA contract_id rejected at build, JSON parse, verify_against_npkg_view, and upgrade gate!
+        assert_eq!(
+            NpkgRecipeProvenanceV1::build(pkg_a.clone(), vec![s_x86_a.clone(), s_arm_b.clone()])
+                .unwrap_err()
+                .code,
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
+        );
+        let mut forged_split_brain = NpkgRecipeProvenanceV1 {
+            schema: NPKG_RECIPE_PROVENANCE_SCHEMA_V1.to_string(),
+            package_recipe: pkg_a.clone(),
+            slice_recipes: vec![s_x86_a.clone(), s_arm_b],
+            provenance_blake3: String::new(),
+        };
+        forged_split_brain.provenance_blake3 = forged_split_brain.recompute_provenance_blake3();
+        assert_eq!(
+            NpkgRecipeProvenanceV1::from_json_bytes(
+                forged_split_brain.to_canonical_json().as_bytes()
+            )
+            .unwrap_err()
+            .code,
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
+        );
+
+        let prov_clean = NpkgRecipeProvenanceV1::build(
+            pkg_a.clone(),
+            vec![s_x86_a.clone(), s_arm_a.clone()],
+        )
+        .expect("clean fat prov");
+        let meta_clean = format!(
+            "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+            prov_clean.to_canonical_json()
+        );
+        let npkg_clean = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec,
+            contract_a,
+            abi_a,
+            &symtab_v2,
+            2,
+            meta_clean.as_bytes(),
+            &exec_v2,
+            &nfat,
+        );
+        let view_clean = verify_npkg_container_bytes(
+            &npkg_clean,
+            &NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: spec,
+                expected_exec_text_blake3: *blake3::hash(&exec_v2).as_bytes(),
+                expected_artifact_blake3: Some(*blake3::hash(&nfat).as_bytes()),
+            },
+        )
+        .expect("view clean");
+        assert_eq!(
+            forged_split_brain
+                .verify_against_npkg_view(&view_clean, &npkg_clean)
+                .unwrap_err()
+                .code,
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
+        );
+        assert_eq!(
+            evaluate_npkg_upgrade_gate(&contract_a_hex, &prov_clean, &forged_split_brain)
+                .unwrap_err()
+                .code,
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
+        );
+
+        // P0-2: Mutated container header abi_id / contract_id / artifact_blake3 with stale provenance fails closed!
+        let npkg_mut_abi = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec,
+            contract_a,
+            abi_b,
+            &symtab_v2,
+            2,
+            meta_clean.as_bytes(),
+            &exec_v2,
+            &nfat,
+        );
+        let view_mut_abi = verify_npkg_container_bytes(
+            &npkg_mut_abi,
+            &NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: spec,
+                expected_exec_text_blake3: *blake3::hash(&exec_v2).as_bytes(),
+                expected_artifact_blake3: Some(*blake3::hash(&nfat).as_bytes()),
+            },
+        )
+        .expect("view mut abi");
+        assert_eq!(
+            prov_clean
+                .verify_against_npkg_view(&view_mut_abi, &npkg_mut_abi)
+                .unwrap_err()
+                .code,
+            E_NPKG_RECIPE_SLICE_MISMATCH
+        );
+
+        let npkg_mut_contract = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec,
+            contract_b,
+            abi_a,
+            &symtab_v2,
+            2,
+            meta_clean.as_bytes(),
+            &exec_v2,
+            &nfat,
+        );
+        let view_mut_contract = verify_npkg_container_bytes(
+            &npkg_mut_contract,
+            &NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: spec,
+                expected_exec_text_blake3: *blake3::hash(&exec_v2).as_bytes(),
+                expected_artifact_blake3: Some(*blake3::hash(&nfat).as_bytes()),
+            },
+        )
+        .expect("view mut contract");
+        assert_eq!(
+            prov_clean
+                .verify_against_npkg_view(&view_mut_contract, &npkg_mut_contract)
+                .unwrap_err()
+                .code,
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE
+        );
+
+        // Mutated payload (artifact_blake3) on SingleIsaV1 while keeping stale package_recipe.expected_output_blake3
+        let exec_v1 = [0x48u8, 0x89, 0xf8, 0xc3];
+        let payload_v1 = b"\x7fELF-reg-v1-payload";
+        let payload_v1_mut = b"\x7fELF-reg-v1-payload-MUTATED";
+        let sym_v1 = make_symtab_entry("noble_fn", 0, 4, 8, "x86_64-baseline");
+        let pkg_v1 = mk_recipe(
+            &ssa1,
+            &contract_a_hex,
+            &abi_a_hex,
+            RecipeTransformKind::LowerX86Regalloc,
+            Vec::new(),
+            payload_v1,
+        );
+        let slice_v1 = NpkgSliceRecipeEntry::new(
+            "x86_64-baseline",
+            blake3::hash(&exec_v1).to_hex().to_string(),
+            exec_v1.len() as u64,
+            mk_recipe(
+                &ssa1,
+                &contract_a_hex,
+                &abi_a_hex,
+                RecipeTransformKind::LowerX86Regalloc,
+                Vec::new(),
+                &exec_v1,
+            ),
+        )
+        .expect("v1 slice");
+        let prov_v1_ok =
+            NpkgRecipeProvenanceV1::build(pkg_v1.clone(), vec![slice_v1]).expect("prov v1 ok");
+        let meta_v1_ok = format!(
+            "{{\"schema\":\"npkg-metadata/v1\",\"recipe_provenance\":{}}}",
+            prov_v1_ok.to_canonical_json()
+        );
+        let npkg_v1_mut_payload = build_npkg_fixture(
+            NPKG_MAGIC,
+            NPKG_VERSION,
+            0,
+            spec,
+            contract_a,
+            abi_a,
+            &sym_v1,
+            1,
+            meta_v1_ok.as_bytes(),
+            &exec_v1,
+            payload_v1_mut,
+        );
+        let view_v1_mut_payload = verify_npkg_container_bytes(
+            &npkg_v1_mut_payload,
+            &NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: spec,
+                expected_exec_text_blake3: *blake3::hash(&exec_v1).as_bytes(),
+                expected_artifact_blake3: Some(*blake3::hash(payload_v1_mut).as_bytes()),
+            },
+        )
+        .expect("view v1 mut payload");
+        assert_eq!(
+            prov_v1_ok
+                .verify_against_npkg_view(&view_v1_mut_payload, &npkg_v1_mut_payload)
+                .unwrap_err()
+                .code,
+            E_NPKG_RECIPE_SLICE_MISMATCH
+        );
+
+        // P0-2: SingleIsaV1 with empty slice_recipes rejected with E_NPKG_RECIPE_MISSING_SLICE!
+        let prov_v1_empty =
+            NpkgRecipeProvenanceV1::build(pkg_v1, Vec::new()).expect("prov v1 empty");
+        let meta_v1_empty = format!(
+            "{{\"schema\":\"npkg-metadata/v1\",\"recipe_provenance\":{}}}",
+            prov_v1_empty.to_canonical_json()
+        );
+        let npkg_v1_empty = build_npkg_fixture(
+            NPKG_MAGIC,
+            NPKG_VERSION,
+            0,
+            spec,
+            contract_a,
+            abi_a,
+            &sym_v1,
+            1,
+            meta_v1_empty.as_bytes(),
+            &exec_v1,
+            payload_v1,
+        );
+        let view_v1_empty = verify_npkg_container_bytes(
+            &npkg_v1_empty,
+            &NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: spec,
+                expected_exec_text_blake3: *blake3::hash(&exec_v1).as_bytes(),
+                expected_artifact_blake3: Some(*blake3::hash(payload_v1).as_bytes()),
+            },
+        )
+        .expect("view v1 empty");
+        assert_eq!(
+            prov_v1_empty
+                .verify_against_npkg_view(&view_v1_empty, &npkg_v1_empty)
+                .unwrap_err()
+                .code,
+            E_NPKG_RECIPE_MISSING_SLICE
+        );
+
+        // P0-3a: Dropping an ISA slice (`removed_isa_profiles` non-empty) MUST return ReverifyTargetAbiOnly!
+        let prov_dropped_arm =
+            NpkgRecipeProvenanceV1::build(pkg_a.clone(), vec![s_x86_a.clone()]).expect("drop arm");
+        assert_eq!(
+            evaluate_npkg_upgrade_gate(&contract_a_hex, &prov_clean, &prov_dropped_arm)
+                .expect("dropped arm returns ReverifyTargetAbiOnly"),
+            NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+                contract_id: contract_a_hex.clone(),
+                old_abi_id: abi_a_hex.clone(),
+                new_abi_id: abi_a_hex.clone(),
+            }
+        );
+
+        // P0-3b: package_recipe.expected_output_blake3 drift with identical (ssa, contract_id, abi_id)
+        //        and identical slices MUST NEVER return ReuseCachedNoReprove!
+        let pkg_a_drifted_output = mk_recipe(
+            &ssa1,
+            &contract_a_hex,
+            &abi_a_hex,
+            RecipeTransformKind::PackFatNpkgV2,
+            Vec::new(),
+            b"drifted-package-payload",
+        );
+        let prov_output_drift =
+            NpkgRecipeProvenanceV1::build(pkg_a_drifted_output, vec![s_x86_a, s_arm_a])
+                .expect("drifted output prov");
+        assert_eq!(
+            evaluate_npkg_upgrade_gate(&contract_a_hex, &prov_clean, &prov_output_drift)
+                .expect("output drift returns HotSwapCallersUnaffected"),
+            NpkgUpgradeDecision::HotSwapCallersUnaffected {
+                contract_id: contract_a_hex,
+                abi_id: abi_a_hex,
+            }
         );
     }
 }

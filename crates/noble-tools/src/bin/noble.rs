@@ -28,10 +28,10 @@ use noble_verify_core::npkg_recipe::{
     diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
     NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSemanticDiff,
     NpkgSliceRecipeEntry, NpkgSliceSemanticDiff, NpkgUpgradeDecision,
-    E_NPKG_RECIPE_DIGEST_MISMATCH, E_NPKG_RECIPE_MISSING_FIELD,
-    E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE, E_NPKG_WITNESS_DIGEST_MISMATCH,
-    E_NPKG_WITNESS_SLICE_MISMATCH, MANTLE_CASTORE_ROOT_PREFIX, NPKG_COMPACT_WITNESS_SCHEMA_V1,
-    NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
+    E_NPKG_RECIPE_DIGEST_MISMATCH, E_NPKG_RECIPE_MISSING_FIELD, E_NPKG_RECIPE_MISSING_SLICE,
+    E_NPKG_RECIPE_SLICE_MISMATCH, E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+    E_NPKG_WITNESS_DIGEST_MISMATCH, E_NPKG_WITNESS_SLICE_MISMATCH, MANTLE_CASTORE_ROOT_PREFIX,
+    NPKG_COMPACT_WITNESS_SCHEMA_V1, NPKG_RECIPE_PROVENANCE_SCHEMA_V1,
 };
 use noble_verify_core::option_b_dag::{
     decode_hex32_strict, ExportDag, ExportDeclDetail, NOSTD_PERMITTED_AXIOMS,
@@ -2508,6 +2508,26 @@ fn load_verified_npkg_with_provenance<'a>(
             ),
         ));
     }
+    let header_abi_hex = encode_hex(view.abi_id());
+    if header_abi_hex != prov.package_recipe.expected_abi_id {
+        return Err(CliError::fail(
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            format!(
+                "{label} container header abi_id `{header_abi_hex}` disagrees with provenance expected_abi_id `{}`",
+                prov.package_recipe.expected_abi_id
+            ),
+        ));
+    }
+    let header_artifact_hex = encode_hex(view.artifact_blake3());
+    if header_artifact_hex != prov.package_recipe.expected_output_blake3 {
+        return Err(CliError::fail(
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            format!(
+                "{label} container header artifact_blake3 `{header_artifact_hex}` disagrees with provenance expected_output_blake3 `{}`",
+                prov.package_recipe.expected_output_blake3
+            ),
+        ));
+    }
     Ok((view, prov))
 }
 
@@ -2760,6 +2780,42 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
     })?;
 
     let (view, prov) = load_verified_npkg_with_provenance(&npkg_bytes, "npkg")?;
+    if prov.slice_recipes.is_empty() {
+        return Err(CliError::fail(
+            E_NPKG_RECIPE_MISSING_SLICE,
+            "npkg provenance must include at least one slice_recipes entry",
+        ));
+    }
+    let view_contract_hex = encode_hex(view.contract_id());
+    let view_abi_hex = encode_hex(view.abi_id());
+    let view_artifact_hex = encode_hex(view.artifact_blake3());
+    if view_contract_hex != prov.package_recipe.expected_contract_id {
+        return Err(CliError::fail(
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+            format!(
+                "npkg header contract_id `{view_contract_hex}` disagrees with provenance `{}`",
+                prov.package_recipe.expected_contract_id
+            ),
+        ));
+    }
+    if view_abi_hex != prov.package_recipe.expected_abi_id {
+        return Err(CliError::fail(
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            format!(
+                "npkg header abi_id `{view_abi_hex}` disagrees with provenance `{}`",
+                prov.package_recipe.expected_abi_id
+            ),
+        ));
+    }
+    if view_artifact_hex != prov.package_recipe.expected_output_blake3 {
+        return Err(CliError::fail(
+            E_NPKG_RECIPE_SLICE_MISMATCH,
+            format!(
+                "npkg header artifact_blake3 `{view_artifact_hex}` disagrees with provenance `{}`",
+                prov.package_recipe.expected_output_blake3
+            ),
+        ));
+    }
     let actual_source_raw_b3 = encode_hex(blake3::hash(src_str.as_bytes()).as_bytes());
     let actual_canon_ssa_b3 = compute_alpha_canonical_ssa_blake3(&src_str);
 
@@ -2820,6 +2876,25 @@ fn cmd_npkg_reproduce(args: &[String]) -> Result<(), CliError> {
                 found.payload_slice()
             }
         };
+
+        if recipe.expected_contract_id != view_contract_hex {
+            return Err(CliError::fail(
+                E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+                format!(
+                    "slice `{isa_profile}` expected_contract_id `{}` disagrees with container header contract_id `{view_contract_hex}`",
+                    recipe.expected_contract_id
+                ),
+            ));
+        }
+        if recipe.expected_output_blake3 != *slice_exec_blake3 {
+            return Err(CliError::fail(
+                E_NPKG_RECIPE_SLICE_MISMATCH,
+                format!(
+                    "slice `{isa_profile}` recipe.expected_output_blake3 `{}` disagrees with slice_exec_blake3 `{slice_exec_blake3}`",
+                    recipe.expected_output_blake3
+                ),
+            ));
+        }
 
         let live_slice_b3 = encode_hex(blake3::hash(live_slice_bytes).as_bytes());
         let live_slice_len = u64::try_from(live_slice_bytes.len()).map_err(|_| {

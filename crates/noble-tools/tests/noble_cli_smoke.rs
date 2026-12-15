@@ -1301,3 +1301,151 @@ fn noble_npkg_inspect_witness_verifies_compact_witness_and_rejects_tamper_fail_c
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn noble_npkg_reproduce_rejects_empty_v1_slices_and_mutated_header_abi_id() {
+    let dir = fresh_temp_dir("npkg-repro-gate-reg");
+    let spec_id = *blake3::hash(b"cli-repro-reg/spec").as_bytes();
+    let contract_id = *blake3::hash(b"cli-repro-reg/contract").as_bytes();
+    let abi_id = *blake3::hash(b"cli-repro-reg/abi").as_bytes();
+    let mutated_abi_id = *blake3::hash(b"cli-repro-reg/abi-mutated").as_bytes();
+    let tc = h(b"cli-repro-reg/toolchain");
+    let src = "fn qr(%a: u64, %b: u64) -> u64 {\n  %tmp = i64.add %a, %b\n  ret %tmp\n}\n";
+    let canon = compute_alpha_canonical_ssa_blake3(src);
+
+    let src_path = dir.join("qr.nssa");
+    fs::write(&src_path, src).expect("write src");
+
+    // 1. Mutated header abi_id with stale provenance -> rejected with E_NPKG_RECIPE_SLICE_MISMATCH!
+    let x86_slice = b"\x7fELF-NOBLE-X86-repro-reg";
+    let arm_slice = b"\x7fELF-NOBLE-A64-repro-reg";
+    let (_, prov) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_id,
+        abi_id,
+        &canon,
+        &tc,
+        x86_slice,
+        arm_slice,
+        None,
+    );
+    let stale_meta = format!(
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+        prov.to_canonical_json()
+    );
+    let mut_abi_pkg = assemble_fat_npkg_v2_with_optional_witness(
+        spec_id,
+        contract_id,
+        mutated_abi_id,
+        stale_meta.as_bytes(),
+        x86_slice,
+        arm_slice,
+        None,
+    );
+    let mut_abi_path = dir.join("mut_abi.npkg");
+    fs::write(&mut_abi_path, &mut_abi_pkg).expect("write mut abi pkg");
+
+    let out_mut_abi = Command::new(noble_bin())
+        .args(["npkg", "reproduce", "--npkg"])
+        .arg(&mut_abi_path)
+        .args(["--source"])
+        .arg(&src_path)
+        .args(["--toolchain-blake3", &tc])
+        .output()
+        .expect("run reproduce mut abi");
+    assert!(!out_mut_abi.status.success(), "mutated header abi_id must fail closed");
+    assert!(
+        String::from_utf8_lossy(&out_mut_abi.stderr).contains("E_NPKG_RECIPE_SLICE_MISMATCH"),
+        "expected E_NPKG_RECIPE_SLICE_MISMATCH, got: {}",
+        String::from_utf8_lossy(&out_mut_abi.stderr)
+    );
+
+    // 2. SingleIsaV1 container with empty `slice_recipes: []` -> rejected with E_NPKG_RECIPE_MISSING_SLICE!
+    let exec_v1 = [0x90u8, 0x90, 0x90, 0xc3];
+    let payload_v1 = b"\x7fELF-single-isa-v1-repro-empty";
+    let sym_v1 = make_symtab_entry("noble_k", 0, 4, 8, "x86_64-baseline");
+    let v1_pkg_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canon.clone(),
+        parent_canonical_ssa_blake3: canon.clone(),
+        parent_contract_id: encode_hex(&contract_id),
+        parent_abi_id: encode_hex(&abi_id),
+        pinned_toolchain_blake3: tc.clone(),
+        transform: RecipeTransformKind::LowerX86Regalloc,
+        rule_hashes: Vec::new(),
+        params_canonical_json: r#"{"symbol":"noble_k"}"#.to_string(),
+        expected_output_blake3: blake3::hash(payload_v1).to_hex().to_string(),
+        expected_canonical_ssa_blake3: canon,
+        expected_contract_id: encode_hex(&contract_id),
+        expected_abi_id: encode_hex(&abi_id),
+    })
+    .expect("v1 pkg recipe");
+    let v1_empty_prov =
+        NpkgRecipeProvenanceV1::build(v1_pkg_recipe, Vec::new()).expect("v1 empty prov");
+    let v1_meta = format!(
+        "{{\"schema\":\"npkg-metadata/v1\",\"recipe_provenance\":{}}}",
+        v1_empty_prov.to_canonical_json()
+    );
+    let mut v1_pkg = vec![0u8; NPKG_HEADER_SIZE];
+    let sym_off = v1_pkg.len() as u64;
+    v1_pkg.extend_from_slice(&sym_v1);
+    let meta_off = align_up(v1_pkg.len(), 8);
+    v1_pkg.resize(meta_off, 0);
+    v1_pkg.extend_from_slice(v1_meta.as_bytes());
+    let exec_off = align_up(v1_pkg.len(), NPKG_PAGE_SIZE as usize);
+    v1_pkg.resize(exec_off, 0);
+    v1_pkg.extend_from_slice(&exec_v1);
+    let pay_off = align_up(v1_pkg.len(), NPKG_PAGE_SIZE as usize);
+    v1_pkg.resize(pay_off, 0);
+    v1_pkg.extend_from_slice(payload_v1);
+    let total_len = v1_pkg.len() as u64;
+    let flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN;
+    let pay_b3 = *blake3::hash(payload_v1).as_bytes();
+    let sym_b3 = *blake3::hash(&sym_v1).as_bytes();
+    let meta_b3 = *blake3::hash(v1_meta.as_bytes()).as_bytes();
+    let exec_b3 = *blake3::hash(&exec_v1).as_bytes();
+    let empty_b3 = *blake3::hash(&[]).as_bytes();
+    v1_pkg[0..8].copy_from_slice(&noble_verify_core::npkg_core::NPKG_MAGIC);
+    v1_pkg[8..12].copy_from_slice(&noble_verify_core::npkg_core::NPKG_VERSION.to_le_bytes());
+    v1_pkg[12..16].copy_from_slice(&flags.to_le_bytes());
+    v1_pkg[16..48].copy_from_slice(&spec_id);
+    v1_pkg[48..80].copy_from_slice(&contract_id);
+    v1_pkg[80..112].copy_from_slice(&abi_id);
+    v1_pkg[112..144].copy_from_slice(&pay_b3);
+    v1_pkg[144..152].copy_from_slice(&sym_off.to_le_bytes());
+    v1_pkg[152..156].copy_from_slice(&1u32.to_le_bytes());
+    v1_pkg[156..160].copy_from_slice(&(NPKG_SYMTAB_ENTRY_SIZE as u32).to_le_bytes());
+    v1_pkg[160..168].copy_from_slice(&(meta_off as u64).to_le_bytes());
+    v1_pkg[168..176].copy_from_slice(&(v1_meta.len() as u64).to_le_bytes());
+    v1_pkg[176..184].copy_from_slice(&(pay_off as u64).to_le_bytes());
+    v1_pkg[184..192].copy_from_slice(&(payload_v1.len() as u64).to_le_bytes());
+    v1_pkg[192..200].copy_from_slice(&(exec_off as u64).to_le_bytes());
+    v1_pkg[200..208].copy_from_slice(&(exec_v1.len() as u64).to_le_bytes());
+    v1_pkg[240..248].copy_from_slice(&total_len.to_le_bytes());
+    v1_pkg[256..288].copy_from_slice(&sym_b3);
+    v1_pkg[288..320].copy_from_slice(&meta_b3);
+    v1_pkg[320..352].copy_from_slice(&pay_b3);
+    v1_pkg[352..384].copy_from_slice(&exec_b3);
+    v1_pkg[384..416].copy_from_slice(&empty_b3);
+    v1_pkg[416..448].copy_from_slice(&empty_b3);
+    let hdr_b3 = *blake3::hash(&v1_pkg[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    v1_pkg[480..512].copy_from_slice(&hdr_b3);
+
+    let v1_empty_path = dir.join("v1_empty_slices.npkg");
+    fs::write(&v1_empty_path, &v1_pkg).expect("write v1 empty slices");
+    let out_v1_empty = Command::new(noble_bin())
+        .args(["npkg", "reproduce", "--npkg"])
+        .arg(&v1_empty_path)
+        .args(["--source"])
+        .arg(&src_path)
+        .args(["--toolchain-blake3", &tc])
+        .output()
+        .expect("run reproduce v1 empty");
+    assert!(!out_v1_empty.status.success(), "SingleIsaV1 with empty slice_recipes must fail closed");
+    assert!(
+        String::from_utf8_lossy(&out_v1_empty.stderr).contains("E_NPKG_RECIPE_MISSING_SLICE"),
+        "expected E_NPKG_RECIPE_MISSING_SLICE, got: {}",
+        String::from_utf8_lossy(&out_v1_empty.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

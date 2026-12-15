@@ -1696,6 +1696,35 @@ impl MantleFsStore {
         }
 
         let (view, prov, compact_witness) = verify_npkg_with_provenance_and_witness(npkg_bytes)?;
+        let view_contract_hex = crate::core::encode_hex_lower(view.contract_id());
+        let view_abi_hex = crate::core::encode_hex_lower(view.abi_id());
+        if recipe.expected_canonical_ssa_blake3 != prov.package_recipe.expected_canonical_ssa_blake3
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "outer recipe expected_canonical_ssa_blake3 `{}` disagrees with embedded provenance `{}`",
+                recipe.expected_canonical_ssa_blake3,
+                prov.package_recipe.expected_canonical_ssa_blake3
+            ))
+            .into());
+        }
+        if recipe.expected_contract_id != prov.package_recipe.expected_contract_id
+            || recipe.expected_contract_id != view_contract_hex
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "outer recipe expected_contract_id `{}` disagrees with provenance `{}` / container header `{view_contract_hex}`",
+                recipe.expected_contract_id, prov.package_recipe.expected_contract_id
+            ))
+            .into());
+        }
+        if recipe.expected_abi_id != prov.package_recipe.expected_abi_id
+            || recipe.expected_abi_id != view_abi_hex
+        {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "outer recipe expected_abi_id `{}` disagrees with provenance `{}` / container header `{view_abi_hex}`",
+                recipe.expected_abi_id, prov.package_recipe.expected_abi_id
+            ))
+            .into());
+        }
         let provenance_blake3 =
             Blake3Hex32::parse_hex(&prov.provenance_blake3).map_err(|err| {
                 MantleError::CasitaEnvelopeInvalid(format!("invalid provenance_blake3: {err}"))
@@ -2649,6 +2678,22 @@ fn verify_npkg_with_provenance_and_witness<'a>(
                 "recipe_provenance verification against .npkg failed: {err}"
             ))
         })?;
+    let header_contract_hex = crate::core::encode_hex_lower(view.contract_id());
+    if header_contract_hex != prov.package_recipe.expected_contract_id {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "container header contract_id `{header_contract_hex}` disagrees with provenance `{}`",
+            prov.package_recipe.expected_contract_id
+        ))
+        .into());
+    }
+    let header_abi_hex = crate::core::encode_hex_lower(view.abi_id());
+    if header_abi_hex != prov.package_recipe.expected_abi_id {
+        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+            "container header abi_id `{header_abi_hex}` disagrees with provenance `{}`",
+            prov.package_recipe.expected_abi_id
+        ))
+        .into());
+    }
 
     let mut slice_hex_digests: Vec<String> = Vec::new();
     match view.format() {
@@ -2701,13 +2746,40 @@ fn verify_npkg_with_provenance_and_witness<'a>(
                 Some(cw)
             }
             Err(err) => {
-                let claims_compact_schema = core::str::from_utf8(witness_slice)
-                    .is_ok_and(|s| s.contains(NPKG_COMPACT_WITNESS_SCHEMA_V1));
-                if claims_compact_schema {
-                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
-                        "embedded compact witness failed strict verification: {err}"
-                    ))
-                    .into());
+                let first_non_ws = witness_slice
+                    .iter()
+                    .copied()
+                    .find(|b| !b.is_ascii_whitespace());
+                if first_non_ws == Some(b'{') {
+                    reject_duplicate_json_keys(witness_slice).map_err(|dup_err| {
+                        MantleError::CasitaEnvelopeInvalid(format!(
+                            "embedded JSON witness failed strict syntax/duplicate-key check ({dup_err}) and compact witness verification ({err})"
+                        ))
+                    })?;
+                    let parsed_val: serde_json::Value = serde_json::from_slice(witness_slice)
+                        .map_err(|json_err| {
+                            MantleError::CasitaEnvelopeInvalid(format!(
+                                "embedded JSON witness failed parsing ({json_err}) and compact witness verification ({err})"
+                            ))
+                        })?;
+                    let is_compact_candidate = parsed_val.as_object().is_some_and(|obj| {
+                        let schema_matches = obj
+                            .get("schema")
+                            .and_then(|s| s.as_str())
+                            .is_some_and(|schema| {
+                                schema == NPKG_COMPACT_WITNESS_SCHEMA_V1
+                                    || schema.starts_with("noble-npkg-compact-witness/")
+                            });
+                        schema_matches
+                            || obj.contains_key("witness_kind")
+                            || obj.contains_key("witness_blake3")
+                    });
+                    if is_compact_candidate {
+                        return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                            "embedded compact witness failed strict verification: {err}"
+                        ))
+                        .into());
+                    }
                 }
                 None
             }
