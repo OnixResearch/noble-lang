@@ -12,6 +12,9 @@ use noble_verify_core::npkg_core::{
     NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE,
     NPKG_VERSION, NPKG_VERSION_V2,
 };
+use noble_verify_core::recipe::{
+    NobleRecipeV1, NobleRecipeV1Params, RecipeTransformKind,
+};
 use serde_json::Value;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -154,7 +157,7 @@ fn noble_version_json_and_text_report_identity_and_pqc_posture() {
     let schemas = json["frozen_schemas"]
         .as_array()
         .expect("frozen_schemas array");
-    assert_eq!(schemas.len(), 6);
+    assert_eq!(schemas.len(), 7);
 
     let text_out = Command::new(noble_bin())
         .arg("version")
@@ -179,7 +182,7 @@ fn noble_schemas_json_validates_all_six_frozen_golden_fixtures() {
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid schemas JSON");
     assert_eq!(json["all_golden_fixtures_valid"], true);
-    assert_eq!(json["schema_count"], 6);
+    assert_eq!(json["schema_count"], 7);
     let rows = json["schemas"].as_array().expect("schemas array");
     let names: Vec<&str> = rows
         .iter()
@@ -194,6 +197,7 @@ fn noble_schemas_json_validates_all_six_frozen_golden_fixtures() {
             "noble-lean435-nested-detail/v1",
             "mantle-store-state-v2",
             "noble-mantle-output-pathinfo/v1",
+            "noble-recipe/v1",
         ]
     );
     for row in rows {
@@ -417,4 +421,297 @@ fn noble_unknown_subcommand_and_missing_sibling_binary_fail_closed() {
     );
 
     let _ = fs::remove_dir_all(&empty_bin_dir);
+}
+
+fn h(label: &[u8]) -> String {
+    blake3::hash(label).to_hex().to_string()
+}
+
+#[test]
+fn noble_recipe_replay_alpha_inspect_verify_and_fail_closed_controls() {
+    let dir = fresh_temp_dir("recipe-alpha-verify");
+    let src = "\
+// Keep %tmp in comment untouched
+fn mix_kernel(%a: u64, %b: u64) -> u64 {
+  %tmp = i64.add %a, %b
+  %tmp2 = i64.xor %tmp, %a
+  ret %tmp2
+}
+";
+    let in_path = dir.join("mix_kernel.nssa");
+    let alpha_out_path = dir.join("mix_kernel_renamed.nssa");
+    let recipe_path = dir.join("alpha_recipe.json");
+    let verified_out_path = dir.join("mix_kernel_verified.nssa");
+    fs::write(&in_path, src).expect("write input .nssa");
+
+    let contract_id = h(b"cli-smoke/contract/mix/v1");
+    let abi_id = h(b"cli-smoke/abi/x86_64/v1");
+    let toolchain_b3 = h(b"cli-smoke/toolchain/lean4.35.0");
+
+    // 1. `noble recipe replay-alpha`: produces bit-exact alpha-renamed output + canonical recipe JSON
+    let replay = Command::new(noble_bin())
+        .args(["recipe", "replay-alpha", "--input"])
+        .arg(&in_path)
+        .args(["--from", "%tmp", "--to", "%sum", "--contract-id"])
+        .arg(&contract_id)
+        .args(["--abi-id"])
+        .arg(&abi_id)
+        .args(["--toolchain-blake3"])
+        .arg(&toolchain_b3)
+        .args(["--out"])
+        .arg(&alpha_out_path)
+        .args(["--recipe-out"])
+        .arg(&recipe_path)
+        .arg("--json")
+        .output()
+        .expect("run noble recipe replay-alpha");
+    assert!(
+        replay.status.success(),
+        "replay-alpha failed: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let rj: Value = serde_json::from_slice(&replay.stdout).expect("valid replay-alpha JSON");
+    assert_eq!(rj["schema"], "noble-recipe/v1");
+    assert_eq!(rj["raw_bytes_changed"], true);
+    assert_eq!(rj["cutoff_decision"], "ast_alpha_identical_skip_all");
+    assert_eq!(rj["skip_lean_source_proof"], true);
+    assert_eq!(rj["skip_caller_reverify"], true);
+    assert_eq!(rj["execution_admitted"], false);
+
+    let renamed_bytes = fs::read(&alpha_out_path).expect("read renamed output");
+    let renamed_str = String::from_utf8(renamed_bytes.clone()).expect("UTF-8 renamed");
+    assert!(renamed_str.contains("// Keep %tmp in comment untouched"));
+    assert!(renamed_str.contains("%sum = i64.add %a, %b"));
+    assert!(renamed_str.contains("%tmp2 = i64.xor %sum, %a"));
+
+    // 2. `noble recipe inspect`: verifies recipe_blake3 and reports honest non-admission
+    let inspect = Command::new(noble_bin())
+        .args(["recipe", "inspect", "--recipe"])
+        .arg(&recipe_path)
+        .arg("--json")
+        .output()
+        .expect("run noble recipe inspect");
+    assert!(
+        inspect.status.success(),
+        "recipe inspect failed: {}",
+        String::from_utf8_lossy(&inspect.stderr)
+    );
+    let ij: Value = serde_json::from_slice(&inspect.stdout).expect("valid inspect JSON");
+    assert_eq!(ij["verified_recipe_digest"], true);
+    assert_eq!(ij["execution_admitted"], false);
+    assert_eq!(ij["transform"], "ast_alpha_refactor");
+    assert_eq!(ij["rule_count"], 0);
+    assert_eq!(ij["recipe_blake3"], rj["recipe_blake3"]);
+
+    // 3. `noble recipe verify` (direct AstAlphaRefactor replay mode): bit-exact reproduction!
+    let verify_direct = Command::new(noble_bin())
+        .args(["recipe", "verify", "--recipe"])
+        .arg(&recipe_path)
+        .args(["--input"])
+        .arg(&in_path)
+        .args(["--toolchain-blake3"])
+        .arg(&toolchain_b3)
+        .args(["--out"])
+        .arg(&verified_out_path)
+        .arg("--json")
+        .output()
+        .expect("run noble recipe verify direct");
+    assert!(
+        verify_direct.status.success(),
+        "recipe verify direct failed: {}",
+        String::from_utf8_lossy(&verify_direct.stderr)
+    );
+    let vj: Value = serde_json::from_slice(&verify_direct.stdout).expect("valid verify JSON");
+    assert_eq!(vj["verified"], true);
+    assert_eq!(vj["mode"], "replayed_ast_alpha_refactor");
+    assert_eq!(vj["verified_recipe_digest"], true);
+    assert_eq!(vj["verified_output_blake3"], true);
+    assert_eq!(vj["verified_toolchain_blake3"], true);
+    assert_eq!(vj["cutoff_decision"], "ast_alpha_identical_skip_all");
+    assert_eq!(vj["execution_admitted"], false);
+    assert_eq!(
+        fs::read(&verified_out_path).expect("read verified out"),
+        renamed_bytes
+    );
+
+    // 4. `noble recipe verify` (supplied --output mode)
+    let verify_supplied = Command::new(noble_bin())
+        .args(["recipe", "verify", "--recipe"])
+        .arg(&recipe_path)
+        .args(["--output"])
+        .arg(&alpha_out_path)
+        .args(["--toolchain-blake3"])
+        .arg(&toolchain_b3)
+        .arg("--json")
+        .output()
+        .expect("run noble recipe verify supplied output");
+    assert!(
+        verify_supplied.status.success(),
+        "recipe verify supplied failed: {}",
+        String::from_utf8_lossy(&verify_supplied.stderr)
+    );
+    let vsj: Value =
+        serde_json::from_slice(&verify_supplied.stdout).expect("valid verify supplied JSON");
+    assert_eq!(vsj["verified"], true);
+    assert_eq!(vsj["mode"], "verified_supplied_output");
+
+    // 5. Negative control A: 1-bit tampered recipe_blake3 fails closed on inspect & verify
+    let raw_recipe = fs::read_to_string(&recipe_path).expect("read recipe json");
+    let orig_digest = ij["recipe_blake3"].as_str().expect("digest str");
+    let mut bad_chars: Vec<char> = orig_digest.chars().collect();
+    bad_chars[0] = if bad_chars[0] == '0' { '1' } else { '0' };
+    let bad_digest: String = bad_chars.into_iter().collect();
+    let tampered_recipe_path = dir.join("tampered_recipe.json");
+    fs::write(
+        &tampered_recipe_path,
+        raw_recipe.replace(orig_digest, &bad_digest),
+    )
+    .expect("write tampered recipe");
+
+    let bad_inspect = Command::new(noble_bin())
+        .args(["recipe", "inspect", "--recipe"])
+        .arg(&tampered_recipe_path)
+        .output()
+        .expect("inspect tampered recipe");
+    assert!(!bad_inspect.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_inspect.stderr).contains("E_RECIPE_DIGEST_MISMATCH"),
+        "expected E_RECIPE_DIGEST_MISMATCH, got: {}",
+        String::from_utf8_lossy(&bad_inspect.stderr)
+    );
+
+    // 6. Negative control B: 1-bit tampered output fails closed
+    let mut tampered_out = renamed_bytes.clone();
+    tampered_out[0] ^= 0x01;
+    let tampered_out_path = dir.join("tampered_out.nssa");
+    fs::write(&tampered_out_path, &tampered_out).expect("write tampered out");
+    let bad_out = Command::new(noble_bin())
+        .args(["recipe", "verify", "--recipe"])
+        .arg(&recipe_path)
+        .args(["--output"])
+        .arg(&tampered_out_path)
+        .args(["--toolchain-blake3"])
+        .arg(&toolchain_b3)
+        .output()
+        .expect("verify tampered output");
+    assert!(!bad_out.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_out.stderr).contains("E_RECIPE_OUTPUT_MISMATCH"),
+        "expected E_RECIPE_OUTPUT_MISMATCH, got: {}",
+        String::from_utf8_lossy(&bad_out.stderr)
+    );
+
+    // 7. Negative control C: wrong toolchain BLAKE3 fails closed
+    let wrong_tc = h(b"cli-smoke/toolchain/untrusted");
+    let bad_tc = Command::new(noble_bin())
+        .args(["recipe", "verify", "--recipe"])
+        .arg(&recipe_path)
+        .args(["--input"])
+        .arg(&in_path)
+        .args(["--toolchain-blake3"])
+        .arg(&wrong_tc)
+        .output()
+        .expect("verify wrong toolchain");
+    assert!(!bad_tc.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_tc.stderr).contains("E_RECIPE_TOOLCHAIN_MISMATCH"),
+        "expected E_RECIPE_TOOLCHAIN_MISMATCH, got: {}",
+        String::from_utf8_lossy(&bad_tc.stderr)
+    );
+
+    // 8. Negative control D: collision on replay-alpha fails closed
+    let bad_coll = Command::new(noble_bin())
+        .args(["recipe", "replay-alpha", "--input"])
+        .arg(&in_path)
+        .args(["--from", "%tmp", "--to", "%tmp2"])
+        .output()
+        .expect("replay-alpha collision");
+    assert!(!bad_coll.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_coll.stderr).contains("E_RECIPE_IDENT_COLLISION"),
+        "expected E_RECIPE_IDENT_COLLISION, got: {}",
+        String::from_utf8_lossy(&bad_coll.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn noble_recipe_cutoff_evaluates_all_four_semantic_early_cutoff_branches() {
+    let dir = fresh_temp_dir("recipe-cutoff");
+    let tc = h(b"cutoff/tc");
+
+    let make_recipe_file = |name: &str, ssa: &str, contract: &str, abi: &str| -> PathBuf {
+        let recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+            parent_blake3: h(b"cutoff/parent"),
+            parent_canonical_ssa_blake3: h(b"cutoff/ssa-base"),
+            parent_contract_id: h(b"cutoff/contract-v1"),
+            parent_abi_id: h(b"cutoff/abi-x86"),
+            pinned_toolchain_blake3: tc.clone(),
+            transform: RecipeTransformKind::LowerX86Regalloc,
+            rule_hashes: Vec::new(),
+            params_canonical_json: r#"{"kernel":"x86_64_cap_attenuate"}"#.to_string(),
+            expected_output_blake3: h(name.as_bytes()),
+            expected_canonical_ssa_blake3: ssa.to_string(),
+            expected_contract_id: contract.to_string(),
+            expected_abi_id: abi.to_string(),
+        })
+        .expect("build cutoff fixture recipe");
+        let p = dir.join(format!("{name}.json"));
+        fs::write(&p, recipe.to_canonical_json()).expect("write recipe fixture");
+        p
+    };
+
+    let ssa1 = h(b"cutoff/ssa-1");
+    let ssa2 = h(b"cutoff/ssa-2");
+    let c1 = h(b"cutoff/contract-1");
+    let c2 = h(b"cutoff/contract-2-timeout");
+    let abi_x86 = h(b"cutoff/abi-x86");
+    let abi_a64 = h(b"cutoff/abi-a64");
+
+    let r_base = make_recipe_file("base", &ssa1, &c1, &abi_x86);
+    let r_alpha = make_recipe_file("alpha", &ssa1, &c1, &abi_x86);
+    let r_opt = make_recipe_file("opt", &ssa2, &c1, &abi_x86);
+    let r_abi = make_recipe_file("new_abi", &ssa1, &c1, &abi_a64);
+    let r_break = make_recipe_file("breaking", &ssa2, &c2, &abi_x86);
+
+    let run_cutoff = |old_p: &PathBuf, new_p: &PathBuf| -> Value {
+        let out = Command::new(noble_bin())
+            .args(["recipe", "cutoff", "--old"])
+            .arg(old_p)
+            .args(["--new"])
+            .arg(new_p)
+            .arg("--json")
+            .output()
+            .expect("run noble recipe cutoff");
+        assert!(
+            out.status.success(),
+            "recipe cutoff failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid cutoff JSON")
+    };
+
+    let j1 = run_cutoff(&r_base, &r_alpha);
+    assert_eq!(j1["decision"], "ast_alpha_identical_skip_all");
+    assert_eq!(j1["skip_lean_source_proof"], true);
+    assert_eq!(j1["skip_caller_reverify"], true);
+
+    let j2 = run_cutoff(&r_base, &r_opt);
+    assert_eq!(j2["decision"], "contract_preserved_reuse_callers");
+    assert_eq!(j2["skip_lean_source_proof"], false);
+    assert_eq!(j2["skip_caller_reverify"], true);
+
+    let j3 = run_cutoff(&r_base, &r_abi);
+    assert_eq!(j3["decision"], "contract_preserved_new_abi");
+    assert_eq!(j3["skip_lean_source_proof"], true);
+    assert_eq!(j3["skip_caller_reverify"], false);
+    assert_eq!(j3["reverify_target_abi"], true);
+
+    let j4 = run_cutoff(&r_base, &r_break);
+    assert_eq!(j4["decision"], "full_reverify_required");
+    assert_eq!(j4["skip_lean_source_proof"], false);
+    assert_eq!(j4["skip_caller_reverify"], false);
+
+    let _ = fs::remove_dir_all(&dir);
 }

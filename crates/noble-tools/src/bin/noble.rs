@@ -28,6 +28,12 @@ use noble_verify_core::option_b_dag::{
     OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::recipe::{
+    alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, evaluate_semantic_early_cutoff,
+    validate_blake3_hex64, NobleRecipeV1, NobleRecipeV1Params, RecipeTransformKind,
+    SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH, MAX_RECIPE_JSON_BYTES,
+    NOBLE_RECIPE_SCHEMA_V1,
+};
 use noble_verify_core::witness_envelope::{
     AllocationWitness, CalleeDependencyEntry, DependencyWitness, FragmentLayoutEntry,
     LayoutWitness, RewriteSite, RewriteWitness, SlotLocationKind, SlotWitnessEntry,
@@ -45,6 +51,7 @@ const SCHEMA_PINNED_SPEC_MANIFEST_V1: &str = "noble-pinned-spec-manifest/v1";
 const SCHEMA_LEAN435_NESTED_DETAIL_V1: &str = "noble-lean435-nested-detail/v1";
 const SCHEMA_MANTLE_STORE_STATE_V2: &str = "mantle-store-state-v2";
 const SCHEMA_MANTLE_OUTPUT_PATHINFO_V1: &str = "noble-mantle-output-pathinfo/v1";
+const SCHEMA_NOBLE_RECIPE_V1: &str = NOBLE_RECIPE_SCHEMA_V1;
 
 const MAX_MANIFEST_FILE_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_JSON_SCAN_DEPTH: usize = 64;
@@ -117,6 +124,9 @@ fn print_usage() {
                (inspection is NOT authentication or execution admission).\n\
            verify-manifest --manifest <PATH> [--json]\n\
                Validate a strict-JSON noble-pinned-spec-manifest/v2 file (rejects v1 spec-only pins).\n\
+           recipe <inspect|cutoff|verify|replay-alpha> [args...]\n\
+               Inspect noble-recipe/v1 derivations, evaluate 4-layer semantic early cutoff,\n\
+               deterministically verify/replay recipes (Noble's `jj verify`), or run alpha-rename.\n\
          \n\
          Sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
            build [args...]          -> noble-lower [args...]\n\
@@ -192,6 +202,10 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             cmd_verify_manifest(rest)?;
             Ok(0)
         }
+        "recipe" => {
+            cmd_recipe(rest)?;
+            Ok(0)
+        }
         "build" => cmd_dispatch(SiblingBinary::NobleLower, &[], explicit_bin_dir.as_deref(), rest),
         "verify" => cmd_dispatch_verify(explicit_bin_dir.as_deref(), rest),
         "pack" => cmd_dispatch(SiblingBinary::NoblePack, &[], explicit_bin_dir.as_deref(), rest),
@@ -246,6 +260,7 @@ fn cmd_version(args: &[String]) -> Result<(), CliError> {
         SCHEMA_LEAN435_NESTED_DETAIL_V1,
         SCHEMA_MANTLE_STORE_STATE_V2,
         SCHEMA_MANTLE_OUTPUT_PATHINFO_V1,
+        SCHEMA_NOBLE_RECIPE_V1,
     ];
     let payload = json!({
         "tool": "noble",
@@ -363,6 +378,7 @@ fn validate_all_frozen_schemas() -> Result<Vec<SchemaValidationEntry>, CliError>
     let nested_detail_digest = validate_golden_lean435_nested_detail_v1()?;
     let mantle_state_digest = validate_golden_mantle_store_state_v2()?;
     let mantle_pathinfo_digest = validate_golden_mantle_output_pathinfo_v1()?;
+    let recipe_digest = validate_golden_noble_recipe_v1()?;
 
     Ok(vec![
         SchemaValidationEntry {
@@ -412,6 +428,14 @@ fn validate_all_frozen_schemas() -> Result<Vec<SchemaValidationEntry>, CliError>
             golden_digest_blake3: mantle_pathinfo_digest,
             fixture_status: "PASS",
             notes: "Content-bound Mantle output pathinfo (digest20_hex + content_size + content_blake3 + signer_name)",
+        },
+        SchemaValidationEntry {
+            schema: SCHEMA_NOBLE_RECIPE_V1,
+            category: "wire-json",
+            owner: "noble-verify-core::recipe",
+            golden_digest_blake3: recipe_digest,
+            fixture_status: "PASS",
+            notes: "Proof-carrying derivation recipe (4-layer identities, pinned toolchain, proved rule_hashes, BLAKE3 self-digest; zero execution admission)",
         },
     ])
 }
@@ -834,6 +858,145 @@ fn validate_golden_mantle_output_pathinfo_v1() -> Result<String, CliError> {
         ));
     }
     Ok(encode_hex(blake3::hash(golden.as_bytes()).as_bytes()))
+}
+
+fn validate_golden_noble_recipe_v1() -> Result<String, CliError> {
+    let parent_src = "fn add_golden(%a: u64, %b: u64) -> u64 {\n  %tmp = i64.add %a, %b\n  ret %tmp\n}\n";
+    let renamed = alpha_rename_nssa_ident(parent_src, "%tmp", "%sum").map_err(|e| {
+        CliError::fail(
+            "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+            format!("golden alpha_rename_nssa_ident failed: {e}"),
+        )
+    })?;
+    let parent_canon = compute_alpha_canonical_ssa_blake3(parent_src);
+    let renamed_canon = compute_alpha_canonical_ssa_blake3(&renamed);
+    if parent_canon != renamed_canon {
+        return Err(CliError::fail(
+            "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+            "golden alpha-rename did not preserve alpha-canonical SSA digest",
+        ));
+    }
+    let toolchain = encode_hex(blake3::hash(b"noble-schema-freeze/recipe-v1/toolchain").as_bytes());
+    let contract_id =
+        encode_hex(blake3::hash(b"noble-schema-freeze/recipe-v1/contract").as_bytes());
+    let abi_id = encode_hex(blake3::hash(b"noble-schema-freeze/recipe-v1/abi").as_bytes());
+    let recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: encode_hex(blake3::hash(parent_src.as_bytes()).as_bytes()),
+        parent_canonical_ssa_blake3: parent_canon.clone(),
+        parent_contract_id: contract_id.clone(),
+        parent_abi_id: abi_id.clone(),
+        pinned_toolchain_blake3: toolchain.clone(),
+        transform: RecipeTransformKind::AstAlphaRefactor,
+        rule_hashes: Vec::new(),
+        params_canonical_json: r#"{"from":"%tmp","to":"%sum"}"#.to_string(),
+        expected_output_blake3: encode_hex(blake3::hash(renamed.as_bytes()).as_bytes()),
+        expected_canonical_ssa_blake3: renamed_canon,
+        expected_contract_id: contract_id,
+        expected_abi_id: abi_id,
+    })
+    .map_err(|e| {
+        CliError::fail(
+            "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+            format!("golden noble-recipe/v1 build failed: {e}"),
+        )
+    })?;
+
+    let canonical = recipe.to_canonical_json();
+    let parsed = NobleRecipeV1::from_json_bytes(canonical.as_bytes()).map_err(|e| {
+        CliError::fail(
+            "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+            format!("golden noble-recipe/v1 parse failed: {e}"),
+        )
+    })?;
+    if parsed != recipe {
+        return Err(CliError::fail(
+            "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+            "golden noble-recipe/v1 roundtrip mismatch",
+        ));
+    }
+    parsed
+        .verify_replayed_output(renamed.as_bytes(), &toolchain)
+        .map_err(|e| {
+            CliError::fail(
+                "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+                format!("golden noble-recipe/v1 replay verification failed: {e}"),
+            )
+        })?;
+    let cutoff = evaluate_semantic_early_cutoff(
+        &parsed.parent_layer_identity(),
+        &parsed.expected_layer_identity(),
+    )
+    .map_err(|e| {
+        CliError::fail(
+            "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+            format!("golden noble-recipe/v1 cutoff failed: {e}"),
+        )
+    })?;
+    match cutoff {
+        SemanticCutoffDecision::AstAlphaIdenticalSkipAll {
+            canonical_ssa_blake3,
+        } if canonical_ssa_blake3 == parent_canon => {}
+        _ => {
+            return Err(CliError::fail(
+                "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+                "golden noble-recipe/v1 did not yield AstAlphaIdenticalSkipAll",
+            ));
+        }
+    }
+
+    // Negative control: 1-char tampered recipe_blake3 MUST fail closed with E_RECIPE_DIGEST_MISMATCH.
+    let mut bad_hex: Vec<char> = parsed.recipe_blake3.chars().collect();
+    bad_hex[0] = if bad_hex[0] == '0' { '1' } else { '0' };
+    let bad_digest: String = bad_hex.into_iter().collect();
+    let tampered = canonical.replace(&parsed.recipe_blake3, &bad_digest);
+    match NobleRecipeV1::from_json_bytes(tampered.as_bytes()) {
+        Err(err) if err.code == E_RECIPE_DIGEST_MISMATCH => {}
+        _ => {
+            return Err(CliError::fail(
+                "E_SCHEMA_GOLDEN_RECIPE_INVALID",
+                "negative control failed: tampered recipe_blake3 was not rejected",
+            ));
+        }
+    }
+    Ok(parsed.recipe_blake3)
+}
+
+fn write_regular_file_no_symlink(path: &Path, bytes: &[u8], label: &str) -> Result<(), CliError> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(CliError::fail(
+                "E_NOBLE_SYMLINK_REJECTED",
+                format!("refusing to write through symlink for {label}: `{}`", path.display()),
+            ));
+        }
+        if !meta.file_type().is_file() {
+            return Err(CliError::fail(
+                "E_NOBLE_NOT_REGULAR_FILE",
+                format!("refusing to write non-regular file for {label}: `{}`", path.display()),
+            ));
+        }
+    }
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create(true).truncate(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(0x20000); // O_NOFOLLOW (zero symlink TOCTOU)
+    }
+    let mut file = open_opts.open(path).map_err(|e| {
+        CliError::fail(
+            "E_NOBLE_IO_WRITE",
+            format!("failed to open {label} `{}` for writing: {e}", path.display()),
+        )
+    })?;
+    use std::io::Write as _;
+    file.write_all(bytes).map_err(|e| {
+        CliError::fail(
+            "E_NOBLE_IO_WRITE",
+            format!("failed to write {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    Ok(())
 }
 
 fn read_regular_file_bounded(
@@ -1372,6 +1535,658 @@ fn cmd_verify_manifest(args: &[String]) -> Result<(), CliError> {
                 println!("  receipts_blake3 : {pin}");
             }
             println!("  symbol_count    : {symbol_count}");
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecipeAlphaParams {
+    from: String,
+    to: String,
+}
+
+fn print_recipe_usage() {
+    eprintln!(
+        "usage: noble recipe <action> [args...]\n\
+         \n\
+         Actions:\n\
+           inspect --recipe <PATH> [--json]\n\
+               Parse & verify recipe_blake3 of a noble-recipe/v1 JSON file (NOT execution admission).\n\
+           cutoff --old <RECIPE_A> --new <RECIPE_B> [--json]\n\
+               Evaluate Noble 4-layer semantic early cutoff between two verified recipes.\n\
+           verify --recipe <PATH> --toolchain-blake3 <64-HEX> [--input <PATH>] [--output <PATH>] [--out <PATH>] [--json]\n\
+               Deterministically replay pure transforms (AstAlphaRefactor) or verify supplied output\n\
+               bytes against expected_output_blake3 and pinned_toolchain_blake3 fail-closed.\n\
+           replay-alpha --input <PATH> --from <IDENT> --to <IDENT> [--contract-id <64-HEX>] [--abi-id <64-HEX>] [--toolchain-blake3 <64-HEX>] [--out <PATH>] [--recipe-out <PATH>] [--json]\n\
+               Replay token-boundary-safe .nssa alpha-rename, emit a verified noble-recipe/v1, and\n\
+               confirm AstAlphaIdenticalSkipAll early cutoff."
+    );
+}
+
+fn load_verified_recipe_file(path: &Path, label: &str) -> Result<NobleRecipeV1, CliError> {
+    let bytes = read_regular_file_bounded(path, MAX_RECIPE_JSON_BYTES as u64, label)?;
+    NobleRecipeV1::from_json_bytes(&bytes).map_err(|err| CliError::fail(err.code, err.message))
+}
+
+fn cutoff_metadata(decision: &SemanticCutoffDecision) -> (&'static str, bool, bool, bool, Value) {
+    match decision {
+        SemanticCutoffDecision::AstAlphaIdenticalSkipAll {
+            canonical_ssa_blake3,
+        } => (
+            "ast_alpha_identical_skip_all",
+            true,
+            true,
+            false,
+            json!({ "canonical_ssa_blake3": canonical_ssa_blake3 }),
+        ),
+        SemanticCutoffDecision::ContractPreservedReuseCallers {
+            contract_id,
+            abi_id,
+        } => (
+            "contract_preserved_reuse_callers",
+            false,
+            true,
+            false,
+            json!({ "contract_id": contract_id, "abi_id": abi_id }),
+        ),
+        SemanticCutoffDecision::ContractPreservedNewAbi {
+            contract_id,
+            old_abi_id,
+            new_abi_id,
+        } => (
+            "contract_preserved_new_abi",
+            true,
+            false,
+            true,
+            json!({
+                "contract_id": contract_id,
+                "old_abi_id": old_abi_id,
+                "new_abi_id": new_abi_id,
+            }),
+        ),
+        SemanticCutoffDecision::FullReverifyRequired { reason } => (
+            "full_reverify_required",
+            false,
+            false,
+            true,
+            json!({ "reason": reason }),
+        ),
+    }
+}
+
+fn cmd_recipe(args: &[String]) -> Result<(), CliError> {
+    let Some(action) = args.first().map(String::as_str) else {
+        print_recipe_usage();
+        return Err(CliError::usage(
+            "missing action for `noble recipe` (expected inspect | cutoff | verify | replay-alpha)",
+        ));
+    };
+    let rest = &args[1..];
+    match action {
+        "-h" | "--help" | "help" => {
+            print_recipe_usage();
+            Ok(())
+        }
+        "inspect" => cmd_recipe_inspect(rest),
+        "cutoff" => cmd_recipe_cutoff(rest),
+        "verify" => cmd_recipe_verify(rest),
+        "replay-alpha" => cmd_recipe_replay_alpha(rest),
+        other => {
+            print_recipe_usage();
+            Err(CliError::usage(format!(
+                "unknown `noble recipe` action `{other}`"
+            )))
+        }
+    }
+}
+
+fn parse_flag_value(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+) -> Result<Option<String>, CliError> {
+    let cur = args[*idx].as_str();
+    if cur == flag {
+        let val = args
+            .get(*idx + 1)
+            .ok_or_else(|| CliError::usage(format!("{flag} requires a value")))?;
+        *idx += 2;
+        return Ok(Some(val.clone()));
+    }
+    let eq_prefix = format!("{flag}=");
+    if let Some(val) = cur.strip_prefix(&eq_prefix) {
+        if val.is_empty() {
+            return Err(CliError::usage(format!("{flag}= requires a non-empty value")));
+        }
+        *idx += 1;
+        return Ok(Some(val.to_string()));
+    }
+    Ok(None)
+}
+
+fn cmd_recipe_inspect(args: &[String]) -> Result<(), CliError> {
+    let mut recipe_path: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(val) = parse_flag_value(args, &mut i, "--recipe")? {
+            recipe_path = Some(PathBuf::from(val));
+        } else if args[i] == "--json" {
+            format = OutputFormat::Json;
+            i += 1;
+        } else {
+            return Err(CliError::usage(format!(
+                "unknown argument `{}` for `noble recipe inspect`",
+                args[i]
+            )));
+        }
+    }
+    let path = recipe_path.ok_or_else(|| {
+        CliError::usage("usage: noble recipe inspect --recipe <PATH> [--json]")
+    })?;
+
+    let recipe = load_verified_recipe_file(&path, "recipe")?;
+    let NobleRecipeV1 {
+        schema,
+        parent_blake3,
+        parent_canonical_ssa_blake3,
+        parent_contract_id,
+        parent_abi_id,
+        pinned_toolchain_blake3,
+        transform,
+        rule_hashes,
+        params_canonical_json,
+        expected_output_blake3,
+        expected_canonical_ssa_blake3,
+        expected_contract_id,
+        expected_abi_id,
+        recipe_blake3,
+    } = recipe;
+    const NOTICE: &str = "Recipe digest verified ONLY — inspection is NOT kernel verification or execution admission.";
+
+    match format {
+        OutputFormat::Json => {
+            let out = json!({
+                "schema": schema,
+                "recipe_blake3": recipe_blake3,
+                "transform": transform.as_str(),
+                "rule_count": rule_hashes.len(),
+                "rule_hashes": rule_hashes,
+                "pinned_toolchain_blake3": pinned_toolchain_blake3,
+                "parent_blake3": parent_blake3,
+                "expected_output_blake3": expected_output_blake3,
+                "params_canonical_json": params_canonical_json,
+                "parent_layer_identity": {
+                    "canonical_ssa_blake3": parent_canonical_ssa_blake3,
+                    "contract_id": parent_contract_id,
+                    "abi_id": parent_abi_id,
+                },
+                "expected_layer_identity": {
+                    "canonical_ssa_blake3": expected_canonical_ssa_blake3,
+                    "contract_id": expected_contract_id,
+                    "abi_id": expected_abi_id,
+                },
+                "verified_recipe_digest": true,
+                "execution_admitted": false,
+                "notice": NOTICE,
+            });
+            let rendered = serde_json::to_string_pretty(&out)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!("Noble Recipe Inspection ({})", path.display());
+            println!("  NOTICE                 : {NOTICE}");
+            println!("  schema                 : {schema}");
+            println!("  recipe_blake3          : {recipe_blake3}");
+            println!("  transform              : {}", transform.as_str());
+            println!("  rule_count             : {}", rule_hashes.len());
+            println!("  pinned_toolchain_b3    : {pinned_toolchain_blake3}");
+            println!("  parent_blake3          : {parent_blake3}");
+            println!("  expected_output_blake3 : {expected_output_blake3}");
+            println!("  parent_ssa_blake3      : {parent_canonical_ssa_blake3}");
+            println!("  expected_ssa_blake3    : {expected_canonical_ssa_blake3}");
+            println!("  parent_contract_id     : {parent_contract_id}");
+            println!("  expected_contract_id   : {expected_contract_id}");
+            println!("  parent_abi_id          : {parent_abi_id}");
+            println!("  expected_abi_id        : {expected_abi_id}");
+            println!("  verified_recipe_digest : true");
+            println!("  execution_admitted     : false");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recipe_cutoff(args: &[String]) -> Result<(), CliError> {
+    let mut old_path: Option<PathBuf> = None;
+    let mut new_path: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(val) = parse_flag_value(args, &mut i, "--old")? {
+            old_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--new")? {
+            new_path = Some(PathBuf::from(val));
+        } else if args[i] == "--json" {
+            format = OutputFormat::Json;
+            i += 1;
+        } else {
+            return Err(CliError::usage(format!(
+                "unknown argument `{}` for `noble recipe cutoff`",
+                args[i]
+            )));
+        }
+    }
+    let old_file = old_path.ok_or_else(|| {
+        CliError::usage("usage: noble recipe cutoff --old <RECIPE_A> --new <RECIPE_B> [--json]")
+    })?;
+    let new_file = new_path.ok_or_else(|| {
+        CliError::usage("usage: noble recipe cutoff --old <RECIPE_A> --new <RECIPE_B> [--json]")
+    })?;
+
+    let old_recipe = load_verified_recipe_file(&old_file, "old recipe")?;
+    let new_recipe = load_verified_recipe_file(&new_file, "new recipe")?;
+    let decision = evaluate_semantic_early_cutoff(
+        &old_recipe.expected_layer_identity(),
+        &new_recipe.expected_layer_identity(),
+    )
+    .map_err(|err| CliError::fail(err.code, err.message))?;
+
+    let (decision_str, skip_lean_source_proof, skip_caller_reverify, reverify_target_abi, detail) =
+        cutoff_metadata(&decision);
+
+    match format {
+        OutputFormat::Json => {
+            let out = json!({
+                "schema": SCHEMA_NOBLE_RECIPE_V1,
+                "old_recipe_blake3": old_recipe.recipe_blake3,
+                "new_recipe_blake3": new_recipe.recipe_blake3,
+                "decision": decision_str,
+                "skip_lean_source_proof": skip_lean_source_proof,
+                "skip_caller_reverify": skip_caller_reverify,
+                "reverify_target_abi": reverify_target_abi,
+                "detail": detail,
+                "execution_admitted": false,
+            });
+            let rendered = serde_json::to_string_pretty(&out)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!("Noble 4-Layer Semantic Early Cutoff");
+            println!("  old_recipe_blake3      : {}", old_recipe.recipe_blake3);
+            println!("  new_recipe_blake3      : {}", new_recipe.recipe_blake3);
+            println!("  decision               : {decision_str}");
+            println!("  skip_lean_source_proof : {skip_lean_source_proof}");
+            println!("  skip_caller_reverify   : {skip_caller_reverify}");
+            println!("  reverify_target_abi    : {reverify_target_abi}");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recipe_verify(args: &[String]) -> Result<(), CliError> {
+    let mut recipe_path: Option<PathBuf> = None;
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut toolchain_blake3: Option<String> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(val) = parse_flag_value(args, &mut i, "--recipe")? {
+            recipe_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--input")? {
+            input_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--output")? {
+            output_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--out")? {
+            out_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--toolchain-blake3")? {
+            toolchain_blake3 = Some(val);
+        } else if args[i] == "--json" {
+            format = OutputFormat::Json;
+            i += 1;
+        } else {
+            return Err(CliError::usage(format!(
+                "unknown argument `{}` for `noble recipe verify`",
+                args[i]
+            )));
+        }
+    }
+
+    let recipe_file = recipe_path.ok_or_else(|| {
+        CliError::usage(
+            "usage: noble recipe verify --recipe <PATH> --toolchain-blake3 <64-HEX> [--input <PATH>] [--output <PATH>] [--out <PATH>] [--json]",
+        )
+    })?;
+    let actual_toolchain = toolchain_blake3.ok_or_else(|| {
+        CliError::usage(
+            "usage: noble recipe verify --recipe <PATH> --toolchain-blake3 <64-HEX> [--input <PATH>] [--output <PATH>] [--out <PATH>] [--json]",
+        )
+    })?;
+    validate_blake3_hex64(&actual_toolchain, "toolchain_blake3")
+        .map_err(|err| CliError::fail(err.code, err.message))?;
+
+    let recipe = load_verified_recipe_file(&recipe_file, "recipe")?;
+
+    let (replayed_mode, verified_output_bytes) = match (&input_path, &output_path) {
+        (Some(in_file), None) => {
+            let input_bytes = read_regular_file_bounded(in_file, MAX_MANIFEST_FILE_BYTES, "input")?;
+            let actual_parent_b3 = encode_hex(blake3::hash(&input_bytes).as_bytes());
+            if actual_parent_b3 != recipe.parent_blake3 {
+                return Err(CliError::fail(
+                    "E_RECIPE_PARENT_MISMATCH",
+                    format!(
+                        "input BLAKE3 `{actual_parent_b3}` disagrees with recipe parent_blake3 `{}`",
+                        recipe.parent_blake3
+                    ),
+                ));
+            }
+            match recipe.transform {
+                RecipeTransformKind::AstAlphaRefactor => {
+                    reject_duplicate_json_keys(&recipe.params_canonical_json)?;
+                    let params: RecipeAlphaParams =
+                        serde_json::from_str(&recipe.params_canonical_json).map_err(|e| {
+                            CliError::fail(
+                                "E_RECIPE_INVALID_PARAMS",
+                                format!("invalid AstAlphaRefactor params_canonical_json: {e}"),
+                            )
+                        })?;
+                    let RecipeAlphaParams { from, to } = params;
+                    let src = std::str::from_utf8(&input_bytes).map_err(|e| {
+                        CliError::fail(
+                            "E_RECIPE_INPUT_UTF8",
+                            format!("input .nssa file is not valid UTF-8: {e}"),
+                        )
+                    })?;
+                    let renamed = alpha_rename_nssa_ident(src, &from, &to)
+                        .map_err(|err| CliError::fail(err.code, err.message))?;
+                    let actual_canon = compute_alpha_canonical_ssa_blake3(&renamed);
+                    if actual_canon != recipe.expected_canonical_ssa_blake3 {
+                        return Err(CliError::fail(
+                            "E_RECIPE_CANON_SSA_MISMATCH",
+                            format!(
+                                "replayed canonical_ssa_blake3 `{actual_canon}` disagrees with recipe expected `{}`",
+                                recipe.expected_canonical_ssa_blake3
+                            ),
+                        ));
+                    }
+                    recipe
+                        .verify_replayed_output(renamed.as_bytes(), &actual_toolchain)
+                        .map_err(|err| CliError::fail(err.code, err.message))?;
+                    ("replayed_ast_alpha_refactor", renamed.into_bytes())
+                }
+                RecipeTransformKind::AstContractRefactor
+                | RecipeTransformKind::PeepholeRewriteTrace
+                | RecipeTransformKind::LowerX86Regalloc
+                | RecipeTransformKind::LowerAarch64Lap
+                | RecipeTransformKind::SpecializePolicy
+                | RecipeTransformKind::PackFatNpkgV2
+                | RecipeTransformKind::GenerateWordTable => {
+                    return Err(CliError::fail(
+                        "E_RECIPE_REPLAY_REQUIRES_OUTPUT",
+                        format!(
+                            "transform `{}` cannot be replayed directly inside `noble`; pass --output <PATH> to verify externally produced bytes",
+                            recipe.transform.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+        (maybe_in, Some(out_file_in)) => {
+            if let Some(in_file) = maybe_in {
+                let input_bytes =
+                    read_regular_file_bounded(in_file, MAX_MANIFEST_FILE_BYTES, "input")?;
+                let actual_parent_b3 = encode_hex(blake3::hash(&input_bytes).as_bytes());
+                if actual_parent_b3 != recipe.parent_blake3 {
+                    return Err(CliError::fail(
+                        "E_RECIPE_PARENT_MISMATCH",
+                        format!(
+                            "input BLAKE3 `{actual_parent_b3}` disagrees with recipe parent_blake3 `{}`",
+                            recipe.parent_blake3
+                        ),
+                    ));
+                }
+            }
+            let output_bytes =
+                read_regular_file_bounded(out_file_in, NPKG_MAX_FILE_BYTES, "output artifact")?;
+            recipe
+                .verify_replayed_output(&output_bytes, &actual_toolchain)
+                .map_err(|err| CliError::fail(err.code, err.message))?;
+            ("verified_supplied_output", output_bytes)
+        }
+        (None, None) => {
+            return Err(CliError::usage(
+                "noble recipe verify requires --input <PATH> (for AstAlphaRefactor replay) and/or --output <PATH>",
+            ));
+        }
+    };
+
+    if let Some(dest) = &out_path {
+        write_regular_file_no_symlink(dest, &verified_output_bytes, "verified output")?;
+    }
+
+    let cutoff = evaluate_semantic_early_cutoff(
+        &recipe.parent_layer_identity(),
+        &recipe.expected_layer_identity(),
+    )
+    .map_err(|err| CliError::fail(err.code, err.message))?;
+    let (cutoff_str, skip_lean_source_proof, skip_caller_reverify, reverify_target_abi, detail) =
+        cutoff_metadata(&cutoff);
+    let output_blake3 = encode_hex(blake3::hash(&verified_output_bytes).as_bytes());
+
+    match format {
+        OutputFormat::Json => {
+            let out = json!({
+                "verified": true,
+                "mode": replayed_mode,
+                "schema": recipe.schema,
+                "recipe_blake3": recipe.recipe_blake3,
+                "transform": recipe.transform.as_str(),
+                "output_size_bytes": verified_output_bytes.len(),
+                "output_blake3": output_blake3,
+                "toolchain_blake3": actual_toolchain,
+                "verified_recipe_digest": true,
+                "verified_output_blake3": true,
+                "verified_toolchain_blake3": true,
+                "cutoff_decision": cutoff_str,
+                "skip_lean_source_proof": skip_lean_source_proof,
+                "skip_caller_reverify": skip_caller_reverify,
+                "reverify_target_abi": reverify_target_abi,
+                "cutoff_detail": detail,
+                "execution_admitted": false,
+            });
+            let rendered = serde_json::to_string_pretty(&out)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!("VERIFIED noble-recipe/v1 ({replayed_mode})");
+            println!("  recipe_blake3          : {}", recipe.recipe_blake3);
+            println!("  transform              : {}", recipe.transform.as_str());
+            println!("  output_blake3          : {output_blake3}");
+            println!("  output_size_bytes      : {} B", verified_output_bytes.len());
+            println!("  toolchain_blake3       : {actual_toolchain}");
+            println!("  cutoff_decision        : {cutoff_str}");
+            println!("  skip_lean_source_proof : {skip_lean_source_proof}");
+            println!("  skip_caller_reverify   : {skip_caller_reverify}");
+            println!("  execution_admitted     : false");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_recipe_replay_alpha(args: &[String]) -> Result<(), CliError> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut from_ident: Option<String> = None;
+    let mut to_ident: Option<String> = None;
+    let mut contract_id: Option<String> = None;
+    let mut abi_id: Option<String> = None;
+    let mut toolchain_blake3: Option<String> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut recipe_out_path: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut i = 0usize;
+    while i < args.len() {
+        if let Some(val) = parse_flag_value(args, &mut i, "--input")? {
+            input_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--from")? {
+            from_ident = Some(val);
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--to")? {
+            to_ident = Some(val);
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--contract-id")? {
+            contract_id = Some(val);
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--abi-id")? {
+            abi_id = Some(val);
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--toolchain-blake3")? {
+            toolchain_blake3 = Some(val);
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--out")? {
+            out_path = Some(PathBuf::from(val));
+        } else if let Some(val) = parse_flag_value(args, &mut i, "--recipe-out")? {
+            recipe_out_path = Some(PathBuf::from(val));
+        } else if args[i] == "--json" {
+            format = OutputFormat::Json;
+            i += 1;
+        } else {
+            return Err(CliError::usage(format!(
+                "unknown argument `{}` for `noble recipe replay-alpha`",
+                args[i]
+            )));
+        }
+    }
+
+    let in_file = input_path.ok_or_else(|| {
+        CliError::usage(
+            "usage: noble recipe replay-alpha --input <PATH> --from <IDENT> --to <IDENT> [--contract-id <64-HEX>] [--abi-id <64-HEX>] [--toolchain-blake3 <64-HEX>] [--out <PATH>] [--recipe-out <PATH>] [--json]",
+        )
+    })?;
+    let from = from_ident.ok_or_else(|| {
+        CliError::usage("noble recipe replay-alpha requires --from <IDENT>")
+    })?;
+    let to = to_ident.ok_or_else(|| {
+        CliError::usage("noble recipe replay-alpha requires --to <IDENT>")
+    })?;
+
+    let raw_bytes = read_regular_file_bounded(&in_file, MAX_MANIFEST_FILE_BYTES, "input .nssa")?;
+    let src = String::from_utf8(raw_bytes).map_err(|e| {
+        CliError::fail(
+            "E_RECIPE_INPUT_UTF8",
+            format!("input .nssa file is not valid UTF-8: {e}"),
+        )
+    })?;
+    let renamed = alpha_rename_nssa_ident(&src, &from, &to)
+        .map_err(|err| CliError::fail(err.code, err.message))?;
+
+    let parent_blake3 = encode_hex(blake3::hash(src.as_bytes()).as_bytes());
+    let expected_output_blake3 = encode_hex(blake3::hash(renamed.as_bytes()).as_bytes());
+    let parent_canon = compute_alpha_canonical_ssa_blake3(&src);
+    let expected_canon = compute_alpha_canonical_ssa_blake3(&renamed);
+
+    let resolved_contract = match contract_id {
+        Some(hex) => {
+            validate_blake3_hex64(&hex, "contract_id")
+                .map_err(|err| CliError::fail(err.code, err.message))?;
+            hex
+        }
+        None => encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-contract/v1").as_bytes()),
+    };
+    let resolved_abi = match abi_id {
+        Some(hex) => {
+            validate_blake3_hex64(&hex, "abi_id")
+                .map_err(|err| CliError::fail(err.code, err.message))?;
+            hex
+        }
+        None => encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-abi/v1").as_bytes()),
+    };
+    let resolved_toolchain = match toolchain_blake3 {
+        Some(hex) => {
+            validate_blake3_hex64(&hex, "toolchain_blake3")
+                .map_err(|err| CliError::fail(err.code, err.message))?;
+            hex
+        }
+        None => encode_hex(blake3::hash(b"noble-recipe-replay-alpha/default-toolchain/v1").as_bytes()),
+    };
+
+    let params_json = serde_json::to_string(&json!({ "from": from, "to": to }))
+        .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+
+    let recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: parent_blake3.clone(),
+        parent_canonical_ssa_blake3: parent_canon.clone(),
+        parent_contract_id: resolved_contract.clone(),
+        parent_abi_id: resolved_abi.clone(),
+        pinned_toolchain_blake3: resolved_toolchain.clone(),
+        transform: RecipeTransformKind::AstAlphaRefactor,
+        rule_hashes: Vec::new(),
+        params_canonical_json: params_json,
+        expected_output_blake3: expected_output_blake3.clone(),
+        expected_canonical_ssa_blake3: expected_canon.clone(),
+        expected_contract_id: resolved_contract,
+        expected_abi_id: resolved_abi,
+    })
+    .map_err(|err| CliError::fail(err.code, err.message))?;
+
+    recipe
+        .verify_replayed_output(renamed.as_bytes(), &resolved_toolchain)
+        .map_err(|err| CliError::fail(err.code, err.message))?;
+    let cutoff = evaluate_semantic_early_cutoff(
+        &recipe.parent_layer_identity(),
+        &recipe.expected_layer_identity(),
+    )
+    .map_err(|err| CliError::fail(err.code, err.message))?;
+    let (cutoff_str, skip_lean_source_proof, skip_caller_reverify, reverify_target_abi, detail) =
+        cutoff_metadata(&cutoff);
+
+    if let Some(dest) = &out_path {
+        write_regular_file_no_symlink(dest, renamed.as_bytes(), "alpha-renamed output")?;
+    }
+    let canonical_recipe_json = recipe.to_canonical_json();
+    if let Some(r_dest) = &recipe_out_path {
+        write_regular_file_no_symlink(
+            r_dest,
+            canonical_recipe_json.as_bytes(),
+            "canonical recipe JSON",
+        )?;
+    }
+
+    let raw_bytes_changed = src != renamed;
+    match format {
+        OutputFormat::Json => {
+            let recipe_val: Value = serde_json::from_str(&canonical_recipe_json)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            let out = json!({
+                "schema": SCHEMA_NOBLE_RECIPE_V1,
+                "recipe_blake3": recipe.recipe_blake3,
+                "parent_blake3": parent_blake3,
+                "expected_output_blake3": expected_output_blake3,
+                "canonical_ssa_blake3": expected_canon,
+                "raw_bytes_changed": raw_bytes_changed,
+                "cutoff_decision": cutoff_str,
+                "skip_lean_source_proof": skip_lean_source_proof,
+                "skip_caller_reverify": skip_caller_reverify,
+                "reverify_target_abi": reverify_target_abi,
+                "cutoff_detail": detail,
+                "execution_admitted": false,
+                "recipe": recipe_val,
+            });
+            let rendered = serde_json::to_string_pretty(&out)
+                .map_err(|e| CliError::fail("E_NOBLE_JSON_ENCODE", e.to_string()))?;
+            println!("{rendered}");
+        }
+        OutputFormat::Text => {
+            println!("ALPHA-RENAMED .nssa (noble-recipe/v1)");
+            println!("  recipe_blake3          : {}", recipe.recipe_blake3);
+            println!("  parent_blake3          : {parent_blake3}");
+            println!("  expected_output_blake3 : {expected_output_blake3}");
+            println!("  canonical_ssa_blake3   : {expected_canon}");
+            println!("  raw_bytes_changed      : {raw_bytes_changed}");
+            println!("  cutoff_decision        : {cutoff_str}");
+            println!("  skip_lean_source_proof : {skip_lean_source_proof}");
+            println!("  skip_caller_reverify   : {skip_caller_reverify}");
+            println!("  execution_admitted     : false");
         }
     }
     Ok(())

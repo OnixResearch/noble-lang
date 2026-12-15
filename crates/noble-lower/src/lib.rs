@@ -31,6 +31,7 @@ pub mod pcc_mem;
 pub mod proof_scope;
 pub mod propagate_hash;
 pub mod pure_noble_os;
+pub mod recipe_runner;
 pub mod store_world_emit;
 pub mod store_world_locations;
 pub mod store_world_regalloc;
