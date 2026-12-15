@@ -50,44 +50,60 @@ pub const NOSTD_PINNED_PERMITTED_AXIOM_PINS: [(&str, &str); 3] = [
     ),
 ];
 
-/// Compiled-in Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` transitive Merkle digests for the
-/// pinned `Init` nested inductive `Lean.Syntax` (`num_nested = 2`, pulled in by `Init`'s
+/// Domain separation tag for pinning every `ExportDeclDetail` field (`Ind`/`Ctor`/`Rec`,
+/// including all `Rec.rules` RHS expression digests) of the pinned Lean 4.35 `Init` nested
+/// inductive `Lean.Syntax`.
+pub(crate) const PINNED_NESTED_DETAIL_DOMAIN: &str = "noble-lean435-nested-detail/v1";
+
+/// Compiled-in Lean 4.35 `(name, OPTB_BASE_DECL_DIGEST_DOMAIN, noble-lean435-nested-detail/v1)`
+/// pins for the `Init` nested inductive `Lean.Syntax` (`num_nested = 2`, pulled in by `Init`'s
 /// `autoParam` terms on `Std.LinearOrderPackage.ofLE` and `LawfulGetElem`).
 ///
+/// Both the transitive structural digest AND every `ExportDeclDetail` field (including `Ind`
+/// `ctors`/`num_nested`, `Ctor` `induct`/`cidx`/`num_fields`, and `Rec` `num_params`/`num_indices`/
+/// `num_motives`/`num_minors`/`k`/`all`/`rules[ctor, nfields, rhs]`) MUST match bit-exact.
 /// Any unpinned or tampered `num_nested != 0` inductive, constructor, or recursor is ALWAYS
 /// rejected fail-closed.
-pub(crate) const PINNED_LEAN435_NESTED_INDUCTIVE_DECLS: [(&str, &str); 8] = [
+pub(crate) const PINNED_LEAN435_NESTED_INDUCTIVE_DECLS: [(&str, &str, &str); 8] = [
     (
         "Lean.Syntax",
         "df08f23b1d5b7c72aca88e535329629800eeb3572992642ca43bc9448675be8a",
+        "f028cf80c2593582e1ce36d60887b08add9d737538c4c0fe773e9ec6cd2f7650",
     ),
     (
         "Lean.Syntax.missing",
         "dff9f846f1f0144c4b12df1d75a28b357942cd8f356a746865416e6b6ca4b544",
+        "b9cc873a15f34ea928788ca4f742e51b89e788b31f5d8458c7742360b5f77aa6",
     ),
     (
         "Lean.Syntax.node",
         "fafe74df159d179b93950ad7eee3d384c1b69278e3c669976ae21a7c03461fbf",
+        "02694acb56d001db5766b1ec7b4434e3f22a4868912b396833e8027b5dcdfa46",
     ),
     (
         "Lean.Syntax.atom",
         "21285514b13721913f4928459c9e2f3400b761d8dbd49c12fbaa43fa2b78b26e",
+        "b3ac19fd98756add6b44e1e4f2b2533ab66ade1ceb5f498f3fed7189b81888a1",
     ),
     (
         "Lean.Syntax.ident",
         "cdc51db1cd537f9973dff35e204f569be739d628635f0978f520626fe202269f",
+        "c053566d96b4a576991623b8c6e2dad100eb6f0a1df7a361b8b69fe54faf799c",
     ),
     (
         "Lean.Syntax.rec",
         "d1fff1bb4e7356b94575c4a0bcededbb847cffba4be4f762eb28eed6fe65eabe",
+        "05c1a3cdfbab3e93d0990dc4c2f84f249cca1907a61636dd43a05aa4fa636fb5",
     ),
     (
         "Lean.Syntax.rec_1",
         "167a457e1e1ebabe0e194d0d6ecdd109acdcc2153d2bdb2fa971786565730859",
+        "59666968e2830bb527d2056aff402def52f883253b90b81e4e7c3584cc2045a7",
     ),
     (
         "Lean.Syntax.rec_2",
         "5fa54834c93551ac9dc72b5e4495fa25e24abfb4278727d44c918b868773c02c",
+        "216f4be7836e541bddbafd1d9698d335afdfa24dc941e857ec0961d0737d7afd",
     ),
 ];
 
@@ -2531,26 +2547,166 @@ impl ExportDag {
         Ok(digest)
     }
 
-    /// Returns `true` ONLY when `decl_id` matches both the exact dotted name AND the compiled-in
-    /// Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` transitive Merkle digest of a pinned `Init` nested
-    /// inductive declaration (`Lean.Syntax` / its constructors / its recursors).
+    /// Compute the exact canonical digest (`PINNED_NESTED_DETAIL_DOMAIN`) covering every
+    /// `ExportDeclDetail` field (`Ind`/`Ctor`/`Rec`, including all `Rec.rules` RHS expression
+    /// digests and metadata) so no recursor rule, `k` flag, or inductive/ctor metadata can be
+    /// mutated on a pinned Lean 4.35 nested-inductive declaration.
+    pub(crate) fn compute_nested_detail_digest(
+        &self,
+        decl_id: u32,
+    ) -> Result<[u8; 32], OptionBNoStdError> {
+        let decl = self.decls.get(&decl_id).ok_or_else(|| {
+            OptionBNoStdError::new(
+                E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
+                format!(
+                    "declaration `{}` absent from Option B export DAG",
+                    self.names.display(decl_id)
+                ),
+            )
+        })?;
+        let ExportDecl {
+            name: _,
+            kind,
+            ref level_params,
+            type_expr,
+            value_expr,
+            ref detail,
+        } = *decl;
+        let mut h = blake3::Hasher::new();
+        h.update(PINNED_NESTED_DETAIL_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(kind.as_str().as_bytes());
+        h.update(&[0u8]);
+        self.names.hash_into(decl_id, &mut h);
+        h.update(&(level_params.len() as u64).to_le_bytes());
+        for &lp in level_params {
+            self.names.hash_into(lp, &mut h);
+        }
+        h.update(&self.expr_merkle_digest(type_expr)?);
+        match value_expr {
+            Some(v) => {
+                h.update(&[1u8]);
+                h.update(&self.expr_merkle_digest(v)?);
+            }
+            None => {
+                h.update(&[0u8]);
+            }
+        }
+        match *detail {
+            ExportDeclDetail::Ind {
+                num_params,
+                num_indices,
+                ref all,
+                ref ctors,
+                is_rec,
+                is_reflexive,
+                num_nested,
+            } => {
+                h.update(b"detail:ind\0");
+                h.update(&num_params.to_le_bytes());
+                h.update(&num_indices.to_le_bytes());
+                h.update(&[u8::from(is_rec), u8::from(is_reflexive)]);
+                h.update(&num_nested.to_le_bytes());
+                h.update(&(all.len() as u64).to_le_bytes());
+                for &nm in all {
+                    self.names.hash_into(nm, &mut h);
+                }
+                h.update(&(ctors.len() as u64).to_le_bytes());
+                for &nm in ctors {
+                    self.names.hash_into(nm, &mut h);
+                }
+            }
+            ExportDeclDetail::Ctor {
+                induct,
+                cidx,
+                num_params,
+                num_fields,
+            } => {
+                h.update(b"detail:ctor\0");
+                self.names.hash_into(induct, &mut h);
+                h.update(&cidx.to_le_bytes());
+                h.update(&num_params.to_le_bytes());
+                h.update(&num_fields.to_le_bytes());
+            }
+            ExportDeclDetail::Rec {
+                ref all,
+                num_params,
+                num_indices,
+                num_motives,
+                num_minors,
+                ref rules,
+                k,
+            } => {
+                h.update(b"detail:rec\0");
+                h.update(&num_params.to_le_bytes());
+                h.update(&num_indices.to_le_bytes());
+                h.update(&num_motives.to_le_bytes());
+                h.update(&num_minors.to_le_bytes());
+                h.update(&[u8::from(k)]);
+                h.update(&(all.len() as u64).to_le_bytes());
+                for &nm in all {
+                    self.names.hash_into(nm, &mut h);
+                }
+                h.update(&(rules.len() as u64).to_le_bytes());
+                for &ExportRecRule {
+                    ctor,
+                    nfields,
+                    rhs,
+                } in rules
+                {
+                    self.names.hash_into(ctor, &mut h);
+                    h.update(&nfields.to_le_bytes());
+                    h.update(&self.expr_merkle_digest(rhs)?);
+                }
+            }
+            ExportDeclDetail::Axiom
+            | ExportDeclDetail::Def { hints: _ }
+            | ExportDeclDetail::Thm
+            | ExportDeclDetail::Opaque
+            | ExportDeclDetail::Quot { quot_kind: _ } => {
+                return Err(OptionBNoStdError::new(
+                    E_NOSTD_OPTB_PARSE_INVALID,
+                    format!(
+                        "pinned nested-inductive detail check requires Ind/Ctor/Rec for `{}`",
+                        self.names.display(decl_id)
+                    ),
+                ));
+            }
+        }
+        Ok(*h.finalize().as_bytes())
+    }
+
+    /// Returns `true` ONLY when `decl_id` matches the exact dotted name, the compiled-in
+    /// Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` transitive Merkle digest, AND the compiled-in
+    /// `PINNED_NESTED_DETAIL_DOMAIN` full `ExportDeclDetail` digest (covering every `Rec.rules`
+    /// RHS, `k`, `num_*`, `all`, `ctors`, `induct`, `cidx`, and `num_fields`).
     pub(crate) fn is_pinned_lean435_nested_decl(&self, decl_id: u32) -> bool {
-        let mut expected_hex_opt: Option<&str> = None;
-        for &(name, hex) in &PINNED_LEAN435_NESTED_INDUCTIVE_DECLS {
+        let mut expected_pair: Option<(&str, &str)> = None;
+        for &(name, merkle_hex, detail_hex) in &PINNED_LEAN435_NESTED_INDUCTIVE_DECLS {
             if self.names.matches_dotted_str(decl_id, name) {
-                expected_hex_opt = Some(hex);
+                expected_pair = Some((merkle_hex, detail_hex));
                 break;
             }
         }
-        let Some(expected_hex) = expected_hex_opt else {
+        let Some((expected_merkle_hex, expected_detail_hex)) = expected_pair else {
             return false;
         };
-        let Ok(expected) = decode_hex32_strict(expected_hex) else {
+        let (Ok(expected_merkle), Ok(expected_detail)) = (
+            decode_hex32_strict(expected_merkle_hex),
+            decode_hex32_strict(expected_detail_hex),
+        ) else {
             return false;
         };
         let mut ctx = DeclDigestCtx::new();
-        match self.compute_transitive_decl_digest_inner(decl_id, &mut ctx, 0) {
-            Ok((actual, _)) => actual == expected,
+        let merkle_ok = match self.compute_transitive_decl_digest_inner(decl_id, &mut ctx, 0) {
+            Ok((actual, _)) => actual == expected_merkle,
+            Err(_) => false,
+        };
+        if !merkle_ok {
+            return false;
+        }
+        match self.compute_nested_detail_digest(decl_id) {
+            Ok(actual_detail) => actual_detail == expected_detail,
             Err(_) => false,
         }
     }
@@ -4390,5 +4546,157 @@ theorem uses_all_three_axioms (p q : Prop) (h : p ↔ q)
         );
         ExportDag::parse_ndjson(good_0.as_bytes(), 4096)
             .expect("canonical natVal \"0\" must parse cleanly");
+    }
+
+    #[test]
+    fn pinned_lean435_nested_syntax_detail_digests_and_rec_tamper_rejected() {
+        let src = r#"
+theorem uses_syntax_recs :
+    (∀ s : Lean.Syntax, s = s) ∧
+    (@Lean.Syntax.rec = @Lean.Syntax.rec) ∧
+    (@Lean.Syntax.rec_1 = @Lean.Syntax.rec_1) ∧
+    (@Lean.Syntax.rec_2 = @Lean.Syntax.rec_2) :=
+  ⟨fun _ => rfl, rfl, rfl, rfl⟩
+"#;
+        let ndjson = export_lean_module(
+            "syntax-detail-pins",
+            "SyntaxDetailPins",
+            src,
+            &["uses_syntax_recs"],
+        );
+        let dag = ExportDag::parse_ndjson(&ndjson, 16 * 1024 * 1024)
+            .expect("parse real Lean 4.35 Lean.Syntax export");
+        let mut mismatches: Vec<String> = Vec::new();
+        for &(decl_name, expected_merkle_hex, expected_detail_hex) in
+            &PINNED_LEAN435_NESTED_INDUCTIVE_DECLS
+        {
+            let id = dag
+                .names
+                .lookup_dotted(decl_name)
+                .unwrap_or_else(|| panic!("missing `{decl_name}` in export"));
+            let actual_merkle = dag
+                .compute_transitive_decl_digest(decl_name)
+                .expect("merkle digest");
+            let actual_detail = dag
+                .compute_nested_detail_digest(id)
+                .expect("detail digest");
+            let actual_merkle_hex = encode_hex32(&actual_merkle);
+            let actual_detail_hex = encode_hex32(&actual_detail);
+            assert_eq!(
+                actual_merkle_hex, expected_merkle_hex,
+                "Merkle digest mismatch for `{decl_name}`"
+            );
+            if actual_detail_hex != expected_detail_hex {
+                mismatches.push(format!("{decl_name}={actual_detail_hex}"));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "Detail digest mismatches:\n{}",
+            mismatches.join("\n")
+        );
+        for &(decl_name, _, _) in &PINNED_LEAN435_NESTED_INDUCTIVE_DECLS {
+            let id = dag.names.lookup_dotted(decl_name).expect("decl id");
+            assert!(
+                dag.is_pinned_lean435_nested_decl(id),
+                "`{decl_name}` must be recognized as pinned"
+            );
+        }
+
+        // Positive control: full `#![no_std]` kernel checks the unmodified export cleanly.
+        crate::lean_kernel_nostd::check_export_dag_kernel(
+            &dag,
+            "uses_syntax_recs",
+            &crate::lean_kernel_nostd::KernelCheckLimits::default_nostd(),
+        )
+        .expect("unmodified Lean.Syntax export must pass NoStdLeanKernel");
+
+        // Negative control 1: flip `"k":false` -> `"k":true` inside `Lean.Syntax.rec`
+        // (JSON keys are alphabetically ordered: `"all", ..., "k", "levelParams", "name", ...`).
+        let rec_id = dag.names.lookup_dotted("Lean.Syntax.rec").expect("rec id");
+        let ndjson_str = core::str::from_utf8(&ndjson).expect("utf8 ndjson");
+        let rec_needle = format!("\"name\":{rec_id},");
+        let mut tampered_k_lines: Vec<String> = Vec::new();
+        let mut flipped_k = false;
+        for line in ndjson_str.lines() {
+            if line.contains("\"recs\":[") && line.contains(&rec_needle) {
+                let rec_pos = line.find(&rec_needle).expect("rec pos");
+                let before = &line[..rec_pos];
+                let k_abs = before
+                    .rfind("\"k\":false")
+                    .expect("expected Lean.Syntax.rec to have k=false before its name field");
+                let mut mutated = String::with_capacity(line.len());
+                mutated.push_str(&line[..k_abs]);
+                mutated.push_str("\"k\":true");
+                mutated.push_str(&line[k_abs + "\"k\":false".len()..]);
+                tampered_k_lines.push(mutated);
+                flipped_k = true;
+            } else {
+                tampered_k_lines.push(line.to_string());
+            }
+        }
+        assert!(flipped_k, "must locate Lean.Syntax.rec line");
+        let tampered_k = format!("{}\n", tampered_k_lines.join("\n"));
+        let tampered_k_dag = ExportDag::parse_ndjson(tampered_k.as_bytes(), 16 * 1024 * 1024)
+            .expect("tampered k still parses structurally");
+        let rec_id_k = tampered_k_dag
+            .names
+            .lookup_dotted("Lean.Syntax.rec")
+            .expect("rec id");
+        assert!(
+            !tampered_k_dag.is_pinned_lean435_nested_decl(rec_id_k),
+            "mutating `k` on Lean.Syntax.rec MUST invalidate nested-detail pin"
+        );
+        let k_err = crate::lean_kernel_nostd::check_export_dag_kernel(
+            &tampered_k_dag,
+            "uses_syntax_recs",
+            &crate::lean_kernel_nostd::KernelCheckLimits::default_nostd(),
+        )
+        .expect_err("NoStdLeanKernel MUST reject mutated Lean.Syntax.rec `k` flag");
+        assert_eq!(k_err.code, crate::lean_kernel_nostd::E_KERNEL_INVALID_REC);
+
+        // Negative control 2: mutate `rhs` in a `Lean.Syntax.rec` reduction rule.
+        let mut tampered_rhs_lines: Vec<String> = Vec::new();
+        let mut mutated_rhs = false;
+        for line in ndjson_str.lines() {
+            if line.contains("\"recs\":[") && line.contains(&rec_needle) {
+                let rec_pos = line.find(&rec_needle).expect("rec pos");
+                let after_rec = &line[rec_pos..];
+                let rhs_rel = after_rec
+                    .find("\"rhs\":")
+                    .expect("expected rule rhs in Lean.Syntax.rec");
+                let abs_pos = rec_pos + rhs_rel + 6;
+                let after = &line[abs_pos..];
+                let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+                assert!(digits_len > 0);
+                let mut mutated = String::with_capacity(line.len());
+                mutated.push_str(&line[..abs_pos]);
+                mutated.push('0');
+                mutated.push_str(&after[digits_len..]);
+                tampered_rhs_lines.push(mutated);
+                mutated_rhs = true;
+            } else {
+                tampered_rhs_lines.push(line.to_string());
+            }
+        }
+        assert!(mutated_rhs, "must mutate rule rhs on Lean.Syntax.rec");
+        let tampered_rhs = format!("{}\n", tampered_rhs_lines.join("\n"));
+        let tampered_rhs_dag = ExportDag::parse_ndjson(tampered_rhs.as_bytes(), 16 * 1024 * 1024)
+            .expect("tampered rhs still parses structurally");
+        let rec_id_rhs = tampered_rhs_dag
+            .names
+            .lookup_dotted("Lean.Syntax.rec")
+            .expect("rec id");
+        assert!(
+            !tampered_rhs_dag.is_pinned_lean435_nested_decl(rec_id_rhs),
+            "mutating rule `rhs` on Lean.Syntax.rec MUST invalidate nested-detail pin"
+        );
+        let rhs_err = crate::lean_kernel_nostd::check_export_dag_kernel(
+            &tampered_rhs_dag,
+            "uses_syntax_recs",
+            &crate::lean_kernel_nostd::KernelCheckLimits::default_nostd(),
+        )
+        .expect_err("NoStdLeanKernel MUST reject mutated Lean.Syntax.rec rule rhs");
+        assert_eq!(rhs_err.code, crate::lean_kernel_nostd::E_KERNEL_INVALID_REC);
     }
 }

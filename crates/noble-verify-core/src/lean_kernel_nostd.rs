@@ -4278,11 +4278,19 @@ impl<'a> KernelChecker<'a> {
         }
         // Pinned Lean 4.35 Init nested-inductive recursors (e.g. `Lean.Syntax.rec`, `rec_1`, `rec_2`):
         // admitted ONLY when BOTH the recursor and its parent inductive match exact compiled-in
-        // `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests AND the recursor type is well-typed in `Sort`.
+        // `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests AND full `PINNED_NESTED_DETAIL_DOMAIN`
+        // detail digests (authenticating `num_params`, `num_indices`, `num_motives`, `num_minors`,
+        // `k`, `all`, and every `rule.{ctor,nfields,rhs}`), AND the recursor type and every
+        // `rule.rhs` pass level-parameter validation and CIC type inference.
         if self.dag.is_pinned_lean435_nested_decl(decl.name)
             && self.dag.is_pinned_lean435_nested_decl(all[0])
         {
             let _ = self.ensure_sort(ty_k, 0)?;
+            for rule in rules {
+                self.validate_expr_level_params(rule.rhs, allowed_lps)?;
+                let rhs_k = self.import_expr(rule.rhs, 0)?;
+                let _ = self.infer_type_core(rhs_k, true, 0)?;
+            }
             return Ok(());
         }
 
