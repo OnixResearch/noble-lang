@@ -1,0 +1,42 @@
+= Mantle Store Compatibility & Castore Optimization (`Snix` + `Casita`)
+:scope: noble
+:date: 2026-12-14
+:status: verified
+
+== 1. Summary
+
+Noble's zero-POSIX offline store core (`crates/noble-store-core`) and distributed CLI (`tools/noble-iroh-store`) now ship first-class compatibility with and castore optimization for the Mantle store (`OnixResearch/mantle`, supporting BOTH `snix` and `casita` backends) without adding any external Cargo dependencies or breaking bare-metal `#![no_std]` + `alloc` zero-POSIX builds.
+
+== 2. Architecture & Delivered Components
+
+* **Pure `#![no_std]` + `alloc` Mantle Compatibility & Castore Optimization Core (`crates/noble-store-core/src/mantle_compat.rs`):**
+  - Exact Mantle constants, closed `MantleStoreBackend { Snix, Casita }` enum (zero ambient/env/dir inference), static capability profiles (`Snix`: `overlay_composition=true`, `unsigned_admission=true`, `max_root_changes=None`; `Casita`: `overlay_composition=false`, `unsigned_admission=false`, `max_root_changes=Some(1024)`), `MantleStoreIdentityRecord` (`mantle-store-state-v1`/`v2`), and `validate_mantle_store_identity` enforcing exact Mantle error prefixes (`store-backend-unknown`, `store-backend-mismatch`, `store-identity-mismatch`).
+  - Canonical Mantle root naming (`mantle/outputs/<40-hex>`, `mantle/castore/<64-hex>`), deterministic 59-byte `MantleCastoreNode` (`NOBLE-MANTLE-CN1`, rejecting trailing/oversized bytes), content-bound `MantleOutputPathInfo` (`noble-mantle-output-pathinfo/v1`, binding `digest20_hex`, `content_size`, `content_blake3 == BLAKE3(content)`, and `signer_name`), newline-aligned Option B `leanexport` proof chunking (`split_into_castore_chunks` / `chunk_option_b_export` / `reassemble_option_b_export` deduplicating shared Lean 4.35 stdlib/semantics base closures across kernels), `CasitaBatchPlanner` enforcing Casita's 1,024-root atomic batch bound (`casita-batch-limit`) and `casita-root-conflict`, `#![forbid(unsafe_code)]` RFC 4648 base64 decoder + `parse_mantle_trust_policy_bytes` (`<= 65,536 B`, `1..=64` 32-byte Ed25519 keys), `MantleRetentionInterest`, and private-field capability views (`MantleOutputLookup`, `MantleDiscoveryView`, `MantleRootRegistry`).
+* **`std` Mantle-Compatible Filesystem Adapter (`crates/noble-store-core/src/mantle_adapter.rs`):**
+  - Zero `iroh`, zero `tokio`, zero networking dependencies; implements `SlotStoragePort`, `MantleDiscoveryPort`, and `MantleRetentionPort` so `ZeroTrustSlotController<MantleFsStore>` runs identically across `Snix` and `Casita`.
+  - Preflights `store-identity.json` and (under `Casita`) `casita-trusted-public-keys` BEFORE creating directories or mutating state; publishes new `store-identity.json` via `create_new` + `O_NOFOLLOW` + `hard_link` no-clobber with `AlreadyExists` re-preflight; re-validates `casita-trusted-public-keys` (`symlink_metadata` + `O_NOFOLLOW`) on EVERY read and publish under `Casita`.
+  - Enforces exact 2-entry regular-file envelopes (`mantle/castore/<64-hex>/{content, node.postcard}` and `mantle/outputs/<40-hex>/{content, pathinfo.json}`) with full BLAKE3 + root-digest re-verification on every read (zero trust in in-memory caches).
+  - Supports `put_chunked_blob_verified`, `put_chunked_bundle_payload` (verifying raw `BLAKE3(payload)` while indexing `bundle-<bundle_hash>.json` so `commit_slot_atomic` pins manifest + every chunk root into `retention-interests/<abi_id>.json`), and bounded O(1) `(contract_id, abi_id, text_blake3)` castore discovery (`MAX_MANTLE_BUCKET_ENTRIES = 64 < MAX_INDEX_POINTER_BYTES = 64 KiB`).
+* **Mantle CLI Subcommands (`tools/noble-iroh-store/src/main.rs` + `tests/mantle_cli_interop.rs`):**
+  - Added `mantle-info`, `mantle-put-chunked`, `mantle-get-chunked`, and `mantle-admit` with `O_NOFOLLOW` bounded regular-file reads and fail-closed verification.
+
+== 3. Honest Trust & Wire Framing Boundaries
+
+* **Custody vs Execution Admission (Never-Regress #1 & #16):** `casita-trusted-public-keys` checks in `noble-store-core` validate file structure, size/count bounds, RFC 4648 base64 32-byte key decoding, and trusted key-name membership (`#![no_std]` zero-extra-crypto-dep boundary); cryptographic Ed25519 signature verification is performed by Mantle's `crunch-store` host daemon. Neither policy membership nor a Mantle Ed25519 signature EVER grants Noble execution admission: `VerifiedImplSlot::admit` still strictly requires a sealed Noble `AdmissionReceipt` constructed from `AdmissionCapability` + `ProvenBound`.
+* **Self-Contained On-Disk Framing:** `MantleFsStore` matches Mantle's exact `store-identity.json` (`v1`/`v2`), explicit `snix`/`casita` capability profiles, root naming, 2-entry envelope structure, `casita-trusted-public-keys` format, 1,024-root batch bound, and error taxonomy, while using symlink-hardened plain directories (instead of `casita/casita.sqlite`), Noble's deterministic 59-byte `NOBLE-MANTLE-CN1` node framing (instead of `snix_castore::Node` postcard), Noble's `MantleOutputPathInfo` (`noble-mantle-output-pathinfo/v1`, instead of Nix NAR `snix_store::PathInfo`), and Noble's `MantleRetentionInterest` records under `retention-interests/<abi_id>.json` (instead of `crunch-gc-core::InterestRecord`).
+
+== 4. Verification & Independent Adversarial Audit Receipts
+
+* **Independent Read-Only Adversarial Gate (`gate-mantle`, `gemini-4-hydrogen-xhigh`):**
+  - Round 1 flagged 2 P1s (`read_output_envelope` missing content/digest20/signer binding + misleading Ed25519 wording; undisclosed framing boundary) and 4 P2s (`MAX_MANTLE_BUCKET_ENTRIES` vs 64 KiB cap, no-clobber `store-identity.json`, `planned_changes` digest consistency, `cmd_mantle_admit` pinning & `O_NOFOLLOW` reads).
+  - Round 2 caught a P1 in `cmd_mantle_admit` (domain-separated `bundle_blake3` vs raw `BLAKE3(bundle_wire)`), resolved cleanly via `put_chunked_bundle_payload` + namespaced `bundle-<bundle_hash>.json` pinning.
+  - Final Round 3 on `8a88d5e2`: **`VERDICT: PASS` (`0` P0, `0` P1)**.
+* **Local & Pure-Sandbox Gates:**
+  - `cargo test --offline -p noble-store-core`: **28/28 PASS** (including full `ZeroTrustSlotController<MantleFsStore>` lifecycle on `Snix` + `Casita`, >66% cross-kernel chunked `leanexport` dedup, bundle/witness chunk pinning, and all fail-closed negative controls).
+  - `cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test mantle_cli_interop`: **2/2 PASS** (including cross-kernel chunk reuse, 1-bit castore tamper refusal, `store-backend-mismatch`, `casita-trust-policy-missing`, and fail-closed `mantle-admit`).
+  - `./scripts/check-zero-posix.sh`: **7/7 PASS** (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, zero `libc`/`nix`/`rustix`, freestanding C99).
+  - `./scripts/check-tcb-hygiene.sh`: **12/12 PASS** (`noble-pcc` `prod_loc=16463 <= 16463`, `AGENTS.md=14340 <= 22000 B`, `0` `#[allow]`, `#![forbid(unsafe_code)]`, `0` `Deserialize` on proof witnesses).
+  - `nix flake check --offline -L`: **7/7 PASS** (`rust-tcb-lap-and-gates`, `tcb-hygiene-and-zero-posix`, `lean-triple-kernel-master`, `lean-triple-kernel-universal`, `lean-triple-kernel-pqc-cnsa2`, `verifier-provenance`, `noble-base-oleans`).
+  - `./scripts/verify-verus.sh`: **532 verified, 0 errors**.
+
+Upstream Friction: kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news `bots.claims` fallback claim with RFC 3339 UTC ETA and clean `RELEASE` upon completion
