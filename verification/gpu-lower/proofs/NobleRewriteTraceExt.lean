@@ -292,11 +292,11 @@ inductive ExtRewriteInst where
   | movRR      (dst src : Gpr)
   | movZero    (dst : Gpr)
   | movImm64   (dst : Gpr) (imm : W)
-  | addImm     (r : Gpr) (imm : W)
-  | subImm     (r : Gpr) (imm : W)
-  | andImm     (r : Gpr) (imm : W)
-  | orImm      (r : Gpr) (imm : W)
-  | xorImm     (r : Gpr) (imm : W)
+  | addImm     (r : Gpr) (imm : BitVec 32)
+  | subImm     (r : Gpr) (imm : BitVec 32)
+  | andImm     (r : Gpr) (imm : BitVec 32)
+  | orImm      (r : Gpr) (imm : BitVec 32)
+  | xorImm     (r : Gpr) (imm : BitVec 32)
   | shlImm8    (r : Gpr) (imm : UInt8)
   | shrImm8    (r : Gpr) (imm : UInt8)
   | rol64      (r : Gpr) (imm : UInt8)
@@ -331,15 +331,15 @@ def encodeExtInst : ExtRewriteInst → List UInt8
     [if dst.isExt then 0x49 else 0x48, (0xB8 : UInt8) + dst.low3] ++
       u32ToLeBytes (imm.extractLsb' 0 32) ++ u32ToLeBytes (imm.extractLsb' 32 32)
   | .addImm r imm =>
-    [if r.isExt then 0x49 else 0x48, 0x81, (0xC0 : UInt8) + r.low3] ++ u32ToLeBytes (imm.extractLsb' 0 32)
+    [if r.isExt then 0x49 else 0x48, 0x81, (0xC0 : UInt8) + r.low3] ++ u32ToLeBytes imm
   | .subImm r imm =>
-    [if r.isExt then 0x49 else 0x48, 0x81, (0xE8 : UInt8) + r.low3] ++ u32ToLeBytes (imm.extractLsb' 0 32)
+    [if r.isExt then 0x49 else 0x48, 0x81, (0xE8 : UInt8) + r.low3] ++ u32ToLeBytes imm
   | .andImm r imm =>
-    [if r.isExt then 0x49 else 0x48, 0x81, (0xE0 : UInt8) + r.low3] ++ u32ToLeBytes (imm.extractLsb' 0 32)
+    [if r.isExt then 0x49 else 0x48, 0x81, (0xE0 : UInt8) + r.low3] ++ u32ToLeBytes imm
   | .orImm r imm =>
-    [if r.isExt then 0x49 else 0x48, 0x81, (0xC8 : UInt8) + r.low3] ++ u32ToLeBytes (imm.extractLsb' 0 32)
+    [if r.isExt then 0x49 else 0x48, 0x81, (0xC8 : UInt8) + r.low3] ++ u32ToLeBytes imm
   | .xorImm r imm =>
-    [if r.isExt then 0x49 else 0x48, 0x81, (0xF0 : UInt8) + r.low3] ++ u32ToLeBytes (imm.extractLsb' 0 32)
+    [if r.isExt then 0x49 else 0x48, 0x81, (0xF0 : UInt8) + r.low3] ++ u32ToLeBytes imm
   | .shlImm8 r imm =>
     [if r.isExt then 0x49 else 0x48, 0xC1, (0xE0 : UInt8) + r.low3, imm]
   | .shrImm8 r imm =>
@@ -432,15 +432,15 @@ def stepExtInst (bpc : Nat) (ins : ExtRewriteInst) (s : ExtRWState) :
   | .movImm64 dst imm =>
     ({ s with pc := s.pc + 1, regs := updateReg s.regs dst imm }, [fetchEv])
   | .addImm r imm =>
-    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r + imm), flags := none }, [fetchEv])
+    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r + BitVec.signExtend 64 imm), flags := none }, [fetchEv])
   | .subImm r imm =>
-    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r - imm), flags := none }, [fetchEv])
+    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r - BitVec.signExtend 64 imm), flags := none }, [fetchEv])
   | .andImm r imm =>
-    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r &&& imm), flags := none }, [fetchEv])
+    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r &&& BitVec.signExtend 64 imm), flags := none }, [fetchEv])
   | .orImm r imm =>
-    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r ||| imm), flags := none }, [fetchEv])
+    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r ||| BitVec.signExtend 64 imm), flags := none }, [fetchEv])
   | .xorImm r imm =>
-    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r ^^^ imm), flags := none }, [fetchEv])
+    ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r ^^^ BitVec.signExtend 64 imm), flags := none }, [fetchEv])
   | .shlImm8 r imm =>
     ({ s with pc := s.pc + 1, regs := updateReg s.regs r (s.regs r <<< (imm.toNat % 64)), flags := none }, [fetchEv])
   | .shrImm8 r imm =>
@@ -642,10 +642,25 @@ def rule101_nop_elim : ExtRewriteRule where
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm hfl
     exact ⟨hh1, hf1, hh2, hf2, hr, hv, hm, fun h => hfl h⟩
 
+private theorem signExtend64_zero32 : BitVec.signExtend 64 (0#32) = 0#64 := rfl
+
+private theorem signExtend64_xor32 (c1 c2 : BitVec 32) :
+    BitVec.signExtend 64 c1 ^^^ BitVec.signExtend 64 c2 = BitVec.signExtend 64 (c1 ^^^ c2) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_xor, BitVec.getLsbD_signExtend, hi, decide_true, Bool.true_and]
+  by_cases h32 : i < 32
+  · simp [h32]
+  · simp [h32, BitVec.msb_eq_getLsbD_last]
+
+/-- Signed 32-bit addition non-overflow guard: `sext64(c1) + sext64(c2) = sext64(c1 + c2)`. -/
+def addImm32NoOverflow (c1 c2 : BitVec 32) : Bool :=
+  (BitVec.signExtend 64 c1 + BitVec.signExtend 64 c2) == BitVec.signExtend 64 (c1 + c2)
+
 /-- Rule 102: `[addImm r 0]` (7 B) -> `[]` (0 B). -/
 def rule102_add_zero_elim (r : Gpr) : ExtRewriteRule where
   ruleId := 102
-  pattern := [.addImm r 0#64]
+  pattern := [.addImm r 0#32]
   replacement := []
   flagsDeadAfter := true
   patNonEmpty := by simp
@@ -656,12 +671,12 @@ def rule102_add_zero_elim (r : Gpr) : ExtRewriteRule where
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun h => Bool.noConfusion h⟩
-    simp [execExtWindow, stepExtInst, updateReg_self, hr]
+    simp [execExtWindow, stepExtInst, signExtend64_zero32, updateReg_self, hr]
 
 /-- Rule 103: `[subImm r 0]` (7 B) -> `[]` (0 B). -/
 def rule103_sub_zero_elim (r : Gpr) : ExtRewriteRule where
   ruleId := 103
-  pattern := [.subImm r 0#64]
+  pattern := [.subImm r 0#32]
   replacement := []
   flagsDeadAfter := true
   patNonEmpty := by simp
@@ -672,12 +687,12 @@ def rule103_sub_zero_elim (r : Gpr) : ExtRewriteRule where
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun h => Bool.noConfusion h⟩
-    simp [execExtWindow, stepExtInst, updateReg_self, hr]
+    simp [execExtWindow, stepExtInst, signExtend64_zero32, updateReg_self, hr]
 
 /-- Rule 104: `[orImm r 0]` (7 B) -> `[]` (0 B). -/
 def rule104_or_zero_elim (r : Gpr) : ExtRewriteRule where
   ruleId := 104
-  pattern := [.orImm r 0#64]
+  pattern := [.orImm r 0#32]
   replacement := []
   flagsDeadAfter := true
   patNonEmpty := by simp
@@ -688,12 +703,12 @@ def rule104_or_zero_elim (r : Gpr) : ExtRewriteRule where
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun h => Bool.noConfusion h⟩
-    simp [execExtWindow, stepExtInst, updateReg_self, hr]
+    simp [execExtWindow, stepExtInst, signExtend64_zero32, updateReg_self, hr]
 
 /-- Rule 105: `[xorImm r 0]` (7 B) -> `[]` (0 B). -/
 def rule105_xor_zero_elim (r : Gpr) : ExtRewriteRule where
   ruleId := 105
-  pattern := [.xorImm r 0#64]
+  pattern := [.xorImm r 0#32]
   replacement := []
   flagsDeadAfter := true
   patNonEmpty := by simp
@@ -704,7 +719,7 @@ def rule105_xor_zero_elim (r : Gpr) : ExtRewriteRule where
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun h => Bool.noConfusion h⟩
-    simp [execExtWindow, stepExtInst, updateReg_self, hr]
+    simp [execExtWindow, stepExtInst, signExtend64_zero32, updateReg_self, hr]
 
 /-- Rule 106: `[shlImm8 r 0]` (4 B) -> `[]` (0 B). -/
 def rule106_shl_zero_elim (r : Gpr) : ExtRewriteRule where
@@ -813,7 +828,7 @@ def rule111_or_self_elim (r : Gpr) : ExtRewriteRule where
 /-- Rule 112: `[andImm r 0]` (7 B) -> `[movZero r]` (2–3 B). -/
 def rule112_and_zero_elim (r : Gpr) : ExtRewriteRule where
   ruleId := 112
-  pattern := [.andImm r 0#64]
+  pattern := [.andImm r 0#32]
   replacement := [.movZero r]
   flagsDeadAfter := false
   patNonEmpty := by simp
@@ -823,13 +838,13 @@ def rule112_and_zero_elim (r : Gpr) : ExtRewriteRule where
   bytesLe := by
     have h := encodeExtInst_movZero_le_3 r
     simp only [extBytesLen, encodeExtProg, List.flatMap_cons, List.flatMap_nil, List.append_nil]
-    have hpat : (encodeExtInst (.andImm r 0#64)).length = 7 := by
+    have hpat : (encodeExtInst (.andImm r 0#32)).length = 7 := by
       simp [encodeExtInst, u32ToLeBytes]
     omega
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun _ => rfl⟩
-    simp [execExtWindow, stepExtInst, hr]
+    simp [execExtWindow, stepExtInst, signExtend64_zero32, hr]
 
 /-- Rule 113: `[movImm64 r 0]` (10 B) -> `[movZero r]` (2–3 B, `-7 to -8 B`). -/
 def rule113_mov_imm_zero_canon (r : Gpr) : ExtRewriteRule where
@@ -933,8 +948,10 @@ def rule117_double_not_cancel (r : Gpr) : ExtRewriteRule where
     simp only [execExtWindow, stepExtInst, updateReg_eq, updateReg_overwrite, bv64_not_not,
       updateReg_self, hr]
 
-/-- Rule 118: `[addImm r c1, addImm r c2]` (14 B) -> `[addImm r (c1 + c2)]` (7 B). -/
-def rule118_add_imm_fuse (r : Gpr) (c1 c2 : W) : ExtRewriteRule where
+/-- Rule 118: `[addImm r c1, addImm r c2]` (14 B) -> `[addImm r (c1 + c2)]` (7 B),
+    guarded against signed 32-bit overflow (`sext64(c1) + sext64(c2) = sext64(c1 + c2)`). -/
+def rule118_add_imm_fuse (r : Gpr) (c1 c2 : BitVec 32)
+    (hno : addImm32NoOverflow c1 c2 = true) : ExtRewriteRule where
   ruleId := 118
   pattern := [.addImm r c1, .addImm r c2]
   replacement := [.addImm r (c1 + c2)]
@@ -947,10 +964,12 @@ def rule118_add_imm_fuse (r : Gpr) (c1 c2 : W) : ExtRewriteRule where
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun _ => rfl⟩
-    simp only [execExtWindow, stepExtInst, updateReg_eq, updateReg_overwrite, hr, BitVec.add_assoc]
+    have hsext : BitVec.signExtend 64 c1 + BitVec.signExtend 64 c2 = BitVec.signExtend 64 (c1 + c2) := by
+      simpa [addImm32NoOverflow, beq_iff_eq] using hno
+    simp only [execExtWindow, stepExtInst, updateReg_eq, updateReg_overwrite, hr, BitVec.add_assoc, hsext]
 
 /-- Rule 119: `[xorImm r c1, xorImm r c2]` (14 B) -> `[xorImm r (c1 ^^^ c2)]` (7 B). -/
-def rule119_xor_imm_fuse (r : Gpr) (c1 c2 : W) : ExtRewriteRule where
+def rule119_xor_imm_fuse (r : Gpr) (c1 c2 : BitVec 32) : ExtRewriteRule where
   ruleId := 119
   pattern := [.xorImm r c1, .xorImm r c2]
   replacement := [.xorImm r (c1 ^^^ c2)]
@@ -963,7 +982,8 @@ def rule119_xor_imm_fuse (r : Gpr) (c1 c2 : W) : ExtRewriteRule where
   sound := by
     intro s₁ s₂ hh1 hf1 hh2 hf2 hr hv hm _
     refine ⟨hh1, hf1, hh2, hf2, ?_, hv, hm, fun _ => rfl⟩
-    simp only [execExtWindow, stepExtInst, updateReg_eq, updateReg_overwrite, hr, BitVec.xor_assoc]
+    simp only [execExtWindow, stepExtInst, updateReg_eq, updateReg_overwrite, hr, BitVec.xor_assoc,
+      signExtend64_xor32]
 
 /-- Rule 120 (Packed SIMD): `[vXorRR v v]` (4 B) -> `[vZero v]` (3 B). -/
 def rule120_v_xor_self_zero (v : VReg) : ExtRewriteRule where
@@ -1118,17 +1138,17 @@ def checkExtSideCond (prog : List ExtRewriteInst) (off : Nat) (rule : ExtRewrite
 def matchExtRulePrefix (ruleId : Nat) (suffix : List ExtRewriteInst) : Option ExtRewriteRule :=
   match ruleId with
   | 101 => match suffix with | .nop :: _ => some rule101_nop_elim | _ => none
-  | 102 => match suffix with | .addImm r imm :: _ => if imm == 0#64 then some (rule102_add_zero_elim r) else none | _ => none
-  | 103 => match suffix with | .subImm r imm :: _ => if imm == 0#64 then some (rule103_sub_zero_elim r) else none | _ => none
-  | 104 => match suffix with | .orImm r imm :: _ => if imm == 0#64 then some (rule104_or_zero_elim r) else none | _ => none
-  | 105 => match suffix with | .xorImm r imm :: _ => if imm == 0#64 then some (rule105_xor_zero_elim r) else none | _ => none
+  | 102 => match suffix with | .addImm r imm :: _ => if imm == 0#32 then some (rule102_add_zero_elim r) else none | _ => none
+  | 103 => match suffix with | .subImm r imm :: _ => if imm == 0#32 then some (rule103_sub_zero_elim r) else none | _ => none
+  | 104 => match suffix with | .orImm r imm :: _ => if imm == 0#32 then some (rule104_or_zero_elim r) else none | _ => none
+  | 105 => match suffix with | .xorImm r imm :: _ => if imm == 0#32 then some (rule105_xor_zero_elim r) else none | _ => none
   | 106 => match suffix with | .shlImm8 r imm :: _ => if imm == 0 then some (rule106_shl_zero_elim r) else none | _ => none
   | 107 => match suffix with | .shrImm8 r imm :: _ => if imm == 0 then some (rule107_shr_zero_elim r) else none | _ => none
   | 108 => match suffix with | .xorRR r r' :: _ => if r == r' then some (rule108_xor_self_zero r) else none | _ => none
   | 109 => match suffix with | .subRR r r' :: _ => if r == r' then some (rule109_sub_self_zero r) else none | _ => none
   | 110 => match suffix with | .andRR r r' :: _ => if r == r' then some (rule110_and_self_elim r) else none | _ => none
   | 111 => match suffix with | .orRR r r' :: _ => if r == r' then some (rule111_or_self_elim r) else none | _ => none
-  | 112 => match suffix with | .andImm r imm :: _ => if imm == 0#64 then some (rule112_and_zero_elim r) else none | _ => none
+  | 112 => match suffix with | .andImm r imm :: _ => if imm == 0#32 then some (rule112_and_zero_elim r) else none | _ => none
   | 113 => match suffix with | .movImm64 r imm :: _ => if imm == 0#64 then some (rule113_mov_imm_zero_canon r) else none | _ => none
   | 114 => match suffix with
            | .shlImm8 r c1 :: .shlImm8 r' c2 :: _ =>
@@ -1148,7 +1168,9 @@ def matchExtRulePrefix (ruleId : Nat) (suffix : List ExtRewriteInst) : Option Ex
            | _ => none
   | 118 => match suffix with
            | .addImm r c1 :: .addImm r' c2 :: _ =>
-             if r' == r then some (rule118_add_imm_fuse r c1 c2) else none
+             if h : r' = r ∧ addImm32NoOverflow c1 c2 = true then
+               some (rule118_add_imm_fuse r c1 c2 h.2)
+             else none
            | _ => none
   | 119 => match suffix with
            | .xorImm r c1 :: .xorImm r' c2 :: _ =>
@@ -2370,7 +2392,7 @@ def extDemoInitTaint : ExtCTTaintState :=
     SIMD rules simultaneously! -/
 def extDemoOrigProg : List ExtRewriteInst :=
   [ .nop,                         -- Rule 101: -1 B
-    .addImm .rdi 0#64,            -- Rule 102: -7 B
+    .addImm .rdi 0#32,            -- Rule 102: -7 B
     .xorRR .r8 .r8,               -- Rule 108: -> movZero .r8 (3 B)
     .andRR .rdi .rdi,             -- Rule 110: -3 B
     .shlImm8 .rdi 3,              -- Rule 114: fuse with next -> shlImm8 .rdi 7 (-4 B)
@@ -2379,10 +2401,10 @@ def extDemoOrigProg : List ExtRewriteInst :=
     .rol64 .rdi 13,
     .notR .rdi,                   -- Rule 117: cancel (-6 B)
     .notR .rdi,
-    .addImm .rdi 5#64,            -- Rule 118: fuse -> addImm .rdi 12 (-7 B)
-    .addImm .rdi 7#64,
-    .xorImm .rdi 0xAA#64,         -- Rule 119: fuse -> xorImm .rdi 0xFF (-7 B)
-    .xorImm .rdi 0x55#64,
+    .addImm .rdi 5#32,            -- Rule 118: fuse -> addImm .rdi 12 (-7 B)
+    .addImm .rdi 7#32,
+    .xorImm .rdi 0xAA#32,         -- Rule 119: fuse -> xorImm .rdi 0xFF (-7 B)
+    .xorImm .rdi 0x55#32,
     .vXorRR .v1 .v1,              -- Rule 120: -> vZero .v1 (-1 B)
     .vRol32x4 .v0 16,             -- Rule 121: fuse -> vRol32x4 .v0 28 (-5 B)
     .vRol32x4 .v0 12,
@@ -2511,6 +2533,20 @@ theorem neg_ext_secret_store_addr_rejected :
     intro g hg
     cases g <;> simp [mkInitExtState, extDemoInitTaint, regs₁, regs₂] at hg ⊢
   · decide
+
+/-- Negative Control 4: Signed 32-bit overflow in `addImm` fusion (`0x7FFFFFFF + 1`) is
+    rejected fail-closed because `sext64(0x7FFFFFFF) + sext64(1) ≠ sext64(0x80000000)`. -/
+def badExtAddImmOverflowProg : List ExtRewriteInst :=
+  [ .addImm .rdi 0x7FFFFFFF#32,
+    .addImm .rdi 1#32,
+    .movRR .rax .rdi,
+    .ret ]
+
+theorem neg_ext_addImm_overflow_rejected :
+    checkExtStepValid badExtAddImmOverflowProg { offset := 0, ruleId := 118 } = false ∧
+    BitVec.signExtend 64 (0x7FFFFFFF#32) + BitVec.signExtend 64 (1#32) ≠
+      BitVec.signExtend 64 (0x7FFFFFFF#32 + 1#32) :=
+  ⟨rfl, by decide⟩
 
 end NobleRewriteTraceExt
 

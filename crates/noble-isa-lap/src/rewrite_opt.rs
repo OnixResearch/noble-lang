@@ -206,6 +206,19 @@ pub enum CtViolationKind {
     SecretDependentMemAddr,
     SecretDependentIndirectBranch,
     SecretDependentDivisor,
+    AnalysisNonConvergent,
+}
+
+impl CtViolationKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::SecretDependentBranch => "E_REWRITE_OPT_CT_VIOLATION",
+            Self::SecretDependentMemAddr => "E_REWRITE_OPT_CT_VIOLATION",
+            Self::SecretDependentIndirectBranch => "E_REWRITE_OPT_CT_VIOLATION",
+            Self::SecretDependentDivisor => "E_REWRITE_OPT_CT_VIOLATION",
+            Self::AnalysisNonConvergent => "E_CT_ANALYSIS_NON_CONVERGENT",
+        }
+    }
 }
 
 /// Fail-closed constant-time violation record.
@@ -220,8 +233,11 @@ impl fmt::Display for CtViolation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "E_REWRITE_OPT_CT_VIOLATION at inst #{}: {:?}: {}",
-            self.pc_index, self.kind, self.detail
+            "{} at inst #{}: {:?}: {}",
+            self.kind.code(),
+            self.pc_index,
+            self.kind,
+            self.detail
         )
     }
 }
@@ -247,7 +263,7 @@ impl RewriteOptError {
             Self::LapRoundtripMismatch { .. } => "E_REWRITE_OPT_LAP_ROUNDTRIP",
             Self::BranchRelocOverflow { .. } => "E_REWRITE_OPT_BRANCH_OVERFLOW",
             Self::MonotonicityViolated { .. } => "E_REWRITE_OPT_MONOTONICITY",
-            Self::CtFailed(_) => "E_REWRITE_OPT_CT_VIOLATION",
+            Self::CtFailed(v) => v.kind.code(),
         }
     }
 }
@@ -406,7 +422,15 @@ fn x86_no_interior_branch_target(
     true
 }
 
-/// Conservative forward check proving CPU flags are overwritten or never read from `start_idx`.
+/// Conservative forward check proving ALL architectural condition-code flags read by any
+/// `CondCode` (`CF`, `ZF`, `SF`, `OF`) are unconditionally overwritten or discarded (`Ret`)
+/// from `start_idx` onward.
+///
+/// Instructions that partially preserve or leave flags undefined (`IncReg` preserves `CF`;
+/// `ShiftImm8`/`ShiftCl` preserve ALL flags when count mod 64 == 0 and leave `OF` undefined for
+/// count > 1; `ShiftOne` is treated conservatively; `ImulRR` leaves `SF`/`ZF`/`PF`/`AF`
+/// undefined) NEVER kill flags here — scanning continues past them so any subsequent `Jcc`,
+/// `Setcc`, `Jmp`, `Call`, or stream exit fails closed (`false`).
 fn x86_flags_dead_from(insts: &[RegAllocInst], start_idx: usize) -> bool {
     let mut i = start_idx;
     while i < insts.len() {
@@ -421,19 +445,19 @@ fn x86_flags_dead_from(insts: &[RegAllocInst], start_idx: usize) -> bool {
             | RegAllocInst::XorSelf32 { .. }
             | RegAllocInst::AluRR { .. }
             | RegAllocInst::AluRI8 { .. }
-            | RegAllocInst::AluRI32 { .. }
-            | RegAllocInst::ImulRR { .. }
-            | RegAllocInst::ShiftCl { .. }
-            | RegAllocInst::ShiftImm8 { .. }
-            | RegAllocInst::ShiftOne { .. }
-            | RegAllocInst::IncReg(_) => return true,
+            | RegAllocInst::AluRI32 { .. } => return true,
             RegAllocInst::JccRel32 { .. }
             | RegAllocInst::JccRel8 { .. }
             | RegAllocInst::SetccAl(_)
             | RegAllocInst::JmpRel32 { .. }
             | RegAllocInst::JmpRel8 { .. }
             | RegAllocInst::CallRel32 { .. } => return false,
-            RegAllocInst::PushReg(_)
+            RegAllocInst::ImulRR { .. }
+            | RegAllocInst::ShiftCl { .. }
+            | RegAllocInst::ShiftImm8 { .. }
+            | RegAllocInst::ShiftOne { .. }
+            | RegAllocInst::IncReg(_)
+            | RegAllocInst::PushReg(_)
             | RegAllocInst::PopReg(_)
             | RegAllocInst::MovRR { .. }
             | RegAllocInst::MovImm64 { .. }
@@ -462,7 +486,7 @@ fn x86_flags_dead_from(insts: &[RegAllocInst], start_idx: usize) -> bool {
             }
         }
     }
-    true
+    false
 }
 
 struct X86RewriteCandidate {
@@ -1133,6 +1157,23 @@ fn a64_branch_target_index(insts: &[A64Inst], idx: usize) -> Option<Result<usize
     }
 }
 
+fn a64_stream_has_pc_relative_adr(insts: &[A64Inst]) -> bool {
+    insts
+        .iter()
+        .any(|ins| matches!(ins, A64Inst::Adr { .. } | A64Inst::Adrp { .. }))
+}
+
+fn a64_stream_has_external_reloc(insts: &[A64Inst]) -> bool {
+    for idx in 0..insts.len() {
+        if let Some(res) = a64_branch_target_index(insts, idx) {
+            if res.is_err() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn a64_no_interior_branch_target(insts: &[A64Inst], site: usize, pat_len: usize) -> bool {
     let end = site + pat_len;
     for idx in 0..insts.len() {
@@ -1497,6 +1538,13 @@ pub fn optimize_a64_stream(
     let mut entries = Vec::new();
     let mut rounds_executed = 0usize;
 
+    // Fail-closed PC-relative anchor guard: if `ADR` / `ADRP` or an external branch relocation
+    // is present, NEVER apply length-changing rewrites (which would shift instruction PCs and
+    // silently corrupt PC-relative offsets). Same-length (1-for-1, 4 B -> 4 B) rewrites keep
+    // every instruction at its exact PC.
+    let has_fixed_pc_anchor =
+        a64_stream_has_pc_relative_adr(&cur) || a64_stream_has_external_reloc(&cur);
+
     'outer: while entries.len() < step_budget {
         rounds_executed += 1;
         let mut applied_in_round = false;
@@ -1508,7 +1556,10 @@ pub fn optimize_a64_stream(
             if cand.replacement.len() > cand.pat_len {
                 continue;
             }
-            if !a64_no_interior_branch_target(&cur, i, cand.pat_len) {
+            if has_fixed_pc_anchor && cand.replacement.len() != cand.pat_len {
+                continue;
+            }
+            if !has_fixed_pc_anchor && !a64_no_interior_branch_target(&cur, i, cand.pat_len) {
                 continue;
             }
             // Validate every replacement instruction encodes cleanly via LAP before splicing.
@@ -1516,7 +1567,15 @@ pub fn optimize_a64_stream(
                 let _ = encode_a64_inst(r).map_err(RewriteOptError::A64Encode)?;
             }
 
-            let next_stream = splice_a64_and_remap(&cur, i, cand.pat_len, &cand.replacement)?;
+            let next_stream = if has_fixed_pc_anchor {
+                let mut v = Vec::with_capacity(cur.len());
+                v.extend_from_slice(&cur[..i]);
+                v.extend_from_slice(&cand.replacement);
+                v.extend_from_slice(&cur[i + cand.pat_len..]);
+                v
+            } else {
+                splice_a64_and_remap(&cur, i, cand.pat_len, &cand.replacement)?
+            };
             let step_index = entries.len();
             entries.push(RewriteTraceEntry {
                 step_index,
@@ -1653,6 +1712,15 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
     insts: &[RegAllocInst],
     secret_regs: &[Gpr],
 ) -> Result<(), CtViolation> {
+    let max_iters = insts.len().saturating_mul(2).saturating_add(32);
+    verify_x86_ct_with_max_iters(insts, secret_regs, max_iters)
+}
+
+fn verify_x86_ct_with_max_iters(
+    insts: &[RegAllocInst],
+    secret_regs: &[Gpr],
+    max_iters: usize,
+) -> Result<(), CtViolation> {
     if insts.is_empty() {
         return Ok(());
     }
@@ -1670,7 +1738,7 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
     let mut table: Vec<Option<X86TaintState>> = vec![None; insts.len()];
     table[0] = Some(X86TaintState::from_secrets(secret_regs));
 
-    let max_iters = insts.len().saturating_mul(2).saturating_add(32);
+    let mut converged = false;
     for _ in 0..max_iters {
         let mut changed = false;
         for pc in 0..insts.len() {
@@ -1714,10 +1782,19 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
                         next_pcs.push(pc + 1);
                     }
                 }
-                RegAllocInst::AluRR { op: _, dst, src } | RegAllocInst::ImulRR { dst, src } => {
+                RegAllocInst::AluRR { op: _, dst, src } => {
                     let s = st.get(dst) || st.get(src);
                     st.set(dst, s);
                     st.flags = s;
+                    if pc + 1 < insts.len() {
+                        next_pcs.push(pc + 1);
+                    }
+                }
+                RegAllocInst::ImulRR { dst, src } => {
+                    // `IMUL r64, r64` leaves SF/ZF/PF/AF undefined; never clear prior flag taint.
+                    let s = st.get(dst) || st.get(src);
+                    st.set(dst, s);
+                    st.flags = st.flags || s;
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -1731,23 +1808,31 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
                     op: _,
                     dst,
                     imm32: _,
+                } => {
+                    st.flags = st.get(dst);
+                    if pc + 1 < insts.len() {
+                        next_pcs.push(pc + 1);
+                    }
                 }
-                | RegAllocInst::ShiftImm8 {
+                RegAllocInst::ShiftImm8 {
                     op: _,
                     dst,
                     shamt: _,
                 }
                 | RegAllocInst::ShiftOne { op: _, dst }
                 | RegAllocInst::IncReg(dst) => {
-                    st.flags = st.get(dst);
+                    // `INC` preserves `CF`; `SHL`/`SHR imm8` preserves all flags when count == 0
+                    // (and leaves `OF` undefined for count > 1). Conservatively join flags.
+                    st.flags = st.flags || st.get(dst);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
                 }
                 RegAllocInst::ShiftCl { op: _, dst } => {
+                    // `SHL`/`SHR r, CL` preserves all flags when `CL & 63 == 0`; join flags.
                     let s = st.get(dst) || st.get(Gpr::Rcx);
                     st.set(dst, s);
-                    st.flags = s;
+                    st.flags = st.flags || s;
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -1786,7 +1871,8 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
                     }
                 }
                 RegAllocInst::SetccAl(_) => {
-                    st.set(Gpr::Rax, st.flags);
+                    // `SETcc AL` only writes bits 0..7 of `RAX`, preserving bits 8..63.
+                    st.set(Gpr::Rax, st.get(Gpr::Rax) || st.flags);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -1934,13 +2020,33 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
                     }
                 }
                 RegAllocInst::CallRel32 { rel32: _ } => {
-                    // Conservative call taint summary: return `rax` absorbs argument taint.
+                    // Conservative SysV AMD64 call taint summary: include ALL 6 argument
+                    // registers (RDI, RSI, RDX, RCX, R8, R9), propagate taint into ALL
+                    // caller-saved registers (RAX, RCX, RDX, RSI, RDI, R8..R11), memory, and
+                    // CPU flags without clearing existing flag or caller-saved taint.
                     let arg_sec = st.get(Gpr::Rdi)
                         || st.get(Gpr::Rsi)
                         || st.get(Gpr::Rdx)
-                        || st.get(Gpr::Rcx);
-                    st.set(Gpr::Rax, arg_sec || st.mem);
-                    st.flags = arg_sec;
+                        || st.get(Gpr::Rcx)
+                        || st.get(Gpr::R8)
+                        || st.get(Gpr::R9);
+                    let call_sec = arg_sec || st.mem;
+                    for caller_saved in [
+                        Gpr::Rax,
+                        Gpr::Rcx,
+                        Gpr::Rdx,
+                        Gpr::Rsi,
+                        Gpr::Rdi,
+                        Gpr::R8,
+                        Gpr::R9,
+                        Gpr::R10,
+                        Gpr::R11,
+                    ] {
+                        let prev = st.get(caller_saved);
+                        st.set(caller_saved, prev || call_sec);
+                    }
+                    st.flags = st.flags || call_sec;
+                    st.mem = st.mem || arg_sec;
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -1960,56 +2066,94 @@ pub fn verify_x86_ct_no_secret_branch_or_addr(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return Err(CtViolation {
+            pc_index: 0,
+            kind: CtViolationKind::AnalysisNonConvergent,
+            detail: format!(
+                "x86-64 CT fixpoint analysis did not converge within {max_iters} iterations"
+            ),
+        });
     }
     Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct A64TaintState {
-    regs: [bool; 32],
+    /// Taint for general-purpose registers `X0..=X30`.
+    regs: [bool; 31],
+    /// Taint for architectural `SP` (tracked separately from `XZR`, which is always public 0).
+    sp: bool,
     flags: bool,
     mem: bool,
 }
 
 impl A64TaintState {
     fn from_secrets(secrets: &[A64Reg]) -> Self {
-        let mut regs = [false; 32];
+        let mut regs = [false; 31];
+        let mut sp = false;
         for &r in secrets {
-            if r != A64Reg::XZR {
+            if r == A64Reg::SpZr {
+                sp = true;
+            } else {
                 regs[r.enc() as usize] = true;
             }
         }
         Self {
             regs,
+            sp,
             flags: false,
             mem: false,
         }
     }
 
     fn join(self, other: Self) -> Self {
-        let mut regs = [false; 32];
+        let mut regs = [false; 31];
         for i in 0..31 {
             regs[i] = self.regs[i] || other.regs[i];
         }
         Self {
             regs,
+            sp: self.sp || other.sp,
             flags: self.flags || other.flags,
             mem: self.mem || other.mem,
         }
     }
 
-    fn get(&self, r: A64Reg) -> bool {
-        if r == A64Reg::XZR {
+    /// Read taint in an `Xn|XZR` position (`SpZr` = `XZR` -> always public `false`).
+    fn get_zr(&self, r: A64Reg) -> bool {
+        if r == A64Reg::SpZr {
             false
         } else {
             self.regs[r.enc() as usize]
         }
     }
 
-    fn set(&mut self, r: A64Reg, sec: bool) {
-        if r != A64Reg::XZR {
+    /// Write taint in an `Xd|XZR` position (`SpZr` = `XZR` -> discard).
+    fn set_zr(&mut self, r: A64Reg, sec: bool) {
+        if r != A64Reg::SpZr {
+            self.regs[r.enc() as usize] = sec;
+        }
+    }
+
+    /// Read taint in an `Xn|SP` position (`SpZr` = `SP` -> `self.sp`).
+    fn get_sp(&self, r: A64Reg) -> bool {
+        if r == A64Reg::SpZr {
+            self.sp
+        } else {
+            self.regs[r.enc() as usize]
+        }
+    }
+
+    /// Write taint in an `Xd|SP` position (`SpZr` = `SP` -> `self.sp`).
+    fn set_sp(&mut self, r: A64Reg, sec: bool) {
+        if r == A64Reg::SpZr {
+            self.sp = sec;
+        } else {
             self.regs[r.enc() as usize] = sec;
         }
     }
@@ -2020,13 +2164,35 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
     insts: &[A64Inst],
     secret_regs: &[A64Reg],
 ) -> Result<(), CtViolation> {
+    let max_iters = insts.len().saturating_mul(2).saturating_add(32);
+    verify_a64_ct_with_max_iters(insts, secret_regs, max_iters)
+}
+
+fn apply_a64_call_taint_summary(st: &mut A64TaintState) {
+    // Conservative AAPCS64 call taint summary: include ALL 8 argument registers (`X0..X7`),
+    // propagate into ALL caller-saved registers (`X0..=X18`), memory, and NZCV flags without
+    // clearing prior flags or caller-saved taint.
+    let arg_sec = (0..8).any(|i| st.regs[i]);
+    let call_sec = arg_sec || st.mem;
+    for i in 0..=18 {
+        st.regs[i] = st.regs[i] || call_sec;
+    }
+    st.flags = st.flags || call_sec;
+    st.mem = st.mem || arg_sec;
+}
+
+fn verify_a64_ct_with_max_iters(
+    insts: &[A64Inst],
+    secret_regs: &[A64Reg],
+    max_iters: usize,
+) -> Result<(), CtViolation> {
     if insts.is_empty() {
         return Ok(());
     }
     let mut table: Vec<Option<A64TaintState>> = vec![None; insts.len()];
     table[0] = Some(A64TaintState::from_secrets(secret_regs));
 
-    let max_iters = insts.len().saturating_mul(2).saturating_add(32);
+    let mut converged = false;
     for _ in 0..max_iters {
         let mut changed = false;
         for pc in 0..insts.len() {
@@ -2045,8 +2211,8 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                 | A64Inst::LsrReg { rd, rn, rm }
                 | A64Inst::AsrReg { rd, rn, rm }
                 | A64Inst::Mul { rd, rn, rm } => {
-                    let s = st.get(rn) || st.get(rm);
-                    st.set(rd, s);
+                    let s = st.get_zr(rn) || st.get_zr(rm);
+                    st.set_zr(rd, s);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2054,15 +2220,15 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                 A64Inst::AddsReg { rd, rn, rm }
                 | A64Inst::SubsReg { rd, rn, rm }
                 | A64Inst::AndsReg { rd, rn, rm } => {
-                    let s = st.get(rn) || st.get(rm);
-                    st.set(rd, s);
+                    let s = st.get_zr(rn) || st.get_zr(rm);
+                    st.set_zr(rd, s);
                     st.flags = s;
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
                 }
                 A64Inst::Udiv { rd, rn, rm } | A64Inst::Sdiv { rd, rn, rm } => {
-                    if st.get(rn) || st.get(rm) {
+                    if st.get_zr(rn) || st.get_zr(rm) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentDivisor,
@@ -2073,30 +2239,51 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                             ),
                         });
                     }
-                    st.set(rd, false);
+                    st.set_zr(rd, false);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
                 }
-                A64Inst::AddImm { rd, rn, imm12: _ }
-                | A64Inst::SubImm { rd, rn, imm12: _ }
-                | A64Inst::AndImm { rd, rn, imm: _ }
+                A64Inst::AddImm { rd, rn, imm12: _ } | A64Inst::SubImm { rd, rn, imm12: _ } => {
+                    // ARMv8-A `ADD`/`SUB (immediate)`: both `Rd` and `Rn` are SP-position (`Xd|SP`, `Xn|SP`).
+                    let s = st.get_sp(rn);
+                    st.set_sp(rd, s);
+                    if pc + 1 < insts.len() {
+                        next_pcs.push(pc + 1);
+                    }
+                }
+                A64Inst::AndImm { rd, rn, imm: _ }
                 | A64Inst::OrrImm { rd, rn, imm: _ }
-                | A64Inst::EorImm { rd, rn, imm: _ }
-                | A64Inst::LslImm { rd, rn, shamt: _ }
+                | A64Inst::EorImm { rd, rn, imm: _ } => {
+                    // ARMv8-A logical immediate: `Rn` is `Xn|XZR`, `Rd` is `Xd|SP`.
+                    let s = st.get_zr(rn);
+                    st.set_sp(rd, s);
+                    if pc + 1 < insts.len() {
+                        next_pcs.push(pc + 1);
+                    }
+                }
+                A64Inst::LslImm { rd, rn, shamt: _ }
                 | A64Inst::LsrImm { rd, rn, shamt: _ }
                 | A64Inst::AsrImm { rd, rn, shamt: _ } => {
-                    let s = st.get(rn);
-                    st.set(rd, s);
+                    let s = st.get_zr(rn);
+                    st.set_zr(rd, s);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
                 }
-                A64Inst::AddsImm { rd, rn, imm12: _ }
-                | A64Inst::SubsImm { rd, rn, imm12: _ }
-                | A64Inst::AndsImm { rd, rn, imm: _ } => {
-                    let s = st.get(rn);
-                    st.set(rd, s);
+                A64Inst::AddsImm { rd, rn, imm12: _ } | A64Inst::SubsImm { rd, rn, imm12: _ } => {
+                    // ARMv8-A `ADDS`/`SUBS (immediate)`: `Rn` is `Xn|SP`, `Rd` is `Xd|XZR`.
+                    let s = st.get_sp(rn);
+                    st.set_zr(rd, s);
+                    st.flags = s;
+                    if pc + 1 < insts.len() {
+                        next_pcs.push(pc + 1);
+                    }
+                }
+                A64Inst::AndsImm { rd, rn, imm: _ } => {
+                    // ARMv8-A `ANDS (immediate)`: both `Rn` and `Rd` are XZR-position.
+                    let s = st.get_zr(rn);
+                    st.set_zr(rd, s);
                     st.flags = s;
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
@@ -2120,7 +2307,7 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     rd,
                     page_offset: _,
                 } => {
-                    st.set(rd, false);
+                    st.set_zr(rd, false);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2130,7 +2317,7 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     imm16: _,
                     hw: _,
                 } => {
-                    // Preserves existing taint on `rd`.
+                    // Preserves existing taint on `rd` (and discards if `rd == XZR`).
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2141,8 +2328,8 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     rm,
                     cond: _,
                 } => {
-                    let s = st.flags || st.get(rn) || st.get(rm);
-                    st.set(rd, s);
+                    let s = st.flags || st.get_zr(rn) || st.get_zr(rm);
+                    st.set_zr(rd, s);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2167,14 +2354,15 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     rn,
                     byte_offset: _,
                 } => {
-                    if st.get(rn) {
+                    // Base register `rn` is SP-position (`Xn|SP`); data `rt` is XZR-position.
+                    if st.get_sp(rn) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentMemAddr,
                             detail: format!("secret-dependent load address register {}", rn.name_sp()),
                         });
                     }
-                    st.set(rt, st.mem);
+                    st.set_zr(rt, st.mem);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2199,7 +2387,8 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     rn,
                     byte_offset: _,
                 } => {
-                    if st.get(rn) {
+                    // Base register `rn` is SP-position (`Xn|SP`); data `rt` is XZR-position.
+                    if st.get_sp(rn) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentMemAddr,
@@ -2209,7 +2398,7 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                             ),
                         });
                     }
-                    st.mem = st.mem || st.get(rt);
+                    st.mem = st.mem || st.get_zr(rt);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2221,15 +2410,15 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     byte_offset: _,
                     mode: _,
                 } => {
-                    if st.get(rn) {
+                    if st.get_sp(rn) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentMemAddr,
                             detail: format!("secret-dependent LDP base {}", rn.name_sp()),
                         });
                     }
-                    st.set(rt1, st.mem);
-                    st.set(rt2, st.mem);
+                    st.set_zr(rt1, st.mem);
+                    st.set_zr(rt2, st.mem);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2241,14 +2430,14 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     byte_offset: _,
                     mode: _,
                 } => {
-                    if st.get(rn) {
+                    if st.get_sp(rn) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentMemAddr,
                             detail: format!("secret-dependent STP base {}", rn.name_sp()),
                         });
                     }
-                    st.mem = st.mem || st.get(rt1) || st.get(rt2);
+                    st.mem = st.mem || st.get_zr(rt1) || st.get_zr(rt2);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
@@ -2274,7 +2463,7 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                     }
                 }
                 A64Inst::Cbz { rt, byte_offset: _ } | A64Inst::Cbnz { rt, byte_offset: _ } => {
-                    if st.get(rt) {
+                    if st.get_zr(rt) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentBranch,
@@ -2297,8 +2486,8 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                         }
                     }
                 }
-                A64Inst::Br { rn } | A64Inst::Blr { rn } => {
-                    if st.get(rn) {
+                A64Inst::Br { rn } => {
+                    if st.get_zr(rn) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentIndirectBranch,
@@ -2308,20 +2497,31 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
                             ),
                         });
                     }
-                    if matches!(inst, A64Inst::Blr { .. }) && pc + 1 < insts.len() {
+                }
+                A64Inst::Blr { rn } => {
+                    if st.get_zr(rn) {
+                        return Err(CtViolation {
+                            pc_index: pc,
+                            kind: CtViolationKind::SecretDependentIndirectBranch,
+                            detail: format!(
+                                "indirect call depends on secret register {}",
+                                rn.name_zr()
+                            ),
+                        });
+                    }
+                    apply_a64_call_taint_summary(&mut st);
+                    if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
                 }
                 A64Inst::Bl { byte_offset: _ } => {
-                    let arg_sec = (0..8).any(|i| st.regs[i]);
-                    st.set(A64Reg::X0, arg_sec || st.mem);
-                    st.flags = arg_sec;
+                    apply_a64_call_taint_summary(&mut st);
                     if pc + 1 < insts.len() {
                         next_pcs.push(pc + 1);
                     }
                 }
                 A64Inst::Ret { rn } => {
-                    if st.get(rn) {
+                    if st.get_zr(rn) {
                         return Err(CtViolation {
                             pc_index: pc,
                             kind: CtViolationKind::SecretDependentIndirectBranch,
@@ -2356,8 +2556,18 @@ pub fn verify_a64_ct_no_secret_branch_or_addr(
             }
         }
         if !changed {
+            converged = true;
             break;
         }
+    }
+    if !converged {
+        return Err(CtViolation {
+            pc_index: 0,
+            kind: CtViolationKind::AnalysisNonConvergent,
+            detail: format!(
+                "AArch64 CT fixpoint analysis did not converge within {max_iters} iterations"
+            ),
+        });
     }
     Ok(())
 }
@@ -2560,5 +2770,339 @@ mod tests {
         })
         .expect_err("secret AArch64 load addr must be rejected");
         assert_eq!(err4.kind, CtViolationKind::SecretDependentMemAddr);
+    }
+
+    #[test]
+    fn x86_flags_dead_blocks_mov_zero_canon_before_partial_flag_ops_and_jcc() {
+        let partial_ops = [
+            RegAllocInst::IncReg(Gpr::Rsi),
+            RegAllocInst::ShiftCl {
+                op: ShiftOp::Shl,
+                dst: Gpr::Rsi,
+            },
+            RegAllocInst::ShiftImm8 {
+                op: ShiftOp::Shl,
+                dst: Gpr::Rsi,
+                shamt: 0,
+            },
+            RegAllocInst::ImulRR {
+                dst: Gpr::Rsi,
+                src: Gpr::Rdx,
+            },
+        ];
+        for mid in partial_ops {
+            let prog = vec![
+                RegAllocInst::CmpRR {
+                    lhs: Gpr::Rdi,
+                    rhs: Gpr::Rdx,
+                },
+                RegAllocInst::MovImm64 {
+                    dst: Gpr::Rax,
+                    imm: 0,
+                },
+                mid,
+                RegAllocInst::JccRel32 {
+                    cc: CondCode::Ult,
+                    rel32: 0,
+                },
+                RegAllocInst::Ret,
+            ];
+            let res = optimize_x86_stream(&prog, DEFAULT_REWRITE_STEP_BUDGET, None)
+                .expect("optimize_x86_stream must succeed");
+            assert_eq!(
+                res.insts[1],
+                RegAllocInst::MovImm64 {
+                    dst: Gpr::Rax,
+                    imm: 0,
+                },
+                "MovImm64(0) before {:?} + Jcc(Ult) must NOT be rewritten to XorSelf32",
+                mid
+            );
+            assert!(
+                !res.insts
+                    .iter()
+                    .any(|ins| matches!(ins, RegAllocInst::XorSelf32 { .. })),
+                "XorSelf32 would clobber live flags across {:?}",
+                mid
+            );
+        }
+
+        // Positive control: when a full flag-defining `CmpRR` precedes `Jcc(Ult)`,
+        // `MovImm64{0}` IS safely canonicalized to `XorSelf32`.
+        let safe_prog = vec![
+            RegAllocInst::MovImm64 {
+                dst: Gpr::Rax,
+                imm: 0,
+            },
+            RegAllocInst::CmpRR {
+                lhs: Gpr::Rdi,
+                rhs: Gpr::Rdx,
+            },
+            RegAllocInst::JccRel32 {
+                cc: CondCode::Ult,
+                rel32: 0,
+            },
+            RegAllocInst::Ret,
+        ];
+        let safe_res = optimize_x86_stream(&safe_prog, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("safe MovImm64(0) before CmpRR must optimize");
+        assert_eq!(safe_res.insts[0], RegAllocInst::XorSelf32 { dst: Gpr::Rax });
+    }
+
+    #[test]
+    fn ct_verifiers_fail_closed_on_non_convergence() {
+        let x86_prog = [
+            RegAllocInst::MovRR {
+                dst: Gpr::Rax,
+                src: Gpr::Rdi,
+            },
+            RegAllocInst::MovRR {
+                dst: Gpr::Rbx,
+                src: Gpr::Rax,
+            },
+            RegAllocInst::Ret,
+        ];
+        let x86_err = verify_x86_ct_with_max_iters(&x86_prog, &[Gpr::Rdi], 1)
+            .expect_err("non-convergent x86 CT fixpoint must fail closed");
+        assert_eq!(x86_err.kind, CtViolationKind::AnalysisNonConvergent);
+        assert!(x86_err.to_string().contains("E_CT_ANALYSIS_NON_CONVERGENT"));
+
+        let a64_prog = [
+            A64Inst::AddReg {
+                rd: A64Reg::X1,
+                rn: A64Reg::X0,
+                rm: A64Reg::XZR,
+            },
+            A64Inst::AddReg {
+                rd: A64Reg::X2,
+                rn: A64Reg::X1,
+                rm: A64Reg::XZR,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let a64_err = verify_a64_ct_with_max_iters(&a64_prog, &[A64Reg::X0], 1)
+            .expect_err("non-convergent AArch64 CT fixpoint must fail closed");
+        assert_eq!(a64_err.kind, CtViolationKind::AnalysisNonConvergent);
+        assert!(a64_err.to_string().contains("E_CT_ANALYSIS_NON_CONVERGENT"));
+    }
+
+    #[test]
+    fn ct_verifier_preserves_secret_flags_across_partial_flag_ops_and_calls() {
+        // 1) Partial-flag x86 instructions must NOT clear secret flags.
+        let partial_ops = [
+            RegAllocInst::IncReg(Gpr::R8),
+            RegAllocInst::ShiftImm8 {
+                op: ShiftOp::Shl,
+                dst: Gpr::R8,
+                shamt: 0,
+            },
+            RegAllocInst::ShiftCl {
+                op: ShiftOp::Shl,
+                dst: Gpr::R8,
+            },
+            RegAllocInst::ImulRR {
+                dst: Gpr::R8,
+                src: Gpr::R9,
+            },
+        ];
+        for mid in partial_ops {
+            let prog = [
+                RegAllocInst::CmpRR {
+                    lhs: Gpr::Rdi,
+                    rhs: Gpr::Rsi,
+                },
+                mid,
+                RegAllocInst::JccRel32 {
+                    cc: CondCode::Ult,
+                    rel32: 0,
+                },
+                RegAllocInst::Ret,
+            ];
+            let err = verify_x86_ct_no_secret_branch_or_addr(&prog, &[Gpr::Rdi])
+                .expect_err("secret flags surviving partial-flag instruction must be rejected");
+            assert_eq!(err.kind, CtViolationKind::SecretDependentBranch);
+        }
+
+        // 2) x86 CallRel32 includes SysV R8/R9 and propagates into caller-saved regs & flags.
+        let x86_r8_call_addr = [
+            RegAllocInst::CallRel32 { rel32: 0 },
+            RegAllocInst::LoadMemDisp {
+                width: crate::x86_typed::MemWidth::U64,
+                dst: Gpr::Rax,
+                base: Gpr::R10,
+                disp: crate::x86_typed::DispKind::Disp8(0),
+            },
+            RegAllocInst::Ret,
+        ];
+        let err_r8 = verify_x86_ct_no_secret_branch_or_addr(&x86_r8_call_addr, &[Gpr::R8])
+            .expect_err("secret SysV arg R8 across CallRel32 must taint caller-saved R10");
+        assert_eq!(err_r8.kind, CtViolationKind::SecretDependentMemAddr);
+
+        let x86_r9_call_flags = [
+            RegAllocInst::CallRel32 { rel32: 0 },
+            RegAllocInst::JccRel32 {
+                cc: CondCode::Eq,
+                rel32: 0,
+            },
+            RegAllocInst::Ret,
+        ];
+        let err_r9 = verify_x86_ct_no_secret_branch_or_addr(&x86_r9_call_flags, &[Gpr::R9])
+            .expect_err("secret SysV arg R9 across CallRel32 must taint flags");
+        assert_eq!(err_r9.kind, CtViolationKind::SecretDependentBranch);
+
+        // Prior secret flags must NOT be cleared across a call with public args.
+        let x86_prior_flags_call = [
+            RegAllocInst::CmpRR {
+                lhs: Gpr::Rdi,
+                rhs: Gpr::Rsi,
+            },
+            RegAllocInst::MovImm64 {
+                dst: Gpr::Rdi,
+                imm: 0,
+            },
+            RegAllocInst::CallRel32 { rel32: 0 },
+            RegAllocInst::JccRel32 {
+                cc: CondCode::Eq,
+                rel32: 0,
+            },
+            RegAllocInst::Ret,
+        ];
+        let err_pf = verify_x86_ct_no_secret_branch_or_addr(&x86_prior_flags_call, &[Gpr::Rdi])
+            .expect_err("CallRel32 must not clear pre-existing secret flags");
+        assert_eq!(err_pf.kind, CtViolationKind::SecretDependentBranch);
+
+        // 3) AArch64 Bl includes AAPCS64 X0..X7, taints caller-saved X0..=X18, and preserves flags.
+        let a64_x7_call_addr = [
+            A64Inst::Bl { byte_offset: 8 },
+            A64Inst::LdrU64 {
+                rt: A64Reg::X0,
+                rn: A64Reg::X11,
+                byte_offset: 0,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let err_x7 = verify_a64_ct_no_secret_branch_or_addr(&a64_x7_call_addr, &[A64Reg::X7])
+            .expect_err("secret AAPCS64 arg X7 across Bl must taint caller-saved X11");
+        assert_eq!(err_x7.kind, CtViolationKind::SecretDependentMemAddr);
+
+        let a64_prior_flags_call = [
+            A64Inst::SubsReg {
+                rd: A64Reg::XZR,
+                rn: A64Reg::X0,
+                rm: A64Reg::X1,
+            },
+            A64Inst::Movz {
+                rd: A64Reg::X0,
+                imm16: 0,
+                hw: 0,
+            },
+            A64Inst::Bl { byte_offset: 8 },
+            A64Inst::BCond {
+                cond: A64Cond::Eq,
+                byte_offset: 4,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let err_a64_pf =
+            verify_a64_ct_no_secret_branch_or_addr(&a64_prior_flags_call, &[A64Reg::X0])
+                .expect_err("Bl must not clear pre-existing secret NZCV flags");
+        assert_eq!(err_a64_pf.kind, CtViolationKind::SecretDependentBranch);
+    }
+
+    #[test]
+    fn a64_ct_verifier_distinguishes_sp_position_from_xzr_position() {
+        // Copying secret X0 into SP via `AddImm` and loading from [SP] MUST be rejected!
+        let bad_sp_load = [
+            A64Inst::AddImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::X0,
+                imm12: 0,
+            },
+            A64Inst::LdrU64 {
+                rt: A64Reg::X2,
+                rn: A64Reg::SP,
+                byte_offset: 0,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let err_sp_load = verify_a64_ct_no_secret_branch_or_addr(&bad_sp_load, &[A64Reg::X0])
+            .expect_err("load via secret-tainted SP must be rejected");
+        assert_eq!(err_sp_load.kind, CtViolationKind::SecretDependentMemAddr);
+
+        // Comparing secret-tainted SP via `SubsImm { rd: XZR, rn: SP, .. }` and branching MUST fail!
+        let bad_sp_branch = [
+            A64Inst::SubImm {
+                rd: A64Reg::SP,
+                rn: A64Reg::X0,
+                imm12: 16,
+            },
+            A64Inst::SubsImm {
+                rd: A64Reg::XZR,
+                rn: A64Reg::SP,
+                imm12: 0,
+            },
+            A64Inst::BCond {
+                cond: A64Cond::Eq,
+                byte_offset: 4,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let err_sp_br = verify_a64_ct_no_secret_branch_or_addr(&bad_sp_branch, &[A64Reg::X0])
+            .expect_err("branch on secret-tainted SP via SubsImm must be rejected");
+        assert_eq!(err_sp_br.kind, CtViolationKind::SecretDependentBranch);
+
+        // Positive control: reading `XZR` in a zero-register position (`AddReg`) stays public 0
+        // even when `SP` is marked secret.
+        let safe_xzr_read = [
+            A64Inst::AddReg {
+                rd: A64Reg::X2,
+                rn: A64Reg::XZR,
+                rm: A64Reg::XZR,
+            },
+            A64Inst::Cbz {
+                rt: A64Reg::X2,
+                byte_offset: 4,
+            },
+            A64Inst::ret_lr(),
+        ];
+        verify_a64_ct_no_secret_branch_or_addr(&safe_xzr_read, &[A64Reg::SP])
+            .expect("XZR in zero-register position must remain public 0 distinct from SP");
+    }
+
+    #[test]
+    fn optimize_a64_stream_preserves_pc_relative_adr_and_adrp_offsets() {
+        let prog_adr = vec![
+            A64Inst::Nop,
+            A64Inst::Adr {
+                rd: A64Reg::X0,
+                byte_offset: 8,
+            },
+            A64Inst::AddImm {
+                rd: A64Reg::X1,
+                rn: A64Reg::X1,
+                imm12: 0,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let res_adr = optimize_a64_stream(&prog_adr, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize_a64_stream with Adr must succeed without shifting PCs");
+        assert_eq!(res_adr.insts, prog_adr);
+        assert_eq!(res_adr.trace.insts_saved(), 0);
+        assert_eq!(res_adr.trace.bytes_saved(), 0);
+
+        let prog_adrp = vec![
+            A64Inst::Nop,
+            A64Inst::Adrp {
+                rd: A64Reg::X0,
+                page_offset: 1,
+            },
+            A64Inst::Nop,
+            A64Inst::ret_lr(),
+        ];
+        let res_adrp = optimize_a64_stream(&prog_adrp, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize_a64_stream with Adrp must succeed without shifting PCs");
+        assert_eq!(res_adrp.insts, prog_adrp);
+        assert_eq!(res_adrp.trace.insts_saved(), 0);
+        assert_eq!(res_adrp.trace.bytes_saved(), 0);
     }
 }
