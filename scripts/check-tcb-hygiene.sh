@@ -237,6 +237,8 @@ required_files = [
     "verification/gpu-lower/proofs/NobleFullParserUniversal.lean",
     "verification/gpu-lower/proofs/NobleLitFindFirstMatch.lean",
     "verification/gpu-lower/proofs/NobleAeadUniversalE2E.lean",
+    "verification/gpu-lower/proofs/NobleCnsa2UniversalChannelE2E.lean",
+    "verification/gpu-lower/proofs/Aarch64EncodingDiff.lean",
 ]
 hits = []
 for lf in required_files:

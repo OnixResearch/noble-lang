@@ -323,9 +323,9 @@ EOF
             -p noble-witness-check \
             -p noble-ci-gates
 
-          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff ==="
+          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-lower --test x86_typed_differential
+            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential
 
           GATES_BIN="$PWD/$RELEASE_DIR/noble-ci-gates"
           LOWER_BIN="$PWD/$RELEASE_DIR/noble-lower"
@@ -845,6 +845,76 @@ ${verifyModuleCalls}
           }
         ];
       };
+
+      lean-triple-kernel-pqc-cnsa2 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-triple-kernel-pqc-cnsa2";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of ML-KEM-1024, ML-DSA-87, SHA3/SHAKE, CNSA 2.0 Channel, and Universal CNSA 2.0 + AEAD+CT Channel E2E proofs";
+        receiptName = "lean-triple-kernel-pqc-cnsa2.log";
+        passBanner = "TRIPLE_KERNEL_PQC_CNSA2_PASS";
+        modules = [
+          {
+            name = "NobleMlKem1024E2E";
+            minDecls = 80;
+            theorems = [
+              "NobleMlKem1024E2E.mlkem_ct_select_sw_pcc_sound"
+              "NobleMlKem1024E2E.mlkem_ct_select_sw_pcc_sound_nonvacuous"
+              "NobleMlKem1024E2E.kpke_encrypt_decrypt_roundtrip"
+              "NobleMlKem1024E2E.mlKemDecaps_both_branches"
+              "NobleMlKem1024E2E.mlKemDecaps_one_bit_flip_implicit_reject"
+              "NobleMlKem1024E2E.mlkem_ct_select_x86_refines_fo_spec"
+              "NobleMlKem1024E2E.mlKem1024_e2e_nonvacuous"
+            ];
+          }
+          {
+            name = "NobleMlDsa87E2E";
+            minDecls = 100;
+            theorems = [
+              "NobleMlDsa87E2E.ml_dsa87_verify_gate_sw_pcc_sound"
+              "NobleMlDsa87E2E.ml_dsa87_verify_gate_sw_pcc_sound_nonvacuous"
+              "NobleMlDsa87E2E.mldsa87_useHint_recovers_w1"
+              "NobleMlDsa87E2E.mldsa87_verify_accept_iff"
+              "NobleMlDsa87E2E.mldsa87_rejects_1bit_challenge_tamper"
+              "NobleMlDsa87E2E.ml_dsa87_verify_gate_x86_refines_spec"
+              "NobleMlDsa87E2E.mldsa87_fiat_shamir_nonvacuous"
+            ];
+          }
+          {
+            name = "NobleSha3ShakeE2E";
+            minDecls = 300;
+            theorems = [
+              "NobleSha3ShakeE2E.sha3_absorb_pad_sw_pcc_sound"
+              "NobleSha3ShakeE2E.sha3_absorb_pad_sw_pcc_sound_nonvacuous"
+              "NobleSha3ShakeE2E.fips202_output_lengths"
+              "NobleSha3ShakeE2E.shake256_prefix_consistent"
+              "NobleSha3ShakeE2E.sha3_absorb_pad_x86_refines_fips202"
+              "NobleSha3ShakeE2E.sha3_shake_e2e_nonvacuous"
+            ];
+          }
+          {
+            name = "NobleCnsa2ChannelE2E";
+            minDecls = 400;
+            theorems = [
+              "NobleCnsa2ChannelE2E.cnsa2_channel_gate_sw_pcc_sound"
+              "NobleCnsa2ChannelE2E.cnsa2_channel_gate_sw_pcc_sound_nonvacuous"
+              "NobleCnsa2ChannelE2E.cnsa2_channel_handshake_and_record_roundtrip"
+              "NobleCnsa2ChannelE2E.cnsa2_channel_fail_closed_aead_tag_1bit_tamper"
+              "NobleCnsa2ChannelE2E.cnsa2_channel_anti_replay_and_anti_exhaustion"
+              "NobleCnsa2ChannelE2E.cnsa2_channel_gate_x86_bridges_channelOpenRecord"
+              "NobleCnsa2ChannelE2E.cnsa2_channel_e2e_nonvacuous"
+            ];
+          }
+          {
+            name = "NobleCnsa2UniversalChannelE2E";
+            minDecls = 100;
+            theorems = [
+              "NobleCnsa2UniversalChannelE2E.cnsa2_universal_channel_handshake_and_all_msg_roundtrip"
+              "NobleCnsa2UniversalChannelE2E.cnsa2_universal_channel_tamper_zero_wipe_and_reject"
+              "NobleCnsa2UniversalChannelE2E.cnsa2_universal_channel_whole_driver_ct_noninterference"
+              "NobleCnsa2UniversalChannelE2E.cnsa2_universal_channel_nonvacuous"
+            ];
+          }
+        ];
+      };
     in
     {
       inherit verifierProvenance;
@@ -874,6 +944,7 @@ ${verifyModuleCalls}
           tcb-hygiene-and-zero-posix
           lean-triple-kernel-master
           lean-triple-kernel-universal
+          lean-triple-kernel-pqc-cnsa2
           ;
       };
 
