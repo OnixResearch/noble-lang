@@ -1,19 +1,32 @@
 #![forbid(unsafe_code)]
-//! `std` Mantle Filesystem Backend Adapter (`snix` + `casita`) for `noble-store-core`.
+//! `std` Mantle-Compatible Filesystem Backend Adapter (`snix` + `casita`) for `noble-store-core`.
 //!
 //! Zero `iroh`, zero `tokio`, zero networking dependencies, zero `#[allow(...)]`.
 //! Implements [`SlotStoragePort`], [`MantleDiscoveryPort`], and [`MantleRetentionPort`]
-//! over a hardened, symlink-free Mantle state directory supporting BOTH `Snix` and `Casita`:
-//! - Preflights `store-identity.json` BEFORE creating directories or mutating state.
+//! over a hardened, symlink-free Mantle-compatible state directory supporting BOTH `Snix` and
+//! `Casita`:
+//! - Preflights `store-identity.json` BEFORE creating directories or mutating state, and publishes
+//!   new `store-identity.json` with `create_new` + `O_NOFOLLOW` + `AlreadyExists` re-preflight.
 //! - Re-reads and re-validates `casita-trusted-public-keys` (`symlink_metadata` regular file,
-//!   `<= 65_536 B`, `1..=64` Ed25519 keys) on EVERY read and publish under `Casita`.
+//!   `<= 65_536 B`, `1..=64` RFC 4648 base64 32-byte Ed25519 keys) on EVERY read and publish under
+//!   `Casita` (validating policy structure and signer-name authorization; cryptographic Ed25519
+//!   signature verification is performed by Mantle's `crunch-store` host daemon, and neither
+//!   grants Noble execution admission).
 //! - Enforces exact 2-entry regular-file envelopes for BOTH `mantle/castore/<64-hex>/{content,
 //!   node.postcard}` and `mantle/outputs/<40-hex>/{content, pathinfo.json}` with full BLAKE3
-//!   re-verification on every read (zero trust in memory cache).
+//!   content + root-digest re-verification on every read (zero trust in memory cache).
 //! - Persists newline-aligned chunked Option B proofs (`put_chunked_blob_verified` /
 //!   `get_chunked_blob`) for cross-kernel castore deduplication.
 //! - Maintains O(1) `(contract_id, abi_id, text_blake3)` castore index and pins active slot
-//!   closures into `retention-interests/<abi_id>.json`.
+//!   closures (including artifact, contract, bundle, chunked witness, and transitive callees)
+//!   into `retention-interests/<abi_id>.json`.
+//!
+//! Honest On-Disk Framing Boundary:
+//! - Uses symlink-hardened regular directories rather than `casita/casita.sqlite`, Noble's
+//!   deterministic 59-byte `NOBLE-MANTLE-CN1` node framing (`node.postcard`) rather than
+//!   `snix_castore::Node`, Noble's `MantleOutputPathInfo` (`noble-mantle-output-pathinfo/v1`)
+//!   rather than Nix NAR `snix_store::PathInfo`, and Noble's `MantleRetentionInterest` records
+//!   rather than `crunch-gc-core::InterestRecord`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
@@ -39,7 +52,7 @@ use crate::mantle_compat::{
     split_into_castore_chunks_with_kind, validate_mantle_store_identity,
     validate_single_atomic_batch, MantleCastoreIndexEntry, MantleCastoreNode,
     MantleChunkedBlobManifest, MantleDiscoveryPort, MantleDiscoveryView, MantleError,
-    MantleIdentityValidationDecision, MantleOutputLookup, MantlePayloadKind,
+    MantleIdentityValidationDecision, MantleOutputLookup, MantleOutputPathInfo, MantlePayloadKind,
     MantleRetentionInterest, MantleRetentionPort, MantleRootChange, MantleRootRegistry,
     MantleStoreBackend, MantleStoreIdentityRecord, MantleTrustPolicy, DEFAULT_CASTORE_CHUNK_BYTES,
     MANTLE_CASTORE_ROOT_PREFIX, MANTLE_INTEREST_SCHEMA_VERSION, MANTLE_MAX_TRUST_FILE_BYTES,
@@ -52,7 +65,9 @@ use crate::storage_port::{ContractStoreEntry, SlotStoragePort, StoreError};
 /// Maximum active slots tracked in memory by a single [`MantleFsStore`] instance.
 pub const MAX_MANTLE_ACTIVE_SLOTS: usize = 4096;
 /// Maximum discovery entries allowed in a single `(contract_id, abi_id, text_blake3)` bucket.
-pub const MAX_MANTLE_BUCKET_ENTRIES: usize = 256;
+/// Bounded to 64 entries so serialized JSON (`<= ~34 KiB`) stays strictly below
+/// `MAX_INDEX_POINTER_BYTES` (64 KiB) and can never wedge bucket reads.
+pub const MAX_MANTLE_BUCKET_ENTRIES: usize = 64;
 /// Maximum JSON pointer record size under `noble-index/` (64 KiB).
 const MAX_INDEX_POINTER_BYTES: usize = 64 * 1024;
 /// Maximum directory entries inspected inside a 2-entry envelope before failing closed.
@@ -510,14 +525,43 @@ impl MantleFsStore {
         let index_chunked_dir = ensure_hardened_dir(&index_dir.join("chunked"))?;
         let slots_dir = ensure_hardened_dir(&index_dir.join("slots"))?;
 
-        // 4. Atomically initialize `store-identity.json` (v2) ONLY when absent.
+        // 4. Initialize `store-identity.json` (v2) with no-clobber (`create_new`) ONLY when absent.
+        //    If a concurrent writer raced us (`AlreadyExists`), re-preflight fail-closed (matching
+        //    Mantle `overlay.rs:377`).
         if decision == MantleIdentityValidationDecision::BindNew {
             let record =
                 MantleStoreIdentityRecord::new_v2(backend, &logical_prefix, &trust_policy_id)?;
             let bytes = record.to_json_bytes()?;
             let id_path = state_dir.join(MANTLE_STORE_IDENTITY_FILE_NAME);
             reject_symlink_dest(&id_path)?;
-            write_file_atomic_nofollow(&id_path, &bytes)?;
+            let tmp_path = state_dir.join(format!(
+                ".store-identity.tmp.{}.{}",
+                std::process::id(),
+                next_atomic_write_seq()
+            ));
+            write_new_nofollow_temp_mode(&tmp_path, &bytes, Some(0o600))
+                .map_err(StoreError::Storage)?;
+            match fs::hard_link(&tmp_path, &id_path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&tmp_path);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = fs::remove_file(&tmp_path);
+                    let _ = preflight_state_dir_identity(
+                        &state_dir,
+                        backend,
+                        &logical_prefix,
+                        &trust_policy_id,
+                    )?;
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    return Err(StoreError::Storage(format!(
+                        "publishing `{}`: {err}",
+                        id_path.display()
+                    )));
+                }
+            }
         }
 
         Ok(Self {
@@ -757,11 +801,15 @@ impl MantleFsStore {
             ))
             .into());
         }
-        reject_duplicate_json_keys(pathinfo_json)
-            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-        let _: serde_json::Value = serde_json::from_slice(pathinfo_json).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("malformed pathinfo.json: {err}"))
-        })?;
+        let parsed_pathinfo =
+            MantleOutputPathInfo::parse_and_verify(pathinfo_json, digest20, content)?;
+        if parsed_pathinfo.signer_name.as_deref() != signer_name {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "pathinfo.json signer_name {:?} does not match publish signer {:?}",
+                parsed_pathinfo.signer_name, signer_name
+            ))
+            .into());
+        }
 
         let root_name = mantle_output_root_name(digest20);
         let hex40 = crate::core::encode_hex_lower(digest20);
@@ -776,12 +824,15 @@ impl MantleFsStore {
         Ok(root_name)
     }
 
-    /// Read and validate an exact 2-entry output envelope (`mantle/outputs/<40-hex>/{content, pathinfo.json}`).
+    /// Read and cryptographically BLAKE3-verify an exact 2-entry output envelope
+    /// (`mantle/outputs/<40-hex>/{content, pathinfo.json}`), binding `digest20_hex`,
+    /// `content_size`, `content_blake3 == BLAKE3(content)`, and (under `Casita`) live
+    /// `signer_name` authorization against `casita-trusted-public-keys`.
     pub fn read_output_envelope(
         &self,
         digest20: &[u8; 20],
     ) -> Result<(Vec<u8>, Vec<u8>), StoreError> {
-        let _ = self.revalidate_casita_trust_policy()?;
+        let trust_policy = self.revalidate_casita_trust_policy()?;
         verify_existing_dir_no_symlinks(&self.outputs_dir)
             .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
         let root_name = mantle_output_root_name(digest20);
@@ -793,11 +844,16 @@ impl MantleFsStore {
             [MAX_BUNDLE_BYTES, MAX_OUTPUT_PATHINFO_BYTES],
             &root_name,
         )?;
-        reject_duplicate_json_keys(&pathinfo_bytes)
-            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
-        let _: serde_json::Value = serde_json::from_slice(&pathinfo_bytes).map_err(|err| {
-            MantleError::CasitaEnvelopeInvalid(format!("malformed pathinfo.json: {err}"))
-        })?;
+        let parsed = MantleOutputPathInfo::parse_and_verify(&pathinfo_bytes, digest20, &content)?;
+        if let Some(policy) = trust_policy {
+            let Some(signer) = parsed.signer_name.as_deref() else {
+                return Err(MantleError::CasitaTrustUnsignedUnsupported(format!(
+                    "{root_name} pathinfo.json is missing required signer_name under Casita"
+                ))
+                .into());
+            };
+            let _ = policy.require_trusted_signer_name(signer)?;
+        }
         Ok((content, pathinfo_bytes))
     }
 
@@ -852,10 +908,10 @@ impl MantleFsStore {
         let mut planned_changes: Vec<MantleRootChange> =
             Vec::with_capacity(manifest.chunks.len().saturating_add(1));
         for entry in &manifest.chunks {
-            let chunk_digest = Blake3Hex32::parse_hex(&entry.chunk_digest_hex)?;
+            let chunk_root_digest = parse_mantle_castore_root_name(&entry.castore_root)?;
             planned_changes.push(MantleRootChange {
                 root_name: entry.castore_root.clone(),
-                target_digest: chunk_digest,
+                target_digest: chunk_root_digest,
             });
         }
         planned_changes.push(MantleRootChange {

@@ -20,7 +20,8 @@ use noble_store_core::mantle_compat::{
     parse_mantle_output_root_name, parse_mantle_trust_policy_bytes,
     plan_casita_publication_batches, reassemble_option_b_export, validate_mantle_store_identity,
     validate_single_atomic_batch, CasitaBatchPlanner, MantleCastoreNode, MantleCustodyAttestation,
-    MantlePayloadKind, MantleRootChange, MantleStoreBackend, MantleStoreIdentityRecord,
+    MantleOutputPathInfo, MantlePayloadKind, MantleRootChange, MantleStoreBackend,
+    MantleStoreIdentityRecord,
     MANTLE_CASITA_MAX_ROOT_CHANGES, MANTLE_MAX_TRUST_FILE_BYTES, MANTLE_STORE_IDENTITY_FILE_NAME,
     MANTLE_STORE_STATE_SCHEMA_V1, MANTLE_TRUST_FILE_NAME,
 };
@@ -711,9 +712,16 @@ fn output_and_castore_envelope_negative_controls_and_batch_limits() {
 
     // 1. Unsigned output publish under Casita -> casita-trust-unsigned-unsupported.
     let digest20 = [0xab_u8; 20];
-    let pathinfo = br#"{"store_path":"/nix/store/demo","nar_size":5}"#;
+    let pathinfo_signed = MantleOutputPathInfo::for_content(&digest20, b"hello", Some("noble-cache-1"))
+        .expect("build pathinfo")
+        .to_json_bytes()
+        .expect("serialize pathinfo");
+    let pathinfo_unsigned = MantleOutputPathInfo::for_content(&digest20, b"hello", None)
+        .expect("build unsigned pathinfo")
+        .to_json_bytes()
+        .expect("serialize unsigned pathinfo");
     let err_unsigned = store
-        .publish_output_envelope(&digest20, b"hello", pathinfo, None)
+        .publish_output_envelope(&digest20, b"hello", &pathinfo_unsigned, None)
         .expect_err("unsigned output must fail under Casita");
     assert!(
         err_unsigned
@@ -722,32 +730,83 @@ fn output_and_castore_envelope_negative_controls_and_batch_limits() {
         "{err_unsigned}"
     );
 
-    // 2. Untrusted signer -> casita-signer-untrusted.
+    // 2. Untrusted signer -> casita-signer-untrusted; empty `{}` pathinfo -> casita-envelope-invalid.
+    let pathinfo_rogue = MantleOutputPathInfo::for_content(&digest20, b"hello", Some("rogue-signer"))
+        .expect("build rogue pathinfo")
+        .to_json_bytes()
+        .expect("serialize rogue pathinfo");
     let err_signer = store
-        .publish_output_envelope(&digest20, b"hello", pathinfo, Some("rogue-signer"))
+        .publish_output_envelope(&digest20, b"hello", &pathinfo_rogue, Some("rogue-signer"))
         .expect_err("untrusted signer must fail");
     assert!(
         err_signer.to_string().contains("casita-signer-untrusted: "),
         "{err_signer}"
     );
+    let err_empty_pi = store
+        .publish_output_envelope(&digest20, b"hello", b"{}", Some("noble-cache-1"))
+        .expect_err("empty {} pathinfo.json must fail closed");
+    assert!(
+        err_empty_pi.to_string().contains("casita-envelope-invalid: "),
+        "{err_empty_pi}"
+    );
 
-    // 3. Trusted signer succeeds, idempotent repeat succeeds, differing content -> casita-root-conflict.
+    // 3. Trusted signer succeeds, read verifies BLAKE3+digest20+signer, idempotent repeat succeeds,
+    //    differing content -> casita-root-conflict, and 1-bit on-disk content tamper -> casita-envelope-invalid.
     let out_root = store
-        .publish_output_envelope(&digest20, b"hello", pathinfo, Some("noble-cache-1"))
+        .publish_output_envelope(&digest20, b"hello", &pathinfo_signed, Some("noble-cache-1"))
         .expect("signed output publish");
     assert_eq!(out_root, mantle_output_root_name(&digest20));
     assert_eq!(parse_mantle_output_root_name(&out_root), Ok(digest20));
+    let (read_content, read_pi) = store
+        .read_output_envelope(&digest20)
+        .expect("read verified output envelope");
+    assert_eq!(read_content, b"hello");
+    assert_eq!(read_pi, pathinfo_signed);
 
     let _ = store
-        .publish_output_envelope(&digest20, b"hello", pathinfo, Some("noble-cache-1"))
+        .publish_output_envelope(&digest20, b"hello", &pathinfo_signed, Some("noble-cache-1"))
         .expect("idempotent repeat succeeds");
+    let pathinfo_diff =
+        MantleOutputPathInfo::for_content(&digest20, b"DIFFERENT", Some("noble-cache-1"))
+            .expect("build diff pathinfo")
+            .to_json_bytes()
+            .expect("serialize diff pathinfo");
     let err_conflict = store
-        .publish_output_envelope(&digest20, b"DIFFERENT", pathinfo, Some("noble-cache-1"))
+        .publish_output_envelope(&digest20, b"DIFFERENT", &pathinfo_diff, Some("noble-cache-1"))
         .expect_err("conflicting output root must fail closed");
     assert!(
         err_conflict.to_string().contains("casita-root-conflict: "),
         "{err_conflict}"
     );
+
+    // 3b. 1-bit tamper on `mantle/outputs/<40-hex>/content` fails closed with `casita-envelope-invalid`.
+    let out_hex40 = "ab".repeat(20);
+    let out_content_path = store.outputs_dir().join(&out_hex40).join("content");
+    fs::write(&out_content_path, b"hellp").expect("tamper output content");
+    let err_out_tamper = store
+        .read_output_envelope(&digest20)
+        .expect_err("1-bit output content tamper must fail closed");
+    assert!(
+        err_out_tamper
+            .to_string()
+            .contains("casita-envelope-invalid: "),
+        "{err_out_tamper}"
+    );
+    // Restore valid content and verify revoking signer from trust policy fails read_output_envelope.
+    fs::write(&out_content_path, b"hello").expect("restore output content");
+    fs::write(
+        dir.join(MANTLE_TRUST_FILE_NAME),
+        format!("noble-cache-2:{TRUSTED_ED25519_KEY2_B64}\n"),
+    )
+    .expect("rotate trust policy removing noble-cache-1");
+    let err_revoked = store
+        .read_output_envelope(&digest20)
+        .expect_err("revoked signer must fail closed on read_output_envelope");
+    assert!(
+        err_revoked.to_string().contains("casita-signer-untrusted: "),
+        "{err_revoked}"
+    );
+    provision_casita_trust_file(&dir);
 
     // 4. Absent output root and absent castore root -> casita-root-missing.
     let err_missing_out = store
@@ -934,11 +993,19 @@ fn mantle_signed_but_unproved_artifact_is_refused_for_execution_admission() {
     .expect("Mantle Ed25519 custody check passes");
     assert_eq!(custody.signer_name(), "noble-cache-1");
 
+    let out_pi = MantleOutputPathInfo::for_content(
+        &[0x42u8; 20],
+        &unproved_code,
+        Some(custody.signer_name()),
+    )
+    .expect("build output pathinfo")
+    .to_json_bytes()
+    .expect("serialize output pathinfo");
     let _signed_output = store
         .publish_output_envelope(
             &[0x42u8; 20],
             &unproved_code,
-            br#"{"store_path":"/nix/store/signed-only"}"#,
+            &out_pi,
             Some(custody.signer_name()),
         )
         .expect("Mantle storage custody publish succeeds");

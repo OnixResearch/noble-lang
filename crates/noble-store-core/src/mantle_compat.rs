@@ -6,14 +6,28 @@
 //! `riscv64gc-unknown-none-elf`) and host platforms.
 //!
 //! Security & TCB Trust Boundary (Noble Never-Regress #1 & #16):
-//! - A Mantle Ed25519 signature verified against `casita-trusted-public-keys` authenticates
-//!   store transport/storage custody ONLY and **NEVER** grants Noble execution admission.
+//! - `casita-trusted-public-keys` policy checks in this `#![no_std]` zero-extra-crypto-dep crate
+//!   validate file structure, key count/size bounds, RFC 4648 base64 32-byte key decoding, and
+//!   trusted key-name membership; cryptographic Ed25519 signature verification is performed by
+//!   Mantle's `crunch-store` host daemon. Neither policy membership nor a Mantle Ed25519 signature
+//!   **EVER** grants Noble execution admission.
 //! - Execution admission (`VerifiedImplSlot::admit`) strictly requires a sealed Noble
 //!   `AdmissionReceipt` constructed from `noble_verify_core::evidence::AdmissionCapability`
 //!   and `ProvenBound`.
 //! - Concrete capability views (`MantleOutputLookup`, `MantleDiscoveryView`, `MantleRootRegistry`)
 //!   separate read-only lookup, untrusted discovery, and verified root/slot publication at the
 //!   Rust type level.
+//!
+//! Honest On-Disk Wire & Framing Boundary:
+//! - Matches Mantle (`OnixResearch/mantle`) exact `store-identity.json` (`mantle-store-state-v1`/`v2`),
+//!   explicit `snix` / `casita` capability profiles (`max_root_changes = Some(1024)`), root naming
+//!   (`mantle/outputs/<40-hex>`, `mantle/castore/<64-hex>`), exact 2-entry envelope structure,
+//!   `casita-trusted-public-keys` format, and fail-closed error prefixes.
+//! - Uses Noble's self-contained deterministic 59-byte `NOBLE-MANTLE-CN1` castore node framing
+//!   (rather than `snix_castore::Node` postcard encoding), Noble's `MantleOutputPathInfo`
+//!   (`noble-mantle-output-pathinfo/v1`) content-hash-bound envelope metadata (rather than Nix
+//!   `snix_store::PathInfo` NAR metadata), and Noble's `MantleRetentionInterest` records under
+//!   `retention-interests/<abi_id>.json` (rather than Mantle's `crunch-gc-core::InterestRecord`).
 
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
@@ -442,7 +456,7 @@ pub fn validate_mantle_store_identity(
         }
         (MANTLE_STORE_STATE_SCHEMA_V2, Some(explicit)) => MantleStoreBackend::parse_str(explicit)?,
         (MANTLE_STORE_STATE_SCHEMA_V2, None) => {
-            return Err(MantleError::StoreBackendUnknown(
+            return Err(MantleError::StoreBackendMismatchDetail(
                 "missing backend in mantle-store-state-v2".to_string(),
             ));
         }
@@ -1226,10 +1240,130 @@ impl MantleTrustPolicy {
     }
 }
 
-/// Pure transport/storage custody attestation backed by a trusted Mantle key name.
+/// Schema tag for Noble's content-bound `mantle/outputs/<40-hex>/pathinfo.json` metadata.
+pub const MANTLE_OUTPUT_PATHINFO_SCHEMA: &str = "noble-mantle-output-pathinfo/v1";
+
+/// Content-bound `pathinfo.json` metadata for `mantle/outputs/<40-hex>/{content, pathinfo.json}`.
 ///
+/// Binds the 40-hex output root digest, exact `BLAKE3(content)`, exact `content.len()`, and
+/// optional trusted signer name so `read_output_envelope` verifies integrity fail-closed on every read.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MantleOutputPathInfo {
+    pub schema: String,
+    pub digest20_hex: String,
+    pub content_blake3: String,
+    pub content_size: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signer_name: Option<String>,
+}
+
+impl MantleOutputPathInfo {
+    /// Build a content-bound [`MantleOutputPathInfo`] for `(digest20, content, signer_name)`.
+    pub fn for_content(
+        digest20: &[u8; 20],
+        content: &[u8],
+        signer_name: Option<&str>,
+    ) -> Result<Self, MantleError> {
+        let content_size = u64::try_from(content.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("output content length exceeds u64".to_string())
+        })?;
+        let signer = match signer_name {
+            Some(name) => {
+                if name.is_empty() || name.len() > MAX_TRUST_KEY_NAME_BYTES {
+                    return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                        "output pathinfo signer_name length {} out of bounds",
+                        name.len()
+                    )));
+                }
+                Some(name.to_string())
+            }
+            None => None,
+        };
+        Ok(Self {
+            schema: MANTLE_OUTPUT_PATHINFO_SCHEMA.to_string(),
+            digest20_hex: encode_hex_lower(digest20),
+            content_blake3: Blake3Hex32::of_bytes(content).to_hex(),
+            content_size,
+            signer_name: signer,
+        })
+    }
+
+    /// Serialize to canonical JSON bytes.
+    pub fn to_json_bytes(&self) -> Result<Vec<u8>, MantleError> {
+        serde_json::to_vec(self).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("serializing output pathinfo.json: {err}"))
+        })
+    }
+
+    /// Parse duplicate-key-free `pathinfo.json` bytes and verify exact binding against
+    /// `(expected_digest20, content)`.
+    pub fn parse_and_verify(
+        bytes: &[u8],
+        expected_digest20: &[u8; 20],
+        content: &[u8],
+    ) -> Result<Self, MantleError> {
+        reject_duplicate_json_keys(bytes)
+            .map_err(|err| MantleError::CasitaEnvelopeInvalid(err.to_string()))?;
+        let parsed: Self = serde_json::from_slice(bytes).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("malformed pathinfo.json: {err}"))
+        })?;
+        let Self {
+            schema,
+            digest20_hex,
+            content_blake3,
+            content_size,
+            signer_name,
+        } = &parsed;
+        if schema != MANTLE_OUTPUT_PATHINFO_SCHEMA {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "unsupported pathinfo.json schema `{schema}` (expected `{MANTLE_OUTPUT_PATHINFO_SCHEMA}`)"
+            )));
+        }
+        let expected_hex40 = encode_hex_lower(expected_digest20);
+        if digest20_hex != &expected_hex40 {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "pathinfo.json digest20_hex `{digest20_hex}` does not match root `{expected_hex40}`"
+            )));
+        }
+        let actual_len = u64::try_from(content.len()).map_err(|_| {
+            MantleError::CasitaEnvelopeInvalid("output content length exceeds u64".to_string())
+        })?;
+        if *content_size != actual_len {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "pathinfo.json content_size {content_size} != actual content length {actual_len}"
+            )));
+        }
+        let expected_digest = Blake3Hex32::parse_hex(content_blake3).map_err(|err| {
+            MantleError::CasitaEnvelopeInvalid(format!("invalid pathinfo.json content_blake3: {err}"))
+        })?;
+        let actual_digest = Blake3Hex32::of_bytes(content);
+        if actual_digest != expected_digest {
+            return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                "output content BLAKE3 mismatch: expected {}, actual {}",
+                expected_digest.to_hex(),
+                actual_digest.to_hex()
+            )));
+        }
+        if let Some(signer) = signer_name {
+            if signer.is_empty() || signer.len() > MAX_TRUST_KEY_NAME_BYTES {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "pathinfo.json signer_name length {} out of bounds",
+                    signer.len()
+                )));
+            }
+        }
+        Ok(parsed)
+    }
+}
+
+/// Pure transport/storage policy-membership custody record backed by a trusted Mantle key name.
+///
+/// Records key-name membership against a validated `casita-trusted-public-keys` policy (without
+/// performing Ed25519 signature verification in this `#![no_std]` zero-extra-crypto-dep crate;
+/// cryptographic Ed25519 verification belongs to Mantle's `crunch-store` host daemon).
 /// Intentionally carries ZERO path to construct [`crate::core::AdmissionReceipt`] or
-/// [`VerifiedImplSlot`]: Mantle Ed25519 signatures NEVER bypass Noble Lean/PCC verification!
+/// [`VerifiedImplSlot`]: Mantle custody metadata NEVER bypasses Noble Lean/PCC verification!
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MantleCustodyAttestation {
     signer_name: String,

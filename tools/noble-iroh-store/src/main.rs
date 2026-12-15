@@ -981,7 +981,7 @@ fn cmd_mantle_info(args: &[String]) -> Result<(), String> {
             "unsigned_admission": profile.unsigned_admission,
             "max_root_changes": profile.max_root_changes,
         },
-        "trust_boundary": "Mantle Ed25519 custody signatures NEVER grant Noble execution admission; VerifiedImplSlot::admit still requires AdmissionCapability + ProvenBound."
+        "trust_boundary": "Mantle trust-policy membership and host-daemon Ed25519 custody signatures NEVER grant Noble execution admission; VerifiedImplSlot::admit still strictly requires Noble AdmissionCapability + ProvenBound."
     });
     println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
     Ok(())
@@ -998,8 +998,11 @@ fn cmd_mantle_put_chunked(args: &[String]) -> Result<(), String> {
             .map_err(|e| format!("invalid --chunk-bytes: {e}"))?,
         None => DEFAULT_CASTORE_CHUNK_BYTES,
     };
-    let bytes = fs::read(&input_path)
-        .map_err(|e| format!("read input `{}`: {e}", input_path.display()))?;
+    let bytes = noble_iroh_store::fs_slot::read_regular_file_nofollow(
+        &input_path,
+        noble_iroh_store::core::MAX_BUNDLE_BYTES,
+    )
+    .map_err(|e| noble_iroh_store::local_disk::map_read_err(&input_path, e).to_string())?;
     let expected = noble_iroh_store::core::Blake3Hex32::of_bytes(&bytes);
     let mut store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
     let report = store
@@ -1046,32 +1049,67 @@ fn cmd_mantle_get_chunked(args: &[String]) -> Result<(), String> {
 
 fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
     let config = parse_mantle_store_config(args)?;
-    let bundle_path = req_flag(args, "--bundle")?;
+    let bundle_path = PathBuf::from(req_flag(args, "--bundle")?);
     let default_staging = config.state_dir.join(".noble-mantle-staging");
     let (verify_mode, verifier) = build_cli_verifier(args, default_staging)?;
-    let raw = fs::read(&bundle_path).map_err(|e| format!("read `{bundle_path}`: {e}"))?;
+    let raw = noble_iroh_store::fs_slot::read_regular_file_nofollow(
+        &bundle_path,
+        noble_iroh_store::core::MAX_BUNDLE_BYTES,
+    )
+    .map_err(|e| noble_iroh_store::local_disk::map_read_err(&bundle_path, e).to_string())?;
     let bundle = ImplBundle::from_wire_bytes(&raw).map_err(|e| e.to_string())?;
 
     let mut store = MantleFsStore::open(config).map_err(|e| e.to_string())?;
     match verifier.verify_bundle(&bundle) {
         AdmissionVerdict::Verified(receipt) => {
             let receipt = *receipt;
-            let slot =
+            let candidate =
                 noble_iroh_store::core::VerifiedImplSlot::admit(bundle.clone(), receipt, None)
                     .map_err(|e| format!("{e:?}"))?;
+            if let Some(current) = store
+                .read_active_slot(candidate.abi_id())
+                .map_err(|e| e.to_string())?
+            {
+                let max_stack_bytes: u64 = match opt_flag(args, "--max-stack-bytes") {
+                    Some(raw) => raw
+                        .parse()
+                        .map_err(|e| format!("invalid --max-stack-bytes: {e}"))?,
+                    None => u64::MAX,
+                };
+                let mut sel_policy =
+                    noble_iroh_store::core::SlotSelectionPolicy::with_stack_limit(max_stack_bytes);
+                sel_policy.required_contract_id = Some(current.contract_id().clone());
+                sel_policy.required_abi_id = Some(current.abi_id().clone());
+                let pref =
+                    noble_iroh_store::core::select_preferred_slot(&sel_policy, &current, &candidate)
+                        .map_err(|e| e.to_string())?;
+                match pref {
+                    noble_iroh_store::core::PreferenceDecision::RetainCurrent => {
+                        let out = serde_json::json!({
+                            "status": "mantle_slot_retained_current",
+                            "verify_mode": verify_mode.as_str(),
+                            "backend": store.backend().as_str(),
+                            "abi_id": candidate.abi_id().to_hex(),
+                            "active_artifact_blake3": current.artifact_blake3().to_hex()
+                        });
+                        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+                        return Ok(());
+                    }
+                    noble_iroh_store::core::PreferenceDecision::PreferCandidate(_basis) => {}
+                }
+            }
             store
                 .put_blob_verified(bundle.artifact_blake3(), bundle.artifact_bytes())
                 .map_err(|e| e.to_string())?;
-            let witness_bytes = bundle.witness_payload().as_bytes();
-            let witness_digest = noble_iroh_store::core::Blake3Hex32::of_bytes(witness_bytes);
+            let bundle_wire = bundle.to_wire_bytes().map_err(|e| e.to_string())?;
             let chunk_report = store
                 .put_chunked_blob_verified(
-                    &witness_digest,
-                    witness_bytes,
+                    candidate.bundle_blake3().as_digest(),
+                    &bundle_wire,
                     MantlePayloadKind::ProofBaseChunk,
                 )
                 .map_err(|e| e.to_string())?;
-            store.commit_slot_atomic(slot).map_err(|e| e.to_string())?;
+            store.commit_slot_atomic(candidate).map_err(|e| e.to_string())?;
             let interest = store
                 .read_retention_interest(bundle.abi_id())
                 .map_err(|e| e.to_string())?;
