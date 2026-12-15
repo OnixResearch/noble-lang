@@ -25,3 +25,7 @@ required-features = ["std"]
 [[test]]
 name = "zero_trust_auto_opt"
 required-features = ["std"]
+
+[[test]]
+name = "mantle_store_compat"
+required-features = ["std"]

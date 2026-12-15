@@ -23,9 +23,12 @@
 extern crate alloc;
 
 pub mod core;
+pub mod mantle_compat;
 pub mod storage_port;
 
 #[cfg(feature = "std")]
 pub mod fs_slot;
 #[cfg(feature = "std")]
 pub mod local_disk;
+#[cfg(feature = "std")]
+pub mod mantle_adapter;
