@@ -920,42 +920,45 @@ pub struct NobleNativeArtifacts {
     pub llvm_aarch64_darwin_blake3: String,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn render_llvm_module(
-    triple: &str,
-    datalayout: &str,
-    fn_name: &str,
+struct LlvmModuleSpec<'a> {
+    fn_name: &'a str,
     num_buffers: usize,
     num_inputs: usize,
-    source_b3: &str,
-    body: &str,
-    ret_val: &str,
+    source_b3: &'a str,
+    body: &'a str,
+    ret_val: &'a str,
     uses_fabs: bool,
     uses_loop_vec: bool,
-) -> String {
-    let mut args: Vec<String> = (0..num_buffers)
+}
+
+fn render_llvm_module(triple: &str, datalayout: &str, spec: &LlvmModuleSpec<'_>) -> String {
+    let mut args: Vec<String> = (0..spec.num_buffers)
         .map(|b| format!("ptr noalias noundef align 8 %buf_{b}"))
         .collect();
-    args.extend((0..num_inputs).map(|i| format!("i64 %in_{i}")));
-    let decls = if uses_fabs {
+    args.extend((0..spec.num_inputs).map(|i| format!("i64 %in_{i}")));
+    let decls = if spec.uses_fabs {
         "declare double @llvm.fabs.f64(double)\n\n"
     } else {
         ""
     };
-    let meta = if uses_loop_vec {
+    let meta = if spec.uses_loop_vec {
         "\n!0 = distinct !{!0, !1, !2}\n!1 = !{!\"llvm.loop.vectorize.enable\", i1 true}\n!2 = !{!\"llvm.loop.interleave.count\", i32 4}\n"
     } else {
         ""
     };
     format!(
-        "; Noble concatenative source -> SSA LLVM IR (zero runtime stack/ADT alloc, source_blake3={source_b3})\n\
+        "; Noble concatenative source -> SSA LLVM IR (zero runtime stack/ADT alloc, source_blake3={})\n\
 target datalayout = \"{datalayout}\"\n\
 target triple = \"{triple}\"\n\n\
-{decls}define i64 @{fn_name}({}) {{\n\
+{decls}define i64 @{}({}) {{\n\
 entry:\n\
-{body}  ret i64 {ret_val}\n\
+{}  ret i64 {}\n\
 }}\n{meta}",
-        args.join(", ")
+        spec.source_b3,
+        spec.fn_name,
+        args.join(", "),
+        spec.body,
+        spec.ret_val
     )
 }
 
@@ -1007,30 +1010,18 @@ pub fn lower_noble_to_native_llvm_with_buffers(
     };
 
     let src_b3 = blake3_domain("noble-native-src/v1", noble_source.as_bytes());
-    let x86_ir = render_llvm_module(
-        X86_64_TRIPLE,
-        X86_64_DATALAYOUT,
+    let module_spec = LlvmModuleSpec {
         fn_name,
         num_buffers,
         num_inputs,
-        &src_b3,
-        &builder.body,
-        &ret_val,
-        builder.uses_fabs,
-        builder.uses_loop_vec,
-    );
-    let arm_ir = render_llvm_module(
-        AARCH64_DARWIN_TRIPLE,
-        AARCH64_DARWIN_DATALAYOUT,
-        fn_name,
-        num_buffers,
-        num_inputs,
-        &src_b3,
-        &builder.body,
-        &ret_val,
-        builder.uses_fabs,
-        builder.uses_loop_vec,
-    );
+        source_b3: &src_b3,
+        body: &builder.body,
+        ret_val: &ret_val,
+        uses_fabs: builder.uses_fabs,
+        uses_loop_vec: builder.uses_loop_vec,
+    };
+    let x86_ir = render_llvm_module(X86_64_TRIPLE, X86_64_DATALAYOUT, &module_spec);
+    let arm_ir = render_llvm_module(AARCH64_DARWIN_TRIPLE, AARCH64_DARWIN_DATALAYOUT, &module_spec);
     let llvm_audit = audit_lowered_llvm_provenance(&x86_ir, Some(&affine_cert))?;
 
     Ok(NobleNativeArtifacts {

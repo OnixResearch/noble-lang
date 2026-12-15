@@ -3214,6 +3214,18 @@ fn lap_zero_raw_x86_emitter_sites() {
         "src/emit_kernels.rs",
         "src/unikernel.rs",
         "src/package_so.rs",
+        "src/lower_noble_native.rs",
+        "src/pure_noble_os/mod.rs",
+        "src/pure_noble_os/layout.rs",
+        "src/pure_noble_os/asm_bridge.rs",
+        "src/pure_noble_os/asm_nos.rs",
+        "src/pure_noble_os/asm_r5_hw.rs",
+        "src/pure_noble_os/elf_layout.rs",
+        "src/pure_noble_os/uefi_pe.rs",
+        "src/pure_noble_os/os_images.rs",
+        "src/pure_noble_os/composed_root.rs",
+        "src/pure_noble_os/r5_composed.rs",
+        "src/pure_noble_os/tests.rs",
     ] {
         let src = std::fs::read_to_string(manifest_dir.join(rel))
             .unwrap_or_else(|e| panic!("read {rel}: {e}"));
@@ -3321,4 +3333,423 @@ fn lap_zero_raw_x86_emitter_sites() {
             );
         }
     }
+
+    // 8. pure_noble_os/ submodules: zero raw x86-64 a.emit(&[...]) / emit_u* emitter sites
+    for rel in [
+        "src/pure_noble_os/asm_bridge.rs",
+        "src/pure_noble_os/asm_nos.rs",
+        "src/pure_noble_os/asm_r5_hw.rs",
+        "src/pure_noble_os/uefi_pe.rs",
+        "src/pure_noble_os/composed_root.rs",
+        "src/pure_noble_os/r5_composed.rs",
+    ] {
+        let src = std::fs::read_to_string(manifest_dir.join(rel))
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for forbidden in [
+            "fn emit(",
+            "fn emit_u16(",
+            "fn emit_u32(",
+            "fn emit_u64(",
+            "fn emit_i32(",
+            "a.emit(&[",
+            "a.emit_u16(",
+            "a.emit_u32(",
+            "a.emit_u64(",
+            "a.emit_i32(",
+        ] {
+            assert!(
+                !src.contains(forbidden),
+                "{rel} must contain ZERO raw x86 emitter `{forbidden}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn lap_os_bridge_bidirectional_roundtrip_and_refusals() {
+    use noble_lower::x86_typed::{
+        decode_one_os_bridge, decode_stream_os_bridge, BridgeCond, BridgeMem, CtrlReg, DataSegReg,
+        HighByteReg, OsBridgeInst, PortIoWidth, StringOp, WordWidth, ZxSrcWidth,
+    };
+
+    let mems = [
+        BridgeMem::BaseDisp {
+            base: Gpr::Rsi,
+            disp: DispKind::Zero,
+        },
+        BridgeMem::BaseDisp {
+            base: Gpr::Rbp,
+            disp: DispKind::Disp8(0),
+        },
+        BridgeMem::BaseDisp {
+            base: Gpr::Rsp,
+            disp: DispKind::Disp8(0x28),
+        },
+        BridgeMem::BaseDisp {
+            base: Gpr::R12,
+            disp: DispKind::Disp32(0x1000),
+        },
+        BridgeMem::Sib {
+            base: Gpr::R8,
+            idx: Gpr::Rdx,
+            scale: SibScale::Scale8,
+            disp: DispKind::Zero,
+        },
+        BridgeMem::Sib {
+            base: Gpr::Rbp,
+            idx: Gpr::Rcx,
+            scale: SibScale::Scale8,
+            disp: DispKind::Disp8(0x60),
+        },
+        BridgeMem::Sib {
+            base: Gpr::Rsi,
+            idx: Gpr::R8,
+            scale: SibScale::Scale2,
+            disp: DispKind::Disp8(4),
+        },
+        BridgeMem::RipRel { disp32: 0x1234 },
+        BridgeMem::Abs32 { disp32: 0x0021_9000 },
+    ];
+
+    let mut corpus = vec![
+        OsBridgeInst::Cli,
+        OsBridgeInst::Sti,
+        OsBridgeInst::Cld,
+        OsBridgeInst::Hlt,
+        OsBridgeInst::Pause,
+        OsBridgeInst::Lfence,
+        OsBridgeInst::Mfence,
+        OsBridgeInst::Sfence,
+        OsBridgeInst::Iretq,
+        OsBridgeInst::Rdmsr,
+        OsBridgeInst::Wrmsr,
+        OsBridgeInst::Ret,
+        OsBridgeInst::InDx { is_32: false },
+        OsBridgeInst::InDx { is_32: true },
+        OsBridgeInst::OutDx {
+            width: PortIoWidth::U8,
+        },
+        OsBridgeInst::OutDx {
+            width: PortIoWidth::U16,
+        },
+        OsBridgeInst::OutDx {
+            width: PortIoWidth::U32,
+        },
+        OsBridgeInst::OutImm8Al { port: 0x20 },
+        OsBridgeInst::PushImm8(0x10),
+        OsBridgeInst::PushImm8(-13),
+        OsBridgeInst::MovImm32S {
+            dst: Gpr::Rax,
+            imm32: -98,
+        },
+        OsBridgeInst::MovImm64 {
+            dst: Gpr::Rdx,
+            imm64: 0x4e4f_424c_4535_5235,
+        },
+        OsBridgeInst::XchgAcc {
+            is_64: false,
+            reg: Gpr::Rdx,
+        },
+        OsBridgeInst::XchgAcc {
+            is_64: true,
+            reg: Gpr::Rdi,
+        },
+        OsBridgeInst::Cmovcc64 {
+            cc: CondCode::Ugt,
+            dst: Gpr::Rcx,
+            src: Gpr::Rax,
+        },
+        OsBridgeInst::SetccReg8 {
+            cc: CondCode::Uge,
+            dst: Gpr::Rbx,
+        },
+        OsBridgeInst::SetccReg8 {
+            cc: CondCode::Eq,
+            dst: Gpr::Rsi,
+        },
+        OsBridgeInst::Adc16RI8 {
+            dst: Gpr::Rdx,
+            imm8: 0,
+        },
+        OsBridgeInst::CmpAlImm8(b'\n'),
+        OsBridgeInst::CmpAxImm16(0x1af4),
+        OsBridgeInst::CmpEaxImm32(0x1111_1234),
+        OsBridgeInst::CmpRaxImm32(0x0022_5000),
+        OsBridgeInst::TestAlImm8(0x01),
+        OsBridgeInst::TestR8Imm8 {
+            lhs: Gpr::Rcx,
+            imm8: 0x01,
+        },
+        OsBridgeInst::TestRI32 {
+            is_64: true,
+            lhs: Gpr::Rcx,
+            imm32: 0xfff,
+        },
+        OsBridgeInst::Shift8Imm8 {
+            op: ShiftOp::Shr,
+            dst: Gpr::Rax,
+            shamt: 4,
+        },
+        OsBridgeInst::ShiftImm8 {
+            is_64: false,
+            op: ShiftOp::Shl,
+            dst: Gpr::R13,
+            shamt: 6,
+        },
+        OsBridgeInst::ShiftImm8 {
+            is_64: true,
+            op: ShiftOp::Shr,
+            dst: Gpr::Rax,
+            shamt: 32,
+        },
+        OsBridgeInst::Shift64One {
+            op: ShiftOp::Shl,
+            dst: Gpr::Rcx,
+        },
+        OsBridgeInst::Shift64Cl {
+            op: ShiftOp::Shr,
+            dst: Gpr::Rdx,
+        },
+        OsBridgeInst::IncReg {
+            is_64: false,
+            reg: Gpr::R12,
+        },
+        OsBridgeInst::IncReg {
+            is_64: true,
+            reg: Gpr::Rsi,
+        },
+        OsBridgeInst::DecReg {
+            is_64: false,
+            reg: Gpr::Rcx,
+        },
+        OsBridgeInst::DecReg {
+            is_64: true,
+            reg: Gpr::Rcx,
+        },
+        OsBridgeInst::Neg64(Gpr::Rax),
+        OsBridgeInst::Not16(Gpr::Rdx),
+        OsBridgeInst::Div64(Gpr::R8),
+        OsBridgeInst::Bt32RR {
+            dst: Gpr::Rcx,
+            bit: Gpr::Rax,
+        },
+        OsBridgeInst::Bsf32RR {
+            dst: Gpr::Rcx,
+            src: Gpr::Rax,
+        },
+        OsBridgeInst::Bts64Imm8 {
+            dst: Gpr::Rax,
+            bit: 63,
+        },
+        OsBridgeInst::JmpRel8 { rel8: -16 },
+        OsBridgeInst::JmpRel32 { rel32: 0x400 },
+        OsBridgeInst::LoopRel8 { rel8: -8 },
+        OsBridgeInst::JrcxzRel8 { rel8: 12 },
+        OsBridgeInst::CallRel32 { rel32: -0x200 },
+        OsBridgeInst::CallReg64(Gpr::Rax),
+    ];
+
+    for cr in CtrlReg::ALL {
+        corpus.push(OsBridgeInst::MovFromCr { dst: Gpr::Rax, cr });
+        corpus.push(OsBridgeInst::MovToCr { cr, src: Gpr::Rax });
+    }
+    for seg in DataSegReg::ALL {
+        corpus.push(OsBridgeInst::MovSegFromReg { seg, src: Gpr::Rax });
+    }
+    for hi in HighByteReg::ALL {
+        corpus.push(OsBridgeInst::MovHigh8Imm { dst: hi, imm8: 0x40 });
+        corpus.push(OsBridgeInst::XchgHighLow8(hi));
+    }
+    for cc in BridgeCond::ALL {
+        corpus.push(OsBridgeInst::JccRel8 { cc, rel8: -4 });
+        corpus.push(OsBridgeInst::JccRel32 { cc, rel32: 0x100 });
+    }
+    for op in AluOp::ALL {
+        corpus.push(OsBridgeInst::AluAlImm8 { op, imm8: 0x10 });
+        corpus.push(OsBridgeInst::AluAxImm16 { op, imm16: 0x1000 });
+        corpus.push(OsBridgeInst::AluEaxImm32 { op, imm32: 0x900 });
+        corpus.push(OsBridgeInst::AluRaxImm32 {
+            op,
+            imm32: -0x20_0000,
+        });
+        corpus.push(OsBridgeInst::AluR8Imm8 {
+            op,
+            dst: Gpr::R9,
+            imm8: 9,
+        });
+        corpus.push(OsBridgeInst::AluR16Imm16 {
+            op,
+            dst: Gpr::R12,
+            imm16: 0x800,
+        });
+        for width in [WordWidth::W16, WordWidth::W32, WordWidth::W64] {
+            corpus.push(OsBridgeInst::AluRR {
+                width,
+                op,
+                dst: Gpr::Rbx,
+                src: Gpr::Rax,
+            });
+            corpus.push(OsBridgeInst::AluRI8 {
+                width,
+                op,
+                dst: Gpr::Rax,
+                imm8: 3,
+            });
+        }
+        corpus.push(OsBridgeInst::AluRI32 {
+            is_64: true,
+            op,
+            dst: Gpr::Rdi,
+            imm32: 0x1000,
+        });
+    }
+    for rep in [false, true] {
+        for sop in [StringOp::Movs, StringOp::Stos, StringOp::Lods, StringOp::Cmps] {
+            for width in [MemWidth::U8, MemWidth::U16, MemWidth::U32, MemWidth::U64] {
+                corpus.push(OsBridgeInst::StringInst {
+                    rep,
+                    op: sop,
+                    width,
+                });
+            }
+        }
+    }
+    for mem in mems {
+        for width in [MemWidth::U8, MemWidth::U16, MemWidth::U32, MemWidth::U64] {
+            corpus.push(OsBridgeInst::LoadMem {
+                width,
+                dst: Gpr::Rcx,
+                mem,
+            });
+            corpus.push(OsBridgeInst::StoreMem {
+                width,
+                mem,
+                src: Gpr::Rax,
+            });
+        }
+        corpus.push(OsBridgeInst::LoadMemZx32 {
+            width: ZxSrcWidth::U8,
+            dst: Gpr::Rax,
+            mem,
+        });
+        corpus.push(OsBridgeInst::LoadMemZx32 {
+            width: ZxSrcWidth::U16,
+            dst: Gpr::Rcx,
+            mem,
+        });
+        corpus.push(OsBridgeInst::StoreMemImm8 { mem, imm8: 1 });
+        corpus.push(OsBridgeInst::StoreMemImm16 { mem, imm16: 16 });
+        corpus.push(OsBridgeInst::StoreMemImm32 { mem, imm32: 0x10005 });
+        corpus.push(OsBridgeInst::StoreMemImm64S { mem, imm32: 0x219000 });
+        corpus.push(OsBridgeInst::Lea {
+            is_64: true,
+            dst: Gpr::R14,
+            mem,
+        });
+        corpus.push(OsBridgeInst::LidtMem { mem });
+        corpus.push(OsBridgeInst::InvlpgMem { mem });
+        corpus.push(OsBridgeInst::CallMem64 { mem });
+        corpus.push(OsBridgeInst::IncMem8 { mem });
+        corpus.push(OsBridgeInst::IncMem64 { mem });
+        corpus.push(OsBridgeInst::Imul64RegMem { dst: Gpr::Rax, mem });
+        corpus.push(OsBridgeInst::Alu64RegMem {
+            op: AluOp::Add,
+            dst: Gpr::Rax,
+            mem,
+        });
+        corpus.push(OsBridgeInst::Alu64MemReg {
+            op: AluOp::Bor,
+            mem,
+            src: Gpr::Rax,
+        });
+        corpus.push(OsBridgeInst::CmpMem8Imm8 { mem, imm8: 1 });
+        corpus.push(OsBridgeInst::CmpMem16Imm16 { mem, imm16: 0x1092 });
+        corpus.push(OsBridgeInst::CmpMemImm8 {
+            is_64: true,
+            mem,
+            imm8: 0,
+        });
+        corpus.push(OsBridgeInst::CmpMemImm32 {
+            is_64: false,
+            mem,
+            imm32: 0x100,
+        });
+        corpus.push(OsBridgeInst::TestMem8Imm8 { mem, imm8: 1 });
+        corpus.push(OsBridgeInst::TestMem32Imm32 { mem, imm32: 1 });
+    }
+
+    // Exact structural roundtrip on every corpus instruction + full stream
+    let mut stream = Vec::new();
+    for inst in &corpus {
+        let bytes = inst
+            .encode_to_vec()
+            .unwrap_or_else(|e| panic!("encode failed for {inst:?}: {e}"));
+        let (decoded, consumed) = decode_one_os_bridge(&bytes)
+            .unwrap_or_else(|e| panic!("decode failed for {inst:?} ({bytes:02x?}): {e}"));
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(
+            decoded, *inst,
+            "OsBridgeInst structural roundtrip mismatch for {inst:?}"
+        );
+        stream.extend_from_slice(&bytes);
+    }
+    let decoded_stream = decode_stream_os_bridge(&stream).expect("decode full OsBridgeInst stream");
+    assert_eq!(decoded_stream, corpus);
+
+    // Fail-closed refusals (encode)
+    assert!(OsBridgeInst::XchgAcc {
+        is_64: false,
+        reg: Gpr::Rax
+    }
+    .encode_to_vec()
+    .is_err());
+    assert!(OsBridgeInst::Shift8Imm8 {
+        op: ShiftOp::Shl,
+        dst: Gpr::Rax,
+        shamt: 8
+    }
+    .encode_to_vec()
+    .is_err());
+    assert!(OsBridgeInst::ShiftImm8 {
+        is_64: false,
+        op: ShiftOp::Shr,
+        dst: Gpr::Rax,
+        shamt: 32
+    }
+    .encode_to_vec()
+    .is_err());
+    assert!(OsBridgeInst::Bts64Imm8 {
+        dst: Gpr::Rax,
+        bit: 64
+    }
+    .encode_to_vec()
+    .is_err());
+    assert!(OsBridgeInst::LoadMem {
+        width: MemWidth::U64,
+        dst: Gpr::Rax,
+        mem: BridgeMem::BaseDisp {
+            base: Gpr::Rbp,
+            disp: DispKind::Zero
+        }
+    }
+    .encode_to_vec()
+    .is_err());
+    assert!(OsBridgeInst::LoadMem {
+        width: MemWidth::U64,
+        dst: Gpr::Rax,
+        mem: BridgeMem::Sib {
+            base: Gpr::Rsi,
+            idx: Gpr::Rsp,
+            scale: SibScale::Scale1,
+            disp: DispKind::Zero
+        }
+    }
+    .encode_to_vec()
+    .is_err());
+
+    // Fail-closed refusals (decode)
+    assert!(decode_one_os_bridge(&[]).is_err());
+    assert!(decode_one_os_bridge(&[0x8e, 0xc8]).is_err()); // mov cs, eax forbidden
+    assert!(decode_one_os_bridge(&[0x48, 0x0f, 0xba, 0xe8, 64]).is_err()); // bts bit > 63
+    assert!(decode_one_os_bridge(&[0x90]).is_err()); // xchg eax, eax not allowed as XchgAcc
 }
