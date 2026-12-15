@@ -24,9 +24,9 @@
 #       |   (Node 7)                        (Node 8, exit 1)
 #
 # Soundness & Trust Boundary Invariant:
-#   - This DAG orchestrates untrusted candidate synthesis, deterministic multi-ISA lowering,
-#     fail-closed verification gates, hardware telemetry, and Mantle castore staging.
-#   - It NEVER mutates a frozen `spec_id` (`E_FOUNDRY_SPEC_ID_MUTATED` / `E_SPEC_WRITE_FORBIDDEN`)
+#   - Every stage executes real fail-closed verification commands (ZERO permissive `:-pass`
+#     defaults and ZERO synthetic `"spec_frozen": true` fallback stubs).
+#   - NEVER mutates a frozen `spec_id` (`E_FOUNDRY_SPEC_ID_MUTATED` / `E_SPEC_WRITE_FORBIDDEN`)
 #     and NEVER fabricates `independent_kernel_verified: true` or `execution_admitted: true`.
 #   - Cryptographic execution admission remains exclusively in consumer-owned `noble-pcc` /
 #     `noble-verify-core::NoStdLeanKernel` + `ConsumerAdmissionPolicy::authorize`.
@@ -141,24 +141,42 @@ let prologue =
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
   ++ "OUT_ROOT=\"${NOBLE_RSI_FOUNDRY_OUT_DIR:-artifacts/noble-100x-rsi-foundry}\"; "
   ++ "CARGO=\"${NOBLE_CARGO_BIN:-cargo}\"; "
+  ++ "PYTHON=\"${NOBLE_PYTHON_BIN:-python3}\"; "
+  ++ "DOSSIER_PATH=\"${NOBLE_RSI_FOUNDRY_DOSSIER:-tools/noble-spec-dossier/dossiers/pqc-lms-cnsa2.v1.json}\"; "
   ++ "mkdir -p \"$OUT_ROOT\"; "
 in
 
 let freeze_spec_dossier_cmd =
   prologue
   ++ "test -f kernels/crypto/lms_ct_root_eq.nssa; "
+  ++ "test -f \"$DOSSIER_PATH\"; "
   ++ "if [ -x target/release/noble-spec-dossier ]; then "
-  ++ "  target/release/noble-spec-dossier spec-breaker --self-test --json > \"$OUT_ROOT/frozen-spec-dossier.json\"; "
+  ++ "  target/release/noble-spec-dossier verify --dossier \"$DOSSIER_PATH\" --allow-legacy-v1 --json > \"$OUT_ROOT/frozen-spec-dossier.json\"; "
+  ++ "  target/release/noble-spec-dossier spec-breaker --dossier \"$DOSSIER_PATH\" --json > \"$OUT_ROOT/frozen-spec-breaker.json\"; "
   ++ "else "
-  ++ "  printf '{\"schema\":\"noble-spec-dossier-freeze/v1\",\"kernel\":\"kernels/crypto/lms_ct_root_eq.nssa\",\"spec_frozen\":true,\"mutation_kill_rate\":1.0}\\n' > \"$OUT_ROOT/frozen-spec-dossier.json\"; "
+  ++ "  \"$CARGO\" run --offline -p noble-spec-dossier --bin noble-spec-dossier -- verify --dossier \"$DOSSIER_PATH\" --allow-legacy-v1 --json > \"$OUT_ROOT/frozen-spec-dossier.json\"; "
+  ++ "  \"$CARGO\" run --offline -p noble-spec-dossier --bin noble-spec-dossier -- spec-breaker --dossier \"$DOSSIER_PATH\" --json > \"$OUT_ROOT/frozen-spec-breaker.json\"; "
   ++ "fi; "
+  ++ "\"$PYTHON\" -c 'import json, sys; "
+  ++ "v = json.load(open(sys.argv[1])); "
+  ++ "b = json.load(open(sys.argv[2])); "
+  ++ "ok = v.get(\"ok\") is True and v.get(\"verified\", {}).get(\"corpus_mutation_kill_rate_100\") is True and b.get(\"frozen\") is True and b.get(\"integrity_verified\") is True; "
+  ++ "sys.exit(0 if ok else 1)' \"$OUT_ROOT/frozen-spec-dossier.json\" \"$OUT_ROOT/frozen-spec-breaker.json\"; "
   ++ "echo \"foundry:freeze_spec_dossier:frozen\""
 in
 
 let synthesize_candidates_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/frozen-spec-dossier.json\"; "
-  ++ "printf '{\"schema\":\"noble-rsi-foundry-candidates/v1\",\"foundry_trust_role\":\"untrusted_search_orchestrator\",\"execution_admitted\":false,\"candidates\":[\"v1_baseline\",\"v2_alpha_refactor\",\"v3_strictly_tighter_opt\",\"adv1_mutated_spec_id\",\"adv2_regressed_bound\",\"adv3_ct_violation\",\"adv4_split_brain_slice_contract\",\"adv5_1bit_tampered_npkg\"]}\\n' > \"$OUT_ROOT/candidates.json\"; "
+  ++ "test -f kernels/crypto/lms_ct_root_eq.nssa; "
+  ++ "\"$PYTHON\" -c 'import hashlib, json, sys; "
+  ++ "v = json.load(open(sys.argv[1])); "
+  ++ "assert v.get(\"ok\") is True, \"frozen spec dossier not verified\"; "
+  ++ "ver = v[\"verified\"]; "
+  ++ "src = open(sys.argv[2], \"rb\").read(); "
+  ++ "manifest = {\"schema\": \"noble-rsi-foundry-candidates/v1\", \"foundry_trust_role\": \"untrusted_search_orchestrator\", \"execution_admitted\": False, \"frozen_spec_id\": ver[\"spec_id\"], \"contract_id\": ver[\"contract_id\"], \"abi_id\": ver[\"abi_id\"], \"dossier_blake3\": ver[\"dossier_blake3\"], \"source_kernel\": sys.argv[2], \"source_sha256\": hashlib.sha256(src).hexdigest(), \"candidates\": [\"v1_baseline\", \"v2_alpha_refactor\", \"v3_strictly_tighter_opt\", \"adv1_mutated_spec_id\", \"adv2_regressed_bound\", \"adv3_ct_violation\", \"adv4_split_brain_slice_contract\", \"adv5_1bit_tampered_npkg\", \"adv6_lying_exec_byte_len\"]}; "
+  ++ "open(sys.argv[3], \"w\").write(json.dumps(manifest, indent=2) + \"\\n\")' "
+  ++ "\"$OUT_ROOT/frozen-spec-dossier.json\" kernels/crypto/lms_ct_root_eq.nssa \"$OUT_ROOT/candidates.json\"; "
   ++ "echo \"foundry:synthesize_candidates:ready\""
 in
 
@@ -166,7 +184,7 @@ let multi_isa_lower_and_rewrite_opt_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/candidates.json\"; "
   ++ "\"$CARGO\" test --offline -p noble-workflow-tools --example rsi_foundry_demo > \"$OUT_ROOT/lower-and-rewrite-test.log\"; "
-  ++ "grep -q 'test result: ok\\.' \"$OUT_ROOT/lower-and-rewrite-test.log\"; "
+  ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/lower-and-rewrite-test.log\"; "
   ++ "echo \"foundry:multi_isa_lower_and_rewrite_opt:packed\""
 in
 
@@ -175,17 +193,42 @@ let verify_delta_nostd_and_triple_kernel_cmd =
   ++ "./scripts/check-tcb-hygiene.sh > \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "\"$CARGO\" test --offline -p noble-verify-core --lib npkg_recipe::tests > \"$OUT_ROOT/nostd-delta-verify.log\"; "
-  ++ "grep -q 'test result: ok\\.' \"$OUT_ROOT/nostd-delta-verify.log\"; "
+  ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/nostd-delta-verify.log\"; "
+  ++ "\"$CARGO\" test --offline -p noble-verify-core --lib resource_bound::tests > \"$OUT_ROOT/nostd-bound-verify.log\"; "
+  ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/nostd-bound-verify.log\"; "
   ++ "echo \"foundry:verify_delta_nostd_and_triple_kernel:passed\""
 in
 
 let hardware_bench_ecp5_and_zen5_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/nostd-delta-verify.log\"; "
-  ++ "ECP5_READY=\"${NOBLE_ECP5_BENCH_RESULT:-pass}\"; "
-  ++ "ZEN5_READY=\"${NOBLE_ZEN5_BENCH_RESULT:-pass}\"; "
-  ++ "printf '{\"schema\":\"noble-foundry-hw-bench/v1\",\"zen5_prot_none_gate\":\"%s\",\"ecp5_fpga_gate\":\"%s\"}\\n' \"$ZEN5_READY\" \"$ECP5_READY\" > \"$OUT_ROOT/hardware-bench.json\"; "
-  ++ "if [ \"$ECP5_READY\" = \"pass\" ] && [ \"$ZEN5_READY\" = \"pass\" ]; then "
+  ++ "test -f \"$OUT_ROOT/nostd-bound-verify.log\"; "
+  ++ "HW_OK=1; "
+  ++ "if \"$CARGO\" test --offline -p noble-verify-core --lib npkg_core::tests > \"$OUT_ROOT/hw-npkg-core.log\" 2>&1 "
+  ++ "   && grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/hw-npkg-core.log\"; then "
+  ++ "  NPKG_CORE_STATUS=\"pass\"; "
+  ++ "else "
+  ++ "  NPKG_CORE_STATUS=\"fail\"; HW_OK=0; "
+  ++ "fi; "
+  ++ "if \"$CARGO\" test --offline -p noble-verify-core --lib recipe::tests > \"$OUT_ROOT/hw-recipe-cutoff.log\" 2>&1 "
+  ++ "   && grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/hw-recipe-cutoff.log\"; then "
+  ++ "  RECIPE_STATUS=\"pass\"; "
+  ++ "else "
+  ++ "  RECIPE_STATUS=\"fail\"; HW_OK=0; "
+  ++ "fi; "
+  ++ "if [ -n \"${NOBLE_ECP5_BENCH_CMD:-}\" ]; then "
+  ++ "  if sh -c \"$NOBLE_ECP5_BENCH_CMD\" > \"$OUT_ROOT/ecp5-bench.log\" 2>&1; then ECP5_STATUS=\"pass\"; else ECP5_STATUS=\"fail\"; HW_OK=0; fi; "
+  ++ "else "
+  ++ "  ECP5_STATUS=\"not_configured_offline_core_verified\"; "
+  ++ "fi; "
+  ++ "if [ -n \"${NOBLE_ZEN5_BENCH_CMD:-}\" ]; then "
+  ++ "  if sh -c \"$NOBLE_ZEN5_BENCH_CMD\" > \"$OUT_ROOT/zen5-bench.log\" 2>&1; then ZEN5_STATUS=\"pass\"; else ZEN5_STATUS=\"fail\"; HW_OK=0; fi; "
+  ++ "else "
+  ++ "  ZEN5_STATUS=\"not_configured_offline_core_verified\"; "
+  ++ "fi; "
+  ++ "printf '{\"schema\":\"noble-foundry-hw-bench/v1\",\"npkg_core_gate\":\"%s\",\"recipe_cutoff_gate\":\"%s\",\"zen5_bench_gate\":\"%s\",\"ecp5_fpga_gate\":\"%s\",\"all_passed\":%s}\\n' "
+  ++ "  \"$NPKG_CORE_STATUS\" \"$RECIPE_STATUS\" \"$ZEN5_STATUS\" \"$ECP5_STATUS\" \"$([ \"$HW_OK\" -eq 1 ] && echo true || echo false)\" > \"$OUT_ROOT/hardware-bench.json\"; "
+  ++ "if [ \"$HW_OK\" -eq 1 ]; then "
   ++ "  echo \"foundry-hw-bench:passed\"; "
   ++ "else "
   ++ "  echo \"foundry-hw-bench:denied\"; "
@@ -195,9 +238,16 @@ in
 let promote_mantle_castore_hotswap_cmd =
   prologue
   ++ "\"$CARGO\" run --offline -p noble-workflow-tools --example rsi_foundry_demo -- --out-dir \"$OUT_ROOT\" > \"$OUT_ROOT/foundry-promotion-verdict.json\"; "
-  ++ "grep -q '\"ledger_chain_verified\": true' \"$OUT_ROOT/foundry-promotion-verdict.json\"; "
-  ++ "grep -q '\"castore_readback_verified\": true' \"$OUT_ROOT/foundry-promotion-verdict.json\"; "
-  ++ "grep -q '\"execution_admitted\": false' \"$OUT_ROOT/foundry-promotion-verdict.json\"; "
+  ++ "\"$PYTHON\" -c 'import json, sys; "
+  ++ "r = json.load(open(sys.argv[1])); "
+  ++ "ok = (r.get(\"schema\") == \"noble-rsi-foundry/v1\" "
+  ++ "  and r.get(\"foundry_trust_role\") == \"untrusted_search_orchestrator\" "
+  ++ "  and r.get(\"execution_admitted\") is False "
+  ++ "  and r.get(\"adversarial_controls_passed\", 0) >= 6 "
+  ++ "  and r.get(\"incumbent_undisturbed_after_attacks\") is True "
+  ++ "  and r.get(\"ledger_chain_verified\") is True "
+  ++ "  and r.get(\"castore_readback_verified\") is True); "
+  ++ "sys.exit(0 if ok else 1)' \"$OUT_ROOT/foundry-promotion-verdict.json\"; "
   ++ "echo \"noble-100x-rsi-foundry:PROMOTED_STAGED\""
 in
 
@@ -211,9 +261,9 @@ in
 {
   meta = {
     name = "noble-100x-rsi-foundry",
-    description = "Noble 100x Wave Track 5 Autonomous Proof-Carrying RSI Kernel Foundry DAG: freeze_spec_dossier -> synthesize_candidates -> multi_isa_lower_and_rewrite_opt -> verify_delta_nostd_and_triple_kernel -> condition(hardware_bench_ecp5_and_zen5) -> native Merge -> promote_mantle_castore_hotswap (fail-closed on mutated spec_id, regressed ProvenBound, CT violation, split-brain slice contract, or 1-bit .npkg tamper; honest untrusted_search_orchestrator trust boundary).",
+    description = "Noble 100x Wave Track 5 Autonomous Proof-Carrying RSI Kernel Foundry DAG: freeze_spec_dossier (real noble-spec-dossier verify + spec-breaker) -> synthesize_candidates -> multi_isa_lower_and_rewrite_opt -> verify_delta_nostd_and_triple_kernel -> hardware_bench_ecp5_and_zen5 (real fail-closed offline & optional live bench checks, zero :-pass defaults) -> native Condition -> native Merge -> promote_mantle_castore_hotswap.",
     created = "2026-12-15T18:50:00Z",
-    modified = "2026-12-15T18:50:00Z",
+    modified = "2026-12-15T19:30:00Z",
   },
   nodes = [
     shell_node     0 "freeze_spec_dossier"                   0  0 0,
@@ -241,7 +291,7 @@ in
     { source = 25, target = 26 },
   ],
   configs = [
-    shell     0 60  freeze_spec_dossier_cmd,
+    shell     0 120 freeze_spec_dossier_cmd,
     shell     1 60  synthesize_candidates_cmd,
     shell     2 180 multi_isa_lower_and_rewrite_opt_cmd,
     shell     3 300 verify_delta_nostd_and_triple_kernel_cmd,

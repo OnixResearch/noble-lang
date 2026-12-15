@@ -39,11 +39,11 @@ use noble_verify_core::resource_bound::{
 use serde_json::json;
 
 use rsi_foundry::{
-    evaluate_candidate_promotion, pack_foundry_fat_npkg_v2, FoundryCandidate,
-    FoundryConsumerWitness, FoundryError, FoundryFatNpkgSpec, FoundryIncumbent, FoundryLedger,
-    FoundryPolicy, FoundryVerdict, MantleCastoreStagePort, MantleCastoreStagingAdapter,
-    E_FOUNDRY_ARTIFACT_TAMPERED, E_FOUNDRY_CT_GATE_FAILED, E_FOUNDRY_SPEC_ID_MUTATED,
-    FOUNDRY_SCHEMA_V1, FOUNDRY_TRUST_ROLE,
+    evaluate_candidate_promotion, pack_foundry_fat_npkg_v2, verified_npkg_exec_text_len,
+    FoundryCandidate, FoundryConsumerWitness, FoundryError, FoundryFatNpkgSpec, FoundryIncumbent,
+    FoundryLedger, FoundryPolicy, FoundryVerdict, MantleCastoreStagePort,
+    MantleCastoreStagingAdapter, E_FOUNDRY_ARTIFACT_TAMPERED, E_FOUNDRY_CT_GATE_FAILED,
+    E_FOUNDRY_EXEC_LEN_MISMATCH, E_FOUNDRY_SPEC_ID_MUTATED, FOUNDRY_SCHEMA_V1, FOUNDRY_TRUST_ROLE,
 };
 
 const REAL_LMS_CT_ROOT_EQ_NSSA_V1: &str =
@@ -212,7 +212,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
     ];
 
     let policy = FoundryPolicy::new(
-        4096,
+        16_384,
         vec![
             BTreeMap::from([("n".to_string(), 1u64)]),
             BTreeMap::from([("n".to_string(), 32u64)]),
@@ -241,12 +241,13 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         ct_checked_final_program: true,
         aarch64_override_contract_id_hex: None,
     })?;
+    let v1_exec_len = verified_npkg_exec_text_len(&npkg_v1)?;
 
     let mut incumbent = FoundryIncumbent::new(
         "lms_ct_root_eq_v1",
         spec_id,
         npkg_v1.clone(),
-        x86_v1.len() as u64,
+        v1_exec_len,
         make_bounds(4, 48, 64, "v1")?,
         true,
         &FoundryConsumerWitness::none(),
@@ -271,6 +272,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         ct_checked_final_program: true,
         aarch64_override_contract_id_hex: None,
     })?;
+    let v2_exec_len = verified_npkg_exec_text_len(&npkg_v2)?;
     let v2_verdict = evaluate_candidate_promotion(
         &mut incumbent,
         FoundryCandidate {
@@ -278,7 +280,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             declared_spec_id: spec_id,
             expected_npkg_blake3: blake3::hash(&npkg_v2).to_hex().to_string(),
             npkg_bytes: npkg_v2,
-            exec_byte_len: x86_v1.len() as u64,
+            exec_byte_len: v2_exec_len,
             bounds: make_bounds(4, 48, 64, "v2")?,
             ct_checked: true,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -310,6 +312,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         aarch64_override_contract_id_hex: None,
     })?;
     let npkg_v3_b3 = blake3::hash(&npkg_v3).to_hex().to_string();
+    let v3_exec_len = verified_npkg_exec_text_len(&npkg_v3)?;
     let v3_verdict = evaluate_candidate_promotion(
         &mut incumbent,
         FoundryCandidate {
@@ -317,7 +320,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             declared_spec_id: spec_id,
             expected_npkg_blake3: npkg_v3_b3.clone(),
             npkg_bytes: npkg_v3.clone(),
-            exec_byte_len: x86_v3.len() as u64,
+            exec_byte_len: v3_exec_len,
             bounds: make_bounds(2, 20, 32, "v3")?,
             ct_checked: true,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -354,7 +357,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         ));
     }
 
-    // 5. Five fail-closed adversarial rejections (active incumbent MUST remain v3 undisturbed!).
+    // 5. Six fail-closed adversarial rejections (active incumbent MUST remain v3 undisturbed!).
     let ssa_adv_variant =
         compute_alpha_canonical_ssa_blake3("fn lms_ct_root_eq_exec(%x: i64) -> i64 { ret %x }");
     let npkg_adv_clean = pack_foundry_fat_npkg_v2(&FoundryFatNpkgSpec {
@@ -372,6 +375,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         aarch64_override_contract_id_hex: None,
     })?;
     let npkg_adv_clean_b3 = blake3::hash(&npkg_adv_clean).to_hex().to_string();
+    let adv_exec_len = verified_npkg_exec_text_len(&npkg_adv_clean)?;
 
     // Adversarial (1): mutated spec_id -> E_FOUNDRY_SPEC_ID_MUTATED
     let adv1 = evaluate_candidate_promotion(
@@ -381,7 +385,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             declared_spec_id: *blake3::hash(b"evil-mutated-spec").as_bytes(),
             expected_npkg_blake3: npkg_adv_clean_b3.clone(),
             npkg_bytes: npkg_adv_clean.clone(),
-            exec_byte_len: x86_v3.len() as u64,
+            exec_byte_len: adv_exec_len,
             bounds: make_bounds(1, 8, 16, "adv1")?,
             ct_checked: true,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -405,7 +409,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             declared_spec_id: spec_id,
             expected_npkg_blake3: npkg_adv_clean_b3.clone(),
             npkg_bytes: npkg_adv_clean.clone(),
-            exec_byte_len: x86_v3.len() as u64,
+            exec_byte_len: adv_exec_len,
             bounds: make_bounds(6, 80, 64, "adv2")?,
             ct_checked: true,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -427,9 +431,9 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         FoundryCandidate {
             candidate_id: "adv3_ct_violation".to_string(),
             declared_spec_id: spec_id,
-            expected_npkg_blake3: npkg_adv_clean_b3,
-            npkg_bytes: npkg_adv_clean,
-            exec_byte_len: x86_v3.len() as u64,
+            expected_npkg_blake3: npkg_adv_clean_b3.clone(),
+            npkg_bytes: npkg_adv_clean.clone(),
+            exec_byte_len: adv_exec_len,
             bounds: make_bounds(1, 8, 16, "adv3")?,
             ct_checked: false,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -470,7 +474,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             declared_spec_id: spec_id,
             expected_npkg_blake3: blake3::hash(&npkg_adv4).to_hex().to_string(),
             npkg_bytes: npkg_adv4,
-            exec_byte_len: x86_v3.len() as u64,
+            exec_byte_len: adv_exec_len,
             bounds: make_bounds(1, 8, 16, "adv4")?,
             ct_checked: true,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -500,7 +504,7 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             declared_spec_id: spec_id,
             expected_npkg_blake3: blake3::hash(&npkg_adv5).to_hex().to_string(),
             npkg_bytes: npkg_adv5,
-            exec_byte_len: x86_v3.len() as u64,
+            exec_byte_len: v3_exec_len,
             bounds: make_bounds(1, 8, 16, "adv5")?,
             ct_checked: true,
             consumer_witness: FoundryConsumerWitness::none(),
@@ -513,6 +517,34 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
         return Err(FoundryError::new(
             "E_DEMO_ADV5",
             format!("expected E_FOUNDRY_ARTIFACT_TAMPERED, got {:?}", adv5.denial_code()),
+        ));
+    }
+
+    // Adversarial (6): lying `exec_byte_len` (under-reported vs actual verified `.npkg` exec_text)
+    // -> E_FOUNDRY_EXEC_LEN_MISMATCH!
+    let adv6 = evaluate_candidate_promotion(
+        &mut incumbent,
+        FoundryCandidate {
+            candidate_id: "adv6_lying_exec_byte_len".to_string(),
+            declared_spec_id: spec_id,
+            expected_npkg_blake3: npkg_adv_clean_b3,
+            npkg_bytes: npkg_adv_clean,
+            exec_byte_len: 1,
+            bounds: make_bounds(1, 8, 16, "adv6")?,
+            ct_checked: true,
+            consumer_witness: FoundryConsumerWitness::none(),
+        },
+        &policy,
+        &mut castore_stage,
+        &mut ledger,
+    )?;
+    if adv6.denial_code() != Some(E_FOUNDRY_EXEC_LEN_MISMATCH) {
+        return Err(FoundryError::new(
+            "E_DEMO_ADV6",
+            format!(
+                "expected E_FOUNDRY_EXEC_LEN_MISMATCH, got {:?}",
+                adv6.denial_code()
+            ),
         ));
     }
 
@@ -568,8 +600,9 @@ fn run_campaign(out_dir: Option<PathBuf>) -> Result<serde_json::Value, FoundryEr
             "adv3_ct_violation": adv3,
             "adv4_split_brain_slice_contract": adv4,
             "adv5_1bit_tampered_npkg": adv5,
+            "adv6_lying_exec_byte_len": adv6,
         },
-        "adversarial_controls_passed": 5,
+        "adversarial_controls_passed": 6,
         "incumbent_undisturbed_after_attacks": true,
         "ledger_entries": ledger.entries().len(),
         "ledger_head_blake3": ledger.head_blake3(),

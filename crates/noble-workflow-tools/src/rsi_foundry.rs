@@ -69,6 +69,8 @@ pub const E_FOUNDRY_SPEC_ID_MUTATED: &str = "E_FOUNDRY_SPEC_ID_MUTATED";
 pub const E_FOUNDRY_CT_GATE_FAILED: &str = "E_FOUNDRY_CT_GATE_FAILED";
 /// Denial code: candidate executable byte length exceeded policy budget or was zero.
 pub const E_FOUNDRY_BUDGET_EXCEEDED: &str = "E_FOUNDRY_BUDGET_EXCEEDED";
+/// Denial code: declared `exec_byte_len` disagrees with verified `.npkg` `exec_text` length.
+pub const E_FOUNDRY_EXEC_LEN_MISMATCH: &str = "E_FOUNDRY_EXEC_LEN_MISMATCH";
 /// Denial code: `.npkg` bytes failed BLAKE3 self-digest or structural integrity verification.
 pub const E_FOUNDRY_ARTIFACT_TAMPERED: &str = "E_FOUNDRY_ARTIFACT_TAMPERED";
 /// Denial code: candidate bounds cannot be compared with incumbent bounds.
@@ -962,6 +964,21 @@ impl FoundryIncumbent {
                 }
             }
         }
+        validate_bounds_list(&bounds, "incumbent")?;
+
+        let (view, prov, _cw) =
+            verify_npkg_container_provenance_and_witness(&npkg_bytes, "incumbent_npkg")
+                .map_err(|err| FoundryError::new(err.code, err.message))?;
+
+        let actual_exec_len = u64::try_from(view.exec_text_slice().len()).unwrap_or(u64::MAX);
+        if exec_byte_len != actual_exec_len || actual_exec_len != view.exec_text_len() {
+            return Err(FoundryError::new(
+                E_FOUNDRY_EXEC_LEN_MISMATCH,
+                format!(
+                    "incumbent declared exec_byte_len {exec_byte_len} disagrees with verified .npkg exec_text length {actual_exec_len}"
+                ),
+            ));
+        }
         if exec_byte_len == 0 || exec_byte_len > policy.max_exec_budget_bytes {
             return Err(FoundryError::new(
                 E_FOUNDRY_BUDGET_EXCEEDED,
@@ -971,11 +988,6 @@ impl FoundryIncumbent {
                 ),
             ));
         }
-        validate_bounds_list(&bounds, "incumbent")?;
-
-        let (view, prov, _cw) =
-            verify_npkg_container_provenance_and_witness(&npkg_bytes, "incumbent_npkg")
-                .map_err(|err| FoundryError::new(err.code, err.message))?;
 
         if *view.spec_id() != frozen_spec_id {
             return Err(FoundryError::new(
@@ -1750,7 +1762,17 @@ pub fn evaluate_candidate_promotion<S: MantleCastoreStagePort>(
         }
     }
 
-    // 6. Executable byte-length budget gate.
+    // 6. Executable byte-length cross-check against verified `.npkg` container BEFORE budget gate.
+    let actual_exec_len =
+        u64::try_from(cand_structural.exec_text_slice().len()).unwrap_or(u64::MAX);
+    if exec_byte_len != actual_exec_len || actual_exec_len != cand_structural.exec_text_len() {
+        return record_rejected(
+            E_FOUNDRY_EXEC_LEN_MISMATCH,
+            format!(
+                "candidate `{candidate_id}` declared exec_byte_len {exec_byte_len} disagrees with verified .npkg exec_text length {actual_exec_len}"
+            ),
+        );
+    }
     if exec_byte_len == 0 || exec_byte_len > policy.max_exec_budget_bytes {
         return record_rejected(
             E_FOUNDRY_BUDGET_EXCEEDED,
@@ -1950,6 +1972,28 @@ fn derive_slice_abi_id(package_abi_id_hex: &str, isa_profile: &str) -> String {
     h.update(&[0u8]);
     h.update(package_abi_id_hex.as_bytes());
     h.finalize().to_hex().to_string()
+}
+
+/// Extract the verified executable text byte length (`exec_text_slice().len()`) from an `.npkg`
+/// container after structural integrity verification.
+pub fn verified_npkg_exec_text_len(npkg_bytes: &[u8]) -> Result<u64, FoundryError> {
+    let structural = verify_npkg_structural_bytes(npkg_bytes).map_err(|err| {
+        FoundryError::new(
+            E_FOUNDRY_ARTIFACT_TAMPERED,
+            format!("failed .npkg structural check [{}]: {}", err.code, err.message),
+        )
+    })?;
+    let actual_len = u64::try_from(structural.exec_text_slice().len()).unwrap_or(u64::MAX);
+    if actual_len != structural.exec_text_len() {
+        return Err(FoundryError::new(
+            E_FOUNDRY_EXEC_LEN_MISMATCH,
+            format!(
+                ".npkg exec_text slice len {actual_len} disagrees with header exec_text_len {}",
+                structural.exec_text_len()
+            ),
+        ));
+    }
+    Ok(actual_len)
 }
 
 /// Deterministically pack a fat multi-ISA v2 `.npkg` container (`x86_64-baseline` +
@@ -2322,7 +2366,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
 
     fn test_policy() -> FoundryPolicy {
         FoundryPolicy::new(
-            4096,
+            16_384,
             vec![
                 BTreeMap::from([("n".to_string(), 1u64)]),
                 BTreeMap::from([("n".to_string(), 64u64)]),
@@ -2375,15 +2419,30 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
         })
         .expect("pack v1");
 
+        let v1_exec_len = verified_npkg_exec_text_len(&npkg_v1).expect("v1 exec len");
         let policy = test_policy();
         let mut stage = MantleCastoreStagingAdapter::in_memory();
         let mut ledger = FoundryLedger::new();
+
+        // Incumbent lying about exec_byte_len must also fail closed!
+        let bad_inc_err = FoundryIncumbent::new(
+            "bad_incumbent_lying_len",
+            spec_id,
+            npkg_v1.clone(),
+            1,
+            mk_bounds(4, 48, 64, "v1"),
+            true,
+            &FoundryConsumerWitness::none(),
+            &policy,
+        )
+        .expect_err("incumbent lying about exec_byte_len must fail closed");
+        assert_eq!(bad_inc_err.code, E_FOUNDRY_EXEC_LEN_MISMATCH);
 
         let mut incumbent = FoundryIncumbent::new(
             "lms_ct_root_eq_v1",
             spec_id,
             npkg_v1.clone(),
-            x86_v1.len() as u64,
+            v1_exec_len,
             mk_bounds(4, 48, 64, "v1"),
             true,
             &FoundryConsumerWitness::none(),
@@ -2411,6 +2470,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
             aarch64_override_contract_id_hex: None,
         })
         .expect("pack v2");
+        let v2_exec_len = verified_npkg_exec_text_len(&npkg_v2).expect("v2 exec len");
         let v2_verdict = evaluate_candidate_promotion(
             &mut incumbent,
             FoundryCandidate {
@@ -2418,7 +2478,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_v2).to_hex().to_string(),
                 npkg_bytes: npkg_v2,
-                exec_byte_len: x86_v1.len() as u64,
+                exec_byte_len: v2_exec_len,
                 bounds: mk_bounds(4, 48, 64, "v2"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2449,6 +2509,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
         })
         .expect("pack v3");
         let npkg_v3_b3 = blake3::hash(&npkg_v3).to_hex().to_string();
+        let v3_exec_len = verified_npkg_exec_text_len(&npkg_v3).expect("v3 exec len");
         let v3_verdict = evaluate_candidate_promotion(
             &mut incumbent,
             FoundryCandidate {
@@ -2456,7 +2517,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: npkg_v3_b3.clone(),
                 npkg_bytes: npkg_v3.clone(),
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: v3_exec_len,
                 bounds: mk_bounds(2, 20, 32, "v3"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2479,7 +2540,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: bad_spec,
                 expected_npkg_blake3: npkg_v3_b3.clone(),
                 npkg_bytes: npkg_v3.clone(),
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: v3_exec_len,
                 bounds: mk_bounds(1, 10, 16, "adv1"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2508,6 +2569,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
             aarch64_override_contract_id_hex: None,
         })
         .expect("pack adv2");
+        let adv2_exec_len = verified_npkg_exec_text_len(&npkg_adv2).expect("adv2 exec len");
         let r2 = evaluate_candidate_promotion(
             &mut incumbent,
             FoundryCandidate {
@@ -2515,7 +2577,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_adv2).to_hex().to_string(),
                 npkg_bytes: npkg_adv2.clone(),
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: adv2_exec_len,
                 bounds: mk_bounds(5, 60, 48, "adv2"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2535,7 +2597,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_adv2).to_hex().to_string(),
                 npkg_bytes: npkg_adv2,
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: adv2_exec_len,
                 bounds: mk_bounds(1, 10, 16, "adv3"),
                 ct_checked: false,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2569,7 +2631,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_adv3_witness_ct).to_hex().to_string(),
                 npkg_bytes: npkg_adv3_witness_ct,
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: adv2_exec_len,
                 bounds: mk_bounds(1, 10, 16, "adv3b"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2605,7 +2667,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_adv4).to_hex().to_string(),
                 npkg_bytes: npkg_adv4,
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: adv2_exec_len,
                 bounds: mk_bounds(1, 10, 16, "adv4"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2628,7 +2690,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&tampered_v3).to_hex().to_string(),
                 npkg_bytes: tampered_v3,
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: v3_exec_len,
                 bounds: mk_bounds(1, 10, 16, "adv5"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2662,6 +2724,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
             aarch64_override_contract_id_hex: None,
         })
         .expect("pack cross");
+        let cross_exec_len = verified_npkg_exec_text_len(&npkg_cross).expect("cross exec len");
         let r_cross = evaluate_candidate_promotion(
             &mut incumbent,
             FoundryCandidate {
@@ -2669,7 +2732,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_cross).to_hex().to_string(),
                 npkg_bytes: npkg_cross.clone(),
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: cross_exec_len,
                 bounds: mk_bounds(1, 200, 16, "cross"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2706,7 +2769,7 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_evil_hdr).to_hex().to_string(),
                 npkg_bytes: npkg_evil_hdr,
-                exec_byte_len: x86_v3.len() as u64,
+                exec_byte_len: cross_exec_len,
                 bounds: mk_bounds(1, 10, 16, "adv7"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
@@ -2718,16 +2781,43 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
         .expect("adv7");
         assert_eq!(r_hdr.denial_code(), Some(E_FOUNDRY_SPEC_ID_MUTATED));
 
-        // Adversarial 8: exec budget exceeded -> E_FOUNDRY_BUDGET_EXCEEDED!
-        let r_budget = evaluate_candidate_promotion(
+        // Adversarial 8a: candidate lies about exec_byte_len (smaller than actual container
+        // exec_text to evade max_exec_budget_bytes!) -> E_FOUNDRY_EXEC_LEN_MISMATCH!
+        let tight_policy = FoundryPolicy::new(
+            cross_exec_len.saturating_sub(1),
+            policy.domain_sample_points.clone(),
+        )
+        .expect("tight policy");
+        let r_lie_small = evaluate_candidate_promotion(
             &mut incumbent,
             FoundryCandidate {
-                candidate_id: "adv8_budget_exceeded".to_string(),
+                candidate_id: "adv8a_lying_exec_len_under".to_string(),
                 declared_spec_id: spec_id,
                 expected_npkg_blake3: blake3::hash(&npkg_cross).to_hex().to_string(),
-                npkg_bytes: npkg_cross,
-                exec_byte_len: policy.max_exec_budget_bytes + 1,
-                bounds: mk_bounds(1, 10, 16, "adv8"),
+                npkg_bytes: npkg_cross.clone(),
+                exec_byte_len: 1,
+                bounds: mk_bounds(1, 10, 16, "adv8a"),
+                ct_checked: true,
+                consumer_witness: FoundryConsumerWitness::none(),
+            },
+            &tight_policy,
+            &mut stage,
+            &mut ledger,
+        )
+        .expect("adv8a");
+        assert_eq!(r_lie_small.denial_code(), Some(E_FOUNDRY_EXEC_LEN_MISMATCH));
+
+        // Adversarial 8b: candidate lies about exec_byte_len (larger than actual container
+        // exec_text) -> E_FOUNDRY_EXEC_LEN_MISMATCH BEFORE budget check!
+        let r_lie_large = evaluate_candidate_promotion(
+            &mut incumbent,
+            FoundryCandidate {
+                candidate_id: "adv8b_lying_exec_len_over".to_string(),
+                declared_spec_id: spec_id,
+                expected_npkg_blake3: blake3::hash(&npkg_cross).to_hex().to_string(),
+                npkg_bytes: npkg_cross.clone(),
+                exec_byte_len: cross_exec_len.saturating_add(1),
+                bounds: mk_bounds(1, 10, 16, "adv8b"),
                 ct_checked: true,
                 consumer_witness: FoundryConsumerWitness::none(),
             },
@@ -2735,7 +2825,28 @@ fn lms_ct_root_eq_exec(buf.u8 %roots, buf.u8 %out, %op: i64, %arg: i64) -> i64 {
             &mut stage,
             &mut ledger,
         )
-        .expect("adv8");
+        .expect("adv8b");
+        assert_eq!(r_lie_large.denial_code(), Some(E_FOUNDRY_EXEC_LEN_MISMATCH));
+
+        // Adversarial 8c: honest exec_byte_len == actual container exec_text exceeding tight
+        // policy budget -> E_FOUNDRY_BUDGET_EXCEEDED!
+        let r_budget = evaluate_candidate_promotion(
+            &mut incumbent,
+            FoundryCandidate {
+                candidate_id: "adv8c_budget_exceeded".to_string(),
+                declared_spec_id: spec_id,
+                expected_npkg_blake3: blake3::hash(&npkg_cross).to_hex().to_string(),
+                npkg_bytes: npkg_cross,
+                exec_byte_len: cross_exec_len,
+                bounds: mk_bounds(1, 10, 16, "adv8c"),
+                ct_checked: true,
+                consumer_witness: FoundryConsumerWitness::none(),
+            },
+            &tight_policy,
+            &mut stage,
+            &mut ledger,
+        )
+        .expect("adv8c");
         assert_eq!(r_budget.denial_code(), Some(E_FOUNDRY_BUDGET_EXCEEDED));
 
         // Ledger tamper detection fails closed with E_FOUNDRY_LEDGER_TAMPERED!
