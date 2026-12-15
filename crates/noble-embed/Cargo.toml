@@ -20,8 +20,15 @@ noble-pcc = { path = "../noble-pcc", optional = true }
 noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }
 noble-verify-core = { path = "../noble-verify-core" }
 
+[dev-dependencies]
+noble-store-core = { path = "../noble-store-core", default-features = false }
+
 [[example]]
 name = "verify_release_bundle"
+required-features = ["std"]
+
+[[example]]
+name = "zerotrust_autoopt_hotswap"
 required-features = ["std"]
 
 [[test]]
@@ -38,4 +45,8 @@ required-features = ["std"]
 
 [[test]]
 name = "wave22_redteam_audit"
+required-features = ["std"]
+
+[[test]]
+name = "zerotrust_autoopt_hotswap_e2e"
 required-features = ["std"]

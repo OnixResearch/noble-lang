@@ -99,6 +99,7 @@ dependencies = [
  "blake3",
  "noble-pcc",
  "noble-pcc-elf-core",
+ "noble-store-core",
  "noble-verify-core",
  "serde",
  "serde_json",
