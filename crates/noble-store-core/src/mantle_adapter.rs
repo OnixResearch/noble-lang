@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::core::{
-    reject_duplicate_json_keys, validate_and_bind_linked_layout, AbiId, Blake3Hex32, ContractEntry,
-    ContractId, LinkedLayoutSpec, TextHash, VerifiedImplSlot, MAX_BUNDLE_BYTES,
+    reject_duplicate_json_keys, validate_and_bind_linked_layout, AbiId, Blake3Hex32, BundleHash,
+    ContractEntry, ContractId, LinkedLayoutSpec, TextHash, VerifiedImplSlot, MAX_BUNDLE_BYTES,
     MAX_CONTRACT_ENTRY_BYTES,
 };
 use crate::fs_slot::{
@@ -873,6 +873,32 @@ impl MantleFsStore {
         )
     }
 
+    /// Store a bundle/witness payload as a chunked castore blob verified by its raw `BLAKE3(bytes)`
+    /// AND index its manifest under the domain-separated `bundle_hash` (`ImplBundle::bundle_blake3`)
+    /// so `commit_slot_atomic` automatically pins the manifest and every chunk root into
+    /// `retention-interests/<abi_id>.json`.
+    pub fn put_chunked_bundle_payload(
+        &mut self,
+        bundle_hash: &BundleHash,
+        payload_bytes: &[u8],
+        kind: MantlePayloadKind,
+    ) -> Result<MantleChunkedPublishReport, StoreError> {
+        let raw_digest = Blake3Hex32::of_bytes(payload_bytes);
+        let report = self.put_chunked_blob_verified(&raw_digest, payload_bytes, kind)?;
+        let ptr = ChunkedIndexPointer {
+            full_blob_blake3: raw_digest.to_hex(),
+            manifest_root: report.manifest_root.clone(),
+        };
+        let ptr_bytes = serde_json::to_vec(&ptr).map_err(|err| {
+            MantleError::ChunkingInvalid(format!("serialize bundle chunk ptr: {err}"))
+        })?;
+        let ptr_path = self
+            .index_chunked_dir
+            .join(format!("bundle-{}.json", bundle_hash.as_digest().to_hex()));
+        write_file_atomic_nofollow(&ptr_path, &ptr_bytes)?;
+        Ok(report)
+    }
+
     /// Store a newline-aligned chunked blob with an explicit chunk target size.
     pub fn put_chunked_blob_verified_with_target(
         &mut self,
@@ -1127,17 +1153,27 @@ impl MantleFsStore {
         digest: &Blake3Hex32,
         pinned: &mut BTreeSet<String>,
     ) -> Result<(), StoreError> {
-        let ptr_path = self
-            .index_chunked_dir
-            .join(format!("{}.json", digest.to_hex()));
-        let Some(ptr) = read_optional_index_json::<ChunkedIndexPointer>(&ptr_path)? else {
-            return Ok(());
-        };
-        let (_, manifest_bytes) = self.read_castore_envelope_by_name(&ptr.manifest_root)?;
-        let manifest = MantleChunkedBlobManifest::from_json_bytes(&manifest_bytes)?;
-        pinned.insert(ptr.manifest_root);
-        for chunk in manifest.chunks {
-            pinned.insert(chunk.castore_root);
+        for filename in [
+            format!("{}.json", digest.to_hex()),
+            format!("bundle-{}.json", digest.to_hex()),
+        ] {
+            let ptr_path = self.index_chunked_dir.join(filename);
+            let Some(ptr) = read_optional_index_json::<ChunkedIndexPointer>(&ptr_path)? else {
+                continue;
+            };
+            let (_, manifest_bytes) = self.read_castore_envelope_by_name(&ptr.manifest_root)?;
+            let manifest = MantleChunkedBlobManifest::from_json_bytes(&manifest_bytes)?;
+            if manifest.full_blob_blake3 != ptr.full_blob_blake3 {
+                return Err(MantleError::CasitaEnvelopeInvalid(format!(
+                    "chunked index pointer full_blob_blake3 mismatch for {}",
+                    ptr.manifest_root
+                ))
+                .into());
+            }
+            pinned.insert(ptr.manifest_root);
+            for chunk in manifest.chunks {
+                pinned.insert(chunk.castore_root);
+            }
         }
         Ok(())
     }

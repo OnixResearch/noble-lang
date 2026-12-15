@@ -321,10 +321,14 @@ fn run_full_controller_lifecycle(backend: MantleStoreBackend) {
         .expect("store chunked proof");
     // Also persist the bundle bytes under bundle_blake3 so retention pins it directly.
     let v2_wire = v2_bundle.to_wire_bytes().expect("wire bytes");
-    let _ = controller
+    let bundle_chunk_report = controller
         .storage_mut()
-        .put_blob_verified(&Blake3Hex32::of_bytes(&v2_wire), &v2_wire)
-        .expect("store wire blob");
+        .put_chunked_bundle_payload(
+            v2_bundle.bundle_blake3(),
+            &v2_wire,
+            MantlePayloadKind::ProofBaseChunk,
+        )
+        .expect("store chunked bundle/witness payload");
     let _ = v2_bundle_digest;
 
     let v2_receipt = mint_verified_receipt(&v2_bundle, 48, 96, vec![dep]);
@@ -378,11 +382,25 @@ fn run_full_controller_lifecycle(backend: MantleStoreBackend) {
         .expect("read retention interest")
         .expect("retention interest persisted");
     assert_eq!(interest.abi_id, abi_id.to_hex());
-    // Pins artifact (exec) + artifact (blob) + contract + dep_contract + dep_artifact_blob >= 5 roots!
+    // Pins artifact (exec) + artifact (blob) + contract + bundle manifest & chunks + dep roots!
     assert!(
-        interest.pinned_roots.len() >= 5,
-        "expected >= 5 pinned closure roots, got {:?}",
+        interest
+            .pinned_roots
+            .contains(&bundle_chunk_report.manifest_root),
+        "retention interest must pin bundle/witness manifest root {}",
+        bundle_chunk_report.manifest_root
+    );
+    assert!(
+        interest.pinned_roots.len() >= 6,
+        "expected >= 6 pinned closure roots, got {:?}",
         interest.pinned_roots
+    );
+    assert_eq!(
+        controller
+            .storage()
+            .get_chunked_blob(&Blake3Hex32::of_bytes(&v2_wire))
+            .expect("reassemble chunked bundle payload"),
+        Some(v2_wire.clone())
     );
     for root in &interest.pinned_roots {
         let (_, _) = controller

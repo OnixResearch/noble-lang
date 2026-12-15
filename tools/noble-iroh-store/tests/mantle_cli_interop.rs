@@ -309,5 +309,64 @@ fn cli_mantle_fail_closed_controls_backend_mismatch_missing_trust_and_envelope_t
     );
     assert!(!out_tampered.exists(), "tampered read must not write output file");
 
+    // 4. `mantle-admit` rejects an unverified bundle fail-closed (via `publish` -> `mantle-admit --verify-mode npkg`).
+    let art_path = root.join("dummy.bin");
+    let wit_path = root.join("dummy.wit");
+    let bundle_path = root.join("dummy.bundle.json");
+    fs::write(&art_path, b"\xc3\x90\x90\x90").expect("write dummy art");
+    fs::write(&wit_path, b"not-a-valid-npkg-proof").expect("write dummy wit");
+    let zero_hex = "00".repeat(32);
+    let pub_out = Command::new(bin_path())
+        .args([
+            "publish",
+            "--spec-id",
+            &zero_hex,
+            "--contract-id",
+            &zero_hex,
+            "--abi-id",
+            &zero_hex,
+            "--isa",
+            "x86_64_baseline",
+            "--step-bound",
+            "10",
+            "--stack-bytes",
+            "64",
+            "--artifact",
+            art_path.to_str().unwrap(),
+            "--witness",
+            wit_path.to_str().unwrap(),
+            "--out",
+            bundle_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("publish dummy bundle");
+    assert!(
+        pub_out.status.success(),
+        "publish failed: {}",
+        String::from_utf8_lossy(&pub_out.stderr)
+    );
+    let admit_fail = Command::new(bin_path())
+        .args([
+            "mantle-admit",
+            "--state-dir",
+            casita_dir.to_str().unwrap(),
+            "--backend",
+            "casita",
+            "--bundle",
+            bundle_path.to_str().unwrap(),
+            "--verify-mode",
+            "npkg",
+            "--witness-bin",
+            "/nonexistent/noble-witness-check",
+        ])
+        .output()
+        .expect("run mantle-admit fail-closed");
+    assert!(!admit_fail.status.success());
+    let admit_err = String::from_utf8_lossy(&admit_fail.stderr);
+    assert!(
+        admit_err.contains("mantle admission rejected fail-closed"),
+        "expected fail-closed mantle admission refusal, got: {admit_err}"
+    );
+
     let _ = fs::remove_dir_all(&root);
 }

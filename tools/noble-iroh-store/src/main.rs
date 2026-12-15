@@ -1066,45 +1066,13 @@ fn cmd_mantle_admit(args: &[String]) -> Result<(), String> {
             let candidate =
                 noble_iroh_store::core::VerifiedImplSlot::admit(bundle.clone(), receipt, None)
                     .map_err(|e| format!("{e:?}"))?;
-            if let Some(current) = store
-                .read_active_slot(candidate.abi_id())
-                .map_err(|e| e.to_string())?
-            {
-                let max_stack_bytes: u64 = match opt_flag(args, "--max-stack-bytes") {
-                    Some(raw) => raw
-                        .parse()
-                        .map_err(|e| format!("invalid --max-stack-bytes: {e}"))?,
-                    None => u64::MAX,
-                };
-                let mut sel_policy =
-                    noble_iroh_store::core::SlotSelectionPolicy::with_stack_limit(max_stack_bytes);
-                sel_policy.required_contract_id = Some(current.contract_id().clone());
-                sel_policy.required_abi_id = Some(current.abi_id().clone());
-                let pref =
-                    noble_iroh_store::core::select_preferred_slot(&sel_policy, &current, &candidate)
-                        .map_err(|e| e.to_string())?;
-                match pref {
-                    noble_iroh_store::core::PreferenceDecision::RetainCurrent => {
-                        let out = serde_json::json!({
-                            "status": "mantle_slot_retained_current",
-                            "verify_mode": verify_mode.as_str(),
-                            "backend": store.backend().as_str(),
-                            "abi_id": candidate.abi_id().to_hex(),
-                            "active_artifact_blake3": current.artifact_blake3().to_hex()
-                        });
-                        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-                        return Ok(());
-                    }
-                    noble_iroh_store::core::PreferenceDecision::PreferCandidate(_basis) => {}
-                }
-            }
             store
                 .put_blob_verified(bundle.artifact_blake3(), bundle.artifact_bytes())
                 .map_err(|e| e.to_string())?;
             let bundle_wire = bundle.to_wire_bytes().map_err(|e| e.to_string())?;
             let chunk_report = store
-                .put_chunked_blob_verified(
-                    candidate.bundle_blake3().as_digest(),
+                .put_chunked_bundle_payload(
+                    candidate.bundle_blake3(),
                     &bundle_wire,
                     MantlePayloadKind::ProofBaseChunk,
                 )
