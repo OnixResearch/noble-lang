@@ -312,7 +312,7 @@ EOF
             fi
           done
 
-          echo "=== [1/6] cargo test: TCB cores, witness-check, ci-gates ==="
+          echo "=== [1/6] cargo test: TCB cores, witness-check, ci-gates, noble-tools ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
             -p noble-pcc-elf-core \
             -p noble-pcc-core \
@@ -321,11 +321,12 @@ EOF
             -p noble-store-core \
             -p noble-embed \
             -p noble-witness-check \
-            -p noble-ci-gates
+            -p noble-ci-gates \
+            -p noble-tools
 
-          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff ==="
+          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential
+            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential --test aarch64_lower_e2e
 
           GATES_BIN="$PWD/$RELEASE_DIR/noble-ci-gates"
           LOWER_BIN="$PWD/$RELEASE_DIR/noble-lower"
@@ -915,6 +916,43 @@ ${verifyModuleCalls}
           }
         ];
       };
+
+      lean-triple-kernel-native-ext-aarch64 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-triple-kernel-native-ext-aarch64";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt (BE load/store, rol, imul32, alu32, call_sw) and Aarch64LowerRefinement (ARM64 FNV-1a + RFC 8439 ChaCha20 QR)";
+        receiptName = "lean-triple-kernel-native-ext-aarch64.log";
+        passBanner = "TRIPLE_KERNEL_NATIVE_EXT_AARCH64_PASS";
+        modules = [
+          {
+            name = "NobleNativeRefineExt";
+            minDecls = 40;
+            theorems = [
+              "NobleNativeExt.validateExt_sound"
+              "NobleNativeExt.callSW_inclusive_composition"
+              "NobleNativeExt.inst1_kvSlotCommit_sound"
+              "NobleNativeExt.neg_inst1_be_mutant_refuted"
+              "NobleNativeExt.inst2_mixRolImulAlu32_sound"
+              "NobleNativeExt.neg_inst2_stale_flag_after_rol_faults"
+              "NobleNativeExt.inst3_linked_callSW_sound"
+              "NobleNativeExt.neg_inst3_callee_clobbers_saved"
+            ];
+          }
+          {
+            name = "Aarch64LowerRefinement";
+            minDecls = 10;
+            theorems = [
+              "Aarch64LowerRefinement.a64_lowered_cap_attenuate_matches_pure_sem"
+              "Aarch64LowerRefinement.a64_lowered_mesh_delegate_matches_pure_sem"
+              "Aarch64LowerRefinement.a64_lowered_sip_subsumption_matches_pure_sem"
+              "Aarch64LowerRefinement.a64_fnv1a_step_u64_sound"
+              "Aarch64LowerRefinement.a64_chacha20_quarter_round_sound"
+              "Aarch64LowerRefinement.a64_fnv1a_tamper_1bit_rejected"
+              "Aarch64LowerRefinement.a64_chacha20_tamper_1bit_rejected"
+              "Aarch64LowerRefinement.a64_callee_saved_x19_clobber_rejected"
+            ];
+          }
+        ];
+      };
     in
     {
       inherit verifierProvenance;
@@ -945,6 +983,7 @@ ${verifyModuleCalls}
           lean-triple-kernel-master
           lean-triple-kernel-universal
           lean-triple-kernel-pqc-cnsa2
+          lean-triple-kernel-native-ext-aarch64
           ;
       };
 

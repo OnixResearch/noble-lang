@@ -349,6 +349,8 @@ struct OptionBReleaseReceiptWire {
     trust_model: String,
     verification_depth: String,
     statement_authority: Option<String>,
+    #[serde(default)]
+    certified_bound_blake3: Option<String>,
     artifact_blake3: String,
     claim_id: String,
     source_closure_blake3: String,
@@ -1084,6 +1086,7 @@ fn recompute_v2_release_receipt_blake3(wire: &OptionBReleaseReceiptWire) -> Stri
         trust_model,
         verification_depth,
         statement_authority,
+        certified_bound_blake3,
         artifact_blake3,
         claim_id,
         source_closure_blake3,
@@ -1140,6 +1143,12 @@ fn recompute_v2_release_receipt_blake3(wire: &OptionBReleaseReceiptWire) -> Stri
         h.update(b"statement_authority\0");
         h.update(&(auth.len() as u64).to_le_bytes());
         h.update(auth.as_bytes());
+        h.update(&[0u8]);
+    }
+    if let Some(bound_b3) = certified_bound_blake3 {
+        h.update(b"certified_bound_blake3\0");
+        h.update(&(bound_b3.len() as u64).to_le_bytes());
+        h.update(bound_b3.as_bytes());
         h.update(&[0u8]);
     }
     h.finalize().to_hex().to_string()
