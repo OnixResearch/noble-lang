@@ -11,6 +11,7 @@ import {
   NPKG_FLAG_ELF_DYN,
   NPKG_FLAG_FAT_MULTI_ISA,
   NPKG_FLAG_HAS_EXEC_TEXT,
+  NPKG_FLAG_HAS_WITNESS,
   NPKG_HEADER_HASH_COVERED,
   NPKG_HEADER_SIZE,
   NPKG_MAGIC_V2,
@@ -77,22 +78,33 @@ function buildNfatPayload(slices: Array<[number, Uint8Array]>): Uint8Array {
   return out;
 }
 
-function buildDemoNpkgV2(): { npkgBytes: Uint8Array; manifestJson: string } {
+function buildDemoNpkgV2(opts?: {
+  extraX86Symbol?: boolean;
+  witnessBytes?: Uint8Array;
+}): { npkgBytes: Uint8Array; manifestJson: string } {
   const enc = new TextEncoder();
+  const extraX86 = opts?.extraX86Symbol ?? false;
+  const witnessBytes = opts?.witnessBytes ?? new Uint8Array(0);
   // x86_64 SysV ABI: `mov eax, edi; add eax, esi; ret`
   const x86Code = new Uint8Array([0x89, 0xf8, 0x01, 0xf0, 0xc3]);
+  const x86Extra = new Uint8Array([0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3]);
   // aarch64 AAPCS64: `add w0, w0, w1; ret`
   const armCode = new Uint8Array([0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6]);
 
   const execText = new Uint8Array(NPKG_PAGE_SIZE + armCode.length);
   execText.set(x86Code, 0);
+  if (extraX86) execText.set(x86Extra, 16);
   execText.set(armCode, NPKG_PAGE_SIZE);
 
-  const sym0 = makeSymtabEntry("noble_add_u32", 0, x86Code.length, 0, "x86_64-baseline");
-  const sym1 = makeSymtabEntry("noble_add_u32", NPKG_PAGE_SIZE, armCode.length, 0, "aarch64-neon");
-  const symtab = new Uint8Array(sym0.length + sym1.length);
-  symtab.set(sym0, 0);
-  symtab.set(sym1, sym0.length);
+  const symList = [
+    makeSymtabEntry("noble_add_u32", 0, x86Code.length, 0, "x86_64-baseline"),
+    makeSymtabEntry("noble_add_u32", NPKG_PAGE_SIZE, armCode.length, 0, "aarch64-neon"),
+  ];
+  if (extraX86) {
+    symList.push(makeSymtabEntry("smuggled_extra_fn", 16, x86Extra.length, 0, "x86_64-baseline"));
+  }
+  const symtab = new Uint8Array(symList.length * NPKG_SYMTAB_ENTRY_SIZE);
+  symList.forEach((s, idx) => symtab.set(s, idx * NPKG_SYMTAB_ENTRY_SIZE));
 
   const metadata = enc.encode('{"schema":"npkg-fat-metadata/v1","demo":"sdk-bun"}');
   const nfat = buildNfatPayload([
@@ -104,13 +116,16 @@ function buildDemoNpkgV2(): { npkgBytes: Uint8Array; manifestJson: string } {
   const metadataOff = alignUp(symtabOff + symtab.length, 8);
   const execTextOff = alignUp(metadataOff + metadata.length, NPKG_PAGE_SIZE);
   const payloadOff = alignUp(execTextOff + execText.length, NPKG_PAGE_SIZE);
-  const totalLen = payloadOff + nfat.length;
+  const witnessOff = witnessBytes.length > 0 ? alignUp(payloadOff + nfat.length, 8) : 0;
+  const totalLen =
+    witnessBytes.length > 0 ? witnessOff + witnessBytes.length : payloadOff + nfat.length;
 
   const out = new Uint8Array(totalLen);
   out.set(symtab, symtabOff);
   out.set(metadata, metadataOff);
   out.set(execText, execTextOff);
   out.set(nfat, payloadOff);
+  if (witnessBytes.length > 0) out.set(witnessBytes, witnessOff);
 
   const specId = blake3_256(enc.encode("noble-sdk-bun/add_u32/spec"));
   const contractId = blake3_256(enc.encode("noble-sdk-bun/add_u32/contract"));
@@ -119,9 +134,14 @@ function buildDemoNpkgV2(): { npkgBytes: Uint8Array; manifestJson: string } {
   const symtabB3 = blake3_256(symtab);
   const metaB3 = blake3_256(metadata);
   const execB3 = blake3_256(execText);
+  const witnessB3 = blake3_256(witnessBytes);
   const emptyB3 = blake3_256(new Uint8Array(0));
 
-  const flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN | NPKG_FLAG_FAT_MULTI_ISA;
+  const flags =
+    NPKG_FLAG_HAS_EXEC_TEXT |
+    NPKG_FLAG_ELF_DYN |
+    NPKG_FLAG_FAT_MULTI_ISA |
+    (witnessBytes.length > 0 ? NPKG_FLAG_HAS_WITNESS : 0);
   const dv = new DataView(out.buffer);
   out.set(NPKG_MAGIC_V2, 0);
   dv.setUint32(8, NPKG_VERSION_V2, true);
@@ -131,7 +151,7 @@ function buildDemoNpkgV2(): { npkgBytes: Uint8Array; manifestJson: string } {
   out.set(abiId, 80);
   out.set(payloadB3, 112);
   dv.setBigUint64(144, BigInt(symtabOff), true);
-  dv.setUint32(152, 2, true);
+  dv.setUint32(152, symList.length, true);
   dv.setUint32(156, NPKG_SYMTAB_ENTRY_SIZE, true);
   dv.setBigUint64(160, BigInt(metadataOff), true);
   dv.setBigUint64(168, BigInt(metadata.length), true);
@@ -139,28 +159,46 @@ function buildDemoNpkgV2(): { npkgBytes: Uint8Array; manifestJson: string } {
   dv.setBigUint64(184, BigInt(nfat.length), true);
   dv.setBigUint64(192, BigInt(execTextOff), true);
   dv.setBigUint64(200, BigInt(execText.length), true);
+  dv.setBigUint64(208, BigInt(witnessOff), true);
+  dv.setBigUint64(216, BigInt(witnessBytes.length), true);
   dv.setBigUint64(240, BigInt(totalLen), true);
   dv.setBigUint64(248, 0n, true);
   out.set(symtabB3, 256);
   out.set(metaB3, 288);
   out.set(payloadB3, 320);
   out.set(execB3, 352);
-  out.set(emptyB3, 384);
+  out.set(witnessB3, 384);
   out.set(emptyB3, 416);
   out.set(blake3_256(out.subarray(0, NPKG_HEADER_HASH_COVERED)), 480);
 
-  const manifestJson = JSON.stringify({
-    schema: SCHEMA_PINNED_SPEC_MANIFEST_V2,
-    witness: "none",
-    abi_id: toHex(abiId),
-    contract_id: toHex(contractId),
-    symbols: {
-      noble_add_u32: {
-        artifact_blake3: blake3_256Hex(x86Code),
-        exec_offset: 0,
-      },
-    },
-  });
+  const manifestJson =
+    witnessBytes.length > 0
+      ? JSON.stringify({
+          schema: SCHEMA_PINNED_SPEC_MANIFEST_V2,
+          witness: "symbol_receipts",
+          symbol_receipts_blake3: toHex(witnessB3),
+          abi_id: toHex(abiId),
+          contract_id: toHex(contractId),
+          symbols: {
+            noble_add_u32: {
+              spec_id: toHex(specId),
+              artifact_blake3: blake3_256Hex(x86Code),
+              exec_offset: 0,
+            },
+          },
+        })
+      : JSON.stringify({
+          schema: SCHEMA_PINNED_SPEC_MANIFEST_V2,
+          witness: "none",
+          abi_id: toHex(abiId),
+          contract_id: toHex(contractId),
+          symbols: {
+            noble_add_u32: {
+              artifact_blake3: blake3_256Hex(x86Code),
+              exec_offset: 0,
+            },
+          },
+        });
   return { npkgBytes: out, manifestJson };
 }
 
@@ -274,5 +312,93 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
     // 8. Duplicate JSON key
     const dupJson = '{"schema":"noble-pinned-spec-manifest/v2","schema":"noble-pinned-spec-manifest/v2","symbols":{}}';
     expectErrCode(() => loadVerifiedNpkg(npkgBytes, dupJson, "x86_64-baseline"), "E_NPKG_MANIFEST_DUPLICATE_KEY");
+  });
+
+  test("enforces symbol-set bijection, pinned-only lookup, and symbol_receipts witness binding", () => {
+    const expectErrCode = (fn: () => unknown, code: string) => {
+      try {
+        fn();
+        throw new Error(`expected NpkgError(${code}) but succeeded`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(NpkgError);
+        expect((err as NpkgError).code).toBe(code);
+      }
+    };
+
+    // 1. Extra unpinned symbol in .npkg for selected ISA MUST fail closed
+    const extra = buildDemoNpkgV2({ extraX86Symbol: true });
+    expectErrCode(
+      () => verifyNpkgWithPinnedManifest(extra.npkgBytes, extra.manifestJson, "x86_64-baseline"),
+      "E_NPKG_PINNED_SPEC_MISSING"
+    );
+
+    // 2. LoadedNpkgModule restricts getFunction to pinned symbols & authenticated targetIsa
+    const ok = buildDemoNpkgV2();
+    if (process.arch === "x64") {
+      const mod = loadVerifiedNpkg(ok.npkgBytes, ok.manifestJson, "x86_64-baseline");
+      try {
+        expectErrCode(
+          () =>
+            mod.getFunction(
+              "noble_add_u32",
+              { args: [FFIType.u32, FFIType.u32], returns: FFIType.u32 },
+              "aarch64-neon"
+            ),
+          "E_NPKG_UNPINNED_SYMBOL"
+        );
+        expectErrCode(
+          () =>
+            mod.getFunction("unpinned_symbol", {
+              args: [FFIType.u32],
+              returns: FFIType.u32,
+            }),
+          "E_NPKG_UNPINNED_SYMBOL"
+        );
+      } finally {
+        mod.close();
+      }
+    }
+
+    // 3. witness == "symbol_receipts" with empty container witness MUST fail closed
+    const pkgEmptyW = verifyNpkgStructural(ok.npkgBytes);
+    const x86Code = new Uint8Array([0x89, 0xf8, 0x01, 0xf0, 0xc3]);
+    const emptyReceiptsManifest = JSON.stringify({
+      schema: SCHEMA_PINNED_SPEC_MANIFEST_V2,
+      witness: "symbol_receipts",
+      symbol_receipts_blake3: blake3_256Hex(new TextEncoder().encode("expected-receipts")),
+      symbols: {
+        noble_add_u32: {
+          spec_id: toHex(pkgEmptyW.specId),
+          artifact_blake3: blake3_256Hex(x86Code),
+          exec_offset: 0,
+        },
+      },
+    });
+    expectErrCode(
+      () => verifyNpkgWithPinnedManifest(ok.npkgBytes, emptyReceiptsManifest, "x86_64-baseline"),
+      "E_NPKG_WITNESS_MISSING"
+    );
+
+    // 4. witness == "symbol_receipts" with matching witness passes; tampered digest fails closed
+    const withW = buildDemoNpkgV2({
+      witnessBytes: new TextEncoder().encode(
+        '{"schema":"noble-symbol-receipts/v1","symbols":["noble_add_u32"]}'
+      ),
+    });
+    const authW = verifyNpkgWithPinnedManifest(
+      withW.npkgBytes,
+      withW.manifestJson,
+      "x86_64-baseline"
+    );
+    expect(authW.trustLevel).toBe(HONEST_TRUST_LEVEL);
+    expect(authW.leanProofReplayed).toBe(false);
+
+    const badW = JSON.parse(withW.manifestJson);
+    const origW = badW.symbol_receipts_blake3 as string;
+    badW.symbol_receipts_blake3 = (origW[0] === "0" ? "1" : "0") + origW.slice(1);
+    expectErrCode(
+      () => verifyNpkgWithPinnedManifest(withW.npkgBytes, JSON.stringify(badW), "x86_64-baseline"),
+      "E_NPKG_WITNESS_HASH_MISMATCH"
+    );
   });
 });

@@ -292,9 +292,11 @@ type StructuralPackage struct {
 	ArtifactBlake3  [32]byte
 	HeaderBlake3    [32]byte
 	ExecTextBlake3  [32]byte
+	WitnessBlake3   [32]byte
 	ExecText        []byte
 	Payload         []byte
 	MetadataBytes   []byte
+	WitnessBytes    []byte
 	Symbols         []Symbol
 	FatSlices       []FatSlice
 }
@@ -312,13 +314,28 @@ func (p *StructuralPackage) SelectIsaSlice(preferredProfiles []string) (*FatSlic
 }
 
 type AuthenticatedPackage struct {
-	Package           *StructuralPackage
-	ManifestSchema    string
-	ManifestBlake3Hex string
-	PinnedSymbols     []string
-	TrustLevel        string
-	LeanProofReplayed bool
-	HonestScopeNotice string
+	Package              *StructuralPackage
+	ManifestSchema       string
+	ManifestBlake3Hex    string
+	TargetIsa            string
+	PinnedSymbols        []string
+	AuthenticatedSymbols map[string]Symbol
+	TrustLevel           string
+	LeanProofReplayed    bool
+	HonestScopeNotice    string
+}
+
+// LookupPinnedSymbol resolves a symbol strictly from the authenticated pinned symbol set
+// and target ISA slice, rejecting unpinned symbols or cross-ISA lookups fail-closed.
+func (a *AuthenticatedPackage) LookupPinnedSymbol(name, isa string) (Symbol, error) {
+	if isa != "" && a.TargetIsa != "" && isa != a.TargetIsa {
+		return Symbol{}, newErr("E_NPKG_UNPINNED_SYMBOL", fmt.Sprintf("symbol `%s` requested for isa `%s` != authenticated TargetIsa `%s`", name, isa, a.TargetIsa))
+	}
+	sym, ok := a.AuthenticatedSymbols[name]
+	if !ok || (isa != "" && sym.Isa != isa) {
+		return Symbol{}, newErr("E_NPKG_UNPINNED_SYMBOL", fmt.Sprintf("symbol `%s` is not in the authenticated pinned symbol set", name))
+	}
+	return sym, nil
 }
 
 type regionSpan struct {
@@ -693,9 +710,11 @@ func VerifyStructural(data []byte) (*StructuralPackage, error) {
 		ArtifactBlake3: artifactB3,
 		HeaderBlake3:   headerB3,
 		ExecTextBlake3: execB3,
+		WitnessBlake3:  witnessB3,
 		ExecText:       execTextSlice,
 		Payload:        payloadSlice,
 		MetadataBytes:  metadataSlice,
+		WitnessBytes:   witnessSlice,
 		Symbols:        symbols,
 		FatSlices:      fatSlices,
 	}, nil
@@ -860,17 +879,49 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 			if parsed.SymbolReceiptsBlake3 == nil {
 				return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", "symbol_receipts_blake3 required when witness=symbol_receipts")
 			}
-			if _, err := decodeLowerHex32(*parsed.SymbolReceiptsBlake3, "manifest.symbol_receipts_blake3"); err != nil {
+			wantWitnessB3, err := decodeLowerHex32(*parsed.SymbolReceiptsBlake3, "manifest.symbol_receipts_blake3")
+			if err != nil {
 				return nil, err
+			}
+			if len(pkg.WitnessBytes) == 0 {
+				return nil, newErr("E_NPKG_WITNESS_MISSING", "manifest requires witness=symbol_receipts but container witness section is empty")
+			}
+			if !ctEq32(Blake3_256(pkg.WitnessBytes), wantWitnessB3) {
+				return nil, newErr("E_NPKG_WITNESS_HASH_MISMATCH", "container witness BLAKE3-256 does not match manifest.symbol_receipts_blake3")
 			}
 		default:
 			return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("invalid witness policy `%s`", *parsed.Witness))
 		}
-	} else if parsed.SymbolReceiptsBlake3 != nil {
-		return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", "symbol_receipts_blake3 requires witness=symbol_receipts")
+	} else {
+		if parsed.SymbolReceiptsBlake3 != nil {
+			return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", "symbol_receipts_blake3 requires witness=symbol_receipts")
+		}
+		if len(pkg.WitnessBytes) == 0 {
+			return nil, newErr("E_NPKG_WITNESS_MISSING", "default witness policy requires a non-empty container witness section")
+		}
+	}
+
+	if pkg.IsFatMultiIsa && targetIsa == "" {
+		return nil, newErr("E_NPKG_TARGET_ISA_REQUIRED", "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification")
+	}
+
+	selectedByName := make(map[string]Symbol, len(parsed.Symbols))
+	selectedCount := 0
+	for _, s := range pkg.Symbols {
+		if targetIsa == "" || s.Isa == targetIsa {
+			selectedCount++
+			if _, ok := parsed.Symbols[s.Name]; !ok {
+				return nil, newErr("E_NPKG_PINNED_SPEC_MISSING", fmt.Sprintf("exported .npkg symbol `%s` is missing from pinned spec manifest", s.Name))
+			}
+			selectedByName[s.Name] = s
+		}
+	}
+	if selectedCount != len(parsed.Symbols) {
+		return nil, newErr("E_NPKG_PINNED_SPEC_MISSING", fmt.Sprintf(".npkg exports %d symbol(s) for isa=%s but manifest pins %d (exact symbol-set bijection required)", selectedCount, targetIsa, len(parsed.Symbols)))
 	}
 
 	pinnedNames := make([]string, 0, len(parsed.Symbols))
+	authSymbols := make(map[string]Symbol, len(parsed.Symbols))
 	for symName, pin := range parsed.Symbols {
 		if strings.TrimSpace(symName) == "" || symName != strings.TrimSpace(symName) {
 			return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("invalid symbol name `%s`", symName))
@@ -895,15 +946,8 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 		if pin.ExecOffset == nil {
 			return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("symbols.%s.exec_offset missing", symName))
 		}
-		var matched *Symbol
-		for i := range pkg.Symbols {
-			s := &pkg.Symbols[i]
-			if s.Name == symName && (targetIsa == "" || s.Isa == targetIsa) {
-				matched = s
-				break
-			}
-		}
-		if matched == nil {
+		matched, ok := selectedByName[symName]
+		if !ok {
 			return nil, newErr("E_NPKG_PIN_SYMBOL_MISSING", fmt.Sprintf("pinned symbol `%s` not found", symName))
 		}
 		if matched.ExecOffset != *pin.ExecOffset {
@@ -914,16 +958,19 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 			return nil, newErr("E_NPKG_PIN_MISMATCH", fmt.Sprintf("symbol `%s` artifact_blake3 mismatch", symName))
 		}
 		pinnedNames = append(pinnedNames, symName)
+		authSymbols[symName] = matched
 	}
 	sort.Strings(pinnedNames)
 
 	return &AuthenticatedPackage{
-		Package:           pkg,
-		ManifestSchema:    SchemaPinnedManifestV2,
-		ManifestBlake3Hex: Blake3_256Hex(manifestJSON),
-		PinnedSymbols:     pinnedNames,
-		TrustLevel:        HonestTrustLevel,
-		LeanProofReplayed: false,
-		HonestScopeNotice: HonestScopeNotice,
+		Package:              pkg,
+		ManifestSchema:       SchemaPinnedManifestV2,
+		ManifestBlake3Hex:    Blake3_256Hex(manifestJSON),
+		TargetIsa:            targetIsa,
+		PinnedSymbols:        pinnedNames,
+		AuthenticatedSymbols: authSymbols,
+		TrustLevel:           HonestTrustLevel,
+		LeanProofReplayed:    false,
+		HonestScopeNotice:    HonestScopeNotice,
 	}, nil
 }

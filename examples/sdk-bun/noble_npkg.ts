@@ -301,9 +301,11 @@ export interface NpkgStructuralPackage {
   readonly artifactBlake3: Uint8Array;
   readonly headerBlake3: Uint8Array;
   readonly execTextBlake3: Uint8Array;
+  readonly witnessBlake3: Uint8Array;
   readonly execText: Uint8Array;
   readonly payload: Uint8Array;
   readonly metadataBytes: Uint8Array;
+  readonly witnessBytes: Uint8Array;
   readonly symbols: readonly NpkgSymbol[];
   readonly fatSlices: readonly NpkgFatSlice[];
 }
@@ -312,7 +314,9 @@ export interface AuthenticatedNpkgPackage {
   readonly pkg: NpkgStructuralPackage;
   readonly manifestSchema: typeof SCHEMA_PINNED_SPEC_MANIFEST_V2;
   readonly manifestBlake3Hex: string;
+  readonly targetIsa: string | undefined;
   readonly pinnedSymbols: readonly string[];
+  readonly authenticatedSymbols: readonly NpkgSymbol[];
   readonly trustLevel: typeof HONEST_TRUST_LEVEL;
   readonly leanProofReplayed: false;
   readonly honestScopeNotice: string;
@@ -631,9 +635,11 @@ export function verifyNpkgStructural(bytes: Uint8Array): NpkgStructuralPackage {
     artifactBlake3: new Uint8Array(artifactB3),
     headerBlake3: new Uint8Array(headerB3),
     execTextBlake3: new Uint8Array(bytes.subarray(352, 384)),
+    witnessBlake3: new Uint8Array(bytes.subarray(384, 416)),
     execText: execTextSlice,
     payload: payloadSlice,
     metadataBytes: metadataSlice,
+    witnessBytes: witnessSlice,
     symbols,
     fatSlices,
   };
@@ -799,7 +805,32 @@ export function verifyNpkgWithPinnedManifest(
     throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `invalid witness policy ${String(witnessMode)}`);
   }
   if (witnessMode === "symbol_receipts") {
-    decodeLowerHex32(obj.symbol_receipts_blake3, "manifest.symbol_receipts_blake3");
+    const expectedWitnessB3 = decodeLowerHex32(
+      obj.symbol_receipts_blake3,
+      "manifest.symbol_receipts_blake3"
+    );
+    if (pkg.witnessBytes.length === 0) {
+      throw new NpkgError(
+        "E_NPKG_WITNESS_MISSING",
+        "manifest requires witness=symbol_receipts but container witness section is empty"
+      );
+    }
+    if (!ctEqual(blake3_256(pkg.witnessBytes), expectedWitnessB3)) {
+      throw new NpkgError(
+        "E_NPKG_WITNESS_HASH_MISMATCH",
+        "container witness BLAKE3-256 does not match manifest.symbol_receipts_blake3"
+      );
+    }
+  } else if (witnessMode === undefined) {
+    if (obj.symbol_receipts_blake3 !== undefined && obj.symbol_receipts_blake3 !== null) {
+      throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unexpected symbol_receipts_blake3");
+    }
+    if (pkg.witnessBytes.length === 0) {
+      throw new NpkgError(
+        "E_NPKG_WITNESS_MISSING",
+        "default witness policy requires a non-empty container witness section"
+      );
+    }
   } else if (obj.symbol_receipts_blake3 !== undefined && obj.symbol_receipts_blake3 !== null) {
     throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unexpected symbol_receipts_blake3");
   }
@@ -808,12 +839,41 @@ export function verifyNpkgWithPinnedManifest(
   if (!symsObj || typeof symsObj !== "object" || Array.isArray(symsObj)) {
     throw new NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest symbols map missing");
   }
-  const symEntries = Object.entries(symsObj as Record<string, unknown>);
+  const symMap = symsObj as Record<string, unknown>;
+  const symEntries = Object.entries(symMap);
   if (symEntries.length === 0) {
     throw new NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest symbols map must be non-empty");
   }
 
+  if (pkg.isFatMultiIsa && targetIsa === undefined) {
+    throw new NpkgError(
+      "E_NPKG_TARGET_ISA_REQUIRED",
+      "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification"
+    );
+  }
+
+  const selectedSymbols = pkg.symbols.filter(
+    (s) => targetIsa === undefined || s.isa === targetIsa
+  );
+  if (selectedSymbols.length !== symEntries.length) {
+    throw new NpkgError(
+      "E_NPKG_PINNED_SPEC_MISSING",
+      `.npkg exports ${selectedSymbols.length} symbol(s) for isa=${targetIsa ?? "single"} but manifest pins ${symEntries.length} (exact symbol-set bijection required)`
+    );
+  }
+  const selectedByName = new Map<string, NpkgSymbol>();
+  for (const s of selectedSymbols) {
+    if (!Object.prototype.hasOwnProperty.call(symMap, s.name)) {
+      throw new NpkgError(
+        "E_NPKG_PINNED_SPEC_MISSING",
+        `exported .npkg symbol ${s.name} is missing from pinned spec manifest`
+      );
+    }
+    selectedByName.set(s.name, s);
+  }
+
   const pinnedSymbols: string[] = [];
+  const authenticatedSymbols: NpkgSymbol[] = [];
   for (const [symName, rawPin] of symEntries) {
     if (!rawPin || typeof rawPin !== "object" || Array.isArray(rawPin)) {
       throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `symbols.${symName} must be an object`);
@@ -839,9 +899,7 @@ export function verifyNpkgWithPinnedManifest(
       throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `symbols.${symName}.exec_offset invalid`);
     }
 
-    const sym = pkg.symbols.find(
-      (s) => s.name === symName && (targetIsa === undefined || s.isa === targetIsa)
-    );
+    const sym = selectedByName.get(symName);
     if (!sym) {
       throw new NpkgError("E_NPKG_PIN_SYMBOL_MISSING", `pinned symbol ${symName} not found`);
     }
@@ -856,13 +914,16 @@ export function verifyNpkgWithPinnedManifest(
       throw new NpkgError("E_NPKG_PIN_MISMATCH", `symbol ${symName} artifact_blake3 mismatch`);
     }
     pinnedSymbols.push(symName);
+    authenticatedSymbols.push(sym);
   }
 
   return {
     pkg,
     manifestSchema: SCHEMA_PINNED_SPEC_MANIFEST_V2,
     manifestBlake3Hex: blake3_256Hex(new TextEncoder().encode(manifestJson)),
+    targetIsa,
     pinnedSymbols: pinnedSymbols.sort(),
+    authenticatedSymbols,
     trustLevel: HONEST_TRUST_LEVEL,
     leanProofReplayed: false,
     honestScopeNotice: HONEST_SCOPE_NOTICE,
@@ -907,9 +968,11 @@ export class LoadedNpkgModule {
   readonly leanProofReplayed = false as const;
   private baseAddr: number | null;
   private readonly mapSize: number;
+  private readonly pinnedByName: Map<string, NpkgSymbol>;
 
   constructor(authenticated: AuthenticatedNpkgPackage) {
     this.authenticated = authenticated;
+    this.pinnedByName = new Map(authenticated.authenticatedSymbols.map((s) => [s.name, s]));
     const execText = authenticated.pkg.execText;
     const mapSize = Math.ceil(execText.length / NPKG_PAGE_SIZE) * NPKG_PAGE_SIZE;
     const libc = getLibc();
@@ -948,11 +1011,22 @@ export class LoadedNpkgModule {
     if (this.baseAddr === null) {
       throw new NpkgError("E_NPKG_CLOSED", "LoadedNpkgModule has been closed");
     }
-    const sym = this.authenticated.pkg.symbols.find(
-      (s) => s.name === symbolName && (isa === undefined || s.isa === isa)
-    );
-    if (!sym) {
-      throw new NpkgError("E_NPKG_SYMBOL_MISSING", `symbol ${symbolName} not found`);
+    if (
+      isa !== undefined &&
+      this.authenticated.targetIsa !== undefined &&
+      isa !== this.authenticated.targetIsa
+    ) {
+      throw new NpkgError(
+        "E_NPKG_UNPINNED_SYMBOL",
+        `symbol ${symbolName} requested for isa ${isa} != authenticated targetIsa ${this.authenticated.targetIsa}`
+      );
+    }
+    const sym = this.pinnedByName.get(symbolName);
+    if (!sym || (isa !== undefined && sym.isa !== isa)) {
+      throw new NpkgError(
+        "E_NPKG_UNPINNED_SYMBOL",
+        `symbol ${symbolName} is not in the authenticated pinned symbol set`
+      );
     }
     return new CFunction({
       ptr: (this.baseAddr + sym.execOffset) as unknown as ReturnType<typeof ptr>,

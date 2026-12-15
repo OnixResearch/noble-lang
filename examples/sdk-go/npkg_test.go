@@ -59,16 +59,31 @@ func buildNfatPayload(slices []struct {
 
 func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
 	t.Helper()
+	return buildDemoNpkgV2Opts(t, false, nil)
+}
+
+func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, witnessBytes []byte) ([]byte, []byte) {
+	t.Helper()
 	x86Code := []byte{0x89, 0xf8, 0x01, 0xf0, 0xc3}
+	x86Extra := []byte{0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3}
 	armCode := []byte{0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6}
 
 	execText := make([]byte, int(NpkgPageSize)+len(armCode))
 	copy(execText[0:], x86Code)
+	if extraX86Symbol {
+		copy(execText[16:], x86Extra)
+	}
 	copy(execText[int(NpkgPageSize):], armCode)
 
 	s0 := makeSymtabEntry("noble_add_u32", 0, uint32(len(x86Code)), 0, "x86_64-baseline")
 	s1 := makeSymtabEntry("noble_add_u32", uint32(NpkgPageSize), uint32(len(armCode)), 0, "aarch64-neon")
+	symCount := uint32(2)
 	symtab := append(s0[:], s1[:]...)
+	if extraX86Symbol {
+		s2 := makeSymtabEntry("smuggled_extra_fn", 16, uint32(len(x86Extra)), 0, "x86_64-baseline")
+		symtab = append(symtab, s2[:]...)
+		symCount = 3
+	}
 	meta := []byte(`{"schema":"npkg-fat-metadata/v1","demo":"sdk-go"}`)
 	nfat := buildNfatPayload([]struct {
 		wireID uint32
@@ -90,6 +105,12 @@ func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
 	payOff := alignUp(len(out), int(NpkgPageSize))
 	out = append(out, make([]byte, payOff-len(out))...)
 	out = append(out, nfat...)
+	witnessOff := 0
+	if len(witnessBytes) > 0 {
+		witnessOff = alignUp(len(out), 8)
+		out = append(out, make([]byte, witnessOff-len(out))...)
+		out = append(out, witnessBytes...)
+	}
 
 	specID := Blake3_256([]byte("noble-sdk-go/add_u32/spec"))
 	contractID := Blake3_256([]byte("noble-sdk-go/add_u32/contract"))
@@ -98,9 +119,13 @@ func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
 	symB3 := Blake3_256(symtab)
 	metaB3 := Blake3_256(meta)
 	execB3 := Blake3_256(execText)
+	witnessB3 := Blake3_256(witnessBytes)
 	emptyB3 := Blake3_256(nil)
 
 	flags := NpkgFlagHasExecText | NpkgFlagElfDyn | NpkgFlagFatMultiIsa
+	if len(witnessBytes) > 0 {
+		flags |= NpkgFlagHasWitness
+	}
 	copy(out[0:8], NpkgMagicV2[:])
 	binary.LittleEndian.PutUint32(out[8:12], NpkgVersionV2)
 	binary.LittleEndian.PutUint32(out[12:16], flags)
@@ -109,7 +134,7 @@ func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
 	copy(out[80:112], abiID[:])
 	copy(out[112:144], payB3[:])
 	binary.LittleEndian.PutUint64(out[144:152], uint64(symtabOff))
-	binary.LittleEndian.PutUint32(out[152:156], 2)
+	binary.LittleEndian.PutUint32(out[152:156], symCount)
 	binary.LittleEndian.PutUint32(out[156:160], uint32(NpkgSymtabEntrySize))
 	binary.LittleEndian.PutUint64(out[160:168], uint64(metaOff))
 	binary.LittleEndian.PutUint64(out[168:176], uint64(len(meta)))
@@ -117,28 +142,48 @@ func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
 	binary.LittleEndian.PutUint64(out[184:192], uint64(len(nfat)))
 	binary.LittleEndian.PutUint64(out[192:200], uint64(execOff))
 	binary.LittleEndian.PutUint64(out[200:208], uint64(len(execText)))
+	binary.LittleEndian.PutUint64(out[208:216], uint64(witnessOff))
+	binary.LittleEndian.PutUint64(out[216:224], uint64(len(witnessBytes)))
 	binary.LittleEndian.PutUint64(out[240:248], uint64(len(out)))
 	binary.LittleEndian.PutUint64(out[248:256], 0)
 	copy(out[256:288], symB3[:])
 	copy(out[288:320], metaB3[:])
 	copy(out[320:352], payB3[:])
 	copy(out[352:384], execB3[:])
-	copy(out[384:416], emptyB3[:])
+	copy(out[384:416], witnessB3[:])
 	copy(out[416:448], emptyB3[:])
 	hdrB3 := Blake3_256(out[:NpkgHeaderHashCovered])
 	copy(out[480:512], hdrB3[:])
 
-	manifestObj := map[string]any{
-		"schema":      SchemaPinnedManifestV2,
-		"witness":     "none",
-		"abi_id":      hex.EncodeToString(abiID[:]),
-		"contract_id": hex.EncodeToString(contractID[:]),
-		"symbols": map[string]any{
-			"noble_add_u32": map[string]any{
-				"artifact_blake3": Blake3_256Hex(x86Code),
-				"exec_offset":     0,
+	var manifestObj map[string]any
+	if len(witnessBytes) > 0 {
+		manifestObj = map[string]any{
+			"schema":                 SchemaPinnedManifestV2,
+			"witness":                "symbol_receipts",
+			"symbol_receipts_blake3": hex.EncodeToString(witnessB3[:]),
+			"abi_id":                 hex.EncodeToString(abiID[:]),
+			"contract_id":            hex.EncodeToString(contractID[:]),
+			"symbols": map[string]any{
+				"noble_add_u32": map[string]any{
+					"spec_id":         hex.EncodeToString(specID[:]),
+					"artifact_blake3": Blake3_256Hex(x86Code),
+					"exec_offset":     0,
+				},
 			},
-		},
+		}
+	} else {
+		manifestObj = map[string]any{
+			"schema":      SchemaPinnedManifestV2,
+			"witness":     "none",
+			"abi_id":      hex.EncodeToString(abiID[:]),
+			"contract_id": hex.EncodeToString(contractID[:]),
+			"symbols": map[string]any{
+				"noble_add_u32": map[string]any{
+					"artifact_blake3": Blake3_256Hex(x86Code),
+					"exec_offset":     0,
+				},
+			},
+		}
 	}
 	manifestBytes, err := json.Marshal(manifestObj)
 	if err != nil {
@@ -261,4 +306,80 @@ func TestOneBitTamperAndManifestControlsFailClosed(t *testing.T) {
 	tampered := bytes.Replace(manifestBytes, []byte(x86Hex), []byte(badChar+x86Hex[1:]), 1)
 	_, err = VerifyWithPinnedManifest(npkgBytes, tampered, "x86_64-baseline")
 	assertErrCode("tampered artifact_blake3", err, "E_NPKG_PIN_MISMATCH")
+}
+
+func TestBijectionPinnedLookupAndSymbolReceiptsWitnessControls(t *testing.T) {
+	assertErrCode := func(name string, gotErr error, wantCode string) {
+		t.Helper()
+		var nerr *Error
+		if !errors.As(gotErr, &nerr) {
+			t.Fatalf("%s: expected *Error(%s), got %v", name, wantCode, gotErr)
+		}
+		if nerr.Code != wantCode {
+			t.Fatalf("%s: got code %s, want %s (%s)", name, nerr.Code, wantCode, nerr.Message)
+		}
+	}
+
+	// 1. Extra unpinned symbol in .npkg for selected ISA MUST fail closed
+	extraNpkg, extraManifest := buildDemoNpkgV2Opts(t, true, nil)
+	_, err := VerifyWithPinnedManifest(extraNpkg, extraManifest, "x86_64-baseline")
+	assertErrCode("extra unpinned symbol", err, "E_NPKG_PINNED_SPEC_MISSING")
+
+	// 2. LookupPinnedSymbol rejects unpinned symbol & cross-ISA lookup
+	npkgBytes, manifestBytes := buildDemoNpkgV2(t)
+	auth, err := VerifyWithPinnedManifest(npkgBytes, manifestBytes, "x86_64-baseline")
+	if err != nil {
+		t.Fatalf("expected valid npkg: %v", err)
+	}
+	sym, err := auth.LookupPinnedSymbol("noble_add_u32", "")
+	if err != nil || sym.Isa != "x86_64-baseline" || sym.ExecOffset != 0 {
+		t.Fatalf("expected pinned x86_64-baseline symbol at offset 0, got %+v err=%v", sym, err)
+	}
+	_, err = auth.LookupPinnedSymbol("noble_add_u32", "aarch64-neon")
+	assertErrCode("wrong ISA lookup", err, "E_NPKG_UNPINNED_SYMBOL")
+	_, err = auth.LookupPinnedSymbol("unpinned_symbol", "")
+	assertErrCode("unpinned symbol lookup", err, "E_NPKG_UNPINNED_SYMBOL")
+
+	// 3. witness == "symbol_receipts" with empty container witness MUST fail closed
+	pkgEmptyW, err := VerifyStructural(npkgBytes)
+	if err != nil {
+		t.Fatalf("structural parse failed: %v", err)
+	}
+	emptyReceiptsManifest, err := json.Marshal(map[string]any{
+		"schema":                 SchemaPinnedManifestV2,
+		"witness":                "symbol_receipts",
+		"symbol_receipts_blake3": Blake3_256Hex([]byte("expected-receipts")),
+		"symbols": map[string]any{
+			"noble_add_u32": map[string]any{
+				"spec_id":         hex.EncodeToString(pkgEmptyW.SpecID[:]),
+				"artifact_blake3": Blake3_256Hex([]byte{0x89, 0xf8, 0x01, 0xf0, 0xc3}),
+				"exec_offset":     0,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal empty receipts manifest: %v", err)
+	}
+	_, err = VerifyWithPinnedManifest(npkgBytes, emptyReceiptsManifest, "x86_64-baseline")
+	assertErrCode("empty symbol_receipts witness", err, "E_NPKG_WITNESS_MISSING")
+
+	// 4. witness == "symbol_receipts" with matching witness passes; mismatched digest fails closed
+	witnessPayload := []byte(`{"schema":"noble-symbol-receipts/v1","symbols":["noble_add_u32"]}`)
+	wNpkg, wManifest := buildDemoNpkgV2Opts(t, false, witnessPayload)
+	authW, err := VerifyWithPinnedManifest(wNpkg, wManifest, "x86_64-baseline")
+	if err != nil {
+		t.Fatalf("expected valid symbol_receipts witness: %v", err)
+	}
+	if authW.TrustLevel != HonestTrustLevel || authW.LeanProofReplayed {
+		t.Fatalf("unexpected trust posture on witness-verified package")
+	}
+
+	wHex := Blake3_256Hex(witnessPayload)
+	badWChar := "1"
+	if wHex[0] == '1' {
+		badWChar = "0"
+	}
+	badWManifest := bytes.Replace(wManifest, []byte(wHex), []byte(badWChar+wHex[1:]), 1)
+	_, err = VerifyWithPinnedManifest(wNpkg, badWManifest, "x86_64-baseline")
+	assertErrCode("mismatched symbol_receipts_blake3", err, "E_NPKG_WITNESS_HASH_MISMATCH")
 }

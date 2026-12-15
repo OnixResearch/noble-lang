@@ -277,9 +277,11 @@ class NpkgStructuralPackage:
     artifact_blake3: bytes
     header_blake3: bytes
     exec_text_blake3: bytes
+    witness_blake3: bytes
     exec_text: bytes
     payload: bytes
     metadata_bytes: bytes
+    witness_bytes: bytes
     symbols: Tuple[NpkgSymbol, ...]
     fat_slices: Tuple[NpkgFatSlice, ...]
 
@@ -298,7 +300,9 @@ class AuthenticatedNpkgPackage:
     package: NpkgStructuralPackage
     manifest_schema: str
     manifest_blake3_hex: str
+    target_isa: Optional[str]
     pinned_symbols: Tuple[str, ...]
+    authenticated_symbols: Tuple[NpkgSymbol, ...]
     trust_level: str = HONEST_TRUST_LEVEL
     lean_proof_replayed: bool = False
     honest_scope_notice: str = HONEST_SCOPE_NOTICE
@@ -568,9 +572,11 @@ def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
         artifact_blake3=artifact_b3,
         header_blake3=header_b3,
         exec_text_blake3=exec_text_b3,
+        witness_blake3=witness_b3,
         exec_text=exec_text_slice,
         payload=payload_slice,
         metadata_bytes=metadata_slice,
+        witness_bytes=witness_slice,
         symbols=tuple(symbols),
         fat_slices=fat_slices,
     )
@@ -647,15 +653,67 @@ def verify_npkg_with_pinned_manifest(
     if witness_mode not in (None, "none", "symbol_receipts"):
         raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"invalid witness policy `{witness_mode}`")
     if witness_mode == "symbol_receipts":
-        _decode_lower_hex32(doc.get("symbol_receipts_blake3"), "manifest.symbol_receipts_blake3")
+        expected_witness_b3 = _decode_lower_hex32(
+            doc.get("symbol_receipts_blake3"), "manifest.symbol_receipts_blake3"
+        )
+        if len(pkg.witness_bytes) == 0:
+            raise NpkgError(
+                "E_NPKG_WITNESS_MISSING",
+                "manifest requires witness=symbol_receipts but container witness section is empty",
+            )
+        if not hmac.compare_digest(blake3_256(pkg.witness_bytes), expected_witness_b3):
+            raise NpkgError(
+                "E_NPKG_WITNESS_HASH_MISMATCH",
+                "container witness BLAKE3-256 does not match manifest.symbol_receipts_blake3",
+            )
+    elif witness_mode is None:
+        if "symbol_receipts_blake3" in doc and doc["symbol_receipts_blake3"] is not None:
+            raise NpkgError(
+                "E_NPKG_PINNED_SPEC_INVALID",
+                "symbol_receipts_blake3 forbidden unless witness=symbol_receipts",
+            )
+        if len(pkg.witness_bytes) == 0:
+            raise NpkgError(
+                "E_NPKG_WITNESS_MISSING",
+                "default witness policy requires a non-empty container witness section",
+            )
     elif "symbol_receipts_blake3" in doc and doc["symbol_receipts_blake3"] is not None:
-        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", "symbol_receipts_blake3 forbidden unless witness=symbol_receipts")
+        raise NpkgError(
+            "E_NPKG_PINNED_SPEC_INVALID",
+            "symbol_receipts_blake3 forbidden unless witness=symbol_receipts",
+        )
 
     symbols_obj = doc.get("symbols")
     if not isinstance(symbols_obj, dict) or not symbols_obj:
         raise NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest `symbols` map must be non-empty")
 
+    if pkg.is_fat_multi_isa and target_isa is None:
+        raise NpkgError(
+            "E_NPKG_TARGET_ISA_REQUIRED",
+            "fat multi-ISA .npkg requires an explicit target_isa for pinned-manifest verification",
+        )
+
+    selected_symbols = [
+        s for s in pkg.symbols if (target_isa is None or s.isa == target_isa)
+    ]
+    if len(selected_symbols) != len(symbols_obj):
+        raise NpkgError(
+            "E_NPKG_PINNED_SPEC_MISSING",
+            f".npkg exports {len(selected_symbols)} symbol(s) for isa={target_isa or 'single'} "
+            f"but manifest pins {len(symbols_obj)} (exact symbol-set bijection required)",
+        )
+
+    selected_by_name: Dict[str, NpkgSymbol] = {}
+    for s in selected_symbols:
+        if s.name not in symbols_obj:
+            raise NpkgError(
+                "E_NPKG_PINNED_SPEC_MISSING",
+                f"exported .npkg symbol `{s.name}` is missing from pinned spec manifest",
+            )
+        selected_by_name[s.name] = s
+
     pinned_names: List[str] = []
+    authenticated_syms: List[NpkgSymbol] = []
     for sym_name, pin in symbols_obj.items():
         if not isinstance(pin, dict):
             raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"symbols.{sym_name} must be an object")
@@ -683,17 +741,12 @@ def verify_npkg_with_pinned_manifest(
         if not isinstance(exec_offset, int) or isinstance(exec_offset, bool) or exec_offset < 0:
             raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"symbols.{sym_name}.exec_offset must be u32")
 
-        matches = [
-            s
-            for s in pkg.symbols
-            if s.name == sym_name and (target_isa is None or s.isa == target_isa)
-        ]
-        if not matches:
+        sym = selected_by_name.get(sym_name)
+        if sym is None:
             raise NpkgError(
                 "E_NPKG_PIN_SYMBOL_MISSING",
                 f"pinned symbol `{sym_name}` (isa={target_isa or 'any'}) not present in container",
             )
-        sym = matches[0]
         if sym.exec_offset != exec_offset:
             raise NpkgError(
                 "E_NPKG_PIN_OFFSET_MISMATCH",
@@ -707,12 +760,15 @@ def verify_npkg_with_pinned_manifest(
                 f"symbol `{sym_name}` artifact_blake3 mismatch (code tampered)",
             )
         pinned_names.append(sym_name)
+        authenticated_syms.append(sym)
 
     return AuthenticatedNpkgPackage(
         package=pkg,
         manifest_schema=SCHEMA_PINNED_SPEC_MANIFEST_V2,
         manifest_blake3_hex=blake3_256_hex(manifest_json.encode("utf-8")),
+        target_isa=target_isa,
         pinned_symbols=tuple(sorted(pinned_names)),
+        authenticated_symbols=tuple(authenticated_syms),
     )
 
 
@@ -762,10 +818,10 @@ class LoadedNpkgModule:
         self._mmap: Optional[mmap.mmap] = buf
         self._base_addr = addr
         self._map_size = map_size
-        self._symbols = {
-            (s.name, s.isa): s for s in authenticated.package.symbols
+        self._target_isa = authenticated.target_isa
+        self._pinned_symbols_by_name: Dict[str, NpkgSymbol] = {
+            s.name: s for s in authenticated.authenticated_symbols
         }
-        self._symbols_by_name = {s.name: s for s in authenticated.package.symbols}
 
     def get_cfunc(
         self,
@@ -776,13 +832,17 @@ class LoadedNpkgModule:
     ) -> Any:
         if self._mmap is None:
             raise RuntimeError("LoadedNpkgModule has been closed")
-        sym = (
-            self._symbols.get((symbol_name, isa))
-            if isa is not None
-            else self._symbols_by_name.get(symbol_name)
-        )
-        if sym is None:
-            raise KeyError(f"symbol `{symbol_name}` not found in loaded .npkg")
+        if isa is not None and self._target_isa is not None and isa != self._target_isa:
+            raise NpkgError(
+                "E_NPKG_UNPINNED_SYMBOL",
+                f"symbol `{symbol_name}` requested for isa `{isa}` != authenticated target_isa `{self._target_isa}`",
+            )
+        sym = self._pinned_symbols_by_name.get(symbol_name)
+        if sym is None or (isa is not None and sym.isa != isa):
+            raise NpkgError(
+                "E_NPKG_UNPINNED_SYMBOL",
+                f"symbol `{symbol_name}` is not in the authenticated pinned symbol set",
+            )
         fn_type = ctypes.CFUNCTYPE(restype, *argtypes)
         return fn_type(self._base_addr + sym.exec_offset)
 

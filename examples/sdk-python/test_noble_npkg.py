@@ -43,24 +43,34 @@ def _build_nfat_payload(slices: List[Tuple[int, bytes]]) -> bytes:
     return bytes(out)
 
 
-def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
+def _build_demo_npkg_v2(
+    extra_x86_symbol: bool = False,
+    witness_bytes: bytes = b"",
+) -> Tuple[bytes, str, bytes]:
     """Build a real x86_64 + aarch64 fat `.npkg` v2 with live executable `noble_add_u32` bytes."""
     # x86_64 SysV ABI: `mov eax, edi; add eax, esi; ret`
     x86_code = bytes([0x89, 0xF8, 0x01, 0xF0, 0xC3])
+    # Extra x86_64 symbol (`mov eax, 7; ret`) for unpinned-symbol bijection test
+    x86_extra = bytes([0xB8, 0x07, 0x00, 0x00, 0x00, 0xC3])
     # aarch64 AAPCS64: `add w0, w0, w1; ret`
     arm_code = bytes([0x00, 0x00, 0x01, 0x0B, 0xC0, 0x03, 0x5F, 0xD6])
 
     exec_text = bytearray(sdk.NPKG_PAGE_SIZE + len(arm_code))
     exec_text[0 : len(x86_code)] = x86_code
+    if extra_x86_symbol:
+        exec_text[16 : 16 + len(x86_extra)] = x86_extra
     exec_text[sdk.NPKG_PAGE_SIZE : sdk.NPKG_PAGE_SIZE + len(arm_code)] = arm_code
     exec_text_bytes = bytes(exec_text)
 
-    symtab = b"".join(
-        [
-            _make_symtab_entry("noble_add_u32", 0, len(x86_code), 0, "x86_64-baseline"),
-            _make_symtab_entry("noble_add_u32", sdk.NPKG_PAGE_SIZE, len(arm_code), 0, "aarch64-neon"),
-        ]
-    )
+    sym_entries = [
+        _make_symtab_entry("noble_add_u32", 0, len(x86_code), 0, "x86_64-baseline"),
+        _make_symtab_entry("noble_add_u32", sdk.NPKG_PAGE_SIZE, len(arm_code), 0, "aarch64-neon"),
+    ]
+    if extra_x86_symbol:
+        sym_entries.append(
+            _make_symtab_entry("smuggled_extra_fn", 16, len(x86_extra), 0, "x86_64-baseline")
+        )
+    symtab = b"".join(sym_entries)
     metadata = b'{"schema":"npkg-fat-metadata/v1","demo":"sdk-python"}'
     nfat = _build_nfat_payload(
         [
@@ -81,6 +91,12 @@ def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
     payload_off = _align_up(len(out), sdk.NPKG_PAGE_SIZE)
     out.extend(b"\x00" * (payload_off - len(out)))
     out.extend(nfat)
+    if witness_bytes:
+        witness_off = _align_up(len(out), 8)
+        out.extend(b"\x00" * (witness_off - len(out)))
+        out.extend(witness_bytes)
+    else:
+        witness_off = 0
 
     spec_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/spec")
     contract_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/contract")
@@ -89,12 +105,14 @@ def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
     symtab_b3 = sdk.blake3_256(symtab)
     metadata_b3 = sdk.blake3_256(metadata)
     exec_b3 = sdk.blake3_256(exec_text_bytes)
+    witness_b3 = sdk.blake3_256(witness_bytes)
     empty_b3 = sdk.blake3_256(b"")
 
     flags = (
         sdk.NPKG_FLAG_HAS_EXEC_TEXT
         | sdk.NPKG_FLAG_ELF_DYN
         | sdk.NPKG_FLAG_FAT_MULTI_ISA
+        | (sdk.NPKG_FLAG_HAS_WITNESS if witness_bytes else 0)
     )
     out[0:8] = sdk.NPKG_MAGIC_V2
     struct.pack_into("<II", out, 8, sdk.NPKG_VERSION_V2, flags)
@@ -107,7 +125,7 @@ def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
         out,
         144,
         symtab_off,
-        2,
+        len(sym_entries),
         sdk.NPKG_SYMTAB_ENTRY_SIZE,
         metadata_off,
         len(metadata),
@@ -115,8 +133,8 @@ def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
         len(nfat),
         exec_text_off,
         len(exec_text_bytes),
-        0,
-        0,
+        witness_off,
+        len(witness_bytes),
         0,
         0,
         len(out),
@@ -126,12 +144,27 @@ def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
     out[288:320] = metadata_b3
     out[320:352] = payload_b3
     out[352:384] = exec_b3
-    out[384:416] = empty_b3
+    out[384:416] = witness_b3
     out[416:448] = empty_b3
     out[480:512] = sdk.blake3_256(out[: sdk.NPKG_HEADER_HASH_COVERED])
 
-    manifest = json.dumps(
-        {
+    if witness_bytes:
+        manifest_dict = {
+            "schema": sdk.SCHEMA_PINNED_SPEC_MANIFEST_V2,
+            "witness": "symbol_receipts",
+            "symbol_receipts_blake3": witness_b3.hex(),
+            "abi_id": abi_id.hex(),
+            "contract_id": contract_id.hex(),
+            "symbols": {
+                "noble_add_u32": {
+                    "spec_id": spec_id.hex(),
+                    "artifact_blake3": sdk.blake3_256_hex(x86_code),
+                    "exec_offset": 0,
+                }
+            },
+        }
+    else:
+        manifest_dict = {
             "schema": sdk.SCHEMA_PINNED_SPEC_MANIFEST_V2,
             "witness": "none",
             "abi_id": abi_id.hex(),
@@ -143,7 +176,7 @@ def _build_demo_npkg_v2() -> Tuple[bytes, str, bytes]:
                 }
             },
         }
-    )
+    manifest = json.dumps(manifest_dict)
     return bytes(out), manifest, x86_code
 
 
@@ -266,6 +299,81 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
         with self.assertRaises(sdk.NpkgError) as ctx:
             sdk.load_verified_npkg(npkg_bytes, dup_manifest, target_isa="x86_64-baseline")
         self.assertEqual(ctx.exception.code, "E_NPKG_MANIFEST_DUPLICATE_KEY")
+
+    def test_bijection_pinned_lookup_and_symbol_receipts_witness_controls(self) -> None:
+        # 1. Extra unpinned symbol in .npkg for the selected ISA MUST fail closed
+        extra_npkg, manifest_json, _ = _build_demo_npkg_v2(extra_x86_symbol=True)
+        with self.assertRaises(sdk.NpkgError) as ctx:
+            sdk.verify_npkg_with_pinned_manifest(
+                extra_npkg, manifest_json, target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx.exception.code, "E_NPKG_PINNED_SPEC_MISSING")
+
+        # 2. LoadedNpkgModule rejects unpinned symbol & wrong-ISA lookups AND resolves
+        #    default get_cfunc(name) strictly to authenticated target_isa (never overwritten by aarch64!)
+        npkg_bytes, manifest_ok, _ = _build_demo_npkg_v2()
+        if platform.machine().lower() in ("x86_64", "amd64"):
+            with sdk.load_verified_npkg(
+                npkg_bytes, manifest_ok, target_isa="x86_64-baseline"
+            ) as mod:
+                # Default lookup without isa= resolves to x86_64-baseline (offset 0), not aarch64!
+                add_default = mod.get_cfunc(
+                    "noble_add_u32", ctypes.c_uint32, [ctypes.c_uint32, ctypes.c_uint32]
+                )
+                self.assertEqual(add_default(10, 32), 42)
+                with self.assertRaises(sdk.NpkgError) as ctx_wrong_isa:
+                    mod.get_cfunc(
+                        "noble_add_u32",
+                        ctypes.c_uint32,
+                        [ctypes.c_uint32, ctypes.c_uint32],
+                        isa="aarch64-neon",
+                    )
+                self.assertEqual(ctx_wrong_isa.exception.code, "E_NPKG_UNPINNED_SYMBOL")
+                with self.assertRaises(sdk.NpkgError) as ctx_unpinned:
+                    mod.get_cfunc("unpinned_symbol", ctypes.c_uint32, [])
+                self.assertEqual(ctx_unpinned.exception.code, "E_NPKG_UNPINNED_SYMBOL")
+
+        # 3. witness == "symbol_receipts" with empty container witness MUST fail closed
+        pkg_empty_w = sdk.verify_npkg_structural(npkg_bytes)
+        x86_code = bytes([0x89, 0xF8, 0x01, 0xF0, 0xC3])
+        receipts_manifest_empty = json.dumps(
+            {
+                "schema": sdk.SCHEMA_PINNED_SPEC_MANIFEST_V2,
+                "witness": "symbol_receipts",
+                "symbol_receipts_blake3": sdk.blake3_256_hex(b"expected-receipts"),
+                "symbols": {
+                    "noble_add_u32": {
+                        "spec_id": pkg_empty_w.spec_id.hex(),
+                        "artifact_blake3": sdk.blake3_256_hex(x86_code),
+                        "exec_offset": 0,
+                    }
+                },
+            }
+        )
+        with self.assertRaises(sdk.NpkgError) as ctx_empty_w:
+            sdk.verify_npkg_with_pinned_manifest(
+                npkg_bytes, receipts_manifest_empty, target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx_empty_w.exception.code, "E_NPKG_WITNESS_MISSING")
+
+        # 4. witness == "symbol_receipts" with valid non-empty witness passes, mismatched digest fails closed
+        witness_npkg, witness_manifest, _ = _build_demo_npkg_v2(
+            witness_bytes=b'{"schema":"noble-symbol-receipts/v1","symbols":["noble_add_u32"]}'
+        )
+        auth_w = sdk.verify_npkg_with_pinned_manifest(
+            witness_npkg, witness_manifest, target_isa="x86_64-baseline"
+        )
+        self.assertEqual(auth_w.trust_level, "authenticated_pinned_code")
+        self.assertFalse(auth_w.lean_proof_replayed)
+
+        bad_w_doc = json.loads(witness_manifest)
+        orig_wb3 = bad_w_doc["symbol_receipts_blake3"]
+        bad_w_doc["symbol_receipts_blake3"] = ("1" if orig_wb3[0] == "0" else "0") + orig_wb3[1:]
+        with self.assertRaises(sdk.NpkgError) as ctx_bad_w:
+            sdk.verify_npkg_with_pinned_manifest(
+                witness_npkg, json.dumps(bad_w_doc), target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx_bad_w.exception.code, "E_NPKG_WITNESS_HASH_MISMATCH")
 
 
 if __name__ == "__main__":
