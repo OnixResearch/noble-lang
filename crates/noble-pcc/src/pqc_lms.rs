@@ -21,40 +21,19 @@ use serde::{Deserialize, Serialize};
 pub use noble_verify_core::pqc_lms::{
     canonical_approval_signing_message, canonical_receipt_signing_message,
     canonical_spec_manifest_signing_message, ct_root_eq, decode_hex, encode_hex, keccak_f1600,
-    sha3_384, sha3_512, shake256, shake256_32, LmsError, PqcLmsError, E_HSS_BAD_LEVELS,
-    E_HSS_BAD_NSP, E_HSS_BAD_PUBKEY_LEN, E_HSS_BAD_SIG_LEN, E_HSS_HEIGHT_MISMATCH, E_LMS_BAD_HEX,
+    sha3_384, sha3_512, shake256, shake256_32, HssPublicKey, HssSignature, LmsError, LmsPublicKey,
+    LmsSignature, LmsTreeHeight, PqcLmsError, E_HSS_BAD_LEVELS, E_HSS_BAD_NSP,
+    E_HSS_BAD_PUBKEY_LEN, E_HSS_BAD_SIG_LEN, E_HSS_HEIGHT_MISMATCH, E_LMS_BAD_HEX,
     E_LMS_BAD_PUBKEY_LEN, E_LMS_BAD_PUBKEY_TYPE, E_LMS_BAD_SIG_LEN, E_LMS_BAD_SIG_TYPE,
     E_LMS_MSG_TOO_LONG, E_LMS_OOB_LEAF, E_LMS_ROOT_MISMATCH,
     HSS_DOSSIER_APPROVAL_SIGNATURE_KIND_H10, HSS_DOSSIER_APPROVAL_SIGNATURE_KIND_H5,
     HSS_L2_H10_ALGORITHM_LABEL, HSS_L2_H10_SIGNATURE_BYTES, HSS_L2_H5_ALGORITHM_LABEL,
     HSS_L2_H5_SIGNATURE_BYTES, HSS_L2_LEVELS, HSS_L2_NSP, HSS_PUBKEY_BYTES, LMOTS_N, LMOTS_P,
-    LMS_APPROVAL_SIGNING_DOMAIN, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_H10_ALGORITHM_LABEL,
-    LMS_H10_MAX_LEAVES, LMS_H10_SIGNATURE_BYTES, LMS_H10_TREE_HEIGHT, LMS_MAX_LEAVES,
-    LMS_MAX_MSG_BYTES, LMS_RECEIPT_SIGNING_DOMAIN, LMS_SHAKE_M32_H10, LMS_SIG_PREFIX_BYTES,
-    LMS_SPEC_MANIFEST_DOMAIN, LMS_TREE_HEIGHT,
-};
-
-/// NIST SP 800-208 `LMS_SHAKE_M32_H5` algorithm typecode (`m = 32`, `h = 5`, `32` leaves).
-pub const LMS_SHAKE_M32_H5: u32 = 0x0000_000f;
-
-/// NIST SP 800-208 `LMOTS_SHAKE_N32_W8` algorithm typecode (`n = 32`, `w = 8`, `p = 34`, `ls = 0`).
-pub const LMOTS_SHAKE_N32_W8: u32 = 0x0000_000c;
-
-/// Exact serialized byte length of an `LMS_SHAKE_M32_H5` / `LMS_SHAKE_M32_H10` public key.
-pub const LMS_PUBKEY_BYTES: usize = 56;
-
-/// Exact serialized byte length of an `LMS_SHAKE_M32_H5 + LMOTS_SHAKE_N32_W8` signature.
-pub const LMS_SIGNATURE_BYTES: usize = 1292;
-
-/// Algorithm label emitted in `VerifiedLmsSignature` for `LMS_SHAKE_M32_H5`.
-pub const LMS_ALGORITHM_LABEL: &str = "LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8";
-
-const _: () = {
-    assert!(LMS_SHAKE_M32_H5 == core_lms::LMS_SHAKE_M32_H5);
-    assert!(LMOTS_SHAKE_N32_W8 == core_lms::LMOTS_SHAKE_N32_W8);
-    assert!(LMS_PUBKEY_BYTES == core_lms::LMS_PUBKEY_BYTES);
-    assert!(LMS_SIGNATURE_BYTES == core_lms::LMS_SIGNATURE_BYTES);
-    assert!(LMS_ALGORITHM_LABEL.len() == core_lms::LMS_ALGORITHM_LABEL.len());
+    LMOTS_SHAKE_N32_W8, LMS_ALGORITHM_LABEL, LMS_APPROVAL_SIGNING_DOMAIN,
+    LMS_DOSSIER_APPROVAL_SIGNATURE_KIND, LMS_H10_ALGORITHM_LABEL, LMS_H10_MAX_LEAVES,
+    LMS_H10_SIGNATURE_BYTES, LMS_H10_TREE_HEIGHT, LMS_MAX_LEAVES, LMS_MAX_MSG_BYTES,
+    LMS_PUBKEY_BYTES, LMS_RECEIPT_SIGNING_DOMAIN, LMS_SHAKE_M32_H10, LMS_SHAKE_M32_H5,
+    LMS_SIGNATURE_BYTES, LMS_SIG_PREFIX_BYTES, LMS_SPEC_MANIFEST_DOMAIN, LMS_TREE_HEIGHT,
 };
 
 /// Untrusted JSON wire representation of a CNSA 2.0 NIST SP 800-208 `LMS_SHAKE_M32_H5`
@@ -73,75 +52,6 @@ pub struct UntrustedLmsDossierApproval {
     pub approved_at_utc: String,
     pub signature_kind: String,
     pub lms_signature_hex: String,
-}
-
-/// Supported NIST SP 800-208 `LMS_SHAKE_M32_*` Merkle tree heights (exhaustive closed enum).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[repr(usize)]
-pub enum LmsTreeHeight {
-    /// `LMS_SHAKE_M32_H5` (`h = 5`, `32` leaves; 2-level HSS capacity `1,024`).
-    H5 = 5,
-    /// `LMS_SHAKE_M32_H10` (`h = 10`, `1,024` leaves; 2-level HSS capacity `1,048,576`).
-    H10 = 10,
-}
-
-impl LmsTreeHeight {
-    pub const fn into_core(self) -> core_lms::LmsTreeHeight {
-        match self { Self::H5 => core_lms::LmsTreeHeight::H5, Self::H10 => core_lms::LmsTreeHeight::H10 }
-    }
-    pub const fn from_core(height: core_lms::LmsTreeHeight) -> Self {
-        match height { core_lms::LmsTreeHeight::H5 => Self::H5, core_lms::LmsTreeHeight::H10 => Self::H10 }
-    }
-    pub const fn height(self) -> usize { self.into_core().height() }
-    pub const fn max_leaves(self) -> u32 { self.into_core().max_leaves() }
-    pub const fn lms_typecode(self) -> u32 { self.into_core().lms_typecode() }
-    pub const fn signature_bytes(self) -> usize { self.into_core().signature_bytes() }
-    pub const fn hss_l2_signature_bytes(self) -> usize { self.into_core().hss_l2_signature_bytes() }
-    pub const fn algorithm_label(self) -> &'static str { self.into_core().algorithm_label() }
-    pub const fn hss_l2_algorithm_label(self) -> &'static str { self.into_core().hss_l2_algorithm_label() }
-    pub const fn hss_approval_signature_kind(self) -> &'static str { self.into_core().hss_approval_signature_kind() }
-    pub const fn from_lms_typecode(lms_type: u32) -> Option<Self> {
-        match core_lms::LmsTreeHeight::from_lms_typecode(lms_type) { Some(h) => Some(Self::from_core(h)), None => None }
-    }
-}
-
-/// Validated NIST SP 800-208 `LMS_SHAKE_M32_H5` / `LMS_SHAKE_M32_H10` + `LMOTS_SHAKE_N32_W8`
-/// public key wrapping `noble_verify_core::pqc_lms::LmsPublicKey`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LmsPublicKey(core_lms::LmsPublicKey);
-
-impl LmsPublicKey {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> { core_lms::LmsPublicKey::from_bytes(bytes).map(Self) }
-    pub fn from_hex(hex: &str) -> Result<Self, LmsError> { core_lms::LmsPublicKey::from_hex(hex).map(Self) }
-    pub const fn as_core(&self) -> &core_lms::LmsPublicKey { &self.0 }
-    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.0.tree_height()) }
-    pub const fn lms_type(&self) -> u32 { self.0.lms_type() }
-    pub const fn lmots_type(&self) -> u32 { self.0.lmots_type() }
-    pub const fn tree_i(&self) -> &[u8; 16] { self.0.tree_i() }
-    pub const fn root(&self) -> &[u8; 32] { self.0.root() }
-    pub fn to_bytes(&self) -> [u8; LMS_PUBKEY_BYTES] { self.0.to_bytes() }
-    pub fn to_hex(&self) -> String { self.0.to_hex() }
-    pub fn pubkey_blake3(&self) -> [u8; 32] { self.0.pubkey_blake3() }
-}
-
-/// Validated NIST SP 800-208 `LMS_SHAKE_M32_H5` / `LMS_SHAKE_M32_H10` + `LMOTS_SHAKE_N32_W8`
-/// signature wrapping `noble_verify_core::pqc_lms::LmsSignature`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct LmsSignature(core_lms::LmsSignature);
-
-impl LmsSignature {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> { core_lms::LmsSignature::from_bytes(bytes).map(Self) }
-    pub fn from_hex(hex: &str) -> Result<Self, LmsError> { core_lms::LmsSignature::from_hex(hex).map(Self) }
-    pub const fn as_core(&self) -> &core_lms::LmsSignature { &self.0 }
-    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.0.tree_height()) }
-    pub const fn q(&self) -> u32 { self.0.q() }
-    pub const fn lmots_type(&self) -> u32 { self.0.lmots_type() }
-    pub const fn c(&self) -> &[u8; 32] { self.0.c() }
-    pub const fn y(&self) -> &[[u8; 32]; LMOTS_P] { self.0.y() }
-    pub const fn lms_type(&self) -> u32 { self.0.lms_type() }
-    pub fn path(&self) -> &[[u8; 32]] { self.0.path() }
-    pub fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
-    pub fn to_hex(&self) -> String { self.0.to_hex() }
 }
 
 /// Sealed cryptographic witness proving that an `LMS_SHAKE_M32_H5` / `H10` +
@@ -194,83 +104,18 @@ pub fn verify_lms_signature(
     sig: &LmsSignature,
     msg: &[u8],
 ) -> Result<VerifiedLmsSignature, LmsError> {
-    let verified = core_lms::verify_lms_signature(pubkey.as_core(), sig.as_core(), msg)?;
+    let verified = core_lms::verify_lms_signature(pubkey, sig, msg)?;
     Ok(VerifiedLmsSignature::from_core(&verified))
 }
 
-/// Validated RFC 8554 §6 2-level HSS (`L = 2`) root public key (`u32be(2) || top_pk[56]`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HssPublicKey {
-    inner: core_lms::HssPublicKey,
-    top_pk: LmsPublicKey,
-}
-
-impl HssPublicKey {
-    fn from_core(inner: core_lms::HssPublicKey) -> Self {
-        let top_pk = LmsPublicKey(inner.top_pk().clone());
-        Self { inner, top_pk }
+fn serialize_tree_height<S: serde::Serializer>(
+    height: &LmsTreeHeight,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    match height {
+        LmsTreeHeight::H5 => serializer.serialize_str("H5"),
+        LmsTreeHeight::H10 => serializer.serialize_str("H10"),
     }
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> {
-        core_lms::HssPublicKey::from_bytes(bytes).map(Self::from_core)
-    }
-    pub fn from_hex(hex: &str) -> Result<Self, PqcLmsError> {
-        core_lms::HssPublicKey::from_hex(hex).map(Self::from_core)
-    }
-    pub fn from_top_lms_pubkey(top_pk: LmsPublicKey) -> Self {
-        let inner = core_lms::HssPublicKey::from_top_lms_pubkey(top_pk.0.clone());
-        Self { inner, top_pk }
-    }
-    pub const fn as_core(&self) -> &core_lms::HssPublicKey { &self.inner }
-    pub const fn levels(&self) -> u32 { self.inner.levels() }
-    pub const fn top_pk(&self) -> &LmsPublicKey { &self.top_pk }
-    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.inner.tree_height()) }
-    pub fn to_bytes(&self) -> [u8; HSS_PUBKEY_BYTES] { self.inner.to_bytes() }
-    pub fn to_hex(&self) -> String { self.inner.to_hex() }
-    pub fn pubkey_blake3(&self) -> [u8; 32] { self.inner.pubkey_blake3() }
-}
-
-/// Validated RFC 8554 §6 2-level HSS signature.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HssSignature {
-    inner: core_lms::HssSignature,
-    signed_pub_key_sig: LmsSignature,
-    child_pk: LmsPublicKey,
-    msg_sig: LmsSignature,
-}
-
-impl HssSignature {
-    fn from_core(inner: core_lms::HssSignature) -> Self {
-        let signed_pub_key_sig = LmsSignature(inner.signed_pub_key_sig().clone());
-        let child_pk = LmsPublicKey(inner.child_pk().clone());
-        let msg_sig = LmsSignature(inner.msg_sig().clone());
-        Self { inner, signed_pub_key_sig, child_pk, msg_sig }
-    }
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> {
-        core_lms::HssSignature::from_bytes(bytes).map(Self::from_core)
-    }
-    pub fn from_hex(hex: &str) -> Result<Self, PqcLmsError> {
-        core_lms::HssSignature::from_hex(hex).map(Self::from_core)
-    }
-    pub fn from_parts(
-        signed_pub_key_sig: LmsSignature,
-        child_pk: LmsPublicKey,
-        msg_sig: LmsSignature,
-    ) -> Result<Self, PqcLmsError> {
-        let inner = core_lms::HssSignature::from_parts(
-            signed_pub_key_sig.0.clone(),
-            child_pk.0.clone(),
-            msg_sig.0.clone(),
-        )?;
-        Ok(Self { inner, signed_pub_key_sig, child_pk, msg_sig })
-    }
-    pub const fn as_core(&self) -> &core_lms::HssSignature { &self.inner }
-    pub const fn nsp(&self) -> u32 { self.inner.nsp() }
-    pub const fn signed_pub_key_sig(&self) -> &LmsSignature { &self.signed_pub_key_sig }
-    pub const fn child_pk(&self) -> &LmsPublicKey { &self.child_pk }
-    pub const fn msg_sig(&self) -> &LmsSignature { &self.msg_sig }
-    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.inner.tree_height()) }
-    pub fn to_bytes(&self) -> Vec<u8> { self.inner.to_bytes() }
-    pub fn to_hex(&self) -> String { self.inner.to_hex() }
 }
 
 /// Sealed cryptographic audit token proving that a 2-level SP 800-208 HSS signature
@@ -282,6 +127,7 @@ impl HssSignature {
 pub struct VerifiedHssAudit {
     algorithm: String,
     levels: u32,
+    #[serde(serialize_with = "serialize_tree_height")]
     tree_height: LmsTreeHeight,
     level0_leaf_q: u32,
     level1_leaf_q: u32,
@@ -314,11 +160,11 @@ pub fn verify_hss_signature(
     msg: &[u8],
     sig: &HssSignature,
 ) -> Result<VerifiedHssAudit, PqcLmsError> {
-    let audit = core_lms::verify_hss_signature(root_pk.as_core(), msg, sig.as_core())?;
+    let audit = core_lms::verify_hss_signature(root_pk, msg, sig)?;
     Ok(VerifiedHssAudit {
         algorithm: audit.algorithm().to_string(),
         levels: audit.levels(),
-        tree_height: LmsTreeHeight::from_core(audit.tree_height()),
+        tree_height: audit.tree_height(),
         level0_leaf_q: audit.level0_leaf_q(),
         level1_leaf_q: audit.level1_leaf_q(),
         root_pubkey_blake3: audit.root_pubkey_blake3().to_string(),

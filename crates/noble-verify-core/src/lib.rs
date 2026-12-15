@@ -13,6 +13,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod binary_delta_export;
 pub mod evidence;
 pub mod lean_kernel_nostd;
 pub mod linked_admission;
@@ -139,13 +140,31 @@ pub use witness_envelope::{
     MAX_STRICT_JSON_DEPTH, WITNESS_ENVELOPE_DIGEST_DOMAIN, WITNESS_ENVELOPE_SCHEMA_V1,
 };
 
+pub use binary_delta_export::{
+    compute_base_closure_blake3, decode_binary_delta_export,
+    decode_binary_delta_export_with_limit, encode_delta_from_dag, encode_delta_from_text_export,
+    seal_nld1_payload_digest, BinaryDeltaError, BinaryDeltaExport, BinaryDeltaHeader, DeltaDecl,
+    DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaNameEntry, DeltaRecRule,
+    E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DEPTH_EXCEEDED, E_DELTA_DUPLICATE_DECL,
+    E_DELTA_ENCODE_FAILED, E_DELTA_FORBIDDEN_AXIOM, E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX,
+    E_DELTA_INVALID_MAGIC, E_DELTA_INVALID_NAT_LIT, E_DELTA_INVALID_TAG, E_DELTA_INVALID_UTF8,
+    E_DELTA_LIMIT_EXCEEDED, E_DELTA_PAYLOAD_HASH_MISMATCH, E_DELTA_SHADOWS_BASE_DECL,
+    E_DELTA_TRAILING_BYTES, E_DELTA_TRUNCATED, E_DELTA_UNPINNED_NESTED_INDUCTIVE,
+    E_DELTA_UNSUPPORTED_VERSION, MAX_DELTA_DECLS, MAX_DELTA_EXPRS, MAX_DELTA_LEVELS,
+    MAX_DELTA_LIST_ITEMS, MAX_DELTA_NAMES, MAX_DELTA_RECURSION_DEPTH, MAX_DELTA_STRINGS,
+    MAX_DELTA_STRING_BYTES, MAX_DELTA_WIRE_BYTES, NLD1_BASE_CLOSURE_DIGEST_DOMAIN,
+    NLD1_HEADER_BYTES, NLD1_MAGIC, NLD1_PAYLOAD_DIGEST_DOMAIN, NLD1_SCHEMA_ID, NLD1_VERSION,
+};
 pub use lean_kernel_nostd::{
-    check_export_dag_kernel, KernelCheckLimits, NoStdKernelError, NoStdKernelReport,
-    E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL, E_KERNEL_DECL_LIMIT_EXCEEDED,
-    E_KERNEL_DEPTH_EXCEEDED, E_KERNEL_FORBIDDEN_AXIOM, E_KERNEL_FUEL_EXHAUSTED,
-    E_KERNEL_INVALID_PROJ, E_KERNEL_LEVEL_ARITY_MISMATCH, E_KERNEL_NOT_A_FUNCTION,
-    E_KERNEL_NOT_A_TYPE, E_KERNEL_THEOREM_NOT_PROP, E_KERNEL_TYPE_MISMATCH,
-    E_KERNEL_UNBOUND_BVAR, E_KERNEL_UNBOUND_LEVEL_PARAM, E_KERNEL_UNKNOWN_CONST,
+    check_export_dag_kernel, checkpoint_base_dag, checkpoint_base_env, verify_binary_delta_export,
+    verify_delta_against_base_checkpoint, BaseCheckpointRoots, BaseEnvCheckpoint,
+    BinaryDeltaKernelReport, DeltaVerifyPolicy, KernelCheckLimits, NoStdKernelError,
+    NoStdKernelReport, E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL,
+    E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_DEPTH_EXCEEDED, E_KERNEL_FORBIDDEN_AXIOM,
+    E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_INVALID_PROJ, E_KERNEL_LEVEL_ARITY_MISMATCH,
+    E_KERNEL_NOT_A_FUNCTION, E_KERNEL_NOT_A_TYPE, E_KERNEL_THEOREM_NOT_PROP,
+    E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNBOUND_BVAR, E_KERNEL_UNBOUND_LEVEL_PARAM,
+    E_KERNEL_UNKNOWN_CONST,
 };
 pub use option_b_dag::{
     audit_option_b_export_nostd, decode_hex32_strict, BinderInfo, ByteListLayout, ExportDag,

@@ -1,0 +1,2502 @@
+#![forbid(unsafe_code)]
+//! Pure `#![no_std]` + `alloc` deterministic binary Merkle-delta wire format (`NLD1` /
+//! `noble-lean-delta/v1`) for Lean 4.35 Option B proof exports.
+//!
+//! Eliminates redundant O(4,000+) base-environment NDJSON parsing and re-verification by
+//! encoding ONLY the declarations, interned strings/names, universe levels, and hash-consed
+//! expressions introduced on top of a cryptographically committed base closure
+//! (`base_closure_blake3`).
+//!
+//! TCB Invariants:
+//! - `#![forbid(unsafe_code)]`, `#![no_std]` + `alloc`, ZERO POSIX/OS/serde deps.
+//! - ZERO `#[allow(...)]`, ZERO `Deserialize`, ZERO `..` struct wildcards.
+//! - Strict topological DAG ordering on wire (`parent < i`, `child < i` -> acyclic by construction).
+//! - Domain-separated BLAKE3 (`noble-lean-delta-export/v1`) covers header + full payload.
+//! - Strict canonical LEB128 varints, hard table/depth/list caps, and zero trailing bytes.
+
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::{String, ToString},
+    vec::Vec,
+};
+use core::fmt;
+
+use crate::option_b_dag::{
+    is_canonical_decimal_nat, BinderInfo, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind,
+    ExportExpr, ExportLevel, ExportLit, ExportRecRule, QuotKind, ReducibilityHint,
+    OPTB_BASE_DECL_DIGEST_DOMAIN,
+};
+
+/// 4-byte wire magic for `noble-lean-delta/v1` binary Merkle-delta exports.
+pub const NLD1_MAGIC: [u8; 4] = *b"NLD1";
+
+/// Binary wire format version (`1`).
+pub const NLD1_VERSION: u16 = 1;
+
+/// Schema identifier string for `NLD1` binary Merkle-delta exports.
+pub const NLD1_SCHEMA_ID: &str = "noble-lean-delta/v1";
+
+/// Domain separation tag for `delta_payload_blake3` in `NLD1` headers.
+pub const NLD1_PAYLOAD_DIGEST_DOMAIN: &str = "noble-lean-delta-export/v1";
+
+/// Domain separation tag for structural `base_closure_blake3` digests.
+pub const NLD1_BASE_CLOSURE_DIGEST_DOMAIN: &str = "noble-lean-delta-base-closure/v1";
+
+/// Exact fixed byte length of the `NLD1` header:
+/// `magic[4] || version[2] || flags[2] || base_closure_blake3[32] || base_decl_count[4] ||
+///  delta_decl_count[4] || string_table_len[4] || name_table_len[4] || level_table_len[4] ||
+///  expr_table_len[4] || delta_payload_blake3[32]` = 96 bytes.
+pub const NLD1_HEADER_BYTES: usize = 96;
+
+/// Hard upper bound on total `NLD1` wire payload size (16 MiB).
+pub const MAX_DELTA_WIRE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Hard upper bound on `string_table_len`.
+pub const MAX_DELTA_STRINGS: usize = 250_000;
+
+/// Hard upper bound on any single UTF-8 string in `string_table` (1 MiB).
+pub const MAX_DELTA_STRING_BYTES: usize = 1024 * 1024;
+
+/// Hard upper bound on `name_table_len`.
+pub const MAX_DELTA_NAMES: usize = 250_000;
+
+/// Hard upper bound on `level_table_len`.
+pub const MAX_DELTA_LEVELS: usize = 250_000;
+
+/// Hard upper bound on `expr_table_len`.
+pub const MAX_DELTA_EXPRS: usize = 500_000;
+
+/// Hard upper bound on `delta_decl_count`.
+pub const MAX_DELTA_DECLS: usize = 50_000;
+
+/// Hard upper bound on any single list (`us`, `level_params`, `all`, `ctors`, `rules`).
+pub const MAX_DELTA_LIST_ITEMS: usize = 16_384;
+
+/// Hard upper bound on name, level, or expression DAG depth.
+pub const MAX_DELTA_RECURSION_DEPTH: usize = 2_048;
+
+/// Denial code: header magic does not equal `b"NLD1"`.
+pub const E_DELTA_INVALID_MAGIC: &str = "E_DELTA_INVALID_MAGIC";
+/// Denial code: header version is not `1`.
+pub const E_DELTA_UNSUPPORTED_VERSION: &str = "E_DELTA_UNSUPPORTED_VERSION";
+/// Denial code: unrecognized non-zero flags bits in header.
+pub const E_DELTA_INVALID_FLAGS: &str = "E_DELTA_INVALID_FLAGS";
+/// Denial code: wire buffer ended prematurely before all declared fields were decoded.
+pub const E_DELTA_TRUNCATED: &str = "E_DELTA_TRUNCATED";
+/// Denial code: unexpected trailing bytes remain after the final declaration record.
+pub const E_DELTA_TRAILING_BYTES: &str = "E_DELTA_TRAILING_BYTES";
+/// Denial code: recomputed domain-separated BLAKE3 disagrees with `delta_payload_blake3`.
+pub const E_DELTA_PAYLOAD_HASH_MISMATCH: &str = "E_DELTA_PAYLOAD_HASH_MISMATCH";
+/// Denial code: wire size, table count, string length, or list length exceeded hard cap.
+pub const E_DELTA_LIMIT_EXCEEDED: &str = "E_DELTA_LIMIT_EXCEEDED";
+/// Denial code: unrecognized enum discriminant tag or non-canonical varint/bool encoding.
+pub const E_DELTA_INVALID_TAG: &str = "E_DELTA_INVALID_TAG";
+/// Denial code: invalid UTF-8 or illegal Lean name segment characters.
+pub const E_DELTA_INVALID_UTF8: &str = "E_DELTA_INVALID_UTF8";
+/// Denial code: out-of-range or forward-referencing string/name/level/expr index.
+pub const E_DELTA_INVALID_INDEX: &str = "E_DELTA_INVALID_INDEX";
+/// Denial code: non-canonical or invalid `NatLit` decimal string (e.g. `"00"` or empty).
+pub const E_DELTA_INVALID_NAT_LIT: &str = "E_DELTA_INVALID_NAT_LIT";
+/// Denial code: duplicate declaration name inside delta export.
+pub const E_DELTA_DUPLICATE_DECL: &str = "E_DELTA_DUPLICATE_DECL";
+/// Denial code: delta declaration attempts to redefine/shadow a base checkpoint declaration.
+pub const E_DELTA_SHADOWS_BASE_DECL: &str = "E_DELTA_SHADOWS_BASE_DECL";
+/// Denial code: delta `base_closure_blake3` or `base_decl_count` disagrees with base checkpoint.
+pub const E_DELTA_BASE_CLOSURE_MISMATCH: &str = "E_DELTA_BASE_CLOSURE_MISMATCH";
+/// Denial code: delta declares an unpermitted axiom outside `propext`/`Classical.choice`/`Quot.sound`.
+pub const E_DELTA_FORBIDDEN_AXIOM: &str = "E_DELTA_FORBIDDEN_AXIOM";
+/// Denial code: delta declares an unpinned `num_nested != 0` inductive type.
+pub const E_DELTA_UNPINNED_NESTED_INDUCTIVE: &str = "E_DELTA_UNPINNED_NESTED_INDUCTIVE";
+/// Denial code: name/level/expression DAG depth exceeded `MAX_DELTA_RECURSION_DEPTH`.
+pub const E_DELTA_DEPTH_EXCEEDED: &str = "E_DELTA_DEPTH_EXCEEDED";
+/// Denial code: encoding from text `leanexport` or `ExportDag` failed.
+pub const E_DELTA_ENCODE_FAILED: &str = "E_DELTA_ENCODE_FAILED";
+
+const NAME_TAG_STR: u8 = 1;
+const NAME_TAG_NUM: u8 = 2;
+
+const LEVEL_TAG_SUCC: u8 = 1;
+const LEVEL_TAG_MAX: u8 = 2;
+const LEVEL_TAG_IMAX: u8 = 3;
+const LEVEL_TAG_PARAM: u8 = 4;
+
+const EXPR_TAG_BVAR: u8 = 0;
+const EXPR_TAG_SORT: u8 = 1;
+const EXPR_TAG_CONST: u8 = 2;
+const EXPR_TAG_APP: u8 = 3;
+const EXPR_TAG_LAM: u8 = 4;
+const EXPR_TAG_FORALL: u8 = 5;
+const EXPR_TAG_LET: u8 = 6;
+const EXPR_TAG_NAT_LIT: u8 = 7;
+const EXPR_TAG_STR_LIT: u8 = 8;
+const EXPR_TAG_PROJ: u8 = 9;
+
+const DECL_TAG_AXIOM: u8 = 0;
+const DECL_TAG_DEF: u8 = 1;
+const DECL_TAG_THM: u8 = 2;
+const DECL_TAG_OPAQUE: u8 = 3;
+const DECL_TAG_QUOT: u8 = 4;
+const DECL_TAG_IND: u8 = 5;
+const DECL_TAG_CTOR: u8 = 6;
+const DECL_TAG_REC: u8 = 7;
+
+const HINT_TAG_OPAQUE: u8 = 0;
+const HINT_TAG_ABBREV: u8 = 1;
+const HINT_TAG_REGULAR: u8 = 2;
+
+const QUOT_TAG_TYPE: u8 = 0;
+const QUOT_TAG_CTOR: u8 = 1;
+const QUOT_TAG_LIFT: u8 = 2;
+const QUOT_TAG_IND: u8 = 3;
+
+const BINDER_DEFAULT: u8 = 0;
+const BINDER_IMPLICIT: u8 = 1;
+const BINDER_STRICT_IMPLICIT: u8 = 2;
+const BINDER_INST_IMPLICIT: u8 = 3;
+
+/// Fail-closed error returned by `NLD1` binary Merkle-delta encoding and decoding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryDeltaError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl BinaryDeltaError {
+    pub fn new(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for BinaryDeltaError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+/// Validated fixed 96-byte header of an `NLD1` binary Merkle-delta export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BinaryDeltaHeader {
+    pub version: u16,
+    pub flags: u16,
+    pub base_closure_blake3: [u8; 32],
+    pub base_decl_count: u32,
+    pub delta_decl_count: u32,
+    pub string_table_len: u32,
+    pub name_table_len: u32,
+    pub level_table_len: u32,
+    pub expr_table_len: u32,
+    pub delta_payload_blake3: [u8; 32],
+}
+
+/// Hierarchical Lean name entry in the `NLD1` interned name table (1-based; `0` = `Anon`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeltaNameEntry {
+    Str { parent: u32, str_idx: u32 },
+    Num { parent: u32, val: u64 },
+}
+
+/// Universe level entry in the `NLD1` interned level table (1-based; `0` = `Zero`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeltaLevel {
+    Succ(u32),
+    Max(u32, u32),
+    IMax(u32, u32),
+    Param(u32),
+}
+
+/// Hash-consed Lean 4.35 expression entry in the `NLD1` expression table (0-based).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum DeltaExpr {
+    BVar(u64),
+    Sort(u32),
+    Const {
+        name: u32,
+        us: Vec<u32>,
+    },
+    App {
+        fn_expr: u32,
+        arg_expr: u32,
+    },
+    Lam {
+        binder_name: u32,
+        binder_info: u8,
+        ty: u32,
+        body: u32,
+    },
+    ForallE {
+        binder_name: u32,
+        binder_info: u8,
+        ty: u32,
+        body: u32,
+    },
+    LetE {
+        decl_name: u32,
+        ty: u32,
+        val: u32,
+        body: u32,
+        nondep: bool,
+    },
+    NatLit(u32),
+    StrLit(u32),
+    Proj {
+        type_name: u32,
+        idx: u64,
+        struct_expr: u32,
+    },
+}
+
+/// Recursor constructor reduction rule inside [`DeltaDeclDetail::Rec`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeltaRecRule {
+    pub ctor: u32,
+    pub nfields: u64,
+    pub rhs: u32,
+}
+
+/// Kind-specific metadata for a decoded [`DeltaDecl`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DeltaDeclDetail {
+    Axiom,
+    Def {
+        hints: ReducibilityHint,
+    },
+    Thm,
+    Opaque,
+    Quot {
+        quot_kind: QuotKind,
+    },
+    Ind {
+        num_params: u64,
+        num_indices: u64,
+        all: Vec<u32>,
+        ctors: Vec<u32>,
+        is_rec: bool,
+        is_reflexive: bool,
+        num_nested: u64,
+    },
+    Ctor {
+        induct: u32,
+        cidx: u64,
+        num_params: u64,
+        num_fields: u64,
+    },
+    Rec {
+        all: Vec<u32>,
+        num_params: u64,
+        num_indices: u64,
+        num_motives: u64,
+        num_minors: u64,
+        rules: Vec<DeltaRecRule>,
+        k: bool,
+    },
+}
+
+/// Decoded delta-only `ConstantInfo` declaration record inside [`BinaryDeltaExport`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeltaDecl {
+    pub name: u32,
+    pub kind: ExportDeclKind,
+    pub level_params: Vec<u32>,
+    pub type_expr: u32,
+    pub value_expr: Option<u32>,
+    pub detail: DeltaDeclDetail,
+}
+
+/// Strictly validated decoded `NLD1` binary Merkle-delta export.
+///
+/// Private fields, constructible ONLY via [`decode_binary_delta_export`] /
+/// [`decode_binary_delta_export_with_limit`]; ZERO `Deserialize`, ZERO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BinaryDeltaExport {
+    header: BinaryDeltaHeader,
+    wire_bytes_len: usize,
+    strings: Vec<String>,
+    names: Vec<DeltaNameEntry>,
+    levels: Vec<DeltaLevel>,
+    exprs: Vec<DeltaExpr>,
+    decls: Vec<DeltaDecl>,
+}
+
+impl BinaryDeltaExport {
+    pub const fn header(&self) -> &BinaryDeltaHeader {
+        &self.header
+    }
+
+    pub const fn base_closure_blake3(&self) -> [u8; 32] {
+        self.header.base_closure_blake3
+    }
+
+    pub const fn base_decl_count(&self) -> u32 {
+        self.header.base_decl_count
+    }
+
+    pub const fn delta_decl_count(&self) -> u32 {
+        self.header.delta_decl_count
+    }
+
+    pub const fn delta_payload_blake3(&self) -> [u8; 32] {
+        self.header.delta_payload_blake3
+    }
+
+    pub const fn wire_bytes_len(&self) -> usize {
+        self.wire_bytes_len
+    }
+
+    pub fn strings(&self) -> &[String] {
+        &self.strings
+    }
+
+    pub fn names(&self) -> &[DeltaNameEntry] {
+        &self.names
+    }
+
+    pub fn levels(&self) -> &[DeltaLevel] {
+        &self.levels
+    }
+
+    pub fn exprs(&self) -> &[DeltaExpr] {
+        &self.exprs
+    }
+
+    pub fn decls(&self) -> &[DeltaDecl] {
+        &self.decls
+    }
+
+    /// Format a 1-based delta name index (`0` = `""`) into exact `ExportNameArena::display` parity.
+    pub fn display_name(&self, mut name_idx: u32) -> String {
+        if name_idx == 0 {
+            return String::new();
+        }
+        let mut chain: Vec<DeltaNameEntry> = Vec::with_capacity(8);
+        let mut guard: usize = 0;
+        while name_idx != 0 && guard <= MAX_DELTA_RECURSION_DEPTH {
+            let Some(&entry) = self.names.get((name_idx.saturating_sub(1)) as usize) else {
+                break;
+            };
+            chain.push(entry);
+            name_idx = match entry {
+                DeltaNameEntry::Str { parent, str_idx: _ } => parent,
+                DeltaNameEntry::Num { parent, val: _ } => parent,
+            };
+            guard = guard.saturating_add(1);
+        }
+        chain.reverse();
+        let mut out = String::new();
+        for (i, entry) in chain.into_iter().enumerate() {
+            if i > 0 {
+                out.push('.');
+            }
+            match entry {
+                DeltaNameEntry::Str { parent: _, str_idx } => {
+                    if let Some(s) = self.strings.get(str_idx as usize) {
+                        out.push_str(s);
+                    }
+                }
+                DeltaNameEntry::Num { parent: _, val } => {
+                    out.push('#');
+                    out.push_str(&val.to_string());
+                }
+            }
+        }
+        out
+    }
+}
+
+// ============================================================================
+// 1. Deterministic Base Closure Merkle Digest (`NLD1_BASE_CLOSURE_DIGEST_DOMAIN`)
+// ============================================================================
+
+/// Compute the deterministic, export-ID-independent structural BLAKE3 digest committing to
+/// every declaration named in `base_decl_names` inside `dag`.
+///
+/// Covers EVERY field of `ExportDecl` and `ExportDeclDetail` (kind, name, level params,
+/// expression Merkle digests, reducibility hints, quotient kinds, inductive/ctor/rec metadata,
+/// and recursor reduction rule RHS digests) with ZERO `..` wildcards.
+pub fn compute_base_closure_blake3(
+    dag: &ExportDag,
+    base_decl_names: &BTreeSet<String>,
+) -> Result<[u8; 32], BinaryDeltaError> {
+    let mut name_to_id: BTreeMap<String, u32> = BTreeMap::new();
+    for &nm in dag.decl_order() {
+        let disp = dag.names().display(nm);
+        if base_decl_names.contains(&disp) {
+            name_to_id.insert(disp, nm);
+        }
+    }
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(NLD1_BASE_CLOSURE_DIGEST_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(&(base_decl_names.len() as u64).to_le_bytes());
+
+    for name_str in base_decl_names {
+        let nm = name_to_id.get(name_str).copied().ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_ENCODE_FAILED,
+                format!("base declaration `{name_str}` absent from ExportDag"),
+            )
+        })?;
+        let decl = dag.get_decl(nm).ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_ENCODE_FAILED,
+                format!("base declaration `{name_str}` missing ExportDecl record"),
+            )
+        })?;
+        hash_decl_into_closure(dag, decl, &mut hasher)?;
+    }
+
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn hash_decl_into_closure(
+    dag: &ExportDag,
+    decl: &ExportDecl,
+    hasher: &mut blake3::Hasher,
+) -> Result<(), BinaryDeltaError> {
+    let ExportDecl {
+        name,
+        kind,
+        ref level_params,
+        type_expr,
+        value_expr,
+        ref detail,
+    } = *decl;
+
+    hasher.update(OPTB_BASE_DECL_DIGEST_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(kind.as_str().as_bytes());
+    hasher.update(&[0u8]);
+    dag.names().hash_into(name, hasher);
+    hasher.update(&(level_params.len() as u64).to_le_bytes());
+    for &lp in level_params {
+        dag.names().hash_into(lp, hasher);
+    }
+
+    let ty_digest = dag.expr_merkle_digest(type_expr).map_err(|e| {
+        BinaryDeltaError::new(
+            E_DELTA_ENCODE_FAILED,
+            format!("base decl `{}` type_expr digest failed: {e}", dag.names().display(name)),
+        )
+    })?;
+    hasher.update(&ty_digest);
+
+    match value_expr {
+        Some(v) => {
+            let val_digest = dag.expr_merkle_digest(v).map_err(|e| {
+                BinaryDeltaError::new(
+                    E_DELTA_ENCODE_FAILED,
+                    format!(
+                        "base decl `{}` value_expr digest failed: {e}",
+                        dag.names().display(name)
+                    ),
+                )
+            })?;
+            hasher.update(&[1u8]);
+            hasher.update(&val_digest);
+        }
+        None => {
+            hasher.update(&[0u8]);
+        }
+    }
+
+    match *detail {
+        ExportDeclDetail::Axiom => {
+            hasher.update(b"detail:axiom\0");
+        }
+        ExportDeclDetail::Def { hints } => {
+            hasher.update(b"detail:def\0");
+            match hints {
+                ReducibilityHint::Opaque => {
+                    hasher.update(&[HINT_TAG_OPAQUE]);
+                }
+                ReducibilityHint::Abbrev => {
+                    hasher.update(&[HINT_TAG_ABBREV]);
+                }
+                ReducibilityHint::Regular(h) => {
+                    hasher.update(&[HINT_TAG_REGULAR]);
+                    hasher.update(&h.to_le_bytes());
+                }
+            }
+        }
+        ExportDeclDetail::Thm => {
+            hasher.update(b"detail:thm\0");
+        }
+        ExportDeclDetail::Opaque => {
+            hasher.update(b"detail:opaque\0");
+        }
+        ExportDeclDetail::Quot { quot_kind } => {
+            hasher.update(b"detail:quot\0");
+            let tag = match quot_kind {
+                QuotKind::Type => QUOT_TAG_TYPE,
+                QuotKind::Ctor => QUOT_TAG_CTOR,
+                QuotKind::Lift => QUOT_TAG_LIFT,
+                QuotKind::Ind => QUOT_TAG_IND,
+            };
+            hasher.update(&[tag]);
+        }
+        ExportDeclDetail::Ind {
+            num_params,
+            num_indices,
+            ref all,
+            ref ctors,
+            is_rec,
+            is_reflexive,
+            num_nested,
+        } => {
+            hasher.update(b"detail:ind\0");
+            hasher.update(&num_params.to_le_bytes());
+            hasher.update(&num_indices.to_le_bytes());
+            hasher.update(&[u8::from(is_rec), u8::from(is_reflexive)]);
+            hasher.update(&num_nested.to_le_bytes());
+            hasher.update(&(all.len() as u64).to_le_bytes());
+            for &a in all {
+                dag.names().hash_into(a, hasher);
+            }
+            hasher.update(&(ctors.len() as u64).to_le_bytes());
+            for &c in ctors {
+                dag.names().hash_into(c, hasher);
+            }
+        }
+        ExportDeclDetail::Ctor {
+            induct,
+            cidx,
+            num_params,
+            num_fields,
+        } => {
+            hasher.update(b"detail:ctor\0");
+            dag.names().hash_into(induct, hasher);
+            hasher.update(&cidx.to_le_bytes());
+            hasher.update(&num_params.to_le_bytes());
+            hasher.update(&num_fields.to_le_bytes());
+        }
+        ExportDeclDetail::Rec {
+            ref all,
+            num_params,
+            num_indices,
+            num_motives,
+            num_minors,
+            ref rules,
+            k,
+        } => {
+            hasher.update(b"detail:rec\0");
+            hasher.update(&num_params.to_le_bytes());
+            hasher.update(&num_indices.to_le_bytes());
+            hasher.update(&num_motives.to_le_bytes());
+            hasher.update(&num_minors.to_le_bytes());
+            hasher.update(&[u8::from(k)]);
+            hasher.update(&(all.len() as u64).to_le_bytes());
+            for &a in all {
+                dag.names().hash_into(a, hasher);
+            }
+            hasher.update(&(rules.len() as u64).to_le_bytes());
+            for &ExportRecRule { ctor, nfields, rhs } in rules {
+                dag.names().hash_into(ctor, hasher);
+                hasher.update(&nfields.to_le_bytes());
+                let rhs_digest = dag.expr_merkle_digest(rhs).map_err(|e| {
+                    BinaryDeltaError::new(
+                        E_DELTA_ENCODE_FAILED,
+                        format!(
+                            "base decl `{}` rec rule rhs digest failed: {e}",
+                            dag.names().display(name)
+                        ),
+                    )
+                })?;
+                hasher.update(&rhs_digest);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+// ============================================================================
+// 2. Canonical LEB128 Varint & Domain-Separated Payload Hash Helpers
+// ============================================================================
+
+fn write_var_u32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+            out.push(byte);
+        } else {
+            out.push(byte);
+            break;
+        }
+    }
+}
+
+fn write_var_u64(out: &mut Vec<u8>, mut v: u64) {
+    loop {
+        let mut byte = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            byte |= 0x80;
+            out.push(byte);
+        } else {
+            out.push(byte);
+            break;
+        }
+    }
+}
+
+fn compute_payload_blake3(header_prefix_64: &[u8], payload: &[u8]) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(NLD1_PAYLOAD_DIGEST_DOMAIN.as_bytes());
+    h.update(&[0u8]);
+    h.update(header_prefix_64);
+    h.update(payload);
+    *h.finalize().as_bytes()
+}
+
+fn encode_binder_info(bi: BinderInfo) -> u8 {
+    match bi {
+        BinderInfo::Default => BINDER_DEFAULT,
+        BinderInfo::Implicit => BINDER_IMPLICIT,
+        BinderInfo::StrictImplicit => BINDER_STRICT_IMPLICIT,
+        BinderInfo::InstImplicit => BINDER_INST_IMPLICIT,
+    }
+}
+
+fn is_valid_name_segment(s: &str) -> bool {
+    !s.is_empty() && !s.contains('.') && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
+// ============================================================================
+// 3. Deterministic Hash-Consed Encoder (`NLD1`)
+// ============================================================================
+
+struct DeltaEncoder<'a> {
+    dag: &'a ExportDag,
+    strings: Vec<String>,
+    string_intern: BTreeMap<String, u32>,
+    names: Vec<DeltaNameEntry>,
+    name_intern: BTreeMap<DeltaNameEntry, u32>,
+    dag_name_map: BTreeMap<u32, u32>,
+    levels: Vec<DeltaLevel>,
+    level_intern: BTreeMap<DeltaLevel, u32>,
+    dag_level_map: BTreeMap<u64, u32>,
+    exprs: Vec<DeltaExpr>,
+    expr_intern: BTreeMap<DeltaExpr, u32>,
+    dag_expr_map: BTreeMap<u64, u32>,
+}
+
+impl<'a> DeltaEncoder<'a> {
+    fn new(dag: &'a ExportDag) -> Self {
+        Self {
+            dag,
+            strings: Vec::with_capacity(64),
+            string_intern: BTreeMap::new(),
+            names: Vec::with_capacity(64),
+            name_intern: BTreeMap::new(),
+            dag_name_map: BTreeMap::new(),
+            levels: Vec::with_capacity(32),
+            level_intern: BTreeMap::new(),
+            dag_level_map: BTreeMap::new(),
+            exprs: Vec::with_capacity(128),
+            expr_intern: BTreeMap::new(),
+            dag_expr_map: BTreeMap::new(),
+        }
+    }
+
+    fn intern_string(&mut self, s: &str) -> Result<u32, BinaryDeltaError> {
+        if s.len() > MAX_DELTA_STRING_BYTES {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!(
+                    "string length {} exceeds MAX_DELTA_STRING_BYTES ({MAX_DELTA_STRING_BYTES})",
+                    s.len()
+                ),
+            ));
+        }
+        if let Some(&idx) = self.string_intern.get(s) {
+            return Ok(idx);
+        }
+        if self.strings.len() >= MAX_DELTA_STRINGS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("string table exceeded MAX_DELTA_STRINGS ({MAX_DELTA_STRINGS})"),
+            ));
+        }
+        let idx = u32::try_from(self.strings.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "string table index overflow")
+        })?;
+        let owned = s.to_string();
+        self.strings.push(owned.clone());
+        self.string_intern.insert(owned, idx);
+        Ok(idx)
+    }
+
+    fn intern_name_entry(&mut self, entry: DeltaNameEntry) -> Result<u32, BinaryDeltaError> {
+        if let Some(&idx) = self.name_intern.get(&entry) {
+            return Ok(idx);
+        }
+        if self.names.len() >= MAX_DELTA_NAMES {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("name table exceeded MAX_DELTA_NAMES ({MAX_DELTA_NAMES})"),
+            ));
+        }
+        // 1-based index (0 is implicit Anon)
+        let idx = u32::try_from(self.names.len().saturating_add(1)).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "name table index overflow")
+        })?;
+        self.names.push(entry);
+        self.name_intern.insert(entry, idx);
+        Ok(idx)
+    }
+
+    fn encode_name(&mut self, dag_name: u32) -> Result<u32, BinaryDeltaError> {
+        if dag_name == 0 {
+            return Ok(0);
+        }
+        if let Some(&idx) = self.dag_name_map.get(&dag_name) {
+            return Ok(idx);
+        }
+        let disp = self.dag.names().display(dag_name);
+        if disp.is_empty() {
+            return Ok(0);
+        }
+        let mut parent: u32 = 0;
+        let mut seg_count: usize = 0;
+        for seg in disp.split('.') {
+            seg_count = seg_count.saturating_add(1);
+            if seg_count > MAX_DELTA_RECURSION_DEPTH {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_DEPTH_EXCEEDED,
+                    format!("name `{disp}` exceeds MAX_DELTA_RECURSION_DEPTH"),
+                ));
+            }
+            let entry = if let Some(num_str) = seg.strip_prefix('#') {
+                if is_canonical_decimal_nat(num_str) {
+                    if let Ok(val) = num_str.parse::<u64>() {
+                        DeltaNameEntry::Num { parent, val }
+                    } else {
+                        let str_idx = self.intern_string(seg)?;
+                        DeltaNameEntry::Str { parent, str_idx }
+                    }
+                } else {
+                    if !is_valid_name_segment(seg) {
+                        return Err(BinaryDeltaError::new(
+                            E_DELTA_INVALID_UTF8,
+                            format!("illegal name segment `{seg}` in `{disp}`"),
+                        ));
+                    }
+                    let str_idx = self.intern_string(seg)?;
+                    DeltaNameEntry::Str { parent, str_idx }
+                }
+            } else {
+                if !is_valid_name_segment(seg) {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_UTF8,
+                        format!("illegal name segment `{seg}` in `{disp}`"),
+                    ));
+                }
+                let str_idx = self.intern_string(seg)?;
+                DeltaNameEntry::Str { parent, str_idx }
+            };
+            parent = self.intern_name_entry(entry)?;
+        }
+        self.dag_name_map.insert(dag_name, parent);
+        Ok(parent)
+    }
+
+    fn intern_level(&mut self, lvl: DeltaLevel) -> Result<u32, BinaryDeltaError> {
+        if let Some(&idx) = self.level_intern.get(&lvl) {
+            return Ok(idx);
+        }
+        if self.levels.len() >= MAX_DELTA_LEVELS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("level table exceeded MAX_DELTA_LEVELS ({MAX_DELTA_LEVELS})"),
+            ));
+        }
+        // 1-based index (0 is implicit Zero)
+        let idx = u32::try_from(self.levels.len().saturating_add(1)).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "level table index overflow")
+        })?;
+        self.levels.push(lvl);
+        self.level_intern.insert(lvl, idx);
+        Ok(idx)
+    }
+
+    fn encode_level(&mut self, export_id: u64, depth: usize) -> Result<u32, BinaryDeltaError> {
+        if depth > MAX_DELTA_RECURSION_DEPTH {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DEPTH_EXCEEDED,
+                "universe level encoding depth exceeded",
+            ));
+        }
+        if let Some(&idx) = self.dag_level_map.get(&export_id) {
+            return Ok(idx);
+        }
+        let raw = self.dag.get_level(export_id).ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_ENCODE_FAILED,
+                format!("dangling universe level id {export_id}"),
+            )
+        })?;
+        let idx = match raw {
+            ExportLevel::Zero => 0,
+            ExportLevel::Succ(a) => {
+                let ea = self.encode_level(a, depth.saturating_add(1))?;
+                self.intern_level(DeltaLevel::Succ(ea))?
+            }
+            ExportLevel::Max(a, b) => {
+                let ea = self.encode_level(a, depth.saturating_add(1))?;
+                let eb = self.encode_level(b, depth.saturating_add(1))?;
+                self.intern_level(DeltaLevel::Max(ea, eb))?
+            }
+            ExportLevel::IMax(a, b) => {
+                let ea = self.encode_level(a, depth.saturating_add(1))?;
+                let eb = self.encode_level(b, depth.saturating_add(1))?;
+                self.intern_level(DeltaLevel::IMax(ea, eb))?
+            }
+            ExportLevel::Param(nm) => {
+                let en = self.encode_name(nm)?;
+                if en == 0 {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        "universe level param cannot be Name.anonymous",
+                    ));
+                }
+                self.intern_level(DeltaLevel::Param(en))?
+            }
+        };
+        self.dag_level_map.insert(export_id, idx);
+        Ok(idx)
+    }
+
+    fn intern_expr(&mut self, expr: DeltaExpr) -> Result<u32, BinaryDeltaError> {
+        if let Some(&idx) = self.expr_intern.get(&expr) {
+            return Ok(idx);
+        }
+        if self.exprs.len() >= MAX_DELTA_EXPRS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("expr table exceeded MAX_DELTA_EXPRS ({MAX_DELTA_EXPRS})"),
+            ));
+        }
+        let idx = u32::try_from(self.exprs.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "expr table index overflow")
+        })?;
+        self.exprs.push(expr.clone());
+        self.expr_intern.insert(expr, idx);
+        Ok(idx)
+    }
+
+    fn encode_expr(&mut self, export_id: u64, depth: usize) -> Result<u32, BinaryDeltaError> {
+        if depth > MAX_DELTA_RECURSION_DEPTH {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DEPTH_EXCEEDED,
+                "expression encoding depth exceeded",
+            ));
+        }
+        if let Some(&idx) = self.dag_expr_map.get(&export_id) {
+            return Ok(idx);
+        }
+        let raw = self.dag.get_expr(export_id).ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_ENCODE_FAILED,
+                format!("dangling expression id {export_id}"),
+            )
+        })?;
+        let idx = match raw {
+            ExportExpr::MData { inner } => {
+                self.encode_expr(*inner, depth.saturating_add(1))?
+            }
+            ExportExpr::BVar(v) => self.intern_expr(DeltaExpr::BVar(*v))?,
+            ExportExpr::Sort(lid) => {
+                let el = self.encode_level(*lid, 0)?;
+                self.intern_expr(DeltaExpr::Sort(el))?
+            }
+            ExportExpr::Const { name, us } => {
+                if us.len() > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "const universe list exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let en = self.encode_name(*name)?;
+                if en == 0 {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        "const name cannot be Name.anonymous",
+                    ));
+                }
+                let mut eus = Vec::with_capacity(us.len());
+                for &u in us {
+                    eus.push(self.encode_level(u, 0)?);
+                }
+                self.intern_expr(DeltaExpr::Const { name: en, us: eus })?
+            }
+            ExportExpr::App { fn_expr, arg_expr } => {
+                let ef = self.encode_expr(*fn_expr, depth.saturating_add(1))?;
+                let ea = self.encode_expr(*arg_expr, depth.saturating_add(1))?;
+                self.intern_expr(DeltaExpr::App {
+                    fn_expr: ef,
+                    arg_expr: ea,
+                })?
+            }
+            ExportExpr::Lam {
+                binder_name,
+                binder_info,
+                ty,
+                body,
+            } => {
+                let en = self.encode_name(*binder_name)?;
+                let et = self.encode_expr(*ty, depth.saturating_add(1))?;
+                let eb = self.encode_expr(*body, depth.saturating_add(1))?;
+                self.intern_expr(DeltaExpr::Lam {
+                    binder_name: en,
+                    binder_info: encode_binder_info(*binder_info),
+                    ty: et,
+                    body: eb,
+                })?
+            }
+            ExportExpr::ForallE {
+                binder_name,
+                binder_info,
+                ty,
+                body,
+            } => {
+                let en = self.encode_name(*binder_name)?;
+                let et = self.encode_expr(*ty, depth.saturating_add(1))?;
+                let eb = self.encode_expr(*body, depth.saturating_add(1))?;
+                self.intern_expr(DeltaExpr::ForallE {
+                    binder_name: en,
+                    binder_info: encode_binder_info(*binder_info),
+                    ty: et,
+                    body: eb,
+                })?
+            }
+            ExportExpr::LetE {
+                decl_name,
+                ty,
+                val,
+                body,
+                nondep,
+            } => {
+                let en = self.encode_name(*decl_name)?;
+                let et = self.encode_expr(*ty, depth.saturating_add(1))?;
+                let ev = self.encode_expr(*val, depth.saturating_add(1))?;
+                let eb = self.encode_expr(*body, depth.saturating_add(1))?;
+                self.intern_expr(DeltaExpr::LetE {
+                    decl_name: en,
+                    ty: et,
+                    val: ev,
+                    body: eb,
+                    nondep: *nondep,
+                })?
+            }
+            ExportExpr::Lit(ExportLit::NatVal(s)) => {
+                if !is_canonical_decimal_nat(s) {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_NAT_LIT,
+                        format!("non-canonical natVal `{s}`"),
+                    ));
+                }
+                let si = self.intern_string(s)?;
+                self.intern_expr(DeltaExpr::NatLit(si))?
+            }
+            ExportExpr::Lit(ExportLit::StrVal(s)) => {
+                let si = self.intern_string(s)?;
+                self.intern_expr(DeltaExpr::StrLit(si))?
+            }
+            ExportExpr::Proj {
+                type_name,
+                idx,
+                struct_expr,
+            } => {
+                let en = self.encode_name(*type_name)?;
+                if en == 0 {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        "proj typeName cannot be Name.anonymous",
+                    ));
+                }
+                let es = self.encode_expr(*struct_expr, depth.saturating_add(1))?;
+                self.intern_expr(DeltaExpr::Proj {
+                    type_name: en,
+                    idx: *idx,
+                    struct_expr: es,
+                })?
+            }
+        };
+        self.dag_expr_map.insert(export_id, idx);
+        Ok(idx)
+    }
+
+    fn encode_decl(&mut self, decl: &ExportDecl) -> Result<DeltaDecl, BinaryDeltaError> {
+        let ExportDecl {
+            name,
+            kind,
+            ref level_params,
+            type_expr,
+            value_expr,
+            ref detail,
+        } = *decl;
+
+        if level_params.len() > MAX_DELTA_LIST_ITEMS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                "declaration level_params exceeds MAX_DELTA_LIST_ITEMS",
+            ));
+        }
+
+        let en = self.encode_name(name)?;
+        if en == 0 {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_INVALID_INDEX,
+                "declaration name cannot be Name.anonymous",
+            ));
+        }
+        let mut elps = Vec::with_capacity(level_params.len());
+        for &lp in level_params {
+            let elp = self.encode_name(lp)?;
+            if elp == 0 {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_INDEX,
+                    "levelParam name cannot be Name.anonymous",
+                ));
+            }
+            elps.push(elp);
+        }
+        let ety = self.encode_expr(type_expr, 0)?;
+        let eval = match value_expr {
+            Some(v) => Some(self.encode_expr(v, 0)?),
+            None => None,
+        };
+
+        let ddetail = match *detail {
+            ExportDeclDetail::Axiom => DeltaDeclDetail::Axiom,
+            ExportDeclDetail::Def { hints } => DeltaDeclDetail::Def { hints },
+            ExportDeclDetail::Thm => DeltaDeclDetail::Thm,
+            ExportDeclDetail::Opaque => DeltaDeclDetail::Opaque,
+            ExportDeclDetail::Quot { quot_kind } => DeltaDeclDetail::Quot { quot_kind },
+            ExportDeclDetail::Ind {
+                num_params,
+                num_indices,
+                ref all,
+                ref ctors,
+                is_rec,
+                is_reflexive,
+                num_nested,
+            } => {
+                if all.len() > MAX_DELTA_LIST_ITEMS || ctors.len() > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "inductive all/ctors exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let mut eall = Vec::with_capacity(all.len());
+                for &a in all {
+                    eall.push(self.encode_name(a)?);
+                }
+                let mut ectors = Vec::with_capacity(ctors.len());
+                for &c in ctors {
+                    ectors.push(self.encode_name(c)?);
+                }
+                DeltaDeclDetail::Ind {
+                    num_params,
+                    num_indices,
+                    all: eall,
+                    ctors: ectors,
+                    is_rec,
+                    is_reflexive,
+                    num_nested,
+                }
+            }
+            ExportDeclDetail::Ctor {
+                induct,
+                cidx,
+                num_params,
+                num_fields,
+            } => DeltaDeclDetail::Ctor {
+                induct: self.encode_name(induct)?,
+                cidx,
+                num_params,
+                num_fields,
+            },
+            ExportDeclDetail::Rec {
+                ref all,
+                num_params,
+                num_indices,
+                num_motives,
+                num_minors,
+                ref rules,
+                k,
+            } => {
+                if all.len() > MAX_DELTA_LIST_ITEMS || rules.len() > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "recursor all/rules exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let mut eall = Vec::with_capacity(all.len());
+                for &a in all {
+                    eall.push(self.encode_name(a)?);
+                }
+                let mut erules = Vec::with_capacity(rules.len());
+                for &ExportRecRule { ctor, nfields, rhs } in rules {
+                    erules.push(DeltaRecRule {
+                        ctor: self.encode_name(ctor)?,
+                        nfields,
+                        rhs: self.encode_expr(rhs, 0)?,
+                    });
+                }
+                DeltaDeclDetail::Rec {
+                    all: eall,
+                    num_params,
+                    num_indices,
+                    num_motives,
+                    num_minors,
+                    rules: erules,
+                    k,
+                }
+            }
+        };
+
+        Ok(DeltaDecl {
+            name: en,
+            kind,
+            level_params: elps,
+            type_expr: ety,
+            value_expr: eval,
+            detail: ddetail,
+        })
+    }
+
+    fn serialize(
+        &self,
+        decls: &[DeltaDecl],
+        base_decl_count: u32,
+        base_closure_blake3: [u8; 32],
+    ) -> Result<Vec<u8>, BinaryDeltaError> {
+        let delta_decl_count = u32::try_from(decls.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "delta_decl_count exceeds u32")
+        })?;
+        let string_table_len = u32::try_from(self.strings.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "string_table_len exceeds u32")
+        })?;
+        let name_table_len = u32::try_from(self.names.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "name_table_len exceeds u32")
+        })?;
+        let level_table_len = u32::try_from(self.levels.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "level_table_len exceeds u32")
+        })?;
+        let expr_table_len = u32::try_from(self.exprs.len()).map_err(|_| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "expr_table_len exceeds u32")
+        })?;
+
+        let mut payload: Vec<u8> = Vec::with_capacity(1024);
+
+        // 1. string_table
+        for s in &self.strings {
+            let slen = u32::try_from(s.len()).map_err(|_| {
+                BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "string length exceeds u32")
+            })?;
+            write_var_u32(&mut payload, slen);
+            payload.extend_from_slice(s.as_bytes());
+        }
+
+        // 2. name_table
+        for &entry in &self.names {
+            match entry {
+                DeltaNameEntry::Str { parent, str_idx } => {
+                    payload.push(NAME_TAG_STR);
+                    write_var_u32(&mut payload, parent);
+                    write_var_u32(&mut payload, str_idx);
+                }
+                DeltaNameEntry::Num { parent, val } => {
+                    payload.push(NAME_TAG_NUM);
+                    write_var_u32(&mut payload, parent);
+                    write_var_u64(&mut payload, val);
+                }
+            }
+        }
+
+        // 3. level_table
+        for &lvl in &self.levels {
+            match lvl {
+                DeltaLevel::Succ(a) => {
+                    payload.push(LEVEL_TAG_SUCC);
+                    write_var_u32(&mut payload, a);
+                }
+                DeltaLevel::Max(a, b) => {
+                    payload.push(LEVEL_TAG_MAX);
+                    write_var_u32(&mut payload, a);
+                    write_var_u32(&mut payload, b);
+                }
+                DeltaLevel::IMax(a, b) => {
+                    payload.push(LEVEL_TAG_IMAX);
+                    write_var_u32(&mut payload, a);
+                    write_var_u32(&mut payload, b);
+                }
+                DeltaLevel::Param(nm) => {
+                    payload.push(LEVEL_TAG_PARAM);
+                    write_var_u32(&mut payload, nm);
+                }
+            }
+        }
+
+        // 4. expr_table
+        for expr in &self.exprs {
+            match *expr {
+                DeltaExpr::BVar(v) => {
+                    payload.push(EXPR_TAG_BVAR);
+                    write_var_u64(&mut payload, v);
+                }
+                DeltaExpr::Sort(lid) => {
+                    payload.push(EXPR_TAG_SORT);
+                    write_var_u32(&mut payload, lid);
+                }
+                DeltaExpr::Const { name, ref us } => {
+                    payload.push(EXPR_TAG_CONST);
+                    write_var_u32(&mut payload, name);
+                    write_var_u32(&mut payload, us.len() as u32);
+                    for &u in us {
+                        write_var_u32(&mut payload, u);
+                    }
+                }
+                DeltaExpr::App { fn_expr, arg_expr } => {
+                    payload.push(EXPR_TAG_APP);
+                    write_var_u32(&mut payload, fn_expr);
+                    write_var_u32(&mut payload, arg_expr);
+                }
+                DeltaExpr::Lam {
+                    binder_name,
+                    binder_info,
+                    ty,
+                    body,
+                } => {
+                    payload.push(EXPR_TAG_LAM);
+                    write_var_u32(&mut payload, binder_name);
+                    payload.push(binder_info);
+                    write_var_u32(&mut payload, ty);
+                    write_var_u32(&mut payload, body);
+                }
+                DeltaExpr::ForallE {
+                    binder_name,
+                    binder_info,
+                    ty,
+                    body,
+                } => {
+                    payload.push(EXPR_TAG_FORALL);
+                    write_var_u32(&mut payload, binder_name);
+                    payload.push(binder_info);
+                    write_var_u32(&mut payload, ty);
+                    write_var_u32(&mut payload, body);
+                }
+                DeltaExpr::LetE {
+                    decl_name,
+                    ty,
+                    val,
+                    body,
+                    nondep,
+                } => {
+                    payload.push(EXPR_TAG_LET);
+                    write_var_u32(&mut payload, decl_name);
+                    payload.push(u8::from(nondep));
+                    write_var_u32(&mut payload, ty);
+                    write_var_u32(&mut payload, val);
+                    write_var_u32(&mut payload, body);
+                }
+                DeltaExpr::NatLit(si) => {
+                    payload.push(EXPR_TAG_NAT_LIT);
+                    write_var_u32(&mut payload, si);
+                }
+                DeltaExpr::StrLit(si) => {
+                    payload.push(EXPR_TAG_STR_LIT);
+                    write_var_u32(&mut payload, si);
+                }
+                DeltaExpr::Proj {
+                    type_name,
+                    idx,
+                    struct_expr,
+                } => {
+                    payload.push(EXPR_TAG_PROJ);
+                    write_var_u32(&mut payload, type_name);
+                    write_var_u64(&mut payload, idx);
+                    write_var_u32(&mut payload, struct_expr);
+                }
+            }
+        }
+
+        // 5. delta_decls
+        for decl in decls {
+            let DeltaDecl {
+                name,
+                kind,
+                ref level_params,
+                type_expr,
+                value_expr,
+                ref detail,
+            } = *decl;
+            let ktag = match kind {
+                ExportDeclKind::Axiom => DECL_TAG_AXIOM,
+                ExportDeclKind::Def => DECL_TAG_DEF,
+                ExportDeclKind::Thm => DECL_TAG_THM,
+                ExportDeclKind::Opaque => DECL_TAG_OPAQUE,
+                ExportDeclKind::Quot => DECL_TAG_QUOT,
+                ExportDeclKind::Ind => DECL_TAG_IND,
+                ExportDeclKind::Ctor => DECL_TAG_CTOR,
+                ExportDeclKind::Rec => DECL_TAG_REC,
+            };
+            payload.push(ktag);
+            write_var_u32(&mut payload, name);
+            write_var_u32(&mut payload, level_params.len() as u32);
+            for &lp in level_params {
+                write_var_u32(&mut payload, lp);
+            }
+            write_var_u32(&mut payload, type_expr);
+
+            match *detail {
+                DeltaDeclDetail::Axiom => {}
+                DeltaDeclDetail::Def { hints } => {
+                    let v = value_expr.ok_or_else(|| {
+                        BinaryDeltaError::new(E_DELTA_ENCODE_FAILED, "def missing value_expr")
+                    })?;
+                    write_var_u32(&mut payload, v);
+                    match hints {
+                        ReducibilityHint::Opaque => payload.push(HINT_TAG_OPAQUE),
+                        ReducibilityHint::Abbrev => payload.push(HINT_TAG_ABBREV),
+                        ReducibilityHint::Regular(h) => {
+                            payload.push(HINT_TAG_REGULAR);
+                            write_var_u32(&mut payload, h);
+                        }
+                    }
+                }
+                DeltaDeclDetail::Thm | DeltaDeclDetail::Opaque => {
+                    let v = value_expr.ok_or_else(|| {
+                        BinaryDeltaError::new(
+                            E_DELTA_ENCODE_FAILED,
+                            "thm/opaque missing value_expr",
+                        )
+                    })?;
+                    write_var_u32(&mut payload, v);
+                }
+                DeltaDeclDetail::Quot { quot_kind } => {
+                    let qtag = match quot_kind {
+                        QuotKind::Type => QUOT_TAG_TYPE,
+                        QuotKind::Ctor => QUOT_TAG_CTOR,
+                        QuotKind::Lift => QUOT_TAG_LIFT,
+                        QuotKind::Ind => QUOT_TAG_IND,
+                    };
+                    payload.push(qtag);
+                }
+                DeltaDeclDetail::Ind {
+                    num_params,
+                    num_indices,
+                    ref all,
+                    ref ctors,
+                    is_rec,
+                    is_reflexive,
+                    num_nested,
+                } => {
+                    write_var_u64(&mut payload, num_params);
+                    write_var_u64(&mut payload, num_indices);
+                    write_var_u32(&mut payload, all.len() as u32);
+                    for &a in all {
+                        write_var_u32(&mut payload, a);
+                    }
+                    write_var_u32(&mut payload, ctors.len() as u32);
+                    for &c in ctors {
+                        write_var_u32(&mut payload, c);
+                    }
+                    let ind_flags = u8::from(is_rec) | (u8::from(is_reflexive) << 1);
+                    payload.push(ind_flags);
+                    write_var_u64(&mut payload, num_nested);
+                }
+                DeltaDeclDetail::Ctor {
+                    induct,
+                    cidx,
+                    num_params,
+                    num_fields,
+                } => {
+                    write_var_u32(&mut payload, induct);
+                    write_var_u64(&mut payload, cidx);
+                    write_var_u64(&mut payload, num_params);
+                    write_var_u64(&mut payload, num_fields);
+                }
+                DeltaDeclDetail::Rec {
+                    ref all,
+                    num_params,
+                    num_indices,
+                    num_motives,
+                    num_minors,
+                    ref rules,
+                    k,
+                } => {
+                    write_var_u32(&mut payload, all.len() as u32);
+                    for &a in all {
+                        write_var_u32(&mut payload, a);
+                    }
+                    write_var_u64(&mut payload, num_params);
+                    write_var_u64(&mut payload, num_indices);
+                    write_var_u64(&mut payload, num_motives);
+                    write_var_u64(&mut payload, num_minors);
+                    payload.push(u8::from(k));
+                    write_var_u32(&mut payload, rules.len() as u32);
+                    for &DeltaRecRule { ctor, nfields, rhs } in rules {
+                        write_var_u32(&mut payload, ctor);
+                        write_var_u64(&mut payload, nfields);
+                        write_var_u32(&mut payload, rhs);
+                    }
+                }
+            }
+        }
+
+        let total_len = NLD1_HEADER_BYTES.checked_add(payload.len()).ok_or_else(|| {
+            BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "wire byte length overflow")
+        })?;
+        if total_len > MAX_DELTA_WIRE_BYTES {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("encoded wire length {total_len} exceeds MAX_DELTA_WIRE_BYTES ({MAX_DELTA_WIRE_BYTES})"),
+            ));
+        }
+
+        let mut header_prefix = [0u8; 64];
+        header_prefix[0..4].copy_from_slice(&NLD1_MAGIC);
+        header_prefix[4..6].copy_from_slice(&NLD1_VERSION.to_le_bytes());
+        header_prefix[6..8].copy_from_slice(&0u16.to_le_bytes());
+        header_prefix[8..40].copy_from_slice(&base_closure_blake3);
+        header_prefix[40..44].copy_from_slice(&base_decl_count.to_le_bytes());
+        header_prefix[44..48].copy_from_slice(&delta_decl_count.to_le_bytes());
+        header_prefix[48..52].copy_from_slice(&string_table_len.to_le_bytes());
+        header_prefix[52..56].copy_from_slice(&name_table_len.to_le_bytes());
+        header_prefix[56..60].copy_from_slice(&level_table_len.to_le_bytes());
+        header_prefix[60..64].copy_from_slice(&expr_table_len.to_le_bytes());
+
+        let payload_digest = compute_payload_blake3(&header_prefix, &payload);
+
+        let mut out = Vec::with_capacity(total_len);
+        out.extend_from_slice(&header_prefix);
+        out.extend_from_slice(&payload_digest);
+        out.extend_from_slice(&payload);
+        Ok(out)
+    }
+}
+
+/// Encode a deterministic `NLD1` binary Merkle-delta wire payload directly from an already-parsed
+/// [`ExportDag`], omitting all declarations whose canonical dotted name is in `base_decl_names`.
+pub fn encode_delta_from_dag(
+    full_dag: &ExportDag,
+    base_decl_names: &BTreeSet<String>,
+    base_closure_blake3: [u8; 32],
+) -> Result<Vec<u8>, BinaryDeltaError> {
+    let base_decl_count = u32::try_from(base_decl_names.len()).map_err(|_| {
+        BinaryDeltaError::new(E_DELTA_LIMIT_EXCEEDED, "base_decl_names count exceeds u32")
+    })?;
+    let mut enc = DeltaEncoder::new(full_dag);
+    let mut delta_decls: Vec<DeltaDecl> = Vec::new();
+    let mut seen_delta: BTreeSet<u32> = BTreeSet::new();
+
+    for &nm in full_dag.decl_order() {
+        let disp = full_dag.names().display(nm);
+        if base_decl_names.contains(&disp) {
+            continue;
+        }
+        let decl = full_dag.get_decl(nm).ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_ENCODE_FAILED,
+                format!("declaration `{disp}` absent from ExportDag"),
+            )
+        })?;
+        if delta_decls.len() >= MAX_DELTA_DECLS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("delta declaration count exceeds MAX_DELTA_DECLS ({MAX_DELTA_DECLS})"),
+            ));
+        }
+        let encoded = enc.encode_decl(decl)?;
+        if !seen_delta.insert(encoded.name) {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DUPLICATE_DECL,
+                format!("duplicate delta declaration `{disp}`"),
+            ));
+        }
+        delta_decls.push(encoded);
+    }
+
+    enc.serialize(&delta_decls, base_decl_count, base_closure_blake3)
+}
+
+/// Encode a deterministic `NLD1` binary Merkle-delta wire payload from a full Lean 4.35
+/// text `leanexport` NDJSON string, emitting ONLY declarations outside `base_decl_names`.
+pub fn encode_delta_from_text_export(
+    full_text_export: &str,
+    base_decl_names: &BTreeSet<String>,
+    base_closure_blake3: [u8; 32],
+) -> Result<Vec<u8>, BinaryDeltaError> {
+    let raw = full_text_export.as_bytes();
+    let max_text_bytes = raw.len().max(MAX_DELTA_WIRE_BYTES);
+    let dag = ExportDag::parse_ndjson(raw, max_text_bytes).map_err(|e| {
+        BinaryDeltaError::new(
+            E_DELTA_ENCODE_FAILED,
+            format!("failed to parse full text leanexport NDJSON: {e}"),
+        )
+    })?;
+    encode_delta_from_dag(&dag, base_decl_names, base_closure_blake3)
+}
+
+// ============================================================================
+// 4. Strict Bounded Zero-Serde Binary Decoder (`NLD1`)
+// ============================================================================
+
+struct WireCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> WireCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
+    }
+
+    fn read_u8(&mut self) -> Result<u8, BinaryDeltaError> {
+        let b = self.bytes.get(self.pos).copied().ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_TRUNCATED,
+                format!("unexpected EOF reading u8 at offset {}", self.pos),
+            )
+        })?;
+        self.pos = self.pos.saturating_add(1);
+        Ok(b)
+    }
+
+    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], BinaryDeltaError> {
+        let end = self.pos.checked_add(N).ok_or_else(|| {
+            BinaryDeltaError::new(E_DELTA_TRUNCATED, "offset overflow reading fixed bytes")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_TRUNCATED,
+                format!(
+                    "unexpected EOF reading {N} bytes at offset {} (len={})",
+                    self.pos,
+                    self.bytes.len()
+                ),
+            )
+        })?;
+        let mut out = [0u8; N];
+        out.copy_from_slice(slice);
+        self.pos = end;
+        Ok(out)
+    }
+
+    fn read_slice(&mut self, len: usize) -> Result<&'a [u8], BinaryDeltaError> {
+        let end = self.pos.checked_add(len).ok_or_else(|| {
+            BinaryDeltaError::new(E_DELTA_TRUNCATED, "offset overflow reading slice")
+        })?;
+        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
+            BinaryDeltaError::new(
+                E_DELTA_TRUNCATED,
+                format!(
+                    "unexpected EOF reading {len} bytes at offset {} (len={})",
+                    self.pos,
+                    self.bytes.len()
+                ),
+            )
+        })?;
+        self.pos = end;
+        Ok(slice)
+    }
+
+    fn read_bool_strict(&mut self) -> Result<bool, BinaryDeltaError> {
+        match self.read_u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            other => Err(BinaryDeltaError::new(
+                E_DELTA_INVALID_TAG,
+                format!("invalid boolean byte 0x{other:02x} (expected 0 or 1)"),
+            )),
+        }
+    }
+
+    fn read_var_u32(&mut self) -> Result<u32, BinaryDeltaError> {
+        let mut acc: u32 = 0;
+        let mut shift: u32 = 0;
+        for step in 0..5usize {
+            let b = self.read_u8()?;
+            if step == 4 && (b & 0xf0) != 0 {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    "varint u32 overflow (> 32 bits)",
+                ));
+            }
+            if step > 0 && b == 0 {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    "non-canonical overlong varint u32 encoding",
+                ));
+            }
+            acc |= u32::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(acc);
+            }
+            shift = shift.saturating_add(7);
+        }
+        Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_TAG,
+            "unterminated varint u32",
+        ))
+    }
+
+    fn read_var_u64(&mut self) -> Result<u64, BinaryDeltaError> {
+        let mut acc: u64 = 0;
+        let mut shift: u32 = 0;
+        for step in 0..10usize {
+            let b = self.read_u8()?;
+            if step == 9 && (b & 0xfe) != 0 {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    "varint u64 overflow (> 64 bits)",
+                ));
+            }
+            if step > 0 && b == 0 {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    "non-canonical overlong varint u64 encoding",
+                ));
+            }
+            acc |= u64::from(b & 0x7f) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(acc);
+            }
+            shift = shift.saturating_add(7);
+        }
+        Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_TAG,
+            "unterminated varint u64",
+        ))
+    }
+}
+
+fn check_name_idx_nonzero(idx: u32, name_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
+    if idx == 0 || idx > name_table_len {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_INDEX,
+            format!("{label} name index {idx} out of bounds (1..={name_table_len})"),
+        ));
+    }
+    Ok(idx)
+}
+
+fn check_name_idx_opt(idx: u32, name_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
+    if idx > name_table_len {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_INDEX,
+            format!("{label} name index {idx} out of bounds (0..={name_table_len})"),
+        ));
+    }
+    Ok(idx)
+}
+
+fn check_level_idx(idx: u32, level_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
+    if idx > level_table_len {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_INDEX,
+            format!("{label} level index {idx} out of bounds (0..={level_table_len})"),
+        ));
+    }
+    Ok(idx)
+}
+
+fn check_expr_idx(idx: u32, expr_table_len: u32, label: &str) -> Result<u32, BinaryDeltaError> {
+    if idx >= expr_table_len {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_INDEX,
+            format!("{label} expr index {idx} out of bounds (0..{expr_table_len})"),
+        ));
+    }
+    Ok(idx)
+}
+
+/// Strictly decode and authenticate an `NLD1` binary Merkle-delta export using default hard caps.
+pub fn decode_binary_delta_export(bytes: &[u8]) -> Result<BinaryDeltaExport, BinaryDeltaError> {
+    decode_binary_delta_export_with_limit(bytes, MAX_DELTA_WIRE_BYTES)
+}
+
+/// Strictly decode and authenticate an `NLD1` binary Merkle-delta export with an explicit
+/// `max_wire_bytes` cap (clamped to `MAX_DELTA_WIRE_BYTES`).
+pub fn decode_binary_delta_export_with_limit(
+    bytes: &[u8],
+    max_wire_bytes: usize,
+) -> Result<BinaryDeltaExport, BinaryDeltaError> {
+    let cap = max_wire_bytes.min(MAX_DELTA_WIRE_BYTES);
+    if bytes.len() > cap {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("delta wire size {} exceeds cap {cap}", bytes.len()),
+        ));
+    }
+    if bytes.len() < NLD1_HEADER_BYTES {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_TRUNCATED,
+            format!(
+                "delta wire buffer too short ({} < {NLD1_HEADER_BYTES}-byte NLD1 header)",
+                bytes.len()
+            ),
+        ));
+    }
+
+    let mut cur = WireCursor::new(bytes);
+    let magic = cur.read_exact::<4>()?;
+    if magic != NLD1_MAGIC {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_MAGIC,
+            format!("invalid binary delta magic {magic:?} (expected {:?})", NLD1_MAGIC),
+        ));
+    }
+    let version = u16::from_le_bytes(cur.read_exact::<2>()?);
+    if version != NLD1_VERSION {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_UNSUPPORTED_VERSION,
+            format!("unsupported binary delta version {version} (expected {NLD1_VERSION})"),
+        ));
+    }
+    let flags = u16::from_le_bytes(cur.read_exact::<2>()?);
+    if flags != 0 {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_INVALID_FLAGS,
+            format!("unsupported non-zero binary delta header flags 0x{flags:04x}"),
+        ));
+    }
+    let base_closure_blake3 = cur.read_exact::<32>()?;
+    let base_decl_count = u32::from_le_bytes(cur.read_exact::<4>()?);
+    let delta_decl_count = u32::from_le_bytes(cur.read_exact::<4>()?);
+    let string_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
+    let name_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
+    let level_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
+    let expr_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
+    let delta_payload_blake3 = cur.read_exact::<32>()?;
+
+    // Authenticate domain-separated BLAKE3 over header prefix (0..64) + payload (96..) BEFORE
+    // allocating any table buffers.
+    let computed_digest = compute_payload_blake3(&bytes[0..64], &bytes[NLD1_HEADER_BYTES..]);
+    if computed_digest != delta_payload_blake3 {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_PAYLOAD_HASH_MISMATCH,
+            "domain-separated BLAKE3 mismatch on NLD1 binary delta payload",
+        ));
+    }
+
+    if (delta_decl_count as usize) > MAX_DELTA_DECLS {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("delta_decl_count {delta_decl_count} exceeds MAX_DELTA_DECLS ({MAX_DELTA_DECLS})"),
+        ));
+    }
+    if (string_table_len as usize) > MAX_DELTA_STRINGS {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("string_table_len {string_table_len} exceeds MAX_DELTA_STRINGS ({MAX_DELTA_STRINGS})"),
+        ));
+    }
+    if (name_table_len as usize) > MAX_DELTA_NAMES {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("name_table_len {name_table_len} exceeds MAX_DELTA_NAMES ({MAX_DELTA_NAMES})"),
+        ));
+    }
+    if (level_table_len as usize) > MAX_DELTA_LEVELS {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("level_table_len {level_table_len} exceeds MAX_DELTA_LEVELS ({MAX_DELTA_LEVELS})"),
+        ));
+    }
+    if (expr_table_len as usize) > MAX_DELTA_EXPRS {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_LIMIT_EXCEEDED,
+            format!("expr_table_len {expr_table_len} exceeds MAX_DELTA_EXPRS ({MAX_DELTA_EXPRS})"),
+        ));
+    }
+
+    // 1. Decode string_table
+    let mut strings: Vec<String> = Vec::with_capacity((string_table_len as usize).min(cur.remaining()));
+    for idx in 0..string_table_len {
+        let slen = cur.read_var_u32()? as usize;
+        if slen > MAX_DELTA_STRING_BYTES {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("string[{idx}] length {slen} exceeds MAX_DELTA_STRING_BYTES"),
+            ));
+        }
+        let raw = cur.read_slice(slen)?;
+        let s = core::str::from_utf8(raw).map_err(|_| {
+            BinaryDeltaError::new(
+                E_DELTA_INVALID_UTF8,
+                format!("string[{idx}] is not valid UTF-8"),
+            )
+        })?;
+        strings.push(s.to_string());
+    }
+
+    // 2. Decode name_table (1-based; strict parent < cur_idx DAG order)
+    let mut names: Vec<DeltaNameEntry> = Vec::with_capacity((name_table_len as usize).min(cur.remaining()));
+    let mut name_depths: Vec<u16> = Vec::with_capacity(names.capacity());
+    for i in 1..=name_table_len {
+        let tag = cur.read_u8()?;
+        let parent = cur.read_var_u32()?;
+        if parent >= i {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_INVALID_INDEX,
+                format!("name[{i}] parent {parent} violates strict DAG order (< {i})"),
+            ));
+        }
+        let parent_depth = if parent == 0 {
+            0usize
+        } else {
+            usize::from(name_depths[(parent.saturating_sub(1)) as usize])
+        };
+        let depth = parent_depth.saturating_add(1);
+        if depth > MAX_DELTA_RECURSION_DEPTH {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DEPTH_EXCEEDED,
+                format!("name[{i}] depth {depth} exceeds MAX_DELTA_RECURSION_DEPTH"),
+            ));
+        }
+        let entry = match tag {
+            NAME_TAG_STR => {
+                let str_idx = cur.read_var_u32()?;
+                let Some(seg) = strings.get(str_idx as usize) else {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("name[{i}] string index {str_idx} out of bounds"),
+                    ));
+                };
+                if !is_valid_name_segment(seg) {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_UTF8,
+                        format!("name[{i}] contains illegal Lean name segment `{seg}`"),
+                    ));
+                }
+                DeltaNameEntry::Str { parent, str_idx }
+            }
+            NAME_TAG_NUM => {
+                let val = cur.read_var_u64()?;
+                DeltaNameEntry::Num { parent, val }
+            }
+            other => {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    format!("invalid name entry tag 0x{other:02x} at name[{i}]"),
+                ));
+            }
+        };
+        names.push(entry);
+        name_depths.push(depth as u16);
+    }
+
+    // 3. Decode level_table (1-based; strict child < i DAG order)
+    let mut levels: Vec<DeltaLevel> = Vec::with_capacity((level_table_len as usize).min(cur.remaining()));
+    let mut level_depths: Vec<u16> = Vec::with_capacity(levels.capacity());
+    let get_level_depth = |idx: u32, depths: &[u16]| -> usize {
+        if idx == 0 {
+            0
+        } else {
+            usize::from(depths[(idx.saturating_sub(1)) as usize])
+        }
+    };
+    for i in 1..=level_table_len {
+        let tag = cur.read_u8()?;
+        let (lvl, depth) = match tag {
+            LEVEL_TAG_SUCC => {
+                let a = cur.read_var_u32()?;
+                if a >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("level[{i}].succ child {a} violates strict DAG order (< {i})"),
+                    ));
+                }
+                let d = get_level_depth(a, &level_depths).saturating_add(1);
+                (DeltaLevel::Succ(a), d)
+            }
+            LEVEL_TAG_MAX => {
+                let a = cur.read_var_u32()?;
+                let b = cur.read_var_u32()?;
+                if a >= i || b >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("level[{i}].max child ({a}, {b}) violates strict DAG order (< {i})"),
+                    ));
+                }
+                let d = get_level_depth(a, &level_depths)
+                    .max(get_level_depth(b, &level_depths))
+                    .saturating_add(1);
+                (DeltaLevel::Max(a, b), d)
+            }
+            LEVEL_TAG_IMAX => {
+                let a = cur.read_var_u32()?;
+                let b = cur.read_var_u32()?;
+                if a >= i || b >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("level[{i}].imax child ({a}, {b}) violates strict DAG order (< {i})"),
+                    ));
+                }
+                let d = get_level_depth(a, &level_depths)
+                    .max(get_level_depth(b, &level_depths))
+                    .saturating_add(1);
+                (DeltaLevel::IMax(a, b), d)
+            }
+            LEVEL_TAG_PARAM => {
+                let nm = check_name_idx_nonzero(cur.read_var_u32()?, name_table_len, "level.param")?;
+                (DeltaLevel::Param(nm), 1)
+            }
+            other => {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    format!("invalid level entry tag 0x{other:02x} at level[{i}]"),
+                ));
+            }
+        };
+        if depth > MAX_DELTA_RECURSION_DEPTH {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DEPTH_EXCEEDED,
+                format!("level[{i}] depth {depth} exceeds MAX_DELTA_RECURSION_DEPTH"),
+            ));
+        }
+        levels.push(lvl);
+        level_depths.push(depth as u16);
+    }
+
+    // 4. Decode expr_table (0-based; strict child < i DAG order)
+    let mut exprs: Vec<DeltaExpr> = Vec::with_capacity((expr_table_len as usize).min(cur.remaining()));
+    let mut expr_depths: Vec<u16> = Vec::with_capacity(exprs.capacity());
+    for i in 0..expr_table_len {
+        let tag = cur.read_u8()?;
+        let (expr, depth) = match tag {
+            EXPR_TAG_BVAR => {
+                let v = cur.read_var_u64()?;
+                (DeltaExpr::BVar(v), 1usize)
+            }
+            EXPR_TAG_SORT => {
+                let lid = check_level_idx(cur.read_var_u32()?, level_table_len, "expr.sort")?;
+                (DeltaExpr::Sort(lid), 1usize)
+            }
+            EXPR_TAG_CONST => {
+                let nm = check_name_idx_nonzero(cur.read_var_u32()?, name_table_len, "expr.const")?;
+                let us_len = cur.read_var_u32()? as usize;
+                if us_len > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        format!("expr[{i}].const us_len {us_len} exceeds MAX_DELTA_LIST_ITEMS"),
+                    ));
+                }
+                let mut us = Vec::with_capacity(us_len.min(cur.remaining()));
+                for _ in 0..us_len {
+                    us.push(check_level_idx(
+                        cur.read_var_u32()?,
+                        level_table_len,
+                        "expr.const.us",
+                    )?);
+                }
+                (DeltaExpr::Const { name: nm, us }, 1usize)
+            }
+            EXPR_TAG_APP => {
+                let fn_expr = cur.read_var_u32()?;
+                let arg_expr = cur.read_var_u32()?;
+                if fn_expr >= i || arg_expr >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!(
+                            "expr[{i}].app child ({fn_expr}, {arg_expr}) violates strict DAG order (< {i})"
+                        ),
+                    ));
+                }
+                let d = usize::from(expr_depths[fn_expr as usize])
+                    .max(usize::from(expr_depths[arg_expr as usize]))
+                    .saturating_add(1);
+                (DeltaExpr::App { fn_expr, arg_expr }, d)
+            }
+            EXPR_TAG_LAM | EXPR_TAG_FORALL => {
+                let binder_name =
+                    check_name_idx_opt(cur.read_var_u32()?, name_table_len, "expr.binder")?;
+                let binder_info = cur.read_u8()?;
+                if binder_info > BINDER_INST_IMPLICIT {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_TAG,
+                        format!("invalid binder_info {binder_info} at expr[{i}]"),
+                    ));
+                }
+                let ty = cur.read_var_u32()?;
+                let body = cur.read_var_u32()?;
+                if ty >= i || body >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("expr[{i}] binder child ({ty}, {body}) violates strict DAG order (< {i})"),
+                    ));
+                }
+                let d = usize::from(expr_depths[ty as usize])
+                    .max(usize::from(expr_depths[body as usize]))
+                    .saturating_add(1);
+                let node = if tag == EXPR_TAG_LAM {
+                    DeltaExpr::Lam {
+                        binder_name,
+                        binder_info,
+                        ty,
+                        body,
+                    }
+                } else {
+                    DeltaExpr::ForallE {
+                        binder_name,
+                        binder_info,
+                        ty,
+                        body,
+                    }
+                };
+                (node, d)
+            }
+            EXPR_TAG_LET => {
+                let decl_name =
+                    check_name_idx_opt(cur.read_var_u32()?, name_table_len, "expr.let")?;
+                let nondep = cur.read_bool_strict()?;
+                let ty = cur.read_var_u32()?;
+                let val = cur.read_var_u32()?;
+                let body = cur.read_var_u32()?;
+                if ty >= i || val >= i || body >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!(
+                            "expr[{i}].let child ({ty}, {val}, {body}) violates strict DAG order (< {i})"
+                        ),
+                    ));
+                }
+                let d = usize::from(expr_depths[ty as usize])
+                    .max(usize::from(expr_depths[val as usize]))
+                    .max(usize::from(expr_depths[body as usize]))
+                    .saturating_add(1);
+                (
+                    DeltaExpr::LetE {
+                        decl_name,
+                        ty,
+                        val,
+                        body,
+                        nondep,
+                    },
+                    d,
+                )
+            }
+            EXPR_TAG_NAT_LIT => {
+                let si = cur.read_var_u32()?;
+                let Some(s) = strings.get(si as usize) else {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("expr[{i}].natLit string index {si} out of bounds"),
+                    ));
+                };
+                if !is_canonical_decimal_nat(s) {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_NAT_LIT,
+                        format!("non-canonical natLit `{s}` at expr[{i}]"),
+                    ));
+                }
+                (DeltaExpr::NatLit(si), 1usize)
+            }
+            EXPR_TAG_STR_LIT => {
+                let si = cur.read_var_u32()?;
+                if (si as usize) >= strings.len() {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!("expr[{i}].strLit string index {si} out of bounds"),
+                    ));
+                }
+                (DeltaExpr::StrLit(si), 1usize)
+            }
+            EXPR_TAG_PROJ => {
+                let type_name =
+                    check_name_idx_nonzero(cur.read_var_u32()?, name_table_len, "expr.proj")?;
+                let pidx = cur.read_var_u64()?;
+                let struct_expr = cur.read_var_u32()?;
+                if struct_expr >= i {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_INDEX,
+                        format!(
+                            "expr[{i}].proj struct_expr {struct_expr} violates strict DAG order (< {i})"
+                        ),
+                    ));
+                }
+                let d = usize::from(expr_depths[struct_expr as usize]).saturating_add(1);
+                (
+                    DeltaExpr::Proj {
+                        type_name,
+                        idx: pidx,
+                        struct_expr,
+                    },
+                    d,
+                )
+            }
+            other => {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    format!("invalid expr entry tag 0x{other:02x} at expr[{i}]"),
+                ));
+            }
+        };
+        if depth > MAX_DELTA_RECURSION_DEPTH {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DEPTH_EXCEEDED,
+                format!("expr[{i}] depth {depth} exceeds MAX_DELTA_RECURSION_DEPTH"),
+            ));
+        }
+        exprs.push(expr);
+        expr_depths.push(depth as u16);
+    }
+
+    // 5. Decode delta_decls (rejecting duplicate declaration names)
+    let mut decls: Vec<DeltaDecl> = Vec::with_capacity((delta_decl_count as usize).min(cur.remaining()));
+    let mut seen_decl_names: BTreeSet<u32> = BTreeSet::new();
+
+    for d_idx in 0..delta_decl_count {
+        let ktag = cur.read_u8()?;
+        let kind = match ktag {
+            DECL_TAG_AXIOM => ExportDeclKind::Axiom,
+            DECL_TAG_DEF => ExportDeclKind::Def,
+            DECL_TAG_THM => ExportDeclKind::Thm,
+            DECL_TAG_OPAQUE => ExportDeclKind::Opaque,
+            DECL_TAG_QUOT => ExportDeclKind::Quot,
+            DECL_TAG_IND => ExportDeclKind::Ind,
+            DECL_TAG_CTOR => ExportDeclKind::Ctor,
+            DECL_TAG_REC => ExportDeclKind::Rec,
+            other => {
+                return Err(BinaryDeltaError::new(
+                    E_DELTA_INVALID_TAG,
+                    format!("invalid decl kind tag 0x{other:02x} at decl[{d_idx}]"),
+                ));
+            }
+        };
+        let name = check_name_idx_nonzero(cur.read_var_u32()?, name_table_len, "decl.name")?;
+        if !seen_decl_names.insert(name) {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DUPLICATE_DECL,
+                format!("duplicate delta declaration name index {name}"),
+            ));
+        }
+        let lp_len = cur.read_var_u32()? as usize;
+        if lp_len > MAX_DELTA_LIST_ITEMS {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_LIMIT_EXCEEDED,
+                format!("decl[{d_idx}] level_params len {lp_len} exceeds MAX_DELTA_LIST_ITEMS"),
+            ));
+        }
+        let mut level_params = Vec::with_capacity(lp_len.min(cur.remaining()));
+        for _ in 0..lp_len {
+            level_params.push(check_name_idx_nonzero(
+                cur.read_var_u32()?,
+                name_table_len,
+                "decl.levelParam",
+            )?);
+        }
+        let type_expr = check_expr_idx(cur.read_var_u32()?, expr_table_len, "decl.type")?;
+
+        let (value_expr, detail) = match kind {
+            ExportDeclKind::Axiom => (None, DeltaDeclDetail::Axiom),
+            ExportDeclKind::Def => {
+                let v = check_expr_idx(cur.read_var_u32()?, expr_table_len, "def.value")?;
+                let hints = match cur.read_u8()? {
+                    HINT_TAG_OPAQUE => ReducibilityHint::Opaque,
+                    HINT_TAG_ABBREV => ReducibilityHint::Abbrev,
+                    HINT_TAG_REGULAR => ReducibilityHint::Regular(cur.read_var_u32()?),
+                    other => {
+                        return Err(BinaryDeltaError::new(
+                            E_DELTA_INVALID_TAG,
+                            format!("invalid def hint tag 0x{other:02x} at decl[{d_idx}]"),
+                        ));
+                    }
+                };
+                (Some(v), DeltaDeclDetail::Def { hints })
+            }
+            ExportDeclKind::Thm => {
+                let v = check_expr_idx(cur.read_var_u32()?, expr_table_len, "thm.value")?;
+                (Some(v), DeltaDeclDetail::Thm)
+            }
+            ExportDeclKind::Opaque => {
+                let v = check_expr_idx(cur.read_var_u32()?, expr_table_len, "opaque.value")?;
+                (Some(v), DeltaDeclDetail::Opaque)
+            }
+            ExportDeclKind::Quot => {
+                let quot_kind = match cur.read_u8()? {
+                    QUOT_TAG_TYPE => QuotKind::Type,
+                    QUOT_TAG_CTOR => QuotKind::Ctor,
+                    QUOT_TAG_LIFT => QuotKind::Lift,
+                    QUOT_TAG_IND => QuotKind::Ind,
+                    other => {
+                        return Err(BinaryDeltaError::new(
+                            E_DELTA_INVALID_TAG,
+                            format!("invalid quot kind tag 0x{other:02x} at decl[{d_idx}]"),
+                        ));
+                    }
+                };
+                (None, DeltaDeclDetail::Quot { quot_kind })
+            }
+            ExportDeclKind::Ind => {
+                let num_params = cur.read_var_u64()?;
+                let num_indices = cur.read_var_u64()?;
+                let all_len = cur.read_var_u32()? as usize;
+                if all_len > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "ind.all exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let mut all = Vec::with_capacity(all_len.min(cur.remaining()));
+                for _ in 0..all_len {
+                    all.push(check_name_idx_nonzero(
+                        cur.read_var_u32()?,
+                        name_table_len,
+                        "ind.all",
+                    )?);
+                }
+                let ctors_len = cur.read_var_u32()? as usize;
+                if ctors_len > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "ind.ctors exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let mut ctors = Vec::with_capacity(ctors_len.min(cur.remaining()));
+                for _ in 0..ctors_len {
+                    ctors.push(check_name_idx_nonzero(
+                        cur.read_var_u32()?,
+                        name_table_len,
+                        "ind.ctors",
+                    )?);
+                }
+                let ind_flags = cur.read_u8()?;
+                if (ind_flags & !0x03) != 0 {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_INVALID_TAG,
+                        format!("invalid ind flags byte 0x{ind_flags:02x}"),
+                    ));
+                }
+                let is_rec = (ind_flags & 0x01) != 0;
+                let is_reflexive = (ind_flags & 0x02) != 0;
+                let num_nested = cur.read_var_u64()?;
+                (
+                    None,
+                    DeltaDeclDetail::Ind {
+                        num_params,
+                        num_indices,
+                        all,
+                        ctors,
+                        is_rec,
+                        is_reflexive,
+                        num_nested,
+                    },
+                )
+            }
+            ExportDeclKind::Ctor => {
+                let induct =
+                    check_name_idx_nonzero(cur.read_var_u32()?, name_table_len, "ctor.induct")?;
+                let cidx = cur.read_var_u64()?;
+                let num_params = cur.read_var_u64()?;
+                let num_fields = cur.read_var_u64()?;
+                (
+                    None,
+                    DeltaDeclDetail::Ctor {
+                        induct,
+                        cidx,
+                        num_params,
+                        num_fields,
+                    },
+                )
+            }
+            ExportDeclKind::Rec => {
+                let all_len = cur.read_var_u32()? as usize;
+                if all_len > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "rec.all exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let mut all = Vec::with_capacity(all_len.min(cur.remaining()));
+                for _ in 0..all_len {
+                    all.push(check_name_idx_nonzero(
+                        cur.read_var_u32()?,
+                        name_table_len,
+                        "rec.all",
+                    )?);
+                }
+                let num_params = cur.read_var_u64()?;
+                let num_indices = cur.read_var_u64()?;
+                let num_motives = cur.read_var_u64()?;
+                let num_minors = cur.read_var_u64()?;
+                let k = cur.read_bool_strict()?;
+                let rules_len = cur.read_var_u32()? as usize;
+                if rules_len > MAX_DELTA_LIST_ITEMS {
+                    return Err(BinaryDeltaError::new(
+                        E_DELTA_LIMIT_EXCEEDED,
+                        "rec.rules exceeds MAX_DELTA_LIST_ITEMS",
+                    ));
+                }
+                let mut rules = Vec::with_capacity(rules_len.min(cur.remaining()));
+                for _ in 0..rules_len {
+                    let ctor = check_name_idx_nonzero(
+                        cur.read_var_u32()?,
+                        name_table_len,
+                        "rec.rule.ctor",
+                    )?;
+                    let nfields = cur.read_var_u64()?;
+                    let rhs =
+                        check_expr_idx(cur.read_var_u32()?, expr_table_len, "rec.rule.rhs")?;
+                    rules.push(DeltaRecRule { ctor, nfields, rhs });
+                }
+                (
+                    None,
+                    DeltaDeclDetail::Rec {
+                        all,
+                        num_params,
+                        num_indices,
+                        num_motives,
+                        num_minors,
+                        rules,
+                        k,
+                    },
+                )
+            }
+        };
+
+        decls.push(DeltaDecl {
+            name,
+            kind,
+            level_params,
+            type_expr,
+            value_expr,
+            detail,
+        });
+    }
+
+    if cur.pos != bytes.len() {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_TRAILING_BYTES,
+            format!(
+                "unexpected {} trailing byte(s) after NLD1 payload",
+                bytes.len().saturating_sub(cur.pos)
+            ),
+        ));
+    }
+
+    let decoded = BinaryDeltaExport {
+        header: BinaryDeltaHeader {
+            version,
+            flags,
+            base_closure_blake3,
+            base_decl_count,
+            delta_decl_count,
+            string_table_len,
+            name_table_len,
+            level_table_len,
+            expr_table_len,
+            delta_payload_blake3,
+        },
+        wire_bytes_len: bytes.len(),
+        strings,
+        names,
+        levels,
+        exprs,
+        decls,
+    };
+
+    // Also guard against distinct name_table entries rendering to identical dotted names
+    // (collision defense).
+    let mut seen_display_names: BTreeSet<String> = BTreeSet::new();
+    for decl in &decoded.decls {
+        let disp = decoded.display_name(decl.name);
+        if !seen_display_names.insert(disp.clone()) {
+            return Err(BinaryDeltaError::new(
+                E_DELTA_DUPLICATE_DECL,
+                format!("duplicate delta declaration display name `{disp}`"),
+            ));
+        }
+    }
+
+    Ok(decoded)
+}
+
+/// Helper to recompute and rewrite `delta_payload_blake3` on an `NLD1` wire buffer (test/tooling
+/// utility for constructing structurally mutated negative controls whose outer hash is valid).
+pub fn seal_nld1_payload_digest(wire: &mut [u8]) -> Result<[u8; 32], BinaryDeltaError> {
+    if wire.len() < NLD1_HEADER_BYTES {
+        return Err(BinaryDeltaError::new(
+            E_DELTA_TRUNCATED,
+            "buffer shorter than NLD1_HEADER_BYTES",
+        ));
+    }
+    let digest = compute_payload_blake3(&wire[0..64], &wire[NLD1_HEADER_BYTES..]);
+    wire[64..96].copy_from_slice(&digest);
+    Ok(digest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_synthetic_delta_and_wire_guards() {
+        let text = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseProp\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"DeltaThm\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"forallE\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":0}}\n",
+            "{\"ie\":3,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":0}}\n",
+            "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":2}}\n",
+            "{\"ie\":4,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":2,\"type\":4,\"value\":3}}\n"
+        );
+        let dag = ExportDag::parse_ndjson(text.as_bytes(), 1024 * 1024).expect("parse text");
+        let mut base_names = BTreeSet::new();
+        base_names.insert("BaseProp".to_string());
+        let base_hash = compute_base_closure_blake3(&dag, &base_names).expect("base hash");
+
+        let wire =
+            encode_delta_from_text_export(text, &base_names, base_hash).expect("encode delta");
+        assert!(wire.len() < text.len());
+
+        let decoded = decode_binary_delta_export(&wire).expect("decode delta");
+        assert_eq!(decoded.base_closure_blake3(), base_hash);
+        assert_eq!(decoded.base_decl_count(), 1);
+        assert_eq!(decoded.delta_decl_count(), 1);
+        assert_eq!(decoded.display_name(decoded.decls()[0].name), "DeltaThm");
+
+        // 1-bit tamper fails closed with E_DELTA_PAYLOAD_HASH_MISMATCH
+        let mut bad = wire.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 0x01;
+        assert_eq!(
+            decode_binary_delta_export(&bad).unwrap_err().code,
+            E_DELTA_PAYLOAD_HASH_MISMATCH
+        );
+
+        // Trailing garbage byte (even with resealed digest) fails closed with E_DELTA_TRAILING_BYTES
+        let mut trailing = wire.clone();
+        trailing.push(0x00);
+        seal_nld1_payload_digest(&mut trailing).expect("reseal");
+        assert_eq!(
+            decode_binary_delta_export(&trailing).unwrap_err().code,
+            E_DELTA_TRAILING_BYTES
+        );
+
+        // Truncated wire (with resealed digest) fails closed with E_DELTA_TRUNCATED
+        let mut trunc = wire[..wire.len() - 1].to_vec();
+        seal_nld1_payload_digest(&mut trunc).expect("reseal");
+        assert_eq!(
+            decode_binary_delta_export(&trunc).unwrap_err().code,
+            E_DELTA_TRUNCATED
+        );
+    }
+}
