@@ -1,0 +1,52 @@
+= Vault #49 — `.npkg` Proof-Carrying Derivations (Embedded Recipes, Compact Witnesses, Semantic Upgrade Gate & Thin Mantle Slices)
+:scope: noble
+:status: verified
+:date: 2026-12-15
+:commits: 9d354aeb, 46a90bef, 262b2c0a, f535e40d, fa95a2c4
+
+== 1. Summary
+
+Integrated Proof-Carrying Derivations (`NobleRecipeV1`, 4-layer semantic early-cutoff, and Lean-proved rewrite traces from Vault #48) directly into `.npkg` containers across `noble-verify-core`, `tools/noble-pack`, `noble-store-core`, `noble-lower`, `noble-embed`, and the unified `noble` CLI — with zero breaking changes to `NPKG\x01`/`NPKG\x02` 512-byte headers, `NFAT` slice directory layout, or freestanding C99 `noble_npkg_core.h`.
+
+== 2. Delivered Architecture (3 Tracks, 5 Commits)
+
+1. **Track N1 (`9d354aeb`) — Pure `#![no_std]` `.npkg` Recipe Provenance, Compact Witness & Semantic Upgrade Gate (`crates/noble-verify-core/src/npkg_recipe.rs`):**
+   * `NpkgRecipeProvenanceV1` (`noble-npkg-recipe-provenance/v1`, digest domain `noble-npkg-recipe-provenance-digest/v1`) and `NpkgSliceRecipeEntry`: zero-`Deserialize` strict `mini_json` parsing, `extract_from_npkg_metadata` (`Ok(None)` on legacy `.npkg` without provenance), and `verify_against_npkg_view(&self, view, raw_npkg)` binding raw container bytes, header `contract_id`/`abi_id`/`artifact_blake3`, single-ISA v1 slice (`len == 1`), and v2 `NFAT` slice bijection (`E_NPKG_RECIPE_MISSING_SLICE`, `E_NPKG_RECIPE_EXTRA_SLICE`, `E_NPKG_RECIPE_SLICE_MISMATCH`).
+   * `NpkgCompactWitnessV1` (`noble-npkg-compact-witness/v1`, digest domain `noble-npkg-compact-witness-digest/v1`) with `ChunkedCastoreManifestRef` (Mantle castore root pointer + chunk count) and `ProvedRewriteTraceWitness` (citing Lean-proved rewrite rules with `ct_checked_final_program == true`, `step_bound_non_increasing == true`, `byte_len_after <= byte_len_before`). Hardcoded `NpkgCompactWitnessTrustRole::TransportPointerOrTraceOnly` — never grants standalone execution admission.
+   * `diff_npkg_provenance` and fail-closed `evaluate_npkg_upgrade_gate` enforcing `verify_caller_import_compatibility` across `package_recipe` and every slice, split-brain slice contract rejection (`E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE`), `ReverifyTargetAbiOnly` on `removed_isa_profiles`, and downgrade from `ReuseCachedNoReprove` on `package_recipe.expected_output_blake3` drift.
+   * Golden schema freeze & tamper regression tests added in `crates/noble-verify-core/tests/schema_freeze_v1.rs` (`8/8 PASS`).
+
+2. **Track N2 (`46a90bef`, `f535e40d`) — Standalone `#![no_std]` `noble-pack` + Mantle Castore On-Demand Materialization & Thin Per-ISA Slice Fetch:**
+   * `tools/noble-pack`: added backward-compatible optional `NpkgMetadata.recipe_provenance`, `--embed-recipe <FILE>` and `--compact-witness <FILE>` on `pack` and `fat-pack` (conflicting `--witness` + `--compact-witness` fails closed with `E_NPKG_CONFLICTING_WITNESS_FLAGS`), Linux atomic `O_NOFOLLOW` (`0x20000`) + opened-FD bounded reads, and pure `#![no_std]` cryptographic BLAKE3 self-digest verification for `recipe_blake3`, `provenance_blake3`, `witness_blake3`, split-brain `expected_contract_id`, and `slice_exec_blake3` with zero new Cargo dependencies (`tools/noble-pack/Cargo.{toml,lock}` unchanged).
+   * `crates/noble-store-core/src/mantle_adapter.rs`: implemented `MantleFsStore::{put_npkg_recipe_realization, materialize_npkg_from_recipe, fetch_thin_npkg_isa_slice}` across both `MantleStoreBackend::Snix` and `MantleStoreBackend::Casita`, storing per-ISA slices + optional compact witness in `mantle/castore/<64-hex>` behind digest-bound `mantle/npkg-slices/<recipe_blake3>.json` manifests, binding outer `recipe` identities to `prov.package_recipe` and container headers, and rejecting JSON `\u006e`-escaped / truncated / duplicate-key compact witness smuggling (`crates/noble-store-core/tests/mantle_npkg_materialization.rs`, `4/4 PASS`).
+
+3. **Track N3 (`262b2c0a`, `fa95a2c4`) — Fat `.npkg` Provenance Emission, Fail-Closed `noble-embed` Upgrade Gate & Unified `noble npkg` CLI:**
+   * `crates/noble-lower/src/recipe_runner.rs`: `pack_deterministic_fat_npkg_v2_with_provenance` embeds `NpkgRecipeProvenanceV1` (both `x86_64-baseline` and `aarch64-neon` slices) + `NpkgCompactWitnessV1::ProvedRewriteTraceWitness` (`trust_role: TransportPointerOrTraceOnly`, `compiler_trust_role: "untrusted"`, `execution_admitted: false`); alpha-renamed `.nssa` yields byte-identical `.npkg` + `provenance_blake3` (`ReuseCachedNoReprove`).
+   * `crates/noble-embed/src/npkg.rs`: added pure `#![no_std]` + `alloc` `evaluate_npkg_upgrade_compatibility` and `require_hotswap_compatible_npkg_upgrade` (admits only `ReuseCachedNoReprove` or `HotSwapCallersUnaffected`, rejecting contract mismatch, header `abi_id` mutation, `removed_isa_profiles`, split-brain slices, tampered bytes, or missing provenance fail-closed before any `mmap(PROT_EXEC)`).
+   * `crates/noble-tools/src/bin/noble.rs`: registered `noble-npkg-recipe-provenance/v1` and `noble-npkg-compact-witness/v1` in `noble schemas` (`9/9` frozen schemas), and added `noble npkg diff`, `noble npkg reproduce`, and `noble npkg inspect-witness` (bounded `O_NOFOLLOW` reads, honest `execution_admitted: false`, non-zero exit on any tamper/mismatch).
+
+== 3. Adversarial Gate Closure (`gate-npkg-recipes`, `gemini-4-hydrogen-xhigh`)
+
+* **Round 1 (`VERDICT: FAIL` on `262b2c0a`):** Identified 3 P0s and 3 P1s:
+  1. **P0-1:** Split-brain multi-ISA `contract_id` bypass across `slice_recipes` vs `package_recipe`.
+  2. **P0-2:** Unbound header `contract_id`/`abi_id`/`artifact_blake3` and skipped `SingleIsaV1` empty `slice_recipes` in `verify_against_npkg_view` + unbound outer `recipe` in `MantleFsStore::put_npkg_recipe_realization`.
+  3. **P0-3:** `evaluate_npkg_upgrade_gate` ignored `removed_isa_profiles` and `package_recipe.expected_output_blake3` drift.
+  4. **P1-1:** Unbound `entry.recipe.expected_output_blake3` vs `entry.slice_exec_blake3` and empty `slice_recipes` in `noble npkg reproduce`.
+  5. **P1-2:** Substring compact-witness schema probe in `mantle_adapter.rs` vulnerable to `\u006e` JSON escape smuggling.
+  6. **P1-3:** `tools/noble-pack` symlink-metadata TOCTOU open and syntactic-only provenance/witness validation.
+* **Closure (`f535e40d`, `fa95a2c4`) & Round 2 (`VERDICT: PASS` on `fa95a2c4`):** Closed all 3 P0s and all 3 P1s with dedicated regression tests across `noble-verify-core`, `noble-store-core`, `noble-embed`, `noble-tools`, and `tools/noble-pack`; Round 2 re-audit returned `VERDICT: PASS` (`0` P0, `0` P1).
+
+== 4. Observed Verification Receipts (on `fa95a2c4`)
+
+* `nix flake check --offline -L`: **8/8 PASS (`all checks passed!`)** — all 4 Lean triple-kernel checks cached (`0` `.lean` files modified), `tcb-hygiene-and-zero-posix` PASS, `rust-tcb-lap-and-gates` PASS (`check-tcb-rule-ledger`: 31 rules / 80 symbols / 110 tests / 44 bedrock files; `lean-core-uniqueness`: 202 `.lean` files, 0 violations; `baseline-manifest --check`: 326 outcomes across 6 routes, 6 must-reject rules).
+* `./scripts/verify-verus.sh`: **532 verified, 0 errors** (`13` pinned closure artifacts, `91` obligations; `noble-pcc-core` untouched).
+* `./scripts/check-zero-posix.sh`: **7/7 PASS (`ALL_ZERO_POSIX_COMPILE_GATES_PASSED`)** across all 10 `#![no_std]` crates/tools (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`) + 3-target freestanding C99 `noble_npkg_core.h`.
+* `./scripts/check-tcb-hygiene.sh`: **12/12 PASS (`ALL_TCB_HYGIENE_GATES_PASSED`)** (`noble-pcc prod_loc=16359 <= 16463`, `AGENTS.md=14340 <= 22000`, `29/29` website `.mjs`, `0` `.olean`s, `0 #[allow]`, `#![forbid(unsafe_code)]`, `0` `Deserialize` on proof/witness types).
+* Targeted unit & integration suites: `noble-verify-core` (`52` lib + `8` `schema_freeze_v1`), `noble-store-core` (`11` lib + `4` `mantle_npkg_materialization` + `28` existing), `noble-embed` (`14` lib + `6` `npkg_recipe_upgrade` + `31` existing), `noble-lower` (`140` lib + `5` `recipe_standing_replay`), `noble-tools` (`1` lib + `11` `noble_cli_smoke`), `tools/noble-pack` with pinned Clang wrapper (`4` lib + `7` `npkg_integration`).
+
+== 5. Honest Residual Boundaries
+
+* `NpkgCompactWitnessV1` is strictly a transport pointer / rewrite trace (`TransportPointerOrTraceOnly`) and NEVER grants execution admission; execution admission still requires full Option B triple-kernel `noble-pcc` / `noble-witness-check` certification (`AdmissionCapability` / `ReleaseReceipt`).
+* `noble-store-core` validates `casita-trusted-public-keys` policy membership, `manifest_blake3`, and castore BLAKE3 digests; full Ed25519 signature verification on Casita envelopes remains external to `#![no_std]` `noble-store-core`.
+
+Upstream Friction: none
