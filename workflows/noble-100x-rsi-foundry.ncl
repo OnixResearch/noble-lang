@@ -183,7 +183,7 @@ in
 let multi_isa_lower_and_rewrite_opt_cmd =
   prologue
   ++ "test -f \"$OUT_ROOT/candidates.json\"; "
-  ++ "\"$CARGO\" test --offline -p noble-workflow-tools --example rsi_foundry_demo > \"$OUT_ROOT/lower-and-rewrite-test.log\"; "
+  ++ "\"$CARGO\" test --offline -p noble-workflow-tools --lib rsi_foundry::tests > \"$OUT_ROOT/lower-and-rewrite-test.log\"; "
   ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/lower-and-rewrite-test.log\"; "
   ++ "echo \"foundry:multi_isa_lower_and_rewrite_opt:packed\""
 in
@@ -192,10 +192,30 @@ let verify_delta_nostd_and_triple_kernel_cmd =
   prologue
   ++ "./scripts/check-tcb-hygiene.sh > \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; "
+  ++ "\"$CARGO\" test --offline --release -p noble-verify-core --test binary_delta_bench -- --nocapture > \"$OUT_ROOT/nostd-binary-delta-bench.log\" 2>&1; "
+  ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/nostd-binary-delta-bench.log\"; "
+  ++ "grep -q '\\[binary-delta-bench\\] mode=release' \"$OUT_ROOT/nostd-binary-delta-bench.log\"; "
   ++ "\"$CARGO\" test --offline -p noble-verify-core --lib npkg_recipe::tests > \"$OUT_ROOT/nostd-delta-verify.log\"; "
   ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/nostd-delta-verify.log\"; "
   ++ "\"$CARGO\" test --offline -p noble-verify-core --lib resource_bound::tests > \"$OUT_ROOT/nostd-bound-verify.log\"; "
   ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/nostd-bound-verify.log\"; "
+  ++ "test -f verification/gpu-lower/proofs/NobleRewriteTraceExt.lean; "
+  ++ "\"$PYTHON\" -c 'import re, shutil, sys; "
+  ++ "src = open(sys.argv[1]).read(); "
+  ++ "cleaned = re.sub(r\"(?s)/-.*?-/\", \"\", src); "
+  ++ "cleaned = re.sub(r\"--[^\\n]*\", \"\", cleaned); "
+  ++ "req = [\"replayExtRewriteTrace_sound\", \"checkExtProgramCT_sound\", \"positive_ext_rewrite_and_ct_sound\", \"neg_ext_secret_branch_rejected\", \"neg_ext_addImm_overflow_rejected\"]; "
+  ++ "missing = [t for t in req if f\"theorem {t}\" not in cleaned]; "
+  ++ "banned = re.findall(r\"\\b(?:sorry|admit|bv_decide|native_decide)\\b\", cleaned); "
+  ++ "tools = [\"lean\", \"nanoda_bin\", \"con-ron\", \"leanchecker-paranoid\"]; "
+  ++ "missing_tools = [t for t in tools if shutil.which(t) is None]; "
+  ++ "assert not missing, f\"NobleRewriteTraceExt missing theorems: {missing}\"; "
+  ++ "assert not banned, f\"NobleRewriteTraceExt contains forbidden tokens: {banned}\"; "
+  ++ "assert not missing_tools, f\"missing triple-kernel binaries in PATH: {missing_tools}\"; "
+  ++ "print(\"NobleRewriteTraceExt:verified_present_and_clean triple_kernel_bins:present\")' "
+  ++ "verification/gpu-lower/proofs/NobleRewriteTraceExt.lean > \"$OUT_ROOT/rewrite-trace-ext-proof-check.log\"; "
+  ++ "\"$CARGO\" test --offline -p noble-isa-lap --lib rewrite_opt::tests > \"$OUT_ROOT/rewrite-trace-ext-verify.log\"; "
+  ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/rewrite-trace-ext-verify.log\"; "
   ++ "echo \"foundry:verify_delta_nostd_and_triple_kernel:passed\""
 in
 
@@ -261,9 +281,9 @@ in
 {
   meta = {
     name = "noble-100x-rsi-foundry",
-    description = "Noble 100x Wave Track 5 Autonomous Proof-Carrying RSI Kernel Foundry DAG: freeze_spec_dossier (real noble-spec-dossier verify + spec-breaker) -> synthesize_candidates -> multi_isa_lower_and_rewrite_opt -> verify_delta_nostd_and_triple_kernel -> hardware_bench_ecp5_and_zen5 (real fail-closed offline & optional live bench checks, zero :-pass defaults) -> native Condition -> native Merge -> promote_mantle_castore_hotswap.",
+    description = "Noble 100x Wave Track 5 Autonomous Proof-Carrying RSI Kernel Foundry DAG: freeze_spec_dossier (real noble-spec-dossier verify + spec-breaker) -> synthesize_candidates -> multi_isa_lower_and_rewrite_opt -> verify_delta_nostd_and_triple_kernel (TCB hygiene + release NLD1 binary_delta_bench + no_std recipe/bound tests + NobleRewriteTraceExt proof/theorem & triple-kernel binary audit + rewrite_opt parity) -> hardware_bench_ecp5_and_zen5 -> native Condition -> native Merge -> promote_mantle_castore_hotswap.",
     created = "2026-12-15T18:50:00Z",
-    modified = "2026-12-15T19:30:00Z",
+    modified = "2026-12-15T21:15:00Z",
   },
   nodes = [
     shell_node     0 "freeze_spec_dossier"                   0  0 0,
@@ -294,7 +314,7 @@ in
     shell     0 120 freeze_spec_dossier_cmd,
     shell     1 60  synthesize_candidates_cmd,
     shell     2 180 multi_isa_lower_and_rewrite_opt_cmd,
-    shell     3 300 verify_delta_nostd_and_triple_kernel_cmd,
+    shell     3 420 verify_delta_nostd_and_triple_kernel_cmd,
     shell     4 180 hardware_bench_ecp5_and_zen5_cmd,
     condition 5 [
       { label = "passed", predicate = "contains:foundry-hw-bench:passed" },

@@ -25,6 +25,7 @@ pub mod route_binding;
 pub mod route_coverage;
 pub mod tcb_footprint;
 pub mod tcb_rule_ledger;
+pub mod unified_ledger;
 pub mod verify_release_claims;
 
 use std::fs;

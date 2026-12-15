@@ -25,6 +25,7 @@ pub mod emit_kernels;
 pub mod literal_find_avx2;
 pub mod lower_llvm_gpu;
 pub mod lower_noble_native;
+pub mod native_refine_bridge;
 pub mod nssa_call_emit;
 pub mod package_so;
 pub mod pcc_mem;
