@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "noble-tools"
 path = "src/main.rs"
 
+[[bin]]
+name = "noble"
+path = "src/bin/noble.rs"
+
 [dependencies]
 blake3 = { workspace = true }
 serde = { workspace = true }

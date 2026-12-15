@@ -1,12 +1,12 @@
 # Noble Quickstart (`x86_64-linux`)
 
-Try Noble's reloc-free `.npkg` libraries as a **consumer** (no Nix, Rust or Lean required) or as a **verifier** with the pinned Lean 4.35 toolchain. The crypto bundle has 14 symbols covering all `12,967 B` of `.text`. Authenticating that text does not certify the behavior of those symbols.
+Try Noble's reloc-free `.npkg` libraries as a **consumer** (no Nix, Rust, or Lean required) or as a **verifier / operator** with the unified `noble` CLI and pinned Lean 4.35 toolchain. The crypto bundle has 14 symbols covering all `12,967 B` of `.text`. **Authenticating or inspecting that text does not certify the behavior of those symbols.**
 
 > **BLAKE3 + Post-Quantum by Default:**
 > - **Default Hash Everywhere (BLAKE3-256):** 4-layer identity (`spec_id -> contract_id -> abi_id -> impl_cert`), `.npkg` container integrity, `BLAKE3SUMS`, portable verifier tool pinning, self-hosted `noble_blake3_compress` (`427 B`, `54.89 ns/call`, `1.47×` faster than Clang), and full streaming BLAKE3 tree + XOF (`8,299` Zen 5 `PROT_NONE` calls).
 > - **Default Signatures & PQC (Zero Classical Defaults):** NIST SP 800-208 `LMS/HSS-SHAKE256` (`H5`/`H10`, air-gapped `H10×H10` ceremony in [`docs/KEY_CEREMONY.md`](KEY_CEREMONY.md); keyless BLAKE3 `--pinned-spec-manifest` for zero-key verification), plus NIST FIPS 203 **ML-KEM-1024** and NIST FIPS 204 **ML-DSA-87** (including ACVP codecs).
 >
-> **CPU requirements:** `libnoble_crypto.npkg` targets `x86_64+avx2+bmi1+avx512f+avx512vl`. Fat multi-ISA `.npkg` containers (`tools/noble-pack/`) support C99 CPUID/HWCAP slice selection via `noble_npkg_detect_host_isa_caps()`. Proofs apply only to the exact bytes and claims checked, not automatically to every symbol or slice.
+> **CPU requirements:** `libnoble_crypto.npkg` targets `x86_64+avx2+bmi1+avx512f+avx512vl`. Fat multi-ISA `.npkg` containers (`tools/noble-pack/`, lowered via bidirectional x86-64 + AArch64 LAP) support C99 CPUID/HWCAP slice selection via `noble_npkg_detect_host_isa_caps()`. Proofs apply only to the exact bytes and claims checked, not automatically to every symbol or slice.
 
 ---
 
@@ -28,7 +28,7 @@ Bundle layout (`~950 KiB` compressed):
 
 ```text
 noble-v0.1-alpha-x86_64-linux-consumer/
-├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier (6,784 prod LOC)
+├── bin/noble-witness-check              # Standalone zero-compiler-dep PCC verifier (8,612 prod LOC)
 ├── lib/libnoble_crypto.npkg             # 14 symbols (12,967 B .text, 0 B uncovered RX)
 ├── include/
 │   ├── noble_npkg.h                     # Zero-copy BLAKE3-verified mmap loader + CPUID fat dispatch (zero dlopen)
@@ -70,7 +70,7 @@ This single script executes four end-to-end checks (~1 second on modern x86-64):
     --pinned-spec-manifest pins/spec-pins.json
   ```
 
-  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact per-symbol code BLAKE3, `exec_offset` and `spec_id` (plus `abi_id`) for all 14 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`). The pins authenticate the code, so take them from a channel you trust: pins shipped inside the same tarball guard against corruption, not against whoever controls the download.
+  Enforces full `.npkg` BLAKE3 integrity, ELF64 `PF_X`/`.dynsym` equivalence, `0` unverified RX bytes, and exact per-symbol code BLAKE3, `exec_offset` and `spec_id` (plus `abi_id`) for all 14 exported symbols (`"auth_mode": "pinned_spec_id_zero_key"`). Obtain pins from a channel you trust: pins shipped inside the same tarball guard against corruption, not against whoever controls the download.
 
 - **Post-Quantum SP 800-208 LMS/HSS pubkey (`pins/dev-ci-lms-pubkey.json` in alpha tarball; air-gapped `H10×H10` root in production):**
 
@@ -92,9 +92,9 @@ make -C examples/ff-consumer-demo run
 
 ---
 
-## Path 2 — Verifier & Operator (`nix develop` or OCI Container)
+## Path 2 — Verifier & Operator (`nix develop`, Unified `noble` CLI, or OCI Container)
 
-Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the current userland Rust TCB.
+Do not trust pre-computed receipts. Replay the requested statements with `nanoda_bin` under a strict `8 MiB` stack, `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh --from-export`. The footprint report below measures the live userland Rust TCB (`60,200` prod LOC; `noble-pcc` `16,463` prod LOC).
 
 ### Option A: Native `nix develop`
 
@@ -104,41 +104,77 @@ cd noble-lang
 nix develop
 ```
 
-Build the trusted verifier, packager, and ceremony CLIs:
+Build the unified `noble` CLI plus trusted verifier, CI gates, packager, store, and ceremony binaries:
 
 ```sh
-cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower --bins
+cargo build --locked --release -p noble-tools -p noble-witness-check -p noble-pcc -p noble-lower -p noble-ci-gates --bins
 cargo build --locked --release --manifest-path tools/noble-pack/Cargo.toml --target-dir target/noble-pack
+cargo build --locked --release --manifest-path tools/noble-iroh-store/Cargo.toml
 cargo build --locked --release --manifest-path tools/noble-human-signer/Cargo.toml
 ```
 
-#### 1. Live Hardened Triple-Kernel Option B Replay (`0.886s` Reflective / `1.29s` `ExecCert` Demo)
-
-Runs the full hardened `bwrap` + `prlimit` + `cBPF seccomp` Option B sandbox + all 3 independent kernels on `NobleReflectiveCertDemo` (`22.51×` proof-size collapse, `214` LOC vs `4,817` LOC):
+#### 1. Unified `noble` CLI (Version, Frozen Schemas, Read-Only Inspection, Manifest & Dispatch)
 
 ```sh
+# Print version, 4-layer BLAKE3 identity scheme, SP 800-208 PQC posture, and frozen schemas
+noble version --json
+
+# Validate embedded golden fixtures for all 6 frozen wire/container schemas fail-closed
+noble schemas --json
+
+# Read-only structural inspection of an .npkg container (NOT authentication or admission)
+noble inspect-npkg --npkg lib/libnoble_crypto.npkg --json
+
+# Validate a strict-JSON noble-pinned-spec-manifest/v2 file (rejects v1 spec-only pins)
+noble verify-manifest --manifest pins/spec-pins.json --json
+
+# Ergonomic sibling-binary dispatchers (direct Command::new forwarding, never sh -c)
+noble tcb-footprint --markdown
+noble verify verify-npkg --help
+noble verify pcc --help
+noble build --help
+noble store mantle-info --help
+```
+
+#### 2. Live Hardened Triple-Kernel Option B Replay & Pure-Sandbox `nix flake check`
+
+```sh
+# Run the full 7/7 pure-sandbox Nix flake check (incl. Lean triple-kernel master, universal, and PQC CNSA 2.0 + LAP)
+nix flake check --offline -L
+
+# Or run the live hardened bwrap + prlimit + cBPF seccomp Reflective ExecCert replay directly (0.886s / 1.29s demo)
 cargo test --offline -p noble-pcc --test option_b_reflective_cert_bench -- --nocapture
 ```
 
-#### 2. Authenticate `libnoble_crypto.npkg` and run hardware checks
+#### 3. Authenticate `libnoble_crypto.npkg` and Run Hardware & Live Replay Checks
 
-The default smoke test authenticates bytes and rejects a request for replay without receipts. Its hardware and ABI tests do not establish behavioral refinement. To check real translation evidence with the pinned toolchain, run the second command.
+The default smoke test authenticates bytes and rejects a request for replay without receipts. Its hardware and ABI tests do not establish behavioral refinement. To check real translation evidence with the pinned toolchain, run the second command:
 
 ```sh
-bun tools/noble-crypto-so/verify-and-smoke.mjs
+cargo run --offline -p noble-tools --bin noble-tools -- crypto-so verify-and-smoke
 cargo test --offline -p noble-witness-check --test witness_check_cli -- --ignored --exact live_certified_symbol_round_trip_requires_receipt_export_and_entry_witness
 ```
 
-#### 3. Static TCB Hygiene, Verus, Footprint Report & Clean-Room Self-Test
+#### 4. Static TCB Hygiene (`12/12`), Zero-POSIX (`7/7`), Verus (`532/532`), Schema Freeze & TCB Footprint Report
 
 ```sh
 ./scripts/check-tcb-hygiene.sh
-bun scripts/tcb-footprint-report.mjs
+./scripts/check-zero-posix.sh
+cargo run --offline -p noble-ci-gates -- tcb-footprint-report
+cargo test --offline -p noble-verify-core --test schema_freeze_v1
 ./scripts/verify-verus.sh
 ./tools/noble-release/test-cleanroom.sh
 ```
 
-#### 4. Verified AI Agent MCP Firewall, Skills & MCP Server
+#### 5. Mantle Store (`Snix` + `Casita`) Chunked Option B Proof Dedup & Admission
+
+```sh
+# Inspect Mantle store capabilities and run chunked Option B leanexport put/get/admit
+cargo test --offline -p noble-store-core --test mantle_store_compat
+cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml --test mantle_cli_interop
+```
+
+#### 6. Verified AI Agent MCP Firewall, Skills & MCP Server
 
 ```sh
 # Test standalone Verified AI Agent MCP Firewall (16/16 adversarial E2E)
@@ -154,17 +190,17 @@ cargo test --offline --manifest-path tools/noble-agent-firewall/Cargo.toml
 Build and run the self-contained verifier image ([`tools/noble-release/Dockerfile.verifier`](../tools/noble-release/Dockerfile.verifier)) on any `x86_64-linux` host with Docker or Podman:
 
 ```sh
-docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
+docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v1.0-alpha .
 
 # Default: list agent skills, authenticate package bytes and run negative controls
-docker run --rm noble-verifier:v0.1-alpha
+docker run --rm noble-verifier:v1.0-alpha
 
 # Run the live hardened reflective ExecCert triple-kernel Option B replay inside the container
-docker run --rm noble-verifier:v0.1-alpha \
+docker run --rm noble-verifier:v1.0-alpha \
   nix develop --command cargo test --offline -p noble-pcc --test option_b_reflective_cert_bench -- --nocapture
 
 # Launch the Noble MCP server over stdio from the container
-docker run --rm -i noble-verifier:v0.1-alpha ./scripts/noble mcp
+docker run --rm -i noble-verifier:v1.0-alpha ./scripts/noble mcp
 ```
 
 ---
