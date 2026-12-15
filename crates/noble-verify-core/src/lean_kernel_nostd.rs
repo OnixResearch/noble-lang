@@ -36,10 +36,11 @@ use crate::binary_delta_export::{
     E_DELTA_UNPINNED_NESTED_INDUCTIVE, MAX_DELTA_WIRE_BYTES,
 };
 use crate::option_b_dag::{
-    is_canonical_decimal_nat, BinderInfo, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind,
-    ExportExpr, ExportLevel, ExportLit, ExportRecRule, OptionBNoStdError, OptionBNoStdExprAst,
-    QuotKind, ReducibilityHint, E_NOSTD_OPTB_STMT_MISMATCH, MAX_NOSTD_EXPR_DEPTH,
-    NOSTD_PERMITTED_AXIOMS,
+    decode_hex32_strict, is_canonical_decimal_nat, BinderInfo, ExportDag, ExportDecl,
+    ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit, ExportRecRule,
+    OptionBNoStdError, OptionBNoStdExprAst, QuotKind, ReducibilityHint,
+    E_NOSTD_OPTB_STMT_MISMATCH, MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS,
+    NOSTD_PINNED_PERMITTED_AXIOM_PINS, OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 
 /// Denial code: reachable declaration references an unknown/undeclared constant.
@@ -91,6 +92,11 @@ pub const E_KERNEL_DECL_LIMIT_EXCEEDED: &str = "E_KERNEL_DECL_LIMIT_EXCEEDED";
 const PINNED_LEAN435_NAT_DIGEST: [u8; 32] = [
     0x6d, 0x89, 0xb8, 0x85, 0xa6, 0xae, 0x3c, 0x9b, 0x7f, 0x63, 0x53, 0xf2, 0x6f, 0xfa, 0x67, 0xf6,
     0x0b, 0xdb, 0xa5, 0xa3, 0xca, 0xcd, 0x84, 0x0d, 0x24, 0x6e, 0xbf, 0xa4, 0x2b, 0x61, 0xda, 0x57,
+];
+/// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digest for `Init.Prelude.String`.
+const PINNED_LEAN435_STRING_DIGEST: [u8; 32] = [
+    0xff, 0x93, 0x9c, 0xd7, 0x49, 0xf3, 0x2c, 0x89, 0xe0, 0x78, 0xbb, 0xc8, 0x2d, 0x1a, 0x52, 0x5f,
+    0x75, 0x56, 0x68, 0x57, 0x63, 0xc8, 0x27, 0x9a, 0x9c, 0xcf, 0xbf, 0x74, 0x06, 0x69, 0x5b, 0xa6,
 ];
 const PINNED_LEAN435_NAT_ADD_DIGEST: [u8; 32] = [
     0x50, 0x89, 0x2b, 0xd3, 0x69, 0x44, 0x6b, 0xe7, 0xeb, 0xf6, 0x9b, 0x0b, 0xfa, 0x4f, 0x8c, 0xbc,
@@ -1049,23 +1055,632 @@ impl<'a> KernelEnvSource<'a> {
         }
     }
 
-    fn compute_transitive_decl_digest(&self, decl_name: &str) -> Result<[u8; 32], OptionBNoStdError> {
+    fn inductive_siblings(&self, ty_name: u32) -> Option<&'a [u32]> {
         match *self {
-            Self::FullDag(dag) => dag.compute_transitive_decl_digest(decl_name),
+            Self::FullDag(dag) => dag.inductive_siblings(ty_name),
+            Self::DeltaOverlay {
+                checkpoint,
+                overlay,
+            } => {
+                if let Some(sibs) = overlay.inductive_siblings.get(&ty_name) {
+                    return Some(sibs.as_slice());
+                }
+                if checkpoint.verified_base_decl_ids.contains(&ty_name) {
+                    return checkpoint.base_dag.inductive_siblings(ty_name);
+                }
+                None
+            }
+        }
+    }
+
+    fn hash_name_into(&self, name: u32, hasher: &mut blake3::Hasher) {
+        match *self {
+            Self::FullDag(dag) => dag.names().hash_into(name, hasher),
+            Self::DeltaOverlay {
+                checkpoint,
+                overlay,
+            } => {
+                if (name & DELTA_NAME_BIT) == 0 {
+                    checkpoint.base_dag.names().hash_into(name, hasher);
+                } else {
+                    let disp = overlay.display_delta_name(name);
+                    if disp.is_empty() {
+                        hasher.update(&0u64.to_le_bytes());
+                    } else {
+                        let segs: Vec<&str> = disp.split('.').collect();
+                        hasher.update(&(segs.len() as u64).to_le_bytes());
+                        for seg in segs {
+                            if let Some(num_str) = seg.strip_prefix('#') {
+                                if is_canonical_decimal_nat(num_str) {
+                                    if let Ok(val) = num_str.parse::<u64>() {
+                                        hasher.update(&[2u8]);
+                                        hasher.update(&val.to_le_bytes());
+                                        continue;
+                                    }
+                                }
+                            }
+                            hasher.update(&[1u8]);
+                            hasher.update(&(seg.len() as u64).to_le_bytes());
+                            hasher.update(seg.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn cmp_names(&self, a: u32, b: u32) -> core::cmp::Ordering {
+        if a == b {
+            return core::cmp::Ordering::Equal;
+        }
+        match *self {
+            Self::FullDag(dag) => dag.names().cmp_names(a, b),
             Self::DeltaOverlay {
                 checkpoint,
                 overlay: _,
             } => {
-                if checkpoint.base_decl_names.contains(decl_name) {
-                    checkpoint.base_dag.compute_transitive_decl_digest(decl_name)
-                } else {
-                    Err(OptionBNoStdError::new(
-                        crate::option_b_dag::E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
-                        format!("declaration `{decl_name}` absent from verified base checkpoint"),
-                    ))
+                if (a & DELTA_NAME_BIT) == 0 && (b & DELTA_NAME_BIT) == 0 {
+                    return checkpoint.base_dag.names().cmp_names(a, b);
                 }
+                let da = self.names().display(a);
+                let db = self.names().display(b);
+                fn parse_segs(s: &str) -> Vec<(u8, &str, u64)> {
+                    if s.is_empty() {
+                        return Vec::new();
+                    }
+                    s.split('.')
+                        .map(|seg| {
+                            if let Some(num_str) = seg.strip_prefix('#') {
+                                if is_canonical_decimal_nat(num_str) {
+                                    if let Ok(v) = num_str.parse::<u64>() {
+                                        return (2u8, "", v);
+                                    }
+                                }
+                            }
+                            (1u8, seg, 0u64)
+                        })
+                        .collect()
+                }
+                let sa = parse_segs(&da);
+                let sb = parse_segs(&db);
+                for (xa, xb) in sa.iter().zip(sb.iter()) {
+                    let ord = match (xa.0, xb.0) {
+                        (1, 1) => xa.1.cmp(xb.1),
+                        (2, 2) => xa.2.cmp(&xb.2),
+                        (1, 2) => core::cmp::Ordering::Less,
+                        (2, 1) => core::cmp::Ordering::Greater,
+                        _ => core::cmp::Ordering::Equal,
+                    };
+                    if ord != core::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                sa.len().cmp(&sb.len())
             }
         }
+    }
+
+    fn compute_level_merkle_digest(
+        &self,
+        id: u64,
+        memo: &mut BTreeMap<u64, [u8; 32]>,
+        depth: usize,
+    ) -> Result<[u8; 32], NoStdKernelError> {
+        if depth > MAX_NOSTD_EXPR_DEPTH {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_DEPTH_EXCEEDED,
+                "universe level depth exceeded while computing Merkle digest",
+            ));
+        }
+        if let Some(&d) = memo.get(&id) {
+            return Ok(d);
+        }
+        let lvl = self.get_level(id).ok_or_else(|| {
+            NoStdKernelError::new(
+                E_KERNEL_UNKNOWN_CONST,
+                format!("dangling universe level id 0x{id:x}"),
+            )
+        })?;
+        let mut h = blake3::Hasher::new();
+        match lvl {
+            ExportLevel::Zero => {
+                h.update(b"noble-pcc-optb-level/v1\0zero");
+            }
+            ExportLevel::Succ(a) => {
+                let da = self.compute_level_merkle_digest(a, memo, depth.saturating_add(1))?;
+                h.update(b"noble-pcc-optb-level/v1\0succ:");
+                h.update(&da);
+            }
+            ExportLevel::Max(a, b) => {
+                let da = self.compute_level_merkle_digest(a, memo, depth.saturating_add(1))?;
+                let db = self.compute_level_merkle_digest(b, memo, depth.saturating_add(1))?;
+                h.update(b"noble-pcc-optb-level/v1\0max:");
+                h.update(&da);
+                h.update(&db);
+            }
+            ExportLevel::IMax(a, b) => {
+                let da = self.compute_level_merkle_digest(a, memo, depth.saturating_add(1))?;
+                let db = self.compute_level_merkle_digest(b, memo, depth.saturating_add(1))?;
+                h.update(b"noble-pcc-optb-level/v1\0imax:");
+                h.update(&da);
+                h.update(&db);
+            }
+            ExportLevel::Param(nm) => {
+                h.update(b"noble-pcc-optb-level/v1\0param:");
+                self.hash_name_into(nm, &mut h);
+            }
+        }
+        let digest = *h.finalize().as_bytes();
+        memo.insert(id, digest);
+        Ok(digest)
+    }
+
+    fn compute_expr_merkle_digest(
+        &self,
+        id: u64,
+        level_memo: &mut BTreeMap<u64, [u8; 32]>,
+        expr_memo: &mut BTreeMap<u64, [u8; 32]>,
+        depth: usize,
+    ) -> Result<[u8; 32], NoStdKernelError> {
+        if depth > MAX_NOSTD_EXPR_DEPTH {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_DEPTH_EXCEEDED,
+                "expression depth exceeded while computing Merkle digest",
+            ));
+        }
+        match *self {
+            Self::FullDag(dag) => {
+                return dag
+                    .expr_merkle_digest(id)
+                    .map_err(|e| NoStdKernelError::new(e.code, e.message));
+            }
+            Self::DeltaOverlay {
+                checkpoint,
+                overlay: _,
+            } if (id & DELTA_ID_BIT) == 0 => {
+                return checkpoint
+                    .base_dag
+                    .expr_merkle_digest(id)
+                    .map_err(|e| NoStdKernelError::new(e.code, e.message));
+            }
+            Self::DeltaOverlay {
+                checkpoint: _,
+                overlay: _,
+            } => {}
+        }
+        if let Some(&d) = expr_memo.get(&id) {
+            return Ok(d);
+        }
+        let expr = self.get_expr(id).ok_or_else(|| {
+            NoStdKernelError::new(
+                E_KERNEL_UNKNOWN_CONST,
+                format!("dangling expression id 0x{id:x}"),
+            )
+        })?;
+        let digest = match expr {
+            ExportExpr::MData { inner } => {
+                self.compute_expr_merkle_digest(*inner, level_memo, expr_memo, depth.saturating_add(1))?
+            }
+            ExportExpr::BVar(v) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0bvar:");
+                h.update(&v.to_le_bytes());
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::Sort(lid) => {
+                let lh = self.compute_level_merkle_digest(*lid, level_memo, 0)?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0sort:");
+                h.update(&lh);
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::Const { name, us } => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0const:");
+                self.hash_name_into(*name, &mut h);
+                h.update(&(us.len() as u64).to_le_bytes());
+                for &u in us {
+                    let ld = self.compute_level_merkle_digest(u, level_memo, 0)?;
+                    h.update(&ld);
+                }
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::App { fn_expr, arg_expr } => {
+                let fh = self.compute_expr_merkle_digest(
+                    *fn_expr,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let ah = self.compute_expr_merkle_digest(
+                    *arg_expr,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0app:");
+                h.update(&fh);
+                h.update(&ah);
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::Lam {
+                binder_name: _,
+                binder_info: _,
+                ty,
+                body,
+            } => {
+                let th = self.compute_expr_merkle_digest(
+                    *ty,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let bh = self.compute_expr_merkle_digest(
+                    *body,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0lam:");
+                h.update(&th);
+                h.update(&bh);
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::ForallE {
+                binder_name: _,
+                binder_info: _,
+                ty,
+                body,
+            } => {
+                let th = self.compute_expr_merkle_digest(
+                    *ty,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let bh = self.compute_expr_merkle_digest(
+                    *body,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0forall:");
+                h.update(&th);
+                h.update(&bh);
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::LetE {
+                decl_name: _,
+                ty,
+                val,
+                body,
+                nondep: _,
+            } => {
+                let th = self.compute_expr_merkle_digest(
+                    *ty,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let vh = self.compute_expr_merkle_digest(
+                    *val,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let bh = self.compute_expr_merkle_digest(
+                    *body,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0let:");
+                h.update(&th);
+                h.update(&vh);
+                h.update(&bh);
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::Proj {
+                type_name,
+                idx,
+                struct_expr,
+            } => {
+                let sh = self.compute_expr_merkle_digest(
+                    *struct_expr,
+                    level_memo,
+                    expr_memo,
+                    depth.saturating_add(1),
+                )?;
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0proj:");
+                self.hash_name_into(*type_name, &mut h);
+                h.update(&idx.to_le_bytes());
+                h.update(&sh);
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::Lit(ExportLit::NatVal(s)) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0nat:");
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+                *h.finalize().as_bytes()
+            }
+            ExportExpr::Lit(ExportLit::StrVal(s)) => {
+                let mut h = blake3::Hasher::new();
+                h.update(b"noble-pcc-optb-expr/v2\0str:");
+                h.update(&(s.len() as u64).to_le_bytes());
+                h.update(s.as_bytes());
+                *h.finalize().as_bytes()
+            }
+        };
+        expr_memo.insert(id, digest);
+        Ok(digest)
+    }
+
+    fn collect_expr_const_deps(
+        &self,
+        root_id: u64,
+        deps: &mut BTreeSet<u32>,
+    ) -> Result<(), NoStdKernelError> {
+        let mut stack: Vec<u64> = vec![root_id];
+        let mut visited: BTreeSet<u64> = BTreeSet::new();
+        while let Some(mut id) = stack.pop() {
+            for _ in 0..64 {
+                if let Some(ExportExpr::MData { inner }) = self.get_expr(id) {
+                    id = *inner;
+                } else {
+                    break;
+                }
+            }
+            if !visited.insert(id) {
+                continue;
+            }
+            let expr = self.get_expr(id).ok_or_else(|| {
+                NoStdKernelError::new(
+                    E_KERNEL_UNKNOWN_CONST,
+                    format!("dangling expression reference id 0x{id:x}"),
+                )
+            })?;
+            match expr {
+                ExportExpr::Const { name, us: _ } => {
+                    deps.insert(*name);
+                }
+                ExportExpr::App { fn_expr, arg_expr } => {
+                    stack.push(*fn_expr);
+                    stack.push(*arg_expr);
+                }
+                ExportExpr::Lam {
+                    binder_name: _,
+                    binder_info: _,
+                    ty,
+                    body,
+                }
+                | ExportExpr::ForallE {
+                    binder_name: _,
+                    binder_info: _,
+                    ty,
+                    body,
+                } => {
+                    stack.push(*ty);
+                    stack.push(*body);
+                }
+                ExportExpr::LetE {
+                    decl_name: _,
+                    ty,
+                    val,
+                    body,
+                    nondep: _,
+                } => {
+                    stack.push(*ty);
+                    stack.push(*val);
+                    stack.push(*body);
+                }
+                ExportExpr::Proj {
+                    type_name,
+                    idx: _,
+                    struct_expr,
+                } => {
+                    deps.insert(*type_name);
+                    stack.push(*struct_expr);
+                }
+                ExportExpr::MData { inner } => {
+                    stack.push(*inner);
+                }
+                ExportExpr::BVar(_) | ExportExpr::Sort(_) | ExportExpr::Lit(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_transitive_decl_digest_inner(
+        &self,
+        name: u32,
+        visiting: &mut BTreeSet<u32>,
+        decl_memo: &mut BTreeMap<u32, [u8; 32]>,
+        level_memo: &mut BTreeMap<u64, [u8; 32]>,
+        expr_memo: &mut BTreeMap<u64, [u8; 32]>,
+        decl_depth: usize,
+    ) -> Result<([u8; 32], bool), NoStdKernelError> {
+        if decl_depth > MAX_NOSTD_EXPR_DEPTH {
+            return Err(NoStdKernelError::new(
+                E_KERNEL_DEPTH_EXCEEDED,
+                "declaration depth exceeded while computing transitive Merkle digest",
+            ));
+        }
+        if visiting.contains(&name) {
+            let mut cyc = blake3::Hasher::new();
+            cyc.update(b"noble-pcc-optb-cycle/v1\0");
+            self.hash_name_into(name, &mut cyc);
+            return Ok((*cyc.finalize().as_bytes(), true));
+        }
+        if let Some(&cached) = decl_memo.get(&name) {
+            return Ok((cached, false));
+        }
+        let decl = self.get_decl(name).ok_or_else(|| {
+            NoStdKernelError::new(
+                E_KERNEL_UNKNOWN_CONST,
+                format!(
+                    "declaration `{}` absent from kernel environment",
+                    self.names().display(name)
+                ),
+            )
+        })?;
+        let ExportDecl {
+            name: _,
+            kind,
+            ref level_params,
+            type_expr,
+            value_expr,
+            detail: _,
+        } = *decl;
+
+        visiting.insert(name);
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(OPTB_BASE_DECL_DIGEST_DOMAIN.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(kind.as_str().as_bytes());
+        hasher.update(&[0u8]);
+        self.hash_name_into(name, &mut hasher);
+        hasher.update(&(level_params.len() as u64).to_le_bytes());
+        for &lp in level_params {
+            self.hash_name_into(lp, &mut hasher);
+        }
+
+        let mut deps = BTreeSet::new();
+        let ty_hash = self.compute_expr_merkle_digest(type_expr, level_memo, expr_memo, 0)?;
+        hasher.update(&ty_hash);
+        self.collect_expr_const_deps(type_expr, &mut deps)?;
+        match value_expr {
+            Some(v) => {
+                hasher.update(&[1u8]);
+                hasher.update(&self.compute_expr_merkle_digest(v, level_memo, expr_memo, 0)?);
+                self.collect_expr_const_deps(v, &mut deps)?;
+            }
+            None => {
+                hasher.update(&[0u8]);
+            }
+        }
+
+        if let Some(siblings) = self.inductive_siblings(name) {
+            for &sib in siblings {
+                if sib == name {
+                    continue;
+                }
+                if let Some(sdecl) = self.get_decl(sib) {
+                    let ExportDecl {
+                        name: _,
+                        kind: skind,
+                        level_params: ref slps,
+                        type_expr: s_ty,
+                        value_expr: _,
+                        detail: _,
+                    } = *sdecl;
+                    hasher.update(b"ind-sib:");
+                    hasher.update(skind.as_str().as_bytes());
+                    hasher.update(&[0u8]);
+                    self.hash_name_into(sib, &mut hasher);
+                    hasher.update(&(slps.len() as u64).to_le_bytes());
+                    for &lp in slps {
+                        self.hash_name_into(lp, &mut hasher);
+                    }
+                    hasher.update(&self.compute_expr_merkle_digest(
+                        s_ty, level_memo, expr_memo, 0,
+                    )?);
+                    self.collect_expr_const_deps(s_ty, &mut deps)?;
+                }
+            }
+            for &sib in siblings {
+                deps.remove(&sib);
+            }
+        }
+
+        let mut ordered_deps: Vec<u32> = deps.into_iter().collect();
+        ordered_deps.sort_by(|&a, &b| self.cmp_names(a, b));
+        let mut hit_cycle = false;
+        hasher.update(&(ordered_deps.len() as u64).to_le_bytes());
+        for dep in ordered_deps {
+            if self.get_decl(dep).is_some() {
+                let (dep_digest, dep_cyc) = self.compute_transitive_decl_digest_inner(
+                    dep,
+                    visiting,
+                    decl_memo,
+                    level_memo,
+                    expr_memo,
+                    decl_depth.saturating_add(1),
+                )?;
+                hit_cycle |= dep_cyc;
+                hasher.update(b"dep:");
+                self.hash_name_into(dep, &mut hasher);
+                hasher.update(&dep_digest);
+            } else {
+                hasher.update(b"ext:");
+                self.hash_name_into(dep, &mut hasher);
+            }
+        }
+
+        visiting.remove(&name);
+        let digest = *hasher.finalize().as_bytes();
+        if !hit_cycle {
+            decl_memo.insert(name, digest);
+        }
+        Ok((digest, hit_cycle))
+    }
+
+    /// Compute the bit-exact `OPTB_BASE_DECL_DIGEST_DOMAIN` transitive Merkle digest for `decl_id`
+    /// across BOTH `FullDag` and layered `DeltaOverlay` environments.
+    fn compute_transitive_decl_digest_by_id(
+        &self,
+        decl_id: u32,
+    ) -> Result<[u8; 32], NoStdKernelError> {
+        match *self {
+            Self::FullDag(dag) => dag
+                .compute_transitive_decl_digest(&dag.names().display(decl_id))
+                .map_err(|e| NoStdKernelError::new(e.code, e.message)),
+            Self::DeltaOverlay {
+                checkpoint,
+                overlay,
+            } => {
+                if !overlay.decls.contains_key(&decl_id)
+                    && checkpoint.verified_base_decl_ids.contains(&decl_id)
+                {
+                    return checkpoint
+                        .base_dag
+                        .compute_transitive_decl_digest(
+                            &checkpoint.base_dag.names().display(decl_id),
+                        )
+                        .map_err(|e| NoStdKernelError::new(e.code, e.message));
+                }
+                let mut visiting = BTreeSet::new();
+                let mut decl_memo = BTreeMap::new();
+                let mut level_memo = BTreeMap::new();
+                let mut expr_memo = BTreeMap::new();
+                let (digest, _) = self.compute_transitive_decl_digest_inner(
+                    decl_id,
+                    &mut visiting,
+                    &mut decl_memo,
+                    &mut level_memo,
+                    &mut expr_memo,
+                    0,
+                )?;
+                Ok(digest)
+            }
+        }
+    }
+
+    fn compute_transitive_decl_digest(&self, decl_name: &str) -> Result<[u8; 32], OptionBNoStdError> {
+        let Some(id) = self.names().lookup_dotted(decl_name) else {
+            return Err(OptionBNoStdError::new(
+                crate::option_b_dag::E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
+                format!("declaration `{decl_name}` absent from kernel environment"),
+            ));
+        };
+        self.compute_transitive_decl_digest_by_id(id)
+            .map_err(|e| OptionBNoStdError::new(e.code, e.message))
     }
 }
 
@@ -1126,8 +1741,9 @@ struct KernelChecker<'a> {
     nm_string: Option<u32>,
     nm_bool_true: Option<u32>,
     nm_bool_false: Option<u32>,
-    // Lazy cryptographic pin verification cache for Lean 4.35 Init.Nat.* built-in reduction
+    // Lazy cryptographic pin verification cache for Lean 4.35 Init.Nat.* and Init.Prelude.String
     nat_pin_ok: Option<bool>,
+    string_pin_ok: Option<bool>,
     nat_op_pin_ok: [Option<bool>; 8],
 }
 
@@ -1160,6 +1776,7 @@ impl<'a> KernelChecker<'a> {
             nm_bool_true: names.lookup_dotted("Bool.true"),
             nm_bool_false: names.lookup_dotted("Bool.false"),
             nat_pin_ok: None,
+            string_pin_ok: None,
             nat_op_pin_ok: [None; 8],
         }
     }
@@ -1176,7 +1793,9 @@ impl<'a> KernelChecker<'a> {
         let names = env.names();
         let mut nat_op_pin_ok = [None; 8];
         for (slot, &val) in checkpoint.nat_op_pin_ok.iter().enumerate() {
-            nat_op_pin_ok[slot] = Some(val);
+            if val {
+                nat_op_pin_ok[slot] = Some(true);
+            }
         }
         Self {
             dag: env,
@@ -1202,8 +1821,29 @@ impl<'a> KernelChecker<'a> {
             nm_string: names.lookup_dotted("String"),
             nm_bool_true: names.lookup_dotted("Bool.true"),
             nm_bool_false: names.lookup_dotted("Bool.false"),
-            nat_pin_ok: Some(checkpoint.nat_pin_ok),
+            // Reuse pre-verified O(1) pin when present in base; otherwise lazily verify against
+            // pinned Lean 4.35 Merkle digest so forged delta `Nat`/`String` always fails closed!
+            nat_pin_ok: if checkpoint.nat_pin_ok {
+                Some(true)
+            } else {
+                None
+            },
+            string_pin_ok: if checkpoint.string_pin_ok {
+                Some(true)
+            } else {
+                None
+            },
             nat_op_pin_ok,
+        }
+    }
+
+    fn axiom_denial_code(&self) -> &'static str {
+        match self.dag {
+            KernelEnvSource::FullDag(_) => E_KERNEL_FORBIDDEN_AXIOM,
+            KernelEnvSource::DeltaOverlay {
+                checkpoint: _,
+                overlay: _,
+            } => E_DELTA_FORBIDDEN_AXIOM,
         }
     }
 
@@ -1211,11 +1851,59 @@ impl<'a> KernelChecker<'a> {
         if let Some(cached) = self.nat_pin_ok {
             return cached;
         }
-        let verified = self
-            .dag
-            .compute_transitive_decl_digest("Nat")
-            .is_ok_and(|d| d == PINNED_LEAN435_NAT_DIGEST);
+        let structural_ok = self.nm_nat.is_some_and(|nat_nm| {
+            self.dag.get_decl(nat_nm).is_some_and(|decl| {
+                decl.level_params.is_empty()
+                    && matches!(
+                        &decl.detail,
+                        ExportDeclDetail::Ind {
+                            num_params: 0,
+                            num_indices: 0,
+                            all: _,
+                            ctors,
+                            is_rec: true,
+                            is_reflexive: false,
+                            num_nested: 0,
+                        } if ctors.len() == 2
+                    )
+            })
+        });
+        let verified = structural_ok
+            && self
+                .dag
+                .compute_transitive_decl_digest("Nat")
+                .is_ok_and(|d| d == PINNED_LEAN435_NAT_DIGEST);
         self.nat_pin_ok = Some(verified);
+        verified
+    }
+
+    fn is_pinned_lean435_string(&mut self) -> bool {
+        if let Some(cached) = self.string_pin_ok {
+            return cached;
+        }
+        let structural_ok = self.nm_string.is_some_and(|str_nm| {
+            self.dag.get_decl(str_nm).is_some_and(|decl| {
+                decl.level_params.is_empty()
+                    && matches!(
+                        &decl.detail,
+                        ExportDeclDetail::Ind {
+                            num_params: 0,
+                            num_indices: 0,
+                            all: _,
+                            ctors,
+                            is_rec: false,
+                            is_reflexive: false,
+                            num_nested: 0,
+                        } if ctors.len() == 1
+                    )
+            })
+        });
+        let verified = structural_ok
+            && self
+                .dag
+                .compute_transitive_decl_digest("String")
+                .is_ok_and(|d| d == PINNED_LEAN435_STRING_DIGEST);
+        self.string_pin_ok = Some(verified);
         verified
     }
 
@@ -2673,6 +3361,12 @@ impl<'a> KernelChecker<'a> {
                         "`Nat` declaration absent from export DAG",
                     ));
                 }
+                if !self.is_pinned_lean435_nat() {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_IND,
+                        "Nat literal typing requires pinned Lean 4.35 `Nat` inductive (Type 0 with Nat.zero/Nat.succ)",
+                    ));
+                }
                 self.exprs.alloc(KExpr::Const {
                     name: nat_nm,
                     us: Vec::new(),
@@ -2689,6 +3383,12 @@ impl<'a> KernelChecker<'a> {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_UNKNOWN_CONST,
                         "`String` declaration absent from export DAG",
+                    ));
+                }
+                if !self.is_pinned_lean435_string() {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_IND,
+                        "String literal typing requires pinned Lean 4.35 `String` inductive (Type 0)",
                     ));
                 }
                 self.exprs.alloc(KExpr::Const {
@@ -5462,14 +6162,34 @@ impl<'a> KernelChecker<'a> {
 
         match &decl.detail {
             ExportDeclDetail::Axiom => {
-                if !NOSTD_PERMITTED_AXIOMS
-                    .iter()
-                    .any(|a| self.dag.names().matches_dotted_str(decl.name, a))
-                {
+                let denial = self.axiom_denial_code();
+                let mut pinned_hex: Option<&str> = None;
+                for &(allowed_name, digest_hex) in &NOSTD_PINNED_PERMITTED_AXIOM_PINS {
+                    if self.dag.names().matches_dotted_str(decl.name, allowed_name) {
+                        pinned_hex = Some(digest_hex);
+                        break;
+                    }
+                }
+                let Some(expected_hex) = pinned_hex else {
                     return Err(NoStdKernelError::new(
-                        E_KERNEL_FORBIDDEN_AXIOM,
+                        denial,
                         format!(
                             "reachable forbidden axiom `{}`",
+                            self.dag.names().display(decl.name)
+                        ),
+                    ));
+                };
+                let expected_digest = decode_hex32_strict(expected_hex)
+                    .map_err(|e| NoStdKernelError::new(denial, e.message))?;
+                let actual_digest = self
+                    .dag
+                    .compute_transitive_decl_digest_by_id(decl.name)
+                    .map_err(|e| NoStdKernelError::new(denial, e.message))?;
+                if actual_digest != expected_digest {
+                    return Err(NoStdKernelError::new(
+                        denial,
+                        format!(
+                            "forged permitted axiom `{}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom",
                             self.dag.names().display(decl.name)
                         ),
                     ));
@@ -6065,6 +6785,7 @@ pub struct BaseEnvCheckpoint {
     inferred_type_cache: BTreeMap<KExprId, KExprId>,
     closed_whnf_cache: BTreeMap<KExprId, KExprId>,
     nat_pin_ok: bool,
+    string_pin_ok: bool,
     nat_op_pin_ok: [bool; 8],
     axioms_used: Vec<String>,
     checked_theorems: usize,
@@ -6307,6 +7028,7 @@ pub fn checkpoint_base_dag(
         inferred_type_cache,
         closed_whnf_cache,
         nat_pin_ok,
+        string_pin_ok,
         nat_op_pin_ok,
         steps_used,
     ) = {
@@ -6396,13 +7118,21 @@ pub fn checkpoint_base_dag(
             }
         }
 
-        // Pre-verify Lean 4.35 `Nat` and `Nat.*` cryptographic Merkle pins ONCE at checkpoint
-        // time so delta replay gets O(1) verified fast-path arithmetic with zero re-hashing.
+        // Pre-verify Lean 4.35 `Nat`, `String`, and `Nat.*` cryptographic Merkle pins ONCE at
+        // checkpoint time so delta replay gets O(1) verified fast-path arithmetic & literal typing.
         let nat_in_verified = checker
             .nm_nat
             .is_some_and(|n| verified_base_decl_ids.contains(&n));
         let nat_pin = if nat_in_verified {
             checker.is_pinned_lean435_nat()
+        } else {
+            false
+        };
+        let str_in_verified = checker
+            .nm_string
+            .is_some_and(|s| verified_base_decl_ids.contains(&s));
+        let string_pin = if str_in_verified {
+            checker.is_pinned_lean435_string()
         } else {
             false
         };
@@ -6440,6 +7170,7 @@ pub fn checkpoint_base_dag(
             checker.inferred_type_cache,
             checker.closed_whnf_cache,
             nat_pin,
+            string_pin,
             op_pins,
             checker.steps,
         )
@@ -6468,6 +7199,7 @@ pub fn checkpoint_base_dag(
         inferred_type_cache,
         closed_whnf_cache,
         nat_pin_ok,
+        string_pin_ok,
         nat_op_pin_ok,
         axioms_used,
         checked_theorems,
@@ -7393,6 +8125,43 @@ pub fn verify_binary_delta_export(
         .map_err(|e| NoStdKernelError::new(e.code, e.message))?;
 
     let overlay = build_delta_overlay(base_checkpoint, &delta)?;
+    // Defense-in-depth P0-1 gate: cryptographically verify EVERY delta axiom against
+    // `NOSTD_PINNED_PERMITTED_AXIOM_PINS` BEFORE topo-sort or typechecking begins.
+    let pre_env = KernelEnvSource::DeltaOverlay {
+        checkpoint: base_checkpoint,
+        overlay: &overlay,
+    };
+    for (&nm, decl) in &overlay.decls {
+        if decl.kind == ExportDeclKind::Axiom {
+            let mut pinned_hex: Option<&str> = None;
+            for &(allowed_name, digest_hex) in &NOSTD_PINNED_PERMITTED_AXIOM_PINS {
+                if pre_env.names().matches_dotted_str(nm, allowed_name) {
+                    pinned_hex = Some(digest_hex);
+                    break;
+                }
+            }
+            let Some(expected_hex) = pinned_hex else {
+                return Err(NoStdKernelError::new(
+                    E_DELTA_FORBIDDEN_AXIOM,
+                    format!("delta declares forbidden axiom `{}`", pre_env.names().display(nm)),
+                ));
+            };
+            let expected_digest = decode_hex32_strict(expected_hex)
+                .map_err(|e| NoStdKernelError::new(E_DELTA_FORBIDDEN_AXIOM, e.message))?;
+            let actual_digest = pre_env
+                .compute_transitive_decl_digest_by_id(nm)
+                .map_err(|e| NoStdKernelError::new(E_DELTA_FORBIDDEN_AXIOM, e.message))?;
+            if actual_digest != expected_digest {
+                return Err(NoStdKernelError::new(
+                    E_DELTA_FORBIDDEN_AXIOM,
+                    format!(
+                        "forged delta axiom `{}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom",
+                        pre_env.names().display(nm)
+                    ),
+                ));
+            }
+        }
+    }
     let topo_blocks = build_delta_topo_order(base_checkpoint, &overlay, &limits)?;
 
     let mut checker = KernelChecker::new_with_delta(base_checkpoint, &overlay, limits);

@@ -13,7 +13,8 @@ use noble_verify_core::{
     E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_MAGIC,
     E_DELTA_PAYLOAD_HASH_MISMATCH, E_DELTA_SHADOWS_BASE_DECL, E_DELTA_TRAILING_BYTES,
     E_DELTA_TRUNCATED, E_DELTA_UNPINNED_NESTED_INDUCTIVE, E_DELTA_UNSUPPORTED_VERSION,
-    E_KERNEL_CYCLIC_DECL, E_KERNEL_TYPE_MISMATCH, E_NOSTD_OPTB_STMT_MISMATCH, NLD1_HEADER_BYTES,
+    E_KERNEL_CYCLIC_DECL, E_KERNEL_FORBIDDEN_AXIOM, E_KERNEL_INVALID_IND, E_KERNEL_TYPE_MISMATCH,
+    E_NOSTD_OPTB_STMT_MISMATCH, NLD1_HEADER_BYTES,
 };
 
 const PINNED_LEAN_BIN_DIR: &str =
@@ -696,5 +697,194 @@ fn adversarial_negative_controls_fail_closed() {
             .unwrap_err()
             .code,
         E_DELTA_TRUNCATED
+    );
+
+    // ------------------------------------------------------------------------
+    // Negative Control 15 (P0-1): Forged permitted axiom `Classical.choice : ∀ (P : Prop), P`
+    // MUST fail closed in BOTH `verify_binary_delta_export` (`E_DELTA_FORBIDDEN_AXIOM`) AND
+    // `check_export_dag_kernel` (`E_KERNEL_FORBIDDEN_AXIOM`)!
+    // ------------------------------------------------------------------------
+    let forged_choice_ndjson = format!(
+        "{base_ndjson}\
+{{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"Classical\"}}}}\n\
+{{\"in\":6,\"str\":{{\"pre\":5,\"str\":\"choice\"}}}}\n\
+{{\"in\":7,\"str\":{{\"pre\":0,\"str\":\"forged_false_thm\"}}}}\n\
+{{\"ie\":8,\"forallE\":{{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":0}}}}\n\
+{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":6,\"type\":8}}}}\n\
+{{\"ie\":9,\"const\":{{\"name\":6,\"us\":[]}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":7,\"type\":8,\"value\":9}}}}\n"
+    );
+    let forged_choice_wire = encode_delta_from_text_export(
+        &forged_choice_ndjson,
+        checkpoint.base_decl_names(),
+        checkpoint.closure_blake3(),
+    )
+    .expect("encode forged Classical.choice wire");
+    let err15_delta = kernel
+        .verify_binary_delta_export(
+            &checkpoint,
+            &forged_choice_wire,
+            &DeltaVerifyPolicy::for_target_root("forged_false_thm"),
+        )
+        .expect_err("Control 15a (P0-1 forged Classical.choice in delta) must fail closed");
+    assert_eq!(err15_delta.code, E_DELTA_FORBIDDEN_AXIOM);
+
+    let forged_choice_dag =
+        ExportDag::parse_ndjson(forged_choice_ndjson.as_bytes(), 1024 * 1024)
+            .expect("parse forged Classical.choice dag");
+    let err15_full = check_export_dag_kernel(&forged_choice_dag, "forged_false_thm", &limits)
+        .expect_err("Control 15b (P0-1 forged Classical.choice in full kernel) must fail closed");
+    assert_eq!(err15_full.code, E_KERNEL_FORBIDDEN_AXIOM);
+
+    // Also test forged `propext : ∀ (P : Prop), P` in full kernel & delta.
+    let forged_propext_ndjson = format!(
+        "{base_ndjson}\
+{{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"propext\"}}}}\n\
+{{\"in\":6,\"str\":{{\"pre\":0,\"str\":\"forged_propext_thm\"}}}}\n\
+{{\"ie\":8,\"forallE\":{{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":0}}}}\n\
+{{\"axiom\":{{\"isUnsafe\":false,\"levelParams\":[],\"name\":5,\"type\":8}}}}\n\
+{{\"ie\":9,\"const\":{{\"name\":5,\"us\":[]}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":6,\"type\":8,\"value\":9}}}}\n"
+    );
+    let forged_propext_wire = encode_delta_from_text_export(
+        &forged_propext_ndjson,
+        checkpoint.base_decl_names(),
+        checkpoint.closure_blake3(),
+    )
+    .expect("encode forged propext wire");
+    let err15_propext = kernel
+        .verify_binary_delta_export(
+            &checkpoint,
+            &forged_propext_wire,
+            &DeltaVerifyPolicy::for_target_root("forged_propext_thm"),
+        )
+        .expect_err("Control 15c (P0-1 forged propext in delta) must fail closed");
+    assert_eq!(err15_propext.code, E_DELTA_FORBIDDEN_AXIOM);
+
+    // ------------------------------------------------------------------------
+    // Negative Control 16 (P0-2): Unpinned empty `inductive Nat : Prop where` + `theorem t : Nat := 0`
+    // and empty `inductive String : Prop where` + `theorem s : String := "pwn"` MUST fail closed
+    // with `E_KERNEL_INVALID_IND` in BOTH `verify_binary_delta_export` AND `check_export_dag_kernel`!
+    // ------------------------------------------------------------------------
+    let forged_nat_ndjson = format!(
+        "{base_ndjson}\
+{{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"Nat\"}}}}\n\
+{{\"in\":6,\"str\":{{\"pre\":0,\"str\":\"forged_nat_zero\"}}}}\n\
+{{\"ie\":8,\"const\":{{\"name\":5,\"us\":[]}}}}\n\
+{{\"ie\":9,\"natVal\":\"0\"}}\n\
+{{\"inductive\":{{\"types\":[{{\"name\":5,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[5],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}}],\"ctors\":[],\"recs\":[]}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":6,\"type\":8,\"value\":9}}}}\n"
+    );
+    let forged_nat_wire = encode_delta_from_text_export(
+        &forged_nat_ndjson,
+        checkpoint.base_decl_names(),
+        checkpoint.closure_blake3(),
+    )
+    .expect("encode forged empty Nat delta");
+    let err16_nat_delta = kernel
+        .verify_binary_delta_export(
+            &checkpoint,
+            &forged_nat_wire,
+            &DeltaVerifyPolicy::for_target_root("forged_nat_zero"),
+        )
+        .expect_err("Control 16a (P0-2 empty inductive Nat : Prop + lit 0 in delta) must fail closed");
+    assert_eq!(err16_nat_delta.code, E_KERNEL_INVALID_IND);
+
+    let forged_nat_dag = ExportDag::parse_ndjson(forged_nat_ndjson.as_bytes(), 1024 * 1024)
+        .expect("parse forged empty Nat dag");
+    let err16_nat_full = check_export_dag_kernel(&forged_nat_dag, "forged_nat_zero", &limits)
+        .expect_err("Control 16b (P0-2 empty inductive Nat : Prop + lit 0 in full kernel) must fail closed");
+    assert_eq!(err16_nat_full.code, E_KERNEL_INVALID_IND);
+
+    let forged_str_ndjson = format!(
+        "{base_ndjson}\
+{{\"in\":5,\"str\":{{\"pre\":0,\"str\":\"String\"}}}}\n\
+{{\"in\":6,\"str\":{{\"pre\":0,\"str\":\"forged_str_thm\"}}}}\n\
+{{\"ie\":8,\"const\":{{\"name\":5,\"us\":[]}}}}\n\
+{{\"ie\":9,\"strVal\":\"pwn\"}}\n\
+{{\"inductive\":{{\"types\":[{{\"name\":5,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[5],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}}],\"ctors\":[],\"recs\":[]}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":6,\"type\":8,\"value\":9}}}}\n"
+    );
+    let forged_str_wire = encode_delta_from_text_export(
+        &forged_str_ndjson,
+        checkpoint.base_decl_names(),
+        checkpoint.closure_blake3(),
+    )
+    .expect("encode forged empty String delta");
+    let err16_str_delta = kernel
+        .verify_binary_delta_export(
+            &checkpoint,
+            &forged_str_wire,
+            &DeltaVerifyPolicy::for_target_root("forged_str_thm"),
+        )
+        .expect_err("Control 16c (P0-2 empty inductive String : Prop + strVal in delta) must fail closed");
+    assert_eq!(err16_str_delta.code, E_KERNEL_INVALID_IND);
+
+    let forged_str_dag = ExportDag::parse_ndjson(forged_str_ndjson.as_bytes(), 1024 * 1024)
+        .expect("parse forged empty String dag");
+    let err16_str_full = check_export_dag_kernel(&forged_str_dag, "forged_str_thm", &limits)
+        .expect_err("Control 16d (P0-2 empty inductive String : Prop + strVal in full kernel) must fail closed");
+    assert_eq!(err16_str_full.code, E_KERNEL_INVALID_IND);
+}
+
+#[test]
+fn positive_delta_introducing_genuine_pinned_classical_choice_passes() {
+    let tmp = TempDirGuard::create("genuine-choice-delta");
+
+    // Base module intentionally omits `Classical.choice` (uses only `Eq` / `Nat`).
+    let base_src = r#"
+def baseTwo : Nat := 2
+theorem base_two_eq : baseTwo = 2 := rfl
+"#;
+
+    // Delta module introduces genuine Lean 4.35 `Classical.choice` on top of base!
+    let delta_src = r#"
+import ChoiceBase
+
+noncomputable def delta_uses_classical_choice : Nonempty Nat → Nat :=
+  fun h => Classical.choice h
+
+theorem delta_choice_thm : (baseTwo = 2) ∧ (delta_uses_classical_choice (Nonempty.intro 0) = delta_uses_classical_choice (Nonempty.intro 0)) :=
+  ⟨base_two_eq, rfl⟩
+"#;
+
+    compile_lean435_module(&tmp.0, "ChoiceBase", base_src);
+    compile_lean435_module(&tmp.0, "ChoiceDelta", delta_src);
+
+    let base_ndjson = export_lean435_roots(&tmp.0, "ChoiceBase", &["base_two_eq"]);
+    let full_ndjson = export_lean435_roots(&tmp.0, "ChoiceDelta", &["delta_choice_thm"]);
+    let full_str = std::str::from_utf8(&full_ndjson).expect("utf8");
+
+    let kernel = NoStdLeanKernel::new();
+    let limits = KernelCheckLimits::default_nostd();
+    let checkpoint = kernel
+        .checkpoint_base_env(
+            &base_ndjson,
+            BaseCheckpointRoots::AllDeclsInDag,
+            16 * 1024 * 1024,
+            &limits,
+        )
+        .expect("checkpoint ChoiceBase");
+    assert!(
+        !checkpoint.base_decl_names().contains("Classical.choice"),
+        "ChoiceBase must omit Classical.choice"
+    );
+
+    let delta_wire = encode_delta_from_text_export(
+        full_str,
+        checkpoint.base_decl_names(),
+        checkpoint.closure_blake3(),
+    )
+    .expect("encode genuine Classical.choice delta");
+    let report = kernel
+        .verify_binary_delta_export(
+            &checkpoint,
+            &delta_wire,
+            &DeltaVerifyPolicy::for_target_root("delta_choice_thm"),
+        )
+        .expect("genuine pinned Lean 4.35 Classical.choice in delta MUST pass");
+    assert!(
+        report.axioms_used().iter().any(|a| a == "Classical.choice"),
+        "report must record Classical.choice"
     );
 }
