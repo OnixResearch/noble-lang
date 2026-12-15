@@ -156,8 +156,24 @@ fn cmd_transpile(src_path: &Path, out_path: Option<&Path>) -> Result<(), String>
         print!("{}", out.nssa_source);
     }
     eprintln!(
-        "[noble-rust-to-nssa OK] fn={} arity={} slots={} frame={}B ssa_blake3={}",
-        out.fn_name, out.arity, out.num_slots, out.frame_bytes, out.ssa_blake3
+        "[noble-rust-to-nssa OK] fn={} arity={} slots={} frame={}B precheck_vectors={} ssa_blake3={}",
+        out.fn_name, out.arity, out.num_slots, out.frame_bytes, out.precheck_vectors_run, out.ssa_blake3
+    );
+    Ok(())
+}
+
+fn cmd_check(src_path: &Path) -> Result<(), String> {
+    let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+    let out = transpile_rust_to_nssa(&src).map_err(|e| format!("check failed: {e}"))?;
+    println!(
+        "[noble-rust-to-nssa CHECK OK] fn={} pre={} post={} inv={} ct={} vectors={} ssa_blake3={} (trust_role=untrusted_authoring_preflight, execution_admitted=false)",
+        out.fn_name,
+        out.contracts.pre.len(),
+        out.contracts.post.len(),
+        out.contracts.inv.len(),
+        out.contracts.ct.is_some(),
+        out.precheck_vectors_run,
+        out.ssa_blake3,
     );
     Ok(())
 }
@@ -183,8 +199,15 @@ fn main() {
             };
             cmd_transpile(Path::new(src), args.get(3).map(Path::new))
         }
+        Some("check") => {
+            let Some(src) = args.get(2) else {
+                eprintln!("usage: noble-rust-to-nssa check <in.rs>");
+                process::exit(2);
+            };
+            cmd_check(Path::new(src))
+        }
         _ => {
-            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa]>");
+            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa] | check <in.rs>>");
             process::exit(2);
         }
     };

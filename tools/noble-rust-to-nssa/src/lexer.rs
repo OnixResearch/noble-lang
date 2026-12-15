@@ -1,7 +1,12 @@
 #![forbid(unsafe_code)]
-//! Deterministic lexer for the pure Rust subset (`tools/noble-rust-to-nssa`).
+//! Deterministic lexer for the pure Rust subset (`tools/noble-rust-to-nssa`),
+//! tracking exact 1-based line/column spans and structured inline contract doc comments
+//! (`/// @pre ...`, `/// @post ...`, `/// @inv ...`, `/// @ct public(...) secret(...)`).
 
-use crate::ast::{RustPreDirective, TranspileError, MAX_SOURCE_BYTES};
+use crate::ast::{
+    ContractAnnotations, ContractClause, CtPolicyAnnotation, RustPreDirective, SourceSpan,
+    TranspileError, MAX_SOURCE_BYTES,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -61,16 +66,247 @@ pub enum TokenKind {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Token {
     pub kind: TokenKind,
-    pub line: usize,
+    pub span: SourceSpan,
 }
 
 #[derive(Clone, Debug)]
 pub struct LexOutput {
     pub pre_directives: Vec<RustPreDirective>,
+    pub contracts: ContractAnnotations,
     pub tokens: Vec<Token>,
 }
 
-fn parse_int_literal(raw: &str, line: usize) -> Result<(u64, bool), TranspileError> {
+fn is_ident_str(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn parse_ct_directive(raw: &str, span: SourceSpan) -> Result<CtPolicyAnnotation, TranspileError> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@ct` directive; expected `@ct public(...) secret(...)`",
+        )
+        .with_hint("specify at least one clause, e.g. `/// @ct public(len) secret(key)`"));
+    }
+
+    let mut public_params: Vec<String> = Vec::new();
+    let mut secret_params: Vec<String> = Vec::new();
+    let mut seen_public = false;
+    let mut seen_secret = false;
+
+    while !rest.is_empty() {
+        let (is_public, after_kw) = if let Some(after) = rest.strip_prefix("public") {
+            if seen_public {
+                return Err(TranspileError::with_span(
+                    "E_R2N_CONTRACT_SYNTAX",
+                    span,
+                    "duplicate `public(...)` clause in `@ct` directive",
+                ));
+            }
+            seen_public = true;
+            (true, after.trim_start())
+        } else if let Some(after) = rest.strip_prefix("secret") {
+            if seen_secret {
+                return Err(TranspileError::with_span(
+                    "E_R2N_CONTRACT_SYNTAX",
+                    span,
+                    "duplicate `secret(...)` clause in `@ct` directive",
+                ));
+            }
+            seen_secret = true;
+            (false, after.trim_start())
+        } else {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                format!("unexpected `@ct` clause `{rest}`; expected `public(...)` or `secret(...)`"),
+            )
+            .with_hint("use `/// @ct public(a, b) secret(k)`"));
+        };
+
+        let Some(after_open) = after_kw.strip_prefix('(') else {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "expected `(` after `public`/`secret` in `@ct` directive",
+            ));
+        };
+        let Some(close_idx) = after_open.find(')') else {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "unterminated `(` in `@ct` directive",
+            ));
+        };
+        let list_body = after_open[..close_idx].trim();
+        let target = if is_public {
+            &mut public_params
+        } else {
+            &mut secret_params
+        };
+        if !list_body.is_empty() {
+            for item in list_body.split(',') {
+                let name = item.trim();
+                if !is_ident_str(name) {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_CONTRACT_SYNTAX",
+                        span,
+                        format!("invalid parameter identifier `{name}` in `@ct` directive"),
+                    ));
+                }
+                if target.iter().any(|existing| existing == name) {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_CONTRACT_CT_DUPLICATE",
+                        span,
+                        format!("duplicate parameter `{name}` in `@ct` clause"),
+                    ));
+                }
+                target.push(name.to_string());
+            }
+        }
+        rest = after_open[close_idx.saturating_add(1)..].trim_start();
+    }
+
+    if public_params.is_empty() && secret_params.is_empty() {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "`@ct` directive declares neither public nor secret parameters",
+        ));
+    }
+
+    Ok(CtPolicyAnnotation {
+        span,
+        public_params,
+        secret_params,
+    })
+}
+
+fn parse_doc_contract_comment(
+    comment: &str,
+    line: usize,
+    comment_start_col: usize,
+    contracts: &mut ContractAnnotations,
+) -> Result<(), TranspileError> {
+    let Some(after_doc) = comment.strip_prefix("///") else {
+        return Ok(());
+    };
+    let leading_ws = after_doc
+        .bytes()
+        .take_while(|b| b.is_ascii_whitespace())
+        .count();
+    let trimmed = after_doc.trim();
+    let col = comment_start_col
+        .saturating_add(3)
+        .saturating_add(leading_ws);
+    let span = SourceSpan::new(line, col);
+
+    if trimmed == "@pre" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@pre` annotation",
+        )
+        .with_hint("e.g. `/// @pre readable_const 0 64` or `/// @pre arg_bounds 2 0 1024`"));
+    }
+    if let Some(pre_body) = trimmed.strip_prefix("@pre ") {
+        let body = pre_body.trim();
+        if body.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "empty `@pre` annotation",
+            ));
+        }
+        contracts.pre.push(RustPreDirective {
+            line,
+            column: col,
+            raw_directive: body.to_string(),
+        });
+        return Ok(());
+    }
+
+    if trimmed == "@post" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@post` annotation",
+        )
+        .with_hint("e.g. `/// @post ret >= 0`"));
+    }
+    if let Some(post_body) = trimmed.strip_prefix("@post ") {
+        let expr = post_body.trim();
+        if expr.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "empty `@post` annotation",
+            ));
+        }
+        contracts.post.push(ContractClause {
+            span,
+            expr: expr.to_string(),
+        });
+        return Ok(());
+    }
+
+    if trimmed == "@inv" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@inv` annotation",
+        )
+        .with_hint("e.g. `/// @inv acc <= len`"));
+    }
+    if let Some(inv_body) = trimmed.strip_prefix("@inv ") {
+        let expr = inv_body.trim();
+        if expr.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "empty `@inv` annotation",
+            ));
+        }
+        contracts.inv.push(ContractClause {
+            span,
+            expr: expr.to_string(),
+        });
+        return Ok(());
+    }
+
+    if trimmed == "@ct" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@ct` annotation",
+        )
+        .with_hint("e.g. `/// @ct public(len) secret(key)`"));
+    }
+    if let Some(ct_body) = trimmed.strip_prefix("@ct ") {
+        let parsed_ct = parse_ct_directive(ct_body, span)?;
+        if contracts.ct.is_some() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "multiple `@ct` annotations on the same function are forbidden",
+            )
+            .with_hint("combine public(...) and secret(...) into a single `/// @ct` line"));
+        }
+        contracts.ct = Some(parsed_ct);
+        return Ok(());
+    }
+
+    Ok(())
+}
+
+fn parse_int_literal(raw: &str, span: SourceSpan) -> Result<(u64, bool), TranspileError> {
     let (digits_part, signed) = if let Some(s) = raw.strip_suffix("i64") {
         (s, true)
     } else if let Some(s) = raw.strip_suffix("u64") {
@@ -86,15 +322,25 @@ fn parse_int_literal(raw: &str, line: usize) -> Result<(u64, bool), TranspileErr
     };
     let clean = digits_part.replace('_', "");
     let val = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
-        u64::from_str_radix(hex, 16)
-            .map_err(|e| TranspileError::new("E_R2N_LEX", line, format!("invalid hex literal `{raw}`: {e}")))?
+        u64::from_str_radix(hex, 16).map_err(|e| {
+            TranspileError::with_span("E_R2N_LEX", span, format!("invalid hex literal `{raw}`: {e}"))
+        })?
     } else if let Some(bin) = clean.strip_prefix("0b").or_else(|| clean.strip_prefix("0B")) {
-        u64::from_str_radix(bin, 2)
-            .map_err(|e| TranspileError::new("E_R2N_LEX", line, format!("invalid binary literal `{raw}`: {e}")))?
+        u64::from_str_radix(bin, 2).map_err(|e| {
+            TranspileError::with_span(
+                "E_R2N_LEX",
+                span,
+                format!("invalid binary literal `{raw}`: {e}"),
+            )
+        })?
     } else {
-        clean
-            .parse::<u64>()
-            .map_err(|e| TranspileError::new("E_R2N_LEX", line, format!("invalid integer literal `{raw}`: {e}")))?
+        clean.parse::<u64>().map_err(|e| {
+            TranspileError::with_span(
+                "E_R2N_LEX",
+                span,
+                format!("invalid integer literal `{raw}`: {e}"),
+            )
+        })?
     };
     Ok((val, signed))
 }
@@ -104,74 +350,87 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
         return Err(TranspileError::new(
             "E_R2N_LEX",
             0,
-            format!("source length {} exceeds maximum {MAX_SOURCE_BYTES}", src.len()),
+            format!(
+                "source length {} exceeds maximum {MAX_SOURCE_BYTES}",
+                src.len()
+            ),
         ));
     }
 
     let bytes = src.as_bytes();
     let mut i = 0usize;
     let mut line = 1usize;
-    let mut pre_directives = Vec::new();
+    let mut col = 1usize;
+    let mut contracts = ContractAnnotations::default();
     let mut tokens = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\n' {
             line = line.saturating_add(1);
+            col = 1;
             i = i.saturating_add(1);
             continue;
         }
         if b.is_ascii_whitespace() {
+            col = col.saturating_add(1);
             i = i.saturating_add(1);
             continue;
         }
 
-        // Line comments (`//` or `/// @pre ...`)
+        // Line comments (`//` or `/// @pre|@post|@inv|@ct ...`)
         if b == b'/' && i.saturating_add(1) < bytes.len() && bytes[i.saturating_add(1)] == b'/' {
             let start = i;
+            let start_col = col;
             while i < bytes.len() && bytes[i] != b'\n' {
                 i = i.saturating_add(1);
+                col = col.saturating_add(1);
             }
             let comment = &src[start..i];
-            if let Some(after_doc) = comment.strip_prefix("///") {
-                let trimmed = after_doc.trim();
-                if let Some(pre) = trimmed.strip_prefix("@pre ") {
-                    pre_directives.push(RustPreDirective {
-                        line,
-                        raw_directive: pre.trim().to_string(),
-                    });
-                }
-            }
+            parse_doc_contract_comment(comment, line, start_col, &mut contracts)?;
             continue;
         }
 
         // Block comments `/* ... */`
         if b == b'/' && i.saturating_add(1) < bytes.len() && bytes[i.saturating_add(1)] == b'*' {
-            let start_line = line;
+            let start_span = SourceSpan::new(line, col);
             i = i.saturating_add(2);
+            col = col.saturating_add(2);
             let mut closed = false;
             while i.saturating_add(1) < bytes.len() {
                 if bytes[i] == b'\n' {
                     line = line.saturating_add(1);
+                    col = 1;
+                    i = i.saturating_add(1);
+                    continue;
                 }
                 if bytes[i] == b'*' && bytes[i.saturating_add(1)] == b'/' {
                     i = i.saturating_add(2);
+                    col = col.saturating_add(2);
                     closed = true;
                     break;
                 }
                 i = i.saturating_add(1);
+                col = col.saturating_add(1);
             }
             if !closed {
-                return Err(TranspileError::new("E_R2N_LEX", start_line, "unterminated block comment"));
+                return Err(TranspileError::with_span(
+                    "E_R2N_LEX",
+                    start_span,
+                    "unterminated block comment",
+                ));
             }
             continue;
         }
+
+        let tok_span = SourceSpan::new(line, col);
 
         // Identifiers & keywords
         if b.is_ascii_alphabetic() || b == b'_' {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i = i.saturating_add(1);
+                col = col.saturating_add(1);
             }
             let ident = &src[start..i];
             let kind = match ident {
@@ -190,7 +449,10 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
                 "pub" => TokenKind::Pub,
                 _ => TokenKind::Ident(ident.to_string()),
             };
-            tokens.push(Token { kind, line });
+            tokens.push(Token {
+                kind,
+                span: tok_span,
+            });
             continue;
         }
 
@@ -199,12 +461,13 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
             let start = i;
             while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i = i.saturating_add(1);
+                col = col.saturating_add(1);
             }
             let raw = &src[start..i];
-            let (val, signed) = parse_int_literal(raw, line)?;
+            let (val, signed) = parse_int_literal(raw, tok_span)?;
             tokens.push(Token {
                 kind: TokenKind::IntLit { val, signed },
-                line,
+                span: tok_span,
             });
             continue;
         }
@@ -230,8 +493,12 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
             _ => None,
         };
         if let Some(kind) = two_char {
-            tokens.push(Token { kind, line });
+            tokens.push(Token {
+                kind,
+                span: tok_span,
+            });
             i = i.saturating_add(2);
+            col = col.saturating_add(2);
             continue;
         }
 
@@ -257,23 +524,29 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
             b'<' => TokenKind::Lt,
             b'>' => TokenKind::Gt,
             other => {
-                return Err(TranspileError::new(
+                return Err(TranspileError::with_span(
                     "E_R2N_LEX",
-                    line,
+                    tok_span,
                     format!("unexpected character `{}`", char::from(other)),
                 ));
             }
         };
-        tokens.push(Token { kind: single, line });
+        tokens.push(Token {
+            kind: single,
+            span: tok_span,
+        });
         i = i.saturating_add(1);
+        col = col.saturating_add(1);
     }
 
     tokens.push(Token {
         kind: TokenKind::Eof,
-        line,
+        span: SourceSpan::new(line, col),
     });
+    let pre_directives = contracts.pre.clone();
     Ok(LexOutput {
         pre_directives,
+        contracts,
         tokens,
     })
 }

@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
-//! Typed AST and error types for the strictly untrusted Rust-subset -> `.nssa` transpiler.
+//! Typed AST, inline contract annotations, source-span diagnostics, and error types
+//! for the strictly untrusted Rust-subset -> `.nssa` transpiler.
 
 use std::fmt;
 
@@ -8,12 +9,45 @@ use noble_ssa_ast::Blake3Hex;
 pub const MAX_SOURCE_BYTES: usize = 512 * 1024;
 pub const MAX_NESTING_DEPTH: usize = 48;
 
-/// Fail-closed structured error with explicit diagnostic code (`E_R2N_*`).
+/// 1-based line and column source position for precise diagnostics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SourceSpan {
+    pub line: usize,
+    pub column: usize,
+}
+
+impl SourceSpan {
+    pub const fn new(line: usize, column: usize) -> Self {
+        Self { line, column }
+    }
+
+    pub const fn line_only(line: usize) -> Self {
+        Self { line, column: 0 }
+    }
+}
+
+impl fmt::Display for SourceSpan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.line > 0 && self.column > 0 {
+            write!(f, "line {}:{}", self.line, self.column)
+        } else if self.line > 0 {
+            write!(f, "line {}", self.line)
+        } else {
+            write!(f, "line ?")
+        }
+    }
+}
+
+/// Fail-closed structured error with explicit diagnostic code (`E_R2N_*`),
+/// exact 1-based line/column span, optional concrete counterexample, and fix hint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TranspileError {
     pub code: String,
     pub line: usize,
+    pub column: usize,
     pub message: String,
+    pub counterexample: Option<String>,
+    pub hint: Option<String>,
 }
 
 impl TranspileError {
@@ -21,18 +55,66 @@ impl TranspileError {
         Self {
             code: code.into(),
             line,
+            column: 0,
             message: message.into(),
+            counterexample: None,
+            hint: None,
+        }
+    }
+
+    pub fn with_span(
+        code: impl Into<String>,
+        span: SourceSpan,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            line: span.line,
+            column: span.column,
+            message: message.into(),
+            counterexample: None,
+            hint: None,
+        }
+    }
+
+    pub fn with_counterexample(mut self, cex: impl Into<String>) -> Self {
+        self.counterexample = Some(cex.into());
+        self
+    }
+
+    pub fn with_hint(mut self, hint: impl Into<String>) -> Self {
+        self.hint = Some(hint.into());
+        self
+    }
+
+    pub const fn span(&self) -> SourceSpan {
+        SourceSpan {
+            line: self.line,
+            column: self.column,
         }
     }
 }
 
 impl fmt::Display for TranspileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.line > 0 {
-            write!(f, "{} (line {}): {}", self.code, self.line, self.message)
+        if self.line > 0 && self.column > 0 {
+            write!(
+                f,
+                "{} (line {}:{}): {}",
+                self.code, self.line, self.column, self.message
+            )?;
+        } else if self.line > 0 {
+            write!(f, "{} (line {}): {}", self.code, self.line, self.message)?;
         } else {
-            write!(f, "{}: {}", self.code, self.message)
+            write!(f, "{}: {}", self.code, self.message)?;
         }
+        if let Some(cex) = &self.counterexample {
+            write!(f, "\n  counterexample: {cex}")?;
+        }
+        if let Some(hint) = &self.hint {
+            write!(f, "\n  hint: {hint}")?;
+        }
+        Ok(())
     }
 }
 
@@ -64,7 +146,48 @@ impl RustType {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustPreDirective {
     pub line: usize,
+    pub column: usize,
     pub raw_directive: String,
+}
+
+impl RustPreDirective {
+    pub const fn span(&self) -> SourceSpan {
+        SourceSpan {
+            line: self.line,
+            column: self.column,
+        }
+    }
+}
+
+/// Structured postcondition or loop-invariant clause (`/// @post ...`, `/// @inv ...`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContractClause {
+    pub span: SourceSpan,
+    pub expr: String,
+}
+
+/// Constant-time information-flow policy (`/// @ct public(...) secret(...)`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CtPolicyAnnotation {
+    pub span: SourceSpan,
+    pub public_params: Vec<String>,
+    pub secret_params: Vec<String>,
+}
+
+/// Structured inline contract annotations attached to a [`RustFn`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContractAnnotations {
+    pub pre: Vec<RustPreDirective>,
+    pub post: Vec<ContractClause>,
+    pub inv: Vec<ContractClause>,
+    pub ct: Option<CtPolicyAnnotation>,
+}
+
+impl ContractAnnotations {
+    pub fn is_empty(&self) -> bool {
+        let Self { pre, post, inv, ct } = self;
+        pre.is_empty() && post.is_empty() && inv.is_empty() && ct.is_none()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -72,16 +195,37 @@ pub struct RustParam {
     pub name: String,
     pub ty: RustType,
     pub line: usize,
+    pub column: usize,
+}
+
+impl RustParam {
+    pub const fn span(&self) -> SourceSpan {
+        SourceSpan {
+            line: self.line,
+            column: self.column,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustFn {
     pub pre_directives: Vec<RustPreDirective>,
+    pub contracts: ContractAnnotations,
     pub name: String,
     pub params: Vec<RustParam>,
     pub ret_ty: RustType,
     pub body: Vec<RustStmt>,
     pub line: usize,
+    pub column: usize,
+}
+
+impl RustFn {
+    pub const fn span(&self) -> SourceSpan {
+        SourceSpan {
+            line: self.line,
+            column: self.column,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,6 +233,9 @@ pub enum BinOp {
     Add,
     Sub,
     Mul,
+    WrappingAdd,
+    WrappingSub,
+    WrappingMul,
     BitAnd,
     BitOr,
     BitXor,
@@ -125,56 +272,85 @@ pub enum RustExpr {
     IntLit {
         val: u64,
         signed: bool,
-        line: usize,
+        span: SourceSpan,
     },
     BoolLit {
         val: bool,
-        line: usize,
+        span: SourceSpan,
     },
     Var {
         name: String,
-        line: usize,
+        span: SourceSpan,
     },
     Unary {
         op: UnaryOp,
         expr: Box<RustExpr>,
-        line: usize,
+        span: SourceSpan,
     },
     Binary {
         op: BinOp,
         lhs: Box<RustExpr>,
         rhs: Box<RustExpr>,
-        line: usize,
+        span: SourceSpan,
     },
     Cast {
         expr: Box<RustExpr>,
         ty: RustType,
-        line: usize,
+        span: SourceSpan,
     },
     Index {
         buf: String,
         idx: Box<RustExpr>,
-        line: usize,
+        span: SourceSpan,
     },
     HelperCall {
         name: String,
         args: Vec<RustExpr>,
-        line: usize,
+        span: SourceSpan,
     },
 }
 
 impl RustExpr {
-    pub fn line(&self) -> usize {
+    pub const fn span(&self) -> SourceSpan {
         match self {
-            Self::IntLit { line, .. }
-            | Self::BoolLit { line, .. }
-            | Self::Var { line, .. }
-            | Self::Unary { line, .. }
-            | Self::Binary { line, .. }
-            | Self::Cast { line, .. }
-            | Self::Index { line, .. }
-            | Self::HelperCall { line, .. } => *line,
+            Self::IntLit {
+                val: _,
+                signed: _,
+                span,
+            }
+            | Self::BoolLit { val: _, span }
+            | Self::Var { name: _, span }
+            | Self::Unary {
+                op: _,
+                expr: _,
+                span,
+            }
+            | Self::Binary {
+                op: _,
+                lhs: _,
+                rhs: _,
+                span,
+            }
+            | Self::Cast {
+                expr: _,
+                ty: _,
+                span,
+            }
+            | Self::Index {
+                buf: _,
+                idx: _,
+                span,
+            }
+            | Self::HelperCall {
+                name: _,
+                args: _,
+                span,
+            } => *span,
         }
+    }
+
+    pub const fn line(&self) -> usize {
+        self.span().line
     }
 }
 
@@ -185,48 +361,94 @@ pub enum RustStmt {
         mutable: bool,
         ty: Option<RustType>,
         init: RustExpr,
-        line: usize,
+        span: SourceSpan,
     },
     Assign {
         name: String,
         op: AssignOp,
         value: RustExpr,
-        line: usize,
+        span: SourceSpan,
     },
     IndexAssign {
         buf: String,
         idx: RustExpr,
         value: RustExpr,
-        line: usize,
+        span: SourceSpan,
     },
     HelperStmt {
         name: String,
         args: Vec<RustExpr>,
-        line: usize,
+        span: SourceSpan,
     },
     If {
         cond: RustExpr,
         then_body: Vec<RustStmt>,
         else_body: Vec<RustStmt>,
-        line: usize,
+        span: SourceSpan,
     },
     ForRange {
         iter: String,
         end: RustExpr,
         body: Vec<RustStmt>,
-        line: usize,
+        span: SourceSpan,
     },
     Break {
-        line: usize,
+        span: SourceSpan,
     },
     BreakIf {
         cond: RustExpr,
-        line: usize,
+        span: SourceSpan,
     },
     Return {
         value: RustExpr,
-        line: usize,
+        span: SourceSpan,
     },
+}
+
+impl RustStmt {
+    pub const fn span(&self) -> SourceSpan {
+        match self {
+            Self::Let {
+                name: _,
+                mutable: _,
+                ty: _,
+                init: _,
+                span,
+            }
+            | Self::Assign {
+                name: _,
+                op: _,
+                value: _,
+                span,
+            }
+            | Self::IndexAssign {
+                buf: _,
+                idx: _,
+                value: _,
+                span,
+            }
+            | Self::HelperStmt {
+                name: _,
+                args: _,
+                span,
+            }
+            | Self::If {
+                cond: _,
+                then_body: _,
+                else_body: _,
+                span,
+            }
+            | Self::ForRange {
+                iter: _,
+                end: _,
+                body: _,
+                span,
+            }
+            | Self::Break { span }
+            | Self::BreakIf { cond: _, span }
+            | Self::Return { value: _, span } => *span,
+        }
+    }
 }
 
 /// Verified transpilation artifact checked through `noble-ssa-ast`.
@@ -238,4 +460,6 @@ pub struct TranspileOutput {
     pub arity: usize,
     pub num_slots: usize,
     pub frame_bytes: usize,
+    pub contracts: ContractAnnotations,
+    pub precheck_vectors_run: usize,
 }

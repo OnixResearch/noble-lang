@@ -1,0 +1,819 @@
+"""Zero-dependency Python stdlib consumer SDK for Noble `.npkg` v1/v2 containers.
+
+Security & Honest Trust Boundary (matching docs/SCOPE_CARD.md and Vault #37):
+- `trust_level = "authenticated_pinned_code"` (`lean_proof_replayed = False`):
+  Authenticating an `.npkg` against a `noble-pinned-spec-manifest/v2` proves that the
+  container structure, zero-padding gaps, section BLAKE3-256 digests, `NFAT` multi-ISA
+  slices, and exact executable symbol bytes/offsets match the consumer's out-of-band pin.
+  It does NOT replay a Lean 4.35 theorem proof.
+- Strict fail-closed verification runs BEFORE any executable memory mapping (`W^X`:
+  allocated `PROT_READ | PROT_WRITE`, populated with verified `exec_text`, then sealed
+  to `PROT_READ | PROT_EXEC` via `mprotect`; never `RWX`).
+- Zero external dependencies: pure-Python BLAKE3-256 + Python stdlib only.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import hmac
+import json
+import mmap
+import platform
+import struct
+from dataclasses import dataclass
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+# ---------------------------------------------------------------------------
+# Wire constants matching `crates/noble-verify-core/src/npkg_core.rs`
+# ---------------------------------------------------------------------------
+
+NPKG_MAGIC_V1 = b"NPKG\x01\x00\x00\x00"
+NPKG_MAGIC_V2 = b"NPKG\x02\x00\x00\x00"
+NPKG_VERSION_V1 = 1
+NPKG_VERSION_V2 = 2
+NPKG_HEADER_SIZE = 512
+NPKG_HEADER_HASH_COVERED = 480
+NPKG_PAGE_SIZE = 4096
+NPKG_SYMTAB_ENTRY_SIZE = 128
+NPKG_SYM_NAME_MAX = 64
+NPKG_SYM_ISA_MAX = 48
+NPKG_MAX_SYMBOLS = 4096
+NPKG_MAX_METADATA_BYTES = 16 * 1024 * 1024
+NPKG_MAX_FILE_BYTES = 256 * 1024 * 1024
+NPKG_MAX_ISA_SLICES = 16
+
+NPKG_FLAG_HAS_EXEC_TEXT = 1 << 0
+NPKG_FLAG_HAS_WITNESS = 1 << 1
+NPKG_FLAG_HAS_APPROVAL = 1 << 2
+NPKG_FLAG_ELF_EXEC = 1 << 3
+NPKG_FLAG_ELF_DYN = 1 << 4
+NPKG_FLAG_FAT_MULTI_ISA = 1 << 5
+NPKG_KNOWN_FLAGS_MASK = (
+    NPKG_FLAG_HAS_EXEC_TEXT
+    | NPKG_FLAG_HAS_WITNESS
+    | NPKG_FLAG_HAS_APPROVAL
+    | NPKG_FLAG_ELF_EXEC
+    | NPKG_FLAG_ELF_DYN
+    | NPKG_FLAG_FAT_MULTI_ISA
+)
+
+NFAT_PAYLOAD_MAGIC = b"NFAT\x01\x00\x00\x00"
+NFAT_PAYLOAD_HEADER_SIZE = 16
+NFAT_SLICE_RECORD_SIZE = 64
+
+ISA_WIRE_ID_TO_NAME: Dict[int, str] = {
+    1: "x86_64-avx512vl",
+    2: "x86_64-avx2",
+    3: "x86_64-baseline",
+    4: "aarch64-neon",
+    5: "wasm32",
+}
+ISA_NAME_TO_WIRE_ID: Dict[str, int] = {v: k for k, v in ISA_WIRE_ID_TO_NAME.items()}
+
+SCHEMA_PINNED_SPEC_MANIFEST_V1 = "noble-pinned-spec-manifest/v1"
+SCHEMA_PINNED_SPEC_MANIFEST_V2 = "noble-pinned-spec-manifest/v2"
+
+HONEST_TRUST_LEVEL = "authenticated_pinned_code"
+HONEST_SCOPE_NOTICE = (
+    "authenticated_pinned_code ONLY (lean_proof_replayed=False): verifies .npkg container "
+    "integrity and noble-pinned-spec-manifest/v2 exact symbol code/offset pins; does NOT "
+    "replay Lean 4.35 proof exports."
+)
+
+
+class NpkgError(ValueError):
+    """Fail-closed `.npkg` verification or manifest authentication error."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(f"{code}: {message}")
+        self.code = code
+        self.message = message
+
+
+# ---------------------------------------------------------------------------
+# Pure-Python BLAKE3-256 (zero external dependencies)
+# ---------------------------------------------------------------------------
+
+_B3_IV: Tuple[int, ...] = (
+    0x6A09E667,
+    0xBB67AE85,
+    0x3C6EF372,
+    0xA54FF53A,
+    0x510E527F,
+    0x9B05688C,
+    0x1F83D9AB,
+    0x5BE0CD19,
+)
+_B3_MSG_PERM: Tuple[int, ...] = (2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8)
+_B3_CHUNK_LEN = 1024
+_B3_BLOCK_LEN = 64
+_B3_FLAG_CHUNK_START = 1 << 0
+_B3_FLAG_CHUNK_END = 1 << 1
+_B3_FLAG_PARENT = 1 << 2
+_B3_FLAG_ROOT = 1 << 3
+_MASK32 = 0xFFFFFFFF
+
+
+def _rotr32(x: int, n: int) -> int:
+    return ((x >> n) | ((x << (32 - n)) & _MASK32)) & _MASK32
+
+
+def _b3_g(s: List[int], a: int, b: int, c: int, d: int, mx: int, my: int) -> None:
+    s[a] = (s[a] + s[b] + mx) & _MASK32
+    s[d] = _rotr32(s[d] ^ s[a], 16)
+    s[c] = (s[c] + s[d]) & _MASK32
+    s[b] = _rotr32(s[b] ^ s[c], 12)
+    s[a] = (s[a] + s[b] + my) & _MASK32
+    s[d] = _rotr32(s[d] ^ s[a], 8)
+    s[c] = (s[c] + s[d]) & _MASK32
+    s[b] = _rotr32(s[b] ^ s[c], 7)
+
+
+def _b3_compress(
+    cv: Sequence[int],
+    block_words: Sequence[int],
+    counter: int,
+    block_len: int,
+    flags: int,
+) -> List[int]:
+    s = [
+        cv[0],
+        cv[1],
+        cv[2],
+        cv[3],
+        cv[4],
+        cv[5],
+        cv[6],
+        cv[7],
+        _B3_IV[0],
+        _B3_IV[1],
+        _B3_IV[2],
+        _B3_IV[3],
+        counter & _MASK32,
+        (counter >> 32) & _MASK32,
+        block_len & _MASK32,
+        flags & _MASK32,
+    ]
+    m = list(block_words)
+    for r in range(7):
+        _b3_g(s, 0, 4, 8, 12, m[0], m[1])
+        _b3_g(s, 1, 5, 9, 13, m[2], m[3])
+        _b3_g(s, 2, 6, 10, 14, m[4], m[5])
+        _b3_g(s, 3, 7, 11, 15, m[6], m[7])
+        _b3_g(s, 0, 5, 10, 15, m[8], m[9])
+        _b3_g(s, 1, 6, 11, 12, m[10], m[11])
+        _b3_g(s, 2, 7, 8, 13, m[12], m[13])
+        _b3_g(s, 3, 4, 9, 14, m[14], m[15])
+        if r < 6:
+            m = [m[i] for i in _B3_MSG_PERM]
+    for i in range(8):
+        s[i] ^= s[i + 8]
+        s[i + 8] ^= cv[i]
+    return s
+
+
+def _block_to_words(block: bytes) -> Tuple[int, ...]:
+    if len(block) < _B3_BLOCK_LEN:
+        block = block + b"\x00" * (_B3_BLOCK_LEN - len(block))
+    return struct.unpack("<16I", block)
+
+
+def _chunk_cv(chunk: bytes, counter: int, is_root: bool) -> List[int]:
+    cv = list(_B3_IV)
+    if not chunk:
+        flags = _B3_FLAG_CHUNK_START | _B3_FLAG_CHUNK_END | (_B3_FLAG_ROOT if is_root else 0)
+        return _b3_compress(cv, (0,) * 16, counter, 0, flags)[:8]
+    offset = 0
+    total = len(chunk)
+    block_idx = 0
+    while offset < total:
+        end = min(offset + _B3_BLOCK_LEN, total)
+        block = chunk[offset:end]
+        flags = 0
+        if block_idx == 0:
+            flags |= _B3_FLAG_CHUNK_START
+        if end == total:
+            flags |= _B3_FLAG_CHUNK_END
+            if is_root:
+                flags |= _B3_FLAG_ROOT
+        cv = _b3_compress(cv, _block_to_words(block), counter, len(block), flags)[:8]
+        offset = end
+        block_idx += 1
+    return cv
+
+
+def blake3_256(data: bytes | bytearray | memoryview) -> bytes:
+    """Compute canonical 32-byte BLAKE3-256 digest in pure Python."""
+    view = memoryview(data)
+    total = len(view)
+    if total <= _B3_CHUNK_LEN:
+        words = _chunk_cv(bytes(view), 0, is_root=True)
+        return struct.pack("<8I", *words)
+
+    cv_stack: List[List[int]] = []
+    chunk_counter = 0
+    pos = 0
+    while pos + _B3_CHUNK_LEN < total:
+        cv = _chunk_cv(bytes(view[pos : pos + _B3_CHUNK_LEN]), chunk_counter, is_root=False)
+        chunk_counter += 1
+        pos += _B3_CHUNK_LEN
+        total_chunks = chunk_counter
+        while (total_chunks & 1) == 0:
+            left = cv_stack.pop()
+            cv = _b3_compress(_B3_IV, left + cv, 0, _B3_BLOCK_LEN, _B3_FLAG_PARENT)[:8]
+            total_chunks >>= 1
+        cv_stack.append(cv)
+
+    right = _chunk_cv(bytes(view[pos:total]), chunk_counter, is_root=False)
+    while len(cv_stack) > 1:
+        left = cv_stack.pop()
+        right = _b3_compress(_B3_IV, left + right, 0, _B3_BLOCK_LEN, _B3_FLAG_PARENT)[:8]
+    left = cv_stack.pop()
+    root_words = _b3_compress(
+        _B3_IV, left + right, 0, _B3_BLOCK_LEN, _B3_FLAG_PARENT | _B3_FLAG_ROOT
+    )[:8]
+    return struct.pack("<8I", *root_words)
+
+
+def blake3_256_hex(data: bytes | bytearray | memoryview) -> str:
+    return blake3_256(data).hex()
+
+
+# ---------------------------------------------------------------------------
+# `.npkg` v1/v2 + `NFAT` Data Structures & Structural Verifier
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class NpkgSymbol:
+    name: str
+    exec_offset: int
+    size_bytes: int
+    stack_bound_bytes: int
+    isa: str
+
+
+@dataclass(frozen=True)
+class NpkgFatSlice:
+    isa_profile: str
+    wire_id: int
+    payload_offset: int
+    payload_size_bytes: int
+    artifact_blake3: bytes
+    payload_bytes: bytes
+
+
+@dataclass(frozen=True)
+class NpkgStructuralPackage:
+    format_name: str
+    version: int
+    flags: int
+    elf_kind: str
+    is_fat_multi_isa: bool
+    spec_id: bytes
+    contract_id: bytes
+    abi_id: bytes
+    artifact_blake3: bytes
+    header_blake3: bytes
+    exec_text_blake3: bytes
+    exec_text: bytes
+    payload: bytes
+    metadata_bytes: bytes
+    symbols: Tuple[NpkgSymbol, ...]
+    fat_slices: Tuple[NpkgFatSlice, ...]
+
+    def select_isa_slice(self, preferred_profiles: Sequence[str]) -> Optional[NpkgFatSlice]:
+        if not self.fat_slices:
+            return None
+        by_isa = {sl.isa_profile: sl for sl in self.fat_slices}
+        for prof in preferred_profiles:
+            if prof in by_isa:
+                return by_isa[prof]
+        return None
+
+
+@dataclass(frozen=True)
+class AuthenticatedNpkgPackage:
+    package: NpkgStructuralPackage
+    manifest_schema: str
+    manifest_blake3_hex: str
+    pinned_symbols: Tuple[str, ...]
+    trust_level: str = HONEST_TRUST_LEVEL
+    lean_proof_replayed: bool = False
+    honest_scope_notice: str = HONEST_SCOPE_NOTICE
+
+
+def _checked_slice(buf: bytes, off: int, length: int, label: str) -> bytes:
+    if length == 0:
+        if off != 0:
+            raise NpkgError("E_NPKG_SECTION_OOB", f"empty section `{label}` has non-zero offset {off}")
+        return b""
+    if off < NPKG_HEADER_SIZE or off + length > len(buf):
+        raise NpkgError("E_NPKG_SECTION_OOB", f"section `{label}` [{off}..+{length}) out of bounds")
+    return buf[off : off + length]
+
+
+def _verify_zero_gaps(buf: bytes, regions: List[Tuple[int, int, str]]) -> None:
+    regions.sort(key=lambda r: (r[0], r[1]))
+    cursor = 0
+    prev_name = "start"
+    for start, end, name in regions:
+        if start < cursor:
+            raise NpkgError("E_NPKG_OVERLAP", f"regions `{prev_name}` and `{name}` overlap")
+        gap = buf[cursor:start]
+        if any(b != 0 for b in gap):
+            raise NpkgError(
+                "E_NPKG_PADDING_TAMPER",
+                f"non-zero padding byte in gap [{cursor}..{start}) before `{name}`",
+            )
+        cursor = end
+        prev_name = name
+    tail = buf[cursor:]
+    if any(b != 0 for b in tail):
+        raise NpkgError(
+            "E_NPKG_PADDING_TAMPER",
+            f"non-zero trailing padding byte after offset {cursor}",
+        )
+
+
+def _decode_nul_padded_str(raw: bytes, field: str) -> str:
+    nul = raw.find(0)
+    if nul == -1:
+        raise NpkgError("E_NPKG_BAD_SYMBOL", f"{field} missing NUL terminator")
+    if nul == 0:
+        raise NpkgError("E_NPKG_BAD_SYMBOL", f"{field} is empty")
+    if any(b != 0 for b in raw[nul:]):
+        raise NpkgError("E_NPKG_BAD_SYMBOL", f"{field} has non-zero bytes after NUL")
+    try:
+        return raw[:nul].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise NpkgError("E_NPKG_BAD_SYMBOL", f"{field} invalid UTF-8: {exc}") from exc
+
+
+def _decode_nfat_directory(payload: bytes) -> Tuple[NpkgFatSlice, ...]:
+    if len(payload) < NFAT_PAYLOAD_HEADER_SIZE or payload[:8] != NFAT_PAYLOAD_MAGIC:
+        raise NpkgError("E_NPKG_INVALID_FAT", "fat payload missing NFAT\\x01\\x00\\x00\\x00 magic")
+    count, reserved = struct.unpack_from("<II", payload, 8)
+    if reserved != 0 or count == 0 or count > NPKG_MAX_ISA_SLICES:
+        raise NpkgError(
+            "E_NPKG_INVALID_FAT",
+            f"invalid NFAT header (count={count}, reserved=0x{reserved:08x})",
+        )
+    dir_end = NFAT_PAYLOAD_HEADER_SIZE + count * NFAT_SLICE_RECORD_SIZE
+    if dir_end > len(payload):
+        raise NpkgError("E_NPKG_INVALID_FAT", "NFAT payload truncated inside directory")
+
+    seen_profiles = set()
+    regions: List[Tuple[int, int, str]] = [(0, dir_end, "fat_dir")]
+    slices: List[NpkgFatSlice] = []
+
+    for idx in range(count):
+        rec_off = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE
+        wire_id, rsv0, sl_off, sl_len, rsv1 = struct.unpack_from("<IIQQQ", payload, rec_off)
+        sl_b3 = payload[rec_off + 32 : rec_off + 64]
+        if rsv0 != 0 or rsv1 != 0:
+            raise NpkgError("E_NPKG_INVALID_FAT", f"NFAT record[{idx}] reserved fields non-zero")
+        isa_name = ISA_WIRE_ID_TO_NAME.get(wire_id)
+        if isa_name is None:
+            raise NpkgError("E_NPKG_UNKNOWN_ISA", f"NFAT record[{idx}] unknown ISA wire_id={wire_id}")
+        if isa_name in seen_profiles:
+            raise NpkgError("E_NPKG_DUPLICATE_ISA", f"duplicate NFAT ISA profile `{isa_name}`")
+        seen_profiles.add(isa_name)
+        if sl_len == 0 or sl_off < dir_end or sl_off + sl_len > len(payload):
+            raise NpkgError("E_NPKG_SECTION_OOB", f"NFAT slice `{isa_name}` out of bounds")
+        sl_bytes = payload[sl_off : sl_off + sl_len]
+        if not hmac.compare_digest(blake3_256(sl_bytes), sl_b3):
+            raise NpkgError("E_NPKG_SLICE_HASH_MISMATCH", f"NFAT slice `{isa_name}` BLAKE3 mismatch")
+        regions.append((sl_off, sl_off + sl_len, isa_name))
+        slices.append(
+            NpkgFatSlice(
+                isa_profile=isa_name,
+                wire_id=wire_id,
+                payload_offset=sl_off,
+                payload_size_bytes=sl_len,
+                artifact_blake3=sl_b3,
+                payload_bytes=sl_bytes,
+            )
+        )
+    _verify_zero_gaps(payload, regions)
+    return tuple(slices)
+
+
+def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
+    """Strictly validate `.npkg` v1/v2 header, sections, zero-gaps, BLAKE3 digests, symtab, and NFAT."""
+    if len(npkg_bytes) < NPKG_HEADER_SIZE:
+        raise NpkgError("E_NPKG_TOO_SHORT", f"input {len(npkg_bytes)} B < {NPKG_HEADER_SIZE} B header")
+    if len(npkg_bytes) > NPKG_MAX_FILE_BYTES:
+        raise NpkgError("E_NPKG_TOO_LARGE", f"input {len(npkg_bytes)} B > max {NPKG_MAX_FILE_BYTES} B")
+
+    magic = npkg_bytes[0:8]
+    version, flags = struct.unpack_from("<II", npkg_bytes, 8)
+    spec_id = npkg_bytes[16:48]
+    contract_id = npkg_bytes[48:80]
+    abi_id = npkg_bytes[80:112]
+    artifact_b3 = npkg_bytes[112:144]
+
+    (
+        symtab_off,
+        symtab_count,
+        symtab_entry_size,
+        metadata_off,
+        metadata_len,
+        payload_off,
+        payload_len,
+        exec_text_off,
+        exec_text_len,
+        witness_off,
+        witness_len,
+        approval_off,
+        approval_len,
+        total_file_len,
+        reserved_zero,
+    ) = struct.unpack_from("<QIIQQQQQQQQQQQQ", npkg_bytes, 144)
+
+    symtab_b3 = npkg_bytes[256:288]
+    metadata_b3 = npkg_bytes[288:320]
+    payload_b3 = npkg_bytes[320:352]
+    exec_text_b3 = npkg_bytes[352:384]
+    witness_b3 = npkg_bytes[384:416]
+    approval_b3 = npkg_bytes[416:448]
+    padding_zero = npkg_bytes[448:480]
+    header_b3 = npkg_bytes[480:512]
+
+    is_fat = (flags & NPKG_FLAG_FAT_MULTI_ISA) != 0
+    if magic == NPKG_MAGIC_V1 and version == NPKG_VERSION_V1:
+        format_name = "fat_multi_isa_v1" if is_fat else "single_isa_v1"
+    elif magic == NPKG_MAGIC_V2 and version == NPKG_VERSION_V2:
+        if not is_fat:
+            raise NpkgError("E_NPKG_FLAG_MISMATCH", ".npkg v2 requires NPKG_FLAG_FAT_MULTI_ISA")
+        format_name = "fat_multi_isa_v2"
+    elif magic in (NPKG_MAGIC_V1, NPKG_MAGIC_V2):
+        raise NpkgError("E_NPKG_BAD_VERSION", f"mismatched magic/version ({version})")
+    else:
+        raise NpkgError("E_NPKG_BAD_MAGIC", "invalid .npkg magic bytes")
+
+    if (flags & ~NPKG_KNOWN_FLAGS_MASK) != 0:
+        raise NpkgError("E_NPKG_UNKNOWN_FLAGS", f"unknown .npkg flags 0x{flags:08x}")
+    if reserved_zero != 0 or any(b != 0 for b in padding_zero):
+        raise NpkgError("E_NPKG_NONZERO_RESERVED", "header reserved/padding bytes must be zero")
+
+    has_exec = (flags & NPKG_FLAG_ELF_EXEC) != 0
+    has_dyn = (flags & NPKG_FLAG_ELF_DYN) != 0
+    if has_exec == has_dyn:
+        raise NpkgError("E_NPKG_FLAG_MISMATCH", "exactly one of ELF_EXEC or ELF_DYN must be set")
+    elf_kind = "ET_EXEC" if has_exec else "ET_DYN"
+
+    if total_file_len != len(npkg_bytes):
+        raise NpkgError(
+            "E_NPKG_LENGTH_MISMATCH",
+            f"header total_file_len {total_file_len} != actual {len(npkg_bytes)}",
+        )
+    if not hmac.compare_digest(blake3_256(npkg_bytes[:NPKG_HEADER_HASH_COVERED]), header_b3):
+        raise NpkgError("E_NPKG_HEADER_HASH_MISMATCH", "header BLAKE3-256 mismatch")
+
+    if symtab_entry_size != NPKG_SYMTAB_ENTRY_SIZE or symtab_count > NPKG_MAX_SYMBOLS:
+        raise NpkgError("E_NPKG_BAD_SYMTAB", "invalid symtab entry size or symbol count")
+    if metadata_len == 0 or metadata_len > NPKG_MAX_METADATA_BYTES:
+        raise NpkgError("E_NPKG_SECTION_OOB", "invalid metadata length")
+    if payload_len == 0 or (payload_off % NPKG_PAGE_SIZE) != 0:
+        raise NpkgError("E_NPKG_UNALIGNED", "payload empty or not 4096-byte aligned")
+    if (
+        ((flags & NPKG_FLAG_HAS_EXEC_TEXT) != 0) != (exec_text_len > 0)
+        or ((flags & NPKG_FLAG_HAS_WITNESS) != 0) != (witness_len > 0)
+        or ((flags & NPKG_FLAG_HAS_APPROVAL) != 0) != (approval_len > 0)
+    ):
+        raise NpkgError("E_NPKG_FLAG_MISMATCH", "header section flags disagree with section lengths")
+    if exec_text_len == 0 or (exec_text_off % NPKG_PAGE_SIZE) != 0:
+        raise NpkgError("E_NPKG_UNALIGNED", "exec_text empty or not 4096-byte aligned")
+
+    symtab_len = symtab_count * symtab_entry_size
+    symtab_slice = _checked_slice(npkg_bytes, symtab_off, symtab_len, "symtab")
+    metadata_slice = _checked_slice(npkg_bytes, metadata_off, metadata_len, "metadata")
+    exec_text_slice = _checked_slice(npkg_bytes, exec_text_off, exec_text_len, "exec_text")
+    payload_slice = _checked_slice(npkg_bytes, payload_off, payload_len, "payload")
+    witness_slice = _checked_slice(npkg_bytes, witness_off, witness_len, "witness")
+    approval_slice = _checked_slice(npkg_bytes, approval_off, approval_len, "approval")
+
+    regions: List[Tuple[int, int, str]] = [(0, NPKG_HEADER_SIZE, "header")]
+    for off, length, name in (
+        (symtab_off, symtab_len, "symtab"),
+        (metadata_off, metadata_len, "metadata"),
+        (exec_text_off, exec_text_len, "exec_text"),
+        (payload_off, payload_len, "payload"),
+        (witness_off, witness_len, "witness"),
+        (approval_off, approval_len, "approval"),
+    ):
+        if length > 0:
+            regions.append((off, off + length, name))
+    _verify_zero_gaps(npkg_bytes, regions)
+
+    for label, section_bytes, expected_b3 in (
+        ("symtab", symtab_slice, symtab_b3),
+        ("metadata", metadata_slice, metadata_b3),
+        ("exec_text", exec_text_slice, exec_text_b3),
+        ("payload", payload_slice, payload_b3),
+        ("witness", witness_slice, witness_b3),
+        ("approval", approval_slice, approval_b3),
+    ):
+        if not hmac.compare_digest(blake3_256(section_bytes), expected_b3):
+            raise NpkgError("E_NPKG_SECTION_HASH_MISMATCH", f"{label} BLAKE3-256 mismatch")
+
+    if not hmac.compare_digest(artifact_b3, payload_b3):
+        raise NpkgError("E_NPKG_ARTIFACT_HASH_MISMATCH", "header artifact_blake3 != payload_blake3")
+
+    symbols: List[NpkgSymbol] = []
+    seen_single = set()
+    seen_fat = set()
+    for idx in range(symtab_count):
+        base = idx * NPKG_SYMTAB_ENTRY_SIZE
+        entry = symtab_slice[base : base + NPKG_SYMTAB_ENTRY_SIZE]
+        name = _decode_nul_padded_str(entry[0:NPKG_SYM_NAME_MAX], "sym.name")
+        exec_off, size_bytes, stack_bound, rsv = struct.unpack_from("<IIII", entry, 64)
+        if rsv != 0:
+            raise NpkgError("E_NPKG_BAD_SYMBOL", f"symtab[{idx}] reserved field non-zero")
+        if size_bytes == 0 or exec_off + size_bytes > exec_text_len:
+            raise NpkgError("E_NPKG_SYMBOL_FORGED", f"symbol `{name}` span exceeds exec_text")
+        isa = _decode_nul_padded_str(entry[80:128], "sym.isa")
+        if is_fat:
+            if isa not in ISA_NAME_TO_WIRE_ID:
+                raise NpkgError("E_NPKG_UNKNOWN_ISA", f"fat symtab[{idx}] unsupported ISA `{isa}`")
+            if (name, isa) in seen_fat:
+                raise NpkgError("E_NPKG_DUPLICATE_SYMBOL", f"duplicate fat symbol `{name}@{isa}`")
+            seen_fat.add((name, isa))
+        else:
+            if name in seen_single:
+                raise NpkgError("E_NPKG_DUPLICATE_SYMBOL", f"duplicate symbol `{name}`")
+            seen_single.add(name)
+        symbols.append(
+            NpkgSymbol(
+                name=name,
+                exec_offset=exec_off,
+                size_bytes=size_bytes,
+                stack_bound_bytes=stack_bound,
+                isa=isa,
+            )
+        )
+
+    fat_slices = _decode_nfat_directory(payload_slice) if is_fat else ()
+    return NpkgStructuralPackage(
+        format_name=format_name,
+        version=version,
+        flags=flags,
+        elf_kind=elf_kind,
+        is_fat_multi_isa=is_fat,
+        spec_id=spec_id,
+        contract_id=contract_id,
+        abi_id=abi_id,
+        artifact_blake3=artifact_b3,
+        header_blake3=header_b3,
+        exec_text_blake3=exec_text_b3,
+        exec_text=exec_text_slice,
+        payload=payload_slice,
+        metadata_bytes=metadata_slice,
+        symbols=tuple(symbols),
+        fat_slices=fat_slices,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Strict `noble-pinned-spec-manifest/v2` Keyless Pin Verification
+# ---------------------------------------------------------------------------
+
+
+def _strict_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for k, v in pairs:
+        if k in out:
+            raise NpkgError("E_NPKG_MANIFEST_DUPLICATE_KEY", f"duplicate JSON key `{k}`")
+        out[k] = v
+    return out
+
+
+def _decode_lower_hex32(val: Any, label: str) -> bytes:
+    if not isinstance(val, str) or len(val) != 64:
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"{label} must be 64 lowercase hex chars")
+    if any(ch not in "0123456789abcdef" for ch in val):
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"{label} contains non-lowercase-hex char")
+    return bytes.fromhex(val)
+
+
+def verify_npkg_with_pinned_manifest(
+    npkg_bytes: bytes,
+    manifest_json: str,
+    target_isa: Optional[str] = None,
+) -> AuthenticatedNpkgPackage:
+    """Verify `.npkg` structural integrity + `noble-pinned-spec-manifest/v2` exact symbol pins."""
+    pkg = verify_npkg_structural(npkg_bytes)
+
+    try:
+        doc = json.loads(manifest_json, object_pairs_hook=_strict_json_object_pairs)
+    except NpkgError:
+        raise
+    except Exception as exc:
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"manifest JSON syntax error: {exc}") from exc
+
+    if not isinstance(doc, dict):
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", "manifest root must be a JSON object")
+
+    schema = doc.get("schema")
+    if schema == SCHEMA_PINNED_SPEC_MANIFEST_V1:
+        raise NpkgError(
+            "E_NPKG_PINNED_SPEC_V1_REJECTED",
+            "noble-pinned-spec-manifest/v1 pins only spec_id and is rejected fail-closed; use v2",
+        )
+    if schema != SCHEMA_PINNED_SPEC_MANIFEST_V2:
+        raise NpkgError(
+            "E_NPKG_PINNED_SPEC_INVALID",
+            f"unexpected manifest schema `{schema}` (expected `{SCHEMA_PINNED_SPEC_MANIFEST_V2}`)",
+        )
+
+    allowed_top = {"schema", "witness", "symbol_receipts_blake3", "abi_id", "contract_id", "symbols"}
+    unknown_top = set(doc.keys()) - allowed_top
+    if unknown_top:
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"unknown manifest field(s): {sorted(unknown_top)}")
+
+    if "abi_id" in doc and doc["abi_id"] is not None:
+        expected_abi = _decode_lower_hex32(doc["abi_id"], "manifest.abi_id")
+        if not hmac.compare_digest(expected_abi, pkg.abi_id):
+            raise NpkgError("E_NPKG_PIN_MISMATCH", "manifest abi_id does not match container header")
+    if "contract_id" in doc and doc["contract_id"] is not None:
+        expected_contract = _decode_lower_hex32(doc["contract_id"], "manifest.contract_id")
+        if not hmac.compare_digest(expected_contract, pkg.contract_id):
+            raise NpkgError("E_NPKG_PIN_MISMATCH", "manifest contract_id does not match container header")
+
+    witness_mode = doc.get("witness")
+    requires_spec_id = witness_mode != "none"
+    if witness_mode not in (None, "none", "symbol_receipts"):
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"invalid witness policy `{witness_mode}`")
+    if witness_mode == "symbol_receipts":
+        _decode_lower_hex32(doc.get("symbol_receipts_blake3"), "manifest.symbol_receipts_blake3")
+    elif "symbol_receipts_blake3" in doc and doc["symbol_receipts_blake3"] is not None:
+        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", "symbol_receipts_blake3 forbidden unless witness=symbol_receipts")
+
+    symbols_obj = doc.get("symbols")
+    if not isinstance(symbols_obj, dict) or not symbols_obj:
+        raise NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest `symbols` map must be non-empty")
+
+    pinned_names: List[str] = []
+    for sym_name, pin in symbols_obj.items():
+        if not isinstance(pin, dict):
+            raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"symbols.{sym_name} must be an object")
+        unknown_sym_fields = set(pin.keys()) - {"spec_id", "artifact_blake3", "exec_offset"}
+        if unknown_sym_fields:
+            raise NpkgError(
+                "E_NPKG_PINNED_SPEC_INVALID",
+                f"unknown field(s) in symbols.{sym_name}: {sorted(unknown_sym_fields)}",
+            )
+        has_spec = "spec_id" in pin and pin["spec_id"] is not None
+        if has_spec != requires_spec_id:
+            raise NpkgError(
+                "E_NPKG_PINNED_SPEC_INVALID",
+                f"symbols.{sym_name}.spec_id presence disagrees with witness policy",
+            )
+        if has_spec:
+            expected_sid = _decode_lower_hex32(pin["spec_id"], f"symbols.{sym_name}.spec_id")
+            if not hmac.compare_digest(expected_sid, pkg.spec_id):
+                raise NpkgError("E_NPKG_PIN_MISMATCH", f"symbols.{sym_name}.spec_id mismatch")
+
+        expected_art = _decode_lower_hex32(
+            pin.get("artifact_blake3"), f"symbols.{sym_name}.artifact_blake3"
+        )
+        exec_offset = pin.get("exec_offset")
+        if not isinstance(exec_offset, int) or isinstance(exec_offset, bool) or exec_offset < 0:
+            raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"symbols.{sym_name}.exec_offset must be u32")
+
+        matches = [
+            s
+            for s in pkg.symbols
+            if s.name == sym_name and (target_isa is None or s.isa == target_isa)
+        ]
+        if not matches:
+            raise NpkgError(
+                "E_NPKG_PIN_SYMBOL_MISSING",
+                f"pinned symbol `{sym_name}` (isa={target_isa or 'any'}) not present in container",
+            )
+        sym = matches[0]
+        if sym.exec_offset != exec_offset:
+            raise NpkgError(
+                "E_NPKG_PIN_OFFSET_MISMATCH",
+                f"symbol `{sym_name}` exec_offset {sym.exec_offset} != pinned {exec_offset}",
+            )
+        code_slice = pkg.exec_text[sym.exec_offset : sym.exec_offset + sym.size_bytes]
+        actual_art = blake3_256(code_slice)
+        if not hmac.compare_digest(actual_art, expected_art):
+            raise NpkgError(
+                "E_NPKG_PIN_MISMATCH",
+                f"symbol `{sym_name}` artifact_blake3 mismatch (code tampered)",
+            )
+        pinned_names.append(sym_name)
+
+    return AuthenticatedNpkgPackage(
+        package=pkg,
+        manifest_schema=SCHEMA_PINNED_SPEC_MANIFEST_V2,
+        manifest_blake3_hex=blake3_256_hex(manifest_json.encode("utf-8")),
+        pinned_symbols=tuple(sorted(pinned_names)),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Strict W^X Executable Loader (ONLY from an `AuthenticatedNpkgPackage`)
+# ---------------------------------------------------------------------------
+
+_PROT_READ = 1
+_PROT_WRITE = 2
+_PROT_EXEC = 4
+
+
+def _load_libc_mprotect() -> Callable[[int, int, int], int]:
+    libc_name = ctypes.util.find_library("c") or "libc.so.6"
+    libc = ctypes.CDLL(libc_name, use_errno=True)
+    mprotect = libc.mprotect
+    mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+    mprotect.restype = ctypes.c_int
+    return mprotect
+
+
+class LoadedNpkgModule:
+    """W^X-sealed executable mapping minted SOLELY after full `.npkg` + v2 manifest verification."""
+
+    def __init__(self, authenticated: AuthenticatedNpkgPackage) -> None:
+        if not isinstance(authenticated, AuthenticatedNpkgPackage):
+            raise TypeError("LoadedNpkgModule requires an AuthenticatedNpkgPackage")
+        self.authenticated = authenticated
+        self.trust_level = authenticated.trust_level
+        self.lean_proof_replayed = authenticated.lean_proof_replayed
+
+        exec_bytes = authenticated.package.exec_text
+        map_size = ((len(exec_bytes) + NPKG_PAGE_SIZE - 1) // NPKG_PAGE_SIZE) * NPKG_PAGE_SIZE
+        # Step 1: Allocate RW (never RWX).
+        buf = mmap.mmap(-1, map_size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
+        buf.write(exec_bytes)
+        addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+
+        # Step 2: Seal strictly to RX (`PROT_READ | PROT_EXEC`).
+        mprotect = _load_libc_mprotect()
+        rc = mprotect(addr, map_size, _PROT_READ | _PROT_EXEC)
+        if rc != 0:
+            errno = ctypes.get_errno()
+            buf.close()
+            raise OSError(errno, f"mprotect(PROT_READ|PROT_EXEC) failed with errno={errno}")
+
+        self._mmap: Optional[mmap.mmap] = buf
+        self._base_addr = addr
+        self._map_size = map_size
+        self._symbols = {
+            (s.name, s.isa): s for s in authenticated.package.symbols
+        }
+        self._symbols_by_name = {s.name: s for s in authenticated.package.symbols}
+
+    def get_cfunc(
+        self,
+        symbol_name: str,
+        restype: Any,
+        argtypes: Sequence[Any],
+        isa: Optional[str] = None,
+    ) -> Any:
+        if self._mmap is None:
+            raise RuntimeError("LoadedNpkgModule has been closed")
+        sym = (
+            self._symbols.get((symbol_name, isa))
+            if isa is not None
+            else self._symbols_by_name.get(symbol_name)
+        )
+        if sym is None:
+            raise KeyError(f"symbol `{symbol_name}` not found in loaded .npkg")
+        fn_type = ctypes.CFUNCTYPE(restype, *argtypes)
+        return fn_type(self._base_addr + sym.exec_offset)
+
+    def close(self) -> None:
+        if self._mmap is not None:
+            self._mmap.close()
+            self._mmap = None
+
+    def __enter__(self) -> "LoadedNpkgModule":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
+def load_verified_npkg(
+    npkg_bytes: bytes,
+    manifest_json: str,
+    target_isa: Optional[str] = None,
+) -> LoadedNpkgModule:
+    """Authenticate an `.npkg` against a v2 pinned manifest BEFORE mapping executable memory."""
+    authenticated = verify_npkg_with_pinned_manifest(
+        npkg_bytes, manifest_json, target_isa=target_isa
+    )
+    return LoadedNpkgModule(authenticated)
+
+
+def detect_host_preferred_isas() -> Tuple[str, ...]:
+    mach = platform.machine().lower()
+    if mach in ("x86_64", "amd64"):
+        return ("x86_64-avx512vl", "x86_64-avx2", "x86_64-baseline")
+    if mach in ("aarch64", "arm64"):
+        return ("aarch64-neon",)
+    return ("wasm32",)

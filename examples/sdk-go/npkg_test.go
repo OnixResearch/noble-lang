@@ -1,0 +1,264 @@
+package noblenpkg
+
+import (
+	"bytes"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"os/exec"
+	"strings"
+	"testing"
+)
+
+func alignUp(v, align int) int {
+	rem := v % align
+	if rem == 0 {
+		return v
+	}
+	return v + (align - rem)
+}
+
+func makeSymtabEntry(name string, off, size, stack uint32, isa string) [128]byte {
+	var e [128]byte
+	copy(e[0:64], []byte(name))
+	binary.LittleEndian.PutUint32(e[64:68], off)
+	binary.LittleEndian.PutUint32(e[68:72], size)
+	binary.LittleEndian.PutUint32(e[72:76], stack)
+	binary.LittleEndian.PutUint32(e[76:80], 0)
+	copy(e[80:128], []byte(isa))
+	return e
+}
+
+func buildNfatPayload(slices []struct {
+	wireID uint32
+	data   []byte
+}) []byte {
+	dirEnd := NfatPayloadHeaderSize + len(slices)*NfatSliceRecordSize
+	out := make([]byte, dirEnd)
+	copy(out[0:8], NfatPayloadMagic[:])
+	binary.LittleEndian.PutUint32(out[8:12], uint32(len(slices)))
+	binary.LittleEndian.PutUint32(out[12:16], 0)
+	for idx, sl := range slices {
+		off := alignUp(len(out), 16)
+		if off > len(out) {
+			out = append(out, make([]byte, off-len(out))...)
+		}
+		out = append(out, sl.data...)
+		rec := NfatPayloadHeaderSize + idx*NfatSliceRecordSize
+		binary.LittleEndian.PutUint32(out[rec:rec+4], sl.wireID)
+		binary.LittleEndian.PutUint32(out[rec+4:rec+8], 0)
+		binary.LittleEndian.PutUint64(out[rec+8:rec+16], uint64(off))
+		binary.LittleEndian.PutUint64(out[rec+16:rec+24], uint64(len(sl.data)))
+		binary.LittleEndian.PutUint64(out[rec+24:rec+32], 0)
+		b3 := Blake3_256(sl.data)
+		copy(out[rec+32:rec+64], b3[:])
+	}
+	return out
+}
+
+func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	x86Code := []byte{0x89, 0xf8, 0x01, 0xf0, 0xc3}
+	armCode := []byte{0x00, 0x00, 0x01, 0x0b, 0xc0, 0x03, 0x5f, 0xd6}
+
+	execText := make([]byte, int(NpkgPageSize)+len(armCode))
+	copy(execText[0:], x86Code)
+	copy(execText[int(NpkgPageSize):], armCode)
+
+	s0 := makeSymtabEntry("noble_add_u32", 0, uint32(len(x86Code)), 0, "x86_64-baseline")
+	s1 := makeSymtabEntry("noble_add_u32", uint32(NpkgPageSize), uint32(len(armCode)), 0, "aarch64-neon")
+	symtab := append(s0[:], s1[:]...)
+	meta := []byte(`{"schema":"npkg-fat-metadata/v1","demo":"sdk-go"}`)
+	nfat := buildNfatPayload([]struct {
+		wireID uint32
+		data   []byte
+	}{
+		{3, []byte("\x7fELF-noble-go-x86_64-baseline")},
+		{4, []byte("\x7fELF-noble-go-aarch64-neon")},
+	})
+
+	out := make([]byte, NpkgHeaderSize)
+	symtabOff := len(out)
+	out = append(out, symtab...)
+	metaOff := alignUp(len(out), 8)
+	out = append(out, make([]byte, metaOff-len(out))...)
+	out = append(out, meta...)
+	execOff := alignUp(len(out), int(NpkgPageSize))
+	out = append(out, make([]byte, execOff-len(out))...)
+	out = append(out, execText...)
+	payOff := alignUp(len(out), int(NpkgPageSize))
+	out = append(out, make([]byte, payOff-len(out))...)
+	out = append(out, nfat...)
+
+	specID := Blake3_256([]byte("noble-sdk-go/add_u32/spec"))
+	contractID := Blake3_256([]byte("noble-sdk-go/add_u32/contract"))
+	abiID := Blake3_256([]byte("noble-sdk-go/add_u32/abi"))
+	payB3 := Blake3_256(nfat)
+	symB3 := Blake3_256(symtab)
+	metaB3 := Blake3_256(meta)
+	execB3 := Blake3_256(execText)
+	emptyB3 := Blake3_256(nil)
+
+	flags := NpkgFlagHasExecText | NpkgFlagElfDyn | NpkgFlagFatMultiIsa
+	copy(out[0:8], NpkgMagicV2[:])
+	binary.LittleEndian.PutUint32(out[8:12], NpkgVersionV2)
+	binary.LittleEndian.PutUint32(out[12:16], flags)
+	copy(out[16:48], specID[:])
+	copy(out[48:80], contractID[:])
+	copy(out[80:112], abiID[:])
+	copy(out[112:144], payB3[:])
+	binary.LittleEndian.PutUint64(out[144:152], uint64(symtabOff))
+	binary.LittleEndian.PutUint32(out[152:156], 2)
+	binary.LittleEndian.PutUint32(out[156:160], uint32(NpkgSymtabEntrySize))
+	binary.LittleEndian.PutUint64(out[160:168], uint64(metaOff))
+	binary.LittleEndian.PutUint64(out[168:176], uint64(len(meta)))
+	binary.LittleEndian.PutUint64(out[176:184], uint64(payOff))
+	binary.LittleEndian.PutUint64(out[184:192], uint64(len(nfat)))
+	binary.LittleEndian.PutUint64(out[192:200], uint64(execOff))
+	binary.LittleEndian.PutUint64(out[200:208], uint64(len(execText)))
+	binary.LittleEndian.PutUint64(out[240:248], uint64(len(out)))
+	binary.LittleEndian.PutUint64(out[248:256], 0)
+	copy(out[256:288], symB3[:])
+	copy(out[288:320], metaB3[:])
+	copy(out[320:352], payB3[:])
+	copy(out[352:384], execB3[:])
+	copy(out[384:416], emptyB3[:])
+	copy(out[416:448], emptyB3[:])
+	hdrB3 := Blake3_256(out[:NpkgHeaderHashCovered])
+	copy(out[480:512], hdrB3[:])
+
+	manifestObj := map[string]any{
+		"schema":      SchemaPinnedManifestV2,
+		"witness":     "none",
+		"abi_id":      hex.EncodeToString(abiID[:]),
+		"contract_id": hex.EncodeToString(contractID[:]),
+		"symbols": map[string]any{
+			"noble_add_u32": map[string]any{
+				"artifact_blake3": Blake3_256Hex(x86Code),
+				"exec_offset":     0,
+			},
+		},
+	}
+	manifestBytes, err := json.Marshal(manifestObj)
+	if err != nil {
+		t.Fatalf("marshal manifest: %v", err)
+	}
+	return out, manifestBytes
+}
+
+func TestPureGoBlake3MatchesVectorsAndB3sum(t *testing.T) {
+	if got := Blake3_256Hex(nil); got != "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262" {
+		t.Fatalf("empty BLAKE3 mismatch: %s", got)
+	}
+	if got := Blake3_256Hex([]byte("abc")); got != "6437b3ac38465133ffb63b75273a8db548c558465d79db03fd359c6cd5bd9d85" {
+		t.Fatalf("abc BLAKE3 mismatch: %s", got)
+	}
+	if b3Path, err := exec.LookPath("b3sum"); err == nil {
+		for _, length := range []int{64, 1024, 1025, 2048, 10240} {
+			buf := make([]byte, length)
+			for i := range buf {
+				buf[i] = byte(i % 251)
+			}
+			cmd := exec.Command(b3Path, "--no-names", "-")
+			cmd.Stdin = bytes.NewReader(buf)
+			out, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("b3sum failed: %v", err)
+			}
+			want := strings.TrimSpace(string(out))
+			if got := Blake3_256Hex(buf); got != want {
+				t.Fatalf("BLAKE3 mismatch at len=%d: got %s want %s", length, got, want)
+			}
+		}
+	}
+}
+
+func TestVerifyNpkgV2AndSelectIsaSlice(t *testing.T) {
+	npkgBytes, manifestBytes := buildDemoNpkgV2(t)
+	auth, err := VerifyWithPinnedManifest(npkgBytes, manifestBytes, "x86_64-baseline")
+	if err != nil {
+		t.Fatalf("expected valid npkg v2, got: %v", err)
+	}
+	if auth.TrustLevel != HonestTrustLevel {
+		t.Fatalf("unexpected trust level: %s", auth.TrustLevel)
+	}
+	if auth.LeanProofReplayed {
+		t.Fatalf("LeanProofReplayed must be false for keyless pin verification")
+	}
+	if auth.Package.FormatName != "fat_multi_isa_v2" || len(auth.Package.FatSlices) != 2 {
+		t.Fatalf("unexpected package format/slices: %s (%d)", auth.Package.FormatName, len(auth.Package.FatSlices))
+	}
+	sl, ok := auth.Package.SelectIsaSlice([]string{"x86_64-avx512vl", "x86_64-baseline"})
+	if !ok || sl.IsaProfile != "x86_64-baseline" {
+		t.Fatalf("expected x86_64-baseline slice, got %v %v", ok, sl)
+	}
+}
+
+func TestOneBitTamperAndManifestControlsFailClosed(t *testing.T) {
+	npkgBytes, manifestBytes := buildDemoNpkgV2(t)
+	pkg, err := VerifyStructural(npkgBytes)
+	if err != nil {
+		t.Fatalf("structural setup failed: %v", err)
+	}
+
+	assertErrCode := func(name string, gotErr error, wantCode string) {
+		t.Helper()
+		var nerr *Error
+		if !errors.As(gotErr, &nerr) {
+			t.Fatalf("%s: expected *Error(%s), got %v", name, wantCode, gotErr)
+		}
+		if nerr.Code != wantCode {
+			t.Fatalf("%s: got code %s, want %s (%s)", name, nerr.Code, wantCode, nerr.Message)
+		}
+	}
+
+	// 1. 1-bit flip in header
+	badHdr := append([]byte(nil), npkgBytes...)
+	badHdr[20] ^= 0x01
+	_, err = VerifyWithPinnedManifest(badHdr, manifestBytes, "x86_64-baseline")
+	assertErrCode("header 1-bit tamper", err, "E_NPKG_HEADER_HASH_MISMATCH")
+
+	// 2. 1-bit flip in exec_text
+	badExec := append([]byte(nil), npkgBytes...)
+	badExec[int(NpkgPageSize)] ^= 0x01
+	_, err = VerifyWithPinnedManifest(badExec, manifestBytes, "x86_64-baseline")
+	assertErrCode("exec_text 1-bit tamper", err, "E_NPKG_SECTION_HASH_MISMATCH")
+
+	// 3. 1-bit flip in zero-padding gap
+	badPad := append([]byte(nil), npkgBytes...)
+	badPad[int(NpkgPageSize)-1] ^= 0x01
+	_, err = VerifyWithPinnedManifest(badPad, manifestBytes, "x86_64-baseline")
+	assertErrCode("padding gap 1-bit tamper", err, "E_NPKG_PADDING_TAMPER")
+
+	// 4. 1-bit flip in NFAT payload
+	badPay := append([]byte(nil), npkgBytes...)
+	badPay[len(badPay)-1] ^= 0x01
+	_, err = VerifyWithPinnedManifest(badPay, manifestBytes, "x86_64-baseline")
+	assertErrCode("payload 1-bit tamper", err, "E_NPKG_SECTION_HASH_MISMATCH")
+
+	// 5. v1 manifest rejected fail-closed
+	v1Manifest := []byte(`{"schema":"noble-pinned-spec-manifest/v1","symbols":{"noble_add_u32":"` + hex.EncodeToString(pkg.SpecID[:]) + `"}}`)
+	_, err = VerifyWithPinnedManifest(npkgBytes, v1Manifest, "x86_64-baseline")
+	assertErrCode("v1 manifest rejected", err, "E_NPKG_PINNED_SPEC_V1_REJECTED")
+
+	// 6. Duplicate JSON key rejected
+	dupManifest := []byte(`{"schema":"noble-pinned-spec-manifest/v2","schema":"noble-pinned-spec-manifest/v2","symbols":{}}`)
+	_, err = VerifyWithPinnedManifest(npkgBytes, dupManifest, "x86_64-baseline")
+	assertErrCode("duplicate JSON key", err, "E_NPKG_MANIFEST_DUPLICATE_KEY")
+
+	// 7. Displaced exec_offset rejected
+	displaced := bytes.Replace(manifestBytes, []byte(`"exec_offset":0`), []byte(`"exec_offset":16`), 1)
+	_, err = VerifyWithPinnedManifest(npkgBytes, displaced, "x86_64-baseline")
+	assertErrCode("displaced exec_offset", err, "E_NPKG_PIN_OFFSET_MISMATCH")
+
+	// 8. 1-char tampered artifact_blake3 rejected
+	x86Hex := Blake3_256Hex([]byte{0x89, 0xf8, 0x01, 0xf0, 0xc3})
+	badChar := "1"
+	if x86Hex[0] == '1' {
+		badChar = "0"
+	}
+	tampered := bytes.Replace(manifestBytes, []byte(x86Hex), []byte(badChar+x86Hex[1:]), 1)
+	_, err = VerifyWithPinnedManifest(npkgBytes, tampered, "x86_64-baseline")
+	assertErrCode("tampered artifact_blake3", err, "E_NPKG_PIN_MISMATCH")
+}

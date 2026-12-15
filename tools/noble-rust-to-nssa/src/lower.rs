@@ -1,16 +1,18 @@
 #![forbid(unsafe_code)]
 //! Deterministic Rust-subset AST -> canonical Noble SSA (`.nssa`) emitter,
-//! immediately verified through the TCB `noble-ssa-ast` parser (`ssa_blake3`).
+//! pre-checked for inline contracts & boundary counterexamples and immediately
+//! verified through the TCB `noble-ssa-ast` parser (`ssa_blake3`).
 
 use std::collections::BTreeMap;
 
 use noble_ssa_ast::{parse_store_world_ssa, Blake3Hex};
 
 use crate::ast::{
-    AssignOp, BinOp, RustExpr, RustFn, RustStmt, RustType, TranspileError, TranspileOutput,
-    UnaryOp,
+    AssignOp, BinOp, RustExpr, RustFn, RustStmt, RustType, SourceSpan, TranspileError,
+    TranspileOutput, UnaryOp,
 };
 use crate::parser::parse_rust_subset;
+use crate::precheck::precheck_rust_fn;
 
 struct VarInfo {
     ssa_name: String,
@@ -54,28 +56,40 @@ impl Lowerer {
         t
     }
 
-    fn lookup_var(&self, name: &str, line: usize) -> Result<&VarInfo, TranspileError> {
+    fn lookup_var(&self, name: &str, span: SourceSpan) -> Result<&VarInfo, TranspileError> {
         self.vars.get(name).ok_or_else(|| {
-            TranspileError::new("E_R2N_UNDEF_VAR", line, format!("undefined variable `{name}`"))
+            TranspileError::with_span(
+                "E_R2N_UNDEF_VAR",
+                span,
+                format!("undefined variable `{name}`"),
+            )
         })
     }
 
     fn lower_expr(&mut self, expr: &RustExpr) -> Result<(String, RustType), TranspileError> {
         match expr {
-            RustExpr::IntLit { val, signed, .. } => {
+            RustExpr::IntLit {
+                val,
+                signed,
+                span: _,
+            } => {
                 let t = self.emit_const(*val);
                 let ty = if *signed { RustType::I64 } else { RustType::U64 };
                 Ok((t, ty))
             }
-            RustExpr::BoolLit { val, .. } => {
+            RustExpr::BoolLit { val, span: _ } => {
                 let t = self.emit_const(if *val { 1 } else { 0 });
                 Ok((t, RustType::Bool))
             }
-            RustExpr::Var { name, line } => {
-                let info = self.lookup_var(name, *line)?;
+            RustExpr::Var { name, span } => {
+                let info = self.lookup_var(name, *span)?;
                 Ok((info.ssa_name.clone(), info.ty))
             }
-            RustExpr::Unary { op, expr, .. } => {
+            RustExpr::Unary {
+                op,
+                expr,
+                span: _,
+            } => {
                 let (v, _ty) = self.lower_expr(expr)?;
                 match op {
                     UnaryOp::Neg => {
@@ -92,7 +106,7 @@ impl Lowerer {
                     }
                 }
             }
-            RustExpr::Cast { expr, ty, .. } => {
+            RustExpr::Cast { expr, ty, span } => {
                 let (v, _) = self.lower_expr(expr)?;
                 match ty {
                     RustType::U8 => {
@@ -115,19 +129,19 @@ impl Lowerer {
                         self.emit(format!("{dst} = i64.ne {v}, {z}"));
                         Ok((dst, RustType::Bool))
                     }
-                    RustType::SliceU8 | RustType::MutSliceU8 => Err(TranspileError::new(
+                    RustType::SliceU8 | RustType::MutSliceU8 => Err(TranspileError::with_span(
                         "E_R2N_UNSUPPORTED",
-                        expr.line(),
+                        *span,
                         "cannot cast scalar to slice type",
                     )),
                 }
             }
-            RustExpr::Index { buf, idx, line } => {
-                let buf_info = self.lookup_var(buf, *line)?;
+            RustExpr::Index { buf, idx, span } => {
+                let buf_info = self.lookup_var(buf, *span)?;
                 if !buf_info.ty.is_buf() {
-                    return Err(TranspileError::new(
+                    return Err(TranspileError::with_span(
                         "E_R2N_TYPE",
-                        *line,
+                        *span,
                         format!("cannot index non-slice variable `{buf}`"),
                     ));
                 }
@@ -137,7 +151,7 @@ impl Lowerer {
                 self.emit(format!("{dst} = buf.load.u8 {buf_ssa}, {idx_ssa}"));
                 Ok((dst, RustType::U8))
             }
-            RustExpr::HelperCall { name, args, line } => {
+            RustExpr::HelperCall { name, args, span } => {
                 let (load_op, out_ty) = match name.as_str() {
                     "read_u8" => ("buf.load.u8", RustType::U8),
                     "read_u16_le" => ("buf.load.u16", RustType::U64),
@@ -147,36 +161,42 @@ impl Lowerer {
                     "read_u64_le" => ("buf.load.u64", RustType::U64),
                     "read_u64_be" => ("buf.load_be.u64", RustType::U64),
                     other => {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_UNSUPPORTED",
-                            *line,
+                            *span,
                             format!("unsupported expression helper `{other}`"),
                         ));
                     }
                 };
                 if args.len() != 2 {
-                    return Err(TranspileError::new(
+                    return Err(TranspileError::with_span(
                         "E_R2N_PARSE",
-                        *line,
-                        format!("helper `{name}` expects 2 arguments (buf, offset), got {}", args.len()),
+                        *span,
+                        format!(
+                            "helper `{name}` expects 2 arguments (buf, offset), got {}",
+                            args.len()
+                        ),
                     ));
                 }
                 let buf_ssa = match &args[0] {
-                    RustExpr::Var { name: bname, line: bline } => {
-                        let binfo = self.lookup_var(bname, *bline)?;
+                    RustExpr::Var {
+                        name: bname,
+                        span: bspan,
+                    } => {
+                        let binfo = self.lookup_var(bname, *bspan)?;
                         if !binfo.ty.is_buf() {
-                            return Err(TranspileError::new(
+                            return Err(TranspileError::with_span(
                                 "E_R2N_TYPE",
-                                *bline,
+                                *bspan,
                                 format!("helper `{name}` arg 0 `{bname}` must be a slice"),
                             ));
                         }
                         binfo.ssa_name.clone()
                     }
                     _ => {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_TYPE",
-                            *line,
+                            *span,
                             format!("helper `{name}` arg 0 must be a buffer parameter"),
                         ));
                     }
@@ -186,20 +206,49 @@ impl Lowerer {
                 self.emit(format!("{dst} = {load_op} {buf_ssa}, {off_ssa}"));
                 Ok((dst, out_ty))
             }
-            RustExpr::Binary { op, lhs, rhs, .. } => {
+            RustExpr::Binary {
+                op,
+                lhs,
+                rhs,
+                span: _,
+            } => {
                 let (l_ssa, l_ty) = self.lower_expr(lhs)?;
                 let (r_ssa, r_ty) = self.lower_expr(rhs)?;
                 let signed = l_ty.is_signed() || r_ty.is_signed();
                 let dst = self.fresh_tmp();
                 let (op_str, out_ty) = match op {
-                    BinOp::Add => ("i64.add", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::Sub => ("i64.sub", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::Mul => ("i64.mul", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::BitAnd => ("i64.and", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::BitOr => ("i64.or", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::BitXor => ("i64.xor", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::Shl => ("i64.shl", if signed { RustType::I64 } else { RustType::U64 }),
-                    BinOp::Shr => ("i64.shr", if signed { RustType::I64 } else { RustType::U64 }),
+                    BinOp::Add | BinOp::WrappingAdd => (
+                        "i64.add",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::Sub | BinOp::WrappingSub => (
+                        "i64.sub",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::Mul | BinOp::WrappingMul => (
+                        "i64.mul",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::BitAnd => (
+                        "i64.and",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::BitOr => (
+                        "i64.or",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::BitXor => (
+                        "i64.xor",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::Shl => (
+                        "i64.shl",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
+                    BinOp::Shr => (
+                        "i64.shr",
+                        if signed { RustType::I64 } else { RustType::U64 },
+                    ),
                     BinOp::Eq => ("i64.eq", RustType::Bool),
                     BinOp::Ne => ("i64.ne", RustType::Bool),
                     BinOp::Lt => (if signed { "i64.slt" } else { "i64.ult" }, RustType::Bool),
@@ -239,9 +288,9 @@ impl Lowerer {
         let mut ret_ssa: Option<String> = None;
         for stmt in stmts {
             if ret_ssa.is_some() {
-                return Err(TranspileError::new(
+                return Err(TranspileError::with_span(
                     "E_R2N_UNREACHABLE_AFTER_RET",
-                    0,
+                    stmt.span(),
                     "unreachable statement after top-level `return`",
                 ));
             }
@@ -251,7 +300,7 @@ impl Lowerer {
                     mutable,
                     ty,
                     init,
-                    line,
+                    span,
                 } => {
                     let (val_ssa, inferred_ty) = self.lower_expr(init)?;
                     let final_ty = ty.unwrap_or(inferred_ty);
@@ -262,10 +311,12 @@ impl Lowerer {
                         self.emit(format!("{ssa_name} = copy {val_ssa}"));
                     }
                     if self.vars.contains_key(name) && !is_top_level {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_SHADOW",
-                            *line,
-                            format!("variable `{name}` shadows an outer variable; use assignment or distinct name"),
+                            *span,
+                            format!(
+                                "variable `{name}` shadows an outer variable; use assignment or distinct name"
+                            ),
                         ));
                     }
                     self.vars.insert(
@@ -281,13 +332,13 @@ impl Lowerer {
                     name,
                     op,
                     value,
-                    line,
+                    span,
                 } => {
-                    let info = self.lookup_var(name, *line)?;
+                    let info = self.lookup_var(name, *span)?;
                     if !info.mutable {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_IMMUTABLE",
-                            *line,
+                            *span,
                             format!("cannot assign to immutable variable `{name}`"),
                         ));
                     }
@@ -328,13 +379,13 @@ impl Lowerer {
                     buf,
                     idx,
                     value,
-                    line,
+                    span,
                 } => {
-                    let binfo = self.lookup_var(buf, *line)?;
+                    let binfo = self.lookup_var(buf, *span)?;
                     if binfo.ty != RustType::MutSliceU8 {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_IMMUTABLE_BUF",
-                            *line,
+                            *span,
                             format!("cannot write to read-only buffer `{buf}`"),
                         ));
                     }
@@ -343,7 +394,7 @@ impl Lowerer {
                     let (val_ssa, _) = self.lower_expr(value)?;
                     self.emit(format!("buf.store.u8 {buf_ssa}, {idx_ssa}, {val_ssa}"));
                 }
-                RustStmt::HelperStmt { name, args, line } => {
+                RustStmt::HelperStmt { name, args, span } => {
                     let store_op = match name.as_str() {
                         "write_u8" => "buf.store.u8",
                         "write_u16_le" => "buf.store.u16",
@@ -353,36 +404,42 @@ impl Lowerer {
                         "write_u64_le" => "buf.store.u64",
                         "write_u64_be" => "buf.store_be.u64",
                         other => {
-                            return Err(TranspileError::new(
+                            return Err(TranspileError::with_span(
                                 "E_R2N_UNSUPPORTED",
-                                *line,
+                                *span,
                                 format!("unsupported statement helper `{other}`"),
                             ));
                         }
                     };
                     if args.len() != 3 {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_PARSE",
-                            *line,
-                            format!("helper `{name}` expects 3 arguments (buf, offset, val), got {}", args.len()),
+                            *span,
+                            format!(
+                                "helper `{name}` expects 3 arguments (buf, offset, val), got {}",
+                                args.len()
+                            ),
                         ));
                     }
                     let buf_ssa = match &args[0] {
-                        RustExpr::Var { name: bname, line: bline } => {
-                            let binfo = self.lookup_var(bname, *bline)?;
+                        RustExpr::Var {
+                            name: bname,
+                            span: bspan,
+                        } => {
+                            let binfo = self.lookup_var(bname, *bspan)?;
                             if binfo.ty != RustType::MutSliceU8 {
-                                return Err(TranspileError::new(
+                                return Err(TranspileError::with_span(
                                     "E_R2N_IMMUTABLE_BUF",
-                                    *bline,
+                                    *bspan,
                                     format!("helper `{name}` target `{bname}` must be `&mut [u8]`"),
                                 ));
                             }
                             binfo.ssa_name.clone()
                         }
                         _ => {
-                            return Err(TranspileError::new(
+                            return Err(TranspileError::with_span(
                                 "E_R2N_TYPE",
-                                *line,
+                                *span,
                                 format!("helper `{name}` arg 0 must be a mutable buffer parameter"),
                             ));
                         }
@@ -395,14 +452,13 @@ impl Lowerer {
                     cond,
                     then_body,
                     else_body,
-                    ..
+                    span: _,
                 } => {
                     let (cond_ssa, _) = self.lower_expr(cond)?;
                     self.emit(format!("if {cond_ssa} {{"));
                     self.indent = self.indent.saturating_add(1);
                     let saved_vars: Vec<String> = self.vars.keys().cloned().collect();
                     let _ = self.lower_stmts(then_body, false)?;
-                    // Restore scope to outer variables so `noble-ssa-ast` definite-assignment matches
                     self.vars.retain(|k, _| saved_vars.contains(k));
                     self.indent = self.indent.saturating_sub(1);
                     if else_body.is_empty() {
@@ -420,14 +476,14 @@ impl Lowerer {
                     iter,
                     end,
                     body,
-                    line,
+                    span,
                 } => {
                     let (end_ssa, _) = self.lower_expr(end)?;
                     let iter_ssa = format!("%{iter}");
                     if self.vars.contains_key(iter) {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_SHADOW",
-                            *line,
+                            *span,
                             format!("loop variable `{iter}` shadows an existing variable"),
                         ));
                     }
@@ -449,33 +505,33 @@ impl Lowerer {
                     self.indent = self.indent.saturating_sub(1);
                     self.emit("}");
                 }
-                RustStmt::Break { line } => {
+                RustStmt::Break { span } => {
                     if self.loop_depth == 0 {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_BREAK_OUTSIDE_LOOP",
-                            *line,
+                            *span,
                             "`break` is only permitted inside a `for` loop",
                         ));
                     }
                     let one = self.emit_const(1);
                     self.emit(format!("break_if {one}"));
                 }
-                RustStmt::BreakIf { cond, line } => {
+                RustStmt::BreakIf { cond, span } => {
                     if self.loop_depth == 0 {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_BREAK_OUTSIDE_LOOP",
-                            *line,
+                            *span,
                             "`break` is only permitted inside a `for` loop",
                         ));
                     }
                     let (cond_ssa, _) = self.lower_expr(cond)?;
                     self.emit(format!("break_if {cond_ssa}"));
                 }
-                RustStmt::Return { value, line } => {
+                RustStmt::Return { value, span } => {
                     if !is_top_level {
-                        return Err(TranspileError::new(
+                        return Err(TranspileError::with_span(
                             "E_R2N_NON_TOPLEVEL_RETURN",
-                            *line,
+                            *span,
                             "`return` is only permitted as the terminal top-level statement; assign a `let mut rc` variable inside branches/loops",
                         ));
                     }
@@ -492,7 +548,24 @@ impl Lowerer {
             "// Generated deterministically by tools/noble-rust-to-nssa from `{}` (UNTRUSTED transpiler; TCB verifies ONLY this .nssa + frozen spec_id).",
             func.name
         ));
-        for pre in &func.pre_directives {
+        for post in &func.contracts.post {
+            self.lines.push(format!("// @contract.post {}", post.expr));
+        }
+        for inv in &func.contracts.inv {
+            self.lines.push(format!("// @contract.inv {}", inv.expr));
+        }
+        if let Some(ct) = &func.contracts.ct {
+            let mut parts = Vec::new();
+            if !ct.public_params.is_empty() {
+                parts.push(format!("public({})", ct.public_params.join(", ")));
+            }
+            if !ct.secret_params.is_empty() {
+                parts.push(format!("secret({})", ct.secret_params.join(", ")));
+            }
+            self.lines
+                .push(format!("// @contract.ct {}", parts.join(" ")));
+        }
+        for pre in &func.contracts.pre {
             self.lines.push(format!("@pre {}", pre.raw_directive));
         }
 
@@ -522,9 +595,9 @@ impl Lowerer {
         ));
         self.indent = 1;
         let ret_ssa = self.lower_stmts(&func.body, true)?.ok_or_else(|| {
-            TranspileError::new(
+            TranspileError::with_span(
                 "E_R2N_MISSING_RETURN",
-                func.line,
+                func.span(),
                 "function body missing terminal `return <expr>;`",
             )
         })?;
@@ -535,20 +608,29 @@ impl Lowerer {
     }
 }
 
-/// Transpile a clean pure Rust-subset function into canonical `.nssa` and verify it
+/// Transpile a clean pure Rust-subset function into canonical `.nssa`, run the fast
+/// contract & concrete boundary/counterexample pre-checker, and verify the emitted `.nssa`
 /// immediately through the TCB `noble-ssa-ast` parser to obtain its exact `ssa_blake3`.
 pub fn transpile_rust_to_nssa(rust_src: &str) -> Result<TranspileOutput, TranspileError> {
     let func = parse_rust_subset(rust_src)?;
+    let report = precheck_rust_fn(&func)?;
     let nssa_source = Lowerer::new().lower_fn(&func)?;
     let parsed = parse_store_world_ssa(&nssa_source).map_err(|e| {
-        TranspileError::new(
+        TranspileError::with_span(
             "E_R2N_NSSA_VERIFY_FAILED",
-            0,
-            format!("emitted .nssa failed noble-ssa-ast validation ({}): {}", e.code, e.message),
+            func.span(),
+            format!(
+                "emitted .nssa failed noble-ssa-ast validation ({}): {}",
+                e.code, e.message
+            ),
         )
     })?;
     let ssa_blake3 = Blake3Hex::parse(parsed.ssa_blake3()).map_err(|e| {
-        TranspileError::new("E_R2N_NSSA_VERIFY_FAILED", 0, format!("invalid ssa_blake3: {e}"))
+        TranspileError::with_span(
+            "E_R2N_NSSA_VERIFY_FAILED",
+            func.span(),
+            format!("invalid ssa_blake3: {e}"),
+        )
     })?;
     Ok(TranspileOutput {
         fn_name: parsed.fn_name().to_string(),
@@ -557,5 +639,7 @@ pub fn transpile_rust_to_nssa(rust_src: &str) -> Result<TranspileOutput, Transpi
         arity: parsed.arity(),
         num_slots: parsed.num_slots(),
         frame_bytes: parsed.frame_bytes(),
+        contracts: func.contracts,
+        precheck_vectors_run: report.vectors_checked,
     })
 }
