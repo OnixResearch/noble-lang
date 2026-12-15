@@ -75,18 +75,13 @@ pub struct UntrustedBoundaryPackageLmsEnvelopeV2 {
     pub spec_id: String,
     pub contract_id: String,
     pub abi_id: String,
-    #[serde(default)]
     pub dossier_blake3: Option<String>,
     pub so_blake3: String,
-    #[serde(default)]
     pub impl_cert_blake3: Option<String>,
-    #[serde(default)]
     pub merkle_v2_blake3: Option<String>,
     pub static_stack_bound_bytes: u64,
-    #[serde(default)]
     pub receipt_blake3: Option<String>,
     pub symbol_text_blake3: String,
-    #[serde(default)]
     pub claim_id: Option<String>,
     pub lms_signature_hex: String,
 }

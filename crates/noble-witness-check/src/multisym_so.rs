@@ -143,10 +143,8 @@ pub fn compute_symbol_receipt_bundle_blake3(
 }
 
 /// Untrusted JSON wire entry for one exported `.dynsym` symbol's pinned `ReleaseReceipt`.
-fn default_none_option<T>() -> Option<T> {
-    None
-}
-
+/// Strictly `#[serde(deny_unknown_fields)]` with ZERO `#[serde(default)]` attributes;
+/// optional `option_b_export_path` / `option_b_export` resolve explicitly during live replay.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UntrustedSymbolReceiptEntry {
@@ -160,9 +158,7 @@ pub struct UntrustedSymbolReceiptEntry {
     pub release_receipt_blake3: String,
     pub release_receipt: UntrustedReceipt,
     pub lms_receipt_signature_hex: Option<String>,
-    #[serde(default = "default_none_option")]
     pub option_b_export_path: Option<String>,
-    #[serde(default = "default_none_option")]
     pub option_b_export: Option<UntrustedSymbolOptionBExport>,
 }
 
@@ -609,11 +605,13 @@ pub fn verify_package_so_with_live_replay(
         so_bytes,
         manifest_json,
         pubkey,
-        symbol_override,
-        symbol_receipts_json,
-        live_replay,
-        None,
-        None,
+        PackageSoBoundsOptions {
+            symbol_override,
+            symbol_receipts_json,
+            live_replay,
+            symbol_stack_bounds: None,
+            certified_bound: None,
+        },
     )
 }
 
@@ -633,24 +631,37 @@ pub fn verify_package_so_with_certified_bound(
         so_bytes,
         manifest_json,
         pubkey,
-        symbol_override,
-        symbol_receipts_json,
-        live_replay,
-        None,
-        Some(certified),
+        PackageSoBoundsOptions {
+            symbol_override,
+            symbol_receipts_json,
+            live_replay,
+            symbol_stack_bounds: None,
+            certified_bound: Some(certified),
+        },
     )
+}
+
+pub(crate) struct PackageSoBoundsOptions<'a> {
+    pub(crate) symbol_override: Option<&'a str>,
+    pub(crate) symbol_receipts_json: Option<&'a str>,
+    pub(crate) live_replay: Option<&'a PackageSoLiveReplayConfig>,
+    pub(crate) symbol_stack_bounds: Option<&'a BTreeMap<String, u64>>,
+    pub(crate) certified_bound: Option<(&'a ReleaseReceipt, CertifiedBoundSpec)>,
 }
 
 pub(crate) fn verify_package_so_with_live_replay_and_bounds(
     so_bytes: &[u8],
     manifest_json: &str,
     pubkey: &LmsPublicKey,
-    symbol_override: Option<&str>,
-    symbol_receipts_json: Option<&str>,
-    live_replay: Option<&PackageSoLiveReplayConfig>,
-    symbol_stack_bounds: Option<&BTreeMap<String, u64>>,
-    certified_bound: Option<(&ReleaseReceipt, CertifiedBoundSpec)>,
+    options: PackageSoBoundsOptions<'_>,
 ) -> Result<VerifiedPackageSoWitness, WitnessCheckError> {
+    let PackageSoBoundsOptions {
+        symbol_override,
+        symbol_receipts_json,
+        live_replay,
+        symbol_stack_bounds,
+        certified_bound,
+    } = options;
     let mut verified_kernels = match live_replay {
         Some(cfg) => {
             if symbol_receipts_json.is_none() {

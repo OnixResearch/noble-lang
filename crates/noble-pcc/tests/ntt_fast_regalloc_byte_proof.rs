@@ -147,16 +147,13 @@ fn find_noble_lower_bin() -> Option<PathBuf> {
         }
     }
     let root = repo_root();
-    for rel in [
+    [
         root.join("target/release/noble-lower"),
         root.join("target/debug/noble-lower"),
         PathBuf::from("/home/brittonr/.cargo-target/release/noble-lower"),
-    ] {
-        if rel.is_file() {
-            return Some(rel);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|rel| rel.is_file())
 }
 
 fn extract_lean_chunk_group_bytes(lean_src: &str, group_prefix: &str) -> Vec<u8> {

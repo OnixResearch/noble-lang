@@ -86,13 +86,15 @@ struct Tok {
     col: u32,
 }
 
+fn clamp_usize_to_u32(v: usize) -> u32 {
+    let b = v.min(u32::MAX as usize).to_le_bytes();
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
 fn tokenize_nssa(src: &str) -> Vec<Tok> {
     let mut toks = Vec::with_capacity(src.len().saturating_div(4).max(16));
     for (line_idx, raw_line) in src.lines().enumerate() {
-        let line_no = match u32::try_from(line_idx.saturating_add(1)) {
-            Ok(v) => v,
-            Err(_) => u32::MAX,
-        };
+        let line_no = clamp_usize_to_u32(line_idx.saturating_add(1));
         let bytes = raw_line.as_bytes();
         let mut i = 0;
         let mut seen_non_ws = false;
@@ -105,10 +107,7 @@ fn tokenize_nssa(src: &str) -> Vec<Tok> {
             if bytes[i..].starts_with(b"//") {
                 break;
             }
-            let col = match u32::try_from(i.saturating_add(1)) {
-                Ok(v) => v,
-                Err(_) => u32::MAX,
-            };
+            let col = clamp_usize_to_u32(i.saturating_add(1));
             if b == b'"' {
                 seen_non_ws = true;
                 let start = i;
@@ -1843,18 +1842,30 @@ struct FnEmitter<'a> {
     dwarf_locs_emitted: usize,
 }
 
+struct FnEmitCtx<'a> {
+    structs: &'a BTreeMap<String, StructDef>,
+    enums: &'a BTreeMap<String, EnumDef>,
+    fn_sigs: &'a BTreeMap<String, FnSig>,
+    fn_defs: &'a BTreeMap<String, &'a FnDef>,
+    type_hashes: &'a BTreeMap<String, String>,
+    fn_merkle_hashes: &'a BTreeMap<String, String>,
+}
+
 impl<'a> FnEmitter<'a> {
     fn new(
-        structs: &'a BTreeMap<String, StructDef>,
-        enums: &'a BTreeMap<String, EnumDef>,
-        fn_sigs: &'a BTreeMap<String, FnSig>,
-        fn_defs: &'a BTreeMap<String, &'a FnDef>,
-        type_hashes: &'a BTreeMap<String, String>,
-        fn_merkle_hashes: &'a BTreeMap<String, String>,
+        ctx: FnEmitCtx<'a>,
         cur_fn_name: String,
         md: &'a mut MetadataPool,
         scope_id: Option<usize>,
     ) -> Self {
+        let FnEmitCtx {
+            structs,
+            enums,
+            fn_sigs,
+            fn_defs,
+            type_hashes,
+            fn_merkle_hashes,
+        } = ctx;
         Self {
             structs,
             enums,
@@ -3922,12 +3933,14 @@ pub fn lower_nssa_module_to_llvm(
         max_buffers = max_buffers.max(f.buf_params.len());
         let sp_id = md.add_subprogram(&f.name, f.line);
         let mut emitter = FnEmitter::new(
-            &module.struct_map,
-            &module.enum_map,
-            &fn_sigs,
-            &fn_defs,
-            &type_hashes,
-            &fn_merkle_hashes,
+            FnEmitCtx {
+                structs: &module.struct_map,
+                enums: &module.enum_map,
+                fn_sigs: &fn_sigs,
+                fn_defs: &fn_defs,
+                type_hashes: &type_hashes,
+                fn_merkle_hashes: &fn_merkle_hashes,
+            },
             f.name.clone(),
             &mut md,
             sp_id,

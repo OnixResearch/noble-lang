@@ -223,7 +223,7 @@ pub(super) fn safe_remove_private_tree(root: &Path) {
     let mut stack: Vec<(PathBuf, usize, bool)> = vec![(root.to_path_buf(), 0, false)];
     while let Some((path, depth, ready_to_remove_dir)) = stack.pop() {
         if ready_to_remove_dir {
-            if fs::remove_dir(&path).is_err() {}
+            let _ = fs::remove_dir(&path).is_err();
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -231,11 +231,13 @@ pub(super) fn safe_remove_private_tree(root: &Path) {
         };
         let ft = meta.file_type();
         if ft.is_symlink() || !ft.is_dir() {
-            if fs::remove_file(&path).is_err() {}
+            let _ = fs::remove_file(&path).is_err();
             continue;
         }
         #[cfg(unix)]
-        if fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err() {}
+        {
+            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).is_err();
+        }
         stack.push((path.clone(), depth, true));
         if depth >= MAX_PRIVATE_TREE_CLEANUP_DEPTH {
             continue;
@@ -304,13 +306,7 @@ fn validate_safe_lean_ident(name: &str, label: &str) -> Result<(), ReleaseDenial
 }
 
 pub(super) fn encode_hex32(bytes: &[u8; 32]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(64);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
+    crate::pqc_lms::encode_hex(bytes)
 }
 
 // ============================================================================
@@ -1173,7 +1169,7 @@ fn open_seccomp_bpf_stdio(bpf_path: &Path) -> Result<Stdio, ReleaseDenial> {
     {
         let setup_err = |msg: String| ReleaseDenial::new("E_OPTB_SANDBOX_SETUP_FAILED", msg);
         if !bpf_path.exists() {
-            fs::write(bpf_path, &build_x86_64_seccomp_bpf())
+            fs::write(bpf_path, build_x86_64_seccomp_bpf())
                 .map_err(|e| setup_err(format!("failed writing Option B seccomp BPF filter: {e}")))?;
             set_mode_optb(bpf_path, 0o400)?;
         }
@@ -1224,8 +1220,8 @@ fn run_bwrap_stage(mut cmd: Command, seccomp_stdin: Stdio, cfg: BwrapStageConfig
     let stderr_handle = spawn_bounded_pipe_reader(stderr_pipe, max_stderr_bytes);
 
     let join_sink_ignore = |s: StageStdoutSink| match s {
-        StageStdoutSink::Diag(h) => { if h.join().is_err() {} }
-        StageStdoutSink::SealedExport(h) => { if h.join().is_err() {} }
+        StageStdoutSink::Diag(h) => { let _ = h.join().is_err(); }
+        StageStdoutSink::SealedExport(h) => { let _ = h.join().is_err(); }
     };
     const POLL_INTERVAL_MS: u64 = 10;
     let status = loop {
@@ -1233,20 +1229,20 @@ fn run_bwrap_stage(mut cmd: Command, seccomp_stdin: Stdio, cfg: BwrapStageConfig
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if *elapsed_ms >= wall_timeout_ms {
-                    if child.kill().is_err() {}
-                    if child.wait().is_err() {}
+                    let _ = child.kill().is_err();
+                    let _ = child.wait().is_err();
                     join_sink_ignore(stdout_sink);
-                    if stderr_handle.join().is_err() {}
+                    let _ = stderr_handle.join().is_err();
                     return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} exceeded wall-clock timeout of {wall_timeout_ms} ms")));
                 }
                 thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
                 *elapsed_ms = (*elapsed_ms).saturating_add(POLL_INTERVAL_MS);
             }
             Err(e) => {
-                if child.kill().is_err() {}
-                if child.wait().is_err() {}
+                let _ = child.kill().is_err();
+                let _ = child.wait().is_err();
                 join_sink_ignore(stdout_sink);
-                if stderr_handle.join().is_err() {}
+                let _ = stderr_handle.join().is_err();
                 return Err(fail_err(format!("failed waiting on Option B {stage_label}: {e}")));
             }
         }
@@ -2636,7 +2632,7 @@ impl DeclKind {
 struct CompactDecl { kind: DeclKind, lp_off: u32, lp_len: u16, type_expr: u64, value_expr: Option<u64> }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DeclValuePolicy { NoValue, RequireValue, RequireSafeDefValue }
+enum DeclValuePolicy { Absent, Required, RequiredSafeDef }
 
 pub(super) struct FrozenBaseExportDag {
     names: CompactNameArena,
@@ -2679,8 +2675,8 @@ fn finish_compact_decl(
     let nid = name_id.ok_or_else(|| inv(format!("{kstr} missing integer name at line {line_no}")))?;
     let ty = type_expr.ok_or_else(|| inv(format!("{kstr} missing integer type at line {line_no}")))?;
     let val = match val_policy {
-        DeclValuePolicy::NoValue => None,
-        DeclValuePolicy::RequireValue | DeclValuePolicy::RequireSafeDefValue => {
+        DeclValuePolicy::Absent => None,
+        DeclValuePolicy::Required | DeclValuePolicy::RequiredSafeDef => {
             Some(value_expr.ok_or_else(|| inv(format!("{kstr} missing integer value at line {line_no}")))?)
         }
     };
@@ -2715,7 +2711,7 @@ fn parse_decl_record_streaming(
         _ => c.skip_value(depth.saturating_add(1)),
     })?;
     if is_unsafe { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("unsafe `{}` declaration forbidden at line {line_no}", kind.as_str()))); }
-    if val_policy == DeclValuePolicy::RequireSafeDefValue && !safety_ok {
+    if val_policy == DeclValuePolicy::RequiredSafeDef && !safety_ok {
         return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("def at line {line_no} has forbidden or missing safety `{safety_seen:?}` (required `safe`)")));
     }
     finish_compact_decl(kind, names, pool, fields, val_policy, line_no)
@@ -2984,7 +2980,7 @@ impl OptionBExportDag {
                             is_block = true;
                             let dkind = match ik { "types" => DeclKind::Ind, "ctors" => DeclKind::Ctor, _ => DeclKind::Rec };
                             ic.parse_array(2, |ac, _| {
-                                let (nm, decl) = parse_decl_record_streaming(ac, dkind, names, level_params_pool, DeclValuePolicy::NoValue, 3)?;
+                                let (nm, decl) = parse_decl_record_streaming(ac, dkind, names, level_params_pool, DeclValuePolicy::Absent, 3)?;
                                 if all_decls.insert(nm, decl).is_some() { return Err(inv(format!("duplicate declaration `{}` in Option B export NDJSON", names.display_lossy(nm)))); }
                                 if ik == "types" { block_types.push(nm); }
                                 block_members.push(nm);
@@ -3003,7 +2999,7 @@ impl OptionBExportDag {
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
                         for ty_name in block_types { inductive_siblings.insert(ty_name, block_members.clone()); }
                     } else {
-                        let (nm, decl) = finish_compact_decl(DeclKind::Ind, names, level_params_pool, ParsedDeclFields { name_id: single_name, type_expr: single_ty, value_expr: None, lp_ids: single_lps }, DeclValuePolicy::NoValue, line_no)?;
+                        let (nm, decl) = finish_compact_decl(DeclKind::Ind, names, level_params_pool, ParsedDeclFields { name_id: single_name, type_expr: single_ty, value_expr: None, lp_ids: single_lps }, DeclValuePolicy::Absent, line_no)?;
                         if all_decls.insert(nm, decl).is_some() { return Err(inv(format!("duplicate declaration `{}` in Option B export NDJSON", names.display_lossy(nm)))); }
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
                     }
@@ -3012,13 +3008,13 @@ impl OptionBExportDag {
                 "axiom" | "thm" | "def" | "opaque" | "quot" | "ctor" | "rec" => {
                     decl_matched = true;
                     let (dkind, val_policy) = match key {
-                        "axiom" => (DeclKind::Axiom, DeclValuePolicy::NoValue),
-                        "thm" => (DeclKind::Thm, DeclValuePolicy::RequireValue),
-                        "def" => (DeclKind::Def, DeclValuePolicy::RequireSafeDefValue),
-                        "opaque" => (DeclKind::Opaque, DeclValuePolicy::RequireValue),
-                        "quot" => (DeclKind::Quot, DeclValuePolicy::NoValue),
-                        "ctor" => (DeclKind::Ctor, DeclValuePolicy::NoValue),
-                        _ => (DeclKind::Rec, DeclValuePolicy::NoValue),
+                        "axiom" => (DeclKind::Axiom, DeclValuePolicy::Absent),
+                        "thm" => (DeclKind::Thm, DeclValuePolicy::Required),
+                        "def" => (DeclKind::Def, DeclValuePolicy::RequiredSafeDef),
+                        "opaque" => (DeclKind::Opaque, DeclValuePolicy::Required),
+                        "quot" => (DeclKind::Quot, DeclValuePolicy::Absent),
+                        "ctor" => (DeclKind::Ctor, DeclValuePolicy::Absent),
+                        _ => (DeclKind::Rec, DeclValuePolicy::Absent),
                     };
                     let (nm, decl) = parse_decl_record_streaming(c, dkind, names, level_params_pool, val_policy, 1)?;
                     if dkind == DeclKind::Axiom { axioms.insert(nm); }
@@ -3710,7 +3706,7 @@ fn optb_strip_foralls(mut expr: &OptionBExprAst) -> &OptionBExprAst {
     expr
 }
 
-fn optb_app_spine<'a>(mut expr: &'a OptionBExprAst) -> (&'a OptionBExprAst, Vec<&'a OptionBExprAst>) {
+fn optb_app_spine(mut expr: &OptionBExprAst) -> (&OptionBExprAst, Vec<&OptionBExprAst>) {
     let mut rev_args = Vec::with_capacity(16);
     while let OptionBExprAst::App(f, a) = expr {
         if rev_args.len() >= MAX_OPTB_EXPR_DEPTH { break; }
@@ -4481,6 +4477,10 @@ fn hash_named_digest_map(domain: &str, entries: &BTreeMap<String, [u8; 32]>) -> 
         h.update(digest);
     }
     *h.finalize().as_bytes()
+}
+
+impl Default for AdmittedBaseDeclCache {
+    fn default() -> Self { Self::new() }
 }
 
 impl AdmittedBaseDeclCache {

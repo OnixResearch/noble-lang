@@ -166,18 +166,32 @@ pub fn derive_certified_bound_blake3(
     )
 }
 
+/// Named inputs for [`derive_bound_theorem_digest`] (prevents swapping adjacent 32-byte digests).
+#[derive(Clone, Copy, Debug)]
+pub struct BoundTheoremDigestInputs<'a> {
+    pub receipt_blake3: &'a [u8; 32],
+    pub claim_id: &'a [u8; 32],
+    pub artifact_blake3: &'a [u8; 32],
+    pub unit: CertifiedResourceUnit,
+    pub accounting_rule: CertifiedAccountingRule,
+    pub execution_model: CertifiedExecutionModel,
+    pub expr_json: &'a str,
+    pub theorem_ref: &'a str,
+}
+
 /// Compute the canonical receipt-bound theorem digest tying a certified execution bound
 /// to `(receipt_blake3, claim_id, artifact_blake3)` and all bound metadata.
-pub fn derive_bound_theorem_digest(
-    receipt_blake3: &[u8; 32],
-    claim_id: &[u8; 32],
-    artifact_blake3: &[u8; 32],
-    unit: CertifiedResourceUnit,
-    accounting_rule: CertifiedAccountingRule,
-    execution_model: CertifiedExecutionModel,
-    expr_json: &str,
-    theorem_ref: &str,
-) -> [u8; 32] {
+pub fn derive_bound_theorem_digest(inputs: &BoundTheoremDigestInputs<'_>) -> [u8; 32] {
+    let BoundTheoremDigestInputs {
+        receipt_blake3,
+        claim_id,
+        artifact_blake3,
+        unit,
+        accounting_rule,
+        execution_model,
+        expr_json,
+        theorem_ref,
+    } = *inputs;
     let mut h = blake3::Hasher::new();
     h.update(CERTIFIED_BOUND_DIGEST_DOMAIN.as_bytes());
     h.update(&[0u8]);
@@ -244,16 +258,16 @@ impl CertifiedExecutionBound {
         let claim_b3 = decode_non_zero_hex_32(receipt.claim_id(), "claim_id")?;
         let art_b3 = decode_non_zero_hex_32(receipt.artifact_blake3(), "artifact_blake3")?;
         let expr_json = Self::const_expr_json(max_stack_bytes)?;
-        let theorem_digest = derive_bound_theorem_digest(
-            &rcpt_b3,
-            &claim_b3,
-            &art_b3,
-            CertifiedResourceUnit::StackBytes,
-            CertifiedAccountingRule::StaticPeakStackBytes,
-            CertifiedExecutionModel::X86_64StoreWorld,
-            &expr_json,
+        let theorem_digest = derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3,
+            claim_id: &claim_b3,
+            artifact_blake3: &art_b3,
+            unit: CertifiedResourceUnit::StackBytes,
+            accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+            expr_json: &expr_json,
             theorem_ref,
-        );
+        });
         Self::from_certified_receipt(
             receipt,
             CertifiedBoundSpec {
@@ -306,16 +320,16 @@ impl CertifiedExecutionBound {
         let claim_b3 = *validated.claim_id();
         let art_b3 = *validated.artifact_blake3();
         let expr_json = Self::const_expr_json(max_stack_bytes)?;
-        let theorem_digest = derive_bound_theorem_digest(
-            &rcpt_b3,
-            &claim_b3,
-            &art_b3,
-            CertifiedResourceUnit::StackBytes,
-            CertifiedAccountingRule::StaticPeakStackBytes,
-            CertifiedExecutionModel::X86_64StoreWorld,
-            &expr_json,
+        let theorem_digest = derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3,
+            claim_id: &claim_b3,
+            artifact_blake3: &art_b3,
+            unit: CertifiedResourceUnit::StackBytes,
+            accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+            expr_json: &expr_json,
             theorem_ref,
-        );
+        });
         Self::from_revalidated_receipt(
             validated,
             CertifiedBoundSpec {
@@ -500,16 +514,16 @@ impl CertifiedExecutionBound {
             ));
         }
 
-        let expected_theorem_digest = derive_bound_theorem_digest(
-            &rcpt_b3,
-            &claim_b3,
-            &art_b3,
+        let expected_theorem_digest = derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3,
+            claim_id: &claim_b3,
+            artifact_blake3: &art_b3,
             unit,
             accounting_rule,
             execution_model,
-            trimmed_expr,
-            trimmed_ref,
-        );
+            expr_json: trimmed_expr,
+            theorem_ref: trimmed_ref,
+        });
         if theorem_digest != expected_theorem_digest {
             return Err(werr(
                 "E_BOUND_THEOREM_DIGEST_MISMATCH",
@@ -591,10 +605,17 @@ pub(crate) fn verify_optional_bound(
     }
 }
 
+pub(crate) type PackageBoundMetadata = (
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<CertifiedExecutionBound>,
+);
+
 pub(crate) fn derive_package_bound_metadata(
     symbol_receipts: Option<&crate::multisym_so::VerifiedSymbolReceiptsSummary>,
     certified: Option<(&ReleaseReceipt, CertifiedBoundSpec)>,
-) -> Result<(Option<String>, Option<String>, Option<String>, Option<CertifiedExecutionBound>), WitnessCheckError> {
+) -> Result<PackageBoundMetadata, WitnessCheckError> {
     if let Some((receipt, spec)) = certified {
         let bound = CertifiedExecutionBound::from_certified_receipt(receipt, spec)?;
         return Ok((Some(bound.execution_model().to_string()), None, None, Some(bound)));
@@ -656,16 +677,16 @@ mod tests {
         art_b3: [u8; 32],
         expr_json: String,
     ) -> CertifiedBoundSpec {
-        let theorem_digest = derive_bound_theorem_digest(
-            &rcpt_b3,
-            &claim_b3,
-            &art_b3,
-            CertifiedResourceUnit::InclusiveNativeInstructions,
-            CertifiedAccountingRule::InclusiveNativeInsnCount,
-            CertifiedExecutionModel::X86_64StoreWorld,
-            &expr_json,
-            "NobleCert.step_bound",
-        );
+        let theorem_digest = derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3,
+            claim_id: &claim_b3,
+            artifact_blake3: &art_b3,
+            unit: CertifiedResourceUnit::InclusiveNativeInstructions,
+            accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,
+            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+            expr_json: &expr_json,
+            theorem_ref: "NobleCert.step_bound",
+        });
         CertifiedBoundSpec {
             unit: CertifiedResourceUnit::InclusiveNativeInstructions,
             accounting_rule: CertifiedAccountingRule::InclusiveNativeInsnCount,

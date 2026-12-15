@@ -5,7 +5,7 @@
 //! 2. Proved Register-Allocated + Hardware-`rol` + BMI1 `andn` + AVX2 Copy/Zero
 //!    `noble_keccak_f1600` (`keccakF1600FastChunks`, `2,232 B`, `56 B` static stack
 //!    vs `14,509 B`, `2,456 B` stack),
-//! proved in pure Lean 4.35 in `verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean`.
+//!    proved in pure Lean 4.35 in `verification/gpu-lower/proofs/NobleSha3KeccakFastByteProof.lean`.
 //!
 //! Enforces:
 //! - Strict `build-so.mjs`-compatible Lean chunk & static-stack-bound extraction with

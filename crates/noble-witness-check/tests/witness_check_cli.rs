@@ -4622,8 +4622,9 @@ fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
     };
     use noble_witness_check::{
         certify_option_b_export_witness, derive_bound_theorem_digest, derive_certified_bound_blake3,
-        verify_package_so_with_certified_bound, CertifiedAccountingRule, CertifiedBoundSpec,
-        CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit,
+        verify_package_so_with_certified_bound, BoundTheoremDigestInputs, CertifiedAccountingRule,
+        CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel,
+        CertifiedResourceUnit,
     };
     use std::collections::BTreeMap;
 
@@ -4914,16 +4915,16 @@ fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
         execution_model: CertifiedExecutionModel::X86_64StoreWorld,
         expr_json: expr_56.clone(),
         theorem_ref: THM_NAME.to_string(),
-        theorem_digest: derive_bound_theorem_digest(
-            &rcpt_b3,
-            &claim_b3,
-            &art_b3,
-            CertifiedResourceUnit::StackBytes,
-            CertifiedAccountingRule::StaticPeakStackBytes,
-            CertifiedExecutionModel::X86_64StoreWorld,
-            &expr_56,
-            THM_NAME,
-        ),
+        theorem_digest: derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3,
+            claim_id: &claim_b3,
+            artifact_blake3: &art_b3,
+            unit: CertifiedResourceUnit::StackBytes,
+            accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+            expr_json: &expr_56,
+            theorem_ref: THM_NAME,
+        }),
         expected_receipt_blake3: rcpt_b3,
         expected_claim_id: claim_b3,
         expected_artifact_blake3: art_b3,
@@ -4951,16 +4952,16 @@ fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
     let expr_48 = CertifiedExecutionBound::const_expr_json(48).expect("const 48");
     let bad_spec = CertifiedBoundSpec {
         expr_json: expr_48.clone(),
-        theorem_digest: derive_bound_theorem_digest(
-            &rcpt_b3,
-            &claim_b3,
-            &art_b3,
-            CertifiedResourceUnit::StackBytes,
-            CertifiedAccountingRule::StaticPeakStackBytes,
-            CertifiedExecutionModel::X86_64StoreWorld,
-            &expr_48,
-            THM_NAME,
-        ),
+        theorem_digest: derive_bound_theorem_digest(&BoundTheoremDigestInputs {
+            receipt_blake3: &rcpt_b3,
+            claim_id: &claim_b3,
+            artifact_blake3: &art_b3,
+            unit: CertifiedResourceUnit::StackBytes,
+            accounting_rule: CertifiedAccountingRule::StaticPeakStackBytes,
+            execution_model: CertifiedExecutionModel::X86_64StoreWorld,
+            expr_json: &expr_48,
+            theorem_ref: THM_NAME,
+        }),
         ..good_spec.clone()
     };
     assert_eq!(

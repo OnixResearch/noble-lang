@@ -60,25 +60,25 @@ const MAX_AST_DEPTH: usize = 512;
 const MAX_DIAG_BYTES: usize = 256 * 1024;
 
 /// Untrusted JSON wire specification for one symbol's Option B NDJSON export & binding.
+/// Strictly `#[serde(deny_unknown_fields)]` with ZERO `#[serde(default)]` attributes;
+/// `artifact_chunked` must be explicitly specified so flat vs chunked layout is never guessed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UntrustedSymbolOptionBExport {
     pub ndjson_path: String,
     pub target_theorem: String,
     pub artifact_def: String,
-    #[serde(default)]
     pub artifact_chunked: bool,
     pub candidate_ssa_blake3: String,
 }
 
 /// Optional sidecar `<symbol>.binding.json` format when only `option_b_export_path` or
-/// `--symbol-exports-dir` is supplied.
+/// `--symbol-exports-dir` is supplied (strictly ZERO `#[serde(default)]`).
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct UntrustedSidecarBinding {
     target_theorem: String,
     artifact_def: String,
-    #[serde(default)]
     artifact_chunked: bool,
     candidate_ssa_blake3: String,
 }
@@ -1839,4 +1839,33 @@ pub fn run_verify_package_so_cli(rest: &[String]) -> Result<VerifiedPackageSoWit
         sym_rcpts.as_deref(),
         replay_cfg.as_ref(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UntrustedSidecarBinding, UntrustedSymbolOptionBExport};
+
+    #[test]
+    fn option_b_export_and_sidecar_reject_omitted_artifact_chunked() {
+        let missing_export = serde_json::json!({
+            "ndjson_path": "sym.ndjson",
+            "target_theorem": "thm",
+            "artifact_def": "bytes",
+            "candidate_ssa_blake3": "00".repeat(32),
+        });
+        assert!(
+            serde_json::from_value::<UntrustedSymbolOptionBExport>(missing_export).is_err(),
+            "omitting artifact_chunked in UntrustedSymbolOptionBExport MUST fail closed"
+        );
+
+        let missing_sidecar = serde_json::json!({
+            "target_theorem": "thm",
+            "artifact_def": "bytes",
+            "candidate_ssa_blake3": "00".repeat(32),
+        });
+        assert!(
+            serde_json::from_value::<UntrustedSidecarBinding>(missing_sidecar).is_err(),
+            "omitting artifact_chunked in UntrustedSidecarBinding MUST fail closed"
+        );
+    }
 }

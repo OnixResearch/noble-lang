@@ -259,7 +259,7 @@ pub fn parse_expected_olean_blake3_csv(raw: &str) -> Result<BTreeMap<String, Str
 /// Resolves a pinned Lean 4.35 toolchain binary in strict precedence order:
 /// explicit path -> `$NOBLE_TOOLCHAIN_DIR/bin/<tool>` -> sibling of `lean` -> `PATH` -> Nix fallback.
 pub fn resolve_portable_tool_path(tool_name: &str, explicit: Option<&Path>, sibling_lean: Option<&Path>, env: &ToolchainSearchEnv) -> PathBuf {
-    if let Some(p) = explicit.filter(|p| !p.as_os_str().is_empty() && !(tool_name == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH))) {
+    if let Some(p) = explicit.filter(|p| !(p.as_os_str().is_empty() || (tool_name == "lean" && *p == Path::new(PINNED_LEAN_435_BINARY_PATH)))) {
         return p.to_path_buf();
     }
     if let Some(dir) = env.toolchain_dir.as_deref().filter(|d| !d.as_os_str().is_empty()) {
@@ -469,7 +469,7 @@ fn create_private_0700_dir_raw(dir: &Path) -> std::io::Result<()> {
 
 fn finalize_private_0700_dir(dir: &Path) -> Result<(), PccElfError> {
     if let Err(err) = set_mode_checked(dir, 0o700) {
-        if fs::remove_dir(dir).is_err() {}
+        let _ = fs::remove_dir(dir).is_err();
         return Err(err);
     }
     Ok(())

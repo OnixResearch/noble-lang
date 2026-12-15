@@ -331,7 +331,7 @@ fn blake3_fast_live_zen5_prot_none_fuzz_rust_crate_parity_and_clang_bench() {
         rust_crate_vectors_c.push_str("  {");
         for (j, b) in hash.as_bytes().iter().enumerate() {
             if j > 0 {
-                rust_crate_vectors_c.push_str(",");
+                rust_crate_vectors_c.push(',');
             }
             rust_crate_vectors_c.push_str(&format!("0x{b:02x}"));
         }

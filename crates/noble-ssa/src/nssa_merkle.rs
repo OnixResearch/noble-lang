@@ -209,11 +209,8 @@ fn push_u32(out: &mut Vec<u8>, v: u32) {
 }
 
 fn push_usize_as_u32_clamped(out: &mut Vec<u8>, v: usize) {
-    let val = match u32::try_from(v) {
-        Ok(x) => x,
-        Err(_) => u32::MAX,
-    };
-    push_u32(out, val);
+    let b = v.min(u32::MAX as usize).to_le_bytes();
+    push_u32(out, u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
 }
 
 fn try_usize_u32(v: usize, label: &str) -> Result<u32, String> {

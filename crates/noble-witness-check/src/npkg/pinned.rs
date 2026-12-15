@@ -158,11 +158,9 @@ pub fn parse_pinned_spec_manifest_json(raw_json: &str) -> Result<PinnedSpecPolic
     };
     let mut pinned_symbols = BTreeMap::new();
     for (sym, entry) in symbols {
+        if pinned_symbols.len() >= NPKG_MAX_SYMBOLS as usize { return Err(werr("E_NPKG_PINNED_SPEC_INVALID", format!("pinned spec manifest exceeds NPKG_MAX_SYMBOLS ({NPKG_MAX_SYMBOLS})"))); }
         if sym.trim().is_empty() || sym != sym.trim() || sym.len() > NPKG_SYM_NAME_MAX {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_INVALID",
-                format!("invalid symbol name `{sym}` in pinned spec manifest"),
-            ));
+            return Err(werr("E_NPKG_PINNED_SPEC_INVALID", format!("invalid symbol name `{sym}` in pinned spec manifest")));
         }
         let UntrustedPinnedSymbol { spec_id, artifact_blake3, exec_offset } = entry;
         if spec_id.is_some() != matches!(witness, WitnessPin::Receipts(_)) {

@@ -99,7 +99,8 @@ fn build_valid_et_dyn_with_sym(sym_name: &str, code: &[u8]) -> Vec<u8> {
 
     let shstrtab = b"\0.dynsym\0.dynstr\0.text\0.shstrtab\0";
     img[0x2400..0x2400 + shstrtab.len()].copy_from_slice(shstrtab);
-    let shdrs: [(usize, u32, u32, u64, u64, u64, u64, u32, u32, u64, u64); 4] = [
+    type ShdrSpec = (usize, u32, u32, u64, u64, u64, u64, u32, u32, u64, u64);
+    let shdrs: [ShdrSpec; 4] = [
         (1, 1, 11, 2, 0x500, 0x500, 48, 2, 1, 8, 24),
         (2, 9, 3, 2, 0x400, 0x400, strsz, 0, 0, 1, 0),
         (3, 17, 1, 6, 0x1000, 0x1000, exec_sz, 0, 0, 16, 0),

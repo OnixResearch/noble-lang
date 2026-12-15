@@ -87,56 +87,21 @@ pub enum LmsTreeHeight {
 
 impl LmsTreeHeight {
     pub const fn into_core(self) -> core_lms::LmsTreeHeight {
-        match self {
-            Self::H5 => core_lms::LmsTreeHeight::H5,
-            Self::H10 => core_lms::LmsTreeHeight::H10,
-        }
+        match self { Self::H5 => core_lms::LmsTreeHeight::H5, Self::H10 => core_lms::LmsTreeHeight::H10 }
     }
-
     pub const fn from_core(height: core_lms::LmsTreeHeight) -> Self {
-        match height {
-            core_lms::LmsTreeHeight::H5 => Self::H5,
-            core_lms::LmsTreeHeight::H10 => Self::H10,
-        }
+        match height { core_lms::LmsTreeHeight::H5 => Self::H5, core_lms::LmsTreeHeight::H10 => Self::H10 }
     }
-
-    pub const fn height(self) -> usize {
-        self.into_core().height()
-    }
-
-    pub const fn max_leaves(self) -> u32 {
-        self.into_core().max_leaves()
-    }
-
-    pub const fn lms_typecode(self) -> u32 {
-        self.into_core().lms_typecode()
-    }
-
-    pub const fn signature_bytes(self) -> usize {
-        self.into_core().signature_bytes()
-    }
-
-    pub const fn hss_l2_signature_bytes(self) -> usize {
-        self.into_core().hss_l2_signature_bytes()
-    }
-
-    pub const fn algorithm_label(self) -> &'static str {
-        self.into_core().algorithm_label()
-    }
-
-    pub const fn hss_l2_algorithm_label(self) -> &'static str {
-        self.into_core().hss_l2_algorithm_label()
-    }
-
-    pub const fn hss_approval_signature_kind(self) -> &'static str {
-        self.into_core().hss_approval_signature_kind()
-    }
-
+    pub const fn height(self) -> usize { self.into_core().height() }
+    pub const fn max_leaves(self) -> u32 { self.into_core().max_leaves() }
+    pub const fn lms_typecode(self) -> u32 { self.into_core().lms_typecode() }
+    pub const fn signature_bytes(self) -> usize { self.into_core().signature_bytes() }
+    pub const fn hss_l2_signature_bytes(self) -> usize { self.into_core().hss_l2_signature_bytes() }
+    pub const fn algorithm_label(self) -> &'static str { self.into_core().algorithm_label() }
+    pub const fn hss_l2_algorithm_label(self) -> &'static str { self.into_core().hss_l2_algorithm_label() }
+    pub const fn hss_approval_signature_kind(self) -> &'static str { self.into_core().hss_approval_signature_kind() }
     pub const fn from_lms_typecode(lms_type: u32) -> Option<Self> {
-        match core_lms::LmsTreeHeight::from_lms_typecode(lms_type) {
-            Some(h) => Some(Self::from_core(h)),
-            None => None,
-        }
+        match core_lms::LmsTreeHeight::from_lms_typecode(lms_type) { Some(h) => Some(Self::from_core(h)), None => None }
     }
 }
 
@@ -146,49 +111,17 @@ impl LmsTreeHeight {
 pub struct LmsPublicKey(core_lms::LmsPublicKey);
 
 impl LmsPublicKey {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> {
-        core_lms::LmsPublicKey::from_bytes(bytes).map(Self)
-    }
-
-    pub fn from_hex(hex: &str) -> Result<Self, LmsError> {
-        core_lms::LmsPublicKey::from_hex(hex).map(Self)
-    }
-
-    pub const fn as_core(&self) -> &core_lms::LmsPublicKey {
-        &self.0
-    }
-
-    pub const fn tree_height(&self) -> LmsTreeHeight {
-        LmsTreeHeight::from_core(self.0.tree_height())
-    }
-
-    pub const fn lms_type(&self) -> u32 {
-        self.0.lms_type()
-    }
-
-    pub const fn lmots_type(&self) -> u32 {
-        self.0.lmots_type()
-    }
-
-    pub const fn tree_i(&self) -> &[u8; 16] {
-        self.0.tree_i()
-    }
-
-    pub const fn root(&self) -> &[u8; 32] {
-        self.0.root()
-    }
-
-    pub fn to_bytes(&self) -> [u8; LMS_PUBKEY_BYTES] {
-        self.0.to_bytes()
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
-
-    pub fn pubkey_blake3(&self) -> [u8; 32] {
-        self.0.pubkey_blake3()
-    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> { core_lms::LmsPublicKey::from_bytes(bytes).map(Self) }
+    pub fn from_hex(hex: &str) -> Result<Self, LmsError> { core_lms::LmsPublicKey::from_hex(hex).map(Self) }
+    pub const fn as_core(&self) -> &core_lms::LmsPublicKey { &self.0 }
+    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.0.tree_height()) }
+    pub const fn lms_type(&self) -> u32 { self.0.lms_type() }
+    pub const fn lmots_type(&self) -> u32 { self.0.lmots_type() }
+    pub const fn tree_i(&self) -> &[u8; 16] { self.0.tree_i() }
+    pub const fn root(&self) -> &[u8; 32] { self.0.root() }
+    pub fn to_bytes(&self) -> [u8; LMS_PUBKEY_BYTES] { self.0.to_bytes() }
+    pub fn to_hex(&self) -> String { self.0.to_hex() }
+    pub fn pubkey_blake3(&self) -> [u8; 32] { self.0.pubkey_blake3() }
 }
 
 /// Validated NIST SP 800-208 `LMS_SHAKE_M32_H5` / `LMS_SHAKE_M32_H10` + `LMOTS_SHAKE_N32_W8`
@@ -197,53 +130,18 @@ impl LmsPublicKey {
 pub struct LmsSignature(core_lms::LmsSignature);
 
 impl LmsSignature {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> {
-        core_lms::LmsSignature::from_bytes(bytes).map(Self)
-    }
-
-    pub fn from_hex(hex: &str) -> Result<Self, LmsError> {
-        core_lms::LmsSignature::from_hex(hex).map(Self)
-    }
-
-    pub const fn as_core(&self) -> &core_lms::LmsSignature {
-        &self.0
-    }
-
-    pub const fn tree_height(&self) -> LmsTreeHeight {
-        LmsTreeHeight::from_core(self.0.tree_height())
-    }
-
-    pub const fn q(&self) -> u32 {
-        self.0.q()
-    }
-
-    pub const fn lmots_type(&self) -> u32 {
-        self.0.lmots_type()
-    }
-
-    pub const fn c(&self) -> &[u8; 32] {
-        self.0.c()
-    }
-
-    pub const fn y(&self) -> &[[u8; 32]; LMOTS_P] {
-        self.0.y()
-    }
-
-    pub const fn lms_type(&self) -> u32 {
-        self.0.lms_type()
-    }
-
-    pub fn path(&self) -> &[[u8; 32]] {
-        self.0.path()
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.0.to_bytes()
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.0.to_hex()
-    }
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, LmsError> { core_lms::LmsSignature::from_bytes(bytes).map(Self) }
+    pub fn from_hex(hex: &str) -> Result<Self, LmsError> { core_lms::LmsSignature::from_hex(hex).map(Self) }
+    pub const fn as_core(&self) -> &core_lms::LmsSignature { &self.0 }
+    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.0.tree_height()) }
+    pub const fn q(&self) -> u32 { self.0.q() }
+    pub const fn lmots_type(&self) -> u32 { self.0.lmots_type() }
+    pub const fn c(&self) -> &[u8; 32] { self.0.c() }
+    pub const fn y(&self) -> &[[u8; 32]; LMOTS_P] { self.0.y() }
+    pub const fn lms_type(&self) -> u32 { self.0.lms_type() }
+    pub fn path(&self) -> &[[u8; 32]] { self.0.path() }
+    pub fn to_bytes(&self) -> Vec<u8> { self.0.to_bytes() }
+    pub fn to_hex(&self) -> String { self.0.to_hex() }
 }
 
 /// Sealed cryptographic witness proving that an `LMS_SHAKE_M32_H5` / `H10` +
@@ -278,42 +176,15 @@ impl VerifiedLmsSignature {
             signature_blake3: v.signature_blake3().to_string(),
         }
     }
-
-    pub fn algorithm(&self) -> &str {
-        &self.algorithm
-    }
-
-    pub const fn lms_type(&self) -> u32 {
-        self.lms_type
-    }
-
-    pub const fn lmots_type(&self) -> u32 {
-        self.lmots_type
-    }
-
-    pub const fn leaf_index_q(&self) -> u32 {
-        self.leaf_index_q
-    }
-
-    pub fn tree_i_hex(&self) -> &str {
-        &self.tree_i_hex
-    }
-
-    pub fn root_hex(&self) -> &str {
-        &self.root_hex
-    }
-
-    pub fn pubkey_blake3(&self) -> &str {
-        &self.pubkey_blake3
-    }
-
-    pub fn message_blake3(&self) -> &str {
-        &self.message_blake3
-    }
-
-    pub fn signature_blake3(&self) -> &str {
-        &self.signature_blake3
-    }
+    pub fn algorithm(&self) -> &str { &self.algorithm }
+    pub const fn lms_type(&self) -> u32 { self.lms_type }
+    pub const fn lmots_type(&self) -> u32 { self.lmots_type }
+    pub const fn leaf_index_q(&self) -> u32 { self.leaf_index_q }
+    pub fn tree_i_hex(&self) -> &str { &self.tree_i_hex }
+    pub fn root_hex(&self) -> &str { &self.root_hex }
+    pub fn pubkey_blake3(&self) -> &str { &self.pubkey_blake3 }
+    pub fn message_blake3(&self) -> &str { &self.message_blake3 }
+    pub fn signature_blake3(&self) -> &str { &self.signature_blake3 }
 }
 
 /// Strictly read-only NIST SP 800-208 / RFC 8554 `LMS_SHAKE_M32_H5` / `LMS_SHAKE_M32_H10` +
@@ -335,50 +206,27 @@ pub struct HssPublicKey {
 }
 
 impl HssPublicKey {
+    fn from_core(inner: core_lms::HssPublicKey) -> Self {
+        let top_pk = LmsPublicKey(inner.top_pk().clone());
+        Self { inner, top_pk }
+    }
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> {
-        let inner = core_lms::HssPublicKey::from_bytes(bytes)?;
-        let top_pk = LmsPublicKey(inner.top_pk().clone());
-        Ok(Self { inner, top_pk })
+        core_lms::HssPublicKey::from_bytes(bytes).map(Self::from_core)
     }
-
     pub fn from_hex(hex: &str) -> Result<Self, PqcLmsError> {
-        let inner = core_lms::HssPublicKey::from_hex(hex)?;
-        let top_pk = LmsPublicKey(inner.top_pk().clone());
-        Ok(Self { inner, top_pk })
+        core_lms::HssPublicKey::from_hex(hex).map(Self::from_core)
     }
-
     pub fn from_top_lms_pubkey(top_pk: LmsPublicKey) -> Self {
         let inner = core_lms::HssPublicKey::from_top_lms_pubkey(top_pk.0.clone());
         Self { inner, top_pk }
     }
-
-    pub const fn as_core(&self) -> &core_lms::HssPublicKey {
-        &self.inner
-    }
-
-    pub const fn levels(&self) -> u32 {
-        self.inner.levels()
-    }
-
-    pub const fn top_pk(&self) -> &LmsPublicKey {
-        &self.top_pk
-    }
-
-    pub const fn tree_height(&self) -> LmsTreeHeight {
-        LmsTreeHeight::from_core(self.inner.tree_height())
-    }
-
-    pub fn to_bytes(&self) -> [u8; HSS_PUBKEY_BYTES] {
-        self.inner.to_bytes()
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.inner.to_hex()
-    }
-
-    pub fn pubkey_blake3(&self) -> [u8; 32] {
-        self.inner.pubkey_blake3()
-    }
+    pub const fn as_core(&self) -> &core_lms::HssPublicKey { &self.inner }
+    pub const fn levels(&self) -> u32 { self.inner.levels() }
+    pub const fn top_pk(&self) -> &LmsPublicKey { &self.top_pk }
+    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.inner.tree_height()) }
+    pub fn to_bytes(&self) -> [u8; HSS_PUBKEY_BYTES] { self.inner.to_bytes() }
+    pub fn to_hex(&self) -> String { self.inner.to_hex() }
+    pub fn pubkey_blake3(&self) -> [u8; 32] { self.inner.pubkey_blake3() }
 }
 
 /// Validated RFC 8554 §6 2-level HSS signature.
@@ -395,22 +243,14 @@ impl HssSignature {
         let signed_pub_key_sig = LmsSignature(inner.signed_pub_key_sig().clone());
         let child_pk = LmsPublicKey(inner.child_pk().clone());
         let msg_sig = LmsSignature(inner.msg_sig().clone());
-        Self {
-            inner,
-            signed_pub_key_sig,
-            child_pk,
-            msg_sig,
-        }
+        Self { inner, signed_pub_key_sig, child_pk, msg_sig }
     }
-
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, PqcLmsError> {
         core_lms::HssSignature::from_bytes(bytes).map(Self::from_core)
     }
-
     pub fn from_hex(hex: &str) -> Result<Self, PqcLmsError> {
         core_lms::HssSignature::from_hex(hex).map(Self::from_core)
     }
-
     pub fn from_parts(
         signed_pub_key_sig: LmsSignature,
         child_pk: LmsPublicKey,
@@ -421,45 +261,16 @@ impl HssSignature {
             child_pk.0.clone(),
             msg_sig.0.clone(),
         )?;
-        Ok(Self {
-            inner,
-            signed_pub_key_sig,
-            child_pk,
-            msg_sig,
-        })
+        Ok(Self { inner, signed_pub_key_sig, child_pk, msg_sig })
     }
-
-    pub const fn as_core(&self) -> &core_lms::HssSignature {
-        &self.inner
-    }
-
-    pub const fn nsp(&self) -> u32 {
-        self.inner.nsp()
-    }
-
-    pub const fn signed_pub_key_sig(&self) -> &LmsSignature {
-        &self.signed_pub_key_sig
-    }
-
-    pub const fn child_pk(&self) -> &LmsPublicKey {
-        &self.child_pk
-    }
-
-    pub const fn msg_sig(&self) -> &LmsSignature {
-        &self.msg_sig
-    }
-
-    pub const fn tree_height(&self) -> LmsTreeHeight {
-        LmsTreeHeight::from_core(self.inner.tree_height())
-    }
-
-    pub fn to_bytes(&self) -> Vec<u8> {
-        self.inner.to_bytes()
-    }
-
-    pub fn to_hex(&self) -> String {
-        self.inner.to_hex()
-    }
+    pub const fn as_core(&self) -> &core_lms::HssSignature { &self.inner }
+    pub const fn nsp(&self) -> u32 { self.inner.nsp() }
+    pub const fn signed_pub_key_sig(&self) -> &LmsSignature { &self.signed_pub_key_sig }
+    pub const fn child_pk(&self) -> &LmsPublicKey { &self.child_pk }
+    pub const fn msg_sig(&self) -> &LmsSignature { &self.msg_sig }
+    pub const fn tree_height(&self) -> LmsTreeHeight { LmsTreeHeight::from_core(self.inner.tree_height()) }
+    pub fn to_bytes(&self) -> Vec<u8> { self.inner.to_bytes() }
+    pub fn to_hex(&self) -> String { self.inner.to_hex() }
 }
 
 /// Sealed cryptographic audit token proving that a 2-level SP 800-208 HSS signature
@@ -483,49 +294,17 @@ pub struct VerifiedHssAudit {
 }
 
 impl VerifiedHssAudit {
-    pub fn algorithm(&self) -> &str {
-        &self.algorithm
-    }
-
-    pub const fn levels(&self) -> u32 {
-        self.levels
-    }
-
-    pub const fn tree_height(&self) -> LmsTreeHeight {
-        self.tree_height
-    }
-
-    pub const fn level0_leaf_q(&self) -> u32 {
-        self.level0_leaf_q
-    }
-
-    pub const fn level1_leaf_q(&self) -> u32 {
-        self.level1_leaf_q
-    }
-
-    pub fn root_pubkey_blake3(&self) -> &str {
-        &self.root_pubkey_blake3
-    }
-
-    pub fn child_pubkey_blake3(&self) -> &str {
-        &self.child_pubkey_blake3
-    }
-
-    pub fn message_blake3(&self) -> &str {
-        &self.message_blake3
-    }
-
-    pub fn signature_blake3(&self) -> &str {
-        &self.signature_blake3
-    }
-
-    pub const fn level0_verification(&self) -> &VerifiedLmsSignature {
-        &self.level0_verification
-    }
-
-    pub const fn level1_verification(&self) -> &VerifiedLmsSignature {
-        &self.level1_verification
-    }
+    pub fn algorithm(&self) -> &str { &self.algorithm }
+    pub const fn levels(&self) -> u32 { self.levels }
+    pub const fn tree_height(&self) -> LmsTreeHeight { self.tree_height }
+    pub const fn level0_leaf_q(&self) -> u32 { self.level0_leaf_q }
+    pub const fn level1_leaf_q(&self) -> u32 { self.level1_leaf_q }
+    pub fn root_pubkey_blake3(&self) -> &str { &self.root_pubkey_blake3 }
+    pub fn child_pubkey_blake3(&self) -> &str { &self.child_pubkey_blake3 }
+    pub fn message_blake3(&self) -> &str { &self.message_blake3 }
+    pub fn signature_blake3(&self) -> &str { &self.signature_blake3 }
+    pub const fn level0_verification(&self) -> &VerifiedLmsSignature { &self.level0_verification }
+    pub const fn level1_verification(&self) -> &VerifiedLmsSignature { &self.level1_verification }
 }
 
 /// Strictly read-only NIST SP 800-208 / RFC 8554 2-level HSS (`L = 2`) verifier delegating
@@ -551,292 +330,270 @@ pub fn verify_hss_signature(
     })
 }
 
-// ============================================================================
-// SECTION 5: Deterministic Test-Only LMS Keypair & Signing Helper
-// ============================================================================
+#[cfg(test)]
+pub use test_helpers::{LmsKeypair, E_LMS_LEAF_ALREADY_USED};
+#[cfg(test)]
+mod test_helpers {
+    use super::*;
 
-#[cfg(test)]
-pub const E_LMS_LEAF_ALREADY_USED: &str = "E_LMS_LEAF_ALREADY_USED";
+    pub const E_LMS_LEAF_ALREADY_USED: &str = "E_LMS_LEAF_ALREADY_USED";
 
-#[cfg(test)]
-const D_PBLC: [u8; 2] = [0x80, 0x80];
-#[cfg(test)]
-const D_MESG: [u8; 2] = [0x81, 0x81];
-#[cfg(test)]
-const D_LEAF: [u8; 2] = [0x82, 0x82];
-#[cfg(test)]
-const D_INTR: [u8; 2] = [0x83, 0x83];
+    const D_PBLC: [u8; 2] = [0x80, 0x80];
+    const D_MESG: [u8; 2] = [0x81, 0x81];
+    const D_LEAF: [u8; 2] = [0x82, 0x82];
+    const D_INTR: [u8; 2] = [0x83, 0x83];
 
-#[cfg(test)]
-fn test_chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 55];
-    buf[0..16].copy_from_slice(tree_i);
-    buf[16..20].copy_from_slice(q_be);
-    buf[20..22].copy_from_slice(&i.to_be_bytes());
-    buf[22] = j;
-    buf[23..55].copy_from_slice(tmp);
-    shake256_32(&buf)
-}
-
-#[cfg(test)]
-fn test_q_with_cksm(q_hash: &[u8; 32]) -> [u8; LMOTS_P] {
-    let mut sum: u16 = 0;
-    for &b in q_hash {
-        sum = sum.saturating_add(u16::saturating_sub(255, u16::from(b)));
-    }
-    let mut out = [0u8; LMOTS_P];
-    out[0..32].copy_from_slice(q_hash);
-    out[32..34].copy_from_slice(&sum.to_be_bytes());
-    out
-}
-
-#[cfg(test)]
-fn test_derive_kc(tree_i: &[u8; 16], q_be: &[u8; 4], zs: &[[u8; 32]; LMOTS_P]) -> [u8; 32] {
-    let mut buf = [0u8; 22 + LMOTS_P * 32];
-    buf[0..16].copy_from_slice(tree_i);
-    buf[16..20].copy_from_slice(q_be);
-    buf[20..22].copy_from_slice(&D_PBLC);
-    for (idx, z) in zs.iter().enumerate() {
-        let start = 22 + idx * 32;
-        buf[start..start + 32].copy_from_slice(z);
-    }
-    shake256_32(&buf)
-}
-
-#[cfg(test)]
-fn test_leaf_hash(tree_i: &[u8; 16], height: LmsTreeHeight, q: u32, kc: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 54];
-    buf[0..16].copy_from_slice(tree_i);
-    buf[16..20].copy_from_slice(&(height.max_leaves() + q).to_be_bytes());
-    buf[20..22].copy_from_slice(&D_LEAF);
-    buf[22..54].copy_from_slice(kc);
-    shake256_32(&buf)
-}
-
-#[cfg(test)]
-fn test_internal_hash(tree_i: &[u8; 16], r: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
-    let mut buf = [0u8; 86];
-    buf[0..16].copy_from_slice(tree_i);
-    buf[16..20].copy_from_slice(&r.to_be_bytes());
-    buf[20..22].copy_from_slice(&D_INTR);
-    buf[22..54].copy_from_slice(left);
-    buf[54..86].copy_from_slice(right);
-    shake256_32(&buf)
-}
-
-#[cfg(test)]
-#[derive(Debug)]
-pub struct LmsKeypair {
-    tree_i: [u8; 16],
-    seed: [u8; 32],
-    nodes: [[u8; 32]; 64],
-    used_leaves: u32,
-}
-
-#[cfg(test)]
-impl LmsKeypair {
-    pub fn from_seed_deterministic(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
-        let mut nodes = [[0u8; 32]; 64];
-        for q in 0..LMS_MAX_LEAVES {
-            let q_be = q.to_be_bytes();
-            let mut zs = [[0u8; 32]; LMOTS_P];
-            for (i, z_slot) in zs.iter_mut().enumerate() {
-                let mut tmp = Self::derive_ots_secret(&seed, &tree_i, q, i as u16);
-                for j in 0..255u8 {
-                    tmp = test_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
-                }
-                *z_slot = tmp;
-            }
-            let kc = test_derive_kc(&tree_i, &q_be, &zs);
-            nodes[(LMS_MAX_LEAVES + q) as usize] =
-                test_leaf_hash(&tree_i, LmsTreeHeight::H5, q, &kc);
-        }
-        for r in (1..LMS_MAX_LEAVES as usize).rev() {
-            nodes[r] = test_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
-        }
-        Self {
-            tree_i,
-            seed,
-            nodes,
-            used_leaves: 0,
-        }
-    }
-
-    fn derive_ots_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+    fn test_chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
         let mut buf = [0u8; 55];
         buf[0..16].copy_from_slice(tree_i);
-        buf[16..20].copy_from_slice(&q.to_be_bytes());
+        buf[16..20].copy_from_slice(q_be);
         buf[20..22].copy_from_slice(&i.to_be_bytes());
-        buf[22] = 0xff;
-        buf[23..55].copy_from_slice(seed);
+        buf[22] = j;
+        buf[23..55].copy_from_slice(tmp);
         shake256_32(&buf)
     }
 
-    pub fn public_key(&self) -> LmsPublicKey {
-        let mut raw = [0u8; LMS_PUBKEY_BYTES];
-        raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
-        raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
-        raw[8..24].copy_from_slice(&self.tree_i);
-        raw[24..56].copy_from_slice(&self.nodes[1]);
-        LmsPublicKey::from_bytes(&raw).expect("valid H5 pubkey")
+    fn test_q_with_cksm(q_hash: &[u8; 32]) -> [u8; LMOTS_P] {
+        let mut sum: u16 = 0;
+        for &b in q_hash {
+            sum = sum.saturating_add(u16::saturating_sub(255, u16::from(b)));
+        }
+        let mut out = [0u8; LMOTS_P];
+        out[0..32].copy_from_slice(q_hash);
+        out[32..34].copy_from_slice(&sum.to_be_bytes());
+        out
     }
 
-    pub fn sign_lms_message_for_key(
-        &mut self,
-        q: u32,
-        c: [u8; 32],
-        msg: &[u8],
-    ) -> Result<LmsSignature, LmsError> {
-        if q >= LMS_MAX_LEAVES {
-            return Err(LmsError::new(
-                E_LMS_OOB_LEAF,
-                format!("LMS leaf index q={q} out of bounds (< {LMS_MAX_LEAVES})"),
-            ));
+    fn test_derive_kc(tree_i: &[u8; 16], q_be: &[u8; 4], zs: &[[u8; 32]; LMOTS_P]) -> [u8; 32] {
+        let mut buf = [0u8; 22 + LMOTS_P * 32];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(q_be);
+        buf[20..22].copy_from_slice(&D_PBLC);
+        for (idx, z) in zs.iter().enumerate() {
+            let start = 22 + idx * 32;
+            buf[start..start + 32].copy_from_slice(z);
         }
-        let leaf_bit = 1u32 << q;
-        if (self.used_leaves & leaf_bit) != 0 {
-            return Err(LmsError::new(
-                E_LMS_LEAF_ALREADY_USED,
-                format!("LMS one-time leaf q={q} has already been consumed"),
-            ));
-        }
-        if msg.len() > LMS_MAX_MSG_BYTES {
-            return Err(LmsError::new(
-                E_LMS_MSG_TOO_LONG,
-                format!(
-                    "message length {} exceeds LMS_MAX_MSG_BYTES ({LMS_MAX_MSG_BYTES})",
-                    msg.len()
-                ),
-            ));
-        }
-        self.used_leaves |= leaf_bit;
-        let q_be = q.to_be_bytes();
-        let mut q_in = Vec::with_capacity(54 + msg.len());
-        q_in.extend_from_slice(&self.tree_i);
-        q_in.extend_from_slice(&q_be);
-        q_in.extend_from_slice(&D_MESG);
-        q_in.extend_from_slice(&c);
-        q_in.extend_from_slice(msg);
-        let q_hash = shake256_32(&q_in);
-        let q_cksm = test_q_with_cksm(&q_hash);
-
-        let mut wire = Vec::with_capacity(LMS_SIGNATURE_BYTES);
-        wire.extend_from_slice(&q_be);
-        wire.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
-        wire.extend_from_slice(&c);
-        for i in 0..LMOTS_P {
-            let a = q_cksm[i];
-            let mut tmp = Self::derive_ots_secret(&self.seed, &self.tree_i, q, i as u16);
-            for j in 0..a {
-                tmp = test_chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
-            }
-            wire.extend_from_slice(&tmp);
-        }
-        wire.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
-        let mut node_num = (LMS_MAX_LEAVES + q) as usize;
-        for _ in 0..LMS_TREE_HEIGHT {
-            wire.extend_from_slice(&self.nodes[node_num ^ 1]);
-            node_num >>= 1;
-        }
-        LmsSignature::from_bytes(&wire)
+        shake256_32(&buf)
     }
-}
 
-#[cfg(test)]
-struct TestHeightLmsKeypair {
-    height: LmsTreeHeight,
-    tree_i: [u8; 16],
-    seed: [u8; 32],
-    nodes: Vec<[u8; 32]>,
-}
+    fn test_leaf_hash(tree_i: &[u8; 16], height: LmsTreeHeight, q: u32, kc: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 54];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(&(height.max_leaves() + q).to_be_bytes());
+        buf[20..22].copy_from_slice(&D_LEAF);
+        buf[22..54].copy_from_slice(kc);
+        shake256_32(&buf)
+    }
 
-#[cfg(test)]
-impl TestHeightLmsKeypair {
-    fn from_seed_for_leaves(
-        height: LmsTreeHeight,
+    fn test_internal_hash(tree_i: &[u8; 16], r: u32, left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 86];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(&r.to_be_bytes());
+        buf[20..22].copy_from_slice(&D_INTR);
+        buf[22..54].copy_from_slice(left);
+        buf[54..86].copy_from_slice(right);
+        shake256_32(&buf)
+    }
+
+    #[derive(Debug)]
+    pub struct LmsKeypair {
         tree_i: [u8; 16],
         seed: [u8; 32],
-        active_leaves: &[u32],
-    ) -> Self {
-        let max_leaves = height.max_leaves();
-        let mut nodes = vec![[0u8; 32]; (max_leaves as usize) * 2];
-        for q in 0..max_leaves {
-            let kc = if active_leaves.is_empty() || active_leaves.contains(&q) {
+        nodes: [[u8; 32]; 64],
+        used_leaves: u32,
+    }
+
+    impl LmsKeypair {
+        pub fn from_seed_deterministic(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+            let mut nodes = [[0u8; 32]; 64];
+            for q in 0..LMS_MAX_LEAVES {
                 let q_be = q.to_be_bytes();
                 let mut zs = [[0u8; 32]; LMOTS_P];
                 for (i, z_slot) in zs.iter_mut().enumerate() {
-                    let mut tmp = LmsKeypair::derive_ots_secret(&seed, &tree_i, q, i as u16);
+                    let mut tmp = Self::derive_ots_secret(&seed, &tree_i, q, i as u16);
                     for j in 0..255u8 {
                         tmp = test_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
                     }
                     *z_slot = tmp;
                 }
-                test_derive_kc(&tree_i, &q_be, &zs)
-            } else {
-                let mut tag = [0u8; 52];
-                tag[0..16].copy_from_slice(&tree_i);
-                tag[16..20].copy_from_slice(&q.to_be_bytes());
-                tag[20..52].copy_from_slice(&seed);
-                shake256_32(&tag)
-            };
-            nodes[(max_leaves + q) as usize] = test_leaf_hash(&tree_i, height, q, &kc);
-        }
-        for r in (1..max_leaves as usize).rev() {
-            nodes[r] = test_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
-        }
-        Self {
-            height,
-            tree_i,
-            seed,
-            nodes,
-        }
-    }
-
-    fn public_key(&self) -> LmsPublicKey {
-        let mut raw = [0u8; LMS_PUBKEY_BYTES];
-        raw[0..4].copy_from_slice(&self.height.lms_typecode().to_be_bytes());
-        raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
-        raw[8..24].copy_from_slice(&self.tree_i);
-        raw[24..56].copy_from_slice(&self.nodes[1]);
-        LmsPublicKey::from_bytes(&raw).expect("valid height pubkey")
-    }
-
-    fn sign(&self, q: u32, c: [u8; 32], msg: &[u8]) -> LmsSignature {
-        assert!(q < self.height.max_leaves());
-        let q_be = q.to_be_bytes();
-        let mut q_in = Vec::with_capacity(54 + msg.len());
-        q_in.extend_from_slice(&self.tree_i);
-        q_in.extend_from_slice(&q_be);
-        q_in.extend_from_slice(&D_MESG);
-        q_in.extend_from_slice(&c);
-        q_in.extend_from_slice(msg);
-        let q_hash = shake256_32(&q_in);
-        let q_cksm = test_q_with_cksm(&q_hash);
-
-        let mut wire = Vec::with_capacity(self.height.signature_bytes());
-        wire.extend_from_slice(&q_be);
-        wire.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
-        wire.extend_from_slice(&c);
-        for i in 0..LMOTS_P {
-            let a = q_cksm[i];
-            let mut tmp = LmsKeypair::derive_ots_secret(&self.seed, &self.tree_i, q, i as u16);
-            for j in 0..a {
-                tmp = test_chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+                let kc = test_derive_kc(&tree_i, &q_be, &zs);
+                nodes[(LMS_MAX_LEAVES + q) as usize] =
+                    test_leaf_hash(&tree_i, LmsTreeHeight::H5, q, &kc);
             }
-            wire.extend_from_slice(&tmp);
+            for r in (1..LMS_MAX_LEAVES as usize).rev() {
+                nodes[r] = test_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
+            }
+            Self { tree_i, seed, nodes, used_leaves: 0 }
         }
-        wire.extend_from_slice(&self.height.lms_typecode().to_be_bytes());
-        let mut node_num = (self.height.max_leaves() + q) as usize;
-        for _ in 0..self.height.height() {
-            wire.extend_from_slice(&self.nodes[node_num ^ 1]);
-            node_num >>= 1;
+
+        fn derive_ots_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(&q.to_be_bytes());
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = 0xff;
+            buf[23..55].copy_from_slice(seed);
+            shake256_32(&buf)
         }
-        LmsSignature::from_bytes(&wire).expect("valid height sig")
+
+        pub fn public_key(&self) -> LmsPublicKey {
+            let mut raw = [0u8; LMS_PUBKEY_BYTES];
+            raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+            raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw[8..24].copy_from_slice(&self.tree_i);
+            raw[24..56].copy_from_slice(&self.nodes[1]);
+            LmsPublicKey::from_bytes(&raw).expect("valid H5 pubkey")
+        }
+
+        pub fn sign_lms_message_for_key(
+            &mut self,
+            q: u32,
+            c: [u8; 32],
+            msg: &[u8],
+        ) -> Result<LmsSignature, LmsError> {
+            if q >= LMS_MAX_LEAVES {
+                return Err(LmsError::new(
+                    E_LMS_OOB_LEAF,
+                    format!("LMS leaf index q={q} out of bounds (< {LMS_MAX_LEAVES})"),
+                ));
+            }
+            let leaf_bit = 1u32 << q;
+            if (self.used_leaves & leaf_bit) != 0 {
+                return Err(LmsError::new(
+                    E_LMS_LEAF_ALREADY_USED,
+                    format!("LMS one-time leaf q={q} has already been consumed"),
+                ));
+            }
+            if msg.len() > LMS_MAX_MSG_BYTES {
+                return Err(LmsError::new(
+                    E_LMS_MSG_TOO_LONG,
+                    format!(
+                        "message length {} exceeds LMS_MAX_MSG_BYTES ({LMS_MAX_MSG_BYTES})",
+                        msg.len()
+                    ),
+                ));
+            }
+            self.used_leaves |= leaf_bit;
+            let q_be = q.to_be_bytes();
+            let mut q_in = Vec::with_capacity(54 + msg.len());
+            q_in.extend_from_slice(&self.tree_i);
+            q_in.extend_from_slice(&q_be);
+            q_in.extend_from_slice(&D_MESG);
+            q_in.extend_from_slice(&c);
+            q_in.extend_from_slice(msg);
+            let q_hash = shake256_32(&q_in);
+            let q_cksm = test_q_with_cksm(&q_hash);
+
+            let mut wire = Vec::with_capacity(LMS_SIGNATURE_BYTES);
+            wire.extend_from_slice(&q_be);
+            wire.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            wire.extend_from_slice(&c);
+            for (i, &a) in q_cksm.iter().enumerate() {
+                let mut tmp = Self::derive_ots_secret(&self.seed, &self.tree_i, q, i as u16);
+                for j in 0..a {
+                    tmp = test_chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+                }
+                wire.extend_from_slice(&tmp);
+            }
+            wire.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+            let mut node_num = (LMS_MAX_LEAVES + q) as usize;
+            for _ in 0..LMS_TREE_HEIGHT {
+                wire.extend_from_slice(&self.nodes[node_num ^ 1]);
+                node_num >>= 1;
+            }
+            LmsSignature::from_bytes(&wire)
+        }
+    }
+
+    pub(super) struct TestHeightLmsKeypair {
+        height: LmsTreeHeight,
+        tree_i: [u8; 16],
+        seed: [u8; 32],
+        nodes: Vec<[u8; 32]>,
+    }
+
+    impl TestHeightLmsKeypair {
+        pub(super) fn from_seed_for_leaves(
+            height: LmsTreeHeight,
+            tree_i: [u8; 16],
+            seed: [u8; 32],
+            active_leaves: &[u32],
+        ) -> Self {
+            let max_leaves = height.max_leaves();
+            let mut nodes = vec![[0u8; 32]; (max_leaves as usize) * 2];
+            for q in 0..max_leaves {
+                let kc = if active_leaves.is_empty() || active_leaves.contains(&q) {
+                    let q_be = q.to_be_bytes();
+                    let mut zs = [[0u8; 32]; LMOTS_P];
+                    for (i, z_slot) in zs.iter_mut().enumerate() {
+                        let mut tmp = LmsKeypair::derive_ots_secret(&seed, &tree_i, q, i as u16);
+                        for j in 0..255u8 {
+                            tmp = test_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                        }
+                        *z_slot = tmp;
+                    }
+                    test_derive_kc(&tree_i, &q_be, &zs)
+                } else {
+                    let mut tag = [0u8; 52];
+                    tag[0..16].copy_from_slice(&tree_i);
+                    tag[16..20].copy_from_slice(&q.to_be_bytes());
+                    tag[20..52].copy_from_slice(&seed);
+                    shake256_32(&tag)
+                };
+                nodes[(max_leaves + q) as usize] = test_leaf_hash(&tree_i, height, q, &kc);
+            }
+            for r in (1..max_leaves as usize).rev() {
+                nodes[r] = test_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
+            }
+            Self { height, tree_i, seed, nodes }
+        }
+
+        pub(super) fn public_key(&self) -> LmsPublicKey {
+            let mut raw = [0u8; LMS_PUBKEY_BYTES];
+            raw[0..4].copy_from_slice(&self.height.lms_typecode().to_be_bytes());
+            raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw[8..24].copy_from_slice(&self.tree_i);
+            raw[24..56].copy_from_slice(&self.nodes[1]);
+            LmsPublicKey::from_bytes(&raw).expect("valid height pubkey")
+        }
+
+        pub(super) fn sign(&self, q: u32, c: [u8; 32], msg: &[u8]) -> LmsSignature {
+            assert!(q < self.height.max_leaves());
+            let q_be = q.to_be_bytes();
+            let mut q_in = Vec::with_capacity(54 + msg.len());
+            q_in.extend_from_slice(&self.tree_i);
+            q_in.extend_from_slice(&q_be);
+            q_in.extend_from_slice(&D_MESG);
+            q_in.extend_from_slice(&c);
+            q_in.extend_from_slice(msg);
+            let q_hash = shake256_32(&q_in);
+            let q_cksm = test_q_with_cksm(&q_hash);
+
+            let mut wire = Vec::with_capacity(self.height.signature_bytes());
+            wire.extend_from_slice(&q_be);
+            wire.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            wire.extend_from_slice(&c);
+            for (i, &a) in q_cksm.iter().enumerate() {
+                let mut tmp = LmsKeypair::derive_ots_secret(&self.seed, &self.tree_i, q, i as u16);
+                for j in 0..a {
+                    tmp = test_chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+                }
+                wire.extend_from_slice(&tmp);
+            }
+            wire.extend_from_slice(&self.height.lms_typecode().to_be_bytes());
+            let mut node_num = (self.height.max_leaves() + q) as usize;
+            for _ in 0..self.height.height() {
+                wire.extend_from_slice(&self.nodes[node_num ^ 1]);
+                node_num >>= 1;
+            }
+            LmsSignature::from_bytes(&wire).expect("valid height sig")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::test_helpers::TestHeightLmsKeypair;
     use super::*;
     use std::path::Path;
 

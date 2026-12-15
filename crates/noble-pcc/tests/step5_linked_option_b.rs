@@ -186,18 +186,32 @@ fn assemble_linked_image(caller_code: &[u8], target_offset: usize, callee_bytes:
     img
 }
 
-fn mint_callee_witness(
-    policy: &ConsumerAdmissionPolicy,
-    name: &str,
+struct CalleeWitnessSpec<'a> {
+    policy: &'a ConsumerAdmissionPolicy,
+    name: &'a str,
     model: ExecutionModel,
-    bytes: &[u8],
+    bytes: &'a [u8],
     ssa_b3: [u8; 32],
     spec_id: [u8; 32],
     bound: ProvenBound,
     stack_bytes: u64,
     leakage: Option<LeakagePolicyEvidence>,
     profile: ReleaseProfile,
-) -> CallableCalleeWitness {
+}
+
+fn mint_callee_witness(spec: CalleeWitnessSpec<'_>) -> CallableCalleeWitness {
+    let CalleeWitnessSpec {
+        policy,
+        name,
+        model,
+        bytes,
+        ssa_b3,
+        spec_id,
+        bound,
+        stack_bytes,
+        leakage,
+        profile,
+    } = spec;
     let auth = policy
         .mint_verified_authority(*blake3::hash(format!("stmt:{name}").as_bytes()).as_bytes())
         .expect("mint consumer authority");
@@ -412,18 +426,18 @@ fn gate1_non_fnv_callers_rfc1071_and_bytes_eq_avx512_pass_linked_option_b_admiss
         "X86_64CksumSem.rfc1071_inclusive_bound",
     )
     .expect("rfc1071 bound");
-    let rfc_witness = mint_callee_witness(
-        &policy,
-        "rfc1071_cksum_u8",
-        model.clone(),
-        &rfc_bytes,
-        rfc_ssa,
-        rfc_spec_id,
-        rfc_bound,
-        0,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let rfc_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "rfc1071_cksum_u8",
+        model: model.clone(),
+        bytes: &rfc_bytes,
+        ssa_b3: rfc_ssa,
+        spec_id: rfc_spec_id,
+        bound: rfc_bound,
+        stack_bytes: 0,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let rfc_target_off = 64u64;
     let rfc_resolved = ResolvedLinkedCallee::from_callee_witness(
         &rfc_witness,
@@ -604,21 +618,21 @@ fn gate1_non_fnv_callers_rfc1071_and_bytes_eq_avx512_pass_linked_option_b_admiss
         "X86_64MemEqSem.bytes_eq_avx512_inclusive_bound",
     )
     .expect("bytes_eq bound");
-    let beq_witness = mint_callee_witness(
-        &policy,
-        "bytes_eq_avx512",
-        model.clone(),
-        &beq_bytes,
-        beq_ssa,
-        beq_spec_id,
-        beq_bound,
-        0,
-        Some(LeakagePolicyEvidence {
+    let beq_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "bytes_eq_avx512",
+        model: model.clone(),
+        bytes: &beq_bytes,
+        ssa_b3: beq_ssa,
+        spec_id: beq_spec_id,
+        bound: beq_bound,
+        stack_bytes: 0,
+        leakage: Some(LeakagePolicyEvidence {
             policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
             theorem_ref: thm("beq_ct", 0x45),
         }),
-        ReleaseProfile::SecretHandlingExecution,
-    );
+        profile: ReleaseProfile::SecretHandlingExecution,
+    });
     let beq_target_off = 64u64;
     let beq_resolved = ResolvedLinkedCallee::from_callee_witness(
         &beq_witness,
@@ -805,18 +819,18 @@ fn gate2_nested_two_level_caller_outer_mid_rfc1071_proves_exact_inclusive_accoun
         "Nested.leaf_rfc1071_bound",
     )
     .expect("leaf bound");
-    let leaf_witness = mint_callee_witness(
-        &policy,
-        "rfc1071_cksum_u8",
-        model.clone(),
-        &leaf_bytes,
-        leaf_ssa,
-        leaf_spec_id,
-        leaf_bound,
-        0,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let leaf_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "rfc1071_cksum_u8",
+        model: model.clone(),
+        bytes: &leaf_bytes,
+        ssa_b3: leaf_ssa,
+        spec_id: leaf_spec_id,
+        bound: leaf_bound,
+        stack_bytes: 0,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let leaf_local_off = 64u64;
     let leaf_resolved = ResolvedLinkedCallee::from_callee_witness(
         &leaf_witness,
@@ -1132,21 +1146,21 @@ fn gate3_all_substitution_leakage_model_stack_cycle_and_transitive_controls_fail
         "Neg.rfc_bound",
     )
     .expect("rfc bound");
-    let rfc_witness = mint_callee_witness(
-        &policy,
-        "rfc1071_cksum_u8",
-        model.clone(),
-        &rfc_bytes,
-        rfc_ssa,
-        rfc_spec_id,
-        rfc_bound.clone(),
-        0,
-        Some(LeakagePolicyEvidence {
+    let rfc_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "rfc1071_cksum_u8",
+        model: model.clone(),
+        bytes: &rfc_bytes,
+        ssa_b3: rfc_ssa,
+        spec_id: rfc_spec_id,
+        bound: rfc_bound.clone(),
+        stack_bytes: 0,
+        leakage: Some(LeakagePolicyEvidence {
             policy: LeakagePolicyKind::ConstantTimeControlAndAddress,
             theorem_ref: thm("rfc_ct", 0x61),
         }),
-        ReleaseProfile::SecretHandlingExecution,
-    );
+        profile: ReleaseProfile::SecretHandlingExecution,
+    });
 
     let target_off = 64u64;
     let base_binding = || LinkedCalleeBindingSpec {
@@ -1484,18 +1498,18 @@ fn gate3_all_substitution_leakage_model_stack_cycle_and_transitive_controls_fail
         "Neg.under_reported_mid_bound",
     )
     .expect("bound");
-    let mid_witness = mint_callee_witness(
-        &policy,
-        "mid_under_reported",
-        model.clone(),
-        &mid_img,
-        mid_ssa,
-        mid_spec_id,
-        under_reported_mid_bound,
-        64,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let mid_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "mid_under_reported",
+        model: model.clone(),
+        bytes: &mid_img,
+        ssa_b3: mid_ssa,
+        spec_id: mid_spec_id,
+        bound: under_reported_mid_bound,
+        stack_bytes: 64,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let mid_off = 80u64;
     let mid_resolved = ResolvedLinkedCallee::from_callee_witness(
         &mid_witness,
@@ -1622,18 +1636,18 @@ fn gate3_all_substitution_leakage_model_stack_cycle_and_transitive_controls_fail
         E_LINKED_LEAKAGE_MISSING_CALLER_ARG_LABELS
     );
 
-    let rfc_unproven_witness = mint_callee_witness(
-        &policy,
-        "rfc1071_cksum_u8",
-        model.clone(),
-        &rfc_bytes,
-        rfc_ssa,
-        rfc_spec_id,
-        rfc_bound.clone(),
-        0,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let rfc_unproven_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "rfc1071_cksum_u8",
+        model: model.clone(),
+        bytes: &rfc_bytes,
+        ssa_b3: rfc_ssa,
+        spec_id: rfc_spec_id,
+        bound: rfc_bound.clone(),
+        stack_bytes: 0,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let mut no_contract_binding = base_binding();
     no_contract_binding.leakage_contract = None;
     let mut cat_no_contract = BTreeMap::new();
@@ -1686,18 +1700,18 @@ fn gate3_all_substitution_leakage_model_stack_cycle_and_transitive_controls_fail
         "Neg.esc_mid_bound",
     )
     .expect("esc mid bound");
-    let esc_mid_witness = mint_callee_witness(
-        &policy,
-        "esc_mid",
-        model.clone(),
-        &esc_mid_placed,
-        esc_mid_ssa,
-        esc_mid_spec_id,
-        esc_mid_bound,
-        64,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let esc_mid_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &policy,
+        name: "esc_mid",
+        model: model.clone(),
+        bytes: &esc_mid_placed,
+        ssa_b3: esc_mid_ssa,
+        spec_id: esc_mid_spec_id,
+        bound: esc_mid_bound,
+        stack_bytes: 64,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let esc_mid_off = 80u64;
     let esc_mid_resolved = ResolvedLinkedCallee::from_callee_witness(
         &esc_mid_witness,
@@ -2154,18 +2168,18 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
         "X86_64CksumSem.rfc1071LinearFuel",
     )
     .expect("rfc bound");
-    let rfc_witness = mint_callee_witness(
-        &adm_policy,
-        "rfc1071_cksum_u8",
-        model.clone(),
-        &rfc_bytes,
-        rfc_ssa,
-        rfc_spec_id,
-        rfc_bound,
-        0,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let rfc_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &adm_policy,
+        name: "rfc1071_cksum_u8",
+        model: model.clone(),
+        bytes: &rfc_bytes,
+        ssa_b3: rfc_ssa,
+        spec_id: rfc_spec_id,
+        bound: rfc_bound,
+        stack_bytes: 0,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let rfc_resolved = ResolvedLinkedCallee::from_callee_witness(
         &rfc_witness,
         LinkedCalleeBindingSpec {
@@ -2685,18 +2699,18 @@ fn gate5_p2_2_resp_ctrl_scan_avx2_live_export_and_mem_eq_u8_fail_closed() {
         "X86_64ContractSwapSem.k1_avx2_resource_sound",
     )
     .expect("k1 bound");
-    let k1_witness = mint_callee_witness(
-        &adm_policy,
-        "k1_avx2_lut",
-        model.clone(),
-        &k1_bytes,
-        k1_ssa,
-        k1_spec_id,
-        k1_bound,
-        8,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let k1_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &adm_policy,
+        name: "k1_avx2_lut",
+        model: model.clone(),
+        bytes: &k1_bytes,
+        ssa_b3: k1_ssa,
+        spec_id: k1_spec_id,
+        bound: k1_bound,
+        stack_bytes: 8,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let k1_resolved = ResolvedLinkedCallee::from_callee_witness(
         &k1_witness,
         LinkedCalleeBindingSpec {
@@ -3033,18 +3047,18 @@ fn gate5_p2_2_resp_ctrl_scan_avx2_live_export_and_mem_eq_u8_fail_closed() {
         "ScalarMemEq.bound",
     )
     .expect("mem_eq bound");
-    let mem_eq_witness = mint_callee_witness(
-        &adm_policy,
-        "mem_eq_u8",
-        model.clone(),
-        &mem_eq_bytes,
-        mem_eq_ssa,
-        mem_eq_spec_id,
-        mem_eq_bound,
-        0,
-        None,
-        ReleaseProfile::CallableCallee,
-    );
+    let mem_eq_witness = mint_callee_witness(CalleeWitnessSpec {
+        policy: &adm_policy,
+        name: "mem_eq_u8",
+        model: model.clone(),
+        bytes: &mem_eq_bytes,
+        ssa_b3: mem_eq_ssa,
+        spec_id: mem_eq_spec_id,
+        bound: mem_eq_bound,
+        stack_bytes: 0,
+        leakage: None,
+        profile: ReleaseProfile::CallableCallee,
+    });
     let mem_eq_off = 64u64;
     let mem_eq_resolved = ResolvedLinkedCallee::from_callee_witness(
         &mem_eq_witness,

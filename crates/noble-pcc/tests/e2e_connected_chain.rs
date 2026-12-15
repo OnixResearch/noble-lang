@@ -835,16 +835,28 @@ fn sign_manifest(
     }
 }
 
-fn mint_callee_witness(
-    policy: &ConsumerAdmissionPolicy,
-    name: &str,
+struct E2eCalleeWitnessSpec<'a> {
+    policy: &'a ConsumerAdmissionPolicy,
+    name: &'a str,
     model: ExecutionModel,
-    bytes: &[u8],
+    bytes: &'a [u8],
     ssa_b3: [u8; 32],
     spec_id: [u8; 32],
     bound: ProvenBound,
     stack_bytes: u64,
-) -> CallableCalleeWitness {
+}
+
+fn mint_callee_witness(spec: E2eCalleeWitnessSpec<'_>) -> CallableCalleeWitness {
+    let E2eCalleeWitnessSpec {
+        policy,
+        name,
+        model,
+        bytes,
+        ssa_b3,
+        spec_id,
+        bound,
+        stack_bytes,
+    } = spec;
     let auth = policy
         .mint_verified_authority(*blake3::hash(format!("e2e:stmt:{name}").as_bytes()).as_bytes())
         .expect("mint consumer authority");
@@ -902,16 +914,28 @@ fn mint_callee_witness(
 /// Atomically installs an admitted artifact into an offline `noble-store-core` `v2` directory slot
 /// (`<abi_id>.<artifact_blake3>.artifact.bin` + `<abi_id>.slot.json`) and verifies symlink-free
 /// on-disk integrity.
-fn install_and_verify_offline_store_slot(
-    slot_dir: &Path,
-    bundle: &ConsumerLinkedAdmissionBundle,
+struct OfflineSlotInstallSpec<'a> {
+    slot_dir: &'a Path,
+    bundle: &'a ConsumerLinkedAdmissionBundle,
     spec_id: [u8; 32],
     contract_id: [u8; 32],
     abi_id: [u8; 32],
-    artifact_bytes: &[u8],
+    artifact_bytes: &'a [u8],
     target_offset: u64,
-    receipt_summary: &str,
-) -> (PathBuf, PathBuf) {
+    receipt_summary: &'a str,
+}
+
+fn install_and_verify_offline_store_slot(spec: OfflineSlotInstallSpec<'_>) -> (PathBuf, PathBuf) {
+    let OfflineSlotInstallSpec {
+        slot_dir,
+        bundle,
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_bytes,
+        target_offset,
+        receipt_summary,
+    } = spec;
     fs::create_dir_all(slot_dir).expect("create offline slot dir");
     let slot_binding = bundle.to_slot_binding().expect("slot binding");
     let art_b3 = slot_binding.identities().artifact_blake3;
@@ -1172,16 +1196,16 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         "X86_64CksumSem.rfc1071LinearFuel",
     )
     .expect("rfc bound");
-    let rfc_witness = mint_callee_witness(
-        &adm_policy,
-        "rfc1071_cksum_u8",
-        model.clone(),
-        &rfc_bytes,
-        rfc_ssa,
-        rfc_spec_id,
-        rfc_bound,
-        0,
-    );
+    let rfc_witness = mint_callee_witness(E2eCalleeWitnessSpec {
+        policy: &adm_policy,
+        name: "rfc1071_cksum_u8",
+        model: model.clone(),
+        bytes: &rfc_bytes,
+        ssa_b3: rfc_ssa,
+        spec_id: rfc_spec_id,
+        bound: rfc_bound,
+        stack_bytes: 0,
+    });
     let rfc_resolved = ResolvedLinkedCallee::from_callee_witness(
         &rfc_witness,
         LinkedCalleeBindingSpec {
@@ -1584,16 +1608,17 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         .expect("bind ConsumerLinkedAdmissionBundle");
 
     let slot_dir = work_dir.join("offline_store_slots");
-    let (installed_art_path, _installed_rcpt_path) = install_and_verify_offline_store_slot(
-        &slot_dir,
-        &adm_bundle,
-        caller_spec_id,
-        caller_contract_id,
-        caller_abi_id,
-        &linked_img,
-        target_off as u64,
-        receipt.receipt_blake3(),
-    );
+    let (installed_art_path, _installed_rcpt_path) =
+        install_and_verify_offline_store_slot(OfflineSlotInstallSpec {
+            slot_dir: &slot_dir,
+            bundle: &adm_bundle,
+            spec_id: caller_spec_id,
+            contract_id: caller_contract_id,
+            abi_id: caller_abi_id,
+            artifact_bytes: &linked_img,
+            target_offset: target_off as u64,
+            receipt_summary: receipt.receipt_blake3(),
+        });
     let installed_bytes = fs::read(&installed_art_path).expect("read installed slot artifact");
     verify_elf64_loader_view_placement(&cksum_elf, "ipv4_cksum_caller", &installed_bytes);
 
@@ -1776,16 +1801,16 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
         "E2EUnsup.bound",
     )
     .expect("dummy bound");
-    let dummy_wit = mint_callee_witness(
-        &adm_policy,
-        "mem_eq_u8",
-        model.clone(),
-        &dummy_callee_bytes,
-        dummy_ssa,
-        dummy_spec,
-        dummy_bound,
-        0,
-    );
+    let dummy_wit = mint_callee_witness(E2eCalleeWitnessSpec {
+        policy: &adm_policy,
+        name: "mem_eq_u8",
+        model: model.clone(),
+        bytes: &dummy_callee_bytes,
+        ssa_b3: dummy_ssa,
+        spec_id: dummy_spec,
+        bound: dummy_bound,
+        stack_bytes: 0,
+    });
     let dummy_off = 64u64;
     let dummy_resolved = ResolvedLinkedCallee::from_callee_witness(
         &dummy_wit,

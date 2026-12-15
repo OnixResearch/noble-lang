@@ -206,7 +206,7 @@ fn validate_parsed_ra_plan_well_formed(plan: &ParsedRALinkedPlan, prog: &StoreWo
     if plan.arg_count != prog.arity() || plan.arg_count > 4 {
         return Err(format!("argCount mismatch: {} vs {}", plan.arg_count, prog.arity()));
     }
-    if plan.frame_bytes > 32_768 || plan.frame_bytes % 8 != 0 {
+    if plan.frame_bytes > 32_768 || !plan.frame_bytes.is_multiple_of(8) {
         return Err(format!("invalid frameBytes {}", plan.frame_bytes));
     }
     let mut saved_set = BTreeSet::new();

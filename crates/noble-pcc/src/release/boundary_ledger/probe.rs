@@ -30,7 +30,7 @@ impl VermilionCoreBoundarySummary {
             Some(serde_json::Value::Null) => None,
             Some(serde_json::Value::Bool(true)) => Some(true),
             Some(serde_json::Value::Bool(false)) => return Err(bl_err(c, "`z3_used_for_lean_verified_obligations=false` is an unmeasured solver claim; v3 requires null (unknown) or true (measured smt discharge)")),
-            _ => return Err(bl_err(c, "missing `z3_used_for_lean_verified_obligations` (null or true)")),
+            None | Some(serde_json::Value::Number(_) | serde_json::Value::String(_) | serde_json::Value::Array(_) | serde_json::Value::Object(_)) => return Err(bl_err(c, "missing `z3_used_for_lean_verified_obligations` (null or true)")),
         };
         let provenance = obj.get("lean_verified_obligation_solver_provenance").and_then(|v| v.as_object()).ok_or_else(|| bl_err(c, "missing object `lean_verified_obligation_solver_provenance`"))?;
         let solver_provenance_status = provenance.get("status").and_then(|v| v.as_str()).ok_or_else(|| bl_err(c, "missing provenance `status`"))?.to_string();

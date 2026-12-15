@@ -91,10 +91,10 @@ pub(super) fn run_pinned_cmd_bounded(
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if elapsed_ms >= timeout_limit_ms {
-                    if child.kill().is_err() {}
-                    if child.wait().is_err() {}
-                    if stdout_handle.join().is_err() {}
-                    if stderr_handle.join().is_err() {}
+                    let _ = child.kill().is_err();
+                    let _ = child.wait().is_err();
+                    let _ = stdout_handle.join().is_err();
+                    let _ = stderr_handle.join().is_err();
                     return Err(ReleaseDenial::new(
                         "E_RELEASE_SUBPROCESS_TIMEOUT",
                         format!("pinned `{label}` exceeded timeout of {timeout_ms} ms"),
@@ -104,10 +104,10 @@ pub(super) fn run_pinned_cmd_bounded(
                 elapsed_ms = elapsed_ms.saturating_add(poll_ms);
             }
             Err(e) => {
-                if child.kill().is_err() {}
-                if child.wait().is_err() {}
-                if stdout_handle.join().is_err() {}
-                if stderr_handle.join().is_err() {}
+                let _ = child.kill().is_err();
+                let _ = child.wait().is_err();
+                let _ = stdout_handle.join().is_err();
+                let _ = stderr_handle.join().is_err();
                 return Err(ReleaseDenial::new(
                     "E_RELEASE_SUBPROCESS_IO",
                     format!("failed waiting on pinned `{label}`: {e}"),

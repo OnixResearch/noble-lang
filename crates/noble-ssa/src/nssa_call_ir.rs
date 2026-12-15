@@ -659,6 +659,17 @@ pub struct ContractRegistry {
     contracts: Vec<AbstractContractRecord>,
 }
 
+struct ContractRegistration<'a> {
+    contract_name: &'a str,
+    lean_contract_ident: &'a str,
+    arity: usize,
+    memory_effect: CalleeMemoryEffect,
+    max_stack_bytes: usize,
+    entry_pre_summary: &'a str,
+    admitted_impls: Vec<String>,
+    expected_hash: Option<&'a str>,
+}
+
 impl ContractRegistry {
     /// Construct the canonical contract registry covering `byte_class_scanner` (3 proved impls)
     /// plus the 4 existing leaf kernel contracts.
@@ -667,79 +678,80 @@ impl ContractRegistry {
             contracts: Vec::new(),
         };
 
-        reg.register(
-            "byte_class_scanner",
-            "X86_64ContractSwapSem.byteClassScannerContract",
-            3,
-            CalleeMemoryEffect::WritesOutStatsU64,
-            8,
-            "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
-            vec![
-                "k1_base_scalar".to_string(),
-                "k1_fast_bitmask".to_string(),
-                "k1_avx2_lut".to_string(),
-            ],
-            Some(BYTE_CLASS_SCANNER_CONTRACT_BLAKE3),
-        );
-
-        reg.register(
-            "fnv1a_hash_u8",
-            "X86_64CallLinkSem.fnv1aHashU8Contract",
-            2,
-            CalleeMemoryEffect::ReadOnly,
-            0,
-            "0 <= n < 2^62; readable [input, input + n)",
-            vec!["fnv1a_hash_u8".to_string()],
-            None,
-        );
-
-        reg.register(
-            "bytes_eq_avx512",
-            "X86_64CallLinkSem.bytesEqAvx512Contract",
-            3,
-            CalleeMemoryEffect::ReadOnly,
-            0,
-            "0 <= n < 2^62; readable [a, a + n) and [b, b + n)",
-            vec!["bytes_eq_avx512".to_string()],
-            None,
-        );
-
-        reg.register(
-            "rfc1071_cksum_u8",
-            "X86_64CallLinkSem.rfc1071CksumU8Contract",
-            3,
-            CalleeMemoryEffect::ReadOnly,
-            0,
-            "0 <= n < 2^30, 0 <= init_sum < 2^32; readable [data, data + n)",
-            vec!["rfc1071_cksum_u8".to_string()],
-            None,
-        );
-
-        reg.register(
-            "resp_index_lf_avx512",
-            "X86_64CallLinkSem.respIndexLfAvx512Contract",
-            4,
-            CalleeMemoryEffect::WritesOutOffsetsU64,
-            0,
-            "0 <= n < 2^62, 0 <= max_offsets < 2^59; readable [input, input+n), writable [out, out+8*max_offsets)",
-            vec!["resp_index_lf_avx512".to_string()],
-            None,
-        );
+        let specs = [
+            ContractRegistration {
+                contract_name: "byte_class_scanner",
+                lean_contract_ident: "X86_64ContractSwapSem.byteClassScannerContract",
+                arity: 3,
+                memory_effect: CalleeMemoryEffect::WritesOutStatsU64,
+                max_stack_bytes: 8,
+                entry_pre_summary: "0 <= n < 2^62; readable [input, input + n); writable [out_stats, out_stats + 8)",
+                admitted_impls: vec![
+                    "k1_base_scalar".to_string(),
+                    "k1_fast_bitmask".to_string(),
+                    "k1_avx2_lut".to_string(),
+                ],
+                expected_hash: Some(BYTE_CLASS_SCANNER_CONTRACT_BLAKE3),
+            },
+            ContractRegistration {
+                contract_name: "fnv1a_hash_u8",
+                lean_contract_ident: "X86_64CallLinkSem.fnv1aHashU8Contract",
+                arity: 2,
+                memory_effect: CalleeMemoryEffect::ReadOnly,
+                max_stack_bytes: 0,
+                entry_pre_summary: "0 <= n < 2^62; readable [input, input + n)",
+                admitted_impls: vec!["fnv1a_hash_u8".to_string()],
+                expected_hash: None,
+            },
+            ContractRegistration {
+                contract_name: "bytes_eq_avx512",
+                lean_contract_ident: "X86_64CallLinkSem.bytesEqAvx512Contract",
+                arity: 3,
+                memory_effect: CalleeMemoryEffect::ReadOnly,
+                max_stack_bytes: 0,
+                entry_pre_summary: "0 <= n < 2^62; readable [a, a + n) and [b, b + n)",
+                admitted_impls: vec!["bytes_eq_avx512".to_string()],
+                expected_hash: None,
+            },
+            ContractRegistration {
+                contract_name: "rfc1071_cksum_u8",
+                lean_contract_ident: "X86_64CallLinkSem.rfc1071CksumU8Contract",
+                arity: 3,
+                memory_effect: CalleeMemoryEffect::ReadOnly,
+                max_stack_bytes: 0,
+                entry_pre_summary: "0 <= n < 2^30, 0 <= init_sum < 2^32; readable [data, data + n)",
+                admitted_impls: vec!["rfc1071_cksum_u8".to_string()],
+                expected_hash: None,
+            },
+            ContractRegistration {
+                contract_name: "resp_index_lf_avx512",
+                lean_contract_ident: "X86_64CallLinkSem.respIndexLfAvx512Contract",
+                arity: 4,
+                memory_effect: CalleeMemoryEffect::WritesOutOffsetsU64,
+                max_stack_bytes: 0,
+                entry_pre_summary: "0 <= n < 2^62, 0 <= max_offsets < 2^59; readable [input, input+n), writable [out, out+8*max_offsets)",
+                admitted_impls: vec!["resp_index_lf_avx512".to_string()],
+                expected_hash: None,
+            },
+        ];
+        for spec in specs {
+            reg.register(spec);
+        }
 
         reg
     }
 
-    fn register(
-        &mut self,
-        contract_name: &str,
-        lean_contract_ident: &str,
-        arity: usize,
-        memory_effect: CalleeMemoryEffect,
-        max_stack_bytes: usize,
-        entry_pre_summary: &str,
-        admitted_impls: Vec<String>,
-        expected_hash: Option<&str>,
-    ) {
+    fn register(&mut self, spec: ContractRegistration<'_>) {
+        let ContractRegistration {
+            contract_name,
+            lean_contract_ident,
+            arity,
+            memory_effect,
+            max_stack_bytes,
+            entry_pre_summary,
+            admitted_impls,
+            expected_hash,
+        } = spec;
         let contract_blake3 = compute_contract_blake3(
             contract_name,
             lean_contract_ident,
@@ -950,8 +962,8 @@ impl CalleeStoreLock {
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    if writeln!(f, "pid={pid} seq={lock_seq}").is_err() {}
-                    if f.sync_all().is_err() {}
+                    let _ = writeln!(f, "pid={pid} seq={lock_seq}").is_err();
+                    let _ = f.sync_all().is_err();
                     return Ok(Self {
                         canon_store_json,
                         lock_path,
@@ -1189,12 +1201,10 @@ impl CalleeRegistry {
         ];
 
         for spec in specs {
-            let text_bytes = match hex_to_bytes(spec.text_hex) {
-                Ok(b) => b,
-                Err(e) => {
-                    assert!(false, "valid builtin callee hex: {e}");
-                    continue;
-                }
+            let parsed_bytes = hex_to_bytes(spec.text_hex);
+            assert!(parsed_bytes.is_ok(), "valid builtin callee hex: {:?}", parsed_bytes.as_ref().err());
+            let Ok(text_bytes) = parsed_bytes else {
+                continue;
             };
             assert_eq!(
                 text_bytes.len(),
@@ -1886,7 +1896,7 @@ impl CalleeRegistry {
                 Ok(mut f) => {
                     if let Err(e) = f.write_all(json.as_bytes()).and_then(|()| f.sync_all()) {
                         drop(f);
-                        if std::fs::remove_file(&tmp_path).is_err() {}
+                        let _ = std::fs::remove_file(&tmp_path).is_err();
                         return Err(CallError::new(
                             "E_CALL_STORE_IO",
                             format!("failed writing temp callee store {}: {e}", tmp_path.display()),
@@ -1913,10 +1923,10 @@ impl CalleeRegistry {
         if no_replace {
             match std::fs::hard_link(&tmp_path, &store_json) {
                 Ok(()) => {
-                    if std::fs::remove_file(&tmp_path).is_err() {}
+                    let _ = std::fs::remove_file(&tmp_path).is_err();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if std::fs::remove_file(&tmp_path).is_err() {}
+                    let _ = std::fs::remove_file(&tmp_path).is_err();
                     return Err(CallError::new(
                         "E_PCC_DEST_STORE_PIN_MISMATCH",
                         format!(
@@ -1926,7 +1936,7 @@ impl CalleeRegistry {
                     ));
                 }
                 Err(e) => {
-                    if std::fs::remove_file(&tmp_path).is_err() {}
+                    let _ = std::fs::remove_file(&tmp_path).is_err();
                     return Err(CallError::new(
                         "E_CALL_STORE_IO",
                         format!(
@@ -1938,7 +1948,7 @@ impl CalleeRegistry {
             }
         } else {
             std::fs::rename(&tmp_path, &store_json).map_err(|e| {
-                if std::fs::remove_file(&tmp_path).is_err() {}
+                let _ = std::fs::remove_file(&tmp_path).is_err();
                 CallError::new(
                     "E_CALL_STORE_IO",
                     format!(
@@ -2007,11 +2017,12 @@ impl CalleeRegistry {
 
     /// Fetch a built-in callee by kind.
     pub fn get_builtin(&self, kind: BuiltinCalleeKind) -> &CalleeRecord {
-        if let Some(r) = self.records.iter().find(|r| r.builtin_kind() == Some(kind)) {
-            return r;
-        }
+        let found = self.records.iter().position(|r| r.builtin_kind() == Some(kind));
+        assert!(found.is_some(), "builtin callee present in registry");
         loop {
-            assert!(false, "builtin callee present in registry");
+            if let Some(idx) = found {
+                return &self.records[idx];
+            }
         }
     }
 
@@ -2664,11 +2675,8 @@ pub fn compute_canonical_prog_blake3(
     entry_pre: &EntryExtentPre,
 ) -> String {
     fn push_usize_u32(out: &mut Vec<u8>, v: usize) {
-        let u = match u32::try_from(v) {
-            Ok(x) => x,
-            Err(_) => u32::MAX,
-        };
-        out.extend_from_slice(&u.to_le_bytes());
+        let b = v.min(u32::MAX as usize).to_le_bytes();
+        out.extend_from_slice(&[b[0], b[1], b[2], b[3]]);
     }
     let mut buf = Vec::with_capacity(512);
     push_usize_u32(&mut buf, arity);

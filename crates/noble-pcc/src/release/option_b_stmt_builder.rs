@@ -511,7 +511,12 @@ fn build_sw_stmt_ast_inner(
     );
     let init_state = app(
         c("X86_64CallLinkSem.initCallLinkState"),
-        vec![OptionBExprAst::BVar(11 + d), OptionBExprAst::BVar(10 + d), OptionBExprAst::BVar(9 + d), OptionBExprAst::BVar(8 + d)],
+        vec![
+            OptionBExprAst::BVar(11u64.saturating_add(d)),
+            OptionBExprAst::BVar(10u64.saturating_add(d)),
+            OptionBExprAst::BVar(9u64.saturating_add(d)),
+            OptionBExprAst::BVar(8u64.saturating_add(d)),
+        ],
     );
     let mut body_items = if is_linked {
         vec![
@@ -557,22 +562,22 @@ fn build_sw_stmt_ast_inner(
     };
     body_items.extend([
         eq_ast(c("Bool"), post_field("halted", 0), c("Bool.true")),
-        eq_ast(bv64_ty(), post_field("rax", 0), app(c("Prod.fst"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(3 + d)])),
+        eq_ast(bv64_ty(), post_field("rax", 0), app(c("Prod.fst"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(3u64.saturating_add(d))])),
         forall_e(
             bv64_ty(),
             eq_ast(
                 c("UInt8"),
                 app(post_field("mem", 1), vec![OptionBExprAst::BVar(0)]),
-                app(app(c("Prod.snd"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(4 + d)]), vec![OptionBExprAst::BVar(0)]),
+                app(app(c("Prod.snd"), vec![bv64_ty(), c("NobleMemSem.Mem"), OptionBExprAst::BVar(4u64.saturating_add(d))]), vec![OptionBExprAst::BVar(0)]),
             ),
         ),
-        app(c("NobleMemSem.memFramePreserved"), vec![init_field("mem0", 11 + d), post_field("mem", 0), OptionBExprAst::BVar(10 + d)]),
-        eq_ast(bv64_ty(), post_field("rbx", 0), init_field("rbx0", 11 + d)),
-        eq_ast(bv64_ty(), post_field("rbp", 0), init_field("rbp0", 11 + d)),
-        eq_ast(bv64_ty(), post_field("r12", 0), init_field("r12_0", 11 + d)),
-        eq_ast(bv64_ty(), post_field("r13", 0), init_field("r13_0", 11 + d)),
-        eq_ast(bv64_ty(), post_field("r14", 0), init_field("r14_0", 11 + d)),
-        eq_ast(bv64_ty(), post_field("r15", 0), init_field("r15_0", 11 + d)),
+        app(c("NobleMemSem.memFramePreserved"), vec![init_field("mem0", 11u64.saturating_add(d)), post_field("mem", 0), OptionBExprAst::BVar(10u64.saturating_add(d))]),
+        eq_ast(bv64_ty(), post_field("rbx", 0), init_field("rbx0", 11u64.saturating_add(d))),
+        eq_ast(bv64_ty(), post_field("rbp", 0), init_field("rbp0", 11u64.saturating_add(d))),
+        eq_ast(bv64_ty(), post_field("r12", 0), init_field("r12_0", 11u64.saturating_add(d))),
+        eq_ast(bv64_ty(), post_field("r13", 0), init_field("r13_0", 11u64.saturating_add(d))),
+        eq_ast(bv64_ty(), post_field("r14", 0), init_field("r14_0", 11u64.saturating_add(d))),
+        eq_ast(bv64_ty(), post_field("r15", 0), init_field("r15_0", 11u64.saturating_add(d))),
         eq_ast(
             bv64_ty(),
             post_field("rsp", 0),
@@ -581,12 +586,12 @@ fn build_sw_stmt_ast_inner(
                 vec![
                     bv64_ty(), bv64_ty(), bv64_ty(),
                     app(c("instHAdd"), vec![bv64_ty(), app(c("BitVec.instAdd"), vec![nat_lit("64")])]),
-                    init_field("rsp0", 11 + d),
+                    init_field("rsp0", 11u64.saturating_add(d)),
                     app(c("BitVec.ofNat"), vec![nat_lit("64"), nat_lit("8")]),
                 ],
             ),
         ),
-        eq_ast(bv64_ty(), post_field("retPc", 0), init_field("retAddr", 11 + d)),
+        eq_ast(bv64_ty(), post_field("retPc", 0), init_field("retAddr", 11u64.saturating_add(d))),
         le_nat(post_field("maxStackUsed", 0), nat_u64(max_stack_bytes)),
     ]);
     let exists_post = app(c("Exists"), vec![c("X86_64CallLinkSem.CallLinkState"), lam(c("X86_64CallLinkSem.CallLinkState"), and_chain(body_items))]);

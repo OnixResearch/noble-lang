@@ -168,8 +168,7 @@ impl VerifiedBaseExportCheckpoint {
     /// using an explicitly injected monotonic microsecond clock (FCIS: zero ambient clock reads).
     fn verify_after_prefix<R: Read>(
         &self, candidate_sealed: &SealedExportFile, delta_reader: R, prefix_auth_us: u64,
-        binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst,
-        pinned_base: &OptionBPinnedBaseClosure, now_us: &dyn Fn() -> u64,
+        statement: Statement<'_>, pinned_base: &OptionBPinnedBaseClosure, now_us: &dyn Fn() -> u64,
     ) -> Result<DeltaExportAudit, ReleaseDenial> {
         let (t_delta, mut dag, mut hashing_reader) = (now_us(), OptionBExportDag::fork_from_frozen(&self.frozen_dag), HashingReader::new(delta_reader));
         let (_, _) = dag.parse_ndjson_lines_into(&mut hashing_reader, self.frozen_dag.line_count)?;
@@ -178,7 +177,7 @@ impl VerifiedBaseExportCheckpoint {
         if delta_byte_len != expected_delta_len {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate delta byte count {delta_byte_len} != expected {expected_delta_len}")));
         }
-        let verified = audit_parsed_dag(&dag, candidate_sealed, Statement::External(binding, expected_prop), pinned_base, Some(&self.preverified))?;
+        let verified = audit_parsed_dag(&dag, candidate_sealed, statement, pinned_base, Some(&self.preverified))?;
         let (delta_audit_us, delta_decl_count, delta_top_level_decl_count) = (
             now_us().saturating_sub(t_delta), verified.dag_decl_count().saturating_sub(self.base_decl_count),
             verified.dag_top_level_decl_count().saturating_sub(self.base_top_level_decl_count),
@@ -208,7 +207,7 @@ impl VerifiedBaseExportCheckpoint {
         if actual_prefix != self.prefix_blake3 {
             return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, format!("candidate export base prefix BLAKE3 `{}` disagrees with checkpoint `{}`", encode_hex32(&actual_prefix), encode_hex32(&self.prefix_blake3))));
         }
-        self.verify_after_prefix(candidate_sealed, file, now_us().saturating_sub(t_prefix), binding, expected_prop, pinned_base, now_us)
+        self.verify_after_prefix(candidate_sealed, file, now_us().saturating_sub(t_prefix), Statement::External(binding, expected_prop), pinned_base, now_us)
     }
 
     pub fn verify_candidate_export_file(
@@ -271,7 +270,7 @@ impl BaseExportCheckpointCache {
     }
     pub fn insert(&mut self, profile: BaseClosureProfile, checkpoint: VerifiedBaseExportCheckpoint) -> CheckpointCacheKey {
         let key = CheckpointCacheKey::new(checkpoint.base_closure_blake3(), checkpoint.prefix_blake3());
-        if self.entries.contains_key(&key) { self.entries.insert(key, (profile, checkpoint)); return key; }
+        if let std::collections::btree_map::Entry::Occupied(mut e) = self.entries.entry(key) { e.insert((profile, checkpoint)); return key; }
         while self.entries.len() >= self.max_entries {
             let Some(oldest) = self.order.pop_front() else { break; };
             if self.entries.remove(&oldest).is_some() { self.evictions = self.evictions.saturating_add(1); }
@@ -310,7 +309,7 @@ impl BaseExportCheckpointCache {
         };
         let Some((_, ckpt)) = self.entries.get(&hit_key) else { self.misses = self.misses.saturating_add(1); return Err(ReleaseDenial::new(E_OPTB_DELTA_PREFIX_MISMATCH, "matched checkpoint absent from cache")); };
         self.hits = self.hits.saturating_add(1);
-        ckpt.verify_after_prefix(candidate_sealed, file, prefix_auth_us, binding, expected_prop, pinned_base, now_us)
+        ckpt.verify_after_prefix(candidate_sealed, file, prefix_auth_us, Statement::External(binding, expected_prop), pinned_base, now_us)
     }
     pub fn verify_candidate_export_file(&mut self, candidate_sealed: &SealedExportFile, binding: &OptionBTargetBinding, expected_prop: &OptionBExprAst, pinned_base: &OptionBPinnedBaseClosure) -> Result<DeltaExportAudit, ReleaseDenial> {
         self.verify_candidate_export_file_with_clock(candidate_sealed, binding, expected_prop, pinned_base, &|| 0)

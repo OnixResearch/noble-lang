@@ -523,7 +523,7 @@ fn audit_so_exec_zero_unverified(
 
 /// Derive receipt-backed execution metadata ONLY from a bound-committed `ReleaseReceipt`
 /// or live-replayed bound-committed symbol receipts. Fails closed on tamper/mismatch.
-fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>, certified: Option<(&noble_pcc::release::ReleaseReceipt, crate::bound::CertifiedBoundSpec)>) -> Result<(Option<String>, Option<String>, Option<String>, Option<CertifiedExecutionBound>), WitnessCheckError> {
+fn derive_certified_bound_metadata(symbol_receipts: Option<&VerifiedSymbolReceiptsSummary>, certified: Option<(&noble_pcc::release::ReleaseReceipt, crate::bound::CertifiedBoundSpec)>) -> Result<crate::bound::PackageBoundMetadata, WitnessCheckError> {
     crate::bound::derive_package_bound_metadata(symbol_receipts, certified)
 }
 

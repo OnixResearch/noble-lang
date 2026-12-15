@@ -28,7 +28,7 @@ use noble_pcc::strict_json::{parse_strict_json_object, StrictJsonError};
 use noble_ssa_ast::SwImportId;
 use serde::{Deserialize, Serialize};
 
-pub use bound::{derive_bound_theorem_digest, derive_certified_bound_blake3, CertifiedAccountingRule, CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit};
+pub use bound::{derive_bound_theorem_digest, derive_certified_bound_blake3, BoundTheoremDigestInputs, CertifiedAccountingRule, CertifiedBoundSpec, CertifiedExecutionBound, CertifiedExecutionModel, CertifiedResourceUnit};
 
 pub use live_replay_so::{compute_optb_theorem_ast_blake3_from_ndjson, run_verify_package_so_cli, PackageSoLiveReplayConfig, UntrustedSymbolOptionBExport, VerifiedReplayKernelPins, LIVE_OPTION_B_DUAL_KERNEL_MODE, STATEMENT_CHECKED_UNADMITTED_STATUS};
 pub use multisym_so::{canonical_symbol_receipt_bundle_signing_message, compute_symbol_receipt_bundle_blake3, verify_package_so_with_certified_bound, verify_package_so_with_live_replay, verify_package_so_with_receipts, ReplayRequirement, SymbolReceiptBundleSigningInputs, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, OFFLINE_SYMBOL_RECEIPTS_MODE, SYMBOL_RECEIPTS_AUTHENTICATED_STATUS, SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN, SYMBOL_RECEIPT_BUNDLE_LMS_SIGNING_DOMAIN, SYMBOL_RECEIPT_BUNDLE_SCHEMA};

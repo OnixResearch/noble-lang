@@ -34,8 +34,8 @@ use crate::live_replay_so::{
 };
 use crate::multisym_so::{
     compute_symbol_receipt_bundle_blake3, verify_package_so_with_live_replay_and_bounds,
-    SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle, UntrustedSymbolReceiptEntry,
-    VerifiedSymbolReceiptsSummary, SYMBOL_RECEIPT_BUNDLE_SCHEMA,
+    PackageSoBoundsOptions, SymbolReceiptDigestInput, UntrustedSymbolReceiptBundle,
+    UntrustedSymbolReceiptEntry, VerifiedSymbolReceiptsSummary, SYMBOL_RECEIPT_BUNDLE_SCHEMA,
 };
 use crate::package_so::{verify_package_so_base, AUTHENTICATED_UNREPLAYED_STATUS};
 use crate::{decode_strict_hex_32, parse_lms_pubkey_hex, parse_strict_json, werr, WitnessCheckError};
@@ -1699,7 +1699,7 @@ pub fn verify_npkg_bytes_with_policy(
                 NpkgReplayPolicy::RequireLiveReplay(cfg) => Some(*cfg),
             };
             let stack_bounds: BTreeMap<String, u64> = verified_symbols.iter().map(|s| (s.name().to_string(), u64::from(s.stack_bound()))).collect();
-            let pkg_witness = verify_package_so_with_live_replay_and_bounds(container.payload, manifest_json, pubkey, None, symbol_receipts_json, live_cfg, Some(&stack_bounds), None)?;
+            let pkg_witness = verify_package_so_with_live_replay_and_bounds(container.payload, manifest_json, pubkey, PackageSoBoundsOptions { symbol_override: None, symbol_receipts_json, live_replay: live_cfg, symbol_stack_bounds: Some(&stack_bounds), certified_bound: None })?;
 
             if !pkg_witness.authenticated() {
                 return Err(werr(

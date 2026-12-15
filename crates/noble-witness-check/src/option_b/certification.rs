@@ -74,7 +74,19 @@ pub(super) fn certify_with_profile(
     };
     let untrusted_manifest = parse_untrusted_spec_profile_manifest_json(req.manifest_json)
         .map_err(WitnessCheckError::from_denial)?;
-    let toolchain = PinnedToolchain::verify(&cfg.lean_bin, &LeanTrustOptions::default())
+    let strict_trust = LeanTrustOptions {
+        expected_lean_blake3: None,
+        expected_libleanshared_blake3: None,
+        expected_lean_sha256: None,
+        expected_libleanshared_sha256: None,
+        allow_unpinned_lean: false,
+        allow_unpinned_semantics: false,
+        expected_source_closure: None,
+        expected_olean_blake3: std::collections::BTreeMap::new(),
+        require_pinned_oleans: false,
+        allow_unpinned_base_cache: false,
+    };
+    let toolchain = PinnedToolchain::verify(&cfg.lean_bin, &strict_trust)
         .map_err(WitnessCheckError::from_denial)?;
     let receipt = certify_option_b_export_from_ssa(toolchain, cfg.timeout_ms, OptionBExportConsumerSsaCertifyRequest {
         raw_ndjson: req.raw_ndjson, consumer_spec, pinned_base: &OptionBPinnedBaseClosure::compiled_in_store_world(),

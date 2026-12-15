@@ -46,37 +46,15 @@ pub fn decode_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> 
     if trimmed.len() != 64 {
         return Err(ReleaseDenial::new(
             "E_RELEASE_INVALID_HEX_DIGEST",
-            format!(
-                "field `{field}` must be a 64-char hex digest, got {} bytes",
-                trimmed.len()
-            ),
+            format!("field `{field}` must be a 64-char hex digest, got {} bytes", trimmed.len()),
         ));
     }
-    let mut out = [0u8; 32];
-    let bytes = trimmed.as_bytes();
-    for i in 0usize..32 {
-        let hi = (bytes[i.saturating_mul(2)] as char).to_digit(16).ok_or_else(|| {
-            ReleaseDenial::new(
-                "E_RELEASE_INVALID_HEX_DIGEST",
-                format!("field `{field}` contains non-hex character"),
-            )
-        })?;
-        let lo = (bytes[(i.saturating_mul(2)).saturating_add(1)] as char)
-            .to_digit(16)
-            .ok_or_else(|| {
-                ReleaseDenial::new(
-                    "E_RELEASE_INVALID_HEX_DIGEST",
-                    format!("field `{field}` contains non-hex character"),
-                )
-            })?;
-        out[i] = u8::try_from((hi << 4) | lo).map_err(|_| {
-            ReleaseDenial::new(
-                "E_RELEASE_INVALID_HEX_DIGEST",
-                format!("field `{field}` byte out of range"),
-            )
-        })?;
-    }
-    Ok(out)
+    let raw = crate::pqc_lms::decode_hex(trimmed).map_err(|_| {
+        ReleaseDenial::new("E_RELEASE_INVALID_HEX_DIGEST", format!("field `{field}` contains non-hex character"))
+    })?;
+    raw.try_into().map_err(|_| {
+        ReleaseDenial::new("E_RELEASE_INVALID_HEX_DIGEST", format!("field `{field}` decoded length mismatch"))
+    })
 }
 
 /// Domain tag for canonical `Subject::claim_id`.

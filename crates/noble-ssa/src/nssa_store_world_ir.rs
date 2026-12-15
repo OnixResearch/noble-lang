@@ -1305,8 +1305,8 @@ impl StoreWorldStoreLock {
                 .open(&lock_path)
             {
                 Ok(mut f) => {
-                    if writeln!(f, "pid={pid} seq={lock_seq}").is_err() {}
-                    if f.sync_all().is_err() {}
+                    let _ = writeln!(f, "pid={pid} seq={lock_seq}").is_err();
+                    let _ = f.sync_all().is_err();
                     return Ok(Self {
                         canon_store_json,
                         lock_path,
@@ -2154,7 +2154,7 @@ impl StoreWorldCalleeStore {
         };
         if let Err(e) = tmp_file.write_all(payload.as_bytes()).and_then(|()| tmp_file.sync_all()) {
             drop(tmp_file);
-            if std::fs::remove_file(&tmp_path).is_err() {}
+            let _ = std::fs::remove_file(&tmp_path).is_err();
             return Err(CallError::new(
                 "E_SW_STORE_IO",
                 format!("failed writing StoreWorld store tmp {}: {e}", tmp_path.display()),
@@ -2164,10 +2164,10 @@ impl StoreWorldCalleeStore {
         if no_replace {
             match std::fs::hard_link(&tmp_path, &store_json) {
                 Ok(()) => {
-                    if std::fs::remove_file(&tmp_path).is_err() {}
+                    let _ = std::fs::remove_file(&tmp_path).is_err();
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if std::fs::remove_file(&tmp_path).is_err() {}
+                    let _ = std::fs::remove_file(&tmp_path).is_err();
                     return Err(CallError::new(
                         "E_PCC_DEST_STORE_PIN_MISMATCH",
                         format!(
@@ -2177,7 +2177,7 @@ impl StoreWorldCalleeStore {
                     ));
                 }
                 Err(e) => {
-                    if std::fs::remove_file(&tmp_path).is_err() {}
+                    let _ = std::fs::remove_file(&tmp_path).is_err();
                     return Err(CallError::new(
                         "E_SW_STORE_IO",
                         format!(
@@ -2189,7 +2189,7 @@ impl StoreWorldCalleeStore {
             }
         } else {
             std::fs::rename(&tmp_path, &store_json).map_err(|e| {
-                if std::fs::remove_file(&tmp_path).is_err() {}
+                let _ = std::fs::remove_file(&tmp_path).is_err();
                 CallError::new(
                     "E_SW_STORE_IO",
                     format!("failed publishing StoreWorld store {}: {e}", store_json.display()),
@@ -2197,12 +2197,6 @@ impl StoreWorldCalleeStore {
             })?;
         }
         Ok(index_blake3)
-    }
-
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub(crate) fn save_to_path(&self, path: &Path) -> Result<(), CallError> {
-        self.save_to_path_with_blake3(path, false).map(|_| ())
     }
 
     pub fn all(&self) -> &[StoreWorldCalleeRecord] {
@@ -2416,16 +2410,26 @@ pub fn resolve_and_validate_builtin_callee(
     Ok((kind, canon.clone()))
 }
 
+struct SwDefInitCtx<'a> {
+    num_slots: usize,
+    callees: &'a [ResolvedCallee],
+    sw_callees: &'a [ResolvedStoreWorldCallee],
+    sw_imports: &'a [ResolvedSwImport],
+}
+
 fn validate_sw_stmt_def_init_and_depth(
     stmt: &StoreWorldStmt,
-    num_slots: usize,
-    callees: &[ResolvedCallee],
-    sw_callees: &[ResolvedStoreWorldCallee],
-    sw_imports: &[ResolvedSwImport],
+    ctx: &SwDefInitCtx<'_>,
     defined: &mut BTreeSet<usize>,
     nesting_depth: usize,
     loop_depth: usize,
 ) -> Result<(), CallError> {
+    let SwDefInitCtx {
+        num_slots,
+        callees,
+        sw_callees,
+        sw_imports,
+    } = *ctx;
     let check_read = |slot: usize, defined: &BTreeSet<usize>| -> Result<(), CallError> {
         if slot >= num_slots {
             return Err(CallError::new(
@@ -2617,10 +2621,7 @@ fn validate_sw_stmt_def_init_and_depth(
             let mut then_def = defined.clone();
             validate_sw_stmt_def_init_and_depth(
                 then_body,
-                num_slots,
-                callees,
-                sw_callees,
-                sw_imports,
+                ctx,
                 &mut then_def,
                 nesting_depth.saturating_add(1),
                 loop_depth,
@@ -2628,10 +2629,7 @@ fn validate_sw_stmt_def_init_and_depth(
             let mut else_def = defined.clone();
             validate_sw_stmt_def_init_and_depth(
                 else_body,
-                num_slots,
-                callees,
-                sw_callees,
-                sw_imports,
+                ctx,
                 &mut else_def,
                 nesting_depth.saturating_add(1),
                 loop_depth,
@@ -2664,10 +2662,7 @@ fn validate_sw_stmt_def_init_and_depth(
             check_write(*iter_slot, &mut body_def)?;
             validate_sw_stmt_def_init_and_depth(
                 body,
-                num_slots,
-                callees,
-                sw_callees,
-                sw_imports,
+                ctx,
                 &mut body_def,
                 nesting_depth.saturating_add(1),
                 loop_depth.saturating_add(1),
@@ -2685,26 +2680,8 @@ fn validate_sw_stmt_def_init_and_depth(
             check_read(*cond_slot, defined)
         }
         StoreWorldStmt::Pair(a, b) => {
-            validate_sw_stmt_def_init_and_depth(
-                a,
-                num_slots,
-                callees,
-                sw_callees,
-                sw_imports,
-                defined,
-                nesting_depth,
-                loop_depth,
-            )?;
-            validate_sw_stmt_def_init_and_depth(
-                b,
-                num_slots,
-                callees,
-                sw_callees,
-                sw_imports,
-                defined,
-                nesting_depth,
-                loop_depth,
-            )
+            validate_sw_stmt_def_init_and_depth(a, ctx, defined, nesting_depth, loop_depth)?;
+            validate_sw_stmt_def_init_and_depth(b, ctx, defined, nesting_depth, loop_depth)
         }
     }
 }
@@ -2869,10 +2846,12 @@ impl TryFrom<RawStoreWorldSsaProgram> for StoreWorldSsaProgram {
         let mut defined: BTreeSet<usize> = (0..arity).collect();
         validate_sw_stmt_def_init_and_depth(
             &body,
-            num_slots,
-            &callees,
-            &sw_callees,
-            &sw_imports,
+            &SwDefInitCtx {
+                num_slots,
+                callees: &callees,
+                sw_callees: &sw_callees,
+                sw_imports: &sw_imports,
+            },
             &mut defined,
             0,
             0,
@@ -3218,16 +3197,16 @@ fn encode_sw_stmt_canonical(stmt: &StoreWorldStmt, out: &mut Vec<u8>) -> Result<
     Ok(())
 }
 
-struct StoreWorldHashInputs<'a> {
-    arity: usize,
-    num_slots: usize,
-    frame_bytes: usize,
-    ret_slot: usize,
-    body: &'a StoreWorldStmt,
-    entry_pre: &'a StoreWorldEntryPre,
-    callees: &'a [ResolvedCallee],
-    sw_callees: &'a [ResolvedStoreWorldCallee],
-    sw_imports: &'a [ResolvedSwImport],
+pub struct StoreWorldHashInputs<'a> {
+    pub arity: usize,
+    pub num_slots: usize,
+    pub frame_bytes: usize,
+    pub ret_slot: usize,
+    pub body: &'a StoreWorldStmt,
+    pub entry_pre: &'a StoreWorldEntryPre,
+    pub callees: &'a [ResolvedCallee],
+    pub sw_callees: &'a [ResolvedStoreWorldCallee],
+    pub sw_imports: &'a [ResolvedSwImport],
 }
 
 fn encode_entry_pre_canonical(
@@ -3625,51 +3604,18 @@ pub fn compute_portable_store_world_prog_blake3(
 /// Includes `arity` (R8 P1 #2) and uses `u32::try_from` for every `usize` encoding (R8 P2) so
 /// malformed JSON can NEVER truncate or panic! 100% invariant to var/fn renaming & comments.
 pub fn try_compute_store_world_ssa_blake3(
-    arity: usize,
-    num_slots: usize,
-    frame_bytes: usize,
-    ret_slot: usize,
-    body: &StoreWorldStmt,
-    entry_pre: &StoreWorldEntryPre,
-    callees: &[ResolvedCallee],
-    sw_callees: &[ResolvedStoreWorldCallee],
+    inputs: StoreWorldHashInputs<'_>,
 ) -> Result<String, CallError> {
-    try_compute_store_world_ssa_blake3_with_imports(StoreWorldHashInputs {
-        arity,
-        num_slots,
-        frame_bytes,
-        ret_slot,
-        body,
-        entry_pre,
-        callees,
-        sw_callees,
-        sw_imports: &[],
-    })
+    try_compute_store_world_ssa_blake3_with_imports(inputs)
 }
 
 /// Compute canonical alpha-normalized BLAKE3 (`noble-pcc-store-world-ssa/v1`) over slot-indexed
 /// AST + `arity` + `entry_pre` + resolved built-in & StoreWorld callee hashes (100% invariant to
 /// var/fn renaming & comments).
 pub fn compute_store_world_ssa_blake3(
-    arity: usize,
-    num_slots: usize,
-    frame_bytes: usize,
-    ret_slot: usize,
-    body: &StoreWorldStmt,
-    entry_pre: &StoreWorldEntryPre,
-    callees: &[ResolvedCallee],
-    sw_callees: &[ResolvedStoreWorldCallee],
+    inputs: StoreWorldHashInputs<'_>,
 ) -> Result<String, CallError> {
-    try_compute_store_world_ssa_blake3(
-        arity,
-        num_slots,
-        frame_bytes,
-        ret_slot,
-        body,
-        entry_pre,
-        callees,
-        sw_callees,
-    )
+    try_compute_store_world_ssa_blake3(inputs)
 }
 
 // ============================================================================
@@ -6910,16 +6856,17 @@ fn bad_if(%c: i64) -> i64 {
 
         // 5. Fail-closed deserialization (`TryFrom<RawStoreWorldSsaProgram>`): forged BreakIf outside loop!
         let forged_body = StoreWorldStmt::BreakIf { cond_slot: 0 };
-        let forged_hash = compute_store_world_ssa_blake3(
-            1,
-            4,
-            32,
-            0,
-            &forged_body,
-            &StoreWorldEntryPre::default(),
-            &[],
-            &[],
-        )
+        let forged_hash = compute_store_world_ssa_blake3(StoreWorldHashInputs {
+            arity: 1,
+            num_slots: 4,
+            frame_bytes: 32,
+            ret_slot: 0,
+            body: &forged_body,
+            entry_pre: &StoreWorldEntryPre::default(),
+            callees: &[],
+            sw_callees: &[],
+            sw_imports: &[],
+        })
         .unwrap();
         let forged_json = serde_json::json!({
             "fn_name": "forged_break",

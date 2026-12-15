@@ -9,6 +9,7 @@
 //!    certifying BOTH real branch-free System V AMD64 machine-byte security gates:
 //!    - `http1SmugglingGateCodeBytes` (89 B, 28 instrs — RFC 9112 anti-smuggling gate)
 //!    - `dnsPtrLoopGateCodeBytes`     (85 B, 26 instrs — RFC 1035 compression-loop gate)
+//!
 //!    The signed target is the strengthened `parse_gates_option_b_target`: exact
 //!    `execMachineBytes` execution, spec return value, AAPCS64/stack facts and equality with the
 //!    instruction-derived `http1GateCtTrace`/`dnsGateCtTrace`, plus the instruction-derived

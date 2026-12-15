@@ -1313,16 +1313,28 @@ fn expected_nonvacuous_ast() -> OptionBExprAst {
     )
 }
 
-fn render_linked_option_b_lean_source(
-    inner_prog: &StoreWorldSsaProgram,
-    outer_prog: &StoreWorldSsaProgram,
-    inner_ssa_hash_for_contract: &str,
+struct LinkedLeanSourceInputs<'a> {
+    inner_prog: &'a StoreWorldSsaProgram,
+    outer_prog: &'a StoreWorldSsaProgram,
+    inner_ssa_hash_for_contract: &'a str,
     callee_off: usize,
-    inner_chunks: &[Vec<u8>],
-    caller_chunks: &[Vec<u8>],
-    linked_chunks: &[Vec<u8>],
-    binding: &OptionBTargetBinding,
-) -> String {
+    inner_chunks: &'a [Vec<u8>],
+    caller_chunks: &'a [Vec<u8>],
+    linked_chunks: &'a [Vec<u8>],
+    binding: &'a OptionBTargetBinding,
+}
+
+fn render_linked_option_b_lean_source(inputs: LinkedLeanSourceInputs<'_>) -> String {
+    let LinkedLeanSourceInputs {
+        inner_prog,
+        outer_prog,
+        inner_ssa_hash_for_contract,
+        callee_off,
+        inner_chunks,
+        caller_chunks,
+        linked_chunks,
+        binding,
+    } = inputs;
     let inner_prog_lean = render_store_world_prog_lean(inner_prog);
     let outer_prog_lean = render_store_world_prog_lean(outer_prog);
     let inner_chunks_lean = format_lean_byte_chunks(inner_chunks);
@@ -1924,16 +1936,16 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     let expected_ast = expected_linked_pcc_sound_ast(callee_off, &inner_raw_hex);
     let pinned_base = OptionBPinnedBaseClosure::compiled_in_store_world();
 
-    let lean_src = render_linked_option_b_lean_source(
-        &inner_prog,
-        &outer_prog,
-        &inner_raw_hex,
+    let lean_src = render_linked_option_b_lean_source(LinkedLeanSourceInputs {
+        inner_prog: &inner_prog,
+        outer_prog: &outer_prog,
+        inner_ssa_hash_for_contract: &inner_raw_hex,
         callee_off,
-        &inner_chunks,
-        &caller_chunks,
-        &linked_chunks,
-        &binding,
-    );
+        inner_chunks: &inner_chunks,
+        caller_chunks: &caller_chunks,
+        linked_chunks: &linked_chunks,
+        binding: &binding,
+    });
 
     let roots = [
         TARGET_THM_NAME,
@@ -2042,16 +2054,16 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     let mut tampered_linked = linked_bytes.clone();
     tampered_linked[callee_off + 10] ^= 0x01;
     let tampered_chunks = chunk_bytes_64(&tampered_linked);
-    let tampered_lean_src = render_linked_option_b_lean_source(
-        &inner_prog,
-        &outer_prog,
-        &inner_raw_hex,
+    let tampered_lean_src = render_linked_option_b_lean_source(LinkedLeanSourceInputs {
+        inner_prog: &inner_prog,
+        outer_prog: &outer_prog,
+        inner_ssa_hash_for_contract: &inner_raw_hex,
         callee_off,
-        &inner_chunks,
-        &caller_chunks,
-        &tampered_chunks,
-        &binding,
-    );
+        inner_chunks: &inner_chunks,
+        caller_chunks: &caller_chunks,
+        linked_chunks: &tampered_chunks,
+        binding: &binding,
+    });
     let err_tampered_callee = certify_option_b(
         toolchain.clone(),
         180_000,
@@ -2082,16 +2094,16 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
     let mut wrong_hash_chars: Vec<char> = inner_raw_hex.chars().collect();
     wrong_hash_chars[0] = if wrong_hash_chars[0] == '0' { '1' } else { '0' };
     let wrong_hash: String = wrong_hash_chars.into_iter().collect();
-    let mismatched_hash_lean_src = render_linked_option_b_lean_source(
-        &inner_prog,
-        &outer_prog,
-        &wrong_hash,
+    let mismatched_hash_lean_src = render_linked_option_b_lean_source(LinkedLeanSourceInputs {
+        inner_prog: &inner_prog,
+        outer_prog: &outer_prog,
+        inner_ssa_hash_for_contract: &wrong_hash,
         callee_off,
-        &inner_chunks,
-        &caller_chunks,
-        &linked_chunks,
-        &binding,
-    );
+        inner_chunks: &inner_chunks,
+        caller_chunks: &caller_chunks,
+        linked_chunks: &linked_chunks,
+        binding: &binding,
+    });
     let err_hash_mismatch = certify_option_b(
         toolchain,
         180_000,

@@ -2,7 +2,7 @@
 //! Wave 18 Track 4 — Arbitrary-Length Streaming Proofs (`NobleStreamingLoopSem.lean`) +
 //! Whole-Protocol Composed AEAD & PQC Machine-Code Proofs (`NobleWholeProtocolCryptoByteProof.lean`)
 //! + Live AMD Zen 5 `PROT_NONE` Guard-Page, `0xA5A5A5A5DEADBEEF` Poisoned-Stack, Multi-KiB Streaming
-//! (`0 B`, `64 B`, `1,024 B`, `4,096 B`, `16,384 B`, `65,536 B`) & PQC Pipeline Fuzzing Suite.
+//!   (`0 B`, `64 B`, `1,024 B`, `4,096 B`, `16,384 B`, `65,536 B`) & PQC Pipeline Fuzzing Suite.
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
