@@ -381,8 +381,8 @@ fn default_must_reject_rules() -> Vec<MustRejectRule> {
                 "--canonical-linked-pcc".to_string(),
             ],
             rejection_stage: MustRejectStage::Verify,
-            expected_error_code: "E_PCC_REGALLOC_ALLOC_MAP_INVALID".to_string(),
-            reason: "Untrusted compiler lowers unsafe_oob_caller; verifier must reject it and never mark it verified.".to_string(),
+            expected_error_code: "E_PCC_PROG_SAFETY_FAILED".to_string(),
+            reason: "Untrusted compiler lowers unsafe_oob_caller with valid alloc_map; Lean safety checker must reject OOB access and never mark it verified.".to_string(),
         },
         MustRejectRule {
             kernel: "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),

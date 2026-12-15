@@ -474,7 +474,7 @@
         "text_len": 111,
         "baseline_text_len": 239,
         "verify": "rejected",
-        "error_code": "E_PCC_REGALLOC_ALLOC_MAP_INVALID"
+        "error_code": "E_PCC_PROG_SAFETY_FAILED"
       }
     },
     "kernels/nssa2/counter_ring_tx.nssa": {
