@@ -15,10 +15,15 @@ use std::fmt;
 use std::fmt::Write as _;
 
 use noble_verify_core::npkg_core::{
-    verify_npkg_structural_bytes, NpkgContainerFormat, NpkgCoreIsaProfile,
-    NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE, NPKG_FLAG_ELF_DYN,
-    NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE,
-    NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION_V2,
+    verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgContainerFormat, NpkgCoreAuth,
+    NpkgCoreIsaProfile, NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
+    NPKG_FLAG_ELF_DYN, NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_FLAG_HAS_WITNESS,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC_V2, NPKG_PAGE_SIZE,
+    NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION_V2,
+};
+use noble_verify_core::npkg_recipe::{
+    NpkgCompactWitnessKind, NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError,
+    NpkgRecipeProvenanceV1, NpkgSliceRecipeEntry,
 };
 use noble_verify_core::option_b_dag::decode_hex32_strict;
 use noble_verify_core::pqc_lms::encode_hex;
@@ -83,6 +88,15 @@ impl std::error::Error for RecipeRunnerError {}
 
 impl From<RecipeError> for RecipeRunnerError {
     fn from(err: RecipeError) -> Self {
+        Self {
+            code: err.code,
+            message: err.message,
+        }
+    }
+}
+
+impl From<NpkgRecipeError> for RecipeRunnerError {
+    fn from(err: NpkgRecipeError) -> Self {
         Self {
             code: err.code,
             message: err.message,
@@ -590,16 +604,75 @@ fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// Deterministically pack BOTH typed `x86_64-baseline` + `aarch64-neon` lowered kernels into a
-/// canonical v2 fat `.npkg` container and self-verify structure via `noble-verify-core::npkg_core`.
-pub fn pack_deterministic_fat_npkg_v2(
+/// Canonical domain-separated digest tag for the Lean-proved `NobleRewriteTrace.ruleShiftByOneCompact`
+/// peephole rule cited in compact `.npkg` rewrite-trace witnesses (transport trace only; NOT execution admission).
+const PROVED_REWRITE_RULE_LABEL: &[u8] =
+    b"noble-rewrite-rule/v1:NobleRewriteTrace.ruleShiftByOneCompact";
+
+/// Explicit parameters for deterministically packing a v2 fat `.npkg` container with embedded
+/// [`NpkgRecipeProvenanceV1`] (under `metadata.recipe_provenance`) and a compact
+/// [`NpkgCompactWitnessV1::ProvedRewriteTraceWitness`] (in the `.npkg` `witness` section).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FatNpkgProvenanceParams<'a> {
+    pub symbol: &'a str,
+    pub x86_kernel_name: &'a str,
+    pub aarch64_kernel_name: &'a str,
+    pub spec_id_hex: &'a str,
+    pub contract_id_hex: &'a str,
+    pub abi_id_hex: &'a str,
+    /// Alpha-normalized canonical `.nssa` BLAKE3 digest (invariant under alpha-renaming).
+    pub canonical_ssa_blake3: &'a str,
+    /// Pinned toolchain BLAKE3 digest bound into package & slice recipes.
+    pub pinned_toolchain_blake3: &'a str,
+}
+
+fn derive_fat_slice_abi_id(package_abi_id_hex: &str, isa_profile: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-fat-slice-abi/v1\0");
+    h.update(isa_profile.as_bytes());
+    h.update(&[0u8]);
+    h.update(package_abi_id_hex.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn default_fat_canonical_ssa_blake3(
     symbol: &str,
     x86_kernel_name: &str,
     aarch64_kernel_name: &str,
-    spec_id_hex: &str,
-    contract_id_hex: &str,
-    abi_id_hex: &str,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-fat-npkg-default-ssa/v1\0");
+    h.update(symbol.as_bytes());
+    h.update(&[0u8]);
+    h.update(x86_kernel_name.as_bytes());
+    h.update(&[0u8]);
+    h.update(aarch64_kernel_name.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+
+fn default_fat_toolchain_blake3() -> String {
+    blake3::hash(b"noble-fat-npkg-default-toolchain/v1")
+        .to_hex()
+        .to_string()
+}
+
+/// Deterministically pack BOTH typed `x86_64-baseline` + `aarch64-neon` lowered kernels into a
+/// canonical v2 fat `.npkg` container carrying embedded [`NpkgRecipeProvenanceV1`] and a compact
+/// [`NpkgCompactWitnessV1::ProvedRewriteTraceWitness`], and self-verify via `noble-verify-core`.
+pub fn pack_deterministic_fat_npkg_v2_with_provenance(
+    params: &FatNpkgProvenanceParams<'_>,
 ) -> Result<Vec<u8>, RecipeRunnerError> {
+    let FatNpkgProvenanceParams {
+        symbol,
+        x86_kernel_name,
+        aarch64_kernel_name,
+        spec_id_hex,
+        contract_id_hex,
+        abi_id_hex,
+        canonical_ssa_blake3,
+        pinned_toolchain_blake3,
+    } = *params;
+
     if symbol.is_empty() || symbol.len() > 64 || !symbol.is_ascii() {
         return Err(RecipeRunnerError::new(
             E_RECIPE_RUNNER_INVALID_PARAMS,
@@ -609,6 +682,8 @@ pub fn pack_deterministic_fat_npkg_v2(
     validate_blake3_hex64(spec_id_hex, "spec_id")?;
     validate_blake3_hex64(contract_id_hex, "contract_id")?;
     validate_blake3_hex64(abi_id_hex, "abi_id")?;
+    validate_blake3_hex64(canonical_ssa_blake3, "canonical_ssa_blake3")?;
+    validate_blake3_hex64(pinned_toolchain_blake3, "pinned_toolchain_blake3")?;
 
     let spec_id = decode_hex32_strict(spec_id_hex).map_err(|err| {
         RecipeRunnerError::new(E_RECIPE_RUNNER_INVALID_PARAMS, format!("spec_id: {err}"))
@@ -638,6 +713,118 @@ pub fn pack_deterministic_fat_npkg_v2(
         (NpkgCoreIsaProfile::X86_64Baseline, &x86_slice),
         (NpkgCoreIsaProfile::Aarch64Neon, &a64_slice),
     ]);
+
+    let x86_slice_b3 = blake3::hash(&x86_slice).to_hex().to_string();
+    let a64_slice_b3 = blake3::hash(&a64_slice).to_hex().to_string();
+    let nfat_b3 = blake3::hash(&nfat).to_hex().to_string();
+
+    let proved_rule_hash = blake3::hash(PROVED_REWRITE_RULE_LABEL).to_hex().to_string();
+    let x86_abi_id = derive_fat_slice_abi_id(abi_id_hex, NpkgCoreIsaProfile::X86_64Baseline.as_str());
+    let a64_abi_id = derive_fat_slice_abi_id(abi_id_hex, NpkgCoreIsaProfile::Aarch64Neon.as_str());
+
+    // Bind `parent_blake3` to `canonical_ssa_blake3` so alpha-renamed `.nssa` sources produce
+    // byte-identical `.npkg` containers and `provenance_blake3` digests (`ReuseCachedNoReprove`).
+    let x86_slice_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canonical_ssa_blake3.to_string(),
+        parent_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        parent_contract_id: contract_id_hex.to_string(),
+        parent_abi_id: x86_abi_id.clone(),
+        pinned_toolchain_blake3: pinned_toolchain_blake3.to_string(),
+        transform: RecipeTransformKind::LowerX86Regalloc,
+        rule_hashes: vec![proved_rule_hash.clone()],
+        params_canonical_json: format!(r#"{{"kernel":"{}"}}"#, x86.kernel_name),
+        expected_output_blake3: x86_slice_b3.clone(),
+        expected_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        expected_contract_id: contract_id_hex.to_string(),
+        expected_abi_id: x86_abi_id,
+    })?;
+
+    let a64_slice_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canonical_ssa_blake3.to_string(),
+        parent_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        parent_contract_id: contract_id_hex.to_string(),
+        parent_abi_id: a64_abi_id.clone(),
+        pinned_toolchain_blake3: pinned_toolchain_blake3.to_string(),
+        transform: RecipeTransformKind::LowerAarch64Lap,
+        rule_hashes: Vec::new(),
+        params_canonical_json: format!(r#"{{"kernel":"{}"}}"#, a64.kernel_name),
+        expected_output_blake3: a64_slice_b3.clone(),
+        expected_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        expected_contract_id: contract_id_hex.to_string(),
+        expected_abi_id: a64_abi_id,
+    })?;
+
+    let package_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canonical_ssa_blake3.to_string(),
+        parent_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        parent_contract_id: contract_id_hex.to_string(),
+        parent_abi_id: abi_id_hex.to_string(),
+        pinned_toolchain_blake3: pinned_toolchain_blake3.to_string(),
+        transform: RecipeTransformKind::PackFatNpkgV2,
+        rule_hashes: vec![proved_rule_hash.clone()],
+        params_canonical_json: format!(
+            r#"{{"symbol":"{symbol}","x86_kernel":"{}","aarch64_kernel":"{}","spec_id":"{spec_id_hex}","contract_id":"{contract_id_hex}","abi_id":"{abi_id_hex}"}}"#,
+            x86.kernel_name, a64.kernel_name
+        ),
+        expected_output_blake3: nfat_b3,
+        expected_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        expected_contract_id: contract_id_hex.to_string(),
+        expected_abi_id: abi_id_hex.to_string(),
+    })?;
+
+    let x86_slice_len_u64 = u64::try_from(x86_slice.len()).map_err(|_| {
+        RecipeRunnerError::new(E_RECIPE_RUNNER_FAT_NPKG_INVALID, "x86 slice len overflow")
+    })?;
+    let a64_slice_len_u64 = u64::try_from(a64_slice.len()).map_err(|_| {
+        RecipeRunnerError::new(E_RECIPE_RUNNER_FAT_NPKG_INVALID, "a64 slice len overflow")
+    })?;
+
+    let x86_entry = NpkgSliceRecipeEntry::new(
+        NpkgCoreIsaProfile::X86_64Baseline.as_str(),
+        x86_slice_b3.clone(),
+        x86_slice_len_u64,
+        x86_slice_recipe.clone(),
+    )?;
+    let a64_entry = NpkgSliceRecipeEntry::new(
+        NpkgCoreIsaProfile::Aarch64Neon.as_str(),
+        a64_slice_b3,
+        a64_slice_len_u64,
+        a64_slice_recipe,
+    )?;
+
+    let provenance = NpkgRecipeProvenanceV1::build(package_recipe, vec![x86_entry, a64_entry])?;
+
+    let x86_slice_len_u32 = u32::try_from(x86_slice.len()).map_err(|_| {
+        RecipeRunnerError::new(E_RECIPE_RUNNER_FAT_NPKG_INVALID, "x86 slice u32 overflow")
+    })?;
+    let mut base_slice_hasher = blake3::Hasher::new();
+    base_slice_hasher.update(b"noble-rewrite-trace-base/v1\0");
+    base_slice_hasher.update(&x86_slice);
+    let base_slice_blake3 = base_slice_hasher.finalize().to_hex().to_string();
+
+    // Compact rewrite-trace transport payload (`TransportPointerOrTraceOnly`, NEVER standalone admission).
+    let compact_witness = NpkgCompactWitnessV1::build(
+        NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
+            base_slice_blake3,
+            optimized_slice_blake3: x86_slice_b3.clone(),
+            base_receipt_blake3: x86_slice_recipe.recipe_blake3,
+            rule_hashes: vec![proved_rule_hash],
+            rule_offsets: vec![0u32],
+            ct_checked_final_program: true,
+            step_bound_non_increasing: true,
+            byte_len_before: x86_slice_len_u32,
+            byte_len_after: x86_slice_len_u32,
+        },
+    )?;
+    if compact_witness.trust_role() != NpkgCompactWitnessTrustRole::TransportPointerOrTraceOnly {
+        return Err(RecipeRunnerError::new(
+            E_RECIPE_RUNNER_FAT_NPKG_INVALID,
+            "compact witness trust role invariant violated",
+        ));
+    }
+    compact_witness.verify_against_slice_digest(&x86_slice_b3)?;
+    let witness_json = compact_witness.to_canonical_json();
+    let witness_bytes = witness_json.as_bytes();
 
     // Page-aligned exec_text: x86_64-baseline at offset 0, aarch64-neon at page boundary 4096.
     let a64_exec_off = align_up(x86.bytes.len().max(1), NPKG_PAGE_SIZE as usize);
@@ -672,8 +859,12 @@ pub fn pack_deterministic_fat_npkg_v2(
     ));
 
     let metadata_str = format!(
-        "{{\"schema\":\"npkg-fat-metadata/v1\",\"symbol\":\"{symbol}\",\"x86_kernel\":\"{}\",\"x86_blake3\":\"{}\",\"aarch64_kernel\":\"{}\",\"aarch64_blake3\":\"{}\"}}",
-        x86.kernel_name, x86.blake3_hex, a64.kernel_name, a64.blake3_hex
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"symbol\":\"{symbol}\",\"x86_kernel\":\"{}\",\"x86_blake3\":\"{}\",\"aarch64_kernel\":\"{}\",\"aarch64_blake3\":\"{}\",\"recipe_provenance\":{}}}",
+        x86.kernel_name,
+        x86.blake3_hex,
+        a64.kernel_name,
+        a64.blake3_hex,
+        provenance.to_canonical_json(),
     );
     let meta = metadata_str.as_bytes();
 
@@ -689,13 +880,20 @@ pub fn pack_deterministic_fat_npkg_v2(
     let payload_off = align_up(out.len(), NPKG_PAGE_SIZE as usize);
     out.resize(payload_off, 0);
     out.extend_from_slice(&nfat);
+    let witness_off = align_up(out.len(), 8);
+    out.resize(witness_off, 0);
+    out.extend_from_slice(witness_bytes);
 
     let total_len = out.len() as u64;
-    let flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN | NPKG_FLAG_FAT_MULTI_ISA;
+    let flags = NPKG_FLAG_HAS_EXEC_TEXT
+        | NPKG_FLAG_HAS_WITNESS
+        | NPKG_FLAG_ELF_DYN
+        | NPKG_FLAG_FAT_MULTI_ISA;
     let payload_b3 = *blake3::hash(&nfat).as_bytes();
     let symtab_b3 = *blake3::hash(&symtab).as_bytes();
     let meta_b3 = *blake3::hash(meta).as_bytes();
     let exec_b3 = *blake3::hash(&exec_text).as_bytes();
+    let witness_b3 = *blake3::hash(witness_bytes).as_bytes();
     let empty_b3 = *blake3::hash(&[]).as_bytes();
 
     out[0..8].copy_from_slice(&NPKG_MAGIC_V2);
@@ -714,31 +912,87 @@ pub fn pack_deterministic_fat_npkg_v2(
     out[184..192].copy_from_slice(&(nfat.len() as u64).to_le_bytes());
     out[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
     out[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+    out[208..216].copy_from_slice(&(witness_off as u64).to_le_bytes());
+    out[216..224].copy_from_slice(&(witness_bytes.len() as u64).to_le_bytes());
     out[240..248].copy_from_slice(&total_len.to_le_bytes());
     out[256..288].copy_from_slice(&symtab_b3);
     out[288..320].copy_from_slice(&meta_b3);
     out[320..352].copy_from_slice(&payload_b3);
     out[352..384].copy_from_slice(&exec_b3);
-    out[384..416].copy_from_slice(&empty_b3);
+    out[384..416].copy_from_slice(&witness_b3);
     out[416..448].copy_from_slice(&empty_b3);
     let hdr_b3 = *blake3::hash(&out[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
     out[480..512].copy_from_slice(&hdr_b3);
 
-    // Self-check structural container integrity via pure #![no_std] noble-verify-core::npkg_core.
-    let view = verify_npkg_structural_bytes(&out).map_err(|err| {
+    // Self-check container structure, embedded provenance, and compact rewrite-trace witness via
+    // pure #![no_std] noble-verify-core.
+    let structural = verify_npkg_structural_bytes(&out).map_err(|err| {
         RecipeRunnerError::new(
             E_RECIPE_RUNNER_FAT_NPKG_INVALID,
             format!("generated fat npkg/v2 failed structural verification: {err}"),
         )
     })?;
-    if view.format() != NpkgContainerFormat::FatMultiIsaV2 || view.fat_slices().len() != 2 {
+    if structural.format() != NpkgContainerFormat::FatMultiIsaV2
+        || structural.fat_slices().len() != 2
+    {
         return Err(RecipeRunnerError::new(
             E_RECIPE_RUNNER_FAT_NPKG_INVALID,
             "generated fat npkg/v2 did not decode as 2-slice FatMultiIsaV2",
         ));
     }
+    let container_view = verify_npkg_container_bytes(
+        &out,
+        &NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: spec_id,
+            expected_exec_text_blake3: *structural.exec_text_blake3(),
+            expected_artifact_blake3: Some(*structural.artifact_blake3()),
+        },
+    )
+    .map_err(|err| {
+        RecipeRunnerError::new(
+            E_RECIPE_RUNNER_FAT_NPKG_INVALID,
+            format!("generated fat npkg/v2 container self-check failed: {err}"),
+        )
+    })?;
+    let parsed_prov = NpkgRecipeProvenanceV1::extract_from_npkg_metadata(
+        container_view.metadata_slice(),
+    )?
+    .ok_or_else(|| {
+        RecipeRunnerError::new(
+            E_RECIPE_RUNNER_FAT_NPKG_INVALID,
+            "generated fat npkg/v2 missing embedded recipe_provenance",
+        )
+    })?;
+    parsed_prov.verify_against_npkg_view(&container_view, &out)?;
+    let parsed_witness = NpkgCompactWitnessV1::from_json_bytes(container_view.witness_slice())?;
+    parsed_witness.verify_against_slice_digest(&x86_slice_b3)?;
 
     Ok(out)
+}
+
+/// Deterministically pack BOTH typed `x86_64-baseline` + `aarch64-neon` lowered kernels into a
+/// canonical v2 fat `.npkg` container with embedded [`NpkgRecipeProvenanceV1`] and compact
+/// [`NpkgCompactWitnessV1::ProvedRewriteTraceWitness`], self-verified via `noble-verify-core`.
+pub fn pack_deterministic_fat_npkg_v2(
+    symbol: &str,
+    x86_kernel_name: &str,
+    aarch64_kernel_name: &str,
+    spec_id_hex: &str,
+    contract_id_hex: &str,
+    abi_id_hex: &str,
+) -> Result<Vec<u8>, RecipeRunnerError> {
+    let default_ssa = default_fat_canonical_ssa_blake3(symbol, x86_kernel_name, aarch64_kernel_name);
+    let default_toolchain = default_fat_toolchain_blake3();
+    pack_deterministic_fat_npkg_v2_with_provenance(&FatNpkgProvenanceParams {
+        symbol,
+        x86_kernel_name,
+        aarch64_kernel_name,
+        spec_id_hex,
+        contract_id_hex,
+        abi_id_hex,
+        canonical_ssa_blake3: &default_ssa,
+        pinned_toolchain_blake3: &default_toolchain,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -795,6 +1049,7 @@ fn execute_transform_raw(
     transform: RecipeTransformKind,
     parent_bytes: &[u8],
     parent_canonical_ssa_blake3: &str,
+    pinned_toolchain_blake3: &str,
     params_canonical_json: &str,
 ) -> Result<(Vec<u8>, String), RecipeRunnerError> {
     match transform {
@@ -878,13 +1133,17 @@ fn execute_transform_raw(
                 contract_id,
                 abi_id,
             } = params;
-            let npkg_bytes = pack_deterministic_fat_npkg_v2(
-                &symbol,
-                &x86_kernel,
-                &aarch64_kernel,
-                &spec_id,
-                &contract_id,
-                &abi_id,
+            let npkg_bytes = pack_deterministic_fat_npkg_v2_with_provenance(
+                &FatNpkgProvenanceParams {
+                    symbol: &symbol,
+                    x86_kernel_name: &x86_kernel,
+                    aarch64_kernel_name: &aarch64_kernel,
+                    spec_id_hex: &spec_id,
+                    contract_id_hex: &contract_id,
+                    abi_id_hex: &abi_id,
+                    canonical_ssa_blake3: parent_canonical_ssa_blake3,
+                    pinned_toolchain_blake3,
+                },
             )?;
             Ok((npkg_bytes, parent_canonical_ssa_blake3.to_string()))
         }
@@ -924,6 +1183,7 @@ pub fn execute_recipe(
         recipe.transform,
         parent_bytes,
         &recipe.parent_canonical_ssa_blake3,
+        &recipe.pinned_toolchain_blake3,
         &recipe.params_canonical_json,
     )?;
 
@@ -1124,6 +1384,7 @@ pub fn replay_standing_branch(
             *transform,
             new_parent.nssa_source.as_bytes(),
             &new_id.canonical_ssa_blake3,
+            pinned_toolchain_blake3,
             params_canonical_json,
         )?;
         let output_blake3 = blake3::hash(&output_bytes).to_hex().to_string();

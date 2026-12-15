@@ -39,22 +39,28 @@ use noble_pcc::pqc_lms::{
     encode_hex, verify_lms_signature, LmsPublicKey, LmsSignature, LmsTreeHeight,
     LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
-#[cfg(feature = "std")]
-use noble_verify_core::npkg_core::verify_npkg_structural_bytes;
 use noble_verify_core::npkg_core::{
     canonical_npkg_lms_signing_message as core_canonical_npkg_lms_signing_message,
-    NpkgFatLayoutMode, NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
+    verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgFatLayoutMode,
+    NpkgLmsSigningInputs as CoreNpkgLmsSigningInputs,
 };
 pub use noble_verify_core::npkg_core::{
     NpkgAuthVerdict, NpkgContainerFormat, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,
     NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgFatSliceRecord, NpkgFlatSymbolEntry,
     NpkgStructuralView,
 };
+pub use noble_verify_core::npkg_recipe::{
+    diff_npkg_provenance, evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind,
+    NpkgCompactWitnessTrustRole, NpkgCompactWitnessV1, NpkgRecipeError, NpkgRecipeProvenanceV1,
+    NpkgSemanticDiff, NpkgSliceRecipeEntry, NpkgSliceSemanticDiff, NpkgUpgradeDecision,
+    E_NPKG_RECIPE_DIGEST_MISMATCH, E_NPKG_RECIPE_MISSING_FIELD, E_NPKG_RECIPE_SLICE_MISMATCH,
+    E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+};
 pub use noble_verify_core::ports::{
     ArtifactByteSourcePort, HashKernelPort, LmsVerifierPort, MonotonicClockPort, NpkgVerifierPort,
     RustHashKernel, RustLmsVerifier, RustNpkgVerifier,
 };
-use noble_verify_core::pqc_lms::ct_root_eq;
+use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex as core_encode_hex};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "std")]
@@ -1502,6 +1508,155 @@ pub fn load_npkg_bytes_from_source<S: ArtifactByteSourcePort, H: HashKernelPort>
         ));
     }
     Ok(raw)
+}
+
+/// Result of fail-closed `.npkg` provenance verification and semantic upgrade-gate evaluation
+/// across an `(old_npkg, new_npkg)` upgrade pair before any `mmap(PROT_EXEC)` or bare-metal W^X
+/// hot-swap.
+///
+/// Strictly ZERO `Deserialize` and ZERO `Default`: constructed solely by
+/// [`evaluate_npkg_upgrade_compatibility`] or [`require_hotswap_compatible_npkg_upgrade`].
+/// Note: passing this upgrade gate proves semantic/contract upgrade compatibility ONLY — it does
+/// NOT grant execution admission without full consumer authentication + verified admission receipt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpkgUpgradeCheckReport {
+    pub diff: NpkgSemanticDiff,
+    pub decision: NpkgUpgradeDecision,
+    pub old_provenance_blake3: String,
+    pub new_provenance_blake3: String,
+}
+
+fn map_npkg_core_err_for_upgrade(err: NpkgCoreError, label: &str) -> NpkgRecipeError {
+    let code = match err.kind {
+        NpkgCoreErrorKind::SliceHashMismatch
+        | NpkgCoreErrorKind::SectionHashMismatch
+        | NpkgCoreErrorKind::HeaderHashMismatch
+        | NpkgCoreErrorKind::ArtifactHashMismatch
+        | NpkgCoreErrorKind::ExecTextHashMismatch => E_NPKG_RECIPE_SLICE_MISMATCH,
+        NpkgCoreErrorKind::TooShort
+        | NpkgCoreErrorKind::TooLarge
+        | NpkgCoreErrorKind::BadMagic
+        | NpkgCoreErrorKind::BadVersion
+        | NpkgCoreErrorKind::UnknownFlags
+        | NpkgCoreErrorKind::NonZeroReserved
+        | NpkgCoreErrorKind::FlagMismatch
+        | NpkgCoreErrorKind::LengthMismatch
+        | NpkgCoreErrorKind::BadSymtab
+        | NpkgCoreErrorKind::SectionOob
+        | NpkgCoreErrorKind::Unaligned
+        | NpkgCoreErrorKind::Overlap
+        | NpkgCoreErrorKind::PaddingTamper
+        | NpkgCoreErrorKind::BadSymbol
+        | NpkgCoreErrorKind::SymbolForged
+        | NpkgCoreErrorKind::DuplicateSymbol
+        | NpkgCoreErrorKind::UnknownIsa
+        | NpkgCoreErrorKind::InvalidFat
+        | NpkgCoreErrorKind::DuplicateIsaProfile
+        | NpkgCoreErrorKind::SpecIdMismatch
+        | NpkgCoreErrorKind::LmsSignatureInvalid => err.code,
+    };
+    NpkgRecipeError::new(code, format!("{label} [{}]: {}", err.code, err.message))
+}
+
+fn verify_and_extract_npkg_provenance(
+    raw_npkg: &[u8],
+    label: &str,
+) -> Result<NpkgRecipeProvenanceV1, NpkgRecipeError> {
+    let structural = verify_npkg_structural_bytes(raw_npkg)
+        .map_err(|err| map_npkg_core_err_for_upgrade(err, label))?;
+    let view = verify_npkg_container_bytes(
+        raw_npkg,
+        &NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: *structural.spec_id(),
+            expected_exec_text_blake3: *structural.exec_text_blake3(),
+            expected_artifact_blake3: Some(*structural.artifact_blake3()),
+        },
+    )
+    .map_err(|err| map_npkg_core_err_for_upgrade(err, label))?;
+
+    let prov = NpkgRecipeProvenanceV1::extract_from_npkg_metadata(view.metadata_slice())?
+        .ok_or_else(|| {
+            NpkgRecipeError::new(
+                E_NPKG_RECIPE_MISSING_FIELD,
+                format!("{label} lacks required embedded `recipe_provenance` in .npkg metadata"),
+            )
+        })?;
+    prov.verify_against_npkg_view(&view, raw_npkg)?;
+
+    let header_contract_hex = core_encode_hex(view.contract_id());
+    if header_contract_hex != prov.package_recipe.expected_contract_id {
+        return Err(NpkgRecipeError::new(
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+            format!(
+                "{label} container header contract_id `{header_contract_hex}` disagrees with embedded provenance expected_contract_id `{}`",
+                prov.package_recipe.expected_contract_id
+            ),
+        ));
+    }
+
+    Ok(prov)
+}
+
+/// Pure `#![no_std]` + `alloc` fail-closed `.npkg` upgrade compatibility evaluator.
+///
+/// 1. Structurally verifies BOTH `old_npkg` and `new_npkg` via [`verify_npkg_structural_bytes`]
+///    and constructs bound [`NpkgContainerView`]s.
+/// 2. Extracts and cryptographically verifies embedded [`NpkgRecipeProvenanceV1`] against each
+///    container view (failing closed if either lacks embedded provenance, has a tampered digest,
+///    or disagrees with any executable / `NFAT` slice).
+/// 3. Computes [`diff_npkg_provenance`] and [`evaluate_npkg_upgrade_gate`] against
+///    `required_caller_contract_id`, failing closed with [`E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE`]
+///    on any contract-breaking upgrade or stale caller pin.
+pub fn evaluate_npkg_upgrade_compatibility(
+    old_npkg: &[u8],
+    new_npkg: &[u8],
+    required_caller_contract_id: &str,
+) -> Result<NpkgUpgradeCheckReport, NpkgRecipeError> {
+    let old_prov = verify_and_extract_npkg_provenance(old_npkg, "old_npkg")?;
+    let new_prov = verify_and_extract_npkg_provenance(new_npkg, "new_npkg")?;
+    let diff = diff_npkg_provenance(&old_prov, &new_prov)?;
+    let decision = evaluate_npkg_upgrade_gate(required_caller_contract_id, &old_prov, &new_prov)?;
+    Ok(NpkgUpgradeCheckReport {
+        diff,
+        decision,
+        old_provenance_blake3: old_prov.provenance_blake3,
+        new_provenance_blake3: new_prov.provenance_blake3,
+    })
+}
+
+/// Strict `#![no_std]` + `alloc` hot-swap gate enforced BEFORE any `mmap(PROT_EXEC)` or
+/// bare-metal W^X slot commit.
+///
+/// Admits ONLY [`NpkgUpgradeDecision::ReuseCachedNoReprove`] or
+/// [`NpkgUpgradeDecision::HotSwapCallersUnaffected`]; fails closed with
+/// [`E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE`] on [`NpkgUpgradeDecision::ReverifyTargetAbiOnly`],
+/// contract mismatch, missing provenance, or any 1-bit slice/metadata tamper.
+pub fn require_hotswap_compatible_npkg_upgrade(
+    old_npkg: &[u8],
+    new_npkg: &[u8],
+    required_caller_contract_id: &str,
+) -> Result<NpkgUpgradeCheckReport, NpkgRecipeError> {
+    let report =
+        evaluate_npkg_upgrade_compatibility(old_npkg, new_npkg, required_caller_contract_id)?;
+    match &report.decision {
+        NpkgUpgradeDecision::ReuseCachedNoReprove {
+            canonical_ssa_blake3: _,
+        }
+        | NpkgUpgradeDecision::HotSwapCallersUnaffected {
+            contract_id: _,
+            abi_id: _,
+        } => Ok(report),
+        NpkgUpgradeDecision::ReverifyTargetAbiOnly {
+            contract_id,
+            old_abi_id,
+            new_abi_id,
+        } => Err(NpkgRecipeError::new(
+            E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE,
+            format!(
+                "hot-swap rejected before mmap(PROT_EXEC): target ABI changed `{old_abi_id}` -> `{new_abi_id}` under contract `{contract_id}`; target ABI reverification required"
+            ),
+        )),
+    }
 }
 
 #[cfg(feature = "std")]

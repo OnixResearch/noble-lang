@@ -8,12 +8,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use noble_verify_core::npkg_core::{
     NpkgCoreIsaProfile, NFAT_PAYLOAD_HEADER_SIZE, NFAT_PAYLOAD_MAGIC, NFAT_SLICE_RECORD_SIZE,
-    NPKG_FLAG_ELF_DYN, NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_HEADER_HASH_COVERED,
-    NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE, NPKG_SYMTAB_ENTRY_SIZE,
-    NPKG_VERSION, NPKG_VERSION_V2,
+    NPKG_FLAG_ELF_DYN, NPKG_FLAG_FAT_MULTI_ISA, NPKG_FLAG_HAS_EXEC_TEXT, NPKG_FLAG_HAS_WITNESS,
+    NPKG_HEADER_HASH_COVERED, NPKG_HEADER_SIZE, NPKG_MAGIC, NPKG_MAGIC_V2, NPKG_PAGE_SIZE,
+    NPKG_SYMTAB_ENTRY_SIZE, NPKG_VERSION, NPKG_VERSION_V2,
 };
+use noble_verify_core::npkg_recipe::{
+    NpkgCompactWitnessKind, NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgSliceRecipeEntry,
+    MANTLE_CASTORE_ROOT_PREFIX,
+};
+use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_core::recipe::{
-    NobleRecipeV1, NobleRecipeV1Params, RecipeTransformKind,
+    alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, NobleRecipeV1,
+    NobleRecipeV1Params, RecipeTransformKind,
 };
 use serde_json::Value;
 
@@ -157,7 +163,7 @@ fn noble_version_json_and_text_report_identity_and_pqc_posture() {
     let schemas = json["frozen_schemas"]
         .as_array()
         .expect("frozen_schemas array");
-    assert_eq!(schemas.len(), 7);
+    assert_eq!(schemas.len(), 9);
 
     let text_out = Command::new(noble_bin())
         .arg("version")
@@ -182,7 +188,7 @@ fn noble_schemas_json_validates_all_six_frozen_golden_fixtures() {
     );
     let json: Value = serde_json::from_slice(&out.stdout).expect("valid schemas JSON");
     assert_eq!(json["all_golden_fixtures_valid"], true);
-    assert_eq!(json["schema_count"], 7);
+    assert_eq!(json["schema_count"], 9);
     let rows = json["schemas"].as_array().expect("schemas array");
     let names: Vec<&str> = rows
         .iter()
@@ -198,6 +204,8 @@ fn noble_schemas_json_validates_all_six_frozen_golden_fixtures() {
             "mantle-store-state-v2",
             "noble-mantle-output-pathinfo/v1",
             "noble-recipe/v1",
+            "noble-npkg-recipe-provenance/v1",
+            "noble-npkg-compact-witness/v1",
         ]
     );
     for row in rows {
@@ -712,6 +720,584 @@ fn noble_recipe_cutoff_evaluates_all_four_semantic_early_cutoff_branches() {
     assert_eq!(j4["decision"], "full_reverify_required");
     assert_eq!(j4["skip_lean_source_proof"], false);
     assert_eq!(j4["skip_caller_reverify"], false);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn assemble_fat_npkg_v2_with_optional_witness(
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    metadata: &[u8],
+    x86_slice: &[u8],
+    arm_slice: &[u8],
+    witness: Option<&[u8]>,
+) -> Vec<u8> {
+    let nfat = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Baseline, x86_slice),
+        (NpkgCoreIsaProfile::Aarch64Neon, arm_slice),
+    ]);
+    let mut exec_text = vec![0u8; 4096 + 8];
+    exec_text[0..4].copy_from_slice(&[0x90, 0x90, 0x90, 0xc3]);
+    exec_text[4096..4104].copy_from_slice(&[0x1f, 0x20, 0x03, 0xd5, 0xc0, 0x03, 0x5f, 0xd6]);
+
+    let mut symtab = Vec::with_capacity(NPKG_SYMTAB_ENTRY_SIZE * 2);
+    symtab.extend_from_slice(&make_symtab_entry("noble_k", 0, 4, 8, "x86_64-baseline"));
+    symtab.extend_from_slice(&make_symtab_entry("noble_k", 4096, 8, 8, "aarch64-neon"));
+
+    let mut out = vec![0u8; NPKG_HEADER_SIZE];
+    let symtab_off = out.len() as u64;
+    out.extend_from_slice(&symtab);
+    let metadata_off = align_up(out.len(), 8);
+    out.resize(metadata_off, 0);
+    out.extend_from_slice(metadata);
+    let exec_text_off = align_up(out.len(), NPKG_PAGE_SIZE as usize);
+    out.resize(exec_text_off, 0);
+    out.extend_from_slice(&exec_text);
+    let payload_off = align_up(out.len(), NPKG_PAGE_SIZE as usize);
+    out.resize(payload_off, 0);
+    out.extend_from_slice(&nfat);
+
+    let (witness_off, witness_len, witness_b3, extra_witness_flag) = match witness {
+        Some(w) if !w.is_empty() => {
+            let off = align_up(out.len(), 8);
+            out.resize(off, 0);
+            out.extend_from_slice(w);
+            (
+                off as u64,
+                w.len() as u64,
+                *blake3::hash(w).as_bytes(),
+                NPKG_FLAG_HAS_WITNESS,
+            )
+        }
+        _ => (0u64, 0u64, *blake3::hash(&[]).as_bytes(), 0u32),
+    };
+
+    let total_len = out.len() as u64;
+    let flags =
+        NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_DYN | NPKG_FLAG_FAT_MULTI_ISA | extra_witness_flag;
+    let payload_b3 = *blake3::hash(&nfat).as_bytes();
+    let symtab_b3 = *blake3::hash(&symtab).as_bytes();
+    let meta_b3 = *blake3::hash(metadata).as_bytes();
+    let exec_b3 = *blake3::hash(&exec_text).as_bytes();
+    let empty_b3 = *blake3::hash(&[]).as_bytes();
+
+    out[0..8].copy_from_slice(&NPKG_MAGIC_V2);
+    out[8..12].copy_from_slice(&NPKG_VERSION_V2.to_le_bytes());
+    out[12..16].copy_from_slice(&flags.to_le_bytes());
+    out[16..48].copy_from_slice(&spec_id);
+    out[48..80].copy_from_slice(&contract_id);
+    out[80..112].copy_from_slice(&abi_id);
+    out[112..144].copy_from_slice(&payload_b3);
+    out[144..152].copy_from_slice(&symtab_off.to_le_bytes());
+    out[152..156].copy_from_slice(&2u32.to_le_bytes());
+    out[156..160].copy_from_slice(&(NPKG_SYMTAB_ENTRY_SIZE as u32).to_le_bytes());
+    out[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+    out[168..176].copy_from_slice(&(metadata.len() as u64).to_le_bytes());
+    out[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+    out[184..192].copy_from_slice(&(nfat.len() as u64).to_le_bytes());
+    out[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+    out[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+    out[208..216].copy_from_slice(&witness_off.to_le_bytes());
+    out[216..224].copy_from_slice(&witness_len.to_le_bytes());
+    out[240..248].copy_from_slice(&total_len.to_le_bytes());
+    out[256..288].copy_from_slice(&symtab_b3);
+    out[288..320].copy_from_slice(&meta_b3);
+    out[320..352].copy_from_slice(&payload_b3);
+    out[352..384].copy_from_slice(&exec_b3);
+    out[384..416].copy_from_slice(&witness_b3);
+    out[416..448].copy_from_slice(&empty_b3);
+    let hdr_b3 = *blake3::hash(&out[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    out[480..512].copy_from_slice(&hdr_b3);
+    out
+}
+
+fn build_provenanced_cli_npkg(
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    canonical_ssa_blake3: &str,
+    toolchain_blake3: &str,
+    x86_slice: &[u8],
+    arm_slice: &[u8],
+    witness_bytes: Option<&[u8]>,
+) -> (Vec<u8>, NpkgRecipeProvenanceV1) {
+    let contract_hex = encode_hex(&contract_id);
+    let abi_hex = encode_hex(&abi_id);
+    let nfat = build_nfat_payload(&[
+        (NpkgCoreIsaProfile::X86_64Baseline, x86_slice),
+        (NpkgCoreIsaProfile::Aarch64Neon, arm_slice),
+    ]);
+    let rule_hash = h(b"noble-rewrite-rule/v1:NobleRewriteTrace.ruleShiftByOneCompact");
+
+    let x86_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canonical_ssa_blake3.to_string(),
+        parent_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        parent_contract_id: contract_hex.clone(),
+        parent_abi_id: abi_hex.clone(),
+        pinned_toolchain_blake3: toolchain_blake3.to_string(),
+        transform: RecipeTransformKind::LowerX86Regalloc,
+        rule_hashes: vec![rule_hash.clone()],
+        params_canonical_json: r#"{"kernel":"x86_64_cap_attenuate"}"#.to_string(),
+        expected_output_blake3: blake3::hash(x86_slice).to_hex().to_string(),
+        expected_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        expected_contract_id: contract_hex.clone(),
+        expected_abi_id: abi_hex.clone(),
+    })
+    .expect("x86 recipe");
+
+    let arm_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canonical_ssa_blake3.to_string(),
+        parent_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        parent_contract_id: contract_hex.clone(),
+        parent_abi_id: abi_hex.clone(),
+        pinned_toolchain_blake3: toolchain_blake3.to_string(),
+        transform: RecipeTransformKind::LowerAarch64Lap,
+        rule_hashes: Vec::new(),
+        params_canonical_json: r#"{"kernel":"a64_cap_attenuate"}"#.to_string(),
+        expected_output_blake3: blake3::hash(arm_slice).to_hex().to_string(),
+        expected_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        expected_contract_id: contract_hex.clone(),
+        expected_abi_id: abi_hex.clone(),
+    })
+    .expect("arm recipe");
+
+    let pkg_recipe = NobleRecipeV1::build(NobleRecipeV1Params {
+        parent_blake3: canonical_ssa_blake3.to_string(),
+        parent_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        parent_contract_id: contract_hex.clone(),
+        parent_abi_id: abi_hex.clone(),
+        pinned_toolchain_blake3: toolchain_blake3.to_string(),
+        transform: RecipeTransformKind::PackFatNpkgV2,
+        rule_hashes: vec![rule_hash],
+        params_canonical_json: r#"{"symbol":"noble_k"}"#.to_string(),
+        expected_output_blake3: blake3::hash(&nfat).to_hex().to_string(),
+        expected_canonical_ssa_blake3: canonical_ssa_blake3.to_string(),
+        expected_contract_id: contract_hex,
+        expected_abi_id: abi_hex,
+    })
+    .expect("pkg recipe");
+
+    let s_x86 = NpkgSliceRecipeEntry::new(
+        "x86_64-baseline",
+        blake3::hash(x86_slice).to_hex().to_string(),
+        x86_slice.len() as u64,
+        x86_recipe,
+    )
+    .expect("x86 slice");
+    let s_arm = NpkgSliceRecipeEntry::new(
+        "aarch64-neon",
+        blake3::hash(arm_slice).to_hex().to_string(),
+        arm_slice.len() as u64,
+        arm_recipe,
+    )
+    .expect("arm slice");
+
+    let prov = NpkgRecipeProvenanceV1::build(pkg_recipe, vec![s_x86, s_arm]).expect("build prov");
+    let meta = format!(
+        "{{\"schema\":\"npkg-fat-metadata/v1\",\"recipe_provenance\":{}}}",
+        prov.to_canonical_json()
+    );
+    let npkg = assemble_fat_npkg_v2_with_optional_witness(
+        spec_id,
+        contract_id,
+        abi_id,
+        meta.as_bytes(),
+        x86_slice,
+        arm_slice,
+        witness_bytes,
+    );
+    (npkg, prov)
+}
+
+#[test]
+fn noble_npkg_diff_handles_alpha_identical_contract_mismatch_and_tamper_controls() {
+    let dir = fresh_temp_dir("npkg-diff");
+    let spec_id = *blake3::hash(b"cli-npkg-diff/spec").as_bytes();
+    let contract_v1 = *blake3::hash(b"cli-npkg-diff/contract/v1").as_bytes();
+    let contract_v2 = *blake3::hash(b"cli-npkg-diff/contract/v2-break").as_bytes();
+    let abi_id = *blake3::hash(b"cli-npkg-diff/abi/v1").as_bytes();
+    let tc = h(b"cli-npkg-diff/toolchain");
+
+    let src_v1 = "fn k(%a: u64, %b: u64) -> u64 {\n  %t = i64.add %a, %b\n  ret %t\n}\n";
+    let src_alpha = alpha_rename_nssa_ident(src_v1, "%t", "%sum").expect("alpha-rename");
+    let canon_v1 = compute_alpha_canonical_ssa_blake3(src_v1);
+    let canon_alpha = compute_alpha_canonical_ssa_blake3(&src_alpha);
+    assert_eq!(canon_v1, canon_alpha);
+
+    let x86 = b"\x7fELF-NOBLE-X86-diff-v1";
+    let arm = b"\x7fELF-NOBLE-A64-diff-v1";
+    let (pkg_old, _) =
+        build_provenanced_cli_npkg(spec_id, contract_v1, abi_id, &canon_v1, &tc, x86, arm, None);
+    let (pkg_alpha, _) =
+        build_provenanced_cli_npkg(spec_id, contract_v1, abi_id, &canon_alpha, &tc, x86, arm, None);
+    let (pkg_break, _) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_v2,
+        abi_id,
+        &h(b"cli-npkg-diff/ssa-v2"),
+        &tc,
+        b"\x7fELF-NOBLE-X86-diff-v2",
+        arm,
+        None,
+    );
+
+    let old_path = dir.join("old.npkg");
+    let alpha_path = dir.join("alpha.npkg");
+    let break_path = dir.join("break.npkg");
+    let tamper_path = dir.join("tampered.npkg");
+    fs::write(&old_path, &pkg_old).expect("write old");
+    fs::write(&alpha_path, &pkg_alpha).expect("write alpha");
+    fs::write(&break_path, &pkg_break).expect("write break");
+    let mut tampered = pkg_alpha.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0x01;
+    fs::write(&tamper_path, &tampered).expect("write tampered");
+
+    // 1. Alpha-identical diff -> ReuseCachedNoReprove, execution_admitted: false
+    let out_alpha = Command::new(noble_bin())
+        .args(["npkg", "diff", "--old"])
+        .arg(&old_path)
+        .args(["--new"])
+        .arg(&alpha_path)
+        .args(["--required-contract-id", &encode_hex(&contract_v1), "--json"])
+        .output()
+        .expect("run noble npkg diff alpha");
+    assert!(
+        out_alpha.status.success(),
+        "npkg diff alpha failed: {}",
+        String::from_utf8_lossy(&out_alpha.stderr)
+    );
+    let ja: Value = serde_json::from_slice(&out_alpha.stdout).expect("valid alpha diff JSON");
+    assert_eq!(ja["upgrade_decision"], "reuse_cached_no_reprove");
+    assert_eq!(ja["upgrade_decision_variant"], "ReuseCachedNoReprove");
+    assert_eq!(ja["compatible"], true);
+    assert_eq!(ja["hotswap_compatible"], true);
+    assert_eq!(ja["callers_affected"], false);
+    assert_eq!(ja["execution_admitted"], false);
+
+    // 2. Contract mismatch -> non-zero exit + E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE + honest JSON
+    let out_break = Command::new(noble_bin())
+        .args(["npkg", "diff", "--old"])
+        .arg(&old_path)
+        .args(["--new"])
+        .arg(&break_path)
+        .arg("--json")
+        .output()
+        .expect("run noble npkg diff break");
+    assert!(!out_break.status.success(), "contract break must exit non-zero");
+    assert!(
+        String::from_utf8_lossy(&out_break.stderr).contains("E_NPKG_UPGRADE_CONTRACT_INCOMPATIBLE"),
+        "expected contract incompatibility code, got: {}",
+        String::from_utf8_lossy(&out_break.stderr)
+    );
+    let jb: Value = serde_json::from_slice(&out_break.stdout).expect("valid break diff JSON");
+    assert_eq!(jb["compatible"], false);
+    assert_eq!(jb["hotswap_compatible"], false);
+    assert_eq!(jb["execution_admitted"], false);
+
+    // 3. Tampered .npkg -> non-zero fail-closed exit
+    let out_tamper = Command::new(noble_bin())
+        .args(["npkg", "diff", "--old"])
+        .arg(&old_path)
+        .args(["--new"])
+        .arg(&tamper_path)
+        .output()
+        .expect("run noble npkg diff tampered");
+    assert!(!out_tamper.status.success(), "tampered npkg must fail closed");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn noble_npkg_reproduce_matches_original_and_alpha_renamed_source_and_rejects_wrong_source() {
+    let dir = fresh_temp_dir("npkg-reproduce");
+    let spec_id = *blake3::hash(b"cli-npkg-repro/spec").as_bytes();
+    let contract_id = *blake3::hash(b"cli-npkg-repro/contract").as_bytes();
+    let abi_id = *blake3::hash(b"cli-npkg-repro/abi").as_bytes();
+    let tc = h(b"cli-npkg-repro/toolchain");
+    let wrong_tc = h(b"cli-npkg-repro/wrong-toolchain");
+
+    let src = "fn qr(%a: u64, %b: u64) -> u64 {\n  %tmp = i64.add %a, %b\n  %res = i64.xor %tmp, %b\n  ret %res\n}\n";
+    let src_alpha = alpha_rename_nssa_ident(src, "%tmp", "%sum").expect("alpha-rename");
+    let src_wrong = "fn qr(%a: u64, %b: u64) -> u64 {\n  %tmp = i64.sub %a, %b\n  ret %tmp\n}\n";
+    let canon = compute_alpha_canonical_ssa_blake3(src);
+
+    let (pkg, prov) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_id,
+        abi_id,
+        &canon,
+        &tc,
+        b"\x7fELF-NOBLE-X86-repro",
+        b"\x7fELF-NOBLE-A64-repro",
+        None,
+    );
+
+    let pkg_path = dir.join("kernel.npkg");
+    let src_path = dir.join("kernel.nssa");
+    let alpha_path = dir.join("kernel_alpha.nssa");
+    let wrong_path = dir.join("kernel_wrong.nssa");
+    fs::write(&pkg_path, &pkg).expect("write pkg");
+    fs::write(&src_path, src).expect("write src");
+    fs::write(&alpha_path, &src_alpha).expect("write alpha");
+    fs::write(&wrong_path, src_wrong).expect("write wrong");
+
+    // 1. Exact matching source + toolchain -> matched: true, execution_admitted: false
+    let out_ok = Command::new(noble_bin())
+        .args(["npkg", "reproduce", "--npkg"])
+        .arg(&pkg_path)
+        .args(["--source"])
+        .arg(&src_path)
+        .args(["--toolchain-blake3", &tc, "--json"])
+        .output()
+        .expect("run npkg reproduce ok");
+    assert!(
+        out_ok.status.success(),
+        "npkg reproduce failed: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let jok: Value = serde_json::from_slice(&out_ok.stdout).expect("valid reproduce JSON");
+    assert_eq!(jok["matched"], true);
+    assert_eq!(jok["provenance_blake3_matched"], true);
+    assert_eq!(jok["expected_provenance_blake3"], prov.provenance_blake3);
+    assert_eq!(jok["reproduced_provenance_blake3"], prov.provenance_blake3);
+    assert_eq!(jok["execution_admitted"], false);
+    assert_eq!(jok["slices"].as_array().expect("slices").len(), 2);
+
+    // 2. Alpha-renamed source reproduces identically!
+    let out_alpha = Command::new(noble_bin())
+        .args(["npkg", "reproduce", "--npkg"])
+        .arg(&pkg_path)
+        .args(["--source"])
+        .arg(&alpha_path)
+        .args(["--toolchain-blake3", &tc, "--json"])
+        .output()
+        .expect("run npkg reproduce alpha");
+    assert!(
+        out_alpha.status.success(),
+        "npkg reproduce alpha failed: {}",
+        String::from_utf8_lossy(&out_alpha.stderr)
+    );
+    let jalpha: Value = serde_json::from_slice(&out_alpha.stdout).expect("valid alpha repro JSON");
+    assert_eq!(jalpha["matched"], true);
+    assert_eq!(jalpha["provenance_blake3_matched"], true);
+    assert_eq!(jalpha["execution_admitted"], false);
+
+    // 3. Wrong (semantically different) source -> exits non-zero, matched: false
+    let out_wrong = Command::new(noble_bin())
+        .args(["npkg", "reproduce", "--npkg"])
+        .arg(&pkg_path)
+        .args(["--source"])
+        .arg(&wrong_path)
+        .args(["--toolchain-blake3", &tc, "--json"])
+        .output()
+        .expect("run npkg reproduce wrong source");
+    assert!(!out_wrong.status.success(), "wrong source must exit non-zero");
+    assert!(
+        String::from_utf8_lossy(&out_wrong.stderr).contains("E_NPKG_REPRODUCE_SOURCE_MISMATCH"),
+        "expected source mismatch code, got: {}",
+        String::from_utf8_lossy(&out_wrong.stderr)
+    );
+    let jw: Value = serde_json::from_slice(&out_wrong.stdout).expect("valid wrong repro JSON");
+    assert_eq!(jw["matched"], false);
+    assert_eq!(jw["source_canonical_ssa_matched"], false);
+    assert_eq!(jw["execution_admitted"], false);
+
+    // 4. Wrong toolchain -> exits non-zero, E_RECIPE_TOOLCHAIN_MISMATCH
+    let out_tc = Command::new(noble_bin())
+        .args(["npkg", "reproduce", "--npkg"])
+        .arg(&pkg_path)
+        .args(["--source"])
+        .arg(&src_path)
+        .args(["--toolchain-blake3", &wrong_tc, "--json"])
+        .output()
+        .expect("run npkg reproduce wrong tc");
+    assert!(!out_tc.status.success(), "wrong toolchain must exit non-zero");
+    assert!(
+        String::from_utf8_lossy(&out_tc.stderr).contains("E_RECIPE_TOOLCHAIN_MISMATCH"),
+        "expected toolchain mismatch code, got: {}",
+        String::from_utf8_lossy(&out_tc.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn noble_npkg_inspect_witness_verifies_compact_witness_and_rejects_tamper_fail_closed() {
+    let dir = fresh_temp_dir("npkg-inspect-witness");
+    let spec_id = *blake3::hash(b"cli-npkg-witness/spec").as_bytes();
+    let contract_id = *blake3::hash(b"cli-npkg-witness/contract").as_bytes();
+    let abi_id = *blake3::hash(b"cli-npkg-witness/abi").as_bytes();
+    let tc = h(b"cli-npkg-witness/toolchain");
+    let canon = h(b"cli-npkg-witness/ssa");
+
+    let x86_slice = b"\x7fELF-NOBLE-X86-witness-slice-bytes";
+    let arm_slice = b"\x7fELF-NOBLE-A64-witness-slice-bytes";
+    let x86_b3 = blake3::hash(x86_slice).to_hex().to_string();
+
+    // 1. Valid ProvedRewriteTraceWitness bound to x86_64-baseline slice
+    let trace_witness = NpkgCompactWitnessV1::build(
+        NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
+            base_slice_blake3: h(b"base-slice"),
+            optimized_slice_blake3: x86_b3.clone(),
+            base_receipt_blake3: h(b"base-receipt"),
+            rule_hashes: vec![h(b"noble-rewrite-rule/v1:NobleRewriteTrace.ruleShiftByOneCompact")],
+            rule_offsets: vec![0u32],
+            ct_checked_final_program: true,
+            step_bound_non_increasing: true,
+            byte_len_before: x86_slice.len() as u32,
+            byte_len_after: x86_slice.len() as u32,
+        },
+    )
+    .expect("build trace witness");
+    let trace_json = trace_witness.to_canonical_json();
+
+    let (pkg_trace, _) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_id,
+        abi_id,
+        &canon,
+        &tc,
+        x86_slice,
+        arm_slice,
+        Some(trace_json.as_bytes()),
+    );
+    let trace_path = dir.join("with_trace.npkg");
+    fs::write(&trace_path, &pkg_trace).expect("write trace npkg");
+
+    let out_trace = Command::new(noble_bin())
+        .args(["npkg", "inspect-witness", "--npkg"])
+        .arg(&trace_path)
+        .arg("--json")
+        .output()
+        .expect("inspect trace witness");
+    assert!(
+        out_trace.status.success(),
+        "inspect-witness trace failed: {}",
+        String::from_utf8_lossy(&out_trace.stderr)
+    );
+    let jt: Value = serde_json::from_slice(&out_trace.stdout).expect("valid trace witness JSON");
+    assert_eq!(jt["witness_kind"], "proved_rewrite_trace_witness");
+    assert_eq!(jt["witness_kind_variant"], "ProvedRewriteTraceWitness");
+    assert_eq!(jt["trust_role"], "transport_pointer_or_trace_only");
+    assert_eq!(jt["execution_admitted"], false);
+    assert_eq!(jt["slice_binding_verified"], true);
+    assert_eq!(jt["bound_slice_isa"], "x86_64-baseline");
+    assert_eq!(jt["bound_slice_blake3"], x86_b3);
+    assert_eq!(jt["provenance_present"], true);
+
+    // 2. Valid ChunkedCastoreManifestRef compact witness
+    let chunked_witness = NpkgCompactWitnessV1::build(
+        NpkgCompactWitnessKind::ChunkedCastoreManifestRef {
+            full_proof_blake3: h(b"full-proof"),
+            manifest_castore_root: format!("{MANTLE_CASTORE_ROOT_PREFIX}{}", h(b"manifest-root")),
+            chunk_count: 16,
+            total_logical_bytes: 2_097_152,
+            shared_base_chunks: 14,
+        },
+    )
+    .expect("build chunked witness");
+    let chunked_json = chunked_witness.to_canonical_json();
+    let (pkg_chunked, _) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_id,
+        abi_id,
+        &canon,
+        &tc,
+        x86_slice,
+        arm_slice,
+        Some(chunked_json.as_bytes()),
+    );
+    let chunked_path = dir.join("with_chunked.npkg");
+    fs::write(&chunked_path, &pkg_chunked).expect("write chunked npkg");
+
+    let out_chunked = Command::new(noble_bin())
+        .args(["npkg", "inspect-witness", "--npkg"])
+        .arg(&chunked_path)
+        .arg("--json")
+        .output()
+        .expect("inspect chunked witness");
+    assert!(
+        out_chunked.status.success(),
+        "inspect-witness chunked failed: {}",
+        String::from_utf8_lossy(&out_chunked.stderr)
+    );
+    let jc: Value = serde_json::from_slice(&out_chunked.stdout).expect("valid chunked JSON");
+    assert_eq!(jc["witness_kind"], "chunked_castore_manifest_ref");
+    assert_eq!(jc["trust_role"], "transport_pointer_or_trace_only");
+    assert_eq!(jc["execution_admitted"], false);
+    assert_eq!(jc["full_witness_reference_bytes"], 2_097_152);
+    assert!(jc["compact_witness_bytes"].as_u64().expect("bytes") < 2048);
+
+    // 3. Negative control A: tampered witness_blake3 (re-sealed container) -> E_NPKG_WITNESS_DIGEST_MISMATCH
+    let mut bad_chars: Vec<char> = trace_witness.witness_blake3.chars().collect();
+    bad_chars[0] = if bad_chars[0] == '0' { '1' } else { '0' };
+    let bad_hex: String = bad_chars.into_iter().collect();
+    let tampered_witness_json = trace_json.replace(&trace_witness.witness_blake3, &bad_hex);
+    let (pkg_bad_digest, _) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_id,
+        abi_id,
+        &canon,
+        &tc,
+        x86_slice,
+        arm_slice,
+        Some(tampered_witness_json.as_bytes()),
+    );
+    let bad_digest_path = dir.join("bad_witness_digest.npkg");
+    fs::write(&bad_digest_path, &pkg_bad_digest).expect("write bad digest npkg");
+    let out_bad_digest = Command::new(noble_bin())
+        .args(["npkg", "inspect-witness", "--npkg"])
+        .arg(&bad_digest_path)
+        .output()
+        .expect("inspect tampered witness digest");
+    assert!(!out_bad_digest.status.success(), "tampered witness digest must fail closed");
+    assert!(
+        String::from_utf8_lossy(&out_bad_digest.stderr).contains("E_NPKG_WITNESS_DIGEST_MISMATCH"),
+        "expected E_NPKG_WITNESS_DIGEST_MISMATCH, got: {}",
+        String::from_utf8_lossy(&out_bad_digest.stderr)
+    );
+
+    // 4. Negative control B: ProvedRewriteTraceWitness pointing to non-matching slice digest -> E_NPKG_WITNESS_SLICE_MISMATCH
+    let wrong_slice_witness = NpkgCompactWitnessV1::build(
+        NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
+            base_slice_blake3: h(b"base-slice"),
+            optimized_slice_blake3: h(b"completely-different-slice"),
+            base_receipt_blake3: h(b"base-receipt"),
+            rule_hashes: vec![h(b"noble-rewrite-rule/v1:NobleRewriteTrace.ruleShiftByOneCompact")],
+            rule_offsets: vec![0u32],
+            ct_checked_final_program: true,
+            step_bound_non_increasing: true,
+            byte_len_before: x86_slice.len() as u32,
+            byte_len_after: x86_slice.len() as u32,
+        },
+    )
+    .expect("build wrong-slice witness");
+    let wrong_slice_json = wrong_slice_witness.to_canonical_json();
+    let (pkg_wrong_slice, _) = build_provenanced_cli_npkg(
+        spec_id,
+        contract_id,
+        abi_id,
+        &canon,
+        &tc,
+        x86_slice,
+        arm_slice,
+        Some(wrong_slice_json.as_bytes()),
+    );
+    let wrong_slice_path = dir.join("wrong_witness_slice.npkg");
+    fs::write(&wrong_slice_path, &pkg_wrong_slice).expect("write wrong slice npkg");
+    let out_wrong_slice = Command::new(noble_bin())
+        .args(["npkg", "inspect-witness", "--npkg"])
+        .arg(&wrong_slice_path)
+        .output()
+        .expect("inspect wrong-slice witness");
+    assert!(!out_wrong_slice.status.success(), "mismatched witness slice must fail closed");
+    assert!(
+        String::from_utf8_lossy(&out_wrong_slice.stderr).contains("E_NPKG_WITNESS_SLICE_MISMATCH"),
+        "expected E_NPKG_WITNESS_SLICE_MISMATCH, got: {}",
+        String::from_utf8_lossy(&out_wrong_slice.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

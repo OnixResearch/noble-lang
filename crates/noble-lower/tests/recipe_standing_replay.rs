@@ -5,14 +5,21 @@
 use noble_lower::aarch64_lower::{eval_a64_insts, A64EvalState};
 use noble_lower::recipe_runner::{
     execute_recipe, generate_canonical_lean_word_table, lower_verified_aarch64_kernel_by_name,
-    lower_verified_x86_kernel_by_name, pack_deterministic_fat_npkg_v2, replay_standing_branch,
-    CallerContractPin, ParentKernelSnapshot, StandingRecipeSpec, WordTableIsa,
+    lower_verified_x86_kernel_by_name, pack_deterministic_fat_npkg_v2,
+    pack_deterministic_fat_npkg_v2_with_provenance, replay_standing_branch, CallerContractPin,
+    FatNpkgProvenanceParams, ParentKernelSnapshot, StandingRecipeSpec, WordTableIsa,
     E_RECIPE_RUNNER_PARENT_MISMATCH, E_RECIPE_RUNNER_UNSUPPORTED_TRANSFORM,
 };
 use noble_lower::x86_typed::{AluOp, Gpr, RegAllocInst, ShiftOp};
 use noble_verify_core::npkg_core::{
-    verify_npkg_structural_bytes, NpkgContainerFormat, NpkgCoreIsaProfile,
+    verify_npkg_container_bytes, verify_npkg_structural_bytes, NpkgContainerFormat, NpkgCoreAuth,
+    NpkgCoreIsaProfile,
 };
+use noble_verify_core::npkg_recipe::{
+    evaluate_npkg_upgrade_gate, NpkgCompactWitnessKind, NpkgCompactWitnessTrustRole,
+    NpkgCompactWitnessV1, NpkgRecipeProvenanceV1, NpkgUpgradeDecision,
+};
+use noble_verify_core::pqc_lms::encode_hex;
 use noble_verify_core::recipe::{
     alpha_rename_nssa_ident, compute_alpha_canonical_ssa_blake3, NobleRecipeV1,
     NobleRecipeV1Params, RecipeTransformKind, SemanticCutoffDecision, E_RECIPE_DIGEST_MISMATCH,
@@ -385,7 +392,7 @@ fn standing_multi_target_recipes_reproduce_bit_exact_across_two_clean_runs() {
         StandingRecipeSpec {
             name: "pack-fat-npkg-v2".to_string(),
             transform: RecipeTransformKind::PackFatNpkgV2,
-            pinned_toolchain_blake3: toolchain,
+            pinned_toolchain_blake3: toolchain.clone(),
             rule_hashes: Vec::new(),
             params_canonical_json: fat_params,
             target_abi_id: abi_fat.clone(),
@@ -427,9 +434,24 @@ fn standing_multi_target_recipes_reproduce_bit_exact_across_two_clean_runs() {
         .expect("direct word table")
     );
 
-    // Check fat .npkg v2 directly through #![no_std] noble-verify-core::npkg_core
+    // Check fat .npkg v2 directly through #![no_std] noble-verify-core::npkg_core + npkg_recipe
     let fat_bytes = &run_1.entries[4].output_bytes;
-    let direct_fat = pack_deterministic_fat_npkg_v2(
+    let parent_canon_ssa = compute_alpha_canonical_ssa_blake3(SAMPLE_KERNEL_V1);
+    let direct_fat = pack_deterministic_fat_npkg_v2_with_provenance(&FatNpkgProvenanceParams {
+        symbol: "noble_chacha20_qr",
+        x86_kernel_name: "x86_64_chacha20_quarter_round",
+        aarch64_kernel_name: "a64_chacha20_quarter_round",
+        spec_id_hex: &spec_id,
+        contract_id_hex: &contract_id,
+        abi_id_hex: &abi_fat,
+        canonical_ssa_blake3: &parent_canon_ssa,
+        pinned_toolchain_blake3: &toolchain,
+    })
+    .expect("direct pack provenanced fat npkg");
+    assert_eq!(fat_bytes, &direct_fat);
+
+    // Also confirm convenience `pack_deterministic_fat_npkg_v2` embeds valid provenance & witness.
+    let default_fat = pack_deterministic_fat_npkg_v2(
         "noble_chacha20_qr",
         "x86_64_chacha20_quarter_round",
         "a64_chacha20_quarter_round",
@@ -437,8 +459,14 @@ fn standing_multi_target_recipes_reproduce_bit_exact_across_two_clean_runs() {
         &contract_id,
         &abi_fat,
     )
-    .expect("direct pack fat npkg");
-    assert_eq!(fat_bytes, &direct_fat);
+    .expect("default pack fat npkg");
+    let default_structural =
+        verify_npkg_structural_bytes(&default_fat).expect("verify default fat npkg structure");
+    let default_prov =
+        NpkgRecipeProvenanceV1::extract_from_npkg_metadata(default_structural.metadata_slice())
+            .expect("extract default provenance")
+            .expect("default fat npkg carries embedded recipe_provenance");
+    assert_eq!(default_prov.slice_recipes.len(), 2);
 
     let view = verify_npkg_structural_bytes(fat_bytes).expect("verify fat npkg v2 structure");
     assert_eq!(view.format(), NpkgContainerFormat::FatMultiIsaV2);
@@ -454,6 +482,112 @@ fn standing_multi_target_recipes_reproduce_bit_exact_across_two_clean_runs() {
     assert_eq!(view.symbols().len(), 2);
     assert_eq!(view.symbols()[0].name(), "noble_chacha20_qr");
     assert_eq!(view.symbols()[1].name(), "noble_chacha20_qr");
+
+    // Verify embedded NpkgRecipeProvenanceV1 binds both NFAT slices cryptographically.
+    let container_view = verify_npkg_container_bytes(
+        fat_bytes,
+        &NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: *view.spec_id(),
+            expected_exec_text_blake3: *view.exec_text_blake3(),
+            expected_artifact_blake3: Some(*view.artifact_blake3()),
+        },
+    )
+    .expect("container view");
+    let prov = NpkgRecipeProvenanceV1::extract_from_npkg_metadata(container_view.metadata_slice())
+        .expect("parse embedded recipe_provenance")
+        .expect("embedded recipe_provenance present");
+    prov.verify_against_npkg_view(&container_view, fat_bytes)
+        .expect("provenance matches NFAT slices");
+    assert_eq!(prov.slice_recipes.len(), 2);
+    assert_eq!(prov.slice_recipes[0].isa_profile, "x86_64-baseline");
+    assert_eq!(
+        prov.slice_recipes[0].recipe.expected_output_blake3,
+        encode_hex(container_view.fat_slices()[0].artifact_blake3())
+    );
+    assert_eq!(prov.slice_recipes[1].isa_profile, "aarch64-neon");
+    assert_eq!(
+        prov.slice_recipes[1].recipe.expected_output_blake3,
+        encode_hex(container_view.fat_slices()[1].artifact_blake3())
+    );
+
+    // Verify embedded compact ProvedRewriteTraceWitness (transport/trace only, never standalone admission).
+    let compact_witness = NpkgCompactWitnessV1::from_json_bytes(container_view.witness_slice())
+        .expect("parse compact rewrite trace witness");
+    assert_eq!(
+        compact_witness.trust_role(),
+        NpkgCompactWitnessTrustRole::TransportPointerOrTraceOnly
+    );
+    match &compact_witness.witness_kind {
+        NpkgCompactWitnessKind::ProvedRewriteTraceWitness {
+            base_slice_blake3: _,
+            optimized_slice_blake3,
+            base_receipt_blake3: _,
+            rule_hashes,
+            rule_offsets,
+            ct_checked_final_program,
+            step_bound_non_increasing,
+            byte_len_before,
+            byte_len_after,
+        } => {
+            assert_eq!(
+                optimized_slice_blake3,
+                &encode_hex(container_view.fat_slices()[0].artifact_blake3())
+            );
+            assert_eq!(rule_hashes.len(), 1);
+            assert_eq!(rule_offsets, &[0u32]);
+            assert!(*ct_checked_final_program);
+            assert!(*step_bound_non_increasing);
+            assert!(byte_len_after <= byte_len_before);
+        }
+        NpkgCompactWitnessKind::ChunkedCastoreManifestRef {
+            full_proof_blake3: _,
+            manifest_castore_root: _,
+            chunk_count: _,
+            total_logical_bytes: _,
+            shared_base_chunks: _,
+        } => panic!("expected ProvedRewriteTraceWitness in packed fat npkg"),
+    }
+    compact_witness
+        .verify_against_slice_digest(&encode_hex(container_view.fat_slices()[0].artifact_blake3()))
+        .expect("compact witness binds x86_64-baseline slice");
+
+    // Alpha-renamed `.nssa` MUST produce byte-identical `.npkg` + `provenance_blake3`
+    // and evaluate to `ReuseCachedNoReprove` under `evaluate_npkg_upgrade_gate`.
+    let renamed_src = alpha_rename_nssa_ident(SAMPLE_KERNEL_V1, "%tmp", "%ab_mix")
+        .expect("alpha-rename sample kernel");
+    assert_ne!(renamed_src.as_bytes(), SAMPLE_KERNEL_V1.as_bytes());
+    let renamed_parent = ParentKernelSnapshot {
+        kernel_name: "chacha20_qr_step".to_string(),
+        nssa_source: renamed_src,
+        contract_id: contract_id.clone(),
+        abi_id: abi_x86,
+        caller_pins: vec![CallerContractPin {
+            caller_name: "chacha20_block".to_string(),
+            expected_contract_id: contract_id.clone(),
+        }],
+    };
+    let renamed_run =
+        replay_standing_branch(&parent, &renamed_parent, &standing).expect("alpha-renamed replay");
+    let renamed_fat_bytes = &renamed_run.entries[4].output_bytes;
+    assert_eq!(
+        fat_bytes, renamed_fat_bytes,
+        "alpha-renamed .nssa must produce byte-identical fat .npkg"
+    );
+    let renamed_structural =
+        verify_npkg_structural_bytes(renamed_fat_bytes).expect("verify renamed fat npkg");
+    let renamed_prov =
+        NpkgRecipeProvenanceV1::extract_from_npkg_metadata(renamed_structural.metadata_slice())
+            .expect("extract renamed provenance")
+            .expect("renamed provenance present");
+    assert_eq!(prov.provenance_blake3, renamed_prov.provenance_blake3);
+    let upgrade_decision =
+        evaluate_npkg_upgrade_gate(&contract_id, &prov, &renamed_prov).expect("upgrade gate");
+    assert_eq!(
+        upgrade_decision,
+        NpkgUpgradeDecision::ReuseCachedNoReprove {
+            canonical_ssa_blake3: parent_canon_ssa,
+        }
+    );
 }
 
 #[test]
