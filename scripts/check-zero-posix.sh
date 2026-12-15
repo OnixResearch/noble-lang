@@ -12,7 +12,7 @@ check_tree_zero_posix() {
   local label="$1"
   shift
   local out
-  out="$(cargo tree --offline "$@")"
+  out="$(cargo tree --offline --frozen "$@")"
   if printf '%s\n' "$out" | grep -qE '\b(libc|nix|rustix|errno|signal-hook|uds)\s+v[0-9]'; then
     echo "FAIL [$label]: forbidden POSIX/OS crate detected in #![no_std] dependency tree:" >&2
     printf '%s\n' "$out" | grep -E '\b(libc|nix|rustix|errno|signal-hook|uds)\s+v[0-9]' >&2
@@ -23,7 +23,7 @@ check_tree_zero_posix() {
 
 echo "=== [1/7] Workspace #![no_std]+alloc cores (6 crates) on x86_64-unknown-none, aarch64-unknown-none & riscv64gc-unknown-none-elf ==="
 for tgt in x86_64-unknown-none aarch64-unknown-none riscv64gc-unknown-none-elf; do
-  cargo check --offline -Z build-std=core,alloc --no-default-features --target "$tgt" \
+  cargo check --offline --frozen -Z build-std=core,alloc --no-default-features --target "$tgt" \
     -p noble-pcc-elf-core -p noble-pcc-core -p noble-ssa-ast -p noble-verify-core -p noble-store-core -p noble-embed
   echo "  PASS: workspace 6 #![no_std] crates on $tgt"
 done
@@ -35,7 +35,7 @@ for manifest in \
   tools/noble-human-signer/Cargo.toml \
   tools/noble-agent-firewall/Cargo.toml; do
   for tgt in x86_64-unknown-none aarch64-unknown-none; do
-    cargo check --offline -Z build-std=core,alloc --no-default-features \
+    cargo check --offline --frozen -Z build-std=core,alloc --no-default-features \
       --manifest-path "$manifest" --lib --target "$tgt"
   done
   echo "  PASS: $manifest on x86_64-unknown-none & aarch64-unknown-none"
@@ -63,13 +63,13 @@ for tgt in x86_64-unknown-none aarch64-unknown-none wasm32-unknown-unknown; do
 done
 
 echo "=== [5/7] Pure #![no_std] core unit tests (--no-default-features) ==="
-cargo test --offline --no-default-features -p noble-verify-core -p noble-store-core -p noble-embed --lib
-cargo test --offline --no-default-features --manifest-path tools/noble-pack/Cargo.toml --lib
-cargo test --offline --no-default-features --manifest-path tools/noble-execd/Cargo.toml --lib
-cargo test --offline --no-default-features --manifest-path tools/noble-human-signer/Cargo.toml --lib
+cargo test --offline --frozen --no-default-features -p noble-verify-core -p noble-store-core -p noble-embed --lib
+cargo test --offline --frozen --no-default-features --manifest-path tools/noble-pack/Cargo.toml --lib
+cargo test --offline --frozen --no-default-features --manifest-path tools/noble-execd/Cargo.toml --lib
+cargo test --offline --frozen --no-default-features --manifest-path tools/noble-human-signer/Cargo.toml --lib
 
 echo "=== [6/7] Zero-POSIX Hexagonal MCP Firewall port tests (--no-default-features) ==="
-cargo test --offline --no-default-features --manifest-path tools/noble-agent-firewall/Cargo.toml --test zero_posix_ports
+cargo test --offline --frozen --no-default-features --manifest-path tools/noble-agent-firewall/Cargo.toml --test zero_posix_ports
 
 echo "=== [7/7] All 10 FCIS #![no_std] cores + 3-target freestanding C99 verified ==="
 echo "ALL_ZERO_POSIX_COMPILE_GATES_PASSED"

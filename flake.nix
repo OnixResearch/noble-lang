@@ -400,7 +400,7 @@ EOF
             -p noble-witness-check \
             -p noble-ci-gates
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-tools --lib --test noble_cli_smoke --test noble_check_smoke
+            -p noble-tools --lib --test noble_cli_smoke --test noble_check_smoke --test noble_delta_smoke
 
           echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + RewriteOpt + Standing Recipes + Workflow Foundry/ECP5 ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
@@ -1042,11 +1042,11 @@ ${verifyModuleCalls}
         ];
       };
 
-      lean-triple-kernel-native-ext-aarch64 = mkLeanTripleKernelCheck {
-        pname = "noble-lean-triple-kernel-native-ext-aarch64";
-        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt (BE load/store, rol, imul32, alu32, call_sw) and Aarch64LowerRefinement (ARM64 FNV-1a + RFC 8439 ChaCha20 QR)";
-        receiptName = "lean-triple-kernel-native-ext-aarch64.log";
-        passBanner = "TRIPLE_KERNEL_NATIVE_EXT_AARCH64_PASS";
+      lean-tk-native-refine-ext = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-native-refine-ext";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt (BE load/store, rol, imul32, alu32, call_sw)";
+        receiptName = "lean-tk-native-refine-ext.log";
+        passBanner = "TRIPLE_KERNEL_NATIVE_REFINE_EXT_PASS";
         modules = [
           {
             name = "NobleNativeRefineExt";
@@ -1062,6 +1062,15 @@ ${verifyModuleCalls}
               "NobleNativeExt.neg_inst3_callee_clobbers_saved"
             ];
           }
+        ];
+      };
+
+      lean-tk-aarch64-lower = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-aarch64-lower";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Aarch64LowerRefinement (ARM64 FNV-1a + RFC 8439 ChaCha20 QR)";
+        receiptName = "lean-tk-aarch64-lower.log";
+        passBanner = "TRIPLE_KERNEL_AARCH64_LOWER_PASS";
+        modules = [
           {
             name = "Aarch64LowerRefinement";
             minDecls = 10;
@@ -1076,6 +1085,15 @@ ${verifyModuleCalls}
               "Aarch64LowerRefinement.a64_callee_saved_x19_clobber_rejected"
             ];
           }
+        ];
+      };
+
+      lean-tk-rewrite-trace-sem = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-rewrite-trace-sem";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRewriteTraceSem";
+        receiptName = "lean-tk-rewrite-trace-sem.log";
+        passBanner = "TRIPLE_KERNEL_REWRITE_TRACE_SEM_PASS";
+        modules = [
           {
             name = "NobleRewriteTraceSem";
             minDecls = 25;
@@ -1090,6 +1108,15 @@ ${verifyModuleCalls}
               "NobleRewriteTrace.demoAlphaRefactor_transfers_spec"
             ];
           }
+        ];
+      };
+
+      lean-tk-rewrite-trace-ext = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-rewrite-trace-ext";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRewriteTraceExt";
+        receiptName = "lean-tk-rewrite-trace-ext.log";
+        passBanner = "TRIPLE_KERNEL_REWRITE_TRACE_EXT_PASS";
+        modules = [
           {
             name = "NobleRewriteTraceExt";
             minDecls = 21;
@@ -1109,9 +1136,33 @@ ${verifyModuleCalls}
           }
         ];
       };
+
+      lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
+        name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
+        paths = [
+          lean-tk-native-refine-ext
+          lean-tk-aarch64-lower
+          lean-tk-rewrite-trace-sem
+          lean-tk-rewrite-trace-ext
+        ];
+        postBuild = ''
+          {
+            echo "TRIPLE_KERNEL_NATIVE_EXT_AARCH64_PASS"
+            cat "${lean-tk-native-refine-ext}/lean-tk-native-refine-ext.log"
+            cat "${lean-tk-aarch64-lower}/lean-tk-aarch64-lower.log"
+            cat "${lean-tk-rewrite-trace-sem}/lean-tk-rewrite-trace-sem.log"
+            cat "${lean-tk-rewrite-trace-ext}/lean-tk-rewrite-trace-ext.log"
+          } > "$out/lean-triple-kernel-native-ext-aarch64.log"
+        '';
+        meta = {
+          description = "Aggregate of 4 independent per-root-module triple-kernel checks (NobleNativeRefineExt, Aarch64LowerRefinement, NobleRewriteTraceSem, NobleRewriteTraceExt)";
+        };
+      };
+
+      fpgaToolchainPins = builtins.fromJSON (builtins.readFile ./pins/fpga-toolchain.json);
     in
     {
-      inherit verifierProvenance;
+      inherit verifierProvenance fpgaToolchainPins;
       packages.${system} = {
         inherit
           rust
@@ -1140,27 +1191,55 @@ ${verifyModuleCalls}
           lean-triple-kernel-universal
           lean-triple-kernel-pqc-cnsa2
           lean-triple-kernel-native-ext-aarch64
+          lean-tk-native-refine-ext
+          lean-tk-aarch64-lower
+          lean-tk-rewrite-trace-sem
+          lean-tk-rewrite-trace-ext
           ;
       };
 
-      devShells.${system}.default = pkgs.mkShell {
-        packages = [
-          rust
-          lean
-          pkgs.bun
-          pkgs.git
-          pkgs.pre-commit
-          pkgs.b3sum
-          pkgs.coreutils
-          pkgs.gcc
-          pkgs.binutils
-          pkgs.python3
-        ];
-        shellHook = ''
-          unset DYLINT_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
-          unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-          export NOBLE_TOOLCHAIN_DIR="${lean}"
-        '';
+      devShells.${system} = {
+        default = pkgs.mkShell {
+          packages = [
+            rust
+            lean
+            pkgs.bun
+            pkgs.git
+            pkgs.pre-commit
+            pkgs.b3sum
+            pkgs.coreutils
+            pkgs.gcc
+            pkgs.binutils
+            pkgs.python3
+            pkgs.go
+          ];
+          shellHook = ''
+            unset DYLINT_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+            unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+            export NOBLE_TOOLCHAIN_DIR="${lean}"
+          '';
+        };
+
+        fpga = pkgs.mkShell {
+          packages = [
+            rust
+            pkgs.yosys
+            pkgs.nextpnr
+            pkgs.trellis
+            pkgs.openfpgaloader
+            pkgs.iverilog
+            pkgs.libftdi1
+            pkgs.b3sum
+            pkgs.coreutils
+            pkgs.python3
+            pkgs.git
+          ];
+          shellHook = ''
+            unset DYLINT_RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER
+            unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
+            export NOBLE_FPGA_PINS_SCHEMA="${fpgaToolchainPins.schema}"
+          '';
+        };
       };
     };
 }

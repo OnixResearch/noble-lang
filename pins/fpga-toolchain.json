@@ -1,0 +1,64 @@
+{
+  "schema": "noble-fpga-toolchain-pins/v1",
+  "target_family": "ecp5",
+  "host_arch": "x86_64-linux",
+  "binaries": {
+    "yosys": {
+      "version": "0.70",
+      "nix_store_prefix": "/nix/store/cfry5mn7l5qk6cy730gspaa51fahc108-yosys-0.70/",
+      "rel_path": "bin/yosys",
+      "path": "/nix/store/cfry5mn7l5qk6cy730gspaa51fahc108-yosys-0.70/bin/yosys",
+      "blake3": "5bc4f4783945c39cba2133027e6796438a3cd54dc2f93a635f118bd69a0e5a83",
+      "sha256": "f6ddbbc9579497d60f2799df28e11cacf93d93f1cdb399f049d30cb85e537838"
+    },
+    "nextpnr_ecp5": {
+      "version": "0.11.1",
+      "nix_store_prefix": "/nix/store/xkykichapn5hil17sdsrryr2jdzcl3fr-nextpnr-0.11.1/",
+      "rel_path": "bin/nextpnr-ecp5",
+      "path": "/nix/store/xkykichapn5hil17sdsrryr2jdzcl3fr-nextpnr-0.11.1/bin/nextpnr-ecp5",
+      "blake3": "d9d04b29ddb7846b69f92b8007413e583906647abaaa4c0a61d7611a63aad96f",
+      "sha256": "55c1c63588afc0f25bba090d579a0aa1ae198df76f72e22c33674a397c5c0b3b"
+    },
+    "ecppack": {
+      "version": "1.4-12-ge821bcb (trellis-unstable-2025-01-30)",
+      "nix_store_prefix": "/nix/store/blxhzv6sxrwcq5kx3cnb4ww103cx5s1p-trellis-unstable-2025-01-30/",
+      "rel_path": "bin/ecppack",
+      "path": "/nix/store/blxhzv6sxrwcq5kx3cnb4ww103cx5s1p-trellis-unstable-2025-01-30/bin/ecppack",
+      "blake3": "5bd5c1e70ff74c0f6c1efbff545f39fcfb443654eea4deffc3b62ab83b1e16ab",
+      "sha256": "fa4e14728344e1197512e0fd0102b95773ca1c59e8e83c42954a78fc4507f146"
+    },
+    "openfpgaloader": {
+      "version": "1.2.0",
+      "nix_store_prefix": "/nix/store/dz38mx4rcna0f1prdh051kk27xz0zn95-openfpgaloader-1.2.0/",
+      "rel_path": "bin/openFPGALoader",
+      "path": "/nix/store/dz38mx4rcna0f1prdh051kk27xz0zn95-openfpgaloader-1.2.0/bin/openFPGALoader",
+      "blake3": "493d66df4507a506104919b32a2cc5d45e6185b497addd5c0a95ee1c0214e188",
+      "sha256": "4887fa16d31fc92f3a6b65934e50a14b1ba9485de982b407eb496b50696077f7"
+    },
+    "iverilog": {
+      "version": "13.0",
+      "nix_store_prefix": "/nix/store/fvj1mg3g7ihj3sjiyv5khdms6rzhjjm5-iverilog-13.0/",
+      "rel_path": "bin/iverilog",
+      "path": "/nix/store/fvj1mg3g7ihj3sjiyv5khdms6rzhjjm5-iverilog-13.0/bin/iverilog",
+      "blake3": "8c1d98e9634ce14f5a9649df803b146a5cfd9a7f48d4209089c2162129dec62a",
+      "sha256": "6184eb3ff556d1bb0c86aaf096c15d124ed33037fcb8a4cf442d42ce09e0db82"
+    },
+    "vvp": {
+      "version": "13.0",
+      "nix_store_prefix": "/nix/store/fvj1mg3g7ihj3sjiyv5khdms6rzhjjm5-iverilog-13.0/",
+      "rel_path": "bin/vvp",
+      "path": "/nix/store/fvj1mg3g7ihj3sjiyv5khdms6rzhjjm5-iverilog-13.0/bin/vvp",
+      "blake3": "72f897f1bc2a6e8f1b37a9c9990792182a3b0739c1d9263174543ec0b5bcbf9c",
+      "sha256": "3da18ee84c96bb9fe9c7a4bf4878b58a9ae6af2e3d72fde9138e10dd8b4f4b10"
+    },
+    "libftdi1": {
+      "version": "1.5-unstable-2023-12-21",
+      "nix_store_prefix": "/nix/store/93yzpp3lp62y4ack5m7cqnmdwcrlyxiz-libftdi-1.5-unstable-2023-12-21/",
+      "rel_path": "lib/libftdi1.so.2",
+      "resolved_rel_path": "lib/libftdi1.so.2.5.0",
+      "path": "/nix/store/93yzpp3lp62y4ack5m7cqnmdwcrlyxiz-libftdi-1.5-unstable-2023-12-21/lib/libftdi1.so.2",
+      "blake3": "cbcdb9ef0580239b6c1af36ba804db313a7d8d8a4bab5f64d2c02d4f2cfa29cd",
+      "sha256": "1dcb5e53c26a88a4d25eb68037e1a4f44cdb27b5e6145b98d1459ae306aabda0"
+    }
+  }
+}
