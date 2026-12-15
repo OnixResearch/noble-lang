@@ -112,7 +112,8 @@
       "direct_workspace_deps": [
         "noble-pcc",
         "noble-pcc-elf-core",
-        "noble-ssa-ast"
+        "noble-ssa-ast",
+        "noble-verify-core"
       ],
       "direct_external_deps": [
         "blake3",
