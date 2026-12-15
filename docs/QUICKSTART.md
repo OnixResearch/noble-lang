@@ -139,7 +139,7 @@ noble store mantle-info --help
 #### 2. Live Hardened Triple-Kernel Option B Replay & Pure-Sandbox `nix flake check`
 
 ```sh
-# Run the full 7/7 pure-sandbox Nix flake check (incl. Lean triple-kernel master, universal, and PQC CNSA 2.0 + LAP)
+# Run the full 8/8 pure-sandbox Nix flake check (incl. Lean triple-kernel master, universal, PQC CNSA 2.0, NativeRefineExt+AArch64 & LAP)
 nix flake check --offline -L
 
 # Or run the live hardened bwrap + prlimit + cBPF seccomp Reflective ExecCert replay directly (0.886s / 1.29s demo)

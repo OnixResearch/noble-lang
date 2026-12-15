@@ -11,7 +11,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -870,12 +870,31 @@ fn read_regular_file_bounded(
             ),
         ));
     }
-    let file = File::open(path).map_err(|e| {
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(0x20000); // O_NOFOLLOW (zero symlink TOCTOU)
+    }
+    let file = open_opts.open(path).map_err(|e| {
         CliError::fail(
             "E_NOBLE_IO_READ",
             format!("failed to open {label} `{}`: {e}", path.display()),
         )
     })?;
+    let opened_meta = file.metadata().map_err(|e| {
+        CliError::fail(
+            "E_NOBLE_IO_READ",
+            format!("failed to fstat {label} `{}`: {e}", path.display()),
+        )
+    })?;
+    if !opened_meta.file_type().is_file() {
+        return Err(CliError::fail(
+            "E_NOBLE_NOT_REGULAR_FILE",
+            format!("{label} is not a regular file after open: `{}`", path.display()),
+        ));
+    }
     let cap = usize::try_from(meta.len()).unwrap_or(0);
     let mut buf = Vec::with_capacity(cap);
     let limit = max_bytes.saturating_add(1);

@@ -1,0 +1,45 @@
+= Noble `v1.0` Production-Readiness 4-Track Wave
+:scope: noble
+:date: 2026-12-15
+:status: verified
+
+== 1. Summary
+
+Executed a 4-track production-readiness wave advancing Noble across reusable native validation, persistent Mantle store interoperability + DoS hardening, unified CLI + schema freeze + refreshed docs, and production AArch64 LAP lowering + formal ARM64 machine-word proofs — audited read-only by `gate-prod-wave` (`VERDICT: PASS`, `0` P0, `0` P1) and gated end-to-end by **8/8** pure-sandbox `nix flake check --offline` checks.
+
+== 2. Delivered Tracks
+
+=== Track 1 — Extended Reusable Native Validator (`verification/gpu-lower/proofs/NobleNativeRefineExt.lean`)
+* Pure Lean 4.35 (`5,498` LOC, `51` exported theorems, `0 sorryAx`, `0 bv_decide`, axioms strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`, `0` duplicate core types) extending `NobleRegionMachine` / `NobleNativeRefine` with:
+  - Big-endian `bswap32`/`bswap64` and `loadBE32`/`loadBE64`/`storeBE32`/`storeBE64`, `rol64`/`rol32`, `imulImm32`, and 32-bit zero-extending ALU (`add32`/`sub32`/`and32`/`or32`/`xor32`), plus exact x86-64 byte-level encoder/decoder roundtrips (`decodeExtInst_encodeExtOnly`) and strict flag-clearing discipline (`extStep_clears_flags`: `flags := none` across `bswap`/`rol`/`imul`/`alu32`/`callRel32`).
+  - Reusable compositional soundness (`validateExt_sound`, `callSW_inclusive_composition`) with explicit non-default `stackMem0 : Mem`, region-indexed footprint isolation, SysV callee-saved restoration, and computable inclusive native instruction bounds (`callerNonCallInsts + sum(1 + callee.inclusiveInstBound + 1)` — no hidden existential).
+  - Three verified instances + 6 fail-closed negative controls: (1) big-endian wire kernel matching `kv_slot_commit` framing (`inst1_kvSlotCommit_sound`, `neg_inst1_be_mutant_refuted` preserving `rax=0x2A` while failing byte check), (2) `rol` + `imulImm32` + 32-bit ALU (`inst2_mixRolImulAlu32_sound`, `neg_inst2_stale_flag_after_rol_faults`), and (3) linked `call_sw` caller -> verified callee (`inst3_linked_callSW_sound`, `19` inclusive insts, plus 4 swapped-callee controls).
+  - **Honest Scoping Note:** `callSW_inclusive_composition` proves caller refinement against `ExtCalleeContract.execSpec` (`evalExtSpecProg specCallee`), relying on `validateExt_sound` applied separately to `Pcallee` rather than a single concatenated machine-code dispatch.
+
+=== Track 2 — Mantle Cross-Restart Reload, `crunch-store` Bridge & Gossip Quotas (`crates/noble-store-core/`, `tools/noble-iroh-store/`)
+* Added pure `#![no_std]` `MantleActiveSlotMetadata` (`noble-mantle-active-slot/v1`, strictly an incumbent comparison & castore-verified pointer record — zero `Deserialize` on `AdmissionReceipt` / `VerifiedImplSlot` / `AdmissionCapability`) persisted atomically in `MantleFsStore::commit_slot_atomic` and re-verified on disk (`casita-trusted-public-keys` + executable castore BLAKE3 + `retention-interests/<abi_id>.json` `slot_receipt_blake3`) by `read_persisted_active_slot_meta`.
+* Wired `compare_candidate_against_persisted_incumbent` into `cmd_mantle_admit` so fresh CLI processes never clobber a strictly tighter incumbent.
+* Added pure `#![no_std]` `MantleCrunchBridgeExport` (`noble-mantle-crunch-bridge/v1`), `export_crunch_bridge` / `verify_crunch_bridge_export`, and CLI subcommands `mantle-export-bridge` / `mantle-verify-bridge`.
+* Added pure FCIS `PeerQuotaPolicy` + `PeerQuotaTracker` (`tools/noble-iroh-store/src/gossip_mesh.rs`) enforcing bounded per-peer message/byte rate limits before request body allocation.
+* Synchronized `certified_bound_blake3` in `tools/noble-iroh-store/src/witness_adapter.rs::recompute_v2_release_receipt_blake3` bit-exact with `crates/noble-pcc/src/release/receipt.rs` (`step6_adapter_e2e` `3/3` PASS including live Option B triple-kernel subprocess admission).
+
+=== Track 3 — Unified `noble` CLI, Schema Freeze v1 Suite & Refreshed Docs (`crates/noble-tools/`, `crates/noble-verify-core/tests/`, `README.md`, `docs/`)
+* Shipped unified `noble` CLI binary (`crates/noble-tools/src/bin/noble.rs`, `#![forbid(unsafe_code)]`, `0 #[allow]`, `O_NOFOLLOW` bounded regular-file reads, zero `sh -c`): `noble version`, `noble schemas`, `noble inspect-npkg` (honest `authenticated: false, admitted: false`), `noble verify-manifest` (v2 only, rejects v1), and strict sibling-binary dispatchers (`build`, `verify`, `pack`, `store`, `tcb-footprint`).
+* Added `crates/noble-verify-core/tests/schema_freeze_v1.rs` (`6/6` PASS) freezing wire/container fixtures and negative controls across `.npkg` v1/v2 + `NFAT`, `noble-witness-envelope/v1`, `noble-pinned-spec-manifest/v2`, `noble-lean435-nested-detail/v1`, and `ProvenBound`/`ConsumerAdmissionPolicy`.
+* Refreshed `README.md`, `docs/SCOPE_CARD.md`, and `docs/QUICKSTART.md` with exact live `noble-ci-gates tcb-footprint-report` LOC, Verus `532/532`, `8/8` `nix flake check --offline`, Mantle store compatibility, and unified `noble` CLI commands (zero stale `.mjs` references or host-local paths).
+
+=== Track 4 — Production AArch64 Typed LAP Lowering & Lean 4.35 Machine-Word Refinement (`crates/noble-lower/`, `verification/gpu-lower/proofs/Aarch64LowerRefinement.lean`)
+* Implemented `crates/noble-lower/src/aarch64_lower.rs` (`#![forbid(unsafe_code)]`, `0 #[allow]`, strictly `A64Inst` / zero raw bytes) with `lower_nssa_to_aarch64`, bidirectional LAP self-check, AAPCS64 callee-saved + balanced-`sp` audit, `noble-lower compile-aarch64` CLI (`compiler_trust_role: "untrusted"`), and 5 production ARM64 kernels (`a64_cap_attenuate`, `a64_mesh_delegate`, `a64_sip_subsumption`, `a64_fnv1a_step_u64`, constant-time `a64_chacha20_quarter_round`).
+* Proved formal universal refinement directly on decoded ARM64 machine bytes in `verification/gpu-lower/proofs/Aarch64LowerRefinement.lean` (`12` theorems, `0 sorryAx`, `0 bv_decide`, axioms `⊆ ["propext", "Classical.choice", "Quot.sound"]`): exact 14-step FNV-1a mix + `"foobar"` KAT, exact 33-step constant-time RFC 8439 §2.1 ChaCha20 quarter-round + §2.1.1 KAT, AAPCS64 preservation, and 3 fail-closed tamper/clobber controls.
+* **Honest Scoping Note:** `emit_a64_fnv1a_step_u64` uses `LdrU64` + `& 0xff` inside `Aarch64PureSem`'s total byte-addressed `Mem` model (no unmapped byte-end page fault modeling).
+* Verified Rust<->Lean word-table lock, `2,204` randomized differential checks, and x86-64 + AArch64 v2 fat `.npkg` container dispatch + 1-bit tamper rejection in `crates/noble-lower/tests/aarch64_lower_e2e.rs` (`5/5` PASS).
+
+== 3. Pure-Sandbox Flake, Verus, Zero-POSIX & Audit Receipts
+
+* **Independent Adversarial Gate (`gate-prod-wave`, `gemini-4-hydrogen-xhigh`):** **`VERDICT: PASS`** (`0` P0, `0` P1 across all 5 commits; P2 `O_NOFOLLOW` on `noble.rs` + `8/8` flake doc counts closed immediately).
+* **`nix flake check --offline -L` (8/8 PASS):** `verifier-provenance`, `noble-base-oleans`, `rust-tcb-lap-and-gates` (incl. `noble_cli_smoke`, `schema_freeze_v1`, `aarch64_lower_e2e`), `tcb-hygiene-and-zero-posix` (`12/12` + 3-target freestanding C99), `lean-triple-kernel-master`, `lean-triple-kernel-universal`, `lean-triple-kernel-pqc-cnsa2`, and **`lean-triple-kernel-native-ext-aarch64`** (`NobleNativeRefineExt`: `nanoda_bin` 8 MiB `4,862` decls, `con-ron` `4,389` decls, `leanchecker-paranoid --fresh`; `Aarch64LowerRefinement`: `nanoda_bin` 8 MiB `3,012` decls, `con-ron` `2,681` decls, `leanchecker-paranoid --fresh`).
+* **`./scripts/verify-verus.sh`:** **532 verified, 0 errors**.
+* **`./scripts/check-zero-posix.sh`:** **7/7 PASS** (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, freestanding C99).
+* **`tools/noble-iroh-store`:** **30/30 PASS** (`step6_adapter_e2e` `3/3`, `mantle_cli_interop` `3/3`, `chaos_three_node_quic` `4/4`, `daemon_gossip_persistence` `6/6`, `e2e_iroh_subprocess` `3/3`, lib `11/11`).
+
+Upstream Friction: kiln: HTTP 500 on aspen1 (disk full) -> used documented swarm-news `bots.claims` fallback claim with RFC 3339 UTC ETA and clean `RELEASE` upon completion

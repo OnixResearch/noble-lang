@@ -6,7 +6,7 @@ Hosted consumers authenticate code with v2 BLAKE3 symbol and offset pins (`noble
 
 - **Single-file `.npkg` container:** zero `DT_NEEDED`, zero `PT_INTERP`, zero relocations, zero `RUNPATH` stat storms, zero `dlopen` — direct `mmap(PROT_READ|PROT_EXEC)` via [`noble_npkg.h`](examples/ff-consumer-demo/), fat multi-ISA dispatch (`noble-pack` + `noble-embed`), SQLite metadata introspection (`noble-pack sql`), and zero-kernel-patch `binfmt_misc` execution (`tools/noble-execd/`, **`62.9 µs`** warm RPC).
 - **ELF64 loader view & Verus core:** [`noble-pcc-elf-core`](crates/noble-pcc-elf-core/) checks `PT_DYNAMIC` consistency, `PT_LOAD` overlap, and `PagePermState` W^X transitions in `#![no_std]` Rust. `./scripts/verify-verus.sh` passes **532/532** verified items (`0` errors, `91/91` named obligations & reviewed-property pins).
-- **Bidirectional Adapted LAP & Pure-Sandbox `nix flake check`:** Lowering across x86-64 and AArch64 uses typed bidirectional encoder/decoders (**0 raw encoding sites**) checked against live Lean 4.35 `X86_64EncodingDiff` & `Aarch64EncodingDiff`. Pure-sandbox `nix flake check --offline` passes **7/7** checks (`verifier-provenance`, `noble-base-oleans`, `rust-tcb-lap-and-gates`, `tcb-hygiene-and-zero-posix`, `lean-triple-kernel-master`, `lean-triple-kernel-universal`, `lean-triple-kernel-pqc-cnsa2`).
+- **Bidirectional Adapted LAP & Pure-Sandbox `nix flake check`:** Lowering across x86-64 and AArch64 uses typed bidirectional encoder/decoders (**0 raw encoding sites**) checked against live Lean 4.35 `X86_64EncodingDiff` & `Aarch64EncodingDiff`. Pure-sandbox `nix flake check --offline` passes **8/8** checks (`verifier-provenance`, `noble-base-oleans`, `rust-tcb-lap-and-gates`, `tcb-hygiene-and-zero-posix`, `lean-triple-kernel-master`, `lean-triple-kernel-universal`, `lean-triple-kernel-pqc-cnsa2`, `lean-triple-kernel-native-ext-aarch64`).
 - **Zero-POSIX userland core & Mantle Store:** **`35,125`** production lines of `#![no_std]` Rust across `noble-pcc-elf-core`, `noble-ssa-ast`, and `noble-verify-core`. `./scripts/check-zero-posix.sh` passes **7/7** (bare-metal `x86_64`, `aarch64`, and `riscv64gc` Rust plus 3-target freestanding C99 [`noble_npkg_core.h`](tools/noble-pack/include/noble_npkg_core.h)). [`noble-store-core`](crates/noble-store-core/) + [`noble-iroh-store`](tools/noble-iroh-store/) provide Mantle (`Snix` + `Casita`) store compatibility and newline-aligned chunked Option B `leanexport` dedup. Live TCB LOC is audited via `cargo run --offline -p noble-ci-gates -- tcb-footprint-report` (or `noble tcb-footprint`).
 
 **[60s / 5m Quickstart](docs/QUICKSTART.md)** · **[1-Page Honest Scope Card](docs/SCOPE_CARD.md)** · **[Key Ceremony & Keyless Pins](docs/KEY_CEREMONY.md)** · **[Zero-Dep C99 Demo](examples/ff-consumer-demo/)** · **[Portable `.npkg` Daemon](tools/noble-execd/README.md)**
@@ -47,7 +47,7 @@ nix develop
 cargo run --offline -p noble-tools --bin noble -- version --json
 cargo run --offline -p noble-tools --bin noble -- schemas --json
 
-# Run pure-sandbox 7/7 Nix flake checks (incl. Lean triple-kernel master, universal, PQC CNSA 2.0 & LAP)
+# Run pure-sandbox 8/8 Nix flake checks (incl. Lean triple-kernel master, universal, PQC CNSA 2.0, NativeRefineExt+AArch64 & LAP)
 nix flake check --offline -L
 
 # Run live hardened triple-kernel Option B replay (0.886s reflective / 1.29s ExecCert demo)
@@ -164,7 +164,7 @@ Each record describes its verified wave receipts. For the difference between the
 
 | Area | Artifact / Profile | Formal Verification & Empirical Parity | Receipt |
 |---|---|---|---|
-| **Pure-Sandbox Flake, Bidirectional LAP & Universal CNSA 2.0** | `nix flake check --offline` (**7/7**), x86-64 + AArch64 Adapted LAP (**0 raw sites**), `noble-witness-check certify-native-refine`, `NobleCnsa2UniversalChannelE2E.lean`, `NobleAeadUniversalE2E.lean` | All 7 flake checks PASS (`lean-triple-kernel-{master,universal,pqc-cnsa2}`, live `X86_64EncodingDiff` + `Aarch64EncodingDiff`, `tcb-hygiene-and-zero-posix` `12/12` & `7/7`); `noble-pcc prod_loc=16,463 <= 16,463` | [Vault #44](docs/vault/44-vcgen-pipeline-aarch64-lap-universal-cnsa2-and-zerotrust-demo.adoc), [Vault #43](docs/vault/43-zero-proof-loss-cleanup-tcb-ratchet-and-full-lap.adoc) |
+| **Pure-Sandbox Flake, Bidirectional LAP & Universal CNSA 2.0** | `nix flake check --offline` (**8/8**), x86-64 + AArch64 Adapted LAP (**0 raw sites**), `noble-witness-check certify-native-refine`, `NobleNativeRefineExt.lean`, `Aarch64LowerRefinement.lean`, `NobleCnsa2UniversalChannelE2E.lean`, `NobleAeadUniversalE2E.lean` | All 8 flake checks PASS (`lean-triple-kernel-{master,universal,pqc-cnsa2,native-ext-aarch64}`, live `X86_64EncodingDiff` + `Aarch64EncodingDiff` + `aarch64_lower_e2e`, `tcb-hygiene-and-zero-posix` `12/12` & `7/7`); `noble-pcc prod_loc=16,463 <= 16,463` | [Vault #46](docs/vault/46-production-readiness-wave.adoc), [Vault #44](docs/vault/44-vcgen-pipeline-aarch64-lap-universal-cnsa2-and-zerotrust-demo.adoc) |
 | **Mantle Store Compatibility & Castore Dedup** | `crates/noble-store-core` (`mantle_compat`, `mantle_adapter`) + `tools/noble-iroh-store` (`mantle-info`, `mantle-put/get-chunked`, `mantle-admit`) | Explicit `Snix` & `Casita` capability profiles, `mantle-store-state-v2`, `noble-mantle-output-pathinfo/v1`, newline-aligned Option B `leanexport` chunked dedup, 1,024-root `CasitaBatchPlanner`, symlink-hardened `O_NOFOLLOW` preflight (honest self-contained framing) | [Vault #45](docs/vault/45-mantle-store-compatibility-and-castore-optimization.adoc) |
 | **Rust Verification (Verus & Vermilion)** | `noble-pcc-elf-core`, `noble-pcc-core` (incl. `wx_hotswap_core` & `pvh_pt_audit`) | `./scripts/verify-verus.sh`: **532/532** verified, `0` errors (`91/91` named obligations & reviewed-property pins); Vermilion userland `7/7` modules (`997/997` obligations, `#vrml_audit` PASS, `0` measured SMT winners) | [Vault #41](docs/vault/41-zero-posix-full-stack-nostd-kernel-and-vermilion-wx.adoc), [Vault #44](docs/vault/44-vcgen-pipeline-aarch64-lap-universal-cnsa2-and-zerotrust-demo.adoc) |
 | **Reflective `ExecCert` & Option B Sandbox** | `NobleReflectiveExecCertSem.lean` + `NobleReflectiveCertDemo.lean` (`214` LOC) | **`22.51×` proof-size collapse** (`214` vs `4,817` LOC), **`0.886s`** live hardened `bwrap`+`prlimit`+`seccomp` triple-kernel Option B replay; `cargo-octet check` clean | [Vault #28](docs/vault/28-wave23-8of8-zero-z3-clean-tcb-aarch64-t1-reflective-parsers-receipts.adoc), [Audit](docs/audit-wave22-redteam-report.md) |
@@ -201,7 +201,7 @@ noble version --json
 noble schemas --json
 noble tcb-footprint --markdown
 
-# 4. Run full 7/7 pure-sandbox Nix flake checks, 12/12 static TCB hygiene, 7/7 Zero-POSIX & Schema Freeze v1
+# 4. Run full 8/8 pure-sandbox Nix flake checks, 12/12 static TCB hygiene, 7/7 Zero-POSIX & Schema Freeze v1
 nix flake check --offline -L
 ./scripts/check-tcb-hygiene.sh
 ./scripts/check-zero-posix.sh

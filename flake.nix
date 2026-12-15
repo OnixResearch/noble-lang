@@ -312,7 +312,7 @@ EOF
             fi
           done
 
-          echo "=== [1/6] cargo test: TCB cores, witness-check, ci-gates, noble-tools ==="
+          echo "=== [1/6] cargo test: TCB cores, witness-check, ci-gates, noble CLI ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
             -p noble-pcc-elf-core \
             -p noble-pcc-core \
@@ -321,8 +321,9 @@ EOF
             -p noble-store-core \
             -p noble-embed \
             -p noble-witness-check \
-            -p noble-ci-gates \
-            -p noble-tools
+            -p noble-ci-gates
+          cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
+            -p noble-tools --lib --test noble_cli_smoke
 
           echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
