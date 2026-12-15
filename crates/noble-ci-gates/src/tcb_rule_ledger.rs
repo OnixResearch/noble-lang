@@ -1113,7 +1113,8 @@ pub fn verify_tcb_rule_ledger(
         let pins_json_src = reader.read_repo_file("pins/verifier-toolchain.json");
         let custody_src = reader.read_repo_file("crates/noble-pcc/src/release/custody.rs");
         let optb_src = reader.read_repo_file("crates/noble-pcc/src/release/option_b_sandbox.rs");
-        let lms_src = reader.read_repo_file("crates/noble-pcc/src/pqc_lms.rs");
+        let lms_src = reader.read_repo_file("crates/noble-verify-core/src/pqc_lms.rs");
+        let pcc_lms_reexport_src = reader.read_repo_file("crates/noble-pcc/src/pqc_lms.rs");
 
         match (tc, pcc_elf_src, pins_json_src, custody_src, optb_src, lms_src) {
             (
@@ -1222,7 +1223,7 @@ pub fn verify_tcb_rule_ledger(
                     .and_then(Value::as_str);
                 if actual_lms_label.is_none() || actual_lms_label.as_deref() != expected_lms_label {
                     errors.push(format!(
-                        "{LOCK_REL}: LMS_ALGORITHM_LABEL drifted from crates/noble-pcc/src/pqc_lms.rs"
+                        "{LOCK_REL}: LMS_ALGORITHM_LABEL drifted from crates/noble-verify-core/src/pqc_lms.rs"
                     ));
                 }
 
@@ -1236,9 +1237,17 @@ pub fn verify_tcb_rule_ledger(
                     let expected_int = tc_val.get(int_const).and_then(Value::as_u64);
                     if actual_int.is_none() || expected_int != actual_int {
                         errors.push(format!(
-                            "{LOCK_REL}: pinned_toolchain.{int_const} drifted from crates/noble-pcc/src/pqc_lms.rs ({actual_int:?})"
+                            "{LOCK_REL}: pinned_toolchain.{int_const} drifted from crates/noble-verify-core/src/pqc_lms.rs ({actual_int:?})"
                         ));
                     }
+                }
+                if !pcc_lms_reexport_src
+                    .as_deref()
+                    .is_some_and(|s| s.contains("noble_verify_core::pqc_lms"))
+                {
+                    errors.push(format!(
+                        "{LOCK_REL}: crates/noble-pcc/src/pqc_lms.rs must delegate canonical SP 800-208 LMS constants to noble_verify_core::pqc_lms"
+                    ));
                 }
 
                 match tc_val.get("permitted_axioms").and_then(Value::as_array) {

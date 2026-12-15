@@ -1053,11 +1053,18 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
         if arr.len() != 4 {
             return Err(format!("E_JTAGG: chacha20_qr[{idx}] len != 4"));
         }
+        let parse_u32_elem = |lane: usize| -> Result<u32, String> {
+            let raw = arr[lane]
+                .as_u64()
+                .ok_or_else(|| format!("E_JTAGG: chacha20_qr[{idx}][{lane}] not integer"))?;
+            u32::try_from(raw)
+                .map_err(|_| format!("E_JTAGG: chacha20_qr[{idx}][{lane}] out of u32 range: {raw}"))
+        };
         let got = [
-            arr[0].as_u64().unwrap_or(0) as u32,
-            arr[1].as_u64().unwrap_or(0) as u32,
-            arr[2].as_u64().unwrap_or(0) as u32,
-            arr[3].as_u64().unwrap_or(0) as u32,
+            parse_u32_elem(0)?,
+            parse_u32_elem(1)?,
+            parse_u32_elem(2)?,
+            parse_u32_elem(3)?,
         ];
         let exp = chacha20_qr_spec(inp[0], inp[1], inp[2], inp[3]);
         if got != exp {
