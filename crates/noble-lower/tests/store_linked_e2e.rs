@@ -18,15 +18,21 @@ use std::time::Instant;
 
 use noble_lower::aarch64_lower::BuiltinAarch64Kernel;
 use noble_lower::store_linked_emit::{
-    compute_nsto_code_blake3, emit_aarch64_caller_stub, emit_aarch64_nsto_from_builtins,
-    emit_nsto_v1, emit_x86_caller_stub, emit_x86_nsto_from_store_world_sources,
-    emit_x86_rip_caller_nsto_artifact, emit_x86_scaling_nsto_artifact, parse_and_check_nsto_v1,
-    ArtifactBaseTable, CallerStubSpec, NstoDepSpec, NstoDigest, NstoEntryInput, NstoIsa,
-    StoreLinkedBundle, X86CallerStubMode, X86NstoKernelBuildMode, X86StoreWorldNstoInput,
-    COMPILER_TRUST_ROLE_UNTRUSTED, NSTO_BUNDLE_SCHEMA, NSTO_HEADER_SIZE, NSTO_MAGIC,
-    NSTO_PAGE_SIZE, NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
+    compute_nsto_artifact_blake3, compute_nsto_code_blake3, emit_aarch64_caller_stub,
+    emit_aarch64_nsto_from_builtins, emit_nsto_v1, emit_x86_caller_stub,
+    emit_x86_nsto_from_store_world_sources, emit_x86_rip_caller_nsto_artifact,
+    emit_x86_scaling_nsto_artifact, parse_and_check_nsto_v1, ArtifactBaseTable, CallerStubSpec,
+    NstoDepSpec, NstoDigest, NstoEntryInput, NstoIsa, StoreLinkedBundle, X86CallerStubMode,
+    X86NstoKernelBuildMode, X86StoreWorldNstoInput, COMPILER_TRUST_ROLE_UNTRUSTED,
+    NSTO_BUNDLE_SCHEMA, NSTO_HEADER_SIZE, NSTO_MAGIC, NSTO_PAGE_SIZE, NSTO_TRAMPOLINE_STRIDE,
+    NSTO_VERSION,
 };
 use noble_lower::x86_typed::{Gpr, RegAllocInst};
+use noble_verify_core::store_linked::{
+    compute_nsto_artifact_blake3 as core_compute_nsto_artifact_blake3,
+    compute_nsto_code_blake3 as core_compute_nsto_code_blake3, parse_and_verify_nsto,
+    parse_and_verify_nsto_pinned, ArtifactBaseTableCore,
+};
 
 fn repo_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -138,9 +144,20 @@ fn nsto_v1_wire_format_x86_and_aarch64_real_kernels_and_zero_elf_dyn() {
     );
     assert_eq!(
         x86_art.artifact_blake3,
+        compute_nsto_artifact_blake3(&x86_art.nsto_bytes)
+    );
+    assert_eq!(
+        x86_art.code_blake3,
         compute_nsto_code_blake3(&x86_art.rx_code_bytes)
     );
-    assert_eq!(x86_art.artifact_blake3, x86_art.code_blake3);
+    assert_ne!(x86_art.artifact_blake3, x86_art.code_blake3);
+    let core_x86 = parse_and_verify_nsto_pinned(
+        &x86_art.nsto_bytes,
+        x86_art.artifact_blake3.as_bytes(),
+    )
+    .expect("noble-verify-core must verify x86_art");
+    assert_eq!(core_x86.code_blake3(), *x86_art.code_blake3.as_bytes());
+    assert_eq!(core_x86.unverified_code_bytes(), 0);
 
     // Check every fixed 8-byte x86-64 trampoline: [0xE9, rel32_le, 0xCC, 0xCC, 0xCC] — ZERO 0xFF!
     for (idx, rec) in x86_art.entries.iter().enumerate() {
@@ -169,6 +186,21 @@ fn nsto_v1_wire_format_x86_and_aarch64_real_kernels_and_zero_elf_dyn() {
         u32::from_le_bytes(a64_art.nsto_bytes[20..24].try_into().expect("entries")),
         10
     );
+    assert_eq!(
+        a64_art.artifact_blake3,
+        compute_nsto_artifact_blake3(&a64_art.nsto_bytes)
+    );
+    assert_eq!(
+        a64_art.code_blake3,
+        compute_nsto_code_blake3(&a64_art.rx_code_bytes)
+    );
+    let core_a64 = parse_and_verify_nsto_pinned(
+        &a64_art.nsto_bytes,
+        a64_art.artifact_blake3.as_bytes(),
+    )
+    .expect("noble-verify-core must verify a64_art");
+    assert_eq!(core_a64.code_blake3(), *a64_art.code_blake3.as_bytes());
+    assert_eq!(core_a64.unverified_code_bytes(), 0);
     for (idx, rec) in a64_art.entries.iter().enumerate() {
         let off = idx * 8;
         let slot = &a64_art.rx_code_bytes[off..off + 8];
@@ -406,6 +438,25 @@ fn nsto_hotswap_subsumption_accepts_shifted_body_offset_and_rejects_violations()
     let res_err = parse_and_check_nsto_v1(&bad_res).expect_err("must reject non-zero reserved");
     assert_eq!(res_err.code(), "E_NSTO_NONZERO_RESERVED");
 
+    // Negative control 7: aliasing hot-swap against retiring slot VA -> fail-closed!
+    let alias_err = table
+        .plan_zero_rebuild_hotswap(0, &dep_v2, 0x1000_0000)
+        .expect_err("must reject hot-swap aliasing retiring slot");
+    assert_eq!(alias_err.code(), "E_NSTO_BASE_OVERLAP");
+
+    // Cross-crate verification against `noble_verify_core::store_linked::ArtifactBaseTableCore`.
+    let core_v1 = parse_and_verify_nsto(&dep_v1.nsto_bytes).expect("core verify dep_v1");
+    let core_v2 = parse_and_verify_nsto(&dep_v2.nsto_bytes).expect("core verify dep_v2");
+    let mut core_table = ArtifactBaseTableCore::new();
+    core_table
+        .register_artifact(0x1000_0000, core_v1)
+        .expect("core register dep_v1");
+    assert_eq!(
+        *table.table_blake3().as_bytes(),
+        core_table.table_blake3(),
+        "noble-lower and noble-verify-core table_blake3 must match bit-for-bit before hot-swap"
+    );
+
     // Positive zero-rebuild atomic hot-swap (`body_offset 64 -> 192`).
     let plan = table
         .plan_zero_rebuild_hotswap(0, &dep_v2, 0x2000_0000)
@@ -416,12 +467,23 @@ fn nsto_hotswap_subsumption_accepts_shifted_body_offset_and_rejects_violations()
     assert_eq!(plan.relocation_writes_required, 1);
     assert_eq!(plan.entry_deltas[0].old_body_offset, 64);
     assert_eq!(plan.entry_deltas[0].new_body_offset, 192);
+    assert_eq!(plan.old_generation, 1);
+    assert_eq!(plan.new_generation, 2);
     assert_ne!(plan.table_blake3_before, plan.table_blake3_after);
 
     let after_digest = table
         .apply_zero_rebuild_hotswap(&plan, &dep_v2)
         .expect("apply hot-swap");
+    let core_gen = core_table
+        .hot_swap_artifact(0, 0x2000_0000, core_v2)
+        .expect("core hot-swap dep_v1 -> dep_v2");
+    assert_eq!(core_gen, 2);
     assert_eq!(after_digest, plan.table_blake3_after);
+    assert_eq!(
+        *after_digest.as_bytes(),
+        core_table.table_blake3(),
+        "noble-lower and noble-verify-core table_blake3 must match bit-for-bit after hot-swap"
+    );
     assert_eq!(
         table.resolve_trampoline_addr(0, 0).expect("resolve v2 slot 0"),
         0x2000_0000
@@ -606,12 +668,78 @@ fn live_zen5_prot_none_two_level_base_table_and_zero_rebuild_hotswap() {
     .expect("emit RIP-relative caller NSTO");
     assert!(caller_nsto.rx_code_bytes.len() <= NSTO_PAGE_SIZE as usize);
 
-    // Also validate planner bundle + hot-swap plan in Rust before running live silicon.
+    // Cross-crate TCB verification: `dep_v1`, `dep_v2`, and `caller_nsto` MUST all pass
+    // Verus-backed `noble_verify_core::store_linked::parse_and_verify_nsto`, with exact
+    // whole-file `artifact_blake3 = BLAKE3(nsto_bytes)`, exact `code_blake3`, exact caller
+    // dependency pin, and bit-for-bit `table_blake3()` parity before and after hot-swap!
+    let core_dep_v1 = parse_and_verify_nsto_pinned(
+        &dep_v1.nsto_bytes,
+        dep_v1.artifact_blake3.as_bytes(),
+    )
+    .expect("noble-verify-core must verify dep_v1");
+    let core_dep_v2 = parse_and_verify_nsto_pinned(
+        &dep_v2.nsto_bytes,
+        dep_v2.artifact_blake3.as_bytes(),
+    )
+    .expect("noble-verify-core must verify dep_v2");
+    let core_caller = parse_and_verify_nsto_pinned(
+        &caller_nsto.nsto_bytes,
+        caller_nsto.artifact_blake3.as_bytes(),
+    )
+    .expect("noble-verify-core must verify caller_nsto");
+
+    assert_eq!(
+        *dep_v1.artifact_blake3.as_bytes(),
+        core_compute_nsto_artifact_blake3(&dep_v1.nsto_bytes)
+    );
+    assert_eq!(
+        *dep_v1.code_blake3.as_bytes(),
+        core_compute_nsto_code_blake3(&dep_v1.rx_code_bytes)
+    );
+    assert_eq!(core_dep_v1.code_blake3(), *dep_v1.code_blake3.as_bytes());
+    assert_eq!(
+        *dep_v2.artifact_blake3.as_bytes(),
+        core_compute_nsto_artifact_blake3(&dep_v2.nsto_bytes)
+    );
+    assert_eq!(core_dep_v2.code_blake3(), *dep_v2.code_blake3.as_bytes());
+    assert_eq!(
+        *caller_nsto.artifact_blake3.as_bytes(),
+        core_compute_nsto_artifact_blake3(&caller_nsto.nsto_bytes)
+    );
+    assert_eq!(core_caller.code_blake3(), *caller_nsto.code_blake3.as_bytes());
+    assert_eq!(core_caller.deps().len(), 1);
+    assert_eq!(
+        core_caller.deps()[0].dep_artifact_blake3,
+        *dep_v1.artifact_blake3.as_bytes()
+    );
+    assert_eq!(
+        core_caller.deps()[0].dep_artifact_blake3,
+        core_dep_v1.artifact_blake3()
+    );
+    assert_eq!(
+        core_caller.deps()[0].dep_artifact_blake3,
+        core_compute_nsto_artifact_blake3(&dep_v1.nsto_bytes)
+    );
+
+    // Also validate planner bundle + hot-swap plan in Rust before running live silicon,
+    // verifying bit-for-bit `table_blake3()` parity with `noble_verify_core::ArtifactBaseTableCore`.
     let mut base_table = ArtifactBaseTable::new();
     let slot0 = base_table
         .register_artifact(&dep_v1, dep_abi, 0x1000_0000)
         .expect("register v1");
     assert_eq!(slot0, 0);
+
+    let mut core_base_table = ArtifactBaseTableCore::new();
+    let core_slot0 = core_base_table
+        .register_artifact(0x1000_0000, core_dep_v1)
+        .expect("core register v1");
+    assert_eq!(core_slot0, 0);
+    assert_eq!(
+        *base_table.table_blake3().as_bytes(),
+        core_base_table.table_blake3(),
+        "ArtifactBaseTable::table_blake3 must match ArtifactBaseTableCore::table_blake3 bit-for-bit"
+    );
+
     let bundle = StoreLinkedBundle::assemble(
         caller_nsto.clone(),
         vec![dep_v1.clone()],
@@ -621,11 +749,28 @@ fn live_zen5_prot_none_two_level_base_table_and_zero_rebuild_hotswap() {
     .expect("assemble StoreLinkedBundle");
     assert!(!bundle.execution_admitted);
     assert!(!bundle.independent_kernel_verified);
+    assert_eq!(
+        *bundle.table_blake3.as_bytes(),
+        core_base_table.table_blake3()
+    );
     let plan = base_table
         .plan_zero_rebuild_hotswap(0, &dep_v2, 0x2000_0000)
         .expect("plan live hot-swap");
     assert_eq!(plan.caller_bytes_changed, 0);
     assert_eq!(plan.relocation_writes_required, 1);
+    let applied_table_digest = base_table
+        .apply_zero_rebuild_hotswap(&plan, &dep_v2)
+        .expect("apply live hot-swap plan");
+    let core_next_gen = core_base_table
+        .hot_swap_artifact(0, 0x2000_0000, core_dep_v2)
+        .expect("core hot-swap v1 -> v2");
+    assert_eq!(core_next_gen, 2);
+    assert_eq!(plan.new_generation, 2);
+    assert_eq!(
+        *applied_table_digest.as_bytes(),
+        core_base_table.table_blake3(),
+        "post-hotswap ArtifactBaseTable::table_blake3 must match ArtifactBaseTableCore bit-for-bit"
+    );
 
     // Also emit a BaseTableRegister (r8) stub for slot 0 to prove both addressing modes on Zen 5.
     let r8_stub = emit_x86_caller_stub(
