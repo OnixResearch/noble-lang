@@ -12,8 +12,8 @@
 //!   [`X86InstSpec::may_modify_cond_flags`] are computed strictly from the exact flag bitmasks
 //!   (`flags_written`, `flags_preserved`, `flags_undef`) — NEVER hand-duplicated across passes.
 
-use crate::aarch64_typed::A64Inst;
-use crate::x86_typed::{AluOp, CondCode, RegAllocInst};
+use crate::aarch64_typed::{A64Inst, A64PairMode, A64Reg};
+use crate::x86_typed::{AluOp, CondCode, Gpr, RegAllocInst};
 
 /// Canonical alias for the typed x86-64 LAP instruction enum classified by [`x86_inst_spec`].
 pub type X86Inst = RegAllocInst;
@@ -1165,6 +1165,883 @@ pub const fn a64_inst_spec(inst: &A64Inst) -> A64InstSpec {
     }
 }
 
+// ============================================================================
+// Exhaustive Single-Source Register & Spill Access Tables (x86-64 & AArch64)
+// ============================================================================
+
+/// 16-bit architectural x86-64 GPR bitmask (`bit i = Gpr::from_enc(i)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct X86RegMask(u16);
+
+impl X86RegMask {
+    pub const EMPTY: Self = Self(0);
+
+    pub const fn of(r: Gpr) -> Self {
+        Self(1u16 << (r.enc() as u32))
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains(self, r: Gpr) -> bool {
+        (self.0 & (1u16 << (r.enc() as u32))) != 0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+}
+
+/// Complete architectural register/memory read-write summary for an [`X86Inst`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct X86RegAccess {
+    /// Exact set of GPRs read by this instruction.
+    pub reads: X86RegMask,
+    /// Exact set of GPRs written (full or partial) by this instruction.
+    pub writes: X86RegMask,
+    /// Exact set of GPRs whose ALL 64 bits are unconditionally overwritten by this instruction.
+    pub full_writes: X86RegMask,
+    /// `Some(dst)` iff this instruction is a pure (non-memory, non-control-flow, non-SP/RBP)
+    /// register instruction whose sole register side-effect is writing `dst`.
+    /// Eliminating it when `dst` is dead (and flags are dead if `may_modify_cond_flags()`) is
+    /// unconditionally sound and cannot suppress a fault.
+    pub pure_eliminable_def: Option<Gpr>,
+    /// `true` iff this instruction reads memory (stack spill or arbitrary memory).
+    pub reads_mem: bool,
+    /// `true` iff this instruction writes memory (stack spill or arbitrary memory).
+    pub writes_mem: bool,
+}
+
+/// Classification of an [`X86Inst`] accessing the `[rbp - off]` regalloc spill frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum X86SpillAccess {
+    Load { dst: Gpr, off: u32 },
+    Store { off: u32, src: Gpr },
+    Cmp { off: u32 },
+}
+
+const X86_SYSV_CALL_READS: X86RegMask = X86RegMask::of(Gpr::Rdi)
+    .union(X86RegMask::of(Gpr::Rsi))
+    .union(X86RegMask::of(Gpr::Rdx))
+    .union(X86RegMask::of(Gpr::Rcx))
+    .union(X86RegMask::of(Gpr::R8))
+    .union(X86RegMask::of(Gpr::R9))
+    .union(X86RegMask::of(Gpr::Rsp));
+
+const X86_SYSV_CALL_CLOBBERS: X86RegMask = X86RegMask::of(Gpr::Rax)
+    .union(X86RegMask::of(Gpr::Rcx))
+    .union(X86RegMask::of(Gpr::Rdx))
+    .union(X86RegMask::of(Gpr::Rsi))
+    .union(X86RegMask::of(Gpr::Rdi))
+    .union(X86RegMask::of(Gpr::R8))
+    .union(X86RegMask::of(Gpr::R9))
+    .union(X86RegMask::of(Gpr::R10))
+    .union(X86RegMask::of(Gpr::R11));
+
+const X86_RET_READS: X86RegMask = X86RegMask::of(Gpr::Rax)
+    .union(X86RegMask::of(Gpr::Rsp))
+    .union(X86RegMask::of(Gpr::Rbx))
+    .union(X86RegMask::of(Gpr::Rbp))
+    .union(X86RegMask::of(Gpr::R12))
+    .union(X86RegMask::of(Gpr::R13))
+    .union(X86RegMask::of(Gpr::R14))
+    .union(X86RegMask::of(Gpr::R15));
+
+const fn x86_is_non_frame_gpr(r: Gpr) -> bool {
+    !matches!(r, Gpr::Rsp | Gpr::Rbp)
+}
+
+/// Authoritative exhaustive register/memory access summary for every [`X86Inst`] (ZERO `_ =>`).
+pub const fn x86_reg_access(inst: &X86Inst) -> X86RegAccess {
+    match *inst {
+        X86Inst::PushReg(r) => X86RegAccess {
+            reads: X86RegMask::of(r).union(X86RegMask::of(Gpr::Rsp)),
+            writes: X86RegMask::of(Gpr::Rsp),
+            full_writes: X86RegMask::of(Gpr::Rsp),
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: true,
+        },
+        X86Inst::PopReg(r) => X86RegAccess {
+            reads: X86RegMask::of(Gpr::Rsp),
+            writes: X86RegMask::of(r).union(X86RegMask::of(Gpr::Rsp)),
+            full_writes: X86RegMask::of(r).union(X86RegMask::of(Gpr::Rsp)),
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: false,
+        },
+        X86Inst::MovRR { dst, src } => X86RegAccess {
+            reads: X86RegMask::of(src),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::MovImm64 { dst, imm: _ }
+        | X86Inst::MovImm32Z { dst, imm: _ }
+        | X86Inst::MovImm32S { dst, imm: _ }
+        | X86Inst::XorSelf32 { dst } => X86RegAccess {
+            reads: X86RegMask::EMPTY,
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::AluRR { op: _, dst, src } | X86Inst::ImulRR { dst, src } => X86RegAccess {
+            reads: X86RegMask::of(dst).union(X86RegMask::of(src)),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::AluRI8 {
+            op: _,
+            dst,
+            imm8: _,
+        }
+        | X86Inst::AluRI32 {
+            op: _,
+            dst,
+            imm32: _,
+        }
+        | X86Inst::ShiftImm8 {
+            op: _,
+            dst,
+            shamt: _,
+        }
+        | X86Inst::ShiftOne { op: _, dst }
+        | X86Inst::IncReg(dst)
+        | X86Inst::Bswap32Reg(dst)
+        | X86Inst::Bswap64Reg(dst) => X86RegAccess {
+            reads: X86RegMask::of(dst),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        // `Bswap16Reg` (`ROL r16, 8`) only modifies low 16 bits, preserving upper 48 bits.
+        X86Inst::Bswap16Reg(dst) => X86RegAccess {
+            reads: X86RegMask::of(dst),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::ShiftCl { op: _, dst } => X86RegAccess {
+            reads: X86RegMask::of(dst).union(X86RegMask::of(Gpr::Rcx)),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::CmpRR { lhs, rhs } => X86RegAccess {
+            reads: X86RegMask::of(lhs).union(X86RegMask::of(rhs)),
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::CmpRI8 { lhs, imm8: _ }
+        | X86Inst::CmpRI32 { lhs, imm32: _ }
+        | X86Inst::TestSelf(lhs) => X86RegAccess {
+            reads: X86RegMask::of(lhs),
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::CmpSpillImm8 { disp: _, imm8: _ }
+        | X86Inst::CmpSpillImm32 { disp: _, imm32: _ } => X86RegAccess {
+            reads: X86RegMask::of(Gpr::Rbp),
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: false,
+        },
+        // `SETcc AL` only writes low 8 bits of `RAX`, preserving bits 8..63.
+        X86Inst::SetccAl(_) => X86RegAccess {
+            reads: X86RegMask::of(Gpr::Rax),
+            writes: X86RegMask::of(Gpr::Rax),
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: Some(Gpr::Rax),
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::MovzxAl { dst } => X86RegAccess {
+            reads: X86RegMask::of(Gpr::Rax),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: if x86_is_non_frame_gpr(dst) {
+                Some(dst)
+            } else {
+                None
+            },
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::LoadSpill { dst, disp8: _ }
+        | X86Inst::LoadSpillNeg128 { dst }
+        | X86Inst::LoadSpill32 { dst, disp32: _ } => X86RegAccess {
+            reads: X86RegMask::of(Gpr::Rbp),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: false,
+        },
+        X86Inst::StoreSpill { disp8: _, src }
+        | X86Inst::StoreSpillNeg128 { src }
+        | X86Inst::StoreSpill32 { disp32: _, src } => X86RegAccess {
+            reads: X86RegMask::of(Gpr::Rbp).union(X86RegMask::of(src)),
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: true,
+        },
+        X86Inst::LoadMemIdx { dst, base, idx }
+        | X86Inst::LoadMemIdxSubForcedRex {
+            width: _,
+            dst,
+            base,
+            idx,
+        }
+        | X86Inst::LoadMemIdxSubCompact {
+            width: _,
+            dst,
+            base,
+            idx,
+        } => X86RegAccess {
+            reads: X86RegMask::of(base).union(X86RegMask::of(idx)),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: false,
+        },
+        X86Inst::StoreMemIdx { base, idx, src }
+        | X86Inst::StoreMemIdxSubForcedRex {
+            width: _,
+            base,
+            idx,
+            src,
+        }
+        | X86Inst::StoreMemIdxSubCompact {
+            width: _,
+            base,
+            idx,
+            src,
+        } => X86RegAccess {
+            reads: X86RegMask::of(base)
+                .union(X86RegMask::of(idx))
+                .union(X86RegMask::of(src)),
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: true,
+        },
+        X86Inst::LoadMemDisp {
+            width: _,
+            dst,
+            base,
+            disp: _,
+        } => X86RegAccess {
+            reads: X86RegMask::of(base),
+            writes: X86RegMask::of(dst),
+            full_writes: X86RegMask::of(dst),
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: false,
+        },
+        X86Inst::StoreMemDisp {
+            width: _,
+            base,
+            disp: _,
+            src,
+        } => X86RegAccess {
+            reads: X86RegMask::of(base).union(X86RegMask::of(src)),
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: true,
+        },
+        X86Inst::JccRel32 { cc: _, rel32: _ }
+        | X86Inst::JccRel8 { cc: _, rel8: _ }
+        | X86Inst::JmpRel32 { rel32: _ }
+        | X86Inst::JmpRel8 { rel8: _ }
+        | X86Inst::Int3 => X86RegAccess {
+            reads: X86RegMask::EMPTY,
+            writes: X86RegMask::EMPTY,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+        X86Inst::CallRel32 { rel32: _ } => X86RegAccess {
+            reads: X86_SYSV_CALL_READS,
+            writes: X86_SYSV_CALL_CLOBBERS,
+            full_writes: X86RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: true,
+        },
+        X86Inst::Ret => X86RegAccess {
+            reads: X86_RET_READS,
+            writes: X86RegMask::of(Gpr::Rsp),
+            full_writes: X86RegMask::of(Gpr::Rsp),
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: false,
+        },
+    }
+}
+
+/// Authoritative exhaustive `[rbp - off]` spill-frame access lookup for [`X86Inst`] (ZERO `_ =>`).
+pub const fn x86_spill_access(inst: &X86Inst) -> Option<X86SpillAccess> {
+    match *inst {
+        X86Inst::LoadSpill { dst, disp8 } => Some(X86SpillAccess::Load {
+            dst,
+            off: disp8 as u32,
+        }),
+        X86Inst::LoadSpillNeg128 { dst } => Some(X86SpillAccess::Load { dst, off: 128 }),
+        X86Inst::LoadSpill32 { dst, disp32 } => Some(X86SpillAccess::Load { dst, off: disp32 }),
+        X86Inst::StoreSpill { disp8, src } => Some(X86SpillAccess::Store {
+            off: disp8 as u32,
+            src,
+        }),
+        X86Inst::StoreSpillNeg128 { src } => Some(X86SpillAccess::Store { off: 128, src }),
+        X86Inst::StoreSpill32 { disp32, src } => Some(X86SpillAccess::Store { off: disp32, src }),
+        X86Inst::CmpSpillImm8 { disp, imm8: _ } | X86Inst::CmpSpillImm32 { disp, imm32: _ } => {
+            let off = match disp {
+                crate::x86_typed::SpillDisp::Disp8(d) => d as u32,
+                crate::x86_typed::SpillDisp::Disp32(d) => d,
+            };
+            Some(X86SpillAccess::Cmp { off })
+        }
+        X86Inst::PushReg(_)
+        | X86Inst::PopReg(_)
+        | X86Inst::MovRR { dst: _, src: _ }
+        | X86Inst::MovImm64 { dst: _, imm: _ }
+        | X86Inst::MovImm32Z { dst: _, imm: _ }
+        | X86Inst::MovImm32S { dst: _, imm: _ }
+        | X86Inst::XorSelf32 { dst: _ }
+        | X86Inst::AluRR {
+            op: _,
+            dst: _,
+            src: _,
+        }
+        | X86Inst::AluRI8 {
+            op: _,
+            dst: _,
+            imm8: _,
+        }
+        | X86Inst::AluRI32 {
+            op: _,
+            dst: _,
+            imm32: _,
+        }
+        | X86Inst::ImulRR { dst: _, src: _ }
+        | X86Inst::ShiftCl { op: _, dst: _ }
+        | X86Inst::ShiftImm8 {
+            op: _,
+            dst: _,
+            shamt: _,
+        }
+        | X86Inst::ShiftOne { op: _, dst: _ }
+        | X86Inst::CmpRR { lhs: _, rhs: _ }
+        | X86Inst::CmpRI8 { lhs: _, imm8: _ }
+        | X86Inst::CmpRI32 { lhs: _, imm32: _ }
+        | X86Inst::TestSelf(_)
+        | X86Inst::IncReg(_)
+        | X86Inst::SetccAl(_)
+        | X86Inst::MovzxAl { dst: _ }
+        | X86Inst::LoadMemIdx {
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | X86Inst::StoreMemIdx {
+            base: _,
+            idx: _,
+            src: _,
+        }
+        | X86Inst::LoadMemIdxSubForcedRex {
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | X86Inst::StoreMemIdxSubForcedRex {
+            width: _,
+            base: _,
+            idx: _,
+            src: _,
+        }
+        | X86Inst::LoadMemIdxSubCompact {
+            width: _,
+            dst: _,
+            base: _,
+            idx: _,
+        }
+        | X86Inst::StoreMemIdxSubCompact {
+            width: _,
+            base: _,
+            idx: _,
+            src: _,
+        }
+        | X86Inst::LoadMemDisp {
+            width: _,
+            dst: _,
+            base: _,
+            disp: _,
+        }
+        | X86Inst::StoreMemDisp {
+            width: _,
+            base: _,
+            disp: _,
+            src: _,
+        }
+        | X86Inst::Bswap16Reg(_)
+        | X86Inst::Bswap32Reg(_)
+        | X86Inst::Bswap64Reg(_)
+        | X86Inst::JccRel32 { cc: _, rel32: _ }
+        | X86Inst::JccRel8 { cc: _, rel8: _ }
+        | X86Inst::JmpRel32 { rel32: _ }
+        | X86Inst::JmpRel8 { rel8: _ }
+        | X86Inst::CallRel32 { rel32: _ }
+        | X86Inst::Ret
+        | X86Inst::Int3 => None,
+    }
+}
+
+/// 32-bit architectural AArch64 register bitmask:
+/// - bits `0..=30`: `X0..=X30`
+/// - bit `31`: architectural `SP` (NEVER `XZR`; `XZR` sets NO bit in any mask!)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct A64RegMask(u32);
+
+impl A64RegMask {
+    pub const EMPTY: Self = Self(0);
+    pub const SP_BIT: Self = Self(1u32 << 31);
+
+    /// Bitmask for `reg` interpreted in an operand slot classified by [`A64Reg31Kind`].
+    /// `XZR` returns [`Self::EMPTY`] because reads are constant 0 and writes are discarded.
+    pub const fn of_slot(reg: A64Reg, kind: A64Reg31Kind) -> Self {
+        match kind {
+            A64Reg31Kind::Unused => Self::EMPTY,
+            A64Reg31Kind::Xzr => {
+                if reg.enc() == 31 {
+                    Self::EMPTY
+                } else {
+                    Self(1u32 << (reg.enc() as u32))
+                }
+            }
+            A64Reg31Kind::Sp => Self(1u32 << (reg.enc() as u32)),
+        }
+    }
+
+    /// Bitmask for a general-purpose register `X0..=X30` (`SpZr` returns `EMPTY`).
+    pub const fn of_gpr(reg: A64Reg) -> Self {
+        Self::of_slot(reg, A64Reg31Kind::Xzr)
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn contains_gpr(self, reg: A64Reg) -> bool {
+        if reg.enc() == 31 {
+            false
+        } else {
+            (self.0 & (1u32 << (reg.enc() as u32))) != 0
+        }
+    }
+
+    pub const fn contains_sp(self) -> bool {
+        (self.0 & (1u32 << 31)) != 0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+}
+
+/// Complete architectural register/memory read-write summary for an [`A64Inst`],
+/// derived strictly from [`a64_inst_spec`]'s `sp_operand_positions`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct A64RegAccess {
+    /// Exact set of registers (`X0..=X30` and/or `SP`, NEVER `XZR`) read by this instruction.
+    pub reads: A64RegMask,
+    /// Exact set of registers written (full or partial) by this instruction.
+    pub writes: A64RegMask,
+    /// Exact set of registers whose ALL 64 bits are unconditionally overwritten by this instruction.
+    pub full_writes: A64RegMask,
+    /// `Some(rd)` (`X0..=X30`) iff this instruction is a pure (non-memory, non-control-flow,
+    /// non-anchor, non-SP, non-XZR) register op whose elimination when `rd` (and NZCV if
+    /// `sets_nzcv`) is dead cannot suppress a fault or alter observable state.
+    pub pure_eliminable_def: Option<A64Reg>,
+    /// `true` iff this instruction reads memory.
+    pub reads_mem: bool,
+    /// `true` iff this instruction writes memory.
+    pub writes_mem: bool,
+}
+
+const fn a64_eliminable_gpr(rd: A64Reg, kind: A64Reg31Kind) -> Option<A64Reg> {
+    match kind {
+        A64Reg31Kind::Unused => None,
+        A64Reg31Kind::Sp | A64Reg31Kind::Xzr => {
+            if rd.enc() < 31 {
+                Some(rd)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+const A64_CALL_READS: A64RegMask = A64RegMask(0x0000_00ff | (1u32 << 31)); // X0..=X7 | SP
+const A64_CALL_CLOBBERS: A64RegMask = A64RegMask(0x0007_ffff | (1u32 << 30)); // X0..=X18 | LR
+const A64_RET_READS: A64RegMask = A64RegMask(0x7ff8_0001 | (1u32 << 31)); // X0 | X19..=X30 | SP
+
+/// Authoritative exhaustive register/memory access summary for every [`A64Inst`] (ZERO `_ =>`),
+/// strictly driven by [`a64_inst_spec`]'s `SP`-vs-`XZR` operand classifications.
+pub const fn a64_reg_access(inst: &A64Inst) -> A64RegAccess {
+    let sp = a64_inst_spec(inst).sp_operand_positions;
+    match *inst {
+        A64Inst::AddReg { rd, rn, rm }
+        | A64Inst::AddsReg { rd, rn, rm }
+        | A64Inst::SubReg { rd, rn, rm }
+        | A64Inst::SubsReg { rd, rn, rm }
+        | A64Inst::AndReg { rd, rn, rm }
+        | A64Inst::OrrReg { rd, rn, rm }
+        | A64Inst::EorReg { rd, rn, rm }
+        | A64Inst::AndsReg { rd, rn, rm }
+        | A64Inst::LslReg { rd, rn, rm }
+        | A64Inst::LsrReg { rd, rn, rm }
+        | A64Inst::AsrReg { rd, rn, rm }
+        | A64Inst::Mul { rd, rn, rm }
+        | A64Inst::Csinc {
+            rd,
+            rn,
+            rm,
+            cond: _,
+        } => {
+            let w = A64RegMask::of_slot(rd, sp.rd);
+            A64RegAccess {
+                reads: A64RegMask::of_slot(rn, sp.rn).union(A64RegMask::of_slot(rm, sp.rm)),
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: a64_eliminable_gpr(rd, sp.rd),
+                reads_mem: false,
+                writes_mem: false,
+            }
+        }
+        A64Inst::Udiv { rd, rn, rm } | A64Inst::Sdiv { rd, rn, rm } => {
+            let w = A64RegMask::of_slot(rd, sp.rd);
+            A64RegAccess {
+                reads: A64RegMask::of_slot(rn, sp.rn).union(A64RegMask::of_slot(rm, sp.rm)),
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: None,
+                reads_mem: false,
+                writes_mem: false,
+            }
+        }
+        A64Inst::AddImm { rd, rn, imm12: _ }
+        | A64Inst::AddsImm { rd, rn, imm12: _ }
+        | A64Inst::SubImm { rd, rn, imm12: _ }
+        | A64Inst::SubsImm { rd, rn, imm12: _ }
+        | A64Inst::AndImm { rd, rn, imm: _ }
+        | A64Inst::OrrImm { rd, rn, imm: _ }
+        | A64Inst::EorImm { rd, rn, imm: _ }
+        | A64Inst::AndsImm { rd, rn, imm: _ }
+        | A64Inst::LslImm { rd, rn, shamt: _ }
+        | A64Inst::LsrImm { rd, rn, shamt: _ }
+        | A64Inst::AsrImm { rd, rn, shamt: _ } => {
+            let w = A64RegMask::of_slot(rd, sp.rd);
+            A64RegAccess {
+                reads: A64RegMask::of_slot(rn, sp.rn),
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: a64_eliminable_gpr(rd, sp.rd),
+                reads_mem: false,
+                writes_mem: false,
+            }
+        }
+        A64Inst::Movz {
+            rd,
+            imm16: _,
+            hw: _,
+        }
+        | A64Inst::Movn {
+            rd,
+            imm16: _,
+            hw: _,
+        } => {
+            let w = A64RegMask::of_slot(rd, sp.rd);
+            A64RegAccess {
+                reads: A64RegMask::EMPTY,
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: a64_eliminable_gpr(rd, sp.rd),
+                reads_mem: false,
+                writes_mem: false,
+            }
+        }
+        // `MOVK` preserves the other 48 bits of `rd` -> reads `rd`, NOT a full 64-bit overwrite!
+        A64Inst::Movk {
+            rd,
+            imm16: _,
+            hw: _,
+        } => {
+            let rw = A64RegMask::of_slot(rd, sp.rd);
+            A64RegAccess {
+                reads: rw,
+                writes: rw,
+                full_writes: A64RegMask::EMPTY,
+                pure_eliminable_def: a64_eliminable_gpr(rd, sp.rd),
+                reads_mem: false,
+                writes_mem: false,
+            }
+        }
+        A64Inst::Adr {
+            rd,
+            byte_offset: _,
+        }
+        | A64Inst::Adrp {
+            rd,
+            page_offset: _,
+        } => {
+            let w = A64RegMask::of_slot(rd, sp.rd);
+            A64RegAccess {
+                reads: A64RegMask::EMPTY,
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: None,
+                reads_mem: false,
+                writes_mem: false,
+            }
+        }
+        A64Inst::LdrU8 {
+            rt,
+            rn,
+            byte_offset: _,
+        }
+        | A64Inst::LdrU16 {
+            rt,
+            rn,
+            byte_offset: _,
+        }
+        | A64Inst::LdrU32 {
+            rt,
+            rn,
+            byte_offset: _,
+        }
+        | A64Inst::LdrU64 {
+            rt,
+            rn,
+            byte_offset: _,
+        } => {
+            let w = A64RegMask::of_slot(rt, sp.rd);
+            A64RegAccess {
+                reads: A64RegMask::of_slot(rn, sp.rn),
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: None,
+                reads_mem: true,
+                writes_mem: false,
+            }
+        }
+        A64Inst::StrU8 {
+            rt,
+            rn,
+            byte_offset: _,
+        }
+        | A64Inst::StrU16 {
+            rt,
+            rn,
+            byte_offset: _,
+        }
+        | A64Inst::StrU32 {
+            rt,
+            rn,
+            byte_offset: _,
+        }
+        | A64Inst::StrU64 {
+            rt,
+            rn,
+            byte_offset: _,
+        } => A64RegAccess {
+            reads: A64RegMask::of_slot(rt, sp.rd).union(A64RegMask::of_slot(rn, sp.rn)),
+            writes: A64RegMask::EMPTY,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: true,
+        },
+        A64Inst::Ldp {
+            rt1,
+            rt2,
+            rn,
+            byte_offset: _,
+            mode,
+        } => {
+            let base = A64RegMask::of_slot(rn, sp.rn);
+            let wb = match mode {
+                A64PairMode::SignedOffset => A64RegMask::EMPTY,
+                A64PairMode::PreIndex | A64PairMode::PostIndex => base,
+            };
+            let w = A64RegMask::of_slot(rt1, sp.rd)
+                .union(A64RegMask::of_slot(rt2, sp.rm))
+                .union(wb);
+            A64RegAccess {
+                reads: base,
+                writes: w,
+                full_writes: w,
+                pure_eliminable_def: None,
+                reads_mem: true,
+                writes_mem: false,
+            }
+        }
+        A64Inst::Stp {
+            rt1,
+            rt2,
+            rn,
+            byte_offset: _,
+            mode,
+        } => {
+            let base = A64RegMask::of_slot(rn, sp.rn);
+            let wb = match mode {
+                A64PairMode::SignedOffset => A64RegMask::EMPTY,
+                A64PairMode::PreIndex | A64PairMode::PostIndex => base,
+            };
+            A64RegAccess {
+                reads: A64RegMask::of_slot(rt1, sp.rd)
+                    .union(A64RegMask::of_slot(rt2, sp.rm))
+                    .union(base),
+                writes: wb,
+                full_writes: wb,
+                pure_eliminable_def: None,
+                reads_mem: false,
+                writes_mem: true,
+            }
+        }
+        A64Inst::Cbz { rt, byte_offset: _ } | A64Inst::Cbnz { rt, byte_offset: _ } => A64RegAccess {
+            reads: A64RegMask::of_slot(rt, sp.rd),
+            writes: A64RegMask::EMPTY,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+        A64Inst::Br { rn } => A64RegAccess {
+            reads: A64RegMask::of_slot(rn, sp.rn),
+            writes: A64RegMask::EMPTY,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+        A64Inst::Blr { rn } => A64RegAccess {
+            reads: A64_CALL_READS.union(A64RegMask::of_slot(rn, sp.rn)),
+            writes: A64_CALL_CLOBBERS,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: true,
+        },
+        A64Inst::Bl { byte_offset: _ } => A64RegAccess {
+            reads: A64_CALL_READS,
+            writes: A64_CALL_CLOBBERS,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: true,
+            writes_mem: true,
+        },
+        A64Inst::Ret { rn } => A64RegAccess {
+            reads: A64_RET_READS.union(A64RegMask::of_slot(rn, sp.rn)),
+            writes: A64RegMask::EMPTY,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+        A64Inst::B { byte_offset: _ }
+        | A64Inst::BCond {
+            cond: _,
+            byte_offset: _,
+        }
+        | A64Inst::Svc { imm16: _ }
+        | A64Inst::Hvc { imm16: _ }
+        | A64Inst::Brk { imm16: _ }
+        | A64Inst::Nop
+        | A64Inst::Wfe
+        | A64Inst::Wfi
+        | A64Inst::Dmb(_)
+        | A64Inst::Dsb(_)
+        | A64Inst::Isb(_) => A64RegAccess {
+            reads: A64RegMask::EMPTY,
+            writes: A64RegMask::EMPTY,
+            full_writes: A64RegMask::EMPTY,
+            pure_eliminable_def: None,
+            reads_mem: false,
+            writes_mem: false,
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1628,5 +2505,83 @@ mod tests {
             assert!(s.is_secret_timing_hazard_op);
             assert_eq!(s.ct_hazard_kind, CtHazardKind::IndirectBranchReg);
         }
+    }
+
+    #[test]
+    fn x86_and_a64_reg_access_distinguish_partial_writes_and_sp_vs_xzr() {
+        // x86 partial writes (`SetccAl`, `Bswap16Reg`) MUST NOT claim `full_writes`.
+        let setcc = x86_reg_access(&X86Inst::SetccAl(CondCode::Eq));
+        assert!(setcc.reads.contains(Gpr::Rax));
+        assert!(setcc.writes.contains(Gpr::Rax));
+        assert!(setcc.full_writes.is_empty());
+
+        let bs16 = x86_reg_access(&X86Inst::Bswap16Reg(Gpr::R8));
+        assert!(bs16.reads.contains(Gpr::R8));
+        assert!(bs16.writes.contains(Gpr::R8));
+        assert!(bs16.full_writes.is_empty());
+
+        // Frame pointers (`Rsp`, `Rbp`) are NEVER `pure_eliminable_def`.
+        assert_eq!(
+            x86_reg_access(&X86Inst::MovRR {
+                dst: Gpr::Rsp,
+                src: Gpr::Rbp,
+            })
+            .pure_eliminable_def,
+            None
+        );
+        assert_eq!(
+            x86_reg_access(&X86Inst::MovRR {
+                dst: Gpr::Rax,
+                src: Gpr::Rdi,
+            })
+            .pure_eliminable_def,
+            Some(Gpr::Rax)
+        );
+        assert_eq!(
+            x86_spill_access(&X86Inst::StoreSpillNeg128 { src: Gpr::Rax }),
+            Some(X86SpillAccess::Store {
+                off: 128,
+                src: Gpr::Rax
+            })
+        );
+
+        // AArch64: `Movk` is a partial write (`reads` includes `rd`, `full_writes` empty).
+        let movk = a64_reg_access(&A64Inst::Movk {
+            rd: A64Reg::X3,
+            imm16: 0x1234,
+            hw: 1,
+        });
+        assert!(movk.reads.contains_gpr(A64Reg::X3));
+        assert!(movk.writes.contains_gpr(A64Reg::X3));
+        assert!(movk.full_writes.is_empty());
+
+        // AArch64: `SP` vs `XZR` in `AddImm` vs `AddReg` vs `StrU64`.
+        let add_sp = a64_reg_access(&A64Inst::AddImm {
+            rd: A64Reg::SP,
+            rn: A64Reg::SP,
+            imm12: 16,
+        });
+        assert!(add_sp.reads.contains_sp());
+        assert!(add_sp.writes.contains_sp());
+        assert_eq!(add_sp.pure_eliminable_def, None);
+
+        let add_xzr = a64_reg_access(&A64Inst::AddReg {
+            rd: A64Reg::XZR,
+            rn: A64Reg::XZR,
+            rm: A64Reg::X0,
+        });
+        assert!(!add_xzr.reads.contains_sp());
+        assert!(add_xzr.reads.contains_gpr(A64Reg::X0));
+        assert!(add_xzr.writes.is_empty());
+        assert_eq!(add_xzr.pure_eliminable_def, None);
+
+        let str_sp = a64_reg_access(&A64Inst::StrU64 {
+            rt: A64Reg::XZR,
+            rn: A64Reg::SP,
+            byte_offset: 8,
+        });
+        assert!(str_sp.reads.contains_sp());
+        assert!(!str_sp.reads.contains_gpr(A64Reg::X0));
+        assert!(str_sp.writes_mem);
     }
 }

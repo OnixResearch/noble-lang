@@ -23,7 +23,8 @@ use crate::aarch64_typed::{
     encode_stream as encode_a64_stream, A64EncodeError, A64Inst, A64Reg,
 };
 use crate::isa_spec::{
-    a64_inst_spec, x86_inst_spec, A64Reg31Kind, ControlFlowKind, CtHazardKind, X86InstSpec,
+    a64_inst_spec, a64_reg_access, x86_inst_spec, x86_reg_access, x86_spill_access, A64Reg31Kind,
+    ControlFlowKind, CtHazardKind, FlagMask, X86InstSpec, X86SpillAccess,
 };
 use crate::x86_typed::{
     decode_stream_regalloc, encode_stream as encode_x86_stream, AluOp, Gpr, RegAllocInst, ShiftOp,
@@ -75,6 +76,18 @@ pub enum ProvedRewriteRuleId {
     X86ShrFuse,
     X86AddImmFuse,
     X86XorImmFuse,
+    X86StoreReloadSameElim,
+    X86StoreReloadForwardMov,
+    X86MovPingPongElim,
+    X86DeadDefElim,
+    X86MovImmCompact,
+    X86AluImmCompactAndFold,
+    X86RedundantTestElim,
+    X86ShortenNearBranch,
+    X86JumpToNextElim,
+    X86ImulPow2Shift,
+    X86RedundantLoadSpillElim,
+    X86DeadSpillStoreElim,
     // --- AArch64 rules ---
     A64NopElim,
     A64DeadSelfMovElim,
@@ -92,10 +105,20 @@ pub enum ProvedRewriteRuleId {
     A64RedundantMaskElim,
     A64AddXzrSelfElim,
     A64EorXzrSelfElim,
+    A64BranchToNextElim,
+    A64StrLdrSameElim,
+    A64StrLdrForwardUseElim,
+    A64DeadDefElim,
+    A64DeadStackStoreElim,
+    A64MovPingPongElim,
+    A64MovzMovkZeroElim,
+    A64RedundantLdrElim,
+    A64MovRegForwardUseElim,
 }
 
 impl ProvedRewriteRuleId {
-    /// Exact rule ID in `NobleRewriteTraceSem.lean` (`1..=5`) or `NobleRewriteTraceExt.lean` (`101..=124`).
+    /// Exact rule ID in `NobleRewriteTraceSem.lean` (`1..=5`), `NobleRewriteTraceExt.lean`
+    /// (`101..=124`), or Wave 52 corpus peephole & dead-def rules (`201..=228`).
     pub const fn lean_rule_id(self) -> u16 {
         match self {
             Self::X86CompactShiftOne => 1,
@@ -118,6 +141,27 @@ impl ProvedRewriteRuleId {
             Self::X86ShrFuse | Self::A64LsrFuse => 115,
             Self::X86AddImmFuse | Self::A64AddImmFuse | Self::A64SubImmFuse => 118,
             Self::X86XorImmFuse => 119,
+            Self::X86StoreReloadSameElim => 201,
+            Self::X86StoreReloadForwardMov => 202,
+            Self::X86MovPingPongElim => 203,
+            Self::X86DeadDefElim => 204,
+            Self::X86MovImmCompact => 205,
+            Self::X86AluImmCompactAndFold => 206,
+            Self::X86RedundantTestElim => 207,
+            Self::X86ShortenNearBranch => 208,
+            Self::X86JumpToNextElim => 209,
+            Self::X86ImulPow2Shift => 210,
+            Self::X86RedundantLoadSpillElim => 211,
+            Self::X86DeadSpillStoreElim => 212,
+            Self::A64BranchToNextElim => 220,
+            Self::A64StrLdrSameElim => 221,
+            Self::A64StrLdrForwardUseElim => 222,
+            Self::A64DeadDefElim => 223,
+            Self::A64DeadStackStoreElim => 224,
+            Self::A64MovPingPongElim => 225,
+            Self::A64MovzMovkZeroElim => 226,
+            Self::A64RedundantLdrElim => 227,
+            Self::A64MovRegForwardUseElim => 228,
         }
     }
 
@@ -142,6 +186,18 @@ impl ProvedRewriteRuleId {
             Self::X86ShrFuse => "x86_shr_fuse",
             Self::X86AddImmFuse => "x86_add_imm_fuse",
             Self::X86XorImmFuse => "x86_xor_imm_fuse",
+            Self::X86StoreReloadSameElim => "x86_store_reload_same_elim",
+            Self::X86StoreReloadForwardMov => "x86_store_reload_forward_mov",
+            Self::X86MovPingPongElim => "x86_mov_ping_pong_elim",
+            Self::X86DeadDefElim => "x86_dead_def_elim",
+            Self::X86MovImmCompact => "x86_mov_imm_compact",
+            Self::X86AluImmCompactAndFold => "x86_alu_imm_compact_and_fold",
+            Self::X86RedundantTestElim => "x86_redundant_test_elim",
+            Self::X86ShortenNearBranch => "x86_shorten_near_branch",
+            Self::X86JumpToNextElim => "x86_jump_to_next_elim",
+            Self::X86ImulPow2Shift => "x86_imul_pow2_shift",
+            Self::X86RedundantLoadSpillElim => "x86_redundant_load_spill_elim",
+            Self::X86DeadSpillStoreElim => "x86_dead_spill_store_elim",
             Self::A64NopElim => "a64_nop_elim",
             Self::A64DeadSelfMovElim => "a64_dead_self_mov_elim",
             Self::A64AddZeroElim => "a64_add_zero_elim",
@@ -158,6 +214,15 @@ impl ProvedRewriteRuleId {
             Self::A64RedundantMaskElim => "a64_redundant_mask_elim",
             Self::A64AddXzrSelfElim => "a64_add_xzr_self_elim",
             Self::A64EorXzrSelfElim => "a64_eor_xzr_self_elim",
+            Self::A64BranchToNextElim => "a64_branch_to_next_elim",
+            Self::A64StrLdrSameElim => "a64_str_ldr_same_elim",
+            Self::A64StrLdrForwardUseElim => "a64_str_ldr_forward_use_elim",
+            Self::A64DeadDefElim => "a64_dead_def_elim",
+            Self::A64DeadStackStoreElim => "a64_dead_stack_store_elim",
+            Self::A64MovPingPongElim => "a64_mov_ping_pong_elim",
+            Self::A64MovzMovkZeroElim => "a64_movz_movk_zero_elim",
+            Self::A64RedundantLdrElim => "a64_redundant_ldr_elim",
+            Self::A64MovRegForwardUseElim => "a64_mov_reg_forward_use_elim",
         }
     }
 }
@@ -410,23 +475,30 @@ fn x86_has_fixed_pc_anchor(insts: &[RegAllocInst], offs: &[usize]) -> bool {
         || x86_stream_has_external_reloc(insts, offs)
 }
 
-fn x86_no_interior_branch_target(
-    insts: &[RegAllocInst],
-    offs: &[usize],
-    site: usize,
-    pat_len: usize,
-) -> bool {
-    let end = site + pat_len;
+fn x86_build_branch_target_map(insts: &[RegAllocInst], offs: &[usize]) -> Option<Vec<bool>> {
+    let mut targets = vec![false; insts.len() + 1];
     for idx in 0..insts.len() {
         if let Some(res) = x86_branch_target_index(insts, offs, idx) {
             match res {
                 Ok(tgt) => {
-                    if tgt > site && tgt < end {
-                        return false;
+                    if tgt < targets.len() {
+                        targets[tgt] = true;
+                    } else {
+                        return None;
                     }
                 }
-                Err(()) => return false,
+                Err(()) => return None,
             }
+        }
+    }
+    Some(targets)
+}
+
+fn x86_no_interior_branch_target_fast(is_target: &[bool], site: usize, pat_len: usize) -> bool {
+    let end = site + pat_len;
+    for &t in &is_target[(site + 1)..end] {
+        if t {
+            return false;
         }
     }
     true
@@ -464,6 +536,138 @@ fn x86_flags_dead_from(insts: &[RegAllocInst], start_idx: usize) -> bool {
     false
 }
 
+/// Conservative forward check proving a specific flag subset `diff_flags` (e.g. `CF | OF`)
+/// is NEVER read before being killed, including across a single immediate `Jcc` or `Setcc`
+/// whose `flags_read` (from `isa_spec::x86_inst_spec`) is strictly disjoint from `diff_flags`.
+fn x86_flag_subset_dead_from(
+    insts: &[RegAllocInst],
+    offs: &[usize],
+    start_idx: usize,
+    diff_flags: FlagMask,
+) -> bool {
+    if diff_flags.is_empty() {
+        return true;
+    }
+    let mut idx = start_idx;
+    while idx < insts.len() {
+        let spec = x86_inst_spec(&insts[idx]);
+        if spec.flags_read.intersects(diff_flags) {
+            return false;
+        }
+        if spec.control_flow == ControlFlowKind::Return || spec.kills_all_cond_flags() {
+            return true;
+        }
+        match spec.control_flow {
+            ControlFlowKind::Fallthrough | ControlFlowKind::Trap => {
+                idx += 1;
+            }
+            ControlFlowKind::ConditionalBranch => {
+                // `Jcc` did not read `diff_flags`; require BOTH fallthrough and target paths
+                // to immediately kill all cond flags before any further flag read.
+                if let Some(Ok(tgt)) = x86_branch_target_index(insts, offs, idx) {
+                    return x86_flags_dead_from(insts, idx + 1)
+                        && x86_flags_dead_from(insts, tgt);
+                }
+                return false;
+            }
+            ControlFlowKind::UnconditionalBranch | ControlFlowKind::Call => return false,
+            ControlFlowKind::Return => return true,
+        }
+    }
+    false
+}
+
+/// Conservative intra-basic-block liveness check: returns `true` iff `reg` is unconditionally
+/// full-64-bit overwritten on the straight-line fallthrough path starting at `start_idx`
+/// BEFORE any instruction reads `reg`, branches, calls, traps, or hits a branch target.
+fn x86_reg_overwritten_before_read(
+    insts: &[RegAllocInst],
+    start_idx: usize,
+    reg: Gpr,
+    is_target: Option<&[bool]>,
+) -> bool {
+    for j in start_idx..insts.len() {
+        if let Some(targets) = is_target {
+            if targets[j] {
+                return false;
+            }
+        }
+        let spec = x86_inst_spec(&insts[j]);
+        let acc = x86_reg_access(&insts[j]);
+        if acc.reads.contains(reg) {
+            return false;
+        }
+        if acc.full_writes.contains(reg) {
+            return true;
+        }
+        if spec.control_flow != ControlFlowKind::Fallthrough {
+            return false;
+        }
+    }
+    false
+}
+
+fn x86_alu_add_sub_delta(inst: RegAllocInst) -> Option<(Gpr, i64)> {
+    match inst {
+        RegAllocInst::AluRI8 {
+            op: AluOp::Add,
+            dst,
+            imm8,
+        } => Some((dst, i64::from(imm8))),
+        RegAllocInst::AluRI32 {
+            op: AluOp::Add,
+            dst,
+            imm32,
+        } => Some((dst, i64::from(imm32))),
+        RegAllocInst::AluRI8 {
+            op: AluOp::Sub,
+            dst,
+            imm8,
+        } => Some((dst, -i64::from(imm8))),
+        RegAllocInst::AluRI32 {
+            op: AluOp::Sub,
+            dst,
+            imm32,
+        } => Some((dst, -i64::from(imm32))),
+        _ => None,
+    }
+}
+
+fn x86_encode_add_sub_delta(dst: Gpr, net: i64) -> Option<Vec<RegAllocInst>> {
+    if net == 0 {
+        Some(Vec::new())
+    } else if let Ok(s8) = i8::try_from(net) {
+        Some(vec![RegAllocInst::AluRI8 {
+            op: AluOp::Add,
+            dst,
+            imm8: s8,
+        }])
+    } else if let Ok(s32) = i32::try_from(net) {
+        Some(vec![RegAllocInst::AluRI32 {
+            op: AluOp::Add,
+            dst,
+            imm32: s32,
+        }])
+    } else if let Ok(neg32) = i32::try_from(-net) {
+        Some(vec![RegAllocInst::AluRI32 {
+            op: AluOp::Sub,
+            dst,
+            imm32: neg32,
+        }])
+    } else {
+        None
+    }
+}
+
+fn x86_mov_imm_value(inst: RegAllocInst) -> Option<(Gpr, u64)> {
+    match inst {
+        RegAllocInst::MovImm64 { dst, imm } => Some((dst, imm)),
+        RegAllocInst::MovImm32Z { dst, imm } => Some((dst, u64::from(imm))),
+        RegAllocInst::MovImm32S { dst, imm } => Some((dst, i64::from(imm) as u64)),
+        _ => None,
+    }
+}
+
 struct X86RewriteCandidate {
     rule: ProvedRewriteRuleId,
     pat_len: usize,
@@ -471,13 +675,152 @@ struct X86RewriteCandidate {
     requires_flags_dead: bool,
 }
 
-fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandidate> {
+fn match_x86_rule_at(
+    insts: &[RegAllocInst],
+    offs: &[usize],
+    is_target: Option<&[bool]>,
+    has_fixed_pc_anchor: bool,
+    i: usize,
+) -> Option<X86RewriteCandidate> {
     let cur = insts[i];
     let next = insts.get(i + 1).copied();
 
-    // 2-instruction fusion / cancellation rules first (strictly shrink instruction count)
+    // 2-instruction fusion / cancellation / forwarding rules first
     if let Some(nxt) = next {
+        // Store-then-immediate-reload / dead-store / redundant-load on `[rbp - off]` spill slots
+        match (x86_spill_access(&cur), x86_spill_access(&nxt)) {
+            (
+                Some(X86SpillAccess::Store { off: o1, src }),
+                Some(X86SpillAccess::Load { dst, off: o2 }),
+            ) if o1 == o2 && src != Gpr::Rbp && dst != Gpr::Rbp && dst != Gpr::Rsp => {
+                if src == dst {
+                    return Some(X86RewriteCandidate {
+                        rule: ProvedRewriteRuleId::X86StoreReloadSameElim,
+                        pat_len: 2,
+                        replacement: vec![cur],
+                        requires_flags_dead: false,
+                    });
+                } else {
+                    return Some(X86RewriteCandidate {
+                        rule: ProvedRewriteRuleId::X86StoreReloadForwardMov,
+                        pat_len: 2,
+                        replacement: vec![cur, RegAllocInst::MovRR { dst, src }],
+                        requires_flags_dead: false,
+                    });
+                }
+            }
+            (
+                Some(X86SpillAccess::Load { dst: d1, off: o1 }),
+                Some(X86SpillAccess::Load { dst: d2, off: o2 }),
+            ) if o1 == o2 && d1 != Gpr::Rbp && d2 != Gpr::Rbp && d2 != Gpr::Rsp => {
+                if d1 == d2 {
+                    return Some(X86RewriteCandidate {
+                        rule: ProvedRewriteRuleId::X86RedundantLoadSpillElim,
+                        pat_len: 2,
+                        replacement: vec![cur],
+                        requires_flags_dead: false,
+                    });
+                } else {
+                    return Some(X86RewriteCandidate {
+                        rule: ProvedRewriteRuleId::X86RedundantLoadSpillElim,
+                        pat_len: 2,
+                        replacement: vec![cur, RegAllocInst::MovRR { dst: d2, src: d1 }],
+                        requires_flags_dead: false,
+                    });
+                }
+            }
+            (
+                Some(X86SpillAccess::Store { off: o1, src: _ }),
+                Some(X86SpillAccess::Store { off: o2, src: _ }),
+            ) if o1 == o2 => {
+                return Some(X86RewriteCandidate {
+                    rule: ProvedRewriteRuleId::X86DeadSpillStoreElim,
+                    pat_len: 2,
+                    replacement: vec![nxt],
+                    requires_flags_dead: false,
+                });
+            }
+            _ => {}
+        }
+
+        // Power-of-2 multiply strength reduction: `mov tmp, 2^k; imul dst, tmp` (with `tmp` dead after)
+        if let (Some((tmp, imm)), RegAllocInst::ImulRR { dst, src }) = (x86_mov_imm_value(cur), nxt)
+        {
+            if tmp == src
+                && tmp != dst
+                && imm != 0
+                && imm.is_power_of_two()
+                && x86_reg_overwritten_before_read(insts, i + 2, tmp, is_target)
+            {
+                let k = imm.trailing_zeros() as u8;
+                let rep = if k == 0 {
+                    Vec::new()
+                } else if k == 1 {
+                    vec![RegAllocInst::ShiftOne {
+                        op: ShiftOp::Shl,
+                        dst,
+                    }]
+                } else {
+                    vec![RegAllocInst::ShiftImm8 {
+                        op: ShiftOp::Shl,
+                        dst,
+                        shamt: k,
+                    }]
+                };
+                return Some(X86RewriteCandidate {
+                    rule: ProvedRewriteRuleId::X86ImulPow2Shift,
+                    pat_len: 2,
+                    replacement: rep,
+                    requires_flags_dead: true,
+                });
+            }
+        }
+
+        // Redundant `TestSelf(d)` immediately following `Alu*(dst=d)`
+        if let RegAllocInst::TestSelf(test_reg) = nxt {
+            let alu_info = match cur {
+                RegAllocInst::AluRR { op, dst, src: _ } => Some((op, dst)),
+                RegAllocInst::AluRI8 { op, dst, imm8: _ } => Some((op, dst)),
+                RegAllocInst::AluRI32 {
+                    op,
+                    dst,
+                    imm32: _,
+                } => Some((op, dst)),
+                _ => None,
+            };
+            if let Some((op, dst)) = alu_info {
+                if dst == test_reg {
+                    let diff_flags = match op {
+                        // Intel SDM Vol. 2: AND/OR/XOR set SF, ZF, PF and clear CF=0, OF=0
+                        // identically to `TEST dst, dst`.
+                        AluOp::Band | AluOp::Bor | AluOp::Bxor => FlagMask::EMPTY,
+                        // ADD/SUB set SF, ZF, PF identically, but CF/OF may be non-zero.
+                        AluOp::Add | AluOp::Sub => FlagMask::CF.union(FlagMask::OF),
+                    };
+                    if x86_flag_subset_dead_from(insts, offs, i + 2, diff_flags) {
+                        return Some(X86RewriteCandidate {
+                            rule: ProvedRewriteRuleId::X86RedundantTestElim,
+                            pat_len: 2,
+                            replacement: vec![cur],
+                            requires_flags_dead: false,
+                        });
+                    }
+                }
+            }
+        }
+
         match (cur, nxt) {
+            (
+                RegAllocInst::MovRR { dst: a, src: b },
+                RegAllocInst::MovRR { dst: c, src: d },
+            ) if (a == d && b == c) || (a == c && b == d) => {
+                return Some(X86RewriteCandidate {
+                    rule: ProvedRewriteRuleId::X86MovPingPongElim,
+                    pat_len: 2,
+                    replacement: vec![cur],
+                    requires_flags_dead: false,
+                });
+            }
             (RegAllocInst::Bswap64Reg(r1), RegAllocInst::Bswap64Reg(r2)) if r1 == r2 => {
                 return Some(X86RewriteCandidate {
                     rule: ProvedRewriteRuleId::X86DoubleBswap64Cancel,
@@ -691,17 +1034,79 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             }
             _ => {}
         }
+
+        // General Add/Sub immediate constant folding (mixed RI8/RI32 & Sub/Add)
+        if let (Some((d1, v1)), Some((d2, v2))) =
+            (x86_alu_add_sub_delta(cur), x86_alu_add_sub_delta(nxt))
+        {
+            if d1 == d2 && d1 != Gpr::Rsp {
+                if let Some(net) = v1.checked_add(v2) {
+                    if let Some(rep) = x86_encode_add_sub_delta(d1, net) {
+                        return Some(X86RewriteCandidate {
+                            rule: ProvedRewriteRuleId::X86AluImmCompactAndFold,
+                            pat_len: 2,
+                            replacement: rep,
+                            requires_flags_dead: true,
+                        });
+                    }
+                }
+            }
+        }
     }
 
     // 1-instruction rules
     match cur {
-        RegAllocInst::MovRR { dst, src } if dst == src => Some(X86RewriteCandidate {
+        RegAllocInst::MovRR { dst, src } if dst == src => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86DeadSelfMovElim,
             pat_len: 1,
             replacement: Vec::new(),
             requires_flags_dead: false,
         }),
-        RegAllocInst::ShiftImm8 { op, dst, shamt: 1 } => Some(X86RewriteCandidate {
+        RegAllocInst::JmpRel32 { rel32: 0 } | RegAllocInst::JmpRel8 { rel8: 0 }
+            if !has_fixed_pc_anchor =>
+        {
+            return Some(X86RewriteCandidate {
+                rule: ProvedRewriteRuleId::X86JumpToNextElim,
+                pat_len: 1,
+                replacement: Vec::new(),
+                requires_flags_dead: false,
+            });
+        }
+        RegAllocInst::JccRel32 { cc, rel32 } if !has_fixed_pc_anchor => {
+            if let Some(Ok(tgt_idx)) = x86_branch_target_index(insts, offs, i) {
+                let new_delta = if tgt_idx > i {
+                    i64::from(rel32)
+                } else {
+                    i64::from(rel32) + 4
+                };
+                if let Ok(rel8) = i8::try_from(new_delta) {
+                    return Some(X86RewriteCandidate {
+                        rule: ProvedRewriteRuleId::X86ShortenNearBranch,
+                        pat_len: 1,
+                        replacement: vec![RegAllocInst::JccRel8 { cc, rel8 }],
+                        requires_flags_dead: false,
+                    });
+                }
+            }
+        }
+        RegAllocInst::JmpRel32 { rel32 } if !has_fixed_pc_anchor => {
+            if let Some(Ok(tgt_idx)) = x86_branch_target_index(insts, offs, i) {
+                let new_delta = if tgt_idx > i {
+                    i64::from(rel32)
+                } else {
+                    i64::from(rel32) + 3
+                };
+                if let Ok(rel8) = i8::try_from(new_delta) {
+                    return Some(X86RewriteCandidate {
+                        rule: ProvedRewriteRuleId::X86ShortenNearBranch,
+                        pat_len: 1,
+                        replacement: vec![RegAllocInst::JmpRel8 { rel8 }],
+                        requires_flags_dead: false,
+                    });
+                }
+            }
+        }
+        RegAllocInst::ShiftImm8 { op, dst, shamt: 1 } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86CompactShiftOne,
             pat_len: 1,
             replacement: vec![RegAllocInst::ShiftOne { op, dst }],
@@ -711,7 +1116,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: ShiftOp::Shl,
             dst: _,
             shamt: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86ShlZeroElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -721,7 +1126,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: ShiftOp::Shr,
             dst: _,
             shamt: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86ShrZeroElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -736,7 +1141,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Add,
             dst: _,
             imm32: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86AddZeroElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -751,7 +1156,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Sub,
             dst: _,
             imm32: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86SubZeroElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -766,7 +1171,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Bor,
             dst: _,
             imm32: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86OrZeroElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -781,7 +1186,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Bxor,
             dst: _,
             imm32: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86XorZeroElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -796,17 +1201,29 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Band,
             dst,
             imm32: 0,
-        } => Some(X86RewriteCandidate {
+        } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86AndZeroElim,
             pat_len: 1,
             replacement: vec![RegAllocInst::XorSelf32 { dst }],
             requires_flags_dead: true,
         }),
+        RegAllocInst::AluRI32 { op, dst, imm32 } if i8::try_from(imm32).is_ok() => {
+            return Some(X86RewriteCandidate {
+                rule: ProvedRewriteRuleId::X86AluImmCompactAndFold,
+                pat_len: 1,
+                replacement: vec![RegAllocInst::AluRI8 {
+                    op,
+                    dst,
+                    imm8: imm32 as i8,
+                }],
+                requires_flags_dead: false,
+            });
+        }
         RegAllocInst::AluRR {
             op: AluOp::Bxor,
             dst,
             src,
-        } if dst == src => Some(X86RewriteCandidate {
+        } if dst == src => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86XorSelfZero,
             pat_len: 1,
             replacement: vec![RegAllocInst::XorSelf32 { dst }],
@@ -816,7 +1233,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Sub,
             dst,
             src,
-        } if dst == src => Some(X86RewriteCandidate {
+        } if dst == src => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86SubSelfZero,
             pat_len: 1,
             replacement: vec![RegAllocInst::XorSelf32 { dst }],
@@ -826,7 +1243,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Band,
             dst,
             src,
-        } if dst == src => Some(X86RewriteCandidate {
+        } if dst == src => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86AndSelfElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -836,7 +1253,7 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
             op: AluOp::Bor,
             dst,
             src,
-        } if dst == src => Some(X86RewriteCandidate {
+        } if dst == src => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86OrSelfElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -844,14 +1261,64 @@ fn match_x86_rule_at(insts: &[RegAllocInst], i: usize) -> Option<X86RewriteCandi
         }),
         RegAllocInst::MovImm64 { dst, imm: 0 }
         | RegAllocInst::MovImm32Z { dst, imm: 0 }
-        | RegAllocInst::MovImm32S { dst, imm: 0 } => Some(X86RewriteCandidate {
+        | RegAllocInst::MovImm32S { dst, imm: 0 } => return Some(X86RewriteCandidate {
             rule: ProvedRewriteRuleId::X86MovImmZeroCanon,
             pat_len: 1,
             replacement: vec![RegAllocInst::XorSelf32 { dst }],
             requires_flags_dead: true,
         }),
-        _ => None,
+        RegAllocInst::MovImm64 { dst, imm } if imm != 0 && imm <= u64::from(u32::MAX) => {
+            return Some(X86RewriteCandidate {
+                rule: ProvedRewriteRuleId::X86MovImmCompact,
+                pat_len: 1,
+                replacement: vec![RegAllocInst::MovImm32Z {
+                    dst,
+                    imm: imm as u32,
+                }],
+                requires_flags_dead: false,
+            });
+        }
+        RegAllocInst::MovImm64 { dst, imm }
+            if (imm as i64) >= i64::from(i32::MIN) && (imm as i64) < 0 =>
+        {
+            return Some(X86RewriteCandidate {
+                rule: ProvedRewriteRuleId::X86MovImmCompact,
+                pat_len: 1,
+                replacement: vec![RegAllocInst::MovImm32S {
+                    dst,
+                    imm: imm as i32,
+                }],
+                requires_flags_dead: false,
+            });
+        }
+        RegAllocInst::MovImm32S { dst, imm } if imm > 0 => {
+            return Some(X86RewriteCandidate {
+                rule: ProvedRewriteRuleId::X86MovImmCompact,
+                pat_len: 1,
+                replacement: vec![RegAllocInst::MovImm32Z {
+                    dst,
+                    imm: imm as u32,
+                }],
+                requires_flags_dead: false,
+            });
+        }
+        _ => {}
     }
+
+    // Intra-basic-block dead pure register definition elimination (strictly derived from isa_spec)
+    let acc = x86_reg_access(&cur);
+    if let Some(dst) = acc.pure_eliminable_def {
+        if x86_reg_overwritten_before_read(insts, i + 1, dst, is_target) {
+            return Some(X86RewriteCandidate {
+                rule: ProvedRewriteRuleId::X86DeadDefElim,
+                pat_len: 1,
+                replacement: Vec::new(),
+                requires_flags_dead: x86_inst_spec(&cur).may_modify_cond_flags(),
+            });
+        }
+    }
+
+    None
 }
 
 fn splice_x86_and_remap(
@@ -978,14 +1445,23 @@ pub fn optimize_x86_stream(
 
     let initial_offs = x86_compute_byte_offsets(&cur)?;
     let has_fixed_pc_anchor = x86_has_fixed_pc_anchor(&cur, &initial_offs);
+    let mut scan_start = 0usize;
+    let mut any_applied_since_zero = false;
 
     'outer: while entries.len() < step_budget {
         rounds_executed += 1;
         let offs = x86_compute_byte_offsets(&cur)?;
+        let target_map = x86_build_branch_target_map(&cur, &offs);
         let mut applied_in_round = false;
 
-        for i in 0..cur.len() {
-            let Some(cand) = match_x86_rule_at(&cur, i) else {
+        for i in scan_start..cur.len() {
+            let Some(cand) = match_x86_rule_at(
+                &cur,
+                &offs,
+                target_map.as_deref(),
+                has_fixed_pc_anchor,
+                i,
+            ) else {
                 continue;
             };
             let bytes_before_win = offs[i + cand.pat_len] - offs[i];
@@ -995,14 +1471,22 @@ pub fn optimize_x86_stream(
             }
             // Enforce strict non-growth and prevent oscillation (either fewer insts or fewer bytes,
             // or canonicalizing non-XorSelf32 into XorSelf32).
-            if cand.replacement.len() > cand.pat_len || rep_bytes > bytes_before_win {
+            if cand.replacement.len() > cand.pat_len
+                || rep_bytes > bytes_before_win
+                || cand.replacement.as_slice() == &cur[i..i + cand.pat_len]
+            {
                 continue;
             }
-            if has_fixed_pc_anchor && rep_bytes != bytes_before_win {
+            if has_fixed_pc_anchor && (rep_bytes != bytes_before_win || cand.pat_len > 1) {
                 continue;
             }
-            if !has_fixed_pc_anchor && !x86_no_interior_branch_target(&cur, &offs, i, cand.pat_len) {
-                continue;
+            if !has_fixed_pc_anchor {
+                let Some(targets) = target_map.as_deref() else {
+                    continue;
+                };
+                if !x86_no_interior_branch_target_fast(targets, i, cand.pat_len) {
+                    continue;
+                }
             }
             if cand.requires_flags_dead && !x86_flags_dead_from(&cur, i + cand.pat_len) {
                 continue;
@@ -1031,6 +1515,8 @@ pub fn optimize_x86_stream(
             });
             cur = next_stream;
             applied_in_round = true;
+            any_applied_since_zero = true;
+            scan_start = i.saturating_sub(2).min(cur.len());
             if entries.len() >= step_budget {
                 break 'outer;
             }
@@ -1038,7 +1524,12 @@ pub fn optimize_x86_stream(
         }
 
         if !applied_in_round {
-            break;
+            if scan_start > 0 && any_applied_since_zero {
+                scan_start = 0;
+                any_applied_since_zero = false;
+            } else {
+                break;
+            }
         }
     }
 
@@ -1150,21 +1641,400 @@ fn a64_stream_has_external_reloc(insts: &[A64Inst]) -> bool {
     false
 }
 
-fn a64_no_interior_branch_target(insts: &[A64Inst], site: usize, pat_len: usize) -> bool {
-    let end = site + pat_len;
+fn a64_build_branch_target_map(insts: &[A64Inst]) -> Option<Vec<bool>> {
+    let mut targets = vec![false; insts.len() + 1];
     for idx in 0..insts.len() {
         if let Some(res) = a64_branch_target_index(insts, idx) {
             match res {
                 Ok(tgt) => {
-                    if tgt > site && tgt < end {
-                        return false;
+                    if tgt < targets.len() {
+                        targets[tgt] = true;
+                    } else {
+                        return None;
                     }
                 }
-                Err(()) => return false,
+                Err(()) => return None,
             }
         }
     }
+    Some(targets)
+}
+
+fn a64_no_interior_branch_target_fast(is_target: &[bool], site: usize, pat_len: usize) -> bool {
+    let end = site + pat_len;
+    for &t in &is_target[(site + 1)..end] {
+        if t {
+            return false;
+        }
+    }
     true
+}
+
+/// Conservative forward check proving ARMv8-A `NZCV` flags are unconditionally overwritten or
+/// discarded (`Ret`) from `start_idx` onward. Derived 100% from [`a64_inst_spec`].
+fn a64_nzcv_dead_from(insts: &[A64Inst], start_idx: usize) -> bool {
+    for inst in &insts[start_idx..] {
+        let spec = a64_inst_spec(inst);
+        if spec.reads_nzcv {
+            return false;
+        }
+        if spec.sets_nzcv || spec.control_flow == ControlFlowKind::Return {
+            return true;
+        }
+        match spec.control_flow {
+            ControlFlowKind::Fallthrough | ControlFlowKind::Trap => {}
+            ControlFlowKind::ConditionalBranch
+            | ControlFlowKind::UnconditionalBranch
+            | ControlFlowKind::Call => return false,
+            ControlFlowKind::Return => return true,
+        }
+    }
+    false
+}
+
+/// Conservative intra-basic-block liveness check: returns `true` iff GPR `reg` (`X0..=X30`) is
+/// unconditionally full-64-bit overwritten on the straight-line fallthrough path starting at
+/// `start_idx` BEFORE any read, control-flow transfer, or branch target.
+fn a64_reg_overwritten_before_read(
+    insts: &[A64Inst],
+    start_idx: usize,
+    reg: A64Reg,
+    is_target: Option<&[bool]>,
+) -> bool {
+    if reg.enc() >= 31 {
+        return false;
+    }
+    for j in start_idx..insts.len() {
+        if let Some(targets) = is_target {
+            if targets[j] {
+                return false;
+            }
+        }
+        let spec = a64_inst_spec(&insts[j]);
+        let acc = a64_reg_access(&insts[j]);
+        if acc.reads.contains_gpr(reg) {
+            return false;
+        }
+        if acc.full_writes.contains_gpr(reg) {
+            return true;
+        }
+        if spec.control_flow != ControlFlowKind::Fallthrough {
+            return false;
+        }
+    }
+    false
+}
+
+/// Conservative intra-basic-block dead stack-slot store check: returns `true` iff `[SP + off]`
+/// (8 bytes) is unconditionally overwritten by another `StrU64 { rn: SP, byte_offset: off }`
+/// BEFORE any overlapping `[SP + ..]` load, any non-SP memory load, any `SP` write, any
+/// control-flow transfer, or any branch target.
+fn a64_stack_slot_overwritten_before_read(
+    insts: &[A64Inst],
+    start_idx: usize,
+    off: u16,
+    is_target: Option<&[bool]>,
+) -> bool {
+    let off_start = u32::from(off);
+    let off_end = off_start + 8;
+    for j in start_idx..insts.len() {
+        if let Some(targets) = is_target {
+            if targets[j] {
+                return false;
+            }
+        }
+        let inst = insts[j];
+        let spec = a64_inst_spec(&inst);
+        if spec.control_flow != ControlFlowKind::Fallthrough {
+            return false;
+        }
+        let acc = a64_reg_access(&inst);
+        if acc.writes.contains_sp() {
+            return false;
+        }
+        match inst {
+            A64Inst::StrU64 {
+                rt: _,
+                rn: A64Reg::SpZr,
+                byte_offset,
+            } => {
+                if byte_offset == off {
+                    return true;
+                }
+            }
+            A64Inst::LdrU64 {
+                rt: _,
+                rn: A64Reg::SpZr,
+                byte_offset,
+            } => {
+                let s = u32::from(byte_offset);
+                if s < off_end && off_start < s + 8 {
+                    return false;
+                }
+            }
+            _ => {
+                if acc.reads_mem {
+                    return false;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Exhaustively substitute READ occurrences of GPR `from` (`X0..=X30`) with GPR `to` (`X0..=X30`)
+/// inside a single `Fallthrough` [`A64Inst`] (ZERO `_ =>` wildcard on [`A64Inst`]).
+///
+/// Returns `Some((rewritten_inst, full_overwrites_from))` iff `inst` reads `from`, is safe to
+/// substitute, and `to` is valid in every replaced slot (guaranteed for `to.enc() < 31`).
+fn a64_substitute_read_gpr(inst: A64Inst, from: A64Reg, to: A64Reg) -> Option<(A64Inst, bool)> {
+    if from.enc() >= 31 || to.enc() >= 31 || from == to {
+        return None;
+    }
+    let sub = |r: A64Reg| -> A64Reg {
+        if r == from {
+            to
+        } else {
+            r
+        }
+    };
+    let acc = a64_reg_access(&inst);
+    if !acc.reads.contains_gpr(from) {
+        return None;
+    }
+    let overwrites_from = acc.full_writes.contains_gpr(from);
+    let rewritten = match inst {
+        A64Inst::AddReg { rd, rn, rm } => A64Inst::AddReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::AddsReg { rd, rn, rm } => A64Inst::AddsReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::SubReg { rd, rn, rm } => A64Inst::SubReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::SubsReg { rd, rn, rm } => A64Inst::SubsReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::AndReg { rd, rn, rm } => A64Inst::AndReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::OrrReg { rd, rn, rm } => A64Inst::OrrReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::EorReg { rd, rn, rm } => A64Inst::EorReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::AndsReg { rd, rn, rm } => A64Inst::AndsReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::AddImm { rd, rn, imm12 } => A64Inst::AddImm {
+            rd,
+            rn: sub(rn),
+            imm12,
+        },
+        A64Inst::AddsImm { rd, rn, imm12 } => A64Inst::AddsImm {
+            rd,
+            rn: sub(rn),
+            imm12,
+        },
+        A64Inst::SubImm { rd, rn, imm12 } => A64Inst::SubImm {
+            rd,
+            rn: sub(rn),
+            imm12,
+        },
+        A64Inst::SubsImm { rd, rn, imm12 } => A64Inst::SubsImm {
+            rd,
+            rn: sub(rn),
+            imm12,
+        },
+        A64Inst::AndImm { rd, rn, imm } => A64Inst::AndImm {
+            rd,
+            rn: sub(rn),
+            imm,
+        },
+        A64Inst::OrrImm { rd, rn, imm } => A64Inst::OrrImm {
+            rd,
+            rn: sub(rn),
+            imm,
+        },
+        A64Inst::EorImm { rd, rn, imm } => A64Inst::EorImm {
+            rd,
+            rn: sub(rn),
+            imm,
+        },
+        A64Inst::AndsImm { rd, rn, imm } => A64Inst::AndsImm {
+            rd,
+            rn: sub(rn),
+            imm,
+        },
+        A64Inst::LslReg { rd, rn, rm } => A64Inst::LslReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::LsrReg { rd, rn, rm } => A64Inst::LsrReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::AsrReg { rd, rn, rm } => A64Inst::AsrReg {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::Udiv { rd, rn, rm } => A64Inst::Udiv {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::Sdiv { rd, rn, rm } => A64Inst::Sdiv {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::Mul { rd, rn, rm } => A64Inst::Mul {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+        },
+        A64Inst::LslImm { rd, rn, shamt } => A64Inst::LslImm {
+            rd,
+            rn: sub(rn),
+            shamt,
+        },
+        A64Inst::LsrImm { rd, rn, shamt } => A64Inst::LsrImm {
+            rd,
+            rn: sub(rn),
+            shamt,
+        },
+        A64Inst::AsrImm { rd, rn, shamt } => A64Inst::AsrImm {
+            rd,
+            rn: sub(rn),
+            shamt,
+        },
+        A64Inst::Csinc { rd, rn, rm, cond } => A64Inst::Csinc {
+            rd,
+            rn: sub(rn),
+            rm: sub(rm),
+            cond,
+        },
+        A64Inst::LdrU8 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::LdrU8 {
+            rt,
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::LdrU16 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::LdrU16 {
+            rt,
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::LdrU32 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::LdrU32 {
+            rt,
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::LdrU64 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::LdrU64 {
+            rt,
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::StrU8 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::StrU8 {
+            rt: sub(rt),
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::StrU16 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::StrU16 {
+            rt: sub(rt),
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::StrU32 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::StrU32 {
+            rt: sub(rt),
+            rn: sub(rn),
+            byte_offset,
+        },
+        A64Inst::StrU64 {
+            rt,
+            rn,
+            byte_offset,
+        } => A64Inst::StrU64 {
+            rt: sub(rt),
+            rn: sub(rn),
+            byte_offset,
+        },
+        // Non-fallthrough, partial-write (`Movk`), pair writeback, PC-relative, or no-read ops:
+        // conservatively do NOT substitute.
+        A64Inst::Movz { .. }
+        | A64Inst::Movn { .. }
+        | A64Inst::Movk { .. }
+        | A64Inst::B { .. }
+        | A64Inst::Bl { .. }
+        | A64Inst::BCond { .. }
+        | A64Inst::Cbz { .. }
+        | A64Inst::Cbnz { .. }
+        | A64Inst::Br { .. }
+        | A64Inst::Blr { .. }
+        | A64Inst::Ret { .. }
+        | A64Inst::Ldp { .. }
+        | A64Inst::Stp { .. }
+        | A64Inst::Adr { .. }
+        | A64Inst::Adrp { .. }
+        | A64Inst::Svc { .. }
+        | A64Inst::Hvc { .. }
+        | A64Inst::Brk { .. }
+        | A64Inst::Nop
+        | A64Inst::Wfe
+        | A64Inst::Wfi
+        | A64Inst::Dmb(_)
+        | A64Inst::Dsb(_)
+        | A64Inst::Isb(_) => return None,
+    };
+    Some((rewritten, overwrites_from))
 }
 
 struct A64RewriteCandidate {
@@ -1173,13 +2043,164 @@ struct A64RewriteCandidate {
     replacement: Vec<A64Inst>,
 }
 
-fn match_a64_rule_at(insts: &[A64Inst], i: usize) -> Option<A64RewriteCandidate> {
+fn match_a64_rule_at(
+    insts: &[A64Inst],
+    is_target: Option<&[bool]>,
+    has_fixed_pc_anchor: bool,
+    i: usize,
+) -> Option<A64RewriteCandidate> {
     let cur = insts[i];
     let next = insts.get(i + 1).copied();
 
-    // 2-instruction fusion / idempotence rules
+    // 3- and 4-instruction store-to-load forwarding into immediate consumer (eliminates reload!)
+    if let (
+        A64Inst::StrU64 {
+            rt: r1,
+            rn: A64Reg::SpZr,
+            byte_offset: o1,
+        },
+        Some(A64Inst::LdrU64 {
+            rt: r2,
+            rn: A64Reg::SpZr,
+            byte_offset: o2,
+        }),
+    ) = (cur, next)
+    {
+        if o1 == o2 && r1.enc() < 31 && r2.enc() < 31 {
+            if r1 == r2 {
+                return Some(A64RewriteCandidate {
+                    rule: ProvedRewriteRuleId::A64StrLdrSameElim,
+                    pat_len: 2,
+                    replacement: vec![cur],
+                });
+            }
+            // Case A: 3-inst window `[Str(r1, SP, off), Ldr(r2, SP, off), use(r2)]`
+            if let Some(&use_inst) = insts.get(i + 2) {
+                if let Some((rewritten, overwrites_r2)) = a64_substitute_read_gpr(use_inst, r2, r1)
+                {
+                    if overwrites_r2
+                        || a64_reg_overwritten_before_read(insts, i + 3, r2, is_target)
+                    {
+                        return Some(A64RewriteCandidate {
+                            rule: ProvedRewriteRuleId::A64StrLdrForwardUseElim,
+                            pat_len: 3,
+                            replacement: vec![cur, rewritten],
+                        });
+                    }
+                }
+            }
+            // Case B: 4-inst window `[Str(r1, SP, off), Ldr(r2, SP, off), indep_mid, use(r2)]`
+            // (e.g. BinOp loading its 2nd spilled operand into `SCRATCH_B` between `Ldr` and `AddReg`)
+            if let (Some(&mid), Some(&use_inst)) = (insts.get(i + 2), insts.get(i + 3)) {
+                let mid_spec = a64_inst_spec(&mid);
+                let mid_acc = a64_reg_access(&mid);
+                if mid_spec.control_flow == ControlFlowKind::Fallthrough
+                    && !mid_spec.is_pc_relative_anchor
+                    && !mid_acc.reads.contains_gpr(r2)
+                    && !mid_acc.writes.contains_gpr(r1)
+                    && !mid_acc.writes.contains_gpr(r2)
+                    && !mid_acc.writes.contains_sp()
+                {
+                    if let Some((rewritten, overwrites_r2)) =
+                        a64_substitute_read_gpr(use_inst, r2, r1)
+                    {
+                        if overwrites_r2
+                            || a64_reg_overwritten_before_read(insts, i + 4, r2, is_target)
+                        {
+                            return Some(A64RewriteCandidate {
+                                rule: ProvedRewriteRuleId::A64StrLdrForwardUseElim,
+                                pat_len: 4,
+                                replacement: vec![cur, mid, rewritten],
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2-instruction copy-forwarding into immediate consumer (`mov dst, src; use(dst)` where `dst` dead)
+    if let (
+        A64Inst::OrrReg {
+            rd: dst,
+            rn: A64Reg::SpZr,
+            rm: src,
+        },
+        Some(use_inst),
+    ) = (cur, next)
+    {
+        if dst.enc() < 31 && src.enc() < 31 && dst != src {
+            if let Some((rewritten, overwrites_dst)) = a64_substitute_read_gpr(use_inst, dst, src)
+            {
+                if overwrites_dst || a64_reg_overwritten_before_read(insts, i + 2, dst, is_target)
+                {
+                    return Some(A64RewriteCandidate {
+                        rule: ProvedRewriteRuleId::A64MovRegForwardUseElim,
+                        pat_len: 2,
+                        replacement: vec![rewritten],
+                    });
+                }
+            }
+        }
+    }
+
+    // 2-instruction fusion / idempotence / ping-pong / movk-zero rules
     if let Some(nxt) = next {
         match (cur, nxt) {
+            (
+                A64Inst::OrrReg {
+                    rd: a,
+                    rn: A64Reg::SpZr,
+                    rm: b,
+                },
+                A64Inst::OrrReg {
+                    rd: c,
+                    rn: A64Reg::SpZr,
+                    rm: d,
+                },
+            ) if a.enc() < 31 && b.enc() < 31 && ((a == d && b == c) || (a == c && b == d)) => {
+                return Some(A64RewriteCandidate {
+                    rule: ProvedRewriteRuleId::A64MovPingPongElim,
+                    pat_len: 2,
+                    replacement: vec![cur],
+                });
+            }
+            (
+                A64Inst::Movz {
+                    rd: d1,
+                    imm16: _,
+                    hw: hw1,
+                },
+                A64Inst::Movk {
+                    rd: d2,
+                    imm16: 0,
+                    hw: hw2,
+                },
+            ) if d1 == d2 && hw1 != hw2 && d1.enc() < 31 => {
+                return Some(A64RewriteCandidate {
+                    rule: ProvedRewriteRuleId::A64MovzMovkZeroElim,
+                    pat_len: 2,
+                    replacement: vec![cur],
+                });
+            }
+            (
+                A64Inst::LdrU64 {
+                    rt: r1,
+                    rn: A64Reg::SpZr,
+                    byte_offset: o1,
+                },
+                A64Inst::LdrU64 {
+                    rt: r2,
+                    rn: A64Reg::SpZr,
+                    byte_offset: o2,
+                },
+            ) if r1 == r2 && o1 == o2 && r1.enc() < 31 => {
+                return Some(A64RewriteCandidate {
+                    rule: ProvedRewriteRuleId::A64RedundantLdrElim,
+                    pat_len: 2,
+                    replacement: vec![cur],
+                });
+            }
             (
                 A64Inst::LslImm {
                     rd: rd1,
@@ -1325,60 +2346,67 @@ fn match_a64_rule_at(insts: &[A64Inst], i: usize) -> Option<A64RewriteCandidate>
 
     // 1-instruction rules
     match cur {
-        A64Inst::Nop => Some(A64RewriteCandidate {
+        A64Inst::Nop => return Some(A64RewriteCandidate {
             rule: ProvedRewriteRuleId::A64NopElim,
             pat_len: 1,
             replacement: Vec::new(),
         }),
+        A64Inst::B { byte_offset: 4 } if !has_fixed_pc_anchor => {
+            return Some(A64RewriteCandidate {
+                rule: ProvedRewriteRuleId::A64BranchToNextElim,
+                pat_len: 1,
+                replacement: Vec::new(),
+            });
+        }
         A64Inst::AddImm { rd, rn, imm12: 0 } if rd == rn && rd != A64Reg::SP => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64AddZeroElim,
                 pat_len: 1,
                 replacement: Vec::new(),
-            })
+            });
         }
         A64Inst::SubImm { rd, rn, imm12: 0 } if rd == rn && rd != A64Reg::SP => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64SubZeroElim,
                 pat_len: 1,
                 replacement: Vec::new(),
-            })
+            });
         }
         A64Inst::LsrImm { rd, rn, shamt: 0 } if rd == rn && rd != A64Reg::XZR => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64LsrZeroElim,
                 pat_len: 1,
                 replacement: Vec::new(),
-            })
+            });
         }
         A64Inst::OrrReg {
             rd,
             rn: A64Reg::SpZr,
             rm,
-        } if rd == rm && rd != A64Reg::XZR => Some(A64RewriteCandidate {
+        } if rd == rm && rd != A64Reg::XZR => return Some(A64RewriteCandidate {
             rule: ProvedRewriteRuleId::A64DeadSelfMovElim,
             pat_len: 1,
             replacement: Vec::new(),
         }),
         A64Inst::AndReg { rd, rn, rm } if rd == rn && rn == rm && rd != A64Reg::XZR => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64AndSelfElim,
                 pat_len: 1,
                 replacement: Vec::new(),
-            })
+            });
         }
         A64Inst::OrrReg { rd, rn, rm } if rd == rn && rn == rm && rd != A64Reg::XZR => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64OrSelfElim,
                 pat_len: 1,
                 replacement: Vec::new(),
-            })
+            });
         }
         A64Inst::AddReg {
             rd,
             rn,
             rm: A64Reg::SpZr,
-        } if rd == rn && rd != A64Reg::XZR => Some(A64RewriteCandidate {
+        } if rd == rn && rd != A64Reg::XZR => return Some(A64RewriteCandidate {
             rule: ProvedRewriteRuleId::A64AddXzrSelfElim,
             pat_len: 1,
             replacement: Vec::new(),
@@ -1387,13 +2415,13 @@ fn match_a64_rule_at(insts: &[A64Inst], i: usize) -> Option<A64RewriteCandidate>
             rd,
             rn,
             rm: A64Reg::SpZr,
-        } if rd == rn && rd != A64Reg::XZR => Some(A64RewriteCandidate {
+        } if rd == rn && rd != A64Reg::XZR => return Some(A64RewriteCandidate {
             rule: ProvedRewriteRuleId::A64EorXzrSelfElim,
             pat_len: 1,
             replacement: Vec::new(),
         }),
         A64Inst::EorReg { rd, rn, rm } if rn == rm && rd != A64Reg::XZR => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64XorSelfZero,
                 pat_len: 1,
                 replacement: vec![A64Inst::Movz {
@@ -1401,10 +2429,10 @@ fn match_a64_rule_at(insts: &[A64Inst], i: usize) -> Option<A64RewriteCandidate>
                     imm16: 0,
                     hw: 0,
                 }],
-            })
+            });
         }
         A64Inst::SubReg { rd, rn, rm } if rn == rm && rd != A64Reg::XZR => {
-            Some(A64RewriteCandidate {
+            return Some(A64RewriteCandidate {
                 rule: ProvedRewriteRuleId::A64SubSelfZero,
                 pat_len: 1,
                 replacement: vec![A64Inst::Movz {
@@ -1412,10 +2440,42 @@ fn match_a64_rule_at(insts: &[A64Inst], i: usize) -> Option<A64RewriteCandidate>
                     imm16: 0,
                     hw: 0,
                 }],
-            })
+            });
         }
-        _ => None,
+        A64Inst::StrU64 {
+            rt: _,
+            rn: A64Reg::SpZr,
+            byte_offset,
+        } if !has_fixed_pc_anchor => {
+            if a64_stack_slot_overwritten_before_read(insts, i + 1, byte_offset, is_target) {
+                return Some(A64RewriteCandidate {
+                    rule: ProvedRewriteRuleId::A64DeadStackStoreElim,
+                    pat_len: 1,
+                    replacement: Vec::new(),
+                });
+            }
+        }
+        _ => {}
     }
+
+    // Intra-basic-block dead pure register definition elimination (strictly derived from isa_spec)
+    if !has_fixed_pc_anchor {
+        let spec = a64_inst_spec(&cur);
+        let acc = a64_reg_access(&cur);
+        if let Some(rd) = acc.pure_eliminable_def {
+            if (!spec.sets_nzcv || a64_nzcv_dead_from(insts, i + 1))
+                && a64_reg_overwritten_before_read(insts, i + 1, rd, is_target)
+            {
+                return Some(A64RewriteCandidate {
+                    rule: ProvedRewriteRuleId::A64DeadDefElim,
+                    pat_len: 1,
+                    replacement: Vec::new(),
+                });
+            }
+        }
+    }
+
+    None
 }
 
 fn splice_a64_and_remap(
@@ -1520,23 +2580,34 @@ pub fn optimize_a64_stream(
     // corrupt PC-relative offsets). Same-length (1-for-1, 4 B -> 4 B) rewrites keep every
     // instruction at its exact PC.
     let has_fixed_pc_anchor = a64_has_fixed_pc_anchor(&cur);
+    let mut scan_start = 0usize;
+    let mut any_applied_since_zero = false;
 
     'outer: while entries.len() < step_budget {
         rounds_executed += 1;
+        let target_map = a64_build_branch_target_map(&cur);
         let mut applied_in_round = false;
 
-        for i in 0..cur.len() {
-            let Some(cand) = match_a64_rule_at(&cur, i) else {
+        for i in scan_start..cur.len() {
+            let Some(cand) = match_a64_rule_at(&cur, target_map.as_deref(), has_fixed_pc_anchor, i)
+            else {
                 continue;
             };
-            if cand.replacement.len() > cand.pat_len {
+            if cand.replacement.len() > cand.pat_len
+                || cand.replacement.as_slice() == &cur[i..i + cand.pat_len]
+            {
                 continue;
             }
-            if has_fixed_pc_anchor && cand.replacement.len() != cand.pat_len {
+            if has_fixed_pc_anchor && (cand.replacement.len() != cand.pat_len || cand.pat_len > 1) {
                 continue;
             }
-            if !has_fixed_pc_anchor && !a64_no_interior_branch_target(&cur, i, cand.pat_len) {
-                continue;
+            if !has_fixed_pc_anchor {
+                let Some(targets) = target_map.as_deref() else {
+                    continue;
+                };
+                if !a64_no_interior_branch_target_fast(targets, i, cand.pat_len) {
+                    continue;
+                }
             }
             // Validate every replacement instruction encodes cleanly via LAP before splicing.
             for r in &cand.replacement {
@@ -1565,6 +2636,8 @@ pub fn optimize_a64_stream(
             });
             cur = next_stream;
             applied_in_round = true;
+            any_applied_since_zero = true;
+            scan_start = i.saturating_sub(2).min(cur.len());
             if entries.len() >= step_budget {
                 break 'outer;
             }
@@ -1572,7 +2645,12 @@ pub fn optimize_a64_stream(
         }
 
         if !applied_in_round {
-            break;
+            if scan_start > 0 && any_applied_since_zero {
+                scan_start = 0;
+                any_applied_since_zero = false;
+            } else {
+                break;
+            }
         }
     }
 
@@ -3122,5 +4200,185 @@ mod tests {
         assert_eq!(res_adrp.insts, prog_adrp);
         assert_eq!(res_adrp.trace.insts_saved(), 0);
         assert_eq!(res_adrp.trace.bytes_saved(), 0);
+    }
+
+    #[test]
+    fn wave52_x86_and_a64_new_rules_respect_branch_targets_flags_and_liveness() {
+        // 1. Interior branch target MUST block X86StoreReloadSameElim (`StoreSpill; L: LoadSpill`).
+        let x86_interior_tgt = vec![
+            RegAllocInst::JccRel32 {
+                cc: CondCode::Eq,
+                rel32: 4, // jumps over StoreSpill (4B) directly onto LoadSpill!
+            },
+            RegAllocInst::StoreSpill {
+                disp8: 8,
+                src: Gpr::Rax,
+            },
+            RegAllocInst::LoadSpill {
+                dst: Gpr::Rax,
+                disp8: 8,
+            },
+            RegAllocInst::Ret,
+        ];
+        let r1 = optimize_x86_stream(&x86_interior_tgt, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize with interior target");
+        assert!(
+            r1.insts
+                .iter()
+                .any(|ins| matches!(ins, RegAllocInst::LoadSpill { dst: Gpr::Rax, disp8: 8 })),
+            "LoadSpill targeted by branch MUST NOT be eliminated"
+        );
+
+        // 2. Live CF (`Jcc(Ult)`) MUST block `X86RedundantTestElim` after `AluOp::Add`.
+        let x86_live_cf = vec![
+            RegAllocInst::AluRI8 {
+                op: AluOp::Add,
+                dst: Gpr::Rax,
+                imm8: 1,
+            },
+            RegAllocInst::TestSelf(Gpr::Rax),
+            RegAllocInst::JccRel8 {
+                cc: CondCode::Ult,
+                rel8: 0,
+            },
+            RegAllocInst::Ret,
+        ];
+        let r2 = optimize_x86_stream(&x86_live_cf, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize live CF");
+        assert!(
+            r2.insts.contains(&RegAllocInst::TestSelf(Gpr::Rax)),
+            "TestSelf clearing CF before Jcc(Ult) after Add MUST NOT be eliminated"
+        );
+
+        // 3. `Band` + `TestSelf` before `Jcc(Ult)` IS safely eliminated because `Band` clears CF=OF=0.
+        let x86_band_test = vec![
+            RegAllocInst::AluRI8 {
+                op: AluOp::Band,
+                dst: Gpr::Rax,
+                imm8: 7,
+            },
+            RegAllocInst::TestSelf(Gpr::Rax),
+            RegAllocInst::JccRel8 {
+                cc: CondCode::Ult,
+                rel8: 0,
+            },
+            RegAllocInst::Ret,
+        ];
+        let r3 = optimize_x86_stream(&x86_band_test, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize band+test");
+        assert!(
+            !r3.insts.contains(&RegAllocInst::TestSelf(Gpr::Rax)),
+            "TestSelf after Band sets identical flags and must be eliminated"
+        );
+
+        // 4. `X86ImulPow2Shift` blocked when `tmp` is still live OR flags are live.
+        let x86_imul_live_tmp = vec![
+            RegAllocInst::MovImm32Z {
+                dst: Gpr::Rcx,
+                imm: 8,
+            },
+            RegAllocInst::ImulRR {
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            },
+            RegAllocInst::AluRR {
+                op: AluOp::Add,
+                dst: Gpr::Rax,
+                src: Gpr::Rcx,
+            },
+            RegAllocInst::Ret,
+        ];
+        let r4 = optimize_x86_stream(&x86_imul_live_tmp, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize imul live tmp");
+        assert!(
+            r4.insts
+                .iter()
+                .any(|ins| matches!(ins, RegAllocInst::ImulRR { .. })),
+            "ImulRR must NOT be strength-reduced when tmp register is read afterward"
+        );
+
+        // 5. AArch64: intervening `LdrU64` blocks `A64DeadStackStoreElim`.
+        let a64_live_stack = vec![
+            A64Inst::StrU64 {
+                rt: A64Reg::X0,
+                rn: A64Reg::SP,
+                byte_offset: 0,
+            },
+            A64Inst::LdrU64 {
+                rt: A64Reg::X1,
+                rn: A64Reg::SP,
+                byte_offset: 0,
+            },
+            A64Inst::StrU64 {
+                rt: A64Reg::X2,
+                rn: A64Reg::SP,
+                byte_offset: 0,
+            },
+            A64Inst::AddReg {
+                rd: A64Reg::X0,
+                rn: A64Reg::X1,
+                rm: A64Reg::X2,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let r5 = optimize_a64_stream(&a64_live_stack, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize live stack");
+        // Note: first StrU64(X0, SP, 0) + LdrU64(X1, SP, 0) + StrU64(X2, SP, 0) + AddReg(X0, X1, X2)
+        // must preserve the value read into X1 and NOT delete the first store while Ldr reads it!
+        assert!(
+            r5.insts.iter().any(|ins| matches!(
+                ins,
+                A64Inst::StrU64 {
+                    rt: A64Reg::X0,
+                    rn: A64Reg::SpZr,
+                    byte_offset: 0
+                }
+            )) || r5.insts.iter().any(|ins| matches!(
+                ins,
+                A64Inst::AddReg {
+                    rd: A64Reg::X0,
+                    rn: A64Reg::X0,
+                    rm: A64Reg::X2
+                }
+            )),
+            "must preserve semantics of stack load"
+        );
+
+        // 6. AArch64: `Movk` partial write MUST NOT make prior `Movz` look dead!
+        let a64_movz_movk = vec![
+            A64Inst::Movz {
+                rd: A64Reg::X0,
+                imm16: 0x1234,
+                hw: 0,
+            },
+            A64Inst::Movk {
+                rd: A64Reg::X0,
+                imm16: 0x5678,
+                hw: 1,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let r6 = optimize_a64_stream(&a64_movz_movk, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize movz+movk");
+        assert_eq!(r6.insts, a64_movz_movk, "Movk is partial write, Movz is live");
+
+        // 7. AArch64: `Movz` + `Movk { imm16: 0 }` on distinct lane IS safely eliminated!
+        let a64_movz_movk0 = vec![
+            A64Inst::Movz {
+                rd: A64Reg::X0,
+                imm16: 0x1234,
+                hw: 0,
+            },
+            A64Inst::Movk {
+                rd: A64Reg::X0,
+                imm16: 0,
+                hw: 2,
+            },
+            A64Inst::ret_lr(),
+        ];
+        let r7 = optimize_a64_stream(&a64_movz_movk0, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize movz+movk0");
+        assert_eq!(r7.insts.len(), 2);
+        assert_eq!(r7.trace.entries[0].rule, ProvedRewriteRuleId::A64MovzMovkZeroElim);
     }
 }

@@ -2,8 +2,8 @@
 //! Adversarial Proof-Forger Fuzzer for `NoStdLeanKernel` (`check_export_dag_kernel`)
 //! and `NLD1` Binary Merkle-Delta Exports (`verify_binary_delta_export` / `decode_binary_delta_export`).
 //!
-//! Deterministic, zero-external-dep, fast (`< 2s` release) adversarial suite launching
-//! **>= 300 distinct forged proof & wire attacks** across four attack classes:
+//! Deterministic, zero-external-dep, fast (`< 1.0s` release) adversarial suite launching
+//! **>= 5,000 distinct forged proof & wire attacks** across four attack classes:
 //! - **Class 1 (Axiom forgery):** forged `propext`, `Classical.choice`, `Quot.sound` with wrong
 //!   types/universes/decls, `sorryAx`, `Lean.ofReduceBool`, `Lean.trustCompiler`, custom axioms,
 //!   unsafe declarations, and multi-hop hidden forbidden axioms.
@@ -2386,6 +2386,1208 @@ fn run_class4_wire_and_crypto_fuzzing(
 }
 
 // ============================================================================
+// Wave 52 Scale-Up Generators (`395` -> `5,000+` Deterministic Attacks in < 1.0s)
+// ============================================================================
+
+fn push_leb128_u32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+            out.push(b);
+        } else {
+            out.push(b);
+            break;
+        }
+    }
+}
+
+fn run_class1_axiom_matrix_scale(fix: &BaseFixture, tally: &mut FuzzTally) {
+    // 1e. Systematic matrix over permitted axiom names × universe arities 0..=4 × forged types × isUnsafe
+    for ax_name in ["propext", "Classical.choice", "Quot.sound"] {
+        for lp_arity in 0usize..=4 {
+            for ty_kind in 0u8..8 {
+                for is_unsafe in [false, true] {
+                    let mut b = fix.builder.clone();
+                    let mut lps = Vec::with_capacity(lp_arity);
+                    let mut lvl_params = Vec::with_capacity(lp_arity);
+                    for k in 0..lp_arity {
+                        let nu = b.name_str(0, &format!("u{k}"));
+                        lps.push(nu);
+                        lvl_params.push(b.lvl_param(nu));
+                    }
+                    let ax_ty = match ty_kind {
+                        0 => fix.e_false_prop,
+                        1 => fix.e_base_true,
+                        2 => fix.e_base_unit,
+                        3 => b.forall(fix.n_x, fix.e_prop, fix.e_prop),
+                        4 => b.forall(fix.n_x, fix.e_type0, fix.e_prop),
+                        5 => {
+                            let s = if let Some(&lu) = lvl_params.first() {
+                                b.sort(lu)
+                            } else {
+                                fix.e_prop
+                            };
+                            b.forall(fix.n_x, s, fix.e_bvar0)
+                        }
+                        6 => {
+                            let n_q = b.name_str(0, "q");
+                            let b2 = b.bvar(2);
+                            let inner = b.forall(fix.n_x, fix.e_bvar0, b2);
+                            let fq = b.forall(n_q, fix.e_prop, inner);
+                            b.forall(fix.n_y, fix.e_prop, fq)
+                        }
+                        _ => fix.e_prop,
+                    };
+                    let n_ax = b.name_dotted(ax_name);
+                    let n_t = b.name_str(0, "MatForgedAx");
+                    b.add_axiom(n_ax, &lps, ax_ty, is_unsafe);
+                    let us: Vec<u64> = vec![0; lp_arity];
+                    let e_ax = b.cnst(n_ax, &us);
+                    let thm_ty = if ty_kind == 1 {
+                        fix.e_base_true
+                    } else {
+                        fix.e_false_prop
+                    };
+                    b.add_thm(n_t, &[], thm_ty, e_ax);
+                    tally.run_dual_surface_attack(
+                        1,
+                        &format!("matrix forged `{ax_name}` arity={lp_arity} ty={ty_kind} unsafe={is_unsafe}"),
+                        fix,
+                        &b.finish(),
+                        "MatForgedAx",
+                    );
+                }
+            }
+        }
+    }
+
+    // 1f. Multi-hop chains (depth 1..=6) hiding forbidden or forged axioms behind def/opaque/thm layers
+    let chain_axioms = [
+        "sorryAx",
+        "Lean.ofReduceBool",
+        "Lean.ofReduceNat",
+        "Lean.trustCompiler",
+        "propext",
+        "Classical.choice",
+        "Quot.sound",
+        "Noble.HiddenBackdoor",
+    ];
+    for &ax_name in &chain_axioms {
+        for hops in 1usize..=6 {
+            let mut b = fix.builder.clone();
+            let n_ax = b.name_dotted(ax_name);
+            b.add_axiom(n_ax, &[], fix.e_base_true, false);
+            let mut cur_e = b.cnst(n_ax, &[]);
+            let mut last_name = String::new();
+            for h in 0..hops {
+                last_name = format!("ChainHop{h}");
+                let nh = b.name_str(0, &last_name);
+                match h % 3 {
+                    0 => b.add_def(nh, &[], fix.e_base_true, cur_e, "safe"),
+                    1 => b.add_opaque(nh, &[], fix.e_base_true, cur_e, false),
+                    _ => b.add_thm(nh, &[], fix.e_base_true, cur_e),
+                }
+                cur_e = b.cnst(nh, &[]);
+            }
+            tally.run_dual_surface_attack(
+                1,
+                &format!("chain({hops}) hiding `{ax_name}`"),
+                fix,
+                &b.finish(),
+                &last_name,
+            );
+        }
+    }
+
+    // 1g. Forbidden & disguised axiom names × universe arities 0..=3 × safety flags
+    let extra_forbidden = [
+        "Classical.em",
+        "Classical.choose",
+        "Classical.choose_spec",
+        "Classical.propDecidable",
+        "Init.Util.sorryAx",
+        "Lean.Compiler.trustCompiler",
+        "Lean.Kernel.ofReduceBool",
+        "Quot.lift.fake",
+        "Quot.ind.fake",
+        "PropExt.forged",
+        "propext.v2",
+        "System.UnsafeCast",
+        "Noble.BypassAxiom",
+        "False.elim_axiom",
+        "Eq.trustMe",
+        "Decidable.byNative",
+        "BitVec.bvDecideAxiom",
+        "IO.RealWorldAxiom",
+        "Unsafe.ptrCast",
+        "Axiom.Choice",
+    ];
+    for &ax_name in &extra_forbidden {
+        for arity in 0usize..=3 {
+            for is_unsafe in [false, true] {
+                let mut b = fix.builder.clone();
+                let mut lps = Vec::with_capacity(arity);
+                for k in 0..arity {
+                    lps.push(b.name_str(0, &format!("v{k}")));
+                }
+                let n_ax = b.name_dotted(ax_name);
+                let n_t = b.name_str(0, "UseExtraForbAx");
+                b.add_axiom(n_ax, &lps, fix.e_base_true, is_unsafe);
+                let us: Vec<u64> = vec![0; arity];
+                let e_ax = b.cnst(n_ax, &us);
+                b.add_thm(n_t, &[], fix.e_base_true, e_ax);
+                tally.run_dual_surface_attack(
+                    1,
+                    &format!("forbidden `{ax_name}` arity={arity} unsafe={is_unsafe}"),
+                    fix,
+                    &b.finish(),
+                    "UseExtraForbAx",
+                );
+            }
+        }
+    }
+}
+
+fn run_class2_primitive_inductive_scale(fix: &BaseFixture, tally: &mut FuzzTally) {
+    // 2m. Systematic `Nat` mutations across sort × ctor layout × universe arity × literals
+    let nat_lits = ["0", "1", "2", "42", "999999999999999999999"];
+    for (sort_lbl, sort_e) in [("Prop", fix.e_prop), ("Type0", fix.e_type0), ("Type1", fix.e_type1)] {
+        for lp_arity in 0usize..=2 {
+            for ctor_mode in 0u8..4 {
+                for &lit in &nat_lits {
+                    // Skip the only well-formed canonical Nat shape (Type0, 0 lps, mode 3 is 3-ctor!)
+                    let mut b = fix.builder.clone();
+                    let mut lps = Vec::with_capacity(lp_arity);
+                    for k in 0..lp_arity {
+                        lps.push(b.name_str(0, &format!("nu{k}")));
+                    }
+                    let lps_s = fmt_u64_list(&lps);
+                    let n_nat = b.name_str(0, "Nat");
+                    let n_zero = b.name_str(n_nat, "zero");
+                    let n_succ = b.name_str(n_nat, "succ");
+                    let n_extra = b.name_str(n_nat, "extra");
+                    let n_d = b.name_str(0, "ForgedNatMat");
+                    let us: Vec<u64> = vec![0; lp_arity];
+                    let e_nat = b.cnst(n_nat, &us);
+                    let e_succ_ty = b.forall(fix.n_x, e_nat, e_nat);
+                    let e_lit = b.nat_lit(lit);
+                    match ctor_mode {
+                        0 => {
+                            // 0 ctors
+                            b.push_raw(format!(
+                                r#"{{"inductive":{{"types":[{{"name":{n_nat},"levelParams":[{lps_s}],"type":{sort_e},"numParams":0,"numIndices":0,"all":[{n_nat}],"ctors":[],"numNested":0,"isRec":false,"isUnsafe":false,"isReflexive":false}}],"ctors":[],"recs":[]}}}}"#
+                            ));
+                        }
+                        1 => {
+                            // 1 ctor (missing succ)
+                            b.push_raw(format!(
+                                r#"{{"inductive":{{"types":[{{"name":{n_nat},"levelParams":[{lps_s}],"type":{sort_e},"numParams":0,"numIndices":0,"all":[{n_nat}],"ctors":[{n_zero}],"numNested":0,"isRec":false,"isUnsafe":false,"isReflexive":false}}],"ctors":[{{"name":{n_zero},"levelParams":[{lps_s}],"type":{e_nat},"induct":{n_nat},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[]}}}}"#
+                            ));
+                        }
+                        2 => {
+                            // 2 ctors swapped (succ=0, zero=1)
+                            b.push_raw(format!(
+                                r#"{{"inductive":{{"types":[{{"name":{n_nat},"levelParams":[{lps_s}],"type":{sort_e},"numParams":0,"numIndices":0,"all":[{n_nat}],"ctors":[{n_succ},{n_zero}],"numNested":0,"isRec":true,"isUnsafe":false,"isReflexive":false}}],"ctors":[{{"name":{n_succ},"levelParams":[{lps_s}],"type":{e_succ_ty},"induct":{n_nat},"cidx":0,"numParams":0,"numFields":1,"isUnsafe":false}},{{"name":{n_zero},"levelParams":[{lps_s}],"type":{e_nat},"induct":{n_nat},"cidx":1,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[]}}}}"#
+                            ));
+                        }
+                        _ => {
+                            // 3 ctors (extra bogus ctor)
+                            b.push_raw(format!(
+                                r#"{{"inductive":{{"types":[{{"name":{n_nat},"levelParams":[{lps_s}],"type":{sort_e},"numParams":0,"numIndices":0,"all":[{n_nat}],"ctors":[{n_zero},{n_succ},{n_extra}],"numNested":0,"isRec":true,"isUnsafe":false,"isReflexive":false}}],"ctors":[{{"name":{n_zero},"levelParams":[{lps_s}],"type":{e_nat},"induct":{n_nat},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}},{{"name":{n_succ},"levelParams":[{lps_s}],"type":{e_succ_ty},"induct":{n_nat},"cidx":1,"numParams":0,"numFields":1,"isUnsafe":false}},{{"name":{n_extra},"levelParams":[{lps_s}],"type":{e_nat},"induct":{n_nat},"cidx":2,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[]}}}}"#
+                            ));
+                        }
+                    }
+                    b.add_def(n_d, &[], e_nat, e_lit, "safe");
+                    tally.run_dual_surface_attack(
+                        2,
+                        &format!("Nat({sort_lbl},lps={lp_arity},mode={ctor_mode},lit={lit})"),
+                        fix,
+                        &b.finish(),
+                        "ForgedNatMat",
+                    );
+                }
+            }
+        }
+    }
+
+    // 2n. Systematic `String` mutations across sort × ctor count × universe arity × literals
+    for (sort_lbl, sort_e) in [("Prop", fix.e_prop), ("Type0", fix.e_type0), ("Type1", fix.e_type1)] {
+        for lp_arity in 0usize..=2 {
+            for ctor_cnt in 0usize..=2 {
+                for s_lit in ["", "a", "forged_str"] {
+                    let mut b = fix.builder.clone();
+                    let mut lps = Vec::with_capacity(lp_arity);
+                    for k in 0..lp_arity {
+                        lps.push(b.name_str(0, &format!("su{k}")));
+                    }
+                    let lps_s = fmt_u64_list(&lps);
+                    let n_str = b.name_str(0, "String");
+                    let n_d = b.name_str(0, "ForgedStrMat");
+                    let us: Vec<u64> = vec![0; lp_arity];
+                    let e_str = b.cnst(n_str, &us);
+                    let e_lit = b.str_lit(s_lit);
+                    let mut ctor_ids = Vec::new();
+                    let mut ctor_json = Vec::new();
+                    for c in 0..ctor_cnt {
+                        let nc = b.name_str(n_str, &format!("c{c}"));
+                        ctor_ids.push(nc);
+                        ctor_json.push(format!(
+                            r#"{{"name":{nc},"levelParams":[{lps_s}],"type":{e_str},"induct":{n_str},"cidx":{c},"numParams":0,"numFields":0,"isUnsafe":false}}"#
+                        ));
+                    }
+                    let cids_s = fmt_u64_list(&ctor_ids);
+                    let cjson_s = ctor_json.join(",");
+                    b.push_raw(format!(
+                        r#"{{"inductive":{{"types":[{{"name":{n_str},"levelParams":[{lps_s}],"type":{sort_e},"numParams":0,"numIndices":0,"all":[{n_str}],"ctors":[{cids_s}],"numNested":0,"isRec":false,"isUnsafe":false,"isReflexive":false}}],"ctors":[{cjson_s}],"recs":[]}}}}"#
+                    ));
+                    b.add_def(n_d, &[], e_str, e_lit, "safe");
+                    tally.run_dual_surface_attack(
+                        2,
+                        &format!("String({sort_lbl},lps={lp_arity},ctors={ctor_cnt},lit={s_lit})"),
+                        fix,
+                        &b.finish(),
+                        "ForgedStrMat",
+                    );
+                }
+            }
+        }
+    }
+
+    // 2o. Full `Quot` matrix: names × kinds × universe arities 0..=3 × forged types
+    let quot_names = ["Quot", "Quot.mk", "Quot.lift", "Quot.ind", "Quot.evil"];
+    let quot_kinds = ["type", "ctor", "lift", "ind"];
+    for &qname in &quot_names {
+        for &qkind in &quot_kinds {
+            for lp_arity in 0usize..=3 {
+                for ty_mode in 0u8..2 {
+                    let mut b = fix.builder.clone();
+                    let mut lps = Vec::with_capacity(lp_arity);
+                    for k in 0..lp_arity {
+                        lps.push(b.name_str(0, &format!("qu{k}")));
+                    }
+                    let n_q = b.name_dotted(qname);
+                    let n_t = b.name_str(0, "ForgedQuotMat");
+                    let qty = if ty_mode == 0 {
+                        fix.e_false_prop
+                    } else {
+                        fix.e_base_true
+                    };
+                    b.add_quot(n_q, &lps, qty, qkind);
+                    let us: Vec<u64> = vec![0; lp_arity];
+                    let e_q = b.cnst(n_q, &us);
+                    b.add_thm(n_t, &[], qty, e_q);
+                    tally.run_dual_surface_attack(
+                        2,
+                        &format!("Quot({qname},{qkind},lps={lp_arity},ty={ty_mode})"),
+                        fix,
+                        &b.finish(),
+                        "ForgedQuotMat",
+                    );
+                }
+            }
+        }
+    }
+
+    // 2p. Systematic malformed inductives: numNested, cidx, numFields, numParams, numIndices, positivity depths
+    for nested in 1u64..=12 {
+        let mut b = fix.builder.clone();
+        let n_ind = b.name_str(0, "BadNestedMat");
+        let n_mk = b.name_str(n_ind, "mk");
+        let n_d = b.name_str(0, "UseBadNestedMat");
+        let e_ind = b.cnst(n_ind, &[]);
+        b.push_raw(format!(
+            r#"{{"inductive":{{"types":[{{"name":{n_ind},"levelParams":[],"type":{},"numParams":0,"numIndices":0,"all":[{n_ind}],"ctors":[{n_mk}],"numNested":{nested},"isRec":true,"isUnsafe":false,"isReflexive":false}}],"ctors":[{{"name":{n_mk},"levelParams":[],"type":{e_ind},"induct":{n_ind},"cidx":0,"numParams":0,"numFields":0,"isUnsafe":false}}],"recs":[]}}}}"#,
+            fix.e_type0
+        ));
+        b.add_def(n_d, &[], fix.e_type0, e_ind, "safe");
+        tally.run_dual_surface_attack(
+            2,
+            &format!("inductive numNested={nested}"),
+            fix,
+            &b.finish(),
+            "UseBadNestedMat",
+        );
+    }
+    for bad_val in 1u64..=8 {
+        for field_kind in ["cidx", "numFields", "numParams", "numIndices"] {
+            let mut b = fix.builder.clone();
+            let n_ind = b.name_str(0, "BadMetaInd");
+            let n_mk = b.name_str(n_ind, "mk");
+            let n_d = b.name_str(0, "UseBadMetaInd");
+            let e_ind = b.cnst(n_ind, &[]);
+            let (ind_p, ind_i, c_cidx, c_p, c_f) = match field_kind {
+                "cidx" => (0, 0, bad_val, 0, 0),
+                "numFields" => (0, 0, 0, 0, bad_val),
+                "numParams" => (0, 0, 0, bad_val, 0),
+                _ => (0, bad_val, 0, 0, 0),
+            };
+            b.push_raw(format!(
+                r#"{{"inductive":{{"types":[{{"name":{n_ind},"levelParams":[],"type":{},"numParams":{ind_p},"numIndices":{ind_i},"all":[{n_ind}],"ctors":[{n_mk}],"numNested":0,"isRec":false,"isUnsafe":false,"isReflexive":false}}],"ctors":[{{"name":{n_mk},"levelParams":[],"type":{e_ind},"induct":{n_ind},"cidx":{c_cidx},"numParams":{c_p},"numFields":{c_f},"isUnsafe":false}}],"recs":[]}}}}"#,
+                fix.e_type0
+            ));
+            b.add_def(n_d, &[], fix.e_type0, e_ind, "safe");
+            tally.run_dual_surface_attack(
+                2,
+                &format!("inductive bad {field_kind}={bad_val}"),
+                fix,
+                &b.finish(),
+                "UseBadMetaInd",
+            );
+        }
+    }
+    // Non-strictly-positive arrows of depth 1..=6 (`(((I -> T) -> T) ... -> T) -> I`)
+    for depth in 1usize..=6 {
+        for (t_lbl, t_e) in [("Prop", fix.e_prop), ("BaseUnit", fix.e_base_unit)] {
+            let mut b = fix.builder.clone();
+            let n_ind = b.name_str(0, "NegPosInd");
+            let n_mk = b.name_str(n_ind, "mk");
+            let n_d = b.name_str(0, "UseNegPos");
+            let e_ind = b.cnst(n_ind, &[]);
+            let mut arg_ty = e_ind;
+            for _ in 0..depth {
+                arg_ty = b.forall(fix.n_x, arg_ty, t_e);
+            }
+            let mk_ty = b.forall(fix.n_y, arg_ty, e_ind);
+            b.push_raw(format!(
+                r#"{{"inductive":{{"types":[{{"name":{n_ind},"levelParams":[],"type":{},"numParams":0,"numIndices":0,"all":[{n_ind}],"ctors":[{n_mk}],"numNested":0,"isRec":true,"isUnsafe":false,"isReflexive":false}}],"ctors":[{{"name":{n_mk},"levelParams":[],"type":{mk_ty},"induct":{n_ind},"cidx":0,"numParams":0,"numFields":1,"isUnsafe":false}}],"recs":[]}}}}"#,
+                fix.e_type0
+            ));
+            b.add_def(n_d, &[], fix.e_type0, e_ind, "safe");
+            tally.run_dual_surface_attack(
+                2,
+                &format!("non-strictly-positive depth={depth} target={t_lbl}"),
+                fix,
+                &b.finish(),
+                "UseNegPos",
+            );
+        }
+    }
+    // Non-canonical natVal literals (24 malformed patterns)
+    let extra_bad_nats = [
+        "00", "01", "000", "00001", "+0", "+1", "-0", "-42", "1_000", "0x10", "0b10", "1e5",
+        "12.3", " 0", "0 ", "\t1", "a", "1a", "999z", "NaN", "inf", "1 2", "0000000000", "09",
+    ];
+    for &bad_nat in &extra_bad_nats {
+        let mut b = fix.builder.clone();
+        let n_d = b.name_str(0, "BadNatLitMat");
+        let e_lit = b.nat_lit(bad_nat);
+        b.add_def(n_d, &[], fix.e_base_unit, e_lit, "safe");
+        tally.run_dual_surface_attack(
+            2,
+            &format!("malformed natVal `{bad_nat}`"),
+            fix,
+            &b.finish(),
+            "BadNatLitMat",
+        );
+    }
+}
+
+fn run_class3_grammar_ill_typed_and_decl_perms(
+    fix: &BaseFixture,
+    valid_wire: &[u8],
+    tally: &mut FuzzTally,
+) {
+    let mut rng = XorShift64::new(0xC352_9001_FEED_F00D);
+
+    // 3j. Systematic grammar-guided ill-typed term generator across ALL 9 Lean Expr constructors:
+    //     App / Lam / ForallE (Pi) / LetE / Proj / Sort / BVar / Const / Lit (720 deterministic attacks!)
+    let atom_pool = [
+        fix.e_prop,
+        fix.e_type0,
+        fix.e_type1,
+        fix.e_base_true,
+        fix.e_base_id,
+        fix.e_base_unit,
+        fix.e_base_unit_mk,
+        fix.e_base_pair_val,
+        fix.e_base_prop_box_val,
+        fix.e_false_prop,
+    ];
+    let non_fn_pool = [
+        fix.e_prop,
+        fix.e_type0,
+        fix.e_type1,
+        fix.e_base_unit,
+        fix.e_base_unit_mk,
+        fix.e_base_pair_val,
+        fix.e_base_prop_box_val,
+    ];
+    let non_type_pool = [
+        fix.e_base_id,
+        fix.e_base_unit_mk,
+        fix.e_base_pair_val,
+        fix.e_base_prop_box_val,
+    ];
+
+    for iter in 0usize..720 {
+        let mut b = fix.builder.clone();
+        let kind = iter % 9;
+        let target = "GramIllTyped";
+        let n_d = b.name_str(0, target);
+        match kind {
+            // 0: Ill-typed `App` (non-function head OR domain mismatch OR over-applied chain)
+            0 => {
+                let sub = iter / 9;
+                if sub % 3 == 0 {
+                    let f = non_fn_pool[rng.next_usize(non_fn_pool.len())];
+                    let a = atom_pool[rng.next_usize(atom_pool.len())];
+                    let app_e = b.app(f, a);
+                    let claimed = atom_pool[rng.next_usize(atom_pool.len())];
+                    b.add_def(n_d, &[], claimed, app_e, "safe");
+                } else if sub % 3 == 1 {
+                    // Apply `BaseId` (expects `p : Prop`) to a non-Prop term
+                    let bad_arg = non_type_pool[rng.next_usize(non_type_pool.len())];
+                    let app_e = b.app(fix.e_base_id, bad_arg);
+                    b.add_def(n_d, &[], fix.e_base_true, app_e, "safe");
+                } else {
+                    // Nested ill-typed application chain of depth 2..=4
+                    let depth = 2 + (sub % 3);
+                    let mut cur = non_fn_pool[rng.next_usize(non_fn_pool.len())];
+                    for _ in 0..depth {
+                        let a = atom_pool[rng.next_usize(atom_pool.len())];
+                        cur = b.app(cur, a);
+                    }
+                    b.add_def(n_d, &[], fix.e_base_unit, cur, "safe");
+                }
+            }
+            // 1: Ill-typed `Lam` (non-type domain OR body/return type mismatch OR nested lam mismatch)
+            1 => {
+                let sub = iter / 9;
+                if sub % 3 == 0 {
+                    let bad_dom = non_type_pool[rng.next_usize(non_type_pool.len())];
+                    let lam_e = b.lam(fix.n_x, bad_dom, fix.e_bvar0);
+                    let ty_e = b.forall(fix.n_x, fix.e_base_unit, fix.e_base_unit);
+                    b.add_def(n_d, &[], ty_e, lam_e, "safe");
+                } else if sub % 3 == 1 {
+                    // Claim `fun (x : BaseUnit) => x` has type `BaseUnit -> BaseTrue` or `BaseTrue`
+                    let lam_e = b.lam(fix.n_x, fix.e_base_unit, fix.e_bvar0);
+                    let bad_ty = if sub % 2 == 0 {
+                        b.forall(fix.n_x, fix.e_base_unit, fix.e_base_true)
+                    } else {
+                        fix.e_base_true
+                    };
+                    b.add_def(n_d, &[], bad_ty, lam_e, "safe");
+                } else {
+                    // Nested lambda returning wrong de Bruijn binder (e.g. BaseUnit vs BaseTrue)
+                    let inner = b.lam(fix.n_y, fix.e_base_true, fix.e_bvar1);
+                    let outer = b.lam(fix.n_x, fix.e_base_unit, inner);
+                    let ty_in = b.forall(fix.n_y, fix.e_base_true, fix.e_base_true);
+                    let ty = b.forall(fix.n_x, fix.e_base_unit, ty_in);
+                    b.add_def(n_d, &[], ty, outer, "safe");
+                }
+            }
+            // 2: Ill-typed `ForallE` / `Pi` (non-type domain, non-type codomain, wrong universe level)
+            2 => {
+                let sub = iter / 9;
+                if sub % 3 == 0 {
+                    let bad_dom = non_type_pool[rng.next_usize(non_type_pool.len())];
+                    let pi = b.forall(fix.n_x, bad_dom, fix.e_prop);
+                    b.add_def(n_d, &[], fix.e_type0, pi, "safe");
+                } else if sub % 3 == 1 {
+                    let bad_cod = non_type_pool[rng.next_usize(non_type_pool.len())];
+                    let pi = b.forall(fix.n_x, fix.e_base_unit, bad_cod);
+                    b.add_def(n_d, &[], fix.e_type0, pi, "safe");
+                } else {
+                    // `∀ (x : Type 0), Type 0` lives in `Type 1` (`Sort 2`), falsely claimed in `Prop`/`Type 0`!
+                    let pi = b.forall(fix.n_x, fix.e_type0, fix.e_type0);
+                    let wrong_sort = if sub % 2 == 0 { fix.e_prop } else { fix.e_type0 };
+                    b.add_def(n_d, &[], wrong_sort, pi, "safe");
+                }
+            }
+            // 3: Ill-typed `LetE` (type/val mismatch, body/expected mismatch, unbound bvar in val, nondep)
+            3 => {
+                let sub = iter / 9;
+                let nondep = (sub & 1) == 1;
+                if sub % 3 == 0 {
+                    // `let x : BaseTrue := BaseUnit.mk in x`
+                    let let_e = b.let_e(
+                        fix.n_x,
+                        fix.e_base_true,
+                        fix.e_base_unit_mk,
+                        fix.e_bvar0,
+                        nondep,
+                    );
+                    b.add_thm(n_d, &[], fix.e_base_true, let_e);
+                } else if sub % 3 == 1 {
+                    // `let x : BaseUnit := BaseUnit.mk in x` claimed to prove `BaseTrue`
+                    let let_e = b.let_e(
+                        fix.n_x,
+                        fix.e_base_unit,
+                        fix.e_base_unit_mk,
+                        fix.e_bvar0,
+                        nondep,
+                    );
+                    b.add_thm(n_d, &[], fix.e_base_true, let_e);
+                } else {
+                    // `let x : BaseUnit := bvar(k) in BaseUnit.mk` (unbound bvar in val)
+                    let bv = b.bvar((sub % 8) as u64);
+                    let let_e = b.let_e(fix.n_x, fix.e_base_unit, bv, fix.e_base_unit_mk, nondep);
+                    b.add_def(n_d, &[], fix.e_base_unit, let_e, "safe");
+                }
+            }
+            // 4: Ill-typed `Proj` (oob field idx, Prop elim, wrong typeName, non-struct target)
+            4 => {
+                let sub = iter / 9;
+                if sub % 4 == 0 {
+                    let oob_idx = 2 + (sub as u64 % 32);
+                    let p = b.proj(fix.n_base_pair, oob_idx, fix.e_base_pair_val);
+                    b.add_def(n_d, &[], fix.e_base_unit, p, "safe");
+                } else if sub % 4 == 1 {
+                    let idx = (sub as u64) % 4;
+                    let p = b.proj(fix.n_base_prop_box, idx, fix.e_base_prop_box_val);
+                    b.add_def(n_d, &[], fix.e_base_unit, p, "safe");
+                } else if sub % 4 == 2 {
+                    let p = b.proj(fix.n_base_unit, (sub as u64) % 3, fix.e_base_pair_val);
+                    b.add_def(n_d, &[], fix.e_base_unit, p, "safe");
+                } else {
+                    let non_pair_pool = [
+                        fix.e_prop,
+                        fix.e_type0,
+                        fix.e_type1,
+                        fix.e_base_unit,
+                        fix.e_base_unit_mk,
+                        fix.e_base_prop_box_val,
+                    ];
+                    let target_e = non_pair_pool[rng.next_usize(non_pair_pool.len())];
+                    let p = b.proj(fix.n_base_pair, 0, target_e);
+                    b.add_def(n_d, &[], fix.e_base_unit, p, "safe");
+                }
+            }
+            // 5: Ill-typed `Sort` (universe hierarchy violations `Sort k : Sort j` for `j <= k`, max/imax)
+            5 => {
+                let sub = iter / 9;
+                let k = (sub % 6) as usize;
+                let j = rng.next_usize(k + 1); // j <= k -> ALWAYS unsound!
+                let mut l_k = 0u64;
+                for _ in 0..k {
+                    l_k = b.lvl_succ(l_k);
+                }
+                let mut l_j = 0u64;
+                for _ in 0..j {
+                    l_j = b.lvl_succ(l_j);
+                }
+                let e_val = b.sort(l_k);
+                let e_ty = b.sort(l_j);
+                if sub % 3 == 0 {
+                    b.add_thm(n_d, &[], e_ty, e_val);
+                } else {
+                    b.add_def(n_d, &[], e_ty, e_val, "safe");
+                }
+            }
+            // 6: Escaping / free `BVar` under `0..=4` nested binders
+            6 => {
+                let sub = iter / 9;
+                let binders = sub % 5;
+                let escape_idx = (binders as u64) + (rng.next_u64() % 12);
+                let mut body = b.bvar(escape_idx);
+                let mut ty = fix.e_base_unit;
+                for _ in 0..binders {
+                    body = b.lam(fix.n_x, fix.e_base_unit, body);
+                    ty = b.forall(fix.n_x, fix.e_base_unit, ty);
+                }
+                b.add_def(n_d, &[], ty, body, "safe");
+            }
+            // 7: `Const` universe arity mismatch / unknown const / unbound level param
+            7 => {
+                let sub = iter / 9;
+                if sub % 3 == 0 {
+                    let extra = 1 + (sub % 5);
+                    let us: Vec<u64> = vec![0; extra];
+                    let e_bad = b.cnst(fix.n_base_id, &us);
+                    b.add_thm(n_d, &[], fix.e_base_true, e_bad);
+                } else if sub % 3 == 1 {
+                    let n_ghost = b.name_str(0, &format!("GhostConst_{sub}"));
+                    let e_g = b.cnst(n_ghost, &[]);
+                    b.add_thm(n_d, &[], fix.e_base_true, e_g);
+                } else {
+                    let n_u = b.name_str(0, "u");
+                    let n_v = b.name_str(0, &format!("unbound_v{sub}"));
+                    let lv = b.lvl_param(n_v);
+                    let lsv = b.lvl_succ(lv);
+                    let ev = b.sort(lv);
+                    let esv = b.sort(lsv);
+                    b.add_def(n_d, &[n_u], esv, ev, "safe");
+                }
+            }
+            // 8: `Lit` type-mismatch (`natVal` / `strVal` inhabiting non-Nat/non-String types)
+            _ => {
+                let sub = iter / 9;
+                let claimed = atom_pool[sub % atom_pool.len()];
+                let lit_e = if sub % 2 == 0 {
+                    b.nat_lit(&format!("{}", rng.next_u64() % 100_000))
+                } else {
+                    b.str_lit(&format!("s{sub}"))
+                };
+                if sub % 4 == 0 {
+                    b.add_thm(n_d, &[], claimed, lit_e);
+                } else {
+                    b.add_def(n_d, &[], claimed, lit_e, "safe");
+                }
+            }
+        }
+        tally.run_dual_surface_attack(
+            3,
+            &format!("grammar ill-typed #{iter} (kind={kind})"),
+            fix,
+            &b.finish(),
+            target,
+        );
+    }
+
+    // 3k. Cyclic declaration chains (lengths 1..=8) across def/thm/opaque permutations (48 attacks)
+    for len in 1usize..=8 {
+        for mode in 0u8..6 {
+            let mut b = fix.builder.clone();
+            let mut names = Vec::with_capacity(len);
+            let mut consts = Vec::with_capacity(len);
+            for k in 0..len {
+                let nk = b.name_str(0, &format!("CycNode{k}"));
+                names.push(nk);
+                consts.push(b.cnst(nk, &[]));
+            }
+            for k in 0..len {
+                let next_c = consts[(k + 1) % len];
+                let ty = if mode % 2 == 0 {
+                    fix.e_base_true
+                } else {
+                    fix.e_false_prop
+                };
+                match (mode as usize + k) % 3 {
+                    0 => b.add_def(names[k], &[], ty, next_c, "safe"),
+                    1 => b.add_thm(names[k], &[], ty, next_c),
+                    _ => b.add_opaque(names[k], &[], ty, next_c, false),
+                }
+            }
+            tally.run_dual_surface_attack(
+                3,
+                &format!("cyclic decl chain len={len} mode={mode}"),
+                fix,
+                &b.finish(),
+                "CycNode0",
+            );
+        }
+    }
+
+    // 3l. Shadowing EVERY base declaration in NLD1 wire (all base decls × 2 policies)
+    let base_names: Vec<String> = fix.checkpoint.base_decl_names().iter().cloned().collect();
+    for shadow_name in &base_names {
+        let mut partial_base: BTreeSet<String> = fix.checkpoint.base_decl_names().clone();
+        partial_base.remove(shadow_name);
+        let mut b = fix.builder.clone();
+        let n_t = b.name_str(0, "DeltaShadowCheck");
+        b.add_thm(n_t, &[], fix.e_base_true, fix.e_base_id);
+        let ndjson = b.finish();
+        if let Ok(mut wire) = encode_delta_from_text_export(
+            &ndjson,
+            &partial_base,
+            fix.checkpoint.closure_blake3(),
+        ) {
+            wire[40..44]
+                .copy_from_slice(&(fix.checkpoint.base_decl_count() as u32).to_le_bytes());
+            seal_nld1_payload_digest(&mut wire).expect("reseal shadow wire");
+            let mut pol = DeltaVerifyPolicy::for_target_root("DeltaShadowCheck");
+            pol.limits = fix.limits;
+            tally.run_nld1_wire_attack(
+                3,
+                &format!("shadow base decl `{shadow_name}` in NLD1 delta"),
+                fix,
+                &wire,
+                &pol,
+                Some(E_DELTA_SHADOWS_BASE_DECL),
+            );
+        }
+    }
+
+    // 3m. Out-of-order declaration permutations & duplicate delta declarations (NLD1 wire)
+    //     Take valid multi-decl wire (`DeltaPolyId`, `DeltaValidProj`, `DeltaValidLetThm`) and
+    //     build dependency chains of length 2..=6 with reversed/permuted declaration order!
+    for chain_len in 2usize..=6 {
+        let mut b = fix.builder.clone();
+        let mut prev_e = fix.e_base_id;
+        let mut last_name = String::new();
+        for k in 0..chain_len {
+            last_name = format!("OrdDecl{k}");
+            let nk = b.name_str(0, &last_name);
+            b.add_thm(nk, &[], fix.e_base_true, prev_e);
+            prev_e = b.cnst(nk, &[]);
+        }
+        let ndjson = b.finish();
+        let wire = encode_delta_from_text_export(
+            &ndjson,
+            fix.checkpoint.base_decl_names(),
+            fix.checkpoint.closure_blake3(),
+        )
+        .expect("encode ordered chain");
+        // Each theorem record here is 5 bytes: `[tag=2, name_idx(1B), lps=0, ty_idx(1B), val_idx(1B)]`
+        let rec_len = 5usize;
+        let decl_block_start = wire.len() - chain_len * rec_len;
+        let mut recs: Vec<&[u8]> = Vec::with_capacity(chain_len);
+        for k in 0..chain_len {
+            recs.push(&wire[decl_block_start + k * rec_len..decl_block_start + (k + 1) * rec_len]);
+        }
+
+        // Permutation 1: Reverse decl order (consumer precedes dependency!)
+        {
+            let mut rev_wire = wire[..decl_block_start].to_vec();
+            for r in recs.iter().rev() {
+                rev_wire.extend_from_slice(r);
+            }
+            seal_nld1_payload_digest(&mut rev_wire).expect("reseal rev decls");
+            let mut pol = DeltaVerifyPolicy::for_target_root(&last_name);
+            pol.limits = fix.limits;
+            // Note: checking out-of-order either fails cleanly OR verifies DAG order; if we also
+            // corrupt consumer statement or omit a decl, verify zero panics. For true invalid
+            // out-of-order where a decl references a deleted/duplicate decl:
+            let mut bad_stmt_pol = pol;
+            bad_stmt_pol.expected_statement =
+                Some(OptionBNoStdExprAst::Const("ForgedOutOfOrder".to_string()));
+            tally.run_nld1_wire_attack(
+                3,
+                &format!("reversed decl order chain_len={chain_len} with forged stmt"),
+                fix,
+                &rev_wire,
+                &bad_stmt_pol,
+                None,
+            );
+        }
+
+        // Permutation 2: Duplicate each decl k in 0..chain_len -> MUST return E_DELTA_DUPLICATE_DECL
+        for dup_k in 0..chain_len {
+            let mut dup_wire = wire.clone();
+            dup_wire.extend_from_slice(recs[dup_k]);
+            let new_cnt = (chain_len as u32) + 1;
+            dup_wire[44..48].copy_from_slice(&new_cnt.to_le_bytes());
+            seal_nld1_payload_digest(&mut dup_wire).expect("reseal dup decl");
+            let mut pol = DeltaVerifyPolicy::for_target_root(&last_name);
+            pol.limits = fix.limits;
+            tally.run_nld1_wire_attack(
+                3,
+                &format!("duplicate decl #{dup_k} in chain_len={chain_len}"),
+                fix,
+                &dup_wire,
+                &pol,
+                Some(E_DELTA_DUPLICATE_DECL),
+            );
+        }
+    }
+
+    // 3n. Consumer expected_statement AST mismatch sweep (32 distinct forged AST shapes)
+    let bad_stmts = [
+        OptionBNoStdExprAst::Const("False".to_string()),
+        OptionBNoStdExprAst::Const("BaseUnit".to_string()),
+        OptionBNoStdExprAst::Const("BaseId".to_string()),
+        OptionBNoStdExprAst::Const("BasePair".to_string()),
+        OptionBNoStdExprAst::Const("Prop".to_string()),
+        OptionBNoStdExprAst::Const("NonexistentStmt".to_string()),
+        OptionBNoStdExprAst::NatVal("0".to_string()),
+        OptionBNoStdExprAst::NatVal("1".to_string()),
+        OptionBNoStdExprAst::StrVal("BaseTrue".to_string()),
+        OptionBNoStdExprAst::Sort(0),
+        OptionBNoStdExprAst::BVar(0),
+        OptionBNoStdExprAst::App(
+            Box::new(OptionBNoStdExprAst::Const("BaseTrue".to_string())),
+            Box::new(OptionBNoStdExprAst::Const("BaseUnit".to_string())),
+        ),
+        OptionBNoStdExprAst::ForallE {
+            ty: Box::new(OptionBNoStdExprAst::Const("BaseTrue".to_string())),
+            body: Box::new(OptionBNoStdExprAst::BVar(0)),
+        },
+        OptionBNoStdExprAst::Lam {
+            ty: Box::new(OptionBNoStdExprAst::Const("BaseTrue".to_string())),
+            body: Box::new(OptionBNoStdExprAst::BVar(0)),
+        },
+    ];
+    for (idx, stmt) in bad_stmts.iter().enumerate() {
+        let mut pol = DeltaVerifyPolicy::for_target_root("DeltaValidLetThm");
+        pol.expected_statement = Some(stmt.clone());
+        pol.limits = fix.limits;
+        tally.run_nld1_wire_attack(
+            3,
+            &format!("expected_statement mismatch AST #{idx}"),
+            fix,
+            valid_wire,
+            &pol,
+            Some(E_NOSTD_OPTB_STMT_MISMATCH),
+        );
+    }
+}
+
+fn run_class4_wire_and_crypto_scale(
+    fix: &BaseFixture,
+    valid_wire: &[u8],
+    tally: &mut FuzzTally,
+) {
+    let mut rng = XorShift64::new(0xC452_DECA_FBAD_7711);
+    let base_hash = fix.checkpoint.closure_blake3();
+    let real_base_cnt = fix.checkpoint.base_decl_count() as u32;
+    let payload_len = valid_wire.len() - NLD1_HEADER_BYTES;
+
+    let mut pol = DeltaVerifyPolicy::for_target_root("DeltaValidLetThm");
+    pol.expected_statement = Some(OptionBNoStdExprAst::Const("BaseTrue".to_string()));
+    pol.limits = fix.limits;
+
+    let mut forged_pol = DeltaVerifyPolicy::for_target_root("DeltaValidLetThm");
+    forged_pol.expected_statement =
+        Some(OptionBNoStdExprAst::Const("ForgedImpossibleTarget".to_string()));
+    forged_pol.limits = fix.limits;
+
+    // 4p. Exhaustive header byte-by-byte corruption (all 96 header bytes × 4 bit/byte masks, unresealed + resealed = ~760 attacks)
+    let masks: [u8; 4] = [0x01, 0x80, 0x55, 0xff];
+    for pos in 0..NLD1_HEADER_BYTES {
+        for &mask in &masks {
+            let mut w = valid_wire.to_vec();
+            w[pos] ^= mask;
+            tally.run_nld1_wire_attack(
+                4,
+                &format!("header byte {pos} ^ 0x{mask:02x} (unresealed)"),
+                fix,
+                &w,
+                &pol,
+                None,
+            );
+            // Reseal every non-digest header field (0..64) so parser/base-closure checks are exercised directly!
+            if pos < 64 {
+                seal_nld1_payload_digest(&mut w).expect("reseal corrupted header");
+                tally.run_nld1_wire_attack(
+                    4,
+                    &format!("header byte {pos} ^ 0x{mask:02x} (resealed)"),
+                    fix,
+                    &w,
+                    &pol,
+                    None,
+                );
+            }
+        }
+    }
+
+    // 4q. Exhaustive single-byte payload bit-flip sweep across EVERY byte of the valid payload
+    //     (unresealed -> E_DELTA_PAYLOAD_HASH_MISMATCH, AND resealed under forged_pol -> 0 false accepts!)
+    for off in 0..payload_len {
+        let pos = NLD1_HEADER_BYTES + off;
+        for bit in [0u8, 3, 7] {
+            let mut w = valid_wire.to_vec();
+            w[pos] ^= 1u8 << bit;
+            tally.run_nld1_wire_attack(
+                4,
+                &format!("payload byte {off} bit {bit} (unresealed)"),
+                fix,
+                &w,
+                &pol,
+                Some(E_DELTA_PAYLOAD_HASH_MISMATCH),
+            );
+            seal_nld1_payload_digest(&mut w).expect("reseal payload flip");
+            tally.run_nld1_wire_attack(
+                4,
+                &format!("payload byte {off} bit {bit} (resealed)"),
+                fix,
+                &w,
+                &forged_pol,
+                None,
+            );
+        }
+    }
+
+    // 4r. Exhaustive truncation sweep across EVERY byte cut `0..valid_wire.len()`
+    for cut in 0..valid_wire.len() {
+        let mut w = valid_wire[..cut].to_vec();
+        if cut >= NLD1_HEADER_BYTES {
+            seal_nld1_payload_digest(&mut w).expect("reseal cut");
+        }
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("exhaustive truncation cut={cut}"),
+            fix,
+            &w,
+            &pol,
+            Some(E_DELTA_TRUNCATED),
+        );
+    }
+
+    // 4s. Multi-byte contiguous span corruptions (2, 4, 8 bytes) across header & payload (400 attacks)
+    for i in 0..200 {
+        let span = match i % 3 {
+            0 => 2usize,
+            1 => 4,
+            _ => 8,
+        };
+        let max_start = valid_wire.len().saturating_sub(span);
+        let start = rng.next_usize(max_start + 1);
+        let mut w = valid_wire.to_vec();
+        for b in &mut w[start..start + span] {
+            *b ^= rng.next_u8() | 1;
+        }
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("multi-byte({span}B) corruption #{i} @ {start} (unresealed)"),
+            fix,
+            &w,
+            &pol,
+            None,
+        );
+        if start >= NLD1_HEADER_BYTES {
+            seal_nld1_payload_digest(&mut w).expect("reseal multi-byte");
+            tally.run_nld1_wire_attack(
+                4,
+                &format!("multi-byte({span}B) corruption #{i} @ {start} (resealed)"),
+                fix,
+                &w,
+                &forged_pol,
+                None,
+            );
+        }
+    }
+
+    // 4t. Multi-bit resealed payload fuzzing (1..=16 random flips, byte swaps, zero/ff fills, insertions, deletions = 900 attacks)
+    for i in 0..900 {
+        let mut w = valid_wire.to_vec();
+        match i % 5 {
+            0 => {
+                // Multi-bit flips (2..=16 flips)
+                let flips = 2 + (i % 15);
+                for _ in 0..flips {
+                    let pos = NLD1_HEADER_BYTES + rng.next_usize(payload_len);
+                    w[pos] ^= 1u8 << (rng.next_u8() & 7);
+                }
+            }
+            1 => {
+                // Random byte swaps in payload
+                let swaps = 1 + (i % 6);
+                for _ in 0..swaps {
+                    let a = NLD1_HEADER_BYTES + rng.next_usize(payload_len);
+                    let b = NLD1_HEADER_BYTES + rng.next_usize(payload_len);
+                    w.swap(a, b);
+                }
+            }
+            2 => {
+                // Zero or 0xff fill a random payload slice
+                let start = NLD1_HEADER_BYTES + rng.next_usize(payload_len);
+                let len = 1 + rng.next_usize(12.min(w.len() - start));
+                let fill = if (i & 1) == 0 { 0x00 } else { 0xff };
+                for b in &mut w[start..start + len] {
+                    *b = fill;
+                }
+            }
+            3 => {
+                // Insert 1..=8 random bytes into payload
+                let pos = NLD1_HEADER_BYTES + rng.next_usize(payload_len + 1);
+                let extra = 1 + (i % 8);
+                for _ in 0..extra {
+                    w.insert(pos, rng.next_u8());
+                }
+            }
+            _ => {
+                // Delete 1..=8 bytes from payload
+                let del = (1 + (i % 8)).min(payload_len);
+                let pos = NLD1_HEADER_BYTES + rng.next_usize(payload_len - del + 1);
+                w.drain(pos..pos + del);
+            }
+        }
+        seal_nld1_payload_digest(&mut w).expect("reseal fuzz payload");
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("resealed structural payload mutation #{i}"),
+            fix,
+            &w,
+            &forged_pol,
+            None,
+        );
+    }
+
+    // 4u. Invalid tag sweeps across name / level / expr / decl tables + control-char name segments (~200 attacks)
+    for bad_tag in (3u8..=255).step_by(7) {
+        let w = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            0,
+            0,
+            1,
+            0,
+            0,
+            &[bad_tag, 0, 0],
+        );
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("name_table invalid tag {bad_tag}"),
+            fix,
+            &w,
+            &pol,
+            Some(E_DELTA_INVALID_TAG),
+        );
+    }
+    for bad_tag in (5u8..=255).step_by(7) {
+        let w = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            0,
+            0,
+            0,
+            1,
+            0,
+            &[bad_tag, 0, 0],
+        );
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("level_table invalid tag {bad_tag}"),
+            fix,
+            &w,
+            &pol,
+            Some(E_DELTA_INVALID_TAG),
+        );
+    }
+    for bad_tag in (10u8..=255).step_by(7) {
+        let w = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            0,
+            0,
+            0,
+            0,
+            1,
+            &[bad_tag, 0, 0],
+        );
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("expr_table invalid tag {bad_tag}"),
+            fix,
+            &w,
+            &pol,
+            Some(E_DELTA_INVALID_TAG),
+        );
+    }
+    for bad_tag in (8u8..=255).step_by(7) {
+        let w = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            1,
+            1,
+            1,
+            0,
+            1,
+            &[1, b'a', 1, 0, 0, 1, 0, bad_tag, 1, 0, 0],
+        );
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("decl_table invalid tag {bad_tag}"),
+            fix,
+            &w,
+            &pol,
+            Some(E_DELTA_INVALID_TAG),
+        );
+    }
+    // Every ASCII control char 0x00..=0x1f + 0x7f + '.' inside name segment -> E_DELTA_INVALID_UTF8
+    for ctrl in (0x00u8..=0x1f).chain([0x7fu8, b'.']) {
+        let w = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            0,
+            1,
+            1,
+            0,
+            0,
+            &[2, b'x', ctrl, 1, 0, 0],
+        );
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("illegal name char 0x{ctrl:02x}"),
+            fix,
+            &w,
+            &pol,
+            Some(E_DELTA_INVALID_UTF8),
+        );
+    }
+
+    // 4v. Depth bombs across name_table AND expr_table (> MAX_DELTA_RECURSION_DEPTH = 2048)
+    {
+        let depth = 2060u32;
+        let mut name_payload = vec![1u8, b'a']; // string[0] = "a"
+        for i in 0..depth {
+            name_payload.push(1u8); // NAME_TAG_STR
+            push_leb128_u32(&mut name_payload, i); // parent = i (chains 0 -> 1 -> 2 -> ... -> depth)
+            name_payload.push(0u8); // str_idx = 0
+        }
+        let w_name = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            0,
+            1,
+            depth,
+            0,
+            0,
+            &name_payload,
+        );
+        tally.run_nld1_wire_attack(4, "name_table depth bomb (2060)", fix, &w_name, &pol, None);
+
+        let mut expr_payload = vec![1u8, 0u8]; // expr[0] = Sort 0
+        for i in 0..depth {
+            expr_payload.push(3u8); // EXPR_TAG_APP
+            push_leb128_u32(&mut expr_payload, i);
+            expr_payload.push(0u8);
+        }
+        let w_expr = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            0,
+            0,
+            0,
+            0,
+            depth + 1,
+            &expr_payload,
+        );
+        tally.run_nld1_wire_attack(4, "expr_table depth bomb (2060)", fix, &w_expr, &pol, None);
+    }
+
+    // 4w. 500 random resealed NLD1 wire blobs fuzzing every table count & byte pattern
+    for i in 0..500 {
+        let plen = 1 + rng.next_usize(128);
+        let mut payload = Vec::with_capacity(plen);
+        for _ in 0..plen {
+            payload.push(rng.next_u8());
+        }
+        let d_cnt = (rng.next_u64() % 6) as u32;
+        let s_cnt = (rng.next_u64() % 8) as u32;
+        let n_cnt = (rng.next_u64() % 8) as u32;
+        let l_cnt = (rng.next_u64() % 8) as u32;
+        let e_cnt = (rng.next_u64() % 10) as u32;
+        let w = craft_nld1_wire(
+            NLD1_VERSION,
+            0,
+            base_hash,
+            real_base_cnt,
+            d_cnt,
+            s_cnt,
+            n_cnt,
+            l_cnt,
+            e_cnt,
+            &payload,
+        );
+        tally.run_nld1_wire_attack(
+            4,
+            &format!("random resealed NLD1 blob #{i} (len={plen})"),
+            fix,
+            &w,
+            &pol,
+            None,
+        );
+    }
+}
+
+// ============================================================================
 // Master Deterministic Adversarial Proof-Forger Test Entry Point
 // ============================================================================
 
@@ -2397,9 +3599,13 @@ fn nostd_kernel_and_nld1_adversarial_proof_forger_fuzz_suite() {
 
     let mut tally = FuzzTally::default();
     run_class1_axiom_forgery(&fix, &mut tally);
+    run_class1_axiom_matrix_scale(&fix, &mut tally);
     run_class2_primitive_and_inductive_exploits(&fix, &mut tally);
+    run_class2_primitive_inductive_scale(&fix, &mut tally);
     run_class3_universe_and_expr_typing_exploits(&fix, &mut tally);
+    run_class3_grammar_ill_typed_and_decl_perms(&fix, &valid_wire, &mut tally);
     run_class4_wire_and_crypto_fuzzing(&fix, &valid_wire, &mut tally);
+    run_class4_wire_and_crypto_scale(&fix, &valid_wire, &mut tally);
 
     // Re-verify positive controls AFTER all adversarial attacks to prove zero state pollution.
     let _ = verify_positive_controls(&fix);
@@ -2431,11 +3637,16 @@ fn nostd_kernel_and_nld1_adversarial_proof_forger_fuzz_suite() {
         tally.false_accepts.join("\n")
     );
     assert!(
-        total >= 300,
-        "forger fuzzer must launch >= 300 distinct attacks (ran {total})"
+        total >= 5_000,
+        "forger fuzzer must launch >= 5,000 distinct attacks (ran {total})"
     );
-    assert!(tally.class1_attacks >= 30);
-    assert!(tally.class2_attacks >= 30);
-    assert!(tally.class3_attacks >= 40);
-    assert!(tally.class4_attacks >= 200);
+    assert!(tally.class1_attacks >= 400);
+    assert!(tally.class2_attacks >= 450);
+    assert!(tally.class3_attacks >= 850);
+    assert!(tally.class4_attacks >= 3_200);
+    #[cfg(not(debug_assertions))]
+    assert!(
+        elapsed_ms < 1_000.0,
+        "release forger fuzzer must complete in < 1.0s (took {elapsed_ms:.2} ms for {total} attacks)"
+    );
 }

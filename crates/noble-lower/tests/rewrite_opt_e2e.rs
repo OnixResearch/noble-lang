@@ -305,10 +305,12 @@ fn x86_rewrite_opt_savings_roundtrip_and_ct_verification() {
         res.trace.inst_count_before,
         res.trace.inst_count_after
     );
-    // Every recorded rewrite entry must reference a proved Lean rule ID in 1..=5 or 101..=124.
+    // Every recorded rewrite entry must reference a known rule ID (1..=5, 101..=124, or 201..=228).
     for entry in &res.trace.entries {
         assert!(
-            (1..=5).contains(&entry.lean_rule_id) || (101..=124).contains(&entry.lean_rule_id),
+            (1..=5).contains(&entry.lean_rule_id)
+                || (101..=124).contains(&entry.lean_rule_id)
+                || (201..=228).contains(&entry.lean_rule_id),
             "unexpected lean_rule_id {}",
             entry.lean_rule_id
         );
@@ -891,6 +893,8 @@ fn collect_nssa_files(dir: &Path, out: &mut Vec<PathBuf>) {
 
 #[test]
 fn regalloc_corpus_alloc_map_locations_v2_and_rewrite_opt_coverage() {
+    use std::collections::BTreeMap;
+
     let root = repo_root();
     let mut kernels = Vec::new();
     collect_nssa_files(&root.join("kernels"), &mut kernels);
@@ -904,10 +908,28 @@ fn regalloc_corpus_alloc_map_locations_v2_and_rewrite_opt_coverage() {
     let mut linked_alloc_map_valid = 0usize;
     let mut linked_locations_valid = 0usize;
     let mut depth2_mid_valid = false;
-    let mut total_x86_bytes_before = 0usize;
-    let mut total_x86_bytes_after = 0usize;
-    let mut total_x86_rules_applied = 0usize;
+
+    let mut total_leaf_bytes_before = 0usize;
+    let mut total_leaf_bytes_after = 0usize;
+    let mut total_leaf_insts_before = 0usize;
+    let mut total_leaf_insts_after = 0usize;
+    let mut total_leaf_rules = 0usize;
+    let mut leaf_rule_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+
+    let mut total_linked_bytes_before = 0usize;
+    let mut total_linked_bytes_after = 0usize;
+    let mut total_linked_insts_before = 0usize;
+    let mut total_linked_insts_after = 0usize;
+    let mut total_linked_rules = 0usize;
+    let mut linked_rule_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
+
     let mut a64_lowered_ok = 0usize;
+    let mut total_a64_bytes_before = 0usize;
+    let mut total_a64_bytes_after = 0usize;
+    let mut total_a64_insts_before = 0usize;
+    let mut total_a64_insts_after = 0usize;
+    let mut total_a64_rules = 0usize;
+    let mut a64_rule_counts: BTreeMap<&'static str, usize> = BTreeMap::new();
 
     for path in &kernels {
         let Ok(src) = std::fs::read_to_string(path) else {
@@ -933,19 +955,34 @@ fn regalloc_corpus_alloc_map_locations_v2_and_rewrite_opt_coverage() {
             assert!(rw.trace.lap_roundtrip_verified);
             assert!(rw.trace.byte_len_non_increasing);
             assert!(rw.trace.step_bound_non_increasing);
-            total_x86_bytes_before += rw.trace.byte_len_before;
-            total_x86_bytes_after += rw.trace.byte_len_after;
-            total_x86_rules_applied += rw.trace.entries.len();
+            total_leaf_bytes_before += rw.trace.byte_len_before;
+            total_leaf_bytes_after += rw.trace.byte_len_after;
+            total_leaf_insts_before += rw.trace.inst_count_before;
+            total_leaf_insts_after += rw.trace.inst_count_after;
+            total_leaf_rules += rw.trace.entries.len();
+            for e in &rw.trace.entries {
+                *leaf_rule_counts.entry(e.rule.as_str()).or_insert(0) += 1;
+            }
 
             if let Ok((a64_opt, a64_tr)) = lower_nssa_to_aarch64_optimized(&prog, None) {
                 assert!(a64_opt.lap_roundtrip_verified);
                 assert!(a64_opt.aapcs64_callee_saved_audit_passed);
+                assert!(a64_tr.lap_roundtrip_verified);
                 assert!(a64_tr.byte_len_non_increasing);
+                assert!(a64_tr.step_bound_non_increasing);
                 a64_lowered_ok += 1;
+                total_a64_bytes_before += a64_tr.byte_len_before;
+                total_a64_bytes_after += a64_tr.byte_len_after;
+                total_a64_insts_before += a64_tr.inst_count_before;
+                total_a64_insts_after += a64_tr.inst_count_after;
+                total_a64_rules += a64_tr.entries.len();
+                for e in &a64_tr.entries {
+                    *a64_rule_counts.entry(e.rule.as_str()).or_insert(0) += 1;
+                }
             }
         }
 
-        // Canonical linked route: alloc_map invariant check + locations/v2 report
+        // Canonical linked route: alloc_map invariant check + locations/v2 + rewrite_opt roundtrip
         if let Ok(linked) = compile_store_world_regalloc_linked_with_tables_and_mode(
             &prog,
             &reg,
@@ -976,8 +1013,29 @@ fn regalloc_corpus_alloc_map_locations_v2_and_rewrite_opt_coverage() {
             assert_eq!(loc.slots.len(), prog.num_slots());
             assert!(loc.epilogue_offset < linked.caller_bytes.len());
             linked_locations_valid += 1;
+
+            let rw_linked = optimize_regalloc_text_with_rewrite_trace(&linked.caller_bytes, None)
+                .unwrap_or_else(|e| panic!("linked rewrite_opt failed on {}: {e}", path.display()));
+            assert!(rw_linked.trace.lap_roundtrip_verified);
+            assert!(rw_linked.trace.byte_len_non_increasing);
+            assert!(rw_linked.trace.step_bound_non_increasing);
+            total_linked_bytes_before += rw_linked.trace.byte_len_before;
+            total_linked_bytes_after += rw_linked.trace.byte_len_after;
+            total_linked_insts_before += rw_linked.trace.inst_count_before;
+            total_linked_insts_after += rw_linked.trace.inst_count_after;
+            total_linked_rules += rw_linked.trace.entries.len();
+            for e in &rw_linked.trace.entries {
+                *linked_rule_counts.entry(e.rule.as_str()).or_insert(0) += 1;
+            }
         }
     }
+
+    let leaf_bytes_saved = total_leaf_bytes_before.saturating_sub(total_leaf_bytes_after);
+    let leaf_insts_saved = total_leaf_insts_before.saturating_sub(total_leaf_insts_after);
+    let linked_bytes_saved = total_linked_bytes_before.saturating_sub(total_linked_bytes_after);
+    let linked_insts_saved = total_linked_insts_before.saturating_sub(total_linked_insts_after);
+    let a64_bytes_saved = total_a64_bytes_before.saturating_sub(total_a64_bytes_after);
+    let a64_insts_saved = total_a64_insts_before.saturating_sub(total_a64_insts_after);
 
     assert_eq!(
         leaf_dead_abi_args, 0,
@@ -988,8 +1046,992 @@ fn regalloc_corpus_alloc_map_locations_v2_and_rewrite_opt_coverage() {
     assert_eq!(linked_ok, linked_locations_valid);
     assert!(leaf_ok >= 60);
     assert!(linked_ok >= 70);
+    assert!(a64_lowered_ok >= 50);
+
+    // Wave 52 non-zero real corpus savings gates across ALL THREE pipelines!
+    assert!(
+        leaf_bytes_saved >= 5_000 && leaf_insts_saved >= 500,
+        "x86-64 leaf corpus must achieve meaningful real savings (got -{leaf_bytes_saved} B, -{leaf_insts_saved} insts)"
+    );
+    assert!(
+        linked_bytes_saved >= 10_000 && linked_insts_saved >= 1_500,
+        "x86-64 linked corpus must achieve meaningful real savings (got -{linked_bytes_saved} B, -{linked_insts_saved} insts)"
+    );
+    assert!(
+        a64_bytes_saved >= 5_000 && a64_insts_saved >= 1_250,
+        "AArch64 lowered corpus must achieve meaningful real savings (got -{a64_bytes_saved} B, -{a64_insts_saved} insts)"
+    );
+
     println!(
-        "[REGALLOC-CORPUS] leaf_ok={leaf_ok} (dead_abi_args={leaf_dead_abi_args}) | linked_ok={linked_ok} (alloc_map_valid={linked_alloc_map_valid}, locations_v2_valid={linked_locations_valid}, depth2_mid_fixed={depth2_mid_valid}) | rewrite_opt_x86_corpus: {total_x86_bytes_before}B -> {total_x86_bytes_after}B (-{}B, rules={total_x86_rules_applied}) | a64_nssa_lowered_opt={a64_lowered_ok}",
-        total_x86_bytes_before.saturating_sub(total_x86_bytes_after)
+        "[REGALLOC-CORPUS] leaf_ok={leaf_ok} (dead_abi_args={leaf_dead_abi_args}) | linked_ok={linked_ok} (alloc_map_valid={linked_alloc_map_valid}, locations_v2_valid={linked_locations_valid}, depth2_mid_fixed={depth2_mid_valid}) | a64_nssa_lowered_opt={a64_lowered_ok}"
+    );
+    println!(
+        "  [X86-LEAF-64]    bytes: {total_leaf_bytes_before}B -> {total_leaf_bytes_after}B (-{leaf_bytes_saved}B, -{:.2}%) | insts: {total_leaf_insts_before} -> {total_leaf_insts_after} (-{leaf_insts_saved}) | rules={total_leaf_rules} | breakdown={leaf_rule_counts:?}",
+        (leaf_bytes_saved as f64 * 100.0) / (total_leaf_bytes_before as f64)
+    );
+    println!(
+        "  [X86-LINKED-71]  bytes: {total_linked_bytes_before}B -> {total_linked_bytes_after}B (-{linked_bytes_saved}B, -{:.2}%) | insts: {total_linked_insts_before} -> {total_linked_insts_after} (-{linked_insts_saved}) | rules={total_linked_rules} | breakdown={linked_rule_counts:?}",
+        (linked_bytes_saved as f64 * 100.0) / (total_linked_bytes_before as f64)
+    );
+    println!(
+        "  [AARCH64-54]     bytes: {total_a64_bytes_before}B -> {total_a64_bytes_after}B (-{a64_bytes_saved}B, -{:.2}%) | insts: {total_a64_insts_before} -> {total_a64_insts_after} (-{a64_insts_saved}) | rules={total_a64_rules} | breakdown={a64_rule_counts:?}",
+        (a64_bytes_saved as f64 * 100.0) / (total_a64_bytes_before as f64)
+    );
+}
+
+// ============================================================================
+// Pure-Rust Architectural x86-64 (`RegAllocInst`) Evaluator for Differential Parity
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct X86EvalFlags {
+    cf: bool,
+    zf: bool,
+    sf: bool,
+    of: bool,
+    pf: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct X86EvalState {
+    regs: [u64; 16],
+    flags: X86EvalFlags,
+    mem: std::collections::BTreeMap<u64, u8>,
+    steps: u64,
+    halted: bool,
+}
+
+impl X86EvalState {
+    fn entry(args: &[u64], init_rsp: u64, init_rbp: u64) -> Self {
+        let mut regs = [0u64; 16];
+        let arg_gprs = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx, Gpr::R8, Gpr::R9];
+        for (i, &v) in args.iter().take(arg_gprs.len()).enumerate() {
+            regs[arg_gprs[i].enc() as usize] = v;
+        }
+        regs[Gpr::Rsp.enc() as usize] = init_rsp;
+        regs[Gpr::Rbp.enc() as usize] = init_rbp;
+        Self {
+            regs,
+            flags: X86EvalFlags::default(),
+            mem: std::collections::BTreeMap::new(),
+            steps: 0,
+            halted: false,
+        }
+    }
+
+    fn reg(&self, r: Gpr) -> u64 {
+        self.regs[r.enc() as usize]
+    }
+
+    fn set_reg(&mut self, r: Gpr, v: u64) {
+        self.regs[r.enc() as usize] = v;
+    }
+
+    fn read_mem_le(&self, addr: u64, nbytes: usize) -> u64 {
+        let mut acc = 0u64;
+        for i in 0..nbytes {
+            let b = *self.mem.get(&addr.wrapping_add(i as u64)).unwrap_or(&0);
+            acc |= u64::from(b) << (i * 8);
+        }
+        acc
+    }
+
+    fn write_mem_le(&mut self, addr: u64, val: u64, nbytes: usize) {
+        for i in 0..nbytes {
+            let b = ((val >> (i * 8)) & 0xff) as u8;
+            self.mem.insert(addr.wrapping_add(i as u64), b);
+        }
+    }
+}
+
+fn x86_parity(v: u64) -> bool {
+    ((v as u8).count_ones() & 1) == 0
+}
+
+fn x86_flags_add(a: u64, b: u64) -> (u64, X86EvalFlags) {
+    let (res, cf) = a.overflowing_add(b);
+    let (_, of) = (a as i64).overflowing_add(b as i64);
+    (
+        res,
+        X86EvalFlags {
+            cf,
+            zf: res == 0,
+            sf: (res >> 63) != 0,
+            of,
+            pf: x86_parity(res),
+        },
+    )
+}
+
+fn x86_flags_sub(a: u64, b: u64) -> (u64, X86EvalFlags) {
+    let (res, cf) = a.overflowing_sub(b);
+    let (_, of) = (a as i64).overflowing_sub(b as i64);
+    (
+        res,
+        X86EvalFlags {
+            cf,
+            zf: res == 0,
+            sf: (res >> 63) != 0,
+            of,
+            pf: x86_parity(res),
+        },
+    )
+}
+
+fn x86_flags_logic(res: u64) -> X86EvalFlags {
+    X86EvalFlags {
+        cf: false,
+        zf: res == 0,
+        sf: (res >> 63) != 0,
+        of: false,
+        pf: x86_parity(res),
+    }
+}
+
+fn x86_eval_cond(f: X86EvalFlags, cc: CondCode) -> bool {
+    match cc {
+        CondCode::Eq => f.zf,
+        CondCode::Ne => !f.zf,
+        CondCode::Ult => f.cf,
+        CondCode::Uge => !f.cf,
+        CondCode::Ule => f.cf || f.zf,
+        CondCode::Ugt => !f.cf && !f.zf,
+        CondCode::Slt => f.sf != f.of,
+        CondCode::Sge => f.sf == f.of,
+        CondCode::Sle => f.zf || (f.sf != f.of),
+        CondCode::Sgt => !f.zf && (f.sf == f.of),
+    }
+}
+
+fn x86_eval_alu(op: AluOp, a: u64, b: u64) -> (u64, X86EvalFlags) {
+    match op {
+        AluOp::Add => x86_flags_add(a, b),
+        AluOp::Sub => x86_flags_sub(a, b),
+        AluOp::Band => {
+            let r = a & b;
+            (r, x86_flags_logic(r))
+        }
+        AluOp::Bor => {
+            let r = a | b;
+            (r, x86_flags_logic(r))
+        }
+        AluOp::Bxor => {
+            let r = a ^ b;
+            (r, x86_flags_logic(r))
+        }
+    }
+}
+
+fn eval_x86_regalloc_insts(
+    insts: &[RegAllocInst],
+    mut st: X86EvalState,
+    fuel: u64,
+) -> X86EvalState {
+    use noble_lower::x86_typed::{DispKind, MemWidth, SpillDisp, SubWidth};
+
+    // Precompute exact instruction byte offsets for rel8/rel32 branch resolution.
+    let mut offs = Vec::with_capacity(insts.len() + 1);
+    let mut cur = 0usize;
+    let mut tmp = Vec::with_capacity(16);
+    for inst in insts {
+        offs.push(cur);
+        tmp.clear();
+        inst.encode(&mut tmp).expect("encode x86 inst for eval");
+        cur += tmp.len();
+    }
+    offs.push(cur);
+
+    let mut pc_idx = 0usize;
+    for _ in 0..fuel {
+        if st.halted {
+            return st;
+        }
+        let inst = insts[pc_idx];
+        st.steps += 1;
+        let mut next_idx = pc_idx + 1;
+        match inst {
+            RegAllocInst::PushReg(r) => {
+                let sp = st.reg(Gpr::Rsp).wrapping_sub(8);
+                st.set_reg(Gpr::Rsp, sp);
+                let v = st.reg(r);
+                st.write_mem_le(sp, v, 8);
+            }
+            RegAllocInst::PopReg(r) => {
+                let sp = st.reg(Gpr::Rsp);
+                let v = st.read_mem_le(sp, 8);
+                st.set_reg(r, v);
+                st.set_reg(Gpr::Rsp, sp.wrapping_add(8));
+            }
+            RegAllocInst::MovRR { dst, src } => {
+                let v = st.reg(src);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::MovImm64 { dst, imm } => st.set_reg(dst, imm),
+            RegAllocInst::MovImm32Z { dst, imm } => st.set_reg(dst, u64::from(imm)),
+            RegAllocInst::MovImm32S { dst, imm } => st.set_reg(dst, i64::from(imm) as u64),
+            RegAllocInst::XorSelf32 { dst } => {
+                st.set_reg(dst, 0);
+                st.flags = x86_flags_logic(0);
+            }
+            RegAllocInst::AluRR { op, dst, src } => {
+                let (r, f) = x86_eval_alu(op, st.reg(dst), st.reg(src));
+                st.set_reg(dst, r);
+                st.flags = f;
+            }
+            RegAllocInst::AluRI8 { op, dst, imm8 } => {
+                let (r, f) = x86_eval_alu(op, st.reg(dst), i64::from(imm8) as u64);
+                st.set_reg(dst, r);
+                st.flags = f;
+            }
+            RegAllocInst::AluRI32 { op, dst, imm32 } => {
+                let (r, f) = x86_eval_alu(op, st.reg(dst), i64::from(imm32) as u64);
+                st.set_reg(dst, r);
+                st.flags = f;
+            }
+            RegAllocInst::ImulRR { dst, src } => {
+                let a = st.reg(dst) as i64;
+                let b = st.reg(src) as i64;
+                let (res, of) = a.overflowing_mul(b);
+                st.set_reg(dst, res as u64);
+                st.flags.cf = of;
+                st.flags.of = of;
+            }
+            RegAllocInst::ShiftOne { op, dst } => {
+                let a = st.reg(dst);
+                let (r, cf, of) = match op {
+                    ShiftOp::Shl => (a << 1, (a >> 63) != 0, ((a >> 63) ^ ((a >> 62) & 1)) != 0),
+                    ShiftOp::Shr => (a >> 1, (a & 1) != 0, (a >> 63) != 0),
+                };
+                st.set_reg(dst, r);
+                st.flags = X86EvalFlags {
+                    cf,
+                    zf: r == 0,
+                    sf: (r >> 63) != 0,
+                    of,
+                    pf: x86_parity(r),
+                };
+            }
+            RegAllocInst::ShiftImm8 { op, dst, shamt } => {
+                let c = shamt & 63;
+                if c != 0 {
+                    let a = st.reg(dst);
+                    let (r, cf, of) = match op {
+                        ShiftOp::Shl => (
+                            a << c,
+                            ((a >> (64 - c)) & 1) != 0,
+                            if c == 1 {
+                                ((a >> 63) ^ ((a >> 62) & 1)) != 0
+                            } else {
+                                false
+                            },
+                        ),
+                        ShiftOp::Shr => (
+                            a >> c,
+                            ((a >> (c - 1)) & 1) != 0,
+                            if c == 1 { (a >> 63) != 0 } else { false },
+                        ),
+                    };
+                    st.set_reg(dst, r);
+                    st.flags = X86EvalFlags {
+                        cf,
+                        zf: r == 0,
+                        sf: (r >> 63) != 0,
+                        of,
+                        pf: x86_parity(r),
+                    };
+                }
+            }
+            RegAllocInst::ShiftCl { op, dst } => {
+                let c = (st.reg(Gpr::Rcx) & 63) as u8;
+                if c != 0 {
+                    let a = st.reg(dst);
+                    let r = match op {
+                        ShiftOp::Shl => a << c,
+                        ShiftOp::Shr => a >> c,
+                    };
+                    st.set_reg(dst, r);
+                    st.flags.zf = r == 0;
+                    st.flags.sf = (r >> 63) != 0;
+                    st.flags.pf = x86_parity(r);
+                }
+            }
+            RegAllocInst::CmpRR { lhs, rhs } => {
+                let (_, f) = x86_flags_sub(st.reg(lhs), st.reg(rhs));
+                st.flags = f;
+            }
+            RegAllocInst::CmpRI8 { lhs, imm8 } => {
+                let (_, f) = x86_flags_sub(st.reg(lhs), i64::from(imm8) as u64);
+                st.flags = f;
+            }
+            RegAllocInst::CmpRI32 { lhs, imm32 } => {
+                let (_, f) = x86_flags_sub(st.reg(lhs), i64::from(imm32) as u64);
+                st.flags = f;
+            }
+            RegAllocInst::CmpSpillImm8 { disp, imm8 } => {
+                let off = match disp {
+                    SpillDisp::Disp8(d) => u64::from(d),
+                    SpillDisp::Disp32(d) => u64::from(d),
+                };
+                let v = st.read_mem_le(st.reg(Gpr::Rbp).wrapping_sub(off), 8);
+                let (_, f) = x86_flags_sub(v, i64::from(imm8) as u64);
+                st.flags = f;
+            }
+            RegAllocInst::CmpSpillImm32 { disp, imm32 } => {
+                let off = match disp {
+                    SpillDisp::Disp8(d) => u64::from(d),
+                    SpillDisp::Disp32(d) => u64::from(d),
+                };
+                let v = st.read_mem_le(st.reg(Gpr::Rbp).wrapping_sub(off), 8);
+                let (_, f) = x86_flags_sub(v, i64::from(imm32) as u64);
+                st.flags = f;
+            }
+            RegAllocInst::TestSelf(r) => {
+                st.flags = x86_flags_logic(st.reg(r));
+            }
+            RegAllocInst::IncReg(r) => {
+                let prev_cf = st.flags.cf;
+                let (res, mut f) = x86_flags_add(st.reg(r), 1);
+                f.cf = prev_cf;
+                st.set_reg(r, res);
+                st.flags = f;
+            }
+            RegAllocInst::SetccAl(cc) => {
+                let b = u64::from(x86_eval_cond(st.flags, cc));
+                let rax = (st.reg(Gpr::Rax) & !0xff) | b;
+                st.set_reg(Gpr::Rax, rax);
+            }
+            RegAllocInst::MovzxAl { dst } => {
+                let b = st.reg(Gpr::Rax) & 0xff;
+                st.set_reg(dst, b);
+            }
+            RegAllocInst::LoadSpill { dst, disp8 } => {
+                let addr = st.reg(Gpr::Rbp).wrapping_sub(u64::from(disp8));
+                let v = st.read_mem_le(addr, 8);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::StoreSpill { disp8, src } => {
+                let addr = st.reg(Gpr::Rbp).wrapping_sub(u64::from(disp8));
+                let v = st.reg(src);
+                st.write_mem_le(addr, v, 8);
+            }
+            RegAllocInst::LoadSpillNeg128 { dst } => {
+                let addr = st.reg(Gpr::Rbp).wrapping_sub(128);
+                let v = st.read_mem_le(addr, 8);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::StoreSpillNeg128 { src } => {
+                let addr = st.reg(Gpr::Rbp).wrapping_sub(128);
+                let v = st.reg(src);
+                st.write_mem_le(addr, v, 8);
+            }
+            RegAllocInst::LoadSpill32 { dst, disp32 } => {
+                let addr = st.reg(Gpr::Rbp).wrapping_sub(u64::from(disp32));
+                let v = st.read_mem_le(addr, 8);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::StoreSpill32 { disp32, src } => {
+                let addr = st.reg(Gpr::Rbp).wrapping_sub(u64::from(disp32));
+                let v = st.reg(src);
+                st.write_mem_le(addr, v, 8);
+            }
+            RegAllocInst::LoadMemIdx { dst, base, idx } => {
+                let addr = st.reg(base).wrapping_add(st.reg(idx));
+                let v = st.read_mem_le(addr, 8);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::StoreMemIdx { base, idx, src } => {
+                let addr = st.reg(base).wrapping_add(st.reg(idx));
+                let v = st.reg(src);
+                st.write_mem_le(addr, v, 8);
+            }
+            RegAllocInst::LoadMemIdxSubForcedRex {
+                width,
+                dst,
+                base,
+                idx,
+            }
+            | RegAllocInst::LoadMemIdxSubCompact {
+                width,
+                dst,
+                base,
+                idx,
+            } => {
+                let nbytes = match width {
+                    SubWidth::U8 => 1,
+                    SubWidth::U16 => 2,
+                    SubWidth::U32 => 4,
+                };
+                let addr = st.reg(base).wrapping_add(st.reg(idx));
+                let v = st.read_mem_le(addr, nbytes);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::StoreMemIdxSubForcedRex {
+                width,
+                base,
+                idx,
+                src,
+            }
+            | RegAllocInst::StoreMemIdxSubCompact {
+                width,
+                base,
+                idx,
+                src,
+            } => {
+                let nbytes = match width {
+                    SubWidth::U8 => 1,
+                    SubWidth::U16 => 2,
+                    SubWidth::U32 => 4,
+                };
+                let addr = st.reg(base).wrapping_add(st.reg(idx));
+                let v = st.reg(src);
+                st.write_mem_le(addr, v, nbytes);
+            }
+            RegAllocInst::LoadMemDisp {
+                width,
+                dst,
+                base,
+                disp,
+            } => {
+                let nbytes = match width {
+                    MemWidth::U8 => 1,
+                    MemWidth::U16 => 2,
+                    MemWidth::U32 => 4,
+                    MemWidth::U64 => 8,
+                };
+                let d: i64 = match disp {
+                    DispKind::Zero => 0,
+                    DispKind::Disp8(v) => i64::from(v),
+                    DispKind::Disp32(v) => i64::from(v),
+                };
+                let addr = st.reg(base).wrapping_add(d as u64);
+                let v = st.read_mem_le(addr, nbytes);
+                st.set_reg(dst, v);
+            }
+            RegAllocInst::StoreMemDisp {
+                width,
+                base,
+                disp,
+                src,
+            } => {
+                let nbytes = match width {
+                    MemWidth::U8 => 1,
+                    MemWidth::U16 => 2,
+                    MemWidth::U32 => 4,
+                    MemWidth::U64 => 8,
+                };
+                let d: i64 = match disp {
+                    DispKind::Zero => 0,
+                    DispKind::Disp8(v) => i64::from(v),
+                    DispKind::Disp32(v) => i64::from(v),
+                };
+                let addr = st.reg(base).wrapping_add(d as u64);
+                let v = st.reg(src);
+                st.write_mem_le(addr, v, nbytes);
+            }
+            RegAllocInst::Bswap16Reg(r) => {
+                let v = st.reg(r);
+                let lo = (v as u16).swap_bytes();
+                st.set_reg(r, (v & !0xffff) | u64::from(lo));
+            }
+            RegAllocInst::Bswap32Reg(r) => {
+                let v = (st.reg(r) as u32).swap_bytes();
+                st.set_reg(r, u64::from(v));
+            }
+            RegAllocInst::Bswap64Reg(r) => {
+                let v = st.reg(r).swap_bytes();
+                st.set_reg(r, v);
+            }
+            RegAllocInst::JccRel32 { cc, rel32 } => {
+                if x86_eval_cond(st.flags, cc) {
+                    let tgt_b = (offs[pc_idx + 1] as i64 + i64::from(rel32)) as usize;
+                    next_idx = offs.binary_search(&tgt_b).expect("valid jcc32 target");
+                }
+            }
+            RegAllocInst::JccRel8 { cc, rel8 } => {
+                if x86_eval_cond(st.flags, cc) {
+                    let tgt_b = (offs[pc_idx + 1] as i64 + i64::from(rel8)) as usize;
+                    next_idx = offs.binary_search(&tgt_b).expect("valid jcc8 target");
+                }
+            }
+            RegAllocInst::JmpRel32 { rel32 } => {
+                let tgt_b = (offs[pc_idx + 1] as i64 + i64::from(rel32)) as usize;
+                next_idx = offs.binary_search(&tgt_b).expect("valid jmp32 target");
+            }
+            RegAllocInst::JmpRel8 { rel8 } => {
+                let tgt_b = (offs[pc_idx + 1] as i64 + i64::from(rel8)) as usize;
+                next_idx = offs.binary_search(&tgt_b).expect("valid jmp8 target");
+            }
+            RegAllocInst::Ret => {
+                st.halted = true;
+                return st;
+            }
+            RegAllocInst::CallRel32 { .. } | RegAllocInst::Int3 => {
+                panic!("unexpected CallRel32/Int3 in leaf differential evaluator");
+            }
+        }
+        pc_idx = next_idx;
+    }
+    panic!("x86 differential evaluator exhausted fuel");
+}
+
+#[test]
+fn x86_all_new_rewrite_rules_500x_differential_parity_and_ct() {
+    use noble_isa_lap::rewrite_opt::ProvedRewriteRuleId;
+    use noble_isa_lap::x86_typed::decode_stream_regalloc;
+
+    // Synthetic stream exercising EVERY new Wave 52 x86-64 rule (with CT check on secret Rdi)
+    let rule_cases: Vec<(&str, Vec<RegAllocInst>, ProvedRewriteRuleId, bool)> = vec![
+        (
+            "X86StoreReloadSameElim",
+            vec![
+                RegAllocInst::StoreSpill { disp8: 8, src: Gpr::Rdi },
+                RegAllocInst::LoadSpill { dst: Gpr::Rdi, disp8: 8 },
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86StoreReloadSameElim,
+            true,
+        ),
+        (
+            "X86StoreReloadForwardMov",
+            vec![
+                RegAllocInst::StoreSpill { disp8: 16, src: Gpr::Rdi },
+                RegAllocInst::LoadSpill { dst: Gpr::Rax, disp8: 16 },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86StoreReloadForwardMov,
+            true,
+        ),
+        (
+            "X86MovPingPongElim",
+            vec![
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::MovRR { dst: Gpr::Rdi, src: Gpr::Rax },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86MovPingPongElim,
+            true,
+        ),
+        (
+            "X86DeadDefElim",
+            vec![
+                RegAllocInst::MovImm64 { dst: Gpr::Rax, imm: 0x1234_5678_9abc_def0 },
+                RegAllocInst::MovRR { dst: Gpr::R9, src: Gpr::Rsi },
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::AluRR { op: AluOp::Add, dst: Gpr::Rax, src: Gpr::R9 },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86DeadDefElim,
+            true,
+        ),
+        (
+            "X86MovImmCompact",
+            vec![
+                RegAllocInst::MovImm64 { dst: Gpr::Rax, imm: 0xdead_beef },
+                RegAllocInst::MovImm64 { dst: Gpr::R9, imm: (-42i64) as u64 },
+                RegAllocInst::MovImm32S { dst: Gpr::R10, imm: 1337 },
+                RegAllocInst::AluRR { op: AluOp::Bxor, dst: Gpr::Rax, src: Gpr::R9 },
+                RegAllocInst::AluRR { op: AluOp::Add, dst: Gpr::Rax, src: Gpr::R10 },
+                RegAllocInst::AluRR { op: AluOp::Add, dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86MovImmCompact,
+            true,
+        ),
+        (
+            "X86AluImmCompactAndFold",
+            vec![
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::AluRI32 { op: AluOp::Add, dst: Gpr::Rax, imm32: 50 },
+                RegAllocInst::AluRI8 { op: AluOp::Sub, dst: Gpr::Rax, imm8: 17 },
+                RegAllocInst::AluRI8 { op: AluOp::Sub, dst: Gpr::Rax, imm8: 3 },
+                RegAllocInst::CmpRR { lhs: Gpr::Rax, rhs: Gpr::Rsi },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86AluImmCompactAndFold,
+            true,
+        ),
+        (
+            "X86RedundantTestElim_Bitwise",
+            vec![
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rsi },
+                RegAllocInst::AluRI8 { op: AluOp::Band, dst: Gpr::Rax, imm8: 0x0f },
+                RegAllocInst::TestSelf(Gpr::Rax),
+                RegAllocInst::SetccAl(CondCode::Eq),
+                RegAllocInst::MovzxAl { dst: Gpr::Rax },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86RedundantTestElim,
+            true,
+        ),
+        (
+            "X86ShortenNearBranch",
+            vec![
+                RegAllocInst::CmpRI8 { lhs: Gpr::Rsi, imm8: 0 },
+                RegAllocInst::JccRel32 { cc: CondCode::Eq, rel32: 8 }, // over MovImm32Z(5) + JmpRel32? -> check exact!
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi }, // 3 B
+                RegAllocInst::JmpRel32 { rel32: 3 },                  // 5 B -> over MovRR(3 B)
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdx }, // 3 B
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86ShortenNearBranch,
+            false,
+        ),
+        (
+            "X86JumpToNextElim",
+            vec![
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::JmpRel32 { rel32: 0 },
+                RegAllocInst::AluRI8 { op: AluOp::Add, dst: Gpr::Rax, imm8: 9 },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86JumpToNextElim,
+            true,
+        ),
+        (
+            "X86ImulPow2Shift",
+            vec![
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdi },
+                RegAllocInst::MovImm32Z { dst: Gpr::Rcx, imm: 16 },
+                RegAllocInst::ImulRR { dst: Gpr::Rax, src: Gpr::Rcx },
+                RegAllocInst::MovImm32Z { dst: Gpr::Rcx, imm: 7 },
+                RegAllocInst::AluRR { op: AluOp::Add, dst: Gpr::Rax, src: Gpr::Rcx },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86ImulPow2Shift,
+            true,
+        ),
+        (
+            "X86RedundantLoadSpillElim",
+            vec![
+                RegAllocInst::StoreSpill { disp8: 24, src: Gpr::Rdi },
+                RegAllocInst::AluRI8 { op: AluOp::Add, dst: Gpr::Rsi, imm8: 1 },
+                RegAllocInst::LoadSpill { dst: Gpr::Rax, disp8: 24 },
+                RegAllocInst::LoadSpill { dst: Gpr::Rax, disp8: 24 },
+                RegAllocInst::AluRR { op: AluOp::Add, dst: Gpr::Rax, src: Gpr::Rsi },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86RedundantLoadSpillElim,
+            true,
+        ),
+        (
+            "X86DeadSpillStoreElim",
+            vec![
+                RegAllocInst::StoreSpill { disp8: 32, src: Gpr::Rsi },
+                RegAllocInst::StoreSpill { disp8: 32, src: Gpr::Rdi },
+                RegAllocInst::MovRR { dst: Gpr::Rax, src: Gpr::Rdx },
+                RegAllocInst::LoadSpill { dst: Gpr::R9, disp8: 32 },
+                RegAllocInst::AluRR { op: AluOp::Bxor, dst: Gpr::Rax, src: Gpr::R9 },
+                RegAllocInst::Ret,
+            ],
+            ProvedRewriteRuleId::X86DeadSpillStoreElim,
+            true,
+        ),
+    ];
+
+    let mut rng = Rng64::new(0x8652_CAFE_BEEF_1234);
+    let mut total_checks = 0usize;
+    for (name, prog, expected_rule, check_ct) in &rule_cases {
+        let secrets = if *check_ct { Some(&[Gpr::Rdi][..]) } else { None };
+        let opt = optimize_x86_stream(prog, DEFAULT_REWRITE_STEP_BUDGET, secrets)
+            .unwrap_or_else(|e| panic!("x86 rule {name} failed: {e}"));
+        assert!(opt.trace.lap_roundtrip_verified);
+        assert!(opt.trace.bytes_saved() > 0, "rule {name} must save > 0 B");
+        assert!(
+            opt.trace.entries.iter().any(|e| e.rule == *expected_rule),
+            "expected rule {expected_rule:?} to fire on {name}, got {:?}",
+            opt.trace.entries
+        );
+        for case in 0..500u64 {
+            let args = [
+                rng.next_u64(),
+                if case % 4 == 0 { 0 } else { rng.next_u64() },
+                rng.next_u64(),
+                rng.next_u64(),
+            ];
+            let init = X86EvalState::entry(&args, TEST_INIT_SP, TEST_INIT_SP + 256);
+            let s_orig = eval_x86_regalloc_insts(prog, init.clone(), 256);
+            let s_opt = eval_x86_regalloc_insts(&opt.insts, init, 256);
+            assert_eq!(s_orig.regs, s_opt.regs, "{name} regs mismatch on case {case}");
+            assert_eq!(s_orig.mem, s_opt.mem, "{name} mem mismatch on case {case}");
+            if *expected_rule != ProvedRewriteRuleId::X86ImulPow2Shift
+                && *expected_rule != ProvedRewriteRuleId::X86AluImmCompactAndFold
+            {
+                assert_eq!(s_orig.flags, s_opt.flags, "{name} flags mismatch on case {case}");
+            }
+            total_checks += 1;
+        }
+    }
+
+    // Real corpus differential execution parity: compile + optimize real scalar leaf kernels
+    // and assert 500/500 bit-identical output & stack restoration before vs after `rewrite_opt`!
+    let root = repo_root();
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let mut real_x86_kernels_checked = 0usize;
+    for rel in [
+        "kernels/crypto/mlkem1024_ct_select.nssa",
+        "kernels/crypto/rfc8439_ct_verify.nssa",
+        "kernels/crypto/lms_ct_root_eq.nssa",
+    ] {
+        let p = root.join(rel);
+        let Ok(src) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(prog) = parse_store_world_ssa(&src, &reg) else {
+            continue;
+        };
+        let Ok(leaf) = compile_store_world_regalloc(&prog) else {
+            continue;
+        };
+        let orig_insts = decode_stream_regalloc(&leaf.text_bytes).expect("decode orig");
+        let opt = optimize_x86_stream(&orig_insts, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize real x86 kernel");
+        for case in 0..500u64 {
+            let args = [
+                rng.next_u64(),
+                if case % 5 == 0 { 0 } else { rng.next_u64() },
+                rng.next_u64(),
+                rng.next_u64(),
+            ];
+            let init = X86EvalState::entry(&args, TEST_INIT_SP, TEST_INIT_SP + 512);
+            let s_orig = eval_x86_regalloc_insts(&orig_insts, init.clone(), 4096);
+            let s_opt = eval_x86_regalloc_insts(&opt.insts, init, 4096);
+            assert_eq!(
+                s_orig.reg(Gpr::Rax),
+                s_opt.reg(Gpr::Rax),
+                "real kernel {rel} RAX mismatch on case {case}"
+            );
+            assert_eq!(
+                s_orig.reg(Gpr::Rsp),
+                s_opt.reg(Gpr::Rsp),
+                "real kernel {rel} RSP mismatch on case {case}"
+            );
+            assert_eq!(
+                s_orig.reg(Gpr::Rbp),
+                s_opt.reg(Gpr::Rbp),
+                "real kernel {rel} RBP mismatch on case {case}"
+            );
+            total_checks += 1;
+        }
+        real_x86_kernels_checked += 1;
+    }
+    assert!(real_x86_kernels_checked >= 1);
+    println!(
+        "[X86-WAVE52-DIFF-PARITY] {total_checks} differential checks across {} rules + {real_x86_kernels_checked} real kernels PASS",
+        rule_cases.len()
+    );
+}
+
+#[test]
+fn a64_all_new_rewrite_rules_500x_differential_parity_and_ct() {
+    use noble_isa_lap::rewrite_opt::ProvedRewriteRuleId;
+    use noble_lower::aarch64_lower::lower_nssa_to_aarch64;
+
+    let rule_cases: Vec<(&str, Vec<A64Inst>, ProvedRewriteRuleId, bool)> = vec![
+        (
+            "A64BranchToNextElim",
+            vec![
+                A64Inst::AddImm { rd: A64Reg::X0, rn: A64Reg::X0, imm12: 7 },
+                A64Inst::B { byte_offset: 4 },
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X0, rm: A64Reg::X1 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64BranchToNextElim,
+            true,
+        ),
+        (
+            "A64StrLdrSameElim",
+            vec![
+                A64Inst::SubImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::StrU64 { rt: A64Reg::X0, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::LdrU64 { rt: A64Reg::X0, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::AddImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64StrLdrSameElim,
+            true,
+        ),
+        (
+            "A64StrLdrForwardUseElim_3inst",
+            vec![
+                A64Inst::SubImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::StrU64 { rt: A64Reg::X15, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::LdrU64 { rt: A64Reg::X13, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X13, rm: A64Reg::X1 },
+                A64Inst::Movz { rd: A64Reg::X13, imm16: 0, hw: 0 },
+                A64Inst::AddImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64StrLdrForwardUseElim,
+            true,
+        ),
+        (
+            "A64StrLdrForwardUseElim_4inst",
+            vec![
+                A64Inst::SubImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 32 },
+                A64Inst::StrU64 { rt: A64Reg::X1, rn: A64Reg::SP, byte_offset: 8 },
+                A64Inst::StrU64 { rt: A64Reg::X0, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::LdrU64 { rt: A64Reg::X13, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::LdrU64 { rt: A64Reg::X14, rn: A64Reg::SP, byte_offset: 8 },
+                A64Inst::EorReg { rd: A64Reg::X0, rn: A64Reg::X13, rm: A64Reg::X14 },
+                A64Inst::Movz { rd: A64Reg::X13, imm16: 0, hw: 0 },
+                A64Inst::AddImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 32 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64StrLdrForwardUseElim,
+            true,
+        ),
+        (
+            "A64DeadDefElim",
+            vec![
+                A64Inst::Movz { rd: A64Reg::X9, imm16: 0x1111, hw: 0 },
+                A64Inst::AddReg { rd: A64Reg::X9, rn: A64Reg::X0, rm: A64Reg::X1 },
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X9, rm: A64Reg::X2 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64DeadDefElim,
+            true,
+        ),
+        (
+            "A64DeadStackStoreElim",
+            vec![
+                A64Inst::SubImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::StrU64 { rt: A64Reg::XZR, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::StrU64 { rt: A64Reg::X0, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X0, rm: A64Reg::X1 },
+                A64Inst::AddImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64DeadStackStoreElim,
+            true,
+        ),
+        (
+            "A64MovPingPongElim",
+            vec![
+                A64Inst::mov_reg(A64Reg::X9, A64Reg::X0),
+                A64Inst::mov_reg(A64Reg::X0, A64Reg::X9),
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X0, rm: A64Reg::X9 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64MovPingPongElim,
+            true,
+        ),
+        (
+            "A64MovzMovkZeroElim",
+            vec![
+                A64Inst::Movz { rd: A64Reg::X9, imm16: 0xabcd, hw: 0 },
+                A64Inst::Movk { rd: A64Reg::X9, imm16: 0, hw: 2 },
+                A64Inst::EorReg { rd: A64Reg::X0, rn: A64Reg::X0, rm: A64Reg::X9 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64MovzMovkZeroElim,
+            true,
+        ),
+        (
+            "A64RedundantLdrElim",
+            vec![
+                A64Inst::SubImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::StrU64 { rt: A64Reg::X0, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::AddImm { rd: A64Reg::X1, rn: A64Reg::X1, imm12: 3 },
+                A64Inst::LdrU64 { rt: A64Reg::X9, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::LdrU64 { rt: A64Reg::X9, rn: A64Reg::SP, byte_offset: 0 },
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X9, rm: A64Reg::X1 },
+                A64Inst::AddImm { rd: A64Reg::SP, rn: A64Reg::SP, imm12: 16 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64RedundantLdrElim,
+            true,
+        ),
+        (
+            "A64MovRegForwardUseElim",
+            vec![
+                A64Inst::mov_reg(A64Reg::X9, A64Reg::X0),
+                A64Inst::AddReg { rd: A64Reg::X0, rn: A64Reg::X9, rm: A64Reg::X1 },
+                A64Inst::Movz { rd: A64Reg::X9, imm16: 0, hw: 0 },
+                A64Inst::ret_lr(),
+            ],
+            ProvedRewriteRuleId::A64MovRegForwardUseElim,
+            true,
+        ),
+    ];
+
+    let mut rng = Rng64::new(0xA645_2026_DEAD_BEEF);
+    let mut total_checks = 0usize;
+    for (name, prog, expected_rule, check_ct) in &rule_cases {
+        let secrets = if *check_ct { Some(&[A64Reg::X0][..]) } else { None };
+        let opt = optimize_a64_stream(prog, DEFAULT_REWRITE_STEP_BUDGET, secrets)
+            .unwrap_or_else(|e| panic!("a64 rule {name} failed: {e}"));
+        assert!(opt.trace.lap_roundtrip_verified);
+        assert!(opt.trace.bytes_saved() > 0, "a64 rule {name} must save > 0 B");
+        assert!(
+            opt.trace.entries.iter().any(|e| e.rule == *expected_rule),
+            "expected rule {expected_rule:?} to fire on {name}, got {:?}",
+            opt.trace.entries
+        );
+        for case in 0..500u64 {
+            let mut init = A64EvalState::aapcs64_entry(
+                &[rng.next_u64(), rng.next_u64(), rng.next_u64()],
+                TEST_INIT_SP,
+                TEST_RET_ADDR,
+            );
+            init.regs[15] = rng.next_u64();
+            let s_orig = eval_a64_insts(prog, init.clone(), 256).expect("eval orig a64");
+            let s_opt = eval_a64_insts(&opt.insts, init, 256).expect("eval opt a64");
+            assert_eq!(s_orig.regs, s_opt.regs, "{name} regs mismatch on case {case}");
+            assert_eq!(s_orig.sp, s_opt.sp, "{name} sp mismatch on case {case}");
+            assert_eq!(s_orig.flags, s_opt.flags, "{name} flags mismatch on case {case}");
+            assert_eq!(s_orig.mem, s_opt.mem, "{name} mem mismatch on case {case}");
+            assert!(s_opt.steps < s_orig.steps, "{name} step count must strictly shrink");
+            total_checks += 1;
+        }
+    }
+
+    // Real AArch64 lowered corpus kernels: 500-input differential parity before vs after `rewrite_opt`!
+    let root = repo_root();
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let mut real_a64_kernels_checked = 0usize;
+    for rel in [
+        "kernels/crypto/mlkem1024_ct_select.nssa",
+        "kernels/crypto/rfc8439_ct_verify.nssa",
+        "kernels/crypto/lms_ct_root_eq.nssa",
+    ] {
+        let p = root.join(rel);
+        let Ok(src) = std::fs::read_to_string(&p) else {
+            continue;
+        };
+        let Ok(prog) = parse_store_world_ssa(&src, &reg) else {
+            continue;
+        };
+        let Ok(raw_a64) = lower_nssa_to_aarch64(&prog) else {
+            continue;
+        };
+        let (opt_a64, tr) = optimize_aarch64_kernel(&raw_a64, None).expect("opt real a64");
+        assert!(tr.lap_roundtrip_verified);
+        for case in 0..500u64 {
+            let init = A64EvalState::aapcs64_entry(
+                &[
+                    rng.next_u64(),
+                    if case % 5 == 0 { 0 } else { rng.next_u64() },
+                    rng.next_u64(),
+                    rng.next_u64(),
+                ],
+                TEST_INIT_SP,
+                TEST_RET_ADDR,
+            );
+            let s_orig = eval_a64_insts(&raw_a64.insts, init.clone(), 4096).expect("orig a64");
+            let s_opt = eval_a64_insts(&opt_a64.insts, init, 4096).expect("opt a64");
+            assert_eq!(
+                s_orig.regs[0], s_opt.regs[0],
+                "real a64 kernel {rel} X0 mismatch on case {case}"
+            );
+            assert_eq!(s_orig.sp, s_opt.sp, "real a64 kernel {rel} SP mismatch");
+            total_checks += 1;
+        }
+        real_a64_kernels_checked += 1;
+    }
+    assert!(real_a64_kernels_checked >= 1);
+    println!(
+        "[A64-WAVE52-DIFF-PARITY] {total_checks} differential checks across {} rules + {real_a64_kernels_checked} real kernels PASS",
+        rule_cases.len()
     );
 }
