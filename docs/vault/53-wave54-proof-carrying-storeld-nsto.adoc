@@ -1,0 +1,71 @@
+= Wave 54: Proof-Carrying `storeld` (`NSTO` v1, `O(artifacts)` `ArtifactBaseTable`, Verus + Lean 4.35 + Zero-`dlopen` SDKs)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave54, storeld, nsto, verus, lean435, nanoda, con-ron, wx, hotswap, sdk, conformance, audit
+:updated: 2026-12-16
+
+== 1. Overview & Motivation
+
+Wave 54 implements **Proof-Carrying `storeld`** across Noble's full verification and execution stack, translating the core insight of *"Stop linking by symbol: from O(symbols) to O(store paths)"* into a formally verified, content-addressed binary ABI:
+
+* **Eliminate symbol-level dynamic linking (`O(symbols)` GOT / `PT_DYNAMIC` / `DT_HASH` / `ld.so` / `dlopen`):** Replace ELF64 `ET_DYN` shared libraries with pure `NSTO` v1 store-linked artifacts (`b"NSTO\x01\x00\x00\x00"`) exposing an immutable fixed-stride 8-byte W^X trampoline vector (`entry_base + slot_index * 8`) backed by strictly ascending, non-overlapping verified function bodies and bounded (`<= 15 B`) verified trap/NOP alignment padding (`unverified_text_bytes == 0`, zero indirect `0xFF` / `BR`/`BLR` gadgets).
+* **Two-level `O(artifacts)` `ArtifactBaseTable` & zero-rebuild live hot-swap:** Callers resolve dependencies strictly by `(dep_idx, slot_idx)` through a read-only base pointer table containing one 8-byte pointer per dependency artifact (`K` entries regardless of symbol count `S`). Updating a dependency `v1 -> v2` whose body offsets shift requires updating a single `ArtifactBaseTable[dep_idx]` entry after proving monotone contract subsumption (`c_new ⊑ c_old`: equal ISA, `entries_new >= entries_old`, matching `contract_id`s, non-increasing `stack_bound_bytes`, subset `cap_mask`), with **`0` caller bytes recompiled or patched**.
+* **End-to-end verification across Verus, pure Lean 4.35 triple-kernel, live AMD Zen 5 silicon, and 6 bit-exact verifiers** (`noble-verify-core`, `noble-witness-check`, `#![no_std]` `noble-execd`, Python, Bun/TS, and Go).
+
+== 2. Delivered Architecture & Observed Receipts (`b8f2a599`)
+
+=== 2.1 Track 1 — Verus `#![no_std]` `store_link_core` & `noble-verify-core::store_linked`
+* `crates/noble-pcc-elf-core/src/store_link_core.rs` (`2,461` prod LOC, `#![no_std]`, `#![forbid(unsafe_code)]`, `0` `assume`/`admit`/`external_body`/`#[allow]`):
+  ** Verus-verified `NSTO` v1 wire parser, 64 MiB size cap (`NSTO_MAX_FILE_BYTES`), AArch64 4-byte alignment on `code_len`, `body_offset`, and `body_len`, strictly ascending non-overlapping bodies, `<= 15 B` verified trap/NOP padding gaps (`unverified_text_bytes == 0`), full `<= 4,096`-entry `contract_id` uniqueness (`validate_nsto_contract_ids_unique`, zero `<= 256` bypass), x86-64 (`0xE9 rel32; 0xCC×3`) and AArch64 (`B imm26; BRK #0`) trampoline validation, `ArtifactBaseTable` 4 KiB alignment + pairwise W^X VA disjointness + retiring-slot non-aliasing, and monotone hot-swap subsumption (`c_new ⊑ c_old`).
+* `crates/noble-verify-core/src/store_linked.rs` (`1,067` prod LOC, `#![no_std]+alloc`):
+  ** Safe Rust facade (`parse_and_verify_nsto`, `parse_and_verify_nsto_pinned`, `parse_and_verify_nsto_with_pins`, `verify_hotswap_subsumption_core`, `ArtifactBaseTableCore`) pinned directly to Verus `store_link_core`.
+* **Observed `./scripts/verify-verus.sh`:** **PASS (`entire_crate=true`, `verified=665`, `errors=0`, `13` pinned closure artifacts, `147/147` named production obligations, `147/147` independent reviewed-property pins).**
+
+=== 2.2 Track 2 — Pure Lean 4.35 `StoreLinkedBaseSem.lean` & Triple-Kernel Nix Check
+* `verification/gpu-lower/proofs/StoreLinkedBaseSem.lean` (`0` local imports, `0` `sorry`/`admit`/`native_decide`/`bv_decide`):
+  ** Byte-level x86-64 and AArch64 trampoline decode/encode roundtrips, zero indirect-branch gadgets, 4 KiB page-aligned positive base addresses (`baseAddr > 0 ∧ baseAddr % 4096 = 0`), caller/callee ISA matching (`callerIsa`), `storeld_base_offset_call_sound`, `storeld_hotswap_preserves_caller_soundness`, `storeld_hotswap_transition_non_aliasing` (retiring-slot W^X non-aliasing), `storeld_reloc_writes_eq_dep_count` (`K=4` writes for `S=4,096` symbols), and 8 fail-closed negative controls (`neg_hotswap_cross_isa_rejected`, `neg_unaligned_base_addr_rejected`, `neg_hotswap_retiring_slot_alias_rejected`, capability escalation, stack growth, etc.).
+* **Observed `nix build --offline -L .#checks.x86_64-linux.lean-tk-store-linked --no-link`:**
+  ** `TRIPLE_KERNEL_STORE_LINKED_PASS`: `17` flagship theorems + `557` exhaustive declarations strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`; `nanoda_bin` (strict 8 MiB stack): `3,014` decls PASS; `con-ron --verified --jobs=1`: `2,703` decls PASS; `leanchecker-paranoid --fresh`: PASS.
+  ** `noble-ci-gates lean-core-uniqueness`: PASS (`204` `.lean` files, `0` violations).
+
+=== 2.3 Track 3 — `noble-lower` Emitter, Live AMD Zen 5 `PROT_NONE` E2E & Scaling Benchmark
+* `crates/noble-lower/src/store_linked_emit.rs` + `crates/noble-lower/tests/store_linked_e2e.rs`:
+  ** Emits x86-64 and AArch64 `NSTO` v1 artifacts (`artifact_blake3 = BLAKE3(nsto_bytes)`, `code_blake3 = BLAKE3("noble-nsto-code/v1\0" || rx_code)`), zero `ET_DYN`/`PT_DYNAMIC`/`ld.so`, LAP-encoded trampolines, `base_table_page_offset` overlap guard, pairwise VA disjointness + 4 KiB alignment in `ArtifactBaseTable`, and cross-crate verification against `noble_verify_core::store_linked::parse_and_verify_nsto_pinned` and `ArtifactBaseTableCore::table_blake3()`.
+* **Observed Live AMD Zen 5 Silicon (`store_linked_e2e`, `4/4` PASS in `0.39s`):**
+  ** **`9,500` live native calls** (`6,500` v1 at `body_offset=64` + `3,000` live zero-rebuild v2 hot-swap calls at shifted `body_offset=192`) with `PROT_NONE` guard pages + `0xA5A5A5A5DEADBEEF` poisoned stacks: **`0` mismatches, `0` callee-saved clobbers, `0` SIGSEGV, `0` caller bytes changed**, and **`3/3` forked `SIGSEGV` negative controls trapped** (RO `ArtifactBaseTable` write, `PROT_NONE` guard page, retired v1 RX page).
+* **Observed `O(artifacts)` vs `O(symbols)` Scaling (`K=4` dependencies):**
+
+| Symbols `S` | `storeld` Relocs | ELF GOT Relocs | Reduction | `storeld` Table | ELF GOT Size | `storeld` Link | ELF GOT Patch |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| `16` | `4` | `16` | `4×` | `32 B` (1 RO pg) | `128 B` (1 RW pg) | `3,617 ns` | `240 ns` |
+| `256` | `4` | `256` | `64×` | `32 B` (1 RO pg) | `2,048 B` (1 RW pg) | `1,162 ns` | `541 ns` |
+| `1,024` | `4` | `1,024` | `256×` | `32 B` (1 RO pg) | `8,192 B` (2 RW pgs) | `2,415 ns` | `2,605 ns` |
+| `4,096` | `4` | `4,096` | **`1,024×`** | **`32 B` (1 RO pg)** | **`32,768 B` (8 RW pgs)** | **`1,844 ns`** | **`11,000 ns` (`6.0×`)** |
+
+=== 2.4 Track 4 — Hosted `noble-witness-check` & `#![no_std]` `noble-execd` (Zero Parser Duplication)
+* `crates/noble-witness-check/src/npkg/store_linked.rs` (`768` prod LOC, down `-455` LOC after Round 1 remediation) and `tools/noble-execd/src/store_linked_port.rs` (`1,160` prod LOC, down `-430` LOC, `#![no_std]+alloc` zero-POSIX clean on `x86_64-unknown-none` & `aarch64-unknown-none`) delegate 100% of NSTO parsing, validation, hot-swap subsumption, and `ArtifactBaseTable` state transitions directly to Verus-backed `noble_verify_core::store_linked` + `noble_pcc_elf_core::store_link_core`.
+* **Honest Admission Labels:** Both crates strictly enforce private witness fields, zero `Deserialize` on proof/witness types, zero `..` struct wildcards, and honest labels (`status = "authenticated_store_linked_code"`, `authenticated = true`, `admitted = false`, `verified = false`, `independent_kernel_verified = false`, `execution_admitted = false`).
+
+=== 2.5 Track 5 — 40-Vector Cross-Verifier Conformance & Zero-`dlopen` Python / Bun / Go SDKs
+* `tests/nsto-conformance-v1/conformance_vectors.json`: **`40` canonical vectors** (`4` positive + `36` adversarial boundary vectors, `8` compact fixtures totaling `1,784 B < 16 KB`, `known_divergences: []`, `0` host-local paths).
+* **6-Verifier Bit-Exact Parity (`40/40`, `0` divergences):** Verus-backed `#![no_std]` `noble-verify-core`, hosted `noble-witness-check`, `#![no_std]` `noble-execd`, Python (`examples/sdk-python/noble_nsto.py`), Bun/TS (`examples/sdk-bun/noble_nsto.ts`), and Go (`examples/sdk-go/nsto.go`) all agree bit-for-bit on all 40 vectors AND compute identical canonical `b"noble-nsto-base-table/v1\0"` `table_blake3` digests:
+  ** Gen-1 (`x86_64_v1.nsto` @ `0x10000000` gen 1, `aarch64_v1.nsto` @ `0x11000000` gen 1): `50350b720682e632f276ecee9b34d2e1593a0af6d07f85044a1d043484c0e947`
+  ** Gen-2 (hot-swap slot 0 -> `x86_64_v2_hotswap.nsto` @ `0x12000000` gen 2): `8b457ec4334a3f6139ddc970c9968d1d5fe25f12817386b24d4e815f5540c720`
+* **Zero-`dlopen` / Zero-`ld.so` Native Execution:** Python (`mmap(RW) -> mprotect(RX)` + `ctypes.CFUNCTYPE`) and Bun/TS (`FFIType.u64`/`BigInt` `MAP_FAILED`-safe `mmap(RW) -> mprotect(RX)` + `bun:ffi` `CFunction`) execute live x86-64 `NSTO` trampolines and zero-rebuild hot-swaps directly without `dlopen`, `CDLL`, or `ld.so`, rejecting tampered/escalated artifacts before any `mmap`.
+
+== 3. Adversarial Audit (`gate-w54`) & Full Nix Gate Receipts
+
+* **Independent Read-Only Auditor (`gate-w54`, `gemini-4-hydrogen-xhigh`):**
+  ** **Round 1 (`d94e4453`):** Caught `0` P0, `3` P1 (`noble-lower` `artifact_blake3` vs `code_blake3` misbinding; AArch64 `body_len % 4`/`code_len % 4` gap in Verus; VA disjointness / 4 KiB alignment in `noble-lower` & SDKs), `4` P2 (parser duplication in `noble-witness-check`/`noble-execd` + `> 256` Verus uniqueness bypass; `table_blake3` schema divergence; Lean hot-swap ISA & 4 KiB alignment; 10 missing boundary conformance vectors), and `2` P3 (Bun `MAP_FAILED` check; `base_table_page_offset` overlap check).
+  ** **Round 2 (`b8f2a599`):** Verified every P1, P2, and P3 closed across all tracks -> **`VERDICT: PASS` (`0` P0, `0` P1, `0` P2)**.
+* **Full Offline Verification Suite (`b8f2a599`):**
+  ** `nix flake check --offline -L`: **`15/15` `all checks passed!`** (including `lean-tk-store-linked`, `sdk-conformance-and-workflows`, `rust-tcb-lap-and-gates`, `tcb-hygiene-and-zero-posix`, and all 11 prior checks).
+  ** `./scripts/verify-verus.sh`: **`665/665` verified (`0` errors, `147/147` reviewed-property pins)**.
+  ** `./scripts/check-tcb-hygiene.sh`: **`13/13` `ALL_TCB_HYGIENE_GATES_PASSED`**.
+  ** `./scripts/check-zero-posix.sh`: **`7/7` `ALL_ZERO_POSIX_COMPILE_GATES_PASSED`**.
+  ** `noble-ci-gates check-tcb-rule-ledger`: **`65` bedrock files, `76,228` prod LOC (`-161` net LOC from Round 1; `0` pre-Wave-54 ceilings raised), `tcb_lock_verified: true`**.
+
+== 4. Honest Boundaries & Upstream Friction
+
+* **Honest Verification Boundary:** Structural + pin verification of `NSTO` v1 artifacts (`authenticated_store_linked_code`) authenticates layout, W^X trampoline geometry, zero unverified text bytes, and BLAKE3 content hashes, NOT full Lean proof replay of arbitrary function bodies (`admitted: false`, `verified: false`, `independent_kernel_verified: false`, `execution_admitted: false`). Full end-to-end semantic admission requires pairing each artifact with an Option B triple-kernel `ReleaseReceipt` bound to `code_blake3`.
+* Upstream Friction: none
