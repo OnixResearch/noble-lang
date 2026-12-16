@@ -2448,6 +2448,38 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-store-linked = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-store-linked";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of StoreLinkedBaseSem (NSTO v1 storeld semantics, zero-rebuild hot-swap soundness & O(artifacts) relocations)";
+        receiptName = "lean-tk-store-linked.log";
+        passBanner = "TRIPLE_KERNEL_STORE_LINKED_PASS";
+        modules = [
+          {
+            name = "StoreLinkedBaseSem";
+            minDecls = 30;
+            theorems = [
+              "StoreLinkedBaseSem.decodeX86NstoTrampoline_encode_roundtrip"
+              "StoreLinkedBaseSem.x86NstoTrampoline_zero_indirect_gadgets"
+              "StoreLinkedBaseSem.decodeA64NstoTrampoline_encode_roundtrip"
+              "StoreLinkedBaseSem.storeld_base_offset_call_sound"
+              "StoreLinkedBaseSem.storeld_zero_callee_byte_duplication"
+              "StoreLinkedBaseSem.storeld_hotswap_preserves_caller_soundness"
+              "StoreLinkedBaseSem.storeld_reloc_writes_eq_dep_count"
+              "StoreLinkedBaseSem.storeld_reloc_write_at_idx"
+              "StoreLinkedBaseSem.witness_scaling_4_deps_4096_symbols"
+              "StoreLinkedBaseSem.witness_x86_64_storeld_e2e"
+              "StoreLinkedBaseSem.witness_hotswap_shifted_body_offset_zero_caller_rebuild"
+              "StoreLinkedBaseSem.witness_aarch64_storeld_trampoline_roundtrip"
+              "StoreLinkedBaseSem.neg_overlapping_artifact_ranges_rejected"
+              "StoreLinkedBaseSem.neg_trampoline_oob_target_rejected"
+              "StoreLinkedBaseSem.neg_indirect_gadget_in_trampoline_rejected"
+              "StoreLinkedBaseSem.neg_hotswap_cap_escalation_rejected"
+              "StoreLinkedBaseSem.neg_hotswap_stack_widening_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -2513,6 +2545,7 @@ ${verifyModuleCalls}
           lean-tk-aarch64-lower
           lean-tk-rewrite-trace-sem
           lean-tk-rewrite-trace-ext
+          lean-tk-store-linked
           ;
       };
 
