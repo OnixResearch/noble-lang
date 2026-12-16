@@ -1,0 +1,1444 @@
+/-
+  StoreLinkedBaseSem.lean — Wave 54 Track 2:
+  Formal Proof-Carrying `storeld` (`NSTO` v1) Base-Offset Call Semantics,
+  Zero-Rebuild Atomic Hot-Swap Soundness, and `O(artifacts)` Relocation Complexity.
+
+  Canonical `NSTO` v1 model aligned across all Wave 54 tracks:
+  - `ArtifactBaseTable` maps `K` (`0..=64`) immutable content-addressed W^X RX artifacts
+    with pairwise disjoint virtual address ranges `[baseAddr, baseAddr + codeLen)`.
+  - Each artifact places an 8-byte-stride direct-branch W^X entry trampoline vector at
+    offset `0 .. entries.length * 8` of its RX code image:
+      * x86-64 (`isa_wire_id = 3`): `[0xE9, rel32_le[0..4], 0xCC, 0xCC, 0xCC]`
+        (`jmp rel32` where `rel32 = bodyOffset - (slotOff + 5)`, ZERO `0xFF` indirect gadgets).
+      * AArch64 (`isa_wire_id = 4`): `[b_imm26_le[0..4], 0x00, 0x00, 0x20, 0xD4]`
+        (`B <bodyOffset - slotOff>; BRK #0`, 4-byte aligned, ZERO indirect `BR`/`BLR`).
+  - A caller invokes `(dep_k, slot_i)` via `baseTable[dep_k] + slot_i * 8` (strictly `K`
+    base-pointer relocations total, independent of total exported symbol count `S`, and
+    ZERO callee code bytes duplicated in the caller).
+  - Atomic zero-rebuild hot-swap replaces `baseTable[dep_k]` with `dep'` satisfying monotone
+    contract subsumption `c_new ⊑ c_old` (`entries'.length >= entries.length`, matching
+    `contractId` & behavioral `specFn`, `(capMask' &&& ~~~capMask) = 0`, `stackBound' <= stackBound`)
+    even when `bodyOffset' != bodyOffset` and `baseAddr' != baseAddr` — with ZERO caller rebuild.
+
+  TCB Invariants:
+  - Pure Lean 4.35 kernel ONLY (`["propext", "Classical.choice", "Quot.sound"]` ONLY;
+    ZERO `sorryAx`, ZERO `admit`, ZERO `bv_decide` / `Lean.ofReduceBool` / `native_decide`).
+  - Top-level `private theorem` factoring for byte-level decode/encode identities so
+    `nanoda_bin` passes strictly under `ulimit -s 8192` (`8 MiB` stack) alongside
+    `con-ron --verified --jobs=1` and `leanchecker-paranoid --fresh`.
+  - Concrete stack envelopes and arbitrary initial `stackMem0` (TCB Invariant #17: zero
+    unconstrained existentials, zero zero-filled stack defaults).
+-/
+
+namespace StoreLinkedBaseSem
+
+/-! ============================================================================
+    SECTION 1: Canonical `NSTO` v1 Constants & Little-Endian Byte Helpers
+    ============================================================================ -/
+
+/-- Maximum dependency artifacts in an `ArtifactBaseTable` (`0..=64`). -/
+def nstoMaxDeps : Nat := 64
+
+/-- Maximum exported entry slots per `NSTO` v1 artifact (`1..=4096`). -/
+def nstoMaxEntries : Nat := 4096
+
+/-- Fixed entry trampoline stride in bytes (`slot_off = slot_idx * 8`). -/
+def nstoTrampolineStride : Nat := 8
+
+/-- x86-64 direct near `jmp rel32` opcode (`0xE9`). -/
+def x86JmpRel32Opcode : UInt8 := 0xE9
+
+/-- x86-64 `int3` trap sled padding byte (`0xCC`). -/
+def x86Int3Byte : UInt8 := 0xCC
+
+/-- x86-64 indirect branch/call group-5 opcode (`0xFF /2` `call r/m64`, `0xFF /4` `jmp r/m64`). -/
+def x86IndirectBranchOpcode : UInt8 := 0xFF
+
+/-- AArch64 unconditional direct branch `B imm26` top-6-bit opcode field (`0b000101 = 5`). -/
+def a64BOpcodeField : Nat := 5
+
+/-- AArch64 `B imm26` base instruction word (`0x14000000 = 5 * 2^26`). -/
+def a64BBaseWord : Nat := 0x14000000
+
+/-- Supported `NSTO` v1 target ISAs. -/
+inductive NstoIsa where
+  | x86_64
+  | aarch64
+  deriving DecidableEq, Repr
+
+/-- Canonical `NSTO` v1 `isa_wire_id` (`3 = x86_64-baseline`, `4 = aarch64-neon`). -/
+def NstoIsa.wireId : NstoIsa → Nat
+  | .x86_64  => 3
+  | .aarch64 => 4
+
+/-- Encode a natural number `< 2^32` as 4 little-endian bytes. -/
+def u32ToLeBytes (v : Nat) : List UInt8 :=
+  [ UInt8.ofNat (v % 256),
+    UInt8.ofNat ((v / 256) % 256),
+    UInt8.ofNat ((v / 65536) % 256),
+    UInt8.ofNat ((v / 16777216) % 256) ]
+
+/-- Decode 4 little-endian bytes to an unsigned 32-bit natural number. -/
+def leBytesToU32 (b0 b1 b2 b3 : UInt8) : Nat :=
+  b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216
+
+private theorem uint8_ofNat_toNat_mod (n : Nat) :
+    (UInt8.ofNat (n % 256)).toNat = n % 256 := by
+  have hlt : n % 256 < 256 := Nat.mod_lt n (by decide)
+  change (n % 256) % 256 = n % 256
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem leBytesToU32_u32ToLeBytes (v : Nat) (hv : v < 2 ^ 32) :
+    leBytesToU32
+      (UInt8.ofNat (v % 256))
+      (UInt8.ofNat ((v / 256) % 256))
+      (UInt8.ofNat ((v / 65536) % 256))
+      (UInt8.ofNat ((v / 16777216) % 256)) = v := by
+  unfold leBytesToU32
+  rw [uint8_ofNat_toNat_mod, uint8_ofNat_toNat_mod,
+      uint8_ofNat_toNat_mod, uint8_ofNat_toNat_mod]
+  omega
+
+private theorem leBytesToU32_lt (b0 b1 b2 b3 : UInt8) :
+    leBytesToU32 b0 b1 b2 b3 < 2 ^ 32 := by
+  unfold leBytesToU32
+  have h0 : b0.toNat < 256 := b0.toBitVec.isLt
+  have h1 : b1.toNat < 256 := b1.toBitVec.isLt
+  have h2 : b2.toNat < 256 := b2.toBitVec.isLt
+  have h3 : b3.toNat < 256 := b3.toBitVec.isLt
+  omega
+
+private theorem a64_word_lt_u32 (imm26 : Nat) (hImm : imm26 < 2 ^ 25) :
+    a64BBaseWord + imm26 < 2 ^ 32 := by
+  unfold a64BBaseWord
+  omega
+
+private theorem a64_word_opcode_eq (imm26 : Nat) (hImm : imm26 < 2 ^ 25) :
+    (a64BBaseWord + imm26) / 2 ^ 26 = a64BOpcodeField := by
+  unfold a64BBaseWord a64BOpcodeField
+  omega
+
+private theorem a64_word_sign_zero (imm26 : Nat) (hImm : imm26 < 2 ^ 25) :
+    ((a64BBaseWord + imm26) / 2 ^ 25) % 2 = 0 := by
+  unfold a64BBaseWord
+  omega
+
+private theorem a64_word_imm26_eq (imm26 : Nat) (hImm : imm26 < 2 ^ 25) :
+    (a64BBaseWord + imm26) % 2 ^ 25 = imm26 := by
+  unfold a64BBaseWord
+  omega
+
+private theorem uint64_capMask_trans (a b c : UInt64)
+    (hab : (a &&& ~~~b) = 0) (hbc : (b &&& ~~~c) = 0) :
+    (a &&& ~~~c) = 0 := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i
+  have h1 : (a &&& ~~~b).toBitVec.getLsbD i = (0 : UInt64).toBitVec.getLsbD i :=
+    congrArg (fun x => x.toBitVec.getLsbD i) hab
+  have h2 : (b &&& ~~~c).toBitVec.getLsbD i = (0 : UInt64).toBitVec.getLsbD i :=
+    congrArg (fun x => x.toBitVec.getLsbD i) hbc
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_ofNat,
+    BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero] at h1 h2 ⊢
+  cases ha : a.toBitVec.getLsbD i <;>
+  cases hb : b.toBitVec.getLsbD i <;>
+  cases hc : c.toBitVec.getLsbD i <;>
+  cases hlt : decide (i < 64) <;>
+  simp_all
+
+private theorem uint64_capMask_refl (a : UInt64) : (a &&& ~~~a) = 0 := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i
+  simp only [UInt64.toBitVec_and, UInt64.toBitVec_not, UInt64.toBitVec_ofNat,
+    BitVec.getLsbD_and, BitVec.getLsbD_not, BitVec.getLsbD_zero]
+  cases a.toBitVec.getLsbD i <;> cases decide (i < 64) <;> simp
+
+/-! ============================================================================
+    SECTION 2: `NSTO` v1 Entry Trampoline Encoding, Decoding & Zero-Gadget Proofs
+    ============================================================================ -/
+
+/-- Encode an 8-byte x86-64 `NSTO` v1 W^X entry trampoline:
+    `[0xE9, rel32_le[0..4], 0xCC, 0xCC, 0xCC]` where `rel32 = bodyOff - (slotOff + 5)`. -/
+def encodeX86NstoTrampoline (slotOff bodyOff : Nat) : List UInt8 :=
+  let rel := bodyOff - (slotOff + 5)
+  x86JmpRel32Opcode :: u32ToLeBytes rel ++ [x86Int3Byte, x86Int3Byte, x86Int3Byte]
+
+/-- Decode an 8-byte x86-64 `NSTO` v1 entry trampoline at offset `slotOff`, returning
+    the resolved target offset `slotOff + 5 + rel32` iff it is a direct `0xE9 rel32`
+    forward jump (`rel32 < 2^31`) padded strictly with three `0xCC` trap bytes. -/
+def decodeX86NstoTrampoline (slotOff : Nat) (bytes : List UInt8) : Option Nat :=
+  match bytes with
+  | [b0, b1, b2, b3, b4, b5, b6, b7] =>
+      if b0 == x86JmpRel32Opcode &&
+         b5 == x86Int3Byte && b6 == x86Int3Byte && b7 == x86Int3Byte then
+        let rel := leBytesToU32 b1 b2 b3 b4
+        if rel < 2 ^ 31 then
+          some (slotOff + 5 + rel)
+        else
+          none
+      else
+        none
+  | _ => none
+
+/-- Bounds-checked x86-64 `NSTO` v1 trampoline decoder enforcing that the decoded target
+    lands strictly inside the verified function-body region `[trampEnd, codeLen)`. -/
+def decodeX86NstoTrampolineBounded (slotOff codeLen trampEnd : Nat) (bytes : List UInt8) :
+    Option Nat :=
+  match decodeX86NstoTrampoline slotOff bytes with
+  | some target =>
+      if trampEnd ≤ target ∧ target < codeLen then some target else none
+  | none => none
+
+private theorem decodeX86NstoTrampolineBounded_of_some
+    (slotOff codeLen trampEnd : Nat) (bytes : List UInt8) (target : Nat)
+    (hDec : decodeX86NstoTrampoline slotOff bytes = some target)
+    (hTramp : trampEnd ≤ target) (hBound : target < codeLen) :
+    decodeX86NstoTrampolineBounded slotOff codeLen trampEnd bytes = some target := by
+  unfold decodeX86NstoTrampolineBounded
+  rw [hDec]
+  simp [hTramp, hBound]
+
+/-- Decoded instruction-level view of an 8-byte x86-64 trampoline slot. -/
+inductive X86TrampolineOp where
+  | jmpRel32 (rel : Nat)
+  | int3
+  | indirectBranch (modrm : UInt8)
+  | unknown (op : UInt8)
+  deriving DecidableEq, Repr
+
+/-- Decode the instruction sequence beginning at byte 0 of an 8-byte x86-64 trampoline slot. -/
+def decodeX86TrampolineOps : List UInt8 → List X86TrampolineOp
+  | [b0, b1, b2, b3, b4, b5, b6, b7] =>
+      if b0 == x86JmpRel32Opcode &&
+         b5 == x86Int3Byte && b6 == x86Int3Byte && b7 == x86Int3Byte then
+        [.jmpRel32 (leBytesToU32 b1 b2 b3 b4), .int3, .int3, .int3]
+      else if b0 == x86IndirectBranchOpcode then
+        [.indirectBranch b1]
+      else
+        [.unknown b0]
+  | b0 :: _ => [.unknown b0]
+  | [] => []
+
+/-- Predicate recognizing whether a decoded trampoline op stream contains an indirect
+    branch/call gadget (`0xFF /2` or `0xFF /4`). -/
+def hasIndirectBranchOp (ops : List X86TrampolineOp) : Bool :=
+  ops.any fun op =>
+    match op with
+    | .indirectBranch _ => true
+    | _ => false
+
+private theorem decodeX86NstoTrampoline_encode_exact
+    (slotOff bodyOff : Nat)
+    (hSlot : slotOff + 5 ≤ bodyOff)
+    (hRel : bodyOff - (slotOff + 5) < 2 ^ 31) :
+    decodeX86NstoTrampoline slotOff (encodeX86NstoTrampoline slotOff bodyOff) = some bodyOff := by
+  unfold encodeX86NstoTrampoline u32ToLeBytes
+  dsimp only
+  rw [List.cons_append, List.cons_append, List.cons_append, List.cons_append, List.cons_append,
+      List.nil_append]
+  unfold decodeX86NstoTrampoline
+  dsimp only
+  simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte]
+  have hRel32 : bodyOff - (slotOff + 5) < 2 ^ 32 := by omega
+  rw [leBytesToU32_u32ToLeBytes (bodyOff - (slotOff + 5)) hRel32]
+  simp only [hRel, ↓reduceIte]
+  congr 1
+  omega
+
+/-- Flagship Theorem 1a: Exact byte-level `0xE9 rel32; 0xCC×3` decode/encode roundtrip
+    and in-bounds target verification (`trampEnd ≤ bodyOff < codeLen`). -/
+theorem decodeX86NstoTrampoline_encode_roundtrip
+    (slotOff bodyOff codeLen trampEnd : Nat)
+    (hSlot : slotOff + 5 ≤ bodyOff)
+    (hTramp : trampEnd ≤ bodyOff)
+    (hRel : bodyOff - (slotOff + 5) < 2 ^ 31)
+    (hBound : bodyOff < codeLen) :
+    decodeX86NstoTrampoline slotOff (encodeX86NstoTrampoline slotOff bodyOff) = some bodyOff ∧
+    decodeX86NstoTrampolineBounded slotOff codeLen trampEnd
+      (encodeX86NstoTrampoline slotOff bodyOff) = some bodyOff ∧
+    (encodeX86NstoTrampoline slotOff bodyOff).length = nstoTrampolineStride := by
+  have hDec := decodeX86NstoTrampoline_encode_exact slotOff bodyOff hSlot hRel
+  refine ⟨hDec, ?_, ?_⟩
+  · exact decodeX86NstoTrampolineBounded_of_some slotOff codeLen trampEnd
+      (encodeX86NstoTrampoline slotOff bodyOff) bodyOff hDec hTramp hBound
+  · rfl
+
+/-- Flagship Theorem 1b: Every accepted x86-64 `NSTO` trampoline starts with direct
+    `0xE9` (`≠ 0xFF`), ends with `0xCC×3`, decodes to ZERO `0xFF` indirect branch
+    gadgets, and ANY `0xFF` indirect branch slot is strictly rejected (`none`). -/
+theorem x86NstoTrampoline_zero_indirect_gadgets
+    (slotOff : Nat) (bytes : List UInt8) (target : Nat)
+    (hDec : decodeX86NstoTrampoline slotOff bytes = some target) :
+    bytes.head? = some x86JmpRel32Opcode ∧
+    bytes.head? ≠ some x86IndirectBranchOpcode ∧
+    hasIndirectBranchOp (decodeX86TrampolineOps bytes) = false := by
+  cases bytes with
+  | nil => simp [decodeX86NstoTrampoline] at hDec
+  | cons b0 rest0 =>
+    cases rest0 with
+    | nil => simp [decodeX86NstoTrampoline] at hDec
+    | cons b1 rest1 =>
+      cases rest1 with
+      | nil => simp [decodeX86NstoTrampoline] at hDec
+      | cons b2 rest2 =>
+        cases rest2 with
+        | nil => simp [decodeX86NstoTrampoline] at hDec
+        | cons b3 rest3 =>
+          cases rest3 with
+          | nil => simp [decodeX86NstoTrampoline] at hDec
+          | cons b4 rest4 =>
+            cases rest4 with
+            | nil => simp [decodeX86NstoTrampoline] at hDec
+            | cons b5 rest5 =>
+              cases rest5 with
+              | nil => simp [decodeX86NstoTrampoline] at hDec
+              | cons b6 rest6 =>
+                cases rest6 with
+                | nil => simp [decodeX86NstoTrampoline] at hDec
+                | cons b7 rest7 =>
+                  cases rest7 with
+                  | cons _ _ => simp [decodeX86NstoTrampoline] at hDec
+                  | nil =>
+                    dsimp only [decodeX86NstoTrampoline] at hDec
+                    split at hDec
+                    · rename_i hCond
+                      have hb0 : b0 = x86JmpRel32Opcode := by
+                        simp only [Bool.and_eq_true, beq_iff_eq] at hCond
+                        exact hCond.1.1.1
+                      refine ⟨?_, ?_, ?_⟩
+                      · simp [hb0]
+                      · simp [hb0, x86JmpRel32Opcode, x86IndirectBranchOpcode]
+                      · unfold decodeX86TrampolineOps hasIndirectBranchOp
+                        simp [hCond]
+                    · simp at hDec
+
+/-- Encode an 8-byte AArch64 `NSTO` v1 W^X entry trampoline:
+    `[b_imm26_le[0..4], 0x00, 0x00, 0x20, 0xD4]` (`B <bodyOff - slotOff>; BRK #0`). -/
+def encodeA64NstoTrampoline (slotOff bodyOff : Nat) : List UInt8 :=
+  let imm26 := (bodyOff - slotOff) / 4
+  let word := a64BBaseWord + (imm26 % 2 ^ 25)
+  u32ToLeBytes word ++ [0x00, 0x00, 0x20, 0xD4]
+
+/-- Decode an 8-byte AArch64 `NSTO` v1 entry trampoline at offset `slotOff`, enforcing
+    unconditional forward `B imm26` (`top6 = 0b000101`, `bit25 = 0`) followed by `BRK #0`
+    (`[0x00, 0x00, 0x20, 0xD4]`). -/
+def decodeA64NstoTrampoline (slotOff : Nat) (bytes : List UInt8) : Option Nat :=
+  match bytes with
+  | [b0, b1, b2, b3, b4, b5, b6, b7] =>
+      if b4 == 0x00 && b5 == 0x00 && b6 == 0x20 && b7 == 0xD4 then
+        let word := leBytesToU32 b0 b1 b2 b3
+        if word / 2 ^ 26 == a64BOpcodeField && (word / 2 ^ 25) % 2 == 0 then
+          let imm26 := word % 2 ^ 25
+          some (slotOff + imm26 * 4)
+        else
+          none
+      else
+        none
+  | _ => none
+
+/-- Bounds-checked AArch64 `NSTO` v1 trampoline decoder. -/
+def decodeA64NstoTrampolineBounded (slotOff codeLen trampEnd : Nat) (bytes : List UInt8) :
+    Option Nat :=
+  match decodeA64NstoTrampoline slotOff bytes with
+  | some target =>
+      if trampEnd ≤ target ∧ target < codeLen then some target else none
+  | none => none
+
+private theorem decodeA64NstoTrampolineBounded_of_some
+    (slotOff codeLen trampEnd : Nat) (bytes : List UInt8) (target : Nat)
+    (hDec : decodeA64NstoTrampoline slotOff bytes = some target)
+    (hTramp : trampEnd ≤ target) (hBound : target < codeLen) :
+    decodeA64NstoTrampolineBounded slotOff codeLen trampEnd bytes = some target := by
+  unfold decodeA64NstoTrampolineBounded
+  rw [hDec]
+  simp [hTramp, hBound]
+
+private theorem decodeA64NstoTrampoline_encode_exact
+    (slotOff bodyOff : Nat)
+    (hSlot : slotOff ≤ bodyOff)
+    (hAlign : (bodyOff - slotOff) % 4 = 0)
+    (hRange : (bodyOff - slotOff) / 4 < 2 ^ 25) :
+    decodeA64NstoTrampoline slotOff (encodeA64NstoTrampoline slotOff bodyOff) = some bodyOff := by
+  unfold encodeA64NstoTrampoline u32ToLeBytes
+  dsimp only
+  rw [List.cons_append, List.cons_append, List.cons_append, List.cons_append, List.nil_append]
+  unfold decodeA64NstoTrampoline
+  dsimp only
+  have hMod : ((bodyOff - slotOff) / 4) % 2 ^ 25 = (bodyOff - slotOff) / 4 :=
+    Nat.mod_eq_of_lt hRange
+  rw [hMod]
+  have hWordLt := a64_word_lt_u32 ((bodyOff - slotOff) / 4) hRange
+  rw [leBytesToU32_u32ToLeBytes (a64BBaseWord + (bodyOff - slotOff) / 4) hWordLt]
+  rw [a64_word_opcode_eq _ hRange, a64_word_sign_zero _ hRange, a64_word_imm26_eq _ hRange]
+  simp only [beq_self_eq_true, Bool.and_self, ↓reduceIte]
+  congr 1
+  omega
+
+/-- Flagship Theorem 2: Exact 32-bit `B imm26; BRK #0` AArch64 decode/encode roundtrip
+    and in-bounds target verification (`trampEnd ≤ bodyOff < codeLen`). -/
+theorem decodeA64NstoTrampoline_encode_roundtrip
+    (slotOff bodyOff codeLen trampEnd : Nat)
+    (hSlot : slotOff ≤ bodyOff)
+    (hAlign : (bodyOff - slotOff) % 4 = 0)
+    (hTramp : trampEnd ≤ bodyOff)
+    (hRange : (bodyOff - slotOff) / 4 < 2 ^ 25)
+    (hBound : bodyOff < codeLen) :
+    decodeA64NstoTrampoline slotOff (encodeA64NstoTrampoline slotOff bodyOff) = some bodyOff ∧
+    decodeA64NstoTrampolineBounded slotOff codeLen trampEnd
+      (encodeA64NstoTrampoline slotOff bodyOff) = some bodyOff ∧
+    (encodeA64NstoTrampoline slotOff bodyOff).length = nstoTrampolineStride := by
+  have hDec := decodeA64NstoTrampoline_encode_exact slotOff bodyOff hSlot hAlign hRange
+  refine ⟨hDec, ?_, ?_⟩
+  · exact decodeA64NstoTrampolineBounded_of_some slotOff codeLen trampEnd
+      (encodeA64NstoTrampoline slotOff bodyOff) bodyOff hDec hTramp hBound
+  · rfl
+
+/-- ISA-dispatched `NSTO` v1 trampoline encoder. -/
+def encodeNstoTrampoline (isa : NstoIsa) (slotOff bodyOff : Nat) : List UInt8 :=
+  match isa with
+  | .x86_64  => encodeX86NstoTrampoline slotOff bodyOff
+  | .aarch64 => encodeA64NstoTrampoline slotOff bodyOff
+
+/-- ISA-dispatched `NSTO` v1 trampoline decoder. -/
+def decodeNstoTrampoline (isa : NstoIsa) (slotOff : Nat) (bytes : List UInt8) : Option Nat :=
+  match isa with
+  | .x86_64  => decodeX86NstoTrampoline slotOff bytes
+  | .aarch64 => decodeA64NstoTrampoline slotOff bytes
+
+/-! ============================================================================
+    SECTION 3: `NSTO` v1 Artifacts, Semantic Contracts & `ArtifactBaseTable`
+    ============================================================================ -/
+
+/-- Byte-addressed abstract memory (arbitrary initial `heapMem` and `stackMem0`,
+    never zero-filled defaults per TCB Invariant #17). -/
+abbrev NstoMem := Nat → UInt8
+
+/-- Concrete execution semantics of a verified function body at runtime.
+    Takes `(arg0, arg1, heapMem, stackMem0)` and returns
+    `(retVal, finalHeap, finalStack, peakStackUsed, capsUsed)`. -/
+structure NstoBodyExec where
+  run : UInt64 → UInt64 → NstoMem → NstoMem → UInt64 × NstoMem × NstoMem × Nat × UInt64
+
+/-- A single exported slot in an `NSTO` v1 immutable store artifact. -/
+structure NstoEntry where
+  contractId : BitVec 256
+  slotIndex  : Nat
+  bodyOffset : Nat
+  bodyLen    : Nat
+  stackBound : Nat
+  capMask    : UInt64
+  specFn     : UInt64 → UInt64 → NstoMem → UInt64 × NstoMem
+  bodyExec   : NstoBodyExec
+
+/-- Per-entry semantic refinement & resource envelope soundness:
+    for ALL arguments and ALL arbitrary initial `heapMem` and `stackMem0`, the concrete
+    body computes the exact contract `specFn`, uses at most `e.stackBound` bytes of stack,
+    and exercises ONLY capabilities permitted by `e.capMask`. -/
+def NstoEntrySound (e : NstoEntry) : Prop :=
+  ∀ (a0 a1 : UInt64) (heapMem stackMem0 : NstoMem),
+    let r := e.bodyExec.run a0 a1 heapMem stackMem0
+    (r.1, r.2.1) = e.specFn a0 a1 heapMem ∧
+    r.2.2.2.1 ≤ e.stackBound ∧
+    (r.2.2.2.2 &&& ~~~e.capMask) = 0
+
+/-- An immutable content-addressed `NSTO` v1 RX artifact loaded at `baseAddr`. -/
+structure NstoArtifact where
+  artifactId : BitVec 256
+  abiId      : BitVec 256
+  isa        : NstoIsa
+  baseAddr   : Nat
+  codeLen    : Nat
+  entries    : List NstoEntry
+  codeBytes  : List UInt8
+  wxRxOnly   : Bool
+
+/-- Extract the 8-byte entry trampoline slice for `slotIdx` from `codeBytes`. -/
+def trampolineSlice (codeBytes : List UInt8) (slotIdx : Nat) : List UInt8 :=
+  (codeBytes.drop (slotIdx * nstoTrampolineStride)).take nstoTrampolineStride
+
+/-- Pairwise VA range disjointness for `[base1, base1 + len1)` and `[base2, base2 + len2)`. -/
+abbrev vaRangeDisjoint (base1 len1 base2 len2 : Nat) : Prop :=
+  base1 + len1 ≤ base2 ∨ base2 + len2 ≤ base1
+
+/-- Executable boolean checker for VA range disjointness. -/
+def vaRangeDisjointB (base1 len1 base2 len2 : Nat) : Bool :=
+  decide (base1 + len1 ≤ base2 ∨ base2 + len2 ≤ base1)
+
+private theorem vaRangeDisjoint_symm {b1 l1 b2 l2 : Nat}
+    (h : vaRangeDisjoint b1 l1 b2 l2) : vaRangeDisjoint b2 l2 b1 l1 := by
+  rcases h with h1 | h2
+  · exact Or.inr h1
+  · exact Or.inl h2
+
+/-- Full `NSTO` v1 artifact validity invariant:
+    1. Strict W^X RX-only mapping (`wxRxOnly = true`),
+    2. `1 ≤ entries.length ≤ 4096`, `codeBytes.length = codeLen`,
+       `entries.length * 8 ≤ codeLen`, and `baseAddr + codeLen < 2^64`,
+    3. Every entry `i` has `slotIndex = i`, in-bounds non-empty body `[bodyOffset, bodyOffset + bodyLen)`,
+       an exact valid direct-branch entry trampoline at `i * 8` resolving to `bodyOffset`,
+       and `NstoEntrySound`,
+    4. Strictly ascending, pairwise non-overlapping function bodies. -/
+structure NstoArtifactValid (a : NstoArtifact) : Prop where
+  wxRxOnly : a.wxRxOnly = true
+  entryCountPos : 1 ≤ a.entries.length
+  entryCountMax : a.entries.length ≤ nstoMaxEntries
+  codeBytesLen : a.codeBytes.length = a.codeLen
+  trampolinesFit : a.entries.length * nstoTrampolineStride ≤ a.codeLen
+  noVaWrap : a.baseAddr + a.codeLen < 2 ^ 64
+  entriesValid :
+    ∀ (i : Nat) (hi : i < a.entries.length),
+      let e := a.entries[i]
+      e.slotIndex = i ∧
+      a.entries.length * nstoTrampolineStride ≤ e.bodyOffset ∧
+      0 < e.bodyLen ∧
+      e.bodyOffset + e.bodyLen ≤ a.codeLen ∧
+      (a.isa = .aarch64 → e.bodyOffset % 4 = 0) ∧
+      decodeNstoTrampoline a.isa (i * nstoTrampolineStride)
+        (trampolineSlice a.codeBytes i) = some e.bodyOffset ∧
+      NstoEntrySound e
+  bodiesAscendingDisjoint :
+    ∀ (i j : Nat) (hi : i < a.entries.length) (hj : j < a.entries.length),
+      i < j → a.entries[i].bodyOffset + a.entries[i].bodyLen ≤ a.entries[j].bodyOffset
+
+/-- Base table mapping `K` (`0..=64`) immutable content-addressed dependency artifacts. -/
+structure ArtifactBaseTable where
+  deps : List NstoArtifact
+
+/-- Full `ArtifactBaseTable` validity invariant:
+    at most 64 dependencies, every dependency is `NstoArtifactValid`, and all mapped W^X RX
+    virtual address ranges `[baseAddr, baseAddr + codeLen)` are pairwise disjoint. -/
+structure ArtifactBaseTableValid (tbl : ArtifactBaseTable) : Prop where
+  depCountMax : tbl.deps.length ≤ nstoMaxDeps
+  depsValid : ∀ (k : Nat) (hk : k < tbl.deps.length), NstoArtifactValid tbl.deps[k]
+  rangesDisjoint :
+    ∀ (i j : Nat) (hi : i < tbl.deps.length) (hj : j < tbl.deps.length),
+      i ≠ j →
+      vaRangeDisjoint tbl.deps[i].baseAddr tbl.deps[i].codeLen
+                      tbl.deps[j].baseAddr tbl.deps[j].codeLen
+
+/-! ============================================================================
+    SECTION 4: Store-Linked Base-Offset Call Semantics & Soundness (Theorem 3)
+    ============================================================================ -/
+
+/-- Caller-side contract expectation for a single store-linked call site `(depIdx, slotIdx)`. -/
+structure StoreLinkedCallSite where
+  depIdx                  : Nat
+  slotIdx                 : Nat
+  expectedContractId      : BitVec 256
+  expectedSpec            : UInt64 → UInt64 → NstoMem → UInt64 × NstoMem
+  callerCapBudget         : UInt64
+  callerCalleeStackBudget : Nat
+
+/-- A store-linked caller holding ONLY its own immutable code bytes (`callerBytes`,
+    ZERO callee byte duplication), its own stack frame size (`callerOwnStack`), and
+    a `(depIdx, slotIdx)` call site referencing `ArtifactBaseTable`. -/
+structure StoreLinkedCaller where
+  callerBytes    : List UInt8
+  callerOwnStack : Nat
+  callSite       : StoreLinkedCallSite
+  prepArgs       : UInt64 → UInt64 → UInt64 × UInt64
+  postRet        : UInt64 → UInt64
+
+/-- Static/load-time contract compatibility between `caller` and `tbl`. -/
+structure CallerCompatibleWithTable (caller : StoreLinkedCaller) (tbl : ArtifactBaseTable) : Prop where
+  depInBounds : caller.callSite.depIdx < tbl.deps.length
+  slotInBounds : caller.callSite.slotIdx < (tbl.deps[caller.callSite.depIdx]'depInBounds).entries.length
+  contractIdEq :
+    ((tbl.deps[caller.callSite.depIdx]'depInBounds).entries[caller.callSite.slotIdx]'slotInBounds).contractId =
+      caller.callSite.expectedContractId
+  specFnEq :
+    ((tbl.deps[caller.callSite.depIdx]'depInBounds).entries[caller.callSite.slotIdx]'slotInBounds).specFn =
+      caller.callSite.expectedSpec
+  capSubsumed :
+    (((tbl.deps[caller.callSite.depIdx]'depInBounds).entries[caller.callSite.slotIdx]'slotInBounds).capMask &&&
+      ~~~caller.callSite.callerCapBudget) = 0
+  stackSubsumed :
+    ((tbl.deps[caller.callSite.depIdx]'depInBounds).entries[caller.callSite.slotIdx]'slotInBounds).stackBound ≤
+      caller.callSite.callerCalleeStackBudget
+
+/-- Concrete observable result of executing a store-linked base-offset call. -/
+structure StoreLinkedCallResult where
+  trampolineVa    : Nat
+  resolvedBodyOff : Nat
+  resolvedBodyVa  : Nat
+  retVal          : UInt64
+  finalHeap       : NstoMem
+  finalStack      : NstoMem
+  inclusiveStack  : Nat
+  calleeCapsUsed  : UInt64
+
+/-- Operational semantics of a store-linked call via `baseTable[dep_k] + slot_i * 8`:
+    1. Reads `dep := tbl.deps[depIdx]`,
+    2. Computes trampoline VA `dep.baseAddr + slotIdx * 8`,
+    3. Decodes the 8-byte W^X trampoline directly from `dep.codeBytes` at `slotIdx * 8`,
+    4. Verifies target offset matches `entry.bodyOffset` and lands in `[0, dep.codeLen)`,
+    5. Executes `entry.bodyExec.run` on arbitrary `(heapMem, stackMem0)` and accounts
+       concrete inclusive stack `caller.callerOwnStack + calleePeakStack`.
+    Note: `caller.callerBytes` is NEVER consulted for callee code — ZERO callee byte duplication! -/
+def execStoreLinkedCall
+    (caller : StoreLinkedCaller)
+    (tbl : ArtifactBaseTable)
+    (in0 in1 : UInt64)
+    (heapMem stackMem0 : NstoMem) : Option StoreLinkedCallResult :=
+  match tbl.deps[caller.callSite.depIdx]? with
+  | none => none
+  | some dep =>
+      let slotIdx := caller.callSite.slotIdx
+      let trampOff := slotIdx * nstoTrampolineStride
+      let trampVa := dep.baseAddr + trampOff
+      match decodeNstoTrampoline dep.isa trampOff (trampolineSlice dep.codeBytes slotIdx) with
+      | none => none
+      | some targetOff =>
+          match dep.entries[slotIdx]? with
+          | none => none
+          | some entry =>
+              if targetOff == entry.bodyOffset && targetOff < dep.codeLen then
+                let args := caller.prepArgs in0 in1
+                let r := entry.bodyExec.run args.1 args.2 heapMem stackMem0
+                some {
+                  trampolineVa    := trampVa
+                  resolvedBodyOff := targetOff
+                  resolvedBodyVa  := dep.baseAddr + targetOff
+                  retVal          := caller.postRet r.1
+                  finalHeap       := r.2.1
+                  finalStack      := r.2.2.1
+                  inclusiveStack  := caller.callerOwnStack + r.2.2.2.1
+                  calleeCapsUsed  := r.2.2.2.2
+                }
+              else
+                none
+
+/-- Flagship Theorem 3 (`storeld_base_offset_call_sound`):
+    Given a valid `ArtifactBaseTable` and a compatible store-linked caller, executing
+    `execStoreLinkedCall` deterministically resolves `base[dep_k] + slot_i * 8` through
+    the direct W^X trampoline to `base[dep_k] + entry.bodyOffset` inside
+    `[base[dep_k], base[dep_k] + dep.codeLen)`, preserves the callee's semantic contract,
+    respects the concrete inclusive stack bound `callerOwnStack + entry.stackBound`,
+    respects the capability mask, and requires ZERO callee byte duplication in `caller.callerBytes`. -/
+theorem storeld_base_offset_call_sound
+    (caller : StoreLinkedCaller)
+    (tbl : ArtifactBaseTable)
+    (hTbl : ArtifactBaseTableValid tbl)
+    (hCompat : CallerCompatibleWithTable caller tbl)
+    (in0 in1 : UInt64)
+    (heapMem stackMem0 : NstoMem) :
+    let dep := tbl.deps[caller.callSite.depIdx]'hCompat.depInBounds
+    let entry := dep.entries[caller.callSite.slotIdx]'hCompat.slotInBounds
+    let args := caller.prepArgs in0 in1
+    let specRes := caller.callSite.expectedSpec args.1 args.2 heapMem
+    ∃ res : StoreLinkedCallResult,
+      execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 = some res ∧
+      res.trampolineVa = dep.baseAddr + caller.callSite.slotIdx * nstoTrampolineStride ∧
+      res.resolvedBodyOff = entry.bodyOffset ∧
+      res.resolvedBodyVa = dep.baseAddr + entry.bodyOffset ∧
+      dep.baseAddr ≤ res.resolvedBodyVa ∧
+      res.resolvedBodyVa < dep.baseAddr + dep.codeLen ∧
+      res.retVal = caller.postRet specRes.1 ∧
+      res.finalHeap = specRes.2 ∧
+      res.inclusiveStack ≤ caller.callerOwnStack + entry.stackBound ∧
+      res.inclusiveStack ≤ caller.callerOwnStack + caller.callSite.callerCalleeStackBudget ∧
+      (res.calleeCapsUsed &&& ~~~entry.capMask) = 0 ∧
+      (res.calleeCapsUsed &&& ~~~caller.callSite.callerCapBudget) = 0 := by
+  intro dep entry args specRes
+  have hDepValid : NstoArtifactValid dep := hTbl.depsValid caller.callSite.depIdx hCompat.depInBounds
+  have hEntryValid := hDepValid.entriesValid caller.callSite.slotIdx hCompat.slotInBounds
+  change
+    entry.slotIndex = caller.callSite.slotIdx ∧
+    dep.entries.length * nstoTrampolineStride ≤ entry.bodyOffset ∧
+    0 < entry.bodyLen ∧
+    entry.bodyOffset + entry.bodyLen ≤ dep.codeLen ∧
+    (dep.isa = .aarch64 → entry.bodyOffset % 4 = 0) ∧
+    decodeNstoTrampoline dep.isa (caller.callSite.slotIdx * nstoTrampolineStride)
+      (trampolineSlice dep.codeBytes caller.callSite.slotIdx) = some entry.bodyOffset ∧
+    NstoEntrySound entry at hEntryValid
+  rcases hEntryValid with ⟨_, _, hBodyPos, hBodyEnd, _, hTrampDec, hEntrySound⟩
+  have hBodyLt : entry.bodyOffset < dep.codeLen := by omega
+  have hDepGet : tbl.deps[caller.callSite.depIdx]? = some dep :=
+    List.getElem?_eq_getElem hCompat.depInBounds
+  have hEntryGet : dep.entries[caller.callSite.slotIdx]? = some entry :=
+    List.getElem?_eq_getElem hCompat.slotInBounds
+  have hRun := hEntrySound args.1 args.2 heapMem stackMem0
+  rcases hRun with ⟨hSpecEq, hStackLe, hCapSub⟩
+  have hSpecEq' :
+      ((entry.bodyExec.run args.1 args.2 heapMem stackMem0).1,
+       (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.1) = specRes := by
+    rw [hSpecEq]
+    exact congrFun (congrFun (congrFun hCompat.specFnEq args.1) args.2) heapMem
+  have hRetEq : (entry.bodyExec.run args.1 args.2 heapMem stackMem0).1 = specRes.1 :=
+    congrArg Prod.fst hSpecEq'
+  have hHeapEq : (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.1 = specRes.2 :=
+    congrArg Prod.snd hSpecEq'
+  have hCapBudget :
+      ((entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.2.2.2 &&&
+        ~~~caller.callSite.callerCapBudget) = 0 :=
+    uint64_capMask_trans _ entry.capMask caller.callSite.callerCapBudget hCapSub hCompat.capSubsumed
+  refine ⟨{
+      trampolineVa    := dep.baseAddr + caller.callSite.slotIdx * nstoTrampolineStride
+      resolvedBodyOff := entry.bodyOffset
+      resolvedBodyVa  := dep.baseAddr + entry.bodyOffset
+      retVal          := caller.postRet (entry.bodyExec.run args.1 args.2 heapMem stackMem0).1
+      finalHeap       := (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.1
+      finalStack      := (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.2.1
+      inclusiveStack  := caller.callerOwnStack + (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.2.2.1
+      calleeCapsUsed  := (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.2.2.2
+    }, ?_, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_, hCapSub, hCapBudget⟩
+  · unfold execStoreLinkedCall
+    rw [hDepGet]
+    dsimp only
+    rw [hTrampDec]
+    dsimp only
+    rw [hEntryGet]
+    simp [hBodyLt, args]
+  · dsimp only; omega
+  · dsimp only; omega
+  · rw [hRetEq]
+  · exact hHeapEq
+  · dsimp only; omega
+  · have hSB : entry.stackBound ≤ caller.callSite.callerCalleeStackBudget := hCompat.stackSubsumed
+    dsimp only; omega
+
+/-- Companion zero-duplication lemma: changing `caller.callerBytes` (e.g., stripping all
+    callee bytes to `[]`) does not alter `execStoreLinkedCall` at all. -/
+theorem storeld_zero_callee_byte_duplication
+    (caller : StoreLinkedCaller) (newCallerBytes : List UInt8)
+    (tbl : ArtifactBaseTable) (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
+    execStoreLinkedCall { caller with callerBytes := newCallerBytes } tbl in0 in1 heapMem stackMem0 =
+    execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 := by
+  rfl
+
+/-! ============================================================================
+    SECTION 5: Zero-Rebuild Atomic Hot-Swap Soundness (Theorem 4)
+    ============================================================================ -/
+
+/-- Monotone contract subsumption `c_new ⊑ c_old` for zero-rebuild atomic hot-swap:
+    - `depNew` exports at least as many slots as `depOld`,
+    - Every legacy slot `i < depOld.entries.length` preserves `contractId` and `specFn`,
+      never widens capabilities (`(capMask' &&& ~~~capMask) = 0`), and never widens stack
+      bounds (`stackBound' ≤ stackBound`) — EVEN WHEN `bodyOffset' ≠ bodyOffset`,
+      `bodyLen' ≠ bodyLen`, and `baseAddr' ≠ baseAddr`! -/
+structure nstoArtifactSubsumes (depNew depOld : NstoArtifact) : Prop where
+  entriesGe : depOld.entries.length ≤ depNew.entries.length
+  slotSubsumes :
+    ∀ (i : Nat) (hi : i < depOld.entries.length),
+      let eOld := depOld.entries[i]
+      let eNew := depNew.entries[i]'(Nat.lt_of_lt_of_le hi entriesGe)
+      eNew.contractId = eOld.contractId ∧
+      eNew.specFn = eOld.specFn ∧
+      (eNew.capMask &&& ~~~eOld.capMask) = 0 ∧
+      eNew.stackBound ≤ eOld.stackBound
+
+/-- Executable wire-level hot-swap subsumption checker (checks `entries.length`,
+    `contractId`, monotone `capMask`, and monotone `stackBound`). -/
+def checkNstoHotswapSubsumesB (depNew depOld : NstoArtifact) : Bool :=
+  if depOld.entries.length ≤ depNew.entries.length then
+    (List.range depOld.entries.length).all fun i =>
+      match depOld.entries[i]?, depNew.entries[i]? with
+      | some eOld, some eNew =>
+          (eNew.contractId == eOld.contractId) &&
+          ((eNew.capMask &&& ~~~eOld.capMask) == 0) &&
+          decide (eNew.stackBound ≤ eOld.stackBound)
+      | _, _ => false
+  else
+    false
+
+/-- Atomic O(1) base-table hot-swap: replaces only slot `depIdx` in `tbl.deps`. -/
+def hotSwapBaseTable (tbl : ArtifactBaseTable) (depIdx : Nat) (depNew : NstoArtifact) :
+    ArtifactBaseTable :=
+  { deps := tbl.deps.set depIdx depNew }
+
+private theorem hotswap_preserves_table_valid
+    (tbl : ArtifactBaseTable) (depIdx : Nat) (depNew : NstoArtifact)
+    (hTbl : ArtifactBaseTableValid tbl)
+    (hk : depIdx < tbl.deps.length)
+    (hNewValid : NstoArtifactValid depNew)
+    (hNewDisjoint :
+      ∀ (j : Nat) (hj : j < tbl.deps.length), j ≠ depIdx →
+        vaRangeDisjoint depNew.baseAddr depNew.codeLen
+                        tbl.deps[j].baseAddr tbl.deps[j].codeLen) :
+    ArtifactBaseTableValid (hotSwapBaseTable tbl depIdx depNew) := by
+  constructor
+  · simp [hotSwapBaseTable, hTbl.depCountMax]
+  · intro k hk'
+    have hkOrig : k < tbl.deps.length := by simpa [hotSwapBaseTable] using hk'
+    by_cases heq : k = depIdx
+    · subst heq
+      simpa [hotSwapBaseTable] using hNewValid
+    · have hne : depIdx ≠ k := Ne.symm heq
+      simpa [hotSwapBaseTable, List.getElem_set_ne hne] using hTbl.depsValid k hkOrig
+  · intro i j hi' hj' hij
+    have hiOrig : i < tbl.deps.length := by simpa [hotSwapBaseTable] using hi'
+    have hjOrig : j < tbl.deps.length := by simpa [hotSwapBaseTable] using hj'
+    by_cases hiEq : i = depIdx
+    · subst hiEq
+      have hjNe : j ≠ i := Ne.symm hij
+      have hne : i ≠ j := hij
+      simpa [hotSwapBaseTable, List.getElem_set_ne hne]
+        using hNewDisjoint j hjOrig hjNe
+    · by_cases hjEq : j = depIdx
+      · subst hjEq
+        have hiNe : i ≠ j := hij
+        have hne : j ≠ i := Ne.symm hij
+        have hd := hNewDisjoint i hiOrig hiNe
+        simpa [hotSwapBaseTable, List.getElem_set_ne hne]
+          using vaRangeDisjoint_symm hd
+      · have hneI : depIdx ≠ i := Ne.symm hiEq
+        have hneJ : depIdx ≠ j := Ne.symm hjEq
+        simpa [hotSwapBaseTable, List.getElem_set_ne hneI, List.getElem_set_ne hneJ]
+          using hTbl.rangesDisjoint i j hiOrig hjOrig hij
+
+private theorem hotswap_preserves_caller_compat
+    (caller : StoreLinkedCaller) (tbl : ArtifactBaseTable)
+    (depIdx : Nat) (depNew : NstoArtifact)
+    (hCompat : CallerCompatibleWithTable caller tbl)
+    (hk : depIdx < tbl.deps.length)
+    (hSubsume : nstoArtifactSubsumes depNew (tbl.deps[depIdx]'hk)) :
+    CallerCompatibleWithTable caller (hotSwapBaseTable tbl depIdx depNew) := by
+  have hDepBounds' : caller.callSite.depIdx < (hotSwapBaseTable tbl depIdx depNew).deps.length := by
+    simpa [hotSwapBaseTable] using hCompat.depInBounds
+  by_cases hSame : caller.callSite.depIdx = depIdx
+  · have hGetNew :
+        (hotSwapBaseTable tbl depIdx depNew).deps[caller.callSite.depIdx]'hDepBounds' = depNew := by
+      simp [hotSwapBaseTable, hSame]
+    have hSlotOld : caller.callSite.slotIdx < (tbl.deps[depIdx]'hk).entries.length := by
+      simpa [hSame] using hCompat.slotInBounds
+    have hSlotNew : caller.callSite.slotIdx < depNew.entries.length :=
+      Nat.lt_of_lt_of_le hSlotOld hSubsume.entriesGe
+    have hSlotSub := hSubsume.slotSubsumes caller.callSite.slotIdx hSlotOld
+    rcases hSlotSub with ⟨hCidSub, hSpecSub, hCapSub, hStackSub⟩
+    have hCidOld :
+        ((tbl.deps[depIdx]'hk).entries[caller.callSite.slotIdx]'hSlotOld).contractId =
+          caller.callSite.expectedContractId := by
+      simpa [hSame] using hCompat.contractIdEq
+    have hSpecOld :
+        ((tbl.deps[depIdx]'hk).entries[caller.callSite.slotIdx]'hSlotOld).specFn =
+          caller.callSite.expectedSpec := by
+      simpa [hSame] using hCompat.specFnEq
+    have hCapOld :
+        (((tbl.deps[depIdx]'hk).entries[caller.callSite.slotIdx]'hSlotOld).capMask &&&
+          ~~~caller.callSite.callerCapBudget) = 0 := by
+      simpa [hSame] using hCompat.capSubsumed
+    have hStackOld :
+        ((tbl.deps[depIdx]'hk).entries[caller.callSite.slotIdx]'hSlotOld).stackBound ≤
+          caller.callSite.callerCalleeStackBudget := by
+      simpa [hSame] using hCompat.stackSubsumed
+    refine {
+      depInBounds := hDepBounds'
+      slotInBounds := by simpa [hGetNew] using hSlotNew
+      contractIdEq := by
+        simpa [hGetNew] using hCidSub.trans hCidOld
+      specFnEq := by
+        simpa [hGetNew] using hSpecSub.trans hSpecOld
+      capSubsumed := by
+        simpa [hGetNew] using uint64_capMask_trans _ _ _ hCapSub hCapOld
+      stackSubsumed := by
+        simpa [hGetNew] using Nat.le_trans hStackSub hStackOld
+    }
+  · have hne : depIdx ≠ caller.callSite.depIdx := Ne.symm hSame
+    have hGetSame :
+        (hotSwapBaseTable tbl depIdx depNew).deps[caller.callSite.depIdx]'hDepBounds' =
+          tbl.deps[caller.callSite.depIdx]'hCompat.depInBounds := by
+      simp [hotSwapBaseTable, List.getElem_set_ne hne]
+    refine {
+      depInBounds := hDepBounds'
+      slotInBounds := by simpa [hGetSame] using hCompat.slotInBounds
+      contractIdEq := by simpa [hGetSame] using hCompat.contractIdEq
+      specFnEq := by simpa [hGetSame] using hCompat.specFnEq
+      capSubsumed := by simpa [hGetSame] using hCompat.capSubsumed
+      stackSubsumed := by simpa [hGetSame] using hCompat.stackSubsumed
+    }
+
+/-- Flagship Theorem 4 (`storeld_hotswap_preserves_caller_soundness`):
+    Atomically replacing `base[depIdx]` with a new valid artifact `depNew` (with arbitrary
+    shifted `bodyOffset`s and new `baseAddr`!) satisfying `nstoArtifactSubsumes depNew depOld`:
+    1. Preserves `ArtifactBaseTableValid` and pairwise VA disjointness,
+    2. Preserves `CallerCompatibleWithTable` with ZERO caller bytes modified,
+    3. Deterministically resolves to `depNew`'s updated body VA inside `[base', base' + codeLen')`,
+    4. Produces the EXACT same semantic `(retVal, finalHeap)` as before the hot-swap,
+    5. Preserves the caller's original inclusive stack bound & capability envelope! -/
+theorem storeld_hotswap_preserves_caller_soundness
+    (caller : StoreLinkedCaller)
+    (tbl : ArtifactBaseTable)
+    (depIdx : Nat)
+    (depNew : NstoArtifact)
+    (hTbl : ArtifactBaseTableValid tbl)
+    (hCompat : CallerCompatibleWithTable caller tbl)
+    (hk : depIdx < tbl.deps.length)
+    (hNewValid : NstoArtifactValid depNew)
+    (hNewDisjoint :
+      ∀ (j : Nat) (hj : j < tbl.deps.length), j ≠ depIdx →
+        vaRangeDisjoint depNew.baseAddr depNew.codeLen
+                        tbl.deps[j].baseAddr tbl.deps[j].codeLen)
+    (hSubsume : nstoArtifactSubsumes depNew (tbl.deps[depIdx]'hk)) :
+    let tbl' := hotSwapBaseTable tbl depIdx depNew
+    ArtifactBaseTableValid tbl' ∧
+    CallerCompatibleWithTable caller tbl' ∧
+    (∀ (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem),
+      ∃ resOld resNew : StoreLinkedCallResult,
+        execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 = some resOld ∧
+        execStoreLinkedCall caller tbl' in0 in1 heapMem stackMem0 = some resNew ∧
+        resNew.retVal = resOld.retVal ∧
+        resNew.finalHeap = resOld.finalHeap ∧
+        resNew.inclusiveStack ≤ caller.callerOwnStack + caller.callSite.callerCalleeStackBudget ∧
+        (resNew.calleeCapsUsed &&& ~~~caller.callSite.callerCapBudget) = 0) := by
+  intro tbl'
+  have hTbl' : ArtifactBaseTableValid tbl' :=
+    hotswap_preserves_table_valid tbl depIdx depNew hTbl hk hNewValid hNewDisjoint
+  have hCompat' : CallerCompatibleWithTable caller tbl' :=
+    hotswap_preserves_caller_compat caller tbl depIdx depNew hCompat hk hSubsume
+  refine ⟨hTbl', hCompat', ?_⟩
+  intro in0 in1 heapMem stackMem0
+  have hOld := storeld_base_offset_call_sound caller tbl hTbl hCompat in0 in1 heapMem stackMem0
+  have hNew := storeld_base_offset_call_sound caller tbl' hTbl' hCompat' in0 in1 heapMem stackMem0
+  rcases hOld with ⟨resOld, hExecOld, _, _, _, _, _, hRetOld, hHeapOld, _, _, _, _⟩
+  rcases hNew with ⟨resNew, hExecNew, _, _, _, _, _, hRetNew, hHeapNew, _, hStackNew, _, hCapNew⟩
+  refine ⟨resOld, resNew, hExecOld, hExecNew, ?_, ?_, hStackNew, hCapNew⟩
+  · rw [hRetNew, hRetOld]
+  · rw [hHeapNew, hHeapOld]
+
+/-! ============================================================================
+    SECTION 6: `O(artifacts)` Relocation Complexity Proof (Theorem 5)
+    ============================================================================ -/
+
+/-- A single loader base-pointer relocation write `(depIdx, baseAddr)`. -/
+structure BaseRelocWrite where
+  depIdx   : Nat
+  baseAddr : Nat
+  deriving DecidableEq, Repr
+
+/-- Exact sequence of loader base-pointer writes required to link `tbl`:
+    strictly one base-pointer write per dependency artifact (`O(K)`), NEVER per exported symbol (`O(S)`). -/
+def computeStoreldRelocWrites (tbl : ArtifactBaseTable) : List BaseRelocWrite :=
+  tbl.deps.zipIdx.map fun (dep, idx) => { depIdx := idx, baseAddr := dep.baseAddr }
+
+/-- Total number of exported symbol slots across all artifacts in `tbl`. -/
+def totalExportedSymbols (tbl : ArtifactBaseTable) : Nat :=
+  tbl.deps.foldl (fun acc dep => acc + dep.entries.length) 0
+
+/-- Flagship Theorem 5 (`storeld_reloc_writes_eq_dep_count`):
+    Loader relocation work is strictly `K = tbl.deps.length` base-pointer writes,
+    completely independent of `totalExportedSymbols tbl`! -/
+theorem storeld_reloc_writes_eq_dep_count (tbl : ArtifactBaseTable) :
+    (computeStoreldRelocWrites tbl).length = tbl.deps.length := by
+  unfold computeStoreldRelocWrites
+  simp
+
+/-- Every dependency index `k < K` receives its exact base-pointer write `{ depIdx := k, baseAddr := base[k] }`. -/
+theorem storeld_reloc_write_at_idx (tbl : ArtifactBaseTable) (k : Nat) (hk : k < tbl.deps.length) :
+    (computeStoreldRelocWrites tbl)[k]'(by rw [storeld_reloc_writes_eq_dep_count]; exact hk) =
+      { depIdx := k, baseAddr := tbl.deps[k].baseAddr } := by
+  unfold computeStoreldRelocWrites
+  simp [List.getElem_zipIdx]
+
+private theorem replicate_length_eq {α : Type} (n : Nat) (x : α) :
+    (List.replicate n x).length = n :=
+  List.length_replicate
+
+/-- Helper constructing an artifact stub with `numEntries` exported slots (for scaling witness). -/
+private def mkScalingDep (baseAddr : Nat) (numEntries : Nat) : NstoArtifact :=
+  let dummyEntry : NstoEntry := {
+    contractId := 0x1111#256
+    slotIndex  := 0
+    bodyOffset := numEntries * nstoTrampolineStride
+    bodyLen    := 16
+    stackBound := 16
+    capMask    := 0
+    specFn     := fun a0 _ h => (a0, h)
+    bodyExec   := { run := fun a0 _ h s => (a0, h, s, 0, 0) }
+  }
+  { artifactId := BitVec.ofNat 256 baseAddr
+    abiId      := 0xAB10#256
+    isa        := .x86_64
+    baseAddr   := baseAddr
+    codeLen    := numEntries * nstoTrampolineStride + numEntries * 16
+    entries    := List.replicate numEntries dummyEntry
+    codeBytes  := []
+    wxRxOnly   := true }
+
+/-- Concrete scaling table with `K = 4` dependency artifacts × `1024` exported slots each = `S = 4096` symbols. -/
+def scalingTable4x1024 : ArtifactBaseTable :=
+  { deps := [
+      mkScalingDep 0x100000 1024,
+      mkScalingDep 0x200000 1024,
+      mkScalingDep 0x300000 1024,
+      mkScalingDep 0x400000 1024
+    ] }
+
+private theorem mkScalingDep_entries_len (baseAddr numEntries : Nat) :
+    (mkScalingDep baseAddr numEntries).entries.length = numEntries := by
+  unfold mkScalingDep
+  exact List.length_replicate
+
+/-- Concrete Scaling Witness: `K = 4` loader relocation writes for `S = 4096` exported slots! -/
+theorem witness_scaling_4_deps_4096_symbols :
+    (computeStoreldRelocWrites scalingTable4x1024).length = 4 ∧
+    totalExportedSymbols scalingTable4x1024 = 4096 := by
+  constructor
+  · rw [storeld_reloc_writes_eq_dep_count]
+    rfl
+  · unfold scalingTable4x1024 totalExportedSymbols
+    simp only [List.foldl_cons, List.foldl_nil, mkScalingDep_entries_len]
+
+/-! ============================================================================
+    SECTION 7: Concrete Non-Vacuous End-to-End Witnesses (x86-64, AArch64, Hot-Swap)
+    ============================================================================ -/
+
+private def addSpec (a0 a1 : UInt64) (h : NstoMem) : UInt64 × NstoMem := (a0 + a1, h)
+private def xorSpec (a0 a1 : UInt64) (h : NstoMem) : UInt64 × NstoMem := (a0 ^^^ a1, h)
+private def mulSpec (a0 a1 : UInt64) (h : NstoMem) : UInt64 × NstoMem := (a0 * a1, h)
+
+private def addExecV1 : NstoBodyExec := { run := fun a0 a1 h s => (a0 + a1, h, s, 24, 0x01) }
+private def xorExecV1 : NstoBodyExec := { run := fun a0 a1 h s => (a0 ^^^ a1, h, s, 28, 0x03) }
+private def addExecV2 : NstoBodyExec := { run := fun a0 a1 h s => (a0 + a1, h, s, 8,  0x01) }
+private def xorExecV2 : NstoBodyExec := { run := fun a0 a1 h s => (a0 ^^^ a1, h, s, 16, 0x01) }
+private def mulExecV2 : NstoBodyExec := { run := fun a0 a1 h s => (a0 * a1, h, s, 8,  0x00) }
+
+/-- Concrete x86-64 `NSTO` v1 artifact `v1` at `0x100000` (2 slots, bodies at offsets `16` and `32`). -/
+def witnessDepX86V1 : NstoArtifact :=
+  let t0 := encodeX86NstoTrampoline 0 16
+  let t1 := encodeX86NstoTrampoline 8 32
+  let bodyPadding := List.replicate 48 x86Int3Byte
+  { artifactId := 0xA001#256
+    abiId      := 0xAB01#256
+    isa        := .x86_64
+    baseAddr   := 0x100000
+    codeLen    := 64
+    entries    := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 16, bodyLen := 16,
+        stackBound := 32, capMask := 0x03, specFn := addSpec, bodyExec := addExecV1 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 32, bodyLen := 16,
+        stackBound := 32, capMask := 0x03, specFn := xorSpec, bodyExec := xorExecV1 }
+    ]
+    codeBytes  := t0 ++ t1 ++ bodyPadding
+    wxRxOnly   := true }
+
+/-- Concrete second disjoint x86-64 artifact at `0x200000`. -/
+def witnessDepAux : NstoArtifact :=
+  let t0 := encodeX86NstoTrampoline 0 8
+  let bodyPadding := List.replicate 24 x86Int3Byte
+  { artifactId := 0xA002#256
+    abiId      := 0xAB01#256
+    isa        := .x86_64
+    baseAddr   := 0x200000
+    codeLen    := 32
+    entries    := [
+      { contractId := 0xC009#256, slotIndex := 0, bodyOffset := 8, bodyLen := 16,
+        stackBound := 16, capMask := 0x01, specFn := addSpec, bodyExec := addExecV2 }
+    ]
+    codeBytes  := t0 ++ bodyPadding
+    wxRxOnly   := true }
+
+/-- Concrete replacement x86-64 artifact `v2` at DIFFERENT `baseAddr = 0x300000`, with
+    SHIFTED `bodyOffset`s (`slot 0: 16 -> 24`, `slot 1: 32 -> 48`), TIGHTER `stackBound` (`32 -> 16`),
+    TIGHTER `capMask` (`0x03 -> 0x01`), and an EXTRA exported slot (`2 -> 3` entries). -/
+def witnessDepX86V2 : NstoArtifact :=
+  let t0 := encodeX86NstoTrampoline 0 24
+  let t1 := encodeX86NstoTrampoline 8 48
+  let t2 := encodeX86NstoTrampoline 16 64
+  let bodyPadding := List.replicate 64 x86Int3Byte
+  { artifactId := 0xA003#256
+    abiId      := 0xAB01#256
+    isa        := .x86_64
+    baseAddr   := 0x300000
+    codeLen    := 88
+    entries    := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 24, bodyLen := 24,
+        stackBound := 16, capMask := 0x01, specFn := addSpec, bodyExec := addExecV2 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 48, bodyLen := 16,
+        stackBound := 16, capMask := 0x01, specFn := xorSpec, bodyExec := xorExecV2 },
+      { contractId := 0xC003#256, slotIndex := 2, bodyOffset := 64, bodyLen := 16,
+        stackBound := 16, capMask := 0x00, specFn := mulSpec, bodyExec := mulExecV2 }
+    ]
+    codeBytes  := t0 ++ t1 ++ t2 ++ bodyPadding
+    wxRxOnly   := true }
+
+/-- Concrete `ArtifactBaseTable` with 2 disjoint W^X RX artifacts. -/
+def witnessTableV1 : ArtifactBaseTable :=
+  { deps := [witnessDepX86V1, witnessDepAux] }
+
+/-- Concrete store-linked caller invoking `(dep 0, slot 1)` (`xorSpec`) with `callerOwnStack = 16`. -/
+def witnessCaller : StoreLinkedCaller :=
+  { callerBytes := [0x48, 0x89, 0xF8, 0xC3]
+    callerOwnStack := 16
+    callSite := {
+      depIdx := 0
+      slotIdx := 1
+      expectedContractId := 0xC002#256
+      expectedSpec := xorSpec
+      callerCapBudget := 0x03
+      callerCalleeStackBudget := 32
+    }
+    prepArgs := fun a b => (a, b)
+    postRet := fun r => r }
+
+private theorem trampolineSlice_slot0 (t0 rest : List UInt8) (h0 : t0.length = 8) :
+    trampolineSlice (t0 ++ rest) 0 = t0 := by
+  unfold trampolineSlice nstoTrampolineStride
+  simp [h0]
+
+private theorem trampolineSlice_slot1 (t0 t1 rest : List UInt8)
+    (h0 : t0.length = 8) (h1 : t1.length = 8) :
+    trampolineSlice (t0 ++ t1 ++ rest) 1 = t1 := by
+  unfold trampolineSlice nstoTrampolineStride
+  rw [List.append_assoc, List.drop_append_of_le_length (by omega),
+      List.drop_eq_nil_of_le (by omega), List.nil_append]
+  simp [h1]
+
+private theorem trampolineSlice_slot2 (t0 t1 t2 rest : List UInt8)
+    (h0 : t0.length = 8) (h1 : t1.length = 8) (h2 : t2.length = 8) :
+    trampolineSlice (t0 ++ t1 ++ t2 ++ rest) 2 = t2 := by
+  unfold trampolineSlice nstoTrampolineStride
+  have h01 : (t0 ++ t1).length = 16 := by simp [h0, h1]
+  rw [List.append_assoc (t0 ++ t1) t2 rest, List.drop_append_of_le_length (by omega),
+      List.drop_eq_nil_of_le (by omega), List.nil_append]
+  simp [h2]
+
+private theorem encodeX86NstoTrampoline_length (s b : Nat) :
+    (encodeX86NstoTrampoline s b).length = 8 := rfl
+
+private theorem cap_01_sub_03 : ((0x01 : UInt64) &&& ~~~(0x03 : UInt64)) = 0 := by decide
+private theorem cap_03_sub_03 : ((0x03 : UInt64) &&& ~~~(0x03 : UInt64)) = 0 := by decide
+private theorem cap_01_sub_01 : ((0x01 : UInt64) &&& ~~~(0x01 : UInt64)) = 0 := by decide
+private theorem cap_00_sub_00 : ((0x00 : UInt64) &&& ~~~(0x00 : UInt64)) = 0 := by decide
+
+private theorem witnessDepX86V1_valid : NstoArtifactValid witnessDepX86V1 := by
+  refine {
+    wxRxOnly := rfl
+    entryCountPos := by decide
+    entryCountMax := by decide
+    codeBytesLen := by simp [witnessDepX86V1, encodeX86NstoTrampoline_length]
+    trampolinesFit := by decide
+    noVaWrap := by dsimp [witnessDepX86V1]; omega
+    entriesValid := ?_
+    bodiesAscendingDisjoint := ?_
+  }
+  · intro i hi
+    match i with
+    | 0 =>
+      refine ⟨rfl, by simp [witnessDepX86V1, nstoTrampolineStride],
+              by simp [witnessDepX86V1], by simp [witnessDepX86V1],
+              (fun h => nomatch h), ?_, ?_⟩
+      · dsimp [witnessDepX86V1, decodeNstoTrampoline]
+        rw [List.append_assoc, trampolineSlice_slot0 _ _ (encodeX86NstoTrampoline_length 0 16)]
+        exact decodeX86NstoTrampoline_encode_exact 0 16 (by omega) (by omega)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [addExecV1, witnessDepX86V1], cap_01_sub_03⟩
+    | 1 =>
+      refine ⟨rfl, by simp [witnessDepX86V1, nstoTrampolineStride],
+              by simp [witnessDepX86V1], by simp [witnessDepX86V1],
+              (fun h => nomatch h), ?_, ?_⟩
+      · dsimp [witnessDepX86V1, decodeNstoTrampoline]
+        rw [trampolineSlice_slot1 _ _ _ (encodeX86NstoTrampoline_length 0 16)
+              (encodeX86NstoTrampoline_length 8 32)]
+        exact decodeX86NstoTrampoline_encode_exact 8 32 (by omega) (by omega)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [xorExecV1, witnessDepX86V1], cap_03_sub_03⟩
+    | _ + 2 =>
+      dsimp [witnessDepX86V1] at hi
+      omega
+  · intro i j hi hj hij
+    match i, j with
+    | 0, 1 => simp [witnessDepX86V1]
+    | 0, 0 => omega
+    | 1, 0 => omega
+    | 1, 1 => omega
+    | _ + 2, _ => dsimp [witnessDepX86V1] at hi; omega
+    | _, _ + 2 => dsimp [witnessDepX86V1] at hj; omega
+
+private theorem witnessDepAux_valid : NstoArtifactValid witnessDepAux := by
+  refine {
+    wxRxOnly := rfl
+    entryCountPos := by decide
+    entryCountMax := by decide
+    codeBytesLen := by simp [witnessDepAux, encodeX86NstoTrampoline_length]
+    trampolinesFit := by decide
+    noVaWrap := by dsimp [witnessDepAux]; omega
+    entriesValid := ?_
+    bodiesAscendingDisjoint := ?_
+  }
+  · intro i hi
+    match i with
+    | 0 =>
+      refine ⟨rfl, by simp [witnessDepAux, nstoTrampolineStride],
+              by simp [witnessDepAux], by simp [witnessDepAux],
+              (fun h => nomatch h), ?_, ?_⟩
+      · dsimp [witnessDepAux, decodeNstoTrampoline]
+        rw [trampolineSlice_slot0 _ _ (encodeX86NstoTrampoline_length 0 8)]
+        exact decodeX86NstoTrampoline_encode_exact 0 8 (by omega) (by omega)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [addExecV2, witnessDepAux], cap_01_sub_01⟩
+    | _ + 1 => dsimp [witnessDepAux] at hi; omega
+  · intro i j hi hj hij
+    match i, j with
+    | 0, 0 => omega
+    | _ + 1, _ => dsimp [witnessDepAux] at hi; omega
+    | _, _ + 1 => dsimp [witnessDepAux] at hj; omega
+
+private theorem witnessDepX86V2_valid : NstoArtifactValid witnessDepX86V2 := by
+  refine {
+    wxRxOnly := rfl
+    entryCountPos := by decide
+    entryCountMax := by decide
+    codeBytesLen := by simp [witnessDepX86V2, encodeX86NstoTrampoline_length]
+    trampolinesFit := by decide
+    noVaWrap := by dsimp [witnessDepX86V2]; omega
+    entriesValid := ?_
+    bodiesAscendingDisjoint := ?_
+  }
+  · intro i hi
+    match i with
+    | 0 =>
+      refine ⟨rfl, by simp [witnessDepX86V2, nstoTrampolineStride],
+              by simp [witnessDepX86V2], by simp [witnessDepX86V2],
+              (fun h => nomatch h), ?_, ?_⟩
+      · dsimp [witnessDepX86V2, decodeNstoTrampoline]
+        rw [List.append_assoc, List.append_assoc,
+            trampolineSlice_slot0 _ _ (encodeX86NstoTrampoline_length 0 24)]
+        exact decodeX86NstoTrampoline_encode_exact 0 24 (by omega) (by omega)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [addExecV2, witnessDepX86V2], cap_01_sub_01⟩
+    | 1 =>
+      refine ⟨rfl, by simp [witnessDepX86V2, nstoTrampolineStride],
+              by simp [witnessDepX86V2], by simp [witnessDepX86V2],
+              (fun h => nomatch h), ?_, ?_⟩
+      · dsimp [witnessDepX86V2, decodeNstoTrampoline]
+        rw [List.append_assoc (encodeX86NstoTrampoline 0 24 ++ encodeX86NstoTrampoline 8 48),
+            trampolineSlice_slot1 _ _ _ (encodeX86NstoTrampoline_length 0 24)
+              (encodeX86NstoTrampoline_length 8 48)]
+        exact decodeX86NstoTrampoline_encode_exact 8 48 (by omega) (by omega)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [xorExecV2, witnessDepX86V2], cap_01_sub_01⟩
+    | 2 =>
+      refine ⟨rfl, by simp [witnessDepX86V2, nstoTrampolineStride],
+              by simp [witnessDepX86V2], by simp [witnessDepX86V2],
+              (fun h => nomatch h), ?_, ?_⟩
+      · dsimp [witnessDepX86V2, decodeNstoTrampoline]
+        rw [trampolineSlice_slot2 _ _ _ _ (encodeX86NstoTrampoline_length 0 24)
+              (encodeX86NstoTrampoline_length 8 48) (encodeX86NstoTrampoline_length 16 64)]
+        exact decodeX86NstoTrampoline_encode_exact 16 64 (by omega) (by omega)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [mulExecV2, witnessDepX86V2], cap_00_sub_00⟩
+    | _ + 3 => dsimp [witnessDepX86V2] at hi; omega
+  · intro i j hi hj hij
+    match i, j with
+    | 0, 1 => simp [witnessDepX86V2]
+    | 0, 2 => simp [witnessDepX86V2]
+    | 1, 2 => simp [witnessDepX86V2]
+    | 0, 0 => omega
+    | 1, 0 => omega
+    | 1, 1 => omega
+    | 2, 0 => omega
+    | 2, 1 => omega
+    | 2, 2 => omega
+    | _ + 3, _ => dsimp [witnessDepX86V2] at hi; omega
+    | _, _ + 3 => dsimp [witnessDepX86V2] at hj; omega
+
+private theorem witnessTableV1_valid : ArtifactBaseTableValid witnessTableV1 := by
+  refine {
+    depCountMax := by decide
+    depsValid := ?_
+    rangesDisjoint := ?_
+  }
+  · intro k hk
+    match k with
+    | 0 => exact witnessDepX86V1_valid
+    | 1 => exact witnessDepAux_valid
+    | _ + 2 => dsimp [witnessTableV1] at hk; omega
+  · intro i j hi hj hij
+    match i, j with
+    | 0, 1 => exact Or.inl (by simp [witnessTableV1, witnessDepX86V1, witnessDepAux])
+    | 1, 0 => exact Or.inr (by simp [witnessTableV1, witnessDepX86V1, witnessDepAux])
+    | 0, 0 => exact absurd rfl hij
+    | 1, 1 => exact absurd rfl hij
+    | _ + 2, _ => dsimp [witnessTableV1] at hi; omega
+    | _, _ + 2 => dsimp [witnessTableV1] at hj; omega
+
+private theorem witnessCaller_compat : CallerCompatibleWithTable witnessCaller witnessTableV1 :=
+  { depInBounds := by decide
+    slotInBounds := by decide
+    contractIdEq := rfl
+    specFnEq := rfl
+    capSubsumed := cap_03_sub_03
+    stackSubsumed := by decide }
+
+private theorem witnessV2_subsumes_V1 : nstoArtifactSubsumes witnessDepX86V2 witnessDepX86V1 := by
+  refine {
+    entriesGe := by decide
+    slotSubsumes := ?_
+  }
+  intro i hi
+  match i with
+  | 0 => exact ⟨rfl, rfl, cap_01_sub_03, by simp [witnessDepX86V2, witnessDepX86V1]⟩
+  | 1 => exact ⟨rfl, rfl, cap_01_sub_03, by simp [witnessDepX86V2, witnessDepX86V1]⟩
+  | _ + 2 => dsimp [witnessDepX86V1] at hi; omega
+
+/-- Non-Vacuous End-to-End Positive Witness 1: Live x86-64 store-linked call execution
+    instantiating `storeld_base_offset_call_sound` on concrete `witnessTableV1`. -/
+theorem witness_x86_64_storeld_e2e
+    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
+    ∃ res : StoreLinkedCallResult,
+      execStoreLinkedCall witnessCaller witnessTableV1 in0 in1 heapMem stackMem0 = some res ∧
+      res.trampolineVa = 0x100008 ∧
+      res.resolvedBodyVa = 0x100020 ∧
+      res.retVal = (in0 ^^^ in1) ∧
+      res.inclusiveStack ≤ 48 := by
+  have h := storeld_base_offset_call_sound witnessCaller witnessTableV1
+    witnessTableV1_valid witnessCaller_compat in0 in1 heapMem stackMem0
+  rcases h with ⟨res, hExec, hTramp, _, hBody, _, _, hRet, _, hStack, _, _, _⟩
+  exact ⟨res, hExec, hTramp, hBody, hRet, hStack⟩
+
+/-- Non-Vacuous End-to-End Positive Witness 2: Zero-rebuild atomic hot-swap from `depV1`
+    (`base 0x100000, bodyOffset 32`) to `depV2` (`base 0x300000, bodyOffset 48` — shifted!)
+    preserving exact caller semantics, stack envelope, and capabilities with ZERO caller rebuild. -/
+theorem witness_hotswap_shifted_body_offset_zero_caller_rebuild
+    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
+    let tbl' := hotSwapBaseTable witnessTableV1 0 witnessDepX86V2
+    (witnessDepX86V2.entries[1]'(by decide)).bodyOffset ≠
+      (witnessDepX86V1.entries[1]'(by decide)).bodyOffset ∧
+    checkNstoHotswapSubsumesB witnessDepX86V2 witnessDepX86V1 = true ∧
+    ArtifactBaseTableValid tbl' ∧
+    ∃ resOld resNew : StoreLinkedCallResult,
+      execStoreLinkedCall witnessCaller witnessTableV1 in0 in1 heapMem stackMem0 = some resOld ∧
+      execStoreLinkedCall witnessCaller tbl' in0 in1 heapMem stackMem0 = some resNew ∧
+      resNew.retVal = resOld.retVal ∧
+      resNew.finalHeap = resOld.finalHeap ∧
+      resNew.inclusiveStack ≤ 48 := by
+  have hDisj :
+      ∀ (j : Nat) (hj : j < witnessTableV1.deps.length), j ≠ 0 →
+        vaRangeDisjoint witnessDepX86V2.baseAddr witnessDepX86V2.codeLen
+                        witnessTableV1.deps[j].baseAddr witnessTableV1.deps[j].codeLen := by
+    intro j hj hne
+    match j with
+    | 0 => exact absurd rfl hne
+    | 1 => exact Or.inr (by simp [witnessDepX86V2, witnessTableV1, witnessDepAux])
+    | _ + 2 => dsimp [witnessTableV1] at hj; omega
+  have hSwap := storeld_hotswap_preserves_caller_soundness
+    witnessCaller witnessTableV1 0 witnessDepX86V2
+    witnessTableV1_valid witnessCaller_compat (by decide)
+    witnessDepX86V2_valid hDisj witnessV2_subsumes_V1
+  rcases hSwap with ⟨hTbl', _, hExecAll⟩
+  rcases hExecAll in0 in1 heapMem stackMem0 with ⟨resOld, resNew, hEO, hEN, hRet, hHeap, hStack, _⟩
+  exact ⟨by decide, by decide, hTbl', resOld, resNew, hEO, hEN, hRet, hHeap, hStack⟩
+
+/-- Non-Vacuous End-to-End Positive Witness 3: Concrete AArch64 `B imm26; BRK #0`
+    trampoline encoding (`slotOff = 8`, `bodyOff = 48` -> `[0x0A, 0x00, 0x00, 0x14, 0x00, 0x00, 0x20, 0xD4]`)
+    instantiating `decodeA64NstoTrampoline_encode_roundtrip`. -/
+theorem witness_aarch64_storeld_trampoline_roundtrip :
+    encodeA64NstoTrampoline 8 48 = [0x0A, 0x00, 0x00, 0x14, 0x00, 0x00, 0x20, 0xD4] ∧
+    decodeA64NstoTrampolineBounded 8 64 16 (encodeA64NstoTrampoline 8 48) = some 48 := by
+  refine ⟨by decide, ?_⟩
+  exact (decodeA64NstoTrampoline_encode_roundtrip 8 48 64 16
+    (by decide) (by decide) (by decide) (by decide) (by decide)).2.1
+
+/-! ============================================================================
+    SECTION 8: Five Fail-Closed Adversarial Negative Controls
+    ============================================================================ -/
+
+/-- Adversarial overlapping artifact table: `[0x100000, 0x100040)` overlaps `[0x100020, 0x100060)`. -/
+def badOverlapTable : ArtifactBaseTable :=
+  { deps := [witnessDepX86V1, { witnessDepAux with baseAddr := 0x100020, codeLen := 64 }] }
+
+/-- Negative Control 1: Overlapping artifact VA ranges are strictly rejected. -/
+theorem neg_overlapping_artifact_ranges_rejected :
+    ¬ ArtifactBaseTableValid badOverlapTable ∧
+    vaRangeDisjointB 0x100000 64 0x100020 64 = false := by
+  constructor
+  · intro hValid
+    have hd := hValid.rangesDisjoint 0 1 (by decide) (by decide) (by decide)
+    simp [badOverlapTable, witnessDepX86V1, witnessDepAux] at hd
+    rcases hd with h1 | h2 <;> omega
+  · decide
+
+/-- Adversarial x86-64 artifact whose entry trampoline jumps past `codeLen` (`0x100 ≥ 64`). -/
+def badOobTrampolineBytes : List UInt8 := encodeX86NstoTrampoline 0 0x100
+
+def badOobArtifact : NstoArtifact :=
+  { witnessDepAux with
+    codeBytes := badOobTrampolineBytes ++ List.replicate 24 x86Int3Byte }
+
+private theorem decodeX86NstoTrampolineBounded_of_some_oob
+    (slotOff codeLen trampEnd : Nat) (bytes : List UInt8) (target : Nat)
+    (hDec : decodeX86NstoTrampoline slotOff bytes = some target)
+    (hOob : codeLen ≤ target) :
+    decodeX86NstoTrampolineBounded slotOff codeLen trampEnd bytes = none := by
+  unfold decodeX86NstoTrampolineBounded
+  rw [hDec]
+  have hNot : ¬ (trampEnd ≤ target ∧ target < codeLen) := by omega
+  simp [hNot]
+
+/-- Negative Control 2: Trampoline targeting out-of-bounds offset (`target ≥ codeLen`) is rejected. -/
+theorem neg_trampoline_oob_target_rejected :
+    decodeX86NstoTrampolineBounded 0 32 8 badOobTrampolineBytes = none ∧
+    ¬ NstoArtifactValid badOobArtifact := by
+  have hDec : decodeX86NstoTrampoline 0 badOobTrampolineBytes = some 0x100 :=
+    decodeX86NstoTrampoline_encode_exact 0 0x100 (by omega) (by omega)
+  constructor
+  · exact decodeX86NstoTrampolineBounded_of_some_oob 0 32 8 badOobTrampolineBytes 0x100 hDec (by omega)
+  · intro hValid
+    have hE := hValid.entriesValid 0 (by decide)
+    have hEntryDec := hE.2.2.2.2.2.1
+    have hEval :
+        decodeNstoTrampoline badOobArtifact.isa (0 * nstoTrampolineStride)
+          (trampolineSlice badOobArtifact.codeBytes 0) = some 0x100 := by
+      dsimp [badOobArtifact, badOobTrampolineBytes, witnessDepAux, decodeNstoTrampoline]
+      rw [trampolineSlice_slot0 _ _ (encodeX86NstoTrampoline_length 0 0x100)]
+      exact hDec
+    rw [hEval] at hEntryDec
+    cases hEntryDec
+
+/-- Adversarial x86-64 indirect-branch gadgets (`jmp rax` = `FF E0`, `call rax` = `FF D0`). -/
+def indirectJmpRaxTrampoline : List UInt8 := [0xFF, 0xE0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]
+def indirectCallRaxTrampoline : List UInt8 := [0xFF, 0xD0, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC]
+
+/-- Negative Control 3: Any `0xFF` indirect branch/call gadget inside a trampoline slot is rejected. -/
+theorem neg_indirect_gadget_in_trampoline_rejected :
+    decodeX86NstoTrampoline 0 indirectJmpRaxTrampoline = none ∧
+    decodeX86NstoTrampoline 0 indirectCallRaxTrampoline = none ∧
+    hasIndirectBranchOp (decodeX86TrampolineOps indirectJmpRaxTrampoline) = true ∧
+    hasIndirectBranchOp (decodeX86TrampolineOps indirectCallRaxTrampoline) = true := by
+  refine ⟨by decide, by decide, by decide, by decide⟩
+
+/-- Adversarial replacement artifact escalating `capMask` (`0x03 -> 0x07`, extra bit `0x04`). -/
+def badCapEscalatingDep : NstoArtifact :=
+  { witnessDepX86V2 with
+    entries := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 24, bodyLen := 24,
+        stackBound := 16, capMask := 0x01, specFn := addSpec, bodyExec := addExecV2 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 48, bodyLen := 16,
+        stackBound := 16, capMask := 0x07, specFn := xorSpec, bodyExec := xorExecV2 }
+    ] }
+
+/-- Negative Control 4: Hot-swap attempting capability escalation (`(capMask' &&& ~~~capMask) ≠ 0`) is rejected. -/
+theorem neg_hotswap_cap_escalation_rejected :
+    ¬ nstoArtifactSubsumes badCapEscalatingDep witnessDepX86V1 ∧
+    checkNstoHotswapSubsumesB badCapEscalatingDep witnessDepX86V1 = false := by
+  constructor
+  · intro hSub
+    have hSlot := hSub.slotSubsumes 1 (by decide)
+    have hCap := hSlot.2.2.1
+    have hNe : ((0x07 : UInt64) &&& ~~~(0x03 : UInt64)) ≠ 0 := by decide
+    exact hNe hCap
+  · decide
+
+/-- Adversarial replacement artifact widening `stackBound` (`32 -> 64`). -/
+def badStackWideningDep : NstoArtifact :=
+  { witnessDepX86V2 with
+    entries := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 24, bodyLen := 24,
+        stackBound := 16, capMask := 0x01, specFn := addSpec, bodyExec := addExecV2 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 48, bodyLen := 16,
+        stackBound := 64, capMask := 0x01, specFn := xorSpec, bodyExec := xorExecV2 }
+    ] }
+
+/-- Negative Control 5: Hot-swap attempting stack-bound widening (`stackBound' > stackBound`) is rejected. -/
+theorem neg_hotswap_stack_widening_rejected :
+    ¬ nstoArtifactSubsumes badStackWideningDep witnessDepX86V1 ∧
+    checkNstoHotswapSubsumesB badStackWideningDep witnessDepX86V1 = false := by
+  constructor
+  · intro hSub
+    have hSlot := hSub.slotSubsumes 1 (by decide)
+    have hStack := hSlot.2.2.2
+    simp [badStackWideningDep, witnessDepX86V1] at hStack
+  · decide
+
+end StoreLinkedBaseSem
