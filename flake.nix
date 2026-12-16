@@ -862,6 +862,11 @@ PY
           };
         };
 
+      # Reproducible offline ULX3S Lattice ECP5 split bitstreams built with flake-pinned nixpkgs
+      # (`yosys 0.62` + `nextpnr 0.9` + `ecppack`, 3/3 positive timing slack on Wave 52 v2 tops).
+      # Note: Wave 53 v3 crystal-locked EHXPLLL full-die tops (`ulx3s_noble_{chacha20_12lane,mlkem_9lane,blake3_8lane}_v3_top.v`)
+      # require `yosys 0.70` + `nextpnr 0.11.1` per `pins/fpga-toolchain.json` (`105.98 > 100.0 MHz` on blake3_8lane_v3,
+      # vs `99.78 MHz` on older nixpkgs `yosys 0.62` / `nextpnr 0.9`); we never pass `--timing-allow-fail`.
       fpga-ecp5-bitstreams =
         let
           lib = pkgs.lib;
@@ -1072,7 +1077,7 @@ PY
             runHook postInstall
           '';
           meta = {
-            description = "Reproducible offline Lattice ECP5 ULX3S split spatial bitstreams (ChaCha20-8lane, ML-KEM-DSP, BLAKE3-4lane) with deterministic BLAKE3 manifest";
+            description = "Reproducible offline Lattice ECP5 ULX3S split spatial bitstreams (v2 nixpkgs yosys-0.62/nextpnr-0.9: ChaCha20-8lane, ML-KEM-DSP, BLAKE3-4lane; v3 full-die requires pins/fpga-toolchain.json yosys-0.70/nextpnr-0.11.1)";
           };
         };
 

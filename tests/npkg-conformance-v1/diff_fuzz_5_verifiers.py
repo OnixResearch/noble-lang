@@ -235,6 +235,8 @@ def _generate_case(
         "nfat_inter_slice_padding_rehash",
         "nfat_slice_hash_mismatch_rehash",
         "nfat_overlapping_slices_rehash",
+        "nfat_out_of_order_slices_rehash",
+        "nfat_unaligned_slice_offset_rehash",
         "nfat_slice_oob_rehash",
         "symtab_bad_reserved_rehash",
         "symtab_oob_span_rehash",
@@ -420,6 +422,35 @@ def _generate_case(
         rec1 = pay_off + 16 + 64
         struct.pack_into("<QQQ", buf, rec1 + 8, ov_off, ov_len, 0)
         buf[rec1 + 32 : rec1 + 64] = ov_b3
+        _rehash_payload_and_header(buf)
+        return FuzzCase(cid, strat, base.name, bytes(buf), base.manifest_json, base.target_isa, False, False)
+
+    if strat == "nfat_out_of_order_slices_rehash":
+        base = rng.choice(fat_bases)
+        buf = bytearray(base.npkg_bytes)
+        pay_off = struct.unpack_from("<Q", buf, 176)[0]
+        rec0_off = pay_off + 16
+        rec1_off = rec0_off + 64
+        rec0 = bytes(buf[rec0_off : rec0_off + 64])
+        rec1 = bytes(buf[rec1_off : rec1_off + 64])
+        buf[rec0_off : rec0_off + 64] = rec1
+        buf[rec1_off : rec1_off + 64] = rec0
+        _rehash_payload_and_header(buf)
+        return FuzzCase(cid, strat, base.name, bytes(buf), base.manifest_json, base.target_isa, False, False)
+
+    if strat == "nfat_unaligned_slice_offset_rehash":
+        base = rng.choice(fat_bases)
+        buf = bytearray(base.npkg_bytes)
+        pay_off = struct.unpack_from("<Q", buf, 176)[0]
+        rec1_off = pay_off + 16 + 64
+        s1_off, s1_len = struct.unpack_from("<QQ", buf, rec1_off + 8)
+        mis_shift = rng.choice([1, 2, 4])
+        new_off = s1_off + mis_shift
+        new_len = max(1, s1_len - mis_shift)
+        buf[pay_off + s1_off : pay_off + new_off] = b"\x00" * mis_shift
+        new_b3 = sdk.blake3_256(buf[pay_off + new_off : pay_off + new_off + new_len])
+        struct.pack_into("<QQQ", buf, rec1_off + 8, new_off, new_len, 0)
+        buf[rec1_off + 32 : rec1_off + 64] = new_b3
         _rehash_payload_and_header(buf)
         return FuzzCase(cid, strat, base.name, bytes(buf), base.manifest_json, base.target_isa, False, False)
 

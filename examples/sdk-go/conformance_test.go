@@ -74,6 +74,7 @@ var goErrorClassToCodes = map[string][]string{
 	"exec_text_mismatch":        {"E_NPKG_EXEC_TEXT_MISMATCH"},
 	"duplicate_isa_profile":     {"E_NPKG_DUPLICATE_ISA"},
 	"overlap":                   {"E_NPKG_OVERLAP"},
+	"unaligned_section":         {"E_NPKG_UNALIGNED_SECTION"},
 	"invalid_fat":               {"E_NPKG_INVALID_FAT"},
 	"flag_mismatch":             {"E_NPKG_FLAG_MISMATCH"},
 	"nonzero_reserved":          {"E_NPKG_NONZERO_RESERVED"},

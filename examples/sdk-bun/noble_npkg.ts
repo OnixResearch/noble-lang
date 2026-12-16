@@ -408,6 +408,7 @@ function decodeNfatDirectory(payload: Uint8Array): NpkgFatSlice[] {
   const seen = new Set<string>();
   const regions: Array<[number, number, string]> = [[0, dirEnd, "fat_dir"]];
   const slices: NpkgFatSlice[] = [];
+  let prevEnd = dirEnd;
 
   for (let idx = 0; idx < count; idx++) {
     const recOff = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE;
@@ -431,6 +432,19 @@ function decodeNfatDirectory(payload: Uint8Array): NpkgFatSlice[] {
     if (slLen === 0 || slOff < dirEnd || slOff + slLen > payload.length) {
       throw new NpkgError("E_NPKG_SECTION_OOB", `NFAT slice ${isaProfile} out of bounds`);
     }
+    if ((slOff & 7) !== 0) {
+      throw new NpkgError(
+        "E_NPKG_UNALIGNED_SECTION",
+        `NFAT slice ${isaProfile} offset ${slOff} is not 8-byte aligned`
+      );
+    }
+    if (slOff < prevEnd) {
+      throw new NpkgError(
+        "E_NPKG_OVERLAP",
+        `NFAT slice ${isaProfile} offset ${slOff} precedes previous end ${prevEnd}`
+      );
+    }
+    prevEnd = slOff + slLen;
     const slBytes = payload.subarray(slOff, slOff + slLen);
     if (!ctEqual(blake3_256(slBytes), slB3)) {
       throw new NpkgError("E_NPKG_SLICE_HASH_MISMATCH", `NFAT slice ${isaProfile} BLAKE3 mismatch`);

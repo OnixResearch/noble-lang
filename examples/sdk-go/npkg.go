@@ -426,6 +426,7 @@ func decodeNfatDirectory(payload []byte) ([]FatSlice, error) {
 	regions := make([]regionSpan, 0, count+1)
 	regions = append(regions, regionSpan{start: 0, end: dirEnd, name: "fat_dir"})
 	slices := make([]FatSlice, 0, count)
+	prevEnd := uint64(dirEnd)
 
 	for idx := 0; idx < count; idx++ {
 		rec := NfatPayloadHeaderSize + idx*NfatSliceRecordSize
@@ -450,6 +451,13 @@ func decodeNfatDirectory(payload []byte) ([]FatSlice, error) {
 		if slLen == 0 || slOff < uint64(dirEnd) || slOff > uint64(len(payload)) || slLen > uint64(len(payload))-slOff {
 			return nil, newErr("E_NPKG_SECTION_OOB", fmt.Sprintf("NFAT slice `%s` out of bounds", isaName))
 		}
+		if (slOff & 7) != 0 {
+			return nil, newErr("E_NPKG_UNALIGNED_SECTION", fmt.Sprintf("NFAT slice `%s` offset %d is not 8-byte aligned", isaName, slOff))
+		}
+		if slOff < prevEnd {
+			return nil, newErr("E_NPKG_OVERLAP", fmt.Sprintf("NFAT slice `%s` offset %d precedes previous end %d", isaName, slOff, prevEnd))
+		}
+		prevEnd = slOff + slLen
 		slBytes := payload[int(slOff):int(slOff+slLen)]
 		if !ctEq32(Blake3_256(slBytes), slB3) {
 			return nil, newErr("E_NPKG_SLICE_HASH_MISMATCH", fmt.Sprintf("NFAT slice `%s` BLAKE3 mismatch", isaName))

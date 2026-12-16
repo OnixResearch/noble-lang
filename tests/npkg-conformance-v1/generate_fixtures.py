@@ -1629,6 +1629,67 @@ def main() -> None:
             "expected_error_class": "nonzero_reserved",
             "verifier_divergences": {},
         },
+        {
+            "id": "neg_40_nfat_out_of_order_slices_rejected",
+            "category": "negative",
+            "description": "Swapped NFAT directory entries (descending slice offsets with valid per-slice and outer BLAKE3 hashes) MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_hex_rehash_outer_payload",
+                "offset": v2_offs["payload_off"] + sdk.NFAT_PAYLOAD_HEADER_SIZE,
+                "bytes_hex": (
+                    v2_nfat[
+                        sdk.NFAT_PAYLOAD_HEADER_SIZE + sdk.NFAT_SLICE_RECORD_SIZE : sdk.NFAT_PAYLOAD_HEADER_SIZE
+                        + 2 * sdk.NFAT_SLICE_RECORD_SIZE
+                    ]
+                    + v2_nfat[
+                        sdk.NFAT_PAYLOAD_HEADER_SIZE : sdk.NFAT_PAYLOAD_HEADER_SIZE + sdk.NFAT_SLICE_RECORD_SIZE
+                    ]
+                ).hex(),
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "overlap",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_41_nfat_unaligned_slice_offset_rejected",
+            "category": "negative",
+            "description": "NFAT slice offset not 8-byte aligned (sl_off % 8 == 4 with valid slice and outer BLAKE3 hashes) MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_aarch64_valid.json",
+            "target_isa": "aarch64-neon",
+            "mutation": {
+                "kind": "overwrite_hex_rehash_outer_payload",
+                "offset": v2_offs["payload_off"] + sdk.NFAT_PAYLOAD_HEADER_SIZE + sdk.NFAT_SLICE_RECORD_SIZE,
+                "bytes_hex": (
+                    struct.pack(
+                        "<IIQQQ",
+                        4,
+                        0,
+                        struct.unpack_from(
+                            "<Q",
+                            v2_nfat,
+                            sdk.NFAT_PAYLOAD_HEADER_SIZE + sdk.NFAT_SLICE_RECORD_SIZE + 8,
+                        )[0]
+                        + 4,
+                        4,
+                        0,
+                    )
+                    + sdk.blake3_256(arm_add[4:8])
+                ).hex(),
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "unaligned_section",
+            "verifier_divergences": {},
+        },
     ]
 
     suite_doc = {

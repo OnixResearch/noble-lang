@@ -358,6 +358,7 @@ fn error_kind_matches_class(kind: NpkgCoreErrorKind, class: &str) -> bool {
         "padding_tamper" => kind == NpkgCoreErrorKind::PaddingTamper,
         "duplicate_isa_profile" => kind == NpkgCoreErrorKind::DuplicateIsaProfile,
         "overlap" => kind == NpkgCoreErrorKind::Overlap,
+        "unaligned_section" => kind == NpkgCoreErrorKind::Unaligned,
         "invalid_fat" => kind == NpkgCoreErrorKind::InvalidFat,
         "flag_mismatch" => kind == NpkgCoreErrorKind::FlagMismatch,
         "nonzero_reserved" => kind == NpkgCoreErrorKind::NonZeroReserved,

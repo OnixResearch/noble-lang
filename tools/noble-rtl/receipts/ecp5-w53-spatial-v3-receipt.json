@@ -1,5 +1,6 @@
 {
   "admission_note": "Observed physical ULX3S Lattice ECP5 v3 crystal-locked EHXPLLL split-bitstream hardware benchmark + DP16KD EBR host streaming + direct .nssa -> Golden Verilog Yosys equiv_induct evidence only; noble-pcc remains sole release admission authority.",
+  "git_commit": "8b0b8e3b2629cf6914fcdbc7620d71de3c5cd227",
   "content_addressed_identity": {
     "bitstream_bundle_blake3": "b66dd52760b0d856bcc16f0506e257acf1c0e2672452b98cb53df5a5a43364d5",
     "per_bitstream_blake3": {

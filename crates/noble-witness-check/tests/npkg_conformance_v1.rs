@@ -193,6 +193,7 @@ fn error_code_matches_class(code: &str, class: &str) -> bool {
         "exec_text_mismatch" => code == "E_NPKG_EXEC_TEXT_MISMATCH",
         "duplicate_isa_profile" => code == "E_NPKG_DUPLICATE_ISA",
         "overlap" => code == "E_NPKG_OVERLAP",
+        "unaligned_section" => code == "E_NPKG_UNALIGNED_SECTION",
         "invalid_fat" => code == "E_NPKG_INVALID_FAT",
         "flag_mismatch" => code == "E_NPKG_FLAG_MISMATCH",
         "nonzero_reserved" => code == "E_NPKG_NONZERO_RESERVED",

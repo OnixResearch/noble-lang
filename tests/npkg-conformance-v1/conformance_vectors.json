@@ -1073,6 +1073,56 @@
       ],
       "expected_error_class": "nonzero_reserved",
       "verifier_divergences": {}
+    },
+    {
+      "id": "neg_40_nfat_out_of_order_slices_rejected",
+      "category": "negative",
+      "description": "Swapped NFAT directory entries (descending slice offsets with valid per-slice and outer BLAKE3 hashes) MUST fail closed across all 5 verifiers",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+      "target_isa": "x86_64-baseline",
+      "mutation": {
+        "kind": "overwrite_hex_rehash_outer_payload",
+        "offset": 8208,
+        "bytes_hex": "0400000000000000e0020000000000000800000000000000000000000000000027eb17197b80b3bf6386a1ed2fd7b9190d27d53e8ffecb446158d7eb85f011a40300000000000000900000000000000045020000000000000000000000000000e7e9bb7d5e637174d884fa9a92d6a3777f02175970631762a434df5cd2a8575d"
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "overlap",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_41_nfat_unaligned_slice_offset_rejected",
+      "category": "negative",
+      "description": "NFAT slice offset not 8-byte aligned (sl_off % 8 == 4 with valid slice and outer BLAKE3 hashes) MUST fail closed across all 5 verifiers",
+      "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+      "manifest_file": "manifests/v2_fat_aarch64_valid.json",
+      "target_isa": "aarch64-neon",
+      "mutation": {
+        "kind": "overwrite_hex_rehash_outer_payload",
+        "offset": 8272,
+        "bytes_hex": "0400000000000000e40200000000000004000000000000000000000000000000659a21db60875efb8f2ba31e121abd9912acca0de418515e8cc0c495438ee669"
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-verify-core",
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "unaligned_section",
+      "verifier_divergences": {}
     }
   ]
 }

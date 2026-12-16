@@ -374,6 +374,7 @@ def _decode_nfat_directory(payload: bytes) -> Tuple[NpkgFatSlice, ...]:
     seen_profiles = set()
     regions: List[Tuple[int, int, str]] = [(0, dir_end, "fat_dir")]
     slices: List[NpkgFatSlice] = []
+    prev_end = dir_end
 
     for idx in range(count):
         rec_off = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE
@@ -389,6 +390,17 @@ def _decode_nfat_directory(payload: bytes) -> Tuple[NpkgFatSlice, ...]:
         seen_profiles.add(isa_name)
         if sl_len == 0 or sl_off < dir_end or sl_off + sl_len > len(payload):
             raise NpkgError("E_NPKG_SECTION_OOB", f"NFAT slice `{isa_name}` out of bounds")
+        if (sl_off & 7) != 0:
+            raise NpkgError(
+                "E_NPKG_UNALIGNED_SECTION",
+                f"NFAT slice `{isa_name}` offset {sl_off} is not 8-byte aligned",
+            )
+        if sl_off < prev_end:
+            raise NpkgError(
+                "E_NPKG_OVERLAP",
+                f"NFAT slice `{isa_name}` offset {sl_off} precedes previous end {prev_end}",
+            )
+        prev_end = sl_off + sl_len
         sl_bytes = payload[sl_off : sl_off + sl_len]
         if not hmac.compare_digest(blake3_256(sl_bytes), sl_b3):
             raise NpkgError("E_NPKG_SLICE_HASH_MISMATCH", f"NFAT slice `{isa_name}` BLAKE3 mismatch")
