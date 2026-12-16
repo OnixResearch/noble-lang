@@ -122,6 +122,116 @@ func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
 	return buildDemoNpkgV2Opts(t, false, false, nil)
 }
 
+type compactElfEntry struct {
+	name string
+	code []byte
+}
+
+func buildCompactEtDynGo(entries []compactElfEntry) []byte {
+	const textFoff = 0x240
+	const textVaddr = 0x1240
+	var text []byte
+	type symLayout struct {
+		name  string
+		vaddr uint64
+		size  uint64
+	}
+	layout := make([]symLayout, 0, len(entries))
+	for _, e := range entries {
+		layout = append(layout, symLayout{e.name, uint64(textVaddr + len(text)), uint64(len(e.code))})
+		text = append(text, e.code...)
+	}
+	dynstr := []byte{0}
+	strOffs := make([]uint32, len(layout))
+	for i, s := range layout {
+		strOffs[i] = uint32(len(dynstr))
+		dynstr = append(dynstr, []byte(s.name)...)
+		dynstr = append(dynstr, 0)
+	}
+	nsyms := 1 + len(layout)
+	dynsym := make([]byte, nsyms*24)
+	for i, s := range layout {
+		b := (i + 1) * 24
+		binary.LittleEndian.PutUint32(dynsym[b:b+4], strOffs[i])
+		dynsym[b+4] = 0x12
+		binary.LittleEndian.PutUint16(dynsym[b+6:b+8], 1)
+		binary.LittleEndian.PutUint64(dynsym[b+8:b+16], s.vaddr)
+		binary.LittleEndian.PutUint64(dynsym[b+16:b+24], s.size)
+	}
+	const nbucket = 5
+	buckets := make([]uint32, nbucket)
+	chains := make([]uint32, nsyms)
+	for i, s := range layout {
+		b := elfSysvHash([]byte(s.name)) % nbucket
+		chains[i+1] = buckets[b]
+		buckets[b] = uint32(i + 1)
+	}
+	hashBuf := make([]byte, (2+nbucket+nsyms)*4)
+	binary.LittleEndian.PutUint32(hashBuf[0:4], nbucket)
+	binary.LittleEndian.PutUint32(hashBuf[4:8], uint32(nsyms))
+	for i, v := range buckets {
+		binary.LittleEndian.PutUint32(hashBuf[8+i*4:12+i*4], v)
+	}
+	for i, v := range chains {
+		binary.LittleEndian.PutUint32(hashBuf[8+(nbucket+i)*4:12+(nbucket+i)*4], v)
+	}
+	const phoff = 64
+	hashOff := alignUp(phoff+4*56, 8)
+	dynsymOff := alignUp(hashOff+len(hashBuf), 8)
+	dynstrOff := alignUp(dynsymOff+len(dynsym), 8)
+	dynamicOff := alignUp(dynstrOff+len(dynstr), 8)
+	dynEntries := [][2]uint64{
+		{4, uint64(hashOff)},
+		{5, uint64(dynstrOff)},
+		{6, uint64(dynsymOff)},
+		{10, uint64(len(dynstr))},
+		{11, 24},
+		{0, 0},
+	}
+	dynSz := len(dynEntries) * 16
+	roSz := dynamicOff + dynSz
+	img := make([]byte, textFoff+len(text))
+	copy(img[0:4], elfMagic[:])
+	img[4], img[5], img[6] = 2, 1, 1
+	binary.LittleEndian.PutUint16(img[16:18], 3)
+	binary.LittleEndian.PutUint16(img[18:20], 62)
+	binary.LittleEndian.PutUint32(img[20:24], 1)
+	binary.LittleEndian.PutUint64(img[32:40], phoff)
+	binary.LittleEndian.PutUint16(img[52:54], 64)
+	binary.LittleEndian.PutUint16(img[54:56], 56)
+	binary.LittleEndian.PutUint16(img[56:58], 4)
+	phdrs := []struct {
+		pt, pf         uint32
+		po, pv, ps, pa uint64
+	}{
+		{1, 4, 0, 0, uint64(roSz), 0x1000},
+		{1, 5, textFoff, textVaddr, uint64(len(text)), 0x1000},
+		{2, 4, uint64(dynamicOff), uint64(dynamicOff), uint64(dynSz), 8},
+		{0x6474e551, 6, 0, 0, 0, 16},
+	}
+	for i, ph := range phdrs {
+		b := phoff + i*56
+		binary.LittleEndian.PutUint32(img[b:b+4], ph.pt)
+		binary.LittleEndian.PutUint32(img[b+4:b+8], ph.pf)
+		binary.LittleEndian.PutUint64(img[b+8:b+16], ph.po)
+		binary.LittleEndian.PutUint64(img[b+16:b+24], ph.pv)
+		binary.LittleEndian.PutUint64(img[b+24:b+32], ph.pv)
+		binary.LittleEndian.PutUint64(img[b+32:b+40], ph.ps)
+		binary.LittleEndian.PutUint64(img[b+40:b+48], ph.ps)
+		binary.LittleEndian.PutUint64(img[b+48:b+56], ph.pa)
+	}
+	copy(img[hashOff:], hashBuf)
+	copy(img[dynsymOff:], dynsym)
+	copy(img[dynstrOff:], dynstr)
+	for i, de := range dynEntries {
+		p := dynamicOff + i*16
+		binary.LittleEndian.PutUint64(img[p:p+8], de[0])
+		binary.LittleEndian.PutUint64(img[p+8:p+16], de[1])
+	}
+	copy(img[textFoff:], text)
+	return img
+}
+
 func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, withValidWitness bool, metadataOverride []byte) ([]byte, []byte) {
 	t.Helper()
 	x86Code := []byte{0x89, 0xf8, 0x01, 0xf0, 0xc3}
@@ -139,18 +249,20 @@ func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, withValidWitness boo
 	s1 := makeSymtabEntry("noble_add_u32", uint32(NpkgPageSize), uint32(len(armCode)), 0, "aarch64-neon")
 	symCount := uint32(2)
 	symtab := append(s0[:], s1[:]...)
+	x86ElfEntries := []compactElfEntry{{"noble_add_u32", x86Code}}
 	if extraX86Symbol {
 		s2 := makeSymtabEntry("smuggled_extra_fn", 16, uint32(len(x86Extra)), 0, "x86_64-baseline")
 		symtab = append(symtab, s2[:]...)
 		symCount = 3
+		x86ElfEntries = append(x86ElfEntries, compactElfEntry{"smuggled_extra_fn", x86Extra})
 	}
-	x86Slice := []byte("\x7fELF-noble-go-x86_64-baseline")
+	x86Slice := buildCompactEtDynGo(x86ElfEntries)
 	nfat := buildNfatPayload([]struct {
 		wireID uint32
 		data   []byte
 	}{
 		{3, x86Slice},
-		{4, []byte("\x7fELF-noble-go-aarch64-neon")},
+		{4, armCode},
 	})
 
 	specID := Blake3_256([]byte("noble-sdk-go/add_u32/spec"))

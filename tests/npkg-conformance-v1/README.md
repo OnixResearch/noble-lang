@@ -21,21 +21,24 @@ All deterministic binary fixtures live in `fixtures/` (total `28,858` bytes < `3
 - `fixtures/v2_fat_multi_isa.npkg` (`8,936` B): Valid v2 multi-ISA fat `.npkg` (`NFAT` slices carrying a real `ET_DYN` ELF64 for `x86_64-baseline` and raw machine code for `aarch64-neon`).
 - `fixtures/v1_with_witness.npkg` (`11,144` B): Valid v1 single-ISA `.npkg` carrying a format-valid `noble-symbol-receipt-bundle/v1` witness section pinned against `pins/verifier-toolchain.json`.
 
-All 31 vectors (5 positive + 26 adversarial fail-closed negative controls) are defined in `conformance_vectors.json` and generated deterministically by `generate_fixtures.py`.
+All 44 vectors (5 positive + 39 adversarial fail-closed negative controls) are defined in `conformance_vectors.json` and generated deterministically by `generate_fixtures.py`.
 
 ## Zero Cross-Verifier Divergences (`known_divergences: []`)
 
-All three Wave 51 behavioral divergences (`D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS`, `D2_WITNESS_CHECK_V1_ONLY_NO_NFAT`, `D3_METADATA_JSON_AND_WITNESS_NONE_STRICTNESS`) are closed with permanent regression controls:
+All Wave 51/52/53 behavioral divergences and `gate-w52` P0/P1 structural edge cases are closed with permanent regression controls:
 
-- **100% Hosted Agreement (31/31 vectors, `0` divergences):** `noble-witness-check`, `sdk-python`, `sdk-bun`, and `sdk-go` agree identically on every positive and fail-closed adversarial vector, including `NPKG\x02` fat multi-ISA `NFAT` slice selection (`E_NPKG_TARGET_ISA_REQUIRED` / `E_NPKG_ISA_SLICE_NOT_FOUND`), canonical structured `noble-symbol-receipt-bundle-digest/v1` verification (rejecting raw `BLAKE3(witness_bytes)`), strict duplicate-key-rejecting metadata JSON with mandatory header ID parity (`E_NPKG_INVALID_METADATA` / `E_NPKG_METADATA_ID_MISMATCH`), and fail-closed `E_NPKG_UNEXPECTED_WITNESS` when `witness: "none"` meets a non-empty witness section.
-- **`#![no_std]` Core Agreement (16/16 structural/whole-text/NFAT vectors):** `noble-verify-core` agrees on every applicable container/NFAT/keyless-pin vector.
+- **100% Hosted Agreement (44/44 vectors, `0` divergences):** `noble-witness-check`, `sdk-python`, `sdk-bun`, and `sdk-go` agree identically on every positive and fail-closed adversarial vector, including `NPKG\x02` fat multi-ISA `NFAT` slice selection (`E_NPKG_TARGET_ISA_REQUIRED` / `E_NPKG_ISA_SLICE_NOT_FOUND`), NFAT ELF64 `ET_DYN` loader-view / `e_machine == EM_X86_64` / `PF_X` vs `exec_text` binding, raw ISA NFAT slice vs `exec_text` byte equality, NFAT duplicate wire_id / zero-slice / inter-slice padding / overlap rejection, canonical structured `noble-symbol-receipt-bundle-digest/v1` verification, strict duplicate-key-rejecting metadata JSON with mandatory `spec_id`/`contract_id`/`abi_id` parity, and fail-closed `E_NPKG_UNEXPECTED_WITNESS` when `witness: "none"` meets a non-empty witness section.
+- **`#![no_std]` Core Agreement (22/22 structural/whole-text/NFAT vectors):** `noble-verify-core` agrees on every applicable container/NFAT/keyless-pin vector.
+- **5-Verifier Differential Fuzzer (`diff_fuzz_5_verifiers.py`):** Deterministic seeded fuzzer (`--seed 53 --cases 250`) generating 250+ valid and adversarially mutated containers/manifests across 43 strategies and enforcing 100% cross-verifier accept/reject parity (`0` divergences, `0` panics, `0` false accepts).
 
-## Running All 5 Conformance Runners
+## Running All 5 Conformance Runners & Differential Fuzzer
 
 ```sh
-nix develop --offline --command cargo test --offline --frozen -p noble-verify-core --test npkg_conformance_v1
-nix develop --offline --command cargo test --offline --frozen -p noble-witness-check --test npkg_conformance_v1
+nix develop --offline --command cargo test --offline --frozen --release -p noble-verify-core --test npkg_conformance_v1
+nix develop --offline --command cargo test --offline --frozen --release -p noble-witness-check --test npkg_conformance_v1
+nix develop --offline --command python3 examples/sdk-python/test_noble_npkg.py
 nix develop --offline --command python3 examples/sdk-python/test_conformance.py
-nix develop --offline --command /nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun test examples/sdk-bun/conformance.test.ts
-nix develop --offline --command bash -c 'cd examples/sdk-go && go test -v -run TestCanonicalNpkgConformanceV1Go ./...'
+nix develop --offline --command bun test examples/sdk-bun/
+nix develop --offline --command bash -c 'cd examples/sdk-go && go test -count=1 -v ./...'
+nix develop --offline --command python3 tests/npkg-conformance-v1/diff_fuzz_5_verifiers.py --seed 53 --cases 250
 ```

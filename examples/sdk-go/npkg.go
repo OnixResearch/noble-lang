@@ -297,10 +297,11 @@ type StructuralPackage struct {
 	WitnessBlake3   [32]byte
 	ExecText        []byte
 	Payload         []byte
-	MetadataBytes   []byte
-	WitnessBytes    []byte
-	Symbols         []Symbol
-	FatSlices       []FatSlice
+	MetadataBytes     []byte
+	MetadataTextVaddr *uint64
+	WitnessBytes      []byte
+	Symbols           []Symbol
+	FatSlices         []FatSlice
 }
 
 // SelectIsaSlice picks the highest-priority verified NFAT slice matching preferredProfiles.
@@ -568,6 +569,18 @@ func VerifyStructural(data []byte) (*StructuralPackage, error) {
 	if execTextLen == 0 || execTextOff%NpkgPageSize != 0 {
 		return nil, newErr("E_NPKG_UNALIGNED", "exec_text empty or not 4096-byte aligned")
 	}
+	if symtabCount > 0 && symtabOff != uint64(NpkgHeaderSize) {
+		return nil, newErr("E_NPKG_UNALIGNED", fmt.Sprintf("non-empty symtab must start at %d, got %d", NpkgHeaderSize, symtabOff))
+	}
+	if metadataOff%8 != 0 {
+		return nil, newErr("E_NPKG_UNALIGNED", fmt.Sprintf("metadata_off %d not 8-byte aligned", metadataOff))
+	}
+	if witnessLen > 0 && witnessOff%8 != 0 {
+		return nil, newErr("E_NPKG_UNALIGNED", fmt.Sprintf("witness_off %d not 8-byte aligned", witnessOff))
+	}
+	if approvalLen > 0 && approvalOff%8 != 0 {
+		return nil, newErr("E_NPKG_UNALIGNED", fmt.Sprintf("approval_off %d not 8-byte aligned", approvalOff))
+	}
 
 	symtabLen := uint64(symtabCount) * uint64(symtabEntrySize)
 	symtabSlice, err := checkedSlice(data, symtabOff, symtabLen, "symtab")
@@ -643,7 +656,8 @@ func VerifyStructural(data []byte) (*StructuralPackage, error) {
 	if !ctEq32(artifactB3, payloadB3) {
 		return nil, newErr("E_NPKG_ARTIFACT_HASH_MISMATCH", "header artifact_blake3 != payload_blake3")
 	}
-	if err := validateNpkgMetadataJSON(metadataSlice, specID, contractID, abiID); err != nil {
+	metaTextVaddr, err := validateNpkgMetadataJSON(metadataSlice, specID, contractID, abiID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -718,11 +732,556 @@ func VerifyStructural(data []byte) (*StructuralPackage, error) {
 		WitnessBlake3:  witnessB3,
 		ExecText:       execTextSlice,
 		Payload:        payloadSlice,
-		MetadataBytes:  metadataSlice,
-		WitnessBytes:   witnessSlice,
-		Symbols:        symbols,
-		FatSlices:      fatSlices,
+		MetadataBytes:     metadataSlice,
+		MetadataTextVaddr: metaTextVaddr,
+		WitnessBytes:      witnessSlice,
+		Symbols:           symbols,
+		FatSlices:         fatSlices,
 	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 ET_DYN Loader-View Auditor & NFAT / Single-ISA exec_text Binding
+// ---------------------------------------------------------------------------
+
+const (
+	elfClass64              = 2
+	elfData2Lsb             = 1
+	elfEvCurrent            = 1
+	elfEtDyn                = 3
+	elfEmX8664              = 62
+	elf64EhdrSize           = 64
+	elf64Phentsize          = 56
+	elf64SymSize            = 24
+	elfPtLoad               = 1
+	elfPtDynamic            = 2
+	elfPtInterp             = 3
+	elfPtTls                = 7
+	elfPtGnuStack           = 0x6474e551
+	elfPfX                  = 1
+	elfPfW                  = 2
+	elfPfR                  = 4
+	elfDtNull               = int64(0)
+	elfDtHash               = int64(4)
+	elfDtStrtab             = int64(5)
+	elfDtSymtab             = int64(6)
+	elfDtStrsz              = int64(10)
+	elfDtSyment             = int64(11)
+	elfDtSoname             = int64(14)
+	elfDtFlags              = int64(30)
+	elfDfTextrel            = uint64(0x4)
+	elfStbGlobal            = 1
+	elfSttFunc              = 2
+	elfSttGnuIfunc          = 10
+	elfShnLoreserve         = 0xff00
+	maxNpkgTextBytes        = 262144
+	maxNpkgExecPaddingBytes = 63
+	maxNpkgDynsymEntries    = 65536
+)
+
+var elfMagic = [4]byte{0x7f, 'E', 'L', 'F'}
+
+type ptLoadRec struct {
+	pFlags  uint32
+	pOffset uint64
+	pVaddr  uint64
+	pFilesz uint64
+	pMemsz  uint64
+}
+
+type exportedElfSym struct {
+	sliceB3 [32]byte
+	size    uint64
+	vaddr   uint64
+}
+
+func elfSysvHash(name []byte) uint32 {
+	var h uint32
+	for _, b := range name {
+		h = (h << 4) + uint32(b)
+		g := h & 0xf0000000
+		if g != 0 {
+			h ^= g >> 24
+		}
+		h &= ^g
+	}
+	return h
+}
+
+func elfReadCstr(dynstr []byte, off uint32) (string, error) {
+	if int(off) >= len(dynstr) {
+		return "", newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("st_name 0x%x OOB in DT_STRTAB", off))
+	}
+	tail := dynstr[int(off):]
+	nul := bytes.IndexByte(tail, 0)
+	if nul == -1 {
+		return "", newErr("E_NPKG_ELF_INVALID", "unterminated string in DT_STRTAB")
+	}
+	if !utf8.Valid(tail[:nul]) {
+		return "", newErr("E_NPKG_ELF_INVALID", "non-UTF8 symbol in DT_STRTAB")
+	}
+	return string(tail[:nul]), nil
+}
+
+func elfMapVaddr(soBytes []byte, ptLoads []ptLoadRec, vaddr, size uint64, label string) ([]byte, error) {
+	vaddrEnd := vaddr + size
+	if vaddrEnd < vaddr {
+		return nil, newErr("E_NPKG_ELF_INVALID", label+" vaddr+size overflow")
+	}
+	for _, seg := range ptLoads {
+		segEnd := seg.pVaddr + seg.pFilesz
+		if segEnd < seg.pVaddr {
+			continue
+		}
+		if vaddr >= seg.pVaddr && vaddrEnd <= segEnd {
+			if (seg.pFlags&elfPfR) == 0 || (seg.pFlags&elfPfX) != 0 {
+				return nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("covering PT_LOAD for %s has invalid flags 0x%x", label, seg.pFlags))
+			}
+			mappedOff := seg.pOffset + (vaddr - seg.pVaddr)
+			if mappedOff > uint64(len(soBytes)) || size > uint64(len(soBytes))-mappedOff {
+				return nil, newErr("E_NPKG_ELF_INVALID", label+" mapped slice OOB")
+			}
+			return soBytes[int(mappedOff):int(mappedOff+size)], nil
+		}
+	}
+	return nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("%s range [0x%x, 0x%x) not file-backed by PT_LOAD", label, vaddr, vaddrEnd))
+}
+
+func elfLookupSysvHash(hashTbl []byte, nbucket, nchain uint32, dynsym, dynstr []byte, target string) (uint32, bool, error) {
+	bucketIdx := elfSysvHash([]byte(target)) % nbucket
+	chainsBase := 8 + int(nbucket)*4
+	cur := binary.LittleEndian.Uint32(hashTbl[8+int(bucketIdx)*4 : 12+int(bucketIdx)*4])
+	var steps uint32
+	for cur != 0 {
+		if steps >= nchain || cur >= nchain {
+			return 0, false, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("DT_HASH chain cycle or OOB index %d", cur))
+		}
+		symOff := int(cur) * 24
+		stName := binary.LittleEndian.Uint32(dynsym[symOff : symOff+4])
+		s, err := elfReadCstr(dynstr, stName)
+		if err != nil {
+			return 0, false, err
+		}
+		if s == target {
+			return cur, true, nil
+		}
+		chOff := chainsBase + int(cur)*4
+		cur = binary.LittleEndian.Uint32(hashTbl[chOff : chOff+4])
+		steps++
+	}
+	return 0, false, nil
+}
+
+func auditElf64EtDyn(soBytes []byte) ([]byte, uint64, map[string]exportedElfSym, error) {
+	if len(soBytes) < elf64EhdrSize || !bytes.Equal(soBytes[0:4], elfMagic[:]) {
+		return nil, 0, nil, newErr("E_NPKG_ELF_HEADER", "ELF64 header missing magic or truncated")
+	}
+	if soBytes[4] != elfClass64 || soBytes[5] != elfData2Lsb || soBytes[6] != elfEvCurrent {
+		return nil, 0, nil, newErr("E_NPKG_ELF_HEADER", "ELF64 header invalid class/endian/version")
+	}
+	eType := binary.LittleEndian.Uint16(soBytes[16:18])
+	eMachine := binary.LittleEndian.Uint16(soBytes[18:20])
+	eVersion := binary.LittleEndian.Uint32(soBytes[20:24])
+	if eType != elfEtDyn {
+		return nil, 0, nil, newErr("E_NPKG_ELF_HEADER", fmt.Sprintf("ELF64 e_type (%d) != ET_DYN (%d)", eType, elfEtDyn))
+	}
+	if eMachine != elfEmX8664 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_HEADER", fmt.Sprintf("unsupported ELF64 e_machine (%d); expected EM_X86_64 (%d)", eMachine, elfEmX8664))
+	}
+	if eVersion != elfEvCurrent {
+		return nil, 0, nil, newErr("E_NPKG_ELF_HEADER", fmt.Sprintf("ELF64 e_version (%d) != 1", eVersion))
+	}
+	ePhoff := binary.LittleEndian.Uint64(soBytes[32:40])
+	eEhsize := binary.LittleEndian.Uint16(soBytes[52:54])
+	ePhentsize := binary.LittleEndian.Uint16(soBytes[54:56])
+	ePhnum := binary.LittleEndian.Uint16(soBytes[56:58])
+	phTableBytes := uint64(ePhnum) * uint64(elf64Phentsize)
+	if eEhsize != elf64EhdrSize || ePhentsize != elf64Phentsize || ePhnum == 0 ||
+		ePhoff < uint64(elf64EhdrSize) || ePhoff > uint64(len(soBytes)) || phTableBytes > uint64(len(soBytes))-ePhoff {
+		return nil, 0, nil, newErr("E_NPKG_ELF_HEADER", "ELF64 program header table geometry invalid")
+	}
+
+	var ptLoads []ptLoadRec
+	type pageSpan struct{ start, end uint64 }
+	var pageRanges []pageSpan
+	type dynHdr struct{ pOffset, pVaddr, pFilesz, pMemsz uint64 }
+	var ptDynamic *dynHdr
+	gnuStackCount := 0
+
+	for idx := 0; idx < int(ePhnum); idx++ {
+		base := int(ePhoff) + idx*elf64Phentsize
+		pType := binary.LittleEndian.Uint32(soBytes[base : base+4])
+		pFlags := binary.LittleEndian.Uint32(soBytes[base+4 : base+8])
+		pOffset := binary.LittleEndian.Uint64(soBytes[base+8 : base+16])
+		pVaddr := binary.LittleEndian.Uint64(soBytes[base+16 : base+24])
+		pFilesz := binary.LittleEndian.Uint64(soBytes[base+32 : base+40])
+		pMemsz := binary.LittleEndian.Uint64(soBytes[base+40 : base+48])
+		pAlign := binary.LittleEndian.Uint64(soBytes[base+48 : base+56])
+
+		if pType == elfPtInterp {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "forbidden PT_INTERP")
+		}
+		if pType == elfPtTls {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "forbidden PT_TLS")
+		}
+		if pType == elfPtGnuStack {
+			if (pFlags & elfPfX) != 0 {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "forbidden executable PT_GNU_STACK")
+			}
+			gnuStackCount++
+			continue
+		}
+		if pType == elfPtLoad {
+			if (pFlags & (elfPfW | elfPfX)) == (elfPfW | elfPfX) {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_LOAD violates W^X")
+			}
+			if pFilesz > pMemsz || pOffset > uint64(len(soBytes)) || pFilesz > uint64(len(soBytes))-pOffset {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_LOAD file/mem bounds invalid")
+			}
+			if pAlign < NpkgPageSize || (pAlign&(pAlign-1)) != 0 {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_LOAD p_align invalid")
+			}
+			if pOffset%NpkgPageSize != pVaddr%NpkgPageSize {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_LOAD offset/vaddr not 4KiB congruent")
+			}
+			if pMemsz > 0 {
+				vEnd := pVaddr + pMemsz
+				if vEnd < pVaddr {
+					return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_LOAD vaddr+memsz overflow")
+				}
+				pStart := pVaddr &^ (NpkgPageSize - 1)
+				pEnd := ((vEnd + NpkgPageSize - 1) / NpkgPageSize) * NpkgPageSize
+				pageRanges = append(pageRanges, pageSpan{pStart, pEnd})
+			}
+			ptLoads = append(ptLoads, ptLoadRec{pFlags, pOffset, pVaddr, pFilesz, pMemsz})
+		} else if pType == elfPtDynamic {
+			if ptDynamic != nil {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "multiple PT_DYNAMIC headers")
+			}
+			ptDynamic = &dynHdr{pOffset, pVaddr, pFilesz, pMemsz}
+		}
+	}
+
+	sort.Slice(pageRanges, func(i, j int) bool {
+		if pageRanges[i].start != pageRanges[j].start {
+			return pageRanges[i].start < pageRanges[j].start
+		}
+		return pageRanges[i].end < pageRanges[j].end
+	})
+	for i := 1; i < len(pageRanges); i++ {
+		if pageRanges[i].start < pageRanges[i-1].end {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "overlapping PT_LOAD virtual pages")
+		}
+	}
+	if ptDynamic == nil {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "expected exactly 1 PT_DYNAMIC")
+	}
+	if gnuStackCount != 1 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "expected exactly 1 non-exec PT_GNU_STACK")
+	}
+
+	var execSegs []ptLoadRec
+	for _, s := range ptLoads {
+		if (s.pFlags & elfPfX) != 0 {
+			execSegs = append(execSegs, s)
+		}
+	}
+	if len(execSegs) != 1 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("expected 1 PF_X PT_LOAD, got %d", len(execSegs)))
+	}
+	ex := execSegs[0]
+	if (ex.pFlags&elfPfW) != 0 || ex.pMemsz != ex.pFilesz || ex.pFilesz == 0 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "invalid PF_X PT_LOAD flags or memsz")
+	}
+	execSlice := soBytes[int(ex.pOffset):int(ex.pOffset+ex.pFilesz)]
+	execEndVaddr := ex.pVaddr + ex.pFilesz
+
+	if ptDynamic.pMemsz != ptDynamic.pFilesz || ptDynamic.pFilesz < 16 || ptDynamic.pFilesz%16 != 0 ||
+		ptDynamic.pOffset > uint64(len(soBytes)) || ptDynamic.pFilesz > uint64(len(soBytes))-ptDynamic.pOffset {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_DYNAMIC size/memsz invalid")
+	}
+	rawDyn := soBytes[int(ptDynamic.pOffset):int(ptDynamic.pOffset+ptDynamic.pFilesz)]
+	mappedDyn, err := elfMapVaddr(soBytes, ptLoads, ptDynamic.pVaddr, ptDynamic.pFilesz, "PT_DYNAMIC")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if !bytes.Equal(mappedDyn, rawDyn) {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_DYNAMIC file slice disagrees with PT_LOAD view")
+	}
+
+	dtVals := make(map[int64]uint64)
+	sawDtNull := false
+	for cur := 0; cur+16 <= len(rawDyn); cur += 16 {
+		tag := int64(binary.LittleEndian.Uint64(rawDyn[cur : cur+8]))
+		val := binary.LittleEndian.Uint64(rawDyn[cur+8 : cur+16])
+		if tag == elfDtNull {
+			sawDtNull = true
+			break
+		}
+		switch tag {
+		case elfDtHash, elfDtStrtab, elfDtSymtab, elfDtStrsz, elfDtSyment, elfDtSoname:
+			if _, dup := dtVals[tag]; dup {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("duplicate DT tag %d", tag))
+			}
+			dtVals[tag] = val
+		case elfDtFlags:
+			if (val & elfDfTextrel) != 0 {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "forbidden DF_TEXTREL in DT_FLAGS")
+			}
+			if _, dup := dtVals[tag]; dup {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "duplicate DT_FLAGS")
+			}
+			dtVals[tag] = val
+		default:
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("forbidden PT_DYNAMIC tag %d", tag))
+		}
+	}
+	if !sawDtNull {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_DYNAMIC missing DT_NULL")
+	}
+	if dtVals[elfDtSyment] != elf64SymSize {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "DT_SYMENT != 24")
+	}
+	dtHash, okH := dtVals[elfDtHash]
+	dtStrtab, okS := dtVals[elfDtStrtab]
+	dtSymtab, okY := dtVals[elfDtSymtab]
+	dtStrsz, okZ := dtVals[elfDtStrsz]
+	if !okH || !okS || !okY || !okZ || dtStrsz == 0 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "PT_DYNAMIC missing required DT_* entry")
+	}
+
+	dynstr, err := elfMapVaddr(soBytes, ptLoads, dtStrtab, dtStrsz, "DT_STRTAB")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	if dynstr[0] != 0 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "DT_STRTAB must begin with NUL")
+	}
+	hashHdr, err := elfMapVaddr(soBytes, ptLoads, dtHash, 8, "DT_HASH")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	nbucket := binary.LittleEndian.Uint32(hashHdr[0:4])
+	nchain := binary.LittleEndian.Uint32(hashHdr[4:8])
+	if nbucket == 0 || nchain < 2 || nchain > maxNpkgDynsymEntries {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("invalid DT_HASH nbucket=%d nchain=%d", nbucket, nchain))
+	}
+	hashBytes := (uint64(nbucket) + uint64(nchain) + 2) * 4
+	hashTbl, err := elfMapVaddr(soBytes, ptLoads, dtHash, hashBytes, "DT_HASH")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	for i := 0; i < int(nbucket)+int(nchain); i++ {
+		v := binary.LittleEndian.Uint32(hashTbl[8+i*4 : 12+i*4])
+		if v >= nchain {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("DT_HASH entry %d index %d >= %d", i, v, nchain))
+		}
+	}
+	dynsym, err := elfMapVaddr(soBytes, ptLoads, dtSymtab, uint64(nchain)*elf64SymSize, "DT_SYMTAB")
+	if err != nil {
+		return nil, 0, nil, err
+	}
+	for i := 0; i < 24; i++ {
+		if dynsym[i] != 0 {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "STN_UNDEF dynsym[0] must be zero")
+		}
+	}
+
+	type span struct{ s, e int }
+	var funcRanges []span
+	exported := make(map[string]exportedElfSym)
+	for idx := uint32(1); idx < nchain; idx++ {
+		base := int(idx) * 24
+		stName := binary.LittleEndian.Uint32(dynsym[base : base+4])
+		stInfo := dynsym[base+4]
+		stShndx := binary.LittleEndian.Uint16(dynsym[base+6 : base+8])
+		stValue := binary.LittleEndian.Uint64(dynsym[base+8 : base+16])
+		stSize := binary.LittleEndian.Uint64(dynsym[base+16 : base+24])
+		stBind := stInfo >> 4
+		stType := stInfo & 0xf
+		if stType == elfSttGnuIfunc {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "forbidden STT_GNU_IFUNC")
+		}
+		symStr, err := elfReadCstr(dynstr, stName)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		if stShndx == 0 || stShndx >= elfShnLoreserve {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("forbidden st_shndx 0x%x", stShndx))
+		}
+		if stType == elfSttFunc {
+			if stBind != elfStbGlobal || symStr == "" {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "STT_FUNC must be named STB_GLOBAL")
+			}
+			if stSize == 0 || stSize > maxNpkgTextBytes {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "invalid STT_FUNC st_size")
+			}
+			symEnd := stValue + stSize
+			if symEnd < stValue || stValue < ex.pVaddr || symEnd > execEndVaddr {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "STT_FUNC outside PF_X")
+			}
+			if _, dup := exported[symStr]; dup {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("duplicate STT_FUNC `%s`", symStr))
+			}
+			foundIdx, found, err := elfLookupSysvHash(hashTbl, nbucket, nchain, dynsym, dynstr, symStr)
+			if err != nil {
+				return nil, 0, nil, err
+			}
+			if !found || foundIdx != idx {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("DT_HASH mismatch for `%s`", symStr))
+			}
+			relS := int(stValue - ex.pVaddr)
+			relE := int(symEnd - ex.pVaddr)
+			funcRanges = append(funcRanges, span{relS, relE})
+			exported[symStr] = exportedElfSym{
+				sliceB3: Blake3_256(execSlice[relS:relE]),
+				size:    stSize,
+				vaddr:   stValue,
+			}
+		} else if stValue >= ex.pVaddr && stValue < execEndVaddr {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "non-STT_FUNC symbol inside PF_X")
+		}
+	}
+
+	if len(funcRanges) == 0 {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", "no exported STT_FUNC symbols")
+	}
+	sort.Slice(funcRanges, func(i, j int) bool {
+		if funcRanges[i].s != funcRanges[j].s {
+			return funcRanges[i].s < funcRanges[j].s
+		}
+		return funcRanges[i].e < funcRanges[j].e
+	})
+	var merged []span
+	for _, r := range funcRanges {
+		if len(merged) > 0 && r.s <= merged[len(merged)-1].e {
+			if r.e > merged[len(merged)-1].e {
+				merged[len(merged)-1].e = r.e
+			}
+		} else {
+			merged = append(merged, r)
+		}
+	}
+	cursor := 0
+	for _, r := range merged {
+		gap := r.s - cursor
+		if gap > maxNpkgExecPaddingBytes {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("PF_X unverified gap (%d B)", gap))
+		}
+		for i := cursor; i < r.s; i++ {
+			if execSlice[i] != 0xcc && execSlice[i] != 0x90 {
+				return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("PF_X non-pad gap byte at %d", i))
+			}
+		}
+		cursor = r.e
+	}
+	trailing := len(execSlice) - cursor
+	if trailing > maxNpkgExecPaddingBytes {
+		return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("PF_X trailing unverified bytes (%d B)", trailing))
+	}
+	for i := cursor; i < len(execSlice); i++ {
+		if execSlice[i] != 0xcc && execSlice[i] != 0x90 {
+			return nil, 0, nil, newErr("E_NPKG_ELF_INVALID", fmt.Sprintf("PF_X non-pad trailing byte at %d", i))
+		}
+	}
+	return execSlice, ex.pVaddr, exported, nil
+}
+
+func verifyFatSliceExecBinding(pkg *StructuralPackage, selectedSlice *FatSlice, selectedSymbols []Symbol, targetIsa string) error {
+	if len(selectedSymbols) == 0 {
+		return newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("fat multi-ISA .npkg has 0 symbols for targetIsa `%s`", targetIsa))
+	}
+	slicePayload := selectedSlice.PayloadBytes
+	if len(slicePayload) >= 4 && bytes.Equal(slicePayload[0:4], elfMagic[:]) {
+		_, _, exported, err := auditElf64EtDyn(slicePayload)
+		if err != nil {
+			return err
+		}
+		seen := make(map[string]struct{}, len(selectedSymbols))
+		for _, sym := range selectedSymbols {
+			elfSym, ok := exported[sym.Name]
+			if !ok {
+				return newErr("E_NPKG_SYMTAB_MISMATCH", fmt.Sprintf("fat symtab `%s` missing from slice ELF .dynsym", sym.Name))
+			}
+			codeSlice := pkg.ExecText[sym.ExecOffset : sym.ExecOffset+sym.SizeBytes]
+			if uint64(sym.SizeBytes) != elfSym.size || !ctEq32(Blake3_256(codeSlice), elfSym.sliceB3) {
+				return newErr("E_NPKG_EXEC_TEXT_MISMATCH", fmt.Sprintf("fat exec_text `%s` disagrees with slice ELF PF_X", sym.Name))
+			}
+			seen[sym.Name] = struct{}{}
+		}
+		if len(seen) != len(exported) {
+			return newErr("E_NPKG_SYMTAB_MISMATCH", "fat slice ELF .dynsym count disagrees with targetIsa symtab")
+		}
+		return nil
+	}
+
+	type span struct{ s, e int }
+	spans := make([]span, 0, len(selectedSymbols))
+	for _, s := range selectedSymbols {
+		spans = append(spans, span{int(s.ExecOffset), int(s.ExecOffset + s.SizeBytes)})
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if spans[i].s != spans[j].s {
+			return spans[i].s < spans[j].s
+		}
+		return spans[i].e < spans[j].e
+	})
+	baseOff := spans[0].s
+	maxEnd := 0
+	for _, sp := range spans {
+		if sp.e > maxEnd {
+			maxEnd = sp.e
+		}
+	}
+	if !bytes.Equal(pkg.ExecText[baseOff:maxEnd], slicePayload) {
+		return newErr("E_NPKG_EXEC_TEXT_MISMATCH", "fat raw ISA exec_text disagrees with NFAT slice payload")
+	}
+	cursor := baseOff
+	for _, sp := range spans {
+		if sp.s > cursor {
+			return newErr("E_NPKG_EXEC_TEXT_MISMATCH", "uncovered gap inside fat raw ISA slice")
+		}
+		if sp.e > cursor {
+			cursor = sp.e
+		}
+	}
+	if cursor != maxEnd {
+		return newErr("E_NPKG_EXEC_TEXT_MISMATCH", "uncovered tail inside fat raw ISA slice")
+	}
+	return nil
+}
+
+func verifySingleIsaElfBinding(pkg *StructuralPackage) error {
+	if (pkg.Flags & NpkgFlagElfDyn) == 0 {
+		return newErr("E_NPKG_UNSUPPORTED_ELF_KIND", "single-ISA .npkg verification requires FLAG_ELF_DYN shared library payload")
+	}
+	pfXBytes, pfXVaddr, exported, err := auditElf64EtDyn(pkg.Payload)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(pkg.ExecText, pfXBytes) {
+		return newErr("E_NPKG_EXEC_TEXT_MISMATCH", ".npkg exec_text disagrees with ELF64 loader-view PF_X")
+	}
+	if pkg.MetadataTextVaddr != nil && *pkg.MetadataTextVaddr != pfXVaddr {
+		return newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata text_vaddr (0x%x) != ELF64 PF_X p_vaddr (0x%x)", *pkg.MetadataTextVaddr, pfXVaddr))
+	}
+	if len(pkg.Symbols) == 0 || len(pkg.Symbols) != len(exported) {
+		return newErr("E_NPKG_SYMTAB_MISMATCH", fmt.Sprintf(".npkg symtab count (%d) != ELF64 .dynsym count (%d)", len(pkg.Symbols), len(exported)))
+	}
+	for _, sym := range pkg.Symbols {
+		elfSym, ok := exported[sym.Name]
+		if !ok {
+			return newErr("E_NPKG_SYMTAB_MISMATCH", fmt.Sprintf(".npkg symtab `%s` not exported in ELF64 .dynsym", sym.Name))
+		}
+		if uint64(sym.ExecOffset) != elfSym.vaddr-pfXVaddr || uint64(sym.SizeBytes) != elfSym.size {
+			return newErr("E_NPKG_SYMTAB_MISMATCH", fmt.Sprintf(".npkg symtab `%s` offset/size disagrees with ELF64 .dynsym", sym.Name))
+		}
+		codeSlice := pkg.ExecText[sym.ExecOffset : sym.ExecOffset+sym.SizeBytes]
+		if !ctEq32(Blake3_256(codeSlice), elfSym.sliceB3) {
+			return newErr("E_NPKG_EXEC_TEXT_MISMATCH", fmt.Sprintf(".npkg exec_text slice for `%s` disagrees with ELF64 PF_X", sym.Name))
+		}
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -870,20 +1429,20 @@ func rejectDuplicateJSONKeysWithCodes(raw []byte, dupCode, invalidCode string) e
 	return nil
 }
 
-func validateNpkgMetadataJSON(metadataSlice []byte, specID, contractID, abiID [32]byte) error {
+func validateNpkgMetadataJSON(metadataSlice []byte, specID, contractID, abiID [32]byte) (*uint64, error) {
 	if !utf8.Valid(metadataSlice) {
-		return newErr("E_NPKG_INVALID_METADATA", "metadata section is not valid UTF-8")
+		return nil, newErr("E_NPKG_INVALID_METADATA", "metadata section is not valid UTF-8")
 	}
 	if err := rejectDuplicateJSONKeysWithCodes(metadataSlice, "E_NPKG_METADATA_DUPLICATE_KEY", "E_NPKG_INVALID_METADATA"); err != nil {
-		return err
+		return nil, err
 	}
 	trimmed := bytes.TrimSpace(metadataSlice)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return newErr("E_NPKG_INVALID_METADATA", "metadata JSON root must be an object")
+		return nil, newErr("E_NPKG_INVALID_METADATA", "metadata JSON root must be an object")
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal(metadataSlice, &fields); err != nil {
-		return newErr("E_NPKG_INVALID_METADATA", fmt.Sprintf("metadata JSON decode error: %v", err))
+		return nil, newErr("E_NPKG_INVALID_METADATA", fmt.Sprintf("metadata JSON decode error: %v", err))
 	}
 	idChecks := []struct {
 		name string
@@ -896,27 +1455,29 @@ func validateNpkgMetadataJSON(metadataSlice []byte, specID, contractID, abiID [3
 	for _, chk := range idChecks {
 		rawVal, ok := fields[chk.name]
 		if !ok {
-			return newErr("E_NPKG_INVALID_METADATA", fmt.Sprintf("metadata missing required `%s` field", chk.name))
+			return nil, newErr("E_NPKG_INVALID_METADATA", fmt.Sprintf("metadata missing required `%s` field", chk.name))
 		}
 		var s string
 		if err := json.Unmarshal(rawVal, &s); err != nil {
-			return newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata `%s` must be a string", chk.name))
+			return nil, newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata `%s` must be a string", chk.name))
 		}
 		parsed, err := decodeLowerHex32WithCode(s, "metadata."+chk.name, "E_NPKG_METADATA_ID_MISMATCH")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if !ctEq32(parsed, chk.want) {
-			return newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata `%s` disagrees with .npkg header", chk.name))
+			return nil, newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata `%s` disagrees with .npkg header", chk.name))
 		}
 	}
+	var textVaddr *uint64
 	if rawTV, ok := fields["text_vaddr"]; ok && string(bytes.TrimSpace(rawTV)) != "null" {
 		var tv uint64
 		if err := json.Unmarshal(rawTV, &tv); err != nil {
-			return newErr("E_NPKG_INVALID_METADATA", "metadata `text_vaddr` must be an unsigned integer")
+			return nil, newErr("E_NPKG_INVALID_METADATA", "metadata `text_vaddr` must be an unsigned integer")
 		}
+		textVaddr = &tv
 	}
-	return nil
+	return textVaddr, nil
 }
 
 // ComputeSymbolReceiptBundleBlake3 computes the canonical `noble-symbol-receipt-bundle-digest/v1` digest.
@@ -1220,6 +1781,12 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 	}
 
 	expectedSoB3 := pkg.ArtifactBlake3
+	selectedSymbols := make([]Symbol, 0, len(pkg.Symbols))
+	for _, s := range pkg.Symbols {
+		if targetIsa == "" || s.Isa == targetIsa {
+			selectedSymbols = append(selectedSymbols, s)
+		}
+	}
 	if pkg.IsFatMultiIsa {
 		if targetIsa == "" {
 			return nil, newErr("E_NPKG_TARGET_ISA_REQUIRED", "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification")
@@ -1228,31 +1795,35 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 		if !ok {
 			return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("fat multi-ISA .npkg does not contain NFAT slice for targetIsa `%s`", targetIsa))
 		}
-		expectedSoB3 = selectedSlice.ArtifactBlake3
-	} else if targetIsa != "" {
-		if len(pkg.Symbols) == 0 {
-			return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("single-ISA .npkg does not match requested targetIsa `%s`", targetIsa))
+		if err := verifyFatSliceExecBinding(pkg, selectedSlice, selectedSymbols, targetIsa); err != nil {
+			return nil, err
 		}
-		for _, s := range pkg.Symbols {
-			if s.Isa != targetIsa {
+		expectedSoB3 = selectedSlice.ArtifactBlake3
+	} else {
+		if targetIsa != "" {
+			if len(pkg.Symbols) == 0 {
 				return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("single-ISA .npkg does not match requested targetIsa `%s`", targetIsa))
 			}
+			for _, s := range pkg.Symbols {
+				if s.Isa != targetIsa {
+					return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("single-ISA .npkg does not match requested targetIsa `%s`", targetIsa))
+				}
+			}
+		}
+		if err := verifySingleIsaElfBinding(pkg); err != nil {
+			return nil, err
 		}
 	}
 
 	selectedByName := make(map[string]Symbol, len(parsed.Symbols))
-	selectedCount := 0
-	for _, s := range pkg.Symbols {
-		if targetIsa == "" || s.Isa == targetIsa {
-			selectedCount++
-			if _, ok := parsed.Symbols[s.Name]; !ok {
-				return nil, newErr("E_NPKG_PINNED_SPEC_MISSING", fmt.Sprintf("exported .npkg symbol `%s` is missing from pinned spec manifest", s.Name))
-			}
-			selectedByName[s.Name] = s
+	for _, s := range selectedSymbols {
+		if _, ok := parsed.Symbols[s.Name]; !ok {
+			return nil, newErr("E_NPKG_PINNED_SPEC_MISSING", fmt.Sprintf("exported .npkg symbol `%s` is missing from pinned spec manifest", s.Name))
 		}
+		selectedByName[s.Name] = s
 	}
-	if selectedCount != len(parsed.Symbols) {
-		return nil, newErr("E_NPKG_PINNED_SPEC_MISSING", fmt.Sprintf(".npkg exports %d symbol(s) for isa=%s but manifest pins %d (exact symbol-set bijection required)", selectedCount, targetIsa, len(parsed.Symbols)))
+	if len(selectedSymbols) != len(parsed.Symbols) {
+		return nil, newErr("E_NPKG_PINNED_SPEC_MISSING", fmt.Sprintf(".npkg exports %d symbol(s) for isa=%s but manifest pins %d (exact symbol-set bijection required)", len(selectedSymbols), targetIsa, len(parsed.Symbols)))
 	}
 
 	pinnedNames := make([]string, 0, len(parsed.Symbols))

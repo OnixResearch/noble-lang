@@ -121,6 +121,125 @@ function buildDemoSymbolReceiptBundle(
   return { bytes: enc.encode(JSON.stringify(bundle)), bundleB3Hex };
 }
 
+function sysvHash(name: Uint8Array): number {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) {
+    h = (((h << 4) >>> 0) + name[i]) >>> 0;
+    const g = (h & 0xf0000000) >>> 0;
+    if (g !== 0) h = (h ^ (g >>> 24)) >>> 0;
+    h = (h & (~g >>> 0)) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function buildCompactEtDyn(entries: Array<[string, Uint8Array]>): Uint8Array {
+  const enc = new TextEncoder();
+  const textFoff = 0x240;
+  const textVaddr = 0x1240;
+  let textLen = 0;
+  for (const [, code] of entries) textLen += code.length;
+  const text = new Uint8Array(textLen);
+  const layout: Array<[string, number, number]> = [];
+  let tcur = 0;
+  for (const [name, code] of entries) {
+    layout.push([name, textVaddr + tcur, code.length]);
+    text.set(code, tcur);
+    tcur += code.length;
+  }
+  const strParts: Uint8Array[] = [new Uint8Array([0])];
+  const strOffs: number[] = [];
+  let dynstrLen = 1;
+  for (const [name] of layout) {
+    strOffs.push(dynstrLen);
+    const nb = enc.encode(name);
+    strParts.push(nb, new Uint8Array([0]));
+    dynstrLen += nb.length + 1;
+  }
+  const dynstr = new Uint8Array(dynstrLen);
+  let scur = 0;
+  for (const p of strParts) {
+    dynstr.set(p, scur);
+    scur += p.length;
+  }
+  const nsyms = 1 + layout.length;
+  const dynsym = new Uint8Array(nsyms * 24);
+  const sdv = new DataView(dynsym.buffer);
+  layout.forEach(([, va, sz], idx) => {
+    const b = (idx + 1) * 24;
+    sdv.setUint32(b, strOffs[idx], true);
+    dynsym[b + 4] = 0x12;
+    sdv.setUint16(b + 6, 1, true);
+    sdv.setBigUint64(b + 8, BigInt(va), true);
+    sdv.setBigUint64(b + 16, BigInt(sz), true);
+  });
+  const nbucket = 5;
+  const buckets = new Uint32Array(nbucket);
+  const chains = new Uint32Array(nsyms);
+  layout.forEach(([name], idx) => {
+    const b = sysvHash(enc.encode(name)) % nbucket;
+    chains[idx + 1] = buckets[b];
+    buckets[b] = idx + 1;
+  });
+  const hashBuf = new Uint8Array((2 + nbucket + nsyms) * 4);
+  const hdv = new DataView(hashBuf.buffer);
+  hdv.setUint32(0, nbucket, true);
+  hdv.setUint32(4, nsyms, true);
+  for (let i = 0; i < nbucket; i++) hdv.setUint32(8 + i * 4, buckets[i], true);
+  for (let i = 0; i < nsyms; i++) hdv.setUint32(8 + (nbucket + i) * 4, chains[i], true);
+
+  const phoff = 64;
+  const hashOff = alignUp(phoff + 4 * 56, 8);
+  const dynsymOff = alignUp(hashOff + hashBuf.length, 8);
+  const dynstrOff = alignUp(dynsymOff + dynsym.length, 8);
+  const dynamicOff = alignUp(dynstrOff + dynstr.length, 8);
+  const dynEntries: Array<[bigint, bigint]> = [
+    [4n, BigInt(hashOff)],
+    [5n, BigInt(dynstrOff)],
+    [6n, BigInt(dynsymOff)],
+    [10n, BigInt(dynstr.length)],
+    [11n, 24n],
+    [0n, 0n],
+  ];
+  const dynSz = dynEntries.length * 16;
+  const roSz = dynamicOff + dynSz;
+  const img = new Uint8Array(textFoff + text.length);
+  const dv = new DataView(img.buffer);
+  img.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1], 0);
+  dv.setUint16(16, 3, true);
+  dv.setUint16(18, 62, true);
+  dv.setUint32(20, 1, true);
+  dv.setBigUint64(32, BigInt(phoff), true);
+  dv.setUint16(52, 64, true);
+  dv.setUint16(54, 56, true);
+  dv.setUint16(56, 4, true);
+  const phdrs: Array<[number, number, number, number, number, number]> = [
+    [1, 4, 0, 0, roSz, 0x1000],
+    [1, 5, textFoff, textVaddr, text.length, 0x1000],
+    [2, 4, dynamicOff, dynamicOff, dynSz, 8],
+    [0x6474e551, 6, 0, 0, 0, 16],
+  ];
+  phdrs.forEach(([pt, pf, po, pv, ps, pa], idx) => {
+    const b = phoff + idx * 56;
+    dv.setUint32(b, pt, true);
+    dv.setUint32(b + 4, pf, true);
+    dv.setBigUint64(b + 8, BigInt(po), true);
+    dv.setBigUint64(b + 16, BigInt(pv), true);
+    dv.setBigUint64(b + 24, BigInt(pv), true);
+    dv.setBigUint64(b + 32, BigInt(ps), true);
+    dv.setBigUint64(b + 40, BigInt(ps), true);
+    dv.setBigUint64(b + 48, BigInt(pa), true);
+  });
+  img.set(hashBuf, hashOff);
+  img.set(dynsym, dynsymOff);
+  img.set(dynstr, dynstrOff);
+  dynEntries.forEach(([tag, val], idx) => {
+    dv.setBigInt64(dynamicOff + idx * 16, tag, true);
+    dv.setBigUint64(dynamicOff + idx * 16 + 8, val, true);
+  });
+  img.set(text, textFoff);
+  return img;
+}
+
 function buildDemoNpkgV2(opts?: {
   extraX86Symbol?: boolean;
   withValidWitness?: boolean;
@@ -144,16 +263,18 @@ function buildDemoNpkgV2(opts?: {
     makeSymtabEntry("noble_add_u32", 0, x86Code.length, 0, "x86_64-baseline"),
     makeSymtabEntry("noble_add_u32", NPKG_PAGE_SIZE, armCode.length, 0, "aarch64-neon"),
   ];
+  const x86ElfEntries: Array<[string, Uint8Array]> = [["noble_add_u32", x86Code]];
   if (extraX86) {
     symList.push(makeSymtabEntry("smuggled_extra_fn", 16, x86Extra.length, 0, "x86_64-baseline"));
+    x86ElfEntries.push(["smuggled_extra_fn", x86Extra]);
   }
   const symtab = new Uint8Array(symList.length * NPKG_SYMTAB_ENTRY_SIZE);
   symList.forEach((s, idx) => symtab.set(s, idx * NPKG_SYMTAB_ENTRY_SIZE));
 
-  const x86Slice = enc.encode("\x7fELF-noble-bun-x86_64-baseline");
+  const x86Slice = buildCompactEtDyn(x86ElfEntries);
   const nfat = buildNfatPayload([
     [3, x86Slice],
-    [4, enc.encode("\x7fELF-noble-bun-aarch64-neon")],
+    [4, armCode],
   ]);
 
   const specId = blake3_256(enc.encode("noble-sdk-bun/add_u32/spec"));

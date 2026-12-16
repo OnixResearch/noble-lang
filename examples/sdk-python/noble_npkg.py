@@ -283,6 +283,7 @@ class NpkgStructuralPackage:
     exec_text: bytes
     payload: bytes
     metadata_bytes: bytes
+    metadata_text_vaddr: Optional[int]
     witness_bytes: bytes
     symbols: Tuple[NpkgSymbol, ...]
     fat_slices: Tuple[NpkgFatSlice, ...]
@@ -492,6 +493,17 @@ def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
         raise NpkgError("E_NPKG_FLAG_MISMATCH", "header section flags disagree with section lengths")
     if exec_text_len == 0 or (exec_text_off % NPKG_PAGE_SIZE) != 0:
         raise NpkgError("E_NPKG_UNALIGNED", "exec_text empty or not 4096-byte aligned")
+    if symtab_count > 0 and symtab_off != NPKG_HEADER_SIZE:
+        raise NpkgError(
+            "E_NPKG_UNALIGNED",
+            f"non-empty symtab must start at {NPKG_HEADER_SIZE}, got {symtab_off}",
+        )
+    if (metadata_off % 8) != 0:
+        raise NpkgError("E_NPKG_UNALIGNED", f"metadata_off 0x{metadata_off:x} not 8-byte aligned")
+    if witness_len > 0 and (witness_off % 8) != 0:
+        raise NpkgError("E_NPKG_UNALIGNED", f"witness_off 0x{witness_off:x} not 8-byte aligned")
+    if approval_len > 0 and (approval_off % 8) != 0:
+        raise NpkgError("E_NPKG_UNALIGNED", f"approval_off 0x{approval_off:x} not 8-byte aligned")
 
     symtab_len = symtab_count * symtab_entry_size
     symtab_slice = _checked_slice(npkg_bytes, symtab_off, symtab_len, "symtab")
@@ -528,7 +540,8 @@ def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
     if not hmac.compare_digest(artifact_b3, payload_b3):
         raise NpkgError("E_NPKG_ARTIFACT_HASH_MISMATCH", "header artifact_blake3 != payload_blake3")
 
-    _validate_npkg_metadata_json(metadata_slice, spec_id, contract_id, abi_id)
+    meta_obj = _validate_npkg_metadata_json(metadata_slice, spec_id, contract_id, abi_id)
+    metadata_text_vaddr = meta_obj.get("text_vaddr")
 
     symbols: List[NpkgSymbol] = []
     seen_single = set()
@@ -580,10 +593,416 @@ def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
         exec_text=exec_text_slice,
         payload=payload_slice,
         metadata_bytes=metadata_slice,
+        metadata_text_vaddr=metadata_text_vaddr,
         witness_bytes=witness_slice,
         symbols=tuple(symbols),
         fat_slices=fat_slices,
     )
+
+
+# ---------------------------------------------------------------------------
+# ELF64 ET_DYN Loader-View Auditor & NFAT / Single-ISA exec_text Binding
+# ---------------------------------------------------------------------------
+
+_ELF_MAGIC = b"\x7fELF"
+_ELFCLASS64 = 2
+_ELFDATA2LSB = 1
+_EV_CURRENT = 1
+_ET_DYN = 3
+_EM_X86_64 = 62
+_ELF64_EHDR_SIZE = 64
+_ELF64_PHENTSIZE = 56
+_ELF64_SYM_SIZE = 24
+_PT_LOAD = 1
+_PT_DYNAMIC = 2
+_PT_INTERP = 3
+_PT_TLS = 7
+_PT_GNU_STACK = 0x6474E551
+_PF_X = 1
+_PF_W = 2
+_PF_R = 4
+_DT_NULL = 0
+_DT_HASH = 4
+_DT_STRTAB = 5
+_DT_SYMTAB = 6
+_DT_STRSZ = 10
+_DT_SYMENT = 11
+_DT_SONAME = 14
+_DT_FLAGS = 30
+_DF_TEXTREL = 0x4
+_STB_GLOBAL = 1
+_STT_FUNC = 2
+_STT_GNU_IFUNC = 10
+_SHN_LORESERVE = 0xFF00
+_MAX_NPKG_TEXT_BYTES = 262_144
+_MAX_NPKG_EXEC_PADDING_BYTES = 63
+_MAX_NPKG_DYNSYM_ENTRIES = 65_536
+
+
+def _elf_sysv_hash(name: bytes) -> int:
+    h = 0
+    for b in name:
+        h = ((h << 4) + b) & 0xFFFFFFFF
+        g = h & 0xF0000000
+        if g != 0:
+            h ^= g >> 24
+        h &= (~g) & 0xFFFFFFFF
+    return h
+
+
+def _elf_read_cstr(dynstr: bytes, off: int) -> str:
+    if off < 0 or off >= len(dynstr):
+        raise NpkgError("E_NPKG_ELF_INVALID", f"st_name 0x{off:x} OOB in DT_STRTAB")
+    nul = dynstr.find(0, off)
+    if nul == -1:
+        raise NpkgError("E_NPKG_ELF_INVALID", "unterminated string in DT_STRTAB")
+    try:
+        return dynstr[off:nul].decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise NpkgError("E_NPKG_ELF_INVALID", f"non-UTF8 symbol in DT_STRTAB: {exc}") from exc
+
+
+def _elf_map_vaddr(
+    so_bytes: bytes,
+    pt_loads: List[Tuple[int, int, int, int, int]],
+    vaddr: int,
+    size: int,
+    label: str,
+) -> bytes:
+    vaddr_end = vaddr + size
+    for p_flags, p_offset, p_vaddr, p_filesz, _p_memsz in pt_loads:
+        if vaddr >= p_vaddr and vaddr_end <= p_vaddr + p_filesz:
+            if (p_flags & _PF_R) == 0 or (p_flags & _PF_X) != 0:
+                raise NpkgError(
+                    "E_NPKG_ELF_INVALID",
+                    f"covering PT_LOAD for {label} has invalid flags 0x{p_flags:x}",
+                )
+            mapped_off = p_offset + (vaddr - p_vaddr)
+            if mapped_off + size > len(so_bytes):
+                raise NpkgError("E_NPKG_ELF_INVALID", f"{label} mapped slice OOB")
+            return so_bytes[mapped_off : mapped_off + size]
+    raise NpkgError(
+        "E_NPKG_ELF_INVALID",
+        f"{label} range [0x{vaddr:x}, 0x{vaddr_end:x}) not file-backed by any PT_LOAD",
+    )
+
+
+def _elf_lookup_sysv_hash(
+    hash_tbl: bytes,
+    nbucket: int,
+    nchain: int,
+    dynsym: bytes,
+    dynstr: bytes,
+    target: str,
+) -> Optional[int]:
+    bucket_idx = _elf_sysv_hash(target.encode("utf-8")) % nbucket
+    chains_base = 8 + nbucket * 4
+    cur = struct.unpack_from("<I", hash_tbl, 8 + bucket_idx * 4)[0]
+    steps = 0
+    while cur != 0:
+        if steps >= nchain or cur >= nchain:
+            raise NpkgError("E_NPKG_ELF_INVALID", f"DT_HASH chain cycle or OOB index {cur}")
+        st_name = struct.unpack_from("<I", dynsym, cur * 24)[0]
+        if _elf_read_cstr(dynstr, st_name) == target:
+            return cur
+        cur = struct.unpack_from("<I", hash_tbl, chains_base + cur * 4)[0]
+        steps += 1
+    return None
+
+
+def _audit_elf64_et_dyn(
+    so_bytes: bytes,
+) -> Tuple[bytes, int, Dict[str, Tuple[bytes, int, int]]]:
+    """Strict ELF64 ET_DYN loader-view + PT_DYNAMIC + .dynsym + PF_X zero-unverified audit."""
+    if len(so_bytes) < _ELF64_EHDR_SIZE or so_bytes[:4] != _ELF_MAGIC:
+        raise NpkgError("E_NPKG_ELF_HEADER", "ELF64 header missing magic or truncated")
+    if so_bytes[4] != _ELFCLASS64 or so_bytes[5] != _ELFDATA2LSB or so_bytes[6] != _EV_CURRENT:
+        raise NpkgError("E_NPKG_ELF_HEADER", "ELF64 header invalid class/endian/version")
+    e_type, e_machine, e_version = struct.unpack_from("<HHI", so_bytes, 16)
+    if e_type != _ET_DYN:
+        raise NpkgError("E_NPKG_ELF_HEADER", f"ELF64 e_type ({e_type}) != ET_DYN ({_ET_DYN})")
+    if e_machine != _EM_X86_64:
+        raise NpkgError(
+            "E_NPKG_ELF_HEADER",
+            f"unsupported ELF64 e_machine ({e_machine}); expected EM_X86_64 ({_EM_X86_64})",
+        )
+    if e_version != _EV_CURRENT:
+        raise NpkgError("E_NPKG_ELF_HEADER", f"ELF64 e_version ({e_version}) != 1")
+    e_phoff = struct.unpack_from("<Q", so_bytes, 32)[0]
+    e_ehsize, e_phentsize, e_phnum = struct.unpack_from("<HHH", so_bytes, 52)
+    if (
+        e_ehsize != _ELF64_EHDR_SIZE
+        or e_phentsize != _ELF64_PHENTSIZE
+        or e_phnum == 0
+        or e_phoff < _ELF64_EHDR_SIZE
+        or e_phoff + e_phnum * _ELF64_PHENTSIZE > len(so_bytes)
+    ):
+        raise NpkgError("E_NPKG_ELF_HEADER", "ELF64 program header table geometry invalid")
+
+    pt_loads: List[Tuple[int, int, int, int, int]] = []
+    page_ranges: List[Tuple[int, int]] = []
+    pt_dynamic_hdr: Optional[Tuple[int, int, int, int]] = None
+    gnu_stack_count = 0
+
+    for idx in range(e_phnum):
+        base = e_phoff + idx * _ELF64_PHENTSIZE
+        p_type, p_flags, p_offset, p_vaddr, _p_paddr, p_filesz, p_memsz, p_align = (
+            struct.unpack_from("<IIQQQQQQ", so_bytes, base)
+        )
+        if p_type == _PT_INTERP:
+            raise NpkgError("E_NPKG_ELF_INVALID", "forbidden PT_INTERP")
+        if p_type == _PT_TLS:
+            raise NpkgError("E_NPKG_ELF_INVALID", "forbidden PT_TLS")
+        if p_type == _PT_GNU_STACK:
+            if (p_flags & _PF_X) != 0:
+                raise NpkgError("E_NPKG_ELF_INVALID", "forbidden executable PT_GNU_STACK")
+            gnu_stack_count += 1
+            continue
+        if p_type == _PT_LOAD:
+            if (p_flags & (_PF_W | _PF_X)) == (_PF_W | _PF_X):
+                raise NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD violates W^X")
+            if p_filesz > p_memsz or p_offset + p_filesz > len(so_bytes):
+                raise NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD file/mem bounds invalid")
+            if p_align < NPKG_PAGE_SIZE or (p_align & (p_align - 1)) != 0:
+                raise NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD p_align invalid")
+            if (p_offset % NPKG_PAGE_SIZE) != (p_vaddr % NPKG_PAGE_SIZE):
+                raise NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD offset/vaddr not 4KiB congruent")
+            if p_memsz > 0:
+                p_start = p_vaddr & ~(NPKG_PAGE_SIZE - 1)
+                p_end = ((p_vaddr + p_memsz + NPKG_PAGE_SIZE - 1) // NPKG_PAGE_SIZE) * NPKG_PAGE_SIZE
+                page_ranges.append((p_start, p_end))
+            pt_loads.append((p_flags, p_offset, p_vaddr, p_filesz, p_memsz))
+        elif p_type == _PT_DYNAMIC:
+            if pt_dynamic_hdr is not None:
+                raise NpkgError("E_NPKG_ELF_INVALID", "multiple PT_DYNAMIC headers")
+            pt_dynamic_hdr = (p_offset, p_vaddr, p_filesz, p_memsz)
+
+    page_ranges.sort()
+    for i in range(1, len(page_ranges)):
+        if page_ranges[i][0] < page_ranges[i - 1][1]:
+            raise NpkgError("E_NPKG_ELF_INVALID", "overlapping PT_LOAD virtual pages")
+
+    if pt_dynamic_hdr is None:
+        raise NpkgError("E_NPKG_ELF_INVALID", "expected exactly 1 PT_DYNAMIC")
+    if gnu_stack_count != 1:
+        raise NpkgError("E_NPKG_ELF_INVALID", "expected exactly 1 non-exec PT_GNU_STACK")
+
+    exec_segs = [s for s in pt_loads if (s[0] & _PF_X) != 0]
+    if len(exec_segs) != 1:
+        raise NpkgError("E_NPKG_ELF_INVALID", f"expected exactly 1 PF_X PT_LOAD, got {len(exec_segs)}")
+    ex_flags, ex_off, ex_vaddr, ex_filesz, ex_memsz = exec_segs[0]
+    if (ex_flags & _PF_W) != 0 or ex_memsz != ex_filesz or ex_filesz == 0:
+        raise NpkgError("E_NPKG_ELF_INVALID", "invalid PF_X PT_LOAD flags or memsz")
+    exec_slice = so_bytes[ex_off : ex_off + ex_filesz]
+    exec_end_vaddr = ex_vaddr + ex_filesz
+
+    dyn_off, dyn_vaddr, dyn_filesz, dyn_memsz = pt_dynamic_hdr
+    if (
+        dyn_memsz != dyn_filesz
+        or dyn_filesz < 16
+        or (dyn_filesz % 16) != 0
+        or dyn_off + dyn_filesz > len(so_bytes)
+    ):
+        raise NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC size/memsz invalid")
+    raw_dyn = so_bytes[dyn_off : dyn_off + dyn_filesz]
+    if _elf_map_vaddr(so_bytes, pt_loads, dyn_vaddr, dyn_filesz, "PT_DYNAMIC") != raw_dyn:
+        raise NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC file slice disagrees with PT_LOAD view")
+
+    dt_vals: Dict[int, int] = {}
+    saw_dt_null = False
+    for cur in range(0, len(raw_dyn), 16):
+        tag, d_val = struct.unpack_from("<qQ", raw_dyn, cur)
+        if tag == _DT_NULL:
+            saw_dt_null = True
+            break
+        if tag in (_DT_HASH, _DT_STRTAB, _DT_SYMTAB, _DT_STRSZ, _DT_SYMENT, _DT_SONAME):
+            if tag in dt_vals:
+                raise NpkgError("E_NPKG_ELF_INVALID", f"duplicate PT_DYNAMIC tag {tag}")
+            dt_vals[tag] = d_val
+        elif tag == _DT_FLAGS and (d_val & _DF_TEXTREL) == 0:
+            if tag in dt_vals:
+                raise NpkgError("E_NPKG_ELF_INVALID", "duplicate DT_FLAGS")
+            dt_vals[tag] = d_val
+        else:
+            raise NpkgError("E_NPKG_ELF_INVALID", f"forbidden PT_DYNAMIC tag {tag}")
+    if not saw_dt_null:
+        raise NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC missing DT_NULL")
+    if dt_vals.get(_DT_SYMENT) != _ELF64_SYM_SIZE:
+        raise NpkgError("E_NPKG_ELF_INVALID", "DT_SYMENT != 24")
+    for req_tag in (_DT_HASH, _DT_STRTAB, _DT_SYMTAB, _DT_STRSZ):
+        if req_tag not in dt_vals:
+            raise NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC missing required DT_* entry")
+    if dt_vals[_DT_STRSZ] == 0:
+        raise NpkgError("E_NPKG_ELF_INVALID", "DT_STRSZ must be > 0")
+
+    dynstr = _elf_map_vaddr(so_bytes, pt_loads, dt_vals[_DT_STRTAB], dt_vals[_DT_STRSZ], "DT_STRTAB")
+    if dynstr[0] != 0:
+        raise NpkgError("E_NPKG_ELF_INVALID", "DT_STRTAB must begin with NUL")
+    hash_hdr = _elf_map_vaddr(so_bytes, pt_loads, dt_vals[_DT_HASH], 8, "DT_HASH")
+    nbucket, nchain = struct.unpack_from("<II", hash_hdr, 0)
+    if nbucket == 0 or not (2 <= nchain <= _MAX_NPKG_DYNSYM_ENTRIES):
+        raise NpkgError("E_NPKG_ELF_INVALID", f"invalid DT_HASH nbucket={nbucket} nchain={nchain}")
+    hash_tbl = _elf_map_vaddr(
+        so_bytes, pt_loads, dt_vals[_DT_HASH], (nbucket + nchain + 2) * 4, "DT_HASH"
+    )
+    for i in range(nbucket + nchain):
+        val = struct.unpack_from("<I", hash_tbl, 8 + i * 4)[0]
+        if val >= nchain:
+            raise NpkgError("E_NPKG_ELF_INVALID", f"DT_HASH entry {i} index {val} >= {nchain}")
+    dynsym = _elf_map_vaddr(
+        so_bytes, pt_loads, dt_vals[_DT_SYMTAB], nchain * _ELF64_SYM_SIZE, "DT_SYMTAB"
+    )
+    if any(b != 0 for b in dynsym[:24]):
+        raise NpkgError("E_NPKG_ELF_INVALID", "STN_UNDEF dynsym[0] must be zero")
+
+    func_ranges: List[Tuple[int, int]] = []
+    exported: Dict[str, Tuple[bytes, int, int]] = {}
+    for idx in range(1, nchain):
+        st_name, st_info, _st_other, st_shndx, st_value, st_size = struct.unpack_from(
+            "<IBBHQQ", dynsym, idx * 24
+        )
+        st_bind = st_info >> 4
+        st_type = st_info & 0xF
+        if st_type == _STT_GNU_IFUNC:
+            raise NpkgError("E_NPKG_ELF_INVALID", "forbidden STT_GNU_IFUNC")
+        sym_str = _elf_read_cstr(dynstr, st_name)
+        if st_shndx == 0 or st_shndx >= _SHN_LORESERVE:
+            raise NpkgError("E_NPKG_ELF_INVALID", f"forbidden st_shndx 0x{st_shndx:x}")
+        if st_type == _STT_FUNC:
+            if st_bind != _STB_GLOBAL or not sym_str:
+                raise NpkgError("E_NPKG_ELF_INVALID", "STT_FUNC must be named STB_GLOBAL")
+            if st_size == 0 or st_size > _MAX_NPKG_TEXT_BYTES:
+                raise NpkgError("E_NPKG_ELF_INVALID", "invalid STT_FUNC st_size")
+            sym_end = st_value + st_size
+            if st_value < ex_vaddr or sym_end > exec_end_vaddr:
+                raise NpkgError("E_NPKG_ELF_INVALID", "STT_FUNC outside PF_X")
+            if sym_str in exported:
+                raise NpkgError("E_NPKG_ELF_INVALID", f"duplicate STT_FUNC `{sym_str}`")
+            if _elf_lookup_sysv_hash(hash_tbl, nbucket, nchain, dynsym, dynstr, sym_str) != idx:
+                raise NpkgError("E_NPKG_ELF_INVALID", f"DT_HASH mismatch for `{sym_str}`")
+            rel_s = st_value - ex_vaddr
+            rel_e = sym_end - ex_vaddr
+            func_ranges.append((rel_s, rel_e))
+            exported[sym_str] = (blake3_256(exec_slice[rel_s:rel_e]), rel_e - rel_s, st_value)
+        elif ex_vaddr <= st_value < exec_end_vaddr:
+            raise NpkgError("E_NPKG_ELF_INVALID", "non-STT_FUNC symbol inside PF_X")
+
+    if not func_ranges:
+        raise NpkgError("E_NPKG_ELF_INVALID", "no exported STT_FUNC symbols")
+    func_ranges.sort()
+    merged: List[Tuple[int, int]] = []
+    for s, e in func_ranges:
+        if merged and s <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+        else:
+            merged.append((s, e))
+    cursor = 0
+    for s, e in merged:
+        gap = s - cursor
+        if gap > _MAX_NPKG_EXEC_PADDING_BYTES or any(b not in (0xCC, 0x90) for b in exec_slice[cursor:s]):
+            raise NpkgError("E_NPKG_ELF_INVALID", f"PF_X unverified gap ({gap} B)")
+        cursor = e
+    trailing = len(exec_slice) - cursor
+    if trailing > _MAX_NPKG_EXEC_PADDING_BYTES or any(b not in (0xCC, 0x90) for b in exec_slice[cursor:]):
+        raise NpkgError("E_NPKG_ELF_INVALID", f"PF_X trailing unverified bytes ({trailing} B)")
+    return exec_slice, ex_vaddr, exported
+
+
+def _verify_fat_slice_exec_binding(
+    pkg: NpkgStructuralPackage,
+    selected_slice: NpkgFatSlice,
+    selected_symbols: Sequence[NpkgSymbol],
+    target_isa: str,
+) -> None:
+    if not selected_symbols:
+        raise NpkgError(
+            "E_NPKG_ISA_SLICE_NOT_FOUND",
+            f"fat multi-ISA .npkg has 0 symbols for target_isa `{target_isa}`",
+        )
+    slice_payload = selected_slice.payload_bytes
+    if slice_payload.startswith(_ELF_MAGIC):
+        _pf_x, _vaddr, elf_exported = _audit_elf64_et_dyn(slice_payload)
+        seen_names = set()
+        for sym in selected_symbols:
+            if sym.name not in elf_exported:
+                raise NpkgError(
+                    "E_NPKG_SYMTAB_MISMATCH",
+                    f"fat symtab `{sym.name}` missing from slice ELF .dynsym",
+                )
+            elf_b3, elf_sz, _elf_va = elf_exported[sym.name]
+            code_slice = pkg.exec_text[sym.exec_offset : sym.exec_offset + sym.size_bytes]
+            if sym.size_bytes != elf_sz or not hmac.compare_digest(blake3_256(code_slice), elf_b3):
+                raise NpkgError(
+                    "E_NPKG_EXEC_TEXT_MISMATCH",
+                    f"fat exec_text `{sym.name}` disagrees with slice ELF PF_X",
+                )
+            seen_names.add(sym.name)
+        if len(seen_names) != len(elf_exported):
+            raise NpkgError(
+                "E_NPKG_SYMTAB_MISMATCH",
+                "fat slice ELF .dynsym count disagrees with target_isa symtab",
+            )
+    else:
+        raw_spans = sorted((s.exec_offset, s.exec_offset + s.size_bytes) for s in selected_symbols)
+        base_off = raw_spans[0][0]
+        max_end = max(e for _, e in raw_spans)
+        if pkg.exec_text[base_off:max_end] != slice_payload:
+            raise NpkgError(
+                "E_NPKG_EXEC_TEXT_MISMATCH",
+                "fat raw ISA exec_text disagrees with NFAT slice payload",
+            )
+        cursor = base_off
+        for s, e in raw_spans:
+            if s > cursor:
+                raise NpkgError(
+                    "E_NPKG_EXEC_TEXT_MISMATCH",
+                    "uncovered gap inside fat raw ISA slice",
+                )
+            cursor = max(cursor, e)
+        if cursor != max_end:
+            raise NpkgError("E_NPKG_EXEC_TEXT_MISMATCH", "uncovered tail inside fat raw ISA slice")
+
+
+def _verify_single_isa_elf_binding(pkg: NpkgStructuralPackage) -> None:
+    if (pkg.flags & NPKG_FLAG_ELF_DYN) == 0:
+        raise NpkgError(
+            "E_NPKG_UNSUPPORTED_ELF_KIND",
+            "single-ISA .npkg verification requires FLAG_ELF_DYN shared library payload",
+        )
+    pf_x_bytes, pf_x_vaddr, elf_exported = _audit_elf64_et_dyn(pkg.payload)
+    if pkg.exec_text != pf_x_bytes:
+        raise NpkgError(
+            "E_NPKG_EXEC_TEXT_MISMATCH",
+            ".npkg exec_text disagrees with ELF64 loader-view PF_X",
+        )
+    if pkg.metadata_text_vaddr is not None and pkg.metadata_text_vaddr != pf_x_vaddr:
+        raise NpkgError(
+            "E_NPKG_METADATA_ID_MISMATCH",
+            f"metadata text_vaddr (0x{pkg.metadata_text_vaddr:x}) != ELF64 PF_X p_vaddr (0x{pf_x_vaddr:x})",
+        )
+    if not pkg.symbols or len(pkg.symbols) != len(elf_exported):
+        raise NpkgError(
+            "E_NPKG_SYMTAB_MISMATCH",
+            f".npkg symtab count ({len(pkg.symbols)}) != ELF64 .dynsym count ({len(elf_exported)})",
+        )
+    for sym in pkg.symbols:
+        if sym.name not in elf_exported:
+            raise NpkgError(
+                "E_NPKG_SYMTAB_MISMATCH",
+                f".npkg symtab `{sym.name}` not exported in ELF64 .dynsym",
+            )
+        elf_b3, elf_sz, elf_va = elf_exported[sym.name]
+        if sym.exec_offset != (elf_va - pf_x_vaddr) or sym.size_bytes != elf_sz:
+            raise NpkgError(
+                "E_NPKG_SYMTAB_MISMATCH",
+                f".npkg symtab `{sym.name}` offset/size disagrees with ELF64 .dynsym",
+            )
+        code_slice = pkg.exec_text[sym.exec_offset : sym.exec_offset + sym.size_bytes]
+        if not hmac.compare_digest(blake3_256(code_slice), elf_b3):
+            raise NpkgError(
+                "E_NPKG_EXEC_TEXT_MISMATCH",
+                f".npkg exec_text slice for `{sym.name}` disagrees with ELF64 PF_X",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -1007,6 +1426,9 @@ def verify_npkg_with_pinned_manifest(
         raise NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest `symbols` map must be non-empty")
 
     expected_so_b3 = pkg.artifact_blake3
+    selected_symbols = [
+        s for s in pkg.symbols if (target_isa is None or s.isa == target_isa)
+    ]
     if pkg.is_fat_multi_isa:
         if target_isa is None:
             raise NpkgError(
@@ -1019,17 +1441,17 @@ def verify_npkg_with_pinned_manifest(
                 "E_NPKG_ISA_SLICE_NOT_FOUND",
                 f"fat multi-ISA .npkg does not contain NFAT slice for target_isa `{target_isa}`",
             )
+        _verify_fat_slice_exec_binding(pkg, selected_slice, selected_symbols, target_isa)
         expected_so_b3 = selected_slice.artifact_blake3
-    elif target_isa is not None:
-        if not pkg.symbols or not all(s.isa == target_isa for s in pkg.symbols):
-            raise NpkgError(
-                "E_NPKG_ISA_SLICE_NOT_FOUND",
-                f"single-ISA .npkg does not match requested target_isa `{target_isa}`",
-            )
+    else:
+        if target_isa is not None:
+            if not pkg.symbols or not all(s.isa == target_isa for s in pkg.symbols):
+                raise NpkgError(
+                    "E_NPKG_ISA_SLICE_NOT_FOUND",
+                    f"single-ISA .npkg does not match requested target_isa `{target_isa}`",
+                )
+        _verify_single_isa_elf_binding(pkg)
 
-    selected_symbols = [
-        s for s in pkg.symbols if (target_isa is None or s.isa == target_isa)
-    ]
     if len(selected_symbols) != len(symbols_obj):
         raise NpkgError(
             "E_NPKG_PINNED_SPEC_MISSING",
@@ -1073,7 +1495,12 @@ def verify_npkg_with_pinned_manifest(
             pin.get("artifact_blake3"), f"symbols.{sym_name}.artifact_blake3"
         )
         exec_offset = pin.get("exec_offset")
-        if not isinstance(exec_offset, int) or isinstance(exec_offset, bool) or exec_offset < 0:
+        if (
+            not isinstance(exec_offset, int)
+            or isinstance(exec_offset, bool)
+            or exec_offset < 0
+            or exec_offset > 0xFFFFFFFF
+        ):
             raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"symbols.{sym_name}.exec_offset must be u32")
 
         sym = selected_by_name.get(sym_name)

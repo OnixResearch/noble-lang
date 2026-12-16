@@ -31,12 +31,17 @@ interface Mutation {
     | "overwrite_metadata_rehash"
     | "truncate"
     | "append_hex"
-    | "overwrite_hex";
+    | "overwrite_hex"
+    | "xor_header_rehash"
+    | "overwrite_hex_rehash_outer_payload"
+    | "overwrite_nfat_slice_hex_rehash";
   offset?: number;
   mask?: number;
   len?: number;
   bytes_hex?: string;
   metadata_json?: string;
+  slice_index?: number;
+  slice_rel_offset?: number;
 }
 
 interface ConformanceVector {
@@ -86,6 +91,13 @@ const ERROR_CLASS_TO_CODES: Record<string, readonly string[]> = {
   length_mismatch: ["E_NPKG_LENGTH_MISMATCH"],
   bad_magic: ["E_NPKG_BAD_MAGIC"],
   padding_tamper: ["E_NPKG_PADDING_TAMPER"],
+  invalid_elf_slice: ["E_NPKG_ELF_HEADER", "E_NPKG_ELF_INVALID"],
+  exec_text_mismatch: ["E_NPKG_EXEC_TEXT_MISMATCH"],
+  duplicate_isa_profile: ["E_NPKG_DUPLICATE_ISA"],
+  overlap: ["E_NPKG_OVERLAP"],
+  invalid_fat: ["E_NPKG_INVALID_FAT"],
+  flag_mismatch: ["E_NPKG_FLAG_MISMATCH"],
+  nonzero_reserved: ["E_NPKG_NONZERO_RESERVED"],
 };
 
 function decodeHex(hex: string): Uint8Array {
@@ -149,19 +161,54 @@ function applyMutation(base: Uint8Array, mutation: Mutation | null, id: string):
       buf.set(patch, mutation.offset!);
       return buf;
     }
+    case "xor_header_rehash": {
+      buf[mutation.offset!] ^= mutation.mask!;
+      buf.set(blake3_256(buf.subarray(0, NPKG_HEADER_HASH_COVERED)), 480);
+      return buf;
+    }
+    case "overwrite_hex_rehash_outer_payload": {
+      const patch = decodeHex(mutation.bytes_hex!);
+      buf.set(patch, mutation.offset!);
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const payOff = Number(dv.getBigUint64(176, true));
+      const payLen = Number(dv.getBigUint64(184, true));
+      const payB3 = blake3_256(buf.subarray(payOff, payOff + payLen));
+      buf.set(payB3, 112);
+      buf.set(payB3, 320);
+      buf.set(blake3_256(buf.subarray(0, NPKG_HEADER_HASH_COVERED)), 480);
+      return buf;
+    }
+    case "overwrite_nfat_slice_hex_rehash": {
+      const sliceIdx = mutation.slice_index!;
+      const relOff = mutation.slice_rel_offset!;
+      const patch = decodeHex(mutation.bytes_hex!);
+      const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+      const payOff = Number(dv.getBigUint64(176, true));
+      const payLen = Number(dv.getBigUint64(184, true));
+      const rec = payOff + 16 + sliceIdx * 64;
+      const sOff = Number(dv.getBigUint64(rec + 8, true));
+      const sLen = Number(dv.getBigUint64(rec + 16, true));
+      buf.set(patch, payOff + sOff + relOff);
+      buf.set(blake3_256(buf.subarray(payOff + sOff, payOff + sOff + sLen)), rec + 32);
+      const payB3 = blake3_256(buf.subarray(payOff, payOff + payLen));
+      buf.set(payB3, 112);
+      buf.set(payB3, 320);
+      buf.set(blake3_256(buf.subarray(0, NPKG_HEADER_HASH_COVERED)), 480);
+      return buf;
+    }
     default:
       throw new Error(`${id}: unsupported mutation kind`);
   }
 }
 
 describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
-  test("executes all 31 positive and adversarial vectors with 0 divergences", () => {
+  test("executes all 44 positive and adversarial vectors with 0 divergences", () => {
     const suite = JSON.parse(
       readFileSync(resolve(SUITE_ROOT, "conformance_vectors.json"), "utf8")
     ) as ConformanceSuite;
     expect(suite.schema).toBe(EXPECTED_SCHEMA);
     expect(suite.known_divergences).toEqual([]);
-    expect(suite.vectors.length).toBeGreaterThanOrEqual(25);
+    expect(suite.vectors.length).toBeGreaterThanOrEqual(40);
 
     let applicableRan = 0;
 
