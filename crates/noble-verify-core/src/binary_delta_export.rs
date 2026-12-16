@@ -22,6 +22,15 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_elf_core::nld1_nfat_core::{
+    parse_nld1_header_envelope, validate_nld1_contiguous_sections, validate_nld1_cursor_advance,
+    validate_nld1_stream_exhaustion, validate_nld1_table_bounds, Nld1CoreError, MAX_NLD1_DECLS,
+    MAX_NLD1_EXPRS, MAX_NLD1_LEVELS, MAX_NLD1_NAMES, MAX_NLD1_STRINGS, MAX_NLD1_WIRE_BYTES,
+    NLD1_HEADER_BYTES as CORE_NLD1_HEADER_BYTES,
+    NLD1_HEADER_PREFIX_BYTES as CORE_NLD1_HEADER_PREFIX_BYTES,
+    NLD1_VERSION as CORE_NLD1_VERSION,
+};
+
 use crate::option_b_dag::{
     is_canonical_decimal_nat, BinderInfo, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind,
     ExportExpr, ExportLevel, ExportLit, ExportRecRule, QuotKind, ReducibilityHint,
@@ -75,6 +84,15 @@ pub const MAX_DELTA_LIST_ITEMS: usize = 16_384;
 
 /// Hard upper bound on name, level, or expression DAG depth.
 pub const MAX_DELTA_RECURSION_DEPTH: usize = 2_048;
+
+const _: () = assert!(NLD1_HEADER_BYTES == CORE_NLD1_HEADER_BYTES);
+const _: () = assert!(NLD1_VERSION == CORE_NLD1_VERSION);
+const _: () = assert!(MAX_DELTA_WIRE_BYTES == MAX_NLD1_WIRE_BYTES);
+const _: () = assert!(MAX_DELTA_DECLS == MAX_NLD1_DECLS as usize);
+const _: () = assert!(MAX_DELTA_STRINGS == MAX_NLD1_STRINGS as usize);
+const _: () = assert!(MAX_DELTA_NAMES == MAX_NLD1_NAMES as usize);
+const _: () = assert!(MAX_DELTA_LEVELS == MAX_NLD1_LEVELS as usize);
+const _: () = assert!(MAX_DELTA_EXPRS == MAX_NLD1_EXPRS as usize);
 
 /// Denial code: header magic does not equal `b"NLD1"`.
 pub const E_DELTA_INVALID_MAGIC: &str = "E_DELTA_INVALID_MAGIC";
@@ -1550,6 +1568,29 @@ pub fn encode_delta_from_text_export(
 // 4. Strict Bounded Zero-Serde Binary Decoder (`NLD1`)
 // ============================================================================
 
+fn map_nld1_core_error(err: Nld1CoreError) -> BinaryDeltaError {
+    let (code, detail) = match err {
+        Nld1CoreError::WireTooLarge => (E_DELTA_LIMIT_EXCEEDED, "delta wire size exceeds cap"),
+        Nld1CoreError::TruncatedHeader => (E_DELTA_TRUNCATED, "delta wire buffer shorter than 96-byte NLD1 header"),
+        Nld1CoreError::BadMagic => (E_DELTA_INVALID_MAGIC, "invalid binary delta magic (expected NLD1)"),
+        Nld1CoreError::UnsupportedVersion => (E_DELTA_UNSUPPORTED_VERSION, "unsupported binary delta version (expected 1)"),
+        Nld1CoreError::NonZeroFlags => (E_DELTA_INVALID_FLAGS, "unsupported non-zero binary delta header flags"),
+        Nld1CoreError::DeclCountExceedsMax => (E_DELTA_LIMIT_EXCEEDED, "delta_decl_count exceeds MAX_DELTA_DECLS"),
+        Nld1CoreError::StringTableExceedsMax => (E_DELTA_LIMIT_EXCEEDED, "string_table_len exceeds MAX_DELTA_STRINGS"),
+        Nld1CoreError::NameTableExceedsMax => (E_DELTA_LIMIT_EXCEEDED, "name_table_len exceeds MAX_DELTA_NAMES"),
+        Nld1CoreError::LevelTableExceedsMax => (E_DELTA_LIMIT_EXCEEDED, "level_table_len exceeds MAX_DELTA_LEVELS"),
+        Nld1CoreError::ExprTableExceedsMax => (E_DELTA_LIMIT_EXCEEDED, "expr_table_len exceeds MAX_DELTA_EXPRS"),
+        Nld1CoreError::SectionOverflow
+        | Nld1CoreError::SectionOutOfBounds
+        | Nld1CoreError::SectionNotContiguous
+        | Nld1CoreError::TruncatedPayload => (E_DELTA_TRUNCATED, "NLD1 payload truncated or non-contiguous"),
+        Nld1CoreError::LengthNotExhausted | Nld1CoreError::TrailingBytes => {
+            (E_DELTA_TRAILING_BYTES, "unexpected trailing byte(s) after NLD1 payload")
+        }
+    };
+    BinaryDeltaError::new(code, detail)
+}
+
 struct WireCursor<'a> {
     bytes: &'a [u8],
     pos: usize,
@@ -1565,40 +1606,21 @@ impl<'a> WireCursor<'a> {
     }
 
     fn read_u8(&mut self) -> Result<u8, BinaryDeltaError> {
+        let end = validate_nld1_cursor_advance(self.pos, 1, self.bytes.len())
+            .map_err(map_nld1_core_error)?;
         let b = self.bytes.get(self.pos).copied().ok_or_else(|| {
             BinaryDeltaError::new(
                 E_DELTA_TRUNCATED,
                 format!("unexpected EOF reading u8 at offset {}", self.pos),
             )
         })?;
-        self.pos = self.pos.saturating_add(1);
+        self.pos = end;
         Ok(b)
     }
 
-    fn read_exact<const N: usize>(&mut self) -> Result<[u8; N], BinaryDeltaError> {
-        let end = self.pos.checked_add(N).ok_or_else(|| {
-            BinaryDeltaError::new(E_DELTA_TRUNCATED, "offset overflow reading fixed bytes")
-        })?;
-        let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
-            BinaryDeltaError::new(
-                E_DELTA_TRUNCATED,
-                format!(
-                    "unexpected EOF reading {N} bytes at offset {} (len={})",
-                    self.pos,
-                    self.bytes.len()
-                ),
-            )
-        })?;
-        let mut out = [0u8; N];
-        out.copy_from_slice(slice);
-        self.pos = end;
-        Ok(out)
-    }
-
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], BinaryDeltaError> {
-        let end = self.pos.checked_add(len).ok_or_else(|| {
-            BinaryDeltaError::new(E_DELTA_TRUNCATED, "offset overflow reading slice")
-        })?;
+        let end = validate_nld1_cursor_advance(self.pos, len, self.bytes.len())
+            .map_err(map_nld1_core_error)?;
         let slice = self.bytes.get(self.pos..end).ok_or_else(|| {
             BinaryDeltaError::new(
                 E_DELTA_TRUNCATED,
@@ -1734,57 +1756,27 @@ pub fn decode_binary_delta_export_with_limit(
     bytes: &[u8],
     max_wire_bytes: usize,
 ) -> Result<BinaryDeltaExport, BinaryDeltaError> {
-    let cap = max_wire_bytes.min(MAX_DELTA_WIRE_BYTES);
-    if bytes.len() > cap {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_LIMIT_EXCEEDED,
-            format!("delta wire size {} exceeds cap {cap}", bytes.len()),
-        ));
-    }
-    if bytes.len() < NLD1_HEADER_BYTES {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_TRUNCATED,
-            format!(
-                "delta wire buffer too short ({} < {NLD1_HEADER_BYTES}-byte NLD1 header)",
-                bytes.len()
-            ),
-        ));
-    }
+    let env = parse_nld1_header_envelope(bytes, max_wire_bytes).map_err(map_nld1_core_error)?;
+    let version = env.version;
+    let flags = env.flags;
+    let base_decl_count = env.base_decl_count;
+    let delta_decl_count = env.delta_decl_count;
+    let string_table_len = env.string_table_len;
+    let name_table_len = env.name_table_len;
+    let level_table_len = env.level_table_len;
+    let expr_table_len = env.expr_table_len;
 
-    let mut cur = WireCursor::new(bytes);
-    let magic = cur.read_exact::<4>()?;
-    if magic != NLD1_MAGIC {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_INVALID_MAGIC,
-            format!("invalid binary delta magic {magic:?} (expected {:?})", NLD1_MAGIC),
-        ));
-    }
-    let version = u16::from_le_bytes(cur.read_exact::<2>()?);
-    if version != NLD1_VERSION {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_UNSUPPORTED_VERSION,
-            format!("unsupported binary delta version {version} (expected {NLD1_VERSION})"),
-        ));
-    }
-    let flags = u16::from_le_bytes(cur.read_exact::<2>()?);
-    if flags != 0 {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_INVALID_FLAGS,
-            format!("unsupported non-zero binary delta header flags 0x{flags:04x}"),
-        ));
-    }
-    let base_closure_blake3 = cur.read_exact::<32>()?;
-    let base_decl_count = u32::from_le_bytes(cur.read_exact::<4>()?);
-    let delta_decl_count = u32::from_le_bytes(cur.read_exact::<4>()?);
-    let string_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
-    let name_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
-    let level_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
-    let expr_table_len = u32::from_le_bytes(cur.read_exact::<4>()?);
-    let delta_payload_blake3 = cur.read_exact::<32>()?;
+    let mut base_closure_blake3 = [0u8; 32];
+    base_closure_blake3.copy_from_slice(&bytes[8..40]);
+    let mut delta_payload_blake3 = [0u8; 32];
+    delta_payload_blake3.copy_from_slice(&bytes[CORE_NLD1_HEADER_PREFIX_BYTES..env.payload_off]);
 
     // Authenticate domain-separated BLAKE3 over header prefix (0..64) + payload (96..) BEFORE
     // allocating any table buffers.
-    let computed_digest = compute_payload_blake3(&bytes[0..64], &bytes[NLD1_HEADER_BYTES..]);
+    let computed_digest = compute_payload_blake3(
+        &bytes[0..CORE_NLD1_HEADER_PREFIX_BYTES],
+        &bytes[env.payload_off..env.total_len],
+    );
     if computed_digest != delta_payload_blake3 {
         return Err(BinaryDeltaError::new(
             E_DELTA_PAYLOAD_HASH_MISMATCH,
@@ -1792,36 +1784,10 @@ pub fn decode_binary_delta_export_with_limit(
         ));
     }
 
-    if (delta_decl_count as usize) > MAX_DELTA_DECLS {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_LIMIT_EXCEEDED,
-            format!("delta_decl_count {delta_decl_count} exceeds MAX_DELTA_DECLS ({MAX_DELTA_DECLS})"),
-        ));
-    }
-    if (string_table_len as usize) > MAX_DELTA_STRINGS {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_LIMIT_EXCEEDED,
-            format!("string_table_len {string_table_len} exceeds MAX_DELTA_STRINGS ({MAX_DELTA_STRINGS})"),
-        ));
-    }
-    if (name_table_len as usize) > MAX_DELTA_NAMES {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_LIMIT_EXCEEDED,
-            format!("name_table_len {name_table_len} exceeds MAX_DELTA_NAMES ({MAX_DELTA_NAMES})"),
-        ));
-    }
-    if (level_table_len as usize) > MAX_DELTA_LEVELS {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_LIMIT_EXCEEDED,
-            format!("level_table_len {level_table_len} exceeds MAX_DELTA_LEVELS ({MAX_DELTA_LEVELS})"),
-        ));
-    }
-    if (expr_table_len as usize) > MAX_DELTA_EXPRS {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_LIMIT_EXCEEDED,
-            format!("expr_table_len {expr_table_len} exceeds MAX_DELTA_EXPRS ({MAX_DELTA_EXPRS})"),
-        ));
-    }
+    validate_nld1_table_bounds(env).map_err(map_nld1_core_error)?;
+
+    let mut cur = WireCursor::new(bytes);
+    cur.pos = env.payload_off;
 
     // 1. Decode string_table
     let mut strings: Vec<String> = Vec::with_capacity((string_table_len as usize).min(cur.remaining()));
@@ -1842,6 +1808,7 @@ pub fn decode_binary_delta_export_with_limit(
         })?;
         strings.push(s.to_string());
     }
+    let strings_end = cur.pos;
 
     // 2. Decode name_table (1-based; strict parent < cur_idx DAG order)
     let mut names: Vec<DeltaNameEntry> = Vec::with_capacity((name_table_len as usize).min(cur.remaining()));
@@ -1898,6 +1865,7 @@ pub fn decode_binary_delta_export_with_limit(
         names.push(entry);
         name_depths.push(depth as u16);
     }
+    let names_end = cur.pos;
 
     // 3. Decode level_table (1-based; strict child < i DAG order)
     let mut levels: Vec<DeltaLevel> = Vec::with_capacity((level_table_len as usize).min(cur.remaining()));
@@ -1971,6 +1939,7 @@ pub fn decode_binary_delta_export_with_limit(
         levels.push(lvl);
         level_depths.push(depth as u16);
     }
+    let levels_end = cur.pos;
 
     // 4. Decode expr_table (0-based; strict child < i DAG order)
     let mut exprs: Vec<DeltaExpr> = Vec::with_capacity((expr_table_len as usize).min(cur.remaining()));
@@ -2154,6 +2123,7 @@ pub fn decode_binary_delta_export_with_limit(
         exprs.push(expr);
         expr_depths.push(depth as u16);
     }
+    let exprs_end = cur.pos;
 
     // 5. Decode delta_decls (rejecting duplicate declaration names)
     let mut decls: Vec<DeltaDecl> = Vec::with_capacity((delta_decl_count as usize).min(cur.remaining()));
@@ -2377,16 +2347,15 @@ pub fn decode_binary_delta_export_with_limit(
             detail,
         });
     }
+    let decls_end = cur.pos;
 
-    if cur.pos != bytes.len() {
-        return Err(BinaryDeltaError::new(
-            E_DELTA_TRAILING_BYTES,
-            format!(
-                "unexpected {} trailing byte(s) after NLD1 payload",
-                bytes.len().saturating_sub(cur.pos)
-            ),
-        ));
-    }
+    validate_nld1_contiguous_sections(
+        env.payload_off,
+        env.total_len,
+        &[strings_end, names_end, levels_end, exprs_end, decls_end],
+    )
+    .map_err(map_nld1_core_error)?;
+    validate_nld1_stream_exhaustion(cur.pos, env.total_len).map_err(map_nld1_core_error)?;
 
     let decoded = BinaryDeltaExport {
         header: BinaryDeltaHeader {

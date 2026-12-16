@@ -22,11 +22,15 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_pcc_elf_core::npkg_header_core::{
-    validate_npkg_file_sections_disjoint, validate_npkg_header_geometry,
-    validate_npkg_v2_slice_entry, NpkgHeaderCoreError,
-};
 use noble_pcc_elf_core::elf64_loader::{read_u32_le, read_u64_le};
+use noble_pcc_elf_core::nld1_nfat_core::{
+    parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
+    NfatCoreError, NfatSliceEntry, MAX_NFAT_SLICES, NFAT_HEADER_BYTES, NFAT_MAGIC,
+    NFAT_RECORD_BYTES, NFAT_SLICE_ALIGN_8,
+};
+use noble_pcc_elf_core::npkg_header_core::{
+    validate_npkg_file_sections_disjoint, validate_npkg_header_geometry, NpkgHeaderCoreError,
+};
 
 use crate::pqc_lms::{
     ct_root_eq, verify_hss_signature, verify_lms_signature, HssPublicKey, HssSignature,
@@ -64,6 +68,11 @@ pub const NPKG_KNOWN_FLAGS_MASK: u32 = NPKG_FLAG_HAS_EXEC_TEXT
 pub const NFAT_PAYLOAD_MAGIC: [u8; 8] = *b"NFAT\x01\x00\x00\x00";
 pub const NFAT_PAYLOAD_HEADER_SIZE: usize = 16;
 pub const NFAT_SLICE_RECORD_SIZE: usize = 64;
+
+const _: () = assert!(NFAT_PAYLOAD_HEADER_SIZE == NFAT_HEADER_BYTES);
+const _: () = assert!(NFAT_SLICE_RECORD_SIZE == NFAT_RECORD_BYTES);
+const _: () = assert!(NPKG_MAX_ISA_SLICES == MAX_NFAT_SLICES as usize);
+const _: () = assert!(NFAT_PAYLOAD_MAGIC[0] == NFAT_MAGIC[0] && NFAT_PAYLOAD_MAGIC[7] == NFAT_MAGIC[7]);
 
 pub const NPKG_LMS_SIGNING_DOMAIN: &str = "noble-lms-npkg/v1";
 
@@ -1082,151 +1091,83 @@ fn decode_flat_symtab(
     Ok(out)
 }
 
+fn map_nfat_core_err(err: NfatCoreError, context: &'static str) -> NpkgCoreError {
+    let kind = match err {
+        NfatCoreError::TruncatedHeader
+        | NfatCoreError::BadMagic
+        | NfatCoreError::NonZeroReserved
+        | NfatCoreError::ZeroSlices
+        | NfatCoreError::SliceCountExceedsMax
+        | NfatCoreError::DirectoryExceedsPayload
+        | NfatCoreError::RecordOutOfBounds
+        | NfatCoreError::InvalidAlignment
+        | NfatCoreError::PaddingGapExceedsMax => NpkgCoreErrorKind::InvalidFat,
+        NfatCoreError::EmptySlice
+        | NfatCoreError::SliceOverflow
+        | NfatCoreError::SliceExceedsPayload => NpkgCoreErrorKind::SectionOob,
+        NfatCoreError::SliceOverlapsDirectory | NfatCoreError::SliceOrderOrOverlap => {
+            NpkgCoreErrorKind::Overlap
+        }
+        NfatCoreError::SliceMisaligned => NpkgCoreErrorKind::Unaligned,
+        NfatCoreError::DuplicateIsaWireId => NpkgCoreErrorKind::DuplicateIsaProfile,
+        NfatCoreError::NonZeroPaddingByte => NpkgCoreErrorKind::PaddingTamper,
+    };
+    NpkgCoreError::new(kind, format!("{context} ({err:?})"))
+}
+
 fn decode_nfat_directory<'a>(payload: &'a [u8]) -> Result<Vec<NpkgFatSliceRecord<'a>>, NpkgCoreError> {
-    if payload.len() < NFAT_PAYLOAD_HEADER_SIZE || payload[0..8] != NFAT_PAYLOAD_MAGIC {
-        return Err(NpkgCoreError::new(
-            NpkgCoreErrorKind::InvalidFat,
-            "fat payload missing NFAT\\x01\\x00\\x00\\x00 magic",
-        ));
-    }
-    let dir_count = read_u32_le(payload, 8).ok_or_else(|| {
-        NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat payload count truncated")
-    })?;
-    let dir_rsv = read_u32_le(payload, 12).ok_or_else(|| {
-        NpkgCoreError::new(
-            NpkgCoreErrorKind::InvalidFat,
-            "fat payload reserved truncated",
-        )
-    })?;
-    let count_usize = usize::try_from(dir_count).map_err(|_| {
+    let nfat_hdr =
+        parse_nfat_header(payload).map_err(|err| map_nfat_core_err(err, "fat directory header"))?;
+    let count_usize = usize::try_from(nfat_hdr.slice_count).map_err(|_| {
         NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat slice count overflow")
     })?;
-    if dir_rsv != 0 || count_usize == 0 || count_usize > NPKG_MAX_ISA_SLICES {
-        return Err(NpkgCoreError::new(
-            NpkgCoreErrorKind::InvalidFat,
-            format!(
-                "fat payload header invalid (count={count_usize}, reserved=0x{dir_rsv:08x})"
-            ),
-        ));
-    }
-    let dir_end = NFAT_PAYLOAD_HEADER_SIZE
-        .checked_add(
-            count_usize
-                .checked_mul(NFAT_SLICE_RECORD_SIZE)
-                .ok_or_else(|| {
-                    NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat dir size overflow")
-                })?,
-        )
-        .ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat dir end overflow")
-        })?;
-    if dir_end > payload.len() {
-        return Err(NpkgCoreError::new(
-            NpkgCoreErrorKind::InvalidFat,
-            "fat payload truncated inside directory",
-        ));
-    }
+    let payload_len_u64 = u64::try_from(payload.len()).map_err(|_| {
+        NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload len overflows u64")
+    })?;
 
-    let mut seen_profiles: BTreeSet<NpkgCoreIsaProfile> = BTreeSet::new();
-    let mut pay_regions: Vec<(usize, usize, &'static str)> =
-        Vec::with_capacity(count_usize.saturating_add(1));
-    pay_regions.push((0, dir_end, "fat_dir"));
-    let mut records = Vec::with_capacity(count_usize);
-
+    let mut entries: Vec<NfatSliceEntry> = Vec::with_capacity(count_usize);
+    let mut meta: Vec<(NpkgCoreIsaProfile, [u8; 32])> = Vec::with_capacity(count_usize);
     for idx in 0..count_usize {
-        let rec_off = NFAT_PAYLOAD_HEADER_SIZE
-            .checked_add(idx.saturating_mul(NFAT_SLICE_RECORD_SIZE))
-            .ok_or_else(|| {
-                NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "record offset overflow")
-            })?;
-        let rec_isa_id = read_u32_le(payload, rec_off).ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat record isa_id truncated")
-        })?;
-        let rec_rsv0 = read_u32_le(payload, rec_off.saturating_add(4)).ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat record rsv0 truncated")
-        })?;
-        let rec_pay_off = read_u64_le(payload, rec_off.saturating_add(8)).ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat record off truncated")
-        })?;
-        let rec_pay_len = read_u64_le(payload, rec_off.saturating_add(16)).ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat record len truncated")
-        })?;
-        let rec_rsv1 = read_u64_le(payload, rec_off.saturating_add(24)).ok_or_else(|| {
-            NpkgCoreError::new(NpkgCoreErrorKind::InvalidFat, "fat record rsv1 truncated")
-        })?;
-        let rec_b3 = read_arr_32(payload, rec_off.saturating_add(32))?;
-        if rec_rsv0 != 0 || rec_rsv1 != 0 {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::InvalidFat,
-                format!("fat directory record[{idx}] reserved fields non-zero"),
-            ));
-        }
-        let Some(isa_profile) = NpkgCoreIsaProfile::from_wire_id(rec_isa_id) else {
+        let entry = parse_nfat_slice_record(payload, idx, nfat_hdr.slice_count)
+            .map_err(|err| map_nfat_core_err(err, "fat directory record"))?;
+        let Some(isa_profile) = NpkgCoreIsaProfile::from_wire_id(entry.isa_wire_id) else {
             return Err(NpkgCoreError::new(
                 NpkgCoreErrorKind::UnknownIsa,
-                format!("fat directory record[{idx}] unknown ISA wire_id={rec_isa_id}"),
+                format!("fat directory record[{idx}] unknown ISA wire_id={}", entry.isa_wire_id),
             ));
         };
-        if !seen_profiles.insert(isa_profile) {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::DuplicateIsaProfile,
-                format!("duplicate ISA profile `{}` in fat directory", isa_profile.as_str()),
-            ));
-        }
-        if rec_pay_len == 0 {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::SectionOob,
-                format!("fat slice `{}` payload_size_bytes must be > 0", isa_profile.as_str()),
-            ));
-        }
-        let payload_len_u64 = u64::try_from(payload.len()).map_err(|_| {
-            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload len overflows u64")
-        })?;
-        let dir_end_u64 = u64::try_from(dir_end).map_err(|_| {
-            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat dir_end overflows u64")
-        })?;
-        let validated_slice = validate_npkg_v2_slice_entry(
-            rec_pay_off,
-            rec_pay_len,
-            payload_len_u64,
-            0u64,
-            rec_pay_len,
-        )
-        .map_err(|err| map_npkg_header_core_err(err, "fat v2 slice entry geometry"))?;
-        validate_npkg_header_geometry(
-            payload_len_u64,
-            dir_end_u64,
-            rec_pay_off,
-            rec_pay_len,
-            0u64,
-            rec_pay_len,
-        )
-        .map_err(|err| map_npkg_header_core_err(err, "fat v2 slice directory separation"))?;
-        let slice_bytes =
-            checked_slice(payload, rec_pay_off, rec_pay_len, "fat_payload_slice")?;
+        let rec_off = NFAT_PAYLOAD_HEADER_SIZE.saturating_add(idx.saturating_mul(NFAT_SLICE_RECORD_SIZE));
+        let rec_b3 = read_arr_32(payload, rec_off.saturating_add(32))?;
+        entries.push(entry);
+        meta.push((isa_profile, rec_b3));
+    }
+
+    let _validated_tbl = verify_nfat_slice_table_and_zero_gaps(
+        payload,
+        nfat_hdr.dir_end,
+        &entries,
+        NFAT_SLICE_ALIGN_8,
+        payload_len_u64,
+    )
+    .map_err(|err| map_nfat_core_err(err, "fat slice table & zero gaps"))?;
+
+    let mut records = Vec::with_capacity(count_usize);
+    for (entry, (isa_profile, rec_b3)) in entries.into_iter().zip(meta.into_iter()) {
+        let slice_bytes = checked_slice(payload, entry.offset, entry.len, "fat_payload_slice")?;
         if *blake3::hash(slice_bytes).as_bytes() != rec_b3 {
             return Err(NpkgCoreError::new(
                 NpkgCoreErrorKind::SliceHashMismatch,
                 format!("fat slice `{}` artifact BLAKE3 mismatch", isa_profile.as_str()),
             ));
         }
-        let p_start = usize::try_from(rec_pay_off).map_err(|_| {
-            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload_offset overflow")
-        })?;
-        let p_end = usize::try_from(validated_slice.slice_end).map_err(|_| {
-            NpkgCoreError::new(NpkgCoreErrorKind::SectionOob, "fat payload end overflow")
-        })?;
-        pay_regions.push((p_start, p_end, isa_profile.as_str()));
         records.push(NpkgFatSliceRecord {
             isa_profile,
-            payload_offset: rec_pay_off,
-            payload_size_bytes: rec_pay_len,
+            payload_offset: entry.offset,
+            payload_size_bytes: entry.len,
             artifact_blake3: rec_b3,
             payload_slice: slice_bytes,
         });
     }
-
-    verify_zero_gaps(payload, &mut pay_regions)?;
     Ok(records)
 }
 
@@ -1974,6 +1915,71 @@ mod tests {
                 .unwrap_err()
                 .kind,
             NpkgCoreErrorKind::SectionOob
+        );
+
+        // Duplicate ISA wire_id in NFAT directory -> DuplicateIsaProfile via Verus nld1_nfat_core.
+        let mut dup_isa_nfat = nfat_payload.clone();
+        let rec1 = NFAT_PAYLOAD_HEADER_SIZE + NFAT_SLICE_RECORD_SIZE;
+        dup_isa_nfat[rec1..rec1 + 4]
+            .copy_from_slice(&NpkgCoreIsaProfile::X86_64Avx512Vl.wire_id().to_le_bytes());
+        let dup_isa_container = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec_id,
+            &symtab,
+            2,
+            meta,
+            &exec_text,
+            &dup_isa_nfat,
+        );
+        assert_eq!(
+            verify_npkg_structural_bytes(&dup_isa_container)
+                .unwrap_err()
+                .kind,
+            NpkgCoreErrorKind::DuplicateIsaProfile
+        );
+
+        // Overlapping NFAT slice 1 -> Overlap via Verus validate_nfat_slice_table.
+        let mut ov_nfat = nfat_payload.clone();
+        let rec0_off = u64::from_le_bytes(ov_nfat[rec0 + 8..rec0 + 16].try_into().unwrap());
+        ov_nfat[rec1 + 8..rec1 + 16].copy_from_slice(&rec0_off.to_le_bytes());
+        let ov_container = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec_id,
+            &symtab,
+            2,
+            meta,
+            &exec_text,
+            &ov_nfat,
+        );
+        assert_eq!(
+            verify_npkg_structural_bytes(&ov_container).unwrap_err().kind,
+            NpkgCoreErrorKind::Overlap
+        );
+
+        // Non-zero inter-slice padding byte -> PaddingTamper via Verus verify_nfat_slice_table_and_zero_gaps.
+        let mut dirty_nfat = nfat_payload.clone();
+        let slice0_end = (rec0_off as usize) + x86_art.len();
+        dirty_nfat[slice0_end] = 0x55;
+        let dirty_container = build_npkg_fixture(
+            NPKG_MAGIC_V2,
+            NPKG_VERSION_V2,
+            NPKG_FLAG_FAT_MULTI_ISA,
+            spec_id,
+            &symtab,
+            2,
+            meta,
+            &exec_text,
+            &dirty_nfat,
+        );
+        assert_eq!(
+            verify_npkg_structural_bytes(&dirty_container)
+                .unwrap_err()
+                .kind,
+            NpkgCoreErrorKind::PaddingTamper
         );
     }
 }
