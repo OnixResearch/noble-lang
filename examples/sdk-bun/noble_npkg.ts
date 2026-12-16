@@ -307,6 +307,7 @@ export interface NpkgStructuralPackage {
   readonly execText: Uint8Array;
   readonly payload: Uint8Array;
   readonly metadataBytes: Uint8Array;
+  readonly metadataTextVaddr: number | null;
   readonly witnessBytes: Uint8Array;
   readonly symbols: readonly NpkgSymbol[];
   readonly fatSlices: readonly NpkgFatSlice[];
@@ -547,6 +548,21 @@ export function verifyNpkgStructural(bytes: Uint8Array): NpkgStructuralPackage {
   if (execTextLen === 0 || execTextOff % NPKG_PAGE_SIZE !== 0) {
     throw new NpkgError("E_NPKG_UNALIGNED", "exec_text empty or not 4096-byte aligned");
   }
+  if (symtabCount > 0 && symtabOff !== NPKG_HEADER_SIZE) {
+    throw new NpkgError(
+      "E_NPKG_UNALIGNED",
+      `non-empty symtab must start at ${NPKG_HEADER_SIZE}, got ${symtabOff}`
+    );
+  }
+  if (metadataOff % 8 !== 0) {
+    throw new NpkgError("E_NPKG_UNALIGNED", `metadata_off ${metadataOff} not 8-byte aligned`);
+  }
+  if (witnessLen > 0 && witnessOff % 8 !== 0) {
+    throw new NpkgError("E_NPKG_UNALIGNED", `witness_off ${witnessOff} not 8-byte aligned`);
+  }
+  if (approvalLen > 0 && approvalOff % 8 !== 0) {
+    throw new NpkgError("E_NPKG_UNALIGNED", `approval_off ${approvalOff} not 8-byte aligned`);
+  }
 
   const symtabLen = symtabCount * symtabEntrySize;
   const symtabSlice = checkedSlice(bytes, symtabOff, symtabLen, "symtab");
@@ -587,7 +603,7 @@ export function verifyNpkgStructural(bytes: Uint8Array): NpkgStructuralPackage {
     throw new NpkgError("E_NPKG_ARTIFACT_HASH_MISMATCH", "artifact_blake3 != payload_blake3");
   }
 
-  validateNpkgMetadataJson(
+  const metadataTextVaddr = validateNpkgMetadataJson(
     metadataSlice,
     bytes.subarray(16, 48),
     bytes.subarray(48, 80),
@@ -648,10 +664,551 @@ export function verifyNpkgStructural(bytes: Uint8Array): NpkgStructuralPackage {
     execText: execTextSlice,
     payload: payloadSlice,
     metadataBytes: metadataSlice,
+    metadataTextVaddr,
     witnessBytes: witnessSlice,
     symbols,
     fatSlices,
   };
+}
+
+// ---------------------------------------------------------------------------
+// ELF64 ET_DYN Loader-View Auditor & NFAT / Single-ISA exec_text Binding
+// ---------------------------------------------------------------------------
+
+const ELF_MAGIC = new Uint8Array([0x7f, 0x45, 0x4c, 0x46]);
+const ELFCLASS64 = 2;
+const ELFDATA2LSB = 1;
+const EV_CURRENT = 1;
+const ET_DYN = 3;
+const EM_X86_64 = 62;
+const ELF64_EHDR_SIZE = 64;
+const ELF64_PHENTSIZE = 56;
+const ELF64_SYM_SIZE = 24;
+const PT_LOAD = 1;
+const PT_DYNAMIC = 2;
+const PT_INTERP = 3;
+const PT_TLS = 7;
+const PT_GNU_STACK = 0x6474e551;
+const PF_X = 1;
+const PF_W = 2;
+const PF_R = 4;
+const DT_NULL = 0n;
+const DT_HASH = 4n;
+const DT_STRTAB = 5n;
+const DT_SYMTAB = 6n;
+const DT_STRSZ = 10n;
+const DT_SYMENT = 11n;
+const DT_SONAME = 14n;
+const DT_FLAGS = 30n;
+const DF_TEXTREL = 0x4n;
+const STB_GLOBAL = 1;
+const STT_FUNC = 2;
+const STT_GNU_IFUNC = 10;
+const SHN_LORESERVE = 0xff00;
+const MAX_NPKG_TEXT_BYTES = 262144;
+const MAX_NPKG_EXEC_PADDING_BYTES = 63;
+const MAX_NPKG_DYNSYM_ENTRIES = 65536;
+
+interface PtLoadRec {
+  pFlags: number;
+  pOffset: number;
+  pVaddr: number;
+  pFilesz: number;
+  pMemsz: number;
+}
+
+interface ExportedElfSym {
+  sliceB3: Uint8Array;
+  size: number;
+  vaddr: number;
+}
+
+function elfSysvHash(name: Uint8Array): number {
+  let h = 0;
+  for (let i = 0; i < name.length; i++) {
+    h = (((h << 4) >>> 0) + name[i]) >>> 0;
+    const g = (h & 0xf0000000) >>> 0;
+    if (g !== 0) {
+      h = (h ^ (g >>> 24)) >>> 0;
+    }
+    h = (h & (~g >>> 0)) >>> 0;
+  }
+  return h >>> 0;
+}
+
+function elfReadCstr(dynstr: Uint8Array, off: number): string {
+  if (off < 0 || off >= dynstr.length) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", `st_name 0x${off.toString(16)} OOB in DT_STRTAB`);
+  }
+  const nul = dynstr.indexOf(0, off);
+  if (nul === -1) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "unterminated string in DT_STRTAB");
+  }
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(dynstr.subarray(off, nul));
+  } catch (err) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", `non-UTF8 symbol in DT_STRTAB: ${String(err)}`);
+  }
+}
+
+function elfMapVaddr(
+  soBytes: Uint8Array,
+  ptLoads: readonly PtLoadRec[],
+  vaddr: number,
+  size: number,
+  label: string
+): Uint8Array {
+  const vaddrEnd = vaddr + size;
+  for (const seg of ptLoads) {
+    if (vaddr >= seg.pVaddr && vaddrEnd <= seg.pVaddr + seg.pFilesz) {
+      if ((seg.pFlags & PF_R) === 0 || (seg.pFlags & PF_X) !== 0) {
+        throw new NpkgError(
+          "E_NPKG_ELF_INVALID",
+          `covering PT_LOAD for ${label} has invalid flags 0x${seg.pFlags.toString(16)}`
+        );
+      }
+      const mappedOff = seg.pOffset + (vaddr - seg.pVaddr);
+      if (mappedOff + size > soBytes.length) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", `${label} mapped slice OOB`);
+      }
+      return soBytes.subarray(mappedOff, mappedOff + size);
+    }
+  }
+  throw new NpkgError(
+    "E_NPKG_ELF_INVALID",
+    `${label} range [0x${vaddr.toString(16)}, 0x${vaddrEnd.toString(16)}) not file-backed by PT_LOAD`
+  );
+}
+
+function elfLookupSysvHash(
+  hashTbl: Uint8Array,
+  nbucket: number,
+  nchain: number,
+  dynsym: Uint8Array,
+  dynstr: Uint8Array,
+  target: string
+): number | null {
+  const hdv = new DataView(hashTbl.buffer, hashTbl.byteOffset, hashTbl.byteLength);
+  const sdv = new DataView(dynsym.buffer, dynsym.byteOffset, dynsym.byteLength);
+  const bucketIdx = elfSysvHash(new TextEncoder().encode(target)) % nbucket;
+  const chainsBase = 8 + nbucket * 4;
+  let cur = hdv.getUint32(8 + bucketIdx * 4, true);
+  let steps = 0;
+  while (cur !== 0) {
+    if (steps >= nchain || cur >= nchain) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", `DT_HASH chain cycle or OOB index ${cur}`);
+    }
+    const stName = sdv.getUint32(cur * 24, true);
+    if (elfReadCstr(dynstr, stName) === target) {
+      return cur;
+    }
+    cur = hdv.getUint32(chainsBase + cur * 4, true);
+    steps++;
+  }
+  return null;
+}
+
+function auditElf64EtDyn(soBytes: Uint8Array): {
+  pfXBytes: Uint8Array;
+  pfXVaddr: number;
+  exported: Map<string, ExportedElfSym>;
+} {
+  if (soBytes.length < ELF64_EHDR_SIZE || !ctEqual(soBytes.subarray(0, 4), ELF_MAGIC)) {
+    throw new NpkgError("E_NPKG_ELF_HEADER", "ELF64 header missing magic or truncated");
+  }
+  if (soBytes[4] !== ELFCLASS64 || soBytes[5] !== ELFDATA2LSB || soBytes[6] !== EV_CURRENT) {
+    throw new NpkgError("E_NPKG_ELF_HEADER", "ELF64 header invalid class/endian/version");
+  }
+  const dv = new DataView(soBytes.buffer, soBytes.byteOffset, soBytes.byteLength);
+  const eType = dv.getUint16(16, true);
+  const eMachine = dv.getUint16(18, true);
+  const eVersion = dv.getUint32(20, true);
+  if (eType !== ET_DYN) {
+    throw new NpkgError("E_NPKG_ELF_HEADER", `ELF64 e_type (${eType}) != ET_DYN (${ET_DYN})`);
+  }
+  if (eMachine !== EM_X86_64) {
+    throw new NpkgError(
+      "E_NPKG_ELF_HEADER",
+      `unsupported ELF64 e_machine (${eMachine}); expected EM_X86_64 (${EM_X86_64})`
+    );
+  }
+  if (eVersion !== EV_CURRENT) {
+    throw new NpkgError("E_NPKG_ELF_HEADER", `ELF64 e_version (${eVersion}) != 1`);
+  }
+  const ePhoff = readU64Safe(dv, 32, "e_phoff");
+  const eEhsize = dv.getUint16(52, true);
+  const ePhentsize = dv.getUint16(54, true);
+  const ePhnum = dv.getUint16(56, true);
+  if (
+    eEhsize !== ELF64_EHDR_SIZE ||
+    ePhentsize !== ELF64_PHENTSIZE ||
+    ePhnum === 0 ||
+    ePhoff < ELF64_EHDR_SIZE ||
+    ePhoff + ePhnum * ELF64_PHENTSIZE > soBytes.length
+  ) {
+    throw new NpkgError("E_NPKG_ELF_HEADER", "ELF64 program header table geometry invalid");
+  }
+
+  const ptLoads: PtLoadRec[] = [];
+  const pageRanges: Array<[number, number]> = [];
+  let ptDynamic: { pOffset: number; pVaddr: number; pFilesz: number; pMemsz: number } | null = null;
+  let gnuStackCount = 0;
+
+  for (let idx = 0; idx < ePhnum; idx++) {
+    const base = ePhoff + idx * ELF64_PHENTSIZE;
+    const pType = dv.getUint32(base, true);
+    const pFlags = dv.getUint32(base + 4, true);
+    const pOffset = readU64Safe(dv, base + 8, "p_offset");
+    const pVaddr = readU64Safe(dv, base + 16, "p_vaddr");
+    const pFilesz = readU64Safe(dv, base + 32, "p_filesz");
+    const pMemsz = readU64Safe(dv, base + 40, "p_memsz");
+    const pAlign = readU64Safe(dv, base + 48, "p_align");
+
+    if (pType === PT_INTERP) throw new NpkgError("E_NPKG_ELF_INVALID", "forbidden PT_INTERP");
+    if (pType === PT_TLS) throw new NpkgError("E_NPKG_ELF_INVALID", "forbidden PT_TLS");
+    if (pType === PT_GNU_STACK) {
+      if ((pFlags & PF_X) !== 0) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "forbidden executable PT_GNU_STACK");
+      }
+      gnuStackCount++;
+      continue;
+    }
+    if (pType === PT_LOAD) {
+      if ((pFlags & (PF_W | PF_X)) === (PF_W | PF_X)) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD violates W^X");
+      }
+      if (pFilesz > pMemsz || pOffset + pFilesz > soBytes.length) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD file/mem bounds invalid");
+      }
+      if (pAlign < NPKG_PAGE_SIZE || (pAlign & (pAlign - 1)) !== 0) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD p_align invalid");
+      }
+      if (pOffset % NPKG_PAGE_SIZE !== pVaddr % NPKG_PAGE_SIZE) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "PT_LOAD offset/vaddr not 4KiB congruent");
+      }
+      if (pMemsz > 0) {
+        const pStart = Math.floor(pVaddr / NPKG_PAGE_SIZE) * NPKG_PAGE_SIZE;
+        const pEnd = Math.ceil((pVaddr + pMemsz) / NPKG_PAGE_SIZE) * NPKG_PAGE_SIZE;
+        pageRanges.push([pStart, pEnd]);
+      }
+      ptLoads.push({ pFlags, pOffset, pVaddr, pFilesz, pMemsz });
+    } else if (pType === PT_DYNAMIC) {
+      if (ptDynamic !== null) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "multiple PT_DYNAMIC headers");
+      }
+      ptDynamic = { pOffset, pVaddr, pFilesz, pMemsz };
+    }
+  }
+
+  pageRanges.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  for (let i = 1; i < pageRanges.length; i++) {
+    if (pageRanges[i][0] < pageRanges[i - 1][1]) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", "overlapping PT_LOAD virtual pages");
+    }
+  }
+  if (ptDynamic === null) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "expected exactly 1 PT_DYNAMIC");
+  }
+  if (gnuStackCount !== 1) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "expected exactly 1 non-exec PT_GNU_STACK");
+  }
+
+  const execSegs = ptLoads.filter((s) => (s.pFlags & PF_X) !== 0);
+  if (execSegs.length !== 1) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", `expected 1 PF_X PT_LOAD, got ${execSegs.length}`);
+  }
+  const ex = execSegs[0];
+  if ((ex.pFlags & PF_W) !== 0 || ex.pMemsz !== ex.pFilesz || ex.pFilesz === 0) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "invalid PF_X PT_LOAD flags or memsz");
+  }
+  const execSlice = soBytes.subarray(ex.pOffset, ex.pOffset + ex.pFilesz);
+  const execEndVaddr = ex.pVaddr + ex.pFilesz;
+
+  if (
+    ptDynamic.pMemsz !== ptDynamic.pFilesz ||
+    ptDynamic.pFilesz < 16 ||
+    ptDynamic.pFilesz % 16 !== 0 ||
+    ptDynamic.pOffset + ptDynamic.pFilesz > soBytes.length
+  ) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC size/memsz invalid");
+  }
+  const rawDyn = soBytes.subarray(ptDynamic.pOffset, ptDynamic.pOffset + ptDynamic.pFilesz);
+  const mappedDyn = elfMapVaddr(soBytes, ptLoads, ptDynamic.pVaddr, ptDynamic.pFilesz, "PT_DYNAMIC");
+  if (!ctEqual(mappedDyn, rawDyn)) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC file slice disagrees with PT_LOAD view");
+  }
+
+  const dynDv = new DataView(rawDyn.buffer, rawDyn.byteOffset, rawDyn.byteLength);
+  const dtVals = new Map<bigint, bigint>();
+  let sawDtNull = false;
+  for (let cur = 0; cur + 16 <= rawDyn.length; cur += 16) {
+    const tag = dynDv.getBigInt64(cur, true);
+    const val = dynDv.getBigUint64(cur + 8, true);
+    if (tag === DT_NULL) {
+      sawDtNull = true;
+      break;
+    }
+    if (
+      tag === DT_HASH ||
+      tag === DT_STRTAB ||
+      tag === DT_SYMTAB ||
+      tag === DT_STRSZ ||
+      tag === DT_SYMENT ||
+      tag === DT_SONAME
+    ) {
+      if (dtVals.has(tag)) throw new NpkgError("E_NPKG_ELF_INVALID", `duplicate DT tag ${tag}`);
+      dtVals.set(tag, val);
+    } else if (tag === DT_FLAGS && (val & DF_TEXTREL) === 0n) {
+      if (dtVals.has(tag)) throw new NpkgError("E_NPKG_ELF_INVALID", "duplicate DT_FLAGS");
+      dtVals.set(tag, val);
+    } else {
+      throw new NpkgError("E_NPKG_ELF_INVALID", `forbidden PT_DYNAMIC tag ${tag}`);
+    }
+  }
+  if (!sawDtNull) throw new NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC missing DT_NULL");
+  if (dtVals.get(DT_SYMENT) !== BigInt(ELF64_SYM_SIZE)) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "DT_SYMENT != 24");
+  }
+  for (const reqTag of [DT_HASH, DT_STRTAB, DT_SYMTAB, DT_STRSZ]) {
+    if (!dtVals.has(reqTag)) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", "PT_DYNAMIC missing required DT_* entry");
+    }
+  }
+  const dtStrsz = Number(dtVals.get(DT_STRSZ)!);
+  if (dtStrsz === 0) throw new NpkgError("E_NPKG_ELF_INVALID", "DT_STRSZ must be > 0");
+
+  const dynstr = elfMapVaddr(soBytes, ptLoads, Number(dtVals.get(DT_STRTAB)!), dtStrsz, "DT_STRTAB");
+  if (dynstr[0] !== 0) throw new NpkgError("E_NPKG_ELF_INVALID", "DT_STRTAB must begin with NUL");
+  const dtHash = Number(dtVals.get(DT_HASH)!);
+  const hashHdr = elfMapVaddr(soBytes, ptLoads, dtHash, 8, "DT_HASH");
+  const hHdrDv = new DataView(hashHdr.buffer, hashHdr.byteOffset, hashHdr.byteLength);
+  const nbucket = hHdrDv.getUint32(0, true);
+  const nchain = hHdrDv.getUint32(4, true);
+  if (nbucket === 0 || nchain < 2 || nchain > MAX_NPKG_DYNSYM_ENTRIES) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", `invalid DT_HASH nbucket=${nbucket} nchain=${nchain}`);
+  }
+  const hashTbl = elfMapVaddr(soBytes, ptLoads, dtHash, (nbucket + nchain + 2) * 4, "DT_HASH");
+  const hTblDv = new DataView(hashTbl.buffer, hashTbl.byteOffset, hashTbl.byteLength);
+  for (let i = 0; i < nbucket + nchain; i++) {
+    const val = hTblDv.getUint32(8 + i * 4, true);
+    if (val >= nchain) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", `DT_HASH entry ${i} index ${val} >= ${nchain}`);
+    }
+  }
+  const dynsym = elfMapVaddr(
+    soBytes,
+    ptLoads,
+    Number(dtVals.get(DT_SYMTAB)!),
+    nchain * ELF64_SYM_SIZE,
+    "DT_SYMTAB"
+  );
+  for (let i = 0; i < 24; i++) {
+    if (dynsym[i] !== 0) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", "STN_UNDEF dynsym[0] must be zero");
+    }
+  }
+  const symDv = new DataView(dynsym.buffer, dynsym.byteOffset, dynsym.byteLength);
+  const funcRanges: Array<[number, number]> = [];
+  const exported = new Map<string, ExportedElfSym>();
+
+  for (let idx = 1; idx < nchain; idx++) {
+    const base = idx * 24;
+    const stName = symDv.getUint32(base, true);
+    const stInfo = dynsym[base + 4];
+    const stShndx = symDv.getUint16(base + 6, true);
+    const stValue = readU64Safe(symDv, base + 8, "st_value");
+    const stSize = readU64Safe(symDv, base + 16, "st_size");
+    const stBind = stInfo >> 4;
+    const stType = stInfo & 0xf;
+    if (stType === STT_GNU_IFUNC) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", "forbidden STT_GNU_IFUNC");
+    }
+    const symStr = elfReadCstr(dynstr, stName);
+    if (stShndx === 0 || stShndx >= SHN_LORESERVE) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", `forbidden st_shndx 0x${stShndx.toString(16)}`);
+    }
+    if (stType === STT_FUNC) {
+      if (stBind !== STB_GLOBAL || symStr.length === 0) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "STT_FUNC must be named STB_GLOBAL");
+      }
+      if (stSize === 0 || stSize > MAX_NPKG_TEXT_BYTES) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "invalid STT_FUNC st_size");
+      }
+      const symEnd = stValue + stSize;
+      if (stValue < ex.pVaddr || symEnd > execEndVaddr) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", "STT_FUNC outside PF_X");
+      }
+      if (exported.has(symStr)) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", `duplicate STT_FUNC ${symStr}`);
+      }
+      if (elfLookupSysvHash(hashTbl, nbucket, nchain, dynsym, dynstr, symStr) !== idx) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", `DT_HASH mismatch for ${symStr}`);
+      }
+      const relS = stValue - ex.pVaddr;
+      const relE = symEnd - ex.pVaddr;
+      funcRanges.push([relS, relE]);
+      exported.set(symStr, {
+        sliceB3: blake3_256(execSlice.subarray(relS, relE)),
+        size: relE - relS,
+        vaddr: stValue,
+      });
+    } else if (stValue >= ex.pVaddr && stValue < execEndVaddr) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", "non-STT_FUNC symbol inside PF_X");
+    }
+  }
+
+  if (funcRanges.length === 0) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", "no exported STT_FUNC symbols");
+  }
+  funcRanges.sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+  const merged: Array<[number, number]> = [];
+  for (const [s, e] of funcRanges) {
+    if (merged.length > 0 && s <= merged[merged.length - 1][1]) {
+      merged[merged.length - 1][1] = Math.max(merged[merged.length - 1][1], e);
+    } else {
+      merged.push([s, e]);
+    }
+  }
+  let cursor = 0;
+  for (const [s, e] of merged) {
+    const gap = s - cursor;
+    if (gap > MAX_NPKG_EXEC_PADDING_BYTES) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", `PF_X unverified gap (${gap} B)`);
+    }
+    for (let i = cursor; i < s; i++) {
+      if (execSlice[i] !== 0xcc && execSlice[i] !== 0x90) {
+        throw new NpkgError("E_NPKG_ELF_INVALID", `PF_X non-pad gap byte at ${i}`);
+      }
+    }
+    cursor = e;
+  }
+  const trailing = execSlice.length - cursor;
+  if (trailing > MAX_NPKG_EXEC_PADDING_BYTES) {
+    throw new NpkgError("E_NPKG_ELF_INVALID", `PF_X trailing unverified bytes (${trailing} B)`);
+  }
+  for (let i = cursor; i < execSlice.length; i++) {
+    if (execSlice[i] !== 0xcc && execSlice[i] !== 0x90) {
+      throw new NpkgError("E_NPKG_ELF_INVALID", `PF_X non-pad trailing byte at ${i}`);
+    }
+  }
+  return { pfXBytes: execSlice, pfXVaddr: ex.pVaddr, exported };
+}
+
+function verifyFatSliceExecBinding(
+  pkg: NpkgStructuralPackage,
+  selectedSlice: NpkgFatSlice,
+  selectedSymbols: readonly NpkgSymbol[],
+  targetIsa: string
+): void {
+  if (selectedSymbols.length === 0) {
+    throw new NpkgError(
+      "E_NPKG_ISA_SLICE_NOT_FOUND",
+      `fat multi-ISA .npkg has 0 symbols for targetIsa ${targetIsa}`
+    );
+  }
+  const slicePayload = selectedSlice.payloadBytes;
+  if (slicePayload.length >= 4 && ctEqual(slicePayload.subarray(0, 4), ELF_MAGIC)) {
+    const { exported } = auditElf64EtDyn(slicePayload);
+    const seen = new Set<string>();
+    for (const sym of selectedSymbols) {
+      const elfSym = exported.get(sym.name);
+      if (!elfSym) {
+        throw new NpkgError(
+          "E_NPKG_SYMTAB_MISMATCH",
+          `fat symtab ${sym.name} missing from slice ELF .dynsym`
+        );
+      }
+      const codeSlice = pkg.execText.subarray(sym.execOffset, sym.execOffset + sym.sizeBytes);
+      if (sym.sizeBytes !== elfSym.size || !ctEqual(blake3_256(codeSlice), elfSym.sliceB3)) {
+        throw new NpkgError(
+          "E_NPKG_EXEC_TEXT_MISMATCH",
+          `fat exec_text ${sym.name} disagrees with slice ELF PF_X`
+        );
+      }
+      seen.add(sym.name);
+    }
+    if (seen.size !== exported.size) {
+      throw new NpkgError(
+        "E_NPKG_SYMTAB_MISMATCH",
+        "fat slice ELF .dynsym count disagrees with targetIsa symtab"
+      );
+    }
+  } else {
+    const spans = selectedSymbols
+      .map((s) => [s.execOffset, s.execOffset + s.sizeBytes] as [number, number])
+      .sort((a, b) => (a[0] !== b[0] ? a[0] - b[0] : a[1] - b[1]));
+    const baseOff = spans[0][0];
+    let maxEnd = 0;
+    for (const [, e] of spans) {
+      if (e > maxEnd) maxEnd = e;
+    }
+    if (!ctEqual(pkg.execText.subarray(baseOff, maxEnd), slicePayload)) {
+      throw new NpkgError(
+        "E_NPKG_EXEC_TEXT_MISMATCH",
+        "fat raw ISA exec_text disagrees with NFAT slice payload"
+      );
+    }
+    let cursor = baseOff;
+    for (const [s, e] of spans) {
+      if (s > cursor) {
+        throw new NpkgError("E_NPKG_EXEC_TEXT_MISMATCH", "uncovered gap inside fat raw ISA slice");
+      }
+      if (e > cursor) cursor = e;
+    }
+    if (cursor !== maxEnd) {
+      throw new NpkgError("E_NPKG_EXEC_TEXT_MISMATCH", "uncovered tail inside fat raw ISA slice");
+    }
+  }
+}
+
+function verifySingleIsaElfBinding(pkg: NpkgStructuralPackage): void {
+  if ((pkg.flags & NPKG_FLAG_ELF_DYN) === 0) {
+    throw new NpkgError(
+      "E_NPKG_UNSUPPORTED_ELF_KIND",
+      "single-ISA .npkg verification requires FLAG_ELF_DYN shared library payload"
+    );
+  }
+  const { pfXBytes, pfXVaddr, exported } = auditElf64EtDyn(pkg.payload);
+  if (!ctEqual(pkg.execText, pfXBytes)) {
+    throw new NpkgError(
+      "E_NPKG_EXEC_TEXT_MISMATCH",
+      ".npkg exec_text disagrees with ELF64 loader-view PF_X"
+    );
+  }
+  if (pkg.metadataTextVaddr !== null && pkg.metadataTextVaddr !== pfXVaddr) {
+    throw new NpkgError(
+      "E_NPKG_METADATA_ID_MISMATCH",
+      `metadata text_vaddr (0x${pkg.metadataTextVaddr.toString(16)}) != ELF64 PF_X p_vaddr (0x${pfXVaddr.toString(16)})`
+    );
+  }
+  if (pkg.symbols.length === 0 || pkg.symbols.length !== exported.size) {
+    throw new NpkgError(
+      "E_NPKG_SYMTAB_MISMATCH",
+      `.npkg symtab count (${pkg.symbols.length}) != ELF64 .dynsym count (${exported.size})`
+    );
+  }
+  for (const sym of pkg.symbols) {
+    const elfSym = exported.get(sym.name);
+    if (!elfSym) {
+      throw new NpkgError(
+        "E_NPKG_SYMTAB_MISMATCH",
+        `.npkg symtab ${sym.name} not exported in ELF64 .dynsym`
+      );
+    }
+    if (sym.execOffset !== elfSym.vaddr - pfXVaddr || sym.sizeBytes !== elfSym.size) {
+      throw new NpkgError(
+        "E_NPKG_SYMTAB_MISMATCH",
+        `.npkg symtab ${sym.name} offset/size disagrees with ELF64 .dynsym`
+      );
+    }
+    const codeSlice = pkg.execText.subarray(sym.execOffset, sym.execOffset + sym.sizeBytes);
+    if (!ctEqual(blake3_256(codeSlice), elfSym.sliceB3)) {
+      throw new NpkgError(
+        "E_NPKG_EXEC_TEXT_MISMATCH",
+        `.npkg exec_text slice for ${sym.name} disagrees with ELF64 PF_X`
+      );
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -795,7 +1352,7 @@ function validateNpkgMetadataJson(
   headerSpecId: Uint8Array,
   headerContractId: Uint8Array,
   headerAbiId: Uint8Array
-): void {
+): number | null {
   let metaStr: string;
   try {
     metaStr = new TextDecoder("utf-8", { fatal: true }).decode(metadataSlice);
@@ -822,12 +1379,15 @@ function validateNpkgMetadataJson(
       throw new NpkgError("E_NPKG_METADATA_ID_MISMATCH", `metadata ${field} disagrees with .npkg header`);
     }
   }
+  let textVaddr: number | null = null;
   if (Object.prototype.hasOwnProperty.call(metaObj, "text_vaddr") && metaObj.text_vaddr !== null) {
     const tv = metaObj.text_vaddr;
     if (typeof tv !== "number" || !Number.isInteger(tv) || tv < 0) {
       throw new NpkgError("E_NPKG_INVALID_METADATA", "metadata text_vaddr must be unsigned integer");
     }
+    textVaddr = tv;
   }
+  return textVaddr;
 }
 
 export interface SymbolReceiptDigestEntry {
@@ -1205,6 +1765,9 @@ export function verifyNpkgWithPinnedManifest(
   }
 
   let expectedSoB3 = pkg.artifactBlake3;
+  const selectedSymbols = pkg.symbols.filter(
+    (s) => targetIsa === undefined || s.isa === targetIsa
+  );
   if (pkg.isFatMultiIsa) {
     if (targetIsa === undefined) {
       throw new NpkgError(
@@ -1219,19 +1782,20 @@ export function verifyNpkgWithPinnedManifest(
         `fat multi-ISA .npkg does not contain NFAT slice for targetIsa ${targetIsa}`
       );
     }
+    verifyFatSliceExecBinding(pkg, selectedSlice, selectedSymbols, targetIsa);
     expectedSoB3 = selectedSlice.artifactBlake3;
-  } else if (targetIsa !== undefined) {
-    if (pkg.symbols.length === 0 || !pkg.symbols.every((s) => s.isa === targetIsa)) {
-      throw new NpkgError(
-        "E_NPKG_ISA_SLICE_NOT_FOUND",
-        `single-ISA .npkg does not match requested targetIsa ${targetIsa}`
-      );
+  } else {
+    if (targetIsa !== undefined) {
+      if (pkg.symbols.length === 0 || !pkg.symbols.every((s) => s.isa === targetIsa)) {
+        throw new NpkgError(
+          "E_NPKG_ISA_SLICE_NOT_FOUND",
+          `single-ISA .npkg does not match requested targetIsa ${targetIsa}`
+        );
+      }
     }
+    verifySingleIsaElfBinding(pkg);
   }
 
-  const selectedSymbols = pkg.symbols.filter(
-    (s) => targetIsa === undefined || s.isa === targetIsa
-  );
   if (selectedSymbols.length !== symEntries.length) {
     throw new NpkgError(
       "E_NPKG_PINNED_SPEC_MISSING",
@@ -1271,7 +1835,7 @@ export function verifyNpkgWithPinnedManifest(
     }
     const expectedArt = decodeLowerHex32(pin.artifact_blake3, `symbols.${symName}.artifact_blake3`);
     const execOffset = pin.exec_offset;
-    if (typeof execOffset !== "number" || !Number.isInteger(execOffset) || execOffset < 0) {
+    if (typeof execOffset !== "number" || !Number.isInteger(execOffset) || execOffset < 0 || execOffset > 0xffffffff) {
       throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `symbols.${symName}.exec_offset invalid`);
     }
 

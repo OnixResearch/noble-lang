@@ -83,6 +83,76 @@ def _build_demo_symbol_receipt_bundle(
     return json.dumps(bundle, separators=(",", ":")).encode("utf-8"), bundle_b3
 
 
+def _sysv_hash(name: bytes) -> int:
+    h = 0
+    for b in name:
+        h = ((h << 4) + b) & 0xFFFFFFFF
+        g = h & 0xF0000000
+        if g != 0:
+            h ^= g >> 24
+        h &= (~g) & 0xFFFFFFFF
+    return h
+
+
+def _build_compact_et_dyn(entries: List[Tuple[str, bytes]]) -> bytes:
+    text_foff = 0x240
+    text_vaddr = 0x1240
+    text = bytearray()
+    layout: List[Tuple[str, int, int]] = []
+    for name, code in entries:
+        layout.append((name, text_vaddr + len(text), len(code)))
+        text.extend(code)
+    dynstr = bytearray(b"\x00")
+    str_offs: List[int] = []
+    for name, _, _ in layout:
+        str_offs.append(len(dynstr))
+        dynstr.extend(name.encode("utf-8"))
+        dynstr.append(0)
+    nsyms = 1 + len(layout)
+    dynsym = bytearray(nsyms * 24)
+    for idx, (_, va, sz) in enumerate(layout):
+        struct.pack_into("<IBBHQQ", dynsym, (idx + 1) * 24, str_offs[idx], 0x12, 0, 1, va, sz)
+    nbucket = 5
+    buckets = [0] * nbucket
+    chains = [0] * nsyms
+    for idx, (name, _, _) in enumerate(layout):
+        b = _sysv_hash(name.encode("utf-8")) % nbucket
+        chains[idx + 1] = buckets[b]
+        buckets[b] = idx + 1
+    hash_buf = bytearray(struct.pack("<II", nbucket, nsyms))
+    for v in buckets + chains:
+        hash_buf.extend(struct.pack("<I", v))
+    phoff = 64
+    hash_off = _align_up(phoff + 4 * 56, 8)
+    dynsym_off = _align_up(hash_off + len(hash_buf), 8)
+    dynstr_off = _align_up(dynsym_off + len(dynsym), 8)
+    dynamic_off = _align_up(dynstr_off + len(dynstr), 8)
+    dyn_entries = [(4, hash_off), (5, dynstr_off), (6, dynsym_off), (10, len(dynstr)), (11, 24), (0, 0)]
+    dyn_sz = len(dyn_entries) * 16
+    ro_sz = dynamic_off + dyn_sz
+    img = bytearray(text_foff + len(text))
+    img[0:4] = b"\x7fELF"
+    img[4], img[5], img[6] = 2, 1, 1
+    struct.pack_into("<HHI", img, 16, 3, 62, 1)
+    struct.pack_into("<Q", img, 32, phoff)
+    struct.pack_into("<HHH", img, 52, 64, 56, 4)
+    phdrs = [
+        (1, 4, 0, 0, ro_sz, 0x1000),
+        (1, 5, text_foff, text_vaddr, len(text), 0x1000),
+        (2, 4, dynamic_off, dynamic_off, dyn_sz, 8),
+        (0x6474E551, 6, 0, 0, 0, 16),
+    ]
+    for idx, (pt, pf, po, pv, ps, pa) in enumerate(phdrs):
+        struct.pack_into("<IIQQQQQQ", img, phoff + idx * 56, pt, pf, po, pv, pv, ps, ps, pa)
+    img[hash_off : hash_off + len(hash_buf)] = hash_buf
+    img[dynsym_off : dynsym_off + len(dynsym)] = dynsym
+    img[dynstr_off : dynstr_off + len(dynstr)] = dynstr
+    for idx, (tag, val) in enumerate(dyn_entries):
+        struct.pack_into("<qQ", img, dynamic_off + idx * 16, tag, val)
+    img[text_foff : text_foff + len(text)] = text
+    return bytes(img)
+
+
 def _build_demo_npkg_v2(
     extra_x86_symbol: bool = False,
     with_valid_witness: bool = False,
@@ -108,16 +178,18 @@ def _build_demo_npkg_v2(
         _make_symtab_entry("noble_add_u32", 0, len(x86_code), 0, "x86_64-baseline"),
         _make_symtab_entry("noble_add_u32", sdk.NPKG_PAGE_SIZE, len(arm_code), 0, "aarch64-neon"),
     ]
+    x86_elf_entries = [("noble_add_u32", x86_code)]
     if extra_x86_symbol:
         sym_entries.append(
             _make_symtab_entry("smuggled_extra_fn", 16, len(x86_extra), 0, "x86_64-baseline")
         )
+        x86_elf_entries.append(("smuggled_extra_fn", x86_extra))
     symtab = b"".join(sym_entries)
-    x86_slice_bytes = b"\x7fELF-noble-demo-x86_64-baseline"
+    x86_slice_bytes = _build_compact_et_dyn(x86_elf_entries)
     nfat = _build_nfat_payload(
         [
             (3, x86_slice_bytes),
-            (4, b"\x7fELF-noble-demo-aarch64-neon"),
+            (4, arm_code),
         ]
     )
 

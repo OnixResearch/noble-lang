@@ -311,6 +311,33 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
                     data[off..off + patch.len()].copy_from_slice(&patch);
                     data
                 }
+                "xor_header_rehash" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    data[off] ^= mask;
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
+                "overwrite_hex_rehash_outer_payload" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    data[off..off + patch.len()].copy_from_slice(&patch);
+                    let pay_off = usize::try_from(u64::from_le_bytes(
+                        data[176..184].try_into().expect("pay_off"),
+                    ))
+                    .expect("usize");
+                    let pay_len = usize::try_from(u64::from_le_bytes(
+                        data[184..192].try_into().expect("pay_len"),
+                    ))
+                    .expect("usize");
+                    let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+                    data[112..144].copy_from_slice(&pay_b3);
+                    data[320..352].copy_from_slice(&pay_b3);
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
                 other => panic!("{id}: unsupported mutation kind `{other}`"),
             }
         }
@@ -329,6 +356,11 @@ fn error_kind_matches_class(kind: NpkgCoreErrorKind, class: &str) -> bool {
         "length_mismatch" => kind == NpkgCoreErrorKind::LengthMismatch,
         "bad_magic" => kind == NpkgCoreErrorKind::BadMagic,
         "padding_tamper" => kind == NpkgCoreErrorKind::PaddingTamper,
+        "duplicate_isa_profile" => kind == NpkgCoreErrorKind::DuplicateIsaProfile,
+        "overlap" => kind == NpkgCoreErrorKind::Overlap,
+        "invalid_fat" => kind == NpkgCoreErrorKind::InvalidFat,
+        "flag_mismatch" => kind == NpkgCoreErrorKind::FlagMismatch,
+        "nonzero_reserved" => kind == NpkgCoreErrorKind::NonZeroReserved,
         other => panic!("unexpected noble-verify-core error class `{other}`"),
     }
 }
@@ -375,8 +407,8 @@ fn canonical_npkg_conformance_v1_nostd_core() {
 
     let vectors = as_arr(obj.get("vectors").expect("vectors"), "vectors");
     assert!(
-        vectors.len() >= 20,
-        "conformance suite must contain >= 20 vectors, found {}",
+        vectors.len() >= 40,
+        "conformance suite must contain >= 40 vectors, found {}",
         vectors.len()
     );
 
@@ -460,7 +492,66 @@ fn canonical_npkg_conformance_v1_nostd_core() {
         }
     }
 
-    assert!(executed >= 15, "expected >= 15 verify-core vectors, ran {executed}");
-    assert!(positive_passed >= 3, "expected >= 3 positive vectors, ran {positive_passed}");
-    assert!(negative_passed >= 10, "expected >= 10 negative vectors, ran {negative_passed}");
+    assert!(executed >= 20, "expected >= 20 verify-core vectors, ran {executed}");
+    assert!(positive_passed >= 5, "expected >= 5 positive vectors, ran {positive_passed}");
+    assert!(negative_passed >= 15, "expected >= 15 negative vectors, ran {negative_passed}");
+}
+
+fn json_escape_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[test]
+fn diff_fuzz_batch_nostd_core() {
+    let Ok(cases_path) = std::env::var("NOBLE_DIFF_FUZZ_CASES_JSON") else {
+        return;
+    };
+    let Ok(out_path) = std::env::var("NOBLE_DIFF_FUZZ_OUT_JSON") else {
+        return;
+    };
+    let raw = fs::read_to_string(&cases_path).expect("read NOBLE_DIFF_FUZZ_CASES_JSON");
+    let doc = StrictJsonParser::new(&raw)
+        .parse_root()
+        .expect("parse cases json");
+    let cases = as_arr(&doc, "cases");
+    let mut out = String::from("[");
+    for (idx, item) in cases.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        let m = as_obj(item, "case");
+        let id = as_str(m.get("id").expect("id"), "id");
+        let npkg_path = as_str(m.get("npkg_path").expect("npkg_path"), id);
+        let bytes = fs::read(npkg_path).expect("read case npkg");
+        let caught = std::panic::catch_unwind(|| verify_npkg_structural_bytes(&bytes));
+        let (accepted, panicked, code, msg) = match caught {
+            Ok(Ok(_)) => (true, false, String::new(), String::new()),
+            Ok(Err(e)) => (false, false, e.code.to_string(), e.message),
+            Err(_) => (false, true, "PANIC".to_string(), "panic in verify_npkg_structural_bytes".to_string()),
+        };
+        out.push_str(&format!(
+            "{{\"id\":{},\"accepted\":{},\"panicked\":{},\"code\":{},\"message\":{}}}",
+            json_escape_str(id),
+            accepted,
+            panicked,
+            json_escape_str(&code),
+            json_escape_str(&msg)
+        ));
+    }
+    out.push(']');
+    fs::write(&out_path, out).expect("write NOBLE_DIFF_FUZZ_OUT_JSON");
 }

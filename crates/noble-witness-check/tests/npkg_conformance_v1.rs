@@ -103,6 +103,65 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &serde_json::Value, id: &str) -> 
             data[off..off + patch.len()].copy_from_slice(&patch);
             data
         }
+        "xor_header_rehash" => {
+            let off = usize::try_from(mutation["offset"].as_u64().expect("offset")).expect("usize");
+            let mask = u8::try_from(mutation["mask"].as_u64().expect("mask")).expect("u8");
+            data[off] ^= mask;
+            let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+            data[480..512].copy_from_slice(&hdr_b3);
+            data
+        }
+        "overwrite_hex_rehash_outer_payload" => {
+            let off = usize::try_from(mutation["offset"].as_u64().expect("offset")).expect("usize");
+            let patch = decode_hex_bytes(mutation["bytes_hex"].as_str().expect("bytes_hex"));
+            data[off..off + patch.len()].copy_from_slice(&patch);
+            let pay_off = usize::try_from(u64::from_le_bytes(
+                data[176..184].try_into().expect("pay_off"),
+            ))
+            .expect("usize");
+            let pay_len = usize::try_from(u64::from_le_bytes(
+                data[184..192].try_into().expect("pay_len"),
+            ))
+            .expect("usize");
+            let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+            data[112..144].copy_from_slice(&pay_b3);
+            data[320..352].copy_from_slice(&pay_b3);
+            let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+            data[480..512].copy_from_slice(&hdr_b3);
+            data
+        }
+        "overwrite_nfat_slice_hex_rehash" => {
+            let slice_idx = usize::try_from(mutation["slice_index"].as_u64().expect("slice_index")).expect("usize");
+            let rel_off = usize::try_from(mutation["slice_rel_offset"].as_u64().expect("slice_rel_offset")).expect("usize");
+            let patch = decode_hex_bytes(mutation["bytes_hex"].as_str().expect("bytes_hex"));
+            let pay_off = usize::try_from(u64::from_le_bytes(
+                data[176..184].try_into().expect("pay_off"),
+            ))
+            .expect("usize");
+            let pay_len = usize::try_from(u64::from_le_bytes(
+                data[184..192].try_into().expect("pay_len"),
+            ))
+            .expect("usize");
+            let rec = pay_off + 16 + slice_idx * 64;
+            let s_off = usize::try_from(u64::from_le_bytes(
+                data[rec + 8..rec + 16].try_into().expect("s_off"),
+            ))
+            .expect("usize");
+            let s_len = usize::try_from(u64::from_le_bytes(
+                data[rec + 16..rec + 24].try_into().expect("s_len"),
+            ))
+            .expect("usize");
+            let abs_off = pay_off + s_off + rel_off;
+            data[abs_off..abs_off + patch.len()].copy_from_slice(&patch);
+            let s_b3 = *blake3::hash(&data[pay_off + s_off..pay_off + s_off + s_len]).as_bytes();
+            data[rec + 32..rec + 64].copy_from_slice(&s_b3);
+            let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+            data[112..144].copy_from_slice(&pay_b3);
+            data[320..352].copy_from_slice(&pay_b3);
+            let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+            data[480..512].copy_from_slice(&hdr_b3);
+            data
+        }
         other => panic!("{id}: unsupported mutation kind `{other}`"),
     }
 }
@@ -130,6 +189,13 @@ fn error_code_matches_class(code: &str, class: &str) -> bool {
         "length_mismatch" => code == "E_NPKG_LENGTH_MISMATCH",
         "bad_magic" => code == "E_NPKG_BAD_MAGIC",
         "padding_tamper" => code == "E_NPKG_NONZERO_PADDING",
+        "invalid_elf_slice" => code == "E_WITNESS_ELF_HEADER" || code == "E_WITNESS_LOADER_IMAGE",
+        "exec_text_mismatch" => code == "E_NPKG_EXEC_TEXT_MISMATCH",
+        "duplicate_isa_profile" => code == "E_NPKG_DUPLICATE_ISA",
+        "overlap" => code == "E_NPKG_OVERLAP",
+        "invalid_fat" => code == "E_NPKG_INVALID_FAT",
+        "flag_mismatch" => code == "E_NPKG_FLAG_MISMATCH",
+        "nonzero_reserved" => code == "E_NPKG_NONZERO_RESERVED",
         other => panic!("unexpected noble-witness-check error class `{other}`"),
     }
 }
@@ -199,7 +265,7 @@ fn canonical_npkg_conformance_v1_witness_check() {
     );
 
     let vectors = doc["vectors"].as_array().expect("vectors array");
-    assert!(vectors.len() >= 25, "must have >= 25 conformance vectors");
+    assert!(vectors.len() >= 40, "must have >= 40 conformance vectors");
 
     let mut applicable_ran = 0usize;
 

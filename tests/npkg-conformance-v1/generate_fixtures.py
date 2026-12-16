@@ -843,6 +843,49 @@ def main() -> None:
     )
     assert len(bad_id_meta_json.encode("utf-8")) == len(v1_meta), "bad_id_meta_json must match v1_meta len"
 
+    bad_contract_meta_json = json.dumps(
+        {
+            "schema": "npkg-metadata/v1",
+            "package_name": "libnoble_conformance_v1.so",
+            "spec_id": v1_spec.hex(),
+            "contract_id": flip_first_hex_nibble(v1_contract.hex()),
+            "abi_id": v1_abi.hex(),
+            "text_vaddr": COMPACT_TEXT_VADDR,
+        },
+        separators=(",", ":"),
+    )
+    assert len(bad_contract_meta_json.encode("utf-8")) == len(v1_meta)
+
+    bad_abi_meta_json = json.dumps(
+        {
+            "schema": "npkg-metadata/v1",
+            "package_name": "libnoble_conformance_v1.so",
+            "spec_id": v1_spec.hex(),
+            "contract_id": v1_contract.hex(),
+            "abi_id": flip_first_hex_nibble(v1_abi.hex()),
+            "text_vaddr": COMPACT_TEXT_VADDR,
+        },
+        separators=(",", ":"),
+    )
+    assert len(bad_abi_meta_json.encode("utf-8")) == len(v1_meta)
+
+    # NFAT geometry for v2_fat_multi_isa.npkg mutations:
+    nfat_dir_end = sdk.NFAT_PAYLOAD_HEADER_SIZE + 2 * sdk.NFAT_SLICE_RECORD_SIZE
+    nfat_slice0_off = align_up(nfat_dir_end, 16)
+    nfat_slice0_end = nfat_slice0_off + len(v2_x86_so)
+    nfat_slice1_off = align_up(nfat_slice0_end, 16)
+    assert nfat_slice1_off > nfat_slice0_end, "v2_nfat must have inter-slice zero padding"
+    nfat_inter_slice_pad_abs_off = v2_offs["payload_off"] + nfat_slice0_end
+    assert v2_bytes[nfat_inter_slice_pad_abs_off] == 0
+
+    # Overlap patch for slice 1 record (starts at rec1 + 8: sl_off, sl_len, rsv1, sl_b3):
+    # Points slice 1 at [nfat_slice0_off .. nfat_slice0_off + 8), overlapping slice 0 with valid BLAKE3.
+    overlap_slice_bytes = v2_nfat[nfat_slice0_off : nfat_slice0_off + 8]
+    overlap_rec1_patch = (
+        struct.pack("<QQQ", nfat_slice0_off, len(overlap_slice_bytes), 0)
+        + sdk.blake3_256(overlap_slice_bytes)
+    ).hex()
+
     vectors: List[Dict[str, Any]] = [
         # --- Positive vectors (5) ---
         {
@@ -1334,6 +1377,256 @@ def main() -> None:
             "expected_accept": False,
             "applicable_verifiers": hosted_four,
             "expected_error_class": "invalid_metadata",
+            "verifier_divergences": {},
+        },
+        # --- Wave 53 Track D2 P0/P1 & NFAT/ELF structural edge cases (13) ---
+        {
+            "id": "neg_27_fat_corrupted_elf_stub_rejected",
+            "category": "negative",
+            "description": "Corrupted \\x7fELF NFAT slice (EI_CLASS=0xff) with recomputed valid NFAT slice + outer payload + header BLAKE3 MUST fail closed",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_nfat_slice_hex_rehash",
+                "slice_index": 0,
+                "slice_rel_offset": 4,
+                "bytes_hex": "ff",
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "invalid_elf_slice",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_28_fat_split_brain_elf_exec_text_rejected",
+            "category": "negative",
+            "description": "Split-brain ELF NFAT slice: mutated PF_X byte in slice 0 with recomputed valid NFAT + outer hashes while exec_text unchanged MUST fail closed",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_nfat_slice_hex_rehash",
+                "slice_index": 0,
+                "slice_rel_offset": COMPACT_TEXT_FOFF,
+                "bytes_hex": f"{(x86_add[0] ^ 1):02x}",
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "exec_text_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_29_fat_split_brain_raw_isa_exec_text_rejected",
+            "category": "negative",
+            "description": "Split-brain raw ISA NFAT slice: mutated aarch64-neon slice 1 with recomputed valid NFAT + outer hashes while exec_text unchanged MUST fail closed",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_aarch64_valid.json",
+            "target_isa": "aarch64-neon",
+            "mutation": {
+                "kind": "overwrite_nfat_slice_hex_rehash",
+                "slice_index": 1,
+                "slice_rel_offset": 0,
+                "bytes_hex": f"{(arm_add[0] ^ 0xFF):02x}",
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "exec_text_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_30_nfat_duplicate_isa_wire_id_rejected",
+            "category": "negative",
+            "description": "Duplicate x86_64-baseline wire_id (3) in NFAT slice directory with valid outer payload/header hashes MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_hex_rehash_outer_payload",
+                "offset": v2_offs["payload_off"] + sdk.NFAT_PAYLOAD_HEADER_SIZE + sdk.NFAT_SLICE_RECORD_SIZE,
+                "bytes_hex": "03000000",
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "duplicate_isa_profile",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_31_nfat_nonzero_inter_slice_padding_rejected",
+            "category": "negative",
+            "description": "Non-zero padding byte between NFAT slices 0 and 1 with valid inner slice + outer payload/header hashes MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "xor_byte_rehash_outer_payload",
+                "offset": nfat_inter_slice_pad_abs_off,
+                "mask": 1,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "padding_tamper",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_32_nfat_overlapping_slices_rejected",
+            "category": "negative",
+            "description": "NFAT slice 1 overlaps slice 0 in directory with recomputed valid slice + outer payload/header hashes MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_hex_rehash_outer_payload",
+                "offset": v2_offs["payload_off"] + sdk.NFAT_PAYLOAD_HEADER_SIZE + sdk.NFAT_SLICE_RECORD_SIZE + 8,
+                "bytes_hex": overlap_rec1_patch,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "overlap",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_33_nfat_zero_slices_rejected",
+            "category": "negative",
+            "description": "NFAT directory declaring slice_count == 0 with recomputed valid outer payload/header hashes MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_hex_rehash_outer_payload",
+                "offset": v2_offs["payload_off"] + 8,
+                "bytes_hex": "00000000",
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "invalid_fat",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_34_metadata_contract_id_mismatch_rejected",
+            "category": "negative",
+            "description": "Mismatched contract_id inside .npkg metadata JSON vs container header (with recomputed metadata/header BLAKE3) MUST fail closed",
+            "npkg_file": "fixtures/v1_single_isa.npkg",
+            "manifest_file": "manifests/v1_single_isa_valid.json",
+            "target_isa": None,
+            "mutation": {
+                "kind": "overwrite_metadata_rehash",
+                "metadata_json": bad_contract_meta_json,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "metadata_id_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_35_metadata_abi_id_mismatch_rejected",
+            "category": "negative",
+            "description": "Mismatched abi_id inside .npkg metadata JSON vs container header (with recomputed metadata/header BLAKE3) MUST fail closed",
+            "npkg_file": "fixtures/v1_single_isa.npkg",
+            "manifest_file": "manifests/v1_single_isa_valid.json",
+            "target_isa": None,
+            "mutation": {
+                "kind": "overwrite_metadata_rehash",
+                "metadata_json": bad_abi_meta_json,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "metadata_id_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_36_fat_unsupported_elf_machine_rejected",
+            "category": "negative",
+            "description": "Unsupported ELF64 e_machine (EM_AARCH64=183 instead of EM_X86_64=62) in NFAT ELF slice with valid recomputed hashes MUST fail closed (parse_elf64_header enforces EM_X86_64)",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "overwrite_nfat_slice_hex_rehash",
+                "slice_index": 0,
+                "slice_rel_offset": 18,
+                "bytes_hex": "b700",
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "invalid_elf_slice",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_37_single_isa_split_brain_elf_exec_text_rejected",
+            "category": "negative",
+            "description": "Split-brain single-ISA ELF payload: mutated PF_X byte with recomputed outer payload/header hashes while exec_text unchanged MUST fail closed",
+            "npkg_file": "fixtures/v1_single_isa.npkg",
+            "manifest_file": "manifests/v1_single_isa_valid.json",
+            "target_isa": None,
+            "mutation": {
+                "kind": "xor_byte_rehash_outer_payload",
+                "offset": v1_offs["payload_off"] + COMPACT_TEXT_FOFF,
+                "mask": 1,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "exec_text_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_38_v2_missing_fat_flag_rejected",
+            "category": "negative",
+            "description": ".npkg v2 header with NPKG_FLAG_FAT_MULTI_ISA cleared and recomputed header BLAKE3 MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v2_fat_multi_isa.npkg",
+            "manifest_file": "manifests/v2_fat_x86_64_valid.json",
+            "target_isa": "x86_64-baseline",
+            "mutation": {
+                "kind": "xor_header_rehash",
+                "offset": 12,
+                "mask": sdk.NPKG_FLAG_FAT_MULTI_ISA,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "flag_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_39_nonzero_header_reserved_rejected",
+            "category": "negative",
+            "description": "Non-zero header reserved_zero byte (offset 248) with recomputed header BLAKE3 MUST fail closed across all 5 verifiers",
+            "npkg_file": "fixtures/v1_single_isa.npkg",
+            "manifest_file": "manifests/v1_single_isa_valid.json",
+            "target_isa": None,
+            "mutation": {
+                "kind": "xor_header_rehash",
+                "offset": 248,
+                "mask": 1,
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": all_five,
+            "expected_error_class": "nonzero_reserved",
             "verifier_divergences": {},
         },
     ]

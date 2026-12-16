@@ -52,6 +52,13 @@ ERROR_CLASS_TO_CODES: Dict[str, Tuple[str, ...]] = {
     "length_mismatch": ("E_NPKG_LENGTH_MISMATCH",),
     "bad_magic": ("E_NPKG_BAD_MAGIC",),
     "padding_tamper": ("E_NPKG_PADDING_TAMPER",),
+    "invalid_elf_slice": ("E_NPKG_ELF_HEADER", "E_NPKG_ELF_INVALID"),
+    "exec_text_mismatch": ("E_NPKG_EXEC_TEXT_MISMATCH",),
+    "duplicate_isa_profile": ("E_NPKG_DUPLICATE_ISA",),
+    "overlap": ("E_NPKG_OVERLAP",),
+    "invalid_fat": ("E_NPKG_INVALID_FAT",),
+    "flag_mismatch": ("E_NPKG_FLAG_MISMATCH",),
+    "nonzero_reserved": ("E_NPKG_NONZERO_RESERVED",),
 }
 
 
@@ -90,6 +97,35 @@ def apply_mutation(base: bytes, mutation: Optional[Dict[str, Any]], vec_id: str)
         off = mutation["offset"]
         data[off : off + len(patch)] = patch
         return bytes(data)
+    if kind == "xor_header_rehash":
+        data[mutation["offset"]] ^= mutation["mask"]
+        data[480:512] = sdk.blake3_256(data[: sdk.NPKG_HEADER_HASH_COVERED])
+        return bytes(data)
+    if kind == "overwrite_hex_rehash_outer_payload":
+        patch = bytes.fromhex(mutation["bytes_hex"])
+        off = mutation["offset"]
+        data[off : off + len(patch)] = patch
+        pay_off, pay_len = struct.unpack_from("<QQ", data, 176)
+        pay_b3 = sdk.blake3_256(data[pay_off : pay_off + pay_len])
+        data[112:144] = pay_b3
+        data[320:352] = pay_b3
+        data[480:512] = sdk.blake3_256(data[: sdk.NPKG_HEADER_HASH_COVERED])
+        return bytes(data)
+    if kind == "overwrite_nfat_slice_hex_rehash":
+        slice_idx = mutation["slice_index"]
+        rel_off = mutation["slice_rel_offset"]
+        patch = bytes.fromhex(mutation["bytes_hex"])
+        pay_off, pay_len = struct.unpack_from("<QQ", data, 176)
+        rec = pay_off + 16 + slice_idx * 64
+        s_off, s_len = struct.unpack_from("<QQ", data, rec + 8)
+        abs_off = pay_off + s_off + rel_off
+        data[abs_off : abs_off + len(patch)] = patch
+        data[rec + 32 : rec + 64] = sdk.blake3_256(data[pay_off + s_off : pay_off + s_off + s_len])
+        pay_b3 = sdk.blake3_256(data[pay_off : pay_off + pay_len])
+        data[112:144] = pay_b3
+        data[320:352] = pay_b3
+        data[480:512] = sdk.blake3_256(data[: sdk.NPKG_HEADER_HASH_COVERED])
+        return bytes(data)
     raise AssertionError(f"{vec_id}: unsupported mutation kind `{kind}`")
 
 
@@ -103,7 +139,7 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
             "Wave 52 zero-divergence ratchet: known_divergences MUST be empty",
         )
         vectors = doc["vectors"]
-        self.assertGreaterEqual(len(vectors), 25)
+        self.assertGreaterEqual(len(vectors), 40)
 
         applicable_ran = 0
 

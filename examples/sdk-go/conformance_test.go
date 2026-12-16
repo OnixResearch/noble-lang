@@ -17,12 +17,14 @@ const (
 )
 
 type conformanceMutation struct {
-	Kind         string `json:"kind"`
-	Offset       int    `json:"offset"`
-	Mask         byte   `json:"mask"`
-	Len          int    `json:"len"`
-	BytesHex     string `json:"bytes_hex"`
-	MetadataJSON string `json:"metadata_json"`
+	Kind           string `json:"kind"`
+	Offset         int    `json:"offset"`
+	Mask           byte   `json:"mask"`
+	Len            int    `json:"len"`
+	BytesHex       string `json:"bytes_hex"`
+	MetadataJSON   string `json:"metadata_json"`
+	SliceIndex     int    `json:"slice_index"`
+	SliceRelOffset int    `json:"slice_rel_offset"`
 }
 
 type conformanceVector struct {
@@ -68,6 +70,13 @@ var goErrorClassToCodes = map[string][]string{
 	"length_mismatch":           {"E_NPKG_LENGTH_MISMATCH"},
 	"bad_magic":                 {"E_NPKG_BAD_MAGIC"},
 	"padding_tamper":            {"E_NPKG_PADDING_TAMPER"},
+	"invalid_elf_slice":         {"E_NPKG_ELF_HEADER", "E_NPKG_ELF_INVALID"},
+	"exec_text_mismatch":        {"E_NPKG_EXEC_TEXT_MISMATCH"},
+	"duplicate_isa_profile":     {"E_NPKG_DUPLICATE_ISA"},
+	"overlap":                   {"E_NPKG_OVERLAP"},
+	"invalid_fat":               {"E_NPKG_INVALID_FAT"},
+	"flag_mismatch":             {"E_NPKG_FLAG_MISMATCH"},
+	"nonzero_reserved":          {"E_NPKG_NONZERO_RESERVED"},
 }
 
 func applyConformanceMutation(t *testing.T, base []byte, mut *conformanceMutation, id string) []byte {
@@ -123,6 +132,45 @@ func applyConformanceMutation(t *testing.T, base []byte, mut *conformanceMutatio
 		}
 		copy(buf[mut.Offset:mut.Offset+len(patch)], patch)
 		return buf
+	case "xor_header_rehash":
+		buf[mut.Offset] ^= mut.Mask
+		hdrB3 := Blake3_256(buf[:NpkgHeaderHashCovered])
+		copy(buf[480:512], hdrB3[:])
+		return buf
+	case "overwrite_hex_rehash_outer_payload":
+		patch, err := hex.DecodeString(mut.BytesHex)
+		if err != nil {
+			t.Fatalf("%s: decode overwrite_hex_rehash_outer_payload: %v", id, err)
+		}
+		copy(buf[mut.Offset:mut.Offset+len(patch)], patch)
+		payOff := int(binary.LittleEndian.Uint64(buf[176:184]))
+		payLen := int(binary.LittleEndian.Uint64(buf[184:192]))
+		payB3 := Blake3_256(buf[payOff : payOff+payLen])
+		copy(buf[112:144], payB3[:])
+		copy(buf[320:352], payB3[:])
+		hdrB3 := Blake3_256(buf[:NpkgHeaderHashCovered])
+		copy(buf[480:512], hdrB3[:])
+		return buf
+	case "overwrite_nfat_slice_hex_rehash":
+		patch, err := hex.DecodeString(mut.BytesHex)
+		if err != nil {
+			t.Fatalf("%s: decode overwrite_nfat_slice_hex_rehash: %v", id, err)
+		}
+		payOff := int(binary.LittleEndian.Uint64(buf[176:184]))
+		payLen := int(binary.LittleEndian.Uint64(buf[184:192]))
+		rec := payOff + 16 + mut.SliceIndex*64
+		sOff := int(binary.LittleEndian.Uint64(buf[rec+8 : rec+16]))
+		sLen := int(binary.LittleEndian.Uint64(buf[rec+16 : rec+24]))
+		absOff := payOff + sOff + mut.SliceRelOffset
+		copy(buf[absOff:absOff+len(patch)], patch)
+		sB3 := Blake3_256(buf[payOff+sOff : payOff+sOff+sLen])
+		copy(buf[rec+32:rec+64], sB3[:])
+		payB3 := Blake3_256(buf[payOff : payOff+payLen])
+		copy(buf[112:144], payB3[:])
+		copy(buf[320:352], payB3[:])
+		hdrB3 := Blake3_256(buf[:NpkgHeaderHashCovered])
+		copy(buf[480:512], hdrB3[:])
+		return buf
 	default:
 		t.Fatalf("%s: unsupported mutation kind %q", id, mut.Kind)
 		return nil
@@ -160,8 +208,8 @@ func TestCanonicalNpkgConformanceV1Go(t *testing.T) {
 	if len(suite.KnownDivergences) != 0 {
 		t.Fatalf("Wave 52 zero-divergence ratchet: expected 0 known_divergences, got %d", len(suite.KnownDivergences))
 	}
-	if len(suite.Vectors) < 25 {
-		t.Fatalf("expected >= 25 conformance vectors, got %d", len(suite.Vectors))
+	if len(suite.Vectors) < 40 {
+		t.Fatalf("expected >= 40 conformance vectors, got %d", len(suite.Vectors))
 	}
 
 	applicableRan := 0
@@ -227,5 +275,81 @@ func TestCanonicalNpkgConformanceV1Go(t *testing.T) {
 
 	if applicableRan != len(suite.Vectors) {
 		t.Fatalf("ran %d != total %d", applicableRan, len(suite.Vectors))
+	}
+}
+
+func TestDiffFuzzBatch(t *testing.T) {
+	casesPath := os.Getenv("NOBLE_DIFF_FUZZ_CASES_JSON")
+	outPath := os.Getenv("NOBLE_DIFF_FUZZ_OUT_JSON")
+	if casesPath == "" || outPath == "" {
+		t.Skip("set NOBLE_DIFF_FUZZ_CASES_JSON and NOBLE_DIFF_FUZZ_OUT_JSON for differential fuzz batch")
+	}
+	raw, err := os.ReadFile(casesPath)
+	if err != nil {
+		t.Fatalf("read cases json: %v", err)
+	}
+	type fuzzCase struct {
+		ID           string  `json:"id"`
+		NpkgPath     string  `json:"npkg_path"`
+		ManifestPath string  `json:"manifest_path"`
+		TargetIsa    *string `json:"target_isa"`
+	}
+	type fuzzVerdict struct {
+		ID       string `json:"id"`
+		Accepted bool   `json:"accepted"`
+		Code     string `json:"code"`
+		Panicked bool   `json:"panicked"`
+		Message  string `json:"message"`
+	}
+	var cases []fuzzCase
+	if err := json.Unmarshal(raw, &cases); err != nil {
+		t.Fatalf("unmarshal cases json: %v", err)
+	}
+	verdicts := make([]fuzzVerdict, 0, len(cases))
+	for _, c := range cases {
+		npkgBytes, err := os.ReadFile(c.NpkgPath)
+		if err != nil {
+			t.Fatalf("%s: read npkg: %v", c.ID, err)
+		}
+		manifestBytes, err := os.ReadFile(c.ManifestPath)
+		if err != nil {
+			t.Fatalf("%s: read manifest: %v", c.ID, err)
+		}
+		targetIsa := ""
+		if c.TargetIsa != nil {
+			targetIsa = *c.TargetIsa
+		}
+		v := fuzzVerdict{ID: c.ID}
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					v.Panicked = true
+					v.Code = "PANIC"
+					v.Message = "recovered panic"
+				}
+			}()
+			_, verr := VerifyWithPinnedManifest(npkgBytes, manifestBytes, targetIsa)
+			if verr == nil {
+				v.Accepted = true
+			} else {
+				var nerr *Error
+				if errors.As(verr, &nerr) {
+					v.Code = nerr.Code
+					v.Message = nerr.Message
+				} else {
+					v.Panicked = true
+					v.Code = "NON_NPKG_ERROR"
+					v.Message = verr.Error()
+				}
+			}
+		}()
+		verdicts = append(verdicts, v)
+	}
+	outBytes, err := json.Marshal(verdicts)
+	if err != nil {
+		t.Fatalf("marshal verdicts: %v", err)
+	}
+	if err := os.WriteFile(outPath, outBytes, 0o600); err != nil {
+		t.Fatalf("write verdicts: %v", err)
 	}
 }
