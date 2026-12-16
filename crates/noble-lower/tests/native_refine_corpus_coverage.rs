@@ -327,9 +327,13 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
                         .blocking_op_counts
                         .entry(first.opcode_tag.to_string())
                         .or_insert(0) += 1;
+                    let mut all_tags: Vec<&'static str> =
+                        rep.blocking_ops.iter().map(|b| b.opcode_tag).collect();
+                    all_tags.sort_unstable();
+                    all_tags.dedup();
                     superopt_stats
                         .blocking_kernels
-                        .push((rel.clone(), first.opcode_tag.to_string()));
+                        .push((rel.clone(), all_tags.join(",")));
                 }
             }
             Err(err) => {
@@ -442,7 +446,7 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         linked_stats.rewrite_opt_rules_applied
     );
     println!(
-        "[superopt_leaf] compiled={}/{} locations_v2_valid={}/{} lap_decoded={}/{} ext_eligible={}/{} ext_ops_used={:?} blocking_ops={:?}",
+        "[superopt_leaf] compiled={}/{} locations_v2_valid={}/{} lap_decoded={}/{} ext_eligible={}/{} ext_ops_used={:?} blocking_ops={:?} blocking_kernels={:?}",
         superopt_stats.compiled,
         files.len(),
         superopt_stats.locations_v2_valid,
@@ -453,6 +457,7 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         superopt_stats.compiled,
         superopt_stats.ext_op_kernel_counts,
         superopt_stats.blocking_op_counts,
+        superopt_stats.blocking_kernels,
     );
     println!(
         "[aarch64] compiled={}/{} lap_roundtrip={} aapcs64_abi_ok={} pure_sem_subset={} rewrite_opt_bytes={}->{} saved={} rewrite_opt_insts={}->{} saved={} rules={} errors={:?}",
@@ -506,12 +511,76 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         "linked regalloc locations/v2 structural issues: {:?}",
         linked_stats.locations_v2_invalid_kernels
     );
+    // Wave 52: `bswap16`, `rol64One`, `rol64Cl`, and `imul32Imm32` proved in `NobleNativeRefineExt.lean`:
+    //   - regalloc_leaf: 64/64 (100.0%) NobleNativeRefineExt-eligible!
+    //   - regalloc_linked: 70/70 (100.0% of safe compiled kernels) NobleNativeRefineExt-eligible
+    //     (only `unsafe_oob_caller` rejected fail-closed with `E_PCC_PROG_SAFETY_FAILED`)!
+    //   - superopt_leaf: 62/64 (96.9%) NobleNativeRefineExt-eligible (only 2 AVX2 `vmovdqu_load`)!
     assert_eq!(
-        leaf_stats.image_binding_ok, leaf_stats.ext_eligible,
-        "100% of NobleNativeRefineExt-eligible leaf kernels must pass consumer ValidatedImageBinding::check"
+        leaf_stats.compiled, 64,
+        "expected 64 compiled leaf regalloc kernels"
+    );
+    assert_eq!(
+        leaf_stats.ext_eligible, leaf_stats.compiled,
+        "100.0% (64/64) of compiled leaf regalloc kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        leaf_stats.blocking_kernels
     );
     assert!(
-        linked_stats.image_binding_ok >= leaf_stats.ext_eligible,
+        leaf_stats.blocking_op_counts.is_empty(),
+        "leaf regalloc must have zero blocking ops, got {:?}",
+        leaf_stats.blocking_op_counts
+    );
+    assert_eq!(
+        linked_stats.compiled, 71,
+        "expected 71 compiled linked regalloc kernels (70 safe + 1 unsafe_oob_caller control)"
+    );
+    assert_eq!(
+        linked_stats.ext_eligible,
+        linked_stats.compiled - 1,
+        "100.0% (70/70) of safe compiled linked regalloc kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        linked_stats.blocking_kernels
+    );
+    assert_eq!(
+        linked_stats.blocking_kernels,
+        vec![(
+            "kernels/nssa1/unsafe_oob_caller.nssa".to_string(),
+            "E_PCC_PROG_SAFETY_FAILED".to_string()
+        )],
+        "only unsafe_oob_caller negative control may be rejected in linked regalloc"
+    );
+    assert_eq!(
+        superopt_stats.compiled, 64,
+        "expected 64 compiled superopt leaf kernels"
+    );
+    assert_eq!(
+        superopt_stats.ext_eligible, 62,
+        "62/64 (96.9%) of compiled superopt leaf kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        superopt_stats.blocking_op_counts
+    );
+    assert_eq!(
+        superopt_stats.blocking_op_counts.len(),
+        1,
+        "only AVX2 vmovdqu_load may remain blocking in superopt_leaf, got {:?}",
+        superopt_stats.blocking_op_counts
+    );
+    assert_eq!(
+        superopt_stats.blocking_op_counts.get("vmovdqu_load").copied(),
+        Some(2),
+        "expected exactly 2 AVX2 vmovdqu_load blocking kernels in superopt_leaf"
+    );
+
+    let leaf_bswap16_kernels = leaf_stats
+        .ext_op_kernel_counts
+        .get("bswap16")
+        .copied()
+        .unwrap_or(0);
+    assert_eq!(
+        leaf_stats.image_binding_ok + leaf_bswap16_kernels,
+        leaf_stats.compiled,
+        "100% of non-bswap16 leaf kernels must pass base consumer ValidatedImageBinding::check"
+    );
+    assert!(
+        linked_stats.image_binding_ok >= leaf_stats.image_binding_ok,
         "linked kernels without call_sw/bswap16 must pass base ValidatedImageBinding::check"
     );
     assert_eq!(

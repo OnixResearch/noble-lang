@@ -10,17 +10,22 @@ Extends Noble's reusable source-to-native validator (`NobleNativeRefine` /
 
 1. **Extended Native Operations & Exact x86-64 Byte-Level Encodings/Decodings:**
    - Byte-swap & big-endian wire ops: `bswap64` (`0x48 0x0F 0xC8+r`), `bswap32`
-     (`0x0F 0xC8+r`), and region-checked `loadBE32`/`loadBE64`/`storeBE32`/`storeBE64`
-     with proved byte-order, involution, and roundtrip laws.
-   - Rotate-left ops: `rol64` (`0x48 0xC1 /0 ib`), `rol32` (`0xC1 /0 ib`).
-   - 3-operand multiply by sign-extended 32-bit immediate: `imulImm32` (`0x48 0x69 /r id`).
+     (`0x0F 0xC8+r`), `bswap16` (`0x66 [0x41] 0xC1 /0 0x08` = `rol r16, 8`, preserving
+     upper 48 bits), and region-checked `loadBE16`/`loadBE32`/`loadBE64`/
+     `storeBE16`/`storeBE32`/`storeBE64` with proved byte-order, involution, and
+     roundtrip laws.
+   - Rotate-left ops: `rol64` (`0x48 0xC1 /0 ib`), `rol64One` (`0x48/0x49 0xD1 /0`),
+     `rol64Cl` (`0x48/0x49 0xD3 /0`), `rol32` (`0xC1 /0 ib`).
+   - 3-operand multiply by 32-bit immediate: `imulImm32` (`0x48 0x69 /r id`, 64-bit) and
+     `imul32Imm32` (`[REX] 0x69 /r id`, 32-bit zero-extending).
    - 32-bit zero-extending ALU ops: `add32` (`0x01 /r`), `sub32` (`0x29 /r`),
      `xor32` (`0x31 /r`), `and32` (`0x21 /r`), `or32` (`0x09 /r`) with exact x86-64
      upper-32-bit zero-extension proofs.
    - Linked compositional calls: `callRel32` (`0xE8 id`) invoking a certified
      `ExtCalleeContract` under full System V AMD64 ABI havoc on caller-saved registers.
-   - Strict restricted-flag discipline: arithmetic, shifts, `rol`, `imul`, `bswap`,
-     32-bit ALU, and `callSW` all clear flags to `none` (zero stale flags!).
+   - Strict restricted-flag discipline: arithmetic, shifts, `rol`, `rol64One`, `imul`,
+     `imul32Imm32`, `bswap16/32/64`, 32-bit ALU, and `callSW` all clear flags to `none`
+     (zero stale flags!).
 
 2. **Reusable Compositional Soundness & Explicit Inclusive Native Instruction Bounds:**
    - `validateExt_sound`: proved once for every validated `ExtProg`, establishing:
@@ -73,6 +78,13 @@ open NobleNative.Refine (calleeSaved unsaved)
     SECTION 1: Extended Bit-Level Primitives & Big-Endian Memory Operations
     ============================================================================ -/
 
+/-- Exact x86-64 `rol r16, 8` (`bswap16`): swaps low 2 bytes while preserving bits 16..63. -/
+def bswap16 (v : W) : W :=
+  let b0 := BitVec.zeroExtend 64 (BitVec.extractLsb' 0 8 v)
+  let b1 := BitVec.zeroExtend 64 (BitVec.extractLsb' 8 8 v)
+  let hi := (v >>> 16#64) <<< 16#64
+  hi ||| (b0 <<< 8#64) ||| b1
+
 /-- Exact x86-64 `bswap r32`: reverses low 4 bytes and zero-extends bits 32..63. -/
 def bswap32 (v : W) : W :=
   let b0 := BitVec.zeroExtend 64 (BitVec.extractLsb' 0 8 v)
@@ -93,6 +105,10 @@ def bswap64 (v : W) : W :=
   let b7 := BitVec.zeroExtend 64 (BitVec.extractLsb' 56 8 v)
   (b0 <<< 56#64) ||| (b1 <<< 48#64) ||| (b2 <<< 40#64) ||| (b3 <<< 32#64) |||
   (b4 <<< 24#64) ||| (b5 <<< 16#64) ||| (b6 <<< 8#64) ||| b7
+
+/-- Exact parity with `X86_64StoreWorldSem.bswap16In64`. -/
+theorem bswap16_eq_storeWorld (v : W) :
+    bswap16 v = X86_64StoreWorldSem.bswap16In64 v := rfl
 
 /-- Exact parity with `X86_64StoreWorldSem.bswap32Zext64`. -/
 theorem bswap32_eq_storeWorld (v : W) :
@@ -118,6 +134,11 @@ def rol32 (v : W) (n : Nat) : W :=
 /-- Exact x86-64 3-operand multiply by sign-extended 32-bit immediate (`imul r64, r64, imm32`). -/
 def imulImm32 (v : W) (imm : BitVec 32) : W :=
   v * imm.signExtend 64
+
+/-- Exact x86-64 32-bit 3-operand multiply by 32-bit immediate (`imul r32, r32, imm32`),
+    zero-extending bits 32..63 of the 64-bit destination register. -/
+def imul32Imm32 (v : W) (imm : BitVec 32) : W :=
+  (v.setWidth 32 * imm).setWidth 64
 
 /-- 32-bit ALU opcodes (each zero-extends bits 32..63 of the 64-bit destination register). -/
 inductive ExtAlu32Op where
@@ -159,8 +180,26 @@ theorem evalAlu32_upper_zero (op : ExtAlu32Op) (x y : W) :
 theorem rol32_upper_zero (v : W) (n : Nat) : (rol32 v n >>> (32 : Nat)) = 0#64 :=
   zext32_upper_zero _
 
+/-- `imul32Imm32` strictly zero-extends bits 32..63. -/
+theorem imul32Imm32_upper_zero (v : W) (imm : BitVec 32) :
+    (imul32Imm32 v imm >>> (32 : Nat)) = 0#64 :=
+  zext32_upper_zero _
+
 /-- `rol64` by 0 is identity. -/
 theorem rol64_zero (v : W) : rol64 v 0 = v := rfl
+
+private theorem getLsbD_hi16 (v : W) (i : Nat) (hi : i < 64) :
+    (((v >>> 16#64) <<< 16#64)).getLsbD i = if 16 ≤ i then v.getLsbD i else false := by
+  change (((v >>> (16#64 : W).toNat) <<< (16#64 : W).toNat)).getLsbD i = _
+  have h16 : (16#64 : W).toNat = 16 := rfl
+  rw [h16, BitVec.getLsbD_shiftLeft, decide_eq_true hi, Bool.true_and]
+  by_cases hlt : i < 16
+  · have hnot : ¬ (16 ≤ i) := by omega
+    simp [hlt, hnot]
+  · have hge : 16 ≤ i := Nat.le_of_not_lt hlt
+    rw [decide_eq_false hlt, Bool.not_false, Bool.true_and, BitVec.getLsbD_ushiftRight,
+        show 16 + (i - 16) = i by omega]
+    simp [hge]
 
 private theorem getLsbD_shl_extract8 (v : W) (srcOff dstOff i : Nat)
     (hdst : dstOff < 64) (hi : i < 64) :
@@ -182,6 +221,65 @@ private theorem getLsbD_shl_extract8 (v : W) (srcOff dstOff i : Nat)
       simp [h8, hin]
     · have hout : ¬ (dstOff ≤ i ∧ i < dstOff + 8) := by omega
       simp [h8, hout]
+
+private theorem bswap16_getLsbD (v : W) (i : Nat) (hi : i < 64) :
+    (bswap16 v).getLsbD i =
+      if i < 8 then v.getLsbD (8 + i)
+      else if i < 16 then v.getLsbD (i - 8)
+      else v.getLsbD i := by
+  unfold bswap16
+  simp only [BitVec.getLsbD_or]
+  rw [getLsbD_hi16 v i hi, getLsbD_shl_extract8 v 0 8 i (by omega) hi]
+  simp only [BitVec.getLsbD_setWidth, decide_eq_true hi, Bool.true_and,
+    BitVec.getLsbD_extractLsb']
+  by_cases h0 : i < 8
+  · simp [h0, show ¬(16 ≤ i) by omega, show ¬(8 ≤ i ∧ i < 16) by omega]
+  · by_cases h1 : i < 16
+    · simp [h0, h1, show ¬(16 ≤ i) by omega, show 8 ≤ i ∧ i < 16 by omega]
+    · simp [h0, h1, show 16 ≤ i by omega, show ¬(8 ≤ i ∧ i < 16) by omega]
+
+/-- `bswap16` strictly preserves upper 48 bits (bits 16..63). -/
+theorem bswap16_preserves_upper48 (v : W) :
+    (bswap16 v >>> (16 : Nat)) = (v >>> (16 : Nat)) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_ushiftRight]
+  by_cases h : 16 + i < 64
+  · rw [bswap16_getLsbD v (16 + i) h]
+    simp [show ¬(16 + i < 8) by omega, show ¬(16 + i < 16) by omega]
+  · rw [BitVec.getLsbD_of_ge _ _ (by omega), BitVec.getLsbD_of_ge _ _ (by omega)]
+
+/-- `bswap16` is an exact involution on all 64-bit words (preserving bits 16..63). -/
+theorem bswap16_involution (v : W) : bswap16 (bswap16 v) = v := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [bswap16_getLsbD _ i hi]
+  by_cases h0 : i < 8
+  · simp only [h0, ↓reduceIte]
+    rw [bswap16_getLsbD v (8 + i) (by omega)]
+    simp only [show ¬(8 + i < 8) by omega, show 8 + i < 16 by omega, ↓reduceIte]
+    congr 1; omega
+  · by_cases h1 : i < 16
+    · simp only [h0, h1, ↓reduceIte]
+      rw [bswap16_getLsbD v (i - 8) (by omega)]
+      simp only [show i - 8 < 8 by omega, ↓reduceIte]
+      congr 1; omega
+    · simp only [h0, h1, ↓reduceIte]
+      rw [bswap16_getLsbD v i hi]
+      simp [h0, h1]
+
+theorem bswap16_zext16 (v : W) :
+    bswap16 ((v.setWidth 16).setWidth 64) = ((bswap16 v).setWidth 16).setWidth 64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [bswap16_getLsbD _ i hi]
+  simp only [BitVec.getLsbD_setWidth, decide_eq_true hi, Bool.true_and]
+  rw [bswap16_getLsbD v i hi]
+  by_cases h0 : i < 8
+  · simp [h0, show 8 + i < 16 by omega, show 8 + i < 64 by omega, show i < 16 by omega]
+  · by_cases h1 : i < 16
+    · simp [h0, h1, show i - 8 < 16 by omega, show i - 8 < 64 by omega]
+    · simp [h0, h1]
 
 private theorem bswap32_getLsbD (v : W) (i : Nat) (hi : i < 64) :
     (bswap32 v).getLsbD i =
@@ -384,6 +482,10 @@ theorem bswap32_zext32 (v : W) : bswap32 ((v.setWidth 32).setWidth 64) = bswap32
         · simp [h0, h1, h2, h3, BitVec.getLsbD_setWidth, show i - 24 < 32 by omega, show i - 24 < 64 by omega]
         · simp [h0, h1, h2, h3]
 
+/-- Region-checked big-endian 16-bit load (`movzxw` + `rol r16, 8`, upper 48 bits zero). -/
+def loadBE16 (a : Call) (s : Cpu) (addr : W) : Option W :=
+  (loadAt a s addr 2).map bswap16
+
 /-- Region-checked big-endian 32-bit load (`movl` + `bswapl`, upper 32 bits zero). -/
 def loadBE32 (a : Call) (s : Cpu) (addr : W) : Option W :=
   (loadAt a s addr 4).map bswap32
@@ -391,6 +493,10 @@ def loadBE32 (a : Call) (s : Cpu) (addr : W) : Option W :=
 /-- Region-checked big-endian 64-bit load (`movq` + `bswapq`). -/
 def loadBE64 (a : Call) (s : Cpu) (addr : W) : Option W :=
   (loadAt a s addr 8).map bswap64
+
+/-- Region-checked big-endian 16-bit store (`rol r16, 8` + `movw`). -/
+def storeBE16 (a : Call) (s : Cpu) (addr v : W) : Cpu :=
+  storeAt a s addr (bswap16 v) 2
 
 /-- Region-checked big-endian 32-bit store (`bswapl` + `movl`). -/
 def storeBE32 (a : Call) (s : Cpu) (addr v : W) : Cpu :=
@@ -448,6 +554,38 @@ theorem loadBE64_storeBE64_roundtrip {a : Call} {s : Cpu} {addr v : W} {o : Nat}
   rw [roundtrip8 o (bswap64 v) s.heap (by omega)]
   simp [bswap64_involution]
 
+/-- 2-byte little-endian `loadBytes` / `writeBytes` roundtrip (zero-extending bits 16..63). -/
+theorem roundtrip2 (i : Nat) (v : W) (buf : Buf) (hb : i + 2 ≤ buf.size) :
+    loadBytes (writeBytes i v 2 buf) i 2 = some ((v.setWidth 16).setWidth 64) := by
+  have h : ∀ k, k ≤ 2 → ∃ x, loadBytes (writeBytes i v 2 buf) i k = some x ∧
+      ∀ j, j < 64 → x.getLsbD j = (decide (j < 8 * k) && v.getLsbD j) := by
+    intro k hk
+    induction k with
+    | zero => exact ⟨0, rfl, fun j _ => by simp⟩
+    | succ k ih =>
+      obtain ⟨x, prev, bits⟩ := ih (by omega)
+      rw [loadBytes, writeBytes_get_written i v 2 buf k (by omega) hb, prev]
+      refine ⟨x ||| (((v >>> (8 * k)).toNat.toUInt8).toBitVec.setWidth 64 <<< (8 * k)), rfl, ?_⟩
+      intro j hj
+      rw [BitVec.getLsbD_or, bits j hj, byteTerm_bits_ext v k j hj]
+      by_cases lo : j < 8 * k
+      · simp [lo, Nat.not_le.mpr lo, show j < 8 * (k + 1) by omega]
+      · simp [lo, Nat.le_of_not_lt lo, Nat.mul_add]
+  obtain ⟨x, hx, bits⟩ := h 2 (by omega)
+  refine hx.trans (congrArg some (BitVec.eq_of_getLsbD_eq ?_))
+  intro j hj
+  rw [bits j hj, BitVec.getLsbD_setWidth, BitVec.getLsbD_setWidth, decide_eq_true hj, Bool.true_and]
+
+/-- Big-endian 16-bit store followed by `loadBE16` at the same address returns `some (zext16 v)`. -/
+theorem loadBE16_storeBE16_roundtrip {a : Call} {s : Cpu} {addr v : W} {o : Nat}
+    (hloc : locate a.regions 0 addr.toNat 2 = some (o, true))
+    (hsz : s.heap.size = total a.regions) :
+    loadBE16 a (storeBE16 a s addr v) addr = some ((v.setWidth 16).setWidth 64) := by
+  have hr := locate_range a.regions 0 addr.toNat 2 o true hloc
+  simp only [loadBE16, storeBE16, loadAt, storeAt, hloc]
+  rw [roundtrip2 o (bswap16 v) s.heap (by omega)]
+  simp [bswap16_zext16, bswap16_involution]
+
 /-- Big-endian 32-bit store followed by `loadBE32` at the same address returns `some (zext32 v)`. -/
 theorem loadBE32_storeBE32_roundtrip {a : Call} {s : Cpu} {addr v : W} {o : Nat}
     (hloc : locate a.regions 0 addr.toNat 4 = some (o, true))
@@ -463,17 +601,21 @@ theorem loadBE32_storeBE32_roundtrip {a : Call} {s : Cpu} {addr v : W} {o : Nat}
     ============================================================================ -/
 
 /-- Extended x86-64 instruction set: wraps `X86_64ScalarSuperoptSem.Inst` plus
-    `bswap64`, `bswap32`, `rol64`, `rol32`, `imulImm32`, 32-bit zero-extending ALU,
-    and `callRel32` (`0xE8 rel32`). -/
+    `bswap64`, `bswap32`, `bswap16`, `rol64`, `rol64One`, `rol64Cl`, `rol32`,
+    `imulImm32`, `imul32Imm32`, 32-bit zero-extending ALU, and `callRel32` (`0xE8 rel32`). -/
 inductive ExtInst where
-  | base      (inst : Inst)
-  | bswap64   (r : Gpr)
-  | bswap32   (r : Gpr)
-  | rol64     (r : Gpr) (imm : UInt8)
-  | rol32     (r : Gpr) (imm : UInt8)
-  | imulImm32 (dst src : Gpr) (imm : BitVec 32)
-  | alu32     (op : ExtAlu32Op) (dst src : Gpr)
-  | callRel32 (rel : BitVec 32)
+  | base        (inst : Inst)
+  | bswap64     (r : Gpr)
+  | bswap32     (r : Gpr)
+  | bswap16     (r : Gpr)
+  | rol64       (r : Gpr) (imm : UInt8)
+  | rol64One    (r : Gpr)
+  | rol64Cl     (r : Gpr)
+  | rol32       (r : Gpr) (imm : UInt8)
+  | imulImm32   (dst src : Gpr) (imm : BitVec 32)
+  | imul32Imm32 (dst src : Gpr) (imm : BitVec 32)
+  | alu32       (op : ExtAlu32Op) (dst src : Gpr)
+  | callRel32   (rel : BitVec 32)
   deriving DecidableEq, Repr
 
 /-- Exact x86-64 opcode byte for 32-bit `op r/m32, r32`. -/
@@ -494,20 +636,30 @@ def alu32OfOpcode? : UInt8 → Option ExtAlu32Op
   | _    => none
 
 /-- Exact x86-64 byte encoder for all newly extended instructions (`bswap64`, `bswap32`,
-    `rol64`, `rol32`, `imulImm32`, 32-bit ALU, `callRel32`). -/
+    `bswap16`, `rol64`, `rol64One`, `rol32`, `imulImm32`, `imul32Imm32`, 32-bit ALU, `callRel32`). -/
 def encodeExtOnly : ExtInst → Option (List UInt8)
   | .bswap64 r =>
     some [if r.isExt then 0x49 else 0x48, 0x0F, 0xC8 + r.low3]
   | .bswap32 r =>
     some ((if r.isExt then [0x41] else []) ++ [0x0F, 0xC8 + r.low3])
+  | .bswap16 r =>
+    some ([0x66] ++ (if r.isExt then [0x41] else []) ++ [0xC1, 0xC0 + r.low3, 0x08])
   | .rol64 r imm =>
     some [if r.isExt then 0x49 else 0x48, 0xC1, 0xC0 + r.low3, imm]
+  | .rol64One r =>
+    some [if r.isExt then 0x49 else 0x48, 0xD1, 0xC0 + r.low3]
+  | .rol64Cl r =>
+    some [if r.isExt then 0x49 else 0x48, 0xD3, 0xC0 + r.low3]
   | .rol32 r imm =>
     some ((if r.isExt then [0x41] else []) ++ [0xC1, 0xC0 + r.low3, imm])
   | .imulImm32 dst src imm =>
     let rex : UInt8 := (0x48 : UInt8) ||| (if dst.isExt then 4 else 0) ||| (if src.isExt then 1 else 0)
     let modrm : UInt8 := (0xC0 : UInt8) ||| (dst.low3 <<< 3) ||| src.low3
     some ([rex, 0x69, modrm] ++ u32ToLeBytes imm)
+  | .imul32Imm32 dst src imm =>
+    let rb : UInt8 := (if dst.isExt then (4 : UInt8) else 0) ||| (if src.isExt then 1 else 0)
+    let modrm : UInt8 := (0xC0 : UInt8) ||| (dst.low3 <<< 3) ||| src.low3
+    some ((if rb == 0 then [] else [(0x40 : UInt8) ||| rb]) ++ [0x69, modrm] ++ u32ToLeBytes imm)
   | .alu32 op dst src =>
     let rb : UInt8 := (if src.isExt then (4 : UInt8) else 0) ||| (if dst.isExt then 1 else 0)
     let modrm : UInt8 := (0xC0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3
@@ -529,6 +681,20 @@ def decodeExtOnly (bs : List UInt8) : Option (ExtInst × Nat) :=
     if m &&& 0xF8 == 0xC0 then
       (Gpr.ofExtLow3 false (m &&& 7)).map fun r => (.rol32 r imm, 3)
     else none
+  | 0x66 :: 0xC1 :: m :: 0x08 :: _ =>
+    if m &&& 0xF8 == 0xC0 then
+      (Gpr.ofExtLow3 false (m &&& 7)).map fun r => (.bswap16 r, 4)
+    else none
+  | 0x66 :: 0x41 :: 0xC1 :: m :: 0x08 :: _ =>
+    if m &&& 0xF8 == 0xC0 then
+      (Gpr.ofExtLow3 true (m &&& 7)).map fun r => (.bswap16 r, 5)
+    else none
+  | 0x69 :: modrm :: b0 :: b1 :: b2 :: b3 :: _ =>
+    if modrm >>> 6 == 3 then do
+      let dst ← Gpr.ofExtLow3 false ((modrm >>> 3) &&& 7)
+      let src ← Gpr.ofExtLow3 false (modrm &&& 7)
+      some (.imul32Imm32 dst src (leBytesToU32 b0 b1 b2 b3), 6)
+    else none
   | op :: m :: rest =>
     if op &&& 0xF0 == 0x40 then
       let rexW := (op &&& 8) != 0
@@ -547,11 +713,22 @@ def decodeExtOnly (bs : List UInt8) : Option (ExtInst × Nat) :=
           (Gpr.ofExtLow3 rexB (modrm &&& 7)).map fun r =>
             (if rexW then .rol64 r imm else .rol32 r imm, 4)
         else none
+      | 0xD1, modrm :: _ =>
+        if rexW && !rexR && (modrm &&& 0xF8 == 0xC0) then
+          (Gpr.ofExtLow3 rexB (modrm &&& 7)).map fun r => (.rol64One r, 3)
+        else none
+      | 0xD3, modrm :: _ =>
+        if rexW && !rexR && (modrm &&& 0xF8 == 0xC0) then
+          (Gpr.ofExtLow3 rexB (modrm &&& 7)).map fun r => (.rol64Cl r, 3)
+        else none
       | 0x69, modrm :: b0 :: b1 :: b2 :: b3 :: _ =>
-        if rexW && (modrm >>> 6 == 3) then do
+        if modrm >>> 6 == 3 then do
           let dst ← Gpr.ofExtLow3 rexR ((modrm >>> 3) &&& 7)
           let src ← Gpr.ofExtLow3 rexB (modrm &&& 7)
-          some (.imulImm32 dst src (leBytesToU32 b0 b1 b2 b3), 7)
+          let imm := leBytesToU32 b0 b1 b2 b3
+          if rexW then some (.imulImm32 dst src imm, 7)
+          else if rexR || rexB then some (.imul32Imm32 dst src imm, 7)
+          else none
         else none
       | op2, modrm :: _ =>
         if !rexW && (modrm >>> 6 == 3) then do
@@ -630,9 +807,24 @@ private theorem decode_encode_bswap32 (r : Gpr) (rest : List UInt8) :
       some (.bswap32 r, if r.isExt then 3 else 2) := by
   cases r <;> rfl
 
+private theorem decode_encode_bswap16 (r : Gpr) (rest : List UInt8) :
+    decodeExtInst (([0x66] ++ (if r.isExt then [0x41] else []) ++ [0xC1, 0xC0 + r.low3, 0x08]) ++ rest) =
+      some (.bswap16 r, if r.isExt then 5 else 4) := by
+  cases r <;> rfl
+
 private theorem decode_encode_rol64 (r : Gpr) (imm : UInt8) (rest : List UInt8) :
     decodeExtInst ((if r.isExt then 0x49 else 0x48) :: 0xC1 :: (0xC0 + r.low3) :: imm :: rest) =
       some (.rol64 r imm, 4) := by
+  cases r <;> rfl
+
+private theorem decode_encode_rol64One (r : Gpr) (rest : List UInt8) :
+    decodeExtInst ((if r.isExt then 0x49 else 0x48) :: 0xD1 :: (0xC0 + r.low3) :: rest) =
+      some (.rol64One r, 3) := by
+  cases r <;> rfl
+
+private theorem decode_encode_rol64Cl (r : Gpr) (rest : List UInt8) :
+    decodeExtInst ((if r.isExt then 0x49 else 0x48) :: 0xD3 :: (0xC0 + r.low3) :: rest) =
+      some (.rol64Cl r, 3) := by
   cases r <;> rfl
 
 private theorem decode_encode_rol32 (r : Gpr) (imm : UInt8) (rest : List UInt8) :
@@ -650,13 +842,14 @@ private theorem decodeExtOnly_imul_step (rex modrm b0 b1 b2 b3 : UInt8) (rest : 
     (h1 : (rex &&& 0xF0 == 0x40) = true) (h2 : (rex &&& 2 != 0) = false)
     (h3 : (rex &&& 8 != 0) = true) (h4 : (rex &&& 4 != 0) = eR) (h5 : (rex &&& 1 != 0) = eB)
     (hne1 : rex ≠ 0xE8) (hne2 : rex ≠ 0x0F) (hne3 : rex ≠ 0xC1)
+    (hne4 : rex ≠ 0x66) (hne5 : rex ≠ 0x69)
     (hmod : (modrm >>> 6 == 3) = true)
     (hd : Gpr.ofExtLow3 eR ((modrm >>> 3) &&& 7) = some dst)
     (hs : Gpr.ofExtLow3 eB (modrm &&& 7) = some src) :
     decodeExtInst (rex :: 0x69 :: modrm :: b0 :: b1 :: b2 :: b3 :: rest) =
       some (.imulImm32 dst src (leBytesToU32 b0 b1 b2 b3), 7) := by
   unfold decodeExtInst decodeExtOnly
-  simp [hne1, hne2, hne3, h1, h2, h3, h4, h5, hmod, hd, hs]
+  simp [hne1, hne2, hne3, hne4, hne5, h1, h2, h3, h4, h5, hmod, hd, hs]
 
 private theorem decode_encode_imulImm32 (dst src : Gpr) (imm : BitVec 32) (rest : List UInt8) :
     let rex : UInt8 := (0x48 : UInt8) ||| (if dst.isExt then 4 else 0) ||| (if src.isExt then 1 else 0)
@@ -670,19 +863,83 @@ private theorem decode_encode_imulImm32 (dst src : Gpr) (imm : BitVec 32) (rest 
   cases hd : dst.isExt <;> cases hs : src.isExt
   · have hrex : rex = 0x48 := by simp [rex, hd, hs]
     rw [hrex, decodeExtOnly_imul_step 0x48 modrm _ _ _ _ rest false false dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
   · have hrex : rex = 0x49 := by simp [rex, hd, hs]; decide
     rw [hrex, decodeExtOnly_imul_step 0x49 modrm _ _ _ _ rest false true dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
   · have hrex : rex = 0x4C := by simp [rex, hd, hs]; decide
     rw [hrex, decodeExtOnly_imul_step 0x4C modrm _ _ _ _ rest true false dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
   · have hrex : rex = 0x4D := by simp [rex, hd, hs]; decide
     rw [hrex, decodeExtOnly_imul_step 0x4D modrm _ _ _ _ rest true true dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
+
+private theorem decodeExtOnly_imul32_norex (modrm b0 b1 b2 b3 : UInt8) (rest : List UInt8)
+    (dst src : Gpr) (hmod : (modrm >>> 6 == 3) = true)
+    (hd : Gpr.ofExtLow3 false ((modrm >>> 3) &&& 7) = some dst)
+    (hs : Gpr.ofExtLow3 false (modrm &&& 7) = some src) :
+    decodeExtInst (0x69 :: modrm :: b0 :: b1 :: b2 :: b3 :: rest) =
+      some (.imul32Imm32 dst src (leBytesToU32 b0 b1 b2 b3), 6) := by
+  unfold decodeExtInst decodeExtOnly
+  simp [hmod, hd, hs]
+
+private theorem decodeExtOnly_imul32_rex (rex modrm b0 b1 b2 b3 : UInt8) (rest : List UInt8)
+    (eR eB : Bool) (dst src : Gpr)
+    (h1 : (rex &&& 0xF0 == 0x40) = true) (h2 : (rex &&& 2 != 0) = false)
+    (h3 : (rex &&& 8 != 0) = false) (h4 : (rex &&& 4 != 0) = eR) (h5 : (rex &&& 1 != 0) = eB)
+    (hor : (eR || eB) = true)
+    (hne1 : rex ≠ 0xE8) (hne2 : rex ≠ 0x0F) (hne3 : rex ≠ 0xC1)
+    (hne4 : rex ≠ 0x66) (hne5 : rex ≠ 0x69)
+    (hmod : (modrm >>> 6 == 3) = true)
+    (hd : Gpr.ofExtLow3 eR ((modrm >>> 3) &&& 7) = some dst)
+    (hs : Gpr.ofExtLow3 eB (modrm &&& 7) = some src) :
+    decodeExtInst (rex :: 0x69 :: modrm :: b0 :: b1 :: b2 :: b3 :: rest) =
+      some (.imul32Imm32 dst src (leBytesToU32 b0 b1 b2 b3), 7) := by
+  unfold decodeExtInst decodeExtOnly
+  simp [hne1, hne2, hne3, hne4, hne5, h1, h2, h3, h4, h5, hor, hmod, hd, hs]
+
+private theorem decode_encode_imul32Imm32 (dst src : Gpr) (imm : BitVec 32) (rest : List UInt8) :
+    let rb : UInt8 := (if dst.isExt then (4 : UInt8) else 0) ||| (if src.isExt then 1 else 0)
+    let modrm : UInt8 := (0xC0 : UInt8) ||| (dst.low3 <<< 3) ||| src.low3
+    decodeExtInst (((if rb == 0 then [] else [(0x40 : UInt8) ||| rb]) ++ [0x69, modrm] ++ u32ToLeBytes imm) ++ rest) =
+      some (.imul32Imm32 dst src imm, if rb == 0 then 6 else 7) := by
+  intro rb modrm
+  obtain ⟨hmod, hreg, hrm⟩ := modrm_reg_rm_decode dst src
+  have hle := ext_leBytesToU32_u32ToLeBytes imm
+  simp only [u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append]
+  cases hd : dst.isExt <;> cases hs : src.isExt
+  · have hrb : rb = 0 := by simp [rb, hd, hs]
+    rw [hrb]; simp only [beq_self_eq_true, ↓reduceIte, List.nil_append]
+    rw [decodeExtOnly_imul32_norex modrm _ _ _ _ rest dst src hmod
+      (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
+  · have hrb : rb = 1 := by simp [rb, hd, hs]
+    rw [hrb]; simp only [show ((1 : UInt8) == 0) = false from rfl, show ((0x40 : UInt8) ||| 1) = 0x41 from rfl,
+      Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
+    rw [decodeExtOnly_imul32_rex 0x41 modrm _ _ _ _ rest false true dst src
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
+  · have hrb : rb = 4 := by simp [rb, hd, hs]
+    rw [hrb]; simp only [show ((4 : UInt8) == 0) = false from rfl, show ((0x40 : UInt8) ||| 4) = 0x44 from rfl,
+      Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
+    rw [decodeExtOnly_imul32_rex 0x44 modrm _ _ _ _ rest true false dst src
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
+  · have hrb : rb = 5 := by simp [rb, hd, hs]; decide
+    rw [hrb]; simp only [show ((5 : UInt8) == 0) = false from rfl, show ((0x40 : UInt8) ||| 5) = 0x45 from rfl,
+      Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
+    rw [decodeExtOnly_imul32_rex 0x45 modrm _ _ _ _ rest true true dst src
+      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hd]; exact Gpr.ofExtLow3_eq dst) (by rw [hrm, ← hs]; exact Gpr.ofExtLow3_eq src), hle]
 
 private theorem decodeExtOnly_alu32_norex (op : ExtAlu32Op) (modrm : UInt8) (rest : List UInt8)
@@ -702,11 +959,12 @@ private theorem decodeExtOnly_alu32_rex (rex : UInt8) (op : ExtAlu32Op) (modrm :
     (h1 : (rex &&& 0xF0 == 0x40) = true) (h2 : (rex &&& 2 != 0) = false)
     (h3 : (rex &&& 8 != 0) = false) (h4 : (rex &&& 4 != 0) = eR) (h5 : (rex &&& 1 != 0) = eB)
     (hne1 : rex ≠ 0xE8) (hne2 : rex ≠ 0x0F) (hne3 : rex ≠ 0xC1)
+    (hne4 : rex ≠ 0x66) (hne5 : rex ≠ 0x69)
     (hmod : (modrm >>> 6 == 3) = true)
     (hs : Gpr.ofExtLow3 eR ((modrm >>> 3) &&& 7) = some src)
     (hd : Gpr.ofExtLow3 eB (modrm &&& 7) = some dst) :
     decodeExtInst (rex :: alu32Opcode op :: modrm :: rest) = some (.alu32 op dst src, 3) := by
-  cases op <;> (unfold alu32Opcode decodeExtInst decodeExtOnly; simp [hne1, hne2, hne3, h1, h2, h3, h4, h5, alu32OfOpcode?, hmod, hs, hd])
+  cases op <;> (unfold alu32Opcode decodeExtInst decodeExtOnly; simp [hne1, hne2, hne3, hne4, hne5, h1, h2, h3, h4, h5, alu32OfOpcode?, hmod, hs, hd])
 
 private theorem decode_encode_alu32 (op : ExtAlu32Op) (dst src : Gpr) (rest : List UInt8) :
     let rb : UInt8 := (if src.isExt then (4 : UInt8) else 0) ||| (if dst.isExt then 1 else 0)
@@ -724,19 +982,22 @@ private theorem decode_encode_alu32 (op : ExtAlu32Op) (dst src : Gpr) (rest : Li
     rw [hrb]; simp only [show ((1 : UInt8) == 0) = false from rfl, show ((0x40 : UInt8) ||| 1) = 0x41 from rfl,
       Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
     exact decodeExtOnly_alu32_rex 0x41 op modrm rest false true dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hs]; exact Gpr.ofExtLow3_eq src) (by rw [hrm, ← hd]; exact Gpr.ofExtLow3_eq dst)
   · have hrb : rb = 4 := by simp [rb, hs, hd]
     rw [hrb]; simp only [show ((4 : UInt8) == 0) = false from rfl, show ((0x40 : UInt8) ||| 4) = 0x44 from rfl,
       Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
     exact decodeExtOnly_alu32_rex 0x44 op modrm rest true false dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hs]; exact Gpr.ofExtLow3_eq src) (by rw [hrm, ← hd]; exact Gpr.ofExtLow3_eq dst)
   · have hrb : rb = 5 := by simp [rb, hs, hd]; decide
     rw [hrb]; simp only [show ((5 : UInt8) == 0) = false from rfl, show ((0x40 : UInt8) ||| 5) = 0x45 from rfl,
       Bool.false_eq_true, ↓reduceIte, List.cons_append, List.nil_append]
     exact decodeExtOnly_alu32_rex 0x45 op modrm rest true true dst src
-      (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
+      (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hs]; exact Gpr.ofExtLow3_eq src) (by rw [hrm, ← hd]; exact Gpr.ofExtLow3_eq dst)
 
 /-- Public exact byte-level roundtrip theorem for all extended instructions. -/
@@ -754,10 +1015,23 @@ theorem decodeExtInst_encodeExtOnly {inst : ExtInst} {bs : List UInt8} (rest : L
     subst henc
     have h := decode_encode_bswap32 r rest
     cases hr : r.isExt <;> simpa [hr] using h
+  | bswap16 r =>
+    simp only [encodeExtOnly, Option.some.injEq] at henc
+    subst henc
+    have h := decode_encode_bswap16 r rest
+    cases hr : r.isExt <;> simpa [hr] using h
   | rol64 r imm =>
     simp only [encodeExtOnly, Option.some.injEq] at henc
     subst henc
     simpa [List.cons_append] using decode_encode_rol64 r imm rest
+  | rol64One r =>
+    simp only [encodeExtOnly, Option.some.injEq] at henc
+    subst henc
+    simpa [List.cons_append] using decode_encode_rol64One r rest
+  | rol64Cl r =>
+    simp only [encodeExtOnly, Option.some.injEq] at henc
+    subst henc
+    simpa [List.cons_append] using decode_encode_rol64Cl r rest
   | rol32 r imm =>
     simp only [encodeExtOnly, Option.some.injEq] at henc
     subst henc
@@ -767,6 +1041,11 @@ theorem decodeExtInst_encodeExtOnly {inst : ExtInst} {bs : List UInt8} (rest : L
     simp only [encodeExtOnly, Option.some.injEq] at henc
     subst henc
     simpa [u32ToLeBytes] using decode_encode_imulImm32 dst src imm rest
+  | imul32Imm32 dst src imm =>
+    simp only [encodeExtOnly, Option.some.injEq] at henc
+    subst henc
+    have h := decode_encode_imul32Imm32 dst src imm rest
+    cases hd : dst.isExt <;> cases hs : src.isExt <;> simpa [hd, hs, u32ToLeBytes] using h
   | alu32 op dst src =>
     simp only [encodeExtOnly, Option.some.injEq] at henc
     subst henc
@@ -1039,12 +1318,20 @@ def stepExtInst (L : Layout) (a : Call) (callees : List ExtCalleeContract)
     (arith {s with pc := nextPC} r (bswap64 (s.r r)), 1, callIdx)
   | .bswap32 r =>
     (arith {s with pc := nextPC} r (bswap32 (s.r r)), 1, callIdx)
+  | .bswap16 r =>
+    (arith {s with pc := nextPC} r (bswap16 (s.r r)), 1, callIdx)
   | .rol64 r imm =>
     (arith {s with pc := nextPC} r (rol64 (s.r r) imm.toNat), 1, callIdx)
+  | .rol64One r =>
+    (arith {s with pc := nextPC} r (rol64 (s.r r) 1), 1, callIdx)
+  | .rol64Cl r =>
+    (arith {s with pc := nextPC} r (rol64 (s.r r) (s.r .rcx).toNat), 1, callIdx)
   | .rol32 r imm =>
     (arith {s with pc := nextPC} r (rol32 (s.r r) imm.toNat), 1, callIdx)
   | .imulImm32 dst src imm =>
     (arith {s with pc := nextPC} dst (imulImm32 (s.r src) imm), 1, callIdx)
+  | .imul32Imm32 dst src imm =>
+    (arith {s with pc := nextPC} dst (imul32Imm32 (s.r src) imm), 1, callIdx)
   | .alu32 op dst src =>
     (arith {s with pc := nextPC} dst (evalAlu32 op (s.r dst) (s.r src)), 1, callIdx)
   | .callRel32 rel =>
@@ -1085,9 +1372,13 @@ theorem extStep_clears_flags (L : Layout) (a : Call) (callees : List ExtCalleeCo
   | base i => exact absurd rfl (hNotBase i)
   | bswap64 r => intro _; rfl
   | bswap32 r => intro _; rfl
+  | bswap16 r => intro _; rfl
   | rol64 r imm => intro _; rfl
+  | rol64One r => intro _; rfl
+  | rol64Cl r => intro _; rfl
   | rol32 r imm => intro _; rfl
   | imulImm32 dst src imm => intro _; rfl
+  | imul32Imm32 dst src imm => intro _; rfl
   | alu32 op dst src => intro _; rfl
   | callRel32 rel =>
     dsimp only [stepExtInst]
@@ -1195,19 +1486,24 @@ inductive ExtSpecStmt where
   | mul64     (dst lhs rhs : Nat)
   | shift64   (op : ShiftOp) (dst src : Nat) (n : Nat)
   | alu32     (op : ExtAlu32Op) (dst lhs rhs : Nat)
-  | bswap64   (dst src : Nat)
-  | bswap32   (dst src : Nat)
-  | rol64     (dst src : Nat) (n : Nat)
-  | rol32     (dst src : Nat) (n : Nat)
-  | imulImm32 (dst src : Nat) (imm : BitVec 32)
-  | load64    (dst base : Nat) (disp : W)
-  | load32    (dst base : Nat) (disp : W)
-  | loadBE64  (dst base : Nat) (disp : W)
-  | loadBE32  (dst base : Nat) (disp : W)
-  | store64   (base : Nat) (disp : W) (val : Nat)
-  | store32   (base : Nat) (disp : W) (val : Nat)
-  | storeBE64 (base : Nat) (disp : W) (val : Nat)
-  | storeBE32 (base : Nat) (disp : W) (val : Nat)
+  | bswap64     (dst src : Nat)
+  | bswap32     (dst src : Nat)
+  | bswap16     (dst src : Nat)
+  | rol64       (dst src : Nat) (n : Nat)
+  | rol64Var    (dst src amt : Nat)
+  | rol32       (dst src : Nat) (n : Nat)
+  | imulImm32   (dst src : Nat) (imm : BitVec 32)
+  | imul32Imm32 (dst src : Nat) (imm : BitVec 32)
+  | load64      (dst base : Nat) (disp : W)
+  | load32      (dst base : Nat) (disp : W)
+  | loadBE64    (dst base : Nat) (disp : W)
+  | loadBE32    (dst base : Nat) (disp : W)
+  | loadBE16    (dst base : Nat) (disp : W)
+  | store64     (base : Nat) (disp : W) (val : Nat)
+  | store32     (base : Nat) (disp : W) (val : Nat)
+  | storeBE64   (base : Nat) (disp : W) (val : Nat)
+  | storeBE32   (base : Nat) (disp : W) (val : Nat)
+  | storeBE16   (base : Nat) (disp : W) (val : Nat)
   | callSW    (dst calleeIdx : Nat) (args : List Nat)
   | seq       (s1 s2 : ExtSpecStmt)
   deriving DecidableEq, Repr
@@ -1257,12 +1553,18 @@ def evalExtSpecStmt (a : Call) (callees : List ExtCalleeContract) (allowed : Lis
     some (updExtSlot env dst (bswap64 (env src)), h)
   | .bswap32 dst src, env, h =>
     some (updExtSlot env dst (bswap32 (env src)), h)
+  | .bswap16 dst src, env, h =>
+    some (updExtSlot env dst (bswap16 (env src)), h)
   | .rol64 dst src n, env, h =>
     some (updExtSlot env dst (rol64 (env src) n), h)
+  | .rol64Var dst src amt, env, h =>
+    some (updExtSlot env dst (rol64 (env src) (env amt).toNat), h)
   | .rol32 dst src n, env, h =>
     some (updExtSlot env dst (rol32 (env src) n), h)
   | .imulImm32 dst src imm, env, h =>
     some (updExtSlot env dst (imulImm32 (env src) imm), h)
+  | .imul32Imm32 dst src imm, env, h =>
+    some (updExtSlot env dst (imul32Imm32 (env src) imm), h)
   | .load64 dst base disp, env, h =>
     let addr := env base + disp
     match locateIdx a.regions 0 0 addr.toNat 8 with
@@ -1287,6 +1589,12 @@ def evalExtSpecStmt (a : Call) (callees : List ExtCalleeContract) (allowed : Lis
     | some (_, o, _) =>
       (loadBytes h o 4).map fun v => (updExtSlot env dst (bswap32 v), h)
     | none => none
+  | .loadBE16 dst base disp, env, h =>
+    let addr := env base + disp
+    match locateIdx a.regions 0 0 addr.toNat 2 with
+    | some (_, o, _) =>
+      (loadBytes h o 2).map fun v => (updExtSlot env dst (bswap16 v), h)
+    | none => none
   | .store64 base disp val, env, h =>
     let addr := env base + disp
     match locateIdx a.regions 0 0 addr.toNat 8 with
@@ -1310,6 +1618,12 @@ def evalExtSpecStmt (a : Call) (callees : List ExtCalleeContract) (allowed : Lis
     match locateIdx a.regions 0 0 addr.toNat 4 with
     | some (ridx, o, true) =>
       if allowed.contains ridx then some (env, writeBytes o (bswap32 (env val)) 4 h) else none
+    | _ => none
+  | .storeBE16 base disp val, env, h =>
+    let addr := env base + disp
+    match locateIdx a.regions 0 0 addr.toNat 2 with
+    | some (ridx, o, true) =>
+      if allowed.contains ridx then some (env, writeBytes o (bswap16 (env val)) 2 h) else none
     | _ => none
   | .callSW dst cIdx args, env, h =>
     match callees[cIdx]? with
@@ -1352,9 +1666,12 @@ theorem evalExtSpecStmt_footprint (a : Call) (callees : List ExtCalleeContract) 
   | .alu32 _ _ _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
   | .bswap64 _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
   | .bswap32 _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
+  | .bswap16 _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
   | .rol64 _ _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
+  | .rol64Var _ _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
   | .rol32 _ _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
   | .imulImm32 _ _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
+  | .imul32Imm32 _ _ _, _, _, _, _, _, hev => by cases hev; exact ExtHeapFootprint.refl _ _ _
   | .load64 _ base disp, env, _, h, _, _, hev => by
     unfold evalExtSpecStmt at hev; dsimp only at hev
     cases hloc : locateIdx a.regions 0 0 (env base + disp).toNat 8 with
@@ -1389,6 +1706,15 @@ theorem evalExtSpecStmt_footprint (a : Call) (callees : List ExtCalleeContract) 
     | some p =>
       rcases p with ⟨ridx, o, wr⟩; rw [hloc] at hev; dsimp only at hev
       cases hl : loadBytes h o 4 with
+      | none => rw [hl] at hev; cases hev
+      | some v => rw [hl] at hev; cases hev; exact ExtHeapFootprint.refl _ _ _
+  | .loadBE16 _ base disp, env, _, h, _, _, hev => by
+    unfold evalExtSpecStmt at hev; dsimp only at hev
+    cases hloc : locateIdx a.regions 0 0 (env base + disp).toNat 2 with
+    | none => rw [hloc] at hev; cases hev
+    | some p =>
+      rcases p with ⟨ridx, o, wr⟩; rw [hloc] at hev; dsimp only at hev
+      cases hl : loadBytes h o 2 with
       | none => rw [hl] at hev; cases hev
       | some v => rw [hl] at hev; cases hev; exact ExtHeapFootprint.refl _ _ _
   | .store64 base disp val, env, _, h, h', _, hev => by
@@ -1451,6 +1777,21 @@ theorem evalExtSpecStmt_footprint (a : Call) (callees : List ExtCalleeContract) 
           cases hev
           exact writeBytes_footprint hloc (List.contains_iff_mem.mp hallow)
         · cases hev
+  | .storeBE16 base disp val, env, _, h, h', _, hev => by
+    unfold evalExtSpecStmt at hev; dsimp only at hev
+    cases hloc : locateIdx a.regions 0 0 (env base + disp).toNat 2 with
+    | none => rw [hloc] at hev; cases hev
+    | some p =>
+      rcases p with ⟨ridx, o, wr⟩
+      cases wr with
+      | false => rw [hloc] at hev; cases hev
+      | true =>
+        rw [hloc] at hev; dsimp only at hev
+        split at hev
+        · rename_i hallow
+          cases hev
+          exact writeBytes_footprint hloc (List.contains_iff_mem.mp hallow)
+        · cases hev
   | .callSW dst cIdx args, env, env', h, h', hsz, hev => by
     simp only [evalExtSpecStmt] at hev
     cases hc : callees[cIdx]? with
@@ -1494,12 +1835,15 @@ inductive ExtExpr where
   | mul64    (x y : ExtExpr)
   | shift64  (op : ShiftOp) (x : ExtExpr) (n : Nat)
   | alu32    (op : ExtAlu32Op) (x y : ExtExpr)
-  | bswap64  (x : ExtExpr)
-  | bswap32  (x : ExtExpr)
-  | rol64    (x : ExtExpr) (n : Nat)
-  | rol32    (x : ExtExpr) (n : Nat)
-  | imul32   (x : ExtExpr) (imm : BitVec 32)
-  | zext32   (x : ExtExpr)
+  | bswap64     (x : ExtExpr)
+  | bswap32     (x : ExtExpr)
+  | bswap16     (x : ExtExpr)
+  | rol64       (x : ExtExpr) (n : Nat)
+  | rol64Var    (x amt : ExtExpr)
+  | rol32       (x : ExtExpr) (n : Nat)
+  | imul32      (x : ExtExpr) (imm : BitVec 32)
+  | imul32Imm32 (x : ExtExpr) (imm : BitVec 32)
+  | zext32      (x : ExtExpr)
   deriving DecidableEq, Repr
 
 /-- Concrete evaluation context for `ExtExpr`. -/
@@ -1520,9 +1864,12 @@ def ExtExpr.eval (c : ExtEvalCtx) : ExtExpr → W
   | .alu32 op x y => evalAlu32 op (x.eval c) (y.eval c)
   | .bswap64 x => NobleNativeExt.bswap64 (x.eval c)
   | .bswap32 x => NobleNativeExt.bswap32 (x.eval c)
+  | .bswap16 x => NobleNativeExt.bswap16 (x.eval c)
   | .rol64 x n => NobleNativeExt.rol64 (x.eval c) n
+  | .rol64Var x amt => NobleNativeExt.rol64 (x.eval c) (amt.eval c).toNat
   | .rol32 x n => NobleNativeExt.rol32 (x.eval c) n
   | .imul32 x imm => imulImm32 (x.eval c) imm
+  | .imul32Imm32 x imm => NobleNativeExt.imul32Imm32 (x.eval c) imm
   | .zext32 x => ((x.eval c).setWidth 32).setWidth 64
 
 /-- Sound normalizer for `ExtExpr`: eliminates `+ 0`, simplifies double `bswap`,
@@ -1558,10 +1905,20 @@ def normExt : ExtExpr → ExtExpr
     | .bswap32 y => .zext32 y
     | .lit a => .lit (bswap32 a)
     | nx => .bswap32 nx
+  | .bswap16 x =>
+    match normExt x with
+    | .bswap16 y => y
+    | .lit a => .lit (bswap16 a)
+    | nx => .bswap16 nx
   | .rol64 x n =>
     match normExt x with
     | .lit a => .lit (rol64 a n)
     | nx => if n % 64 == 0 then nx else .rol64 nx (n % 64)
+  | .rol64Var x amt =>
+    match normExt x, normExt amt with
+    | .lit a, .lit k => .lit (rol64 a k.toNat)
+    | nx, .lit k => if k.toNat % 64 == 0 then nx else .rol64 nx (k.toNat % 64)
+    | nx, na => .rol64Var nx na
   | .rol32 x n =>
     match normExt x with
     | .lit a => .lit (rol32 a n)
@@ -1570,6 +1927,10 @@ def normExt : ExtExpr → ExtExpr
     match normExt x with
     | .lit a => .lit (imulImm32 a imm)
     | nx => .imul32 nx imm
+  | .imul32Imm32 x imm =>
+    match normExt x with
+    | .lit a => .lit (imul32Imm32 a imm)
+    | nx => .imul32Imm32 nx imm
   | .zext32 x =>
     match normExt x with
     | .lit a => .lit ((a.setWidth 32).setWidth 64)
@@ -1577,6 +1938,7 @@ def normExt : ExtExpr → ExtExpr
     | .bswap32 y => .bswap32 y
     | .alu32 op a b => .alu32 op a b
     | .rol32 y n => .rol32 y n
+    | .imul32Imm32 y imm => .imul32Imm32 y imm
     | nx => .zext32 nx
   | e => e
 
@@ -1650,6 +2012,13 @@ theorem normExt_eval (c : ExtEvalCtx) : ∀ (e : ExtExpr), (normExt e).eval c = 
     · rename_i y heq; rw [heq, ExtExpr.eval, bswap32_involution]; rfl
     · rename_i a heq; rw [heq]; rfl
     · rfl
+  | .bswap16 x => by
+    have ihx := normExt_eval c x
+    unfold normExt; rw [ExtExpr.eval, ← ihx]
+    split
+    · rename_i y heq; rw [heq, ExtExpr.eval, bswap16_involution]
+    · rename_i a heq; rw [heq]; rfl
+    · rfl
   | .rol64 x n => by
     have ihx := normExt_eval c x
     unfold normExt; rw [ExtExpr.eval, ← ihx]
@@ -1657,8 +2026,21 @@ theorem normExt_eval (c : ExtEvalCtx) : ∀ (e : ExtExpr), (normExt e).eval c = 
     · simp_all [ExtExpr.eval]
     · split
       · rename_i h0
-        simp only [ExtExpr.eval, rol64, h0, ↓reduceIte]
+        simp only [rol64, h0, ↓reduceIte]
       · simp only [ExtExpr.eval, rol64, Nat.mod_mod]
+  | .rol64Var x amt => by
+    have ihx := normExt_eval c x
+    have iha := normExt_eval c amt
+    unfold normExt; rw [ExtExpr.eval, ← ihx, ← iha]
+    split
+    · simp_all [ExtExpr.eval]
+    · rename_i nx k heq _
+      rw [heq]
+      split
+      · rename_i h0
+        simp only [ExtExpr.eval, rol64, h0, ↓reduceIte]
+      · simp only [ExtExpr.eval, rol64, Nat.mod_mod]; rfl
+    · simp_all [ExtExpr.eval]
   | .rol32 x n => by
     have ihx := normExt_eval c x
     unfold normExt; rw [ExtExpr.eval, ← ihx]
@@ -1666,6 +2048,10 @@ theorem normExt_eval (c : ExtEvalCtx) : ∀ (e : ExtExpr), (normExt e).eval c = 
     · simp_all [ExtExpr.eval]
     · simp only [ExtExpr.eval, rol32, Nat.mod_mod]
   | .imul32 x imm => by
+    have ihx := normExt_eval c x
+    unfold normExt; rw [ExtExpr.eval, ← ihx]
+    split <;> simp_all [ExtExpr.eval]
+  | .imul32Imm32 x imm => by
     have ihx := normExt_eval c x
     unfold normExt; rw [ExtExpr.eval, ← ihx]
     split <;> simp_all [ExtExpr.eval]
@@ -1678,6 +2064,7 @@ theorem normExt_eval (c : ExtEvalCtx) : ∀ (e : ExtExpr), (normExt e).eval c = 
     · rename_i y heq; rw [heq]; exact (zext32_of_upper_zero (bswap32_upper_zero _)).symm
     · rename_i op a b heq; rw [heq]; exact (zext32_of_upper_zero (evalAlu32_upper_zero _ _ _)).symm
     · rename_i y n heq; rw [heq]; exact (zext32_of_upper_zero (rol32_upper_zero _ _)).symm
+    · rename_i y imm heq; rw [heq]; exact (zext32_of_upper_zero (imul32Imm32_upper_zero _ _)).symm
     · rfl
 
 /-- Ordered symbolic memory/call events emitted by both source spec and native code. -/
@@ -1690,8 +2077,9 @@ inductive ExtMemEvent where
 /-- Event-value index bound: every `evVal i` in `e` has `i < n`. -/
 def extExprBnd (n : Nat) : ExtExpr → Prop
   | .evVal i => i < n
-  | .alu64 _ x y | .mul64 x y | .alu32 _ x y => extExprBnd n x ∧ extExprBnd n y
-  | .shift64 _ x _ | .bswap64 x | .bswap32 x | .rol64 x _ | .rol32 x _ | .imul32 x _ | .zext32 x =>
+  | .alu64 _ x y | .mul64 x y | .alu32 _ x y | .rol64Var x y => extExprBnd n x ∧ extExprBnd n y
+  | .shift64 _ x _ | .bswap64 x | .bswap32 x | .bswap16 x | .rol64 x _ | .rol32 x _
+  | .imul32 x _ | .imul32Imm32 x _ | .zext32 x =>
     extExprBnd n x
   | .reg _ | .lit _ | .havoc _ _ => True
 
@@ -1700,12 +2088,15 @@ theorem extExprBnd_mono {n m : Nat} (h : n ≤ m) : ∀ (e : ExtExpr), extExprBn
   | .alu64 _ x y, ⟨hx, hy⟩ => ⟨extExprBnd_mono h x hx, extExprBnd_mono h y hy⟩
   | .mul64 x y, ⟨hx, hy⟩ => ⟨extExprBnd_mono h x hx, extExprBnd_mono h y hy⟩
   | .alu32 _ x y, ⟨hx, hy⟩ => ⟨extExprBnd_mono h x hx, extExprBnd_mono h y hy⟩
+  | .rol64Var x y, ⟨hx, hy⟩ => ⟨extExprBnd_mono h x hx, extExprBnd_mono h y hy⟩
   | .shift64 _ x _, hx => extExprBnd_mono h x hx
   | .bswap64 x, hx => extExprBnd_mono h x hx
   | .bswap32 x, hx => extExprBnd_mono h x hx
+  | .bswap16 x, hx => extExprBnd_mono h x hx
   | .rol64 x _, hx => extExprBnd_mono h x hx
   | .rol32 x _, hx => extExprBnd_mono h x hx
   | .imul32 x _, hx => extExprBnd_mono h x hx
+  | .imul32Imm32 x _, hx => extExprBnd_mono h x hx
   | .zext32 x, hx => extExprBnd_mono h x hx
   | .reg _, _ | .lit _, _ | .havoc _ _, _ => trivial
 
@@ -1724,14 +2115,19 @@ theorem eval_append_vals {n : Nat} (c : ExtEvalCtx) (xs : List W) (hn : n ≤ c.
   | .alu32 op x y, ⟨hx, hy⟩ => by
     show evalAlu32 op _ _ = evalAlu32 op _ _
     rw [eval_append_vals c xs hn x hx, eval_append_vals c xs hn y hy]
+  | .rol64Var x y, ⟨hx, hy⟩ => by
+    show rol64 _ (BitVec.toNat _) = rol64 _ (BitVec.toNat _)
+    rw [eval_append_vals c xs hn x hx, eval_append_vals c xs hn y hy]
   | .shift64 op x k, hx => by
     show evalShiftOp op _ _ = evalShiftOp op _ _
     rw [eval_append_vals c xs hn x hx]
   | .bswap64 x, hx => by show bswap64 _ = bswap64 _; rw [eval_append_vals c xs hn x hx]
   | .bswap32 x, hx => by show bswap32 _ = bswap32 _; rw [eval_append_vals c xs hn x hx]
+  | .bswap16 x, hx => by show bswap16 _ = bswap16 _; rw [eval_append_vals c xs hn x hx]
   | .rol64 x k, hx => by show rol64 _ _ = rol64 _ _; rw [eval_append_vals c xs hn x hx]
   | .rol32 x k, hx => by show rol32 _ _ = rol32 _ _; rw [eval_append_vals c xs hn x hx]
   | .imul32 x imm, hx => by show imulImm32 _ _ = imulImm32 _ _; rw [eval_append_vals c xs hn x hx]
+  | .imul32Imm32 x imm, hx => by show imul32Imm32 _ _ = imul32Imm32 _ _; rw [eval_append_vals c xs hn x hx]
   | .zext32 x, hx => by simp only [ExtExpr.eval]; rw [eval_append_vals c xs hn x hx]
   | .reg _, _ | .lit _, _ | .havoc _ _, _ => rfl
 
@@ -1963,12 +2359,18 @@ def symEvalSpecStmt : ExtSpecStmt → ExtSpecSymState → ExtSpecSymState
     {st with env := symAssign dst (.bswap64 (symLookup src st.env)) st.env}
   | .bswap32 dst src, st =>
     {st with env := symAssign dst (.bswap32 (symLookup src st.env)) st.env}
+  | .bswap16 dst src, st =>
+    {st with env := symAssign dst (.bswap16 (symLookup src st.env)) st.env}
   | .rol64 dst src n, st =>
     {st with env := symAssign dst (.rol64 (symLookup src st.env) n) st.env}
+  | .rol64Var dst src amt, st =>
+    {st with env := symAssign dst (.rol64Var (symLookup src st.env) (symLookup amt st.env)) st.env}
   | .rol32 dst src n, st =>
     {st with env := symAssign dst (.rol32 (symLookup src st.env) n) st.env}
   | .imulImm32 dst src imm, st =>
     {st with env := symAssign dst (.imul32 (symLookup src st.env) imm) st.env}
+  | .imul32Imm32 dst src imm, st =>
+    {st with env := symAssign dst (.imul32Imm32 (symLookup src st.env) imm) st.env}
   | .load64 dst base disp, st =>
     let addr := ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)
     { env := symAssign dst (.evVal st.nextEv) st.env,
@@ -1989,6 +2391,11 @@ def symEvalSpecStmt : ExtSpecStmt → ExtSpecSymState → ExtSpecSymState
     { env := symAssign dst (.bswap32 (.evVal st.nextEv)) st.env,
       nextEv := st.nextEv + 1,
       events := st.events ++ [.load addr 4] }
+  | .loadBE16 dst base disp, st =>
+    let addr := ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)
+    { env := symAssign dst (.bswap16 (.evVal st.nextEv)) st.env,
+      nextEv := st.nextEv + 1,
+      events := st.events ++ [.load addr 2] }
   | .store64 base disp val, st =>
     let addr := ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)
     { st with events := st.events ++ [.store addr 8 (symLookup val st.env)] }
@@ -2001,6 +2408,9 @@ def symEvalSpecStmt : ExtSpecStmt → ExtSpecSymState → ExtSpecSymState
   | .storeBE32 base disp val, st =>
     let addr := ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)
     { st with events := st.events ++ [.store addr 4 (.bswap32 (symLookup val st.env))] }
+  | .storeBE16 base disp val, st =>
+    let addr := ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)
+    { st with events := st.events ++ [.store addr 2 (.bswap16 (symLookup val st.env))] }
   | .callSW dst cIdx args, st =>
     let a0 := symExtArg st.env args 0
     let a1 := symExtArg st.env args 1
@@ -2148,6 +2558,16 @@ theorem symEvalSpecStmt_sound (a : Call) (callees : List ExtCalleeContract) (all
     by_cases hk : k = dst
     · subst hk; simp [ExtExpr.eval, hrel src]
     · simp [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), hrel k]
+  | bswap16 dst src =>
+    intro st env env' vals h h' hlen hbnd hrel hev
+    cases hev
+    refine ⟨[], vals, by simp [symEvalSpecStmt], rfl, hlen,
+      symAssign_bnd _ _ _ _ (symLookup_bnd _ _ hbnd src) hbnd, ?_⟩
+    intro k
+    simp only [symEvalSpecStmt, symLookup_assign, updExtSlot]
+    by_cases hk : k = dst
+    · subst hk; simp [ExtExpr.eval, hrel src]
+    · simp [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), hrel k]
   | rol64 dst src n =>
     intro st env env' vals h h' hlen hbnd hrel hev
     cases hev
@@ -2157,6 +2577,16 @@ theorem symEvalSpecStmt_sound (a : Call) (callees : List ExtCalleeContract) (all
     simp only [symEvalSpecStmt, symLookup_assign, updExtSlot]
     by_cases hk : k = dst
     · subst hk; simp [ExtExpr.eval, hrel src]
+    · simp [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), hrel k]
+  | rol64Var dst src amt =>
+    intro st env env' vals h h' hlen hbnd hrel hev
+    cases hev
+    refine ⟨[], vals, by simp [symEvalSpecStmt], rfl, hlen,
+      symAssign_bnd _ _ _ _ ⟨symLookup_bnd _ _ hbnd src, symLookup_bnd _ _ hbnd amt⟩ hbnd, ?_⟩
+    intro k
+    simp only [symEvalSpecStmt, symLookup_assign, updExtSlot]
+    by_cases hk : k = dst
+    · subst hk; simp [ExtExpr.eval, hrel src, hrel amt]
     · simp [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), hrel k]
   | rol32 dst src n =>
     intro st env env' vals h h' hlen hbnd hrel hev
@@ -2169,6 +2599,16 @@ theorem symEvalSpecStmt_sound (a : Call) (callees : List ExtCalleeContract) (all
     · subst hk; simp [ExtExpr.eval, hrel src]
     · simp [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), hrel k]
   | imulImm32 dst src imm =>
+    intro st env env' vals h h' hlen hbnd hrel hev
+    cases hev
+    refine ⟨[], vals, by simp [symEvalSpecStmt], rfl, hlen,
+      symAssign_bnd _ _ _ _ (symLookup_bnd _ _ hbnd src) hbnd, ?_⟩
+    intro k
+    simp only [symEvalSpecStmt, symLookup_assign, updExtSlot]
+    by_cases hk : k = dst
+    · subst hk; simp [ExtExpr.eval, hrel src]
+    · simp [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), hrel k]
+  | imul32Imm32 dst src imm =>
     intro st env env' vals h h' hlen hbnd hrel hev
     cases hev
     refine ⟨[], vals, by simp [symEvalSpecStmt], rfl, hlen,
@@ -2286,6 +2726,33 @@ theorem symEvalSpecStmt_sound (a : Call) (callees : List ExtCalleeContract) (all
           · simp only [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), Bool.false_eq_true, ↓reduceIte]
             rw [eval_append_vals ⟨a.regs, vals, havoc⟩ [v] (Nat.le_of_eq hlen) _ (symLookup_bnd _ _ hbnd k)]
             exact hrel k
+  | loadBE16 dst base disp =>
+    intro st env env' vals h h' hlen hbnd hrel hev
+    unfold evalExtSpecStmt at hev; dsimp only at hev
+    cases hloc : locateIdx a.regions 0 0 (env base + disp).toNat 2 with
+    | none => rw [hloc] at hev; cases hev
+    | some p =>
+      rcases p with ⟨ridx, o, wr⟩; rw [hloc] at hev; dsimp only at hev
+      cases hl : loadBytes h o 2 with
+      | none => rw [hl] at hev; cases hev
+      | some v =>
+        rw [hl] at hev; simp only [Option.map_some, Option.some.injEq, Prod.mk.injEq] at hev
+        rcases hev with ⟨rfl, rfl⟩
+        have ha : (ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)).eval ⟨a.regs, vals, havoc⟩ = env base + disp := by
+          simp [ExtExpr.eval, evalAluOp, hrel base]
+        refine ⟨[.load (.alu64 .add (symLookup base st.env) (.lit disp)) 2], vals ++ [v],
+          rfl, by unfold replayExtEvents; dsimp only; rw [ha, hloc]; dsimp only; rw [hl]; rfl, by simp [symEvalSpecStmt, hlen], ?_, ?_⟩
+        · exact symAssign_bnd _ _ _ _ (Nat.lt_succ_self _)
+            (fun p hp => extExprBnd_mono (Nat.le_succ _) p.2 (hbnd p hp))
+        · intro k
+          simp only [symEvalSpecStmt, symLookup_assign, updExtSlot]
+          by_cases hk : k = dst
+          · subst hk
+            simp only [beq_self_eq_true, ↓reduceIte, ExtExpr.eval, hlen]
+            simp [List.getD_eq_getElem?_getD]
+          · simp only [beq_false_of_ne hk, beq_false_of_ne (Ne.symm hk), Bool.false_eq_true, ↓reduceIte]
+            rw [eval_append_vals ⟨a.regs, vals, havoc⟩ [v] (Nat.le_of_eq hlen) _ (symLookup_bnd _ _ hbnd k)]
+            exact hrel k
   | store64 base disp val =>
     intro st env env' vals h h' hlen hbnd hrel hev
     unfold evalExtSpecStmt at hev; dsimp only at hev
@@ -2360,6 +2827,25 @@ theorem symEvalSpecStmt_sound (a : Call) (callees : List ExtCalleeContract) (all
           have ha : (ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)).eval ⟨a.regs, vals, havoc⟩ = env base + disp := by
             simp [ExtExpr.eval, evalAluOp, hrel base]
           exact ⟨[.store (.alu64 .add (symLookup base st.env) (.lit disp)) 4 (.bswap32 (symLookup val st.env))],
+            vals, rfl, by unfold replayExtEvents; dsimp only; rw [ha, hloc]; dsimp only; rw [hallow]; simp [ExtExpr.eval, hrel val, replayExtEvents], hlen, hbnd, hrel⟩
+        · cases hev
+  | storeBE16 base disp val =>
+    intro st env env' vals h h' hlen hbnd hrel hev
+    unfold evalExtSpecStmt at hev; dsimp only at hev
+    cases hloc : locateIdx a.regions 0 0 (env base + disp).toNat 2 with
+    | none => rw [hloc] at hev; cases hev
+    | some p =>
+      rcases p with ⟨ridx, o, wr⟩
+      cases wr with
+      | false => rw [hloc] at hev; cases hev
+      | true =>
+        rw [hloc] at hev; dsimp only at hev
+        split at hev
+        · rename_i hallow
+          cases hev
+          have ha : (ExtExpr.alu64 .add (symLookup base st.env) (.lit disp)).eval ⟨a.regs, vals, havoc⟩ = env base + disp := by
+            simp [ExtExpr.eval, evalAluOp, hrel base]
+          exact ⟨[.store (.alu64 .add (symLookup base st.env) (.lit disp)) 2 (.bswap16 (symLookup val st.env))],
             vals, rfl, by unfold replayExtEvents; dsimp only; rw [ha, hloc]; dsimp only; rw [hallow]; simp [ExtExpr.eval, hrel val, replayExtEvents], hlen, hbnd, hrel⟩
         · cases hev
   | callSW dst cIdx args =>
@@ -2565,10 +3051,15 @@ def symStepExtBody (L : Layout) (callees : List ExtCalleeContract) (allowed : Li
     else none
   | .bswap64 r => extArithReg S r (.bswap64 (S.regs.get r))
   | .bswap32 r => extArithReg S r (.bswap32 (S.regs.get r))
+  | .bswap16 r => extArithReg S r (.bswap16 (S.regs.get r))
   | .rol64 r imm => extArithReg S r (.rol64 (S.regs.get r) imm.toNat)
+  | .rol64One r => extArithReg S r (.rol64 (S.regs.get r) 1)
+  | .rol64Cl r => extArithReg S r (.rol64Var (S.regs.get r) (S.regs.get .rcx))
   | .rol32 r imm => extArithReg S r (.rol32 (S.regs.get r) imm.toNat)
   | .imulImm32 dst src imm =>
     if isNonFrameGpr src then extArithReg S dst (.imul32 (S.regs.get src) imm) else none
+  | .imul32Imm32 dst src imm =>
+    if isNonFrameGpr src then extArithReg S dst (.imul32Imm32 (S.regs.get src) imm) else none
   | .alu32 op dst src =>
     if isNonFrameGpr src then extArithReg S dst (.alu32 op (S.regs.get dst) (S.regs.get src)) else none
   | .callRel32 rel =>
@@ -3479,6 +3970,13 @@ private theorem symStepExtBody_sound (L : Layout) (a : Call) (callees : List Ext
     refine ⟨rfl, rfl, rfl, rfl, ?_⟩
     simpa [stepExtInst, NobleNative.arith, ExtExpr.eval, hrel.regs r hr1 hr2] using
       extSymRel_setReg hrel hr1 hr2 (.bswap32 (S.regs.get r)) (hrel.reg_bnd r) nextPC false
+  | bswap16 r =>
+    obtain ⟨hr1, hr2, rfl⟩ := extArithReg_ok hstep
+    refine ⟨[], by simp, fun vals' h' hrep => ?_⟩
+    cases hrep
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    simpa [stepExtInst, NobleNative.arith, ExtExpr.eval, hrel.regs r hr1 hr2] using
+      extSymRel_setReg hrel hr1 hr2 (.bswap16 (S.regs.get r)) (hrel.reg_bnd r) nextPC false
   | rol64 r imm =>
     obtain ⟨hr1, hr2, rfl⟩ := extArithReg_ok hstep
     refine ⟨[], by simp, fun vals' h' hrep => ?_⟩
@@ -3486,6 +3984,22 @@ private theorem symStepExtBody_sound (L : Layout) (a : Call) (callees : List Ext
     refine ⟨rfl, rfl, rfl, rfl, ?_⟩
     simpa [stepExtInst, NobleNative.arith, ExtExpr.eval, hrel.regs r hr1 hr2] using
       extSymRel_setReg hrel hr1 hr2 (.rol64 (S.regs.get r) imm.toNat) (hrel.reg_bnd r) nextPC false
+  | rol64One r =>
+    obtain ⟨hr1, hr2, rfl⟩ := extArithReg_ok hstep
+    refine ⟨[], by simp, fun vals' h' hrep => ?_⟩
+    cases hrep
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    simpa [stepExtInst, NobleNative.arith, ExtExpr.eval, hrel.regs r hr1 hr2] using
+      extSymRel_setReg hrel hr1 hr2 (.rol64 (S.regs.get r) 1) (hrel.reg_bnd r) nextPC false
+  | rol64Cl r =>
+    obtain ⟨hr1, hr2, rfl⟩ := extArithReg_ok hstep
+    refine ⟨[], by simp, fun vals' h' hrep => ?_⟩
+    cases hrep
+    refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+    simpa [stepExtInst, NobleNative.arith, ExtExpr.eval,
+           hrel.regs r hr1 hr2, hrel.regs .rcx (by decide) (by decide)] using
+      extSymRel_setReg hrel hr1 hr2 (.rol64Var (S.regs.get r) (S.regs.get .rcx))
+        ⟨hrel.reg_bnd r, hrel.reg_bnd .rcx⟩ nextPC false
   | rol32 r imm =>
     obtain ⟨hr1, hr2, rfl⟩ := extArithReg_ok hstep
     refine ⟨[], by simp, fun vals' h' hrep => ?_⟩
@@ -3504,6 +4018,18 @@ private theorem symStepExtBody_sound (L : Layout) (a : Call) (callees : List Ext
       refine ⟨rfl, rfl, rfl, rfl, ?_⟩
       simpa [stepExtInst, NobleNative.arith, ExtExpr.eval, hrel.regs src hs1 hs2] using
         extSymRel_setReg hrel hd1 hd2 (.imul32 (S.regs.get src) imm) (hrel.reg_bnd src) nextPC false
+    · cases hstep
+  | imul32Imm32 dst src imm =>
+    simp only [symStepExtBody] at hstep
+    split at hstep
+    · rename_i hsrc
+      obtain ⟨hd1, hd2, rfl⟩ := extArithReg_ok hstep
+      obtain ⟨hs1, hs2⟩ := (isNonFrameGpr_iff src).mp hsrc
+      refine ⟨[], by simp, fun vals' h' hrep => ?_⟩
+      cases hrep
+      refine ⟨rfl, rfl, rfl, rfl, ?_⟩
+      simpa [stepExtInst, NobleNative.arith, ExtExpr.eval, hrel.regs src hs1 hs2] using
+        extSymRel_setReg hrel hd1 hd2 (.imul32Imm32 (S.regs.get src) imm) (hrel.reg_bnd src) nextPC false
     · cases hstep
   | alu32 op dst src =>
     simp only [symStepExtBody] at hstep
@@ -3690,9 +4216,9 @@ private theorem symExecExtBody_events_prefix (L : Layout) (callees : List ExtCal
             split at hst
             · cases hst; exact ⟨[_], rfl⟩
             · cases hst
-        | bswap64 _ | bswap32 _ | rol64 _ _ | rol32 _ _ =>
+        | bswap64 _ | bswap32 _ | bswap16 _ | rol64 _ _ | rol64One _ | rol64Cl _ | rol32 _ _ =>
           obtain ⟨_, _, rfl⟩ := extArithReg_ok hst; exact ⟨[], by simp⟩
-        | imulImm32 _ _ _ | alu32 _ _ _ =>
+        | imulImm32 _ _ _ | imul32Imm32 _ _ _ | alu32 _ _ _ =>
           simp only [symStepExtBody] at hst
           split at hst
           · obtain ⟨_, _, rfl⟩ := extArithReg_ok hst; exact ⟨[], by simp⟩
@@ -5492,6 +6018,198 @@ theorem neg_inst3_callee_wrong_target (rs : List Region) (stackMem0 : Mem) :
     let cBad := { mkCertifiedCalleeContract 1 0x100 3 calleeBeTagWriteProg calleeBeTagWriteSpec rs stackMem0 with
                   targetPC := 0x200 }
     validateExt (mkCallerLinkedProg [cBad]) callerLinkedSpec = false := rfl
+
+/-! ### Instance 4: `bswap16` + `rol64One` + `rol64Cl` + `imul32Imm32` Wire & Mix Kernel + Negative Controls -/
+
+/-- Source spec exercising `loadBE16`, `storeBE16`, `bswap16` (preserving upper 48 bits),
+    `rol64` by 1 (`rol64One`), variable `rol64Var` (`rol64Cl` by `rcx`), and both no-REX
+    and REX forms of 32-bit zero-extending `imul32Imm32`. -/
+def netFrameBswap16Rol1Imul32Spec : ExtSpecProg where
+  retSlot := 10
+  allowedWriteRegions := [1]
+  body :=
+    .seq (.loadBE16 4 0 0#64)
+    (.seq (.bswap16 5 2)
+    (.seq (.rol64 6 5 1)
+    (.seq (.rol64Var 7 6 3)
+    (.seq (.imul32Imm32 8 4 0x01000193#32)
+    (.seq (.storeBE16 1 0#64 8)
+    (.seq (.imul32Imm32 9 8 0x00010001#32)
+          (.alu64 .bxor 10 7 9)))))))
+
+/-- Concrete 50-byte x86-64 machine code for `netFrameBswap16Rol1Imul32`:
+    ```
+    0f b7 07                movzwl eax, [rdi]             ; load LE16 from RO region 0
+    66 c1 c0 08             rol    ax, 8                  ; bswap16 rax (no-REX 4-byte)
+    49 89 d0                mov    r8, rdx                ; r8 := rdx (arbitrary upper 48 bits!)
+    66 41 c1 c0 08          rol    r8w, 8                 ; bswap16 r8 (REX 5-byte, preserves upper 48!)
+    49 d1 c0                rol    r8, 1                  ; rol64One r8 (REX.W+B 3-byte)
+    49 d3 c0                rol    r8, cl                 ; rol64Cl r8 (REX.W+B 3-byte, by rcx!)
+    69 c8 93 01 00 01       imul   ecx, eax, 0x01000193   ; imul32Imm32 rcx, rax (no-REX 6-byte)
+    48 89 c8                mov    rax, rcx               ; keep unswapped rcx
+    66 c1 c1 08             rol    cx, 8                  ; bswap16 rcx (prepare BE16 wire bytes)
+    66 89 0e                mov    [rsi], cx              ; store BE16 to RW region 1
+    44 69 c8 01 00 01 00    imul   r9d, eax, 0x00010001   ; imul32Imm32 r9, rax (REX 7-byte)
+    4d 31 c8                xor    r8, r9                 ; combine rotated r8 with zero-extended r9
+    4c 89 c0                mov    rax, r8                ; return value
+    c3                      ret
+    ``` -/
+def netFrameBswap16Rol1Imul32Bytes : List UInt8 :=
+  [ 0x0F, 0xB7, 0x07,
+    0x66, 0xC1, 0xC0, 0x08,
+    0x49, 0x89, 0xD0,
+    0x66, 0x41, 0xC1, 0xC0, 0x08,
+    0x49, 0xD1, 0xC0,
+    0x49, 0xD3, 0xC0,
+    0x69, 0xC8, 0x93, 0x01, 0x00, 0x01,
+    0x48, 0x89, 0xC8,
+    0x66, 0xC1, 0xC1, 0x08,
+    0x66, 0x89, 0x0E,
+    0x44, 0x69, 0xC8, 0x01, 0x00, 0x01, 0x00,
+    0x4D, 0x31, 0xC8,
+    0x4C, 0x89, 0xC0,
+    0xC3 ]
+
+def netFrameBswap16Rol1Imul32Prog : ExtProg where
+  layout := ⟨[], [], 0⟩
+  codeBytes := netFrameBswap16Rol1Imul32Bytes
+  callees := []
+
+/-- Instance 4 validates by pure kernel reduction (`rfl`) with exact 14-instruction bound! -/
+theorem inst4_bswap16Rol1Imul32_validates :
+    validateExt netFrameBswap16Rol1Imul32Prog netFrameBswap16Rol1Imul32Spec = true ∧
+    extInclusiveInstBound netFrameBswap16Rol1Imul32Prog = 14 := ⟨rfl, rfl⟩
+
+/-- Instance 4 end-to-end soundness over arbitrary valid `Call` (explicit `stackMem0`),
+    proving exact `bswap16` (preserving upper 48 bits), `rol64One`, `rol64Cl`, `imul32Imm32`
+    (both no-REX and REX forms), exact big-endian 16-bit memory framing, untouched RO/guard
+    regions, System V ABI preservation, and exact 14-instruction bound. -/
+theorem inst4_bswap16Rol1Imul32_sound {a : Call}
+    (hv : valid netFrameBswap16Rol1Imul32Prog.layout a = true)
+    (havoc : Nat → Gpr → W) {retVal : W} {heapFin : Buf}
+    (hspec : evalExtSpecProg netFrameBswap16Rol1Imul32Spec a [] = some (retVal, heapFin)) :
+    ∃ u,
+      execExtProg netFrameBswap16Rol1Imul32Prog a havoc 14 = some (u, 14) ∧
+      u.ok = true ∧
+      u.returned = some (readMem64Le a.stackMem0 a.sp) ∧
+      u.r .rax = retVal ∧
+      u.heap = heapFin ∧
+      ExtHeapFootprint a.regions [1] a.heap0 u.heap ∧
+      u.r .rbx = a.regs .rbx ∧ u.r .rbp = a.regs .rbp ∧
+      u.r .r12 = a.regs .r12 ∧ u.r .r13 = a.regs .r13 ∧
+      u.r .r14 = a.regs .r14 ∧ u.r .r15 = a.regs .r15 ∧
+      u.r .rsp = a.sp + 8#64 := by
+  obtain ⟨u, insns, hexec, hok, hret, hrax, hhp, _, hfp, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hbd⟩ :=
+    validateExt_sound inst4_bswap16Rol1Imul32_validates.1 hv (fun _ h => by cases h) havoc hspec
+  have hfuel : extStepFuel netFrameBswap16Rol1Imul32Prog = 14 := rfl
+  have hbound : extInclusiveInstBound netFrameBswap16Rol1Imul32Prog = 14 := rfl
+  rw [hfuel, hbd, hbound] at hexec
+  exact ⟨u, hexec, hok, hret, hrax, hhp, hfp, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp⟩
+
+/-- Instance 4 Mutant: omits `rol cx, 8` (`66 C1 C1 08`) before `mov [rsi], cx` (`66 89 0E`),
+    returning the EXACT SAME `rax` while writing little-endian bytes instead of big-endian! -/
+def netFrameBswap16MutantBytes : List UInt8 :=
+  [ 0x0F, 0xB7, 0x07,
+    0x66, 0xC1, 0xC0, 0x08,
+    0x49, 0x89, 0xD0,
+    0x66, 0x41, 0xC1, 0xC0, 0x08,
+    0x49, 0xD1, 0xC0,
+    0x49, 0xD3, 0xC0,
+    0x69, 0xC8, 0x93, 0x01, 0x00, 0x01,
+    0x48, 0x89, 0xC8,
+    -- MISSING: 0x66, 0xC1, 0xC1, 0x08 (`bswap16 rcx`)!
+    0x66, 0x89, 0x0E,
+    0x44, 0x69, 0xC8, 0x01, 0x00, 0x01, 0x00,
+    0x4D, 0x31, 0xC8,
+    0x4C, 0x89, 0xC0,
+    0xC3 ]
+
+def netFrameBswap16MutantProg : ExtProg where
+  layout := ⟨[], [], 0⟩
+  codeBytes := netFrameBswap16MutantBytes
+  callees := []
+
+/-- Concrete witness call for Instance 4 negative control:
+    Region 0 (RO, base 0x1000, 2 B): BE16 port `0x0001` (`[0x00, 0x01]`), so
+      `0x0001 * 0x01000193 = 0x01000193`, whose low 16 bits are `0x0193`:
+      BE16 wire bytes are `[0x01, 0x93]` vs mutant LE16 bytes `[0x93, 0x01]`!
+    Region 1 (RW, base 0x2000, 2 B): output wire slot (initially `none`).
+    `rdx = 0xDEAD_BEEF_CAFE_1234` and `rcx = 3` test non-zero upper 48 bits preserved
+    by `bswap16`, `rol64One` (by 1), and `rol64Cl` (by 3 -> total rotate by 4). -/
+def netFrameNegTestCall : Call where
+  regs := fun
+    | .rdi => 0x1000#64
+    | .rsi => 0x2000#64
+    | .rdx => 0xDEADBEEFCAFE1234#64
+    | .rcx => 3#64
+    | .rsp => 0x8008#64
+    | _    => 0#64
+  stackMem0 := fun _ => 0x55
+  regions := [⟨0x1000#64, 2, false⟩, ⟨0x2000#64, 2, true⟩]
+  heap0 := #[some 0x00, some 0x01, none, none]
+
+/-- Instance 4 Fail-Closed Negative Control 4a:
+    1. `validateExt` rejects the `bswap16` byte-order mutant (`= false`),
+    2. On `netFrameNegTestCall`, the mutant returns the EXACT SAME `rax` as the spec,
+    3. Yet writes `0x93` instead of `0x01` at `[rsi + 0]`, refuting memory refinement (`≠`)! -/
+theorem neg_inst4_bswap16_mutant_refuted :
+    validateExt netFrameBswap16MutantProg netFrameBswap16Rol1Imul32Spec = false ∧
+    (∃ specRet specHeap uMut insnsMut,
+      evalExtSpecProg netFrameBswap16Rol1Imul32Spec netFrameNegTestCall [] = some (specRet, specHeap) ∧
+      execExtProg netFrameBswap16MutantProg netFrameNegTestCall (fun _ _ => 0#64) 13 = some (uMut, insnsMut) ∧
+      uMut.r .rax = specRet ∧
+      callerVisibleMem netFrameNegTestCall specHeap 0x2000#64 = some 0x01 ∧
+      callerVisibleMem netFrameNegTestCall uMut.heap 0x2000#64 = some 0x93 ∧
+      callerVisibleMem netFrameNegTestCall uMut.heap 0x2000#64 ≠ callerVisibleMem netFrameNegTestCall specHeap 0x2000#64) := by
+  refine ⟨rfl, ?_⟩
+  cases hsp : evalExtSpecProg netFrameBswap16Rol1Imul32Spec netFrameNegTestCall [] with
+  | none =>
+    have hne : (evalExtSpecProg netFrameBswap16Rol1Imul32Spec netFrameNegTestCall []).isSome = true := by decide
+    rw [hsp] at hne; cases hne
+  | some sp =>
+    cases hmut : execExtProg netFrameBswap16MutantProg netFrameNegTestCall (fun _ _ => 0#64) 13 with
+    | none =>
+      have hne : (execExtProg netFrameBswap16MutantProg netFrameNegTestCall (fun _ _ => 0#64) 13).isSome = true := by decide
+      rw [hmut] at hne; cases hne
+    | some mutRes =>
+      have hA : callerVisibleMem netFrameNegTestCall sp.2 0x2000#64 = some 0x01 := by
+        have h : (evalExtSpecProg netFrameBswap16Rol1Imul32Spec netFrameNegTestCall []).map
+            (fun p => callerVisibleMem netFrameNegTestCall p.2 0x2000#64) = some (some 0x01) := by decide
+        exact Option.some.inj (by simpa [hsp] using h)
+      have hB : callerVisibleMem netFrameNegTestCall mutRes.1.heap 0x2000#64 = some 0x93 := by
+        have h : (execExtProg netFrameBswap16MutantProg netFrameNegTestCall (fun _ _ => 0#64) 13).map
+            (fun p => callerVisibleMem netFrameNegTestCall p.1.heap 0x2000#64) = some (some 0x93) := by decide
+        exact Option.some.inj (by simpa [hmut] using h)
+      refine ⟨sp.1, sp.2, mutRes.1, mutRes.2, rfl, rfl, ?_, hA, hB, ?_⟩
+      · have h1 : sp.1 = 0xEADBEEFCAFE3412D#64 ^^^ 0x02930193#64 := by
+          have h : (evalExtSpecProg netFrameBswap16Rol1Imul32Spec netFrameNegTestCall []).map Prod.fst =
+              some (0xEADBEEFCAFE3412D#64 ^^^ 0x02930193#64) := by decide
+          exact Option.some.inj (by simpa [hsp] using h)
+        have h2 : mutRes.1.r .rax = 0xEADBEEFCAFE3412D#64 ^^^ 0x02930193#64 := by
+          have h : (execExtProg netFrameBswap16MutantProg netFrameNegTestCall (fun _ _ => 0#64) 13).map
+              (fun p => p.1.r .rax) = some (0xEADBEEFCAFE3412D#64 ^^^ 0x02930193#64) := by decide
+          exact Option.some.inj (by simpa [hmut] using h)
+        rw [h1, h2]
+      · rw [hA, hB]; decide
+
+/-- Instance 4 Fail-Closed Negative Control 4b:
+    Stale-flag read (`sete al`) immediately after `bswap16`, `rol64One`, `rol64Cl`, OR
+    `imul32Imm32` faults (`ok = false`) because all four strictly clear `flags := none`! -/
+theorem neg_inst4_stale_flag_after_bswap16_rol64One_imul32_faults (a : Call) (s : Cpu) :
+    let sB1 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 s 4 (.bswap16 .rax)).1
+    let sB2 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 sB1 7 (.base (.reg (.setccAl .eq)))).1
+    let sR1 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 s 3 (.rol64One .r8)).1
+    let sR2 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 sR1 6 (.base (.reg (.setccAl .eq)))).1
+    let sC1 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 s 3 (.rol64Cl .r8)).1
+    let sC2 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 sC1 6 (.base (.reg (.setccAl .eq)))).1
+    let sM1 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 s 6 (.imul32Imm32 .rcx .rax 0x01000193#32)).1
+    let sM2 := (stepExtInst ⟨[], [], 0⟩ a [] (fun _ _ => 0#64) 0 sM1 9 (.base (.reg (.setccAl .eq)))).1
+    sB1.flags = none ∧ sB2.ok = false ∧
+    sR1.flags = none ∧ sR2.ok = false ∧
+    sC1.flags = none ∧ sC2.ok = false ∧
+    sM1.flags = none ∧ sM2.ok = false := by
+  refine ⟨rfl, ?_, rfl, ?_, rfl, ?_, rfl, ?_⟩ <;>
+    simp [stepExtInst, NobleNative.step, NobleNative.regOp, NobleNative.arith, requireB, put]
 
 end NobleNativeExt
 

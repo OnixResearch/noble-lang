@@ -37,7 +37,8 @@ pub const COMPILER_TRUST_ROLE_UNTRUSTED: &str = "untrusted";
 pub enum ExtOpcodeClass {
     /// Core `NobleNativeRefine` (`X86_64RegAllocSem.X86Inst` + `X86_64ScalarSuperoptSem.Inst`).
     CoreBase,
-    /// Extended `NobleNativeRefineExt` (`bswap32/64`, `rol64/32`, `imulImm32`, `alu32`, `call_sw`).
+    /// Extended `NobleNativeRefineExt` (`bswap16/32/64`, `rol64/rol64_one/rol64_cl/rol32`,
+    /// `imulImm32`, `imul32Imm32`, `alu32`, `call_sw`).
     ExtOp(&'static str),
     /// Outside `NobleNativeRefineExt.decodeExtInst` (blocks immediate validator replay).
     Blocking(&'static str),
@@ -271,12 +272,12 @@ pub const fn classify_regalloc_inst_ext(inst: &RegAllocInst) -> ExtOpcodeClass {
         | RegAllocInst::Ret => ExtOpcodeClass::CoreBase,
 
         // Extended `NobleNativeRefineExt` ops
+        RegAllocInst::Bswap16Reg(_) => ExtOpcodeClass::ExtOp("bswap16"),
         RegAllocInst::Bswap32Reg(_) => ExtOpcodeClass::ExtOp("bswap32"),
         RegAllocInst::Bswap64Reg(_) => ExtOpcodeClass::ExtOp("bswap64"),
         RegAllocInst::CallRel32 { .. } => ExtOpcodeClass::ExtOp("call_sw"),
 
         // Blocking ops absent from `NobleNativeRefineExt.decodeExtInst`
-        RegAllocInst::Bswap16Reg(_) => ExtOpcodeClass::Blocking("bswap16_reg"),
         RegAllocInst::Int3 => ExtOpcodeClass::Blocking("int3_trap_pad"),
     }
 }
@@ -294,17 +295,17 @@ pub const fn classify_superopt_inst_ext(inst: &SuperoptTypedInst) -> ExtOpcodeCl
         | SuperoptTypedInst::StoreMemIdxDisp { .. } => ExtOpcodeClass::CoreBase,
 
         SuperoptTypedInst::ImulRRI32 { .. } => ExtOpcodeClass::ExtOp("imul_imm32"),
+        SuperoptTypedInst::Imul32RRI32 { .. } => ExtOpcodeClass::ExtOp("imul32_imm32"),
         SuperoptTypedInst::Alu32RR { .. } => ExtOpcodeClass::ExtOp("alu32"),
         SuperoptTypedInst::Rol64Imm8 { .. } => ExtOpcodeClass::ExtOp("rol64"),
+        SuperoptTypedInst::Rol64One(_) => ExtOpcodeClass::ExtOp("rol64_one"),
+        SuperoptTypedInst::Rol64Cl(_) => ExtOpcodeClass::ExtOp("rol64_cl"),
         SuperoptTypedInst::Rol32Imm8 { .. } => ExtOpcodeClass::ExtOp("rol32"),
 
         SuperoptTypedInst::Imul32RRI8 { .. } => ExtOpcodeClass::Blocking("imul32_rri8"),
-        SuperoptTypedInst::Imul32RRI32 { .. } => ExtOpcodeClass::Blocking("imul32_rri32"),
         SuperoptTypedInst::Alu32RI8 { .. } => ExtOpcodeClass::Blocking("alu32_ri8"),
         SuperoptTypedInst::Alu32RI32 { .. } => ExtOpcodeClass::Blocking("alu32_ri32"),
-        SuperoptTypedInst::Rol64One(_) => ExtOpcodeClass::Blocking("rol64_one"),
         SuperoptTypedInst::Ror64One(_) => ExtOpcodeClass::Blocking("ror64_one"),
-        SuperoptTypedInst::Rol64Cl(_) => ExtOpcodeClass::Blocking("rol64_cl"),
         SuperoptTypedInst::Rol32One(_) => ExtOpcodeClass::Blocking("rol32_one"),
         SuperoptTypedInst::Ror32One(_) => ExtOpcodeClass::Blocking("ror32_one"),
         SuperoptTypedInst::Neg64(_) => ExtOpcodeClass::Blocking("neg64"),
@@ -1253,7 +1254,7 @@ fn add_two(%a: i64, %b: i64) -> i64 {
     }
 
     #[test]
-    fn bridge_detects_tampered_locations_hash_and_blocking_bswap16() {
+    fn bridge_detects_tampered_locations_hash_and_ext_vs_blocking_ops() {
         let art = compile_store_world_ssa_regalloc(SIMPLE_ADD_KERNEL, None)
             .unwrap_or_else(|e| panic!("compile failed: {}", e.message));
         let mut tampered_loc = art.locations.clone();
@@ -1266,7 +1267,7 @@ fn add_two(%a: i64, %b: i64) -> i64 {
 
         assert_eq!(
             classify_regalloc_inst_ext(&RegAllocInst::Bswap16Reg(Gpr::Rax)),
-            ExtOpcodeClass::Blocking("bswap16_reg")
+            ExtOpcodeClass::ExtOp("bswap16")
         );
         assert_eq!(
             classify_regalloc_inst_ext(&RegAllocInst::Bswap64Reg(Gpr::Rax)),
@@ -1275,6 +1276,30 @@ fn add_two(%a: i64, %b: i64) -> i64 {
         assert_eq!(
             classify_regalloc_inst_ext(&RegAllocInst::CallRel32 { rel32: 0 }),
             ExtOpcodeClass::ExtOp("call_sw")
+        );
+        assert_eq!(
+            classify_regalloc_inst_ext(&RegAllocInst::Int3),
+            ExtOpcodeClass::Blocking("int3_trap_pad")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::Rol64One(Gpr::R8)),
+            ExtOpcodeClass::ExtOp("rol64_one")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::Rol64Cl(Gpr::R8)),
+            ExtOpcodeClass::ExtOp("rol64_cl")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::Imul32RRI32 {
+                dst: Gpr::Rcx,
+                src: Gpr::Rax,
+                imm32: 0x0100_0193,
+            }),
+            ExtOpcodeClass::ExtOp("imul32_imm32")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::Vzeroupper),
+            ExtOpcodeClass::Blocking("vzeroupper")
         );
     }
 }
