@@ -1,0 +1,57 @@
+= Vault #52 — Wave 53: 203-Module Lean Nix DAG, 100% Superopt + Proved Rewrites, Live ULX3S ECP5 v3 (6.4× Zen 5), Verus 586/586 & 46-Vector 5-Verifier Fuzzing
+:scope: noble
+:status: verified
+:date: 2026-12-16
+:commits: 3de0d277, 89995afd, 20d3e565, 02c683fd, 8b0b8e3b, be56747f, 989ee419
+
+== 1. Summary
+
+Executed the 5-track Wave 53 100× swarm across every architectural bottleneck exposed by Waves 51–52: a `203`-module content-addressed Lean 4.35 `.olean` Nix DAG + pure-sandbox SDK/workflows check + TCB Hygiene Gate #13, `100.0%` corpus eligibility across all 3 lowering routes (`64/64` superopt AVX2 proofs + all `50` certified rewrite rules + `6,000`-call live Zen 5 `PROT_NONE` parity), live ULX3S Lattice ECP5 v3 crystal-locked `EHXPLLL` full-die spatial crypto/PQC silicon beating AMD Zen 5 across all 3 engines (up to **`6.427×` Zen 5** on 9-lane `27/28`-DSP ML-KEM + live `DP16KD` EBR host streaming + direct `.nssa -> Golden Verilog` Yosys `equiv_induct`), Verus formal verification of `#![no_std]` `NLD1`/`NFAT` framing (`532 -> 586` verified items, `62` bedrock LOC firewalls), and a `46`-vector zero-divergence 5-verifier `.npkg` conformance matrix + `250/250` cross-language differential fuzzer — verified end-to-end by **14/14** pure-sandbox `nix flake check --offline -L` (`all checks passed!`), **586/586** Verus, **7/7** Zero-POSIX, **13/13** TCB hygiene, and independent Round-2 `gate-w53` (`VERDICT: PASS`, `0` P0 / `0` P1 / `0` P2).
+
+== 2. Delivered Tracks
+
+=== Track A+E — `203`-Module Lean `.olean` Nix DAG, Pure-Sandbox SDK/Workflows Check & Hygiene Gate #13 (`20d3e565`, `be56747f`, `989ee419`)
+* Replaced monolithic Lean closure builds in `flake.nix` with `203` per-module content-addressed `.olean` derivations (`legacyPackages.x86_64-linux.leanModuleOleans.<Mod>`) anchored to `verifierProvenance` SHA-256 + BLAKE3 pins for `lean` and `libleanshared.so`, staged into private `0o500`/`0o400` read-only dirs with `LEAN_PATH=[out_olean, staged_base]`.
+  - Observed incremental speedups: `lean-tk-rewrite-trace-ext` staged `21/22` in `0.68s` and compiled root in `12.1s`; `lean-triple-kernel-universal` dropped `39m 15s -> 25m 33s` cold and `0.0s` cached on non-Lean commits (`nix flake check --offline -L` on `989ee419` completed all 14 checks in `6m 50s`).
+* Added pure-sandbox `checks.x86_64-linux.sdk-conformance-and-workflows` executing all 5 `.npkg` conformance verifiers, `diff_fuzz_5_verifiers.py --seed 53 --cases 250`, and `27/27` `workflows/*.ncl` `nickel typecheck` + `export` offline in `34.3s`.
+* Added reproducible offline `packages.x86_64-linux.fpga-ecp5-bitstreams` (3/3 positive-slack Wave 52 v2 bitstreams + BLAKE3 manifest under flake-pinned nixpkgs `yosys-0.62`/`nextpnr-0.9`, refusing `--timing-allow-fail` and honestly documenting that Wave 53 v3 `blake3_8lane_v3` timing closure `105.98 > 100.0 MHz` requires `pins/fpga-toolchain.json` `yosys-0.70`/`nextpnr-0.11.1`).
+* Added **TCB Hygiene Gate #13** in `scripts/check-tcb-hygiene.sh`: bans unallowlisted `/nix/store/` literals in `crates/**/*.rs` (`0` in `crates/noble-pcc/src/`, `0` in `crates/noble-workflow-tools/`, `0` POSIX/coreutils store paths; downward-ratcheted `93 -> 73` across `41/41` legacy/pinned files).
+
+=== Track B — `64/64` (`100.0%`) Superopt Eligibility, `50` Proved Rewrite Rules & `6,000`-Call Live Zen 5 Parity (`02c683fd`)
+* Added pure Lean 4.35 VEX 2/3-byte encode/decode roundtrips and operational semantics for `vmovdqu_load`, `vmovdqu_store`, `vpaddd`, and `vzeroupper` (`inst5_chacha20Avx2FinalAdd_decodes`, `inst5_chacha20Avx2FinalAdd_sound`, 4 fail-closed AVX2 negative controls) in `verification/gpu-lower/proofs/NobleNativeRefineExt.lean`.
+  - Corpus coverage (`native_refine_corpus_coverage`): **ALL 3 routes at `100.0%`** — `regalloc_leaf 64/64`, `regalloc_linked 70/70` safe (`unsafe_oob_caller` fail-closed), and **`superopt_leaf 64/64 (100.0%)`** (`blocking_ops={}`).
+* Formally proved all 21 Wave 52 corpus-firing rewrite rules (`12` x86-64 + `9` AArch64 -> `totalCertifiedRewriteRuleCount_eq_50`, 6 fail-closed negative controls) in `verification/gpu-lower/proofs/NobleRewriteTraceExt.lean`, backed by an exhaustive 56-variant zero-wildcard Rust↔Lean parity table in `crates/noble-isa-lap/src/rewrite_opt.rs` (`17/17` pass).
+* Triple-kernel verified under strict 8 MiB `nanoda_bin` + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`:
+  - `NobleNativeRefineExt`: `nanoda_bin` **`5,163`** decls, `con-ron` **`4,651`** decls, `2,642` exhaustive axiom-audited decls (`forbidden=0`).
+  - `NobleRewriteTraceExt`: `nanoda_bin` **`4,500`** decls, `con-ron` **`4,067`** decls, `1,709` exhaustive axiom-audited decls (`forbidden=0`).
+* Wired opt-in proof-carrying `emit_proof_carrying_rewrite_opt_bytes` (`execution_admitted: false`, zero `..` wildcards) and verified **`6,000/6,000` live AMD Zen 5 `PROT_NONE` + `0xA5A5A5A5DEADBEEF` poisoned-stack calls** across 8 shrunk crypto kernels (`0` mismatches, `0` SIGSEGV, `0` callee-saved clobbers, guard-page `SIGSEGV` negative control trapped).
+
+=== Track C — Live ULX3S Lattice ECP5 v3 Silicon (`EHXPLLL` + Full-Die 9/12/8-Lane + `DP16KD` EBR + `.nssa -> Golden Verilog`) (`8b0b8e3b`, `989ee419`)
+* Replaced internal RC `OSCG` with crystal-locked hard silicon **`EHXPLLL`** (`EHXPLLL=1`, `OSCG=0`, synchronized `LOCK` reset) driven by the verified `50.000 MHz` ULX3S global clock pin `H2` (`ulx3s_v3_crystal.lpf`, live JTAG-measured `100.005 / 125.000 / 100.007 MHz`).
+* **Observed Live Physical Silicon (`LFE5U-25F`, IDCODE `0x41111043`, SRAM-volatile only via `openFPGALoader -b ulx3s`, receipt `tools/noble-rtl/receipts/ecp5-w53-spatial-v3-receipt.json`, `git_commit: "8b0b8e3b..."`, `verification_tier: "T1_RTL_HARDWARE"`, `execution_admitted: false`):**
+  - **ML-KEM 9-Lane DSP (`27/28` `MULT18X18D` DSPs = `96.43%`, `2/56` `DP16KD` EBR, `19.64%` LUTs, `125.38 > 125.0 MHz`, `23.5s` P&R):** **`4.499 GB/s` live = `6.427×` AMD Zen 5** (`0.700 GB/s`, `65,546` cycles, `0`-cycle jitter vs Zen 5 `1.418×` p99/p50).
+  - **ChaCha20 12-Lane (`192 B/cyc`, `2/56` `DP16KD` EBR, `35.47%` LUTs, `107.49 > 100.0 MHz`, `98.1s` P&R):** **`19.199 GB/s` live = `1.914×` AMD Zen 5** (`10.030 GB/s`, `65,541` cycles, `0`-cycle jitter vs Zen 5 `1.391×` p99/p50).
+  - **BLAKE3 8-Lane (`128 B/cyc`, `2/56` `DP16KD` EBR, `32.84%` LUTs, `105.98 > 100.0 MHz`, `70.1s` P&R):** **`12.799 GB/s` live = `1.346×` AMD Zen 5** (`9.506 GB/s`, `65,541` cycles, `0`-cycle jitter vs Zen 5 `1.469×` p99/p50).
+  - Live parity: **`192/192` single-vector parity** (`0` mismatches) + **`48/48` live `DP16KD` EBR host-streamed payload vectors** (`16` per bitstream, `0` mismatches, exact `II=1` cycle counts `21`/`27`/`21`).
+* Built direct `.nssa -> Combinational Golden Verilog` emitter `crates/noble-workflow-tools/src/nssa_to_rtl_spec.rs` wired into live Yosys `equiv_induct`: **`286` proven / `0` unproven cells** directly from parsed `noble-ssa` ASTs (`2,750` total proven cells incl. `2,464` RTL-LAP) + 1-bit RTL fault injection fail-closed (`E_RTL_EQUIV_FAILED`).
+* Executed 9-node Lattice DAG `workflows/noble-ecp5-spatial-bench.ncl` live (`succeeded | 9 nodes | 0 failures`) and eliminated ALL `20` hardcoded `/nix/store/` paths across `crates/noble-workflow-tools/` and `tools/noble-rtl/ecp5_jtagg_driver.py`.
+
+=== Track D1 — Verus `NLD1`/`NFAT` Framing Core (`586/586`) & `noble-verify-core` Bedrock LOC Firewalls (`89995afd`)
+* Authored zero-cheat Verus `#![no_std]` core `crates/noble-pcc-elf-core/src/nld1_nfat_core.rs` (`0` `assume`/`admit`/`external_body`/`unsafe`/`#[allow]`), raising `./scripts/verify-verus.sh` from **`532 -> 586` verified items (`+54`, `0` errors)** and **`91 -> 115` reviewed-property pins (`+24`)**.
+* Wired production `crates/noble-verify-core/src/{binary_delta_export.rs,npkg_core.rs}` directly onto `nld1_nfat_core` (net `-108` prod LOC across those two files).
+* Expanded `docs/tcb-rule-ledger.json` bedrock LOC firewalls from **`44 -> 62` files (`+18`)**, covering all 17 `crates/noble-verify-core/src/*.rs` files + `nld1_nfat_core.rs` at exact `max_prod_loc == current prod_loc` (`bedrock_total_prod_loc = 71,931`, `0` ceilings raised).
+
+=== Track D2 — `46`-Vector Zero-Divergence 5-Verifier `.npkg` Conformance & Differential Fuzzer (`3de0d277`, `989ee419`)
+* Expanded `tests/npkg-conformance-v1/` from `31 -> 46` vectors (`5` positive + `41` negative; `known_divergences: []`, `0` divergences across all 5 verifiers: `46/46` hosted, `24/24` `#![no_std]` `noble-verify-core`; fixtures `28,858 B < 32,768 B`).
+* Upgraded zero-dep Python, Bun/TS, and Go SDKs to full ELF64 `ET_DYN` loader-view (`EM_X86_64`, W^X, non-exec `PT_GNU_STACK`, `PT_DYNAMIC`/`.dynsym`/SysV hash), NFAT ELF & raw-ISA vs `exec_text` binding, and 8-byte alignment + strictly ascending NFAT slice ordering (`E_NPKG_UNALIGNED_SECTION` / `E_NPKG_OVERLAP`).
+* Built deterministic 5-verifier differential fuzzer `tests/npkg-conformance-v1/diff_fuzz_5_verifiers.py` (`45` mutation strategies): **`250/250`** parity in `1.16s` (`0` divergences, `0` panics, `0` false accepts).
+
+== 3. Observed Post-Run Verification & Audit Receipts (on `989ee419`)
+
+* **`nix flake check --offline -L`:** **14/14 PASS (`all checks passed!`)** — `verifier-provenance`, `noble-base-oleans`, `noble-shared-regalloc-oleans`, `lean-triple-kernel-master`, `lean-triple-kernel-universal`, `lean-triple-kernel-pqc-cnsa2`, `lean-tk-native-refine-ext`, `lean-tk-aarch64-lower`, `lean-tk-rewrite-trace-sem`, `lean-tk-rewrite-trace-ext`, `lean-triple-kernel-native-ext-aarch64`, `sdk-conformance-and-workflows`, `rust-tcb-lap-and-gates` (`check-tcb-rule-ledger`: `62` bedrock files, `tcb_lock_verified=true`; `lean-core-uniqueness`: `203` `.lean` files, `0` violations; `baseline-manifest`: `326` outcomes), and `tcb-hygiene-and-zero-posix` (`13/13` + `7/7`).
+* **`./scripts/verify-verus.sh`:** **586 verified, 0 errors** (`13` pinned closure artifacts, `115/115` reviewed-property pins).
+* **Independent Read-Only Adversarial Audit (`gate-w53`, `gemini-4-hydrogen-xhigh`):**
+  - Round 1 (`be56747f`): surfaced `P1` (SDK NFAT 8B-alignment & strictly ascending order vs Rust TCB) and `P2` (`fpga-ecp5-bitstreams` v2/v3 scope & Track C receipt `git_commit`).
+  - Round 2 (`989ee419`): **`VERDICT: PASS` (`0` P0, `0` P1, `0` P2)** with `mut_order` & `mut_align4` probes verified rejected across all 5 verifiers.
+
+Upstream Friction: none
