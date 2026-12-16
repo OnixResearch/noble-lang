@@ -1,13 +1,12 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
-
 pub mod ca_fs;
 pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
-    admission_core, elf64_loader, extent_math, interval_math, linked_window_core, npkg_header_core,
-    wx_hotswap_core,
+    admission_core, elf64_loader, extent_math, interval_math, linked_window_core, nld1_nfat_core,
+    npkg_header_core, wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
@@ -26,15 +25,14 @@ pub mod linear_ring;
 #[path = "../../noble-pcc-elf-core/src/linked_window_core.rs"]
 pub mod linked_window_core;
 pub mod mesh_proto;
-#[cfg(verus_keep_ghost)]
-#[path = "../../noble-pcc-elf-core/src/npkg_header_core.rs"]
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/nld1_nfat_core.rs"]
+pub mod nld1_nfat_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/npkg_header_core.rs"]
 pub mod npkg_header_core;
 pub mod pvh_pt_audit;
 pub mod sip_loader;
-#[cfg(verus_keep_ghost)]
-#[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"]
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"]
 pub mod wx_hotswap_core;
-
 #[cfg(test)]
 #[cfg(not(verus_keep_ghost))]
 mod tests {
@@ -1265,5 +1263,230 @@ mod tests {
             validate_npkg_file_sections_disjoint(16384, 512, 256, 512, 4096, 2048),
             Err(NpkgHeaderCoreError::PayloadOverlapsHeader)
         );
+    }
+
+    #[test]
+    fn nld1_nfat_core_framing_geometry_and_negative_controls() {
+        use crate::nld1_nfat_core::{
+            check_zero_byte_span, nld1_effective_wire_cap, parse_and_validate_nld1_header,
+            parse_nfat_header, parse_nfat_slice_record, parse_nld1_header_envelope,
+            validate_nfat_directory_strict_16, validate_nfat_slice_table,
+            validate_nld1_contiguous_sections, validate_nld1_cursor_advance,
+            validate_nld1_section_layout, validate_nld1_stream_exhaustion,
+            validate_nld1_table_bounds, verify_nfat_slice_table_and_zero_gaps, NfatCoreError,
+            NfatSliceEntry, Nld1CoreError, ValidatedNld1SectionLayout, MAX_NFAT_SLICES,
+            MAX_NLD1_DECLS, MAX_NLD1_EXPRS, MAX_NLD1_WIRE_BYTES, NFAT_HEADER_BYTES, NFAT_MAGIC,
+            NFAT_RECORD_BYTES, NFAT_SLICE_ALIGN_16, NLD1_HEADER_BYTES, NLD1_MAGIC, NLD1_VERSION,
+        };
+
+        assert_eq!(nld1_effective_wire_cap(1024), 1024);
+        assert_eq!(
+            nld1_effective_wire_cap(MAX_NLD1_WIRE_BYTES + 1024),
+            MAX_NLD1_WIRE_BYTES
+        );
+
+        // Build a valid 128-byte NLD1 header + 32-byte payload
+        let mut nld1 = [0u8; 128];
+        nld1[0..4].copy_from_slice(&NLD1_MAGIC);
+        nld1[4..6].copy_from_slice(&NLD1_VERSION.to_le_bytes());
+        nld1[40..44].copy_from_slice(&4096u32.to_le_bytes());
+        nld1[44..48].copy_from_slice(&12u32.to_le_bytes());
+        nld1[48..52].copy_from_slice(&20u32.to_le_bytes());
+        nld1[52..56].copy_from_slice(&25u32.to_le_bytes());
+        nld1[56..60].copy_from_slice(&5u32.to_le_bytes());
+        nld1[60..64].copy_from_slice(&40u32.to_le_bytes());
+
+        let env = parse_and_validate_nld1_header(&nld1, MAX_NLD1_WIRE_BYTES).expect("valid NLD1");
+        assert_eq!(env.version, 1);
+        assert_eq!(env.flags, 0);
+        assert_eq!(env.base_decl_count, 4096);
+        assert_eq!(env.delta_decl_count, 12);
+        assert_eq!(env.payload_off, NLD1_HEADER_BYTES);
+        assert_eq!(env.payload_len, 32);
+        assert_eq!(env.total_len, 128);
+        assert_eq!(validate_nld1_table_bounds(env), Ok(()));
+
+        // NLD1 negative controls: cap, truncated, magic, version, flags, table caps
+        assert_eq!(
+            parse_nld1_header_envelope(&nld1, 127),
+            Err(Nld1CoreError::WireTooLarge)
+        );
+        assert_eq!(
+            parse_nld1_header_envelope(&nld1[..95], MAX_NLD1_WIRE_BYTES),
+            Err(Nld1CoreError::TruncatedHeader)
+        );
+        let mut bad_magic = nld1;
+        bad_magic[3] = b'2';
+        assert_eq!(
+            parse_nld1_header_envelope(&bad_magic, MAX_NLD1_WIRE_BYTES),
+            Err(Nld1CoreError::BadMagic)
+        );
+        let mut bad_ver = nld1;
+        bad_ver[4..6].copy_from_slice(&2u16.to_le_bytes());
+        assert_eq!(
+            parse_nld1_header_envelope(&bad_ver, MAX_NLD1_WIRE_BYTES),
+            Err(Nld1CoreError::UnsupportedVersion)
+        );
+        let mut bad_flags = nld1;
+        bad_flags[6..8].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            parse_nld1_header_envelope(&bad_flags, MAX_NLD1_WIRE_BYTES),
+            Err(Nld1CoreError::NonZeroFlags)
+        );
+        let mut too_many_decls = nld1;
+        too_many_decls[44..48].copy_from_slice(&(MAX_NLD1_DECLS + 1).to_le_bytes());
+        assert_eq!(
+            parse_and_validate_nld1_header(&too_many_decls, MAX_NLD1_WIRE_BYTES),
+            Err(Nld1CoreError::DeclCountExceedsMax)
+        );
+        let mut too_many_exprs = nld1;
+        too_many_exprs[60..64].copy_from_slice(&(MAX_NLD1_EXPRS + 1).to_le_bytes());
+        assert_eq!(
+            parse_and_validate_nld1_header(&too_many_exprs, MAX_NLD1_WIRE_BYTES),
+            Err(Nld1CoreError::ExprTableExceedsMax)
+        );
+
+        // NLD1 contiguous section layout + cursor + exhaustion
+        assert_eq!(
+            validate_nld1_section_layout(256, 96, 32, 128, 64, 192, 64, 12),
+            Ok(ValidatedNld1SectionLayout {
+                header_end: 96,
+                base_pin_end: 128,
+                decl_table_end: 192,
+                proof_payload_end: 256,
+                decl_count: 12,
+            })
+        );
+        assert_eq!(
+            validate_nld1_section_layout(256, 100, 32, 132, 64, 196, 60, 12),
+            Err(Nld1CoreError::SectionNotContiguous)
+        );
+        assert_eq!(
+            validate_nld1_section_layout(256, 96, u64::MAX, 128, 64, 192, 64, 12),
+            Err(Nld1CoreError::SectionOverflow)
+        );
+        assert_eq!(
+            validate_nld1_section_layout(256, 96, 32, 128, 64, 192, 60, 12),
+            Err(Nld1CoreError::LengthNotExhausted)
+        );
+        assert_eq!(validate_nld1_cursor_advance(96, 32, 128), Ok(128));
+        assert_eq!(
+            validate_nld1_cursor_advance(usize::MAX - 2, 8, usize::MAX),
+            Err(Nld1CoreError::SectionOverflow)
+        );
+        assert_eq!(
+            validate_nld1_cursor_advance(100, 30, 128),
+            Err(Nld1CoreError::TruncatedPayload)
+        );
+        assert_eq!(validate_nld1_stream_exhaustion(128, 128), Ok(()));
+        assert_eq!(
+            validate_nld1_stream_exhaustion(127, 128),
+            Err(Nld1CoreError::TrailingBytes)
+        );
+        assert_eq!(
+            validate_nld1_contiguous_sections(96, 128, &[100, 110, 110, 120, 128]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_nld1_contiguous_sections(96, 128, &[100, 99, 128]),
+            Err(Nld1CoreError::SectionNotContiguous)
+        );
+        assert_eq!(
+            validate_nld1_contiguous_sections(96, 128, &[100, 127]),
+            Err(Nld1CoreError::TrailingBytes)
+        );
+
+        // NFAT multi-ISA directory geometry: 2 slices aligned to 16 bytes
+        // dir_end = 16 + 2*64 = 144; slice0 = [144..154) (10 B), 6 B zero gap, slice1 = [160..172) (12 B)
+        let mut nfat = [0u8; 176];
+        nfat[0..8].copy_from_slice(&NFAT_MAGIC);
+        nfat[8..12].copy_from_slice(&2u32.to_le_bytes());
+        // Record 0: wire_id=1, off=144, len=10
+        let r0 = NFAT_HEADER_BYTES;
+        nfat[r0..r0 + 4].copy_from_slice(&1u32.to_le_bytes());
+        nfat[r0 + 8..r0 + 16].copy_from_slice(&144u64.to_le_bytes());
+        nfat[r0 + 16..r0 + 24].copy_from_slice(&10u64.to_le_bytes());
+        // Record 1: wire_id=4, off=160, len=12
+        let r1 = NFAT_HEADER_BYTES + NFAT_RECORD_BYTES;
+        nfat[r1..r1 + 4].copy_from_slice(&4u32.to_le_bytes());
+        nfat[r1 + 8..r1 + 16].copy_from_slice(&160u64.to_le_bytes());
+        nfat[r1 + 16..r1 + 24].copy_from_slice(&12u64.to_le_bytes());
+        // Populate non-zero slice payload bytes while keeping gaps strictly zero
+        nfat[144..154].fill(0xAA);
+        nfat[160..172].fill(0xBB);
+
+        let hdr = parse_nfat_header(&nfat).expect("valid NFAT header");
+        assert_eq!(hdr.slice_count, 2);
+        assert_eq!(hdr.dir_end, 144);
+        assert_eq!(hdr.payload_len, 176);
+
+        let e0 = parse_nfat_slice_record(&nfat, 0, hdr.slice_count).expect("rec 0");
+        let e1 = parse_nfat_slice_record(&nfat, 1, hdr.slice_count).expect("rec 1");
+        assert_eq!(e0, NfatSliceEntry { isa_wire_id: 1, offset: 144, len: 10 });
+        assert_eq!(e1, NfatSliceEntry { isa_wire_id: 4, offset: 160, len: 12 });
+
+        let entries = [e0, e1];
+        let tbl = validate_nfat_directory_strict_16(&entries, hdr.dir_end as u64, nfat.len() as u64)
+            .expect("strict 16-byte NFAT table");
+        assert_eq!(tbl.slice_count, 2);
+        assert_eq!(tbl.total_slice_bytes, 22);
+        assert_eq!(tbl.total_gap_bytes, 10); // 6 inter-slice + 4 trailing
+        assert_eq!(tbl.last_slice_end, 172);
+
+        assert_eq!(
+            verify_nfat_slice_table_and_zero_gaps(&nfat, hdr.dir_end, &entries, NFAT_SLICE_ALIGN_16, 15),
+            Ok(tbl)
+        );
+        assert_eq!(check_zero_byte_span(&nfat, 154, 160), Ok(()));
+
+        // NFAT negative controls: non-zero padding, overlap, misalignment, duplicate ISA, zero/max slices
+        let mut dirty_gap = nfat;
+        dirty_gap[155] = 0x01;
+        assert_eq!(
+            verify_nfat_slice_table_and_zero_gaps(&dirty_gap, hdr.dir_end, &entries, NFAT_SLICE_ALIGN_16, 15),
+            Err(NfatCoreError::NonZeroPaddingByte)
+        );
+        let misaligned = [
+            e0,
+            NfatSliceEntry { isa_wire_id: 4, offset: 156, len: 12 },
+        ];
+        assert_eq!(
+            validate_nfat_directory_strict_16(&misaligned, 144, 176),
+            Err(NfatCoreError::SliceMisaligned)
+        );
+        let overlapping = [
+            NfatSliceEntry { isa_wire_id: 1, offset: 144, len: 20 },
+            NfatSliceEntry { isa_wire_id: 4, offset: 160, len: 12 },
+        ];
+        assert_eq!(
+            validate_nfat_directory_strict_16(&overlapping, 144, 176),
+            Err(NfatCoreError::SliceOrderOrOverlap)
+        );
+        let dup_isa = [
+            e0,
+            NfatSliceEntry { isa_wire_id: 1, offset: 160, len: 12 },
+        ];
+        assert_eq!(
+            validate_nfat_directory_strict_16(&dup_isa, 144, 176),
+            Err(NfatCoreError::DuplicateIsaWireId)
+        );
+        let huge_gap = [
+            e0,
+            NfatSliceEntry { isa_wire_id: 4, offset: 176, len: 12 },
+        ];
+        assert_eq!(
+            validate_nfat_directory_strict_16(&huge_gap, 144, 188),
+            Err(NfatCoreError::PaddingGapExceedsMax)
+        );
+        assert_eq!(
+            validate_nfat_slice_table(&[], 16, 128, NFAT_SLICE_ALIGN_16, 15),
+            Err(NfatCoreError::ZeroSlices)
+        );
+        let mut too_many = nfat;
+        too_many[8..12].copy_from_slice(&(MAX_NFAT_SLICES + 1).to_le_bytes());
+        assert_eq!(parse_nfat_header(&too_many), Err(NfatCoreError::SliceCountExceedsMax));
+        let mut zero_slices = nfat;
+        zero_slices[8..12].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(parse_nfat_header(&zero_slices), Err(NfatCoreError::ZeroSlices));
     }
 }

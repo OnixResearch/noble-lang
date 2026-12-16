@@ -9,7 +9,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "3d5eeb988d4695bd6c48757aaaab935703a870d7d3c251bffc4b776908c723c0",
+      "sha256": "f7560e7f89ea9f3b9dfcb3a1b9bbb32fabccfbdbfc74c3a0daae403ad8873617",
       "signature": "pub fn admit_policy_decision(input: &AdmissionPolicyInput) -> Result<(), AdmissionCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -22,7 +22,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "506937ffa5ebf2b02a2adc1d87d0c8620ca9b58f0f6f897f81df19121d617030",
+      "sha256": "54b55848d8fd5b4849a34c708ac41e431c2437f8bf16b6e48bee309bdf705618",
       "signature": "pub fn check_nested_leakage_monotonicity( enclosing_observer: u8, enclosing_rank: u8, enclosing_allow_declass: bool, nested_observer: u8, nested_rank: u8, nested_allow_declass: bool, ) -> Result<(), AdmissionCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -35,7 +35,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "77372f446da3598522643300cab5e8e3649f863c384a55746782d3af143925f3",
+      "sha256": "07608ca2dcdb48f75e3dda394ba21fb03fc1e939fa22888e7c56aa80f4571e52",
       "signature": "pub fn check_witness_leakage_coherence( nested_observer: u8, nested_rank: u8, nested_allow_declass: bool, has_witness_evidence: bool, witness_rank: u8, has_callee_contract: bool, contract_observer: u8, contract_rank: u8, contract_allow_declass: bool, ) -> Result<(), AdmissionCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -48,7 +48,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "93df5df80b783925a3b307282da9a5dd8fac76ca57f670e3993b1381f1ce7bd5",
+      "sha256": "641e0efb1c9b5c08b373aece47ba5ee9cee1783672b1f1cf4757cb4510fdf65e",
       "signature": "pub fn checked_bound_add_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -61,7 +61,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "86405b5936283b843732bf95733cb6a52379f8cd37f7721fbbc343f44f2542ee",
+      "sha256": "030bfd088659cdb76991b50e571d7c2f61dfdf587fa9140f4ce9ed75534c5bf1",
       "signature": "pub fn checked_bound_eval_affine(a: u64, s: u64, b: u64) -> Result<u64, AdmissionCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -74,7 +74,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "f437827f08c7a2311fee2503df75a792bb336b3a2f1d2797e41629f94c4f23ee",
+      "sha256": "5ba155843b20763c3da9a9ba87e0739a15c26bf960d661691c900f401b98a234",
       "signature": "pub fn checked_bound_mul_u64(a: u64, b: u64) -> Result<u64, AdmissionCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -89,7 +89,7 @@
       "requires": [
         "spec_nested_leakage_monotone(obs_a, rank_a, declass_a, obs_b, rank_b, declass_b), spec_nested_leakage_monotone(obs_b, rank_b, declass_b, obs_c, rank_c, declass_c),"
       ],
-      "sha256": "408def2b1c374a309ca3267ccec2035b37a3182206c0b6d42118b6e59228c191",
+      "sha256": "13d2c7cc983f88622e06ee6c135b631fe831b624f0b32597a8657c4897d8c86c",
       "signature": "pub proof fn lemma_nested_leakage_monotone_transitive( obs_a: u8, rank_a: u8, declass_a: bool, obs_b: u8, rank_b: u8, declass_b: bool, obs_c: u8, rank_c: u8, declass_c: bool, )",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -104,7 +104,7 @@
       "requires": [
         "!input.allow_bounded_domain, input.proof_scope == (CoreProofScope::BoundedDomain { max_input_measure }),"
       ],
-      "sha256": "7c56c7a966bd1d4e944532134d94223a1155e2311fb2cdc4211a858ae1ca5d23",
+      "sha256": "6411be1c550c4c614798ffbc70cdaf100ec68a31f76dca0f8a9171b0fb963407",
       "signature": "pub proof fn lemma_release_rejects_bounded_domain( input: AdmissionPolicyInput, max_input_measure: u64, )",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -117,7 +117,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "e6f0cdf6b93a420ca1aca014d114512bc252193177676c2eb7f8e2a411f6043f",
+      "sha256": "ba54780b94663e05724c3a57ac760d8ac2862f70d30f2dfa584fae751e6d1525",
       "signature": "pub proof fn lemma_required_props_monotone()",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -130,7 +130,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "922268af0bd532e2cc181b6c5a54d379b078f9a295cb32c4d37836910101231a",
+      "sha256": "a0ac9496df85e5b56013333d2cc5dafda3c0049b0f154ed50354b27d5af3c016",
       "signature": "pub fn required_props_for_profile(profile: CoreReleaseProfile) -> u32",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
@@ -381,7 +381,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "19e49dfaf3c1223e2129d86c2d098d86c06fb3720d86057a68b1d714a2edd5f8",
+      "sha256": "bc4bedab3934509761282f931adcfd88df6b9136efa0e1a5ea81759f36b7b5e5",
       "signature": "pub fn check_composed_stack_budget( caller_stack: u64, callee_peak_stack: u64, max_stack: u64, ) -> Result<u64, LinkedWindowError>",
       "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
@@ -394,7 +394,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "9e08f0e5ceaf3b38974591a3dd572fe25290c6b98a760de923fb7f602faf2284",
+      "sha256": "4d90696e1e925f06169e1c4edc201903c3ffdb68a095094508f58e16f8401454",
       "signature": "pub fn check_inclusive_step_sum( outer_steps: u64, child_steps: u64, ) -> Result<u64, LinkedWindowError>",
       "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
@@ -409,7 +409,7 @@
       "requires": [
         "spec_callee_placement_window_valid( caller_len, linked_len, target_off, callee_len, parent_win_start, parent_win_end, ),"
       ],
-      "sha256": "93f25597addaf0d188ae2411c3e1cdb6caa4f8e5e9615ea9083d9b3614b1fb86",
+      "sha256": "83e477664c1c36bb4807de91eeb2e4c9d562a6ff67dc71d6671a0504fc9a2d6f",
       "signature": "pub proof fn lemma_placement_window_pointwise_subset( caller_len: u64, linked_len: u64, target_off: u64, callee_len: u64, parent_win_start: u64, parent_win_end: u64, )",
       "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
@@ -422,7 +422,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "8545961f86a0b5537ab8c51cc04f727f54d06da87944b7a46ae58c4e12470e3d",
+      "sha256": "713519b78299cc723ca0c250dba85b41e6075b33d25b2e7a8ecfeb219a6c28d9",
       "signature": "pub fn validate_callee_placement_window( caller_len: u64, linked_len: u64, target_off: u64, callee_len: u64, parent_win_start: u64, parent_win_end: u64, ) -> Result<u64, LinkedWindowError>",
       "source": "crates/noble-pcc-elf-core/src/linked_window_core.rs"
     },
@@ -465,6 +465,344 @@
       "signature": "pub fn encode_mesh_header(hdr: &MeshHeader, out: &mut [u8]) -> Result<usize, MeshProtoError>",
       "source": "crates/noble-pcc-core/src/mesh_proto.rs"
     },
+    "lib::nld1_nfat_core::check_zero_byte_span": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( lo <= hi && hi <= buf@.len() && (forall|k: int| lo as int <= k < hi as int ==> buf@[k] == 0u8) ), match res { Ok(()) => lo <= hi && hi <= buf@.len() && (forall|k: int| lo as int <= k < hi as int ==> buf@[k] == 0u8), Err(NfatCoreError::RecordOutOfBounds) => lo > hi || hi > buf@.len(), Err(NfatCoreError::NonZeroPaddingByte) => { lo <= hi && hi <= buf@.len() && (exists|k: int| lo as int <= k < hi as int && buf@[k] != 0u8) }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "35268265fe70d1d4fdde2888a9c2a7e883b7c0745dd4b133099be2a0cea19295",
+      "signature": "pub fn check_zero_byte_span(buf: &[u8], lo: usize, hi: usize) -> Result<(), NfatCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nfat_dir_end_aligned16": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nfat_dir_end(slice_count) % (NFAT_SLICE_ALIGN_16 as int) == 0, spec_nfat_dir_end(slice_count) % (NFAT_SLICE_ALIGN_8 as int) == 0, spec_nfat_dir_end(slice_count) <= 1040,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= slice_count <= MAX_NFAT_SLICES as int,"
+      ],
+      "sha256": "c6f12dea3bd3af91d7811e5a6527acbb7fba898c67c7c096cb913c267807e619",
+      "signature": "pub proof fn lemma_nfat_dir_end_aligned16(slice_count: int)",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nfat_increasing_pair_disjoint": {
+      "attributes": [],
+      "decreases": [
+        "j - i,"
+      ],
+      "ensures": [
+        "(entries[i].offset as int) + (entries[i].len as int) <= entries[j].offset as int,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "forall|k: int| 0 <= k < entries.len() ==> (#[trigger] entries[k]).len > 0u64, spec_nfat_slices_strictly_increasing(entries), 0 <= i < j < entries.len(),"
+      ],
+      "sha256": "8c7b4ca40c8a1d2f9b425ca5fe2218812e926d26fbdb79f79c9e55888377ecfd",
+      "signature": "pub proof fn lemma_nfat_increasing_pair_disjoint( entries: Seq<NfatSliceEntry>, i: int, j: int, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nfat_outside_slices_in_some_gap": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_in_span(addr, dir_end as int, entries[0].offset as int) || spec_in_span( addr, (entries.last().offset as int) + (entries.last().len as int), payload_len as int, ) || (exists|k: int| 0 <= k && k + 1 < entries.len() && spec_in_span( addr, ((#[trigger] entries[k]).offset as int) + (entries[k].len as int), entries[k + 1].offset as int, )),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nfat_slice_table_valid(entries, dir_end, payload_len, required_align, max_gap), dir_end as int <= addr < payload_len as int, !spec_byte_in_any_nfat_slice(addr, entries),"
+      ],
+      "sha256": "4038f73254b84e1fcf3f6425d7bd1eb5224d54221b885b1ca075c51d0e2d9b7b",
+      "signature": "pub proof fn lemma_nfat_outside_slices_in_some_gap( entries: Seq<NfatSliceEntry>, dir_end: u64, payload_len: u64, required_align: u64, max_gap: u64, addr: int, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nfat_slice_sum_bounded": {
+      "attributes": [],
+      "decreases": [
+        "entries.len(),"
+      ],
+      "ensures": [
+        "0 <= spec_sum_nfat_slice_lens(entries), entries.len() == 0 ==> spec_sum_nfat_slice_lens(entries) == 0, entries.len() > 0 ==> spec_sum_nfat_slice_lens(entries) <= (entries.last().offset as int) + (entries.last().len as int) - (dir_end as int), spec_sum_nfat_slice_lens(entries) <= (payload_len as int) - (dir_end as int),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "required_align > 0u64, dir_end <= payload_len, forall|i: int| 0 <= i < entries.len() ==> spec_nfat_entry_valid( #[trigger] entries[i], dir_end, payload_len, required_align, ), spec_nfat_slices_strictly_increasing(entries),"
+      ],
+      "sha256": "f78ca3b625eeddfc4825af7fc6a29a61cd126d2844f065b8abf6743ee48e2a63",
+      "signature": "pub proof fn lemma_nfat_slice_sum_bounded( entries: Seq<NfatSliceEntry>, dir_end: u64, payload_len: u64, required_align: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nfat_slices_pairwise_disjoint": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nfat_slices_pairwise_disjoint(entries), forall|addr: int, i: int, j: int| 0 <= i < entries.len() && 0 <= j < entries.len() && i != j ==> !( #[trigger] spec_in_span( addr, entries[i].offset as int, (entries[i].offset as int) + (entries[i].len as int), ) && #[trigger] spec_in_span( addr, entries[j].offset as int, (entries[j].offset as int) + (entries[j].len as int), ) ), forall|addr: int, i: int| 0 <= i < entries.len() ==> !( #[trigger] spec_in_span(addr, 0, dir_end as int) && #[trigger] spec_in_span( addr, entries[i].offset as int, (entries[i].offset as int) + (entries[i].len as int), ) ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nfat_slice_table_valid(entries, dir_end, payload_len, required_align, max_gap),"
+      ],
+      "sha256": "5684030feb6ed483550a0895f0f5da22c64cae44ea2ec13a816455a3f7a8d315",
+      "signature": "pub proof fn lemma_nfat_slices_pairwise_disjoint( entries: Seq<NfatSliceEntry>, dir_end: u64, payload_len: u64, required_align: u64, max_gap: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nfat_strict16_implies_align8": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nfat_slice_table_valid( entries, dir_end, payload_len, NFAT_SLICE_ALIGN_8, NFAT_MAX_ALIGN16_GAP, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nfat_slice_table_valid( entries, dir_end, payload_len, NFAT_SLICE_ALIGN_16, NFAT_MAX_ALIGN16_GAP, ),"
+      ],
+      "sha256": "61d5ae8210a8549dd85d16939a53093d0caf420df6492070d0538c8da51a50a5",
+      "signature": "pub proof fn lemma_nfat_strict16_implies_align8( entries: Seq<NfatSliceEntry>, dir_end: u64, payload_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nld1_contiguous_ends_monotone_pair": {
+      "attributes": [],
+      "decreases": [
+        "j - i,"
+      ],
+      "ensures": [
+        "ends[i] as int <= ends[j] as int,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nld1_contiguous_ends_valid(start, total_len, ends), 0 <= i <= j < ends.len(),"
+      ],
+      "sha256": "e8df776b65f2853767c387b0ae415234c4fbb112a984b267eac5ff9cc6a08dc6",
+      "signature": "pub proof fn lemma_nld1_contiguous_ends_monotone_pair( start: int, total_len: int, ends: Seq<usize>, i: int, j: int, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nld1_contiguous_sections_pairwise_disjoint": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "forall|i: int| 0 <= i < ends.len() ==> ( start <= spec_section_start(start, ends, i) && spec_section_start(start, ends, i) <= (#[trigger] ends[i]) as int && (ends[i] as int) <= total_len ), forall|i: int, j: int| #![trigger ends[i], spec_section_start(start, ends, j)] 0 <= i < j < ends.len() ==> ( (ends[i] as int) <= spec_section_start(start, ends, j) ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nld1_contiguous_ends_valid(start, total_len, ends),"
+      ],
+      "sha256": "aaea3cb590bf90432d1e3080686c14150ec34e42cc70abc7b22805e53e84cc19",
+      "signature": "pub proof fn lemma_nld1_contiguous_sections_pairwise_disjoint( start: int, total_len: int, ends: Seq<usize>, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nld1_envelope_partition_disjoint": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "forall|addr: int| spec_in_span(addr, 0, total_len) <==> ( spec_in_span(addr, 0, NLD1_HEADER_PREFIX_BYTES as int) || spec_in_span( addr, NLD1_HEADER_PREFIX_BYTES as int, NLD1_HEADER_BYTES as int, ) || spec_in_span(addr, NLD1_HEADER_BYTES as int, total_len) ), forall|addr: int| !(spec_in_span(addr, 0, NLD1_HEADER_PREFIX_BYTES as int) && spec_in_span( addr, NLD1_HEADER_PREFIX_BYTES as int, NLD1_HEADER_BYTES as int, )) && !(spec_in_span(addr, 0, NLD1_HEADER_PREFIX_BYTES as int) && spec_in_span(addr, NLD1_HEADER_BYTES as int, total_len)) && !(spec_in_span( addr, NLD1_HEADER_PREFIX_BYTES as int, NLD1_HEADER_BYTES as int, ) && spec_in_span(addr, NLD1_HEADER_BYTES as int, total_len)),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "total_len >= NLD1_HEADER_BYTES as int,"
+      ],
+      "sha256": "8b7fa13e46d348688d9fdb6c3b43076b327bfbfe98681ee22fddb1ac76051bed",
+      "signature": "pub proof fn lemma_nld1_envelope_partition_disjoint(total_len: int)",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::lemma_nld1_section_layout_disjoint_and_exhaustive": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "forall|addr: int| spec_in_span(addr, 0, total_len as int) <==> ( spec_in_span(addr, 0, NLD1_HEADER_BYTES as int) || spec_in_span( addr, base_pin_off as int, (base_pin_off as int) + (base_pin_len as int), ) || spec_in_span( addr, decl_table_off as int, (decl_table_off as int) + (decl_table_len as int), ) || spec_in_span( addr, proof_payload_off as int, (proof_payload_off as int) + (proof_payload_len as int), ) ), forall|addr: int| !(spec_in_span(addr, 0, NLD1_HEADER_BYTES as int) && spec_in_span( addr, base_pin_off as int, (base_pin_off as int) + (base_pin_len as int), )) && !(spec_in_span( addr, base_pin_off as int, (base_pin_off as int) + (base_pin_len as int), ) && spec_in_span( addr, decl_table_off as int, (decl_table_off as int) + (decl_table_len as int), )) && !(spec_in_span( addr, decl_table_off as int, (decl_table_off as int) + (decl_table_len as int), ) && spec_in_span( addr, proof_payload_off as int, (proof_payload_off as int) + (proof_payload_len as int), )) && !(spec_in_span(addr, 0, NLD1_HEADER_BYTES as int) && spec_in_span( addr, decl_table_off as int, (decl_table_off as int) + (decl_table_len as int), )) && !(spec_in_span(addr, 0, NLD1_HEADER_BYTES as int) && spec_in_span( addr, proof_payload_off as int, (proof_payload_off as int) + (proof_payload_len as int), )) && !(spec_in_span( addr, base_pin_off as int, (base_pin_off as int) + (base_pin_len as int), ) && spec_in_span( addr, proof_payload_off as int, (proof_payload_off as int) + (proof_payload_len as int), )),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nld1_section_layout_valid( total_len, base_pin_off, base_pin_len, decl_table_off, decl_table_len, proof_payload_off, proof_payload_len, decl_count, ),"
+      ],
+      "sha256": "7fcde7ebbab5ffc3db28682aff95b56f34ed734a22dc97333a24a8f644661d24",
+      "signature": "pub proof fn lemma_nld1_section_layout_disjoint_and_exhaustive( total_len: u64, base_pin_off: u64, base_pin_len: u64, decl_table_off: u64, decl_table_len: u64, proof_payload_off: u64, proof_payload_len: u64, decl_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::nld1_effective_wire_cap": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res as int == spec_nld1_effective_cap(max_wire_bytes), res <= MAX_NLD1_WIRE_BYTES, res <= max_wire_bytes, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b11db0197c236713849831048dddbf90778ad52521bbd09a487ecef40bf0af9e",
+      "signature": "pub fn nld1_effective_wire_cap(max_wire_bytes: usize) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::parse_and_validate_nld1_header": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( spec_nld1_header_envelope_valid(bytes@, max_wire_bytes) && spec_nld1_table_bounds_valid( spec_u32_le(bytes@, 44) as u32, spec_u32_le(bytes@, 48) as u32, spec_u32_le(bytes@, 52) as u32, spec_u32_le(bytes@, 56) as u32, spec_u32_le(bytes@, 60) as u32, ) ), match res { Ok(env) => { spec_nld1_header_envelope_valid(bytes@, max_wire_bytes) && spec_nld1_table_bounds_valid( env.delta_decl_count, env.string_table_len, env.name_table_len, env.level_table_len, env.expr_table_len, ) && env.payload_off == NLD1_HEADER_BYTES && env.total_len == bytes@.len() && (env.payload_off as int) + (env.payload_len as int) == env.total_len as int }, Err(_) => true, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b08eb2cb54e4e7d96e4f7bba2ac47467df2d68b77b4e77cf33c9147622e1bb08",
+      "signature": "pub fn parse_and_validate_nld1_header( bytes: &[u8], max_wire_bytes: usize, ) -> Result<ValidatedNld1HeaderEnvelope, Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::parse_nfat_header": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nfat_header_valid(payload@), match res { Ok(hdr) => { spec_nfat_header_valid(payload@) && hdr.slice_count as int == spec_u32_le(payload@, 8) && 1 <= hdr.slice_count && hdr.slice_count <= MAX_NFAT_SLICES && hdr.dir_end as int == spec_nfat_dir_end(hdr.slice_count as int) && hdr.dir_end <= payload@.len() && hdr.payload_len == payload@.len() && (hdr.dir_end as int) % (NFAT_SLICE_ALIGN_16 as int) == 0 }, Err(NfatCoreError::TruncatedHeader) => payload@.len() < NFAT_HEADER_BYTES as int, Err(NfatCoreError::BadMagic) => { payload@.len() >= NFAT_HEADER_BYTES as int && !spec_nfat_magic_matches(payload@) }, Err(NfatCoreError::NonZeroReserved) => { payload@.len() >= NFAT_HEADER_BYTES as int && spec_u32_le(payload@, 12) != 0 }, Err(NfatCoreError::ZeroSlices) => { payload@.len() >= NFAT_HEADER_BYTES as int && spec_u32_le(payload@, 8) == 0 }, Err(NfatCoreError::SliceCountExceedsMax) => { payload@.len() >= NFAT_HEADER_BYTES as int && spec_u32_le(payload@, 8) > MAX_NFAT_SLICES as int }, Err(NfatCoreError::DirectoryExceedsPayload) => { payload@.len() >= NFAT_HEADER_BYTES as int && 1 <= spec_u32_le(payload@, 8) && spec_u32_le(payload@, 8) <= MAX_NFAT_SLICES as int && spec_nfat_dir_end(spec_u32_le(payload@, 8)) > payload@.len() }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b103f5e32f31b93b6b9429f96a1506004d6c0b5a126af117eef9a2ff437258c5",
+      "signature": "pub fn parse_nfat_header(payload: &[u8]) -> Result<ValidatedNfatHeader, NfatCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::parse_nfat_slice_record": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(entry) => { let rec_off = (NFAT_HEADER_BYTES as int) + (idx as int) * (NFAT_RECORD_BYTES as int); 1 <= slice_count && slice_count <= MAX_NFAT_SLICES && (idx as int) < (slice_count as int) && rec_off + (NFAT_RECORD_BYTES as int) <= payload@.len() && entry.isa_wire_id as int == spec_u32_le(payload@, rec_off) && spec_u32_le(payload@, rec_off + 4) == 0 && entry.offset as int == spec_u64_le(payload@, rec_off + 8) && entry.len as int == spec_u64_le(payload@, rec_off + 16) && spec_u64_le(payload@, rec_off + 24) == 0 }, Err(NfatCoreError::SliceCountExceedsMax) => { slice_count == 0u32 || slice_count > MAX_NFAT_SLICES }, Err(NfatCoreError::RecordOutOfBounds) => { (idx as int) >= (slice_count as int) || (NFAT_HEADER_BYTES as int) + (idx as int) * (NFAT_RECORD_BYTES as int) + (NFAT_RECORD_BYTES as int) > payload@.len() }, Err(NfatCoreError::NonZeroReserved) => { let rec_off = (NFAT_HEADER_BYTES as int) + (idx as int) * (NFAT_RECORD_BYTES as int); rec_off + (NFAT_RECORD_BYTES as int) <= payload@.len() && (spec_u32_le(payload@, rec_off + 4) != 0 || spec_u64_le(payload@, rec_off + 24) != 0) }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "483759160c6940f3fa2b175414d198c2cf5fa29f46ba7fdffd86c4d913810ff4",
+      "signature": "pub fn parse_nfat_slice_record( payload: &[u8], idx: usize, slice_count: u32, ) -> Result<NfatSliceEntry, NfatCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::parse_nld1_header_envelope": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nld1_header_envelope_valid(bytes@, max_wire_bytes), match res { Ok(env) => { spec_nld1_header_envelope_valid(bytes@, max_wire_bytes) && env.version == NLD1_VERSION && env.flags == 0u16 && env.base_decl_count as int == spec_u32_le(bytes@, 40) && env.delta_decl_count as int == spec_u32_le(bytes@, 44) && env.string_table_len as int == spec_u32_le(bytes@, 48) && env.name_table_len as int == spec_u32_le(bytes@, 52) && env.level_table_len as int == spec_u32_le(bytes@, 56) && env.expr_table_len as int == spec_u32_le(bytes@, 60) && env.payload_off == NLD1_HEADER_BYTES && env.total_len == bytes@.len() && (env.payload_off as int) + (env.payload_len as int) == env.total_len as int }, Err(Nld1CoreError::WireTooLarge) => { bytes@.len() > spec_nld1_effective_cap(max_wire_bytes) }, Err(Nld1CoreError::TruncatedHeader) => { bytes@.len() < NLD1_HEADER_BYTES as int }, Err(Nld1CoreError::BadMagic) => { bytes@.len() >= NLD1_HEADER_BYTES as int && !spec_nld1_magic_matches(bytes@) }, Err(Nld1CoreError::UnsupportedVersion) => { bytes@.len() >= NLD1_HEADER_BYTES as int && spec_u16_le(bytes@, 4) != NLD1_VERSION as int }, Err(Nld1CoreError::NonZeroFlags) => { bytes@.len() >= NLD1_HEADER_BYTES as int && spec_u16_le(bytes@, 6) != 0 }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5a0f88cbe8cca8860d1084f2b3db86f9a900a082bcf5f91cd2e21038ced71b85",
+      "signature": "pub fn parse_nld1_header_envelope( bytes: &[u8], max_wire_bytes: usize, ) -> Result<ValidatedNld1HeaderEnvelope, Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nfat_directory_strict_16": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nfat_slice_table_valid( entries@, dir_end, payload_len, NFAT_SLICE_ALIGN_16, NFAT_MAX_ALIGN16_GAP, ), match res { Ok(tbl) => { spec_nfat_slice_table_valid( entries@, dir_end, payload_len, NFAT_SLICE_ALIGN_16, NFAT_MAX_ALIGN16_GAP, ) && spec_nfat_slices_pairwise_disjoint(entries@) && spec_nfat_isa_ids_unique(entries@) && (forall|i: int| 0 <= i < entries@.len() ==> ( ((#[trigger] entries@[i]).offset as int) % 16 == 0 && entries@[i].offset >= dir_end )) && tbl.total_slice_bytes as int == spec_sum_nfat_slice_lens(entries@) }, Err(_) => !spec_nfat_slice_table_valid( entries@, dir_end, payload_len, NFAT_SLICE_ALIGN_16, NFAT_MAX_ALIGN16_GAP, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ae71378ab8d56ef70410a85e6b8d1a82c91f768aeadb0cf7aa35249b7025cfdb",
+      "signature": "pub fn validate_nfat_directory_strict_16( entries: &[NfatSliceEntry], dir_end: u64, payload_len: u64, ) -> Result<ValidatedNfatSliceTable, NfatCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nfat_slice_table": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nfat_slice_table_valid( entries@, dir_end, payload_len, required_align, max_gap_bytes, ), match res { Ok(tbl) => { spec_nfat_slice_table_valid( entries@, dir_end, payload_len, required_align, max_gap_bytes, ) && spec_nfat_slices_pairwise_disjoint(entries@) && spec_nfat_isa_ids_unique(entries@) && tbl.slice_count == entries@.len() && tbl.dir_end == dir_end && tbl.last_slice_end as int == (entries@.last().offset as int) + (entries@.last().len as int) && tbl.total_slice_bytes as int == spec_sum_nfat_slice_lens(entries@) && (tbl.total_slice_bytes as int) + (tbl.total_gap_bytes as int) == (payload_len as int) - (dir_end as int) }, Err(_) => !spec_nfat_slice_table_valid( entries@, dir_end, payload_len, required_align, max_gap_bytes, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "63930a3e9e8019c287d0d4706abd87f56e2c7d05ecdc8ec88ac262bae822970e",
+      "signature": "pub fn validate_nfat_slice_table( entries: &[NfatSliceEntry], dir_end: u64, payload_len: u64, required_align: u64, max_gap_bytes: u64, ) -> Result<ValidatedNfatSliceTable, NfatCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nld1_contiguous_sections": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nld1_contiguous_ends_valid( start as int, total_len as int, section_ends@, ), match res { Ok(()) => { spec_nld1_contiguous_ends_valid( start as int, total_len as int, section_ends@, ) && (forall|i: int, j: int| #![trigger section_ends@[i], spec_section_start(start as int, section_ends@, j)] 0 <= i < j < section_ends@.len() ==> ( (section_ends@[i] as int) <= spec_section_start(start as int, section_ends@, j) )) }, Err(_) => !spec_nld1_contiguous_ends_valid( start as int, total_len as int, section_ends@, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "df07b2823ef17dd7c9c954407519ea8c06ffb4dc193e709c78e5114a58c73062",
+      "signature": "pub fn validate_nld1_contiguous_sections( start: usize, total_len: usize, section_ends: &[usize], ) -> Result<(), Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nld1_cursor_advance": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(end) => { (pos as int) + (len as int) <= usize::MAX as int && (pos as int) + (len as int) <= total_len as int && end as int == (pos as int) + (len as int) && pos <= end && end <= total_len }, Err(Nld1CoreError::SectionOverflow) => { (pos as int) + (len as int) > usize::MAX as int }, Err(Nld1CoreError::TruncatedPayload) => { (pos as int) + (len as int) <= usize::MAX as int && (pos as int) + (len as int) > total_len as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ca4154009d31df848721bbdfec61112f8248c79bd73eac19645294cae44dca22",
+      "signature": "pub fn validate_nld1_cursor_advance( pos: usize, len: usize, total_len: usize, ) -> Result<usize, Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nld1_section_layout": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nld1_section_layout_valid( total_len, base_pin_off, base_pin_len, decl_table_off, decl_table_len, proof_payload_off, proof_payload_len, decl_count, ), match res { Ok(layout) => { spec_nld1_section_layout_valid( total_len, base_pin_off, base_pin_len, decl_table_off, decl_table_len, proof_payload_off, proof_payload_len, decl_count, ) && layout.header_end == NLD1_HEADER_BYTES as u64 && layout.base_pin_end as int == (base_pin_off as int) + (base_pin_len as int) && layout.decl_table_end as int == (decl_table_off as int) + (decl_table_len as int) && layout.proof_payload_end == total_len && layout.decl_count == decl_count }, Err(_) => !spec_nld1_section_layout_valid( total_len, base_pin_off, base_pin_len, decl_table_off, decl_table_len, proof_payload_off, proof_payload_len, decl_count, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d0256eb1888f1aba84768f127d7a79d0f13b0dcaa32a932364c4b6e31875cc7e",
+      "signature": "pub fn validate_nld1_section_layout( total_len: u64, base_pin_off: u64, base_pin_len: u64, decl_table_off: u64, decl_table_len: u64, proof_payload_off: u64, proof_payload_len: u64, decl_count: u32, ) -> Result<ValidatedNld1SectionLayout, Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nld1_stream_exhaustion": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> pos == total_len, match res { Ok(()) => pos == total_len, Err(Nld1CoreError::TrailingBytes) => pos < total_len, Err(Nld1CoreError::TruncatedPayload) => pos > total_len, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f560b25a6929d80806470a724f4beb23fe63c0610e1a6cb6869847bb20032341",
+      "signature": "pub fn validate_nld1_stream_exhaustion(pos: usize, total_len: usize) -> Result<(), Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::validate_nld1_table_bounds": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nld1_table_bounds_valid( envelope.delta_decl_count, envelope.string_table_len, envelope.name_table_len, envelope.level_table_len, envelope.expr_table_len, ), match res { Ok(()) => spec_nld1_table_bounds_valid( envelope.delta_decl_count, envelope.string_table_len, envelope.name_table_len, envelope.level_table_len, envelope.expr_table_len, ), Err(Nld1CoreError::DeclCountExceedsMax) => { envelope.delta_decl_count > MAX_NLD1_DECLS }, Err(Nld1CoreError::StringTableExceedsMax) => { envelope.string_table_len > MAX_NLD1_STRINGS }, Err(Nld1CoreError::NameTableExceedsMax) => { envelope.name_table_len > MAX_NLD1_NAMES }, Err(Nld1CoreError::LevelTableExceedsMax) => { envelope.level_table_len > MAX_NLD1_LEVELS }, Err(Nld1CoreError::ExprTableExceedsMax) => { envelope.expr_table_len > MAX_NLD1_EXPRS }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7b272fe741228f17245f2bfa8d990b5135546995a0556aa51deb14efbe8216b6",
+      "signature": "pub fn validate_nld1_table_bounds( envelope: ValidatedNld1HeaderEnvelope, ) -> Result<(), Nld1CoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
+    "lib::nld1_nfat_core::verify_nfat_slice_table_and_zero_gaps": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( spec_nfat_slice_table_valid( entries@, dir_end as u64, payload@.len() as u64, required_align, max_gap_bytes, ) && spec_nfat_padding_all_zero(payload@, dir_end as int, entries@) ), match res { Ok(tbl) => { spec_nfat_slice_table_valid( entries@, dir_end as u64, payload@.len() as u64, required_align, max_gap_bytes, ) && spec_nfat_slices_pairwise_disjoint(entries@) && spec_nfat_isa_ids_unique(entries@) && spec_nfat_padding_all_zero(payload@, dir_end as int, entries@) && tbl.slice_count == entries@.len() && tbl.dir_end == dir_end as u64 && tbl.total_slice_bytes as int == spec_sum_nfat_slice_lens(entries@) && (tbl.total_slice_bytes as int) + (tbl.total_gap_bytes as int) == (payload@.len() as int) - (dir_end as int) }, Err(_) => !( spec_nfat_slice_table_valid( entries@, dir_end as u64, payload@.len() as u64, required_align, max_gap_bytes, ) && spec_nfat_padding_all_zero(payload@, dir_end as int, entries@) ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3d9e376254aff58867c448d73f8c9231070f3af7247658e3b21244c967e1c15e",
+      "signature": "pub fn verify_nfat_slice_table_and_zero_gaps( payload: &[u8], dir_end: usize, entries: &[NfatSliceEntry], required_align: u64, max_gap_bytes: u64, ) -> Result<ValidatedNfatSliceTable, NfatCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/nld1_nfat_core.rs"
+    },
     "lib::npkg_header_core::lemma_npkg_header_geometry_contained": {
       "attributes": [],
       "decreases": [],
@@ -476,7 +814,7 @@
       "requires": [
         "spec_npkg_header_geometry_valid( total_len, header_len, payload_off, payload_len, text_off, text_len, ),"
       ],
-      "sha256": "f887080260e669f15f73f33ae71a1e3eff4124b1a01ec0a16d2c8b79d5d8efcb",
+      "sha256": "681e1ffc22d55a2ed888f19424cf4a142d417cc90f113cbcc4b88f1f6a4e724a",
       "signature": "pub proof fn lemma_npkg_header_geometry_contained( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, text_off: u64, text_len: u64, )",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
@@ -491,7 +829,7 @@
       "requires": [
         "spec_npkg_v2_slice_entry_valid(slice_off, slice_len, payload_len, entry_off, exec_len),"
       ],
-      "sha256": "99337ce009eced81a80f053f0133485a25321d1e790cf3db471e290ea927739a",
+      "sha256": "19f26b3026e28ae9f2724067ab52809917693b2d979aa0fbdd76bac1e350034b",
       "signature": "pub proof fn lemma_npkg_v2_slice_entry_contained( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, )",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
@@ -504,7 +842,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "9ad9116d12b687edb45b373137b5571e908e36262d75077e1ac7e8399886aee6",
+      "sha256": "2f1c9568fa86784dc91a35645b144461dd7e1876853aa2ecb76f249ebb4450f5",
       "signature": "pub fn validate_npkg_file_sections_disjoint( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, exec_text_off: u64, exec_text_len: u64, ) -> Result<(u64, u64), NpkgHeaderCoreError>",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
@@ -517,7 +855,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "b20d5b3135e327eb61d34c050b2f969b189ab515db046e8f8f9d641bcd82adeb",
+      "sha256": "de4b4422b70a29782ab9640ad5bb5aef169cd459733b5772bd5cb176ea206848",
       "signature": "pub fn validate_npkg_header_geometry( total_len: u64, header_len: u64, payload_off: u64, payload_len: u64, text_off: u64, text_len: u64, ) -> Result<ValidatedNpkgHeaderGeometry, NpkgHeaderCoreError>",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
@@ -530,7 +868,7 @@
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "89e244a167d56462571b82d62cf63fddaac00dc3b569b4fa82e58f906b15b028",
+      "sha256": "97f5795866bae4a0b8dfa5bef294760f2ea0e02945f223084c89c6e1e90c9cf3",
       "signature": "pub fn validate_npkg_v2_slice_entry( slice_off: u64, slice_len: u64, payload_len: u64, entry_off: u64, exec_len: u64, ) -> Result<ValidatedNpkgSliceEntry, NpkgHeaderCoreError>",
       "source": "crates/noble-pcc-elf-core/src/npkg_header_core.rs"
     },
