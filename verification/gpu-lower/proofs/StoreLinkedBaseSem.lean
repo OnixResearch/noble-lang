@@ -5,19 +5,21 @@
 
   Canonical `NSTO` v1 model aligned across all Wave 54 tracks:
   - `ArtifactBaseTable` maps `K` (`0..=64`) immutable content-addressed W^X RX artifacts
-    with pairwise disjoint virtual address ranges `[baseAddr, baseAddr + codeLen)`.
+    with non-zero 4 KiB page-aligned bases (`baseAddr > 0 ∧ baseAddr % 4096 = 0`) and
+    pairwise disjoint virtual address ranges `[baseAddr, baseAddr + codeLen)`.
   - Each artifact places an 8-byte-stride direct-branch W^X entry trampoline vector at
     offset `0 .. entries.length * 8` of its RX code image:
       * x86-64 (`isa_wire_id = 3`): `[0xE9, rel32_le[0..4], 0xCC, 0xCC, 0xCC]`
         (`jmp rel32` where `rel32 = bodyOffset - (slotOff + 5)`, ZERO `0xFF` indirect gadgets).
       * AArch64 (`isa_wire_id = 4`): `[b_imm26_le[0..4], 0x00, 0x00, 0x20, 0xD4]`
         (`B <bodyOffset - slotOff>; BRK #0`, 4-byte aligned, ZERO indirect `BR`/`BLR`).
-  - A caller invokes `(dep_k, slot_i)` via `baseTable[dep_k] + slot_i * 8` (strictly `K`
-    base-pointer relocations total, independent of total exported symbol count `S`, and
-    ZERO callee code bytes duplicated in the caller).
+  - A caller (`callerIsa : NstoIsa`) invokes `(dep_k, slot_i)` via `baseTable[dep_k] + slot_i * 8`
+    strictly enforcing `caller.callerIsa = dep.isa` (strictly `K` base-pointer relocations total,
+    independent of total exported symbol count `S`, and ZERO callee code bytes duplicated).
   - Atomic zero-rebuild hot-swap replaces `baseTable[dep_k]` with `dep'` satisfying monotone
-    contract subsumption `c_new ⊑ c_old` (`entries'.length >= entries.length`, matching
-    `contractId` & behavioral `specFn`, `(capMask' &&& ~~~capMask) = 0`, `stackBound' <= stackBound`)
+    contract subsumption `c_new ⊑ c_old` (`depNew.isa = depOld.isa`, `entries'.length >= entries.length`,
+    matching `contractId` & behavioral `specFn`, `(capMask' &&& ~~~capMask) = 0`,
+    `stackBound' <= stackBound`) and retiring-slot W^X non-aliasing (`regionsDisjoint oldRegion newRegion`)
     even when `bodyOffset' != bodyOffset` and `baseAddr' != baseAddr` — with ZERO caller rebuild.
 
   TCB Invariants:
@@ -44,6 +46,9 @@ def nstoMaxEntries : Nat := 4096
 
 /-- Fixed entry trampoline stride in bytes (`slot_off = slot_idx * 8`). -/
 def nstoTrampolineStride : Nat := 8
+
+/-- Hardware W^X page granularity in bytes (`4096 = 4 KiB`). -/
+def nstoPageSize : Nat := 4096
 
 /-- x86-64 direct near `jmp rel32` opcode (`0xE9`). -/
 def x86JmpRel32Opcode : UInt8 := 0xE9
@@ -471,16 +476,43 @@ private theorem vaRangeDisjoint_symm {b1 l1 b2 l2 : Nat}
   · exact Or.inr h1
   · exact Or.inl h2
 
+/-- Virtual address region `[baseAddr, baseAddr + len)` of a mapped W^X RX artifact. -/
+structure VaRegion where
+  baseAddr : Nat
+  len      : Nat
+  deriving DecidableEq, Repr
+
+/-- Extract the mapped virtual address region `[baseAddr, baseAddr + codeLen)` of an artifact. -/
+def NstoArtifact.vaRegion (a : NstoArtifact) : VaRegion :=
+  { baseAddr := a.baseAddr, len := a.codeLen }
+
+/-- Non-aliasing predicate for two mapped VA regions `[r1.baseAddr, r1.baseAddr + r1.len)`
+    and `[r2.baseAddr, r2.baseAddr + r2.len)`. -/
+abbrev regionsDisjoint (r1 r2 : VaRegion) : Prop :=
+  vaRangeDisjoint r1.baseAddr r1.len r2.baseAddr r2.len
+
+/-- Executable checker for non-zero 4 KiB page-aligned `baseAddr`. -/
+def checkBaseAddrAlignedB (baseAddr : Nat) : Bool :=
+  decide (baseAddr > 0 ∧ baseAddr % nstoPageSize = 0)
+
+theorem checkBaseAddrAlignedB_iff (baseAddr : Nat) :
+    checkBaseAddrAlignedB baseAddr = true ↔ (baseAddr > 0 ∧ baseAddr % nstoPageSize = 0) := by
+  unfold checkBaseAddrAlignedB
+  simp
+
 /-- Full `NSTO` v1 artifact validity invariant:
     1. Strict W^X RX-only mapping (`wxRxOnly = true`),
-    2. `1 ≤ entries.length ≤ 4096`, `codeBytes.length = codeLen`,
+    2. Non-zero 4 KiB page-aligned base address (`baseAddr > 0 ∧ baseAddr % 4096 = 0`),
+    3. `1 ≤ entries.length ≤ 4096`, `codeBytes.length = codeLen`,
        `entries.length * 8 ≤ codeLen`, and `baseAddr + codeLen < 2^64`,
-    3. Every entry `i` has `slotIndex = i`, in-bounds non-empty body `[bodyOffset, bodyOffset + bodyLen)`,
+    4. Every entry `i` has `slotIndex = i`, in-bounds non-empty body `[bodyOffset, bodyOffset + bodyLen)`,
        an exact valid direct-branch entry trampoline at `i * 8` resolving to `bodyOffset`,
        and `NstoEntrySound`,
-    4. Strictly ascending, pairwise non-overlapping function bodies. -/
+    5. Strictly ascending, pairwise non-overlapping function bodies. -/
 structure NstoArtifactValid (a : NstoArtifact) : Prop where
   wxRxOnly : a.wxRxOnly = true
+  baseAddrPos : a.baseAddr > 0
+  baseAddrPageAligned : a.baseAddr % nstoPageSize = 0
   entryCountPos : 1 ≤ a.entries.length
   entryCountMax : a.entries.length ≤ nstoMaxEntries
   codeBytesLen : a.codeBytes.length = a.codeLen
@@ -530,19 +562,21 @@ structure StoreLinkedCallSite where
   callerCapBudget         : UInt64
   callerCalleeStackBudget : Nat
 
-/-- A store-linked caller holding ONLY its own immutable code bytes (`callerBytes`,
-    ZERO callee byte duplication), its own stack frame size (`callerOwnStack`), and
-    a `(depIdx, slotIdx)` call site referencing `ArtifactBaseTable`. -/
+/-- A store-linked caller holding its target ISA (`callerIsa`), ONLY its own immutable code
+    bytes (`callerBytes`, ZERO callee byte duplication), its own stack frame size
+    (`callerOwnStack`), and a `(depIdx, slotIdx)` call site referencing `ArtifactBaseTable`. -/
 structure StoreLinkedCaller where
+  callerIsa      : NstoIsa
   callerBytes    : List UInt8
   callerOwnStack : Nat
   callSite       : StoreLinkedCallSite
   prepArgs       : UInt64 → UInt64 → UInt64 × UInt64
   postRet        : UInt64 → UInt64
 
-/-- Static/load-time contract compatibility between `caller` and `tbl`. -/
+/-- Static/load-time contract and ISA compatibility between `caller` and `tbl`. -/
 structure CallerCompatibleWithTable (caller : StoreLinkedCaller) (tbl : ArtifactBaseTable) : Prop where
   depInBounds : caller.callSite.depIdx < tbl.deps.length
+  isaMatch : caller.callerIsa = (tbl.deps[caller.callSite.depIdx]'depInBounds).isa
   slotInBounds : caller.callSite.slotIdx < (tbl.deps[caller.callSite.depIdx]'depInBounds).entries.length
   contractIdEq :
     ((tbl.deps[caller.callSite.depIdx]'depInBounds).entries[caller.callSite.slotIdx]'slotInBounds).contractId =
@@ -584,30 +618,33 @@ def execStoreLinkedCall
   match tbl.deps[caller.callSite.depIdx]? with
   | none => none
   | some dep =>
-      let slotIdx := caller.callSite.slotIdx
-      let trampOff := slotIdx * nstoTrampolineStride
-      let trampVa := dep.baseAddr + trampOff
-      match decodeNstoTrampoline dep.isa trampOff (trampolineSlice dep.codeBytes slotIdx) with
-      | none => none
-      | some targetOff =>
-          match dep.entries[slotIdx]? with
-          | none => none
-          | some entry =>
-              if targetOff == entry.bodyOffset && targetOff < dep.codeLen then
-                let args := caller.prepArgs in0 in1
-                let r := entry.bodyExec.run args.1 args.2 heapMem stackMem0
-                some {
-                  trampolineVa    := trampVa
-                  resolvedBodyOff := targetOff
-                  resolvedBodyVa  := dep.baseAddr + targetOff
-                  retVal          := caller.postRet r.1
-                  finalHeap       := r.2.1
-                  finalStack      := r.2.2.1
-                  inclusiveStack  := caller.callerOwnStack + r.2.2.2.1
-                  calleeCapsUsed  := r.2.2.2.2
-                }
-              else
-                none
+      if dep.isa == caller.callerIsa then
+        let slotIdx := caller.callSite.slotIdx
+        let trampOff := slotIdx * nstoTrampolineStride
+        let trampVa := dep.baseAddr + trampOff
+        match decodeNstoTrampoline dep.isa trampOff (trampolineSlice dep.codeBytes slotIdx) with
+        | none => none
+        | some targetOff =>
+            match dep.entries[slotIdx]? with
+            | none => none
+            | some entry =>
+                if targetOff == entry.bodyOffset && targetOff < dep.codeLen then
+                  let args := caller.prepArgs in0 in1
+                  let r := entry.bodyExec.run args.1 args.2 heapMem stackMem0
+                  some {
+                    trampolineVa    := trampVa
+                    resolvedBodyOff := targetOff
+                    resolvedBodyVa  := dep.baseAddr + targetOff
+                    retVal          := caller.postRet r.1
+                    finalHeap       := r.2.1
+                    finalStack      := r.2.2.1
+                    inclusiveStack  := caller.callerOwnStack + r.2.2.2.1
+                    calleeCapsUsed  := r.2.2.2.2
+                  }
+                else
+                  none
+      else
+        none
 
 /-- Flagship Theorem 3 (`storeld_base_offset_call_sound`):
     Given a valid `ArtifactBaseTable` and a compatible store-linked caller, executing
@@ -684,8 +721,11 @@ theorem storeld_base_offset_call_sound
       calleeCapsUsed  := (entry.bodyExec.run args.1 args.2 heapMem stackMem0).2.2.2.2
     }, ?_, rfl, rfl, rfl, ?_, ?_, ?_, ?_, ?_, ?_, hCapSub, hCapBudget⟩
   · unfold execStoreLinkedCall
+    have hIsaB : (dep.isa == caller.callerIsa) = true :=
+      beq_iff_eq.mpr hCompat.isaMatch.symm
     rw [hDepGet]
     dsimp only
+    simp only [hIsaB, ↓reduceIte]
     rw [hTrampDec]
     dsimp only
     rw [hEntryGet]
@@ -712,12 +752,14 @@ theorem storeld_zero_callee_byte_duplication
     ============================================================================ -/
 
 /-- Monotone contract subsumption `c_new ⊑ c_old` for zero-rebuild atomic hot-swap:
+    - `depNew` preserves the target ISA (`depNew.isa = depOld.isa`),
     - `depNew` exports at least as many slots as `depOld`,
     - Every legacy slot `i < depOld.entries.length` preserves `contractId` and `specFn`,
       never widens capabilities (`(capMask' &&& ~~~capMask) = 0`), and never widens stack
       bounds (`stackBound' ≤ stackBound`) — EVEN WHEN `bodyOffset' ≠ bodyOffset`,
       `bodyLen' ≠ bodyLen`, and `baseAddr' ≠ baseAddr`! -/
 structure nstoArtifactSubsumes (depNew depOld : NstoArtifact) : Prop where
+  isaEq     : depNew.isa = depOld.isa
   entriesGe : depOld.entries.length ≤ depNew.entries.length
   slotSubsumes :
     ∀ (i : Nat) (hi : i < depOld.entries.length),
@@ -728,10 +770,10 @@ structure nstoArtifactSubsumes (depNew depOld : NstoArtifact) : Prop where
       (eNew.capMask &&& ~~~eOld.capMask) = 0 ∧
       eNew.stackBound ≤ eOld.stackBound
 
-/-- Executable wire-level hot-swap subsumption checker (checks `entries.length`,
+/-- Executable wire-level hot-swap subsumption checker (checks `isa`, `entries.length`,
     `contractId`, monotone `capMask`, and monotone `stackBound`). -/
 def checkNstoHotswapSubsumesB (depNew depOld : NstoArtifact) : Bool :=
-  if depOld.entries.length ≤ depNew.entries.length then
+  if (depNew.isa == depOld.isa) && decide (depOld.entries.length ≤ depNew.entries.length) then
     (List.range depOld.entries.length).all fun i =>
       match depOld.entries[i]?, depNew.entries[i]? with
       | some eOld, some eNew =>
@@ -741,6 +783,85 @@ def checkNstoHotswapSubsumesB (depNew depOld : NstoArtifact) : Bool :=
       | _, _ => false
   else
     false
+
+/-- Exact equivalence between the executable wire-level hot-swap checker
+    `checkNstoHotswapSubsumesB` and all wire-checkable subsumption invariants
+    (ISA equality, monotone slot count, per-slot `contractId`, `capMask`, and `stackBound`). -/
+theorem checkNstoHotswapSubsumesB_iff (depNew depOld : NstoArtifact) :
+    checkNstoHotswapSubsumesB depNew depOld = true ↔
+      (depNew.isa = depOld.isa ∧
+       ∃ (hLen : depOld.entries.length ≤ depNew.entries.length),
+         ∀ (i : Nat) (hi : i < depOld.entries.length),
+           let eOld := depOld.entries[i]
+           let eNew := depNew.entries[i]'(Nat.lt_of_lt_of_le hi hLen)
+           eNew.contractId = eOld.contractId ∧
+           (eNew.capMask &&& ~~~eOld.capMask) = 0 ∧
+           eNew.stackBound ≤ eOld.stackBound) := by
+  unfold checkNstoHotswapSubsumesB
+  constructor
+  · intro hCheck
+    split at hCheck
+    · rename_i hHdr
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hHdr
+      rcases hHdr with ⟨hIsa, hLen⟩
+      rw [List.all_eq_true] at hCheck
+      refine ⟨hIsa, hLen, ?_⟩
+      intro i hi
+      have hMem : i ∈ List.range depOld.entries.length := List.mem_range.mpr hi
+      have hSlot := hCheck i hMem
+      have hOldGet : depOld.entries[i]? = some (depOld.entries[i]'hi) :=
+        List.getElem?_eq_getElem hi
+      have hNewGet : depNew.entries[i]? = some (depNew.entries[i]'(Nat.lt_of_lt_of_le hi hLen)) :=
+        List.getElem?_eq_getElem (Nat.lt_of_lt_of_le hi hLen)
+      rw [hOldGet, hNewGet] at hSlot
+      simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at hSlot
+      exact ⟨hSlot.1.1, hSlot.1.2, hSlot.2⟩
+    · simp at hCheck
+  · rintro ⟨hIsa, hLen, hSlots⟩
+    have hHdr : ((depNew.isa == depOld.isa) && decide (depOld.entries.length ≤ depNew.entries.length)) = true := by
+      simp [hIsa, hLen]
+    simp only [hHdr, ↓reduceIte]
+    rw [List.all_eq_true]
+    intro i hMem
+    have hi : i < depOld.entries.length := List.mem_range.mp hMem
+    have hOldGet : depOld.entries[i]? = some (depOld.entries[i]'hi) :=
+      List.getElem?_eq_getElem hi
+    have hNewGet : depNew.entries[i]? = some (depNew.entries[i]'(Nat.lt_of_lt_of_le hi hLen)) :=
+      List.getElem?_eq_getElem (Nat.lt_of_lt_of_le hi hLen)
+    rw [hOldGet, hNewGet]
+    rcases hSlots i hi with ⟨hCid, hCap, hStack⟩
+    simp [hCid, hCap, hStack]
+
+/-- Soundness of the executable wire-level hot-swap checker: combined with behavioral
+    `specFn` agreement for each preserved slot, `checkNstoHotswapSubsumesB = true` implies
+    full `nstoArtifactSubsumes`. -/
+theorem checkNstoHotswapSubsumesB_sound
+    (depNew depOld : NstoArtifact)
+    (hCheck : checkNstoHotswapSubsumesB depNew depOld = true)
+    (hSpecEq :
+      ∀ (i : Nat) (hiOld : i < depOld.entries.length) (hiNew : i < depNew.entries.length),
+        (depNew.entries[i]'hiNew).specFn = (depOld.entries[i]'hiOld).specFn) :
+    nstoArtifactSubsumes depNew depOld := by
+  rcases (checkNstoHotswapSubsumesB_iff depNew depOld).mp hCheck with ⟨hIsa, hLen, hSlots⟩
+  refine {
+    isaEq := hIsa
+    entriesGe := hLen
+    slotSubsumes := ?_
+  }
+  intro i hi
+  rcases hSlots i hi with ⟨hCid, hCap, hStack⟩
+  exact ⟨hCid, hSpecEq i hi (Nat.lt_of_lt_of_le hi hLen), hCap, hStack⟩
+
+/-- Completeness of the executable wire-level checker: every `nstoArtifactSubsumes` pair
+    passes `checkNstoHotswapSubsumesB`. -/
+theorem nstoArtifactSubsumes_checkB
+    (depNew depOld : NstoArtifact)
+    (hSub : nstoArtifactSubsumes depNew depOld) :
+    checkNstoHotswapSubsumesB depNew depOld = true := by
+  refine (checkNstoHotswapSubsumesB_iff depNew depOld).mpr ⟨hSub.isaEq, hSub.entriesGe, ?_⟩
+  intro i hi
+  rcases hSub.slotSubsumes i hi with ⟨hCid, _, hCap, hStack⟩
+  exact ⟨hCid, hCap, hStack⟩
 
 /-- Atomic O(1) base-table hot-swap: replaces only slot `depIdx` in `tbl.deps`. -/
 def hotSwapBaseTable (tbl : ArtifactBaseTable) (depIdx : Nat) (depNew : NstoArtifact) :
@@ -800,6 +921,8 @@ private theorem hotswap_preserves_caller_compat
   · have hGetNew :
         (hotSwapBaseTable tbl depIdx depNew).deps[caller.callSite.depIdx]'hDepBounds' = depNew := by
       simp [hotSwapBaseTable, hSame]
+    have hIsaOld : caller.callerIsa = (tbl.deps[depIdx]'hk).isa := by
+      simpa [hSame] using hCompat.isaMatch
     have hSlotOld : caller.callSite.slotIdx < (tbl.deps[depIdx]'hk).entries.length := by
       simpa [hSame] using hCompat.slotInBounds
     have hSlotNew : caller.callSite.slotIdx < depNew.entries.length :=
@@ -824,6 +947,8 @@ private theorem hotswap_preserves_caller_compat
       simpa [hSame] using hCompat.stackSubsumed
     refine {
       depInBounds := hDepBounds'
+      isaMatch := by
+        simpa [hGetNew] using hIsaOld.trans hSubsume.isaEq.symm
       slotInBounds := by simpa [hGetNew] using hSlotNew
       contractIdEq := by
         simpa [hGetNew] using hCidSub.trans hCidOld
@@ -841,6 +966,7 @@ private theorem hotswap_preserves_caller_compat
       simp [hotSwapBaseTable, List.getElem_set_ne hne]
     refine {
       depInBounds := hDepBounds'
+      isaMatch := by simpa [hGetSame] using hCompat.isaMatch
       slotInBounds := by simpa [hGetSame] using hCompat.slotInBounds
       contractIdEq := by simpa [hGetSame] using hCompat.contractIdEq
       specFnEq := by simpa [hGetSame] using hCompat.specFnEq
@@ -850,12 +976,14 @@ private theorem hotswap_preserves_caller_compat
 
 /-- Flagship Theorem 4 (`storeld_hotswap_preserves_caller_soundness`):
     Atomically replacing `base[depIdx]` with a new valid artifact `depNew` (with arbitrary
-    shifted `bodyOffset`s and new `baseAddr`!) satisfying `nstoArtifactSubsumes depNew depOld`:
+    shifted `bodyOffset`s and new 4 KiB-aligned `baseAddr`!) satisfying `nstoArtifactSubsumes depNew depOld`
+    and retiring-slot non-aliasing `regionsDisjoint oldRegion newRegion`:
     1. Preserves `ArtifactBaseTableValid` and pairwise VA disjointness,
-    2. Preserves `CallerCompatibleWithTable` with ZERO caller bytes modified,
-    3. Deterministically resolves to `depNew`'s updated body VA inside `[base', base' + codeLen')`,
-    4. Produces the EXACT same semantic `(retVal, finalHeap)` as before the hot-swap,
-    5. Preserves the caller's original inclusive stack bound & capability envelope! -/
+    2. Preserves retiring-v1 vs staged-v2 W^X non-aliasing during transition,
+    3. Preserves `CallerCompatibleWithTable` (including ISA equality) with ZERO caller bytes modified,
+    4. Deterministically resolves to `depNew`'s updated body VA inside `[base', base' + codeLen')`,
+    5. Produces the EXACT same semantic `(retVal, finalHeap)` as before the hot-swap,
+    6. Preserves the caller's original inclusive stack bound & capability envelope! -/
 theorem storeld_hotswap_preserves_caller_soundness
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
@@ -865,6 +993,7 @@ theorem storeld_hotswap_preserves_caller_soundness
     (hCompat : CallerCompatibleWithTable caller tbl)
     (hk : depIdx < tbl.deps.length)
     (hNewValid : NstoArtifactValid depNew)
+    (hRetiringDisjoint : regionsDisjoint (tbl.deps[depIdx]'hk).vaRegion depNew.vaRegion)
     (hNewDisjoint :
       ∀ (j : Nat) (hj : j < tbl.deps.length), j ≠ depIdx →
         vaRangeDisjoint depNew.baseAddr depNew.codeLen
@@ -873,6 +1002,7 @@ theorem storeld_hotswap_preserves_caller_soundness
     let tbl' := hotSwapBaseTable tbl depIdx depNew
     ArtifactBaseTableValid tbl' ∧
     CallerCompatibleWithTable caller tbl' ∧
+    regionsDisjoint (tbl.deps[depIdx]'hk).vaRegion depNew.vaRegion ∧
     (∀ (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem),
       ∃ resOld resNew : StoreLinkedCallResult,
         execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 = some resOld ∧
@@ -886,7 +1016,7 @@ theorem storeld_hotswap_preserves_caller_soundness
     hotswap_preserves_table_valid tbl depIdx depNew hTbl hk hNewValid hNewDisjoint
   have hCompat' : CallerCompatibleWithTable caller tbl' :=
     hotswap_preserves_caller_compat caller tbl depIdx depNew hCompat hk hSubsume
-  refine ⟨hTbl', hCompat', ?_⟩
+  refine ⟨hTbl', hCompat', hRetiringDisjoint, ?_⟩
   intro in0 in1 heapMem stackMem0
   have hOld := storeld_base_offset_call_sound caller tbl hTbl hCompat in0 in1 heapMem stackMem0
   have hNew := storeld_base_offset_call_sound caller tbl' hTbl' hCompat' in0 in1 heapMem stackMem0
@@ -895,6 +1025,136 @@ theorem storeld_hotswap_preserves_caller_soundness
   refine ⟨resOld, resNew, hExecOld, hExecNew, ?_, ?_, hStackNew, hCapNew⟩
   · rw [hRetNew, hRetOld]
   · rw [hHeapNew, hHeapOld]
+
+/-- Flagship Theorem 4b (`storeld_hotswap_transition_non_aliasing`):
+    During the W^X hot-swap transition window when BOTH the retiring v1 artifact
+    (`tbl.deps[depIdx]`) AND the staged v2 artifact (`depNew`) are simultaneously mapped
+    (`stagedDeps := tbl.deps ++ [depNew]`):
+    1. Every mapped region in `stagedDeps` is `NstoArtifactValid` (non-zero 4 KiB page-aligned),
+    2. All `K + 1` mapped regions in `stagedDeps` are pairwise disjoint (zero overlap between
+       retiring v1, staged v2, and all sibling dependencies),
+    3. For any caller invoking `depIdx`, pre-swap (`v1`) and post-swap (`v2`) trampoline VAs
+       and resolved body VAs are strictly non-aliasing (`resOld.trampolineVa ≠ resNew.trampolineVa`
+       and `resOld.resolvedBodyVa ≠ resNew.resolvedBodyVa`) while preserving exact results. -/
+theorem storeld_hotswap_transition_non_aliasing
+    (caller : StoreLinkedCaller)
+    (tbl : ArtifactBaseTable)
+    (depIdx : Nat)
+    (depNew : NstoArtifact)
+    (hTbl : ArtifactBaseTableValid tbl)
+    (hCompat : CallerCompatibleWithTable caller tbl)
+    (hk : depIdx < tbl.deps.length)
+    (hTarget : caller.callSite.depIdx = depIdx)
+    (hNewValid : NstoArtifactValid depNew)
+    (hRetiringDisjoint : regionsDisjoint (tbl.deps[depIdx]'hk).vaRegion depNew.vaRegion)
+    (hNewDisjoint :
+      ∀ (j : Nat) (hj : j < tbl.deps.length), j ≠ depIdx →
+        vaRangeDisjoint depNew.baseAddr depNew.codeLen
+                        tbl.deps[j].baseAddr tbl.deps[j].codeLen)
+    (hSubsume : nstoArtifactSubsumes depNew (tbl.deps[depIdx]'hk)) :
+    let stagedDeps := tbl.deps ++ [depNew]
+    let tbl' := hotSwapBaseTable tbl depIdx depNew
+    (∀ (k : Nat) (hStaged : k < stagedDeps.length), NstoArtifactValid (stagedDeps[k]'hStaged)) ∧
+    (∀ (i j : Nat) (hi : i < stagedDeps.length) (hj : j < stagedDeps.length),
+      i ≠ j → regionsDisjoint (stagedDeps[i]'hi).vaRegion (stagedDeps[j]'hj).vaRegion) ∧
+    (∀ (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem),
+      ∃ resOld resNew : StoreLinkedCallResult,
+        execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 = some resOld ∧
+        execStoreLinkedCall caller tbl' in0 in1 heapMem stackMem0 = some resNew ∧
+        resOld.trampolineVa ≠ resNew.trampolineVa ∧
+        resOld.resolvedBodyVa ≠ resNew.resolvedBodyVa ∧
+        resNew.retVal = resOld.retVal ∧
+        resNew.finalHeap = resOld.finalHeap) := by
+  intro stagedDeps tbl'
+  have hAllDisjointNew :
+      ∀ (j : Nat) (hj : j < tbl.deps.length),
+        regionsDisjoint (tbl.deps[j]'hj).vaRegion depNew.vaRegion := by
+    intro j hj
+    by_cases hEq : j = depIdx
+    · subst hEq
+      exact hRetiringDisjoint
+    · exact vaRangeDisjoint_symm (hNewDisjoint j hj hEq)
+  refine ⟨?_, ?_, ?_⟩
+  · intro k hStaged
+    have hLen : stagedDeps.length = tbl.deps.length + 1 := by simp [stagedDeps]
+    by_cases hLt : k < tbl.deps.length
+    · have hGet : stagedDeps[k]'hStaged = tbl.deps[k]'hLt := by
+        simp [stagedDeps, List.getElem_append_left hLt]
+      rw [hGet]
+      exact hTbl.depsValid k hLt
+    · have hEq : k = tbl.deps.length := by omega
+      subst hEq
+      have hGet : stagedDeps[tbl.deps.length]'hStaged = depNew := by
+        simp [stagedDeps]
+      rw [hGet]
+      exact hNewValid
+  · intro i j hi hj hij
+    have hLen : stagedDeps.length = tbl.deps.length + 1 := by simp [stagedDeps]
+    by_cases hiLt : i < tbl.deps.length
+    · by_cases hjLt : j < tbl.deps.length
+      · have hGetI : stagedDeps[i]'hi = tbl.deps[i]'hiLt := by
+          simp [stagedDeps, List.getElem_append_left hiLt]
+        have hGetJ : stagedDeps[j]'hj = tbl.deps[j]'hjLt := by
+          simp [stagedDeps, List.getElem_append_left hjLt]
+        rw [hGetI, hGetJ]
+        exact hTbl.rangesDisjoint i j hiLt hjLt hij
+      · have hjEq : j = tbl.deps.length := by omega
+        subst hjEq
+        have hGetI : stagedDeps[i]'hi = tbl.deps[i]'hiLt := by
+          simp [stagedDeps, List.getElem_append_left hiLt]
+        have hGetJ : stagedDeps[tbl.deps.length]'hj = depNew := by
+          simp [stagedDeps]
+        rw [hGetI, hGetJ]
+        exact hAllDisjointNew i hiLt
+    · have hiEq : i = tbl.deps.length := by omega
+      subst hiEq
+      have hjLt : j < tbl.deps.length := by omega
+      have hGetI : stagedDeps[tbl.deps.length]'hi = depNew := by
+        simp [stagedDeps]
+      have hGetJ : stagedDeps[j]'hj = tbl.deps[j]'hjLt := by
+        simp [stagedDeps, List.getElem_append_left hjLt]
+      rw [hGetI, hGetJ]
+      exact vaRangeDisjoint_symm (hAllDisjointNew j hjLt)
+  · intro in0 in1 heapMem stackMem0
+    have hTbl' : ArtifactBaseTableValid tbl' :=
+      hotswap_preserves_table_valid tbl depIdx depNew hTbl hk hNewValid hNewDisjoint
+    have hCompat' : CallerCompatibleWithTable caller tbl' :=
+      hotswap_preserves_caller_compat caller tbl depIdx depNew hCompat hk hSubsume
+    have hOld := storeld_base_offset_call_sound caller tbl hTbl hCompat in0 in1 heapMem stackMem0
+    have hNew := storeld_base_offset_call_sound caller tbl' hTbl' hCompat' in0 in1 heapMem stackMem0
+    rcases hOld with ⟨resOld, hExecOld, hTrampOld, _, _, hBodyLoOld, hBodyHiOld, hRetOld, hHeapOld, _, _, _, _⟩
+    rcases hNew with ⟨resNew, hExecNew, hTrampNew, _, _, hBodyLoNew, hBodyHiNew, hRetNew, hHeapNew, _, _, _, _⟩
+    have hDepOldEq : tbl.deps[caller.callSite.depIdx]'hCompat.depInBounds = tbl.deps[depIdx]'hk := by
+      simp [hTarget]
+    have hDepNewEq : tbl'.deps[caller.callSite.depIdx]'hCompat'.depInBounds = depNew := by
+      simp [tbl', hotSwapBaseTable, hTarget]
+    rw [hDepOldEq] at hTrampOld hBodyLoOld hBodyHiOld
+    rw [hDepNewEq] at hTrampNew hBodyLoNew hBodyHiNew
+    have hOldValid : NstoArtifactValid (tbl.deps[depIdx]'hk) := hTbl.depsValid depIdx hk
+    have hSlotOld : caller.callSite.slotIdx < (tbl.deps[depIdx]'hk).entries.length := by
+      simpa [hTarget] using hCompat.slotInBounds
+    have hSlotNew : caller.callSite.slotIdx < depNew.entries.length :=
+      Nat.lt_of_lt_of_le hSlotOld hSubsume.entriesGe
+    have hTrampLtOld : caller.callSite.slotIdx * nstoTrampolineStride < (tbl.deps[depIdx]'hk).codeLen := by
+      have hFit := hOldValid.trampolinesFit
+      unfold nstoTrampolineStride at hFit ⊢
+      omega
+    have hTrampLtNew : caller.callSite.slotIdx * nstoTrampolineStride < depNew.codeLen := by
+      have hFit := hNewValid.trampolinesFit
+      unfold nstoTrampolineStride at hFit ⊢
+      omega
+    have hTrampNe : resOld.trampolineVa ≠ resNew.trampolineVa := by
+      rw [hTrampOld, hTrampNew]
+      rcases hRetiringDisjoint with h1 | h2
+      · dsimp [NstoArtifact.vaRegion] at h1; omega
+      · dsimp [NstoArtifact.vaRegion] at h2; omega
+    have hBodyNe : resOld.resolvedBodyVa ≠ resNew.resolvedBodyVa := by
+      rcases hRetiringDisjoint with h1 | h2
+      · dsimp [NstoArtifact.vaRegion] at h1; omega
+      · dsimp [NstoArtifact.vaRegion] at h2; omega
+    refine ⟨resOld, resNew, hExecOld, hExecNew, hTrampNe, hBodyNe, ?_, ?_⟩
+    · rw [hRetNew, hRetOld]
+    · rw [hHeapNew, hHeapOld]
 
 /-! ============================================================================
     SECTION 6: `O(artifacts)` Relocation Complexity Proof (Theorem 5)
@@ -1058,7 +1318,8 @@ def witnessTableV1 : ArtifactBaseTable :=
 
 /-- Concrete store-linked caller invoking `(dep 0, slot 1)` (`xorSpec`) with `callerOwnStack = 16`. -/
 def witnessCaller : StoreLinkedCaller :=
-  { callerBytes := [0x48, 0x89, 0xF8, 0xC3]
+  { callerIsa := .x86_64
+    callerBytes := [0x48, 0x89, 0xF8, 0xC3]
     callerOwnStack := 16
     callSite := {
       depIdx := 0
@@ -1096,6 +1357,9 @@ private theorem trampolineSlice_slot2 (t0 t1 t2 rest : List UInt8)
 private theorem encodeX86NstoTrampoline_length (s b : Nat) :
     (encodeX86NstoTrampoline s b).length = 8 := rfl
 
+private theorem encodeA64NstoTrampoline_length (s b : Nat) :
+    (encodeA64NstoTrampoline s b).length = 8 := rfl
+
 private theorem cap_01_sub_03 : ((0x01 : UInt64) &&& ~~~(0x03 : UInt64)) = 0 := by decide
 private theorem cap_03_sub_03 : ((0x03 : UInt64) &&& ~~~(0x03 : UInt64)) = 0 := by decide
 private theorem cap_01_sub_01 : ((0x01 : UInt64) &&& ~~~(0x01 : UInt64)) = 0 := by decide
@@ -1104,6 +1368,8 @@ private theorem cap_00_sub_00 : ((0x00 : UInt64) &&& ~~~(0x00 : UInt64)) = 0 := 
 private theorem witnessDepX86V1_valid : NstoArtifactValid witnessDepX86V1 := by
   refine {
     wxRxOnly := rfl
+    baseAddrPos := by dsimp [witnessDepX86V1]; omega
+    baseAddrPageAligned := by decide
     entryCountPos := by decide
     entryCountMax := by decide
     codeBytesLen := by simp [witnessDepX86V1, encodeX86NstoTrampoline_length]
@@ -1148,6 +1414,8 @@ private theorem witnessDepX86V1_valid : NstoArtifactValid witnessDepX86V1 := by
 private theorem witnessDepAux_valid : NstoArtifactValid witnessDepAux := by
   refine {
     wxRxOnly := rfl
+    baseAddrPos := by dsimp [witnessDepAux]; omega
+    baseAddrPageAligned := by decide
     entryCountPos := by decide
     entryCountMax := by decide
     codeBytesLen := by simp [witnessDepAux, encodeX86NstoTrampoline_length]
@@ -1177,6 +1445,8 @@ private theorem witnessDepAux_valid : NstoArtifactValid witnessDepAux := by
 private theorem witnessDepX86V2_valid : NstoArtifactValid witnessDepX86V2 := by
   refine {
     wxRxOnly := rfl
+    baseAddrPos := by dsimp [witnessDepX86V2]; omega
+    baseAddrPageAligned := by decide
     entryCountPos := by decide
     entryCountMax := by decide
     codeBytesLen := by simp [witnessDepX86V2, encodeX86NstoTrampoline_length]
@@ -1255,6 +1525,7 @@ private theorem witnessTableV1_valid : ArtifactBaseTableValid witnessTableV1 := 
 
 private theorem witnessCaller_compat : CallerCompatibleWithTable witnessCaller witnessTableV1 :=
   { depInBounds := by decide
+    isaMatch := rfl
     slotInBounds := by decide
     contractIdEq := rfl
     specFnEq := rfl
@@ -1263,6 +1534,7 @@ private theorem witnessCaller_compat : CallerCompatibleWithTable witnessCaller w
 
 private theorem witnessV2_subsumes_V1 : nstoArtifactSubsumes witnessDepX86V2 witnessDepX86V1 := by
   refine {
+    isaEq := rfl
     entriesGe := by decide
     slotSubsumes := ?_
   }
@@ -1289,7 +1561,8 @@ theorem witness_x86_64_storeld_e2e
 
 /-- Non-Vacuous End-to-End Positive Witness 2: Zero-rebuild atomic hot-swap from `depV1`
     (`base 0x100000, bodyOffset 32`) to `depV2` (`base 0x300000, bodyOffset 48` — shifted!)
-    preserving exact caller semantics, stack envelope, and capabilities with ZERO caller rebuild. -/
+    preserving exact caller semantics, stack envelope, capabilities, and retiring-slot
+    W^X non-aliasing with ZERO caller rebuild. -/
 theorem witness_hotswap_shifted_body_offset_zero_caller_rebuild
     (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
     let tbl' := hotSwapBaseTable witnessTableV1 0 witnessDepX86V2
@@ -1297,12 +1570,17 @@ theorem witness_hotswap_shifted_body_offset_zero_caller_rebuild
       (witnessDepX86V1.entries[1]'(by decide)).bodyOffset ∧
     checkNstoHotswapSubsumesB witnessDepX86V2 witnessDepX86V1 = true ∧
     ArtifactBaseTableValid tbl' ∧
+    regionsDisjoint witnessDepX86V1.vaRegion witnessDepX86V2.vaRegion ∧
     ∃ resOld resNew : StoreLinkedCallResult,
       execStoreLinkedCall witnessCaller witnessTableV1 in0 in1 heapMem stackMem0 = some resOld ∧
       execStoreLinkedCall witnessCaller tbl' in0 in1 heapMem stackMem0 = some resNew ∧
+      resOld.resolvedBodyVa ≠ resNew.resolvedBodyVa ∧
       resNew.retVal = resOld.retVal ∧
       resNew.finalHeap = resOld.finalHeap ∧
       resNew.inclusiveStack ≤ 48 := by
+  have hRetiringDisj :
+      regionsDisjoint (witnessTableV1.deps[0]'(by decide)).vaRegion witnessDepX86V2.vaRegion :=
+    Or.inl (by simp [witnessTableV1, witnessDepX86V1, witnessDepX86V2, NstoArtifact.vaRegion])
   have hDisj :
       ∀ (j : Nat) (hj : j < witnessTableV1.deps.length), j ≠ 0 →
         vaRangeDisjoint witnessDepX86V2.baseAddr witnessDepX86V2.codeLen
@@ -1315,10 +1593,18 @@ theorem witness_hotswap_shifted_body_offset_zero_caller_rebuild
   have hSwap := storeld_hotswap_preserves_caller_soundness
     witnessCaller witnessTableV1 0 witnessDepX86V2
     witnessTableV1_valid witnessCaller_compat (by decide)
-    witnessDepX86V2_valid hDisj witnessV2_subsumes_V1
-  rcases hSwap with ⟨hTbl', _, hExecAll⟩
+    witnessDepX86V2_valid hRetiringDisj hDisj witnessV2_subsumes_V1
+  have hTrans := storeld_hotswap_transition_non_aliasing
+    witnessCaller witnessTableV1 0 witnessDepX86V2
+    witnessTableV1_valid witnessCaller_compat (by decide) rfl
+    witnessDepX86V2_valid hRetiringDisj hDisj witnessV2_subsumes_V1
+  rcases hSwap with ⟨hTbl', _, hRetOut, hExecAll⟩
   rcases hExecAll in0 in1 heapMem stackMem0 with ⟨resOld, resNew, hEO, hEN, hRet, hHeap, hStack, _⟩
-  exact ⟨by decide, by decide, hTbl', resOld, resNew, hEO, hEN, hRet, hHeap, hStack⟩
+  rcases hTrans.2.2 in0 in1 heapMem stackMem0 with ⟨resOld', resNew', hEO', hEN', _, hBodyNe', _, _⟩
+  have hOldEq : resOld' = resOld := Option.some.inj (hEO'.symm.trans hEO)
+  have hNewEq : resNew' = resNew := Option.some.inj (hEN'.symm.trans hEN)
+  rw [hOldEq, hNewEq] at hBodyNe'
+  exact ⟨by decide, by decide, hTbl', hRetOut, resOld, resNew, hEO, hEN, hBodyNe', hRet, hHeap, hStack⟩
 
 /-- Non-Vacuous End-to-End Positive Witness 3: Concrete AArch64 `B imm26; BRK #0`
     trampoline encoding (`slotOff = 8`, `bodyOff = 48` -> `[0x0A, 0x00, 0x00, 0x14, 0x00, 0x00, 0x20, 0xD4]`)
@@ -1331,7 +1617,7 @@ theorem witness_aarch64_storeld_trampoline_roundtrip :
     (by decide) (by decide) (by decide) (by decide) (by decide)).2.1
 
 /-! ============================================================================
-    SECTION 8: Five Fail-Closed Adversarial Negative Controls
+    SECTION 8: Eight Fail-Closed Adversarial Negative Controls
     ============================================================================ -/
 
 /-- Adversarial overlapping artifact table: `[0x100000, 0x100040)` overlaps `[0x100020, 0x100060)`. -/
@@ -1440,5 +1726,170 @@ theorem neg_hotswap_stack_widening_rejected :
     have hStack := hSlot.2.2.2
     simp [badStackWideningDep, witnessDepX86V1] at hStack
   · decide
+
+/-- Valid AArch64 artifact at `0x400000` implementing the exact same contracts with tighter
+    stack/capability bounds as `witnessDepX86V2`, used to prove cross-ISA hot-swap rejection
+    is non-vacuous (valid AArch64 artifact rejected strictly because `aarch64 ≠ x86_64`). -/
+def badCrossIsaDep : NstoArtifact :=
+  let t0 := encodeA64NstoTrampoline 0 24
+  let t1 := encodeA64NstoTrampoline 8 48
+  let t2 := encodeA64NstoTrampoline 16 64
+  let bodyPadding := List.replicate 64 (0x00 : UInt8)
+  { artifactId := 0xA004#256
+    abiId      := 0xAB02#256
+    isa        := .aarch64
+    baseAddr   := 0x400000
+    codeLen    := 88
+    entries    := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 24, bodyLen := 24,
+        stackBound := 16, capMask := 0x01, specFn := addSpec, bodyExec := addExecV2 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 48, bodyLen := 16,
+        stackBound := 16, capMask := 0x01, specFn := xorSpec, bodyExec := xorExecV2 },
+      { contractId := 0xC003#256, slotIndex := 2, bodyOffset := 64, bodyLen := 16,
+        stackBound := 16, capMask := 0x00, specFn := mulSpec, bodyExec := mulExecV2 }
+    ]
+    codeBytes  := t0 ++ t1 ++ t2 ++ bodyPadding
+    wxRxOnly   := true }
+
+private theorem badCrossIsaDep_valid : NstoArtifactValid badCrossIsaDep := by
+  refine {
+    wxRxOnly := rfl
+    baseAddrPos := by dsimp [badCrossIsaDep]; omega
+    baseAddrPageAligned := by decide
+    entryCountPos := by decide
+    entryCountMax := by decide
+    codeBytesLen := by simp [badCrossIsaDep, encodeA64NstoTrampoline_length]
+    trampolinesFit := by decide
+    noVaWrap := by dsimp [badCrossIsaDep]; omega
+    entriesValid := ?_
+    bodiesAscendingDisjoint := ?_
+  }
+  · intro i hi
+    match i with
+    | 0 =>
+      refine ⟨rfl, by simp [badCrossIsaDep, nstoTrampolineStride],
+              by simp [badCrossIsaDep], by simp [badCrossIsaDep],
+              (fun _ => by simp [badCrossIsaDep]), ?_, ?_⟩
+      · dsimp [badCrossIsaDep, decodeNstoTrampoline]
+        rw [List.append_assoc, List.append_assoc,
+            trampolineSlice_slot0 _ _ (encodeA64NstoTrampoline_length 0 24)]
+        exact decodeA64NstoTrampoline_encode_exact 0 24 (by omega) (by decide) (by decide)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [addExecV2, badCrossIsaDep], cap_01_sub_01⟩
+    | 1 =>
+      refine ⟨rfl, by simp [badCrossIsaDep, nstoTrampolineStride],
+              by simp [badCrossIsaDep], by simp [badCrossIsaDep],
+              (fun _ => by simp [badCrossIsaDep]), ?_, ?_⟩
+      · dsimp [badCrossIsaDep, decodeNstoTrampoline]
+        rw [List.append_assoc (encodeA64NstoTrampoline 0 24 ++ encodeA64NstoTrampoline 8 48),
+            trampolineSlice_slot1 _ _ _ (encodeA64NstoTrampoline_length 0 24)
+              (encodeA64NstoTrampoline_length 8 48)]
+        exact decodeA64NstoTrampoline_encode_exact 8 48 (by omega) (by decide) (by decide)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [xorExecV2, badCrossIsaDep], cap_01_sub_01⟩
+    | 2 =>
+      refine ⟨rfl, by simp [badCrossIsaDep, nstoTrampolineStride],
+              by simp [badCrossIsaDep], by simp [badCrossIsaDep],
+              (fun _ => by simp [badCrossIsaDep]), ?_, ?_⟩
+      · dsimp [badCrossIsaDep, decodeNstoTrampoline]
+        rw [trampolineSlice_slot2 _ _ _ _ (encodeA64NstoTrampoline_length 0 24)
+              (encodeA64NstoTrampoline_length 8 48) (encodeA64NstoTrampoline_length 16 64)]
+        exact decodeA64NstoTrampoline_encode_exact 16 64 (by omega) (by decide) (by decide)
+      · intro a0 a1 h s
+        exact ⟨rfl, by simp [mulExecV2, badCrossIsaDep], cap_00_sub_00⟩
+    | _ + 3 => dsimp [badCrossIsaDep] at hi; omega
+  · intro i j hi hj hij
+    match i, j with
+    | 0, 1 => simp [badCrossIsaDep]
+    | 0, 2 => simp [badCrossIsaDep]
+    | 1, 2 => simp [badCrossIsaDep]
+    | 0, 0 => omega
+    | 1, 0 => omega
+    | 1, 1 => omega
+    | 2, 0 => omega
+    | 2, 1 => omega
+    | 2, 2 => omega
+    | _ + 3, _ => dsimp [badCrossIsaDep] at hi; omega
+    | _, _ + 3 => dsimp [badCrossIsaDep] at hj; omega
+
+/-- Negative Control 6: Hot-swap attempting to replace an `x86_64` dependency with a valid
+    `aarch64` dependency fails closed in `nstoArtifactSubsumes`, `checkNstoHotswapSubsumesB`,
+    `CallerCompatibleWithTable`, and `execStoreLinkedCall`. -/
+theorem neg_hotswap_cross_isa_rejected :
+    NstoArtifactValid badCrossIsaDep ∧
+    ¬ nstoArtifactSubsumes badCrossIsaDep witnessDepX86V1 ∧
+    checkNstoHotswapSubsumesB badCrossIsaDep witnessDepX86V1 = false ∧
+    ¬ CallerCompatibleWithTable witnessCaller (hotSwapBaseTable witnessTableV1 0 badCrossIsaDep) ∧
+    (∀ (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem),
+      execStoreLinkedCall witnessCaller (hotSwapBaseTable witnessTableV1 0 badCrossIsaDep)
+        in0 in1 heapMem stackMem0 = none) := by
+  refine ⟨badCrossIsaDep_valid, ?_, by decide, ?_, ?_⟩
+  · intro hSub
+    have hIsa := hSub.isaEq
+    simp [badCrossIsaDep, witnessDepX86V1] at hIsa
+  · intro hCompat
+    have hIsa := hCompat.isaMatch
+    simp [witnessCaller, hotSwapBaseTable, witnessTableV1, badCrossIsaDep] at hIsa
+  · intro in0 in1 heapMem stackMem0
+    simp [execStoreLinkedCall, witnessCaller, hotSwapBaseTable, witnessTableV1, badCrossIsaDep]
+
+/-- Adversarial artifact with non-4 KiB-aligned `baseAddr = 0x10000080` (`% 4096 = 128 ≠ 0`). -/
+def badUnalignedDep : NstoArtifact :=
+  { witnessDepX86V1 with baseAddr := 0x10000080 }
+
+/-- Adversarial artifact with null `baseAddr = 0` (`¬ baseAddr > 0`). -/
+def badZeroBaseDep : NstoArtifact :=
+  { witnessDepX86V1 with baseAddr := 0 }
+
+/-- Negative Control 7: Unaligned (`0x10000080`) and zero (`0`) `baseAddr` values fail closed. -/
+theorem neg_unaligned_base_addr_rejected :
+    ¬ NstoArtifactValid badUnalignedDep ∧
+    ¬ NstoArtifactValid badZeroBaseDep ∧
+    checkBaseAddrAlignedB 0x10000080 = false ∧
+    checkBaseAddrAlignedB 0 = false := by
+  refine ⟨?_, ?_, by decide, by decide⟩
+  · intro hValid
+    have hAligned := hValid.baseAddrPageAligned
+    simp [badUnalignedDep, nstoPageSize] at hAligned
+  · intro hValid
+    have hPos := hValid.baseAddrPos
+    simp [badZeroBaseDep] at hPos
+
+/-- Adversarial replacement artifact `v2` mapped at the exact same 4 KiB-aligned base address
+    (`0x100000`) as retiring `witnessDepX86V1` (aliasing the retiring slot during hot-swap). -/
+def badAliasingV2Dep : NstoArtifact :=
+  { witnessDepX86V2 with baseAddr := 0x100000 }
+
+private theorem badAliasingV2Dep_valid : NstoArtifactValid badAliasingV2Dep := by
+  refine {
+    wxRxOnly := witnessDepX86V2_valid.wxRxOnly
+    baseAddrPos := by dsimp [badAliasingV2Dep]; omega
+    baseAddrPageAligned := by decide
+    entryCountPos := witnessDepX86V2_valid.entryCountPos
+    entryCountMax := witnessDepX86V2_valid.entryCountMax
+    codeBytesLen := witnessDepX86V2_valid.codeBytesLen
+    trampolinesFit := witnessDepX86V2_valid.trampolinesFit
+    noVaWrap := by dsimp [badAliasingV2Dep, witnessDepX86V2]; omega
+    entriesValid := witnessDepX86V2_valid.entriesValid
+    bodiesAscendingDisjoint := witnessDepX86V2_valid.bodiesAscendingDisjoint
+  }
+
+/-- Negative Control 8: Staged v2 artifact aliasing the retiring v1 region (`0x100000`) is
+    rejected by `regionsDisjoint` even when valid and contract-subsuming. -/
+theorem neg_hotswap_retiring_slot_alias_rejected :
+    NstoArtifactValid badAliasingV2Dep ∧
+    nstoArtifactSubsumes badAliasingV2Dep witnessDepX86V1 ∧
+    ¬ regionsDisjoint witnessDepX86V1.vaRegion badAliasingV2Dep.vaRegion ∧
+    vaRangeDisjointB witnessDepX86V1.baseAddr witnessDepX86V1.codeLen
+                     badAliasingV2Dep.baseAddr badAliasingV2Dep.codeLen = false := by
+  refine ⟨badAliasingV2Dep_valid,
+    { isaEq := witnessV2_subsumes_V1.isaEq
+      entriesGe := witnessV2_subsumes_V1.entriesGe
+      slotSubsumes := witnessV2_subsumes_V1.slotSubsumes },
+    ?_, by decide⟩
+  intro hDisj
+  simp [regionsDisjoint, NstoArtifact.vaRegion, witnessDepX86V1, badAliasingV2Dep,
+        witnessDepX86V2] at hDisj
+  rcases hDisj with h1 | h2 <;> omega
 
 end StoreLinkedBaseSem
