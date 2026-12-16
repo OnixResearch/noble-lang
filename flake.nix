@@ -2363,6 +2363,8 @@ ${verifyModuleCalls}
               "NobleNativeExt.neg_inst2_stale_flag_after_rol_faults"
               "NobleNativeExt.inst3_linked_callSW_sound"
               "NobleNativeExt.neg_inst3_callee_clobbers_saved"
+              "NobleNativeExt.inst5_chacha20Avx2FinalAdd_decodes"
+              "NobleNativeExt.inst5_chacha20Avx2FinalAdd_sound"
             ];
           }
         ];
@@ -2425,6 +2427,7 @@ ${verifyModuleCalls}
             minDecls = 21;
             theorems = [
               "NobleRewriteTraceExt.totalCertifiedRewriteRuleCount_ge_20"
+              "NobleRewriteTraceExt.totalCertifiedRewriteRuleCount_eq_50"
               "NobleRewriteTraceExt.replayExtRewriteTrace_sound"
               "NobleRewriteTraceExt.checkExtProgramCT_sound"
               "NobleRewriteTraceExt.positive_ext_rewrite_and_ct_sound"

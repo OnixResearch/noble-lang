@@ -723,11 +723,6 @@ ALLOWLIST_MAX_COUNTS = {
     "crates/noble-verify-core/src/lean_kernel_nostd.rs": 1,
     "crates/noble-verify-core/src/option_b_dag.rs": 1,
     "crates/noble-verify-core/tests/binary_delta_bench.rs": 1,
-    "crates/noble-workflow-tools/examples/ecp5_spatial_bench.rs": 8,
-    "crates/noble-workflow-tools/src/ecp5_bench.rs": 8,
-    "crates/noble-workflow-tools/src/proof_oracle.rs": 1,
-    "crates/noble-workflow-tools/src/rsi_factory.rs": 2,
-    "crates/noble-workflow-tools/src/rtl_lap.rs": 1,
 }
 
 store_path_re = re.compile(r'/nix/store/[0-9a-z]{32}-[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+/=-]*)?')
