@@ -263,6 +263,24 @@ pub enum NstoEmitError {
     BaseAddressUnaligned {
         base_addr: u64,
     },
+    BaseRegionEmpty {
+        base_addr: u64,
+    },
+    BaseRegionOverflow {
+        base_addr: u64,
+        code_len: u64,
+    },
+    BaseRegionOverlap {
+        candidate_base: u64,
+        candidate_len: u64,
+        conflicting_dep_slot: u32,
+        conflicting_base: u64,
+        conflicting_len: u64,
+    },
+    CallerCodeOverlapsBaseTable {
+        code_len: u64,
+        base_table_page_offset: i32,
+    },
     InvalidStubRegister {
         reg: Gpr,
     },
@@ -336,6 +354,22 @@ impl NstoEmitError {
             } => "E_NSTO_ENTRY_SLOT_OOB",
             Self::BaseAddressZero => "E_NSTO_BASE_ADDR_ZERO",
             Self::BaseAddressUnaligned { base_addr: _ } => "E_NSTO_BASE_ADDR_UNALIGNED",
+            Self::BaseRegionEmpty { base_addr: _ } => "E_NSTO_BASE_REGION_EMPTY",
+            Self::BaseRegionOverflow {
+                base_addr: _,
+                code_len: _,
+            } => "E_NSTO_BASE_OVERFLOW",
+            Self::BaseRegionOverlap {
+                candidate_base: _,
+                candidate_len: _,
+                conflicting_dep_slot: _,
+                conflicting_base: _,
+                conflicting_len: _,
+            } => "E_NSTO_BASE_OVERLAP",
+            Self::CallerCodeOverlapsBaseTable {
+                code_len: _,
+                base_table_page_offset: _,
+            } => "E_NSTO_CALLER_CODE_OVERLAPS_BASE_TABLE",
             Self::InvalidStubRegister { reg: _ } => "E_NSTO_INVALID_STUB_REG",
             Self::RipDispOutOfRange { detail: _ } => "E_NSTO_RIP_DISP_OVERFLOW",
             Self::HotSwapIsaMismatch {
@@ -431,6 +465,38 @@ impl fmt::Display for NstoEmitError {
             Self::BaseAddressUnaligned { base_addr } => write!(
                 f,
                 "{}: base_addr 0x{base_addr:x} is not {NSTO_PAGE_SIZE}-byte aligned",
+                self.code()
+            ),
+            Self::BaseRegionEmpty { base_addr } => write!(
+                f,
+                "{}: base region at 0x{base_addr:x} has zero code_len",
+                self.code()
+            ),
+            Self::BaseRegionOverflow {
+                base_addr,
+                code_len,
+            } => write!(
+                f,
+                "{}: base region [0x{base_addr:x} + {code_len}) overflows u64 address space",
+                self.code()
+            ),
+            Self::BaseRegionOverlap {
+                candidate_base,
+                candidate_len,
+                conflicting_dep_slot,
+                conflicting_base,
+                conflicting_len,
+            } => write!(
+                f,
+                "{}: candidate VA range [0x{candidate_base:x}, +0x{candidate_len:x}) overlaps slot {conflicting_dep_slot} [0x{conflicting_base:x}, +0x{conflicting_len:x})",
+                self.code()
+            ),
+            Self::CallerCodeOverlapsBaseTable {
+                code_len,
+                base_table_page_offset,
+            } => write!(
+                f,
+                "{}: caller RX code_len {code_len} exceeds base_table_page_offset {base_table_page_offset}",
                 self.code()
             ),
             Self::InvalidStubRegister { reg } => write!(
@@ -534,12 +600,10 @@ pub struct EmittedNstoArtifact {
     pub isa: NstoIsa,
     pub code_offset: u64,
     pub code_len: u64,
-    /// Canonical `NSTO` RX code digest: `BLAKE3("noble-nsto-code/v1\0" || rx_code)`.
-    pub artifact_blake3: NstoDigest,
-    /// Alias for canonical RX code digest (`artifact_blake3 == code_blake3`).
-    pub code_blake3: NstoDigest,
     /// Whole-binary `NSTO` v1 file digest: `BLAKE3(nsto_bytes)`.
-    pub image_blake3: NstoDigest,
+    pub artifact_blake3: NstoDigest,
+    /// Canonical `NSTO` RX code digest: `BLAKE3("noble-nsto-code/v1\0" || rx_code)`.
+    pub code_blake3: NstoDigest,
     pub deps: Vec<NstoDepSpec>,
     pub entries: Vec<NstoEntryRecord>,
     #[serde(skip)]
@@ -561,8 +625,10 @@ pub struct CheckedNstoLayout {
     pub code_len: u64,
     pub deps: Vec<NstoDepSpec>,
     pub entries: Vec<NstoEntryRecord>,
+    /// Whole-binary `NSTO` v1 file digest: `BLAKE3(nsto_bytes)`.
     pub artifact_blake3: NstoDigest,
-    pub image_blake3: NstoDigest,
+    /// Canonical `NSTO` RX code digest: `BLAKE3("noble-nsto-code/v1\0" || rx_code)`.
+    pub code_blake3: NstoDigest,
     pub unverified_rx_bytes: usize,
 }
 
@@ -575,6 +641,11 @@ pub const fn align_up_usize(value: usize, align: usize) -> Option<usize> {
         Some(v) => Some(v & !(align - 1)),
         None => None,
     }
+}
+
+/// Compute canonical whole-file `NSTO` artifact digest `BLAKE3(nsto_bytes)`.
+pub fn compute_nsto_artifact_blake3(nsto_bytes: &[u8]) -> NstoDigest {
+    NstoDigest::blake3_raw(nsto_bytes)
 }
 
 /// Compute canonical `NSTO` code digest `BLAKE3("noble-nsto-code/v1\0" || rx_code)`.
@@ -886,8 +957,7 @@ pub fn emit_nsto_v1(
         code_offset,
         code_len,
         artifact_blake3: checked.artifact_blake3,
-        code_blake3: checked.artifact_blake3,
-        image_blake3: checked.image_blake3,
+        code_blake3: checked.code_blake3,
         deps,
         entries: laid_out,
         entry_snapshot,
@@ -1049,6 +1119,12 @@ pub fn parse_and_check_nsto_v1(bytes: &[u8]) -> Result<CheckedNstoLayout, NstoEm
             detail: format!("code_len {code_len} < trampoline table {min_code_len}"),
         });
     }
+    if isa == NstoIsa::Aarch64Neon && code_len % 4 != 0 {
+        return Err(NstoEmitError::SelfCheckFailed {
+            code: "E_NSTO_AARCH64_CODE_UNALIGNED",
+            detail: format!("AArch64 code_len {code_len} is not 4-byte aligned"),
+        });
+    }
     let expected_total = code_offset
         .checked_add(code_len)
         .ok_or(NstoEmitError::CodeSizeOverflow)?;
@@ -1113,6 +1189,14 @@ pub fn parse_and_check_nsto_v1(bytes: &[u8]) -> Result<CheckedNstoLayout, NstoEm
                 detail: format!("entry {idx} has body_len=0"),
             });
         }
+        if isa == NstoIsa::Aarch64Neon && (body_offset % 4 != 0 || body_len % 4 != 0) {
+            return Err(NstoEmitError::SelfCheckFailed {
+                code: "E_NSTO_AARCH64_BODY_UNALIGNED",
+                detail: format!(
+                    "AArch64 entry {idx} body_offset={body_offset}, body_len={body_len} must be 4-byte aligned"
+                ),
+            });
+        }
         let body_start_usize = body_offset as usize;
         let body_end_usize = body_start_usize
             .checked_add(body_len as usize)
@@ -1160,8 +1244,8 @@ pub fn parse_and_check_nsto_v1(bytes: &[u8]) -> Result<CheckedNstoLayout, NstoEm
     }
     check_rx_gap_bytes(isa, &rx_code[prev_end..])?;
 
-    let artifact_blake3 = compute_nsto_code_blake3(rx_code);
-    let image_blake3 = NstoDigest::blake3_raw(bytes);
+    let artifact_blake3 = compute_nsto_artifact_blake3(bytes);
+    let code_blake3 = compute_nsto_code_blake3(rx_code);
 
     Ok(CheckedNstoLayout {
         isa,
@@ -1173,7 +1257,7 @@ pub fn parse_and_check_nsto_v1(bytes: &[u8]) -> Result<CheckedNstoLayout, NstoEm
         deps,
         entries,
         artifact_blake3,
-        image_blake3,
+        code_blake3,
         unverified_rx_bytes: 0,
     })
 }
@@ -1511,7 +1595,20 @@ pub fn emit_x86_rip_caller_nsto_artifact(
         emitted_stubs.push(stub);
     }
 
+    if base_table_page_offset >= 0 && (cursor as u64) > (base_table_page_offset as u64) {
+        return Err(NstoEmitError::CallerCodeOverlapsBaseTable {
+            code_len: cursor as u64,
+            base_table_page_offset,
+        });
+    }
+
     let artifact = emit_nsto_v1(NstoIsa::X86_64Baseline, deps, entries)?;
+    if base_table_page_offset >= 0 && artifact.code_len > (base_table_page_offset as u64) {
+        return Err(NstoEmitError::CallerCodeOverlapsBaseTable {
+            code_len: artifact.code_len,
+            base_table_page_offset,
+        });
+    }
     for (idx, (rec, expected_off)) in artifact
         .entries
         .iter()
@@ -1543,11 +1640,13 @@ fn serialize_arc_entries<S: serde::Serializer>(
 pub struct ArtifactBaseTableSlot {
     pub dep_slot: u32,
     pub artifact_blake3: NstoDigest,
+    pub code_blake3: NstoDigest,
     pub abi_id: NstoDigest,
     pub isa: NstoIsa,
     pub base_addr: u64,
     pub entry_count: u32,
     pub code_len: u64,
+    pub generation: u64,
     #[serde(serialize_with = "serialize_arc_entries")]
     pub entries: Arc<[NstoEntryRecord]>,
 }
@@ -1579,6 +1678,8 @@ pub struct HotSwapPlan {
     pub new_artifact_blake3: NstoDigest,
     pub old_base_addr: u64,
     pub new_base_addr: u64,
+    pub old_generation: u64,
+    pub new_generation: u64,
     pub caller_bytes_changed: usize,
     pub relocation_writes_required: usize,
     pub old_entry_count: u32,
@@ -1586,6 +1687,41 @@ pub struct HotSwapPlan {
     pub table_blake3_before: NstoDigest,
     pub table_blake3_after: NstoDigest,
     pub entry_deltas: Vec<HotSwapEntryDelta>,
+}
+
+fn validate_va_region(
+    base_addr: u64,
+    code_len: u64,
+    entry_count: u32,
+) -> Result<u64, NstoEmitError> {
+    if base_addr == 0 {
+        return Err(NstoEmitError::BaseAddressZero);
+    }
+    if base_addr % NSTO_PAGE_SIZE != 0 {
+        return Err(NstoEmitError::BaseAddressUnaligned { base_addr });
+    }
+    if code_len == 0 {
+        return Err(NstoEmitError::BaseRegionEmpty { base_addr });
+    }
+    if entry_count == 0 {
+        return Err(NstoEmitError::EmptyEntries);
+    }
+    let tramp_end = u64::from(entry_count)
+        .checked_mul(u64::from(NSTO_TRAMPOLINE_STRIDE))
+        .ok_or(NstoEmitError::CodeSizeOverflow)?;
+    if code_len < tramp_end {
+        return Err(NstoEmitError::CodeSizeOverflow);
+    }
+    base_addr
+        .checked_add(code_len)
+        .ok_or(NstoEmitError::BaseRegionOverflow {
+            base_addr,
+            code_len,
+        })
+}
+
+const fn va_ranges_disjoint(a_base: u64, a_end: u64, b_base: u64, b_end: u64) -> bool {
+    a_end <= b_base || b_end <= a_base
 }
 
 /// Two-level `O(artifacts)` `ArtifactBaseTable` planner (`<= 64` immutable artifact base pointers).
@@ -1618,48 +1754,69 @@ impl ArtifactBaseTable {
         &self.slots
     }
 
-    /// Register an immutable `NSTO` artifact once by `artifact_blake3` (`O(artifacts)`).
-    ///
-    /// If the exact `(artifact_blake3, abi_id, base_addr)` is already admitted, returns its
-    /// existing `dep_slot` idempotently.
+    fn ensure_disjoint_from_all_slots(
+        &self,
+        candidate_base: u64,
+        candidate_len: u64,
+        candidate_end: u64,
+    ) -> Result<(), NstoEmitError> {
+        for existing in &self.slots {
+            let existing_end = existing.base_addr.checked_add(existing.code_len).ok_or(
+                NstoEmitError::BaseRegionOverflow {
+                    base_addr: existing.base_addr,
+                    code_len: existing.code_len,
+                },
+            )?;
+            if !va_ranges_disjoint(
+                candidate_base,
+                candidate_end,
+                existing.base_addr,
+                existing_end,
+            ) {
+                return Err(NstoEmitError::BaseRegionOverlap {
+                    candidate_base,
+                    candidate_len,
+                    conflicting_dep_slot: existing.dep_slot,
+                    conflicting_base: existing.base_addr,
+                    conflicting_len: existing.code_len,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Register an immutable `NSTO` artifact at 4 KiB-aligned `base_addr` (`O(artifacts)`),
+    /// enforcing non-zero 4 KiB alignment, checked `base_addr + code_len`, and pairwise VA
+    /// disjointness `[base_addr, base_addr + code_len)` against all active slots.
     pub fn register_artifact(
         &mut self,
         artifact: &EmittedNstoArtifact,
         abi_id: NstoDigest,
         base_addr: u64,
     ) -> Result<u32, NstoEmitError> {
-        if base_addr == 0 {
-            return Err(NstoEmitError::BaseAddressZero);
-        }
-        if base_addr % NSTO_PAGE_SIZE != 0 {
-            return Err(NstoEmitError::BaseAddressUnaligned { base_addr });
-        }
-        for existing in &self.slots {
-            if existing.artifact_blake3 == artifact.artifact_blake3
-                && existing.abi_id == abi_id
-                && existing.base_addr == base_addr
-            {
-                return Ok(existing.dep_slot);
-            }
-        }
         if self.slots.len() >= NSTO_MAX_DEPS {
             return Err(NstoEmitError::BaseTableFull {
                 max_slots: NSTO_MAX_DEPS,
             });
         }
+        let entry_count = u32::try_from(artifact.entries.len())
+            .map_err(|_| NstoEmitError::CodeSizeOverflow)?;
+        let candidate_end = validate_va_region(base_addr, artifact.code_len, entry_count)?;
+        self.ensure_disjoint_from_all_slots(base_addr, artifact.code_len, candidate_end)?;
+
         let dep_slot = u32::try_from(self.slots.len()).map_err(|_| NstoEmitError::BaseTableFull {
             max_slots: NSTO_MAX_DEPS,
         })?;
-        let entry_count = u32::try_from(artifact.entries.len())
-            .map_err(|_| NstoEmitError::CodeSizeOverflow)?;
         self.slots.push(ArtifactBaseTableSlot {
             dep_slot,
             artifact_blake3: artifact.artifact_blake3,
+            code_blake3: artifact.code_blake3,
             abi_id,
             isa: artifact.isa,
             base_addr,
             entry_count,
             code_len: artifact.code_len,
+            generation: 1u64,
             entries: Arc::clone(&artifact.entry_snapshot),
         });
         Ok(dep_slot)
@@ -1698,7 +1855,8 @@ impl ArtifactBaseTable {
         raw
     }
 
-    /// Compute canonical domain-separated `table_blake3` digest over the entire `ArtifactBaseTable`.
+    /// Compute canonical domain-separated `table_blake3` digest over the entire `ArtifactBaseTable`,
+    /// bit-for-bit identical to `noble_verify_core::store_linked::ArtifactBaseTableCore::table_blake3`.
     pub fn table_blake3(&self) -> NstoDigest {
         Self::compute_slots_digest(&self.slots)
     }
@@ -1708,19 +1866,34 @@ impl ArtifactBaseTable {
         hasher.update(NSTO_BASE_TABLE_HASH_DOMAIN);
         hasher.update(&(slots.len() as u32).to_le_bytes());
         for slot in slots {
-            hasher.update(&slot.dep_slot.to_le_bytes());
-            hasher.update(slot.artifact_blake3.as_bytes());
-            hasher.update(slot.abi_id.as_bytes());
-            hasher.update(&slot.isa.wire_id().to_le_bytes());
-            hasher.update(&slot.base_addr.to_le_bytes());
-            hasher.update(&slot.entry_count.to_le_bytes());
-            hasher.update(&slot.code_len.to_le_bytes());
+            let ArtifactBaseTableSlot {
+                dep_slot,
+                artifact_blake3,
+                code_blake3,
+                abi_id: _,
+                isa,
+                base_addr,
+                entry_count,
+                code_len,
+                generation,
+                entries: _,
+            } = slot;
+            hasher.update(&dep_slot.to_le_bytes());
+            hasher.update(&base_addr.to_le_bytes());
+            hasher.update(&code_len.to_le_bytes());
+            hasher.update(&entry_count.to_le_bytes());
+            hasher.update(&isa.wire_id().to_le_bytes());
+            hasher.update(&generation.to_le_bytes());
+            hasher.update(artifact_blake3.as_bytes());
+            hasher.update(code_blake3.as_bytes());
         }
         NstoDigest::from_bytes(*hasher.finalize().as_bytes())
     }
 
     /// Plan a zero-rebuild atomic hot-swap of `dep_slot` from `old` to `new_artifact`,
-    /// enforcing monotone contract subsumption `c_new ⊑ c_old`:
+    /// enforcing non-zero 4 KiB alignment, checked `new_base_addr + code_len`, pairwise VA
+    /// disjointness against ALL active slots AND the retiring slot, and monotone contract
+    /// subsumption `c_new ⊑ c_old`:
     /// - `new_artifact.isa == old.isa`
     /// - `new_entry_count >= old_entry_count`
     /// - For every `i < old_entry_count`:
@@ -1743,14 +1916,11 @@ impl ArtifactBaseTable {
                 dep_slot,
                 len: self.slots.len(),
             })?;
-        if new_base_addr == 0 {
-            return Err(NstoEmitError::BaseAddressZero);
-        }
-        if new_base_addr % NSTO_PAGE_SIZE != 0 {
-            return Err(NstoEmitError::BaseAddressUnaligned {
-                base_addr: new_base_addr,
-            });
-        }
+        let new_entry_count = u32::try_from(new_artifact.entries.len())
+            .map_err(|_| NstoEmitError::CodeSizeOverflow)?;
+        let new_end = validate_va_region(new_base_addr, new_artifact.code_len, new_entry_count)?;
+        self.ensure_disjoint_from_all_slots(new_base_addr, new_artifact.code_len, new_end)?;
+
         if new_artifact.isa != old.isa {
             return Err(NstoEmitError::HotSwapIsaMismatch {
                 old_isa: old.isa,
@@ -1805,18 +1975,22 @@ impl ArtifactBaseTable {
             });
         }
 
+        let next_generation = old
+            .generation
+            .checked_add(1u64)
+            .ok_or(NstoEmitError::CodeSizeOverflow)?;
         let table_blake3_before = self.table_blake3();
         let mut simulated_slots = self.slots.clone();
-        let new_entry_count = u32::try_from(new_artifact.entries.len())
-            .map_err(|_| NstoEmitError::CodeSizeOverflow)?;
         simulated_slots[dep_slot as usize] = ArtifactBaseTableSlot {
             dep_slot,
             artifact_blake3: new_artifact.artifact_blake3,
+            code_blake3: new_artifact.code_blake3,
             abi_id: old.abi_id,
             isa: new_artifact.isa,
             base_addr: new_base_addr,
             entry_count: new_entry_count,
             code_len: new_artifact.code_len,
+            generation: next_generation,
             entries: Arc::clone(&new_artifact.entry_snapshot),
         };
         let table_blake3_after = Self::compute_slots_digest(&simulated_slots);
@@ -1831,6 +2005,8 @@ impl ArtifactBaseTable {
             new_artifact_blake3: new_artifact.artifact_blake3,
             old_base_addr: old.base_addr,
             new_base_addr,
+            old_generation: old.generation,
+            new_generation: next_generation,
             caller_bytes_changed: 0,
             relocation_writes_required: 1,
             old_entry_count: old.entry_count,
@@ -1853,6 +2029,7 @@ impl ArtifactBaseTable {
         if rechecked.table_blake3_before != plan.table_blake3_before
             || rechecked.new_artifact_blake3 != plan.new_artifact_blake3
             || rechecked.table_blake3_after != plan.table_blake3_after
+            || rechecked.new_generation != plan.new_generation
         {
             return Err(NstoEmitError::HotSwapPlanMismatch {
                 detail: "table state or target artifact changed since plan creation".to_string(),
@@ -1860,9 +2037,11 @@ impl ArtifactBaseTable {
         }
         let slot = &mut self.slots[plan.dep_slot as usize];
         slot.artifact_blake3 = new_artifact.artifact_blake3;
+        slot.code_blake3 = new_artifact.code_blake3;
         slot.base_addr = plan.new_base_addr;
         slot.entry_count = rechecked.new_entry_count;
         slot.code_len = new_artifact.code_len;
+        slot.generation = rechecked.new_generation;
         slot.entries = Arc::clone(&new_artifact.entry_snapshot);
         Ok(self.table_blake3())
     }
@@ -2090,4 +2269,392 @@ pub fn emit_x86_scaling_nsto_artifact(
         });
     }
     emit_nsto_v1(NstoIsa::X86_64Baseline, Vec::new(), entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noble_verify_core::store_linked::{
+        compute_nsto_artifact_blake3 as core_artifact_blake3,
+        compute_nsto_code_blake3 as core_code_blake3, parse_and_verify_nsto,
+        ArtifactBaseTableCore,
+    };
+
+    fn test_x86_body(imm: u32) -> Vec<u8> {
+        let mut body = Vec::with_capacity(8);
+        RegAllocInst::MovImm32Z { dst: Gpr::Rax, imm }
+            .encode(&mut body)
+            .expect("encode mov");
+        RegAllocInst::Ret.encode(&mut body).expect("encode ret");
+        body
+    }
+
+    fn test_a64_body() -> Vec<u8> {
+        // add w0, w0, w1; ret
+        vec![0x00, 0x00, 0x01, 0x0B, 0xC0, 0x03, 0x5F, 0xD6]
+    }
+
+    fn make_x86_artifact(tag: &str, entry_count: usize, cap_mask: u64, stack: u32) -> EmittedNstoArtifact {
+        let entries = (0..entry_count)
+            .map(|i| NstoEntryInput {
+                symbol_name: format!("{tag}_fn_{i}"),
+                contract_id: NstoDigest::derive_contract_id(&format!("fn_{i}"), "unit-test/v1"),
+                body_bytes: test_x86_body(i as u32),
+                stack_bound_bytes: stack,
+                cap_mask,
+            })
+            .collect();
+        emit_nsto_v1(NstoIsa::X86_64Baseline, Vec::new(), entries).expect("emit x86 test NSTO")
+    }
+
+    fn make_large_x86_artifact(tag: &str, body_len: usize) -> EmittedNstoArtifact {
+        assert!(body_len >= 1);
+        let mut body = vec![0x90u8; body_len];
+        body[body_len - 1] = 0xC3; // ret
+        emit_nsto_v1(
+            NstoIsa::X86_64Baseline,
+            Vec::new(),
+            vec![NstoEntryInput {
+                symbol_name: format!("{tag}_big"),
+                contract_id: NstoDigest::derive_contract_id(&format!("{tag}_big"), "unit-big/v1"),
+                body_bytes: body,
+                stack_bound_bytes: 64,
+                cap_mask: 0x000F,
+            }],
+        )
+        .expect("emit large x86 NSTO")
+    }
+
+    #[test]
+    fn p1_1_artifact_blake3_is_whole_file_and_aarch64_validator_enforces_4b_alignment() {
+        let x86_art = make_x86_artifact("p11_x86", 2, 0x000F, 64);
+        assert_eq!(
+            x86_art.artifact_blake3,
+            compute_nsto_artifact_blake3(&x86_art.nsto_bytes)
+        );
+        assert_eq!(
+            *x86_art.artifact_blake3.as_bytes(),
+            core_artifact_blake3(&x86_art.nsto_bytes)
+        );
+        assert_eq!(
+            x86_art.code_blake3,
+            compute_nsto_code_blake3(&x86_art.rx_code_bytes)
+        );
+        assert_eq!(
+            *x86_art.code_blake3.as_bytes(),
+            core_code_blake3(&x86_art.rx_code_bytes)
+        );
+        assert_ne!(x86_art.artifact_blake3, x86_art.code_blake3);
+
+        let core_x86 = parse_and_verify_nsto(&x86_art.nsto_bytes).expect("core verify x86");
+        assert_eq!(core_x86.artifact_blake3(), *x86_art.artifact_blake3.as_bytes());
+        assert_eq!(core_x86.code_blake3(), *x86_art.code_blake3.as_bytes());
+
+        // Emit valid AArch64 NSTO artifact.
+        let a64_art = emit_nsto_v1(
+            NstoIsa::Aarch64Neon,
+            Vec::new(),
+            vec![NstoEntryInput {
+                symbol_name: "a64_add".to_string(),
+                contract_id: NstoDigest::derive_contract_id("a64_add", "a64-unit/v1"),
+                body_bytes: test_a64_body(),
+                stack_bound_bytes: 32,
+                cap_mask: 0x0007,
+            }],
+        )
+        .expect("emit a64 NSTO");
+        let core_a64 = parse_and_verify_nsto(&a64_art.nsto_bytes).expect("core verify a64");
+        assert_eq!(core_a64.artifact_blake3(), *a64_art.artifact_blake3.as_bytes());
+        assert_eq!(core_a64.code_blake3(), *a64_art.code_blake3.as_bytes());
+
+        // Negative control 1: AArch64 code_len % 4 != 0 rejected fail-closed.
+        let mut bad_code_len = a64_art.nsto_bytes.clone();
+        bad_code_len.push(0x00); // code_len becomes 32 + 1 = 33 (not 4-byte aligned)
+        let new_code_len = a64_art.code_len + 1;
+        bad_code_len[40..48].copy_from_slice(&new_code_len.to_le_bytes());
+        let err_code = parse_and_check_nsto_v1(&bad_code_len)
+            .expect_err("must reject AArch64 code_len % 4 != 0");
+        assert_eq!(err_code.code(), "E_NSTO_AARCH64_CODE_UNALIGNED");
+
+        // Negative control 2: AArch64 body_len % 4 != 0 rejected fail-closed even when code_len % 4 == 0.
+        let mut bad_body_len = a64_art.nsto_bytes.clone();
+        let entry0_off = NSTO_HEADER_SIZE;
+        bad_body_len[entry0_off + 40..entry0_off + 44].copy_from_slice(&5u32.to_le_bytes());
+        let err_body = parse_and_check_nsto_v1(&bad_body_len)
+            .expect_err("must reject AArch64 body_len % 4 != 0");
+        assert_eq!(err_body.code(), "E_NSTO_AARCH64_BODY_UNALIGNED");
+
+        // Negative control 3: AArch64 body_offset % 4 != 0 rejected fail-closed.
+        let mut bad_body_off = a64_art.nsto_bytes.clone();
+        bad_body_off[entry0_off + 36..entry0_off + 40].copy_from_slice(&18u32.to_le_bytes());
+        let err_off = parse_and_check_nsto_v1(&bad_body_off)
+            .expect_err("must reject AArch64 body_offset % 4 != 0");
+        assert_eq!(err_off.code(), "E_NSTO_AARCH64_BODY_UNALIGNED");
+    }
+
+    #[test]
+    fn p1_3_base_table_rejects_unaligned_overflow_and_va_overlaps_on_register_and_hotswap() {
+        let abi_id = NstoDigest::derive_abi_id(NstoIsa::X86_64Baseline, "unit-abi/v1");
+        let big_a = make_large_x86_artifact("big_a", 5000); // code_len > 4096 (spans 2 pages: 0x2000)
+        assert!(big_a.code_len > NSTO_PAGE_SIZE);
+        let big_b = make_large_x86_artifact("big_b", 5000);
+        let small_v1 = make_x86_artifact("small_v1", 2, 0x00FF, 64);
+        let small_v2 = make_x86_artifact("small_v2", 4, 0x003F, 32);
+
+        let mut table = ArtifactBaseTable::new();
+
+        // Zero base_addr rejected.
+        assert_eq!(
+            table
+                .register_artifact(&big_a, abi_id, 0)
+                .expect_err("zero base")
+                .code(),
+            "E_NSTO_BASE_ADDR_ZERO"
+        );
+
+        // Unaligned base_addr rejected.
+        assert_eq!(
+            table
+                .register_artifact(&big_a, abi_id, 0x1000_0010)
+                .expect_err("unaligned base")
+                .code(),
+            "E_NSTO_BASE_ADDR_UNALIGNED"
+        );
+        assert_eq!(
+            table
+                .register_artifact(&big_a, abi_id, 0x1000_0FFF)
+                .expect_err("unaligned base 0xFFF")
+                .code(),
+            "E_NSTO_BASE_ADDR_UNALIGNED"
+        );
+
+        // Overflowing base_addr + code_len rejected.
+        assert_eq!(
+            table
+                .register_artifact(&big_a, abi_id, u64::MAX - (NSTO_PAGE_SIZE - 1))
+                .expect_err("u64 overflow")
+                .code(),
+            "E_NSTO_BASE_OVERFLOW"
+        );
+
+        // Register slot 0 at 0x1000_0000 (code_len > 4096, extends into 0x1000_1xxx).
+        let slot0 = table
+            .register_artifact(&big_a, abi_id, 0x1000_0000)
+            .expect("register big_a");
+        assert_eq!(slot0, 0);
+
+        // Exact same VA overlap rejected (even for same artifact!).
+        assert_eq!(
+            table
+                .register_artifact(&big_a, abi_id, 0x1000_0000)
+                .expect_err("exact overlap")
+                .code(),
+            "E_NSTO_BASE_OVERLAP"
+        );
+
+        // Partial tail overlap at 0x1000_1000 rejected (big_a extends past 0x1000_1000).
+        assert_eq!(
+            table
+                .register_artifact(&small_v1, abi_id, 0x1000_1000)
+                .expect_err("partial tail overlap")
+                .code(),
+            "E_NSTO_BASE_OVERLAP"
+        );
+
+        // Partial head overlap from below: big_b at 0x0FFF_F000 extends into 0x1000_0xxx.
+        assert_eq!(
+            table
+                .register_artifact(&big_b, abi_id, 0x0FFF_F000)
+                .expect_err("partial head overlap")
+                .code(),
+            "E_NSTO_BASE_OVERLAP"
+        );
+
+        // Disjoint registration at 0x1000_2000 succeeds!
+        let slot1 = table
+            .register_artifact(&small_v1, abi_id, 0x1000_2000)
+            .expect("register disjoint small_v1");
+        assert_eq!(slot1, 1);
+
+        // Hot-swap negative controls on slot 1:
+        // 1. Zero address rejected.
+        assert_eq!(
+            table
+                .plan_zero_rebuild_hotswap(1, &small_v2, 0)
+                .expect_err("hotswap zero base")
+                .code(),
+            "E_NSTO_BASE_ADDR_ZERO"
+        );
+        // 2. Unaligned address rejected.
+        assert_eq!(
+            table
+                .plan_zero_rebuild_hotswap(1, &small_v2, 0x2000_0080)
+                .expect_err("hotswap unaligned")
+                .code(),
+            "E_NSTO_BASE_ADDR_UNALIGNED"
+        );
+        // 3. Overflow rejected (`code_len > 4096` at last 4 KiB page overflows `u64`).
+        let big_a_v2 = make_large_x86_artifact("big_a", 5000);
+        assert!(big_a_v2.code_len > NSTO_PAGE_SIZE);
+        assert_eq!(
+            table
+                .plan_zero_rebuild_hotswap(0, &big_a_v2, u64::MAX - (NSTO_PAGE_SIZE - 1))
+                .expect_err("hotswap overflow")
+                .code(),
+            "E_NSTO_BASE_OVERFLOW"
+        );
+        // 4. Aliasing retiring slot 1's own VA (0x1000_2000) rejected!
+        assert_eq!(
+            table
+                .plan_zero_rebuild_hotswap(1, &small_v2, 0x1000_2000)
+                .expect_err("hotswap retiring slot overlap")
+                .code(),
+            "E_NSTO_BASE_OVERLAP"
+        );
+        // 5. Overlapping another active slot (slot 0 at 0x1000_0000 and 0x1000_1000) rejected!
+        assert_eq!(
+            table
+                .plan_zero_rebuild_hotswap(1, &small_v2, 0x1000_0000)
+                .expect_err("hotswap other active slot exact overlap")
+                .code(),
+            "E_NSTO_BASE_OVERLAP"
+        );
+        assert_eq!(
+            table
+                .plan_zero_rebuild_hotswap(1, &small_v2, 0x1000_1000)
+                .expect_err("hotswap other active slot partial overlap")
+                .code(),
+            "E_NSTO_BASE_OVERLAP"
+        );
+
+        // Positive: disjoint hot-swap to 0x1000_3000 succeeds and bumps generation 1 -> 2!
+        let plan = table
+            .plan_zero_rebuild_hotswap(1, &small_v2, 0x1000_3000)
+            .expect("disjoint hotswap plan");
+        assert_eq!(plan.old_generation, 1);
+        assert_eq!(plan.new_generation, 2);
+        let after = table
+            .apply_zero_rebuild_hotswap(&plan, &small_v2)
+            .expect("apply disjoint hotswap");
+        assert_eq!(after, plan.table_blake3_after);
+        assert_eq!(table.slots()[1].generation, 2);
+    }
+
+    #[test]
+    fn p2_2_table_blake3_matches_noble_verify_core_bit_for_bit() {
+        let abi_id = NstoDigest::derive_abi_id(NstoIsa::X86_64Baseline, "parity/v1");
+        let v1 = make_x86_artifact("parity_v1", 2, 0x00FF, 64);
+        let v2 = make_x86_artifact("parity_v2", 4, 0x003F, 32);
+        let other = make_x86_artifact("parity_other", 1, 0x0007, 16);
+
+        let core_v1 = parse_and_verify_nsto(&v1.nsto_bytes).expect("core v1");
+        let core_v2 = parse_and_verify_nsto(&v2.nsto_bytes).expect("core v2");
+        let core_other = parse_and_verify_nsto(&other.nsto_bytes).expect("core other");
+
+        let mut lower_table = ArtifactBaseTable::new();
+        let mut core_table = ArtifactBaseTableCore::new();
+
+        // Empty table parity.
+        assert_eq!(
+            *lower_table.table_blake3().as_bytes(),
+            core_table.table_blake3()
+        );
+
+        // 1-slot parity.
+        let l0 = lower_table
+            .register_artifact(&v1, abi_id, 0x1000_0000)
+            .expect("lower reg 0");
+        let c0 = core_table
+            .register_artifact(0x1000_0000, core_v1)
+            .expect("core reg 0");
+        assert_eq!(l0 as usize, c0);
+        assert_eq!(
+            *lower_table.table_blake3().as_bytes(),
+            core_table.table_blake3()
+        );
+
+        // 2-slot parity.
+        let l1 = lower_table
+            .register_artifact(&other, abi_id, 0x2000_0000)
+            .expect("lower reg 1");
+        let c1 = core_table
+            .register_artifact(0x2000_0000, core_other)
+            .expect("core reg 1");
+        assert_eq!(l1 as usize, c1);
+        assert_eq!(
+            *lower_table.table_blake3().as_bytes(),
+            core_table.table_blake3()
+        );
+
+        // Post-hotswap (generation = 2) parity.
+        let plan = lower_table
+            .plan_zero_rebuild_hotswap(0, &v2, 0x3000_0000)
+            .expect("lower plan");
+        let lower_after = lower_table
+            .apply_zero_rebuild_hotswap(&plan, &v2)
+            .expect("lower apply");
+        let core_gen = core_table
+            .hot_swap_artifact(0, 0x3000_0000, core_v2)
+            .expect("core hotswap");
+        assert_eq!(core_gen, 2);
+        assert_eq!(plan.new_generation, core_gen);
+        assert_eq!(*plan.table_blake3_after.as_bytes(), core_table.table_blake3());
+        assert_eq!(*lower_after.as_bytes(), core_table.table_blake3());
+    }
+
+    #[test]
+    fn p3_2_rip_caller_rejects_code_len_exceeding_positive_base_table_offset() {
+        let dep = make_x86_artifact("p32_dep", 4, 0x00FF, 64);
+        let dep_abi = NstoDigest::derive_abi_id(NstoIsa::X86_64Baseline, "p32/v1");
+        let deps = vec![NstoDepSpec {
+            dep_artifact_blake3: dep.artifact_blake3,
+            dep_abi_id: dep_abi,
+        }];
+        let stubs: Vec<CallerStubSpec> = (0..3)
+            .map(|i| CallerStubSpec {
+                symbol_name: format!("call_slot_{i}"),
+                contract_id: NstoDigest::derive_contract_id(&format!("call_slot_{i}"), "p32/v1"),
+                dep_slot: 0,
+                target_slot_index: i,
+                stack_bound_bytes: 80,
+                cap_mask: 0x00FF,
+            })
+            .collect();
+
+        // Positive: base_table_page_offset = 4096 comfortably exceeds code_len (~128 B).
+        let (ok_art, _) = emit_x86_rip_caller_nsto_artifact(deps.clone(), &stubs, 4096)
+            .expect("caller fits within 4096 B");
+        assert!(ok_art.code_len <= 4096);
+        assert!(ok_art.code_len > 64);
+
+        // Positive: negative base_table_page_offset = -4096 (table mapped before caller RX) allowed.
+        let (neg_art, _) = emit_x86_rip_caller_nsto_artifact(deps.clone(), &stubs, -4096)
+            .expect("negative base_table_page_offset allowed");
+        assert_eq!(neg_art.entries.len(), 3);
+
+        // Negative control 1: positive base_table_page_offset < code_len rejected fail-closed!
+        let err_overlap = emit_x86_rip_caller_nsto_artifact(deps.clone(), &stubs, 64)
+            .expect_err("must reject code_len > base_table_page_offset");
+        assert_eq!(err_overlap.code(), "E_NSTO_CALLER_CODE_OVERLAPS_BASE_TABLE");
+
+        // Negative control 2: exact boundary base_table_page_offset = code_len - 1 rejected fail-closed!
+        let boundary_err = emit_x86_rip_caller_nsto_artifact(
+            deps.clone(),
+            &stubs,
+            (ok_art.code_len - 1) as i32,
+        )
+        .expect_err("must reject code_len == base_table_page_offset + 1");
+        assert_eq!(boundary_err.code(), "E_NSTO_CALLER_CODE_OVERLAPS_BASE_TABLE");
+
+        // Positive boundary: exact base_table_page_offset == code_len succeeds!
+        let (exact_art, _) =
+            emit_x86_rip_caller_nsto_artifact(deps.clone(), &stubs, ok_art.code_len as i32)
+                .expect("exact code_len == base_table_page_offset succeeds");
+        assert_eq!(exact_art.code_len, ok_art.code_len);
+
+        // Negative control 3: base_table_page_offset == 0 rejected fail-closed!
+        let err_zero = emit_x86_rip_caller_nsto_artifact(deps, &stubs, 0)
+            .expect_err("must reject base_table_page_offset == 0");
+        assert_eq!(err_zero.code(), "E_NSTO_CALLER_CODE_OVERLAPS_BASE_TABLE");
+    }
 }
