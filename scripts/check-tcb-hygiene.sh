@@ -11,6 +11,9 @@
 #   8. Zero synthetic `independent_kernel_verified: true` in untrusted `crates/noble-lower/src/`.
 #   9. Rule-size ratchet: `AGENTS.md` <= 22,000 bytes.
 #  10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling).
+#  11. Zero-POSIX Core & Freestanding C99 enforcement.
+#  12. JavaScript stop-adding ratchet & website-closure containment (`<= 29` tracked `.mjs` files).
+#  13. Hardcoded `/nix/store/<hash>-...` pure-sandbox anti-regression ratchet across `crates/**/*.rs`.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -89,7 +92,7 @@ if grep -rnE '^[[:space:]]*#\[allow\(' \
   2>/dev/null; then
   fail "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
 else
-  pass "1/12 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
+  pass "1/13 Zero #[allow(...)] attributes in hardened TCB/compiler Rust modules"
 fi
 
 # 2. Every Rust crate root must declare #![forbid(unsafe_code)]
@@ -103,7 +106,7 @@ done
 if [ "$MISSING_FORBID" -ne 0 ]; then
   fail "Missing #![forbid(unsafe_code)] in workspace crate root"
 else
-  pass "2/12 All workspace crate roots enforce #![forbid(unsafe_code)]"
+  pass "2/13 All workspace crate roots enforce #![forbid(unsafe_code)]"
 fi
 
 # 3. Zero Deserialize on in-memory proof witness types (fail-closed: scanner errors fail check)
@@ -132,14 +135,14 @@ if [ "$DESER_EXIT" -ne 0 ]; then
   [ -n "$DESER_HITS" ] && echo "$DESER_HITS" >&2
   fail "Proof-witness Deserialize scan failed (exit=$DESER_EXIT)"
 else
-  pass "3/12 Zero Deserialize derives on proof-witness types"
+  pass "3/13 Zero Deserialize derives on proof-witness types"
 fi
 
 # 4. Zero innerHTML / outerHTML / insertAdjacentHTML in /join/ peer UI
 if grep -rnE '\.(innerHTML|outerHTML)\s*=|insertAdjacentHTML\s*\(' tools/noble-wasm-unikernel/join/ 2>/dev/null; then
   fail "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/"
 else
-  pass "4/12 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
+  pass "4/13 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI"
 fi
 
 # 5. Loopback-only guard in crates/noble-workflow-tools/src/sandbox.rs + zero committed .olean files
@@ -149,7 +152,7 @@ if [ "$OLEANS" -ne 0 ]; then
 elif ! grep -q 'E_WAN_LOOPBACK_ONLY' crates/noble-workflow-tools/src/sandbox.rs 2>/dev/null; then
   fail "Missing E_WAN_LOOPBACK_ONLY guard in crates/noble-workflow-tools/src/sandbox.rs"
 else
-  pass "5/12 Loopback-only WAN guard active & 0 .olean files in proofs/"
+  pass "5/13 Loopback-only WAN guard active & 0 .olean files in proofs/"
 fi
 
 # 6. Zero non-comment sorry / admit / native_decide / bv_decide in canonical Lean proofs (fail-closed)
@@ -264,12 +267,12 @@ if [ "$LEAN_EXIT" -ne 0 ]; then
   [ -n "$LEAN_HITS" ] && echo "$LEAN_HITS" >&2
   fail "Canonical Lean sorry/admit/native_decide/bv_decide scan failed (exit=$LEAN_EXIT)"
 else
-  pass "6/12 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
+  pass "6/13 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
 fi
 
 # 7. Mneme vault hygiene gate (zero host-local paths)
 if ./scripts/sync-mneme-vault.sh --check-hygiene-only >/dev/null 2>&1; then
-  pass "7/12 Mneme vault hygiene gate clean"
+  pass "7/13 Mneme vault hygiene gate clean"
 else
   fail "Mneme vault hygiene gate failed"
 fi
@@ -278,7 +281,7 @@ fi
 if grep -rnE 'independent_kernel_verified\s*:\s*true' crates/noble-lower/src/ crates/noble-research/src/ 2>/dev/null; then
   fail "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true"
 else
-  pass "8/12 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
+  pass "8/13 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
 fi
 
 # 9. Rule-size ratchet: AGENTS.md MUST stay <= 22,000 bytes (below Antigravity's 24,000-byte silent truncation cliff)
@@ -286,7 +289,7 @@ AGENTS_BYTES=$(wc -c < AGENTS.md | tr -d '[:space:]')
 if [ "$AGENTS_BYTES" -gt 22000 ]; then
   fail "AGENTS.md is ${AGENTS_BYTES} bytes (> 22,000-byte ratchet limit; trim or split long reference docs into docs/)"
 else
-  pass "9/12 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
+  pass "9/13 AGENTS.md rule-size ratchet clean (${AGENTS_BYTES} <= 22,000 bytes)"
 fi
 
 # 10. Downward production-LOC ceiling ratchet on `crates/noble-pcc/src/` (one-way TCB shrinkage ceiling;
@@ -451,7 +454,7 @@ if [ "$PCC_LOC_EXIT" -ne 0 ]; then
   [ -n "$PCC_LOC_SUMMARY" ] && echo "  $PCC_LOC_SUMMARY" >&2
   fail "noble-pcc production-LOC ceiling ratchet exceeded (exit=$PCC_LOC_EXIT; ceiling=${PCC_LOC_CEILING})"
 else
-  pass "10/12 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
+  pass "10/13 noble-pcc production-LOC ceiling ratchet clean (${PCC_LOC_SUMMARY})"
 fi
 
 # 11. Zero-POSIX Core & Freestanding C99 enforcement (Wave 24):
@@ -563,10 +566,10 @@ else
       if [ "$FS_OK" -ne 1 ]; then
         fail "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
       else
-        pass "11/12 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
+        pass "11/13 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
       fi
     else
-      pass "11/12 Zero-POSIX core source/header/tree ban clean"
+      pass "11/13 Zero-POSIX core source/header/tree ban clean"
     fi
   fi
 fi
@@ -606,7 +609,180 @@ PY
 if [ "$MJS_EXIT" -ne 0 ]; then
   fail "JavaScript stop-adding / website-closure ratchet failed (exit=$MJS_EXIT)"
 else
-  pass "12/12 JavaScript stop-adding & website-closure ratchet clean (${MJS_SUMMARY})"
+  pass "12/13 JavaScript stop-adding & website-closure ratchet clean (${MJS_SUMMARY})"
+fi
+
+# 13. Hardcoded `/nix/store/<hash>-...` pure-sandbox anti-regression ratchet across `crates/**/*.rs` (Wave 53):
+#     - Unconditionally bans host-specific POSIX/coreutils/shell `/nix/store/` paths anywhere in `crates/`
+#       (use PATH or env vars so pure Nix sandboxes never fail with ENOENT).
+#     - Enforces zero hardcoded `/nix/store/<hash>-...` literals in `crates/noble-pcc/src/` (all pins come from
+#       `pins/verifier-toolchain.json` via `build.rs`).
+#     - Locks down all existing legacy/pinned-toolchain `/nix/store/<hash>-...` literals behind an explicit
+#       per-file count ratchet so NO new file and NO count increase can silently break pure-sandbox builds.
+NIX_STORE_EXIT=0
+NIX_STORE_SUMMARY=$(python3 - <<'PY'
+import glob, re, sys
+
+# Strip Rust // line comments and nested /* ... */ block comments while preserving string literals.
+def strip_rust_comments(src: str) -> str:
+    n = len(src)
+    out = []
+    i = 0
+    while i < n:
+        ch = src[i]
+        if ch == '/' and i + 1 < n and src[i + 1] == '/':
+            while i < n and src[i] != '\n':
+                i += 1
+            continue
+        if ch == '/' and i + 1 < n and src[i + 1] == '*':
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == '/' and i + 1 < n and src[i + 1] == '*':
+                    depth += 1
+                    i += 2
+                elif src[i] == '*' and i + 1 < n and src[i + 1] == '/':
+                    depth -= 1
+                    i += 2
+                else:
+                    if src[i] == '\n':
+                        out.append('\n')
+                    i += 1
+            continue
+        if ch == 'r' or (ch == 'b' and i + 1 < n and src[i + 1] == 'r'):
+            j = i + (2 if ch == 'b' else 1)
+            hashes = 0
+            while j < n and src[j] == '#':
+                hashes += 1
+                j += 1
+            if j < n and src[j] == '"' and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == '_')):
+                end_seq = '"' + ('#' * hashes)
+                end_pos = src.find(end_seq, j + 1)
+                stop = n if end_pos == -1 else end_pos + len(end_seq)
+                out.append(src[i:stop])
+                i = stop
+                continue
+        if ch == '"':
+            j = i + 1
+            while j < n:
+                if src[j] == '\\' and j + 1 < n:
+                    j += 2
+                elif src[j] == '"':
+                    j += 1
+                    break
+                else:
+                    j += 1
+            out.append(src[i:j])
+            i = j
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+# Explicit downward-only allowlist of existing pinned-toolchain / legacy-fallback files and max hit counts.
+# Do NOT add new entries or bump counts; prefer env vars (`NOBLE_*_BIN`), `PATH`, or `pins/*.json`.
+ALLOWLIST_MAX_COUNTS = {
+    "crates/noble-ci-gates/src/full_parser_refinement.rs": 1,
+    "crates/noble-lower/src/build_ffi.rs": 3,
+    "crates/noble-lower/src/certify_pipeline.rs": 12,
+    "crates/noble-lower/src/lower_noble_native.rs": 3,
+    "crates/noble-lower/src/package_so.rs": 2,
+    "crates/noble-lower/src/store_world_regalloc.rs": 2,
+    "crates/noble-lower/src/store_world_superopt.rs": 3,
+    "crates/noble-lower/src/unikernel.rs": 2,
+    "crates/noble-lower/src/unikernel_blk.rs": 2,
+    "crates/noble-lower/src/unikernel_mesh.rs": 2,
+    "crates/noble-lower/src/unikernel_net.rs": 1,
+    "crates/noble-lower/src/unikernel_os.rs": 1,
+    "crates/noble-lower/src/unikernel_resp.rs": 2,
+    "crates/noble-lower/tests/aarch64_typed_differential.rs": 1,
+    "crates/noble-lower/tests/superopt_crypto_bench.rs": 2,
+    "crates/noble-lower/tests/x86_typed_differential.rs": 1,
+    "crates/noble-pcc/tests/blake3_fast_byte_proof.rs": 1,
+    "crates/noble-pcc/tests/bounded_break_e2e_proof.rs": 1,
+    "crates/noble-pcc/tests/chacha20_simd_byte_proof.rs": 1,
+    "crates/noble-pcc/tests/checkfree_csr_bfs_e2e_proof.rs": 2,
+    "crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs": 1,
+    "crates/noble-pcc/tests/e2e_connected_chain.rs": 1,
+    "crates/noble-pcc/tests/mldsa87_option_b_proof.rs": 1,
+    "crates/noble-pcc/tests/mlkem1024_option_b_proof.rs": 1,
+    "crates/noble-pcc/tests/ntt_avx2_simd_byte_proof.rs": 2,
+    "crates/noble-pcc/tests/ntt_fast_regalloc_byte_proof.rs": 2,
+    "crates/noble-pcc/tests/option_b_delta_cache.rs": 1,
+    "crates/noble-pcc/tests/option_b_streaming_ndjson.rs": 1,
+    "crates/noble-pcc/tests/packed_relptr_e2e_proof.rs": 1,
+    "crates/noble-pcc/tests/poly1305_fast_byte_proof.rs": 1,
+    "crates/noble-pcc/tests/reflective_parse_byte_proof.rs": 1,
+    "crates/noble-pcc/tests/sha3_keccak_fast_byte_proof.rs": 1,
+    "crates/noble-pcc/tests/whole_protocol_crypto_byte_proof.rs": 1,
+    "crates/noble-research/src/certify.rs": 1,
+    "crates/noble-research/src/lsp_server.rs": 2,
+    "crates/noble-research/tests/rewrite_trace_gate.rs": 1,
+    "crates/noble-tools/src/crypto_so.rs": 2,
+    "crates/noble-tools/src/release_bundle.rs": 4,
+    "crates/noble-verify-core/src/lean_kernel_nostd.rs": 1,
+    "crates/noble-verify-core/src/option_b_dag.rs": 1,
+    "crates/noble-verify-core/tests/binary_delta_bench.rs": 1,
+    "crates/noble-workflow-tools/examples/ecp5_spatial_bench.rs": 8,
+    "crates/noble-workflow-tools/src/ecp5_bench.rs": 8,
+    "crates/noble-workflow-tools/src/proof_oracle.rs": 1,
+    "crates/noble-workflow-tools/src/rsi_factory.rs": 2,
+    "crates/noble-workflow-tools/src/rtl_lap.rs": 1,
+}
+
+store_path_re = re.compile(r'/nix/store/[0-9a-z]{32}-[A-Za-z0-9._+-]+(?:/[A-Za-z0-9._+/=-]*)?')
+forbidden_posix_re = re.compile(
+    r'coreutils|/bin/(sleep|sh|bash|env|cat|true|false|ls|rm|cp|mv|mkdir|chmod)\b'
+)
+
+paths = sorted(glob.glob("crates/**/*.rs", recursive=True))
+if not paths:
+    sys.stderr.write("ERROR: no Rust source files matched under crates/\n")
+    sys.exit(2)
+
+errors = []
+total_hits = 0
+matched_files = 0
+for path in paths:
+    code = strip_rust_comments(open(path, encoding="utf-8").read())
+    matches = store_path_re.findall(code)
+    if not matches:
+        continue
+    matched_files += 1
+    total_hits += len(matches)
+    for hit in matches:
+        if forbidden_posix_re.search(hit):
+            errors.append(
+                f"{path}: forbidden hardcoded POSIX/coreutils Nix store path `{hit}` (use PATH instead)"
+            )
+    if path.startswith("crates/noble-pcc/src/"):
+        errors.append(
+            f"{path}: forbidden hardcoded /nix/store/<hash>-... in TCB crates/noble-pcc/src/ (read pins/verifier-toolchain.json via build.rs)"
+        )
+    elif path not in ALLOWLIST_MAX_COUNTS:
+        errors.append(
+            f"{path}: {len(matches)} new hardcoded /nix/store/<hash>-... literal(s) outside allowlist (first: `{matches[0]}`); use env vars or PATH"
+        )
+    elif len(matches) > ALLOWLIST_MAX_COUNTS[path]:
+        errors.append(
+            f"{path}: hardcoded /nix/store/<hash>-... count increased ({len(matches)} > ceiling {ALLOWLIST_MAX_COUNTS[path]}); use env vars or PATH"
+        )
+
+if errors:
+    for e in errors:
+        sys.stderr.write(f"E_HARDCODED_NIX_STORE: {e}\n")
+    sys.exit(1)
+
+print(
+    f"0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, "
+    f"0 POSIX/coreutils store paths ({total_hits} <= {sum(ALLOWLIST_MAX_COUNTS.values())} legacy/pinned hits across {matched_files}/{len(ALLOWLIST_MAX_COUNTS)} allowlisted files)"
+)
+PY
+) || NIX_STORE_EXIT=$?
+if [ "$NIX_STORE_EXIT" -ne 0 ]; then
+  fail "Hardcoded /nix/store/ pure-sandbox ratchet failed (exit=$NIX_STORE_EXIT)"
+else
+  pass "13/13 Hardcoded /nix/store/ pure-sandbox ratchet clean (${NIX_STORE_SUMMARY})"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
