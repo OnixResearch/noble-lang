@@ -2,16 +2,15 @@
 //! Canonical Cross-Language `.npkg` Conformance Vector Runner v1 (`noble-witness-check`).
 //!
 //! Executes `tests/npkg-conformance-v1/conformance_vectors.json` against hosted
-//! `noble_witness_check::npkg::{parse_pinned_spec_manifest_json, verify_npkg_bytes_with_policy}`.
-//! Verifies all applicable vectors AND explicitly checks every documented cross-verifier
-//! divergence (`D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS`, `D2_WITNESS_CHECK_V1_ONLY_NO_NFAT`)
-//! so all 27 vectors in the canonical suite are exercised deterministically.
+//! `noble_witness_check::npkg::{parse_pinned_spec_manifest_json, verify_npkg_bytes_with_policy_for_isa}`.
+//! Enforces ZERO cross-verifier divergences: 100% of vectors in the canonical suite MUST apply
+//! directly with `known_divergences == []` and empty `verifier_divergences`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_witness_check::npkg::{
-    parse_pinned_spec_manifest_json, verify_npkg_bytes_with_policy, NpkgAuthPolicy,
+    parse_pinned_spec_manifest_json, verify_npkg_bytes_with_policy_for_isa, NpkgAuthPolicy,
     NpkgReplayPolicy, NpkgVerifyPolicyRequest, NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
     NPKG_STATIC_UNREPLAYED_STATUS,
 };
@@ -61,6 +60,33 @@ fn apply_mutation(mut data: Vec<u8>, mutation: &serde_json::Value, id: &str) -> 
             data[480..512].copy_from_slice(&hdr_b3);
             data
         }
+        "overwrite_metadata_rehash" => {
+            let meta_off = usize::try_from(u64::from_le_bytes(
+                data[160..168].try_into().expect("meta_off"),
+            ))
+            .expect("usize");
+            let meta_len = usize::try_from(u64::from_le_bytes(
+                data[168..176].try_into().expect("meta_len"),
+            ))
+            .expect("usize");
+            let replacement = mutation["metadata_json"]
+                .as_str()
+                .expect("metadata_json")
+                .as_bytes();
+            assert!(
+                replacement.len() <= meta_len,
+                "{id}: replacement metadata ({} B) exceeds section ({meta_len} B)",
+                replacement.len()
+            );
+            let mut padded = vec![b' '; meta_len];
+            padded[..replacement.len()].copy_from_slice(replacement);
+            data[meta_off..meta_off + meta_len].copy_from_slice(&padded);
+            let meta_b3 = *blake3::hash(&data[meta_off..meta_off + meta_len]).as_bytes();
+            data[288..320].copy_from_slice(&meta_b3);
+            let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+            data[480..512].copy_from_slice(&hdr_b3);
+            data
+        }
         "truncate" => {
             let new_len = usize::try_from(mutation["len"].as_u64().expect("len")).expect("usize");
             data.truncate(new_len);
@@ -85,15 +111,20 @@ fn error_code_matches_class(code: &str, class: &str) -> bool {
     match class {
         "section_hash_mismatch" => code == "E_NPKG_SECTION_HASH_MISMATCH",
         "header_hash_mismatch" => code == "E_NPKG_HEADER_HASH_MISMATCH",
+        "slice_hash_mismatch" => code == "E_NPKG_SLICE_HASH_MISMATCH",
         "v1_manifest_rejected" => code == "E_NPKG_PINNED_SPEC_V1_REJECTED",
         "symbol_bijection_mismatch" => code == "E_NPKG_PINNED_SPEC_MISSING",
         "pin_offset_mismatch" => code == "E_NPKG_PINNED_ARTIFACT_MISMATCH",
         "pin_artifact_mismatch" => code == "E_NPKG_PINNED_ARTIFACT_MISMATCH",
         "pin_spec_id_mismatch" => code == "E_NPKG_PINNED_SPEC_MISMATCH",
+        "target_isa_required" => code == "E_NPKG_TARGET_ISA_REQUIRED",
+        "isa_slice_not_found" => code == "E_NPKG_ISA_SLICE_NOT_FOUND",
         "unpinned_symbol_lookup" => code == "E_NPKG_UNPINNED_SYMBOL",
         "witness_missing" => code == "E_NPKG_PINNED_SPEC_MISSING",
+        "unexpected_witness" => code == "E_NPKG_UNEXPECTED_WITNESS",
         "witness_hash_mismatch" => code == "E_NPKG_PINNED_SPEC_MISMATCH",
         "duplicate_json_key" => code == "E_WITNESS_DUPLICATE_JSON_KEY",
+        "metadata_id_mismatch" => code == "E_NPKG_METADATA_ID_MISMATCH",
         "too_short" => code == "E_NPKG_TOO_SHORT",
         "length_mismatch" => code == "E_NPKG_LENGTH_MISMATCH",
         "bad_magic" => code == "E_NPKG_BAD_MAGIC",
@@ -105,16 +136,20 @@ fn error_code_matches_class(code: &str, class: &str) -> bool {
 fn verify_one(
     npkg_bytes: &[u8],
     manifest_json: &str,
+    target_isa: Option<&str>,
     post_auth_lookup_symbol: Option<&str>,
 ) -> Result<(), WitnessCheckError> {
     let policy = parse_pinned_spec_manifest_json(manifest_json)?;
-    let witness = verify_npkg_bytes_with_policy(&NpkgVerifyPolicyRequest {
-        npkg_bytes,
-        auth: NpkgAuthPolicy::PinnedSpecZeroKey(&policy),
-        manifest_override_json: None,
-        symbol_receipts_override_json: None,
-        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
-    })?;
+    let witness = verify_npkg_bytes_with_policy_for_isa(
+        &NpkgVerifyPolicyRequest {
+            npkg_bytes,
+            auth: NpkgAuthPolicy::PinnedSpecZeroKey(&policy),
+            manifest_override_json: None,
+            symbol_receipts_override_json: None,
+            replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+        },
+        target_isa,
+    )?;
 
     // Honest Vault #37 / SCOPE_CARD invariants on every accepted keyless package:
     assert_eq!(witness.status(), NPKG_STATIC_UNREPLAYED_STATUS);
@@ -153,12 +188,19 @@ fn canonical_npkg_conformance_v1_witness_check() {
         .expect("read conformance_vectors.json");
     let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse conformance_vectors.json");
     assert_eq!(doc["schema"].as_str(), Some(EXPECTED_SCHEMA));
+    assert_eq!(
+        doc["known_divergences"]
+            .as_array()
+            .expect("known_divergences array")
+            .len(),
+        0,
+        "Wave 52 zero-divergence ratchet: known_divergences MUST be empty"
+    );
 
     let vectors = doc["vectors"].as_array().expect("vectors array");
-    assert!(vectors.len() >= 20, "must have >= 20 conformance vectors");
+    assert!(vectors.len() >= 25, "must have >= 25 conformance vectors");
 
     let mut applicable_ran = 0usize;
-    let mut divergence_checked = 0usize;
 
     for v in vectors {
         let id = v["id"].as_str().expect("id");
@@ -167,11 +209,16 @@ fn canonical_npkg_conformance_v1_witness_check() {
             .expect("applicable_verifiers")
             .iter()
             .any(|item| item.as_str() == Some(VERIFIER_ID));
-        let div = v["verifier_divergences"].get(VERIFIER_ID);
-
+        let div_map = v["verifier_divergences"]
+            .as_object()
+            .expect("verifier_divergences object");
         assert!(
-            applicable || div.is_some(),
-            "{id}: every vector must be either applicable to {VERIFIER_ID} or explicitly accounted in verifier_divergences"
+            div_map.is_empty(),
+            "{id}: zero-divergence ratchet requires empty verifier_divergences"
+        );
+        assert!(
+            applicable,
+            "{id}: every vector in the canonical suite MUST apply directly to {VERIFIER_ID}"
         );
 
         let npkg_rel = v["npkg_file"].as_str().expect("npkg_file");
@@ -179,44 +226,27 @@ fn canonical_npkg_conformance_v1_witness_check() {
         let base_bytes = fs::read(root.join(npkg_rel)).expect("read npkg fixture");
         let npkg_bytes = apply_mutation(base_bytes, &v["mutation"], id);
         let manifest_json = fs::read_to_string(root.join(manifest_rel)).expect("read manifest");
+        let target_isa = v["target_isa"].as_str();
         let lookup_sym = v["post_auth_lookup_symbol"].as_str();
 
-        let outcome = verify_one(&npkg_bytes, &manifest_json, lookup_sym);
+        let outcome = verify_one(&npkg_bytes, &manifest_json, target_isa, lookup_sym);
 
-        if applicable {
-            applicable_ran = applicable_ran.saturating_add(1);
-            let expected_accept = v["expected_accept"].as_bool().expect("expected_accept");
-            if expected_accept {
-                outcome.unwrap_or_else(|e| {
-                    panic!("{id}: noble-witness-check unexpectedly rejected valid vector: {e}")
-                });
-            } else {
-                let err = outcome.expect_err(&format!(
-                    "{id}: noble-witness-check MUST reject adversarial vector"
-                ));
-                let want_class = v["expected_error_class"]
-                    .as_str()
-                    .expect("expected_error_class");
-                assert!(
-                    error_code_matches_class(err.code, want_class),
-                    "{id}: got error `{}` ({}), expected class `{want_class}`",
-                    err.code,
-                    err.message
-                );
-            }
-        } else if let Some(div_obj) = div {
-            divergence_checked = divergence_checked.saturating_add(1);
-            let obs_accept = div_obj["observed_accept"].as_bool().expect("observed_accept");
-            assert!(!obs_accept, "{id}: expected divergent rejection for {VERIFIER_ID}");
+        applicable_ran = applicable_ran.saturating_add(1);
+        let expected_accept = v["expected_accept"].as_bool().expect("expected_accept");
+        if expected_accept {
+            outcome.unwrap_or_else(|e| {
+                panic!("{id}: noble-witness-check unexpectedly rejected valid vector: {e}")
+            });
+        } else {
             let err = outcome.expect_err(&format!(
-                "{id}: expected documented divergence rejection on {VERIFIER_ID}"
+                "{id}: noble-witness-check MUST reject adversarial vector"
             ));
-            let obs_class = div_obj["observed_error_class"]
+            let want_class = v["expected_error_class"]
                 .as_str()
-                .expect("observed_error_class");
+                .expect("expected_error_class");
             assert!(
-                error_code_matches_class(err.code, obs_class),
-                "{id}: divergence got `{}` ({}), expected class `{obs_class}`",
+                error_code_matches_class(err.code, want_class),
+                "{id}: got error `{}` ({}), expected class `{want_class}`",
                 err.code,
                 err.message
             );
@@ -224,10 +254,68 @@ fn canonical_npkg_conformance_v1_witness_check() {
     }
 
     assert_eq!(
-        applicable_ran + divergence_checked,
+        applicable_ran,
         vectors.len(),
-        "all {} conformance vectors must be accounted for",
+        "100% of {} conformance vectors must pass directly on {VERIFIER_ID} with 0 divergences",
         vectors.len()
     );
-    assert!(applicable_ran >= 20, "expected >= 20 direct witness-check vectors, ran {applicable_ran}");
+}
+
+#[test]
+fn verify_npkg_cli_supports_fat_multi_isa_target_isa_flag() {
+    let root = suite_root();
+    let npkg_path = root.join("fixtures/v2_fat_multi_isa.npkg");
+    let manifest_x86 = root.join("manifests/v2_fat_x86_64_valid.json");
+    let manifest_arm = root.join("manifests/v2_fat_aarch64_valid.json");
+
+    // 1. Omitting --target-isa on fat multi-ISA .npkg fails closed with E_NPKG_TARGET_ISA_REQUIRED.
+    let err_missing = noble_witness_check::run_verify_npkg_cli(&[
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        "--pinned-spec-manifest".to_string(),
+        manifest_x86.to_string_lossy().into_owned(),
+    ])
+    .expect_err("fat .npkg without --target-isa must fail closed");
+    assert_eq!(err_missing.code, "E_NPKG_TARGET_ISA_REQUIRED");
+
+    // 2. Nonexistent --target-isa fails closed with E_NPKG_ISA_SLICE_NOT_FOUND.
+    let err_nonexistent = noble_witness_check::run_verify_npkg_cli(&[
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        "--target-isa".to_string(),
+        "wasm32".to_string(),
+        "--pinned-spec-manifest".to_string(),
+        manifest_x86.to_string_lossy().into_owned(),
+    ])
+    .expect_err("nonexistent --target-isa must fail closed");
+    assert_eq!(err_nonexistent.code, "E_NPKG_ISA_SLICE_NOT_FOUND");
+
+    // 3. Explicit --target-isa x86_64-baseline and aarch64-neon both authenticate cleanly.
+    let w_x86 = noble_witness_check::run_verify_npkg_cli(&[
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        "--target-isa".to_string(),
+        "x86_64-baseline".to_string(),
+        "--pinned-spec-manifest".to_string(),
+        manifest_x86.to_string_lossy().into_owned(),
+    ])
+    .expect("fat x86_64-baseline CLI verification must succeed");
+    assert!(w_x86.authenticated());
+    assert!(!w_x86.admitted());
+    assert!(!w_x86.verified());
+    assert_eq!(w_x86.target_isa(), Some("x86_64-baseline"));
+
+    let w_arm = noble_witness_check::run_verify_npkg_cli(&[
+        "--npkg".to_string(),
+        npkg_path.to_string_lossy().into_owned(),
+        "--target-isa".to_string(),
+        "aarch64-neon".to_string(),
+        "--pinned-spec-manifest".to_string(),
+        manifest_arm.to_string_lossy().into_owned(),
+    ])
+    .expect("fat aarch64-neon CLI verification must succeed");
+    assert!(w_arm.authenticated());
+    assert!(!w_arm.admitted());
+    assert!(!w_arm.verified());
+    assert_eq!(w_arm.target_isa(), Some("aarch64-neon"));
 }

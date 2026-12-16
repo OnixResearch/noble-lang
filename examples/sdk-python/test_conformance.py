@@ -36,10 +36,17 @@ ERROR_CLASS_TO_CODES: Dict[str, Tuple[str, ...]] = {
     "pin_artifact_mismatch": ("E_NPKG_PIN_MISMATCH",),
     "pin_spec_id_mismatch": ("E_NPKG_PIN_MISMATCH",),
     "target_isa_required": ("E_NPKG_TARGET_ISA_REQUIRED",),
+    "isa_slice_not_found": ("E_NPKG_ISA_SLICE_NOT_FOUND",),
     "unpinned_symbol_lookup": ("E_NPKG_UNPINNED_SYMBOL",),
     "witness_missing": ("E_NPKG_WITNESS_MISSING",),
+    "unexpected_witness": ("E_NPKG_UNEXPECTED_WITNESS",),
     "witness_hash_mismatch": ("E_NPKG_WITNESS_HASH_MISMATCH",),
-    "duplicate_json_key": ("E_NPKG_MANIFEST_DUPLICATE_KEY",),
+    "duplicate_json_key": (
+        "E_NPKG_MANIFEST_DUPLICATE_KEY",
+        "E_NPKG_METADATA_DUPLICATE_KEY",
+        "E_NPKG_WITNESS_DUPLICATE_KEY",
+    ),
+    "metadata_id_mismatch": ("E_NPKG_METADATA_ID_MISMATCH",),
     "too_short": ("E_NPKG_TOO_SHORT",),
     "length_mismatch": ("E_NPKG_LENGTH_MISMATCH",),
     "bad_magic": ("E_NPKG_BAD_MAGIC",),
@@ -63,6 +70,15 @@ def apply_mutation(base: bytes, mutation: Optional[Dict[str, Any]], vec_id: str)
         data[320:352] = pay_b3
         data[480:512] = sdk.blake3_256(data[: sdk.NPKG_HEADER_HASH_COVERED])
         return bytes(data)
+    if kind == "overwrite_metadata_rehash":
+        meta_off, meta_len = struct.unpack_from("<QQ", data, 160)
+        replacement = mutation["metadata_json"].encode("utf-8")
+        assert len(replacement) <= meta_len, f"{vec_id}: replacement metadata exceeds section"
+        padded = replacement + (b" " * (meta_len - len(replacement)))
+        data[meta_off : meta_off + meta_len] = padded
+        data[288:320] = sdk.blake3_256(padded)
+        data[480:512] = sdk.blake3_256(data[: sdk.NPKG_HEADER_HASH_COVERED])
+        return bytes(data)
     if kind == "truncate":
         return bytes(data[: mutation["len"]])
     if kind == "append_hex":
@@ -80,19 +96,27 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
     def test_all_canonical_vectors(self) -> None:
         doc = json.loads((SUITE_ROOT / "conformance_vectors.json").read_text(encoding="utf-8"))
         self.assertEqual(doc["schema"], EXPECTED_SCHEMA)
+        self.assertEqual(
+            doc["known_divergences"],
+            [],
+            "Wave 52 zero-divergence ratchet: known_divergences MUST be empty",
+        )
         vectors = doc["vectors"]
-        self.assertGreaterEqual(len(vectors), 20)
+        self.assertGreaterEqual(len(vectors), 25)
 
         applicable_ran = 0
-        divergence_checked = 0
 
         for vec in vectors:
             vec_id = vec["id"]
-            applies = VERIFIER_ID in vec["applicable_verifiers"]
-            div = vec["verifier_divergences"].get(VERIFIER_ID)
-            self.assertTrue(
-                applies or div is not None,
-                f"{vec_id}: vector must apply to {VERIFIER_ID} or record an explicit divergence",
+            self.assertEqual(
+                vec["verifier_divergences"],
+                {},
+                f"{vec_id}: zero-divergence ratchet requires empty verifier_divergences",
+            )
+            self.assertIn(
+                VERIFIER_ID,
+                vec["applicable_verifiers"],
+                f"{vec_id}: every vector must apply directly to {VERIFIER_ID}",
             )
 
             base_bytes = (SUITE_ROOT / vec["npkg_file"]).read_bytes()
@@ -101,60 +125,44 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
             target_isa = vec["target_isa"]
             lookup_sym = vec["post_auth_lookup_symbol"]
 
-            if applies:
-                applicable_ran += 1
-                expected_accept = vec["expected_accept"]
-                if expected_accept:
-                    auth = sdk.verify_npkg_with_pinned_manifest(
-                        npkg_bytes, manifest_json, target_isa=target_isa
-                    )
-                    self.assertEqual(auth.trust_level, "authenticated_pinned_code", vec_id)
-                    self.assertFalse(auth.lean_proof_replayed, vec_id)
-                    self.assertEqual(auth.manifest_schema, sdk.SCHEMA_PINNED_SPEC_MANIFEST_V2, vec_id)
-                else:
-                    want_codes = ERROR_CLASS_TO_CODES[vec["expected_error_class"]]
-                    with self.assertRaises(sdk.NpkgError, msg=f"{vec_id} must reject") as ctx:
-                        if lookup_sym is not None:
-                            if platform.machine().lower() in ("x86_64", "amd64"):
-                                with sdk.load_verified_npkg(
-                                    npkg_bytes, manifest_json, target_isa=target_isa
-                                ) as mod:
-                                    mod.get_cfunc(lookup_sym, ctypes.c_uint32, [])
-                            else:
-                                auth = sdk.verify_npkg_with_pinned_manifest(
-                                    npkg_bytes, manifest_json, target_isa=target_isa
-                                )
-                                if lookup_sym not in auth.pinned_symbols:
-                                    raise sdk.NpkgError(
-                                        "E_NPKG_UNPINNED_SYMBOL",
-                                        f"symbol `{lookup_sym}` not pinned",
-                                    )
+            applicable_ran += 1
+            expected_accept = vec["expected_accept"]
+            if expected_accept:
+                auth = sdk.verify_npkg_with_pinned_manifest(
+                    npkg_bytes, manifest_json, target_isa=target_isa
+                )
+                self.assertEqual(auth.trust_level, "authenticated_pinned_code", vec_id)
+                self.assertFalse(auth.lean_proof_replayed, vec_id)
+                self.assertEqual(auth.manifest_schema, sdk.SCHEMA_PINNED_SPEC_MANIFEST_V2, vec_id)
+            else:
+                want_codes = ERROR_CLASS_TO_CODES[vec["expected_error_class"]]
+                with self.assertRaises(sdk.NpkgError, msg=f"{vec_id} must reject") as ctx:
+                    if lookup_sym is not None:
+                        if platform.machine().lower() in ("x86_64", "amd64"):
+                            with sdk.load_verified_npkg(
+                                npkg_bytes, manifest_json, target_isa=target_isa
+                            ) as mod:
+                                mod.get_cfunc(lookup_sym, ctypes.c_uint32, [])
                         else:
-                            sdk.verify_npkg_with_pinned_manifest(
+                            auth = sdk.verify_npkg_with_pinned_manifest(
                                 npkg_bytes, manifest_json, target_isa=target_isa
                             )
-                    self.assertIn(
-                        ctx.exception.code,
-                        want_codes,
-                        f"{vec_id}: got {ctx.exception.code} ({ctx.exception.message}), want {want_codes}",
-                    )
-            else:
-                assert div is not None
-                divergence_checked += 1
-                self.assertFalse(div["observed_accept"], vec_id)
-                want_codes = ERROR_CLASS_TO_CODES[div["observed_error_class"]]
-                with self.assertRaises(sdk.NpkgError, msg=f"{vec_id} divergence must reject") as ctx:
-                    sdk.verify_npkg_with_pinned_manifest(
-                        npkg_bytes, manifest_json, target_isa=target_isa
-                    )
+                            if lookup_sym not in auth.pinned_symbols:
+                                raise sdk.NpkgError(
+                                    "E_NPKG_UNPINNED_SYMBOL",
+                                    f"symbol `{lookup_sym}` not pinned",
+                                )
+                    else:
+                        sdk.verify_npkg_with_pinned_manifest(
+                            npkg_bytes, manifest_json, target_isa=target_isa
+                        )
                 self.assertIn(
                     ctx.exception.code,
                     want_codes,
-                    f"{vec_id}: divergence got {ctx.exception.code}, want {want_codes}",
+                    f"{vec_id}: got {ctx.exception.code} ({ctx.exception.message}), want {want_codes}",
                 )
 
-        self.assertEqual(applicable_ran + divergence_checked, len(vectors))
-        self.assertGreaterEqual(applicable_ran, 25)
+        self.assertEqual(applicable_ran, len(vectors))
 
 
 if __name__ == "__main__":

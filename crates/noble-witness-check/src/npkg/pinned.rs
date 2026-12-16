@@ -57,10 +57,17 @@ impl PinnedSpecPolicy {
         {
             return Err(werr("E_NPKG_PINNED_SPEC_MISMATCH", "ABI or contract differs from pins"));
         }
-        if matches!(self.witness, WitnessPin::Receipts(_)) != has_witness {
-            return Err(werr("E_NPKG_PINNED_SPEC_MISSING", "witness presence differs from consumer policy"));
+        match (self.witness, has_witness) {
+            (WitnessPin::Receipts(_), true) | (WitnessPin::BytesOnly, false) => Ok(()),
+            (WitnessPin::Receipts(_), false) => Err(werr(
+                "E_NPKG_PINNED_SPEC_MISSING",
+                "witness missing for consumer policy",
+            )),
+            (WitnessPin::BytesOnly, true) => Err(werr(
+                "E_NPKG_UNEXPECTED_WITNESS",
+                "container carries non-empty witness section when consumer policy is witness=none",
+            )),
         }
-        Ok(())
     }
 
     pub(super) fn check_bundle(&self, digest: &str) -> Result<(), WitnessCheckError> {

@@ -21,22 +21,21 @@ All deterministic binary fixtures live in `fixtures/` (total `28,338` bytes < `3
 - `fixtures/v2_fat_multi_isa.npkg` (`8,416` B): Valid v2 multi-ISA fat `.npkg` (`NFAT` slices for `x86_64-baseline` and `aarch64-neon`).
 - `fixtures/v1_with_witness.npkg` (`11,144` B): Valid v1 single-ISA `.npkg` carrying a format-valid `noble-symbol-receipt-bundle/v1` witness section pinned against `pins/verifier-toolchain.json`.
 
-All 27 vectors (6 positive + 21 adversarial fail-closed negative controls) are defined in `conformance_vectors.json` and generated deterministically by `generate_fixtures.py`.
+All 30 vectors (5 positive + 25 adversarial fail-closed negative controls) are defined in `conformance_vectors.json` and generated deterministically by `generate_fixtures.py`.
 
-## Recorded Cross-Verifier Divergences
+## Zero Cross-Verifier Divergences (`known_divergences: []`)
 
-Running one canonical matrix across all five verifiers surfaced three exact behavioral divergences, recorded explicitly in `conformance_vectors.json`:
+All three Wave 51 behavioral divergences (`D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS`, `D2_WITNESS_CHECK_V1_ONLY_NO_NFAT`, `D3_METADATA_JSON_AND_WITNESS_NONE_STRICTNESS`) are closed with permanent regression controls:
 
-1. **`D1_SYMBOL_RECEIPTS_BLAKE3_SEMANTICS`**: For `witness: "symbol_receipts"`, `noble-witness-check` (matching `noble-tools` and `noble-embed`) pins `manifest.symbol_receipts_blake3` against structured `bundle.bundle_blake3` (`noble-symbol-receipt-bundle-digest/v1`), whereas `sdk-python`, `sdk-bun`, and `sdk-go` compare it against raw `BLAKE3(witness_bytes)`.
-2. **`D2_WITNESS_CHECK_V1_ONLY_NO_NFAT`**: `noble-verify-core`, `sdk-python`, `sdk-bun`, and `sdk-go` all verify `NPKG\x02` fat multi-ISA (`NFAT`) containers, whereas `noble-witness-check/src/npkg.rs` currently accepts only `NPKG\x01` single-ISA containers (`E_NPKG_BAD_MAGIC` on v2).
-3. **`D3_METADATA_JSON_AND_WITNESS_NONE_STRICTNESS`**: `noble-witness-check` strictly parses `.npkg` metadata JSON (rejecting duplicate keys and requiring header ID parity) and rejects `witness: "none"` when `witness_len > 0`; the three language SDKs treat metadata as opaque BLAKE3-verified bytes and ignore non-empty witness sections when `witness: "none"`.
+- **100% Hosted Agreement (30/30 vectors, `0` divergences):** `noble-witness-check`, `sdk-python`, `sdk-bun`, and `sdk-go` agree identically on every positive and fail-closed adversarial vector, including `NPKG\x02` fat multi-ISA `NFAT` slice selection (`E_NPKG_TARGET_ISA_REQUIRED` / `E_NPKG_ISA_SLICE_NOT_FOUND`), canonical structured `noble-symbol-receipt-bundle-digest/v1` verification (rejecting raw `BLAKE3(witness_bytes)`), strict duplicate-key-rejecting metadata JSON with header ID parity, and fail-closed `E_NPKG_UNEXPECTED_WITNESS` when `witness: "none"` meets a non-empty witness section.
+- **`#![no_std]` Core Agreement (16/16 structural/whole-text/NFAT vectors):** `noble-verify-core` agrees on every applicable container/NFAT/keyless-pin vector.
 
 ## Running All 5 Conformance Runners
 
 ```sh
-nix develop --offline --command cargo test --offline -p noble-verify-core --test npkg_conformance_v1
-nix develop --offline --command cargo test --offline -p noble-witness-check --test npkg_conformance_v1
+nix develop --offline --command cargo test --offline --frozen -p noble-verify-core --test npkg_conformance_v1
+nix develop --offline --command cargo test --offline --frozen -p noble-witness-check --test npkg_conformance_v1
 nix develop --offline --command python3 examples/sdk-python/test_conformance.py
-/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun test examples/sdk-bun/conformance.test.ts
-(cd examples/sdk-go && nix shell nixpkgs#go -c go test -v -run TestCanonicalNpkgConformanceV1Go ./...)
+nix develop --offline --command /nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun test examples/sdk-bun/conformance.test.ts
+nix develop --offline --command bash -c 'cd examples/sdk-go && go test -v -run TestCanonicalNpkgConformanceV1Go ./...'
 ```

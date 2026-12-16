@@ -57,12 +57,72 @@ func buildNfatPayload(slices []struct {
 	return out
 }
 
-func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
+func buildDemoSymbolReceiptBundleGo(t *testing.T, specID, contractID, abiID, soB3 [32]byte, x86Code []byte) ([]byte, string) {
 	t.Helper()
-	return buildDemoNpkgV2Opts(t, false, nil)
+	specHex := hex.EncodeToString(specID[:])
+	contractHex := hex.EncodeToString(contractID[:])
+	abiHex := hex.EncodeToString(abiID[:])
+	soHex := hex.EncodeToString(soB3[:])
+	artHex := Blake3_256Hex(x86Code)
+	stmtHex := Blake3_256Hex([]byte("go-demo-stmt"))
+	claimHex := Blake3_256Hex([]byte("go-demo-claim"))
+	rcptHex := Blake3_256Hex([]byte("go-demo-receipt"))
+
+	bundleB3Hex := ComputeSymbolReceiptBundleBlake3Hex(
+		SymbolReceiptBundleSchema,
+		specHex,
+		contractHex,
+		abiHex,
+		soHex,
+		[]SymbolReceiptDigestEntry{
+			{
+				SymbolName:                "noble_add_u32",
+				SpecID:                    specHex,
+				AbiID:                     abiHex,
+				ArtifactBlake3:            artHex,
+				StmtBlake3:                stmtHex,
+				ClaimID:                   claimHex,
+				IndependentKernelVerified: true,
+				ReleaseReceiptBlake3:      rcptHex,
+				LmsReceiptSignatureHex:    "",
+			},
+		},
+	)
+	raw, err := json.Marshal(map[string]any{
+		"schema":            SymbolReceiptBundleSchema,
+		"spec_id":           specHex,
+		"contract_id":       contractHex,
+		"abi_id":            abiHex,
+		"so_blake3":         soHex,
+		"bundle_blake3":     bundleB3Hex,
+		"signature_kind":    "none",
+		"lms_signature_hex": "",
+		"symbols": []map[string]any{
+			{
+				"symbol_name":                 "noble_add_u32",
+				"spec_id":                     specHex,
+				"abi_id":                      abiHex,
+				"artifact_blake3":             artHex,
+				"stmt_blake3":                 stmtHex,
+				"claim_id":                    claimHex,
+				"independent_kernel_verified": true,
+				"release_receipt_blake3":      rcptHex,
+				"lms_receipt_signature_hex":   nil,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal witness bundle: %v", err)
+	}
+	return raw, bundleB3Hex
 }
 
-func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, witnessBytes []byte) ([]byte, []byte) {
+func buildDemoNpkgV2(t *testing.T) ([]byte, []byte) {
+	t.Helper()
+	return buildDemoNpkgV2Opts(t, false, false, nil)
+}
+
+func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, withValidWitness bool, metadataOverride []byte) ([]byte, []byte) {
 	t.Helper()
 	x86Code := []byte{0x89, 0xf8, 0x01, 0xf0, 0xc3}
 	x86Extra := []byte{0xb8, 0x07, 0x00, 0x00, 0x00, 0xc3}
@@ -84,14 +144,39 @@ func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, witnessBytes []byte)
 		symtab = append(symtab, s2[:]...)
 		symCount = 3
 	}
-	meta := []byte(`{"schema":"npkg-fat-metadata/v1","demo":"sdk-go"}`)
+	x86Slice := []byte("\x7fELF-noble-go-x86_64-baseline")
 	nfat := buildNfatPayload([]struct {
 		wireID uint32
 		data   []byte
 	}{
-		{3, []byte("\x7fELF-noble-go-x86_64-baseline")},
+		{3, x86Slice},
 		{4, []byte("\x7fELF-noble-go-aarch64-neon")},
 	})
+
+	specID := Blake3_256([]byte("noble-sdk-go/add_u32/spec"))
+	contractID := Blake3_256([]byte("noble-sdk-go/add_u32/contract"))
+	abiID := Blake3_256([]byte("noble-sdk-go/add_u32/abi"))
+
+	meta := metadataOverride
+	if meta == nil {
+		var err error
+		meta, err = json.Marshal(map[string]any{
+			"schema":      "npkg-fat-metadata/v1",
+			"demo":        "sdk-go",
+			"spec_id":     hex.EncodeToString(specID[:]),
+			"contract_id": hex.EncodeToString(contractID[:]),
+			"abi_id":      hex.EncodeToString(abiID[:]),
+		})
+		if err != nil {
+			t.Fatalf("marshal metadata: %v", err)
+		}
+	}
+
+	var witnessBytes []byte
+	var bundleB3Hex string
+	if withValidWitness {
+		witnessBytes, bundleB3Hex = buildDemoSymbolReceiptBundleGo(t, specID, contractID, abiID, Blake3_256(x86Slice), x86Code)
+	}
 
 	out := make([]byte, NpkgHeaderSize)
 	symtabOff := len(out)
@@ -112,9 +197,6 @@ func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, witnessBytes []byte)
 		out = append(out, witnessBytes...)
 	}
 
-	specID := Blake3_256([]byte("noble-sdk-go/add_u32/spec"))
-	contractID := Blake3_256([]byte("noble-sdk-go/add_u32/contract"))
-	abiID := Blake3_256([]byte("noble-sdk-go/add_u32/abi"))
 	payB3 := Blake3_256(nfat)
 	symB3 := Blake3_256(symtab)
 	metaB3 := Blake3_256(meta)
@@ -160,7 +242,7 @@ func buildDemoNpkgV2Opts(t *testing.T, extraX86Symbol bool, witnessBytes []byte)
 		manifestObj = map[string]any{
 			"schema":                 SchemaPinnedManifestV2,
 			"witness":                "symbol_receipts",
-			"symbol_receipts_blake3": hex.EncodeToString(witnessB3[:]),
+			"symbol_receipts_blake3": bundleB3Hex,
 			"abi_id":                 hex.EncodeToString(abiID[:]),
 			"contract_id":            hex.EncodeToString(contractID[:]),
 			"symbols": map[string]any{
@@ -321,7 +403,7 @@ func TestBijectionPinnedLookupAndSymbolReceiptsWitnessControls(t *testing.T) {
 	}
 
 	// 1. Extra unpinned symbol in .npkg for selected ISA MUST fail closed
-	extraNpkg, extraManifest := buildDemoNpkgV2Opts(t, true, nil)
+	extraNpkg, extraManifest := buildDemoNpkgV2Opts(t, true, false, nil)
 	_, err := VerifyWithPinnedManifest(extraNpkg, extraManifest, "x86_64-baseline")
 	assertErrCode("extra unpinned symbol", err, "E_NPKG_PINNED_SPEC_MISSING")
 
@@ -363,9 +445,8 @@ func TestBijectionPinnedLookupAndSymbolReceiptsWitnessControls(t *testing.T) {
 	_, err = VerifyWithPinnedManifest(npkgBytes, emptyReceiptsManifest, "x86_64-baseline")
 	assertErrCode("empty symbol_receipts witness", err, "E_NPKG_WITNESS_MISSING")
 
-	// 4. witness == "symbol_receipts" with matching witness passes; mismatched digest fails closed
-	witnessPayload := []byte(`{"schema":"noble-symbol-receipts/v1","symbols":["noble_add_u32"]}`)
-	wNpkg, wManifest := buildDemoNpkgV2Opts(t, false, witnessPayload)
+	// 4. witness == "symbol_receipts" with structured bundle passes; raw section digest & tampered digest fail closed
+	wNpkg, wManifest := buildDemoNpkgV2Opts(t, false, true, nil)
 	authW, err := VerifyWithPinnedManifest(wNpkg, wManifest, "x86_64-baseline")
 	if err != nil {
 		t.Fatalf("expected valid symbol_receipts witness: %v", err)
@@ -374,12 +455,40 @@ func TestBijectionPinnedLookupAndSymbolReceiptsWitnessControls(t *testing.T) {
 		t.Fatalf("unexpected trust posture on witness-verified package")
 	}
 
-	wHex := Blake3_256Hex(witnessPayload)
+	var parsedW map[string]any
+	if err := json.Unmarshal(wManifest, &parsedW); err != nil {
+		t.Fatalf("unmarshal wManifest: %v", err)
+	}
+	bundleHex := parsedW["symbol_receipts_blake3"].(string)
+
+	// Raw BLAKE3(witness_bytes) MUST fail closed
+	rawWManifest := bytes.Replace(wManifest, []byte(bundleHex), []byte(Blake3_256Hex(authW.Package.WitnessBytes)), 1)
+	_, err = VerifyWithPinnedManifest(wNpkg, rawWManifest, "x86_64-baseline")
+	assertErrCode("raw witness section digest rejected", err, "E_NPKG_WITNESS_HASH_MISMATCH")
+
 	badWChar := "1"
-	if wHex[0] == '1' {
+	if bundleHex[0] == '1' {
 		badWChar = "0"
 	}
-	badWManifest := bytes.Replace(wManifest, []byte(wHex), []byte(badWChar+wHex[1:]), 1)
+	badWManifest := bytes.Replace(wManifest, []byte(bundleHex), []byte(badWChar+bundleHex[1:]), 1)
 	_, err = VerifyWithPinnedManifest(wNpkg, badWManifest, "x86_64-baseline")
 	assertErrCode("mismatched symbol_receipts_blake3", err, "E_NPKG_WITNESS_HASH_MISMATCH")
+
+	// 5. witness == "none" against non-empty witness section MUST fail closed
+	_, err = VerifyWithPinnedManifest(wNpkg, manifestBytes, "x86_64-baseline")
+	assertErrCode("witness=none rejects non-empty witness", err, "E_NPKG_UNEXPECTED_WITNESS")
+
+	// 6. Duplicate JSON key in metadata MUST fail closed
+	dupMetaNpkg, dupMetaManifest := buildDemoNpkgV2Opts(t, false, false, []byte(`{"schema":"npkg-fat-metadata/v1","schema":"npkg-fat-metadata/v1"}`))
+	_, err = VerifyWithPinnedManifest(dupMetaNpkg, dupMetaManifest, "x86_64-baseline")
+	assertErrCode("metadata duplicate key rejected", err, "E_NPKG_METADATA_DUPLICATE_KEY")
+
+	// 7. Metadata spec_id mismatch vs header MUST fail closed
+	badMetaNpkg, badMetaManifest := buildDemoNpkgV2Opts(t, false, false, []byte(`{"spec_id":"`+strings.Repeat("00", 32)+`"}`))
+	_, err = VerifyWithPinnedManifest(badMetaNpkg, badMetaManifest, "x86_64-baseline")
+	assertErrCode("metadata spec_id mismatch rejected", err, "E_NPKG_METADATA_ID_MISMATCH")
+
+	// 8. Nonexistent targetIsa MUST fail closed with E_NPKG_ISA_SLICE_NOT_FOUND
+	_, err = VerifyWithPinnedManifest(npkgBytes, manifestBytes, "wasm32")
+	assertErrCode("nonexistent targetIsa rejected", err, "E_NPKG_ISA_SLICE_NOT_FOUND")
 }

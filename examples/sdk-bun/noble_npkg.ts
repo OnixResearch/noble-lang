@@ -46,6 +46,8 @@ export const NFAT_SLICE_RECORD_SIZE = 64;
 
 export const SCHEMA_PINNED_SPEC_MANIFEST_V1 = "noble-pinned-spec-manifest/v1";
 export const SCHEMA_PINNED_SPEC_MANIFEST_V2 = "noble-pinned-spec-manifest/v2";
+export const SYMBOL_RECEIPT_BUNDLE_SCHEMA = "noble-symbol-receipt-bundle/v1";
+export const SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN = "noble-symbol-receipt-bundle-digest/v1";
 
 export const HONEST_TRUST_LEVEL = "authenticated_pinned_code" as const;
 export const HONEST_SCOPE_NOTICE =
@@ -585,6 +587,13 @@ export function verifyNpkgStructural(bytes: Uint8Array): NpkgStructuralPackage {
     throw new NpkgError("E_NPKG_ARTIFACT_HASH_MISMATCH", "artifact_blake3 != payload_blake3");
   }
 
+  validateNpkgMetadataJson(
+    metadataSlice,
+    bytes.subarray(16, 48),
+    bytes.subarray(48, 80),
+    bytes.subarray(80, 112)
+  );
+
   const symbols: NpkgSymbol[] = [];
   const seenSingle = new Set<string>();
   const seenFat = new Set<string>();
@@ -646,12 +655,16 @@ export function verifyNpkgStructural(bytes: Uint8Array): NpkgStructuralPackage {
 }
 
 // ---------------------------------------------------------------------------
-// Strict `noble-pinned-spec-manifest/v2` Verification
+// Strict JSON, Metadata, and `noble-symbol-receipt-bundle/v1` Digest Helpers
 // ---------------------------------------------------------------------------
 
-function decodeLowerHex32(val: unknown, label: string): Uint8Array {
+function decodeLowerHex32(
+  val: unknown,
+  label: string,
+  errCode = "E_NPKG_PINNED_SPEC_INVALID"
+): Uint8Array {
   if (typeof val !== "string" || val.length !== 64 || !/^[0-9a-f]{64}$/.test(val)) {
-    throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `${label} must be 64 lowercase hex chars`);
+    throw new NpkgError(errCode, `${label} must be 64 lowercase hex chars`);
   }
   const out = new Uint8Array(32);
   for (let i = 0; i < 32; i++) {
@@ -660,7 +673,11 @@ function decodeLowerHex32(val: unknown, label: string): Uint8Array {
   return out;
 }
 
-function rejectDuplicateJsonKeys(raw: string): void {
+function rejectDuplicateJsonKeys(
+  raw: string,
+  dupCode = "E_NPKG_MANIFEST_DUPLICATE_KEY",
+  invalidCode = "E_NPKG_PINNED_SPEC_INVALID"
+): void {
   let pos = 0;
   const n = raw.length;
   function skipWs(): void {
@@ -669,25 +686,29 @@ function rejectDuplicateJsonKeys(raw: string): void {
     }
   }
   function readString(): string {
-    if (raw[pos] !== '"') throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "expected string");
+    if (raw[pos] !== '"') throw new NpkgError(invalidCode, "expected string");
+    const start = pos;
     pos++;
-    let out = "";
     while (pos < n) {
       const ch = raw[pos++];
-      if (ch === '"') return out;
+      if (ch === '"') {
+        try {
+          return JSON.parse(raw.slice(start, pos)) as string;
+        } catch (err) {
+          throw new NpkgError(invalidCode, `invalid JSON string: ${String(err)}`);
+        }
+      }
       if (ch === "\\") {
-        if (pos >= n) throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unterminated escape");
-        out += "\\" + raw[pos++];
-      } else {
-        out += ch;
+        if (pos >= n) throw new NpkgError(invalidCode, "unterminated escape");
+        pos++;
       }
     }
-    throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unterminated string");
+    throw new NpkgError(invalidCode, "unterminated string");
   }
   function scanValue(depth: number): void {
-    if (depth > 64) throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "JSON nesting too deep");
+    if (depth > 64) throw new NpkgError(invalidCode, "JSON nesting too deep");
     skipWs();
-    if (pos >= n) throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unexpected EOF");
+    if (pos >= n) throw new NpkgError(invalidCode, "unexpected EOF");
     const ch = raw[pos];
     if (ch === "{") {
       pos++;
@@ -701,11 +722,11 @@ function rejectDuplicateJsonKeys(raw: string): void {
         skipWs();
         const key = readString();
         if (seen.has(key)) {
-          throw new NpkgError("E_NPKG_MANIFEST_DUPLICATE_KEY", `duplicate JSON key ${key}`);
+          throw new NpkgError(dupCode, `duplicate JSON key ${key}`);
         }
         seen.add(key);
         skipWs();
-        if (raw[pos] !== ":") throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "expected ':'");
+        if (raw[pos] !== ":") throw new NpkgError(invalidCode, "expected ':'");
         pos++;
         scanValue(depth + 1);
         skipWs();
@@ -715,7 +736,7 @@ function rejectDuplicateJsonKeys(raw: string): void {
           pos++;
           return;
         } else {
-          throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "expected ',' or '}'");
+          throw new NpkgError(invalidCode, "expected ',' or '}'");
         }
       }
     } else if (ch === "[") {
@@ -734,7 +755,7 @@ function rejectDuplicateJsonKeys(raw: string): void {
           pos++;
           return;
         } else {
-          throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "expected ',' or ']'");
+          throw new NpkgError(invalidCode, "expected ',' or ']'");
         }
       }
     } else if (ch === '"') {
@@ -744,7 +765,347 @@ function rejectDuplicateJsonKeys(raw: string): void {
     }
   }
   scanValue(0);
+  skipWs();
+  if (pos !== n) {
+    throw new NpkgError(invalidCode, "trailing JSON content");
+  }
 }
+
+function parseStrictJsonObject(
+  raw: string,
+  dupCode: string,
+  invalidCode: string,
+  label: string
+): Record<string, unknown> {
+  rejectDuplicateJsonKeys(raw, dupCode, invalidCode);
+  let doc: unknown;
+  try {
+    doc = JSON.parse(raw);
+  } catch (err) {
+    throw new NpkgError(invalidCode, `${label} JSON error: ${String(err)}`);
+  }
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
+    throw new NpkgError(invalidCode, `${label} JSON root must be an object`);
+  }
+  return doc as Record<string, unknown>;
+}
+
+function validateNpkgMetadataJson(
+  metadataSlice: Uint8Array,
+  headerSpecId: Uint8Array,
+  headerContractId: Uint8Array,
+  headerAbiId: Uint8Array
+): void {
+  let metaStr: string;
+  try {
+    metaStr = new TextDecoder("utf-8", { fatal: true }).decode(metadataSlice);
+  } catch (err) {
+    throw new NpkgError("E_NPKG_INVALID_METADATA", `metadata is not valid UTF-8: ${String(err)}`);
+  }
+  const metaObj = parseStrictJsonObject(
+    metaStr,
+    "E_NPKG_METADATA_DUPLICATE_KEY",
+    "E_NPKG_INVALID_METADATA",
+    "npkg metadata"
+  );
+  const idChecks: Array<[string, Uint8Array]> = [
+    ["spec_id", headerSpecId],
+    ["contract_id", headerContractId],
+    ["abi_id", headerAbiId],
+  ];
+  for (const [field, expected] of idChecks) {
+    if (Object.prototype.hasOwnProperty.call(metaObj, field)) {
+      const parsed = decodeLowerHex32(metaObj[field], `metadata.${field}`, "E_NPKG_METADATA_ID_MISMATCH");
+      if (!ctEqual(parsed, expected)) {
+        throw new NpkgError("E_NPKG_METADATA_ID_MISMATCH", `metadata ${field} disagrees with .npkg header`);
+      }
+    }
+  }
+  if (Object.prototype.hasOwnProperty.call(metaObj, "text_vaddr") && metaObj.text_vaddr !== null) {
+    const tv = metaObj.text_vaddr;
+    if (typeof tv !== "number" || !Number.isInteger(tv) || tv < 0) {
+      throw new NpkgError("E_NPKG_INVALID_METADATA", "metadata text_vaddr must be unsigned integer");
+    }
+  }
+}
+
+export interface SymbolReceiptDigestEntry {
+  readonly symbol_name: string;
+  readonly spec_id: string;
+  readonly abi_id: string;
+  readonly artifact_blake3: string;
+  readonly stmt_blake3: string;
+  readonly claim_id: string;
+  readonly independent_kernel_verified: boolean;
+  readonly release_receipt_blake3: string;
+  readonly lms_receipt_signature_hex?: string | null;
+}
+
+function compareUtf8Bytes(a: Uint8Array, b: Uint8Array): number {
+  const minLen = Math.min(a.length, b.length);
+  for (let i = 0; i < minLen; i++) {
+    if (a[i] !== b[i]) return a[i] - b[i];
+  }
+  return a.length - b.length;
+}
+
+export function computeSymbolReceiptBundleBlake3(
+  schema: string,
+  specId: string,
+  contractId: string,
+  abiId: string,
+  soBlake3: string,
+  entries: readonly SymbolReceiptDigestEntry[]
+): Uint8Array {
+  const enc = new TextEncoder();
+  const sorted = [...entries].sort((a, b) =>
+    compareUtf8Bytes(enc.encode(a.symbol_name), enc.encode(b.symbol_name))
+  );
+  const chunks: Uint8Array[] = [];
+  const pushU64 = (n: number) => {
+    const b = new Uint8Array(8);
+    new DataView(b.buffer).setBigUint64(0, BigInt(n), true);
+    chunks.push(b);
+  };
+  const pushField = (s: string) => {
+    const fb = enc.encode(s);
+    pushU64(fb.length);
+    chunks.push(fb);
+    chunks.push(new Uint8Array([0]));
+  };
+
+  chunks.push(enc.encode(SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN));
+  chunks.push(new Uint8Array([0]));
+  for (const field of [schema, specId, contractId, abiId, soBlake3]) {
+    pushField(field);
+  }
+  pushU64(sorted.length);
+  for (const item of sorted) {
+    for (const field of [
+      item.symbol_name,
+      item.spec_id,
+      item.abi_id,
+      item.artifact_blake3,
+      item.stmt_blake3,
+      item.claim_id,
+      item.release_receipt_blake3,
+      item.lms_receipt_signature_hex ?? "",
+    ]) {
+      pushField(field);
+    }
+    chunks.push(new Uint8Array([item.independent_kernel_verified ? 1 : 0]));
+  }
+
+  let totalLen = 0;
+  for (const c of chunks) totalLen += c.length;
+  const full = new Uint8Array(totalLen);
+  let off = 0;
+  for (const c of chunks) {
+    full.set(c, off);
+    off += c.length;
+  }
+  return blake3_256(full);
+}
+
+export function computeSymbolReceiptBundleBlake3Hex(
+  schema: string,
+  specId: string,
+  contractId: string,
+  abiId: string,
+  soBlake3: string,
+  entries: readonly SymbolReceiptDigestEntry[]
+): string {
+  return toHex(computeSymbolReceiptBundleBlake3(schema, specId, contractId, abiId, soBlake3, entries));
+}
+
+const ALLOWED_BUNDLE_FIELDS = new Set([
+  "schema",
+  "spec_id",
+  "contract_id",
+  "abi_id",
+  "so_blake3",
+  "bundle_blake3",
+  "signature_kind",
+  "lms_signature_hex",
+  "symbols",
+]);
+const ALLOWED_BUNDLE_ENTRY_FIELDS = new Set([
+  "symbol_name",
+  "spec_id",
+  "abi_id",
+  "artifact_blake3",
+  "stmt_blake3",
+  "claim_id",
+  "independent_kernel_verified",
+  "release_receipt_blake3",
+  "release_receipt",
+  "lms_receipt_signature_hex",
+  "option_b_export_path",
+  "option_b_export",
+]);
+
+function verifySymbolReceiptBundleWitness(
+  pkg: NpkgStructuralPackage,
+  expectedSoB3: Uint8Array,
+  expectedBundleB3: Uint8Array | null,
+  selectedByName: Map<string, NpkgSymbol>,
+  pinnedSpecIds: Map<string, Uint8Array>
+): void {
+  let witnessStr: string;
+  try {
+    witnessStr = new TextDecoder("utf-8", { fatal: true }).decode(pkg.witnessBytes);
+  } catch (err) {
+    throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness is not valid UTF-8: ${String(err)}`);
+  }
+  const bundle = parseStrictJsonObject(
+    witnessStr,
+    "E_NPKG_WITNESS_DUPLICATE_KEY",
+    "E_NPKG_WITNESS_INVALID",
+    "witness symbol receipts"
+  );
+  for (const k of Object.keys(bundle)) {
+    if (!ALLOWED_BUNDLE_FIELDS.has(k)) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `unknown witness bundle field ${k}`);
+    }
+  }
+  if (bundle.schema !== SYMBOL_RECEIPT_BUNDLE_SCHEMA) {
+    throw new NpkgError("E_NPKG_WITNESS_INVALID", `unexpected witness bundle schema ${String(bundle.schema)}`);
+  }
+  if (typeof bundle.signature_kind !== "string" || typeof bundle.lms_signature_hex !== "string") {
+    throw new NpkgError("E_NPKG_WITNESS_INVALID", "witness bundle missing string signature_kind/lms_signature_hex");
+  }
+  const bSpec = decodeLowerHex32(bundle.spec_id, "witness.spec_id", "E_NPKG_WITNESS_INVALID");
+  const bContract = decodeLowerHex32(bundle.contract_id, "witness.contract_id", "E_NPKG_WITNESS_INVALID");
+  const bAbi = decodeLowerHex32(bundle.abi_id, "witness.abi_id", "E_NPKG_WITNESS_INVALID");
+  const bSo = decodeLowerHex32(bundle.so_blake3, "witness.so_blake3", "E_NPKG_WITNESS_INVALID");
+  const declaredBundleB3 = decodeLowerHex32(
+    bundle.bundle_blake3,
+    "witness.bundle_blake3",
+    "E_NPKG_WITNESS_INVALID"
+  );
+  if (
+    !ctEqual(bSpec, pkg.specId) ||
+    !ctEqual(bContract, pkg.contractId) ||
+    !ctEqual(bAbi, pkg.abiId) ||
+    !ctEqual(bSo, expectedSoB3)
+  ) {
+    throw new NpkgError(
+      "E_NPKG_WITNESS_INVALID",
+      "witness bundle identity disagrees with container"
+    );
+  }
+
+  if (!Array.isArray(bundle.symbols) || bundle.symbols.length === 0 || bundle.symbols.length > NPKG_MAX_SYMBOLS) {
+    throw new NpkgError("E_NPKG_WITNESS_INVALID", "witness bundle symbols must be non-empty array");
+  }
+
+  const entriesByName = new Map<string, { specId: Uint8Array; artifactB3: Uint8Array }>();
+  const digestEntries: SymbolReceiptDigestEntry[] = [];
+  for (let idx = 0; idx < bundle.symbols.length; idx++) {
+    const rawItem = bundle.symbols[idx];
+    if (!rawItem || typeof rawItem !== "object" || Array.isArray(rawItem)) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness.symbols[${idx}] must be an object`);
+    }
+    const item = rawItem as Record<string, unknown>;
+    for (const k of Object.keys(item)) {
+      if (!ALLOWED_BUNDLE_ENTRY_FIELDS.has(k)) {
+        throw new NpkgError("E_NPKG_WITNESS_INVALID", `unknown field ${k} in witness.symbols[${idx}]`);
+      }
+    }
+    const symName = item.symbol_name;
+    if (typeof symName !== "string" || symName.trim().length === 0 || symName !== symName.trim()) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness.symbols[${idx}] invalid symbol_name`);
+    }
+    if (entriesByName.has(symName)) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `duplicate witness symbol ${symName}`);
+    }
+    const entrySpec = decodeLowerHex32(item.spec_id, `witness.symbols[${idx}].spec_id`, "E_NPKG_WITNESS_INVALID");
+    const entryAbi = decodeLowerHex32(item.abi_id, `witness.symbols[${idx}].abi_id`, "E_NPKG_WITNESS_INVALID");
+    const entryArt = decodeLowerHex32(
+      item.artifact_blake3,
+      `witness.symbols[${idx}].artifact_blake3`,
+      "E_NPKG_WITNESS_INVALID"
+    );
+    decodeLowerHex32(item.stmt_blake3, `witness.symbols[${idx}].stmt_blake3`, "E_NPKG_WITNESS_INVALID");
+    decodeLowerHex32(item.claim_id, `witness.symbols[${idx}].claim_id`, "E_NPKG_WITNESS_INVALID");
+    decodeLowerHex32(
+      item.release_receipt_blake3,
+      `witness.symbols[${idx}].release_receipt_blake3`,
+      "E_NPKG_WITNESS_INVALID"
+    );
+    if (typeof item.independent_kernel_verified !== "boolean") {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness.symbols[${idx}] independent_kernel_verified must be bool`);
+    }
+    if (
+      item.lms_receipt_signature_hex !== undefined &&
+      item.lms_receipt_signature_hex !== null &&
+      typeof item.lms_receipt_signature_hex !== "string"
+    ) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness.symbols[${idx}] lms_receipt_signature_hex invalid`);
+    }
+    if (!ctEqual(entryAbi, pkg.abiId)) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness symbol ${symName} abi_id mismatch`);
+    }
+    if (!item.independent_kernel_verified) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness symbol ${symName} unverified`);
+    }
+    entriesByName.set(symName, { specId: entrySpec, artifactB3: entryArt });
+    digestEntries.push({
+      symbol_name: symName,
+      spec_id: item.spec_id as string,
+      abi_id: item.abi_id as string,
+      artifact_blake3: item.artifact_blake3 as string,
+      stmt_blake3: item.stmt_blake3 as string,
+      claim_id: item.claim_id as string,
+      independent_kernel_verified: item.independent_kernel_verified,
+      release_receipt_blake3: item.release_receipt_blake3 as string,
+      lms_receipt_signature_hex: (item.lms_receipt_signature_hex as string | null | undefined) ?? null,
+    });
+  }
+
+  const recomputedB3 = computeSymbolReceiptBundleBlake3(
+    bundle.schema as string,
+    bundle.spec_id as string,
+    bundle.contract_id as string,
+    bundle.abi_id as string,
+    bundle.so_blake3 as string,
+    digestEntries
+  );
+  if (!ctEqual(recomputedB3, declaredBundleB3)) {
+    throw new NpkgError(
+      "E_NPKG_WITNESS_HASH_MISMATCH",
+      "witness bundle_blake3 disagrees with recomputed noble-symbol-receipt-bundle-digest/v1"
+    );
+  }
+  if (expectedBundleB3 !== null && !ctEqual(recomputedB3, expectedBundleB3)) {
+    throw new NpkgError(
+      "E_NPKG_WITNESS_HASH_MISMATCH",
+      "witness bundle_blake3 does not match manifest.symbol_receipts_blake3"
+    );
+  }
+
+  if (entriesByName.size !== selectedByName.size) {
+    throw new NpkgError("E_NPKG_WITNESS_INVALID", "witness bundle symbol set disagrees with container");
+  }
+  for (const [symName, sym] of selectedByName.entries()) {
+    const entry = entriesByName.get(symName);
+    if (!entry) {
+      throw new NpkgError("E_NPKG_WITNESS_INVALID", `witness bundle missing symbol ${symName}`);
+    }
+    const codeSlice = pkg.execText.subarray(sym.execOffset, sym.execOffset + sym.sizeBytes);
+    if (!ctEqual(entry.artifactB3, blake3_256(codeSlice))) {
+      throw new NpkgError("E_NPKG_PIN_MISMATCH", `witness symbol ${symName} artifact_blake3 mismatch`);
+    }
+    const wantSpec = pinnedSpecIds.get(symName);
+    if (!wantSpec || !ctEqual(entry.specId, wantSpec)) {
+      throw new NpkgError("E_NPKG_PIN_MISMATCH", `symbols.${symName}.spec_id mismatch`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Strict `noble-pinned-spec-manifest/v2` Verification
+// ---------------------------------------------------------------------------
 
 export function verifyNpkgWithPinnedManifest(
   npkgBytes: Uint8Array,
@@ -752,18 +1113,12 @@ export function verifyNpkgWithPinnedManifest(
   targetIsa?: string
 ): AuthenticatedNpkgPackage {
   const pkg = verifyNpkgStructural(npkgBytes);
-  rejectDuplicateJsonKeys(manifestJson);
-
-  let doc: unknown;
-  try {
-    doc = JSON.parse(manifestJson);
-  } catch (err) {
-    throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `manifest JSON error: ${String(err)}`);
-  }
-  if (!doc || typeof doc !== "object" || Array.isArray(doc)) {
-    throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "manifest root must be a JSON object");
-  }
-  const obj = doc as Record<string, unknown>;
+  const obj = parseStrictJsonObject(
+    manifestJson,
+    "E_NPKG_MANIFEST_DUPLICATE_KEY",
+    "E_NPKG_PINNED_SPEC_INVALID",
+    "pinned spec manifest"
+  );
   if (obj.schema === SCHEMA_PINNED_SPEC_MANIFEST_V1) {
     throw new NpkgError(
       "E_NPKG_PINNED_SPEC_V1_REJECTED",
@@ -801,11 +1156,12 @@ export function verifyNpkgWithPinnedManifest(
 
   const witnessMode = obj.witness;
   const requiresSpecId = witnessMode !== "none";
+  let expectedBundleB3: Uint8Array | null = null;
   if (witnessMode !== undefined && witnessMode !== "none" && witnessMode !== "symbol_receipts") {
     throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `invalid witness policy ${String(witnessMode)}`);
   }
   if (witnessMode === "symbol_receipts") {
-    const expectedWitnessB3 = decodeLowerHex32(
+    expectedBundleB3 = decodeLowerHex32(
       obj.symbol_receipts_blake3,
       "manifest.symbol_receipts_blake3"
     );
@@ -813,12 +1169,6 @@ export function verifyNpkgWithPinnedManifest(
       throw new NpkgError(
         "E_NPKG_WITNESS_MISSING",
         "manifest requires witness=symbol_receipts but container witness section is empty"
-      );
-    }
-    if (!ctEqual(blake3_256(pkg.witnessBytes), expectedWitnessB3)) {
-      throw new NpkgError(
-        "E_NPKG_WITNESS_HASH_MISMATCH",
-        "container witness BLAKE3-256 does not match manifest.symbol_receipts_blake3"
       );
     }
   } else if (witnessMode === undefined) {
@@ -831,8 +1181,16 @@ export function verifyNpkgWithPinnedManifest(
         "default witness policy requires a non-empty container witness section"
       );
     }
-  } else if (obj.symbol_receipts_blake3 !== undefined && obj.symbol_receipts_blake3 !== null) {
-    throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unexpected symbol_receipts_blake3");
+  } else {
+    if (obj.symbol_receipts_blake3 !== undefined && obj.symbol_receipts_blake3 !== null) {
+      throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", "unexpected symbol_receipts_blake3");
+    }
+    if (pkg.witnessBytes.length > 0) {
+      throw new NpkgError(
+        "E_NPKG_UNEXPECTED_WITNESS",
+        "container carries non-empty witness section when manifest witness=none"
+      );
+    }
   }
 
   const symsObj = obj.symbols;
@@ -845,11 +1203,29 @@ export function verifyNpkgWithPinnedManifest(
     throw new NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest symbols map must be non-empty");
   }
 
-  if (pkg.isFatMultiIsa && targetIsa === undefined) {
-    throw new NpkgError(
-      "E_NPKG_TARGET_ISA_REQUIRED",
-      "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification"
-    );
+  let expectedSoB3 = pkg.artifactBlake3;
+  if (pkg.isFatMultiIsa) {
+    if (targetIsa === undefined) {
+      throw new NpkgError(
+        "E_NPKG_TARGET_ISA_REQUIRED",
+        "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification"
+      );
+    }
+    const selectedSlice = selectIsaSlice(pkg, [targetIsa]);
+    if (!selectedSlice) {
+      throw new NpkgError(
+        "E_NPKG_ISA_SLICE_NOT_FOUND",
+        `fat multi-ISA .npkg does not contain NFAT slice for targetIsa ${targetIsa}`
+      );
+    }
+    expectedSoB3 = selectedSlice.artifactBlake3;
+  } else if (targetIsa !== undefined) {
+    if (pkg.symbols.length === 0 || !pkg.symbols.every((s) => s.isa === targetIsa)) {
+      throw new NpkgError(
+        "E_NPKG_ISA_SLICE_NOT_FOUND",
+        `single-ISA .npkg does not match requested targetIsa ${targetIsa}`
+      );
+    }
   }
 
   const selectedSymbols = pkg.symbols.filter(
@@ -874,6 +1250,7 @@ export function verifyNpkgWithPinnedManifest(
 
   const pinnedSymbols: string[] = [];
   const authenticatedSymbols: NpkgSymbol[] = [];
+  const pinnedSpecIds = new Map<string, Uint8Array>();
   for (const [symName, rawPin] of symEntries) {
     if (!rawPin || typeof rawPin !== "object" || Array.isArray(rawPin)) {
       throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `symbols.${symName} must be an object`);
@@ -889,9 +1266,7 @@ export function verifyNpkgWithPinnedManifest(
       throw new NpkgError("E_NPKG_PINNED_SPEC_INVALID", `symbols.${symName}.spec_id policy mismatch`);
     }
     if (hasSpec) {
-      if (!ctEqual(decodeLowerHex32(pin.spec_id, `symbols.${symName}.spec_id`), pkg.specId)) {
-        throw new NpkgError("E_NPKG_PIN_MISMATCH", `symbols.${symName}.spec_id mismatch`);
-      }
+      pinnedSpecIds.set(symName, decodeLowerHex32(pin.spec_id, `symbols.${symName}.spec_id`));
     }
     const expectedArt = decodeLowerHex32(pin.artifact_blake3, `symbols.${symName}.artifact_blake3`);
     const execOffset = pin.exec_offset;
@@ -915,6 +1290,16 @@ export function verifyNpkgWithPinnedManifest(
     }
     pinnedSymbols.push(symName);
     authenticatedSymbols.push(sym);
+  }
+
+  if (requiresSpecId) {
+    verifySymbolReceiptBundleWitness(
+      pkg,
+      expectedSoB3,
+      expectedBundleB3,
+      selectedByName,
+      pinnedSpecIds
+    );
   }
 
   return {

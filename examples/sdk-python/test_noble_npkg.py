@@ -43,9 +43,51 @@ def _build_nfat_payload(slices: List[Tuple[int, bytes]]) -> bytes:
     return bytes(out)
 
 
+def _build_demo_symbol_receipt_bundle(
+    spec_id: bytes,
+    contract_id: bytes,
+    abi_id: bytes,
+    so_blake3: bytes,
+    x86_code: bytes,
+) -> Tuple[bytes, str]:
+    entry = {
+        "symbol_name": "noble_add_u32",
+        "spec_id": spec_id.hex(),
+        "abi_id": abi_id.hex(),
+        "artifact_blake3": sdk.blake3_256_hex(x86_code),
+        "stmt_blake3": sdk.blake3_256_hex(b"demo-stmt"),
+        "claim_id": sdk.blake3_256_hex(b"demo-claim"),
+        "independent_kernel_verified": True,
+        "release_receipt_blake3": sdk.blake3_256_hex(b"demo-receipt"),
+        "lms_receipt_signature_hex": None,
+    }
+    bundle_b3 = sdk.compute_symbol_receipt_bundle_blake3_hex(
+        sdk.SYMBOL_RECEIPT_BUNDLE_SCHEMA,
+        spec_id.hex(),
+        contract_id.hex(),
+        abi_id.hex(),
+        so_blake3.hex(),
+        [entry],
+    )
+    bundle = {
+        "schema": sdk.SYMBOL_RECEIPT_BUNDLE_SCHEMA,
+        "spec_id": spec_id.hex(),
+        "contract_id": contract_id.hex(),
+        "abi_id": abi_id.hex(),
+        "so_blake3": so_blake3.hex(),
+        "bundle_blake3": bundle_b3,
+        "signature_kind": "none",
+        "lms_signature_hex": "",
+        "symbols": [entry],
+    }
+    return json.dumps(bundle, separators=(",", ":")).encode("utf-8"), bundle_b3
+
+
 def _build_demo_npkg_v2(
     extra_x86_symbol: bool = False,
-    witness_bytes: bytes = b"",
+    with_valid_witness: bool = False,
+    witness_bytes_override: bytes | None = None,
+    metadata_override: bytes | None = None,
 ) -> Tuple[bytes, str, bytes]:
     """Build a real x86_64 + aarch64 fat `.npkg` v2 with live executable `noble_add_u32` bytes."""
     # x86_64 SysV ABI: `mov eax, edi; add eax, esi; ret`
@@ -71,13 +113,42 @@ def _build_demo_npkg_v2(
             _make_symtab_entry("smuggled_extra_fn", 16, len(x86_extra), 0, "x86_64-baseline")
         )
     symtab = b"".join(sym_entries)
-    metadata = b'{"schema":"npkg-fat-metadata/v1","demo":"sdk-python"}'
+    x86_slice_bytes = b"\x7fELF-noble-demo-x86_64-baseline"
     nfat = _build_nfat_payload(
         [
-            (3, b"\x7fELF-noble-demo-x86_64-baseline"),
+            (3, x86_slice_bytes),
             (4, b"\x7fELF-noble-demo-aarch64-neon"),
         ]
     )
+
+    spec_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/spec")
+    contract_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/contract")
+    abi_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/abi")
+
+    metadata = (
+        metadata_override
+        if metadata_override is not None
+        else json.dumps(
+            {
+                "schema": "npkg-fat-metadata/v1",
+                "demo": "sdk-python",
+                "spec_id": spec_id.hex(),
+                "contract_id": contract_id.hex(),
+                "abi_id": abi_id.hex(),
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+
+    bundle_b3_hex = ""
+    if witness_bytes_override is not None:
+        witness_bytes = witness_bytes_override
+    elif with_valid_witness:
+        witness_bytes, bundle_b3_hex = _build_demo_symbol_receipt_bundle(
+            spec_id, contract_id, abi_id, sdk.blake3_256(x86_slice_bytes), x86_code
+        )
+    else:
+        witness_bytes = b""
 
     out = bytearray(sdk.NPKG_HEADER_SIZE)
     symtab_off = len(out)
@@ -98,9 +169,6 @@ def _build_demo_npkg_v2(
     else:
         witness_off = 0
 
-    spec_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/spec")
-    contract_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/contract")
-    abi_id = sdk.blake3_256(b"noble-sdk-demo/add_u32/abi")
     payload_b3 = sdk.blake3_256(nfat)
     symtab_b3 = sdk.blake3_256(symtab)
     metadata_b3 = sdk.blake3_256(metadata)
@@ -152,7 +220,7 @@ def _build_demo_npkg_v2(
         manifest_dict = {
             "schema": sdk.SCHEMA_PINNED_SPEC_MANIFEST_V2,
             "witness": "symbol_receipts",
-            "symbol_receipts_blake3": witness_b3.hex(),
+            "symbol_receipts_blake3": bundle_b3_hex or witness_b3.hex(),
             "abi_id": abi_id.hex(),
             "contract_id": contract_id.hex(),
             "symbols": {
@@ -356,15 +424,22 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
             )
         self.assertEqual(ctx_empty_w.exception.code, "E_NPKG_WITNESS_MISSING")
 
-        # 4. witness == "symbol_receipts" with valid non-empty witness passes, mismatched digest fails closed
-        witness_npkg, witness_manifest, _ = _build_demo_npkg_v2(
-            witness_bytes=b'{"schema":"noble-symbol-receipts/v1","symbols":["noble_add_u32"]}'
-        )
+        # 4. witness == "symbol_receipts" with valid structured bundle passes; raw section digest & tampered digest fail closed
+        witness_npkg, witness_manifest, _ = _build_demo_npkg_v2(with_valid_witness=True)
         auth_w = sdk.verify_npkg_with_pinned_manifest(
             witness_npkg, witness_manifest, target_isa="x86_64-baseline"
         )
         self.assertEqual(auth_w.trust_level, "authenticated_pinned_code")
         self.assertFalse(auth_w.lean_proof_replayed)
+
+        # Raw BLAKE3(witness_bytes) MUST be rejected under witness=symbol_receipts (D1 closed)
+        raw_w_doc = json.loads(witness_manifest)
+        raw_w_doc["symbol_receipts_blake3"] = sdk.blake3_256_hex(auth_w.package.witness_bytes)
+        with self.assertRaises(sdk.NpkgError) as ctx_raw_w:
+            sdk.verify_npkg_with_pinned_manifest(
+                witness_npkg, json.dumps(raw_w_doc), target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx_raw_w.exception.code, "E_NPKG_WITNESS_HASH_MISMATCH")
 
         bad_w_doc = json.loads(witness_manifest)
         orig_wb3 = bad_w_doc["symbol_receipts_blake3"]
@@ -374,6 +449,38 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
                 witness_npkg, json.dumps(bad_w_doc), target_isa="x86_64-baseline"
             )
         self.assertEqual(ctx_bad_w.exception.code, "E_NPKG_WITNESS_HASH_MISMATCH")
+
+        # 5. witness == "none" against non-empty witness section MUST fail closed (D3 closed)
+        with self.assertRaises(sdk.NpkgError) as ctx_unexp_w:
+            sdk.verify_npkg_with_pinned_manifest(
+                witness_npkg, manifest_ok, target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx_unexp_w.exception.code, "E_NPKG_UNEXPECTED_WITNESS")
+
+        # 6. Duplicate JSON key in metadata MUST fail closed (D3 closed)
+        dup_meta_npkg, dup_meta_manifest, _ = _build_demo_npkg_v2(
+            metadata_override=b'{"schema":"npkg-fat-metadata/v1","schema":"npkg-fat-metadata/v1"}'
+        )
+        with self.assertRaises(sdk.NpkgError) as ctx_dup_meta:
+            sdk.verify_npkg_with_pinned_manifest(
+                dup_meta_npkg, dup_meta_manifest, target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx_dup_meta.exception.code, "E_NPKG_METADATA_DUPLICATE_KEY")
+
+        # 7. Mismatched metadata spec_id vs header MUST fail closed (D3 closed)
+        bad_meta_npkg, bad_meta_manifest, _ = _build_demo_npkg_v2(
+            metadata_override=json.dumps({"spec_id": "00" * 32}).encode("utf-8")
+        )
+        with self.assertRaises(sdk.NpkgError) as ctx_bad_meta:
+            sdk.verify_npkg_with_pinned_manifest(
+                bad_meta_npkg, bad_meta_manifest, target_isa="x86_64-baseline"
+            )
+        self.assertEqual(ctx_bad_meta.exception.code, "E_NPKG_METADATA_ID_MISMATCH")
+
+        # 8. Nonexistent target_isa MUST fail closed with E_NPKG_ISA_SLICE_NOT_FOUND
+        with self.assertRaises(sdk.NpkgError) as ctx_bad_isa:
+            sdk.verify_npkg_with_pinned_manifest(npkg_bytes, manifest_ok, target_isa="wasm32")
+        self.assertEqual(ctx_bad_isa.exception.code, "E_NPKG_ISA_SLICE_NOT_FOUND")
 
 
 if __name__ == "__main__":

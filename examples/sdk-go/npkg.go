@@ -45,6 +45,8 @@ const (
 	NpkgKnownFlagsMask     uint32 = NpkgFlagHasExecText | NpkgFlagHasWitness | NpkgFlagHasApproval | NpkgFlagElfExec | NpkgFlagElfDyn | NpkgFlagFatMultiIsa
 	SchemaPinnedManifestV1        = "noble-pinned-spec-manifest/v1"
 	SchemaPinnedManifestV2        = "noble-pinned-spec-manifest/v2"
+	SymbolReceiptBundleSchema     = "noble-symbol-receipt-bundle/v1"
+	SymbolReceiptBundleDigestDom  = "noble-symbol-receipt-bundle-digest/v1"
 	HonestTrustLevel              = "authenticated_pinned_code"
 	HonestScopeNotice             = "authenticated_pinned_code ONLY (LeanProofReplayed=false): verifies .npkg container integrity, NFAT slices, and noble-pinned-spec-manifest/v2 exact symbol code/offset pins; does NOT replay Lean 4.35 proof exports."
 )
@@ -641,6 +643,9 @@ func VerifyStructural(data []byte) (*StructuralPackage, error) {
 	if !ctEq32(artifactB3, payloadB3) {
 		return nil, newErr("E_NPKG_ARTIFACT_HASH_MISMATCH", "header artifact_blake3 != payload_blake3")
 	}
+	if err := validateNpkgMetadataJSON(metadataSlice, specID, contractID, abiID); err != nil {
+		return nil, err
+	}
 
 	symbols := make([]Symbol, 0, symtabCount)
 	seenSingle := make(map[string]struct{}, symtabCount)
@@ -721,7 +726,7 @@ func VerifyStructural(data []byte) (*StructuralPackage, error) {
 }
 
 // ---------------------------------------------------------------------------
-// Strict `noble-pinned-spec-manifest/v2` Verification
+// Strict JSON, Metadata, and `noble-symbol-receipt-bundle/v1` Digest Helpers
 // ---------------------------------------------------------------------------
 
 type rawPinnedSymbol struct {
@@ -739,35 +744,79 @@ type rawPinnedManifest struct {
 	Symbols              map[string]rawPinnedSymbol `json:"symbols"`
 }
 
-func decodeLowerHex32(raw, label string) ([32]byte, error) {
+// SymbolReceiptDigestEntry holds the fields hashed into `bundle_blake3`.
+type SymbolReceiptDigestEntry struct {
+	SymbolName                string
+	SpecID                    string
+	AbiID                     string
+	ArtifactBlake3            string
+	StmtBlake3                string
+	ClaimID                   string
+	IndependentKernelVerified bool
+	ReleaseReceiptBlake3      string
+	LmsReceiptSignatureHex    string
+}
+
+type rawSymbolReceiptEntry struct {
+	SymbolName                *string         `json:"symbol_name"`
+	SpecID                    *string         `json:"spec_id"`
+	AbiID                     *string         `json:"abi_id"`
+	ArtifactBlake3            *string         `json:"artifact_blake3"`
+	StmtBlake3                *string         `json:"stmt_blake3"`
+	ClaimID                   *string         `json:"claim_id"`
+	IndependentKernelVerified *bool           `json:"independent_kernel_verified"`
+	ReleaseReceiptBlake3      *string         `json:"release_receipt_blake3"`
+	ReleaseReceipt            json.RawMessage `json:"release_receipt"`
+	LmsReceiptSignatureHex    *string         `json:"lms_receipt_signature_hex"`
+	OptionBExportPath         *string         `json:"option_b_export_path"`
+	OptionBExport             json.RawMessage `json:"option_b_export"`
+}
+
+type rawSymbolReceiptBundle struct {
+	Schema          *string                 `json:"schema"`
+	SpecID          *string                 `json:"spec_id"`
+	ContractID      *string                 `json:"contract_id"`
+	AbiID           *string                 `json:"abi_id"`
+	SoBlake3        *string                 `json:"so_blake3"`
+	BundleBlake3    *string                 `json:"bundle_blake3"`
+	SignatureKind   *string                 `json:"signature_kind"`
+	LmsSignatureHex *string                 `json:"lms_signature_hex"`
+	Symbols         []rawSymbolReceiptEntry `json:"symbols"`
+}
+
+func decodeLowerHex32WithCode(raw, label, errCode string) ([32]byte, error) {
 	var out [32]byte
 	if len(raw) != 64 {
-		return out, newErr("E_NPKG_PINNED_SPEC_INVALID", label+" must be 64 lowercase hex chars")
+		return out, newErr(errCode, label+" must be 64 lowercase hex chars")
 	}
 	for i := 0; i < 64; i++ {
 		c := raw[i]
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
-			return out, newErr("E_NPKG_PINNED_SPEC_INVALID", label+" contains non-lowercase-hex char")
+			return out, newErr(errCode, label+" contains non-lowercase-hex char")
 		}
 	}
 	decoded, err := hex.DecodeString(raw)
 	if err != nil || len(decoded) != 32 {
-		return out, newErr("E_NPKG_PINNED_SPEC_INVALID", label+" invalid hex")
+		return out, newErr(errCode, label+" invalid hex")
 	}
 	copy(out[:], decoded)
 	return out, nil
 }
 
-func rejectDuplicateJSONKeys(raw []byte) error {
+func decodeLowerHex32(raw, label string) ([32]byte, error) {
+	return decodeLowerHex32WithCode(raw, label, "E_NPKG_PINNED_SPEC_INVALID")
+}
+
+func rejectDuplicateJSONKeysWithCodes(raw []byte, dupCode, invalidCode string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	var scan func(depth int) error
 	scan = func(depth int) error {
 		if depth > 64 {
-			return newErr("E_NPKG_PINNED_SPEC_INVALID", "JSON nesting depth exceeded")
+			return newErr(invalidCode, "JSON nesting depth exceeded")
 		}
 		tok, err := dec.Token()
 		if err != nil {
-			return newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("JSON syntax error: %v", err))
+			return newErr(invalidCode, fmt.Sprintf("JSON syntax error: %v", err))
 		}
 		delim, ok := tok.(json.Delim)
 		if !ok {
@@ -779,14 +828,14 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 			for dec.More() {
 				kTok, err := dec.Token()
 				if err != nil {
-					return newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("JSON key error: %v", err))
+					return newErr(invalidCode, fmt.Sprintf("JSON key error: %v", err))
 				}
 				key, ok := kTok.(string)
 				if !ok {
-					return newErr("E_NPKG_PINNED_SPEC_INVALID", "expected string object key")
+					return newErr(invalidCode, "expected string object key")
 				}
 				if _, dup := seen[key]; dup {
-					return newErr("E_NPKG_MANIFEST_DUPLICATE_KEY", fmt.Sprintf("duplicate JSON key `%s`", key))
+					return newErr(dupCode, fmt.Sprintf("duplicate JSON key `%s`", key))
 				}
 				seen[key] = struct{}{}
 				if err := scan(depth + 1); err != nil {
@@ -794,7 +843,10 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 				}
 			}
 			_, err := dec.Token()
-			return err
+			if err != nil {
+				return newErr(invalidCode, fmt.Sprintf("JSON object close error: %v", err))
+			}
+			return nil
 		case '[':
 			for dec.More() {
 				if err := scan(depth + 1); err != nil {
@@ -802,7 +854,10 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 				}
 			}
 			_, err := dec.Token()
-			return err
+			if err != nil {
+				return newErr(invalidCode, fmt.Sprintf("JSON array close error: %v", err))
+			}
+			return nil
 		}
 		return nil
 	}
@@ -810,7 +865,268 @@ func rejectDuplicateJSONKeys(raw []byte) error {
 		return err
 	}
 	if _, err := dec.Token(); err != io.EOF {
-		return newErr("E_NPKG_PINNED_SPEC_INVALID", "trailing JSON content")
+		return newErr(invalidCode, "trailing JSON content")
+	}
+	return nil
+}
+
+func validateNpkgMetadataJSON(metadataSlice []byte, specID, contractID, abiID [32]byte) error {
+	if !utf8.Valid(metadataSlice) {
+		return newErr("E_NPKG_INVALID_METADATA", "metadata section is not valid UTF-8")
+	}
+	if err := rejectDuplicateJSONKeysWithCodes(metadataSlice, "E_NPKG_METADATA_DUPLICATE_KEY", "E_NPKG_INVALID_METADATA"); err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(metadataSlice)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return newErr("E_NPKG_INVALID_METADATA", "metadata JSON root must be an object")
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(metadataSlice, &fields); err != nil {
+		return newErr("E_NPKG_INVALID_METADATA", fmt.Sprintf("metadata JSON decode error: %v", err))
+	}
+	idChecks := []struct {
+		name string
+		want [32]byte
+	}{
+		{"spec_id", specID},
+		{"contract_id", contractID},
+		{"abi_id", abiID},
+	}
+	for _, chk := range idChecks {
+		rawVal, ok := fields[chk.name]
+		if !ok {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(rawVal, &s); err != nil {
+			return newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata `%s` must be a string", chk.name))
+		}
+		parsed, err := decodeLowerHex32WithCode(s, "metadata."+chk.name, "E_NPKG_METADATA_ID_MISMATCH")
+		if err != nil {
+			return err
+		}
+		if !ctEq32(parsed, chk.want) {
+			return newErr("E_NPKG_METADATA_ID_MISMATCH", fmt.Sprintf("metadata `%s` disagrees with .npkg header", chk.name))
+		}
+	}
+	if rawTV, ok := fields["text_vaddr"]; ok && string(bytes.TrimSpace(rawTV)) != "null" {
+		var tv uint64
+		if err := json.Unmarshal(rawTV, &tv); err != nil {
+			return newErr("E_NPKG_INVALID_METADATA", "metadata `text_vaddr` must be an unsigned integer")
+		}
+	}
+	return nil
+}
+
+// ComputeSymbolReceiptBundleBlake3 computes the canonical `noble-symbol-receipt-bundle-digest/v1` digest.
+func ComputeSymbolReceiptBundleBlake3(
+	schema, specID, contractID, abiID, soBlake3 string,
+	entries []SymbolReceiptDigestEntry,
+) [32]byte {
+	sorted := append([]SymbolReceiptDigestEntry(nil), entries...)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].SymbolName < sorted[j].SymbolName
+	})
+	var buf bytes.Buffer
+	var lenBuf [8]byte
+	writeField := func(s string) {
+		binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(s)))
+		buf.Write(lenBuf[:])
+		buf.WriteString(s)
+		buf.WriteByte(0)
+	}
+	buf.WriteString(SymbolReceiptBundleDigestDom)
+	buf.WriteByte(0)
+	for _, f := range []string{schema, specID, contractID, abiID, soBlake3} {
+		writeField(f)
+	}
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(sorted)))
+	buf.Write(lenBuf[:])
+	for _, item := range sorted {
+		for _, f := range []string{
+			item.SymbolName,
+			item.SpecID,
+			item.AbiID,
+			item.ArtifactBlake3,
+			item.StmtBlake3,
+			item.ClaimID,
+			item.ReleaseReceiptBlake3,
+			item.LmsReceiptSignatureHex,
+		} {
+			writeField(f)
+		}
+		if item.IndependentKernelVerified {
+			buf.WriteByte(1)
+		} else {
+			buf.WriteByte(0)
+		}
+	}
+	return Blake3_256(buf.Bytes())
+}
+
+// ComputeSymbolReceiptBundleBlake3Hex returns the lowercase 64-char hex bundle digest.
+func ComputeSymbolReceiptBundleBlake3Hex(
+	schema, specID, contractID, abiID, soBlake3 string,
+	entries []SymbolReceiptDigestEntry,
+) string {
+	sum := ComputeSymbolReceiptBundleBlake3(schema, specID, contractID, abiID, soBlake3, entries)
+	return hex.EncodeToString(sum[:])
+}
+
+func verifySymbolReceiptBundleWitness(
+	pkg *StructuralPackage,
+	expectedSoB3 [32]byte,
+	expectedBundleB3 *[32]byte,
+	selectedByName map[string]Symbol,
+	pinnedSpecIDs map[string][32]byte,
+) error {
+	if !utf8.Valid(pkg.WitnessBytes) {
+		return newErr("E_NPKG_WITNESS_INVALID", "witness section is not valid UTF-8")
+	}
+	if err := rejectDuplicateJSONKeysWithCodes(pkg.WitnessBytes, "E_NPKG_WITNESS_DUPLICATE_KEY", "E_NPKG_WITNESS_INVALID"); err != nil {
+		return err
+	}
+	trimmed := bytes.TrimSpace(pkg.WitnessBytes)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return newErr("E_NPKG_WITNESS_INVALID", "witness JSON root must be an object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(pkg.WitnessBytes))
+	dec.DisallowUnknownFields()
+	var bundle rawSymbolReceiptBundle
+	if err := dec.Decode(&bundle); err != nil {
+		return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("witness bundle decode error: %v", err))
+	}
+	if bundle.Schema == nil || *bundle.Schema != SymbolReceiptBundleSchema {
+		return newErr("E_NPKG_WITNESS_INVALID", "unexpected witness bundle schema")
+	}
+	if bundle.SpecID == nil || bundle.ContractID == nil || bundle.AbiID == nil ||
+		bundle.SoBlake3 == nil || bundle.BundleBlake3 == nil ||
+		bundle.SignatureKind == nil || bundle.LmsSignatureHex == nil {
+		return newErr("E_NPKG_WITNESS_INVALID", "witness bundle missing required header field")
+	}
+	bSpec, err := decodeLowerHex32WithCode(*bundle.SpecID, "witness.spec_id", "E_NPKG_WITNESS_INVALID")
+	if err != nil {
+		return err
+	}
+	bContract, err := decodeLowerHex32WithCode(*bundle.ContractID, "witness.contract_id", "E_NPKG_WITNESS_INVALID")
+	if err != nil {
+		return err
+	}
+	bAbi, err := decodeLowerHex32WithCode(*bundle.AbiID, "witness.abi_id", "E_NPKG_WITNESS_INVALID")
+	if err != nil {
+		return err
+	}
+	bSo, err := decodeLowerHex32WithCode(*bundle.SoBlake3, "witness.so_blake3", "E_NPKG_WITNESS_INVALID")
+	if err != nil {
+		return err
+	}
+	declaredBundleB3, err := decodeLowerHex32WithCode(*bundle.BundleBlake3, "witness.bundle_blake3", "E_NPKG_WITNESS_INVALID")
+	if err != nil {
+		return err
+	}
+	if !ctEq32(bSpec, pkg.SpecID) || !ctEq32(bContract, pkg.ContractID) || !ctEq32(bAbi, pkg.AbiID) || !ctEq32(bSo, expectedSoB3) {
+		return newErr("E_NPKG_WITNESS_INVALID", "witness bundle identity disagrees with container")
+	}
+	if len(bundle.Symbols) == 0 || uint32(len(bundle.Symbols)) > NpkgMaxSymbols {
+		return newErr("E_NPKG_WITNESS_INVALID", "witness bundle symbols must be non-empty within cap")
+	}
+
+	type parsedEntry struct {
+		specID     [32]byte
+		artifactB3 [32]byte
+	}
+	entriesByName := make(map[string]parsedEntry, len(bundle.Symbols))
+	digestEntries := make([]SymbolReceiptDigestEntry, 0, len(bundle.Symbols))
+	for idx, item := range bundle.Symbols {
+		if item.SymbolName == nil || item.SpecID == nil || item.AbiID == nil ||
+			item.ArtifactBlake3 == nil || item.StmtBlake3 == nil || item.ClaimID == nil ||
+			item.IndependentKernelVerified == nil || item.ReleaseReceiptBlake3 == nil {
+			return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("witness.symbols[%d] missing required field", idx))
+		}
+		symName := *item.SymbolName
+		if strings.TrimSpace(symName) == "" || symName != strings.TrimSpace(symName) {
+			return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("witness.symbols[%d] invalid symbol_name", idx))
+		}
+		if _, dup := entriesByName[symName]; dup {
+			return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("duplicate witness symbol `%s`", symName))
+		}
+		entrySpec, err := decodeLowerHex32WithCode(*item.SpecID, "witness.symbol.spec_id", "E_NPKG_WITNESS_INVALID")
+		if err != nil {
+			return err
+		}
+		entryAbi, err := decodeLowerHex32WithCode(*item.AbiID, "witness.symbol.abi_id", "E_NPKG_WITNESS_INVALID")
+		if err != nil {
+			return err
+		}
+		entryArt, err := decodeLowerHex32WithCode(*item.ArtifactBlake3, "witness.symbol.artifact_blake3", "E_NPKG_WITNESS_INVALID")
+		if err != nil {
+			return err
+		}
+		if _, err := decodeLowerHex32WithCode(*item.StmtBlake3, "witness.symbol.stmt_blake3", "E_NPKG_WITNESS_INVALID"); err != nil {
+			return err
+		}
+		if _, err := decodeLowerHex32WithCode(*item.ClaimID, "witness.symbol.claim_id", "E_NPKG_WITNESS_INVALID"); err != nil {
+			return err
+		}
+		if _, err := decodeLowerHex32WithCode(*item.ReleaseReceiptBlake3, "witness.symbol.release_receipt_blake3", "E_NPKG_WITNESS_INVALID"); err != nil {
+			return err
+		}
+		if !ctEq32(entryAbi, pkg.AbiID) {
+			return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("witness symbol `%s` abi_id mismatch", symName))
+		}
+		if !*item.IndependentKernelVerified {
+			return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("witness symbol `%s` unverified", symName))
+		}
+		sigHex := ""
+		if item.LmsReceiptSignatureHex != nil {
+			sigHex = *item.LmsReceiptSignatureHex
+		}
+		entriesByName[symName] = parsedEntry{specID: entrySpec, artifactB3: entryArt}
+		digestEntries = append(digestEntries, SymbolReceiptDigestEntry{
+			SymbolName:                symName,
+			SpecID:                    *item.SpecID,
+			AbiID:                     *item.AbiID,
+			ArtifactBlake3:            *item.ArtifactBlake3,
+			StmtBlake3:                *item.StmtBlake3,
+			ClaimID:                   *item.ClaimID,
+			IndependentKernelVerified: *item.IndependentKernelVerified,
+			ReleaseReceiptBlake3:      *item.ReleaseReceiptBlake3,
+			LmsReceiptSignatureHex:    sigHex,
+		})
+	}
+
+	recomputedB3 := ComputeSymbolReceiptBundleBlake3(
+		*bundle.Schema,
+		*bundle.SpecID,
+		*bundle.ContractID,
+		*bundle.AbiID,
+		*bundle.SoBlake3,
+		digestEntries,
+	)
+	if !ctEq32(recomputedB3, declaredBundleB3) {
+		return newErr("E_NPKG_WITNESS_HASH_MISMATCH", "witness bundle_blake3 disagrees with recomputed noble-symbol-receipt-bundle-digest/v1")
+	}
+	if expectedBundleB3 != nil && !ctEq32(recomputedB3, *expectedBundleB3) {
+		return newErr("E_NPKG_WITNESS_HASH_MISMATCH", "witness bundle_blake3 does not match manifest.symbol_receipts_blake3")
+	}
+
+	if len(entriesByName) != len(selectedByName) {
+		return newErr("E_NPKG_WITNESS_INVALID", "witness bundle symbol set disagrees with container")
+	}
+	for symName, sym := range selectedByName {
+		entry, ok := entriesByName[symName]
+		if !ok {
+			return newErr("E_NPKG_WITNESS_INVALID", fmt.Sprintf("witness bundle missing symbol `%s`", symName))
+		}
+		codeSlice := pkg.ExecText[sym.ExecOffset : sym.ExecOffset+sym.SizeBytes]
+		if !ctEq32(entry.artifactB3, Blake3_256(codeSlice)) {
+			return newErr("E_NPKG_PIN_MISMATCH", fmt.Sprintf("witness symbol `%s` artifact_blake3 mismatch", symName))
+		}
+		wantSpec, ok := pinnedSpecIDs[symName]
+		if !ok || !ctEq32(entry.specID, wantSpec) {
+			return newErr("E_NPKG_PIN_MISMATCH", fmt.Sprintf("symbols.%s.spec_id mismatch", symName))
+		}
 	}
 	return nil
 }
@@ -821,7 +1137,7 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 	if err != nil {
 		return nil, err
 	}
-	if err := rejectDuplicateJSONKeys(manifestJSON); err != nil {
+	if err := rejectDuplicateJSONKeysWithCodes(manifestJSON, "E_NPKG_MANIFEST_DUPLICATE_KEY", "E_NPKG_PINNED_SPEC_INVALID"); err != nil {
 		return nil, err
 	}
 
@@ -868,12 +1184,16 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 	}
 
 	requiresSpecID := true
+	var expectedBundleB3 *[32]byte
 	if parsed.Witness != nil {
 		switch *parsed.Witness {
 		case "none":
 			requiresSpecID = false
 			if parsed.SymbolReceiptsBlake3 != nil {
 				return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", "symbol_receipts_blake3 forbidden when witness=none")
+			}
+			if len(pkg.WitnessBytes) > 0 {
+				return nil, newErr("E_NPKG_UNEXPECTED_WITNESS", "container carries non-empty witness section when manifest witness=none")
 			}
 		case "symbol_receipts":
 			if parsed.SymbolReceiptsBlake3 == nil {
@@ -886,9 +1206,7 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 			if len(pkg.WitnessBytes) == 0 {
 				return nil, newErr("E_NPKG_WITNESS_MISSING", "manifest requires witness=symbol_receipts but container witness section is empty")
 			}
-			if !ctEq32(Blake3_256(pkg.WitnessBytes), wantWitnessB3) {
-				return nil, newErr("E_NPKG_WITNESS_HASH_MISMATCH", "container witness BLAKE3-256 does not match manifest.symbol_receipts_blake3")
-			}
+			expectedBundleB3 = &wantWitnessB3
 		default:
 			return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("invalid witness policy `%s`", *parsed.Witness))
 		}
@@ -901,8 +1219,25 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 		}
 	}
 
-	if pkg.IsFatMultiIsa && targetIsa == "" {
-		return nil, newErr("E_NPKG_TARGET_ISA_REQUIRED", "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification")
+	expectedSoB3 := pkg.ArtifactBlake3
+	if pkg.IsFatMultiIsa {
+		if targetIsa == "" {
+			return nil, newErr("E_NPKG_TARGET_ISA_REQUIRED", "fat multi-ISA .npkg requires an explicit targetIsa for pinned-manifest verification")
+		}
+		selectedSlice, ok := pkg.SelectIsaSlice([]string{targetIsa})
+		if !ok {
+			return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("fat multi-ISA .npkg does not contain NFAT slice for targetIsa `%s`", targetIsa))
+		}
+		expectedSoB3 = selectedSlice.ArtifactBlake3
+	} else if targetIsa != "" {
+		if len(pkg.Symbols) == 0 {
+			return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("single-ISA .npkg does not match requested targetIsa `%s`", targetIsa))
+		}
+		for _, s := range pkg.Symbols {
+			if s.Isa != targetIsa {
+				return nil, newErr("E_NPKG_ISA_SLICE_NOT_FOUND", fmt.Sprintf("single-ISA .npkg does not match requested targetIsa `%s`", targetIsa))
+			}
+		}
 	}
 
 	selectedByName := make(map[string]Symbol, len(parsed.Symbols))
@@ -922,6 +1257,7 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 
 	pinnedNames := make([]string, 0, len(parsed.Symbols))
 	authSymbols := make(map[string]Symbol, len(parsed.Symbols))
+	pinnedSpecIDs := make(map[string][32]byte, len(parsed.Symbols))
 	for symName, pin := range parsed.Symbols {
 		if strings.TrimSpace(symName) == "" || symName != strings.TrimSpace(symName) {
 			return nil, newErr("E_NPKG_PINNED_SPEC_INVALID", fmt.Sprintf("invalid symbol name `%s`", symName))
@@ -935,9 +1271,7 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 			if err != nil {
 				return nil, err
 			}
-			if !ctEq32(wantSid, pkg.SpecID) {
-				return nil, newErr("E_NPKG_PIN_MISMATCH", fmt.Sprintf("symbols.%s.spec_id mismatch", symName))
-			}
+			pinnedSpecIDs[symName] = wantSid
 		}
 		wantArt, err := decodeLowerHex32(pin.ArtifactBlake3, "symbols."+symName+".artifact_blake3")
 		if err != nil {
@@ -961,6 +1295,12 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 		authSymbols[symName] = matched
 	}
 	sort.Strings(pinnedNames)
+
+	if requiresSpecID {
+		if err := verifySymbolReceiptBundleWitness(pkg, expectedSoB3, expectedBundleB3, selectedByName, pinnedSpecIDs); err != nil {
+			return nil, err
+		}
+	}
 
 	return &AuthenticatedPackage{
 		Package:              pkg,

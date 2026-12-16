@@ -63,6 +63,7 @@ pub fn run_verify_npkg_cli_with_env(
 ) -> Result<VerifiedNpkgWitness, WitnessCheckError> {
     let value_flags = [
         "--npkg",
+        "--target-isa",
         "--pubkey-json",
         "--pubkey-hex",
         "--pinned-spec-manifest",
@@ -153,6 +154,7 @@ pub fn run_verify_npkg_cli_with_env(
         },
     };
 
+    let target_isa = opt("--target-isa")?;
     let manifest_path = opt("--manifest")?;
     let sym_rcpts_path = opt("--symbol-receipts")?;
     let exports_dir_arg = opt("--symbol-exports-dir")?;
@@ -227,11 +229,14 @@ pub fn run_verify_npkg_cli_with_env(
         None => NpkgReplayPolicy::StaticUnreplayed,
     };
 
-    verify_npkg_bytes_with_policy(&NpkgVerifyPolicyRequest {
-        npkg_bytes: &npkg_bytes,
-        auth,
-        manifest_override_json: manifest_override.as_deref(),
-        symbol_receipts_override_json: sym_rcpts_override.as_deref(),
-        replay_policy,
-    })
+    verify_npkg_bytes_with_policy_for_isa(
+        &NpkgVerifyPolicyRequest {
+            npkg_bytes: &npkg_bytes,
+            auth,
+            manifest_override_json: manifest_override.as_deref(),
+            symbol_receipts_override_json: sym_rcpts_override.as_deref(),
+            replay_policy,
+        },
+        target_isa.as_deref(),
+    )
 }

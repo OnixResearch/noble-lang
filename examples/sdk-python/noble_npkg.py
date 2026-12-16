@@ -73,6 +73,8 @@ ISA_NAME_TO_WIRE_ID: Dict[str, int] = {v: k for k, v in ISA_WIRE_ID_TO_NAME.item
 
 SCHEMA_PINNED_SPEC_MANIFEST_V1 = "noble-pinned-spec-manifest/v1"
 SCHEMA_PINNED_SPEC_MANIFEST_V2 = "noble-pinned-spec-manifest/v2"
+SYMBOL_RECEIPT_BUNDLE_SCHEMA = "noble-symbol-receipt-bundle/v1"
+SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN = "noble-symbol-receipt-bundle-digest/v1"
 
 HONEST_TRUST_LEVEL = "authenticated_pinned_code"
 HONEST_SCOPE_NOTICE = (
@@ -526,6 +528,8 @@ def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
     if not hmac.compare_digest(artifact_b3, payload_b3):
         raise NpkgError("E_NPKG_ARTIFACT_HASH_MISMATCH", "header artifact_blake3 != payload_blake3")
 
+    _validate_npkg_metadata_json(metadata_slice, spec_id, contract_id, abi_id)
+
     symbols: List[NpkgSymbol] = []
     seen_single = set()
     seen_fat = set()
@@ -583,25 +587,338 @@ def verify_npkg_structural(npkg_bytes: bytes) -> NpkgStructuralPackage:
 
 
 # ---------------------------------------------------------------------------
-# Strict `noble-pinned-spec-manifest/v2` Keyless Pin Verification
+# Strict JSON, Metadata, and `noble-symbol-receipt-bundle/v1` Digest Helpers
 # ---------------------------------------------------------------------------
 
 
-def _strict_json_object_pairs(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-    out: Dict[str, Any] = {}
-    for k, v in pairs:
-        if k in out:
-            raise NpkgError("E_NPKG_MANIFEST_DUPLICATE_KEY", f"duplicate JSON key `{k}`")
-        out[k] = v
-    return out
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant `{token}`")
 
 
-def _decode_lower_hex32(val: Any, label: str) -> bytes:
+def _parse_strict_json_object(
+    raw_json: str, dup_code: str, invalid_code: str, label: str
+) -> Dict[str, Any]:
+    def _pairs_hook(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+        out: Dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise NpkgError(dup_code, f"{label} contains duplicate JSON key `{k}`")
+            out[k] = v
+        return out
+
+    try:
+        doc = json.loads(
+            raw_json,
+            object_pairs_hook=_pairs_hook,
+            parse_constant=_reject_json_constant,
+        )
+    except NpkgError:
+        raise
+    except Exception as exc:
+        raise NpkgError(invalid_code, f"{label} JSON syntax error: {exc}") from exc
+    if not isinstance(doc, dict):
+        raise NpkgError(invalid_code, f"{label} JSON root must be an object")
+    return doc
+
+
+def _decode_lower_hex32(val: Any, label: str, err_code: str = "E_NPKG_PINNED_SPEC_INVALID") -> bytes:
     if not isinstance(val, str) or len(val) != 64:
-        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"{label} must be 64 lowercase hex chars")
+        raise NpkgError(err_code, f"{label} must be 64 lowercase hex chars")
     if any(ch not in "0123456789abcdef" for ch in val):
-        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"{label} contains non-lowercase-hex char")
+        raise NpkgError(err_code, f"{label} contains non-lowercase-hex char")
     return bytes.fromhex(val)
+
+
+def _validate_npkg_metadata_json(
+    metadata_slice: bytes,
+    header_spec_id: bytes,
+    header_contract_id: bytes,
+    header_abi_id: bytes,
+) -> Dict[str, Any]:
+    try:
+        meta_str = metadata_slice.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise NpkgError("E_NPKG_INVALID_METADATA", f"metadata section is not valid UTF-8: {exc}") from exc
+    meta_obj = _parse_strict_json_object(
+        meta_str,
+        "E_NPKG_METADATA_DUPLICATE_KEY",
+        "E_NPKG_INVALID_METADATA",
+        "npkg metadata",
+    )
+    for field, expected in (
+        ("spec_id", header_spec_id),
+        ("contract_id", header_contract_id),
+        ("abi_id", header_abi_id),
+    ):
+        if field in meta_obj:
+            parsed_id = _decode_lower_hex32(
+                meta_obj[field], f"metadata.{field}", err_code="E_NPKG_METADATA_ID_MISMATCH"
+            )
+            if not hmac.compare_digest(parsed_id, expected):
+                raise NpkgError(
+                    "E_NPKG_METADATA_ID_MISMATCH",
+                    f"metadata `{field}` disagrees with .npkg header",
+                )
+    if "text_vaddr" in meta_obj and meta_obj["text_vaddr"] is not None:
+        tv = meta_obj["text_vaddr"]
+        if not isinstance(tv, int) or isinstance(tv, bool) or tv < 0:
+            raise NpkgError(
+                "E_NPKG_INVALID_METADATA",
+                "metadata `text_vaddr` must be an unsigned integer",
+            )
+    return meta_obj
+
+
+def compute_symbol_receipt_bundle_blake3(
+    schema: str,
+    spec_id: str,
+    contract_id: str,
+    abi_id: str,
+    so_blake3: str,
+    entries: Sequence[Dict[str, Any]],
+) -> bytes:
+    """Compute canonical `noble-symbol-receipt-bundle-digest/v1` 32-byte BLAKE3 digest."""
+    sorted_entries = sorted(entries, key=lambda e: e["symbol_name"].encode("utf-8"))
+    buf = bytearray()
+    buf.extend(SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN.encode("utf-8"))
+    buf.append(0)
+    for field in (schema, spec_id, contract_id, abi_id, so_blake3):
+        fb = field.encode("utf-8")
+        buf.extend(struct.pack("<Q", len(fb)))
+        buf.extend(fb)
+        buf.append(0)
+    buf.extend(struct.pack("<Q", len(sorted_entries)))
+    for item in sorted_entries:
+        sig_hex = item.get("lms_receipt_signature_hex")
+        for field in (
+            item["symbol_name"],
+            item["spec_id"],
+            item["abi_id"],
+            item["artifact_blake3"],
+            item["stmt_blake3"],
+            item["claim_id"],
+            item["release_receipt_blake3"],
+            "" if sig_hex is None else sig_hex,
+        ):
+            fb = field.encode("utf-8")
+            buf.extend(struct.pack("<Q", len(fb)))
+            buf.extend(fb)
+            buf.append(0)
+        buf.append(1 if item["independent_kernel_verified"] else 0)
+    return blake3_256(bytes(buf))
+
+
+def compute_symbol_receipt_bundle_blake3_hex(
+    schema: str,
+    spec_id: str,
+    contract_id: str,
+    abi_id: str,
+    so_blake3: str,
+    entries: Sequence[Dict[str, Any]],
+) -> str:
+    return compute_symbol_receipt_bundle_blake3(
+        schema, spec_id, contract_id, abi_id, so_blake3, entries
+    ).hex()
+
+
+_ALLOWED_BUNDLE_FIELDS = {
+    "schema",
+    "spec_id",
+    "contract_id",
+    "abi_id",
+    "so_blake3",
+    "bundle_blake3",
+    "signature_kind",
+    "lms_signature_hex",
+    "symbols",
+}
+_ALLOWED_BUNDLE_ENTRY_FIELDS = {
+    "symbol_name",
+    "spec_id",
+    "abi_id",
+    "artifact_blake3",
+    "stmt_blake3",
+    "claim_id",
+    "independent_kernel_verified",
+    "release_receipt_blake3",
+    "release_receipt",
+    "lms_receipt_signature_hex",
+    "option_b_export_path",
+    "option_b_export",
+}
+
+
+def _verify_symbol_receipt_bundle_witness(
+    pkg: NpkgStructuralPackage,
+    expected_so_b3: bytes,
+    expected_bundle_b3: Optional[bytes],
+    selected_by_name: Dict[str, NpkgSymbol],
+    pinned_spec_ids: Dict[str, bytes],
+) -> None:
+    try:
+        witness_str = pkg.witness_bytes.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise NpkgError("E_NPKG_WITNESS_INVALID", f"witness section is not valid UTF-8: {exc}") from exc
+    bundle = _parse_strict_json_object(
+        witness_str,
+        "E_NPKG_WITNESS_DUPLICATE_KEY",
+        "E_NPKG_WITNESS_INVALID",
+        "witness symbol receipts",
+    )
+    unknown_bundle = set(bundle.keys()) - _ALLOWED_BUNDLE_FIELDS
+    if unknown_bundle:
+        raise NpkgError(
+            "E_NPKG_WITNESS_INVALID",
+            f"unknown witness bundle field(s): {sorted(unknown_bundle)}",
+        )
+    if bundle.get("schema") != SYMBOL_RECEIPT_BUNDLE_SCHEMA:
+        raise NpkgError(
+            "E_NPKG_WITNESS_INVALID",
+            f"unexpected witness bundle schema `{bundle.get('schema')}`",
+        )
+    if not isinstance(bundle.get("signature_kind"), str) or not isinstance(
+        bundle.get("lms_signature_hex"), str
+    ):
+        raise NpkgError(
+            "E_NPKG_WITNESS_INVALID",
+            "witness bundle missing string signature_kind/lms_signature_hex",
+        )
+
+    b_spec = _decode_lower_hex32(bundle.get("spec_id"), "witness.spec_id", "E_NPKG_WITNESS_INVALID")
+    b_contract = _decode_lower_hex32(
+        bundle.get("contract_id"), "witness.contract_id", "E_NPKG_WITNESS_INVALID"
+    )
+    b_abi = _decode_lower_hex32(bundle.get("abi_id"), "witness.abi_id", "E_NPKG_WITNESS_INVALID")
+    b_so = _decode_lower_hex32(bundle.get("so_blake3"), "witness.so_blake3", "E_NPKG_WITNESS_INVALID")
+    declared_bundle_b3 = _decode_lower_hex32(
+        bundle.get("bundle_blake3"), "witness.bundle_blake3", "E_NPKG_WITNESS_INVALID"
+    )
+    if (
+        not hmac.compare_digest(b_spec, pkg.spec_id)
+        or not hmac.compare_digest(b_contract, pkg.contract_id)
+        or not hmac.compare_digest(b_abi, pkg.abi_id)
+        or not hmac.compare_digest(b_so, expected_so_b3)
+    ):
+        raise NpkgError(
+            "E_NPKG_WITNESS_INVALID",
+            "witness bundle identity (spec_id/contract_id/abi_id/so_blake3) disagrees with container",
+        )
+
+    raw_symbols = bundle.get("symbols")
+    if not isinstance(raw_symbols, list) or not raw_symbols or len(raw_symbols) > NPKG_MAX_SYMBOLS:
+        raise NpkgError(
+            "E_NPKG_WITNESS_INVALID",
+            "witness bundle `symbols` must be a non-empty list within NPKG_MAX_SYMBOLS",
+        )
+
+    entries_by_name: Dict[str, Tuple[bytes, bytes]] = {}
+    validated_entries: List[Dict[str, Any]] = []
+    for idx, item in enumerate(raw_symbols):
+        if not isinstance(item, dict):
+            raise NpkgError("E_NPKG_WITNESS_INVALID", f"witness.symbols[{idx}] must be an object")
+        unknown_item = set(item.keys()) - _ALLOWED_BUNDLE_ENTRY_FIELDS
+        if unknown_item:
+            raise NpkgError(
+                "E_NPKG_WITNESS_INVALID",
+                f"unknown field(s) in witness.symbols[{idx}]: {sorted(unknown_item)}",
+            )
+        sym_name = item.get("symbol_name")
+        if not isinstance(sym_name, str) or not sym_name.strip() or sym_name != sym_name.strip():
+            raise NpkgError("E_NPKG_WITNESS_INVALID", f"witness.symbols[{idx}] invalid symbol_name")
+        if sym_name in entries_by_name:
+            raise NpkgError(
+                "E_NPKG_WITNESS_INVALID",
+                f"duplicate symbol receipt for `{sym_name}` in witness bundle",
+            )
+        entry_spec = _decode_lower_hex32(
+            item.get("spec_id"), f"witness.symbols[{idx}].spec_id", "E_NPKG_WITNESS_INVALID"
+        )
+        entry_abi = _decode_lower_hex32(
+            item.get("abi_id"), f"witness.symbols[{idx}].abi_id", "E_NPKG_WITNESS_INVALID"
+        )
+        entry_art = _decode_lower_hex32(
+            item.get("artifact_blake3"),
+            f"witness.symbols[{idx}].artifact_blake3",
+            "E_NPKG_WITNESS_INVALID",
+        )
+        _decode_lower_hex32(
+            item.get("stmt_blake3"), f"witness.symbols[{idx}].stmt_blake3", "E_NPKG_WITNESS_INVALID"
+        )
+        _decode_lower_hex32(
+            item.get("claim_id"), f"witness.symbols[{idx}].claim_id", "E_NPKG_WITNESS_INVALID"
+        )
+        _decode_lower_hex32(
+            item.get("release_receipt_blake3"),
+            f"witness.symbols[{idx}].release_receipt_blake3",
+            "E_NPKG_WITNESS_INVALID",
+        )
+        ikv = item.get("independent_kernel_verified")
+        if not isinstance(ikv, bool):
+            raise NpkgError(
+                "E_NPKG_WITNESS_INVALID",
+                f"witness.symbols[{idx}].independent_kernel_verified must be boolean",
+            )
+        sig_hex = item.get("lms_receipt_signature_hex")
+        if sig_hex is not None and not isinstance(sig_hex, str):
+            raise NpkgError(
+                "E_NPKG_WITNESS_INVALID",
+                f"witness.symbols[{idx}].lms_receipt_signature_hex must be string or null",
+            )
+        if not hmac.compare_digest(entry_abi, pkg.abi_id):
+            raise NpkgError(
+                "E_NPKG_WITNESS_INVALID",
+                f"witness symbol `{sym_name}` abi_id disagrees with container",
+            )
+        if not ikv:
+            raise NpkgError(
+                "E_NPKG_WITNESS_INVALID",
+                f"witness symbol `{sym_name}` declares independent_kernel_verified=false",
+            )
+        entries_by_name[sym_name] = (entry_spec, entry_art)
+        validated_entries.append(item)
+
+    recomputed_b3 = compute_symbol_receipt_bundle_blake3(
+        bundle["schema"],
+        bundle["spec_id"],
+        bundle["contract_id"],
+        bundle["abi_id"],
+        bundle["so_blake3"],
+        validated_entries,
+    )
+    if not hmac.compare_digest(recomputed_b3, declared_bundle_b3):
+        raise NpkgError(
+            "E_NPKG_WITNESS_HASH_MISMATCH",
+            "witness bundle_blake3 does not match recomputed noble-symbol-receipt-bundle-digest/v1",
+        )
+    if expected_bundle_b3 is not None and not hmac.compare_digest(recomputed_b3, expected_bundle_b3):
+        raise NpkgError(
+            "E_NPKG_WITNESS_HASH_MISMATCH",
+            "witness bundle_blake3 does not match manifest.symbol_receipts_blake3",
+        )
+
+    if set(entries_by_name.keys()) != set(selected_by_name.keys()):
+        raise NpkgError(
+            "E_NPKG_WITNESS_INVALID",
+            "witness bundle symbol set disagrees with exported container symbols",
+        )
+    for sym_name, sym in selected_by_name.items():
+        entry_spec, entry_art = entries_by_name[sym_name]
+        code_slice = pkg.exec_text[sym.exec_offset : sym.exec_offset + sym.size_bytes]
+        if not hmac.compare_digest(entry_art, blake3_256(code_slice)):
+            raise NpkgError(
+                "E_NPKG_PIN_MISMATCH",
+                f"witness symbol `{sym_name}` artifact_blake3 disagrees with exec_text slice",
+            )
+        if not hmac.compare_digest(entry_spec, pinned_spec_ids[sym_name]):
+            raise NpkgError(
+                "E_NPKG_PIN_MISMATCH",
+                f"symbols.{sym_name}.spec_id disagrees with witness receipt",
+            )
+
+
+# ---------------------------------------------------------------------------
+# Strict `noble-pinned-spec-manifest/v2` Keyless Pin Verification
+# ---------------------------------------------------------------------------
 
 
 def verify_npkg_with_pinned_manifest(
@@ -611,16 +928,12 @@ def verify_npkg_with_pinned_manifest(
 ) -> AuthenticatedNpkgPackage:
     """Verify `.npkg` structural integrity + `noble-pinned-spec-manifest/v2` exact symbol pins."""
     pkg = verify_npkg_structural(npkg_bytes)
-
-    try:
-        doc = json.loads(manifest_json, object_pairs_hook=_strict_json_object_pairs)
-    except NpkgError:
-        raise
-    except Exception as exc:
-        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"manifest JSON syntax error: {exc}") from exc
-
-    if not isinstance(doc, dict):
-        raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", "manifest root must be a JSON object")
+    doc = _parse_strict_json_object(
+        manifest_json,
+        "E_NPKG_MANIFEST_DUPLICATE_KEY",
+        "E_NPKG_PINNED_SPEC_INVALID",
+        "pinned spec manifest",
+    )
 
     schema = doc.get("schema")
     if schema == SCHEMA_PINNED_SPEC_MANIFEST_V1:
@@ -650,21 +963,17 @@ def verify_npkg_with_pinned_manifest(
 
     witness_mode = doc.get("witness")
     requires_spec_id = witness_mode != "none"
+    expected_bundle_b3: Optional[bytes] = None
     if witness_mode not in (None, "none", "symbol_receipts"):
         raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"invalid witness policy `{witness_mode}`")
     if witness_mode == "symbol_receipts":
-        expected_witness_b3 = _decode_lower_hex32(
+        expected_bundle_b3 = _decode_lower_hex32(
             doc.get("symbol_receipts_blake3"), "manifest.symbol_receipts_blake3"
         )
         if len(pkg.witness_bytes) == 0:
             raise NpkgError(
                 "E_NPKG_WITNESS_MISSING",
                 "manifest requires witness=symbol_receipts but container witness section is empty",
-            )
-        if not hmac.compare_digest(blake3_256(pkg.witness_bytes), expected_witness_b3):
-            raise NpkgError(
-                "E_NPKG_WITNESS_HASH_MISMATCH",
-                "container witness BLAKE3-256 does not match manifest.symbol_receipts_blake3",
             )
     elif witness_mode is None:
         if "symbol_receipts_blake3" in doc and doc["symbol_receipts_blake3"] is not None:
@@ -677,21 +986,42 @@ def verify_npkg_with_pinned_manifest(
                 "E_NPKG_WITNESS_MISSING",
                 "default witness policy requires a non-empty container witness section",
             )
-    elif "symbol_receipts_blake3" in doc and doc["symbol_receipts_blake3"] is not None:
-        raise NpkgError(
-            "E_NPKG_PINNED_SPEC_INVALID",
-            "symbol_receipts_blake3 forbidden unless witness=symbol_receipts",
-        )
+    else:
+        if "symbol_receipts_blake3" in doc and doc["symbol_receipts_blake3"] is not None:
+            raise NpkgError(
+                "E_NPKG_PINNED_SPEC_INVALID",
+                "symbol_receipts_blake3 forbidden unless witness=symbol_receipts",
+            )
+        if len(pkg.witness_bytes) > 0:
+            raise NpkgError(
+                "E_NPKG_UNEXPECTED_WITNESS",
+                "container carries non-empty witness section when manifest witness=none",
+            )
 
     symbols_obj = doc.get("symbols")
     if not isinstance(symbols_obj, dict) or not symbols_obj:
         raise NpkgError("E_NPKG_PINNED_SPEC_MISSING", "manifest `symbols` map must be non-empty")
 
-    if pkg.is_fat_multi_isa and target_isa is None:
-        raise NpkgError(
-            "E_NPKG_TARGET_ISA_REQUIRED",
-            "fat multi-ISA .npkg requires an explicit target_isa for pinned-manifest verification",
-        )
+    expected_so_b3 = pkg.artifact_blake3
+    if pkg.is_fat_multi_isa:
+        if target_isa is None:
+            raise NpkgError(
+                "E_NPKG_TARGET_ISA_REQUIRED",
+                "fat multi-ISA .npkg requires an explicit target_isa for pinned-manifest verification",
+            )
+        selected_slice = pkg.select_isa_slice([target_isa])
+        if selected_slice is None:
+            raise NpkgError(
+                "E_NPKG_ISA_SLICE_NOT_FOUND",
+                f"fat multi-ISA .npkg does not contain NFAT slice for target_isa `{target_isa}`",
+            )
+        expected_so_b3 = selected_slice.artifact_blake3
+    elif target_isa is not None:
+        if not pkg.symbols or not all(s.isa == target_isa for s in pkg.symbols):
+            raise NpkgError(
+                "E_NPKG_ISA_SLICE_NOT_FOUND",
+                f"single-ISA .npkg does not match requested target_isa `{target_isa}`",
+            )
 
     selected_symbols = [
         s for s in pkg.symbols if (target_isa is None or s.isa == target_isa)
@@ -714,6 +1044,7 @@ def verify_npkg_with_pinned_manifest(
 
     pinned_names: List[str] = []
     authenticated_syms: List[NpkgSymbol] = []
+    pinned_spec_ids: Dict[str, bytes] = {}
     for sym_name, pin in symbols_obj.items():
         if not isinstance(pin, dict):
             raise NpkgError("E_NPKG_PINNED_SPEC_INVALID", f"symbols.{sym_name} must be an object")
@@ -730,9 +1061,9 @@ def verify_npkg_with_pinned_manifest(
                 f"symbols.{sym_name}.spec_id presence disagrees with witness policy",
             )
         if has_spec:
-            expected_sid = _decode_lower_hex32(pin["spec_id"], f"symbols.{sym_name}.spec_id")
-            if not hmac.compare_digest(expected_sid, pkg.spec_id):
-                raise NpkgError("E_NPKG_PIN_MISMATCH", f"symbols.{sym_name}.spec_id mismatch")
+            pinned_spec_ids[sym_name] = _decode_lower_hex32(
+                pin["spec_id"], f"symbols.{sym_name}.spec_id"
+            )
 
         expected_art = _decode_lower_hex32(
             pin.get("artifact_blake3"), f"symbols.{sym_name}.artifact_blake3"
@@ -761,6 +1092,15 @@ def verify_npkg_with_pinned_manifest(
             )
         pinned_names.append(sym_name)
         authenticated_syms.append(sym)
+
+    if requires_spec_id:
+        _verify_symbol_receipt_bundle_witness(
+            pkg,
+            expected_so_b3,
+            expected_bundle_b3,
+            selected_by_name,
+            pinned_spec_ids,
+        )
 
     return AuthenticatedNpkgPackage(
         package=pkg,

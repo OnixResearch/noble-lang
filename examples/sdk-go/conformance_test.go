@@ -17,37 +17,33 @@ const (
 )
 
 type conformanceMutation struct {
-	Kind     string `json:"kind"`
-	Offset   int    `json:"offset"`
-	Mask     byte   `json:"mask"`
-	Len      int    `json:"len"`
-	BytesHex string `json:"bytes_hex"`
-}
-
-type divergenceExpectation struct {
-	DivergenceID       string `json:"divergence_id"`
-	ObservedAccept     bool   `json:"observed_accept"`
-	ObservedErrorClass string `json:"observed_error_class"`
+	Kind         string `json:"kind"`
+	Offset       int    `json:"offset"`
+	Mask         byte   `json:"mask"`
+	Len          int    `json:"len"`
+	BytesHex     string `json:"bytes_hex"`
+	MetadataJSON string `json:"metadata_json"`
 }
 
 type conformanceVector struct {
-	ID                   string                           `json:"id"`
-	Category             string                           `json:"category"`
-	Description          string                           `json:"description"`
-	NpkgFile             string                           `json:"npkg_file"`
-	ManifestFile         string                           `json:"manifest_file"`
-	TargetIsa            *string                          `json:"target_isa"`
-	Mutation             *conformanceMutation             `json:"mutation"`
-	PostAuthLookupSymbol *string                          `json:"post_auth_lookup_symbol"`
-	ExpectedAccept       bool                             `json:"expected_accept"`
-	ApplicableVerifiers  []string                         `json:"applicable_verifiers"`
-	ExpectedErrorClass   *string                          `json:"expected_error_class"`
-	VerifierDivergences  map[string]divergenceExpectation `json:"verifier_divergences"`
+	ID                   string                `json:"id"`
+	Category             string                `json:"category"`
+	Description          string                `json:"description"`
+	NpkgFile             string                `json:"npkg_file"`
+	ManifestFile         string                `json:"manifest_file"`
+	TargetIsa            *string               `json:"target_isa"`
+	Mutation             *conformanceMutation  `json:"mutation"`
+	PostAuthLookupSymbol *string               `json:"post_auth_lookup_symbol"`
+	ExpectedAccept       bool                  `json:"expected_accept"`
+	ApplicableVerifiers  []string              `json:"applicable_verifiers"`
+	ExpectedErrorClass   *string               `json:"expected_error_class"`
+	VerifierDivergences  map[string]any        `json:"verifier_divergences"`
 }
 
 type conformanceSuite struct {
-	Schema  string              `json:"schema"`
-	Vectors []conformanceVector `json:"vectors"`
+	Schema           string              `json:"schema"`
+	KnownDivergences []any               `json:"known_divergences"`
+	Vectors          []conformanceVector `json:"vectors"`
 }
 
 var goErrorClassToCodes = map[string][]string{
@@ -60,10 +56,13 @@ var goErrorClassToCodes = map[string][]string{
 	"pin_artifact_mismatch":     {"E_NPKG_PIN_MISMATCH"},
 	"pin_spec_id_mismatch":      {"E_NPKG_PIN_MISMATCH"},
 	"target_isa_required":       {"E_NPKG_TARGET_ISA_REQUIRED"},
+	"isa_slice_not_found":       {"E_NPKG_ISA_SLICE_NOT_FOUND"},
 	"unpinned_symbol_lookup":    {"E_NPKG_UNPINNED_SYMBOL"},
 	"witness_missing":           {"E_NPKG_WITNESS_MISSING"},
+	"unexpected_witness":        {"E_NPKG_UNEXPECTED_WITNESS"},
 	"witness_hash_mismatch":     {"E_NPKG_WITNESS_HASH_MISMATCH"},
-	"duplicate_json_key":        {"E_NPKG_MANIFEST_DUPLICATE_KEY"},
+	"duplicate_json_key":        {"E_NPKG_MANIFEST_DUPLICATE_KEY", "E_NPKG_METADATA_DUPLICATE_KEY", "E_NPKG_WITNESS_DUPLICATE_KEY"},
+	"metadata_id_mismatch":      {"E_NPKG_METADATA_ID_MISMATCH"},
 	"too_short":                 {"E_NPKG_TOO_SHORT"},
 	"length_mismatch":           {"E_NPKG_LENGTH_MISMATCH"},
 	"bad_magic":                 {"E_NPKG_BAD_MAGIC"},
@@ -87,6 +86,24 @@ func applyConformanceMutation(t *testing.T, base []byte, mut *conformanceMutatio
 		payB3 := Blake3_256(buf[payOff : payOff+payLen])
 		copy(buf[112:144], payB3[:])
 		copy(buf[320:352], payB3[:])
+		hdrB3 := Blake3_256(buf[:NpkgHeaderHashCovered])
+		copy(buf[480:512], hdrB3[:])
+		return buf
+	case "overwrite_metadata_rehash":
+		metaOff := int(binary.LittleEndian.Uint64(buf[160:168]))
+		metaLen := int(binary.LittleEndian.Uint64(buf[168:176]))
+		replacement := []byte(mut.MetadataJSON)
+		if len(replacement) > metaLen {
+			t.Fatalf("%s: replacement metadata (%d B) exceeds section (%d B)", id, len(replacement), metaLen)
+		}
+		padded := make([]byte, metaLen)
+		for i := range padded {
+			padded[i] = ' '
+		}
+		copy(padded, replacement)
+		copy(buf[metaOff:metaOff+metaLen], padded)
+		metaB3 := Blake3_256(padded)
+		copy(buf[288:320], metaB3[:])
 		hdrB3 := Blake3_256(buf[:NpkgHeaderHashCovered])
 		copy(buf[480:512], hdrB3[:])
 		return buf
@@ -139,18 +156,21 @@ func TestCanonicalNpkgConformanceV1Go(t *testing.T) {
 	if suite.Schema != conformanceSchema {
 		t.Fatalf("unexpected schema %q (want %q)", suite.Schema, conformanceSchema)
 	}
-	if len(suite.Vectors) < 20 {
-		t.Fatalf("expected >= 20 conformance vectors, got %d", len(suite.Vectors))
+	if len(suite.KnownDivergences) != 0 {
+		t.Fatalf("Wave 52 zero-divergence ratchet: expected 0 known_divergences, got %d", len(suite.KnownDivergences))
+	}
+	if len(suite.Vectors) < 25 {
+		t.Fatalf("expected >= 25 conformance vectors, got %d", len(suite.Vectors))
 	}
 
 	applicableRan := 0
-	divergenceChecked := 0
 
 	for _, vec := range suite.Vectors {
-		applies := slices.Contains(vec.ApplicableVerifiers, conformanceVerifierID)
-		div, hasDiv := vec.VerifierDivergences[conformanceVerifierID]
-		if !applies && !hasDiv {
-			t.Fatalf("%s: vector must either apply to %s or declare a verifier_divergence", vec.ID, conformanceVerifierID)
+		if len(vec.VerifierDivergences) != 0 {
+			t.Fatalf("%s: zero-divergence ratchet requires empty verifier_divergences", vec.ID)
+		}
+		if !slices.Contains(vec.ApplicableVerifiers, conformanceVerifierID) {
+			t.Fatalf("%s: every vector must apply directly to %s", vec.ID, conformanceVerifierID)
 		}
 
 		baseBytes, err := os.ReadFile(filepath.Join(suiteRoot, vec.NpkgFile))
@@ -167,59 +187,44 @@ func TestCanonicalNpkgConformanceV1Go(t *testing.T) {
 			targetIsa = *vec.TargetIsa
 		}
 
-		if applies {
-			applicableRan++
-			auth, verifyErr := VerifyWithPinnedManifest(npkgBytes, manifestBytes, targetIsa)
-			if vec.ExpectedAccept {
-				if verifyErr != nil {
-					t.Fatalf("%s: sdk-go unexpectedly rejected valid vector: %v", vec.ID, verifyErr)
-				}
-				if auth.TrustLevel != HonestTrustLevel {
-					t.Fatalf("%s: unexpected TrustLevel %q", vec.ID, auth.TrustLevel)
-				}
-				if auth.LeanProofReplayed {
-					t.Fatalf("%s: LeanProofReplayed must be false", vec.ID)
-				}
-				if auth.ManifestSchema != SchemaPinnedManifestV2 {
-					t.Fatalf("%s: unexpected ManifestSchema %q", vec.ID, auth.ManifestSchema)
-				}
-			} else {
-				if vec.ExpectedErrorClass == nil {
-					t.Fatalf("%s: negative vector missing expected_error_class", vec.ID)
-				}
-				if vec.PostAuthLookupSymbol != nil {
-					if verifyErr != nil {
-						t.Fatalf("%s: expected authentication to succeed before lookup test, got: %v", vec.ID, verifyErr)
-					}
-					_, lookupErr := auth.LookupPinnedSymbol(*vec.PostAuthLookupSymbol, targetIsa)
-					if lookupErr == nil {
-						t.Fatalf("%s: LookupPinnedSymbol(%q) MUST fail closed", vec.ID, *vec.PostAuthLookupSymbol)
-					}
-					assertGoErrorClass(t, vec.ID, lookupErr, *vec.ExpectedErrorClass)
-				} else {
-					if verifyErr == nil {
-						t.Fatalf("%s: sdk-go MUST reject adversarial vector", vec.ID)
-					}
-					assertGoErrorClass(t, vec.ID, verifyErr, *vec.ExpectedErrorClass)
-				}
+		applicableRan++
+		auth, verifyErr := VerifyWithPinnedManifest(npkgBytes, manifestBytes, targetIsa)
+		if vec.ExpectedAccept {
+			if verifyErr != nil {
+				t.Fatalf("%s: sdk-go unexpectedly rejected valid vector: %v", vec.ID, verifyErr)
+			}
+			if auth.TrustLevel != HonestTrustLevel {
+				t.Fatalf("%s: unexpected TrustLevel %q", vec.ID, auth.TrustLevel)
+			}
+			if auth.LeanProofReplayed {
+				t.Fatalf("%s: LeanProofReplayed must be false", vec.ID)
+			}
+			if auth.ManifestSchema != SchemaPinnedManifestV2 {
+				t.Fatalf("%s: unexpected ManifestSchema %q", vec.ID, auth.ManifestSchema)
 			}
 		} else {
-			divergenceChecked++
-			if div.ObservedAccept {
-				t.Fatalf("%s: expected documented rejection divergence", vec.ID)
+			if vec.ExpectedErrorClass == nil {
+				t.Fatalf("%s: negative vector missing expected_error_class", vec.ID)
 			}
-			_, verifyErr := VerifyWithPinnedManifest(npkgBytes, manifestBytes, targetIsa)
-			if verifyErr == nil {
-				t.Fatalf("%s: expected documented divergence rejection on %s", vec.ID, conformanceVerifierID)
+			if vec.PostAuthLookupSymbol != nil {
+				if verifyErr != nil {
+					t.Fatalf("%s: expected authentication to succeed before lookup test, got: %v", vec.ID, verifyErr)
+				}
+				_, lookupErr := auth.LookupPinnedSymbol(*vec.PostAuthLookupSymbol, targetIsa)
+				if lookupErr == nil {
+					t.Fatalf("%s: LookupPinnedSymbol(%q) MUST fail closed", vec.ID, *vec.PostAuthLookupSymbol)
+				}
+				assertGoErrorClass(t, vec.ID, lookupErr, *vec.ExpectedErrorClass)
+			} else {
+				if verifyErr == nil {
+					t.Fatalf("%s: sdk-go MUST reject adversarial vector", vec.ID)
+				}
+				assertGoErrorClass(t, vec.ID, verifyErr, *vec.ExpectedErrorClass)
 			}
-			assertGoErrorClass(t, vec.ID, verifyErr, div.ObservedErrorClass)
 		}
 	}
 
-	if applicableRan+divergenceChecked != len(suite.Vectors) {
-		t.Fatalf("accounted %d != total %d", applicableRan+divergenceChecked, len(suite.Vectors))
-	}
-	if applicableRan < 25 {
-		t.Fatalf("expected >= 25 direct Go SDK vectors, ran %d", applicableRan)
+	if applicableRan != len(suite.Vectors) {
+		t.Fatalf("ran %d != total %d", applicableRan, len(suite.Vectors))
 	}
 }
