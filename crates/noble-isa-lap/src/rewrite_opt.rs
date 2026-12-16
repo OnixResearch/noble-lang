@@ -526,10 +526,11 @@ fn x86_flags_dead_from(insts: &[RegAllocInst], start_idx: usize) -> bool {
             return true;
         }
         match spec.control_flow {
-            ControlFlowKind::Fallthrough | ControlFlowKind::Trap => {}
+            ControlFlowKind::Fallthrough => {}
             ControlFlowKind::ConditionalBranch
             | ControlFlowKind::UnconditionalBranch
-            | ControlFlowKind::Call => return false,
+            | ControlFlowKind::Call
+            | ControlFlowKind::Trap => return false,
             ControlFlowKind::Return => return true,
         }
     }
@@ -558,7 +559,7 @@ fn x86_flag_subset_dead_from(
             return true;
         }
         match spec.control_flow {
-            ControlFlowKind::Fallthrough | ControlFlowKind::Trap => {
+            ControlFlowKind::Fallthrough => {
                 idx += 1;
             }
             ControlFlowKind::ConditionalBranch => {
@@ -570,7 +571,9 @@ fn x86_flag_subset_dead_from(
                 }
                 return false;
             }
-            ControlFlowKind::UnconditionalBranch | ControlFlowKind::Call => return false,
+            ControlFlowKind::UnconditionalBranch
+            | ControlFlowKind::Call
+            | ControlFlowKind::Trap => return false,
             ControlFlowKind::Return => return true,
         }
     }
@@ -1682,10 +1685,11 @@ fn a64_nzcv_dead_from(insts: &[A64Inst], start_idx: usize) -> bool {
             return true;
         }
         match spec.control_flow {
-            ControlFlowKind::Fallthrough | ControlFlowKind::Trap => {}
+            ControlFlowKind::Fallthrough => {}
             ControlFlowKind::ConditionalBranch
             | ControlFlowKind::UnconditionalBranch
-            | ControlFlowKind::Call => return false,
+            | ControlFlowKind::Call
+            | ControlFlowKind::Trap => return false,
             ControlFlowKind::Return => return true,
         }
     }
@@ -4380,5 +4384,37 @@ mod tests {
             .expect("optimize movz+movk0");
         assert_eq!(r7.insts.len(), 2);
         assert_eq!(r7.trace.entries[0].rule, ProvedRewriteRuleId::A64MovzMovkZeroElim);
+
+        // 8. ControlFlowKind::Trap (`Int3` / `Brk`) MUST treat flags as live (fail-closed).
+        let x86_trap_flags = vec![
+            RegAllocInst::MovImm64 {
+                dst: Gpr::Rax,
+                imm: 0,
+            },
+            RegAllocInst::Int3,
+        ];
+        assert!(
+            !x86_flags_dead_from(&x86_trap_flags, 1),
+            "x86 Trap (Int3) must conservatively treat flags as live"
+        );
+        let r_trap_x86 = optimize_x86_stream(&x86_trap_flags, DEFAULT_REWRITE_STEP_BUDGET, None)
+            .expect("optimize x86 trap");
+        assert!(
+            !r_trap_x86.insts.iter().any(|ins| matches!(ins, RegAllocInst::XorSelf32 { .. })),
+            "MovImm64(0) before Int3 must NOT be rewritten to flag-clobbering XorSelf32"
+        );
+
+        let a64_trap_flags = vec![
+            A64Inst::AddImm {
+                rd: A64Reg::X0,
+                rn: A64Reg::X0,
+                imm12: 0,
+            },
+            A64Inst::Brk { imm16: 0 },
+        ];
+        assert!(
+            !a64_nzcv_dead_from(&a64_trap_flags, 1),
+            "AArch64 Trap (Brk) must conservatively treat NZCV flags as live"
+        );
     }
 }

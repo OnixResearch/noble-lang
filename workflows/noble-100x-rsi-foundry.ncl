@@ -7,7 +7,7 @@
 #   freeze_spec_dossier (Node 0)
 #     -> synthesize_candidates (Node 1)
 #     -> multi_isa_lower_and_rewrite_opt (Node 2)
-#     -> verify_delta_nostd_and_triple_kernel (Node 3) ---+
+#     -> verify_delta_nostd_and_preflight (Node 3) ---+
 #          |                                              |
 #          v                                              |
 #     hardware_bench_ecp5_and_zen5 (Node 4)               |
@@ -188,7 +188,7 @@ let multi_isa_lower_and_rewrite_opt_cmd =
   ++ "echo \"foundry:multi_isa_lower_and_rewrite_opt:packed\""
 in
 
-let verify_delta_nostd_and_triple_kernel_cmd =
+let verify_delta_nostd_and_preflight_cmd =
   prologue
   ++ "./scripts/check-tcb-hygiene.sh > \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; "
@@ -216,7 +216,7 @@ let verify_delta_nostd_and_triple_kernel_cmd =
   ++ "verification/gpu-lower/proofs/NobleRewriteTraceExt.lean > \"$OUT_ROOT/rewrite-trace-ext-proof-check.log\"; "
   ++ "\"$CARGO\" test --offline -p noble-isa-lap --lib rewrite_opt::tests > \"$OUT_ROOT/rewrite-trace-ext-verify.log\"; "
   ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/rewrite-trace-ext-verify.log\"; "
-  ++ "echo \"foundry:verify_delta_nostd_and_triple_kernel:passed\""
+  ++ "echo \"foundry:verify_delta_nostd_and_preflight:passed\""
 in
 
 let hardware_bench_ecp5_and_zen5_cmd =
@@ -281,7 +281,7 @@ in
 {
   meta = {
     name = "noble-100x-rsi-foundry",
-    description = "Noble 100x Wave Track 5 Autonomous Proof-Carrying RSI Kernel Foundry DAG: freeze_spec_dossier (real noble-spec-dossier verify + spec-breaker) -> synthesize_candidates -> multi_isa_lower_and_rewrite_opt -> verify_delta_nostd_and_triple_kernel (TCB hygiene + release NLD1 binary_delta_bench + no_std recipe/bound tests + NobleRewriteTraceExt proof/theorem & triple-kernel binary audit + rewrite_opt parity) -> hardware_bench_ecp5_and_zen5 -> native Condition -> native Merge -> promote_mantle_castore_hotswap.",
+    description = "Noble 100x Wave Track 5 Autonomous Proof-Carrying RSI Kernel Foundry DAG: freeze_spec_dossier (real noble-spec-dossier verify + spec-breaker) -> synthesize_candidates -> multi_isa_lower_and_rewrite_opt -> verify_delta_nostd_and_preflight (TCB hygiene + release NLD1 binary_delta_bench + no_std recipe/bound tests + NobleRewriteTraceExt static hygiene & triple-kernel binary presence + rewrite_opt parity; cold triple-kernel replay runs via nix flake check) -> hardware_bench_ecp5_and_zen5 -> native Condition -> native Merge -> promote_mantle_castore_hotswap.",
     created = "2026-12-15T18:50:00Z",
     modified = "2026-12-15T21:15:00Z",
   },
@@ -289,11 +289,11 @@ in
     shell_node     0 "freeze_spec_dossier"                   0  0 0,
     shell_node     1 "synthesize_candidates"                 4  1 0,
     shell_node     2 "multi_isa_lower_and_rewrite_opt"       8  2 0,
-    shell_node     3 "verify_delta_nostd_and_triple_kernel"  12 3 0,
+    shell_node     3 "verify_delta_nostd_and_preflight"      12 3 0,
     shell_node     4 "hardware_bench_ecp5_and_zen5"          16 4 0,
     condition_node 5 "condition_hardware_bench_ecp5_and_zen5" 20 ["passed", "denied"] 5 0,
     merge_node     6 "merge_verified_foundry_evidence"       23 [
-      "verify_delta_nostd_and_triple_kernel",
+      "verify_delta_nostd_and_preflight",
       "hardware_bench_passed",
     ] 6 0,
     shell_node     7 "promote_mantle_castore_hotswap"        26 7 0,
@@ -314,14 +314,14 @@ in
     shell     0 120 freeze_spec_dossier_cmd,
     shell     1 60  synthesize_candidates_cmd,
     shell     2 180 multi_isa_lower_and_rewrite_opt_cmd,
-    shell     3 420 verify_delta_nostd_and_triple_kernel_cmd,
+    shell     3 420 verify_delta_nostd_and_preflight_cmd,
     shell     4 180 hardware_bench_ecp5_and_zen5_cmd,
     condition 5 [
       { label = "passed", predicate = "contains:foundry-hw-bench:passed" },
       { label = "denied", predicate = "contains:foundry-hw-bench:denied" },
     ],
     merge     6 "collect" [
-      "verify_delta_nostd_and_triple_kernel",
+      "verify_delta_nostd_and_preflight",
       "hardware_bench_passed",
     ],
     shell     7 180 promote_mantle_castore_hotswap_cmd,

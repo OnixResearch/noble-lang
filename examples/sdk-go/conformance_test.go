@@ -63,6 +63,7 @@ var goErrorClassToCodes = map[string][]string{
 	"witness_hash_mismatch":     {"E_NPKG_WITNESS_HASH_MISMATCH"},
 	"duplicate_json_key":        {"E_NPKG_MANIFEST_DUPLICATE_KEY", "E_NPKG_METADATA_DUPLICATE_KEY", "E_NPKG_WITNESS_DUPLICATE_KEY"},
 	"metadata_id_mismatch":      {"E_NPKG_METADATA_ID_MISMATCH"},
+	"invalid_metadata":          {"E_NPKG_INVALID_METADATA"},
 	"too_short":                 {"E_NPKG_TOO_SHORT"},
 	"length_mismatch":           {"E_NPKG_LENGTH_MISMATCH"},
 	"bad_magic":                 {"E_NPKG_BAD_MAGIC"},

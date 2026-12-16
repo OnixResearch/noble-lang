@@ -1179,54 +1179,66 @@ fn build_verified_fat_slice_symbols(
     flat_symbols: &[ParsedFlatSymbol],
     exec_text: &[u8],
     target_isa: &str,
+    slice_payload: &[u8],
+    require_elf: bool,
 ) -> Result<(Vec<VerifiedNpkgSymbol>, ExportedElfSymbols), WitnessCheckError> {
-    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS)
-        .map_err(|_| werr("E_NPKG_TOO_MANY_SYMBOLS", "symbol cap overflow"))?;
-    let mut verified_syms = Vec::new();
-    let mut exported_map: ExportedElfSymbols = BTreeMap::new();
-    let mut seen_names: BTreeSet<&str> = BTreeSet::new();
-    for sym in flat_symbols {
-        if sym.isa != target_isa {
-            continue;
-        }
+    let max_syms = usize::try_from(NPKG_MAX_SYMBOLS).map_err(|_| werr("E_NPKG_TOO_MANY_SYMBOLS", "symbol cap overflow"))?;
+    let elf_exported = if require_elf || slice_payload.starts_with(b"\x7fELF") {
+        Some(audit_npkg_elf_dynsym_zero_unverified(slice_payload)?)
+    } else {
+        None
+    };
+    let (mut verified_syms, mut exported_map, mut seen_names, mut raw_spans) =
+        (Vec::new(), BTreeMap::new(), BTreeSet::new(), Vec::new());
+    for sym in flat_symbols.iter().filter(|s| s.isa == target_isa) {
         if verified_syms.len() >= max_syms {
-            return Err(werr(
-                "E_NPKG_TOO_MANY_SYMBOLS",
-                format!("fat slice `{target_isa}` exceeds {NPKG_MAX_SYMBOLS} symbols"),
-            ));
+            return Err(werr("E_NPKG_TOO_MANY_SYMBOLS", format!("fat slice `{target_isa}` exceeds {NPKG_MAX_SYMBOLS} symbols")));
         }
         if !seen_names.insert(sym.name.as_str()) {
-            return Err(werr(
-                "E_NPKG_DUPLICATE_SYMBOL",
-                format!("duplicate symbol `{}` for target_isa `{target_isa}`", sym.name),
-            ));
+            return Err(werr("E_NPKG_DUPLICATE_SYMBOL", format!("duplicate symbol `{}` for target_isa `{target_isa}`", sym.name)));
         }
-        let start = usize::try_from(sym.offset)
-            .map_err(|_| werr("E_NPKG_BAD_SYMBOL", "symbol offset overflow"))?;
-        let size_usize = usize::try_from(sym.size)
-            .map_err(|_| werr("E_NPKG_BAD_SYMBOL", "symbol size overflow"))?;
-        let end = start
-            .checked_add(size_usize)
-            .filter(|&e| e <= exec_text.len())
+        let start = usize::try_from(sym.offset).map_err(|_| werr("E_NPKG_BAD_SYMBOL", "symbol offset overflow"))?;
+        let size_usize = usize::try_from(sym.size).map_err(|_| werr("E_NPKG_BAD_SYMBOL", "symbol size overflow"))?;
+        let end = start.checked_add(size_usize).filter(|&e| e <= exec_text.len())
             .ok_or_else(|| werr("E_NPKG_BAD_SYMBOL", "symbol slice exceeds exec_text"))?;
         let slice_b3 = *blake3::hash(&exec_text[start..end]).as_bytes();
-        let vaddr = u64::from(sym.offset);
+        let vaddr = if let Some(ref elf_map) = elf_exported {
+            let Some(&(elf_b3, elf_sz, elf_vaddr)) = elf_map.get(&sym.name) else {
+                return Err(werr("E_NPKG_SYMTAB_MISMATCH", format!("fat symtab `{}` missing from slice ELF .dynsym", sym.name)));
+            };
+            if size_usize != elf_sz || slice_b3 != elf_b3 {
+                return Err(werr("E_NPKG_EXEC_TEXT_MISMATCH", format!("fat exec_text `{}` disagrees with slice ELF PF_X", sym.name)));
+            }
+            elf_vaddr
+        } else {
+            raw_spans.push((start, end));
+            u64::from(sym.offset)
+        };
         exported_map.insert(sym.name.clone(), (slice_b3, size_usize, vaddr));
         verified_syms.push(VerifiedNpkgSymbol {
-            name: sym.name.clone(),
-            offset: sym.offset,
-            size: sym.size,
-            stack_bound: sym.stack_bound,
-            isa: sym.isa.clone(),
-            vaddr,
-            slice_blake3: encode_hex(&slice_b3),
+            name: sym.name.clone(), offset: sym.offset, size: sym.size,
+            stack_bound: sym.stack_bound, isa: sym.isa.clone(), vaddr, slice_blake3: encode_hex(&slice_b3),
         });
     }
     if verified_syms.is_empty() {
-        return Err(werr(
-            "E_NPKG_ISA_SLICE_NOT_FOUND",
-            format!("fat multi-ISA .npkg has 0 symbols for target_isa `{target_isa}`"),
-        ));
+        return Err(werr("E_NPKG_ISA_SLICE_NOT_FOUND", format!("fat multi-ISA .npkg has 0 symbols for target_isa `{target_isa}`")));
+    }
+    if let Some(ref elf_map) = elf_exported {
+        if seen_names.len() != elf_map.len() {
+            return Err(werr("E_NPKG_SYMTAB_MISMATCH", "fat slice ELF .dynsym count disagrees with target_isa symtab"));
+        }
+    } else {
+        raw_spans.sort_unstable();
+        let (base_off, max_end) = (raw_spans[0].0, raw_spans.iter().map(|&(_, e)| e).max().unwrap_or(0));
+        if &exec_text[base_off..max_end] != slice_payload {
+            return Err(werr("E_NPKG_EXEC_TEXT_MISMATCH", "fat raw ISA exec_text disagrees with NFAT slice payload"));
+        }
+        let mut cursor = base_off;
+        for (s, e) in raw_spans {
+            if s > cursor { return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", "uncovered gap inside fat raw ISA slice")); }
+            cursor = cursor.max(e);
+        }
+        if cursor != max_end { return Err(werr("E_WITNESS_UNVERIFIED_EXEC_BYTES", "uncovered tail inside fat raw ISA slice")); }
     }
     verified_syms.sort_by_key(|s| s.offset);
     Ok((verified_syms, exported_map))
@@ -1236,28 +1248,11 @@ fn select_fat_isa_slice<'a>(
     container: &'a VerifiedNpkgContainer<'a>,
     target_isa: Option<&'a str>,
 ) -> Result<(&'a str, &'a NpkgFatSliceRecord<'a>), WitnessCheckError> {
-    let req_isa = target_isa.ok_or_else(|| {
-        werr(
-            "E_NPKG_TARGET_ISA_REQUIRED",
-            "fat multi-ISA .npkg requires explicit target_isa",
-        )
-    })?;
-    let selected_profile = NpkgCoreIsaProfile::parse_strict(req_isa).ok_or_else(|| {
-        werr(
-            "E_NPKG_ISA_SLICE_NOT_FOUND",
-            format!("unsupported target_isa `{req_isa}`"),
-        )
-    })?;
-    let selected_slice = container
-        .fat_slices
-        .iter()
-        .find(|s| s.isa_profile() == selected_profile)
-        .ok_or_else(|| {
-            werr(
-                "E_NPKG_ISA_SLICE_NOT_FOUND",
-                format!("fat multi-ISA .npkg does not contain NFAT slice for `{req_isa}`"),
-            )
-        })?;
+    let req_isa = target_isa.ok_or_else(|| werr("E_NPKG_TARGET_ISA_REQUIRED", "fat multi-ISA .npkg requires explicit target_isa"))?;
+    let selected_profile = NpkgCoreIsaProfile::parse_strict(req_isa)
+        .ok_or_else(|| werr("E_NPKG_ISA_SLICE_NOT_FOUND", format!("unsupported target_isa `{req_isa}`")))?;
+    let selected_slice = container.fat_slices.iter().find(|s| s.isa_profile() == selected_profile)
+        .ok_or_else(|| werr("E_NPKG_ISA_SLICE_NOT_FOUND", format!("fat multi-ISA .npkg does not contain NFAT slice for `{req_isa}`")))?;
     Ok((req_isa, selected_slice))
 }
 
@@ -1319,10 +1314,9 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
 
     if container.is_fat_multi_isa {
         let (req_isa, selected_slice) = select_fat_isa_slice(&container, target_isa)?;
+        let require_elf = !matches!(*auth, NpkgAuthPolicy::PinnedSpecZeroKey(_));
         let (verified_symbols, exported_symbols) = build_verified_fat_slice_symbols(
-            &container.symbols,
-            container.exec_text,
-            req_isa,
+            &container.symbols, container.exec_text, req_isa, selected_slice.payload_slice(), require_elf,
         )?;
         let actual_so_b3 = *selected_slice.artifact_blake3();
 

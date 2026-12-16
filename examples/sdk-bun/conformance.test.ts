@@ -81,6 +81,7 @@ const ERROR_CLASS_TO_CODES: Record<string, readonly string[]> = {
     "E_NPKG_WITNESS_DUPLICATE_KEY",
   ],
   metadata_id_mismatch: ["E_NPKG_METADATA_ID_MISMATCH"],
+  invalid_metadata: ["E_NPKG_INVALID_METADATA"],
   too_short: ["E_NPKG_TOO_SHORT"],
   length_mismatch: ["E_NPKG_LENGTH_MISMATCH"],
   bad_magic: ["E_NPKG_BAD_MAGIC"],
@@ -154,7 +155,7 @@ function applyMutation(base: Uint8Array, mutation: Mutation | null, id: string):
 }
 
 describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
-  test("executes all 30 positive and adversarial vectors with 0 divergences", () => {
+  test("executes all 31 positive and adversarial vectors with 0 divergences", () => {
     const suite = JSON.parse(
       readFileSync(resolve(SUITE_ROOT, "conformance_vectors.json"), "utf8")
     ) as ConformanceSuite;

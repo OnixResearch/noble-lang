@@ -191,34 +191,12 @@ pub fn run_verify_npkg_cli_with_env(
         .map(Path::to_path_buf);
 
     let replay_cfg = if require_replayed {
-        let nanoda_bin = Some(resolve_portable_tool_path(
-            "nanoda_bin",
-            nanoda_explicit.as_deref(),
-            Some(&lean_bin),
-            tc_env,
-        ));
-        let con_ron_bin = Some(resolve_portable_tool_path(
-            "con-ron",
-            con_ron_explicit.as_deref(),
-            Some(&lean_bin),
-            tc_env,
-        ));
-        let leanchecker_paranoid_bin = Some(resolve_portable_tool_path(
-            "leanchecker-paranoid",
-            paranoid_explicit.as_deref(),
-            Some(&lean_bin),
-            tc_env,
-        ));
+        let nanoda_bin = Some(resolve_portable_tool_path("nanoda_bin", nanoda_explicit.as_deref(), Some(&lean_bin), tc_env));
+        let con_ron_bin = Some(resolve_portable_tool_path("con-ron", con_ron_explicit.as_deref(), Some(&lean_bin), tc_env));
+        let leanchecker_paranoid_bin = Some(resolve_portable_tool_path("leanchecker-paranoid", paranoid_explicit.as_deref(), Some(&lean_bin), tc_env));
         Some(PackageSoLiveReplayConfig {
-            symbol_exports_dir: exports_dir_arg
-                .map(PathBuf::from)
-                .or(rcpts_parent)
-                .or(npkg_parent),
-            lean_bin,
-            nanoda_bin,
-            con_ron_bin,
-            leanchecker_paranoid_bin,
-            timeout_ms,
+            symbol_exports_dir: exports_dir_arg.map(PathBuf::from).or(rcpts_parent).or(npkg_parent),
+            lean_bin, nanoda_bin, con_ron_bin, leanchecker_paranoid_bin, timeout_ms,
         })
     } else {
         None
@@ -231,8 +209,7 @@ pub fn run_verify_npkg_cli_with_env(
 
     verify_npkg_bytes_with_policy_for_isa(
         &NpkgVerifyPolicyRequest {
-            npkg_bytes: &npkg_bytes,
-            auth,
+            npkg_bytes: &npkg_bytes, auth,
             manifest_override_json: manifest_override.as_deref(),
             symbol_receipts_override_json: sym_rcpts_override.as_deref(),
             replay_policy,

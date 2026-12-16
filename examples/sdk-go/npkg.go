@@ -896,7 +896,7 @@ func validateNpkgMetadataJSON(metadataSlice []byte, specID, contractID, abiID [3
 	for _, chk := range idChecks {
 		rawVal, ok := fields[chk.name]
 		if !ok {
-			continue
+			return newErr("E_NPKG_INVALID_METADATA", fmt.Sprintf("metadata missing required `%s` field", chk.name))
 		}
 		var s string
 		if err := json.Unmarshal(rawVal, &s); err != nil {

@@ -487,10 +487,11 @@ def main() -> None:
         make_symtab_entry("noble_add_u32", 0, len(x86_add), 0, "x86_64-baseline"),
         make_symtab_entry("noble_add_u32", 16, len(arm_add), 0, "aarch64-neon"),
     ]
+    v2_x86_so, _, _ = build_compact_et_dyn([("noble_add_u32", x86_add)])
     v2_nfat = build_nfat_payload(
         [
-            (3, b"\x7fELF-conformance-v1-x86_64-baseline"),
-            (4, b"\x7fELF-conformance-v1-aarch64-neon"),
+            (3, v2_x86_so),
+            (4, arm_add),
         ]
     )
     v2_meta = json.dumps(
@@ -1315,6 +1316,24 @@ def main() -> None:
             "expected_accept": False,
             "applicable_verifiers": hosted_four,
             "expected_error_class": "metadata_id_mismatch",
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_26_metadata_missing_required_ids_rejected",
+            "category": "negative",
+            "description": "Missing spec_id/contract_id/abi_id inside .npkg metadata JSON (with recomputed metadata/header BLAKE3) MUST fail closed across all 4 hosted verifiers",
+            "npkg_file": "fixtures/v1_single_isa.npkg",
+            "manifest_file": "manifests/v1_single_isa_valid.json",
+            "target_isa": None,
+            "mutation": {
+                "kind": "overwrite_metadata_rehash",
+                "metadata_json": '{"schema":"npkg-metadata/v1","package_name":"missing_ids.so"}',
+            },
+            "post_auth_lookup_symbol": None,
+            "verify_core_pin": None,
+            "expected_accept": False,
+            "applicable_verifiers": hosted_four,
+            "expected_error_class": "invalid_metadata",
             "verifier_divergences": {},
         },
     ]

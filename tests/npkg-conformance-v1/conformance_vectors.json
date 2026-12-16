@@ -8,7 +8,7 @@
     "sdk-bun",
     "sdk-go"
   ],
-  "fixtures_total_bytes": 28338,
+  "fixtures_total_bytes": 28858,
   "known_divergences": [],
   "vectors": [
     {
@@ -48,7 +48,7 @@
       "verify_core_pin": {
         "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
         "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
-        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+        "artifact_blake3": "ccd4eecc61c60150871f3578986d8bf79baa7dd566820e9a17ee1e9ad1e8f9cf"
       },
       "expected_accept": true,
       "applicable_verifiers": [
@@ -73,7 +73,7 @@
       "verify_core_pin": {
         "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
         "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
-        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+        "artifact_blake3": "ccd4eecc61c60150871f3578986d8bf79baa7dd566820e9a17ee1e9ad1e8f9cf"
       },
       "expected_accept": true,
       "applicable_verifiers": [
@@ -210,7 +210,7 @@
       "verify_core_pin": {
         "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
         "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
-        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+        "artifact_blake3": "ccd4eecc61c60150871f3578986d8bf79baa7dd566820e9a17ee1e9ad1e8f9cf"
       },
       "expected_accept": false,
       "applicable_verifiers": [
@@ -232,14 +232,14 @@
       "target_isa": "x86_64-baseline",
       "mutation": {
         "kind": "xor_byte_rehash_outer_payload",
-        "offset": 8415,
+        "offset": 8935,
         "mask": 1
       },
       "post_auth_lookup_symbol": null,
       "verify_core_pin": {
         "spec_id": "97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26",
         "exec_text_blake3": "e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee",
-        "artifact_blake3": "4d163fa2380460dbef1ea1ff64b50e1f58aa26880835f6f2a60cf17a8c8c6300"
+        "artifact_blake3": "ccd4eecc61c60150871f3578986d8bf79baa7dd566820e9a17ee1e9ad1e8f9cf"
       },
       "expected_accept": false,
       "applicable_verifiers": [
@@ -729,6 +729,29 @@
         "sdk-go"
       ],
       "expected_error_class": "metadata_id_mismatch",
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_26_metadata_missing_required_ids_rejected",
+      "category": "negative",
+      "description": "Missing spec_id/contract_id/abi_id inside .npkg metadata JSON (with recomputed metadata/header BLAKE3) MUST fail closed across all 4 hosted verifiers",
+      "npkg_file": "fixtures/v1_single_isa.npkg",
+      "manifest_file": "manifests/v1_single_isa_valid.json",
+      "target_isa": null,
+      "mutation": {
+        "kind": "overwrite_metadata_rehash",
+        "metadata_json": "{\"schema\":\"npkg-metadata/v1\",\"package_name\":\"missing_ids.so\"}"
+      },
+      "post_auth_lookup_symbol": null,
+      "verify_core_pin": null,
+      "expected_accept": false,
+      "applicable_verifiers": [
+        "noble-witness-check",
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "expected_error_class": "invalid_metadata",
       "verifier_divergences": {}
     }
   ]

@@ -269,19 +269,13 @@ pub(super) fn verify_pinned_spec_coverage(
             ));
         };
         if Some(*actual_spec) != pin.spec_id {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISMATCH",
-                format!("symbol `{sym}` spec_id differs from consumer pin"),
-            ));
+            return Err(werr("E_NPKG_PINNED_SPEC_MISMATCH", format!("symbol `{sym}` spec_id differs from consumer pin")));
         }
         verified_map.insert(sym.clone(), encode_hex(actual_spec));
     }
     for pinned_sym in symbols.keys() {
         if !exported_symbols.contains_key(pinned_sym) {
-            return Err(werr(
-                "E_NPKG_PINNED_SPEC_MISSING",
-                format!("consumer-pinned symbol `{pinned_sym}` is not exported by .npkg"),
-            ));
+            return Err(werr("E_NPKG_PINNED_SPEC_MISSING", format!("consumer-pinned symbol `{pinned_sym}` is not exported by .npkg")));
         }
     }
     Ok(verified_map)

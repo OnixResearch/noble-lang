@@ -125,6 +125,7 @@ fn error_code_matches_class(code: &str, class: &str) -> bool {
         "witness_hash_mismatch" => code == "E_NPKG_PINNED_SPEC_MISMATCH",
         "duplicate_json_key" => code == "E_WITNESS_DUPLICATE_JSON_KEY",
         "metadata_id_mismatch" => code == "E_NPKG_METADATA_ID_MISMATCH",
+        "invalid_metadata" => code == "E_NPKG_INVALID_METADATA",
         "too_short" => code == "E_NPKG_TOO_SHORT",
         "length_mismatch" => code == "E_NPKG_LENGTH_MISMATCH",
         "bad_magic" => code == "E_NPKG_BAD_MAGIC",
@@ -318,4 +319,65 @@ fn verify_npkg_cli_supports_fat_multi_isa_target_isa_flag() {
     assert!(!w_arm.admitted());
     assert!(!w_arm.verified());
     assert_eq!(w_arm.target_isa(), Some("aarch64-neon"));
+}
+
+fn rehash_fat_slice_and_container(buf: &mut [u8], slice_idx: usize) -> (usize, usize) {
+    let pay_off = usize::try_from(u64::from_le_bytes(buf[176..184].try_into().expect("pay_off"))).expect("usize");
+    let pay_len = usize::try_from(u64::from_le_bytes(buf[184..192].try_into().expect("pay_len"))).expect("usize");
+    let rec = pay_off + 16 + slice_idx * 64;
+    let s_off = usize::try_from(u64::from_le_bytes(buf[rec + 8..rec + 16].try_into().expect("s_off"))).expect("usize");
+    let s_len = usize::try_from(u64::from_le_bytes(buf[rec + 16..rec + 24].try_into().expect("s_len"))).expect("usize");
+    let s_b3 = *blake3::hash(&buf[pay_off + s_off..pay_off + s_off + s_len]).as_bytes();
+    buf[rec + 32..rec + 64].copy_from_slice(&s_b3);
+    let pay_b3 = *blake3::hash(&buf[pay_off..pay_off + pay_len]).as_bytes();
+    buf[112..144].copy_from_slice(&pay_b3);
+    buf[320..352].copy_from_slice(&pay_b3);
+    let hdr_b3 = *blake3::hash(&buf[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+    buf[480..512].copy_from_slice(&hdr_b3);
+    (pay_off + s_off, s_len)
+}
+
+#[test]
+fn fat_npkg_enforces_elf_audit_and_exec_text_binding_fail_closed() {
+    let root = suite_root();
+    let base = fs::read(root.join("fixtures/v2_fat_multi_isa.npkg")).expect("read fat fixture");
+    let manifest_x86 = fs::read_to_string(root.join("manifests/v2_fat_x86_64_valid.json")).expect("read x86 manifest");
+    let manifest_arm = fs::read_to_string(root.join("manifests/v2_fat_aarch64_valid.json")).expect("read arm manifest");
+
+    // 1. Dummy/corrupted `\x7fELF` slice stub inside NFAT (valid BLAKE3 hashes everywhere) MUST fail closed.
+    let mut dummy_elf = base.clone();
+    let (s0_abs, _s0_len) = rehash_fat_slice_and_container(&mut dummy_elf, 0);
+    assert_eq!(&dummy_elf[s0_abs..s0_abs + 4], b"\x7fELF");
+    dummy_elf[s0_abs + 4] = 0xFF; // corrupt EI_CLASS while preserving \x7fELF prefix
+    rehash_fat_slice_and_container(&mut dummy_elf, 0);
+    let err = verify_one(&dummy_elf, &manifest_x86, Some("x86_64-baseline"), None)
+        .expect_err("corrupted ELF fat slice must fail closed");
+    assert!(
+        err.code == "E_WITNESS_ELF_HEADER" || err.code == "E_WITNESS_LOADER_IMAGE",
+        "unexpected error code for corrupted ELF fat slice: {} ({})",
+        err.code,
+        err.message
+    );
+
+    // 2. Split-brain ELF slice: mutate PF_X instruction byte in NFAT slice 0 without changing exec_text.
+    let mut split_x86 = base.clone();
+    let x86_add = [0x89u8, 0xF8, 0x01, 0xF0, 0xC3];
+    let pos = split_x86[s0_abs..s0_abs + _s0_len]
+        .windows(x86_add.len())
+        .position(|w| w == x86_add)
+        .expect("locate x86_add inside ELF PF_X");
+    split_x86[s0_abs + pos] ^= 0x01;
+    rehash_fat_slice_and_container(&mut split_x86, 0);
+    let err = verify_one(&split_x86, &manifest_x86, Some("x86_64-baseline"), None)
+        .expect_err("split-brain ELF fat slice vs exec_text must fail closed");
+    assert_eq!(err.code, "E_NPKG_EXEC_TEXT_MISMATCH");
+
+    // 3. Split-brain raw ISA slice: mutate NFAT slice 1 (aarch64-neon) without changing exec_text.
+    let mut split_arm = base;
+    let (s1_abs, _s1_len) = rehash_fat_slice_and_container(&mut split_arm, 1);
+    split_arm[s1_abs] ^= 0xFF;
+    rehash_fat_slice_and_container(&mut split_arm, 1);
+    let err = verify_one(&split_arm, &manifest_arm, Some("aarch64-neon"), None)
+        .expect_err("split-brain raw ISA fat slice vs exec_text must fail closed");
+    assert_eq!(err.code, "E_NPKG_EXEC_TEXT_MISMATCH");
 }

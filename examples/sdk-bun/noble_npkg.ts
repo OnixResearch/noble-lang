@@ -814,11 +814,12 @@ function validateNpkgMetadataJson(
     ["abi_id", headerAbiId],
   ];
   for (const [field, expected] of idChecks) {
-    if (Object.prototype.hasOwnProperty.call(metaObj, field)) {
-      const parsed = decodeLowerHex32(metaObj[field], `metadata.${field}`, "E_NPKG_METADATA_ID_MISMATCH");
-      if (!ctEqual(parsed, expected)) {
-        throw new NpkgError("E_NPKG_METADATA_ID_MISMATCH", `metadata ${field} disagrees with .npkg header`);
-      }
+    if (!Object.prototype.hasOwnProperty.call(metaObj, field)) {
+      throw new NpkgError("E_NPKG_INVALID_METADATA", `metadata missing required ${field} field`);
+    }
+    const parsed = decodeLowerHex32(metaObj[field], `metadata.${field}`, "E_NPKG_METADATA_ID_MISMATCH");
+    if (!ctEqual(parsed, expected)) {
+      throw new NpkgError("E_NPKG_METADATA_ID_MISMATCH", `metadata ${field} disagrees with .npkg header`);
     }
   }
   if (Object.prototype.hasOwnProperty.call(metaObj, "text_vaddr") && metaObj.text_vaddr !== null) {

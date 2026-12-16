@@ -650,15 +650,19 @@ def _validate_npkg_metadata_json(
         ("contract_id", header_contract_id),
         ("abi_id", header_abi_id),
     ):
-        if field in meta_obj:
-            parsed_id = _decode_lower_hex32(
-                meta_obj[field], f"metadata.{field}", err_code="E_NPKG_METADATA_ID_MISMATCH"
+        if field not in meta_obj:
+            raise NpkgError(
+                "E_NPKG_INVALID_METADATA",
+                f"metadata missing required `{field}` field",
             )
-            if not hmac.compare_digest(parsed_id, expected):
-                raise NpkgError(
-                    "E_NPKG_METADATA_ID_MISMATCH",
-                    f"metadata `{field}` disagrees with .npkg header",
-                )
+        parsed_id = _decode_lower_hex32(
+            meta_obj[field], f"metadata.{field}", err_code="E_NPKG_METADATA_ID_MISMATCH"
+        )
+        if not hmac.compare_digest(parsed_id, expected):
+            raise NpkgError(
+                "E_NPKG_METADATA_ID_MISMATCH",
+                f"metadata `{field}` disagrees with .npkg header",
+            )
     if "text_vaddr" in meta_obj and meta_obj["text_vaddr"] is not None:
         tv = meta_obj["text_vaddr"]
         if not isinstance(tv, int) or isinstance(tv, bool) or tv < 0:
