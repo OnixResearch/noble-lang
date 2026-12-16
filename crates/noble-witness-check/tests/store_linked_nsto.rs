@@ -706,3 +706,138 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         assert_eq!(err_trail.code, "E_NSTO_LENGTH_MISMATCH");
     }
 }
+
+fn decode_hex_nsto(raw: &str) -> Vec<u8> {
+    assert!(raw.len().is_multiple_of(2), "even hex len");
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for i in (0..raw.len()).step_by(2) {
+        out.push(u8::from_str_radix(&raw[i..i + 2], 16).expect("valid hex byte"));
+    }
+    out
+}
+
+fn apply_nsto_mutation(mut data: Vec<u8>, mutation: &serde_json::Value, id: &str) -> Vec<u8> {
+    if mutation.is_null() {
+        return data;
+    }
+    match mutation["kind"].as_str().expect("mutation.kind") {
+        "xor_byte" => {
+            let off = usize::try_from(mutation["offset"].as_u64().expect("offset")).expect("usize");
+            let mask = u8::try_from(mutation["mask"].as_u64().expect("mask")).expect("u8");
+            data[off] ^= mask;
+            data
+        }
+        "overwrite_hex" => {
+            let off = usize::try_from(mutation["offset"].as_u64().expect("offset")).expect("usize");
+            let patch = decode_hex_nsto(mutation["bytes_hex"].as_str().expect("bytes_hex"));
+            data[off..off + patch.len()].copy_from_slice(&patch);
+            data
+        }
+        "truncate" => {
+            let len = usize::try_from(mutation["len"].as_u64().expect("len")).expect("usize");
+            data.truncate(len);
+            data
+        }
+        "append_hex" => {
+            let extra = decode_hex_nsto(mutation["bytes_hex"].as_str().expect("bytes_hex"));
+            data.extend_from_slice(&extra);
+            data
+        }
+        other => panic!("{id}: unsupported NSTO mutation kind `{other}`"),
+    }
+}
+
+#[test]
+fn canonical_nsto_conformance_v1_verus_core_and_witness_check() {
+    use noble_verify_core::store_linked::{
+        parse_and_verify_nsto, ArtifactBaseTableCore,
+    };
+    use std::fs;
+    use std::path::Path;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("tests")
+        .join("nsto-conformance-v1");
+    let raw = fs::read_to_string(root.join("conformance_vectors.json"))
+        .expect("read tests/nsto-conformance-v1/conformance_vectors.json");
+    let doc: serde_json::Value = serde_json::from_str(&raw).expect("parse nsto conformance JSON");
+    assert_eq!(doc["schema"].as_str(), Some("noble-nsto-conformance-vectors/v1"));
+    assert_eq!(doc["known_divergences"].as_array().expect("known_divergences").len(), 0);
+    let vectors = doc["vectors"].as_array().expect("vectors");
+    assert!(vectors.len() >= 30, "expected >= 30 NSTO conformance vectors");
+
+    for v in vectors {
+        let id = v["id"].as_str().expect("id");
+        let op = v["operation"].as_str().expect("operation");
+        let expected_accept = v["expected_accept"].as_bool().expect("expected_accept");
+        let nsto_rel = v["nsto_file"].as_str().expect("nsto_file");
+        let base_bytes = fs::read(root.join(nsto_rel)).expect("read nsto fixture");
+        let cand_bytes = apply_nsto_mutation(base_bytes, &v["mutation"], id);
+
+        match op {
+            "verify" => {
+                let want_art_opt = v["expected_artifact_blake3"].as_str();
+                let hosted_res = verify_nsto_bytes(&cand_bytes).and_then(|h| {
+                    if let Some(want_art) = want_art_opt {
+                        if h.artifact_blake3() != want_art {
+                            return Err(noble_witness_check::WitnessCheckError::new(
+                                "E_NSTO_ARTIFACT_PIN_MISMATCH",
+                                "artifact_blake3 pin mismatch",
+                            ));
+                        }
+                    }
+                    Ok(h)
+                });
+                let core_res = if let Some(want_art) = want_art_opt {
+                    let pin_bytes: [u8; 32] = decode_hex_nsto(want_art)
+                        .try_into()
+                        .expect("32-byte artifact_blake3 pin");
+                    noble_verify_core::store_linked::parse_and_verify_nsto_pinned(
+                        &cand_bytes,
+                        &pin_bytes,
+                    )
+                } else {
+                    parse_and_verify_nsto(&cand_bytes)
+                };
+                if expected_accept {
+                    let h = hosted_res.unwrap_or_else(|e| panic!("{id}: hosted rejected valid vector: {e}"));
+                    let c = core_res.unwrap_or_else(|e| panic!("{id}: Verus core rejected valid vector: {e:?}"));
+                    assert_eq!(h.artifact_blake3(), v["expected_artifact_blake3"].as_str().expect("art b3"), "{id}: hosted artifact_blake3");
+                    assert_eq!(h.code_blake3(), v["expected_code_blake3"].as_str().expect("code b3"), "{id}: hosted code_blake3");
+                    assert_eq!(noble_verify_core::pqc_lms::encode_hex(&c.artifact_blake3()), v["expected_artifact_blake3"].as_str().expect("art b3"), "{id}: core artifact_blake3");
+                    assert_eq!(noble_verify_core::pqc_lms::encode_hex(&c.code_blake3()), v["expected_code_blake3"].as_str().expect("code b3"), "{id}: core code_blake3");
+                    assert_eq!(h.entries().len(), usize::try_from(v["expected_entry_count"].as_u64().expect("entries")).expect("usize"));
+                    assert_eq!(c.entries().len(), h.entries().len());
+                } else {
+                    assert!(hosted_res.is_err(), "{id}: hosted MUST reject adversarial NSTO vector");
+                    assert!(core_res.is_err(), "{id}: Verus core MUST reject adversarial NSTO vector");
+                }
+            }
+            "hotswap" => {
+                let base_rel = v["base_nsto_file"].as_str().expect("base_nsto_file");
+                let old_bytes = fs::read(root.join(base_rel)).expect("read base_nsto_file");
+                let old_hosted = verify_nsto_bytes(&old_bytes).expect("valid old hosted");
+                let old_core = parse_and_verify_nsto(&old_bytes).expect("valid old core");
+
+                let hosted_res = verify_nsto_bytes(&cand_bytes)
+                    .and_then(|cand| verify_nsto_hotswap_subsumption(&old_hosted, &cand).map(|_| ()));
+                let core_res = parse_and_verify_nsto(&cand_bytes).and_then(|cand| {
+                    let mut tbl = ArtifactBaseTableCore::new();
+                    let dep_idx = tbl.register_artifact(0x0010_0000, old_core)?;
+                    tbl.hot_swap_artifact(dep_idx, 0x0020_0000, cand).map(|_| ())
+                });
+
+                if expected_accept {
+                    hosted_res.unwrap_or_else(|e| panic!("{id}: hosted rejected valid hotswap: {e}"));
+                    core_res.unwrap_or_else(|e| panic!("{id}: Verus core rejected valid hotswap: {e:?}"));
+                } else {
+                    assert!(hosted_res.is_err(), "{id}: hosted MUST reject invalid hotswap");
+                    assert!(core_res.is_err(), "{id}: Verus core MUST reject invalid hotswap");
+                }
+            }
+            other => panic!("{id}: unsupported operation `{other}`"),
+        }
+    }
+}

@@ -769,6 +769,7 @@ PY
               ./examples/sdk-bun
               ./examples/sdk-go
               ./tests/npkg-conformance-v1
+              ./tests/nsto-conformance-v1
               ./workflows
             ];
           };
@@ -807,14 +808,15 @@ PY
             LOG="$TMPDIR/sdk-conformance-and-workflows.log"
             : > "$LOG"
 
-            echo "=== [1/5] Python SDK (.npkg + 44-vector canonical conformance v1) ===" | tee -a "$LOG"
+            echo "=== [1/5] Python SDK (.npkg 46-vector + NSTO v1 30-vector zero-dlopen conformance) ===" | tee -a "$LOG"
             python3 examples/sdk-python/test_noble_npkg.py 2>&1 | tee -a "$LOG"
             python3 examples/sdk-python/test_conformance.py 2>&1 | tee -a "$LOG"
+            python3 examples/sdk-python/test_noble_nsto.py 2>&1 | tee -a "$LOG"
 
-            echo "=== [2/5] Bun SDK (.npkg + 44-vector canonical conformance v1) ===" | tee -a "$LOG"
+            echo "=== [2/5] Bun SDK (.npkg 46-vector + NSTO v1 30-vector zero-dlopen conformance) ===" | tee -a "$LOG"
             bun test examples/sdk-bun/ 2>&1 | tee -a "$LOG"
 
-            echo "=== [3/5] Go SDK (.npkg + 44-vector canonical conformance v1) ===" | tee -a "$LOG"
+            echo "=== [3/5] Go SDK (.npkg 46-vector + NSTO v1 30-vector conformance) ===" | tee -a "$LOG"
             (cd examples/sdk-go && go test -count=1 -v ./...) 2>&1 | tee -a "$LOG"
 
             echo "=== [4/5] 5-Verifier Cross-Language .npkg Differential Fuzzer (250 seeded cases: Python, Bun, Go, noble-witness-check, #![no_std] noble-verify-core) ===" | tee -a "$LOG"

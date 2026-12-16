@@ -617,6 +617,11 @@
       "tier": "witness_check_bedrock"
     },
     {
+      "path": "crates/noble-witness-check/src/npkg/store_linked.rs",
+      "max_prod_loc": 1223,
+      "tier": "witness_check_bedrock"
+    },
+    {
       "path": "crates/noble-witness-check/src/option_b.rs",
       "max_prod_loc": 652,
       "tier": "witness_check_bedrock"
