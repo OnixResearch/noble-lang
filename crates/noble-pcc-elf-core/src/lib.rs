@@ -7,7 +7,7 @@ pub mod extent_math;
 pub mod interval_math;
 pub mod linked_window_core;
 pub mod nld1_nfat_core;
-pub mod npkg_header_core;
+pub mod npkg_header_core; pub mod store_link_core;
 pub mod wx_hotswap_core;
 
 #[cfg(test)]
