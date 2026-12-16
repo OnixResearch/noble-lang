@@ -1,0 +1,55 @@
+= Audit-to-Proofs & Vein Convergence Swarm (Verus 929/929, 10 Triple-Kernel Lean 4.35 Modules, Rust Type Proofs & `syn` AST Gate)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, proofs, verus, lean435, nanoda, con-ron, rust-types, vein, syn, tcb, audit
+:updated: 2026-12-16
+
+== 1. Overview
+
+Following the adversarial audit remediation (`f42eafe2`), a 6-worker parallel swarm converted all proof-eligible audit findings into machine-checked **Verus `#![no_std]` proofs**, **triple-kernel Lean 4.35 proofs**, **Rust compile-time type proofs**, and a real **`syn`/`proc_macro2` AST Verus verifier**, guided by latest upstream `OnixResearch/vein` (`cd34780`) semantic-drift and structural-clone analysis.
+
+== 2. Delivered Formal Proof Conversions
+
+=== Track 1 (`verus-tcb`) — Verus `#![no_std]` TCB Cores (`crates/noble-pcc-elf-core/src/`)
+* **`dag_scc_core.rs` (`[P0-1, P1-4, P2-5, P2-6]`):** Verus-proved `"inductive"` block membership (`validate_ind_block_membership`), `Quot.lift` single-ctor bounds (`validate_quot_eq_single_ctor`), `SEG_STR` `#<digits>` disjointness (`is_valid_delta_str_segment`, `lemma_valid_str_seg_never_hash_digits`), and structure-projection eligibility (`is_valid_struct_proj_target`). Wired directly into `noble-verify-core/src/{option_b_dag.rs, lean_kernel_nostd.rs, binary_delta_export.rs}`.
+* **`bound_dominance_core.rs` (`[P2-4, P3-12]`):** Verus-proved universal affine dominance over mixed bounded `[min, max]` and unbounded `[min, +inf)` domains (`prove_affine_dominates_domain`), universal `< 2^64` no-overflow (`prove_affine_no_u64_overflow`), and nested sibling non-overlap (`prove_nested_siblings_non_overlapping`). Wired directly into `noble-verify-core/src/linked_admission.rs`.
+* **`elf64_loader.rs` (`[P1-3]`):** Verus-proved `validate_static_pvh_phdr_and_shdr` (`PT_DYNAMIC`/`PT_INTERP`/`PT_TLS`/exec `PT_GNU_STACK` + `SHT_REL`/`RELA`/`RELR`/`DYNAMIC` rejection) and `validate_dynamic_carrier_header_and_pt_loads` (`ET_DYN|ET_EXEC` + 4 KiB congruence). Wired into `noble-pcc/src/loader_image.rs` (`-34` prod LOC in `noble-pcc`).
+* **`admission_core.rs` (`[P1-1, P2-1, P1-WIP-2]`):** Verus-proved `validate_stack_bound_against_evidence`, `validate_receipt_bound_authority_coupling`, and `validate_proof_commit_offline_gate`. Wired into `noble-pcc/src/release/receipt.rs` and `noble-verify-core/src/proof_commit.rs`.
+* **`store_link_core.rs` (`[P2-8, P3-9, P3-14]`):** Verus-proved `parse_nsto_dep_record`, `check_hotswap_dep_not_evicted`, and `validate_nsto_dep_graph_acyclic` (`lemma_topological_rank_implies_no_directed_cycle`). Wired into `noble-verify-core/src/store_linked.rs`, `noble-witness-check/src/npkg/store_linked.rs`, and `tools/noble-execd/src/store_linked_port.rs`.
+
+=== Track 2 (`verus-edge`) — Verus `#![no_std]` Boundary Cores (`crates/noble-pcc-core/src/`)
+* **`hss_state_core.rs` (`[P1-11]`):** Verus-proved SP 800-208 OTS anti-reuse (`HssLeafCursor`, `advance_hss_leaf_cursor`, `verify_journal_matches_cursor`, `verify_child_cache_matches_l0`, `lemma_hss_sequence_strictly_increasing`). Wired into `tools/noble-human-signer/src/hss_signer.rs`.
+* **`egress_core.rs` (`[P1-20, P2-20]`):** Verus-proved bounded lexical POSIX path normalizer (`normalize_posix_path_segments`, `lemma_normalized_has_no_dot_segments`), `is_sensitive_normalized_path`, and `has_url_authority_at_sign`. Wired into `tools/noble-agent-firewall/src/egress.rs`.
+* **`dossier_gate_core.rs` (`[P1-14, P2-23]`):** Verus-proved `check_mutation_kill_gate` and `check_sparse_grade_subsumption` (reflexive + transitive). Wired into `crates/noble-spec-dossier/src/{dossier.rs, subsumption.rs}`.
+* **`canonical_encode_core.rs` (`[P1-26a, P2-7, P2-24, P3-13]`):** Verus-proved length-prefixed framing roundtrip and injectivity (`lemma_lp_frame_injective`, `lemma_lp_pair_injective`). Wired into `tools/noble-human-signer/src/ceremony/mod.rs`.
+
+=== Track 3 (`lean-isa`) — Pure Lean 4.35 Triple-Kernel ISA Proofs (`verification/gpu-lower/proofs/`)
+* **`NobleCompanionLinkSoundSem.lean` (`[P0-2]`):** Constructive refutation `neg_empty_link_companion_unsound` + positive meta-theorem `linked_companion_eq_preserves_refinement` (`nanoda_bin` 8 MiB: `4,551` decls; `con-ron`: `4,091`; `leanchecker-paranoid`: PASS).
+* **`NobleZeroTrustAutoOpt.lean` (`[P1-27b]`):** Concrete byte decoder `ztDecodeCoreInsn`/`ztDecodeCoreProg`, universal roundtrips `ztDecodeCoreInsn_encode_roundtrip` & `ztDecodeCoreProg_encode_roundtrip`, and `ztSampleCalleeTrace` wired through real decoding (`nanoda_bin`: `8,915`; `con-ron`: `8,197`; `leanchecker-paranoid`: PASS).
+* **`NobleRewriteTraceExt.lean` (`[P1-27c]`):** Concrete scalar/VEX2/7-byte EVEX decoder `decodeExtInst`, universal roundtrip `decodeExtInst_encodeExtInst_roundtrip`, and 5-byte truncated EVEX refutation (`nanoda_bin`: `3,916`; `con-ron`: `3,546`; `leanchecker-paranoid`: PASS).
+* **`Aarch64LowerRefinement.lean` (`[P1-27a]`):** Guard-page-safe `execA64AbiAuth` + `MemReadableRange`/`MemWritableRange` extended to all 5 ARM64 kernels (`a64_all_5_kernels_guard_page_safe_auth`; `nanoda_bin`: `3,289`; `con-ron`: `2,955`; `leanchecker-paranoid`: PASS).
+* **`StoreLinkedBaseSem.lean` (`[P2-26b]`):** Concrete decoded-body bridge (`NstoDecodedBodyValid`, `storeld_decoded_x86_call_agrees`, `storeld_decoded_a64_call_agrees`, hot-swap preservation, real x86-64/AArch64 witnesses, trap-body refutation; `nanoda_bin`: `3,804`; `con-ron`: `3,423`; `leanchecker-paranoid`: PASS).
+
+=== Track 4 (`lean-sem`) — Pure Lean 4.35 Triple-Kernel Semantic Proofs (`verification/gpu-lower/proofs/`)
+* **`NobleOsRolesLoopSoundSem.lean` (`[P1-25]`):** Converged post-fixed-point + `break_if` soundness `os_roles_converged_loop_sound` + constructive refutations of dropped `break_if` and 3-pass shift-register OOB (`nanoda_bin`: `2,285`; `con-ron`: `2,032`; `leanchecker-paranoid`: PASS).
+* **`NobleAffineConservationSem.lean` (`[P1-26b]`):** Linear-handle conservation `affine_check_preserves_linear_conservation` + 3 constructive bypass refutations (`nanoda_bin`: `1,093`; `con-ron`: `917`; `leanchecker-paranoid`: PASS).
+* **`NobleAeadStreamingUniversal.lean` (`[P1-27d]`):** Chunked streaming ChaCha20/Poly1305 AEAD framing & roundtrip for arbitrary `aad.length, pt.length < 2^61` with non-vacuity witness `> 2,048 B` (`nanoda_bin`: `2,273`; `con-ron`: `2,053`; `leanchecker-paranoid`: PASS).
+* **`NobleFullParserRelocatable.lean` (`[P2-26a]`):** Pointer/register/canary-universal PIC parser refinement over arbitrary disjoint `(outPtr, inPtr, rsp0, retAddr, initRegs, initFlags, mem0)` (`nanoda_bin`: `2,963`; `con-ron`: `2,631`; `leanchecker-paranoid`: PASS).
+* **`NobleRoPtImmutabilitySem.lean` (`[P1-7]`):** Inductive PTE immutability & W^X preservation under Ring-0 writes when page-table frames are strictly read-only + writable-PT counterexample (`nanoda_bin`: `2,840`; `con-ron`: `2,555`; `leanchecker-paranoid`: PASS).
+
+=== Track 5 (`rust-types`) & Track 6 (`rust-pin-ast`) — Rust Compile-Time Type Proofs, `vein` Convergence & `syn` AST Gate
+* **Compile-Time Type Proofs:** Private-constructor `VerifiedProvenBound`, `ClaimBoundLedgerContext`, `AxiomPinnedExportDag`, closed `ApprovalVerdict`, sealed `VerifiedDossier`, and private-field Verus-verified `WxPageSlot` (`crates/noble-pcc/src/` prod LOC shrunk further to `16,393 <= 16,463`).
+* **`vein` Semantic-Drift Convergence (`OnixResearch/vein` `cd34780`):** Eliminated all high-confidence `strictly-weaker` / `incomparable` validator drift (`noble_synth_check::is_hex_64`, `spec_breaker::is_lowercase_hex64`, `dossier::is_hex_sig_at_least_64`, `noble-goose-bench::checked_align_up`), bringing `vein --find-semantic-drift` to **`0` high-confidence findings** (`0` high-confidence weaker).
+* **`syn`/`proc_macro2` Verus AST Gate (`crates/noble-ci-gates/src/verus_ast_gate.rs`):** Added `noble-ci-gates verus-ast-audit` replacing regex/lexer fragility with real Rust AST & `verus! { ... }` token-stream auditing across all 24 Verus crate files (`0` forbidden tokens, `0` cfg bypasses, `0` module-parity issues, `0` drift findings; also caught a legacy Python truncation on `spec_parse_pt_note_stream`).
+
+== 3. Integrated Verification Receipts
+
+* `./scripts/verify-verus.sh`: **PASS (`verified=929`, `errors=0`, `233/233` obligations, `233` fn + `317` `spec_fn` + `183` `pub const` pins across 22 Verus modules)**.
+* `noble-ci-gates verus-ast-audit`: **PASS (`24` files, `0` findings)**.
+* `./scripts/check-tcb-hygiene.sh`: **13/13 PASS (`noble-pcc` `prod_loc=16,393 <= 16,463`, `0` stray `.olean`s, `0` `sorry`/`admit`/`native_decide`/`bv_decide`)**.
+* `./scripts/check-zero-posix.sh`: **7/7 PASS** (all 10 `#![no_std]` cores across `x86_64`/`aarch64`/`riscv64`, 3-target freestanding C99, pure `#![no_std]` tests).
+* `noble-ci-gates check-tcb-rule-ledger`: **PASS (`31` rules, `80` symbols, `110` tests, `65` bedrock files, `tcb_lock_verified: true`)**.
+* `noble-ci-gates lean-core-uniqueness`: **PASS (`210` `.lean` files, `0` violations)**.
+* `vein --find-semantic-drift`: **`0` high-confidence findings** (`0` high-confidence `strictly-weaker`).
+
+Upstream Friction: none

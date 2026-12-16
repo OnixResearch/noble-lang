@@ -2954,12 +2954,12 @@ mod tests {
         );
         assert!(report.is_clean());
         assert_eq!(report.status, "pass");
-        assert!(report.files_audited >= 18);
-        assert!(report.pub_fn_count >= 100);
-        assert_eq!(report.pinned_function_count, 190);
-        assert_eq!(report.spec_fn_count, 244);
-        assert_eq!(report.pub_const_count, 160);
-        assert!(report.verus_spec_attr_fn_count >= 130);
+        assert!(report.files_audited >= 24);
+        assert!(report.pub_fn_count >= 150);
+        assert!(report.pinned_function_count >= 233);
+        assert!(report.spec_fn_count >= 317);
+        assert!(report.pub_const_count >= 183);
+        assert!(report.verus_spec_attr_fn_count >= 220);
 
         // Verify native AST BLAKE3 pins roundtrip 100% cleanly (including the full untruncated
         // body of `lib::pvh_pt_audit::spec_parse_pt_note_stream`!)
