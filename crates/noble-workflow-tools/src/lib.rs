@@ -14,6 +14,7 @@ pub mod proof_oracle;
 pub mod rsi_factory;
 pub mod rsi_foundry;
 pub mod rtl;
+pub mod rtl_lap;
 pub mod sandbox;
 pub mod ship;
 pub mod specialize;
