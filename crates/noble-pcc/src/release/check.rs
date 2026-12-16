@@ -1419,3 +1419,57 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+impl ReleaseEvidence {
+    pub(crate) fn for_bound_test(
+        verified_theorems: Vec<String>,
+        certified_max_stack_bytes: Option<u64>,
+        verification_depth: VerificationDepth,
+        statement_authority: Option<OptionBStatementAuthority>,
+    ) -> Self {
+        let tc = PinnedToolchain::pinned_for_test();
+        let art = *blake3::hash(b"bound-test-art").as_bytes();
+        let closure = *blake3::hash(b"bound-test-closure").as_bytes();
+        let subject = Subject::OptionBVerifiedExport {
+            spec_id: *blake3::hash(b"bound-test-spec").as_bytes(),
+            contract_id: *blake3::hash(b"bound-test-contract").as_bytes(),
+            abi_id: *blake3::hash(b"bound-test-abi").as_bytes(),
+            candidate_ssa_blake3: *blake3::hash(b"bound-test-ssa").as_bytes(),
+            artifact_blake3: art,
+            theorem_name: verified_theorems.first().cloned().unwrap_or_default(),
+            target_theorem_ast_blake3: *blake3::hash(b"bound-test-ast").as_bytes(),
+        };
+        let claim_id = subject.claim_id(&closure);
+        Self {
+            subject,
+            artifact_blake3: art,
+            claim_id,
+            source_closure_blake3: closure,
+            base_closure_blake3: closure,
+            semantics_blake3: blake3::Hash::from_bytes(closure).to_hex().to_string(),
+            stmt_blake3: blake3::hash(b"bound-test-stmt").to_hex().to_string(),
+            lean_module: "BoundTestMod".to_string(),
+            lean_binary_sha256: tc.lean_binary_sha256().to_string(),
+            libleanshared_sha256: tc.libleanshared_sha256().to_string(),
+            leanexport_sha256: tc.leanexport_sha256().to_string(),
+            nanoda_sha256: tc.nanoda_sha256().to_string(),
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            nanoda_declarations_checked: 100,
+            con_ron_sha256: tc.con_ron_sha256().to_string(),
+            con_ron_passed: true,
+            con_ron_ms: 0,
+            con_ron_declarations_checked: 100,
+            leanchecker_paranoid_sha256: tc.leanchecker_paranoid_sha256().to_string(),
+            export_blake3: *blake3::hash(b"bound-test-export").as_bytes(),
+            export_format_version: "1".to_string(),
+            exported_bytes: 1024,
+            axioms: vec!["propext".to_string(), "Quot.sound".to_string()],
+            verified_theorems,
+            certified_max_stack_bytes,
+            trust_model: RELEASE_TRUST_MODEL,
+            verification_depth,
+            statement_authority,
+        }
+    }
+}

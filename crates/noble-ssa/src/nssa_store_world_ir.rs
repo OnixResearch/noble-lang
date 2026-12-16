@@ -3672,7 +3672,19 @@ fn validate_var_name(name: &str, line_no: usize) -> Result<String, CallError> {
 
 fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, CallError> {
     let s = tok.trim().replace('_', "");
+    if s.starts_with('+') {
+        return Err(CallError::new(
+            "E_SW_PARSE",
+            format!("line {line_no}: leading `+` not permitted in immediate `{tok}`"),
+        ));
+    }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.starts_with('+') || hex.starts_with('-') {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid signed hex immediate `{tok}`"),
+            ));
+        }
         u64::from_str_radix(hex, 16).map_err(|e| {
             CallError::new(
                 "E_SW_PARSE",
@@ -3680,6 +3692,12 @@ fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, CallError> {
             )
         })
     } else if let Some(neg) = s.strip_prefix('-') {
+        if neg.starts_with('+') || neg.starts_with('-') {
+            return Err(CallError::new(
+                "E_SW_PARSE",
+                format!("line {line_no}: invalid negative immediate `{tok}`"),
+            ));
+        }
         let mag = neg.parse::<u64>().map_err(|e| {
             CallError::new(
                 "E_SW_PARSE",
@@ -4024,7 +4042,20 @@ impl<'a> SwParser<'a> {
             ));
         };
         let parse_arg_idx = |tok: &str| -> Result<usize, CallError> {
-            let v = parse_u64_imm(tok, line_no)? as usize;
+            let s = tok.trim().replace('_', "");
+            if s.starts_with('-') || s.starts_with('+') {
+                return Err(CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: @pre arg index `{tok}` must be non-negative"),
+                ));
+            }
+            let raw = parse_u64_imm(&s, line_no)?;
+            let v = usize::try_from(raw).map_err(|_| {
+                CallError::new(
+                    "E_SW_PARSE",
+                    format!("line {line_no}: @pre arg index {raw} out of range (0..4)"),
+                )
+            })?;
             if v >= 4 {
                 return Err(CallError::new(
                     "E_SW_PARSE",

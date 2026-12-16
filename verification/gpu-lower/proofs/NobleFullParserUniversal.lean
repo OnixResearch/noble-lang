@@ -17,6 +17,13 @@
   matching `expectedWords (dnsWireParseOutputs ...)` / `expectedWords (http1ReqParseOutputs ...)`
   (including untouched `0xAA` canary preservation on wrong-op / out-of-range-length refusals).
 
+  Honest Scope Note:
+  `NobleFullParserExecution.Universal` fixes the caller ABI harness (`entry op input`) to
+  concrete addresses (`rdi = 0x10000`, `rsi = 0x20000`, `rsp0 = 0x80008`, `retAddr = 0x90000`),
+  fixed initial register values (`rax0..r15_0`) and flags (`false`), and `0xAA` canary fill for
+  memory outside `input`. Universal quantification is over `(op, input, stack)` under this fixed
+  ABI harness rather than arbitrary symbolic pointer/register initializations.
+
   Verification Discipline:
   - Pure Lean 4.35 (`0 sorryAx`, `0 native_decide`, `0 bv_decide`).
   - Exported axioms strictly ⊆ `["propext", "Classical.choice", "Quot.sound"]`.

@@ -10,8 +10,11 @@
 //! - `FormatValidatedUnreplayed` is explicitly unreplayed offline metadata: it NEVER converts
 //!   into `ReleaseEvidence` or `ReleaseReceipt`!
 
+use std::collections::BTreeSet;
+
+use noble_verify_core::evidence::ExecutionModel;
 use noble_verify_core::release_receipt_wire as core_receipt_wire;
-use noble_verify_core::resource_bound::ProvenBound;
+use noble_verify_core::resource_bound::{AccountingRule, BoundExpr, ProvenBound, ResourceUnit};
 use serde::{Deserialize, Serialize};
 
 use crate::pcc_elf::{
@@ -133,8 +136,21 @@ pub(crate) const VALID_SUBJECT_KINDS: [&str; 10] = [
     "store_world_superopt",
 ];
 
+const MAX_RECEIPT_AXIOMS: usize = 64;
+
 fn hex32(bytes: &[u8; 32]) -> String {
     blake3::Hash::from_bytes(*bytes).to_hex().to_string()
+}
+
+fn decode_lower_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> {
+    let parsed = decode_hex_32(hex, field)?;
+    if hex != hex32(&parsed) {
+        return Err(ReleaseDenial::new(
+            "E_RELEASE_INVALID_HEX_DIGEST",
+            format!("{field} must be canonical 64 lowercase hex chars"),
+        ));
+    }
+    Ok(parsed)
 }
 
 /// Canonical digest over EVERY receipt field (ZERO `..` wildcards!).
@@ -218,9 +234,7 @@ impl ReleaseReceipt {
         Self::build_from_evidence(evidence, None)
     }
 
-    /// Mint a `ReleaseReceipt` from live consumer-generated `ReleaseEvidence` cryptographically
-    /// committing to a non-zero `certified_bound_blake3` inside `receipt_blake3`.
-    pub fn from_evidence_with_bound(
+    fn from_evidence_with_bound(
         evidence: &ReleaseEvidence,
         certified_bound_blake3: [u8; 32],
     ) -> Result<Self, ReleaseDenial> {
@@ -245,8 +259,9 @@ impl ReleaseReceipt {
         Ok(Self::build_from_evidence(evidence, Some(hex32(&certified_bound_blake3))))
     }
 
-    /// Mint a `ReleaseReceipt` cryptographically committing to a validated [`ProvenBound`] whose
-    /// `theorem_ref` was verified inside `evidence`.
+    /// Mint a `ReleaseReceipt` cryptographically committing to a validated [`ProvenBound`] backed
+    /// by what `evidence` actually proved (consumer-proved `X86_64StoreWorld` `StaticPeakStackBytes`
+    /// constant bound `>= evidence.certified_max_stack_bytes()`).
     pub fn from_evidence_with_proven_bound(
         evidence: &ReleaseEvidence,
         bound: &ProvenBound,
@@ -255,6 +270,29 @@ impl ReleaseReceipt {
             return Err(ReleaseDenial::new(
                 "E_RELEASE_RECEIPT_BOUND_THEOREM_MISMATCH",
                 format!("ProvenBound theorem_ref `{}` was not verified in ReleaseEvidence", bound.theorem_ref()),
+            ));
+        }
+        let Some(proved_max) = evidence.certified_max_stack_bytes() else {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_BOUND_UNPROVED",
+                "ReleaseEvidence does not carry a consumer-proved StaticPeakStackBytes bound",
+            ));
+        };
+        if bound.unit() != ResourceUnit::StackBytes
+            || bound.accounting_rule() != AccountingRule::StaticPeakStackBytes
+            || *bound.execution_model() != ExecutionModel::X86_64StoreWorld
+            || !bound.input_domain().params.is_empty()
+        {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_BOUND_UNPROVED",
+                format!("ProvenBound ({}/{}/{:?}) is not backed by StoreWorld StaticPeakStackBytes evidence",
+                    bound.unit().as_str(), bound.accounting_rule().as_str(), bound.execution_model()),
+            ));
+        }
+        if !matches!(bound.expr(), BoundExpr::Const(v) if *v >= proved_max) {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_BOUND_UNPROVED",
+                format!("ProvenBound expr {:?} does not dominate proved StaticPeakStackBytes ({proved_max})", bound.expr()),
             ));
         }
         Self::from_evidence_with_bound(evidence, compute_proven_bound_commitment(evidence.claim_id(), evidence.artifact_blake3(), bound))
@@ -468,12 +506,15 @@ impl UntrustedReceipt {
         let parsed_depth_opt = verification_depth.as_deref().map(VerificationDepth::parse_strict).transpose()?;
         let parsed_authority_opt = statement_authority.as_deref().map(OptionBStatementAuthority::parse_strict).transpose()?;
         if let Some(bound_hex) = certified_bound_blake3 {
-            let parsed_bound = decode_hex_32(bound_hex, "certified_bound_blake3")?;
+            let parsed_bound = decode_lower_hex_32(bound_hex, "certified_bound_blake3")?;
             if parsed_bound == [0u8; 32] {
                 return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST", "certified_bound_blake3 must be non-zero"));
             }
-            if *bound_hex != hex32(&parsed_bound) {
-                return Err(ReleaseDenial::new("E_RELEASE_INVALID_HEX_DIGEST", "certified_bound_blake3 must be canonical 64 lowercase hex chars"));
+            if parsed_authority_opt != Some(OptionBStatementAuthority::ConsumerGenerated) {
+                return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", "certified_bound_blake3 requires statement_authority=consumer_generated"));
+            }
+            if !matches!(parsed_depth_opt, Some(VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified)) {
+                return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_VERIFICATION_DEPTH", "certified_bound_blake3 requires compilation_verified or spec_verified depth"));
             }
         }
 
@@ -548,6 +589,13 @@ impl UntrustedReceipt {
                 "receipt toolchain SHA-256 hashes disagree with expected ReleasePolicy",
             ));
         }
+        if axioms.len() > MAX_RECEIPT_AXIOMS {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM",
+                format!("receipt declares {} axioms (max {MAX_RECEIPT_AXIOMS})", axioms.len()),
+            ));
+        }
+        let mut seen_axioms = BTreeSet::new();
         for ax in axioms {
             if !permitted_axioms.contains(ax) {
                 return Err(ReleaseDenial::new(
@@ -555,15 +603,21 @@ impl UntrustedReceipt {
                     format!("receipt declares unpermitted axiom `{ax}`"),
                 ));
             }
+            if !seen_axioms.insert(ax.as_str()) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_RECEIPT_DUPLICATE_AXIOM",
+                    format!("receipt declares duplicate axiom `{ax}`"),
+                ));
+            }
         }
 
-        // Validate canonical 64-hex digest fields.
-        let parsed_artifact = decode_hex_32(artifact_blake3, "artifact_blake3")?;
-        let parsed_claim = decode_hex_32(claim_id, "claim_id")?;
-        let _ = decode_hex_32(source_closure_blake3, "source_closure_blake3")?;
-        let _ = decode_hex_32(base_closure_blake3, "base_closure_blake3")?;
-        let _ = decode_hex_32(export_blake3, "export_blake3")?;
-        let _ = decode_hex_32(receipt_blake3, "receipt_blake3")?;
+        // Validate canonical 64-lowercase-hex digest fields.
+        let parsed_artifact = decode_lower_hex_32(artifact_blake3, "artifact_blake3")?;
+        let parsed_claim = decode_lower_hex_32(claim_id, "claim_id")?;
+        let _ = decode_lower_hex_32(source_closure_blake3, "source_closure_blake3")?;
+        let _ = decode_lower_hex_32(base_closure_blake3, "base_closure_blake3")?;
+        let _ = decode_lower_hex_32(export_blake3, "export_blake3")?;
+        let _ = decode_lower_hex_32(receipt_blake3, "receipt_blake3")?;
 
         let recomputed = compute_receipt_blake3_with_bound(
             ReceiptDigestInput {
@@ -1146,5 +1200,121 @@ mod lms_receipt_tests {
             upper_bound.revalidate_against(&policy, artifact, claim).unwrap_err().code,
             "E_RELEASE_INVALID_HEX_DIGEST"
         );
+    }
+
+    #[test]
+    fn audit_p1_1_and_p2_1_bound_forgery_and_revalidation_hardening() {
+        use std::collections::BTreeMap;
+        use noble_verify_core::resource_bound::{InputDomain, InputParamRange};
+
+        let ev = ReleaseEvidence::for_bound_test(
+            vec!["Demo.sw_pcc_sound".to_string()],
+            Some(4096),
+            VerificationDepth::CompilationVerified,
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        let empty_dom = InputDomain::new("store_world_entry", BTreeMap::new()).unwrap();
+
+        // P1-1: Valid constant stack bound >= proved_max passes.
+        let valid_exact = ProvenBound::new(
+            ResourceUnit::StackBytes, empty_dom.clone(), BoundExpr::Const(4096),
+            ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, "Demo.sw_pcc_sound",
+        ).unwrap();
+        let rcpt = ReleaseReceipt::from_evidence_with_proven_bound(&ev, &valid_exact).expect("exact stack bound passes");
+        assert!(rcpt.certified_bound_blake3().is_some());
+        let valid_looser = ProvenBound::new(
+            ResourceUnit::StackBytes, empty_dom.clone(), BoundExpr::Const(8192),
+            ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, "Demo.sw_pcc_sound",
+        ).unwrap();
+        assert!(ReleaseReceipt::from_evidence_with_proven_bound(&ev, &valid_looser).is_ok());
+
+        // P1-1 Exploit 1: under-reported Const(0) when proved_max == 4096 MUST fail closed!
+        let forged_zero = ProvenBound::new(
+            ResourceUnit::StackBytes, empty_dom.clone(), BoundExpr::Const(0),
+            ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, "Demo.sw_pcc_sound",
+        ).unwrap();
+        assert_eq!(
+            ReleaseReceipt::from_evidence_with_proven_bound(&ev, &forged_zero).unwrap_err().code,
+            "E_RELEASE_RECEIPT_BOUND_UNPROVED"
+        );
+
+        // P1-1 Exploit 2: unproved unit/rule (InclusiveNativeInstructions) MUST fail closed!
+        let forged_insn = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions, empty_dom.clone(), BoundExpr::Const(1),
+            ExecutionModel::X86_64StoreWorld, AccountingRule::InclusiveNativeInsnCount, "Demo.sw_pcc_sound",
+        ).unwrap();
+        assert_eq!(
+            ReleaseReceipt::from_evidence_with_proven_bound(&ev, &forged_insn).unwrap_err().code,
+            "E_RELEASE_RECEIPT_BOUND_UNPROVED"
+        );
+
+        // P1-1 Exploit 3: parameterized InputDomain MUST fail closed!
+        let mut params = BTreeMap::new();
+        params.insert("n".to_string(), InputParamRange { min: 0, max: Some(64) });
+        let param_dom = InputDomain::new("param_dom", params).unwrap();
+        let forged_param = ProvenBound::new(
+            ResourceUnit::StackBytes, param_dom, BoundExpr::Const(4096),
+            ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, "Demo.sw_pcc_sound",
+        ).unwrap();
+        assert_eq!(
+            ReleaseReceipt::from_evidence_with_proven_bound(&ev, &forged_param).unwrap_err().code,
+            "E_RELEASE_RECEIPT_BOUND_UNPROVED"
+        );
+
+        // P1-1 Exploit 4: evidence without certified_max_stack_bytes MUST fail closed!
+        let ev_no_stack = ReleaseEvidence::for_bound_test(
+            vec!["Demo.sw_pcc_sound".to_string()],
+            None,
+            VerificationDepth::CompilationVerified,
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        assert_eq!(
+            ReleaseReceipt::from_evidence_with_proven_bound(&ev_no_stack, &valid_exact).unwrap_err().code,
+            "E_RELEASE_RECEIPT_BOUND_UNPROVED"
+        );
+
+        // P2-1: certified_bound_blake3 coupling with ConsumerGenerated & CompilationVerified|SpecVerified
+        let policy = ReleasePolicy::pinned_435();
+        let art = *blake3::hash(b"p2-1-art").as_bytes();
+        let claim = *blake3::hash(b"p2-1-claim").as_bytes();
+        let bound_hex = hex32(blake3::hash(b"p2-1-bound").as_bytes());
+        let mut r_legacy_bound = sample_untrusted_receipt(art, claim);
+        r_legacy_bound.certified_bound_blake3 = Some(bound_hex.clone());
+        r_legacy_bound.statement_authority = Some(OptionBStatementAuthority::LegacyCallerSupplied.as_str().to_string());
+        r_legacy_bound.verification_depth = Some(VerificationDepth::CompilationVerified.as_str().to_string());
+        assert_eq!(
+            r_legacy_bound.revalidate_against(&policy, art, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN"
+        );
+        let mut r_stmt_bound = sample_untrusted_receipt(art, claim);
+        r_stmt_bound.certified_bound_blake3 = Some(bound_hex);
+        r_stmt_bound.statement_authority = Some(OptionBStatementAuthority::ConsumerGenerated.as_str().to_string());
+        r_stmt_bound.verification_depth = Some(VerificationDepth::StatementChecked.as_str().to_string());
+        assert_eq!(
+            r_stmt_bound.revalidate_against(&policy, art, claim).unwrap_err().code,
+            "E_RELEASE_RECEIPT_VERIFICATION_DEPTH"
+        );
+
+        // P2-1: uppercase hex on artifact/claim/source/base/export fails closed!
+        for mutate in [
+            (|r: &mut UntrustedReceipt| r.artifact_blake3 = r.artifact_blake3.to_ascii_uppercase()) as fn(&mut UntrustedReceipt),
+            |r| r.claim_id = r.claim_id.to_ascii_uppercase(),
+            |r| r.source_closure_blake3 = r.source_closure_blake3.to_ascii_uppercase(),
+            |r| r.base_closure_blake3 = r.base_closure_blake3.to_ascii_uppercase(),
+            |r| r.export_blake3 = r.export_blake3.to_ascii_uppercase(),
+        ] {
+            let mut r = sample_untrusted_receipt(art, claim);
+            mutate(&mut r);
+            assert_eq!(r.revalidate_against(&policy, art, claim).unwrap_err().code, "E_RELEASE_INVALID_HEX_DIGEST");
+        }
+
+        // P2-1: duplicate axioms & > 64 axioms fail closed!
+        let mut r_dup = sample_untrusted_receipt(art, claim);
+        r_dup.axioms = vec!["propext".to_string(), "propext".to_string()];
+        assert_eq!(r_dup.revalidate_against(&policy, art, claim).unwrap_err().code, "E_RELEASE_RECEIPT_DUPLICATE_AXIOM");
+
+        let mut r_many = sample_untrusted_receipt(art, claim);
+        r_many.axioms = vec!["propext".to_string(); 65];
+        assert_eq!(r_many.revalidate_against(&policy, art, claim).unwrap_err().code, "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM");
     }
 }

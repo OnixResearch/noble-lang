@@ -100,6 +100,36 @@ const O_NOFOLLOW_FLAG: i32 = 0o100_000;
 ))]
 const O_NOFOLLOW_FLAG: i32 = 0x0100;
 
+// Exact OS/architecture `O_NONBLOCK` bitmasks matching kernel UAPI headers (prevents FIFO open hangs):
+// - Linux x86/x86_64/aarch64/arm/riscv/powerpc/s390x/loongarch64: 0o4000 (0x800)
+// - macOS/iOS/BSD family: 0x0004
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86_64",
+        target_arch = "x86",
+        target_arch = "riscv64",
+        target_arch = "riscv32",
+        target_arch = "s390x",
+        target_arch = "loongarch64",
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NONBLOCK_FLAG: i32 = 0o4_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
+
 #[cfg(all(
     unix,
     not(any(
@@ -285,6 +315,20 @@ pub fn atomic_write_via_nofollow_temp_mode(
             dest_path.display()
         ));
     }
+    if let Some(parent_dir) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let dir_handle = fs::File::open(parent_dir).map_err(|e| {
+            format!(
+                "open parent directory `{}` for fsync after rename: {e}",
+                parent_dir.display()
+            )
+        })?;
+        dir_handle.sync_all().map_err(|e| {
+            format!(
+                "fsync parent directory `{}` after atomic rename: {e}",
+                parent_dir.display()
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -339,7 +383,7 @@ pub fn read_regular_file_nofollow(
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(O_NOFOLLOW_FLAG);
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     }
     let file = opts.open(path).map_err(|e| {
         if is_eloop_error(&e) {

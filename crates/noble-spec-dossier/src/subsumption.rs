@@ -452,19 +452,29 @@ pub struct SubsumptionFailure {
     pub diagnostic: Diagnostic,
 }
 
-fn extract_string_array(obj: &Value, field: &str) -> Vec<String> {
-    let Some(arr) = obj.get(field).and_then(Value::as_array) else {
-        return Vec::new();
+fn extract_string_array_strict(obj: &Value, field: &str) -> Result<Vec<String>, String> {
+    let Some(raw_val) = obj.get(field) else {
+        return Ok(Vec::new());
+    };
+    if raw_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = raw_val.as_array() else {
+        return Err(format!("field `{field}` must be an array of non-empty strings"));
     };
     let mut set = BTreeSet::new();
-    for item in arr {
-        if let Some(s) = item.as_str() {
-            if !s.is_empty() {
-                set.insert(s.to_string());
-            }
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(format!(
+                "field `{field}[{idx}]` must be a string, got non-string JSON value"
+            ));
+        };
+        if s.is_empty() {
+            return Err(format!("field `{field}[{idx}]` must be a non-empty string"));
         }
+        set.insert(s.to_string());
     }
-    set.into_iter().collect()
+    Ok(set.into_iter().collect())
 }
 
 fn float_precision_rank(mode: &str) -> Option<u8> {
@@ -506,25 +516,49 @@ pub fn check_subsumption(
         checked_dimensions.extend(pre_res.checked_dimensions);
     }
 
-    // 3. Capabilities subset
-    let caps_new = extract_string_array(c_new, "capabilities");
-    let caps_old = extract_string_array(c_old, "capabilities");
-    let caps_old_set: BTreeSet<&str> = caps_old.iter().map(String::as_str).collect();
-    let extra_caps: Vec<&str> = caps_new
-        .iter()
-        .map(String::as_str)
-        .filter(|c| !caps_old_set.contains(c))
-        .collect();
-    if !extra_caps.is_empty() {
-        violations.push(Violation {
-            dimension: "capabilities".to_string(),
-            code: None,
-            reason: "New contract requests capabilities not permitted by old contract".to_string(),
-            new_val: json!(caps_new),
-            old_val: json!(caps_old),
-        });
-    } else {
-        checked_dimensions.push("capabilities:subset".to_string());
+    // 3. Capabilities subset (fail-closed on malformed/non-string arrays)
+    match (
+        extract_string_array_strict(c_new, "capabilities"),
+        extract_string_array_strict(c_old, "capabilities"),
+    ) {
+        (Ok(caps_new), Ok(caps_old)) => {
+            let caps_old_set: BTreeSet<&str> = caps_old.iter().map(String::as_str).collect();
+            let extra_caps: Vec<&str> = caps_new
+                .iter()
+                .map(String::as_str)
+                .filter(|c| !caps_old_set.contains(c))
+                .collect();
+            if !extra_caps.is_empty() {
+                violations.push(Violation {
+                    dimension: "capabilities".to_string(),
+                    code: None,
+                    reason: "New contract requests capabilities not permitted by old contract"
+                        .to_string(),
+                    new_val: json!(caps_new),
+                    old_val: json!(caps_old),
+                });
+            } else {
+                checked_dimensions.push("capabilities:subset".to_string());
+            }
+        }
+        (Err(err), _) => {
+            violations.push(Violation {
+                dimension: "capabilities".to_string(),
+                code: None,
+                reason: format!("Malformed new contract capabilities: {err}"),
+                new_val: c_new.get("capabilities").cloned().unwrap_or(Value::Null),
+                old_val: c_old.get("capabilities").cloned().unwrap_or(Value::Null),
+            });
+        }
+        (_, Err(err)) => {
+            violations.push(Violation {
+                dimension: "capabilities".to_string(),
+                code: None,
+                reason: format!("Malformed old contract capabilities: {err}"),
+                new_val: c_new.get("capabilities").cloned().unwrap_or(Value::Null),
+                old_val: c_old.get("capabilities").cloned().unwrap_or(Value::Null),
+            });
+        }
     }
 
     // 4. Stack bound
@@ -555,46 +589,110 @@ pub fn check_subsumption(
         }
     }
 
-    // 5. Allowed clobbers subset
+    // 5. Allowed clobbers subset (fail-closed on malformed/non-string arrays)
     if c_old
         .get("allowed_clobbers")
         .is_some_and(|v| !v.is_null())
+        || c_new
+            .get("allowed_clobbers")
+            .is_some_and(|v| !v.is_null())
     {
-        let clob_new = extract_string_array(c_new, "allowed_clobbers");
-        let clob_old = extract_string_array(c_old, "allowed_clobbers");
-        let clob_old_set: BTreeSet<&str> = clob_old.iter().map(String::as_str).collect();
-        let extra_clobbers: Vec<&str> = clob_new
-            .iter()
-            .map(String::as_str)
-            .filter(|r| !clob_old_set.contains(r))
-            .collect();
-        if !extra_clobbers.is_empty() {
-            violations.push(Violation {
-                dimension: "allowed_clobbers".to_string(),
-                code: None,
-                reason: "New ABI clobbers registers/resources forbidden by old ABI".to_string(),
-                new_val: json!(clob_new),
-                old_val: json!(clob_old),
-            });
-        } else {
-            checked_dimensions.push("allowed_clobbers:subset".to_string());
+        match (
+            extract_string_array_strict(c_new, "allowed_clobbers"),
+            extract_string_array_strict(c_old, "allowed_clobbers"),
+        ) {
+            (Ok(clob_new), Ok(clob_old)) => {
+                if c_old.get("allowed_clobbers").is_some_and(|v| !v.is_null()) {
+                    let clob_old_set: BTreeSet<&str> =
+                        clob_old.iter().map(String::as_str).collect();
+                    let extra_clobbers: Vec<&str> = clob_new
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|r| !clob_old_set.contains(r))
+                        .collect();
+                    if !extra_clobbers.is_empty() {
+                        violations.push(Violation {
+                            dimension: "allowed_clobbers".to_string(),
+                            code: None,
+                            reason: "New ABI clobbers registers/resources forbidden by old ABI"
+                                .to_string(),
+                            new_val: json!(clob_new),
+                            old_val: json!(clob_old),
+                        });
+                    } else {
+                        checked_dimensions.push("allowed_clobbers:subset".to_string());
+                    }
+                }
+            }
+            (Err(err), _) => {
+                violations.push(Violation {
+                    dimension: "allowed_clobbers".to_string(),
+                    code: None,
+                    reason: format!("Malformed new ABI allowed_clobbers: {err}"),
+                    new_val: c_new.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
+                    old_val: c_old.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
+                });
+            }
+            (_, Err(err)) => {
+                violations.push(Violation {
+                    dimension: "allowed_clobbers".to_string(),
+                    code: None,
+                    reason: format!("Malformed old ABI allowed_clobbers: {err}"),
+                    new_val: c_new.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
+                    old_val: c_old.get("allowed_clobbers").cloned().unwrap_or(Value::Null),
+                });
+            }
         }
     }
 
-    // 6. Sparse grades pointwise ordering
-    let g_new_val = c_new
-        .get("sparse_grades")
-        .unwrap_or(&Value::Null);
-    let g_old_val = c_old
-        .get("sparse_grades")
-        .unwrap_or(&Value::Null);
+    // 6. Sparse grades pointwise ordering (fail-closed on malformed sparse_grades)
+    let g_new_val = c_new.get("sparse_grades").unwrap_or(&Value::Null);
+    let g_old_val = c_old.get("sparse_grades").unwrap_or(&Value::Null);
     let g_new_map = match normalize_sparse_grades(g_new_val) {
         Ok(CanonValue::Object(m)) => m,
-        _ => BTreeMap::new(),
+        Ok(_) => {
+            violations.push(Violation {
+                dimension: "sparse_grades".to_string(),
+                code: None,
+                reason: "New contract sparse_grades did not normalize to a JSON object".to_string(),
+                new_val: g_new_val.clone(),
+                old_val: g_old_val.clone(),
+            });
+            BTreeMap::new()
+        }
+        Err(err) => {
+            violations.push(Violation {
+                dimension: "sparse_grades".to_string(),
+                code: None,
+                reason: format!("Malformed new contract sparse_grades: {err}"),
+                new_val: g_new_val.clone(),
+                old_val: g_old_val.clone(),
+            });
+            BTreeMap::new()
+        }
     };
     let g_old_map = match normalize_sparse_grades(g_old_val) {
         Ok(CanonValue::Object(m)) => m,
-        _ => BTreeMap::new(),
+        Ok(_) => {
+            violations.push(Violation {
+                dimension: "sparse_grades".to_string(),
+                code: None,
+                reason: "Old contract sparse_grades did not normalize to a JSON object".to_string(),
+                new_val: g_new_val.clone(),
+                old_val: g_old_val.clone(),
+            });
+            BTreeMap::new()
+        }
+        Err(err) => {
+            violations.push(Violation {
+                dimension: "sparse_grades".to_string(),
+                code: None,
+                reason: format!("Malformed old contract sparse_grades: {err}"),
+                new_val: g_new_val.clone(),
+                old_val: g_old_val.clone(),
+            });
+            BTreeMap::new()
+        }
     };
 
     if let Some(target_str) = c_new.get("target").and_then(Value::as_str) {

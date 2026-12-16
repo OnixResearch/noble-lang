@@ -183,6 +183,8 @@ pub const PTE_PRESENT: u64 = 1u64 << 0;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PTE_WRITABLE: u64 = 1u64 << 1;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PTE_USER: u64 = 1u64 << 2;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PTE_PS: u64 = 1u64 << 7;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PTE_NX: u64 = 1u64 << 63;
@@ -380,6 +382,9 @@ pub enum BootError {
     TablePageNotFileBacked,
     Unsupported1GibPage,
     ReservedPteBits,
+    UserPteForbidden,
+    RecursivePageTableAlias,
+    WritablePageTableFrame,
     UnexpectedTableLayout,
     DirectWxViolation,
     WritableAliasOfExecutablePage,
@@ -387,6 +392,13 @@ pub enum BootError {
     RequiredExecMappingInvalid,
     UnexpectedExecutableMapping,
     InvalidBootLayout,
+}
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableFrameRecord {
+    paddr: u64,
+    level: u8,
 }
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
@@ -681,10 +693,22 @@ pub open spec fn spec_is_xen_owner(elf: Seq<u8>, name_off: int, namesz: int) -> 
         && elf[name_off + 3] == 0u8
 }
 
+/// True iff a note name trims to `"Xen"` (starts with `b"Xen"` followed only by
+/// zero bytes) while `namesz != 4` (e.g., `namesz == 3` `"Xen"` or `namesz == 5` `"Xen\0\0"`).
+pub open spec fn spec_is_malformed_xen_owner(elf: Seq<u8>, name_off: int, namesz: int) -> bool {
+    namesz != 4
+        && namesz >= 3
+        && elf[name_off] == 0x58u8
+        && elf[name_off + 1] == 0x65u8
+        && elf[name_off + 2] == 0x6eu8
+        && (forall|k: int| 3 <= k < namesz ==> #[trigger] elf[name_off + k] == 0u8)
+}
+
 /// Parses a 4-byte-aligned ELF note stream `[pos, end)` directly from `elf`,
 /// returning `Some(entries)` of all applicable Xen `PHYS32_ENTRY` values, or
-/// `None` if any note is truncated, overflows, or has a Xen `PHYS32_ENTRY` note
-/// with `descsz != 4`.
+/// `None` if any note is truncated, overflows, has a malformed `"Xen"` owner with
+/// `namesz != 4` and `n_type == XEN_ELFNOTE_PHYS32_ENTRY`, or has a Xen
+/// `PHYS32_ENTRY` note with `descsz != 4`.
 pub open spec fn spec_parse_pt_note_stream(
     elf: Seq<u8>,
     pos: int,
@@ -708,7 +732,9 @@ pub open spec fn spec_parse_pt_note_stream(
         } else {
             let is_xen = spec_is_xen_owner(elf, pos + 12, namesz)
                 && n_type == XEN_ELFNOTE_PHYS32_ENTRY as int;
-            if is_xen && descsz != 4 {
+            let is_malformed_xen = spec_is_malformed_xen_owner(elf, pos + 12, namesz)
+                && n_type == XEN_ELFNOTE_PHYS32_ENTRY as int;
+            if is_malformed_xen || (is_xen && descsz != 4) {
                 None
             } else {
                 match spec_parse_pt_note_stream(elf, next, end) {
@@ -808,6 +834,10 @@ pub open spec fn spec_pte_rw(e: u64) -> bool {
     (e & PTE_WRITABLE) != 0u64
 }
 
+pub open spec fn spec_pte_user(e: u64) -> bool {
+    (e & PTE_USER) != 0u64
+}
+
 pub open spec fn spec_pte_ps(e: u64) -> bool {
     (e & PTE_PS) != 0u64
 }
@@ -825,25 +855,45 @@ pub open spec fn spec_pte_addr_2m(e: u64) -> u64 {
 }
 
 pub open spec fn spec_valid_pml4e(e: u64) -> bool {
-    !spec_pte_ps(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
+    !spec_pte_ps(e) && !spec_pte_user(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
 }
 
 pub open spec fn spec_valid_pdpte_nonleaf(e: u64) -> bool {
-    !spec_pte_ps(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
+    !spec_pte_ps(e) && !spec_pte_user(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
 }
 
 pub open spec fn spec_valid_pde_nonleaf(e: u64) -> bool {
-    !spec_pte_ps(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
+    !spec_pte_ps(e) && !spec_pte_user(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
 }
 
 pub open spec fn spec_valid_pde_2m(e: u64) -> bool {
     spec_pte_ps(e)
+        && !spec_pte_user(e)
         && (e & PTE_RESERVED_HIGH_MASK) == 0u64
         && (e & PDE_2M_RESERVED_LOW_MASK) == 0u64
 }
 
 pub open spec fn spec_valid_pte_4k(e: u64) -> bool {
-    (e & PTE_RESERVED_HIGH_MASK) == 0u64
+    !spec_pte_user(e) && (e & PTE_RESERVED_HIGH_MASK) == 0u64
+}
+
+/// No visited page-table physical frame is reused at two different paging levels
+/// (forbids self-referential / recursive PML4->PML4, PDPT->PML4/PDPT, PD->PML4/PDPT/PD
+/// and cross-level frame aliasing).
+spec fn spec_table_frames_no_cross_level_alias(
+    frames: Seq<TableFrameRecord>,
+    count: int,
+) -> bool {
+    forall|a: int, b: int|
+        #![trigger frames[a], frames[b]]
+        0 <= a < b < count && frames[a].paddr == frames[b].paddr
+            ==> frames[a].level == frames[b].level
+}
+
+/// Physical byte-range disjointness between a mapped leaf and a 4 KiB page-table frame.
+spec fn spec_leaf_disjoint_from_table_frame(leaf: PhysLeaf, frame_paddr: u64) -> bool {
+    (leaf.pa_base as int) + (leaf.size as int) <= (frame_paddr as int)
+        || (frame_paddr as int) + (PAGE_SIZE as int) <= (leaf.pa_base as int)
 }
 
 pub open spec fn spec_pt_walk_va(
@@ -1983,6 +2033,45 @@ fn check_static_sections(elf: &[u8], hdr: &Elf64HeaderInfo) -> Result<(), BootEr
     Ok(())
 }
 
+/// Checks whether `elf[name_off..name_off + namesz]` trims to `"Xen"` while `namesz != 4`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        (name_off as int) + (namesz as int) <= elf@.len(),
+    ensures
+        res <==> spec_is_malformed_xen_owner(elf@, name_off as int, namesz as int),
+))]
+fn check_malformed_xen_owner(elf: &[u8], name_off: usize, namesz: usize) -> bool {
+    if namesz == 4 || namesz < 3 {
+        return false;
+    }
+    if elf[name_off] != 0x58
+        || elf[name_off.saturating_add(1)] != 0x65
+        || elf[name_off.saturating_add(2)] != 0x6e
+    {
+        return false;
+    }
+    let mut k: usize = 3;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            (name_off as int) + (namesz as int) <= elf@.len(),
+            namesz != 4,
+            namesz >= 3,
+            elf@[name_off as int] == 0x58u8,
+            elf@[(name_off as int) + 1] == 0x65u8,
+            elf@[(name_off as int) + 2] == 0x6eu8,
+            3 <= k <= namesz,
+            forall|j: int| 3 <= j < k as int ==> #[trigger] elf@[(name_off as int) + j] == 0u8,
+        decreases namesz - k,
+    ))]
+    while k < namesz {
+        if elf[name_off.saturating_add(k)] != 0 {
+            return false;
+        }
+        k = k.saturating_add(1);
+    }
+    true
+}
+
 /// Scans a single 4-byte-aligned `PT_NOTE` byte range `[start, end)` directly
 /// inside `elf` for applicable Xen `XEN_ELFNOTE_PHYS32_ENTRY` notes.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -2060,6 +2149,12 @@ fn scan_pt_note_stream(elf: &[u8], start: usize, end: usize) -> Result<(u8, u32)
         let desc_off = name_off.saturating_add(name_pad_usize);
         let next_pos = pos.saturating_add(rec_len_usize);
 
+        let is_malformed_xen = n_type == XEN_ELFNOTE_PHYS32_ENTRY
+            && check_malformed_xen_owner(elf, name_off, namesz as usize);
+        if is_malformed_xen {
+            return Err(BootError::InvalidXenNoteDescriptor);
+        }
+
         let is_xen = namesz == 4
             && n_type == XEN_ELFNOTE_PHYS32_ENTRY
             && elf[name_off] == 0x58
@@ -2073,6 +2168,8 @@ fn scan_pt_note_stream(elf: &[u8], start: usize, end: usize) -> Result<(u8, u32)
             assert(desc_pad_u64 as int == spec_align4(descsz as int));
             assert(next_pos as int == pos as int + 12 + spec_align4(namesz as int) + spec_align4(descsz as int));
             assert(next_pos <= end);
+            assert(!(spec_is_malformed_xen_owner(elf@, pos as int + 12, namesz as int)
+                && n_type as int == XEN_ELFNOTE_PHYS32_ENTRY as int));
             assert(is_xen <==> (spec_is_xen_owner(elf@, pos as int + 12, namesz as int)
                 && n_type as int == XEN_ELFNOTE_PHYS32_ENTRY as int));
         }
@@ -2298,14 +2395,23 @@ fn resolve_file_backed_table_page(
     Ok(foff_u64 as usize)
 }
 
-/// Checks that `[vaddr, vaddr + len)` is wholly contained in a file-backed
-/// `PF_R | PF_X` (`!PF_W`) `PT_LOAD` segment directly inside `elf`.
+/// Checks that `[vaddr, vaddr + len)` AND its entire covering 4 KiB page range
+/// `[page_start(vaddr), page_end(vaddr, len))` are wholly contained in a file-backed
+/// `PF_R | PF_X` (`!PF_W`) `PT_LOAD` segment directly inside `elf` (eliminating
+/// mid-page `p_filesz` / BSS slack on executable pages).
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_loads_bind_elf(_elf@, pt_loads@),
         len > 0,
     ensures
-        res.is_ok() ==> spec_elf_file_backed_rx_range(_elf@, vaddr as int, len as int),
+        res.is_ok() ==> (
+            spec_elf_file_backed_rx_range(_elf@, vaddr as int, len as int)
+            && spec_elf_file_backed_rx_range(
+                _elf@,
+                spec_page_start(vaddr as int),
+                spec_page_end(vaddr as int, len as int) - spec_page_start(vaddr as int),
+            )
+        ),
 ))]
 fn require_file_backed_rx_range(
     _elf: &[u8],
@@ -2313,22 +2419,103 @@ fn require_file_backed_rx_range(
     vaddr: u64,
     len: u64,
 ) -> Result<(), BootError> {
-    let seg_idx = match find_containing_pt_load(pt_loads, vaddr, len, PF_R | PF_X, PF_W) {
+    let end = match vaddr.checked_add(len) {
+        Some(v) => v,
+        None => return Err(BootError::RequiredExecNotFileBackedRx),
+    };
+    let page_lo = (vaddr / PAGE_SIZE) * PAGE_SIZE;
+    let last_byte = end.saturating_sub(1);
+    let last_page_plus_one = match (last_byte / PAGE_SIZE).checked_add(1) {
+        Some(v) => v,
+        None => return Err(BootError::RequiredExecNotFileBackedRx),
+    };
+    let page_hi = match last_page_plus_one.checked_mul(PAGE_SIZE) {
+        Some(v) => v,
+        None => return Err(BootError::RequiredExecNotFileBackedRx),
+    };
+    if page_hi <= page_lo {
+        return Err(BootError::RequiredExecNotFileBackedRx);
+    }
+    let page_span_len = page_hi - page_lo;
+    let seg_idx = match find_containing_pt_load(pt_loads, page_lo, page_span_len, PF_R | PF_X, PF_W) {
         Ok(idx) => idx,
         Err(_) => return Err(BootError::RequiredExecNotFileBackedRx),
     };
     let seg = &pt_loads[seg_idx];
-    let delta = vaddr.saturating_sub(seg.p_vaddr);
-    if delta > seg.p_filesz || seg.p_filesz.saturating_sub(delta) < len {
+    let delta = page_lo.saturating_sub(seg.p_vaddr);
+    if delta > seg.p_filesz || seg.p_filesz.saturating_sub(delta) < page_span_len {
         return Err(BootError::RequiredExecNotFileBackedRx);
     }
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert(page_lo as int == spec_page_start(vaddr as int));
+        assert(page_hi as int == spec_page_end(vaddr as int, len as int));
+        assert(page_lo <= vaddr);
+        assert((vaddr as int) + (len as int) <= page_hi as int);
         assert(spec_seg_has_matching_phdr(_elf@, pt_loads@[seg_idx as int]));
         let ph = choose|j: int| #[trigger] spec_phdr_matches_pt_load(_elf@, j, pt_loads@[seg_idx as int]);
+        assert(spec_phdr_file_backs_rx_range(_elf@, ph, page_lo as int, page_span_len as int));
         assert(spec_phdr_file_backs_rx_range(_elf@, ph, vaddr as int, len as int));
     }
     Ok(())
+}
+
+/// Records a visited page-table physical frame at paging `level` (`4=PML4`, `3=PDPT`,
+/// `2=PD`, `1=PT`), failing closed with [`BootError::RecursivePageTableAlias`] if the
+/// same physical frame was already visited at a different paging level (forbids
+/// self-referential / recursive page-table entries and cross-level aliasing).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        old(table_frames).len() == MAX_TABLE_PAGES as usize,
+        count <= MAX_TABLE_PAGES,
+        spec_table_frames_no_cross_level_alias(old(table_frames)@, count as int),
+        forall|k: int| 0 <= k < count as int ==>
+            ((#[trigger] old(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
+        (paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
+    ensures
+        final(table_frames).len() == MAX_TABLE_PAGES as usize,
+        match res {
+            Ok(new_count) =>
+                new_count as int == (count as int) + 1
+                && new_count <= MAX_TABLE_PAGES
+                && (forall|k: int| 0 <= k < count as int ==> final(table_frames)@[k] == old(table_frames)@[k])
+                && final(table_frames)@[count as int] == (TableFrameRecord { paddr, level })
+                && spec_table_frames_no_cross_level_alias(final(table_frames)@, new_count as int)
+                && (forall|k: int| 0 <= k < new_count as int ==>
+                    ((#[trigger] final(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int),
+            Err(_) => true,
+        },
+))]
+fn record_table_frame(
+    table_frames: &mut [TableFrameRecord],
+    count: u16,
+    paddr: u64,
+    level: u8,
+) -> Result<u16, BootError> {
+    let count_usize = count as usize;
+    let mut k: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            table_frames.len() == MAX_TABLE_PAGES as usize,
+            count <= MAX_TABLE_PAGES,
+            count_usize == count as usize,
+            0 <= k <= count_usize,
+            spec_table_frames_no_cross_level_alias(table_frames@, count as int),
+            forall|j: int| 0 <= j < k as int && (#[trigger] table_frames@[j]).paddr == paddr
+                ==> table_frames@[j].level == level,
+        decreases count_usize - k,
+    ))]
+    while k < count_usize {
+        if table_frames[k].paddr == paddr && table_frames[k].level != level {
+            return Err(BootError::RecursivePageTableAlias);
+        }
+        k = k.saturating_add(1);
+    }
+    if count >= MAX_TABLE_PAGES {
+        return Err(BootError::UnexpectedTableLayout);
+    }
+    table_frames[count_usize] = TableFrameRecord { paddr, level };
+    Ok(count.saturating_add(1))
 }
 
 /// Parent paging-level path indices and inherited permission bits passed down
@@ -2462,6 +2649,9 @@ fn walk_pt_level(
             None => return Err(BootError::TablePageNotFileBacked),
         };
         if (e1 & PTE_PRESENT) != 0 {
+            if (e1 & PTE_USER) != 0 {
+                return Err(BootError::UserPteForbidden);
+            }
             if (e1 & PTE_RESERVED_HIGH_MASK) != 0 {
                 return Err(BootError::ReservedPteBits);
             }
@@ -2594,15 +2784,23 @@ fn walk_pt_level(
         ctx.i4 < PT_ENTRIES,
         ctx.i3 < PT_ENTRIES,
         old(leaves).len() == MAX_LEAVES,
+        old(table_frames).len() == MAX_TABLE_PAGES as usize,
         old(counters).leaf_count <= MAX_LEAVES,
         old(counters).present_2m_leaves as usize <= old(counters).leaf_count,
         old(counters).present_4k_leaves as usize <= old(counters).leaf_count,
         old(counters).exec_leaf_count as usize <= old(counters).leaf_count,
         old(counters).writable_leaf_count as usize <= old(counters).leaf_count,
         old(counters).table_pages_visited <= MAX_TABLE_PAGES,
+        spec_table_frames_no_cross_level_alias(
+            old(table_frames)@,
+            old(counters).table_pages_visited as int,
+        ),
+        forall|k: int| 0 <= k < old(counters).table_pages_visited as int ==>
+            ((#[trigger] old(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
         forall|k: int| 0 <= k < old(counters).leaf_count ==> #[trigger] spec_leaf_valid(old(leaves)[k]),
     ensures
         final(leaves).len() == MAX_LEAVES,
+        final(table_frames).len() == MAX_TABLE_PAGES as usize,
         res.is_ok() ==> (
             old(counters).leaf_count <= final(counters).leaf_count <= MAX_LEAVES
             && final(counters).present_2m_leaves as usize <= final(counters).leaf_count
@@ -2610,6 +2808,14 @@ fn walk_pt_level(
             && final(counters).exec_leaf_count as usize <= final(counters).leaf_count
             && final(counters).writable_leaf_count as usize <= final(counters).leaf_count
             && old(counters).table_pages_visited <= final(counters).table_pages_visited <= MAX_TABLE_PAGES
+            && spec_table_frames_no_cross_level_alias(
+                final(table_frames)@,
+                final(counters).table_pages_visited as int,
+            )
+            && (forall|k: int| 0 <= k < old(counters).table_pages_visited as int ==>
+                final(table_frames)@[k] == old(table_frames)@[k])
+            && (forall|k: int| 0 <= k < final(counters).table_pages_visited as int ==>
+                ((#[trigger] final(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int)
             && (forall|k: int| 0 <= k < old(counters).leaf_count ==> final(leaves)[k] == old(leaves)[k])
             && (forall|k: int| 0 <= k < final(counters).leaf_count ==> #[trigger] spec_leaf_valid(final(leaves)[k]))
             && (forall|va: u64|
@@ -2630,6 +2836,7 @@ fn walk_pd_level(
     pd_paddr: u64,
     ctx: WalkLevelCtx,
     leaves: &mut [PhysLeaf],
+    table_frames: &mut [TableFrameRecord],
     counters: &mut WalkCounters,
 ) -> Result<(), BootError> {
     let WalkLevelCtx {
@@ -2660,6 +2867,7 @@ fn walk_pd_level(
     #[cfg(verus_keep_ghost)]
     proof_decl! {
         let ghost init_tables: u16 = counters.table_pages_visited;
+        let ghost init_frames: Seq<TableFrameRecord> = table_frames@;
     }
 
     let mut i2: usize = 0;
@@ -2673,12 +2881,21 @@ fn walk_pd_level(
             pdpt_prefix == (spec_pml4_va_prefix(i4 as int) | ((i3 as u64) << 30u64)),
             leaves.len() == MAX_LEAVES,
             init_leaves.len() == MAX_LEAVES,
+            table_frames.len() == MAX_TABLE_PAGES as usize,
+            init_frames.len() == MAX_TABLE_PAGES as usize,
             init_count <= counters.leaf_count <= MAX_LEAVES,
             counters.present_2m_leaves as usize <= counters.leaf_count,
             counters.present_4k_leaves as usize <= counters.leaf_count,
             counters.exec_leaf_count as usize <= counters.leaf_count,
             counters.writable_leaf_count as usize <= counters.leaf_count,
             init_tables <= counters.table_pages_visited <= MAX_TABLE_PAGES,
+            spec_table_frames_no_cross_level_alias(
+                table_frames@,
+                counters.table_pages_visited as int,
+            ),
+            forall|k: int| 0 <= k < init_tables as int ==> #[trigger] table_frames@[k] == init_frames[k],
+            forall|k: int| 0 <= k < counters.table_pages_visited as int ==>
+                ((#[trigger] table_frames@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
             0 <= i2 <= PT_ENTRIES,
             forall|k: int| 0 <= k < init_count ==> #[trigger] leaves[k] == init_leaves[k],
             forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
@@ -2701,6 +2918,9 @@ fn walk_pd_level(
             None => return Err(BootError::TablePageNotFileBacked),
         };
         if (e2 & PTE_PRESENT) != 0 {
+            if (e2 & PTE_USER) != 0 {
+                return Err(BootError::UserPteForbidden);
+            }
             let eff_rw = parent_rw && ((e2 & PTE_WRITABLE) != 0);
             let eff_nx = parent_nx || ((e2 & PTE_NX) != 0);
             if (e2 & PTE_PS) != 0 {
@@ -2785,11 +3005,18 @@ fn walk_pd_level(
                 if (e2 & PTE_RESERVED_HIGH_MASK) != 0 {
                     return Err(BootError::ReservedPteBits);
                 }
-                if counters.table_pages_visited >= MAX_TABLE_PAGES {
-                    return Err(BootError::UnexpectedTableLayout);
-                }
-                counters.table_pages_visited = counters.table_pages_visited.saturating_add(1);
                 let pt_paddr = e2 & PTE_ADDR_MASK_4K;
+                #[cfg(verus_keep_ghost)]
+                proof! {
+                    lemma_pte_addr_4k_bounds(e2);
+                }
+                let next_tables = record_table_frame(
+                    table_frames,
+                    counters.table_pages_visited,
+                    pt_paddr,
+                    1u8,
+                )?;
+                counters.table_pages_visited = next_tables;
                 #[cfg(verus_keep_ghost)]
                 proof_decl! {
                     let ghost prev_leaves: Seq<PhysLeaf> = leaves@;
@@ -2892,15 +3119,23 @@ fn walk_pd_level(
         spec_pt_loads_bind_elf(elf@, pt_loads@),
         ctx.i4 < PT_ENTRIES,
         old(leaves).len() == MAX_LEAVES,
+        old(table_frames).len() == MAX_TABLE_PAGES as usize,
         old(counters).leaf_count <= MAX_LEAVES,
         old(counters).present_2m_leaves as usize <= old(counters).leaf_count,
         old(counters).present_4k_leaves as usize <= old(counters).leaf_count,
         old(counters).exec_leaf_count as usize <= old(counters).leaf_count,
         old(counters).writable_leaf_count as usize <= old(counters).leaf_count,
         old(counters).table_pages_visited <= MAX_TABLE_PAGES,
+        spec_table_frames_no_cross_level_alias(
+            old(table_frames)@,
+            old(counters).table_pages_visited as int,
+        ),
+        forall|k: int| 0 <= k < old(counters).table_pages_visited as int ==>
+            ((#[trigger] old(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
         forall|k: int| 0 <= k < old(counters).leaf_count ==> #[trigger] spec_leaf_valid(old(leaves)[k]),
     ensures
         final(leaves).len() == MAX_LEAVES,
+        final(table_frames).len() == MAX_TABLE_PAGES as usize,
         res.is_ok() ==> (
             old(counters).leaf_count <= final(counters).leaf_count <= MAX_LEAVES
             && final(counters).present_2m_leaves as usize <= final(counters).leaf_count
@@ -2908,6 +3143,14 @@ fn walk_pd_level(
             && final(counters).exec_leaf_count as usize <= final(counters).leaf_count
             && final(counters).writable_leaf_count as usize <= final(counters).leaf_count
             && old(counters).table_pages_visited <= final(counters).table_pages_visited <= MAX_TABLE_PAGES
+            && spec_table_frames_no_cross_level_alias(
+                final(table_frames)@,
+                final(counters).table_pages_visited as int,
+            )
+            && (forall|k: int| 0 <= k < old(counters).table_pages_visited as int ==>
+                final(table_frames)@[k] == old(table_frames)@[k])
+            && (forall|k: int| 0 <= k < final(counters).table_pages_visited as int ==>
+                ((#[trigger] final(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int)
             && (forall|k: int| 0 <= k < old(counters).leaf_count ==> final(leaves)[k] == old(leaves)[k])
             && (forall|k: int| 0 <= k < final(counters).leaf_count ==> #[trigger] spec_leaf_valid(final(leaves)[k]))
             && (forall|va: u64|
@@ -2927,6 +3170,7 @@ fn walk_pdpt_level(
     pdpt_paddr: u64,
     ctx: WalkLevelCtx,
     leaves: &mut [PhysLeaf],
+    table_frames: &mut [TableFrameRecord],
     counters: &mut WalkCounters,
 ) -> Result<(), BootError> {
     let WalkLevelCtx {
@@ -2950,6 +3194,7 @@ fn walk_pdpt_level(
     #[cfg(verus_keep_ghost)]
     proof_decl! {
         let ghost init_tables: u16 = counters.table_pages_visited;
+        let ghost init_frames: Seq<TableFrameRecord> = table_frames@;
     }
 
     let mut i3: usize = 0;
@@ -2961,12 +3206,21 @@ fn walk_pdpt_level(
             i4 < PT_ENTRIES,
             leaves.len() == MAX_LEAVES,
             init_leaves.len() == MAX_LEAVES,
+            table_frames.len() == MAX_TABLE_PAGES as usize,
+            init_frames.len() == MAX_TABLE_PAGES as usize,
             init_count <= counters.leaf_count <= MAX_LEAVES,
             counters.present_2m_leaves as usize <= counters.leaf_count,
             counters.present_4k_leaves as usize <= counters.leaf_count,
             counters.exec_leaf_count as usize <= counters.leaf_count,
             counters.writable_leaf_count as usize <= counters.leaf_count,
             init_tables <= counters.table_pages_visited <= MAX_TABLE_PAGES,
+            spec_table_frames_no_cross_level_alias(
+                table_frames@,
+                counters.table_pages_visited as int,
+            ),
+            forall|k: int| 0 <= k < init_tables as int ==> #[trigger] table_frames@[k] == init_frames[k],
+            forall|k: int| 0 <= k < counters.table_pages_visited as int ==>
+                ((#[trigger] table_frames@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
             0 <= i3 <= PT_ENTRIES,
             forall|k: int| 0 <= k < init_count ==> #[trigger] leaves[k] == init_leaves[k],
             forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
@@ -2991,14 +3245,24 @@ fn walk_pdpt_level(
             if (e3 & PTE_PS) != 0 {
                 return Err(BootError::Unsupported1GibPage);
             }
+            if (e3 & PTE_USER) != 0 {
+                return Err(BootError::UserPteForbidden);
+            }
             if (e3 & PTE_RESERVED_HIGH_MASK) != 0 {
                 return Err(BootError::ReservedPteBits);
             }
-            if counters.table_pages_visited >= MAX_TABLE_PAGES {
-                return Err(BootError::UnexpectedTableLayout);
-            }
-            counters.table_pages_visited = counters.table_pages_visited.saturating_add(1);
             let pd_paddr = e3 & PTE_ADDR_MASK_4K;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_pte_addr_4k_bounds(e3);
+            }
+            let next_tables = record_table_frame(
+                table_frames,
+                counters.table_pages_visited,
+                pd_paddr,
+                2u8,
+            )?;
+            counters.table_pages_visited = next_tables;
             let eff_rw = parent_rw && ((e3 & PTE_WRITABLE) != 0);
             let eff_nx = parent_nx || ((e3 & PTE_NX) != 0);
             #[cfg(verus_keep_ghost)]
@@ -3019,6 +3283,7 @@ fn walk_pdpt_level(
                     parent_nx: eff_nx,
                 },
                 leaves,
+                table_frames,
                 counters,
             )?;
 
@@ -3100,12 +3365,20 @@ fn walk_pdpt_level(
     requires
         spec_pt_loads_bind_elf(elf@, pt_loads@),
         old(leaves).len() == MAX_LEAVES,
+        old(table_frames).len() == MAX_TABLE_PAGES as usize,
     ensures
         final(leaves).len() == MAX_LEAVES,
+        final(table_frames).len() == MAX_TABLE_PAGES as usize,
         match res {
             Ok(counters) =>
                 counters.leaf_count <= MAX_LEAVES
                 && 1u16 <= counters.table_pages_visited <= MAX_TABLE_PAGES
+                && spec_table_frames_no_cross_level_alias(
+                    final(table_frames)@,
+                    counters.table_pages_visited as int,
+                )
+                && (forall|k: int| 0 <= k < counters.table_pages_visited as int ==>
+                    ((#[trigger] final(table_frames)@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int)
                 && (forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(final(leaves)[k]))
                 && (forall|va: u64|
                     spec_outcome_safe_and_covered(
@@ -3122,12 +3395,21 @@ fn walk_pml4_root(
     pt_loads: &[PtLoadEntry],
     root_paddr: u64,
     leaves: &mut [PhysLeaf],
+    table_frames: &mut [TableFrameRecord],
 ) -> Result<WalkCounters, BootError> {
+    if root_paddr.checked_add(PAGE_SIZE).is_none() {
+        return Err(BootError::TablePageNotFileBacked);
+    }
     let pml4_foff = resolve_file_backed_table_page(
         elf,
         pt_loads,
         root_paddr,
     )?;
+
+    table_frames[0] = TableFrameRecord {
+        paddr: root_paddr,
+        level: 4u8,
+    };
 
     let mut counters = WalkCounters {
         table_pages_visited: 1,
@@ -3145,12 +3427,19 @@ fn walk_pml4_root(
             spec_elf_table_page_file_off(elf@, root_paddr as int) == Some(pml4_foff as int),
             (pml4_foff as int) + (PAGE_SIZE as int) <= elf.len() as int,
             leaves.len() == MAX_LEAVES,
+            table_frames.len() == MAX_TABLE_PAGES as usize,
             counters.leaf_count <= MAX_LEAVES,
             counters.present_2m_leaves as usize <= counters.leaf_count,
             counters.present_4k_leaves as usize <= counters.leaf_count,
             counters.exec_leaf_count as usize <= counters.leaf_count,
             counters.writable_leaf_count as usize <= counters.leaf_count,
             1u16 <= counters.table_pages_visited <= MAX_TABLE_PAGES,
+            spec_table_frames_no_cross_level_alias(
+                table_frames@,
+                counters.table_pages_visited as int,
+            ),
+            forall|k: int| 0 <= k < counters.table_pages_visited as int ==>
+                ((#[trigger] table_frames@[k]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
             0 <= i4 <= PT_ENTRIES,
             forall|k: int| 0 <= k < counters.leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
             forall|va: u64|
@@ -3169,14 +3458,24 @@ fn walk_pml4_root(
             None => return Err(BootError::TablePageNotFileBacked),
         };
         if (e4 & PTE_PRESENT) != 0 {
+            if (e4 & PTE_USER) != 0 {
+                return Err(BootError::UserPteForbidden);
+            }
             if (e4 & PTE_PS) != 0 || (e4 & PTE_RESERVED_HIGH_MASK) != 0 {
                 return Err(BootError::ReservedPteBits);
             }
-            if counters.table_pages_visited >= MAX_TABLE_PAGES {
-                return Err(BootError::UnexpectedTableLayout);
-            }
-            counters.table_pages_visited = counters.table_pages_visited.saturating_add(1);
             let pdpt_paddr = e4 & PTE_ADDR_MASK_4K;
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                lemma_pte_addr_4k_bounds(e4);
+            }
+            let next_tables = record_table_frame(
+                table_frames,
+                counters.table_pages_visited,
+                pdpt_paddr,
+                3u8,
+            )?;
+            counters.table_pages_visited = next_tables;
             let eff_rw = (e4 & PTE_WRITABLE) != 0;
             let eff_nx = (e4 & PTE_NX) != 0;
             #[cfg(verus_keep_ghost)]
@@ -3197,6 +3496,7 @@ fn walk_pml4_root(
                     parent_nx: eff_nx,
                 },
                 leaves,
+                table_frames,
                 &mut counters,
             )?;
 
@@ -3345,6 +3645,84 @@ fn check_no_writable_exec_aliases(leaves: &[PhysLeaf], count: usize) -> Result<(
     Ok(())
 }
 
+/// Checks pairwise physical byte-range disjointness between every writable leaf
+/// (`eff_rw`) and every visited 4 KiB page-table frame recorded during the walk.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        leaf_count <= leaves@.len(),
+        frame_count <= table_frames@.len(),
+        forall|k: int| 0 <= k < leaf_count ==> #[trigger] spec_leaf_valid(leaves@[k]),
+        forall|t: int| 0 <= t < frame_count ==>
+            ((#[trigger] table_frames@[t]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
+    ensures
+        res.is_ok() ==> (
+            forall|l: int, t: int|
+                0 <= l < leaf_count && 0 <= t < frame_count && leaves@[l].eff_rw
+                    ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves@[l], table_frames@[t].paddr)
+        ),
+))]
+fn check_no_writable_page_table_frames(
+    leaves: &[PhysLeaf],
+    leaf_count: usize,
+    table_frames: &[TableFrameRecord],
+    frame_count: usize,
+) -> Result<(), BootError> {
+    let mut l: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            leaf_count <= leaves@.len(),
+            frame_count <= table_frames@.len(),
+            0 <= l <= leaf_count,
+            forall|k: int| 0 <= k < leaf_count ==> #[trigger] spec_leaf_valid(leaves@[k]),
+            forall|t: int| 0 <= t < frame_count ==>
+                ((#[trigger] table_frames@[t]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
+            forall|p: int, q: int|
+                0 <= p < l && 0 <= q < frame_count && leaves@[p].eff_rw
+                    ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves@[p], table_frames@[q].paddr),
+        decreases leaf_count - l,
+    ))]
+    while l < leaf_count {
+        let leaf = leaves[l];
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(spec_leaf_valid(leaves@[l as int]));
+        }
+        if leaf.eff_rw {
+            let leaf_end = leaf.pa_base.saturating_add(leaf.size);
+            let mut t: usize = 0;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    leaf_count <= leaves@.len(),
+                    frame_count <= table_frames@.len(),
+                    0 <= l < leaf_count,
+                    0 <= t <= frame_count,
+                    leaf == leaves@[l as int],
+                    leaf.eff_rw,
+                    (leaf_end as int) == (leaf.pa_base as int) + (leaf.size as int),
+                    forall|k: int| 0 <= k < leaf_count ==> #[trigger] spec_leaf_valid(leaves@[k]),
+                    forall|q: int| 0 <= q < frame_count ==>
+                        ((#[trigger] table_frames@[q]).paddr as int) + (PAGE_SIZE as int) <= u64::MAX as int,
+                    forall|p: int, q: int|
+                        0 <= p < l && 0 <= q < frame_count && leaves@[p].eff_rw
+                            ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves@[p], table_frames@[q].paddr),
+                    forall|q: int|
+                        0 <= q < t ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves@[l as int], table_frames@[q].paddr),
+                decreases frame_count - t,
+            ))]
+            while t < frame_count {
+                let frame = table_frames[t];
+                let frame_end = frame.paddr.saturating_add(PAGE_SIZE);
+                if !(leaf_end <= frame.paddr || frame_end <= leaf.pa_base) {
+                    return Err(BootError::WritablePageTableFrame);
+                }
+                t = t.saturating_add(1);
+            }
+        }
+        l = l.saturating_add(1);
+    }
+    Ok(())
+}
+
 /// Directly translates a canonical 4 KiB-aligned page `[page_va, page_va + 4096)`
 /// through the 4-level page tables in `elf`, proving exact agreement with
 /// `spec_x86_64_walk_va(elf@, root_paddr, va)` for every byte `va` in that page.
@@ -3412,6 +3790,9 @@ fn translate_4k_page(
         }
         return Ok(SinglePageWalk::Unmapped);
     }
+    if (e4 & PTE_USER) != 0 {
+        return Err(BootError::UserPteForbidden);
+    }
     if (e4 & PTE_PS) != 0 || (e4 & PTE_RESERVED_HIGH_MASK) != 0 {
         return Err(BootError::ReservedPteBits);
     }
@@ -3445,6 +3826,9 @@ fn translate_4k_page(
     if (e3 & PTE_PS) != 0 {
         return Err(BootError::Unsupported1GibPage);
     }
+    if (e3 & PTE_USER) != 0 {
+        return Err(BootError::UserPteForbidden);
+    }
     if (e3 & PTE_RESERVED_HIGH_MASK) != 0 {
         return Err(BootError::ReservedPteBits);
     }
@@ -3477,6 +3861,9 @@ fn translate_4k_page(
         return Ok(SinglePageWalk::Unmapped);
     }
 
+    if (e2 & PTE_USER) != 0 {
+        return Err(BootError::UserPteForbidden);
+    }
     let rw2 = rw3 && ((e2 & PTE_WRITABLE) != 0);
     let nx2 = nx3 || ((e2 & PTE_NX) != 0);
     if (e2 & PTE_PS) != 0 {
@@ -3543,6 +3930,9 @@ fn translate_4k_page(
             };
         }
         return Ok(SinglePageWalk::Unmapped);
+    }
+    if (e1 & PTE_USER) != 0 {
+        return Err(BootError::UserPteForbidden);
     }
     if (e1 & PTE_RESERVED_HIGH_MASK) != 0 {
         return Err(BootError::ReservedPteBits);
@@ -3961,6 +4351,17 @@ fn check_exec_leaves_covered_by_layout(
                         })
                 && (forall|va: u64|
                     match #[trigger] spec_x86_64_walk_va(elf@, R5_PML4_VADDR as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            !tr.eff_nx ==> (
+                                !tr.is_2m
+                                && spec_va_in_layout_exec_pages(R5_BOOT_LAYOUT, va)
+                                && tr.paddr == va as int
+                                && !tr.eff_rw
+                            ),
+                        _ => true,
+                    })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, R5_PML4_VADDR as int, va) {
                         SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
                         _ => true,
                     })
@@ -3988,7 +4389,10 @@ fn audit_r5_embedded_page_tables(
         eff_nx: true,
     };
     let mut leaves_buf: [PhysLeaf; MAX_LEAVES] = [empty_leaf; MAX_LEAVES];
-    let counters = walk_pml4_root(elf, pt_loads, R5_PML4_VADDR, &mut leaves_buf)?;
+    let empty_frame = TableFrameRecord { paddr: 0, level: 0 };
+    let mut table_frames: [TableFrameRecord; MAX_TABLE_PAGES as usize] =
+        [empty_frame; MAX_TABLE_PAGES as usize];
+    let counters = walk_pml4_root(elf, pt_loads, R5_PML4_VADDR, &mut leaves_buf, &mut table_frames)?;
 
     check_no_writable_exec_aliases(&leaves_buf, counters.leaf_count)?;
 
@@ -4025,6 +4429,22 @@ fn audit_r5_embedded_page_tables(
     check_exec_leaves_covered_by_layout(&leaves_buf, counters.leaf_count, &R5_BOOT_LAYOUT)?;
     #[cfg(verus_keep_ghost)]
     proof! {
+        assert forall|va: u64|
+            spec_va_in_layout_exec_pages(R5_BOOT_LAYOUT, va)
+        implies match #[trigger] spec_x86_64_walk_va(elf@, R5_PML4_VADDR as int, va) {
+            SpecWalkOutcome::Mapped(tr) =>
+                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+            _ => false,
+        } by {
+            lemma_r5_boot_layout_equiv_r5_exec(va);
+        };
+        lemma_exact_exec_page_closure(
+            elf@,
+            R5_PML4_VADDR as int,
+            R5_BOOT_LAYOUT,
+            leaves_buf@,
+            counters.leaf_count as int,
+        );
         assert forall|va: u64|
             spec_is_r5_required_exec_va(va)
         implies match #[trigger] spec_x86_64_walk_va(elf@, R5_PML4_VADDR as int, va) {
@@ -4111,6 +4531,17 @@ fn audit_r5_embedded_page_tables(
                                 tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
                             _ => false,
                         })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, R5_PML4_VADDR as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            !tr.eff_nx ==> (
+                                !tr.is_2m
+                                && spec_va_in_layout_exec_pages(R5_BOOT_LAYOUT, va)
+                                && tr.paddr == va as int
+                                && !tr.eff_rw
+                            ),
+                        _ => true,
+                    })
                 && (forall|va: u64|
                     match #[trigger] spec_x86_64_walk_va(elf@, R5_PML4_VADDR as int, va) {
                         SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
@@ -4695,6 +5126,7 @@ fn audit_static_pvh_embedded_page_tables(
     elf: &[u8],
     pt_loads: &[PtLoadEntry],
     layout: &StaticPvhBootLayout,
+    forbid_writable_pt_frames: bool,
 ) -> Result<WalkCounters, BootError> {
     let empty_leaf = PhysLeaf {
         va_base: 0,
@@ -4704,9 +5136,20 @@ fn audit_static_pvh_embedded_page_tables(
         eff_nx: true,
     };
     let mut leaves_buf: [PhysLeaf; MAX_LEAVES] = [empty_leaf; MAX_LEAVES];
-    let counters = walk_pml4_root(elf, pt_loads, layout.pml4_vaddr, &mut leaves_buf)?;
+    let empty_frame = TableFrameRecord { paddr: 0, level: 0 };
+    let mut table_frames: [TableFrameRecord; MAX_TABLE_PAGES as usize] =
+        [empty_frame; MAX_TABLE_PAGES as usize];
+    let counters = walk_pml4_root(elf, pt_loads, layout.pml4_vaddr, &mut leaves_buf, &mut table_frames)?;
 
     check_no_writable_exec_aliases(&leaves_buf, counters.leaf_count)?;
+    if forbid_writable_pt_frames {
+        check_no_writable_page_table_frames(
+            &leaves_buf,
+            counters.leaf_count,
+            &table_frames,
+            counters.table_pages_visited as usize,
+        )?;
+    }
 
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -4870,7 +5313,132 @@ pub fn audit_static_pvh_boot_image(
     // 7-10. Walk initial embedded 4-level page tables from `layout.pml4_vaddr`,
     //       prove global zero-alias W^X, unmapped `layout.guard_vaddr`, and
     //       identity R+X on every covered 4 KiB page and active exec byte.
-    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout)?;
+    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout, false)?;
+
+    Ok(R5BootFacts {
+        boot_entry_vaddr: layout.entry_vaddr,
+        xen_phys32_entry,
+        pml4_vaddr: layout.pml4_vaddr,
+        guard_vaddr: layout.guard_vaddr,
+        pt_load_count: if pt_load_count <= u16::MAX as usize { pt_load_count as u16 } else { return Err(BootError::TooManyPtLoadSegments); },
+        table_pages_visited: counters.table_pages_visited,
+        present_2m_leaves: counters.present_2m_leaves,
+        present_4k_leaves: counters.present_4k_leaves,
+        exec_leaf_count: counters.exec_leaf_count,
+        writable_leaf_count: counters.writable_leaf_count,
+        initial_embedded_mappings_only: true,
+    })
+}
+
+/// Strict immutable-page-table static PVH boot image auditor: enforces EVERY
+/// invariant of [`audit_static_pvh_boot_image`] AND rejects any ELF whose
+/// initial page tables map ANY visited page-table frame (`PML4`/`PDPT`/`PD`/`PT`)
+/// as writable (`BootError::WritablePageTableFrame`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(facts) =>
+                spec_valid_static_pvh_boot_layout(*layout)
+                && spec_elf64_static_pvh_valid(elf@)
+                && spec_unique_xen_phys32_entry(elf@, layout.entry_vaddr as u32)
+                && spec_e_entry(elf@) == layout.entry_vaddr as int
+                && spec_layout_exec_file_backed_rx(elf@, *layout)
+                && (forall|va: u64|
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
+                        != SpecWalkOutcome::Fault)
+                && (forall|va: u64|
+                    layout.guard_vaddr <= va
+                        && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
+                            == SpecWalkOutcome::Unmapped)
+                && (forall|va: u64|
+                    spec_va_in_layout_exec_pages(*layout, va) ==>
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                            _ => false,
+                        })
+                && (forall|va: u64|
+                    spec_va_in_layout_exec(*layout, va) ==>
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
+                            _ => false,
+                        })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) =>
+                            !tr.eff_nx ==> (
+                                !tr.is_2m
+                                && spec_va_in_layout_exec_pages(*layout, va)
+                                && tr.paddr == va as int
+                                && !tr.eff_rw
+                            ),
+                        _ => true,
+                    })
+                && (forall|va: u64|
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
+                        _ => true,
+                    })
+                && (forall|va_exec: u64, va_write: u64|
+                    match (
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
+                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
+                    ) {
+                        (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) =>
+                            (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr,
+                        _ => true,
+                    })
+                && facts.boot_entry_vaddr == layout.entry_vaddr
+                && facts.xen_phys32_entry == layout.entry_vaddr as u32
+                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr
+                && facts.pml4_vaddr == layout.pml4_vaddr
+                && facts.guard_vaddr == layout.guard_vaddr
+                && facts.table_pages_visited >= 1u16
+                && facts.initial_embedded_mappings_only,
+            Err(_) => true,
+        },
+))]
+pub fn audit_static_pvh_boot_image_strict_ro_pt(
+    elf: &[u8],
+    layout: &StaticPvhBootLayout,
+) -> Result<R5BootFacts, BootError> {
+    if !is_valid_static_pvh_boot_layout(layout) {
+        return Err(BootError::InvalidBootLayout);
+    }
+    let hdr = match parse_elf64_header(elf) {
+        Ok(h) => h,
+        Err(e) => return Err(BootError::ElfHeaderInvalid(e)),
+    };
+    if hdr.e_type != ET_EXEC {
+        return Err(BootError::NotStaticExecutable);
+    }
+    check_static_sections(elf, &hdr)?;
+    let empty_seg = PtLoadEntry {
+        p_flags: 0,
+        p_offset: 0,
+        p_vaddr: 0,
+        p_paddr: 0,
+        p_filesz: 0,
+        p_memsz: 0,
+    };
+    let mut pt_loads_buf: [PtLoadEntry; MAX_PT_LOADS] = [empty_seg; MAX_PT_LOADS];
+    let pt_load_count = collect_and_validate_pt_loads(elf, &hdr, &mut pt_loads_buf)?;
+    let (pt_loads, _) = pt_loads_buf.split_at(pt_load_count);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(pt_loads@ =~= pt_loads_buf@.subrange(0, pt_load_count as int));
+    }
+    let xen_phys32_entry = find_unique_xen_phys32_note(elf, &hdr)?;
+    if (xen_phys32_entry as u64) != hdr.e_entry {
+        return Err(BootError::BootEntryNoteMismatch);
+    }
+    if hdr.e_entry != layout.entry_vaddr {
+        return Err(BootError::UnexpectedBootEntry);
+    }
+    check_layout_exec_file_backing(elf, pt_loads, layout)?;
+    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout, true)?;
 
     Ok(R5BootFacts {
         boot_entry_vaddr: layout.entry_vaddr,
@@ -6093,5 +6661,140 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn audit_remediation_recursive_pt_user_bit_malformed_xen_slack_and_ro_pt() {
+        let layout = R5_BOOT_LAYOUT;
+        let rw_foff = 0x0001_0000usize;
+        let pml4_foff = rw_foff;
+        let pdpt_foff = rw_foff + (PAGE_SIZE as usize);
+        let pd_foff = rw_foff + 2 * (PAGE_SIZE as usize);
+        let pt_foff = rw_foff + 3 * (PAGE_SIZE as usize);
+
+        // [P1-7] Self-referential recursive PML4 entry (PML4[10] -> PML4) rejected unconditionally.
+        let mut rec_pml4 = build_valid_r5_fixture();
+        w64(
+            &mut rec_pml4,
+            pml4_foff + 10 * 8,
+            R5_PML4_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&rec_pml4, &layout),
+            Err(BootError::RecursivePageTableAlias)
+        );
+
+        // [P1-7] Cross-level table frame reuse (PD[2] -> PDPT) rejected unconditionally.
+        let mut cross_lvl = build_valid_r5_fixture();
+        w64(
+            &mut cross_lvl,
+            pd_foff + 2 * 8,
+            PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&cross_lvl, &layout),
+            Err(BootError::RecursivePageTableAlias)
+        );
+
+        // [P2-10] PTE_USER rejected at every level (PML4, PDPT, PD, PT).
+        let mut user_pml4 = build_valid_r5_fixture();
+        w64(
+            &mut user_pml4,
+            pml4_foff,
+            PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&user_pml4, &layout),
+            Err(BootError::UserPteForbidden)
+        );
+
+        let mut user_pdpt = build_valid_r5_fixture();
+        w64(
+            &mut user_pdpt,
+            pdpt_foff,
+            PD_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&user_pdpt, &layout),
+            Err(BootError::UserPteForbidden)
+        );
+
+        let mut user_pd = build_valid_r5_fixture();
+        w64(
+            &mut user_pd,
+            pd_foff,
+            PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_NX | PTE_USER,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&user_pd, &layout),
+            Err(BootError::UserPteForbidden)
+        );
+
+        let mut user_pt = build_valid_r5_fixture();
+        w64(
+            &mut user_pt,
+            pt_foff,
+            0x0020_0000u64 | PTE_PRESENT | PTE_USER,
+        );
+        assert_eq!(
+            audit_static_pvh_boot_image(&user_pt, &layout),
+            Err(BootError::UserPteForbidden)
+        );
+
+        // [P2-10] Malformed "Xen" note with namesz != 4 (namesz=3 "Xen" and namesz=5 "Xen\0\0") fails closed.
+        let mut xen_namesz3 = build_valid_r5_fixture();
+        w32(&mut xen_namesz3, NOTE_FILE_OFF, 3);
+        assert_eq!(
+            audit_static_pvh_boot_image(&xen_namesz3, &layout),
+            Err(BootError::InvalidXenNoteDescriptor)
+        );
+
+        let mut xen_namesz5 = build_valid_r5_fixture();
+        w32(&mut xen_namesz5, NOTE_FILE_OFF, 5);
+        w32(&mut xen_namesz5, NOTE_FILE_OFF + 4, 4);
+        w32(&mut xen_namesz5, NOTE_FILE_OFF + 8, XEN_ELFNOTE_PHYS32_ENTRY);
+        xen_namesz5[NOTE_FILE_OFF + 12..NOTE_FILE_OFF + 17].copy_from_slice(b"Xen\0\0");
+        xen_namesz5[NOTE_FILE_OFF + 17..NOTE_FILE_OFF + 20].copy_from_slice(&[0u8; 3]);
+        w32(&mut xen_namesz5, NOTE_FILE_OFF + 20, R5_BOOT_ENTRY as u32);
+        // Expand PT_NOTE p_filesz/p_memsz from 20 to 24 (phdr[2] starts at 64 + 2*56 = 176).
+        w64(&mut xen_namesz5, 176 + 32, 24);
+        w64(&mut xen_namesz5, 176 + 40, 24);
+        assert_eq!(
+            audit_static_pvh_boot_image(&xen_namesz5, &layout),
+            Err(BootError::InvalidXenNoteDescriptor)
+        );
+
+        // [P2-10] Mid-page p_filesz exec slack (p_filesz ends mid-page inside an exec page) rejected.
+        let mut mid_page_slack = build_valid_r5_fixture();
+        // Required exec covers [0x20_0000, 0x20_f000); shrink PT_LOAD[0] p_filesz by 1 byte -> 0xefff.
+        // Wait: test a layout whose last exec interval ends at 0x20_e800, while PT_LOAD[0].p_filesz is 0x20_e800 (mid-page!).
+        let mut half_page_layout = layout;
+        half_page_layout.exec_intervals[0] = ExecInterval {
+            start_vaddr: 0x0020_0000,
+            end_vaddr: 0x0020_e800,
+        };
+        half_page_layout.active_exec_count = 1;
+        // Shrink PT_LOAD[0].p_filesz to 0x0000_e800 (leaves [0x20_e800, 0x20_f000) as zero-filled BSS on an RX page!).
+        w64(&mut mid_page_slack, 64 + 32, 0x0000_e800);
+        assert_eq!(
+            audit_static_pvh_boot_image(&mid_page_slack, &half_page_layout),
+            Err(BootError::RequiredExecNotFileBackedRx)
+        );
+
+        // [P1-7] Strict immutable-PT audit rejects RW page-table frames and passes when PT[15..19] are RO+NX.
+        let standard_r5 = build_valid_r5_fixture();
+        assert_eq!(
+            audit_static_pvh_boot_image_strict_ro_pt(&standard_r5, &layout),
+            Err(BootError::WritablePageTableFrame)
+        );
+        let mut ro_pt_r5 = build_valid_r5_fixture();
+        for idx in 15..19usize {
+            let paddr = 0x0020_0000u64 + (idx as u64) * PAGE_SIZE;
+            w64(&mut ro_pt_r5, pt_foff + idx * 8, paddr | PTE_PRESENT | PTE_NX);
+        }
+        let ro_facts = audit_static_pvh_boot_image_strict_ro_pt(&ro_pt_r5, &layout)
+            .expect("R5 fixture with RO+NX page-table frames must pass strict RO-PT audit");
+        assert_eq!(ro_facts.boot_entry_vaddr, R5_BOOT_ENTRY);
+        assert_eq!(ro_facts.table_pages_visited, 4);
     }
 }

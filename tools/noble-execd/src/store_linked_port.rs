@@ -1055,13 +1055,29 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         match self.dep_policy {
             DepAdmissionPolicy::AllowUnresolvedDeps => {}
             DepAdmissionPolicy::RequireDepsAdmitted => {
+                let is_evicting_old = !ct_root_eq(&old_key, &new_key);
                 for (idx, dep) in new_artifact.deps().iter().enumerate() {
-                    if !self.digest_to_slot.contains_key(&dep.dep_artifact_blake3) {
+                    let dep_is_evicted_old = is_evicting_old
+                        && ct_root_eq(&dep.dep_artifact_blake3, &old_key)
+                        && !(0..self.core_table.len()).any(|s_idx| {
+                            s_idx != slot_usize
+                                && self.core_table.slot(s_idx).is_some_and(|s| {
+                                    ct_root_eq(&s.artifact().artifact_blake3(), &old_key)
+                                })
+                        });
+                    if dep_is_evicted_old
+                        || !self.digest_to_slot.contains_key(&dep.dep_artifact_blake3)
+                    {
                         return Err(Failure::new(
                             "E_NSTO_DEP_NOT_ADMITTED",
                             format!(
-                                "hot-swap dependency slot {idx} ({}) is not admitted in ArtifactBaseTable",
-                                encode_hex_32(&dep.dep_artifact_blake3)
+                                "hot-swap dependency slot {idx} ({}) is not admitted in ArtifactBaseTable{}",
+                                encode_hex_32(&dep.dep_artifact_blake3),
+                                if dep_is_evicted_old {
+                                    " (evicted by this hot-swap)"
+                                } else {
+                                    ""
+                                }
                             ),
                         ));
                     }

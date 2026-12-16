@@ -9,6 +9,7 @@ use noble_witness_check::npkg::store_linked::{
     compute_nsto_artifact_blake3, compute_nsto_code_blake3, verify_nsto_bytes,
     verify_nsto_closure_graph, verify_nsto_hotswap_subsumption, verify_nsto_pinned,
     verify_nsto_with_pins, NstoClosurePin, NstoDepPin, NstoIsa, NSTO_AUTHENTICATED_STATUS,
+    NSTO_STRUCTURALLY_VERIFIED_UNPINNED_STATUS,
     NSTO_DEP_RECORD_SIZE, NSTO_ENTRY_RECORD_SIZE, NSTO_HEADER_SIZE, NSTO_HOTSWAP_STATUS,
     NSTO_ISA_WIRE_AARCH64_NEON, NSTO_ISA_WIRE_X86_64_BASELINE, NSTO_MAGIC,
     NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
@@ -155,8 +156,8 @@ fn positive_x86_64_and_aarch64_nsto_v1_artifacts_verify_with_honest_labels() {
     );
 
     let x86_v = verify_nsto_bytes(&x86_bytes).expect("valid x86-64 NSTO must verify");
-    assert_eq!(x86_v.status(), NSTO_AUTHENTICATED_STATUS);
-    assert!(x86_v.authenticated());
+    assert_eq!(x86_v.status(), NSTO_STRUCTURALLY_VERIFIED_UNPINNED_STATUS);
+    assert!(!x86_v.authenticated());
     assert!(!x86_v.admitted());
     assert!(!x86_v.verified());
     assert!(!x86_v.independent_kernel_verified());
@@ -181,15 +182,22 @@ fn positive_x86_64_and_aarch64_nsto_v1_artifacts_verify_with_honest_labels() {
         compute_nsto_code_blake3(&x86_bytes[rx_off..])
     );
 
-    // JSON serialization carries exact honest labels.
+    // JSON serialization carries exact honest labels for unpinned vs pinned verification.
     let json = serde_json::to_value(&x86_v).expect("serialize verified NSTO");
-    assert_eq!(json["status"], "authenticated_store_linked_code");
-    assert_eq!(json["authenticated"], true);
+    assert_eq!(json["status"], "structurally_verified_unpinned");
+    assert_eq!(json["authenticated"], false);
     assert_eq!(json["admitted"], false);
     assert_eq!(json["verified"], false);
     assert_eq!(json["independent_kernel_verified"], false);
     assert_eq!(json["unverified_text_bytes"], 0);
     assert_eq!(json["wx_clean"], true);
+
+    // Pinned verification sets authenticated=true and status="authenticated_store_linked_code".
+    let x86_hash = compute_nsto_artifact_blake3(&x86_bytes);
+    let x86_pinned = verify_nsto_with_pins(&x86_bytes, Some(&x86_hash), None, Some(NstoIsa::X86_64Baseline))
+        .expect("pinned x86-64 NSTO must verify");
+    assert_eq!(x86_pinned.status(), NSTO_AUTHENTICATED_STATUS);
+    assert!(x86_pinned.authenticated());
 
     // Valid AArch64 NSTO v1 artifact with NOP + BRK alignment gaps.
     let a64_bytes = build_nsto_v1(
@@ -324,6 +332,81 @@ fn positive_multi_dependency_o_artifacts_closure_pinning_and_negative_controls()
     let err_tamper = verify_nsto_closure_graph(&root_bytes, &pin, &tampered_map)
         .expect_err("tampered dep artifact must fail");
     assert_eq!(err_tamper.code, "E_NSTO_DEP_ARTIFACT_TAMPERED");
+
+    // P2-8: Transitive dependency closure traversal (root -> mid -> leaf):
+    // missing or tampered transitive leaf MUST fail closed!
+    let leaf_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[EntrySpec {
+            contract_id: cid(25),
+            body: &X86_XOR,
+            pre_gap: &[],
+            stack_bound_bytes: 16,
+            cap_mask: 0x01,
+        }],
+        &[],
+    );
+    let leaf_hash = compute_nsto_artifact_blake3(&leaf_bytes);
+    let mid_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[(leaf_hash, abi(25))],
+        &[EntrySpec {
+            contract_id: cid(26),
+            body: &X86_ADD,
+            pre_gap: &[],
+            stack_bound_bytes: 32,
+            cap_mask: 0x03,
+        }],
+        &[],
+    );
+    let mid_hash = compute_nsto_artifact_blake3(&mid_bytes);
+    let top_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[(mid_hash, abi(26))],
+        &[EntrySpec {
+            contract_id: cid(27),
+            body: &X86_ADD,
+            pre_gap: &[],
+            stack_bound_bytes: 64,
+            cap_mask: 0x07,
+        }],
+        &[],
+    );
+    let top_hash = compute_nsto_artifact_blake3(&top_bytes);
+    let top_pin = NstoClosurePin {
+        expected_artifact_blake3: top_hash,
+        expected_code_blake3: None,
+        expected_isa: Some(NstoIsa::X86_64Baseline),
+        dep_pins: vec![NstoDepPin {
+            dep_artifact_blake3: mid_hash,
+            dep_abi_id: abi(26),
+        }],
+    };
+    let mut full_trans_map: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
+    full_trans_map.insert(mid_hash, mid_bytes.as_slice());
+    full_trans_map.insert(leaf_hash, leaf_bytes.as_slice());
+    let trans_closure = verify_nsto_closure_graph(&top_bytes, &top_pin, &full_trans_map)
+        .expect("full transitive closure must verify");
+    assert_eq!(trans_closure.resolved_dependencies().len(), 2);
+
+    // Missing transitive leaf fails closed.
+    let mut missing_leaf_map: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
+    missing_leaf_map.insert(mid_hash, mid_bytes.as_slice());
+    let err_missing_leaf = verify_nsto_closure_graph(&top_bytes, &top_pin, &missing_leaf_map)
+        .expect_err("missing transitive leaf dep must fail closed");
+    assert_eq!(err_missing_leaf.code, "E_NSTO_MISSING_DEP_ARTIFACT");
+
+    // Tampered transitive leaf fails closed.
+    let mut bad_leaf = leaf_bytes.clone();
+    let leaf_last = bad_leaf.len() - 1;
+    bad_leaf[leaf_last] ^= 0x01;
+    let mut tampered_leaf_map: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
+    tampered_leaf_map.insert(mid_hash, mid_bytes.as_slice());
+    tampered_leaf_map.insert(leaf_hash, bad_leaf.as_slice());
+    let err_tampered_leaf = verify_nsto_closure_graph(&top_bytes, &top_pin, &tampered_leaf_map)
+        .expect_err("tampered transitive leaf dep must fail closed");
+    assert_eq!(err_tampered_leaf.code, "E_NSTO_DEP_ARTIFACT_TAMPERED");
 }
 
 #[test]

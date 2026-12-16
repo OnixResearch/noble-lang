@@ -291,10 +291,17 @@ where
 
     let mut handled: usize = 0;
     for conn in listener.incoming() {
-        let stream = conn.map_err(|e| {
-            FirewallError::new(E_TRANSPORT, format!("Unix accept failed: {e}"))
-        })?;
-        handle_unix_connection(engine, stream, &mut upstream)?;
+        let stream = match conn {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if let Err(err) = handle_unix_connection(engine, stream, &mut upstream) {
+            if !matches!(err.code(), E_IO | E_PAYLOAD_TOO_LARGE | E_TRANSPORT) {
+                return Err(err);
+            }
+            // Per-connection I/O or framing error from hostile/disconnected peer:
+            // fail closed on this connection without crashing the accept loop.
+        }
         handled = handled.saturating_add(1);
         if let Some(limit) = max_requests {
             if handled >= limit {
@@ -364,6 +371,21 @@ pub fn serve_loopback_http<F>(
     engine: &mut FirewallEngine,
     listener: &TcpListener,
     max_requests: Option<usize>,
+    upstream: F,
+) -> Result<usize, FirewallError>
+where
+    F: FnMut(&ValidatedMcpRequest) -> Result<Vec<u8>, FirewallError>,
+{
+    serve_loopback_http_with_auth(engine, listener, max_requests, None, upstream)
+}
+
+/// Serve up to `max_requests` HTTP/1.1 turns on a bound loopback [`TcpListener`] with optional
+/// constant-time `Authorization: Bearer <token>` enforcement on `POST /mcp`.
+pub fn serve_loopback_http_with_auth<F>(
+    engine: &mut FirewallEngine,
+    listener: &TcpListener,
+    max_requests: Option<usize>,
+    bearer_token: Option<&str>,
     mut upstream: F,
 ) -> Result<usize, FirewallError>
 where
@@ -373,7 +395,7 @@ where
     for conn in listener.incoming() {
         let stream = conn
             .map_err(|e| FirewallError::new(E_TRANSPORT, format!("HTTP accept failed: {e}")))?;
-        match handle_http_connection(engine, stream, &mut upstream) {
+        match handle_http_connection(engine, stream, bearer_token, &mut upstream) {
             Ok(()) => {}
             Err(err) if err.code() == E_IO => {
                 // Hostile or prematurely disconnected HTTP peer; fail-closed on this connection
@@ -389,6 +411,56 @@ where
         }
     }
     Ok(handled)
+}
+
+fn is_valid_loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    if h.is_empty() {
+        return false;
+    }
+    if let Some(rest) = h.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
+    }
+    let (name, port_opt) = match h.split_once(':') {
+        Some((n, p)) => (n, Some(p)),
+        None => (h, None),
+    };
+    if let Some(port) = port_opt {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+    }
+    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+}
+
+fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if let Some(host) = trimmed.strip_prefix("http://") {
+        return is_valid_loopback_host(host);
+    }
+    if let Some(host) = trimmed.strip_prefix("https://") {
+        return is_valid_loopback_host(host);
+    }
+    false
+}
+
+fn is_json_content_type(ct: &str) -> bool {
+    let media_type = ct.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
+fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 fn is_valid_http_header_name(name: &str) -> bool {
@@ -422,6 +494,7 @@ fn has_disallowed_http_ctrl(s: &str) -> bool {
 fn handle_http_connection<F>(
     engine: &mut FirewallEngine,
     mut stream: TcpStream,
+    bearer_token: Option<&str>,
     upstream: &mut F,
 ) -> Result<(), FirewallError>
 where
@@ -490,6 +563,11 @@ where
     let http_path = parts[1];
 
     let mut content_length: Option<usize> = None;
+    let mut host_header: Option<String> = None;
+    let mut origin_header: Option<String> = None;
+    let mut sec_fetch_site: Option<String> = None;
+    let mut content_type: Option<String> = None;
+    let mut auth_header: Option<String> = None;
     let mut header_bytes: usize = request_line.len();
     let mut header_count: usize = 0;
     loop {
@@ -591,6 +669,57 @@ where
                 );
             };
             content_length = Some(parsed_cl);
+        } else if name.eq_ignore_ascii_case("host") {
+            if host_header.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"duplicate Host header forbidden"}"#,
+                );
+            }
+            host_header = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("origin") {
+            origin_header = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            sec_fetch_site = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("content-type") {
+            content_type = Some(val.to_string());
+        } else if name.eq_ignore_ascii_case("authorization") {
+            auth_header = Some(val.to_string());
+        }
+    }
+
+    // DNS-rebinding & CSRF defenses on loopback HTTP/1.1:
+    let Some(host_val) = host_header.as_deref() else {
+        return write_http_response(
+            &mut stream,
+            "400 Bad Request",
+            br#"{"error":"Host header required"}"#,
+        );
+    };
+    if !is_valid_loopback_host(host_val) {
+        return write_http_response(
+            &mut stream,
+            "403 Forbidden",
+            br#"{"error":"non-loopback Host header refused (anti-DNS-rebinding)"}"#,
+        );
+    }
+    if let Some(origin_val) = origin_header.as_deref() {
+        if !is_allowed_loopback_origin(origin_val) {
+            return write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                br#"{"error":"cross-origin Origin header refused"}"#,
+            );
+        }
+    }
+    if let Some(sfs) = sec_fetch_site.as_deref() {
+        if sfs.eq_ignore_ascii_case("cross-site") {
+            return write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                br#"{"error":"Sec-Fetch-Site: cross-site refused"}"#,
+            );
         }
     }
 
@@ -621,6 +750,27 @@ where
     if http_method != "POST" || http_path != "/mcp" {
         write_http_response(&mut stream, "404 Not Found", br#"{"error":"use POST /mcp or GET /health"}"#)?;
         return Ok(());
+    }
+
+    if !content_type.as_deref().is_some_and(is_json_content_type) {
+        return write_http_response(
+            &mut stream,
+            "415 Unsupported Media Type",
+            br#"{"error":"POST /mcp requires Content-Type: application/json"}"#,
+        );
+    }
+
+    if let Some(expected_token) = bearer_token {
+        let provided = auth_header
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
+        if !provided.is_some_and(|tok| ct_bytes_eq(tok.as_bytes(), expected_token.as_bytes())) {
+            return write_http_response(
+                &mut stream,
+                "401 Unauthorized",
+                br#"{"error":"missing or invalid Bearer authorization token"}"#,
+            );
+        }
     }
 
     let max_payload = engine.bundle().policy().max_payload_bytes();

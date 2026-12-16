@@ -79,6 +79,12 @@ extern "C" {
 #define NOBLE_NPKG_ISA_X86_64_AVX512VL  (1u << 2)
 #define NOBLE_NPKG_ISA_AARCH64_NEON     (1u << 3)
 #define NOBLE_NPKG_ISA_WASM32           (1u << 4)
+#define NOBLE_NPKG_ISA_X86_64_SSE4_1    (1u << 5)
+#define NOBLE_NPKG_ISA_X86_64_SSE4_2    (1u << 6)
+#define NOBLE_NPKG_ISA_X86_64_FMA       (1u << 7)
+#define NOBLE_NPKG_ISA_X86_64_BMI2      (1u << 8)
+#define NOBLE_NPKG_ISA_X86_64_AVX512BW  (1u << 9)
+#define NOBLE_NPKG_ISA_X86_64_AVX512DQ  (1u << 10)
 
 /* Open mode flags for POSIX adapter noble_npkg_open_ex() */
 #define NOBLE_NPKG_OPEN_FULL            0u
@@ -984,18 +990,26 @@ static NOBLE_NPKG_UNUSED uint32_t noble_npkg_isa_required_caps(const char *isa_s
                 return 0u;
             }
             if (noble_npkg_tok_eq_(p, tok_len, "avx512f", 7u) ||
-                noble_npkg_tok_eq_(p, tok_len, "avx512vl", 8u) ||
-                noble_npkg_tok_eq_(p, tok_len, "avx512bw", 8u) ||
-                noble_npkg_tok_eq_(p, tok_len, "avx512dq", 8u)) {
+                noble_npkg_tok_eq_(p, tok_len, "avx512vl", 8u)) {
                 req |= NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_AVX512VL;
+            } else if (noble_npkg_tok_eq_(p, tok_len, "avx512bw", 8u)) {
+                req |= NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_AVX512VL
+                     | NOBLE_NPKG_ISA_X86_64_AVX512BW;
+            } else if (noble_npkg_tok_eq_(p, tok_len, "avx512dq", 8u)) {
+                req |= NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_AVX512VL
+                     | NOBLE_NPKG_ISA_X86_64_AVX512DQ;
             } else if (noble_npkg_tok_eq_(p, tok_len, "avx2", 4u) ||
-                       noble_npkg_tok_eq_(p, tok_len, "bmi1", 4u) ||
-                       noble_npkg_tok_eq_(p, tok_len, "bmi2", 4u) ||
-                       noble_npkg_tok_eq_(p, tok_len, "fma", 3u)) {
+                       noble_npkg_tok_eq_(p, tok_len, "bmi1", 4u)) {
                 req |= NOBLE_NPKG_ISA_X86_64_AVX2;
+            } else if (noble_npkg_tok_eq_(p, tok_len, "bmi2", 4u)) {
+                req |= NOBLE_NPKG_ISA_X86_64_AVX2 | NOBLE_NPKG_ISA_X86_64_BMI2;
+            } else if (noble_npkg_tok_eq_(p, tok_len, "fma", 3u)) {
+                req |= NOBLE_NPKG_ISA_X86_64_FMA;
+            } else if (noble_npkg_tok_eq_(p, tok_len, "sse4.1", 6u)) {
+                req |= NOBLE_NPKG_ISA_X86_64_SSE4_1;
+            } else if (noble_npkg_tok_eq_(p, tok_len, "sse4.2", 6u)) {
+                req |= NOBLE_NPKG_ISA_X86_64_SSE4_1 | NOBLE_NPKG_ISA_X86_64_SSE4_2;
             } else if (noble_npkg_tok_eq_(p, tok_len, "sse2", 4u) ||
-                       noble_npkg_tok_eq_(p, tok_len, "sse4.1", 6u) ||
-                       noble_npkg_tok_eq_(p, tok_len, "sse4.2", 6u) ||
                        noble_npkg_tok_eq_(p, tok_len, "baseline", 8u)) {
                 /* baseline x86_64 */
             } else {

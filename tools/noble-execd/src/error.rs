@@ -20,6 +20,7 @@ pub const E_FSVERITY_REQUIRED: &str = "E_EXECD_FSVERITY_REQUIRED";
 pub const E_EXEC_FAILED: &str = "E_EXECD_EXEC_FAILED";
 pub const E_CONCURRENCY_LIMIT: &str = "E_EXECD_CONCURRENCY_LIMIT";
 pub const E_CACHE_CAPACITY: &str = "E_EXECD_CACHE_CAPACITY";
+pub const E_PATH_NOT_ALLOWED: &str = "E_EXECD_PATH_NOT_ALLOWED";
 
 /// Fail-closed structured error with stable machine-readable error code.
 #[derive(Clone, Debug, PartialEq, Eq)]

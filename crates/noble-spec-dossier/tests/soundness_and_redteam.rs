@@ -647,7 +647,7 @@ fn m2_honest_human_approval_and_markdown_rendering() {
     .unwrap();
     assert!(!fake_res.human_approved);
 
-    // 3. Real detached approval bound to r5-composed-auth-nvme.v1 -> true
+    // 3. Unsigned detached approval bound to r5-composed-auth-nvme.v1 MUST NOT mint human_approved=true
     let composed_v1: Value = serde_json::from_str(
         &fs::read_to_string(dossiers_dir.join("r5-composed-auth-nvme.v1.json")).unwrap(),
     )
@@ -665,7 +665,12 @@ fn m2_honest_human_approval_and_markdown_rendering() {
         },
     )
     .unwrap();
-    assert!(ok_ap.human_approved);
+    assert!(!ok_ap.human_approved);
+    assert!(!ok_ap.human_approval.cryptographic_signature_verified);
+    assert_eq!(
+        ok_ap.human_approval.reason.as_deref(),
+        Some("unsigned_human_approval_not_cryptographically_verified")
+    );
     assert_eq!(ok_ap.human_approval.approved_by.as_deref(), Some("Britton"));
 
     // 4. Mismatched dossier_blake3 or bot reviewer -> human_approved: false
@@ -1573,7 +1578,7 @@ fn cli_end_to_end_verify_canon_spec_breaker_and_negative_controls() {
         Some("E_SPEC_MISSING_BEHAVIORAL_BINDING")
     );
 
-    // 3. `verify` on legacy v1 dossier WITH --allow-legacy-v1 and detached approval -> exit 0 + human_approved=true
+    // 3. `verify` on legacy v1 dossier WITH --allow-legacy-v1 and unsigned detached approval -> exit 0 + human_approved=false (no crypto sig)
     let out_v1_ap = Command::new(bin)
         .args([
             "verify",
@@ -1593,7 +1598,11 @@ fn cli_end_to_end_verify_canon_spec_breaker_and_negative_controls() {
         .expect("run v1 with approval");
     assert!(out_v1_ap.status.success());
     let body_ap: Value = serde_json::from_slice(&out_v1_ap.stdout).unwrap();
-    assert_eq!(body_ap["verified"]["human_approved"], Value::Bool(true));
+    assert_eq!(body_ap["verified"]["human_approved"], Value::Bool(false));
+    assert_eq!(
+        body_ap["verified"]["human_approval"]["reason"].as_str(),
+        Some("unsigned_human_approval_not_cryptographically_verified")
+    );
 
     // 4. `verify-all --allow-legacy-v1` verifies all 20 frozen dossiers -> exit 0
     let out_all = Command::new(bin)
@@ -1648,5 +1657,152 @@ fn cli_end_to_end_verify_canon_spec_breaker_and_negative_controls() {
         .expect("run missing");
     assert!(!out_missing.status.success());
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn audit_w3_dossier_approval_recompute_subsumption_and_lean_spec_regressions() {
+    use noble_spec_dossier::dossier::{
+        evaluate_human_approval, verify_dossier_str, APPROVAL_SCHEMA_HSS_V1,
+    };
+    use noble_spec_dossier::lean_spec::{
+        extract_canonical_lean_behavioral_spec, strip_lean_comments,
+    };
+
+    let root = repo_root();
+    let dossiers_dir = root.join("tools/noble-spec-dossier/dossiers");
+
+    // 1. HSS approval schema recognized; without pubkey human_approved MUST remain false!
+    let keccak_v2: Value = serde_json::from_str(
+        &fs::read_to_string(dossiers_dir.join("keccak-sha3-fips202.v2.json")).unwrap(),
+    )
+    .unwrap();
+    let hss_rec = json!({
+        "schema": APPROVAL_SCHEMA_HSS_V1,
+        "dossier_blake3": keccak_v2["dossier"]["dossier_blake3"],
+        "spec_id": keccak_v2["dossier"]["identity"]["spec_id"],
+        "approved_by": "Britton",
+        "approved_at_utc": "2026-12-16T00:00:00Z",
+        "hss_signature_hex": "aa".repeat(64),
+    });
+    let st = evaluate_human_approval(&keccak_v2["dossier"], Some(&hss_rec));
+    assert!(!st.human_approved);
+    assert!(!st.cryptographic_signature_verified);
+    assert_eq!(st.approval_schema.as_deref(), Some(APPROVAL_SCHEMA_HSS_V1));
+    assert_eq!(
+        st.reason.as_deref(),
+        Some("cryptographic_pubkey_required_for_approval_verification")
+    );
+
+    // 2. Float + duplicate key MUST NOT bypass duplicate-key rejection in verify_dossier_str!
+    let dup_with_float = r#"{"schema":"noble-frozen-spec-dossier-artifact/v2","entry_symbol":"f","identity":{"spec_id":"00"},"dossier_blake3":"00","kill_rate":1.0,"a":1,"a":2}"#;
+    let err_dup = verify_dossier_str(
+        dup_with_float,
+        &VerifyDossierOptions {
+            repo_root: &root,
+            allow_legacy_v1: true,
+            approval_record: None,
+        },
+    )
+    .expect_err("duplicate key with float MUST fail closed");
+    assert_eq!(err_dup.code, "E_CANON_DUPLICATE_KEY");
+
+    // 3. Recomputed mutation_kill_summary.results mismatch (killed: false) MUST fail closed!
+    let mut bad_mut = keccak_v2.clone();
+    bad_mut["dossier"]["mutation_kill_summary"]["results"][0]["killed"] = Value::Bool(false);
+    // Re-sign dossier_blake3 so only the mutation results check triggers!
+    let mut inner = bad_mut["dossier"].as_object().unwrap().clone();
+    inner.remove("dossier_blake3");
+    let canon = noble_spec_dossier::canon::canonicalize_serde_value(&Value::Object(inner.clone())).unwrap();
+    let new_b3 = noble_spec_dossier::canon::blake3_domain("noble-spec-dossier/v2", canon.as_bytes()).unwrap();
+    inner.insert("dossier_blake3".to_string(), Value::String(new_b3.into_inner()));
+    bad_mut["dossier"] = Value::Object(inner);
+    let mut_err = verify_dossier_value(
+        &bad_mut,
+        &VerifyDossierOptions {
+            repo_root: &root,
+            allow_legacy_v1: false,
+            approval_record: None,
+        },
+    )
+    .expect_err("survived mutant inside results MUST fail closed");
+    assert_eq!(mut_err.code, "E_SPEC_MUTANT_SURVIVED");
+
+    // 4. frozen=false MUST fail closed!
+    let mut unfrozen = keccak_v2.clone();
+    unfrozen["dossier"]["frozen"] = Value::Bool(false);
+    let mut inner2 = unfrozen["dossier"].as_object().unwrap().clone();
+    inner2.remove("dossier_blake3");
+    let canon2 = noble_spec_dossier::canon::canonicalize_serde_value(&Value::Object(inner2.clone())).unwrap();
+    let new_b3_2 = noble_spec_dossier::canon::blake3_domain("noble-spec-dossier/v2", canon2.as_bytes()).unwrap();
+    inner2.insert("dossier_blake3".to_string(), Value::String(new_b3_2.into_inner()));
+    unfrozen["dossier"] = Value::Object(inner2);
+    let unfrozen_err = verify_dossier_value(
+        &unfrozen,
+        &VerifyDossierOptions {
+            repo_root: &root,
+            allow_legacy_v1: false,
+            approval_record: None,
+        },
+    )
+    .expect_err("unfrozen dossier MUST fail closed");
+    assert_eq!(unfrozen_err.code, "E_CERT_INVALID_STEP");
+
+    // 5. Subsumption MUST fail closed on malformed sparse_grades and non-string array elements!
+    let c_old = json!({
+        "spec_id": "aa".repeat(32),
+        "capabilities": ["cap.a"],
+        "allowed_clobbers": ["rax"],
+        "sparse_grades": { "termination": "total_bounded_step" }
+    });
+    let c_bad_caps = json!({
+        "spec_id": "aa".repeat(32),
+        "capabilities": ["cap.a", 123],
+        "allowed_clobbers": ["rax"],
+        "sparse_grades": { "termination": "total_bounded_step" }
+    });
+    assert!(
+        check_subsumption(&c_bad_caps, &c_old).is_err(),
+        "non-string capability entry MUST fail closed"
+    );
+    let c_bad_grades = json!({
+        "spec_id": "aa".repeat(32),
+        "capabilities": ["cap.a"],
+        "allowed_clobbers": ["rax"],
+        "sparse_grades": "not_an_object"
+    });
+    assert!(
+        check_subsumption(&c_bad_grades, &c_old).is_err(),
+        "malformed sparse_grades MUST fail closed"
+    );
+
+    // 6. Lean char literal preservation and duplicate/shadowed decl rejection!
+    let stripped = strip_lean_comments("def slash : Char := '/'\ndef dash : Char := '-' -- trailing\ndef quote : Char := '\\''\ndef x' := 1\n");
+    assert!(stripped.contains("'/'"));
+    assert!(stripped.contains("'-'"));
+    assert!(stripped.contains("'\\''"));
+    assert!(stripped.contains("def x' := 1"));
+    assert!(!stripped.contains("trailing"));
+
+    let tmp = temp_dir("lean-ns-dup");
+    let lean_rel = "DupNs.lean";
+    fs::write(
+        tmp.join(lean_rel),
+        "namespace A\ndef foo : Nat := 1\nend A\nnamespace B\ndef foo : Nat := 2\nend B\n",
+    )
+    .unwrap();
+    // Unqualified `foo` is shadowed/ambiguous -> MUST fail closed!
+    assert!(
+        extract_canonical_lean_behavioral_spec(lean_rel, &["foo".to_string()], &tmp).is_err(),
+        "shadowed unqualified Lean decl MUST fail closed"
+    );
+    // Qualified `A.foo` and `B.foo` succeed cleanly!
+    let q_ok = extract_canonical_lean_behavioral_spec(
+        lean_rel,
+        &["A.foo".to_string(), "B.foo".to_string()],
+        &tmp,
+    )
+    .expect("qualified namespace decls must resolve cleanly");
+    assert_eq!(q_ok.extracted_defs.len(), 2);
     let _ = fs::remove_dir_all(&tmp);
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod babble;
 mod contract_prove;
 mod egg_p1;

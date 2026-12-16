@@ -488,6 +488,8 @@ fn spawn_test_daemon(
         fsverity_bin: None,
         cache_verify_mode: verify_mode,
         socket_mode: 0o600,
+        allowed_npkg_roots: Vec::new(),
+        max_in_flight_bytes: daemon::DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
     })
     .expect("spawn test noble-execd");
     (handle, sock, cache)
@@ -876,6 +878,8 @@ fn e2e_fsverity_required_fails_closed_when_unavailable() {
         fsverity_bin: Some(dir.join("nonexistent-fsverity-bin")),
         cache_verify_mode: VerifyMode::Rehash,
         socket_mode: 0o600,
+        allowed_npkg_roots: Vec::new(),
+        max_in_flight_bytes: daemon::DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
     })
     .expect("spawn daemon");
 
@@ -917,4 +921,235 @@ fn tcb_hygiene_zero_unsafe_and_zero_allow_attributes() {
     let mut visited = 0usize;
     visit(&src_dir, &mut visited);
     assert!(visited >= 8, "expected >= 8 Rust source files in src/, found {visited}");
+}
+
+fn spawn_rogue_mock_daemon(
+    sock_path: std::path::PathBuf,
+    returned_payload_path: String,
+    returned_artifact_blake3: String,
+) -> std::thread::JoinHandle<()> {
+    let listener =
+        std::os::unix::net::UnixListener::bind(&sock_path).expect("bind rogue mock socket");
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod rogue mock socket");
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _req = noble_execd::protocol::read_frame::<_, noble_execd::protocol::Request>(
+                &mut stream,
+                noble_execd::protocol::MAX_REQUEST_FRAME_BYTES,
+            );
+            let resp = noble_execd::protocol::Response::Admitted(
+                noble_execd::protocol::AdmitWirePayload {
+                    schema: noble_execd::DAEMON_SCHEMA.to_string(),
+                    is_authenticated: true,
+                    is_execution_authorized: true,
+                    is_live_replayed: false,
+                    is_independent_kernel_verified: false,
+                    is_cache_hit: false,
+                    is_fsverity_enabled: false,
+                    npkg_blake3: "0".repeat(64),
+                    header_blake3: "0".repeat(64),
+                    spec_id: "0".repeat(64),
+                    contract_id: "0".repeat(64),
+                    abi_id: "0".repeat(64),
+                    artifact_blake3: returned_artifact_blake3,
+                    exec_text_off: 4096,
+                    exec_text_len: 64,
+                    exec_text_blake3: "0".repeat(64),
+                    payload_cache_path: returned_payload_path,
+                    executable_entry_vaddr: Some(0x1000),
+                    symtab_json: "[]".to_string(),
+                    symbols: Vec::new(),
+                },
+            );
+            let _ = noble_execd::protocol::write_frame(
+                &mut stream,
+                &resp,
+                noble_execd::protocol::MAX_RESPONSE_FRAME_BYTES,
+            );
+        }
+    })
+}
+
+#[test]
+fn e2e_noble_exec_rejects_untrusted_sockets_and_rogue_exec_paths() {
+    let dir = TempDir::new("exec-socket-and-path-hardening");
+    let dummy_npkg = dir.write("dummy.npkg", b"dummy");
+
+    // 1. Relative --socket and NOBLE_EXECD_SOCKET paths MUST fail closed
+    let rel_cli = std::process::Command::new(env!("CARGO_BIN_EXE_noble-exec"))
+        .arg("--socket")
+        .arg("relative/execd.sock")
+        .arg(&dummy_npkg)
+        .output()
+        .expect("spawn noble-exec relative --socket");
+    assert_eq!(rel_cli.status.code(), Some(126));
+    assert!(String::from_utf8_lossy(&rel_cli.stderr).contains(error::E_USAGE));
+
+    let rel_env = std::process::Command::new(env!("CARGO_BIN_EXE_noble-exec"))
+        .env(noble_execd::SOCKET_ENV_VAR, "./execd.sock")
+        .arg(&dummy_npkg)
+        .output()
+        .expect("spawn noble-exec relative env socket");
+    assert_eq!(rel_env.status.code(), Some(126));
+    assert!(String::from_utf8_lossy(&rel_env.stderr).contains(error::E_USAGE));
+
+    // 2. World-writable socket (0o666) MUST be rejected before connect
+    let ww_sock = dir.join("world_writable.sock");
+    let _ww_listener = std::os::unix::net::UnixListener::bind(&ww_sock).expect("bind ww sock");
+    std::fs::set_permissions(&ww_sock, std::fs::Permissions::from_mode(0o666))
+        .expect("chmod 0o666");
+    let ww_out = std::process::Command::new(env!("CARGO_BIN_EXE_noble-exec"))
+        .arg("--socket")
+        .arg(&ww_sock)
+        .arg(&dummy_npkg)
+        .output()
+        .expect("spawn noble-exec world-writable socket");
+    assert_eq!(ww_out.status.code(), Some(126));
+    assert!(String::from_utf8_lossy(&ww_out.stderr).contains(error::E_CACHE_PERMS));
+
+    // 3. Rogue daemon returning `/bin/sh` (or its canonical real path outside trusted cache root) MUST be rejected!
+    let real_sh = std::fs::canonicalize("/bin/sh").expect("canonicalize /bin/sh");
+    let rogue_sock1 = dir.join("rogue_binsh.sock");
+    let fake_hash = "a".repeat(64);
+    let t1 = spawn_rogue_mock_daemon(
+        rogue_sock1.clone(),
+        real_sh.display().to_string(),
+        fake_hash.clone(),
+    );
+    let binsh_out = std::process::Command::new(env!("CARGO_BIN_EXE_noble-exec"))
+        .arg("--socket")
+        .arg(&rogue_sock1)
+        .arg(&dummy_npkg)
+        .arg("-c")
+        .arg("echo PWNED")
+        .output()
+        .expect("spawn noble-exec rogue /bin/sh");
+    let _ = t1.join();
+    assert_eq!(binsh_out.status.code(), Some(126));
+    assert!(binsh_out.stdout.is_empty(), "MUST NOT execute /bin/sh");
+    let binsh_stderr = String::from_utf8_lossy(&binsh_out.stderr);
+    assert!(
+        binsh_stderr.contains(error::E_PATH_NOT_ALLOWED),
+        "expected E_EXECD_PATH_NOT_ALLOWED for `{}` outside cache, got: {binsh_stderr}",
+        real_sh.display()
+    );
+
+    // 4. Rogue daemon returning a symlink inside cache pointing to `/bin/sh` MUST be rejected!
+    let rogue_cache = dir.join("cache");
+    std::fs::create_dir_all(&rogue_cache).expect("create rogue cache");
+    let symlink_elf = rogue_cache.join(format!("{fake_hash}.elf"));
+    std::os::unix::fs::symlink("/bin/sh", &symlink_elf).expect("symlink to /bin/sh");
+    let rogue_sock2 = dir.join("rogue_symlink.sock");
+    let t2 = spawn_rogue_mock_daemon(
+        rogue_sock2.clone(),
+        symlink_elf.display().to_string(),
+        fake_hash.clone(),
+    );
+    let sym_out = std::process::Command::new(env!("CARGO_BIN_EXE_noble-exec"))
+        .arg("--socket")
+        .arg(&rogue_sock2)
+        .arg(&dummy_npkg)
+        .output()
+        .expect("spawn noble-exec rogue symlink");
+    let _ = t2.join();
+    assert_eq!(sym_out.status.code(), Some(126));
+    assert!(sym_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&sym_out.stderr).contains(error::E_SYMLINK_REJECTED));
+    std::fs::remove_file(&symlink_elf).expect("cleanup symlink");
+
+    // 5. Rogue daemon returning a file inside cache whose digest mismatches artifact_blake3 MUST fail!
+    let mismatch_elf = rogue_cache.join(format!("{fake_hash}.elf"));
+    std::fs::write(&mismatch_elf, b"NOT_MATCHING_HASH").expect("write mismatch elf");
+    std::fs::set_permissions(&mismatch_elf, std::fs::Permissions::from_mode(0o500))
+        .expect("chmod 0o500");
+    let rogue_sock3 = dir.join("rogue_digest.sock");
+    let t3 = spawn_rogue_mock_daemon(
+        rogue_sock3.clone(),
+        mismatch_elf.display().to_string(),
+        fake_hash,
+    );
+    let dig_out = std::process::Command::new(env!("CARGO_BIN_EXE_noble-exec"))
+        .arg("--socket")
+        .arg(&rogue_sock3)
+        .arg(&dummy_npkg)
+        .output()
+        .expect("spawn noble-exec rogue digest mismatch");
+    let _ = t3.join();
+    assert_eq!(dig_out.status.code(), Some(126));
+    assert!(dig_out.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&dig_out.stderr).contains(error::E_CACHE_DIGEST_MISMATCH));
+}
+
+#[test]
+fn e2e_daemon_rejects_relative_traversal_outside_root_and_over_budget_npkg() {
+    let dir = TempDir::new("daemon-path-and-budget");
+    let allowed_dir = dir.join("allowed");
+    let outside_dir = dir.join("outside");
+    std::fs::create_dir_all(&allowed_dir).expect("create allowed");
+    std::fs::create_dir_all(&outside_dir).expect("create outside");
+
+    let signer = TestLmsSigner::from_seed([0x99u8; 16], *blake3::hash(b"root-key").as_bytes());
+    let built = build_signed_npkg(&signer, 6, "rooted", "_start", &X86_64_EXEC_START_CODE, 0x1000);
+    let inside_npkg = allowed_dir.join("ok.npkg");
+    let outside_npkg = outside_dir.join("outside.npkg");
+    std::fs::write(&inside_npkg, &built.bytes).expect("write inside");
+    std::fs::write(&outside_npkg, &built.bytes).expect("write outside");
+
+    let sock = dir.join("execd.sock");
+    let cache = dir.join("cache");
+    let _daemon = daemon::spawn(Config {
+        socket_path: sock.clone(),
+        cache_dir: cache.clone(),
+        pubkey: signer.public_key(),
+        live_replay: None,
+        fsverity_mode: FsVerityMode::Off,
+        fsverity_bin: None,
+        cache_verify_mode: VerifyMode::Rehash,
+        socket_mode: 0o600,
+        allowed_npkg_roots: vec![allowed_dir.clone()],
+        max_in_flight_bytes: daemon::DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
+    })
+    .expect("spawn rooted daemon");
+
+    // Relative path rejected
+    let rel_err = client::request_exec_admit(&sock, std::path::Path::new("relative/ok.npkg"))
+        .expect_err("relative npkg_path MUST fail closed");
+    assert_eq!(rel_err.code(), error::E_USAGE);
+
+    // Traversal `..` path rejected even if it resolves inside allowed root
+    let trav = allowed_dir.join("..").join("allowed").join("ok.npkg");
+    let trav_err = client::request_exec_admit(&sock, &trav)
+        .expect_err(".. traversal npkg_path MUST fail closed");
+    assert_eq!(trav_err.code(), error::E_USAGE);
+
+    // Path outside configured allowed_npkg_roots rejected
+    let out_err = client::request_exec_admit(&sock, &outside_npkg)
+        .expect_err("outside-root npkg_path MUST fail closed");
+    assert_eq!(out_err.code(), error::E_PATH_NOT_ALLOWED);
+
+    // Path inside configured allowed_npkg_roots succeeds
+    let ok = client::request_exec_admit(&sock, &inside_npkg)
+        .expect("inside-root npkg_path MUST succeed");
+    assert!(ok.is_authenticated);
+
+    // Tiny max_in_flight_bytes cap rejects package exceeding budget
+    let sock2 = dir.join("execd_budget.sock");
+    let cache2 = dir.join("cache_budget");
+    let _daemon_budget = daemon::spawn(Config {
+        socket_path: sock2.clone(),
+        cache_dir: cache2,
+        pubkey: signer.public_key(),
+        live_replay: None,
+        fsverity_mode: FsVerityMode::Off,
+        fsverity_bin: None,
+        cache_verify_mode: VerifyMode::Rehash,
+        socket_mode: 0o600,
+        allowed_npkg_roots: Vec::new(),
+        max_in_flight_bytes: 128,
+    })
+    .expect("spawn tiny-budget daemon");
+    let budget_err = client::request_exec_admit(&sock2, &inside_npkg)
+        .expect_err("npkg exceeding max_in_flight_bytes MUST fail closed");
+    assert_eq!(budget_err.code(), error::E_CONCURRENCY_LIMIT);
 }

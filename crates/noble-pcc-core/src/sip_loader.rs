@@ -13,10 +13,11 @@ use vstd::prelude::*;
 #[cfg(verus_keep_ghost)]
 use crate::cap_arena::{
     spec_arenas_disjoint, spec_valid_arena, spec_valid_disjoint_arena_table, spec_valid_rights,
+    spec_wx_safe_rights, ARENA_FLAG_ALL,
 };
 use crate::cap_arena::{
-    ArenaDescriptor, ARENA_FLAG_EXEC, ARENA_FLAG_READ, ARENA_FLAG_WRITE, CAP_RIGHT_ALL,
-    PAGE_SIZE_4K,
+    ArenaDescriptor, ARENA_FLAG_EXEC, ARENA_FLAG_READ, ARENA_FLAG_WRITE,
+    CAP_RIGHT_ALL, CAP_RIGHT_EXEC, CAP_RIGHT_WRITE, PAGE_SIZE_4K,
 };
 
 /// Maximum SIP code image size: exactly one hardware `R|X` 4 KiB page.
@@ -26,6 +27,10 @@ pub const SIP_MAX_CODE_BYTES: u64 = 4096;
 /// Maximum number of 4 KiB pages in a SIP's private `R|W` world arena.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const SIP_MAX_WORLD_PAGES: u32 = 64;
+
+/// Maximum Ring-0 stack bytes permitted for a SIP contract (`64 KiB`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SIP_MAX_STACK_BYTES: u32 = 65_536;
 
 /// Owner SIP id assigned to freshly admitted arenas: the loader/kernel itself.
 /// Ownership is subsequently moved to the new SIP via linear
@@ -70,6 +75,8 @@ pub enum SipLoaderError {
     InvalidCodeLen,
     InvalidWorldArena,
     InvalidCaps,
+    InvalidStackBound,
+    InvalidStepBudget,
     CodePageUnalignedOrNull,
     WorldArenaUnalignedOrNull,
     CodeWorldOverlap,
@@ -94,9 +101,24 @@ pub open spec fn spec_sip_world_pages_ok(c: SipContract) -> bool {
     0u32 < c.world_arena_pages && c.world_arena_pages <= SIP_MAX_WORLD_PAGES
 }
 
+/// Stack bound is non-zero and bounded by [`SIP_MAX_STACK_BYTES`].
+pub open spec fn spec_sip_stack_bytes_ok(c: SipContract) -> bool {
+    0u32 < c.max_stack_bytes && c.max_stack_bytes <= SIP_MAX_STACK_BYTES
+}
+
+/// Step budget is non-zero and strictly below the `u64::MAX` placeholder sentinel.
+pub open spec fn spec_sip_step_budget_ok(c: SipContract) -> bool {
+    0u64 < c.step_budget && c.step_budget < u64::MAX
+}
+
 /// Complete standalone contract well-formedness predicate.
 pub open spec fn spec_sip_contract_wellformed(c: SipContract) -> bool {
-    spec_sip_code_len_ok(c) && spec_sip_world_pages_ok(c) && spec_valid_rights(c.required_caps)
+    spec_sip_code_len_ok(c)
+        && spec_sip_world_pages_ok(c)
+        && spec_valid_rights(c.required_caps)
+        && spec_wx_safe_rights(c.required_caps)
+        && spec_sip_stack_bytes_ok(c)
+        && spec_sip_step_budget_ok(c)
 }
 
 /// Exact byte length of a world arena with `pages` 4 KiB pages.
@@ -196,8 +218,11 @@ pub proof fn lemma_sip_arena_flags_exact()
         ARENA_FLAG_READ == 1u32,
         ARENA_FLAG_WRITE == 2u32,
         ARENA_FLAG_EXEC == 4u32,
+        ARENA_FLAG_ALL == 7u32,
         SIP_CODE_FLAGS == 5u32,
         SIP_WORLD_FLAGS == 3u32,
+        (SIP_CODE_FLAGS & !ARENA_FLAG_ALL) == 0u32,
+        (SIP_WORLD_FLAGS & !ARENA_FLAG_ALL) == 0u32,
         (SIP_CODE_FLAGS & ARENA_FLAG_WRITE) == 0u32,
         (SIP_CODE_FLAGS & ARENA_FLAG_EXEC) != 0u32,
         (SIP_CODE_FLAGS & ARENA_FLAG_READ) != 0u32,
@@ -208,8 +233,11 @@ pub proof fn lemma_sip_arena_flags_exact()
     assert((1u32 << 0u32) == 1u32) by (bit_vector);
     assert((1u32 << 1u32) == 2u32) by (bit_vector);
     assert((1u32 << 2u32) == 4u32) by (bit_vector);
+    assert((1u32 | 2u32 | 4u32) == 7u32) by (bit_vector);
     assert((1u32 | 4u32) == 5u32) by (bit_vector);
     assert((1u32 | 2u32) == 3u32) by (bit_vector);
+    assert((5u32 & !7u32) == 0u32) by (bit_vector);
+    assert((3u32 & !7u32) == 0u32) by (bit_vector);
     assert((5u32 & 2u32) == 0u32) by (bit_vector);
     assert((5u32 & 4u32) != 0u32) by (bit_vector);
     assert((5u32 & 1u32) != 0u32) by (bit_vector);
@@ -890,7 +918,23 @@ proof fn lemma_sip_admission_conflict_rejects(
             res == Err(SipLoaderError::InvalidCaps) ==> {
                 spec_sip_code_len_ok(*contract)
                     && spec_sip_world_pages_ok(*contract)
-                    && !spec_valid_rights(contract.required_caps)
+                    && (!spec_valid_rights(contract.required_caps)
+                        || !spec_wx_safe_rights(contract.required_caps))
+            },
+            res == Err(SipLoaderError::InvalidStackBound) ==> {
+                spec_sip_code_len_ok(*contract)
+                    && spec_sip_world_pages_ok(*contract)
+                    && spec_valid_rights(contract.required_caps)
+                    && spec_wx_safe_rights(contract.required_caps)
+                    && !spec_sip_stack_bytes_ok(*contract)
+            },
+            res == Err(SipLoaderError::InvalidStepBudget) ==> {
+                spec_sip_code_len_ok(*contract)
+                    && spec_sip_world_pages_ok(*contract)
+                    && spec_valid_rights(contract.required_caps)
+                    && spec_wx_safe_rights(contract.required_caps)
+                    && spec_sip_stack_bytes_ok(*contract)
+                    && !spec_sip_step_budget_ok(*contract)
             },
             res == Err(SipLoaderError::CodePageUnalignedOrNull) ==> {
                 spec_sip_contract_wellformed(*contract)
@@ -931,6 +975,8 @@ proof fn lemma_sip_admission_conflict_rejects(
                 res == Err(SipLoaderError::InvalidCodeLen)
                     || res == Err(SipLoaderError::InvalidWorldArena)
                     || res == Err(SipLoaderError::InvalidCaps)
+                    || res == Err(SipLoaderError::InvalidStackBound)
+                    || res == Err(SipLoaderError::InvalidStepBudget)
                     || res == Err(SipLoaderError::CodePageUnalignedOrNull)
                     || res == Err(SipLoaderError::WorldArenaUnalignedOrNull)
                     || res == Err(SipLoaderError::CodeWorldOverlap)
@@ -944,15 +990,7 @@ pub fn validate_sip_admission(
     world_rw_base: u64,
     existing: &[ArenaDescriptor],
 ) -> Result<(ArenaDescriptor, ArenaDescriptor), SipLoaderError> {
-    if contract.code_len == 0 || contract.code_len > SIP_MAX_CODE_BYTES {
-        return Err(SipLoaderError::InvalidCodeLen);
-    }
-    if contract.world_arena_pages == 0 || contract.world_arena_pages > SIP_MAX_WORLD_PAGES {
-        return Err(SipLoaderError::InvalidWorldArena);
-    }
-    if (contract.required_caps & !CAP_RIGHT_ALL) != 0 {
-        return Err(SipLoaderError::InvalidCaps);
-    }
+    validate_sip_contract(contract)?;
 
     let rx_checked = match validate_sip_rx_arena(code_rx_base) {
         Some(v) => v,
@@ -1010,7 +1048,7 @@ pub fn validate_sip_admission(
     Ok((rx, rw))
 }
 
-/// Validates the shape of a single contract (code length, world pages, caps).
+/// Validates the shape of a single contract (code length, world pages, W^X caps, stack, step budget).
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -1025,7 +1063,23 @@ pub fn validate_sip_admission(
                 Err(SipLoaderError::InvalidCaps) => {
                     spec_sip_code_len_ok(*c)
                         && spec_sip_world_pages_ok(*c)
-                        && !spec_valid_rights(c.required_caps)
+                        && (!spec_valid_rights(c.required_caps)
+                            || !spec_wx_safe_rights(c.required_caps))
+                },
+                Err(SipLoaderError::InvalidStackBound) => {
+                    spec_sip_code_len_ok(*c)
+                        && spec_sip_world_pages_ok(*c)
+                        && spec_valid_rights(c.required_caps)
+                        && spec_wx_safe_rights(c.required_caps)
+                        && !spec_sip_stack_bytes_ok(*c)
+                },
+                Err(SipLoaderError::InvalidStepBudget) => {
+                    spec_sip_code_len_ok(*c)
+                        && spec_sip_world_pages_ok(*c)
+                        && spec_valid_rights(c.required_caps)
+                        && spec_wx_safe_rights(c.required_caps)
+                        && spec_sip_stack_bytes_ok(*c)
+                        && !spec_sip_step_budget_ok(*c)
                 },
                 Err(_) => false,
             },
@@ -1038,8 +1092,16 @@ pub fn validate_sip_contract(c: &SipContract) -> Result<(), SipLoaderError> {
     if c.world_arena_pages == 0 || c.world_arena_pages > SIP_MAX_WORLD_PAGES {
         return Err(SipLoaderError::InvalidWorldArena);
     }
-    if (c.required_caps & !CAP_RIGHT_ALL) != 0 {
+    if (c.required_caps & !CAP_RIGHT_ALL) != 0
+        || ((c.required_caps & CAP_RIGHT_WRITE) != 0 && (c.required_caps & CAP_RIGHT_EXEC) != 0)
+    {
         return Err(SipLoaderError::InvalidCaps);
+    }
+    if c.max_stack_bytes == 0 || c.max_stack_bytes > SIP_MAX_STACK_BYTES {
+        return Err(SipLoaderError::InvalidStackBound);
+    }
+    if c.step_budget == 0 || c.step_budget == u64::MAX {
+        return Err(SipLoaderError::InvalidStepBudget);
     }
     Ok(())
 }
@@ -1062,7 +1124,9 @@ pub fn validate_sip_contract(c: &SipContract) -> Result<(), SipLoaderError> {
                 Ok(()) => spec_sip_subsumes(*new_c, *old_c),
                 Err(SipLoaderError::InvalidCodeLen)
                 | Err(SipLoaderError::InvalidWorldArena)
-                | Err(SipLoaderError::InvalidCaps) => {
+                | Err(SipLoaderError::InvalidCaps)
+                | Err(SipLoaderError::InvalidStackBound)
+                | Err(SipLoaderError::InvalidStepBudget) => {
                     !spec_sip_contract_wellformed(*new_c) || !spec_sip_contract_wellformed(*old_c)
                 },
                 Err(SipLoaderError::SubsumptionCapEscalation) => {

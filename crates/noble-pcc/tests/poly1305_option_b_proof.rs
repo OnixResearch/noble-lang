@@ -1827,7 +1827,7 @@ fn live_poly1305_certify_option_b_facade_boundary_ledger_and_negative_controls()
     assert_eq!(tamper_err.code, "E_RELEASE_RECEIPT_TAMPERED");
 
     // 4. Wave-6 Unified BoundaryAuditLedger::from_authenticated + verify_boundary_ledger_json
-    let ledger = BoundaryAuditLedger::from_authenticated(
+    let ledger = BoundaryAuditLedger::from_authenticated_legacy_statement(
         &receipt,
         Some(&verified_manifest),
         BoundaryObligationContext {

@@ -10,6 +10,7 @@
  */
 
 #include "noble_npkg.h"
+#include "noble_npkg_port_baremetal.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,6 +44,11 @@ static uint8_t *read_entire_file(const char *path, size_t *out_len) {
     fclose(f);
     *out_len = (size_t)sz;
     return buf;
+}
+
+static bool bm_noop_mark_rx(void *user_ctx, void *base, size_t len) {
+    (void)user_ctx;
+    return base != NULL && len > 0u;
 }
 
 static bool write_entire_file(const char *path, const uint8_t *buf, size_t len) {
@@ -222,6 +228,70 @@ int main(int argc, char **argv) {
     free(raw);
     if (!all_tamper_ok) {
         return 1;
+    }
+
+    /* 4. Audit regressions: O_NOFOLLOW symlink refusal, explicit ISA bits, bare-metal no-rewind without mark_rw */
+    {
+        char sym_path[1024];
+        int sn = snprintf(sym_path, sizeof(sym_path), "%s/symlink_test.npkg", tmp_dir);
+        if (sn <= 0 || (size_t)sn >= sizeof(sym_path)) return 1;
+        remove(sym_path);
+        if (symlink(npkg_path, sym_path) == 0) {
+            noble_npkg_t sym_pkg;
+            const char *sym_err = NULL;
+            bool sym_ok = noble_npkg_open(sym_path, &sym_pkg, &sym_err);
+            remove(sym_path);
+            if (sym_ok) {
+                noble_npkg_close(&sym_pkg);
+                fprintf(stderr, "FAIL: symlink .npkg must be rejected by O_NOFOLLOW\n");
+                return 1;
+            }
+        }
+
+        uint32_t req_bw = noble_npkg_isa_required_caps("x86_64+avx512bw");
+        uint32_t req_dq = noble_npkg_isa_required_caps("x86_64+avx512dq");
+        uint32_t req_bmi2 = noble_npkg_isa_required_caps("x86_64+bmi2");
+        uint32_t req_fma = noble_npkg_isa_required_caps("x86_64+fma");
+        uint32_t req_sse41 = noble_npkg_isa_required_caps("x86_64+sse4.1");
+        uint32_t req_sse42 = noble_npkg_isa_required_caps("x86_64+sse4.2");
+        if ((req_bw & NOBLE_NPKG_ISA_X86_64_AVX512BW) == 0u ||
+            (req_dq & NOBLE_NPKG_ISA_X86_64_AVX512DQ) == 0u ||
+            (req_bmi2 & NOBLE_NPKG_ISA_X86_64_BMI2) == 0u ||
+            (req_fma & NOBLE_NPKG_ISA_X86_64_FMA) == 0u ||
+            (req_sse41 & NOBLE_NPKG_ISA_X86_64_SSE4_1) == 0u ||
+            (req_sse42 & NOBLE_NPKG_ISA_X86_64_SSE4_2) == 0u) {
+            fprintf(stderr, "FAIL: missing explicit ISA capability bits\n");
+            return 1;
+        }
+        if ((req_fma & NOBLE_NPKG_ISA_X86_64_AVX2) != 0u ||
+            (req_sse41 & NOBLE_NPKG_ISA_X86_64_SSE4_2) != 0u) {
+            fprintf(stderr, "FAIL: ISA capability bits over-matched\n");
+            return 1;
+        }
+
+        /* Bare-metal arena with mark_rx != NULL and mark_rw == NULL MUST NOT rewind arena.used on unmap */
+        static uint8_t bm_mem[8192] __attribute__((aligned(4096)));
+        noble_npkg_baremetal_arena_t bm_arena;
+        const char *bm_err = NULL;
+        if (!noble_npkg_baremetal_arena_init(&bm_arena, bm_mem, sizeof(bm_mem), 4096u,
+                                             NOBLE_NPKG_ISA_X86_64_BASELINE,
+                                             bm_noop_mark_rx, NULL, NULL, &bm_err)) {
+            fprintf(stderr, "FAIL: bm arena init failed: %s\n", bm_err ? bm_err : "(null)");
+            return 1;
+        }
+        noble_npkg_host_port_t bm_port = noble_npkg_make_baremetal_port(&bm_arena);
+        uint8_t dummy_code[16];
+        memset(dummy_code, 0xC3, sizeof(dummy_code));
+        void *rx1 = bm_port.map_rx(bm_port.ctx, dummy_code, sizeof(dummy_code), &bm_err);
+        if (!rx1 || bm_arena.used != 4096u) {
+            fprintf(stderr, "FAIL: bm arena map_rx failed\n");
+            return 1;
+        }
+        bm_port.unmap_rx(bm_port.ctx, rx1, sizeof(dummy_code));
+        if (bm_arena.used != 4096u) {
+            fprintf(stderr, "FAIL: bm arena rewound used=%zu despite mark_rw==NULL\n", bm_arena.used);
+            return 1;
+        }
     }
 
     printf("{\"passed\":true,\"zero_copy_mmap\":true,\"dlopen_used\":false,"

@@ -75,6 +75,7 @@ const _: () = assert!(NPKG_MAX_ISA_SLICES == MAX_NFAT_SLICES as usize);
 const _: () = assert!(NFAT_PAYLOAD_MAGIC[0] == NFAT_MAGIC[0] && NFAT_PAYLOAD_MAGIC[7] == NFAT_MAGIC[7]);
 
 pub const NPKG_LMS_SIGNING_DOMAIN: &str = "noble-lms-npkg/v1";
+pub const NPKG_LMS_SIGNING_DOMAIN_V2: &str = "noble-lms-npkg/v2";
 
 /// Exhaustive machine-readable error kind for `.npkg` core container verification.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -221,6 +222,15 @@ pub enum NpkgElfKind {
     Dyn,
 }
 
+impl NpkgElfKind {
+    pub const fn wire_byte(self) -> u8 {
+        match self {
+            Self::Exec => 0u8,
+            Self::Dyn => 1u8,
+        }
+    }
+}
+
 /// Closed ISA profile wire enum for `NFAT` multi-ISA directory records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum NpkgCoreIsaProfile {
@@ -333,6 +343,75 @@ pub fn canonical_npkg_lms_signing_message(inputs: &NpkgLmsSigningInputs) -> Vec<
     msg
 }
 
+/// All 12 fields cryptographically bound by the `"noble-lms-npkg/v2"` signing message,
+/// extending v1 to also bind `version`, `elf_kind`, and `approval_blake3`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NpkgLmsSigningInputsV2 {
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub artifact_blake3: [u8; 32],
+    pub exec_text_blake3: [u8; 32],
+    pub metadata_blake3: [u8; 32],
+    pub symtab_blake3: [u8; 32],
+    pub witness_blake3: [u8; 32],
+    pub approval_blake3: [u8; 32],
+    pub layout: NpkgFatLayoutMode,
+    pub elf_kind: NpkgElfKind,
+    pub version: u32,
+}
+
+/// Computes the canonical domain-separated `"noble-lms-npkg/v2"` signing message
+/// (fixed 321 bytes, strictly `<= LMS_MAX_MSG_BYTES`) binding ALL 12 container identity,
+/// version, ELF kind, approval digest, and section integrity fields with ZERO `..` wildcards.
+pub fn canonical_npkg_lms_signing_message_v2(inputs: &NpkgLmsSigningInputsV2) -> Vec<u8> {
+    let NpkgLmsSigningInputsV2 {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        metadata_blake3,
+        symtab_blake3,
+        witness_blake3,
+        approval_blake3,
+        layout,
+        elf_kind,
+        version,
+    } = *inputs;
+
+    let cap = NPKG_LMS_SIGNING_DOMAIN_V2
+        .len()
+        .saturating_add(1)
+        .saturating_add(9usize.saturating_mul(33))
+        .saturating_add(6);
+    let mut msg = Vec::with_capacity(cap);
+    msg.extend_from_slice(NPKG_LMS_SIGNING_DOMAIN_V2.as_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(&spec_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&contract_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&abi_id);
+    msg.push(0u8);
+    msg.extend_from_slice(&artifact_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&exec_text_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&metadata_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&symtab_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&witness_blake3);
+    msg.push(0u8);
+    msg.extend_from_slice(&approval_blake3);
+    msg.push(0u8);
+    msg.push(layout.wire_byte());
+    msg.push(elf_kind.wire_byte());
+    msg.extend_from_slice(&version.to_le_bytes());
+    msg
+}
+
 /// Closed authentication policy for [`verify_npkg_container_bytes`] (zero unauthenticated variant).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum NpkgCoreAuth<'a> {
@@ -352,6 +431,18 @@ pub enum NpkgCoreAuth<'a> {
     /// Post-quantum SP 800-208 2-level HSS (`L = 2`, `H5` / `H10`) verification over the
     /// canonical `"noble-lms-npkg/v1"` message binding all 9 container identity/section digests.
     PinnedHssSignature {
+        pubkey: &'a HssPublicKey,
+        signature: &'a HssSignature,
+    },
+    /// Post-quantum SP 800-208 1-level LMS (`H5` / `H10`) verification over the canonical
+    /// `"noble-lms-npkg/v2"` message binding v1 fields plus `version`, `elf_kind`, and `approval_blake3`.
+    PinnedLmsSignatureV2 {
+        pubkey: &'a LmsPublicKey,
+        signature: &'a LmsSignature,
+    },
+    /// Post-quantum SP 800-208 2-level HSS (`L = 2`, `H5` / `H10`) verification over the
+    /// canonical `"noble-lms-npkg/v2"` message binding v1 fields plus `version`, `elf_kind`, and `approval_blake3`.
+    PinnedHssSignatureV2 {
         pubkey: &'a HssPublicKey,
         signature: &'a HssSignature,
     },
@@ -639,6 +730,27 @@ impl<'a> NpkgStructuralView<'a> {
 
     pub fn canonical_lms_signing_message(&self) -> Vec<u8> {
         canonical_npkg_lms_signing_message(&self.lms_signing_inputs())
+    }
+
+    pub fn lms_signing_inputs_v2(&self) -> NpkgLmsSigningInputsV2 {
+        NpkgLmsSigningInputsV2 {
+            spec_id: self.spec_id,
+            contract_id: self.contract_id,
+            abi_id: self.abi_id,
+            artifact_blake3: self.artifact_blake3,
+            exec_text_blake3: self.exec_text_blake3,
+            metadata_blake3: self.metadata_blake3,
+            symtab_blake3: self.symtab_blake3,
+            witness_blake3: self.witness_blake3,
+            approval_blake3: self.approval_blake3,
+            layout: self.format.layout_mode(),
+            elf_kind: self.elf_kind,
+            version: self.version,
+        }
+    }
+
+    pub fn canonical_lms_signing_message_v2(&self) -> Vec<u8> {
+        canonical_npkg_lms_signing_message_v2(&self.lms_signing_inputs_v2())
     }
 }
 
@@ -1536,6 +1648,26 @@ pub fn verify_npkg_container_bytes<'a>(
             })?;
             NpkgAuthVerdict::HssVerified(audit)
         }
+        NpkgCoreAuth::PinnedLmsSignatureV2 { pubkey, signature } => {
+            let msg = structure.canonical_lms_signing_message_v2();
+            let verified = verify_lms_signature(pubkey, signature, &msg).map_err(|e| {
+                NpkgCoreError::new(
+                    NpkgCoreErrorKind::LmsSignatureInvalid,
+                    format!("SP 800-208 LMS v2 verification failed: {e}"),
+                )
+            })?;
+            NpkgAuthVerdict::LmsVerified(verified)
+        }
+        NpkgCoreAuth::PinnedHssSignatureV2 { pubkey, signature } => {
+            let msg = structure.canonical_lms_signing_message_v2();
+            let audit = verify_hss_signature(pubkey, &msg, signature).map_err(|e| {
+                NpkgCoreError::new(
+                    NpkgCoreErrorKind::LmsSignatureInvalid,
+                    format!("SP 800-208 HSS v2 verification failed: {e}"),
+                )
+            })?;
+            NpkgAuthVerdict::HssVerified(audit)
+        }
     };
 
     Ok(NpkgContainerView {
@@ -1981,5 +2113,75 @@ mod tests {
                 .kind,
             NpkgCoreErrorKind::PaddingTamper
         );
+    }
+
+    #[test]
+    fn p2_7_lms_signing_message_v2_binds_version_elf_kind_and_approval_blake3() {
+        let spec_id = [0x21u8; 32];
+        let exec_text = [0x90u8, 0xC3];
+        let symtab = make_symtab_entry("f", 0, 2, 0, "x86_64-baseline");
+        let meta = br#"{"schema":"noble-pinned-spec-manifest/v2"}"#;
+        let payload = [0x7fu8, b'E', b'L', b'F', 2, 1, 1, 0];
+
+        let container = build_npkg_fixture(
+            NPKG_MAGIC,
+            NPKG_VERSION,
+            NPKG_FLAG_ELF_DYN,
+            spec_id,
+            &symtab,
+            1,
+            meta,
+            &exec_text,
+            &payload,
+        );
+        let view = verify_npkg_structural_bytes(&container).expect("valid v1 container");
+        let v2_msg = view.canonical_lms_signing_message_v2();
+        assert_eq!(v2_msg.len(), 321);
+        assert!(v2_msg.starts_with(NPKG_LMS_SIGNING_DOMAIN_V2.as_bytes()));
+
+        let tree = TestLmsTree::from_seed_for_leaves(
+            LmsTreeHeight::H5,
+            [0x11u8; 16],
+            [0x22u8; 32],
+            &[0],
+        );
+        let pk = tree.public_key();
+        let sig_v2 = tree.sign(0, [0x33u8; 32], &v2_msg);
+
+        verify_npkg_container_bytes(
+            &container,
+            &NpkgCoreAuth::PinnedLmsSignatureV2 {
+                pubkey: &pk,
+                signature: &sig_v2,
+            },
+        )
+        .expect("PinnedLmsSignatureV2 must verify authentic container");
+
+        // Changing elf_kind from Dyn to Exec (with recomputed header_blake3) MUST invalidate the v2 signature!
+        let mut exec_container = container.clone();
+        let exec_flags = NPKG_FLAG_HAS_EXEC_TEXT | NPKG_FLAG_ELF_EXEC;
+        exec_container[12..16].copy_from_slice(&exec_flags.to_le_bytes());
+        let exec_hdr_b3 = *blake3::hash(&exec_container[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+        exec_container[480..512].copy_from_slice(&exec_hdr_b3);
+        assert_eq!(
+            verify_npkg_container_bytes(
+                &exec_container,
+                &NpkgCoreAuth::PinnedLmsSignatureV2 {
+                    pubkey: &pk,
+                    signature: &sig_v2,
+                },
+            )
+            .unwrap_err()
+            .kind,
+            NpkgCoreErrorKind::LmsSignatureInvalid
+        );
+
+        // Changing version or approval_blake3 in NpkgLmsSigningInputsV2 changes the message bytes!
+        let mut altered = view.lms_signing_inputs_v2();
+        altered.approval_blake3[0] ^= 0x01;
+        assert_ne!(canonical_npkg_lms_signing_message_v2(&altered), v2_msg);
+        let mut altered_ver = view.lms_signing_inputs_v2();
+        altered_ver.version = NPKG_VERSION_V2;
+        assert_ne!(canonical_npkg_lms_signing_message_v2(&altered_ver), v2_msg);
     }
 }

@@ -7,10 +7,13 @@
 use std::collections::BTreeSet;
 use crate::strict_json::{parse_strict_json_object, StrictJsonError};
 use serde::{Deserialize, Serialize};
-use super::check::decode_hex_32;
+use super::check::{decode_hex_32, Subject};
 use super::custody::{ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL};
 use super::option_b_sandbox::PINNED_PERMITTED_AXIOM_MERKLE_PINS;
-use super::receipt::{ReleasePolicy, ReleaseReceipt, UntrustedReceipt, VALID_SUBJECT_KINDS};
+use super::receipt::{
+    OptionBStatementAuthority, ReleasePolicy, ReleaseReceipt, UntrustedReceipt, VerificationDepth,
+    VALID_SUBJECT_KINDS,
+};
 use super::spec_manifest::VerifiedSpecProfileManifest;
 
 pub const BOUNDARY_LEDGER_SCHEMA: &str = "noble-boundary-ledger/v1";
@@ -266,7 +269,32 @@ impl BoundaryAuditLedger {
         manifest: Option<&VerifiedSpecProfileManifest>,
         context: BoundaryObligationContext,
         vermilion_core: VermilionCoreBoundarySummary,
+        residual_tcb: ResidualTcbDisclosure,
+    ) -> Result<Self, ReleaseDenial> {
+        Self::from_authenticated_inner(receipt, manifest, context, vermilion_core, residual_tcb, false)
+    }
+
+    /// Legacy compatibility path for Wave 6-13 E2E `certify_option_b` proofs whose receipts carry
+    /// `StatementChecked`/`LegacyCallerSupplied`; still enforces `manifest` presence and exact
+    /// recomputed `Subject::OptionBVerifiedExport::claim_id` equality.
+    #[doc(hidden)]
+    pub fn from_authenticated_legacy_statement(
+        receipt: &ReleaseReceipt,
+        manifest: Option<&VerifiedSpecProfileManifest>,
+        context: BoundaryObligationContext,
+        vermilion_core: VermilionCoreBoundarySummary,
+        residual_tcb: ResidualTcbDisclosure,
+    ) -> Result<Self, ReleaseDenial> {
+        Self::from_authenticated_inner(receipt, manifest, context, vermilion_core, residual_tcb, true)
+    }
+
+    fn from_authenticated_inner(
+        receipt: &ReleaseReceipt,
+        manifest: Option<&VerifiedSpecProfileManifest>,
+        context: BoundaryObligationContext,
+        vermilion_core: VermilionCoreBoundarySummary,
         mut residual_tcb: ResidualTcbDisclosure,
+        allow_legacy_statement: bool,
     ) -> Result<Self, ReleaseDenial> {
         let BoundaryObligationContext {
             spec_id, contract_id, abi_id, ssa_blake3,
@@ -281,6 +309,19 @@ impl BoundaryAuditLedger {
             || !VALID_SUBJECT_KINDS.contains(&receipt.subject_kind())
         {
             return Err(bl_err(E_BOUNDARY_LEDGER_RECEIPT_MISMATCH, "receipt failed strict triple-kernel policy invariant"));
+        }
+        let artifact_b3 = validate_lower_hex_32(receipt.artifact_blake3(), "artifact_blake3")?;
+        let receipt_claim_b3 = validate_lower_hex_32(receipt.claim_id(), "claim_id")?;
+        let _ = validate_lower_hex_32(receipt.receipt_blake3(), "receipt_blake3")?;
+        if receipt.subject_kind() == "option_b_verified_export" && !allow_legacy_statement {
+            if receipt.verification_depth() == VerificationDepth::StatementChecked
+                || receipt.statement_authority() != Some(OptionBStatementAuthority::ConsumerGenerated)
+            {
+                return Err(bl_err(
+                    E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
+                    "option_b_verified_export ledger requires consumer_generated statement_authority and non-statement_checked depth",
+                ));
+            }
         }
         let mut declared_set: BTreeSet<String> = BTreeSet::new();
         for ax in receipt.axioms() {
@@ -310,9 +351,39 @@ impl BoundaryAuditLedger {
                         "4-layer identity or semantics_closure_blake3 disagrees with VerifiedSpecProfileManifest",
                     ));
                 }
+                if receipt.subject_kind() == "option_b_verified_export" {
+                    let expected_claim = Subject::OptionBVerifiedExport {
+                        spec_id,
+                        contract_id,
+                        abi_id,
+                        candidate_ssa_blake3: ssa_blake3,
+                        artifact_blake3: artifact_b3,
+                        theorem_name: target_theorem.clone(),
+                        target_theorem_ast_blake3: *m.target_theorem_ast_blake3(),
+                    }
+                    .claim_id(m.semantics_closure_blake3());
+                    if receipt_claim_b3 != expected_claim {
+                        return Err(bl_err(
+                            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
+                            format!(
+                                "receipt claim_id `{}` disagrees with recomputed OptionBVerifiedExport claim_id `{}`",
+                                receipt.claim_id(),
+                                hex32(&expected_claim)
+                            ),
+                        ));
+                    }
+                }
                 Some(m.manifest_blake3_hex().to_string())
             }
-            None => None,
+            None => {
+                if receipt.subject_kind() == "option_b_verified_export" {
+                    return Err(bl_err(
+                        E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
+                        "option_b_verified_export BoundaryAuditLedger requires VerifiedSpecProfileManifest",
+                    ));
+                }
+                None
+            }
         };
         validate_vermilion_summary(&vermilion_core)?;
         if residual_tcb.vermilion_core_zero_smt_discharge_modules.is_empty() && !vermilion_core.zero_smt_discharge_modules.is_empty() {
@@ -320,9 +391,6 @@ impl BoundaryAuditLedger {
         } else if residual_tcb.vermilion_core_zero_smt_discharge_modules != vermilion_core.zero_smt_discharge_modules {
             return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_smt_discharge_modules disagrees with vermilion_core"));
         }
-        let _ = validate_lower_hex_32(receipt.artifact_blake3(), "artifact_blake3")?;
-        let _ = validate_lower_hex_32(receipt.claim_id(), "claim_id")?;
-        let _ = validate_lower_hex_32(receipt.receipt_blake3(), "receipt_blake3")?;
 
         let schema = BOUNDARY_LEDGER_SCHEMA.to_string();
         let identity = FourLayerIdentity {
@@ -548,13 +616,19 @@ mod tests {
     use crate::pqc_lms::{
         canonical_spec_manifest_signing_message, LmsKeypair, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
     };
-    use crate::release::receipt::{RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA};
+    use crate::release::receipt::RELEASE_RECEIPT_SCHEMA;
     use crate::release::spec_manifest::{
         compute_spec_profile_manifest_blake3, verify_spec_profile_manifest, HardeningPolicy,
         SpecProfileIdentityInput, UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
     };
 
-    fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32], sem_closure: [u8; 32]) -> UntrustedReceipt {
+    fn make_valid_untrusted_receipt_with_meta(
+        artifact: [u8; 32],
+        claim: [u8; 32],
+        sem_closure: [u8; 32],
+        depth: Option<VerificationDepth>,
+        authority: Option<OptionBStatementAuthority>,
+    ) -> UntrustedReceipt {
         let policy = ReleasePolicy::pinned_435();
         let artifact_hex = hex32(&artifact);
         let claim_hex = hex32(&claim);
@@ -562,46 +636,36 @@ mod tests {
         let base_hex = hex32(&sem_closure);
         let export_hex = hex32(blake3::hash(b"boundary-ledger-test-export").as_bytes());
         let axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
-
-        let mut h = blake3::Hasher::new();
-        h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
-        h.update(&[0u8]);
-        for field in [
-            RELEASE_RECEIPT_SCHEMA,
-            "option_b_verified_export",
-            policy.expected_trust_model.as_str(),
-            artifact_hex.as_str(),
-            claim_hex.as_str(),
-            source_hex.as_str(),
-            base_hex.as_str(),
-            export_hex.as_str(),
-            policy.expected_lean_binary_sha256.as_str(),
-            policy.expected_libleanshared_sha256.as_str(),
-            policy.expected_leanexport_sha256.as_str(),
-            policy.expected_nanoda_sha256.as_str(),
-            policy.expected_con_ron_sha256.as_str(),
-            policy.expected_leanchecker_paranoid_sha256.as_str(),
-        ] {
-            h.update(&(field.len() as u64).to_le_bytes());
-            h.update(field.as_bytes());
-            h.update(&[0u8]);
-        }
-        h.update(&policy.required_nanoda_stack_size_bytes.to_le_bytes());
-        h.update(&(128u64).to_le_bytes());
-        h.update(&(axioms.len() as u64).to_le_bytes());
-        for ax in &axioms {
-            h.update(&(ax.len() as u64).to_le_bytes());
-            h.update(ax.as_bytes());
-            h.update(&[0u8]);
-        }
-        let receipt_blake3 = h.finalize().to_hex().to_string();
+        let receipt_blake3 = crate::release::receipt::compute_receipt_blake3_with_metadata(
+            crate::release::receipt::ReceiptDigestInput {
+                schema: RELEASE_RECEIPT_SCHEMA,
+                subject_kind: "option_b_verified_export",
+                trust_model: policy.expected_trust_model.as_str(),
+                artifact_blake3: artifact_hex.as_str(),
+                claim_id: claim_hex.as_str(),
+                source_closure_blake3: source_hex.as_str(),
+                base_closure_blake3: base_hex.as_str(),
+                export_blake3: export_hex.as_str(),
+                lean_binary_sha256: policy.expected_lean_binary_sha256.as_str(),
+                libleanshared_sha256: policy.expected_libleanshared_sha256.as_str(),
+                leanexport_sha256: policy.expected_leanexport_sha256.as_str(),
+                nanoda_sha256: policy.expected_nanoda_sha256.as_str(),
+                nanoda_stack_size_bytes: policy.required_nanoda_stack_size_bytes,
+                con_ron_sha256: policy.expected_con_ron_sha256.as_str(),
+                con_ron_declarations_checked: 128,
+                leanchecker_paranoid_sha256: policy.expected_leanchecker_paranoid_sha256.as_str(),
+                axioms: &axioms,
+            },
+            depth,
+            authority,
+        );
 
         UntrustedReceipt {
             schema: RELEASE_RECEIPT_SCHEMA.to_string(),
             subject_kind: "option_b_verified_export".to_string(),
             trust_model: policy.expected_trust_model,
-            verification_depth: None,
-            statement_authority: None,
+            verification_depth: depth.map(|d| d.as_str().to_string()),
+            statement_authority: authority.map(|a| a.as_str().to_string()),
             certified_bound_blake3: None,
             artifact_blake3: artifact_hex,
             claim_id: claim_hex,
@@ -621,6 +685,16 @@ mod tests {
         }
     }
 
+    fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32], sem_closure: [u8; 32]) -> UntrustedReceipt {
+        make_valid_untrusted_receipt_with_meta(
+            artifact,
+            claim,
+            sem_closure,
+            Some(VerificationDepth::CompilationVerified),
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        )
+    }
+
     #[test]
     fn boundary_ledger_from_authenticated_roundtrip_and_tamper_kills() {
         let spec_id = *blake3::hash(b"bl-spec").as_bytes();
@@ -628,13 +702,23 @@ mod tests {
         let abi_id = *blake3::hash(b"bl-abi").as_bytes();
         let ssa_b3 = *blake3::hash(b"bl-ssa").as_bytes();
         let artifact = *blake3::hash(b"bl-artifact").as_bytes();
-        let claim = *blake3::hash(b"bl-claim").as_bytes();
-
         let sem_b3 = *blake3::hash(b"bl-sem").as_bytes();
+        let ast_b3 = *blake3::hash(b"bl-ast").as_bytes();
+        let target_theorem = "NobleKeccakF1600FullByteProof.keccakF1600_sw_pcc_sound".to_string();
+        let claim = Subject::OptionBVerifiedExport {
+            spec_id,
+            contract_id,
+            abi_id,
+            candidate_ssa_blake3: ssa_b3,
+            artifact_blake3: artifact,
+            theorem_name: target_theorem.clone(),
+            target_theorem_ast_blake3: ast_b3,
+        }
+        .claim_id(&sem_b3);
+
         let receipt = ReleaseReceipt::from_untrusted_for_test(make_valid_untrusted_receipt(artifact, claim, sem_b3));
 
         let mut kp = LmsKeypair::from_seed_deterministic([0x31u8; 16], *blake3::hash(b"bl-kp").as_bytes());
-        let ast_b3 = *blake3::hash(b"bl-ast").as_bytes();
         let manifest_b3 = compute_spec_profile_manifest_blake3(&SpecProfileIdentityInput {
             spec_id,
             contract_id,
@@ -767,7 +851,7 @@ mod tests {
             contract_id,
             abi_id,
             ssa_blake3: ssa_b3,
-            target_theorem: "thm".to_string(),
+            target_theorem: target_theorem.clone(),
             verification_tier: VerificationTier::T1NativeBytes,
             preflight_checked: true,
         };
@@ -838,5 +922,106 @@ mod tests {
             .expect_err("inconsistent all_target_modules_fully_verified must fail closed");
             assert_eq!(err_vc.code, E_BOUNDARY_LEDGER_INVALID_INPUT);
         }
+
+        // P1-2 Exploit 1: Kernel A receipt paired with Kernel B manifest & context (same semantics_closure_blake3!)
+        let spec_b = *blake3::hash(b"bl-spec-kernel-b").as_bytes();
+        let contract_b = *blake3::hash(b"bl-contract-kernel-b").as_bytes();
+        let abi_b = *blake3::hash(b"bl-abi-kernel-b").as_bytes();
+        let ast_b = *blake3::hash(b"bl-ast-kernel-b").as_bytes();
+        let manifest_b_b3 = compute_spec_profile_manifest_blake3(&SpecProfileIdentityInput {
+            spec_id: spec_b,
+            contract_id: contract_b,
+            abi_id: abi_b,
+            semantics_closure_blake3: sem_b3,
+            target_theorem_ast_blake3: ast_b,
+            allowed_sw_imports: Vec::new(),
+            max_stack_bytes: 4096,
+            max_unverified_rx_bytes: 0,
+            hardening_policy: HardeningPolicy::strict_all(),
+        });
+        let msg_b = canonical_spec_manifest_signing_message(&manifest_b_b3, &spec_b, &contract_b, &abi_b);
+        let sig_b = kp.sign_lms_message_for_key(2, [0x43u8; 32], &msg_b).expect("sign manifest B");
+        let manifest_b = verify_spec_profile_manifest(
+            &UntrustedSpecProfileManifest {
+                schema: SPEC_PROFILE_MANIFEST_SCHEMA.to_string(),
+                spec_id: hex32(&spec_b),
+                contract_id: hex32(&contract_b),
+                abi_id: hex32(&abi_b),
+                semantics_closure_blake3: hex32(&sem_b3),
+                target_theorem_ast_blake3: hex32(&ast_b),
+                allowed_sw_imports: Vec::new(),
+                max_stack_bytes: 4096,
+                max_unverified_rx_bytes: 0,
+                hardening_policy: HardeningPolicy::strict_all(),
+                manifest_blake3: hex32(&manifest_b_b3),
+                signature_kind: LMS_DOSSIER_APPROVAL_SIGNATURE_KIND.to_string(),
+                lms_signature_hex: sig_b.to_hex(),
+                display_metadata: None,
+            },
+            &kp.public_key(),
+            &[],
+        )
+        .expect("verified manifest B");
+        let ctx_b = BoundaryObligationContext {
+            spec_id: spec_b,
+            contract_id: contract_b,
+            abi_id: abi_b,
+            ssa_blake3: *blake3::hash(b"bl-ssa-kernel-b").as_bytes(),
+            target_theorem: "KernelB.pcc_sound".to_string(),
+            verification_tier: VerificationTier::T1NativeBytes,
+            preflight_checked: true,
+        };
+        let empty_res = ResidualTcbDisclosure {
+            unverified_text_bytes: 0,
+            isa_required: vec![],
+            vermilion_core_zero_smt_discharge_modules: vec![],
+            residual_assumptions: vec![],
+        };
+        let err_swap = BoundaryAuditLedger::from_authenticated(
+            &receipt,
+            Some(&manifest_b),
+            ctx_b,
+            VermilionCoreBoundarySummary::none_reported(),
+            empty_res.clone(),
+        )
+        .expect_err("Kernel A receipt paired with Kernel B manifest/context MUST fail closed");
+        assert_eq!(err_swap.code, E_BOUNDARY_LEDGER_RECEIPT_MISMATCH);
+
+        // P1-2 Exploit 2: option_b_verified_export with manifest=None MUST fail closed!
+        let err_no_manifest = BoundaryAuditLedger::from_authenticated(
+            &receipt,
+            None,
+            good_ctx.clone(),
+            VermilionCoreBoundarySummary::none_reported(),
+            empty_res.clone(),
+        )
+        .expect_err("option_b_verified_export without manifest MUST fail closed");
+        assert_eq!(err_no_manifest.code, E_BOUNDARY_LEDGER_RECEIPT_MISMATCH);
+
+        // P1-2 Exploit 3: StatementChecked or LegacyCallerSupplied receipt MUST fail closed!
+        let rcpt_stmt = ReleaseReceipt::from_untrusted_for_test(make_valid_untrusted_receipt_with_meta(
+            artifact, claim, sem_b3,
+            Some(VerificationDepth::StatementChecked),
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        ));
+        assert_eq!(
+            BoundaryAuditLedger::from_authenticated(
+                &rcpt_stmt, Some(&manifest), good_ctx.clone(),
+                VermilionCoreBoundarySummary::none_reported(), empty_res.clone(),
+            ).unwrap_err().code,
+            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
+        let rcpt_legacy = ReleaseReceipt::from_untrusted_for_test(make_valid_untrusted_receipt_with_meta(
+            artifact, claim, sem_b3,
+            Some(VerificationDepth::CompilationVerified),
+            Some(OptionBStatementAuthority::LegacyCallerSupplied),
+        ));
+        assert_eq!(
+            BoundaryAuditLedger::from_authenticated(
+                &rcpt_legacy, Some(&manifest), good_ctx,
+                VermilionCoreBoundarySummary::none_reported(), empty_res,
+            ).unwrap_err().code,
+            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
     }
 }

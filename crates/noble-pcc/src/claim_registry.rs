@@ -248,6 +248,7 @@ impl ClaimRegistry {
             return Err(ClaimRegistryError::new(E_CLAIM_MISSING_SOURCE_PROPERTY, "no matching ClaimKind::SourceProperty found for release kernel"));
         }
         let (mut metadata_matched, mut theorem_matched) = (false, false);
+        let mut fallback: Option<JoinedKernelClaim> = None;
         for br_entry in &byte_refs {
             let br = &br_entry.record;
             for sp_entry in &source_props {
@@ -264,17 +265,26 @@ impl ClaimRegistry {
                         } else {
                             ClaimProvenance::DeclarativeDisplayOnly
                         };
-                        return Ok(JoinedKernelClaim {
+                        let joined = JoinedKernelClaim {
                             source_property_claim_id: sp.claim_id, byte_refinement_claim_id: br.claim_id,
                             entry_symbol: br.entry_symbol.clone(), spec_id, contract_id, abi_id: br.abi_id,
                             canonical_ssa_blake3, artifact_blake3,
                             source_observation_model: sp.observation_model.clone(),
                             target_observation_model: br.observation_model.clone(),
                             composition_theorem: composition_theorem.to_string(), provenance,
-                        });
+                        };
+                        if provenance == ClaimProvenance::CheckerReplayed {
+                            return Ok(joined);
+                        }
+                        if fallback.is_none() {
+                            fallback = Some(joined);
+                        }
                     }
                 }
             }
+        }
+        if let Some(joined) = fallback {
+            return Ok(joined);
         }
         if !metadata_matched {
             return Err(ClaimRegistryError::new(E_CLAIM_METADATA_MISMATCH, "SourceProperty and ByteRefinement entry_symbol, abi_id, or non-empty observation_model do not match"));
@@ -1000,5 +1010,80 @@ mod tests {
             .require_release_kernel(shared_spec_id, shared_contract_id, ssa_a, art_b)
             .expect_err("cross-candidate (ssa_A, art_B) MUST fail closed even when both A & B exist");
         assert_eq!(err_cross.code, E_CLAIM_MISSING_BYTE_REFINEMENT);
+    }
+
+    #[test]
+    fn audit_p3_3_require_release_kernel_prefers_checker_replayed_over_declarative() {
+        let mut reg = ClaimRegistry::new();
+        let spec_id = [0x11u8; 32];
+        let contract_id = [0x22u8; 32];
+        let abi_id = [0x33u8; 32];
+        let ssa_b3 = [0x44u8; 32];
+        let art_b3 = [0x55u8; 32];
+        let assumptions = vec!["x86_64-tso".to_string()];
+
+        let mk_rec = |kind: ClaimKind, prop: &str, obs: &str, comp: Option<&str>| {
+            let mut rec = ClaimRecord {
+                claim_id: [0u8; 32],
+                kind,
+                entry_symbol: "demo_fn".to_string(),
+                spec_id,
+                contract_id,
+                abi_id,
+                canonical_ssa_blake3: ssa_b3,
+                artifact_blake3: art_b3,
+                proposition: prop.to_string(),
+                checker_closure: "closure".to_string(),
+                observation_model: obs.to_string(),
+                composition_theorem: comp.map(str::to_string),
+                assumptions: assumptions.clone(),
+                dependencies: Vec::new(),
+            };
+            rec.claim_id = compute_claim_id(&rec);
+            rec
+        };
+
+        // Pick deterministic propositions whose canonical claim_ids place the declarative pair BEFORE replayed in BTreeMap!
+        let (sp_a, sp_b) = (
+            mk_rec(ClaimKind::SourceProperty, "sp-variant-1", "noble-storeworld-ssa", None),
+            mk_rec(ClaimKind::SourceProperty, "sp-variant-2", "noble-storeworld-ssa", None),
+        );
+        let (sp_decl, sp_rep) = if sp_a.claim_id < sp_b.claim_id { (sp_a, sp_b) } else { (sp_b, sp_a) };
+        let (br_a, br_b) = (
+            mk_rec(ClaimKind::ByteRefinement, "br-variant-1", "x86_64-sysv-pvh", Some("demo_comp_thm")),
+            mk_rec(ClaimKind::ByteRefinement, "br-variant-2", "x86_64-sysv-pvh", Some("demo_comp_thm")),
+        );
+        let (br_decl, br_rep) = if br_a.claim_id < br_b.claim_id { (br_a, br_b) } else { (br_b, br_a) };
+        assert!(sp_decl.claim_id < sp_rep.claim_id && br_decl.claim_id < br_rep.claim_id);
+
+        reg.register_declarative(sp_decl).unwrap();
+        reg.register_declarative(br_decl).unwrap();
+        let replayed = ReplayedKernelClaim::for_unit_test(
+            art_b3,
+            [0xAAu8; 32],
+            [0xBBu8; 32],
+            ReplayedClaimBinding {
+                entry_symbol: "demo_fn".to_string(),
+                slot_vaddr: Some(0x20_0000),
+                spec_id,
+                contract_id,
+                abi_id,
+                canonical_ssa_blake3: ssa_b3,
+                source_observation_model: "noble-storeworld-ssa".to_string(),
+                target_observation_model: "x86_64-sysv-pvh".to_string(),
+                composition_theorem_name: "demo_comp_thm".to_string(),
+                assumptions,
+            },
+        )
+        .unwrap();
+        reg.register_replayed(sp_rep.clone(), &replayed).unwrap();
+        reg.register_replayed(br_rep.clone(), &replayed).unwrap();
+
+        let joined = reg
+            .require_release_kernel(spec_id, contract_id, ssa_b3, art_b3)
+            .expect("join succeeds");
+        assert_eq!(joined.provenance, ClaimProvenance::CheckerReplayed);
+        assert_eq!(joined.source_property_claim_id, sp_rep.claim_id);
+        assert_eq!(joined.byte_refinement_claim_id, br_rep.claim_id);
     }
 }

@@ -319,7 +319,7 @@ impl Aarch64LoweredKernel {
     }
 }
 
-/// Returns `true` iff `inst` belongs strictly to the 25-constructor `Aarch64PureSem.A64Instr`
+/// Returns `true` iff `inst` belongs strictly to the 26-constructor `Aarch64PureSem.A64Instr`
 /// subset decoded by `verification/gpu-lower/proofs/Aarch64PureSem.lean`.
 pub const fn is_pure_sem_inst(inst: &A64Inst) -> bool {
     matches!(
@@ -346,6 +346,7 @@ pub const fn is_pure_sem_inst(inst: &A64Inst) -> bool {
             | A64Inst::BCond { .. }
             | A64Inst::Cbz { .. }
             | A64Inst::Cbnz { .. }
+            | A64Inst::LdrU8 { .. }
             | A64Inst::LdrU64 { .. }
             | A64Inst::StrU64 { .. }
             | A64Inst::Ret { .. }
@@ -748,8 +749,9 @@ pub fn emit_a64_sip_subsumption() -> Result<Aarch64LoweredKernel, Aarch64LowerEr
 
 /// 4. `a64_fnv1a_step_u64(hash: u64 in x0, byte_ptr: *const u8 in x1) -> u64 in x0`
 ///
-/// Loads the byte at `mem[x1]` via `LdrU64` + `AndImm 0xff`, XORs into `x0`, and multiplies
-/// modulo `2^64` by the exact FNV-1a prime `0x0000_0100_0000_01B3 = 2^40 + 2^8 + 0xB3`
+/// Loads strictly the single byte at `mem[x1]` via `LdrU8` (`ldrb w1, [x1, #0]`, `0x39400021` —
+/// zero over-read past end of buffer into guard pages) followed by `AndImm 0xff`, XORs into `x0`,
+/// and multiplies modulo `2^64` by the exact FNV-1a prime `0x0000_0100_0000_01B3 = 2^40 + 2^8 + 0xB3`
 /// using shift-and-add strictly inside `Aarch64PureSem.A64Instr`:
 /// - `x2 = h + (h << 1)` (`3 * h`)
 /// - `x2 = x2 + (x2 << 4)` (`51 * h = 0x33 * h`)
@@ -758,11 +760,12 @@ pub fn emit_a64_sip_subsumption() -> Result<Aarch64LoweredKernel, Aarch64LowerEr
 /// - `x0 = x2 + (h << 40)` (`0x0000_0100_0000_01B3 * h`)
 ///
 /// Properties: 14 words (56 bytes), exact constant step count `14`, zero branches,
-/// memory invariance (`post.mem = init.mem`), `0 B` stack, AAPCS64 callee-saved preserved.
+/// single-byte read safety (only 1 readable byte at `x1`), memory invariance (`post.mem = init.mem`),
+/// `0 B` stack, AAPCS64 callee-saved preserved.
 pub fn emit_a64_fnv1a_step_u64() -> Result<Aarch64LoweredKernel, Aarch64LowerError> {
     let insts = vec![
-        // Load byte mem[x1] without mutating memory
-        A64Inst::LdrU64 {
+        // Load strictly 1 byte at mem[x1] (`ldrb w1, [x1, #0]` = 0x39400021) without over-reading
+        A64Inst::LdrU8 {
             rt: A64Reg::X1,
             rn: A64Reg::X1,
             byte_offset: 0,

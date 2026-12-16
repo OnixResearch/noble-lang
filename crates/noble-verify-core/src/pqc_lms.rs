@@ -1155,12 +1155,7 @@ impl HssSignature {
         let signed_pub_key_sig = LmsSignature::from_bytes(&bytes[4..sig0_end])?;
         let child_pk = LmsPublicKey::from_bytes(&bytes[sig0_end..child_pk_end])?;
         let msg_sig = LmsSignature::from_bytes(&bytes[child_pk_end..])?;
-        Ok(Self {
-            nsp,
-            signed_pub_key_sig,
-            child_pk,
-            msg_sig,
-        })
+        Self::from_parts(signed_pub_key_sig, child_pk, msg_sig)
     }
 
     /// Parse a hexadecimal RFC 8554 §6 2-level HSS signature.
@@ -1639,6 +1634,26 @@ mod tests {
                 .unwrap_err()
                 .code,
             E_LMS_ROOT_MISMATCH
+        );
+
+        // P3-10: HssSignature::from_bytes MUST enforce homogeneous tree height matching from_parts.
+        let child_h10 = TestLmsTree::from_seed_for_leaves(
+            LmsTreeHeight::H10,
+            [0x77u8; 16],
+            [0x88u8; 32],
+            &[0],
+        );
+        let child_pk_h10 = child_h10.public_key();
+        let sig0_h5 = root_tree.sign(0, [0x56u8; 32], &child_pk_h10.to_bytes());
+        let sig1_h10 = child_h10.sign(0, [0x67u8; 32], msg);
+        let mut mixed_wire = Vec::new();
+        mixed_wire.extend_from_slice(&HSS_L2_NSP.to_be_bytes());
+        mixed_wire.extend_from_slice(&sig0_h5.to_bytes());
+        mixed_wire.extend_from_slice(&child_pk_h10.to_bytes());
+        mixed_wire.extend_from_slice(&sig1_h10.to_bytes());
+        assert_eq!(
+            HssSignature::from_bytes(&mixed_wire).unwrap_err().code,
+            E_HSS_HEIGHT_MISMATCH
         );
     }
 }

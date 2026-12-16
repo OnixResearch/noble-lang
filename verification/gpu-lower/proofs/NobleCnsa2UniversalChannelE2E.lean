@@ -13,6 +13,18 @@
        non-interference `univAead_seal_driver_ct_noninterference` /
        `univAead_open_driver_ct_noninterference`).
 
+  Honest Scope Boundaries:
+    - Spec & native-oracle streaming AEAD (`cnsa2UniversalSeal`/`cnsa2UniversalOpen`,
+      `streamAeadSeal`/`streamAeadOpen`): universal over ALL `aad.length < 2^61`,
+      `pt.length < 2^61`.
+    - Linked single-buffer native x86-64 `univAeadLinkedImage` (1,586 B) clauses
+      (`seal`/`open`/tamper zero-wipe/whole-driver CT): scoped explicitly to records whose
+      padded Poly1305 MAC input fits the 1 KiB I/O scratch buffer
+      (`((aad.length + 15) / 16) * 16 + ((msg.length + 15) / 16) * 16 + 16 ≤ 1024`).
+    - 666 B x86-64 `cnsa2ChannelGate` admission clause binds `hdr[8..24)` and `hdr[24..40)`
+      explicitly to the little-endian 64-bit halves (`cnsa2TagWordLo`, `cnsa2TagWordHi`) of
+      the 16-byte `rec.tag`.
+
   Verification Discipline:
     - Pure Lean 4.35 (`0 sorry`, `0 admit`, `0 native_decide`, `0 bv_decide`, `0 axiom`, `0 unsafe`).
     - `#print axioms` on every exported theorem strictly `⊆ ["propext", "Classical.choice", "Quot.sound"]`.
@@ -152,6 +164,18 @@ resulting endpoint state directly into `UniversalCnsa2Session`. -/
 def cnsa2UniversalHandshake (oracles : HandshakeOracles) (role : ChannelRole)
     (maxSeq : Nat) (b : HandshakeBundle) : UniversalCnsa2Session :=
   UniversalCnsa2Session.ofChannelState (runHandshake oracles (mkChannelInit role maxSeq) b)
+
+/-- Pack bytes `[off .. off + 8)` of a little-endian byte list into a 64-bit word. -/
+def cnsa2TagWordAt (bs : List UInt8) (off : Nat) : BitVec 64 :=
+  let b (k : Nat) : BitVec 64 := (bs.getD (off + k) 0).toBitVec.zeroExtend 64
+  b 0 ||| (b 1 <<< 8) ||| (b 2 <<< 16) ||| (b 3 <<< 24) |||
+  (b 4 <<< 32) ||| (b 5 <<< 40) ||| (b 6 <<< 48) ||| (b 7 <<< 56)
+
+/-- Low 64-bit little-endian word (`tag[0..8)`) of a 16-byte Poly1305 tag. -/
+def cnsa2TagWordLo (tag : List UInt8) : BitVec 64 := cnsa2TagWordAt tag 0
+
+/-- High 64-bit little-endian word (`tag[8..16)`) of a 16-byte Poly1305 tag. -/
+def cnsa2TagWordHi (tag : List UInt8) : BitVec 64 := cnsa2TagWordAt tag 8
 
 /-- **Universal All-Message CNSA 2.0 Record Seal (`cnsa2UniversalSeal`)**:
 Requires `phase = .channelOpen`, strict monotone `s.lastSeq < seq`, and anti-exhaustion
@@ -386,12 +410,15 @@ x86-64 native implementations (`1,586 B` `univAeadLinkedImage` + `666 B` `cnsa2C
    advances the monotonic anti-replay counter to `seq`, and agrees identically with the native
    534 B ChaCha20 + radix-2^26 Poly1305 streaming AEAD (`streamAeadSeal`/`streamAeadOpen`).
 3. For any ABI-valid linked native x86-64 `univAeadLinkedImage` (1,586 B) invocation carrying
-   the handshake-derived session key & nonce (arbitrary `stackMem0 : Mem` and `havoc : RAHavoc`),
-   native `seal` (45 outer steps) writes `(ct, tag)` and native `open` (63 outer steps) recovers
-   exact `pt` under BOTH `ExecRALinked` and `ExecRALinkedInclusive`.
+   the handshake-derived session key & nonce on a record fitting the 1 KiB single-buffer MAC
+   scratch layout (`((aad.length + 15) / 16) * 16 + ((pt.length + 15) / 16) * 16 + 16 ≤ 1024`,
+   arbitrary `stackMem0 : Mem` and `havoc : RAHavoc`), native `seal` (45 outer steps) writes
+   `(ct, tag)` and native `open` (63 outer steps) recovers exact `pt` under BOTH `ExecRALinked`
+   and `ExecRALinkedInclusive`.
 4. For any ABI-valid 666 B `cnsa2ChannelGate` invocation carrying `sSess.lastSeq = 0`, `seq`,
-   `maxSeq`, and matching `rec.tag` (arbitrary `stackMem0 : Mem` and `havoc`), native hardware
-   admission halts with `post.rax = 0#64` and advances `hdr[0..8)` monotonically to `seq`! -/
+   `maxSeq`, and both computed & received header tag words bound to `cnsa2TagWordLo rec.tag` /
+   `cnsa2TagWordHi rec.tag` (arbitrary `stackMem0 : Mem` and `havoc`), native hardware admission
+   halts with `post.rax = 0#64` and advances `hdr[0..8)` monotonically to `seq`! -/
 theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
     (oracles : HandshakeOracles) (maxSeq seq : Nat)
     (bClient bServer : HandshakeBundle) (aad pt : List UInt8)
@@ -448,7 +475,9 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
         (toNatBytes sSess.rxKey) (toNatBytes (sSess.rxNonce seq)) (toNatBytes aad)
         (toNatBytes rec.ct) (toNatBytes rec.tag) = .ok (toNatBytes pt) ∧
       -- 2a. Linked 1,586 B native x86-64 AEAD `seal` on handshake-derived C2S key & nonce
+      --     (explicit 1 KiB single-buffer MAC scratch scope: `aadPad + ptPad + 16 ≤ 1024`)
       (∀ (initS : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc),
+        ((aad.length + 15) / 16) * 16 + ((pt.length + 15) / 16) * 16 + 16 ≤ 1024 →
         UnivAeadDriverAbiPre initS.rdi initS.rsi initS.rsp0 rr wr →
         UnivAeadSealMemPre initS.rdi initS.rsi initS.mem0
           (toNatBytes cSess.txKey) (toNatBytes (cSess.txNonce seq)) (toNatBytes aad) (toNatBytes pt) →
@@ -463,7 +492,9 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
           readMemBytes post.mem (initS.rsi + 1024#64) pt.length = toNatBytes rec.ct ∧
           readMemBytes post.mem (initS.rdi + 288#64) 16 = toNatBytes rec.tag) ∧
       -- 2b. Linked 1,586 B native x86-64 AEAD `open` on handshake-derived S2C-rx (= C2S) key & nonce
+      --     (explicit 1 KiB single-buffer MAC scratch scope: `aadPad + ctPad + 16 ≤ 1024`)
       (∀ (initO : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc),
+        ((aad.length + 15) / 16) * 16 + ((rec.ct.length + 15) / 16) * 16 + 16 ≤ 1024 →
         UnivAeadDriverAbiPre initO.rdi initO.rsi initO.rsp0 rr wr →
         UnivAeadOpenMemPre initO.rdi initO.rsi initO.mem0
           (toNatBytes sSess.rxKey) (toNatBytes (sSess.rxNonce seq))
@@ -478,6 +509,7 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
           post.halted = true ∧ post.regs .rax = 0#64 ∧
           readMemBytes post.mem (initO.rsi + 1024#64) rec.ct.length = toNatBytes pt) ∧
       -- 2c. 666 B x86-64 `cnsa2ChannelGate` monotonic admission advancing `lastSeq` 0 -> `seq`
+      --     with both header tag slots bound explicitly to `cnsa2TagWordLo rec.tag` / `cnsa2TagWordHi rec.tag`
       (∀ (initG : MemAbiInitState) (writable : List MemRange) (stackLimit : Nat)
          (stackMem0 : Mem) (havoc : Nat → CallerSavedHavoc),
         seq < 2 ^ 64 → maxSeq < 2 ^ 64 →
@@ -487,8 +519,10 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
         readU64 initG.mem0 initG.rdi = BitVec.ofNat 64 sSess.lastSeq →
         initG.rdx = BitVec.ofNat 64 rec.seq →
         initG.rcx = BitVec.ofNat 64 sSess.maxSeq →
-        readU64 initG.mem0 (initG.rdi + 8#64) = readU64 initG.mem0 (initG.rdi + 24#64) →
-        readU64 initG.mem0 (initG.rdi + 16#64) = readU64 initG.mem0 (initG.rdi + 32#64) →
+        readU64 initG.mem0 (initG.rdi + 8#64) = cnsa2TagWordLo rec.tag →
+        readU64 initG.mem0 (initG.rdi + 16#64) = cnsa2TagWordHi rec.tag →
+        readU64 initG.mem0 (initG.rdi + 24#64) = cnsa2TagWordLo rec.tag →
+        readU64 initG.mem0 (initG.rdi + 32#64) = cnsa2TagWordHi rec.tag →
         ∃ (steps : Nat) (post : CallLinkState),
           ExecStoreWorldLinked cnsa2ChannelGateChunks.flatten [] havoc steps
             (initCallLinkState initG writable stackLimit stackMem0) post ∧
@@ -583,7 +617,7 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
       rw [hRt.2.1, ← hPairNat] at hStreamOpen
       exact hStreamOpen
     · -- 2a. Linked native 1,586 B `univAeadLinkedImage` seal
-      intro initS rr wr stackMem0 havoc habi hmem hrdx hrcx
+      intro initS rr wr stackMem0 havoc _hmac1k habi hmem hrdx hrcx
       have hsnd := (aead_universal_linked_execution_sound initS rr wr stackMem0 havoc habi).1
         (toNatBytes cSess.txKey) (toNatBytes (cSess.txNonce seq)) (toNatBytes aad) (toNatBytes pt)
         hmem (by simpa [toNatBytes_len_u] using hrdx) (by simpa [toNatBytes_len_u] using hrcx)
@@ -593,7 +627,7 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
       exact ⟨post, tot, nc, sites, hex, hinc, hhalt, hrax,
              by simpa [toNatBytes_len_u] using hct, htag⟩
     · -- 2b. Linked native 1,586 B `univAeadLinkedImage` open
-      intro initO rr wr stackMem0 havoc habi hmem hrdx hrcx
+      intro initO rr wr stackMem0 havoc _hmac1k habi hmem hrdx hrcx
       have htagEq : toNatBytes record.tag =
           poly1305Mac (aeadPoly1305Otk (toNatBytes sSess.rxKey) (toNatBytes (sSess.rxNonce seq)))
             (aeadMacData (toNatBytes aad) (toNatBytes record.ct)) := by
@@ -612,9 +646,9 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
       injection hopenOk with hEq
       exact ⟨post, tot, nc, sites, hex, hinc, hhalt, hrax,
              by simpa [toNatBytes_len_u] using hEq.symm⟩
-    · -- 2c. 666 B x86-64 `cnsa2ChannelGate` monotonic admission
+    · -- 2c. 666 B x86-64 `cnsa2ChannelGate` monotonic admission (tag words bound to `record.tag`)
       intro initG writable stackLimit stackMem0 havoc hseq64 hmax64 halign hstk hdisj hpre
-            hLastMem hSeqArg hMaxArg hTagLo hTagHi
+            hLastMem hSeqArg hMaxArg hTagCompLo hTagCompHi hTagRecvLo hTagRecvHi
       have hRef := cnsa2_channel_gate_x86_refines_spec initG writable stackLimit stackMem0
         halign hstk hdisj hpre havoc
       rcases hRef with ⟨steps, post, hexec, hsteps, hhalt, hAcc, _, _, hmaxStk⟩
@@ -623,7 +657,7 @@ theorem cnsa2_universal_channel_handshake_and_all_msg_roundtrip
                     readU64 initG.mem0 (initG.rdi + 8#64) = readU64 initG.mem0 (initG.rdi + 24#64) ∧
                     readU64 initG.mem0 (initG.rdi + 16#64) = readU64 initG.mem0 (initG.rdi + 32#64) := by
         rw [hLastMem, hSlast, hSeqArg, hMaxArg, hSmax]
-        refine ⟨?_, ?_, hTagLo, hTagHi⟩
+        refine ⟨?_, ?_, hTagCompLo.trans hTagRecvLo.symm, hTagCompHi.trans hTagRecvHi.symm⟩
         · simp [record, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hseq64, hseqLo]
         · simp [record, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hseq64, Nat.mod_eq_of_lt hmax64, hseqHi]
       rcases hAcc hValid with ⟨hrax, hmemEq⟩
@@ -698,13 +732,15 @@ CNSA 2.0 + universal RFC 8439 channel:
    - On verbatim 666 B x86-64 `cnsa2ChannelGateChunks.flatten`, any replay or exhaustion halts
      with `rax = (-43#64)`, wipes all 16 output bytes to `0`, and preserves `hdr[0..8)`! -/
 theorem cnsa2_universal_channel_tamper_zero_wipe_and_reject :
-    -- 1. Universal 1-bit Poly1305 tag tamper -> spec + linked 1,586 B x86-64 reject & full zero-wipe
+    -- 1. Universal 1-bit Poly1305 tag tamper -> spec (all lengths) + linked 1,586 B x86-64
+    --    reject & full zero-wipe (explicit 1 KiB MAC scratch scope `aadPad + ptPad + 16 ≤ 1024`)
     (∀ (s : UniversalCnsa2Session) (seq : Nat) (aad pt : List UInt8)
        (idx bit : Nat), idx < 16 → bit < 8 →
        let sealed := aeadSealBytes s.rxKey (s.rxNonce seq) aad pt
        let badRec : ChannelRecord := { seq := seq, ct := sealed.1, tag := flipByteBit sealed.2 idx bit }
        cnsa2UniversalOpen s aad badRec = (false, List.replicate pt.length 0, s) ∧
        (∀ (init : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc),
+         ((aad.length + 15) / 16) * 16 + ((pt.length + 15) / 16) * 16 + 16 ≤ 1024 →
          UnivAeadDriverAbiPre init.rdi init.rsi init.rsp0 rr wr →
          UnivAeadOpenMemPre init.rdi init.rsi init.mem0
            (toNatBytes s.rxKey) (toNatBytes (s.rxNonce seq))
@@ -720,7 +756,8 @@ theorem cnsa2_universal_channel_tamper_zero_wipe_and_reject :
            post.regs .rax = 0xffffffffffffffdf#64 ∧
            post.regs .rax ≠ 0#64 ∧
            (∀ i : Nat, i < pt.length → post.mem (init.rsi + 1024#64 + BitVec.ofNat 64 i) = 0))) ∧
-    -- 2. Universal ciphertext/tag mismatch tamper -> spec + linked 1,586 B x86-64 reject & full zero-wipe
+    -- 2. Universal ciphertext/tag mismatch tamper -> spec (all lengths) + linked 1,586 B x86-64
+    --    reject & full zero-wipe (explicit 1 KiB MAC scratch scope `aadPad + ctPad + 16 ≤ 1024`)
     (∀ (s : UniversalCnsa2Session) (seq : Nat) (aad ct providedTag : List UInt8),
        toNatBytes providedTag ≠
          poly1305Mac (aeadPoly1305Otk (toNatBytes s.rxKey) (toNatBytes (s.rxNonce seq)))
@@ -728,6 +765,7 @@ theorem cnsa2_universal_channel_tamper_zero_wipe_and_reject :
        cnsa2UniversalOpen s aad { seq := seq, ct := ct, tag := providedTag } =
          (false, List.replicate ct.length 0, s) ∧
        (∀ (init : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc),
+         ((aad.length + 15) / 16) * 16 + ((ct.length + 15) / 16) * 16 + 16 ≤ 1024 →
          UnivAeadDriverAbiPre init.rdi init.rsi init.rsp0 rr wr →
          UnivAeadOpenMemPre init.rdi init.rsi init.mem0
            (toNatBytes s.rxKey) (toNatBytes (s.rxNonce seq))
@@ -825,6 +863,7 @@ theorem cnsa2_universal_channel_tamper_zero_wipe_and_reject :
       cnsa2UniversalOpen s aad { seq := seq, ct := ct, tag := providedTag } =
         (false, List.replicate ct.length 0, s) ∧
       (∀ (init : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc),
+        ((aad.length + 15) / 16) * 16 + ((ct.length + 15) / 16) * 16 + 16 ≤ 1024 →
         UnivAeadDriverAbiPre init.rdi init.rsi init.rsp0 rr wr →
         UnivAeadOpenMemPre init.rdi init.rsi init.mem0
           (toNatBytes s.rxKey) (toNatBytes (s.rxNonce seq))
@@ -846,7 +885,7 @@ theorem cnsa2_universal_channel_tamper_zero_wipe_and_reject :
       dsimp only
       rw [aeadOpenBytes_none_of_tag_ne s.rxKey (s.rxNonce seq) aad ct providedTag hne]
       split <;> rfl
-    · intro init rr wr stackMem0 havoc habi hmem hrdx hrcx
+    · intro init rr wr stackMem0 havoc _hmac1k habi hmem hrdx hrcx
       dsimp only
       have hw := (aead_open_tamper_zero_wipe_universal init rr wr stackMem0 havoc
         (toNatBytes s.rxKey) (toNatBytes (s.rxNonce seq))
@@ -946,7 +985,9 @@ theorem cnsa2_universal_channel_whole_driver_ct_noninterference
     (rr wr : List MemRange)
     (stackMem1 stackMem2 : Mem) (havoc1 havoc2 : RAHavoc) :
     -- 1. Whole-driver `seal` CT non-interference on `univAeadLinkedImage` (1,586 B)
+    --    (explicit 1 KiB single-buffer MAC scratch scope: `aadPad + ptPad + 16 ≤ 1024`)
     (∀ (init1 init2 : MemAbiInitState) (aad1 pt1 aad2 pt2 : List UInt8),
+      ((aad1.length + 15) / 16) * 16 + ((pt1.length + 15) / 16) * 16 + 16 ≤ 1024 →
       UnivAeadDriverAbiPre init1.rdi init1.rsi init1.rsp0 rr wr →
       init1.rdi = init2.rdi → init1.rsi = init2.rsi → init1.rsp0 = init2.rsp0 →
       aad1.length = aad2.length → pt1.length = pt2.length →
@@ -976,7 +1017,9 @@ theorem cnsa2_universal_channel_whole_driver_ct_noninterference
         (univAeadDriverInstrObserver wr).observeTrace ur1 =
         (univAeadDriverInstrObserver wr).observeTrace ur2)) ∧
     -- 2. Whole-driver `open` CT non-interference on `univAeadLinkedImage` (1,586 B)
+    --    (explicit 1 KiB single-buffer MAC scratch scope: `aadPad + ctPad + 16 ≤ 1024`)
     (∀ (init1 init2 : MemAbiInitState) (aad1 ct1 tag1 aad2 ct2 tag2 : List UInt8) (verdict : Bool),
+      ((aad1.length + 15) / 16) * 16 + ((ct1.length + 15) / 16) * 16 + 16 ≤ 1024 →
       UnivAeadDriverAbiPre init1.rdi init1.rsi init1.rsp0 rr wr →
       init1.rdi = init2.rdi → init1.rsi = init2.rsi → init1.rsp0 = init2.rsp0 →
       aad1.length = aad2.length → ct1.length = ct2.length →
@@ -1019,7 +1062,7 @@ theorem cnsa2_universal_channel_whole_driver_ct_noninterference
         (univAeadDriverInstrObserver wr).observeTrace ur1 =
         (univAeadDriverInstrObserver wr).observeTrace ur2)) := by
   constructor
-  · intro init1 init2 aad1 pt1 aad2 pt2 habi hrdi hrsi hrsp haadLen hptLen
+  · intro init1 init2 aad1 pt1 aad2 pt2 _hmac1k habi hrdi hrsi hrsp haadLen hptLen
           hrdx1 hrdx2 hrcx1 hrcx2 hmem1 hmem2
     exact univAead_seal_driver_ct_noninterference init1 init2 rr wr stackMem1 stackMem2 havoc1 havoc2
       (toNatBytes s1.txKey) (toNatBytes (s1.txNonce seq)) (toNatBytes aad1) (toNatBytes pt1)
@@ -1032,7 +1075,7 @@ theorem cnsa2_universal_channel_whole_driver_ct_noninterference
       (by simpa [toNatBytes_len_u] using hrcx1)
       (by simpa [toNatBytes_len_u] using hrcx2)
       hmem1 hmem2
-  · intro init1 init2 aad1 ct1 tag1 aad2 ct2 tag2 verdict habi hrdi hrsi hrsp haadLen hctLen
+  · intro init1 init2 aad1 ct1 tag1 aad2 ct2 tag2 verdict _hmac1k habi hrdi hrsi hrsp haadLen hctLen
           hrdx1 hrdx2 hrcx1 hrcx2 hmem1 hmem2 hverd1 hverd2
     have h := univAead_open_driver_ct_noninterference init1 init2 rr wr stackMem1 stackMem2 havoc1 havoc2
       (toNatBytes s1.rxKey) (toNatBytes (s1.rxNonce seq)) (toNatBytes aad1) (toNatBytes ct1) (toNatBytes tag1)
@@ -1316,7 +1359,7 @@ private theorem cnsa2Univ_seal_ct_of_lengths (cSess sSess : UniversalCnsa2Sessio
         univAeadSunscreenAadNat univAeadSunscreenPtNat))
     NobleChaCha20Poly1305E2E.sunscreenAad NobleChaCha20Poly1305E2E.sunscreenPlaintext
     NobleChaCha20Poly1305E2E.sunscreenAad NobleChaCha20Poly1305E2E.sunscreenPlaintext
-    cnsa2Univ_abiPre rfl rfl rfl rfl rfl rfl rfl rfl rfl
+    (by decide) cnsa2Univ_abiPre rfl rfl rfl rfl rfl rfl rfl rfl rfl
     (cnsa2Univ_paramSealMem0_pre (toNatBytes cSess.txKey) (toNatBytes (cSess.txNonce 1))
       (by rw [toNatBytes_len_u]; exact hCtxKLen)
       (by rw [toNatBytes_len_u]; exact hCnonceLen)

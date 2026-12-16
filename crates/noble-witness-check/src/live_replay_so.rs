@@ -386,9 +386,30 @@ fn read_safe_export_file(
             format!("{label} `{rel_path}` escaped exports base directory"),
         ));
     }
-    fs::read(&canon_file).map_err(|e| {
+    let file = fs::File::open(&canon_file).map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("failed opening {label} `{rel_path}`: {e}"))
+    })?;
+    let opened_meta = file.metadata().map_err(|e| {
+        werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("fstat failed for {label} `{rel_path}`: {e}"))
+    })?;
+    if !opened_meta.is_file() {
+        return Err(werr(
+            "E_WITNESS_EXPORT_PATH_FORBIDDEN",
+            format!("{label} `{rel_path}` must be a regular file"),
+        ));
+    }
+    let mut buf = Vec::new();
+    let limit = MAX_SYMBOL_EXPORT_BYTES.saturating_add(1);
+    file.take(limit).read_to_end(&mut buf).map_err(|e| {
         werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("failed reading {label} `{rel_path}`: {e}"))
-    })
+    })?;
+    if (buf.len() as u64) > MAX_SYMBOL_EXPORT_BYTES {
+        return Err(werr(
+            "E_WITNESS_LIVE_REPLAY_FAILED",
+            format!("{label} `{rel_path}` exceeds {MAX_SYMBOL_EXPORT_BYTES}-byte cap"),
+        ));
+    }
+    Ok(buf)
 }
 
 fn resolve_symbol_export_spec(
@@ -1259,6 +1280,12 @@ fn parse_dag_expr(
         return Ok(DagExpr { digest: *h.finalize().as_bytes(), kind: DagExprKind::Proj(tn, pidx, sid) });
     }
     if let Some(s) = map.get("natVal").and_then(serde_json::Value::as_str) {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return Err(inv(format!("non-canonical `ie.natVal` `{s}` at line {line_no}")));
+        }
         let mut h = blake3::Hasher::new();
         h.update(b"noble-pcc-optb-expr/v2\0nat:");
         h.update(&(s.len() as u64).to_le_bytes());
@@ -1544,6 +1571,111 @@ fn replay_raw_ndjson_pinned_triple_kernel(
     Ok((nan_checked, con_checked))
 }
 
+/// Compiled-in Lean 4.35 transitive Merkle digests (`OPTB_BASE_DECL_DIGEST_DOMAIN`) for core
+/// byte-list, string, and logic prelude declarations used by standalone Option B replay exports.
+const STANDALONE_PINNED_LEAN435_PRELUDE_DECLS: &[(&str, &str)] = &[
+    ("Eq", "deb623c512e7634c9b19b33f6e3b037a9a4e624b15f997cc9c0ae489fb7ca3d2"),
+    ("Nat", "6d89b885a6ae3c9b7f6353f26ffa67f60bdba5a3cacd840d246ebfa42b61da57"),
+    ("Bool", "a9f0859ca6d24eaac58c16eaa95e594127fa75eaa44a64ab24e66bf061da6630"),
+    ("And", "00d265a2f74ee472a25d850a39064ad05017dacc235ba094edd4e9005b47be3f"),
+    ("Exists", "c2b6e3d8989cbc36ba28c74c96984acae23efc29fb9bc2a9eb2003967040c145"),
+    ("False", "f49bd72db9490b726f644b369fad5b68b64e6547ee76a4cee134065e65abd743"),
+    ("True", "c0457dd353cd2cfe9f0927f304cecf6b18f0cbec620cf3a8f57ad51409ddf6af"),
+    ("BitVec", "a03691d4099c4ae29bee85134f8843205a4490626e69d94c73e46d01db914b7e"),
+    ("UInt8", "d5161aac730a47748885b448695b49fcd903a4c25f9209aba8611cb0c5ef0c6b"),
+    ("List", "7e778d602d4bb1a5375460f43f4bd7f2c9ff08ad4069b6b11b3ad205ed1d83b8"),
+    ("String", "ff939cd749f32c89e078bbc82d1a525f7556685763c8279a9ccfbf7406695ba6"),
+    ("OfNat", "0f22a05ba7d690e61fbc091e2fdb49810a9b8c3182b7caf8a7f135e3f5d750b4"),
+    ("OfNat.ofNat", "e2a5b12a21a130fdca9d68c8a0b7812fa38cdda61bec6a8d52a2365f2376b2ce"),
+    ("instOfNatNat", "63c0868c131166e1ac69b6cd3d9fc5b14e8fb139248fc5889fc92beb909c7a0d"),
+    ("UInt8.instOfNat", "bc241a23002026e04227ff42a95895a6a83aecb8f735b42a8f2f53ad6226477b"),
+    ("UInt8.ofNat", "af0074fb8a47133db35f30787998a29016315ad9ba04a1e9362da5015ab2b943"),
+    ("Fin", "0c52dddb261078819358e826141273ee92c6081485ead0722c8fd239564fd78f"),
+    ("Char", "93ae69b2cf6c9b70880c1892674470ca689ffe9f58037bf2421f3cf81e7775d6"),
+];
+
+/// Fail-closed `#![no_std]` ExportDag audit for the standalone live-replay branch:
+/// 1. Parses through `noble_verify_core::option_b_dag::ExportDag::parse_ndjson`.
+/// 2. Verifies EVERY declared axiom against `NOSTD_PINNED_PERMITTED_AXIOM_PINS`.
+/// 3. Verifies EVERY Lean 4.35 core prelude byte-list/string/logic declaration present in the
+///    export against its exact Lean 4.35 transitive Merkle digest pin.
+fn verify_standalone_export_axiom_and_prelude_pins(
+    raw_ndjson: &[u8],
+    symbol_name: &str,
+) -> Result<(), WitnessCheckError> {
+    use noble_verify_core::option_b_dag::{
+        decode_hex32_strict, ExportDag, NOSTD_PINNED_PERMITTED_AXIOM_PINS,
+    };
+
+    let nostd_dag = ExportDag::parse_ndjson(raw_ndjson, MAX_SYMBOL_EXPORT_BYTES as usize)
+        .map_err(|e| {
+            werr(
+                "E_WITNESS_LIVE_REPLAY_FAILED",
+                format!("symbol `{symbol_name}` standalone ExportDag parse failed ({}): {}", e.code, e.message),
+            )
+        })?;
+
+    for &ax_id in nostd_dag.axioms() {
+        let ax_name = nostd_dag.names().display(ax_id);
+        let Some(&(_, pinned_hex)) = NOSTD_PINNED_PERMITTED_AXIOM_PINS
+            .iter()
+            .find(|&&(allowed, _)| nostd_dag.names().matches_dotted_str(ax_id, allowed))
+        else {
+            return Err(werr(
+                "E_WITNESS_LIVE_REPLAY_FAILED",
+                format!("symbol `{symbol_name}` standalone export declares forbidden axiom `{ax_name}`"),
+            ));
+        };
+        let pinned_digest = decode_hex32_strict(pinned_hex).map_err(|e| {
+            werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("invalid axiom pin `{pinned_hex}`: {}", e.message))
+        })?;
+        let actual_digest = nostd_dag.compute_transitive_decl_digest(&ax_name).map_err(|e| {
+            werr(
+                "E_WITNESS_LIVE_REPLAY_FAILED",
+                format!("symbol `{symbol_name}` failed hashing axiom `{ax_name}` ({}): {}", e.code, e.message),
+            )
+        })?;
+        if actual_digest != pinned_digest {
+            return Err(werr(
+                "E_WITNESS_LIVE_REPLAY_FAILED",
+                format!(
+                    "symbol `{symbol_name}` forged axiom `{ax_name}` Merkle digest `{}` != pinned Lean 4.35 `{pinned_hex}`",
+                    encode_hex(&actual_digest)
+                ),
+            ));
+        }
+    }
+
+    for &(decl_name, pinned_hex) in STANDALONE_PINNED_LEAN435_PRELUDE_DECLS {
+        let Some(decl_id) = nostd_dag.names().lookup_dotted(decl_name) else {
+            continue;
+        };
+        if nostd_dag.get_decl(decl_id).is_none() {
+            continue;
+        }
+        let pinned_digest = decode_hex32_strict(pinned_hex).map_err(|e| {
+            werr("E_WITNESS_LIVE_REPLAY_FAILED", format!("invalid prelude pin `{pinned_hex}`: {}", e.message))
+        })?;
+        let actual_digest = nostd_dag.compute_transitive_decl_digest(decl_name).map_err(|e| {
+            werr(
+                "E_WITNESS_LIVE_REPLAY_FAILED",
+                format!("symbol `{symbol_name}` failed hashing prelude decl `{decl_name}` ({}): {}", e.code, e.message),
+            )
+        })?;
+        if actual_digest != pinned_digest {
+            return Err(werr(
+                "E_WITNESS_LIVE_REPLAY_FAILED",
+                format!(
+                    "symbol `{symbol_name}` forged Lean 4.35 prelude decl `{decl_name}` Merkle digest `{}` != pinned `{pinned_hex}`",
+                    encode_hex(&actual_digest)
+                ),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
 /// Replay one exported `.dynsym` symbol's Option B NDJSON export live against `actual_slice_b3`.
 pub(crate) fn replay_symbol_option_b_export(
     target: &SymbolReplayTarget<'_>,
@@ -1692,8 +1824,10 @@ pub(crate) fn replay_symbol_option_b_export(
         });
     }
 
-    // Standalone Lean 4.35 core-prelude export: bind 5 metadata defs + decode exact byte list
-    // against real `.so` `PF_X` bytes (`actual_slice_b3`, `actual_slice_len`), then replay live!
+    // Standalone Lean 4.35 core-prelude export: pin all permitted axioms AND Lean 4.35 byte-list/
+    // string/logic prelude declarations against exact transitive Merkle digests BEFORE binding
+    // 5 metadata defs + decoding exact byte list against real `.so` `PF_X` bytes, then replay live!
+    verify_standalone_export_axiom_and_prelude_pins(&raw_ndjson, symbol_name)?;
     for (def_name, expected_hex) in [
         (OPTB_BINDING_DEF_SPEC_ID, encode_hex(&spec_id)),
         (OPTB_BINDING_DEF_CONTRACT_ID, encode_hex(&contract_id)),
@@ -1867,5 +2001,53 @@ mod tests {
             serde_json::from_value::<UntrustedSidecarBinding>(missing_sidecar).is_err(),
             "omitting artifact_chunked in UntrustedSidecarBinding MUST fail closed"
         );
+    }
+
+    #[test]
+    fn p1_6_standalone_rejects_forged_propext_forged_prelude_and_leading_zero_natval() {
+        // 1. Forged `axiom propext : False` in standalone mode MUST fail closed.
+        let forged_propext = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"propext\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[]}}\n",
+            "{\"axiom\":{\"name\":2,\"levelParams\":[],\"type\":1,\"isUnsafe\":false}}\n"
+        );
+        let err = super::verify_standalone_export_axiom_and_prelude_pins(
+            forged_propext.as_bytes(),
+            "sym_forged_propext",
+        )
+        .expect_err("forged `axiom propext : False` MUST fail closed in standalone mode");
+        assert_eq!(err.code, "E_WITNESS_LIVE_REPLAY_FAILED");
+        assert!(err.message.contains("forged axiom `propext`"));
+
+        // 2. Forged `UInt8` prelude declaration in standalone mode MUST fail closed.
+        let forged_uint8 = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"UInt8\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[]}}\n"
+        );
+        let err_u8 = super::verify_standalone_export_axiom_and_prelude_pins(
+            forged_uint8.as_bytes(),
+            "sym_forged_uint8",
+        )
+        .expect_err("forged `UInt8` prelude decl MUST fail closed in standalone mode");
+        assert_eq!(err_u8.code, "E_WITNESS_LIVE_REPLAY_FAILED");
+        assert!(err_u8.message.contains("forged Lean 4.35 prelude decl `UInt8`"));
+
+        // 3. Leading-zero `natVal` ("00", "01") MUST fail closed in ParsedExportDag::parse.
+        for bad_nat in ["00", "01"] {
+            let ndjson = format!(
+                "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n{{\"ie\":0,\"natVal\":\"{bad_nat}\"}}\n"
+            );
+            let err_nat = match super::ParsedExportDag::parse(ndjson.as_bytes()) {
+                Err(err) => err,
+                Ok(_) => panic!("leading-zero natVal `{bad_nat}` MUST fail closed"),
+            };
+            assert_eq!(err_nat.code, "E_WITNESS_LIVE_REPLAY_FAILED");
+        }
     }
 }

@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 mod effects;
 mod evidence;
 mod gpu_cache;

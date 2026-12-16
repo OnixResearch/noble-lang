@@ -269,6 +269,84 @@ pub open spec fn spec_witness_leakage_coherent(
             ))
 }
 
+/// Exact full witness-and-contract leakage coherence predicate enforcing observer,
+/// rank, and declassification monotonicity against both witness evidence and contract.
+pub open spec fn spec_witness_leakage_coherent_full(
+    nested_observer: u8,
+    nested_rank: u8,
+    nested_allow_declass: bool,
+    has_witness_evidence: bool,
+    witness_observer: u8,
+    witness_rank: u8,
+    witness_allow_declass: bool,
+    has_callee_contract: bool,
+    contract_observer: u8,
+    contract_rank: u8,
+    contract_allow_declass: bool,
+) -> bool {
+    (!has_witness_evidence
+        || spec_nested_leakage_monotone(
+            witness_observer,
+            witness_rank,
+            witness_allow_declass,
+            nested_observer,
+            nested_rank,
+            nested_allow_declass,
+        ))
+        && (!has_callee_contract
+            || spec_nested_leakage_monotone(
+                contract_observer,
+                contract_rank,
+                contract_allow_declass,
+                nested_observer,
+                nested_rank,
+                nested_allow_declass,
+            ))
+}
+
+/// Proves that full witness-and-contract leakage coherence implies basic coherence.
+pub proof fn lemma_witness_leakage_coherent_full_implies_basic(
+    nested_observer: u8,
+    nested_rank: u8,
+    nested_allow_declass: bool,
+    has_witness_evidence: bool,
+    witness_observer: u8,
+    witness_rank: u8,
+    witness_allow_declass: bool,
+    has_callee_contract: bool,
+    contract_observer: u8,
+    contract_rank: u8,
+    contract_allow_declass: bool,
+)
+    requires
+        spec_witness_leakage_coherent_full(
+            nested_observer,
+            nested_rank,
+            nested_allow_declass,
+            has_witness_evidence,
+            witness_observer,
+            witness_rank,
+            witness_allow_declass,
+            has_callee_contract,
+            contract_observer,
+            contract_rank,
+            contract_allow_declass,
+        ),
+    ensures
+        spec_witness_leakage_coherent(
+            nested_observer,
+            nested_rank,
+            nested_allow_declass,
+            has_witness_evidence,
+            witness_rank,
+            has_callee_contract,
+            contract_observer,
+            contract_rank,
+            contract_allow_declass,
+        ),
+{
+}
+
 /// Exact non-overflowing, non-placeholder predicate for `a + b`.
 pub open spec fn spec_bound_add_ok(a: u64, b: u64) -> bool {
     a < u64::MAX && b < u64::MAX && (a as int) + (b as int) < u64::MAX as int
@@ -623,6 +701,96 @@ pub fn check_witness_leakage_coherence(
             nested_rank,
             nested_allow_declass,
         );
+    }
+    Ok(())
+}
+
+/// Verus-verified full coherence check binding a nested callee's leakage context
+/// (observer, rank, AND declassification) against both witness evidence and contract.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_witness_leakage_coherent_full(
+                nested_observer,
+                nested_rank,
+                nested_allow_declass,
+                has_witness_evidence,
+                witness_observer,
+                witness_rank,
+                witness_allow_declass,
+                has_callee_contract,
+                contract_observer,
+                contract_rank,
+                contract_allow_declass,
+            ),
+            match res {
+                Ok(()) => spec_witness_leakage_coherent_full(
+                    nested_observer,
+                    nested_rank,
+                    nested_allow_declass,
+                    has_witness_evidence,
+                    witness_observer,
+                    witness_rank,
+                    witness_allow_declass,
+                    has_callee_contract,
+                    contract_observer,
+                    contract_rank,
+                    contract_allow_declass,
+                ),
+                Err(AdmissionCoreError::LeakageObserverMismatch)
+                | Err(AdmissionCoreError::LeakagePolicyWeakened)
+                | Err(AdmissionCoreError::LeakageDeclassificationEscalation) => {
+                    !spec_witness_leakage_coherent_full(
+                        nested_observer,
+                        nested_rank,
+                        nested_allow_declass,
+                        has_witness_evidence,
+                        witness_observer,
+                        witness_rank,
+                        witness_allow_declass,
+                        has_callee_contract,
+                        contract_observer,
+                        contract_rank,
+                        contract_allow_declass,
+                    )
+                },
+                Err(_) => false,
+            },
+    )
+)]
+pub fn check_witness_leakage_coherence_full(
+    nested_observer: u8,
+    nested_rank: u8,
+    nested_allow_declass: bool,
+    has_witness_evidence: bool,
+    witness_observer: u8,
+    witness_rank: u8,
+    witness_allow_declass: bool,
+    has_callee_contract: bool,
+    contract_observer: u8,
+    contract_rank: u8,
+    contract_allow_declass: bool,
+) -> Result<(), AdmissionCoreError> {
+    if has_witness_evidence {
+        check_nested_leakage_monotonicity(
+            witness_observer,
+            witness_rank,
+            witness_allow_declass,
+            nested_observer,
+            nested_rank,
+            nested_allow_declass,
+        )?;
+    }
+    if has_callee_contract {
+        check_nested_leakage_monotonicity(
+            contract_observer,
+            contract_rank,
+            contract_allow_declass,
+            nested_observer,
+            nested_rank,
+            nested_allow_declass,
+        )?;
     }
     Ok(())
 }

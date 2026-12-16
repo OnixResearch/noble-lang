@@ -11,12 +11,14 @@
 //! `WorldStoreSyncEngine` + `AdmissionVerifierPort` before any slot admission.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
 use iroh::endpoint::presets;
 use iroh::{Endpoint, EndpointAddr, EndpointId};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
+use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::core::{
@@ -28,13 +30,79 @@ use crate::core::{
 /// ALPN protocol identifier for Noble's zero-trust world-store QUIC transport.
 pub const NOBLE_WORLD_STORE_ALPN: &[u8] = b"noble-world-store/v1";
 
+/// Hard cap on concurrent inbound QUIC connections on `IrohPeerNode`.
+pub const MAX_PEER_NODE_CONCURRENT_CONNS: usize = 64;
+/// Hard cap on concurrent inbound QUIC bi-streams on `IrohPeerNode`.
+pub const MAX_PEER_NODE_CONCURRENT_STREAMS: usize = 128;
+/// Hard cap on concurrent active bi-streams from any single remote peer `EndpointId`.
+pub const MAX_STREAMS_PER_PEER: usize = 16;
+/// Strict wall-clock timeout enforced on inbound world-store QUIC stream handlers.
+pub const WORLD_STORE_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+
+const MAX_TRACKED_STREAM_PEERS: usize = 512;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_INDEX_RESPONSE_BYTES: usize = 512 * 1024;
 const RESP_STATUS_OK: u8 = 0x00;
 const RESP_STATUS_ERR: u8 = 0x01;
 
+/// Bounded, leak-safe per-peer active stream concurrency limiter.
+#[derive(Clone, Debug)]
+pub(crate) struct PerPeerStreamLimiter {
+    max_per_peer: usize,
+    max_tracked_peers: usize,
+    active: Arc<Mutex<BTreeMap<EndpointId, usize>>>,
+}
+
+pub(crate) struct PerPeerStreamGuard {
+    peer_id: EndpointId,
+    active: Arc<Mutex<BTreeMap<EndpointId, usize>>>,
+}
+
+impl Drop for PerPeerStreamGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.active.lock() {
+            if let Some(count) = map.get_mut(&self.peer_id) {
+                if *count <= 1 {
+                    let _ = map.remove(&self.peer_id);
+                } else {
+                    *count = count.saturating_sub(1);
+                }
+            }
+        }
+    }
+}
+
+impl PerPeerStreamLimiter {
+    pub(crate) fn new(max_per_peer: usize, max_tracked_peers: usize) -> Self {
+        Self {
+            max_per_peer: max_per_peer.max(1),
+            max_tracked_peers: max_tracked_peers.max(1),
+            active: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    pub(crate) fn try_acquire(&self, peer_id: EndpointId) -> Option<PerPeerStreamGuard> {
+        let mut map = self.active.lock().ok()?;
+        if let Some(count) = map.get_mut(&peer_id) {
+            if *count >= self.max_per_peer {
+                return None;
+            }
+            *count = count.saturating_add(1);
+        } else {
+            if map.len() >= self.max_tracked_peers {
+                return None;
+            }
+            map.insert(peer_id, 1);
+        }
+        Some(PerPeerStreamGuard {
+            peer_id,
+            active: Arc::clone(&self.active),
+        })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 enum WireRequest {
     ListImpls {
         abi_id_hex: String,
@@ -46,6 +114,7 @@ enum WireRequest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireIndexEntry {
     key: String,
     author: String,
@@ -54,6 +123,7 @@ struct WireIndexEntry {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct WireIndexResponse {
     entries: Vec<WireIndexEntry>,
 }
@@ -128,29 +198,60 @@ impl IrohPeerNode {
         Ok(())
     }
 
-    /// Spawn the background QUIC accept loop for this peer.
+    /// Spawn the background QUIC accept loop for this peer under strict connection,
+    /// global stream, per-peer stream, and per-stream timeout bounds.
     pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
         let endpoint = self.endpoint.clone();
         let state = Arc::clone(&self.state);
+        let conn_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_CONNS));
+        let stream_sem = Arc::new(Semaphore::new(MAX_PEER_NODE_CONCURRENT_STREAMS));
+        let peer_limiter = PerPeerStreamLimiter::new(MAX_STREAMS_PER_PEER, MAX_TRACKED_STREAM_PEERS);
         tokio::spawn(async move {
             let mut conn_tasks: JoinSet<()> = JoinSet::new();
             while let Some(incoming) = endpoint.accept().await {
                 while conn_tasks.try_join_next().is_some() {}
+                let Ok(conn_permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
+                    drop(incoming);
+                    continue;
+                };
                 let state_conn = Arc::clone(&state);
+                let stream_sem_conn = Arc::clone(&stream_sem);
+                let peer_limiter_conn = peer_limiter.clone();
                 conn_tasks.spawn(async move {
-                    if let Ok(conn) = incoming.await {
-                        let mut stream_tasks: JoinSet<()> = JoinSet::new();
-                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                            while stream_tasks.try_join_next().is_some() {}
-                            let state_stream = Arc::clone(&state_conn);
-                            stream_tasks.spawn(async move {
-                                match handle_bi_stream(&state_stream, &mut send, &mut recv).await {
-                                    Ok(()) | Err(_) => {}
-                                }
-                            });
-                        }
-                        while stream_tasks.join_next().await.is_some() {}
+                    let _conn_permit = conn_permit;
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(WORLD_STORE_STREAM_TIMEOUT, incoming).await
+                    else {
+                        return;
+                    };
+                    let remote_id = conn.remote_id();
+                    let mut stream_tasks: JoinSet<()> = JoinSet::new();
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        while stream_tasks.try_join_next().is_some() {}
+                        let Ok(stream_permit) =
+                            Arc::clone(&stream_sem_conn).try_acquire_owned()
+                        else {
+                            continue;
+                        };
+                        let Some(peer_guard) = peer_limiter_conn.try_acquire(remote_id) else {
+                            drop(stream_permit);
+                            continue;
+                        };
+                        let state_stream = Arc::clone(&state_conn);
+                        stream_tasks.spawn(async move {
+                            let _stream_permit = stream_permit;
+                            let _peer_guard = peer_guard;
+                            match tokio::time::timeout(
+                                WORLD_STORE_STREAM_TIMEOUT,
+                                handle_bi_stream(&state_stream, &mut send, &mut recv),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) | Ok(Err(_)) | Err(_) => {}
+                            }
+                        });
                     }
+                    while stream_tasks.join_next().await.is_some() {}
                 });
             }
             while conn_tasks.join_next().await.is_some() {}
@@ -354,6 +455,9 @@ async fn handle_bi_stream(
     recv.read_exact(&mut req_buf)
         .await
         .map_err(|e| CoreError::Transport(format!("read req body failed: {e}")))?;
+    if let Err(e) = reject_duplicate_json_keys(&req_buf) {
+        return write_err_frame(send, e.to_string().as_bytes()).await;
+    }
 
     let req: WireRequest = match serde_json::from_slice(&req_buf) {
         Ok(r) => r,
@@ -578,14 +682,41 @@ impl BlobStorePort for IrohRemoteClient {
         };
         tokio::task::block_in_place(|| {
             self.handle.block_on(async {
+                let mut integrity_err: Option<CoreError> = None;
                 let mut last_err = CoreError::Transport("no peers configured".to_string());
                 for addr in peers {
-                    match self.rpc_peer(addr, &req, capped).await {
-                        Ok(bytes) => return Ok(bytes),
-                        Err(err) => last_err = err,
+                    let peer_id = addr.id;
+                    match tokio::time::timeout(
+                        WORLD_STORE_STREAM_TIMEOUT,
+                        self.rpc_peer(addr, &req, capped),
+                    )
+                    .await
+                    {
+                        Ok(Ok(bytes)) => {
+                            let actual = BundleHash::of_bytes(&bytes);
+                            if actual == *hash {
+                                return Ok(bytes);
+                            }
+                            let err = CoreError::Transport(format!(
+                                "peer {peer_id} returned corrupt blob payload (BLAKE3 mismatch: expected {}, got {})",
+                                hash.to_hex(),
+                                actual.to_hex()
+                            ));
+                            if integrity_err.is_none() {
+                                integrity_err = Some(err.clone());
+                            }
+                            last_err = err;
+                        }
+                        Ok(Err(err)) => last_err = err,
+                        Err(_) => {
+                            last_err = CoreError::Transport(format!(
+                                "peer {peer_id} timed out fetching blob {}",
+                                hash.to_hex()
+                            ));
+                        }
                     }
                 }
-                Err(last_err)
+                Err(integrity_err.unwrap_or(last_err))
             })
         })
     }
@@ -855,9 +986,9 @@ mod tests {
             o,
             CandidateOutcome::Rejected {
                 author,
-                reason: SyncRejectionReason::BlobIntegrityMismatch { .. },
+                reason: SyncRejectionReason::BlobFetchFailed(msg),
                 ..
-            } if author == "peer-c-hostile"
+            } if author == "peer-c-hostile" && msg.contains("BLAKE3 mismatch")
         )));
         // Active slot MUST still be v2!
         let active = slots.current_slot(&abi_id).unwrap();
@@ -869,5 +1000,114 @@ mod tests {
         peer_c_task.abort();
         peer_a.close().await;
         peer_c.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_blob_rejects_corrupt_peer_and_falls_back_to_honest_peer() {
+        let spec_id = SpecId::from_digest(Blake3Hex32::of_bytes(b"eclipse-spec"));
+        let contract_id = ContractId::from_digest(Blake3Hex32::of_bytes(b"eclipse-contract"));
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"eclipse-abi"));
+
+        let honest_bundle = ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id,
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 42,
+            claimed_stack_bytes: 32,
+            artifact_bytes: vec![0x31, 0xc0, 0xc3],
+            witness_payload: "LIVE_TRIPLE_KERNEL_REPLAY_OK".to_string(),
+        })
+        .unwrap();
+        let valid_wire = honest_bundle.to_wire_bytes().unwrap();
+        let target_hash = BundleHash::of_bytes(&valid_wire);
+
+        let mut corrupt_wire = valid_wire.clone();
+        corrupt_wire[0] ^= 0xFF;
+        assert_ne!(BundleHash::of_bytes(&corrupt_wire), target_hash);
+
+        // Peer 1 (rogue): serves corrupt bytes under target_hash.
+        let peer_rogue = IrohPeerNode::bind_loopback().await.unwrap();
+        let rogue_task = peer_rogue.spawn_accept_loop();
+        peer_rogue
+            .publish_raw_entry(
+                DocIndexEntry {
+                    key: honest_bundle.doc_key(),
+                    author: AuthorId::parse("peer-rogue").unwrap(),
+                    blob_hash: target_hash.clone(),
+                    claimed_len: corrupt_wire.len() as u64,
+                },
+                corrupt_wire,
+            )
+            .unwrap();
+
+        // Peer 2 (honest): serves genuine bytes matching target_hash.
+        let peer_honest = IrohPeerNode::bind_loopback().await.unwrap();
+        let honest_task = peer_honest.spawn_accept_loop();
+        let published_hash = peer_honest
+            .publish_bundle(AuthorId::parse("peer-honest").unwrap(), &honest_bundle)
+            .unwrap();
+        assert_eq!(published_hash, target_hash);
+
+        // Rogue peer is listed FIRST so an unverified get_blob would return corrupt bytes and fail eclipse!
+        let client = IrohRemoteClient::bind_loopback(vec![
+            peer_rogue.endpoint_addr(),
+            peer_honest.endpoint_addr(),
+        ])
+        .await
+        .unwrap();
+
+        let fetched = client
+            .get_blob(&target_hash, MAX_BUNDLE_BYTES)
+            .expect("get_blob MUST reject corrupt peer #1 and succeed from honest peer #2");
+        assert_eq!(fetched, valid_wire);
+        assert_eq!(BundleHash::of_bytes(&fetched), target_hash);
+
+        client.close().await;
+        rogue_task.abort();
+        honest_task.abort();
+        peer_rogue.close().await;
+        peer_honest.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_node_rejects_duplicate_json_key_request_fail_closed() {
+        let peer = IrohPeerNode::bind_loopback().await.unwrap();
+        let peer_task = peer.spawn_accept_loop();
+
+        let client_ep = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let conn = client_ep
+            .connect(peer.endpoint_addr(), NOBLE_WORLD_STORE_ALPN)
+            .await
+            .unwrap();
+        let (mut send, mut recv) = conn.open_bi().await.unwrap();
+
+        let dup_json = format!(
+            r#"{{"op":"fetch_blob","bundle_hash_hex":"{}","bundle_hash_hex":"{}"}}"#,
+            "a".repeat(64),
+            "b".repeat(64)
+        );
+        let len_u32 = u32::try_from(dup_json.len()).unwrap();
+        send.write_all(&len_u32.to_be_bytes()).await.unwrap();
+        send.write_all(dup_json.as_bytes()).await.unwrap();
+        send.finish().unwrap();
+
+        let (status, body) = read_bounded_payload(&mut recv, MAX_INDEX_RESPONSE_BYTES)
+            .await
+            .unwrap();
+        assert_eq!(
+            status, RESP_STATUS_ERR,
+            "duplicate-key JSON request MUST be rejected with RESP_STATUS_ERR"
+        );
+        let body_str = String::from_utf8_lossy(&body);
+        assert!(
+            body_str.to_lowercase().contains("duplicate"),
+            "expected duplicate key error message, got: {body_str}"
+        );
+
+        conn.close(0u32.into(), b"done");
+        client_ep.close().await;
+        peer_task.abort();
+        peer.close().await;
     }
 }

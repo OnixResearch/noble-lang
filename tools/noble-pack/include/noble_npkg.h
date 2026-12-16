@@ -255,10 +255,12 @@ static void noble_npkg_blake3_avx512_(const uint8_t *data, size_t len, uint8_t o
 
 static bool noble_npkg_has_avx512_(void) {
     static int cached = -1;
-    if (cached < 0) {
-        cached = __builtin_cpu_supports("avx512f") ? 1 : 0;
+    int val = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+    if (val < 0) {
+        val = __builtin_cpu_supports("avx512f") ? 1 : 0;
+        __atomic_store_n(&cached, val, __ATOMIC_RELAXED);
     }
-    return cached == 1;
+    return val == 1;
 }
 
 static void noble_npkg_blake3_host_dispatch_(const uint8_t *data, size_t len, uint8_t out[32]) {
@@ -296,13 +298,39 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_blake3_self_test(void) {
 }
 
 /* =========================================================================
- * 3. POSIX File-Backed Zero-Copy Loader Adapter (Delegates to Core)
+ * 3. POSIX Private-Anonymous W^X Loader Adapter (Zero File-Backed RX TOCTOU)
  * ========================================================================= */
 
 static uint64_t noble_npkg_exec_mmap_counter_ = 0;
 
+static inline uint64_t noble_npkg_exec_mmap_inc_(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_fetch_add(&noble_npkg_exec_mmap_counter_, 1u, __ATOMIC_RELAXED);
+#else
+    return noble_npkg_exec_mmap_counter_++;
+#endif
+}
+
 static NOBLE_NPKG_UNUSED uint64_t noble_npkg_exec_mmap_count(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    return __atomic_load_n(&noble_npkg_exec_mmap_counter_, __ATOMIC_RELAXED);
+#else
     return noble_npkg_exec_mmap_counter_;
+#endif
+}
+
+static inline void noble_npkg_clear_icache_(void *base, size_t len) {
+#if !defined(__x86_64__) && !defined(__i386__)
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin___clear_cache((char *)base, (char *)base + len);
+#else
+    (void)base;
+    (void)len;
+#endif
+#else
+    (void)base;
+    (void)len;
+#endif
 }
 
 static bool noble_npkg_pread_exact_(int fd, uint8_t *dst, size_t len, off_t off) {
@@ -338,38 +366,131 @@ static bool noble_npkg_alloc_syms_from_buf_(const uint8_t *sym_buf, uint32_t cou
     return true;
 }
 
-static bool noble_npkg_verify_full_fd_(int fd, noble_npkg_header_t *hdr_out,
-                                       noble_npkg_sym_t **syms_out,
-                                       uint8_t full_blake3_out[32],
-                                       const char **err_out) {
+static bool noble_npkg_validate_section_spans_(const noble_npkg_header_t *hdr, uint64_t total_len,
+                                               const char **err_out) {
+    uint64_t sym_len = (uint64_t)hdr->symtab_count * (uint64_t)hdr->symtab_entry_size;
+    noble_npkg_span_ spans[7];
+    size_t nspans = 0;
+    spans[nspans].start = 0;
+    spans[nspans].end = NOBLE_NPKG_HEADER_SIZE;
+    nspans++;
+
+    const uint64_t offs[6] = {
+        hdr->symtab_off, hdr->metadata_off, hdr->exec_text_off,
+        hdr->payload_off, hdr->witness_off, hdr->approval_off
+    };
+    const uint64_t lens[6] = {
+        sym_len, hdr->metadata_len, hdr->exec_text_len,
+        hdr->payload_len, hdr->witness_len, hdr->approval_len
+    };
+
+    for (size_t i = 0; i < 6; ++i) {
+        noble_npkg_span_ sp;
+        if (!noble_npkg_checked_span_(offs[i], lens[i], total_len, &sp)) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_SECTION_OOB));
+            return false;
+        }
+        if (lens[i] > 0) {
+            spans[nspans++] = sp;
+        }
+    }
+    noble_npkg_sort_spans_(spans, nspans);
+    uint64_t cursor = 0;
+    for (size_t i = 0; i < nspans; ++i) {
+        if (spans[i].start < cursor) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_OVERLAP));
+            return false;
+        }
+        cursor = spans[i].end;
+    }
+    return true;
+}
+
+static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err_out) {
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)NOBLE_NPKG_HEADER_SIZE ||
         (uint64_t)st.st_size > NOBLE_NPKG_MAX_FILE_BYTES) {
         noble_npkg_set_err_(err_out, "E_NPKG_BAD_FILE_SIZE");
+        close(fd);
         return false;
     }
     size_t fsz = (size_t)st.st_size;
-    uint8_t *ro = (uint8_t *)mmap(NULL, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
-    if (ro == MAP_FAILED) {
-        noble_npkg_set_err_(err_out, "E_MMAP_RO");
+    uint8_t *snapshot = (uint8_t *)malloc(fsz);
+    if (!snapshot) {
+        noble_npkg_set_err_(err_out, "E_OOM");
+        close(fd);
+        return false;
+    }
+    if (!noble_npkg_pread_exact_(fd, snapshot, fsz, 0)) {
+        free(snapshot);
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_PREAD");
+        return false;
+    }
+    close(fd);
+
+    noble_npkg_core_view_t view;
+    if (!noble_npkg_core_parse_and_verify(snapshot, fsz, &view, err_out)) {
+        free(snapshot);
+        return false;
+    }
+    if (view.exec_text_bytes == NULL || view.exec_text_len == 0) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));
         return false;
     }
 
-    noble_npkg_core_view_t view;
-    bool ok = noble_npkg_core_parse_and_verify(ro, fsz, &view, err_out);
-    if (ok) {
-        *hdr_out = view.header;
-        if (full_blake3_out != NULL) {
-            memcpy(full_blake3_out, view.npkg_blake3, 32);
-        }
-        if (syms_out != NULL) {
-            ok = noble_npkg_alloc_syms_from_buf_(view.symtab_bytes, view.sym_count, syms_out, err_out);
-        }
+    noble_npkg_sym_t *syms = NULL;
+    if (!noble_npkg_alloc_syms_from_buf_(view.symtab_bytes, view.sym_count, &syms, err_out)) {
+        free(snapshot);
+        return false;
     }
 
-    munmap(ro, fsz);
-    return ok;
+    /* Private anonymous RW buffer -> copy -> re-verify digest in-place -> I-cache flush -> RX */
+    size_t exec_len = view.exec_text_len;
+    void *anon_rx = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (anon_rx == MAP_FAILED) {
+        free(syms);
+        free(snapshot);
+        noble_npkg_set_err_(err_out, "E_MMAP_RW");
+        return false;
+    }
+    memcpy(anon_rx, view.exec_text_bytes, exec_len);
+    uint8_t verify_exec_hash[32];
+    noble_npkg_blake3((const uint8_t *)anon_rx, exec_len, verify_exec_hash);
+    if (noble_npkg_memcmp_ct(verify_exec_hash, view.header.exec_text_blake3, 32) != 0) {
+        munmap(anon_rx, exec_len);
+        free(syms);
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_EXEC_TEXT_HASH_MISMATCH));
+        return false;
+    }
+
+    noble_npkg_header_t hdr_copy = view.header;
+    uint8_t full_b3[32];
+    memcpy(full_b3, view.npkg_blake3, 32);
+    free(snapshot);
+
+    noble_npkg_clear_icache_(anon_rx, exec_len);
+    noble_npkg_exec_mmap_inc_();
+    if (mprotect(anon_rx, exec_len, PROT_READ | PROT_EXEC) != 0) {
+        munmap(anon_rx, exec_len);
+        free(syms);
+        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
+        return false;
+    }
+
+    out->fd = -1;
+    out->header = hdr_copy;
+    out->syms = syms;
+    out->sym_count = hdr_copy.symtab_count;
+    out->exec_map = anon_rx;
+    out->exec_map_len = exec_len;
+    memcpy(out->npkg_blake3, full_b3, 32);
+    out->full_verified = true;
+    return true;
 }
 
 static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open_flags,
@@ -386,43 +507,24 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open
         return false;
     }
 
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    oflags |= O_NONBLOCK;
+#endif
+    int fd = open(path, oflags);
     if (fd < 0) {
         noble_npkg_set_err_(err_out, "E_OPEN");
         return false;
     }
 
     if (open_flags == NOBLE_NPKG_OPEN_FULL) {
-        if (!noble_npkg_verify_full_fd_(fd, &out->header, &out->syms, out->npkg_blake3, err_out)) {
-            close(fd);
-            return false;
-        }
-        if (out->header.exec_text_len == 0) {
-            free(out->syms);
-            out->syms = NULL;
-            close(fd);
-            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));
-            return false;
-        }
-        noble_npkg_exec_mmap_counter_++;
-        void *rx = mmap(NULL, (size_t)out->header.exec_text_len, PROT_READ | PROT_EXEC,
-                        MAP_PRIVATE, fd, (off_t)out->header.exec_text_off);
-        if (rx == MAP_FAILED) {
-            free(out->syms);
-            out->syms = NULL;
-            close(fd);
-            noble_npkg_set_err_(err_out, "E_MMAP_RX");
-            return false;
-        }
-        out->fd = fd;
-        out->sym_count = out->header.symtab_count;
-        out->exec_map = rx;
-        out->exec_map_len = (size_t)out->header.exec_text_len;
-        out->full_verified = true;
-        return true;
+        return noble_npkg_open_full_fd_(fd, out, err_out);
     }
 
-    /* Fast PIC mode: single pread(page 0) + mmap(PROT_READ) -> BLAKE3 -> mprotect(PROT_READ|PROT_EXEC) */
+    /* Fast PIC mode: single pread(page 0) + pread(exec_text -> anon RW) -> BLAKE3 in-place -> mprotect(RX) */
     struct stat st;
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
         st.st_size < (off_t)NOBLE_NPKG_HEADER_SIZE ||
@@ -443,10 +545,17 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open
         close(fd);
         return false;
     }
+    if (!noble_npkg_validate_section_spans_(&out->header, (uint64_t)st.st_size, err_out)) {
+        close(fd);
+        return false;
+    }
+
     uint64_t sym_len = (uint64_t)out->header.symtab_count * (uint64_t)out->header.symtab_entry_size;
     if (out->header.symtab_off > p0_len || sym_len > p0_len - out->header.symtab_off) {
-        close(fd);
-        return noble_npkg_open_ex(path, NOBLE_NPKG_OPEN_FULL, out, err_out);
+        /* Fallback using the ALREADY-OPENED fd — never re-open `path` by filename! */
+        memset(out, 0, sizeof(*out));
+        out->fd = -1;
+        return noble_npkg_open_full_fd_(fd, out, err_out);
     }
 
     uint8_t sym_hash[32];
@@ -464,44 +573,54 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_ex(const char *path, unsigned open
         close(fd);
         return false;
     }
-
-    void *map = mmap(NULL, (size_t)out->header.exec_text_len, PROT_READ, MAP_PRIVATE,
-                     fd, (off_t)out->header.exec_text_off);
-    if (map == MAP_FAILED) {
-        noble_npkg_set_err_(err_out, "E_MMAP_RO_EXEC");
-        close(fd);
-        return false;
-    }
-    uint8_t exec_hash[32];
-    noble_npkg_blake3((const uint8_t *)map, (size_t)out->header.exec_text_len, exec_hash);
-    if (noble_npkg_memcmp_ct(exec_hash, out->header.exec_text_blake3, 32) != 0) {
-        munmap(map, (size_t)out->header.exec_text_len);
-        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_EXEC_TEXT_HASH_MISMATCH));
-        close(fd);
-        return false;
-    }
     if (!noble_npkg_core_validate_symtab(sym_ptr, out->header.symtab_count,
-                                         out->header.exec_text_len, out->header.flags, err_out) ||
-        !noble_npkg_alloc_syms_from_buf_(sym_ptr, out->header.symtab_count, &out->syms, err_out)) {
-        munmap(map, (size_t)out->header.exec_text_len);
+                                         out->header.exec_text_len, out->header.flags, err_out)) {
         close(fd);
         return false;
     }
 
-    noble_npkg_exec_mmap_counter_++;
-    if (mprotect(map, (size_t)out->header.exec_text_len, PROT_READ | PROT_EXEC) != 0) {
-        munmap(map, (size_t)out->header.exec_text_len);
+    size_t exec_len = (size_t)out->header.exec_text_len;
+    void *map = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (map == MAP_FAILED) {
+        noble_npkg_set_err_(err_out, "E_MMAP_RW");
+        close(fd);
+        return false;
+    }
+    if (!noble_npkg_pread_exact_(fd, (uint8_t *)map, exec_len, (off_t)out->header.exec_text_off)) {
+        munmap(map, exec_len);
+        noble_npkg_set_err_(err_out, "E_PREAD");
+        close(fd);
+        return false;
+    }
+    close(fd);
+
+    uint8_t exec_hash[32];
+    noble_npkg_blake3((const uint8_t *)map, exec_len, exec_hash);
+    if (noble_npkg_memcmp_ct(exec_hash, out->header.exec_text_blake3, 32) != 0) {
+        munmap(map, exec_len);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_EXEC_TEXT_HASH_MISMATCH));
+        return false;
+    }
+    if (!noble_npkg_alloc_syms_from_buf_(sym_ptr, out->header.symtab_count, &out->syms, err_out)) {
+        munmap(map, exec_len);
+        return false;
+    }
+
+    noble_npkg_clear_icache_(map, exec_len);
+    noble_npkg_exec_mmap_inc_();
+    if (mprotect(map, exec_len, PROT_READ | PROT_EXEC) != 0) {
+        munmap(map, exec_len);
         free(out->syms);
         out->syms = NULL;
-        close(fd);
         noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
         return false;
     }
 
-    out->fd = fd;
+    out->fd = -1;
     out->sym_count = out->header.symtab_count;
     out->exec_map = map;
-    out->exec_map_len = (size_t)out->header.exec_text_len;
+    out->exec_map_len = exec_len;
     out->full_verified = false;
     return true;
 }
@@ -521,19 +640,48 @@ static NOBLE_NPKG_UNUSED uint32_t noble_npkg_detect_host_isa_caps(void) {
     uint32_t caps = NOBLE_NPKG_ISA_X86_64_BASELINE;
 #if defined(__GNUC__) || defined(__clang__)
     unsigned int max_leaf = __get_cpuid_max(0, NULL);
+    if (max_leaf >= 1u) {
+        unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+        if (__get_cpuid(1u, &eax, &ebx, &ecx, &edx)) {
+            bool hw_sse41 = (ecx & (1u << 19)) != 0u;
+            bool hw_sse42 = (ecx & (1u << 20)) != 0u;
+            bool hw_fma = (ecx & (1u << 12)) != 0u;
+            if (hw_sse41 && __builtin_cpu_supports("sse4.1")) {
+                caps |= NOBLE_NPKG_ISA_X86_64_SSE4_1;
+            }
+            if (hw_sse42 && __builtin_cpu_supports("sse4.2")) {
+                caps |= NOBLE_NPKG_ISA_X86_64_SSE4_1 | NOBLE_NPKG_ISA_X86_64_SSE4_2;
+            }
+            if (hw_fma && __builtin_cpu_supports("fma")) {
+                caps |= NOBLE_NPKG_ISA_X86_64_FMA;
+            }
+        }
+    }
     if (max_leaf >= 7u) {
         unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
         if (__get_cpuid_count(7u, 0u, &eax, &ebx, &ecx, &edx)) {
             bool hw_bmi1 = (ebx & (1u << 3)) != 0u;
             bool hw_avx2 = (ebx & (1u << 5)) != 0u;
+            bool hw_bmi2 = (ebx & (1u << 8)) != 0u;
             bool hw_avx512f = (ebx & (1u << 16)) != 0u;
+            bool hw_avx512dq = (ebx & (1u << 17)) != 0u;
+            bool hw_avx512bw = (ebx & (1u << 30)) != 0u;
             bool hw_avx512vl = (ebx & (1u << 31)) != 0u;
             if (hw_bmi1 && hw_avx2 && __builtin_cpu_supports("avx2")) {
                 caps |= NOBLE_NPKG_ISA_X86_64_AVX2;
+                if (hw_bmi2 && __builtin_cpu_supports("bmi2")) {
+                    caps |= NOBLE_NPKG_ISA_X86_64_BMI2;
+                }
                 if (hw_avx512f && hw_avx512vl &&
                     __builtin_cpu_supports("avx512f") &&
                     __builtin_cpu_supports("avx512vl")) {
                     caps |= NOBLE_NPKG_ISA_X86_64_AVX512VL;
+                    if (hw_avx512bw && __builtin_cpu_supports("avx512bw")) {
+                        caps |= NOBLE_NPKG_ISA_X86_64_AVX512BW;
+                    }
+                    if (hw_avx512dq && __builtin_cpu_supports("avx512dq")) {
+                        caps |= NOBLE_NPKG_ISA_X86_64_AVX512DQ;
+                    }
                 }
             }
         }
@@ -691,7 +839,8 @@ static void *noble_npkg_posix_port_map_rx_(void *ctx, const uint8_t *code_bytes,
         return NULL;
     }
     memcpy(mem, code_bytes, code_len);
-    noble_npkg_exec_mmap_counter_++;
+    noble_npkg_clear_icache_(mem, code_len);
+    noble_npkg_exec_mmap_inc_();
     if (mprotect(mem, code_len, PROT_READ | PROT_EXEC) != 0) {
         munmap(mem, code_len);
         noble_npkg_set_err_(err_out, "E_MPROTECT_RX");

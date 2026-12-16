@@ -11,6 +11,7 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read as _;
 
 use noble_pcc::cli::{cli_arg_val_checked, parse_opt_u64_checked};
 use noble_pcc::pqc_lms::{decode_hex, encode_hex};
@@ -43,6 +44,31 @@ pub const DEFAULT_MAX_STACK_BYTES: u64 = 4096;
 
 /// Default maximum Option B NDJSON export size (32 MiB).
 pub const DEFAULT_MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
+const MAX_NSSA_INPUT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_HINTS_JSON_BYTES: usize = 4 * 1024 * 1024;
+
+fn read_file_bounded(path: &str, max_bytes: usize, flag_label: &str) -> Result<Vec<u8>, WitnessCheckError> {
+    let file = fs::File::open(path)
+        .map_err(|e| werr("E_IO", format!("failed opening {flag_label} `{path}`: {e}")))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| werr("E_IO", format!("fstat failed for {flag_label} `{path}`: {e}")))?;
+    if !meta.is_file() {
+        return Err(werr("E_IO", format!("{flag_label} `{path}` must be a regular file")));
+    }
+    let mut buf = Vec::new();
+    let limit = (max_bytes as u64).saturating_add(1);
+    file.take(limit)
+        .read_to_end(&mut buf)
+        .map_err(|e| werr("E_IO", format!("failed reading {flag_label} `{path}`: {e}")))?;
+    if buf.len() > max_bytes {
+        return Err(werr(
+            "E_IO",
+            format!("{flag_label} `{path}` exceeds {max_bytes}-byte cap"),
+        ));
+    }
+    Ok(buf)
+}
 
 /// Sealed CLI / library verdict minted ONLY by [`certify_native_refine_from_inputs`]
 /// (`Serialize` ONLY — ZERO `Deserialize`, ZERO `Default`).
@@ -476,15 +502,14 @@ pub fn run_certify_native_refine_cli(
         .unwrap_or(DEFAULT_MAX_STACK_BYTES);
     let expected_bound_hex = opt_str("--expected-certified-bound-blake3")?;
 
-    let nssa_source = fs::read_to_string(&nssa_path)
-        .map_err(|e| werr("E_IO", format!("failed reading --nssa `{nssa_path}`: {e}")))?;
-    let hints_json = fs::read_to_string(&hints_path)
-        .map_err(|e| werr("E_IO", format!("failed reading --hints-json `{hints_path}`: {e}")))?;
+    let nssa_bytes = read_file_bounded(&nssa_path, MAX_NSSA_INPUT_BYTES, "--nssa")?;
+    let nssa_source = String::from_utf8(nssa_bytes)
+        .map_err(|e| werr("E_IO", format!("--nssa `{nssa_path}` is not valid UTF-8: {e}")))?;
+    let hints_bytes = read_file_bounded(&hints_path, MAX_HINTS_JSON_BYTES, "--hints-json")?;
+    let hints_json = String::from_utf8(hints_bytes)
+        .map_err(|e| werr("E_IO", format!("--hints-json `{hints_path}` is not valid UTF-8: {e}")))?;
     let export_bytes = match export_path {
-        Some(p) => Some(
-            fs::read(&p)
-                .map_err(|e| werr("E_IO", format!("failed reading --export-ndjson `{p}`: {e}")))?,
-        ),
+        Some(p) => Some(read_file_bounded(&p, DEFAULT_MAX_EXPORT_BYTES, "--export-ndjson")?),
         None => None,
     };
 

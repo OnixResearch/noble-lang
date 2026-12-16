@@ -475,12 +475,12 @@ pub open spec fn spec_a64_trampoline_valid(
         && insn1 == NSTO_A64_BRK0
 }
 
-/// Valid x86-64 inter-body gap byte (`0xCC` INT3 or `0x90` NOP).
+/// Valid x86-64 inter-body gap byte (`0xCC` INT3 or `0x90` NOP; both are permitted by NSTO v1 conformance).
 pub open spec fn spec_x86_gap_byte_valid(b: u8) -> bool {
     b == NSTO_X86_INT3 || b == NSTO_X86_NOP
 }
 
-/// Valid AArch64 4-byte inter-body gap instruction (`NOP` or `BRK #0`).
+/// Valid AArch64 4-byte inter-body gap instruction (`NOP` or `BRK #0`; both are permitted by NSTO v1 conformance).
 pub open spec fn spec_a64_gap_word_valid(code: Seq<u8>, off: int) -> bool {
     let w = spec_u32_le(code, off);
     w == NSTO_A64_NOP as int || w == NSTO_A64_BRK0 as int
@@ -502,7 +502,8 @@ pub open spec fn spec_a64_code_gap_valid(code: Seq<u8>, start: int, end: int) ->
             0 <= w < (end - start) / 4 ==> #[trigger] spec_a64_gap_word_valid(code, start + w * 4))
 }
 
-/// Exact validity predicate for a single 4 KiB-aligned W^X RX artifact base region.
+/// Exact validity predicate for a single 4 KiB-aligned W^X RX artifact base region,
+/// including overflow-free 4 KiB hardware W^X page rounding (`base + align_up_4k(code_len) <= u64::MAX`).
 pub open spec fn spec_base_region_valid(r: NstoBaseRegion) -> bool {
     r.base_addr > 0u64
         && (r.base_addr as int) % (NSTO_WX_PAGE_SIZE_4K as int) == 0
@@ -511,6 +512,7 @@ pub open spec fn spec_base_region_valid(r: NstoBaseRegion) -> bool {
         && r.entry_count <= NSTO_MAX_ENTRIES
         && spec_nsto_trampoline_end(r.entry_count as int) <= r.code_len as int
         && (r.base_addr as int) + (r.code_len as int) <= u64::MAX as int
+        && (r.base_addr as int) + spec_align_up_4k(r.code_len as int) <= u64::MAX as int
 }
 
 /// Exact byte-range disjointness between two W^X artifact regions.
@@ -1900,39 +1902,40 @@ pub fn validate_a64_code_gap(
 
 /// Verus-verified validator across ALL code gaps in `[tramp_end, code.len())`:
 /// leading gap, every inter-body gap, and trailing gap (zero unverified code bytes).
+///
+/// Fully fail-closed at runtime with checked arithmetic and bounds validation so
+/// safety never relies on erased Verus `requires`.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
-        requires
-            spec_nsto_entry_table_valid(
-                entries@,
-                (entries@.len() * (NSTO_TRAMPOLINE_STRIDE as int)) as u64,
-                code@.len() as u64,
-                isa_wire_id,
-            ),
         ensures
             res.is_ok() ==> ({
                 let tramp_end = entries@.len() * (NSTO_TRAMPOLINE_STRIDE as int);
                 let last_end = (entries@.last().body_offset as int) + (entries@.last().body_len as int);
-                if isa_wire_id == NSTO_ISA_X86_64_BASELINE {
-                    spec_x86_code_gap_valid(code@, tramp_end, entries@[0].body_offset as int)
-                        && spec_x86_code_gap_valid(code@, last_end, code@.len() as int)
-                        && (forall|k: int, k1: int|
-                            0 <= k && k1 == k + 1 && k1 < entries@.len() ==> spec_x86_code_gap_valid(
-                                code@,
-                                ((#[trigger] entries@[k]).body_offset as int) + (entries@[k].body_len as int),
-                                (#[trigger] entries@[k1]).body_offset as int,
-                            ))
-                } else {
-                    spec_a64_code_gap_valid(code@, tramp_end, entries@[0].body_offset as int)
-                        && spec_a64_code_gap_valid(code@, last_end, code@.len() as int)
-                        && (forall|k: int, k1: int|
-                            0 <= k && k1 == k + 1 && k1 < entries@.len() ==> spec_a64_code_gap_valid(
-                                code@,
-                                ((#[trigger] entries@[k]).body_offset as int) + (entries@[k].body_len as int),
-                                (#[trigger] entries@[k1]).body_offset as int,
-                            ))
-                }
+                spec_nsto_isa_valid(isa_wire_id)
+                    && 1 <= entries@.len()
+                    && entries@.len() <= NSTO_MAX_ENTRIES as int
+                    && tramp_end <= code@.len()
+                    && last_end <= code@.len()
+                    && if isa_wire_id == NSTO_ISA_X86_64_BASELINE {
+                        spec_x86_code_gap_valid(code@, tramp_end, entries@[0].body_offset as int)
+                            && spec_x86_code_gap_valid(code@, last_end, code@.len() as int)
+                            && (forall|k: int, k1: int|
+                                0 <= k && k1 == k + 1 && k1 < entries@.len() ==> spec_x86_code_gap_valid(
+                                    code@,
+                                    ((#[trigger] entries@[k]).body_offset as int) + (entries@[k].body_len as int),
+                                    (#[trigger] entries@[k1]).body_offset as int,
+                                ))
+                    } else {
+                        spec_a64_code_gap_valid(code@, tramp_end, entries@[0].body_offset as int)
+                            && spec_a64_code_gap_valid(code@, last_end, code@.len() as int)
+                            && (forall|k: int, k1: int|
+                                0 <= k && k1 == k + 1 && k1 < entries@.len() ==> spec_a64_code_gap_valid(
+                                    code@,
+                                    ((#[trigger] entries@[k]).body_offset as int) + (entries@[k].body_len as int),
+                                    (#[trigger] entries@[k1]).body_offset as int,
+                                ))
+                    }
             }),
     )
 )]
@@ -1941,19 +1944,31 @@ pub fn validate_nsto_code_gaps(
     entries: &[NstoEntryRecord],
     isa_wire_id: u32,
 ) -> Result<(), NstoCoreError> {
-    let tramp_end = entries.len() * (NSTO_TRAMPOLINE_STRIDE as usize);
+    if isa_wire_id != NSTO_ISA_X86_64_BASELINE && isa_wire_id != NSTO_ISA_AARCH64_NEON {
+        return Err(NstoCoreError::UnsupportedIsa);
+    }
+    if entries.len() == 0usize {
+        return Err(NstoCoreError::ZeroEntries);
+    }
+    if entries.len() > NSTO_MAX_ENTRIES as usize {
+        return Err(NstoCoreError::EntryCountExceedsMax);
+    }
+    let tramp_end = match entries.len().checked_mul(NSTO_TRAMPOLINE_STRIDE as usize) {
+        Some(v) => v,
+        None => return Err(NstoCoreError::LayoutOverflow),
+    };
+    if tramp_end > code.len() {
+        return Err(NstoCoreError::CodeTooShortForTrampolines);
+    }
     let mut prev_end: usize = tramp_end;
     let mut i: usize = 0;
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
-            spec_nsto_entry_table_valid(
-                entries@,
-                (entries@.len() * (NSTO_TRAMPOLINE_STRIDE as int)) as u64,
-                code@.len() as u64,
-                isa_wire_id,
-            ),
+            spec_nsto_isa_valid(isa_wire_id),
+            1 <= entries.len() <= NSTO_MAX_ENTRIES as int,
             tramp_end == entries.len() * (NSTO_TRAMPOLINE_STRIDE as int),
+            tramp_end <= code.len(),
             i <= entries.len(),
             prev_end <= code.len(),
             i == 0 ==> prev_end == tramp_end,
@@ -1987,28 +2002,23 @@ pub fn validate_nsto_code_gaps(
     ))]
     while i < entries.len() {
         let e = entries[i];
-        #[cfg(verus_keep_ghost)]
-        proof! {
-            assert(spec_nsto_entry_standalone_valid(
-                entries@[i as int],
-                i as u32,
-                (entries@.len() * (NSTO_TRAMPOLINE_STRIDE as int)) as u64,
-                code@.len() as u64,
-                isa_wire_id,
-            ));
-            if i > 0 {
-                assert(((entries@[(i - 1) as int]).body_offset as int)
-                    + (entries@[(i - 1) as int].body_len as int)
-                    <= entries@[i as int].body_offset as int);
-            }
-        }
         let body_off = e.body_offset as usize;
+        if body_off < prev_end {
+            return Err(NstoCoreError::BodyOrderOrOverlap);
+        }
+        let body_end = match body_off.checked_add(e.body_len as usize) {
+            Some(v) => v,
+            None => return Err(NstoCoreError::BodyOutOfBounds),
+        };
+        if body_end > code.len() {
+            return Err(NstoCoreError::BodyOutOfBounds);
+        }
         if isa_wire_id == NSTO_ISA_X86_64_BASELINE {
             validate_x86_code_gap(code, prev_end, body_off)?;
         } else {
             validate_a64_code_gap(code, prev_end, body_off)?;
         }
-        prev_end = body_off + (e.body_len as usize);
+        prev_end = body_end;
         i = i + 1;
     }
 
@@ -2018,6 +2028,27 @@ pub fn validate_nsto_code_gaps(
         validate_a64_code_gap(code, prev_end, code.len())?;
     }
     Ok(())
+}
+
+/// Checked 4 KiB hardware W^X page align-up helper for `validate_base_region`.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match res {
+                Ok(a) => a as int == spec_align_up_4k(v as int) && a >= v && a % 4096 == 0,
+                Err(NstoCoreError::BaseRegionOverflow) => spec_align_up_4k(v as int) > u64::MAX as int,
+                Err(_) => false,
+            },
+    )
+)]
+fn align_up_4k_u64(v: u64) -> Result<u64, NstoCoreError> {
+    let added = match v.checked_add(NSTO_WX_PAGE_SIZE_4K - 1u64) {
+        Some(x) => x,
+        None => return Err(NstoCoreError::BaseRegionOverflow),
+    };
+    let q = added / NSTO_WX_PAGE_SIZE_4K;
+    Ok(q * NSTO_WX_PAGE_SIZE_4K)
 }
 
 /// Verus-verified single W^X RX artifact base region geometry validator.
@@ -2055,6 +2086,10 @@ pub fn validate_base_region(region: NstoBaseRegion) -> Result<u64, NstoCoreError
     let tramp_end: u64 = (region.entry_count as u64) * 8u64;
     if region.code_len < tramp_end {
         return Err(NstoCoreError::CodeTooShortForTrampolines);
+    }
+    let aligned_len = align_up_4k_u64(region.code_len)?;
+    if region.base_addr.checked_add(aligned_len).is_none() {
+        return Err(NstoCoreError::BaseRegionOverflow);
     }
     match region.base_addr.checked_add(region.code_len) {
         Some(end) => Ok(end),
@@ -2150,19 +2185,20 @@ pub fn validate_base_table_disjoint_wx(
 
 /// Verus-verified `O(1)` slot address resolver `base[dep_idx] + slot_idx * 8`.
 ///
+/// Fully fail-closed at runtime with checked arithmetic and region bounds validation
+/// so runtime safety never relies on erased Verus `requires`.
 /// Proves the resolved 8-byte trampoline slot `[addr, addr + 8)` lies strictly inside
 /// `[regions[dep_idx].base_addr, regions[dep_idx].base_addr + regions[dep_idx].code_len)`.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
-        requires
-            spec_base_table_disjoint_wx(regions@),
         ensures
             match res {
                 Ok(addr) => {
                     dep_idx < regions@.len()
                         && slot_idx < regions@[dep_idx as int].entry_count
                         && addr as int == (regions@[dep_idx as int].base_addr as int) + (slot_idx as int) * 8
+                        && (addr as int) + 8 <= u64::MAX as int
                         && (addr as int) + 8
                             <= (regions@[dep_idx as int].base_addr as int)
                                 + (regions@[dep_idx as int].code_len as int)
@@ -2170,6 +2206,11 @@ pub fn validate_base_table_disjoint_wx(
                 Err(NstoCoreError::InvalidBaseSlotIndex) => dep_idx >= regions@.len(),
                 Err(NstoCoreError::InvalidEntrySlotIndex) => {
                     dep_idx < regions@.len() && slot_idx >= regions@[dep_idx as int].entry_count
+                },
+                Err(NstoCoreError::SlotAddressOverflow) => {
+                    dep_idx < regions@.len()
+                        && slot_idx < regions@[dep_idx as int].entry_count
+                        && !spec_base_region_valid(regions@[dep_idx as int])
                 },
                 Err(_) => false,
             },
@@ -2187,12 +2228,25 @@ pub fn resolve_base_table_slot_addr(
     if slot_idx >= r.entry_count {
         return Err(NstoCoreError::InvalidEntrySlotIndex);
     }
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        lemma_base_slot_addr_in_region(r, slot_idx);
+    let slot_off = match (slot_idx as u64).checked_mul(NSTO_TRAMPOLINE_STRIDE as u64) {
+        Some(v) => v,
+        None => return Err(NstoCoreError::SlotAddressOverflow),
+    };
+    let slot_end_off = match slot_off.checked_add(NSTO_TRAMPOLINE_STRIDE as u64) {
+        Some(v) => v,
+        None => return Err(NstoCoreError::SlotAddressOverflow),
+    };
+    if slot_end_off > r.code_len {
+        return Err(NstoCoreError::SlotAddressOverflow);
     }
-    let slot_off: u64 = (slot_idx as u64) * (NSTO_TRAMPOLINE_STRIDE as u64);
-    Ok(r.base_addr + slot_off)
+    let addr = match r.base_addr.checked_add(slot_off) {
+        Some(v) => v,
+        None => return Err(NstoCoreError::SlotAddressOverflow),
+    };
+    if addr.checked_add(NSTO_TRAMPOLINE_STRIDE as u64).is_none() {
+        return Err(NstoCoreError::SlotAddressOverflow);
+    }
+    Ok(addr)
 }
 
 /// Verus-verified single-slot hot-swap monotone subsumption checker (`new_entry ⊑ old_entry`).

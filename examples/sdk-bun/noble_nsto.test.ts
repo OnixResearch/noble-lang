@@ -306,7 +306,13 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
       expect(swapped.entryCount).toBe(3);
       expect(tbl.mmapAllocCount).toBe(2);
       expect(tbl.hotswapCount).toBe(1);
+      expect(tbl.retiredSlabCount).toBe(1);
       expect(Buffer.from(tbl.tableBlake3()).equals(Buffer.from(digestBefore))).toBe(false);
+
+      // Previously bound v1 handle MUST remain valid (no immediate munmap UAF!) until drained.
+      expect(fnXorV1.native(10, 3)).toBe(((10 ^ 3) + 1) >>> 0);
+      expect(tbl.retireOldSlabs()).toBe(1);
+      expect(tbl.retiredSlabCount).toBe(0);
 
       const baseV2 = tbl.getBaseAddr(depIdx);
       const fnAddV2 = new CFunction({

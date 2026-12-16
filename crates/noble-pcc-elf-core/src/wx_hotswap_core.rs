@@ -139,12 +139,16 @@ pub open spec fn spec_wx_seal_ok(
     admission_ok: bool,
     bytes_hash_matched: bool,
 ) -> bool {
-    slot.perm == PagePermState::RwNx && admission_ok && bytes_hash_matched
+    slot.perm == PagePermState::RwNx
+        && spec_wx_slot_geometry_valid(slot.base_vaddr, slot.num_pages, slot.code_len)
+        && admission_ok
+        && bytes_hash_matched
 }
 
 /// Exact execution eligibility predicate for [`wx_can_execute`].
 pub open spec fn spec_wx_can_execute(slot: WxPageSlot) -> bool {
     slot.perm == PagePermState::RxClean
+        && spec_wx_slot_geometry_valid(slot.base_vaddr, slot.num_pages, slot.code_len)
         && slot.admission_verified
         && slot.bytes_hash_matched
         && slot.tlb_flushed
@@ -420,11 +424,38 @@ fn check_perm_is_rx_clean(perm: PagePermState) -> Result<(), WxHotswapError> {
                 Err(WxHotswapError::InvalidPermissionState) => {
                     slot.perm == PagePermState::Unmapped || slot.perm == PagePermState::RxClean
                 },
+                Err(WxHotswapError::NullBaseVaddr)
+                | Err(WxHotswapError::UnalignedBaseVaddr)
+                | Err(WxHotswapError::ZeroPages)
+                | Err(WxHotswapError::EmptyCode)
+                | Err(WxHotswapError::RangeSizeOverflow)
+                | Err(WxHotswapError::RangeEndOverflow)
+                | Err(WxHotswapError::CodeExceedsPages) => {
+                    slot.perm == PagePermState::RwNx
+                        && !spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
+                },
                 Err(WxHotswapError::AdmissionNotVerified) => {
-                    slot.perm == PagePermState::RwNx && !admission_ok
+                    slot.perm == PagePermState::RwNx
+                        && spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
+                        && !admission_ok
                 },
                 Err(WxHotswapError::BytesHashMismatch) => {
-                    slot.perm == PagePermState::RwNx && admission_ok && !bytes_hash_matched
+                    slot.perm == PagePermState::RwNx
+                        && spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
+                        && admission_ok
+                        && !bytes_hash_matched
                 },
                 Err(_) => false,
             },
@@ -449,6 +480,10 @@ pub fn wx_seal_rx_after_verify(
         Ok(()) => {},
         Err(e) => return Err(e),
     }
+    match validate_wx_slot_geometry(slot.base_vaddr, slot.num_pages, slot.code_len) {
+        Ok(_end_vaddr) => {},
+        Err(e) => return Err(e),
+    }
     if !admission_ok {
         return Err(WxHotswapError::AdmissionNotVerified);
     }
@@ -470,16 +505,24 @@ pub fn wx_seal_rx_after_verify(
 /// Records hardware TLB / instruction-cache synchronization (`invlpg`/CR3/`ISB`/`FENCE.I`)
 /// after sealing a slot to `RxClean`.
 ///
-/// Proves `Ok(flushed)` IFF `slot.perm == PagePermState::RxClean`, setting `tlb_flushed = true`
-/// while preserving all geometry, generation, and verification fields verbatim.
+/// Proves `Ok(flushed)` IFF `slot.perm == PagePermState::RxClean` and slot geometry is valid,
+/// setting `tlb_flushed = true` while preserving all geometry, generation, and verification fields.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
         ensures
-            res.is_ok() <==> (slot.perm == PagePermState::RxClean),
+            res.is_ok() <==> (
+                slot.perm == PagePermState::RxClean
+                    && spec_wx_slot_geometry_valid(slot.base_vaddr, slot.num_pages, slot.code_len)
+            ),
             match res {
                 Ok(flushed) => {
                     slot.perm == PagePermState::RxClean
+                        && spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
                         && flushed.base_vaddr == slot.base_vaddr
                         && flushed.num_pages == slot.num_pages
                         && flushed.code_len == slot.code_len
@@ -493,6 +536,20 @@ pub fn wx_seal_rx_after_verify(
                 Err(WxHotswapError::SlotRevoked) => slot.perm == PagePermState::Revoked,
                 Err(WxHotswapError::InvalidPermissionState) => {
                     slot.perm == PagePermState::Unmapped || slot.perm == PagePermState::RwNx
+                },
+                Err(WxHotswapError::NullBaseVaddr)
+                | Err(WxHotswapError::UnalignedBaseVaddr)
+                | Err(WxHotswapError::ZeroPages)
+                | Err(WxHotswapError::EmptyCode)
+                | Err(WxHotswapError::RangeSizeOverflow)
+                | Err(WxHotswapError::RangeEndOverflow)
+                | Err(WxHotswapError::CodeExceedsPages) => {
+                    slot.perm == PagePermState::RxClean
+                        && !spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
                 },
                 Err(_) => false,
             },
@@ -511,6 +568,10 @@ pub fn wx_mark_tlb_flushed(slot: WxPageSlot) -> Result<WxPageSlot, WxHotswapErro
     } = slot;
     match check_perm_is_rx_clean(slot.perm) {
         Ok(()) => {},
+        Err(e) => return Err(e),
+    }
+    match validate_wx_slot_geometry(slot.base_vaddr, slot.num_pages, slot.code_len) {
+        Ok(_end_vaddr) => {},
         Err(e) => return Err(e),
     }
     Ok(WxPageSlot {
@@ -673,16 +734,46 @@ pub fn wx_commit_hotswap(
                 Err(WxHotswapError::InvalidPermissionState) => {
                     slot.perm == PagePermState::Unmapped || slot.perm == PagePermState::RwNx
                 },
+                Err(WxHotswapError::NullBaseVaddr)
+                | Err(WxHotswapError::UnalignedBaseVaddr)
+                | Err(WxHotswapError::ZeroPages)
+                | Err(WxHotswapError::EmptyCode)
+                | Err(WxHotswapError::RangeSizeOverflow)
+                | Err(WxHotswapError::RangeEndOverflow)
+                | Err(WxHotswapError::CodeExceedsPages) => {
+                    slot.perm == PagePermState::RxClean
+                        && !spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
+                },
                 Err(WxHotswapError::AdmissionNotVerified) => {
-                    slot.perm == PagePermState::RxClean && !slot.admission_verified
+                    slot.perm == PagePermState::RxClean
+                        && spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
+                        && !slot.admission_verified
                 },
                 Err(WxHotswapError::BytesHashMismatch) => {
                     slot.perm == PagePermState::RxClean
+                        && spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
                         && slot.admission_verified
                         && !slot.bytes_hash_matched
                 },
                 Err(WxHotswapError::TlbNotFlushed) => {
                     slot.perm == PagePermState::RxClean
+                        && spec_wx_slot_geometry_valid(
+                            slot.base_vaddr,
+                            slot.num_pages,
+                            slot.code_len,
+                        )
                         && slot.admission_verified
                         && slot.bytes_hash_matched
                         && !slot.tlb_flushed
@@ -704,6 +795,10 @@ pub fn wx_can_execute(slot: WxPageSlot) -> Result<(), WxHotswapError> {
     } = slot;
     match check_perm_is_rx_clean(slot.perm) {
         Ok(()) => {},
+        Err(e) => return Err(e),
+    }
+    match validate_wx_slot_geometry(slot.base_vaddr, slot.num_pages, slot.code_len) {
+        Ok(_end_vaddr) => {},
         Err(e) => return Err(e),
     }
     if !slot.admission_verified {

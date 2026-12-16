@@ -46,6 +46,10 @@ pub const ARENA_FLAG_WRITE: u32 = 1 << 1;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const ARENA_FLAG_EXEC: u32 = 1 << 2;
 
+/// Bitmask of all defined arena memory permission flags (`R | W | X` = `0x07`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const ARENA_FLAG_ALL: u32 = ARENA_FLAG_READ | ARENA_FLAG_WRITE | ARENA_FLAG_EXEC;
+
 /// Hardware 4 KiB page alignment granularity for arena bases and lengths.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PAGE_SIZE_4K: u64 = 4096;
@@ -112,6 +116,7 @@ pub enum CapArenaError {
     NullOrZeroArena,
     UnalignedArena,
     ArenaOverflow,
+    InvalidArenaFlags,
     ArenaWxViolation,
     ArenaOverlap,
     InvalidArenaIndex,
@@ -121,6 +126,7 @@ pub enum CapArenaError {
     GenerationMismatch,
     InsufficientRights,
     InvalidRightsMask,
+    CapWxViolation,
     DuplicateSchemeBinding,
     SchemeNotBound,
 }
@@ -131,6 +137,11 @@ verus! {
 /// True iff `rights` contains no undefined bits outside `CAP_RIGHT_ALL`.
 pub open spec fn spec_valid_rights(rights: u32) -> bool {
     (rights & !CAP_RIGHT_ALL) == 0u32
+}
+
+/// True iff `rights` does not simultaneously grant WRITE and EXEC (strict capability W^X).
+pub open spec fn spec_wx_safe_rights(rights: u32) -> bool {
+    (rights & CAP_RIGHT_WRITE) == 0u32 || (rights & CAP_RIGHT_EXEC) == 0u32
 }
 
 /// True iff `addr` lies in the half-open physical byte range `[a.base, a.base + a.len)`.
@@ -145,13 +156,14 @@ pub open spec fn spec_arenas_disjoint(a: ArenaDescriptor, b: ArenaDescriptor) ->
 }
 
 /// Complete single-arena validity predicate: non-null, non-empty, 4 KiB page-aligned
-/// base and length, non-wrapping in `u64`, and strict W^X (`!(W && X)`).
+/// base and length, non-wrapping in `u64`, zero unknown flag bits, and strict W^X (`!(W && X)`).
 pub open spec fn spec_valid_arena(a: ArenaDescriptor) -> bool {
     a.base > 0u64
         && a.len > 0u64
         && (a.base as int) % (PAGE_SIZE_4K as int) == 0
         && (a.len as int) % (PAGE_SIZE_4K as int) == 0
         && (a.base as int) + (a.len as int) <= u64::MAX as int
+        && (a.flags & !ARENA_FLAG_ALL) == 0u32
         && ((a.flags & ARENA_FLAG_WRITE) == 0u32 || (a.flags & ARENA_FLAG_EXEC) == 0u32)
 }
 
@@ -183,10 +195,13 @@ pub open spec fn spec_cap_lookup_valid(
     required_rights: u32,
 ) -> bool {
     spec_valid_rights(required_rights)
+        && spec_wx_safe_rights(required_rights)
         && (handle.slot as int) < table.len()
         && table[handle.slot as int].active
         && table[handle.slot as int].gen == handle.gen
         && table[handle.slot as int].owner_sip == caller_sip
+        && spec_valid_rights(table[handle.slot as int].rights)
+        && spec_wx_safe_rights(table[handle.slot as int].rights)
         && (table[handle.slot as int].rights & required_rights) == required_rights
         && (handle.rights & required_rights) == required_rights
 }
@@ -199,6 +214,24 @@ pub open spec fn spec_scheme_registry_unique(bindings: Seq<SchemeBinding>) -> bo
             && bindings[i].active
             && bindings[j].active
             ==> bindings[i].scheme != bindings[j].scheme
+}
+
+/// Complete consistency predicate binding every active scheme provider to an active
+/// capability slot owned by `provider_sip` with valid W^X rights carrying `CAP_RIGHT_SCHEME_BIND`.
+pub open spec fn spec_cap_and_scheme_consistent(
+    table: Seq<CapEntry>,
+    bindings: Seq<SchemeBinding>,
+) -> bool {
+    spec_scheme_registry_unique(bindings)
+        && (forall|i: int| #![trigger bindings[i]]
+            0 <= i < bindings.len() && bindings[i].active ==> (
+                (bindings[i].cap_slot as int) < table.len()
+                    && table[bindings[i].cap_slot as int].active
+                    && table[bindings[i].cap_slot as int].owner_sip == bindings[i].provider_sip
+                    && spec_valid_rights(table[bindings[i].cap_slot as int].rights)
+                    && spec_wx_safe_rights(table[bindings[i].cap_slot as int].rights)
+                    && (table[bindings[i].cap_slot as int].rights & CAP_RIGHT_SCHEME_BIND) != 0u32
+            ))
 }
 
 /// Instantiates pairwise disjointness from `spec_valid_disjoint_arena_table`.
@@ -512,10 +545,12 @@ pub proof fn lemma_transfer_preserves_arena_count(
 } // verus!
 
 /// Monotonically attenuates `parent_rights` by `mask`, rejecting any unknown
-/// bit outside [`CAP_RIGHT_ALL`] with [`CapArenaError::InvalidRightsMask`].
+/// bit outside [`CAP_RIGHT_ALL`] with [`CapArenaError::InvalidRightsMask`] and
+/// rejecting simultaneous `CAP_RIGHT_WRITE | CAP_RIGHT_EXEC` with [`CapArenaError::CapWxViolation`].
 ///
-/// Proves strict non-escalation: the resulting rights bitmask is a bitwise subset
-/// of `parent_rights`, of `mask`, and of `CAP_RIGHT_ALL`.
+/// Proves strict non-escalation and capability W^X: the resulting rights bitmask
+/// is a bitwise subset of `parent_rights`, of `mask`, and of `CAP_RIGHT_ALL`, and
+/// never grants both WRITE and EXEC.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -524,28 +559,43 @@ pub proof fn lemma_transfer_preserves_arena_count(
                 Ok(child) => {
                     spec_valid_rights(parent_rights)
                         && spec_valid_rights(mask)
+                        && spec_wx_safe_rights(parent_rights & mask)
                         && child == (parent_rights & mask)
                         && (child & !parent_rights) == 0u32
                         && (child & !mask) == 0u32
                         && (child & !CAP_RIGHT_ALL) == 0u32
+                        && spec_wx_safe_rights(child)
                 },
                 Err(CapArenaError::InvalidRightsMask) => {
                     !spec_valid_rights(parent_rights) || !spec_valid_rights(mask)
                 },
+                Err(CapArenaError::CapWxViolation) => {
+                    spec_valid_rights(parent_rights)
+                        && spec_valid_rights(mask)
+                        && !spec_wx_safe_rights(parent_rights & mask)
+                },
                 Err(_) => false,
             },
-            res.is_ok() <==> (spec_valid_rights(parent_rights) && spec_valid_rights(mask)),
+            res.is_ok() <==> (
+                spec_valid_rights(parent_rights)
+                    && spec_valid_rights(mask)
+                    && spec_wx_safe_rights(parent_rights & mask)
+            ),
     )
 )]
 pub fn attenuate_rights(parent_rights: u32, mask: u32) -> Result<u32, CapArenaError> {
     if (parent_rights & !CAP_RIGHT_ALL) != 0 || (mask & !CAP_RIGHT_ALL) != 0 {
         return Err(CapArenaError::InvalidRightsMask);
     }
+    let child = parent_rights & mask;
+    if (child & CAP_RIGHT_WRITE) != 0 && (child & CAP_RIGHT_EXEC) != 0 {
+        return Err(CapArenaError::CapWxViolation);
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_attenuate_rights_monotone(parent_rights, mask, CAP_RIGHT_ALL);
     }
-    Ok(parent_rights & mask)
+    Ok(child)
 }
 
 /// Validates an arena table for non-null/non-zero extents, 4 KiB page alignment,
@@ -571,6 +621,7 @@ pub fn attenuate_rights(parent_rights: u32, mask: u32) -> Result<u32, CapArenaEr
                 Err(CapArenaError::NullOrZeroArena)
                 | Err(CapArenaError::UnalignedArena)
                 | Err(CapArenaError::ArenaOverflow)
+                | Err(CapArenaError::InvalidArenaFlags)
                 | Err(CapArenaError::ArenaWxViolation)
                 | Err(CapArenaError::ArenaOverlap) => !spec_valid_disjoint_arena_table(arenas@),
                 Err(_) => false,
@@ -600,6 +651,9 @@ pub fn validate_arena_table_disjoint(arenas: &[ArenaDescriptor]) -> Result<(), C
         }
         if a.base.checked_add(a.len).is_none() {
             return Err(CapArenaError::ArenaOverflow);
+        }
+        if (a.flags & !ARENA_FLAG_ALL) != 0 {
+            return Err(CapArenaError::InvalidArenaFlags);
         }
         if (a.flags & ARENA_FLAG_WRITE) != 0 && (a.flags & ARENA_FLAG_EXEC) != 0 {
             return Err(CapArenaError::ArenaWxViolation);
@@ -806,24 +860,48 @@ pub fn transfer_arena_ownership(
                     spec_cap_lookup_valid(table@, handle, caller_sip, required_rights)
                         && entry == table[handle.slot as int]
                 },
-                Err(CapArenaError::InvalidRightsMask) => !spec_valid_rights(required_rights),
+                Err(CapArenaError::InvalidRightsMask) => {
+                    !spec_valid_rights(required_rights)
+                        || (spec_valid_rights(required_rights)
+                            && spec_wx_safe_rights(required_rights)
+                            && (handle.slot as int) < table.len()
+                            && table[handle.slot as int].active
+                            && table[handle.slot as int].gen == handle.gen
+                            && table[handle.slot as int].owner_sip == caller_sip
+                            && !spec_valid_rights(table[handle.slot as int].rights))
+                },
+                Err(CapArenaError::CapWxViolation) => {
+                    (spec_valid_rights(required_rights) && !spec_wx_safe_rights(required_rights))
+                        || (spec_valid_rights(required_rights)
+                            && spec_wx_safe_rights(required_rights)
+                            && (handle.slot as int) < table.len()
+                            && table[handle.slot as int].active
+                            && table[handle.slot as int].gen == handle.gen
+                            && table[handle.slot as int].owner_sip == caller_sip
+                            && spec_valid_rights(table[handle.slot as int].rights)
+                            && !spec_wx_safe_rights(table[handle.slot as int].rights))
+                },
                 Err(CapArenaError::InvalidCapSlot) => {
                     spec_valid_rights(required_rights)
+                        && spec_wx_safe_rights(required_rights)
                         && (handle.slot as int) >= table.len()
                 },
                 Err(CapArenaError::InactiveCap) => {
                     spec_valid_rights(required_rights)
+                        && spec_wx_safe_rights(required_rights)
                         && (handle.slot as int) < table.len()
                         && !table[handle.slot as int].active
                 },
                 Err(CapArenaError::GenerationMismatch) => {
                     spec_valid_rights(required_rights)
+                        && spec_wx_safe_rights(required_rights)
                         && (handle.slot as int) < table.len()
                         && table[handle.slot as int].active
                         && table[handle.slot as int].gen != handle.gen
                 },
                 Err(CapArenaError::NotArenaOwner) => {
                     spec_valid_rights(required_rights)
+                        && spec_wx_safe_rights(required_rights)
                         && (handle.slot as int) < table.len()
                         && table[handle.slot as int].active
                         && table[handle.slot as int].gen == handle.gen
@@ -831,10 +909,13 @@ pub fn transfer_arena_ownership(
                 },
                 Err(CapArenaError::InsufficientRights) => {
                     spec_valid_rights(required_rights)
+                        && spec_wx_safe_rights(required_rights)
                         && (handle.slot as int) < table.len()
                         && table[handle.slot as int].active
                         && table[handle.slot as int].gen == handle.gen
                         && table[handle.slot as int].owner_sip == caller_sip
+                        && spec_valid_rights(table[handle.slot as int].rights)
+                        && spec_wx_safe_rights(table[handle.slot as int].rights)
                         && ((table[handle.slot as int].rights & required_rights) != required_rights
                             || (handle.rights & required_rights) != required_rights)
                 },
@@ -851,6 +932,9 @@ pub fn lookup_cap_handle(
     if (required_rights & !CAP_RIGHT_ALL) != 0 {
         return Err(CapArenaError::InvalidRightsMask);
     }
+    if (required_rights & CAP_RIGHT_WRITE) != 0 && (required_rights & CAP_RIGHT_EXEC) != 0 {
+        return Err(CapArenaError::CapWxViolation);
+    }
     let slot = handle.slot as usize;
     if slot >= table.len() {
         return Err(CapArenaError::InvalidCapSlot);
@@ -864,6 +948,12 @@ pub fn lookup_cap_handle(
     }
     if entry.owner_sip != caller_sip {
         return Err(CapArenaError::NotArenaOwner);
+    }
+    if (entry.rights & !CAP_RIGHT_ALL) != 0 {
+        return Err(CapArenaError::InvalidRightsMask);
+    }
+    if (entry.rights & CAP_RIGHT_WRITE) != 0 && (entry.rights & CAP_RIGHT_EXEC) != 0 {
+        return Err(CapArenaError::CapWxViolation);
     }
     if (entry.rights & required_rights) != required_rights
         || (handle.rights & required_rights) != required_rights
@@ -908,6 +998,7 @@ fn lookup_delegate_src(
                         && (child_rights & !src_handle_rights) == 0u32
                         && (child_rights & !rights_mask) == 0u32
                         && (child_rights & !CAP_RIGHT_ALL) == 0u32
+                        && spec_wx_safe_rights(child_rights)
                 },
                 Err(_) => true,
             },
@@ -1060,6 +1151,7 @@ proof fn lemma_delegate_stale_handles_invalid(
                 Ok(new_handle) => {
                     (new_handle.rights & !rights_mask) == 0u32
                         && (new_handle.rights & !CAP_RIGHT_ALL) == 0u32
+                        && spec_wx_safe_rights(new_handle.rights)
                 },
                 Err(_) => true,
             },
@@ -1142,6 +1234,81 @@ pub fn delegate_cap_handle(
         lemma_delegate_stale_handles_invalid(table@, dst_slot as int, dst_old.gen, new_handle);
     }
     Ok(new_handle)
+}
+
+/// Revokes an active capability slot owned by `caller_sip` matching `handle.gen`,
+/// strictly incrementing `table[slot].gen` by `+1` and clearing `active`, `owner_sip`,
+/// `arena_id`, and `rights` so no existing or stale handle to `handle.slot` can ever
+/// validate again.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            final(table).len() == old(table).len(),
+            match res {
+                Ok(new_gen) => {
+                    (handle.slot as int) < old(table).len()
+                        && old(table)[handle.slot as int].active
+                        && old(table)[handle.slot as int].gen == handle.gen
+                        && old(table)[handle.slot as int].owner_sip == caller_sip
+                        && old(table)[handle.slot as int].gen < u32::MAX
+                        && new_gen == old(table)[handle.slot as int].gen + 1
+                        && !final(table)[handle.slot as int].active
+                        && final(table)[handle.slot as int].gen == new_gen
+                        && final(table)[handle.slot as int].owner_sip == 0u16
+                        && final(table)[handle.slot as int].arena_id == 0u16
+                        && final(table)[handle.slot as int].rights == 0u32
+                        && (forall|k: int|
+                            0 <= k < final(table).len() && k != handle.slot as int
+                                ==> final(table)[k] == old(table)[k])
+                        && (forall|h: CapHandle, sip: u16, req: u32|
+                            h.slot == handle.slot
+                                ==> !#[trigger] spec_cap_lookup_valid(final(table)@, h, sip, req))
+                },
+                Err(_) => final(table)@ == old(table)@,
+            },
+    )
+)]
+pub fn revoke_cap_handle(
+    table: &mut [CapEntry],
+    handle: CapHandle,
+    caller_sip: u16,
+) -> Result<u32, CapArenaError> {
+    let slot = handle.slot as usize;
+    if slot >= table.len() {
+        return Err(CapArenaError::InvalidCapSlot);
+    }
+    let entry = table[slot];
+    if !entry.active {
+        return Err(CapArenaError::InactiveCap);
+    }
+    if entry.gen != handle.gen {
+        return Err(CapArenaError::GenerationMismatch);
+    }
+    if entry.owner_sip != caller_sip {
+        return Err(CapArenaError::NotArenaOwner);
+    }
+    let new_gen = match checked_inc_gen(entry.gen) {
+        Some(g) => g,
+        None => return Err(CapArenaError::GenerationMismatch),
+    };
+    table[slot] = CapEntry {
+        active: false,
+        gen: new_gen,
+        owner_sip: 0,
+        arena_id: 0,
+        rights: 0,
+    };
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert forall|h: CapHandle, sip: u16, req: u32|
+            h.slot == handle.slot
+            implies !#[trigger] spec_cap_lookup_valid(table@, h, sip, req) by {
+            assert((h.slot as int) == slot as int);
+            assert(!table@[h.slot as int].active);
+        };
+    }
+    Ok(new_gen)
 }
 
 /// Exact structural equality check for [`SchemeKind`] with a biconditional Verus spec.
@@ -1333,4 +1500,83 @@ pub fn lookup_scheme_provider(
     }
 
     Err(CapArenaError::SchemeNotBound)
+}
+
+/// Audits cross-table consistency between the capability table and scheme registry:
+/// 1. No two active bindings claim the same `SchemeKind` (`validate_scheme_registry`),
+/// 2. Every active binding's `cap_slot` references an in-bounds, active capability
+///    entry owned by `binding.provider_sip` with valid W^X rights carrying
+///    [`CAP_RIGHT_SCHEME_BIND`].
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_cap_and_scheme_consistent(table@, bindings@),
+            match res {
+                Ok(()) => spec_cap_and_scheme_consistent(table@, bindings@),
+                Err(CapArenaError::DuplicateSchemeBinding)
+                | Err(CapArenaError::InvalidCapSlot)
+                | Err(CapArenaError::InactiveCap)
+                | Err(CapArenaError::NotArenaOwner)
+                | Err(CapArenaError::InvalidRightsMask)
+                | Err(CapArenaError::CapWxViolation)
+                | Err(CapArenaError::InsufficientRights) => {
+                    !spec_cap_and_scheme_consistent(table@, bindings@)
+                },
+                Err(_) => false,
+            },
+    )
+)]
+pub fn validate_cap_and_scheme_consistency(
+    table: &[CapEntry],
+    bindings: &[SchemeBinding],
+) -> Result<(), CapArenaError> {
+    validate_scheme_registry(bindings)?;
+    let n = bindings.len();
+    let mut i: usize = 0;
+
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            spec_scheme_registry_unique(bindings@),
+            n == bindings.len(),
+            i <= n,
+            forall|k: int| #![trigger bindings[k]]
+                0 <= k < i && bindings[k].active ==> (
+                    (bindings[k].cap_slot as int) < table.len()
+                        && table[bindings[k].cap_slot as int].active
+                        && table[bindings[k].cap_slot as int].owner_sip == bindings[k].provider_sip
+                        && spec_valid_rights(table[bindings[k].cap_slot as int].rights)
+                        && spec_wx_safe_rights(table[bindings[k].cap_slot as int].rights)
+                        && (table[bindings[k].cap_slot as int].rights & CAP_RIGHT_SCHEME_BIND) != 0u32
+                ),
+        decreases n - i,
+    ))]
+    while i < n {
+        let b = bindings[i];
+        if b.active {
+            let slot = b.cap_slot as usize;
+            if slot >= table.len() {
+                return Err(CapArenaError::InvalidCapSlot);
+            }
+            let entry = table[slot];
+            if !entry.active {
+                return Err(CapArenaError::InactiveCap);
+            }
+            if entry.owner_sip != b.provider_sip {
+                return Err(CapArenaError::NotArenaOwner);
+            }
+            if (entry.rights & !CAP_RIGHT_ALL) != 0 {
+                return Err(CapArenaError::InvalidRightsMask);
+            }
+            if (entry.rights & CAP_RIGHT_WRITE) != 0 && (entry.rights & CAP_RIGHT_EXEC) != 0 {
+                return Err(CapArenaError::CapWxViolation);
+            }
+            if (entry.rights & CAP_RIGHT_SCHEME_BIND) == 0 {
+                return Err(CapArenaError::InsufficientRights);
+            }
+        }
+        i = i.saturating_add(1);
+    }
+
+    Ok(())
 }

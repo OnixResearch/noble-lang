@@ -962,7 +962,8 @@ impl<'a> AlphaEncoder<'a> {
                     let ehash = self.type_hashes_raw.get(&ename).ok_or_else(|| {
                         format!("E_ENUM_UNKNOWN (line {line}): unknown enum `{ename}`")
                     })?;
-                    let mut tagged_arms: Vec<(i64, &MatchArm)> = Vec::with_capacity(arms.len());
+                    let mut tagged_arms: Vec<(i64, Option<NssaTy>, &MatchArm)> =
+                        Vec::with_capacity(arms.len());
                     for arm in arms {
                         if arm.enum_name != ename {
                             return Err(format!(
@@ -980,10 +981,10 @@ impl<'a> AlphaEncoder<'a> {
                                     arm.loc.line, arm.variant
                                 )
                             })?;
-                        tagged_arms.push((vdef.tag, arm));
+                        tagged_arms.push((vdef.tag, vdef.payload_ty.clone(), arm));
                     }
                     // Canonicalize arm order by discriminant tag (pure exhaustive dispatch).
-                    tagged_arms.sort_by_key(|(tag, _)| *tag);
+                    tagged_arms.sort_by_key(|(tag, _, _)| *tag);
 
                     self.bytes.push(TAG_STMT_MATCH);
                     push_u32(&mut self.bytes, scr_id);
@@ -993,7 +994,7 @@ impl<'a> AlphaEncoder<'a> {
                     let mut arm_yield_ty = None;
                     let mut arms_ir = String::new();
                     let arm_pad = "  ".repeat(indent.saturating_add(1));
-                    for (tag, arm) in tagged_arms {
+                    for (tag, payload_ty, arm) in tagged_arms {
                         push_i64(&mut self.bytes, tag);
                         let mut a_vars = var_map.clone();
                         let mut a_tys = ty_map.clone();
@@ -1004,10 +1005,15 @@ impl<'a> AlphaEncoder<'a> {
                             }
                             Some(bv) => {
                                 let bid = self.define(bv, &mut a_vars);
-                                a_tys.insert(bv.clone(), NssaTy::I64);
+                                let bind_ty = payload_ty.clone().unwrap_or(NssaTy::I64);
+                                a_tys.insert(bv.clone(), bind_ty.clone());
                                 self.bytes.push(0x01);
                                 push_u32(&mut self.bytes, bid);
-                                format!("(%{bid})")
+                                encode_ty(&mut self.bytes, &bind_ty, self.type_hashes_raw)?;
+                                format!(
+                                    "(%{bid}: {})",
+                                    fmt_ty_canonical(&bind_ty, self.type_hashes_hex)
+                                )
                             }
                         };
                         let saved_ir = std::mem::take(&mut self.ir);
@@ -1134,16 +1140,28 @@ impl<'a> AlphaEncoder<'a> {
                     let callee_ir = self.encode_callee(&target_name, line)?;
                     push_u32(&mut self.bytes, in_id);
                     push_u32(&mut self.bytes, out_id);
-                    self.bytes.push(TAG_TY_I64);
-                    self.bytes.push(TAG_TY_I64);
+                    let callee_fn = self.module.functions.iter().find(|f| f.name == target_name);
+                    let elem_in_ty = callee_fn
+                        .and_then(|f| f.value_params.first().map(|(_, ty)| ty.clone()))
+                        .unwrap_or(NssaTy::I64);
+                    let elem_out_ty = callee_fn
+                        .map(|f| f.ret_ty.clone())
+                        .unwrap_or(NssaTy::I64);
+                    encode_ty(&mut self.bytes, &elem_in_ty, self.type_hashes_raw)?;
+                    encode_ty(&mut self.bytes, &elem_out_ty, self.type_hashes_raw)?;
+                    let elem_in_str = fmt_ty_canonical(&elem_in_ty, self.type_hashes_hex);
+                    let elem_out_str = fmt_ty_canonical(&elem_out_ty, self.type_hashes_hex);
                     if let Some(callee_hex) = self.resolved_fn_hex.get(&target_name) {
-                        let instance_hash =
-                            compute_slice_map_instance_hash(callee_hex, "i64", "i64");
+                        let instance_hash = compute_slice_map_instance_hash(
+                            callee_hex,
+                            &elem_in_str,
+                            &elem_out_str,
+                        );
                         self.slice_map_instances.push(MerkleSliceMapInstance {
                             callee_merkle_hash: callee_hex.clone(),
                             instance_hash,
-                            elem_in: "i64".into(),
-                            elem_out: "i64".into(),
+                            elem_in: elem_in_str,
+                            elem_out: elem_out_str,
                         });
                     }
                     match dst {

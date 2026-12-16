@@ -6,7 +6,7 @@ pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
     admission_core, elf64_loader, extent_math, interval_math, linked_window_core, nld1_nfat_core,
-    npkg_header_core, store_link_core, wx_hotswap_core,
+    npkg_header_core, store_link_core, text_early_cutoff, wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
@@ -32,8 +32,8 @@ pub mod npkg_header_core;
 pub mod pvh_pt_audit;
 pub mod sip_loader;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/store_link_core.rs"] pub mod store_link_core;
-#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"]
-pub mod wx_hotswap_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/text_early_cutoff.rs"] pub mod text_early_cutoff;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"] pub mod wx_hotswap_core;
 #[cfg(test)]
 #[cfg(not(verus_keep_ghost))]
 mod tests {
@@ -555,7 +555,7 @@ mod tests {
             total_blocks: 128,
             data_start_block: CAFS_DATA_START_BLOCK,
             next_free_block: 14,
-            entry_count: 2,
+            entry_count: 3,
         };
         assert_eq!(validate_superblock(&sb, 128), Ok(()));
         assert_eq!(
@@ -727,6 +727,60 @@ mod tests {
             plan_append_extent(&sb, u64::MAX),
             Err(CaFsError::FileTooLarge)
         );
+
+        // [P2-15] Regression: validate_cafs_extents & plan_append_extent enforce superblock
+        // self-consistency and active entry count == sb.entry_count.
+        assert_eq!(
+            validate_cafs_extents(
+                &valid_entries,
+                &CaFsSuperblock {
+                    entry_count: 2,
+                    ..sb
+                }
+            ),
+            Err(CaFsError::EntryCountMismatch)
+        );
+        assert_eq!(
+            validate_cafs_extents(
+                &valid_entries,
+                &CaFsSuperblock { magic: 0, ..sb }
+            ),
+            Err(CaFsError::BadMagic)
+        );
+        assert_eq!(
+            validate_cafs_extents(
+                &valid_entries,
+                &CaFsSuperblock {
+                    next_free_block: 129,
+                    ..sb
+                }
+            ),
+            Err(CaFsError::InvalidBlockGeometry)
+        );
+        assert_eq!(
+            plan_append_extent(&CaFsSuperblock { magic: 0, ..sb }, 16),
+            Err(CaFsError::BadMagic)
+        );
+        assert_eq!(
+            plan_append_extent(
+                &CaFsSuperblock {
+                    next_free_block: 129,
+                    ..sb
+                },
+                16
+            ),
+            Err(CaFsError::InvalidBlockGeometry)
+        );
+        assert_eq!(
+            plan_append_extent(
+                &CaFsSuperblock {
+                    entry_count: (CAFS_MAX_ENTRIES as u32) + 1,
+                    ..sb
+                },
+                16
+            ),
+            Err(CaFsError::EntryCountExceedsMax)
+        );
     }
 
     fn base_sip_contract() -> SipContract {
@@ -804,7 +858,14 @@ mod tests {
         assert_eq!(check_hotswap_subsumption(&old_c, &smallest), Ok(()));
 
         assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: CAP_RIGHT_READ | CAP_RIGHT_EXEC, ..old_c }), Err(SipLoaderError::SubsumptionCapEscalation));
-        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: CAP_RIGHT_ALL, ..old_c }), Err(SipLoaderError::SubsumptionCapEscalation));
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: CAP_RIGHT_READ | CAP_RIGHT_WRITE | CAP_RIGHT_DELEGATE, ..old_c }), Err(SipLoaderError::SubsumptionCapEscalation));
+        // [P2-13] W^X simultaneous WRITE | EXEC is rejected as InvalidCaps.
+        assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { required_caps: CAP_RIGHT_ALL, ..old_c }), Err(SipLoaderError::InvalidCaps));
+        // [P2-13] Stack & step-budget bounds are enforced fail-closed.
+        assert_eq!(validate_sip_contract(&SipContract { max_stack_bytes: 0, ..old_c }), Err(SipLoaderError::InvalidStackBound));
+        assert_eq!(validate_sip_contract(&SipContract { max_stack_bytes: crate::sip_loader::SIP_MAX_STACK_BYTES + 1, ..old_c }), Err(SipLoaderError::InvalidStackBound));
+        assert_eq!(validate_sip_contract(&SipContract { step_budget: 0, ..old_c }), Err(SipLoaderError::InvalidStepBudget));
+        assert_eq!(validate_sip_contract(&SipContract { step_budget: u64::MAX, ..old_c }), Err(SipLoaderError::InvalidStepBudget));
         assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { max_stack_bytes: 8193, ..old_c }), Err(SipLoaderError::SubsumptionStackExceeded));
         assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { step_budget: 10_001, ..old_c }), Err(SipLoaderError::SubsumptionBudgetExceeded));
         assert_eq!(check_hotswap_subsumption(&old_c, &SipContract { world_arena_pages: 5, ..old_c }), Err(SipLoaderError::SubsumptionArenaExceeded));
@@ -923,22 +984,56 @@ mod tests {
         assert_eq!(hops, 1);
         assert_eq!(child & !parent, 0);
         assert_eq!(check_mesh_delegation_attenuated(parent, child), Ok(()));
-        assert_eq!(check_mesh_delegation_attenuated(CAP_RIGHT_READ, CAP_RIGHT_READ | CAP_RIGHT_WRITE), Err(MeshProtoError::DelegationEscalation));
+        // [P1-10] Regression: missing CAP_RIGHT_DELEGATE fails closed on both delegation and attenuation checks.
+        assert_eq!(
+            delegate_mesh_capability(CAP_RIGHT_READ | CAP_RIGHT_WRITE, CAP_RIGHT_READ, 0),
+            Err(MeshProtoError::MissingDelegateRight)
+        );
+        assert_eq!(
+            check_mesh_delegation_attenuated(CAP_RIGHT_READ, CAP_RIGHT_READ),
+            Err(MeshProtoError::MissingDelegateRight)
+        );
+        assert_eq!(
+            check_mesh_delegation_attenuated(CAP_RIGHT_READ, CAP_RIGHT_READ | CAP_RIGHT_WRITE),
+            Err(MeshProtoError::MissingDelegateRight)
+        );
+        assert_eq!(
+            check_mesh_delegation_attenuated(
+                CAP_RIGHT_READ | CAP_RIGHT_DELEGATE,
+                CAP_RIGHT_READ | CAP_RIGHT_WRITE
+            ),
+            Err(MeshProtoError::DelegationEscalation)
+        );
         assert_eq!(check_mesh_delegation_attenuated(0x40, 0), Err(MeshProtoError::InvalidCapRights));
+        // Multi-hop attenuation preserving CAP_RIGHT_DELEGATE across intermediate hops, then dropping it.
         let mut rights = CAP_RIGHT_ALL;
         let mut h = 0u8;
+        let strip_order = [CAP_RIGHT_EXEC, CAP_RIGHT_WRITE, CAP_RIGHT_SCHEME_BIND, CAP_RIGHT_READ];
         while h < MESH_MAX_HOPS {
-            let (r, nh) = delegate_mesh_capability(rights, CAP_RIGHT_ALL & !(1 << (h % 5)), h).expect("hop");
+            let mask = if (h as usize) < strip_order.len() {
+                CAP_RIGHT_ALL & !strip_order[h as usize]
+            } else {
+                CAP_RIGHT_DELEGATE
+            };
+            let (r, nh) = delegate_mesh_capability(rights, mask, h).expect("hop");
             assert_eq!(r & !rights, 0);
             assert_eq!(nh, h + 1);
             rights = r;
             h = nh;
         }
         assert_eq!(h, MESH_MAX_HOPS);
-        assert_eq!(rights, 0);
+        assert_eq!(rights, CAP_RIGHT_DELEGATE);
+        // Dropping CAP_RIGHT_DELEGATE yields a terminal leaf handle that cannot re-delegate.
+        let (leaf, nh) = delegate_mesh_capability(rights, CAP_RIGHT_READ, 0).expect("drop delegate");
+        assert_eq!(leaf, 0);
+        assert_eq!(nh, 1);
+        assert_eq!(
+            delegate_mesh_capability(leaf, 0, nh),
+            Err(MeshProtoError::MissingDelegateRight)
+        );
         assert_eq!(delegate_mesh_capability(CAP_RIGHT_ALL, CAP_RIGHT_ALL, MESH_MAX_HOPS), Err(MeshProtoError::HopLimitExceeded));
         assert_eq!(delegate_mesh_capability(0x20, CAP_RIGHT_READ, 0), Err(MeshProtoError::InvalidCapRights));
-        assert_eq!(delegate_mesh_capability(CAP_RIGHT_READ, 0x80, 0), Err(MeshProtoError::InvalidCapRights));
+        assert_eq!(delegate_mesh_capability(CAP_RIGHT_READ | CAP_RIGHT_DELEGATE, 0x80, 0), Err(MeshProtoError::InvalidCapRights));
         assert_eq!(delegate_mesh_capability(CAP_RIGHT_ALL, CAP_RIGHT_ALL, MESH_MAX_HOPS - 1), Ok((CAP_RIGHT_ALL, MESH_MAX_HOPS)));
     }
 
@@ -1675,6 +1770,413 @@ mod tests {
         assert_eq!(
             validate_nsto_layout_bounds(NSTO_MAX_ENTRIES + 1, 0, 0, 0, 0),
             Err(NstoCoreError::EntryCountExceedsMax)
+        );
+    }
+
+    #[test]
+    fn linear_ring_positional_ownership_and_invalid_state_fail_closed() {
+        let mut st = LinearRingState {
+            cap: 16,
+            mask: 15,
+            prod_idx: 2,
+            cons_idx: 0,
+        };
+        let prod_desc = RingDescriptor {
+            owner: SlotOwner::Producer,
+            arena_id: 0,
+            byte_len: 0,
+            seq: 0,
+        };
+        let cons_desc = RingDescriptor {
+            owner: SlotOwner::Consumer,
+            arena_id: 0,
+            byte_len: 64,
+            seq: 1,
+        };
+        // Valid positional ownership: slots 0, 1 are Consumer; slots 2..16 are Producer.
+        let mut good = [prod_desc; 16];
+        good[0] = cons_desc;
+        good[1] = cons_desc;
+        assert_eq!(validate_ring_ownership(&st, &good), Ok(()));
+
+        // [P2-12] Same counts (2 Consumer, 14 Producer) but swapped into wrong positions -> OwnershipCorrupted!
+        let mut swapped = [prod_desc; 16];
+        swapped[2] = cons_desc;
+        swapped[3] = cons_desc;
+        assert_eq!(
+            validate_ring_ownership(&st, &swapped),
+            Err(LinearRingError::OwnershipCorrupted)
+        );
+
+        // [P2-12] Runtime fail-closed on invalid ring state or mismatched slice (no panic when Verus requires erased).
+        let mut bad_st = LinearRingState {
+            cap: 3,
+            mask: 2,
+            prod_idx: 0,
+            cons_idx: 0,
+        };
+        let mut slots3 = [prod_desc; 3];
+        assert_eq!(
+            ring_try_produce(&mut bad_st, &mut slots3, 0, 64),
+            Err(LinearRingError::InvalidCapacity)
+        );
+        assert_eq!(
+            ring_try_consume(&mut bad_st, &mut slots3),
+            Err(LinearRingError::InvalidCapacity)
+        );
+        let mut short_slots = [prod_desc; 2];
+        assert_eq!(
+            ring_try_produce(&mut st, &mut short_slots, 0, 64),
+            Err(LinearRingError::InvalidCapacity)
+        );
+        assert_eq!(
+            ring_try_consume(&mut st, &mut short_slots),
+            Err(LinearRingError::InvalidCapacity)
+        );
+    }
+
+    #[test]
+    fn cap_arena_unknown_flags_wx_revoke_and_scheme_consistency() {
+        use crate::cap_arena::{revoke_cap_handle, validate_cap_and_scheme_consistency};
+
+        // [P2-13] Reject unknown arena flags above ARENA_FLAG_ALL.
+        let bad_flag_arena = ArenaDescriptor {
+            base: 0x10_0000,
+            len: PAGE_SIZE_4K,
+            owner_sip: 1,
+            flags: ARENA_FLAG_READ | 0x8,
+        };
+        assert_eq!(
+            validate_arena_table_disjoint(&[bad_flag_arena]),
+            Err(CapArenaError::InvalidArenaFlags)
+        );
+
+        // [P2-13] Reject simultaneous CAP_RIGHT_WRITE | CAP_RIGHT_EXEC in attenuated output.
+        assert_eq!(
+            attenuate_rights(
+                CAP_RIGHT_WRITE | CAP_RIGHT_EXEC,
+                CAP_RIGHT_WRITE | CAP_RIGHT_EXEC
+            ),
+            Err(CapArenaError::CapWxViolation)
+        );
+        let mut caps = [
+            CapEntry {
+                active: true,
+                gen: 1,
+                owner_sip: 5,
+                arena_id: 0,
+                rights: CAP_RIGHT_READ | CAP_RIGHT_SCHEME_BIND,
+            },
+            CapEntry {
+                active: true,
+                gen: 2,
+                owner_sip: 6,
+                arena_id: 1,
+                rights: CAP_RIGHT_WRITE | CAP_RIGHT_EXEC,
+            },
+        ];
+        assert_eq!(
+            lookup_cap_handle(
+                &caps,
+                CapHandle {
+                    slot: 1,
+                    gen: 2,
+                    rights: CAP_RIGHT_READ
+                },
+                6,
+                CAP_RIGHT_READ
+            ),
+            Err(CapArenaError::CapWxViolation)
+        );
+
+        // [P2-13] validate_cap_and_scheme_consistency positive + negative controls.
+        let good_schemes = [SchemeBinding {
+            active: true,
+            scheme: SchemeKind::Fs,
+            provider_sip: 5,
+            cap_slot: 0,
+        }];
+        assert_eq!(validate_cap_and_scheme_consistency(&caps, &good_schemes), Ok(()));
+        // Wrong owner
+        assert_eq!(
+            validate_cap_and_scheme_consistency(
+                &caps,
+                &[SchemeBinding {
+                    active: true,
+                    scheme: SchemeKind::Fs,
+                    provider_sip: 99,
+                    cap_slot: 0,
+                }]
+            ),
+            Err(CapArenaError::NotArenaOwner)
+        );
+        // Out-of-bounds cap_slot
+        assert_eq!(
+            validate_cap_and_scheme_consistency(
+                &caps,
+                &[SchemeBinding {
+                    active: true,
+                    scheme: SchemeKind::Fs,
+                    provider_sip: 5,
+                    cap_slot: 9,
+                }]
+            ),
+            Err(CapArenaError::InvalidCapSlot)
+        );
+        // W^X violation on bound slot
+        assert_eq!(
+            validate_cap_and_scheme_consistency(
+                &caps,
+                &[SchemeBinding {
+                    active: true,
+                    scheme: SchemeKind::Fs,
+                    provider_sip: 6,
+                    cap_slot: 1,
+                }]
+            ),
+            Err(CapArenaError::CapWxViolation)
+        );
+
+        // [P2-13] revoke_cap_handle clears active, increments gen, and invalidates scheme binding.
+        let h0 = CapHandle {
+            slot: 0,
+            gen: 1,
+            rights: CAP_RIGHT_READ | CAP_RIGHT_SCHEME_BIND,
+        };
+        assert_eq!(revoke_cap_handle(&mut caps, h0, 99), Err(CapArenaError::NotArenaOwner));
+        assert_eq!(revoke_cap_handle(&mut caps, h0, 5), Ok(2));
+        assert!(!caps[0].active);
+        assert_eq!(caps[0].gen, 2);
+        assert_eq!(
+            lookup_cap_handle(&caps, h0, 5, CAP_RIGHT_READ),
+            Err(CapArenaError::InactiveCap)
+        );
+        assert_eq!(
+            validate_cap_and_scheme_consistency(&caps, &good_schemes),
+            Err(CapArenaError::InactiveCap)
+        );
+    }
+
+    #[test]
+    fn store_link_core_page_rounding_wraparound_and_runtime_fail_closed() {
+        use crate::store_link_core::{
+            resolve_base_table_slot_addr, validate_base_region, validate_nsto_code_gaps,
+            ContractId256, NstoBaseRegion, NstoCoreError, NstoEntryRecord, NSTO_ISA_X86_64_BASELINE,
+        };
+
+        // [P2-11] 4 KiB page-rounding wraparound: base_addr + code_len fits in u64,
+        // but base_addr + align_up_4k(code_len) wraps u64::MAX!
+        let wrap_base = NstoBaseRegion {
+            base_addr: u64::MAX - 4095,
+            code_len: 16,
+            entry_count: 1,
+        };
+        assert_eq!(
+            validate_base_region(wrap_base),
+            Err(NstoCoreError::BaseRegionOverflow)
+        );
+        // Also fails closed at runtime in resolve_base_table_slot_addr on slot address overflow!
+        let overflow_slot_base = NstoBaseRegion {
+            base_addr: u64::MAX - 4,
+            code_len: 16,
+            entry_count: 1,
+        };
+        assert_eq!(
+            resolve_base_table_slot_addr(&[overflow_slot_base], 0, 0),
+            Err(NstoCoreError::SlotAddressOverflow)
+        );
+
+        // [P2-11] validate_nsto_code_gaps fails closed at runtime on invalid ISA / empty entries / OOB.
+        let e = NstoEntryRecord {
+            contract_id: ContractId256 { w0: 1, w1: 0, w2: 0, w3: 0 },
+            slot_index: 0,
+            body_offset: 16,
+            body_len: 4,
+            stack_bound_bytes: 64,
+            cap_mask: 0,
+            reserved: 0,
+        };
+        let code = [0x90u8; 32];
+        assert_eq!(
+            validate_nsto_code_gaps(&code, &[], NSTO_ISA_X86_64_BASELINE),
+            Err(NstoCoreError::ZeroEntries)
+        );
+        assert_eq!(
+            validate_nsto_code_gaps(&code, &[e], 0xFF),
+            Err(NstoCoreError::UnsupportedIsa)
+        );
+        let oob_entry = NstoEntryRecord { body_offset: 32, ..e };
+        assert_eq!(
+            validate_nsto_code_gaps(&code, &[oob_entry], NSTO_ISA_X86_64_BASELINE),
+            Err(NstoCoreError::BodyOutOfBounds)
+        );
+    }
+
+    #[test]
+    fn wx_hotswap_core_forged_slot_geometry_rejected_on_seal_flush_and_exec() {
+        use crate::wx_hotswap_core::{
+            wx_can_execute, wx_mark_tlb_flushed, wx_seal_rx_after_verify, PagePermState,
+            WxHotswapError, WxPageSlot,
+        };
+
+        // [P2-14] Forged slot with unaligned base_vaddr is rejected on seal, TLB flush, and exec.
+        let forged_unaligned = WxPageSlot {
+            base_vaddr: 0x10_0001,
+            num_pages: 1,
+            code_len: 64,
+            generation: 1,
+            perm: PagePermState::RxClean,
+            admission_verified: true,
+            bytes_hash_matched: true,
+            tlb_flushed: true,
+        };
+        assert_eq!(
+            wx_can_execute(forged_unaligned),
+            Err(WxHotswapError::UnalignedBaseVaddr)
+        );
+        assert_eq!(
+            wx_seal_rx_after_verify(
+                WxPageSlot {
+                    perm: PagePermState::RwNx,
+                    ..forged_unaligned
+                },
+                true,
+                true
+            ),
+            Err(WxHotswapError::UnalignedBaseVaddr)
+        );
+        assert_eq!(
+            wx_mark_tlb_flushed(WxPageSlot {
+                perm: PagePermState::RxClean,
+                tlb_flushed: false,
+                ..forged_unaligned
+            }),
+            Err(WxHotswapError::UnalignedBaseVaddr)
+        );
+
+        let forged_zero_pages = WxPageSlot {
+            base_vaddr: 0x10_0000,
+            num_pages: 0,
+            code_len: 64,
+            generation: 1,
+            perm: PagePermState::RxClean,
+            admission_verified: true,
+            bytes_hash_matched: true,
+            tlb_flushed: true,
+        };
+        assert_eq!(
+            wx_can_execute(forged_zero_pages),
+            Err(WxHotswapError::ZeroPages)
+        );
+    }
+
+    #[test]
+    fn admission_core_full_witness_leakage_coherence() {
+        use crate::admission_core::{check_witness_leakage_coherence_full, AdmissionCoreError};
+
+        // [P2-17] Full witness leakage coherence enforces observer, rank, AND declassification.
+        assert_eq!(
+            check_witness_leakage_coherence_full(1, 2, false, true, 1, 2, false, true, 1, 2, false),
+            Ok(())
+        );
+        // Witness observer mismatch -> LeakageObserverMismatch
+        assert_eq!(
+            check_witness_leakage_coherence_full(1, 2, false, true, 2, 2, false, true, 1, 2, false),
+            Err(AdmissionCoreError::LeakageObserverMismatch)
+        );
+        // Witness rank weakening (witness_rank=3 > nested_rank=2) -> LeakagePolicyWeakened
+        assert_eq!(
+            check_witness_leakage_coherence_full(1, 2, false, true, 1, 3, false, true, 1, 2, false),
+            Err(AdmissionCoreError::LeakagePolicyWeakened)
+        );
+        // Witness declassification escalation (nested allows declass, witness does not) -> LeakageDeclassificationEscalation
+        assert_eq!(
+            check_witness_leakage_coherence_full(1, 2, true, true, 1, 2, false, true, 1, 2, true),
+            Err(AdmissionCoreError::LeakageDeclassificationEscalation)
+        );
+        // Callee contract declassification escalation -> LeakageDeclassificationEscalation
+        assert_eq!(
+            check_witness_leakage_coherence_full(1, 2, true, true, 1, 2, true, true, 1, 2, false),
+            Err(AdmissionCoreError::LeakageDeclassificationEscalation)
+        );
+    }
+
+    #[test]
+    fn elf64_loader_rejects_header_phoff_overlap_and_zero_len_query() {
+        use crate::elf64_loader::{
+            find_containing_pt_load, parse_elf64_header, ElfCoreError, PtLoadEntry,
+            ELF64_EHDR_SIZE, ELF64_PHENTSIZE, PF_R, PF_W, PF_X,
+        };
+
+        // [P3-6] Reject e_phoff < 64 when e_phnum > 0 (overlapping ELF64 header).
+        let mut buf = [0u8; 128];
+        buf[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+        buf[4] = 2; // ELFCLASS64
+        buf[5] = 1; // ELFDATA2LSB
+        buf[6] = 1; // EV_CURRENT
+        buf[16..18].copy_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+        buf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[32..40].copy_from_slice(&32u64.to_le_bytes()); // e_phoff = 32 < 64!
+        buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        buf[54..56].copy_from_slice(&(ELF64_PHENTSIZE as u16).to_le_bytes());
+        buf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        assert_eq!(
+            parse_elf64_header(&buf),
+            Err(ElfCoreError::PhdrTableOutOfBounds)
+        );
+
+        // [P3-6] find_containing_pt_load rejects len == 0 at runtime.
+        let segs = [PtLoadEntry {
+            p_flags: PF_R | PF_X,
+            p_offset: 0x1000,
+            p_vaddr: 0x20_0000,
+            p_paddr: 0x20_0000,
+            p_filesz: 0x1000,
+            p_memsz: 0x1000,
+        }];
+        assert_eq!(
+            find_containing_pt_load(&segs, 0x20_0000, 0, PF_R | PF_X, PF_W),
+            Err(ElfCoreError::VaddrNotContained)
+        );
+    }
+
+    #[test]
+    fn nld1_rejects_excessive_base_decl_count() {
+        use crate::nld1_nfat_core::{
+            parse_and_validate_nld1_header, validate_nld1_base_decl_count, Nld1CoreError,
+            ValidatedNld1HeaderEnvelope, MAX_NLD1_BASE_DECLS, NLD1_HEADER_BYTES, NLD1_MAGIC,
+            NLD1_VERSION,
+        };
+
+        // [P3-7] Reject base_decl_count > MAX_NLD1_BASE_DECLS.
+        let bad_hdr = ValidatedNld1HeaderEnvelope {
+            version: NLD1_VERSION,
+            flags: 0,
+            base_decl_count: MAX_NLD1_BASE_DECLS + 1,
+            delta_decl_count: 1,
+            string_table_len: 8,
+            name_table_len: 8,
+            level_table_len: 8,
+            expr_table_len: 8,
+            payload_off: NLD1_HEADER_BYTES,
+            payload_len: 16,
+            total_len: NLD1_HEADER_BYTES + 16,
+        };
+        assert_eq!(
+            validate_nld1_base_decl_count(bad_hdr),
+            Err(Nld1CoreError::DeclCountExceedsMax)
+        );
+
+        let mut bytes = [0u8; NLD1_HEADER_BYTES + 16];
+        bytes[0..4].copy_from_slice(&NLD1_MAGIC);
+        bytes[4..6].copy_from_slice(&NLD1_VERSION.to_le_bytes());
+        bytes[6..8].copy_from_slice(&0u16.to_le_bytes());
+        bytes[40..44].copy_from_slice(&(MAX_NLD1_BASE_DECLS + 1).to_le_bytes());
+        bytes[44..48].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            parse_and_validate_nld1_header(&bytes, bytes.len()),
+            Err(Nld1CoreError::DeclCountExceedsMax)
         );
     }
 }

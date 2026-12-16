@@ -20,6 +20,8 @@ struct CliOptions {
     fsverity_bin: Option<std::path::PathBuf>,
     cache_verify_mode: noble_execd::cache::VerifyMode,
     socket_mode: u32,
+    allowed_npkg_roots: Vec<std::path::PathBuf>,
+    max_in_flight_bytes: u64,
 }
 
 fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, noble_execd::error::Failure> {
@@ -68,6 +70,8 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, noble_execd::error::Failure>
         fsverity_bin: None,
         cache_verify_mode: noble_execd::cache::VerifyMode::Rehash,
         socket_mode: DEFAULT_SOCKET_MODE,
+        allowed_npkg_roots: Vec::new(),
+        max_in_flight_bytes: noble_execd::daemon::DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
     };
 
     let mut idx = 1usize;
@@ -99,6 +103,16 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, noble_execd::error::Failure>
             "--fsverity-bin" => opts.fsverity_bin = Some(std::path::PathBuf::from(next_arg(args, &mut idx, "--fsverity-bin")?)),
             "--cache-verify" => opts.cache_verify_mode = noble_execd::cache::VerifyMode::parse(&next_arg(args, &mut idx, "--cache-verify")?)?,
             "--socket-mode" => opts.socket_mode = parse_octal_mode(&next_arg(args, &mut idx, "--socket-mode")?)?,
+            "--allowed-npkg-root" => opts.allowed_npkg_roots.push(std::path::PathBuf::from(next_arg(args, &mut idx, "--allowed-npkg-root")?)),
+            "--max-in-flight-bytes" => {
+                let raw = next_arg(args, &mut idx, "--max-in-flight-bytes")?;
+                opts.max_in_flight_bytes = raw.parse::<u64>().map_err(|e| {
+                    noble_execd::error::Failure::new(
+                        noble_execd::error::E_USAGE,
+                        format!("invalid --max-in-flight-bytes `{raw}`: {e}"),
+                    )
+                })?;
+            }
             "--help" | "-h" => {
                 print_usage();
                 std::process::exit(0);
@@ -173,6 +187,8 @@ fn run() -> Result<(), noble_execd::error::Failure> {
         fsverity_bin: opts.fsverity_bin,
         cache_verify_mode: opts.cache_verify_mode,
         socket_mode: opts.socket_mode,
+        allowed_npkg_roots: opts.allowed_npkg_roots,
+        max_in_flight_bytes: opts.max_in_flight_bytes,
     };
     noble_execd::daemon::run_foreground(config)
 }

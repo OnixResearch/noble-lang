@@ -82,10 +82,19 @@ pub(crate) fn validate_var_name(name: &str, line_no: usize) -> Result<String, As
 
 pub(crate) fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, AstError> {
     let s = tok.trim().replace('_', "");
+    if s.starts_with('+') {
+        return Err(parse_err(line_no, format!("leading `+` not permitted in immediate `{tok}`")));
+    }
     if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if hex.starts_with('+') || hex.starts_with('-') {
+            return Err(parse_err(line_no, format!("invalid signed hex immediate `{tok}`")));
+        }
         u64::from_str_radix(hex, 16)
             .map_err(|e| parse_err(line_no, format!("invalid hex immediate `{tok}`: {e}")))
     } else if let Some(neg) = s.strip_prefix('-') {
+        if neg.starts_with('+') || neg.starts_with('-') {
+            return Err(parse_err(line_no, format!("invalid negative immediate `{tok}`")));
+        }
         let mag = neg.parse::<u64>()
             .map_err(|e| parse_err(line_no, format!("invalid negative immediate `{tok}`: {e}")))?;
         Ok(0u64.wrapping_sub(mag))
@@ -96,7 +105,11 @@ pub(crate) fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, AstError> 
 }
 
 fn parse_arg_idx(tok: &str, line_no: usize) -> Result<usize, AstError> {
-    let raw = parse_u64_imm(tok, line_no)?;
+    let s = tok.trim().replace('_', "");
+    if s.starts_with('-') || s.starts_with('+') {
+        return Err(parse_err(line_no, format!("@pre arg index `{tok}` must be non-negative")));
+    }
+    let raw = parse_u64_imm(&s, line_no)?;
     let v = usize::try_from(raw)
         .map_err(|_| parse_err(line_no, format!("@pre arg index {raw} out of range (0..4)")))?;
     if v >= 4 {
@@ -115,7 +128,12 @@ fn split_call_syntax<'a>(call_expr: &'a str, line_no: usize, kind: &str, missing
     let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
         coded_err(missing_code, line_no, format!("{kind} target `{target}` missing mandatory `#<blake3>` hash binding"))
     })?;
-    Ok((hash_selector.trim(), call_expr[open.saturating_add(1)..close].trim()))
+    let hash_selector = if kind == "call_sw" {
+        hash_selector
+    } else {
+        hash_selector.trim()
+    };
+    Ok((hash_selector, call_expr[open.saturating_add(1)..close].trim()))
 }
 
 fn strip_region_class(rest: &str) -> (MemRegionClass, &str) {

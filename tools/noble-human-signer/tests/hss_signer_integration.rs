@@ -10,7 +10,8 @@ use noble_human_signer::hss_signer::{
     enforce_not_in_git_repo, init_hss_key, parse_dossier_identity, read_signer_leaf_state,
     sign_dossier, state_file_path, verify_dossier_approval, ExportedHssPublicKey, GitRepoKeyGuard,
     HssDossierApproval, SignerLeafState, E_HSS_KEY_EXHAUSTED, E_SIGNER_APPROVAL_MISMATCH,
-    E_SIGNER_INSECURE_PERMS, E_SIGNER_KEY_ALREADY_EXISTS, E_SIGNER_KEY_IN_GIT_REPO,
+    E_SIGNER_DOSSIER_INVALID, E_SIGNER_INSECURE_PERMS, E_SIGNER_KEY_ALREADY_EXISTS,
+    E_SIGNER_KEY_IN_GIT_REPO, E_SIGNER_LEAF_REUSE, E_SIGNER_STATE_CORRUPT, HSS_JOURNAL_SCHEMA,
 };
 use noble_verify_core::pqc_lms::{
     canonical_approval_signing_message, decode_hex, encode_hex, verify_hss_signature, HssPublicKey,
@@ -283,9 +284,88 @@ fn crash_restart_persistence_pre_advance_burn_and_key_exhaustion() {
     assert_eq!(perm_err.code, E_SIGNER_INSECURE_PERMS);
     fs::set_permissions(&st_path, fs::Permissions::from_mode(0o600)).expect("restore 600");
 
-    // 4. Advance persisted state to final leaf (31, 31) and prove exact exhaustion at 1,024 leaves!
-    let mut final_state: SignerLeafState =
-        serde_json::from_str(&fs::read_to_string(&st_path).unwrap()).unwrap();
+    // 4a. Rollback attack on state.json while leaf_journal.ndjson records 3 leaves MUST fail with E_SIGNER_LEAF_REUSE!
+    let good_state_bytes = fs::read(&st_path).unwrap();
+    let mut rolled_back: SignerLeafState = serde_json::from_slice(&good_state_bytes).unwrap();
+    rolled_back.next_level0_q = 0;
+    rolled_back.next_level1_q = 0;
+    rolled_back.total_signatures_issued = 0;
+    fs::write(&st_path, serde_json::to_vec_pretty(&rolled_back).unwrap()).unwrap();
+    fs::set_permissions(&st_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let rb_err = sign_dossier(
+        &key_dir,
+        &dossier_path,
+        &tmp.path().join("app-rollback.json"),
+        None,
+        Some("2026-12-10T19:15:00Z"),
+        GitRepoKeyGuard::EnforceOutsideGit,
+    )
+    .expect_err("rolled-back state.json MUST fail closed with E_SIGNER_LEAF_REUSE");
+    assert_eq!(rb_err.code, E_SIGNER_LEAF_REUSE);
+
+    // 4b. Counter invariant mismatch (`total_signatures_issued != l0*32 + l1`) MUST fail closed!
+    let mut bad_total: SignerLeafState = serde_json::from_slice(&good_state_bytes).unwrap();
+    bad_total.total_signatures_issued = 999;
+    fs::write(&st_path, serde_json::to_vec_pretty(&bad_total).unwrap()).unwrap();
+    fs::set_permissions(&st_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let cnt_err = sign_dossier(
+        &key_dir,
+        &dossier_path,
+        &tmp.path().join("app-bad-total.json"),
+        None,
+        Some("2026-12-10T19:15:01Z"),
+        GitRepoKeyGuard::EnforceOutsideGit,
+    )
+    .expect_err("inconsistent total_signatures_issued MUST fail closed");
+    assert_eq!(cnt_err.code, E_SIGNER_STATE_CORRUPT);
+
+    // 4c. Advance persisted state AND BLAKE3-chained leaf_journal.ndjson to final leaf (31, 31)
+    //     and prove exact exhaustion at 1,024 leaves!
+    let journal_path = key_dir.join("leaf_journal.ndjson");
+    let existing_journal = fs::read_to_string(&journal_path).unwrap();
+    let last_line: serde_json::Value = existing_journal
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .last()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .expect("at least one journal line");
+    let mut prev_chain = last_line["chain_blake3"].as_str().unwrap().to_string();
+    let root_pk_b3 = last_line["root_pubkey_blake3"].as_str().unwrap().to_string();
+    let dossier_b3 = last_line["dossier_blake3"].as_str().unwrap().to_string();
+    let mut journal_out = existing_journal;
+    for total in 4u64..=1023u64 {
+        let reserved_idx = total - 1;
+        let rl0 = (reserved_idx / 32) as u32;
+        let rl1 = (reserved_idx % 32) as u32;
+        let nl0 = (total / 32) as u32;
+        let nl1 = (total % 32) as u32;
+        let payload = format!(
+            "noble-hss-journal-step/v1\n{}:{prev_chain}\n{rl0}\n{rl1}\n{total}\n{}:{dossier_b3}\n",
+            prev_chain.len(),
+            dossier_b3.len(),
+        );
+        let next_chain = blake3::hash(payload.as_bytes()).to_hex().to_string();
+        let entry = serde_json::json!({
+            "schema": HSS_JOURNAL_SCHEMA,
+            "root_pubkey_blake3": root_pk_b3,
+            "reserved_level0_q": rl0,
+            "reserved_level1_q": rl1,
+            "next_level0_q": nl0,
+            "next_level1_q": nl1,
+            "total_signatures_issued": total,
+            "dossier_blake3": dossier_b3,
+            "prev_chain_blake3": prev_chain,
+            "chain_blake3": next_chain,
+            "recorded_at_utc": "2026-12-10T19:19:00Z",
+        });
+        journal_out.push_str(&serde_json::to_string(&entry).unwrap());
+        journal_out.push('\n');
+        prev_chain = next_chain;
+    }
+    fs::write(&journal_path, journal_out).unwrap();
+    fs::set_permissions(&journal_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut final_state: SignerLeafState = serde_json::from_slice(&good_state_bytes).unwrap();
     final_state.next_level0_q = 31;
     final_state.next_level1_q = 31;
     final_state.total_signatures_issued = 1023;
@@ -304,6 +384,20 @@ fn crash_restart_persistence_pre_advance_burn_and_key_exhaustion() {
     .expect("final leaf (31,31) MUST succeed");
     assert_eq!((a_last.level0_leaf_q, a_last.level1_leaf_q), (31, 31));
     assert!(verify_dossier_approval(&pub_path, &dossier_path, &app_last).is_ok());
+
+    // 4d. Tampering a dossier body while keeping declared dossier_blake3 MUST fail closed!
+    let mut tampered_dossier: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&dossier_path).unwrap()).unwrap();
+    tampered_dossier["dossier"]["title"] = serde_json::Value::String("TAMPERED TITLE".to_string());
+    let tampered_dossier_path = tmp.path().join("tampered-dossier.json");
+    fs::write(
+        &tampered_dossier_path,
+        serde_json::to_vec_pretty(&tampered_dossier).unwrap(),
+    )
+    .unwrap();
+    let td_err = verify_dossier_approval(&pub_path, &tampered_dossier_path, &app_last)
+        .expect_err("tampered dossier body MUST fail closed");
+    assert_eq!(td_err.code, E_SIGNER_DOSSIER_INVALID);
 
     // Next sign MUST fail closed with E_HSS_KEY_EXHAUSTED!
     let exhaust_err = sign_dossier(

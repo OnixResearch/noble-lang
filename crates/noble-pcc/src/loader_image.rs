@@ -36,9 +36,17 @@ pub use crate::pqc_lms::{UntrustedLmsDossierApproval, LMS_DOSSIER_APPROVAL_SIGNA
 use crate::release::check::decode_hex_32;
 
 const ELF_ET_EXEC: u16 = 2;
+const ELF_ET_DYN: u16 = 3;
+const ELF64_SHENTSIZE: u16 = 64;
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
+const PT_TLS: u32 = 7;
+const PT_GNU_STACK: u32 = 0x6474_e551;
+const SHT_RELA: u32 = 4;
+const SHT_DYNAMIC: u32 = 6;
+const SHT_REL: u32 = 9;
+const SHT_RELR: u32 = 19;
 
 const REPLAYED_CLAIM_CERT_DOMAIN: &str = "noble-replayed-kernel-claim/v1";
 
@@ -675,10 +683,13 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
     if forbid_dynamic && hdr.e_type != ELF_ET_EXEC {
         return Err(LoaderImageError::new(
             E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC,
-            format!(
-                "StaticPvh image requires e_type=ET_EXEC (2), got e_type={}",
-                hdr.e_type
-            ),
+            format!("StaticPvh image requires e_type=ET_EXEC (2), got e_type={}", hdr.e_type),
+        ));
+    }
+    if !forbid_dynamic && hdr.e_type != ELF_ET_DYN && hdr.e_type != ELF_ET_EXEC {
+        return Err(LoaderImageError::new(
+            E_LOADER_ELF_HEADER,
+            format!("DynamicCarrier image requires e_type=ET_DYN (3) or ET_EXEC (2), got e_type={}", hdr.e_type),
         ));
     }
 
@@ -686,45 +697,65 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
     for i in 0..usize::from(hdr.e_phnum) {
         let ph_off = (hdr.e_phoff as usize)
             .checked_add(i.saturating_mul(usize::from(ELF64_PHENTSIZE)))
-            .ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "program header offset overflow")
-            })?;
-        let p_type = read_u32_le(bytes, ph_off).ok_or_else(|| {
-            LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_type in PHDR")
-        })?;
-        if forbid_dynamic && (p_type == PT_DYNAMIC || p_type == PT_INTERP) {
+            .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "program header offset overflow"))?;
+        let p_type = read_u32_le(bytes, ph_off)
+            .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_type in PHDR"))?;
+        let p_flags = read_u32_le(bytes, ph_off.saturating_add(4))
+            .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PHDR"))?;
+        if forbid_dynamic && (p_type == PT_DYNAMIC || p_type == PT_INTERP || p_type == PT_TLS) {
             return Err(LoaderImageError::new(
                 E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH,
-                format!("PHDR[{i}] has forbidden dynamic p_type={p_type} in StaticPvh image"),
+                format!("PHDR[{i}] has forbidden dynamic/TLS p_type={p_type} in StaticPvh image"),
+            ));
+        }
+        if forbid_dynamic && p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
+            return Err(LoaderImageError::new(
+                E_LOADER_PT_LOAD_GEOMETRY,
+                format!("PHDR[{i}] has forbidden executable PT_GNU_STACK (p_flags=0x{p_flags:x})"),
             ));
         }
         if p_type == PT_LOAD {
-            let p_flags = read_u32_le(bytes, ph_off.saturating_add(4)).ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PHDR")
-            })?;
-            let p_offset = read_u64_le(bytes, ph_off.saturating_add(8)).ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_offset in PHDR")
-            })?;
-            let p_vaddr = read_u64_le(bytes, ph_off.saturating_add(16)).ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_vaddr in PHDR")
-            })?;
-            let p_paddr = read_u64_le(bytes, ph_off.saturating_add(24)).ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_paddr in PHDR")
-            })?;
-            let p_filesz = read_u64_le(bytes, ph_off.saturating_add(32)).ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_filesz in PHDR")
-            })?;
-            let p_memsz = read_u64_le(bytes, ph_off.saturating_add(40)).ok_or_else(|| {
-                LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_memsz in PHDR")
-            })?;
-            pt_loads.push(PtLoadEntry {
-                p_flags,
-                p_offset,
-                p_vaddr,
-                p_paddr,
-                p_filesz,
-                p_memsz,
-            });
+            let p_offset = read_u64_le(bytes, ph_off.saturating_add(8))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_offset in PHDR"))?;
+            let p_vaddr = read_u64_le(bytes, ph_off.saturating_add(16))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_vaddr in PHDR"))?;
+            let p_paddr = read_u64_le(bytes, ph_off.saturating_add(24))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_paddr in PHDR"))?;
+            let p_filesz = read_u64_le(bytes, ph_off.saturating_add(32))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_filesz in PHDR"))?;
+            let p_memsz = read_u64_le(bytes, ph_off.saturating_add(40))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_memsz in PHDR"))?;
+            if !forbid_dynamic && (p_offset & 0xfff) != (p_vaddr & 0xfff) {
+                return Err(LoaderImageError::new(
+                    E_LOADER_PT_LOAD_GEOMETRY,
+                    format!("PT_LOAD[{i}] violates 4 KiB page congruence: p_offset=0x{p_offset:x}, p_vaddr=0x{p_vaddr:x}"),
+                ));
+            }
+            pt_loads.push(PtLoadEntry { p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz });
+        }
+    }
+
+    if forbid_dynamic && (hdr.e_shoff != 0 || hdr.e_shnum != 0) {
+        let sh_end = u64::from(hdr.e_shnum)
+            .checked_mul(u64::from(ELF64_SHENTSIZE))
+            .and_then(|sz| hdr.e_shoff.checked_add(sz));
+        if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize != ELF64_SHENTSIZE
+            || !matches!(sh_end, Some(end) if end <= bytes.len() as u64)
+        {
+            return Err(LoaderImageError::new(E_LOADER_ELF_HEADER, "invalid or out-of-bounds ELF64 section header table"));
+        }
+        let shoff_base = usize::try_from(hdr.e_shoff)
+            .map_err(|_| LoaderImageError::new(E_LOADER_ELF_HEADER, "e_shoff exceeds usize"))?;
+        for i in 0..usize::from(hdr.e_shnum) {
+            let sh_off = shoff_base.saturating_add(i.saturating_mul(usize::from(ELF64_SHENTSIZE)));
+            let sh_type = read_u32_le(bytes, sh_off.saturating_add(4))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_ELF_HEADER, "truncated sh_type in SHDR"))?;
+            if matches!(sh_type, SHT_REL | SHT_RELA | SHT_RELR | SHT_DYNAMIC) {
+                return Err(LoaderImageError::new(
+                    E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH,
+                    format!("SHDR[{i}] has forbidden relocation/dynamic sh_type={sh_type} in StaticPvh image"),
+                ));
+            }
         }
     }
 
@@ -1296,6 +1327,147 @@ mod tests {
                 .unwrap_err()
                 .code,
             E_PROFILE_DOSSIER_APPROVAL_INVALID
+        );
+    }
+
+    #[test]
+    fn audit_p1_3_static_pvh_and_dynamic_carrier_elf_hardening() {
+        let base_pvh_phdr = || TestPhdr {
+            p_type: PT_LOAD,
+            p_flags: PF_R | PF_X,
+            p_offset: 0x1000,
+            p_vaddr: 0x10_0000,
+            p_paddr: 0x10_0000,
+            p_filesz: 0x80,
+            p_memsz: 0x80,
+        };
+
+        // 1. StaticPvh rejects PT_TLS
+        let tls_elf = build_test_elf(
+            ET_EXEC,
+            &[
+                base_pvh_phdr(),
+                TestPhdr {
+                    p_type: PT_TLS,
+                    p_flags: PF_R,
+                    p_offset: 0x1100,
+                    p_vaddr: 0x10_1100,
+                    p_paddr: 0x10_1100,
+                    p_filesz: 8,
+                    p_memsz: 8,
+                },
+            ],
+            0x2000,
+        );
+        assert_eq!(
+            LoaderImage::<StaticPvh>::from_bytes(tls_elf, 1).unwrap_err().code,
+            E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH
+        );
+
+        // 2. StaticPvh rejects executable PT_GNU_STACK, permits non-exec PT_GNU_STACK
+        let exec_stack_elf = build_test_elf(
+            ET_EXEC,
+            &[
+                base_pvh_phdr(),
+                TestPhdr {
+                    p_type: PT_GNU_STACK,
+                    p_flags: PF_R | PF_W | PF_X,
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ],
+            0x2000,
+        );
+        assert_eq!(
+            LoaderImage::<StaticPvh>::from_bytes(exec_stack_elf, 1).unwrap_err().code,
+            E_LOADER_PT_LOAD_GEOMETRY
+        );
+        let nx_stack_elf = build_test_elf(
+            ET_EXEC,
+            &[
+                base_pvh_phdr(),
+                TestPhdr {
+                    p_type: PT_GNU_STACK,
+                    p_flags: PF_R | PF_W,
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ],
+            0x2000,
+        );
+        assert!(LoaderImage::<StaticPvh>::from_bytes(nx_stack_elf, 1).is_ok());
+
+        // 3. StaticPvh rejects SHT_REL, SHT_RELA, SHT_RELR, SHT_DYNAMIC when section table present
+        for bad_sh_type in [SHT_REL, SHT_RELA, SHT_RELR, SHT_DYNAMIC] {
+            let mut elf = build_test_elf(ET_EXEC, &[base_pvh_phdr()], 0x2000);
+            let shoff: u64 = 0x1800;
+            elf[40..48].copy_from_slice(&shoff.to_le_bytes());
+            elf[58..60].copy_from_slice(&ELF64_SHENTSIZE.to_le_bytes());
+            elf[60..62].copy_from_slice(&1u16.to_le_bytes());
+            let sh_base = shoff as usize;
+            elf[sh_base + 4..sh_base + 8].copy_from_slice(&bad_sh_type.to_le_bytes());
+            assert_eq!(
+                LoaderImage::<StaticPvh>::from_bytes(elf, 1).unwrap_err().code,
+                E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH,
+                "sh_type={bad_sh_type} must fail closed"
+            );
+        }
+
+        // 4. StaticPvh rejects malformed/OOB section header table
+        let mut bad_sh_elf = build_test_elf(ET_EXEC, &[base_pvh_phdr()], 0x2000);
+        bad_sh_elf[40..48].copy_from_slice(&0x1ff0u64.to_le_bytes());
+        bad_sh_elf[58..60].copy_from_slice(&ELF64_SHENTSIZE.to_le_bytes());
+        bad_sh_elf[60..62].copy_from_slice(&1u16.to_le_bytes());
+        assert_eq!(
+            LoaderImage::<StaticPvh>::from_bytes(bad_sh_elf, 1).unwrap_err().code,
+            E_LOADER_ELF_HEADER
+        );
+
+        // 5. DynamicCarrier rejects ET_REL (1), ET_CORE (4), ET_NONE (0)
+        for bad_etype in [0u16, 1, 4, 99] {
+            let elf = build_test_elf(
+                bad_etype,
+                &[TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0x1000,
+                    p_vaddr: 0x1000,
+                    p_paddr: 0x1000,
+                    p_filesz: 0x40,
+                    p_memsz: 0x40,
+                }],
+                0x2000,
+            );
+            assert_eq!(
+                LoaderImage::<DynamicCarrier>::from_bytes(elf, 1).unwrap_err().code,
+                E_LOADER_ELF_HEADER,
+                "e_type={bad_etype} must be rejected by DynamicCarrier"
+            );
+        }
+
+        // 6. DynamicCarrier rejects non-page-congruent PT_LOAD
+        let incongruent = build_test_elf(
+            ET_DYN,
+            &[TestPhdr {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: 0x1080,
+                p_vaddr: 0x1000,
+                p_paddr: 0x1000,
+                p_filesz: 0x40,
+                p_memsz: 0x40,
+            }],
+            0x2000,
+        );
+        assert_eq!(
+            LoaderImage::<DynamicCarrier>::from_bytes(incongruent, 1).unwrap_err().code,
+            E_LOADER_PT_LOAD_GEOMETRY
         );
     }
 }

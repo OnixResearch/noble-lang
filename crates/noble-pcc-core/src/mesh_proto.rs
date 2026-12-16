@@ -26,7 +26,7 @@ use vstd::prelude::*;
 
 #[cfg(verus_keep_ghost)]
 use crate::cap_arena::spec_valid_rights;
-use crate::cap_arena::CAP_RIGHT_ALL;
+use crate::cap_arena::{CAP_RIGHT_ALL, CAP_RIGHT_DELEGATE};
 use crate::elf64_loader::{read_u16_le, read_u32_le};
 #[cfg(verus_keep_ghost)]
 use crate::elf64_loader::{spec_u16_le_bits, spec_u32_le_bits};
@@ -89,6 +89,7 @@ pub enum MeshProtoError {
     HopLimitExceeded,
     InvalidCapRights,
     PayloadTooLarge,
+    MissingDelegateRight,
     DelegationEscalation,
 }
 
@@ -964,12 +965,13 @@ pub fn decode_mesh_header(buf: &[u8]) -> Result<MeshHeader, MeshProtoError> {
 }
 
 /// Delegates a capability one hop across the mesh: validates
-/// `cur_hops < MESH_MAX_HOPS` and both rights masks, and returns the
-/// monotonically attenuated `child_rights = parent_rights & requested_rights`
-/// together with `cur_hops + 1`.
+/// `cur_hops < MESH_MAX_HOPS`, both rights masks, and that `parent_rights`
+/// carries [`CAP_RIGHT_DELEGATE`], returning the monotonically attenuated
+/// `child_rights = parent_rights & requested_rights` together with `cur_hops + 1`.
 ///
-/// Proves `child_rights ⊆ parent_rights`, `child_rights ⊆ requested_rights`,
-/// `child_rights ⊆ CAP_RIGHT_ALL`, and `next_hops == cur_hops + 1 <= MESH_MAX_HOPS`.
+/// Proves `(parent_rights & CAP_RIGHT_DELEGATE) != 0`, `child_rights ⊆ parent_rights`,
+/// `child_rights ⊆ requested_rights`, `child_rights ⊆ CAP_RIGHT_ALL`, and
+/// `next_hops == cur_hops + 1 <= MESH_MAX_HOPS`.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -978,12 +980,14 @@ pub fn decode_mesh_header(buf: &[u8]) -> Result<MeshHeader, MeshProtoError> {
                 cur_hops < MESH_MAX_HOPS
                     && spec_valid_rights(parent_rights)
                     && spec_valid_rights(requested_rights)
+                    && (parent_rights & CAP_RIGHT_DELEGATE) != 0u32
             ),
             match res {
                 Ok((child_rights, next_hops)) => {
                     cur_hops < MESH_MAX_HOPS
                         && spec_valid_rights(parent_rights)
                         && spec_valid_rights(requested_rights)
+                        && (parent_rights & CAP_RIGHT_DELEGATE) != 0u32
                         && child_rights == (parent_rights & requested_rights)
                         && (child_rights & !parent_rights) == 0u32
                         && (child_rights & !requested_rights) == 0u32
@@ -995,6 +999,12 @@ pub fn decode_mesh_header(buf: &[u8]) -> Result<MeshHeader, MeshProtoError> {
                 Err(MeshProtoError::InvalidCapRights) => {
                     cur_hops < MESH_MAX_HOPS
                         && (!spec_valid_rights(parent_rights) || !spec_valid_rights(requested_rights))
+                },
+                Err(MeshProtoError::MissingDelegateRight) => {
+                    cur_hops < MESH_MAX_HOPS
+                        && spec_valid_rights(parent_rights)
+                        && spec_valid_rights(requested_rights)
+                        && (parent_rights & CAP_RIGHT_DELEGATE) == 0u32
                 },
                 Err(_) => false,
             },
@@ -1011,6 +1021,9 @@ pub fn delegate_mesh_capability(
     if (parent_rights & !CAP_RIGHT_ALL) != 0 || (requested_rights & !CAP_RIGHT_ALL) != 0 {
         return Err(MeshProtoError::InvalidCapRights);
     }
+    if (parent_rights & CAP_RIGHT_DELEGATE) == 0 {
+        return Err(MeshProtoError::MissingDelegateRight);
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
         lemma_mesh_delegate_attenuates(parent_rights, requested_rights);
@@ -1018,9 +1031,10 @@ pub fn delegate_mesh_capability(
     Ok((parent_rights & requested_rights, cur_hops.saturating_add(1)))
 }
 
-/// Receiver-side delegation audit: rejects an incoming delegated capability
-/// whose `child_rights` is not a bitmask subset of the sender's
-/// `parent_rights` with [`MeshProtoError::DelegationEscalation`].
+/// Receiver-side delegation audit: verifies the sender holds
+/// [`CAP_RIGHT_DELEGATE`] (else [`MeshProtoError::MissingDelegateRight`]) and
+/// rejects any incoming delegated capability whose `child_rights` is not a
+/// bitmask subset of `parent_rights` with [`MeshProtoError::DelegationEscalation`].
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -1028,16 +1042,26 @@ pub fn delegate_mesh_capability(
             res.is_ok() <==> (
                 spec_valid_rights(parent_rights)
                     && spec_valid_rights(child_rights)
+                    && (parent_rights & CAP_RIGHT_DELEGATE) != 0u32
                     && (child_rights & !parent_rights) == 0u32
             ),
             match res {
-                Ok(()) => (child_rights & !parent_rights) == 0u32,
+                Ok(()) => {
+                    (parent_rights & CAP_RIGHT_DELEGATE) != 0u32
+                        && (child_rights & !parent_rights) == 0u32
+                },
                 Err(MeshProtoError::InvalidCapRights) => {
                     !spec_valid_rights(parent_rights) || !spec_valid_rights(child_rights)
+                },
+                Err(MeshProtoError::MissingDelegateRight) => {
+                    spec_valid_rights(parent_rights)
+                        && spec_valid_rights(child_rights)
+                        && (parent_rights & CAP_RIGHT_DELEGATE) == 0u32
                 },
                 Err(MeshProtoError::DelegationEscalation) => {
                     spec_valid_rights(parent_rights)
                         && spec_valid_rights(child_rights)
+                        && (parent_rights & CAP_RIGHT_DELEGATE) != 0u32
                         && (child_rights & !parent_rights) != 0u32
                 },
                 Err(_) => false,
@@ -1050,6 +1074,9 @@ pub fn check_mesh_delegation_attenuated(
 ) -> Result<(), MeshProtoError> {
     if (parent_rights & !CAP_RIGHT_ALL) != 0 || (child_rights & !CAP_RIGHT_ALL) != 0 {
         return Err(MeshProtoError::InvalidCapRights);
+    }
+    if (parent_rights & CAP_RIGHT_DELEGATE) == 0 {
+        return Err(MeshProtoError::MissingDelegateRight);
     }
     if (child_rights & !parent_rights) != 0 {
         return Err(MeshProtoError::DelegationEscalation);

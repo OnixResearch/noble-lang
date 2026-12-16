@@ -1865,7 +1865,7 @@ fn run_live_cnsa2_option_b_certification(
     assert_eq!(tamper_err.code, "E_RELEASE_RECEIPT_TAMPERED");
 
     // Unified BoundaryAuditLedger::from_authenticated + verify_boundary_ledger_json
-    let ledger = BoundaryAuditLedger::from_authenticated(
+    let ledger = BoundaryAuditLedger::from_authenticated_legacy_statement(
         &receipt,
         Some(&verified_manifest),
         BoundaryObligationContext {

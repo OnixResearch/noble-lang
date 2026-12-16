@@ -50,8 +50,64 @@ impl std::fmt::Display for LeanSpecError {
 
 impl std::error::Error for LeanSpecError {}
 
+fn is_lean_ident_prev_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, '_' | '\'')
+}
+
+/// If `chars[i..]` begins a Lean 4 character literal (`'a'`, `'\n'`, `'\''`, `'\x41'`, `'\u0041'`),
+/// returns the exclusive end index after the closing `'`.
+fn scan_lean_char_literal(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i).copied() != Some('\'') {
+        return None;
+    }
+    if i > 0 && is_lean_ident_prev_char(chars[i - 1]) {
+        return None;
+    }
+    let next = chars.get(i + 1).copied()?;
+    if next == '\n' || next == '\'' {
+        return None;
+    }
+    if next == '\\' {
+        let esc = chars.get(i + 2).copied()?;
+        match esc {
+            'x' => {
+                // \xHH'
+                if chars.get(i + 3)?.is_ascii_hexdigit()
+                    && chars.get(i + 4)?.is_ascii_hexdigit()
+                    && chars.get(i + 5).copied() == Some('\'')
+                {
+                    return Some(i + 6);
+                }
+                return None;
+            }
+            'u' => {
+                // \uHHHH'
+                if chars.get(i + 3)?.is_ascii_hexdigit()
+                    && chars.get(i + 4)?.is_ascii_hexdigit()
+                    && chars.get(i + 5)?.is_ascii_hexdigit()
+                    && chars.get(i + 6)?.is_ascii_hexdigit()
+                    && chars.get(i + 7).copied() == Some('\'')
+                {
+                    return Some(i + 8);
+                }
+                return None;
+            }
+            _ => {
+                if chars.get(i + 3).copied() == Some('\'') {
+                    return Some(i + 4);
+                }
+                return None;
+            }
+        }
+    }
+    if chars.get(i + 2).copied() == Some('\'') {
+        return Some(i + 3);
+    }
+    None
+}
+
 /// Strips Lean 4 line comments (`-- ...`) and nested block comments (`/- ... -/`)
-/// while preserving string literals (`"..."`) and newline boundaries.
+/// while preserving string literals (`"..."`), char literals (`'...'`), and newline boundaries.
 pub fn strip_lean_comments(source: &str) -> String {
     let normalized = source.replace("\r\n", "\n");
     let chars: Vec<char> = normalized.chars().collect();
@@ -118,6 +174,16 @@ pub fn strip_lean_comments(source: &str) -> String {
             continue;
         }
 
+        if ch == '\'' {
+            if let Some(end_idx) = scan_lean_char_literal(&chars, i) {
+                for &c in &chars[i..end_idx] {
+                    out.push(c);
+                }
+                i = end_idx;
+                continue;
+            }
+        }
+
         if ch == '-' && next == Some('-') {
             in_line_comment = true;
             i += 2;
@@ -171,6 +237,17 @@ pub fn canonicalize_lean_source(source: &str) -> String {
             prev_space = false;
             i += 1;
             continue;
+        }
+
+        if ch == '\'' {
+            if let Some(end_idx) = scan_lean_char_literal(&chars, i) {
+                for &c in &chars[i..end_idx] {
+                    out.push(c);
+                }
+                prev_space = false;
+                i = end_idx;
+                continue;
+            }
         }
 
         if matches!(ch, ' ' | '\t' | '\n' | '\r') {
@@ -319,21 +396,63 @@ fn is_top_level_boundary(line: &str) -> bool {
     starts_with_keyword_boundary(line, BOUNDARY_KEYWORDS)
 }
 
-/// Extracts top-level column-0 Lean 4 declarations into `BTreeMap<decl_name, canonical_source>`.
-pub fn extract_lean_declarations(source: &str) -> BTreeMap<String, String> {
+fn parse_namespace_or_end_ident(rest: &str) -> Option<&str> {
+    let trimmed = rest.trim_start_matches(|c: char| c.is_whitespace());
+    if trimmed.is_empty() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let mut end = 1usize;
+    while end < bytes.len() {
+        let b = bytes[end];
+        if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'\'' | b'.') {
+            end += 1;
+        } else {
+            break;
+        }
+    }
+    Some(&trimmed[..end])
+}
+
+/// Namespace-aware strict extraction map preventing silent shadowing or duplicate declarations.
+#[derive(Clone, Debug, Default)]
+pub struct ExtractedLeanDeclIndex {
+    pub qualified: BTreeMap<String, String>,
+    pub unqualified: BTreeMap<String, String>,
+    pub ambiguous_unqualified: BTreeSet<String>,
+    pub duplicate_qualified: BTreeSet<String>,
+}
+
+/// Extracts top-level column-0 Lean 4 declarations with namespace tracking and duplicate detection.
+pub fn extract_lean_declarations_indexed(source: &str) -> ExtractedLeanDeclIndex {
     let stripped = strip_lean_comments(source);
-    let mut decls = BTreeMap::new();
-    let mut current_name: Option<String> = None;
+    let mut index = ExtractedLeanDeclIndex::default();
+    let mut ns_stack: Vec<Vec<String>> = Vec::new();
+    let mut current_short: Option<String> = None;
+    let mut current_qualified: Option<String> = None;
     let mut current_lines: Vec<&str> = Vec::new();
 
-    let flush = |name: &mut Option<String>,
+    let flush = |short_name: &mut Option<String>,
+                 qual_name: &mut Option<String>,
                  lines: &mut Vec<&str>,
-                 decls: &mut BTreeMap<String, String>| {
-        if let Some(decl_name) = name.take() {
+                 idx: &mut ExtractedLeanDeclIndex| {
+        if let (Some(short), Some(qual)) = (short_name.take(), qual_name.take()) {
             let joined = lines.join("\n");
             let canon = canonicalize_lean_source(&joined);
             if !canon.is_empty() {
-                decls.insert(decl_name, canon);
+                if idx.qualified.contains_key(&qual) {
+                    idx.duplicate_qualified.insert(qual.clone());
+                } else {
+                    idx.qualified.insert(qual.clone(), canon.clone());
+                }
+                if idx.unqualified.contains_key(&short) {
+                    idx.ambiguous_unqualified.insert(short);
+                } else {
+                    idx.unqualified.insert(short, canon);
+                }
             }
         }
         lines.clear();
@@ -341,24 +460,78 @@ pub fn extract_lean_declarations(source: &str) -> BTreeMap<String, String> {
 
     for line in stripped.split('\n') {
         if !line.is_empty() && !line.starts_with(' ') && !line.starts_with('\t') {
+            if let Some(after_ns) = strip_keyword_with_ws(line, &["namespace"]) {
+                flush(&mut current_short, &mut current_qualified, &mut current_lines, &mut index);
+                if let Some(ns_ident) = parse_namespace_or_end_ident(after_ns) {
+                    let segs: Vec<String> = ns_ident.split('.').map(str::to_string).collect();
+                    ns_stack.push(segs);
+                }
+                continue;
+            }
+            if starts_with_keyword_boundary(line, &["end"]) {
+                flush(&mut current_short, &mut current_qualified, &mut current_lines, &mut index);
+                let rest = &line[3..];
+                if let Some(end_ident) = parse_namespace_or_end_ident(rest) {
+                    let end_segs: Vec<&str> = end_ident.split('.').collect();
+                    if let Some(top) = ns_stack.last() {
+                        let top_refs: Vec<&str> = top.iter().map(String::as_str).collect();
+                        if top_refs == end_segs {
+                            ns_stack.pop();
+                        }
+                    }
+                } else {
+                    ns_stack.pop();
+                }
+                continue;
+            }
             if let Some(name) = parse_top_level_decl_name(line) {
-                flush(&mut current_name, &mut current_lines, &mut decls);
-                current_name = Some(name.to_string());
+                flush(&mut current_short, &mut current_qualified, &mut current_lines, &mut index);
+                let mut prefix_parts: Vec<&str> = Vec::new();
+                for frame in &ns_stack {
+                    for seg in frame {
+                        prefix_parts.push(seg.as_str());
+                    }
+                }
+                let qual = if prefix_parts.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{}.{name}", prefix_parts.join("."))
+                };
+                current_short = Some(name.to_string());
+                current_qualified = Some(qual);
                 current_lines.push(line);
                 continue;
             }
             if is_top_level_boundary(line) {
-                flush(&mut current_name, &mut current_lines, &mut decls);
+                flush(&mut current_short, &mut current_qualified, &mut current_lines, &mut index);
                 continue;
             }
         }
-        if current_name.is_some() {
+        if current_short.is_some() {
             current_lines.push(line);
         }
     }
-    flush(&mut current_name, &mut current_lines, &mut decls);
+    flush(&mut current_short, &mut current_qualified, &mut current_lines, &mut index);
 
-    decls
+    index
+}
+
+/// Extracts top-level column-0 Lean 4 declarations into `BTreeMap<decl_name, canonical_source>`,
+/// including namespace-qualified names and excluding ambiguous shadowed short names.
+pub fn extract_lean_declarations(source: &str) -> BTreeMap<String, String> {
+    let idx = extract_lean_declarations_indexed(source);
+    let mut out = BTreeMap::new();
+    for (k, v) in idx.qualified {
+        if !idx.duplicate_qualified.contains(&k) {
+            out.insert(k, v);
+        }
+    }
+    for (k, v) in idx.unqualified {
+        if !idx.ambiguous_unqualified.contains(&k) {
+            out.entry(k).or_insert(v);
+        }
+    }
+    out
 }
 
 pub fn validate_relative_lean_module_path(lean_module: &str) -> Result<(), LeanSpecError> {
@@ -434,12 +607,29 @@ pub fn extract_canonical_lean_behavioral_spec(
             "failed reading Lean spec module `{lean_module}`: {e}"
         ))
     })?;
-    let decl_map = extract_lean_declarations(&source);
+    let decl_index = extract_lean_declarations_indexed(&source);
 
     let mut extracted_defs = Vec::with_capacity(sorted_defs.len());
     let mut missing_defs = Vec::new();
     for name in &sorted_defs {
-        if let Some(canon) = decl_map.get(name) {
+        if decl_index.duplicate_qualified.contains(name) {
+            return Err(LeanSpecError::new(format!(
+                "Lean spec module \"{lean_module}\" contains duplicate top-level declaration `{name}`"
+            )));
+        }
+        if let Some(canon) = decl_index.qualified.get(name) {
+            extracted_defs.push(ExtractedLeanDef {
+                canonical_source: canon.clone(),
+                name: name.clone(),
+            });
+            continue;
+        }
+        if decl_index.ambiguous_unqualified.contains(name) {
+            return Err(LeanSpecError::new(format!(
+                "Lean spec module \"{lean_module}\" contains duplicate/shadowed declaration `{name}` across namespaces; use a namespace-qualified name"
+            )));
+        }
+        if let Some(canon) = decl_index.unqualified.get(name) {
             extracted_defs.push(ExtractedLeanDef {
                 canonical_source: canon.clone(),
                 name: name.clone(),

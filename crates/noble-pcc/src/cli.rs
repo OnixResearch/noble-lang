@@ -249,10 +249,15 @@ pub fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_jso
     let pubkey = LmsPublicKey::from_hex(pubkey_hex).map_err(|e| PccElfError::new(e.code, e.message))?;
     let raw_json = std::fs::read_to_string(input_path)
         .map_err(|e| PccElfError::new("E_LMS_IO", format!("failed reading LMS envelope `{}`: {e}", input_path.display())))?;
+    let json_val = parse_strict_json_object(&raw_json).map_err(|err| match err {
+        StrictJsonError::DuplicateKey(k) => PccElfError::new("E_LMS_JSON_PARSE", format!("duplicate JSON key `{k}` in LMS envelope")),
+        StrictJsonError::NonObjectRoot => PccElfError::new("E_LMS_JSON_PARSE", "LMS envelope JSON root must be an object"),
+        StrictJsonError::Syntax(m) => PccElfError::new("E_LMS_JSON_PARSE", format!("invalid LMS envelope JSON: {m}")),
+    })?;
 
     match kind {
         VerifyLmsEnvelopeKind::Raw => {
-            let env: UntrustedRawLmsEnvelope = serde_json::from_str(&raw_json)
+            let env: UntrustedRawLmsEnvelope = serde_json::from_value(json_val)
                 .map_err(|e| PccElfError::new("E_LMS_JSON_PARSE", format!("invalid raw LMS envelope JSON: {e}")))?;
             let msg = decode_hex(&env.msg_hex).map_err(|e| PccElfError::new(e.code, e.message))?;
             let sig = LmsSignature::from_hex(&env.sig_hex).map_err(|e| PccElfError::new(e.code, e.message))?;
@@ -260,7 +265,7 @@ pub fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_jso
             Ok(serde_json::json!({"status": "verified", "verified": true, "kind": kind.as_str(), "lms_signature": verified}))
         }
         VerifyLmsEnvelopeKind::Approval => {
-            let approval: UntrustedLmsDossierApproval = serde_json::from_str(&raw_json)
+            let approval: UntrustedLmsDossierApproval = serde_json::from_value(json_val)
                 .map_err(|e| PccElfError::new("E_LMS_JSON_PARSE", format!("invalid LMS dossier approval JSON: {e}")))?;
             let pins = [
                 ("dossier_blake3", expected_dossier_blake3), ("spec_id", expected_spec_id),
@@ -281,7 +286,7 @@ pub fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_jso
             }))
         }
         VerifyLmsEnvelopeKind::Receipt => {
-            let envelope: UntrustedLmsSignedReceiptEnvelope = serde_json::from_str(&raw_json)
+            let envelope: UntrustedLmsSignedReceiptEnvelope = serde_json::from_value(json_val)
                 .map_err(|e| PccElfError::new("E_LMS_JSON_PARSE", format!("invalid LMS receipt envelope JSON: {e}")))?;
             let pins = [("artifact_blake3", expected_artifact_blake3), ("claim_id", expected_claim_id)];
             let pinned_fields: Vec<&'static str> = pins.iter().filter(|(_, v)| v.is_some()).map(|(k, _)| *k).collect();
@@ -1003,5 +1008,30 @@ mod tests {
         let lib_reason = PinnedToolchain::unpinned_reason(&lib_b3)
             .expect("custom --expected-libleanshared-blake3 MUST downgrade release custody (Invariant #5)");
         assert!(lib_reason.contains("--expected-libleanshared-blake3"));
+    }
+
+    #[test]
+    fn audit_p2_2_verify_lms_envelope_rejects_duplicate_json_keys_and_non_object_root() {
+        use crate::pqc_lms::LmsKeypair;
+        let kp = LmsKeypair::from_seed_deterministic([0x44u8; 16], *blake3::hash(b"cli-dup-json").as_bytes());
+        let tmp_dir = std::env::temp_dir().join(format!("noble_cli_dup_json_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let dup_path = tmp_dir.join("dup.json");
+        std::fs::write(&dup_path, r#"{"msg_hex":"00","msg_hex":"01","sig_hex":"00"}"#).unwrap();
+        let args = VerifyLmsEnvelopeArgs {
+            kind: VerifyLmsEnvelopeKind::Raw,
+            input_path: dup_path.clone(),
+            pubkey_hex: kp.public_key().to_hex(),
+            expected_dossier_blake3: None,
+            expected_spec_id: None,
+            expected_contract_id: None,
+            expected_abi_id: None,
+            expected_artifact_blake3: None,
+            expected_claim_id: None,
+        };
+        assert_eq!(run_verify_lms_envelope(&args).unwrap_err().code, "E_LMS_JSON_PARSE");
+        std::fs::write(&dup_path, r#"["00","00"]"#).unwrap();
+        assert_eq!(run_verify_lms_envelope(&args).unwrap_err().code, "E_LMS_JSON_PARSE");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

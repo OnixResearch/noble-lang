@@ -32,6 +32,8 @@ pub use proof_commit_store::{
     LeanExportChunkManifest, LeanExportChunkPayload, LeanExportChunkRef, ProofCommitStore,
     ProofCommitStoreError, PublishedProofCommit, SplitLeanExportResult,
     DEFAULT_LEANEXPORT_CHUNK_TARGET_BYTES, LEANEXPORT_CHUNK_MANIFEST_SCHEMA_V1,
+    MAX_LEANEXPORT_CHUNKS, MAX_LEANEXPORT_TOTAL_BYTES, MAX_PUBLISHED_PROOF_COMMITS,
+    MAX_STORED_LEANEXPORT_CHUNKS,
 };
 
 #[cfg(feature = "std")]

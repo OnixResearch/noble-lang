@@ -552,6 +552,39 @@ fn gate1_non_fnv_callers_rfc1071_and_bytes_eq_avx512_pass_linked_option_b_admiss
         &graph,
     )
     .expect("build linked Option B obligation for rfc1071 caller");
+
+    // Audit P0-2 & P3-4 negative controls: linked CompanionProgEq and caller_def_name == artifact_def_name fail closed!
+    let companion_spec = ConsumerStoreWorldSpec {
+        parsed_ssa: ob_spec.parsed_ssa,
+        spec_id: ob_spec.spec_id,
+        contract_id: ob_spec.contract_id,
+        abi_id: ob_spec.abi_id,
+        artifact_blake3: ob_spec.artifact_blake3,
+        artifact_len: ob_spec.artifact_len,
+        artifact_layout: ob_spec.artifact_layout,
+        theorem_name: ob_spec.theorem_name,
+        artifact_def_name: ob_spec.artifact_def_name,
+        prog_def_name: ob_spec.prog_def_name,
+        entry_pre_def_name: ob_spec.entry_pre_def_name,
+        max_stack_bytes: ob_spec.max_stack_bytes,
+        prog_binding_mode: OptionBProgBindingMode::CompanionProgEq {
+            theorem_name: "OptBRfc1071.prog_eq".to_string(),
+        },
+        nonvacuous_theorem_name: ob_spec.nonvacuous_theorem_name,
+        behavioral_spec: ob_spec.behavioral_spec,
+    };
+    assert_eq!(
+        build_consumer_linked_store_world_obligation(&companion_spec, "OptBRfc1071.callerChunks", &graph)
+            .expect_err("linked CompanionProgEq MUST fail closed")
+            .code,
+        "E_OPTB_LINKED_COMPANION_FORBIDDEN"
+    );
+    assert_eq!(
+        build_consumer_linked_store_world_obligation(&ob_spec, ob_spec.artifact_def_name, &graph)
+            .expect_err("linked caller_def_name == artifact_def_name with callees MUST fail closed")
+            .code,
+        "E_OPTB_INVALID_IDENTIFIER"
+    );
     assert_eq!(obligation.authority(), OptionBStatementAuthority::ConsumerGenerated);
     // linked, entry_pre, prog, nonvacuous, caller, callee.bytes, callee (LinkedCallee.mk ExactDefValueAst)
     assert_eq!(obligation.binding().expected_defs.len(), 7);

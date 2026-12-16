@@ -199,6 +199,32 @@ fn bad_break(%a: i64) -> i64 {
         parse_store_world_ssa(&deep).expect_err("deep nesting must fail").code,
         "E_SW_NESTING_TOO_DEEP"
     );
+
+    // P3-16: reject signed hex/decimal immediates with leading `+` and negative @pre arg indices.
+    for bad_imm_src in [
+        "fn f(%a: i64) -> i64 {\n  %x = const 0x+10\n  ret %x\n}\n",
+        "fn f(%a: i64) -> i64 {\n  %x = const -+5\n  ret %x\n}\n",
+        "fn f(%a: i64) -> i64 {\n  %x = const +5\n  ret %x\n}\n",
+        "@pre readable_const -0 16\nfn f(buf.u8 %a) -> i64 {\n  ret 0\n}\n",
+    ] {
+        assert_eq!(
+            parse_store_world_ssa(bad_imm_src)
+                .expect_err("signed `+` immediate or negative @pre arg index must fail")
+                .code,
+            "E_SW_PARSE"
+        );
+    }
+
+    // P1-26a: verify_digest rejects spoofed structured fields in noble-ssa-ast::StoreWorldMerkleNode.
+    let ok_prog = parse_store_world_ssa("fn ok(%a: i64) -> i64 {\n  ret %a\n}\n").expect("ok");
+    let clean_node = hash_store_world_as_merkle_v2(&ok_prog).expect("merkle");
+    clean_node.verify_digest().expect("clean node");
+    let mut bad_arity = clean_node.clone();
+    bad_arity.arity = bad_arity.arity.saturating_add(1);
+    assert_eq!(
+        bad_arity.verify_digest().expect_err("spoofed arity").code,
+        "E_SW_MERKLE_HEADER_MISMATCH"
+    );
 }
 
 struct MockResolver;

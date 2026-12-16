@@ -611,17 +611,30 @@ pub const PCC_CONTRACT_DOMAIN: &str = "noble-pcc-contract/v1";
 pub const BYTE_CLASS_SCANNER_CONTRACT_BLAKE3: &str =
     "a3c3979e072b2621d3341fbf2a59790fe08fe81a0321938d00cd8b86ae13f49d";
 
-/// Compute canonical domain-separated `contract_blake3` hashing ONLY behavioral interface fields
+/// Checked canonical domain-separated `contract_blake3` hashing ONLY behavioral interface fields
 /// (`contract_name`, `lean_contract_ident`, `arity`, `memory_effect`, `max_stack_bytes`,
-/// `entry_pre_summary`) — ZERO implementation code, ZERO machine bytes, and ZERO hardware ISA tags!
-pub fn compute_contract_blake3(
+/// `entry_pre_summary`) — ZERO implementation code, ZERO machine bytes, and ZERO hardware ISA tags.
+///
+/// Rejects embedded NUL (`\0`) bytes in any string field so the `\0`-delimited canonical wire
+/// encoding (pinned by `BYTE_CLASS_SCANNER_CONTRACT_BLAKE3` and `X86_64ContractSwapSem`) is
+/// strictly collision-free.
+pub fn try_compute_contract_blake3(
     contract_name: &str,
     lean_contract_ident: &str,
     arity: usize,
     memory_effect: CalleeMemoryEffect,
     max_stack_bytes: usize,
     entry_pre_summary: &str,
-) -> String {
+) -> Result<String, CallError> {
+    if contract_name.as_bytes().contains(&0)
+        || lean_contract_ident.as_bytes().contains(&0)
+        || entry_pre_summary.as_bytes().contains(&0)
+    {
+        return Err(CallError::new(
+            "E_CALL_CONTRACT_NUL_BYTE",
+            "contract_blake3 string fields MUST NOT contain embedded NUL (0x00) bytes",
+        ));
+    }
     let mut payload = Vec::with_capacity(256);
     payload.extend_from_slice(contract_name.as_bytes());
     payload.push(0);
@@ -632,7 +645,34 @@ pub fn compute_contract_blake3(
     payload.extend_from_slice(&(max_stack_bytes as u64).to_le_bytes());
     payload.extend_from_slice(entry_pre_summary.as_bytes());
     payload.push(0);
-    blake3_domain(PCC_CONTRACT_DOMAIN, &payload)
+    Ok(blake3_domain(PCC_CONTRACT_DOMAIN, &payload))
+}
+
+/// Compute canonical domain-separated `contract_blake3` hashing ONLY behavioral interface fields
+/// (`contract_name`, `lean_contract_ident`, `arity`, `memory_effect`, `max_stack_bytes`,
+/// `entry_pre_summary`) — ZERO implementation code, ZERO machine bytes, and ZERO hardware ISA tags!
+///
+/// Panics if any string field contains an embedded NUL byte; prefer [`try_compute_contract_blake3`]
+/// on untrusted inputs.
+pub fn compute_contract_blake3(
+    contract_name: &str,
+    lean_contract_ident: &str,
+    arity: usize,
+    memory_effect: CalleeMemoryEffect,
+    max_stack_bytes: usize,
+    entry_pre_summary: &str,
+) -> String {
+    match try_compute_contract_blake3(
+        contract_name,
+        lean_contract_ident,
+        arity,
+        memory_effect,
+        max_stack_bytes,
+        entry_pre_summary,
+    ) {
+        Ok(h) => h,
+        Err(e) => panic!("{}: {}", e.code, e.message),
+    }
 }
 
 /// First-class content-addressed abstract behavioral contract (`NSSA-1.6`).
@@ -2834,6 +2874,7 @@ struct Parser<'a> {
     contracts: ContractRegistry,
     contract_impls: &'a BTreeMap<String, String>,
     slots: BTreeMap<String, usize>,
+    defined: std::collections::BTreeSet<String>,
     next_slot: usize,
     callees: Vec<ResolvedCallee>,
     callee_by_link_key: BTreeMap<String, usize>,
@@ -2859,6 +2900,7 @@ impl<'a> Parser<'a> {
             contracts: ContractRegistry::builtin_contracts(),
             contract_impls,
             slots: BTreeMap::new(),
+            defined: std::collections::BTreeSet::new(),
             next_slot: 4, // slots 0..3 reserved for System V args (rdi, rsi, rdx, rcx)
             callees: Vec::new(),
             callee_by_link_key: BTreeMap::new(),
@@ -2882,8 +2924,20 @@ impl<'a> Parser<'a> {
         Ok(s)
     }
 
+    fn mark_defined(&mut self, name: &str) -> Result<(), CallError> {
+        let key = validate_var_name(name)?;
+        self.defined.insert(key);
+        Ok(())
+    }
+
     fn lookup_var(&self, name: &str, line_no: usize) -> Result<usize, CallError> {
         let key = validate_var_name(name)?;
+        if !self.defined.contains(&key) {
+            return Err(CallError::new(
+                "E_CALL_UNINITIALIZED_VAR",
+                format!("line {line_no}: SSA variable `{name}` is not definitely assigned on all paths"),
+            ));
+        }
         self.slots.get(&key).copied().ok_or_else(|| {
             CallError::new(
                 "E_CALL_PARSE",
@@ -3247,6 +3301,7 @@ impl<'a> Parser<'a> {
                         format!("line {line_no}: duplicate parameter `{vname}`"),
                     ));
                 }
+                self.defined.insert(vname.clone());
                 params.push(ParamDesc {
                     name: vname,
                     kind,
@@ -3341,11 +3396,19 @@ impl<'a> Parser<'a> {
                 ));
             }
 
-            if is_top_level && yield_or_ret.is_some() {
+            if yield_or_ret.is_some() {
+                if is_top_level {
+                    return Err(CallError::new(
+                        "E_CALL_UNREACHABLE_AFTER_RET",
+                        format!(
+                            "line {line_no}: statement `{line}` after terminal `ret` is unreachable"
+                        ),
+                    ));
+                }
                 return Err(CallError::new(
-                    "E_CALL_UNREACHABLE_AFTER_RET",
+                    "E_CALL_UNREACHABLE_AFTER_YIELD",
                     format!(
-                        "line {line_no}: statement `{line}` after terminal `ret` is unreachable"
+                        "line {line_no}: statement `{line}` after terminal `yield` is unreachable"
                     ),
                 ));
             }
@@ -3415,30 +3478,35 @@ impl<'a> Parser<'a> {
             let dst = self.get_or_alloc_var(lhs)?;
             let stmt = self.parse_if_stmt(rest, line_no, Some(dst), stmts, depth)?;
             stmts.push(stmt);
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("iterate ") {
             let dst = self.get_or_alloc_var(lhs)?;
             self.parse_iterate_stmt(rest, line_no, dst, stmts, depth)?;
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("call ") {
             let stmt = self.parse_call_rhs(lhs, rest.trim(), line_no, stmts)?;
             stmts.push(stmt);
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("buf.load.") {
             let dst = self.get_or_alloc_var(lhs)?;
             self.parse_buf_load(dst, rest, line_no, stmts)?;
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
         if let Some(rest) = rhs.strip_prefix("i64.") {
             let dst = self.get_or_alloc_var(lhs)?;
             self.parse_i64_binop(dst, rest, line_no, stmts)?;
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
@@ -3446,6 +3514,7 @@ impl<'a> Parser<'a> {
             let imm = parse_u64_imm(imm_str.trim(), line_no)?;
             let dst = self.get_or_alloc_var(lhs)?;
             stmts.push(ScalarCallStmt::SetConst { dst, imm });
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
@@ -3453,6 +3522,7 @@ impl<'a> Parser<'a> {
             let src = self.lookup_var(src_str.trim(), line_no)?;
             let dst = self.get_or_alloc_var(lhs)?;
             stmts.push(ScalarCallStmt::Copy { dst, src });
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
@@ -3460,12 +3530,14 @@ impl<'a> Parser<'a> {
             let src = self.lookup_var(rhs, line_no)?;
             let dst = self.get_or_alloc_var(lhs)?;
             stmts.push(ScalarCallStmt::Copy { dst, src });
+            self.mark_defined(lhs)?;
             return Ok(());
         }
 
         let imm = parse_u64_imm(rhs, line_no)?;
         let dst = self.get_or_alloc_var(lhs)?;
         stmts.push(ScalarCallStmt::SetConst { dst, imm });
+        self.mark_defined(lhs)?;
         Ok(())
     }
 
@@ -3826,6 +3898,7 @@ impl<'a> Parser<'a> {
             })?
             .trim();
         let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
+        let before_if = self.defined.clone();
         let (mut then_stmts, then_yield) = self.parse_block(false, next_depth)?;
         if let Some(dst) = yield_dst {
             let y = then_yield.ok_or_else(|| {
@@ -3835,7 +3908,14 @@ impl<'a> Parser<'a> {
                 )
             })?;
             then_stmts.push(ScalarCallStmt::Copy { dst, src: y });
+        } else if then_yield.is_some() {
+            return Err(CallError::new(
+                "E_CALL_PARSE",
+                format!("line {line_no}: `yield` not allowed in non-value-producing `if`"),
+            ));
         }
+        let then_defined = self.defined.clone();
+        self.defined = before_if.clone();
 
         let else_body = if let Some((_, next_line)) = self.lines.get(self.pos) {
             if next_line == "} else {" {
@@ -3851,7 +3931,17 @@ impl<'a> Parser<'a> {
                         )
                     })?;
                     else_stmts.push(ScalarCallStmt::Copy { dst, src: y });
+                } else if else_yield.is_some() {
+                    return Err(CallError::new(
+                        "E_CALL_PARSE",
+                        format!("line {line_no}: `yield` not allowed in non-value-producing `if`"),
+                    ));
                 }
+                let else_defined = self.defined.clone();
+                self.defined = then_defined
+                    .intersection(&else_defined)
+                    .cloned()
+                    .collect();
                 ScalarCallStmt::seq_balanced(else_stmts)
             } else {
                 if yield_dst.is_some() {
@@ -3860,9 +3950,11 @@ impl<'a> Parser<'a> {
                         format!("line {line_no}: value-producing `if` requires `}} else {{`"),
                     ));
                 }
+                self.defined = before_if;
                 ScalarCallStmt::Nop
             }
         } else {
+            self.defined = before_if;
             ScalarCallStmt::Nop
         };
 
@@ -3915,7 +4007,9 @@ impl<'a> Parser<'a> {
             })?
             .trim();
         let count_slot_raw = self.resolve_operand(count_tok, line_no, outer_stmts)?;
+        let before_loop = self.defined.clone();
         let iter_slot = self.get_or_alloc_var(iter_raw.trim())?;
+        self.mark_defined(iter_raw.trim())?;
         let count_slot = if count_slot_raw == iter_slot {
             let tmp = self.alloc_temp_slot();
             outer_stmts.push(ScalarCallStmt::Copy {
@@ -3926,7 +4020,14 @@ impl<'a> Parser<'a> {
         } else {
             count_slot_raw
         };
-        let (body_stmts, _) = self.parse_block(false, next_depth)?;
+        let (body_stmts, body_yield) = self.parse_block(false, next_depth)?;
+        if body_yield.is_some() {
+            return Err(CallError::new(
+                "E_CALL_PARSE",
+                format!("line {line_no}: `yield` not allowed inside `for` loop"),
+            ));
+        }
+        self.defined = before_loop;
         Ok(ScalarCallStmt::ForLoop {
             count_slot,
             iter_slot,
@@ -4004,8 +4105,11 @@ impl<'a> Parser<'a> {
 
         let count_slot_raw = self.resolve_operand(count_tok, line_no, outer_stmts)?;
         let init_slot = self.resolve_operand(init_raw.trim(), line_no, outer_stmts)?;
+        let before_loop = self.defined.clone();
         let iter_slot = self.get_or_alloc_var(iter_raw.trim())?;
         let acc_slot = self.get_or_alloc_var(acc_raw.trim())?;
+        self.mark_defined(iter_raw.trim())?;
+        self.mark_defined(acc_raw.trim())?;
 
         let count_slot = self.alloc_temp_slot();
         outer_stmts.push(ScalarCallStmt::Copy {
@@ -4037,6 +4141,7 @@ impl<'a> Parser<'a> {
             dst,
             src: acc_slot,
         });
+        self.defined = before_loop;
         Ok(())
     }
 }
@@ -5259,5 +5364,105 @@ fn id_plus_one(%x: i64) -> i64 {
         assert_eq!(err_dup_dir.code, "E_PCC_DUPLICATE_JSON_KEY");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn negative_p2_24_definite_assignment_yield_and_contract_nul_controls() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+        // 1. Variable defined only in `then` branch read after `if` -> E_CALL_UNINITIALIZED_VAR
+        let branch_uninit = r#"
+fn branch_uninit(%c: i64) -> i64 {
+  if %c {
+    %x = const 7
+  } else {
+    %y = const 8
+  }
+  ret %x
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(branch_uninit, &reg)
+                .expect_err("branch-only var must fail")
+                .code,
+            "E_CALL_UNINITIALIZED_VAR"
+        );
+
+        // 2. Variable defined only inside `for` loop (0-trip) read after loop -> E_CALL_UNINITIALIZED_VAR
+        let loop_uninit = r#"
+fn loop_uninit(%n: i64) -> i64 {
+  for %i in 0..%n {
+    %x = i64.add %i, 1
+  }
+  ret %x
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(loop_uninit, &reg)
+                .expect_err("loop-only var must fail")
+                .code,
+            "E_CALL_UNINITIALIZED_VAR"
+        );
+
+        // 3. Self-referential uninitialized RHS (`%x = i64.add %x, 1`) -> E_CALL_UNINITIALIZED_VAR
+        let self_uninit = r#"
+fn self_uninit(%a: i64) -> i64 {
+  %x = i64.add %x, %a
+  ret %x
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(self_uninit, &reg)
+                .expect_err("self-referential uninitialized var must fail")
+                .code,
+            "E_CALL_UNINITIALIZED_VAR"
+        );
+
+        // 4. Duplicate `yield` or unreachable statement after `yield` -> E_CALL_UNREACHABLE_AFTER_YIELD
+        let dup_yield = r#"
+fn dup_yield(%c: i64) -> i64 {
+  %v = if %c {
+    yield 1
+    yield 2
+  } else {
+    yield 3
+  }
+  ret %v
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(dup_yield, &reg)
+                .expect_err("duplicate yield must fail")
+                .code,
+            "E_CALL_UNREACHABLE_AFTER_YIELD"
+        );
+
+        let stmt_after_yield = r#"
+fn dead_after_yield(%n: i64) -> i64 {
+  %v = iterate %n (%i, %acc = 0) {
+    yield %acc
+    %dead = i64.add %acc, 1
+  }
+  ret %v
+}
+"#;
+        assert_eq!(
+            parse_nssa_call_fn(stmt_after_yield, &reg)
+                .expect_err("statement after yield must fail")
+                .code,
+            "E_CALL_UNREACHABLE_AFTER_YIELD"
+        );
+
+        // 5. Embedded NUL byte in `try_compute_contract_blake3` -> E_CALL_CONTRACT_NUL_BYTE
+        let err_nul = try_compute_contract_blake3(
+            "foo\0bar",
+            "Ident",
+            2,
+            CalleeMemoryEffect::ReadOnly,
+            64,
+            "pre",
+        )
+        .expect_err("embedded NUL in contract_name must fail");
+        assert_eq!(err_nul.code, "E_CALL_CONTRACT_NUL_BYTE");
     }
 }

@@ -1841,6 +1841,7 @@ struct CheckContext<'a> {
     dispatched_events: BTreeSet<u64>,
     reached_services: BTreeSet<SwImportId>,
     checked_memory_accesses: usize,
+    break_exits: Vec<Vec<FlowEnv>>,
 }
 
 impl<'a> CheckContext<'a> {
@@ -2138,6 +2139,12 @@ impl<'a> CheckContext<'a> {
                         "break_if condition slot {cond_slot} cannot be a pointer/opaque handle"
                     )));
                 }
+                let Some(top_breaks) = self.break_exits.last_mut() else {
+                    return Err(OsTypeError::InvalidRoleRule(
+                        "break_if encountered outside of a ForLoop".to_string(),
+                    ));
+                };
+                top_breaks.push(env.clone());
                 Ok(())
             }
             StoreWorldStmt::Pair(a, b) => {
@@ -3581,10 +3588,17 @@ impl<'a> CheckContext<'a> {
         let iter_hi = count_range.hi.saturating_sub(1);
         let iter_range = U64Range { lo: 0, hi: iter_hi };
 
-        // Fixed-point check with widening (up to 3 passes) so loop-carried slots are sound for
-        // arbitrary iteration counts while preserving masked/bounded loop idioms!
+        // Fixed-point check with widening (up to MAX_LOOP_WIDEN_PASSES) so loop-carried slots,
+        // buffer epochs, mailbox permits, and mailbox word ranges are sound for arbitrary
+        // iteration counts while preserving masked/bounded loop idioms. Fail closed if the
+        // fixed point does not converge; only accept after `check_stmt(body)` succeeds on the
+        // exact converged `cur_entry`.
+        const MAX_LOOP_WIDEN_PASSES: usize = 16;
         let mut cur_entry = loop_entry_env;
-        for pass in 0..3 {
+        let mut loop_mutated_epochs: BTreeMap<u32, u64> = BTreeMap::new();
+        let mut converged = false;
+        let mut converged_breaks: Vec<FlowEnv> = Vec::new();
+        for pass in 0..MAX_LOOP_WIDEN_PASSES {
             let mut body_env = cur_entry.clone();
             let iter_vid = self.fresh_value_id();
             body_env.slots[iter_slot] = SlotState {
@@ -3593,9 +3607,28 @@ impl<'a> CheckContext<'a> {
                 status_of_permit: None,
                 cond_fact: None,
             };
-            self.check_stmt(body, &mut body_env)?;
+            self.break_exits.push(Vec::new());
+            let body_res = self.check_stmt(body, &mut body_env);
+            let pass_breaks = self.break_exits.pop().unwrap_or_default();
+            body_res?;
 
             let mut next_entry = self.join_envs(&cur_entry, &body_env);
+            // Stabilize buffer epochs for buffers mutated inside the loop so each mutated buffer
+            // gets one fresh loop-scoped epoch distinct from pre-loop epochs (invalidating any
+            // pre-loop permit bindings) while permitting fixed-point convergence.
+            for (&bid, &body_ep) in &body_env.buffer_epochs {
+                let cur_ep = cur_entry.buffer_epochs.get(&bid).copied();
+                if cur_ep != Some(body_ep) {
+                    let stable_ep = *loop_mutated_epochs
+                        .entry(bid)
+                        .or_insert_with(|| self.fresh_epoch());
+                    next_entry.buffer_epochs.insert(bid, stable_ep);
+                }
+            }
+            for (&bid, &stable_ep) in &loop_mutated_epochs {
+                next_entry.buffer_epochs.insert(bid, stable_ep);
+            }
+
             if pass >= 1 {
                 for (slot_idx, (prev_s, next_s)) in
                     cur_entry.slots.iter().zip(next_entry.slots.iter_mut()).enumerate()
@@ -3620,17 +3653,34 @@ impl<'a> CheckContext<'a> {
                 .slots
                 .iter()
                 .zip(next_entry.slots.iter())
-                .all(|(a, b)| a.prov == b.prov)
-                && cur_entry.mailbox_word_ranges == next_entry.mailbox_word_ranges;
+                .all(|(a, b)| {
+                    a.prov == b.prov
+                        && a.cond_fact == b.cond_fact
+                        && a.status_of_permit == b.status_of_permit
+                })
+                && cur_entry.mailbox_word_ranges == next_entry.mailbox_word_ranges
+                && cur_entry.buffer_epochs == next_entry.buffer_epochs
+                && cur_entry.mailbox_permits == next_entry.mailbox_permits;
             cur_entry = next_entry;
             if same_provs {
+                converged = true;
+                converged_breaks = pass_breaks;
                 break;
             }
         }
+        if !converged {
+            return Err(OsTypeError::InvalidRoleRule(format!(
+                "ForLoop fixed-point analysis failed to converge within {MAX_LOOP_WIDEN_PASSES} passes"
+            )));
+        }
 
-        // Sound 0-trip join: merge pre-loop state with post-loop widened state, restoring pre-loop
-        // permits (which were never consumed inside the loop because LockedByLoop enforced that!).
+        // Sound 0-trip + break-exit join: merge pre-loop state, post-loop widened state, and ALL
+        // `break_if` early-exit states from the converged pass, restoring pre-loop permits
+        // (which were never consumed inside the loop because LockedByLoop enforced that!).
         let mut after_env = self.join_envs(&pre_env, &cur_entry);
+        for brk_env in &converged_breaks {
+            after_env = self.join_envs(&after_env, brk_env);
+        }
         for (pid, st) in saved_pre_loop_permits {
             after_env.permit_states.insert(pid, st);
         }
@@ -3816,6 +3866,104 @@ fn widen_provenance(prev: &ValueProvenance, next: &ValueProvenance) -> ValueProv
         (ValueProvenance::Scalar { range: rp }, ValueProvenance::Scalar { range: rn }) => {
             ValueProvenance::Scalar {
                 range: U64Range::widen(*rp, *rn),
+            }
+        }
+        (
+            ValueProvenance::ScratchPtr {
+                base_id: ba,
+                writable: wa,
+                slice_start: ssa,
+                slice_end: sea,
+                offset_range: ora,
+            },
+            ValueProvenance::ScratchPtr {
+                base_id: bb,
+                writable: wb,
+                slice_start: ssb,
+                slice_end: seb,
+                offset_range: orb,
+            },
+        ) if ba == bb && ssa == ssb && sea == seb => ValueProvenance::ScratchPtr {
+            base_id: *ba,
+            writable: *wa && *wb,
+            slice_start: *ssa,
+            slice_end: *sea,
+            offset_range: U64Range::widen(*ora, *orb),
+        },
+        (
+            ValueProvenance::WorldArenaPtr {
+                base_id: ba,
+                arena_len: la,
+                offset_range: ora,
+            },
+            ValueProvenance::WorldArenaPtr {
+                base_id: bb,
+                arena_len: lb,
+                offset_range: orb,
+            },
+        ) if ba == bb && la == lb => ValueProvenance::WorldArenaPtr {
+            base_id: *ba,
+            arena_len: *la,
+            offset_range: U64Range::widen(*ora, *orb),
+        },
+        (
+            ValueProvenance::ProtectedPtr {
+                base_id: ba,
+                region_id: ra,
+                authority_id: aa,
+                writable: wa,
+                slice_start: ssa,
+                slice_end: sea,
+                offset_range: ora,
+            },
+            ValueProvenance::ProtectedPtr {
+                base_id: bb,
+                region_id: rb,
+                authority_id: ab,
+                writable: wb,
+                slice_start: ssb,
+                slice_end: seb,
+                offset_range: orb,
+            },
+        ) if ba == bb && ra == rb && aa == ab && ssa == ssb && sea == seb => {
+            ValueProvenance::ProtectedPtr {
+                base_id: *ba,
+                region_id: ra.clone(),
+                authority_id: aa.clone(),
+                writable: *wa && *wb,
+                slice_start: *ssa,
+                slice_end: *sea,
+                offset_range: U64Range::widen(*ora, *orb),
+            }
+        }
+        (
+            ValueProvenance::OpaqueHandle {
+                base_id: ba,
+                region_id: ra,
+                authority_id: aa,
+                writable: wa,
+                slice_start: ssa,
+                slice_end: sea,
+                offset_range: ora,
+            },
+            ValueProvenance::OpaqueHandle {
+                base_id: bb,
+                region_id: rb,
+                authority_id: ab,
+                writable: wb,
+                slice_start: ssb,
+                slice_end: seb,
+                offset_range: orb,
+            },
+        ) if ba == bb && ra == rb && aa == ab && ssa == ssb && sea == seb => {
+            ValueProvenance::OpaqueHandle {
+                base_id: *ba,
+                region_id: ra.clone(),
+                authority_id: aa.clone(),
+                writable: *wa && *wb,
+                slice_start: *ssa,
+                slice_end: *sea,
+                offset_range: U64Range::widen(*ora, *orb),
             }
         }
         _ => join_provenance(prev, next),
@@ -4751,6 +4899,7 @@ pub fn check_os_node(
         dispatched_events: BTreeSet::new(),
         reached_services: BTreeSet::new(),
         checked_memory_accesses: 0,
+        break_exits: Vec::new(),
     };
 
     ctx.check_stmt(ast.body(), &mut env)?;
@@ -6945,5 +7094,121 @@ fn cap_arena_mock(buf.u8 %arena, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
             id_diff_mb, cap_id,
             "SwImportId MUST change when required_mailbox_consts changes"
         );
+    }
+
+    #[test]
+    fn negative_p1_25_break_if_dirty_range_and_mailbox_followed_by_clean_code_fails() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let (catalog, cap_id, nvme_id, cap_spec, nvme_spec) =
+            build_step2_cap_and_nvme_catalog(vec![1]);
+        let rule = step2_root_rule(cap_id, nvme_id, cap_spec, nvme_spec);
+
+        // (a1) break_if exits loop while %idx is OOB (512 >= 128), followed by dead clean `%idx = 0`.
+        let break_oob_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn break_oob_after_loop(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %idx = 0
+  let mut %ret = 0
+  %n = const 4
+  for %i in 0..%n {{
+    %idx = 512
+    break_if %event
+    %idx = 0
+  }}
+  buf.store.u64 %io, %idx, %ret
+  ret %ret
+}}
+"#
+        );
+        let p_oob = parse_store_world_ssa_with_exact_imports(&break_oob_src, &reg, &catalog)
+            .expect("parse break_oob_after_loop");
+        let err_oob = check_os_node(&p_oob, &rule, &catalog)
+            .expect_err("break_if with dirty OOB index followed by dead clean code MUST fail");
+        assert_eq!(err_oob.code(), E_OS_OFFSET_WRAP_OR_OOB);
+
+        // (a2) break_if exits loop after writing scheme=99 (violating MailboxWordInvariant scheme==5),
+        // followed by dead clean write scheme=5 before calling cap_arena_exec!
+        let break_mb_src = format!(
+            r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn break_mailbox_invariant(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {{
+  %p_cap = i64.add %world, 0
+  %p_nvme = i64.add %world, 8192
+  let mut %ret = -2
+  %is_ev0 = i64.eq %event, 0
+  if %is_ev0 {{
+    %ret = 0
+  }} else {{
+    %is_ev3 = i64.eq %event, 3
+    if %is_ev3 {{
+      buf.store.u64 %io, 16, 5
+      buf.store.u64 %io, 24, 1
+      %n = const 4
+      for %i in 0..%n {{
+        buf.store.u64 %io, 16, 99
+        break_if %arg
+        buf.store.u64 %io, 16, 5
+      }}
+      %permit = call_sw @os_cap_arena_exec#{cap_id}(%p_cap, %io, 2, 0)
+      %ok = i64.eq %permit, 0
+      if %ok {{
+        %ret = call_sw @os_nvme_queue_exec#{nvme_id}(%p_nvme, %io, 1, %permit)
+      }} else {{
+      }}
+    }} else {{
+    }}
+  }}
+  ret %ret
+}}
+"#
+        );
+        let p_mb = parse_store_world_ssa_with_exact_imports(&break_mb_src, &reg, &catalog)
+            .expect("parse break_mailbox_invariant");
+        let err_mb = check_os_node(&p_mb, &rule, &catalog)
+            .expect_err("break_if violating MailboxWordInvariant followed by clean write MUST fail");
+        assert_eq!(err_mb.code(), E_OS_FORGED_PERMIT);
+    }
+
+    #[test]
+    fn negative_p1_25_two_hop_shift_register_oob_on_iter3_fails() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let (catalog, cap_id, nvme_id, cap_spec, nvme_spec) =
+            build_step2_cap_and_nvme_catalog(vec![1]);
+        let rule = step2_root_rule(cap_id, nvme_id, cap_spec, nvme_spec);
+
+        // 2-hop shift register: a <- b <- c <- 512.
+        // Iteration 0: writes io[0] (ok), shifts c=512
+        // Iteration 1: writes io[0] (ok), shifts b=512
+        // Iteration 2: writes io[0] (ok), shifts a=512
+        // Iteration 3: writes io[512] -> OOB on 128-byte %io!
+        let shift_src = r#"
+@pre writable_const 0 16384
+@pre writable_const 1 128
+fn shift_reg_oob(buf.u8 %world, buf.u8 %io, %event: i64, %arg: i64) -> i64 {
+  let mut %a = 0
+  let mut %b = 0
+  let mut %c = 0
+  %bad = const 512
+  %z = const 0
+  %n = const 8
+  for %i in 0..%n {
+    buf.store.u64 %io, %a, %z
+    %a = copy %b
+    %b = copy %c
+    %c = copy %bad
+  }
+  ret %z
+}
+"#;
+        let p_shift = parse_store_world_ssa_with_exact_imports(shift_src, &reg, &catalog)
+            .expect("parse shift_reg_oob");
+        let err_shift = check_os_node(&p_shift, &rule, &catalog)
+            .expect_err("2-hop shift register writing OOB on iteration 3 MUST fail closed");
+        assert_eq!(err_shift.code(), E_OS_OFFSET_WRAP_OR_OOB);
     }
 }

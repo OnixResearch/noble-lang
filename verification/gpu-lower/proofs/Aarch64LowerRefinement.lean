@@ -256,7 +256,7 @@ theorem a64_fnv1a_kat_foobar :
 /-- Exact 32-bit ARM64 machine words emitted by
     `noble-lower compile-aarch64 --kernel a64_fnv1a_step_u64` (14 words = 56 bytes). -/
 def a64_fnv1a_step_u64_words : List UInt32 :=
-  [ 0xf9400021, -- 0x00: ldr  x1, [x1, #0]
+  [ 0x39400021, -- 0x00: ldrb w1, [x1, #0]  (single-byte load; zero over-read into guard pages)
     0x92401c21, -- 0x04: and  x1, x1, #0xff
     0xca010000, -- 0x08: eor  x0, x0, x1
     0xd37ff802, -- 0x0c: lsl  x2, x0, #1
@@ -278,7 +278,7 @@ def a64_fnv1a_step_u64_bytes : List UInt8 :=
 theorem a64_fnv1a_step_u64_validates :
     validateA64Words a64_fnv1a_step_u64_words = true := rfl
 
-private theorem fnv_dec_0  : fetchDecodeA64 a64_fnv1a_step_u64_bytes 0  = some (.ldrU64 ⟨1, by decide⟩ ⟨1, by decide⟩ 0#12) := rfl
+private theorem fnv_dec_0  : fetchDecodeA64 a64_fnv1a_step_u64_bytes 0  = some (.ldrbU8 ⟨1, by decide⟩ ⟨1, by decide⟩ 0#12) := rfl
 private theorem fnv_dec_4  : fetchDecodeA64 a64_fnv1a_step_u64_bytes 4  = some (.andImm ⟨1, by decide⟩ ⟨1, by decide⟩ 0xff#64) := rfl
 private theorem fnv_dec_8  : fetchDecodeA64 a64_fnv1a_step_u64_bytes 8  = some (.eorReg ⟨0, by decide⟩ ⟨0, by decide⟩ ⟨1, by decide⟩) := rfl
 private theorem fnv_dec_12 : fetchDecodeA64 a64_fnv1a_step_u64_bytes 12 = some (.lslImm ⟨2, by decide⟩ ⟨0, by decide⟩ 1) := rfl
@@ -293,224 +293,246 @@ private theorem fnv_dec_44 : fetchDecodeA64 a64_fnv1a_step_u64_bytes 44 = some (
 private theorem fnv_dec_48 : fetchDecodeA64 a64_fnv1a_step_u64_bytes 48 = some (.addReg ⟨0, by decide⟩ ⟨2, by decide⟩ ⟨3, by decide⟩) := rfl
 private theorem fnv_dec_52 : fetchDecodeA64 a64_fnv1a_step_u64_bytes 52 = some (.ret ⟨30, by decide⟩) := rfl
 
-/-- End-to-end pure Lean 4.35 refinement proof for `a64_fnv1a_step_u64` directly on its
-    14 emitted ARM64 machine words (`56` bytes):
+private theorem zeroExtend_byte_and_ff (b : UInt8) :
+    BitVec.zeroExtend 64 b.toBitVec &&& 0xff#64 = BitVec.zeroExtend 64 b.toBitVec := by
+  apply BitVec.eq_of_toNat_eq
+  have hlt : b.toBitVec.toNat < 256 := b.toBitVec.isLt
+  have hmod : b.toBitVec.toNat % 2 ^ 64 = b.toBitVec.toNat := Nat.mod_eq_of_lt (by omega)
+  simp only [BitVec.toNat_and, BitVec.toNat_setWidth, BitVec.toNat_ofNat, hmod]
+  change b.toBitVec.toNat &&& (2 ^ 8 - 1) = b.toBitVec.toNat
+  rw [Nat.and_two_pow_sub_one_eq_mod]
+  exact Nat.mod_eq_of_lt hlt
+
+/-- End-to-end pure Lean 4.35 permission-checked refinement proof for `a64_fnv1a_step_u64`
+    directly on its 14 emitted ARM64 machine words (`56` bytes):
+    - Requires ONLY **1 readable byte** at `x1` (`MemReadableRange auth (init.regs regX1) 1`),
+      NOT 8 bytes (safe right next to a `PROT_NONE` guard page!)
     - Exact return value `x0 = fnv1aStep64Spec (init.regs regX0) (init.mem (init.regs regX1))`
     - Exact constant step count (`14`)
     - Read-only memory invariance (`post.mem = init.mem`)
     - Strict AAPCS64 callee-saved preservation (`x19..x30`, `sp`). -/
-theorem a64_fnv1a_step_u64_sound (init : A64AbiInit) (fuel : Nat)
-    (hpre : a64AbiPrecond init) (hfuel : 14 ≤ fuel) :
+theorem a64_fnv1a_step_u64_sound_auth (auth : MemAuth) (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init)
+    (hread1 : MemReadableRange auth (init.regs regX1) 1)
+    (hfuel : 14 ≤ fuel) :
     ∃ post,
-      execA64Abi a64_fnv1a_step_u64_bytes fuel init = some post ∧
+      execA64AbiAuth auth a64_fnv1a_step_u64_bytes fuel init = some post ∧
       post.halted = true ∧
       post.regs regX0 = fnv1aStep64Spec (init.regs regX0) (init.mem (init.regs regX1)) ∧
       post.steps = 14 ∧
       post.mem = init.mem ∧
       a64CalleeSavedPreserved init post := by
   obtain ⟨k, rfl⟩ : ∃ k, fuel = k + 14 := ⟨fuel - 14, by omega⟩
-  unfold execA64Abi initA64State
+  unfold execA64AbiAuth initA64State
   let h0 := init.regs regX0
   let ptr := init.regs regX1
-  let w64 := readMem64Le init.mem ptr
   let b64 := BitVec.zeroExtend 64 (init.mem ptr).toBitVec
   let h := h0 ^^^ b64
-  -- Step 1 (0x00): ldr x1, [x1, #0]
-  have hs0 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hcan0 : auth.canRead ptr = true := by
+    have hr := hread1 0 (by omega)
+    simpa [ptr, BitVec.add_zero] using hr
+  -- Step 1 (0x00): ldrb w1, [x1, #0]  (checks strictly 1 byte: auth.canRead ptr)
+  have hs0 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := init.regs, sp := init.sp, pc := 0#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 0, halted := false } =
-      some { regs := writeRegZ init.regs ⟨1, by decide⟩ w64,
+      some { regs := writeRegZ init.regs ⟨1, by decide⟩ b64,
              sp := init.sp, pc := 4#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 1, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat, Nat.zero_mod,
-      fnv_dec_0, stepInstrA64, readRegSp_1]
-    have hzero : ptr + (BitVec.zeroExtend 64 0#12 <<< 3) = ptr := by
-      rw [show (BitVec.zeroExtend 64 0#12 <<< 3 : BitVec 64) = 0#64 by rfl, BitVec.add_zero]
-    rw [hzero]
+    have hzero : ptr + BitVec.zeroExtend 64 0#12 = ptr := by
+      rw [show (BitVec.zeroExtend 64 0#12 : BitVec 64) = 0#64 by rfl, BitVec.add_zero]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat, Nat.zero_mod,
+      fnv_dec_0, stepInstrA64Auth, stepInstrA64, readRegSp_1, show init.regs regX1 = ptr from rfl,
+      hzero, hcan0]
     rfl
-  rw [execA64_step rfl hs0]
-  let r1 := writeRegZ init.regs ⟨1, by decide⟩ w64
+  rw [execA64Auth_step rfl hs0]
+  let r1 := writeRegZ init.regs ⟨1, by decide⟩ b64
   have hr1_0 : r1 regX0 = h0 := writeRegZ_ne (by decide) _ regX0 (by decide)
-  have hr1_1 : r1 regX1 = w64 := writeRegZ_eq (by decide) _
+  have hr1_1 : r1 regX1 = b64 := writeRegZ_eq (by decide) _
   -- Step 2 (0x04): and x1, x1, #0xff
-  have hs1 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs1 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r1, sp := init.sp, pc := 4#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 1, halted := false } =
       some { regs := writeRegZ r1 ⟨1, by decide⟩ b64,
              sp := init.sp, pc := 8#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 2, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (4#64 : BitVec 64).toNat = 4 by rfl, fnv_dec_4, stepInstrA64, readRegZ_1, hr1_1]
-    rw [writeRegSp_lt (by decide), readMem64Le_and_ff]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (4#64 : BitVec 64).toNat = 4 by rfl, fnv_dec_4, stepInstrA64Auth, stepInstrA64,
+      readRegZ_1, hr1_1]
+    rw [writeRegSp_lt (by decide), zeroExtend_byte_and_ff]
     rfl
-  rw [execA64_step rfl hs1]
+  rw [execA64Auth_step rfl hs1]
   let r2 := writeRegZ r1 ⟨1, by decide⟩ b64
   have hr2_0 : r2 regX0 = h0 := Eq.trans (writeRegZ_ne (n := 1) (by decide) _ regX0 (by decide)) hr1_0
   have hr2_1 : r2 regX1 = b64 := writeRegZ_eq (n := 1) (by decide) _
   -- Step 3 (0x08): eor x0, x0, x1
-  have hs2 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs2 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r2, sp := init.sp, pc := 8#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 2, halted := false } =
       some { regs := writeRegZ r2 ⟨0, by decide⟩ h,
              sp := init.sp, pc := 12#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 3, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (8#64 : BitVec 64).toNat = 8 by rfl, fnv_dec_8, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (8#64 : BitVec 64).toNat = 8 by rfl, fnv_dec_8, stepInstrA64Auth, stepInstrA64,
       readRegZ_0, readRegZ_1, hr2_0, hr2_1]
     rfl
-  rw [execA64_step rfl hs2]
+  rw [execA64Auth_step rfl hs2]
   let r3 := writeRegZ r2 ⟨0, by decide⟩ h
   have hr3_0 : r3 regX0 = h := writeRegZ_eq (n := 0) (by decide) _
   -- Step 4 (0x0c): lsl x2, x0, #1
-  have hs3 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs3 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r3, sp := init.sp, pc := 12#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 3, halted := false } =
       some { regs := writeRegZ r3 ⟨2, by decide⟩ (h <<< 1),
              sp := init.sp, pc := 16#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 4, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (12#64 : BitVec 64).toNat = 12 by rfl, fnv_dec_12, stepInstrA64, readRegZ_0, hr3_0]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (12#64 : BitVec 64).toNat = 12 by rfl, fnv_dec_12, stepInstrA64Auth, stepInstrA64,
+      readRegZ_0, hr3_0]
     rfl
-  rw [execA64_step rfl hs3]
+  rw [execA64Auth_step rfl hs3]
   let r4 := writeRegZ r3 ⟨2, by decide⟩ (h <<< 1)
   have hr4_0 : r4 regX0 = h := Eq.trans (writeRegZ_ne (n := 2) (by decide) _ regX0 (by decide)) hr3_0
   have hr4_2 : r4 regX2 = h <<< 1 := writeRegZ_eq (n := 2) (by decide) _
   -- Step 5 (0x10): add x2, x0, x2
   let t1 := h + (h <<< 1)
-  have hs4 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs4 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r4, sp := init.sp, pc := 16#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 4, halted := false } =
       some { regs := writeRegZ r4 ⟨2, by decide⟩ t1,
              sp := init.sp, pc := 20#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 5, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (16#64 : BitVec 64).toNat = 16 by rfl, fnv_dec_16, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (16#64 : BitVec 64).toNat = 16 by rfl, fnv_dec_16, stepInstrA64Auth, stepInstrA64,
       readRegZ_0, readRegZ_2, hr4_0, hr4_2]
     rfl
-  rw [execA64_step rfl hs4]
+  rw [execA64Auth_step rfl hs4]
   let r5 := writeRegZ r4 ⟨2, by decide⟩ t1
   have hr5_0 : r5 regX0 = h := Eq.trans (writeRegZ_ne (n := 2) (by decide) _ regX0 (by decide)) hr4_0
   have hr5_2 : r5 regX2 = t1 := writeRegZ_eq (n := 2) (by decide) _
   -- Step 6 (0x14): lsl x3, x2, #4
-  have hs5 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs5 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r5, sp := init.sp, pc := 20#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 5, halted := false } =
       some { regs := writeRegZ r5 ⟨3, by decide⟩ (t1 <<< 4),
              sp := init.sp, pc := 24#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 6, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (20#64 : BitVec 64).toNat = 20 by rfl, fnv_dec_20, stepInstrA64, readRegZ_2, hr5_2]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (20#64 : BitVec 64).toNat = 20 by rfl, fnv_dec_20, stepInstrA64Auth, stepInstrA64,
+      readRegZ_2, hr5_2]
     rfl
-  rw [execA64_step rfl hs5]
+  rw [execA64Auth_step rfl hs5]
   let r6 := writeRegZ r5 ⟨3, by decide⟩ (t1 <<< 4)
   have hr6_0 : r6 regX0 = h := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX0 (by decide)) hr5_0
   have hr6_2 : r6 regX2 = t1 := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX2 (by decide)) hr5_2
   have hr6_3 : r6 regX3 = t1 <<< 4 := writeRegZ_eq (n := 3) (by decide) _
   -- Step 7 (0x18): add x2, x2, x3
   let t2 := t1 + (t1 <<< 4)
-  have hs6 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs6 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r6, sp := init.sp, pc := 24#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 6, halted := false } =
       some { regs := writeRegZ r6 ⟨2, by decide⟩ t2,
              sp := init.sp, pc := 28#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 7, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (24#64 : BitVec 64).toNat = 24 by rfl, fnv_dec_24, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (24#64 : BitVec 64).toNat = 24 by rfl, fnv_dec_24, stepInstrA64Auth, stepInstrA64,
       readRegZ_2, readRegZ_3, hr6_2, hr6_3]
     rfl
-  rw [execA64_step rfl hs6]
+  rw [execA64Auth_step rfl hs6]
   let r7 := writeRegZ r6 ⟨2, by decide⟩ t2
   have hr7_0 : r7 regX0 = h := Eq.trans (writeRegZ_ne (n := 2) (by decide) _ regX0 (by decide)) hr6_0
   have hr7_2 : r7 regX2 = t2 := writeRegZ_eq (n := 2) (by decide) _
   -- Step 8 (0x1c): lsl x3, x0, #7
-  have hs7 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs7 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r7, sp := init.sp, pc := 28#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 7, halted := false } =
       some { regs := writeRegZ r7 ⟨3, by decide⟩ (h <<< 7),
              sp := init.sp, pc := 32#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 8, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (28#64 : BitVec 64).toNat = 28 by rfl, fnv_dec_28, stepInstrA64, readRegZ_0, hr7_0]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (28#64 : BitVec 64).toNat = 28 by rfl, fnv_dec_28, stepInstrA64Auth, stepInstrA64,
+      readRegZ_0, hr7_0]
     rfl
-  rw [execA64_step rfl hs7]
+  rw [execA64Auth_step rfl hs7]
   let r8 := writeRegZ r7 ⟨3, by decide⟩ (h <<< 7)
   have hr8_0 : r8 regX0 = h := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX0 (by decide)) hr7_0
   have hr8_2 : r8 regX2 = t2 := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX2 (by decide)) hr7_2
   have hr8_3 : r8 regX3 = h <<< 7 := writeRegZ_eq (n := 3) (by decide) _
   -- Step 9 (0x20): add x2, x2, x3
   let t3 := t2 + (h <<< 7)
-  have hs8 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs8 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r8, sp := init.sp, pc := 32#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 8, halted := false } =
       some { regs := writeRegZ r8 ⟨2, by decide⟩ t3,
              sp := init.sp, pc := 36#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 9, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (32#64 : BitVec 64).toNat = 32 by rfl, fnv_dec_32, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (32#64 : BitVec 64).toNat = 32 by rfl, fnv_dec_32, stepInstrA64Auth, stepInstrA64,
       readRegZ_2, readRegZ_3, hr8_2, hr8_3]
     rfl
-  rw [execA64_step rfl hs8]
+  rw [execA64Auth_step rfl hs8]
   let r9 := writeRegZ r8 ⟨2, by decide⟩ t3
   have hr9_0 : r9 regX0 = h := Eq.trans (writeRegZ_ne (n := 2) (by decide) _ regX0 (by decide)) hr8_0
   have hr9_2 : r9 regX2 = t3 := writeRegZ_eq (n := 2) (by decide) _
   -- Step 10 (0x24): lsl x3, x0, #8
-  have hs9 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs9 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r9, sp := init.sp, pc := 36#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 9, halted := false } =
       some { regs := writeRegZ r9 ⟨3, by decide⟩ (h <<< 8),
              sp := init.sp, pc := 40#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 10, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (36#64 : BitVec 64).toNat = 36 by rfl, fnv_dec_36, stepInstrA64, readRegZ_0, hr9_0]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (36#64 : BitVec 64).toNat = 36 by rfl, fnv_dec_36, stepInstrA64Auth, stepInstrA64,
+      readRegZ_0, hr9_0]
     rfl
-  rw [execA64_step rfl hs9]
+  rw [execA64Auth_step rfl hs9]
   let r10 := writeRegZ r9 ⟨3, by decide⟩ (h <<< 8)
   have hr10_0 : r10 regX0 = h := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX0 (by decide)) hr9_0
   have hr10_2 : r10 regX2 = t3 := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX2 (by decide)) hr9_2
   have hr10_3 : r10 regX3 = h <<< 8 := writeRegZ_eq (n := 3) (by decide) _
   -- Step 11 (0x28): add x2, x2, x3
   let t4 := t3 + (h <<< 8)
-  have hs10 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs10 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r10, sp := init.sp, pc := 40#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 10, halted := false } =
       some { regs := writeRegZ r10 ⟨2, by decide⟩ t4,
              sp := init.sp, pc := 44#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 11, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (40#64 : BitVec 64).toNat = 40 by rfl, fnv_dec_40, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (40#64 : BitVec 64).toNat = 40 by rfl, fnv_dec_40, stepInstrA64Auth, stepInstrA64,
       readRegZ_2, readRegZ_3, hr10_2, hr10_3]
     rfl
-  rw [execA64_step rfl hs10]
+  rw [execA64Auth_step rfl hs10]
   let r11 := writeRegZ r10 ⟨2, by decide⟩ t4
   have hr11_0 : r11 regX0 = h := Eq.trans (writeRegZ_ne (n := 2) (by decide) _ regX0 (by decide)) hr10_0
   have hr11_2 : r11 regX2 = t4 := writeRegZ_eq (n := 2) (by decide) _
   -- Step 12 (0x2c): lsl x3, x0, #40
-  have hs11 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs11 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r11, sp := init.sp, pc := 44#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 11, halted := false } =
       some { regs := writeRegZ r11 ⟨3, by decide⟩ (h <<< 40),
              sp := init.sp, pc := 48#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 12, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (44#64 : BitVec 64).toNat = 44 by rfl, fnv_dec_44, stepInstrA64, readRegZ_0, hr11_0]
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (44#64 : BitVec 64).toNat = 44 by rfl, fnv_dec_44, stepInstrA64Auth, stepInstrA64,
+      readRegZ_0, hr11_0]
     rfl
-  rw [execA64_step rfl hs11]
+  rw [execA64Auth_step rfl hs11]
   let r12 := writeRegZ r11 ⟨3, by decide⟩ (h <<< 40)
   have hr12_2 : r12 regX2 = t4 := Eq.trans (writeRegZ_ne (n := 3) (by decide) _ regX2 (by decide)) hr11_2
   have hr12_3 : r12 regX3 = h <<< 40 := writeRegZ_eq (n := 3) (by decide) _
   -- Step 13 (0x30): add x0, x2, x3
   let res := t4 + (h <<< 40)
-  have hs12 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs12 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r12, sp := init.sp, pc := 48#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 12, halted := false } =
       some { regs := writeRegZ r12 ⟨0, by decide⟩ res,
              sp := init.sp, pc := 52#64, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 13, halted := false } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (48#64 : BitVec 64).toNat = 48 by rfl, fnv_dec_48, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (48#64 : BitVec 64).toNat = 48 by rfl, fnv_dec_48, stepInstrA64Auth, stepInstrA64,
       readRegZ_2, readRegZ_3, hr12_2, hr12_3]
     rfl
-  rw [execA64_step rfl hs12]
+  rw [execA64Auth_step rfl hs12]
   let r13 := writeRegZ r12 ⟨0, by decide⟩ res
   -- Callee-saved register preservation chain
   have hcs1  : ∀ s ∈ a64CalleeSavedRegs, r1  s = init.regs s := cs_writeZ (fun _ _ => rfl) 1 (by decide) _
@@ -530,20 +552,34 @@ theorem a64_fnv1a_step_u64_sound (init : A64AbiInit) (fuel : Nat)
     rw [hcs13 regLr (by simp [a64CalleeSavedRegs, regLr])]
     exact hpre
   -- Step 14 (0x34): ret
-  have hs13 : stepOneA64 a64_fnv1a_step_u64_bytes
+  have hs13 : stepOneA64Auth auth a64_fnv1a_step_u64_bytes
       { regs := r13, sp := init.sp, pc := 52#64, flags := A64Flags.zero,
         mem := init.mem, retAddr := init.retAddr, steps := 13, halted := false } =
       some { regs := r13, sp := init.sp, pc := init.retAddr, flags := A64Flags.zero,
              mem := init.mem, retAddr := init.retAddr, steps := 14, halted := true } := by
-    simp only [stepOneA64, Bool.false_eq_true, ↓reduceIte,
-      show (52#64 : BitVec 64).toNat = 52 by rfl, fnv_dec_52, stepInstrA64,
+    simp only [stepOneA64Auth, Bool.false_eq_true, ↓reduceIte,
+      show (52#64 : BitVec 64).toNat = 52 by rfl, fnv_dec_52, stepInstrA64Auth, stepInstrA64,
       readRegZ_30, hr13_lr, decide_true]
-  rw [execA64_step rfl hs13, execA64_halted rfl]
+  rw [execA64Auth_step rfl hs13, execA64Auth_halted rfl]
   refine ⟨_, rfl, rfl, ?_, rfl, rfl, ⟨hcs13, rfl⟩⟩
   have hr13_0 : r13 regX0 = res := writeRegZ_eq (n := 0) (by decide) _
   dsimp only
   rw [hr13_0]
   exact fnv1a_shift_add_mul_prime h
+
+/-- Corollary: unguarded `execA64Abi` soundness for `a64_fnv1a_step_u64` (obtained by
+    instantiating `a64_fnv1a_step_u64_sound_auth` with `MemAuth.allowAll`). -/
+theorem a64_fnv1a_step_u64_sound (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init) (hfuel : 14 ≤ fuel) :
+    ∃ post,
+      execA64Abi a64_fnv1a_step_u64_bytes fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = fnv1aStep64Spec (init.regs regX0) (init.mem (init.regs regX1)) ∧
+      post.steps = 14 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post := by
+  simpa [execA64AbiAuth_allowAll] using
+    a64_fnv1a_step_u64_sound_auth MemAuth.allowAll init fuel hpre (fun _ _ => rfl) hfuel
 
 /-! ## 4. Kernel 5: `a64_chacha20_quarter_round` (RFC 8439 §2.1, 33 Words = 132 Bytes) -/
 
@@ -1172,6 +1208,32 @@ theorem a64_chacha20_tamper_1bit_rejected :
 theorem a64_callee_saved_x19_clobber_rejected :
     validateA64Words [0x8b010013, 0xd65f03c0] = false := rfl
 
+/-- Negative control 4 (P1-27a): legacy 8-byte `ldr x1, [x1, #0]` (`0xf9400021`) FAULTS (`none`)
+    when only 1 byte at `ptr` is readable (`[ptr+1 .. ptr+7]` hits a `PROT_NONE` guard page),
+    whereas `a64_fnv1a_step_u64_bytes` (`ldrb w1, [x1, #0]`, `0x39400021`) succeeds under
+    `a64_fnv1a_step_u64_sound_auth`! -/
+theorem a64_fnv1a_legacy_ldr64_faults_on_1byte_guard (init : A64AbiInit) :
+    let ptr := init.regs regX1
+    let auth1 : MemAuth := { canRead := fun a => a == ptr, canWrite := fun _ => false }
+    stepOneA64Auth auth1 (wordsToLeBytes [0xf9400021]) (initA64State init) = none := by
+  intro ptr auth1
+  have hdec : fetchDecodeA64 (wordsToLeBytes [0xf9400021]) 0 =
+      some (.ldrU64 ⟨1, by decide⟩ ⟨1, by decide⟩ 0#12) := rfl
+  have hzero : ptr + (BitVec.zeroExtend 64 0#12 <<< 3) = ptr := by
+    rw [show (BitVec.zeroExtend 64 0#12 <<< 3 : BitVec 64) = 0#64 by rfl, BitVec.add_zero]
+  have hne7 : ((ptr + 7#64) == ptr) = false := by
+    apply beq_false_of_ne
+    intro h
+    have h7 : (ptr + 7#64).toNat = ptr.toNat := congrArg BitVec.toNat h
+    simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at h7
+    have hlt := ptr.isLt
+    omega
+  have hcr : canReadRangeBool auth1 ptr 8 = false := by
+    simp [canReadRangeBool, auth1, hne7]
+  simp only [stepOneA64Auth, initA64State, Bool.false_eq_true, ↓reduceIte,
+    BitVec.toNat_ofNat, Nat.zero_mod, hdec, stepInstrA64Auth, readRegSp_1,
+    show init.regs regX1 = ptr from rfl, hzero, hcr]
+
 end Aarch64LowerRefinement
 
 #print axioms Aarch64LowerRefinement.a64_lowered_cap_attenuate_matches_pure_sem
@@ -1179,6 +1241,7 @@ end Aarch64LowerRefinement
 #print axioms Aarch64LowerRefinement.a64_lowered_sip_subsumption_matches_pure_sem
 #print axioms Aarch64LowerRefinement.a64_fnv1a_kat_foobar
 #print axioms Aarch64LowerRefinement.a64_fnv1a_step_u64_validates
+#print axioms Aarch64LowerRefinement.a64_fnv1a_step_u64_sound_auth
 #print axioms Aarch64LowerRefinement.a64_fnv1a_step_u64_sound
 #print axioms Aarch64LowerRefinement.a64_chacha20_quarter_round_kat_rfc8439
 #print axioms Aarch64LowerRefinement.a64_chacha20_quarter_round_validates
@@ -1186,3 +1249,4 @@ end Aarch64LowerRefinement
 #print axioms Aarch64LowerRefinement.a64_fnv1a_tamper_1bit_rejected
 #print axioms Aarch64LowerRefinement.a64_chacha20_tamper_1bit_rejected
 #print axioms Aarch64LowerRefinement.a64_callee_saved_x19_clobber_rejected
+#print axioms Aarch64LowerRefinement.a64_fnv1a_legacy_ldr64_faults_on_1byte_guard

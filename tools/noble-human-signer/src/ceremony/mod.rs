@@ -311,6 +311,22 @@ impl VerifiedCeremonyChainCore {
     }
 }
 
+/// Reject empty identifiers or strings containing newlines / ASCII control characters.
+pub fn validate_ceremony_identifier(field: &str, value: &str) -> Result<(), SignerError> {
+    if value.trim().is_empty()
+        || value.len() > 256
+        || value
+            .bytes()
+            .any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(SignerError::new(
+            E_CEREMONY_VERIFY_FAILED,
+            format!("{field} must be 1..=256 chars with no newlines or control characters"),
+        ));
+    }
+    Ok(())
+}
+
 /// Deterministic canonical message signed by a Level-1 release delegate (`<= LMS_MAX_MSG_BYTES`).
 pub fn canonical_artifact_signing_message(
     root_pubkey_blake3: &str,
@@ -318,15 +334,10 @@ pub fn canonical_artifact_signing_message(
     artifact_blake3: &str,
     artifact_label: &str,
 ) -> Result<Vec<u8>, SignerError> {
-    if artifact_label.trim().is_empty()
-        || artifact_label.len() > 256
-        || artifact_label.contains('\n')
-    {
-        return Err(SignerError::new(
-            E_CEREMONY_VERIFY_FAILED,
-            "artifact_label must be 1..=256 chars with no newlines",
-        ));
-    }
+    validate_ceremony_identifier("root_pubkey_blake3", root_pubkey_blake3)?;
+    validate_ceremony_identifier("delegate_pubkey_blake3", delegate_pubkey_blake3)?;
+    validate_ceremony_identifier("artifact_blake3", artifact_blake3)?;
+    validate_ceremony_identifier("artifact_label", artifact_label)?;
     let msg = format!(
         "noble-ceremony-artifact/v1\nroot={root_pubkey_blake3}\ndelegate={delegate_pubkey_blake3}\nartifact_blake3={artifact_blake3}\nlabel={artifact_label}\n"
     );
@@ -344,7 +355,14 @@ pub fn compute_transcript_blake3(
     created_at_utc: &str,
 ) -> String {
     let payload = format!(
-        "{CEREMONY_TRANSCRIPT_SCHEMA}\n{ceremony_id}\n{owner}\n{root_height}\n{root_lms_pubkey_hex}\n{hss_pubkey_hex}\n{root_pubkey_blake3}\n{initial_state_blake3}\n{created_at_utc}\n"
+        "{CEREMONY_TRANSCRIPT_SCHEMA}\n{}:{ceremony_id}\n{}:{owner}\n{root_height}\n{}:{root_lms_pubkey_hex}\n{}:{hss_pubkey_hex}\n{}:{root_pubkey_blake3}\n{}:{initial_state_blake3}\n{}:{created_at_utc}\n",
+        ceremony_id.len(),
+        owner.len(),
+        root_lms_pubkey_hex.len(),
+        hss_pubkey_hex.len(),
+        root_pubkey_blake3.len(),
+        initial_state_blake3.len(),
+        created_at_utc.len(),
     );
     blake3::hash(payload.as_bytes()).to_hex().to_string()
 }
@@ -548,10 +566,11 @@ pub fn verify_ceremony_chain_core(
                         .map_err(|e| SignerError::new(e.code, e.message))?;
                     if audit.level0_leaf_q() != *root_leaf_q
                         || audit.level1_leaf_q() != *delegate_leaf_q
+                        || audit.child_pubkey_blake3() != computed_del_b3
                     {
                         return Err(SignerError::new(
                             E_CEREMONY_VERIFY_FAILED,
-                            "HSS L2 audit leaf indices disagree with delegation/artifact indices",
+                            "HSS L2 audit leaf indices or child pubkey disagree with delegation/artifact chain",
                         ));
                     }
                     Some(audit)

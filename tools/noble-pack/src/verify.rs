@@ -237,10 +237,16 @@ pub fn verify_npkg_bytes(bytes: &[u8], opts: &VerifyOptions) -> Result<VerifyRep
         "E_NPKG_VERIFY_USAGE: --lms-pubkey-hex required for witness check".to_string()
     })?;
 
-    let witness_bin = opts
-        .witness_bin
-        .clone()
-        .unwrap_or_else(|| PathBuf::from("noble-witness-check"));
+    let witness_bin = opts.witness_bin.clone().ok_or_else(|| {
+        "E_NPKG_VERIFY_USAGE: --witness-bin <ABS_PATH> is required for witness check (PATH lookup refused)"
+            .to_string()
+    })?;
+    if !witness_bin.is_absolute() {
+        return Err(format!(
+            "E_NPKG_VERIFY_USAGE: --witness-bin must be an absolute path, refused relative `{}`",
+            witness_bin.display()
+        ));
+    }
 
     // Authenticate the original container, not an extracted payload (which would
     // lose the embedded witness, header, symbol table and ISA selection).

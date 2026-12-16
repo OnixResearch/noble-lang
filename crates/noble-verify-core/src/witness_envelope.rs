@@ -149,6 +149,11 @@ pub(crate) mod mini_json {
                 "invalid unsigned decimal integer `{raw}`"
             )));
         }
+        if raw.len() > 1 && raw.starts_with('0') {
+            return Err(MiniJsonError::Syntax(format!(
+                "non-canonical leading-zero integer `{raw}` forbidden in strict RFC 8259 JSON"
+            )));
+        }
         raw.parse::<u64>().map_err(|_| {
             MiniJsonError::IntegerOverflow(format!("integer `{raw}` overflows u64::MAX"))
         })
@@ -416,6 +421,12 @@ pub(crate) mod mini_json {
             }
             if self.pos == digits_start {
                 return Err(MiniJsonError::Syntax("expected digits in number".to_string()));
+            }
+            if self.pos.saturating_sub(digits_start) > 1 && self.bytes[digits_start] == b'0' {
+                return Err(MiniJsonError::Syntax(
+                    "non-canonical leading-zero integer forbidden in strict RFC 8259 JSON"
+                        .to_string(),
+                ));
             }
             if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
                 return Err(MiniJsonError::Syntax(
@@ -1196,5 +1207,21 @@ mod tests {
         let err =
             WitnessEnvelopeV1::from_strict_json(unknown).expect_err("must reject unknown field");
         assert_eq!(err.code, E_WITNESS_UNKNOWN_FIELD);
+    }
+
+    #[test]
+    fn p3_10_rejects_non_rfc8259_leading_zero_integers() {
+        for bad in [
+            r#"{"schema":"noble-witness-envelope/v1","allocation":{"stack_bytes":00,"callee_saved_count":0,"spilled_slots":0,"live_ranges":0},"rewrite":null,"dependency":null,"layout":null}"#,
+            r#"{"schema":"noble-witness-envelope/v1","allocation":{"stack_bytes":01,"callee_saved_count":0,"spilled_slots":0,"live_ranges":0},"rewrite":null,"dependency":null,"layout":null}"#,
+            r#"{"schema":"noble-witness-envelope/v1","allocation":{"stack_bytes":-01,"callee_saved_count":0,"spilled_slots":0,"live_ranges":0},"rewrite":null,"dependency":null,"layout":null}"#,
+        ] {
+            let err = WitnessEnvelopeV1::from_strict_json(bad)
+                .expect_err("leading-zero integer must fail closed in strict JSON");
+            assert_eq!(err.code, E_WITNESS_INVALID_VALUE);
+        }
+        assert!(mini_json::parse_u64_decimal_strict("00").is_err());
+        assert!(mini_json::parse_u64_decimal_strict("01").is_err());
+        assert_eq!(mini_json::parse_u64_decimal_strict("0").unwrap(), 0);
     }
 }

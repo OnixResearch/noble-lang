@@ -401,6 +401,87 @@ impl VerifiedPolicyBundle {
     }
 }
 
+fn ct_str_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_expected_policy_blake3(
+    policy_blake3: &str,
+    expected_policy_blake3: Option<&str>,
+) -> Result<(), FirewallError> {
+    let Some(expected) = expected_policy_blake3 else {
+        return Ok(());
+    };
+    let trimmed = expected.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(FirewallError::new(
+            E_POLICY_INVALID,
+            format!("--expected-policy-blake3 must be 64 lowercase hex chars, got `{trimmed}`"),
+        ));
+    }
+    if !ct_str_eq(policy_blake3, trimmed) {
+        return Err(FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            format!(
+                "policy BLAKE3 `{policy_blake3}` does not match pinned --expected-policy-blake3 `{trimmed}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn check_npkg_metadata_policy_binding(
+    metadata_bytes: &[u8],
+    policy_blake3: &str,
+) -> Result<(), FirewallError> {
+    if metadata_bytes.is_empty() {
+        return Ok(());
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(metadata_bytes) else {
+        return Ok(());
+    };
+    let Some(pinned_val) = val.get("policy_blake3") else {
+        return Ok(());
+    };
+    if pinned_val.is_null() {
+        return Ok(());
+    }
+    let Some(pinned_hex) = pinned_val.as_str() else {
+        return Err(FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            ".npkg metadata `policy_blake3` must be a 64-char lowercase hex string",
+        ));
+    };
+    if pinned_hex.len() != 64
+        || !pinned_hex
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            format!(".npkg metadata `policy_blake3` is malformed: `{pinned_hex}`"),
+        ));
+    }
+    if !ct_str_eq(policy_blake3, pinned_hex) {
+        return Err(FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            format!(
+                "policy BLAKE3 `{policy_blake3}` disagrees with .npkg metadata `policy_blake3` `{pinned_hex}`"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Authenticate a gatekeeper `.npkg` policy bundle from disk (single bounded no-follow read)
 /// together with its strict JSON firewall policy, failing closed before any request is accepted.
 #[cfg(feature = "posix-host")]
@@ -409,8 +490,22 @@ pub fn authenticate_policy_bundle_from_paths(
     policy_path: &Path,
     auth_mode: &PolicyAuthMode,
 ) -> Result<VerifiedPolicyBundle, FirewallError> {
+    authenticate_policy_bundle_from_paths_with_policy_pin(npkg_path, policy_path, auth_mode, None)
+}
+
+/// Authenticate a gatekeeper `.npkg` policy bundle from disk with an optional
+/// `--expected-policy-blake3` cryptographic pin binding the external `policy.json`.
+#[cfg(feature = "posix-host")]
+pub fn authenticate_policy_bundle_from_paths_with_policy_pin(
+    npkg_path: &Path,
+    policy_path: &Path,
+    auth_mode: &PolicyAuthMode,
+    expected_policy_blake3: Option<&str>,
+) -> Result<VerifiedPolicyBundle, FirewallError> {
     let policy_bytes = read_regular_file_bounded(policy_path, MAX_POLICY_FILE_BYTES, "policy JSON")?;
     let policy = parse_firewall_policy_json(&policy_bytes)?;
+    let policy_blake3 = policy.canonical_blake3_hex();
+    check_expected_policy_blake3(&policy_blake3, expected_policy_blake3)?;
     match auth_mode {
         PolicyAuthMode::ExecdLibraryAdmit {
             socket_path,
@@ -431,7 +526,6 @@ pub fn authenticate_policy_bundle_from_paths(
                     ));
                 }
             }
-            let policy_blake3 = policy.canonical_blake3_hex();
             Ok(VerifiedPolicyBundle {
                 auth_mode: "noble_execd_library_admit".to_string(),
                 npkg_blake3: admitted.npkg_blake3,
@@ -513,6 +607,7 @@ fn authenticate_policy_bundle_core_bytes(
     };
 
     let policy_blake3 = policy.canonical_blake3_hex();
+    check_npkg_metadata_policy_binding(view.metadata_slice(), &policy_blake3)?;
     Ok(VerifiedPolicyBundle {
         auth_mode: auth_label.to_owned(),
         npkg_blake3: computed_npkg_blake3,
@@ -535,6 +630,19 @@ pub fn authenticate_policy_bundle_bytes(
     policy: FirewallPolicy,
     auth_mode: &PolicyAuthMode,
 ) -> Result<VerifiedPolicyBundle, FirewallError> {
+    authenticate_policy_bundle_bytes_with_policy_pin(npkg_bytes, policy, auth_mode, None)
+}
+
+/// Authenticate in-memory `.npkg` gatekeeper bytes with an optional `--expected-policy-blake3`
+/// cryptographic pin binding `policy`.
+pub fn authenticate_policy_bundle_bytes_with_policy_pin(
+    npkg_bytes: &[u8],
+    policy: FirewallPolicy,
+    auth_mode: &PolicyAuthMode,
+    expected_policy_blake3: Option<&str>,
+) -> Result<VerifiedPolicyBundle, FirewallError> {
+    let policy_blake3 = policy.canonical_blake3_hex();
+    check_expected_policy_blake3(&policy_blake3, expected_policy_blake3)?;
     match auth_mode {
         PolicyAuthMode::KeylessBlake3Pin {
             expected_spec_id,
@@ -658,6 +766,7 @@ fn authenticate_policy_bundle_witness_bytes(
     check_required_symbol(&policy, &verified_symbols)?;
 
     let policy_blake3 = policy.canonical_blake3_hex();
+    check_npkg_metadata_policy_binding(core_view.metadata_slice(), &policy_blake3)?;
     Ok(VerifiedPolicyBundle {
         auth_mode: witness.auth_mode().to_owned(),
         npkg_blake3: computed_npkg_blake3,

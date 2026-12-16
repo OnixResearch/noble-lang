@@ -484,7 +484,7 @@ fn checked_phdr_table_end(e_phoff: u64, e_phnum: u16) -> Option<u64> {
                 && hdr.e_shnum as int == spec_u16_le(bytes@, 60)
                 && hdr.e_shstrndx as int == spec_u16_le(bytes@, 62)
                 && hdr.e_phnum < PN_XNUM
-                && (hdr.e_phnum > 0 ==> hdr.e_phoff > 0)
+                && (hdr.e_phnum > 0 ==> hdr.e_phoff >= ELF64_EHDR_SIZE as u64)
                 && (hdr.e_phoff as int) + (hdr.e_phnum as int) * (ELF64_PHENTSIZE as int)
                     == (hdr.phdr_table_end as int)
                 && (hdr.phdr_table_end as int) <= bytes@.len(),
@@ -540,7 +540,7 @@ pub fn parse_elf64_header(bytes: &[u8]) -> Result<Elf64HeaderInfo, ElfCoreError>
     let e_shnum = match read_u16_le(bytes, 60) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
     let e_shstrndx = match read_u16_le(bytes, 62) { Some(v) => v, None => return Err(ElfCoreError::TruncatedHeader) };
 
-    if e_phnum > 0 && e_phoff == 0 {
+    if e_phnum > 0 && e_phoff < ELF64_EHDR_SIZE as u64 {
         return Err(ElfCoreError::PhdrTableOutOfBounds);
     }
     let phdr_table_end = match checked_phdr_table_end(e_phoff, e_phnum) {
@@ -811,23 +811,25 @@ pub fn validate_pvh_physical_placement(segs: &[PtLoadEntry]) -> Result<(), ElfCo
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         spec_pt_load_sorted_nonoverlapping(segs@),
-        len > 0,
     ensures
         match res {
             Ok(idx) =>
-                idx < segs@.len()
+                len > 0
+                && idx < segs@.len()
                 && spec_pt_load_contains(segs@[idx as int], vaddr as int, len as int)
                 && (segs@[idx as int].p_flags & require_flags) == require_flags
                 && (segs@[idx as int].p_flags & forbid_flags) == 0u32,
             Err(ElfCoreError::VaddrRangeOverflow) =>
-                (vaddr as int) + (len as int) > u64::MAX as int,
+                len > 0 && (vaddr as int) + (len as int) > u64::MAX as int,
             Err(ElfCoreError::VaddrNotContained) =>
-                (vaddr as int) + (len as int) <= u64::MAX as int
-                && forall|j: int| #![trigger segs@[j]]
-                    0 <= j < segs@.len() ==>
-                        !spec_pt_load_contains(segs@[j], vaddr as int, len as int),
+                len == 0
+                || ((vaddr as int) + (len as int) <= u64::MAX as int
+                    && forall|j: int| #![trigger segs@[j]]
+                        0 <= j < segs@.len() ==>
+                            !spec_pt_load_contains(segs@[j], vaddr as int, len as int)),
             Err(ElfCoreError::SegmentFlagsMismatch) =>
-                exists|j: int| #![trigger segs@[j]]
+                len > 0
+                && exists|j: int| #![trigger segs@[j]]
                     0 <= j < segs@.len()
                     && spec_pt_load_contains(segs@[j], vaddr as int, len as int)
                     && ((segs@[j].p_flags & require_flags) != require_flags
@@ -842,6 +844,9 @@ pub fn find_containing_pt_load(
     require_flags: u32,
     forbid_flags: u32,
 ) -> Result<usize, ElfCoreError> {
+    if len == 0 {
+        return Err(ElfCoreError::VaddrNotContained);
+    }
     let req_end = match vaddr.checked_add(len) {
         Some(end) => end,
         None => return Err(ElfCoreError::VaddrRangeOverflow),

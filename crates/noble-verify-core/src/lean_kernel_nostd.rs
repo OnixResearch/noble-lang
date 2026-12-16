@@ -2765,16 +2765,16 @@ impl<'a> KernelChecker<'a> {
         let ExportDeclDetail::Ind {
             num_params,
             num_indices,
-            all: _,
+            ref all,
             ref ctors,
             is_rec,
             is_reflexive: _,
-            num_nested: _,
+            num_nested,
         } = ind_decl.detail
         else {
             return Ok(None);
         };
-        if is_rec || num_indices != 0 || ctors.len() != 1 {
+        if is_rec || num_indices != 0 || ctors.len() != 1 || all.len() != 1 || num_nested != 0 {
             return Ok(None);
         }
         let ctor_name = ctors[0];
@@ -3547,11 +3547,11 @@ impl<'a> KernelChecker<'a> {
                 let ExportDeclDetail::Ind {
                     num_params,
                     num_indices,
-                    all: _,
+                    ref all,
                     ref ctors,
-                    is_rec: _,
+                    is_rec,
                     is_reflexive: _,
-                    num_nested: _,
+                    num_nested,
                 } = ind_decl.detail
                 else {
                     return Err(NoStdKernelError::new(
@@ -3559,10 +3559,16 @@ impl<'a> KernelChecker<'a> {
                         "Proj typeName is not an inductive type",
                     ));
                 };
-                if ctors.len() != 1 || num_indices != 0 || (ty_args.len() as u64) != num_params {
+                if is_rec
+                    || ctors.len() != 1
+                    || num_indices != 0
+                    || all.len() != 1
+                    || num_nested != 0
+                    || (ty_args.len() as u64) != num_params
+                {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_INVALID_PROJ,
-                        "Proj requires a 1-constructor non-indexed structure",
+                        "Proj requires a non-recursive, non-mutual, non-nested 1-constructor non-indexed structure",
                     ));
                 }
                 let ctor_decl = self.dag.get_decl(ctors[0]).ok_or_else(|| {
@@ -3805,11 +3811,11 @@ impl<'a> KernelChecker<'a> {
         let ExportDeclDetail::Ind {
             num_params: _,
             num_indices,
-            all: _,
+            ref all,
             ref ctors,
             is_rec,
             is_reflexive: _,
-            num_nested: _,
+            num_nested,
         } = ind_decl.detail
         else {
             return Ok(false);
@@ -3817,6 +3823,8 @@ impl<'a> KernelChecker<'a> {
         if is_rec
             || num_indices != 0
             || ctors.len() != 1
+            || all.len() != 1
+            || num_nested != 0
             || (args.len() as u64) != num_params.saturating_add(num_fields)
         {
             return Ok(false);
@@ -4382,23 +4390,28 @@ impl<'a> KernelChecker<'a> {
                 else {
                     return Err(inv("`Eq` in `Quot.lift` is not an inductive type".to_string()));
                 };
-                let eq_refl_ok = self.dag.get_decl(eq_ctors[0]).is_some_and(|cd| {
-                    matches!(
-                        cd.detail,
-                        ExportDeclDetail::Ctor {
-                            induct,
-                            cidx: 0,
-                            num_params: 2,
-                            num_fields: 0,
-                        } if induct == eq_nm
-                    )
-                });
+                let eq_refl_ok = match eq_ctors.as_slice() {
+                    [eq_refl_nm] => {
+                        self.dag.names().matches_dotted_str(*eq_refl_nm, "Eq.refl")
+                            && self.dag.get_decl(*eq_refl_nm).is_some_and(|cd| {
+                                matches!(
+                                    cd.detail,
+                                    ExportDeclDetail::Ctor {
+                                        induct,
+                                        cidx: 0,
+                                        num_params: 2,
+                                        num_fields: 0,
+                                    } if induct == eq_nm
+                                )
+                            })
+                    }
+                    _ => false,
+                };
                 if eq_np != 2
                     || eq_ni != 1
                     || eq_all.len() != 1
                     || eq_ctors.len() != 1
                     || eq_nested != 0
-                    || !self.dag.names().matches_dotted_str(eq_ctors[0], "Eq.refl")
                     || !eq_refl_ok
                 {
                     return Err(inv(
@@ -4674,13 +4687,19 @@ impl<'a> KernelChecker<'a> {
             num_indices: _,
             ref all,
             ref ctors,
-            is_rec: _,
+            is_rec,
             is_reflexive: _,
             num_nested,
         } = decl.detail
         else {
             return Err(inv("expected Ind detail".to_string()));
         };
+        if num_nested != 0 && !is_rec {
+            return Err(inv(format!(
+                "nested inductive `{}` declares isRec=false",
+                self.dag.names().display(decl.name)
+            )));
+        }
         if num_nested != 0 && !self.dag.is_pinned_lean435_nested_decl(decl.name) {
             return Err(inv(format!(
                 "unsupported nested inductive `{}` (num_nested={num_nested})",
@@ -4896,15 +4915,15 @@ impl<'a> KernelChecker<'a> {
         param_fvs: &[KExprId],
         ind_lps: &[u32],
         depth: usize,
-    ) -> Result<(), NoStdKernelError> {
+    ) -> Result<bool, NoStdKernelError> {
         self.check_depth(depth)?;
         self.consume_step()?;
         if !self.expr_mentions_any(field_ty, ind_block, 0)? {
-            return Ok(());
+            return Ok(false);
         }
         let w = self.whnf(field_ty, depth.saturating_add(1))?;
         if !self.expr_mentions_any(w, ind_block, 0)? {
-            return Ok(());
+            return Ok(false);
         }
         match self.exprs.get(w).clone() {
             KExpr::ForallE {
@@ -5005,7 +5024,7 @@ impl<'a> KernelChecker<'a> {
                         ));
                     }
                 }
-                Ok(())
+                Ok(true)
             }
         }
     }
@@ -5039,7 +5058,7 @@ impl<'a> KernelChecker<'a> {
             num_indices: ind_ni,
             all: ref ind_all,
             ctors: ref ind_ctors,
-            is_rec: _,
+            is_rec: ind_is_rec,
             is_reflexive: _,
             num_nested,
         } = ind_decl.detail
@@ -5151,14 +5170,26 @@ impl<'a> KernelChecker<'a> {
                         ),
                     ));
                 }
-                if !is_pinned_nested {
+                let field_is_rec = if !is_pinned_nested {
                     checker.check_strictly_positive(
                         field_ty,
                         &ind_block,
                         &param_fvs,
                         &ind_decl.level_params,
                         0,
-                    )?;
+                    )?
+                } else {
+                    true
+                };
+                if field_is_rec && !ind_is_rec {
+                    return Err(NoStdKernelError::new(
+                        E_KERNEL_INVALID_CTOR,
+                        format!(
+                            "ctor `{}` has recursive field {field_idx}, but parent inductive `{}` declares isRec=false",
+                            checker.dag.names().display(decl.name),
+                            checker.dag.names().display(induct)
+                        ),
+                    ));
                 }
                 let (_, fv_expr) = checker.push_local(field_ty, None)?;
                 cur = checker.instantiate1(body, fv_expr)?;
@@ -6395,53 +6426,154 @@ fn build_reachable_topo_order_multi(
         }
     }
 
-    // Group each inductive block into a single SCC representative so intra-block
-    // Ind/Ctor/Rec mutual references are permitted while ANY cycle involving Def/Thm/Opaque/Axiom
-    // or across distinct inductive blocks fails closed with E_KERNEL_CYCLIC_DECL.
+    // Group each inductive block into a single SCC representative strictly from each `Ind`'s
+    // `decl.all` (matching `build_delta_overlay`, never trusting arbitrary JSON block grouping)
+    // so intra-block Ind/Ctor/Rec mutual references are permitted ONLY when every SCC member
+    // matches `Ind.all` / `Ctor.induct` (listed in parent `Ind.ctors`) / `Rec.all`, while ANY
+    // cycle involving Def/Thm/Opaque/Axiom or across distinct inductive blocks fails closed with
+    // E_KERNEL_CYCLIC_DECL.
     let mut rep_of: BTreeMap<u32, u32> = BTreeMap::new();
     let mut block_members: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut ind_block_by_primary: BTreeMap<u32, (Vec<u32>, Vec<u32>)> = BTreeMap::new();
 
-    let register_block = |rep: u32,
-                          siblings: &[u32],
-                          rep_of: &mut BTreeMap<u32, u32>,
-                          block_members: &mut BTreeMap<u32, Vec<u32>>| {
-        let mut members = Vec::with_capacity(siblings.len());
-        for &sib in siblings {
-            if let alloc::collections::btree_map::Entry::Vacant(e) = rep_of.entry(sib) {
-                e.insert(rep);
-                members.push(sib);
+    for &nm in dag.decl_order() {
+        let Some(decl) = dag.get_decl(nm) else {
+            continue;
+        };
+        if let ExportDeclDetail::Ind {
+            num_params: _,
+            num_indices: _,
+            ref all,
+            ref ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested: _,
+        } = decl.detail
+        {
+            let Some(&primary) = all.first() else {
+                continue;
+            };
+            if !all.contains(&nm) {
+                continue;
+            }
+            let mut all_valid = true;
+            for &sib in all {
+                let sib_ok = dag.get_decl(sib).is_some_and(|sd| {
+                    matches!(
+                        &sd.detail,
+                        ExportDeclDetail::Ind {
+                            num_params: _,
+                            num_indices: _,
+                            all: sib_all,
+                            ctors: _,
+                            is_rec: _,
+                            is_reflexive: _,
+                            num_nested: _,
+                        } if sib_all == all
+                    )
+                });
+                if !sib_ok {
+                    all_valid = false;
+                    break;
+                }
+            }
+            if !all_valid {
+                continue;
+            }
+            let (block_all, members) = ind_block_by_primary
+                .entry(primary)
+                .or_insert_with(|| (all.clone(), Vec::new()));
+            if block_all != all {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_IND,
+                    format!(
+                        "inductive `{}` has inconsistent `all` list for SCC primary `{}`",
+                        dag.names().display(nm),
+                        dag.names().display(primary)
+                    ),
+                ));
+            }
+            for &a in all {
+                if !members.contains(&a) {
+                    members.push(a);
+                }
+            }
+            for &c in ctors {
+                let ctor_matches = dag.get_decl(c).is_some_and(|cd| {
+                    matches!(
+                        cd.detail,
+                        ExportDeclDetail::Ctor {
+                            induct,
+                            cidx: _,
+                            num_params: _,
+                            num_fields: _,
+                        } if induct == nm
+                    )
+                });
+                if ctor_matches && !members.contains(&c) {
+                    members.push(c);
+                }
             }
         }
+    }
+
+    for &nm in dag.decl_order() {
+        let Some(decl) = dag.get_decl(nm) else {
+            continue;
+        };
+        if let ExportDeclDetail::Rec {
+            ref all,
+            num_params: _,
+            num_indices: _,
+            num_motives: _,
+            num_minors: _,
+            rules: _,
+            k: _,
+        } = decl.detail
+        {
+            if let Some(&primary) = all.first() {
+                if let Some((block_all, members)) = ind_block_by_primary.get_mut(&primary) {
+                    if block_all == all && !members.contains(&nm) {
+                        members.push(nm);
+                    }
+                }
+            }
+        }
+    }
+
+    for (primary, (block_all, mut members)) in ind_block_by_primary {
         members.sort_by_key(|&m| match dag.get_decl(m).map(|d| d.kind) {
             Some(ExportDeclKind::Ind) => 0u8,
             Some(ExportDeclKind::Ctor) => 1u8,
             Some(ExportDeclKind::Rec) => 2u8,
             _ => 3u8,
         });
-        block_members.insert(rep, members);
-    };
-
-    for &nm in dag.decl_order() {
-        if rep_of.contains_key(&nm) {
-            continue;
-        }
-        if let Some(siblings) = dag.inductive_siblings(nm) {
-            register_block(nm, siblings, &mut rep_of, &mut block_members);
-        } else if let Some(decl) = dag.get_decl(nm) {
-            match &decl.detail {
+        for &m in &members {
+            let Some(mdecl) = dag.get_decl(m) else {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_IND,
+                    format!(
+                        "inductive SCC member `{}` missing from DAG",
+                        dag.names().display(m)
+                    ),
+                ));
+            };
+            let member_ok = match &mdecl.detail {
+                ExportDeclDetail::Ind {
+                    num_params: _,
+                    num_indices: _,
+                    all,
+                    ctors: _,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } => all == &block_all,
                 ExportDeclDetail::Ctor {
                     induct,
                     cidx: _,
                     num_params: _,
                     num_fields: _,
-                } => {
-                    if let Some(siblings) = dag.inductive_siblings(*induct) {
-                        register_block(*induct, siblings, &mut rep_of, &mut block_members);
-                        continue;
-                    }
-                    rep_of.insert(nm, nm);
-                    block_members.insert(nm, vec![nm]);
-                }
+                } => block_all.contains(induct),
                 ExportDeclDetail::Rec {
                     all,
                     num_params: _,
@@ -6450,35 +6582,42 @@ fn build_reachable_topo_order_multi(
                     num_minors: _,
                     rules: _,
                     k: _,
-                } => {
-                    if let Some(&first_ind) = all.first() {
-                        if let Some(siblings) = dag.inductive_siblings(first_ind) {
-                            register_block(first_ind, siblings, &mut rep_of, &mut block_members);
-                            continue;
-                        }
-                    }
-                    rep_of.insert(nm, nm);
-                    block_members.insert(nm, vec![nm]);
-                }
+                } => all == &block_all,
                 ExportDeclDetail::Axiom
                 | ExportDeclDetail::Def { hints: _ }
                 | ExportDeclDetail::Thm
                 | ExportDeclDetail::Opaque
-                | ExportDeclDetail::Quot { quot_kind: _ }
-                | ExportDeclDetail::Ind {
-                    num_params: _,
-                    num_indices: _,
-                    all: _,
-                    ctors: _,
-                    is_rec: _,
-                    is_reflexive: _,
-                    num_nested: _,
-                } => {
-                    rep_of.insert(nm, nm);
-                    block_members.insert(nm, vec![nm]);
-                }
+                | ExportDeclDetail::Quot { quot_kind: _ } => false,
+            };
+            if !member_ok {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_IND,
+                    format!(
+                        "declaration `{}` violates inductive SCC invariant for `{}`",
+                        dag.names().display(m),
+                        dag.names().display(primary)
+                    ),
+                ));
+            }
+            if rep_of.insert(m, primary).is_some() {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_IND,
+                    format!(
+                        "declaration `{}` assigned to multiple inductive SCCs",
+                        dag.names().display(m)
+                    ),
+                ));
             }
         }
+        block_members.insert(primary, members);
+    }
+
+    for &nm in dag.decl_order() {
+        if rep_of.contains_key(&nm) {
+            continue;
+        }
+        rep_of.insert(nm, nm);
+        block_members.insert(nm, vec![nm]);
     }
 
     let mut state: BTreeMap<u32, VisitState> = BTreeMap::new();
@@ -9257,5 +9396,110 @@ theorem ex_base (h : Exists (fun n : Nat => n = 0)) : True := trivial
         let err_c2 = audit_option_b_export_nostd(spoofed_syntax.as_bytes(), &binding)
             .expect_err("spoofed Lean.Syntax MUST fail closed in option_b_dag");
         assert_eq!(err_c2.code, E_NOSTD_OPTB_PARSE_INVALID);
+    }
+
+    #[test]
+    fn p0_1_negative_occurrence_non_mutual_ind_block_exploit_rejected() {
+        // Exact P0-1 exploit: I1.mk : (I2 -> False) -> I1 and I2.mk : I1 -> I2 stuffed into ONE
+        // JSON `"inductive"` block with non-mutual `all:[I1]` and `all:[I2]`.
+        let block_exploit = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n\
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"I1\"}}\n\
+{\"in\":3,\"str\":{\"pre\":2,\"str\":\"mk\"}}\n\
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"I2\"}}\n\
+{\"in\":5,\"str\":{\"pre\":4,\"str\":\"mk\"}}\n\
+{\"in\":6,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+{\"in\":7,\"str\":{\"pre\":0,\"str\":\"f\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":0,\"sort\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n\
+{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n\
+{\"ie\":4,\"const\":{\"name\":4,\"us\":[]}}\n\
+{\"ie\":5,\"forallE\":{\"name\":6,\"type\":4,\"body\":2,\"binderInfo\":\"default\"}}\n\
+{\"ie\":6,\"forallE\":{\"name\":7,\"type\":5,\"body\":3,\"binderInfo\":\"default\"}}\n\
+{\"ie\":7,\"forallE\":{\"name\":6,\"type\":3,\"body\":4,\"binderInfo\":\"default\"}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[]}}\n\
+{\"inductive\":{\"types\":[\
+{\"name\":2,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[2],\"ctors\":[3],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false},\
+{\"name\":4,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[4],\"ctors\":[5],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}\
+],\"ctors\":[\
+{\"name\":3,\"levelParams\":[],\"type\":6,\"induct\":2,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false},\
+{\"name\":5,\"levelParams\":[],\"type\":7,\"induct\":4,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}\
+],\"recs\":[]}}\n";
+        let err_parse = ExportDag::parse_ndjson(block_exploit.as_bytes(), 1024 * 1024)
+            .expect_err("P0-1: non-mutual I1/I2 stuffed into one JSON inductive block MUST fail ExportDag::parse_ndjson");
+        assert_eq!(err_parse.code, crate::option_b_dag::E_NOSTD_OPTB_PARSE_INVALID);
+
+        // Defense-in-depth: even if I1 and I2 are emitted as separate single-inductive records
+        // with mutually cyclic ctors, NoStdLeanKernel MUST reject the cross-block cycle!
+        let separate_cyclic_exploit = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n\
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"I1\"}}\n\
+{\"in\":3,\"str\":{\"pre\":2,\"str\":\"mk\"}}\n\
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"I2\"}}\n\
+{\"in\":5,\"str\":{\"pre\":4,\"str\":\"mk\"}}\n\
+{\"in\":6,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+{\"in\":7,\"str\":{\"pre\":0,\"str\":\"f\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":0,\"sort\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n\
+{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n\
+{\"ie\":4,\"const\":{\"name\":4,\"us\":[]}}\n\
+{\"ie\":5,\"forallE\":{\"name\":6,\"type\":4,\"body\":2,\"binderInfo\":\"default\"}}\n\
+{\"ie\":6,\"forallE\":{\"name\":7,\"type\":5,\"body\":3,\"binderInfo\":\"default\"}}\n\
+{\"ie\":7,\"forallE\":{\"name\":6,\"type\":3,\"body\":4,\"binderInfo\":\"default\"}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[]}}\n\
+{\"inductive\":{\"types\":[{\"name\":2,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[2],\"ctors\":[3],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":3,\"levelParams\":[],\"type\":6,\"induct\":2,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n\
+{\"inductive\":{\"types\":[{\"name\":4,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[4],\"ctors\":[5],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":5,\"levelParams\":[],\"type\":7,\"induct\":4,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n";
+        let dag_cyc = ExportDag::parse_ndjson(separate_cyclic_exploit.as_bytes(), 1024 * 1024)
+            .expect("separate non-mutual records parse syntactically");
+        let err_k = check_export_dag_kernel(&dag_cyc, "I1.mk", &KernelCheckLimits::default_nostd())
+            .expect_err("P0-1 defense-in-depth: cyclic non-mutual I1/I2 MUST fail NoStdLeanKernel");
+        assert_eq!(err_k.code, E_KERNEL_CYCLIC_DECL);
+    }
+
+    #[test]
+    fn p1_4_empty_eq_ctors_quot_lift_returns_err_instead_of_panic() {
+        let empty_eq_quot = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Eq\"}}\n\
+{\"in\":2,\"str\":{\"pre\":0,\"str\":\"Quot\"}}\n\
+{\"in\":3,\"str\":{\"pre\":2,\"str\":\"lift\"}}\n\
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"u\"}}\n\
+{\"in\":5,\"str\":{\"pre\":0,\"str\":\"v\"}}\n\
+{\"il\":1,\"param\":4}\n\
+{\"il\":2,\"param\":5}\n\
+{\"ie\":0,\"sort\":0}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[4],\"type\":0,\"numParams\":2,\"numIndices\":1,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[]}}\n\
+{\"quot\":{\"name\":2,\"levelParams\":[4],\"type\":0,\"kind\":\"type\"}}\n\
+{\"quot\":{\"name\":3,\"levelParams\":[4,5],\"type\":0,\"kind\":\"lift\"}}\n";
+        let dag = ExportDag::parse_ndjson(empty_eq_quot.as_bytes(), 1024 * 1024)
+            .expect("parse empty-Eq Quot.lift DAG");
+        let err = check_export_dag_kernel(&dag, "Quot.lift", &KernelCheckLimits::default_nostd())
+            .expect_err("P1-4: empty Eq.ctors with Quot.lift MUST return clean Err, not panic");
+        assert_eq!(err.code, E_KERNEL_INVALID_QUOT);
+    }
+
+    #[test]
+    fn p2_5_recursive_inductive_claiming_is_rec_false_rejected() {
+        let fake_nonrec = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"FakeNat\"}}\n\
+{\"in\":2,\"str\":{\"pre\":1,\"str\":\"succ\"}}\n\
+{\"in\":3,\"str\":{\"pre\":0,\"str\":\"n\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n\
+{\"ie\":3,\"forallE\":{\"name\":3,\"type\":2,\"body\":2,\"binderInfo\":\"default\"}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":3,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n";
+        let dag = ExportDag::parse_ndjson(fake_nonrec.as_bytes(), 1024 * 1024)
+            .expect("parse recursive inductive with isRec=false");
+        let err = check_export_dag_kernel(&dag, "FakeNat.succ", &KernelCheckLimits::default_nostd())
+            .expect_err("P2-5: recursive inductive claiming isRec=false MUST fail closed");
+        assert_eq!(err.code, E_KERNEL_INVALID_CTOR);
     }
 }

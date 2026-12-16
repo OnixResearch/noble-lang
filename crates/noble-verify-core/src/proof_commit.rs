@@ -40,8 +40,11 @@ pub const PROOF_COMMIT_ATTESTATION_DIGEST_DOMAIN_V1: &str =
 /// Domain separator for canonical verified `tree_id` committed ONLY on 3/3 kernel pass.
 pub const PROOF_COMMIT_TREE_ID_DOMAIN_V1: &str = "mantle-vcs-verified-tree-id/v1";
 
-/// Pinned Lean 4 toolchain major.minor prefix required for all 3 offline replay kernels.
-pub const PROOF_COMMIT_LEAN_TOOLCHAIN_PIN: &str = "lean-4.35";
+/// Exact pinned Lean 4.35 release string required for all 3 offline replay kernels.
+pub const PROOF_COMMIT_LEAN_TOOLCHAIN_PIN: &str = "lean-4.35.0";
+
+/// Mandatory strict 8 MiB stack limit (`ulimit -s 8192`) required for `nanoda_bin`.
+pub const PROOF_COMMIT_NANODA_STACK_SIZE_BYTES: u64 = 8_388_608;
 
 /// Hard upper bound on non-TCB untrusted automation provenance entries per commit.
 pub const MAX_UNTRUSTED_AUTOMATION_RECORDS: usize = 64;
@@ -79,6 +82,10 @@ pub const E_PROOF_COMMIT_TREE_ID_MISMATCH: &str = "E_PROOF_COMMIT_TREE_ID_MISMAT
 /// Denial code: too many non-TCB untrusted automation provenance entries.
 pub const E_PROOF_COMMIT_TOO_MANY_AUTOMATION_RECORDS: &str =
     "E_PROOF_COMMIT_TOO_MANY_AUTOMATION_RECORDS";
+/// Denial code: `nanoda_bin` receipt violated the mandatory 8 MiB (`8_388_608` B) stack limit.
+pub const E_PROOF_COMMIT_NANODA_STACK_MISMATCH: &str = "E_PROOF_COMMIT_NANODA_STACK_MISMATCH";
+/// Denial code: kernel receipt `kernel_binary_blake3` is all-zero or disagrees with caller pin.
+pub const E_PROOF_COMMIT_KERNEL_PIN_MISMATCH: &str = "E_PROOF_COMMIT_KERNEL_PIN_MISMATCH";
 
 /// Fail-closed error returned by proof-commit validation and triple-kernel verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,13 +133,11 @@ pub fn validate_proof_commit_hex64(value: &str, field_name: &str) -> Result<(), 
 }
 
 fn is_valid_lean_435_version(version: &str) -> bool {
-    if version == PROOF_COMMIT_LEAN_TOOLCHAIN_PIN {
-        return true;
-    }
-    if let Some(rest) = version.strip_prefix(PROOF_COMMIT_LEAN_TOOLCHAIN_PIN) {
-        return rest.starts_with('.') || rest.starts_with('-');
-    }
-    false
+    version == PROOF_COMMIT_LEAN_TOOLCHAIN_PIN
+}
+
+fn is_all_zero_hex64(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b == b'0')
 }
 
 fn ct_str_eq(a: &str, b: &str) -> bool {
@@ -264,7 +269,7 @@ pub struct KernelReplayReceipt {
     pub kernel: OfflineKernelName,
     /// Exact invocation line (must match `kernel.required_invocation()`).
     pub invocation: String,
-    /// Lean toolchain version pin (must be `lean-4.35` or `lean-4.35.*`).
+    /// Exact pinned Lean toolchain release string (must be `"lean-4.35.0"`).
     pub lean_version: String,
     /// Closed replay status (must be [`KernelReplayStatus::Verified`]).
     pub status: KernelReplayStatus,
@@ -274,10 +279,12 @@ pub struct KernelReplayReceipt {
     pub offline_sandbox: bool,
     /// Lowercase 64-hex BLAKE3 digest of the replayed `.olean` / `leanexport` artifact.
     pub export_blake3: String,
-    /// Lowercase 64-hex BLAKE3 digest of the pinned kernel executable binary.
+    /// Lowercase 64-hex BLAKE3 digest of the pinned kernel executable binary (non-zero).
     pub kernel_binary_blake3: String,
     /// Number of checked declarations in the export (`> 0` required).
     pub verified_decl_count: u64,
+    /// Strict `nanoda_bin` stack limit in bytes (must be `8_388_608` for `NanodaBin`, `0` otherwise).
+    pub nanoda_stack_size_bytes: u64,
 }
 
 impl KernelReplayReceipt {
@@ -289,6 +296,10 @@ impl KernelReplayReceipt {
         kernel_binary_blake3: impl Into<String>,
         verified_decl_count: u64,
     ) -> Self {
+        let nanoda_stack_size_bytes = match kernel {
+            OfflineKernelName::NanodaBin => PROOF_COMMIT_NANODA_STACK_SIZE_BYTES,
+            OfflineKernelName::ConRon | OfflineKernelName::LeancheckerParanoid => 0,
+        };
         Self {
             kernel,
             invocation: kernel.required_invocation().to_string(),
@@ -299,7 +310,52 @@ impl KernelReplayReceipt {
             export_blake3: export_blake3.into(),
             kernel_binary_blake3: kernel_binary_blake3.into(),
             verified_decl_count,
+            nanoda_stack_size_bytes,
         }
+    }
+}
+
+/// Caller-supplied explicit non-zero BLAKE3 pins for the 3 independent offline Lean 4.35
+/// kernel binaries required by [`verify_proof_commit_derivation_pinned`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PinnedKernelBinaries {
+    pub nanoda_bin_blake3: String,
+    pub con_ron_blake3: String,
+    pub leanchecker_paranoid_blake3: String,
+}
+
+impl PinnedKernelBinaries {
+    fn expected_for(&self, kernel: OfflineKernelName) -> &str {
+        match kernel {
+            OfflineKernelName::NanodaBin => &self.nanoda_bin_blake3,
+            OfflineKernelName::ConRon => &self.con_ron_blake3,
+            OfflineKernelName::LeancheckerParanoid => &self.leanchecker_paranoid_blake3,
+        }
+    }
+
+    fn validate(&self) -> Result<(), ProofCommitError> {
+        let Self {
+            nanoda_bin_blake3,
+            con_ron_blake3,
+            leanchecker_paranoid_blake3,
+        } = self;
+        for (label, hex) in [
+            ("pinned_kernels.nanoda_bin_blake3", nanoda_bin_blake3.as_str()),
+            ("pinned_kernels.con_ron_blake3", con_ron_blake3.as_str()),
+            (
+                "pinned_kernels.leanchecker_paranoid_blake3",
+                leanchecker_paranoid_blake3.as_str(),
+            ),
+        ] {
+            validate_proof_commit_hex64(hex, label)?;
+            if is_all_zero_hex64(hex) {
+                return Err(ProofCommitError::new(
+                    E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
+                    format!("{label} must not be all-zero"),
+                ));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -554,6 +610,7 @@ impl ProofCommitDerivationV1 {
                 export_blake3,
                 kernel_binary_blake3,
                 verified_decl_count,
+                nanoda_stack_size_bytes,
             } = receipt;
             hash_len_prefixed_str(&mut h, kernel.as_str());
             hash_len_prefixed_str(&mut h, invocation);
@@ -564,6 +621,7 @@ impl ProofCommitDerivationV1 {
             hash_len_prefixed_str(&mut h, export_blake3);
             hash_len_prefixed_str(&mut h, kernel_binary_blake3);
             h.update(&verified_decl_count.to_le_bytes());
+            h.update(&nanoda_stack_size_bytes.to_le_bytes());
         }
         let hex = encode_hex(h.finalize().as_bytes());
         ProofAttestationDigest::new(hex)
@@ -643,11 +701,14 @@ pub struct ProofCommitVerdict {
     derivation_id: String,
     verified_tree_id: String,
     parent_verified_tree_id: String,
+    candidate_tree_blake3: String,
     leanexport_blake3: String,
     proof_attestation_digest: ProofAttestationDigest,
     package_lms_auth_digest: PackageLmsAuthDigest,
     verified_kernels: [OfflineKernelName; 3],
     total_verified_decls: u64,
+    kernel_binaries_pinned: bool,
+    execution_admitted: bool,
 }
 
 impl ProofCommitVerdict {
@@ -664,6 +725,11 @@ impl ProofCommitVerdict {
     #[must_use]
     pub fn parent_verified_tree_id(&self) -> &str {
         &self.parent_verified_tree_id
+    }
+
+    #[must_use]
+    pub fn candidate_tree_blake3(&self) -> &str {
+        &self.candidate_tree_blake3
     }
 
     #[must_use]
@@ -692,6 +758,20 @@ impl ProofCommitVerdict {
     pub const fn total_verified_decls(&self) -> u64 {
         self.total_verified_decls
     }
+
+    /// `true` iff every kernel binary digest was verified against explicit caller-supplied pins
+    /// via [`verify_proof_commit_derivation_pinned`].
+    #[must_use]
+    pub const fn kernel_binaries_pinned(&self) -> bool {
+        self.kernel_binaries_pinned
+    }
+
+    /// Offline derivation consistency verification NEVER independently admits execution (`false`);
+    /// live sandboxed triple-kernel replay or signed release receipts are required for admission.
+    #[must_use]
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
 }
 
 /// Verify a `mantle.vcs.proof-commit.v1` derivation fail-closed across all TCB boundaries.
@@ -710,6 +790,23 @@ impl ProofCommitVerdict {
 ///    the declared digests bit-for-bit.
 pub fn verify_proof_commit_derivation(
     derivation: &ProofCommitDerivationV1,
+) -> Result<ProofCommitVerdict, ProofCommitError> {
+    verify_proof_commit_derivation_inner(derivation, None)
+}
+
+/// Fail-closed verification of a `mantle.vcs.proof-commit.v1` derivation with explicit
+/// caller-supplied non-zero BLAKE3 pins for all 3 independent offline Lean 4.35 kernel binaries.
+pub fn verify_proof_commit_derivation_pinned(
+    derivation: &ProofCommitDerivationV1,
+    pinned_kernels: &PinnedKernelBinaries,
+) -> Result<ProofCommitVerdict, ProofCommitError> {
+    pinned_kernels.validate()?;
+    verify_proof_commit_derivation_inner(derivation, Some(pinned_kernels))
+}
+
+fn verify_proof_commit_derivation_inner(
+    derivation: &ProofCommitDerivationV1,
+    pinned_kernels: Option<&PinnedKernelBinaries>,
 ) -> Result<ProofCommitVerdict, ProofCommitError> {
     let ProofCommitDerivationV1 {
         schema,
@@ -817,6 +914,7 @@ pub fn verify_proof_commit_derivation(
             export_blake3,
             kernel_binary_blake3,
             verified_decl_count,
+            nanoda_stack_size_bytes,
         } = receipt;
 
         if !*offline_sandbox {
@@ -842,13 +940,57 @@ pub fn verify_proof_commit_derivation(
             return Err(ProofCommitError::new(
                 E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH,
                 format!(
-                    "kernel `{}` lean_version `{lean_version}` violates Lean 4.35 pin",
+                    "kernel `{}` lean_version `{lean_version}` violates exact Lean 4.35.0 pin",
                     kernel.as_str()
                 ),
             ));
         }
         validate_proof_commit_hex64(export_blake3, "kernel_receipt.export_blake3")?;
         validate_proof_commit_hex64(kernel_binary_blake3, "kernel_receipt.kernel_binary_blake3")?;
+        if is_all_zero_hex64(kernel_binary_blake3) {
+            return Err(ProofCommitError::new(
+                E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
+                format!(
+                    "kernel `{}` kernel_binary_blake3 must not be all-zero",
+                    kernel.as_str()
+                ),
+            ));
+        }
+        if let Some(pins) = pinned_kernels {
+            let expected_bin = pins.expected_for(*kernel);
+            if !ct_str_eq(kernel_binary_blake3, expected_bin) {
+                return Err(ProofCommitError::new(
+                    E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
+                    format!(
+                        "kernel `{}` kernel_binary_blake3 `{kernel_binary_blake3}` != pinned `{expected_bin}`",
+                        kernel.as_str()
+                    ),
+                ));
+            }
+        }
+        match kernel {
+            OfflineKernelName::NanodaBin => {
+                if *nanoda_stack_size_bytes != PROOF_COMMIT_NANODA_STACK_SIZE_BYTES {
+                    return Err(ProofCommitError::new(
+                        E_PROOF_COMMIT_NANODA_STACK_MISMATCH,
+                        format!(
+                            "nanoda_bin nanoda_stack_size_bytes={nanoda_stack_size_bytes} != required {PROOF_COMMIT_NANODA_STACK_SIZE_BYTES}"
+                        ),
+                    ));
+                }
+            }
+            OfflineKernelName::ConRon | OfflineKernelName::LeancheckerParanoid => {
+                if *nanoda_stack_size_bytes != 0 {
+                    return Err(ProofCommitError::new(
+                        E_PROOF_COMMIT_NANODA_STACK_MISMATCH,
+                        format!(
+                            "non-nanoda kernel `{}` must set nanoda_stack_size_bytes=0, got {nanoda_stack_size_bytes}",
+                            kernel.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
         if !ct_str_eq(export_blake3, leanexport_blake3) {
             return Err(ProofCommitError::new(
                 E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH,
@@ -927,11 +1069,14 @@ pub fn verify_proof_commit_derivation(
         derivation_id: expected_drv_id,
         verified_tree_id: expected_tree_id,
         parent_verified_tree_id: parent_verified_tree_id.clone(),
+        candidate_tree_blake3: candidate_tree_blake3.clone(),
         leanexport_blake3: leanexport_blake3.clone(),
         proof_attestation_digest: expected_attestation,
         package_lms_auth_digest: package_lms_auth_digest.clone(),
         verified_kernels: OfflineKernelName::ALL,
         total_verified_decls,
+        kernel_binaries_pinned: pinned_kernels.is_some(),
+        execution_admitted: false,
     })
 }
 
@@ -1148,6 +1293,53 @@ mod tests {
         bad_tree.verified_tree_id = hex64(0xcd);
         let err = verify_proof_commit_derivation(&bad_tree).expect_err("tampered tree_id");
         assert_eq!(err.code, E_PROOF_COMMIT_TREE_ID_MISMATCH);
+    }
+
+    #[test]
+    fn p1_wip_2_strict_lean_version_nanoda_stack_and_pinned_kernel_binaries() {
+        let base = make_valid_derivation();
+        let unpinned_verdict = verify_proof_commit_derivation(&base).expect("base valid");
+        assert!(!unpinned_verdict.kernel_binaries_pinned());
+        assert!(!unpinned_verdict.execution_admitted());
+
+        // Arbitrary suffix `"lean-4.35-anything"` must be rejected.
+        let mut bad_suffix = base.clone();
+        bad_suffix.triple_kernel_bundle.receipts[0].lean_version =
+            "lean-4.35-anything".to_string();
+        let err = verify_proof_commit_derivation(&bad_suffix)
+            .expect_err("lean-4.35-anything must fail closed");
+        assert_eq!(err.code, E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH);
+
+        // Wrong nanoda_stack_size_bytes must be rejected.
+        let mut bad_stack = base.clone();
+        bad_stack.triple_kernel_bundle.receipts[0].nanoda_stack_size_bytes = 16 * 1024 * 1024;
+        let err = verify_proof_commit_derivation(&bad_stack)
+            .expect_err("non-8MiB nanoda stack must fail closed");
+        assert_eq!(err.code, super::E_PROOF_COMMIT_NANODA_STACK_MISMATCH);
+
+        // All-zero kernel_binary_blake3 must be rejected even unpinned.
+        let mut zero_bin = base.clone();
+        zero_bin.triple_kernel_bundle.receipts[1].kernel_binary_blake3 = hex64(0x00);
+        let err = verify_proof_commit_derivation(&zero_bin)
+            .expect_err("all-zero kernel_binary_blake3 must fail closed");
+        assert_eq!(err.code, super::E_PROOF_COMMIT_KERNEL_PIN_MISMATCH);
+
+        // Pinned kernel binary verification passes on exact match and fails on mismatch.
+        let good_pins = super::PinnedKernelBinaries {
+            nanoda_bin_blake3: hex64(0x61),
+            con_ron_blake3: hex64(0x62),
+            leanchecker_paranoid_blake3: hex64(0x63),
+        };
+        let pinned_verdict = super::verify_proof_commit_derivation_pinned(&base, &good_pins)
+            .expect("matching kernel binary pins must pass");
+        assert!(pinned_verdict.kernel_binaries_pinned());
+        assert!(!pinned_verdict.execution_admitted());
+
+        let mut wrong_pins = good_pins;
+        wrong_pins.con_ron_blake3 = hex64(0x5f);
+        let err = super::verify_proof_commit_derivation_pinned(&base, &wrong_pins)
+            .expect_err("mismatched con-ron binary pin must fail closed");
+        assert_eq!(err.code, super::E_PROOF_COMMIT_KERNEL_PIN_MISMATCH);
     }
 
     #[test]

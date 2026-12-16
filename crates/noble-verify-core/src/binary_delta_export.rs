@@ -682,7 +682,13 @@ fn encode_binder_info(bi: BinderInfo) -> u8 {
 }
 
 fn is_valid_name_segment(s: &str) -> bool {
-    !s.is_empty() && !s.contains('.') && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+    let ambiguous_num = s
+        .strip_prefix('#')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+    !s.is_empty()
+        && !s.contains('.')
+        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !ambiguous_num
 }
 
 // ============================================================================

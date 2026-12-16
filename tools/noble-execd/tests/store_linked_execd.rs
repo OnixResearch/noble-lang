@@ -991,3 +991,67 @@ fn canonical_nsto_conformance_v1_execd_and_verus_core_40_of_40() {
     }
     assert_eq!(executed, 40, "all 40 canonical NSTO conformance vectors must execute");
 }
+
+#[test]
+fn hotswap_rejects_dependency_on_evicted_old_artifact_under_require_deps_admitted() {
+    let mut engine = new_engine(DepAdmissionPolicy::RequireDepsAdmitted);
+
+    let v1 = build_nsto(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[EntrySpec {
+            contract_id: cid(201),
+            body: &X86_ADD,
+            pre_gap: &[],
+            stack_bound_bytes: 128,
+            cap_mask: 0x0F,
+        }],
+        &[],
+    );
+    let v1_hash = compute_nsto_artifact_blake3(&v1);
+    let v1_hex = encode_hex_32(&v1_hash);
+
+    let admitted = engine
+        .admit_artifact(&StoreLinkedAdmitRequest {
+            expected_artifact_blake3: v1_hex.clone(),
+            nsto_bytes: v1,
+        })
+        .expect("admit v1");
+    assert_eq!(admitted.dep_slot_index, 0);
+
+    // Build replacement v2 that satisfies subsumption over v1, EXCEPT it declares a
+    // dependency on v1 itself (which is being evicted from slot 0 in this exact hot-swap).
+    let v2_depends_on_evicted = build_nsto(
+        NstoIsa::X86_64Baseline,
+        &[(v1_hash, cid(201))],
+        &[EntrySpec {
+            contract_id: cid(201),
+            body: &X86_ADD,
+            pre_gap: &[0xCC, 0xCC],
+            stack_bound_bytes: 64,
+            cap_mask: 0x07,
+        }],
+        &[],
+    );
+    let v2_hex = encode_hex_32(&compute_nsto_artifact_blake3(&v2_depends_on_evicted));
+
+    let err = engine
+        .hot_swap_artifact(&StoreLinkedHotSwapRequest {
+            dep_slot_index: 0,
+            expected_old_artifact_blake3: v1_hex.clone(),
+            expected_new_artifact_blake3: v2_hex,
+            new_nsto_bytes: v2_depends_on_evicted,
+        })
+        .expect_err("hot-swap depending on evicted old_key MUST fail closed");
+    assert_eq!(err.code(), "E_NSTO_DEP_NOT_ADMITTED");
+    assert_eq!(
+        engine.lookup_slot(0).expect("slot 0 intact").artifact_blake3(),
+        v1_hex,
+        "failed hot-swap must leave slot 0 unchanged"
+    );
+    assert_eq!(
+        engine.mapper().map_invocations(),
+        1,
+        "failed hot-swap must allocate zero additional RX pages"
+    );
+}

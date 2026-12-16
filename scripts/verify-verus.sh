@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Pinned Verus gate plus independent reviewed-property pins. The aggregate proof can
-# stay green after a postcondition is weakened, so `scripts/verus-reviewed-properties.json`
-# pins every named obligation's reviewed signature/attributes/requires/ensures/decreases/
-# invariant/recommends surface. Any drift fails closed until deliberately re-reviewed.
+# stay green after a postcondition, spec helper, or security constant is weakened, so
+# `scripts/verus-reviewed-properties.json` pins every named obligation's reviewed
+# signature/attributes/requires/ensures/decreases/invariant/recommends surface PLUS
+# every production `spec fn` body and `pub const` declaration. Any drift fails closed
+# until deliberately re-reviewed.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -48,13 +50,15 @@ done
 
 CORE_SRC_DIR="${REPO_ROOT}/crates/noble-pcc-core/src"
 CORE_LIB_RS="${CORE_SRC_DIR}/lib.rs"
+ELF_CORE_SRC_DIR="${REPO_ROOT}/crates/noble-pcc-elf-core/src"
+ELF_CORE_LIB_RS="${ELF_CORE_SRC_DIR}/lib.rs"
 
 if [[ ! -f "${CORE_LIB_RS}" ]]; then
     echo "ERROR: missing noble-pcc-core crate root: ${CORE_LIB_RS}" >&2
     exit 1
 fi
 
-for req_tool in jq sha256sum readlink env python3; do
+for req_tool in jq sha256sum readlink env python3 find; do
     if ! command -v "${req_tool}" >/dev/null 2>&1; then
         echo "ERROR: required tool '${req_tool}' not found in PATH" >&2
         exit 1
@@ -105,35 +109,115 @@ else
     fi
 fi
 
-# Fail-closed static hygiene audit over all crates/noble-pcc-core/src/*.rs files:
-# forbid assume(, admit(, external_body, assume_specification, external_fn_specification,
-# external_type_specification, verifier::external, unsafe keyword, and #[allow / #![allow.
-shopt -s nullglob
-rs_files=("${CORE_SRC_DIR}"/*.rs "${REPO_ROOT}/crates/noble-pcc-elf-core/src"/*.rs)
+# Fail-closed static hygiene audit recursively over ALL Rust sources in
+# crates/noble-pcc-core/src and crates/noble-pcc-elf-core/src:
+# 1. Rust-aware comment/string lexing (nested /* ... */, raw strings, char literals, lifetimes)
+#    forbidding assume(, admit(, external_body, assume_specification, external_fn_specification,
+#    external_type_specification, verifier::external, verifier::axiom, axiom fn, unsafe, and #[allow.
+# 2. Module-list parity check asserting every module in noble-pcc-elf-core/src/lib.rs is
+#    included in noble-pcc-core/src/lib.rs under #[cfg(verus_keep_ghost)].
+# 3. Forbid not(verus_keep_ghost) outside #[cfg(test)] / #[cfg(all(test, not(verus_keep_ghost)))]
+#    test modules and the `pub use noble_pcc_elf_core::{...};` re-export in noble-pcc-core/src/lib.rs.
+declare -a rs_files=()
+while IFS= read -r -d '' f; do
+    rs_files+=("${f}")
+done < <(
+    if [[ -d "${ELF_CORE_SRC_DIR}" ]]; then
+        find "${CORE_SRC_DIR}" "${ELF_CORE_SRC_DIR}" -type f -name '*.rs' -print0
+    else
+        find "${CORE_SRC_DIR}" -type f -name '*.rs' -print0
+    fi
+)
 if [[ ${#rs_files[@]} -eq 0 ]]; then
     echo "ERROR: no Rust source files found in ${CORE_SRC_DIR}" >&2
     exit 1
 fi
 
 for f in "${rs_files[@]}"; do
-    # Strip // line comments and /* ... */ block comments before scanning code lines.
-    if command -v python3 >/dev/null 2>&1; then
-        stripped="$(python3 - "${f}" <<'PY'
-import re, sys
-src = open(sys.argv[1], encoding="utf-8").read()
-src = re.sub(r'/\*.*?\*/', '', src, flags=re.S)
-src = re.sub(r'//[^\n]*', '', src)
-sys.stdout.write(src)
-PY
-)"
-    else
-        stripped="$(sed 's|//.*||' "${f}")"
-    fi
-    if grep -nE '(\bassume[[:space:]]*\(|\badmit[[:space:]]*\(|\bexternal_body\b|\bassume_specification\b|\bexternal_fn_specification\b|\bexternal_type_specification\b|verifier::external\b|\bunsafe\b|#!?\[[[:space:]]*allow\b)' <<<"${stripped}"; then
-        echo "ERROR: forbidden Verus bypass / unsafe / #[allow] token found in ${f}" >&2
+    stripped="$(python3 "${SCRIPT_DIR}/verus-reviewed-properties.py" strip-comments --blank-strings "${f}")"
+    if grep -nE '(\bassume[[:space:]]*\(|\badmit[[:space:]]*\(|\bexternal_body\b|\bassume_specification\b|\bexternal_fn_specification\b|\bexternal_type_specification\b|verifier::external\b|verifier::axiom\b|\baxiom[[:space:]]+fn\b|\bunsafe\b|#!?\[[[:space:]]*allow\b)' <<<"${stripped}"; then
+        echo "ERROR [E_VERUS_FORBIDDEN_TOKEN]: forbidden Verus bypass / axiom / unsafe / #[allow] token found in ${f}" >&2
         exit 1
     fi
 done
+
+# Module-list parity check & `not(verus_keep_ghost)` structural audit.
+python3 - "${SCRIPT_DIR}" "${REPO_ROOT}" "${ALLOW_UNPINNED}" "${rs_files[@]}" <<'PY'
+import importlib.util
+import os
+import re
+import sys
+
+script_dir, repo_root, allow_unpinned = sys.argv[1], sys.argv[2], int(sys.argv[3])
+rs_files = sys.argv[4:]
+
+spec = importlib.util.spec_from_file_location(
+    "vrp", os.path.join(script_dir, "verus-reviewed-properties.py")
+)
+vrp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vrp)
+
+core_lib = os.path.normpath(os.path.join(repo_root, "crates", "noble-pcc-core", "src", "lib.rs"))
+elf_core_lib = os.path.normpath(os.path.join(repo_root, "crates", "noble-pcc-elf-core", "src", "lib.rs"))
+
+# 1. Module-list parity check: every `pub mod <m>;` in noble-pcc-elf-core MUST be wired in noble-pcc-core.
+if allow_unpinned == 0 and not os.path.isfile(elf_core_lib):
+    print(f"ERROR [E_VERUS_MODULE_PARITY]: missing {elf_core_lib}", file=sys.stderr)
+    sys.exit(1)
+
+if os.path.isfile(elf_core_lib):
+    elf_src = vrp.strip_comments(open(elf_core_lib, encoding="utf-8").read())
+    elf_mods = sorted(set(re.findall(r"^\s*pub\s+mod\s+(\w+)\s*;", elf_src, re.M)))
+    if not elf_mods:
+        print(f"ERROR [E_VERUS_MODULE_PARITY]: no pub mod declarations found in {elf_core_lib}", file=sys.stderr)
+        sys.exit(1)
+    core_src = vrp.strip_comments(open(core_lib, encoding="utf-8").read())
+    wired = {}
+    for path_m, mod_name in re.findall(
+        r'#\[cfg\(\s*verus_keep_ghost\s*\)\]\s*#\[path\s*=\s*"([^"]+)"\]\s*pub\s+mod\s+(\w+)\s*;',
+        core_src,
+        re.S,
+    ):
+        wired[mod_name] = path_m
+    missing_mods = [
+        m for m in elf_mods
+        if wired.get(m) != f"../../noble-pcc-elf-core/src/{m}.rs"
+    ]
+    if missing_mods:
+        print(
+            "ERROR [E_VERUS_MODULE_PARITY]: noble-pcc-elf-core modules missing Verus wiring in "
+            f"noble-pcc-core/src/lib.rs: {missing_mods}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+# 2. Forbid `not(verus_keep_ghost)` outside `#[cfg(test)]` / `#[cfg(all(test, not(verus_keep_ghost)))]`
+#    test modules and the `pub use noble_pcc_elf_core::{...};` re-export in noble-pcc-core/src/lib.rs.
+not_ghost_re = re.compile(r"\bnot\s*\(\s*verus_keep_ghost\s*\)")
+allowed_reexport_re = re.compile(
+    r"#\[cfg\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*\)\]\s*pub\s+use\s+noble_pcc_elf_core::\{[^}]*\}\s*;",
+    re.S,
+)
+for path in rs_files:
+    norm_path = os.path.normpath(path)
+    raw = open(norm_path, encoding="utf-8").read()
+    # Blank out test modules first (covers `#[cfg(all(test, not(verus_keep_ghost)))] mod tests { ... }`)
+    _, stripped = vrp.strip_test_modules(raw)
+    # In noble-pcc-core/src/lib.rs only, also allow the single `pub use noble_pcc_elf_core::{...};` re-export.
+    if norm_path == core_lib:
+        stripped = allowed_reexport_re.sub(
+            lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)),
+            stripped,
+        )
+    for m in not_ghost_re.finditer(stripped):
+        line_no = stripped.count("\n", 0, m.start()) + 1
+        print(
+            f"ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: forbidden `not(verus_keep_ghost)` outside "
+            f"test module or noble_pcc_elf_core re-export at {norm_path}:{line_no}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+PY
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/noble-verus-out.XXXXXX")"
 trap 'rm -rf "${OUT_DIR}"' EXIT
@@ -191,27 +275,60 @@ if [[ "${VERIFIED_COUNT}" -lt 500 ]]; then
 fi
 
 REQUIRED_FUNCS=(
+    "lib::elf64_loader::read_u16_le"
+    "lib::elf64_loader::read_u32_le"
+    "lib::elf64_loader::read_u64_le"
     "lib::elf64_loader::parse_elf64_header"
     "lib::elf64_loader::validate_pt_load_geometry"
     "lib::elf64_loader::validate_pvh_physical_placement"
     "lib::elf64_loader::find_containing_pt_load"
+    "lib::elf64_loader::elf_sysv_hash"
+    "lib::elf64_loader::elf_gnu_hash"
+    "lib::interval_math::range_end_checked"
+    "lib::interval_math::ranges_disjoint_checked"
+    "lib::interval_math::ensure_ranges_disjoint"
     "lib::interval_math::merge_sorted_intervals_in_place"
     "lib::interval_math::validate_canonical_intervals"
+    "lib::interval_math::point_in_canonical"
+    "lib::interval_math::interval_contained_in_canonical"
+    "lib::interval_math::compute_unverified_exec_bytes"
+    "lib::interval_math::check_monotonic_unverified_gate"
+    "lib::extent_math::is_valid_pow2_align"
+    "lib::extent_math::checked_nonnegative_i64"
+    "lib::extent_math::half_open_ranges_disjoint"
+    "lib::extent_math::check_ptr_nonnull_aligned_nowrap"
+    "lib::extent_math::checked_const_access_end_bytes"
+    "lib::extent_math::checked_loop_iter_extent_bytes"
+    "lib::extent_math::checked_monotone_loop_acc_extent_bytes"
+    "lib::extent_math::checked_stack_arena_range"
+    "lib::extent_math::check_three_region_call_geometry"
     "lib::extent_math::lemma_half_open_disjoint_iff"
     "lib::extent_math::lemma_u128_stride_mul_no_overflow"
     "lib::linear_ring::init_linear_ring"
+    "lib::linear_ring::ring_in_flight"
     "lib::linear_ring::ring_try_produce"
     "lib::linear_ring::ring_try_consume"
     "lib::linear_ring::validate_ring_ownership"
+    "lib::cap_arena::attenuate_rights"
     "lib::cap_arena::validate_arena_table_disjoint"
     "lib::cap_arena::transfer_arena_ownership"
+    "lib::cap_arena::lookup_cap_handle"
     "lib::cap_arena::delegate_cap_handle"
+    "lib::cap_arena::revoke_cap_handle"
+    "lib::cap_arena::scheme_kind_eq"
+    "lib::cap_arena::validate_scheme_registry"
+    "lib::cap_arena::lookup_scheme_provider"
+    "lib::cap_arena::validate_cap_and_scheme_consistency"
+    "lib::ca_fs::blocks_for_bytes"
     "lib::ca_fs::validate_superblock"
     "lib::ca_fs::validate_cafs_extents"
     "lib::ca_fs::plan_append_extent"
+    "lib::mesh_proto::mesh_op_from_u8"
+    "lib::mesh_proto::mesh_op_to_u8"
     "lib::mesh_proto::encode_mesh_header"
     "lib::mesh_proto::decode_mesh_header"
     "lib::mesh_proto::delegate_mesh_capability"
+    "lib::mesh_proto::check_mesh_delegation_attenuated"
     "lib::sip_loader::validate_sip_contract"
     "lib::sip_loader::validate_sip_admission"
     "lib::sip_loader::check_hotswap_subsumption"
@@ -245,6 +362,7 @@ REQUIRED_FUNCS=(
     "lib::pvh_pt_audit::check_layout_exec_translations"
     "lib::pvh_pt_audit::audit_static_pvh_embedded_page_tables"
     "lib::pvh_pt_audit::audit_static_pvh_boot_image"
+    "lib::pvh_pt_audit::audit_static_pvh_boot_image_strict_ro_pt"
     "lib::pvh_pt_audit::lemma_low_ram_page_aligned_canonical"
     "lib::pvh_pt_audit::lemma_exec_byte_in_exec_pages"
     "lib::pvh_pt_audit::lemma_valid_layout_exec_pages_disjoint_from_guard"
@@ -259,6 +377,7 @@ REQUIRED_FUNCS=(
     "lib::admission_core::admit_policy_decision"
     "lib::admission_core::check_nested_leakage_monotonicity"
     "lib::admission_core::check_witness_leakage_coherence"
+    "lib::admission_core::check_witness_leakage_coherence_full"
     "lib::admission_core::checked_bound_add_u64"
     "lib::admission_core::checked_bound_mul_u64"
     "lib::admission_core::checked_bound_eval_affine"
@@ -285,6 +404,7 @@ REQUIRED_FUNCS=(
     "lib::nld1_nfat_core::nld1_effective_wire_cap"
     "lib::nld1_nfat_core::parse_nld1_header_envelope"
     "lib::nld1_nfat_core::validate_nld1_table_bounds"
+    "lib::nld1_nfat_core::validate_nld1_base_decl_count"
     "lib::nld1_nfat_core::parse_and_validate_nld1_header"
     "lib::nld1_nfat_core::validate_nld1_section_layout"
     "lib::nld1_nfat_core::validate_nld1_cursor_advance"
@@ -338,7 +458,48 @@ REQUIRED_FUNCS=(
     "lib::store_link_core::lemma_base_slot_addr_in_region"
     "lib::store_link_core::lemma_hotswap_subsumption_reflexive"
     "lib::store_link_core::lemma_hotswap_subsumption_transitive"
+    "lib::text_early_cutoff::blake3_hash_nostd"
+    "lib::text_early_cutoff::compute_text_manifest_digest"
+    "lib::text_early_cutoff::text_manifest_digest_from_text_and_manifest_digest"
+    "lib::text_early_cutoff::text_manifest_digest_from_digests"
+    "lib::text_early_cutoff::verify_text_manifest_digest_integrity"
+    "lib::text_early_cutoff::evaluate_floating_npkg_cutoff"
+    "lib::text_early_cutoff::evaluate_floating_npkg_cutoff_from_bytes"
 )
+
+# Assert 100% of top-level production `pub fn`s across all verified modules are listed in REQUIRED_FUNCS.
+python3 - "${SCRIPT_DIR}" "${REPO_ROOT}" "${REQUIRED_FUNCS[@]}" <<'PY'
+import importlib.util
+import os
+import re
+import sys
+
+script_dir, repo_root = sys.argv[1], sys.argv[2]
+required_set = set(sys.argv[3:])
+
+spec = importlib.util.spec_from_file_location(
+    "vrp", os.path.join(script_dir, "verus-reviewed-properties.py")
+)
+vrp = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(vrp)
+
+modules = vrp.discover_modules(repo_root)
+pub_fn_re = re.compile(r"^pub(?:\([^)]*\))?\s+(?:const\s+)?fn\s+(\w+)\b", re.M)
+missing = []
+for mod, path in sorted(modules.items()):
+    raw = open(path, encoding="utf-8").read()
+    _, stripped = vrp.strip_test_modules(raw)
+    for m in pub_fn_re.finditer(stripped):
+        key = f"lib::{mod}::{m.group(1)}"
+        if key not in required_set:
+            missing.append(key)
+if missing:
+    print(
+        f"ERROR [E_VERUS_PUB_FN_OMITTED]: production pub fn(s) missing from REQUIRED_FUNCS: {missing}",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PY
 
 for fn_name in "${REQUIRED_FUNCS[@]}"; do
     STATUS="$(jq -r --arg fn "${fn_name}" '
@@ -361,8 +522,9 @@ done
 REVIEWED_JSON="${OUT_DIR}/reviewed-properties.json"
 
 # Independent reviewed-property pins: the aggregate proof below can pass after
-# a postcondition is weakened, so the exact reviewed contract surface is pinned
-# separately and any drift is a review event, not an automatic pass.
+# a postcondition, spec helper, or security constant is weakened, so the exact
+# reviewed contract surface + spec fn bodies + pub consts are pinned separately
+# and any drift is a review event, not an automatic pass.
 REVIEWED_PINS="${REPO_ROOT}/scripts/verus-reviewed-properties.json"
 if [[ ! -f "${REVIEWED_PINS}" ]]; then
     echo "ERROR [E_VERUS_REVIEWED_PROPERTY_PINS_MISSING]: missing ${REVIEWED_PINS}" >&2
@@ -382,17 +544,20 @@ set -e
 if [[ ${REVIEWED_EXIT} -ne 0 ]]; then
     cat "${REVIEWED_JSON}" >&2
     case "${REVIEWED_EXIT}" in
-        10) echo "ERROR [E_VERUS_REVIEWED_ROSTER_INCOMPLETE]: add reviewed-property pins for every required production obligation" >&2 ;;
+        10) echo "ERROR [E_VERUS_REVIEWED_ROSTER_INCOMPLETE]: add reviewed-property pins for every required production obligation / spec fn / const" >&2 ;;
         11) echo "ERROR [E_VERUS_REVIEWED_ROSTER_UNEXPECTED]: remove stale reviewed-property pins or restore the reviewed roster" >&2 ;;
-        12) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_DRIFT]: reviewed Verus contract surface changed; re-review the clauses and deliberately update ${REVIEWED_PINS}" >&2 ;;
+        12) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_DRIFT]: reviewed Verus contract surface / spec fn / const changed; re-review and deliberately update ${REVIEWED_PINS}" >&2 ;;
         13) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_UNEXTRACTABLE]: cannot extract a reviewed contract for a required obligation" >&2 ;;
         *) echo "ERROR [E_VERUS_REVIEWED_PROPERTY_CHECK_FAILED]: reviewed-property checker exited ${REVIEWED_EXIT}" >&2 ;;
     esac
     exit 1
 fi
 
+SPEC_COUNT="$(jq -r '.reviewed_spec_fns' "${REVIEWED_JSON}")"
+CONST_COUNT="$(jq -r '.reviewed_consts' "${REVIEWED_JSON}")"
+
 if [[ "${ALLOW_UNPINNED}" -eq 1 ]]; then
-    echo "PASS [UNPINNED-DIAGNOSTIC]: Verus verified ${VERIFIED_COUNT} items (0 errors), all ${#REQUIRED_FUNCS[@]} named obligations, and ${#REQUIRED_FUNCS[@]} reviewed-property pins (UNPINNED — NOT RELEASE ELIGIBLE)."
+    echo "PASS [UNPINNED-DIAGNOSTIC]: Verus verified ${VERIFIED_COUNT} items (0 errors), all ${#REQUIRED_FUNCS[@]} named obligations, and ${#REQUIRED_FUNCS[@]} reviewed-property pins + ${SPEC_COUNT} spec_fns + ${CONST_COUNT} consts (UNPINNED — NOT RELEASE ELIGIBLE)."
 else
-    echo "PASS [PINNED-CLOSURE]: Verus verified ${VERIFIED_COUNT} items (0 errors), ${#PINNED_CLOSURE_SHA256[@]} pinned closure artifacts, all ${#REQUIRED_FUNCS[@]} named production obligations, and ${#REQUIRED_FUNCS[@]} independent reviewed-property pins."
+    echo "PASS [PINNED-CLOSURE]: Verus verified ${VERIFIED_COUNT} items (0 errors), ${#PINNED_CLOSURE_SHA256[@]} pinned closure artifacts, all ${#REQUIRED_FUNCS[@]} named production obligations, and ${#REQUIRED_FUNCS[@]} independent reviewed-property pins + ${SPEC_COUNT} spec_fns + ${CONST_COUNT} consts."
 fi

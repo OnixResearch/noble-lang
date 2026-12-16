@@ -46,6 +46,18 @@ pub const LEANEXPORT_CHUNK_MANIFEST_SCHEMA_V1: &str = "noble-leanexport-chunk-ma
 /// Default target chunk size (64 KiB) for newline-aligned `leanexport` deduplication.
 pub const DEFAULT_LEANEXPORT_CHUNK_TARGET_BYTES: usize = DEFAULT_CASTORE_CHUNK_BYTES;
 
+/// Strict upper bound (128 MiB) on total reassembled `leanexport` byte size (anti-OOM DoS).
+pub const MAX_LEANEXPORT_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Strict upper bound on chunks per `leanexport` manifest (`<= MAX_CASTORE_CHUNKS`).
+pub const MAX_LEANEXPORT_CHUNKS: usize = 4_096;
+
+/// Bounded capacity on total published commits tracked by [`ProofCommitStore`].
+pub const MAX_PUBLISHED_PROOF_COMMITS: usize = 4_096;
+
+/// Bounded capacity on total unique deduplicated chunks tracked by [`ProofCommitStore`].
+pub const MAX_STORED_LEANEXPORT_CHUNKS: usize = 65_536;
+
 /// Fail-closed error returned by [`ProofCommitStore`] and `leanexport` chunk operations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProofCommitStoreError {
@@ -54,6 +66,11 @@ pub enum ProofCommitStoreError {
     UnrepresentableBrokenCommit { code: &'static str, detail: String },
     /// Supplied `leanexport` payload digest disagrees with the verified derivation's `leanexport_blake3`.
     LeanExportDigestMismatch { expected: String, actual: String },
+    /// Supplied `candidate_text_manifest` combined cutoff digest disagrees with the verified
+    /// derivation's `candidate_tree_blake3`.
+    TextManifestDerivationMismatch { expected: String, actual: String },
+    /// Store reached its bounded commit or chunk capacity ceiling.
+    StoreCapacityExceeded { resource: &'static str, max: usize },
     /// Invalid `drv_id`, chunk target size, chunk count, or chunk integrity mismatch.
     ChunkingInvalid(String),
     /// A chunk referenced by a manifest is missing from the content-addressed chunk store.
@@ -83,6 +100,14 @@ impl fmt::Display for ProofCommitStoreError {
             Self::LeanExportDigestMismatch { expected, actual } => write!(
                 f,
                 "leanexport digest mismatch: derivation declared `{expected}`, payload hashed to `{actual}`"
+            ),
+            Self::TextManifestDerivationMismatch { expected, actual } => write!(
+                f,
+                "candidate_text_manifest combined_cutoff_blake3 `{actual}` disagrees with verified derivation candidate_tree_blake3 `{expected}`"
+            ),
+            Self::StoreCapacityExceeded { resource, max } => write!(
+                f,
+                "proof commit store capacity exceeded for `{resource}` (max {max})"
             ),
             Self::ChunkingInvalid(msg) => write!(f, "leanexport chunking invalid: {msg}"),
             Self::MissingChunk { chunk_digest } => {
@@ -167,9 +192,15 @@ impl LeanExportChunkManifest {
                 "chunk_target_bytes must be > 0".to_string(),
             ));
         }
-        if chunks.len() > MAX_CASTORE_CHUNKS {
+        if *total_bytes > MAX_LEANEXPORT_TOTAL_BYTES {
             return Err(ProofCommitStoreError::ChunkingInvalid(format!(
-                "chunk count {} exceeds MAX_CASTORE_CHUNKS ({MAX_CASTORE_CHUNKS})",
+                "total_bytes {total_bytes} exceeds MAX_LEANEXPORT_TOTAL_BYTES ({MAX_LEANEXPORT_TOTAL_BYTES})"
+            )));
+        }
+        let max_chunks = MAX_LEANEXPORT_CHUNKS.min(MAX_CASTORE_CHUNKS);
+        if chunks.len() > max_chunks {
+            return Err(ProofCommitStoreError::ChunkingInvalid(format!(
+                "chunk count {} exceeds MAX_LEANEXPORT_CHUNKS ({max_chunks})",
                 chunks.len()
             )));
         }
@@ -307,10 +338,8 @@ pub fn reassemble_leanexport_chunks(
             chunks.len()
         )));
     }
-    let expected_total = usize::try_from(manifest.total_bytes).map_err(|_| {
-        ProofCommitStoreError::ChunkingInvalid("total_bytes exceeds usize".to_string())
-    })?;
-    let mut out = Vec::with_capacity(expected_total);
+    // Pre-verify every chunk's actual byte length and exact total sum BEFORE allocating `out`.
+    let mut actual_total_u64 = 0u64;
     for (idx, (entry, bytes)) in manifest.chunks.iter().zip(chunks.iter()).enumerate() {
         let actual_len = u64::try_from(bytes.len()).map_err(|_| {
             ProofCommitStoreError::ChunkingInvalid("chunk length exceeds u64".to_string())
@@ -321,6 +350,34 @@ pub fn reassemble_leanexport_chunks(
                 entry.byte_len
             )));
         }
+        actual_total_u64 = actual_total_u64.checked_add(actual_len).ok_or_else(|| {
+            ProofCommitStoreError::ChunkingInvalid("actual chunk byte sum overflow".to_string())
+        })?;
+        if actual_total_u64 > MAX_LEANEXPORT_TOTAL_BYTES {
+            return Err(ProofCommitStoreError::ChunkingInvalid(format!(
+                "actual reassembled bytes {actual_total_u64} exceeds MAX_LEANEXPORT_TOTAL_BYTES ({MAX_LEANEXPORT_TOTAL_BYTES})"
+            )));
+        }
+    }
+    if actual_total_u64 != manifest.total_bytes {
+        return Err(ProofCommitStoreError::ChunkingInvalid(format!(
+            "actual chunk byte sum {actual_total_u64} != manifest.total_bytes {}",
+            manifest.total_bytes
+        )));
+    }
+    let expected_total = usize::try_from(actual_total_u64).map_err(|_| {
+        ProofCommitStoreError::ChunkingInvalid("total_bytes exceeds usize".to_string())
+    })?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(expected_total).map_err(|_| {
+        ProofCommitStoreError::ChunkingInvalid(format!(
+            "failed to reserve {expected_total} bytes for leanexport reassembly"
+        ))
+    })?;
+    for (idx, (entry, bytes)) in manifest.chunks.iter().zip(chunks.iter()).enumerate() {
+        let actual_len = u64::try_from(bytes.len()).map_err(|_| {
+            ProofCommitStoreError::ChunkingInvalid("chunk length exceeds u64".to_string())
+        })?;
         let actual_digest = Blake3Hex32::of_bytes(bytes);
         if actual_digest.to_hex() != entry.chunk_digest_hex {
             return Err(ProofCommitStoreError::ChunkingInvalid(format!(
@@ -498,6 +555,17 @@ impl ProofCommitStore {
         let prepared =
             self.prepare_verified_commit(derivation, leanexport_bytes, chunk_target_bytes)?;
 
+        // Gate 1b: Bind candidate_text_manifest strictly to the verified derivation's
+        // `candidate_tree_blake3` so an attacker cannot swap in a stale manifest to bypass LMS!
+        let actual_manifest_cutoff_hex =
+            Blake3Hex32::from_bytes(candidate_text_manifest.combined_cutoff_blake3).to_hex();
+        if actual_manifest_cutoff_hex != prepared.verdict.candidate_tree_blake3() {
+            return Err(ProofCommitStoreError::TextManifestDerivationMismatch {
+                expected: prepared.verdict.candidate_tree_blake3().to_string(),
+                actual: actual_manifest_cutoff_hex,
+            });
+        }
+
         let candidate_proof_bytes = *Blake3Hex32::parse_hex(
             prepared.verdict.proof_attestation_digest().as_str(),
         )
@@ -635,6 +703,44 @@ impl ProofCommitStore {
         let tree_id = verdict.verified_tree_id().to_string();
         let drv_id = verdict.derivation_id().to_string();
 
+        // Enforce bounded store capacities BEFORE mutating any map (fail-closed).
+        let is_new_commit = !self.published_by_tree_id.contains_key(&tree_id);
+        if is_new_commit && self.published_by_tree_id.len() >= MAX_PUBLISHED_PROOF_COMMITS {
+            return Err(ProofCommitStoreError::StoreCapacityExceeded {
+                resource: "published_by_tree_id",
+                max: MAX_PUBLISHED_PROOF_COMMITS,
+            });
+        }
+        let mut prospective_new_chunks = BTreeSet::new();
+        for entry_ref in &manifest.chunks {
+            if !self.chunks_by_digest.contains_key(&entry_ref.chunk_digest_hex) {
+                prospective_new_chunks.insert(entry_ref.chunk_digest_hex.as_str());
+            }
+        }
+        if self
+            .chunks_by_digest
+            .len()
+            .saturating_add(prospective_new_chunks.len())
+            > MAX_STORED_LEANEXPORT_CHUNKS
+        {
+            return Err(ProofCommitStoreError::StoreCapacityExceeded {
+                resource: "chunks_by_digest",
+                max: MAX_STORED_LEANEXPORT_CHUNKS,
+            });
+        }
+
+        // Preserve any already-recorded `floating_npkg_decision` on idempotent re-publish.
+        let preserved_decision = match (
+            floating_npkg_decision,
+            self.published_by_tree_id
+                .get(&tree_id)
+                .and_then(|existing| existing.floating_npkg_decision),
+        ) {
+            (Some(new_dec), _) => Some(new_dec),
+            (None, Some(old_dec)) => Some(old_dec),
+            (None, None) => None,
+        };
+
         let mut new_unique_chunks_stored = 0usize;
         let mut dedup_reused_chunks = 0usize;
 
@@ -662,7 +768,7 @@ impl ProofCommitStore {
             leanexport_manifest: manifest,
             new_unique_chunks_stored,
             dedup_reused_chunks,
-            floating_npkg_decision,
+            floating_npkg_decision: preserved_decision,
         };
         self.tree_id_by_drv_id
             .insert(drv_id, tree_id.clone());
@@ -756,7 +862,12 @@ impl ProofCommitStore {
 
 #[cfg(test)]
 mod tests {
-    use alloc::{format, string::String, vec, vec::Vec};
+    use alloc::{
+        format,
+        string::{String, ToString},
+        vec,
+        vec::Vec,
+    };
 
     use noble_verify_core::{
         CutoffChangeReason, FloatingNpkgEarlyCutoff, KernelReplayReceipt, KernelReplayStatus,
@@ -782,11 +893,12 @@ mod tests {
         s
     }
 
-    fn build_clean_commit(
+    fn build_clean_commit_with_tree(
         parent_tree: String,
         code_tag: u8,
         tactic_tag: u8,
         pkg_tag: u8,
+        candidate_tree_blake3: String,
         leanexport_bytes: &[u8],
     ) -> ProofCommitDerivationV1 {
         let export_hex = Blake3Hex32::of_bytes(leanexport_bytes).to_hex();
@@ -814,7 +926,7 @@ mod tests {
             parent_verified_tree_id: parent_tree,
             code_recipe_blake3: hex64(code_tag),
             vermilion_tactic_recipe_blake3: hex64(tactic_tag),
-            candidate_tree_blake3: hex64(code_tag.wrapping_add(0x10)),
+            candidate_tree_blake3,
             leanexport_blake3: export_hex,
             verus_verified: true,
             verus_receipt_blake3: hex64(0x88),
@@ -827,6 +939,23 @@ mod tests {
             package_lms_auth_digest: PackageLmsAuthDigest::new(hex64(pkg_tag)).expect("pkg"),
         })
         .expect("valid proof commit")
+    }
+
+    fn build_clean_commit(
+        parent_tree: String,
+        code_tag: u8,
+        tactic_tag: u8,
+        pkg_tag: u8,
+        leanexport_bytes: &[u8],
+    ) -> ProofCommitDerivationV1 {
+        build_clean_commit_with_tree(
+            parent_tree,
+            code_tag,
+            tactic_tag,
+            pkg_tag,
+            hex64(code_tag.wrapping_add(0x10)),
+            leanexport_bytes,
+        )
     }
 
     #[test]
@@ -1055,10 +1184,18 @@ mod tests {
         let manifest_v1 =
             br#"{"schema":"noble-pinned-spec-manifest/v2","spec_id":"11","entries":[]}"#;
         let digest_v1 = TextManifestDigestV1::compute(text_v1, manifest_v1).expect("v1 digest");
+        let digest_v1_hex = Blake3Hex32::from_bytes(digest_v1.combined_cutoff_blake3).to_hex();
         let initial_signed_npkg = [0xaa; 32];
 
         let export_v1 = b"{\"decl\":\"Noble.ProofV1\"}\n";
-        let drv_v1 = build_clean_commit(hex64(0x01), 0x10, 0x20, 0x90, export_v1);
+        let drv_v1 = build_clean_commit_with_tree(
+            hex64(0x01),
+            0x10,
+            0x20,
+            0x90,
+            digest_v1_hex.clone(),
+            export_v1,
+        );
 
         let mut store = ProofCommitStore::new();
         let (_, init_cutoff) = store
@@ -1078,11 +1215,12 @@ mod tests {
 
         // Commit 2: proof-only refactor (different tactic recipe & leanexport, SAME .text & manifest).
         let export_v2_refactor = b"{\"decl\":\"Noble.ProofV2RefactoredTactic\"}\n";
-        let drv_v2 = build_clean_commit(
+        let drv_v2 = build_clean_commit_with_tree(
             drv_v1.verified_tree_id.clone(),
             0x10,
             0x29,
             0x90,
+            digest_v1_hex,
             export_v2_refactor,
         );
         let (_, cutoff_v2) = store
@@ -1102,6 +1240,11 @@ mod tests {
                 proof_only_refactor: true,
             })
         );
+        // Idempotent re-publish via plain `publish_commit` MUST preserve recorded `floating_npkg_decision`!
+        let republished = store
+            .publish_commit(&drv_v2, export_v2_refactor, 64)
+            .expect("idempotent re-publish");
+        assert_eq!(republished.floating_npkg_decision(), cutoff_v2);
         assert_eq!(
             store.floating_tip().expect("tip after refactor").signed_npkg_digest,
             initial_signed_npkg
@@ -1111,14 +1254,29 @@ mod tests {
         let mut text_v3 = *text_v1;
         text_v3[2] ^= 0x01;
         let digest_v3 = TextManifestDigestV1::compute(&text_v3, manifest_v1).expect("v3 digest");
+        let digest_v3_hex = Blake3Hex32::from_bytes(digest_v3.combined_cutoff_blake3).to_hex();
         let export_v3 = b"{\"decl\":\"Noble.ProofV3NewText\"}\n";
-        let drv_v3 = build_clean_commit(
+        let drv_v3 = build_clean_commit_with_tree(
             drv_v2.verified_tree_id.clone(),
             0x13,
             0x2a,
             0x93,
+            digest_v3_hex,
             export_v3,
         );
+
+        // Unbound manifest swap attack: passing stale `digest_v1` alongside `drv_v3` MUST fail closed!
+        let err_swap = store
+            .publish_commit_with_floating_npkg(&drv_v3, export_v3, 64, digest_v1, None)
+            .expect_err("swapping stale candidate_text_manifest against drv_v3 must fail closed");
+        assert!(matches!(
+            err_swap,
+            ProofCommitStoreError::TextManifestDerivationMismatch {
+                expected: _,
+                actual: _,
+            }
+        ));
+        assert!(!store.contains_tree_id(&drv_v3.verified_tree_id));
 
         // Omitting the newly signed .npkg digest fails closed BEFORE publishing drv_v3.
         let err = store
@@ -1157,5 +1315,40 @@ mod tests {
             new_signed_npkg
         );
         assert!(store.contains_tree_id(&drv_v3.verified_tree_id));
+    }
+
+    #[test]
+    fn p1_wip_1_rejects_100gb_fake_manifest_oom_dos_before_allocation() {
+        let fake_size: u64 = 100_000_000_000; // 100 GB fake total_bytes
+        let fake_digest = Blake3Hex32::of_bytes(b"tiny");
+        let (fake_root, _) = crate::mantle_compat::MantleCastoreNode {
+            payload_blake3: fake_digest.clone(),
+            size: fake_size,
+            executable: false,
+            kind: crate::mantle_compat::MantlePayloadKind::ProofBaseChunk,
+        }
+        .castore_root_name();
+        let fake_manifest = super::LeanExportChunkManifest {
+            schema: super::LEANEXPORT_CHUNK_MANIFEST_SCHEMA_V1.to_string(),
+            drv_id: hex64(0x11),
+            full_export_blake3: fake_digest.to_hex(),
+            total_bytes: fake_size,
+            chunk_target_bytes: 64 * 1024,
+            chunks: vec![super::LeanExportChunkRef {
+                chunk_index: 0,
+                chunk_digest_hex: fake_digest.to_hex(),
+                castore_root: fake_root,
+                byte_offset: 0,
+                byte_len: fake_size,
+            }],
+        };
+        assert!(matches!(
+            fake_manifest.validate(),
+            Err(ProofCommitStoreError::ChunkingInvalid(_))
+        ));
+        assert!(matches!(
+            reassemble_leanexport_chunks(&fake_manifest, &[b"tiny".to_vec()]),
+            Err(ProofCommitStoreError::ChunkingInvalid(_))
+        ));
     }
 }

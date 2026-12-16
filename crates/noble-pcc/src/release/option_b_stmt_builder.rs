@@ -782,6 +782,12 @@ fn build_consumer_store_world_obligation_inner(
             expected: OptionBExpectedDefValue::ExactDefValueAst(store_world_prog_to_optb_ast(parsed_ssa)?),
         }),
         OptionBProgBindingMode::CompanionProgEq { theorem_name: eq_thm } => {
+            if linked.is_some() {
+                return Err(ReleaseDenial::new(
+                    "E_OPTB_LINKED_COMPANION_FORBIDDEN",
+                    "linked StoreWorld obligations require DirectExactDef (CompanionProgEq is forbidden for linked graphs)",
+                ));
+            }
             if eq_thm.trim().is_empty() {
                 return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "CompanionProgEq theorem_name must be non-empty"));
             }
@@ -808,7 +814,17 @@ fn build_consumer_store_world_obligation_inner(
         if graph.composed_stack_bytes() > max_stack_bytes {
             return Err(ReleaseDenial::new("E_LINKED_STACK_BUDGET_EXCEEDED", "ValidatedLinkedGraph composed stack exceeds max_stack_bytes"));
         }
-        if caller_def_name != artifact_def_name {
+        if caller_def_name == artifact_def_name {
+            if !graph.direct_callees().is_empty()
+                || graph.caller_code_blake3() != artifact_blake3
+                || graph.caller_code_len() != artifact_len
+            {
+                return Err(ReleaseDenial::new(
+                    "E_OPTB_INVALID_IDENTIFIER",
+                    "linked builder requires distinct `caller_def_name` and `artifact_def_name` when callees or caller bytes differ",
+                ));
+            }
+        } else {
             expected_defs.push(OptionBExpectedDef {
                 name: caller_def_name.to_string(),
                 expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {

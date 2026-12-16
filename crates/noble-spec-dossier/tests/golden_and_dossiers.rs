@@ -372,14 +372,18 @@ fn all_23_committed_dossier_files_verify_with_unchanged_frozen_identities() {
                 },
             )
             .expect("verify dossier with real detached approval");
+            // Unsigned or pubkey-unverified detached approval MUST NOT mint human_approved=true
+            // (P1-13: human_approved=true requires cryptographic_signature_verified=true).
             assert!(
-                verified.human_approved,
-                "detached approval `{name}` should mark human_approved=true"
+                !verified.human_approved,
+                "unverified detached approval `{name}` MUST NOT mark human_approved=true without pubkey"
             );
+            assert!(!verified.human_approval.cryptographic_signature_verified);
             assert_eq!(
                 verified.human_approval.approved_by.as_deref(),
                 Some("Britton")
             );
+            assert!(verified.human_approval.reason.is_some());
             approval_count += 1;
             continue;
         }

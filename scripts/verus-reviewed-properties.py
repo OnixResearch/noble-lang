@@ -2,10 +2,14 @@
 """Pin and check the reviewed Verus properties of `noble-pcc-core`.
 
 `scripts/verify-verus.sh` proves the crate, but a proof of a *weakened*
-contract still passes the aggregate gate.  This helper independently pins the
-reviewed contract surface (signature, attributes carrying `verus_spec`, and
-inline `requires`/`ensures`/`decreases`/`invariant`/`recommends` clauses) for
-every named production obligation.  Any source drift is a review event:
+contract (or weakened `spec fn` helper or security `pub const`) still passes
+the aggregate gate.  This helper independently pins:
+  1. Every named production obligation's contract surface (signature, attributes,
+     and inline `requires`/`ensures`/`decreases`/`invariant`/`recommends` clauses),
+  2. Every production `spec fn` definition (attributes + signature + body), and
+  3. Every production `pub const` declaration (attributes + type + value).
+
+Any source drift is a review event:
 
     python3 scripts/verus-reviewed-properties.py check \
         --pins scripts/verus-reviewed-properties.json \
@@ -16,6 +20,7 @@ Exit codes: 0 match, 2 usage/IO, 10 roster incomplete, 11 roster unexpected,
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -28,116 +33,212 @@ E_ROSTER_UNEXPECTED = 11
 E_PROPERTY_DRIFT = 12
 E_UNEXTRACTABLE = 13
 
+# Matches a valid Rust char literal at the current index (never Rust lifetimes like `'a` or `'static`).
+_CHAR_LITERAL_RE = re.compile(
+    r"'(?:[^'\\\r\n]|\\(?:['\"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}))'"
+)
+_IDENT_CONT_RE = re.compile(r"[A-Za-z0-9_]")
+
 
 class ExtractionError(Exception):
     pass
 
 
-def strip_comments_and_strings(text):
-    """Blank comments/string bodies so bracket counting sees code only."""
+def _match_raw_string(text, i):
+    """If a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) starts at `i`,
+    return `(prefix_len, end_index_exclusive)` else `None`."""
+    n = len(text)
+    if i > 0 and _IDENT_CONT_RE.match(text[i - 1]):
+        return None
+    prefix_len = 0
+    if text[i] == "r":
+        prefix_len = 1
+    elif text[i] in ("b", "c") and i + 1 < n and text[i + 1] == "r":
+        prefix_len = 2
+    else:
+        return None
+    j = i + prefix_len
+    hashes = 0
+    while j < n and text[j] == "#":
+        hashes += 1
+        j += 1
+    if j >= n or text[j] != '"':
+        return None
+    j += 1
+    closing = '"' + ("#" * hashes)
+    end = text.find(closing, j)
+    if end < 0:
+        return (prefix_len, n)
+    return (prefix_len, end + len(closing))
+
+
+def _blank_preserving_newlines(segment):
+    return "".join("\n" if ch == "\n" else " " for ch in segment)
+
+
+def _lex_rust(text, blank_strings):
+    """Rust-aware comment (nested `/* ... */` and `//`) and string/char lexer.
+
+    Always preserves exact character length (`len(out) == len(text)`) and newline
+    positions so byte/char offsets map 1-for-1 back to `text`.
+    Never treats Rust lifetimes (`'a`, `'static`, `'_`, `'label:`) as quoted strings.
+    """
     out = []
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
         nxt = text[i + 1] if i + 1 < n else ""
+
+        # Line comment `// ...`
         if ch == "/" and nxt == "/":
+            start = i
             while i < n and text[i] != "\n":
-                out.append(" ")
                 i += 1
+            out.append(" " * (i - start))
             continue
+
+        # Nested block comment `/* ... /* ... */ ... */`
         if ch == "/" and nxt == "*":
-            out.append("  ")
+            start = i
+            depth = 1
             i += 2
-            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
-                out.append("\n" if text[i] == "\n" else " ")
-                i += 1
-            if i < n:
-                out.append("  ")
-                i += 2
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            out.append(" ")
-            i += 1
-            while i < n:
-                if text[i] == "\\":
-                    out.append("  ")
+            while i < n and depth > 0:
+                if text[i] == "/" and i + 1 < n and text[i + 1] == "*":
+                    depth += 1
                     i += 2
-                    continue
-                if text[i] == quote:
-                    out.append(" ")
+                elif text[i] == "*" and i + 1 < n and text[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
                     i += 1
-                    break
-                out.append("\n" if text[i] == "\n" else " ")
-                i += 1
+            out.append(_blank_preserving_newlines(text[start:i]))
             continue
-        out.append(ch)
-        i += 1
-    return "".join(out)
 
+        # Raw string literal `r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`
+        raw = _match_raw_string(text, i)
+        if raw is not None:
+            _, end = raw
+            seg = text[i:end]
+            out.append(_blank_preserving_newlines(seg) if blank_strings else seg)
+            i = end
+            continue
 
-def strip_comments(text):
-    """Blank comments but preserve string literals (contract text is data)."""
-    out = []
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        nxt = text[i + 1] if i + 1 < n else ""
-        if ch == "/" and nxt == "/":
-            while i < n and text[i] != "\n":
-                out.append(" ")
-                i += 1
-            continue
-        if ch == "/" and nxt == "*":
-            out.append("  ")
-            i += 2
-            while i < n and not (text[i] == "*" and i + 1 < n and text[i + 1] == "/"):
-                out.append("\n" if text[i] == "\n" else " ")
-                i += 1
-            if i < n:
-                out.append("  ")
-                i += 2
-            continue
-        if ch in ('"', "'"):
-            quote = ch
-            out.append(ch)
+        # Normal / byte / C string literal `"..."` (note: `b` or `c` prefix already emitted as code)
+        if ch == '"':
+            start = i
             i += 1
             while i < n:
                 if text[i] == "\\" and i + 1 < n:
-                    out.append(text[i : i + 2])
                     i += 2
                     continue
-                out.append(text[i])
-                if text[i] == quote:
+                if text[i] == '"':
                     i += 1
                     break
                 i += 1
+            seg = text[start:i]
+            out.append(_blank_preserving_newlines(seg) if blank_strings else seg)
             continue
+
+        # Char literal `'x'`, `'\n'`, `'\x7f'`, `'\u{1234}'` (never lifetimes `'a` / `'static`)
+        if ch == "'":
+            cm = _CHAR_LITERAL_RE.match(text, i)
+            if cm is not None:
+                seg = cm.group(0)
+                out.append((" " * len(seg)) if blank_strings else seg)
+                i = cm.end()
+                continue
+
         out.append(ch)
         i += 1
-    return "".join(out)
+    result = "".join(out)
+    assert len(result) == len(text)
+    return result
+
+
+def strip_comments_and_strings(text):
+    """Blank comments and string/char bodies so bracket counting sees code only."""
+    return _lex_rust(text, blank_strings=True)
+
+
+def strip_comments(text):
+    """Blank comments (including nested `/* ... */`) while preserving strings/chars."""
+    return _lex_rust(text, blank_strings=False)
 
 
 def canon(text):
     return re.sub(r"\s+", " ", strip_comments(text)).strip()
 
 
+def _find_matching_delim(stripped, open_pos, open_ch, close_ch):
+    depth = 0
+    i = open_pos
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == open_ch:
+            depth += 1
+        elif ch == close_ch:
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    raise ExtractionError(f"unbalanced `{open_ch}`..`{close_ch}` starting at offset {open_pos}")
+
+
+def strip_test_modules(source, stripped=None):
+    """Blank out `#[cfg(test)]` / `#[cfg(all(test, ...))]` `mod ... { ... }` items
+    preserving exact character offsets and newlines."""
+    if stripped is None:
+        stripped = strip_comments_and_strings(source)
+    cfg_test_re = re.compile(
+        r"^[ \t]*#\[cfg\((?:test|all\(\s*test\b(?:\([^)]*\)|[^)])*\))\)\]",
+        re.MULTILINE,
+    )
+    chars_src = list(source)
+    chars_str = list(stripped)
+    n = len(source)
+    pos = 0
+    while True:
+        m = cfg_test_re.search(stripped, pos)
+        if m is None:
+            break
+        # Scan past any additional attributes/whitespace to find `mod <ident> {`
+        scan = m.end()
+        mod_match = re.match(
+            r"(?:\s*#\[[^\]]*\])*\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+\w+\s*\{",
+            stripped[scan:],
+        )
+        if mod_match is None:
+            pos = m.end()
+            continue
+        brace_open = scan + mod_match.end() - 1
+        brace_close = _find_matching_delim(stripped, brace_open, "{", "}")
+        for idx in range(m.start(), min(brace_close + 1, n)):
+            if chars_src[idx] != "\n":
+                chars_src[idx] = " "
+                chars_str[idx] = " "
+        pos = brace_close + 1
+    return "".join(chars_src), "".join(chars_str)
+
+
 _ATTR_START = re.compile(r"^\s*#!?\[")
 
 
 def collect_preceding_attributes(lines, fn_index):
-    """Contiguous outer attributes immediately preceding the fn line."""
+    """Contiguous outer attributes immediately preceding an item line.
+
+    Skips blank lines and `//` comments so blank-line-separated outer attributes
+    (e.g., `#[cfg_attr(verus_keep_ghost, verus_spec(...))]` followed by a blank
+    line before `pub fn`) are always captured.
+    """
     attributes = []
     i = fn_index - 1
     while i >= 0:
         stripped = lines[i].strip()
-        if stripped.startswith("///") or stripped.startswith("//!"):
+        if stripped == "" or stripped.startswith("//"):
             i -= 1
             continue
-        if stripped == "":
-            break
         if not _ATTR_START.match(lines[i]) and not stripped.endswith("]"):
             break
         # Walk up to the line that opens this (possibly multi-line) attribute.
@@ -152,29 +253,18 @@ def collect_preceding_attributes(lines, fn_index):
                 break
             j -= 1
         if start is None:
-            raise ExtractionError("unbalanced attribute block preceding fn")
+            raise ExtractionError("unbalanced attribute block preceding item")
         attributes.append("\n".join(lines[start : i + 1]))
         i = start - 1
     attributes.reverse()
     return attributes
 
 
-def find_param_close(source, fn_start):
-    open_index = source.find("(", fn_start)
+def find_param_close(stripped_source, fn_start):
+    open_index = stripped_source.find("(", fn_start)
     if open_index < 0:
         raise ExtractionError("fn without parameter list")
-    depth = 0
-    i = open_index
-    while i < len(source):
-        ch = source[i]
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
-            if depth == 0:
-                return i
-        i += 1
-    raise ExtractionError("unbalanced parameter list")
+    return _find_matching_delim(stripped_source, open_index, "(", ")")
 
 
 def collect_inline_contract(lines, param_line, param_col_after_close):
@@ -194,9 +284,10 @@ def collect_inline_contract(lines, param_line, param_col_after_close):
         current_lines = []
 
     remainder = lines[param_line][param_col_after_close:]
-    if "{" in strip_comments_and_strings(remainder):
-        # Body opens on the signature line: no inline contract clauses.
-        signature_tail.append(canon(remainder.split("{", 1)[0]))
+    stripped_rem = strip_comments_and_strings(remainder)
+    if "{" in stripped_rem:
+        brace_idx = stripped_rem.index("{")
+        signature_tail.append(canon(remainder[:brace_idx]))
         return canon("\n".join(signature_tail)), {
             k: v for k, v in clauses.items() if v
         }, param_line
@@ -241,15 +332,16 @@ def extract_function(repo_root, module_files, qualified):
     path = module_files[module]
     rel = os.path.relpath(path, repo_root)
     with open(path, encoding="utf-8") as handle:
-        source = handle.read()
+        raw_source = handle.read()
+    source, stripped = strip_test_modules(raw_source)
     lines = source.splitlines()
 
     pattern = re.compile(
         rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:open\s+|closed\s+)?"
-        rf"(?:proof\s+|spec\s+)?fn\s+{re.escape(name)}\b",
+        rf"(?:proof\s+|spec\s+|const\s+)?fn\s+{re.escape(name)}\b",
         re.MULTILINE,
     )
-    matches = list(pattern.finditer(source))
+    matches = list(pattern.finditer(stripped))
     if not matches:
         raise ExtractionError(f"fn `{name}` not found in {rel}")
     if len(matches) != 1:
@@ -257,8 +349,8 @@ def extract_function(repo_root, module_files, qualified):
 
     match = matches[0]
     fn_line = source.count("\n", 0, match.start())
-    fn_start = source.index("fn", match.start())
-    param_close = find_param_close(source, fn_start)
+    fn_start = stripped.index("fn", match.start())
+    param_close = find_param_close(stripped, fn_start)
     param_line = source.count("\n", 0, param_close)
     param_col = param_close - (source.rfind("\n", 0, param_close) + 1)
 
@@ -286,9 +378,112 @@ def extract_function(repo_root, module_files, qualified):
     return record
 
 
-def sha256_record(record):
-    import hashlib
+def extract_spec_fns(repo_root, module_files):
+    """Extract and pin every production `spec fn` definition (including body)
+    across all reviewed modules so weakening a spec helper fails closed."""
+    spec_pattern = re.compile(
+        r"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:open\s+|closed\s+)?spec\s+fn\s+(\w+)\b",
+        re.MULTILINE,
+    )
+    records = {}
+    for module in sorted(module_files):
+        path = module_files[module]
+        rel = os.path.relpath(path, repo_root)
+        with open(path, encoding="utf-8") as handle:
+            raw_source = handle.read()
+        source, stripped = strip_test_modules(raw_source)
+        lines = source.splitlines()
+        for match in spec_pattern.finditer(stripped):
+            name = match.group(1)
+            key = f"lib::{module}::{name}"
+            if key in records:
+                raise ExtractionError(f"spec fn `{name}` is not unique in {rel}")
+            fn_line = source.count("\n", 0, match.start())
+            fn_start = stripped.index("fn", match.start())
+            param_close = find_param_close(stripped, fn_start)
+            # Find opening `{` of body or `;` for uninterpreted spec fn
+            i = param_close + 1
+            n = len(stripped)
+            brace_open = None
+            semi_pos = None
+            while i < n:
+                ch = stripped[i]
+                if ch == "{":
+                    brace_open = i
+                    break
+                if ch == ";":
+                    semi_pos = i
+                    break
+                i += 1
+            if brace_open is not None:
+                end_pos = _find_matching_delim(stripped, brace_open, "{", "}")
+            elif semi_pos is not None:
+                end_pos = semi_pos
+            else:
+                raise ExtractionError(f"spec fn `{name}` in {rel} has no body or terminator")
+            attributes = collect_preceding_attributes(lines, fn_line)
+            definition = canon(source[match.start() : end_pos + 1])
+            record = {
+                "source": rel,
+                "attributes": [canon(attribute) for attribute in attributes],
+                "definition": definition,
+            }
+            record["sha256"] = sha256_record(record)
+            records[key] = record
+    return records
 
+
+def extract_pub_consts(repo_root, module_files):
+    """Extract and pin every production `pub const` declaration across all
+    reviewed modules so weakening a security bound/flag fails closed."""
+    const_pattern = re.compile(
+        r"^[ \t]*pub(?:\([^)]*\))?\s+const\s+([A-Z0-9_]+)\s*:",
+        re.MULTILINE,
+    )
+    records = {}
+    for module in sorted(module_files):
+        path = module_files[module]
+        rel = os.path.relpath(path, repo_root)
+        with open(path, encoding="utf-8") as handle:
+            raw_source = handle.read()
+        source, stripped = strip_test_modules(raw_source)
+        lines = source.splitlines()
+        for match in const_pattern.finditer(stripped):
+            name = match.group(1)
+            key = f"lib::{module}::{name}"
+            if key in records:
+                raise ExtractionError(f"pub const `{name}` is not unique in {rel}")
+            const_line = source.count("\n", 0, match.start())
+            # Scan to terminating `;` at bracket depth 0
+            depth = 0
+            i = match.end()
+            n = len(stripped)
+            semi_pos = None
+            while i < n:
+                ch = stripped[i]
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                elif ch == ";" and depth == 0:
+                    semi_pos = i
+                    break
+                i += 1
+            if semi_pos is None:
+                raise ExtractionError(f"pub const `{name}` in {rel} missing `;` terminator")
+            attributes = collect_preceding_attributes(lines, const_line)
+            declaration = canon(source[match.start() : semi_pos + 1])
+            record = {
+                "source": rel,
+                "attributes": [canon(attribute) for attribute in attributes],
+                "declaration": declaration,
+            }
+            record["sha256"] = sha256_record(record)
+            records[key] = record
+    return records
+
+
+def sha256_record(record):
     payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(payload).hexdigest()
 
@@ -311,18 +506,9 @@ def discover_modules(repo_root):
     return modules
 
 
-def diff_record(pinned, observed):
+def diff_record(pinned, observed, fields):
     changed = []
-    for field in (
-        "source",
-        "signature",
-        "attributes",
-        "requires",
-        "ensures",
-        "decreases",
-        "invariant",
-        "recommends",
-    ):
+    for field in fields:
         if pinned.get(field) != observed.get(field):
             changed.append(
                 {
@@ -349,9 +535,9 @@ def load_pins(path):
         raise SystemExit(
             f"ERROR: reviewed-property pins schema {pins.get('schema')!r} != {SCHEMA!r}"
         )
-    functions = pins.get("functions")
-    if not isinstance(functions, dict):
-        raise SystemExit("ERROR: reviewed-property pins missing object `functions`")
+    for section in ("functions", "spec_fns", "consts"):
+        if not isinstance(pins.get(section), dict):
+            raise SystemExit(f"ERROR: reviewed-property pins missing object `{section}`")
     return pins
 
 
@@ -360,13 +546,14 @@ def write_pins(repo_root, required):
     pins = {
         "schema": SCHEMA,
         "policy": (
-            "Reviewed Verus contract surface for the named noble-pcc-core production "
-            "obligations. Any drift is a review event: a changed signature, attribute, "
-            "requires, ensures, decreases, invariant or recommends clause may weaken a "
-            "previously reviewed postcondition. Scope is the contract surface text; "
-            "definitions of referenced spec helpers are reviewed in their own source diffs."
+            "Reviewed Verus contract surface, spec-function bodies, and security "
+            "constants for noble-pcc-core and noble-pcc-elf-core. Any drift in a "
+            "function contract, spec fn body, or pub const value is a review event "
+            "and fails closed until deliberately re-reviewed and re-pinned."
         ),
         "functions": {},
+        "spec_fns": extract_spec_fns(repo_root, modules),
+        "consts": extract_pub_consts(repo_root, modules),
     }
     for qualified in required:
         pins["functions"][qualified] = extract_function(repo_root, modules, qualified)
@@ -403,20 +590,66 @@ def check(repo_root, pins_path, required):
 
     try:
         modules = discover_modules(repo_root)
+        observed_specs = extract_spec_fns(repo_root, modules)
+        observed_consts = extract_pub_consts(repo_root, modules)
     except ExtractionError as err:
         print(
             json.dumps(
                 {
                     "status": "unextractable",
-                    "errors": [{"code": "E_VERUS_REVIEWED_PROPERTY_UNEXTRACTABLE", "detail": str(err)}],
+                    "errors": [
+                        {
+                            "code": "E_VERUS_REVIEWED_PROPERTY_UNEXTRACTABLE",
+                            "detail": str(err),
+                        }
+                    ],
                 },
                 indent=2,
             )
         )
         return E_UNEXTRACTABLE
 
+    # Check spec_fn and pub const rosters fail-closed.
+    for section, observed_map in (("spec_fns", observed_specs), ("consts", observed_consts)):
+        pinned_keys = set(pins[section])
+        observed_keys = set(observed_map)
+        sec_missing = sorted(observed_keys - pinned_keys)
+        sec_unexpected = sorted(pinned_keys - observed_keys)
+        if sec_missing:
+            errors.append(
+                {
+                    "code": "E_VERUS_REVIEWED_ROSTER_INCOMPLETE",
+                    "section": section,
+                    "missing": sec_missing,
+                    "detail": f"production `{section}` have no reviewed-property pin",
+                }
+            )
+        if sec_unexpected:
+            errors.append(
+                {
+                    "code": "E_VERUS_REVIEWED_ROSTER_UNEXPECTED",
+                    "section": section,
+                    "unexpected": sec_unexpected,
+                    "detail": f"pins contain stale `{section}` not present in source",
+                }
+            )
+    if errors:
+        has_missing = any(e["code"] == "E_VERUS_REVIEWED_ROSTER_INCOMPLETE" for e in errors)
+        print(json.dumps({"status": "roster_error", "errors": errors}, indent=2))
+        return E_ROSTER_INCOMPLETE if has_missing else E_ROSTER_UNEXPECTED
+
     drifted = []
     unextractable = []
+    fn_fields = (
+        "source",
+        "signature",
+        "attributes",
+        "requires",
+        "ensures",
+        "decreases",
+        "invariant",
+        "recommends",
+    )
     for qualified in required:
         try:
             observed = extract_function(repo_root, modules, qualified)
@@ -424,7 +657,7 @@ def check(repo_root, pins_path, required):
             unextractable.append({"function": qualified, "detail": str(err)})
             continue
         pinned = pins["functions"][qualified]
-        changes = diff_record(pinned, observed)
+        changes = diff_record(pinned, observed, fn_fields)
         if changes:
             drifted.append(
                 {
@@ -434,6 +667,35 @@ def check(repo_root, pins_path, required):
                     "changes": changes,
                 }
             )
+
+    for key in sorted(observed_specs):
+        pinned = pins["spec_fns"][key]
+        observed = observed_specs[key]
+        changes = diff_record(pinned, observed, ("source", "attributes", "definition"))
+        if changes:
+            drifted.append(
+                {
+                    "spec_fn": key,
+                    "pinned_sha256": pinned.get("sha256"),
+                    "observed_sha256": observed["sha256"],
+                    "changes": changes,
+                }
+            )
+
+    for key in sorted(observed_consts):
+        pinned = pins["consts"][key]
+        observed = observed_consts[key]
+        changes = diff_record(pinned, observed, ("source", "attributes", "declaration"))
+        if changes:
+            drifted.append(
+                {
+                    "const": key,
+                    "pinned_sha256": pinned.get("sha256"),
+                    "observed_sha256": observed["sha256"],
+                    "changes": changes,
+                }
+            )
+
     if unextractable:
         print(
             json.dumps(
@@ -457,10 +719,11 @@ def check(repo_root, pins_path, required):
                         {
                             "code": "E_VERUS_REVIEWED_PROPERTY_DRIFT",
                             "detail": (
-                                "reviewed contract surface changed; a passing aggregate "
-                                "proof does not preserve the previously reviewed "
-                                "postconditions. Re-review the clauses, then update "
-                                "scripts/verus-reviewed-properties.json deliberately."
+                                "reviewed contract surface, spec fn body, or security "
+                                "constant changed; a passing aggregate proof does not "
+                                "preserve the previously reviewed properties. Re-review "
+                                "the clauses, then update scripts/verus-reviewed-properties.json "
+                                "deliberately."
                             ),
                             "drifted": drifted,
                         }
@@ -475,9 +738,9 @@ def check(repo_root, pins_path, required):
             {
                 "status": "match",
                 "reviewed_functions": len(required),
-                "pins_sha256": __import__("hashlib").sha256(
-                    read_bytes(pins_path)
-                ).hexdigest(),
+                "reviewed_spec_fns": len(observed_specs),
+                "reviewed_consts": len(observed_consts),
+                "pins_sha256": hashlib.sha256(read_bytes(pins_path)).hexdigest(),
             },
             indent=2,
         )
@@ -493,7 +756,16 @@ def main(argv=None):
         cmd.add_argument("--repo-root", default=".")
         cmd.add_argument("--pins", default="scripts/verus-reviewed-properties.json")
         cmd.add_argument("--require", action="append", default=[])
+    strip_cmd = sub.add_parser("strip-comments")
+    strip_cmd.add_argument("path")
+    strip_cmd.add_argument("--blank-strings", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "strip-comments":
+        with open(args.path, encoding="utf-8") as handle:
+            src = handle.read()
+        out = strip_comments_and_strings(src) if args.blank_strings else strip_comments(src)
+        sys.stdout.write(out)
+        return 0
     required = args.require
     if not required:
         print("ERROR: at least one --require obligation is needed", file=sys.stderr)

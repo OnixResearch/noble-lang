@@ -4,19 +4,20 @@
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use noble_verify_core::pqc_lms::LmsTreeHeight;
 use serde::{Deserialize, Serialize};
 
 use crate::ceremony::{
-    CEREMONY_JOURNAL_SCHEMA, CEREMONY_KEY_SCHEMA, CEREMONY_STATE_SCHEMA, E_CEREMONY_EXHAUSTED,
-    E_CEREMONY_LEAF_REUSE, E_CEREMONY_STATE_CORRUPT,
+    validate_ceremony_identifier, CEREMONY_JOURNAL_SCHEMA, CEREMONY_KEY_SCHEMA,
+    CEREMONY_STATE_SCHEMA, E_CEREMONY_EXHAUSTED, E_CEREMONY_LEAF_REUSE, E_CEREMONY_STATE_CORRUPT,
 };
 use crate::hss_signer::{
     atomic_write_file, enforce_not_in_git_repo, read_secret_file, GitRepoKeyGuard, SignerError,
-    E_SIGNER_BAD_JSON, E_SIGNER_IO,
+    ZeroizingString, ZeroizingVec, E_SIGNER_BAD_JSON, E_SIGNER_INSECURE_PERMS, E_SIGNER_IO,
+    E_SIGNER_SYMLINK_FORBIDDEN,
 };
 
 pub const CEREMONY_KEY_FILE: &str = "ceremony_key.json";
@@ -29,6 +30,16 @@ const O_NOFOLLOW: i32 = 0x20000;
 const O_NOFOLLOW: i32 = 0x10000;
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(target_os = "linux")]
+const O_NONBLOCK: i32 = 0o4_000;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x0004;
+
+#[cfg(target_os = "linux")]
+const ELOOP_ERRNO: i32 = 40;
+#[cfg(target_os = "macos")]
+const ELOOP_ERRNO: i32 = 62;
 
 /// Immutable LMS secret material stored in `<dir>/ceremony_key.json` (`0o600`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,7 +102,8 @@ pub(crate) struct LeafJournalEntry {
 
 pub(crate) fn initial_chain_digest(pubkey_blake3: &str, height: LmsTreeHeight) -> String {
     let seed = format!(
-        "noble-ceremony-chain-init/v1\n{pubkey_blake3}\n{}\n",
+        "noble-ceremony-chain-init/v1\n{}:{pubkey_blake3}\n{}\n",
+        pubkey_blake3.len(),
         height.height()
     );
     blake3::hash(seed.as_bytes()).to_hex().to_string()
@@ -104,7 +116,10 @@ pub(crate) fn step_chain_digest(
     target_digest_blake3: &str,
 ) -> String {
     let payload = format!(
-        "noble-ceremony-chain-step/v1\n{prev_chain_blake3}\n{leaf_index}\n{target_id}\n{target_digest_blake3}\n"
+        "noble-ceremony-chain-step/v1\n{}:{prev_chain_blake3}\n{leaf_index}\n{}:{target_id}\n{}:{target_digest_blake3}\n",
+        prev_chain_blake3.len(),
+        target_id.len(),
+        target_digest_blake3.len(),
     );
     blake3::hash(payload.as_bytes()).to_hex().to_string()
 }
@@ -132,13 +147,15 @@ pub(crate) fn write_initial_key_and_state(
     stored_key: &StoredCeremonyKey,
     initial_state: &CeremonyLeafState,
 ) -> Result<String, SignerError> {
-    let key_json = serde_json::to_vec_pretty(stored_key)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony key: {e}")))?;
+    let key_json = ZeroizingVec::new(
+        serde_json::to_vec_pretty(stored_key)
+            .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony key: {e}")))?,
+    );
     let state_json = serde_json::to_vec_pretty(initial_state)
         .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize ceremony state: {e}")))?;
     let state_blake3 = blake3::hash(&state_json).to_hex().to_string();
 
-    atomic_write_file(&key_dir.join(CEREMONY_KEY_FILE), &key_json, 0o600)?;
+    atomic_write_file(&key_dir.join(CEREMONY_KEY_FILE), key_json.as_slice(), 0o600)?;
     atomic_write_file(&key_dir.join(CEREMONY_STATE_FILE), &state_json, 0o600)?;
     atomic_write_file(&key_dir.join(CEREMONY_JOURNAL_FILE), b"", 0o600)?;
     Ok(state_blake3)
@@ -148,8 +165,8 @@ pub(crate) fn load_stored_key(
     key_dir: &Path,
     expected_role: &str,
 ) -> Result<StoredCeremonyKey, SignerError> {
-    let raw = read_secret_file(&key_dir.join(CEREMONY_KEY_FILE))?;
-    let key: StoredCeremonyKey = serde_json::from_str(&raw)
+    let raw = ZeroizingString::new(read_secret_file(&key_dir.join(CEREMONY_KEY_FILE))?);
+    let key: StoredCeremonyKey = serde_json::from_str(raw.as_str())
         .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("parse ceremony_key.json: {e}")))?;
     if key.schema != CEREMONY_KEY_SCHEMA || key.key_role != expected_role {
         return Err(SignerError::new(
@@ -234,14 +251,39 @@ fn append_journal_entry(journal_path: &Path, entry: &LeafJournalEntry) -> Result
     line.push(b'\n');
     let mut file = OpenOptions::new()
         .append(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(journal_path)
         .map_err(|e| {
+            if e.raw_os_error() == Some(ELOOP_ERRNO) {
+                return SignerError::new(
+                    E_SIGNER_SYMLINK_FORBIDDEN,
+                    format!("refusing symlink journal `{}`", journal_path.display()),
+                );
+            }
             SignerError::new(
                 E_SIGNER_IO,
                 format!("open leaf_journal.ndjson for append: {e}"),
             )
         })?;
+    let meta = file.metadata().map_err(|e| {
+        SignerError::new(
+            E_SIGNER_IO,
+            format!("fstat leaf_journal.ndjson failed: {e}"),
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(SignerError::new(
+            E_SIGNER_IO,
+            format!("leaf_journal.ndjson `{}` is not a regular file", journal_path.display()),
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if (mode & 0o077) != 0 {
+        return Err(SignerError::new(
+            E_SIGNER_INSECURE_PERMS,
+            format!("leaf_journal.ndjson has insecure permissions 0o{:03o} (must be 0o600)", mode),
+        ));
+    }
     file.write_all(&line)
         .and_then(|()| file.sync_all())
         .map_err(|e| SignerError::new(E_SIGNER_IO, format!("fsync leaf_journal.ndjson: {e}")))
@@ -258,6 +300,7 @@ pub(crate) fn reserve_next_leaf_monotonic(
     expected_leaf_index: Option<u32>,
     timestamp_utc: &str,
 ) -> Result<(u32, String), SignerError> {
+    validate_ceremony_identifier("target_id", target_id)?;
     let state_path = key_dir.join(CEREMONY_STATE_FILE);
     let journal_path = key_dir.join(CEREMONY_JOURNAL_FILE);
     let state_raw = read_secret_file(&state_path)?;

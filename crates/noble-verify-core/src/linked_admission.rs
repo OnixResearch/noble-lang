@@ -1933,6 +1933,8 @@ fn verify_edge_recursive<'a>(
             Vec::with_capacity(nested.call_sites.len().saturating_add(1));
         nested_bound_terms.push(nested.local_non_call_insns.clone());
         let mut nested_seen_offs: BTreeSet<u64> = BTreeSet::new();
+        let mut nested_seen_callees: BTreeMap<[u8; 32], u64> = BTreeMap::new();
+        let mut nested_distinct_callees: Vec<ResolvedLinkedCallee> = Vec::new();
 
         for child_site in &nested.call_sites {
             if !nested_seen_offs.insert(child_site.call_insn_offset) {
@@ -1973,6 +1975,21 @@ fn verify_edge_recursive<'a>(
                 child_site,
                 child_leakage_ctx,
             )?;
+            if let Some(&prior_off) = nested_seen_callees.get(&child.sw_import_id) {
+                if prior_off != child.target_offset {
+                    ctx.visiting.remove(&callee.sw_import_id);
+                    return Err(LinkedAdmissionError::new(
+                        E_LINKED_PLACEMENT_MISMATCH,
+                        format!(
+                            "nested sibling calls to sw_import_id={:?} disagree on target_offset ({prior_off} vs {})",
+                            child.sw_import_id, child.target_offset
+                        ),
+                    ));
+                }
+            } else {
+                nested_seen_callees.insert(child.sw_import_id, child.target_offset);
+                nested_distinct_callees.push(child.clone());
+            }
             check_domain_covers(ctx.root_domain, child.inclusive_bound().input_domain())?;
             let child_stack_edge = check_inclusive_step_sum(8u64, child.static_peak_stack_bytes)
                 .map_err(|err| {
@@ -1995,6 +2012,12 @@ fn verify_edge_recursive<'a>(
                 other => BoundExpr::Mul(Box::new(other.clone()), Box::new(child_term)),
             };
             nested_bound_terms.push(scaled);
+        }
+
+        // Pairwise non-overlap across distinct nested sibling callee placements (P3-12).
+        if let Err(err) = verify_direct_callee_non_overlap(&nested_distinct_callees) {
+            ctx.visiting.remove(&callee.sw_import_id);
+            return Err(err);
         }
 
         // Verify transitive stack budget consistency of intermediate callee
@@ -2101,21 +2124,404 @@ fn check_domain_covers(
     Ok(())
 }
 
-fn domain_boundary_points(domain: &InputDomain) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
-    let mut min_pt = BTreeMap::new();
-    let mut max_pt = BTreeMap::new();
-    for (k, range) in &domain.params {
-        min_pt.insert(k.clone(), range.min);
-        max_pt.insert(k.clone(), range.max.unwrap_or(range.min));
+const MAX_DOMINANCE_AST_DEPTH: usize = 64;
+const MAX_POLY_TERMS: usize = 128;
+const MAX_CORNER_CHECK_VARS: usize = 8;
+
+type Monomial = BTreeMap<String, u32>;
+type PolyU128 = BTreeMap<Monomial, u128>;
+
+fn eval_lower_bound_u128(
+    expr: &BoundExpr,
+    domain: &InputDomain,
+    depth: usize,
+) -> Result<u128, LinkedAdmissionError> {
+    if depth > MAX_DOMINANCE_AST_DEPTH {
+        return Err(LinkedAdmissionError::new(
+            E_LINKED_TRANSITIVE_INCOMPATIBLE,
+            "BoundExpr exceeds dominance AST depth cap",
+        ));
     }
-    (min_pt, max_pt)
+    let ovf = || LinkedAdmissionError::new(E_BOUND_OVERFLOW, "BoundExpr lower bound overflowed u128");
+    let lookup_min = |var: &str| -> Result<u128, LinkedAdmissionError> {
+        let range = domain.params.get(var).ok_or_else(|| {
+            LinkedAdmissionError::new(
+                E_LINKED_TRANSITIVE_INCOMPATIBLE,
+                format!("BoundExpr references undeclared variable `{var}`"),
+            )
+        })?;
+        Ok(u128::from(range.min))
+    };
+    match expr {
+        BoundExpr::Const(c) => Ok(u128::from(*c)),
+        BoundExpr::Var(v) => lookup_min(v),
+        BoundExpr::Linear { coeff, var, offset } => {
+            let x = lookup_min(var)?;
+            u128::from(*coeff)
+                .checked_mul(x)
+                .and_then(|p| p.checked_add(u128::from(*offset)))
+                .ok_or_else(ovf)
+        }
+        BoundExpr::Affine2 {
+            coeff_a,
+            var_a,
+            coeff_b,
+            var_b,
+            offset,
+        } => {
+            let a = lookup_min(var_a)?;
+            let b = lookup_min(var_b)?;
+            let ta = u128::from(*coeff_a).checked_mul(a).ok_or_else(ovf)?;
+            let tb = u128::from(*coeff_b).checked_mul(b).ok_or_else(ovf)?;
+            ta.checked_add(tb)
+                .and_then(|s| s.checked_add(u128::from(*offset)))
+                .ok_or_else(ovf)
+        }
+        BoundExpr::Add(a, b) => {
+            let va = eval_lower_bound_u128(a, domain, depth.saturating_add(1))?;
+            let vb = eval_lower_bound_u128(b, domain, depth.saturating_add(1))?;
+            va.checked_add(vb).ok_or_else(ovf)
+        }
+        BoundExpr::Sum(xs) => {
+            let mut acc = 0u128;
+            for x in xs {
+                let vx = eval_lower_bound_u128(x, domain, depth.saturating_add(1))?;
+                acc = acc.checked_add(vx).ok_or_else(ovf)?;
+            }
+            Ok(acc)
+        }
+        BoundExpr::Mul(a, b) => {
+            let va = eval_lower_bound_u128(a, domain, depth.saturating_add(1))?;
+            let vb = eval_lower_bound_u128(b, domain, depth.saturating_add(1))?;
+            va.checked_mul(vb).ok_or_else(ovf)
+        }
+        BoundExpr::Max(a, b) => {
+            let va = eval_lower_bound_u128(a, domain, depth.saturating_add(1))?;
+            let vb = eval_lower_bound_u128(b, domain, depth.saturating_add(1))?;
+            Ok(if va >= vb { va } else { vb })
+        }
+    }
+}
+
+/// Evaluates the exact supremum of monotone non-decreasing `expr` over `domain`.
+/// Returns `Ok(None)` iff `expr` can grow without bound because a variable with non-zero
+/// contribution has `range.max == None` (never collapses `max: None` to `range.min`!).
+fn eval_upper_bound_u128(
+    expr: &BoundExpr,
+    domain: &InputDomain,
+    depth: usize,
+) -> Result<Option<u128>, LinkedAdmissionError> {
+    if depth > MAX_DOMINANCE_AST_DEPTH {
+        return Err(LinkedAdmissionError::new(
+            E_LINKED_TRANSITIVE_INCOMPATIBLE,
+            "BoundExpr exceeds dominance AST depth cap",
+        ));
+    }
+    let ovf = || LinkedAdmissionError::new(E_BOUND_OVERFLOW, "BoundExpr upper bound overflowed u128");
+    let lookup_max = |var: &str| -> Result<Option<u128>, LinkedAdmissionError> {
+        let range = domain.params.get(var).ok_or_else(|| {
+            LinkedAdmissionError::new(
+                E_LINKED_TRANSITIVE_INCOMPATIBLE,
+                format!("BoundExpr references undeclared variable `{var}`"),
+            )
+        })?;
+        Ok(range.max.map(u128::from))
+    };
+    match expr {
+        BoundExpr::Const(c) => Ok(Some(u128::from(*c))),
+        BoundExpr::Var(v) => lookup_max(v),
+        BoundExpr::Linear { coeff, var, offset } => {
+            let max_opt = lookup_max(var)?;
+            if *coeff == 0 {
+                return Ok(Some(u128::from(*offset)));
+            }
+            let Some(hi) = max_opt else {
+                return Ok(None);
+            };
+            u128::from(*coeff)
+                .checked_mul(hi)
+                .and_then(|p| p.checked_add(u128::from(*offset)))
+                .map(Some)
+                .ok_or_else(ovf)
+        }
+        BoundExpr::Affine2 {
+            coeff_a,
+            var_a,
+            coeff_b,
+            var_b,
+            offset,
+        } => {
+            let max_a = lookup_max(var_a)?;
+            let max_b = lookup_max(var_b)?;
+            let ta = if *coeff_a == 0 {
+                0u128
+            } else {
+                let Some(hi_a) = max_a else {
+                    return Ok(None);
+                };
+                u128::from(*coeff_a).checked_mul(hi_a).ok_or_else(ovf)?
+            };
+            let tb = if *coeff_b == 0 {
+                0u128
+            } else {
+                let Some(hi_b) = max_b else {
+                    return Ok(None);
+                };
+                u128::from(*coeff_b).checked_mul(hi_b).ok_or_else(ovf)?
+            };
+            ta.checked_add(tb)
+                .and_then(|s| s.checked_add(u128::from(*offset)))
+                .map(Some)
+                .ok_or_else(ovf)
+        }
+        BoundExpr::Add(a, b) => {
+            let va = eval_upper_bound_u128(a, domain, depth.saturating_add(1))?;
+            let vb = eval_upper_bound_u128(b, domain, depth.saturating_add(1))?;
+            match (va, vb) {
+                (Some(x), Some(y)) => x.checked_add(y).map(Some).ok_or_else(ovf),
+                _ => Ok(None),
+            }
+        }
+        BoundExpr::Sum(xs) => {
+            let mut acc: Option<u128> = Some(0);
+            for x in xs {
+                let vx = eval_upper_bound_u128(x, domain, depth.saturating_add(1))?;
+                acc = match (acc, vx) {
+                    (Some(a), Some(b)) => Some(a.checked_add(b).ok_or_else(ovf)?),
+                    _ => None,
+                };
+            }
+            Ok(acc)
+        }
+        BoundExpr::Mul(a, b) => {
+            let va = eval_upper_bound_u128(a, domain, depth.saturating_add(1))?;
+            let vb = eval_upper_bound_u128(b, domain, depth.saturating_add(1))?;
+            match (va, vb) {
+                (Some(0), _) | (_, Some(0)) => Ok(Some(0)),
+                (Some(x), Some(y)) => x.checked_mul(y).map(Some).ok_or_else(ovf),
+                _ => Ok(None),
+            }
+        }
+        BoundExpr::Max(a, b) => {
+            let va = eval_upper_bound_u128(a, domain, depth.saturating_add(1))?;
+            let vb = eval_upper_bound_u128(b, domain, depth.saturating_add(1))?;
+            match (va, vb) {
+                (Some(x), Some(y)) => Ok(Some(if x >= y { x } else { y })),
+                _ => Ok(None),
+            }
+        }
+    }
+}
+
+fn poly_add_term(poly: &mut PolyU128, mono: Monomial, coeff: u128) -> Option<()> {
+    if coeff == 0 {
+        return Some(());
+    }
+    if !poly.contains_key(&mono) && poly.len() >= MAX_POLY_TERMS {
+        return None;
+    }
+    let entry = poly.entry(mono).or_insert(0);
+    *entry = entry.checked_add(coeff)?;
+    Some(())
+}
+
+fn try_to_poly_u128(expr: &BoundExpr, depth: usize) -> Option<PolyU128> {
+    if depth > MAX_DOMINANCE_AST_DEPTH {
+        return None;
+    }
+    let mut out = PolyU128::new();
+    match expr {
+        BoundExpr::Const(c) => {
+            poly_add_term(&mut out, Monomial::new(), u128::from(*c))?;
+            Some(out)
+        }
+        BoundExpr::Var(v) => {
+            let mut m = Monomial::new();
+            m.insert(v.clone(), 1);
+            poly_add_term(&mut out, m, 1)?;
+            Some(out)
+        }
+        BoundExpr::Linear { coeff, var, offset } => {
+            poly_add_term(&mut out, Monomial::new(), u128::from(*offset))?;
+            if *coeff > 0 {
+                let mut m = Monomial::new();
+                m.insert(var.clone(), 1);
+                poly_add_term(&mut out, m, u128::from(*coeff))?;
+            }
+            Some(out)
+        }
+        BoundExpr::Affine2 {
+            coeff_a,
+            var_a,
+            coeff_b,
+            var_b,
+            offset,
+        } => {
+            poly_add_term(&mut out, Monomial::new(), u128::from(*offset))?;
+            if *coeff_a > 0 {
+                let mut ma = Monomial::new();
+                ma.insert(var_a.clone(), 1);
+                poly_add_term(&mut out, ma, u128::from(*coeff_a))?;
+            }
+            if *coeff_b > 0 {
+                let mut mb = Monomial::new();
+                mb.insert(var_b.clone(), 1);
+                poly_add_term(&mut out, mb, u128::from(*coeff_b))?;
+            }
+            Some(out)
+        }
+        BoundExpr::Add(a, b) => {
+            let mut pa = try_to_poly_u128(a, depth.saturating_add(1))?;
+            let pb = try_to_poly_u128(b, depth.saturating_add(1))?;
+            for (m, c) in pb {
+                poly_add_term(&mut pa, m, c)?;
+            }
+            Some(pa)
+        }
+        BoundExpr::Sum(xs) => {
+            for x in xs {
+                let px = try_to_poly_u128(x, depth.saturating_add(1))?;
+                for (m, c) in px {
+                    poly_add_term(&mut out, m, c)?;
+                }
+            }
+            Some(out)
+        }
+        BoundExpr::Mul(a, b) => {
+            let pa = try_to_poly_u128(a, depth.saturating_add(1))?;
+            let pb = try_to_poly_u128(b, depth.saturating_add(1))?;
+            for (ma, ca) in &pa {
+                for (mb, cb) in &pb {
+                    let prod_c = ca.checked_mul(*cb)?;
+                    let mut m = ma.clone();
+                    for (var, &deg) in mb {
+                        let entry = m.entry(var.clone()).or_insert(0);
+                        *entry = entry.checked_add(deg)?;
+                    }
+                    poly_add_term(&mut out, m, prod_c)?;
+                }
+            }
+            Some(out)
+        }
+        BoundExpr::Max(_, _) => None,
+    }
+}
+
+fn eval_monomial_min_u128(mono: &Monomial, domain: &InputDomain) -> Option<u128> {
+    let mut acc = 1u128;
+    for (var, &deg) in mono {
+        let lo = u128::from(domain.params.get(var)?.min);
+        for _ in 0..deg {
+            acc = acc.checked_mul(lo)?;
+        }
+    }
+    Some(acc)
+}
+
+fn eval_monomial_max_u128(mono: &Monomial, domain: &InputDomain) -> Option<u128> {
+    let mut acc = 1u128;
+    for (var, &deg) in mono {
+        let hi = u128::from(domain.params.get(var)?.max?);
+        for _ in 0..deg {
+            acc = acc.checked_mul(hi)?;
+        }
+    }
+    Some(acc)
+}
+
+/// Sound symbolic dominance prover: returns `Ok(true)` ONLY when
+/// `∀ x ∈ domain: declared(x) >= recomputed(x)` is mathematically proved.
+/// Exact (sound & complete) for all affine expressions across arbitrary variable counts and
+/// bounded/unbounded domains; sound (fail-closed) for nonlinear polynomials and `Max`.
+fn prove_expr_dominates(
+    domain: &InputDomain,
+    declared: &BoundExpr,
+    recomputed: &BoundExpr,
+    depth: usize,
+) -> Result<bool, LinkedAdmissionError> {
+    if depth > MAX_DOMINANCE_AST_DEPTH {
+        return Ok(false);
+    }
+    if let BoundExpr::Max(r1, r2) = recomputed {
+        return Ok(
+            prove_expr_dominates(domain, declared, r1, depth.saturating_add(1))?
+                && prove_expr_dominates(domain, declared, r2, depth.saturating_add(1))?,
+        );
+    }
+    if let BoundExpr::Max(d1, d2) = declared {
+        if prove_expr_dominates(domain, d1, recomputed, depth.saturating_add(1))?
+            || prove_expr_dominates(domain, d2, recomputed, depth.saturating_add(1))?
+        {
+            return Ok(true);
+        }
+    }
+
+    // 1. Symbolic multivariate polynomial dominance on the box `[min_i, max_i]`.
+    if let (Some(poly_d), Some(poly_r)) = (try_to_poly_u128(declared, 0), try_to_poly_u128(recomputed, 0)) {
+        let mut all_monos: BTreeSet<&Monomial> = BTreeSet::new();
+        for m in poly_d.keys() {
+            all_monos.insert(m);
+        }
+        for m in poly_r.keys() {
+            all_monos.insert(m);
+        }
+        let mut surplus = 0u128;
+        let mut deficit = 0u128;
+        let mut sound_bound_ok = true;
+        for m in all_monos {
+            let dm = poly_d.get(m).copied().unwrap_or(0);
+            let rm = poly_r.get(m).copied().unwrap_or(0);
+            if dm >= rm {
+                let diff = dm - rm;
+                if diff > 0 {
+                    if let Some(m_min) = eval_monomial_min_u128(m, domain) {
+                        if let Some(term) = diff.checked_mul(m_min) {
+                            surplus = surplus.saturating_add(term);
+                        }
+                    }
+                }
+            } else {
+                let diff = rm - dm;
+                let Some(m_max) = eval_monomial_max_u128(m, domain) else {
+                    sound_bound_ok = false;
+                    break;
+                };
+                let Some(term) = diff.checked_mul(m_max) else {
+                    sound_bound_ok = false;
+                    break;
+                };
+                let Some(next_def) = deficit.checked_add(term) else {
+                    sound_bound_ok = false;
+                    break;
+                };
+                deficit = next_def;
+            }
+        }
+        if sound_bound_ok && surplus >= deficit {
+            return Ok(true);
+        }
+    }
+
+    // 2. Conservative sound interval fallback: `min(declared) >= max(recomputed)`.
+    if let Some(r_hi) = eval_upper_bound_u128(recomputed, domain, 0)? {
+        let d_lo = eval_lower_bound_u128(declared, domain, 0)?;
+        if d_lo >= r_hi {
+            return Ok(true);
+        }
+    }
+
+    Ok(false)
 }
 
 fn check_bound_no_u64_overflow(bound: &ProvenBound) -> Result<(), LinkedAdmissionError> {
-    let (min_pt, max_pt) = domain_boundary_points(bound.input_domain());
-    let lo = bound
-        .eval_u64(&min_pt)
-        .map_err(LinkedAdmissionError::from_bound_err)?;
+    let domain = bound.input_domain();
+    let lo_u128 = eval_lower_bound_u128(bound.expr(), domain, 0)?;
+    let lo = u64::try_from(lo_u128).map_err(|_| {
+        LinkedAdmissionError::new(
+            E_BOUND_OVERFLOW,
+            "composed inclusive bound lower value overflows u64",
+        )
+    })?;
     check_inclusive_step_sum(lo, 0u64).map_err(|err| {
         map_window_core_err(
             err,
@@ -2124,19 +2530,26 @@ fn check_bound_no_u64_overflow(bound: &ProvenBound) -> Result<(), LinkedAdmissio
             E_LINKED_STACK_BUDGET_EXCEEDED,
         )
     })?;
-    if max_pt != min_pt {
-        let hi = bound
-            .eval_u64(&max_pt)
-            .map_err(LinkedAdmissionError::from_bound_err)?;
-        check_inclusive_step_sum(hi, 0u64).map_err(|err| {
-            map_window_core_err(
-                err,
-                1,
-                "composed inclusive bound evaluated to invalid/sentinel u64",
-                E_LINKED_STACK_BUDGET_EXCEEDED,
-            )
-        })?;
-    }
+    let Some(hi_u128) = eval_upper_bound_u128(bound.expr(), domain, 0)? else {
+        return Err(LinkedAdmissionError::new(
+            E_BOUND_OVERFLOW,
+            "composed inclusive bound depends on an unbounded InputDomain variable (max: None) and can overflow u64",
+        ));
+    };
+    let hi = u64::try_from(hi_u128).map_err(|_| {
+        LinkedAdmissionError::new(
+            E_BOUND_OVERFLOW,
+            "composed inclusive bound upper value overflows u64",
+        )
+    })?;
+    check_inclusive_step_sum(hi, 0u64).map_err(|err| {
+        map_window_core_err(
+            err,
+            1,
+            "composed inclusive bound evaluated to invalid/sentinel u64",
+            E_LINKED_STACK_BUDGET_EXCEEDED,
+        )
+    })?;
     Ok(())
 }
 
@@ -2145,21 +2558,48 @@ fn verify_nested_bound_dominates(
     declared_mid_bound: &ProvenBound,
     recomputed_expr: &BoundExpr,
 ) -> Result<(), LinkedAdmissionError> {
-    let (min_pt, max_pt) = domain_boundary_points(root_domain);
-    for pt in [&min_pt, &max_pt] {
-        let declared_val = declared_mid_bound
-            .eval_u64(pt)
-            .map_err(LinkedAdmissionError::from_bound_err)?;
-        let recomputed_val = recomputed_expr
-            .eval_u64(pt)
-            .map_err(LinkedAdmissionError::from_bound_err)?;
-        if declared_val < recomputed_val {
-            return Err(LinkedAdmissionError::new(
-                E_LINKED_TRANSITIVE_INCOMPATIBLE,
-                format!(
-                    "nested callee declared inclusive bound ({declared_val}) < recomputed transitive inclusive bound ({recomputed_val})"
-                ),
-            ));
+    declared_mid_bound
+        .expr()
+        .validate_vars_declared(root_domain)
+        .map_err(LinkedAdmissionError::from_bound_err)?;
+    recomputed_expr
+        .validate_vars_declared(root_domain)
+        .map_err(LinkedAdmissionError::from_bound_err)?;
+
+    if !prove_expr_dominates(root_domain, declared_mid_bound.expr(), recomputed_expr, 0)? {
+        return Err(LinkedAdmissionError::new(
+            E_LINKED_TRANSITIVE_INCOMPATIBLE,
+            "nested callee declared inclusive bound could not be soundly proved to dominate recomputed transitive inclusive bound across full InputDomain",
+        ));
+    }
+
+    // Secondary defense-in-depth: enumerate all 2^k corners when k <= 8 and all vars bounded.
+    let bounded_vars: Vec<(&String, u64, u64)> = root_domain
+        .params
+        .iter()
+        .filter_map(|(k, r)| r.max.map(|hi| (k, r.min, hi)))
+        .collect();
+    if bounded_vars.len() == root_domain.params.len() && bounded_vars.len() <= MAX_CORNER_CHECK_VARS {
+        let total_corners = 1usize << bounded_vars.len();
+        for mask in 0..total_corners {
+            let mut pt = BTreeMap::new();
+            for (bit, &(k, lo, hi)) in bounded_vars.iter().enumerate() {
+                pt.insert(k.clone(), if ((mask >> bit) & 1) == 0 { lo } else { hi });
+            }
+            let declared_val = declared_mid_bound
+                .eval_u64(&pt)
+                .map_err(LinkedAdmissionError::from_bound_err)?;
+            let recomputed_val = recomputed_expr
+                .eval_u64(&pt)
+                .map_err(LinkedAdmissionError::from_bound_err)?;
+            if declared_val < recomputed_val {
+                return Err(LinkedAdmissionError::new(
+                    E_LINKED_TRANSITIVE_INCOMPATIBLE,
+                    format!(
+                        "nested callee declared inclusive bound ({declared_val}) < recomputed transitive inclusive bound ({recomputed_val}) at domain corner"
+                    ),
+                ));
+            }
         }
     }
     Ok(())
@@ -2174,14 +2614,18 @@ fn extract_witness_stack_bytes(
             "CallableCalleeWitness missing established final_memory.stack_bound",
         ));
     };
-    let (min_pt, max_pt) = domain_boundary_points(sb.input_domain());
-    let lo = sb
-        .eval_u64(&min_pt)
-        .map_err(LinkedAdmissionError::from_bound_err)?;
-    let hi = sb
-        .eval_u64(&max_pt)
-        .map_err(LinkedAdmissionError::from_bound_err)?;
-    Ok(if hi >= lo { hi } else { lo })
+    let Some(hi_u128) = eval_upper_bound_u128(sb.expr(), sb.input_domain(), 0)? else {
+        return Err(LinkedAdmissionError::new(
+            E_LINKED_STACK_BUDGET_EXCEEDED,
+            "CallableCalleeWitness stack_bound depends on an unbounded InputDomain variable (max: None)",
+        ));
+    };
+    u64::try_from(hi_u128).map_err(|_| {
+        LinkedAdmissionError::new(
+            E_LINKED_STACK_BUDGET_EXCEEDED,
+            "CallableCalleeWitness stack_bound upper value overflows u64",
+        )
+    })
 }
 
 fn map_leakage_core_err(err: AdmissionCoreError, detail: &'static str) -> LinkedAdmissionError {
@@ -3337,6 +3781,119 @@ mod tests {
                 .expect_err("root strict CT context must reject weak grandchild")
                 .code,
             E_LINKED_LEAKAGE_OBSERVER_MISMATCH
+        );
+    }
+
+    #[test]
+    fn p2_4_dominance_and_overflow_reject_unbounded_mixed_corner_and_nonlinear_crossings() {
+        let make_bound = |expr: BoundExpr, domain: InputDomain| {
+            ProvenBound::new(
+                ResourceUnit::InclusiveNativeInstructions,
+                domain,
+                expr,
+                ExecutionModel::X86_64StoreWorld,
+                AccountingRule::InclusiveNativeInsnCount,
+                "Test.bound".to_string(),
+            )
+            .expect("proven bound")
+        };
+
+        // 1. Unbounded `max: None` bypass: declared=100 vs recomputed=x on x in [0, None] MUST fail!
+        let mut unbounded_params = BTreeMap::new();
+        unbounded_params.insert("x".to_string(), InputParamRange { min: 0, max: None });
+        let unbounded_dom = InputDomain::new("unbounded_x", unbounded_params).expect("domain");
+        let d_const = make_bound(BoundExpr::Const(100), unbounded_dom.clone());
+        let r_var = BoundExpr::Var("x".to_string());
+        assert_eq!(
+            verify_nested_bound_dominates(&unbounded_dom, &d_const, &r_var)
+                .expect_err("unbounded max: None bypass must fail closed")
+                .code,
+            E_LINKED_TRANSITIVE_INCOMPATIBLE
+        );
+        let b_unbounded = make_bound(
+            BoundExpr::Linear {
+                coeff: 2,
+                var: "x".to_string(),
+                offset: 1,
+            },
+            unbounded_dom.clone(),
+        );
+        assert_eq!(
+            check_bound_no_u64_overflow(&b_unbounded)
+                .expect_err("unbounded non-constant bound must fail u64 overflow check")
+                .code,
+            E_BOUND_OVERFLOW
+        );
+        // Legitimate unbounded dominance: 2*x + 5 >= x + 5 on x in [0, None] MUST pass!
+        let d_2x5 = make_bound(
+            BoundExpr::Linear {
+                coeff: 2,
+                var: "x".to_string(),
+                offset: 5,
+            },
+            unbounded_dom.clone(),
+        );
+        let r_x5 = BoundExpr::Linear {
+            coeff: 1,
+            var: "x".to_string(),
+            offset: 5,
+        };
+        verify_nested_bound_dominates(&unbounded_dom, &d_2x5, &r_x5)
+            .expect("2*x + 5 dominates x + 5 on [0, +inf)");
+
+        // 2. Mixed-corner (10, 0) multi-var bypass: declared = x + y vs recomputed = 2*x on [0, 10]^2.
+        // At (0,0): 0 >= 0; at (10,10): 20 >= 20; at (10,0): 10 < 20!
+        let mut box2_params = BTreeMap::new();
+        box2_params.insert("x".to_string(), InputParamRange { min: 0, max: Some(10) });
+        box2_params.insert("y".to_string(), InputParamRange { min: 0, max: Some(10) });
+        let box2 = InputDomain::new("box2", box2_params).expect("box2");
+        let d_xy = make_bound(
+            BoundExpr::Affine2 {
+                coeff_a: 1,
+                var_a: "x".to_string(),
+                coeff_b: 1,
+                var_b: "y".to_string(),
+                offset: 0,
+            },
+            box2.clone(),
+        );
+        let r_2x = BoundExpr::Linear {
+            coeff: 2,
+            var: "x".to_string(),
+            offset: 0,
+        };
+        assert_eq!(
+            verify_nested_bound_dominates(&box2, &d_xy, &r_2x)
+                .expect_err("mixed-corner (10, 0) bypass must fail closed")
+                .code,
+            E_LINKED_TRANSITIVE_INCOMPATIBLE
+        );
+
+        // 3. Nonlinear interior crossing: declared = x*x + 20 vs recomputed = 10*x on x in [0, 10].
+        // At x=0: 20 >= 0; at x=10: 120 >= 100; at interior x=5: 45 < 50!
+        let mut box1_params = BTreeMap::new();
+        box1_params.insert("x".to_string(), InputParamRange { min: 0, max: Some(10) });
+        let box1 = InputDomain::new("box1", box1_params).expect("box1");
+        let d_quad = make_bound(
+            BoundExpr::Add(
+                Box::new(BoundExpr::Mul(
+                    Box::new(BoundExpr::Var("x".to_string())),
+                    Box::new(BoundExpr::Var("x".to_string())),
+                )),
+                Box::new(BoundExpr::Const(20)),
+            ),
+            box1.clone(),
+        );
+        let r_10x = BoundExpr::Linear {
+            coeff: 10,
+            var: "x".to_string(),
+            offset: 0,
+        };
+        assert_eq!(
+            verify_nested_bound_dominates(&box1, &d_quad, &r_10x)
+                .expect_err("nonlinear x*x + 20 vs 10*x interior crossing must fail closed")
+                .code,
+            E_LINKED_TRANSITIVE_INCOMPATIBLE
         );
     }
 }

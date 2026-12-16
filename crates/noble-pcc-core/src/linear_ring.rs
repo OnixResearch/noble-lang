@@ -89,6 +89,27 @@ pub open spec fn spec_valid_ring_state(state: LinearRingState) -> bool {
         && (spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) as usize) <= state.cap
 }
 
+/// Exact expected linear owner for slot index `slot_idx`:
+/// `Consumer` iff `((slot_idx as u32).wrapping_sub(state.cons_idx) & (state.mask as u32)) < in_flight`.
+pub open spec fn spec_slot_expected_owner(state: LinearRingState, slot_idx: int) -> SlotOwner {
+    let dist: u32 = spec_wrapping_sub_u32(slot_idx as u32, state.cons_idx) & (state.mask as u32);
+    if dist < spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) {
+        SlotOwner::Consumer
+    } else {
+        SlotOwner::Producer
+    }
+}
+
+/// Exact positional ring slot ownership invariant: every slot `i` matches its exact
+/// wrapping distance from `state.cons_idx`.
+pub open spec fn spec_ring_positional_ownership(
+    state: LinearRingState,
+    slots: Seq<RingDescriptor>,
+) -> bool {
+    forall|i: int| #![trigger slots[i]]
+        0 <= i < slots.len() ==> slots[i].owner == spec_slot_expected_owner(state, i)
+}
+
 /// Structural owner match indicator (avoids `Decidable` prop evidence in Lean).
 pub open spec fn spec_owner_match(a: SlotOwner, b: SlotOwner) -> nat {
     match a {
@@ -560,33 +581,59 @@ fn ring_wrapping_inc_u32(idx: u32) -> u32 {
     idx.wrapping_add(1)
 }
 
-/// Attempts to produce a descriptor into the ring by transferring linear slot
-/// ownership from [`SlotOwner::Producer`] to [`SlotOwner::Consumer`].
-///
-/// Proves:
-/// - `slots[slot_idx].owner == SlotOwner::Consumer` with `(arena_id, byte_len, seq = old prod_idx)`,
-/// - all other slots `k != slot_idx` are untouched,
-/// - `spec_count_owner(slots@, Producer) == old - 1`,
-/// - `spec_count_owner(slots@, Consumer) == old + 1`,
-/// - total ownership count is strictly conserved (`Producer + Consumer == slots.len()`),
-/// - `spec_valid_ring_state(*state)` is preserved even across `u32::MAX -> 0` wraparound,
-/// - on any error, both `state` and `slots` remain completely unmodified.
+/// Runtime ring state and slice geometry validator (prevents panic on erased `requires`).
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
-        requires
-            spec_valid_ring_state(*old(state)),
-            old(slots).len() == old(state).cap,
+        ensures
+            res.is_ok() <==> (spec_valid_ring_state(*state) && slots.len() == state.cap),
+            match res {
+                Ok(()) => spec_valid_ring_state(*state) && slots.len() == state.cap,
+                Err(LinearRingError::InvalidCapacity) => {
+                    !spec_valid_ring_state(*state) || slots.len() != state.cap
+                },
+                Err(_) => false,
+            },
+    )
+)]
+fn validate_ring_state_and_slice(
+    state: &LinearRingState,
+    slots: &[RingDescriptor],
+) -> Result<(), LinearRingError> {
+    let cap = state.cap;
+    if cap != 16 && cap != 32 && cap != 64 && cap != 128 && cap != 256 {
+        return Err(LinearRingError::InvalidCapacity);
+    }
+    if state.mask != cap.saturating_sub(1) || slots.len() != cap {
+        return Err(LinearRingError::InvalidCapacity);
+    }
+    let in_flight = ring_in_flight(state);
+    if (in_flight as usize) > cap {
+        return Err(LinearRingError::InvalidCapacity);
+    }
+    Ok(())
+}
+
+/// Attempts to produce a descriptor into the ring by transferring linear slot
+/// ownership from [`SlotOwner::Producer`] to [`SlotOwner::Consumer`].
+///
+/// Fully fail-closed at runtime (validates ring capacity, mask, slice length, and
+/// slot index bounds without relying on erased Verus `requires`).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
         ensures
             final(slots).len() == old(slots).len(),
-            spec_valid_ring_state(*final(state)),
-            final(state).cap == old(state).cap,
-            final(state).mask == old(state).mask,
             spec_count_owner(final(slots)@, SlotOwner::Producer)
                 + spec_count_owner(final(slots)@, SlotOwner::Consumer) == final(slots).len(),
             match res {
                 Ok(slot_idx) => {
-                    slot_idx < final(slots).len()
+                    spec_valid_ring_state(*old(state))
+                        && old(slots).len() == old(state).cap
+                        && spec_valid_ring_state(*final(state))
+                        && final(state).cap == old(state).cap
+                        && final(state).mask == old(state).mask
+                        && slot_idx < final(slots).len()
                         && slot_idx == ((old(state).prod_idx as usize) & old(state).mask)
                         && (spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) as usize)
                             < old(state).cap
@@ -610,15 +657,24 @@ fn ring_wrapping_inc_u32(idx: u32) -> u32 {
                         && spec_count_owner(final(slots)@, SlotOwner::Consumer)
                             == spec_count_owner(old(slots)@, SlotOwner::Consumer) + 1
                 },
+                Err(LinearRingError::InvalidCapacity) => {
+                    (!spec_valid_ring_state(*old(state)) || old(slots).len() != old(state).cap)
+                        && *final(state) == *old(state)
+                        && final(slots)@ == old(slots)@
+                },
                 Err(LinearRingError::RingFull) => {
-                    (spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) as usize)
-                        == old(state).cap
+                    spec_valid_ring_state(*old(state))
+                        && old(slots).len() == old(state).cap
+                        && (spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) as usize)
+                            == old(state).cap
                         && *final(state) == *old(state)
                         && final(slots)@ == old(slots)@
                 },
                 Err(LinearRingError::SlotNotOwnedByProducer) => {
-                    (spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) as usize)
-                        < old(state).cap
+                    spec_valid_ring_state(*old(state))
+                        && old(slots).len() == old(state).cap
+                        && (spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) as usize)
+                            < old(state).cap
                         && ((old(state).prod_idx as usize) & old(state).mask) < old(slots).len()
                         && old(slots)[((old(state).prod_idx as usize) & old(state).mask) as int].owner
                             != SlotOwner::Producer
@@ -640,12 +696,17 @@ pub fn ring_try_produce(
         lemma_owner_conservation(slots@);
     }
 
+    validate_ring_state_and_slice(state, slots)?;
+
     let in_flight = ring_in_flight(state);
     if (in_flight as usize) >= state.cap {
         return Err(LinearRingError::RingFull);
     }
 
     let slot_idx = ring_slot_index(state.prod_idx, state.cap, state.mask);
+    if slot_idx >= slots.len() {
+        return Err(LinearRingError::InvalidCapacity);
+    }
     if !is_producer_owner(slots[slot_idx].owner) {
         return Err(LinearRingError::SlotNotOwnedByProducer);
     }
@@ -675,31 +736,23 @@ pub fn ring_try_produce(
 /// Attempts to consume the next descriptor from the ring by transferring linear
 /// slot ownership from [`SlotOwner::Consumer`] back to [`SlotOwner::Producer`].
 ///
-/// Proves:
-/// - `slots[slot_idx].owner == SlotOwner::Producer`,
-/// - returned `(slot_idx, arena_id, byte_len)` matches the descriptor produced into `slot_idx`,
-/// - all other slots `k != slot_idx` are untouched,
-/// - `spec_count_owner(slots@, Producer) == old + 1`,
-/// - `spec_count_owner(slots@, Consumer) == old - 1`,
-/// - total ownership count is strictly conserved (`Producer + Consumer == slots.len()`),
-/// - `spec_valid_ring_state(*state)` is preserved even across `u32::MAX -> 0` wraparound,
-/// - on any error, both `state` and `slots` remain completely unmodified.
+/// Fully fail-closed at runtime (validates ring capacity, mask, slice length, and
+/// slot index bounds without relying on erased Verus `requires`).
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
-        requires
-            spec_valid_ring_state(*old(state)),
-            old(slots).len() == old(state).cap,
         ensures
             final(slots).len() == old(slots).len(),
-            spec_valid_ring_state(*final(state)),
-            final(state).cap == old(state).cap,
-            final(state).mask == old(state).mask,
             spec_count_owner(final(slots)@, SlotOwner::Producer)
                 + spec_count_owner(final(slots)@, SlotOwner::Consumer) == final(slots).len(),
             match res {
                 Ok((slot_idx, arena_id, byte_len)) => {
-                    slot_idx < final(slots).len()
+                    spec_valid_ring_state(*old(state))
+                        && old(slots).len() == old(state).cap
+                        && spec_valid_ring_state(*final(state))
+                        && final(state).cap == old(state).cap
+                        && final(state).mask == old(state).mask
+                        && slot_idx < final(slots).len()
                         && slot_idx == ((old(state).cons_idx as usize) & old(state).mask)
                         && spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) > 0u32
                         && old(slots)[slot_idx as int].owner == SlotOwner::Consumer
@@ -722,13 +775,22 @@ pub fn ring_try_produce(
                         && spec_count_owner(final(slots)@, SlotOwner::Consumer)
                             == spec_count_owner(old(slots)@, SlotOwner::Consumer) - 1
                 },
+                Err(LinearRingError::InvalidCapacity) => {
+                    (!spec_valid_ring_state(*old(state)) || old(slots).len() != old(state).cap)
+                        && *final(state) == *old(state)
+                        && final(slots)@ == old(slots)@
+                },
                 Err(LinearRingError::RingEmpty) => {
-                    spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) == 0u32
+                    spec_valid_ring_state(*old(state))
+                        && old(slots).len() == old(state).cap
+                        && spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) == 0u32
                         && *final(state) == *old(state)
                         && final(slots)@ == old(slots)@
                 },
                 Err(LinearRingError::SlotNotOwnedByConsumer) => {
-                    spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) > 0u32
+                    spec_valid_ring_state(*old(state))
+                        && old(slots).len() == old(state).cap
+                        && spec_wrapping_sub_u32(old(state).prod_idx, old(state).cons_idx) > 0u32
                         && ((old(state).cons_idx as usize) & old(state).mask) < old(slots).len()
                         && old(slots)[((old(state).cons_idx as usize) & old(state).mask) as int].owner
                             != SlotOwner::Consumer
@@ -748,12 +810,17 @@ pub fn ring_try_consume(
         lemma_owner_conservation(slots@);
     }
 
+    validate_ring_state_and_slice(state, slots)?;
+
     let in_flight = ring_in_flight(state);
     if in_flight == 0 {
         return Err(LinearRingError::RingEmpty);
     }
 
     let slot_idx = ring_slot_index(state.cons_idx, state.cap, state.mask);
+    if slot_idx >= slots.len() {
+        return Err(LinearRingError::InvalidCapacity);
+    }
     let desc = slots[slot_idx];
     if !is_consumer_owner(desc.owner) {
         return Err(LinearRingError::SlotNotOwnedByConsumer);
@@ -780,10 +847,11 @@ pub fn ring_try_consume(
     Ok((slot_idx, desc.arena_id, desc.byte_len))
 }
 
-/// Runtime ownership-conservation audit: verifies that `state` has a valid
-/// power-of-two capacity/mask matching `slots.len()` and that the exact number
-/// of `Consumer`-owned slots equals `ring_in_flight(state)` (returning
-/// [`LinearRingError::OwnershipCorrupted`] on any discrepancy).
+/// Runtime positional and count ownership-conservation audit: verifies that `state`
+/// has a valid power-of-two capacity/mask matching `slots.len()`, that EVERY slot `i`
+/// has the exact positional owner expected by its wrapping distance from `state.cons_idx`,
+/// and that the exact number of `Consumer`-owned slots equals `ring_in_flight(state)`
+/// (returning [`LinearRingError::OwnershipCorrupted`] on any discrepancy).
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
@@ -791,6 +859,7 @@ pub fn ring_try_consume(
             res.is_ok() <==> (
                 spec_valid_ring_state(*state)
                     && slots.len() == state.cap
+                    && spec_ring_positional_ownership(*state, slots@)
                     && spec_count_owner(slots@, SlotOwner::Consumer)
                         == spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) as nat
             ),
@@ -798,6 +867,7 @@ pub fn ring_try_consume(
                 Ok(()) => {
                     spec_valid_ring_state(*state)
                         && slots.len() == state.cap
+                        && spec_ring_positional_ownership(*state, slots@)
                         && spec_count_owner(slots@, SlotOwner::Consumer)
                             == spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) as nat
                         && spec_count_owner(slots@, SlotOwner::Producer)
@@ -809,8 +879,9 @@ pub fn ring_try_consume(
                 Err(LinearRingError::OwnershipCorrupted) => {
                     spec_valid_ring_state(*state)
                         && slots.len() == state.cap
-                        && spec_count_owner(slots@, SlotOwner::Consumer)
-                            != spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) as nat
+                        && (!spec_ring_positional_ownership(*state, slots@)
+                            || spec_count_owner(slots@, SlotOwner::Consumer)
+                                != spec_wrapping_sub_u32(state.prod_idx, state.cons_idx) as nat)
                 },
                 Err(_) => false,
             },
@@ -820,38 +891,46 @@ pub fn validate_ring_ownership(
     state: &LinearRingState,
     slots: &[RingDescriptor],
 ) -> Result<(), LinearRingError> {
+    validate_ring_state_and_slice(state, slots)?;
     let cap = state.cap;
-    if cap != 16 && cap != 32 && cap != 64 && cap != 128 && cap != 256 {
-        return Err(LinearRingError::InvalidCapacity);
-    }
-    if state.mask != cap.saturating_sub(1) || slots.len() != cap {
-        return Err(LinearRingError::InvalidCapacity);
-    }
     let in_flight = ring_in_flight(state);
-    if (in_flight as usize) > cap {
-        return Err(LinearRingError::InvalidCapacity);
-    }
 
     let mut i: usize = 0;
     let mut cons_count: usize = 0;
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
+            spec_valid_ring_state(*state),
             cap == state.cap,
             slots.len() == cap,
+            in_flight == spec_wrapping_sub_u32(state.prod_idx, state.cons_idx),
             i <= cap,
             cons_count <= i,
             cons_count as nat == spec_count_owner(slots@.take(i as int), SlotOwner::Consumer),
+            forall|k: int| #![trigger slots@[k]]
+                0 <= k < i as int ==> slots@[k].owner == spec_slot_expected_owner(*state, k),
         decreases cap - i,
     ))]
     while i < cap {
         let next_i = i.saturating_add(1);
+        let dist: u32 = (i as u32).wrapping_sub(state.cons_idx) & (state.mask as u32);
+        let expected_consumer = dist < in_flight;
+        let is_cons = is_consumer_owner(slots[i].owner);
+        if is_cons != expected_consumer {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(slots@[i as int].owner != spec_slot_expected_owner(*state, i as int));
+                assert(!spec_ring_positional_ownership(*state, slots@));
+            }
+            return Err(LinearRingError::OwnershipCorrupted);
+        }
         #[cfg(verus_keep_ghost)]
         proof! {
             assert(next_i as int == (i as int) + 1);
+            assert(slots@[i as int].owner == spec_slot_expected_owner(*state, i as int));
             lemma_count_owner_take_step(slots@, next_i as int, SlotOwner::Consumer);
         }
-        if is_consumer_owner(slots[i].owner) {
+        if is_cons {
             let next_cons = cons_count.saturating_add(1);
             #[cfg(verus_keep_ghost)]
             proof! {

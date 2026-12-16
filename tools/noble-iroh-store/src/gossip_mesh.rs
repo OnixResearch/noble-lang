@@ -34,7 +34,7 @@ use crate::disk_store::{
 use crate::fs_slot::{AtomicFsSlotTable, SlotDirRecoveryReport};
 use crate::iroh_transport::{
     fetch_blob_via_endpoint, handle_world_store_bi_stream, read_bounded_payload, write_frame,
-    NOBLE_WORLD_STORE_ALPN,
+    PerPeerStreamLimiter, MAX_STREAMS_PER_PEER, NOBLE_WORLD_STORE_ALPN, WORLD_STORE_STREAM_TIMEOUT,
 };
 
 /// ALPN protocol identifier for Noble's bounded zero-trust gossip mesh over QUIC.
@@ -49,8 +49,10 @@ pub const MAX_GOSSIP_PEERS_PER_MSG: usize = 64;
 pub const MAX_GOSSIP_ABIS_PER_HELLO: usize = 128;
 /// Hard cap on concurrent inbound QUIC connections handled by `spawn_accept_loop`.
 pub const MAX_CONCURRENT_QUIC_CONNS: usize = 64;
-/// Hard cap on concurrent inbound QUIC bidirectional streams across all connections.
+/// Hard cap on concurrent inbound gossip QUIC bidirectional streams across all connections.
 pub const MAX_CONCURRENT_QUIC_STREAMS: usize = 256;
+/// Hard cap on concurrent inbound world-store QUIC bidirectional streams (isolated from gossip).
+pub const MAX_CONCURRENT_WORLD_STORE_STREAMS: usize = 128;
 /// Hard cap on concurrent blocking `AdmissionVerifierPort` subprocess jobs.
 pub const MAX_CONCURRENT_VERIFIER_JOBS: usize = 8;
 /// Hard cap on concurrent in-flight announcement fetch/verify operations.
@@ -498,6 +500,7 @@ struct MeshInnerState {
     quarantined: BoundedKeySet<QuarantineKey>,
     peer_strikes: BoundedPeerMap<PeerStrikeRecord>,
     peer_quota: PeerQuotaTracker,
+    world_store_peer_quota: PeerQuotaTracker,
     learned_peers_by_sender: BoundedPeerMap<usize>,
     backoff_epoch: u64,
     engine: WorldStoreSyncEngine,
@@ -593,6 +596,9 @@ pub struct GossipMeshNode {
     started_at: Instant,
     conn_sem: Arc<Semaphore>,
     stream_sem: Arc<Semaphore>,
+    world_store_stream_sem: Arc<Semaphore>,
+    gossip_peer_streams: PerPeerStreamLimiter,
+    world_store_peer_streams: PerPeerStreamLimiter,
     verifier_sem: Arc<Semaphore>,
 }
 
@@ -615,6 +621,8 @@ impl GossipMeshNode {
         verifier: Arc<dyn AdmissionVerifierPort + Send + Sync>,
     ) -> Result<(Self, SlotDirRecoveryReport), CoreError> {
         let peer_quota = PeerQuotaTracker::new(quota_policy)
+            .map_err(|err| CoreError::Transport(err.to_string()))?;
+        let world_store_peer_quota = PeerQuotaTracker::new(PeerQuotaPolicy::default_production())
             .map_err(|err| CoreError::Transport(err.to_string()))?;
         let GossipMeshConfig {
             data_dir,
@@ -665,6 +673,7 @@ impl GossipMeshNode {
             quarantined: BoundedKeySet::new(MAX_GOSSIP_INV_ENTRIES),
             peer_strikes: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
             peer_quota,
+            world_store_peer_quota,
             learned_peers_by_sender: BoundedPeerMap::new(MAX_TRACKED_PEER_RECORDS),
             backoff_epoch: 0,
             engine,
@@ -688,6 +697,17 @@ impl GossipMeshNode {
                 started_at: Instant::now(),
                 conn_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_CONNS)),
                 stream_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_QUIC_STREAMS)),
+                world_store_stream_sem: Arc::new(Semaphore::new(
+                    MAX_CONCURRENT_WORLD_STORE_STREAMS,
+                )),
+                gossip_peer_streams: PerPeerStreamLimiter::new(
+                    MAX_STREAMS_PER_PEER,
+                    MAX_TRACKED_PEER_RECORDS,
+                ),
+                world_store_peer_streams: PerPeerStreamLimiter::new(
+                    MAX_STREAMS_PER_PEER,
+                    MAX_TRACKED_PEER_RECORDS,
+                ),
                 verifier_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_VERIFIER_JOBS)),
             },
             recovery,
@@ -925,6 +945,7 @@ impl GossipMeshNode {
                     quarantined: _,
                     peer_strikes: _,
                     peer_quota: _,
+                    world_store_peer_quota: _,
                     learned_peers_by_sender: _,
                     backoff_epoch: _,
                     engine,
@@ -1051,7 +1072,8 @@ impl GossipMeshNode {
     }
 
     /// Spawn the background QUIC accept loop serving BOTH `NOBLE_WORLD_STORE_ALPN`
-    /// and `NOBLE_WORLD_GOSSIP_ALPN` under bounded connection and stream semaphores.
+    /// and `NOBLE_WORLD_GOSSIP_ALPN` under isolated per-ALPN semaphores, per-peer stream
+    /// concurrency & rate quotas, and strict stream timeouts.
     pub fn spawn_accept_loop(&self) -> JoinHandle<()> {
         let node = self.clone();
         tokio::spawn(async move {
@@ -1065,54 +1087,105 @@ impl GossipMeshNode {
                 let node_conn = node.clone();
                 conn_tasks.spawn(async move {
                     let _conn_permit = conn_permit;
-                    if let Ok(conn) = incoming.await {
-                        let alpn = conn.alpn().to_vec();
-                        let remote_id = conn.remote_id();
-                        let mut stream_tasks: JoinSet<()> = JoinSet::new();
-                        while let Ok((mut send, mut recv)) = conn.accept_bi().await {
-                            while stream_tasks.try_join_next().is_some() {}
-                            let Ok(stream_permit) =
-                                Arc::clone(&node_conn.stream_sem).try_acquire_owned()
+                    let Ok(Ok(conn)) =
+                        tokio::time::timeout(GOSSIP_RPC_TIMEOUT, incoming).await
+                    else {
+                        return;
+                    };
+                    let alpn = conn.alpn().to_vec();
+                    let remote_id = conn.remote_id();
+                    let mut stream_tasks: JoinSet<()> = JoinSet::new();
+                    while let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        while stream_tasks.try_join_next().is_some() {}
+                        if alpn.as_slice() == NOBLE_WORLD_STORE_ALPN {
+                            let Ok(store_permit) =
+                                Arc::clone(&node_conn.world_store_stream_sem).try_acquire_owned()
                             else {
                                 continue;
                             };
+                            let Some(peer_guard) =
+                                node_conn.world_store_peer_streams.try_acquire(remote_id)
+                            else {
+                                drop(store_permit);
+                                continue;
+                            };
+                            let now_secs = node_conn.started_at.elapsed().as_secs();
+                            let quota_ok = node_conn
+                                .state
+                                .lock()
+                                .ok()
+                                .map(|mut g| {
+                                    g.world_store_peer_quota
+                                        .check_and_record(remote_id, 4, now_secs)
+                                })
+                                .unwrap_or(Ok(()));
+                            if let Err(rej) = quota_ok {
+                                let msg = format!("world-store peer quota exceeded: {rej}");
+                                let _ = tokio::time::timeout(
+                                    GOSSIP_RPC_TIMEOUT,
+                                    write_frame(&mut send, GOSSIP_STATUS_ERR, msg.as_bytes()),
+                                )
+                                .await;
+                                drop(peer_guard);
+                                drop(store_permit);
+                                continue;
+                            }
                             let node_stream = node_conn.clone();
-                            let alpn_stream = alpn.clone();
                             stream_tasks.spawn(async move {
-                                let _stream_permit = stream_permit;
-                                if alpn_stream.as_slice() == NOBLE_WORLD_STORE_ALPN {
-                                    match handle_world_store_bi_stream(
+                                let _store_permit = store_permit;
+                                let _peer_guard = peer_guard;
+                                match tokio::time::timeout(
+                                    WORLD_STORE_STREAM_TIMEOUT,
+                                    handle_world_store_bi_stream(
                                         &node_stream.blobs,
                                         &node_stream.docs,
                                         &mut send,
                                         &mut recv,
-                                    )
-                                    .await
-                                    {
-                                        Ok(()) | Err(_) => {}
-                                    }
-                                } else if alpn_stream.as_slice() == NOBLE_WORLD_GOSSIP_ALPN {
-                                    match node_stream
-                                        .handle_gossip_bi_stream(remote_id, &mut send, &mut recv)
-                                        .await
-                                    {
-                                        Ok(()) | Err(_) => {}
-                                    }
-                                } else {
-                                    match write_frame(
-                                        &mut send,
-                                        GOSSIP_STATUS_ERR,
-                                        b"unsupported alpn",
-                                    )
-                                    .await
-                                    {
-                                        Ok(()) | Err(_) => {}
-                                    }
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) | Ok(Err(_)) | Err(_) => {}
                                 }
                             });
+                        } else if alpn.as_slice() == NOBLE_WORLD_GOSSIP_ALPN {
+                            let Ok(gossip_permit) =
+                                Arc::clone(&node_conn.stream_sem).try_acquire_owned()
+                            else {
+                                continue;
+                            };
+                            let Some(peer_guard) =
+                                node_conn.gossip_peer_streams.try_acquire(remote_id)
+                            else {
+                                drop(gossip_permit);
+                                continue;
+                            };
+                            let node_stream = node_conn.clone();
+                            stream_tasks.spawn(async move {
+                                let _gossip_permit = gossip_permit;
+                                let _peer_guard = peer_guard;
+                                match tokio::time::timeout(
+                                    GOSSIP_RPC_TIMEOUT.saturating_mul(4),
+                                    node_stream.handle_gossip_bi_stream(
+                                        remote_id,
+                                        &mut send,
+                                        &mut recv,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) | Ok(Err(_)) | Err(_) => {}
+                                }
+                            });
+                        } else {
+                            let _ = tokio::time::timeout(
+                                GOSSIP_RPC_TIMEOUT,
+                                write_frame(&mut send, GOSSIP_STATUS_ERR, b"unsupported alpn"),
+                            )
+                            .await;
                         }
-                        while stream_tasks.join_next().await.is_some() {}
                     }
+                    while stream_tasks.join_next().await.is_some() {}
                 });
             }
             while conn_tasks.join_next().await.is_some() {}
@@ -1546,6 +1619,7 @@ impl GossipMeshNode {
                     quarantined: _,
                     peer_strikes: _,
                     peer_quota: _,
+                    world_store_peer_quota: _,
                     learned_peers_by_sender: _,
                     backoff_epoch: _,
                     engine,
@@ -2359,6 +2433,108 @@ mod tests {
         victim_task.abort();
         victim.close().await;
         sender.close().await;
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn rogue_idle_world_store_streams_cannot_starve_gossip_or_honest_store_peers() {
+        let seq = MESH_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let work = std::env::temp_dir().join(format!(
+            "noble-iroh-mesh-stream-iso-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&work);
+        let verifier: Arc<dyn AdmissionVerifierPort + Send + Sync> = Arc::new(RejectAllVerifier);
+
+        let abi_id = AbiId::from_digest(Blake3Hex32::of_bytes(b"stream-iso-abi"));
+        let (victim, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("victim"),
+                subscribed_abis: vec![abi_id.clone()],
+                seed_peers: Vec::new(),
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        let bundle = ImplBundle::build(crate::core::ImplBundleParams {
+            spec_id: crate::core::SpecId::from_digest(Blake3Hex32::of_bytes(b"iso-spec")),
+            contract_id: crate::core::ContractId::from_digest(Blake3Hex32::of_bytes(
+                b"iso-contract",
+            )),
+            abi_id: abi_id.clone(),
+            isa_required: crate::core::IsaTarget::X86_64Baseline,
+            claimed_step_bound: 50,
+            claimed_stack_bytes: 32,
+            artifact_bytes: vec![0x31, 0xc0, 0xc3],
+            witness_payload: "iso-ok".to_string(),
+        })
+        .unwrap();
+        let expected_wire = bundle.to_wire_bytes().unwrap();
+        let blob_hash = victim
+            .publish_and_gossip(AuthorId::parse("victim-pub").unwrap(), &bundle)
+            .await
+            .unwrap();
+        let victim_task = victim.spawn_accept_loop();
+
+        // Rogue peer opens 32 (> MAX_STREAMS_PER_PEER) idle world-store bi-streams and sends NOTHING.
+        let rogue_ep = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let rogue_conn = rogue_ep
+            .connect(victim.endpoint_addr(), NOBLE_WORLD_STORE_ALPN)
+            .await
+            .unwrap();
+        let mut held_streams = Vec::new();
+        for _ in 0..32 {
+            let (mut s, r) = rogue_conn.open_bi().await.unwrap();
+            // Send 1 byte so the peer actually observes the stream via accept_bi(), then stall.
+            s.write_all(&[0u8]).await.unwrap();
+            held_streams.push((s, r));
+        }
+
+        // 1. Honest gossip peer MUST still complete GossipHello immediately (isolated semaphore).
+        let (honest_gossip, _) = GossipMeshNode::open_and_bind(
+            GossipMeshConfig {
+                data_dir: work.join("honest-gossip"),
+                subscribed_abis: Vec::new(),
+                seed_peers: vec![victim.endpoint_addr()],
+                peer_exchange: PeerExchangePolicy::DirectPeersOnly,
+            },
+            Arc::clone(&verifier),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            honest_gossip.connect_and_hello(victim.endpoint_addr()),
+        )
+        .await
+        .expect("gossip must not stall under idle world-store stream flood")
+        .expect("honest gossip hello must succeed");
+
+        // 2. Honest world-store client MUST still fetch the blob (per-peer stream cap isolates rogue).
+        let honest_store_ep = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let fetched = tokio::time::timeout(
+            Duration::from_secs(3),
+            fetch_blob_via_endpoint(
+                &honest_store_ep,
+                victim.endpoint_addr(),
+                &blob_hash,
+                MAX_BUNDLE_BYTES,
+            ),
+        )
+        .await
+        .expect("honest world-store fetch must not stall under rogue idle streams")
+        .expect("honest world-store fetch must succeed");
+        assert_eq!(fetched, expected_wire);
+
+        drop(held_streams);
+        rogue_conn.close(0u32.into(), b"done");
+        rogue_ep.close().await;
+        honest_store_ep.close().await;
+        honest_gossip.close().await;
+        victim_task.abort();
+        victim.close().await;
         let _ = fs::remove_dir_all(&work);
     }
 }

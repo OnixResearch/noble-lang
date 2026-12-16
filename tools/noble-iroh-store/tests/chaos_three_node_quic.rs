@@ -377,9 +377,9 @@ async fn chaos_1_byzantine_peer_flood_and_honest_upgrade_over_three_node_quic() 
         o,
         CandidateOutcome::Rejected {
             author,
-            reason: SyncRejectionReason::BlobIntegrityMismatch { .. },
+            reason: SyncRejectionReason::BlobFetchFailed(msg),
             ..
-        } if author == "byz-bitflip"
+        } if author == "byz-bitflip" && msg.contains("BLAKE3 mismatch")
     )));
     assert!(r_chaos.outcomes.iter().any(|o| matches!(
         o,

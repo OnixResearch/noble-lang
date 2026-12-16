@@ -391,6 +391,7 @@ inductive A64Instr where
   | bCond   (cond : A64Cond) (imm19 : BitVec 19)
   | cbz     (rt : A64Reg5) (imm19 : BitVec 19)
   | cbnz    (rt : A64Reg5) (imm19 : BitVec 19)
+  | ldrbU8  (rt rn : A64Reg5) (uimm12 : BitVec 12) -- `ldrb Wt, [Xn, #uimm12]` (1-byte zero-extended load)
   | ldrU64  (rt rn : A64Reg5) (uimm12 : BitVec 12) -- `ldr Xt, [Xn, #(uimm12 * 8)]`
   | strU64  (rt rn : A64Reg5) (uimm12 : BitVec 12) -- `str Xt, [Xn, #(uimm12 * 8)]`
   | ret     (rn : A64Reg5)                         -- `ret` = `ret x30`
@@ -497,7 +498,9 @@ def decodeA64 (w : UInt32) : Option A64Instr :=
     some (.cbz rd imm19)
   else if top8 == 0xb5#8 then
     some (.cbnz rd imm19)
-  -- 11. LDR / STR 64-bit unsigned offset: top10 = 0x3e5 / 0x3e4
+  -- 11. LDRB (8-bit) / LDR / STR (64-bit) unsigned offset: top10 = 0x0e5 / 0x3e5 / 0x3e4
+  else if top10 == 0x0e5#10 then
+    some (.ldrbU8 rd rn imm12)
   else if top10 == 0x3e5#10 then
     some (.ldrU64 rd rn imm12)
   else if top10 == 0x3e4#10 then
@@ -628,6 +631,10 @@ def stepInstrA64 (st : A64State) (instr : A64Instr) : Option A64State :=
   | .cbnz rt imm19 =>
       let npc := if readRegZ st.regs rt != 0#64 then st.pc + branchOffset19 imm19 else st.pc + 4#64
       some { st with pc := npc, steps := st.steps + 1 }
+  | .ldrbU8 rt rn uimm12 =>
+      let addr := readRegSp st.regs st.sp rn + BitVec.zeroExtend 64 uimm12
+      let v := BitVec.zeroExtend 64 (st.mem addr).toBitVec
+      some { st with regs := writeRegZ st.regs rt v, pc := st.pc + 4#64, steps := st.steps + 1 }
   | .ldrU64 rt rn uimm12 =>
       let addr := readRegSp st.regs st.sp rn + (BitVec.zeroExtend 64 uimm12 <<< 3)
       let v := readMem64Le st.mem addr
@@ -640,6 +647,83 @@ def stepInstrA64 (st : A64State) (instr : A64Instr) : Option A64State :=
       let target := readRegZ st.regs rn
       let halted' := decide (target = st.retAddr)
       some { st with pc := target, halted := halted', steps := st.steps + 1 }
+
+/-- Hardware memory permission authority modeling MMU / `PROT_NONE` guard-page read/write checks. -/
+structure MemAuth where
+  canRead  : BitVec 64 → Bool
+  canWrite : BitVec 64 → Bool
+
+/-- Unrestricted memory permission authority (agrees identically with unguarded `stepInstrA64`). -/
+def MemAuth.allowAll : MemAuth :=
+  { canRead := fun _ => true, canWrite := fun _ => true }
+
+/-- Every byte in `[base, base + len)` is authorized for reading (`len` bytes). -/
+def MemReadableRange (auth : MemAuth) (base : BitVec 64) (len : Nat) : Prop :=
+  ∀ k : Nat, k < len → auth.canRead (base + BitVec.ofNat 64 k) = true
+
+/-- Every byte in `[base, base + len)` is authorized for writing (`len` bytes). -/
+def MemWritableRange (auth : MemAuth) (base : BitVec 64) (len : Nat) : Prop :=
+  ∀ k : Nat, k < len → auth.canWrite (base + BitVec.ofNat 64 k) = true
+
+/-- Executable check that all `len` bytes `[base, base + len)` are readable under `auth`. -/
+def canReadRangeBool (auth : MemAuth) (base : BitVec 64) : Nat → Bool
+  | 0 => true
+  | n + 1 => canReadRangeBool auth base n && auth.canRead (base + BitVec.ofNat 64 n)
+
+/-- Executable check that all `len` bytes `[base, base + len)` are writable under `auth`. -/
+def canWriteRangeBool (auth : MemAuth) (base : BitVec 64) : Nat → Bool
+  | 0 => true
+  | n + 1 => canWriteRangeBool auth base n && auth.canWrite (base + BitVec.ofNat 64 n)
+
+/-- Permission-checked ARM64 instruction step:
+    - `.ldrbU8` checks strictly 1 byte (`auth.canRead addr`);
+    - `.ldrU64` checks all 8 bytes (`canReadRangeBool auth addr 8`);
+    - `.strU64` checks all 8 bytes (`canWriteRangeBool auth addr 8`);
+    - non-memory instructions delegate directly to `stepInstrA64`. -/
+def stepInstrA64Auth (auth : MemAuth) (st : A64State) (instr : A64Instr) : Option A64State :=
+  match instr with
+  | .ldrbU8 _ rn uimm12 =>
+      let addr := readRegSp st.regs st.sp rn + BitVec.zeroExtend 64 uimm12
+      if auth.canRead addr then stepInstrA64 st instr else none
+  | .ldrU64 _ rn uimm12 =>
+      let addr := readRegSp st.regs st.sp rn + (BitVec.zeroExtend 64 uimm12 <<< 3)
+      if canReadRangeBool auth addr 8 then stepInstrA64 st instr else none
+  | .strU64 _ rn uimm12 =>
+      let addr := readRegSp st.regs st.sp rn + (BitVec.zeroExtend 64 uimm12 <<< 3)
+      if canWriteRangeBool auth addr 8 then stepInstrA64 st instr else none
+  | _ => stepInstrA64 st instr
+
+/-- Fetch-decode-execute one permission-checked ARM64 step from raw machine bytes. -/
+def stepOneA64Auth (auth : MemAuth) (bytes : List UInt8) (st : A64State) : Option A64State :=
+  if st.halted then some st
+  else
+    match fetchDecodeA64 bytes st.pc.toNat with
+    | some instr => stepInstrA64Auth auth st instr
+    | none => none
+
+/-- Bounded-fuel permission-checked ARM64 execution. -/
+def execA64Auth (auth : MemAuth) (bytes : List UInt8) : Nat → A64State → Option A64State
+  | 0, st => if st.halted then some st else none
+  | fuel + 1, st =>
+      if st.halted then some st
+      else
+        match stepOneA64Auth auth bytes st with
+        | some st' => execA64Auth auth bytes fuel st'
+        | none => none
+
+theorem stepInstrA64Auth_allowAll (st : A64State) (instr : A64Instr) :
+    stepInstrA64Auth MemAuth.allowAll st instr = stepInstrA64 st instr := by
+  cases instr <;> rfl
+
+theorem execA64Auth_step {auth : MemAuth} {bytes : List UInt8} {fuel : Nat} {st st' : A64State}
+    (hh : st.halted = false) (hstep : stepOneA64Auth auth bytes st = some st') :
+    execA64Auth auth bytes (fuel + 1) st = execA64Auth auth bytes fuel st' := by
+  simp [execA64Auth, hh, hstep]
+
+theorem execA64Auth_halted {auth : MemAuth} {bytes : List UInt8} {fuel : Nat} {st : A64State}
+    (hh : st.halted = true) :
+    execA64Auth auth bytes fuel st = some st := by
+  cases fuel <;> simp [execA64Auth, hh]
 
 /-- Fetch-decode-execute one ARM64 step from raw machine bytes. -/
 def stepOneA64 (bytes : List UInt8) (st : A64State) : Option A64State :=
@@ -658,6 +742,29 @@ def execA64 (bytes : List UInt8) : Nat → A64State → Option A64State
         match stepOneA64 bytes st with
         | some st' => execA64 bytes fuel st'
         | none => none
+
+theorem stepOneA64Auth_allowAll (bytes : List UInt8) (st : A64State) :
+    stepOneA64Auth MemAuth.allowAll bytes st = stepOneA64 bytes st := by
+  unfold stepOneA64Auth stepOneA64
+  by_cases hh : st.halted = true
+  · simp [hh]
+  · simp only [hh]
+    cases hdec : fetchDecodeA64 bytes st.pc.toNat with
+    | none => rfl
+    | some instr => exact stepInstrA64Auth_allowAll st instr
+
+theorem execA64Auth_allowAll (bytes : List UInt8) :
+    ∀ (fuel : Nat) (st : A64State),
+      execA64Auth MemAuth.allowAll bytes fuel st = execA64 bytes fuel st
+  | 0, _ => rfl
+  | fuel + 1, st => by
+      unfold execA64Auth execA64
+      by_cases hh : st.halted = true
+      · simp [hh]
+      · simp only [hh, stepOneA64Auth_allowAll]
+        cases stepOneA64 bytes st with
+        | none => rfl
+        | some st' => exact execA64Auth_allowAll bytes fuel st'
 
 /-- AAPCS64 ABI entry state (`pc = 0`, `x30 = retAddr`, arbitrary `sp`, `x0..x30`, `mem`). -/
 structure A64AbiInit where
@@ -688,6 +795,16 @@ def a64CalleeSavedPreserved (init : A64AbiInit) (post : A64State) : Prop :=
 /-- Execute an ARM64 machine-byte program under the AAPCS64 ABI with step budget `fuel`. -/
 def execA64Abi (bytes : List UInt8) (fuel : Nat) (init : A64AbiInit) : Option A64State :=
   execA64 bytes fuel (initA64State init)
+
+/-- Execute an ARM64 machine-byte program under the AAPCS64 ABI with hardware memory permission
+    authority `auth` and step budget `fuel`. -/
+def execA64AbiAuth (auth : MemAuth) (bytes : List UInt8) (fuel : Nat) (init : A64AbiInit) :
+    Option A64State :=
+  execA64Auth auth bytes fuel (initA64State init)
+
+theorem execA64AbiAuth_allowAll (bytes : List UInt8) (fuel : Nat) (init : A64AbiInit) :
+    execA64AbiAuth MemAuth.allowAll bytes fuel init = execA64Abi bytes fuel init :=
+  execA64Auth_allowAll bytes fuel (initA64State init)
 
 /-! ## 5. Static ARM64 Machine-Word Validator (Caller-Saved Leaf Discipline) -/
 
@@ -723,6 +840,7 @@ def instrPreservesCalleeSaved : A64Instr → Bool
   | .bCond _ _         => true
   | .cbz _ _           => true
   | .cbnz _ _          => true
+  | .ldrbU8 rt _ _     => isCallerSavedOrZr rt
   | .ldrU64 rt _ _     => isCallerSavedOrZr rt
   | .strU64 _ _ _      => true
   | .ret _             => true
@@ -1802,6 +1920,7 @@ def a64_isa_coverage_words : List UInt32 :=
     0x540000a8, -- b.hi #20
     0xb40000a3, -- cbz  x3, #20
     0xb5000083, -- cbnz x3, #16
+    0x39400021, -- ldrb w1, [x1, #0]
     0xf9400403, -- ldr  x3, [x0, #8]
     0xf9000803, -- str  x3, [x0, #16]
     0xd65f03c0  -- ret

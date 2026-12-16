@@ -627,12 +627,24 @@ const MAP_PRIVATE = 0x02;
 const MAP_ANONYMOUS = 0x20;
 
 let cachedLibc: ReturnType<typeof dlopen> | null = null;
+let cachedClearCacheLib: ReturnType<typeof dlopen> | null = null;
+let clearCacheProbed = false;
 
 export function isMmapFailedAddress(raw: bigint): boolean {
   return raw === 0n || raw === U64_MAX;
 }
 
+function assertSupportedLivePlatform(): void {
+  if (process.platform !== "linux") {
+    throw new NstoError(
+      "E_NSTO_UNSUPPORTED_PLATFORM",
+      `live NSTO mmap requires Linux (MAP_ANONYMOUS=0x20, libc.so.6); current platform is ${process.platform}`
+    );
+  }
+}
+
 function getLibcSyscalls() {
+  assertSupportedLivePlatform();
   if (!cachedLibc) {
     // Obtain ONLY libc's mmap/mprotect/munmap wrappers — NEVER dlopen any user artifact.
     cachedLibc = dlopen("libc.so.6", {
@@ -651,6 +663,35 @@ function getLibcSyscalls() {
     });
   }
   return cachedLibc;
+}
+
+function clearIcacheIfNeeded(rawAddr: bigint, mapSize: number): void {
+  if (process.arch === "x64" || process.arch === "ia32") {
+    return;
+  }
+  if (!clearCacheProbed) {
+    clearCacheProbed = true;
+    for (const libName of ["libgcc_s.so.1", "libc.so.6"]) {
+      try {
+        cachedClearCacheLib = dlopen(libName, {
+          __clear_cache: {
+            args: [FFIType.u64, FFIType.u64],
+            returns: FFIType.void,
+          },
+        });
+        break;
+      } catch {
+        // Try next candidate.
+      }
+    }
+  }
+  if (!cachedClearCacheLib) {
+    throw new NstoError(
+      "E_NSTO_ICACHE_FLUSH_UNAVAILABLE",
+      `non-x86 architecture ${process.arch} requires __clear_cache before mprotect(RX), but symbol was not found`
+    );
+  }
+  cachedClearCacheLib.symbols.__clear_cache(rawAddr, rawAddr + BigInt(mapSize));
 }
 
 class MappedNstoImage {
@@ -700,6 +741,14 @@ class MappedNstoImage {
     );
     view.set(rx, 0);
 
+    // Step 1.5: Flush I-cache on non-x86 architectures (e.g. arm64) before sealing RX.
+    try {
+      clearIcacheIfNeeded(raw, mapSize);
+    } catch (err) {
+      libc.symbols.munmap(raw, BigInt(mapSize));
+      throw err;
+    }
+
     // Step 2: Seal strictly to RX (`PROT_READ | PROT_EXEC`).
     const rc = libc.symbols.mprotect(raw, BigInt(mapSize), PROT_READ | PROT_EXEC) as number;
     if (rc !== 0) {
@@ -734,6 +783,7 @@ interface BaseTableSlot {
 export class ArtifactBaseTable {
   private readonly liveMmap: boolean;
   private readonly slots: BaseTableSlot[] = [];
+  private readonly retiredSlabs: MappedNstoImage[] = [];
   private closed = false;
   mmapAllocCount = 0;
   hotswapCount = 0;
@@ -744,6 +794,20 @@ export class ArtifactBaseTable {
 
   get artifactCount(): number {
     return this.slots.length;
+  }
+
+  get retiredSlabCount(): number {
+    return this.retiredSlabs.length;
+  }
+
+  retireOldSlabs(): number {
+    this.assertOpen();
+    const count = this.retiredSlabs.length;
+    for (const slab of this.retiredSlabs) {
+      slab.close();
+    }
+    this.retiredSlabs.length = 0;
+    return count;
   }
 
   private assertOpen(): void {
@@ -911,7 +975,9 @@ export class ArtifactBaseTable {
         mapped: newMapped,
       };
       if (oldMapped) {
-        oldMapped.close();
+        // Retain retired slab until explicit `retireOldSlabs()` / `close()` so live
+        // `CFunction` handles cannot UAF/SIGSEGV mid-flight.
+        this.retiredSlabs.push(oldMapped);
       }
     } else {
       const newBase = opts.syntheticBaseAddr ?? oldSlot.baseAddr + 0x00100000;
@@ -967,6 +1033,10 @@ export class ArtifactBaseTable {
           slot.mapped = null;
         }
       }
+      for (const slab of this.retiredSlabs) {
+        slab.close();
+      }
+      this.retiredSlabs.length = 0;
       this.slots.length = 0;
       this.closed = true;
     }

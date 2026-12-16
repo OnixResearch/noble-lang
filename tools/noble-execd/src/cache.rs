@@ -6,11 +6,16 @@
 //! Never overwrites a mismatched existing file.
 
 use std::io::Write as _;
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 
 const CACHE_FILE_MODE: u32 = 0o500;
 const TEMP_FILE_MODE: u32 = 0o600;
 const CACHE_DIR_MODE: u32 = 0o755;
+const STANDARD_FSVERITY_PATHS: &[&str] = &[
+    "/usr/bin/fsverity",
+    "/run/current-system/sw/bin/fsverity",
+    "/usr/sbin/fsverity",
+];
 
 /// Policy for optional Linux `fs-verity` sealing of cached immutable payloads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -98,9 +103,42 @@ pub struct PayloadStore {
     dir: std::path::PathBuf,
     daemon_uid: u32,
     fsverity_mode: FsVerityMode,
-    fsverity_bin: std::path::PathBuf,
+    fsverity_bin: Option<std::path::PathBuf>,
     verify_mode: VerifyMode,
     temp_seq: std::sync::atomic::AtomicU64,
+}
+
+fn validate_absolute_fsverity_bin(
+    path: &std::path::Path,
+) -> Result<std::path::PathBuf, crate::error::Failure> {
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(crate::error::Failure::new(
+            crate::error::E_USAGE,
+            format!(
+                "fsverity_bin `{}` must be an absolute path without `..` components (ambient $PATH lookup is forbidden)",
+                path.display()
+            ),
+        ));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn resolve_standard_fsverity_bin() -> Option<std::path::PathBuf> {
+    for candidate in STANDARD_FSVERITY_PATHS {
+        let p = std::path::Path::new(candidate);
+        if let Ok(meta) = std::fs::metadata(p) {
+            let mode = meta.mode();
+            if meta.file_type().is_file() && (mode & 0o111) != 0 && (mode & 0o002) == 0 {
+                return Some(p.to_path_buf());
+            }
+        }
+    }
+    None
 }
 
 impl PayloadStore {
@@ -110,6 +148,13 @@ impl PayloadStore {
         fsverity_bin: Option<std::path::PathBuf>,
         verify_mode: VerifyMode,
     ) -> Result<Self, crate::error::Failure> {
+        let resolved_fsverity_bin = match fsverity_bin {
+            Some(explicit) => Some(validate_absolute_fsverity_bin(&explicit)?),
+            None => match fsverity_mode {
+                FsVerityMode::Off => None,
+                FsVerityMode::Auto | FsVerityMode::Required => resolve_standard_fsverity_bin(),
+            },
+        };
         std::fs::create_dir_all(&dir).map_err(|e| io_err("creating cache dir", &dir, &e))?;
         let meta = std::fs::symlink_metadata(&dir).map_err(|e| io_err("stat cache dir", &dir, &e))?;
         if !meta.file_type().is_dir() {
@@ -126,7 +171,7 @@ impl PayloadStore {
             dir: canonical,
             daemon_uid,
             fsverity_mode,
-            fsverity_bin: fsverity_bin.unwrap_or_else(|| std::path::PathBuf::from("fsverity")),
+            fsverity_bin: resolved_fsverity_bin,
             verify_mode,
             temp_seq: std::sync::atomic::AtomicU64::new(0),
         })
@@ -261,7 +306,22 @@ impl PayloadStore {
         if self.fsverity_mode == FsVerityMode::Off {
             return Ok(false);
         }
-        match std::process::Command::new(&self.fsverity_bin).arg("enable").arg(path).output() {
+        let Some(ref bin) = self.fsverity_bin else {
+            return match self.fsverity_mode {
+                FsVerityMode::Required => Err(crate::error::Failure::new(
+                    crate::error::E_FSVERITY_REQUIRED,
+                    "fsverity binary not found at standard absolute system paths and no absolute --fsverity-bin provided",
+                )),
+                FsVerityMode::Auto | FsVerityMode::Off => Ok(false),
+            };
+        };
+        let validated_bin = validate_absolute_fsverity_bin(bin)?;
+        match std::process::Command::new(&validated_bin)
+            .env_clear()
+            .arg("enable")
+            .arg(path)
+            .output()
+        {
             Ok(out) if out.status.success() => Ok(true),
             Ok(out) if self.fsverity_mode == FsVerityMode::Required => Err(crate::error::Failure::new(
                 crate::error::E_FSVERITY_REQUIRED,
@@ -269,10 +329,46 @@ impl PayloadStore {
             )),
             Err(e) if self.fsverity_mode == FsVerityMode::Required => Err(crate::error::Failure::new(
                 crate::error::E_FSVERITY_REQUIRED,
-                format!("fsverity binary `{}` unavailable: {e}", self.fsverity_bin.display()),
+                format!("fsverity binary `{}` unavailable: {e}", validated_bin.display()),
             )),
             Ok(_) | Err(_) => Ok(false),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_relative_and_traversal_fsverity_bin_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-execd-cache-fsverity-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        for bad in [
+            std::path::PathBuf::from("fsverity"),
+            std::path::PathBuf::from("./fsverity"),
+            std::path::PathBuf::from("bin/fsverity"),
+            std::path::PathBuf::from("/usr/bin/../bin/fsverity"),
+        ] {
+            let err = PayloadStore::open(
+                dir.clone(),
+                FsVerityMode::Auto,
+                Some(bad.clone()),
+                VerifyMode::Rehash,
+            )
+            .err()
+            .expect("relative or traversal fsverity_bin MUST fail closed");
+            assert_eq!(
+                err.code(),
+                crate::error::E_USAGE,
+                "unexpected error code for `{}`: {err}",
+                bad.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

@@ -5,17 +5,87 @@
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 
-/// Linux `O_NOFOLLOW` flag (`0o400000` / `0x20000`) — refuses symlinks at open time.
-#[cfg(target_os = "linux")]
+// Exact OS/architecture `O_NOFOLLOW` bitmasks matching kernel UAPI headers:
+// - Linux aarch64/arm/powerpc/powerpc64:      0o100_000 (0x8000)
+// - Linux x86_64/x86/riscv/s390x/loongarch64: 0o400_000 (0x20000)
+// - macOS/iOS/BSD family:                     0x0100
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    )
+))]
+const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64",
+    ))
+))]
 const O_NOFOLLOW_FLAG: i32 = 0o400_000;
 
-/// Linux `O_NONBLOCK` flag (`0o4000` / `0x800`) — prevents blocking on FIFOs before `fstat`.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const O_NOFOLLOW_FLAG: i32 = 0x0100;
+
+#[cfg(not(any(
+    target_os = "linux",
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+)))]
+compile_error!(
+    "O_NOFOLLOW_FLAG is not defined for this target OS; refusing to compile without O_NOFOLLOW"
+);
+
+/// OS-specific `O_NONBLOCK` flag — prevents blocking on FIFOs before `fstat`.
 #[cfg(target_os = "linux")]
 const O_NONBLOCK_FLAG: i32 = 0o4_000;
 
-/// Linux `ELOOP` errno returned by `open(2)` when `O_NOFOLLOW` rejects a symlink.
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const O_NONBLOCK_FLAG: i32 = 0x0004;
+
+/// OS-specific `ELOOP` errno returned by `open(2)` when `O_NOFOLLOW` rejects a symlink.
 #[cfg(target_os = "linux")]
 const ELOOP_ERRNO: i32 = 40;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "dragonfly",
+    target_os = "openbsd",
+    target_os = "netbsd",
+))]
+const ELOOP_ERRNO: i32 = 62;
+
+/// Return the compile-time target-specific `O_NOFOLLOW | O_NONBLOCK` open flags.
+pub const fn nofollow_nonblock_flags() -> i32 {
+    O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG
+}
 
 /// Immutable inode metadata captured from the exact open descriptor that was read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +147,19 @@ pub fn read_regular_file_bounded(
     }
     let file = open_regular_nofollow(path, label)?;
     let stat = snapshot_file_stat(&file, label)?;
+    read_open_regular_file_bounded(file, stat, path, max_bytes, label, too_large_code)
+}
+
+/// Read at most `max_bytes` from an already-opened `O_NOFOLLOW | O_NONBLOCK` regular file
+/// whose `fstat` snapshot has already been validated (single-open, zero TOCTOU).
+pub fn read_open_regular_file_bounded(
+    file: std::fs::File,
+    stat: FileStatSnapshot,
+    path: &std::path::Path,
+    max_bytes: u64,
+    label: &str,
+    too_large_code: &'static str,
+) -> Result<BoundedFileRead, crate::error::Failure> {
     if stat.len > max_bytes {
         return Err(crate::error::Failure::new(
             too_large_code,
@@ -118,12 +201,8 @@ pub fn open_regular_nofollow(
 ) -> Result<std::fs::File, crate::error::Failure> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(target_os = "linux")]
-    {
-        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
-    }
+    opts.custom_flags(nofollow_nonblock_flags());
     opts.open(path).map_err(|e| {
-        #[cfg(target_os = "linux")]
         if e.raw_os_error() == Some(ELOOP_ERRNO) {
             return crate::error::Failure::new(
                 crate::error::E_SYMLINK_REJECTED,
@@ -162,4 +241,26 @@ pub fn current_process_uid() -> Result<u32, crate::error::Failure> {
         crate::error::Failure::new(crate::error::E_IO, format!("failed reading /proc/self uid: {e}"))
     })?;
     Ok(meta.uid())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nofollow_nonblock_flags_include_both_bits() {
+        let flags = nofollow_nonblock_flags();
+        assert_ne!(flags & O_NOFOLLOW_FLAG, 0);
+        assert_ne!(flags & O_NONBLOCK_FLAG, 0);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            assert_eq!(O_NOFOLLOW_FLAG, 0o400_000);
+            assert_eq!(O_NONBLOCK_FLAG, 0o4_000);
+        }
+        #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+        {
+            assert_eq!(O_NOFOLLOW_FLAG, 0o100_000);
+            assert_eq!(O_NONBLOCK_FLAG, 0o4_000);
+        }
+    }
 }

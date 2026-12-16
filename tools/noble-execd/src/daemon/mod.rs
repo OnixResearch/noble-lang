@@ -8,6 +8,10 @@ pub use server::{run_foreground, spawn, Handle};
 /// Hard upper bound on in-memory verified admission entries to prevent unbounded growth.
 pub const MAX_IN_MEMORY_ENTRIES: usize = 4096;
 
+/// Default total in-flight `.npkg` byte budget across all concurrent worker threads (256 MiB).
+/// Prevents 4 concurrent workers from spiking 4 x 256 MiB = 1 GiB simultaneously.
+pub const DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Explicit configuration for launching `noble-execd`.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -19,6 +23,11 @@ pub struct Config {
     pub fsverity_bin: Option<std::path::PathBuf>,
     pub cache_verify_mode: crate::cache::VerifyMode,
     pub socket_mode: u32,
+    /// Optional list of allowed root directories for admitted `.npkg` files.
+    /// When non-empty, every admitted `npkg_path` must reside under one of these canonical roots.
+    pub allowed_npkg_roots: Vec<std::path::PathBuf>,
+    /// Hard cap on total concurrent in-flight `.npkg` bytes being read/verified across workers.
+    pub max_in_flight_bytes: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -69,29 +78,153 @@ impl AdmissionIndex {
     }
 }
 
+/// RAII reservation guard for concurrent in-flight admission bytes.
+struct InFlightByteGuard<'a> {
+    counter: &'a std::sync::atomic::AtomicU64,
+    reserved: u64,
+}
+
+impl<'a> InFlightByteGuard<'a> {
+    fn try_acquire(
+        counter: &'a std::sync::atomic::AtomicU64,
+        limit: u64,
+        bytes: u64,
+    ) -> Result<Self, crate::error::Failure> {
+        let needed = bytes.max(1);
+        let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(needed) else {
+                return Err(crate::error::Failure::new(
+                    crate::error::E_CONCURRENCY_LIMIT,
+                    "daemon in-flight admission byte budget overflow",
+                ));
+            };
+            if next > limit {
+                return Err(crate::error::Failure::new(
+                    crate::error::E_CONCURRENCY_LIMIT,
+                    format!(
+                        "daemon in-flight admission byte budget exhausted ({current} + {needed} > {limit} B)"
+                    ),
+                ));
+            }
+            match counter.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    return Ok(Self {
+                        counter,
+                        reserved: needed,
+                    });
+                }
+                Err(observed) => current = observed,
+            }
+        }
+    }
+}
+
+impl Drop for InFlightByteGuard<'_> {
+    fn drop(&mut self) {
+        self.counter
+            .fetch_sub(self.reserved, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 /// Core shared daemon state handling RPC admission and cache accounting.
 pub struct State {
     pubkey: noble_pcc::pqc_lms::LmsPublicKey,
     pubkey_blake3: String,
     live_replay: Option<noble_witness_check::PackageSoLiveReplayConfig>,
     cache: crate::cache::PayloadStore,
+    allowed_npkg_roots: Vec<std::path::PathBuf>,
+    max_in_flight_bytes: u64,
+    in_flight_bytes: std::sync::atomic::AtomicU64,
     index: std::sync::Mutex<AdmissionIndex>,
+}
+
+fn canonicalize_allowed_roots(
+    roots: &[std::path::PathBuf],
+) -> Result<Vec<std::path::PathBuf>, crate::error::Failure> {
+    let mut canonical_roots = Vec::with_capacity(roots.len());
+    for root in roots {
+        if root.as_os_str().is_empty()
+            || !root.is_absolute()
+            || root
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(crate::error::Failure::new(
+                crate::error::E_USAGE,
+                format!(
+                    "allowed_npkg_root `{}` must be an absolute path without `..`",
+                    root.display()
+                ),
+            ));
+        }
+        let canon = std::fs::canonicalize(root).map_err(|e| {
+            crate::error::Failure::new(
+                crate::error::E_IO,
+                format!(
+                    "failed canonicalizing allowed_npkg_root `{}`: {e}",
+                    root.display()
+                ),
+            )
+        })?;
+        let meta = std::fs::metadata(&canon).map_err(|e| {
+            crate::error::Failure::new(
+                crate::error::E_IO,
+                format!("failed stat allowed_npkg_root `{}`: {e}", canon.display()),
+            )
+        })?;
+        if !meta.is_dir() {
+            return Err(crate::error::Failure::new(
+                crate::error::E_USAGE,
+                format!("allowed_npkg_root `{}` is not a directory", canon.display()),
+            ));
+        }
+        canonical_roots.push(canon);
+    }
+    Ok(canonical_roots)
 }
 
 impl State {
     pub fn new(config: &Config) -> Result<Self, crate::error::Failure> {
+        let Config {
+            socket_path: _,
+            cache_dir,
+            pubkey,
+            live_replay,
+            fsverity_mode,
+            fsverity_bin,
+            cache_verify_mode,
+            socket_mode: _,
+            allowed_npkg_roots,
+            max_in_flight_bytes,
+        } = config;
+        if *max_in_flight_bytes == 0 {
+            return Err(crate::error::Failure::new(
+                crate::error::E_USAGE,
+                "max_in_flight_bytes must be >= 1",
+            ));
+        }
+        let canonical_roots = canonicalize_allowed_roots(allowed_npkg_roots)?;
         let cache = crate::cache::PayloadStore::open(
-            config.cache_dir.clone(),
-            config.fsverity_mode,
-            config.fsverity_bin.clone(),
-            config.cache_verify_mode,
+            cache_dir.clone(),
+            *fsverity_mode,
+            fsverity_bin.clone(),
+            *cache_verify_mode,
         )?;
-        let pubkey_blake3 = blake3::hash(&config.pubkey.to_bytes()).to_hex().to_string();
+        let pubkey_blake3 = blake3::hash(&pubkey.to_bytes()).to_hex().to_string();
         Ok(Self {
-            pubkey: config.pubkey.clone(),
+            pubkey: pubkey.clone(),
             pubkey_blake3,
-            live_replay: config.live_replay.clone(),
+            live_replay: live_replay.clone(),
             cache,
+            allowed_npkg_roots: canonical_roots,
+            max_in_flight_bytes: *max_in_flight_bytes,
+            in_flight_bytes: std::sync::atomic::AtomicU64::new(0),
             index: std::sync::Mutex::new(AdmissionIndex::new()),
         })
     }
@@ -168,13 +301,104 @@ impl State {
         }
     }
 
+    fn validate_npkg_path(
+        &self,
+        npkg_path: &str,
+    ) -> Result<std::path::PathBuf, crate::error::Failure> {
+        let path = std::path::Path::new(npkg_path);
+        if npkg_path.is_empty()
+            || !path.is_absolute()
+            || path
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            return Err(crate::error::Failure::new(
+                crate::error::E_USAGE,
+                format!(
+                    "npkg_path `{npkg_path}` must be an absolute path without `..` traversal components"
+                ),
+            ));
+        }
+        if self.allowed_npkg_roots.is_empty() {
+            return Ok(path.to_path_buf());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(crate::error::Failure::new(
+                    crate::error::E_SYMLINK_REJECTED,
+                    format!(
+                        "npkg `{}` rejected: symlink not allowed (O_NOFOLLOW)",
+                        path.display()
+                    ),
+                ));
+            }
+        }
+        let Some(parent) = path.parent() else {
+            return Err(crate::error::Failure::new(
+                crate::error::E_PATH_NOT_ALLOWED,
+                format!("npkg_path `{npkg_path}` has no parent directory"),
+            ));
+        };
+        let Some(file_name) = path.file_name() else {
+            return Err(crate::error::Failure::new(
+                crate::error::E_PATH_NOT_ALLOWED,
+                format!("npkg_path `{npkg_path}` has no file name"),
+            ));
+        };
+        let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+            crate::error::Failure::new(
+                crate::error::E_PATH_NOT_ALLOWED,
+                format!(
+                    "failed canonicalizing npkg parent dir `{}`: {e}",
+                    parent.display()
+                ),
+            )
+        })?;
+        let candidate = canonical_parent.join(file_name);
+        if !self
+            .allowed_npkg_roots
+            .iter()
+            .any(|root| candidate.starts_with(root))
+        {
+            return Err(crate::error::Failure::new(
+                crate::error::E_PATH_NOT_ALLOWED,
+                format!(
+                    "npkg_path `{}` is outside configured allowed_npkg_roots",
+                    candidate.display()
+                ),
+            ));
+        }
+        Ok(candidate)
+    }
+
     fn admit_inner(
         &self,
         npkg_path: &str,
         kind: crate::admit::AdmissionKind,
     ) -> Result<crate::rpc::protocol::AdmitWirePayload, crate::error::Failure> {
-        let read = crate::io::read_regular_file_bounded(
-            std::path::Path::new(npkg_path),
+        let validated_path = self.validate_npkg_path(npkg_path)?;
+        let file = crate::io::open_regular_nofollow(&validated_path, "npkg")?;
+        let stat = crate::io::snapshot_file_stat(&file, "npkg")?;
+        if stat.len > noble_witness_check::npkg::NPKG_MAX_FILE_BYTES {
+            return Err(crate::error::Failure::new(
+                "E_NPKG_TOO_LARGE",
+                format!(
+                    "npkg `{}` size {} B exceeds {}-byte cap",
+                    validated_path.display(),
+                    stat.len,
+                    noble_witness_check::npkg::NPKG_MAX_FILE_BYTES
+                ),
+            ));
+        }
+        let _byte_budget_guard = InFlightByteGuard::try_acquire(
+            &self.in_flight_bytes,
+            self.max_in_flight_bytes,
+            stat.len,
+        )?;
+        let read = crate::io::read_open_regular_file_bounded(
+            file,
+            stat,
+            &validated_path,
             noble_witness_check::npkg::NPKG_MAX_FILE_BYTES,
             "npkg",
             "E_NPKG_TOO_LARGE",

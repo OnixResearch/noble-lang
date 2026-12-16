@@ -11,7 +11,10 @@ use crate::error::{
     E_SYMLINK_REJECTED, E_USAGE,
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const O_NOFOLLOW_FLAG: i32 = 0o100_000;
+
+#[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
 const O_NOFOLLOW_FLAG: i32 = 0o400_000;
 
 #[cfg(target_os = "linux")]
@@ -107,7 +110,7 @@ pub fn append_audit_entry_to_file(
     }
     #[cfg(target_os = "linux")]
     {
-        opts.custom_flags(O_NOFOLLOW_FLAG);
+        opts.custom_flags(O_NOFOLLOW_FLAG | O_NONBLOCK_FLAG);
     }
     let mut file = opts.open(path).map_err(|e| {
         #[cfg(target_os = "linux")]
@@ -154,6 +157,12 @@ pub fn append_audit_entry_to_file(
         FirewallError::new(
             E_IO,
             format!("failed flushing audit sink `{}`: {e}", path.display()),
+        )
+    })?;
+    file.sync_all().map_err(|e| {
+        FirewallError::new(
+            E_IO,
+            format!("failed fsync on audit sink `{}`: {e}", path.display()),
         )
     })?;
     Ok(())

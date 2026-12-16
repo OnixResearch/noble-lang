@@ -1262,7 +1262,7 @@ fn run_bwrap_stage(mut cmd: Command, seccomp_stdin: Stdio, cfg: BwrapStageConfig
                 .map_err(|_| fail_err(format!("Option B {stage_label} stdout reader panicked")))?
                 .map_err(|e| fail_err(format!("failed reading Option B {stage_label} stdout: {e}")))?;
             if stdout_truncated {
-                return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} diagnostic output exceeded strict bound of {max_stderr_bytes} bytes")));
+                return Err(ReleaseDenial::new("E_OPTB_SANDBOX_RESOURCE_LIMIT", format!("Option B {stage_label} diagnostic output exceeded strict bound of {max_stdout_bytes} bytes")));
             }
             if !status.success() {
                 let diag = format!("{}\n{}", String::from_utf8_lossy(&stdout_bytes), String::from_utf8_lossy(&stderr_bytes));
@@ -3742,8 +3742,28 @@ fn optb_extract_eq_sides(expr: &OptionBExprAst) -> Option<(&OptionBExprAst, &Opt
     (matches!(head, OptionBExprAst::Const(n) if n == "Eq") && args.len() == 3).then(|| (args[1], args[2]))
 }
 
+fn optb_ast_mentions_any_const(ast: &OptionBExprAst, targets: &[&str]) -> bool {
+    let mut stack = vec![ast];
+    while let Some(node) = stack.pop() {
+        match node {
+            OptionBExprAst::Const(n) => { if targets.contains(&n.as_str()) { return true; } }
+            OptionBExprAst::App(f, a) => { stack.push(f); stack.push(a); }
+            OptionBExprAst::Lam { ty, body } | OptionBExprAst::ForallE { ty, body } => { stack.push(ty); stack.push(body); }
+            OptionBExprAst::LetE { ty, val, body } => { stack.push(ty); stack.push(val); stack.push(body); }
+            OptionBExprAst::Proj { type_name: _, idx: _, struct_expr } => { stack.push(struct_expr); }
+            OptionBExprAst::BVar(_) | OptionBExprAst::Sort(_) | OptionBExprAst::NatVal(_) | OptionBExprAst::StrVal(_) => {}
+        }
+    }
+    false
+}
+
 /// Extract non-base constant IDs genuinely value-bound by a verified [`OptionBExpectedDefValue::CompanionTheoremAst`].
-fn extract_companion_value_bound_consts(ast: &OptionBExprAst, dag: &OptionBExportDag, authorized_base: &BTreeSet<u32>) -> BTreeSet<u32> {
+fn extract_companion_value_bound_consts(
+    ast: &OptionBExprAst,
+    expected_prop: &OptionBExprAst,
+    dag: &OptionBExportDag,
+    authorized_base: &BTreeSet<u32>,
+) -> BTreeSet<u32> {
     let mut bound = BTreeSet::new();
     let mut record = |name: &str| {
         if let Some(key) = dag.names.lookup_dotted(name) { if !authorized_base.contains(&key) { bound.insert(key); } }
@@ -3753,6 +3773,13 @@ fn extract_companion_value_bound_consts(ast: &OptionBExprAst, dag: &OptionBExpor
         else if let OptionBExprAst::Const(c) = rhs { if optb_ast_has_only_base_consts(lhs, dag, authorized_base) { record(c); } }
         return bound;
     }
+    if optb_ast_mentions_any_const(expected_prop, &["X86_64StoreWorldSem.swInclusiveStepBound", "X86_64CallLinkSem.LinkedCallee"]) {
+        return bound;
+    }
+    let nil_link = OptionBExprAst::App(
+        Box::new(OptionBExprAst::Const("List.nil".to_string())),
+        Box::new(OptionBExprAst::Const("X86_64CallLinkSem.LinkEntry".to_string())),
+    );
     let (head, args) = optb_app_spine(ast);
     if matches!(head, OptionBExprAst::Const(n) if n == "And") && args.len() == 2 {
         if let (Some((el, er)), Some((sl, sr))) = (optb_extract_eq_sides(args[0]), optb_extract_eq_sides(args[1])) {
@@ -3760,10 +3787,10 @@ fn extract_companion_value_bound_consts(ast: &OptionBExprAst, dag: &OptionBExpor
             let ((slh, sla), (srh, sra)) = (optb_app_spine(sl), optb_app_spine(sr));
             let is_eval = matches!(elh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.evalStoreWorldProg")
                 && matches!(erh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.evalStoreWorldProg")
-                && ela.len() == 7 && era.len() == 7 && ela[1..] == era[1..];
+                && ela.len() == 7 && era.len() == 7 && ela[1] == &nil_link && ela[1..] == era[1..];
             let is_step = matches!(slh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.swStepBound")
                 && matches!(srh, OptionBExprAst::Const(n) if n == "X86_64StoreWorldSem.swStepBound")
-                && sla.len() == 3 && sra.len() == 3 && sla[1..] == sra[1..];
+                && sla.len() == 3 && sra.len() == 3 && sla[1] == &nil_link && sla[1..] == sra[1..];
             if is_eval && is_step {
                 if let (OptionBExprAst::Const(c1), OptionBExprAst::Const(c2)) = (ela[0], sla[0]) {
                     if c1 == c2 && era[0] == sra[0] && optb_ast_has_only_base_consts(era[0], dag, authorized_base) { record(c1); }
@@ -4072,7 +4099,7 @@ pub(super) fn audit_parsed_dag(
                 check_prelude_deps(cthm.type_expr, name)?;
                 if let Some(k) = key_opt { value_bound_consts.insert(k); }
                 exact_def_val_ids.push((name.clone(), cthm.type_expr));
-                value_bound_consts.extend(extract_companion_value_bound_consts(ast, dag, &authorized_base));
+                value_bound_consts.extend(extract_companion_value_bound_consts(ast, expected_prop, dag, &authorized_base));
             }
             OptionBExpectedDefValue::BehavioralSpecAstDigest { expected_ast_blake3 } => {
                 let key = key_opt.ok_or_else(|| bind_err(format!("export DAG omits required behavioral spec declaration `{name}`")))?;

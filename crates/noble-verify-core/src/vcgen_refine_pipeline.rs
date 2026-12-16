@@ -1163,18 +1163,31 @@ fn parse_post_clause(
         });
     }
     if let Some(rest) = trimmed.strip_prefix("writes_only ") {
-        // Expected: `writes_only %out[0..%len)`
+        // Expected: `writes_only %out[0..%len)` where `%out` is the 2nd SysV parameter (`rsi`),
+        // matching the hardcoded 2-buffer calling convention of `VCGEN_OBLIGATION_PREAMBLE_LEAN`.
         let Some((buf_ident, range_raw)) = rest.trim().split_once('[') else {
             return Err(VcGenRefineError::new(
                 E_VCGEN_POST_UNPROVED,
                 format!("malformed `writes_only` `@post` clause `{clause}`"),
             ));
         };
-        if !param_gprs.contains_key(buf_ident.trim()) {
-            return Err(VcGenRefineError::new(
-                E_VCGEN_POST_UNPROVED,
-                format!("unknown buffer parameter `{}` in `writes_only` `@post` clause", buf_ident.trim()),
-            ));
+        let buf_key = buf_ident.trim();
+        match param_gprs.get(buf_key).copied() {
+            Some("rsi") => {}
+            Some(other_gpr) => {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_POST_UNPROVED,
+                    format!(
+                        "`writes_only` buffer parameter `{buf_key}` maps to `{other_gpr}`, but `VCGEN_OBLIGATION_PREAMBLE_LEAN` binds writable buffer strictly to `rsi`"
+                    ),
+                ));
+            }
+            None => {
+                return Err(VcGenRefineError::new(
+                    E_VCGEN_POST_UNPROVED,
+                    format!("unknown buffer parameter `{buf_key}` in `writes_only` `@post` clause"),
+                ));
+            }
         }
         let range_inner = range_raw.strip_suffix(')').ok_or_else(|| {
             VcGenRefineError::new(
@@ -1233,6 +1246,8 @@ fn fold_stmt_list(stmts: Vec<SwBreakStmtAst>) -> SwBreakStmtAst {
     acc
 }
 
+const MAX_SW_BREAK_DEPTH: usize = 32;
+
 fn parse_sw_break_block(
     lines: &[String],
     pos: &mut usize,
@@ -1240,7 +1255,14 @@ fn parse_sw_break_block(
     next_slot: &mut u64,
     ret_slot: &mut Option<u64>,
     is_top_level: bool,
+    depth: usize,
 ) -> Result<SwBreakStmtAst, VcGenRefineError> {
+    if depth > MAX_SW_BREAK_DEPTH {
+        return Err(VcGenRefineError::new(
+            E_VCGEN_SPEC_MISMATCH,
+            format!("NSSA block nesting depth exceeds maximum {MAX_SW_BREAK_DEPTH}"),
+        ));
+    }
     let mut stmts: Vec<SwBreakStmtAst> = Vec::new();
     let alloc_slot = |name: &str, slots: &mut BTreeMap<String, u64>, next_slot: &mut u64| -> Result<u64, VcGenRefineError> {
         if let Some(&existing) = slots.get(name) {
@@ -1311,7 +1333,15 @@ fn parse_sw_break_block(
             })?;
             let count = lookup_slot(count_name.trim(), slots)?;
             let iter = alloc_slot(iter_name, slots, next_slot)?;
-            let body = parse_sw_break_block(lines, pos, slots, next_slot, ret_slot, false)?;
+            let body = parse_sw_break_block(
+                lines,
+                pos,
+                slots,
+                next_slot,
+                ret_slot,
+                false,
+                depth.saturating_add(1),
+            )?;
             stmts.push(SwBreakStmtAst::ForLoop {
                 count,
                 iter,
@@ -1488,7 +1518,7 @@ fn compile_nssa_body_to_sw_break_prog(
     let mut next_slot = params.len() as u64;
     let mut pos = 0usize;
     let mut ret_slot: Option<u64> = None;
-    let body = parse_sw_break_block(body_lines, &mut pos, &mut slots, &mut next_slot, &mut ret_slot, true)?;
+    let body = parse_sw_break_block(body_lines, &mut pos, &mut slots, &mut next_slot, &mut ret_slot, true, 0)?;
     if pos != body_lines.len() {
         return Err(VcGenRefineError::new(
             E_VCGEN_SPEC_MISMATCH,
@@ -3299,5 +3329,49 @@ fn noble_mem_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {\n\
         let err2 = AnnotatedNssaSpec::parse(orphan_inv, bound, 0, 0)
             .expect_err("orphan @inv must fail closed");
         assert_eq!(err2.code, E_VCGEN_SPEC_MISMATCH);
+    }
+
+    #[test]
+    fn p2_9_rejects_writes_only_non_rsi_and_excessive_for_nesting_depth() {
+        let bound = LinearInsnBound::new(10, 4, 100).expect("valid bound");
+
+        // `writes_only %src[0..%len)` where `%src` is arg 0 (`rdi`, NOT `rsi`) MUST fail closed!
+        let bad_writes_only = "\
+@post writes_only %src[0..%len)
+@post ret == %len
+fn bad_wo(%src: i64, %dst: i64, %len: i64) -> i64 {
+  ret %len
+}
+";
+        let err = AnnotatedNssaSpec::parse(bad_writes_only, bound, 0, 0)
+            .expect_err("writes_only on non-rsi buffer param must fail closed");
+        assert_eq!(err.code, E_VCGEN_POST_UNPROVED);
+
+        // Deeply nested `for` blocks (> MAX_SW_BREAK_DEPTH = 32) MUST fail closed cleanly!
+        let mut lines: Vec<String> = Vec::new();
+        for i in 0..35usize {
+            lines.push(format!("for %i{i} in 0..%len {{"));
+        }
+        for _ in 0..35usize {
+            lines.push("}".to_string());
+        }
+        lines.push("ret %len".to_string());
+        lines.push("}".to_string());
+        let mut pos = 0usize;
+        let mut slots = BTreeMap::new();
+        slots.insert("%len".to_string(), 0u64);
+        let mut next_slot = 1u64;
+        let mut ret_slot = None;
+        let err_depth = super::parse_sw_break_block(
+            &lines,
+            &mut pos,
+            &mut slots,
+            &mut next_slot,
+            &mut ret_slot,
+            true,
+            0,
+        )
+        .expect_err("for-loop nesting > 32 must fail closed");
+        assert_eq!(err_depth.code, E_VCGEN_SPEC_MISMATCH);
     }
 }

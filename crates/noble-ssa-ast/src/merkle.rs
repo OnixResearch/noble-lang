@@ -129,8 +129,16 @@ pub struct StoreWorldMerkleNode {
 impl StoreWorldMerkleNode {
     pub fn verify_digest(&self) -> Result<(), AstError> {
         let Self {
-            schema, node_kind, merkle_blake3, entry_pre_blake3: _, body_blake3: _,
-            arity: _, num_slots: _, ret_slot: _, callee_edges: _, canonical_bytes_hex,
+            schema,
+            node_kind,
+            merkle_blake3,
+            entry_pre_blake3,
+            body_blake3,
+            arity,
+            num_slots,
+            ret_slot,
+            callee_edges,
+            canonical_bytes_hex,
             export_alias_side_table: _,
         } = self;
         if schema != MERKLE_SCHEMA {
@@ -140,6 +148,46 @@ impl StoreWorldMerkleNode {
             return Err(AstError::new("E_SW_MERKLE_KIND", format!("unexpected node_kind `{node_kind}` (expected `{SW_MERKLE_NODE_KIND}`)")));
         }
         let raw = decode_hex_bytes(canonical_bytes_hex)?;
+
+        let mut expected_header = Vec::with_capacity(128);
+        expected_header.extend_from_slice(MAGIC_HEADER);
+        expected_header.push(TAG_NODE_STORE_WORLD_V2);
+        expected_header.extend_from_slice(&SW_MERKLE_FORMAT_VERSION.to_le_bytes());
+        push_checked_u32(*arity, "arity", &mut expected_header)?;
+        push_checked_u32(*num_slots, "num_slots", &mut expected_header)?;
+        push_checked_u32(*ret_slot, "ret_slot", &mut expected_header)?;
+        expected_header.extend_from_slice(&entry_pre_blake3.to_bytes_32()?);
+        push_checked_u32(callee_edges.len(), "callee_edges.len", &mut expected_header)?;
+        for edge in callee_edges {
+            encode_merkle_edge(edge, &mut expected_header)?;
+        }
+        let expected_body_raw = body_blake3.to_bytes_32()?;
+        expected_header.extend_from_slice(&expected_body_raw);
+
+        if !raw.starts_with(&expected_header) {
+            return Err(AstError::new(
+                "E_SW_MERKLE_HEADER_MISMATCH",
+                "StoreWorldMerkleNode structured header fields disagree with canonical_bytes_hex",
+            ));
+        }
+        let body_slice = &raw[expected_header.len()..];
+        if body_slice.is_empty() {
+            return Err(AstError::new(
+                "E_SW_MERKLE_BODY_DIGEST_MISMATCH",
+                "StoreWorldMerkleNode canonical_bytes_hex has empty body slice",
+            ));
+        }
+        let recomputed_body = blake3_domain_raw(SW_MERKLE_BODY_DOMAIN, body_slice);
+        if recomputed_body != expected_body_raw {
+            return Err(AstError::new(
+                "E_SW_MERKLE_BODY_DIGEST_MISMATCH",
+                format!(
+                    "body_blake3 mismatch (recorded={body_blake3}, recomputed={})",
+                    encode_hex_bytes(&recomputed_body)
+                ),
+            ));
+        }
+
         let expected = encode_hex_bytes(&blake3_domain_raw(SW_MERKLE_V2_DOMAIN, &raw));
         if expected != merkle_blake3.as_str() {
             return Err(AstError::new(
@@ -643,7 +691,7 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
     let mut aliases = BTreeMap::new();
     aliases.insert(fn_name.clone(), merkle_blake3.clone());
 
-    Ok(StoreWorldMerkleNode {
+    let node = StoreWorldMerkleNode {
         schema: MERKLE_SCHEMA.to_string(), node_kind: SW_MERKLE_NODE_KIND.to_string(),
         merkle_blake3, entry_pre_blake3, body_blake3, arity: *arity, num_slots: *num_slots,
         ret_slot: *ret_slot, callee_edges, canonical_bytes_hex: encode_hex_bytes(&canonical_bytes),
@@ -651,5 +699,7 @@ pub fn hash_store_world_as_merkle_v2_with_alias(
             schema: EXPORT_ALIAS_SIDE_TABLE_SCHEMA.to_string(), root_export_alias: fn_name.clone(),
             aliases, callee_diagnostic_labels, source_path_hint: source_path_hint.map(ToOwned::to_owned),
         },
-    })
+    };
+    node.verify_digest()?;
+    Ok(node)
 }

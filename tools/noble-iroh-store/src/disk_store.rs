@@ -6,7 +6,11 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::PathBuf;
+use std::sync::atomic::{compiler_fence, Ordering};
 
 use iroh::{EndpointAddr, EndpointId, SecretKey};
 use serde::{Deserialize, Serialize};
@@ -37,31 +41,109 @@ pub const NODE_KEY_FILE_MODE: u32 = 0o600;
 const MAX_NODE_KEY_FILE_BYTES: usize = 128;
 const PEER_BOOK_SCHEMA: &str = "noble-world-peer-book/v1";
 
+struct ZeroizingBytes(Vec<u8>);
+
+impl Drop for ZeroizingBytes {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            *b = 0;
+        }
+        let _ = std::hint::black_box(self.0.as_slice());
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+struct ZeroizingKey([u8; 32]);
+
+impl Drop for ZeroizingKey {
+    fn drop(&mut self) {
+        for b in &mut self.0 {
+            *b = 0;
+        }
+        let _ = std::hint::black_box(&self.0);
+        compiler_fence(Ordering::SeqCst);
+    }
+}
+
+fn open_node_key_nofollow(key_path: &std::path::Path) -> Result<fs::File, std::io::Error> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(crate::fs_slot::o_nofollow_flag());
+    }
+    opts.open(key_path)
+}
+
+fn verify_node_key_fd_metadata(
+    file: &fs::File,
+    key_path: &std::path::Path,
+) -> Result<fs::Metadata, CoreError> {
+    let meta = file.metadata().map_err(|e| {
+        CoreError::Transport(format!("fstat node.key `{}`: {e}", key_path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(CoreError::Transport(format!(
+            "node.key `{}` must be a regular file",
+            key_path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let mode = meta.permissions().mode() & 0o777;
+        if (mode & 0o077) != 0 {
+            return Err(CoreError::Transport(format!(
+                "node.key `{}` has insecure permissions 0o{:03o} (group/other access forbidden; expected 0o600)",
+                key_path.display(),
+                mode
+            )));
+        }
+    }
+    Ok(meta)
+}
+
 /// Load the persistent `0o600` node identity key from `<data_dir>/node.key`,
 /// or create it atomically if absent so `EndpointId` is stable across restarts.
 pub fn load_or_create_node_secret_key(layout: &DataDirLayout) -> Result<SecretKey, CoreError> {
     verify_existing_dir_no_symlinks(layout.root_dir())?;
     let key_path = layout.node_key_path();
-    match fs::symlink_metadata(key_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_file() {
+    match open_node_key_nofollow(key_path) {
+        Ok(file) => {
+            let meta = verify_node_key_fd_metadata(&file, key_path)?;
+            if meta.len() > MAX_NODE_KEY_FILE_BYTES as u64 {
                 return Err(CoreError::Transport(format!(
-                    "node.key `{}` must be a non-symlink regular file",
+                    "node.key `{}` size {} exceeds cap {MAX_NODE_KEY_FILE_BYTES}",
+                    key_path.display(),
+                    meta.len()
+                )));
+            }
+            let mut raw = ZeroizingBytes(Vec::with_capacity(
+                usize::try_from(meta.len()).unwrap_or(MAX_NODE_KEY_FILE_BYTES),
+            ));
+            let cap = (MAX_NODE_KEY_FILE_BYTES as u64).saturating_add(1);
+            file.take(cap).read_to_end(&mut raw.0).map_err(|e| {
+                CoreError::Transport(format!("read node.key `{}`: {e}", key_path.display()))
+            })?;
+            if raw.0.len() > MAX_NODE_KEY_FILE_BYTES {
+                return Err(CoreError::Transport(format!(
+                    "node.key `{}` grew past {MAX_NODE_KEY_FILE_BYTES} bytes",
                     key_path.display()
                 )));
             }
-            let raw = read_regular_file_nofollow(key_path, MAX_NODE_KEY_FILE_BYTES)
-                .map_err(|e| map_read_err(key_path, e))?;
-            let text = std::str::from_utf8(&raw)
+            let text = std::str::from_utf8(&raw.0)
                 .map_err(|e| CoreError::Transport(format!("node.key invalid UTF-8: {e}")))?
                 .trim();
             let parsed = Blake3Hex32::parse_hex(text)
                 .map_err(|e| CoreError::Transport(format!("node.key invalid hex: {e}")))?;
-            Ok(SecretKey::from_bytes(parsed.as_bytes()))
+            let key_bytes = ZeroizingKey(*parsed.as_bytes());
+            Ok(SecretKey::from_bytes(&key_bytes.0))
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let key = SecretKey::generate();
-            let encoded = format!("{}\n", hex::encode(key.to_bytes()));
+            let raw_key = ZeroizingKey(key.to_bytes());
+            let mut encoded_str = hex::encode(raw_key.0);
+            encoded_str.push('\n');
+            let encoded = ZeroizingBytes(encoded_str.into_bytes());
             let seq = next_atomic_write_seq();
             let tmp_path = layout
                 .root_dir()
@@ -69,14 +151,21 @@ pub fn load_or_create_node_secret_key(layout: &DataDirLayout) -> Result<SecretKe
             atomic_write_via_nofollow_temp_mode(
                 &tmp_path,
                 key_path,
-                encoded.as_bytes(),
+                &encoded.0,
                 Some(NODE_KEY_FILE_MODE),
             )
             .map_err(CoreError::Transport)?;
+            let created_fd = open_node_key_nofollow(key_path).map_err(|err| {
+                CoreError::Transport(format!(
+                    "re-open created node.key `{}`: {err}",
+                    key_path.display()
+                ))
+            })?;
+            let _ = verify_node_key_fd_metadata(&created_fd, key_path)?;
             Ok(key)
         }
         Err(e) => Err(CoreError::Transport(format!(
-            "stat node.key `{}`: {e}",
+            "open node.key `{}` (O_NOFOLLOW): {e}",
             key_path.display()
         ))),
     }
@@ -550,6 +639,32 @@ mod tests {
         assert!(book.is_seed(&seed_a.id));
         assert!(!book.evict_non_seed_peer(&seed_a.id), "seed peers must never be evicted");
         assert!(book.len() <= MAX_PERSISTED_PEERS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn load_or_create_node_secret_key_rejects_world_or_group_readable_existing_key() {
+        let dir = temp_data_dir("node-key-perms");
+        let layout = DataDirLayout::open(dir.clone()).unwrap();
+        let _ = load_or_create_node_secret_key(&layout).unwrap();
+
+        for bad_mode in [0o644u32, 0o640u32, 0o604u32] {
+            fs::set_permissions(layout.node_key_path(), fs::Permissions::from_mode(bad_mode))
+                .unwrap();
+            let err = load_or_create_node_secret_key(&layout)
+                .expect_err("insecure node.key permissions MUST fail closed");
+            assert!(
+                err.to_string().contains("insecure permissions"),
+                "expected insecure permissions error for mode 0o{:03o}, got: {err}",
+                bad_mode
+            );
+        }
+
+        // Restoring 0o600 succeeds cleanly.
+        fs::set_permissions(layout.node_key_path(), fs::Permissions::from_mode(0o600)).unwrap();
+        let _ = load_or_create_node_secret_key(&layout).expect("0o600 key must load");
 
         let _ = fs::remove_dir_all(&dir);
     }

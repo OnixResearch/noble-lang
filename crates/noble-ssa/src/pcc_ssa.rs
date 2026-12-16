@@ -12,6 +12,9 @@ pub use noble_ssa_ast::pcc_types::{
     validate_carrier_ssa_ident, PccElfError, MAX_PCC_SSA_BYTES, PCC_SSA_DOMAIN, PCC_TEXT_DOMAIN,
 };
 
+/// Maximum control-flow nesting depth permitted by `PccMemSsaParser`.
+pub const MAX_PCC_NESTING_DEPTH: usize = 64;
+
 pub fn pcc_elf_error_to_verify_json(
     err: &PccElfError,
     fn_name: &str,
@@ -1137,7 +1140,17 @@ impl<'a> PccMemSsaParser<'a> {
         env: &BTreeMap<String, usize>,
         slices: &BTreeMap<String, SliceBinding>,
         dst_id: Option<usize>,
+        depth: usize,
     ) -> Result<PccMemStmt, PccElfError> {
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_PCC_NESTING_DEPTH {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_NESTING_LIMIT",
+                format!(
+                    "`iterate` nesting depth ({next_depth}) exceeds MAX_PCC_NESTING_DEPTH ({MAX_PCC_NESTING_DEPTH})"
+                ),
+            ));
+        }
         self.expect("iterate")?;
         let count_raw = self.parse_operand()?;
         let bound = self.resolve_operand(&count_raw, env)?;
@@ -1198,7 +1211,7 @@ impl<'a> PccMemSsaParser<'a> {
                     "`iterate` binding result requires an accumulator argument",
                 ));
             }
-            let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue)?;
+            let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue, next_depth)?;
             Ok(PccMemStmt::ForLoop {
                 iter_var,
                 bound,
@@ -1214,7 +1227,8 @@ impl<'a> PccMemSsaParser<'a> {
                     "`iterate` with accumulator must bind its result to `%dst = iterate ...`",
                 )
             })?;
-            let (body, yield_op) = self.parse_block(&body_env, slices, BlockEnd::Yield)?;
+            let (body, yield_op) =
+                self.parse_block(&body_env, slices, BlockEnd::Yield, next_depth)?;
             let y = yield_op.ok_or_else(|| {
                 PccElfError::new("E_PCC_SSA_PARSE", "missing `yield` in `iterate` body")
             })?;
@@ -1243,7 +1257,17 @@ impl<'a> PccMemSsaParser<'a> {
         &mut self,
         env: &BTreeMap<String, usize>,
         slices: &BTreeMap<String, SliceBinding>,
+        depth: usize,
     ) -> Result<PccMemStmt, PccElfError> {
+        let next_depth = depth.saturating_add(1);
+        if next_depth > MAX_PCC_NESTING_DEPTH {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_NESTING_LIMIT",
+                format!(
+                    "`for` nesting depth ({next_depth}) exceeds MAX_PCC_NESTING_DEPTH ({MAX_PCC_NESTING_DEPTH})"
+                ),
+            ));
+        }
         // Supports `for %i = 0 .. %n { ... }`
         self.expect("for")?;
         let iter_name = self.next()?;
@@ -1277,7 +1301,7 @@ impl<'a> PccMemSsaParser<'a> {
             }),
         );
         self.has_loop = true;
-        let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue)?;
+        let (body, _) = self.parse_block(&body_env, slices, BlockEnd::NoValue, next_depth)?;
         Ok(PccMemStmt::ForLoop {
             iter_var,
             bound,
@@ -1288,12 +1312,363 @@ impl<'a> PccMemSsaParser<'a> {
         })
     }
 
+    #[inline(never)]
+    fn parse_store_stmt(
+        &mut self,
+        env: &BTreeMap<String, usize>,
+        slices: &BTreeMap<String, SliceBinding>,
+        stmts: &mut Vec<PccMemStmt>,
+    ) -> Result<(), PccElfError> {
+        let op = self.next()?;
+        match op.as_str() {
+            "buf.store.u8" | "buf.store" => {
+                let is_u8 = op == "buf.store.u8";
+                let buf_name = self.next()?;
+                let buf_id = self.resolve_buf(&buf_name, is_u8)?;
+                self.expect(",")?;
+                let idx_raw = self.parse_operand()?;
+                let idx = self.resolve_operand(&idx_raw, env)?;
+                self.expect(",")?;
+                let val_raw = self.parse_operand()?;
+                let val = self.resolve_operand(&val_raw, env)?;
+                self.record_buf_access(buf_id, true, &idx)?;
+                let stmt = if is_u8 {
+                    PccMemStmt::BufStoreU8 {
+                        base: PccMemOperand::Var(buf_id),
+                        idx,
+                        val,
+                    }
+                } else {
+                    PccMemStmt::BufStore {
+                        base: PccMemOperand::Var(buf_id),
+                        idx,
+                        val,
+                    }
+                };
+                stmts.push(stmt);
+                Ok(())
+            }
+            "slice.store.u8" | "slice.store" => {
+                let is_u8 = op == "slice.store.u8";
+                let slice_name = self.next()?;
+                let sb = Self::resolve_slice(slices, &slice_name, is_u8)?;
+                self.expect(",")?;
+                let idx_raw = self.parse_operand()?;
+                let idx = self.resolve_operand(&idx_raw, env)?;
+                self.expect(",")?;
+                let val_raw = self.parse_operand()?;
+                let val = self.resolve_operand(&val_raw, env)?;
+                self.record_slice_access(&sb, true, &idx)?;
+                let stmt = if is_u8 {
+                    PccMemStmt::SliceStoreU8 {
+                        base: sb.base,
+                        len: sb.len,
+                        idx,
+                        val,
+                    }
+                } else {
+                    PccMemStmt::SliceStore {
+                        base: sb.base,
+                        len: sb.len,
+                        idx,
+                        val,
+                    }
+                };
+                stmts.push(stmt);
+                Ok(())
+            }
+            other => Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                format!("unexpected store op `{other}`"),
+            )),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_non_control_assign(
+        &mut self,
+        dst: String,
+        env: &mut BTreeMap<String, usize>,
+        slices: &mut BTreeMap<String, SliceBinding>,
+        stmts: &mut Vec<PccMemStmt>,
+    ) -> Result<(), PccElfError> {
+        match self.peek() {
+            Some("slice.view.u8") | Some("slice.view") => {
+                let op = self.next()?;
+                let is_u8 = op == "slice.view.u8";
+                let buf_name = self.next()?;
+                let buf_id = self.resolve_buf(&buf_name, is_u8)?;
+                self.expect(",")?;
+                let off_raw = self.parse_operand()?;
+                let off = self.resolve_operand(&off_raw, env)?;
+                let const_offset_elems = match self.bounded_idx_of_operand(&off) {
+                    Some(BoundedIdxKind::Const { value, wrapped }) => (value, wrapped),
+                    Some(_) | None => {
+                        return Err(PccElfError::new(
+                            "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
+                            format!(
+                                "`{op}` on buffer `{buf_name}` requires a statically constant base offset (dynamic or unprovable base offset is rejected fail-closed)"
+                            ),
+                        ));
+                    }
+                };
+                self.expect(",")?;
+                let len_raw = self.parse_operand()?;
+                let len = self.resolve_operand(&len_raw, env)?;
+                let off_is_neg = (const_offset_elems.0 as i64) < 0;
+                let len_const_i64 = match self.bounded_idx_of_operand(&len) {
+                    Some(BoundedIdxKind::Const { value, wrapped: _ }) => Some(value as i64),
+                    Some(_) | None => None,
+                };
+                let (safe_base, safe_len, len_needs_nonneg_clamp) =
+                    if off_is_neg || matches!(len_const_i64, Some(k) if k < 0) {
+                        (PccMemOperand::Var(buf_id), PccMemOperand::Imm(0), false)
+                    } else {
+                        let base_op = match off {
+                            PccMemOperand::Imm(0) => PccMemOperand::Var(buf_id),
+                            _ => {
+                                let byte_off = if is_u8 {
+                                    off
+                                } else {
+                                    let sh_id = self.alloc_synth_id();
+                                    stmts.push(PccMemStmt::Bin {
+                                        dst: sh_id,
+                                        op: PccMemBinOp::Shl,
+                                        lhs: off,
+                                        rhs: PccMemOperand::Imm(3),
+                                    });
+                                    PccMemOperand::Var(sh_id)
+                                };
+                                let ptr_id = self.alloc_synth_id();
+                                stmts.push(PccMemStmt::Bin {
+                                    dst: ptr_id,
+                                    op: PccMemBinOp::Add,
+                                    lhs: PccMemOperand::Var(buf_id),
+                                    rhs: byte_off,
+                                });
+                                PccMemOperand::Var(ptr_id)
+                            }
+                        };
+                        match len_const_i64 {
+                            Some(_) => (base_op, len, false),
+                            None => (base_op, len, true),
+                        }
+                    };
+                validate_carrier_ssa_ident(&dst)?;
+                if !self.defined.insert(dst.clone()) {
+                    return Err(PccElfError::new(
+                        "E_PCC_SSA_PARSE",
+                        format!("slice binding `{dst}` defined more than once"),
+                    ));
+                }
+                slices.insert(
+                    dst,
+                    SliceBinding {
+                        base: safe_base,
+                        len: safe_len,
+                        param_id: Some(buf_id),
+                        is_u8,
+                        const_offset_elems,
+                        len_needs_nonneg_clamp,
+                    },
+                );
+                Ok(())
+            }
+            Some("slice.len.u8") | Some("slice.len") => {
+                let op = self.next()?;
+                let is_u8 = op == "slice.len.u8";
+                let dst_id = self.define_var(&dst)?;
+                let slice_name = self.next()?;
+                let sb = Self::resolve_slice(slices, &slice_name, is_u8)?;
+                if sb.len_needs_nonneg_clamp {
+                    let neg_id = self.alloc_synth_id();
+                    stmts.push(PccMemStmt::Bin {
+                        dst: neg_id,
+                        op: PccMemBinOp::Lt,
+                        lhs: sb.len.clone(),
+                        rhs: PccMemOperand::Imm(0),
+                    });
+                    stmts.push(PccMemStmt::Ite {
+                        dst: dst_id,
+                        cond: PccMemOperand::Var(neg_id),
+                        then_stmts: Vec::new(),
+                        then_yield: PccMemOperand::Imm(0),
+                        else_stmts: Vec::new(),
+                        else_yield: sb.len,
+                    });
+                } else {
+                    let len_kind = eval_bounded_binop(
+                        PccMemBinOp::Add,
+                        self.bounded_idx_of_operand(&sb.len),
+                        Some(BoundedIdxKind::Const {
+                            value: 0,
+                            wrapped: false,
+                        }),
+                    );
+                    self.record_bounded_val(dst_id, len_kind);
+                    stmts.push(PccMemStmt::Bin {
+                        dst: dst_id,
+                        op: PccMemBinOp::Add,
+                        lhs: sb.len,
+                        rhs: PccMemOperand::Imm(0),
+                    });
+                }
+                env.insert(dst, dst_id);
+                Ok(())
+            }
+            Some("buf.load.u8") | Some("buf.load") => {
+                let op = self.next()?;
+                let is_u8 = op == "buf.load.u8";
+                let dst_id = self.define_var(&dst)?;
+                let buf_name = self.next()?;
+                let buf_id = self.resolve_buf(&buf_name, is_u8)?;
+                self.expect(",")?;
+                let idx_raw = self.parse_operand()?;
+                let idx = self.resolve_operand(&idx_raw, env)?;
+                self.record_buf_access(buf_id, false, &idx)?;
+                let stmt = if is_u8 {
+                    PccMemStmt::BufLoadU8 {
+                        dst: dst_id,
+                        base: PccMemOperand::Var(buf_id),
+                        idx,
+                    }
+                } else {
+                    PccMemStmt::BufLoad {
+                        dst: dst_id,
+                        base: PccMemOperand::Var(buf_id),
+                        idx,
+                    }
+                };
+                stmts.push(stmt);
+                env.insert(dst, dst_id);
+                Ok(())
+            }
+            Some("slice.load.u8") | Some("slice.load") => {
+                let op = self.next()?;
+                let is_u8 = op == "slice.load.u8";
+                let dst_id = self.define_var(&dst)?;
+                let slice_name = self.next()?;
+                let sb = Self::resolve_slice(slices, &slice_name, is_u8)?;
+                self.expect(",")?;
+                let idx_raw = self.parse_operand()?;
+                let idx = self.resolve_operand(&idx_raw, env)?;
+                self.record_slice_access(&sb, false, &idx)?;
+                let stmt = if is_u8 {
+                    PccMemStmt::SliceLoadU8 {
+                        dst: dst_id,
+                        base: sb.base,
+                        len: sb.len,
+                        idx,
+                    }
+                } else {
+                    PccMemStmt::SliceLoad {
+                        dst: dst_id,
+                        base: sb.base,
+                        len: sb.len,
+                        idx,
+                    }
+                };
+                stmts.push(stmt);
+                env.insert(dst, dst_id);
+                Ok(())
+            }
+            Some(_) => {
+                let dst_id = self.define_var(&dst)?;
+                let op = self.next()?;
+                let mut args = vec![self.parse_operand()?];
+                while self.peek() == Some(",") {
+                    self.next()?;
+                    args.push(self.parse_operand()?);
+                }
+                let stmt = match (op.as_str(), args.as_slice()) {
+                    ("i64.neg", [a]) => {
+                        let arg = self.resolve_operand(a, env)?;
+                        if let Some(BoundedIdxKind::Const { value, wrapped }) =
+                            self.bounded_idx_of_operand(&arg)
+                        {
+                            self.record_bounded_val(
+                                dst_id,
+                                Some(BoundedIdxKind::Const {
+                                    value: 0u64.wrapping_sub(value),
+                                    wrapped: wrapped || value != 0,
+                                }),
+                            );
+                        }
+                        PccMemStmt::Neg { dst: dst_id, arg }
+                    }
+                    (
+                        bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor"
+                        | "i64.and" | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt"
+                        | "i64.eq" | "i64.ne" | "i64.le" | "i64.gt" | "i64.ge"),
+                        [a, b],
+                    ) => {
+                        let bin_op = match bin_name {
+                            "i64.add" => PccMemBinOp::Add,
+                            "i64.sub" => PccMemBinOp::Sub,
+                            "i64.mul" => PccMemBinOp::Mul,
+                            "i64.xor" => PccMemBinOp::Xor,
+                            "i64.and" => PccMemBinOp::And,
+                            "i64.or" => PccMemBinOp::Or,
+                            "i64.shl" => PccMemBinOp::Shl,
+                            "i64.shr" => PccMemBinOp::Shr,
+                            "i64.lt" => PccMemBinOp::Lt,
+                            "i64.eq" => PccMemBinOp::Eq,
+                            "i64.ne" => PccMemBinOp::Ne,
+                            "i64.le" => PccMemBinOp::Le,
+                            "i64.gt" => PccMemBinOp::Gt,
+                            _ => PccMemBinOp::Ge,
+                        };
+                        let lhs = self.resolve_operand(a, env)?;
+                        let rhs = self.resolve_operand(b, env)?;
+                        let folded = eval_bounded_binop(
+                            bin_op,
+                            self.bounded_idx_of_operand(&lhs),
+                            self.bounded_idx_of_operand(&rhs),
+                        );
+                        self.record_bounded_val(dst_id, folded);
+                        PccMemStmt::Bin {
+                            dst: dst_id,
+                            op: bin_op,
+                            lhs,
+                            rhs,
+                        }
+                    }
+                    _ => {
+                        return Err(PccElfError::new(
+                            "E_PCC_UNSUPPORTED_SSA",
+                            format!(
+                                "unsupported noble-ssa memory op `{op}` with {} arg(s)",
+                                args.len()
+                            ),
+                        ));
+                    }
+                };
+                stmts.push(stmt);
+                env.insert(dst, dst_id);
+                Ok(())
+            }
+            None => Err(PccElfError::new(
+                "E_PCC_SSA_PARSE",
+                "unexpected EOF after `=`",
+            )),
+        }
+    }
+
     fn parse_block(
         &mut self,
         parent_env: &BTreeMap<String, usize>,
         parent_slices: &BTreeMap<String, SliceBinding>,
         end_mode: BlockEnd,
+        depth: usize,
     ) -> Result<(Vec<PccMemStmt>, Option<PccMemOperand>), PccElfError> {
+        if depth > MAX_PCC_NESTING_DEPTH {
+            return Err(PccElfError::new(
+                "E_PCC_SSA_NESTING_LIMIT",
+                format!(
+                    "block nesting depth ({depth}) exceeds MAX_PCC_NESTING_DEPTH ({MAX_PCC_NESTING_DEPTH})"
+                ),
+            ));
+        }
         self.expect("{")?;
         let mut env = parent_env.clone();
         let mut slices = parent_slices.clone();
@@ -1335,302 +1710,32 @@ impl<'a> PccMemSsaParser<'a> {
                     self.expect("}")?;
                     break;
                 }
-                Some("buf.store.u8") => {
-                    self.next()?;
-                    let buf_name = self.next()?;
-                    let buf_id = self.resolve_buf(&buf_name, true)?;
-                    self.expect(",")?;
-                    let idx_raw = self.parse_operand()?;
-                    let idx = self.resolve_operand(&idx_raw, &env)?;
-                    self.expect(",")?;
-                    let val_raw = self.parse_operand()?;
-                    let val = self.resolve_operand(&val_raw, &env)?;
-                    self.record_buf_access(buf_id, true, &idx)?;
-                    stmts.push(PccMemStmt::BufStoreU8 {
-                        base: PccMemOperand::Var(buf_id),
-                        idx,
-                        val,
-                    });
-                }
-                Some("buf.store") => {
-                    self.next()?;
-                    let buf_name = self.next()?;
-                    let buf_id = self.resolve_buf(&buf_name, false)?;
-                    self.expect(",")?;
-                    let idx_raw = self.parse_operand()?;
-                    let idx = self.resolve_operand(&idx_raw, &env)?;
-                    self.expect(",")?;
-                    let val_raw = self.parse_operand()?;
-                    let val = self.resolve_operand(&val_raw, &env)?;
-                    self.record_buf_access(buf_id, true, &idx)?;
-                    stmts.push(PccMemStmt::BufStore {
-                        base: PccMemOperand::Var(buf_id),
-                        idx,
-                        val,
-                    });
-                }
-                Some("slice.store.u8") => {
-                    self.next()?;
-                    let slice_name = self.next()?;
-                    let sb = Self::resolve_slice(&slices, &slice_name, true)?;
-                    self.expect(",")?;
-                    let idx_raw = self.parse_operand()?;
-                    let idx = self.resolve_operand(&idx_raw, &env)?;
-                    self.expect(",")?;
-                    let val_raw = self.parse_operand()?;
-                    let val = self.resolve_operand(&val_raw, &env)?;
-                    self.record_slice_access(&sb, true, &idx)?;
-                    stmts.push(PccMemStmt::SliceStoreU8 {
-                        base: sb.base,
-                        len: sb.len,
-                        idx,
-                        val,
-                    });
-                }
-                Some("slice.store") => {
-                    self.next()?;
-                    let slice_name = self.next()?;
-                    let sb = Self::resolve_slice(&slices, &slice_name, false)?;
-                    self.expect(",")?;
-                    let idx_raw = self.parse_operand()?;
-                    let idx = self.resolve_operand(&idx_raw, &env)?;
-                    self.expect(",")?;
-                    let val_raw = self.parse_operand()?;
-                    let val = self.resolve_operand(&val_raw, &env)?;
-                    self.record_slice_access(&sb, true, &idx)?;
-                    stmts.push(PccMemStmt::SliceStore {
-                        base: sb.base,
-                        len: sb.len,
-                        idx,
-                        val,
-                    });
+                Some("buf.store.u8" | "buf.store" | "slice.store.u8" | "slice.store") => {
+                    self.parse_store_stmt(&env, &slices, &mut stmts)?;
                 }
                 Some("iterate") => {
-                    let loop_stmt = self.parse_iterate_stmt(&env, &slices, None)?;
+                    let loop_stmt = self.parse_iterate_stmt(&env, &slices, None, depth)?;
                     stmts.push(loop_stmt);
                 }
                 Some("for") => {
-                    let loop_stmt = self.parse_for_stmt(&env, &slices)?;
+                    let loop_stmt = self.parse_for_stmt(&env, &slices, depth)?;
                     stmts.push(loop_stmt);
                 }
                 Some(tok) if tok.starts_with('%') => {
                     let dst = self.next()?;
                     self.expect("=")?;
                     match self.peek() {
-                        Some("slice.view.u8") | Some("slice.view") => {
-                            let op = self.next()?;
-                            let is_u8 = op == "slice.view.u8";
-                            let buf_name = self.next()?;
-                            let buf_id = self.resolve_buf(&buf_name, is_u8)?;
-                            self.expect(",")?;
-                            let off_raw = self.parse_operand()?;
-                            let off = self.resolve_operand(&off_raw, &env)?;
-                            let const_offset_elems = match self.bounded_idx_of_operand(&off) {
-                                Some(BoundedIdxKind::Const { value, wrapped }) => (value, wrapped),
-                                Some(_) | None => {
-                                    return Err(PccElfError::new(
-                                        "E_PCC_MEM_UNBOUNDED_INDEX_EXPR",
-                                        format!(
-                                            "`{op}` on buffer `{buf_name}` requires a statically constant base offset (dynamic or unprovable base offset is rejected fail-closed)"
-                                        ),
-                                    ));
-                                }
-                            };
-                            self.expect(",")?;
-                            let len_raw = self.parse_operand()?;
-                            let len = self.resolve_operand(&len_raw, &env)?;
-                            let off_is_neg = (const_offset_elems.0 as i64) < 0;
-                            let len_const_i64 = match self.bounded_idx_of_operand(&len) {
-                                Some(BoundedIdxKind::Const { value, wrapped: _ }) => {
-                                    Some(value as i64)
-                                }
-                                Some(_) | None => None,
-                            };
-                            let (safe_base, safe_len, len_needs_nonneg_clamp) = if off_is_neg
-                                || matches!(len_const_i64, Some(k) if k < 0)
-                            {
-                                // R42-P1-E: Match `nssa_module.rs` fail-closed sanitization:
-                                // `bad_view = (off <s 0) || (len <s 0)` clamps `(off, len) -> (0, 0)`.
-                                // `const_offset_elems` is STILL recorded on `SliceBinding` so
-                                // `record_slice_access` retains overflow detection (`r37_slice_const_over`).
-                                (PccMemOperand::Var(buf_id), PccMemOperand::Imm(0), false)
-                            } else {
-                                let base_op = match off {
-                                    PccMemOperand::Imm(0) => PccMemOperand::Var(buf_id),
-                                    _ => {
-                                        let byte_off = if is_u8 {
-                                            off
-                                        } else {
-                                            let sh_id = self.alloc_synth_id();
-                                            stmts.push(PccMemStmt::Bin {
-                                                dst: sh_id,
-                                                op: PccMemBinOp::Shl,
-                                                lhs: off,
-                                                rhs: PccMemOperand::Imm(3),
-                                            });
-                                            PccMemOperand::Var(sh_id)
-                                        };
-                                        let ptr_id = self.alloc_synth_id();
-                                        stmts.push(PccMemStmt::Bin {
-                                            dst: ptr_id,
-                                            op: PccMemBinOp::Add,
-                                            lhs: PccMemOperand::Var(buf_id),
-                                            rhs: byte_off,
-                                        });
-                                        PccMemOperand::Var(ptr_id)
-                                    }
-                                };
-                                match len_const_i64 {
-                                    Some(_) => (base_op, len, false),
-                                    None => {
-                                        // R42-P1-E: `off >=s 0` and `len` is dynamic:
-                                        // - `slice.load*`/`slice.store*` check `0 <=s idx && idx <s len`,
-                                        //   which is already identically false whenever `len <s 0`
-                                        //   (matching `len = 0` with zero preamble statements, preserving
-                                        //   certified kernel recognizers like `fnv1a_hash_u8_slice`).
-                                        // - `slice.len*` emits `Lt(len, 0)` + `Ite(neg, 0, len)` when
-                                        //   `len_needs_nonneg_clamp` is true, matching `nssa_module.rs`
-                                        //   for all 64-bit values!
-                                        (base_op, len, true)
-                                    }
-                                }
-                            };
-                            validate_carrier_ssa_ident(&dst)?;
-                            if !self.defined.insert(dst.clone()) {
-                                return Err(PccElfError::new(
-                                    "E_PCC_SSA_PARSE",
-                                    format!("slice binding `{dst}` defined more than once"),
-                                ));
-                            }
-                            slices.insert(
-                                dst,
-                                SliceBinding {
-                                    base: safe_base,
-                                    len: safe_len,
-                                    param_id: Some(buf_id),
-                                    is_u8,
-                                    const_offset_elems,
-                                    len_needs_nonneg_clamp,
-                                },
-                            );
-                        }
-                        Some("slice.len.u8") | Some("slice.len") => {
-                            let op = self.next()?;
-                            let is_u8 = op == "slice.len.u8";
-                            let dst_id = self.define_var(&dst)?;
-                            let slice_name = self.next()?;
-                            let sb = Self::resolve_slice(&slices, &slice_name, is_u8)?;
-                            if sb.len_needs_nonneg_clamp {
-                                let neg_id = self.alloc_synth_id();
-                                stmts.push(PccMemStmt::Bin {
-                                    dst: neg_id,
-                                    op: PccMemBinOp::Lt,
-                                    lhs: sb.len.clone(),
-                                    rhs: PccMemOperand::Imm(0),
-                                });
-                                stmts.push(PccMemStmt::Ite {
-                                    dst: dst_id,
-                                    cond: PccMemOperand::Var(neg_id),
-                                    then_stmts: Vec::new(),
-                                    then_yield: PccMemOperand::Imm(0),
-                                    else_stmts: Vec::new(),
-                                    else_yield: sb.len,
-                                });
-                            } else {
-                                let len_kind = eval_bounded_binop(
-                                    PccMemBinOp::Add,
-                                    self.bounded_idx_of_operand(&sb.len),
-                                    Some(BoundedIdxKind::Const {
-                                        value: 0,
-                                        wrapped: false,
-                                    }),
-                                );
-                                self.record_bounded_val(dst_id, len_kind);
-                                stmts.push(PccMemStmt::Bin {
-                                    dst: dst_id,
-                                    op: PccMemBinOp::Add,
-                                    lhs: sb.len,
-                                    rhs: PccMemOperand::Imm(0),
-                                });
-                            }
-                            env.insert(dst, dst_id);
-                        }
-                        Some("buf.load.u8") => {
-                            self.next()?;
-                            let dst_id = self.define_var(&dst)?;
-                            let buf_name = self.next()?;
-                            let buf_id = self.resolve_buf(&buf_name, true)?;
-                            self.expect(",")?;
-                            let idx_raw = self.parse_operand()?;
-                            let idx = self.resolve_operand(&idx_raw, &env)?;
-                            self.record_buf_access(buf_id, false, &idx)?;
-                            stmts.push(PccMemStmt::BufLoadU8 {
-                                dst: dst_id,
-                                base: PccMemOperand::Var(buf_id),
-                                idx,
-                            });
-                            env.insert(dst, dst_id);
-                        }
-                        Some("buf.load") => {
-                            self.next()?;
-                            let dst_id = self.define_var(&dst)?;
-                            let buf_name = self.next()?;
-                            let buf_id = self.resolve_buf(&buf_name, false)?;
-                            self.expect(",")?;
-                            let idx_raw = self.parse_operand()?;
-                            let idx = self.resolve_operand(&idx_raw, &env)?;
-                            self.record_buf_access(buf_id, false, &idx)?;
-                            stmts.push(PccMemStmt::BufLoad {
-                                dst: dst_id,
-                                base: PccMemOperand::Var(buf_id),
-                                idx,
-                            });
-                            env.insert(dst, dst_id);
-                        }
-                        Some("slice.load.u8") => {
-                            self.next()?;
-                            let dst_id = self.define_var(&dst)?;
-                            let slice_name = self.next()?;
-                            let sb = Self::resolve_slice(&slices, &slice_name, true)?;
-                            self.expect(",")?;
-                            let idx_raw = self.parse_operand()?;
-                            let idx = self.resolve_operand(&idx_raw, &env)?;
-                            self.record_slice_access(&sb, false, &idx)?;
-                            stmts.push(PccMemStmt::SliceLoadU8 {
-                                dst: dst_id,
-                                base: sb.base,
-                                len: sb.len,
-                                idx,
-                            });
-                            env.insert(dst, dst_id);
-                        }
-                        Some("slice.load") => {
-                            self.next()?;
-                            let dst_id = self.define_var(&dst)?;
-                            let slice_name = self.next()?;
-                            let sb = Self::resolve_slice(&slices, &slice_name, false)?;
-                            self.expect(",")?;
-                            let idx_raw = self.parse_operand()?;
-                            let idx = self.resolve_operand(&idx_raw, &env)?;
-                            self.record_slice_access(&sb, false, &idx)?;
-                            stmts.push(PccMemStmt::SliceLoad {
-                                dst: dst_id,
-                                base: sb.base,
-                                len: sb.len,
-                                idx,
-                            });
-                            env.insert(dst, dst_id);
-                        }
                         Some("if") => {
                             self.next()?;
                             let dst_id = self.define_var(&dst)?;
                             let cond_raw = self.parse_operand()?;
                             let cond = self.resolve_operand(&cond_raw, &env)?;
+                            let next_depth = depth.saturating_add(1);
                             let (then_stmts, then_y) =
-                                self.parse_block(&env, &slices, BlockEnd::Yield)?;
+                                self.parse_block(&env, &slices, BlockEnd::Yield, next_depth)?;
                             self.expect("else")?;
                             let (else_stmts, else_y) =
-                                self.parse_block(&env, &slices, BlockEnd::Yield)?;
+                                self.parse_block(&env, &slices, BlockEnd::Yield, next_depth)?;
                             let then_yield = then_y.ok_or_else(|| {
                                 PccElfError::new(
                                     "E_PCC_SSA_PARSE",
@@ -1663,89 +1768,13 @@ impl<'a> PccMemSsaParser<'a> {
                         }
                         Some("iterate") => {
                             let dst_id = self.define_var(&dst)?;
-                            let loop_stmt = self.parse_iterate_stmt(&env, &slices, Some(dst_id))?;
+                            let loop_stmt =
+                                self.parse_iterate_stmt(&env, &slices, Some(dst_id), depth)?;
                             stmts.push(loop_stmt);
                             env.insert(dst, dst_id);
                         }
-                        Some(_) => {
-                            let dst_id = self.define_var(&dst)?;
-                            let op = self.next()?;
-                            let mut args = vec![self.parse_operand()?];
-                            while self.peek() == Some(",") {
-                                self.next()?;
-                                args.push(self.parse_operand()?);
-                            }
-                            let stmt = match (op.as_str(), args.as_slice()) {
-                                ("i64.neg", [a]) => {
-                                    let arg = self.resolve_operand(a, &env)?;
-                                    if let Some(BoundedIdxKind::Const { value, wrapped }) =
-                                        self.bounded_idx_of_operand(&arg)
-                                    {
-                                        self.record_bounded_val(
-                                            dst_id,
-                                            Some(BoundedIdxKind::Const {
-                                                value: 0u64.wrapping_sub(value),
-                                                wrapped: wrapped || value != 0,
-                                            }),
-                                        );
-                                    }
-                                    PccMemStmt::Neg { dst: dst_id, arg }
-                                }
-                                (
-                                    bin_name @ ("i64.add" | "i64.sub" | "i64.mul" | "i64.xor"
-                                    | "i64.and" | "i64.or" | "i64.shl" | "i64.shr" | "i64.lt"
-                                    | "i64.eq" | "i64.ne" | "i64.le" | "i64.gt" | "i64.ge"),
-                                    [a, b],
-                                ) => {
-                                    let bin_op = match bin_name {
-                                        "i64.add" => PccMemBinOp::Add,
-                                        "i64.sub" => PccMemBinOp::Sub,
-                                        "i64.mul" => PccMemBinOp::Mul,
-                                        "i64.xor" => PccMemBinOp::Xor,
-                                        "i64.and" => PccMemBinOp::And,
-                                        "i64.or" => PccMemBinOp::Or,
-                                        "i64.shl" => PccMemBinOp::Shl,
-                                        "i64.shr" => PccMemBinOp::Shr,
-                                        "i64.lt" => PccMemBinOp::Lt,
-                                        "i64.eq" => PccMemBinOp::Eq,
-                                        "i64.ne" => PccMemBinOp::Ne,
-                                        "i64.le" => PccMemBinOp::Le,
-                                        "i64.gt" => PccMemBinOp::Gt,
-                                        _ => PccMemBinOp::Ge,
-                                    };
-                                    let lhs = self.resolve_operand(a, &env)?;
-                                    let rhs = self.resolve_operand(b, &env)?;
-                                    let folded = eval_bounded_binop(
-                                        bin_op,
-                                        self.bounded_idx_of_operand(&lhs),
-                                        self.bounded_idx_of_operand(&rhs),
-                                    );
-                                    self.record_bounded_val(dst_id, folded);
-                                    PccMemStmt::Bin {
-                                        dst: dst_id,
-                                        op: bin_op,
-                                        lhs,
-                                        rhs,
-                                    }
-                                }
-                                _ => {
-                                    return Err(PccElfError::new(
-                                        "E_PCC_UNSUPPORTED_SSA",
-                                        format!(
-                                            "unsupported noble-ssa memory op `{op}` with {} arg(s)",
-                                            args.len()
-                                        ),
-                                    ));
-                                }
-                            };
-                            stmts.push(stmt);
-                            env.insert(dst, dst_id);
-                        }
-                        None => {
-                            return Err(PccElfError::new(
-                                "E_PCC_SSA_PARSE",
-                                "unexpected EOF after `=`",
-                            ));
+                        _ => {
+                            self.parse_non_control_assign(dst, &mut env, &mut slices, &mut stmts)?;
                         }
                     }
                 }
@@ -1885,7 +1914,7 @@ impl<'a> PccMemSsaParser<'a> {
             ));
         }
         let slices = BTreeMap::new();
-        let (stmts, ret_opt) = self.parse_block(&env, &slices, BlockEnd::Ret)?;
+        let (stmts, ret_opt) = self.parse_block(&env, &slices, BlockEnd::Ret, 0)?;
         let ret = ret_opt.ok_or_else(|| {
             PccElfError::new("E_PCC_SSA_PARSE", "missing `ret` at end of function body")
         })?;
@@ -2816,6 +2845,25 @@ fn ok(buf %w, buf.u8 %b, %n: i64) -> i64 {
         let parsed = parse_pcc_mem_ssa_function(valid_src, "ok")
             .expect("valid buffer and slice ops must still parse cleanly");
         assert_eq!(parsed.name, "ok");
+    }
+
+    #[test]
+    fn negative_p2_25_pcc_mem_ssa_nesting_limit() {
+        let mut deep_if = String::from("fn deep(buf %b, %c: i64) -> i64 {\n");
+        for i in 0..80 {
+            deep_if.push_str(&format!("  %v{i} = if %c {{\n"));
+        }
+        deep_if.push_str("  yield 1\n");
+        for i in (0..80).rev() {
+            deep_if.push_str("  } else { yield 0 }\n");
+            if i > 0 {
+                deep_if.push_str(&format!("  yield %v{i}\n"));
+            }
+        }
+        deep_if.push_str("  ret %v0\n}\n");
+        let err = parse_pcc_mem_ssa_function(&deep_if, "deep")
+            .expect_err("depth-80 nested `if` MUST fail closed with E_PCC_SSA_NESTING_LIMIT");
+        assert_eq!(err.code, "E_PCC_SSA_NESTING_LIMIT");
     }
 }
 

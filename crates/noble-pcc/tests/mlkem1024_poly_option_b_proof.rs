@@ -1924,7 +1924,7 @@ fn live_mlkem1024_poly_certify_option_b_facade_boundary_ledger_and_negative_cont
             "OoO step-count bound (no cycle-WCET claimed)".to_string(),
         ],
     };
-    let ledger = BoundaryAuditLedger::from_authenticated(
+    let ledger = BoundaryAuditLedger::from_authenticated_legacy_statement(
         &receipt,
         Some(&verified_manifest),
         BoundaryObligationContext {

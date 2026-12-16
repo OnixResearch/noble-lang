@@ -159,6 +159,95 @@ fn collapse_slashes_ascii_lower(text: &str) -> String {
     out
 }
 
+/// Lexically normalize `.` and `..` path segments within any `/...` path-like tokens in `norm_lower`
+/// so obfuscations like `/etc/./shadow` or `/etc/foo/../passwd` resolve to `/etc/shadow` / `/etc/passwd`.
+fn normalize_lexical_paths_lower(norm_lower: &str) -> String {
+    let mut out = String::with_capacity(norm_lower.len());
+    let mut idx = 0usize;
+    let bytes = norm_lower.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx] == b'/' {
+            let start = idx;
+            while idx < bytes.len()
+                && !matches!(
+                    bytes[idx],
+                    b' ' | b'\t' | b'\n' | b'\r' | b'"' | b'\'' | b',' | b';' | b')' | b']' | b'}'
+                )
+            {
+                idx = idx.saturating_add(1);
+            }
+            let raw_path = &norm_lower[start..idx];
+            let trailing_slash = raw_path.len() > 1 && raw_path.ends_with('/');
+            let mut segs: Vec<&str> = Vec::new();
+            for seg in raw_path.split('/') {
+                if seg.is_empty() || seg == "." {
+                    continue;
+                }
+                if seg == ".." {
+                    let _ = segs.pop();
+                } else {
+                    segs.push(seg);
+                }
+            }
+            out.push('/');
+            for (i, seg) in segs.iter().enumerate() {
+                if i > 0 {
+                    out.push('/');
+                }
+                out.push_str(seg);
+            }
+            if trailing_slash && !segs.is_empty() {
+                out.push('/');
+            }
+        } else {
+            let Some(ch) = norm_lower[idx..].chars().next() else {
+                break;
+            };
+            out.push(ch);
+            idx = idx.saturating_add(ch.len_utf8());
+        }
+    }
+    out
+}
+
+/// Detect `/proc/<digits|self|thread-self>/(environ|cmdline|maps|mem)` in normalized lowercase text.
+fn contains_sensitive_proc_path(norm_path: &str) -> Option<&'static str> {
+    let mut search = norm_path;
+    while let Some(idx) = search.find("/proc/") {
+        let after = &search[idx.saturating_add(6)..];
+        if let Some(slash_pos) = after.find('/') {
+            let pid_seg = &after[..slash_pos];
+            let is_pid = pid_seg == "self"
+                || pid_seg == "thread-self"
+                || (!pid_seg.is_empty() && pid_seg.bytes().all(|b| b.is_ascii_digit()));
+            if is_pid {
+                let tail = &after[slash_pos.saturating_add(1)..];
+                for &(leaf, rule) in &[
+                    ("environ", "/proc/<pid>/environ"),
+                    ("cmdline", "/proc/<pid>/cmdline"),
+                    ("maps", "/proc/<pid>/maps"),
+                    ("mem", "/proc/<pid>/mem"),
+                ] {
+                    if let Some(rest) = tail.strip_prefix(leaf) {
+                        let boundary = rest.as_bytes().first().is_none_or(|b| {
+                            !(b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
+                        });
+                        if boundary {
+                            return Some(rule);
+                        }
+                    }
+                }
+            }
+        }
+        let step = idx.saturating_add(6);
+        if step >= search.len() {
+            break;
+        }
+        search = &search[step..];
+    }
+    None
+}
+
 /// Scan an egress JSON value iteratively (zero recursion, bounded by `max_depth` and node cap)
 /// for credential/secret leaks and sensitive host-local path leaks.
 pub fn scan_egress_value(
@@ -289,8 +378,16 @@ fn check_ingress_text(
         .into_error());
     }
     let normalized = strip_invisible_chars(s);
+    let normalized_lower = normalized.to_ascii_lowercase();
     for pat in blocked_patterns {
-        if !pat.is_empty() && (s.contains(pat.as_str()) || normalized.contains(pat.as_str())) {
+        if pat.is_empty() {
+            continue;
+        }
+        let pat_lower = pat.to_ascii_lowercase();
+        if s.contains(pat.as_str())
+            || normalized.contains(pat.as_str())
+            || normalized_lower.contains(pat_lower.as_str())
+        {
             return Err(ScanFinding::PromptInjection {
                 rule: format!("blocked_arg_pattern:{pat}"),
             }
@@ -343,16 +440,26 @@ fn scan_egress_str(
     }
 
     if under_sensitive_key || parent_key.is_some_and(is_sensitive_key_name) {
-        if cleaned.trim().len() >= 8 {
-            let key_label = parent_key.map(normalize_key_name).unwrap_or_else(|| "nested_sensitive".to_string());
+        if !cleaned.trim().is_empty() {
+            let key_label = parent_key
+                .map(normalize_key_name)
+                .unwrap_or_else(|| "nested_sensitive".to_string());
             return Some(ScanFinding::SecretExfiltration {
                 rule: format!("sensitive_field:{key_label}"),
             });
         }
     }
 
+    let cleaned_lower = cleaned.to_ascii_lowercase();
     for pat in extra_blocked_substrings {
-        if !pat.is_empty() && (text.contains(pat.as_str()) || cleaned.contains(pat.as_str())) {
+        if pat.is_empty() {
+            continue;
+        }
+        let pat_lower = pat.to_ascii_lowercase();
+        if text.contains(pat.as_str())
+            || cleaned.contains(pat.as_str())
+            || cleaned_lower.contains(pat_lower.as_str())
+        {
             return Some(ScanFinding::SecretExfiltration {
                 rule: format!("policy_egress_rule:{pat}"),
             });
@@ -361,11 +468,20 @@ fn scan_egress_str(
 
     match host_path_filter {
         HostPathFilter::BlockSensitiveHostPaths => {
-            let norm_path = collapse_slashes_ascii_lower(text);
+            let collapsed = collapse_slashes_ascii_lower(text);
+            let norm_path = normalize_lexical_paths_lower(&collapsed);
+            if let Some(proc_rule) =
+                contains_sensitive_proc_path(&collapsed).or_else(|| contains_sensitive_proc_path(&norm_path))
+            {
+                return Some(ScanFinding::HostPathLeak {
+                    rule: proc_rule.to_string(),
+                });
+            }
             for &path_pat in SENSITIVE_HOST_PATHS {
                 let pat_lower = path_pat.to_ascii_lowercase();
                 if text.contains(path_pat)
                     || cleaned.contains(path_pat)
+                    || collapsed.contains(pat_lower.as_str())
                     || norm_path.contains(pat_lower.as_str())
                 {
                     return Some(ScanFinding::HostPathLeak {
@@ -481,12 +597,9 @@ fn contains_url_embedded_credentials(text: &str) -> bool {
         let authority = &after[..authority_end];
         if let Some(at_pos) = authority.find('@') {
             let userinfo = &authority[..at_pos];
-            if let Some(colon_pos) = userinfo.find(':') {
-                let user = &userinfo[..colon_pos];
-                let pass = &userinfo[colon_pos.saturating_add(1)..];
-                if !user.is_empty() && pass.len() >= 4 {
-                    return true;
-                }
+            let host = &authority[at_pos.saturating_add(1)..];
+            if !userinfo.is_empty() && !host.is_empty() {
+                return true;
             }
         }
         let step = idx.saturating_add(3);

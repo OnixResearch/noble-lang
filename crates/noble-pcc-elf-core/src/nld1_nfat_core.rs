@@ -31,6 +31,9 @@ pub const NLD1_HEADER_BYTES: usize = 96;
 /// Hard upper bound on total `NLD1` wire buffer length (16 MiB).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_NLD1_WIRE_BYTES: usize = 16 * 1024 * 1024;
+/// Hard upper bound on `NLD1` base checkpoint declaration count (`500_000`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const MAX_NLD1_BASE_DECLS: u32 = 500_000;
 /// Hard upper bound on `NLD1` declaration count (`50_000`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const MAX_NLD1_DECLS: u32 = 50_000;
@@ -204,6 +207,17 @@ pub open spec fn spec_nld1_header_envelope_valid(bytes: Seq<u8>, max_wire_bytes:
         && spec_nld1_magic_matches(bytes)
         && spec_u16_le(bytes, 4) == NLD1_VERSION as int
         && spec_u16_le(bytes, 6) == 0
+}
+
+/// Exact base declaration count bound predicate for `NLD1` headers.
+pub open spec fn spec_nld1_base_decl_count_valid(
+    base_decl_count: u32,
+    delta_decl_count: u32,
+) -> bool {
+    base_decl_count <= MAX_NLD1_BASE_DECLS
+        && delta_decl_count <= MAX_NLD1_DECLS
+        && (base_decl_count as int) + (delta_decl_count as int)
+            <= (MAX_NLD1_BASE_DECLS as int) + (MAX_NLD1_DECLS as int)
 }
 
 /// Exact table-count cap predicate for `NLD1` headers.
@@ -1111,13 +1125,59 @@ pub fn validate_nld1_table_bounds(
     Ok(())
 }
 
-/// Verus-verified `NLD1` combined header envelope + table-count cap validator.
+/// Verus-verified `NLD1` base declaration count bound validator.
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_nld1_base_decl_count_valid(
+                envelope.base_decl_count,
+                envelope.delta_decl_count,
+            ),
+            match res {
+                Ok(total_decls) => {
+                    spec_nld1_base_decl_count_valid(
+                        envelope.base_decl_count,
+                        envelope.delta_decl_count,
+                    )
+                        && total_decls as int
+                            == (envelope.base_decl_count as int) + (envelope.delta_decl_count as int)
+                },
+                Err(Nld1CoreError::DeclCountExceedsMax) => {
+                    !spec_nld1_base_decl_count_valid(
+                        envelope.base_decl_count,
+                        envelope.delta_decl_count,
+                    )
+                },
+                Err(_) => false,
+            },
+    )
+)]
+pub fn validate_nld1_base_decl_count(
+    envelope: ValidatedNld1HeaderEnvelope,
+) -> Result<u32, Nld1CoreError> {
+    if envelope.base_decl_count > MAX_NLD1_BASE_DECLS
+        || envelope.delta_decl_count > MAX_NLD1_DECLS
+    {
+        return Err(Nld1CoreError::DeclCountExceedsMax);
+    }
+    match envelope.base_decl_count.checked_add(envelope.delta_decl_count) {
+        Some(total) => Ok(total),
+        None => Err(Nld1CoreError::DeclCountExceedsMax),
+    }
+}
+
+/// Verus-verified `NLD1` combined header envelope + base/delta/table-count cap validator.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
         ensures
             res.is_ok() <==> (
                 spec_nld1_header_envelope_valid(bytes@, max_wire_bytes)
+                    && spec_nld1_base_decl_count_valid(
+                        spec_u32_le(bytes@, 40) as u32,
+                        spec_u32_le(bytes@, 44) as u32,
+                    )
                     && spec_nld1_table_bounds_valid(
                         spec_u32_le(bytes@, 44) as u32,
                         spec_u32_le(bytes@, 48) as u32,
@@ -1129,6 +1189,10 @@ pub fn validate_nld1_table_bounds(
             match res {
                 Ok(env) => {
                     spec_nld1_header_envelope_valid(bytes@, max_wire_bytes)
+                        && spec_nld1_base_decl_count_valid(
+                            env.base_decl_count,
+                            env.delta_decl_count,
+                        )
                         && spec_nld1_table_bounds_valid(
                             env.delta_decl_count,
                             env.string_table_len,
@@ -1149,6 +1213,7 @@ pub fn parse_and_validate_nld1_header(
     max_wire_bytes: usize,
 ) -> Result<ValidatedNld1HeaderEnvelope, Nld1CoreError> {
     let env = parse_nld1_header_envelope(bytes, max_wire_bytes)?;
+    let _ = validate_nld1_base_decl_count(env)?;
     validate_nld1_table_bounds(env)?;
     Ok(env)
 }

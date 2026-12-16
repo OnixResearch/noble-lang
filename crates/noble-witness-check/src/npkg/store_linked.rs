@@ -12,7 +12,7 @@
 //! - `authenticated = true`, `admitted = false`, `verified = false`,
 //!   `independent_kernel_verified = false`, `unverified_text_bytes = 0`, `wx_clean = true`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc_elf_core::store_link_core::{
@@ -52,6 +52,7 @@ pub const NSTO_ISA_WIRE_AARCH64_NEON: u32 = NSTO_ISA_AARCH64_NEON;
 pub const NSTO_CODE_DIGEST_DOMAIN: &[u8] = CORE_CODE_DIGEST_DOMAIN;
 pub const NSTO_WITNESS_SCHEMA: &str = "noble-witness-check-nsto/v1";
 pub const NSTO_AUTHENTICATED_STATUS: &str = "authenticated_store_linked_code";
+pub const NSTO_STRUCTURALLY_VERIFIED_UNPINNED_STATUS: &str = "structurally_verified_unpinned";
 pub const NSTO_HOTSWAP_STATUS: &str = "hotswap_subsumption_verified";
 
 const _: () = assert!(NSTO_HEADER_SIZE == 48);
@@ -506,7 +507,10 @@ pub fn compute_nsto_code_blake3(rx_code: &[u8]) -> [u8; 32] {
     core_compute_code_blake3(rx_code)
 }
 
-fn artifact_from_verified_core(core: NstoArtifact) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
+fn artifact_from_verified_core(
+    core: NstoArtifact,
+    authenticated: bool,
+) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
     let isa = NstoIsa::from_core(core.isa());
     let trampoline_bytes = core.trampoline_end();
     let code_len = core.code_len();
@@ -560,10 +564,16 @@ fn artifact_from_verified_core(core: NstoArtifact) -> Result<VerifiedNstoArtifac
     let artifact_blake3_raw = core.artifact_blake3();
     let code_blake3_raw = core.code_blake3();
 
+    let status = if authenticated {
+        NSTO_AUTHENTICATED_STATUS
+    } else {
+        NSTO_STRUCTURALLY_VERIFIED_UNPINNED_STATUS
+    };
+
     Ok(VerifiedNstoArtifact {
         schema: NSTO_WITNESS_SCHEMA,
-        status: NSTO_AUTHENTICATED_STATUS,
-        authenticated: true,
+        status,
+        authenticated,
         admitted: false,
         verified: false,
         independent_kernel_verified: false,
@@ -591,16 +601,18 @@ fn artifact_from_verified_core(core: NstoArtifact) -> Result<VerifiedNstoArtifac
 
 /// Fail-closed structural verification of a complete `NSTO` v1 store-linked artifact in memory.
 ///
-/// Delegates 100% of parsing, layout, trampoline, and gap verification to Verus-backed
-/// [`noble_verify_core::store_linked::parse_and_verify_nsto`].
+/// Unpinned structural verification sets `authenticated = false` and
+/// `status = "structurally_verified_unpinned"`. Use [`verify_nsto_with_pins`] or
+/// [`verify_nsto_pinned`] to authenticate against a consumer-owned BLAKE3 pin.
 pub fn verify_nsto_bytes(nsto_bytes: &[u8]) -> Result<VerifiedNstoArtifact, WitnessCheckError> {
     let core = parse_and_verify_nsto(nsto_bytes).map_err(map_nsto_error)?;
-    artifact_from_verified_core(core)
+    artifact_from_verified_core(core, false)
 }
 
 /// Fail-closed verification of a complete `NSTO` v1 artifact with optional constant-time
 /// `artifact_blake3`, `code_blake3`, and wire ISA pins.
 ///
+/// Sets `authenticated = expected_artifact_blake3.is_some() || expected_code_blake3.is_some()`.
 /// Delegates 100% to Verus-backed
 /// [`noble_verify_core::store_linked::parse_and_verify_nsto_with_pins`].
 pub fn verify_nsto_with_pins(
@@ -616,7 +628,8 @@ pub fn verify_nsto_with_pins(
         expected_isa.map(NstoIsa::wire_id),
     )
     .map_err(map_nsto_error)?;
-    artifact_from_verified_core(core)
+    let authenticated = expected_artifact_blake3.is_some() || expected_code_blake3.is_some();
+    artifact_from_verified_core(core, authenticated)
 }
 
 /// Fail-closed verification of an `NSTO` v1 artifact against a consumer-owned `O(artifacts)` pin
@@ -668,22 +681,62 @@ pub fn verify_nsto_pinned(
     Ok(artifact)
 }
 
-/// Verify a root `NSTO` artifact AND every declared dependency artifact in `O(artifacts)` time.
+/// Verify a root `NSTO` artifact AND every transitive dependency artifact in `O(artifacts)` time
+/// with explicit cycle detection and visited-set deduplication.
 pub fn verify_nsto_closure_graph(
     root_bytes: &[u8],
     root_pin: &NstoClosurePin,
     dep_artifacts: &BTreeMap<[u8; 32], &[u8]>,
 ) -> Result<VerifiedNstoClosure, WitnessCheckError> {
+    const MAX_NSTO_CLOSURE_ARTIFACTS: usize = 4096;
+
     let root = verify_nsto_pinned(root_bytes, root_pin)?;
-    let mut resolved_dependencies = Vec::with_capacity(root.deps().len());
-    for (idx, dep) in root.deps().iter().enumerate() {
-        let dep_hash = dep.dep_artifact_blake3_bytes();
-        let dep_bytes = dep_artifacts.get(dep_hash).ok_or_else(|| {
+    let root_isa = root.isa();
+    let root_hash = *root.artifact_blake3_bytes();
+
+    let mut visiting: BTreeSet<[u8; 32]> = BTreeSet::new();
+    let visited: BTreeSet<[u8; 32]> = BTreeSet::new();
+    visiting.insert(root_hash);
+
+    let resolved_dependencies: Vec<VerifiedNstoArtifact> = Vec::with_capacity(root.deps().len());
+
+    struct ClosureWalkCtx<'a> {
+        root_isa: NstoIsa,
+        dep_artifacts: &'a BTreeMap<[u8; 32], &'a [u8]>,
+        visiting: BTreeSet<[u8; 32]>,
+        visited: BTreeSet<[u8; 32]>,
+        resolved: Vec<VerifiedNstoArtifact>,
+    }
+
+    fn visit_dep(
+        ctx: &mut ClosureWalkCtx<'_>,
+        dep_hash: &[u8; 32],
+        slot_label: &str,
+    ) -> Result<(), WitnessCheckError> {
+        if ctx.visiting.contains(dep_hash) {
+            return Err(werr(
+                "E_NSTO_DEP_CYCLE",
+                format!(
+                    "cyclic dependency detected at {slot_label} ({})",
+                    encode_hex(dep_hash)
+                ),
+            ));
+        }
+        if ctx.visited.contains(dep_hash) {
+            return Ok(());
+        }
+        if ctx.resolved.len() >= MAX_NSTO_CLOSURE_ARTIFACTS {
+            return Err(werr(
+                "E_NSTO_CLOSURE_TOO_LARGE",
+                format!("NSTO transitive dependency closure exceeds {MAX_NSTO_CLOSURE_ARTIFACTS} artifacts"),
+            ));
+        }
+        let dep_bytes = ctx.dep_artifacts.get(dep_hash).ok_or_else(|| {
             werr(
                 "E_NSTO_MISSING_DEP_ARTIFACT",
                 format!(
-                    "missing dependency artifact bytes for dep slot {idx} ({})",
-                    dep.dep_artifact_blake3()
+                    "missing dependency artifact bytes for {slot_label} ({})",
+                    encode_hex(dep_hash)
                 ),
             )
         })?;
@@ -692,24 +745,51 @@ pub fn verify_nsto_closure_graph(
             return Err(werr(
                 "E_NSTO_DEP_ARTIFACT_TAMPERED",
                 format!(
-                    "dependency slot {idx} bytes hash {} != pinned {}",
+                    "dependency {slot_label} bytes hash {} != pinned {}",
                     encode_hex(&actual_dep_hash),
-                    dep.dep_artifact_blake3()
+                    encode_hex(dep_hash)
                 ),
             ));
         }
-        let verified_dep = verify_nsto_bytes(dep_bytes)?;
-        if verified_dep.isa() != root.isa() {
+        let verified_dep = verify_nsto_with_pins(dep_bytes, Some(dep_hash), None, None)?;
+        if verified_dep.isa() != ctx.root_isa {
             return Err(werr(
                 "E_NSTO_DEP_ISA_MISMATCH",
                 format!(
-                    "dependency slot {idx} ISA {} != root ISA {}",
+                    "dependency {slot_label} ISA {} != root ISA {}",
                     verified_dep.isa().label(),
-                    root.isa().label()
+                    ctx.root_isa.label()
                 ),
             ));
         }
-        resolved_dependencies.push(verified_dep);
+
+        ctx.visiting.insert(*dep_hash);
+        let child_hashes: Vec<[u8; 32]> = verified_dep
+            .deps()
+            .iter()
+            .map(|d| *d.dep_artifact_blake3_bytes())
+            .collect();
+        for (child_idx, child_hash) in child_hashes.iter().enumerate() {
+            let child_label = format!("{slot_label}->dep[{child_idx}]");
+            visit_dep(ctx, child_hash, &child_label)?;
+        }
+        ctx.visiting.remove(dep_hash);
+        ctx.visited.insert(*dep_hash);
+        ctx.resolved.push(verified_dep);
+        Ok(())
+    }
+
+    let mut ctx = ClosureWalkCtx {
+        root_isa,
+        dep_artifacts,
+        visiting,
+        visited,
+        resolved: resolved_dependencies,
+    };
+
+    for (idx, dep) in root.deps().iter().enumerate() {
+        let label = format!("dep slot {idx}");
+        visit_dep(&mut ctx, dep.dep_artifact_blake3_bytes(), &label)?;
     }
 
     Ok(VerifiedNstoClosure {
@@ -720,7 +800,7 @@ pub fn verify_nsto_closure_graph(
         verified: false,
         independent_kernel_verified: false,
         root,
-        resolved_dependencies,
+        resolved_dependencies: ctx.resolved,
     })
 }
 

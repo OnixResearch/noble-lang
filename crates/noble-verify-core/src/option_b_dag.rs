@@ -166,6 +166,11 @@ pub(crate) fn is_canonical_decimal_nat(s: &str) -> bool {
         && !(s.len() > 1 && s.starts_with('0'))
 }
 
+pub(crate) fn is_ambiguous_numeric_str_segment(s: &str) -> bool {
+    s.strip_prefix('#')
+        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
+}
+
 fn encode_hex32(bytes: &[u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(64);
@@ -1576,6 +1581,7 @@ impl ExportDag {
                     if ts.is_empty()
                         || ts.contains('.')
                         || ts.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        || is_ambiguous_numeric_str_segment(&ts)
                     {
                         return Err(inv(format!(
                             "export contains illegal name segment `{ts}` at line {line_no}"
@@ -2202,6 +2208,130 @@ impl ExportDag {
                         )));
                     }
                     if is_block {
+                        if block_types.is_empty() {
+                            return Err(inv(format!(
+                                "inductive block at line {line_no} has empty `types` list"
+                            )));
+                        }
+                        for &ty_name in &block_types {
+                            let Some(ind_decl) = decls.get(&ty_name) else {
+                                return Err(inv(format!(
+                                    "inductive block type `{}` missing declaration at line {line_no}",
+                                    names.display(ty_name)
+                                )));
+                            };
+                            match &ind_decl.detail {
+                                ExportDeclDetail::Ind {
+                                    num_params: _,
+                                    num_indices: _,
+                                    all,
+                                    ctors: _,
+                                    is_rec: _,
+                                    is_reflexive: _,
+                                    num_nested: _,
+                                } => {
+                                    if all != &block_types {
+                                        return Err(inv(format!(
+                                            "inductive `{}` in block at line {line_no} has `all` disagreeing with block `types`",
+                                            names.display(ty_name)
+                                        )));
+                                    }
+                                }
+                                _ => {
+                                    return Err(inv(format!(
+                                        "inductive block `types` entry `{}` is not an Ind declaration at line {line_no}",
+                                        names.display(ty_name)
+                                    )));
+                                }
+                            }
+                        }
+                        for &member_name in &block_members {
+                            let Some(member_decl) = decls.get(&member_name) else {
+                                return Err(inv(format!(
+                                    "inductive block member `{}` missing declaration at line {line_no}",
+                                    names.display(member_name)
+                                )));
+                            };
+                            match &member_decl.detail {
+                                ExportDeclDetail::Ind {
+                                    num_params: _,
+                                    num_indices: _,
+                                    all,
+                                    ctors: _,
+                                    is_rec: _,
+                                    is_reflexive: _,
+                                    num_nested: _,
+                                } => {
+                                    if all != &block_types || !block_types.contains(&member_name) {
+                                        return Err(inv(format!(
+                                            "inductive block Ind `{}` disagrees with block `types` at line {line_no}",
+                                            names.display(member_name)
+                                        )));
+                                    }
+                                }
+                                ExportDeclDetail::Ctor {
+                                    induct,
+                                    cidx: _,
+                                    num_params: _,
+                                    num_fields: _,
+                                } => {
+                                    if !block_types.contains(induct) {
+                                        return Err(inv(format!(
+                                            "inductive block ctor `{}` references parent `{}` outside block `types` at line {line_no}",
+                                            names.display(member_name),
+                                            names.display(*induct)
+                                        )));
+                                    }
+                                    let listed_in_parent = decls.get(induct).is_some_and(|pd| {
+                                        matches!(
+                                            &pd.detail,
+                                            ExportDeclDetail::Ind {
+                                                num_params: _,
+                                                num_indices: _,
+                                                all: _,
+                                                ctors,
+                                                is_rec: _,
+                                                is_reflexive: _,
+                                                num_nested: _,
+                                            } if ctors.contains(&member_name)
+                                        )
+                                    });
+                                    if !listed_in_parent {
+                                        return Err(inv(format!(
+                                            "inductive block ctor `{}` is not listed in parent `{}` ctors at line {line_no}",
+                                            names.display(member_name),
+                                            names.display(*induct)
+                                        )));
+                                    }
+                                }
+                                ExportDeclDetail::Rec {
+                                    all,
+                                    num_params: _,
+                                    num_indices: _,
+                                    num_motives: _,
+                                    num_minors: _,
+                                    rules: _,
+                                    k: _,
+                                } => {
+                                    if all != &block_types {
+                                        return Err(inv(format!(
+                                            "inductive block rec `{}` has `all` disagreeing with block `types` at line {line_no}",
+                                            names.display(member_name)
+                                        )));
+                                    }
+                                }
+                                ExportDeclDetail::Axiom
+                                | ExportDeclDetail::Def { hints: _ }
+                                | ExportDeclDetail::Thm
+                                | ExportDeclDetail::Opaque
+                                | ExportDeclDetail::Quot { quot_kind: _ } => {
+                                    return Err(inv(format!(
+                                        "non-inductive declaration `{}` forbidden inside inductive block at line {line_no}",
+                                        names.display(member_name)
+                                    )));
+                                }
+                            }
+                        }
                         top_level_decl_count = top_level_decl_count.saturating_add(1);
                         for ty_name in block_types {
                             inductive_siblings.insert(ty_name, block_members.clone());
@@ -3737,13 +3867,15 @@ pub fn audit_option_b_export_nostd(
         })?
         .to_string();
 
-    // 1. Enforce permitted axioms strictly <= ["propext", "Classical.choice", "Quot.sound"].
+    // 1. Enforce permitted axioms strictly <= ["propext", "Classical.choice", "Quot.sound"]
+    //    AND unconditionally verify EVERY declared axiom against the compiled-in Lean 4.35
+    //    transitive Merkle digest pin (`NOSTD_PINNED_PERMITTED_AXIOM_PINS`), plus caller pins.
     let mut ctx = DeclDigestCtx::new();
     for &ax in &dag.axioms {
-        if !NOSTD_PERMITTED_AXIOMS
+        let Some(&(_, pinned_hex)) = NOSTD_PINNED_PERMITTED_AXIOM_PINS
             .iter()
-            .any(|allowed| dag.names.matches_dotted_str(ax, allowed))
-        {
+            .find(|&&(allowed, _)| dag.names.matches_dotted_str(ax, allowed))
+        else {
             return Err(OptionBNoStdError::new(
                 E_NOSTD_OPTB_FORBIDDEN_AXIOM,
                 format!(
@@ -3751,10 +3883,20 @@ pub fn audit_option_b_export_nostd(
                     dag.names.display(ax)
                 ),
             ));
-        }
+        };
         let ax_name = dag.names.display(ax);
+        let pinned_digest = decode_hex32_strict(pinned_hex)?;
+        let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
+        if actual_digest != pinned_digest {
+            return Err(OptionBNoStdError::new(
+                E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
+                format!(
+                    "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{pinned_hex}`",
+                    encode_hex32(&actual_digest)
+                ),
+            ));
+        }
         if let Some(expected_digest) = pinned_base_decls.get(&ax_name) {
-            let (actual_digest, _) = dag.compute_transitive_decl_digest_inner(ax, &mut ctx, 0)?;
             if actual_digest != *expected_digest {
                 return Err(OptionBNoStdError::new(
                     E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
@@ -4698,5 +4840,54 @@ theorem uses_syntax_recs :
         )
         .expect_err("NoStdLeanKernel MUST reject mutated Lean.Syntax.rec rule rhs");
         assert_eq!(rhs_err.code, crate::lean_kernel_nostd::E_KERNEL_INVALID_REC);
+    }
+
+    #[test]
+    fn p1_5_forged_propext_fails_closed_even_with_empty_pinned_base_decls() {
+        let forged = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"False\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"propext\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"boom\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
+            "{\"ie\":2,\"const\":{\"name\":2,\"us\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":0,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[]}}\n",
+            "{\"axiom\":{\"name\":2,\"levelParams\":[],\"type\":1,\"isUnsafe\":false}}\n",
+            "{\"thm\":{\"name\":3,\"levelParams\":[],\"type\":1,\"value\":2}}\n"
+        );
+        let binding = NoStdOptionBBinding {
+            theorem_name: "boom".to_string(),
+            expected_statement: OptionBNoStdExprAst::Const("False".to_string()),
+            expected_defs: Vec::new(),
+            pinned_base_decls: BTreeMap::new(),
+            protected_namespaces: Vec::new(),
+            max_export_bytes: 1024 * 1024,
+        };
+        let err = audit_option_b_export_nostd(forged.as_bytes(), &binding)
+            .expect_err("P1-5: forged `axiom propext : False` MUST fail closed with empty pinned_base_decls");
+        assert_eq!(err.code, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH);
+    }
+
+    #[test]
+    fn p2_6_seg_str_hash_digits_rejected_to_prevent_seg_num_collision() {
+        let colliding_str = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Foo\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"#5\"}}\n"
+        );
+        let err = ExportDag::parse_ndjson(colliding_str.as_bytes(), 4096)
+            .expect_err("P2-6: Name.str(Foo, \"#5\") MUST be rejected fail-closed");
+        assert_eq!(err.code, E_NOSTD_OPTB_PARSE_INVALID);
+
+        // Legitimate Name.num(Foo, 5) still parses cleanly.
+        let valid_num = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"Foo\"}}\n",
+            "{\"in\":2,\"num\":{\"pre\":1,\"i\":5}}\n"
+        );
+        let dag = ExportDag::parse_ndjson(valid_num.as_bytes(), 4096)
+            .expect("legitimate Name.num(Foo, 5) must parse cleanly");
+        assert_eq!(dag.names.display(dag.names.get_by_export_id(2).unwrap()), "Foo.#5");
     }
 }

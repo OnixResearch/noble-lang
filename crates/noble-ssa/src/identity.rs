@@ -53,15 +53,26 @@ impl std::error::Error for IdentityError {}
 // ---------------------------------------------------------------------------
 
 /// Recursively canonicalizes a `serde_json::Value` by sorting all object keys
-/// lexicographically and normalizing `-0.0` to `0`.
+/// lexicographically and normalizing integral floats (`-0.0`, `0.0`, `1.0`, ...) to exact integers
+/// matching JS `JSON.stringify` within IEEE-754 safe integer range (`|f| <= 2^53 - 1`).
 pub fn canonicalize_json_value(value: &Value) -> Value {
+    const MAX_SAFE_INT_F64: f64 = 9_007_199_254_740_991.0; // 2^53 - 1
     match value {
         Value::Null => Value::Null,
         Value::Bool(b) => Value::Bool(*b),
         Value::Number(n) => {
+            if n.is_u64() || n.is_i64() {
+                return Value::Number(n.clone());
+            }
             if let Some(f) = n.as_f64() {
-                if f == 0.0 && f.is_sign_negative() {
+                if f == 0.0 {
                     return Value::from(0u64);
+                }
+                if f.is_finite() && f.fract() == 0.0 && f.abs() <= MAX_SAFE_INT_F64 {
+                    if f >= 0.0 {
+                        return Value::from(f as u64);
+                    }
+                    return Value::from(f as i64);
                 }
             }
             Value::Number(n.clone())
@@ -289,23 +300,40 @@ pub fn compute_spec_id(
 // Layer 2: `contract_id` (`noble-contract/v1`) with Sparse-Grade Invariance
 // ---------------------------------------------------------------------------
 
-/// Strips `null` values and empty `{}` objects from `sparse_grades` so omitting a
-/// grade dimension yields the EXACT same canonical bytes and `contract_id`.
-pub fn normalize_sparse_grades(grades: &Value) -> Result<Value, IdentityError> {
-    match grades {
-        Value::Null => Ok(Value::Object(Map::new())),
+fn prune_sparse_grade_value(v: &Value) -> Option<Value> {
+    match v {
+        Value::Null => None,
         Value::Object(obj) => {
             let sorted: BTreeMap<String, Value> = obj
                 .iter()
-                .filter(|(_, v)| !v.is_null() && !matches!(v, Value::Object(inner) if inner.is_empty()))
-                .map(|(k, v)| (k.clone(), canonicalize_json_value(v)))
+                .filter_map(|(k, child)| {
+                    prune_sparse_grade_value(child).map(|pruned| (k.clone(), pruned))
+                })
                 .collect();
-            let mut out = Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k, v);
+            if sorted.is_empty() {
+                None
+            } else {
+                let mut out = Map::with_capacity(sorted.len());
+                for (k, val) in sorted {
+                    out.insert(k, val);
+                }
+                Some(Value::Object(out))
             }
-            Ok(Value::Object(out))
         }
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            Some(canonicalize_json_value(v))
+        }
+    }
+}
+
+/// Recursively strips `null` values and empty `{}` objects from `sparse_grades` so omitting a
+/// grade dimension (at any nesting depth) yields the EXACT same canonical bytes and `contract_id`.
+pub fn normalize_sparse_grades(grades: &Value) -> Result<Value, IdentityError> {
+    match grades {
+        Value::Null => Ok(Value::Object(Map::new())),
+        Value::Object(_) => Ok(
+            prune_sparse_grade_value(grades).unwrap_or_else(|| Value::Object(Map::new())),
+        ),
         Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => Err(IdentityError::new(
             E_IDENTITY_INVALID,
             "sparse_grades must be a JSON object or null",
@@ -827,5 +855,25 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err_ooo.code, E_TIMING_GRADE_FORBIDDEN);
+    }
+
+    #[test]
+    fn p3_16_integral_f64_and_recursive_sparse_grades_canonicalization() {
+        // Integral f64 values canonicalize identically to integers (JS JSON.stringify parity).
+        let v_float = canonicalize_json_value(&json!({"a": 0.0, "b": -0.0, "c": 1.0, "d": -42.0, "e": 1.5}));
+        let v_int = canonicalize_json_value(&json!({"a": 0, "b": 0, "c": 1, "d": -42, "e": 1.5}));
+        assert_eq!(
+            serde_json::to_string(&v_float).unwrap(),
+            serde_json::to_string(&v_int).unwrap()
+        );
+
+        // Nested empty/null sparse_grades prune recursively.
+        let nested = normalize_sparse_grades(&json!({
+            "max_steps": 512,
+            "deep": { "a": null, "b": { "c": null, "d": {} } },
+            "keep": { "x": 1, "drop_me": null, "empty_sub": {} }
+        }))
+        .expect("normalize");
+        assert_eq!(nested, json!({"keep": {"x": 1}, "max_steps": 512}));
     }
 }

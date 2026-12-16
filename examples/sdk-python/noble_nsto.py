@@ -16,6 +16,7 @@ import ctypes
 import ctypes.util
 import hmac
 import mmap
+import platform
 import struct
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -628,6 +629,8 @@ _PROT_WRITE = 2
 _PROT_EXEC = 4
 
 _CACHED_MPROTECT: Optional[Callable[[int, int, int], int]] = None
+_CACHED_CLEAR_CACHE: Optional[Callable[[int, int], None]] = None
+_CLEAR_CACHE_PROBED: bool = False
 
 
 def _get_mprotect() -> Callable[[int, int, int], int]:
@@ -647,6 +650,33 @@ def _get_mprotect() -> Callable[[int, int, int], int]:
     return _CACHED_MPROTECT
 
 
+def _clear_icache_if_needed(addr: int, size: int) -> None:
+    """Flush instruction cache on non-x86 architectures (e.g. AArch64) before `mprotect(RX)`."""
+    machine = platform.machine().lower()
+    if machine in ("x86_64", "amd64", "i386", "i686", "x86"):
+        return
+    global _CACHED_CLEAR_CACHE, _CLEAR_CACHE_PROBED
+    if not _CLEAR_CACHE_PROBED:
+        _CLEAR_CACHE_PROBED = True
+        for lib_candidate in (None, "libgcc_s.so.1", ctypes.util.find_library("c") or "libc.so.6"):
+            try:
+                lib = ctypes.CDLL(lib_candidate)
+                fn = getattr(lib, "__clear_cache", None)
+                if fn is not None:
+                    fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+                    fn.restype = None
+                    _CACHED_CLEAR_CACHE = fn
+                    break
+            except OSError:
+                continue
+    if _CACHED_CLEAR_CACHE is None:
+        raise NstoError(
+            "E_NSTO_ICACHE_FLUSH_UNAVAILABLE",
+            f"non-x86 architecture `{machine}` requires __clear_cache before mprotect(RX), but symbol was not found",
+        )
+    _CACHED_CLEAR_CACHE(addr, addr + size)
+
+
 class MappedNstoImage:
     """W^X anonymous `mmap` (`RW -> RX`) of a verified `NSTO` v1 RX image — ZERO `dlopen`/`ld.so`."""
 
@@ -660,6 +690,12 @@ class MappedNstoImage:
         buf = mmap.mmap(-1, map_size, prot=mmap.PROT_READ | mmap.PROT_WRITE)
         buf.write(rx)
         addr = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+        # Step 1.5: Flush I-cache on non-x86 architectures before sealing RX.
+        try:
+            _clear_icache_if_needed(addr, map_size)
+        except Exception:
+            buf.close()
+            raise
         # Step 2: Seal strictly to RX (`PROT_READ | PROT_EXEC`).
         rc = _get_mprotect()(addr, map_size, _PROT_READ | _PROT_EXEC)
         if rc != 0:
@@ -699,6 +735,7 @@ class ArtifactBaseTable:
     def __init__(self, *, live_mmap: bool = True) -> None:
         self._live_mmap = live_mmap
         self._slots: List[_BaseTableSlot] = []
+        self._retired_slabs: List[MappedNstoImage] = []
         self._closed = False
         self.mmap_alloc_count = 0
         self.hotswap_count = 0
@@ -706,6 +743,19 @@ class ArtifactBaseTable:
     @property
     def artifact_count(self) -> int:
         return len(self._slots)
+
+    @property
+    def retired_slab_count(self) -> int:
+        return len(self._retired_slabs)
+
+    def retire_old_slabs(self) -> int:
+        """Unmap all slabs retired by prior hot-swaps once callers have drained live handles."""
+        self._assert_open()
+        count = len(self._retired_slabs)
+        for slab in self._retired_slabs:
+            slab.close()
+        self._retired_slabs.clear()
+        return count
 
     def _assert_open(self) -> None:
         if self._closed:
@@ -884,7 +934,9 @@ class ArtifactBaseTable:
                 mapped=new_mapped,
             )
             if old_mapped is not None:
-                old_mapped.close()
+                # Retain retired slab until explicit `retire_old_slabs()` / `close()` so live
+                # `ctypes.CFUNCTYPE` handles cannot UAF/SIGSEGV mid-flight.
+                self._retired_slabs.append(old_mapped)
         else:
             new_base = (
                 synthetic_base_addr
@@ -930,6 +982,9 @@ class ArtifactBaseTable:
                 if slot.mapped is not None:
                     slot.mapped.close()
                     slot.mapped = None
+            for slab in self._retired_slabs:
+                slab.close()
+            self._retired_slabs.clear()
             self._slots.clear()
             self._closed = True
 

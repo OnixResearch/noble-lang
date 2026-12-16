@@ -17,19 +17,19 @@ use crate::ceremony::store::{
 };
 use crate::ceremony::{
     canonical_artifact_signing_message, compute_transcript_blake3, expected_lms_height_u32,
-    reject_classical_algorithm, CeremonyArtifactSignature, CeremonyDelegatePublicKey,
-    CeremonyDelegationCert, CeremonyInitReport, CeremonyRootPublicKey, CeremonyTranscript,
-    VerifiedCeremonyChain, CEREMONY_ARTIFACT_SIG_SCHEMA, CEREMONY_DELEGATE_PUBKEY_SCHEMA,
-    CEREMONY_DELEGATION_SCHEMA, CEREMONY_KEY_SCHEMA, CEREMONY_ROOT_PUBKEY_SCHEMA,
-    CEREMONY_STATE_SCHEMA, CEREMONY_TRANSCRIPT_SCHEMA, E_CEREMONY_PIN_MISMATCH,
-    E_CEREMONY_STATE_CORRUPT, E_CEREMONY_VERIFY_FAILED,
+    reject_classical_algorithm, validate_ceremony_identifier, CeremonyArtifactSignature,
+    CeremonyDelegatePublicKey, CeremonyDelegationCert, CeremonyInitReport, CeremonyRootPublicKey,
+    CeremonyTranscript, VerifiedCeremonyChain, CEREMONY_ARTIFACT_SIG_SCHEMA,
+    CEREMONY_DELEGATE_PUBKEY_SCHEMA, CEREMONY_DELEGATION_SCHEMA, CEREMONY_KEY_SCHEMA,
+    CEREMONY_ROOT_PUBKEY_SCHEMA, CEREMONY_STATE_SCHEMA, CEREMONY_TRANSCRIPT_SCHEMA,
+    E_CEREMONY_PIN_MISMATCH, E_CEREMONY_STATE_CORRUPT, E_CEREMONY_VERIFY_FAILED,
 };
 use crate::hss_signer::{
     acquire_key_dir_lock, atomic_write_file, build_full_lms_tree, csprng_bytes,
     current_utc_rfc3339, decode_fixed_hex_16, decode_fixed_hex_32, decode_nodes_hex,
     encode_nodes_hex, enforce_not_in_git_repo, ensure_private_key_dir, sign_lms_leaf,
-    GitRepoKeyGuard, SignerError, E_SIGNER_BAD_JSON, E_SIGNER_CLI_ARGS, E_SIGNER_IO,
-    E_SIGNER_KEY_ALREADY_EXISTS,
+    zeroize_string, GitRepoKeyGuard, SignerError, ZeroizingBytes, E_SIGNER_BAD_JSON,
+    E_SIGNER_CLI_ARGS, E_SIGNER_IO, E_SIGNER_KEY_ALREADY_EXISTS,
 };
 
 const ROLE_ROOT: &str = "ceremony_root";
@@ -111,10 +111,10 @@ fn generate_ceremony_key_material(
         ));
     }
     let mut tree_i = [0u8; 16];
-    let mut seed = [0u8; 32];
+    let mut seed = ZeroizingBytes::<32>::zeroed();
     csprng_bytes(&mut tree_i)?;
-    csprng_bytes(&mut seed)?;
-    let (lms_pk, nodes) = build_full_lms_tree(height, &tree_i, &seed)?;
+    csprng_bytes(seed.as_mut_slice())?;
+    let (lms_pk, nodes) = build_full_lms_tree(height, &tree_i, seed.as_array())?;
     let pubkey_blake3 = if role == ROLE_ROOT {
         let hss_pk = HssPublicKey::from_top_lms_pubkey(lms_pk.clone());
         blake3::Hash::from_bytes(hss_pk.pubkey_blake3()).to_hex().to_string()
@@ -122,14 +122,14 @@ fn generate_ceremony_key_material(
         blake3::Hash::from_bytes(lms_pk.pubkey_blake3()).to_hex().to_string()
     };
     let created_at_utc = current_utc_rfc3339();
-    let stored = StoredCeremonyKey {
+    let mut stored = StoredCeremonyKey {
         schema: CEREMONY_KEY_SCHEMA.to_string(),
         key_role: role.to_string(),
         ceremony_id: ceremony_id.to_string(),
         owner: owner.to_string(),
         height,
         tree_i_hex: encode_hex(&tree_i),
-        seed_hex: encode_hex(&seed),
+        seed_hex: encode_hex(seed.as_array()),
         lms_pubkey_hex: lms_pk.to_hex(),
         pubkey_blake3: pubkey_blake3.clone(),
         tree_nodes_hex: encode_nodes_hex(&nodes),
@@ -146,6 +146,7 @@ fn generate_ceremony_key_material(
         last_updated_utc: created_at_utc.clone(),
     };
     let state_b3 = write_initial_key_and_state(key_dir, &stored, &init_state)?;
+    zeroize_string(&mut stored.seed_hex);
     Ok((lms_pk, pubkey_blake3, state_b3, created_at_utc))
 }
 
@@ -157,6 +158,8 @@ pub fn ceremony_init(req: &CeremonyInitRequest) -> Result<CeremonyInitReport, Si
             "owner and ceremony_id must be non-empty",
         ));
     }
+    validate_ceremony_identifier("owner", &req.owner)?;
+    validate_ceremony_identifier("ceremony_id", &req.ceremony_id)?;
     let (top_pk, root_pubkey_blake3, initial_state_blake3, created_at_utc) =
         generate_ceremony_key_material(
             &req.root_dir,
@@ -257,11 +260,12 @@ pub fn ceremony_delegate(req: &CeremonyDelegateRequest) -> Result<CeremonyDelega
     ensure_private_key_dir(&req.root_dir)?;
     let _lock = acquire_key_dir_lock(&req.root_dir)?;
 
-    let root_key = load_stored_key(&req.root_dir, ROLE_ROOT)?;
+    let mut root_key = load_stored_key(&req.root_dir, ROLE_ROOT)?;
     let root_top_pk = LmsPublicKey::from_hex(&root_key.lms_pubkey_hex)
         .map_err(|e| SignerError::new(E_CEREMONY_STATE_CORRUPT, e.message))?;
     let root_tree_i = decode_fixed_hex_16("root tree_i", &root_key.tree_i_hex)?;
-    let root_seed = decode_fixed_hex_32("root seed", &root_key.seed_hex)?;
+    let root_seed = ZeroizingBytes::new(decode_fixed_hex_32("root seed", &root_key.seed_hex)?);
+    zeroize_string(&mut root_key.seed_hex);
     let root_nodes = decode_nodes_hex(root_key.height, &root_key.tree_nodes_hex, root_top_pk.root())?;
 
     let (delegate_meta, delegate_pk) = match &req.delegate_source {
@@ -275,6 +279,7 @@ pub fn ceremony_delegate(req: &CeremonyDelegateRequest) -> Result<CeremonyDelega
             if delegate_id.trim().is_empty() {
                 return Err(SignerError::new(E_SIGNER_CLI_ARGS, "delegate_id must be non-empty"));
             }
+            validate_ceremony_identifier("delegate_id", delegate_id)?;
             let (pk, pk_b3, _, created_at) = generate_ceremony_key_material(
                 delegate_dir,
                 ROLE_DELEGATE,
@@ -312,16 +317,16 @@ pub fn ceremony_delegate(req: &CeremonyDelegateRequest) -> Result<CeremonyDelega
         &issued_at_utc,
     )?;
 
-    let mut sig_c = [0u8; 32];
-    csprng_bytes(&mut sig_c)?;
+    let mut sig_c = ZeroizingBytes::<32>::zeroed();
+    csprng_bytes(sig_c.as_mut_slice())?;
     let delegate_pk_wire = delegate_pk.to_bytes();
     let sig0 = sign_lms_leaf(
         root_key.height,
         &root_tree_i,
-        &root_seed,
+        root_seed.as_array(),
         &root_nodes,
         root_leaf_q,
-        sig_c,
+        *sig_c.as_array(),
         &delegate_pk_wire,
     )?;
     verify_lms_signature(&root_top_pk, &sig0, &delegate_pk_wire)
@@ -357,11 +362,12 @@ pub fn ceremony_sign_artifact(
     ensure_private_key_dir(&req.delegate_dir)?;
     let _lock = acquire_key_dir_lock(&req.delegate_dir)?;
 
-    let del_key = load_stored_key(&req.delegate_dir, ROLE_DELEGATE)?;
+    let mut del_key = load_stored_key(&req.delegate_dir, ROLE_DELEGATE)?;
     let del_pk = LmsPublicKey::from_hex(&del_key.lms_pubkey_hex)
         .map_err(|e| SignerError::new(E_CEREMONY_STATE_CORRUPT, e.message))?;
     let del_i = decode_fixed_hex_16("delegate tree_i", &del_key.tree_i_hex)?;
-    let del_seed = decode_fixed_hex_32("delegate seed", &del_key.seed_hex)?;
+    let del_seed = ZeroizingBytes::new(decode_fixed_hex_32("delegate seed", &del_key.seed_hex)?);
+    zeroize_string(&mut del_key.seed_hex);
     let del_nodes = decode_nodes_hex(del_key.height, &del_key.tree_nodes_hex, del_pk.root())?;
 
     let del_raw = fs::read_to_string(&req.delegation_path).map_err(|e| {
@@ -400,9 +406,17 @@ pub fn ceremony_sign_artifact(
         &signed_at_utc,
     )?;
 
-    let mut sig_c = [0u8; 32];
-    csprng_bytes(&mut sig_c)?;
-    let sig1 = sign_lms_leaf(del_key.height, &del_i, &del_seed, &del_nodes, delegate_leaf_q, sig_c, &msg)?;
+    let mut sig_c = ZeroizingBytes::<32>::zeroed();
+    csprng_bytes(sig_c.as_mut_slice())?;
+    let sig1 = sign_lms_leaf(
+        del_key.height,
+        &del_i,
+        del_seed.as_array(),
+        &del_nodes,
+        delegate_leaf_q,
+        *sig_c.as_array(),
+        &msg,
+    )?;
     verify_lms_signature(&del_pk, &sig1, &msg)
         .map_err(|e| SignerError::new(e.code, format!("self-verify sig1 failed: {}", e.message)))?;
 
@@ -628,10 +642,11 @@ pub fn ceremony_verify(req: &CeremonyVerifyRequest) -> Result<VerifiedCeremonyCh
                         .map_err(|e| SignerError::new(e.code, e.message))?;
                     if audit.level0_leaf_q() != root_leaf_q
                         || audit.level1_leaf_q() != delegate_leaf_q
+                        || audit.child_pubkey_blake3() != computed_del_b3
                     {
                         return Err(SignerError::new(
                             E_CEREMONY_VERIFY_FAILED,
-                            "HSS L2 audit leaf indices disagree with delegation/artifact indices",
+                            "HSS L2 audit leaf indices or child pubkey disagree with delegation/artifact chain",
                         ));
                     }
                     Some(audit)

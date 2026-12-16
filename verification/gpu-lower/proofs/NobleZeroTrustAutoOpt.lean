@@ -113,46 +113,88 @@ open NobleModelMigrations (clCalleeBytes clCalleeBytesTampered clPlacedCallee cl
                Identity & Zero-Trust Adversarial Model
     ============================================================================ -/
 
-/-- Exact byte encoder for `CoreInsn` whose emitted length matches `insnByteLen` identically
-(used directly by the consumer's zero-trust `.rewrite` eligibility gate to bind abstract
-rewrite-trace outputs to exact admitted machine bytes). -/
+/-- Build 64-bit REX prefix (`0x48 | (R << 2) | B`) where `regExt` extends ModRM.reg
+    and `rmExt` extends ModRM.rm / opcode `+rd`. -/
+private def ztRexW (regExt rmExt : Bool) : UInt8 :=
+  (0x48 : UInt8) ||| (if regExt then (0x04 : UInt8) else 0x00) ||| (if rmExt then (0x01 : UInt8) else 0x00)
+
+/-- Build ModRM byte `mod=11 (0xC0) | ((reg.low3) << 3) | rm.low3`. -/
+private def ztModRMReg (reg rm : Gpr) : UInt8 :=
+  (0xc0 : UInt8) ||| (reg.low3 <<< 3) ||| rm.low3
+
+/-- Build ModRM byte with opcode extension `/ext`: `mod=11 (0xC0) | ((ext &&& 7) << 3) | rm.low3`. -/
+private def ztModRMExt (ext : UInt8) (rm : Gpr) : UInt8 :=
+  (0xc0 : UInt8) ||| ((ext &&& 7) <<< 3) ||| rm.low3
+
+/-- Architectural x86-64 4-bit condition-code nibble `cc` (Intel SDM Vol. 2):
+    `CMOVcc` opcode = `0x0F (0x40 ||| cc)`, `Jcc rel32` opcode = `0x0F (0x80 ||| cc)`. -/
+private def ztCondCodeNib : CondCode → UInt8
+  | .eq  => 0x04 -- E / Z
+  | .ne  => 0x05 -- NE / NZ
+  | .ult => 0x02 -- B / C
+  | .uge => 0x03 -- AE / NC
+  | .ule => 0x06 -- BE / NA
+  | .ugt => 0x07 -- A / NBE
+  | .slt => 0x0c -- L / NGE
+  | .sge => 0x0d -- GE / NL
+  | .sle => 0x0e -- LE / NG
+  | .sgt => 0x0f -- G / NLE
+
+/-- Exact architecturally valid x86-64 byte encoder for `CoreInsn` whose emitted length
+    matches `insnByteLen` identically (used directly by the consumer's zero-trust `.rewrite`
+    eligibility gate to bind abstract rewrite-trace outputs to exact admitted machine bytes). -/
 def ztEncodeCoreInsn : CoreInsn → List UInt8
-  | .movRR dst src         => [0x48, 0x89, (dst.enc <<< 4) ||| src.enc]
-  | .movImm dst imm        => [0x48, 0xb8 ||| (dst.enc &&& 7),
+  | .movRR dst src         => [ztRexW src.isExt dst.isExt, 0x89, ztModRMReg src dst]
+  | .movImm dst imm        => [ztRexW false dst.isExt, (0xb8 : UInt8) ||| dst.low3,
                                (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
                                (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8,
                                (imm >>> 32).toNat.toUInt8, (imm >>> 40).toNat.toUInt8,
                                (imm >>> 48).toNat.toUInt8, (imm >>> 56).toNat.toUInt8]
-  | .addRR dst src         => [0x48, 0x01, (dst.enc <<< 4) ||| src.enc]
-  | .addImm dst imm        => if imm == 0#64 then [0x48, 0x83, 0xc0 ||| dst.enc, 0x00]
-                              else [0x48, 0x81, 0xc0 ||| dst.enc,
+  | .addRR dst src         => [ztRexW src.isExt dst.isExt, 0x01, ztModRMReg src dst]
+  | .addImm dst imm        => if imm == 0#64 then [ztRexW false dst.isExt, 0x83, ztModRMExt 0 dst, 0x00]
+                              else [ztRexW false dst.isExt, 0x81, ztModRMExt 0 dst,
                                     (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
                                     (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8]
-  | .xorRR dst src         => [0x48, 0x31, (dst.enc <<< 4) ||| src.enc]
-  | .orRR dst src          => [0x48, 0x09, (dst.enc <<< 4) ||| src.enc]
-  | .andRR dst src         => [0x48, 0x21, (dst.enc <<< 4) ||| src.enc]
-  | .shlImm dst k          => [0x48, 0xc1, 0xe0 ||| dst.enc, k]
-  | .shrImm dst k          => [0x48, 0xc1, 0xe8 ||| dst.enc, k]
-  | .shlOneCompact dst     => [0x48, 0xd1, 0xe0 ||| dst.enc]
-  | .rolImm dst k          => if k == 1 then [0x48, 0xd1, 0xc0 ||| dst.enc]
-                              else [0x48, 0xc1, 0xc0 ||| dst.enc, k]
-  | .cmpRR lhs rhs         => [0x48, 0x39, (lhs.enc <<< 4) ||| rhs.enc]
-  | .cmpImm lhs imm        => if imm == 0#64 then [0x48, 0x83, 0xf8 ||| lhs.enc, 0x00]
-                              else [0x48, 0x81, 0xf8 ||| lhs.enc,
+  | .xorRR dst src         => [ztRexW src.isExt dst.isExt, 0x31, ztModRMReg src dst]
+  | .orRR dst src          => [ztRexW src.isExt dst.isExt, 0x09, ztModRMReg src dst]
+  | .andRR dst src         => [ztRexW src.isExt dst.isExt, 0x21, ztModRMReg src dst]
+  | .shlImm dst k          => [ztRexW false dst.isExt, 0xc1, ztModRMExt 4 dst, k]
+  | .shrImm dst k          => [ztRexW false dst.isExt, 0xc1, ztModRMExt 5 dst, k]
+  | .shlOneCompact dst     => [ztRexW false dst.isExt, 0xd1, ztModRMExt 4 dst]
+  | .rolImm dst k          => if k == 1 then [ztRexW false dst.isExt, 0xd1, ztModRMExt 0 dst]
+                              else [ztRexW false dst.isExt, 0xc1, ztModRMExt 0 dst, k]
+  | .cmpRR lhs rhs         => [ztRexW rhs.isExt lhs.isExt, 0x39, ztModRMReg rhs lhs]
+  | .cmpImm lhs imm        => if imm == 0#64 then [ztRexW false lhs.isExt, 0x83, ztModRMExt 7 lhs, 0x00]
+                              else [ztRexW false lhs.isExt, 0x81, ztModRMExt 7 lhs,
                                     (imm >>> 0).toNat.toUInt8, (imm >>> 8).toNat.toUInt8,
                                     (imm >>> 16).toNat.toUInt8, (imm >>> 24).toNat.toUInt8]
-  | .testSelf reg          => [0x48, 0x85, (reg.enc <<< 4) ||| reg.enc]
-  | .cmov _ dst src        => [0x48, 0x0f, 0x44, (dst.enc <<< 4) ||| src.enc]
-  | .jcc _ tgt             => [0x0f, 0x84, tgt.toUInt8, 0, 0, 0]
-  | .jmp tgt               => [0xe9, tgt.toUInt8, 0, 0, 0]
-  | .load64 dst addrReg    => if addrReg.low3 == 4 || addrReg.low3 == 5
-                              then [0x48, 0x8b, (dst.enc <<< 4) ||| addrReg.enc, 0x00]
-                              else [0x48, 0x8b, (dst.enc <<< 4) ||| addrReg.enc]
-  | .store64 addrReg valReg => if addrReg.low3 == 4 || addrReg.low3 == 5
-                              then [0x48, 0x89, (valReg.enc <<< 4) ||| addrReg.enc, 0x00]
-                              else [0x48, 0x89, (valReg.enc <<< 4) ||| addrReg.enc]
-  | .pushReg r             => if r.isExt then [0x41, 0x50 ||| r.low3] else [0x50 ||| r.low3]
-  | .popReg r              => if r.isExt then [0x41, 0x58 ||| r.low3] else [0x58 ||| r.low3]
+  | .testSelf reg          => [ztRexW reg.isExt reg.isExt, 0x85, ztModRMReg reg reg]
+  | .cmov cc dst src       => [ztRexW dst.isExt src.isExt, 0x0f, (0x40 : UInt8) ||| ztCondCodeNib cc,
+                               ztModRMReg dst src]
+  | .jcc cc tgt            => [0x0f, (0x80 : UInt8) ||| ztCondCodeNib cc,
+                               (tgt &&& 0xff).toUInt8, ((tgt >>> 8) &&& 0xff).toUInt8,
+                               ((tgt >>> 16) &&& 0xff).toUInt8, ((tgt >>> 24) &&& 0xff).toUInt8]
+  | .jmp tgt               => [0xe9,
+                               (tgt &&& 0xff).toUInt8, ((tgt >>> 8) &&& 0xff).toUInt8,
+                               ((tgt >>> 16) &&& 0xff).toUInt8, ((tgt >>> 24) &&& 0xff).toUInt8]
+  | .load64 dst addrReg    =>
+      if addrReg.low3 == 4 then
+        -- rsp / r12 base requires SIB = 0x24 (scale=0, index=none(4), base=4)
+        [ztRexW dst.isExt addrReg.isExt, 0x8b, (dst.low3 <<< 3) ||| (0x04 : UInt8), 0x24]
+      else if addrReg.low3 == 5 then
+        -- rbp / r13 base requires mod=01 + disp8=0x00 (mod=00, rm=5 is RIP-relative)
+        [ztRexW dst.isExt addrReg.isExt, 0x8b, (0x40 : UInt8) ||| (dst.low3 <<< 3) ||| (0x05 : UInt8), 0x00]
+      else
+        [ztRexW dst.isExt addrReg.isExt, 0x8b, (dst.low3 <<< 3) ||| addrReg.low3]
+  | .store64 addrReg valReg =>
+      if addrReg.low3 == 4 then
+        [ztRexW valReg.isExt addrReg.isExt, 0x89, (valReg.low3 <<< 3) ||| (0x04 : UInt8), 0x24]
+      else if addrReg.low3 == 5 then
+        [ztRexW valReg.isExt addrReg.isExt, 0x89, (0x40 : UInt8) ||| (valReg.low3 <<< 3) ||| (0x05 : UInt8), 0x00]
+      else
+        [ztRexW valReg.isExt addrReg.isExt, 0x89, (valReg.low3 <<< 3) ||| addrReg.low3]
+  | .pushReg r             => if r.isExt then [0x41, (0x50 : UInt8) ||| r.low3] else [(0x50 : UInt8) ||| r.low3]
+  | .popReg r              => if r.isExt then [0x41, (0x58 : UInt8) ||| r.low3] else [(0x58 : UInt8) ||| r.low3]
   | .ret                   => [0xc3]
 
 /-- Encode an entire `List CoreInsn` into exact x86-64 bytes. -/
@@ -161,8 +203,21 @@ def ztEncodeCoreProg (prog : List CoreInsn) : List UInt8 :=
 
 private theorem ztEncodeCoreInsn_len (ins : CoreInsn) :
     (ztEncodeCoreInsn ins).length = insnByteLen ins := by
-  cases ins <;> simp only [ztEncodeCoreInsn, insnByteLen] <;>
-    (try split) <;> rfl
+  cases ins with
+  | load64 _ addrReg => cases addrReg <;> rfl
+  | store64 addrReg _ => cases addrReg <;> rfl
+  | _ => simp only [ztEncodeCoreInsn, insnByteLen] <;> (try split) <;> rfl
+
+/-- Architectural encoding sanity checks for `ztEncodeCoreInsn` (REX.R/REX.B, ModRM `0xC0`,
+    SIB `0x24`, `rbp` disp8 `0x00`, and `CMOVcc`/`Jcc` condition-code opcodes). -/
+theorem ztEncodeCoreInsn_x86_64_kat :
+    ztEncodeCoreInsn (.movRR .r8 .r9) = [0x4d, 0x89, 0xc8] ∧
+    ztEncodeCoreInsn (.cmov .ne .r10 .r11) = [0x4d, 0x0f, 0x45, 0xd3] ∧
+    ztEncodeCoreInsn (.jcc .slt 0x1234) = [0x0f, 0x8c, 0x34, 0x12, 0x00, 0x00] ∧
+    ztEncodeCoreInsn (.load64 .rax .rsp) = [0x48, 0x8b, 0x04, 0x24] ∧
+    ztEncodeCoreInsn (.load64 .rax .rbp) = [0x48, 0x8b, 0x45, 0x00] ∧
+    ztEncodeCoreInsn (.store64 .r12 .r15) = [0x4d, 0x89, 0x3c, 0x24] :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 /-- Exact byte-length parity between `ztEncodeCoreProg` and `NobleRewriteTrace.programByteLen`. -/
 theorem ztEncodeCoreProg_length_eq_programByteLen (prog : List CoreInsn) :

@@ -136,18 +136,20 @@ pub struct StoreWorldMerkleNode {
 }
 
 impl StoreWorldMerkleNode {
-    /// Recompute `merkle_blake3` strictly from `canonical_bytes_hex` (fail-closed integrity check).
+    /// Recompute `merkle_blake3` strictly from `canonical_bytes_hex` AND verify that every
+    /// structured header field (`arity`, `num_slots`, `ret_slot`, `entry_pre_blake3`,
+    /// `callee_edges`, `body_blake3`) matches the exact canonical bytes and body hash.
     pub fn verify_digest(&self) -> Result<(), CallError> {
         let Self {
             schema,
             node_kind,
             merkle_blake3,
-            entry_pre_blake3: _,
-            body_blake3: _,
-            arity: _,
-            num_slots: _,
-            ret_slot: _,
-            callee_edges: _,
+            entry_pre_blake3,
+            body_blake3,
+            arity,
+            num_slots,
+            ret_slot,
+            callee_edges,
             canonical_bytes_hex,
             export_alias_side_table: _,
         } = self;
@@ -167,6 +169,49 @@ impl StoreWorldMerkleNode {
             ));
         }
         let raw = decode_hex_bytes(canonical_bytes_hex)?;
+
+        // Re-encode the exact canonical header from the structured fields and verify `raw` starts
+        // with it, then verify `body_blake3` matches the trailing body byte slice!
+        let mut expected_header = Vec::with_capacity(128);
+        expected_header.extend_from_slice(MAGIC_HEADER);
+        expected_header.push(TAG_NODE_STORE_WORLD_V2);
+        expected_header.extend_from_slice(&SW_MERKLE_FORMAT_VERSION.to_le_bytes());
+        push_checked_u32(*arity, "arity", &mut expected_header)?;
+        push_checked_u32(*num_slots, "num_slots", &mut expected_header)?;
+        push_checked_u32(*ret_slot, "ret_slot", &mut expected_header)?;
+        expected_header.extend_from_slice(&decode_blake3_32(entry_pre_blake3)?);
+        push_checked_u32(callee_edges.len(), "callee_edges.len", &mut expected_header)?;
+        for edge in callee_edges {
+            encode_merkle_edge(edge, &mut expected_header)?;
+        }
+        let expected_body_raw = decode_blake3_32(body_blake3)?;
+        expected_header.extend_from_slice(&expected_body_raw);
+
+        if !raw.starts_with(&expected_header) {
+            return Err(CallError::new(
+                "E_SW_MERKLE_HEADER_MISMATCH",
+                "StoreWorldMerkleNode structured header fields disagree with canonical_bytes_hex"
+                    .to_string(),
+            ));
+        }
+        let body_slice = &raw[expected_header.len()..];
+        if body_slice.is_empty() {
+            return Err(CallError::new(
+                "E_SW_MERKLE_BODY_DIGEST_MISMATCH",
+                "StoreWorldMerkleNode canonical_bytes_hex has empty body slice".to_string(),
+            ));
+        }
+        let recomputed_body = blake3_domain_raw(SW_MERKLE_BODY_DOMAIN, body_slice);
+        if recomputed_body != expected_body_raw {
+            return Err(CallError::new(
+                "E_SW_MERKLE_BODY_DIGEST_MISMATCH",
+                format!(
+                    "StoreWorldMerkleNode body_blake3 mismatch (recorded={body_blake3}, recomputed={})",
+                    hex_encode(&recomputed_body)
+                ),
+            ));
+        }
+
         let expected = hex_encode(&blake3_domain_raw(SW_MERKLE_V2_DOMAIN, &raw));
         if expected != merkle_blake3.as_str() {
             return Err(CallError::new(
@@ -954,5 +999,92 @@ fn id_fn(buf.u8 %a, %b: i64, %c: i64, %d: i64) -> i64 {
         node.merkle_blake3 = Blake3Hex::parse(&"0".repeat(64)).expect("zero hex");
         let err = node.verify_digest().expect_err("tampered node MUST fail");
         assert_eq!(err.code, "E_SW_MERKLE_DIGEST_MISMATCH");
+    }
+
+    #[test]
+    fn negative_p1_26a_spoofed_structured_fields_fail_closed() {
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let src = r#"
+@pre readable_const 0 16
+fn id_fn(buf.u8 %a, %b: i64, %c: i64, %d: i64) -> i64 {
+  ret %b
+}
+"#;
+        let prog = parse_store_world_ssa(src, &reg).expect("parse");
+        let clean = hash_store_world_as_merkle_v2(&prog).expect("hash");
+        clean.verify_digest().expect("clean verifies");
+
+        let zero_b3 = Blake3Hex::parse(&"0".repeat(64)).expect("zero hex");
+
+        // Spoof arity
+        let mut n_arity = clean.clone();
+        n_arity.arity = clean.arity.saturating_add(1);
+        assert_eq!(
+            n_arity.verify_digest().expect_err("spoofed arity").code,
+            "E_SW_MERKLE_HEADER_MISMATCH"
+        );
+
+        // Spoof num_slots
+        let mut n_slots = clean.clone();
+        n_slots.num_slots = clean.num_slots.saturating_add(1);
+        assert_eq!(
+            n_slots.verify_digest().expect_err("spoofed num_slots").code,
+            "E_SW_MERKLE_HEADER_MISMATCH"
+        );
+
+        // Spoof ret_slot
+        let mut n_ret = clean.clone();
+        n_ret.ret_slot = clean.ret_slot.saturating_add(1);
+        assert_eq!(
+            n_ret.verify_digest().expect_err("spoofed ret_slot").code,
+            "E_SW_MERKLE_HEADER_MISMATCH"
+        );
+
+        // Spoof entry_pre_blake3
+        let mut n_pre = clean.clone();
+        n_pre.entry_pre_blake3 = zero_b3.clone();
+        assert_eq!(
+            n_pre.verify_digest().expect_err("spoofed entry_pre_blake3").code,
+            "E_SW_MERKLE_HEADER_MISMATCH"
+        );
+
+        // Spoof body_blake3
+        let mut n_body = clean.clone();
+        n_body.body_blake3 = zero_b3.clone();
+        assert_eq!(
+            n_body.verify_digest().expect_err("spoofed body_blake3").code,
+            "E_SW_MERKLE_HEADER_MISMATCH"
+        );
+
+        // Spoof callee_edges
+        let mut n_edges = clean.clone();
+        n_edges.callee_edges.push(StoreWorldMerkleEdge::Builtin {
+            callee_idx: 0,
+            builtin_kind_tag: 1,
+            callee_ssa_blake3: zero_b3.clone(),
+        });
+        assert_eq!(
+            n_edges.verify_digest().expect_err("spoofed callee_edges").code,
+            "E_SW_MERKLE_HEADER_MISMATCH"
+        );
+
+        // Co-spoof body_blake3 AND canonical_bytes_hex header + merkle_blake3 with mismatched body bytes
+        let mut raw = decode_hex_bytes(&clean.canonical_bytes_hex).expect("decode");
+        // Flip last byte of body while keeping header's body_blake3 unchanged and recomputing merkle_blake3
+        if let Some(last) = raw.last_mut() {
+            *last ^= 0xFF;
+        }
+        let mut n_body_mismatch = clean.clone();
+        n_body_mismatch.canonical_bytes_hex = hex_encode(&raw);
+        n_body_mismatch.merkle_blake3 =
+            Blake3Hex::parse(&hex_encode(&blake3_domain_raw(SW_MERKLE_V2_DOMAIN, &raw)))
+                .expect("rehash");
+        assert_eq!(
+            n_body_mismatch
+                .verify_digest()
+                .expect_err("body hash mismatch")
+                .code,
+            "E_SW_MERKLE_BODY_DIGEST_MISMATCH"
+        );
     }
 }

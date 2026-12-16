@@ -1067,7 +1067,7 @@ fn test_15_unix_socket_and_loopback_http_transports_plus_non_loopback_refused() 
     let body = br#"{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"read_doc","arguments":{}}}"#;
     let mut s2 = TcpStream::connect(bound_addr).expect("connect mcp");
     let req_http = format!(
-        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\n\r\n",
+        "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
     s2.write_all(req_http.as_bytes()).expect("write hdr");

@@ -225,7 +225,13 @@ class TestNstoConformanceAndLiveNoDlopen(unittest.TestCase):
             self.assertEqual(swapped.entry_count, 3)
             self.assertEqual(tbl.mmap_alloc_count, 2)
             self.assertEqual(tbl.hotswap_count, 1)
+            self.assertEqual(tbl.retired_slab_count, 1)
             self.assertNotEqual(tbl.table_blake3(), digest_before)
+
+            # Previously bound v1 handle MUST remain valid (no immediate munmap UAF!) until drained.
+            self.assertEqual(fn_xor_v1(10, 3), (10 ^ 3) + 1)
+            self.assertEqual(tbl.retire_old_slabs(), 1)
+            self.assertEqual(tbl.retired_slab_count, 0)
 
             base_v2 = tbl.get_base_addr(dep_idx)
             self.assertEqual(tbl.resolve_slot_offset(dep_idx, 0), 0)

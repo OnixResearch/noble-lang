@@ -172,15 +172,15 @@ static void noble_npkg_baremetal_unmap_rx_(void *ctx, void *rx_base, size_t rx_l
         return;
     }
 
-    bool can_scrub = (arena->mark_rx == NULL);
+    bool can_reclaim = (arena->mark_rx == NULL);
     if (arena->mark_rw != NULL) {
-        can_scrub = arena->mark_rw(arena->user_ctx, rx_base, alloc_len);
+        can_reclaim = arena->mark_rw(arena->user_ctx, rx_base, alloc_len);
     }
-    if (can_scrub) {
+    if (can_reclaim) {
         noble_npkg_memset(rx_base, 0, alloc_len);
-    }
-    if (rel_off + alloc_len == arena->used) {
-        arena->used = rel_off;
+        if (rel_off + alloc_len == arena->used) {
+            arena->used = rel_off;
+        }
     }
     arena->unmap_rx_calls++;
 }

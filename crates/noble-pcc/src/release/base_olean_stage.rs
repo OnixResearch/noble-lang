@@ -247,12 +247,16 @@ fn try_upgrade_v1_manifest_in_place(
         olean_blake3: Some(olean_blake3.clone()),
     };
     let Ok(json) = serde_json::to_vec_pretty(&manifest) else { return; };
-    if set_mode_optb(cache_dir, 0o700).is_err() { return; }
-    let tmp = cache_dir.join(format!(".manifest-v2-{}-{}.tmp", std::process::id(), PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed)));
-    if write_sealed_file(&tmp, &json).is_ok() {
+    let Some(parent) = cache_dir.parent() else { return; };
+    let tmp = parent.join(format!(".manifest-v2-{}-{}.tmp", std::process::id(), PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed)));
+    if write_sealed_file(&tmp, &json).is_err() {
+        if fs::remove_file(&tmp).is_err() {}
+        return;
+    }
+    if set_mode_optb(cache_dir, 0o700).is_ok() {
         if fs::rename(&tmp, cache_dir.join(BASE_OLEAN_MANIFEST_FILE)).is_err() && fs::remove_file(&tmp).is_err() {}
+        if set_mode_optb(cache_dir, 0o500).is_err() {}
     } else if fs::remove_file(&tmp).is_err() {}
-    if set_mode_optb(cache_dir, 0o500).is_err() {}
 }
 
 impl VerifiedBaseOleanStage {
@@ -297,10 +301,14 @@ impl VerifiedBaseOleanStage {
             if !actual_set.contains(req) { return Err(deny("E_OPTB_BASE_STAGE_MISSING_FILE", format!("missing required file `{req}`"))); }
         }
         let manifest_bytes = read_regular_bounded(&cache_dir.join(BASE_OLEAN_MANIFEST_FILE), MAX_MANIFEST_BYTES, "E_OPTB_BASE_STAGE_MANIFEST_INVALID")?;
+        let manifest_str = std::str::from_utf8(&manifest_bytes)
+            .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("manifest is not UTF-8: {e}")))?;
+        let manifest_val = crate::strict_json::parse_strict_json_object(manifest_str)
+            .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
         let RawBaseOleanManifest {
             schema, cache_key, lean_binary_sha256, libleanshared_sha256,
             base_closure_blake3, olean_sha256, olean_blake3, manifest_blake3,
-        } = serde_json::from_slice::<RawBaseOleanManifest>(&manifest_bytes)
+        } = serde_json::from_value::<RawBaseOleanManifest>(manifest_val)
             .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
         let is_v2 = match (schema.as_str(), &olean_blake3) {
             (BASE_OLEAN_MANIFEST_SCHEMA_V2, Some(b3)) if b3.len() == closure.modules().len() => true,
@@ -467,10 +475,19 @@ fn read_regular_bounded(path: &Path, max_bytes: u64, err_code: &'static str) -> 
     if meta.file_type().is_symlink() {
         return Err(deny("E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN", format!("symlink forbidden at `{}`", path.display())));
     }
-    if !meta.file_type().is_file() || meta.len() > max_bytes {
+    let file = fs::File::open(path).map_err(|e| deny(err_code, format!("open `{}`: {e}", path.display())))?;
+    let fmeta = file.metadata().map_err(|e| deny(err_code, format!("fstat `{}`: {e}", path.display())))?;
+    if !fmeta.file_type().is_file() || fmeta.len() > max_bytes {
         return Err(deny(err_code, format!("invalid or oversized file `{}`", path.display())));
     }
-    fs::read(path).map_err(|e| deny(err_code, format!("read `{}`: {e}", path.display())))
+    let mut buf = Vec::with_capacity(usize::try_from(fmeta.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|e| deny(err_code, format!("read `{}`: {e}", path.display())))?;
+    if buf.len() as u64 > max_bytes {
+        return Err(deny(err_code, format!("oversized file `{}` (> {max_bytes} bytes)", path.display())));
+    }
+    Ok(buf)
 }
 
 fn materialize_private_ro_stage(oleans: &BTreeMap<String, Vec<u8>>) -> Result<EphemeralPrivateDir, ReleaseDenial> {
@@ -901,5 +918,25 @@ mod tests {
         )
         .expect_err("missing prebuilt dir MUST fail closed");
         assert_eq!(err.code, "E_OPTB_BASE_STAGE_MISSING");
+
+        // 8. P2-2: duplicate JSON key and non-object JSON root in manifest MUST fail closed!
+        let dir_dup = root.path().join("dup_key");
+        write_synthetic_cache_dir(&dir_dup, &tc, BaseOleanClosure::StoreWorld);
+        let raw_manifest = fs::read_to_string(dir_dup.join(BASE_OLEAN_MANIFEST_FILE)).expect("read");
+        let dup_manifest = raw_manifest.replacen('{', "{\"schema\":\"dup\",", 1);
+        fs::write(dir_dup.join(BASE_OLEAN_MANIFEST_FILE), dup_manifest).expect("write dup");
+        assert_eq!(
+            VerifiedBaseOleanStage::load_verified_from_dir(&dir_dup, &tc, BaseOleanClosure::StoreWorld)
+                .expect_err("duplicate manifest JSON key MUST fail closed")
+                .code,
+            "E_OPTB_BASE_STAGE_MANIFEST_INVALID"
+        );
+        fs::write(dir_dup.join(BASE_OLEAN_MANIFEST_FILE), b"[]").expect("write array");
+        assert_eq!(
+            VerifiedBaseOleanStage::load_verified_from_dir(&dir_dup, &tc, BaseOleanClosure::StoreWorld)
+                .expect_err("non-object manifest JSON root MUST fail closed")
+                .code,
+            "E_OPTB_BASE_STAGE_MANIFEST_INVALID"
+        );
     }
 }

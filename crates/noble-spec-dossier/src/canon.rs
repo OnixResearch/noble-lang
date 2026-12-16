@@ -354,6 +354,19 @@ pub fn parse_canon_json(raw: &str) -> Result<CanonValue, CanonError> {
 
 /// Strict `noble-canon-json/v1` parser operating directly on raw UTF-8 bytes.
 pub fn parse_canon_json_bytes(bytes: &[u8]) -> Result<CanonValue, CanonError> {
+    parse_canon_json_bytes_inner(bytes, false)
+}
+
+/// Validates raw UTF-8 JSON for all `noble-canon-json/v1` structural/key invariants
+/// (no BOM, no duplicate keys post-unescaping, no forbidden/numeric/astral keys, no lone
+/// surrogates, no non-finite numbers, bounded nesting depth, no trailing bytes) while
+/// permitting finite floating-point numbers in legacy display-only fields.
+pub fn validate_json_keys_strict_allow_floats(raw: &str) -> Result<(), CanonError> {
+    let _ = parse_canon_json_bytes_inner(raw.as_bytes(), true)?;
+    Ok(())
+}
+
+fn parse_canon_json_bytes_inner(bytes: &[u8], allow_floats: bool) -> Result<CanonValue, CanonError> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return Err(CanonError::new(
             CanonErrorCode::BomForbidden,
@@ -369,6 +382,7 @@ pub fn parse_canon_json_bytes(bytes: &[u8]) -> Result<CanonValue, CanonError> {
     let mut parser = StrictJsonParser {
         bytes: text.as_bytes(),
         pos: 0,
+        allow_floats,
     };
     parser.skip_ws();
     let val = parser.parse_value(0)?;
@@ -425,6 +439,7 @@ pub fn canonical_blake3_domain_of<T: Serialize>(
 struct StrictJsonParser<'a> {
     bytes: &'a [u8],
     pos: usize,
+    allow_floats: bool,
 }
 
 impl<'a> StrictJsonParser<'a> {
@@ -785,6 +800,21 @@ impl<'a> StrictJsonParser<'a> {
                 }
             }
             let tok = std::str::from_utf8(&self.bytes[start..self.pos]).unwrap_or("<non-utf8>");
+            if self.allow_floats {
+                let parsed: f64 = tok.parse().map_err(|_| {
+                    CanonError::new(
+                        CanonErrorCode::NonfiniteNumber,
+                        format!("invalid floating-point JSON number `{tok}`"),
+                    )
+                })?;
+                if !parsed.is_finite() {
+                    return Err(CanonError::new(
+                        CanonErrorCode::NonfiniteNumber,
+                        format!("non-finite JSON number `{tok}` is forbidden"),
+                    ));
+                }
+                return Ok(CanonValue::Null);
+            }
             return Err(CanonError::new(
                 CanonErrorCode::NonintegerNumber,
                 format!("non-integer or scientific-notation JSON number `{tok}` is forbidden"),

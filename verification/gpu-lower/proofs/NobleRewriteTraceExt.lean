@@ -32,8 +32,8 @@ fusion, and packed 4×32-bit / 2×64-bit SIMD rewrite rules** (total **29 proved
   - `rule119_xor_imm_fuse`: `[xorImm r c1, xorImm r c2]` -> `[xorImm r (c1 ^^^ c2)]` (`-7 B`)
 - **Packed 128-bit SIMD (4×32-bit & 2×64-bit) Lane Rules (5 rules, IDs 120–124):**
   - `rule120_v_xor_self_zero`: `[vXorRR v v]` -> `[vZero v]` (`-1 B`)
-  - `rule121_v_rol32x4_fuse`: `[vRol32x4 v c1, vRol32x4 v c2]` -> `[vRol32x4 v ((c1 + c2) % 32)]` (`-5 B`)
-  - `rule122_v_rol64x2_fuse`: `[vRol64x2 v c1, vRol64x2 v c2]` -> `[vRol64x2 v ((c1 + c2) % 64)]` (`-5 B`)
+  - `rule121_v_rol32x4_fuse`: `[vRol32x4 v c1, vRol32x4 v c2]` -> `[vRol32x4 v ((c1 + c2) % 32)]` (`-7 B`, 7-byte EVEX `VPROLD`)
+  - `rule122_v_rol64x2_fuse`: `[vRol64x2 v c1, vRol64x2 v c2]` -> `[vRol64x2 v ((c1 + c2) % 64)]` (`-7 B`, 7-byte EVEX `VPROLQ`)
   - `rule123_v_and_self_elim`: `[vAndRR v v]` -> `[]` (`-4 B`)
   - `rule124_v_or_self_elim`: `[vOrRR v v]` -> `[]` (`-4 B`)
 
@@ -363,9 +363,11 @@ def encodeExtInst : ExtRewriteInst → List UInt8
   | .vZero dst =>
     [0x0F, 0xEF, (0xC0 : UInt8) ||| (dst.enc <<< 3) ||| dst.enc]
   | .vRol32x4 v imm =>
-    [0x62, 0xF1, 0x7D, (0xC8 : UInt8) ||| v.enc, imm]
+    -- EVEX.128.66.0F.W0 72 /1 ib (VPROLD xmm{v}, xmm{v}, imm8), 7 bytes
+    [0x62, 0xF1, (0x7D : UInt8) - (v.enc <<< 3), 0x08, 0x72, (0xC8 : UInt8) ||| v.enc, imm]
   | .vRol64x2 v imm =>
-    [0x62, 0xF1, 0xFD, (0xC8 : UInt8) ||| v.enc, imm]
+    -- EVEX.128.66.0F.W1 72 /1 ib (VPROLQ xmm{v}, xmm{v}, imm8), 7 bytes
+    [0x62, 0xF1, (0xFD : UInt8) - (v.enc <<< 3), 0x08, 0x72, (0xC8 : UInt8) ||| v.enc, imm]
   | .loadMem dst addrReg =>
     if addrReg.low3 == 4 then
       [rwRexW dst addrReg, 0x8B, (dst.low3 <<< 3) ||| 4, 0x24]
@@ -1002,8 +1004,8 @@ def rule120_v_xor_self_zero (v : VReg) : ExtRewriteRule where
     refine ⟨hh1, hf1, hh2, hf2, hr, ?_, hm, fun h => hfl h⟩
     simp [execExtWindow, stepExtInst, v128Xor_self, hv]
 
-/-- Rule 121 (Packed 4×32-bit SIMD): `[vRol32x4 v c1, vRol32x4 v c2]` (10 B) ->
-    `[vRol32x4 v ((c1 + c2) % 32)]` (5 B). -/
+/-- Rule 121 (Packed 4×32-bit SIMD): `[vRol32x4 v c1, vRol32x4 v c2]` (14 B) ->
+    `[vRol32x4 v ((c1 + c2) % 32)]` (7 B, `-7 B`). -/
 def rule121_v_rol32x4_fuse (v : VReg) (c1 c2 : UInt8) : ExtRewriteRule where
   ruleId := 121
   pattern := [.vRol32x4 v c1, .vRol32x4 v c2]
@@ -2410,7 +2412,7 @@ def extDemoOrigProg : List ExtRewriteInst :=
     .xorImm .rdi 0xAA#32,         -- Rule 119: fuse -> xorImm .rdi 0xFF (-7 B)
     .xorImm .rdi 0x55#32,
     .vXorRR .v1 .v1,              -- Rule 120: -> vZero .v1 (-1 B)
-    .vRol32x4 .v0 16,             -- Rule 121: fuse -> vRol32x4 .v0 28 (-5 B)
+    .vRol32x4 .v0 16,             -- Rule 121: fuse -> vRol32x4 .v0 28 (-7 B)
     .vRol32x4 .v0 12,
     .vAndRR .v0 .v0,              -- Rule 123: -4 B
     .movRR .rax .rdi,
@@ -2439,7 +2441,15 @@ theorem extDemoOpt_ct_valid : checkExtProgramCT extDemoOptProg extDemoInitTaint 
 
 theorem extDemo_exact_shrinkage :
     extDemoOrigProg.length = 20 ∧ extDemoOptProg.length = 9 ∧
-    extBytesLen extDemoOrigProg = 86 ∧ extBytesLen extDemoOptProg = 37 :=
+    extBytesLen extDemoOrigProg = 90 ∧ extBytesLen extDemoOptProg = 39 :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
+/-- Verified 7-byte EVEX `VPROLD`/`VPROLQ` byte encoding parity with `llvm-mc 21.1.8`. -/
+theorem encodeExtInst_evex_vprol_kat :
+    encodeExtInst (.vRol32x4 .v0 16) = [0x62, 0xf1, 0x7d, 0x08, 0x72, 0xc8, 0x10] ∧
+    encodeExtInst (.vRol32x4 .v1 12) = [0x62, 0xf1, 0x75, 0x08, 0x72, 0xc9, 0x0c] ∧
+    encodeExtInst (.vRol64x2 .v2 7)  = [0x62, 0xf1, 0xed, 0x08, 0x72, 0xca, 0x07] ∧
+    encodeExtInst (.vRol64x2 .v3 31) = [0x62, 0xf1, 0xe5, 0x08, 0x72, 0xcb, 0x1f] :=
   ⟨rfl, rfl, rfl, rfl⟩
 
 theorem positive_ext_rewrite_and_ct_sound :

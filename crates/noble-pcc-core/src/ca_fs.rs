@@ -70,6 +70,7 @@ pub enum CaFsError {
     NoSpaceLeft,
     FileTooLarge,
     DirectoryFull,
+    EntryCountMismatch,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -121,15 +122,30 @@ pub open spec fn spec_valid_cafs_extent(e: CaFsFileExtent, sb: CaFsSuperblock) -
     )
 }
 
-/// Full directory extent validity predicate: every entry is individually valid
+/// Exact count of active file extents in `entries`.
+pub open spec fn spec_count_active_extents(entries: Seq<CaFsFileExtent>) -> nat
+    decreases entries.len(),
+{
+    if entries.len() == 0 {
+        0nat
+    } else {
+        spec_count_active_extents(entries.drop_last())
+            + if entries.last().active { 1nat } else { 0nat }
+    }
+}
+
+/// Full directory extent validity predicate: superblock is self-consistent,
+/// active extent count equals `sb.entry_count`, every entry is individually valid
 /// against `sb`, and every pair of distinct active non-empty extents is strictly
 /// block-disjoint.
 pub open spec fn spec_valid_cafs_extents(
     entries: Seq<CaFsFileExtent>,
     sb: CaFsSuperblock,
 ) -> bool {
-    (forall|i: int| #![trigger entries[i]]
-        0 <= i < entries.len() ==> spec_valid_cafs_extent(entries[i], sb))
+    spec_valid_superblock(sb)
+        && spec_count_active_extents(entries) == sb.entry_count as nat
+        && (forall|i: int| #![trigger entries[i]]
+            0 <= i < entries.len() ==> spec_valid_cafs_extent(entries[i], sb))
         && (forall|i: int, j: int| #![trigger entries[i], entries[j]]
             0 <= i < j < entries.len()
                 && entries[i].active
@@ -137,6 +153,21 @@ pub open spec fn spec_valid_cafs_extents(
                 && entries[i].block_count > 0u64
                 && entries[j].block_count > 0u64
                 ==> spec_extent_blocks_disjoint(entries[i], entries[j]))
+}
+
+/// One-step unfolding of `spec_count_active_extents` on prefix `take(m)`.
+proof fn lemma_count_active_extents_step(entries: Seq<CaFsFileExtent>, m: int)
+    requires
+        0 < m <= entries.len(),
+    ensures
+        spec_count_active_extents(entries.take(m))
+            == spec_count_active_extents(entries.take(m - 1))
+                + (if entries[m - 1].active { 1nat } else { 0nat }),
+{
+    let p = entries.take(m);
+    assert(p.len() == m);
+    assert(p.drop_last() =~= entries.take(m - 1));
+    assert(p.last() == entries[m - 1]);
 }
 
 /// Instantiates single-extent validity from `spec_valid_cafs_extents` at index `idx`.
@@ -245,6 +276,9 @@ pub proof fn lemma_append_disjoint_from_committed(
         ..sb
     };
     let extended = entries.push(new_extent);
+    assert(extended.drop_last() =~= entries);
+    assert(extended.last() == new_extent);
+    assert(spec_count_active_extents(extended) == spec_count_active_extents(entries) + 1);
     assert(new_sb.data_start_block == sb.data_start_block);
     assert(sb.next_free_block <= new_sb.next_free_block);
 
@@ -425,12 +459,64 @@ fn validate_single_cafs_extent(
     Ok(())
 }
 
+/// Validates standalone superblock self-consistency (independent of backing disk size).
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            res.is_ok() <==> spec_valid_superblock(*sb),
+            match res {
+                Ok(()) => spec_valid_superblock(*sb),
+                Err(CaFsError::BadMagic) => sb.magic != CAFS_MAGIC,
+                Err(CaFsError::BadVersion) => sb.magic == CAFS_MAGIC && sb.version != CAFS_VERSION,
+                Err(CaFsError::InvalidBlockGeometry) => {
+                    sb.magic == CAFS_MAGIC
+                        && sb.version == CAFS_VERSION
+                        && (sb.data_start_block != CAFS_DATA_START_BLOCK
+                            || sb.data_start_block > sb.next_free_block
+                            || sb.next_free_block > sb.total_blocks)
+                },
+                Err(CaFsError::EntryCountExceedsMax) => {
+                    sb.magic == CAFS_MAGIC
+                        && sb.version == CAFS_VERSION
+                        && sb.data_start_block == CAFS_DATA_START_BLOCK
+                        && sb.data_start_block <= sb.next_free_block
+                        && sb.next_free_block <= sb.total_blocks
+                        && (sb.entry_count as usize) > CAFS_MAX_ENTRIES
+                },
+                Err(_) => false,
+            },
+    )
+)]
+fn validate_superblock_self_consistent(sb: &CaFsSuperblock) -> Result<(), CaFsError> {
+    if sb.magic != CAFS_MAGIC {
+        return Err(CaFsError::BadMagic);
+    }
+    if sb.version != CAFS_VERSION {
+        return Err(CaFsError::BadVersion);
+    }
+    if sb.data_start_block != CAFS_DATA_START_BLOCK
+        || sb.data_start_block > sb.next_free_block
+        || sb.next_free_block > sb.total_blocks
+    {
+        return Err(CaFsError::InvalidBlockGeometry);
+    }
+    if (sb.entry_count as usize) > CAFS_MAX_ENTRIES {
+        return Err(CaFsError::EntryCountExceedsMax);
+    }
+    Ok(())
+}
+
 /// Validates every active file extent in `entries` against `sb`:
+/// - `sb` itself satisfies standalone superblock invariants (`magic`, `version`,
+///   `data_start_block == CAFS_DATA_START_BLOCK`, `data_start_block <= next_free_block <= total_blocks`,
+///   `entry_count <= CAFS_MAX_ENTRIES`),
 /// - `byte_len <= block_count * 4096` (checked non-overflow),
 /// - if `block_count > 0`, `start_block >= sb.data_start_block` and
 ///   `start_block + block_count <= sb.next_free_block`,
 /// - pairwise block-disjointness across all active pairs `0 <= i < j < entries.len()`
-///   with `block_count > 0`.
+///   with `block_count > 0`,
+/// - exact active entry count equals `sb.entry_count`.
 ///
 /// Proves full biconditional `Ok(()) <==> spec_valid_cafs_extents(entries@, *sb)`.
 #[cfg_attr(
@@ -440,10 +526,15 @@ fn validate_single_cafs_extent(
             res.is_ok() <==> spec_valid_cafs_extents(entries@, *sb),
             match res {
                 Ok(()) => spec_valid_cafs_extents(entries@, *sb),
-                Err(CaFsError::FileTooLarge)
+                Err(CaFsError::BadMagic)
+                | Err(CaFsError::BadVersion)
+                | Err(CaFsError::InvalidBlockGeometry)
+                | Err(CaFsError::EntryCountExceedsMax)
+                | Err(CaFsError::FileTooLarge)
                 | Err(CaFsError::FileLengthExceedsBlocks)
                 | Err(CaFsError::FileExtentOutOfRange)
-                | Err(CaFsError::FileExtentsOverlap) => !spec_valid_cafs_extents(entries@, *sb),
+                | Err(CaFsError::FileExtentsOverlap)
+                | Err(CaFsError::EntryCountMismatch) => !spec_valid_cafs_extents(entries@, *sb),
                 Err(_) => false,
             },
     )
@@ -452,13 +543,19 @@ pub fn validate_cafs_extents(
     entries: &[CaFsFileExtent],
     sb: &CaFsSuperblock,
 ) -> Result<(), CaFsError> {
+    validate_superblock_self_consistent(sb)?;
+
     let n = entries.len();
     let mut i: usize = 0;
+    let mut active_count: usize = 0;
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
+            spec_valid_superblock(*sb),
             n == entries.len(),
             i <= n,
+            active_count <= i,
+            active_count as nat == spec_count_active_extents(entries@.take(i as int)),
             forall|k: int| #![trigger entries[k]] 0 <= k < i ==> spec_valid_cafs_extent(entries[k], *sb),
         decreases n - i,
     ))]
@@ -477,15 +574,26 @@ pub fn validate_cafs_extents(
                 return Err(err);
             }
         }
-        i = i.saturating_add(1);
+        let next_i = i.saturating_add(1);
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(next_i as int == (i as int) + 1);
+            lemma_count_active_extents_step(entries@, next_i as int);
+        }
+        if e.active {
+            active_count = active_count.saturating_add(1);
+        }
+        i = next_i;
     }
 
     let mut left: usize = 0;
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
+            spec_valid_superblock(*sb),
             n == entries.len(),
             left <= n,
+            active_count as nat == spec_count_active_extents(entries@.take(n as int)),
             forall|k: int| #![trigger entries[k]] 0 <= k < n ==> spec_valid_cafs_extent(entries[k], *sb),
             forall|p: int, q: int| #![trigger entries[p], entries[q]]
                 0 <= p < left
@@ -509,6 +617,7 @@ pub fn validate_cafs_extents(
 
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
+                    spec_valid_superblock(*sb),
                     n == entries.len(),
                     0 <= left as int,
                     left < n,
@@ -518,6 +627,7 @@ pub fn validate_cafs_extents(
                     a.active,
                     a.block_count > 0u64,
                     a_end as int == (a.start_block as int) + (a.block_count as int),
+                    active_count as nat == spec_count_active_extents(entries@.take(n as int)),
                     forall|k: int| #![trigger entries[k]]
                         0 <= k < n ==> spec_valid_cafs_extent(entries[k], *sb),
                     forall|p: int, q: int| #![trigger entries[p], entries[q]]
@@ -569,25 +679,32 @@ pub fn validate_cafs_extents(
         left = left.saturating_add(1);
     }
 
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(entries@.take(n as int) =~= entries@);
+    }
+    if active_count != sb.entry_count as usize {
+        return Err(CaFsError::EntryCountMismatch);
+    }
+
     Ok(())
 }
 
 /// Plans a crash-safe append-only allocation of `byte_len` bytes starting at
 /// `sb.next_free_block`, returning `(new_extent, new_next_free_block)`.
 ///
-/// Requires `spec_valid_superblock(*sb)`. Combined with
-/// [`lemma_append_disjoint_from_committed`], proves that writing new data blocks
-/// in `[new_extent.start_block, new_next_free_block)` before atomically updating
-/// Block 0 can never overwrite any previously committed file extent.
+/// Validates standalone superblock invariants at runtime (no erased `requires`).
+/// Combined with [`lemma_append_disjoint_from_committed`], proves that writing new
+/// data blocks in `[new_extent.start_block, new_next_free_block)` before atomically
+/// updating Block 0 can never overwrite any previously committed file extent.
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
-        requires
-            spec_valid_superblock(*sb),
         ensures
             match res {
                 Ok((ext, new_next_free)) => {
-                    (sb.entry_count as usize) < CAFS_MAX_ENTRIES
+                    spec_valid_superblock(*sb)
+                        && (sb.entry_count as usize) < CAFS_MAX_ENTRIES
                         && byte_len <= CAFS_MAX_FILE_BYTES
                         && ext.active
                         && ext.start_block == sb.next_free_block
@@ -616,12 +733,21 @@ pub fn validate_cafs_extents(
                             },
                         )
                 },
-                Err(CaFsError::DirectoryFull) => (sb.entry_count as usize) >= CAFS_MAX_ENTRIES,
+                Err(CaFsError::BadMagic)
+                | Err(CaFsError::BadVersion)
+                | Err(CaFsError::InvalidBlockGeometry)
+                | Err(CaFsError::EntryCountExceedsMax) => !spec_valid_superblock(*sb),
+                Err(CaFsError::DirectoryFull) => {
+                    spec_valid_superblock(*sb) && (sb.entry_count as usize) >= CAFS_MAX_ENTRIES
+                },
                 Err(CaFsError::FileTooLarge) => {
-                    (sb.entry_count as usize) < CAFS_MAX_ENTRIES && byte_len > CAFS_MAX_FILE_BYTES
+                    spec_valid_superblock(*sb)
+                        && (sb.entry_count as usize) < CAFS_MAX_ENTRIES
+                        && byte_len > CAFS_MAX_FILE_BYTES
                 },
                 Err(CaFsError::NoSpaceLeft) => {
-                    (sb.entry_count as usize) < CAFS_MAX_ENTRIES
+                    spec_valid_superblock(*sb)
+                        && (sb.entry_count as usize) < CAFS_MAX_ENTRIES
                         && byte_len <= CAFS_MAX_FILE_BYTES
                         && (sb.next_free_block as int) + (spec_blocks_for_bytes(byte_len) as int)
                             > (sb.total_blocks as int)
@@ -634,6 +760,7 @@ pub fn plan_append_extent(
     sb: &CaFsSuperblock,
     byte_len: u64,
 ) -> Result<(CaFsFileExtent, u64), CaFsError> {
+    validate_superblock_self_consistent(sb)?;
     if (sb.entry_count as usize) >= CAFS_MAX_ENTRIES {
         return Err(CaFsError::DirectoryFull);
     }

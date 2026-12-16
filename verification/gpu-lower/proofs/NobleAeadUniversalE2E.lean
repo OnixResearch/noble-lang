@@ -19,8 +19,9 @@
        via radix-2^26 Poly1305 modular reduction soundness),
      - `aead_seal_open_universal_roundtrip` (ALL 32 B keys, ALL 12 B nonces, ALL bounded AAD &
        plaintexts `< 2^61`, exact RFC 8439 §2.8 + streaming native-oracle roundtrip),
-     - `aead_open_tamper_zero_wipe_universal` (ALL 32 B keys, ALL 12 B nonces, ALL bounded AAD &
-       ciphertexts, ANY tampered tag: failure `rax = -33#64`, full-length byte-by-byte zero-wipe
+     - `aead_open_tamper_zero_wipe_universal` (ALL 32 B keys, ALL 12 B nonces, ALL AAD &
+       ciphertexts fitting the 1 KiB single-buffer MAC scratch layout `aadPad + ctPad + 16 ≤ 1024`,
+       ANY tampered tag: failure `rax = -33#64`, full-length byte-by-byte zero-wipe
        `∀ i < ct.length, post.mem (out + i) = 0`, `memFramePreserved`, arbitrary `stackMem0`).
   2. **Instruction-Derived Constant-Time Child-Trace Discharge (ZERO Hand-Written Traces)**:
      - Sound stream-decoding CFG taint verifiers `checkUnivAeadSimdCtStream` and
@@ -41,9 +42,13 @@
      - `CalleeInterfaceHolds` & `InclusiveCalleeInterface` for all three verbatim native crypto
        callees (`aeadCtVerifyBytes` 167 B @ 0, `chacha20SimdBytes` 534 B @ 167,
        `poly1305FastBytes` 454 B @ 701).
-     - Linked native `univAeadSealDriver` & `univAeadOpenDriver` proving universal `ExecRALinked`
-       + `ExecRALinkedInclusive` with exact inclusive native-instruction bounds, SysV ABI
-       restoration, `memFramePreserved`, and arbitrary `stackMem0 : Mem`.
+     - Linked native `univAeadSealDriver` & `univAeadOpenDriver` proving `ExecRALinked`
+       + `ExecRALinkedInclusive` over ALL 32 B keys, ALL 12 B nonces, and ALL `(aad, msg)` fitting
+       the 1 KiB single-buffer MAC scratch layout (`aadPad + msgPad + 16 ≤ 1024` in
+       `UnivAeadSealMemPre` / `UnivAeadOpenMemPre`), with exact inclusive native-instruction
+       bounds, SysV ABI restoration, `memFramePreserved`, and arbitrary `stackMem0 : Mem`.
+       (Arbitrary-length `< 2^61` streaming messages are proved at the native-oracle streaming
+       layer via `aead_seal_open_universal_roundtrip`.)
   4. **Constructive Non-Vacuity & Fail-Closed Negative Controls**:
      - `aead_universal_nonvacuous` (including official 114-byte RFC 8439 §2.8.2 Sunscreen vector),
      - `neg_aead_1bit_ct_tamper_zero_wipe` (1-bit ciphertext tamper triggers `-33#64` + full
@@ -9421,13 +9426,17 @@ theorem aead_open_tamper_zero_wipe_universal
   exact ⟨hmath, post, totalInsns, nonCallInsns, sites, hex, hinc, hsumO, hsumA, hbound,
     hhalt, hrax, hraxNe, hrbx, hrbp, hr12, hr13, hr14, hr15, hrsp, hret, hwipe, hframe⟩
 
-/-- **Exported Universal Linked Native x86-64 AEAD Soundness Theorem (`aead_universal_linked_execution_sound`)**:
-Connects the universal RFC 8439 AEAD `seal` and `open` semantics (for ALL 32 B keys, ALL 12 B nonces,
-ALL bounded AAD, ALL bounded plaintexts/ciphertexts, arbitrary `stackMem0 : Mem`, and arbitrary
-`havoc : RAHavoc`) to linked native x86-64 execution of the 1,586 B image `univAeadLinkedImage`
-with exact inclusive native-instruction accounting (`ExecRALinkedInclusive`), SysV ABI restoration,
-and caller-frame preservation (`memFramePreserved`) across BOTH `seal` (45 outer steps) AND
-`open` (63 outer steps on valid tag; `5 * ct.length + 60` outer steps + full zero-wipe on tamper)! -/
+/-- **Exported Linked Native x86-64 AEAD Soundness Theorem (`aead_universal_linked_execution_sound`)**:
+Connects the RFC 8439 AEAD `seal` and `open` semantics (for ALL 32 B keys, ALL 12 B nonces,
+ALL `(aad, pt)` / `(aad, ct)` fitting the 1 KiB single-buffer MAC scratch layout
+`aadPad + msgPad + 16 ≤ 1024` enforced by `UnivAeadSealMemPre` / `UnivAeadOpenMemPre`,
+arbitrary `stackMem0 : Mem`, and arbitrary `havoc : RAHavoc`) to linked native x86-64 execution
+of the 1,586 B image `univAeadLinkedImage` with exact inclusive native-instruction accounting
+(`ExecRALinkedInclusive`), SysV ABI restoration, and caller-frame preservation (`memFramePreserved`)
+across BOTH `seal` (45 outer steps) AND `open` (63 outer steps on valid tag;
+`5 * ct.length + 60` outer steps + full zero-wipe on tamper).
+(Unbounded `< 2^61` streaming messages are handled at the native-oracle streaming layer by
+`aead_seal_open_universal_roundtrip`.) -/
 theorem aead_universal_linked_execution_sound
     (init : MemAbiInitState) (rr wr : List MemRange) (stackMem0 : Mem) (havoc : RAHavoc)
     (habi : UnivAeadDriverAbiPre init.rdi init.rsi init.rsp0 rr wr) :

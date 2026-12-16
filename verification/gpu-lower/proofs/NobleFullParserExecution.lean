@@ -4,7 +4,16 @@ import X86_64RegAllocLinkedSem
 /-! Byte-level witnesses, distinct from the register-word gate certificates.
 The executable test and the kernel theorem use the same decoder and postcondition.
 `check_sound` is per input: evaluating the test on a corpus is not a proof of
-`Universal` and cannot authorize a T1 claim. -/
+`Universal` and cannot authorize a T1 claim.
+
+Honest Scope Note (`entry` / `Universal`):
+`Universal` quantifies universally over ALL `op : BitVec 64`, ALL `input : List UInt8`
+with `input.length ≤ 4097`, and ALL arbitrary initial stack memories `stack : Mem`,
+while instantiating the caller ABI harness at fixed concrete pointers (`rdi = 0x10000`,
+`rsi = 0x20000`, `rsp0 = 0x80008`, `retAddr = 0x90000`), fixed initial callee-saved /
+scratch register values (`rax0..r15_0`, initial flags `false`), and `0xAA` canary fill
+for uninitialized memory outside `input`. Generalizing to arbitrary symbolic `MemAbiInitState`
+pointers/registers is outside the current `Universal` statement. -/
 namespace NobleFullParserExecution
 open NobleFullParserRefinement
 open NobleParseFastByteProof (http1ReqParseSpec dnsWireParseSpec dnsValidQueryPkt dnsSelfLoopPkt)
@@ -246,7 +255,10 @@ theorem check_sound (p : Parser) (op : BitVec 64) (input : List UInt8) (stack : 
     exact ⟨n, s, hn, hx, hh, h.1.1, h.1.2, h.2⟩
 
 /-- No free `Exec`, artifact or spec parameters. This requires execution even for
-    wrong-op and length refusals, with the untouched canary in all four words. -/
+    wrong-op and length refusals, with the untouched `0xAA` canary in all four output words.
+    Scope: universally quantified over all `op`, all `input` (`≤ 4097` B), and all `stack : Mem`,
+    under the fixed ABI harness `entry` (fixed `%rdi`/`%rsi`/`%rsp0`/`retAddr`, fixed initial
+    register values `rax0..r15_0` and flags, and `0xAA` heap canary fill outside `input`). -/
 def Universal (p : Parser) : Prop :=
   ∀ (op : BitVec 64) (input : List UInt8) (stack : Mem), input.length ≤ 4097 →
     ∃ fuel, Refines p op input stack fuel

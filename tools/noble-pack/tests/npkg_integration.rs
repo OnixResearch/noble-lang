@@ -1378,6 +1378,35 @@ fn authenticated_bytes_declarations_and_verdict_downgrades() {
     assert!(!report.certified_claim.admitted && !report.certified_claim.verified);
     assert_eq!(report.certified_claim.verified_symbol_count, 0);
     assert!(verify(&response, true, false).is_err());
+
+    // Relative or omitted --witness-bin MUST be rejected fail-closed (no untrusted PATH lookup)
+    let rel_err = verify_npkg_bytes(
+        &pkg,
+        &VerifyOptions {
+            witness_bin: Some(PathBuf::from("noble-witness-check")),
+            manifest_path: Some(manifest.clone()),
+            lms_pubkey_hex: Some(pubkey.clone()),
+            symbol_receipts_path: None,
+            require_replayed: false,
+            auth_only: true,
+        },
+    )
+    .expect_err("relative --witness-bin must fail closed");
+    assert!(rel_err.starts_with("E_NPKG_VERIFY_USAGE"));
+
+    let missing_bin_err = verify_npkg_bytes(
+        &pkg,
+        &VerifyOptions {
+            witness_bin: None,
+            manifest_path: Some(manifest.clone()),
+            lms_pubkey_hex: Some(pubkey.clone()),
+            symbol_receipts_path: None,
+            require_replayed: false,
+            auth_only: true,
+        },
+    )
+    .expect_err("missing --witness-bin must fail closed");
+    assert!(missing_bin_err.starts_with("E_NPKG_VERIFY_USAGE"));
     response["replayed_symbol_count"] = 0.into();
     assert!(verify(&response, false, true).is_err());
     let _ = fs::remove_dir_all(&tmp);

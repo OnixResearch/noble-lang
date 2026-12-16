@@ -56,6 +56,18 @@ def x86JmpRel32Opcode : UInt8 := 0xE9
 /-- x86-64 `int3` trap sled padding byte (`0xCC`). -/
 def x86Int3Byte : UInt8 := 0xCC
 
+/-- x86-64 `nop` padding byte (`0x90`). -/
+def x86NopByte : UInt8 := 0x90
+
+/-- Maximum permitted leading / inter-body / trailing code gap in bytes (`15`, matching `store_link_core.rs`). -/
+def nstoMaxGapBytes : Nat := 15
+
+/-- AArch64 `NOP` instruction word (`0xD503201F`). -/
+def a64NopWord : Nat := 0xD503201F
+
+/-- AArch64 `BRK #0` trap instruction word (`0xD4200000`). -/
+def a64Brk0Word : Nat := 0xD4200000
+
 /-- x86-64 indirect branch/call group-5 opcode (`0xFF /2` `call r/m64`, `0xFF /4` `jmp r/m64`). -/
 def x86IndirectBranchOpcode : UInt8 := 0xFF
 
@@ -500,15 +512,41 @@ theorem checkBaseAddrAlignedB_iff (baseAddr : Nat) :
   unfold checkBaseAddrAlignedB
   simp
 
-/-- Full `NSTO` v1 artifact validity invariant:
+/-- Check that every 4-byte little-endian word in an AArch64 code gap is `NOP` or `BRK #0`. -/
+def checkA64GapWordsB : List UInt8 → Bool
+  | [] => true
+  | b0 :: b1 :: b2 :: b3 :: rest =>
+      let w := leBytesToU32 b0 b1 b2 b3
+      decide (w = a64NopWord ∨ w = a64Brk0Word) && checkA64GapWordsB rest
+  | _ => false
+
+/-- Executable validator for a leading, inter-body, or trailing code gap `[lo, hi)`
+    matching `crates/noble-pcc-elf-core/src/store_link_core.rs`:
+    - bounded (`hi - lo ≤ 15 B`, `lo ≤ hi ≤ codeBytes.length`),
+    - x86-64: every byte is `0xCC` (`INT3`) or `0x90` (`NOP`),
+    - AArch64: `lo % 4 = 0`, `(hi - lo) % 4 = 0`, and every 32-bit word is `NOP` or `BRK #0`. -/
+def checkNstoGapValidB (isa : NstoIsa) (codeBytes : List UInt8) (lo hi : Nat) : Bool :=
+  if lo > hi || hi > codeBytes.length || hi - lo > nstoMaxGapBytes then false
+  else
+    let gap := (codeBytes.drop lo).take (hi - lo)
+    match isa with
+    | .x86_64 => gap.all (fun b => b == x86Int3Byte || b == x86NopByte)
+    | .aarch64 =>
+        decide (lo % 4 = 0 ∧ (hi - lo) % 4 = 0) && checkA64GapWordsB gap
+
+/-- Full `NSTO` v1 artifact validity invariant (aligned 1-to-1 with `store_link_core.rs`):
     1. Strict W^X RX-only mapping (`wxRxOnly = true`),
     2. Non-zero 4 KiB page-aligned base address (`baseAddr > 0 ∧ baseAddr % 4096 = 0`),
     3. `1 ≤ entries.length ≤ 4096`, `codeBytes.length = codeLen`,
-       `entries.length * 8 ≤ codeLen`, and `baseAddr + codeLen < 2^64`,
+       `entries.length * 8 ≤ codeLen`, `baseAddr + codeLen < 2^64`,
+       and AArch64 4-byte `codeLen` alignment (`isa = .aarch64 → codeLen % 4 = 0`),
     4. Every entry `i` has `slotIndex = i`, in-bounds non-empty body `[bodyOffset, bodyOffset + bodyLen)`,
-       an exact valid direct-branch entry trampoline at `i * 8` resolving to `bodyOffset`,
-       and `NstoEntrySound`,
-    5. Strictly ascending, pairwise non-overlapping function bodies. -/
+       AArch64 4-byte `bodyOffset` and `bodyLen` alignment, an exact valid direct-branch
+       entry trampoline at `i * 8` resolving to `bodyOffset`, and `NstoEntrySound`,
+    5. Strictly ascending, pairwise non-overlapping function bodies,
+    6. Pairwise unique `contractId`s across all entries,
+    7. Bounded leading, inter-body, and trailing gaps (`≤ 15 B`) filled strictly with
+       ISA trap/NOP bytes (`0xCC`/`0x90` on x86-64; `NOP`/`BRK #0` on AArch64). -/
 structure NstoArtifactValid (a : NstoArtifact) : Prop where
   wxRxOnly : a.wxRxOnly = true
   baseAddrPos : a.baseAddr > 0
@@ -518,6 +556,7 @@ structure NstoArtifactValid (a : NstoArtifact) : Prop where
   codeBytesLen : a.codeBytes.length = a.codeLen
   trampolinesFit : a.entries.length * nstoTrampolineStride ≤ a.codeLen
   noVaWrap : a.baseAddr + a.codeLen < 2 ^ 64
+  aarch64CodeLenAligned : a.isa = .aarch64 → a.codeLen % 4 = 0
   entriesValid :
     ∀ (i : Nat) (hi : i < a.entries.length),
       let e := a.entries[i]
@@ -525,13 +564,29 @@ structure NstoArtifactValid (a : NstoArtifact) : Prop where
       a.entries.length * nstoTrampolineStride ≤ e.bodyOffset ∧
       0 < e.bodyLen ∧
       e.bodyOffset + e.bodyLen ≤ a.codeLen ∧
-      (a.isa = .aarch64 → e.bodyOffset % 4 = 0) ∧
+      (a.isa = .aarch64 → e.bodyOffset % 4 = 0 ∧ e.bodyLen % 4 = 0) ∧
       decodeNstoTrampoline a.isa (i * nstoTrampolineStride)
         (trampolineSlice a.codeBytes i) = some e.bodyOffset ∧
       NstoEntrySound e
   bodiesAscendingDisjoint :
     ∀ (i j : Nat) (hi : i < a.entries.length) (hj : j < a.entries.length),
       i < j → a.entries[i].bodyOffset + a.entries[i].bodyLen ≤ a.entries[j].bodyOffset
+  uniqueContractIds :
+    ∀ (i j : Nat) (hi : i < a.entries.length) (hj : j < a.entries.length),
+      i ≠ j → a.entries[i].contractId ≠ a.entries[j].contractId
+  leadingGapValid :
+    ∀ (h0 : 0 < a.entries.length),
+      checkNstoGapValidB a.isa a.codeBytes
+        (a.entries.length * nstoTrampolineStride) a.entries[0].bodyOffset = true
+  interBodyGapsValid :
+    ∀ (i : Nat) (hi : i + 1 < a.entries.length),
+      checkNstoGapValidB a.isa a.codeBytes
+        (a.entries[i].bodyOffset + a.entries[i].bodyLen) a.entries[i + 1].bodyOffset = true
+  trailingGapValid :
+    ∀ (hlast : a.entries.length - 1 < a.entries.length),
+      checkNstoGapValidB a.isa a.codeBytes
+        (a.entries[a.entries.length - 1].bodyOffset + a.entries[a.entries.length - 1].bodyLen)
+        a.codeLen = true
 
 /-- Base table mapping `K` (`0..=64`) immutable content-addressed dependency artifacts. -/
 structure ArtifactBaseTable where
@@ -685,7 +740,7 @@ theorem storeld_base_offset_call_sound
     dep.entries.length * nstoTrampolineStride ≤ entry.bodyOffset ∧
     0 < entry.bodyLen ∧
     entry.bodyOffset + entry.bodyLen ≤ dep.codeLen ∧
-    (dep.isa = .aarch64 → entry.bodyOffset % 4 = 0) ∧
+    (dep.isa = .aarch64 → entry.bodyOffset % 4 = 0 ∧ entry.bodyLen % 4 = 0) ∧
     decodeNstoTrampoline dep.isa (caller.callSite.slotIdx * nstoTrampolineStride)
       (trampolineSlice dep.codeBytes caller.callSite.slotIdx) = some entry.bodyOffset ∧
     NstoEntrySound entry at hEntryValid
@@ -1266,7 +1321,7 @@ def witnessDepX86V1 : NstoArtifact :=
     entries    := [
       { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 16, bodyLen := 16,
         stackBound := 32, capMask := 0x03, specFn := addSpec, bodyExec := addExecV1 },
-      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 32, bodyLen := 16,
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 32, bodyLen := 24,
         stackBound := 32, capMask := 0x03, specFn := xorSpec, bodyExec := xorExecV1 }
     ]
     codeBytes  := t0 ++ t1 ++ bodyPadding
@@ -1375,8 +1430,13 @@ private theorem witnessDepX86V1_valid : NstoArtifactValid witnessDepX86V1 := by
     codeBytesLen := by simp [witnessDepX86V1, encodeX86NstoTrampoline_length]
     trampolinesFit := by decide
     noVaWrap := by dsimp [witnessDepX86V1]; omega
+    aarch64CodeLenAligned := fun h => nomatch h
     entriesValid := ?_
     bodiesAscendingDisjoint := ?_
+    uniqueContractIds := ?_
+    leadingGapValid := fun _ => rfl
+    interBodyGapsValid := ?_
+    trailingGapValid := fun _ => rfl
   }
   · intro i hi
     match i with
@@ -1410,6 +1470,18 @@ private theorem witnessDepX86V1_valid : NstoArtifactValid witnessDepX86V1 := by
     | 1, 1 => omega
     | _ + 2, _ => dsimp [witnessDepX86V1] at hi; omega
     | _, _ + 2 => dsimp [witnessDepX86V1] at hj; omega
+  · intro i j hi hj hne
+    match i, j with
+    | 0, 1 => simp only [witnessDepX86V1, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 1, 0 => simp only [witnessDepX86V1, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 0, 0 => exact absurd rfl hne
+    | 1, 1 => exact absurd rfl hne
+    | _ + 2, _ => dsimp [witnessDepX86V1] at hi; omega
+    | _, _ + 2 => dsimp [witnessDepX86V1] at hj; omega
+  · intro i hi
+    match i with
+    | 0 => rfl
+    | _ + 1 => dsimp [witnessDepX86V1] at hi; omega
 
 private theorem witnessDepAux_valid : NstoArtifactValid witnessDepAux := by
   refine {
@@ -1421,8 +1493,13 @@ private theorem witnessDepAux_valid : NstoArtifactValid witnessDepAux := by
     codeBytesLen := by simp [witnessDepAux, encodeX86NstoTrampoline_length]
     trampolinesFit := by decide
     noVaWrap := by dsimp [witnessDepAux]; omega
+    aarch64CodeLenAligned := fun h => nomatch h
     entriesValid := ?_
     bodiesAscendingDisjoint := ?_
+    uniqueContractIds := ?_
+    leadingGapValid := fun _ => rfl
+    interBodyGapsValid := ?_
+    trailingGapValid := fun _ => rfl
   }
   · intro i hi
     match i with
@@ -1441,6 +1518,13 @@ private theorem witnessDepAux_valid : NstoArtifactValid witnessDepAux := by
     | 0, 0 => omega
     | _ + 1, _ => dsimp [witnessDepAux] at hi; omega
     | _, _ + 1 => dsimp [witnessDepAux] at hj; omega
+  · intro i j hi hj hne
+    match i, j with
+    | 0, 0 => exact absurd rfl hne
+    | _ + 1, _ => dsimp [witnessDepAux] at hi; omega
+    | _, _ + 1 => dsimp [witnessDepAux] at hj; omega
+  · intro i hi
+    dsimp [witnessDepAux] at hi; omega
 
 private theorem witnessDepX86V2_valid : NstoArtifactValid witnessDepX86V2 := by
   refine {
@@ -1452,8 +1536,13 @@ private theorem witnessDepX86V2_valid : NstoArtifactValid witnessDepX86V2 := by
     codeBytesLen := by simp [witnessDepX86V2, encodeX86NstoTrampoline_length]
     trampolinesFit := by decide
     noVaWrap := by dsimp [witnessDepX86V2]; omega
+    aarch64CodeLenAligned := fun h => nomatch h
     entriesValid := ?_
     bodiesAscendingDisjoint := ?_
+    uniqueContractIds := ?_
+    leadingGapValid := fun _ => rfl
+    interBodyGapsValid := ?_
+    trailingGapValid := fun _ => rfl
   }
   · intro i hi
     match i with
@@ -1502,6 +1591,24 @@ private theorem witnessDepX86V2_valid : NstoArtifactValid witnessDepX86V2 := by
     | 2, 2 => omega
     | _ + 3, _ => dsimp [witnessDepX86V2] at hi; omega
     | _, _ + 3 => dsimp [witnessDepX86V2] at hj; omega
+  · intro i j hi hj hne
+    match i, j with
+    | 0, 1 => simp only [witnessDepX86V2, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 0, 2 => simp only [witnessDepX86V2, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 1, 0 => simp only [witnessDepX86V2, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 1, 2 => simp only [witnessDepX86V2, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 2, 0 => simp only [witnessDepX86V2, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 2, 1 => simp only [witnessDepX86V2, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 0, 0 => exact absurd rfl hne
+    | 1, 1 => exact absurd rfl hne
+    | 2, 2 => exact absurd rfl hne
+    | _ + 3, _ => dsimp [witnessDepX86V2] at hi; omega
+    | _, _ + 3 => dsimp [witnessDepX86V2] at hj; omega
+  · intro i hi
+    match i with
+    | 0 => rfl
+    | 1 => rfl
+    | _ + 2 => dsimp [witnessDepX86V2] at hi; omega
 
 private theorem witnessTableV1_valid : ArtifactBaseTableValid witnessTableV1 := by
   refine {
@@ -1734,7 +1841,8 @@ def badCrossIsaDep : NstoArtifact :=
   let t0 := encodeA64NstoTrampoline 0 24
   let t1 := encodeA64NstoTrampoline 8 48
   let t2 := encodeA64NstoTrampoline 16 64
-  let bodyPadding := List.replicate 64 (0x00 : UInt8)
+  let brk4 : List UInt8 := [0x00, 0x00, 0x20, 0xD4]
+  let bodyPadding := (List.replicate 16 brk4).flatten
   { artifactId := 0xA004#256
     abiId      := 0xAB02#256
     isa        := .aarch64
@@ -1758,18 +1866,26 @@ private theorem badCrossIsaDep_valid : NstoArtifactValid badCrossIsaDep := by
     baseAddrPageAligned := by decide
     entryCountPos := by decide
     entryCountMax := by decide
-    codeBytesLen := by simp [badCrossIsaDep, encodeA64NstoTrampoline_length]
+    codeBytesLen := by decide
     trampolinesFit := by decide
     noVaWrap := by dsimp [badCrossIsaDep]; omega
+    aarch64CodeLenAligned := fun _ => by decide
     entriesValid := ?_
     bodiesAscendingDisjoint := ?_
+    uniqueContractIds := ?_
+    leadingGapValid := fun _ => rfl
+    interBodyGapsValid := ?_
+    trailingGapValid := fun _ => by
+      simp only [badCrossIsaDep, List.length_cons, List.length_nil,
+        List.getElem_cons_zero, List.getElem_cons_succ]
+      decide
   }
   · intro i hi
     match i with
     | 0 =>
       refine ⟨rfl, by simp [badCrossIsaDep, nstoTrampolineStride],
               by simp [badCrossIsaDep], by simp [badCrossIsaDep],
-              (fun _ => by simp [badCrossIsaDep]), ?_, ?_⟩
+              (fun _ => ⟨by simp [badCrossIsaDep], by simp [badCrossIsaDep]⟩), ?_, ?_⟩
       · dsimp [badCrossIsaDep, decodeNstoTrampoline]
         rw [List.append_assoc, List.append_assoc,
             trampolineSlice_slot0 _ _ (encodeA64NstoTrampoline_length 0 24)]
@@ -1779,7 +1895,7 @@ private theorem badCrossIsaDep_valid : NstoArtifactValid badCrossIsaDep := by
     | 1 =>
       refine ⟨rfl, by simp [badCrossIsaDep, nstoTrampolineStride],
               by simp [badCrossIsaDep], by simp [badCrossIsaDep],
-              (fun _ => by simp [badCrossIsaDep]), ?_, ?_⟩
+              (fun _ => ⟨by simp [badCrossIsaDep], by simp [badCrossIsaDep]⟩), ?_, ?_⟩
       · dsimp [badCrossIsaDep, decodeNstoTrampoline]
         rw [List.append_assoc (encodeA64NstoTrampoline 0 24 ++ encodeA64NstoTrampoline 8 48),
             trampolineSlice_slot1 _ _ _ (encodeA64NstoTrampoline_length 0 24)
@@ -1790,7 +1906,7 @@ private theorem badCrossIsaDep_valid : NstoArtifactValid badCrossIsaDep := by
     | 2 =>
       refine ⟨rfl, by simp [badCrossIsaDep, nstoTrampolineStride],
               by simp [badCrossIsaDep], by simp [badCrossIsaDep],
-              (fun _ => by simp [badCrossIsaDep]), ?_, ?_⟩
+              (fun _ => ⟨by simp [badCrossIsaDep], by simp [badCrossIsaDep]⟩), ?_, ?_⟩
       · dsimp [badCrossIsaDep, decodeNstoTrampoline]
         rw [trampolineSlice_slot2 _ _ _ _ (encodeA64NstoTrampoline_length 0 24)
               (encodeA64NstoTrampoline_length 8 48) (encodeA64NstoTrampoline_length 16 64)]
@@ -1811,6 +1927,24 @@ private theorem badCrossIsaDep_valid : NstoArtifactValid badCrossIsaDep := by
     | 2, 2 => omega
     | _ + 3, _ => dsimp [badCrossIsaDep] at hi; omega
     | _, _ + 3 => dsimp [badCrossIsaDep] at hj; omega
+  · intro i j hi hj hne
+    match i, j with
+    | 0, 1 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 0, 2 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 1, 0 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 1, 2 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 2, 0 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 2, 1 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 0, 0 => exact absurd rfl hne
+    | 1, 1 => exact absurd rfl hne
+    | 2, 2 => exact absurd rfl hne
+    | _ + 3, _ => dsimp [badCrossIsaDep] at hi; omega
+    | _, _ + 3 => dsimp [badCrossIsaDep] at hj; omega
+  · intro i hi
+    match i with
+    | 0 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | 1 => simp only [badCrossIsaDep, List.getElem_cons_zero, List.getElem_cons_succ]; decide
+    | _ + 2 => dsimp [badCrossIsaDep] at hi; omega
 
 /-- Negative Control 6: Hot-swap attempting to replace an `x86_64` dependency with a valid
     `aarch64` dependency fails closed in `nstoArtifactSubsumes`, `checkNstoHotswapSubsumesB`,
@@ -1870,8 +2004,13 @@ private theorem badAliasingV2Dep_valid : NstoArtifactValid badAliasingV2Dep := b
     codeBytesLen := witnessDepX86V2_valid.codeBytesLen
     trampolinesFit := witnessDepX86V2_valid.trampolinesFit
     noVaWrap := by dsimp [badAliasingV2Dep, witnessDepX86V2]; omega
+    aarch64CodeLenAligned := witnessDepX86V2_valid.aarch64CodeLenAligned
     entriesValid := witnessDepX86V2_valid.entriesValid
     bodiesAscendingDisjoint := witnessDepX86V2_valid.bodiesAscendingDisjoint
+    uniqueContractIds := witnessDepX86V2_valid.uniqueContractIds
+    leadingGapValid := witnessDepX86V2_valid.leadingGapValid
+    interBodyGapsValid := witnessDepX86V2_valid.interBodyGapsValid
+    trailingGapValid := witnessDepX86V2_valid.trailingGapValid
   }
 
 /-- Negative Control 8: Staged v2 artifact aliasing the retiring v1 region (`0x100000`) is
@@ -1892,4 +2031,73 @@ theorem neg_hotswap_retiring_slot_alias_rejected :
         witnessDepX86V2] at hDisj
   rcases hDisj with h1 | h2 <;> omega
 
+/-- Negative Control 9 (P2-26): Duplicate `contractId` across entries, non-trap gap byte (`0xC3`),
+    oversized gap (`16 > 15 B`), and unaligned AArch64 `bodyLen` (`% 4 ≠ 0`) ALL fail closed
+    against the tightened `NstoArtifactValid` invariant. -/
+def badDupContractDep : NstoArtifact :=
+  { witnessDepX86V1 with
+    entries := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 16, bodyLen := 16,
+        stackBound := 32, capMask := 0x03, specFn := addSpec, bodyExec := addExecV1 },
+      { contractId := 0xC001#256, slotIndex := 1, bodyOffset := 32, bodyLen := 24,
+        stackBound := 32, capMask := 0x03, specFn := xorSpec, bodyExec := xorExecV1 }
+    ] }
+
+def badGapByteDep : NstoArtifact :=
+  { witnessDepX86V1 with
+    codeBytes := witnessDepX86V1.codeBytes.set 60 0xC3 }
+
+def badOversizedGapDep : NstoArtifact :=
+  { witnessDepX86V1 with
+    entries := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 16, bodyLen := 16,
+        stackBound := 32, capMask := 0x03, specFn := addSpec, bodyExec := addExecV1 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 32, bodyLen := 16,
+        stackBound := 32, capMask := 0x03, specFn := xorSpec, bodyExec := xorExecV1 }
+    ] }
+
+def badA64UnalignedLenDep : NstoArtifact :=
+  { badCrossIsaDep with
+    entries := [
+      { contractId := 0xC001#256, slotIndex := 0, bodyOffset := 24, bodyLen := 22,
+        stackBound := 16, capMask := 0x01, specFn := addSpec, bodyExec := addExecV2 },
+      { contractId := 0xC002#256, slotIndex := 1, bodyOffset := 48, bodyLen := 16,
+        stackBound := 16, capMask := 0x01, specFn := xorSpec, bodyExec := xorExecV2 },
+      { contractId := 0xC003#256, slotIndex := 2, bodyOffset := 64, bodyLen := 16,
+        stackBound := 16, capMask := 0x00, specFn := mulSpec, bodyExec := mulExecV2 }
+    ] }
+
+theorem neg_nsto_tightened_invariants_rejected :
+    ¬ NstoArtifactValid badDupContractDep ∧
+    ¬ NstoArtifactValid badGapByteDep ∧
+    ¬ NstoArtifactValid badOversizedGapDep ∧
+    ¬ NstoArtifactValid badA64UnalignedLenDep := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro h
+    have hdup := h.uniqueContractIds 0 1 (by decide) (by decide) (by decide)
+    exact hdup rfl
+  · intro h
+    have hgap := h.trailingGapValid (by decide)
+    have hbad : checkNstoGapValidB badGapByteDep.isa badGapByteDep.codeBytes
+        (badGapByteDep.entries[badGapByteDep.entries.length - 1].bodyOffset +
+          badGapByteDep.entries[badGapByteDep.entries.length - 1].bodyLen)
+        badGapByteDep.codeLen = false := rfl
+    rw [hbad] at hgap
+    exact Bool.false_ne_true hgap
+  · intro h
+    have hgap := h.trailingGapValid (by decide)
+    have hbad : checkNstoGapValidB badOversizedGapDep.isa badOversizedGapDep.codeBytes
+        (badOversizedGapDep.entries[badOversizedGapDep.entries.length - 1].bodyOffset +
+          badOversizedGapDep.entries[badOversizedGapDep.entries.length - 1].bodyLen)
+        badOversizedGapDep.codeLen = false := rfl
+    rw [hbad] at hgap
+    exact Bool.false_ne_true hgap
+  · intro h
+    have he := h.entriesValid 0 (by decide)
+    have hal := he.2.2.2.2.1 rfl
+    have hmod : (22 : Nat) % 4 = 0 := hal.2
+    omega
+
 end StoreLinkedBaseSem
+
+#print axioms StoreLinkedBaseSem.neg_nsto_tightened_invariants_rejected
