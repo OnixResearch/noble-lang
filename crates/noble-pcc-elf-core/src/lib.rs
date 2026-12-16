@@ -2,6 +2,8 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 pub mod admission_core;
+pub mod bound_dominance_core;
+pub mod dag_scc_core;
 pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
@@ -426,6 +428,269 @@ mod tests {
         assert_eq!(
             wx_commit_hotswap(gen_max, s2_ready),
             Err(WxHotswapError::GenerationOverflow)
+        );
+    }
+
+    #[test]
+    fn dag_scc_core_ind_block_quot_str_seg_and_struct_proj() {
+        use crate::dag_scc_core::{
+            is_valid_delta_str_segment, is_valid_struct_proj_target, validate_ind_block_membership,
+            validate_quot_eq_single_ctor, DagSccCoreError, IndBlockMemberDesc, IndBlockMemberKind,
+        };
+
+        // Valid mutual block [10, 20] with Ind, Ctor, Rec
+        let block_types = [10u32, 20u32];
+        let all_pool = [10u32, 20u32, 10u32, 20u32, 10u32, 20u32];
+        let valid_members = [
+            IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: 10, induct: 0, all_start: 0, all_len: 2, listed_in_parent_ctors: false },
+            IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: 20, induct: 0, all_start: 2, all_len: 2, listed_in_parent_ctors: false },
+            IndBlockMemberDesc { kind: IndBlockMemberKind::Ctor, name: 11, induct: 10, all_start: 0, all_len: 0, listed_in_parent_ctors: true },
+            IndBlockMemberDesc { kind: IndBlockMemberKind::Rec, name: 12, induct: 0, all_start: 4, all_len: 2, listed_in_parent_ctors: false },
+        ];
+        assert_eq!(validate_ind_block_membership(&block_types, &valid_members, &all_pool), Ok(()));
+        assert_eq!(validate_ind_block_membership(&[], &valid_members, &all_pool), Err(DagSccCoreError::EmptyBlockTypes));
+        assert_eq!(
+            validate_ind_block_membership(&[10u32, 30u32], &valid_members, &all_pool),
+            Err(DagSccCoreError::MissingBlockTypeMember)
+        );
+
+        let mut bad_ind_all = valid_members;
+        bad_ind_all[0].all_len = 1;
+        assert_eq!(
+            validate_ind_block_membership(&block_types, &bad_ind_all, &all_pool),
+            Err(DagSccCoreError::IndAllMismatch)
+        );
+
+        let mut bad_ctor_parent = valid_members;
+        bad_ctor_parent[2].induct = 99;
+        assert_eq!(
+            validate_ind_block_membership(&block_types, &bad_ctor_parent, &all_pool),
+            Err(DagSccCoreError::CtorInductNotInBlockTypes)
+        );
+
+        let mut bad_ctor_unlisted = valid_members;
+        bad_ctor_unlisted[2].listed_in_parent_ctors = false;
+        assert_eq!(
+            validate_ind_block_membership(&block_types, &bad_ctor_unlisted, &all_pool),
+            Err(DagSccCoreError::CtorNotListedInParent)
+        );
+
+        let mut bad_rec_all = valid_members;
+        bad_rec_all[3].all_len = 1;
+        assert_eq!(
+            validate_ind_block_membership(&block_types, &bad_rec_all, &all_pool),
+            Err(DagSccCoreError::RecAllMismatch)
+        );
+
+        let mut non_ind = valid_members;
+        non_ind[3].kind = IndBlockMemberKind::NonInductive;
+        assert_eq!(
+            validate_ind_block_membership(&block_types, &non_ind, &all_pool),
+            Err(DagSccCoreError::NonInductiveMember)
+        );
+
+        // Quot.lift Eq ctor-slice panic-free validation
+        assert_eq!(validate_quot_eq_single_ctor(&[42]), Ok(42));
+        assert_eq!(validate_quot_eq_single_ctor(&[]), Err(DagSccCoreError::InvalidEqCtorCount));
+        assert_eq!(validate_quot_eq_single_ctor(&[42, 43]), Err(DagSccCoreError::InvalidEqCtorCount));
+
+        // SEG_STR vs SEG_NUM disjointness
+        assert!(is_valid_delta_str_segment(b"Foo"));
+        assert!(is_valid_delta_str_segment(b"#"));
+        assert!(is_valid_delta_str_segment(b"#abc"));
+        assert!(is_valid_delta_str_segment(b"#5a"));
+        assert!(!is_valid_delta_str_segment(b""));
+        assert!(!is_valid_delta_str_segment(b"a.b"));
+        assert!(!is_valid_delta_str_segment(b"\x01"));
+        assert!(!is_valid_delta_str_segment(b"\x7f"));
+        assert!(!is_valid_delta_str_segment(b"#0"));
+        assert!(!is_valid_delta_str_segment(b"#5"));
+        assert!(!is_valid_delta_str_segment(b"#123456"));
+
+        // Structure projection eligibility
+        assert!(is_valid_struct_proj_target(false, 0, 1, 1, 0));
+        assert!(!is_valid_struct_proj_target(true, 0, 1, 1, 0));
+        assert!(!is_valid_struct_proj_target(false, 1, 1, 1, 0));
+        assert!(!is_valid_struct_proj_target(false, 0, 2, 1, 0));
+        assert!(!is_valid_struct_proj_target(false, 0, 1, 2, 0));
+        assert!(!is_valid_struct_proj_target(false, 0, 1, 1, 1));
+    }
+
+    #[test]
+    fn bound_dominance_core_affine_unbounded_overflow_and_siblings() {
+        use crate::bound_dominance_core::{
+            prove_affine_dominates_domain, prove_affine_no_u64_overflow,
+            prove_nested_siblings_non_overlapping, BoundDominanceError,
+        };
+
+        // 2*x + 5 >= x + 5 on unbounded [0, +inf)
+        assert_eq!(
+            prove_affine_dominates_domain(5, &[2], 5, &[1], &[0], &[0], &[false]),
+            Ok(())
+        );
+        // 100 vs x on unbounded [0, +inf) MUST fail closed
+        assert_eq!(
+            prove_affine_dominates_domain(100, &[0], 0, &[1], &[0], &[0], &[false]),
+            Err(BoundDominanceError::UnboundedDeficit)
+        );
+        // Mixed-corner: x + y vs 2*x on [0, 10]^2 fails at (10, 0)
+        assert_eq!(
+            prove_affine_dominates_domain(0, &[1, 1], 0, &[2, 0], &[0, 0], &[10, 10], &[true, true]),
+            Err(BoundDominanceError::NotDominated)
+        );
+        // x + y + 10 >= 2*x on [0, 10]^2 passes
+        assert_eq!(
+            prove_affine_dominates_domain(10, &[1, 1], 0, &[2, 0], &[0, 0], &[10, 10], &[true, true]),
+            Ok(())
+        );
+
+        // u64 overflow checks
+        assert_eq!(prove_affine_no_u64_overflow(5, &[2], &[10], &[true]), Ok(25));
+        assert_eq!(prove_affine_no_u64_overflow(5, &[0], &[0], &[false]), Ok(5));
+        assert_eq!(
+            prove_affine_no_u64_overflow(1, &[2], &[0], &[false]),
+            Err(BoundDominanceError::UnboundedVariable)
+        );
+        assert_eq!(
+            prove_affine_no_u64_overflow(u64::MAX as u128, &[1], &[1], &[true]),
+            Err(BoundDominanceError::U64Overflow)
+        );
+
+        // Sibling non-overlap
+        assert_eq!(prove_nested_siblings_non_overlapping(&[100, 200, 150], &[50, 10, 50]), Ok(()));
+        assert_eq!(
+            prove_nested_siblings_non_overlapping(&[100, 140], &[50, 10]),
+            Err(BoundDominanceError::SiblingRangesOverlap)
+        );
+        assert_eq!(
+            prove_nested_siblings_non_overlapping(&[u64::MAX - 5], &[10]),
+            Err(BoundDominanceError::SiblingRangeOverflow)
+        );
+    }
+
+    #[test]
+    fn elf64_static_pvh_shdr_dynamic_carrier_admission_and_store_dep_checks() {
+        use crate::admission_core::{
+            validate_proof_commit_offline_gate, validate_receipt_bound_authority_coupling,
+            validate_stack_bound_against_evidence, CoreStatementAuthority, CoreVerificationDepth,
+            ProofCommitGateError, ProofCommitKernelGateInput, ProofCommitOfflineGateInput,
+            ReceiptBoundCoreError, StackBoundEvidenceInput, PROOF_COMMIT_NANODA_STACK_BYTES,
+        };
+        use crate::elf64_loader::{
+            validate_dynamic_carrier_header_and_pt_loads, validate_static_pvh_phdr_and_shdr,
+            ELF64_SHENTSIZE, PT_GNU_STACK, PT_TLS, SHT_RELA,
+        };
+        use crate::store_link_core::{
+            check_hotswap_dep_not_evicted, parse_nsto_dep_record, validate_nsto_dep_graph_acyclic,
+            ContractId256, NstoDepCoreError,
+        };
+
+        // StaticPvh stripped ELF passes; PT_TLS & exec PT_GNU_STACK & SHT_RELA fail closed
+        let mut elf = make_valid_elf64_header(ET_EXEC, 64, 1);
+        elf[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        let hdr = parse_elf64_header(&elf).expect("hdr");
+        assert_eq!(validate_static_pvh_phdr_and_shdr(&elf, &hdr), Ok(()));
+
+        let mut tls_elf = elf;
+        tls_elf[64..68].copy_from_slice(&PT_TLS.to_le_bytes());
+        assert_eq!(validate_static_pvh_phdr_and_shdr(&tls_elf, &hdr), Err(ElfCoreError::ForbiddenDynamicPhdr));
+
+        let mut exec_stack = elf;
+        exec_stack[64..68].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
+        exec_stack[68..72].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+        assert_eq!(validate_static_pvh_phdr_and_shdr(&exec_stack, &hdr), Err(ElfCoreError::ExecutableGnuStack));
+
+        let mut rela_elf = vec![0u8; 256];
+        rela_elf[..128].copy_from_slice(&elf);
+        rela_elf[40..48].copy_from_slice(&128u64.to_le_bytes());
+        rela_elf[58..60].copy_from_slice(&ELF64_SHENTSIZE.to_le_bytes());
+        rela_elf[60..62].copy_from_slice(&1u16.to_le_bytes());
+        rela_elf[132..136].copy_from_slice(&SHT_RELA.to_le_bytes());
+        let rela_hdr = parse_elf64_header(&rela_elf).expect("rela hdr");
+        assert_eq!(
+            validate_static_pvh_phdr_and_shdr(&rela_elf, &rela_hdr),
+            Err(ElfCoreError::ForbiddenRelocOrDynamicShdr)
+        );
+
+        // DynamicCarrier header + page congruence
+        let dyn_buf = make_valid_elf64_header(ET_DYN, 64, 1);
+        let dyn_hdr = parse_elf64_header(&dyn_buf).expect("dyn hdr");
+        let good_seg = PtLoadEntry { p_flags: PF_R | PF_X, p_offset: 0x1234, p_vaddr: 0x10_1234, p_paddr: 0x10_1234, p_filesz: 16, p_memsz: 16 };
+        let bad_seg = PtLoadEntry { p_offset: 0x1235, ..good_seg };
+        assert_eq!(validate_dynamic_carrier_header_and_pt_loads(&dyn_hdr, &[good_seg]), Ok(()));
+        assert_eq!(
+            validate_dynamic_carrier_header_and_pt_loads(&dyn_hdr, &[bad_seg]),
+            Err(ElfCoreError::SegmentPageCongruenceViolation)
+        );
+
+        // Admission core: stack bound + receipt coupling + proof-commit offline gate
+        let valid_sb = StackBoundEvidenceInput {
+            theorem_verified: true, has_proved_max_stack: true, proved_max_stack_bytes: 512,
+            is_stack_bytes_unit: true, is_static_peak_stack_rule: true, is_store_world_model: true,
+            input_domain_empty: true, is_const_bound: true, declared_bound_bytes: 512,
+        };
+        assert_eq!(validate_stack_bound_against_evidence(&valid_sb), Ok(()));
+        assert_eq!(
+            validate_stack_bound_against_evidence(&StackBoundEvidenceInput { declared_bound_bytes: 511, ..valid_sb }),
+            Err(ReceiptBoundCoreError::BoundUnproved)
+        );
+        assert_eq!(
+            validate_receipt_bound_authority_coupling(true, true, CoreStatementAuthority::ConsumerGenerated, CoreVerificationDepth::CompilationVerified),
+            Ok(())
+        );
+        assert_eq!(
+            validate_receipt_bound_authority_coupling(true, true, CoreStatementAuthority::LegacyCallerSupplied, CoreVerificationDepth::CompilationVerified),
+            Err(ReceiptBoundCoreError::LegacyStatementForbidden)
+        );
+        let k_ok = ProofCommitKernelGateInput {
+            offline_sandbox: true, invocation_matches: true, lean_version_valid: true,
+            kernel_binary_nonzero: true, kernel_binary_pin_matches: true, export_matches: true,
+            sorry_count: 0, status_verified: true, verified_decl_count: 10,
+            nanoda_stack_size_bytes: 0,
+        };
+        let gate_ok = ProofCommitOfflineGateInput {
+            verus_verified: true,
+            nanoda: ProofCommitKernelGateInput { nanoda_stack_size_bytes: PROOF_COMMIT_NANODA_STACK_BYTES, ..k_ok },
+            con_ron: k_ok,
+            leanchecker_paranoid: k_ok,
+        };
+        assert_eq!(validate_proof_commit_offline_gate(&gate_ok), Ok(()));
+        assert_eq!(
+            validate_proof_commit_offline_gate(&ProofCommitOfflineGateInput {
+                nanoda: ProofCommitKernelGateInput { nanoda_stack_size_bytes: 16 * 1024 * 1024, ..k_ok },
+                ..gate_ok
+            }),
+            Err(ProofCommitGateError::NanodaStackMismatch)
+        );
+
+        // Store-link core: dep record parser, hot-swap non-self-eviction, and cycle-freedom
+        let mut dep_bytes = [0u8; 64];
+        dep_bytes[0..8].copy_from_slice(&0x11u64.to_le_bytes());
+        dep_bytes[32..40].copy_from_slice(&0x22u64.to_le_bytes());
+        let dep_rec = parse_nsto_dep_record(&dep_bytes, 0).expect("dep rec");
+        assert_eq!(dep_rec.dep_artifact_blake3.w0, 0x11);
+        assert_eq!(dep_rec.dep_abi_id.w0, 0x22);
+        assert_eq!(parse_nsto_dep_record(&dep_bytes[..63], 0), Err(NstoDepCoreError::DepRecordOutOfBounds));
+
+        let k_old = ContractId256 { w0: 1, w1: 0, w2: 0, w3: 0 };
+        let k_new = ContractId256 { w0: 2, w1: 0, w2: 0, w3: 0 };
+        let k_other = ContractId256 { w0: 3, w1: 0, w2: 0, w3: 0 };
+        assert_eq!(check_hotswap_dep_not_evicted(0, k_old, k_new, &[k_other], &[k_old, k_other]), Ok(()));
+        assert_eq!(
+            check_hotswap_dep_not_evicted(0, k_old, k_new, &[k_old], &[k_old, k_other]),
+            Err(NstoDepCoreError::HotswapDepEvicted)
+        );
+        assert_eq!(check_hotswap_dep_not_evicted(0, k_old, k_new, &[k_old], &[k_old, k_old]), Ok(()));
+
+        let mut ranks = [0usize; 4];
+        assert_eq!(validate_nsto_dep_graph_acyclic(3, &[0, 1], &[1, 2], &mut ranks), Ok(()));
+        assert_eq!(
+            validate_nsto_dep_graph_acyclic(3, &[0, 1, 2], &[1, 2, 0], &mut ranks),
+            Err(NstoDepCoreError::DepGraphCycle)
+        );
+        assert_eq!(
+            validate_nsto_dep_graph_acyclic(2, &[0], &[0], &mut ranks),
+            Err(NstoDepCoreError::DepGraphCycle)
         );
     }
 }

@@ -20,10 +20,10 @@ use alloc::{
 
 use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
-    compute_nsto_artifact_blake3 as core_compute_artifact_blake3,
+    check_hotswap_deps_survive, compute_nsto_artifact_blake3 as core_compute_artifact_blake3,
     compute_nsto_code_blake3 as core_compute_code_blake3, parse_and_verify_nsto,
     parse_and_verify_nsto_with_pins, ArtifactBaseTableCore, BaseTableSlot, NstoArtifact,
-    NstoError, NstoErrorKind, NstoIsa as CoreNstoIsa,
+    NstoDepCoreError, NstoError, NstoErrorKind, NstoIsa as CoreNstoIsa,
     NSTO_CODE_DIGEST_DOMAIN as CORE_CODE_DIGEST_DOMAIN,
     NSTO_MAX_FILE_BYTES as CORE_MAX_FILE_BYTES,
     NSTO_TABLE_DIGEST_DOMAIN as CORE_TABLE_DIGEST_DOMAIN,
@@ -1055,33 +1055,37 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         match self.dep_policy {
             DepAdmissionPolicy::AllowUnresolvedDeps => {}
             DepAdmissionPolicy::RequireDepsAdmitted => {
-                let is_evicting_old = !ct_root_eq(&old_key, &new_key);
-                for (idx, dep) in new_artifact.deps().iter().enumerate() {
-                    let dep_is_evicted_old = is_evicting_old
-                        && ct_root_eq(&dep.dep_artifact_blake3, &old_key)
-                        && !(0..self.core_table.len()).any(|s_idx| {
-                            s_idx != slot_usize
-                                && self.core_table.slot(s_idx).is_some_and(|s| {
-                                    ct_root_eq(&s.artifact().artifact_blake3(), &old_key)
-                                })
-                        });
-                    if dep_is_evicted_old
-                        || !self.digest_to_slot.contains_key(&dep.dep_artifact_blake3)
-                    {
-                        return Err(Failure::new(
-                            "E_NSTO_DEP_NOT_ADMITTED",
-                            format!(
-                                "hot-swap dependency slot {idx} ({}) is not admitted in ArtifactBaseTable{}",
-                                encode_hex_32(&dep.dep_artifact_blake3),
-                                if dep_is_evicted_old {
-                                    " (evicted by this hot-swap)"
-                                } else {
-                                    ""
-                                }
-                            ),
-                        ));
+                let mut table_slots: Vec<[u8; 32]> = Vec::with_capacity(self.core_table.len());
+                for s_idx in 0..self.core_table.len() {
+                    if let Some(s) = self.core_table.slot(s_idx) {
+                        table_slots.push(s.artifact().artifact_blake3());
                     }
                 }
+                check_hotswap_deps_survive(
+                    slot_usize,
+                    old_key,
+                    new_key,
+                    new_artifact.deps(),
+                    &table_slots,
+                )
+                .map_err(|err| {
+                    let detail = match err {
+                        NstoDepCoreError::HotswapDepEvicted => {
+                            "hot-swap dependency is not admitted in ArtifactBaseTable (evicted by this hot-swap)"
+                        }
+                        NstoDepCoreError::HotswapDepNotAdmitted
+                        | NstoDepCoreError::InvalidHotswapSlot
+                        | NstoDepCoreError::HotswapOldKeyMismatch
+                        | NstoDepCoreError::DepRecordOutOfBounds
+                        | NstoDepCoreError::DepGraphEdgeSliceMismatch
+                        | NstoDepCoreError::DepGraphRankBufTooShort
+                        | NstoDepCoreError::DepGraphNodeOutOfBounds
+                        | NstoDepCoreError::DepGraphCycle => {
+                            "hot-swap dependency is not admitted in ArtifactBaseTable"
+                        }
+                    };
+                    Failure::new("E_NSTO_DEP_NOT_ADMITTED", detail)
+                })?;
             }
         }
 

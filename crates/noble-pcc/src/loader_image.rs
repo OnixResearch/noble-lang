@@ -19,9 +19,9 @@ use std::path::Path;
 use serde::Serialize;
 
 use noble_pcc_elf_core::elf64_loader::{
-    ELF64_PHENTSIZE, ElfCoreError, PF_R, PF_W, PF_X, PtLoadEntry, find_containing_pt_load,
-    parse_elf64_header, read_u32_le, read_u64_le, validate_pt_load_geometry,
-    validate_pvh_physical_placement,
+    ELF64_PHENTSIZE, ElfCoreError, PF_R, PF_W, PF_X, PT_LOAD, PtLoadEntry, find_containing_pt_load,
+    parse_elf64_header, read_u32_le, read_u64_le, validate_dynamic_carrier_header_and_pt_loads,
+    validate_pt_load_geometry, validate_pvh_physical_placement, validate_static_pvh_phdr_and_shdr,
 };
 #[cfg(feature = "pvh-audit")]
 use noble_pcc_core::pvh_pt_audit::{
@@ -34,19 +34,6 @@ use crate::pqc_lms::{
 };
 pub use crate::pqc_lms::{UntrustedLmsDossierApproval, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND};
 use crate::release::check::decode_hex_32;
-
-const ELF_ET_EXEC: u16 = 2;
-const ELF_ET_DYN: u16 = 3;
-const ELF64_SHENTSIZE: u16 = 64;
-const PT_LOAD: u32 = 1;
-const PT_DYNAMIC: u32 = 2;
-const PT_INTERP: u32 = 3;
-const PT_TLS: u32 = 7;
-const PT_GNU_STACK: u32 = 0x6474_e551;
-const SHT_RELA: u32 = 4;
-const SHT_DYNAMIC: u32 = 6;
-const SHT_REL: u32 = 9;
-const SHT_RELR: u32 = 19;
 
 const REPLAYED_CLAIM_CERT_DOMAIN: &str = "noble-replayed-kernel-claim/v1";
 
@@ -672,27 +659,49 @@ impl ReplayedKernelClaim {
     }
 }
 
+fn map_elf_validation_error(err: ElfCoreError) -> LoaderImageError {
+    let code = match err {
+        ElfCoreError::StaticPvhRequiresEtExec => E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC,
+        ElfCoreError::ForbiddenDynamicPhdr | ElfCoreError::ForbiddenRelocOrDynamicShdr => {
+            E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH
+        }
+        ElfCoreError::ExecutableGnuStack | ElfCoreError::SegmentPageCongruenceViolation => {
+            E_LOADER_PT_LOAD_GEOMETRY
+        }
+        ElfCoreError::PhdrTableOutOfBounds => E_LOADER_PHDR_PARSE,
+        ElfCoreError::TruncatedHeader
+        | ElfCoreError::BadMagic
+        | ElfCoreError::BadClass
+        | ElfCoreError::BadEndian
+        | ElfCoreError::BadVersion
+        | ElfCoreError::BadMachine
+        | ElfCoreError::BadEhsize
+        | ElfCoreError::BadPhentsize
+        | ElfCoreError::ExtendedPhnum
+        | ElfCoreError::BadElfType
+        | ElfCoreError::ShdrTableOutOfBounds => E_LOADER_ELF_HEADER,
+        ElfCoreError::SegmentFileszExceedsMemsz
+        | ElfCoreError::SegmentFileOutOfBounds
+        | ElfCoreError::SegmentVaddrOverflow
+        | ElfCoreError::SegmentPaddrOverflow
+        | ElfCoreError::SegmentWxViolation
+        | ElfCoreError::SegmentUnsortedOrPageOverlap
+        | ElfCoreError::PvhPaddrVaddrMismatch
+        | ElfCoreError::PvhPhysicalOverlap
+        | ElfCoreError::VaddrRangeOverflow
+        | ElfCoreError::VaddrNotContained
+        | ElfCoreError::SegmentFlagsMismatch => E_LOADER_PT_LOAD_GEOMETRY,
+    };
+    LoaderImageError::new(code, format!("Verus ELF64 validation failed: {err:?}"))
+}
+
 fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, LoaderImageError> {
     let hdr = parse_elf64_header(bytes).map_err(|e| {
-        LoaderImageError::new(
-            E_LOADER_ELF_HEADER,
-            format!("invalid ELF64 header: {e:?}"),
-        )
+        LoaderImageError::new(E_LOADER_ELF_HEADER, format!("invalid ELF64 header: {e:?}"))
     })?;
-
-    if forbid_dynamic && hdr.e_type != ELF_ET_EXEC {
-        return Err(LoaderImageError::new(
-            E_LOADER_STATIC_PVH_REQUIRES_ET_EXEC,
-            format!("StaticPvh image requires e_type=ET_EXEC (2), got e_type={}", hdr.e_type),
-        ));
+    if forbid_dynamic {
+        validate_static_pvh_phdr_and_shdr(bytes, &hdr).map_err(map_elf_validation_error)?;
     }
-    if !forbid_dynamic && hdr.e_type != ELF_ET_DYN && hdr.e_type != ELF_ET_EXEC {
-        return Err(LoaderImageError::new(
-            E_LOADER_ELF_HEADER,
-            format!("DynamicCarrier image requires e_type=ET_DYN (3) or ET_EXEC (2), got e_type={}", hdr.e_type),
-        ));
-    }
-
     let mut pt_loads = Vec::with_capacity(usize::from(hdr.e_phnum));
     for i in 0..usize::from(hdr.e_phnum) {
         let ph_off = (hdr.e_phoff as usize)
@@ -700,21 +709,9 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
             .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "program header offset overflow"))?;
         let p_type = read_u32_le(bytes, ph_off)
             .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_type in PHDR"))?;
-        let p_flags = read_u32_le(bytes, ph_off.saturating_add(4))
-            .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PHDR"))?;
-        if forbid_dynamic && (p_type == PT_DYNAMIC || p_type == PT_INTERP || p_type == PT_TLS) {
-            return Err(LoaderImageError::new(
-                E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH,
-                format!("PHDR[{i}] has forbidden dynamic/TLS p_type={p_type} in StaticPvh image"),
-            ));
-        }
-        if forbid_dynamic && p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
-            return Err(LoaderImageError::new(
-                E_LOADER_PT_LOAD_GEOMETRY,
-                format!("PHDR[{i}] has forbidden executable PT_GNU_STACK (p_flags=0x{p_flags:x})"),
-            ));
-        }
         if p_type == PT_LOAD {
+            let p_flags = read_u32_le(bytes, ph_off.saturating_add(4))
+                .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PHDR"))?;
             let p_offset = read_u64_le(bytes, ph_off.saturating_add(8))
                 .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_offset in PHDR"))?;
             let p_vaddr = read_u64_le(bytes, ph_off.saturating_add(16))
@@ -725,47 +722,16 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
                 .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_filesz in PHDR"))?;
             let p_memsz = read_u64_le(bytes, ph_off.saturating_add(40))
                 .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_memsz in PHDR"))?;
-            if !forbid_dynamic && (p_offset & 0xfff) != (p_vaddr & 0xfff) {
-                return Err(LoaderImageError::new(
-                    E_LOADER_PT_LOAD_GEOMETRY,
-                    format!("PT_LOAD[{i}] violates 4 KiB page congruence: p_offset=0x{p_offset:x}, p_vaddr=0x{p_vaddr:x}"),
-                ));
-            }
             pt_loads.push(PtLoadEntry { p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz });
         }
     }
-
-    if forbid_dynamic && (hdr.e_shoff != 0 || hdr.e_shnum != 0) {
-        let sh_end = u64::from(hdr.e_shnum)
-            .checked_mul(u64::from(ELF64_SHENTSIZE))
-            .and_then(|sz| hdr.e_shoff.checked_add(sz));
-        if hdr.e_shoff == 0 || hdr.e_shnum == 0 || hdr.e_shentsize != ELF64_SHENTSIZE
-            || !matches!(sh_end, Some(end) if end <= bytes.len() as u64)
-        {
-            return Err(LoaderImageError::new(E_LOADER_ELF_HEADER, "invalid or out-of-bounds ELF64 section header table"));
-        }
-        let shoff_base = usize::try_from(hdr.e_shoff)
-            .map_err(|_| LoaderImageError::new(E_LOADER_ELF_HEADER, "e_shoff exceeds usize"))?;
-        for i in 0..usize::from(hdr.e_shnum) {
-            let sh_off = shoff_base.saturating_add(i.saturating_mul(usize::from(ELF64_SHENTSIZE)));
-            let sh_type = read_u32_le(bytes, sh_off.saturating_add(4))
-                .ok_or_else(|| LoaderImageError::new(E_LOADER_ELF_HEADER, "truncated sh_type in SHDR"))?;
-            if matches!(sh_type, SHT_REL | SHT_RELA | SHT_RELR | SHT_DYNAMIC) {
-                return Err(LoaderImageError::new(
-                    E_LOADER_DYNAMIC_FORBIDDEN_IN_STATIC_PVH,
-                    format!("SHDR[{i}] has forbidden relocation/dynamic sh_type={sh_type} in StaticPvh image"),
-                ));
-            }
-        }
+    if !forbid_dynamic {
+        validate_dynamic_carrier_header_and_pt_loads(&hdr, &pt_loads)
+            .map_err(map_elf_validation_error)?;
     }
-
     validate_pt_load_geometry(&pt_loads, bytes.len() as u64).map_err(|e| {
-        LoaderImageError::new(
-            E_LOADER_PT_LOAD_GEOMETRY,
-            format!("PT_LOAD geometry validation failed: {e:?}"),
-        )
+        LoaderImageError::new(E_LOADER_PT_LOAD_GEOMETRY, format!("PT_LOAD geometry validation failed: {e:?}"))
     })?;
-
     Ok(pt_loads)
 }
 
@@ -980,6 +946,9 @@ impl<Mode> LoaderImage<Mode> {
 mod tests {
     use super::*;
     use crate::pcc_elf::{ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC};
+    use noble_pcc_elf_core::elf64_loader::{
+        ELF64_SHENTSIZE, PT_DYNAMIC, PT_GNU_STACK, PT_TLS, SHT_DYNAMIC, SHT_REL, SHT_RELA, SHT_RELR,
+    };
 
     const EV_CURRENT: u8 = 1;
     const ET_EXEC: u16 = 2;

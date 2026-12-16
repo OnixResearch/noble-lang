@@ -22,6 +22,7 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_elf_core::dag_scc_core::is_valid_delta_str_segment;
 use noble_pcc_elf_core::nld1_nfat_core::{
     parse_nld1_header_envelope, validate_nld1_contiguous_sections, validate_nld1_cursor_advance,
     validate_nld1_stream_exhaustion, validate_nld1_table_bounds, Nld1CoreError, MAX_NLD1_DECLS,
@@ -682,13 +683,7 @@ fn encode_binder_info(bi: BinderInfo) -> u8 {
 }
 
 fn is_valid_name_segment(s: &str) -> bool {
-    let ambiguous_num = s
-        .strip_prefix('#')
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
-    !s.is_empty()
-        && !s.contains('.')
-        && !s.bytes().any(|b| b < 0x20 || b == 0x7f)
-        && !ambiguous_num
+    is_valid_delta_str_segment(s.as_bytes())
 }
 
 // ============================================================================

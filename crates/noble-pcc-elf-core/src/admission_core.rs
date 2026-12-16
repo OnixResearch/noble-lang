@@ -55,6 +55,99 @@ pub const REQUIRED_PROPS_CALLABLE: u32 = REQUIRED_PROPS_SPEC | PROP_FINAL_MEMORY
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const REQUIRED_PROPS_SECRET: u32 = REQUIRED_PROPS_CALLABLE | PROP_LEAKAGE;
 
+/// Mandatory strict 8 MiB stack limit for `nanoda_bin` offline proof-commit replay (`[P1-WIP-2]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PROOF_COMMIT_NANODA_STACK_BYTES: u64 = 8_388_608u64;
+
+/// Closed enum of receipt Option B statement authorities (`[P2-1]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreStatementAuthority {
+    None,
+    LegacyCallerSupplied,
+    ConsumerGenerated,
+}
+
+/// Closed enum of receipt verification depths (`[P2-1]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoreVerificationDepth {
+    None,
+    StatementChecked,
+    CompilationVerified,
+    SpecVerified,
+}
+
+/// Complete POD input for [`validate_stack_bound_against_evidence`] (`[P1-1]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackBoundEvidenceInput {
+    pub theorem_verified: bool,
+    pub has_proved_max_stack: bool,
+    pub proved_max_stack_bytes: u64,
+    pub is_stack_bytes_unit: bool,
+    pub is_static_peak_stack_rule: bool,
+    pub is_store_world_model: bool,
+    pub input_domain_empty: bool,
+    pub is_const_bound: bool,
+    pub declared_bound_bytes: u64,
+}
+
+/// Narrow closed error enum for [`validate_stack_bound_against_evidence`] and
+/// [`validate_receipt_bound_authority_coupling`] (`[P1-1]`, `[P2-1]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReceiptBoundCoreError {
+    BoundTheoremMismatch,
+    BoundUnproved,
+    ZeroBoundDigest,
+    LegacyStatementForbidden,
+    InvalidVerificationDepth,
+}
+
+/// Per-kernel POD input for [`validate_proof_commit_offline_gate`] (`[P1-WIP-2]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofCommitKernelGateInput {
+    pub offline_sandbox: bool,
+    pub invocation_matches: bool,
+    pub lean_version_valid: bool,
+    pub kernel_binary_nonzero: bool,
+    pub kernel_binary_pin_matches: bool,
+    pub export_matches: bool,
+    pub sorry_count: u64,
+    pub status_verified: bool,
+    pub verified_decl_count: u64,
+    pub nanoda_stack_size_bytes: u64,
+}
+
+/// Complete triple-kernel + Verus POD input for [`validate_proof_commit_offline_gate`] (`[P1-WIP-2]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ProofCommitOfflineGateInput {
+    pub verus_verified: bool,
+    pub nanoda: ProofCommitKernelGateInput,
+    pub con_ron: ProofCommitKernelGateInput,
+    pub leanchecker_paranoid: ProofCommitKernelGateInput,
+}
+
+/// Narrow closed error enum for [`validate_proof_commit_offline_gate`] (`[P1-WIP-2]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ProofCommitGateError {
+    VerusGateFailed,
+    NonOfflineSandbox,
+    KernelFlagViolation,
+    LeanVersionInvalid,
+    KernelBinaryZero,
+    KernelBinaryPinMismatch,
+    NanodaStackMismatch,
+    KernelExportMismatch,
+    SorryForbidden,
+    KernelNotVerified,
+    ZeroVerifiedDecls,
+}
+
 /// Closed enum of release admission profiles verified by [`admit_policy_decision`].
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -429,6 +522,71 @@ pub proof fn lemma_nested_leakage_monotone_transitive(
     ensures
         spec_nested_leakage_monotone(obs_a, rank_a, declass_a, obs_c, rank_c, declass_c),
 {
+}
+
+/// Exact predicate authorizing a `ProvenBound` commitment against live `ReleaseEvidence` (`[P1-1]`):
+/// theorem verified in evidence, consumer-proved `StaticPeakStackBytes` on `X86_64StoreWorld`
+/// with empty `InputDomain`, and constant declared bound `>= proved_max_stack_bytes` (`< u64::MAX`).
+pub open spec fn spec_stack_bound_against_evidence_ok(input: StackBoundEvidenceInput) -> bool {
+    input.theorem_verified
+        && input.has_proved_max_stack
+        && input.is_stack_bytes_unit
+        && input.is_static_peak_stack_rule
+        && input.is_store_world_model
+        && input.input_domain_empty
+        && input.is_const_bound
+        && input.declared_bound_bytes < u64::MAX
+        && input.declared_bound_bytes >= input.proved_max_stack_bytes
+}
+
+/// Exact receipt bound-to-authority/depth coupling predicate (`[P2-1]`):
+/// whenever a receipt carries `certified_bound_blake3`, the digest MUST be non-zero,
+/// `statement_authority` MUST be `ConsumerGenerated`, and `verification_depth` MUST be
+/// `CompilationVerified` or `SpecVerified`.
+pub open spec fn spec_receipt_bound_authority_coupling_ok(
+    has_bound: bool,
+    bound_nonzero: bool,
+    authority: CoreStatementAuthority,
+    depth: CoreVerificationDepth,
+) -> bool {
+    !has_bound
+        || (bound_nonzero
+            && authority == CoreStatementAuthority::ConsumerGenerated
+            && (depth == CoreVerificationDepth::CompilationVerified
+                || depth == CoreVerificationDepth::SpecVerified))
+}
+
+/// Exact per-kernel replay gate predicate (`[P1-WIP-2]`):
+/// offline sandbox, exact invocation flags, Lean 4.35.0 version pin, non-zero pinned
+/// kernel binary digest, exact `nanoda_stack_size_bytes` (`8_388_608` for `nanoda_bin`,
+/// `0` for `con-ron` / `leanchecker-paranoid`), matching export digest, zero sorries,
+/// verified status, and `verified_decl_count > 0`.
+pub open spec fn spec_proof_commit_kernel_ok(
+    k: ProofCommitKernelGateInput,
+    is_nanoda: bool,
+) -> bool {
+    k.offline_sandbox
+        && k.invocation_matches
+        && k.lean_version_valid
+        && k.kernel_binary_nonzero
+        && k.kernel_binary_pin_matches
+        && (if is_nanoda {
+            k.nanoda_stack_size_bytes == PROOF_COMMIT_NANODA_STACK_BYTES
+        } else {
+            k.nanoda_stack_size_bytes == 0u64
+        })
+        && k.export_matches
+        && k.sorry_count == 0u64
+        && k.status_verified
+        && k.verified_decl_count > 0u64
+}
+
+/// Complete offline triple-kernel + Verus proof-commit admission predicate (`[P1-WIP-2]`).
+pub open spec fn spec_proof_commit_offline_gate_ok(input: ProofCommitOfflineGateInput) -> bool {
+    input.verus_verified
+        && spec_proof_commit_kernel_ok(input.nanoda, true)
+        && spec_proof_commit_kernel_ok(input.con_ron, false)
+        && spec_proof_commit_kernel_ok(input.leanchecker_paranoid, false)
 }
 
 } // verus!
@@ -921,4 +1079,205 @@ pub fn checked_bound_eval_affine(a: u64, s: u64, b: u64) -> Result<u64, Admissio
         Err(e) => return Err(e),
     };
     checked_bound_add_u64(prod, b)
+}
+
+/// Validates that a `ProvenBound` committed into a `ReleaseReceipt` is actually backed
+/// by live `ReleaseEvidence` (`[P1-1]`): theorem verified, consumer-proved `StaticPeakStackBytes`
+/// on `X86_64StoreWorld` with empty `InputDomain`, and constant bound `>= proved_max_stack_bytes`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_stack_bound_against_evidence_ok(*input),
+        match res {
+            Ok(()) => spec_stack_bound_against_evidence_ok(*input),
+            Err(ReceiptBoundCoreError::BoundTheoremMismatch) => !input.theorem_verified,
+            Err(ReceiptBoundCoreError::BoundUnproved) =>
+                input.theorem_verified && !spec_stack_bound_against_evidence_ok(*input),
+            Err(_) => false,
+        },
+))]
+pub fn validate_stack_bound_against_evidence(
+    input: &StackBoundEvidenceInput,
+) -> Result<(), ReceiptBoundCoreError> {
+    let StackBoundEvidenceInput {
+        theorem_verified,
+        has_proved_max_stack,
+        proved_max_stack_bytes,
+        is_stack_bytes_unit,
+        is_static_peak_stack_rule,
+        is_store_world_model,
+        input_domain_empty,
+        is_const_bound,
+        declared_bound_bytes,
+    } = *input;
+
+    if !theorem_verified {
+        return Err(ReceiptBoundCoreError::BoundTheoremMismatch);
+    }
+    if !has_proved_max_stack
+        || !is_stack_bytes_unit
+        || !is_static_peak_stack_rule
+        || !is_store_world_model
+        || !input_domain_empty
+        || !is_const_bound
+        || declared_bound_bytes == u64::MAX
+        || declared_bound_bytes < proved_max_stack_bytes
+    {
+        return Err(ReceiptBoundCoreError::BoundUnproved);
+    }
+    Ok(())
+}
+
+/// Validates receipt bound-to-authority/depth coupling (`[P2-1]`):
+/// any receipt carrying `certified_bound_blake3` MUST have a non-zero digest,
+/// `ConsumerGenerated` statement authority, and `CompilationVerified | SpecVerified` depth.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_receipt_bound_authority_coupling_ok(
+            has_bound,
+            bound_nonzero,
+            authority,
+            depth,
+        ),
+        match res {
+            Ok(()) => spec_receipt_bound_authority_coupling_ok(
+                has_bound,
+                bound_nonzero,
+                authority,
+                depth,
+            ),
+            Err(ReceiptBoundCoreError::ZeroBoundDigest) => has_bound && !bound_nonzero,
+            Err(ReceiptBoundCoreError::LegacyStatementForbidden) =>
+                has_bound && bound_nonzero && authority != CoreStatementAuthority::ConsumerGenerated,
+            Err(ReceiptBoundCoreError::InvalidVerificationDepth) =>
+                has_bound
+                    && bound_nonzero
+                    && authority == CoreStatementAuthority::ConsumerGenerated
+                    && depth != CoreVerificationDepth::CompilationVerified
+                    && depth != CoreVerificationDepth::SpecVerified,
+            Err(_) => false,
+        },
+))]
+pub fn validate_receipt_bound_authority_coupling(
+    has_bound: bool,
+    bound_nonzero: bool,
+    authority: CoreStatementAuthority,
+    depth: CoreVerificationDepth,
+) -> Result<(), ReceiptBoundCoreError> {
+    if !has_bound {
+        return Ok(());
+    }
+    if !bound_nonzero {
+        return Err(ReceiptBoundCoreError::ZeroBoundDigest);
+    }
+    if !matches!(authority, CoreStatementAuthority::ConsumerGenerated) {
+        return Err(ReceiptBoundCoreError::LegacyStatementForbidden);
+    }
+    if !matches!(
+        depth,
+        CoreVerificationDepth::CompilationVerified | CoreVerificationDepth::SpecVerified
+    ) {
+        return Err(ReceiptBoundCoreError::InvalidVerificationDepth);
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_proof_commit_kernel_ok(*k, is_nanoda),
+))]
+fn check_proof_commit_single_kernel(
+    k: &ProofCommitKernelGateInput,
+    is_nanoda: bool,
+) -> Result<(), ProofCommitGateError> {
+    let ProofCommitKernelGateInput {
+        offline_sandbox,
+        invocation_matches,
+        lean_version_valid,
+        kernel_binary_nonzero,
+        kernel_binary_pin_matches,
+        export_matches,
+        sorry_count,
+        status_verified,
+        verified_decl_count,
+        nanoda_stack_size_bytes,
+    } = *k;
+
+    if !offline_sandbox {
+        return Err(ProofCommitGateError::NonOfflineSandbox);
+    }
+    if !invocation_matches {
+        return Err(ProofCommitGateError::KernelFlagViolation);
+    }
+    if !lean_version_valid {
+        return Err(ProofCommitGateError::LeanVersionInvalid);
+    }
+    if !kernel_binary_nonzero {
+        return Err(ProofCommitGateError::KernelBinaryZero);
+    }
+    if !kernel_binary_pin_matches {
+        return Err(ProofCommitGateError::KernelBinaryPinMismatch);
+    }
+    if is_nanoda {
+        if nanoda_stack_size_bytes != PROOF_COMMIT_NANODA_STACK_BYTES {
+            return Err(ProofCommitGateError::NanodaStackMismatch);
+        }
+    } else if nanoda_stack_size_bytes != 0u64 {
+        return Err(ProofCommitGateError::NanodaStackMismatch);
+    }
+    if !export_matches {
+        return Err(ProofCommitGateError::KernelExportMismatch);
+    }
+    if sorry_count != 0u64 {
+        return Err(ProofCommitGateError::SorryForbidden);
+    }
+    if !status_verified {
+        return Err(ProofCommitGateError::KernelNotVerified);
+    }
+    if verified_decl_count == 0u64 {
+        return Err(ProofCommitGateError::ZeroVerifiedDecls);
+    }
+    Ok(())
+}
+
+/// Validates the offline proof-commit triple-kernel + Verus gate (`[P1-WIP-2]`):
+/// Verus passed, strict `8_388_608` byte stack for `nanoda_bin` (`0` for `con-ron` and
+/// `leanchecker-paranoid`), all 3 independent kernels verified in offline sandbox with
+/// exact flags, Lean 4.35.0 version pin, non-zero pinned binary digests, matching export,
+/// zero sorries, and `verified_decl_count > 0`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_proof_commit_offline_gate_ok(*input),
+        res.is_ok() ==> (
+            input.verus_verified
+            && input.nanoda.nanoda_stack_size_bytes == PROOF_COMMIT_NANODA_STACK_BYTES
+            && input.nanoda.status_verified
+            && input.con_ron.status_verified
+            && input.leanchecker_paranoid.status_verified
+            && input.nanoda.kernel_binary_pin_matches
+            && input.con_ron.kernel_binary_pin_matches
+            && input.leanchecker_paranoid.kernel_binary_pin_matches
+        ),
+))]
+pub fn validate_proof_commit_offline_gate(
+    input: &ProofCommitOfflineGateInput,
+) -> Result<(), ProofCommitGateError> {
+    let ProofCommitOfflineGateInput {
+        verus_verified,
+        ref nanoda,
+        ref con_ron,
+        ref leanchecker_paranoid,
+    } = *input;
+
+    if !verus_verified {
+        return Err(ProofCommitGateError::VerusGateFailed);
+    }
+    match check_proof_commit_single_kernel(nanoda, true) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    match check_proof_commit_single_kernel(con_ron, false) {
+        Ok(()) => {}
+        Err(e) => return Err(e),
+    }
+    check_proof_commit_single_kernel(leanchecker_paranoid, false)
 }

@@ -29,6 +29,10 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_elf_core::dag_scc_core::{
+    is_valid_struct_proj_target, validate_quot_eq_single_ctor,
+};
+
 use crate::binary_delta_export::{
     compute_base_closure_blake3, decode_binary_delta_export_with_limit, BinaryDeltaExport,
     DeltaDecl, DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaRecRule, E_DELTA_BASE_CLOSURE_MISMATCH,
@@ -2774,7 +2778,7 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(None);
         };
-        if is_rec || num_indices != 0 || ctors.len() != 1 || all.len() != 1 || num_nested != 0 {
+        if !is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested) {
             return Ok(None);
         }
         let ctor_name = ctors[0];
@@ -3559,11 +3563,7 @@ impl<'a> KernelChecker<'a> {
                         "Proj typeName is not an inductive type",
                     ));
                 };
-                if is_rec
-                    || ctors.len() != 1
-                    || num_indices != 0
-                    || all.len() != 1
-                    || num_nested != 0
+                if !is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested)
                     || (ty_args.len() as u64) != num_params
                 {
                     return Err(NoStdKernelError::new(
@@ -3820,11 +3820,7 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(false);
         };
-        if is_rec
-            || num_indices != 0
-            || ctors.len() != 1
-            || all.len() != 1
-            || num_nested != 0
+        if !is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested)
             || (args.len() as u64) != num_params.saturating_add(num_fields)
         {
             return Ok(false);
@@ -4390,27 +4386,24 @@ impl<'a> KernelChecker<'a> {
                 else {
                     return Err(inv("`Eq` in `Quot.lift` is not an inductive type".to_string()));
                 };
-                let eq_refl_ok = match eq_ctors.as_slice() {
-                    [eq_refl_nm] => {
-                        self.dag.names().matches_dotted_str(*eq_refl_nm, "Eq.refl")
-                            && self.dag.get_decl(*eq_refl_nm).is_some_and(|cd| {
-                                matches!(
-                                    cd.detail,
-                                    ExportDeclDetail::Ctor {
-                                        induct,
-                                        cidx: 0,
-                                        num_params: 2,
-                                        num_fields: 0,
-                                    } if induct == eq_nm
-                                )
-                            })
-                    }
-                    _ => false,
-                };
+                let eq_refl_nm = validate_quot_eq_single_ctor(eq_ctors).map_err(|_| {
+                    inv("`Eq` in `Quot.lift` must have exactly 1 constructor".to_string())
+                })?;
+                let eq_refl_ok = self.dag.names().matches_dotted_str(eq_refl_nm, "Eq.refl")
+                    && self.dag.get_decl(eq_refl_nm).is_some_and(|cd| {
+                        matches!(
+                            cd.detail,
+                            ExportDeclDetail::Ctor {
+                                induct,
+                                cidx: 0,
+                                num_params: 2,
+                                num_fields: 0,
+                            } if induct == eq_nm
+                        )
+                    });
                 if eq_np != 2
                     || eq_ni != 1
                     || eq_all.len() != 1
-                    || eq_ctors.len() != 1
                     || eq_nested != 0
                     || !eq_refl_ok
                 {

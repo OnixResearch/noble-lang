@@ -23,7 +23,29 @@ pub const ELF64_EHDR_SIZE: usize = 64;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const ELF64_PHENTSIZE: u16 = 56;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const ELF64_SHENTSIZE: u16 = 64;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PN_XNUM: u16 = 0xffff;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PT_LOAD: u32 = 1;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PT_DYNAMIC: u32 = 2;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PT_INTERP: u32 = 3;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PT_TLS: u32 = 7;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const PT_GNU_STACK: u32 = 0x6474_e551;
+
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SHT_RELA: u32 = 4;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SHT_DYNAMIC: u32 = 6;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SHT_REL: u32 = 9;
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const SHT_RELR: u32 = 19;
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PF_X: u32 = 1;
@@ -83,6 +105,13 @@ pub enum ElfCoreError {
     VaddrRangeOverflow,
     VaddrNotContained,
     SegmentFlagsMismatch,
+    StaticPvhRequiresEtExec,
+    BadElfType,
+    ForbiddenDynamicPhdr,
+    ExecutableGnuStack,
+    ShdrTableOutOfBounds,
+    ForbiddenRelocOrDynamicShdr,
+    SegmentPageCongruenceViolation,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -346,6 +375,75 @@ proof fn lemma_page_div_monotone(a: int, b: int)
     ensures
         a / 4096 <= b / 4096,
 {
+}
+
+/// Exact predicate identifying forbidden dynamic/TLS program header types in a StaticPvh image (`[P1-3]`).
+pub open spec fn spec_is_forbidden_static_pvh_phdr_type(p_type: int) -> bool {
+    p_type == (PT_DYNAMIC as int)
+        || p_type == (PT_INTERP as int)
+        || p_type == (PT_TLS as int)
+}
+
+/// Exact predicate identifying forbidden relocation/dynamic section header types in a StaticPvh image (`[P1-3]`).
+pub open spec fn spec_is_forbidden_static_pvh_shdr_type(sh_type: int) -> bool {
+    sh_type == (SHT_REL as int)
+        || sh_type == (SHT_RELA as int)
+        || sh_type == (SHT_RELR as int)
+        || sh_type == (SHT_DYNAMIC as int)
+}
+
+/// Per-PHDR StaticPvh validity predicate at PHDR index `i` (`[P1-3]`).
+pub open spec fn spec_static_pvh_phdr_ok(bytes: Seq<u8>, hdr: Elf64HeaderInfo, i: int) -> bool {
+    let ph_off = (hdr.e_phoff as int) + i * (ELF64_PHENTSIZE as int);
+    let p_type = spec_u32_le(bytes, ph_off);
+    let p_flags = spec_u32_le_bits(bytes, ph_off + 4);
+    !spec_is_forbidden_static_pvh_phdr_type(p_type)
+        && !(p_type == (PT_GNU_STACK as int) && (p_flags & PF_X) != 0u32)
+}
+
+/// Exact PHDR validity predicate for StaticPvh images: in-bounds PHDR table,
+/// zero `PT_DYNAMIC`/`PT_INTERP`/`PT_TLS`, and zero executable `PT_GNU_STACK` (`[P1-3]`).
+pub open spec fn spec_static_pvh_phdrs_valid(bytes: Seq<u8>, hdr: Elf64HeaderInfo) -> bool {
+    (hdr.e_phoff as int) + (hdr.e_phnum as int) * (ELF64_PHENTSIZE as int) == (hdr.phdr_table_end as int)
+        && (hdr.phdr_table_end as int) <= bytes.len()
+        && forall|i: int|
+            0 <= i < (hdr.e_phnum as int) ==> #[trigger] spec_static_pvh_phdr_ok(bytes, hdr, i)
+}
+
+/// Per-SHDR StaticPvh validity predicate at SHDR index `i` (`[P1-3]`).
+pub open spec fn spec_static_pvh_shdr_ok(bytes: Seq<u8>, hdr: Elf64HeaderInfo, i: int) -> bool {
+    let sh_off = (hdr.e_shoff as int) + i * (ELF64_SHENTSIZE as int);
+    !spec_is_forbidden_static_pvh_shdr_type(spec_u32_le(bytes, sh_off + 4))
+}
+
+/// Exact SHDR validity predicate for StaticPvh images: either stripped (`e_shoff == 0 && e_shnum == 0`)
+/// or valid in-bounds 64-byte SHDR table with zero `SHT_REL`/`SHT_RELA`/`SHT_RELR`/`SHT_DYNAMIC` (`[P1-3]`).
+pub open spec fn spec_static_pvh_shdrs_valid(bytes: Seq<u8>, hdr: Elf64HeaderInfo) -> bool {
+    (hdr.e_shoff == 0u64 && hdr.e_shnum == 0u16)
+        || (hdr.e_shoff > 0u64
+            && hdr.e_shnum > 0u16
+            && hdr.e_shentsize == ELF64_SHENTSIZE
+            && (hdr.e_shoff as int) + (hdr.e_shnum as int) * (ELF64_SHENTSIZE as int) <= bytes.len()
+            && forall|i: int|
+                0 <= i < (hdr.e_shnum as int) ==> #[trigger] spec_static_pvh_shdr_ok(bytes, hdr, i))
+}
+
+/// Complete StaticPvh header, PHDR, and SHDR validity predicate (`[P1-3]`).
+pub open spec fn spec_static_pvh_phdr_and_shdr_valid(bytes: Seq<u8>, hdr: Elf64HeaderInfo) -> bool {
+    hdr.e_type == ET_EXEC
+        && spec_static_pvh_phdrs_valid(bytes, hdr)
+        && spec_static_pvh_shdrs_valid(bytes, hdr)
+}
+
+/// Exact DynamicCarrier header (`ET_DYN | ET_EXEC`) and 4 KiB page-congruence predicate (`[P1-3]`).
+pub open spec fn spec_dynamic_carrier_valid(
+    hdr: Elf64HeaderInfo,
+    pt_loads: Seq<PtLoadEntry>,
+) -> bool {
+    (hdr.e_type == ET_DYN || hdr.e_type == ET_EXEC)
+        && forall|i: int| #![trigger pt_loads[i]]
+            0 <= i < pt_loads.len() ==>
+                (pt_loads[i].p_offset & 0xfffu64) == (pt_loads[i].p_vaddr & 0xfffu64)
 }
 
 } // verus!
@@ -977,4 +1075,188 @@ pub fn elf_gnu_hash(name: &[u8]) -> u32 {
         assert(name@.take(name@.len() as int) =~= name@);
     }
     h
+}
+
+/// Validates StaticPvh ELF64 `e_type == ET_EXEC`, PHDR table (rejecting `PT_DYNAMIC`,
+/// `PT_INTERP`, `PT_TLS`, and executable `PT_GNU_STACK`), and SHDR table (allowing
+/// stripped ELFs with `e_shoff == 0 && e_shnum == 0`, otherwise rejecting out-of-bounds
+/// tables and `SHT_REL`/`SHT_RELA`/`SHT_RELR`/`SHT_DYNAMIC`) (`[P1-3]`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_static_pvh_phdr_and_shdr_valid(bytes@, *hdr),
+))]
+pub fn validate_static_pvh_phdr_and_shdr(
+    bytes: &[u8],
+    hdr: &Elf64HeaderInfo,
+) -> Result<(), ElfCoreError> {
+    if hdr.e_type != ET_EXEC {
+        return Err(ElfCoreError::StaticPvhRequiresEtExec);
+    }
+    let expected_phdr_end = match checked_phdr_table_end(hdr.e_phoff, hdr.e_phnum) {
+        Some(end) => end,
+        None => return Err(ElfCoreError::PhdrTableOutOfBounds),
+    };
+    let bytes_len: usize = bytes.len();
+    if expected_phdr_end != hdr.phdr_table_end || hdr.phdr_table_end > bytes_len as u64 {
+        return Err(ElfCoreError::PhdrTableOutOfBounds);
+    }
+
+    let phoff_usize: usize = hdr.e_phoff as usize;
+    let phnum_usize: usize = hdr.e_phnum as usize;
+    let phent_usize: usize = ELF64_PHENTSIZE as usize;
+
+    let mut i: usize = 0;
+    let mut ph_off: usize = phoff_usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            hdr.e_type == ET_EXEC,
+            bytes_len == bytes@.len(),
+            phnum_usize == hdr.e_phnum as usize,
+            phent_usize == ELF64_PHENTSIZE as usize,
+            phoff_usize as int == hdr.e_phoff as int,
+            (hdr.e_phoff as int) + (hdr.e_phnum as int) * (ELF64_PHENTSIZE as int) == (hdr.phdr_table_end as int),
+            (hdr.phdr_table_end as int) <= bytes_len as int,
+            0 <= i <= phnum_usize,
+            ph_off as int == (hdr.e_phoff as int) + (i as int) * (ELF64_PHENTSIZE as int),
+            forall|k: int|
+                0 <= k < i ==> #[trigger] spec_static_pvh_phdr_ok(bytes@, *hdr, k),
+        decreases phnum_usize - i,
+    ))]
+    while i < phnum_usize {
+        let p_type = match read_u32_le(bytes, ph_off) {
+            Some(v) => v,
+            None => return Err(ElfCoreError::PhdrTableOutOfBounds),
+        };
+        let p_flags = match read_u32_le(bytes, ph_off + 4) {
+            Some(v) => v,
+            None => return Err(ElfCoreError::PhdrTableOutOfBounds),
+        };
+        if p_type == PT_DYNAMIC || p_type == PT_INTERP || p_type == PT_TLS {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let k = i as int;
+                assert(0 <= k < hdr.e_phnum as int);
+                assert(!spec_static_pvh_phdr_ok(bytes@, *hdr, k));
+            }
+            return Err(ElfCoreError::ForbiddenDynamicPhdr);
+        }
+        if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0u32 {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let k = i as int;
+                assert(0 <= k < hdr.e_phnum as int);
+                assert(!spec_static_pvh_phdr_ok(bytes@, *hdr, k));
+            }
+            return Err(ElfCoreError::ExecutableGnuStack);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(spec_static_pvh_phdr_ok(bytes@, *hdr, i as int));
+        }
+        ph_off = ph_off + phent_usize;
+        i = i + 1;
+    }
+
+    if hdr.e_shoff == 0u64 && hdr.e_shnum == 0u16 {
+        return Ok(());
+    }
+
+    if hdr.e_shoff == 0u64 || hdr.e_shnum == 0u16 || hdr.e_shentsize != ELF64_SHENTSIZE {
+        return Err(ElfCoreError::ShdrTableOutOfBounds);
+    }
+    let sh_bytes: u64 = match (hdr.e_shnum as u64).checked_mul(ELF64_SHENTSIZE as u64) {
+        Some(v) => v,
+        None => return Err(ElfCoreError::ShdrTableOutOfBounds),
+    };
+    let sh_end: u64 = match hdr.e_shoff.checked_add(sh_bytes) {
+        Some(v) => v,
+        None => return Err(ElfCoreError::ShdrTableOutOfBounds),
+    };
+    if sh_end > bytes_len as u64 {
+        return Err(ElfCoreError::ShdrTableOutOfBounds);
+    }
+
+    let shoff_usize: usize = hdr.e_shoff as usize;
+    let shnum_usize: usize = hdr.e_shnum as usize;
+    let shent_usize: usize = ELF64_SHENTSIZE as usize;
+
+    let mut j: usize = 0;
+    let mut sh_off: usize = shoff_usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            hdr.e_type == ET_EXEC,
+            bytes_len == bytes@.len(),
+            spec_static_pvh_phdrs_valid(bytes@, *hdr),
+            hdr.e_shoff > 0u64,
+            hdr.e_shnum > 0u16,
+            hdr.e_shentsize == ELF64_SHENTSIZE,
+            shnum_usize == hdr.e_shnum as usize,
+            shent_usize == ELF64_SHENTSIZE as usize,
+            shoff_usize as int == hdr.e_shoff as int,
+            (hdr.e_shoff as int) + (hdr.e_shnum as int) * (ELF64_SHENTSIZE as int) <= bytes_len as int,
+            0 <= j <= shnum_usize,
+            sh_off as int == (hdr.e_shoff as int) + (j as int) * (ELF64_SHENTSIZE as int),
+            forall|k: int|
+                0 <= k < j ==> #[trigger] spec_static_pvh_shdr_ok(bytes@, *hdr, k),
+        decreases shnum_usize - j,
+    ))]
+    while j < shnum_usize {
+        let sh_type = match read_u32_le(bytes, sh_off + 4) {
+            Some(v) => v,
+            None => return Err(ElfCoreError::ShdrTableOutOfBounds),
+        };
+        if sh_type == SHT_REL || sh_type == SHT_RELA || sh_type == SHT_RELR || sh_type == SHT_DYNAMIC {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let k = j as int;
+                assert(0 <= k < hdr.e_shnum as int);
+                assert(!spec_static_pvh_shdr_ok(bytes@, *hdr, k));
+            }
+            return Err(ElfCoreError::ForbiddenRelocOrDynamicShdr);
+        }
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert(spec_static_pvh_shdr_ok(bytes@, *hdr, j as int));
+        }
+        sh_off = sh_off + shent_usize;
+        j = j + 1;
+    }
+
+    Ok(())
+}
+
+/// Validates DynamicCarrier ELF64 `e_type ∈ {ET_DYN, ET_EXEC}` and 4 KiB page congruence
+/// `(p_offset & 0xfff) == (p_vaddr & 0xfff)` across all `PT_LOAD` segments (`[P1-3]`).
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_dynamic_carrier_valid(*hdr, pt_loads@),
+))]
+pub fn validate_dynamic_carrier_header_and_pt_loads(
+    hdr: &Elf64HeaderInfo,
+    pt_loads: &[PtLoadEntry],
+) -> Result<(), ElfCoreError> {
+    if hdr.e_type != ET_DYN && hdr.e_type != ET_EXEC {
+        return Err(ElfCoreError::BadElfType);
+    }
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            hdr.e_type == ET_DYN || hdr.e_type == ET_EXEC,
+            0 <= i <= pt_loads@.len(),
+            forall|k: int| #![trigger pt_loads@[k]]
+                0 <= k < i ==> (pt_loads@[k].p_offset & 0xfffu64) == (pt_loads@[k].p_vaddr & 0xfffu64),
+        decreases pt_loads@.len() - i,
+    ))]
+    while i < pt_loads.len() {
+        let seg = &pt_loads[i];
+        if (seg.p_offset & 0xfffu64) != (seg.p_vaddr & 0xfffu64) {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert((pt_loads@[i as int].p_offset & 0xfffu64) != (pt_loads@[i as int].p_vaddr & 0xfffu64));
+            }
+            return Err(ElfCoreError::SegmentPageCongruenceViolation);
+        }
+        i = i.saturating_add(1);
+    }
+    Ok(())
 }

@@ -27,6 +27,11 @@ use alloc::{
 };
 use core::{cmp::Ordering, fmt};
 
+use noble_pcc_elf_core::dag_scc_core::{
+    is_valid_delta_str_segment, validate_ind_block_membership, IndBlockMemberDesc,
+    IndBlockMemberKind,
+};
+
 /// Domain separation tag for Option B pinned base declaration structural digests
 /// (bit-exact with `crates/noble-pcc/src/release/option_b_sandbox.rs`).
 pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1";
@@ -164,11 +169,6 @@ pub(crate) fn is_canonical_decimal_nat(s: &str) -> bool {
     !s.is_empty()
         && s.bytes().all(|b| b.is_ascii_digit())
         && !(s.len() > 1 && s.starts_with('0'))
-}
-
-pub(crate) fn is_ambiguous_numeric_str_segment(s: &str) -> bool {
-    s.strip_prefix('#')
-        .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn encode_hex32(bytes: &[u8; 32]) -> String {
@@ -1578,11 +1578,7 @@ impl ExportDag {
                     let ts = tail.ok_or_else(|| {
                         inv(format!("name str record missing `str` at line {line_no}"))
                     })?;
-                    if ts.is_empty()
-                        || ts.contains('.')
-                        || ts.bytes().any(|b| b < 0x20 || b == 0x7f)
-                        || is_ambiguous_numeric_str_segment(&ts)
-                    {
+                    if !is_valid_delta_str_segment(ts.as_bytes()) {
                         return Err(inv(format!(
                             "export contains illegal name segment `{ts}` at line {line_no}"
                         )));
@@ -2208,43 +2204,9 @@ impl ExportDag {
                         )));
                     }
                     if is_block {
-                        if block_types.is_empty() {
-                            return Err(inv(format!(
-                                "inductive block at line {line_no} has empty `types` list"
-                            )));
-                        }
-                        for &ty_name in &block_types {
-                            let Some(ind_decl) = decls.get(&ty_name) else {
-                                return Err(inv(format!(
-                                    "inductive block type `{}` missing declaration at line {line_no}",
-                                    names.display(ty_name)
-                                )));
-                            };
-                            match &ind_decl.detail {
-                                ExportDeclDetail::Ind {
-                                    num_params: _,
-                                    num_indices: _,
-                                    all,
-                                    ctors: _,
-                                    is_rec: _,
-                                    is_reflexive: _,
-                                    num_nested: _,
-                                } => {
-                                    if all != &block_types {
-                                        return Err(inv(format!(
-                                            "inductive `{}` in block at line {line_no} has `all` disagreeing with block `types`",
-                                            names.display(ty_name)
-                                        )));
-                                    }
-                                }
-                                _ => {
-                                    return Err(inv(format!(
-                                        "inductive block `types` entry `{}` is not an Ind declaration at line {line_no}",
-                                        names.display(ty_name)
-                                    )));
-                                }
-                            }
-                        }
+                        let mut member_descs: Vec<IndBlockMemberDesc> =
+                            Vec::with_capacity(block_members.len());
+                        let mut all_pool: Vec<u32> = Vec::new();
                         for &member_name in &block_members {
                             let Some(member_decl) = decls.get(&member_name) else {
                                 return Err(inv(format!(
@@ -2252,7 +2214,7 @@ impl ExportDag {
                                     names.display(member_name)
                                 )));
                             };
-                            match &member_decl.detail {
+                            let desc = match &member_decl.detail {
                                 ExportDeclDetail::Ind {
                                     num_params: _,
                                     num_indices: _,
@@ -2262,11 +2224,15 @@ impl ExportDag {
                                     is_reflexive: _,
                                     num_nested: _,
                                 } => {
-                                    if all != &block_types || !block_types.contains(&member_name) {
-                                        return Err(inv(format!(
-                                            "inductive block Ind `{}` disagrees with block `types` at line {line_no}",
-                                            names.display(member_name)
-                                        )));
+                                    let all_start = all_pool.len();
+                                    all_pool.extend_from_slice(all);
+                                    IndBlockMemberDesc {
+                                        kind: IndBlockMemberKind::Ind,
+                                        name: member_name,
+                                        induct: 0,
+                                        all_start,
+                                        all_len: all.len(),
+                                        listed_in_parent_ctors: false,
                                     }
                                 }
                                 ExportDeclDetail::Ctor {
@@ -2275,33 +2241,28 @@ impl ExportDag {
                                     num_params: _,
                                     num_fields: _,
                                 } => {
-                                    if !block_types.contains(induct) {
-                                        return Err(inv(format!(
-                                            "inductive block ctor `{}` references parent `{}` outside block `types` at line {line_no}",
-                                            names.display(member_name),
-                                            names.display(*induct)
-                                        )));
-                                    }
-                                    let listed_in_parent = decls.get(induct).is_some_and(|pd| {
-                                        matches!(
-                                            &pd.detail,
-                                            ExportDeclDetail::Ind {
-                                                num_params: _,
-                                                num_indices: _,
-                                                all: _,
-                                                ctors,
-                                                is_rec: _,
-                                                is_reflexive: _,
-                                                num_nested: _,
-                                            } if ctors.contains(&member_name)
-                                        )
-                                    });
-                                    if !listed_in_parent {
-                                        return Err(inv(format!(
-                                            "inductive block ctor `{}` is not listed in parent `{}` ctors at line {line_no}",
-                                            names.display(member_name),
-                                            names.display(*induct)
-                                        )));
+                                    let listed_in_parent_ctors =
+                                        decls.get(induct).is_some_and(|pd| {
+                                            matches!(
+                                                &pd.detail,
+                                                ExportDeclDetail::Ind {
+                                                    num_params: _,
+                                                    num_indices: _,
+                                                    all: _,
+                                                    ctors,
+                                                    is_rec: _,
+                                                    is_reflexive: _,
+                                                    num_nested: _,
+                                                } if ctors.contains(&member_name)
+                                            )
+                                        });
+                                    IndBlockMemberDesc {
+                                        kind: IndBlockMemberKind::Ctor,
+                                        name: member_name,
+                                        induct: *induct,
+                                        all_start: 0,
+                                        all_len: 0,
+                                        listed_in_parent_ctors,
                                     }
                                 }
                                 ExportDeclDetail::Rec {
@@ -2313,25 +2274,38 @@ impl ExportDag {
                                     rules: _,
                                     k: _,
                                 } => {
-                                    if all != &block_types {
-                                        return Err(inv(format!(
-                                            "inductive block rec `{}` has `all` disagreeing with block `types` at line {line_no}",
-                                            names.display(member_name)
-                                        )));
+                                    let all_start = all_pool.len();
+                                    all_pool.extend_from_slice(all);
+                                    IndBlockMemberDesc {
+                                        kind: IndBlockMemberKind::Rec,
+                                        name: member_name,
+                                        induct: 0,
+                                        all_start,
+                                        all_len: all.len(),
+                                        listed_in_parent_ctors: false,
                                     }
                                 }
                                 ExportDeclDetail::Axiom
                                 | ExportDeclDetail::Def { hints: _ }
                                 | ExportDeclDetail::Thm
                                 | ExportDeclDetail::Opaque
-                                | ExportDeclDetail::Quot { quot_kind: _ } => {
-                                    return Err(inv(format!(
-                                        "non-inductive declaration `{}` forbidden inside inductive block at line {line_no}",
-                                        names.display(member_name)
-                                    )));
-                                }
-                            }
+                                | ExportDeclDetail::Quot { quot_kind: _ } => IndBlockMemberDesc {
+                                    kind: IndBlockMemberKind::NonInductive,
+                                    name: member_name,
+                                    induct: 0,
+                                    all_start: 0,
+                                    all_len: 0,
+                                    listed_in_parent_ctors: false,
+                                },
+                            };
+                            member_descs.push(desc);
                         }
+                        validate_ind_block_membership(&block_types, &member_descs, &all_pool)
+                            .map_err(|err| {
+                                inv(format!(
+                                    "inductive block membership check failed ({err:?}) at line {line_no}"
+                                ))
+                            })?;
                         top_level_decl_count = top_level_decl_count.saturating_add(1);
                         for ty_name in block_types {
                             inductive_siblings.insert(ty_name, block_members.clone());
