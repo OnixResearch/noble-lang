@@ -618,7 +618,7 @@
     },
     {
       "path": "crates/noble-witness-check/src/npkg/store_linked.rs",
-      "max_prod_loc": 1223,
+      "max_prod_loc": 768,
       "tier": "witness_check_bedrock"
     },
     {
@@ -708,7 +708,7 @@
     },
     {
       "path": "crates/noble-pcc-elf-core/src/store_link_core.rs",
-      "max_prod_loc": 2214,
+      "max_prod_loc": 2461,
       "tier": "verus_elf_core_bedrock"
     },
     {
@@ -848,7 +848,7 @@
     },
     {
       "path": "crates/noble-verify-core/src/store_linked.rs",
-      "max_prod_loc": 1020,
+      "max_prod_loc": 1067,
       "tier": "verify_core_bedrock"
     },
     {
