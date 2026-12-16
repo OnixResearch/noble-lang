@@ -1,6 +1,11 @@
-# Native Lattice Typed Nickel Workflow DAG for Wave 51 Live Physical Lattice ECP5
-# LFE5U-25F (`ULX3S`) 100x Spatial Crypto & PQC Hardware Benchmark Suite +
-# Bidirectional Typed RTL-LAP + Live Yosys Formal Equivalence.
+# Native Lattice Typed Nickel Workflow DAG for Wave 52 Live Physical Lattice ECP5
+# LFE5U-25F (`ULX3S`) Split-Bitstream 100x Spatial Crypto & PQC Hardware Benchmark
+# Suite + Bidirectional Typed RTL-LAP + Live Yosys Formal Equivalence.
+#
+# Architecture (3 Dedicated Per-Kernel Bitstreams, ~15-50s P&R Each, ~1.5s SRAM Swap):
+#   1. `ulx3s_noble_chacha20_8lane_top` (8x II=1 ChaCha20 QR, 128 B/cyc, OSCG DIV=3)
+#   2. `ulx3s_noble_mlkem_dsp_top`      (4x II=1 FIPS 203 ML-KEM NTT, 12x MULT18X18D DSP, OSCG DIV=4)
+#   3. `ulx3s_noble_blake3_4lane_top`   (4x II=1 BLAKE3 G CSA, 64 B/cyc, OSCG DIV=4)
 #
 # Topology:
 #   rtl_lap_equiv (Node 0)   simulate (Node 1)   synth_pnr_pack (Node 2)
@@ -11,7 +16,7 @@
 #                   merge_verified_artifacts (Merge, Node 3)
 #                                   |
 #                                   v
-#                   live_sram_bench (Node 4: SRAM-VOLATILE ONLY +
+#                   live_sram_bench (Node 4: 3x SRAM-VOLATILE SWAP ONLY +
 #                    192 live silicon parity + high-freq OSCG bursts + Zen 5)
 #                                   |
 #                                   v
@@ -26,6 +31,7 @@
 #
 # Hardware Safety & Soundness Invariants:
 #   - SRAM-VOLATILE ONLY (`openFPGALoader -b ulx3s`, NEVER `-f` or SPI flash).
+#   - Mandatory hard 180s timeout + `--router router1` on every `nextpnr-ecp5` run.
 #   - Strictly `ObservedRun` (`verification_tier: "T1_RTL_HARDWARE"`, `execution_admitted: false`).
 #   - Content-addressed BLAKE3 receipts with zero host-local `/home/` paths.
 
@@ -186,9 +192,9 @@ in
 {
   meta = {
     name = "noble-ecp5-spatial-bench",
-    description = "Wave 51 live physical Lattice ECP5 LFE5U-25F (ULX3S) 8-lane ChaCha20 QR + 4-lane DSP ML-KEM NTT + 4-lane BLAKE3 G spatial fabric, bidirectional RTL-LAP + Yosys formal equivalence, SRAM-only silicon parity & high-frequency bursts, and AMD Zen 5 cross-fabric comparison.",
+    description = "Wave 52 split-bitstream live physical Lattice ECP5 LFE5U-25F (ULX3S) 8-lane ChaCha20 QR + 4-lane DSP ML-KEM NTT + 4-lane BLAKE3 G spatial fabrics, bidirectional RTL-LAP + Yosys formal equivalence, 3x SRAM-only silicon swap & high-frequency bursts, and AMD Zen 5 cross-fabric comparison.",
     created = "2026-12-15T00:00:00Z",
-    modified = "2026-12-15T00:00:00Z",
+    modified = "2026-12-16T00:00:00Z",
   },
   nodes = [
     shell_node 0 "rtl_lap_equiv" 0 0 0,

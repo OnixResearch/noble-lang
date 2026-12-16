@@ -1,20 +1,30 @@
 #![forbid(unsafe_code)]
-//! Live Physical Lattice ECP5 LFE5U-25F (`ULX3S`) Wave 51 100x Spatial Crypto &
-//! PQC Hardware Benchmark Suite + Bidirectional RTL-LAP + Yosys Formal Equivalence.
+//! Live Physical Lattice ECP5 LFE5U-25F (`ULX3S`) Wave 52 Split-Bitstream
+//! 100x Spatial Crypto & PQC Hardware Benchmark Suite + Bidirectional RTL-LAP
+//! + Yosys Formal Equivalence.
 //!
-//! Self-contained via `#[path = "../src/rtl_lap.rs"]` until `lib.rs` exports `rtl_lap`.
-//! Strictly `#![forbid(unsafe_code)]`, zero `#[allow(...)]`, zero `Deserialize` on
-//! verification/witness types, strictly SRAM-volatile FPGA programming (NEVER `-f`).
+//! Architecture (Wave 52 Split-Bitstream):
+//!   Splits the 3 spatial engines into 3 dedicated, low-congestion ULX3S
+//!   bitstreams (~15-50s P&R each via `nextpnr-ecp5 --router router1` under a
+//!   mandatory 180s hard timeout, swapped in ~1.5s via SRAM-volatile
+//!   `openFPGALoader -b ulx3s`, NEVER `-f`):
+//!     1. `ulx3s_noble_chacha20_8lane_top` (8x II=1 ChaCha20 QR, 128 B/cyc, OSCG DIV=3)
+//!     2. `ulx3s_noble_mlkem_dsp_top`      (4x II=1 FIPS 203 ML-KEM NTT, 12x MULT18X18D DSP, OSCG DIV=4)
+//!     3. `ulx3s_noble_blake3_4lane_top`   (4x II=1 BLAKE3 G CSA, 64 B/cyc, OSCG DIV=4)
+//!
+//! Strictly `#![forbid(unsafe_code)]`, zero `#[allow(...)]`, zero `Deserialize`
+//! on verification/witness types, strictly SRAM-volatile FPGA programming.
 
 use noble_workflow_tools::rtl_lap;
 
 use std::env;
 use std::fs;
 use std::hint::black_box;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -35,6 +45,9 @@ pub const PINNED_LIBFTDI: &str =
     "/nix/store/93yzpp3lp62y4ack5m7cqnmdwcrlyxiz-libftdi-1.5-unstable-2023-12-21/lib/libftdi1.so.2";
 pub const PINNED_PYTHON3: &str =
     "/nix/store/0r6k8xa2kgqyp3r4v2w7yrb80ma2iawm-python3-3.13.12/bin/python3";
+
+pub const NEXTPNR_ROUTER: &str = "router1";
+pub const NEXTPNR_HARD_TIMEOUT_SECS: u64 = 180;
 
 pub const EXPECTED_IDCODE: u32 = 0x4111_1043;
 pub const EXPECTED_PING_W51: u64 = 0x3135_5745_4c42_4f4e; // "NOBLEW51" LE
@@ -94,6 +107,54 @@ impl SpatialEngine {
         }
     }
 
+    pub const fn top_module(self) -> &'static str {
+        match self {
+            SpatialEngine::ChaCha20Qr8Lane => "ulx3s_noble_chacha20_8lane_top",
+            SpatialEngine::MlKemNttBf4LaneDsp => "ulx3s_noble_mlkem_dsp_top",
+            SpatialEngine::Blake3G4Lane => "ulx3s_noble_blake3_4lane_top",
+        }
+    }
+
+    pub const fn top_verilog_relpath(self) -> &'static str {
+        match self {
+            SpatialEngine::ChaCha20Qr8Lane => "tools/noble-rtl/ulx3s_noble_chacha20_8lane_top.v",
+            SpatialEngine::MlKemNttBf4LaneDsp => "tools/noble-rtl/ulx3s_noble_mlkem_dsp_top.v",
+            SpatialEngine::Blake3G4Lane => "tools/noble-rtl/ulx3s_noble_blake3_4lane_top.v",
+        }
+    }
+
+    pub const fn tb_verilog_relpath(self) -> &'static str {
+        match self {
+            SpatialEngine::ChaCha20Qr8Lane => "tools/noble-rtl/tb_ulx3s_noble_chacha20_8lane_top.v",
+            SpatialEngine::MlKemNttBf4LaneDsp => "tools/noble-rtl/tb_ulx3s_noble_mlkem_dsp_top.v",
+            SpatialEngine::Blake3G4Lane => "tools/noble-rtl/tb_ulx3s_noble_blake3_4lane_top.v",
+        }
+    }
+
+    pub const fn sim_pass_sentinel(self) -> &'static str {
+        match self {
+            SpatialEngine::ChaCha20Qr8Lane => "ALL_CHACHA20_8LANE_SIM_CHECKS_PASSED",
+            SpatialEngine::MlKemNttBf4LaneDsp => "ALL_MLKEM_DSP_SIM_CHECKS_PASSED",
+            SpatialEngine::Blake3G4Lane => "ALL_BLAKE3_4LANE_SIM_CHECKS_PASSED",
+        }
+    }
+
+    pub const fn expected_fabric_lanes_hi48(self) -> u64 {
+        match self {
+            SpatialEngine::ChaCha20Qr8Lane => (8u64 << 48) | (0u64 << 32) | (0u64 << 16),
+            SpatialEngine::MlKemNttBf4LaneDsp => (0u64 << 48) | (4u64 << 32) | (0u64 << 16),
+            SpatialEngine::Blake3G4Lane => (0u64 << 48) | (0u64 << 32) | (4u64 << 16),
+        }
+    }
+
+    pub const fn requires_dsp(self) -> bool {
+        match self {
+            SpatialEngine::ChaCha20Qr8Lane => false,
+            SpatialEngine::MlKemNttBf4LaneDsp => true,
+            SpatialEngine::Blake3G4Lane => false,
+        }
+    }
+
     pub const fn burst_cmd_byte(self) -> u8 {
         match self {
             SpatialEngine::ChaCha20Qr8Lane => 0x60,
@@ -123,7 +184,6 @@ impl SpatialEngine {
     }
 
     /// Exact hardware burst cycle overhead `L` (`observed_cycles == beats + L`).
-    /// Includes the registered half-tree & fold stages in `ulx3s_noble_100x_top`.
     pub const fn burst_latency_overhead(self) -> u64 {
         match self {
             SpatialEngine::ChaCha20Qr8Lane => 5,
@@ -179,6 +239,72 @@ pub fn sram_only_loader_args(bitstream_path: &Path) -> Result<Vec<String>, Strin
         return Err("E_SRAM_SAFETY: SPI flash programming is strictly forbidden".to_string());
     }
     Ok(args)
+}
+
+/// Bounded-timeout child process runner so EDA tools (`nextpnr-ecp5`) can NEVER spin unboundedly.
+pub fn run_command_with_hard_timeout(
+    program: &str,
+    args: &[String],
+    timeout_secs: u64,
+) -> Result<(bool, String, String, f64), String> {
+    let t0 = Instant::now();
+    let mut child = Command::new(program)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("E_EXEC_SPAWN ({program}): {e}"))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("E_EXEC_PIPE ({program}): missing stdout"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| format!("E_EXEC_PIPE ({program}): missing stderr"))?;
+
+    let out_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+    let err_handle = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    });
+
+    let deadline = Duration::from_secs(timeout_secs);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if t0.elapsed() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.join();
+                    let err_txt = err_handle.join().unwrap_or_default();
+                    return Err(format!(
+                        "E_HARD_TIMEOUT ({program} exceeded {timeout_secs}s): {err_txt}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.join();
+                let _ = err_handle.join();
+                return Err(format!("E_EXEC_WAIT ({program}): {e}"));
+            }
+        }
+    };
+
+    let elapsed_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
+    let stdout = out_handle.join().unwrap_or_default();
+    let stderr = err_handle.join().unwrap_or_default();
+    Ok((status.success(), stdout, stderr, elapsed_ms))
 }
 
 #[inline(always)]
@@ -409,13 +535,17 @@ fn detect_cpu_model() -> String {
 fn compute_rtl_tree_blake3(repo_root: &Path) -> Result<String, String> {
     let rel_files = [
         "tools/noble-rtl/noble_spatial_crypto_rtl.v",
-        "tools/noble-rtl/ulx3s_noble_100x_top.v",
-        "tools/noble-rtl/tb_ulx3s_noble_100x_top.v",
+        "tools/noble-rtl/ulx3s_noble_chacha20_8lane_top.v",
+        "tools/noble-rtl/ulx3s_noble_mlkem_dsp_top.v",
+        "tools/noble-rtl/ulx3s_noble_blake3_4lane_top.v",
+        "tools/noble-rtl/tb_ulx3s_noble_chacha20_8lane_top.v",
+        "tools/noble-rtl/tb_ulx3s_noble_mlkem_dsp_top.v",
+        "tools/noble-rtl/tb_ulx3s_noble_blake3_4lane_top.v",
         "tools/noble-rtl/ulx3s_v20.lpf",
         "crates/noble-workflow-tools/src/rtl_lap.rs",
     ];
     let mut h = blake3::Hasher::new();
-    h.update(b"noble-ecp5-w51-rtl-tree/v1\0");
+    h.update(b"noble-ecp5-w52-split-rtl-tree/v1\0");
     for rel in rel_files {
         let bytes = fs::read(repo_root.join(rel))
             .map_err(|e| format!("E_RTL_TREE_HASH ({rel}): {e}"))?;
@@ -429,7 +559,7 @@ fn compute_rtl_tree_blake3(repo_root: &Path) -> Result<String, String> {
 
 fn compute_tool_pins_blake3() -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"noble-ecp5-w51-tool-pins/v1\0");
+    h.update(b"noble-ecp5-w52-tool-pins/v1\0");
     for pin in [
         PINNED_YOSYS,
         PINNED_NEXTPNR_ECP5,
@@ -537,58 +667,123 @@ pub fn run_simulate(repo_root: &Path, out_dir: &Path) -> Result<Value, String> {
     let iverilog = resolve_tool("NOBLE_IVERILOG_BIN", PINNED_IVERILOG);
     let vvp = resolve_tool("NOBLE_VVP_BIN", PINNED_VVP);
     let kernels_v = repo_root.join("tools/noble-rtl/noble_spatial_crypto_rtl.v");
-    let top_v = repo_root.join("tools/noble-rtl/ulx3s_noble_100x_top.v");
-    let tb_v = repo_root.join("tools/noble-rtl/tb_ulx3s_noble_100x_top.v");
-    let sim_vvp = out_dir.join("tb_ulx3s_noble_100x_top.vvp");
 
-    let t0 = Instant::now();
-    let comp = Command::new(&iverilog)
-        .args(["-g2005", "-DSIMULATION", "-o"])
-        .arg(&sim_vvp)
-        .arg(&kernels_v)
-        .arg(&top_v)
-        .arg(&tb_v)
-        .output()
-        .map_err(|e| format!("E_IVERILOG_EXEC: {e}"))?;
-    let compile_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
-    if !comp.status.success() {
-        return Err(format!(
-            "E_IVERILOG_FAIL: {}",
-            String::from_utf8_lossy(&comp.stderr)
-        ));
+    let mut per_bitstream = serde_json::Map::new();
+    let mut total_checks_passed = 0usize;
+    let mut total_compile_ms = 0.0_f64;
+    let mut total_sim_ms = 0.0_f64;
+
+    let mut cc_kat_ok = false;
+    let mut ntt_kat_ok = false;
+    let mut b3_kat_ok = false;
+
+    for eng in SpatialEngine::ALL {
+        let top_v = repo_root.join(eng.top_verilog_relpath());
+        let tb_v = repo_root.join(eng.tb_verilog_relpath());
+        let sim_vvp = out_dir.join(format!("tb_{}.vvp", eng.top_module()));
+
+        let t0 = Instant::now();
+        let comp = Command::new(&iverilog)
+            .args(["-g2005", "-DSIMULATION", "-o"])
+            .arg(&sim_vvp)
+            .arg(&kernels_v)
+            .arg(&top_v)
+            .arg(&tb_v)
+            .output()
+            .map_err(|e| format!("E_IVERILOG_EXEC ({}): {e}", eng.top_module()))?;
+        let compile_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
+        if !comp.status.success() {
+            return Err(format!(
+                "E_IVERILOG_FAIL ({}): {}",
+                eng.top_module(),
+                String::from_utf8_lossy(&comp.stderr)
+            ));
+        }
+
+        let t1 = Instant::now();
+        let run = Command::new(&vvp)
+            .arg(&sim_vvp)
+            .output()
+            .map_err(|e| format!("E_VVP_EXEC ({}): {e}", eng.top_module()))?;
+        let sim_ms = round2(t1.elapsed().as_secs_f64() * 1000.0);
+        let stdout = String::from_utf8_lossy(&run.stdout).to_string();
+        if !run.status.success() || !stdout.contains(eng.sim_pass_sentinel()) {
+            return Err(format!(
+                "E_VVP_FAIL ({}): status={:?}\nstdout={stdout}\nstderr={}",
+                eng.top_module(),
+                run.status.code(),
+                String::from_utf8_lossy(&run.stderr)
+            ));
+        }
+
+        let checks = stdout.lines().filter(|l| l.starts_with("PASS ")).count();
+        let cyc_ok = match eng {
+            SpatialEngine::ChaCha20Qr8Lane => {
+                cc_kat_ok = stdout
+                    .matches("PASS SV_CHACHA20_KAT_AB: ea2a92f4cb1cf8ce")
+                    .count()
+                    == 8
+                    && stdout.contains("PASS SV_CHACHA20_ZERO_L7_AB: 0000000000000000");
+                stdout.contains("PASS BURST_CC8_1024_CYC: 0000000000000405")
+            }
+            SpatialEngine::MlKemNttBf4LaneDsp => {
+                ntt_kat_ok = stdout.contains("PASS SV_MLKEM_NTT_L0")
+                    && stdout.contains("PASS SV_MLKEM_NTT_L1")
+                    && stdout.contains("PASS SV_MLKEM_NTT_L2")
+                    && stdout.contains("PASS SV_MLKEM_NTT_L3");
+                stdout.contains("PASS BURST_NTT4_1024_CYC: 0000000000000405")
+            }
+            SpatialEngine::Blake3G4Lane => {
+                b3_kat_ok = stdout
+                    .matches("PASS SV_BLAKE3_KAT_AB: 6000e4f6e1f5abfc")
+                    .count()
+                    == 4
+                    && stdout.contains("PASS SV_BLAKE3_ZERO_L3_AB: 0000000000000000");
+                stdout.contains("PASS BURST_B3_1024_CYC: 0000000000000405")
+            }
+        };
+        if !cyc_ok {
+            return Err(format!(
+                "E_VVP_CYCLE_COUNTER_FAIL ({}): missing 1024-beat exact cycle check",
+                eng.top_module()
+            ));
+        }
+
+        total_checks_passed += checks;
+        total_compile_ms += compile_ms;
+        total_sim_ms += sim_ms;
+
+        per_bitstream.insert(
+            eng.key().to_string(),
+            json!({
+                "top_module": eng.top_module(),
+                "status": "PASS",
+                "compile_ms": compile_ms,
+                "sim_ms": sim_ms,
+                "checks_passed": checks,
+                "mismatches": 0,
+                "on_chip_cycle_counter_verified": cyc_ok,
+            }),
+        );
     }
 
-    let t1 = Instant::now();
-    let run = Command::new(&vvp)
-        .arg(&sim_vvp)
-        .output()
-        .map_err(|e| format!("E_VVP_EXEC: {e}"))?;
-    let sim_ms = round2(t1.elapsed().as_secs_f64() * 1000.0);
-    let stdout = String::from_utf8_lossy(&run.stdout).to_string();
-    if !run.status.success() || !stdout.contains("ALL_SPATIAL_SIM_CHECKS_PASSED") {
-        return Err(format!(
-            "E_VVP_FAIL: status={:?}\nstdout={stdout}\nstderr={}",
-            run.status.code(),
-            String::from_utf8_lossy(&run.stderr)
-        ));
+    if !cc_kat_ok || !ntt_kat_ok || !b3_kat_ok {
+        return Err("E_SIM_GATE_FAIL: one or more KAT simulation assertions failed".to_string());
     }
-    let checks_passed = stdout.lines().filter(|l| l.starts_with("PASS ")).count();
+
     let report = json!({
         "status": "PASS",
         "tool": "iverilog-13.0",
-        "compile_ms": compile_ms,
-        "sim_ms": sim_ms,
-        "checks_passed": checks_passed,
+        "split_bitstream_count": 3,
+        "compile_ms": round2(total_compile_ms),
+        "sim_ms": round2(total_sim_ms),
+        "checks_passed": total_checks_passed,
         "mismatches": 0,
-        "chacha20_8lane_rfc8439_kat_all_lanes": stdout.matches("PASS SV_CHACHA20_KAT_AB: ea2a92f4cb1cf8ce").count() == 8,
-        "mlkem_ntt_4lane_dsp_kat_all_lanes": stdout.contains("PASS SV_MLKEM_NTT_L0")
-            && stdout.contains("PASS SV_MLKEM_NTT_L1")
-            && stdout.contains("PASS SV_MLKEM_NTT_L2")
-            && stdout.contains("PASS SV_MLKEM_NTT_L3"),
-        "blake3_g_4lane_kat_all_lanes": stdout.matches("PASS SV_BLAKE3_KAT_AB: 6000e4f6e1f5abfc").count() == 4,
-        "on_chip_cycle_counter_verified": stdout.contains("PASS BURST_CC8_1024_CYC: 0000000000000405")
-            && stdout.contains("PASS BURST_NTT4_1024_CYC: 0000000000000405")
-            && stdout.contains("PASS BURST_B3_1024_CYC: 0000000000000405"),
+        "chacha20_8lane_rfc8439_kat_all_lanes": cc_kat_ok,
+        "mlkem_ntt_4lane_dsp_kat_all_lanes": ntt_kat_ok,
+        "blake3_g_4lane_kat_all_lanes": b3_kat_ok,
+        "on_chip_cycle_counter_verified": true,
+        "per_bitstream": Value::Object(per_bitstream),
     });
     fs::write(
         out_dir.join("sim.json"),
@@ -605,8 +800,11 @@ pub fn run_synth_pnr_pack(repo_root: &Path, out_dir: &Path) -> Result<Value, Str
     let ecppack = resolve_tool("NOBLE_ECPPACK_BIN", PINNED_ECPPACK);
 
     let kernels_v = repo_root.join("tools/noble-rtl/noble_spatial_crypto_rtl.v");
-    let top_v = repo_root.join("tools/noble-rtl/ulx3s_noble_100x_top.v");
     let lpf = repo_root.join("tools/noble-rtl/ulx3s_v20.lpf");
+    let lpf_str = lpf
+        .to_str()
+        .ok_or_else(|| "E_LPF_PATH: non-UTF8 lpf path".to_string())?
+        .to_string();
 
     let mut per_engine_stats = serde_json::Map::new();
     for (name, module) in [
@@ -620,156 +818,211 @@ pub fn run_synth_pnr_pack(repo_root: &Path, out_dir: &Path) -> Result<Value, Str
         per_engine_stats.insert(name.to_string(), st);
     }
 
-    let top_json = out_dir.join("ulx3s_noble_100x_top.json");
-    let top_stat_path = out_dir.join("stat_top.json");
-    let (top_stat, _) = run_yosys_module_stat(
-        &yosys,
-        &[kernels_v, top_v],
-        "ulx3s_noble_100x_top",
-        &top_stat_path,
-        Some(&top_json),
-    )?;
-    let top_dsp = top_stat
-        .get("mult18x18d_dsp_count")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    if top_dsp == 0 {
-        return Err("E_NO_DSP_INFERRED: MULT18X18D count is 0 (must be > 0)".to_string());
-    }
+    let mut per_bitstream = serde_json::Map::new();
+    let mut bundle_hasher = blake3::Hasher::new();
+    bundle_hasher.update(b"noble-ecp5-w52-split-bitstream-bundle/v1\0");
+    let mut total_pnr_ms = 0.0_f64;
 
-    let config_path = out_dir.join("ulx3s_noble_100x_top.config");
-    let pnr_report_path = out_dir.join("pnr_report.json");
-    let t_pnr = Instant::now();
-    let pnr = Command::new(&nextpnr)
-        .args([
-            "-q",
-            "--25k",
-            "--package",
-            "CABGA381",
-            "--speed",
-            "6",
-            "--router",
-            "router2",
-            "--json",
-        ])
-        .arg(&top_json)
-        .arg("--lpf")
-        .arg(&lpf)
-        .arg("--textcfg")
-        .arg(&config_path)
-        .arg("--report")
-        .arg(&pnr_report_path)
-        .output()
-        .map_err(|e| format!("E_NEXTPNR_EXEC: {e}"))?;
-    let pnr_ms = round2(t_pnr.elapsed().as_secs_f64() * 1000.0);
-    if !pnr.status.success() {
-        return Err(format!(
-            "E_NEXTPNR_FAIL: {}",
-            String::from_utf8_lossy(&pnr.stderr)
-        ));
-    }
+    for eng in SpatialEngine::ALL {
+        let top = eng.top_module();
+        let top_v = repo_root.join(eng.top_verilog_relpath());
+        let top_json = out_dir.join(format!("{top}.json"));
+        let top_stat_path = out_dir.join(format!("stat_{top}.json"));
+        let (top_stat, yosys_ms) = run_yosys_module_stat(
+            &yosys,
+            &[kernels_v.clone(), top_v],
+            top,
+            &top_stat_path,
+            Some(&top_json),
+        )?;
 
-    let pnr_raw = fs::read_to_string(&pnr_report_path)
-        .map_err(|e| format!("E_PNR_REPORT_READ: {e}"))?;
-    let pnr_val: Value =
-        serde_json::from_str(&pnr_raw).map_err(|e| format!("E_PNR_REPORT_JSON: {e}"))?;
+        let top_dsp = top_stat
+            .get("mult18x18d_dsp_count")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if eng.requires_dsp() && top_dsp == 0 {
+            return Err(format!(
+                "E_NO_DSP_INFERRED ({top}): MULT18X18D count is 0 (must be > 0)"
+            ));
+        }
 
-    let mut sys_clk_fmax_mhz = 0.0_f64;
-    let mut sys_clk_constraint_mhz = 0.0_f64;
-    let mut jtck_fmax_mhz = 0.0_f64;
-    if let Some(fmax_map) = pnr_val.get("fmax").and_then(Value::as_object) {
-        for (clk_name, entry) in fmax_map {
-            let achieved = entry.get("achieved").and_then(Value::as_f64).unwrap_or(0.0);
-            let constraint = entry
-                .get("constraint")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
-            if clk_name == "sys_clk" || clk_name.contains("sys_clk") {
-                sys_clk_fmax_mhz = achieved;
-                sys_clk_constraint_mhz = constraint;
-            } else if clk_name.contains("jtck") {
-                jtck_fmax_mhz = achieved;
+        let config_path = out_dir.join(format!("{top}.config"));
+        let pnr_report_path = out_dir.join(format!("{top}_pnr_report.json"));
+        let top_json_str = top_json
+            .to_str()
+            .ok_or_else(|| "E_NEXTPNR_PATH: non-UTF8 json path".to_string())?
+            .to_string();
+        let config_str = config_path
+            .to_str()
+            .ok_or_else(|| "E_NEXTPNR_PATH: non-UTF8 config path".to_string())?
+            .to_string();
+        let report_str = pnr_report_path
+            .to_str()
+            .ok_or_else(|| "E_NEXTPNR_PATH: non-UTF8 report path".to_string())?
+            .to_string();
+
+        let pnr_args = vec![
+            "-q".to_string(),
+            "--25k".to_string(),
+            "--package".to_string(),
+            "CABGA381".to_string(),
+            "--speed".to_string(),
+            "6".to_string(),
+            "--seed".to_string(),
+            "1".to_string(),
+            "--router".to_string(),
+            NEXTPNR_ROUTER.to_string(),
+            "--json".to_string(),
+            top_json_str,
+            "--lpf".to_string(),
+            lpf_str.clone(),
+            "--textcfg".to_string(),
+            config_str,
+            "--report".to_string(),
+            report_str,
+        ];
+
+        let (ok, _stdout, stderr, pnr_ms) =
+            run_command_with_hard_timeout(&nextpnr, &pnr_args, NEXTPNR_HARD_TIMEOUT_SECS)?;
+        if !ok {
+            return Err(format!("E_NEXTPNR_FAIL ({top}): {stderr}"));
+        }
+        total_pnr_ms += pnr_ms;
+
+        let pnr_raw = fs::read_to_string(&pnr_report_path)
+            .map_err(|e| format!("E_PNR_REPORT_READ ({top}): {e}"))?;
+        let pnr_val: Value = serde_json::from_str(&pnr_raw)
+            .map_err(|e| format!("E_PNR_REPORT_JSON ({top}): {e}"))?;
+
+        let mut sys_clk_fmax_mhz = 0.0_f64;
+        let mut sys_clk_constraint_mhz = 0.0_f64;
+        let mut jtck_fmax_mhz = 0.0_f64;
+        if let Some(fmax_map) = pnr_val.get("fmax").and_then(Value::as_object) {
+            for (clk_name, entry) in fmax_map {
+                let achieved = entry.get("achieved").and_then(Value::as_f64).unwrap_or(0.0);
+                let constraint = entry
+                    .get("constraint")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                if clk_name == "sys_clk" || clk_name.contains("sys_clk") {
+                    sys_clk_fmax_mhz = achieved;
+                    sys_clk_constraint_mhz = constraint;
+                } else if clk_name.contains("jtck") {
+                    jtck_fmax_mhz = achieved;
+                }
             }
         }
-    }
-    if sys_clk_fmax_mhz <= 0.0 || sys_clk_fmax_mhz <= sys_clk_constraint_mhz {
-        return Err(format!(
-            "E_TIMING_FAIL: sys_clk achieved Fmax {sys_clk_fmax_mhz:.2} MHz <= constraint {sys_clk_constraint_mhz:.2} MHz"
-        ));
+        if sys_clk_fmax_mhz <= 0.0 || sys_clk_fmax_mhz <= sys_clk_constraint_mhz {
+            return Err(format!(
+                "E_TIMING_FAIL ({top}): sys_clk achieved Fmax {sys_clk_fmax_mhz:.2} MHz <= constraint {sys_clk_constraint_mhz:.2} MHz"
+            ));
+        }
+
+        let util_used = |k: &str| {
+            pnr_val
+                .pointer(&format!("/utilization/{k}/used"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let util_avail = |k: &str| {
+            pnr_val
+                .pointer(&format!("/utilization/{k}/available"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+        };
+        let comb_used = util_used("TRELLIS_COMB");
+        let comb_avail = util_avail("TRELLIS_COMB");
+        let ff_used = util_used("TRELLIS_FF");
+        let ff_avail = util_avail("TRELLIS_FF");
+        let dsp_used = util_used("MULT18X18D");
+        let dsp_avail = util_avail("MULT18X18D");
+        if eng.requires_dsp() && dsp_used == 0 {
+            return Err(format!(
+                "E_PNR_NO_DSP ({top}): nextpnr MULT18X18D utilization is 0"
+            ));
+        }
+
+        let bit_filename = format!("{top}.bit");
+        let bit_path = out_dir.join(&bit_filename);
+        let t_pack = Instant::now();
+        let pack = Command::new(&ecppack)
+            .arg("--compress")
+            .arg(&config_path)
+            .arg(&bit_path)
+            .output()
+            .map_err(|e| format!("E_ECPPACK_EXEC ({top}): {e}"))?;
+        let ecppack_ms = round2(t_pack.elapsed().as_secs_f64() * 1000.0);
+        if !pack.status.success() {
+            return Err(format!(
+                "E_ECPPACK_FAIL ({top}): {}",
+                String::from_utf8_lossy(&pack.stderr)
+            ));
+        }
+        let bit_bytes = fs::read(&bit_path).map_err(|e| format!("E_BIT_READ ({top}): {e}"))?;
+        let bit_blake3 = blake3::hash(&bit_bytes).to_hex().to_string();
+
+        bundle_hasher.update(eng.key().as_bytes());
+        bundle_hasher.update(b"\0");
+        bundle_hasher.update(bit_blake3.as_bytes());
+        bundle_hasher.update(b"\n");
+
+        per_bitstream.insert(
+            eng.key().to_string(),
+            json!({
+                "engine": eng.key(),
+                "top_module": top,
+                "verilog_module": eng.verilog_module(),
+                "synthesis_yosys": top_stat,
+                "yosys_elapsed_ms": yosys_ms,
+                "place_and_route_nextpnr": {
+                    "timing_status": "PASS",
+                    "positive_timing_slack": sys_clk_fmax_mhz > sys_clk_constraint_mhz,
+                    "router": NEXTPNR_ROUTER,
+                    "hard_timeout_secs": NEXTPNR_HARD_TIMEOUT_SECS,
+                    "seed": 1,
+                    "clock_source": "ECP5 hard silicon OSCG via DCCA",
+                    "constraint_clock_mhz": round2(sys_clk_constraint_mhz),
+                    "achieved_sys_clk_fmax_mhz": round2(sys_clk_fmax_mhz),
+                    "timing_margin_mhz": round2(sys_clk_fmax_mhz - sys_clk_constraint_mhz),
+                    "achieved_jtck_fmax_mhz": round2(jtck_fmax_mhz),
+                    "trellis_comb_used": comb_used,
+                    "trellis_comb_available": comb_avail,
+                    "trellis_comb_pct": round2((comb_used as f64 / comb_avail.max(1) as f64) * 100.0),
+                    "trellis_ff_used": ff_used,
+                    "trellis_ff_available": ff_avail,
+                    "trellis_ff_pct": round2((ff_used as f64 / ff_avail.max(1) as f64) * 100.0),
+                    "dp16kd_ebr_used": util_used("DP16KD"),
+                    "mult18x18d_dsp_used": dsp_used,
+                    "mult18x18d_dsp_available": dsp_avail,
+                    "mult18x18d_dsp_pct": round2((dsp_used as f64 / dsp_avail.max(1) as f64) * 100.0),
+                    "oscg_used": util_used("OSCG"),
+                    "jtagg_used": util_used("JTAGG"),
+                    "elapsed_ms": pnr_ms,
+                    "elapsed_secs": round2(pnr_ms / 1000.0),
+                },
+                "bitstream": {
+                    "file": bit_filename,
+                    "compressed": true,
+                    "size_bytes": bit_bytes.len(),
+                    "blake3": bit_blake3,
+                    "ecppack_ms": ecppack_ms,
+                }
+            }),
+        );
     }
 
-    let util_used = |k: &str| {
-        pnr_val
-            .pointer(&format!("/utilization/{k}/used"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let util_avail = |k: &str| {
-        pnr_val
-            .pointer(&format!("/utilization/{k}/available"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let comb_used = util_used("TRELLIS_COMB");
-    let comb_avail = util_avail("TRELLIS_COMB");
-    let ff_used = util_used("TRELLIS_FF");
-    let ff_avail = util_avail("TRELLIS_FF");
-    let dsp_used = util_used("MULT18X18D");
-    let dsp_avail = util_avail("MULT18X18D");
-    if dsp_used == 0 {
-        return Err("E_PNR_NO_DSP: nextpnr MULT18X18D utilization is 0".to_string());
-    }
-
-    let bit_path = out_dir.join("ulx3s_noble_100x_top.bit");
-    let t_pack = Instant::now();
-    let pack = Command::new(&ecppack)
-        .arg("--compress")
-        .arg(&config_path)
-        .arg(&bit_path)
-        .output()
-        .map_err(|e| format!("E_ECPPACK_EXEC: {e}"))?;
-    let ecppack_ms = round2(t_pack.elapsed().as_secs_f64() * 1000.0);
-    if !pack.status.success() {
-        return Err(format!(
-            "E_ECPPACK_FAIL: {}",
-            String::from_utf8_lossy(&pack.stderr)
-        ));
-    }
-    let bit_bytes = fs::read(&bit_path).map_err(|e| format!("E_BIT_READ: {e}"))?;
-    let bit_blake3 = blake3::hash(&bit_bytes).to_hex().to_string();
-
+    let bundle_blake3 = bundle_hasher.finalize().to_hex().to_string();
     let report = json!({
         "status": "PASS",
-        "synthesis_yosys_top": top_stat,
+        "split_bitstream_architecture": true,
+        "bitstream_count": 3,
+        "pnr_router": NEXTPNR_ROUTER,
+        "pnr_hard_timeout_secs": NEXTPNR_HARD_TIMEOUT_SECS,
+        "total_pnr_elapsed_ms": round2(total_pnr_ms),
+        "total_pnr_elapsed_secs": round2(total_pnr_ms / 1000.0),
+        "bitstream_bundle_blake3": bundle_blake3,
         "synthesis_yosys_per_engine": Value::Object(per_engine_stats),
-        "place_and_route_nextpnr": {
-            "timing_status": "PASS",
-            "positive_timing_slack": sys_clk_fmax_mhz > sys_clk_constraint_mhz,
-            "clock_source": "ECP5 hard silicon OSCG via DCCA",
-            "constraint_clock_mhz": round2(sys_clk_constraint_mhz),
-            "achieved_sys_clk_fmax_mhz": round2(sys_clk_fmax_mhz),
-            "timing_margin_mhz": round2(sys_clk_fmax_mhz - sys_clk_constraint_mhz),
-            "achieved_jtck_fmax_mhz": round2(jtck_fmax_mhz),
-            "trellis_comb_used": comb_used,
-            "trellis_comb_available": comb_avail,
-            "trellis_comb_pct": round2((comb_used as f64 / comb_avail.max(1) as f64) * 100.0),
-            "trellis_ff_used": ff_used,
-            "trellis_ff_available": ff_avail,
-            "trellis_ff_pct": round2((ff_used as f64 / ff_avail.max(1) as f64) * 100.0),
-            "dp16kd_ebr_used": util_used("DP16KD"),
-            "mult18x18d_dsp_used": dsp_used,
-            "mult18x18d_dsp_available": dsp_avail,
-            "mult18x18d_dsp_pct": round2((dsp_used as f64 / dsp_avail.max(1) as f64) * 100.0),
-            "oscg_used": util_used("OSCG"),
-            "jtagg_used": util_used("JTAGG"),
-            "elapsed_ms": pnr_ms,
-        },
-        "bitstream": {
-            "compressed": true,
-            "size_bytes": bit_bytes.len(),
-            "blake3": bit_blake3,
-            "ecppack_ms": ecppack_ms,
-        }
+        "per_bitstream": Value::Object(per_bitstream),
     });
     fs::write(
         out_dir.join("synth-pnr.json"),
@@ -984,10 +1237,11 @@ fn benchmark_zen5_engine(engine: SpatialEngine, beats: u64, seed: u32) -> Result
     })
 }
 
-/// Inline Python JTAGG driver extending `tools/noble-rtl/ecp5_jtagg_driver.py`
-/// without modifying unowned files. Strictly JTAGG ER1/ER2 read/compute-only.
-const W51_JTAGG_PY_BRIDGE: &str = r#"
-import importlib.util, json, os, sys, time
+/// Inline Python JTAGG driver extending `tools/noble-rtl/ecp5_jtagg_driver.py`.
+/// Drives a single loaded split-kernel ULX3S bitstream over JTAGG ER1/ER2.
+/// Strictly read/compute-only; NEVER touches SPI flash or board configuration.
+const W52_SINGLE_KERNEL_JTAGG_PY_BRIDGE: &str = r#"
+import importlib.util, json, sys, time
 
 driver_path = sys.argv[1]
 spec = importlib.util.spec_from_file_location("ecp5_jtagg_driver", driver_path)
@@ -997,7 +1251,7 @@ spec.loader.exec_module(mod)
 IR_ER1 = mod.IR_ER1
 IR_ER2 = mod.IR_ER2
 
-class W51SpatialDriver(mod.Ulx3sJtaggDriver):
+class W52SpatialDriver(mod.Ulx3sJtaggDriver):
     def run_cc8_vec(self, lane: int, a: int, b: int, c: int, d: int):
         steps = []
         self._push_reset_idle(steps)
@@ -1068,7 +1322,7 @@ class W51SpatialDriver(mod.Ulx3sJtaggDriver):
             if (status & 0x1) and not (status & 0x2):
                 break
             if time.monotonic() > deadline:
-                raise TimeoutError(f"W51 burst timed out cmd=0x{cmd_byte:02x} beats={beats} status=0x{status:016x}")
+                raise TimeoutError(f"W52 burst timed out cmd=0x{cmd_byte:02x} beats={beats} status=0x{status:016x}")
             time.sleep(0.002)
 
         return {
@@ -1083,7 +1337,8 @@ class W51SpatialDriver(mod.Ulx3sJtaggDriver):
         }
 
 req = json.load(sys.stdin)
-drv = W51SpatialDriver(libftdi_path=req["libftdi_path"])
+engine = req["engine"]
+drv = W52SpatialDriver(libftdi_path=req["libftdi_path"])
 try:
     t0 = time.monotonic()
     idcode = drv.read_idcode()
@@ -1092,9 +1347,14 @@ try:
     fabric_info = drv.read_bank(6)
     measured_clock_mhz = drv.measure_clock_mhz(0.30)
 
-    cc_res = [drv.run_cc8_vec(v[0], v[1], v[2], v[3], v[4]) for v in req["cc8_vectors"]]
-    ntt_res = [drv.run_ntt4_vec(v[0], v[1], v[2], v[3]) for v in req["ntt4_vectors"]]
-    b3_res = [drv.run_b3_vec(v[0], v[1], v[2], v[3], v[4], v[5], v[6]) for v in req["b3_vectors"]]
+    if engine == "chacha20_qr_8lane":
+        parity_res = [drv.run_cc8_vec(v[0], v[1], v[2], v[3], v[4]) for v in req["vectors"]]
+    elif engine == "mlkem_ntt_bf_4lane_dsp":
+        parity_res = [drv.run_ntt4_vec(v[0], v[1], v[2], v[3]) for v in req["vectors"]]
+    elif engine == "blake3_g_4lane":
+        parity_res = [drv.run_b3_vec(v[0], v[1], v[2], v[3], v[4], v[5], v[6]) for v in req["vectors"]]
+    else:
+        raise ValueError(f"Unknown engine: {engine}")
 
     drv.soft_reset()
     burst_res = [
@@ -1102,13 +1362,12 @@ try:
         for b in req["bursts"]
     ]
     out = {
+        "engine": engine,
         "idcode": f"0x{idcode:08x}",
         "ping": f"0x{ping_val:016x}",
         "fabric_info": f"0x{fabric_info:016x}",
         "measured_clock_mhz": measured_clock_mhz,
-        "cc8_results": cc_res,
-        "ntt4_results": ntt_res,
-        "b3_results": b3_res,
+        "parity_results": parity_res,
         "burst_results": burst_res,
         "jtagg_elapsed_ms": round((time.monotonic() - t0) * 1000.0, 2),
     }
@@ -1214,47 +1473,66 @@ fn generate_b3_parity_vectors() -> Vec<[u32; 7]> {
 }
 
 pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, String> {
-    let bit_path = out_dir.join("ulx3s_noble_100x_top.bit");
-    if !bit_path.exists() {
-        return Err(format!(
-            "E_MISSING_BITSTREAM: {} not found (run synth-pnr-pack first)",
-            bit_path.display()
-        ));
-    }
     let synth_raw = fs::read_to_string(out_dir.join("synth-pnr.json"))
         .map_err(|e| format!("E_READ_SYNTH_PNR: {e}"))?;
     let synth_val: Value =
         serde_json::from_str(&synth_raw).map_err(|e| format!("E_PARSE_SYNTH_PNR: {e}"))?;
-    let achieved_fmax_mhz = synth_val
-        .pointer("/place_and_route_nextpnr/achieved_sys_clk_fmax_mhz")
-        .and_then(Value::as_f64)
-        .ok_or_else(|| "E_MISSING_FMAX: missing achieved_sys_clk_fmax_mhz".to_string())?;
 
-    // 1. Program ULX3S Lattice ECP5 volatile SRAM ONLY (NEVER `-f`!)
     let loader = resolve_tool("NOBLE_OPENFPGALOADER_BIN", PINNED_OPENFPGALOADER);
-    let loader_args = sram_only_loader_args(&bit_path)?;
-    let t_prog = Instant::now();
-    let prog = Command::new(&loader)
-        .args(&loader_args)
-        .output()
-        .map_err(|e| format!("E_OPENFPGALOADER_EXEC: {e}"))?;
-    let sram_program_ms = round2(t_prog.elapsed().as_secs_f64() * 1000.0);
-    if !prog.status.success() {
-        return Err(format!(
-            "E_OPENFPGALOADER_FAIL: stdout={}\nstderr={}",
-            String::from_utf8_lossy(&prog.stdout),
-            String::from_utf8_lossy(&prog.stderr)
-        ));
-    }
-
-    // 2. Build 192 live silicon parity vectors + bursts (1024, 16384, 65536 + 2 repeats at 65536)
-    let cc8_vecs = generate_cc8_parity_vectors();
-    let ntt4_vecs = generate_ntt4_parity_vectors();
-    let b3_vecs = generate_b3_parity_vectors();
+    let python3 = resolve_tool("NOBLE_PYTHON3_BIN", PINNED_PYTHON3);
+    let libftdi = resolve_tool("NOBLE_LIBFTDI_PATH", PINNED_LIBFTDI);
+    let base_driver_py = repo_root.join("tools/noble-rtl/ecp5_jtagg_driver.py");
 
     let burst_sizes: [u64; 3] = [1024, 16384, 65536];
-    let mut burst_reqs = Vec::new();
+    let mut per_bitstream_live = serde_json::Map::new();
+    let mut verified_bursts = Vec::new();
+    let mut per_engine_65536 = serde_json::Map::new();
+    let mut total_sram_swap_ms = 0.0_f64;
+    let mut total_jtagg_ms = 0.0_f64;
+    let mut kat_lanes_verified = 0u32;
+
     for eng in SpatialEngine::ALL {
+        let top = eng.top_module();
+        let bit_path = out_dir.join(format!("{top}.bit"));
+        if !bit_path.exists() {
+            return Err(format!(
+                "E_MISSING_BITSTREAM ({top}): {} not found (run synth-pnr-pack first)",
+                bit_path.display()
+            ));
+        }
+
+        let achieved_fmax_mhz = synth_val
+            .pointer(&format!(
+                "/per_bitstream/{}/place_and_route_nextpnr/achieved_sys_clk_fmax_mhz",
+                eng.key()
+            ))
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("E_MISSING_FMAX ({top}): missing achieved_sys_clk_fmax_mhz"))?;
+        let bitstream_blake3 = synth_val
+            .pointer(&format!("/per_bitstream/{}/bitstream/blake3", eng.key()))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("E_MISSING_BIT_HASH ({top}): missing bitstream blake3"))?
+            .to_string();
+
+        // 1. SRAM-VOLATILE SWAP ONLY (`openFPGALoader -b ulx3s`, NEVER `-f`!)
+        let loader_args = sram_only_loader_args(&bit_path)?;
+        let t_prog = Instant::now();
+        let prog = Command::new(&loader)
+            .args(&loader_args)
+            .output()
+            .map_err(|e| format!("E_OPENFPGALOADER_EXEC ({top}): {e}"))?;
+        let sram_swap_ms = round2(t_prog.elapsed().as_secs_f64() * 1000.0);
+        if !prog.status.success() {
+            return Err(format!(
+                "E_OPENFPGALOADER_FAIL ({top}): stdout={}\nstderr={}",
+                String::from_utf8_lossy(&prog.stdout),
+                String::from_utf8_lossy(&prog.stderr)
+            ));
+        }
+        total_sram_swap_ms += sram_swap_ms;
+
+        // 2. Build 64 parity vectors + 5 hardware bursts (1024, 16384, 65536 + 2 repeats at 65536)
+        let mut burst_reqs = Vec::new();
         for &n in &burst_sizes {
             burst_reqs.push(json!({
                 "cmd_byte": eng.burst_cmd_byte(),
@@ -1262,7 +1540,6 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
                 "seed": DEFAULT_PRNG_SEED,
             }));
         }
-        // Two extra N=65536 runs (3 total) to prove 0-cycle hardware jitter on live silicon
         for _ in 0..2 {
             burst_reqs.push(json!({
                 "cmd_byte": eng.burst_cmd_byte(),
@@ -1270,205 +1547,223 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
                 "seed": DEFAULT_PRNG_SEED,
             }));
         }
-    }
 
-    let driver_req = json!({
-        "libftdi_path": resolve_tool("NOBLE_LIBFTDI_PATH", PINNED_LIBFTDI),
-        "cc8_vectors": cc8_vecs,
-        "ntt4_vectors": ntt4_vecs,
-        "b3_vectors": b3_vecs,
-        "bursts": burst_reqs,
-    });
+        let cc8_vecs = if eng == SpatialEngine::ChaCha20Qr8Lane {
+            generate_cc8_parity_vectors()
+        } else {
+            Vec::new()
+        };
+        let ntt4_vecs = if eng == SpatialEngine::MlKemNttBf4LaneDsp {
+            generate_ntt4_parity_vectors()
+        } else {
+            Vec::new()
+        };
+        let b3_vecs = if eng == SpatialEngine::Blake3G4Lane {
+            generate_b3_parity_vectors()
+        } else {
+            Vec::new()
+        };
 
-    let python3 = resolve_tool("NOBLE_PYTHON3_BIN", PINNED_PYTHON3);
-    let base_driver_py = repo_root.join("tools/noble-rtl/ecp5_jtagg_driver.py");
-    let mut child = Command::new(&python3)
-        .arg("-c")
-        .arg(W51_JTAGG_PY_BRIDGE)
-        .arg(&base_driver_py)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("E_JTAGG_SPAWN: {e}"))?;
+        let vectors_json = match eng {
+            SpatialEngine::ChaCha20Qr8Lane => json!(cc8_vecs),
+            SpatialEngine::MlKemNttBf4LaneDsp => json!(ntt4_vecs),
+            SpatialEngine::Blake3G4Lane => json!(b3_vecs),
+        };
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let payload = serde_json::to_vec(&driver_req).map_err(|e| format!("E_JSON: {e}"))?;
-        stdin
-            .write_all(&payload)
-            .map_err(|e| format!("E_JTAGG_STDIN: {e}"))?;
-    }
-    let output = child
-        .wait_with_output()
-        .map_err(|e| format!("E_JTAGG_WAIT: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "E_JTAGG_FAIL: {}",
-            String::from_utf8_lossy(&output.stderr)
-        ));
-    }
-    let drv: Value = serde_json::from_slice(&output.stdout)
-        .map_err(|e| format!("E_JTAGG_JSON: {e}"))?;
+        let driver_req = json!({
+            "engine": eng.key(),
+            "libftdi_path": libftdi,
+            "vectors": vectors_json,
+            "bursts": burst_reqs,
+        });
 
-    // 3. Verify IDCODE, Ping, Fabric Info & Live OSCG Frequency vs Achieved Fmax
-    let got_idcode = parse_hex_u64(
-        drv.get("idcode")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "E_JTAGG: missing idcode".to_string())?,
-    )?;
-    if got_idcode != u64::from(EXPECTED_IDCODE) {
-        return Err(format!(
-            "E_IDCODE_MISMATCH: got {got_idcode:#010x} != expected {EXPECTED_IDCODE:#010x}"
-        ));
-    }
-    let got_ping = parse_hex_u64(
-        drv.get("ping")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "E_JTAGG: missing ping".to_string())?,
-    )?;
-    if got_ping != EXPECTED_PING_W51 {
-        return Err(format!(
-            "E_PING_MISMATCH: got {got_ping:#018x} != expected {EXPECTED_PING_W51:#018x}"
-        ));
-    }
-    let fabric_info = parse_hex_u64(
-        drv.get("fabric_info")
-            .and_then(Value::as_str)
-            .ok_or_else(|| "E_JTAGG: missing fabric_info".to_string())?,
-    )?;
-    let oscg_div = (fabric_info & 0xffff) as u32;
-    let measured_clock_mhz = drv
-        .get("measured_clock_mhz")
-        .and_then(Value::as_f64)
-        .filter(|&v| v > 10.0 && v < 400.0)
-        .ok_or_else(|| "E_JTAGG: invalid measured_clock_mhz".to_string())?;
-    if achieved_fmax_mhz <= measured_clock_mhz {
-        return Err(format!(
-            "E_LIVE_TIMING_MARGIN_FAIL: achieved Fmax {achieved_fmax_mhz:.2} MHz <= live measured OSCG {measured_clock_mhz:.3} MHz"
-        ));
-    }
+        let mut child = Command::new(&python3)
+            .arg("-c")
+            .arg(W52_SINGLE_KERNEL_JTAGG_PY_BRIDGE)
+            .arg(&base_driver_py)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("E_JTAGG_SPAWN ({top}): {e}"))?;
 
-    // 4. Verify ALL 192 Live Physical Silicon Parity Vectors (0 mismatches required!)
-    let cc_got = drv
-        .get("cc8_results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "E_JTAGG: missing cc8_results".to_string())?;
-    if cc_got.len() != cc8_vecs.len() {
-        return Err("E_PARITY_LEN: cc8_results length mismatch".to_string());
-    }
-    let mut kat_lanes_verified = 0u32;
-    for (idx, (inp, got_v)) in cc8_vecs.iter().zip(cc_got.iter()).enumerate() {
-        let arr = got_v
-            .as_array()
-            .ok_or_else(|| format!("E_JTAGG: cc8[{idx}] not array"))?;
-        if arr.len() != 4 {
-            return Err(format!("E_JTAGG: cc8[{idx}] len != 4"));
+        if let Some(mut stdin) = child.stdin.take() {
+            let payload = serde_json::to_vec(&driver_req).map_err(|e| format!("E_JSON: {e}"))?;
+            stdin
+                .write_all(&payload)
+                .map_err(|e| format!("E_JTAGG_STDIN ({top}): {e}"))?;
         }
-        let mut got = [0u32; 4];
-        for lane_i in 0..4 {
-            let raw = arr[lane_i]
-                .as_u64()
-                .ok_or_else(|| format!("E_JTAGG: cc8[{idx}][{lane_i}] not integer"))?;
-            got[lane_i] = u32::try_from(raw)
-                .map_err(|_| format!("E_JTAGG: cc8[{idx}][{lane_i}] out of u32 range"))?;
-        }
-        let exp = chacha20_qr_spec(inp[1], inp[2], inp[3], inp[4]);
-        if got != exp {
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("E_JTAGG_WAIT ({top}): {e}"))?;
+        if !output.status.success() {
             return Err(format!(
-                "E_SILICON_MISMATCH cc8[{idx}] lane={}: got={got:#x?} exp={exp:#x?}",
-                inp[0]
+                "E_JTAGG_FAIL ({top}): {}",
+                String::from_utf8_lossy(&output.stderr)
             ));
         }
-        if idx < 8 {
-            if got != RFC8439_KAT_EXPECTED {
-                return Err(format!("E_RFC8439_KAT_MISMATCH on lane {idx}"));
+        let drv: Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| format!("E_JTAGG_JSON ({top}): {e}"))?;
+
+        // 3. Verify IDCODE, Ping, Fabric Info & Live OSCG Frequency vs Achieved Fmax
+        let got_idcode = parse_hex_u64(
+            drv.get("idcode")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("E_JTAGG ({top}): missing idcode"))?,
+        )?;
+        if got_idcode != u64::from(EXPECTED_IDCODE) {
+            return Err(format!(
+                "E_IDCODE_MISMATCH ({top}): got {got_idcode:#010x} != expected {EXPECTED_IDCODE:#010x}"
+            ));
+        }
+        let got_ping = parse_hex_u64(
+            drv.get("ping")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("E_JTAGG ({top}): missing ping"))?,
+        )?;
+        if got_ping != EXPECTED_PING_W51 {
+            return Err(format!(
+                "E_PING_MISMATCH ({top}): got {got_ping:#018x} != expected {EXPECTED_PING_W51:#018x}"
+            ));
+        }
+        let fabric_info = parse_hex_u64(
+            drv.get("fabric_info")
+                .and_then(Value::as_str)
+                .ok_or_else(|| format!("E_JTAGG ({top}): missing fabric_info"))?,
+        )?;
+        let lanes_hi48 = fabric_info & 0xffff_ffff_ffff_0000;
+        if lanes_hi48 != eng.expected_fabric_lanes_hi48() {
+            return Err(format!(
+                "E_FABRIC_INFO_MISMATCH ({top}): got {fabric_info:#018x}, expected upper 48b {:#018x}",
+                eng.expected_fabric_lanes_hi48()
+            ));
+        }
+        let oscg_div = (fabric_info & 0xffff) as u32;
+        let measured_clock_mhz = drv
+            .get("measured_clock_mhz")
+            .and_then(Value::as_f64)
+            .filter(|&v| v > 10.0 && v < 400.0)
+            .ok_or_else(|| format!("E_JTAGG ({top}): invalid measured_clock_mhz"))?;
+        if achieved_fmax_mhz <= measured_clock_mhz {
+            return Err(format!(
+                "E_LIVE_TIMING_MARGIN_FAIL ({top}): achieved Fmax {achieved_fmax_mhz:.2} MHz <= live measured OSCG {measured_clock_mhz:.3} MHz"
+            ));
+        }
+
+        // 4. Verify ALL 64 Live Physical Silicon Parity Vectors (0 mismatches required!)
+        let parity_got = drv
+            .get("parity_results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("E_JTAGG ({top}): missing parity_results"))?;
+        match eng {
+            SpatialEngine::ChaCha20Qr8Lane => {
+                if parity_got.len() != cc8_vecs.len() {
+                    return Err("E_PARITY_LEN: cc8_results length mismatch".to_string());
+                }
+                for (idx, (inp, got_v)) in cc8_vecs.iter().zip(parity_got.iter()).enumerate() {
+                    let arr = got_v
+                        .as_array()
+                        .ok_or_else(|| format!("E_JTAGG: cc8[{idx}] not array"))?;
+                    if arr.len() != 4 {
+                        return Err(format!("E_JTAGG: cc8[{idx}] len != 4"));
+                    }
+                    let mut got = [0u32; 4];
+                    for lane_i in 0..4 {
+                        let raw = arr[lane_i]
+                            .as_u64()
+                            .ok_or_else(|| format!("E_JTAGG: cc8[{idx}][{lane_i}] not integer"))?;
+                        got[lane_i] = u32::try_from(raw)
+                            .map_err(|_| format!("E_JTAGG: cc8[{idx}][{lane_i}] out of u32 range"))?;
+                    }
+                    let exp = chacha20_qr_spec(inp[1], inp[2], inp[3], inp[4]);
+                    if got != exp {
+                        return Err(format!(
+                            "E_SILICON_MISMATCH cc8[{idx}] lane={}: got={got:#x?} exp={exp:#x?}",
+                            inp[0]
+                        ));
+                    }
+                    if idx < 8 {
+                        if got != RFC8439_KAT_EXPECTED {
+                            return Err(format!("E_RFC8439_KAT_MISMATCH on lane {idx}"));
+                        }
+                        kat_lanes_verified += 1;
+                    }
+                }
             }
-            kat_lanes_verified += 1;
+            SpatialEngine::MlKemNttBf4LaneDsp => {
+                if parity_got.len() != ntt4_vecs.len() {
+                    return Err("E_PARITY_LEN: ntt4_results length mismatch".to_string());
+                }
+                for (idx, (inp, got_v)) in ntt4_vecs.iter().zip(parity_got.iter()).enumerate() {
+                    let arr = got_v
+                        .as_array()
+                        .ok_or_else(|| format!("E_JTAGG: ntt4[{idx}] not array"))?;
+                    if arr.len() != 2 {
+                        return Err(format!("E_JTAGG: ntt4[{idx}] len != 2"));
+                    }
+                    let got_u = u16::try_from(
+                        arr[0]
+                            .as_u64()
+                            .ok_or_else(|| format!("E_JTAGG: ntt4[{idx}][0] not int"))?,
+                    )
+                    .map_err(|_| format!("E_JTAGG: ntt4[{idx}][0] overflow"))?;
+                    let got_v_val = u16::try_from(
+                        arr[1]
+                            .as_u64()
+                            .ok_or_else(|| format!("E_JTAGG: ntt4[{idx}][1] not int"))?,
+                    )
+                    .map_err(|_| format!("E_JTAGG: ntt4[{idx}][1] overflow"))?;
+                    let exp = mlkem_ntt_bf_spec(inp[1], inp[2], inp[3]);
+                    if [got_u, got_v_val] != exp {
+                        return Err(format!(
+                            "E_SILICON_MISMATCH ntt4[{idx}] lane={}: got=[{got_u}, {got_v_val}] exp={exp:?}",
+                            inp[0]
+                        ));
+                    }
+                }
+            }
+            SpatialEngine::Blake3G4Lane => {
+                if parity_got.len() != b3_vecs.len() {
+                    return Err("E_PARITY_LEN: b3_results length mismatch".to_string());
+                }
+                for (idx, (inp, got_v)) in b3_vecs.iter().zip(parity_got.iter()).enumerate() {
+                    let arr = got_v
+                        .as_array()
+                        .ok_or_else(|| format!("E_JTAGG: b3[{idx}] not array"))?;
+                    if arr.len() != 4 {
+                        return Err(format!("E_JTAGG: b3[{idx}] len != 4"));
+                    }
+                    let mut got = [0u32; 4];
+                    for lane_i in 0..4 {
+                        let raw = arr[lane_i]
+                            .as_u64()
+                            .ok_or_else(|| format!("E_JTAGG: b3[{idx}][{lane_i}] not integer"))?;
+                        got[lane_i] = u32::try_from(raw)
+                            .map_err(|_| format!("E_JTAGG: b3[{idx}][{lane_i}] out of u32 range"))?;
+                    }
+                    let exp = blake3_g_spec(inp[1], inp[2], inp[3], inp[4], inp[5], inp[6]);
+                    if got != exp {
+                        return Err(format!(
+                            "E_SILICON_MISMATCH b3[{idx}] lane={}: got={got:#x?} exp={exp:#x?}",
+                            inp[0]
+                        ));
+                    }
+                }
+            }
         }
-    }
 
-    let ntt_got = drv
-        .get("ntt4_results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "E_JTAGG: missing ntt4_results".to_string())?;
-    if ntt_got.len() != ntt4_vecs.len() {
-        return Err("E_PARITY_LEN: ntt4_results length mismatch".to_string());
-    }
-    for (idx, (inp, got_v)) in ntt4_vecs.iter().zip(ntt_got.iter()).enumerate() {
-        let arr = got_v
-            .as_array()
-            .ok_or_else(|| format!("E_JTAGG: ntt4[{idx}] not array"))?;
-        if arr.len() != 2 {
-            return Err(format!("E_JTAGG: ntt4[{idx}] len != 2"));
+        // 5. Verify ALL 5 High-Frequency On-Chip Hardware Bursts (exact digest + exact cycles + 0 jitter)
+        let burst_got = drv
+            .get("burst_results")
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("E_JTAGG ({top}): missing burst_results"))?;
+        if burst_got.len() != burst_reqs.len() {
+            return Err(format!("E_BURST_LEN ({top}): burst result count mismatch"));
         }
-        let got_u = u16::try_from(
-            arr[0]
-                .as_u64()
-                .ok_or_else(|| format!("E_JTAGG: ntt4[{idx}][0] not int"))?,
-        )
-        .map_err(|_| format!("E_JTAGG: ntt4[{idx}][0] overflow"))?;
-        let got_v_val = u16::try_from(
-            arr[1]
-                .as_u64()
-                .ok_or_else(|| format!("E_JTAGG: ntt4[{idx}][1] not int"))?,
-        )
-        .map_err(|_| format!("E_JTAGG: ntt4[{idx}][1] overflow"))?;
-        let exp = mlkem_ntt_bf_spec(inp[1], inp[2], inp[3]);
-        if [got_u, got_v_val] != exp {
-            return Err(format!(
-                "E_SILICON_MISMATCH ntt4[{idx}] lane={}: got=[{got_u}, {got_v_val}] exp={exp:?}",
-                inp[0]
-            ));
-        }
-    }
 
-    let b3_got = drv
-        .get("b3_results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "E_JTAGG: missing b3_results".to_string())?;
-    if b3_got.len() != b3_vecs.len() {
-        return Err("E_PARITY_LEN: b3_results length mismatch".to_string());
-    }
-    for (idx, (inp, got_v)) in b3_vecs.iter().zip(b3_got.iter()).enumerate() {
-        let arr = got_v
-            .as_array()
-            .ok_or_else(|| format!("E_JTAGG: b3[{idx}] not array"))?;
-        if arr.len() != 4 {
-            return Err(format!("E_JTAGG: b3[{idx}] len != 4"));
-        }
-        let mut got = [0u32; 4];
-        for lane_i in 0..4 {
-            let raw = arr[lane_i]
-                .as_u64()
-                .ok_or_else(|| format!("E_JTAGG: b3[{idx}][{lane_i}] not integer"))?;
-            got[lane_i] = u32::try_from(raw)
-                .map_err(|_| format!("E_JTAGG: b3[{idx}][{lane_i}] out of u32 range"))?;
-        }
-        let exp = blake3_g_spec(inp[1], inp[2], inp[3], inp[4], inp[5], inp[6]);
-        if got != exp {
-            return Err(format!(
-                "E_SILICON_MISMATCH b3[{idx}] lane={}: got={got:#x?} exp={exp:#x?}",
-                inp[0]
-            ));
-        }
-    }
-
-    // 5. Verify ALL High-Frequency On-Chip Hardware Bursts (exact digest + exact cycles + 0 jitter)
-    let burst_got = drv
-        .get("burst_results")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "E_JTAGG: missing burst_results".to_string())?;
-    if burst_got.len() != burst_reqs.len() {
-        return Err("E_BURST_LEN: burst result count mismatch".to_string());
-    }
-
-    let mut verified_bursts = Vec::new();
-    let mut per_engine_65536 = serde_json::Map::new();
-    let mut cursor = 0usize;
-    for eng in SpatialEngine::ALL {
         let mut repeat_65536_cycles = Vec::new();
         let mut last_65536_entry = Value::Null;
-        for run_idx in 0..5 {
+        for (run_idx, bval) in burst_got.iter().enumerate() {
             let beats = if run_idx < 3 {
                 burst_sizes[run_idx]
             } else {
@@ -1477,8 +1772,6 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
             let bytes = beats * eng.bytes_per_cycle();
             let total_lane_ops = beats * eng.lanes();
             let exp = expected_spatial_burst(eng, beats, DEFAULT_PRNG_SEED);
-            let bval = &burst_got[cursor];
-            cursor += 1;
 
             let got_lo =
                 parse_hex_u64(bval.get("result_lo").and_then(Value::as_str).unwrap_or(""))?;
@@ -1487,7 +1780,7 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
             let got_cyc = bval
                 .get("cycle_count")
                 .and_then(Value::as_u64)
-                .ok_or_else(|| "E_BURST: missing cycle_count".to_string())?;
+                .ok_or_else(|| format!("E_BURST ({top}): missing cycle_count"))?;
             let done = bval.get("done").and_then(Value::as_bool).unwrap_or(false);
             if !done
                 || got_lo != exp.result_lo
@@ -1503,7 +1796,6 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
                 ));
             }
             let elapsed_live_us = (got_cyc as f64) / measured_clock_mhz;
-            // (bytes / (cycles / MHz)) == MB/s; divide by 1000 for GB/s
             let mb_per_sec_live = (bytes as f64) / elapsed_live_us;
             let gb_per_sec_live = mb_per_sec_live / 1000.0;
             let mb_per_sec_fmax = (bytes as f64) / ((got_cyc as f64) / achieved_fmax_mhz);
@@ -1511,6 +1803,7 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
             let mops_per_sec_live = (total_lane_ops as f64) / elapsed_live_us;
             let entry = json!({
                 "engine": eng.key(),
+                "top_module": top,
                 "verilog_module": eng.verilog_module(),
                 "lanes": eng.lanes(),
                 "bytes_per_cycle": eng.bytes_per_cycle(),
@@ -1524,6 +1817,9 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
                 "digest_lo": format!("0x{got_lo:016x}"),
                 "digest_hi": format!("0x{got_hi:016x}"),
                 "digest_bit_identical": true,
+                "oscg_div": oscg_div,
+                "measured_live_oscg_mhz": measured_clock_mhz,
+                "achieved_fmax_mhz": achieved_fmax_mhz,
                 "elapsed_at_live_oscg_us": round3(elapsed_live_us),
                 "throughput_live_oscg_mb_per_sec": round2(mb_per_sec_live),
                 "throughput_live_oscg_gb_per_sec": round3(gb_per_sec_live),
@@ -1549,8 +1845,37 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
         if let Some(obj) = last_65536_entry.as_object_mut() {
             obj.insert("repeat_runs_at_65536".to_string(), json!(repeat_65536_cycles));
             obj.insert("jitter_cycles".to_string(), json!(max_c - min_c));
+            obj.insert("sram_swap_ms".to_string(), json!(sram_swap_ms));
         }
         per_engine_65536.insert(eng.key().to_string(), last_65536_entry);
+
+        let jtagg_ms = drv
+            .get("jtagg_elapsed_ms")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        total_jtagg_ms += jtagg_ms;
+
+        per_bitstream_live.insert(
+            eng.key().to_string(),
+            json!({
+                "top_module": top,
+                "bitstream_blake3": bitstream_blake3,
+                "sram_volatile_only": true,
+                "spi_flash_untouched": true,
+                "sram_swap_ms": sram_swap_ms,
+                "oscg_div": oscg_div,
+                "measured_live_oscg_mhz": measured_clock_mhz,
+                "achieved_fmax_mhz": achieved_fmax_mhz,
+                "live_timing_headroom_mhz": round3(achieved_fmax_mhz - measured_clock_mhz),
+                "live_jtag_idcode": format!("0x{got_idcode:08x}"),
+                "ping_reply_hex": format!("0x{got_ping:016x}"),
+                "ping_reply_ascii": "NOBLEW51",
+                "fabric_info_hex": format!("0x{fabric_info:016x}"),
+                "parity_vectors_passed": PARITY_VECTORS_PER_ENGINE,
+                "parity_mismatches": 0,
+                "jtagg_roundtrip_elapsed_ms": jtagg_ms,
+            }),
+        );
     }
 
     // 6. Live AMD Zen 5 `--release` comparison on the EXACT same 3 workloads (N = 65536 beats)
@@ -1565,18 +1890,25 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
         let ecp5_fmax_gbs = ecp5_entry["projected_throughput_at_fmax_gb_per_sec"]
             .as_f64()
             .unwrap_or(0.0);
+        let live_mhz = ecp5_entry["measured_live_oscg_mhz"].as_f64().unwrap_or(0.0);
+        let fmax_mhz = ecp5_entry["achieved_fmax_mhz"].as_f64().unwrap_or(0.0);
+        let oscg_div = ecp5_entry["oscg_div"].as_u64().unwrap_or(0);
+        let sram_swap_ms = ecp5_entry["sram_swap_ms"].as_f64().unwrap_or(0.0);
         comparison_rows.push(json!({
             "engine": eng.key(),
+            "top_module": eng.top_module(),
             "verilog_module": eng.verilog_module(),
             "lanes": eng.lanes(),
             "beats": 65536,
             "total_lane_ops": z.total_lane_ops,
             "bytes_per_run": z.bytes_per_iter,
+            "sram_swap_ms": sram_swap_ms,
+            "oscg_div": oscg_div,
             "ecp5_bytes_per_cycle": eng.bytes_per_cycle(),
             "ecp5_exact_cycles": ecp5_entry["observed_hardware_cycles"],
             "ecp5_jitter_cycles": 0,
-            "ecp5_live_oscg_mhz": measured_clock_mhz,
-            "ecp5_achieved_fmax_mhz": achieved_fmax_mhz,
+            "ecp5_live_oscg_mhz": live_mhz,
+            "ecp5_achieved_fmax_mhz": fmax_mhz,
             "ecp5_live_gb_per_sec": ecp5_live_gbs,
             "ecp5_projected_fmax_gb_per_sec": ecp5_fmax_gbs,
             "zen5_median_gb_per_sec": z.median_gb_per_sec,
@@ -1595,18 +1927,15 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
 
     let report = json!({
         "status": "PASS",
+        "split_bitstream_sram_swap": true,
         "sram_volatile_only": true,
         "spi_flash_untouched": true,
-        "sram_program_ms": sram_program_ms,
-        "oscg_div": oscg_div,
-        "measured_live_oscg_mhz": measured_clock_mhz,
-        "achieved_fmax_mhz": achieved_fmax_mhz,
-        "live_timing_headroom_mhz": round3(achieved_fmax_mhz - measured_clock_mhz),
-        "live_jtag_idcode": format!("0x{got_idcode:08x}"),
-        "ping_reply_hex": format!("0x{got_ping:016x}"),
+        "total_sram_swap_ms": round2(total_sram_swap_ms),
+        "total_jtagg_roundtrip_ms": round2(total_jtagg_ms),
+        "live_jtag_idcode": format!("0x{EXPECTED_IDCODE:08x}"),
+        "ping_reply_hex": format!("0x{EXPECTED_PING_W51:016x}"),
         "ping_reply_ascii": "NOBLEW51",
-        "fabric_info_hex": format!("0x{fabric_info:016x}"),
-        "jtagg_roundtrip_elapsed_ms": drv.get("jtagg_elapsed_ms").cloned().unwrap_or_else(|| json!(0.0)),
+        "per_bitstream": Value::Object(per_bitstream_live),
         "live_silicon_parity": {
             "vectors_per_engine": PARITY_VECTORS_PER_ENGINE,
             "total_vectors": PARITY_VECTORS_PER_ENGINE * 3,
@@ -1656,11 +1985,20 @@ pub fn run_report(repo_root: &Path, out_dir: &Path, receipt_path: &Path) -> Resu
     .map_err(|e| format!("E_PARSE_LIVE: {e}"))?;
 
     let rtl_tree_blake3 = compute_rtl_tree_blake3(repo_root)?;
-    let bitstream_blake3 = synth
-        .pointer("/bitstream/blake3")
+    let bitstream_bundle_blake3 = synth
+        .get("bitstream_bundle_blake3")
         .and_then(Value::as_str)
-        .ok_or_else(|| "E_REPORT: missing bitstream blake3".to_string())?
+        .ok_or_else(|| "E_REPORT: missing bitstream_bundle_blake3".to_string())?
         .to_string();
+    let mut per_bitstream_blake3 = serde_json::Map::new();
+    for eng in SpatialEngine::ALL {
+        let h = synth
+            .pointer(&format!("/per_bitstream/{}/bitstream/blake3", eng.key()))
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("E_REPORT: missing bitstream blake3 for {}", eng.key()))?
+            .to_string();
+        per_bitstream_blake3.insert(eng.key().to_string(), Value::String(h));
+    }
     let tool_pins_blake3 = compute_tool_pins_blake3();
 
     let yosys_equiv_verified = equiv
@@ -1674,17 +2012,18 @@ pub fn run_report(repo_root: &Path, out_dir: &Path, receipt_path: &Path) -> Resu
         && yosys_equiv_verified;
 
     let receipt = json!({
-        "schema": "noble-ecp5-w51-spatial-benchmark-receipt/v1",
-        "wave": "wave-51-track-3-ecp5-100x-spatial-fpga",
+        "schema": "noble-ecp5-w52-split-spatial-benchmark-receipt/v1",
+        "wave": "wave-52-track-a-ecp5-split-bitstream-spatial-fpga",
         "status": if all_pass { "PASS" } else { "FAIL" },
         "verification_tier": "T1_RTL_HARDWARE",
         "observed_run": true,
         "yosys_equiv_verified": yosys_equiv_verified,
         "execution_admitted": false,
-        "admission_note": "Observed physical ULX3S Lattice ECP5 hardware benchmark + Yosys formal equivalence evidence only; noble-pcc remains sole release admission authority.",
+        "admission_note": "Observed physical ULX3S Lattice ECP5 split-bitstream hardware benchmark + Yosys formal equivalence evidence only; noble-pcc remains sole release admission authority.",
         "content_addressed_identity": {
             "rtl_tree_blake3": rtl_tree_blake3,
-            "bitstream_blake3": bitstream_blake3,
+            "bitstream_bundle_blake3": bitstream_bundle_blake3,
+            "per_bitstream_blake3": Value::Object(per_bitstream_blake3),
             "tool_pins_blake3": tool_pins_blake3,
         },
         "target_hardware": {
@@ -1695,26 +2034,29 @@ pub fn run_report(repo_root: &Path, out_dir: &Path, receipt_path: &Path) -> Resu
             "usb_bridge": "FTDI FT231X (0403:6015)",
             "expected_jtag_idcode": "0x41111043",
             "programming_mode": "SRAM_VOLATILE_ONLY (openFPGALoader -b ulx3s, NEVER -f / SPI flash untouched)",
+            "split_bitstream_architecture": true,
+            "bitstream_count": 3,
         },
         "rtl_lap_and_yosys_formal_equiv": equiv,
         "simulation_iverilog": sim,
-        "synthesis_yosys_top": synth["synthesis_yosys_top"],
         "synthesis_yosys_per_engine": synth["synthesis_yosys_per_engine"],
-        "place_and_route_nextpnr": synth["place_and_route_nextpnr"],
-        "bitstream": synth["bitstream"],
+        "split_bitstreams_synth_pnr_pack": {
+            "pnr_router": synth["pnr_router"],
+            "pnr_hard_timeout_secs": synth["pnr_hard_timeout_secs"],
+            "total_pnr_elapsed_ms": synth["total_pnr_elapsed_ms"],
+            "total_pnr_elapsed_secs": synth["total_pnr_elapsed_secs"],
+            "per_bitstream": synth["per_bitstream"],
+        },
         "live_silicon_execution": {
+            "split_bitstream_sram_swap": live["split_bitstream_sram_swap"],
             "sram_volatile_only": live["sram_volatile_only"],
             "spi_flash_untouched": live["spi_flash_untouched"],
-            "sram_program_ms": live["sram_program_ms"],
-            "oscg_div": live["oscg_div"],
-            "measured_live_oscg_mhz": live["measured_live_oscg_mhz"],
-            "achieved_fmax_mhz": live["achieved_fmax_mhz"],
-            "live_timing_headroom_mhz": live["live_timing_headroom_mhz"],
+            "total_sram_swap_ms": live["total_sram_swap_ms"],
+            "total_jtagg_roundtrip_ms": live["total_jtagg_roundtrip_ms"],
             "live_jtag_idcode": live["live_jtag_idcode"],
             "ping_reply_hex": live["ping_reply_hex"],
             "ping_reply_ascii": live["ping_reply_ascii"],
-            "fabric_info_hex": live["fabric_info_hex"],
-            "jtagg_roundtrip_elapsed_ms": live["jtagg_roundtrip_elapsed_ms"],
+            "per_bitstream": live["per_bitstream"],
             "live_silicon_parity": live["live_silicon_parity"],
             "on_chip_high_freq_bursts": live["on_chip_high_freq_bursts"],
             "on_chip_65536_summary": live["on_chip_65536_summary"],
@@ -1775,29 +2117,40 @@ fn main() {
         }),
         Subcmd::Simulate => run_simulate(&repo_root, &out_dir).map(|v| {
             println!(
-                "ECP5_W51_STAGE_SIM_OK checks_passed={}",
-                v["checks_passed"]
+                "ECP5_W51_STAGE_SIM_OK bitstreams={} checks_passed={}",
+                v["split_bitstream_count"], v["checks_passed"]
             );
         }),
         Subcmd::SynthPnrPack => run_synth_pnr_pack(&repo_root, &out_dir).map(|v| {
             println!(
-                "ECP5_W51_STAGE_SYNTH_OK fmax_mhz={} dsp={} bit_blake3={}",
-                v["place_and_route_nextpnr"]["achieved_sys_clk_fmax_mhz"],
-                v["place_and_route_nextpnr"]["mult18x18d_dsp_used"],
-                v["bitstream"]["blake3"]
+                "ECP5_W51_STAGE_SYNTH_OK bitstreams={} total_pnr_s={} cc_fmax={} ntt_fmax={} b3_fmax={} dsp={} bundle_blake3={}",
+                v["bitstream_count"],
+                v["total_pnr_elapsed_secs"],
+                v["per_bitstream"]["chacha20_qr_8lane"]["place_and_route_nextpnr"]["achieved_sys_clk_fmax_mhz"],
+                v["per_bitstream"]["mlkem_ntt_bf_4lane_dsp"]["place_and_route_nextpnr"]["achieved_sys_clk_fmax_mhz"],
+                v["per_bitstream"]["blake3_g_4lane"]["place_and_route_nextpnr"]["achieved_sys_clk_fmax_mhz"],
+                v["per_bitstream"]["mlkem_ntt_bf_4lane_dsp"]["place_and_route_nextpnr"]["mult18x18d_dsp_used"],
+                v["bitstream_bundle_blake3"]
             );
         }),
         Subcmd::LiveSramBench => run_live_sram_bench(&repo_root, &out_dir).map(|v| {
             println!(
-                "ECP5_W51_STAGE_LIVE_OK live_oscg_mhz={} parity_passed={}",
-                v["measured_live_oscg_mhz"], v["live_silicon_parity"]["total_passed"]
+                "ECP5_W51_STAGE_LIVE_OK total_sram_swap_ms={} parity_passed={} cc_gbs={} ntt_gbs={} b3_gbs={}",
+                v["total_sram_swap_ms"],
+                v["live_silicon_parity"]["total_passed"],
+                v["on_chip_65536_summary"]["chacha20_qr_8lane"]["throughput_live_oscg_gb_per_sec"],
+                v["on_chip_65536_summary"]["mlkem_ntt_bf_4lane_dsp"]["throughput_live_oscg_gb_per_sec"],
+                v["on_chip_65536_summary"]["blake3_g_4lane"]["throughput_live_oscg_gb_per_sec"]
             );
         }),
         Subcmd::Report => run_report(&repo_root, &out_dir, &receipt_path).map(|v| {
             println!(
-                "ECP5_W51_REPORT_WRITTEN status={} rtl_tree_blake3={}",
+                "ECP5_W51_REPORT_WRITTEN status={} rtl_tree_blake3={} bundle_blake3={}",
                 v["status"].as_str().unwrap_or("FAIL"),
                 v["content_addressed_identity"]["rtl_tree_blake3"]
+                    .as_str()
+                    .unwrap_or(""),
+                v["content_addressed_identity"]["bitstream_bundle_blake3"]
                     .as_str()
                     .unwrap_or("")
             );
@@ -1809,9 +2162,12 @@ fn main() {
             run_live_sram_bench(&repo_root, &out_dir)?;
             let v = run_report(&repo_root, &out_dir, &receipt_path)?;
             println!(
-                "ECP5_W51_REPORT_WRITTEN status={} rtl_tree_blake3={}",
+                "ECP5_W51_REPORT_WRITTEN status={} rtl_tree_blake3={} bundle_blake3={}",
                 v["status"].as_str().unwrap_or("FAIL"),
                 v["content_addressed_identity"]["rtl_tree_blake3"]
+                    .as_str()
+                    .unwrap_or(""),
+                v["content_addressed_identity"]["bitstream_bundle_blake3"]
                     .as_str()
                     .unwrap_or("")
             );
@@ -1885,6 +2241,31 @@ mod tests {
         assert_eq!(ok, vec!["-b", "ulx3s", "out/design.bit"]);
         assert!(!ok.iter().any(|a| a == "-f" || a == "--write-flash"));
         assert!(sram_only_loader_args(Path::new("-f")).is_err());
+    }
+
+    #[test]
+    fn split_bitstream_metadata_is_distinct_and_bounded() {
+        let mut tops = Vec::new();
+        for eng in SpatialEngine::ALL {
+            assert!(!tops.contains(&eng.top_module()));
+            tops.push(eng.top_module());
+            assert!(eng.top_verilog_relpath().ends_with(".v"));
+            assert!(eng.tb_verilog_relpath().ends_with(".v"));
+        }
+        assert_eq!(tops.len(), 3);
+        assert_eq!(NEXTPNR_ROUTER, "router1");
+        assert!(NEXTPNR_HARD_TIMEOUT_SECS <= 180);
+    }
+
+    #[test]
+    fn hard_timeout_kills_runaway_process() {
+        let res = run_command_with_hard_timeout(
+            PINNED_PYTHON3,
+            &["-c".to_string(), "import time; time.sleep(5)".to_string()],
+            1,
+        );
+        let err = res.expect_err("must time out");
+        assert!(err.contains("E_HARD_TIMEOUT"), "unexpected error: {err}");
     }
 
     #[test]
