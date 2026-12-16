@@ -2260,8 +2260,8 @@ mod tests {
     #[test]
     fn hard_timeout_kills_runaway_process() {
         let res = run_command_with_hard_timeout(
-            PINNED_PYTHON3,
-            &["-c".to_string(), "import time; time.sleep(5)".to_string()],
+            "sleep",
+            &["5".to_string()],
             1,
         );
         let err = res.expect_err("must time out");
