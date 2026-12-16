@@ -118,8 +118,8 @@ func TestNstoCanonicalConformanceV1(t *testing.T) {
 	if suite.FixturesTotalBytes >= 16*1024 {
 		t.Fatalf("fixtures_total_bytes %d >= 16 KB", suite.FixturesTotalBytes)
 	}
-	if len(suite.Vectors) < 22 {
-		t.Fatalf("expected >= 22 vectors, got %d", len(suite.Vectors))
+	if len(suite.Vectors) != 40 {
+		t.Fatalf("expected 40 vectors, got %d", len(suite.Vectors))
 	}
 
 	executed := 0
@@ -265,11 +265,29 @@ func TestNstoArtifactBaseTableAndHotswapAtomicity(t *testing.T) {
 	_, err = tbl.ResolveSlotOffset(dep0, 2)
 	assertNstoErrorCode(t, err, "E_NSTO_BAD_SLOT_LOOKUP", "oob_slot")
 
-	// Reject overlapping base range.
+	// Reject non-4KiB-aligned base address on register & hot-swap.
+	_, err = tbl.RegisterArtifact(v1Bytes, NstoPinOptions{}, 0x10000080)
+	assertNstoErrorCode(t, err, "E_NSTO_UNALIGNED_BASE", "unaligned_base_register")
+
 	_, err = tbl.RegisterArtifact(v1Bytes, NstoPinOptions{}, 0x20000010)
+	assertNstoErrorCode(t, err, "E_NSTO_UNALIGNED_BASE", "unaligned_base_overlap")
+
+	// Reject 4KiB-aligned overlapping base range.
+	_, err = tbl.RegisterArtifact(v1Bytes, NstoPinOptions{}, 0x20000000)
 	assertNstoErrorCode(t, err, "E_NSTO_OVERLAPPING_BASE_RANGE", "overlapping_base")
 
 	digestBefore := tbl.TableBlake3()
+
+	// Reject non-4KiB-aligned hot-swap target address.
+	_, err = tbl.HotSwapArtifact(dep0, v2Bytes, NstoPinOptions{}, 0x21000080)
+	assertNstoErrorCode(t, err, "E_NSTO_UNALIGNED_BASE", "hotswap_unaligned")
+
+	// Reject hot-swap aliasing the retiring slot's own VA range.
+	_, err = tbl.HotSwapArtifact(dep0, v2Bytes, NstoPinOptions{}, 0x20000000)
+	assertNstoErrorCode(t, err, "E_NSTO_OVERLAPPING_BASE_RANGE", "hotswap_retiring_alias")
+	if tbl.HotswapCount != 0 || tbl.TableBlake3() != digestBefore {
+		t.Fatalf("failed aliasing/unaligned hot-swap mutated table state")
+	}
 
 	// Reject escalated hot-swap atomically (old slot untouched).
 	capEscalated := append([]byte(nil), v2Bytes...)
@@ -291,6 +309,9 @@ func TestNstoArtifactBaseTableAndHotswapAtomicity(t *testing.T) {
 	if swapped.EntryCount() != 3 || tbl.HotswapCount != 1 {
 		t.Fatalf("unexpected swapped entryCount=%d hotswapCount=%d", swapped.EntryCount(), tbl.HotswapCount)
 	}
+	if gen, err := tbl.GetGeneration(dep0); err != nil || gen != 2 {
+		t.Fatalf("expected generation 2 after hot-swap, got %d, %v", gen, err)
+	}
 	if tbl.TableBlake3() == digestBefore {
 		t.Fatalf("expected TableBlake3 digest to change after hot-swap")
 	}
@@ -311,4 +332,51 @@ func TestNstoArtifactBaseTableAndHotswapAtomicity(t *testing.T) {
 	}
 	_, err = tbl.RegisterArtifact(v1Bytes, NstoPinOptions{}, 0x40000000)
 	assertNstoErrorCode(t, err, "E_NSTO_TABLE_FULL", "table_full")
+}
+
+func TestNstoCanonicalTableBlake3Golden(t *testing.T) {
+	suiteRoot := filepath.Join("..", "..", "tests", "nsto-conformance-v1", "fixtures")
+	x86V1, err := os.ReadFile(filepath.Join(suiteRoot, "x86_64_v1.nsto"))
+	if err != nil {
+		t.Fatalf("read x86_64_v1.nsto: %v", err)
+	}
+	x86V2, err := os.ReadFile(filepath.Join(suiteRoot, "x86_64_v2_hotswap.nsto"))
+	if err != nil {
+		t.Fatalf("read x86_64_v2_hotswap.nsto: %v", err)
+	}
+	a64V1, err := os.ReadFile(filepath.Join(suiteRoot, "aarch64_v1.nsto"))
+	if err != nil {
+		t.Fatalf("read aarch64_v1.nsto: %v", err)
+	}
+
+	const expectedGoldenV1 = "50350b720682e632f276ecee9b34d2e1593a0af6d07f85044a1d043484c0e947"
+	const expectedGoldenV2 = "8b457ec4334a3f6139ddc970c9968d1d5fe25f12817386b24d4e815f5540c720"
+
+	tbl := NewArtifactBaseTable()
+	d0, err := tbl.RegisterArtifact(x86V1, NstoPinOptions{}, 0x10000000)
+	if err != nil || d0 != 0 {
+		t.Fatalf("register d0: %d, %v", d0, err)
+	}
+	d1, err := tbl.RegisterArtifact(a64V1, NstoPinOptions{}, 0x11000000)
+	if err != nil || d1 != 1 {
+		t.Fatalf("register d1: %d, %v", d1, err)
+	}
+	b3V1 := tbl.TableBlake3()
+	if got := hex.EncodeToString(b3V1[:]); got != expectedGoldenV1 {
+		t.Fatalf("golden v1 table_blake3 mismatch:\n got:  %s\n want: %s", got, expectedGoldenV1)
+	}
+
+	if _, err := tbl.HotSwapArtifact(0, x86V2, NstoPinOptions{}, 0x12000000); err != nil {
+		t.Fatalf("hot-swap d0: %v", err)
+	}
+	if gen, err := tbl.GetGeneration(0); err != nil || gen != 2 {
+		t.Fatalf("expected generation 2 for slot 0, got %d, %v", gen, err)
+	}
+	if gen, err := tbl.GetGeneration(1); err != nil || gen != 1 {
+		t.Fatalf("expected generation 1 for slot 1, got %d, %v", gen, err)
+	}
+	b3V2 := tbl.TableBlake3()
+	if got := hex.EncodeToString(b3V2[:]); got != expectedGoldenV2 {
+		t.Fatalf("golden v2 table_blake3 mismatch:\n got:  %s\n want: %s", got, expectedGoldenV2)
+	}
 }

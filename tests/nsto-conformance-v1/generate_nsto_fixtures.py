@@ -2,7 +2,7 @@
 """Deterministic generator for the Canonical Cross-Language `NSTO` v1 Conformance Suite.
 
 Generates compact binary fixtures under `tests/nsto-conformance-v1/fixtures/` (< 2 KB total)
-and `tests/nsto-conformance-v1/conformance_vectors.json` covering 30 positive and fail-closed
+and `tests/nsto-conformance-v1/conformance_vectors.json` covering 40 positive and fail-closed
 adversarial vectors verified identically by `sdk-python`, `sdk-bun`, and `sdk-go`.
 
 Zero external dependencies (Python stdlib + `examples/sdk-python/noble_nsto.py`).
@@ -195,11 +195,86 @@ def main() -> None:
     )
     art_x86_multi_dep = parse_and_verify_nsto(x86_multi_dep)
 
+    # Boundary negative fixtures (compact, < 1 KB combined):
+    # Fixture 5: neg_dirty_header_pad.nsto (224 B)
+    #   table_end = 176, code_offset = 192, non-zero 0xFF byte in [176..192), valid rx_code [192..224]
+    neg_dirty_header_pad_buf = bytearray(x86_v1[:176])
+    neg_dirty_header_pad_buf[32:40] = struct.pack("<Q", 192)
+    neg_dirty_header_pad_buf.extend(b"\xff" + b"\x00" * 15)
+    neg_dirty_header_pad_buf.extend(x86_v1[176:])
+    neg_dirty_header_pad = bytes(neg_dirty_header_pad_buf)
+
+    # Fixture 6: neg_gap_16_nops.nsto (221 B)
+    #   Valid x86_64 header & trampolines, 16-byte 0x90 NOP inter-body gap (> max 15 B)
+    neg_gap_16_nops = build_nsto_bytes(
+        NSTO_ISA_X86_64_BASELINE,
+        [
+            NstoEntrySpec(
+                contract_id=c_add,
+                body=X86_ADD_U32_V1,
+                stack_bound_bytes=64,
+                cap_mask=0x07,
+                pre_gap=b"",
+            ),
+            NstoEntrySpec(
+                contract_id=c_xor_tag,
+                body=X86_XOR_TAG_V1,
+                stack_bound_bytes=128,
+                cap_mask=0x0F,
+                pre_gap=b"\x90" * 16,
+            ),
+        ],
+        deps=[],
+        tail_pad=b"",
+    )
+
+    # Fixture 7: neg_a64_unaligned_body_len.nsto (133 B) — exact P1-2 repro:
+    #   aarch64-neon, 1 entry, body_offset = 16, body_len = 5, code_len = 21 (0 tail gap)
+    neg_a64_unaligned_body_len = build_nsto_bytes(
+        NSTO_ISA_AARCH64_NEON,
+        [
+            NstoEntrySpec(
+                contract_id=c_a64_add,
+                body=A64_ADD_U32[:5],
+                stack_bound_bytes=32,
+                cap_mask=0x03,
+                pre_gap=NSTO_A64_NOP_BYTES * 2,
+            ),
+        ],
+        deps=[],
+        tail_pad=b"",
+    )
+
+    # Fixture 8: neg_a64_unaligned_code_len.nsto (134 B):
+    #   aarch64-neon, 1 entry, body_offset = 16, body_len = 4, code_len = 22 (2-byte tail)
+    neg_a64_unaligned_code_len = build_nsto_bytes(
+        NSTO_ISA_AARCH64_NEON,
+        [
+            NstoEntrySpec(
+                contract_id=c_a64_add,
+                body=A64_ADD_U32[4:8],
+                stack_bound_bytes=32,
+                cap_mask=0x03,
+                pre_gap=NSTO_A64_NOP_BYTES * 2,
+            ),
+        ],
+        deps=[],
+        tail_pad=b"\x1f\x20",
+    )
+
+    wrong_x86_v1_code_b3 = bytearray(art_x86_v1.code_blake3)
+    wrong_x86_v1_code_b3[0] ^= 0x01
+    wrong_x86_v1_code_b3_hex = bytes(wrong_x86_v1_code_b3).hex()
+
     fixture_map = {
         "x86_64_v1.nsto": x86_v1,
         "x86_64_v2_hotswap.nsto": x86_v2,
         "aarch64_v1.nsto": a64_v1,
         "x86_64_multi_dep.nsto": x86_multi_dep,
+        "neg_dirty_header_pad.nsto": neg_dirty_header_pad,
+        "neg_gap_16_nops.nsto": neg_gap_16_nops,
+        "neg_a64_unaligned_body_len.nsto": neg_a64_unaligned_body_len,
+        "neg_a64_unaligned_code_len.nsto": neg_a64_unaligned_code_len,
     }
     total_fixture_bytes = 0
     for fname, blob in fixture_map.items():
@@ -775,6 +850,187 @@ def main() -> None:
             "expected_dep_count": None,
             "expected_accept": False,
             "expected_error_code": "E_NSTO_HOTSWAP_ISA_MISMATCH",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        # ---- Boundary negative vectors (10 additional fail-closed controls: 40 total) ----
+        {
+            "id": "neg_31_dirty_header_to_code_padding",
+            "category": "negative",
+            "operation": "verify",
+            "description": "Non-zero 0xFF byte inside [table_end=176, code_offset=192) header-to-code padding rejected fail-closed",
+            "nsto_file": "fixtures/neg_dirty_header_pad.nsto",
+            "base_nsto_file": None,
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_DIRTY_HEADER_GAP",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_32_code_gap_exceeds_15_bytes",
+            "category": "negative",
+            "operation": "verify",
+            "description": "16-byte 0x90 NOP inter-body gap (> max 15 B) rejected fail-closed",
+            "nsto_file": "fixtures/neg_gap_16_nops.nsto",
+            "base_nsto_file": None,
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_GAP_TOO_LARGE",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_33_body_offset_inside_trampoline_table",
+            "category": "negative",
+            "operation": "verify",
+            "description": "Entry 0 body_offset=8 inside trampoline table (< tramp_end=16) rejected fail-closed",
+            "nsto_file": "fixtures/x86_64_v1.nsto",
+            "base_nsto_file": None,
+            "mutation": {"kind": "overwrite_hex", "offset": 84, "bytes_hex": struct.pack("<I", 8).hex()},
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_BODY_IN_TRAMPOLINES",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_34_body_len_zero",
+            "category": "negative",
+            "operation": "verify",
+            "description": "Entry 0 body_len=0 rejected fail-closed",
+            "nsto_file": "fixtures/x86_64_v1.nsto",
+            "base_nsto_file": None,
+            "mutation": {"kind": "overwrite_hex", "offset": 88, "bytes_hex": struct.pack("<I", 0).hex()},
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_EMPTY_BODY",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_35_aarch64_unaligned_body_offset",
+            "category": "negative",
+            "operation": "verify",
+            "description": "AArch64 entry 0 body_offset=18 (not 4-byte aligned) rejected fail-closed",
+            "nsto_file": "fixtures/aarch64_v1.nsto",
+            "base_nsto_file": None,
+            "mutation": {"kind": "overwrite_hex", "offset": 84, "bytes_hex": struct.pack("<I", 18).hex()},
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_A64_UNALIGNED",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_36_aarch64_unaligned_body_len",
+            "category": "negative",
+            "operation": "verify",
+            "description": "AArch64 body_offset=16, body_len=5, code_len=21 (exact P1-2 truncated ARM64 body repro) rejected fail-closed",
+            "nsto_file": "fixtures/neg_a64_unaligned_body_len.nsto",
+            "base_nsto_file": None,
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_A64_UNALIGNED",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_37_aarch64_unaligned_code_len",
+            "category": "negative",
+            "operation": "verify",
+            "description": "AArch64 body_offset=16, body_len=4, code_len=22 (unaligned code_len) rejected fail-closed",
+            "nsto_file": "fixtures/neg_a64_unaligned_code_len.nsto",
+            "base_nsto_file": None,
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_A64_UNALIGNED",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_38_hotswap_entry_count_shrink",
+            "category": "negative",
+            "operation": "hotswap",
+            "description": "Hot-swap v2 (3 entries) -> v1 (2 entries) rejected fail-closed on entry_count shrink",
+            "nsto_file": "fixtures/x86_64_v1.nsto",
+            "base_nsto_file": "fixtures/x86_64_v2_hotswap.nsto",
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": None,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_HOTSWAP_ENTRY_SHRINK",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_39_expected_code_blake3_pin_mismatch",
+            "category": "negative",
+            "operation": "verify",
+            "description": "1-bit mismatch in expected_code_blake3 pin rejected fail-closed",
+            "nsto_file": "fixtures/x86_64_v1.nsto",
+            "base_nsto_file": None,
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": wrong_x86_v1_code_b3_hex,
+            "expected_isa_wire_id": NSTO_ISA_X86_64_BASELINE,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_CODE_PIN_MISMATCH",
+            "applicable_verifiers": all_verifiers,
+            "verifier_divergences": {},
+        },
+        {
+            "id": "neg_40_expected_isa_wire_id_pin_mismatch",
+            "category": "negative",
+            "operation": "verify",
+            "description": "x86_64-baseline artifact pinned to expected_isa_wire_id=4 (aarch64-neon) rejected fail-closed",
+            "nsto_file": "fixtures/x86_64_v1.nsto",
+            "base_nsto_file": None,
+            "mutation": None,
+            "expected_artifact_blake3": None,
+            "expected_code_blake3": None,
+            "expected_isa_wire_id": NSTO_ISA_AARCH64_NEON,
+            "expected_entry_count": None,
+            "expected_dep_count": None,
+            "expected_accept": False,
+            "expected_error_code": "E_NSTO_ISA_MISMATCH",
             "applicable_verifiers": all_verifiers,
             "verifier_divergences": {},
         },

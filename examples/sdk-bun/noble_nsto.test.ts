@@ -2,10 +2,12 @@
  * Tests & Canonical Conformance Runner for Zero-`dlopen` Bun TypeScript `NSTO` v1 SDK.
  *
  * Covers:
- * 1. All 30 canonical vectors in `tests/nsto-conformance-v1/conformance_vectors.json` (0 divergences).
+ * 1. All 40 canonical vectors in `tests/nsto-conformance-v1/conformance_vectors.json` (0 divergences).
  * 2. Live zero-`dlopen` / zero-`ld.so` execution via `bun:ffi` `CFunction` on anonymous W^X `mmap(RW->RX)`.
  * 3. Live zero-rebuild atomic hot-swap (`v1 -> v2` with shifted `body_offset`) + fail-closed rejection
  *    BEFORE any `mmap` on tamper, cap escalation, stack widening, indirect gadget, and entry shrink.
+ * 4. 4 KiB page alignment, pairwise VA disjointness (including retiring slot), canonical `table_blake3`
+ *    golden digest parity, and unsigned 64-bit `MAP_FAILED` (`0xffffffffffffffffn`) detection.
  */
 
 import { describe, expect, test } from "bun:test";
@@ -18,6 +20,7 @@ import {
   NSTO_ISA_X86_64_BASELINE,
   NSTO_MAX_BASE_SLOTS,
   NstoError,
+  isMmapFailedAddress,
   parseAndVerifyNsto,
   verifyNstoPinned,
 } from "./noble_nsto";
@@ -117,7 +120,7 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
     expect(suite.schema).toBe(EXPECTED_SCHEMA);
     expect(suite.known_divergences).toEqual([]);
     expect(suite.fixtures_total_bytes).toBeLessThan(16 * 1024);
-    expect(suite.vectors.length).toBeGreaterThanOrEqual(22);
+    expect(suite.vectors.length).toBe(40);
 
     let executed = 0;
     for (const vec of suite.vectors) {
@@ -192,7 +195,7 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
     }
 
     expect(executed).toBe(suite.vectors.length);
-    expect(executed).toBeGreaterThanOrEqual(22);
+    expect(executed).toBe(40);
   });
 
   test("executes live zero-dlopen x86_64 NSTO via bun:ffi CFunction + atomic hot-swap", () => {
@@ -340,17 +343,51 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
     }
   });
 
-  test("enforces ArtifactBaseTable bounds, VA disjointness, and max 64 slots", () => {
+  test("enforces ArtifactBaseTable 4 KiB page alignment, VA disjointness, retiring-slot non-aliasing, and max 64 slots", () => {
     const v1Bytes = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/x86_64_v1.nsto")));
+    const v2Bytes = new Uint8Array(
+      readFileSync(resolve(SUITE_ROOT, "fixtures/x86_64_v2_hotswap.nsto"))
+    );
     const tbl = new ArtifactBaseTable({ liveMmap: false });
     try {
+      // Non-4KiB-aligned base address rejected fail-closed.
+      expectNstoError(
+        () => tbl.registerArtifact(v1Bytes, { syntheticBaseAddr: 0x10000080 }),
+        "E_NSTO_UNALIGNED_BASE",
+        "unaligned_base_register"
+      );
+      expect(tbl.artifactCount).toBe(0);
+
       const d0 = tbl.registerArtifact(v1Bytes, { syntheticBaseAddr: 0x20000000 });
       expect(d0).toBe(0);
+      expect(tbl.getGeneration(d0)).toBe(1n);
+
+      // Non-4KiB-aligned overlapping address rejected for alignment first.
       expectNstoError(
         () => tbl.registerArtifact(v1Bytes, { syntheticBaseAddr: 0x20000010 }),
+        "E_NSTO_UNALIGNED_BASE",
+        "unaligned_overlapping"
+      );
+      // 4KiB-aligned overlapping VA range rejected fail-closed.
+      expectNstoError(
+        () => tbl.registerArtifact(v1Bytes, { syntheticBaseAddr: 0x20000000 }),
         "E_NSTO_OVERLAPPING_BASE_RANGE",
         "overlapping_range"
       );
+      // Hot-swap to non-4KiB-aligned base rejected fail-closed.
+      expectNstoError(
+        () => tbl.hotSwapArtifact(d0, v2Bytes, { syntheticBaseAddr: 0x21000080 }),
+        "E_NSTO_UNALIGNED_BASE",
+        "hotswap_unaligned"
+      );
+      // Hot-swap aliasing the retiring slot's own VA range rejected fail-closed!
+      expectNstoError(
+        () => tbl.hotSwapArtifact(d0, v2Bytes, { syntheticBaseAddr: 0x20000000 }),
+        "E_NSTO_OVERLAPPING_BASE_RANGE",
+        "hotswap_retiring_alias"
+      );
+      expect(tbl.getGeneration(d0)).toBe(1n);
+
       expectNstoError(
         () => tbl.resolveSlotOffset(d0, 2),
         "E_NSTO_BAD_SLOT_LOOKUP",
@@ -367,5 +404,40 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
     } finally {
       tbl.close();
     }
+  });
+
+  test("computes canonical tableBlake3 golden digest matching Rust, Python, and Go", () => {
+    const x86V1 = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/x86_64_v1.nsto")));
+    const x86V2 = new Uint8Array(
+      readFileSync(resolve(SUITE_ROOT, "fixtures/x86_64_v2_hotswap.nsto"))
+    );
+    const a64V1 = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/aarch64_v1.nsto")));
+
+    const expectedGoldenV1 = "50350b720682e632f276ecee9b34d2e1593a0af6d07f85044a1d043484c0e947";
+    const expectedGoldenV2 = "8b457ec4334a3f6139ddc970c9968d1d5fe25f12817386b24d4e815f5540c720";
+
+    const tbl = new ArtifactBaseTable({ liveMmap: false });
+    try {
+      const d0 = tbl.registerArtifact(x86V1, { syntheticBaseAddr: 0x10000000 });
+      const d1 = tbl.registerArtifact(a64V1, { syntheticBaseAddr: 0x11000000 });
+      expect(d0).toBe(0);
+      expect(d1).toBe(1);
+      expect(tbl.getGeneration(0)).toBe(1n);
+      expect(tbl.getGeneration(1)).toBe(1n);
+      expect(Buffer.from(tbl.tableBlake3()).toString("hex")).toBe(expectedGoldenV1);
+
+      tbl.hotSwapArtifact(0, x86V2, { syntheticBaseAddr: 0x12000000 });
+      expect(tbl.getGeneration(0)).toBe(2n);
+      expect(tbl.getGeneration(1)).toBe(1n);
+      expect(Buffer.from(tbl.tableBlake3()).toString("hex")).toBe(expectedGoldenV2);
+    } finally {
+      tbl.close();
+    }
+  });
+
+  test("detects unsigned 64-bit MAP_FAILED (0xffffffffffffffffn) and NULL accurately", () => {
+    expect(isMmapFailedAddress(0n)).toBe(true);
+    expect(isMmapFailedAddress(0xffffffffffffffffn)).toBe(true);
+    expect(isMmapFailedAddress(0x7f0000001000n)).toBe(false);
   });
 });
