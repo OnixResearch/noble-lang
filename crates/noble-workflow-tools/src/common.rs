@@ -184,15 +184,138 @@ pub fn resolve_binary(env_key: &str, name: &str, repo_root: &Path, fallbacks: &[
             return Some(p);
         }
     }
-    if let Ok(out) = Command::new("which").arg(name).output() {
-        if out.status.success() {
-            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !s.is_empty() {
-                return Some(PathBuf::from(s));
+    if let Some(found) = find_on_path(name) {
+        return Some(found);
+    }
+    None
+}
+
+/// Pure-Rust `PATH` executable lookup (zero subprocesses, pure-sandbox safe).
+pub fn find_on_path(bin_name: &str) -> Option<PathBuf> {
+    let path_var = env::var_os("PATH")?;
+    for dir in env::split_paths(&path_var) {
+        let cand = dir.join(bin_name);
+        if cand.is_file() {
+            return Some(cand);
+        }
+    }
+    None
+}
+
+/// Read a pinned binary or shared-library path from `pins/fpga-toolchain.json` without
+/// hardcoding any host store paths in Rust source.
+pub fn read_fpga_pin_field(repo_root: &Path, tool_key: &str, field: &str) -> Option<String> {
+    let pin_path = repo_root.join("pins/fpga-toolchain.json");
+    let raw = fs::read_to_string(pin_path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    val.pointer(&format!("/binaries/{tool_key}/{field}"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+/// Resolve an FPGA tool or library cleanly for pure-sandbox + live execution:
+///   1. Explicit env override (`env_key`)
+///   2. Executable lookup on `PATH` (`bin_name`, if non-empty)
+///   3. Materialized path from `pins/fpga-toolchain.json` (if present on disk)
+pub fn resolve_fpga_tool_opt(
+    env_key: &str,
+    pin_key: &str,
+    bin_name: &str,
+    repo_root: &Path,
+) -> Option<PathBuf> {
+    if let Ok(v) = env::var(env_key) {
+        if !v.trim().is_empty() {
+            let p = PathBuf::from(v.trim());
+            if p.exists() {
+                return Some(p);
+            }
+        }
+    }
+    if !bin_name.is_empty() {
+        if let Some(p) = find_on_path(bin_name) {
+            return Some(p);
+        }
+    }
+    if !pin_key.is_empty() {
+        if let Some(pin_p) = read_fpga_pin_field(repo_root, pin_key, "path") {
+            let p = PathBuf::from(pin_p);
+            if p.exists() {
+                return Some(p);
             }
         }
     }
     None
+}
+
+/// Resolve an FPGA tool/library to a string command path, falling back to `bin_name`
+/// (pure-sandbox friendly; zero hardcoded store paths).
+pub fn resolve_fpga_tool(
+    env_key: &str,
+    pin_key: &str,
+    bin_name: &str,
+    repo_root: &Path,
+) -> String {
+    if let Some(p) = resolve_fpga_tool_opt(env_key, pin_key, bin_name, repo_root) {
+        return p.to_string_lossy().into_owned();
+    }
+    bin_name.to_string()
+}
+
+/// Check resolved FPGA tool BLAKE3 against `pins/fpga-toolchain.json` when present.
+pub fn check_fpga_tool_provenance(
+    repo_root: &Path,
+    pin_key: &str,
+    resolved_path: &str,
+) -> Value {
+    let expected = read_fpga_pin_field(repo_root, pin_key, "blake3");
+    let version = read_fpga_pin_field(repo_root, pin_key, "version").unwrap_or_default();
+    let p = Path::new(resolved_path);
+    let actual = fs::read(p).ok().map(|b| blake3_hex(&b));
+    let pin_match = match (&expected, &actual) {
+        (Some(e), Some(a)) => e == a,
+        _ => false,
+    };
+    json!({
+        "tool": pin_key,
+        "version_pinned": version,
+        "expected_blake3": expected,
+        "actual_blake3": actual,
+        "pin_blake3_match": pin_match,
+    })
+}
+
+/// Content-addressed BLAKE3 digest of `pins/fpga-toolchain.json`.
+pub fn fpga_toolchain_pins_blake3(repo_root: &Path) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-ecp5-tool-pins/v2\0");
+    if let Ok(bytes) = fs::read(repo_root.join("pins/fpga-toolchain.json")) {
+        h.update(&bytes);
+    }
+    h.finalize().to_hex().to_string()
+}
+
+/// Resolve the Lean 4 binary cleanly via env -> PATH -> `pins/verifier-toolchain.json` -> `"lean"`.
+pub fn resolve_lean_bin(repo_root: &Path) -> PathBuf {
+    if let Ok(v) = env::var("NOBLE_LEAN_BIN") {
+        let p = PathBuf::from(v.trim());
+        if p.exists() {
+            return p;
+        }
+    }
+    if let Some(p) = find_on_path("lean") {
+        return p;
+    }
+    if let Ok(raw) = fs::read_to_string(repo_root.join("pins/verifier-toolchain.json")) {
+        if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+            if let Some(p) = val.get("default_lean_bin").and_then(Value::as_str) {
+                let pb = PathBuf::from(p);
+                if pb.exists() {
+                    return pb;
+                }
+            }
+        }
+    }
+    PathBuf::from("lean")
 }
 
 /// Strip nested Lean block comments (`/- ... -/`) and line comments (`-- ...`)

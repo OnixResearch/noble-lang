@@ -9,15 +9,32 @@ touches SPI flash or board configuration.
 """
 
 import ctypes
+import ctypes.util
 import json
 import os
+import pathlib
 import sys
 import time
 
-DEFAULT_LIBFTDI = (
-    "/nix/store/93yzpp3lp62y4ack5m7cqnmdwcrlyxiz-libftdi-1.5-unstable-2023-12-21"
-    "/lib/libftdi1.so.2"
-)
+
+def resolve_default_libftdi() -> str:
+    env_path = os.environ.get("NOBLE_LIBFTDI_PATH", "").strip()
+    if env_path:
+        return env_path
+    pin_file = pathlib.Path(__file__).resolve().parents[2] / "pins" / "fpga-toolchain.json"
+    if pin_file.is_file():
+        try:
+            pin_data = json.loads(pin_file.read_text(encoding="utf-8"))
+            cand = pin_data.get("binaries", {}).get("libftdi1", {}).get("path", "")
+            if cand and os.path.exists(cand):
+                return cand
+        except Exception:
+            pass
+    found = ctypes.util.find_library("ftdi1")
+    return found if found else "libftdi1.so.2"
+
+
+DEFAULT_LIBFTDI = resolve_default_libftdi()
 
 # ULX3S FT231X bitbang JTAG pin mapping (verified against ECP5 IDCODE 0x41111043)
 JTAG_TDI = 0x80  # RI#

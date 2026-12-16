@@ -1,11 +1,13 @@
-# Native Lattice Typed Nickel Workflow DAG for Wave 52 Live Physical Lattice ECP5
-# LFE5U-25F (`ULX3S`) Split-Bitstream 100x Spatial Crypto & PQC Hardware Benchmark
-# Suite + Bidirectional Typed RTL-LAP + Live Yosys Formal Equivalence.
+# Native Lattice Typed Nickel Workflow DAG for Wave 53 Track C Live Physical
+# Lattice ECP5 LFE5U-25F (`ULX3S`) v3 Crystal-Locked `EHXPLLL` Split-Bitstream
+# Full-Die Spatial Crypto & PQC + `DP16KD` EBR BRAM Host-Streaming + Direct
+# `.nssa -> Golden Verilog` Yosys `equiv_induct` Benchmark Suite.
 #
-# Architecture (3 Dedicated Per-Kernel Bitstreams, ~15-50s P&R Each, ~1.5s SRAM Swap):
-#   1. `ulx3s_noble_chacha20_8lane_top` (8x II=1 ChaCha20 QR, 128 B/cyc, OSCG DIV=3)
-#   2. `ulx3s_noble_mlkem_dsp_top`      (4x II=1 FIPS 203 ML-KEM NTT, 12x MULT18X18D DSP, OSCG DIV=4)
-#   3. `ulx3s_noble_blake3_4lane_top`   (4x II=1 BLAKE3 G CSA, 64 B/cyc, OSCG DIV=4)
+# Architecture (3 Dedicated Per-Kernel Bitstreams, Crystal-Locked EHXPLLL on G2,
+# 2x DP16KD EBR Host-Streaming Each, <=180s P&R via router1, ~1.5s SRAM Swap):
+#   1. `ulx3s_noble_chacha20_12lane_v3_top` (12x II=1 ChaCha20 QR, 192 B/cyc, EHXPLLL 100.0 MHz, 2x DP16KD)
+#   2. `ulx3s_noble_mlkem_9lane_v3_top`     (9x II=1 FIPS 203 ML-KEM NTT, 27/28 MULT18X18D DSP = 96.43%, EHXPLLL 125.0 MHz, 2x DP16KD)
+#   3. `ulx3s_noble_blake3_8lane_v3_top`    (8x II=1 BLAKE3 G CSA, 128 B/cyc, EHXPLLL 100.0 MHz, 2x DP16KD)
 #
 # Topology:
 #   rtl_lap_equiv (Node 0)   simulate (Node 1)   synth_pnr_pack (Node 2)
@@ -17,7 +19,8 @@
 #                                   |
 #                                   v
 #                   live_sram_bench (Node 4: 3x SRAM-VOLATILE SWAP ONLY +
-#                    192 live silicon parity + high-freq OSCG bursts + Zen 5)
+#                    EHXPLLL LOCK + 192 live silicon parity + 48 live DP16KD EBR
+#                    host-streamed vectors + high-freq crystal bursts + Zen 5)
 #                                   |
 #                                   v
 #                   report (Node 5: content-addressed T1_RTL_HARDWARE receipt)
@@ -31,7 +34,7 @@
 #
 # Hardware Safety & Soundness Invariants:
 #   - SRAM-VOLATILE ONLY (`openFPGALoader -b ulx3s`, NEVER `-f` or SPI flash).
-#   - Mandatory hard 180s timeout + `--router router1` on every `nextpnr-ecp5` run.
+#   - Mandatory hard 180s timeout + `--router router1 --seed 1` on every `nextpnr-ecp5` run.
 #   - Strictly `ObservedRun` (`verification_tier: "T1_RTL_HARDWARE"`, `execution_admitted: false`).
 #   - Content-addressed BLAKE3 receipts with zero host-local `/home/` paths.
 
@@ -135,8 +138,8 @@ in
 let prologue =
   "set -eu; "
   ++ "REPO=\"${NOBLE_REPO_ROOT:-$PWD}\"; cd \"$REPO\"; "
-  ++ "OUT_DIR=\"${NOBLE_ECP5_W51_OUT:-artifacts/noble-ecp5-spatial-bench}\"; "
-  ++ "RECEIPT=\"${NOBLE_ECP5_W51_RECEIPT:-tools/noble-rtl/receipts/ecp5-w51-spatial-benchmark-receipt.json}\"; "
+  ++ "OUT_DIR=\"${NOBLE_ECP5_W53_OUT:-artifacts/noble-ecp5-spatial-bench}\"; "
+  ++ "RECEIPT=\"${NOBLE_ECP5_W53_RECEIPT:-tools/noble-rtl/receipts/ecp5-w53-spatial-v3-receipt.json}\"; "
   ++ "mkdir -p \"$OUT_DIR\"; "
   ++ "if [ -n \"${NOBLE_ECP5_SPATIAL_BIN:-}\" ]; then "
   ++ "  BENCH_CMD=\"$NOBLE_ECP5_SPATIAL_BIN\"; "
@@ -165,8 +168,8 @@ in
 let live_sram_bench_cmd =
   prologue
   ++ "merged=$(cat); "
-  ++ "for tag in ECP5_W51_STAGE_EQUIV_OK ECP5_W51_STAGE_SIM_OK ECP5_W51_STAGE_SYNTH_OK; do "
-  ++ "  case \"$merged\" in *\"$tag\"*) ;; *) echo \"ECP5_W51_BENCH_DENIED missing $tag\"; exit 0;; esac; "
+  ++ "for tag in ECP5_W53_STAGE_EQUIV_OK ECP5_W53_STAGE_SIM_OK ECP5_W53_STAGE_SYNTH_OK; do "
+  ++ "  case \"$merged\" in *\"$tag\"*) ;; *) echo \"ECP5_W53_BENCH_DENIED missing $tag\"; exit 0;; esac; "
   ++ "done; "
   ++ "$BENCH_CMD live-sram-bench --out-dir \"$OUT_DIR\""
 in
@@ -174,25 +177,25 @@ in
 let report_cmd =
   prologue
   ++ "prev=$(cat); "
-  ++ "case \"$prev\" in *ECP5_W51_STAGE_LIVE_OK*) ;; *) echo \"ECP5_W51_BENCH_DENIED live stage failed\"; exit 0;; esac; "
+  ++ "case \"$prev\" in *ECP5_W53_STAGE_LIVE_OK*) ;; *) echo \"ECP5_W53_BENCH_DENIED live stage failed\"; exit 0;; esac; "
   ++ "$BENCH_CMD report --out-dir \"$OUT_DIR\" --receipt \"$RECEIPT\""
 in
 
 let emit_pass_cmd =
   prologue
-  ++ "cat; echo \"NOBLE_ECP5_W51_SPATIAL_WORKFLOW_PASS\""
+  ++ "cat; echo \"NOBLE_ECP5_W53_SPATIAL_WORKFLOW_PASS\""
 in
 
 let fail_closed_cmd =
   prologue
-  ++ "cat >&2; echo \"NOBLE_ECP5_W51_SPATIAL_WORKFLOW_DENIED\" >&2; exit 1"
+  ++ "cat >&2; echo \"NOBLE_ECP5_W53_SPATIAL_WORKFLOW_DENIED\" >&2; exit 1"
 in
 
 (
 {
   meta = {
     name = "noble-ecp5-spatial-bench",
-    description = "Wave 52 split-bitstream live physical Lattice ECP5 LFE5U-25F (ULX3S) 8-lane ChaCha20 QR + 4-lane DSP ML-KEM NTT + 4-lane BLAKE3 G spatial fabrics, bidirectional RTL-LAP + Yosys formal equivalence, 3x SRAM-only silicon swap & high-frequency bursts, and AMD Zen 5 cross-fabric comparison.",
+    description = "Wave 53 Track C crystal-locked EHXPLLL split-bitstream live physical Lattice ECP5 LFE5U-25F (ULX3S) 12-lane ChaCha20 QR + 9-lane DSP (27/28 MULT18X18D) ML-KEM NTT + 8-lane BLAKE3 G spatial fabrics, DP16KD EBR host streaming, direct .nssa -> Golden Verilog Yosys equiv_induct, 3x SRAM-only silicon swap & bursts, and AMD Zen 5 cross-fabric comparison.",
     created = "2026-12-15T00:00:00Z",
     modified = "2026-12-16T00:00:00Z",
   },
@@ -225,8 +228,8 @@ in
     shell 4 600 live_sram_bench_cmd,
     shell 5 120 report_cmd,
     condition 6 [
-      { label = "passed", predicate = "contains:ECP5_W51_REPORT_WRITTEN status=PASS" },
-      { label = "denied", predicate = "contains:ECP5_W51_BENCH_DENIED" },
+      { label = "passed", predicate = "contains:ECP5_W53_REPORT_WRITTEN status=PASS" },
+      { label = "denied", predicate = "contains:ECP5_W53_BENCH_DENIED" },
     ],
     shell 7 60 emit_pass_cmd,
     shell 8 60 fail_closed_cmd,

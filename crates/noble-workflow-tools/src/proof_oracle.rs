@@ -13,10 +13,11 @@ use std::time::Instant;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::common::{blake3_hex, repo_root_default, strip_lean_comments_preserve_lines, ParsedArgs};
+use crate::common::{
+    blake3_hex, repo_root_default, resolve_lean_bin, strip_lean_comments_preserve_lines, ParsedArgs,
+};
 
-pub const PINNED_LEAN_BIN: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
+pub const DEFAULT_LEAN_BIN_NAME: &str = "lean";
 
 const FORBIDDEN_LEAN_TOKENS: &[&str] = &["sorry", "admit", "native_decide", "bv_decide"];
 const LEGACY_NON_CANONICAL_FILES: &[&str] = &[
@@ -551,7 +552,7 @@ pub fn run_proof_oracle_cli(args: &[String]) -> Result<(), String> {
             let lean_bin = parsed
                 .get("lean-bin")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from(PINNED_LEAN_BIN));
+                .unwrap_or_else(|| resolve_lean_bin(&repo_root_default()));
             let res = run_diagnose(&lean_file, &proof_dir, &lean_bin, parsed.get("lean-path"))?;
             println!(
                 "{}",
