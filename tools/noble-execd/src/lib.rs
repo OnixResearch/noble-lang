@@ -35,6 +35,7 @@ pub mod error;
 pub mod io;
 pub mod ports;
 pub mod rpc;
+pub mod store_linked_port;
 
 #[cfg(feature = "posix-host")]
 pub use rpc::client;

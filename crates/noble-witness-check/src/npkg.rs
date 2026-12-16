@@ -26,6 +26,7 @@ use serde::Serialize;
 mod cli;
 pub use cli::{run_verify_npkg_cli, run_verify_npkg_cli_with_env};
 mod pinned;
+pub mod store_linked;
 use pinned::{verify_pinned_artifacts, verify_pinned_spec_coverage};
 pub use pinned::{
     parse_pinned_spec_manifest_json, PinnedSpecPolicy, NPKG_PINNED_SPEC_MANIFEST_SCHEMA,
