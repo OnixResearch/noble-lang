@@ -8,11 +8,9 @@
 //!   NIST SP 800-208 / RFC 8554 1-level LMS (`H5` / `H10`) & 2-level HSS (`L = 2`) verification.
 //! - `npkg_core`: Pure `&[u8]` `.npkg` v1 & v2 fat multi-ISA container integrity, flat symtab,
 //!   `NFAT` directory, keyless BLAKE3 pin, and SP 800-208 LMS/HSS verification.
-
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
-
 pub mod binary_delta_export;
 pub mod evidence;
 pub mod lean_kernel_nostd;
@@ -23,13 +21,17 @@ pub mod option_b_dag;
 pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
-pub mod proof_index;
-pub mod recipe;
+pub mod proof_index; pub mod recipe;
 pub mod release_receipt_wire;
 pub mod resource_bound;
+pub mod store_linked;
 pub mod vcgen_refine_pipeline;
 pub mod witness_envelope;
-
+pub use store_linked::{
+    build_nsto_bytes, compute_nsto_artifact_blake3, compute_nsto_code_blake3, parse_and_verify_nsto,
+    parse_and_verify_nsto_pinned, ArtifactBaseTableCore, BaseTableSlot, NstoArtifact, NstoDepRecord,
+    NstoEntrySpec, NstoEntryView, NstoError, NstoErrorKind, NstoIsa, NSTO_CODE_DIGEST_DOMAIN, NSTO_TABLE_DIGEST_DOMAIN,
+};
 pub use evidence::{
     repackage_evidence, verify_repackage_monotone, AdapterSoundnessMeta, AdmissionCapability,
     AdmissionPolicyError, AdmissionSlotBinding, AdmittedTargetModel, BridgeTransferredProperty,
@@ -139,7 +141,6 @@ pub use witness_envelope::{
     E_WITNESS_MISSING_FIELD, E_WITNESS_UNKNOWN_FIELD, E_WITNESS_UNSUPPORTED_VERSION,
     MAX_STRICT_JSON_DEPTH, WITNESS_ENVELOPE_DIGEST_DOMAIN, WITNESS_ENVELOPE_SCHEMA_V1,
 };
-
 pub use binary_delta_export::{
     compute_base_closure_blake3, decode_binary_delta_export,
     decode_binary_delta_export_with_limit, encode_delta_from_dag, encode_delta_from_text_export,
@@ -162,10 +163,9 @@ pub use lean_kernel_nostd::{
     NoStdKernelReport, E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL,
     E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_DEPTH_EXCEEDED, E_KERNEL_FORBIDDEN_AXIOM,
     E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_INVALID_IND, E_KERNEL_INVALID_PROJ,
-    E_KERNEL_LEVEL_ARITY_MISMATCH,
-    E_KERNEL_NOT_A_FUNCTION, E_KERNEL_NOT_A_TYPE, E_KERNEL_THEOREM_NOT_PROP,
-    E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNBOUND_BVAR, E_KERNEL_UNBOUND_LEVEL_PARAM,
-    E_KERNEL_UNKNOWN_CONST,
+    E_KERNEL_LEVEL_ARITY_MISMATCH, E_KERNEL_NOT_A_FUNCTION, E_KERNEL_NOT_A_TYPE,
+    E_KERNEL_THEOREM_NOT_PROP, E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNBOUND_BVAR,
+    E_KERNEL_UNBOUND_LEVEL_PARAM, E_KERNEL_UNKNOWN_CONST,
 };
 pub use option_b_dag::{
     audit_option_b_export_nostd, decode_hex32_strict, BinderInfo, ByteListLayout, ExportDag,
@@ -189,7 +189,6 @@ pub use ports::{
     E_EXEC_MEM_OUT_OF_BOUNDS, E_EXEC_MEM_UNKNOWN_REGION, E_EXEC_MEM_WRITE_TO_RX_FORBIDDEN,
     E_EXEC_MEM_ZERO_SIZE, E_SANDBOX_DISABLED_IN_NOSTD, NOSTD_LEAN_KERNEL_ID,
 };
-
 pub use npkg_core::{
     canonical_npkg_lms_signing_message, verify_npkg_container_bytes, verify_npkg_structural_bytes,
     NpkgAuthVerdict, NpkgContainerFormat, NpkgContainerView, NpkgCoreAuth, NpkgCoreError,

@@ -1455,6 +1455,444 @@
       "signature": "pub fn validate_sip_contract(c: &SipContract) -> Result<(), SipLoaderError>",
       "source": "crates/noble-pcc-core/src/sip_loader.rs"
     },
+    "lib::store_link_core::align_up_16_u64": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(aligned) => { (v as int) + 15 <= u64::MAX as int && aligned as int == spec_align_up_16(v as int) && (aligned as int) % 16 == 0 && v <= aligned && (aligned as int) - (v as int) <= 15 }, Err(NstoCoreError::LayoutOverflow) => (v as int) + 15 > u64::MAX as int, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "02a6752933e56342a87fde1c2c2578cf5b2aa728ce9fd8a93c8da6b127c28658",
+      "signature": "pub fn align_up_16_u64(v: u64) -> Result<u64, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::check_entry_hotswap_subsumption": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_entry_subsumes(new_entry, old_entry), match res { Ok(()) => spec_entry_subsumes(new_entry, old_entry), Err(NstoCoreError::HotswapContractMismatch) => { !spec_contract_id_eq(new_entry.contract_id, old_entry.contract_id) }, Err(NstoCoreError::HotswapCapEscalation) => { (new_entry.cap_mask & !old_entry.cap_mask) != 0u64 }, Err(NstoCoreError::HotswapStackWidened) => { new_entry.stack_bound_bytes > old_entry.stack_bound_bytes }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b241e979be57b21e8abdfdd64574e0b11c1854ed3083e84dc28d59ddfdc4550a",
+      "signature": "pub fn check_entry_hotswap_subsumption( new_entry: NstoEntryRecord, old_entry: NstoEntryRecord, ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::check_nsto_hotswap_subsumption": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_hotswap_subsumes(new_entries@, old_entries@), match res { Ok(()) => spec_nsto_hotswap_subsumes(new_entries@, old_entries@), Err(_) => !spec_nsto_hotswap_subsumes(new_entries@, old_entries@), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "506e5e03ea0af8cbbf8b785e3bd49c7f1512c939ba3653ab91dda8c6adeb7c86",
+      "signature": "pub fn check_nsto_hotswap_subsumption( new_entries: &[NstoEntryRecord], old_entries: &[NstoEntryRecord], ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::contract_id256_eq": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res <==> spec_contract_id_eq(a, b), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "570be6e425f4ff98296bcfcafbeae74814daa6e24526a9098abc94376dd22cfe",
+      "signature": "pub fn contract_id256_eq(a: ContractId256, b: ContractId256) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_a64_b_encoding_roundtrip": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "((NSTO_A64_B_OPCODE_VAL | imm26) & NSTO_A64_B_OPCODE_MASK) == NSTO_A64_B_OPCODE_VAL, ((NSTO_A64_B_OPCODE_VAL | imm26) & NSTO_A64_IMM26_MASK) == imm26,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "imm26 <= NSTO_A64_IMM26_MAX_FWD,"
+      ],
+      "sha256": "4cf07160bf609210c52142c40436e945d58e4bcbd9384959c6b4c276655be1f2",
+      "signature": "pub proof fn lemma_a64_b_encoding_roundtrip(imm26: u32)",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_a64_trampoline_direct_target_and_brk_guard": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(body_offset as int) % 4 == 0, (slot_idx as int) * 8 + (((spec_u32_le(code, (slot_idx as int) * 8) as u32) & NSTO_A64_IMM26_MASK) as int) * 4 == body_offset as int, spec_u32_le(code, (slot_idx as int) * 8 + 4) == NSTO_A64_BRK0 as int, (body_offset as int) < code.len(),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_a64_trampoline_valid(code, slot_idx, body_offset, entry_count),"
+      ],
+      "sha256": "3700c1f1484e19073d02cc318153afc312efe11a1852635e427dc7b6765aae31",
+      "signature": "pub proof fn lemma_a64_trampoline_direct_target_and_brk_guard( code: Seq<u8>, slot_idx: u32, body_offset: u32, entry_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_base_slot_addr_in_region": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(r.base_addr as int) + (slot_idx as int) * 8 + 8 <= (r.base_addr as int) + (r.code_len as int), (r.base_addr as int) + (slot_idx as int) * 8 + 8 <= u64::MAX as int, forall|addr: int| #[trigger] spec_in_span_u64( addr, (r.base_addr as int) + (slot_idx as int) * 8, (r.base_addr as int) + (slot_idx as int) * 8 + 8, ) ==> spec_in_span_u64( addr, r.base_addr as int, (r.base_addr as int) + (r.code_len as int), ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_base_region_valid(r), slot_idx < r.entry_count,"
+      ],
+      "sha256": "c1663aa0e8469c8d9923d02d1126c397a8a7a541d66024d5ccd9347ef895ad7a",
+      "signature": "pub proof fn lemma_base_slot_addr_in_region(r: NstoBaseRegion, slot_idx: u32)",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_base_table_4k_page_disjoint": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_align_up_4k((a.base_addr as int) + (a.code_len as int)) <= b.base_addr as int || spec_align_up_4k((b.base_addr as int) + (b.code_len as int)) <= a.base_addr as int,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_base_region_valid(a), spec_base_region_valid(b), spec_base_regions_disjoint(a, b),"
+      ],
+      "sha256": "53e3f82aaef09b5088dfcbea3c29a6e193f8b6661ffc384b4eb900d4132f5f45",
+      "signature": "pub proof fn lemma_base_table_4k_page_disjoint(a: NstoBaseRegion, b: NstoBaseRegion)",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_hotswap_subsumption_reflexive": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nsto_hotswap_subsumes(entries, entries),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "15c92ec4a8fc86b6a9c3ad0fc482223d75fc68cb4c0a8a05fc6611f3226efa0e",
+      "signature": "pub proof fn lemma_hotswap_subsumption_reflexive(entries: Seq<NstoEntryRecord>)",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_hotswap_subsumption_transitive": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nsto_hotswap_subsumes(c_entries, a_entries),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nsto_hotswap_subsumes(c_entries, b_entries), spec_nsto_hotswap_subsumes(b_entries, a_entries),"
+      ],
+      "sha256": "f5b860ca8421eb0ac2fe48091c812ad67d5c17a85484363e54ae3fce8341b9cd",
+      "signature": "pub proof fn lemma_hotswap_subsumption_transitive( c_entries: Seq<NstoEntryRecord>, b_entries: Seq<NstoEntryRecord>, a_entries: Seq<NstoEntryRecord>, )",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_nsto_entries_increasing_pair_disjoint": {
+      "attributes": [],
+      "decreases": [
+        "j - i,"
+      ],
+      "ensures": [
+        "(entries[i].body_offset as int) + (entries[i].body_len as int) <= entries[j].body_offset as int,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "forall|k: int| 0 <= k < entries.len() ==> (#[trigger] entries[k]).body_len > 0u32, spec_nsto_entries_strictly_increasing(entries), 0 <= i < j < entries.len(),"
+      ],
+      "sha256": "25145fc78023eae51dfc51e8d2300a86b0a35b77d767d716fc4b5b5c6d097e5e",
+      "signature": "pub proof fn lemma_nsto_entries_increasing_pair_disjoint( entries: Seq<NstoEntryRecord>, i: int, j: int, )",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_nsto_layout_partition_disjoint": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "forall|addr: int| #[trigger] spec_in_span_u64(addr, 0, total_len as int) <==> ( spec_in_span_u64(addr, 0, NSTO_HEADER_BYTES as int) || spec_in_span_u64( addr, NSTO_HEADER_BYTES as int, spec_nsto_dep_table_end(dep_count as int), ) || spec_in_span_u64( addr, spec_nsto_dep_table_end(dep_count as int), spec_nsto_table_end(dep_count as int, entry_count as int), ) || spec_in_span_u64( addr, spec_nsto_table_end(dep_count as int, entry_count as int), code_offset as int, ) || spec_in_span_u64(addr, code_offset as int, total_len as int) ), forall|addr: int| !(spec_in_span_u64(addr, 0, spec_nsto_table_end(dep_count as int, entry_count as int)) && #[trigger] spec_in_span_u64(addr, code_offset as int, total_len as int)),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nsto_layout_valid(entry_count, dep_count, code_offset, code_len, total_len),"
+      ],
+      "sha256": "772d3b9cb27e12b948d6811f6403778b3127f57df9b325324c150036e1e53757",
+      "signature": "pub proof fn lemma_nsto_layout_partition_disjoint( entry_count: u32, dep_count: u32, code_offset: u64, code_len: u64, total_len: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_nsto_table_end_aligned16": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nsto_table_end(dep_count, entry_count) % 16 == 0, spec_align_up_16(spec_nsto_table_end(dep_count, entry_count)) == spec_nsto_table_end(dep_count, entry_count), spec_nsto_table_end(dep_count, entry_count) <= 266_288,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= dep_count <= NSTO_MAX_DEPS as int, 1 <= entry_count <= NSTO_MAX_ENTRIES as int,"
+      ],
+      "sha256": "cd4a46c0a3c2c06d1069cbafee963d9810d6213144443656d049829f04a1c07a",
+      "signature": "pub proof fn lemma_nsto_table_end_aligned16(dep_count: int, entry_count: int)",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_nsto_trampolines_and_bodies_disjoint": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_nsto_entries_pairwise_disjoint(entries), forall|addr: int, i: int| 0 <= i < entries.len() ==> !( #[trigger] spec_in_span_u64(addr, 0, tramp_end as int) && #[trigger] spec_in_span_u64( addr, entries[i].body_offset as int, (entries[i].body_offset as int) + (entries[i].body_len as int), ) ), forall|addr: int, i: int, j: int| 0 <= i < entries.len() && 0 <= j < entries.len() && i != j ==> !( #[trigger] spec_in_span_u64( addr, entries[i].body_offset as int, (entries[i].body_offset as int) + (entries[i].body_len as int), ) && #[trigger] spec_in_span_u64( addr, entries[j].body_offset as int, (entries[j].body_offset as int) + (entries[j].body_len as int), ) ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_nsto_entry_table_valid(entries, tramp_end, code_len, isa_wire_id),"
+      ],
+      "sha256": "567b993e0104d734c54264ffdfb72bbbdc1ab10192aacf71e082a0147f39e774",
+      "signature": "pub proof fn lemma_nsto_trampolines_and_bodies_disjoint( entries: Seq<NstoEntryRecord>, tramp_end: u64, code_len: u64, isa_wire_id: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::lemma_x86_trampoline_direct_target_and_no_indirect_gadget": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "code[(slot_idx as int) * 8] == NSTO_X86_JMP_REL32_OPCODE, code[(slot_idx as int) * 8] != NSTO_X86_INDIRECT_OPCODE, (slot_idx as int) * 8 + 5 + spec_u32_le(code, (slot_idx as int) * 8 + 1) == body_offset as int, 0 < spec_u32_le(code, (slot_idx as int) * 8 + 1), spec_u32_le(code, (slot_idx as int) * 8 + 1) <= NSTO_X86_MAX_FWD_REL32 as int, (body_offset as int) < code.len(),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_x86_trampoline_valid(code, slot_idx, body_offset, entry_count),"
+      ],
+      "sha256": "7a4eb0a8f80e5254a028ba346f11a4e6c7186bc88ba1eb53d5856f7f77ab4fb2",
+      "signature": "pub proof fn lemma_x86_trampoline_direct_target_and_no_indirect_gadget( code: Seq<u8>, slot_idx: u32, body_offset: u32, entry_count: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::parse_contract_id256": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Some(cid) => { (off as int) + 32 <= bytes@.len() && cid == spec_contract_id_at(bytes@, off as int) }, None => (off as int) + 32 > bytes@.len(), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1cec41a8d2ca9869dacbf84d173e8760258471f7a0c26c67a323189781d8053e",
+      "signature": "pub fn parse_contract_id256(bytes: &[u8], off: usize) -> Option<ContractId256>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::parse_nsto_entry_record": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures match res { Ok(rec) => { (off as int) + (NSTO_ENTRY_RECORD_BYTES as int) <= bytes@.len() && rec.contract_id == spec_contract_id_at(bytes@, off as int) && rec.slot_index as int == spec_u32_le(bytes@, (off as int) + 32) && rec.body_offset as int == spec_u32_le(bytes@, (off as int) + 36) && rec.body_len as int == spec_u32_le(bytes@, (off as int) + 40) && rec.stack_bound_bytes as int == spec_u32_le(bytes@, (off as int) + 44) && rec.cap_mask as int == spec_u64_le(bytes@, (off as int) + 48) && rec.reserved as int == spec_u64_le(bytes@, (off as int) + 56) }, Err(NstoCoreError::EntryOutOfBounds) => { (off as int) + (NSTO_ENTRY_RECORD_BYTES as int) > bytes@.len() }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0f0412a706491bf59a021c92393d96260ad86391f44039ef51eb944042fc0478",
+      "signature": "pub fn parse_nsto_entry_record(bytes: &[u8], off: usize) -> Result<NstoEntryRecord, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::parse_nsto_header": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_header_valid(bytes@), match res { Ok(hdr) => { spec_nsto_header_valid(bytes@) && hdr.version == NSTO_VERSION && hdr.flags == 0u32 && spec_nsto_isa_valid(hdr.isa_wire_id) && hdr.isa_wire_id as int == spec_u32_le(bytes@, 16) && hdr.entry_count as int == spec_u32_le(bytes@, 20) && hdr.dep_count as int == spec_u32_le(bytes@, 24) && hdr.trampoline_stride == NSTO_TRAMPOLINE_STRIDE && hdr.code_offset as int == spec_u64_le(bytes@, 32) && hdr.code_len as int == spec_u64_le(bytes@, 40) && hdr.table_end as int == spec_nsto_table_end(hdr.dep_count as int, hdr.entry_count as int) && hdr.trampoline_end as int == spec_nsto_trampoline_end(hdr.entry_count as int) && (hdr.code_offset as int) + (hdr.code_len as int) == bytes@.len() }, Err(_) => !spec_nsto_header_valid(bytes@), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "069b04741647ced696722aa8d720c228e76188ac3aa4028f53dc958ef1faea62",
+      "signature": "pub fn parse_nsto_header(bytes: &[u8]) -> Result<ValidatedNstoHeader, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::resolve_base_table_slot_addr": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => requires spec_base_table_disjoint_wx(regions@), ensures match res { Ok(addr) => { dep_idx < regions@.len() && slot_idx < regions@[dep_idx as int].entry_count && addr as int == (regions@[dep_idx as int].base_addr as int) + (slot_idx as int) * 8 && (addr as int) + 8 <= (regions@[dep_idx as int].base_addr as int) + (regions@[dep_idx as int].code_len as int) }, Err(NstoCoreError::InvalidBaseSlotIndex) => dep_idx >= regions@.len(), Err(NstoCoreError::InvalidEntrySlotIndex) => { dep_idx < regions@.len() && slot_idx >= regions@[dep_idx as int].entry_count }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "991858bd7857167f7d62fe91fd736e2f56dd6b0c365be946a03fb0fbfaf9a891",
+      "signature": "pub fn resolve_base_table_slot_addr( regions: &[NstoBaseRegion], dep_idx: usize, slot_idx: u32, ) -> Result<u64, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_a64_code_gap": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_a64_code_gap_valid(code@, start as int, end as int), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5388cc8ae700cf8abc43082b0cf962d130f7ad24c64e195451fca98f64888428",
+      "signature": "pub fn validate_a64_code_gap( code: &[u8], start: usize, end: usize, ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_a64_trampoline_b_imm26": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_a64_trampoline_valid(code@, slot_idx, body_offset, entry_count), match res { Ok(imm26) => { spec_a64_trampoline_valid(code@, slot_idx, body_offset, entry_count) && (slot_idx as int) * 8 + (imm26 as int) * 4 == body_offset as int && imm26 <= NSTO_A64_IMM26_MAX_FWD }, Err(_) => !spec_a64_trampoline_valid(code@, slot_idx, body_offset, entry_count), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6d5a4d3345edd5041569d6eefd3d86bff33144545692857233e28d4527f3b741",
+      "signature": "pub fn validate_a64_trampoline_b_imm26( code: &[u8], slot_idx: u32, body_offset: u32, entry_count: u32, ) -> Result<u32, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_base_region": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_base_region_valid(region), match res { Ok(end_addr) => { spec_base_region_valid(region) && end_addr as int == (region.base_addr as int) + (region.code_len as int) }, Err(_) => !spec_base_region_valid(region), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e1181206d95126e188d6b2eecedfe72e5b104be335c5c2bf97e18d1b86d3c062",
+      "signature": "pub fn validate_base_region(region: NstoBaseRegion) -> Result<u64, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_base_table_disjoint_wx": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_base_table_disjoint_wx(regions@), match res { Ok(()) => { spec_base_table_disjoint_wx(regions@) && (forall|i: int, j: int| #![trigger regions@[i], regions@[j]] 0 <= i < j < regions@.len() ==> ( spec_align_up_4k((regions@[i].base_addr as int) + (regions@[i].code_len as int)) <= regions@[j].base_addr as int || spec_align_up_4k((regions@[j].base_addr as int) + (regions@[j].code_len as int)) <= regions@[i].base_addr as int )) }, Err(_) => !spec_base_table_disjoint_wx(regions@), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a5e5412a5a9520a35f86ce8aa6c69b9d54d310f6fbc39ca8a85cf889cced93b1",
+      "signature": "pub fn validate_base_table_disjoint_wx( regions: &[NstoBaseRegion], ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_code_gaps": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => requires spec_nsto_entry_table_valid( entries@, (entries@.len() * (NSTO_TRAMPOLINE_STRIDE as int)) as u64, code@.len() as u64, isa_wire_id, ), ensures res.is_ok() ==> ({ let tramp_end = entries@.len() * (NSTO_TRAMPOLINE_STRIDE as int); let last_end = (entries@.last().body_offset as int) + (entries@.last().body_len as int); if isa_wire_id == NSTO_ISA_X86_64_BASELINE { spec_x86_code_gap_valid(code@, tramp_end, entries@[0].body_offset as int) && spec_x86_code_gap_valid(code@, last_end, code@.len() as int) && (forall|k: int, k1: int| 0 <= k && k1 == k + 1 && k1 < entries@.len() ==> spec_x86_code_gap_valid( code@, ((#[trigger] entries@[k]).body_offset as int) + (entries@[k].body_len as int), (#[trigger] entries@[k1]).body_offset as int, )) } else { spec_a64_code_gap_valid(code@, tramp_end, entries@[0].body_offset as int) && spec_a64_code_gap_valid(code@, last_end, code@.len() as int) && (forall|k: int, k1: int| 0 <= k && k1 == k + 1 && k1 < entries@.len() ==> spec_a64_code_gap_valid( code@, ((#[trigger] entries@[k]).body_offset as int) + (entries@[k].body_len as int), (#[trigger] entries@[k1]).body_offset as int, )) } }), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "92f243638e11ae1b8293f95501909dda248c628acf5e5f384acaf341211a59b8",
+      "signature": "pub fn validate_nsto_code_gaps( code: &[u8], entries: &[NstoEntryRecord], isa_wire_id: u32, ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_contract_ids_unique": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_contract_ids_unique(entries@), match res { Ok(()) => spec_nsto_contract_ids_unique(entries@), Err(NstoCoreError::DuplicateContractId) => !spec_nsto_contract_ids_unique(entries@), Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a1cfb2d2716fb38c5a55a1fa9e398b7971e7db6cb5670706602db6761ce658bc",
+      "signature": "pub fn validate_nsto_contract_ids_unique( entries: &[NstoEntryRecord], ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_entry_record": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_entry_valid( entry, idx, tramp_end, code_len, isa_wire_id, prev_end, ), match res { Ok(body_end) => { spec_nsto_entry_valid(entry, idx, tramp_end, code_len, isa_wire_id, prev_end) && body_end as int == (entry.body_offset as int) + (entry.body_len as int) && body_end <= code_len }, Err(_) => !spec_nsto_entry_valid( entry, idx, tramp_end, code_len, isa_wire_id, prev_end, ), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d6fb68760f5a9a95cd1ace8a5322e0679549e5146b8acb290d4a57910f7cd5a0",
+      "signature": "pub fn validate_nsto_entry_record( entry: NstoEntryRecord, idx: u32, tramp_end: u64, code_len: u64, isa_wire_id: u32, prev_end: u64, ) -> Result<u64, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_entry_table": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_entry_table_valid(entries@, tramp_end, code_len, isa_wire_id), match res { Ok(last_end) => { spec_nsto_entry_table_valid(entries@, tramp_end, code_len, isa_wire_id) && spec_nsto_entries_pairwise_disjoint(entries@) && last_end as int == (entries@.last().body_offset as int) + (entries@.last().body_len as int) && last_end <= code_len && (code_len as int) - (last_end as int) <= NSTO_MAX_GAP_BYTES as int }, Err(_) => !spec_nsto_entry_table_valid(entries@, tramp_end, code_len, isa_wire_id), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5c6958b1c9ca0f961ca319ba984fb16b712c9d0740974e2be566d933ef8e8778",
+      "signature": "pub fn validate_nsto_entry_table( entries: &[NstoEntryRecord], tramp_end: u64, code_len: u64, isa_wire_id: u32, ) -> Result<u64, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_layout_bounds": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_layout_valid( entry_count, dep_count, code_offset, code_len, total_len, ), match res { Ok(layout) => { spec_nsto_layout_valid(entry_count, dep_count, code_offset, code_len, total_len) && layout.dep_table_offset == NSTO_HEADER_BYTES as u64 && layout.dep_table_end as int == spec_nsto_dep_table_end(dep_count as int) && layout.entry_table_offset == layout.dep_table_end && layout.table_end as int == spec_nsto_table_end(dep_count as int, entry_count as int) && layout.code_offset == code_offset && (layout.code_offset as int) % (NSTO_CODE_ALIGN as int) == 0 && layout.code_len == code_len && layout.trampoline_end as int == spec_nsto_trampoline_end(entry_count as int) && layout.total_len == total_len }, Err(NstoCoreError::ZeroEntries) => entry_count == 0u32, Err(NstoCoreError::EntryCountExceedsMax) => entry_count > NSTO_MAX_ENTRIES, Err(NstoCoreError::DepCountExceedsMax) => dep_count > NSTO_MAX_DEPS, Err(NstoCoreError::CodeOffsetMismatch) => { 1 <= entry_count && entry_count <= NSTO_MAX_ENTRIES && dep_count <= NSTO_MAX_DEPS && (code_offset as int) != spec_align_up_16(spec_nsto_table_end(dep_count as int, entry_count as int)) }, Err(NstoCoreError::CodeTooShortForTrampolines) => { (code_len as int) < spec_nsto_trampoline_end(entry_count as int) }, Err(NstoCoreError::LayoutOverflow) => { (code_offset as int) + (code_len as int) > u64::MAX as int }, Err(NstoCoreError::TotalLenMismatch) => { (code_offset as int) + (code_len as int) <= u64::MAX as int && (code_offset as int) + (code_len as int) != total_len as int }, Err(_) => false, }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ac74b36c3204d9787f43611956369f45940fa3ccc06c30805459ab98fbf73915",
+      "signature": "pub fn validate_nsto_layout_bounds( entry_count: u32, dep_count: u32, code_offset: u64, code_len: u64, total_len: u64, ) -> Result<ValidatedNstoLayout, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_trampolines": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( 1 <= entries@.len() && entries@.len() <= NSTO_MAX_ENTRIES as int && spec_nsto_isa_valid(isa_wire_id) && (forall|i: int| 0 <= i < entries@.len() ==> ( if isa_wire_id == NSTO_ISA_X86_64_BASELINE { spec_x86_trampoline_valid( code@, i as u32, (#[trigger] entries@[i]).body_offset, entries@.len() as u32, ) } else { spec_a64_trampoline_valid( code@, i as u32, (#[trigger] entries@[i]).body_offset, entries@.len() as u32, ) } )) ), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "38a492bac2ddbe631ea429b06261a486f6b562e00f6df1ca3ebb049db74ff30b",
+      "signature": "pub fn validate_nsto_trampolines( code: &[u8], entries: &[NstoEntryRecord], isa_wire_id: u32, ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_nsto_zero_padding_gap": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( start <= end && end <= bytes@.len() && (forall|k: int| start as int <= k < end as int ==> bytes@[k] == 0u8) ), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9e583706c1a60d4c2f4b10d1b5a00cb882bfd2c9e6980d7fe15c5548176416a9",
+      "signature": "pub fn validate_nsto_zero_padding_gap( bytes: &[u8], start: usize, end: usize, ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_x86_code_gap": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_x86_code_gap_valid(code@, start as int, end as int), ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "82e121c795abc4fda0a218d17a65f44c38751a570f3f57053cf016a9c602baef",
+      "signature": "pub fn validate_x86_code_gap( code: &[u8], start: usize, end: usize, ) -> Result<(), NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
+    "lib::store_link_core::validate_x86_trampoline_jmp_rel32": {
+      "attributes": [
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_x86_trampoline_valid(code@, slot_idx, body_offset, entry_count), match res { Ok(rel32) => { spec_x86_trampoline_valid(code@, slot_idx, body_offset, entry_count) && (slot_idx as int) * 8 + 5 + (rel32 as int) == body_offset as int && code@[(slot_idx as int) * 8] == NSTO_X86_JMP_REL32_OPCODE && code@[(slot_idx as int) * 8] != NSTO_X86_INDIRECT_OPCODE }, Err(_) => !spec_x86_trampoline_valid(code@, slot_idx, body_offset, entry_count), }, ) )]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "200ed7d6e161e22b240c8016b62848b8ab527c308bbf5a61d2f05bd155c9d9c6",
+      "signature": "pub fn validate_x86_trampoline_jmp_rel32( code: &[u8], slot_idx: u32, body_offset: u32, entry_count: u32, ) -> Result<u32, NstoCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
+    },
     "lib::wx_hotswap_core::lemma_wx_hotswap_monotone_generation": {
       "attributes": [],
       "decreases": [],

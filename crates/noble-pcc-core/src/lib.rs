@@ -6,7 +6,7 @@ pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
     admission_core, elf64_loader, extent_math, interval_math, linked_window_core, nld1_nfat_core,
-    npkg_header_core, wx_hotswap_core,
+    npkg_header_core, store_link_core, wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
@@ -31,6 +31,7 @@ pub mod nld1_nfat_core;
 pub mod npkg_header_core;
 pub mod pvh_pt_audit;
 pub mod sip_loader;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/store_link_core.rs"] pub mod store_link_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"]
 pub mod wx_hotswap_core;
 #[cfg(test)]
@@ -1488,5 +1489,192 @@ mod tests {
         let mut zero_slices = nfat;
         zero_slices[8..12].copy_from_slice(&0u32.to_le_bytes());
         assert_eq!(parse_nfat_header(&zero_slices), Err(NfatCoreError::ZeroSlices));
+    }
+
+    #[test]
+    fn store_link_core_nsto_header_trampolines_base_table_and_hotswap_subsumption() {
+        use crate::store_link_core::{
+            align_up_16_u64, check_nsto_hotswap_subsumption, parse_nsto_entry_record,
+            parse_nsto_header, resolve_base_table_slot_addr, validate_a64_trampoline_b_imm26,
+            validate_base_table_disjoint_wx, validate_nsto_code_gaps,
+            validate_nsto_contract_ids_unique, validate_nsto_entry_record,
+            validate_nsto_entry_table, validate_nsto_layout_bounds, validate_nsto_trampolines,
+            validate_x86_trampoline_jmp_rel32, ContractId256, NstoBaseRegion, NstoCoreError,
+            NstoEntryRecord, NSTO_A64_BRK0, NSTO_A64_B_OPCODE_VAL, NSTO_A64_NOP,
+            NSTO_HEADER_BYTES, NSTO_ISA_AARCH64_NEON, NSTO_ISA_X86_64_BASELINE, NSTO_MAGIC,
+            NSTO_MAX_ENTRIES, NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION, NSTO_X86_INT3,
+            NSTO_X86_JMP_REL32_OPCODE,
+        };
+
+        assert_eq!(align_up_16_u64(48), Ok(48));
+        assert_eq!(align_up_16_u64(49), Ok(64));
+        assert_eq!(align_up_16_u64(u64::MAX), Err(NstoCoreError::LayoutOverflow));
+
+        // Build a minimal 2-entry x86-64 NSTO buffer (dep_count = 0, entry_count = 2)
+        // table_end = 48 + 0 + 128 = 176 (16B aligned). tramp_end = 16.
+        // body 0 at 16 (len 4), 12 bytes INT3 gap, body 1 at 32 (len 5), 0 tail -> code_len = 37.
+        let mut buf = [0u8; 176 + 37];
+        buf[0..8].copy_from_slice(&NSTO_MAGIC);
+        buf[8..12].copy_from_slice(&NSTO_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&NSTO_ISA_X86_64_BASELINE.to_le_bytes());
+        buf[20..24].copy_from_slice(&2u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&0u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&NSTO_TRAMPOLINE_STRIDE.to_le_bytes());
+        buf[32..40].copy_from_slice(&176u64.to_le_bytes());
+        buf[40..48].copy_from_slice(&37u64.to_le_bytes());
+
+        // Entry 0 at 48
+        buf[48..56].copy_from_slice(&1u64.to_le_bytes());
+        buf[48 + 32..48 + 36].copy_from_slice(&0u32.to_le_bytes());
+        buf[48 + 36..48 + 40].copy_from_slice(&16u32.to_le_bytes());
+        buf[48 + 40..48 + 44].copy_from_slice(&4u32.to_le_bytes());
+        buf[48 + 44..48 + 48].copy_from_slice(&128u32.to_le_bytes());
+        buf[48 + 48..48 + 56].copy_from_slice(&0b0111u64.to_le_bytes());
+
+        // Entry 1 at 112
+        buf[112..120].copy_from_slice(&2u64.to_le_bytes());
+        buf[112 + 32..112 + 36].copy_from_slice(&1u32.to_le_bytes());
+        buf[112 + 36..112 + 40].copy_from_slice(&32u32.to_le_bytes());
+        buf[112 + 40..112 + 44].copy_from_slice(&5u32.to_le_bytes());
+        buf[112 + 44..112 + 48].copy_from_slice(&64u32.to_le_bytes());
+        buf[112 + 48..112 + 56].copy_from_slice(&0b0011u64.to_le_bytes());
+
+        // Code image at 176:
+        // Slot 0 (off 0): jmp rel32 to 16 => rel32 = 16 - 5 = 11
+        buf[176] = NSTO_X86_JMP_REL32_OPCODE;
+        buf[177..181].copy_from_slice(&11u32.to_le_bytes());
+        buf[181..184].copy_from_slice(&[NSTO_X86_INT3; 3]);
+        // Slot 1 (off 8): jmp rel32 to 32 => rel32 = 32 - 13 = 19
+        buf[184] = NSTO_X86_JMP_REL32_OPCODE;
+        buf[185..189].copy_from_slice(&19u32.to_le_bytes());
+        buf[189..192].copy_from_slice(&[NSTO_X86_INT3; 3]);
+        // Body 0 [16..20), gap [20..32) = INT3, Body 1 [32..37)
+        buf[176 + 16..176 + 20].copy_from_slice(&[0x8D, 0x04, 0x37, 0xC3]);
+        buf[176 + 20..176 + 32].fill(NSTO_X86_INT3);
+        buf[176 + 32..176 + 37].copy_from_slice(&[0x89, 0xF8, 0x29, 0xF0, 0xC3]);
+
+        let hdr = parse_nsto_header(&buf).expect("valid NSTO header");
+        assert_eq!(hdr.entry_count, 2);
+        assert_eq!(hdr.table_end, 176);
+        assert_eq!(hdr.trampoline_end, 16);
+        assert!(validate_nsto_layout_bounds(2, 0, 176, 37, (176 + 37) as u64).is_ok());
+
+        let e0 = parse_nsto_entry_record(&buf, NSTO_HEADER_BYTES).expect("e0");
+        let e1 = parse_nsto_entry_record(&buf, NSTO_HEADER_BYTES + 64).expect("e1");
+        assert_eq!(
+            validate_nsto_entry_record(e0, 0, 16, 37, NSTO_ISA_X86_64_BASELINE, 16),
+            Ok(20)
+        );
+        let entries = [e0, e1];
+        assert_eq!(
+            validate_nsto_entry_table(&entries, 16, 37, NSTO_ISA_X86_64_BASELINE),
+            Ok(37)
+        );
+        assert_eq!(validate_nsto_contract_ids_unique(&entries), Ok(()));
+        let code = &buf[176..];
+        assert_eq!(validate_x86_trampoline_jmp_rel32(code, 0, 16, 2), Ok(11));
+        assert_eq!(validate_x86_trampoline_jmp_rel32(code, 1, 32, 2), Ok(19));
+        assert_eq!(validate_nsto_trampolines(code, &entries, NSTO_ISA_X86_64_BASELINE), Ok(()));
+        assert_eq!(validate_nsto_code_gaps(code, &entries, NSTO_ISA_X86_64_BASELINE), Ok(()));
+
+        // AArch64 trampoline + gap verification
+        let mut a64_code = [0u8; 24];
+        // Slot 0 -> body_offset 16 (delta = 16 -> imm26 = 4)
+        a64_code[0..4].copy_from_slice(&(NSTO_A64_B_OPCODE_VAL | 4u32).to_le_bytes());
+        a64_code[4..8].copy_from_slice(&NSTO_A64_BRK0.to_le_bytes());
+        // Leading gap [8..16) = 2x NOP
+        a64_code[8..12].copy_from_slice(&NSTO_A64_NOP.to_le_bytes());
+        a64_code[12..16].copy_from_slice(&NSTO_A64_NOP.to_le_bytes());
+        // Body [16..24)
+        a64_code[16..24].copy_from_slice(&[0x00, 0x00, 0x01, 0x0B, 0xC0, 0x03, 0x5F, 0xD6]);
+        assert_eq!(validate_a64_trampoline_b_imm26(&a64_code, 0, 16, 1), Ok(4));
+        let a64_e = [NstoEntryRecord {
+            contract_id: ContractId256 { w0: 9, w1: 0, w2: 0, w3: 0 },
+            slot_index: 0,
+            body_offset: 16,
+            body_len: 8,
+            stack_bound_bytes: 32,
+            cap_mask: 1,
+            reserved: 0,
+        }];
+        assert_eq!(
+            validate_nsto_entry_table(&a64_e, 8, 24, NSTO_ISA_AARCH64_NEON),
+            Ok(24)
+        );
+        assert_eq!(validate_nsto_code_gaps(&a64_code, &a64_e, NSTO_ISA_AARCH64_NEON), Ok(()));
+
+        // Base table W^X disjointness & slot resolution
+        let regions = [
+            NstoBaseRegion { base_addr: 0x10_0000, code_len: 37, entry_count: 2 },
+            NstoBaseRegion { base_addr: 0x10_1000, code_len: 24, entry_count: 1 },
+        ];
+        assert_eq!(validate_base_table_disjoint_wx(&regions), Ok(()));
+        assert_eq!(resolve_base_table_slot_addr(&regions, 0, 1), Ok(0x10_0008));
+        assert_eq!(
+            resolve_base_table_slot_addr(&regions, 0, 2),
+            Err(NstoCoreError::InvalidEntrySlotIndex)
+        );
+        let overlap_regions = [
+            NstoBaseRegion { base_addr: 0x10_0000, code_len: 5000, entry_count: 2 },
+            NstoBaseRegion { base_addr: 0x10_1000, code_len: 24, entry_count: 1 },
+        ];
+        assert_eq!(
+            validate_base_table_disjoint_wx(&overlap_regions),
+            Err(NstoCoreError::BaseRegionsOverlap)
+        );
+
+        // Hot-swap monotone subsumption with shifted body_offset + tightened caps/stack
+        let upgraded = [
+            NstoEntryRecord {
+                contract_id: e0.contract_id,
+                slot_index: 0,
+                body_offset: 96,
+                body_len: 12,
+                stack_bound_bytes: 64,
+                cap_mask: 0b0011,
+                reserved: 0,
+            },
+            NstoEntryRecord {
+                contract_id: e1.contract_id,
+                slot_index: 1,
+                body_offset: 112,
+                body_len: 12,
+                stack_bound_bytes: 64,
+                cap_mask: 0b0001,
+                reserved: 0,
+            },
+            NstoEntryRecord {
+                contract_id: ContractId256 { w0: 3, w1: 0, w2: 0, w3: 0 },
+                slot_index: 2,
+                body_offset: 128,
+                body_len: 8,
+                stack_bound_bytes: 32,
+                cap_mask: 0b0001,
+                reserved: 0,
+            },
+        ];
+        assert_eq!(check_nsto_hotswap_subsumption(&upgraded, &entries), Ok(()));
+        // Reject cap escalation, stack widening, contract mismatch, entry count shrink, > max entries
+        let bad_cap = [
+            NstoEntryRecord {
+                contract_id: e0.contract_id,
+                slot_index: 0,
+                body_offset: 96,
+                body_len: 12,
+                stack_bound_bytes: 64,
+                cap_mask: 0b1111,
+                reserved: 0,
+            },
+            e1,
+        ];
+        assert_eq!(
+            check_nsto_hotswap_subsumption(&bad_cap, &entries),
+            Err(NstoCoreError::HotswapCapEscalation)
+        );
+        assert_eq!(
+            validate_nsto_layout_bounds(NSTO_MAX_ENTRIES + 1, 0, 0, 0, 0),
+            Err(NstoCoreError::EntryCountExceedsMax)
+        );
     }
 }
