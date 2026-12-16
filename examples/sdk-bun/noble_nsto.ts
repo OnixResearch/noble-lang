@@ -31,7 +31,7 @@ export const NSTO_MAX_ENTRIES = 4096;
 export const NSTO_MAX_DEPS = 64;
 export const NSTO_MAX_BASE_SLOTS = 64;
 export const NSTO_MAX_GAP_BYTES = 15;
-export const NSTO_MAX_FILE_BYTES = 256 * 1024 * 1024;
+export const NSTO_MAX_FILE_BYTES = 64 * 1024 * 1024;
 export const NSTO_PAGE_SIZE = 4096;
 
 export const NSTO_ISA_X86_64_BASELINE = 3;
@@ -44,7 +44,7 @@ export const NSTO_ISA_WIRE_ID_TO_NAME: Record<number, string> = {
 
 const TEXT_ENCODER = new TextEncoder();
 export const NSTO_CODE_BLAKE3_DOMAIN = TEXT_ENCODER.encode("noble-nsto-code/v1\0");
-export const NSTO_TABLE_BLAKE3_DOMAIN = TEXT_ENCODER.encode("noble-nsto-table/v1\0");
+export const NSTO_TABLE_BLAKE3_DOMAIN = TEXT_ENCODER.encode("noble-nsto-base-table/v1\0");
 
 const U64_MAX = 0xffffffffffffffffn;
 
@@ -359,6 +359,19 @@ export function parseAndVerifyNsto(input: Uint8Array): VerifiedNstoArtifact {
   const tableEnd = entriesOffset + entryCount * NSTO_ENTRY_RECORD_SIZE;
   const expectedCodeOffset = alignUp16(tableEnd);
 
+  if (
+    codeOffsetBig > BigInt(tableEnd) &&
+    codeOffsetBig <= BigInt(totalLen) &&
+    codeOffsetBig % BigInt(NSTO_CODE_ALIGN) === 0n &&
+    codeOffsetBig + codeLenBig === BigInt(totalLen)
+  ) {
+    const co = Number(codeOffsetBig);
+    for (let i = tableEnd; i < co; i++) {
+      if (raw[i] !== 0) {
+        throw new NstoError("E_NSTO_DIRTY_HEADER_GAP", "non-zero byte in header padding gap");
+      }
+    }
+  }
   if (codeOffsetBig !== BigInt(expectedCodeOffset)) {
     throw new NstoError(
       "E_NSTO_BAD_CODE_OFFSET",
@@ -615,20 +628,24 @@ const MAP_ANONYMOUS = 0x20;
 
 let cachedLibc: ReturnType<typeof dlopen> | null = null;
 
+export function isMmapFailedAddress(raw: bigint): boolean {
+  return raw === 0n || raw === U64_MAX;
+}
+
 function getLibcSyscalls() {
   if (!cachedLibc) {
     // Obtain ONLY libc's mmap/mprotect/munmap wrappers — NEVER dlopen any user artifact.
     cachedLibc = dlopen("libc.so.6", {
       mmap: {
         args: [FFIType.ptr, FFIType.u64, FFIType.i32, FFIType.i32, FFIType.i32, FFIType.i64],
-        returns: FFIType.ptr,
+        returns: FFIType.u64,
       },
       mprotect: {
-        args: [FFIType.ptr, FFIType.u64, FFIType.i32],
+        args: [FFIType.u64, FFIType.u64, FFIType.i32],
         returns: FFIType.i32,
       },
       munmap: {
-        args: [FFIType.ptr, FFIType.u64],
+        args: [FFIType.u64, FFIType.u64],
         returns: FFIType.i32,
       },
     });
@@ -638,6 +655,7 @@ function getLibcSyscalls() {
 
 class MappedNstoImage {
   readonly baseAddr: number;
+  readonly rawAddr: bigint;
   readonly mapSize: number;
   private closed = false;
 
@@ -647,25 +665,45 @@ class MappedNstoImage {
     const libc = getLibcSyscalls();
 
     // Step 1: Allocate anonymous RW pages (NEVER RWX, ZERO temp files).
-    const mapped = libc.symbols.mmap(
-      0,
-      BigInt(mapSize),
-      PROT_READ | PROT_WRITE,
-      MAP_PRIVATE | MAP_ANONYMOUS,
-      -1,
-      0n
-    ) as number;
-    if (!mapped || mapped === -1) {
+    // Use FFIType.u64 / BigInt so MAP_FAILED ((void*)-1 == 0xffffffffffffffffn) is detected accurately.
+    const raw = BigInt(
+      libc.symbols.mmap(
+        0,
+        BigInt(mapSize),
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE | MAP_ANONYMOUS,
+        -1,
+        0n
+      ) as bigint | number
+    );
+    if (isMmapFailedAddress(raw)) {
       throw new NstoError("E_NSTO_MMAP_FAILED", "libc mmap(PROT_READ|PROT_WRITE) failed");
     }
+    if (raw % BigInt(NSTO_PAGE_SIZE) !== 0n) {
+      libc.symbols.munmap(raw, BigInt(mapSize));
+      throw new NstoError(
+        "E_NSTO_UNALIGNED_BASE",
+        `libc mmap returned non-4KiB-aligned address 0x${raw.toString(16)}`
+      );
+    }
+    if (raw > BigInt(Number.MAX_SAFE_INTEGER)) {
+      libc.symbols.munmap(raw, BigInt(mapSize));
+      throw new NstoError(
+        "E_NSTO_MMAP_FAILED",
+        `libc mmap returned address 0x${raw.toString(16)} outside JS safe integer range`
+      );
+    }
 
-    const view = new Uint8Array(toArrayBuffer(mapped, 0, mapSize));
+    const mapped = Number(raw);
+    const view = new Uint8Array(
+      toArrayBuffer(mapped as unknown as ReturnType<typeof ptr>, 0, mapSize)
+    );
     view.set(rx, 0);
 
     // Step 2: Seal strictly to RX (`PROT_READ | PROT_EXEC`).
-    const rc = libc.symbols.mprotect(mapped, BigInt(mapSize), PROT_READ | PROT_EXEC) as number;
+    const rc = libc.symbols.mprotect(raw, BigInt(mapSize), PROT_READ | PROT_EXEC) as number;
     if (rc !== 0) {
-      libc.symbols.munmap(mapped, BigInt(mapSize));
+      libc.symbols.munmap(raw, BigInt(mapSize));
       throw new NstoError(
         "E_NSTO_MPROTECT_FAILED",
         `mprotect(PROT_READ|PROT_EXEC) failed (rc=${rc})`
@@ -673,13 +711,14 @@ class MappedNstoImage {
     }
 
     this.baseAddr = mapped;
+    this.rawAddr = raw;
     this.mapSize = mapSize;
   }
 
   close(): void {
     if (!this.closed) {
       const libc = getLibcSyscalls();
-      libc.symbols.munmap(this.baseAddr, BigInt(this.mapSize));
+      libc.symbols.munmap(this.rawAddr, BigInt(this.mapSize));
       this.closed = true;
     }
   }
@@ -688,6 +727,7 @@ class MappedNstoImage {
 interface BaseTableSlot {
   artifact: VerifiedNstoArtifact;
   baseAddr: number;
+  generation: bigint;
   mapped: MappedNstoImage | null;
 }
 
@@ -712,17 +752,25 @@ export class ArtifactBaseTable {
     }
   }
 
-  private checkDisjoint(baseAddr: number, codeLen: number, ignoreIdx = -1): void {
+  private checkDisjoint(baseAddr: number, codeLen: number): void {
     if (!Number.isSafeInteger(baseAddr) || baseAddr <= 0) {
       throw new NstoError("E_NSTO_INVALID_BASE_ADDR", `invalid baseAddr ${baseAddr}`);
     }
-    const newEnd = BigInt(baseAddr) + BigInt(codeLen);
+    if (baseAddr % NSTO_PAGE_SIZE !== 0) {
+      throw new NstoError(
+        "E_NSTO_UNALIGNED_BASE",
+        `baseAddr 0x${baseAddr.toString(16)} is not ${NSTO_PAGE_SIZE}-byte page aligned`
+      );
+    }
+    if (codeLen <= 0) {
+      throw new NstoError("E_NSTO_INVALID_BASE_ADDR", `invalid codeLen ${codeLen}`);
+    }
+    const newStart = BigInt(baseAddr);
+    const newEnd = newStart + BigInt(codeLen);
     if (newEnd > U64_MAX) {
       throw new NstoError("E_NSTO_INVALID_BASE_ADDR", "base range overflows u64");
     }
-    const newStart = BigInt(baseAddr);
     for (let i = 0; i < this.slots.length; i++) {
-      if (i === ignoreIdx) continue;
       const sStart = BigInt(this.slots[i].baseAddr);
       const sEnd = sStart + BigInt(this.slots[i].artifact.codeLen);
       if (newStart < sEnd && sStart < newEnd) {
@@ -757,11 +805,11 @@ export class ArtifactBaseTable {
         mapped.close();
         throw err;
       }
-      this.slots.push({ artifact: art, baseAddr: mapped.baseAddr, mapped });
+      this.slots.push({ artifact: art, baseAddr: mapped.baseAddr, generation: 1n, mapped });
     } else {
       const baseAddr = opts.syntheticBaseAddr ?? 0x10000000 + this.slots.length * 0x01000000;
       this.checkDisjoint(baseAddr, art.codeLen);
-      this.slots.push({ artifact: art, baseAddr, mapped: null });
+      this.slots.push({ artifact: art, baseAddr, generation: 1n, mapped: null });
     }
     return this.slots.length - 1;
   }
@@ -780,6 +828,14 @@ export class ArtifactBaseTable {
       throw new NstoError("E_NSTO_BAD_DEP_INDEX", `depIdx ${depIdx} out of bounds`);
     }
     return this.slots[depIdx].baseAddr;
+  }
+
+  getGeneration(depIdx: number): bigint {
+    this.assertOpen();
+    if (depIdx < 0 || depIdx >= this.slots.length) {
+      throw new NstoError("E_NSTO_BAD_DEP_INDEX", `depIdx ${depIdx} out of bounds`);
+    }
+    return this.slots[depIdx].generation;
   }
 
   resolveSlotOffset(depIdx: number, slotIdx: number): number {
@@ -831,12 +887,18 @@ export class ArtifactBaseTable {
     // 2. Enforce monotone hot-swap subsumption `c_new <= c_old` BEFORE any mmap!
     checkNstoHotswapSubsumption(oldSlot.artifact, newArt);
 
-    // 3. Map new RX image and atomically swap base pointer.
+    if (oldSlot.generation === U64_MAX) {
+      throw new NstoError("E_NSTO_GENERATION_OVERFLOW", "slot generation overflows u64");
+    }
+    const nextGen = oldSlot.generation + 1n;
+
+    // 3. Map new RX image and enforce 4 KiB alignment + pairwise disjointness against ALL
+    //    active slots INCLUDING the retiring slot before swapping the base pointer.
     if (this.liveMmap) {
       const newMapped = new MappedNstoImage(newArt);
       this.mmapAllocCount += 1;
       try {
-        this.checkDisjoint(newMapped.baseAddr, newArt.codeLen, depIdx);
+        this.checkDisjoint(newMapped.baseAddr, newArt.codeLen);
       } catch (err) {
         newMapped.close();
         throw err;
@@ -845,6 +907,7 @@ export class ArtifactBaseTable {
       this.slots[depIdx] = {
         artifact: newArt,
         baseAddr: newMapped.baseAddr,
+        generation: nextGen,
         mapped: newMapped,
       };
       if (oldMapped) {
@@ -852,8 +915,13 @@ export class ArtifactBaseTable {
       }
     } else {
       const newBase = opts.syntheticBaseAddr ?? oldSlot.baseAddr + 0x00100000;
-      this.checkDisjoint(newBase, newArt.codeLen, depIdx);
-      this.slots[depIdx] = { artifact: newArt, baseAddr: newBase, mapped: null };
+      this.checkDisjoint(newBase, newArt.codeLen);
+      this.slots[depIdx] = {
+        artifact: newArt,
+        baseAddr: newBase,
+        generation: nextGen,
+        mapped: null,
+      };
     }
 
     this.hotswapCount += 1;
@@ -862,21 +930,31 @@ export class ArtifactBaseTable {
 
   tableBlake3(): Uint8Array {
     this.assertOpen();
-    const total = NSTO_TABLE_BLAKE3_DOMAIN.length + 4 + this.slots.length * 72;
+    const total = NSTO_TABLE_BLAKE3_DOMAIN.length + 4 + this.slots.length * 100;
     const buf = new Uint8Array(total);
     const dv = new DataView(buf.buffer);
     buf.set(NSTO_TABLE_BLAKE3_DOMAIN, 0);
     let off = NSTO_TABLE_BLAKE3_DOMAIN.length;
     dv.setUint32(off, this.slots.length, true);
     off += 4;
-    for (const slot of this.slots) {
+    for (let depIdx = 0; depIdx < this.slots.length; depIdx++) {
+      const slot = this.slots[depIdx];
+      dv.setUint32(off, depIdx, true);
+      off += 4;
+      dv.setBigUint64(off, BigInt(slot.baseAddr), true);
+      off += 8;
+      dv.setBigUint64(off, BigInt(slot.artifact.codeLen), true);
+      off += 8;
+      dv.setUint32(off, slot.artifact.entryCount, true);
+      off += 4;
+      dv.setUint32(off, slot.artifact.isaWireId, true);
+      off += 4;
+      dv.setBigUint64(off, slot.generation, true);
+      off += 8;
       buf.set(slot.artifact.artifactBlake3, off);
       off += 32;
       buf.set(slot.artifact.codeBlake3, off);
       off += 32;
-      dv.setUint32(off, slot.artifact.isaWireId, true);
-      dv.setUint32(off + 4, slot.artifact.entryCount, true);
-      off += 8;
     }
     return blake3_256(buf);
   }

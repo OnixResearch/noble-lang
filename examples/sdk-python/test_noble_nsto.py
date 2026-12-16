@@ -1,12 +1,14 @@
 """Tests & Canonical Conformance Runner for Zero-`dlopen` Python `NSTO` v1 SDK.
 
 Covers:
-1. All 30 canonical vectors in `tests/nsto-conformance-v1/conformance_vectors.json` (`0` divergences).
+1. All 40 canonical vectors in `tests/nsto-conformance-v1/conformance_vectors.json` (`0` divergences).
 2. Live zero-`dlopen` / zero-`ld.so` anonymous W^X `mmap(RW -> RX)` execution on Linux x86-64 via
    `ctypes.CFUNCTYPE(ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32)(base_addr + slot_idx * 8)`.
 3. Live zero-rebuild atomic hot-swap (`v1 -> v2` with shifted `body_offset`, tighter caps/stack,
    and appended slot 2), proving fail-closed rejection BEFORE any `mmap` on cap escalation,
    stack widening, contract mismatch, entry shrink, indirect gadgets, and 1-bit body tamper.
+4. 4 KiB page alignment, pairwise VA disjointness (including retiring slot on hot-swap),
+   and canonical `table_blake3` golden digest parity across Python, Bun, Go, and Rust.
 """
 
 from __future__ import annotations
@@ -57,7 +59,7 @@ class TestNstoConformanceAndLiveNoDlopen(unittest.TestCase):
         self.assertEqual(suite["schema"], EXPECTED_SCHEMA)
         self.assertEqual(suite["known_divergences"], [])
         self.assertLess(suite["fixtures_total_bytes"], 16 * 1024)
-        self.assertGreaterEqual(len(suite["vectors"]), 22)
+        self.assertEqual(len(suite["vectors"]), 40)
 
         executed = 0
         for vec in suite["vectors"]:
@@ -129,7 +131,7 @@ class TestNstoConformanceAndLiveNoDlopen(unittest.TestCase):
             executed += 1
 
         self.assertEqual(executed, len(suite["vectors"]))
-        self.assertGreaterEqual(executed, 22)
+        self.assertEqual(executed, 40)
 
     @unittest.skipUnless(
         platform.system() == "Linux" and platform.machine().lower() in ("x86_64", "amd64"),
@@ -252,25 +254,74 @@ class TestNstoConformanceAndLiveNoDlopen(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "E_NSTO_HOTSWAP_ENTRY_SHRINK")
             self.assertEqual(tbl.mmap_alloc_count, 2)
 
-    def test_base_table_bounds_and_disjointness(self) -> None:
+    def test_base_table_bounds_alignment_and_disjointness(self) -> None:
         v1_bytes = (SUITE_ROOT / "fixtures" / "x86_64_v1.nsto").read_bytes()
+        v2_bytes = (SUITE_ROOT / "fixtures" / "x86_64_v2_hotswap.nsto").read_bytes()
         with nsto.ArtifactBaseTable(live_mmap=False) as tbl:
+            # Non-4KiB-aligned base address rejected fail-closed.
+            with self.assertRaises(nsto.NstoError) as ctx:
+                tbl.register_artifact(v1_bytes, synthetic_base_addr=0x1000_0080)
+            self.assertEqual(ctx.exception.code, "E_NSTO_UNALIGNED_BASE")
+            self.assertEqual(tbl.artifact_count, 0)
+
             d0 = tbl.register_artifact(v1_bytes, synthetic_base_addr=0x2000_0000)
             self.assertEqual(d0, 0)
-            # Overlapping range rejected fail-closed.
+            self.assertEqual(tbl.get_generation(d0), 1)
+
+            # Non-4KiB-aligned overlapping address rejected for alignment first.
             with self.assertRaises(nsto.NstoError) as ctx:
                 tbl.register_artifact(v1_bytes, synthetic_base_addr=0x2000_0010)
+            self.assertEqual(ctx.exception.code, "E_NSTO_UNALIGNED_BASE")
+
+            # 4KiB-aligned overlapping VA range rejected fail-closed.
+            with self.assertRaises(nsto.NstoError) as ctx:
+                tbl.register_artifact(v1_bytes, synthetic_base_addr=0x2000_0000)
             self.assertEqual(ctx.exception.code, "E_NSTO_OVERLAPPING_BASE_RANGE")
+
+            # Hot-swap to non-4KiB-aligned base rejected fail-closed.
+            with self.assertRaises(nsto.NstoError) as ctx:
+                tbl.hot_swap_artifact(d0, v2_bytes, synthetic_base_addr=0x2100_0080)
+            self.assertEqual(ctx.exception.code, "E_NSTO_UNALIGNED_BASE")
+
+            # Hot-swap aliasing the retiring slot's own VA range rejected fail-closed!
+            with self.assertRaises(nsto.NstoError) as ctx:
+                tbl.hot_swap_artifact(d0, v2_bytes, synthetic_base_addr=0x2000_0000)
+            self.assertEqual(ctx.exception.code, "E_NSTO_OVERLAPPING_BASE_RANGE")
+            self.assertEqual(tbl.get_generation(d0), 1)
+
             # OOB slot lookup rejected.
             with self.assertRaises(nsto.NstoError) as ctx:
                 tbl.resolve_slot_offset(d0, 2)
             self.assertEqual(ctx.exception.code, "E_NSTO_BAD_SLOT_LOOKUP")
+
             # Fill up to NSTO_MAX_BASE_SLOTS (64) and reject 65th.
             for idx in range(1, nsto.NSTO_MAX_BASE_SLOTS):
                 tbl.register_artifact(v1_bytes, synthetic_base_addr=0x2000_0000 + idx * 0x1000)
             with self.assertRaises(nsto.NstoError) as ctx:
                 tbl.register_artifact(v1_bytes, synthetic_base_addr=0x3000_0000)
             self.assertEqual(ctx.exception.code, "E_NSTO_TABLE_FULL")
+
+    def test_canonical_table_blake3_golden(self) -> None:
+        """Golden `table_blake3` matching `noble-verify-core::ArtifactBaseTableCore::table_blake3`, Bun, and Go."""
+        x86_v1 = (SUITE_ROOT / "fixtures" / "x86_64_v1.nsto").read_bytes()
+        x86_v2 = (SUITE_ROOT / "fixtures" / "x86_64_v2_hotswap.nsto").read_bytes()
+        a64_v1 = (SUITE_ROOT / "fixtures" / "aarch64_v1.nsto").read_bytes()
+
+        expected_golden_v1 = "50350b720682e632f276ecee9b34d2e1593a0af6d07f85044a1d043484c0e947"
+        expected_golden_v2 = "8b457ec4334a3f6139ddc970c9968d1d5fe25f12817386b24d4e815f5540c720"
+
+        with nsto.ArtifactBaseTable(live_mmap=False) as tbl:
+            d0 = tbl.register_artifact(x86_v1, synthetic_base_addr=0x1000_0000)
+            d1 = tbl.register_artifact(a64_v1, synthetic_base_addr=0x1100_0000)
+            self.assertEqual((d0, d1), (0, 1))
+            self.assertEqual(tbl.get_generation(0), 1)
+            self.assertEqual(tbl.get_generation(1), 1)
+            self.assertEqual(tbl.table_blake3().hex(), expected_golden_v1)
+
+            tbl.hot_swap_artifact(0, x86_v2, synthetic_base_addr=0x1200_0000)
+            self.assertEqual(tbl.get_generation(0), 2)
+            self.assertEqual(tbl.get_generation(1), 1)
+            self.assertEqual(tbl.table_blake3().hex(), expected_golden_v2)
 
 
 if __name__ == "__main__":

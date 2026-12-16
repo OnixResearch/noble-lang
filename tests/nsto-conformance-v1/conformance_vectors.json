@@ -6,7 +6,7 @@
     "sdk-bun",
     "sdk-go"
   ],
-  "fixtures_total_bytes": 1072,
+  "fixtures_total_bytes": 1784,
   "known_divergences": [],
   "vectors": [
     {
@@ -760,6 +760,238 @@
       "expected_dep_count": null,
       "expected_accept": false,
       "expected_error_code": "E_NSTO_HOTSWAP_ISA_MISMATCH",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_31_dirty_header_to_code_padding",
+      "category": "negative",
+      "operation": "verify",
+      "description": "Non-zero 0xFF byte inside [table_end=176, code_offset=192) header-to-code padding rejected fail-closed",
+      "nsto_file": "fixtures/neg_dirty_header_pad.nsto",
+      "base_nsto_file": null,
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_DIRTY_HEADER_GAP",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_32_code_gap_exceeds_15_bytes",
+      "category": "negative",
+      "operation": "verify",
+      "description": "16-byte 0x90 NOP inter-body gap (> max 15 B) rejected fail-closed",
+      "nsto_file": "fixtures/neg_gap_16_nops.nsto",
+      "base_nsto_file": null,
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_GAP_TOO_LARGE",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_33_body_offset_inside_trampoline_table",
+      "category": "negative",
+      "operation": "verify",
+      "description": "Entry 0 body_offset=8 inside trampoline table (< tramp_end=16) rejected fail-closed",
+      "nsto_file": "fixtures/x86_64_v1.nsto",
+      "base_nsto_file": null,
+      "mutation": {
+        "kind": "overwrite_hex",
+        "offset": 84,
+        "bytes_hex": "08000000"
+      },
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_BODY_IN_TRAMPOLINES",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_34_body_len_zero",
+      "category": "negative",
+      "operation": "verify",
+      "description": "Entry 0 body_len=0 rejected fail-closed",
+      "nsto_file": "fixtures/x86_64_v1.nsto",
+      "base_nsto_file": null,
+      "mutation": {
+        "kind": "overwrite_hex",
+        "offset": 88,
+        "bytes_hex": "00000000"
+      },
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_EMPTY_BODY",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_35_aarch64_unaligned_body_offset",
+      "category": "negative",
+      "operation": "verify",
+      "description": "AArch64 entry 0 body_offset=18 (not 4-byte aligned) rejected fail-closed",
+      "nsto_file": "fixtures/aarch64_v1.nsto",
+      "base_nsto_file": null,
+      "mutation": {
+        "kind": "overwrite_hex",
+        "offset": 84,
+        "bytes_hex": "12000000"
+      },
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_A64_UNALIGNED",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_36_aarch64_unaligned_body_len",
+      "category": "negative",
+      "operation": "verify",
+      "description": "AArch64 body_offset=16, body_len=5, code_len=21 (exact P1-2 truncated ARM64 body repro) rejected fail-closed",
+      "nsto_file": "fixtures/neg_a64_unaligned_body_len.nsto",
+      "base_nsto_file": null,
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_A64_UNALIGNED",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_37_aarch64_unaligned_code_len",
+      "category": "negative",
+      "operation": "verify",
+      "description": "AArch64 body_offset=16, body_len=4, code_len=22 (unaligned code_len) rejected fail-closed",
+      "nsto_file": "fixtures/neg_a64_unaligned_code_len.nsto",
+      "base_nsto_file": null,
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_A64_UNALIGNED",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_38_hotswap_entry_count_shrink",
+      "category": "negative",
+      "operation": "hotswap",
+      "description": "Hot-swap v2 (3 entries) -> v1 (2 entries) rejected fail-closed on entry_count shrink",
+      "nsto_file": "fixtures/x86_64_v1.nsto",
+      "base_nsto_file": "fixtures/x86_64_v2_hotswap.nsto",
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": null,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_HOTSWAP_ENTRY_SHRINK",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_39_expected_code_blake3_pin_mismatch",
+      "category": "negative",
+      "operation": "verify",
+      "description": "1-bit mismatch in expected_code_blake3 pin rejected fail-closed",
+      "nsto_file": "fixtures/x86_64_v1.nsto",
+      "base_nsto_file": null,
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": "734436d4ae10e492b13a9259038a08e6659ea7642a3103bb4f2c8152229a4783",
+      "expected_isa_wire_id": 3,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_CODE_PIN_MISMATCH",
+      "applicable_verifiers": [
+        "sdk-python",
+        "sdk-bun",
+        "sdk-go"
+      ],
+      "verifier_divergences": {}
+    },
+    {
+      "id": "neg_40_expected_isa_wire_id_pin_mismatch",
+      "category": "negative",
+      "operation": "verify",
+      "description": "x86_64-baseline artifact pinned to expected_isa_wire_id=4 (aarch64-neon) rejected fail-closed",
+      "nsto_file": "fixtures/x86_64_v1.nsto",
+      "base_nsto_file": null,
+      "mutation": null,
+      "expected_artifact_blake3": null,
+      "expected_code_blake3": null,
+      "expected_isa_wire_id": 4,
+      "expected_entry_count": null,
+      "expected_dep_count": null,
+      "expected_accept": false,
+      "expected_error_code": "E_NSTO_ISA_MISMATCH",
       "applicable_verifiers": [
         "sdk-python",
         "sdk-bun",

@@ -37,7 +37,7 @@ NSTO_MAX_ENTRIES = 4096
 NSTO_MAX_DEPS = 64
 NSTO_MAX_BASE_SLOTS = 64
 NSTO_MAX_GAP_BYTES = 15
-NSTO_MAX_FILE_BYTES = 256 * 1024 * 1024
+NSTO_MAX_FILE_BYTES = 64 * 1024 * 1024
 NSTO_PAGE_SIZE = 4096
 
 NSTO_ISA_X86_64_BASELINE = 3
@@ -49,7 +49,7 @@ NSTO_ISA_WIRE_ID_TO_NAME: Dict[int, str] = {
 }
 
 NSTO_CODE_BLAKE3_DOMAIN = b"noble-nsto-code/v1\x00"
-NSTO_TABLE_BLAKE3_DOMAIN = b"noble-nsto-table/v1\x00"
+NSTO_TABLE_BLAKE3_DOMAIN = b"noble-nsto-base-table/v1\x00"
 
 NSTO_A64_NOP_BYTES = b"\x1f\x20\x03\xd5"
 NSTO_A64_BRK0_BYTES = b"\x00\x00\x20\xd4"
@@ -307,6 +307,14 @@ def parse_and_verify_nsto(data: bytes | bytearray | memoryview) -> VerifiedNstoA
     table_end = entries_offset + entry_count * NSTO_ENTRY_RECORD_SIZE
     expected_code_offset = _align_up_16(table_end)
 
+    if (
+        code_offset > table_end
+        and code_offset <= total_len
+        and (code_offset % NSTO_CODE_ALIGN) == 0
+        and code_offset + code_len == total_len
+        and any(b != 0 for b in raw[table_end:code_offset])
+    ):
+        raise NstoError("E_NSTO_DIRTY_HEADER_GAP", "non-zero padding byte between tables and code")
     if code_offset != expected_code_offset:
         raise NstoError(
             "E_NSTO_BAD_CODE_OFFSET",
@@ -681,6 +689,7 @@ class MappedNstoImage:
 class _BaseTableSlot:
     artifact: VerifiedNstoArtifact
     base_addr: int
+    generation: int
     mapped: Optional[MappedNstoImage]
 
 
@@ -706,18 +715,24 @@ class ArtifactBaseTable:
         self,
         base_addr: int,
         code_len: int,
-        *,
-        ignore_idx: Optional[int] = None,
     ) -> None:
-        if base_addr <= 0 or base_addr + code_len > 0xFFFFFFFFFFFFFFFF:
+        if not isinstance(base_addr, int) or isinstance(base_addr, bool) or base_addr <= 0:
             raise NstoError(
                 "E_NSTO_INVALID_BASE_ADDR",
-                f"invalid base range [{base_addr}, {base_addr + code_len})",
+                f"invalid base_addr {base_addr!r} (must be > 0)",
+            )
+        if (base_addr % NSTO_PAGE_SIZE) != 0:
+            raise NstoError(
+                "E_NSTO_UNALIGNED_BASE",
+                f"base_addr 0x{base_addr:x} is not {NSTO_PAGE_SIZE}-byte page aligned",
+            )
+        if code_len <= 0 or base_addr > 0xFFFFFFFFFFFFFFFF - code_len:
+            raise NstoError(
+                "E_NSTO_INVALID_BASE_ADDR",
+                f"invalid base range [0x{base_addr:x}, +0x{code_len:x})",
             )
         new_end = base_addr + code_len
         for idx, slot in enumerate(self._slots):
-            if idx == ignore_idx:
-                continue
             s_start = slot.base_addr
             s_end = s_start + slot.artifact.code_len
             if base_addr < s_end and s_start < new_end:
@@ -758,13 +773,20 @@ class ArtifactBaseTable:
             except NstoError:
                 mapped.close()
                 raise
-            self._slots.append(_BaseTableSlot(artifact=art, base_addr=base_addr, mapped=mapped))
+            self._slots.append(
+                _BaseTableSlot(artifact=art, base_addr=base_addr, generation=1, mapped=mapped)
+            )
         else:
             if synthetic_base_addr is None:
                 synthetic_base_addr = 0x1000_0000 + len(self._slots) * 0x0100_0000
             self._check_disjoint(synthetic_base_addr, art.code_len)
             self._slots.append(
-                _BaseTableSlot(artifact=art, base_addr=synthetic_base_addr, mapped=None)
+                _BaseTableSlot(
+                    artifact=art,
+                    base_addr=synthetic_base_addr,
+                    generation=1,
+                    mapped=None,
+                )
             )
         return len(self._slots) - 1
 
@@ -779,6 +801,12 @@ class ArtifactBaseTable:
         if dep_idx < 0 or dep_idx >= len(self._slots):
             raise NstoError("E_NSTO_BAD_DEP_INDEX", f"dep_idx {dep_idx} out of bounds")
         return self._slots[dep_idx].base_addr
+
+    def get_generation(self, dep_idx: int) -> int:
+        self._assert_open()
+        if dep_idx < 0 or dep_idx >= len(self._slots):
+            raise NstoError("E_NSTO_BAD_DEP_INDEX", f"dep_idx {dep_idx} out of bounds")
+        return self._slots[dep_idx].generation
 
     def resolve_slot_offset(self, dep_idx: int, slot_idx: int) -> int:
         art = self.get_artifact(dep_idx)
@@ -815,6 +843,7 @@ class ArtifactBaseTable:
         *,
         expected_artifact_blake3: Optional[bytes | str] = None,
         expected_code_blake3: Optional[bytes | str] = None,
+        expected_isa_wire_id: Optional[int] = None,
         synthetic_base_addr: Optional[int] = None,
     ) -> VerifiedNstoArtifact:
         """Atomically hot-swap `base[dep_idx]` after proving `c_new <= c_old` BEFORE any `mmap`."""
@@ -828,16 +857,22 @@ class ArtifactBaseTable:
             new_nsto_bytes,
             expected_artifact_blake3=expected_artifact_blake3,
             expected_code_blake3=expected_code_blake3,
+            expected_isa_wire_id=expected_isa_wire_id,
         )
         # 2. Enforce monotone hot-swap contract subsumption `c_new <= c_old` BEFORE `mmap`!
         check_nsto_hotswap_subsumption(old_slot.artifact, new_art)
 
-        # 3. Map new RX image and atomically swap pointer in base table.
+        next_gen = old_slot.generation + 1
+        if next_gen > 0xFFFFFFFFFFFFFFFF:
+            raise NstoError("E_NSTO_GENERATION_OVERFLOW", "slot generation overflows u64")
+
+        # 3. Map new RX image and enforce 4 KiB alignment + pairwise disjointness against ALL
+        #    active slots INCLUDING the retiring slot before swapping the base pointer.
         if self._live_mmap:
             new_mapped = MappedNstoImage(new_art)
             self.mmap_alloc_count += 1
             try:
-                self._check_disjoint(new_mapped.base_addr, new_art.code_len, ignore_idx=dep_idx)
+                self._check_disjoint(new_mapped.base_addr, new_art.code_len)
             except NstoError:
                 new_mapped.close()
                 raise
@@ -845,6 +880,7 @@ class ArtifactBaseTable:
             self._slots[dep_idx] = _BaseTableSlot(
                 artifact=new_art,
                 base_addr=new_mapped.base_addr,
+                generation=next_gen,
                 mapped=new_mapped,
             )
             if old_mapped is not None:
@@ -855,10 +891,11 @@ class ArtifactBaseTable:
                 if synthetic_base_addr is not None
                 else old_slot.base_addr + 0x0010_0000
             )
-            self._check_disjoint(new_base, new_art.code_len, ignore_idx=dep_idx)
+            self._check_disjoint(new_base, new_art.code_len)
             self._slots[dep_idx] = _BaseTableSlot(
                 artifact=new_art,
                 base_addr=new_base,
+                generation=next_gen,
                 mapped=None,
             )
 
@@ -866,15 +903,25 @@ class ArtifactBaseTable:
         return new_art
 
     def table_blake3(self) -> bytes:
-        """Deterministic BLAKE3-256 digest over the ordered `ArtifactBaseTable` entries."""
+        """Canonical BLAKE3-256 digest matching `noble-verify-core::ArtifactBaseTableCore::table_blake3`."""
         self._assert_open()
         buf = bytearray(NSTO_TABLE_BLAKE3_DOMAIN)
         buf.extend(struct.pack("<I", len(self._slots)))
-        for slot in self._slots:
+        for dep_idx, slot in enumerate(self._slots):
             art = slot.artifact
+            buf.extend(
+                struct.pack(
+                    "<IQQIIQ",
+                    dep_idx,
+                    slot.base_addr,
+                    art.code_len,
+                    art.entry_count,
+                    art.isa_wire_id,
+                    slot.generation,
+                )
+            )
             buf.extend(art.artifact_blake3)
             buf.extend(art.code_blake3)
-            buf.extend(struct.pack("<II", art.isa_wire_id, art.entry_count))
         return blake3_256(bytes(buf))
 
     def close(self) -> None:

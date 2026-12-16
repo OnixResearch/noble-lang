@@ -28,7 +28,8 @@ const (
 	NstoMaxDeps           uint32 = 64
 	NstoMaxBaseSlots      int    = 64
 	NstoMaxGapBytes       int    = 15
-	NstoMaxFileBytes      uint64 = 256 * 1024 * 1024
+	NstoMaxFileBytes      uint64 = 64 * 1024 * 1024
+	NstoPageSize          uint64 = 4096
 	NstoIsaX86_64Baseline uint32 = 3
 	NstoIsaAArch64Neon    uint32 = 4
 
@@ -42,7 +43,7 @@ const (
 var (
 	NstoMagic             = [8]byte{'N', 'S', 'T', 'O', 0x01, 0x00, 0x00, 0x00}
 	NstoCodeBlake3Domain  = []byte("noble-nsto-code/v1\x00")
-	NstoTableBlake3Domain = []byte("noble-nsto-table/v1\x00")
+	NstoTableBlake3Domain = []byte("noble-nsto-base-table/v1\x00")
 	nstoA64NopBytes       = [4]byte{0x1f, 0x20, 0x03, 0xd5}
 	nstoA64Brk0Bytes      = [4]byte{0x00, 0x00, 0x20, 0xd4}
 
@@ -266,6 +267,17 @@ func ParseAndVerifyNsto(input []byte) (*VerifiedNstoArtifact, error) {
 	tableEnd := entriesOffset + uint64(entryCount)*uint64(NstoEntryRecordSize)
 	expectedCodeOffset := alignUp16U64(tableEnd)
 
+	if codeOffset > tableEnd &&
+		codeOffset <= totalLen &&
+		codeOffset%NstoCodeAlign == 0 &&
+		codeLen <= totalLen-codeOffset &&
+		codeOffset+codeLen == totalLen {
+		for i := tableEnd; i < codeOffset; i++ {
+			if raw[i] != 0 {
+				return nil, newErr("E_NSTO_DIRTY_HEADER_GAP", "non-zero byte in header padding gap")
+			}
+		}
+	}
 	if codeOffset != expectedCodeOffset {
 		return nil, newErr("E_NSTO_BAD_CODE_OFFSET", fmt.Sprintf("code_offset %d != expected %d", codeOffset, expectedCodeOffset))
 	}
@@ -458,8 +470,9 @@ func CheckNstoHotswapSubsumption(oldArt, newArt *VerifiedNstoArtifact) error {
 // ---------------------------------------------------------------------------
 
 type nstoBaseSlot struct {
-	artifact *VerifiedNstoArtifact
-	baseAddr uint64
+	artifact   *VerifiedNstoArtifact
+	baseAddr   uint64
+	generation uint64
 }
 
 // ArtifactBaseTable manages O(artifacts) store-linked NSTO base slots with monotone hot-swap.
@@ -479,15 +492,18 @@ func (t *ArtifactBaseTable) ArtifactCount() int {
 	return len(t.slots)
 }
 
-func (t *ArtifactBaseTable) checkDisjoint(baseAddr, codeLen uint64, ignoreIdx int) error {
-	if baseAddr == 0 || baseAddr > math.MaxUint64-codeLen {
+func (t *ArtifactBaseTable) checkDisjoint(baseAddr, codeLen uint64) error {
+	if baseAddr == 0 {
+		return newErr("E_NSTO_INVALID_BASE_ADDR", "base address must be non-zero")
+	}
+	if baseAddr%NstoPageSize != 0 {
+		return newErr("E_NSTO_UNALIGNED_BASE", fmt.Sprintf("base address 0x%x is not %d-byte page aligned", baseAddr, NstoPageSize))
+	}
+	if codeLen == 0 || baseAddr > math.MaxUint64-codeLen {
 		return newErr("E_NSTO_INVALID_BASE_ADDR", fmt.Sprintf("invalid base range [0x%x, +0x%x)", baseAddr, codeLen))
 	}
 	newEnd := baseAddr + codeLen
 	for i, s := range t.slots {
-		if i == ignoreIdx {
-			continue
-		}
 		sStart := s.baseAddr
 		sEnd := sStart + s.artifact.CodeLen
 		if baseAddr < sEnd && sStart < newEnd {
@@ -498,7 +514,7 @@ func (t *ArtifactBaseTable) checkDisjoint(baseAddr, codeLen uint64, ignoreIdx in
 }
 
 // RegisterArtifact verifies and registers an NSTO v1 artifact into one O(1) base slot.
-// If baseAddr == 0, a deterministic non-overlapping synthetic base address is assigned.
+// If baseAddr == 0, a deterministic non-overlapping 4 KiB-aligned synthetic base address is assigned.
 func (t *ArtifactBaseTable) RegisterArtifact(nstoBytes []byte, opts NstoPinOptions, baseAddr uint64) (int, error) {
 	if len(t.slots) >= NstoMaxBaseSlots {
 		return -1, newErr("E_NSTO_TABLE_FULL", fmt.Sprintf("ArtifactBaseTable full (max %d artifacts)", NstoMaxBaseSlots))
@@ -511,10 +527,10 @@ func (t *ArtifactBaseTable) RegisterArtifact(nstoBytes []byte, opts NstoPinOptio
 	if assignedBase == 0 {
 		assignedBase = 0x10000000 + uint64(len(t.slots))*0x01000000
 	}
-	if err := t.checkDisjoint(assignedBase, art.CodeLen, -1); err != nil {
+	if err := t.checkDisjoint(assignedBase, art.CodeLen); err != nil {
 		return -1, err
 	}
-	t.slots = append(t.slots, nstoBaseSlot{artifact: art, baseAddr: assignedBase})
+	t.slots = append(t.slots, nstoBaseSlot{artifact: art, baseAddr: assignedBase, generation: 1})
 	return len(t.slots) - 1, nil
 }
 
@@ -530,6 +546,13 @@ func (t *ArtifactBaseTable) GetBaseAddr(depIdx int) (uint64, error) {
 		return 0, newErr("E_NSTO_BAD_DEP_INDEX", fmt.Sprintf("depIdx %d out of bounds", depIdx))
 	}
 	return t.slots[depIdx].baseAddr, nil
+}
+
+func (t *ArtifactBaseTable) GetGeneration(depIdx int) (uint64, error) {
+	if depIdx < 0 || depIdx >= len(t.slots) {
+		return 0, newErr("E_NSTO_BAD_DEP_INDEX", fmt.Sprintf("depIdx %d out of bounds", depIdx))
+	}
+	return t.slots[depIdx].generation, nil
 }
 
 // ResolveSlotOffset returns the fixed-stride 8-byte trampoline offset (`slotIdx * 8`).
@@ -553,7 +576,8 @@ func (t *ArtifactBaseTable) ResolveSlotAddress(depIdx, slotIdx int) (uint64, err
 	return t.slots[depIdx].baseAddr + off, nil
 }
 
-// HotSwapArtifact atomically replaces base[depIdx] after proving `c_new <= c_old`.
+// HotSwapArtifact atomically replaces base[depIdx] after proving `c_new <= c_old`,
+// 4 KiB page alignment, and pairwise VA disjointness against all active slots including retiring slot.
 func (t *ArtifactBaseTable) HotSwapArtifact(depIdx int, newNstoBytes []byte, opts NstoPinOptions, newBaseAddr uint64) (*VerifiedNstoArtifact, error) {
 	if depIdx < 0 || depIdx >= len(t.slots) {
 		return nil, newErr("E_NSTO_BAD_DEP_INDEX", fmt.Sprintf("depIdx %d out of bounds", depIdx))
@@ -566,32 +590,48 @@ func (t *ArtifactBaseTable) HotSwapArtifact(depIdx int, newNstoBytes []byte, opt
 	if err := CheckNstoHotswapSubsumption(oldSlot.artifact, newArt); err != nil {
 		return nil, err
 	}
+	if oldSlot.generation == math.MaxUint64 {
+		return nil, newErr("E_NSTO_GENERATION_OVERFLOW", "slot generation overflows u64")
+	}
 	assignedBase := newBaseAddr
 	if assignedBase == 0 {
 		assignedBase = oldSlot.baseAddr + 0x00100000
 	}
-	if err := t.checkDisjoint(assignedBase, newArt.CodeLen, depIdx); err != nil {
+	if err := t.checkDisjoint(assignedBase, newArt.CodeLen); err != nil {
 		return nil, err
 	}
-	t.slots[depIdx] = nstoBaseSlot{artifact: newArt, baseAddr: assignedBase}
+	t.slots[depIdx] = nstoBaseSlot{
+		artifact:   newArt,
+		baseAddr:   assignedBase,
+		generation: oldSlot.generation + 1,
+	}
 	t.HotswapCount++
 	return newArt, nil
 }
 
-// TableBlake3 computes the deterministic BLAKE3-256 digest over all registered base slots.
+// TableBlake3 computes the canonical BLAKE3-256 digest matching `noble-verify-core::ArtifactBaseTableCore::table_blake3`.
 func (t *ArtifactBaseTable) TableBlake3() [32]byte {
-	buf := make([]byte, 0, len(NstoTableBlake3Domain)+4+len(t.slots)*72)
+	buf := make([]byte, 0, len(NstoTableBlake3Domain)+4+len(t.slots)*100)
 	buf = append(buf, NstoTableBlake3Domain...)
 	var tmp4 [4]byte
+	var tmp8 [8]byte
 	binary.LittleEndian.PutUint32(tmp4[:], uint32(len(t.slots)))
 	buf = append(buf, tmp4[:]...)
-	for _, slot := range t.slots {
-		buf = append(buf, slot.artifact.ArtifactBlake3[:]...)
-		buf = append(buf, slot.artifact.CodeBlake3[:]...)
-		binary.LittleEndian.PutUint32(tmp4[:], slot.artifact.IsaWireID)
+	for depIdx, slot := range t.slots {
+		binary.LittleEndian.PutUint32(tmp4[:], uint32(depIdx))
 		buf = append(buf, tmp4[:]...)
+		binary.LittleEndian.PutUint64(tmp8[:], slot.baseAddr)
+		buf = append(buf, tmp8[:]...)
+		binary.LittleEndian.PutUint64(tmp8[:], slot.artifact.CodeLen)
+		buf = append(buf, tmp8[:]...)
 		binary.LittleEndian.PutUint32(tmp4[:], uint32(len(slot.artifact.Entries)))
 		buf = append(buf, tmp4[:]...)
+		binary.LittleEndian.PutUint32(tmp4[:], slot.artifact.IsaWireID)
+		buf = append(buf, tmp4[:]...)
+		binary.LittleEndian.PutUint64(tmp8[:], slot.generation)
+		buf = append(buf, tmp8[:]...)
+		buf = append(buf, slot.artifact.ArtifactBlake3[:]...)
+		buf = append(buf, slot.artifact.CodeBlake3[:]...)
 	}
 	return Blake3_256(buf)
 }
