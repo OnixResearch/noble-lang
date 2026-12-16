@@ -29,12 +29,15 @@ use noble_pcc_elf_core::store_link_core::{
     NSTO_A64_B_OPCODE_VAL, NSTO_A64_BRK0, NSTO_A64_IMM26_MAX_FWD, NSTO_A64_NOP, NSTO_CODE_ALIGN,
     NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES, NSTO_HEADER_BYTES, NSTO_ISA_AARCH64_NEON,
     NSTO_ISA_X86_64_BASELINE, NSTO_MAGIC, NSTO_MAX_BASE_SLOTS, NSTO_MAX_DEPS, NSTO_MAX_ENTRIES,
-    NSTO_MAX_GAP_BYTES, NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION, NSTO_WX_PAGE_SIZE_4K,
-    NSTO_X86_INT3, NSTO_X86_JMP_REL32_OPCODE, NSTO_X86_MAX_FWD_REL32,
+    NSTO_MAX_FILE_BYTES as CORE_NSTO_MAX_FILE_BYTES, NSTO_MAX_GAP_BYTES, NSTO_TRAMPOLINE_STRIDE,
+    NSTO_VERSION, NSTO_WX_PAGE_SIZE_4K, NSTO_X86_INT3, NSTO_X86_JMP_REL32_OPCODE,
+    NSTO_X86_MAX_FWD_REL32,
 };
 
 use crate::pqc_lms::ct_root_eq;
 
+/// Maximum permitted `NSTO` v1 artifact byte length (`64 MiB`, shared with Verus `store_link_core`).
+pub const NSTO_MAX_FILE_BYTES: u64 = CORE_NSTO_MAX_FILE_BYTES;
 /// Domain separation prefix for `NSTO` v1 W^X RX code-image BLAKE3 digest.
 pub const NSTO_CODE_DIGEST_DOMAIN: &[u8] = b"noble-nsto-code/v1\0";
 /// Domain separation prefix for `ArtifactBaseTableCore` state digest.
@@ -49,6 +52,8 @@ const _: () = assert!(NSTO_MAX_ENTRIES == 4096);
 const _: () = assert!(NSTO_MAX_DEPS == 64);
 const _: () = assert!(NSTO_MAX_BASE_SLOTS == 64);
 const _: () = assert!(NSTO_MAX_GAP_BYTES == 15);
+const _: () = assert!(NSTO_MAX_FILE_BYTES == 64 * 1024 * 1024);
+const _: () = assert!(NSTO_MAX_FILE_BYTES <= i32::MAX as u64);
 const _: () = assert!(NSTO_WX_PAGE_SIZE_4K == 4096);
 
 /// Closed ISA profile enum supported by `NSTO` v1 binaries.
@@ -98,6 +103,8 @@ pub enum NstoErrorKind {
     CodeOffsetMismatch,
     CodeTooShortForTrampolines,
     TotalLenMismatch,
+    FileTooLarge,
+    BadCodeAlignment,
     NonZeroPaddingByte,
     EntryOutOfBounds,
     SlotIndexMismatch,
@@ -129,6 +136,8 @@ pub enum NstoErrorKind {
     HotswapStackWidened,
     HotswapIsaMismatch,
     ArtifactPinMismatch,
+    CodePinMismatch,
+    IsaPinMismatch,
     BuildInvalid,
 }
 
@@ -148,6 +157,8 @@ impl NstoErrorKind {
             Self::CodeOffsetMismatch => "E_NSTO_CODE_OFFSET_MISMATCH",
             Self::CodeTooShortForTrampolines => "E_NSTO_CODE_TOO_SHORT",
             Self::TotalLenMismatch => "E_NSTO_TOTAL_LEN_MISMATCH",
+            Self::FileTooLarge => "E_NSTO_FILE_TOO_LARGE",
+            Self::BadCodeAlignment => "E_NSTO_BAD_CODE_ALIGNMENT",
             Self::NonZeroPaddingByte => "E_NSTO_NONZERO_PADDING",
             Self::EntryOutOfBounds => "E_NSTO_ENTRY_OOB",
             Self::SlotIndexMismatch => "E_NSTO_SLOT_INDEX_MISMATCH",
@@ -179,6 +190,8 @@ impl NstoErrorKind {
             Self::HotswapStackWidened => "E_NSTO_HOTSWAP_STACK_WIDENED",
             Self::HotswapIsaMismatch => "E_NSTO_HOTSWAP_ISA_MISMATCH",
             Self::ArtifactPinMismatch => "E_NSTO_ARTIFACT_PIN_MISMATCH",
+            Self::CodePinMismatch => "E_NSTO_CODE_PIN_MISMATCH",
+            Self::IsaPinMismatch => "E_NSTO_ISA_PIN_MISMATCH",
             Self::BuildInvalid => "E_NSTO_BUILD_INVALID",
         }
     }
@@ -198,6 +211,8 @@ impl NstoErrorKind {
             NstoCoreError::CodeOffsetMismatch => Self::CodeOffsetMismatch,
             NstoCoreError::CodeTooShortForTrampolines => Self::CodeTooShortForTrampolines,
             NstoCoreError::TotalLenMismatch => Self::TotalLenMismatch,
+            NstoCoreError::FileTooLarge => Self::FileTooLarge,
+            NstoCoreError::BadCodeAlignment => Self::BadCodeAlignment,
             NstoCoreError::NonZeroPaddingByte => Self::NonZeroPaddingByte,
             NstoCoreError::EntryOutOfBounds => Self::EntryOutOfBounds,
             NstoCoreError::SlotIndexMismatch => Self::SlotIndexMismatch,
@@ -316,7 +331,8 @@ impl NstoEntryView {
 }
 
 /// Sealed, structurally & trampoline-verified `NSTO` v1 artifact minted solely by
-/// [`parse_and_verify_nsto`] or [`parse_and_verify_nsto_pinned`].
+/// [`parse_and_verify_nsto`], [`parse_and_verify_nsto_pinned`], or
+/// [`parse_and_verify_nsto_with_pins`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NstoArtifact {
     version: u32,
@@ -436,12 +452,13 @@ fn copy_array_32(slice: &[u8]) -> Option<[u8; 32]> {
 ///
 /// Enforces:
 /// 1. 48-byte fixed header, magic, version `1`, `flags == 0`, closed ISA (`3`/`4`),
-///    `entry_count ∈ 1..=4096`, `dep_count ∈ 0..=64`, `trampoline_stride == 8`,
-///    exact 16B-aligned `code_offset`, and exact `code_offset + code_len == bytes.len()`.
+///    `bytes.len() <= NSTO_MAX_FILE_BYTES` (`64 MiB`), `entry_count ∈ 1..=4096`,
+///    `dep_count ∈ 0..=64`, `trampoline_stride == 8`, exact 16B-aligned `code_offset`,
+///    AArch64 `code_len % 4 == 0`, and exact `code_offset + code_len == bytes.len()`.
 /// 2. Zero-padding gap `[table_end..code_offset)` strictly all `0x00`.
 /// 3. Entry table records (`slot_index == idx`, `reserved == 0`, `body_offset >= tramp_end`,
-///    strictly ascending disjoint bodies, unique `contract_id`, gaps `<= 15 B`,
-///    AArch64 4-byte body alignment).
+///    strictly ascending disjoint bodies, unique `contract_id` via Verus up to `4096`,
+///    gaps `<= 15 B`, AArch64 4-byte `body_offset` and `body_len` alignment).
 /// 4. Every 8-byte entry trampoline (`0xE9 rel32; 0xCC×3` on x86-64; `B imm26; BRK #0` on AArch64).
 /// 5. Every leading, inter-body, and trailing code gap (`0xCC`/`0x90` on x86-64;
 ///    4B-aligned `NOP`/`BRK #0` on AArch64 — zero unverified bytes).
@@ -503,19 +520,12 @@ pub fn parse_and_verify_nsto(bytes: &[u8]) -> Result<NstoArtifact, NstoError> {
     let entry_table_start = NSTO_HEADER_BYTES + dep_count_usize * NSTO_DEP_RECORD_BYTES;
     let mut core_entries = Vec::with_capacity(entry_count_usize);
     let mut entry_views = Vec::with_capacity(entry_count_usize);
-    let mut seen_contracts = BTreeSet::new();
 
     for idx in 0..entry_count_usize {
         let rec_off = entry_table_start + idx * NSTO_ENTRY_RECORD_BYTES;
         let rec = parse_nsto_entry_record(bytes, rec_off)
             .map_err(|e| NstoError::from_core(e, "NSTO entry record parse failed"))?;
         let cid_bytes = contract_id256_to_bytes(rec.contract_id);
-        if !seen_contracts.insert(cid_bytes) {
-            return Err(NstoError::new(
-                NstoErrorKind::DuplicateContractId,
-                format!("duplicate contract_id at entry slot {idx}"),
-            ));
-        }
         core_entries.push(rec);
         entry_views.push(NstoEntryView {
             contract_id: cid_bytes,
@@ -529,10 +539,8 @@ pub fn parse_and_verify_nsto(bytes: &[u8]) -> Result<NstoArtifact, NstoError> {
     let _last_end = validate_nsto_entry_table(&core_entries, hdr.trampoline_end, hdr.code_len, hdr.isa_wire_id)
         .map_err(|e| NstoError::from_core(e, "NSTO entry table geometry validation failed"))?;
 
-    if core_entries.len() <= 256 {
-        validate_nsto_contract_ids_unique(&core_entries)
-            .map_err(|e| NstoError::from_core(e, "NSTO contract_id uniqueness check failed"))?;
-    }
+    validate_nsto_contract_ids_unique(&core_entries)
+        .map_err(|e| NstoError::from_core(e, "NSTO contract_id uniqueness check failed"))?;
 
     let code_slice = bytes.get(code_offset_usize..code_end_usize).ok_or_else(|| {
         NstoError::new(NstoErrorKind::TotalLenMismatch, "NSTO code slice OOB")
@@ -564,19 +572,53 @@ pub fn parse_and_verify_nsto(bytes: &[u8]) -> Result<NstoArtifact, NstoError> {
     })
 }
 
+/// Parses, structurally & trampoline-verifies an `NSTO` v1 artifact via Verus-verified
+/// `store_link_core`, and checks optional constant-time artifact digest, code digest,
+/// and wire ISA pins.
+pub fn parse_and_verify_nsto_with_pins(
+    bytes: &[u8],
+    expected_artifact: Option<&[u8; 32]>,
+    expected_code: Option<&[u8; 32]>,
+    expected_isa: Option<u32>,
+) -> Result<NstoArtifact, NstoError> {
+    let artifact = parse_and_verify_nsto(bytes)?;
+    if let Some(expected_artifact_blake3) = expected_artifact {
+        if !ct_root_eq(&artifact.artifact_blake3, expected_artifact_blake3) {
+            return Err(NstoError::new(
+                NstoErrorKind::ArtifactPinMismatch,
+                "NSTO artifact BLAKE3 digest does not match consumer pin",
+            ));
+        }
+    }
+    if let Some(expected_code_blake3) = expected_code {
+        if !ct_root_eq(&artifact.code_blake3, expected_code_blake3) {
+            return Err(NstoError::new(
+                NstoErrorKind::CodePinMismatch,
+                "NSTO code BLAKE3 digest does not match consumer pin",
+            ));
+        }
+    }
+    if let Some(expected_isa_wire_id) = expected_isa {
+        if artifact.isa.wire_id() != expected_isa_wire_id {
+            return Err(NstoError::new(
+                NstoErrorKind::IsaPinMismatch,
+                format!(
+                    "NSTO ISA wire id {} does not match pinned ISA {}",
+                    artifact.isa.wire_id(),
+                    expected_isa_wire_id
+                ),
+            ));
+        }
+    }
+    Ok(artifact)
+}
+
 /// Parses, verifies, and checks constant-time equality against a pinned `artifact_blake3`.
 pub fn parse_and_verify_nsto_pinned(
     bytes: &[u8],
     expected_artifact_blake3: &[u8; 32],
 ) -> Result<NstoArtifact, NstoError> {
-    let artifact = parse_and_verify_nsto(bytes)?;
-    if !ct_root_eq(&artifact.artifact_blake3, expected_artifact_blake3) {
-        return Err(NstoError::new(
-            NstoErrorKind::ArtifactPinMismatch,
-            "NSTO artifact BLAKE3 digest does not match consumer pin",
-        ));
-    }
-    Ok(artifact)
+    parse_and_verify_nsto_with_pins(bytes, Some(expected_artifact_blake3), None, None)
 }
 
 /// Deterministically builds a canonical `NSTO` v1 binary with 8-byte W^X entry
@@ -726,12 +768,17 @@ pub fn build_nsto_bytes(
     }
 
     let code_len_u64 = code.len() as u64;
-    let total_len_usize = usize::try_from(
-        code_offset_u64
-            .checked_add(code_len_u64)
-            .ok_or_else(|| NstoError::new(NstoErrorKind::LayoutOverflow, "total_len overflow"))?,
-    )
-    .map_err(|_| NstoError::new(NstoErrorKind::LayoutOverflow, "total_len exceeds usize"))?;
+    let total_len_u64 = code_offset_u64
+        .checked_add(code_len_u64)
+        .ok_or_else(|| NstoError::new(NstoErrorKind::LayoutOverflow, "total_len overflow"))?;
+    if total_len_u64 > NSTO_MAX_FILE_BYTES {
+        return Err(NstoError::new(
+            NstoErrorKind::FileTooLarge,
+            format!("NSTO artifact length {total_len_u64} exceeds max {NSTO_MAX_FILE_BYTES}"),
+        ));
+    }
+    let total_len_usize = usize::try_from(total_len_u64)
+        .map_err(|_| NstoError::new(NstoErrorKind::LayoutOverflow, "total_len exceeds usize"))?;
 
     let mut out = Vec::with_capacity(total_len_usize);
     out.extend_from_slice(&NSTO_MAGIC);
@@ -1510,5 +1557,145 @@ mod tests {
 
         // Table state remained 100% atomic / unchanged across all 5 rejected hot-swaps!
         assert_eq!(table, snap);
+    }
+
+    #[test]
+    fn aarch64_unaligned_body_len_code_len_and_gt_256_verus_uniqueness_and_pins() {
+        assert_eq!(NSTO_MAX_FILE_BYTES, 64 * 1024 * 1024);
+
+        // Build a valid 1-entry AArch64 NSTO (table_end = 112, tramp_end = 8, body_offset = 16, body_len = 8, code_len = 24)
+        let valid_a64 = build_nsto_bytes(
+            NstoIsa::Aarch64Neon,
+            &[],
+            &[NstoEntrySpec {
+                contract_id: cid(40),
+                body: sample_a64_add_body(),
+                stack_bound_bytes: 32,
+                cap_mask: 0b0001,
+            }],
+        )
+        .expect("valid a64");
+        let parsed_a64 = parse_and_verify_nsto(&valid_a64).expect("parse valid a64");
+        assert_eq!(parsed_a64.code_offset(), 112);
+        assert_eq!(parsed_a64.code_len(), 24);
+        assert_eq!(parsed_a64.entries()[0].body_offset(), 16);
+        assert_eq!(parsed_a64.entries()[0].body_len(), 8);
+
+        // 1. Truncated ARM64 body: body_offset = 16, body_len = 5, code_len = 21
+        let mut trunc_a64 = valid_a64[..112 + 21].to_vec();
+        trunc_a64[40..48].copy_from_slice(&21u64.to_le_bytes());
+        trunc_a64[48 + 40..48 + 44].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            parse_and_verify_nsto(&trunc_a64)
+                .expect_err("AArch64 truncated body_len=5, code_len=21 must fail")
+                .kind,
+            NstoErrorKind::BadCodeAlignment
+        );
+
+        // 2. Truncated ARM64 body with 4B-aligned code_len = 24 (body_offset = 16, body_len = 5)
+        let mut unaligned_body_a64 = valid_a64.clone();
+        unaligned_body_a64[48 + 40..48 + 44].copy_from_slice(&5u32.to_le_bytes());
+        assert_eq!(
+            parse_and_verify_nsto(&unaligned_body_a64)
+                .expect_err("AArch64 body_len=5 must fail BadBodyAlignment")
+                .kind,
+            NstoErrorKind::BadBodyAlignment
+        );
+
+        // 3. Valid 4B body_len = 4, but unaligned code_len = 22 (body_offset = 16, body_len = 4, code_len = 22)
+        let mut unaligned_code_a64 = valid_a64[..112 + 22].to_vec();
+        unaligned_code_a64[40..48].copy_from_slice(&22u64.to_le_bytes());
+        unaligned_code_a64[48 + 40..48 + 44].copy_from_slice(&4u32.to_le_bytes());
+        assert_eq!(
+            parse_and_verify_nsto(&unaligned_code_a64)
+                .expect_err("AArch64 body_len=4, code_len=22 must fail BadCodeAlignment")
+                .kind,
+            NstoErrorKind::BadCodeAlignment
+        );
+
+        // 4. entry_count > 256 (300 entries): Verus uniqueness MUST run without bypass!
+        let mut many_specs = Vec::with_capacity(300);
+        for i in 0..300u32 {
+            let mut c = [0u8; 32];
+            c[0..4].copy_from_slice(&i.to_le_bytes());
+            c[31] = 0xA5;
+            many_specs.push(NstoEntrySpec {
+                contract_id: c,
+                body: sample_x86_add_body(),
+                stack_bound_bytes: 32,
+                cap_mask: 1,
+            });
+        }
+        let many_bytes =
+            build_nsto_bytes(NstoIsa::X86_64Baseline, &[], &many_specs).expect("build 300 entries");
+        let many_parsed = parse_and_verify_nsto(&many_bytes).expect("parse 300 unique entries");
+        assert_eq!(many_parsed.entry_count(), 300);
+
+        // Mutate slot 299's contract_id to collide with slot 0 -> Verus MUST reject DuplicateContractId.
+        let mut many_dup = many_bytes.clone();
+        let slot0_off = NSTO_HEADER_BYTES;
+        let slot299_off = NSTO_HEADER_BYTES + 299 * NSTO_ENTRY_RECORD_BYTES;
+        let slot0_cid = many_dup[slot0_off..slot0_off + 32].to_vec();
+        many_dup[slot299_off..slot299_off + 32].copy_from_slice(&slot0_cid);
+        assert_eq!(
+            parse_and_verify_nsto(&many_dup)
+                .expect_err("duplicate contract_id at entry 299 (> 256) must fail via Verus")
+                .kind,
+            NstoErrorKind::DuplicateContractId
+        );
+
+        // 5. parse_and_verify_nsto_with_pins positive & negative controls
+        let art_pin = parsed_a64.artifact_blake3();
+        let code_pin = parsed_a64.code_blake3();
+        assert_eq!(
+            parse_and_verify_nsto_with_pins(
+                &valid_a64,
+                Some(&art_pin),
+                Some(&code_pin),
+                Some(NSTO_ISA_AARCH64_NEON),
+            )
+            .expect("all pins match"),
+            parsed_a64
+        );
+
+        let mut bad_art = art_pin;
+        bad_art[0] ^= 0xFF;
+        assert_eq!(
+            parse_and_verify_nsto_with_pins(
+                &valid_a64,
+                Some(&bad_art),
+                Some(&code_pin),
+                Some(NSTO_ISA_AARCH64_NEON),
+            )
+            .expect_err("artifact pin mismatch")
+            .kind,
+            NstoErrorKind::ArtifactPinMismatch
+        );
+
+        let mut bad_code = code_pin;
+        bad_code[0] ^= 0xFF;
+        assert_eq!(
+            parse_and_verify_nsto_with_pins(
+                &valid_a64,
+                Some(&art_pin),
+                Some(&bad_code),
+                Some(NSTO_ISA_AARCH64_NEON),
+            )
+            .expect_err("code pin mismatch")
+            .kind,
+            NstoErrorKind::CodePinMismatch
+        );
+
+        assert_eq!(
+            parse_and_verify_nsto_with_pins(
+                &valid_a64,
+                Some(&art_pin),
+                Some(&code_pin),
+                Some(NSTO_ISA_X86_64_BASELINE),
+            )
+            .expect_err("isa pin mismatch")
+            .kind,
+            NstoErrorKind::IsaPinMismatch
+        );
     }
 }

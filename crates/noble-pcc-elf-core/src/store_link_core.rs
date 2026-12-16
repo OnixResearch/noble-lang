@@ -52,6 +52,9 @@ pub const NSTO_MAX_BASE_SLOTS: usize = 64usize;
 /// Maximum permitted inter-body / leading / trailing code gap (`15` bytes).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NSTO_MAX_GAP_BYTES: u64 = 15u64;
+/// Maximum permitted `NSTO` v1 artifact byte length (`64 MiB`, strictly `<= i32::MAX`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const NSTO_MAX_FILE_BYTES: u64 = 64u64 * 1024u64 * 1024u64;
 /// Canonical wire ISA ID for `x86_64-baseline` (`3`).
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const NSTO_ISA_X86_64_BASELINE: u32 = 3u32;
@@ -172,6 +175,8 @@ pub enum NstoCoreError {
     CodeOffsetMismatch,
     CodeTooShortForTrampolines,
     TotalLenMismatch,
+    FileTooLarge,
+    BadCodeAlignment,
     NonZeroPaddingByte,
     EntryOutOfBounds,
     SlotIndexMismatch,
@@ -267,6 +272,7 @@ pub open spec fn spec_nsto_layout_valid(
     1 <= entry_count
         && entry_count <= NSTO_MAX_ENTRIES
         && dep_count <= NSTO_MAX_DEPS
+        && total_len <= NSTO_MAX_FILE_BYTES
         && (code_offset as int) == spec_align_up_16(table_end)
         && (code_len as int) >= tramp_end
         && (code_offset as int) + (code_len as int) <= u64::MAX as int
@@ -276,11 +282,14 @@ pub open spec fn spec_nsto_layout_valid(
 /// Exact validity predicate for an `NSTO` v1 48-byte header within `bytes`.
 pub open spec fn spec_nsto_header_valid(bytes: Seq<u8>) -> bool {
     bytes.len() >= NSTO_HEADER_BYTES as int
+        && bytes.len() <= NSTO_MAX_FILE_BYTES as int
         && spec_nsto_magic_matches(bytes)
         && spec_u32_le(bytes, 8) == NSTO_VERSION as int
         && spec_u32_le(bytes, 12) == 0
         && spec_nsto_isa_valid(spec_u32_le(bytes, 16) as u32)
         && spec_u32_le(bytes, 28) == NSTO_TRAMPOLINE_STRIDE as int
+        && (spec_u32_le(bytes, 16) as u32 != NSTO_ISA_AARCH64_NEON
+            || spec_u64_le(bytes, 40) % 4 == 0)
         && spec_nsto_layout_valid(
             spec_u32_le(bytes, 20) as u32,
             spec_u32_le(bytes, 24) as u32,
@@ -320,7 +329,8 @@ pub open spec fn spec_nsto_entry_valid(
         && (entry.body_offset as u64) >= tramp_end
         && (entry.body_offset as u64) >= prev_end
         && (entry.body_offset as int) - (prev_end as int) <= NSTO_MAX_GAP_BYTES as int
-        && (isa_wire_id != NSTO_ISA_AARCH64_NEON || (entry.body_offset as int) % 4 == 0)
+        && (isa_wire_id != NSTO_ISA_AARCH64_NEON
+            || ((entry.body_offset as int) % 4 == 0 && (entry.body_len as int) % 4 == 0))
         && (entry.body_offset as int) + (entry.body_len as int) <= code_len as int
 }
 
@@ -337,7 +347,8 @@ pub open spec fn spec_nsto_entry_standalone_valid(
         && entry.slot_index == idx
         && entry.body_len > 0u32
         && (entry.body_offset as u64) >= tramp_end
-        && (isa_wire_id != NSTO_ISA_AARCH64_NEON || (entry.body_offset as int) % 4 == 0)
+        && (isa_wire_id != NSTO_ISA_AARCH64_NEON
+            || ((entry.body_offset as int) % 4 == 0 && (entry.body_len as int) % 4 == 0))
         && (entry.body_offset as int) + (entry.body_len as int) <= code_len as int
 }
 
@@ -398,6 +409,7 @@ pub open spec fn spec_nsto_entry_table_valid(
         && tramp_end as int == spec_nsto_trampoline_end(entries.len() as int)
         && tramp_end <= code_len
         && spec_nsto_isa_valid(isa_wire_id)
+        && (isa_wire_id != NSTO_ISA_AARCH64_NEON || (code_len as int) % 4 == 0)
         && (forall|i: int|
             0 <= i < entries.len() ==> spec_nsto_entry_standalone_valid(
                 #[trigger] entries[i],
@@ -957,14 +969,17 @@ pub fn contract_id256_eq(a: ContractId256, b: ContractId256) -> bool {
                         && layout.trampoline_end as int
                             == spec_nsto_trampoline_end(entry_count as int)
                         && layout.total_len == total_len
+                        && layout.total_len <= NSTO_MAX_FILE_BYTES
                 },
                 Err(NstoCoreError::ZeroEntries) => entry_count == 0u32,
                 Err(NstoCoreError::EntryCountExceedsMax) => entry_count > NSTO_MAX_ENTRIES,
                 Err(NstoCoreError::DepCountExceedsMax) => dep_count > NSTO_MAX_DEPS,
+                Err(NstoCoreError::FileTooLarge) => total_len > NSTO_MAX_FILE_BYTES,
                 Err(NstoCoreError::CodeOffsetMismatch) => {
                     1 <= entry_count
                         && entry_count <= NSTO_MAX_ENTRIES
                         && dep_count <= NSTO_MAX_DEPS
+                        && total_len <= NSTO_MAX_FILE_BYTES
                         && (code_offset as int)
                             != spec_align_up_16(spec_nsto_table_end(dep_count as int, entry_count as int))
                 },
@@ -997,6 +1012,9 @@ pub fn validate_nsto_layout_bounds(
     }
     if dep_count > NSTO_MAX_DEPS {
         return Err(NstoCoreError::DepCountExceedsMax);
+    }
+    if total_len > NSTO_MAX_FILE_BYTES {
+        return Err(NstoCoreError::FileTooLarge);
     }
     #[cfg(verus_keep_ghost)]
     proof! {
@@ -1069,6 +1087,9 @@ pub fn validate_nsto_layout_bounds(
                         && hdr.trampoline_end as int
                             == spec_nsto_trampoline_end(hdr.entry_count as int)
                         && (hdr.code_offset as int) + (hdr.code_len as int) == bytes@.len()
+                        && bytes@.len() <= NSTO_MAX_FILE_BYTES as int
+                        && (hdr.isa_wire_id != NSTO_ISA_AARCH64_NEON
+                            || (hdr.code_len as int) % 4 == 0)
                 },
                 Err(_) => !spec_nsto_header_valid(bytes@),
             },
@@ -1077,6 +1098,9 @@ pub fn validate_nsto_layout_bounds(
 pub fn parse_nsto_header(bytes: &[u8]) -> Result<ValidatedNstoHeader, NstoCoreError> {
     if bytes.len() < NSTO_HEADER_BYTES {
         return Err(NstoCoreError::TruncatedHeader);
+    }
+    if (bytes.len() as u64) > NSTO_MAX_FILE_BYTES {
+        return Err(NstoCoreError::FileTooLarge);
     }
     if bytes[0] != 0x4eu8
         || bytes[1] != 0x53u8
@@ -1133,6 +1157,9 @@ pub fn parse_nsto_header(bytes: &[u8]) -> Result<ValidatedNstoHeader, NstoCoreEr
         Some(v) => v,
         None => return Err(NstoCoreError::TruncatedHeader),
     };
+    if isa_wire_id == NSTO_ISA_AARCH64_NEON && (code_len % 4u64 != 0u64) {
+        return Err(NstoCoreError::BadCodeAlignment);
+    }
     let layout = validate_nsto_layout_bounds(
         entry_count,
         dep_count,
@@ -1280,7 +1307,9 @@ pub fn validate_nsto_entry_record(
     if body_off - prev_end > NSTO_MAX_GAP_BYTES {
         return Err(NstoCoreError::BodyGapExceedsMax);
     }
-    if isa_wire_id == NSTO_ISA_AARCH64_NEON && (entry.body_offset % 4u32 != 0u32) {
+    if isa_wire_id == NSTO_ISA_AARCH64_NEON
+        && (entry.body_offset % 4u32 != 0u32 || entry.body_len % 4u32 != 0u32)
+    {
         return Err(NstoCoreError::BadBodyAlignment);
     }
     let body_end: u64 = body_off + (entry.body_len as u64);
@@ -1327,6 +1356,9 @@ pub fn validate_nsto_entry_table(
     if isa_wire_id != NSTO_ISA_X86_64_BASELINE && isa_wire_id != NSTO_ISA_AARCH64_NEON {
         return Err(NstoCoreError::UnsupportedIsa);
     }
+    if isa_wire_id == NSTO_ISA_AARCH64_NEON && (code_len % 4u64 != 0u64) {
+        return Err(NstoCoreError::BadCodeAlignment);
+    }
     #[cfg(verus_keep_ghost)]
     proof! {
         assert(NSTO_TRAMPOLINE_STRIDE == 8u32);
@@ -1345,6 +1377,7 @@ pub fn validate_nsto_entry_table(
         invariant
             1 <= entries.len() <= NSTO_MAX_ENTRIES as int,
             spec_nsto_isa_valid(isa_wire_id),
+            isa_wire_id != NSTO_ISA_AARCH64_NEON || (code_len as int) % 4 == 0,
             tramp_end as int == spec_nsto_trampoline_end(entries.len() as int),
             tramp_end <= code_len,
             idx <= entries.len(),
@@ -1413,15 +1446,28 @@ pub fn validate_nsto_entry_table(
     Ok(prev_end)
 }
 
-/// Verus-verified pairwise uniqueness checker for `NSTO` entry `contract_id`s.
+/// Verus-verified pairwise uniqueness checker for `NSTO` entry `contract_id`s
+/// across all valid entry counts up to `NSTO_MAX_ENTRIES` (`4096`).
 #[cfg_attr(
     verus_keep_ghost,
     verus_spec(res =>
         ensures
-            res.is_ok() <==> spec_nsto_contract_ids_unique(entries@),
+            res.is_ok() <==> (
+                entries@.len() <= NSTO_MAX_ENTRIES as int
+                    && spec_nsto_contract_ids_unique(entries@)
+            ),
             match res {
-                Ok(()) => spec_nsto_contract_ids_unique(entries@),
-                Err(NstoCoreError::DuplicateContractId) => !spec_nsto_contract_ids_unique(entries@),
+                Ok(()) => {
+                    entries@.len() <= NSTO_MAX_ENTRIES as int
+                        && spec_nsto_contract_ids_unique(entries@)
+                },
+                Err(NstoCoreError::EntryCountExceedsMax) => {
+                    entries@.len() > NSTO_MAX_ENTRIES as int
+                },
+                Err(NstoCoreError::DuplicateContractId) => {
+                    entries@.len() <= NSTO_MAX_ENTRIES as int
+                        && !spec_nsto_contract_ids_unique(entries@)
+                },
                 Err(_) => false,
             },
     )
@@ -1429,9 +1475,13 @@ pub fn validate_nsto_entry_table(
 pub fn validate_nsto_contract_ids_unique(
     entries: &[NstoEntryRecord],
 ) -> Result<(), NstoCoreError> {
+    if entries.len() > NSTO_MAX_ENTRIES as usize {
+        return Err(NstoCoreError::EntryCountExceedsMax);
+    }
     let mut i: usize = 0;
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
+            entries.len() <= NSTO_MAX_ENTRIES as int,
             i <= entries.len(),
             forall|a: int, b: int|
                 #![trigger entries@[a], entries@[b]]
@@ -1443,6 +1493,7 @@ pub fn validate_nsto_contract_ids_unique(
         let mut j: usize = 0;
         #[cfg_attr(verus_keep_ghost, verus_spec(
             invariant
+                entries.len() <= NSTO_MAX_ENTRIES as int,
                 j <= i,
                 i < entries.len(),
                 cur == entries@[i as int].contract_id,
@@ -1489,8 +1540,13 @@ pub fn validate_x86_trampoline_jmp_rel32(
     if entry_count == 0u32 || entry_count > NSTO_MAX_ENTRIES || slot_idx >= entry_count {
         return Err(NstoCoreError::TrampolineOutOfBounds);
     }
-    let tramp_end_u64: u64 = (entry_count as u64) * (NSTO_TRAMPOLINE_STRIDE as u64);
-    let slot_off_u64: u64 = (slot_idx as u64) * (NSTO_TRAMPOLINE_STRIDE as u64);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(NSTO_MAX_ENTRIES == 4096u32);
+        assert(NSTO_TRAMPOLINE_STRIDE == 8u32);
+    }
+    let tramp_end_u64: u64 = (entry_count as u64) * 8u64;
+    let slot_off_u64: u64 = (slot_idx as u64) * 8u64;
     if tramp_end_u64 > code.len() as u64 {
         return Err(NstoCoreError::TrampolineOutOfBounds);
     }
@@ -1562,8 +1618,13 @@ pub fn validate_a64_trampoline_b_imm26(
     if entry_count == 0u32 || entry_count > NSTO_MAX_ENTRIES || slot_idx >= entry_count {
         return Err(NstoCoreError::TrampolineOutOfBounds);
     }
-    let tramp_end_u64: u64 = (entry_count as u64) * (NSTO_TRAMPOLINE_STRIDE as u64);
-    let slot_off_u64: u64 = (slot_idx as u64) * (NSTO_TRAMPOLINE_STRIDE as u64);
+    #[cfg(verus_keep_ghost)]
+    proof! {
+        assert(NSTO_MAX_ENTRIES == 4096u32);
+        assert(NSTO_TRAMPOLINE_STRIDE == 8u32);
+    }
+    let tramp_end_u64: u64 = (entry_count as u64) * 8u64;
+    let slot_off_u64: u64 = (slot_idx as u64) * 8u64;
     if tramp_end_u64 > code.len() as u64 {
         return Err(NstoCoreError::TrampolineOutOfBounds);
     }
@@ -2211,4 +2272,190 @@ pub fn check_nsto_hotswap_subsumption(
         i = i + 1;
     }
     Ok(())
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    extern crate std;
+    use std::vec::Vec;
+
+    use super::{
+        parse_nsto_header, validate_nsto_contract_ids_unique, validate_nsto_entry_record,
+        validate_nsto_entry_table, validate_nsto_layout_bounds, ContractId256, NstoCoreError,
+        NstoEntryRecord, NSTO_A64_BRK0, NSTO_A64_B_OPCODE_VAL, NSTO_A64_NOP, NSTO_HEADER_BYTES,
+        NSTO_ISA_AARCH64_NEON, NSTO_MAGIC, NSTO_MAX_ENTRIES, NSTO_MAX_FILE_BYTES,
+        NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
+    };
+
+    fn make_a64_single_entry_nsto(body_offset: u32, body_len: u32, code_len: u64) -> Vec<u8> {
+        let table_end: u64 = (NSTO_HEADER_BYTES as u64) + 64u64;
+        let code_offset: u64 = table_end;
+        let total_len: usize = (code_offset + code_len) as usize;
+        let mut buf = std::vec![0u8; total_len];
+        buf[0..8].copy_from_slice(&NSTO_MAGIC);
+        buf[8..12].copy_from_slice(&NSTO_VERSION.to_le_bytes());
+        buf[12..16].copy_from_slice(&0u32.to_le_bytes());
+        buf[16..20].copy_from_slice(&NSTO_ISA_AARCH64_NEON.to_le_bytes());
+        buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        buf[24..28].copy_from_slice(&0u32.to_le_bytes());
+        buf[28..32].copy_from_slice(&NSTO_TRAMPOLINE_STRIDE.to_le_bytes());
+        buf[32..40].copy_from_slice(&code_offset.to_le_bytes());
+        buf[40..48].copy_from_slice(&code_len.to_le_bytes());
+
+        // Entry 0 at byte 48
+        buf[48..56].copy_from_slice(&1u64.to_le_bytes());
+        buf[48 + 32..48 + 36].copy_from_slice(&0u32.to_le_bytes());
+        buf[48 + 36..48 + 40].copy_from_slice(&body_offset.to_le_bytes());
+        buf[48 + 40..48 + 44].copy_from_slice(&body_len.to_le_bytes());
+        buf[48 + 44..48 + 48].copy_from_slice(&32u32.to_le_bytes());
+        buf[48 + 48..48 + 56].copy_from_slice(&1u64.to_le_bytes());
+
+        // Valid AArch64 trampoline slot 0 -> body_offset (if >= 8 and % 4 == 0) + NOP leading gap
+        let co = code_offset as usize;
+        if code_len >= 16 && body_offset >= 8 && body_offset % 4 == 0 {
+            let imm26 = body_offset / 4;
+            buf[co..co + 4].copy_from_slice(&(NSTO_A64_B_OPCODE_VAL | imm26).to_le_bytes());
+            buf[co + 4..co + 8].copy_from_slice(&NSTO_A64_BRK0.to_le_bytes());
+            buf[co + 8..co + 12].copy_from_slice(&NSTO_A64_NOP.to_le_bytes());
+            buf[co + 12..co + 16].copy_from_slice(&NSTO_A64_NOP.to_le_bytes());
+        }
+        buf
+    }
+
+    #[test]
+    fn aarch64_rejects_unaligned_body_len_and_code_len() {
+        // Negative 1: truncated AArch64 body (body_offset = 16, body_len = 5, code_len = 21)
+        let truncated_buf = make_a64_single_entry_nsto(16, 5, 21);
+        assert_eq!(parse_nsto_header(&truncated_buf), Err(NstoCoreError::BadCodeAlignment));
+
+        let truncated_entry = NstoEntryRecord {
+            contract_id: ContractId256 { w0: 1, w1: 0, w2: 0, w3: 0 },
+            slot_index: 0,
+            body_offset: 16,
+            body_len: 5,
+            stack_bound_bytes: 32,
+            cap_mask: 1,
+            reserved: 0,
+        };
+        assert_eq!(
+            validate_nsto_entry_record(truncated_entry, 0, 8, 21, NSTO_ISA_AARCH64_NEON, 8),
+            Err(NstoCoreError::BadBodyAlignment)
+        );
+        assert_eq!(
+            validate_nsto_entry_table(&[truncated_entry], 8, 21, NSTO_ISA_AARCH64_NEON),
+            Err(NstoCoreError::BadCodeAlignment)
+        );
+        // Even with 4-byte-aligned code_len = 24, unaligned body_len = 5 MUST still fail.
+        assert_eq!(
+            validate_nsto_entry_record(truncated_entry, 0, 8, 24, NSTO_ISA_AARCH64_NEON, 8),
+            Err(NstoCoreError::BadBodyAlignment)
+        );
+        assert_eq!(
+            validate_nsto_entry_table(&[truncated_entry], 8, 24, NSTO_ISA_AARCH64_NEON),
+            Err(NstoCoreError::BadBodyAlignment)
+        );
+
+        // Negative 2: valid 4B body_len = 4, but unaligned code_len = 22
+        let unaligned_code_buf = make_a64_single_entry_nsto(16, 4, 22);
+        assert_eq!(parse_nsto_header(&unaligned_code_buf), Err(NstoCoreError::BadCodeAlignment));
+
+        let aligned_body_entry = NstoEntryRecord {
+            contract_id: ContractId256 { w0: 2, w1: 0, w2: 0, w3: 0 },
+            slot_index: 0,
+            body_offset: 16,
+            body_len: 4,
+            stack_bound_bytes: 32,
+            cap_mask: 1,
+            reserved: 0,
+        };
+        assert_eq!(
+            validate_nsto_entry_table(&[aligned_body_entry], 8, 22, NSTO_ISA_AARCH64_NEON),
+            Err(NstoCoreError::BadCodeAlignment)
+        );
+
+        // Positive control: body_offset = 16, body_len = 4, code_len = 20
+        let valid_buf = make_a64_single_entry_nsto(16, 4, 20);
+        assert!(parse_nsto_header(&valid_buf).is_ok());
+        assert_eq!(
+            validate_nsto_entry_table(&[aligned_body_entry], 8, 20, NSTO_ISA_AARCH64_NEON),
+            Ok(20)
+        );
+    }
+
+    #[test]
+    fn enforces_64_mib_max_file_bytes_and_gt_256_contract_id_uniqueness() {
+        assert_eq!(NSTO_MAX_FILE_BYTES, 64u64 * 1024u64 * 1024u64);
+        assert!(NSTO_MAX_FILE_BYTES <= i32::MAX as u64);
+
+        // Exact 64 MiB cap accepted; 64 MiB + 1 rejected with FileTooLarge.
+        assert!(
+            validate_nsto_layout_bounds(
+                1,
+                0,
+                112,
+                NSTO_MAX_FILE_BYTES - 112,
+                NSTO_MAX_FILE_BYTES
+            )
+            .is_ok()
+        );
+        assert_eq!(
+            validate_nsto_layout_bounds(
+                1,
+                0,
+                112,
+                NSTO_MAX_FILE_BYTES - 111,
+                NSTO_MAX_FILE_BYTES + 1
+            ),
+            Err(NstoCoreError::FileTooLarge)
+        );
+
+        // > 256 entries (300 entries): unique succeeds, duplicate between slot 0 and 299 fails.
+        let mut entries: Vec<NstoEntryRecord> = Vec::with_capacity(300);
+        for i in 0..300u32 {
+            entries.push(NstoEntryRecord {
+                contract_id: ContractId256 {
+                    w0: (i as u64) + 1u64,
+                    w1: 0,
+                    w2: 0,
+                    w3: 0,
+                },
+                slot_index: i,
+                body_offset: 300 * 8 + i * 16,
+                body_len: 4,
+                stack_bound_bytes: 32,
+                cap_mask: 1,
+                reserved: 0,
+            });
+        }
+        assert_eq!(validate_nsto_contract_ids_unique(&entries), Ok(()));
+
+        entries[299].contract_id = entries[0].contract_id;
+        assert_eq!(
+            validate_nsto_contract_ids_unique(&entries),
+            Err(NstoCoreError::DuplicateContractId)
+        );
+
+        // > NSTO_MAX_ENTRIES rejected fail-closed.
+        let mut too_many: Vec<NstoEntryRecord> = Vec::with_capacity((NSTO_MAX_ENTRIES as usize) + 1);
+        for i in 0..=(NSTO_MAX_ENTRIES) {
+            too_many.push(NstoEntryRecord {
+                contract_id: ContractId256 {
+                    w0: (i as u64) + 1u64,
+                    w1: 0,
+                    w2: 0,
+                    w3: 0,
+                },
+                slot_index: i,
+                body_offset: 0,
+                body_len: 4,
+                stack_bound_bytes: 0,
+                cap_mask: 0,
+                reserved: 0,
+            });
+        }
+        assert_eq!(
+            validate_nsto_contract_ids_unique(&too_many),
+            Err(NstoCoreError::EntryCountExceedsMax)
+        );
+    }
 }
