@@ -3568,5 +3568,608 @@ theorem neg_w52_a64_live_nzcv_blocks_dead_subs_elim :
   refine ⟨?_, by decide, by decide, by decide⟩
   simp only [w52A64Exec, w52A64Step, w52A64UpdateReg_overwrite]
 
+/-! ============================================================================
+    SECTION 9: Exact Byte-Level Decoder for `ExtRewriteInst` (Scalar, VEX2,
+               7-Byte EVEX `VPROLD`/`VPROLQ`) & Universal Roundtrip (`[P1-27c]`)
+    ============================================================================ -/
+
+/-- Decode a 2-bit packed SIMD register encoding (`0..3`) to `VReg`. -/
+private def vregOfEnc : UInt8 → Option VReg
+  | 0 => some .v0
+  | 1 => some .v1
+  | 2 => some .v2
+  | 3 => some .v3
+  | _ => none
+
+private theorem vregOfEnc_enc (v : VReg) : vregOfEnc v.enc = some v := by
+  cases v <;> rfl
+
+/-- Decode x86-64 `0x0F 0x8x` Jcc second opcode byte back to `CondCode`. -/
+private def decodeRwCondOpcode : UInt8 → Option CondCode
+  | 0x84 => some .eq
+  | 0x85 => some .ne
+  | 0x82 => some .ult
+  | 0x83 => some .uge
+  | 0x86 => some .ule
+  | 0x87 => some .ugt
+  | 0x8C => some .slt
+  | 0x8D => some .sge
+  | 0x8E => some .sle
+  | 0x8F => some .sgt
+  | _    => none
+
+private theorem decodeRwCondOpcode_encode (cc : CondCode) :
+    decodeRwCondOpcode (rwCondOpcode cc) = some cc := by
+  cases cc <;> rfl
+
+/-- Decode 4 little-endian bytes to a `BitVec 32`. -/
+private def extLe4ToBv32 (b0 b1 b2 b3 : UInt8) : BitVec 32 :=
+  b3.toBitVec ++ b2.toBitVec ++ b1.toBitVec ++ b0.toBitVec
+
+/-- Decode 8 little-endian bytes to a 64-bit `W = BitVec 64`. -/
+private def extLe8ToBv64 (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : W :=
+  extLe4ToBv32 b4 b5 b6 b7 ++ extLe4ToBv32 b0 b1 b2 b3
+
+/-- Encoding validity predicate for `ExtRewriteInst`: branch targets fit in 32 bits (`< 2^32`). -/
+def extInstEncodable : ExtRewriteInst → Prop
+  | .condBranch _ target => target < 2 ^ 32
+  | _                    => True
+
+/-- Helper decoding the body following a REX.W prefix (`rBit = REX.R`, `bBit = REX.B`). -/
+private def decodeExtRexW (rBit bBit : Bool) : List UInt8 → Option (ExtRewriteInst × List UInt8)
+  | 0x89 :: modrm :: rest =>
+    let md := modrm &&& 0xC0
+    let reg3 := (modrm >>> 3) &&& 0x07
+    let rm3 := modrm &&& 0x07
+    if md == 0xC0 then
+      match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit rm3 with
+      | some src, some dst => some (.movRR dst src, rest)
+      | _, _ => none
+    else if md == 0x00 && rm3 == 0x04 then
+      match rest with
+      | 0x24 :: rest2 =>
+        match Gpr.ofExtLow3 bBit 0x04, Gpr.ofExtLow3 rBit reg3 with
+        | some addrReg, some valReg => some (.storeMem addrReg valReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x40 && rm3 == 0x05 then
+      match rest with
+      | 0x00 :: rest2 =>
+        match Gpr.ofExtLow3 bBit 0x05, Gpr.ofExtLow3 rBit reg3 with
+        | some addrReg, some valReg => some (.storeMem addrReg valReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x00 && rm3 != 0x04 && rm3 != 0x05 then
+      match Gpr.ofExtLow3 bBit rm3, Gpr.ofExtLow3 rBit reg3 with
+      | some addrReg, some valReg => some (.storeMem addrReg valReg, rest)
+      | _, _ => none
+    else none
+  | 0x8B :: modrm :: rest =>
+    let md := modrm &&& 0xC0
+    let reg3 := (modrm >>> 3) &&& 0x07
+    let rm3 := modrm &&& 0x07
+    if md == 0x00 && rm3 == 0x04 then
+      match rest with
+      | 0x24 :: rest2 =>
+        match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit 0x04 with
+        | some dst, some addrReg => some (.loadMem dst addrReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x40 && rm3 == 0x05 then
+      match rest with
+      | 0x00 :: rest2 =>
+        match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit 0x05 with
+        | some dst, some addrReg => some (.loadMem dst addrReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x00 && rm3 != 0x04 && rm3 != 0x05 then
+      match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit rm3 with
+      | some dst, some addrReg => some (.loadMem dst addrReg, rest)
+      | _, _ => none
+    else none
+  | 0x01 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.addRR dst src, rest)
+      | _, _ => none
+    else none
+  | 0x29 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.subRR dst src, rest)
+      | _, _ => none
+    else none
+  | 0x21 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.andRR dst src, rest)
+      | _, _ => none
+    else none
+  | 0x09 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.orRR dst src, rest)
+      | _, _ => none
+    else none
+  | 0x31 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.xorRR dst src, rest)
+      | _, _ => none
+    else none
+  | 0x39 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some rhs, some lhs => some (.cmpRR lhs rhs, rest)
+      | _, _ => none
+    else none
+  | 0x81 :: modrm :: i0 :: i1 :: i2 :: i3 :: rest =>
+    if !rBit && (modrm &&& 0xC0) == 0xC0 then
+      let ext := (modrm >>> 3) &&& 0x07
+      let imm := extLe4ToBv32 i0 i1 i2 i3
+      match Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some r =>
+        if ext == 0x00 then some (.addImm r imm, rest)
+        else if ext == 0x05 then some (.subImm r imm, rest)
+        else if ext == 0x04 then some (.andImm r imm, rest)
+        else if ext == 0x01 then some (.orImm r imm, rest)
+        else if ext == 0x06 then some (.xorImm r imm, rest)
+        else none
+      | none => none
+    else none
+  | 0xC1 :: modrm :: imm :: rest =>
+    if !rBit && (modrm &&& 0xC0) == 0xC0 then
+      let ext := (modrm >>> 3) &&& 0x07
+      match Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some r =>
+        if ext == 0x04 then some (.shlImm8 r imm, rest)
+        else if ext == 0x05 then some (.shrImm8 r imm, rest)
+        else if ext == 0x00 then some (.rol64 r imm, rest)
+        else none
+      | none => none
+    else none
+  | 0xF7 :: modrm :: rest =>
+    if !rBit && (modrm &&& 0xF8) == 0xD0 then
+      (Gpr.ofExtLow3 bBit (modrm &&& 0x07)).map fun r => (.notR r, rest)
+    else none
+  | 0x0F :: op2 :: rest =>
+    if !rBit && (op2 &&& 0xF8) == 0xC8 then
+      (Gpr.ofExtLow3 bBit (op2 &&& 0x07)).map fun r => (.bswap64 r, rest)
+    else none
+  | op :: i0 :: i1 :: i2 :: i3 :: i4 :: i5 :: i6 :: i7 :: rest =>
+    if !rBit && (op &&& 0xF8) == 0xB8 then
+      (Gpr.ofExtLow3 bBit (op &&& 0x07)).map fun dst =>
+        (.movImm64 dst (extLe8ToBv64 i0 i1 i2 i3 i4 i5 i6 i7), rest)
+    else none
+  | _ => none
+
+/-- **Real Byte-Level Decoder (`decodeExtInst`, `[P1-27c]`):**
+    Decodes ALL 30 `ExtRewriteInst` forms directly from raw x86-64 / VEX2 / 7-byte EVEX bytes:
+    - Scalar (`nop`, `movRR`, `movZero`, `movImm64`, `*Imm`, `shl/shr/rol64`, `*RR`, `notR`,
+      `bswap64`, `loadMem` w/ SIB/disp8, `storeMem` w/ SIB/disp8, `cmpRR`, `condBranch`, `ret`),
+    - VEX2 (`0xC5 vvvv op modrm`: `vXorRR`, `vAndRR`, `vOrRR`) + SSE `pxor` (`vZero`),
+    - **7-byte EVEX** (`0x62, 0xF1, P1, 0x08, 0x72, ModRM, imm8`: `vRol32x4` `VPROLD` w/ `W=0`,
+      `vRol64x2` `VPROLQ` w/ `W=1`).
+    Fails closed (`none`) on ANY malformed, truncated (including 5-byte EVEX!), or unknown bytes. -/
+def decodeExtInst : List UInt8 → Option (ExtRewriteInst × List UInt8)
+  | 0x90 :: rest => some (.nop, rest)
+  | 0xC3 :: rest => some (.ret, rest)
+  | 0x31 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 false ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 false (modrm &&& 0x07) with
+      | some r1, some r2 => if r1 == r2 then some (.movZero r1, rest) else none
+      | _, _ => none
+    else none
+  | 0x45 :: 0x31 :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match Gpr.ofExtLow3 true ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 true (modrm &&& 0x07) with
+      | some r1, some r2 => if r1 == r2 then some (.movZero r1, rest) else none
+      | _, _ => none
+    else none
+  | 0xC5 :: vvvv :: op :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match vregOfEnc ((modrm >>> 3) &&& 0x07), vregOfEnc (modrm &&& 0x07) with
+      | some dst, some src =>
+        if vvvv == (0xF9 : UInt8) - (dst.enc <<< 3) then
+          if op == 0xEF then some (.vXorRR dst src, rest)
+          else if op == 0xDB then some (.vAndRR dst src, rest)
+          else if op == 0xEB then some (.vOrRR dst src, rest)
+          else none
+        else none
+      | _, _ => none
+    else none
+  | 0x62 :: 0xF1 :: p1 :: 0x08 :: 0x72 :: modrm :: imm :: rest =>
+    if (modrm &&& 0xF8) == 0xC8 then
+      match vregOfEnc (modrm &&& 0x07) with
+      | some v =>
+        if p1 == (0x7D : UInt8) - (v.enc <<< 3) then some (.vRol32x4 v imm, rest)
+        else if p1 == (0xFD : UInt8) - (v.enc <<< 3) then some (.vRol64x2 v imm, rest)
+        else none
+      | none => none
+    else none
+  | 0x0F :: 0xEF :: modrm :: rest =>
+    if (modrm &&& 0xC0) == 0xC0 then
+      match vregOfEnc ((modrm >>> 3) &&& 0x07), vregOfEnc (modrm &&& 0x07) with
+      | some d1, some d2 => if d1 == d2 then some (.vZero d1, rest) else none
+      | _, _ => none
+    else none
+  | 0x0F :: op2 :: i0 :: i1 :: i2 :: i3 :: rest =>
+    match decodeRwCondOpcode op2 with
+    | some cc => some (.condBranch cc (extLe4ToBv32 i0 i1 i2 i3).toNat, rest)
+    | none => none
+  | 0x48 :: rest => decodeExtRexW false false rest
+  | 0x49 :: rest => decodeExtRexW false true rest
+  | 0x4C :: rest => decodeExtRexW true false rest
+  | 0x4D :: rest => decodeExtRexW true true rest
+  | _ => none
+
+/-- Fuel-bounded iterative program decoder built on `decodeExtInst`. -/
+def decodeExtProgAux : Nat → List UInt8 → Option (List ExtRewriteInst)
+  | _, [] => some []
+  | 0, _ :: _ => none
+  | fuel + 1, bs =>
+    match decodeExtInst bs with
+    | some (ins, rest) =>
+      match decodeExtProgAux fuel rest with
+      | some prog => some (ins :: prog)
+      | none => none
+    | none => none
+
+/-- Full program byte decoder (`List UInt8 → Option (List ExtRewriteInst)`). -/
+def decodeExtProg (bs : List UInt8) : Option (List ExtRewriteInst) :=
+  decodeExtProgAux bs.length bs
+
+-- Factored byte-level roundtrip helpers (strict 8 MiB `nanoda_bin`-safe)
+private theorem decodeExtInst_rwRexW (reg rm : Gpr) (rest : List UInt8) :
+    decodeExtInst (rwRexW reg rm :: rest) = decodeExtRexW reg.isExt rm.isExt rest := by
+  unfold rwRexW
+  cases reg.isExt <;> cases rm.isExt <;> rfl
+
+private theorem decodeExtInst_rexW_imm (r : Gpr) (rest : List UInt8) :
+    decodeExtInst ((if r.isExt then (0x49 : UInt8) else 0x48) :: rest) =
+      decodeExtRexW false r.isExt rest := by
+  cases r.isExt <;> rfl
+
+private theorem ext_u8_eq_ofNat_toNat (x : UInt8) : UInt8.ofNat x.toNat = x := by
+  apply UInt8.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  change x.toNat % 256 = x.toNat
+  exact Nat.mod_eq_of_lt x.toBitVec.isLt
+
+private theorem ext_gpr_low3_lt8 (g : Gpr) : g.low3.toNat < 8 := by
+  cases g <;> decide
+
+private theorem ext_modrm_rr_fin :
+    ∀ (x y : Fin 8),
+      let a := UInt8.ofNat x.val
+      let b := UInt8.ofNat y.val
+      (((0xC0 : UInt8) ||| (a <<< 3) ||| b) &&& 0xC0) = 0xC0 ∧
+      ((((0xC0 : UInt8) ||| (a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+      (((0xC0 : UInt8) ||| (a <<< 3) ||| b) &&& 0x07) = b := by
+  decide
+
+private theorem ext_mod00_fin :
+    ∀ (x y : Fin 8),
+      let a := UInt8.ofNat x.val
+      let b := UInt8.ofNat y.val
+      (((a <<< 3) ||| b) &&& 0xC0) = 0x00 ∧
+      ((((a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+      (((a <<< 3) ||| b) &&& 0x07) = b := by
+  decide
+
+private theorem ext_mod01_rm5_fin :
+    ∀ (x : Fin 8),
+      let a := UInt8.ofNat x.val
+      (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0xC0) = 0x40 ∧
+      ((((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) >>> 3) &&& 0x07) = a ∧
+      (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0x07) = 0x05 := by
+  decide
+
+private theorem ext_modrm_rr_fields (a b : UInt8) (ha : a.toNat < 8) (hb : b.toNat < 8) :
+    (((0xC0 : UInt8) ||| (a <<< 3) ||| b) &&& 0xC0) = 0xC0 ∧
+    ((((0xC0 : UInt8) ||| (a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+    (((0xC0 : UInt8) ||| (a <<< 3) ||| b) &&& 0x07) = b := by
+  have h := ext_modrm_rr_fin ⟨a.toNat, ha⟩ ⟨b.toNat, hb⟩
+  simpa only [ext_u8_eq_ofNat_toNat] using h
+
+private theorem ext_mod00_fields (a b : UInt8) (ha : a.toNat < 8) (hb : b.toNat < 8) :
+    (((a <<< 3) ||| b) &&& 0xC0) = 0x00 ∧
+    ((((a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+    (((a <<< 3) ||| b) &&& 0x07) = b := by
+  have h := ext_mod00_fin ⟨a.toNat, ha⟩ ⟨b.toNat, hb⟩
+  simpa only [ext_u8_eq_ofNat_toNat] using h
+
+private theorem ext_mod01_rm5_fields (a : UInt8) (ha : a.toNat < 8) :
+    (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0xC0) = 0x40 ∧
+    ((((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) >>> 3) &&& 0x07) = a ∧
+    (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0x07) = 0x05 := by
+  have h := ext_mod01_rm5_fin ⟨a.toNat, ha⟩
+  simpa only [ext_u8_eq_ofNat_toNat] using h
+
+private theorem extLe4ToBv32_u32ToLeBytes (v : BitVec 32) :
+    extLe4ToBv32
+      (UInt8.ofBitVec (v.extractLsb' 0 8))
+      (UInt8.ofBitVec (v.extractLsb' 8 8))
+      (UInt8.ofBitVec (v.extractLsb' 16 8))
+      (UInt8.ofBitVec (v.extractLsb' 24 8)) = v := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [extLe4ToBv32, BitVec.getLsbD_append, UInt8.toBitVec_ofBitVec,
+    BitVec.getLsbD_extractLsb']
+  by_cases h8 : i < 8
+  · simp [h8]
+  · by_cases h16 : i < 16
+    · have h1 : i - 8 < 8 := by omega
+      have h2 : 8 + (i - 8) = i := by omega
+      simp [h8, h1, h2]
+    · by_cases h24 : i < 24
+      · have h1 : ¬ (i - 8 < 8) := by omega
+        have h2 : i - 8 - 8 < 8 := by omega
+        have h3 : 16 + (i - 8 - 8) = i := by omega
+        simp [h8, h1, h2, h3]
+      · have h1 : ¬ (i - 8 < 8) := by omega
+        have h2 : ¬ (i - 8 - 8 < 8) := by omega
+        have h3 : i - 8 - 8 - 8 < 8 := by omega
+        have h4 : 24 + (i - 8 - 8 - 8) = i := by omega
+        simp [h8, h1, h2, h3, h4]
+
+private theorem extLe8ToBv64_extract (v : W) :
+    extLe8ToBv64
+      (UInt8.ofBitVec ((v.extractLsb' 0 32).extractLsb' 0 8))
+      (UInt8.ofBitVec ((v.extractLsb' 0 32).extractLsb' 8 8))
+      (UInt8.ofBitVec ((v.extractLsb' 0 32).extractLsb' 16 8))
+      (UInt8.ofBitVec ((v.extractLsb' 0 32).extractLsb' 24 8))
+      (UInt8.ofBitVec ((v.extractLsb' 32 32).extractLsb' 0 8))
+      (UInt8.ofBitVec ((v.extractLsb' 32 32).extractLsb' 8 8))
+      (UInt8.ofBitVec ((v.extractLsb' 32 32).extractLsb' 16 8))
+      (UInt8.ofBitVec ((v.extractLsb' 32 32).extractLsb' 24 8)) = v := by
+  unfold extLe8ToBv64
+  rw [extLe4ToBv32_u32ToLeBytes, extLe4ToBv32_u32ToLeBytes]
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_append, BitVec.getLsbD_extractLsb']
+  by_cases h32 : i < 32
+  · simp [h32]
+  · have h1 : i - 32 < 32 := by omega
+    have h2 : 32 + (i - 32) = i := by omega
+    simp [h32, h1, h2]
+
+-- Per-family roundtrip lemmas (factored so `nanoda_bin` stays strictly < 8 MiB!)
+private theorem decodeExt_movImm64_bytes (dst : Gpr) (i0 i1 i2 i3 i4 i5 i6 i7 : UInt8) (rest : List UInt8) :
+    decodeExtRexW false dst.isExt (((0xB8 : UInt8) + dst.low3) :: i0 :: i1 :: i2 :: i3 :: i4 :: i5 :: i6 :: i7 :: rest) =
+      some (.movImm64 dst (extLe8ToBv64 i0 i1 i2 i3 i4 i5 i6 i7), rest) := by
+  cases dst <;> rfl
+
+private theorem decodeExt_aluImm_bytes (r : Gpr) (i0 i1 i2 i3 : UInt8) (rest : List UInt8) :
+    decodeExtRexW false r.isExt (0x81 :: ((0xC0 : UInt8) + r.low3) :: i0 :: i1 :: i2 :: i3 :: rest) =
+      some (.addImm r (extLe4ToBv32 i0 i1 i2 i3), rest) ∧
+    decodeExtRexW false r.isExt (0x81 :: ((0xE8 : UInt8) + r.low3) :: i0 :: i1 :: i2 :: i3 :: rest) =
+      some (.subImm r (extLe4ToBv32 i0 i1 i2 i3), rest) ∧
+    decodeExtRexW false r.isExt (0x81 :: ((0xE0 : UInt8) + r.low3) :: i0 :: i1 :: i2 :: i3 :: rest) =
+      some (.andImm r (extLe4ToBv32 i0 i1 i2 i3), rest) ∧
+    decodeExtRexW false r.isExt (0x81 :: ((0xC8 : UInt8) + r.low3) :: i0 :: i1 :: i2 :: i3 :: rest) =
+      some (.orImm r (extLe4ToBv32 i0 i1 i2 i3), rest) ∧
+    decodeExtRexW false r.isExt (0x81 :: ((0xF0 : UInt8) + r.low3) :: i0 :: i1 :: i2 :: i3 :: rest) =
+      some (.xorImm r (extLe4ToBv32 i0 i1 i2 i3), rest) := by
+  cases r <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem decodeExt_shift_not_bswap (r : Gpr) (imm : UInt8) (rest : List UInt8) :
+    decodeExtInst (encodeExtInst (.shlImm8 r imm) ++ rest) = some (.shlImm8 r imm, rest) ∧
+    decodeExtInst (encodeExtInst (.shrImm8 r imm) ++ rest) = some (.shrImm8 r imm, rest) ∧
+    decodeExtInst (encodeExtInst (.rol64 r imm) ++ rest) = some (.rol64 r imm, rest) ∧
+    decodeExtInst (encodeExtInst (.notR r) ++ rest) = some (.notR r, rest) ∧
+    decodeExtInst (encodeExtInst (.bswap64 r) ++ rest) = some (.bswap64 r, rest) ∧
+    decodeExtInst (encodeExtInst (.movZero r) ++ rest) = some (.movZero r, rest) := by
+  cases r <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem decodeExt_rr_cases (dst src : Gpr) (rest : List UInt8) :
+    decodeExtInst (encodeExtInst (.movRR dst src) ++ rest) = some (.movRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.addRR dst src) ++ rest) = some (.addRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.subRR dst src) ++ rest) = some (.subRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.andRR dst src) ++ rest) = some (.andRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.orRR dst src) ++ rest) = some (.orRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.xorRR dst src) ++ rest) = some (.xorRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.cmpRR dst src) ++ rest) = some (.cmpRR dst src, rest) := by
+  have hrm := ext_modrm_rr_fields src.low3 dst.low3 (ext_gpr_low3_lt8 src) (ext_gpr_low3_lt8 dst)
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_⟩ <;>
+    simp only [encodeExtInst, rwModRmRR, List.cons_append, List.nil_append,
+      decodeExtInst_rwRexW, decodeExtRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+
+private theorem decodeExt_loadMem (dst addrReg : Gpr) (rest : List UInt8) :
+    decodeExtInst (encodeExtInst (.loadMem dst addrReg) ++ rest) = some (.loadMem dst addrReg, rest) := by
+  have h00_4 := ext_mod00_fields dst.low3 0x04 (ext_gpr_low3_lt8 dst) (by decide)
+  have h01_5 := ext_mod01_rm5_fields dst.low3 (ext_gpr_low3_lt8 dst)
+  have h00_a := ext_mod00_fields dst.low3 addrReg.low3 (ext_gpr_low3_lt8 dst) (ext_gpr_low3_lt8 addrReg)
+  by_cases h4 : addrReg.low3 = 4
+  · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h4] at h2
+    simp only [encodeExtInst, h4, beq_self_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, decodeExtInst_rwRexW, decodeExtRexW,
+      h00_4.1, h00_4.2.1, h00_4.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+  · have h4f : (addrReg.low3 == 4) = false := beq_false_of_ne h4
+    by_cases h5 : addrReg.low3 = 5
+    · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h5] at h2
+      simp only [encodeExtInst, h5, show ((5 : UInt8) == 4) = false from rfl,
+        beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, decodeExtInst_rwRexW, decodeExtRexW,
+        h01_5.1, h01_5.2.1, h01_5.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+      rfl
+    · have h5f : (addrReg.low3 == 5) = false := beq_false_of_ne h5
+      have h4n : (addrReg.low3 != 4) = true := bne_iff_ne.mpr h4
+      have h5n : (addrReg.low3 != 5) = true := bne_iff_ne.mpr h5
+      simp only [encodeExtInst, h4f, h5f, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, decodeExtInst_rwRexW, decodeExtRexW,
+        h00_a.1, h00_a.2.1, h00_a.2.2, h4n, h5n, Gpr.ofExtLow3_eq,
+        beq_self_eq_true, Bool.and_false, Bool.and_true]
+
+private theorem decodeExt_storeMem (addrReg valReg : Gpr) (rest : List UInt8) :
+    decodeExtInst (encodeExtInst (.storeMem addrReg valReg) ++ rest) = some (.storeMem addrReg valReg, rest) := by
+  have h00_4 := ext_mod00_fields valReg.low3 0x04 (ext_gpr_low3_lt8 valReg) (by decide)
+  have h01_5 := ext_mod01_rm5_fields valReg.low3 (ext_gpr_low3_lt8 valReg)
+  have h00_a := ext_mod00_fields valReg.low3 addrReg.low3 (ext_gpr_low3_lt8 valReg) (ext_gpr_low3_lt8 addrReg)
+  by_cases h4 : addrReg.low3 = 4
+  · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h4] at h2
+    simp only [encodeExtInst, h4, beq_self_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, decodeExtInst_rwRexW, decodeExtRexW,
+      h00_4.1, h00_4.2.1, h00_4.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+    rfl
+  · have h4f : (addrReg.low3 == 4) = false := beq_false_of_ne h4
+    by_cases h5 : addrReg.low3 = 5
+    · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h5] at h2
+      simp only [encodeExtInst, h5, show ((5 : UInt8) == 4) = false from rfl,
+        beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, decodeExtInst_rwRexW, decodeExtRexW,
+        h01_5.1, h01_5.2.1, h01_5.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+      rfl
+    · have h5f : (addrReg.low3 == 5) = false := beq_false_of_ne h5
+      have h4n : (addrReg.low3 != 4) = true := bne_iff_ne.mpr h4
+      have h5n : (addrReg.low3 != 5) = true := bne_iff_ne.mpr h5
+      simp only [encodeExtInst, h4f, h5f, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, decodeExtInst_rwRexW, decodeExtRexW,
+        h00_a.1, h00_a.2.1, h00_a.2.2, h4n, h5n, Gpr.ofExtLow3_eq,
+        beq_self_eq_true, Bool.and_false, Bool.and_true]
+      rfl
+
+private theorem decodeExt_simd_vex2_evex (dst src : VReg) (imm : UInt8) (rest : List UInt8) :
+    decodeExtInst (encodeExtInst (.vXorRR dst src) ++ rest) = some (.vXorRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.vAndRR dst src) ++ rest) = some (.vAndRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.vOrRR dst src) ++ rest) = some (.vOrRR dst src, rest) ∧
+    decodeExtInst (encodeExtInst (.vZero dst) ++ rest) = some (.vZero dst, rest) ∧
+    decodeExtInst (encodeExtInst (.vRol32x4 dst imm) ++ rest) = some (.vRol32x4 dst imm, rest) ∧
+    decodeExtInst (encodeExtInst (.vRol64x2 dst imm) ++ rest) = some (.vRol64x2 dst imm, rest) := by
+  cases dst <;> cases src <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem decodeExt_condBranch_bytes (cc : CondCode) (i0 i1 i2 i3 : UInt8) (rest : List UInt8) :
+    decodeExtInst (0x0F :: rwCondOpcode cc :: i0 :: i1 :: i2 :: i3 :: rest) =
+      some (.condBranch cc (extLe4ToBv32 i0 i1 i2 i3).toNat, rest) := by
+  cases cc <;> rfl
+
+private theorem decodeExt_condBranch (cc : CondCode) (target : Nat) (rest : List UInt8)
+    (htgt : target < 2 ^ 32) :
+    decodeExtInst (encodeExtInst (.condBranch cc target) ++ rest) = some (.condBranch cc target, rest) := by
+  have hle := extLe4ToBv32_u32ToLeBytes (BitVec.ofNat 32 target)
+  have htoNat : (BitVec.ofNat 32 target).toNat = target := by
+    simp only [BitVec.toNat_ofNat]
+    exact Nat.mod_eq_of_lt htgt
+  simp only [encodeExtInst, u32ToLeBytes, List.cons_append, List.nil_append,
+    decodeExt_condBranch_bytes, hle, htoNat]
+
+/-- **Universal Byte-Level Roundtrip (`decodeExtInst_encodeExtInst_roundtrip`, `[P1-27c]`):**
+    For EVERY `insn : ExtRewriteInst` (scalar, VEX2, AND 7-byte EVEX `VPROLD`/`VPROLQ`)
+    satisfying `extInstEncodable insn` and ANY trailing bytes `rest`,
+    `decodeExtInst (encodeExtInst insn ++ rest) = some (insn, rest)`. -/
+theorem decodeExtInst_encodeExtInst_roundtrip (insn : ExtRewriteInst) (rest : List UInt8)
+    (henc : extInstEncodable insn) :
+    decodeExtInst (encodeExtInst insn ++ rest) = some (insn, rest) := by
+  cases insn with
+  | nop => rfl
+  | ret => rfl
+  | movRR dst src => exact (decodeExt_rr_cases dst src rest).1
+  | addRR dst src => exact (decodeExt_rr_cases dst src rest).2.1
+  | subRR dst src => exact (decodeExt_rr_cases dst src rest).2.2.1
+  | andRR dst src => exact (decodeExt_rr_cases dst src rest).2.2.2.1
+  | orRR dst src  => exact (decodeExt_rr_cases dst src rest).2.2.2.2.1
+  | xorRR dst src => exact (decodeExt_rr_cases dst src rest).2.2.2.2.2.1
+  | cmpRR lhs rhs => exact (decodeExt_rr_cases lhs rhs rest).2.2.2.2.2.2
+  | movZero dst => exact (decodeExt_shift_not_bswap dst 0 rest).2.2.2.2.2
+  | shlImm8 r imm => exact (decodeExt_shift_not_bswap r imm rest).1
+  | shrImm8 r imm => exact (decodeExt_shift_not_bswap r imm rest).2.1
+  | rol64 r imm => exact (decodeExt_shift_not_bswap r imm rest).2.2.1
+  | notR r => exact (decodeExt_shift_not_bswap r 0 rest).2.2.2.1
+  | bswap64 r => exact (decodeExt_shift_not_bswap r 0 rest).2.2.2.2.1
+  | movImm64 dst imm =>
+    simp only [encodeExtInst, u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append,
+      decodeExtInst_rexW_imm, decodeExt_movImm64_bytes, extLe8ToBv64_extract]
+  | addImm r imm =>
+    simp only [encodeExtInst, u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append,
+      decodeExtInst_rexW_imm, (decodeExt_aluImm_bytes r _ _ _ _ rest).1, extLe4ToBv32_u32ToLeBytes]
+  | subImm r imm =>
+    simp only [encodeExtInst, u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append,
+      decodeExtInst_rexW_imm, (decodeExt_aluImm_bytes r _ _ _ _ rest).2.1, extLe4ToBv32_u32ToLeBytes]
+  | andImm r imm =>
+    simp only [encodeExtInst, u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append,
+      decodeExtInst_rexW_imm, (decodeExt_aluImm_bytes r _ _ _ _ rest).2.2.1, extLe4ToBv32_u32ToLeBytes]
+  | orImm r imm =>
+    simp only [encodeExtInst, u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append,
+      decodeExtInst_rexW_imm, (decodeExt_aluImm_bytes r _ _ _ _ rest).2.2.2.1, extLe4ToBv32_u32ToLeBytes]
+  | xorImm r imm =>
+    simp only [encodeExtInst, u32ToLeBytes, List.append_assoc, List.cons_append, List.nil_append,
+      decodeExtInst_rexW_imm, (decodeExt_aluImm_bytes r _ _ _ _ rest).2.2.2.2, extLe4ToBv32_u32ToLeBytes]
+  | vXorRR dst src => exact (decodeExt_simd_vex2_evex dst src 0 rest).1
+  | vAndRR dst src => exact (decodeExt_simd_vex2_evex dst src 0 rest).2.1
+  | vOrRR dst src  => exact (decodeExt_simd_vex2_evex dst src 0 rest).2.2.1
+  | vZero dst      => exact (decodeExt_simd_vex2_evex dst .v0 0 rest).2.2.2.1
+  | vRol32x4 v imm => exact (decodeExt_simd_vex2_evex v .v0 imm rest).2.2.2.2.1
+  | vRol64x2 v imm => exact (decodeExt_simd_vex2_evex v .v0 imm rest).2.2.2.2.2
+  | loadMem dst addrReg => exact decodeExt_loadMem dst addrReg rest
+  | storeMem addrReg valReg => exact decodeExt_storeMem addrReg valReg rest
+  | condBranch cc target => exact decodeExt_condBranch cc target rest henc
+
+private theorem encodeExtInst_length_pos (ins : ExtRewriteInst) :
+    0 < (encodeExtInst ins).length := by
+  cases ins <;> simp only [encodeExtInst] <;> (try split) <;> (try split) <;> simp [u32ToLeBytes]
+
+private theorem encodeExtProg_length_ge (prog : List ExtRewriteInst) :
+    prog.length ≤ (encodeExtProg prog).length := by
+  induction prog with
+  | nil => exact Nat.le_refl 0
+  | cons ins rest ih =>
+    simp only [encodeExtProg, List.flatMap_cons, List.length_append, List.length_cons] at ih ⊢
+    have hpos := encodeExtInst_length_pos ins
+    omega
+
+private theorem decodeExtProgAux_encode_roundtrip :
+    ∀ (prog : List ExtRewriteInst) (fuel : Nat),
+      prog.length ≤ fuel →
+      (∀ ins ∈ prog, extInstEncodable ins) →
+      decodeExtProgAux fuel (encodeExtProg prog) = some prog
+  | [], fuel, _, _ => by cases fuel <;> rfl
+  | ins :: rest, 0, hle, _ => by simp at hle
+  | ins :: rest, fuel + 1, hle, hvalid => by
+    have hpos := encodeExtInst_length_pos ins
+    have hne : encodeExtInst ins ++ encodeExtProg rest ≠ [] := by
+      intro hnil
+      have hlen := congrArg List.length hnil
+      rw [List.length_append, List.length_nil] at hlen
+      omega
+    have hdec := decodeExtInst_encodeExtInst_roundtrip ins (encodeExtProg rest)
+      (hvalid ins (List.mem_cons_self ..))
+    have hrestValid : ∀ x ∈ rest, extInstEncodable x := fun x hx =>
+      hvalid x (List.mem_cons_of_mem ins hx)
+    have ih := decodeExtProgAux_encode_roundtrip rest fuel (by simp at hle; omega) hrestValid
+    cases hbytes : encodeExtInst ins ++ encodeExtProg rest with
+    | nil => exact absurd hbytes hne
+    | cons b bs =>
+      have hdec' : decodeExtInst (b :: bs) = some (ins, encodeExtProg rest) := by
+        rw [← hbytes]; exact hdec
+      change decodeExtProgAux (fuel + 1) (encodeExtInst ins ++ encodeExtProg rest) = some (ins :: rest)
+      rw [hbytes]
+      simp only [decodeExtProgAux, hdec', ih]
+
+/-- **Universal Full-Program Byte Roundtrip (`decodeExtProg_encodeExtProg_roundtrip`, `[P1-27c]`):**
+    Every encodable `List ExtRewriteInst` program roundtrips identically through
+    `decodeExtProg (encodeExtProg prog) = some prog`. -/
+theorem decodeExtProg_encodeExtProg_roundtrip (prog : List ExtRewriteInst)
+    (hvalid : ∀ ins ∈ prog, extInstEncodable ins) :
+    decodeExtProg (encodeExtProg prog) = some prog :=
+  decodeExtProgAux_encode_roundtrip prog (encodeExtProg prog).length
+    (encodeExtProg_length_ge prog) hvalid
+
+/-- **Fail-Closed Negative Control (`neg_ext_truncated_5byte_evex_rejected`, `[P1-27c]`):**
+    Proves that 5-byte truncated EVEX prefixes (`[0x62, 0xF1, 0x7D, 0x08, 0x72]` for `VPROLD`
+    and `[0x62, 0xF1, 0xFD, 0x08, 0x72]` for `VPROLQ`, missing ModRM + imm8) strictly decode
+    to `none`, whereas valid 7-byte EVEX encodings (`length = 7`) decode back to the exact
+    `vRol32x4` / `vRol64x2` instructions! -/
+theorem neg_ext_truncated_5byte_evex_rejected :
+    decodeExtInst [0x62, 0xF1, 0x7D, 0x08, 0x72] = none ∧
+    decodeExtInst [0x62, 0xF1, 0xFD, 0x08, 0x72] = none ∧
+    decodeExtProg [0x62, 0xF1, 0x7D, 0x08, 0x72] = none ∧
+    decodeExtProg [0x62, 0xF1, 0xFD, 0x08, 0x72] = none ∧
+    (encodeExtInst (.vRol32x4 .v0 7)).length = 7 ∧
+    (encodeExtInst (.vRol64x2 .v3 13)).length = 7 ∧
+    decodeExtInst (encodeExtInst (.vRol32x4 .v0 7)) = some (.vRol32x4 .v0 7, []) ∧
+    decodeExtInst (encodeExtInst (.vRol64x2 .v3 13)) = some (.vRol64x2 .v3 13, []) :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 end NobleRewriteTraceExt
 
