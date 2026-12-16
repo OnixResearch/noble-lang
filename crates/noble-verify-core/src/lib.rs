@@ -21,6 +21,7 @@ pub mod option_b_dag;
 pub mod pilot_binding;
 pub mod ports;
 pub mod pqc_lms;
+pub mod proof_commit;
 pub mod proof_index; pub mod recipe;
 pub mod release_receipt_wire;
 pub mod resource_bound;
@@ -83,6 +84,28 @@ pub use pilot_binding::{
     E_IMAGE_UNDECODABLE_INSTRUCTION, E_PILOT_SOURCE_AUTHORITY_MISMATCH,
     E_PILOT_SOURCE_PARSE_FAILED, PILOT_STATEMENT_DIGEST_DOMAIN,
     VALIDATED_IMAGE_BINDING_DIGEST_DOMAIN,
+};
+pub use proof_commit::{
+    validate_proof_commit_hex64, verify_proof_commit_derivation, KernelReplayReceipt,
+    KernelReplayStatus, OfflineKernelName, PackageLmsAuthDigest, ProofAttestationDigest,
+    ProofCommitBuildInputs, ProofCommitDerivationV1, ProofCommitError, ProofCommitVerdict,
+    TripleKernelBundle, UntrustedAutomationKind, UntrustedAutomationProvenance,
+    E_PROOF_COMMIT_ATTESTATION_MISMATCH, E_PROOF_COMMIT_DERIVATION_ID_MISMATCH,
+    E_PROOF_COMMIT_DIGEST_CONFLATION, E_PROOF_COMMIT_DUPLICATE_KERNEL,
+    E_PROOF_COMMIT_INVALID_DIGEST, E_PROOF_COMMIT_KERNEL_FAILED,
+    E_PROOF_COMMIT_KERNEL_FLAG_VIOLATION, E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH,
+    E_PROOF_COMMIT_MISSING_KERNEL, E_PROOF_COMMIT_NON_OFFLINE_SANDBOX,
+    E_PROOF_COMMIT_SORRY_FORBIDDEN, E_PROOF_COMMIT_TCB_AUTOMATION_TAINT,
+    E_PROOF_COMMIT_TOO_MANY_AUTOMATION_RECORDS, E_PROOF_COMMIT_TREE_ID_MISMATCH,
+    E_PROOF_COMMIT_UNSUPPORTED_SCHEMA, E_PROOF_COMMIT_VERUS_GATE_FAILED,
+    MAX_UNTRUSTED_AUTOMATION_RECORDS, PROOF_COMMIT_ATTESTATION_DIGEST_DOMAIN_V1,
+    PROOF_COMMIT_DERIVATION_DIGEST_DOMAIN_V1, PROOF_COMMIT_LEAN_TOOLCHAIN_PIN,
+    PROOF_COMMIT_SCHEMA_V1, PROOF_COMMIT_TREE_ID_DOMAIN_V1,
+};
+pub use noble_pcc_elf_core::text_early_cutoff::{
+    blake3_hash_nostd, evaluate_floating_npkg_cutoff, evaluate_floating_npkg_cutoff_from_bytes,
+    Blake3HasherNoStd, CutoffChangeReason, FloatingNpkgEarlyCutoff, TextEarlyCutoffError,
+    TextManifestDigestV1, PINNED_SPEC_MANIFEST_SCHEMA_V2, TEXT_MANIFEST_CUTOFF_DOMAIN_V1,
 };
 pub use proof_index::{
     ClaimKind, ProofIndex, ProofIndexEntry, ProofIndexError, ProofIndexKey, ProofIndexSummary,

@@ -24,7 +24,15 @@ extern crate alloc;
 
 pub mod core;
 pub mod mantle_compat;
+pub mod proof_commit_store;
 pub mod storage_port;
+
+pub use proof_commit_store::{
+    reassemble_leanexport_chunks, split_newline_aligned_leanexport_chunks, FloatingNpkgTipState,
+    LeanExportChunkManifest, LeanExportChunkPayload, LeanExportChunkRef, ProofCommitStore,
+    ProofCommitStoreError, PublishedProofCommit, SplitLeanExportResult,
+    DEFAULT_LEANEXPORT_CHUNK_TARGET_BYTES, LEANEXPORT_CHUNK_MANIFEST_SCHEMA_V1,
+};
 
 #[cfg(feature = "std")]
 pub mod fs_slot;
