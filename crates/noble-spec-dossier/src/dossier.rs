@@ -96,7 +96,59 @@ pub fn is_plausible_human_reviewer_name(name: &str) -> bool {
 }
 
 fn is_hex_sig_at_least_64(s: &str) -> bool {
-    s.len() >= 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() >= 64
+        && s.len().is_multiple_of(2)
+        && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Closed compile-time approval verdict replacing raw boolean checks on human approvals.
+///
+/// Intentionally does NOT derive `Deserialize` or `Default` — callers MUST match
+/// exhaustively on cryptographic SP 800-208 HSS/LMS verification vs unverified
+/// declarative signoffs vs rejected records.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub enum ApprovalVerdict {
+    VerifiedHss {
+        approved_by: String,
+        approved_at_utc: String,
+    },
+    VerifiedLms {
+        approved_by: String,
+        approved_at_utc: String,
+    },
+    UnverifiedDeclarative {
+        approved_by: Option<String>,
+        approved_at_utc: Option<String>,
+        approval_schema: String,
+        reason: String,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+impl ApprovalVerdict {
+    /// Returns `true` ONLY for cryptographically verified SP 800-208 HSS or LMS approvals.
+    pub const fn is_cryptographically_verified(&self) -> bool {
+        match self {
+            Self::VerifiedHss {
+                approved_by: _,
+                approved_at_utc: _,
+            }
+            | Self::VerifiedLms {
+                approved_by: _,
+                approved_at_utc: _,
+            } => true,
+            Self::UnverifiedDeclarative {
+                approved_by: _,
+                approved_at_utc: _,
+                approval_schema: _,
+                reason: _,
+            }
+            | Self::Rejected { reason: _ } => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -109,6 +161,65 @@ pub struct HumanApprovalStatus {
     pub signature_kind: Option<String>,
     pub crypto_verification_note: Option<&'static str>,
     pub reason: Option<String>,
+}
+
+impl HumanApprovalStatus {
+    /// Classify this approval evaluation into a closed compile-time [`ApprovalVerdict`]
+    /// so callers match exhaustively instead of inspecting raw `bool` fields.
+    pub fn verdict(&self) -> ApprovalVerdict {
+        if self.human_approved && self.cryptographic_signature_verified {
+            let (Some(by), Some(at)) = (self.approved_by.as_deref(), self.approved_at_utc.as_deref())
+            else {
+                return ApprovalVerdict::Rejected {
+                    reason: "verified_approval_missing_reviewer_or_timestamp".to_string(),
+                };
+            };
+            if by.trim().is_empty() || at.trim().is_empty() {
+                return ApprovalVerdict::Rejected {
+                    reason: "verified_approval_empty_reviewer_or_timestamp".to_string(),
+                };
+            }
+            return match self.approval_schema.as_deref() {
+                Some(APPROVAL_SCHEMA_HSS_V1) => ApprovalVerdict::VerifiedHss {
+                    approved_by: by.to_string(),
+                    approved_at_utc: at.to_string(),
+                },
+                Some(APPROVAL_SCHEMA_LMS_V1) => ApprovalVerdict::VerifiedLms {
+                    approved_by: by.to_string(),
+                    approved_at_utc: at.to_string(),
+                },
+                _ => ApprovalVerdict::Rejected {
+                    reason: "unrecognized_verified_approval_schema".to_string(),
+                },
+            };
+        }
+        if let Some(schema) = self.approval_schema.as_deref() {
+            if matches!(
+                self.reason.as_deref(),
+                Some(
+                    "unsigned_human_approval_not_cryptographically_verified"
+                        | "cryptographic_pubkey_required_for_approval_verification"
+                        | "embedded_human_signoff_not_cryptographically_verified"
+                )
+            ) {
+                return ApprovalVerdict::UnverifiedDeclarative {
+                    approved_by: self.approved_by.clone(),
+                    approved_at_utc: self.approved_at_utc.clone(),
+                    approval_schema: schema.to_string(),
+                    reason: self
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| "unverified_declarative_approval".to_string()),
+                };
+            }
+        }
+        ApprovalVerdict::Rejected {
+            reason: self
+                .reason
+                .clone()
+                .unwrap_or_else(|| "no_independent_human_approval".to_string()),
+        }
+    }
 }
 
 fn decode_hex32_opt(hex: Option<&str>) -> Option<[u8; 32]> {
@@ -452,6 +563,16 @@ pub fn verify_human_approval_with_pubkey(
     }
 }
 
+/// Evaluates a detached human approval record against an optional SP 800-208 LMS/HSS public key
+/// and returns a closed compile-time [`ApprovalVerdict`] enum.
+pub fn verify_human_approval_verdict_with_pubkey(
+    dossier: &Value,
+    approval_record: Option<&Value>,
+    pubkey: Option<&ApprovalPublicKey>,
+) -> ApprovalVerdict {
+    verify_human_approval_with_pubkey(dossier, approval_record, pubkey).verdict()
+}
+
 #[derive(Clone, Debug)]
 pub struct VerifyDossierOptions<'a> {
     pub repo_root: &'a Path,
@@ -459,7 +580,8 @@ pub struct VerifyDossierOptions<'a> {
     pub approval_record: Option<&'a Value>,
 }
 
-/// Verified dossier witness — intentionally does NOT derive `Deserialize`.
+/// Private-constructor verified dossier witness — intentionally does NOT derive `Deserialize` or
+/// `Default`, and cannot be constructed outside `dossier.rs` (enforced by private `_sealed` field).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedDossier {
     pub dossier_blake3: Hex64,
@@ -475,6 +597,30 @@ pub struct VerifiedDossier {
     pub corpus_mutation_kill_rate_100: bool,
     pub mutation_evidence_scope: &'static str,
     pub independent_human_review_required: bool,
+    #[serde(skip)]
+    _sealed: (),
+}
+
+impl VerifiedDossier {
+    pub fn dossier_blake3(&self) -> &Hex64 {
+        &self.dossier_blake3
+    }
+
+    pub fn spec_id(&self) -> &Hex64 {
+        &self.spec_id
+    }
+
+    pub fn contract_id(&self) -> &Hex64 {
+        &self.contract_id
+    }
+
+    pub fn abi_id(&self) -> Option<&Hex64> {
+        self.abi_id.as_ref()
+    }
+
+    pub fn approval_verdict(&self) -> ApprovalVerdict {
+        self.human_approval.verdict()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -962,6 +1108,7 @@ fn verify_standalone_parser_dossier(
         corpus_mutation_kill_rate_100: kill_100,
         mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
         independent_human_review_required: true,
+        _sealed: (),
     })
 }
 
@@ -1380,6 +1527,7 @@ pub fn verify_dossier_value_with_pubkey(
                 corpus_mutation_kill_rate_100: kill_rate_is_one,
                 mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
                 independent_human_review_required: true,
+                _sealed: (),
             });
         }
 
@@ -1661,6 +1809,7 @@ pub fn verify_dossier_value_with_pubkey(
         corpus_mutation_kill_rate_100: true,
         mutation_evidence_scope: MUTATION_EVIDENCE_SCOPE,
         independent_human_review_required: true,
+        _sealed: (),
     })
 }
 

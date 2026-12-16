@@ -423,7 +423,8 @@ fn append_hss_journal_entry(
         .map_err(|e| SignerError::new(E_SIGNER_IO, format!("fsync leaf_journal.ndjson: {e}")))
 }
 
-/// Parsed 4-layer identity fields extracted from a frozen Noble spec dossier JSON.
+/// Parsed & verified 4-layer identity fields extracted from a frozen Noble spec dossier JSON.
+/// Private `_sealed` field prevents unverified external struct-literal construction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DossierIdentity {
     pub dossier_blake3: [u8; 32],
@@ -434,6 +435,187 @@ pub struct DossierIdentity {
     pub spec_id_hex: String,
     pub contract_id_hex: String,
     pub abi_id_hex: String,
+    _sealed: (),
+}
+
+/// Private-constructor verified spec dossier newtype minted strictly AFTER recomputing
+/// canonical `dossier_blake3` and verifying 4-layer identity bindings (`spec_id`, `contract_id`,
+/// `abi_id`). ZERO `Deserialize`, ZERO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedDossier {
+    dossier_schema: String,
+    identity: DossierIdentity,
+}
+
+impl VerifiedDossier {
+    /// Load a dossier JSON file from disk, recompute canonical `dossier_blake3`, and verify
+    /// all 4-layer identity bindings before minting a [`VerifiedDossier`].
+    pub fn load_and_verify(dossier_path: &Path) -> Result<Self, SignerError> {
+        let raw = fs::read_to_string(dossier_path).map_err(|e| {
+            SignerError::new(
+                E_SIGNER_IO,
+                format!("failed reading dossier `{}`: {e}", dossier_path.display()),
+            )
+        })?;
+        Self::verify_json_str(&raw)
+    }
+
+    /// Parse raw dossier JSON, recompute canonical `dossier_blake3`, and verify 4-layer identity
+    /// bindings before minting a [`VerifiedDossier`].
+    pub fn verify_json_str(raw: &str) -> Result<Self, SignerError> {
+        let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
+            SignerError::new(
+                E_SIGNER_DOSSIER_INVALID,
+                format!("invalid dossier JSON: {e}"),
+            )
+        })?;
+        let dossier_obj = val
+            .get("dossier")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing top-level `dossier` object")
+            })?;
+        let dossier_schema = dossier_obj
+            .get("schema")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.schema` string")
+            })?;
+        if dossier_schema != "noble-spec-dossier/v1" && dossier_schema != "noble-spec-dossier/v2" {
+            return Err(SignerError::new(
+                E_SIGNER_DOSSIER_INVALID,
+                format!("unsupported dossier schema `{dossier_schema}`"),
+            ));
+        }
+        let dossier_blake3_hex = dossier_obj
+            .get("dossier_blake3")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SignerError::new(
+                    E_SIGNER_DOSSIER_INVALID,
+                    "missing `dossier.dossier_blake3` string",
+                )
+            })?
+            .to_string();
+
+        // Recompute canonical domain-separated dossier_blake3 over the dossier body so tampered
+        // bodies are rejected fail-closed in BOTH `sign_dossier` and `verify_dossier_approval`.
+        let mut core_map = dossier_obj.clone();
+        core_map.remove("dossier_blake3");
+        let canon_val = canonicalize_dossier_value(&serde_json::Value::Object(core_map))?;
+        let canon_json = serde_json::to_string(&canon_val).map_err(|e| {
+            SignerError::new(
+                E_SIGNER_DOSSIER_INVALID,
+                format!("failed canonicalizing dossier body: {e}"),
+            )
+        })?;
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(dossier_schema.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(canon_json.as_bytes());
+        let recomputed_b3 = hasher.finalize().to_hex().to_string();
+        if recomputed_b3 != dossier_blake3_hex {
+            return Err(SignerError::new(
+                E_SIGNER_DOSSIER_INVALID,
+                format!(
+                    "dossier body tampered: declared dossier_blake3 `{dossier_blake3_hex}` != recomputed `{recomputed_b3}`"
+                ),
+            ));
+        }
+        let ident = dossier_obj.get("identity").ok_or_else(|| {
+            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity` object")
+        })?;
+        let spec_id_hex = ident
+            .get("spec_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity.spec_id` string")
+            })?
+            .to_string();
+        let contract_id_hex = ident
+            .get("contract_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SignerError::new(
+                    E_SIGNER_DOSSIER_INVALID,
+                    "missing `dossier.identity.contract_id` string",
+                )
+            })?
+            .to_string();
+        let abi_ids = ident
+            .get("abi_ids")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity.abi_ids` array")
+            })?;
+        if abi_ids.len() != 1 {
+            return Err(SignerError::new(
+                E_SIGNER_DOSSIER_INVALID,
+                format!(
+                    "expected exactly 1 entry in `dossier.identity.abi_ids`, found {}",
+                    abi_ids.len()
+                ),
+            ));
+        }
+        let abi_id_hex = abi_ids[0]
+            .get("abi_id")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| {
+                SignerError::new(
+                    E_SIGNER_DOSSIER_INVALID,
+                    "missing `dossier.identity.abi_ids[0].abi_id` string",
+                )
+            })?
+            .to_string();
+
+        let dossier_blake3 = decode_fixed_hex_32("dossier_blake3", &dossier_blake3_hex)?;
+        let spec_id = decode_fixed_hex_32("spec_id", &spec_id_hex)?;
+        let contract_id = decode_fixed_hex_32("contract_id", &contract_id_hex)?;
+        let abi_id = decode_fixed_hex_32("abi_id", &abi_id_hex)?;
+
+        Ok(Self {
+            dossier_schema: dossier_schema.to_string(),
+            identity: DossierIdentity {
+                dossier_blake3,
+                spec_id,
+                contract_id,
+                abi_id,
+                dossier_blake3_hex,
+                spec_id_hex,
+                contract_id_hex,
+                abi_id_hex,
+                _sealed: (),
+            },
+        })
+    }
+
+    pub fn dossier_schema(&self) -> &str {
+        &self.dossier_schema
+    }
+
+    pub fn identity(&self) -> &DossierIdentity {
+        &self.identity
+    }
+
+    pub fn into_identity(self) -> DossierIdentity {
+        self.identity
+    }
+
+    pub fn dossier_blake3(&self) -> &[u8; 32] {
+        &self.identity.dossier_blake3
+    }
+
+    pub fn spec_id(&self) -> &[u8; 32] {
+        &self.identity.spec_id
+    }
+
+    pub fn contract_id(&self) -> &[u8; 32] {
+        &self.identity.contract_id
+    }
+
+    pub fn abi_id(&self) -> &[u8; 32] {
+        &self.identity.abi_id
+    }
 }
 
 /// Result summary emitted by `verify-approval`.
@@ -1164,131 +1346,9 @@ fn canonicalize_dossier_value(val: &serde_json::Value) -> Result<serde_json::Val
 }
 
 /// Extract and cryptographically verify `(dossier_blake3, spec_id, contract_id, abi_id)` from
-/// a frozen Noble spec dossier JSON by recomputing `dossier_blake3` over the canonical body.
+/// a frozen Noble spec dossier JSON by minting a [`VerifiedDossier`].
 pub fn parse_dossier_identity(dossier_path: &Path) -> Result<DossierIdentity, SignerError> {
-    let raw = fs::read_to_string(dossier_path).map_err(|e| {
-        SignerError::new(
-            E_SIGNER_IO,
-            format!("failed reading dossier `{}`: {e}", dossier_path.display()),
-        )
-    })?;
-    let val: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
-        SignerError::new(
-            E_SIGNER_DOSSIER_INVALID,
-            format!("invalid dossier JSON `{}`: {e}", dossier_path.display()),
-        )
-    })?;
-    let dossier_obj = val
-        .get("dossier")
-        .and_then(|v| v.as_object())
-        .ok_or_else(|| {
-            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing top-level `dossier` object")
-        })?;
-    let dossier_schema = dossier_obj
-        .get("schema")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.schema` string")
-        })?;
-    if dossier_schema != "noble-spec-dossier/v1" && dossier_schema != "noble-spec-dossier/v2" {
-        return Err(SignerError::new(
-            E_SIGNER_DOSSIER_INVALID,
-            format!("unsupported dossier schema `{dossier_schema}`"),
-        ));
-    }
-    let dossier_blake3_hex = dossier_obj
-        .get("dossier_blake3")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.dossier_blake3` string")
-        })?
-        .to_string();
-
-    // Recompute canonical domain-separated dossier_blake3 over the dossier body so tampered
-    // bodies are rejected fail-closed in BOTH `sign_dossier` and `verify_dossier_approval`.
-    let mut core_map = dossier_obj.clone();
-    core_map.remove("dossier_blake3");
-    let canon_val = canonicalize_dossier_value(&serde_json::Value::Object(core_map))?;
-    let canon_json = serde_json::to_string(&canon_val).map_err(|e| {
-        SignerError::new(
-            E_SIGNER_DOSSIER_INVALID,
-            format!("failed canonicalizing dossier body: {e}"),
-        )
-    })?;
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(dossier_schema.as_bytes());
-    hasher.update(&[0u8]);
-    hasher.update(canon_json.as_bytes());
-    let recomputed_b3 = hasher.finalize().to_hex().to_string();
-    if recomputed_b3 != dossier_blake3_hex {
-        return Err(SignerError::new(
-            E_SIGNER_DOSSIER_INVALID,
-            format!(
-                "dossier body tampered: declared dossier_blake3 `{dossier_blake3_hex}` != recomputed `{recomputed_b3}`"
-            ),
-        ));
-    }
-    let ident = dossier_obj.get("identity").ok_or_else(|| {
-        SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity` object")
-    })?;
-    let spec_id_hex = ident
-        .get("spec_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity.spec_id` string")
-        })?
-        .to_string();
-    let contract_id_hex = ident
-        .get("contract_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            SignerError::new(
-                E_SIGNER_DOSSIER_INVALID,
-                "missing `dossier.identity.contract_id` string",
-            )
-        })?
-        .to_string();
-    let abi_ids = ident
-        .get("abi_ids")
-        .and_then(|v| v.as_array())
-        .ok_or_else(|| {
-            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity.abi_ids` array")
-        })?;
-    if abi_ids.len() != 1 {
-        return Err(SignerError::new(
-            E_SIGNER_DOSSIER_INVALID,
-            format!(
-                "expected exactly 1 entry in `dossier.identity.abi_ids`, found {}",
-                abi_ids.len()
-            ),
-        ));
-    }
-    let abi_id_hex = abi_ids[0]
-        .get("abi_id")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| {
-            SignerError::new(
-                E_SIGNER_DOSSIER_INVALID,
-                "missing `dossier.identity.abi_ids[0].abi_id` string",
-            )
-        })?
-        .to_string();
-
-    let dossier_blake3 = decode_fixed_hex_32("dossier_blake3", &dossier_blake3_hex)?;
-    let spec_id = decode_fixed_hex_32("spec_id", &spec_id_hex)?;
-    let contract_id = decode_fixed_hex_32("contract_id", &contract_id_hex)?;
-    let abi_id = decode_fixed_hex_32("abi_id", &abi_id_hex)?;
-
-    Ok(DossierIdentity {
-        dossier_blake3,
-        spec_id,
-        contract_id,
-        abi_id,
-        dossier_blake3_hex,
-        spec_id_hex,
-        contract_id_hex,
-        abi_id_hex,
-    })
+    VerifiedDossier::load_and_verify(dossier_path).map(VerifiedDossier::into_identity)
 }
 
 /// Initialize a new 2-level SP 800-208 HSS human signing key outside any git repository.

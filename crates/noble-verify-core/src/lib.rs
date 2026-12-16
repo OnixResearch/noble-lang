@@ -194,16 +194,17 @@ pub use lean_kernel_nostd::{
     E_KERNEL_UNBOUND_LEVEL_PARAM, E_KERNEL_UNKNOWN_CONST,
 };
 pub use option_b_dag::{
-    audit_option_b_export_nostd, decode_hex32_strict, BinderInfo, ByteListLayout, ExportDag,
-    ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
-    ExportNameArena, ExportRecRule, NoStdOptionBBinding, OptionBNoStdAuditReport,
-    OptionBNoStdError, OptionBNoStdExpectedDef, OptionBNoStdExpectedDefValue, OptionBNoStdExprAst,
-    QuotKind, ReducibilityHint, E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH,
-    E_NOSTD_OPTB_BASE_DIGEST_MISMATCH, E_NOSTD_OPTB_DEF_VALUE_MISMATCH,
-    E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_PARSE_INVALID, E_NOSTD_OPTB_STMT_MISMATCH,
-    E_NOSTD_OPTB_THEOREM_MISSING, E_NOSTD_OPTB_UNBOUND_CONST, MAX_NOSTD_DECODED_ARTIFACT_BYTES,
-    MAX_NOSTD_EXPR_DEPTH, MAX_NOSTD_JSON_DEPTH, MAX_NOSTD_NDJSON_LINE_BYTES,
-    NOSTD_PERMITTED_AXIOMS, NOSTD_PINNED_PERMITTED_AXIOM_PINS, OPTB_BASE_DECL_DIGEST_DOMAIN,
+    audit_option_b_export_nostd, decode_hex32_strict, AxiomPinnedExportDag, BinderInfo,
+    ByteListLayout, ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr,
+    ExportLevel, ExportLit, ExportNameArena, ExportRecRule, NoStdOptionBBinding,
+    OptionBNoStdAuditReport, OptionBNoStdError, OptionBNoStdExpectedDef,
+    OptionBNoStdExpectedDefValue, OptionBNoStdExprAst, QuotKind, ReducibilityHint,
+    E_NOSTD_OPTB_ARTIFACT_HASH_MISMATCH, E_NOSTD_OPTB_BASE_DIGEST_MISMATCH,
+    E_NOSTD_OPTB_DEF_VALUE_MISMATCH, E_NOSTD_OPTB_FORBIDDEN_AXIOM, E_NOSTD_OPTB_PARSE_INVALID,
+    E_NOSTD_OPTB_STMT_MISMATCH, E_NOSTD_OPTB_THEOREM_MISSING, E_NOSTD_OPTB_UNBOUND_CONST,
+    MAX_NOSTD_DECODED_ARTIFACT_BYTES, MAX_NOSTD_EXPR_DEPTH, MAX_NOSTD_JSON_DEPTH,
+    MAX_NOSTD_NDJSON_LINE_BYTES, NOSTD_PERMITTED_AXIOMS, NOSTD_PINNED_PERMITTED_AXIOM_PINS,
+    OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 pub use ports::{
     ArtifactByteSourcePort, CheckedExportReceipt, DisabledSandboxPort, ExecMemoryError,

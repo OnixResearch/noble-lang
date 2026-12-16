@@ -1806,3 +1806,104 @@ fn audit_w3_dossier_approval_recompute_subsumption_and_lean_spec_regressions() {
     assert_eq!(q_ok.extracted_defs.len(), 2);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn approval_verdict_closed_enum_distinguishes_unverified_and_rejected() {
+    use noble_spec_dossier::dossier::{
+        verify_human_approval_verdict_with_pubkey, ApprovalVerdict, APPROVAL_SCHEMA_HSS_V1,
+        APPROVAL_SCHEMA_HUMAN_V1, APPROVAL_SCHEMA_LMS_V1,
+    };
+
+    let b3 = "aa".repeat(32);
+    let spec_id = "bb".repeat(32);
+    let contract_id = "cc".repeat(32);
+    let abi_id = "dd".repeat(32);
+    let dossier = json!({
+        "dossier_blake3": b3,
+        "identity": {
+            "spec_id": spec_id,
+            "contract_id": contract_id,
+            "abi_id": abi_id
+        }
+    });
+
+    // 1. Unsigned declarative human-approval/v1 -> UnverifiedDeclarative (NOT cryptographically verified)
+    let unsigned = json!({
+        "schema": APPROVAL_SCHEMA_HUMAN_V1,
+        "dossier_blake3": b3,
+        "spec_id": spec_id,
+        "contract_id": contract_id,
+        "abi_id": abi_id,
+        "approved_by": "Britton",
+        "approved_at_utc": "2026-12-16T00:00:00Z"
+    });
+    let v_unsigned = verify_human_approval_verdict_with_pubkey(&dossier, Some(&unsigned), None);
+    assert!(!v_unsigned.is_cryptographically_verified());
+    match v_unsigned {
+        ApprovalVerdict::UnverifiedDeclarative {
+            approved_by,
+            approved_at_utc: _,
+            approval_schema,
+            reason: _,
+        } => {
+            assert_eq!(approved_by.as_deref(), Some("Britton"));
+            assert_eq!(approval_schema, APPROVAL_SCHEMA_HUMAN_V1);
+        }
+        other => panic!("expected UnverifiedDeclarative, got {other:?}"),
+    }
+
+    // 2. LMS/HSS record without pinned pubkey -> UnverifiedDeclarative
+    let lms_no_pk = json!({
+        "schema": APPROVAL_SCHEMA_LMS_V1,
+        "dossier_blake3": b3,
+        "spec_id": spec_id,
+        "contract_id": contract_id,
+        "abi_id": abi_id,
+        "approved_by": "Britton",
+        "approved_at_utc": "2026-12-16T00:00:00Z",
+        "lms_signature_hex": "ab".repeat(32)
+    });
+    let v_lms_unverified =
+        verify_human_approval_verdict_with_pubkey(&dossier, Some(&lms_no_pk), None);
+    assert!(!v_lms_unverified.is_cryptographically_verified());
+    assert!(matches!(
+        v_lms_unverified,
+        ApprovalVerdict::UnverifiedDeclarative {
+            approved_by: _,
+            approved_at_utc: _,
+            approval_schema: _,
+            reason: _,
+        }
+    ));
+
+    // 3. Uppercase hex signature rejected fail-closed (Vein semantic-drift tightening!)
+    let upper_sig = json!({
+        "schema": APPROVAL_SCHEMA_HSS_V1,
+        "dossier_blake3": b3,
+        "spec_id": spec_id,
+        "contract_id": contract_id,
+        "abi_id": abi_id,
+        "approved_by": "Britton",
+        "approved_at_utc": "2026-12-16T00:00:00Z",
+        "hss_signature_hex": "FF".repeat(32)
+    });
+    let v_upper = verify_human_approval_verdict_with_pubkey(&dossier, Some(&upper_sig), None);
+    assert!(!v_upper.is_cryptographically_verified());
+    match v_upper {
+        ApprovalVerdict::Rejected { reason } => {
+            assert_eq!(reason, "approval_record_missing_valid_hex_signature");
+        }
+        other => panic!("expected Rejected for uppercase sig, got {other:?}"),
+    }
+
+    // 4. Bot reviewer -> Rejected
+    let bot_rec = json!({
+        "schema": APPROVAL_SCHEMA_HUMAN_V1,
+        "dossier_blake3": b3,
+        "spec_id": spec_id,
+        "approved_by": "ci-bot",
+        "approved_at_utc": "2026-12-16T00:00:00Z"
+    });
+    let v_bot = verify_human_approval_verdict_with_pubkey(&dossier, Some(&bot_rec), None);
+    assert!(matches!(v_bot, ApprovalVerdict::Rejected { reason: _ }));
+}

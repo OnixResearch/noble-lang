@@ -910,7 +910,7 @@ impl ZeroTrustConsumer {
     fn active_vaddr(&self) -> u64 {
         self.dispatcher
             .active_slot()
-            .map_or(0, |slot| slot.descriptor().base_vaddr)
+            .map_or(0, |slot| slot.descriptor().base_vaddr())
     }
 
     fn active_artifact_hex(&self) -> String {
@@ -1196,10 +1196,10 @@ impl ZeroTrustConsumer {
                     lean_checked_defs: checked_export.checked_defs(),
                     lean_steps_used: checked_export.steps_used(),
                     lean_axioms: checked_export.axioms().to_vec(),
-                    active_generation: active_desc.generation,
-                    active_base_vaddr_hex: format!("0x{:x}", active_desc.base_vaddr),
-                    revoked_generation: revoked_opt.map(|r| r.generation),
-                    revoked_base_vaddr_hex: revoked_opt.map(|r| format!("0x{:x}", r.base_vaddr)),
+                    active_generation: active_desc.generation(),
+                    active_base_vaddr_hex: format!("0x{:x}", active_desc.base_vaddr()),
+                    revoked_generation: revoked_opt.map(|r| r.generation()),
+                    revoked_base_vaddr_hex: revoked_opt.map(|r| format!("0x{:x}", r.base_vaddr())),
                 })
             }
             SwapOutcome::HotSwapped {
@@ -1253,10 +1253,10 @@ impl ZeroTrustConsumer {
                     lean_checked_defs: checked_export.checked_defs(),
                     lean_steps_used: checked_export.steps_used(),
                     lean_axioms: checked_export.axioms().to_vec(),
-                    active_generation: active_desc.generation,
-                    active_base_vaddr_hex: format!("0x{:x}", active_desc.base_vaddr),
-                    revoked_generation: revoked_opt.map(|r| r.generation),
-                    revoked_base_vaddr_hex: revoked_opt.map(|r| format!("0x{:x}", r.base_vaddr)),
+                    active_generation: active_desc.generation(),
+                    active_base_vaddr_hex: format!("0x{:x}", active_desc.base_vaddr()),
+                    revoked_generation: revoked_opt.map(|r| r.generation()),
+                    revoked_base_vaddr_hex: revoked_opt.map(|r| format!("0x{:x}", r.base_vaddr())),
                 })
             }
         }
@@ -1638,9 +1638,9 @@ pub fn run_full_demo() -> Result<ZeroTrustHotSwapDemoReport, ConsumerDenial> {
             attack_id: "Attack D".to_string(),
             description: format!(
                 "Executing revoked gen {} page (0x{:x}, perm={:?}) after hot-swap",
-                revoked_gen1_slot.generation,
-                revoked_gen1_slot.base_vaddr,
-                revoked_gen1_slot.perm,
+                revoked_gen1_slot.generation(),
+                revoked_gen1_slot.base_vaddr(),
+                revoked_gen1_slot.perm(),
             ),
             blocked: true,
             error_code: err.code.to_string(),

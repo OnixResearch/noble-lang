@@ -278,8 +278,8 @@ fn collect_numeric_values(val: &Value, out: &mut Vec<i128>, depth: usize) {
     }
 }
 
-fn is_hex64_case_insensitive(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+fn is_lowercase_hex64(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn parse_json_safe(raw: Option<&str>) -> Option<Value> {
@@ -512,7 +512,7 @@ pub fn audit_dossier_object(
     let mut vector_hash_mismatches = 0usize;
 
     let declared_dossier_b3 = dossier.get("dossier_blake3").and_then(Value::as_str);
-    if !declared_dossier_b3.is_some_and(is_hex64_case_insensitive) {
+    if !declared_dossier_b3.is_some_and(is_lowercase_hex64) {
         integrity_verified = false;
         findings.push(AuditFinding {
             id: "SB_INT_001_MISSING_DOSSIER_HASH".to_string(),

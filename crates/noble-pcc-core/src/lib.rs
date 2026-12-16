@@ -2026,59 +2026,35 @@ mod tests {
     #[test]
     fn wx_hotswap_core_forged_slot_geometry_rejected_on_seal_flush_and_exec() {
         use crate::wx_hotswap_core::{
-            wx_can_execute, wx_mark_tlb_flushed, wx_seal_rx_after_verify, PagePermState,
-            WxHotswapError, WxPageSlot,
+            wx_begin_stage, wx_can_execute, wx_mark_tlb_flushed, wx_seal_rx_after_verify,
+            PagePermState, WxHotswapError,
         };
 
-        // [P2-14] Forged slot with unaligned base_vaddr is rejected on seal, TLB flush, and exec.
-        let forged_unaligned = WxPageSlot {
-            base_vaddr: 0x10_0001,
-            num_pages: 1,
-            code_len: 64,
-            generation: 1,
-            perm: PagePermState::RxClean,
-            admission_verified: true,
-            bytes_hash_matched: true,
-            tlb_flushed: true,
-        };
+        // [P2-14] WxPageSlot fields are private (raw struct literal forgery is a compile error);
+        // invalid geometries are rejected fail-closed at wx_begin_stage and getters match state.
         assert_eq!(
-            wx_can_execute(forged_unaligned),
+            wx_begin_stage(0x10_0001, 1, 64, 1),
             Err(WxHotswapError::UnalignedBaseVaddr)
         );
         assert_eq!(
-            wx_seal_rx_after_verify(
-                WxPageSlot {
-                    perm: PagePermState::RwNx,
-                    ..forged_unaligned
-                },
-                true,
-                true
-            ),
-            Err(WxHotswapError::UnalignedBaseVaddr)
-        );
-        assert_eq!(
-            wx_mark_tlb_flushed(WxPageSlot {
-                perm: PagePermState::RxClean,
-                tlb_flushed: false,
-                ..forged_unaligned
-            }),
-            Err(WxHotswapError::UnalignedBaseVaddr)
-        );
-
-        let forged_zero_pages = WxPageSlot {
-            base_vaddr: 0x10_0000,
-            num_pages: 0,
-            code_len: 64,
-            generation: 1,
-            perm: PagePermState::RxClean,
-            admission_verified: true,
-            bytes_hash_matched: true,
-            tlb_flushed: true,
-        };
-        assert_eq!(
-            wx_can_execute(forged_zero_pages),
+            wx_begin_stage(0x10_0000, 0, 64, 1),
             Err(WxHotswapError::ZeroPages)
         );
+        let staged = wx_begin_stage(0x10_0000, 1, 64, 1).expect("valid stage");
+        assert_eq!(staged.base_vaddr(), 0x10_0000);
+        assert_eq!(staged.num_pages(), 1);
+        assert_eq!(staged.code_len(), 64);
+        assert_eq!(staged.generation(), 1);
+        assert_eq!(staged.perm(), PagePermState::RwNx);
+        assert!(!staged.admission_verified());
+        assert!(!staged.bytes_hash_matched());
+        assert!(!staged.tlb_flushed());
+        let sealed = wx_seal_rx_after_verify(staged, true, true).expect("seal");
+        assert_eq!(sealed.perm(), PagePermState::RxClean);
+        assert!(!sealed.tlb_flushed());
+        let flushed = wx_mark_tlb_flushed(sealed).expect("flush");
+        assert!(flushed.tlb_flushed());
+        assert_eq!(wx_can_execute(flushed), Ok(()));
     }
 
     #[test]

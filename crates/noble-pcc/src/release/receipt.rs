@@ -30,7 +30,7 @@ use crate::pqc_lms::{
     VerifiedLmsSignature, LMS_DOSSIER_APPROVAL_SIGNATURE_KIND,
 };
 
-use super::check::{decode_hex_32, ReleaseEvidence};
+use super::check::{decode_hex_32, ReleaseEvidence, VerifiedProvenBound};
 use super::custody::{
     ReleaseDenial, RELEASE_NANODA_STACK_BYTES, RELEASE_PERMITTED_AXIOMS, RELEASE_TRUST_MODEL,
 };
@@ -270,6 +270,21 @@ impl ReleaseReceipt {
     /// Mint a `ReleaseReceipt` SOLELY from live, checker-issued `ReleaseEvidence`.
     pub fn from_evidence(evidence: &ReleaseEvidence) -> Self {
         Self::build_from_evidence(evidence, None)
+    }
+
+    /// Mint a `ReleaseReceipt` cryptographically committing to an evidence-derived [`VerifiedProvenBound`].
+    /// Rejects cross-evidence bound substitution fail-closed (`E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH`).
+    pub fn from_evidence_with_verified_bound(
+        evidence: &ReleaseEvidence,
+        verified_bound: &VerifiedProvenBound,
+    ) -> Result<Self, ReleaseDenial> {
+        if verified_bound.claim_id() != evidence.claim_id() || verified_bound.artifact_blake3() != evidence.artifact_blake3() {
+            return Err(ReleaseDenial::new(
+                "E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH",
+                "VerifiedProvenBound claim_id or artifact_blake3 does not match ReleaseEvidence",
+            ));
+        }
+        Self::from_evidence_with_bound(evidence, *verified_bound.commitment_blake3())
     }
 
     fn from_evidence_with_bound(
@@ -1333,5 +1348,76 @@ mod lms_receipt_tests {
         let mut r_many = sample_untrusted_receipt(art, claim);
         r_many.axioms = vec!["propext".to_string(); 65];
         assert_eq!(r_many.revalidate_against(&policy, art, claim).unwrap_err().code, "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM");
+    }
+
+    #[test]
+    fn verified_proven_bound_derivation_and_cross_evidence_rejection() {
+        let ev_a = ReleaseEvidence::for_bound_test(
+            vec!["KernelA.sw_pcc_sound".to_string()],
+            Some(4096),
+            VerificationDepth::CompilationVerified,
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        let bound_a = ev_a
+            .derive_verified_stack_bound()
+            .expect("consumer-owned evidence with stack bound mints VerifiedProvenBound");
+        assert_eq!(bound_a.claim_id(), ev_a.claim_id());
+        assert_eq!(bound_a.artifact_blake3(), ev_a.artifact_blake3());
+        assert_eq!(bound_a.bound().expr(), &BoundExpr::Const(4096));
+        assert_eq!(bound_a.bound().theorem_ref(), "KernelA.sw_pcc_sound");
+
+        let rcpt = ReleaseReceipt::from_evidence_with_verified_bound(&ev_a, &bound_a)
+            .expect("matching VerifiedProvenBound mints bound-committed ReleaseReceipt");
+        assert_eq!(
+            rcpt.certified_bound_blake3(),
+            Some(hex32(bound_a.commitment_blake3()).as_str())
+        );
+
+        // Cross-evidence mismatch (different theorem -> different claim_id) MUST fail closed!
+        let ev_b = ReleaseEvidence::for_bound_test(
+            vec!["KernelB.sw_pcc_sound".to_string()],
+            Some(4096),
+            VerificationDepth::CompilationVerified,
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        assert_ne!(ev_a.claim_id(), ev_b.claim_id());
+        assert_eq!(
+            ReleaseReceipt::from_evidence_with_verified_bound(&ev_b, &bound_a)
+                .unwrap_err()
+                .code,
+            "E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH"
+        );
+
+        // Legacy authority, diagnostic StatementChecked depth, and missing stack bound MUST fail!
+        let ev_legacy = ReleaseEvidence::for_bound_test(
+            vec!["KernelA.sw_pcc_sound".to_string()],
+            Some(4096),
+            VerificationDepth::CompilationVerified,
+            Some(OptionBStatementAuthority::LegacyCallerSupplied),
+        );
+        assert_eq!(
+            ev_legacy.derive_verified_stack_bound().unwrap_err().code,
+            "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN"
+        );
+        let ev_stmt = ReleaseEvidence::for_bound_test(
+            vec!["KernelA.sw_pcc_sound".to_string()],
+            Some(4096),
+            VerificationDepth::StatementChecked,
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        assert_eq!(
+            ev_stmt.derive_verified_stack_bound().unwrap_err().code,
+            "E_RELEASE_RECEIPT_VERIFICATION_DEPTH"
+        );
+        let ev_no_stack = ReleaseEvidence::for_bound_test(
+            vec!["KernelA.sw_pcc_sound".to_string()],
+            None,
+            VerificationDepth::CompilationVerified,
+            Some(OptionBStatementAuthority::ConsumerGenerated),
+        );
+        assert_eq!(
+            ev_no_stack.derive_verified_stack_bound().unwrap_err().code,
+            "E_RELEASE_RECEIPT_BOUND_UNPROVED"
+        );
     }
 }

@@ -27,11 +27,15 @@ pub struct PackedSharedObject {
     pub symbol_offsets: BTreeMap<String, (u64, u64)>,
 }
 
-fn align_up(val: usize, align: usize) -> usize {
-    if align == 0 {
-        return val;
+fn checked_align_up(val: usize, align: usize) -> Result<usize, String> {
+    if align == 0 || !align.is_power_of_two() {
+        return Err(format!("invalid non-power-of-two alignment {align}"));
     }
-    (val + (align - 1)) & !(align - 1)
+    let mask = align - 1;
+    let bumped = val
+        .checked_add(mask)
+        .ok_or_else(|| format!("align_up overflow for val={val} align={align}"))?;
+    Ok(bumped & !mask)
 }
 
 fn elf_sysv_hash(name: &str) -> u32 {
@@ -182,10 +186,10 @@ pub fn build_elf64_shared_object(blobs: &[SymbolBlob]) -> Result<PackedSharedObj
     let shstrtab: &[u8] = b"\0.text\0.shstrtab\0";
 
     let phdr_off = EHDR_SIZE;
-    let hash_off = align_up(phdr_off + PHNUM * PHENT_SIZE, 8);
-    let dynsym_off = align_up(hash_off + hash_buf.len(), 8);
-    let dynstr_off = align_up(dynsym_off + dynsym.len(), 8);
-    let dynamic_off = align_up(dynstr_off + dynstr.len(), 8);
+    let hash_off = checked_align_up(phdr_off + PHNUM * PHENT_SIZE, 8)?;
+    let dynsym_off = checked_align_up(hash_off + hash_buf.len(), 8)?;
+    let dynstr_off = checked_align_up(dynsym_off + dynsym.len(), 8)?;
+    let dynamic_off = checked_align_up(dynstr_off + dynstr.len(), 8)?;
 
     let dyn_entries: [(i64, u64); 6] = [
         (4, u64::try_from(hash_off).map_err(|_| "DT_HASH overflow".to_owned())?),
@@ -196,8 +200,8 @@ pub fn build_elf64_shared_object(blobs: &[SymbolBlob]) -> Result<PackedSharedObj
         (0, 0u64),
     ];
     let dynamic_size = dyn_entries.len() * 16;
-    let shstrtab_off = align_up(dynamic_off + dynamic_size, 8);
-    let shdr_off = align_up(shstrtab_off + shstrtab.len(), 8);
+    let shstrtab_off = checked_align_up(dynamic_off + dynamic_size, 8)?;
+    let shdr_off = checked_align_up(shstrtab_off + shstrtab.len(), 8)?;
     let ro_size = shdr_off + SHNUM * SHENT_SIZE;
     if ro_size > PAGE_SIZE {
         return Err(format!(
@@ -508,5 +512,15 @@ mod tests {
             },
         ];
         assert!(build_elf64_shared_object(&dup).is_err());
+    }
+
+    #[test]
+    fn checked_align_up_rejects_zero_non_pow2_and_overflow() {
+        assert_eq!(checked_align_up(0, 8), Ok(0));
+        assert_eq!(checked_align_up(1, 8), Ok(8));
+        assert_eq!(checked_align_up(8, 8), Ok(8));
+        assert!(checked_align_up(16, 0).is_err());
+        assert!(checked_align_up(16, 3).is_err());
+        assert!(checked_align_up(usize::MAX, 8).is_err());
     }
 }
