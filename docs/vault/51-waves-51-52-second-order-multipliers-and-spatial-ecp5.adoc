@@ -1,0 +1,50 @@
+= Vault #51 — Waves 51–52 Second-Order Multipliers & Live Split-Bitstream ULX3S Lattice ECP5 Spatial Benchmarks
+:scope: noble
+:status: verified
+:date: 2026-12-16
+:commits: 7cc9f01f, 00c95b55, d6b127f0, 123a01b9, c09b2784, dd930315, b7dacf4c, 43c2ea97, db74cb73, 847c8b5c, 998a5a70, d868f025
+
+== 1. Summary
+
+Executed Waves 51 and 52 across five second-order multipliers — live physical ULX3S Lattice ECP5 `LFE5U-25F` split-bitstream spatial crypto/PQC silicon beating AMD Zen 5 with `0`-cycle hardware jitter, verified prebuilt Lean 4.35 `.olean` staging delivering `18.6×` faster proof compilation, `100.0%` leaf (`64/64`) and safe linked (`70/70`) corpus eligibility in `NobleNativeRefineExt.lean`, corpus-firing LAP rewrites saving `-45,188 B` (`-7,572` insts) plus a `6,289`-attack `#![no_std]` proof-forger fuzzer, and zero-divergence `31/31` 5-verifier `.npkg` conformance — verified end-to-end by **13/13** pure-sandbox `nix flake check --offline -L` (`all checks passed!`), **532/532** Verus (`0` errors), **7/7** Zero-POSIX, **12/12** TCB hygiene, and independent Round-2 `gate-w52` (`VERDICT: PASS`, `0` P0 / `0` P1 / `0` P2).
+
+== 2. Delivered Tracks
+
+=== Track A — Live Split-Bitstream ULX3S Lattice ECP5 Spatial Silicon & Yosys Formal Equivalence (`c09b2784`, `b7dacf4c`, `d868f025`)
+* Built `#![forbid(unsafe_code)]` RTL formal-equivalence runner `crates/noble-workflow-tools/src/rtl_lap.rs` (`6/6` live Yosys `equiv_induct` proofs across 3 spatial engines + 3 fault-injection negative controls, `2,464` proven cells, `0` unproven) and 3 spatial RTL engines in `tools/noble-rtl/noble_spatial_crypto_rtl.v`.
+* Solved a `3h 25m` monolithic `nextpnr-ecp5 --router router2` stall (`31,842` wire bits) by splitting into **3 per-kernel ULX3S bitstreams** with `--router router1`, `--seed 1`, and mandatory `180s` hard timeout: total P&R dropped **`114×`** to **`110.97 s`** (`63.97s` ChaCha20, `13.90s` ML-KEM DSP, `33.10s` BLAKE3).
+* **Observed Live Physical Silicon (`LFE5U-25F`, IDCODE `0x41111043`, SRAM-volatile only via `openFPGALoader -b ulx3s`, receipt `tools/noble-rtl/receipts/ecp5-w51-spatial-benchmark-receipt.json`, `verification_tier: "T1_RTL_HARDWARE"`, `execution_admitted: false`):**
+  - Live silicon parity: **`192/192` PASS (`0` mismatches)** across RFC 8439 ChaCha20 KAT (all 8 lanes), FIPS 203 `q=3329` ML-KEM NTT butterfly (all 4 DSP lanes), and BLAKE3 G (all 4 lanes); exact `65,541` cycles (`0`-cycle jitter across `3×` repeats at `65,536` beats).
+  - `chacha20_qr_8lane` (`OSCG DIV=3 = 102.911 MHz`, `118.23 MHz` Fmax, `25.33%` LUTs, `0` DSPs): **`13.172 GB/s` live (`15.132 GB/s` @Fmax) = `1.320×` AMD Zen 5** (`9.977 GB/s`, `p99/p50 = 1.235×`).
+  - `mlkem_ntt_bf_4lane_dsp` (`12/28` `MULT18X18D` DSPs, `OSCG DIV=4 = 77.193 MHz`, `82.28 MHz` Fmax, `9.94%` LUTs): **`1.235 GB/s` live (`1.316 GB/s` @Fmax) = `1.909×` AMD Zen 5** (`0.647 GB/s`, `p99/p50 = 1.106×`).
+  - `blake3_g_4lane` (`OSCG DIV=4 = 77.188 MHz`, `103.62 MHz` Fmax): **`4.940 GB/s` live (`6.631 GB/s` @Fmax = `1.019×` Zen 5)** vs Zen 5 `6.505 GB/s` (`p99/p50 = 1.275×`).
+  - Executed live 9-node Lattice Nickel DAG `workflows/noble-ecp5-spatial-bench.ncl` (`failures: 0`).
+
+=== Track B — Zero-Divergence 5-Verifier `.npkg` Conformance Suite (`7cc9f01f`, `db74cb73`, `998a5a70`)
+* Created canonical suite `tests/npkg-conformance-v1/` (`28,858 B < 32,768 B` deterministic fixtures, `31` vectors = `5` positive + `26` adversarial fail-closed controls) executed directly by Rust `#![no_std]` `noble-verify-core`, Rust hosted `noble-witness-check`, Python `sdk-python`, Bun/TS `sdk-bun`, and Go `sdk-go`.
+* Closed all 3 Wave 51 behavioral divergences (`D1` canonical `noble-symbol-receipt-bundle-digest/v1`, `D2` `NPKG\x02` fat multi-ISA `NFAT` slice selection in `noble-witness-check`, `D3` strict duplicate-key & required `spec_id`/`contract_id`/`abi_id` metadata JSON + `E_NPKG_UNEXPECTED_WITNESS`) → **`31/31` hosted vectors (`0` divergences, `known_divergences: []`)** + `16/16` applicable `#![no_std]` vectors.
+* Enforced fail-closed fat `NFAT` slice binding in `crates/noble-witness-check/src/npkg.rs`: ELF slices (and all `LmsPubkey` slices) undergo full `audit_npkg_elf_dynsym_zero_unverified` + symbol-set bijection + `exec_text` BLAKE3 equality (`E_NPKG_EXEC_TEXT_MISMATCH`), and non-ELF raw ISA slices enforce 100% span coverage + exact slice equality.
+
+=== Track C — Per-Module Lean Nix Checks, Verified Prebuilt `.olean` Staging & `noble delta` CLI (`123a01b9`, `847c8b5c`)
+* Split monolithic `lean-triple-kernel-native-ext-aarch64` into 4 parallel per-module checks (`lean-tk-{native-refine-ext,aarch64-lower,rewrite-trace-sem,rewrite-trace-ext}`) + `symlinkJoin` alias, pinned FPGA tools in `pins/fpga-toolchain.json`, added `devShells.fpga` + `go1.25.7` to `devShells.default`, and enforced `--frozen` in `scripts/check-zero-posix.sh` and `scripts/check-tcb-hygiene.sh`.
+* Built verified two-tier prebuilt `.olean` staging (`nobleBaseOleans` + `nobleSharedRegAllocOleans`) in `flake.nix` verifying exact `lean` + `libleanshared.so` SHA-256/BLAKE3 pins, manifest BLAKE3, and per-`.olean` SHA-256 into `0o500`/`0o400` read-only dirs (`LEAN_PATH=[out_olean, staged_base]`), cutting Lean compile latency **`18.6×`** (`659.8 s -> 35.5 s`; `lean-tk-rewrite-trace-ext` `16m 42s -> 6m 12s`; `lean-tk-aarch64-lower` `1m 03s`).
+* Added `noble delta encode | verify` CLI (`0.026 ms` replay) in `crates/noble-tools/` with `noble_delta_smoke.rs`.
+
+=== Track D — `100.0%` Leaf & Linked Corpus Eligibility (`00c95b55`, `43c2ea97`)
+* Added `crates/noble-ci-gates/src/unified_ledger.rs` (`zero_drift: true`) and `crates/noble-lower/src/native_refine_bridge.rs` + `tests/native_refine_corpus_coverage.rs`.
+* Proved `bswap16`, `rol64One`, `rol64Cl`, and `imul32Imm32` in pure Lean 4.35 `verification/gpu-lower/proofs/NobleNativeRefineExt.lean` (triple-kernel verified: `nanoda_bin` 8 MiB `4,867` decls, `con-ron --verified --jobs=1` `4,382` decls, `leanchecker-paranoid --fresh` PASS) → **`64/64` (`100.0%`) leaf**, **`70/70` (`100.0%`) safe linked**, **`62/64` (`96.9%`) superopt** corpus eligibility.
+
+=== Track E — Single-Source Zero-Wildcard ISA Spec, Corpus-Firing Rewrites & `6,289`-Attack Forger Fuzzer (`d6b127f0`, `dd930315`, `998a5a70`)
+* Extracted exhaustive zero-wildcard `crates/noble-isa-lap/src/isa_spec.rs` (`47` x86-64 + `58` AArch64 instruction variants) driving `rewrite_opt.rs`, with fail-closed `ControlFlowKind::Trap` (`Int3`/`Brk`) flag-liveness semantics.
+* Landed corpus-firing rewrites saving **`-45,188 B` & `-7,572` insts (`10,840` rule applications)** across the 78-kernel corpus (`-9,454 B` leaf, `-20,506 B` linked, `-15,228 B` AArch64; `14,000/14,000` differential checks).
+* Built `#![no_std]` proof-forger fuzzer `crates/noble-verify-core/tests/nostd_kernel_forger_fuzz.rs`: **`6,289` adversarial proof attacks in `179.06 ms` (`0` false accepts, `0` panics)**.
+
+== 3. Observed Post-Run Verification & Audit Receipts (on `d868f025`)
+
+* **`nix flake check --offline -L`:** **13/13 PASS (`all checks passed!`)** — `verifier-provenance`, `noble-base-oleans`, `noble-shared-regalloc-oleans`, `lean-triple-kernel-master`, `lean-triple-kernel-universal` (`NobleAeadUniversalE2E`: `nanoda_bin` 8 MiB `10,273` decls / `con-ron` `9,576` decls), `lean-triple-kernel-pqc-cnsa2` (`NobleCnsa2UniversalChannelE2E`: `11,685` / `10,856` decls), `lean-tk-native-refine-ext`, `lean-tk-aarch64-lower`, `lean-tk-rewrite-trace-sem`, `lean-tk-rewrite-trace-ext`, `lean-triple-kernel-native-ext-aarch64`, `rust-tcb-lap-and-gates` (`check-tcb-rule-ledger`: `31` rules, `44` bedrock files, `tcb_lock_verified=true`), and `tcb-hygiene-and-zero-posix` (`12/12` + `7/7`).
+* **`./scripts/verify-verus.sh`:** **532 verified, 0 errors** (`13` pinned closure artifacts, `91/91` obligations & reviewed-property pins).
+* **Independent Read-Only Adversarial Audit (`gate-w52`, `gemini-4-hydrogen-xhigh`):**
+  - Round 1 (`847c8b5c`): surfaced `P0-1` (fat `NFAT` slice-to-`exec_text`/ELF binding), `P1-2` (`cli.rs`/`pinned.rs` bedrock LOC), `P1-3` (SDK required metadata IDs), `P2-4` (`ControlFlowKind::Trap` flag liveness), and `P2-5` (Lattice Node 3 naming).
+  - Round 2 (`998a5a70`): **`VERDICT: PASS` (`0` P0, `0` P1, `0` P2)**; `d868f025` added a 2-line pure-sandbox `sleep` fix for `ecp5_spatial_bench::hard_timeout_kills_runaway_process`.
+
+Upstream Friction: none
