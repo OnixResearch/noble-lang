@@ -2,7 +2,11 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 pub mod ca_fs;
+pub mod canonical_encode_core;
 pub mod cap_arena;
+pub mod dossier_gate_core;
+pub mod egress_core;
+pub mod hss_state_core;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
     admission_core, bound_dominance_core, dag_scc_core, elf64_loader, extent_math, interval_math,
@@ -2185,5 +2189,300 @@ mod tests {
             parse_and_validate_nld1_header(&bytes, bytes.len()),
             Err(Nld1CoreError::DeclCountExceedsMax)
         );
+    }
+
+    #[test]
+    fn hss_state_core_monotonic_anti_reuse_journal_and_child_cache() {
+        use crate::hss_state_core::{
+            advance_hss_leaf_cursor, validate_hss_leaf_cursor, verify_child_cache_matches_l0,
+            verify_journal_matches_cursor, HssLeafCursor, HssStateError,
+        };
+
+        let mut cur = HssLeafCursor {
+            level0_q: 0,
+            level1_q: 0,
+            total_signatures_issued: 0,
+        };
+        let max_leaves = 4u32;
+        assert_eq!(validate_hss_leaf_cursor(cur, max_leaves), Ok(()));
+        assert_eq!(
+            validate_hss_leaf_cursor(cur, 0),
+            Err(HssStateError::InvalidMaxLeaves)
+        );
+
+        for step in 0u64..16 {
+            let next = advance_hss_leaf_cursor(cur, max_leaves).expect("valid advance");
+            assert_eq!(next.total_signatures_issued, step + 1);
+            assert!((next.level0_q, next.level1_q) > (cur.level0_q, cur.level1_q));
+            assert_eq!(
+                u64::from(next.level0_q) * u64::from(max_leaves) + u64::from(next.level1_q),
+                next.total_signatures_issued
+            );
+            assert_eq!(verify_journal_matches_cursor(next, next, max_leaves), Ok(()));
+            assert_eq!(
+                verify_journal_matches_cursor(cur, next, max_leaves),
+                Err(HssStateError::RollbackDetected)
+            );
+            assert_eq!(
+                verify_journal_matches_cursor(next, cur, max_leaves),
+                Err(HssStateError::JournalDisagreement)
+            );
+            cur = next;
+        }
+        assert_eq!(cur.level0_q, 4);
+        assert_eq!(cur.level1_q, 0);
+        assert_eq!(cur.total_signatures_issued, 16);
+        assert_eq!(
+            advance_hss_leaf_cursor(cur, max_leaves),
+            Err(HssStateError::KeyExhausted)
+        );
+        assert_eq!(
+            validate_hss_leaf_cursor(
+                HssLeafCursor {
+                    level0_q: 1,
+                    level1_q: 2,
+                    total_signatures_issued: 5,
+                },
+                max_leaves
+            ),
+            Err(HssStateError::CounterInvariantViolated)
+        );
+        assert_eq!(
+            validate_hss_leaf_cursor(
+                HssLeafCursor {
+                    level0_q: 1,
+                    level1_q: 4,
+                    total_signatures_issued: 8,
+                },
+                max_leaves
+            ),
+            Err(HssStateError::Level1OutOfRange)
+        );
+
+        assert_eq!(verify_child_cache_matches_l0(3, 3, 3), Ok(()));
+        assert_eq!(
+            verify_child_cache_matches_l0(2, 3, 3),
+            Err(HssStateError::ChildCacheMismatch)
+        );
+        assert_eq!(
+            verify_child_cache_matches_l0(3, 2, 3),
+            Err(HssStateError::ChildCacheMismatch)
+        );
+    }
+
+    #[test]
+    fn egress_core_path_normalization_sensitive_paths_and_url_authority() {
+        use crate::egress_core::{
+            classify_sensitive_normalized_path, has_url_authority_at_sign,
+            is_sensitive_normalized_path, normalize_posix_path_segments, EgressCoreError,
+            SensitivePathRule,
+        };
+
+        let mut buf = [0u8; 128];
+        let n = normalize_posix_path_segments(b"/etc/foo/.././shadow", &mut buf)
+            .expect("normalize ok");
+        assert_eq!(&buf[..n], b"/etc/shadow");
+        assert!(is_sensitive_normalized_path(&buf[..n]));
+        assert_eq!(
+            classify_sensitive_normalized_path(&buf[..n]),
+            Some(SensitivePathRule::EtcShadow)
+        );
+
+        let n2 = normalize_posix_path_segments(b"//var//run/./secrets/a/../", &mut buf)
+            .expect("normalize trailing slash");
+        assert_eq!(&buf[..n2], b"/var/run/secrets/");
+        assert_eq!(
+            classify_sensitive_normalized_path(&buf[..n2]),
+            Some(SensitivePathRule::VarRunSecrets)
+        );
+
+        let n3 = normalize_posix_path_segments(b"/../../../..", &mut buf).expect("root clamp");
+        assert_eq!(&buf[..n3], b"/");
+        assert!(!is_sensitive_normalized_path(&buf[..n3]));
+
+        assert_eq!(
+            normalize_posix_path_segments(b"relative/path", &mut buf),
+            Err(EgressCoreError::NotAbsolutePath)
+        );
+        assert_eq!(
+            normalize_posix_path_segments(b"/etc/shadow", &mut [0u8; 4]),
+            Err(EgressCoreError::OutputBufferTooSmall)
+        );
+
+        assert_eq!(
+            classify_sensitive_normalized_path(b"cat /proc/42/environ"),
+            Some(SensitivePathRule::ProcPidEnviron)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"cat /proc/thread-self/cmdline"),
+            Some(SensitivePathRule::ProcPidCmdline)
+        );
+        assert!(!is_sensitive_normalized_path(b"/proc/42/environment"));
+        assert!(!is_sensitive_normalized_path(b"/tmp/safe/file.txt"));
+
+        // [P2-20] Unconditionally catches :pass@host, token@host, user:pass@host
+        assert!(has_url_authority_at_sign(b"https://:pass@host/api"));
+        assert!(has_url_authority_at_sign(b"https://token@host"));
+        assert!(has_url_authority_at_sign(b"https://user:pass@host:8443/x"));
+        assert!(has_url_authority_at_sign(b"ok https://good.example/x bad https://:secret@evil.example/y"));
+        assert!(!has_url_authority_at_sign(b"https://example.com/user@host"));
+        assert!(!has_url_authority_at_sign(b"https://example.com/?email=alice@example.com"));
+        assert!(!has_url_authority_at_sign(b"alice@example.com"));
+    }
+
+    #[test]
+    fn dossier_gate_core_mutation_kill_and_sparse_grade_subsumption() {
+        use crate::dossier_gate_core::{
+            check_mutation_kill_gate, check_sparse_grade_subsumption, DossierGateError,
+            FloatPrecisionMode, SparseGradeProfile,
+        };
+
+        assert_eq!(check_mutation_kill_gate(3, 3, 0, &[true, true, true]), Ok(()));
+        assert_eq!(
+            check_mutation_kill_gate(0, 0, 0, &[]),
+            Err(DossierGateError::EmptyMutationResults)
+        );
+        assert_eq!(
+            check_mutation_kill_gate(2, 1, 1, &[true, false]),
+            Err(DossierGateError::NonZeroSurvivedCount)
+        );
+        assert_eq!(
+            check_mutation_kill_gate(2, 2, 0, &[true, false]),
+            Err(DossierGateError::MutantSurvived)
+        );
+        assert_eq!(
+            check_mutation_kill_gate(3, 2, 0, &[true, true]),
+            Err(DossierGateError::DeclaredTotalMismatch)
+        );
+        assert_eq!(
+            check_mutation_kill_gate(2, 1, 0, &[true, true]),
+            Err(DossierGateError::DeclaredKilledMismatch)
+        );
+
+        let old_g = SparseGradeProfile {
+            max_steps: Some(1000),
+            exact_cycles_wcet: None,
+            initiation_interval_cycles: None,
+            lut_budget: Some(500),
+            bram_bytes: None,
+            max_heap_alloc_bytes: Some(0),
+            max_scratch_bytes: Some(4096),
+            float_mode: Some(FloatPrecisionMode::Approx),
+        };
+        let mid_g = SparseGradeProfile {
+            max_steps: Some(800),
+            exact_cycles_wcet: Some(400),
+            initiation_interval_cycles: None,
+            lut_budget: Some(400),
+            bram_bytes: Some(1024),
+            max_heap_alloc_bytes: Some(0),
+            max_scratch_bytes: Some(2048),
+            float_mode: Some(FloatPrecisionMode::Exact),
+        };
+        let new_g = SparseGradeProfile {
+            max_steps: Some(500),
+            exact_cycles_wcet: Some(300),
+            initiation_interval_cycles: Some(1),
+            lut_budget: Some(300),
+            bram_bytes: Some(512),
+            max_heap_alloc_bytes: Some(0),
+            max_scratch_bytes: Some(1024),
+            float_mode: Some(FloatPrecisionMode::Exact),
+        };
+        assert_eq!(check_sparse_grade_subsumption(&old_g, &old_g), Ok(()));
+        assert_eq!(check_sparse_grade_subsumption(&old_g, &mid_g), Ok(()));
+        assert_eq!(check_sparse_grade_subsumption(&mid_g, &new_g), Ok(()));
+        assert_eq!(check_sparse_grade_subsumption(&old_g, &new_g), Ok(()));
+
+        // Fail closed on missing required grade, escalated upper bound, or weakened float mode
+        let missing_steps = SparseGradeProfile {
+            max_steps: None,
+            exact_cycles_wcet: mid_g.exact_cycles_wcet,
+            initiation_interval_cycles: mid_g.initiation_interval_cycles,
+            lut_budget: mid_g.lut_budget,
+            bram_bytes: mid_g.bram_bytes,
+            max_heap_alloc_bytes: mid_g.max_heap_alloc_bytes,
+            max_scratch_bytes: mid_g.max_scratch_bytes,
+            float_mode: mid_g.float_mode,
+        };
+        assert_eq!(
+            check_sparse_grade_subsumption(&old_g, &missing_steps),
+            Err(DossierGateError::MissingRequiredGrade)
+        );
+        let escalated_steps = SparseGradeProfile {
+            max_steps: Some(1001),
+            exact_cycles_wcet: mid_g.exact_cycles_wcet,
+            initiation_interval_cycles: mid_g.initiation_interval_cycles,
+            lut_budget: mid_g.lut_budget,
+            bram_bytes: mid_g.bram_bytes,
+            max_heap_alloc_bytes: mid_g.max_heap_alloc_bytes,
+            max_scratch_bytes: mid_g.max_scratch_bytes,
+            float_mode: mid_g.float_mode,
+        };
+        assert_eq!(
+            check_sparse_grade_subsumption(&old_g, &escalated_steps),
+            Err(DossierGateError::GradeBoundExceeded)
+        );
+        assert_eq!(
+            check_sparse_grade_subsumption(&mid_g, &old_g),
+            Err(DossierGateError::GradeBoundExceeded)
+        );
+        let weakened_float = SparseGradeProfile {
+            max_steps: new_g.max_steps,
+            exact_cycles_wcet: new_g.exact_cycles_wcet,
+            initiation_interval_cycles: new_g.initiation_interval_cycles,
+            lut_budget: new_g.lut_budget,
+            bram_bytes: new_g.bram_bytes,
+            max_heap_alloc_bytes: new_g.max_heap_alloc_bytes,
+            max_scratch_bytes: new_g.max_scratch_bytes,
+            float_mode: Some(FloatPrecisionMode::Approx),
+        };
+        assert_eq!(
+            check_sparse_grade_subsumption(&mid_g, &weakened_float),
+            Err(DossierGateError::FloatPrecisionWeakened)
+        );
+    }
+
+    #[test]
+    fn canonical_encode_core_roundtrip_and_pair_injectivity() {
+        use crate::canonical_encode_core::{
+            decode_lp_frame, encode_lp_frame, encode_lp_pair, CanonicalEncodeError,
+            LP_LEN_HEADER_BYTES,
+        };
+
+        let mut buf = [0u8; 64];
+        let end = encode_lp_frame(b"noble-domain", &mut buf, 0).expect("encode frame");
+        assert_eq!(end, LP_LEN_HEADER_BYTES + 12);
+        let dec = decode_lp_frame(&buf[..end], 0).expect("decode frame");
+        assert_eq!(&buf[dec.payload_start..dec.next_off], b"noble-domain");
+        assert_eq!(dec.next_off, end);
+
+        let mut pair1 = [0u8; 64];
+        let mut pair2 = [0u8; 64];
+        let end1 = encode_lp_pair(b"ab", b"c", &mut pair1, 0).expect("encode pair 1");
+        let end2 = encode_lp_pair(b"a", b"bc", &mut pair2, 0).expect("encode pair 2");
+        assert_ne!(&pair1[..end1], &pair2[..end2]);
+
+        let f1 = decode_lp_frame(&pair1[..end1], 0).expect("dec a");
+        let f2 = decode_lp_frame(&pair1[..end1], f1.next_off).expect("dec b");
+        assert_eq!(&pair1[f1.payload_start..f1.next_off], b"ab");
+        assert_eq!(&pair1[f2.payload_start..f2.next_off], b"c");
+        assert_eq!(f2.next_off, end1);
+
+        // Fail closed on truncated header, truncated payload, and undersized buffer (without mutation)
+        assert_eq!(
+            decode_lp_frame(&pair1[..3], 0),
+            Err(CanonicalEncodeError::TruncatedLengthHeader)
+        );
+        assert_eq!(
+            decode_lp_frame(&pair1[..5], 0),
+            Err(CanonicalEncodeError::TruncatedPayload)
+        );
+        let mut small = [0xAAu8; 7];
+        assert_eq!(
+            encode_lp_pair(b"ab", b"c", &mut small, 0),
+            Err(CanonicalEncodeError::BufferTooSmall)
+        );
+        assert_eq!(small, [0xAAu8; 7]);
     }
 }

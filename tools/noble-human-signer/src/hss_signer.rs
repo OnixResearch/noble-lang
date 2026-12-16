@@ -11,6 +11,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub use crate::SignerError;
 
+use noble_pcc_core::hss_state_core::{
+    advance_hss_leaf_cursor, validate_hss_leaf_cursor, verify_child_cache_matches_l0,
+    verify_journal_matches_cursor, HssLeafCursor, HssStateError,
+};
 use noble_verify_core::pqc_lms::{
     canonical_approval_signing_message, decode_hex, encode_hex, shake256_32, verify_hss_signature,
     verify_lms_signature, HssPublicKey, HssSignature, LmsPublicKey, LmsSignature, LmsTreeHeight,
@@ -281,9 +285,11 @@ fn replay_hss_leaf_journal(
 ) -> Result<(u32, u32, u64, String), SignerError> {
     let raw = read_secret_file(journal_path)?;
     let max_leaves = height.max_leaves();
-    let mut expected_l0 = 0u32;
-    let mut expected_l1 = 0u32;
-    let mut expected_total = 0u64;
+    let mut expected = HssLeafCursor {
+        level0_q: 0,
+        level1_q: 0,
+        total_signatures_issued: 0,
+    };
     let mut chain = hss_initial_chain_digest(root_pubkey_blake3, height);
     for (line_no, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
@@ -314,23 +320,33 @@ fn replay_hss_leaf_journal(
                 "leaf_journal.ndjson metadata disagrees with root_key.json",
             ));
         }
-        let (exp_next_l0, exp_next_l1) = if expected_l1.saturating_add(1) < max_leaves {
-            (expected_l0, expected_l1.saturating_add(1))
-        } else {
-            (expected_l0.saturating_add(1), 0)
-        };
-        let exp_next_total = expected_total.saturating_add(1);
-        if reserved_level0_q != expected_l0
-            || reserved_level1_q != expected_l1
-            || next_level0_q != exp_next_l0
-            || next_level1_q != exp_next_l1
-            || total_signatures_issued != exp_next_total
+        let exp_next = advance_hss_leaf_cursor(expected, max_leaves).map_err(|err| match err {
+            HssStateError::KeyExhausted => SignerError::new(
+                E_HSS_KEY_EXHAUSTED,
+                "leaf_journal.ndjson exceeds 2-level HSS leaf capacity",
+            ),
+            HssStateError::InvalidMaxLeaves
+            | HssStateError::CounterInvariantViolated
+            | HssStateError::Level1OutOfRange
+            | HssStateError::RollbackDetected
+            | HssStateError::JournalDisagreement
+            | HssStateError::ChildCacheMismatch => SignerError::new(
+                E_SIGNER_STATE_CORRUPT,
+                "leaf_journal.ndjson cursor invariant violated",
+            ),
+        })?;
+        if reserved_level0_q != expected.level0_q
+            || reserved_level1_q != expected.level1_q
+            || next_level0_q != exp_next.level0_q
+            || next_level1_q != exp_next.level1_q
+            || total_signatures_issued != exp_next.total_signatures_issued
             || prev_chain_blake3 != chain
         {
             return Err(SignerError::new(
                 E_SIGNER_LEAF_REUSE,
                 format!(
-                    "leaf_journal.ndjson discontinuity at ({reserved_level0_q},{reserved_level1_q}), expected ({expected_l0},{expected_l1})"
+                    "leaf_journal.ndjson discontinuity at ({reserved_level0_q},{reserved_level1_q}), expected ({},{})",
+                    expected.level0_q, expected.level1_q
                 ),
             ));
         }
@@ -349,12 +365,15 @@ fn replay_hss_leaf_journal(
                 ),
             ));
         }
-        expected_l0 = exp_next_l0;
-        expected_l1 = exp_next_l1;
-        expected_total = exp_next_total;
+        expected = exp_next;
         chain = chain_blake3;
     }
-    Ok((expected_l0, expected_l1, expected_total, chain))
+    Ok((
+        expected.level0_q,
+        expected.level1_q,
+        expected.total_signatures_issued,
+        chain,
+    ))
 }
 
 fn append_hss_journal_entry(
@@ -1556,57 +1575,85 @@ pub fn sign_dossier(
     }
 
     let max_leaves = height.max_leaves();
-    let expected_total = u64::from(next_level0_q)
-        .saturating_mul(u64::from(max_leaves))
-        .saturating_add(u64::from(next_level1_q));
-    if total_signatures_issued != expected_total {
-        return Err(SignerError::new(
-            E_SIGNER_STATE_CORRUPT,
-            format!(
-                "state.json counter invariant violated: total_signatures_issued={total_signatures_issued} != {next_level0_q}*{max_leaves}+{next_level1_q} ({expected_total})"
-            ),
-        ));
-    }
-
-    let (journal_l0, journal_l1, journal_total, journal_chain) =
-        replay_hss_leaf_journal(&journal_path, &root_pubkey_blake3, height)?;
-    if total_signatures_issued < journal_total
-        || (next_level0_q, next_level1_q) < (journal_l0, journal_l1)
-    {
-        return Err(SignerError::new(
-            E_SIGNER_LEAF_REUSE,
-            format!(
-                "state.json rollback detected: state ({next_level0_q},{next_level1_q}) total={total_signatures_issued} < journal ({journal_l0},{journal_l1}) total={journal_total}"
-            ),
-        ));
-    }
-    if total_signatures_issued != journal_total
-        || next_level0_q != journal_l0
-        || next_level1_q != journal_l1
-    {
-        return Err(SignerError::new(
-            E_SIGNER_STATE_CORRUPT,
-            format!(
-                "state.json ({next_level0_q},{next_level1_q}) total={total_signatures_issued} disagrees with leaf_journal.ndjson ({journal_l0},{journal_l1}) total={journal_total}"
-            ),
-        ));
-    }
-
-    if next_level0_q >= max_leaves {
-        return Err(SignerError::new(
+    let state_cursor = HssLeafCursor {
+        level0_q: next_level0_q,
+        level1_q: next_level1_q,
+        total_signatures_issued,
+    };
+    validate_hss_leaf_cursor(state_cursor, max_leaves).map_err(|err| match err {
+        HssStateError::KeyExhausted => SignerError::new(
             E_HSS_KEY_EXHAUSTED,
             format!(
                 "2-level HSS root key exhausted (level0_q={next_level0_q} >= max_leaves={max_leaves}; all {} leaves consumed)",
                 u64::from(max_leaves).saturating_mul(u64::from(max_leaves))
             ),
-        ));
-    }
-    if next_level1_q >= max_leaves {
-        return Err(SignerError::new(
+        ),
+        HssStateError::Level1OutOfRange => SignerError::new(
             E_SIGNER_STATE_CORRUPT,
             format!("corrupt state: next_level1_q={next_level1_q} >= max_leaves={max_leaves}"),
-        ));
-    }
+        ),
+        HssStateError::CounterInvariantViolated => SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            format!(
+                "state.json counter invariant violated: total_signatures_issued={total_signatures_issued} != {next_level0_q}*{max_leaves}+{next_level1_q}"
+            ),
+        ),
+        HssStateError::InvalidMaxLeaves
+        | HssStateError::RollbackDetected
+        | HssStateError::JournalDisagreement
+        | HssStateError::ChildCacheMismatch => SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            "state.json failed Verus HSS cursor validation",
+        ),
+    })?;
+
+    let (journal_l0, journal_l1, journal_total, journal_chain) =
+        replay_hss_leaf_journal(&journal_path, &root_pubkey_blake3, height)?;
+    let journal_cursor = HssLeafCursor {
+        level0_q: journal_l0,
+        level1_q: journal_l1,
+        total_signatures_issued: journal_total,
+    };
+    verify_journal_matches_cursor(state_cursor, journal_cursor, max_leaves).map_err(|err| {
+        match err {
+            HssStateError::RollbackDetected => SignerError::new(
+                E_SIGNER_LEAF_REUSE,
+                format!(
+                    "state.json rollback detected: state ({next_level0_q},{next_level1_q}) total={total_signatures_issued} < journal ({journal_l0},{journal_l1}) total={journal_total}"
+                ),
+            ),
+            HssStateError::JournalDisagreement
+            | HssStateError::InvalidMaxLeaves
+            | HssStateError::CounterInvariantViolated
+            | HssStateError::Level1OutOfRange
+            | HssStateError::KeyExhausted
+            | HssStateError::ChildCacheMismatch => SignerError::new(
+                E_SIGNER_STATE_CORRUPT,
+                format!(
+                    "state.json ({next_level0_q},{next_level1_q}) total={total_signatures_issued} disagrees with leaf_journal.ndjson ({journal_l0},{journal_l1}) total={journal_total}"
+                ),
+            ),
+        }
+    })?;
+
+    let next_cursor = advance_hss_leaf_cursor(state_cursor, max_leaves).map_err(|err| match err {
+        HssStateError::KeyExhausted => SignerError::new(
+            E_HSS_KEY_EXHAUSTED,
+            format!(
+                "2-level HSS root key exhausted (level0_q={next_level0_q} >= max_leaves={max_leaves}; all {} leaves consumed)",
+                u64::from(max_leaves).saturating_mul(u64::from(max_leaves))
+            ),
+        ),
+        HssStateError::Level1OutOfRange
+        | HssStateError::InvalidMaxLeaves
+        | HssStateError::CounterInvariantViolated
+        | HssStateError::RollbackDetected
+        | HssStateError::JournalDisagreement
+        | HssStateError::ChildCacheMismatch => SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            format!("corrupt state: cannot advance cursor ({next_level0_q},{next_level1_q})"),
+        ),
+    })?;
 
     let approved_by = approved_by_override.unwrap_or(&owner);
     if approved_by.trim().is_empty() {
@@ -1657,12 +1704,11 @@ pub fn sign_dossier(
     // CRITICAL CRASH-SAFETY BARRIER:
     // Append+fsync BLAKE3-chained `leaf_journal.ndjson` AND durably fsync + atomically rename
     // `state.json` BEFORE computing or emitting the Level-1 OTS signature!
-    let (new_level0_q, new_level1_q) = if next_level1_q.saturating_add(1) < max_leaves {
-        (next_level0_q, next_level1_q.saturating_add(1))
-    } else {
-        (next_level0_q.saturating_add(1), 0)
-    };
-    let new_total = total_signatures_issued.saturating_add(1);
+    let HssLeafCursor {
+        level0_q: new_level0_q,
+        level1_q: new_level1_q,
+        total_signatures_issued: new_total,
+    } = next_cursor;
     let new_chain = hss_step_chain_digest(
         &journal_chain,
         next_level0_q,
@@ -1748,14 +1794,19 @@ fn load_or_rotate_child_cache(
             if cache.schema == CHILD_CACHE_SCHEMA
                 && cache.root_pubkey_blake3 == ctx.root_pubkey_blake3
                 && cache.height == ctx.height
-                && cache.child_level0_q == target_level0_q
             {
                 if let (Ok(cpk), Ok(sig0)) = (
                     LmsPublicKey::from_hex(&cache.child_pubkey_hex),
                     LmsSignature::from_hex(&cache.signed_pub_key_sig_hex),
                 ) {
                     if let Ok(audit) = verify_lms_signature(ctx.top_pk, &sig0, &cpk.to_bytes()) {
-                        if audit.leaf_index_q() == target_level0_q {
+                        if verify_child_cache_matches_l0(
+                            cache.child_level0_q,
+                            audit.leaf_index_q(),
+                            target_level0_q,
+                        )
+                        .is_ok()
+                        {
                             return Ok(cache);
                         }
                     }

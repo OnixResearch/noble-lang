@@ -42,6 +42,7 @@ path = "tests/hss_signer_integration.rs"
 required-features = ["posix-host"]
 
 [dependencies]
+noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }
