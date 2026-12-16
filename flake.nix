@@ -269,6 +269,263 @@ EOF
           runHook postInstall
         '';
       };
+
+      # Wave 52: Second-tier content-addressed prebuilt Lean 4.35 `.olean` layer for shared
+      # regalloc / bounded-break base modules built strictly on top of verified `nobleBaseOleans`.
+      # Inputs are strictly the pinned Lean 4.35 toolchain, `nobleBaseOleans`, and these 4 `.lean` files.
+      regAllocBaseOleanModules = [
+        "X86_64RegAllocSem"
+        "X86_64ScalarSuperoptSem"
+        "X86_64RegAllocLinkedSem"
+        "NobleBoundedBreakSem"
+      ];
+      regAllocBaseOleanSources = pkgs.runCommand "noble-regalloc-base-olean-sources" { } ''
+        mkdir -p "$out"
+        ${builtins.concatStringsSep "\n" (
+          map (m: ''cp "${./verification/gpu-lower/proofs + "/${m}.lean"}" "$out/${m}.lean"'') regAllocBaseOleanModules
+        )}
+      '';
+      nobleSharedRegAllocOleans = pkgs.stdenvNoCC.mkDerivation {
+        pname = "noble-shared-regalloc-oleans";
+        version = selectionPolicy.lean.version;
+        src = regAllocBaseOleanSources;
+        nativeBuildInputs = [
+          lean
+          pkgs.python3
+          pkgs.b3sum
+          pkgs.coreutils
+        ];
+        dontConfigure = true;
+        dontFixup = true;
+        buildPhase = ''
+          runHook preBuild
+          STAGED_BASE="$TMPDIR/staged-base-oleans"
+          BUILD_OUT="$PWD/build_out"
+          mkdir -p "$STAGED_BASE" "$BUILD_OUT"
+
+          python3 - \
+            "${lean}/bin/lean" \
+            "${lean}/lib/lean/libleanshared.so" \
+            "${verifierProvenance.lean_release.binaries.lean.blake3}" \
+            "${verifierProvenance.lean_release.binaries.lean.sha256}" \
+            "${verifierProvenance.lean_release.binaries.libleanshared.blake3}" \
+            "${verifierProvenance.lean_release.binaries.libleanshared.sha256}" \
+            "${nobleBaseOleans}" \
+            "${baseOleanSources}" \
+            "$STAGED_BASE" \
+            "$TMPDIR/parent_closure_b3.txt" <<'PY'
+import hashlib, json, os, shutil, stat, struct, subprocess, sys
+
+(
+    lean_bin,
+    lib_so,
+    want_lean_b3,
+    want_lean_sha,
+    want_lib_b3,
+    want_lib_sha,
+    base_oleans_root,
+    base_sources_dir,
+    staged_base_dir,
+    parent_closure_out,
+) = sys.argv[1:11]
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def b3_hex_bytes(data: bytes) -> str:
+    return subprocess.check_output(["b3sum", "--no-names", "-"], input=data).decode().strip()
+
+def b3_hex_file(path: str) -> str:
+    return subprocess.check_output(["b3sum", "--no-names", path]).decode().strip()
+
+def assert_regular(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"ERROR: expected regular non-symlink file: {path}")
+
+for label, path, wb3, wsha in [
+    ("lean", lean_bin, want_lean_b3, want_lean_sha),
+    ("libleanshared.so", lib_so, want_lib_b3, want_lib_sha),
+]:
+    assert_regular(path)
+    gb3 = b3_hex_file(path)
+    gsha = sha256_file(path)
+    if gb3 != wb3 or gsha != wsha:
+        raise SystemExit(f"ERROR: {label} pin mismatch: got b3={gb3} sha={gsha}, want b3={wb3} sha={wsha}")
+
+base_fnames = sorted(f for f in os.listdir(base_sources_dir) if f.endswith(".lean"))
+buf = bytearray(b"noble-pcc-release-source-closure/v1\0")
+for fname in base_fnames:
+    fpath = os.path.join(base_sources_dir, fname)
+    assert_regular(fpath)
+    raw = open(fpath, "rb").read()
+    buf.extend(fname.encode("utf-8"))
+    buf.append(0)
+    buf.extend(struct.pack("<Q", len(raw)))
+    buf.extend(bytes.fromhex(b3_hex_bytes(raw)))
+closure_b3 = b3_hex_bytes(bytes(buf))
+
+cache_key = b3_hex_bytes(
+    f"noble-optb-base-olean-stage/v1\0{want_lean_sha}\0{want_lib_sha}\0{closure_b3}".encode("utf-8")
+)
+manifest_path = os.path.join(base_oleans_root, cache_key, "base-oleans-manifest.json")
+assert_regular(manifest_path)
+manifest = json.load(open(manifest_path, encoding="utf-8"))
+if manifest.get("schema") != "noble-optb-base-olean-stage-manifest/v1":
+    raise SystemExit(f"ERROR: unexpected base manifest schema: {manifest.get('schema')}")
+if manifest.get("cache_key") != cache_key:
+    raise SystemExit("ERROR: base manifest cache_key mismatch")
+if manifest.get("lean_binary_sha256") != want_lean_sha or manifest.get("libleanshared_sha256") != want_lib_sha:
+    raise SystemExit("ERROR: base manifest toolchain hash mismatch")
+if manifest.get("base_closure_blake3") != closure_b3:
+    raise SystemExit("ERROR: base manifest base_closure_blake3 mismatch")
+
+pre = bytearray()
+for part in [
+    "noble-optb-base-olean-manifest/v1",
+    manifest["schema"],
+    manifest["cache_key"],
+    manifest["lean_binary_sha256"],
+    manifest["libleanshared_sha256"],
+    manifest["base_closure_blake3"],
+]:
+    pre.extend(part.encode("utf-8"))
+    pre.append(0)
+for fname in sorted(manifest["olean_sha256"].keys()):
+    pre.extend(fname.encode("utf-8"))
+    pre.append(0)
+    pre.extend(manifest["olean_sha256"][fname].encode("utf-8"))
+    pre.append(0)
+if b3_hex_bytes(bytes(pre)) != manifest.get("manifest_blake3"):
+    raise SystemExit("ERROR: base manifest_blake3 verification failed")
+
+for fname, want_sha in sorted(manifest["olean_sha256"].items()):
+    src_olean = os.path.join(base_oleans_root, cache_key, fname)
+    assert_regular(src_olean)
+    got_sha = sha256_file(src_olean)
+    if got_sha != want_sha:
+        raise SystemExit(f"ERROR: base .olean SHA-256 mismatch for {fname}: got {got_sha}, want {want_sha}")
+    dst_olean = os.path.join(staged_base_dir, fname)
+    shutil.copyfile(src_olean, dst_olean)
+    os.chmod(dst_olean, 0o400)
+
+os.chmod(staged_base_dir, 0o500)
+with open(parent_closure_out, "w", encoding="utf-8") as f:
+    f.write(closure_b3)
+print(f"Verified and staged {len(manifest['olean_sha256'])} base .oleans (closure={closure_b3[:16]}...)", flush=True)
+PY
+
+          LEAN_BIN="${lean}/bin/lean"
+          # TCB Invariant #3: LEAN_PATH strictly [out_olean, staged_base].
+          export LEAN_PATH="$BUILD_OUT:$STAGED_BASE"
+          compile_mod() {
+            echo "  compiling $1.lean ..."
+            "$LEAN_BIN" -R "$PWD" -o "$BUILD_OUT/$1.olean" "$PWD/$1.lean"
+          }
+          compile_mod X86_64RegAllocSem
+          compile_mod X86_64ScalarSuperoptSem & p1=$!
+          compile_mod X86_64RegAllocLinkedSem & p2=$!
+          wait "$p1" "$p2"
+          compile_mod NobleBoundedBreakSem
+          runHook postBuild
+        '';
+        installPhase = ''
+          runHook preInstall
+          mkdir -p "$out"
+          python3 - \
+            "$PWD" \
+            "$PWD/build_out" \
+            "$out" \
+            "${verifierProvenance.lean_release.binaries.lean.sha256}" \
+            "${verifierProvenance.lean_release.binaries.libleanshared.sha256}" \
+            "$TMPDIR/parent_closure_b3.txt" \
+            ${pkgs.lib.concatMapStringsSep " " pkgs.lib.escapeShellArg regAllocBaseOleanModules} <<'PY'
+import hashlib, json, os, shutil, subprocess, sys
+
+src_dir, build_out, out_dir, lean_sha, lib_sha, parent_closure_path = sys.argv[1:7]
+mods = sorted(sys.argv[7:])
+parent_closure_b3 = open(parent_closure_path, encoding="utf-8").read().strip()
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def b3_hex_file(path: str) -> str:
+    return subprocess.check_output(["b3sum", "--no-names", path]).decode().strip()
+
+def b3_hex_bytes(data: bytes) -> str:
+    return subprocess.check_output(["b3sum", "--no-names", "-"], input=data).decode().strip()
+
+source_blake3 = {}
+source_sha256 = {}
+olean_blake3 = {}
+olean_sha256 = {}
+
+for mod in mods:
+    sf = f"{mod}.lean"
+    of = f"{mod}.olean"
+    sp = os.path.join(src_dir, sf)
+    op = os.path.join(build_out, of)
+    dst_op = os.path.join(out_dir, of)
+    shutil.copyfile(op, dst_op)
+    os.chmod(dst_op, 0o444)
+    source_blake3[sf] = b3_hex_file(sp)
+    source_sha256[sf] = sha256_file(sp)
+    olean_blake3[of] = b3_hex_file(dst_op)
+    olean_sha256[of] = sha256_file(dst_op)
+
+schema = "noble-lean-ci-olean-layer/v1"
+pre = bytearray()
+for part in [
+    "noble-lean-ci-olean-layer-manifest/v1",
+    schema,
+    lean_sha,
+    lib_sha,
+    parent_closure_b3,
+]:
+    pre.extend(part.encode("utf-8"))
+    pre.append(0)
+for section_name, mapping in [
+    ("source_blake3", source_blake3),
+    ("source_sha256", source_sha256),
+    ("olean_blake3", olean_blake3),
+    ("olean_sha256", olean_sha256),
+]:
+    pre.extend(section_name.encode("utf-8"))
+    pre.append(0)
+    for k in sorted(mapping.keys()):
+        pre.extend(k.encode("utf-8"))
+        pre.append(0)
+        pre.extend(mapping[k].encode("utf-8"))
+        pre.append(0)
+
+manifest = {
+    "schema": schema,
+    "lean_binary_sha256": lean_sha,
+    "libleanshared_sha256": lib_sha,
+    "parent_base_closure_blake3": parent_closure_b3,
+    "source_blake3": source_blake3,
+    "source_sha256": source_sha256,
+    "olean_blake3": olean_blake3,
+    "olean_sha256": olean_sha256,
+    "manifest_blake3": b3_hex_bytes(bytes(pre)),
+}
+mpath = os.path.join(out_dir, "layer-manifest.json")
+with open(mpath, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2, sort_keys=True)
+    f.write("\n")
+os.chmod(mpath, 0o444)
+PY
+          runHook postInstall
+        '';
+      };
       rustPlatform = pkgs.makeRustPlatform {
         cargo = rust;
         rustc = rust;
@@ -402,11 +659,19 @@ EOF
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
             -p noble-tools --lib --test noble_cli_smoke --test noble_check_smoke --test noble_delta_smoke
 
-          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + RewriteOpt + Standing Recipes + Workflow Foundry/ECP5 ==="
+          echo "=== [2/6] cargo test: Adapted LAP + live Lean 4.35 X86_64EncodingDiff & Aarch64EncodingDiff + AArch64 E2E + RewriteOpt + Standing Recipes + Corpus Coverage + Workflow Foundry/ECP5 ==="
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
-            -p noble-lower --test x86_typed_differential --test aarch64_typed_differential --test aarch64_lower_e2e --test rewrite_opt_e2e --test recipe_standing_replay
+            -p noble-lower \
+            --test x86_typed_differential \
+            --test aarch64_typed_differential \
+            --test aarch64_lower_e2e \
+            --test rewrite_opt_e2e \
+            --test recipe_standing_replay \
+            --test native_refine_corpus_coverage
           cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
             -p noble-workflow-tools --lib --example rsi_foundry_demo --example ecp5_live_bench
+          cargo test --offline --frozen --release --target "$TARGET_TRIPLE" \
+            -p noble-workflow-tools --example ecp5_spatial_bench -- --skip live_yosys_formal_equiv_all_three_engines
 
           GATES_BIN="$PWD/$RELEASE_DIR/noble-ci-gates"
           LOWER_BIN="$PWD/$RELEASE_DIR/noble-lower"
@@ -537,6 +802,9 @@ EOF
           receiptName,
           passBanner,
           modules,
+          prebuiltBaseOleans ? nobleBaseOleans,
+          prebuiltBaseSources ? baseOleanSources,
+          prebuiltRegAllocOleans ? nobleSharedRegAllocOleans,
         }:
         let
           lib = pkgs.lib;
@@ -546,6 +814,17 @@ EOF
             root = proofsDir;
             fileset = lib.fileset.unions (map (m: proofsDir + "/${m}.lean") leanClosure);
           };
+          usesBaseOleans =
+            prebuiltBaseOleans != null
+            && prebuiltBaseSources != null
+            && builtins.any (m: builtins.elem m baseOleanModules) leanClosure;
+          usesRegAllocOleans =
+            usesBaseOleans
+            && prebuiltRegAllocOleans != null
+            && builtins.any (m: builtins.elem m regAllocBaseOleanModules) leanClosure;
+          baseOleansArg = if usesBaseOleans then toString prebuiltBaseOleans else "";
+          baseSourcesArg = if usesBaseOleans then toString prebuiltBaseSources else "";
+          regAllocOleansArg = if usesRegAllocOleans then toString prebuiltRegAllocOleans else "";
           rootModsShell = lib.concatMapStringsSep " " lib.escapeShellArg rootMods;
           verifyModuleCalls = lib.concatMapStringsSep "\n" (
             m:
@@ -560,6 +839,7 @@ EOF
           nativeBuildInputs = [
             lean
             pkgs.python3
+            pkgs.b3sum
             pkgs.coreutils
             pkgs.gnugrep
           ];
@@ -571,23 +851,87 @@ EOF
             export PATH="${lean}/bin:$PATH"
             PROOFS_DIR="$TMPDIR/proofs"
             OLEANS_DIR="$TMPDIR/oleans"
+            STAGED_BASE_DIR="$TMPDIR/staged-base-oleans"
             WORK_DIR="$TMPDIR/work"
-            mkdir -p "$PROOFS_DIR" "$OLEANS_DIR" "$WORK_DIR"
+            mkdir -p "$PROOFS_DIR" "$OLEANS_DIR" "$STAGED_BASE_DIR" "$WORK_DIR"
             cp "$src"/*.lean "$PROOFS_DIR/"
             chmod 0644 "$PROOFS_DIR"/*.lean
 
-            echo "=== [1/4] Cold-building Lean transitive closure(s) in parallel: ${lib.concatStringsSep ", " rootMods} ==="
-            python3 - "$PROOFS_DIR" "$OLEANS_DIR" "${lean}/bin/lean" ${rootModsShell} <<'PY'
+            echo "=== [1/4] Verifying prebuilt base .oleans & building Lean closure(s) in parallel: ${lib.concatStringsSep ", " rootMods} ==="
+            python3 - \
+              "$PROOFS_DIR" \
+              "$OLEANS_DIR" \
+              "$STAGED_BASE_DIR" \
+              "$WORK_DIR/stage_summary.txt" \
+              "${lean}/bin/lean" \
+              "${lean}/lib/lean/libleanshared.so" \
+              "${verifierProvenance.lean_release.binaries.lean.blake3}" \
+              "${verifierProvenance.lean_release.binaries.lean.sha256}" \
+              "${verifierProvenance.lean_release.binaries.libleanshared.blake3}" \
+              "${verifierProvenance.lean_release.binaries.libleanshared.sha256}" \
+              ${lib.escapeShellArg baseOleansArg} \
+              ${lib.escapeShellArg baseSourcesArg} \
+              ${lib.escapeShellArg regAllocOleansArg} \
+              ${rootModsShell} <<'PY'
 import concurrent.futures
+import hashlib
+import json
 import os
 import re
+import shutil
+import stat
+import struct
 import subprocess
 import sys
 import time
 
-proofs_dir, oleans_dir, lean_bin = sys.argv[1:4]
-root_mods = sys.argv[4:]
+(
+    proofs_dir,
+    oleans_dir,
+    staged_base_dir,
+    stage_summary_path,
+    lean_bin,
+    lib_so,
+    want_lean_b3,
+    want_lean_sha,
+    want_lib_b3,
+    want_lib_sha,
+    base_oleans_root,
+    base_sources_dir,
+    regalloc_oleans_root,
+) = sys.argv[1:14]
+root_mods = sys.argv[14:]
+root_mods_set = set(root_mods)
 imports_re = re.compile(r'^\s*import\s+([A-Za-z0-9_.\']+)', re.MULTILINE)
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def b3_hex_bytes(data: bytes) -> str:
+    return subprocess.check_output(["b3sum", "--no-names", "-"], input=data).decode().strip()
+
+def b3_hex_file(path: str) -> str:
+    return subprocess.check_output(["b3sum", "--no-names", path]).decode().strip()
+
+def assert_regular(path: str) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+        raise SystemExit(f"ERROR: expected regular non-symlink file: {path}")
+
+# TCB Invariant #5: verify exact pinned Lean binary & libleanshared.so digests.
+for label, path, wb3, wsha in [
+    ("lean", lean_bin, want_lean_b3, want_lean_sha),
+    ("libleanshared.so", lib_so, want_lib_b3, want_lib_sha),
+]:
+    assert_regular(path)
+    gb3 = b3_hex_file(path)
+    gsha = sha256_file(path)
+    if gb3 != wb3 or gsha != wsha:
+        raise SystemExit(f"ERROR: {label} pin mismatch: got b3={gb3} sha={gsha}, want b3={wb3} sha={wsha}")
 
 deps_map: dict[str, set[str]] = {}
 
@@ -631,24 +975,206 @@ def calc_height(m: str, stack: set[str]) -> int:
 for m in deps_map:
     calc_height(m, set())
 
-remaining_deps = {m: set(ds) for m, ds in deps_map.items()}
+# Verify prebuilt `.olean` layers and collect cryptographically matched candidates:
+# candidate_oleans[mod] = (src_olean_path, expected_olean_sha256, layer_label)
+candidate_oleans: dict[str, tuple[str, str, str]] = {}
+verified_base_closure_b3: str | None = None
+
+t_stage0 = time.monotonic()
+if base_oleans_root and base_sources_dir:
+    base_fnames = sorted(f for f in os.listdir(base_sources_dir) if f.endswith(".lean"))
+    buf = bytearray(b"noble-pcc-release-source-closure/v1\0")
+    base_src_hashes: dict[str, tuple[int, str, str]] = {}
+    for fname in base_fnames:
+        fpath = os.path.join(base_sources_dir, fname)
+        assert_regular(fpath)
+        raw = open(fpath, "rb").read()
+        fb3 = b3_hex_bytes(raw)
+        fsha = hashlib.sha256(raw).hexdigest()
+        base_src_hashes[fname] = (len(raw), fb3, fsha)
+        buf.extend(fname.encode("utf-8"))
+        buf.append(0)
+        buf.extend(struct.pack("<Q", len(raw)))
+        buf.extend(bytes.fromhex(fb3))
+    closure_b3 = b3_hex_bytes(bytes(buf))
+    cache_key = b3_hex_bytes(
+        f"noble-optb-base-olean-stage/v1\0{want_lean_sha}\0{want_lib_sha}\0{closure_b3}".encode("utf-8")
+    )
+    manifest_path = os.path.join(base_oleans_root, cache_key, "base-oleans-manifest.json")
+    if os.path.exists(manifest_path):
+        assert_regular(manifest_path)
+        manifest = json.load(open(manifest_path, encoding="utf-8"))
+        if manifest.get("schema") != "noble-optb-base-olean-stage-manifest/v1":
+            raise SystemExit(f"ERROR: unexpected nobleBaseOleans manifest schema: {manifest.get('schema')}")
+        if manifest.get("cache_key") != cache_key:
+            raise SystemExit("ERROR: nobleBaseOleans manifest cache_key mismatch")
+        if manifest.get("lean_binary_sha256") != want_lean_sha or manifest.get("libleanshared_sha256") != want_lib_sha:
+            raise SystemExit("ERROR: nobleBaseOleans manifest toolchain SHA-256 mismatch")
+        if manifest.get("base_closure_blake3") != closure_b3:
+            raise SystemExit("ERROR: nobleBaseOleans manifest base_closure_blake3 mismatch")
+        pre = bytearray()
+        for part in [
+            "noble-optb-base-olean-manifest/v1",
+            manifest["schema"],
+            manifest["cache_key"],
+            manifest["lean_binary_sha256"],
+            manifest["libleanshared_sha256"],
+            manifest["base_closure_blake3"],
+        ]:
+            pre.extend(part.encode("utf-8"))
+            pre.append(0)
+        for fname in sorted(manifest["olean_sha256"].keys()):
+            pre.extend(fname.encode("utf-8"))
+            pre.append(0)
+            pre.extend(manifest["olean_sha256"][fname].encode("utf-8"))
+            pre.append(0)
+        if b3_hex_bytes(bytes(pre)) != manifest.get("manifest_blake3"):
+            raise SystemExit("ERROR: nobleBaseOleans manifest_blake3 verification failed")
+        verified_base_closure_b3 = closure_b3
+
+        for mod in sorted(deps_map.keys()):
+            sf = f"{mod}.lean"
+            of = f"{mod}.olean"
+            if sf not in base_src_hashes or of not in manifest["olean_sha256"]:
+                continue
+            proof_src_path = os.path.join(proofs_dir, sf)
+            assert_regular(proof_src_path)
+            raw = open(proof_src_path, "rb").read()
+            if (len(raw), b3_hex_bytes(raw), hashlib.sha256(raw).hexdigest()) != base_src_hashes[sf]:
+                print(f"  [BASE SKIP] {mod}.lean differs from nobleBaseOleans source; will cold-rebuild", flush=True)
+                continue
+            src_olean = os.path.join(base_oleans_root, cache_key, of)
+            assert_regular(src_olean)
+            want_osha = manifest["olean_sha256"][of]
+            got_osha = sha256_file(src_olean)
+            if got_osha != want_osha:
+                raise SystemExit(f"ERROR: nobleBaseOleans {of} SHA-256 tamper: got {got_osha}, want {want_osha}")
+            candidate_oleans[mod] = (src_olean, want_osha, "nobleBaseOleans")
+    else:
+        print(f"  [BASE FALLBACK] nobleBaseOleans cache_key {cache_key[:16]}... absent (base sources changed); cold-building all modules", flush=True)
+
+if regalloc_oleans_root and verified_base_closure_b3 is not None:
+    layer_manifest_path = os.path.join(regalloc_oleans_root, "layer-manifest.json")
+    if os.path.exists(layer_manifest_path):
+        assert_regular(layer_manifest_path)
+        lm = json.load(open(layer_manifest_path, encoding="utf-8"))
+        if lm.get("schema") != "noble-lean-ci-olean-layer/v1":
+            raise SystemExit(f"ERROR: unexpected regalloc layer manifest schema: {lm.get('schema')}")
+        if lm.get("lean_binary_sha256") != want_lean_sha or lm.get("libleanshared_sha256") != want_lib_sha:
+            raise SystemExit("ERROR: regalloc layer manifest toolchain SHA-256 mismatch")
+        if lm.get("parent_base_closure_blake3") != verified_base_closure_b3:
+            print("  [LAYER2 FALLBACK] parent_base_closure_blake3 mismatch; will cold-rebuild layer-2 modules", flush=True)
+        else:
+            pre = bytearray()
+            for part in [
+                "noble-lean-ci-olean-layer-manifest/v1",
+                lm["schema"],
+                lm["lean_binary_sha256"],
+                lm["libleanshared_sha256"],
+                lm["parent_base_closure_blake3"],
+            ]:
+                pre.extend(part.encode("utf-8"))
+                pre.append(0)
+            for section_name in ["source_blake3", "source_sha256", "olean_blake3", "olean_sha256"]:
+                pre.extend(section_name.encode("utf-8"))
+                pre.append(0)
+                mapping = lm[section_name]
+                for k in sorted(mapping.keys()):
+                    pre.extend(k.encode("utf-8"))
+                    pre.append(0)
+                    pre.extend(mapping[k].encode("utf-8"))
+                    pre.append(0)
+            if b3_hex_bytes(bytes(pre)) != lm.get("manifest_blake3"):
+                raise SystemExit("ERROR: regalloc layer manifest_blake3 verification failed")
+
+            for mod in sorted(deps_map.keys()):
+                sf = f"{mod}.lean"
+                of = f"{mod}.olean"
+                if sf not in lm["source_blake3"] or of not in lm["olean_sha256"]:
+                    continue
+                proof_src_path = os.path.join(proofs_dir, sf)
+                assert_regular(proof_src_path)
+                raw = open(proof_src_path, "rb").read()
+                if b3_hex_bytes(raw) != lm["source_blake3"][sf] or hashlib.sha256(raw).hexdigest() != lm["source_sha256"][sf]:
+                    print(f"  [LAYER2 SKIP] {mod}.lean differs from nobleSharedRegAllocOleans source; will cold-rebuild", flush=True)
+                    continue
+                src_olean = os.path.join(regalloc_oleans_root, of)
+                assert_regular(src_olean)
+                want_osha = lm["olean_sha256"][of]
+                want_ob3 = lm["olean_blake3"][of]
+                got_osha = sha256_file(src_olean)
+                got_ob3 = b3_hex_file(src_olean)
+                if got_osha != want_osha or got_ob3 != want_ob3:
+                    raise SystemExit(
+                        f"ERROR: regalloc layer {of} digest tamper: got sha={got_osha} b3={got_ob3}, want sha={want_osha} b3={want_ob3}"
+                    )
+                candidate_oleans[mod] = (src_olean, want_osha, "nobleSharedRegAllocOleans")
+
+# Transitive closure soundness filter:
+# Stage a module ONLY if it is a verified candidate, NOT a root target module, and EVERY local
+# dependency in `deps_map[mod]` is ALSO staged (zero stale-import possibility).
+staged_mods: set[str] = set()
+topo_pending = {m: set(ds) for m, ds in deps_map.items()}
+topo_ready = sorted(m for m, ds in topo_pending.items() if not ds)
+while topo_ready:
+    cur = topo_ready.pop(0)
+    if (
+        cur in candidate_oleans
+        and cur not in root_mods_set
+        and all(d in staged_mods for d in deps_map[cur])
+    ):
+        staged_mods.add(cur)
+    for parent in rdeps[cur]:
+        topo_pending[parent].remove(cur)
+        if not topo_pending[parent]:
+            topo_ready.append(parent)
+            topo_ready.sort()
+
+for mod in sorted(staged_mods):
+    src_olean, want_osha, _layer = candidate_oleans[mod]
+    dst_olean = os.path.join(staged_base_dir, f"{mod}.olean")
+    shutil.copyfile(src_olean, dst_olean)
+    if sha256_file(dst_olean) != want_osha:
+        raise SystemExit(f"ERROR: post-copy SHA-256 mismatch for staged {mod}.olean")
+    os.chmod(dst_olean, 0o400)
+
+if staged_mods:
+    os.chmod(staged_base_dir, 0o500)
+    effective_lean_path = f"{oleans_dir}:{staged_base_dir}"
+else:
+    effective_lean_path = oleans_dir
+
+stage_dt = time.monotonic() - t_stage0
+remaining_deps = {
+    m: {d for d in ds if d not in staged_mods}
+    for m, ds in deps_map.items()
+    if m not in staged_mods
+}
 ready = sorted([m for m, ds in remaining_deps.items() if not ds], key=lambda x: (-height[x], x))
 
 env_cores = int(os.environ.get("NIX_BUILD_CORES", "0") or "0")
 cpu_cores = os.cpu_count() or 4
 max_workers = max(1, min(env_cores if env_cores > 0 else cpu_cores, 12))
-print(f"Building {len(deps_map)} Lean modules cold for {root_mods} with max_workers={max_workers}...", flush=True)
+total_all = len(deps_map)
+total_build = len(remaining_deps)
+print(
+    f"Staged {len(staged_mods)}/{total_all} verified prebuilt base .olean modules in {stage_dt:.2f}s "
+    f"(LEAN_PATH=[out_olean, staged_base]); compiling remaining {total_build} module(s) for {root_mods} "
+    f"with max_workers={max_workers}...",
+    flush=True,
+)
+if staged_mods:
+    print(f"  staged modules: {', '.join(sorted(staged_mods))}", flush=True)
 
 t0 = time.monotonic()
 completed = 0
-total = len(deps_map)
 
 def build_mod(mod: str) -> tuple[str, float]:
     mt0 = time.monotonic()
     out_olean = os.path.join(oleans_dir, f"{mod}.olean")
     src_lean = os.path.join(proofs_dir, f"{mod}.lean")
     env = os.environ.copy()
-    env["LEAN_PATH"] = oleans_dir
+    env["LEAN_PATH"] = effective_lean_path
     proc = subprocess.run(
         [lean_bin, "-R", proofs_dir, "-o", out_olean, src_lean],
         env=env,
@@ -671,20 +1197,37 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
             in_flight.pop(fut)
             mod, dt = fut.result()
             completed += 1
-            print(f"  [{completed:2d}/{total}] {mod}.olean ({dt:.1f}s)", flush=True)
+            print(f"  [{completed:2d}/{total_build}] {mod}.olean ({dt:.1f}s)", flush=True)
             newly_ready = []
             for parent in rdeps[mod]:
-                remaining_deps[parent].remove(mod)
-                if not remaining_deps[parent]:
-                    newly_ready.append(parent)
+                if parent in remaining_deps:
+                    remaining_deps[parent].remove(mod)
+                    if not remaining_deps[parent]:
+                        newly_ready.append(parent)
             if newly_ready:
                 ready.extend(newly_ready)
                 ready.sort(key=lambda x: (-height[x], x))
 
-if completed != total:
-    raise SystemExit(f"ERROR: built {completed}/{total} modules (dependency graph incomplete)")
-print(f"Cold-built all {total} modules cleanly in {time.monotonic() - t0:.1f}s", flush=True)
+if completed != total_build:
+    raise SystemExit(f"ERROR: built {completed}/{total_build} modules (dependency graph incomplete)")
+compile_dt = time.monotonic() - t0
+print(
+    f"Built {total_build}/{total_all} modules cleanly in {compile_dt:.1f}s "
+    f"(staged={len(staged_mods)} verified base .oleans in {stage_dt:.2f}s)",
+    flush=True,
+)
+with open(stage_summary_path, "w", encoding="utf-8") as sf:
+    sf.write(f"STAGE_SUMMARY staged={len(staged_mods)}/{total_all} compiled={total_build} stage_s={stage_dt:.2f} compile_s={compile_dt:.1f}\n")
+    if staged_mods:
+        sf.write(f"  staged_modules={','.join(sorted(staged_mods))}\n")
 PY
+
+            # TCB Invariant #3: LEAN_PATH strictly [out_olean, staged_base].
+            if [ -n "$(ls -A "$STAGED_BASE_DIR" 2>/dev/null || true)" ]; then
+              EFFECTIVE_LEAN_PATH="$OLEANS_DIR:$STAGED_BASE_DIR"
+            else
+              EFFECTIVE_LEAN_PATH="$OLEANS_DIR"
+            fi
 
             verify_module() {
               local mod="$1"
@@ -728,7 +1271,7 @@ LEAN
               } > "$ax_lean"
 
               local ax_out="$mdir/axioms.out"
-              LEAN_PATH="$OLEANS_DIR" "${lean}/bin/lean" -R "$mdir" "$ax_lean" > "$ax_out" 2>&1 || {
+              LEAN_PATH="$EFFECTIVE_LEAN_PATH" "${lean}/bin/lean" -R "$mdir" "$ax_lean" > "$ax_out" 2>&1 || {
                 cat "$ax_out" >&2
                 exit 1
               }
@@ -772,7 +1315,7 @@ PY
 
               echo "=== [3/4] Exporting $mod via leanexport ==="
               local export_file="$mdir/$mod.export.ndjson"
-              LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanexport" "$mod" -- "''${thms[@]}" > "$export_file"
+              LEAN_PATH="$EFFECTIVE_LEAN_PATH" "${lean}/bin/leanexport" "$mod" -- "''${thms[@]}" > "$export_file"
               if [ ! -s "$export_file" ]; then
                 echo "ERROR: leanexport produced empty output for $mod" >&2
                 exit 1
@@ -813,7 +1356,7 @@ EOF
               "${lean}/bin/con-ron" --verified --jobs=1 "$export_file" > "$conron_out" 2> "$conron_err" &
               local pid_conron=$!
 
-              LEAN_PATH="$OLEANS_DIR" "${lean}/bin/leanchecker-paranoid" --fresh --verbose "$mod" > "$paranoid_out" 2>&1 &
+              LEAN_PATH="$EFFECTIVE_LEAN_PATH" "${lean}/bin/leanchecker-paranoid" --fresh --verbose "$mod" > "$paranoid_out" 2>&1 &
               local pid_paranoid=$!
 
               local fail_k=0
@@ -881,7 +1424,10 @@ EOF
               } >> "$WORK_DIR/receipt.log"
             }
 
-            printf '%s\n' ${lib.escapeShellArg passBanner} > "$WORK_DIR/receipt.log"
+            {
+              printf '%s\n' ${lib.escapeShellArg passBanner}
+              cat "$WORK_DIR/stage_summary.txt"
+            } > "$WORK_DIR/receipt.log"
 
 ${verifyModuleCalls}
 
@@ -1168,6 +1714,7 @@ ${verifyModuleCalls}
           rust
           lean
           nobleBaseOleans
+          nobleSharedRegAllocOleans
           noble-execd
           noble-agent-firewall
           noble-pack
@@ -1184,6 +1731,7 @@ ${verifyModuleCalls}
       checks.${system} = {
         verifier-provenance = verifierProvenanceCheck;
         noble-base-oleans = nobleBaseOleans;
+        noble-shared-regalloc-oleans = nobleSharedRegAllocOleans;
         inherit
           rust-tcb-lap-and-gates
           tcb-hygiene-and-zero-posix
