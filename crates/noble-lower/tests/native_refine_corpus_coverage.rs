@@ -511,11 +511,12 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         "linked regalloc locations/v2 structural issues: {:?}",
         linked_stats.locations_v2_invalid_kernels
     );
-    // Wave 52: `bswap16`, `rol64One`, `rol64Cl`, and `imul32Imm32` proved in `NobleNativeRefineExt.lean`:
-    //   - regalloc_leaf: 64/64 (100.0%) NobleNativeRefineExt-eligible!
+    // Wave 53: `vmovdquLoad`, `vmovdquStore`, `vpaddd`, and `vzeroupper` proved in
+    // `NobleNativeRefineExt.lean`, closing the final 2/64 AVX2 ChaCha20 superopt gap:
+    //   - regalloc_leaf:   64/64 (100.0%) NobleNativeRefineExt-eligible!
     //   - regalloc_linked: 70/70 (100.0% of safe compiled kernels) NobleNativeRefineExt-eligible
     //     (only `unsafe_oob_caller` rejected fail-closed with `E_PCC_PROG_SAFETY_FAILED`)!
-    //   - superopt_leaf: 62/64 (96.9%) NobleNativeRefineExt-eligible (only 2 AVX2 `vmovdqu_load`)!
+    //   - superopt_leaf:   64/64 (100.0%) NobleNativeRefineExt-eligible (0 blocking ops)!
     assert_eq!(
         leaf_stats.compiled, 64,
         "expected 64 compiled leaf regalloc kernels"
@@ -553,20 +554,39 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         "expected 64 compiled superopt leaf kernels"
     );
     assert_eq!(
-        superopt_stats.ext_eligible, 62,
-        "62/64 (96.9%) of compiled superopt leaf kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        superopt_stats.ext_eligible, superopt_stats.compiled,
+        "100.0% (64/64) of compiled superopt leaf kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        superopt_stats.blocking_kernels
+    );
+    assert!(
+        superopt_stats.blocking_op_counts.is_empty(),
+        "superopt_leaf must have zero blocking ops, got {:?}",
         superopt_stats.blocking_op_counts
     );
-    assert_eq!(
-        superopt_stats.blocking_op_counts.len(),
-        1,
-        "only AVX2 vmovdqu_load may remain blocking in superopt_leaf, got {:?}",
-        superopt_stats.blocking_op_counts
+    assert!(
+        superopt_stats.blocking_kernels.is_empty(),
+        "superopt_leaf must have zero blocking kernels, got {:?}",
+        superopt_stats.blocking_kernels
     );
     assert_eq!(
-        superopt_stats.blocking_op_counts.get("vmovdqu_load").copied(),
+        superopt_stats.ext_op_kernel_counts.get("vmovdqu_load").copied(),
         Some(2),
-        "expected exactly 2 AVX2 vmovdqu_load blocking kernels in superopt_leaf"
+        "expected both ChaCha20 AVX2 kernels to classify vmovdqu_load as ExtOp"
+    );
+    assert_eq!(
+        superopt_stats.ext_op_kernel_counts.get("vmovdqu_store").copied(),
+        Some(2),
+        "expected both ChaCha20 AVX2 kernels to classify vmovdqu_store as ExtOp"
+    );
+    assert_eq!(
+        superopt_stats.ext_op_kernel_counts.get("vpaddd").copied(),
+        Some(2),
+        "expected both ChaCha20 AVX2 kernels to classify vpaddd as ExtOp"
+    );
+    assert_eq!(
+        superopt_stats.ext_op_kernel_counts.get("vzeroupper").copied(),
+        Some(2),
+        "expected both ChaCha20 AVX2 kernels to classify vzeroupper as ExtOp"
     );
 
     let leaf_bswap16_kernels = leaf_stats

@@ -2035,3 +2035,657 @@ fn a64_all_new_rewrite_rules_500x_differential_parity_and_ct() {
         rule_cases.len()
     );
 }
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[test]
+fn live_zen5_prot_none_parity_pre_vs_post_rewrite_opt_corpus() {
+    use std::process::Command;
+
+    use noble_lower::native_refine_bridge::{
+        emit_proof_carrying_rewrite_opt_bytes, COMPILER_TRUST_ROLE_UNTRUSTED,
+        REWRITE_OPT_EMISSION_SCHEMA,
+    };
+    use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
+
+    const KERNELS: [&str; 8] = [
+        "rfc8439_ct_verify",
+        "chacha20_block",
+        "poly1305_mac",
+        "keccak_f1600",
+        "mlkem1024_ntt",
+        "ml_dsa87_ntt",
+        "mlkem1024_ct_select",
+        "ml_dsa87_verify_gate",
+    ];
+
+    const ABI_TRAMPOLINE_ASM: &str = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok_rbx
+    orq $1, %rcx
+.Lok_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok_rbp
+    orq $2, %rcx
+.Lok_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok_r12
+    orq $4, %rcx
+.Lok_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok_r13
+    orq $8, %rcx
+.Lok_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok_r14
+    orq $16, %rcx
+.Lok_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok_r15
+    orq $32, %rcx
+.Lok_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok_rsp
+    orq $64, %rcx
+.Lok_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+    const HARNESS_C: &str = r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern uint64_t call_abi_checked(
+    void *fn,
+    uint64_t a0,
+    uint64_t a1,
+    uint64_t a2,
+    uint64_t a3,
+    uint64_t *clobber_mask
+);
+
+typedef struct {
+    uint8_t *base;
+    uint8_t *data;
+    size_t data_size;
+} GuardedMem;
+
+static GuardedMem alloc_guarded_rw(size_t data_pages_bytes) {
+    const size_t page = 4096;
+    size_t total = page + data_pages_bytes + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap rw"); exit(2); }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) { perror("mprotect lo"); exit(2); }
+    if (mprotect(b + page + data_pages_bytes, page, PROT_NONE) != 0) { perror("mprotect hi"); exit(2); }
+    GuardedMem g = { b, b + page, data_pages_bytes };
+    return g;
+}
+
+static GuardedMem load_guarded_rx(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(2); }
+    if (fseek(f, 0, SEEK_END) != 0) { perror("fseek"); exit(2); }
+    long sz = ftell(f);
+    if (sz <= 0) { fprintf(stderr, "empty bin %s\n", path); exit(2); }
+    rewind(f);
+    size_t n = (size_t)sz;
+    size_t pages = ((n + 4095) / 4096) * 4096;
+    GuardedMem g = alloc_guarded_rw(pages);
+    memset(g.data, 0xCC, pages);
+    if (fread(g.data, 1, n, f) != n) { perror("fread"); exit(2); }
+    fclose(f);
+    if (mprotect(g.data, pages, PROT_READ | PROT_EXEC) != 0) { perror("mprotect rx"); exit(2); }
+    return g;
+}
+
+static uint64_t xorshift64(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    *st = x;
+    return x;
+}
+
+static void fill_rand(uint8_t *p, size_t n, uint64_t *rng) {
+    for (size_t i = 0; i < n; i++) {
+        p[i] = (uint8_t)(xorshift64(rng) & 0xFFU);
+    }
+}
+
+static void write_u16_le(uint8_t *buf, size_t off, uint16_t v) { memcpy(buf + off, &v, 2); }
+static void write_u32_le(uint8_t *buf, size_t off, uint32_t v) { memcpy(buf + off, &v, 4); }
+static void write_u64_le(uint8_t *buf, size_t off, uint64_t v) { memcpy(buf + off, &v, 8); }
+
+static int verify_prot_none_guard_traps_sigsegv(void) {
+    GuardedMem probe = alloc_guarded_rw(4096);
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 0; }
+    if (pid == 0) {
+        volatile uint8_t *oob = probe.data + 4096;
+        volatile uint8_t v = *oob;
+        (void)v;
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) { perror("waitpid"); return 0; }
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
+
+int main(int argc, char **argv) {
+    /* argv[1..=16] = 8 kernels * 2 variants (pre_opt, post_rewrite_opt) */
+    if (argc != 17) {
+        fprintf(stderr, "expected 16 binary paths, got %d\n", argc - 1);
+        return 2;
+    }
+    if (!verify_prot_none_guard_traps_sigsegv()) {
+        fprintf(stderr, "PROT_NONE guard negative control did not trap SIGSEGV\n");
+        return 3;
+    }
+    printf("GUARD_NEG_CONTROL SIGSEGV_OK\n");
+
+    GuardedMem bins[8][2];
+    for (int k = 0; k < 8; k++) {
+        for (int v = 0; v < 2; v++) {
+            bins[k][v] = load_guarded_rx(argv[1 + k * 2 + v]);
+        }
+    }
+
+    uint64_t rng = 0x53F1600987CAFE11ULL;
+
+    /* 0. rfc8439_ct_verify (1000 guarded calls) */
+    {
+        GuardedMem t_m[2], o_m[2];
+        for (int v = 0; v < 2; v++) {
+            t_m[v] = alloc_guarded_rw(4096);
+            o_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 1000, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t t_off = (i & 1) ? (4096 - 64) : 0;
+            size_t o_off = (i & 2) ? (4096 - 64) : 0;
+            fill_rand(t_m[0].data + t_off, 64, &rng);
+            fill_rand(o_m[0].data + o_off, 64, &rng);
+            memcpy(t_m[0].data + t_off + 16, t_m[0].data + t_off, 16);
+            if (i & 1) t_m[0].data[t_off + 16 + (i % 16)] ^= (uint8_t)(1U << (i & 7));
+            memcpy(t_m[1].data + t_off, t_m[0].data + t_off, 64);
+            memcpy(o_m[1].data + o_off, o_m[0].data + o_off, 64);
+            uint64_t r[2], c[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[0][v].data,
+                    (uint64_t)(uintptr_t)(t_m[v].data + t_off),
+                    (uint64_t)(uintptr_t)(o_m[v].data + o_off),
+                    0, 0, &c[v]
+                );
+                if (c[v] != 0) clob++;
+            }
+            if (r[0] != r[1] || memcmp(o_m[0].data + o_off, o_m[1].data + o_off, 64) != 0) mis++;
+        }
+        printf("RESULT rfc8439_ct_verify %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 1. chacha20_block (800 guarded calls) */
+    {
+        GuardedMem c_m[2], io_m[2];
+        for (int v = 0; v < 2; v++) {
+            c_m[v] = alloc_guarded_rw(4096);
+            io_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 800, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t c_off = (i & 1) ? (4096 - 256) : 0;
+            size_t io_off = (i & 2) ? (4096 - 2048) : 0;
+            fill_rand(c_m[0].data + c_off, 256, &rng);
+            fill_rand(io_m[0].data + io_off, 2048, &rng);
+            memcpy(c_m[1].data + c_off, c_m[0].data + c_off, 256);
+            memcpy(io_m[1].data + io_off, io_m[0].data + io_off, 2048);
+            uint64_t op = (i % 13 == 0) ? 7 : ((i & 1) ? 1 : 2);
+            uint64_t len = (i % 19 == 0) ? 1025 : ((i * 53) % 300);
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[1][v].data,
+                    (uint64_t)(uintptr_t)(c_m[v].data + c_off),
+                    (uint64_t)(uintptr_t)(io_m[v].data + io_off),
+                    op, len, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] ||
+                memcmp(c_m[0].data + c_off, c_m[1].data + c_off, 256) != 0 ||
+                memcmp(io_m[0].data + io_off, io_m[1].data + io_off, 2048) != 0) mis++;
+        }
+        printf("RESULT chacha20_block %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 2. poly1305_mac (800 guarded calls) */
+    {
+        GuardedMem c_m[2], io_m[2];
+        for (int v = 0; v < 2; v++) {
+            c_m[v] = alloc_guarded_rw(4096);
+            io_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 800, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t c_off = (i & 1) ? (4096 - 128) : 0;
+            size_t io_off = (i & 2) ? (4096 - 1024) : 0;
+            fill_rand(c_m[0].data + c_off, 128, &rng);
+            fill_rand(io_m[0].data + io_off, 1024, &rng);
+            uint64_t op = (i % 15 == 0) ? 9 : ((i & 1) ? 1 : 2);
+            uint64_t len = (i % 17 == 0) ? 1025 : ((i * 29) % 300);
+            if (op == 2 && len <= 1024 && (i & 2)) {
+                uint64_t cl_tmp = 0;
+                (void)call_abi_checked(
+                    bins[2][0].data,
+                    (uint64_t)(uintptr_t)(c_m[0].data + c_off),
+                    (uint64_t)(uintptr_t)(io_m[0].data + io_off),
+                    1, len, &cl_tmp
+                );
+                if (i & 4) c_m[0].data[c_off + 32 + (i % 16)] ^= 0x01;
+            }
+            memcpy(c_m[1].data + c_off, c_m[0].data + c_off, 128);
+            memcpy(io_m[1].data + io_off, io_m[0].data + io_off, 1024);
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[2][v].data,
+                    (uint64_t)(uintptr_t)(c_m[v].data + c_off),
+                    (uint64_t)(uintptr_t)(io_m[v].data + io_off),
+                    op, len, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] || memcmp(c_m[0].data + c_off, c_m[1].data + c_off, 128) != 0) mis++;
+        }
+        printf("RESULT poly1305_mac %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 3. keccak_f1600 (400 guarded calls) */
+    {
+        GuardedMem c_m[2], io_m[2];
+        for (int v = 0; v < 2; v++) {
+            c_m[v] = alloc_guarded_rw(4096);
+            io_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 400, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t c_off = (i & 1) ? (4096 - 1024) : 0;
+            size_t io_off = (i & 2) ? (4096 - 2048) : 0;
+            fill_rand(c_m[0].data + c_off, 1024, &rng);
+            fill_rand(io_m[0].data + io_off, 2048, &rng);
+            uint64_t shake_out = (i % 5 == 0) ? 0 : ((i % 5 == 1) ? 32 : ((i % 5 == 2) ? 200 : ((i % 5 == 3) ? 512 : 513)));
+            write_u64_le(c_m[0].data + c_off, 864, shake_out);
+            memcpy(c_m[1].data + c_off, c_m[0].data + c_off, 1024);
+            memcpy(io_m[1].data + io_off, io_m[0].data + io_off, 2048);
+            uint64_t op = (i % 13 == 0) ? 9 : ((i % 4) + 1);
+            uint64_t len = (i % 19 == 0) ? 1025 : ((i * 41) % 300);
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[3][v].data,
+                    (uint64_t)(uintptr_t)(c_m[v].data + c_off),
+                    (uint64_t)(uintptr_t)(io_m[v].data + io_off),
+                    op, len, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] ||
+                memcmp(c_m[0].data + c_off, c_m[1].data + c_off, 1024) != 0 ||
+                memcmp(io_m[0].data + io_off, io_m[1].data + io_off, 2048) != 0) mis++;
+        }
+        printf("RESULT keccak_f1600 %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 4. mlkem1024_ntt (500 guarded calls) */
+    {
+        GuardedMem c_m[2], io_m[2];
+        for (int v = 0; v < 2; v++) {
+            c_m[v] = alloc_guarded_rw(4096);
+            io_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 500, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t c_off = (i & 1) ? (4096 - 1024) : 0;
+            size_t io_off = (i & 2) ? (4096 - 2048) : 0;
+            memset(c_m[0].data + c_off, 0, 1024);
+            memset(io_m[0].data + io_off, 0, 2048);
+            for (size_t k = 0; k < 512; k++) {
+                write_u16_le(io_m[0].data + io_off, k * 2, (uint16_t)(xorshift64(&rng) % 3329U));
+            }
+            memcpy(c_m[1].data + c_off, c_m[0].data + c_off, 1024);
+            memcpy(io_m[1].data + io_off, io_m[0].data + io_off, 2048);
+            uint64_t op = (i % 11 == 0) ? 9 : ((i % 5) + 1);
+            uint64_t arg = xorshift64(&rng) % (3329ULL * 65536ULL);
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[4][v].data,
+                    (uint64_t)(uintptr_t)(c_m[v].data + c_off),
+                    (uint64_t)(uintptr_t)(io_m[v].data + io_off),
+                    op, arg, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] ||
+                memcmp(c_m[0].data + c_off, c_m[1].data + c_off, 1024) != 0 ||
+                memcmp(io_m[0].data + io_off, io_m[1].data + io_off, 2048) != 0) mis++;
+        }
+        printf("RESULT mlkem1024_ntt %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 5. ml_dsa87_ntt (500 guarded calls) */
+    {
+        GuardedMem c_m[2], io_m[2];
+        for (int v = 0; v < 2; v++) {
+            c_m[v] = alloc_guarded_rw(4096);
+            io_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 500, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t c_off = (i & 1) ? (4096 - 2048) : 0;
+            memset(c_m[0].data + c_off, 0, 2048);
+            memset(io_m[0].data, 0, 4096);
+            for (size_t k = 0; k < 512; k++) {
+                write_u32_le(io_m[0].data, k * 4, (uint32_t)(xorshift64(&rng) % 8380417U));
+            }
+            memcpy(c_m[1].data + c_off, c_m[0].data + c_off, 2048);
+            memcpy(io_m[1].data, io_m[0].data, 4096);
+            uint64_t op = (i % 11 == 0) ? 9 : ((i % 5) + 1);
+            uint64_t arg = (op == 4)
+                ? (xorshift64(&rng) % (8380417ULL * 4294967296ULL))
+                : (xorshift64(&rng) & 0xFFFFFFFFULL);
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[5][v].data,
+                    (uint64_t)(uintptr_t)(c_m[v].data + c_off),
+                    (uint64_t)(uintptr_t)io_m[v].data,
+                    op, arg, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] ||
+                memcmp(c_m[0].data + c_off, c_m[1].data + c_off, 2048) != 0 ||
+                memcmp(io_m[0].data, io_m[1].data, 4096) != 0) mis++;
+        }
+        printf("RESULT ml_dsa87_ntt %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 6. mlkem1024_ct_select (1000 guarded calls, including overlapping buffers) */
+    {
+        GuardedMem k_m[2], o_m[2];
+        for (int v = 0; v < 2; v++) {
+            k_m[v] = alloc_guarded_rw(4096);
+            o_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 1000, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t k_off = (i & 1) ? (4096 - 128) : 0;
+            size_t o_off = (i & 2) ? (4096 - 64) : 0;
+            fill_rand(k_m[0].data + k_off, 128, &rng);
+            fill_rand(o_m[0].data + o_off, 64, &rng);
+            memcpy(k_m[1].data + k_off, k_m[0].data + k_off, 128);
+            memcpy(o_m[1].data + o_off, o_m[0].data + o_off, 64);
+            uint64_t ct_eq = (i & 1) ? 0ULL : (xorshift64(&rng) | 1ULL);
+            int overlap = (i % 4 == 0);
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                uint64_t out_ptr = overlap
+                    ? (uint64_t)(uintptr_t)(k_m[v].data + k_off + 8)
+                    : (uint64_t)(uintptr_t)(o_m[v].data + o_off);
+                r[v] = call_abi_checked(
+                    bins[6][v].data,
+                    (uint64_t)(uintptr_t)(k_m[v].data + k_off),
+                    out_ptr,
+                    ct_eq, 0, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] ||
+                memcmp(k_m[0].data + k_off, k_m[1].data + k_off, 128) != 0 ||
+                memcmp(o_m[0].data + o_off, o_m[1].data + o_off, 64) != 0) mis++;
+        }
+        printf("RESULT mlkem1024_ct_select %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    /* 7. ml_dsa87_verify_gate (1000 guarded calls) */
+    {
+        GuardedMem ct_m[2], o_m[2];
+        for (int v = 0; v < 2; v++) {
+            ct_m[v] = alloc_guarded_rw(4096);
+            o_m[v] = alloc_guarded_rw(4096);
+        }
+        uint64_t calls = 1000, mis = 0, clob = 0;
+        for (uint64_t i = 0; i < calls; i++) {
+            size_t ct_off = (i & 1) ? (4096 - 128) : 0;
+            size_t o_off = (i & 2) ? (4096 - 64) : 0;
+            fill_rand(ct_m[0].data + ct_off, 64, &rng);
+            memcpy(ct_m[0].data + ct_off + 64, ct_m[0].data + ct_off, 64);
+            fill_rand(o_m[0].data + o_off, 64, &rng);
+            if (i % 4 == 1) ct_m[0].data[ct_off + 64 + (i % 64)] ^= (uint8_t)(1U << (i & 7));
+            memcpy(ct_m[1].data + ct_off, ct_m[0].data + ct_off, 128);
+            memcpy(o_m[1].data + o_off, o_m[0].data + o_off, 64);
+            uint64_t z_norm = (i % 5 == 0) ? 524168ULL : ((i % 5 == 1) ? 524167ULL : (i * 97ULL) % 524168ULL);
+            uint64_t hint_cnt = (i % 7 == 0) ? 76ULL : ((i % 7 == 1) ? 75ULL : (i % 75ULL));
+            uint64_t r[2], cl[2] = {0, 0};
+            for (int v = 0; v < 2; v++) {
+                r[v] = call_abi_checked(
+                    bins[7][v].data,
+                    (uint64_t)(uintptr_t)(ct_m[v].data + ct_off),
+                    (uint64_t)(uintptr_t)(o_m[v].data + o_off),
+                    z_norm, hint_cnt, &cl[v]
+                );
+                if (cl[v] != 0) clob++;
+            }
+            if (r[0] != r[1] || memcmp(o_m[0].data + o_off, o_m[1].data + o_off, 64) != 0) mis++;
+        }
+        printf("RESULT ml_dsa87_verify_gate %llu %llu %llu\n",
+               (unsigned long long)calls, (unsigned long long)mis, (unsigned long long)clob);
+    }
+
+    return 0;
+}
+"#;
+
+    let clang_bin = std::env::var("NOBLE_CLANG")
+        .or_else(|_| std::env::var("CC"))
+        .unwrap_or_else(|_| "clang".to_string());
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "noble-zen5-rewrite-opt-parity-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&work_dir);
+    std::fs::create_dir_all(&work_dir).expect("create work dir");
+
+    let root = repo_root();
+    let mut bin_args: Vec<String> = Vec::with_capacity(KERNELS.len() * 2);
+    let mut total_bytes_before = 0usize;
+    let mut total_bytes_after = 0usize;
+    let mut total_insts_before = 0usize;
+    let mut total_insts_after = 0usize;
+    let mut total_rules = 0usize;
+
+    for name in KERNELS {
+        let nssa_path = root.join(format!("kernels/crypto/{name}.nssa"));
+        let src = std::fs::read_to_string(&nssa_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", nssa_path.display()));
+        let art = compile_store_world_ssa_regalloc(&src, None)
+            .unwrap_or_else(|e| panic!("compile {name}: {}", e.message));
+        let opt = emit_proof_carrying_rewrite_opt_bytes(&art.locations, &art.text_bytes, None)
+            .unwrap_or_else(|e| panic!("emit_proof_carrying_rewrite_opt_bytes {name}: {e}"));
+        assert_eq!(opt.schema, REWRITE_OPT_EMISSION_SCHEMA);
+        assert_eq!(opt.compiler_trust_role, COMPILER_TRUST_ROLE_UNTRUSTED);
+        assert!(!opt.execution_admitted);
+        assert!(opt.lap_roundtrip_verified);
+        assert!(opt.byte_len_non_increasing);
+        assert!(opt.step_bound_non_increasing);
+        assert_eq!(opt.rewrite_trace_blake3.len(), 64);
+
+        total_bytes_before += opt.original_bytes_len;
+        total_bytes_after += opt.optimized_bytes_len;
+        total_insts_before += opt.inst_count_before;
+        total_insts_after += opt.inst_count_after;
+        total_rules += opt.rules_applied;
+
+        let pre_path = work_dir.join(format!("{name}.pre.bin"));
+        let post_path = work_dir.join(format!("{name}.post.bin"));
+        std::fs::write(&pre_path, &art.text_bytes).expect("write pre bin");
+        std::fs::write(&post_path, &opt.optimized_bytes).expect("write post bin");
+        bin_args.push(pre_path.to_string_lossy().to_string());
+        bin_args.push(post_path.to_string_lossy().to_string());
+    }
+
+    assert!(
+        total_bytes_after < total_bytes_before,
+        "rewrite_opt must strictly shrink bytes across the 8 crypto kernels ({total_bytes_before} -> {total_bytes_after})"
+    );
+    assert!(
+        total_rules > 0,
+        "expected proved rewrite rules to fire across the 8 crypto kernels"
+    );
+
+    let asm_path = work_dir.join("trampoline.S");
+    let c_path = work_dir.join("harness.c");
+    let exe_path = work_dir.join("harness");
+    std::fs::write(&asm_path, ABI_TRAMPOLINE_ASM).expect("write trampoline.S");
+    std::fs::write(&c_path, HARNESS_C).expect("write harness.c");
+
+    let build = Command::new(&clang_bin)
+        .args(["-O2", "-Wall", "-Wextra", "-o"])
+        .arg(&exe_path)
+        .arg(&c_path)
+        .arg(&asm_path)
+        .output()
+        .unwrap_or_else(|e| panic!("failed spawning {clang_bin}: {e}"));
+    assert!(
+        build.status.success(),
+        "clang failed building Zen 5 PROT_NONE parity harness:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&exe_path)
+        .args(&bin_args)
+        .output()
+        .expect("run Zen 5 PROT_NONE rewrite_opt parity harness");
+    let _ = std::fs::remove_dir_all(&work_dir);
+
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        run.status.success(),
+        "Zen 5 PROT_NONE rewrite_opt parity harness failed ({}):\nstdout={stdout}\nstderr={stderr}",
+        run.status
+    );
+    assert!(
+        stdout.contains("GUARD_NEG_CONTROL SIGSEGV_OK"),
+        "missing PROT_NONE SIGSEGV negative control pass in stdout:\n{stdout}"
+    );
+
+    let mut total_calls = 0u64;
+    let mut total_mismatches = 0u64;
+    let mut total_clobbers = 0u64;
+    let mut kernels_reported = 0usize;
+    for line in stdout.lines() {
+        if let Some(rest) = line.strip_prefix("RESULT ") {
+            let parts: Vec<&str> = rest.split_whitespace().collect();
+            assert_eq!(parts.len(), 4, "malformed RESULT line: {line}");
+            let kname = parts[0];
+            let calls: u64 = parts[1].parse().expect("calls");
+            let mis: u64 = parts[2].parse().expect("mismatches");
+            let clob: u64 = parts[3].parse().expect("clobbers");
+            assert_eq!(mis, 0, "{kname} had {mis} pre-vs-post rewrite_opt mismatches on Zen 5");
+            assert_eq!(clob, 0, "{kname} had {clob} callee-saved/RSP clobbers on Zen 5");
+            total_calls += calls;
+            total_mismatches += mis;
+            total_clobbers += clob;
+            kernels_reported += 1;
+        }
+    }
+    assert_eq!(kernels_reported, KERNELS.len());
+    assert!(
+        total_calls >= 5_000,
+        "expected >= 5,000 live Zen 5 PROT_NONE calls, got {total_calls}"
+    );
+    assert_eq!(total_mismatches, 0);
+    assert_eq!(total_clobbers, 0);
+    println!(
+        "[ZEN5-REWRITE-OPT-PARITY] {total_calls} live PROT_NONE + 0xA5A5A5A5DEADBEEF poisoned-stack calls across {kernels_reported} shrunk crypto kernels: 0 mismatches, 0 clobbers, 0 SIGSEGV (guard neg-control SIGSEGV trapped) | bytes={total_bytes_before}->{total_bytes_after} (-{} B) insts={total_insts_before}->{total_insts_after} (-{}) rules={total_rules}",
+        total_bytes_before - total_bytes_after,
+        total_insts_before - total_insts_after
+    );
+}

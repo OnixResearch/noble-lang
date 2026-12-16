@@ -13,7 +13,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use noble_isa_lap::rewrite_opt::{optimize_x86_stream, DEFAULT_REWRITE_STEP_BUDGET};
+use noble_isa_lap::rewrite_opt::{
+    optimize_x86_stream, RewriteTraceEntry, RewriteTraceLog, DEFAULT_REWRITE_STEP_BUDGET,
+};
 use noble_isa_lap::x86_typed::{
     decode_stream_regalloc, decode_stream_superopt, AluOp, Gpr, RegAllocInst, SuperoptTypedInst,
 };
@@ -27,6 +29,9 @@ use crate::store_world_locations::{
 
 /// Schema identifier for untrusted `locations/v2 -> NobleNativeRefineExt` bridge reports.
 pub const NATIVE_REFINE_BRIDGE_SCHEMA: &str = "noble-native-refine-bridge/v1";
+
+/// Schema identifier for opt-in untrusted proof-carrying `rewrite_opt` emissions.
+pub const REWRITE_OPT_EMISSION_SCHEMA: &str = "noble-rewrite-opt-emission/v1";
 
 /// Fixed trust role recorded on every bridge report (strictly untrusted compiler tooling).
 pub const COMPILER_TRUST_ROLE_UNTRUSTED: &str = "untrusted";
@@ -301,6 +306,10 @@ pub const fn classify_superopt_inst_ext(inst: &SuperoptTypedInst) -> ExtOpcodeCl
         SuperoptTypedInst::Rol64One(_) => ExtOpcodeClass::ExtOp("rol64_one"),
         SuperoptTypedInst::Rol64Cl(_) => ExtOpcodeClass::ExtOp("rol64_cl"),
         SuperoptTypedInst::Rol32Imm8 { .. } => ExtOpcodeClass::ExtOp("rol32"),
+        SuperoptTypedInst::VmovdquLoad { .. } => ExtOpcodeClass::ExtOp("vmovdqu_load"),
+        SuperoptTypedInst::VmovdquStore { .. } => ExtOpcodeClass::ExtOp("vmovdqu_store"),
+        SuperoptTypedInst::Vpaddd { .. } => ExtOpcodeClass::ExtOp("vpaddd"),
+        SuperoptTypedInst::Vzeroupper => ExtOpcodeClass::ExtOp("vzeroupper"),
 
         SuperoptTypedInst::Imul32RRI8 { .. } => ExtOpcodeClass::Blocking("imul32_rri8"),
         SuperoptTypedInst::Alu32RI8 { .. } => ExtOpcodeClass::Blocking("alu32_ri8"),
@@ -309,13 +318,9 @@ pub const fn classify_superopt_inst_ext(inst: &SuperoptTypedInst) -> ExtOpcodeCl
         SuperoptTypedInst::Rol32One(_) => ExtOpcodeClass::Blocking("rol32_one"),
         SuperoptTypedInst::Ror32One(_) => ExtOpcodeClass::Blocking("ror32_one"),
         SuperoptTypedInst::Neg64(_) => ExtOpcodeClass::Blocking("neg64"),
-        SuperoptTypedInst::VmovdquLoad { .. } => ExtOpcodeClass::Blocking("vmovdqu_load"),
         SuperoptTypedInst::VmovdquLoadIdx { .. } => ExtOpcodeClass::Blocking("vmovdqu_load_idx"),
-        SuperoptTypedInst::VmovdquStore { .. } => ExtOpcodeClass::Blocking("vmovdqu_store"),
         SuperoptTypedInst::VmovdquStoreIdx { .. } => ExtOpcodeClass::Blocking("vmovdqu_store_idx"),
-        SuperoptTypedInst::Vpaddd { .. } => ExtOpcodeClass::Blocking("vpaddd"),
         SuperoptTypedInst::Vpxor { .. } => ExtOpcodeClass::Blocking("vpxor"),
-        SuperoptTypedInst::Vzeroupper => ExtOpcodeClass::Blocking("vzeroupper"),
     }
 }
 
@@ -1211,6 +1216,151 @@ pub fn build_untrusted_location_hints(
     })
 }
 
+/// Opt-in untrusted proof-carrying `rewrite_opt` emission combining optimized x86-64 machine
+/// bytes with a domain-separated BLAKE3 digest over the full replayable [`RewriteTraceLog`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ProofCarryingRewriteOptEmission {
+    pub schema: &'static str,
+    pub compiler_trust_role: &'static str,
+    pub execution_admitted: bool,
+    pub lowering: String,
+    pub fn_name: String,
+    pub ssa_blake3: String,
+    pub locations_blake3: String,
+    pub original_text_blake3: String,
+    pub optimized_text_blake3: String,
+    pub rewrite_trace_blake3: String,
+    pub original_bytes_len: usize,
+    pub optimized_bytes_len: usize,
+    pub byte_savings: usize,
+    pub inst_count_before: usize,
+    pub inst_count_after: usize,
+    pub inst_savings: usize,
+    pub rules_applied: usize,
+    pub applied_lean_rule_ids: Vec<u16>,
+    pub step_bound_non_increasing: bool,
+    pub byte_len_non_increasing: bool,
+    pub lap_roundtrip_verified: bool,
+    pub ct_verified: Option<bool>,
+    pub optimized_bytes: Vec<u8>,
+}
+
+/// Compute a deterministic domain-separated BLAKE3 digest over every field of a
+/// [`RewriteTraceLog`] and every [`RewriteTraceEntry`] (zero `..` struct wildcards).
+pub fn compute_rewrite_trace_blake3(trace: &RewriteTraceLog) -> String {
+    let RewriteTraceLog {
+        isa,
+        entries,
+        rounds_executed,
+        step_budget,
+        inst_count_before,
+        inst_count_after,
+        byte_len_before,
+        byte_len_after,
+        step_bound_non_increasing,
+        byte_len_non_increasing,
+        lap_roundtrip_verified,
+        ct_verified,
+    } = trace;
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-rewrite-trace-log/v1\0");
+    hash_str(&mut hasher, isa.as_str());
+    hasher.update(&(*rounds_executed as u64).to_le_bytes());
+    hasher.update(&(*step_budget as u64).to_le_bytes());
+    hasher.update(&(*inst_count_before as u64).to_le_bytes());
+    hasher.update(&(*inst_count_after as u64).to_le_bytes());
+    hasher.update(&(*byte_len_before as u64).to_le_bytes());
+    hasher.update(&(*byte_len_after as u64).to_le_bytes());
+    hasher.update(&[
+        u8::from(*step_bound_non_increasing),
+        u8::from(*byte_len_non_increasing),
+        u8::from(*lap_roundtrip_verified),
+        match ct_verified {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        },
+    ]);
+    hasher.update(&(entries.len() as u64).to_le_bytes());
+    for entry in entries {
+        let RewriteTraceEntry {
+            step_index,
+            rule,
+            lean_rule_id,
+            site_inst_offset,
+            pat_insts,
+            rep_insts,
+            bytes_before_window,
+            bytes_after_window,
+        } = entry;
+        hasher.update(&(*step_index as u64).to_le_bytes());
+        hash_str(&mut hasher, rule.as_str());
+        hasher.update(&lean_rule_id.to_le_bytes());
+        hasher.update(&(*site_inst_offset as u64).to_le_bytes());
+        hasher.update(&(*pat_insts as u64).to_le_bytes());
+        hasher.update(&(*rep_insts as u64).to_le_bytes());
+        hasher.update(&(*bytes_before_window as u64).to_le_bytes());
+        hasher.update(&(*bytes_after_window as u64).to_le_bytes());
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// Opt-in proof-carrying `rewrite_opt` emission helper: LAP-decodes `text_bytes`, runs
+/// `optimize_x86_stream`, enforces monotonicity + LAP round-trip invariants, and returns the
+/// optimized x86-64 machine bytes bound to the full [`RewriteTraceLog`] BLAKE3 digest.
+///
+/// Strictly opt-in and untrusted (`execution_admitted: false`); never alters default lowering.
+pub fn emit_proof_carrying_rewrite_opt_bytes(
+    locations: &LocationReport,
+    text_bytes: &[u8],
+    secret_regs_for_ct: Option<&[Gpr]>,
+) -> Result<ProofCarryingRewriteOptEmission, String> {
+    let reg_insts = decode_stream_regalloc(text_bytes)
+        .map_err(|e| format!("E_REWRITE_OPT_DECODE: LAP decode failed: {e}"))?;
+    let opt = optimize_x86_stream(&reg_insts, DEFAULT_REWRITE_STEP_BUDGET, secret_regs_for_ct)
+        .map_err(|e| format!("E_REWRITE_OPT_FAILED: {e}"))?;
+    if !opt.trace.lap_roundtrip_verified {
+        return Err("E_REWRITE_OPT_LAP_ROUNDTRIP: optimized stream failed LAP roundtrip".to_string());
+    }
+    if !opt.trace.step_bound_non_increasing || !opt.trace.byte_len_non_increasing {
+        return Err(
+            "E_REWRITE_OPT_MONOTONICITY: optimized stream violated monotonic shrinkage".to_string(),
+        );
+    }
+    let original_text_blake3 = blake3::hash(text_bytes).to_hex().to_string();
+    let optimized_text_blake3 = blake3::hash(&opt.bytes).to_hex().to_string();
+    let rewrite_trace_blake3 = compute_rewrite_trace_blake3(&opt.trace);
+    let locations_blake3 = compute_locations_v2_blake3(locations);
+    let applied_lean_rule_ids: Vec<u16> = opt.trace.entries.iter().map(|e| e.lean_rule_id).collect();
+
+    Ok(ProofCarryingRewriteOptEmission {
+        schema: REWRITE_OPT_EMISSION_SCHEMA,
+        compiler_trust_role: COMPILER_TRUST_ROLE_UNTRUSTED,
+        execution_admitted: false,
+        lowering: locations.lowering.clone(),
+        fn_name: locations.fn_name.clone(),
+        ssa_blake3: locations.ssa_blake3.clone(),
+        locations_blake3,
+        original_text_blake3,
+        optimized_text_blake3,
+        rewrite_trace_blake3,
+        original_bytes_len: text_bytes.len(),
+        optimized_bytes_len: opt.bytes.len(),
+        byte_savings: opt.trace.bytes_saved(),
+        inst_count_before: opt.trace.inst_count_before,
+        inst_count_after: opt.trace.inst_count_after,
+        inst_savings: opt.trace.insts_saved(),
+        rules_applied: opt.trace.entries.len(),
+        applied_lean_rule_ids,
+        step_bound_non_increasing: opt.trace.step_bound_non_increasing,
+        byte_len_non_increasing: opt.trace.byte_len_non_increasing,
+        lap_roundtrip_verified: opt.trace.lap_roundtrip_verified,
+        ct_verified: opt.trace.ct_verified,
+        optimized_bytes: opt.bytes,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1299,7 +1449,45 @@ fn add_two(%a: i64, %b: i64) -> i64 {
         );
         assert_eq!(
             classify_superopt_inst_ext(&SuperoptTypedInst::Vzeroupper),
-            ExtOpcodeClass::Blocking("vzeroupper")
+            ExtOpcodeClass::ExtOp("vzeroupper")
         );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::VmovdquLoad {
+                dst: noble_isa_lap::x86_typed::Ymm::Ymm0,
+                base: Gpr::Rdi,
+                disp: noble_isa_lap::x86_typed::DispKind::Zero,
+            }),
+            ExtOpcodeClass::ExtOp("vmovdqu_load")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::VmovdquStore {
+                base: Gpr::Rdx,
+                disp: noble_isa_lap::x86_typed::DispKind::Disp8(32),
+                src: noble_isa_lap::x86_typed::Ymm::Ymm8,
+            }),
+            ExtOpcodeClass::ExtOp("vmovdqu_store")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::Vpaddd {
+                dst: noble_isa_lap::x86_typed::Ymm::Ymm8,
+                src1: noble_isa_lap::x86_typed::Ymm::Ymm8,
+                src2: noble_isa_lap::x86_typed::Ymm::Ymm9,
+            }),
+            ExtOpcodeClass::ExtOp("vpaddd")
+        );
+        assert_eq!(
+            classify_superopt_inst_ext(&SuperoptTypedInst::Neg64(Gpr::Rax)),
+            ExtOpcodeClass::Blocking("neg64")
+        );
+
+        let emitted = emit_proof_carrying_rewrite_opt_bytes(&art.locations, &art.text_bytes, None)
+            .expect("opt-in rewrite_opt emission must succeed");
+        assert_eq!(emitted.schema, REWRITE_OPT_EMISSION_SCHEMA);
+        assert_eq!(emitted.compiler_trust_role, COMPILER_TRUST_ROLE_UNTRUSTED);
+        assert!(!emitted.execution_admitted);
+        assert!(emitted.lap_roundtrip_verified);
+        assert!(emitted.byte_len_non_increasing);
+        assert!(emitted.step_bound_non_increasing);
+        assert_eq!(emitted.rewrite_trace_blake3.len(), 64);
     }
 }
