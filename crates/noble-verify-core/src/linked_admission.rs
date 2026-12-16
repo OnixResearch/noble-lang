@@ -31,6 +31,10 @@ use core::fmt;
 use noble_pcc_elf_core::admission_core::{
     check_nested_leakage_monotonicity, check_witness_leakage_coherence, AdmissionCoreError,
 };
+use noble_pcc_elf_core::bound_dominance_core::{
+    prove_affine_dominates_domain, prove_affine_no_u64_overflow,
+    prove_nested_siblings_non_overlapping, BoundDominanceError,
+};
 use noble_pcc_elf_core::linked_window_core::{
     check_composed_stack_budget, check_inclusive_step_sum, validate_callee_placement_window,
     LinkedWindowError,
@@ -2059,29 +2063,24 @@ fn verify_edge_recursive<'a>(
 fn verify_direct_callee_non_overlap(
     direct_callees: &[ResolvedLinkedCallee],
 ) -> Result<(), LinkedAdmissionError> {
-    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(direct_callees.len());
+    let (mut offsets, mut lens) = (Vec::with_capacity(direct_callees.len()), Vec::with_capacity(direct_callees.len()));
     for c in direct_callees {
-        let len_u64 = u64::try_from(c.placed_bytes.len()).map_err(|_| {
-            LinkedAdmissionError::new(E_BOUND_OVERFLOW, "callee placed_bytes len overflows u64")
-        })?;
-        let end = c.target_offset.checked_add(len_u64).ok_or_else(|| {
+        let len_u64 = u64::try_from(c.placed_bytes.len())
+            .map_err(|_| LinkedAdmissionError::new(E_BOUND_OVERFLOW, "callee placed_bytes len overflows u64"))?;
+        offsets.push(c.target_offset);
+        lens.push(len_u64);
+    }
+    prove_nested_siblings_non_overlapping(&offsets, &lens).map_err(|err| match err {
+        BoundDominanceError::SiblingRangeOverflow => {
             LinkedAdmissionError::new(E_LINKED_PLACEMENT_MISMATCH, "callee range end overflows u64")
-        })?;
-        ranges.push((c.target_offset, end));
-    }
-    ranges.sort_unstable();
-    for pair in ranges.windows(2) {
-        if pair[0].1 > pair[1].0 {
-            return Err(LinkedAdmissionError::new(
-                E_LINKED_PLACEMENT_MISMATCH,
-                format!(
-                    "overlapping direct callee byte placements [{}, {}) and [{}, {})",
-                    pair[0].0, pair[0].1, pair[1].0, pair[1].1
-                ),
-            ));
         }
-    }
-    Ok(())
+        BoundDominanceError::SiblingRangesOverlap | BoundDominanceError::DimensionMismatch
+        | BoundDominanceError::InvalidDomainBounds | BoundDominanceError::UnboundedDeficit
+        | BoundDominanceError::UnboundedVariable | BoundDominanceError::ArithmeticOverflow
+        | BoundDominanceError::NotDominated | BoundDominanceError::U64Overflow => LinkedAdmissionError::new(
+            E_LINKED_PLACEMENT_MISMATCH, "overlapping callee byte placements rejected by Verus bound_dominance_core",
+        ),
+    })
 }
 
 fn check_domain_covers(
@@ -2429,119 +2428,94 @@ fn eval_monomial_max_u128(mono: &Monomial, domain: &InputDomain) -> Option<u128>
     Some(acc)
 }
 
-/// Sound symbolic dominance prover: returns `Ok(true)` ONLY when
-/// `∀ x ∈ domain: declared(x) >= recomputed(x)` is mathematically proved.
-/// Exact (sound & complete) for all affine expressions across arbitrary variable counts and
-/// bounded/unbounded domains; sound (fail-closed) for nonlinear polynomials and `Max`.
-fn prove_expr_dominates(
-    domain: &InputDomain,
-    declared: &BoundExpr,
-    recomputed: &BoundExpr,
-    depth: usize,
-) -> Result<bool, LinkedAdmissionError> {
-    if depth > MAX_DOMINANCE_AST_DEPTH {
-        return Ok(false);
+fn try_extract_affine_over_domain(poly: &PolyU128, domain: &InputDomain) -> Option<(u128, Vec<u128>)> {
+    let (mut const_term, mut coeffs) = (0u128, alloc::vec![0u128; domain.params.len()]);
+    for (mono, &c) in poly {
+        if mono.is_empty() {
+            const_term = const_term.checked_add(c)?;
+        } else if mono.len() == 1 {
+            let (var, &deg) = mono.iter().next()?;
+            if deg != 1 { return None; }
+            let idx = domain.params.keys().position(|k| k == var)?;
+            coeffs[idx] = coeffs[idx].checked_add(c)?;
+        } else { return None; }
     }
+    Some((const_term, coeffs))
+}
+
+fn domain_box_slices(domain: &InputDomain) -> (Vec<u64>, Vec<u64>, Vec<bool>) {
+    let n = domain.params.len();
+    let (mut mins, mut maxs, mut has_max) = (Vec::with_capacity(n), Vec::with_capacity(n), Vec::with_capacity(n));
+    for r in domain.params.values() {
+        mins.push(r.min); maxs.push(r.max.unwrap_or(0)); has_max.push(r.max.is_some());
+    }
+    (mins, maxs, has_max)
+}
+
+/// Sound symbolic dominance prover: returns `Ok(true)` ONLY when `∀ x ∈ domain: declared(x) >= recomputed(x)`.
+fn prove_expr_dominates(
+    domain: &InputDomain, declared: &BoundExpr, recomputed: &BoundExpr, depth: usize,
+) -> Result<bool, LinkedAdmissionError> {
+    if depth > MAX_DOMINANCE_AST_DEPTH { return Ok(false); }
     if let BoundExpr::Max(r1, r2) = recomputed {
-        return Ok(
-            prove_expr_dominates(domain, declared, r1, depth.saturating_add(1))?
-                && prove_expr_dominates(domain, declared, r2, depth.saturating_add(1))?,
-        );
+        return Ok(prove_expr_dominates(domain, declared, r1, depth.saturating_add(1))?
+            && prove_expr_dominates(domain, declared, r2, depth.saturating_add(1))?);
     }
     if let BoundExpr::Max(d1, d2) = declared {
         if prove_expr_dominates(domain, d1, recomputed, depth.saturating_add(1))?
-            || prove_expr_dominates(domain, d2, recomputed, depth.saturating_add(1))?
-        {
-            return Ok(true);
-        }
+            || prove_expr_dominates(domain, d2, recomputed, depth.saturating_add(1))? { return Ok(true); }
     }
-
-    // 1. Symbolic multivariate polynomial dominance on the box `[min_i, max_i]`.
     if let (Some(poly_d), Some(poly_r)) = (try_to_poly_u128(declared, 0), try_to_poly_u128(recomputed, 0)) {
-        let mut all_monos: BTreeSet<&Monomial> = BTreeSet::new();
-        for m in poly_d.keys() {
-            all_monos.insert(m);
-        }
-        for m in poly_r.keys() {
-            all_monos.insert(m);
-        }
-        let mut surplus = 0u128;
-        let mut deficit = 0u128;
-        let mut sound_bound_ok = true;
-        for m in all_monos {
-            let dm = poly_d.get(m).copied().unwrap_or(0);
-            let rm = poly_r.get(m).copied().unwrap_or(0);
-            if dm >= rm {
-                let diff = dm - rm;
-                if diff > 0 {
-                    if let Some(m_min) = eval_monomial_min_u128(m, domain) {
-                        if let Some(term) = diff.checked_mul(m_min) {
-                            surplus = surplus.saturating_add(term);
-                        }
-                    }
-                }
-            } else {
-                let diff = rm - dm;
-                let Some(m_max) = eval_monomial_max_u128(m, domain) else {
-                    sound_bound_ok = false;
-                    break;
-                };
-                let Some(term) = diff.checked_mul(m_max) else {
-                    sound_bound_ok = false;
-                    break;
-                };
-                let Some(next_def) = deficit.checked_add(term) else {
-                    sound_bound_ok = false;
-                    break;
-                };
-                deficit = next_def;
+        if let (Some((dc, dcoeffs)), Some((rc, rcoeffs))) = (
+            try_extract_affine_over_domain(&poly_d, domain),
+            try_extract_affine_over_domain(&poly_r, domain),
+        ) {
+            let (mins, maxs, has_max) = domain_box_slices(domain);
+            if prove_affine_dominates_domain(dc, &dcoeffs, rc, &rcoeffs, &mins, &maxs, &has_max).is_ok() {
+                return Ok(true);
             }
-        }
-        if sound_bound_ok && surplus >= deficit {
-            return Ok(true);
+        } else {
+            let all_monos: BTreeSet<&Monomial> = poly_d.keys().chain(poly_r.keys()).collect();
+            let (mut surplus, mut deficit, mut ok) = (0u128, 0u128, true);
+            for m in all_monos {
+                let (dm, rm) = (poly_d.get(m).copied().unwrap_or(0), poly_r.get(m).copied().unwrap_or(0));
+                if dm >= rm {
+                    if let Some(t) = (dm - rm).checked_mul(eval_monomial_min_u128(m, domain).unwrap_or(0)) {
+                        surplus = surplus.saturating_add(t);
+                    }
+                } else if let Some(nd) = eval_monomial_max_u128(m, domain)
+                    .and_then(|mx| (rm - dm).checked_mul(mx))
+                    .and_then(|t| deficit.checked_add(t)) { deficit = nd; } else { ok = false; break; }
+            }
+            if ok && surplus >= deficit { return Ok(true); }
         }
     }
-
-    // 2. Conservative sound interval fallback: `min(declared) >= max(recomputed)`.
     if let Some(r_hi) = eval_upper_bound_u128(recomputed, domain, 0)? {
-        let d_lo = eval_lower_bound_u128(declared, domain, 0)?;
-        if d_lo >= r_hi {
-            return Ok(true);
-        }
+        if eval_lower_bound_u128(declared, domain, 0)? >= r_hi { return Ok(true); }
     }
-
     Ok(false)
 }
 
 fn check_bound_no_u64_overflow(bound: &ProvenBound) -> Result<(), LinkedAdmissionError> {
     let domain = bound.input_domain();
-    let lo_u128 = eval_lower_bound_u128(bound.expr(), domain, 0)?;
-    let lo = u64::try_from(lo_u128).map_err(|_| {
-        LinkedAdmissionError::new(
-            E_BOUND_OVERFLOW,
-            "composed inclusive bound lower value overflows u64",
-        )
-    })?;
+    let lo = u64::try_from(eval_lower_bound_u128(bound.expr(), domain, 0)?)
+        .map_err(|_| LinkedAdmissionError::new(E_BOUND_OVERFLOW, "composed inclusive bound lower value overflows u64"))?;
     check_inclusive_step_sum(lo, 0u64).map_err(|err| {
-        map_window_core_err(
-            err,
-            1,
-            "composed inclusive bound evaluated to invalid/sentinel u64",
-            E_LINKED_STACK_BUDGET_EXCEEDED,
-        )
+        map_window_core_err(err, 1, "composed inclusive bound evaluated to invalid/sentinel u64", E_LINKED_STACK_BUDGET_EXCEEDED)
     })?;
-    let Some(hi_u128) = eval_upper_bound_u128(bound.expr(), domain, 0)? else {
-        return Err(LinkedAdmissionError::new(
-            E_BOUND_OVERFLOW,
-            "composed inclusive bound depends on an unbounded InputDomain variable (max: None) and can overflow u64",
-        ));
+    let hi = if let Some((c0, coeffs)) =
+        try_to_poly_u128(bound.expr(), 0).and_then(|p| try_extract_affine_over_domain(&p, domain))
+    {
+        let (_mins, maxs, has_max) = domain_box_slices(domain);
+        prove_affine_no_u64_overflow(c0, &coeffs, &maxs, &has_max)
+            .map_err(|_| LinkedAdmissionError::new(E_BOUND_OVERFLOW, "composed affine bound overflows u64 or depends on unbounded variable"))?
+    } else {
+        let hi_u128 = eval_upper_bound_u128(bound.expr(), domain, 0)?.ok_or_else(|| {
+            LinkedAdmissionError::new(E_BOUND_OVERFLOW, "composed inclusive bound depends on an unbounded InputDomain variable (max: None)")
+        })?;
+        u64::try_from(hi_u128)
+            .map_err(|_| LinkedAdmissionError::new(E_BOUND_OVERFLOW, "composed inclusive bound upper value overflows u64"))?
     };
-    let hi = u64::try_from(hi_u128).map_err(|_| {
-        LinkedAdmissionError::new(
-            E_BOUND_OVERFLOW,
-            "composed inclusive bound upper value overflows u64",
-        )
-    })?;
     check_inclusive_step_sum(hi, 0u64).map_err(|err| {
         map_window_core_err(
             err,

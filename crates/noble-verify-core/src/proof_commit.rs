@@ -23,6 +23,10 @@ use alloc::{
 };
 use core::fmt;
 
+use noble_pcc_elf_core::admission_core::{
+    validate_proof_commit_offline_gate, ProofCommitGateError, ProofCommitKernelGateInput,
+    ProofCommitOfflineGateInput,
+};
 use crate::pqc_lms::encode_hex;
 
 /// Canonical schema identifier for `mantle-vcs` Proof-Carrying Commit derivations.
@@ -891,19 +895,23 @@ fn verify_proof_commit_derivation_inner(
         }
     }
 
-    // Mandatory offline Verus gate.
-    if !*verus_verified {
-        return Err(ProofCommitError::new(
-            E_PROOF_COMMIT_VERUS_GATE_FAILED,
-            "verify-verus.sh gate did not pass in offline Mantle sandbox",
-        ));
-    }
-
-    // Mandatory 3/3 independent offline Lean 4.35 kernel replay gate.
+    // Mandatory 3/3 independent offline Lean 4.35 kernel replay + Verus gate (delegated to Verus `admission_core`).
     let canonical = triple_kernel_bundle.canonical_receipts()?;
     let mut total_verified_decls: u64 = 0;
+    let mut gate_inputs = [ProofCommitKernelGateInput {
+        offline_sandbox: false,
+        invocation_matches: false,
+        lean_version_valid: false,
+        kernel_binary_nonzero: false,
+        kernel_binary_pin_matches: false,
+        export_matches: false,
+        sorry_count: 0,
+        status_verified: false,
+        verified_decl_count: 0,
+        nanoda_stack_size_bytes: 0,
+    }; 3];
 
-    for receipt in canonical {
+    for (idx, receipt) in canonical.iter().enumerate() {
         let KernelReplayReceipt {
             kernel,
             invocation,
@@ -915,121 +923,50 @@ fn verify_proof_commit_derivation_inner(
             kernel_binary_blake3,
             verified_decl_count,
             nanoda_stack_size_bytes,
-        } = receipt;
-
-        if !*offline_sandbox {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_NON_OFFLINE_SANDBOX,
-                format!(
-                    "kernel `{}` did not execute in an --offline Mantle sandbox",
-                    kernel.as_str()
-                ),
-            ));
-        }
-        if invocation != kernel.required_invocation() {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_KERNEL_FLAG_VIOLATION,
-                format!(
-                    "kernel `{}` invocation `{invocation}` != required `{}`",
-                    kernel.as_str(),
-                    kernel.required_invocation()
-                ),
-            ));
-        }
-        if !is_valid_lean_435_version(lean_version) {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH,
-                format!(
-                    "kernel `{}` lean_version `{lean_version}` violates exact Lean 4.35.0 pin",
-                    kernel.as_str()
-                ),
-            ));
-        }
+        } = *receipt;
         validate_proof_commit_hex64(export_blake3, "kernel_receipt.export_blake3")?;
         validate_proof_commit_hex64(kernel_binary_blake3, "kernel_receipt.kernel_binary_blake3")?;
-        if is_all_zero_hex64(kernel_binary_blake3) {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
-                format!(
-                    "kernel `{}` kernel_binary_blake3 must not be all-zero",
-                    kernel.as_str()
-                ),
-            ));
-        }
-        if let Some(pins) = pinned_kernels {
-            let expected_bin = pins.expected_for(*kernel);
-            if !ct_str_eq(kernel_binary_blake3, expected_bin) {
-                return Err(ProofCommitError::new(
-                    E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
-                    format!(
-                        "kernel `{}` kernel_binary_blake3 `{kernel_binary_blake3}` != pinned `{expected_bin}`",
-                        kernel.as_str()
-                    ),
-                ));
-            }
-        }
-        match kernel {
-            OfflineKernelName::NanodaBin => {
-                if *nanoda_stack_size_bytes != PROOF_COMMIT_NANODA_STACK_SIZE_BYTES {
-                    return Err(ProofCommitError::new(
-                        E_PROOF_COMMIT_NANODA_STACK_MISMATCH,
-                        format!(
-                            "nanoda_bin nanoda_stack_size_bytes={nanoda_stack_size_bytes} != required {PROOF_COMMIT_NANODA_STACK_SIZE_BYTES}"
-                        ),
-                    ));
-                }
-            }
-            OfflineKernelName::ConRon | OfflineKernelName::LeancheckerParanoid => {
-                if *nanoda_stack_size_bytes != 0 {
-                    return Err(ProofCommitError::new(
-                        E_PROOF_COMMIT_NANODA_STACK_MISMATCH,
-                        format!(
-                            "non-nanoda kernel `{}` must set nanoda_stack_size_bytes=0, got {nanoda_stack_size_bytes}",
-                            kernel.as_str()
-                        ),
-                    ));
-                }
-            }
-        }
-        if !ct_str_eq(export_blake3, leanexport_blake3) {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH,
-                format!(
-                    "kernel `{}` replayed export `{export_blake3}` != derivation leanexport `{leanexport_blake3}`",
-                    kernel.as_str()
-                ),
-            ));
-        }
-        if *sorry_count > 0 {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_SORRY_FORBIDDEN,
-                format!(
-                    "kernel `{}` reported sorry_count={sorry_count} (sorry/sorryAx forbidden)",
-                    kernel.as_str()
-                ),
-            ));
-        }
-        if *status != KernelReplayStatus::Verified {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_KERNEL_FAILED,
-                format!(
-                    "kernel `{}` status `{}` != `verified`",
-                    kernel.as_str(),
-                    status.as_str()
-                ),
-            ));
-        }
-        if *verified_decl_count == 0 {
-            return Err(ProofCommitError::new(
-                E_PROOF_COMMIT_KERNEL_FAILED,
-                format!(
-                    "kernel `{}` verified_decl_count must be > 0",
-                    kernel.as_str()
-                ),
-            ));
-        }
+        gate_inputs[idx] = ProofCommitKernelGateInput {
+            offline_sandbox: *offline_sandbox,
+            invocation_matches: invocation == kernel.required_invocation(),
+            lean_version_valid: is_valid_lean_435_version(lean_version),
+            kernel_binary_nonzero: !is_all_zero_hex64(kernel_binary_blake3),
+            kernel_binary_pin_matches: pinned_kernels
+                .map_or(true, |pins| ct_str_eq(kernel_binary_blake3, pins.expected_for(*kernel))),
+            export_matches: ct_str_eq(export_blake3, leanexport_blake3),
+            sorry_count: u64::from(*sorry_count),
+            status_verified: *status == KernelReplayStatus::Verified,
+            verified_decl_count: *verified_decl_count,
+            nanoda_stack_size_bytes: *nanoda_stack_size_bytes,
+        };
         total_verified_decls = total_verified_decls.saturating_add(*verified_decl_count);
     }
+
+    validate_proof_commit_offline_gate(&ProofCommitOfflineGateInput {
+        verus_verified: *verus_verified,
+        nanoda: gate_inputs[0],
+        con_ron: gate_inputs[1],
+        leanchecker_paranoid: gate_inputs[2],
+    })
+    .map_err(|err| {
+        let code = match err {
+            ProofCommitGateError::VerusGateFailed => E_PROOF_COMMIT_VERUS_GATE_FAILED,
+            ProofCommitGateError::NonOfflineSandbox => E_PROOF_COMMIT_NON_OFFLINE_SANDBOX,
+            ProofCommitGateError::KernelFlagViolation => E_PROOF_COMMIT_KERNEL_FLAG_VIOLATION,
+            ProofCommitGateError::LeanVersionInvalid
+            | ProofCommitGateError::KernelExportMismatch => E_PROOF_COMMIT_KERNEL_INPUT_MISMATCH,
+            ProofCommitGateError::KernelBinaryZero
+            | ProofCommitGateError::KernelBinaryPinMismatch => E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
+            ProofCommitGateError::NanodaStackMismatch => E_PROOF_COMMIT_NANODA_STACK_MISMATCH,
+            ProofCommitGateError::SorryForbidden => E_PROOF_COMMIT_SORRY_FORBIDDEN,
+            ProofCommitGateError::KernelNotVerified
+            | ProofCommitGateError::ZeroVerifiedDecls => E_PROOF_COMMIT_KERNEL_FAILED,
+        };
+        ProofCommitError::new(
+            code,
+            format!("Verus offline proof-commit gate rejected derivation: {err:?}"),
+        )
+    })?;
 
     // Recompute and verify all 3 canonical content-addressed digests fail-closed.
     let expected_attestation = derivation.recompute_proof_attestation_digest()?;

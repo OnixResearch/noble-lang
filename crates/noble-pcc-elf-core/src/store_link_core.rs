@@ -158,6 +158,30 @@ pub struct NstoBaseRegion {
     pub entry_count: u32,
 }
 
+/// Decoded 64-byte `NSTO` v1 dependency table record (`[P2-8]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NstoDepRecordCore {
+    pub dep_artifact_blake3: ContractId256,
+    pub dep_abi_id: ContractId256,
+}
+
+/// Narrow closed error enum for `NSTO` dependency parsing, hot-swap non-self-eviction,
+/// and transitive dependency-graph acyclicity checks (`[P2-8]`, `[P3-9]`, `[P3-14]`).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NstoDepCoreError {
+    DepRecordOutOfBounds,
+    InvalidHotswapSlot,
+    HotswapOldKeyMismatch,
+    HotswapDepEvicted,
+    HotswapDepNotAdmitted,
+    DepGraphEdgeSliceMismatch,
+    DepGraphRankBufTooShort,
+    DepGraphNodeOutOfBounds,
+    DepGraphCycle,
+}
+
 /// Fail-closed error codes returned by `NSTO` store-linked verification core.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -874,6 +898,131 @@ pub proof fn lemma_hotswap_subsumption_transitive(
             c_entries[i].cap_mask,
         );
     };
+}
+
+/// Exact decoded 64-byte `NSTO` v1 dependency table record at byte offset `off`.
+pub open spec fn spec_nsto_dep_record_at(bytes: Seq<u8>, off: int) -> NstoDepRecordCore {
+    NstoDepRecordCore {
+        dep_artifact_blake3: spec_contract_id_at(bytes, off),
+        dep_abi_id: spec_contract_id_at(bytes, off + 32),
+    }
+}
+
+/// Exact predicate asserting `dep` remains admitted in `table_slots` after `slot_idx`
+/// is atomically overwritten from `old_key` to `new_key` (`[P3-14]`).
+pub open spec fn spec_dep_present_after_hotswap(
+    dep: ContractId256,
+    slot_idx: int,
+    old_key: ContractId256,
+    new_key: ContractId256,
+    table_slots: Seq<ContractId256>,
+) -> bool {
+    exists|s: int| #![trigger table_slots[s]]
+        0 <= s < table_slots.len()
+        && spec_contract_id_eq(table_slots[s], dep)
+        && (s != slot_idx || spec_contract_id_eq(old_key, new_key))
+}
+
+/// Complete hot-swap non-self-eviction predicate across all `new_deps` (`[P3-14]`).
+pub open spec fn spec_hotswap_deps_not_evicted(
+    slot_idx: int,
+    old_key: ContractId256,
+    new_key: ContractId256,
+    new_deps: Seq<ContractId256>,
+    table_slots: Seq<ContractId256>,
+) -> bool {
+    0 <= slot_idx < table_slots.len()
+        && spec_contract_id_eq(table_slots[slot_idx], old_key)
+        && forall|d: int| #![trigger new_deps[d]]
+            0 <= d < new_deps.len() ==>
+                spec_dep_present_after_hotswap(
+                    new_deps[d],
+                    slot_idx,
+                    old_key,
+                    new_key,
+                    table_slots,
+                )
+}
+
+/// Directed edge membership predicate `(u -> v)` in `(edge_from, edge_to)`.
+pub open spec fn spec_is_directed_edge(
+    edge_from: Seq<usize>,
+    edge_to: Seq<usize>,
+    u: usize,
+    v: usize,
+) -> bool {
+    edge_from.len() == edge_to.len()
+        && exists|e: int| #![trigger edge_from[e], edge_to[e]]
+            0 <= e < edge_from.len() && edge_from[e] == u && edge_to[e] == v
+}
+
+/// Valid directed path of `path.len() >= 2` vertices in `(edge_from, edge_to)`.
+pub open spec fn spec_is_directed_path(
+    edge_from: Seq<usize>,
+    edge_to: Seq<usize>,
+    path: Seq<usize>,
+) -> bool {
+    path.len() >= 2
+        && forall|k: int| #![trigger path[k]]
+            0 <= k < path.len() - 1 ==>
+                spec_is_directed_edge(edge_from, edge_to, path[k], path[k + 1])
+}
+
+/// Strict topological rank witness predicate proving acyclicity of `(edge_from, edge_to)`:
+/// every edge `(u -> v)` satisfies `u < num_nodes`, `v < num_nodes`, and `ranks[u] < ranks[v]`.
+pub open spec fn spec_topological_rank_valid(
+    num_nodes: int,
+    edge_from: Seq<usize>,
+    edge_to: Seq<usize>,
+    ranks: Seq<usize>,
+) -> bool {
+    edge_from.len() == edge_to.len()
+        && ranks.len() >= num_nodes
+        && forall|e: int| #![trigger edge_from[e], edge_to[e]]
+            0 <= e < edge_from.len() ==>
+                (edge_from[e] as int) < num_nodes
+                && (edge_to[e] as int) < num_nodes
+                && ranks[edge_from[e] as int] < ranks[edge_to[e] as int]
+}
+
+/// Proof lemma: any strict topological rank assignment proves that NO directed cycle
+/// of any length `>= 1` (including self-loops) can exist in `(edge_from, edge_to)` (`[P2-8]`, `[P3-9]`).
+pub proof fn lemma_topological_rank_implies_no_directed_cycle(
+    num_nodes: int,
+    edge_from: Seq<usize>,
+    edge_to: Seq<usize>,
+    ranks: Seq<usize>,
+    path: Seq<usize>,
+)
+    requires
+        spec_topological_rank_valid(num_nodes, edge_from, edge_to, ranks),
+        spec_is_directed_path(edge_from, edge_to, path),
+    ensures
+        (path[0] as int) < num_nodes,
+        (path.last() as int) < num_nodes,
+        ranks[path[0] as int] < ranks[path.last() as int],
+        path[0] != path.last(),
+    decreases path.len(),
+{
+    assert(spec_is_directed_edge(edge_from, edge_to, path[0], path[1]));
+    let e0 = choose|e: int| 0 <= e < edge_from.len() && edge_from[e] == path[0] && edge_to[e] == path[1];
+    assert((edge_from[e0] as int) < num_nodes);
+    assert((edge_to[e0] as int) < num_nodes);
+    assert(ranks[path[0] as int] < ranks[path[1] as int]);
+    if path.len() > 2 {
+        let tail = path.skip(1);
+        assert(tail.len() == path.len() - 1);
+        assert(tail[0] == path[1]);
+        assert(tail.last() == path.last());
+        assert forall|k: int| 0 <= k < tail.len() - 1 implies
+            spec_is_directed_edge(edge_from, edge_to, #[trigger] tail[k], tail[k + 1])
+        by {
+            assert(tail[k] == path[k + 1]);
+            assert(tail[k + 1] == path[k + 2]);
+            assert(spec_is_directed_edge(edge_from, edge_to, path[k + 1], path[k + 2]));
+        };
+        lemma_topological_rank_implies_no_directed_cycle(num_nodes, edge_from, edge_to, ranks, tail);
+    }
 }
 
 } // verus!
@@ -2325,6 +2474,303 @@ pub fn check_nsto_hotswap_subsumption(
         check_entry_hotswap_subsumption(new_entries[i], old_entries[i])?;
         i = i + 1;
     }
+    Ok(())
+}
+
+/// Verus-verified `NSTO` v1 64-byte dependency table record parser (`[P2-8]`).
+///
+/// Proves exact bounds (`off + 64 <= bytes.len()`) and byte-for-byte correspondence
+/// with `dep_artifact_blake3` at `[off..off+32)` and `dep_abi_id` at `[off+32..off+64)`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(rec) => {
+                (off as int) + (NSTO_DEP_RECORD_BYTES as int) <= bytes@.len()
+                    && rec == spec_nsto_dep_record_at(bytes@, off as int)
+            },
+            Err(NstoDepCoreError::DepRecordOutOfBounds) => {
+                (off as int) + (NSTO_DEP_RECORD_BYTES as int) > bytes@.len()
+            },
+            Err(_) => false,
+        },
+))]
+pub fn parse_nsto_dep_record(
+    bytes: &[u8],
+    off: usize,
+) -> Result<NstoDepRecordCore, NstoDepCoreError> {
+    if bytes.len() < NSTO_DEP_RECORD_BYTES || off > bytes.len() - NSTO_DEP_RECORD_BYTES {
+        return Err(NstoDepCoreError::DepRecordOutOfBounds);
+    }
+    let dep_artifact_blake3 = match parse_contract_id256(bytes, off) {
+        Some(v) => v,
+        None => return Err(NstoDepCoreError::DepRecordOutOfBounds),
+    };
+    let dep_abi_id = match parse_contract_id256(bytes, off + 32usize) {
+        Some(v) => v,
+        None => return Err(NstoDepCoreError::DepRecordOutOfBounds),
+    };
+    Ok(NstoDepRecordCore {
+        dep_artifact_blake3,
+        dep_abi_id,
+    })
+}
+
+/// Verus-verified hot-swap non-self-eviction check (`[P3-14]`):
+/// proves that every dependency in `new_deps` remains present in `table_slots`
+/// AFTER `slot_idx` is atomically overwritten from `old_key` to `new_key`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() <==> spec_hotswap_deps_not_evicted(
+            slot_idx as int,
+            old_key,
+            new_key,
+            new_deps@,
+            table_slots@,
+        ),
+))]
+pub fn check_hotswap_dep_not_evicted(
+    slot_idx: usize,
+    old_key: ContractId256,
+    new_key: ContractId256,
+    new_deps: &[ContractId256],
+    table_slots: &[ContractId256],
+) -> Result<(), NstoDepCoreError> {
+    if slot_idx >= table_slots.len() {
+        return Err(NstoDepCoreError::InvalidHotswapSlot);
+    }
+    if !contract_id256_eq(table_slots[slot_idx], old_key) {
+        return Err(NstoDepCoreError::HotswapOldKeyMismatch);
+    }
+
+    let is_evicting_old = !contract_id256_eq(old_key, new_key);
+
+    let mut d: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            slot_idx < table_slots@.len(),
+            spec_contract_id_eq(table_slots@[slot_idx as int], old_key),
+            is_evicting_old == !spec_contract_id_eq(old_key, new_key),
+            0 <= d <= new_deps@.len(),
+            forall|k: int| #![trigger new_deps@[k]]
+                0 <= k < d ==>
+                    spec_dep_present_after_hotswap(
+                        new_deps@[k],
+                        slot_idx as int,
+                        old_key,
+                        new_key,
+                        table_slots@,
+                    ),
+        decreases new_deps@.len() - d,
+    ))]
+    while d < new_deps.len() {
+        let dep = new_deps[d];
+        let mut found_surviving = false;
+        let mut s: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                slot_idx < table_slots@.len(),
+                spec_contract_id_eq(table_slots@[slot_idx as int], old_key),
+                is_evicting_old == !spec_contract_id_eq(old_key, new_key),
+                0 <= s <= table_slots@.len(),
+                found_surviving ==> spec_dep_present_after_hotswap(
+                    dep,
+                    slot_idx as int,
+                    old_key,
+                    new_key,
+                    table_slots@,
+                ),
+                !found_surviving ==> forall|j: int| #![trigger table_slots@[j]]
+                    0 <= j < s ==>
+                        !(spec_contract_id_eq(table_slots@[j], dep)
+                            && (j != slot_idx as int || spec_contract_id_eq(old_key, new_key))),
+            decreases table_slots@.len() - s,
+        ))]
+        while s < table_slots.len() {
+            if contract_id256_eq(table_slots[s], dep) && (s != slot_idx || !is_evicting_old) {
+                found_surviving = true;
+            }
+            s = s.saturating_add(1);
+        }
+
+        if !found_surviving {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert(!spec_dep_present_after_hotswap(
+                    new_deps@[d as int],
+                    slot_idx as int,
+                    old_key,
+                    new_key,
+                    table_slots@,
+                ));
+            }
+            if is_evicting_old && contract_id256_eq(dep, old_key) {
+                return Err(NstoDepCoreError::HotswapDepEvicted);
+            }
+            return Err(NstoDepCoreError::HotswapDepNotAdmitted);
+        }
+        d = d.saturating_add(1);
+    }
+
+    Ok(())
+}
+
+/// Verus-verified bounded topological cycle-freedom validator for `NSTO` dependency graphs (`[P2-8]`, `[P3-9]`).
+///
+/// Computes a longest-path topological rank assignment into `rank_buf[0..num_nodes]` using
+/// bounded relaxation (`<= num_nodes` passes) and verifies `rank_buf[u] < rank_buf[v]` for
+/// every edge `(u -> v)`. By [`lemma_topological_rank_implies_no_directed_cycle`], returning
+/// `Ok(())` proves that NO directed cycle of any length (including self-loops) exists.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        final(rank_buf)@.len() == old(rank_buf)@.len(),
+        res.is_ok() ==> spec_topological_rank_valid(
+            num_nodes as int,
+            edge_from@,
+            edge_to@,
+            final(rank_buf)@,
+        ),
+))]
+pub fn validate_nsto_dep_graph_acyclic(
+    num_nodes: usize,
+    edge_from: &[usize],
+    edge_to: &[usize],
+    rank_buf: &mut [usize],
+) -> Result<(), NstoDepCoreError> {
+    let m = edge_from.len();
+    if edge_to.len() != m {
+        return Err(NstoDepCoreError::DepGraphEdgeSliceMismatch);
+    }
+    if rank_buf.len() < num_nodes {
+        return Err(NstoDepCoreError::DepGraphRankBufTooShort);
+    }
+
+    // 1. Validate every edge endpoint lies in `0..num_nodes`.
+    let mut e_chk: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            m == edge_from@.len(),
+            edge_to@.len() == m,
+            rank_buf@.len() == old(rank_buf)@.len(),
+            rank_buf@.len() >= num_nodes,
+            0 <= e_chk <= m,
+            forall|k: int| #![trigger edge_from@[k]]
+                0 <= k < e_chk ==>
+                    (edge_from@[k] as int) < (num_nodes as int)
+                    && (edge_to@[k] as int) < (num_nodes as int),
+        decreases m - e_chk,
+    ))]
+    while e_chk < m {
+        if edge_from[e_chk] >= num_nodes || edge_to[e_chk] >= num_nodes {
+            return Err(NstoDepCoreError::DepGraphNodeOutOfBounds);
+        }
+        e_chk = e_chk + 1;
+    }
+
+    // 2. Zero-initialize `rank_buf[0..num_nodes]`.
+    let mut z: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            m == edge_from@.len(),
+            edge_to@.len() == m,
+            rank_buf@.len() == old(rank_buf)@.len(),
+            rank_buf@.len() >= num_nodes,
+            0 <= z <= num_nodes,
+            forall|k: int| #![trigger edge_from@[k]]
+                0 <= k < m ==>
+                    (edge_from@[k] as int) < (num_nodes as int)
+                    && (edge_to@[k] as int) < (num_nodes as int),
+        decreases num_nodes - z,
+    ))]
+    while z < num_nodes {
+        rank_buf[z] = 0usize;
+        z = z + 1;
+    }
+
+    // 3. Bounded topological longest-path relaxation (at most `num_nodes` rounds).
+    let mut round: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            m == edge_from@.len(),
+            edge_to@.len() == m,
+            rank_buf@.len() == old(rank_buf)@.len(),
+            rank_buf@.len() >= num_nodes,
+            0 <= round <= num_nodes,
+            forall|k: int| #![trigger edge_from@[k]]
+                0 <= k < m ==>
+                    (edge_from@[k] as int) < (num_nodes as int)
+                    && (edge_to@[k] as int) < (num_nodes as int),
+        decreases num_nodes - round,
+    ))]
+    while round < num_nodes {
+        let mut changed = false;
+        let mut e: usize = 0;
+        #[cfg_attr(verus_keep_ghost, verus_spec(
+            invariant
+                m == edge_from@.len(),
+                edge_to@.len() == m,
+                rank_buf@.len() == old(rank_buf)@.len(),
+                rank_buf@.len() >= num_nodes,
+                0 <= round < num_nodes,
+                0 <= e <= m,
+                forall|k: int| #![trigger edge_from@[k]]
+                    0 <= k < m ==>
+                        (edge_from@[k] as int) < (num_nodes as int)
+                        && (edge_to@[k] as int) < (num_nodes as int),
+            decreases m - e,
+        ))]
+        while e < m {
+            let u = edge_from[e];
+            let v = edge_to[e];
+            let ru = rank_buf[u];
+            let rv = rank_buf[v];
+            if rv <= ru {
+                let next_rank = match ru.checked_add(1usize) {
+                    Some(nr) => nr,
+                    None => return Err(NstoDepCoreError::DepGraphCycle),
+                };
+                if next_rank >= num_nodes {
+                    return Err(NstoDepCoreError::DepGraphCycle);
+                }
+                rank_buf[v] = next_rank;
+                changed = true;
+            }
+            e = e + 1;
+        }
+        if !changed {
+            break;
+        }
+        round = round + 1;
+    }
+
+    // 4. Exhaustive witness verification: EVERY edge `(u -> v)` satisfies `rank_buf[u] < rank_buf[v]`.
+    let mut e_ver: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            m == edge_from@.len(),
+            edge_to@.len() == m,
+            rank_buf@.len() == old(rank_buf)@.len(),
+            rank_buf@.len() >= num_nodes,
+            0 <= e_ver <= m,
+            forall|k: int| #![trigger edge_from@[k]]
+                0 <= k < m ==>
+                    (edge_from@[k] as int) < (num_nodes as int)
+                    && (edge_to@[k] as int) < (num_nodes as int),
+            forall|k: int| #![trigger edge_from@[k]]
+                0 <= k < e_ver ==>
+                    (edge_from@[k] as int) < (num_nodes as int)
+                    && (edge_to@[k] as int) < (num_nodes as int)
+                    && rank_buf@[edge_from@[k] as int] < rank_buf@[edge_to@[k] as int],
+        decreases m - e_ver,
+    ))]
+    while e_ver < m {
+        let u = edge_from[e_ver];
+        let v = edge_to[e_ver];
+        if rank_buf[u] >= rank_buf[v] {
+            return Err(NstoDepCoreError::DepGraphCycle);
+        }
+        e_ver = e_ver + 1;
+    }
+
     Ok(())
 }
 

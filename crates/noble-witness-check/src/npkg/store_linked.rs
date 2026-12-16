@@ -16,7 +16,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc_elf_core::store_link_core::{
-    check_nsto_hotswap_subsumption, NstoEntryRecord, NSTO_CODE_ALIGN as CORE_CODE_ALIGN,
+    check_nsto_hotswap_subsumption, validate_nsto_dep_graph_acyclic, NstoEntryRecord,
+    NSTO_CODE_ALIGN as CORE_CODE_ALIGN,
     NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES, NSTO_HEADER_BYTES,
     NSTO_ISA_AARCH64_NEON, NSTO_ISA_X86_64_BASELINE, NSTO_MAGIC as CORE_NSTO_MAGIC,
     NSTO_MAX_DEPS as CORE_MAX_DEPS, NSTO_MAX_ENTRIES as CORE_MAX_ENTRIES, NSTO_MAX_GAP_BYTES,
@@ -779,28 +780,27 @@ pub fn verify_nsto_closure_graph(
         Ok(())
     }
 
-    let mut ctx = ClosureWalkCtx {
-        root_isa,
-        dep_artifacts,
-        visiting,
-        visited,
-        resolved: resolved_dependencies,
-    };
-
+    let mut ctx = ClosureWalkCtx { root_isa, dep_artifacts, visiting, visited, resolved: resolved_dependencies };
     for (idx, dep) in root.deps().iter().enumerate() {
-        let label = format!("dep slot {idx}");
-        visit_dep(&mut ctx, dep.dep_artifact_blake3_bytes(), &label)?;
+        visit_dep(&mut ctx, dep.dep_artifact_blake3_bytes(), &format!("dep slot {idx}"))?;
     }
-
+    let mut node_index: BTreeMap<[u8; 32], usize> = BTreeMap::from([(root_hash, 0usize)]);
+    for art in &ctx.resolved { let n = node_index.len(); node_index.entry(*art.artifact_blake3_bytes()).or_insert(n); }
+    let (mut edge_from, mut edge_to) = (Vec::new(), Vec::new());
+    for art in core::iter::once(&root).chain(ctx.resolved.iter()) {
+        if let Some(&u) = node_index.get(art.artifact_blake3_bytes()) {
+            for dep in art.deps() {
+                if let Some(&v) = node_index.get(dep.dep_artifact_blake3_bytes()) { edge_from.push(u); edge_to.push(v); }
+            }
+        }
+    }
+    let mut rank_buf = vec![0usize; node_index.len()];
+    validate_nsto_dep_graph_acyclic(node_index.len(), &edge_from, &edge_to, &mut rank_buf)
+        .map_err(|err| werr("E_NSTO_DEP_CYCLE", format!("Verus dependency graph acyclicity failed: {err:?}")))?;
     Ok(VerifiedNstoClosure {
-        schema: NSTO_WITNESS_SCHEMA,
-        status: NSTO_AUTHENTICATED_STATUS,
-        authenticated: true,
-        admitted: false,
-        verified: false,
-        independent_kernel_verified: false,
-        root,
-        resolved_dependencies: ctx.resolved,
+        schema: NSTO_WITNESS_SCHEMA, status: NSTO_AUTHENTICATED_STATUS, authenticated: true,
+        admitted: false, verified: false, independent_kernel_verified: false,
+        root, resolved_dependencies: ctx.resolved,
     })
 }
 

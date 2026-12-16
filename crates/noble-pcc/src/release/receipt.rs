@@ -12,6 +12,10 @@
 
 use std::collections::BTreeSet;
 
+use noble_pcc_elf_core::admission_core::{
+    validate_receipt_bound_authority_coupling, validate_stack_bound_against_evidence,
+    CoreStatementAuthority, CoreVerificationDepth, ReceiptBoundCoreError, StackBoundEvidenceInput,
+};
 use noble_verify_core::evidence::ExecutionModel;
 use noble_verify_core::release_receipt_wire as core_receipt_wire;
 use noble_verify_core::resource_bound::{AccountingRule, BoundExpr, ProvenBound, ResourceUnit};
@@ -228,6 +232,40 @@ pub struct ReleaseReceipt {
     receipt_blake3: String,
 }
 
+fn map_core_authority(auth: Option<OptionBStatementAuthority>) -> CoreStatementAuthority {
+    match auth {
+        None => CoreStatementAuthority::None,
+        Some(OptionBStatementAuthority::LegacyCallerSupplied) => {
+            CoreStatementAuthority::LegacyCallerSupplied
+        }
+        Some(OptionBStatementAuthority::ConsumerGenerated) => {
+            CoreStatementAuthority::ConsumerGenerated
+        }
+    }
+}
+
+fn map_core_depth(depth: Option<VerificationDepth>) -> CoreVerificationDepth {
+    match depth {
+        None => CoreVerificationDepth::None,
+        Some(VerificationDepth::StatementChecked) => CoreVerificationDepth::StatementChecked,
+        Some(VerificationDepth::CompilationVerified) => CoreVerificationDepth::CompilationVerified,
+        Some(VerificationDepth::SpecVerified) => CoreVerificationDepth::SpecVerified,
+    }
+}
+
+fn map_receipt_bound_err(err: ReceiptBoundCoreError, ctx: &str) -> ReleaseDenial {
+    let code = match err {
+        ReceiptBoundCoreError::BoundTheoremMismatch => "E_RELEASE_RECEIPT_BOUND_THEOREM_MISMATCH",
+        ReceiptBoundCoreError::BoundUnproved => "E_RELEASE_RECEIPT_BOUND_UNPROVED",
+        ReceiptBoundCoreError::ZeroBoundDigest => "E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST",
+        ReceiptBoundCoreError::LegacyStatementForbidden => {
+            "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN"
+        }
+        ReceiptBoundCoreError::InvalidVerificationDepth => "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+    };
+    ReleaseDenial::new(code, format!("{ctx}: {err:?}"))
+}
+
 impl ReleaseReceipt {
     /// Mint a `ReleaseReceipt` SOLELY from live, checker-issued `ReleaseEvidence`.
     pub fn from_evidence(evidence: &ReleaseEvidence) -> Self {
@@ -238,24 +276,13 @@ impl ReleaseReceipt {
         evidence: &ReleaseEvidence,
         certified_bound_blake3: [u8; 32],
     ) -> Result<Self, ReleaseDenial> {
-        if certified_bound_blake3 == [0u8; 32] {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST",
-                "certified_bound_blake3 must be non-zero",
-            ));
-        }
-        if evidence.statement_authority() != Some(OptionBStatementAuthority::ConsumerGenerated) {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
-                "bound-committed ReleaseReceipt requires statement_authority=consumer_generated",
-            ));
-        }
-        if evidence.verification_depth() == VerificationDepth::StatementChecked {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
-                "bound-committed ReleaseReceipt cannot be minted from diagnostic statement_checked depth",
-            ));
-        }
+        validate_receipt_bound_authority_coupling(
+            true,
+            certified_bound_blake3 != [0u8; 32],
+            map_core_authority(evidence.statement_authority()),
+            map_core_depth(Some(evidence.verification_depth())),
+        )
+        .map_err(|e| map_receipt_bound_err(e, "bound-committed ReleaseReceipt rejected"))?;
         Ok(Self::build_from_evidence(evidence, Some(hex32(&certified_bound_blake3))))
     }
 
@@ -266,35 +293,26 @@ impl ReleaseReceipt {
         evidence: &ReleaseEvidence,
         bound: &ProvenBound,
     ) -> Result<Self, ReleaseDenial> {
-        if !evidence.verified_theorems().iter().any(|t| t == bound.theorem_ref()) {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_BOUND_THEOREM_MISMATCH",
-                format!("ProvenBound theorem_ref `{}` was not verified in ReleaseEvidence", bound.theorem_ref()),
-            ));
-        }
-        let Some(proved_max) = evidence.certified_max_stack_bytes() else {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_BOUND_UNPROVED",
-                "ReleaseEvidence does not carry a consumer-proved StaticPeakStackBytes bound",
-            ));
+        let (is_const_bound, declared_bound_bytes) = match bound.expr() {
+            BoundExpr::Const(v) => (true, *v),
+            _ => (false, 0u64),
         };
-        if bound.unit() != ResourceUnit::StackBytes
-            || bound.accounting_rule() != AccountingRule::StaticPeakStackBytes
-            || *bound.execution_model() != ExecutionModel::X86_64StoreWorld
-            || !bound.input_domain().params.is_empty()
-        {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_BOUND_UNPROVED",
-                format!("ProvenBound ({}/{}/{:?}) is not backed by StoreWorld StaticPeakStackBytes evidence",
-                    bound.unit().as_str(), bound.accounting_rule().as_str(), bound.execution_model()),
-            ));
-        }
-        if !matches!(bound.expr(), BoundExpr::Const(v) if *v >= proved_max) {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_BOUND_UNPROVED",
-                format!("ProvenBound expr {:?} does not dominate proved StaticPeakStackBytes ({proved_max})", bound.expr()),
-            ));
-        }
+        let (has_proved_max_stack, proved_max_stack_bytes) = match evidence.certified_max_stack_bytes() {
+            Some(v) => (true, v),
+            None => (false, 0u64),
+        };
+        validate_stack_bound_against_evidence(&StackBoundEvidenceInput {
+            theorem_verified: evidence.verified_theorems().iter().any(|t| t == bound.theorem_ref()),
+            has_proved_max_stack,
+            proved_max_stack_bytes,
+            is_stack_bytes_unit: bound.unit() == ResourceUnit::StackBytes,
+            is_static_peak_stack_rule: bound.accounting_rule() == AccountingRule::StaticPeakStackBytes,
+            is_store_world_model: *bound.execution_model() == ExecutionModel::X86_64StoreWorld,
+            input_domain_empty: bound.input_domain().params.is_empty(),
+            is_const_bound,
+            declared_bound_bytes,
+        })
+        .map_err(|e| map_receipt_bound_err(e, "ProvenBound rejected against ReleaseEvidence"))?;
         Self::from_evidence_with_bound(evidence, compute_proven_bound_commitment(evidence.claim_id(), evidence.artifact_blake3(), bound))
     }
 
@@ -505,18 +523,17 @@ impl UntrustedReceipt {
 
         let parsed_depth_opt = verification_depth.as_deref().map(VerificationDepth::parse_strict).transpose()?;
         let parsed_authority_opt = statement_authority.as_deref().map(OptionBStatementAuthority::parse_strict).transpose()?;
-        if let Some(bound_hex) = certified_bound_blake3 {
-            let parsed_bound = decode_lower_hex_32(bound_hex, "certified_bound_blake3")?;
-            if parsed_bound == [0u8; 32] {
-                return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST", "certified_bound_blake3 must be non-zero"));
-            }
-            if parsed_authority_opt != Some(OptionBStatementAuthority::ConsumerGenerated) {
-                return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", "certified_bound_blake3 requires statement_authority=consumer_generated"));
-            }
-            if !matches!(parsed_depth_opt, Some(VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified)) {
-                return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_VERIFICATION_DEPTH", "certified_bound_blake3 requires compilation_verified or spec_verified depth"));
-            }
-        }
+        let (has_bound, bound_nonzero) = match certified_bound_blake3 {
+            Some(bound_hex) => (true, decode_lower_hex_32(bound_hex, "certified_bound_blake3")? != [0u8; 32]),
+            None => (false, false),
+        };
+        validate_receipt_bound_authority_coupling(
+            has_bound,
+            bound_nonzero,
+            map_core_authority(parsed_authority_opt),
+            map_core_depth(parsed_depth_opt),
+        )
+        .map_err(|e| map_receipt_bound_err(e, "receipt certified_bound_blake3 authority coupling failed"))?;
 
         let ReleasePolicy {
             ref expected_trust_model,

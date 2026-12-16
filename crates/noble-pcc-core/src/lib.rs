@@ -5,12 +5,19 @@ pub mod ca_fs;
 pub mod cap_arena;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
-    admission_core, elf64_loader, extent_math, interval_math, linked_window_core, nld1_nfat_core,
-    npkg_header_core, store_link_core, text_early_cutoff, wx_hotswap_core,
+    admission_core, bound_dominance_core, dag_scc_core, elf64_loader, extent_math, interval_math,
+    linked_window_core, nld1_nfat_core, npkg_header_core, store_link_core, text_early_cutoff,
+    wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
 pub mod admission_core;
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/bound_dominance_core.rs"]
+pub mod bound_dominance_core;
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/dag_scc_core.rs"]
+pub mod dag_scc_core;
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/elf64_loader.rs"]
 pub mod elf64_loader;

@@ -22,7 +22,8 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::store_link_core::{
-    align_up_16_u64, check_nsto_hotswap_subsumption, parse_nsto_entry_record, parse_nsto_header,
+    align_up_16_u64, check_hotswap_dep_not_evicted, check_nsto_hotswap_subsumption,
+    parse_nsto_dep_record, parse_nsto_entry_record, parse_nsto_header,
     resolve_base_table_slot_addr, validate_base_table_disjoint_wx, validate_nsto_code_gaps,
     validate_nsto_contract_ids_unique, validate_nsto_entry_table, validate_nsto_trampolines,
     validate_nsto_zero_padding_gap, ContractId256, NstoBaseRegion, NstoCoreError, NstoEntryRecord,
@@ -33,6 +34,7 @@ use noble_pcc_elf_core::store_link_core::{
     NSTO_VERSION, NSTO_WX_PAGE_SIZE_4K, NSTO_X86_INT3, NSTO_X86_JMP_REL32_OPCODE,
     NSTO_X86_MAX_FWD_REL32,
 };
+pub use noble_pcc_elf_core::store_link_core::{validate_nsto_dep_graph_acyclic, NstoDepCoreError};
 
 use crate::pqc_lms::ct_root_eq;
 
@@ -439,13 +441,19 @@ fn contract_id256_to_bytes(cid: ContractId256) -> [u8; 32] {
     out
 }
 
-fn copy_array_32(slice: &[u8]) -> Option<[u8; 32]> {
-    if slice.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    out.copy_from_slice(slice);
-    Some(out)
+fn bytes_to_contract_id256(b: [u8; 32]) -> ContractId256 {
+    let w = |o: usize| u64::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7]]);
+    ContractId256 { w0: w(0), w1: w(8), w2: w(16), w3: w(24) }
+}
+
+/// Delegates hot-swap non-self-eviction dependency verification to Verus `check_hotswap_dep_not_evicted`.
+pub fn check_hotswap_deps_survive(
+    slot_idx: usize, old_key: [u8; 32], new_key: [u8; 32],
+    new_deps: &[NstoDepRecord], table_slots: &[[u8; 32]],
+) -> Result<(), NstoDepCoreError> {
+    let dep_ids: Vec<ContractId256> = new_deps.iter().map(|d| bytes_to_contract_id256(d.dep_artifact_blake3)).collect();
+    let slot_ids: Vec<ContractId256> = table_slots.iter().copied().map(bytes_to_contract_id256).collect();
+    check_hotswap_dep_not_evicted(slot_idx, bytes_to_contract_id256(old_key), bytes_to_contract_id256(new_key), &dep_ids, &slot_ids)
 }
 
 /// Parses and completely verifies an `NSTO` v1 binary in `#![no_std]` + `alloc`.
@@ -499,21 +507,12 @@ pub fn parse_and_verify_nsto(bytes: &[u8]) -> Result<NstoArtifact, NstoError> {
     let mut deps = Vec::with_capacity(dep_count_usize);
     for idx in 0..dep_count_usize {
         let rec_off = NSTO_HEADER_BYTES + idx * NSTO_DEP_RECORD_BYTES;
-        let dep_artifact_slice = bytes.get(rec_off..rec_off + 32).ok_or_else(|| {
-            NstoError::new(NstoErrorKind::TotalLenMismatch, "dep record artifact hash OOB")
-        })?;
-        let dep_abi_slice = bytes.get(rec_off + 32..rec_off + 64).ok_or_else(|| {
-            NstoError::new(NstoErrorKind::TotalLenMismatch, "dep record abi_id OOB")
-        })?;
-        let dep_artifact_blake3 = copy_array_32(dep_artifact_slice).ok_or_else(|| {
-            NstoError::new(NstoErrorKind::TotalLenMismatch, "dep record artifact hash len")
-        })?;
-        let dep_abi_id = copy_array_32(dep_abi_slice).ok_or_else(|| {
-            NstoError::new(NstoErrorKind::TotalLenMismatch, "dep record abi_id len")
+        let dep_core = parse_nsto_dep_record(bytes, rec_off).map_err(|_| {
+            NstoError::new(NstoErrorKind::TotalLenMismatch, "NSTO dep record OOB")
         })?;
         deps.push(NstoDepRecord {
-            dep_artifact_blake3,
-            dep_abi_id,
+            dep_artifact_blake3: contract_id256_to_bytes(dep_core.dep_artifact_blake3),
+            dep_abi_id: contract_id256_to_bytes(dep_core.dep_abi_id),
         });
     }
 
