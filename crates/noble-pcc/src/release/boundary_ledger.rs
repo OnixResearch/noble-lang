@@ -248,52 +248,40 @@ pub fn compute_boundary_ledger_blake3(input: &BoundaryLedgerDigestInput<'_>) -> 
     h.finalize().to_hex().to_string()
 }
 
-/// Authenticated unified "Proven vs Assumed vs Residual TCB" Boundary Ledger.
-/// Private fields, `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct BoundaryAuditLedger {
-    schema: String,
+/// Private-constructor witness proving a [`ReleaseReceipt`], [`VerifiedSpecProfileManifest`], and
+/// [`BoundaryObligationContext`] agree on exact `claim_id`, 4-layer identity, semantics closure,
+/// `ConsumerGenerated` statement authority, and non-`StatementChecked` verification depth.
+///
+/// Private fields, ZERO `Deserialize`, ZERO `Default` — minted strictly via
+/// [`ClaimBoundLedgerContext::bind`] so mismatched Kernel-A / Kernel-B ledgers are unrepresentable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimBoundLedgerContext {
     identity: FourLayerIdentity,
     verification_tier: VerificationTier,
     proven: ProvenObligation,
-    permitted_axioms: Vec<PinnedAxiomEntry>,
     declared_axioms: Vec<String>,
-    vermilion_core: VermilionCoreBoundarySummary,
-    residual_tcb: ResidualTcbDisclosure,
-    ledger_blake3: String,
 }
 
-impl BoundaryAuditLedger {
-    pub fn from_authenticated(
+impl ClaimBoundLedgerContext {
+    /// Prove exact `claim_id` + 4-layer identity + manifest closure + authority/depth coupling
+    /// between `receipt`, `manifest`, and `context`, minting a sealed [`ClaimBoundLedgerContext`].
+    pub fn bind(
         receipt: &ReleaseReceipt,
-        manifest: Option<&VerifiedSpecProfileManifest>,
+        manifest: &VerifiedSpecProfileManifest,
         context: BoundaryObligationContext,
-        vermilion_core: VermilionCoreBoundarySummary,
-        residual_tcb: ResidualTcbDisclosure,
     ) -> Result<Self, ReleaseDenial> {
-        Self::from_authenticated_inner(receipt, manifest, context, vermilion_core, residual_tcb, false)
+        Self::bind_inner(receipt, Some(manifest), context, false)
     }
 
-    /// Legacy compatibility path for Wave 6-13 E2E `certify_option_b` proofs whose receipts carry
-    /// `StatementChecked`/`LegacyCallerSupplied`; still enforces `manifest` presence and exact
-    /// recomputed `Subject::OptionBVerifiedExport::claim_id` equality.
-    #[doc(hidden)]
-    pub fn from_authenticated_legacy_statement(
-        receipt: &ReleaseReceipt,
-        manifest: Option<&VerifiedSpecProfileManifest>,
-        context: BoundaryObligationContext,
-        vermilion_core: VermilionCoreBoundarySummary,
-        residual_tcb: ResidualTcbDisclosure,
-    ) -> Result<Self, ReleaseDenial> {
-        Self::from_authenticated_inner(receipt, manifest, context, vermilion_core, residual_tcb, true)
-    }
+    pub fn identity(&self) -> &FourLayerIdentity { &self.identity }
+    pub const fn verification_tier(&self) -> VerificationTier { self.verification_tier }
+    pub fn proven(&self) -> &ProvenObligation { &self.proven }
+    pub fn declared_axioms(&self) -> &[String] { &self.declared_axioms }
 
-    fn from_authenticated_inner(
+    fn bind_inner(
         receipt: &ReleaseReceipt,
         manifest: Option<&VerifiedSpecProfileManifest>,
         context: BoundaryObligationContext,
-        vermilion_core: VermilionCoreBoundarySummary,
-        mut residual_tcb: ResidualTcbDisclosure,
         allow_legacy_statement: bool,
     ) -> Result<Self, ReleaseDenial> {
         let BoundaryObligationContext {
@@ -335,17 +323,11 @@ impl BoundaryAuditLedger {
             Some(m) => {
                 let m_sem_hex = hex32(m.semantics_closure_blake3());
                 let closure_matches = if receipt.subject_kind() == "option_b_verified_export" {
-                    receipt.source_closure_blake3() == m_sem_hex
-                        && receipt.base_closure_blake3() == m_sem_hex
+                    receipt.source_closure_blake3() == m_sem_hex && receipt.base_closure_blake3() == m_sem_hex
                 } else {
-                    receipt.source_closure_blake3() == m_sem_hex
-                        || receipt.base_closure_blake3() == m_sem_hex
+                    receipt.source_closure_blake3() == m_sem_hex || receipt.base_closure_blake3() == m_sem_hex
                 };
-                if *m.spec_id() != spec_id
-                    || *m.contract_id() != contract_id
-                    || *m.abi_id() != abi_id
-                    || !closure_matches
-                {
+                if *m.spec_id() != spec_id || *m.contract_id() != contract_id || *m.abi_id() != abi_id || !closure_matches {
                     return Err(bl_err(
                         E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
                         "4-layer identity or semantics_closure_blake3 disagrees with VerifiedSpecProfileManifest",
@@ -353,23 +335,15 @@ impl BoundaryAuditLedger {
                 }
                 if receipt.subject_kind() == "option_b_verified_export" {
                     let expected_claim = Subject::OptionBVerifiedExport {
-                        spec_id,
-                        contract_id,
-                        abi_id,
-                        candidate_ssa_blake3: ssa_blake3,
-                        artifact_blake3: artifact_b3,
-                        theorem_name: target_theorem.clone(),
+                        spec_id, contract_id, abi_id, candidate_ssa_blake3: ssa_blake3,
+                        artifact_blake3: artifact_b3, theorem_name: target_theorem.clone(),
                         target_theorem_ast_blake3: *m.target_theorem_ast_blake3(),
                     }
                     .claim_id(m.semantics_closure_blake3());
                     if receipt_claim_b3 != expected_claim {
                         return Err(bl_err(
                             E_BOUNDARY_LEDGER_RECEIPT_MISMATCH,
-                            format!(
-                                "receipt claim_id `{}` disagrees with recomputed OptionBVerifiedExport claim_id `{}`",
-                                receipt.claim_id(),
-                                hex32(&expected_claim)
-                            ),
+                            format!("receipt claim_id `{}` disagrees with recomputed OptionBVerifiedExport claim_id `{}`", receipt.claim_id(), hex32(&expected_claim)),
                         ));
                     }
                 }
@@ -385,14 +359,6 @@ impl BoundaryAuditLedger {
                 None
             }
         };
-        validate_vermilion_summary(&vermilion_core)?;
-        if residual_tcb.vermilion_core_zero_smt_discharge_modules.is_empty() && !vermilion_core.zero_smt_discharge_modules.is_empty() {
-            residual_tcb.vermilion_core_zero_smt_discharge_modules = vermilion_core.zero_smt_discharge_modules.clone();
-        } else if residual_tcb.vermilion_core_zero_smt_discharge_modules != vermilion_core.zero_smt_discharge_modules {
-            return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_smt_discharge_modules disagrees with vermilion_core"));
-        }
-
-        let schema = BOUNDARY_LEDGER_SCHEMA.to_string();
         let identity = FourLayerIdentity {
             spec_id: hex32(&spec_id), contract_id: hex32(&contract_id), abi_id: hex32(&abi_id),
             artifact_blake3: receipt.artifact_blake3().to_string(), ssa_blake3: hex32(&ssa_blake3),
@@ -405,6 +371,40 @@ impl BoundaryAuditLedger {
             leanchecker_paranoid_passed: true, preflight_checked,
             receipt_blake3: receipt.receipt_blake3().to_string(), manifest_blake3,
         };
+        Ok(Self { identity, verification_tier, proven, declared_axioms })
+    }
+}
+
+/// Authenticated unified "Proven vs Assumed vs Residual TCB" Boundary Ledger.
+/// Private fields, `Serialize` ONLY (**ZERO `Deserialize`**, **ZERO `Default`**).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct BoundaryAuditLedger {
+    schema: String,
+    identity: FourLayerIdentity,
+    verification_tier: VerificationTier,
+    proven: ProvenObligation,
+    permitted_axioms: Vec<PinnedAxiomEntry>,
+    declared_axioms: Vec<String>,
+    vermilion_core: VermilionCoreBoundarySummary,
+    residual_tcb: ResidualTcbDisclosure,
+    ledger_blake3: String,
+}
+
+impl BoundaryAuditLedger {
+    /// Mint a [`BoundaryAuditLedger`] strictly from a compile-time-bound [`ClaimBoundLedgerContext`].
+    pub fn from_claim_bound(
+        bound: ClaimBoundLedgerContext,
+        vermilion_core: VermilionCoreBoundarySummary,
+        mut residual_tcb: ResidualTcbDisclosure,
+    ) -> Result<Self, ReleaseDenial> {
+        let ClaimBoundLedgerContext { identity, verification_tier, proven, declared_axioms } = bound;
+        validate_vermilion_summary(&vermilion_core)?;
+        if residual_tcb.vermilion_core_zero_smt_discharge_modules.is_empty() && !vermilion_core.zero_smt_discharge_modules.is_empty() {
+            residual_tcb.vermilion_core_zero_smt_discharge_modules = vermilion_core.zero_smt_discharge_modules.clone();
+        } else if residual_tcb.vermilion_core_zero_smt_discharge_modules != vermilion_core.zero_smt_discharge_modules {
+            return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "residual_tcb.vermilion_core_zero_smt_discharge_modules disagrees with vermilion_core"));
+        }
+        let schema = BOUNDARY_LEDGER_SCHEMA.to_string();
         let permitted_axioms = compiled_in_permitted_axiom_entries();
         let ledger_blake3 = compute_boundary_ledger_blake3(&BoundaryLedgerDigestInput {
             schema: &schema, identity: &identity, verification_tier, proven: &proven,
@@ -412,6 +412,32 @@ impl BoundaryAuditLedger {
             vermilion_core: &vermilion_core, residual_tcb: &residual_tcb,
         });
         Ok(Self { schema, identity, verification_tier, proven, permitted_axioms, declared_axioms, vermilion_core, residual_tcb, ledger_blake3 })
+    }
+
+    pub fn from_authenticated(
+        receipt: &ReleaseReceipt,
+        manifest: Option<&VerifiedSpecProfileManifest>,
+        context: BoundaryObligationContext,
+        vermilion_core: VermilionCoreBoundarySummary,
+        residual_tcb: ResidualTcbDisclosure,
+    ) -> Result<Self, ReleaseDenial> {
+        let bound = ClaimBoundLedgerContext::bind_inner(receipt, manifest, context, false)?;
+        Self::from_claim_bound(bound, vermilion_core, residual_tcb)
+    }
+
+    /// Legacy compatibility path for Wave 6-13 E2E `certify_option_b` proofs whose receipts carry
+    /// `StatementChecked`/`LegacyCallerSupplied`; still enforces `manifest` presence and exact
+    /// recomputed `Subject::OptionBVerifiedExport::claim_id` equality.
+    #[doc(hidden)]
+    pub fn from_authenticated_legacy_statement(
+        receipt: &ReleaseReceipt,
+        manifest: Option<&VerifiedSpecProfileManifest>,
+        context: BoundaryObligationContext,
+        vermilion_core: VermilionCoreBoundarySummary,
+        residual_tcb: ResidualTcbDisclosure,
+    ) -> Result<Self, ReleaseDenial> {
+        let bound = ClaimBoundLedgerContext::bind_inner(receipt, manifest, context, true)?;
+        Self::from_claim_bound(bound, vermilion_core, residual_tcb)
     }
 
     pub fn schema(&self) -> &str { &self.schema }
@@ -1018,9 +1044,50 @@ mod tests {
         ));
         assert_eq!(
             BoundaryAuditLedger::from_authenticated(
-                &rcpt_legacy, Some(&manifest), good_ctx,
-                VermilionCoreBoundarySummary::none_reported(), empty_res,
+                &rcpt_legacy, Some(&manifest), good_ctx.clone(),
+                VermilionCoreBoundarySummary::none_reported(), empty_res.clone(),
             ).unwrap_err().code,
+            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
+
+        // Compile-time ClaimBoundLedgerContext::bind + BoundaryAuditLedger::from_claim_bound:
+        let bound_ctx = ClaimBoundLedgerContext::bind(&receipt, &manifest, good_ctx.clone())
+            .expect("exact matching receipt+manifest+context mints ClaimBoundLedgerContext");
+        assert_eq!(bound_ctx.proven().claim_id, hex32(&claim));
+        let ledger_from_bound = BoundaryAuditLedger::from_claim_bound(
+            bound_ctx,
+            VermilionCoreBoundarySummary::none_reported(),
+            empty_res,
+        )
+        .expect("from_claim_bound succeeds on matching ClaimBoundLedgerContext");
+        assert_eq!(ledger_from_bound.proven().claim_id, hex32(&claim));
+
+        // Mismatched Kernel-B manifest or legacy/statement_checked receipt CANNOT mint ClaimBoundLedgerContext:
+        let ctx_b_check = BoundaryObligationContext {
+            spec_id: spec_b,
+            contract_id: contract_b,
+            abi_id: abi_b,
+            ssa_blake3: *blake3::hash(b"bl-ssa-kernel-b").as_bytes(),
+            target_theorem: "KernelB.pcc_sound".to_string(),
+            verification_tier: VerificationTier::T1NativeBytes,
+            preflight_checked: true,
+        };
+        assert_eq!(
+            ClaimBoundLedgerContext::bind(&receipt, &manifest_b, ctx_b_check)
+                .unwrap_err()
+                .code,
+            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
+        assert_eq!(
+            ClaimBoundLedgerContext::bind(&rcpt_stmt, &manifest, good_ctx.clone())
+                .unwrap_err()
+                .code,
+            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
+        assert_eq!(
+            ClaimBoundLedgerContext::bind(&rcpt_legacy, &manifest, good_ctx)
+                .unwrap_err()
+                .code,
             E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
         );
     }

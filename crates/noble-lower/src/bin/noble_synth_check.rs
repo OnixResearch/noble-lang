@@ -1910,7 +1910,7 @@ impl GenericSynthOutcome {
 }
 
 fn is_hex_64(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn parse_region_spec(raw: &str, params: &[DossierParamSpec]) -> Option<ByteRangeSpec> {

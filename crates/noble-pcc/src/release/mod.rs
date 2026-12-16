@@ -47,9 +47,9 @@ pub use delta_export::{
 pub use boundary_ledger::{
     audit_untrusted_receipt_offline, compiled_in_permitted_axiom_entries,
     compute_boundary_ledger_blake3, verify_boundary_ledger_json, BoundaryAuditLedger,
-    BoundaryLedgerDigestInput, BoundaryObligationContext, FourLayerIdentity,
-    OfflineBoundaryAuditReport, PinnedAxiomEntry, ProvenObligation, ResidualTcbDisclosure,
-    VerificationTier, VerifiedBoundaryLedger, VermilionCoreBoundarySummary,
+    BoundaryLedgerDigestInput, BoundaryObligationContext, ClaimBoundLedgerContext,
+    FourLayerIdentity, OfflineBoundaryAuditReport, PinnedAxiomEntry, ProvenObligation,
+    ResidualTcbDisclosure, VerificationTier, VerifiedBoundaryLedger, VermilionCoreBoundarySummary,
     BOUNDARY_LEDGER_DIGEST_DOMAIN, BOUNDARY_LEDGER_SCHEMA, OFFLINE_BOUNDARY_AUDIT_SCHEMA,
 };
 pub use check::{
@@ -57,7 +57,7 @@ pub use check::{
     certify_option_b_export, certify_option_b_export_from_ssa, certify_option_b_from_ssa,
     BoundObligation, OptionBCertifyRequest, OptionBConsumerSsaCertifyRequest,
     OptionBExportCertifyRequest, OptionBExportConsumerSsaCertifyRequest, ReleaseChecker,
-    ReleaseEvidence, Subject,
+    ReleaseEvidence, Subject, VerifiedProvenBound,
 };
 pub use custody::{
     CustodyMode, PinnedToolchain, ReleaseDenial, LEGACY_DUAL_KERNEL_TRUST_MODEL,

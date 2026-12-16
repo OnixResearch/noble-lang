@@ -356,11 +356,11 @@ impl ManagedWxSlot {
     }
 
     pub const fn perm(&self) -> PagePermState {
-        self.descriptor.perm
+        self.descriptor.perm()
     }
 
     pub const fn generation(&self) -> u64 {
-        self.descriptor.generation
+        self.descriptor.generation()
     }
 
     pub fn code_bytes(&self) -> &[u8] {
@@ -457,16 +457,8 @@ impl BareMetalWxDispatcher {
     }
 
     fn slot_byte_end(slot: WxPageSlot) -> Result<u64, BareMetalHotswapError> {
-        let WxPageSlot {
-            base_vaddr,
-            num_pages,
-            code_len: _,
-            generation: _,
-            perm: _,
-            admission_verified: _,
-            bytes_hash_matched: _,
-            tlb_flushed: _,
-        } = slot;
+        let base_vaddr = slot.base_vaddr();
+        let num_pages = slot.num_pages();
         if num_pages == 0u64 {
             return Err(BareMetalHotswapError::from_wx_core(
                 WxHotswapError::ZeroPages,
@@ -491,10 +483,10 @@ impl BareMetalWxDispatcher {
         &self,
         candidate: WxPageSlot,
     ) -> Result<(), BareMetalHotswapError> {
-        let cand_start = candidate.base_vaddr;
+        let cand_start = candidate.base_vaddr();
         let cand_end = Self::slot_byte_end(candidate)?;
         for revoked in &self.revoked_history {
-            let rev_start = revoked.base_vaddr;
+            let rev_start = revoked.base_vaddr();
             let rev_end = Self::slot_byte_end(*revoked)?;
             let disjoint = cand_end <= rev_start || rev_end <= cand_start;
             if !disjoint {
@@ -502,7 +494,7 @@ impl BareMetalWxDispatcher {
                     BareMetalHotswapErrorKind::RevokedRangeReuse,
                     format!(
                         "slot range [{cand_start:#x}..{cand_end:#x}) overlaps revoked P=0 guard range [{rev_start:#x}..{rev_end:#x}) (gen {})",
-                        revoked.generation
+                        revoked.generation()
                     ),
                 ));
             }
@@ -1047,27 +1039,27 @@ mod tests {
             .stage_verified_image(&img_v1, 0x10_0000, 1)
             .expect("stage v1");
         assert_eq!(staged_v1.perm(), PagePermState::RwNx);
-        assert!(!staged_v1.descriptor().admission_verified);
-        assert!(!staged_v1.descriptor().bytes_hash_matched);
-        assert!(!staged_v1.descriptor().tlb_flushed);
+        assert!(!staged_v1.descriptor().admission_verified());
+        assert!(!staged_v1.descriptor().bytes_hash_matched());
+        assert!(!staged_v1.descriptor().tlb_flushed());
 
         let sealed_v1 = dispatcher
             .seal_rx_after_verify(staged_v1, Some(&cap_v1))
             .expect("seal v1 RxClean");
         assert_eq!(sealed_v1.perm(), PagePermState::RxClean);
-        assert!(sealed_v1.descriptor().admission_verified);
-        assert!(sealed_v1.descriptor().bytes_hash_matched);
-        assert!(!sealed_v1.descriptor().tlb_flushed);
+        assert!(sealed_v1.descriptor().admission_verified());
+        assert!(sealed_v1.descriptor().bytes_hash_matched());
+        assert!(!sealed_v1.descriptor().tlb_flushed());
 
         let flushed_v1 = dispatcher
             .mark_tlb_flushed(sealed_v1)
             .expect("flush TLB v1");
-        assert!(flushed_v1.descriptor().tlb_flushed);
+        assert!(flushed_v1.descriptor().tlb_flushed());
 
         let active_v1 = dispatcher
             .install_initial_active(flushed_v1)
             .expect("install gen 1");
-        assert_eq!(active_v1.generation, 1);
+        assert_eq!(active_v1.generation(), 1);
         assert_eq!(dispatcher.verify_active_executable(), Ok(active_v1));
 
         // Stage & commit v2 at disjoint 4 KiB-aligned page 0x10_1000 (gen 2)
@@ -1086,12 +1078,12 @@ mod tests {
         let receipt = dispatcher
             .commit_hotswap(flushed_v2)
             .expect("atomic hot-swap gen 1 -> 2");
-        assert_eq!(receipt.new_active().generation, 2);
-        assert_eq!(receipt.new_active().base_vaddr, 0x10_1000);
-        assert_eq!(receipt.new_active().perm, PagePermState::RxClean);
-        assert_eq!(receipt.revoked_old().generation, 1);
-        assert_eq!(receipt.revoked_old().base_vaddr, 0x10_0000);
-        assert_eq!(receipt.revoked_old().perm, PagePermState::Revoked);
+        assert_eq!(receipt.new_active().generation(), 2);
+        assert_eq!(receipt.new_active().base_vaddr(), 0x10_1000);
+        assert_eq!(receipt.new_active().perm(), PagePermState::RxClean);
+        assert_eq!(receipt.revoked_old().generation(), 1);
+        assert_eq!(receipt.revoked_old().base_vaddr(), 0x10_0000);
+        assert_eq!(receipt.revoked_old().perm(), PagePermState::Revoked);
         assert_eq!(receipt.new_code_blake3(), img_v2.exec_text_blake3());
         assert_eq!(receipt.new_artifact_blake3(), img_v2.artifact_blake3());
         assert_eq!(
@@ -1236,7 +1228,7 @@ mod tests {
                     .expect("seal v1"),
             )
             .expect("flush v1");
-        assert_eq!(ready_v1.descriptor().num_pages, 2);
+        assert_eq!(ready_v1.descriptor().num_pages(), 2);
         dispatcher
             .install_initial_active(ready_v1)
             .expect("install v1");
@@ -1352,7 +1344,7 @@ mod tests {
             .expect("hot-swap v1 -> v2");
 
         let revoked_old = receipt.revoked_old();
-        assert_eq!(revoked_old.perm, PagePermState::Revoked);
+        assert_eq!(revoked_old.perm(), PagePermState::Revoked);
 
         // Attempting to execute the revoked old slot MUST fail closed!
         let err = dispatcher
@@ -1506,7 +1498,7 @@ mod tests {
                     .expect("seal v1"),
             )
             .expect("flush v1");
-        assert_eq!(ready_v1.descriptor().num_pages, 2);
+        assert_eq!(ready_v1.descriptor().num_pages(), 2);
         dispatcher
             .install_initial_active(ready_v1)
             .expect("install v1");
@@ -1580,8 +1572,8 @@ mod tests {
         let receipt_v3 = dispatcher
             .commit_hotswap(ready_v3_fresh)
             .expect("commit fresh v3");
-        assert_eq!(receipt_v3.new_active().generation, 3);
-        assert_eq!(receipt_v3.new_active().base_vaddr, 0x70_3000);
+        assert_eq!(receipt_v3.new_active().generation(), 3);
+        assert_eq!(receipt_v3.new_active().base_vaddr(), 0x70_3000);
         assert_eq!(dispatcher.revoked_slots().len(), 2);
     }
 }

@@ -551,3 +551,25 @@ fn cli_end_to_end_init_sign_verify_and_1bit_tamper_kills() {
         "expected {E_SIGNER_KEY_IN_GIT_REPO} in stderr, got: {stderr}"
     );
 }
+
+#[test]
+fn verified_dossier_newtype_enforces_hash_recomputation_and_4layer_bindings() {
+    use noble_human_signer::hss_signer::VerifiedDossier;
+
+    let dossier_path = repo_dossier("pqc-mlkem1024-cnsa2.v1.json");
+    let verified = VerifiedDossier::load_and_verify(&dossier_path)
+        .expect("committed ML-KEM dossier must mint VerifiedDossier");
+    assert_eq!(verified.dossier_schema(), "noble-spec-dossier/v1");
+    assert_eq!(verified.dossier_blake3(), &verified.identity().dossier_blake3);
+    assert_eq!(verified.spec_id(), &verified.identity().spec_id);
+    assert_eq!(verified.contract_id(), &verified.identity().contract_id);
+    assert_eq!(verified.abi_id(), &verified.identity().abi_id);
+
+    // Tampering any body field without recomputing dossier_blake3 MUST fail closed!
+    let mut val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&dossier_path).unwrap()).unwrap();
+    val["dossier"]["title"] = serde_json::Value::String("TAMPERED".to_string());
+    let err = VerifiedDossier::verify_json_str(&serde_json::to_string(&val).unwrap())
+        .expect_err("tampered dossier MUST NOT mint VerifiedDossier");
+    assert_eq!(err.code, E_SIGNER_DOSSIER_INVALID);
+}

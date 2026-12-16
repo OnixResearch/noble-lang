@@ -3727,14 +3727,14 @@
       "attributes": [],
       "decreases": [],
       "ensures": [
-        "staged.generation > active.generation, staged.generation as int == (active.generation as int) + 1, spec_wx_can_execute(staged), forall|addr: int| !(spec_in_wx_slot_range(addr, active) && spec_in_wx_slot_range(addr, staged)),"
+        "spec_wx_generation(staged) > spec_wx_generation(active), spec_wx_generation(staged) as int == (spec_wx_generation(active) as int) + 1, spec_wx_can_execute(staged), forall|addr: int| !(spec_in_wx_slot_range(addr, active) && spec_in_wx_slot_range(addr, staged)),"
       ],
       "invariant": [],
       "recommends": [],
       "requires": [
         "spec_wx_hotswap_commit_ok(active, staged),"
       ],
-      "sha256": "e12928c9b66707a2e2181d1d3370e7ff47a49fe4d65d2dbd9fba72aed000adba",
+      "sha256": "59c91e0c81a33a6ab017524a3463e4354534c773afbb536d06f4ec8a465f1d89",
       "signature": "pub proof fn lemma_wx_hotswap_monotone_generation(active: WxPageSlot, staged: WxPageSlot)",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
@@ -3755,79 +3755,79 @@
       "attributes": [],
       "decreases": [],
       "ensures": [
-        "!spec_wx_can_execute(slot), !spec_perm_executable(slot.perm), !spec_perm_writable(slot.perm), spec_wx_safe(slot.perm),"
+        "!spec_wx_can_execute(slot), !spec_perm_executable(spec_wx_perm(slot)), !spec_perm_writable(spec_wx_perm(slot)), spec_wx_safe(spec_wx_perm(slot)),"
       ],
       "invariant": [],
       "recommends": [],
       "requires": [
-        "slot.perm == PagePermState::Revoked,"
+        "spec_wx_perm(slot) == PagePermState::Revoked,"
       ],
-      "sha256": "4f6404991ef046ae7ac619a957590ad0111c2d3ed4aea14b12cf6af431232c0e",
+      "sha256": "26227942841511da29ec28ba20af6e59b07b284087f23bf9944243f748388519",
       "signature": "pub proof fn lemma_wx_revoked_cannot_execute(slot: WxPageSlot)",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::wx_begin_stage": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_slot_geometry_valid(base_vaddr, num_pages, code_len), match res { Ok(slot) => { spec_wx_slot_geometry_valid(base_vaddr, num_pages, code_len) && slot.base_vaddr == base_vaddr && slot.num_pages == num_pages && slot.code_len == code_len && slot.generation == next_gen && slot.perm == PagePermState::RwNx && spec_wx_safe(slot.perm) && !slot.admission_verified && !slot.bytes_hash_matched && !slot.tlb_flushed && !spec_wx_can_execute(slot) }, Err(_) => !spec_wx_slot_geometry_valid(base_vaddr, num_pages, code_len), }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_slot_geometry_valid(base_vaddr, num_pages, code_len), match res { Ok(slot) => { spec_wx_slot_geometry_valid(base_vaddr, num_pages, code_len) && spec_wx_base_vaddr(slot) == base_vaddr && spec_wx_num_pages(slot) == num_pages && spec_wx_code_len(slot) == code_len && spec_wx_generation(slot) == next_gen && spec_wx_perm(slot) == PagePermState::RwNx && spec_wx_safe(spec_wx_perm(slot)) && !spec_wx_admission_verified(slot) && !spec_wx_bytes_hash_matched(slot) && !spec_wx_tlb_flushed(slot) && !spec_wx_can_execute(slot) }, Err(_) => !spec_wx_slot_geometry_valid(base_vaddr, num_pages, code_len), }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "06fab43d496d252e23d2d7abbfcd663fa9318e30b36908a7e41d5b08850738ec",
+      "sha256": "f779c63c6568744198a86e1420dbb0f96f18abfa17387212fd84afd055c49d0a",
       "signature": "pub fn wx_begin_stage( base_vaddr: u64, num_pages: u64, code_len: u64, next_gen: u64, ) -> Result<WxPageSlot, WxHotswapError>",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::wx_can_execute": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_can_execute(slot), match res { Ok(()) => spec_wx_can_execute(slot) && spec_wx_safe(slot.perm), Err(WxHotswapError::SlotRevoked) => slot.perm == PagePermState::Revoked, Err(WxHotswapError::InvalidPermissionState) => { slot.perm == PagePermState::Unmapped || slot.perm == PagePermState::RwNx }, Err(WxHotswapError::NullBaseVaddr) | Err(WxHotswapError::UnalignedBaseVaddr) | Err(WxHotswapError::ZeroPages) | Err(WxHotswapError::EmptyCode) | Err(WxHotswapError::RangeSizeOverflow) | Err(WxHotswapError::RangeEndOverflow) | Err(WxHotswapError::CodeExceedsPages) => { slot.perm == PagePermState::RxClean && !spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) }, Err(WxHotswapError::AdmissionNotVerified) => { slot.perm == PagePermState::RxClean && spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) && !slot.admission_verified }, Err(WxHotswapError::BytesHashMismatch) => { slot.perm == PagePermState::RxClean && spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) && slot.admission_verified && !slot.bytes_hash_matched }, Err(WxHotswapError::TlbNotFlushed) => { slot.perm == PagePermState::RxClean && spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) && slot.admission_verified && slot.bytes_hash_matched && !slot.tlb_flushed }, Err(_) => false, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_can_execute(slot), match res { Ok(()) => spec_wx_can_execute(slot) && spec_wx_safe(spec_wx_perm(slot)), Err(WxHotswapError::SlotRevoked) => spec_wx_perm(slot) == PagePermState::Revoked, Err(WxHotswapError::InvalidPermissionState) => { spec_wx_perm(slot) == PagePermState::Unmapped || spec_wx_perm(slot) == PagePermState::RwNx }, Err(WxHotswapError::NullBaseVaddr) | Err(WxHotswapError::UnalignedBaseVaddr) | Err(WxHotswapError::ZeroPages) | Err(WxHotswapError::EmptyCode) | Err(WxHotswapError::RangeSizeOverflow) | Err(WxHotswapError::RangeEndOverflow) | Err(WxHotswapError::CodeExceedsPages) => { spec_wx_perm(slot) == PagePermState::RxClean && !spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) }, Err(WxHotswapError::AdmissionNotVerified) => { spec_wx_perm(slot) == PagePermState::RxClean && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && !spec_wx_admission_verified(slot) }, Err(WxHotswapError::BytesHashMismatch) => { spec_wx_perm(slot) == PagePermState::RxClean && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && spec_wx_admission_verified(slot) && !spec_wx_bytes_hash_matched(slot) }, Err(WxHotswapError::TlbNotFlushed) => { spec_wx_perm(slot) == PagePermState::RxClean && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && spec_wx_admission_verified(slot) && spec_wx_bytes_hash_matched(slot) && !spec_wx_tlb_flushed(slot) }, Err(_) => false, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "04b9ace3a7bdf87f3bdcab47c16c2f035b4c8ef83badce39d415bb3f0dad771d",
+      "sha256": "8ef51d8841760fde8017075ff47b9611b9776cbaca2090b18206194471bf3859",
       "signature": "pub fn wx_can_execute(slot: WxPageSlot) -> Result<(), WxHotswapError>",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::wx_commit_hotswap": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_hotswap_commit_ok(active, staged), match res { Ok((new_active, revoked_old)) => { new_active == staged && spec_wx_can_execute(new_active) && spec_wx_safe(new_active.perm) && new_active.generation as int == (revoked_old.generation as int) + 1 }, Err(_) => !spec_wx_hotswap_commit_ok(active, staged), }, match res { Ok((_new_active, revoked_old)) => { revoked_old.base_vaddr == active.base_vaddr && revoked_old.num_pages == active.num_pages && revoked_old.code_len == active.code_len && revoked_old.generation == active.generation && revoked_old.perm == PagePermState::Revoked && !revoked_old.admission_verified && !revoked_old.bytes_hash_matched && !revoked_old.tlb_flushed && !spec_wx_can_execute(revoked_old) && spec_wx_safe(revoked_old.perm) }, Err(_) => true, }, match res { Ok((new_active, revoked_old)) => { forall|addr: int| !(spec_in_wx_slot_range(addr, new_active) && spec_in_wx_slot_range(addr, revoked_old)) }, Err(_) => true, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_hotswap_commit_ok(active, staged), match res { Ok((new_active, revoked_old)) => { new_active == staged && spec_wx_can_execute(new_active) && spec_wx_safe(spec_wx_perm(new_active)) && spec_wx_generation(new_active) as int == (spec_wx_generation(revoked_old) as int) + 1 }, Err(_) => !spec_wx_hotswap_commit_ok(active, staged), }, match res { Ok((_new_active, revoked_old)) => { spec_wx_base_vaddr(revoked_old) == spec_wx_base_vaddr(active) && spec_wx_num_pages(revoked_old) == spec_wx_num_pages(active) && spec_wx_code_len(revoked_old) == spec_wx_code_len(active) && spec_wx_generation(revoked_old) == spec_wx_generation(active) && spec_wx_perm(revoked_old) == PagePermState::Revoked && !spec_wx_admission_verified(revoked_old) && !spec_wx_bytes_hash_matched(revoked_old) && !spec_wx_tlb_flushed(revoked_old) && !spec_wx_can_execute(revoked_old) && spec_wx_safe(spec_wx_perm(revoked_old)) }, Err(_) => true, }, match res { Ok((new_active, revoked_old)) => { forall|addr: int| !(spec_in_wx_slot_range(addr, new_active) && spec_in_wx_slot_range(addr, revoked_old)) }, Err(_) => true, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "632c4d21708459a187dffa2ca18a6322951d60077bd565aec9d54c00ca3abac1",
+      "sha256": "ede9ef5b6e450a49de26f57d5e9ada36b4667d954afe69214cd5850ee6afe20f",
       "signature": "pub fn wx_commit_hotswap( active: WxPageSlot, staged: WxPageSlot, ) -> Result<(WxPageSlot, WxPageSlot), WxHotswapError>",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::wx_mark_tlb_flushed": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( slot.perm == PagePermState::RxClean && spec_wx_slot_geometry_valid(slot.base_vaddr, slot.num_pages, slot.code_len) ), match res { Ok(flushed) => { slot.perm == PagePermState::RxClean && spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) && flushed.base_vaddr == slot.base_vaddr && flushed.num_pages == slot.num_pages && flushed.code_len == slot.code_len && flushed.generation == slot.generation && flushed.perm == PagePermState::RxClean && spec_wx_safe(flushed.perm) && flushed.admission_verified == slot.admission_verified && flushed.bytes_hash_matched == slot.bytes_hash_matched && flushed.tlb_flushed }, Err(WxHotswapError::SlotRevoked) => slot.perm == PagePermState::Revoked, Err(WxHotswapError::InvalidPermissionState) => { slot.perm == PagePermState::Unmapped || slot.perm == PagePermState::RwNx }, Err(WxHotswapError::NullBaseVaddr) | Err(WxHotswapError::UnalignedBaseVaddr) | Err(WxHotswapError::ZeroPages) | Err(WxHotswapError::EmptyCode) | Err(WxHotswapError::RangeSizeOverflow) | Err(WxHotswapError::RangeEndOverflow) | Err(WxHotswapError::CodeExceedsPages) => { slot.perm == PagePermState::RxClean && !spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) }, Err(_) => false, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( spec_wx_perm(slot) == PagePermState::RxClean && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) ), match res { Ok(flushed) => { spec_wx_perm(slot) == PagePermState::RxClean && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && spec_wx_base_vaddr(flushed) == spec_wx_base_vaddr(slot) && spec_wx_num_pages(flushed) == spec_wx_num_pages(slot) && spec_wx_code_len(flushed) == spec_wx_code_len(slot) && spec_wx_generation(flushed) == spec_wx_generation(slot) && spec_wx_perm(flushed) == PagePermState::RxClean && spec_wx_safe(spec_wx_perm(flushed)) && spec_wx_admission_verified(flushed) == spec_wx_admission_verified(slot) && spec_wx_bytes_hash_matched(flushed) == spec_wx_bytes_hash_matched(slot) && spec_wx_tlb_flushed(flushed) }, Err(WxHotswapError::SlotRevoked) => spec_wx_perm(slot) == PagePermState::Revoked, Err(WxHotswapError::InvalidPermissionState) => { spec_wx_perm(slot) == PagePermState::Unmapped || spec_wx_perm(slot) == PagePermState::RwNx }, Err(WxHotswapError::NullBaseVaddr) | Err(WxHotswapError::UnalignedBaseVaddr) | Err(WxHotswapError::ZeroPages) | Err(WxHotswapError::EmptyCode) | Err(WxHotswapError::RangeSizeOverflow) | Err(WxHotswapError::RangeEndOverflow) | Err(WxHotswapError::CodeExceedsPages) => { spec_wx_perm(slot) == PagePermState::RxClean && !spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) }, Err(_) => false, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "cc50c1c25fbdf51fb2184a3470be2532f4810f45cda368f7b7df146fd9aa6a37",
+      "sha256": "d4cab3cf6b2ba383b0933ec7176df64227126f9fc46f6c9297e9530ded9a934f",
       "signature": "pub fn wx_mark_tlb_flushed(slot: WxPageSlot) -> Result<WxPageSlot, WxHotswapError>",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::wx_seal_rx_after_verify": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_seal_ok(slot, admission_ok, bytes_hash_matched), match res { Ok(sealed) => { spec_wx_seal_ok(slot, admission_ok, bytes_hash_matched) && sealed.base_vaddr == slot.base_vaddr && sealed.num_pages == slot.num_pages && sealed.code_len == slot.code_len && sealed.generation == slot.generation && sealed.perm == PagePermState::RxClean && spec_wx_safe(sealed.perm) && sealed.admission_verified && sealed.bytes_hash_matched && !sealed.tlb_flushed }, Err(WxHotswapError::SlotRevoked) => slot.perm == PagePermState::Revoked, Err(WxHotswapError::InvalidPermissionState) => { slot.perm == PagePermState::Unmapped || slot.perm == PagePermState::RxClean }, Err(WxHotswapError::NullBaseVaddr) | Err(WxHotswapError::UnalignedBaseVaddr) | Err(WxHotswapError::ZeroPages) | Err(WxHotswapError::EmptyCode) | Err(WxHotswapError::RangeSizeOverflow) | Err(WxHotswapError::RangeEndOverflow) | Err(WxHotswapError::CodeExceedsPages) => { slot.perm == PagePermState::RwNx && !spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) }, Err(WxHotswapError::AdmissionNotVerified) => { slot.perm == PagePermState::RwNx && spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) && !admission_ok }, Err(WxHotswapError::BytesHashMismatch) => { slot.perm == PagePermState::RwNx && spec_wx_slot_geometry_valid( slot.base_vaddr, slot.num_pages, slot.code_len, ) && admission_ok && !bytes_hash_matched }, Err(_) => false, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_wx_seal_ok(slot, admission_ok, bytes_hash_matched), match res { Ok(sealed) => { spec_wx_seal_ok(slot, admission_ok, bytes_hash_matched) && spec_wx_base_vaddr(sealed) == spec_wx_base_vaddr(slot) && spec_wx_num_pages(sealed) == spec_wx_num_pages(slot) && spec_wx_code_len(sealed) == spec_wx_code_len(slot) && spec_wx_generation(sealed) == spec_wx_generation(slot) && spec_wx_perm(sealed) == PagePermState::RxClean && spec_wx_safe(spec_wx_perm(sealed)) && spec_wx_admission_verified(sealed) && spec_wx_bytes_hash_matched(sealed) && !spec_wx_tlb_flushed(sealed) }, Err(WxHotswapError::SlotRevoked) => spec_wx_perm(slot) == PagePermState::Revoked, Err(WxHotswapError::InvalidPermissionState) => { spec_wx_perm(slot) == PagePermState::Unmapped || spec_wx_perm(slot) == PagePermState::RxClean }, Err(WxHotswapError::NullBaseVaddr) | Err(WxHotswapError::UnalignedBaseVaddr) | Err(WxHotswapError::ZeroPages) | Err(WxHotswapError::EmptyCode) | Err(WxHotswapError::RangeSizeOverflow) | Err(WxHotswapError::RangeEndOverflow) | Err(WxHotswapError::CodeExceedsPages) => { spec_wx_perm(slot) == PagePermState::RwNx && !spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) }, Err(WxHotswapError::AdmissionNotVerified) => { spec_wx_perm(slot) == PagePermState::RwNx && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && !admission_ok }, Err(WxHotswapError::BytesHashMismatch) => { spec_wx_perm(slot) == PagePermState::RwNx && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && admission_ok && !bytes_hash_matched }, Err(_) => false, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "d37136184f46fe2cc57dfd6b2f5614768511dd126ee5555782abe6a9a1bbb01f",
+      "sha256": "00654b29582c4f00ac190a52f7d44568225bfc37ad268d9462ba208814ce5bee",
       "signature": "pub fn wx_seal_rx_after_verify( slot: WxPageSlot, admission_ok: bool, bytes_hash_matched: bool, ) -> Result<WxPageSlot, WxHotswapError>",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     }
@@ -5235,8 +5235,8 @@
     },
     "lib::wx_hotswap_core::spec_in_wx_slot_range": {
       "attributes": [],
-      "definition": "pub open spec fn spec_in_wx_slot_range(addr: int, slot: WxPageSlot) -> bool { (slot.base_vaddr as int) <= addr && addr < spec_wx_slot_end(slot) }",
-      "sha256": "4a707086ab5ee5cc667aebc6563e373bdbf9b76946e13ba8860af9e3c329bfa8",
+      "definition": "pub open spec fn spec_in_wx_slot_range(addr: int, slot: WxPageSlot) -> bool { (spec_wx_base_vaddr(slot) as int) <= addr && addr < spec_wx_slot_end(slot) }",
+      "sha256": "248faa9f2ba69fc5c3e416c1de97d9e479e47f49516c7fd0f76c4dedbc3e53b7",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::spec_perm_executable": {
@@ -5251,16 +5251,46 @@
       "sha256": "106c15f8529543b5d254c1007e12d262b9c0b83dd230953baf76dc63609f7982",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
+    "lib::wx_hotswap_core::spec_wx_admission_verified": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_admission_verified(slot: WxPageSlot) -> bool { slot.admission_verified }",
+      "sha256": "563e6910685ab1a2f167e7f305999386d926e0d337b24d5ca500406f40542605",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
+    "lib::wx_hotswap_core::spec_wx_base_vaddr": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_base_vaddr(slot: WxPageSlot) -> u64 { slot.base_vaddr }",
+      "sha256": "3ded9b32edfb42860a27cd4473e3d578663192bd89f88b31ecc5fefb9fa63538",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
+    "lib::wx_hotswap_core::spec_wx_bytes_hash_matched": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_bytes_hash_matched(slot: WxPageSlot) -> bool { slot.bytes_hash_matched }",
+      "sha256": "eaec1dba0ebf02adf03040806ee4381bdcddc260b6f67167485573b993484288",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
     "lib::wx_hotswap_core::spec_wx_can_execute": {
       "attributes": [],
-      "definition": "pub open spec fn spec_wx_can_execute(slot: WxPageSlot) -> bool { slot.perm == PagePermState::RxClean && spec_wx_slot_geometry_valid(slot.base_vaddr, slot.num_pages, slot.code_len) && slot.admission_verified && slot.bytes_hash_matched && slot.tlb_flushed }",
-      "sha256": "e87981e42e726f9626e55feb05392af859e07a995d2725913183787c6cf48d46",
+      "definition": "pub open spec fn spec_wx_can_execute(slot: WxPageSlot) -> bool { spec_wx_perm(slot) == PagePermState::RxClean && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && spec_wx_admission_verified(slot) && spec_wx_bytes_hash_matched(slot) && spec_wx_tlb_flushed(slot) }",
+      "sha256": "66c9bb1a4427b9c5aeb47cc6d9b0425baf01e71e7af51ef3199eac04b78c8bad",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
+    "lib::wx_hotswap_core::spec_wx_code_len": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_code_len(slot: WxPageSlot) -> u64 { slot.code_len }",
+      "sha256": "b99743e076e01fbee56072ca255bbacda9b5e9cffff731c2267a9e1e3131b21c",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
+    "lib::wx_hotswap_core::spec_wx_generation": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_generation(slot: WxPageSlot) -> u64 { slot.generation }",
+      "sha256": "b371a98ddbfc1e8525b256216ae0cb3b14117c3824caebfe8109a41717f385f8",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::spec_wx_hotswap_commit_ok": {
       "attributes": [],
-      "definition": "pub open spec fn spec_wx_hotswap_commit_ok(active: WxPageSlot, staged: WxPageSlot) -> bool { spec_wx_slot_geometry_valid(active.base_vaddr, active.num_pages, active.code_len) && spec_wx_slot_geometry_valid(staged.base_vaddr, staged.num_pages, staged.code_len) && active.perm == PagePermState::RxClean && staged.perm == PagePermState::RxClean && staged.admission_verified && staged.bytes_hash_matched && staged.tlb_flushed && active.generation < u64::MAX && staged.generation == active.generation + 1u64 && spec_wx_ranges_disjoint(active, staged) }",
-      "sha256": "aa9449b74fc371b388f97726b0028256e73927d300a5fc1b6eece3aba3b459ef",
+      "definition": "pub open spec fn spec_wx_hotswap_commit_ok(active: WxPageSlot, staged: WxPageSlot) -> bool { spec_wx_slot_geometry_valid( spec_wx_base_vaddr(active), spec_wx_num_pages(active), spec_wx_code_len(active), ) && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(staged), spec_wx_num_pages(staged), spec_wx_code_len(staged), ) && spec_wx_perm(active) == PagePermState::RxClean && spec_wx_perm(staged) == PagePermState::RxClean && spec_wx_admission_verified(staged) && spec_wx_bytes_hash_matched(staged) && spec_wx_tlb_flushed(staged) && spec_wx_generation(active) < u64::MAX && spec_wx_generation(staged) == spec_wx_generation(active) + 1u64 && spec_wx_ranges_disjoint(active, staged) }",
+      "sha256": "6ec9ecbc8c36bb73703ed76252dcc2a4dfcadbf3522595f06e2df8fd938476a6",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::spec_wx_mapped_bytes": {
@@ -5269,10 +5299,22 @@
       "sha256": "ca11583b7bddd567025b0b52fc1c6a0fc643ba26d34f19068eb5bb63037826a5",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
+    "lib::wx_hotswap_core::spec_wx_num_pages": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_num_pages(slot: WxPageSlot) -> u64 { slot.num_pages }",
+      "sha256": "80271b31562b379a01ee2481f05396e88ee51b4db7f472ebf98942ee2a0afdb7",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
+    "lib::wx_hotswap_core::spec_wx_perm": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_perm(slot: WxPageSlot) -> PagePermState { slot.perm }",
+      "sha256": "aaf89cc55bab15ace8955b045e0f4be920cfcc94bc8c444762f8ed95df79db4e",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
     "lib::wx_hotswap_core::spec_wx_ranges_disjoint": {
       "attributes": [],
-      "definition": "pub open spec fn spec_wx_ranges_disjoint(a: WxPageSlot, b: WxPageSlot) -> bool { spec_wx_slot_end(a) <= (b.base_vaddr as int) || spec_wx_slot_end(b) <= (a.base_vaddr as int) }",
-      "sha256": "24ad7cfabcc0e6d3233a83a78b5e0948a9d05e12a325242a8e33d0b3b17923cf",
+      "definition": "pub open spec fn spec_wx_ranges_disjoint(a: WxPageSlot, b: WxPageSlot) -> bool { spec_wx_slot_end(a) <= (spec_wx_base_vaddr(b) as int) || spec_wx_slot_end(b) <= (spec_wx_base_vaddr(a) as int) }",
+      "sha256": "074a5aa2825359b2a5a46bb79c0bcf10c07e234591495c179637f8b139c64b34",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::spec_wx_safe": {
@@ -5283,20 +5325,26 @@
     },
     "lib::wx_hotswap_core::spec_wx_seal_ok": {
       "attributes": [],
-      "definition": "pub open spec fn spec_wx_seal_ok( slot: WxPageSlot, admission_ok: bool, bytes_hash_matched: bool, ) -> bool { slot.perm == PagePermState::RwNx && spec_wx_slot_geometry_valid(slot.base_vaddr, slot.num_pages, slot.code_len) && admission_ok && bytes_hash_matched }",
-      "sha256": "2b14f3c7215d06fba3846783d8560ff1b7cfca0d86d79af538fb6cc278cafc10",
+      "definition": "pub open spec fn spec_wx_seal_ok( slot: WxPageSlot, admission_ok: bool, bytes_hash_matched: bool, ) -> bool { spec_wx_perm(slot) == PagePermState::RwNx && spec_wx_slot_geometry_valid( spec_wx_base_vaddr(slot), spec_wx_num_pages(slot), spec_wx_code_len(slot), ) && admission_ok && bytes_hash_matched }",
+      "sha256": "31e941b1da44cd38e8bbd755d34c50436ffa4c482e5b5f1a73bb08edecf8382d",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::spec_wx_slot_end": {
       "attributes": [],
-      "definition": "pub open spec fn spec_wx_slot_end(slot: WxPageSlot) -> int { (slot.base_vaddr as int) + spec_wx_mapped_bytes(slot.num_pages) }",
-      "sha256": "e929ebb0eabe6aef1092bf9bf560214a8ce961a9f48acf235a07a049e26eaf0a",
+      "definition": "pub open spec fn spec_wx_slot_end(slot: WxPageSlot) -> int { (spec_wx_base_vaddr(slot) as int) + spec_wx_mapped_bytes(spec_wx_num_pages(slot)) }",
+      "sha256": "0fc6cb5c7d6fd8dbc4fcf553fd5eb60c6cd46303cbdfb7be34cd2af711271991",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     },
     "lib::wx_hotswap_core::spec_wx_slot_geometry_valid": {
       "attributes": [],
       "definition": "pub open spec fn spec_wx_slot_geometry_valid( base_vaddr: u64, num_pages: u64, code_len: u64, ) -> bool { base_vaddr > 0u64 && (base_vaddr as int) % (WX_PAGE_SIZE_4K as int) == 0 && num_pages > 0u64 && code_len > 0u64 && spec_wx_mapped_bytes(num_pages) <= u64::MAX as int && (base_vaddr as int) + spec_wx_mapped_bytes(num_pages) <= u64::MAX as int && (code_len as int) <= spec_wx_mapped_bytes(num_pages) }",
       "sha256": "7e492093c69bce6bcefaab60f97bd63eed7e0ce407848a865540a192fbc86f59",
+      "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
+    },
+    "lib::wx_hotswap_core::spec_wx_tlb_flushed": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_wx_tlb_flushed(slot: WxPageSlot) -> bool { slot.tlb_flushed }",
+      "sha256": "1df2cd42bb76f1f9fbe2494ee41def53f81d329c9daff58a4ddcb66deb17ac55",
       "source": "crates/noble-pcc-elf-core/src/wx_hotswap_core.rs"
     }
   }

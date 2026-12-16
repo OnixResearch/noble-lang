@@ -338,7 +338,7 @@ mod tests {
     fn wx_hotswap_core_state_machine_disjointness_and_fail_closed_controls() {
         use crate::wx_hotswap_core::{
             wx_begin_stage, wx_can_execute, wx_commit_hotswap, wx_mark_tlb_flushed,
-            wx_seal_rx_after_verify, PagePermState, WxHotswapError, WxPageSlot, WX_MAX_PAGES,
+            wx_seal_rx_after_verify, PagePermState, WxHotswapError, WX_MAX_PAGES,
             WX_PAGE_SIZE_4K,
         };
 
@@ -365,7 +365,7 @@ mod tests {
 
         // Happy path: gen 1 -> gen 2 on adjacent disjoint pages
         let s1 = wx_begin_stage(0x10_0000, 2, 5000, 1).expect("stage gen 1");
-        assert_eq!(s1.perm, PagePermState::RwNx);
+        assert_eq!(s1.perm(), PagePermState::RwNx);
         assert_eq!(wx_can_execute(s1), Err(WxHotswapError::InvalidPermissionState));
         assert_eq!(
             wx_seal_rx_after_verify(s1, false, true),
@@ -409,20 +409,19 @@ mod tests {
             wx_commit_hotswap(s1_ready, s2_ready).expect("commit gen 1 -> 2");
         assert_eq!(new_active, s2_ready);
         assert_eq!(wx_can_execute(new_active), Ok(()));
-        assert_eq!(revoked_old.perm, PagePermState::Revoked);
+        assert_eq!(revoked_old.perm(), PagePermState::Revoked);
         assert_eq!(wx_can_execute(revoked_old), Err(WxHotswapError::SlotRevoked));
 
-        // Generation overflow rejected
-        let gen_max = WxPageSlot {
-            base_vaddr: 0x20_0000,
-            num_pages: 1,
-            code_len: 32,
-            generation: u64::MAX,
-            perm: PagePermState::RxClean,
-            admission_verified: true,
-            bytes_hash_matched: true,
-            tlb_flushed: true,
-        };
+        // Generation overflow rejected (minted strictly through sealed state machine transitions!)
+        let gen_max = wx_mark_tlb_flushed(
+            wx_seal_rx_after_verify(
+                wx_begin_stage(0x20_0000, 1, 32, u64::MAX).expect("stage gen MAX"),
+                true,
+                true,
+            )
+            .expect("seal gen MAX"),
+        )
+        .expect("flush gen MAX");
         assert_eq!(
             wx_commit_hotswap(gen_max, s2_ready),
             Err(WxHotswapError::GenerationOverflow)

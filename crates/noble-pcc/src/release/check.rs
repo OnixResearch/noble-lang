@@ -456,127 +456,76 @@ pub struct ReleaseEvidence {
 }
 
 impl ReleaseEvidence {
-    pub fn subject(&self) -> &Subject {
-        &self.subject
-    }
+    pub fn subject(&self) -> &Subject { &self.subject }
+    pub fn artifact_blake3(&self) -> &[u8; 32] { &self.artifact_blake3 }
+    pub fn claim_id(&self) -> &[u8; 32] { &self.claim_id }
+    pub fn source_closure_blake3(&self) -> &[u8; 32] { &self.source_closure_blake3 }
+    pub fn base_closure_blake3(&self) -> &[u8; 32] { &self.base_closure_blake3 }
+    pub fn semantics_blake3(&self) -> &str { &self.semantics_blake3 }
+    pub fn stmt_blake3(&self) -> &str { &self.stmt_blake3 }
+    pub fn lean_module(&self) -> &str { &self.lean_module }
+    pub fn lean_binary_sha256(&self) -> &str { &self.lean_binary_sha256 }
+    pub fn libleanshared_sha256(&self) -> &str { &self.libleanshared_sha256 }
+    pub fn leanexport_sha256(&self) -> &str { &self.leanexport_sha256 }
+    pub fn nanoda_sha256(&self) -> &str { &self.nanoda_sha256 }
+    pub fn nanoda_stack_size_bytes(&self) -> u64 { self.nanoda_stack_size_bytes }
+    pub fn nanoda_declarations_checked(&self) -> usize { self.nanoda_declarations_checked }
+    pub fn con_ron_sha256(&self) -> &str { &self.con_ron_sha256 }
+    pub fn con_ron_passed(&self) -> bool { self.con_ron_passed }
+    pub fn con_ron_ms(&self) -> u64 { self.con_ron_ms }
+    pub fn con_ron_declarations_checked(&self) -> usize { self.con_ron_declarations_checked }
+    pub fn leanchecker_paranoid_sha256(&self) -> &str { &self.leanchecker_paranoid_sha256 }
+    pub fn export_blake3(&self) -> &[u8; 32] { &self.export_blake3 }
+    pub fn export_blake3_hex(&self) -> String { blake3::Hash::from_bytes(self.export_blake3).to_hex().to_string() }
+    pub fn export_format_version(&self) -> &str { &self.export_format_version }
+    pub fn exported_bytes(&self) -> usize { self.exported_bytes }
+    pub fn axioms(&self) -> &[String] { &self.axioms }
+    pub fn verified_theorems(&self) -> &[String] { &self.verified_theorems }
+    pub fn verified_theorem_names(&self) -> &[String] { &self.verified_theorems }
+    pub fn certified_max_stack_bytes(&self) -> Option<u64> { self.certified_max_stack_bytes }
+    pub const fn trust_model(&self) -> &'static str { self.trust_model }
+    pub const fn verification_depth(&self) -> VerificationDepth { self.verification_depth }
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> { self.statement_authority }
 
-    pub fn artifact_blake3(&self) -> &[u8; 32] {
-        &self.artifact_blake3
+    /// Mint a private-constructor [`VerifiedProvenBound`] directly from this live [`ReleaseEvidence`].
+    ///
+    /// Enforces `statement_authority == ConsumerGenerated`, `verification_depth != StatementChecked`,
+    /// and presence of a consumer-proved `StaticPeakStackBytes` bound & verified theorem.
+    pub fn derive_verified_stack_bound(&self) -> Result<VerifiedProvenBound, ReleaseDenial> {
+        if self.statement_authority != Some(OptionBStatementAuthority::ConsumerGenerated) {
+            return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", "VerifiedProvenBound requires statement_authority=consumer_generated"));
+        }
+        if self.verification_depth == VerificationDepth::StatementChecked {
+            return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_VERIFICATION_DEPTH", "VerifiedProvenBound cannot be minted from diagnostic statement_checked depth"));
+        }
+        let (Some(max_stack), Some(theorem_ref)) = (self.certified_max_stack_bytes, self.verified_theorems.first()) else {
+            return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_BOUND_UNPROVED", "ReleaseEvidence does not carry a consumer-proved StaticPeakStackBytes bound"));
+        };
+        let domain = InputDomain::new("store_world_entry", BTreeMap::new()).map_err(|e| ReleaseDenial::new(e.code, e.message))?;
+        let bound = ProvenBound::new(
+            ResourceUnit::StackBytes, domain, BoundExpr::Const(max_stack),
+            ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, theorem_ref.as_str(),
+        ).map_err(|e| ReleaseDenial::new(e.code, e.message))?;
+        let commitment_blake3 = super::receipt::compute_proven_bound_commitment(&self.claim_id, &self.artifact_blake3, &bound);
+        Ok(VerifiedProvenBound { claim_id: self.claim_id, artifact_blake3: self.artifact_blake3, bound, commitment_blake3 })
     }
+}
 
-    pub fn claim_id(&self) -> &[u8; 32] {
-        &self.claim_id
-    }
+/// Private-constructor witness proving a [`ProvenBound`] was derived strictly from live
+/// consumer-owned [`ReleaseEvidence`] (ZERO `Deserialize`, ZERO `Default`, ZERO public constructor).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedProvenBound {
+    claim_id: [u8; 32],
+    artifact_blake3: [u8; 32],
+    bound: ProvenBound,
+    commitment_blake3: [u8; 32],
+}
 
-    pub fn source_closure_blake3(&self) -> &[u8; 32] {
-        &self.source_closure_blake3
-    }
-
-    pub fn base_closure_blake3(&self) -> &[u8; 32] {
-        &self.base_closure_blake3
-    }
-
-    pub fn semantics_blake3(&self) -> &str {
-        &self.semantics_blake3
-    }
-
-    pub fn stmt_blake3(&self) -> &str {
-        &self.stmt_blake3
-    }
-
-    pub fn lean_module(&self) -> &str {
-        &self.lean_module
-    }
-
-    pub fn lean_binary_sha256(&self) -> &str {
-        &self.lean_binary_sha256
-    }
-
-    pub fn libleanshared_sha256(&self) -> &str {
-        &self.libleanshared_sha256
-    }
-
-    pub fn leanexport_sha256(&self) -> &str {
-        &self.leanexport_sha256
-    }
-
-    pub fn nanoda_sha256(&self) -> &str {
-        &self.nanoda_sha256
-    }
-
-    pub fn nanoda_stack_size_bytes(&self) -> u64 {
-        self.nanoda_stack_size_bytes
-    }
-
-    pub fn nanoda_declarations_checked(&self) -> usize {
-        self.nanoda_declarations_checked
-    }
-
-    pub fn con_ron_sha256(&self) -> &str {
-        &self.con_ron_sha256
-    }
-
-    pub fn con_ron_passed(&self) -> bool {
-        self.con_ron_passed
-    }
-
-    pub fn con_ron_ms(&self) -> u64 {
-        self.con_ron_ms
-    }
-
-    pub fn con_ron_declarations_checked(&self) -> usize {
-        self.con_ron_declarations_checked
-    }
-
-    pub fn leanchecker_paranoid_sha256(&self) -> &str {
-        &self.leanchecker_paranoid_sha256
-    }
-
-    pub fn export_blake3(&self) -> &[u8; 32] {
-        &self.export_blake3
-    }
-
-    pub fn export_blake3_hex(&self) -> String {
-        blake3::Hash::from_bytes(self.export_blake3)
-            .to_hex()
-            .to_string()
-    }
-
-    pub fn export_format_version(&self) -> &str {
-        &self.export_format_version
-    }
-
-    pub fn exported_bytes(&self) -> usize {
-        self.exported_bytes
-    }
-
-    pub fn axioms(&self) -> &[String] {
-        &self.axioms
-    }
-
-    pub fn verified_theorems(&self) -> &[String] {
-        &self.verified_theorems
-    }
-
-    pub fn verified_theorem_names(&self) -> &[String] {
-        &self.verified_theorems
-    }
-
-    pub fn certified_max_stack_bytes(&self) -> Option<u64> {
-        self.certified_max_stack_bytes
-    }
-
-    pub const fn trust_model(&self) -> &'static str {
-        self.trust_model
-    }
-
-    pub const fn verification_depth(&self) -> VerificationDepth {
-        self.verification_depth
-    }
-
-    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
-        self.statement_authority
-    }
+impl VerifiedProvenBound {
+    pub fn claim_id(&self) -> &[u8; 32] { &self.claim_id }
+    pub fn artifact_blake3(&self) -> &[u8; 32] { &self.artifact_blake3 }
+    pub fn bound(&self) -> &ProvenBound { &self.bound }
+    pub fn commitment_blake3(&self) -> &[u8; 32] { &self.commitment_blake3 }
 }
 
 /// Public input for end-to-end Option B sandboxed certification (`ReleaseChecker::certify_option_b`).
@@ -878,10 +827,15 @@ impl ReleaseChecker {
         if let Some(explicit_bound) = proven_bound {
             return ReleaseReceipt::from_evidence_with_proven_bound(&evidence, explicit_bound);
         }
-        match derive_consumer_stack_bound(&evidence)? {
-            Some(derived) => ReleaseReceipt::from_evidence_with_proven_bound(&evidence, &derived),
-            None => Ok(ReleaseReceipt::from_evidence(&evidence)),
+        if evidence.statement_authority() == Some(OptionBStatementAuthority::ConsumerGenerated)
+            && evidence.verification_depth() != VerificationDepth::StatementChecked
+            && evidence.certified_max_stack_bytes().is_some()
+            && !evidence.verified_theorems().is_empty()
+        {
+            let verified_bound = evidence.derive_verified_stack_bound()?;
+            return ReleaseReceipt::from_evidence_with_verified_bound(&evidence, &verified_bound);
         }
+        Ok(ReleaseReceipt::from_evidence(&evidence))
     }
 
     /// Single-input Option B certification authority: `BoundObligation<'_> -> ReleaseEvidence`.
@@ -937,25 +891,6 @@ impl ReleaseChecker {
         )?;
         self.certify_verified_option_b(&verified_export, &replay_verdict, manifest)
     }
-}
-
-fn derive_consumer_stack_bound(evidence: &ReleaseEvidence) -> Result<Option<ProvenBound>, ReleaseDenial> {
-    if evidence.statement_authority() != Some(OptionBStatementAuthority::ConsumerGenerated)
-        || evidence.verification_depth() == VerificationDepth::StatementChecked
-    {
-        return Ok(None);
-    }
-    let (Some(max_stack), Some(theorem_ref)) = (evidence.certified_max_stack_bytes(), evidence.verified_theorems().first()) else {
-        return Ok(None);
-    };
-    let domain = InputDomain::new("store_world_entry", BTreeMap::new())
-        .map_err(|e| ReleaseDenial::new(e.code, e.message))?;
-    ProvenBound::new(
-        ResourceUnit::StackBytes, domain, BoundExpr::Const(max_stack),
-        ExecutionModel::X86_64StoreWorld, AccountingRule::StaticPeakStackBytes, theorem_ref.as_str(),
-    )
-    .map(Some)
-    .map_err(|e| ReleaseDenial::new(e.code, e.message))
 }
 
 fn validate_option_b_cutover_invariants(
