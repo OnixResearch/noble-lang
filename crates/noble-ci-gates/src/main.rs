@@ -13,6 +13,7 @@ use noble_ci_gates::route_coverage::run_route_coverage_cli;
 use noble_ci_gates::tcb_footprint::run_tcb_footprint_cli;
 use noble_ci_gates::tcb_rule_ledger::run_tcb_rule_ledger_cli;
 use noble_ci_gates::verify_release_claims::run_verify_release_claims_cli;
+use noble_ci_gates::verus_ast_gate::run_verus_ast_audit_cli;
 
 fn print_usage() {
     eprintln!(
@@ -33,7 +34,8 @@ fn print_usage() {
          \x20                              [--module <PATH>] [--release-script <PATH>] [--transport-script <PATH>]\n\
          \x20 verify-release-claims [--check-only] [--live-replay] [--olean-dir <DIR>]\n\
          \x20                       [--out-admitted-composed-elf <PATH>] [--out-admitted-composed-json <PATH>]\n\
-         \x20 lean-core-uniqueness [--proof-dir <DIR>] [--json]\n"
+         \x20 lean-core-uniqueness [--proof-dir <DIR>] [--json]\n\
+         \x20 verus-ast-audit [--repo-root <DIR>] [--pins <PATH>] [--include-inventory]\n"
     );
 }
 
@@ -74,6 +76,7 @@ fn main() -> ExitCode {
         "check-full-parser-refinement" => run_full_parser_refinement_cli(&repo_root, rest),
         "verify-release-claims" => run_verify_release_claims_cli(&repo_root, rest),
         "lean-core-uniqueness" => run_lean_core_uniqueness_cli(&repo_root, rest),
+        "verus-ast-audit" => run_verus_ast_audit_cli(&repo_root, rest),
         other => {
             eprintln!("noble-ci-gates: unknown subcommand `{other}`");
             print_usage();

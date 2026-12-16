@@ -88,8 +88,11 @@ dependencies = [
  "noble-pcc-elf-core",
  "noble-spec-dossier",
  "noble-ssa-ast",
+ "proc-macro2",
+ "quote",
  "serde",
  "serde_json",
+ "syn",
 ]
 
 [[package]]

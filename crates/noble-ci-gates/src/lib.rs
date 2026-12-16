@@ -13,6 +13,8 @@
 //! - `check-full-parser-refinement`: Full-parser compiled-byte execution & release-claim honesty gate.
 //! - `verify-release-claims`: End-to-end release profile, frozen dossier, and claim registry gate.
 //! - `lean-core-uniqueness`: Single-definition-per-core-type uniqueness ratchet across Lean proofs.
+//! - `verus-ast-audit`: `syn` + `proc_macro2` AST-based Verus hygiene, module-parity, and
+//!   reviewed-property pin verifier (`noble-verus-ast-audit/v1`).
 
 pub mod baseline_manifest;
 pub mod elf_hash;
@@ -27,6 +29,7 @@ pub mod tcb_footprint;
 pub mod tcb_rule_ledger;
 pub mod unified_ledger;
 pub mod verify_release_claims;
+pub mod verus_ast_gate;
 
 use std::fs;
 use std::io::ErrorKind;
