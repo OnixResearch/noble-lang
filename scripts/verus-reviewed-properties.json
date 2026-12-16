@@ -1700,14 +1700,14 @@
     },
     "lib::store_link_core::parse_nsto_header": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_header_valid(bytes@), match res { Ok(hdr) => { spec_nsto_header_valid(bytes@) && hdr.version == NSTO_VERSION && hdr.flags == 0u32 && spec_nsto_isa_valid(hdr.isa_wire_id) && hdr.isa_wire_id as int == spec_u32_le(bytes@, 16) && hdr.entry_count as int == spec_u32_le(bytes@, 20) && hdr.dep_count as int == spec_u32_le(bytes@, 24) && hdr.trampoline_stride == NSTO_TRAMPOLINE_STRIDE && hdr.code_offset as int == spec_u64_le(bytes@, 32) && hdr.code_len as int == spec_u64_le(bytes@, 40) && hdr.table_end as int == spec_nsto_table_end(hdr.dep_count as int, hdr.entry_count as int) && hdr.trampoline_end as int == spec_nsto_trampoline_end(hdr.entry_count as int) && (hdr.code_offset as int) + (hdr.code_len as int) == bytes@.len() }, Err(_) => !spec_nsto_header_valid(bytes@), }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_header_valid(bytes@), match res { Ok(hdr) => { spec_nsto_header_valid(bytes@) && hdr.version == NSTO_VERSION && hdr.flags == 0u32 && spec_nsto_isa_valid(hdr.isa_wire_id) && hdr.isa_wire_id as int == spec_u32_le(bytes@, 16) && hdr.entry_count as int == spec_u32_le(bytes@, 20) && hdr.dep_count as int == spec_u32_le(bytes@, 24) && hdr.trampoline_stride == NSTO_TRAMPOLINE_STRIDE && hdr.code_offset as int == spec_u64_le(bytes@, 32) && hdr.code_len as int == spec_u64_le(bytes@, 40) && hdr.table_end as int == spec_nsto_table_end(hdr.dep_count as int, hdr.entry_count as int) && hdr.trampoline_end as int == spec_nsto_trampoline_end(hdr.entry_count as int) && (hdr.code_offset as int) + (hdr.code_len as int) == bytes@.len() && bytes@.len() <= NSTO_MAX_FILE_BYTES as int && (hdr.isa_wire_id != NSTO_ISA_AARCH64_NEON || (hdr.code_len as int) % 4 == 0) }, Err(_) => !spec_nsto_header_valid(bytes@), }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "069b04741647ced696722aa8d720c228e76188ac3aa4028f53dc958ef1faea62",
+      "sha256": "b72a908e389c5dbd1ed09fda02abd902235f247616235a3e8126bbeffa92d1a8",
       "signature": "pub fn parse_nsto_header(bytes: &[u8]) -> Result<ValidatedNstoHeader, NstoCoreError>",
       "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
     },
@@ -1791,14 +1791,14 @@
     },
     "lib::store_link_core::validate_nsto_contract_ids_unique": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_contract_ids_unique(entries@), match res { Ok(()) => spec_nsto_contract_ids_unique(entries@), Err(NstoCoreError::DuplicateContractId) => !spec_nsto_contract_ids_unique(entries@), Err(_) => false, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( entries@.len() <= NSTO_MAX_ENTRIES as int && spec_nsto_contract_ids_unique(entries@) ), match res { Ok(()) => { entries@.len() <= NSTO_MAX_ENTRIES as int && spec_nsto_contract_ids_unique(entries@) }, Err(NstoCoreError::EntryCountExceedsMax) => { entries@.len() > NSTO_MAX_ENTRIES as int }, Err(NstoCoreError::DuplicateContractId) => { entries@.len() <= NSTO_MAX_ENTRIES as int && !spec_nsto_contract_ids_unique(entries@) }, Err(_) => false, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "a1cfb2d2716fb38c5a55a1fa9e398b7971e7db6cb5670706602db6761ce658bc",
+      "sha256": "0819a7a951bb37a3b53c00fffdff1ecdf935447be608153c01267ce99aa04c5c",
       "signature": "pub fn validate_nsto_contract_ids_unique( entries: &[NstoEntryRecord], ) -> Result<(), NstoCoreError>",
       "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
     },
@@ -1830,14 +1830,14 @@
     },
     "lib::store_link_core::validate_nsto_layout_bounds": {
       "attributes": [
-        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_layout_valid( entry_count, dep_count, code_offset, code_len, total_len, ), match res { Ok(layout) => { spec_nsto_layout_valid(entry_count, dep_count, code_offset, code_len, total_len) && layout.dep_table_offset == NSTO_HEADER_BYTES as u64 && layout.dep_table_end as int == spec_nsto_dep_table_end(dep_count as int) && layout.entry_table_offset == layout.dep_table_end && layout.table_end as int == spec_nsto_table_end(dep_count as int, entry_count as int) && layout.code_offset == code_offset && (layout.code_offset as int) % (NSTO_CODE_ALIGN as int) == 0 && layout.code_len == code_len && layout.trampoline_end as int == spec_nsto_trampoline_end(entry_count as int) && layout.total_len == total_len }, Err(NstoCoreError::ZeroEntries) => entry_count == 0u32, Err(NstoCoreError::EntryCountExceedsMax) => entry_count > NSTO_MAX_ENTRIES, Err(NstoCoreError::DepCountExceedsMax) => dep_count > NSTO_MAX_DEPS, Err(NstoCoreError::CodeOffsetMismatch) => { 1 <= entry_count && entry_count <= NSTO_MAX_ENTRIES && dep_count <= NSTO_MAX_DEPS && (code_offset as int) != spec_align_up_16(spec_nsto_table_end(dep_count as int, entry_count as int)) }, Err(NstoCoreError::CodeTooShortForTrampolines) => { (code_len as int) < spec_nsto_trampoline_end(entry_count as int) }, Err(NstoCoreError::LayoutOverflow) => { (code_offset as int) + (code_len as int) > u64::MAX as int }, Err(NstoCoreError::TotalLenMismatch) => { (code_offset as int) + (code_len as int) <= u64::MAX as int && (code_offset as int) + (code_len as int) != total_len as int }, Err(_) => false, }, ) )]"
+        "#[cfg_attr( verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nsto_layout_valid( entry_count, dep_count, code_offset, code_len, total_len, ), match res { Ok(layout) => { spec_nsto_layout_valid(entry_count, dep_count, code_offset, code_len, total_len) && layout.dep_table_offset == NSTO_HEADER_BYTES as u64 && layout.dep_table_end as int == spec_nsto_dep_table_end(dep_count as int) && layout.entry_table_offset == layout.dep_table_end && layout.table_end as int == spec_nsto_table_end(dep_count as int, entry_count as int) && layout.code_offset == code_offset && (layout.code_offset as int) % (NSTO_CODE_ALIGN as int) == 0 && layout.code_len == code_len && layout.trampoline_end as int == spec_nsto_trampoline_end(entry_count as int) && layout.total_len == total_len && layout.total_len <= NSTO_MAX_FILE_BYTES }, Err(NstoCoreError::ZeroEntries) => entry_count == 0u32, Err(NstoCoreError::EntryCountExceedsMax) => entry_count > NSTO_MAX_ENTRIES, Err(NstoCoreError::DepCountExceedsMax) => dep_count > NSTO_MAX_DEPS, Err(NstoCoreError::FileTooLarge) => total_len > NSTO_MAX_FILE_BYTES, Err(NstoCoreError::CodeOffsetMismatch) => { 1 <= entry_count && entry_count <= NSTO_MAX_ENTRIES && dep_count <= NSTO_MAX_DEPS && total_len <= NSTO_MAX_FILE_BYTES && (code_offset as int) != spec_align_up_16(spec_nsto_table_end(dep_count as int, entry_count as int)) }, Err(NstoCoreError::CodeTooShortForTrampolines) => { (code_len as int) < spec_nsto_trampoline_end(entry_count as int) }, Err(NstoCoreError::LayoutOverflow) => { (code_offset as int) + (code_len as int) > u64::MAX as int }, Err(NstoCoreError::TotalLenMismatch) => { (code_offset as int) + (code_len as int) <= u64::MAX as int && (code_offset as int) + (code_len as int) != total_len as int }, Err(_) => false, }, ) )]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "ac74b36c3204d9787f43611956369f45940fa3ccc06c30805459ab98fbf73915",
+      "sha256": "b5b7c7ebf012b82e6d51fca06d296205d7ee349ff2209ae35ea18538ff63163b",
       "signature": "pub fn validate_nsto_layout_bounds( entry_count: u32, dep_count: u32, code_offset: u64, code_len: u64, total_len: u64, ) -> Result<ValidatedNstoLayout, NstoCoreError>",
       "source": "crates/noble-pcc-elf-core/src/store_link_core.rs"
     },
