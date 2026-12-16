@@ -30,7 +30,7 @@ use crate::common::{
     repo_root_default, resolve_binary, strip_lean_comments, to_repo_relative_or_basename,
     BoundaryEnvelopeV2Input, ElfKernelInput, LmsH5Signer, ParsedArgs, AUTHENTICATED_BYTES_TIER,
 };
-use crate::proof_oracle::{run_diagnose, run_distill, PINNED_LEAN_BIN};
+use crate::proof_oracle::{run_diagnose, run_distill};
 
 const RFC8439_V2_DOSSIER_REL: &str = "tools/noble-spec-dossier/dossiers/rfc8439-chacha20-poly1305.v2.json";
 const BLAKE3_V1_DOSSIER_REL: &str = "tools/noble-rsi-factory/dossiers/blake3-compress.v1.json";
@@ -418,16 +418,8 @@ pub fn materialize_profile(repo_root: &Path, profile_id: &str) -> Result<Materia
 }
 
 fn find_clang(repo_root: &Path) -> Result<PathBuf, String> {
-    resolve_binary(
-        "NOBLE_CC_BIN",
-        "clang",
-        repo_root,
-        &[
-            "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang",
-            "/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang",
-        ],
-    )
-    .ok_or_else(|| "clang binary not found".to_string())
+    resolve_binary("NOBLE_CC_BIN", "clang", repo_root, &[])
+        .ok_or_else(|| "clang binary not found on PATH or NOBLE_CC_BIN".to_string())
 }
 
 fn ensure_zen5_screen_bin(repo_root: &Path, out_root: &Path) -> Result<PathBuf, String> {
@@ -1384,7 +1376,7 @@ fn run_campaign_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
             let proof_dir = repo_root.join("verification/gpu-lower/proofs");
             let lean_file = proof_dir.join("NobleBlake3FastByteProof.lean");
             let report = if parsed.has_flag("diagnose-tamper") {
-                let lean_bin = PathBuf::from(PINNED_LEAN_BIN);
+                let lean_bin = crate::common::resolve_lean_bin(repo_root);
                 if lean_bin.exists() && lean_file.exists() {
                     run_diagnose(&lean_file, &proof_dir, &lean_bin, None)
                         .unwrap_or_else(|e| json!({ "ok": false, "error": e }))

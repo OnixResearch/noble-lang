@@ -12,8 +12,7 @@ use std::time::Instant;
 
 use serde::Serialize;
 
-pub const PINNED_YOSYS_BIN: &str =
-    "/nix/store/cfry5mn7l5qk6cy730gspaa51fahc108-yosys-0.70/bin/yosys";
+pub const DEFAULT_YOSYS_BIN: &str = "yosys";
 pub const RTL_LAP_HASH_DOMAIN: &str = "noble-rtl-lap/v1";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -1858,7 +1857,7 @@ fn parse_equiv_counts(stdout: &str) -> Result<(u64, u64), String> {
     Ok((p, u))
 }
 
-fn run_yosys_equiv_pair(
+pub fn run_yosys_equiv_pair(
     yosys_bin: &str,
     work_dir: &Path,
     kernel_label: &str,
@@ -1886,16 +1885,17 @@ fn run_yosys_equiv_pair(
 
     let equiv_cmd = match seq_depth {
         Some(depth) => format!(
-            "read_verilog {gold_s}; prep -top {gold_module}; async2sync; design -stash gold; \
-             read_verilog {gate_s}; prep -top {gate_module}; async2sync; design -stash gate; \
+            "read_verilog {gold_s}; prep -top {gold_module}; flatten; opt; wreduce; async2sync; design -stash gold; \
+             read_verilog {gate_s}; prep -top {gate_module}; flatten; opt; wreduce; async2sync; design -stash gate; \
              design -copy-from gold -as gold {gold_module}; \
              design -copy-from gate -as gate {gate_module}; \
              equiv_make gold gate equiv; prep -top equiv; \
+             simplemap t:$dff; opt_merge -share_all; opt_clean; \
              equiv_struct; equiv_simple -seq {depth}; equiv_induct -seq {depth}; equiv_status -assert"
         ),
         None => format!(
-            "read_verilog {gold_s}; prep -top {gold_module}; design -stash gold; \
-             read_verilog {gate_s}; prep -top {gate_module}; design -stash gate; \
+            "read_verilog {gold_s}; prep -top {gold_module}; flatten; opt; wreduce; design -stash gold; \
+             read_verilog {gate_s}; prep -top {gate_module}; flatten; opt; wreduce; design -stash gate; \
              design -copy-from gold -as gold {gold_module}; \
              design -copy-from gate -as gate {gate_module}; \
              equiv_make gold gate equiv; prep -top equiv; \

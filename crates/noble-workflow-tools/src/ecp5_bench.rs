@@ -15,25 +15,18 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
+use crate::common::resolve_fpga_tool;
 use serde::Serialize;
 use serde_json::{json, Value};
 
-pub const PINNED_YOSYS: &str =
-    "/nix/store/cfry5mn7l5qk6cy730gspaa51fahc108-yosys-0.70/bin/yosys";
-pub const PINNED_NEXTPNR_ECP5: &str =
-    "/nix/store/xkykichapn5hil17sdsrryr2jdzcl3fr-nextpnr-0.11.1/bin/nextpnr-ecp5";
-pub const PINNED_ECPPACK: &str =
-    "/nix/store/blxhzv6sxrwcq5kx3cnb4ww103cx5s1p-trellis-unstable-2025-01-30/bin/ecppack";
-pub const PINNED_OPENFPGALOADER: &str =
-    "/nix/store/dz38mx4rcna0f1prdh051kk27xz0zn95-openfpgaloader-1.2.0/bin/openFPGALoader";
-pub const PINNED_IVERILOG: &str =
-    "/nix/store/fvj1mg3g7ihj3sjiyv5khdms6rzhjjm5-iverilog-13.0/bin/iverilog";
-pub const PINNED_VVP: &str =
-    "/nix/store/fvj1mg3g7ihj3sjiyv5khdms6rzhjjm5-iverilog-13.0/bin/vvp";
-pub const PINNED_LIBFTDI: &str =
-    "/nix/store/93yzpp3lp62y4ack5m7cqnmdwcrlyxiz-libftdi-1.5-unstable-2023-12-21/lib/libftdi1.so.2";
-pub const PINNED_PYTHON3: &str =
-    "/nix/store/0r6k8xa2kgqyp3r4v2w7yrb80ma2iawm-python3-3.13.12/bin/python3";
+pub const DEFAULT_YOSYS_BIN: &str = "yosys";
+pub const DEFAULT_NEXTPNR_ECP5_BIN: &str = "nextpnr-ecp5";
+pub const DEFAULT_ECPPACK_BIN: &str = "ecppack";
+pub const DEFAULT_OPENFPGALOADER_BIN: &str = "openFPGALoader";
+pub const DEFAULT_IVERILOG_BIN: &str = "iverilog";
+pub const DEFAULT_VVP_BIN: &str = "vvp";
+pub const DEFAULT_LIBFTDI_SONAME: &str = "libftdi1.so.2";
+pub const DEFAULT_PYTHON3_BIN: &str = "python3";
 
 pub const FNV1A_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
 pub const FNV1A_PRIME: u64 = 0x0000_0100_0000_01b3;
@@ -338,13 +331,8 @@ fn round3(v: f64) -> f64 {
     (v * 1000.0).round() / 1000.0
 }
 
-fn resolve_tool(env_key: &str, pinned: &str) -> String {
-    if let Ok(v) = env::var(env_key) {
-        if !v.trim().is_empty() {
-            return v;
-        }
-    }
-    pinned.to_string()
+fn resolve_tool_in_repo(repo_root: &Path, env_key: &str, pin_key: &str, bin_name: &str) -> String {
+    resolve_fpga_tool(env_key, pin_key, bin_name, repo_root)
 }
 
 fn resolve_repo_root() -> PathBuf {
@@ -499,8 +487,8 @@ fn run_yosys_module_stat(
 
 pub fn run_simulate(repo_root: &Path, out_dir: &Path) -> Result<Value, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("E_MKDIR: {e}"))?;
-    let iverilog = resolve_tool("NOBLE_IVERILOG_BIN", PINNED_IVERILOG);
-    let vvp = resolve_tool("NOBLE_VVP_BIN", PINNED_VVP);
+    let iverilog = resolve_tool_in_repo(repo_root, "NOBLE_IVERILOG_BIN", "iverilog", DEFAULT_IVERILOG_BIN);
+    let vvp = resolve_tool_in_repo(repo_root, "NOBLE_VVP_BIN", "vvp", DEFAULT_VVP_BIN);
     let kernels_v = repo_root.join("tools/noble-rtl/noble_kernels_rtl.v");
     let top_v = repo_root.join("tools/noble-rtl/ulx3s_noble_bench_top.v");
     let tb_v = repo_root.join("tools/noble-rtl/tb_ulx3s_noble_bench_top.v");
@@ -565,9 +553,14 @@ pub fn run_simulate(repo_root: &Path, out_dir: &Path) -> Result<Value, String> {
 
 pub fn run_synth_pnr_pack(repo_root: &Path, out_dir: &Path) -> Result<Value, String> {
     fs::create_dir_all(out_dir).map_err(|e| format!("E_MKDIR: {e}"))?;
-    let yosys = resolve_tool("NOBLE_YOSYS_BIN", PINNED_YOSYS);
-    let nextpnr = resolve_tool("NOBLE_NEXTPNR_ECP5_BIN", PINNED_NEXTPNR_ECP5);
-    let ecppack = resolve_tool("NOBLE_ECPPACK_BIN", PINNED_ECPPACK);
+    let yosys = resolve_tool_in_repo(repo_root, "NOBLE_YOSYS_BIN", "yosys", DEFAULT_YOSYS_BIN);
+    let nextpnr = resolve_tool_in_repo(
+        repo_root,
+        "NOBLE_NEXTPNR_ECP5_BIN",
+        "nextpnr_ecp5",
+        DEFAULT_NEXTPNR_ECP5_BIN,
+    );
+    let ecppack = resolve_tool_in_repo(repo_root, "NOBLE_ECPPACK_BIN", "ecppack", DEFAULT_ECPPACK_BIN);
 
     let kernels_v = repo_root.join("tools/noble-rtl/noble_kernels_rtl.v");
     let top_v = repo_root.join("tools/noble-rtl/ulx3s_noble_bench_top.v");
@@ -879,7 +872,12 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
         .ok_or_else(|| "E_MISSING_FMAX: missing achieved_sys_clk_fmax_mhz".to_string())?;
 
     // 1. Program ULX3S Lattice ECP5 volatile SRAM ONLY (NEVER `-f`!)
-    let loader = resolve_tool("NOBLE_OPENFPGALOADER_BIN", PINNED_OPENFPGALOADER);
+    let loader = resolve_tool_in_repo(
+        repo_root,
+        "NOBLE_OPENFPGALOADER_BIN",
+        "openfpgaloader",
+        DEFAULT_OPENFPGALOADER_BIN,
+    );
     let loader_args = sram_only_loader_args(&bit_path)?;
     let t_prog = Instant::now();
     let prog = Command::new(&loader)
@@ -922,7 +920,7 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
     }
 
     let driver_req = json!({
-        "libftdi_path": resolve_tool("NOBLE_LIBFTDI_PATH", PINNED_LIBFTDI),
+        "libftdi_path": resolve_tool_in_repo(repo_root, "NOBLE_LIBFTDI_PATH", "libftdi1", DEFAULT_LIBFTDI_SONAME),
         "fnv1a_vectors": fnv_vecs.iter().map(|v| encode_hex(v)).collect::<Vec<_>>(),
         "rfc1071_vectors": rfc_vecs.iter().map(|v| encode_hex(v)).collect::<Vec<_>>(),
         "k1_vectors": k1_vecs.iter().map(|v| encode_hex(v)).collect::<Vec<_>>(),
@@ -930,7 +928,7 @@ pub fn run_live_sram_bench(repo_root: &Path, out_dir: &Path) -> Result<Value, St
         "bursts": burst_reqs,
     });
 
-    let python3 = resolve_tool("NOBLE_PYTHON3_BIN", PINNED_PYTHON3);
+    let python3 = resolve_tool_in_repo(repo_root, "NOBLE_PYTHON3_BIN", "", DEFAULT_PYTHON3_BIN);
     let driver_script = repo_root.join("tools/noble-rtl/ecp5_jtagg_driver.py");
     let mut child = Command::new(&python3)
         .arg(&driver_script)
