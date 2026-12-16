@@ -233,6 +233,658 @@ theorem ztEncodeCoreProg_length_eq_programByteLen (prog : List CoreInsn) :
       rw [← Nat.add_assoc, ih (acc + insnByteLen ins)]
   simpa [ztEncodeCoreProg, programByteLen] using haux prog 0
 
+/-! ### Exact Byte-Level `CoreInsn` Decoder & Universal Roundtrip (`[P1-27b]`) -/
+
+/-- Decode 4-bit architectural x86-64 condition-code nibble back to `CondCode`. -/
+private def ztDecodeCondCodeNib : UInt8 → Option CondCode
+  | 0x04 => some .eq
+  | 0x05 => some .ne
+  | 0x02 => some .ult
+  | 0x03 => some .uge
+  | 0x06 => some .ule
+  | 0x07 => some .ugt
+  | 0x0c => some .slt
+  | 0x0d => some .sge
+  | 0x0e => some .sle
+  | 0x0f => some .sgt
+  | _    => none
+
+private theorem ztDecodeCondCodeNib_encode (cc : CondCode) :
+    ztDecodeCondCodeNib (ztCondCodeNib cc) = some cc := by
+  cases cc <;> rfl
+
+/-- Decode 4 little-endian bytes into an unsigned 32-bit `Nat`. -/
+private def ztLe4ToNat (b0 b1 b2 b3 : UInt8) : Nat :=
+  b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216
+
+/-- Decode 8 little-endian bytes into a 64-bit `BitVec 64`. -/
+private def ztLe8ToBv64 (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : BitVec 64 :=
+  BitVec.ofNat 64 (ztLe4ToNat b0 b1 b2 b3 + ztLe4ToNat b4 b5 b6 b7 * 4294967296)
+
+/-- Exact encoding validity side-condition for `ztEncodeCoreInsn`:
+    32-bit immediates (`addImm`, `cmpImm`) and 32-bit relative jump targets (`jcc`, `jmp`)
+    fit within their architectural 32-bit x86-64 encoding fields (`< 2^32`). -/
+def ztInsnValidEnc : CoreInsn → Prop
+  | .addImm _ imm => imm.toNat < 2 ^ 32
+  | .cmpImm _ imm => imm.toNat < 2 ^ 32
+  | .jcc _ tgt    => tgt < 2 ^ 32
+  | .jmp tgt      => tgt < 2 ^ 32
+  | _             => True
+
+/-- Helper decoding the body following a REX.W prefix (`rBit = REX.R`, `bBit = REX.B`). -/
+private def ztDecodeRexW (rBit bBit : Bool) : List UInt8 → Option (CoreInsn × List UInt8)
+  | 0x89 :: modrm :: rest' =>
+    let md := modrm &&& 0xc0
+    let reg3 := (modrm >>> 3) &&& 0x07
+    let rm3 := modrm &&& 0x07
+    if md == 0xc0 then
+      match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit rm3 with
+      | some src, some dst => some (.movRR dst src, rest')
+      | _, _ => none
+    else if md == 0x00 && rm3 == 0x04 then
+      match rest' with
+      | 0x24 :: rest2 =>
+        match Gpr.ofExtLow3 bBit 0x04, Gpr.ofExtLow3 rBit reg3 with
+        | some addrReg, some valReg => some (.store64 addrReg valReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x40 && rm3 == 0x05 then
+      match rest' with
+      | 0x00 :: rest2 =>
+        match Gpr.ofExtLow3 bBit 0x05, Gpr.ofExtLow3 rBit reg3 with
+        | some addrReg, some valReg => some (.store64 addrReg valReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x00 && rm3 != 0x04 && rm3 != 0x05 then
+      match Gpr.ofExtLow3 bBit rm3, Gpr.ofExtLow3 rBit reg3 with
+      | some addrReg, some valReg => some (.store64 addrReg valReg, rest')
+      | _, _ => none
+    else none
+  | 0x8b :: modrm :: rest' =>
+    let md := modrm &&& 0xc0
+    let reg3 := (modrm >>> 3) &&& 0x07
+    let rm3 := modrm &&& 0x07
+    if md == 0x00 && rm3 == 0x04 then
+      match rest' with
+      | 0x24 :: rest2 =>
+        match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit 0x04 with
+        | some dst, some addrReg => some (.load64 dst addrReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x40 && rm3 == 0x05 then
+      match rest' with
+      | 0x00 :: rest2 =>
+        match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit 0x05 with
+        | some dst, some addrReg => some (.load64 dst addrReg, rest2)
+        | _, _ => none
+      | _ => none
+    else if md == 0x00 && rm3 != 0x04 && rm3 != 0x05 then
+      match Gpr.ofExtLow3 rBit reg3, Gpr.ofExtLow3 bBit rm3 with
+      | some dst, some addrReg => some (.load64 dst addrReg, rest')
+      | _, _ => none
+    else none
+  | 0x01 :: modrm :: rest' =>
+    if (modrm &&& 0xc0) == 0xc0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.addRR dst src, rest')
+      | _, _ => none
+    else none
+  | 0x31 :: modrm :: rest' =>
+    if (modrm &&& 0xc0) == 0xc0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.xorRR dst src, rest')
+      | _, _ => none
+    else none
+  | 0x09 :: modrm :: rest' =>
+    if (modrm &&& 0xc0) == 0xc0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.orRR dst src, rest')
+      | _, _ => none
+    else none
+  | 0x21 :: modrm :: rest' =>
+    if (modrm &&& 0xc0) == 0xc0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some src, some dst => some (.andRR dst src, rest')
+      | _, _ => none
+    else none
+  | 0x39 :: modrm :: rest' =>
+    if (modrm &&& 0xc0) == 0xc0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some rhs, some lhs => some (.cmpRR lhs rhs, rest')
+      | _, _ => none
+    else none
+  | 0x85 :: modrm :: rest' =>
+    if (modrm &&& 0xc0) == 0xc0 then
+      match Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some r1, some r2 => if r1 == r2 then some (.testSelf r1, rest') else none
+      | _, _ => none
+    else none
+  | 0x0f :: op2 :: modrm :: rest' =>
+    if (op2 &&& 0xf0) == 0x40 && (modrm &&& 0xc0) == 0xc0 then
+      match ztDecodeCondCodeNib (op2 &&& 0x0f),
+            Gpr.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07),
+            Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some cc, some dst, some src => some (.cmov cc dst src, rest')
+      | _, _, _ => none
+    else none
+  | 0x83 :: modrm :: 0x00 :: rest' =>
+    if !rBit && (modrm &&& 0xc0) == 0xc0 then
+      let ext := (modrm >>> 3) &&& 0x07
+      match Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some dst =>
+        if ext == 0x00 then some (.addImm dst 0#64, rest')
+        else if ext == 0x07 then some (.cmpImm dst 0#64, rest')
+        else none
+      | none => none
+    else none
+  | 0x81 :: modrm :: i0 :: i1 :: i2 :: i3 :: rest' =>
+    if !rBit && (modrm &&& 0xc0) == 0xc0 then
+      let ext := (modrm >>> 3) &&& 0x07
+      let imm := BitVec.ofNat 64 (ztLe4ToNat i0 i1 i2 i3)
+      if imm != 0#64 then
+        match Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+        | some dst =>
+          if ext == 0x00 then some (.addImm dst imm, rest')
+          else if ext == 0x07 then some (.cmpImm dst imm, rest')
+          else none
+        | none => none
+      else none
+    else none
+  | 0xc1 :: modrm :: k :: rest' =>
+    if !rBit && (modrm &&& 0xc0) == 0xc0 then
+      let ext := (modrm >>> 3) &&& 0x07
+      match Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some dst =>
+        if ext == 0x04 then some (.shlImm dst k, rest')
+        else if ext == 0x05 then some (.shrImm dst k, rest')
+        else if ext == 0x00 && k != 1 then some (.rolImm dst k, rest')
+        else none
+      | none => none
+    else none
+  | 0xd1 :: modrm :: rest' =>
+    if !rBit && (modrm &&& 0xc0) == 0xc0 then
+      let ext := (modrm >>> 3) &&& 0x07
+      match Gpr.ofExtLow3 bBit (modrm &&& 0x07) with
+      | some dst =>
+        if ext == 0x04 then some (.shlOneCompact dst, rest')
+        else if ext == 0x00 then some (.rolImm dst 1, rest')
+        else none
+      | none => none
+    else none
+  | op :: i0 :: i1 :: i2 :: i3 :: i4 :: i5 :: i6 :: i7 :: rest' =>
+    if !rBit && (op &&& 0xf8) == 0xb8 then
+      (Gpr.ofExtLow3 bBit (op &&& 0x07)).map fun dst =>
+        (.movImm dst (ztLe8ToBv64 i0 i1 i2 i3 i4 i5 i6 i7), rest')
+    else none
+  | _ => none
+
+/-- Real byte-level x86-64 decoder for `CoreInsn` decoding REX.W/R/B, 1- and 2-byte opcodes,
+    ModRM, SIB (`0x24` for `rsp`/`r12`), disp8 (`0x00` for `rbp`/`r13`), imm8/imm32/imm64,
+    and architectural `CondCode` nibbles. Fails closed (`none`) on any malformed/truncated/unknown
+    byte sequence. -/
+def ztDecodeCoreInsn : List UInt8 → Option (CoreInsn × List UInt8)
+  | 0xc3 :: rest => some (.ret, rest)
+  | 0xe9 :: b0 :: b1 :: b2 :: b3 :: rest =>
+    some (.jmp (ztLe4ToNat b0 b1 b2 b3), rest)
+  | 0x0f :: op2 :: b0 :: b1 :: b2 :: b3 :: rest =>
+    if (op2 &&& 0xf0) == 0x80 then
+      match ztDecodeCondCodeNib (op2 &&& 0x0f) with
+      | some cc => some (.jcc cc (ztLe4ToNat b0 b1 b2 b3), rest)
+      | none => none
+    else none
+  | 0x41 :: op :: rest =>
+    if (op &&& 0xf8) == 0x50 then
+      (Gpr.ofExtLow3 true (op &&& 0x07)).map (fun r => (.pushReg r, rest))
+    else if (op &&& 0xf8) == 0x58 then
+      (Gpr.ofExtLow3 true (op &&& 0x07)).map (fun r => (.popReg r, rest))
+    else none
+  | 0x48 :: rest => ztDecodeRexW false false rest
+  | 0x49 :: rest => ztDecodeRexW false true rest
+  | 0x4c :: rest => ztDecodeRexW true false rest
+  | 0x4d :: rest => ztDecodeRexW true true rest
+  | b0 :: rest =>
+    if (b0 &&& 0xf8) == 0x50 then
+      (Gpr.ofExtLow3 false (b0 &&& 0x07)).map (fun r => (.pushReg r, rest))
+    else if (b0 &&& 0xf8) == 0x58 then
+      (Gpr.ofExtLow3 false (b0 &&& 0x07)).map (fun r => (.popReg r, rest))
+    else none
+  | [] => none
+
+private theorem ztDecodeCoreInsn_rexW (r b : Bool) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztRexW r b :: rest) = ztDecodeRexW r b rest := by
+  cases r <;> cases b <;> rfl
+
+/-- Fuel-bounded iterative program decoder built on `ztDecodeCoreInsn`. -/
+def ztDecodeCoreProgAux : Nat → List UInt8 → Option (List CoreInsn)
+  | _, [] => some []
+  | 0, _ :: _ => none
+  | fuel + 1, bs =>
+    match ztDecodeCoreInsn bs with
+    | some (ins, rest) =>
+      match ztDecodeCoreProgAux fuel rest with
+      | some prog => some (ins :: prog)
+      | none => none
+    | none => none
+
+/-- Full program byte decoder (`List UInt8 → Option (List CoreInsn)`). -/
+def ztDecodeCoreProg (bs : List UInt8) : Option (List CoreInsn) :=
+  ztDecodeCoreProgAux bs.length bs
+
+-- Factored byte-level roundtrip helpers (strict 8 MiB `nanoda_bin`-safe)
+private theorem zt_nat_and_ff_toUInt8_toNat (n : Nat) :
+    (n &&& 0xff).toUInt8.toNat = n % 256 := by
+  have h1 : n &&& 0xff = n % 256 := by
+    change n &&& (2 ^ 8 - 1) = n % 2 ^ 8
+    exact Nat.and_two_pow_sub_one_eq_mod n 8
+  rw [h1]
+  have hlt : n % 256 < 256 := Nat.mod_lt n (by decide)
+  change (n % 256) % 256 = n % 256
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem ztLe4ToNat_encode_nat (tgt : Nat) (h : tgt < 2 ^ 32) :
+    ztLe4ToNat
+      (tgt &&& 0xff).toUInt8
+      ((tgt >>> 8) &&& 0xff).toUInt8
+      ((tgt >>> 16) &&& 0xff).toUInt8
+      ((tgt >>> 24) &&& 0xff).toUInt8 = tgt := by
+  unfold ztLe4ToNat
+  rw [zt_nat_and_ff_toUInt8_toNat, zt_nat_and_ff_toUInt8_toNat,
+      zt_nat_and_ff_toUInt8_toNat, zt_nat_and_ff_toUInt8_toNat]
+  simp only [Nat.shiftRight_eq_div_pow]
+  omega
+
+private theorem zt_bv64_shift_byte_toNat (imm : BitVec 64) (k : Nat) :
+    (imm >>> k).toNat.toUInt8.toNat = (imm.toNat / 2 ^ k) % 256 := by
+  simp only [BitVec.toNat_ushiftRight, Nat.shiftRight_eq_div_pow]
+  rfl
+
+private theorem ztLe4ToNat_encode_bv64_u32 (imm : BitVec 64) (h : imm.toNat < 2 ^ 32) :
+    BitVec.ofNat 64 (ztLe4ToNat
+      (imm >>> 0).toNat.toUInt8 (imm >>> 8).toNat.toUInt8
+      (imm >>> 16).toNat.toUInt8 (imm >>> 24).toNat.toUInt8) = imm := by
+  apply BitVec.eq_of_toNat_eq
+  unfold ztLe4ToNat
+  rw [zt_bv64_shift_byte_toNat, zt_bv64_shift_byte_toNat,
+      zt_bv64_shift_byte_toNat, zt_bv64_shift_byte_toNat]
+  simp only [BitVec.toNat_ofNat]
+  have hlt : imm.toNat < 2 ^ 64 := imm.isLt
+  omega
+
+private theorem ztLe8ToBv64_encode (imm : BitVec 64) :
+    ztLe8ToBv64
+      (imm >>> 0).toNat.toUInt8 (imm >>> 8).toNat.toUInt8
+      (imm >>> 16).toNat.toUInt8 (imm >>> 24).toNat.toUInt8
+      (imm >>> 32).toNat.toUInt8 (imm >>> 40).toNat.toUInt8
+      (imm >>> 48).toNat.toUInt8 (imm >>> 56).toNat.toUInt8 = imm := by
+  apply BitVec.eq_of_toNat_eq
+  unfold ztLe8ToBv64 ztLe4ToNat
+  rw [zt_bv64_shift_byte_toNat, zt_bv64_shift_byte_toNat,
+      zt_bv64_shift_byte_toNat, zt_bv64_shift_byte_toNat,
+      zt_bv64_shift_byte_toNat, zt_bv64_shift_byte_toNat,
+      zt_bv64_shift_byte_toNat, zt_bv64_shift_byte_toNat]
+  simp only [BitVec.toNat_ofNat]
+  have hlt : imm.toNat < 2 ^ 64 := imm.isLt
+  omega
+
+private theorem ztRexW_fields (r b : Bool) :
+    ((ztRexW r b &&& 0xfa) == 0x48) = true ∧
+    ((ztRexW r b &&& 0x04) != 0) = r ∧
+    ((ztRexW r b &&& 0x01) != 0) = b ∧
+    ((ztRexW r b &&& 0xf8) == 0x50) = false ∧
+    ((ztRexW r b &&& 0xf8) == 0x58) = false ∧
+    (ztRexW r b == 0xc3) = false ∧
+    (ztRexW r b == 0xe9) = false ∧
+    (ztRexW r b == 0x0f) = false ∧
+    (ztRexW r b == 0x41) = false := by
+  cases r <;> cases b <;> decide
+
+private theorem zt_gpr_low3_lt8 (g : Gpr) : g.low3.toNat < 8 := by
+  cases g <;> decide
+
+private theorem zt_u8_eq_ofNat_toNat (x : UInt8) : UInt8.ofNat x.toNat = x := by
+  apply UInt8.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  change x.toNat % 256 = x.toNat
+  exact Nat.mod_eq_of_lt x.toBitVec.isLt
+
+private theorem zt_u8_modrm_fields_fin :
+    ∀ (x y : Fin 8),
+      let a := UInt8.ofNat x.val
+      let b := UInt8.ofNat y.val
+      (((0xc0 : UInt8) ||| (a <<< 3) ||| b) &&& 0xc0) = 0xc0 ∧
+      ((((0xc0 : UInt8) ||| (a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+      (((0xc0 : UInt8) ||| (a <<< 3) ||| b) &&& 0x07) = b := by
+  decide
+
+private theorem zt_u8_mod00_fields_fin :
+    ∀ (x y : Fin 8),
+      let a := UInt8.ofNat x.val
+      let b := UInt8.ofNat y.val
+      (((a <<< 3) ||| b) &&& 0xc0) = 0x00 ∧
+      ((((a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+      (((a <<< 3) ||| b) &&& 0x07) = b := by
+  decide
+
+private theorem zt_u8_mod01_rm5_fields_fin :
+    ∀ (x : Fin 8),
+      let a := UInt8.ofNat x.val
+      (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0xc0) = 0x40 ∧
+      ((((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) >>> 3) &&& 0x07) = a ∧
+      (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0x07) = 0x05 := by
+  decide
+
+private theorem zt_u8_modrm_fields (a b : UInt8) (ha : a.toNat < 8) (hb : b.toNat < 8) :
+    (((0xc0 : UInt8) ||| (a <<< 3) ||| b) &&& 0xc0) = 0xc0 ∧
+    ((((0xc0 : UInt8) ||| (a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+    (((0xc0 : UInt8) ||| (a <<< 3) ||| b) &&& 0x07) = b := by
+  have h := zt_u8_modrm_fields_fin ⟨a.toNat, ha⟩ ⟨b.toNat, hb⟩
+  simpa only [zt_u8_eq_ofNat_toNat] using h
+
+private theorem zt_u8_mod00_fields (a b : UInt8) (ha : a.toNat < 8) (hb : b.toNat < 8) :
+    (((a <<< 3) ||| b) &&& 0xc0) = 0x00 ∧
+    ((((a <<< 3) ||| b) >>> 3) &&& 0x07) = a ∧
+    (((a <<< 3) ||| b) &&& 0x07) = b := by
+  have h := zt_u8_mod00_fields_fin ⟨a.toNat, ha⟩ ⟨b.toNat, hb⟩
+  simpa only [zt_u8_eq_ofNat_toNat] using h
+
+private theorem zt_u8_mod01_rm5_fields (a : UInt8) (ha : a.toNat < 8) :
+    (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0xc0) = 0x40 ∧
+    ((((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) >>> 3) &&& 0x07) = a ∧
+    (((0x40 : UInt8) ||| (a <<< 3) ||| 0x05) &&& 0x07) = 0x05 := by
+  have h := zt_u8_mod01_rm5_fields_fin ⟨a.toNat, ha⟩
+  simpa only [zt_u8_eq_ofNat_toNat] using h
+
+-- Per-family roundtrip lemmas (factored via `ztDecodeCoreInsn_rexW` so `nanoda_bin` stays strictly < 8 MiB!)
+private theorem ztDecode_movRR (dst src : Gpr) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.movRR dst src) ++ rest) = some (.movRR dst src, rest) := by
+  have hrm := zt_u8_modrm_fields src.low3 dst.low3 (zt_gpr_low3_lt8 src) (zt_gpr_low3_lt8 dst)
+  simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+    ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+    Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+
+private theorem ztDecode_aluRR_cases (ins : CoreInsn) (rest : List UInt8)
+    (h : (∃ d s, ins = .addRR d s) ∨ (∃ d s, ins = .xorRR d s) ∨ (∃ d s, ins = .orRR d s) ∨
+         (∃ d s, ins = .andRR d s) ∨ (∃ d s, ins = .cmpRR d s) ∨ (∃ r, ins = .testSelf r)) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn ins ++ rest) = some (ins, rest) := by
+  rcases h with ⟨d, s, rfl⟩ | ⟨d, s, rfl⟩ | ⟨d, s, rfl⟩ | ⟨d, s, rfl⟩ | ⟨d, s, rfl⟩ | ⟨r, rfl⟩
+  · have hrm := zt_u8_modrm_fields s.low3 d.low3 (zt_gpr_low3_lt8 s) (zt_gpr_low3_lt8 d)
+    simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+  · have hrm := zt_u8_modrm_fields s.low3 d.low3 (zt_gpr_low3_lt8 s) (zt_gpr_low3_lt8 d)
+    simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+  · have hrm := zt_u8_modrm_fields s.low3 d.low3 (zt_gpr_low3_lt8 s) (zt_gpr_low3_lt8 d)
+    simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+  · have hrm := zt_u8_modrm_fields s.low3 d.low3 (zt_gpr_low3_lt8 s) (zt_gpr_low3_lt8 d)
+    simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+  · have hrm := zt_u8_modrm_fields s.low3 d.low3 (zt_gpr_low3_lt8 s) (zt_gpr_low3_lt8 d)
+    simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+  · have hrm := zt_u8_modrm_fields r.low3 r.low3 (zt_gpr_low3_lt8 r) (zt_gpr_low3_lt8 r)
+    simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW, hrm.1, hrm.2.1, hrm.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, ↓reduceIte]
+
+private theorem ztDecode_movImm_bytes (dst : Gpr) (i0 i1 i2 i3 i4 i5 i6 i7 : UInt8) (rest : List UInt8) :
+    ztDecodeRexW false dst.isExt (((0xb8 : UInt8) ||| dst.low3) :: i0 :: i1 :: i2 :: i3 :: i4 :: i5 :: i6 :: i7 :: rest) =
+    some (.movImm dst (ztLe8ToBv64 i0 i1 i2 i3 i4 i5 i6 i7), rest) := by
+  cases dst <;> rfl
+
+private theorem ztDecode_movImm (dst : Gpr) (imm : BitVec 64) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.movImm dst imm) ++ rest) = some (.movImm dst imm, rest) := by
+  simp only [ztEncodeCoreInsn, List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW,
+    ztDecode_movImm_bytes, ztLe8ToBv64_encode]
+
+private theorem ztDecode_imm32_add_cmp (dst : Gpr) (imm : BitVec 64) (rest : List UInt8)
+    (himm : imm.toNat < 2 ^ 32) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.addImm dst imm) ++ rest) = some (.addImm dst imm, rest) ∧
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.cmpImm dst imm) ++ rest) = some (.cmpImm dst imm, rest) := by
+  have hrm0 := zt_u8_modrm_fields 0 dst.low3 (by decide) (zt_gpr_low3_lt8 dst)
+  have hrm7 := zt_u8_modrm_fields 7 dst.low3 (by decide) (zt_gpr_low3_lt8 dst)
+  have hle := ztLe4ToNat_encode_bv64_u32 imm himm
+  by_cases hz : imm = 0#64
+  · subst hz
+    constructor
+    · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+        ztDecodeCoreInsn_rexW, ztDecodeRexW, beq_self_eq_true, ↓reduceIte,
+        show (0 : UInt8) &&& 7 = 0 from rfl, hrm0.1, hrm0.2.1, hrm0.2.2,
+        Gpr.ofExtLow3_eq, Bool.not_false, Bool.true_and]
+    · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+        ztDecodeCoreInsn_rexW, ztDecodeRexW, beq_self_eq_true, ↓reduceIte,
+        show (7 : UInt8) &&& 7 = 7 from rfl, hrm7.1, hrm7.2.1, hrm7.2.2,
+        Gpr.ofExtLow3_eq, Bool.not_false, Bool.true_and]
+      rfl
+  · have hbf : (imm == 0#64) = false := beq_false_of_ne hz
+    have hbn : (imm != 0#64) = true := bne_iff_ne.mpr hz
+    constructor
+    · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+        hbf, Bool.false_eq_true, ↓reduceIte,
+        ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        show (0 : UInt8) &&& 7 = 0 from rfl, hrm0.1, hrm0.2.1, hrm0.2.2,
+        hle, hbn, Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.not_false, Bool.true_and]
+    · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+        hbf, Bool.false_eq_true, ↓reduceIte,
+        ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        show (7 : UInt8) &&& 7 = 7 from rfl, hrm7.1, hrm7.2.1, hrm7.2.2,
+        hle, hbn, Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.not_false, Bool.true_and]
+      rfl
+
+private theorem ztDecode_shifts (dst : Gpr) (k : UInt8) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.shlImm dst k) ++ rest) = some (.shlImm dst k, rest) ∧
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.shrImm dst k) ++ rest) = some (.shrImm dst k, rest) ∧
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.shlOneCompact dst) ++ rest) = some (.shlOneCompact dst, rest) ∧
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.rolImm dst k) ++ rest) = some (.rolImm dst k, rest) := by
+  have hrm0 := zt_u8_modrm_fields 0 dst.low3 (by decide) (zt_gpr_low3_lt8 dst)
+  have hrm4 := zt_u8_modrm_fields 4 dst.low3 (by decide) (zt_gpr_low3_lt8 dst)
+  have hrm5 := zt_u8_modrm_fields 5 dst.low3 (by decide) (zt_gpr_low3_lt8 dst)
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW,
+      show (4 : UInt8) &&& 7 = 4 from rfl, hrm4.1, hrm4.2.1, hrm4.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.not_false, Bool.true_and, ↓reduceIte]
+  · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW,
+      show (5 : UInt8) &&& 7 = 5 from rfl, hrm5.1, hrm5.2.1, hrm5.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.not_false, Bool.true_and, ↓reduceIte]
+    rfl
+  · simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+      ztDecodeCoreInsn_rexW, ztDecodeRexW,
+      show (4 : UInt8) &&& 7 = 4 from rfl, hrm4.1, hrm4.2.1, hrm4.2.2,
+      Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.not_false, Bool.true_and, ↓reduceIte]
+  · by_cases hk : k = 1
+    · subst hk
+      simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+        ztDecodeCoreInsn_rexW, ztDecodeRexW, beq_self_eq_true, ↓reduceIte,
+        show (0 : UInt8) &&& 7 = 0 from rfl, hrm0.1, hrm0.2.1, hrm0.2.2,
+        Gpr.ofExtLow3_eq, Bool.not_false, Bool.true_and]
+      rfl
+    · have hkf : (k == 1) = false := beq_false_of_ne hk
+      have hkn : (k != 1) = true := bne_iff_ne.mpr hk
+      simp only [ztEncodeCoreInsn, ztModRMExt, List.cons_append, List.nil_append,
+        hkf, Bool.false_eq_true, ↓reduceIte,
+        ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        show (0 : UInt8) &&& 7 = 0 from rfl, hrm0.1, hrm0.2.1, hrm0.2.2,
+        hkn, Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.not_false, Bool.true_and]
+      rfl
+
+private theorem ztDecode_cmov (cc : CondCode) (dst src : Gpr) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.cmov cc dst src) ++ rest) = some (.cmov cc dst src, rest) := by
+  have hrm := zt_u8_modrm_fields dst.low3 src.low3 (zt_gpr_low3_lt8 dst) (zt_gpr_low3_lt8 src)
+  have hcc1 : (((0x40 : UInt8) ||| ztCondCodeNib cc) &&& 0xf0) = 0x40 := by cases cc <;> rfl
+  have hcc2 : (((0x40 : UInt8) ||| ztCondCodeNib cc) &&& 0x0f) = ztCondCodeNib cc := by cases cc <;> rfl
+  simp only [ztEncodeCoreInsn, ztModRMReg, List.cons_append, List.nil_append,
+    ztDecodeCoreInsn_rexW, ztDecodeRexW, hcc1, hcc2, ztDecodeCondCodeNib_encode,
+    hrm.1, hrm.2.1, hrm.2.2, Gpr.ofExtLow3_eq, beq_self_eq_true, Bool.and_self, ↓reduceIte]
+
+private theorem ztDecode_jcc_jmp (cc : CondCode) (tgt : Nat) (rest : List UInt8)
+    (htgt : tgt < 2 ^ 32) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.jcc cc tgt) ++ rest) = some (.jcc cc tgt, rest) ∧
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.jmp tgt) ++ rest) = some (.jmp tgt, rest) := by
+  have hcc1 : (((0x80 : UInt8) ||| ztCondCodeNib cc) &&& 0xf0) = 0x80 := by cases cc <;> rfl
+  have hcc2 : (((0x80 : UInt8) ||| ztCondCodeNib cc) &&& 0x0f) = ztCondCodeNib cc := by cases cc <;> rfl
+  have hle := ztLe4ToNat_encode_nat tgt htgt
+  constructor
+  · simp only [ztEncodeCoreInsn, List.cons_append, List.nil_append, ztDecodeCoreInsn,
+      hcc1, hcc2, ztDecodeCondCodeNib_encode, hle, beq_self_eq_true, ↓reduceIte]
+  · simp only [ztEncodeCoreInsn, List.cons_append, List.nil_append, ztDecodeCoreInsn, hle]
+
+private theorem ztDecode_load64 (dst addrReg : Gpr) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.load64 dst addrReg) ++ rest) = some (.load64 dst addrReg, rest) := by
+  have h00_4 := zt_u8_mod00_fields dst.low3 0x04 (zt_gpr_low3_lt8 dst) (by decide)
+  have h01_5 := zt_u8_mod01_rm5_fields dst.low3 (zt_gpr_low3_lt8 dst)
+  have h00_a := zt_u8_mod00_fields dst.low3 addrReg.low3 (zt_gpr_low3_lt8 dst) (zt_gpr_low3_lt8 addrReg)
+  by_cases h4 : addrReg.low3 = 4
+  · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h4] at h2
+    simp only [ztEncodeCoreInsn, h4, beq_self_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW, ztDecodeRexW,
+      h00_4.1, h00_4.2.1, h00_4.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+  · have h4f : (addrReg.low3 == 4) = false := beq_false_of_ne h4
+    by_cases h5 : addrReg.low3 = 5
+    · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h5] at h2
+      simp only [ztEncodeCoreInsn, h5, show ((5 : UInt8) == 4) = false from rfl,
+        beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        h01_5.1, h01_5.2.1, h01_5.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+      rfl
+    · have h5f : (addrReg.low3 == 5) = false := beq_false_of_ne h5
+      have h4n : (addrReg.low3 != 4) = true := bne_iff_ne.mpr h4
+      have h5n : (addrReg.low3 != 5) = true := bne_iff_ne.mpr h5
+      simp only [ztEncodeCoreInsn, h4f, h5f, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        h00_a.1, h00_a.2.1, h00_a.2.2, h4n, h5n, Gpr.ofExtLow3_eq,
+        beq_self_eq_true, Bool.and_false, Bool.and_true]
+
+private theorem ztDecode_store64 (addrReg valReg : Gpr) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.store64 addrReg valReg) ++ rest) = some (.store64 addrReg valReg, rest) := by
+  have h00_4 := zt_u8_mod00_fields valReg.low3 0x04 (zt_gpr_low3_lt8 valReg) (by decide)
+  have h01_5 := zt_u8_mod01_rm5_fields valReg.low3 (zt_gpr_low3_lt8 valReg)
+  have h00_a := zt_u8_mod00_fields valReg.low3 addrReg.low3 (zt_gpr_low3_lt8 valReg) (zt_gpr_low3_lt8 addrReg)
+  by_cases h4 : addrReg.low3 = 4
+  · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h4] at h2
+    simp only [ztEncodeCoreInsn, h4, beq_self_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW, ztDecodeRexW,
+      h00_4.1, h00_4.2.1, h00_4.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+    rfl
+  · have h4f : (addrReg.low3 == 4) = false := beq_false_of_ne h4
+    by_cases h5 : addrReg.low3 = 5
+    · have h2 := Gpr.ofExtLow3_eq addrReg; rw [h5] at h2
+      simp only [ztEncodeCoreInsn, h5, show ((5 : UInt8) == 4) = false from rfl,
+        beq_self_eq_true, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        h01_5.1, h01_5.2.1, h01_5.2.2, Gpr.ofExtLow3_eq, h2, Bool.and_self]
+      rfl
+    · have h5f : (addrReg.low3 == 5) = false := beq_false_of_ne h5
+      have h4n : (addrReg.low3 != 4) = true := bne_iff_ne.mpr h4
+      have h5n : (addrReg.low3 != 5) = true := bne_iff_ne.mpr h5
+      simp only [ztEncodeCoreInsn, h4f, h5f, Bool.false_eq_true, ↓reduceIte,
+        List.cons_append, List.nil_append, ztDecodeCoreInsn_rexW, ztDecodeRexW,
+        h00_a.1, h00_a.2.1, h00_a.2.2, h4n, h5n, Gpr.ofExtLow3_eq,
+        beq_self_eq_true, Bool.and_false, Bool.and_true]
+      rfl
+
+private theorem ztDecode_push_pop (r : Gpr) (rest : List UInt8) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.pushReg r) ++ rest) = some (.pushReg r, rest) ∧
+    ztDecodeCoreInsn (ztEncodeCoreInsn (.popReg r) ++ rest) = some (.popReg r, rest) := by
+  cases r <;> exact ⟨rfl, rfl⟩
+
+/-- **Universal Single-Instruction Byte Roundtrip (`ztDecodeCoreInsn_encode_roundtrip`, `[P1-27b]`):**
+    For EVERY `insn : CoreInsn` satisfying `ztInsnValidEnc insn` and ANY trailing bytes `rest`,
+    `ztDecodeCoreInsn (ztEncodeCoreInsn insn ++ rest) = some (insn, rest)`. -/
+theorem ztDecodeCoreInsn_encode_roundtrip (insn : CoreInsn) (rest : List UInt8)
+    (hvalid : ztInsnValidEnc insn) :
+    ztDecodeCoreInsn (ztEncodeCoreInsn insn ++ rest) = some (insn, rest) := by
+  cases insn with
+  | movRR dst src => exact ztDecode_movRR dst src rest
+  | movImm dst imm => exact ztDecode_movImm dst imm rest
+  | addRR dst src => exact ztDecode_aluRR_cases _ rest (Or.inl ⟨dst, src, rfl⟩)
+  | addImm dst imm => exact (ztDecode_imm32_add_cmp dst imm rest hvalid).1
+  | xorRR dst src => exact ztDecode_aluRR_cases _ rest (Or.inr (Or.inl ⟨dst, src, rfl⟩))
+  | orRR dst src => exact ztDecode_aluRR_cases _ rest (Or.inr (Or.inr (Or.inl ⟨dst, src, rfl⟩)))
+  | andRR dst src => exact ztDecode_aluRR_cases _ rest (Or.inr (Or.inr (Or.inr (Or.inl ⟨dst, src, rfl⟩))))
+  | shlImm dst k => exact (ztDecode_shifts dst k rest).1
+  | shrImm dst k => exact (ztDecode_shifts dst k rest).2.1
+  | shlOneCompact dst => exact (ztDecode_shifts dst 0 rest).2.2.1
+  | rolImm dst k => exact (ztDecode_shifts dst k rest).2.2.2
+  | cmpRR lhs rhs => exact ztDecode_aluRR_cases _ rest (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨lhs, rhs, rfl⟩)))))
+  | cmpImm lhs imm => exact (ztDecode_imm32_add_cmp lhs imm rest hvalid).2
+  | testSelf reg => exact ztDecode_aluRR_cases _ rest (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr ⟨reg, rfl⟩)))))
+  | cmov cc dst src => exact ztDecode_cmov cc dst src rest
+  | jcc cc tgt => exact (ztDecode_jcc_jmp cc tgt rest hvalid).1
+  | jmp tgt => exact (ztDecode_jcc_jmp .eq tgt rest hvalid).2
+  | load64 dst addrReg => exact ztDecode_load64 dst addrReg rest
+  | store64 addrReg valReg => exact ztDecode_store64 addrReg valReg rest
+  | pushReg r => exact (ztDecode_push_pop r rest).1
+  | popReg r => exact (ztDecode_push_pop r rest).2
+  | ret => rfl
+
+private theorem ztEncodeCoreInsn_length_pos (ins : CoreInsn) :
+    0 < (ztEncodeCoreInsn ins).length := by
+  rw [ztEncodeCoreInsn_len]
+  cases ins <;> simp only [insnByteLen] <;> (try split) <;> (try split) <;> decide
+
+private theorem ztEncodeCoreProg_length_ge (prog : List CoreInsn) :
+    prog.length ≤ (ztEncodeCoreProg prog).length := by
+  induction prog with
+  | nil => exact Nat.le_refl 0
+  | cons ins rest ih =>
+    simp only [ztEncodeCoreProg, List.flatMap_cons, List.length_append, List.length_cons] at ih ⊢
+    have hpos := ztEncodeCoreInsn_length_pos ins
+    omega
+
+private theorem ztDecodeCoreProgAux_encode_roundtrip :
+    ∀ (prog : List CoreInsn) (fuel : Nat),
+      prog.length ≤ fuel →
+      (∀ ins ∈ prog, ztInsnValidEnc ins) →
+      ztDecodeCoreProgAux fuel (ztEncodeCoreProg prog) = some prog
+  | [], fuel, _, _ => by cases fuel <;> rfl
+  | ins :: rest, 0, hle, _ => by simp at hle
+  | ins :: rest, fuel + 1, hle, hvalid => by
+    have hpos := ztEncodeCoreInsn_length_pos ins
+    have hne : ztEncodeCoreInsn ins ++ ztEncodeCoreProg rest ≠ [] := by
+      intro hnil
+      have hlen := congrArg List.length hnil
+      rw [List.length_append, List.length_nil] at hlen
+      omega
+    have hdec := ztDecodeCoreInsn_encode_roundtrip ins (ztEncodeCoreProg rest)
+      (hvalid ins (List.mem_cons_self ..))
+    have hrestValid : ∀ x ∈ rest, ztInsnValidEnc x := fun x hx =>
+      hvalid x (List.mem_cons_of_mem ins hx)
+    have ih := ztDecodeCoreProgAux_encode_roundtrip rest fuel (by simp at hle; omega) hrestValid
+    cases hbytes : ztEncodeCoreInsn ins ++ ztEncodeCoreProg rest with
+    | nil => exact absurd hbytes hne
+    | cons b bs =>
+      have hdec' : ztDecodeCoreInsn (b :: bs) = some (ins, ztEncodeCoreProg rest) := by
+        rw [← hbytes]; exact hdec
+      change ztDecodeCoreProgAux (fuel + 1) (ztEncodeCoreInsn ins ++ ztEncodeCoreProg rest) = some (ins :: rest)
+      rw [hbytes]
+      simp only [ztDecodeCoreProgAux, hdec', ih]
+
+/-- **Universal Full-Program Byte Roundtrip (`ztDecodeCoreProg_encode_roundtrip`, `[P1-27b]`):**
+    For EVERY `prog : List CoreInsn` whose instructions satisfy `ztInsnValidEnc`,
+    `ztDecodeCoreProg (ztEncodeCoreProg prog) = some prog`. -/
+theorem ztDecodeCoreProg_encode_roundtrip (prog : List CoreInsn)
+    (hvalid : ∀ ins ∈ prog, ztInsnValidEnc ins) :
+    ztDecodeCoreProg (ztEncodeCoreProg prog) = some prog :=
+  ztDecodeCoreProgAux_encode_roundtrip prog (ztEncodeCoreProg prog).length
+    (ztEncodeCoreProg_length_ge prog) hvalid
+
+/-- Fail-closed negative control for `ztDecodeCoreInsn` / `ztDecodeCoreProg`:
+    trap byte `0xCC`, unknown opcode `0xFF`, and truncated `jcc` (`0x0F 0x84 0x01`) ALL decode
+    to `none`. -/
+theorem neg_zt_decode_invalid_bytes_none :
+    ztDecodeCoreInsn [0xcc] = none ∧
+    ztDecodeCoreInsn [0xff] = none ∧
+    ztDecodeCoreInsn [0x0f, 0x84, 0x01] = none ∧
+    ztDecodeCoreProg [0x48, 0x89, 0xf8, 0xcc] = none :=
+  ⟨rfl, rfl, rfl, rfl⟩
+
 /-- 4-layer content-addressed identity matching Noble's decoupled BLAKE3 hierarchy:
 - `specId`: target/ISA-agnostic frozen mathematical specification identity
 - `contractId`: portable contract identity (types, ownership, capabilities, sparse grades)
@@ -1550,23 +2202,16 @@ def ztSampleLeakageContract : CalleeLeakageContract where
   retSecrecy := .Secret
   outMemSecrecy := .Public
 
-/-- Exact instruction-derived leakage trace observer over the three verified programs' encoded bytes. -/
+/-- Exact instruction-derived leakage trace observer decoding `lc.calleeBytes` via the real
+    byte-level x86-64 decoder `ztDecodeCoreProg` and executing `execLogged` on the decoded
+    instruction stream (ZERO hardcoded byte-equality dispatch!). -/
 def ztSampleCalleeTrace (lc : RALinkedCallee) (cInit : MemAbiInitState) : List CtLeakEvent :=
-  let st0 := ztRtStateOfAbi cInit
-  if lc.calleeBytes == ztEncodeCoreProg sampleOrigProg then
-    match execLogged sampleOrigProg 12 st0 with
+  match ztDecodeCoreProg lc.calleeBytes with
+  | some prog =>
+    match execLogged prog 12 (ztRtStateOfAbi cInit) with
     | some (_, tr) => ztRtTraceToCtTrace tr
     | none => []
-  else if lc.calleeBytes == ztEncodeCoreProg ztSampleMidProg then
-    match execLogged ztSampleMidProg 12 st0 with
-    | some (_, tr) => ztRtTraceToCtTrace tr
-    | none => []
-  else if lc.calleeBytes == ztEncodeCoreProg sampleOptProg then
-    match execLogged sampleOptProg 12 st0 with
-    | some (_, tr) => ztRtTraceToCtTrace tr
-    | none => []
-  else
-    []
+  | none => []
 
 def ztSampleObserver : ObserverModel :=
   mkFullCtObserver ztSampleCalleeTrace
@@ -1872,6 +2517,36 @@ def ztStrictSamplePolicy : ZtFrozenSlotPolicy where
   obsNameMatch     := rfl
   contractStackOk  := by decide
 
+private theorem ztSampleOrig_validEnc : ∀ ins ∈ sampleOrigProg, ztInsnValidEnc ins := by
+  intro ins hins
+  simp only [sampleOrigProg, List.mem_cons, List.not_mem_nil, or_false] at hins
+  rcases hins with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [ztInsnValidEnc]
+
+private theorem ztSampleMid_validEnc : ∀ ins ∈ ztSampleMidProg, ztInsnValidEnc ins := by
+  intro ins hins
+  simp only [ztSampleMidProg, List.mem_cons, List.not_mem_nil, or_false] at hins
+  rcases hins with rfl | rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [ztInsnValidEnc]
+
+private theorem ztSampleOpt_validEnc : ∀ ins ∈ sampleOptProg, ztInsnValidEnc ins := by
+  intro ins hins
+  simp only [sampleOptProg, List.mem_cons, List.not_mem_nil, or_false] at hins
+  rcases hins with rfl | rfl | rfl | rfl | rfl | rfl <;>
+    simp [ztInsnValidEnc]
+
+private theorem ztDecode_sampleOrig :
+    ztDecodeCoreProg (ztEncodeCoreProg sampleOrigProg) = some sampleOrigProg :=
+  ztDecodeCoreProg_encode_roundtrip sampleOrigProg ztSampleOrig_validEnc
+
+private theorem ztDecode_sampleMid :
+    ztDecodeCoreProg (ztEncodeCoreProg ztSampleMidProg) = some ztSampleMidProg :=
+  ztDecodeCoreProg_encode_roundtrip ztSampleMidProg ztSampleMid_validEnc
+
+private theorem ztDecode_sampleOpt :
+    ztDecodeCoreProg (ztEncodeCoreProg sampleOptProg) = some sampleOptProg :=
+  ztDecodeCoreProg_encode_roundtrip sampleOptProg ztSampleOpt_validEnc
+
 private theorem ztOrig_ct_holds (targetOff : Nat) :
     CalleeLeakageContractHolds ztSampleObserver
       (mkZtCoreInclusiveCallee sampleOrigProg 10 targetOff).callee ztSampleLeakageContract := by
@@ -1884,19 +2559,7 @@ private theorem ztOrig_ct_holds (targetOff : Nat) :
   have hm2 := execLogged_fuel_mono (show 10 ≤ 12 by decide) hl2
   have htr : tr1 = tr2 := validateOptimizedCt_sound ztSampleOrig_ct_strict hpi hm1 hm2
   simp [ztSampleObserver, mkFullCtObserver, ztSampleCalleeTrace, mkZtCoreInclusiveCallee,
-    hm1, hm2, htr]
-
-private theorem ztMid_ne_orig_bytes :
-    (ztEncodeCoreProg ztSampleMidProg == ztEncodeCoreProg sampleOrigProg) = false := by
-  decide
-
-private theorem ztOpt_ne_orig_bytes :
-    (ztEncodeCoreProg sampleOptProg == ztEncodeCoreProg sampleOrigProg) = false := by
-  decide
-
-private theorem ztOpt_ne_mid_bytes :
-    (ztEncodeCoreProg sampleOptProg == ztEncodeCoreProg ztSampleMidProg) = false := by
-  decide
+    ztDecode_sampleOrig, hm1, hm2, htr]
 
 private theorem ztMid_ct_holds (targetOff : Nat) :
     CalleeLeakageContractHolds ztSampleObserver
@@ -1910,7 +2573,7 @@ private theorem ztMid_ct_holds (targetOff : Nat) :
   have hm2 := execLogged_fuel_mono (show 7 ≤ 12 by decide) hl2
   have htr : tr1 = tr2 := validateOptimizedCt_sound ztSampleMid_ct_strict hpi hm1 hm2
   simp [ztSampleObserver, mkFullCtObserver, ztSampleCalleeTrace, mkZtCoreInclusiveCallee,
-    ztMid_ne_orig_bytes, hm1, hm2, htr]
+    ztDecode_sampleMid, hm1, hm2, htr]
 
 private theorem ztOpt_ct_holds (targetOff : Nat) :
     CalleeLeakageContractHolds ztSampleObserver
@@ -1924,7 +2587,7 @@ private theorem ztOpt_ct_holds (targetOff : Nat) :
   have hm2 := execLogged_fuel_mono (show 6 ≤ 12 by decide) hl2
   have htr : tr1 = tr2 := validateOptimizedCt_sound ztSampleOpt_ct_strict hpi hm1 hm2
   simp [ztSampleObserver, mkFullCtObserver, ztSampleCalleeTrace, mkZtCoreInclusiveCallee,
-    ztOpt_ne_orig_bytes, ztOpt_ne_mid_bytes, hm1, hm2, htr]
+    ztDecode_sampleOpt, hm1, hm2, htr]
 
 /-- Initial verified slot state `ztSampleSlot0` (`sampleOrigProg`, `10` insns, `35` bytes,
 `provenBound = 10`, `provenStackBytes = 0`). -/
@@ -2714,6 +3377,31 @@ theorem zt_auto_opt_nonvacuous :
     inst3_callee_bridge_certified.1, ztBridgeInst3Provenance.inBridge,
     zt_sampleOpt_concrete_exec⟩
 
+/-- **Concrete E2E Real-Decode Execution Theorem (`zt_sample_callees_decode_roundtrip`, `[P1-27b]`):**
+Proves that ALL three auto-optimization wave artifacts (`ztSampleSlot0`, `ztSampleSlot1`,
+`ztSampleSlot2`) decode via `ztDecodeCoreProg` directly from raw x86-64 machine bytes back
+to `sampleOrigProg`, `ztSampleMidProg`, and `sampleOptProg`, AND that `ztSampleCalleeTrace`
+executes the byte-decoded instruction stream cleanly on arbitrary `cInit`! -/
+theorem zt_sample_callees_decode_roundtrip (cInit : MemAbiInitState) :
+    ztDecodeCoreProg ztSampleSlot0.artifactBytes = some sampleOrigProg ∧
+    ztDecodeCoreProg ztSampleSlot1.artifactBytes = some ztSampleMidProg ∧
+    ztDecodeCoreProg ztSampleSlot2.artifactBytes = some sampleOptProg ∧
+    (∃ sf tr,
+      execLogged sampleOptProg 12 (ztRtStateOfAbi cInit) = some (sf, tr) ∧
+      sf.regs .rax = ztSampleSpecRet cInit.rdi cInit.rsi ∧
+      ztSampleCalleeTrace ztSampleSlot2.inclusiveCallee.callee cInit = ztRtTraceToCtTrace tr) := by
+  have hb1 : ztSampleSlot1.artifactBytes = ztEncodeCoreProg ztSampleMidProg := by
+    rw [ztSampleSlot1_eq]; rfl
+  have hb2 : ztSampleSlot2.artifactBytes = ztEncodeCoreProg sampleOptProg := by
+    rw [ztSampleSlot2_eq]; rfl
+  have hcal2 : ztSampleSlot2.inclusiveCallee.callee.calleeBytes = ztEncodeCoreProg sampleOptProg := by
+    rw [ztSampleSlot2_eq]; rfl
+  obtain ⟨sf, tr, hlog6, hrax, _⟩ := execLogged_sampleOpt cInit
+  have hlog12 := execLogged_fuel_mono (show 6 ≤ 12 by decide) hlog6
+  refine ⟨ztDecode_sampleOrig, by rw [hb1]; exact ztDecode_sampleMid,
+    by rw [hb2]; exact ztDecode_sampleOpt, sf, tr, hlog12, hrax, ?_⟩
+  simp [ztSampleCalleeTrace, hcal2, ztDecode_sampleOpt, hlog12]
+
 end NobleZeroTrustAutoOpt
 
 #print axioms NobleZeroTrustAutoOpt.ztTamperFirstBit_ne
@@ -2727,6 +3415,9 @@ end NobleZeroTrustAutoOpt
 #print axioms NobleZeroTrustAutoOpt.auto_opt_channel_trace_invariant
 #print axioms NobleZeroTrustAutoOpt.auto_opt_preserves_caller_without_reproof
 #print axioms NobleZeroTrustAutoOpt.ztEncodeCoreProg_length_eq_programByteLen
+#print axioms NobleZeroTrustAutoOpt.ztDecodeCoreInsn_encode_roundtrip
+#print axioms NobleZeroTrustAutoOpt.ztDecodeCoreProg_encode_roundtrip
+#print axioms NobleZeroTrustAutoOpt.neg_zt_decode_invalid_bytes_none
 #print axioms NobleZeroTrustAutoOpt.ztSampleSlot0_valid
 #print axioms NobleZeroTrustAutoOpt.zt_concrete_rewrite_auto_opt_sequence
 #print axioms NobleZeroTrustAutoOpt.neg_zt_secret_branch_rejected
@@ -2735,3 +3426,4 @@ end NobleZeroTrustAutoOpt
 #print axioms NobleZeroTrustAutoOpt.neg_zt_rewrite_encoding_mismatch_rejected
 #print axioms NobleZeroTrustAutoOpt.neg_zt_stack_budget_exceeded_rejected
 #print axioms NobleZeroTrustAutoOpt.zt_auto_opt_nonvacuous
+#print axioms NobleZeroTrustAutoOpt.zt_sample_callees_decode_roundtrip

@@ -1234,6 +1234,332 @@ theorem a64_fnv1a_legacy_ldr64_faults_on_1byte_guard (init : A64AbiInit) :
     BitVec.toNat_ofNat, Nat.zero_mod, hdec, stepInstrA64Auth, readRegSp_1,
     show init.regs regX1 = ptr from rfl, hzero, hcr]
 
+/-! ## 6. Complete `execA64AbiAuth` + Guard-Page-Safe `MemAuth` Proofs for ALL 5 ARM64 Kernels (`[P1-27a]`) -/
+
+/-- Strict `PROT_NONE` memory authority denying EVERY read and write across the entire 64-bit
+    address space (0 readable bytes, 0 writable bytes). -/
+def a64MemAuthDenyAll : MemAuth :=
+  { canRead := fun _ => false, canWrite := fun _ => false }
+
+/-- Zero-length `MemReadableRange` / `MemWritableRange` trivially holds for ANY `MemAuth`
+    (including `a64MemAuthDenyAll` where every page is `PROT_NONE`). -/
+theorem memReadableRange_zero (auth : MemAuth) (base : BitVec 64) :
+    MemReadableRange auth base 0 :=
+  fun _ hk => absurd hk (Nat.not_lt_zero _)
+
+theorem memWritableRange_zero (auth : MemAuth) (base : BitVec 64) :
+    MemWritableRange auth base 0 :=
+  fun _ hk => absurd hk (Nat.not_lt_zero _)
+
+/-- Returns `true` iff a decoded ARM64 instruction performs ZERO memory reads or writes
+    (neither `.ldrbU8`, `.ldrU64`, nor `.strU64`). -/
+def instrNoMem : A64Instr → Bool
+  | .ldrbU8 _ _ _ => false
+  | .ldrU64 _ _ _ => false
+  | .strU64 _ _ _ => false
+  | _ => true
+
+/-- Semantic zero-memory-access property over raw ARM64 machine bytes. -/
+def bytesNoMem (bytes : List UInt8) : Prop :=
+  ∀ (off : Nat) (instr : A64Instr),
+    fetchDecodeA64 bytes off = some instr → instrNoMem instr = true
+
+/-- Executable static check verifying that every 4-byte aligned instruction in `bytes`
+    performs ZERO memory accesses. -/
+def checkBytesNoMemB (bytes : List UInt8) : Bool :=
+  (List.range (bytes.length / 4)).all fun idx =>
+    match fetchDecodeA64 bytes (idx * 4) with
+    | some instr => instrNoMem instr
+    | none => true
+
+private theorem stepInstrA64Auth_eq_of_noMem (auth : MemAuth) (st : A64State) (instr : A64Instr)
+    (hnm : instrNoMem instr = true) :
+    stepInstrA64Auth auth st instr = stepInstrA64 st instr := by
+  cases instr <;> simp [instrNoMem, stepInstrA64Auth] at hnm ⊢
+
+private theorem fetchDecodeA64_some_idx {bytes : List UInt8} {off : Nat} {instr : A64Instr}
+    (hdec : fetchDecodeA64 bytes off = some instr) :
+    off % 4 = 0 ∧ off / 4 < bytes.length / 4 ∧ (off / 4) * 4 = off := by
+  unfold fetchDecodeA64 fetchWord32Le at hdec
+  by_cases hmod : off % 4 = 0
+  · simp only [hmod, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte] at hdec
+    cases h0 : bytes[off]? with
+    | none => simp [h0] at hdec
+    | some b0 =>
+      cases h1 : bytes[off + 1]? with
+      | none => simp [h0, h1] at hdec
+      | some b1 =>
+        cases h2 : bytes[off + 2]? with
+        | none => simp [h0, h1, h2] at hdec
+        | some b2 =>
+          cases h3 : bytes[off + 3]? with
+          | none => simp [h0, h1, h2, h3] at hdec
+          | some b3 =>
+            have hlt : off + 3 < bytes.length :=
+              match Nat.lt_or_ge (off + 3) bytes.length with
+              | .inl h => h
+              | .inr hge => by
+                have hnone : bytes[off + 3]? = none := List.getElem?_eq_none hge
+                rw [hnone] at h3
+                cases h3
+            exact ⟨hmod, by omega, by omega⟩
+  · have hbne : (off % 4 != 0) = true := bne_iff_ne.mpr hmod
+    simp [hbne] at hdec
+
+private theorem bytesNoMem_of_checkBytesNoMemB {bytes : List UInt8}
+    (hcheck : checkBytesNoMemB bytes = true) :
+    bytesNoMem bytes := by
+  intro off instr hdec
+  obtain ⟨_, hidxLt, hmul⟩ := fetchDecodeA64_some_idx hdec
+  have hall := List.all_eq_true.mp hcheck (off / 4) (List.mem_range.mpr hidxLt)
+  rw [hmul, hdec] at hall
+  exact hall
+
+private theorem stepOneA64Auth_eq_of_bytesNoMem (auth : MemAuth) (bytes : List UInt8)
+    (hnm : bytesNoMem bytes) (st : A64State) :
+    stepOneA64Auth auth bytes st = stepOneA64 bytes st := by
+  unfold stepOneA64Auth stepOneA64
+  by_cases hh : st.halted = true
+  · simp [hh]
+  · simp only [hh, Bool.false_eq_true, ↓reduceIte]
+    cases hdec : fetchDecodeA64 bytes st.pc.toNat with
+    | none => rfl
+    | some instr =>
+      exact stepInstrA64Auth_eq_of_noMem auth st instr (hnm st.pc.toNat instr hdec)
+
+private theorem execA64Auth_eq_of_bytesNoMem (auth : MemAuth) (bytes : List UInt8)
+    (hnm : bytesNoMem bytes) :
+    ∀ (fuel : Nat) (st : A64State),
+      execA64Auth auth bytes fuel st = execA64 bytes fuel st
+  | 0, _ => rfl
+  | fuel + 1, st => by
+      unfold execA64Auth execA64
+      by_cases hh : st.halted = true
+      · simp [hh]
+      · simp only [hh, Bool.false_eq_true, ↓reduceIte,
+          stepOneA64Auth_eq_of_bytesNoMem auth bytes hnm st]
+        cases stepOneA64 bytes st with
+        | none => rfl
+        | some st' => exact execA64Auth_eq_of_bytesNoMem auth bytes hnm fuel st'
+
+/-- Master zero-memory `execA64AbiAuth` lifting lemma: any ARM64 machine-byte program satisfying
+    `bytesNoMem` agrees identically between `execA64AbiAuth auth` and `execA64Abi` for
+    EVERY `auth : MemAuth` (including `a64MemAuthDenyAll`, 0 readable / 0 writable bytes). -/
+theorem execA64AbiAuth_eq_of_bytesNoMem (auth : MemAuth) (bytes : List UInt8)
+    (hnm : bytesNoMem bytes) (fuel : Nat) (init : A64AbiInit) :
+    execA64AbiAuth auth bytes fuel init = execA64Abi bytes fuel init :=
+  execA64Auth_eq_of_bytesNoMem auth bytes hnm fuel (initA64State init)
+
+/-- Executable corollary of `execA64AbiAuth_eq_of_bytesNoMem` via `checkBytesNoMemB`. -/
+theorem execA64AbiAuth_eq_of_checkBytesNoMemB (auth : MemAuth) (bytes : List UInt8)
+    (hcheck : checkBytesNoMemB bytes = true) (fuel : Nat) (init : A64AbiInit) :
+    execA64AbiAuth auth bytes fuel init = execA64Abi bytes fuel init :=
+  execA64AbiAuth_eq_of_bytesNoMem auth bytes (bytesNoMem_of_checkBytesNoMemB hcheck) fuel init
+
+private theorem cap_attenuate_noMem : checkBytesNoMemB a64_cap_attenuate_bytes = true := rfl
+private theorem mesh_delegate_noMem : checkBytesNoMemB a64_mesh_delegate_bytes = true := rfl
+private theorem sip_subsumption_noMem : checkBytesNoMemB a64_sip_subsumption_bytes = true := rfl
+
+private theorem wordsToLeBytes_length (ws : List UInt32) :
+    (wordsToLeBytes ws).length = ws.length * 4 := by
+  induction ws with
+  | nil => rfl
+  | cons w rest ih =>
+    simp only [wordsToLeBytes, List.length_append, List.length_cons, ih]
+    have h4 : (word32ToLeBytes w).length = 4 := rfl
+    rw [h4]
+    omega
+
+/-- Factored `bytesNoMem` proof for the 33-word `a64_chacha20_quarter_round_bytes` reusing
+    `qr_dec_0 .. qr_dec_128` directly (strict 8 MiB `nanoda_bin`-safe!). -/
+private theorem chacha20_qr_bytesNoMem : bytesNoMem a64_chacha20_quarter_round_bytes := by
+  intro off instr hdec
+  obtain ⟨_, hidxLt, hmul⟩ := fetchDecodeA64_some_idx hdec
+  have hlen : a64_chacha20_quarter_round_bytes.length / 4 = 33 := by
+    unfold a64_chacha20_quarter_round_bytes
+    rw [wordsToLeBytes_length]
+    rfl
+  rw [hlen] at hidxLt
+  have h1 : off = (off / 4) * 4 := hmul.symm
+  rw [h1] at hdec
+  match hq : off / 4 with
+  | 0  => rw [hq] at hdec; rw [qr_dec_0] at hdec; cases hdec; rfl
+  | 1  => rw [hq] at hdec; rw [qr_dec_4] at hdec; cases hdec; rfl
+  | 2  => rw [hq] at hdec; rw [qr_dec_8] at hdec; cases hdec; rfl
+  | 3  => rw [hq] at hdec; rw [qr_dec_12] at hdec; cases hdec; rfl
+  | 4  => rw [hq] at hdec; rw [qr_dec_16] at hdec; cases hdec; rfl
+  | 5  => rw [hq] at hdec; rw [qr_dec_20] at hdec; cases hdec; rfl
+  | 6  => rw [hq] at hdec; rw [qr_dec_24] at hdec; cases hdec; rfl
+  | 7  => rw [hq] at hdec; rw [qr_dec_28] at hdec; cases hdec; rfl
+  | 8  => rw [hq] at hdec; rw [qr_dec_32] at hdec; cases hdec; rfl
+  | 9  => rw [hq] at hdec; rw [qr_dec_36] at hdec; cases hdec; rfl
+  | 10 => rw [hq] at hdec; rw [qr_dec_40] at hdec; cases hdec; rfl
+  | 11 => rw [hq] at hdec; rw [qr_dec_44] at hdec; cases hdec; rfl
+  | 12 => rw [hq] at hdec; rw [qr_dec_48] at hdec; cases hdec; rfl
+  | 13 => rw [hq] at hdec; rw [qr_dec_52] at hdec; cases hdec; rfl
+  | 14 => rw [hq] at hdec; rw [qr_dec_56] at hdec; cases hdec; rfl
+  | 15 => rw [hq] at hdec; rw [qr_dec_60] at hdec; cases hdec; rfl
+  | 16 => rw [hq] at hdec; rw [qr_dec_64] at hdec; cases hdec; rfl
+  | 17 => rw [hq] at hdec; rw [qr_dec_68] at hdec; cases hdec; rfl
+  | 18 => rw [hq] at hdec; rw [qr_dec_72] at hdec; cases hdec; rfl
+  | 19 => rw [hq] at hdec; rw [qr_dec_76] at hdec; cases hdec; rfl
+  | 20 => rw [hq] at hdec; rw [qr_dec_80] at hdec; cases hdec; rfl
+  | 21 => rw [hq] at hdec; rw [qr_dec_84] at hdec; cases hdec; rfl
+  | 22 => rw [hq] at hdec; rw [qr_dec_88] at hdec; cases hdec; rfl
+  | 23 => rw [hq] at hdec; rw [qr_dec_92] at hdec; cases hdec; rfl
+  | 24 => rw [hq] at hdec; rw [qr_dec_96] at hdec; cases hdec; rfl
+  | 25 => rw [hq] at hdec; rw [qr_dec_100] at hdec; cases hdec; rfl
+  | 26 => rw [hq] at hdec; rw [qr_dec_104] at hdec; cases hdec; rfl
+  | 27 => rw [hq] at hdec; rw [qr_dec_108] at hdec; cases hdec; rfl
+  | 28 => rw [hq] at hdec; rw [qr_dec_112] at hdec; cases hdec; rfl
+  | 29 => rw [hq] at hdec; rw [qr_dec_116] at hdec; cases hdec; rfl
+  | 30 => rw [hq] at hdec; rw [qr_dec_120] at hdec; cases hdec; rfl
+  | 31 => rw [hq] at hdec; rw [qr_dec_124] at hdec; cases hdec; rfl
+  | 32 => rw [hq] at hdec; rw [qr_dec_128] at hdec; cases hdec; rfl
+  | _ + 33 => omega
+
+/-- Kernel 1 (`a64_cap_attenuate`) permission-checked `execA64AbiAuth` refinement:
+    requires **0 readable bytes** (`MemReadableRange auth base 0`) and **0 writable bytes**
+    (`MemWritableRange auth base 0`), succeeding identically under ANY `auth : MemAuth`
+    (even `a64MemAuthDenyAll` where every page is `PROT_NONE`). -/
+theorem a64_cap_attenuate_sound_auth (auth : MemAuth) (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init) (hfuel : 3 ≤ fuel) :
+    MemReadableRange auth (init.regs regX0) 0 ∧
+    MemWritableRange auth (init.regs regX0) 0 ∧
+    ∃ post,
+      execA64AbiAuth auth (wordsToLeBytes a64_lowered_cap_attenuate_words) fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = capAttenuateSpec (init.regs regX0) (init.regs regX1) ∧
+      (post.regs regX0 &&& ~~~(init.regs regX0)) = 0#64 ∧
+      (post.regs regX0 &&& ~~~0x1f#64) = 0#64 ∧
+      post.steps = 3 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post := by
+  refine ⟨memReadableRange_zero auth _, memWritableRange_zero auth _, ?_⟩
+  rw [a64_lowered_cap_attenuate_matches_pure_sem]
+  change ∃ post, execA64AbiAuth auth a64_cap_attenuate_bytes fuel init = some post ∧ _
+  rw [execA64AbiAuth_eq_of_checkBytesNoMemB auth a64_cap_attenuate_bytes cap_attenuate_noMem]
+  exact a64_cap_attenuate_sound init fuel hpre hfuel
+
+/-- Kernel 2 (`a64_mesh_delegate`) permission-checked `execA64AbiAuth` refinement:
+    requires **0 readable bytes** and **0 writable bytes**, succeeding identically under ANY
+    `auth : MemAuth` (even `a64MemAuthDenyAll`). -/
+theorem a64_mesh_delegate_sound_auth (auth : MemAuth) (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init) (hfuel : 6 ≤ fuel) :
+    MemReadableRange auth (init.regs regX0) 0 ∧
+    MemWritableRange auth (init.regs regX0) 0 ∧
+    ∃ post,
+      execA64AbiAuth auth (wordsToLeBytes a64_lowered_mesh_delegate_words) fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = meshDelegateSpec (init.regs regX0) (init.regs regX1) (init.regs regX2) ∧
+      (((init.regs regX0 &&& meshCapDelegateBit) ≠ 0#64 ∧ (init.regs regX2).toNat < 8) →
+        (post.regs regX0 &&& ~~~(init.regs regX0)) = 0#64 ∧
+        (post.regs regX0 &&& ~~~(init.regs regX1)) = 0#64 ∧
+        (init.regs regX2).toNat + 1 ≤ 8) ∧
+      post.steps ≤ 6 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post := by
+  refine ⟨memReadableRange_zero auth _, memWritableRange_zero auth _, ?_⟩
+  rw [a64_lowered_mesh_delegate_matches_pure_sem]
+  change ∃ post, execA64AbiAuth auth a64_mesh_delegate_bytes fuel init = some post ∧ _
+  rw [execA64AbiAuth_eq_of_checkBytesNoMemB auth a64_mesh_delegate_bytes mesh_delegate_noMem]
+  exact a64_mesh_delegate_sound init fuel hpre hfuel
+
+/-- Kernel 3 (`a64_sip_subsumption`) permission-checked `execA64AbiAuth` refinement:
+    requires **0 readable bytes** and **0 writable bytes**, succeeding identically under ANY
+    `auth : MemAuth` (even `a64MemAuthDenyAll`). -/
+theorem a64_sip_subsumption_sound_auth (auth : MemAuth) (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init) (hfuel : 9 ≤ fuel) :
+    MemReadableRange auth (init.regs regX0) 0 ∧
+    MemWritableRange auth (init.regs regX0) 0 ∧
+    ∃ post,
+      execA64AbiAuth auth (wordsToLeBytes a64_lowered_sip_subsumption_words) fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = sipSubsumptionSpec
+        (init.regs regX0) (init.regs regX1) (init.regs regX2)
+        (init.regs regX3) (init.regs regX4) (init.regs regX5) ∧
+      (post.regs regX0 = 0#64 ↔
+        sipSubsumes (init.regs regX0) (init.regs regX1) (init.regs regX2)
+          (init.regs regX3) (init.regs regX4) (init.regs regX5)) ∧
+      post.steps ≤ 9 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post := by
+  refine ⟨memReadableRange_zero auth _, memWritableRange_zero auth _, ?_⟩
+  rw [a64_lowered_sip_subsumption_matches_pure_sem]
+  change ∃ post, execA64AbiAuth auth a64_sip_subsumption_bytes fuel init = some post ∧ _
+  rw [execA64AbiAuth_eq_of_checkBytesNoMemB auth a64_sip_subsumption_bytes sip_subsumption_noMem]
+  exact a64_sip_subsumption_sound init fuel hpre hfuel
+
+/-- Kernel 5 (`a64_chacha20_quarter_round`) permission-checked `execA64AbiAuth` refinement:
+    requires **0 readable bytes** and **0 writable bytes**, succeeding identically under ANY
+    `auth : MemAuth` (even `a64MemAuthDenyAll` where every page is `PROT_NONE`). -/
+theorem a64_chacha20_quarter_round_sound_auth (auth : MemAuth) (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init) (hfuel : 33 ≤ fuel) :
+    let a0 := BitVec.truncate 32 (init.regs regX0)
+    let b0 := BitVec.truncate 32 (init.regs regX1)
+    let c0 := BitVec.truncate 32 (init.regs regX2)
+    let d0 := BitVec.truncate 32 (init.regs regX3)
+    let (a', b', c', d') := chacha20QuarterRoundSpec a0 b0 c0 d0
+    MemReadableRange auth (init.regs regX0) 0 ∧
+    MemWritableRange auth (init.regs regX0) 0 ∧
+    ∃ post,
+      execA64AbiAuth auth a64_chacha20_quarter_round_bytes fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = BitVec.zeroExtend 64 a' ∧
+      post.regs regX1 = BitVec.zeroExtend 64 b' ∧
+      post.regs regX2 = BitVec.zeroExtend 64 c' ∧
+      post.regs regX3 = BitVec.zeroExtend 64 d' ∧
+      post.steps = 33 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post := by
+  refine ⟨memReadableRange_zero auth _, memWritableRange_zero auth _, ?_⟩
+  have hEq := execA64AbiAuth_eq_of_bytesNoMem auth a64_chacha20_quarter_round_bytes
+    chacha20_qr_bytesNoMem fuel init
+  have hBase := a64_chacha20_quarter_round_sound init fuel hpre hfuel
+  rw [hEq]
+  exact hBase
+
+/-- Unified 5-kernel guard-page-safe `MemAuth` coverage theorem (`[P1-27a]`):
+    proves ALL 5 AArch64 lowered kernels execute cleanly under strict `PROT_NONE`-adjacent
+    `MemAuth` bounds (0R/0W under `a64MemAuthDenyAll` for `a64_cap_attenuate`,
+    `a64_mesh_delegate`, `a64_sip_subsumption`, and `a64_chacha20_quarter_round`;
+    and strictly 1R/0W at `x1` for `a64_fnv1a_step_u64`), with exact `checkBytesNoMemB`
+    distinguishing memory-free vs 1-byte-load kernels. -/
+theorem a64_all_5_kernels_guard_page_safe_auth (init : A64AbiInit) (fuel : Nat)
+    (hpre : a64AbiPrecond init) (hfuel : 33 ≤ fuel) :
+    let auth1 : MemAuth := { canRead := fun a => a == init.regs regX1, canWrite := fun _ => false }
+    MemReadableRange auth1 (init.regs regX1) 1 ∧
+    MemWritableRange auth1 (init.regs regX1) 0 ∧
+    checkBytesNoMemB a64_fnv1a_step_u64_bytes = false ∧
+    (∃ post, execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_cap_attenuate_words) fuel init = some post ∧
+      post.halted = true ∧ post.regs regX0 = capAttenuateSpec (init.regs regX0) (init.regs regX1)) ∧
+    (∃ post, execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_mesh_delegate_words) fuel init = some post ∧
+      post.halted = true ∧ post.regs regX0 = meshDelegateSpec (init.regs regX0) (init.regs regX1) (init.regs regX2)) ∧
+    (∃ post, execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_sip_subsumption_words) fuel init = some post ∧
+      post.halted = true ∧ post.regs regX0 = sipSubsumptionSpec (init.regs regX0) (init.regs regX1)
+        (init.regs regX2) (init.regs regX3) (init.regs regX4) (init.regs regX5)) ∧
+    (∃ post, execA64AbiAuth auth1 a64_fnv1a_step_u64_bytes fuel init = some post ∧
+      post.halted = true ∧ post.regs regX0 = fnv1aStep64Spec (init.regs regX0) (init.mem (init.regs regX1))) ∧
+    (∃ post, execA64AbiAuth a64MemAuthDenyAll a64_chacha20_quarter_round_bytes fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = BitVec.zeroExtend 64
+        (chacha20QuarterRoundSpec (BitVec.truncate 32 (init.regs regX0)) (BitVec.truncate 32 (init.regs regX1))
+          (BitVec.truncate 32 (init.regs regX2)) (BitVec.truncate 32 (init.regs regX3))).1) := by
+  intro auth1
+  have hread1 : MemReadableRange auth1 (init.regs regX1) 1 := by
+    intro k hk
+    have hk0 : k = 0 := by omega
+    subst hk0
+    simp [auth1, BitVec.add_zero]
+  obtain ⟨_, _, p1, h1e, h1h, h1r, _⟩ := a64_cap_attenuate_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
+  obtain ⟨_, _, p2, h2e, h2h, h2r, _⟩ := a64_mesh_delegate_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
+  obtain ⟨_, _, p3, h3e, h3h, h3r, _⟩ := a64_sip_subsumption_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
+  obtain ⟨p4, h4e, h4h, h4r, _⟩ := a64_fnv1a_step_u64_sound_auth auth1 init fuel hpre hread1 (by omega)
+  obtain ⟨_, _, p5, h5e, h5h, h5r, _⟩ := a64_chacha20_quarter_round_sound_auth a64MemAuthDenyAll init fuel hpre hfuel
+  exact ⟨hread1, memWritableRange_zero auth1 _, rfl,
+    ⟨p1, h1e, h1h, h1r⟩, ⟨p2, h2e, h2h, h2r⟩, ⟨p3, h3e, h3h, h3r⟩,
+    ⟨p4, h4e, h4h, h4r⟩, ⟨p5, h5e, h5h, h5r⟩⟩
+
 end Aarch64LowerRefinement
 
 #print axioms Aarch64LowerRefinement.a64_lowered_cap_attenuate_matches_pure_sem
@@ -1250,3 +1576,9 @@ end Aarch64LowerRefinement
 #print axioms Aarch64LowerRefinement.a64_chacha20_tamper_1bit_rejected
 #print axioms Aarch64LowerRefinement.a64_callee_saved_x19_clobber_rejected
 #print axioms Aarch64LowerRefinement.a64_fnv1a_legacy_ldr64_faults_on_1byte_guard
+#print axioms Aarch64LowerRefinement.execA64AbiAuth_eq_of_checkBytesNoMemB
+#print axioms Aarch64LowerRefinement.a64_cap_attenuate_sound_auth
+#print axioms Aarch64LowerRefinement.a64_mesh_delegate_sound_auth
+#print axioms Aarch64LowerRefinement.a64_sip_subsumption_sound_auth
+#print axioms Aarch64LowerRefinement.a64_chacha20_quarter_round_sound_auth
+#print axioms Aarch64LowerRefinement.a64_all_5_kernels_guard_page_safe_auth
