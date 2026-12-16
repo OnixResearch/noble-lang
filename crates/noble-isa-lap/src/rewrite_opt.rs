@@ -117,6 +117,121 @@ pub enum ProvedRewriteRuleId {
 }
 
 impl ProvedRewriteRuleId {
+    /// Complete closed inventory of every [`ProvedRewriteRuleId`] variant (56 total).
+    pub const ALL: &'static [Self] = &[
+        Self::X86CompactShiftOne,
+        Self::X86DeadSelfMovElim,
+        Self::X86DoubleBswap64Cancel,
+        Self::X86AddZeroElim,
+        Self::X86SubZeroElim,
+        Self::X86OrZeroElim,
+        Self::X86XorZeroElim,
+        Self::X86ShlZeroElim,
+        Self::X86ShrZeroElim,
+        Self::X86XorSelfZero,
+        Self::X86SubSelfZero,
+        Self::X86AndSelfElim,
+        Self::X86OrSelfElim,
+        Self::X86AndZeroElim,
+        Self::X86MovImmZeroCanon,
+        Self::X86ShlFuse,
+        Self::X86ShrFuse,
+        Self::X86AddImmFuse,
+        Self::X86XorImmFuse,
+        Self::X86StoreReloadSameElim,
+        Self::X86StoreReloadForwardMov,
+        Self::X86MovPingPongElim,
+        Self::X86DeadDefElim,
+        Self::X86MovImmCompact,
+        Self::X86AluImmCompactAndFold,
+        Self::X86RedundantTestElim,
+        Self::X86ShortenNearBranch,
+        Self::X86JumpToNextElim,
+        Self::X86ImulPow2Shift,
+        Self::X86RedundantLoadSpillElim,
+        Self::X86DeadSpillStoreElim,
+        Self::A64NopElim,
+        Self::A64DeadSelfMovElim,
+        Self::A64AddZeroElim,
+        Self::A64SubZeroElim,
+        Self::A64LsrZeroElim,
+        Self::A64XorSelfZero,
+        Self::A64SubSelfZero,
+        Self::A64AndSelfElim,
+        Self::A64OrSelfElim,
+        Self::A64LslFuse,
+        Self::A64LsrFuse,
+        Self::A64AddImmFuse,
+        Self::A64SubImmFuse,
+        Self::A64RedundantMaskElim,
+        Self::A64AddXzrSelfElim,
+        Self::A64EorXzrSelfElim,
+        Self::A64BranchToNextElim,
+        Self::A64StrLdrSameElim,
+        Self::A64StrLdrForwardUseElim,
+        Self::A64DeadDefElim,
+        Self::A64DeadStackStoreElim,
+        Self::A64MovPingPongElim,
+        Self::A64MovzMovkZeroElim,
+        Self::A64RedundantLdrElim,
+        Self::A64MovRegForwardUseElim,
+    ];
+
+    /// Exhaustive Rust↔Lean theorem mapping in `verification/gpu-lower/proofs/NobleRewriteTraceExt.lean`
+    /// (zero wildcard arms: adding any new `ProvedRewriteRuleId` variant is an immediate compile
+    /// error until its proved Lean 4.35 theorem is registered here).
+    pub const fn lean_theorem_name(self) -> &'static str {
+        match self {
+            Self::X86CompactShiftOne => "rule1_compact_shift_one_sound",
+            Self::X86DeadSelfMovElim | Self::A64DeadSelfMovElim => "rule2_dead_self_mov_elim_sound",
+            Self::X86DoubleBswap64Cancel => "rule3_double_bswap64_cancel_sound",
+            Self::A64NopElim => "rule101_nop_elim_sound",
+            Self::X86AddZeroElim | Self::A64AddZeroElim | Self::A64AddXzrSelfElim => {
+                "rule102_add_zero_elim_sound"
+            }
+            Self::X86SubZeroElim | Self::A64SubZeroElim => "rule103_sub_zero_elim_sound",
+            Self::X86OrZeroElim => "rule104_or_zero_elim_sound",
+            Self::X86XorZeroElim | Self::A64EorXzrSelfElim => "rule105_xor_zero_elim_sound",
+            Self::X86ShlZeroElim => "rule106_shl_zero_elim_sound",
+            Self::X86ShrZeroElim | Self::A64LsrZeroElim => "rule107_shr_zero_elim_sound",
+            Self::X86XorSelfZero | Self::A64XorSelfZero => "rule108_xor_self_zero_sound",
+            Self::X86SubSelfZero | Self::A64SubSelfZero => "rule109_sub_self_zero_sound",
+            Self::X86AndSelfElim | Self::A64AndSelfElim | Self::A64RedundantMaskElim => {
+                "rule110_and_self_elim_sound"
+            }
+            Self::X86OrSelfElim | Self::A64OrSelfElim => "rule111_or_self_elim_sound",
+            Self::X86AndZeroElim => "rule112_and_zero_elim_sound",
+            Self::X86MovImmZeroCanon => "rule113_mov_imm_zero_canon_sound",
+            Self::X86ShlFuse | Self::A64LslFuse => "rule114_shl_fuse_sound",
+            Self::X86ShrFuse | Self::A64LsrFuse => "rule115_shr_fuse_sound",
+            Self::X86AddImmFuse | Self::A64AddImmFuse | Self::A64SubImmFuse => {
+                "rule118_add_imm_fuse_sound"
+            }
+            Self::X86XorImmFuse => "rule119_xor_imm_fuse_sound",
+            Self::X86StoreReloadSameElim => "rule201_x86_store_reload_same_elim",
+            Self::X86StoreReloadForwardMov => "rule202_x86_store_reload_forward_mov",
+            Self::X86MovPingPongElim => "rule203_x86_mov_ping_pong_elim",
+            Self::X86DeadDefElim => "rule204_x86_dead_def_elim",
+            Self::X86MovImmCompact => "rule205_x86_mov_imm_compact",
+            Self::X86AluImmCompactAndFold => "rule206_x86_alu_imm_compact_and_fold",
+            Self::X86RedundantTestElim => "rule207_x86_redundant_test_elim",
+            Self::X86ShortenNearBranch => "rule208_x86_shorten_near_branch",
+            Self::X86JumpToNextElim => "rule209_x86_jump_to_next_elim",
+            Self::X86ImulPow2Shift => "rule210_x86_imul_pow2_shift",
+            Self::X86RedundantLoadSpillElim => "rule211_x86_redundant_load_spill_elim",
+            Self::X86DeadSpillStoreElim => "rule212_x86_dead_spill_store_elim",
+            Self::A64BranchToNextElim => "rule220_a64_branch_to_next_elim",
+            Self::A64StrLdrSameElim => "rule221_a64_str_ldr_same_elim",
+            Self::A64StrLdrForwardUseElim => "rule222_a64_str_ldr_forward_use_elim",
+            Self::A64DeadDefElim => "rule223_a64_dead_def_elim",
+            Self::A64DeadStackStoreElim => "rule224_a64_dead_stack_store_elim",
+            Self::A64MovPingPongElim => "rule225_a64_mov_ping_pong_elim",
+            Self::A64MovzMovkZeroElim => "rule226_a64_movz_movk_zero_elim",
+            Self::A64RedundantLdrElim => "rule227_a64_redundant_ldr_elim",
+            Self::A64MovRegForwardUseElim => "rule228_a64_mov_reg_forward_use_elim",
+        }
+    }
+
     /// Exact rule ID in `NobleRewriteTraceSem.lean` (`1..=5`), `NobleRewriteTraceExt.lean`
     /// (`101..=124`), or Wave 52 corpus peephole & dead-def rules (`201..=228`).
     pub const fn lean_rule_id(self) -> u16 {
@@ -4416,5 +4531,124 @@ mod tests {
             !a64_nzcv_dead_from(&a64_trap_flags, 1),
             "AArch64 Trap (Brk) must conservatively treat NZCV flags as live"
         );
+    }
+
+    #[test]
+    fn rust_lean_rule_id_parity_table_matches_proved_theorems() {
+        use std::collections::{BTreeSet, HashSet};
+        use std::path::PathBuf;
+
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/noble-isa-lap -> repo root");
+        let ext_path = repo_root.join("verification/gpu-lower/proofs/NobleRewriteTraceExt.lean");
+        let ext_src = std::fs::read_to_string(&ext_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", ext_path.display()));
+
+        // Strip nested Lean block comments (`/- ... -/`) and `--` line comments before checking
+        // for forbidden proof tokens (`sorry`, `admit`, `bv_decide`, `native_decide`).
+        let mut stripped_lines: Vec<String> = Vec::new();
+        let mut block_depth = 0usize;
+        for line in ext_src.lines() {
+            let bytes = line.as_bytes();
+            let mut i = 0usize;
+            let mut code = String::with_capacity(line.len());
+            while i < bytes.len() {
+                if block_depth > 0 {
+                    if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                        block_depth += 1;
+                        i += 2;
+                    } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
+                        block_depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
+                    block_depth += 1;
+                    i += 2;
+                } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
+                    break;
+                } else {
+                    code.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            stripped_lines.push(code);
+        }
+        assert_eq!(block_depth, 0, "unclosed Lean block comment");
+
+        for forbidden in ["sorry", "admit", "bv_decide", "native_decide"] {
+            for (line_idx, code) in stripped_lines.iter().enumerate() {
+                let has_token = code
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .any(|tok| tok == forbidden);
+                assert!(
+                    !has_token,
+                    "forbidden proof token `{forbidden}` on line {} of {}",
+                    line_idx + 1,
+                    ext_path.display()
+                );
+            }
+        }
+
+        // Collect every top-level `theorem <name>` declared in NobleRewriteTraceExt.lean.
+        let mut lean_theorems: BTreeSet<String> = BTreeSet::new();
+        for line in ext_src.lines() {
+            if let Some(rest) = line.strip_prefix("theorem ") {
+                if let Some(name) = rest.split_whitespace().next() {
+                    let clean = name.trim_end_matches(':');
+                    lean_theorems.insert(clean.to_string());
+                }
+            }
+        }
+
+        // Verify ALL 56 ProvedRewriteRuleId variants have unique names, valid rule IDs,
+        // and map to an actual named top-level `theorem` in NobleRewriteTraceExt.lean.
+        assert_eq!(ProvedRewriteRuleId::ALL.len(), 56);
+        let mut seen_names: BTreeSet<&'static str> = BTreeSet::new();
+        let mut seen_variants: HashSet<ProvedRewriteRuleId> = HashSet::new();
+        for &rule in ProvedRewriteRuleId::ALL {
+            assert!(
+                seen_variants.insert(rule),
+                "duplicate variant {rule:?} in ProvedRewriteRuleId::ALL"
+            );
+            assert!(
+                seen_names.insert(rule.as_str()),
+                "duplicate rule name `{}`",
+                rule.as_str()
+            );
+            let id = rule.lean_rule_id();
+            assert!(
+                (1..=5).contains(&id)
+                    || (101..=124).contains(&id)
+                    || (201..=212).contains(&id)
+                    || (220..=228).contains(&id),
+                "rule {rule:?} has unexpected lean_rule_id {id}"
+            );
+            let thm = rule.lean_theorem_name();
+            assert!(
+                lean_theorems.contains(thm),
+                "rule {rule:?} (id={id}) references theorem `{thm}` missing from {}",
+                ext_path.display()
+            );
+        }
+
+        // Verify Wave 52 fail-closed negative control theorems also exist in NobleRewriteTraceExt.lean.
+        for neg_thm in [
+            "neg_w52_x86_intervening_load_blocks_dead_spill_store",
+            "neg_w52_x86_live_cf_blocks_add_test_elim",
+            "neg_w52_x86_neg_imm32_blocks_mov_zext_compact",
+            "neg_w52_a64_intervening_ldr_blocks_dead_stack_store",
+            "neg_w52_a64_partial_movk_blocks_movz_zero_elim",
+            "neg_w52_a64_live_nzcv_blocks_dead_subs_elim",
+        ] {
+            assert!(
+                lean_theorems.contains(neg_thm),
+                "missing Wave 52 negative control theorem `{neg_thm}` in NobleRewriteTraceExt.lean"
+            );
+        }
     }
 }

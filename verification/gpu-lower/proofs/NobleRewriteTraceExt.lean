@@ -47,9 +47,10 @@ set_option maxHeartbeats 8000000
 
 namespace NobleRewriteTraceExt
 
-open X86_64RegAllocSem (Gpr RegFile Mem X86Flags CondCode
+open X86_64RegAllocSem (Gpr RegFile Mem X86Flags CondCode AluOp ShiftOp
   updateReg updateReg_eq updateReg_ne readMem64Le writeMem64Le
-  evalCond flagsOfSub u32ToLeBytes)
+  readMem64Le_writeMem64Le_eq writeMem64Le_outside readMem64Le_writeMem64Le_disjoint
+  evalAluOp evalShiftOp evalCond flagsOfSub flagsOfTest applyRel32 u32ToLeBytes)
 open X86_64ScalarSuperoptSem (W)
 open NobleNativeExt (bswap64 rol64)
 open NobleRewriteTrace (LeakEvent Taint allGprs updateTaint
@@ -1075,10 +1076,13 @@ def rule124_v_or_self_elim (v : VReg) : ExtRewriteRule where
     refine ⟨hh1, hf1, hh2, hf2, hr, ?_, hm, fun h => hfl h⟩
     simp [execExtWindow, stepExtInst, v128Or_self, updateVReg_self, hv]
 
-/-- Combined certified rule inventory across `NobleRewriteTraceSem` (5) + `NobleRewriteTraceExt` (24). -/
-def totalCertifiedRewriteRuleCount : Nat := 5 + 24
+/-- Combined certified rule inventory across `NobleRewriteTraceSem` (5) + `NobleRewriteTraceExt`
+    base scalar/SIMD (24) + Wave 52 corpus x86-64 & AArch64 rules (21) = 50 proved rules. -/
+def totalCertifiedRewriteRuleCount : Nat := 5 + 24 + 21
 
 theorem totalCertifiedRewriteRuleCount_ge_20 : 20 ≤ totalCertifiedRewriteRuleCount := by decide
+
+theorem totalCertifiedRewriteRuleCount_eq_50 : totalCertifiedRewriteRuleCount = 50 := rfl
 
 /-! ============================================================================
     SECTION 3: Compositional Trace Replay & One-Time Soundness (`replayExtRewriteTrace_sound`)
@@ -2547,6 +2551,1012 @@ theorem neg_ext_addImm_overflow_rejected :
     BitVec.signExtend 64 (0x7FFFFFFF#32) + BitVec.signExtend 64 (1#32) ≠
       BitVec.signExtend 64 (0x7FFFFFFF#32 + 1#32) :=
   ⟨rfl, by decide⟩
+
+/-! ============================================================================
+    SECTION 6: Named Theorem Exports for Rules 1–3 & 101–124 (Rust↔Lean Parity)
+    ============================================================================ -/
+
+/-- Explicit soundness proposition of a `NobleRewriteTrace.RewriteRule` window. -/
+def BaseRuleSoundProp (rule : NobleRewriteTrace.RewriteRule) : Prop :=
+  ∀ (s₁ s₂ : NobleRewriteTrace.RWState),
+    s₁.halted = false → s₁.fault = false →
+    s₂.halted = false → s₂.fault = false →
+    s₁.mem = s₂.mem →
+    NobleRewriteTrace.agreeExcept rule.sideCond.scratchDead s₁.regs s₂.regs →
+    (rule.sideCond.flagsDeadAfterWindow = false → s₁.flags = s₂.flags) →
+    let s₁' := NobleRewriteTrace.execWindow rule.pattern s₁
+    let s₂' := NobleRewriteTrace.execWindow rule.replacement s₂
+    s₁'.halted = false ∧ s₁'.fault = false ∧
+    s₂'.halted = false ∧ s₂'.fault = false ∧
+    s₁'.mem = s₂'.mem ∧
+    NobleRewriteTrace.agreeExcept rule.sideCond.scratchDead s₁'.regs s₂'.regs ∧
+    (rule.sideCond.flagsDeadAfterWindow = false → s₁'.flags = s₂'.flags)
+
+/-- Explicit soundness proposition of an `ExtRewriteRule` window. -/
+def ExtRuleSoundProp (rule : ExtRewriteRule) : Prop :=
+  ∀ (s₁ s₂ : ExtRWState),
+    s₁.halted = false → s₁.fault = false →
+    s₂.halted = false → s₂.fault = false →
+    s₁.regs = s₂.regs →
+    s₁.vregs = s₂.vregs →
+    s₁.mem = s₂.mem →
+    (rule.flagsDeadAfter = false → s₁.flags = s₂.flags) →
+    let s₁' := execExtWindow rule.pattern s₁
+    let s₂' := execExtWindow rule.replacement s₂
+    s₁'.halted = false ∧ s₁'.fault = false ∧
+    s₂'.halted = false ∧ s₂'.fault = false ∧
+    s₁'.regs = s₂'.regs ∧
+    s₁'.vregs = s₂'.vregs ∧
+    s₁'.mem = s₂'.mem ∧
+    (rule.flagsDeadAfter = false → s₁'.flags = s₂'.flags)
+
+theorem rule1_compact_shift_one_sound (r : Gpr) :
+    BaseRuleSoundProp (NobleRewriteTrace.rule1_compact_shift_one r) :=
+  (NobleRewriteTrace.rule1_compact_shift_one r).sound
+
+theorem rule2_dead_self_mov_elim_sound (r : Gpr) :
+    BaseRuleSoundProp (NobleRewriteTrace.rule2_dead_self_mov_elim r) :=
+  (NobleRewriteTrace.rule2_dead_self_mov_elim r).sound
+
+theorem rule3_double_bswap64_cancel_sound (r : Gpr) :
+    BaseRuleSoundProp (NobleRewriteTrace.rule3_double_bswap64_cancel r) :=
+  (NobleRewriteTrace.rule3_double_bswap64_cancel r).sound
+
+theorem rule101_nop_elim_sound : ExtRuleSoundProp rule101_nop_elim :=
+  rule101_nop_elim.sound
+theorem rule102_add_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule102_add_zero_elim r) :=
+  (rule102_add_zero_elim r).sound
+theorem rule103_sub_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule103_sub_zero_elim r) :=
+  (rule103_sub_zero_elim r).sound
+theorem rule104_or_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule104_or_zero_elim r) :=
+  (rule104_or_zero_elim r).sound
+theorem rule105_xor_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule105_xor_zero_elim r) :=
+  (rule105_xor_zero_elim r).sound
+theorem rule106_shl_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule106_shl_zero_elim r) :=
+  (rule106_shl_zero_elim r).sound
+theorem rule107_shr_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule107_shr_zero_elim r) :=
+  (rule107_shr_zero_elim r).sound
+theorem rule108_xor_self_zero_sound (r : Gpr) : ExtRuleSoundProp (rule108_xor_self_zero r) :=
+  (rule108_xor_self_zero r).sound
+theorem rule109_sub_self_zero_sound (r : Gpr) : ExtRuleSoundProp (rule109_sub_self_zero r) :=
+  (rule109_sub_self_zero r).sound
+theorem rule110_and_self_elim_sound (r : Gpr) : ExtRuleSoundProp (rule110_and_self_elim r) :=
+  (rule110_and_self_elim r).sound
+theorem rule111_or_self_elim_sound (r : Gpr) : ExtRuleSoundProp (rule111_or_self_elim r) :=
+  (rule111_or_self_elim r).sound
+theorem rule112_and_zero_elim_sound (r : Gpr) : ExtRuleSoundProp (rule112_and_zero_elim r) :=
+  (rule112_and_zero_elim r).sound
+theorem rule113_mov_imm_zero_canon_sound (r : Gpr) : ExtRuleSoundProp (rule113_mov_imm_zero_canon r) :=
+  (rule113_mov_imm_zero_canon r).sound
+theorem rule114_shl_fuse_sound (r : Gpr) (c1 c2 : UInt8) (h : c1.toNat + c2.toNat < 64) :
+    ExtRuleSoundProp (rule114_shl_fuse r c1 c2 h) :=
+  (rule114_shl_fuse r c1 c2 h).sound
+theorem rule115_shr_fuse_sound (r : Gpr) (c1 c2 : UInt8) (h : c1.toNat + c2.toNat < 64) :
+    ExtRuleSoundProp (rule115_shr_fuse r c1 c2 h) :=
+  (rule115_shr_fuse r c1 c2 h).sound
+theorem rule116_rol64_fuse_sound (r : Gpr) (c1 c2 : UInt8) :
+    ExtRuleSoundProp (rule116_rol64_fuse r c1 c2) :=
+  (rule116_rol64_fuse r c1 c2).sound
+theorem rule117_double_not_cancel_sound (r : Gpr) : ExtRuleSoundProp (rule117_double_not_cancel r) :=
+  (rule117_double_not_cancel r).sound
+theorem rule118_add_imm_fuse_sound (r : Gpr) (c1 c2 : BitVec 32)
+    (h : addImm32NoOverflow c1 c2 = true) : ExtRuleSoundProp (rule118_add_imm_fuse r c1 c2 h) :=
+  (rule118_add_imm_fuse r c1 c2 h).sound
+theorem rule119_xor_imm_fuse_sound (r : Gpr) (c1 c2 : BitVec 32) :
+    ExtRuleSoundProp (rule119_xor_imm_fuse r c1 c2) :=
+  (rule119_xor_imm_fuse r c1 c2).sound
+theorem rule120_v_xor_self_zero_sound (v : VReg) : ExtRuleSoundProp (rule120_v_xor_self_zero v) :=
+  (rule120_v_xor_self_zero v).sound
+theorem rule121_v_rol32x4_fuse_sound (v : VReg) (c1 c2 : UInt8) :
+    ExtRuleSoundProp (rule121_v_rol32x4_fuse v c1 c2) :=
+  (rule121_v_rol32x4_fuse v c1 c2).sound
+theorem rule122_v_rol64x2_fuse_sound (v : VReg) (c1 c2 : UInt8) :
+    ExtRuleSoundProp (rule122_v_rol64x2_fuse v c1 c2) :=
+  (rule122_v_rol64x2_fuse v c1 c2).sound
+theorem rule123_v_and_self_elim_sound (v : VReg) : ExtRuleSoundProp (rule123_v_and_self_elim v) :=
+  (rule123_v_and_self_elim v).sound
+theorem rule124_v_or_self_elim_sound (v : VReg) : ExtRuleSoundProp (rule124_v_or_self_elim v) :=
+  (rule124_v_or_self_elim v).sound
+
+/-! ============================================================================
+    SECTION 7: Wave 52 Corpus-Firing x86-64 Rewrite Rules (IDs 201–212) + Controls
+    ============================================================================ -/
+
+/-- Exact 64-bit memory overwrite law: two consecutive `writeMem64Le` writes to the same
+    address leave only the second value in memory. -/
+theorem writeMem64Le_overwrite_same (m : Mem) (addr v1 v2 : W) :
+    writeMem64Le (writeMem64Le m addr v1) addr v2 = writeMem64Le m addr v2 := by
+  funext a
+  unfold writeMem64Le
+  by_cases h0 : a == addr
+  · simp [h0]
+  by_cases h1 : a == addr + 1#64
+  · simp [h0, h1]
+  by_cases h2 : a == addr + 2#64
+  · simp [h0, h1, h2]
+  by_cases h3 : a == addr + 3#64
+  · simp [h0, h1, h2, h3]
+  by_cases h4 : a == addr + 4#64
+  · simp [h0, h1, h2, h3, h4]
+  by_cases h5 : a == addr + 5#64
+  · simp [h0, h1, h2, h3, h4, h5]
+  by_cases h6 : a == addr + 6#64
+  · simp [h0, h1, h2, h3, h4, h5, h6]
+  by_cases h7 : a == addr + 7#64
+  · simp [h0, h1, h2, h3, h4, h5, h6, h7]
+  simp [h0, h1, h2, h3, h4, h5, h6, h7]
+
+/-- Exact Intel SDM Vol. 2 flags computed by 64-bit `ALU` instructions (`add/sub/and/or/xor`). -/
+def w52FlagsOfAlu64 (op : AluOp) (a b : W) : X86Flags :=
+  match op with
+  | .add =>
+    let res := a + b
+    { zf  := (res == 0#64)
+      cf  := decide (2 ^ 64 ≤ a.toNat + b.toNat)
+      sf  := res.msb
+      of_ := (a.msb == b.msb) && (res.msb != a.msb) }
+  | .sub => flagsOfSub a b
+  | .band | .bor | .bxor => flagsOfTest (evalAluOp op a b)
+
+/-- Architectural x86-64 state for Wave 52 corpus peephole & spill-slot rewrite proofs. -/
+structure W52X86State where
+  pc    : Nat
+  regs  : RegFile
+  mem   : Mem
+  flags : X86Flags
+
+/-- Signed 8-bit PC-relative branch target helper (`jcc rel8` / `jmp rel8`). -/
+def w52ApplyRel8 (nextPc : Nat) (rel8 : BitVec 8) : Option Nat :=
+  let disp := rel8.toInt
+  let tgt := (nextPc : Int) + disp
+  if 0 ≤ tgt then some tgt.toNat else none
+
+/-- Wave 52 x86-64 instruction subset covering spill-slot `[rbp - off]`, moves, immediates,
+    ALU, `test`, `imul`, shifts, and near/short branches. -/
+inductive W52X86Inst where
+  | movRR      (dst src : Gpr)
+  | movImm64   (dst : Gpr) (imm : W)
+  | movImm32Z  (dst : Gpr) (imm : BitVec 32)
+  | movImm32S  (dst : Gpr) (imm : BitVec 32)
+  | aluRR      (op : AluOp) (dst src : Gpr)
+  | aluRI8     (op : AluOp) (dst : Gpr) (imm : BitVec 8)
+  | aluRI32    (op : AluOp) (dst : Gpr) (imm : BitVec 32)
+  | imulRR     (dst src : Gpr)
+  | shlImm8    (dst : Gpr) (shamt : UInt8)
+  | testSelf   (r : Gpr)
+  | loadSpill  (dst : Gpr) (off : W)
+  | storeSpill (off : W) (src : Gpr)
+  | jccRel32   (cc : CondCode) (rel32 : BitVec 32)
+  | jccRel8    (cc : CondCode) (rel8 : BitVec 8)
+  | jmpRel32   (rel32 : BitVec 32)
+  | jmpRel8    (rel8 : BitVec 8)
+  deriving DecidableEq, Repr
+
+/-- Exact encoded byte length of each `W52X86Inst` (for monotonic size-reduction proofs). -/
+def w52X86ByteLen : W52X86Inst → Nat
+  | .movRR _ _      => 3
+  | .movImm64 _ _   => 10
+  | .movImm32Z d _  => if d.isExt then 6 else 5
+  | .movImm32S _ _  => 7
+  | .aluRR _ _ _    => 3
+  | .aluRI8 _ _ _   => 4
+  | .aluRI32 _ _ _  => 7
+  | .imulRR _ _     => 4
+  | .shlImm8 _ _    => 4
+  | .testSelf _     => 3
+  | .loadSpill _ _  => 4
+  | .storeSpill _ _ => 4
+  | .jccRel32 _ _   => 6
+  | .jccRel8 _ _    => 2
+  | .jmpRel32 _     => 5
+  | .jmpRel8 _      => 2
+
+/-- Pure architectural single-step semantics for `W52X86Inst`. -/
+def w52X86Step (ins : W52X86Inst) (s : W52X86State) : W52X86State :=
+  let nextPc := s.pc + w52X86ByteLen ins
+  match ins with
+  | .movRR dst src =>
+    { s with pc := nextPc, regs := updateReg s.regs dst (s.regs src) }
+  | .movImm64 dst imm =>
+    { s with pc := nextPc, regs := updateReg s.regs dst imm }
+  | .movImm32Z dst imm =>
+    { s with pc := nextPc, regs := updateReg s.regs dst (BitVec.zeroExtend 64 imm) }
+  | .movImm32S dst imm =>
+    { s with pc := nextPc, regs := updateReg s.regs dst (BitVec.signExtend 64 imm) }
+  | .aluRR op dst src =>
+    let a := s.regs dst
+    let b := s.regs src
+    { s with pc := nextPc, regs := updateReg s.regs dst (evalAluOp op a b),
+             flags := w52FlagsOfAlu64 op a b }
+  | .aluRI8 op dst imm =>
+    let a := s.regs dst
+    let b := BitVec.signExtend 64 imm
+    { s with pc := nextPc, regs := updateReg s.regs dst (evalAluOp op a b),
+             flags := w52FlagsOfAlu64 op a b }
+  | .aluRI32 op dst imm =>
+    let a := s.regs dst
+    let b := BitVec.signExtend 64 imm
+    { s with pc := nextPc, regs := updateReg s.regs dst (evalAluOp op a b),
+             flags := w52FlagsOfAlu64 op a b }
+  | .imulRR dst src =>
+    { s with pc := nextPc, regs := updateReg s.regs dst (s.regs dst * s.regs src) }
+  | .shlImm8 dst shamt =>
+    { s with pc := nextPc, regs := updateReg s.regs dst (s.regs dst <<< (shamt.toNat % 64)) }
+  | .testSelf r =>
+    { s with pc := nextPc, flags := flagsOfTest (s.regs r) }
+  | .loadSpill dst off =>
+    let addr := s.regs .rbp - off
+    { s with pc := nextPc, regs := updateReg s.regs dst (readMem64Le s.mem addr) }
+  | .storeSpill off src =>
+    let addr := s.regs .rbp - off
+    { s with pc := nextPc, mem := writeMem64Le s.mem addr (s.regs src) }
+  | .jccRel32 cc rel32 =>
+    if evalCond cc s.flags then
+      { s with pc := (applyRel32 nextPc rel32).getD nextPc }
+    else { s with pc := nextPc }
+  | .jccRel8 cc rel8 =>
+    if evalCond cc s.flags then
+      { s with pc := (w52ApplyRel8 nextPc rel8).getD nextPc }
+    else { s with pc := nextPc }
+  | .jmpRel32 rel32 =>
+    { s with pc := (applyRel32 nextPc rel32).getD nextPc }
+  | .jmpRel8 rel8 =>
+    { s with pc := (w52ApplyRel8 nextPc rel8).getD nextPc }
+
+def w52X86Exec : List W52X86Inst → W52X86State → W52X86State
+  | [], s => s
+  | ins :: rest, s => w52X86Exec rest (w52X86Step ins s)
+
+private theorem bv64_zext32_of_lt (imm : W) (hlt : imm.toNat < 2 ^ 32) :
+    BitVec.zeroExtend 64 (imm.setWidth 32) = imm := by
+  apply BitVec.eq_of_toNat_eq
+  simp only [BitVec.toNat_setWidth]
+  have h1 : imm.toNat % 2 ^ 32 = imm.toNat := Nat.mod_eq_of_lt hlt
+  have h2 : imm.toNat < 2 ^ 64 := imm.isLt
+  rw [h1, Nat.mod_eq_of_lt h2]
+
+private theorem bv_getLsbD_ge {n : Nat} (x : BitVec n) (i : Nat) (h : n ≤ i) :
+    x.getLsbD i = false := by
+  rw [← BitVec.testBit_toNat]
+  exact Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by omega) h))
+
+private theorem bv64_sext32_eq_zext32_of_nonneg (imm : BitVec 32) (hpos : imm.msb = false) :
+    BitVec.signExtend 64 imm = BitVec.zeroExtend 64 imm := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_signExtend, BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  by_cases h32 : i < 32
+  · simp [h32]
+  · have hge : imm.getLsbD i = false := bv_getLsbD_ge imm i (by omega)
+    simp [h32, hpos, hge]
+
+private theorem bv64_sext_sext8_32 (imm8 : BitVec 8) :
+    BitVec.signExtend 64 (BitVec.signExtend 32 imm8) = BitVec.signExtend 64 imm8 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_signExtend, hi, decide_true, Bool.true_and]
+  by_cases h32 : i < 32
+  · simp only [h32, ↓reduceIte, decide_true, Bool.true_and]
+  · simp only [h32, ↓reduceIte, BitVec.msb_eq_getLsbD_last, BitVec.getLsbD_signExtend]
+    have hlt8 : ¬ (i < 8) := by omega
+    have hlt31 : ¬ (31 < 8) := by omega
+    simp [hlt8, hlt31]
+
+private theorem bv64_mul_pow2 (v : W) (k : Nat) (hk : k < 64) :
+    v * (1#64 <<< k) = v <<< k := by
+  apply BitVec.eq_of_toNat_eq
+  have hpow : (1#64 <<< k).toNat = 2 ^ k := by
+    rw [BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+    have h1 : (1#64 : W).toNat = 1 := rfl
+    rw [h1, Nat.one_mul]
+    exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by omega) hk)
+  rw [BitVec.toNat_mul, hpow, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+
+private theorem bv64_add_sub_assoc (x a b : W) : (x + a) - b = x + (a - b) := by
+  rw [BitVec.sub_eq_add_neg, BitVec.sub_eq_add_neg, BitVec.add_assoc]
+
+private theorem bv64_sub_eq_zero_iff (a b : W) : (a - b == 0#64) = (a == b) := by
+  by_cases h : a = b
+  · subst h; simp
+  · have hne : a - b ≠ 0#64 := by
+      intro hz
+      have h1 : a - b + b = 0#64 + b := congrArg (· + b) hz
+      simp only [BitVec.sub_add_cancel, BitVec.zero_add] at h1
+      exact h h1
+    simp [beq_false_of_ne h, beq_false_of_ne hne]
+
+/-- **Rule 201 (`X86StoreReloadSameElim`)**:
+    `[storeSpill off src, loadSpill src off]` (`src ≠ .rbp`) ≡ `[storeSpill off src]`
+    on exact `(regs, mem, flags)`, shrinking encoded size by 4 bytes (`4 < 8`). -/
+theorem rule201_x86_store_reload_same_elim (s : W52X86State) (off : W) (src : Gpr) :
+    let sOrig := w52X86Exec [.storeSpill off src, .loadSpill src off] s
+    let sOpt  := w52X86Exec [.storeSpill off src] s
+    sOrig.regs = sOpt.regs ∧ sOrig.mem = sOpt.mem ∧ sOrig.flags = sOpt.flags ∧
+    w52X86ByteLen (.storeSpill off src) <
+      w52X86ByteLen (.storeSpill off src) + w52X86ByteLen (.loadSpill src off) := by
+  refine ⟨?_, rfl, rfl, by simp [w52X86ByteLen]⟩
+  simp only [w52X86Exec, w52X86Step, readMem64Le_writeMem64Le_eq, updateReg_self]
+
+/-- **Rule 202 (`X86StoreReloadForwardMov`)**:
+    `[storeSpill off src, loadSpill dst off]` ≡ `[storeSpill off src, movRR dst src]`
+    on exact `(regs, mem, flags)`, shrinking encoded size (`7 < 8`). -/
+theorem rule202_x86_store_reload_forward_mov (s : W52X86State) (off : W) (dst src : Gpr) :
+    let sOrig := w52X86Exec [.storeSpill off src, .loadSpill dst off] s
+    let sOpt  := w52X86Exec [.storeSpill off src, .movRR dst src] s
+    sOrig.regs = sOpt.regs ∧ sOrig.mem = sOpt.mem ∧ sOrig.flags = sOpt.flags ∧
+    w52X86ByteLen (.storeSpill off src) + w52X86ByteLen (.movRR dst src) <
+      w52X86ByteLen (.storeSpill off src) + w52X86ByteLen (.loadSpill dst off) := by
+  refine ⟨?_, rfl, rfl, by simp [w52X86ByteLen]⟩
+  simp only [w52X86Exec, w52X86Step, readMem64Le_writeMem64Le_eq]
+
+/-- **Rule 203 (`X86MovPingPongElim`)**:
+    Both ping-pong `[movRR a b, movRR b a]` and duplicate `[movRR a b, movRR a b]`
+    reduce to `[movRR a b]` on exact `(regs, mem, flags)`, saving 3 bytes. -/
+theorem rule203_x86_mov_ping_pong_elim (s : W52X86State) (a b : Gpr) :
+    let sPing := w52X86Exec [.movRR a b, .movRR b a] s
+    let sDup  := w52X86Exec [.movRR a b, .movRR a b] s
+    let sOpt  := w52X86Exec [.movRR a b] s
+    (sPing.regs = sOpt.regs ∧ sPing.mem = sOpt.mem ∧ sPing.flags = sOpt.flags) ∧
+    (sDup.regs = sOpt.regs ∧ sDup.mem = sOpt.mem ∧ sDup.flags = sOpt.flags) ∧
+    w52X86ByteLen (.movRR a b) < w52X86ByteLen (.movRR a b) + w52X86ByteLen (.movRR b a) := by
+  refine ⟨⟨?_, rfl, rfl⟩, ⟨?_, rfl, rfl⟩, by simp [w52X86ByteLen]⟩
+  · simp only [w52X86Exec, w52X86Step, updateReg_eq]
+    funext g
+    by_cases hgb : g = b
+    · subst hgb
+      by_cases hab : g = a
+      · subst hab; simp [updateReg_eq]
+      · rw [updateReg_eq, updateReg_ne _ _ hab]
+    · rw [updateReg_ne _ _ hgb]
+  · simp only [w52X86Exec, w52X86Step]
+    by_cases hab : a = b
+    · subst hab; simp [updateReg_eq, updateReg_self]
+    · rw [updateReg_ne _ _ (Ne.symm hab), updateReg_overwrite]
+
+/-- **Rule 204 (`X86DeadDefElim`)**:
+    Any pure register definition writing only `dst` (plus optionally flags when flags are
+    overwritten/dead) immediately before an unconditional overwrite of `dst` that does not
+    depend on `dst` is dead and safely eliminated. -/
+theorem rule204_x86_dead_def_elim (s : W52X86State) (dst : Gpr)
+    (deadVal newVal : W) (deadFl : Option X86Flags) (owFl : Option X86Flags)
+    (hFlagsDead : deadFl = none ∨ owFl.isSome = true) :
+    let sDead : W52X86State :=
+      { s with regs := updateReg s.regs dst deadVal, flags := deadFl.getD s.flags }
+    let sOrig : W52X86State :=
+      { sDead with regs := updateReg sDead.regs dst newVal, flags := owFl.getD sDead.flags }
+    let sOpt : W52X86State :=
+      { s with regs := updateReg s.regs dst newVal, flags := owFl.getD s.flags }
+    sOrig.regs = sOpt.regs ∧ sOrig.mem = sOpt.mem ∧ sOrig.flags = sOpt.flags := by
+  refine ⟨?_, rfl, ?_⟩
+  · simp only [updateReg_overwrite]
+  · rcases hFlagsDead with rfl | hsome
+    · rfl
+    · cases owFl with
+      | none => simp at hsome
+      | some f => rfl
+
+/-- **Rule 205 (`X86MovImmCompact`)**:
+    Proves all three immediate-move compaction rules:
+    1. `movImm64 dst imm` (`imm.toNat < 2^32`, 10 B) ≡ `movImm32Z dst (imm.setWidth 32)` (5–6 B).
+    2. `movImm64 dst imm` (`imm = sext64 imm32`, 10 B) ≡ `movImm32S dst imm32` (7 B).
+    3. `movImm32S dst imm32` (`imm32.msb = false`, 7 B) ≡ `movImm32Z dst imm32` (5–6 B). -/
+theorem rule205_x86_mov_imm_compact (s : W52X86State) (dst : Gpr) :
+    (∀ imm : W, imm.toNat < 2 ^ 32 →
+      let s1 := w52X86Step (.movImm64 dst imm) s
+      let s2 := w52X86Step (.movImm32Z dst (imm.setWidth 32)) s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags ∧
+      w52X86ByteLen (.movImm32Z dst (imm.setWidth 32)) < w52X86ByteLen (.movImm64 dst imm)) ∧
+    (∀ imm32 : BitVec 32,
+      let s1 := w52X86Step (.movImm64 dst (BitVec.signExtend 64 imm32)) s
+      let s2 := w52X86Step (.movImm32S dst imm32) s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags ∧
+      w52X86ByteLen (.movImm32S dst imm32) < w52X86ByteLen (.movImm64 dst (BitVec.signExtend 64 imm32))) ∧
+    (∀ imm32 : BitVec 32, imm32.msb = false →
+      let s1 := w52X86Step (.movImm32S dst imm32) s
+      let s2 := w52X86Step (.movImm32Z dst imm32) s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags ∧
+      w52X86ByteLen (.movImm32Z dst imm32) < w52X86ByteLen (.movImm32S dst imm32)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro imm hlt
+    refine ⟨?_, rfl, rfl, ?_⟩
+    · simp only [w52X86Step, bv64_zext32_of_lt imm hlt]
+    · cases h : dst.isExt <;> simp [w52X86ByteLen, h]
+  · intro imm32
+    exact ⟨rfl, rfl, rfl, by simp [w52X86ByteLen]⟩
+  · intro imm32 hnn
+    refine ⟨?_, rfl, rfl, ?_⟩
+    · simp only [w52X86Step, bv64_sext32_eq_zext32_of_nonneg imm32 hnn]
+    · cases h : dst.isExt <;> simp [w52X86ByteLen, h]
+
+/-- **Rule 206 (`X86AluImmCompactAndFold`)**:
+    Proves both:
+    1. Compaction: `aluRI32 op dst (sext32 imm8)` (7 B) ≡ `aluRI8 op dst imm8` (4 B) on exact
+       `(regs, mem, flags)`.
+    2. Mixed add/sub immediate folding: `[aluRI32 .add dst c1, aluRI32 .sub dst c2]` ≡
+       `[aluRI32 .add dst (c1 - c2)]` whenever `sext64 c1 - sext64 c2 = sext64 (c1 - c2)`. -/
+theorem rule206_x86_alu_imm_compact_and_fold (s : W52X86State) (dst : Gpr) :
+    (∀ (op : AluOp) (imm8 : BitVec 8),
+      let s1 := w52X86Step (.aluRI32 op dst (BitVec.signExtend 32 imm8)) s
+      let s2 := w52X86Step (.aluRI8 op dst imm8) s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags ∧
+      w52X86ByteLen (.aluRI8 op dst imm8) < w52X86ByteLen (.aluRI32 op dst (BitVec.signExtend 32 imm8))) ∧
+    (∀ (c1 c2 : BitVec 32),
+      BitVec.signExtend 64 c1 - BitVec.signExtend 64 c2 = BitVec.signExtend 64 (c1 - c2) →
+      let s1 := w52X86Exec [.aluRI32 .add dst c1, .aluRI32 .sub dst c2] s
+      let s2 := w52X86Exec [.aluRI32 .add dst (c1 - c2)] s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧
+      w52X86ByteLen (.aluRI32 .add dst (c1 - c2)) <
+        w52X86ByteLen (.aluRI32 .add dst c1) + w52X86ByteLen (.aluRI32 .sub dst c2)) := by
+  refine ⟨?_, ?_⟩
+  · intro op imm8
+    refine ⟨?_, rfl, ?_, by simp [w52X86ByteLen]⟩
+    · simp only [w52X86Step, bv64_sext_sext8_32]
+    · simp only [w52X86Step, bv64_sext_sext8_32]
+  · intro c1 c2 hsub
+    refine ⟨?_, rfl, by simp [w52X86ByteLen]⟩
+    simp only [w52X86Exec, w52X86Step, evalAluOp, updateReg_eq, updateReg_overwrite]
+    rw [bv64_add_sub_assoc, hsub]
+
+/-- **Rule 207 (`X86RedundantTestElim`)**:
+    1. After bitwise `AND`/`OR`/`XOR`, `testSelf dst` is 100% redundant on ALL 4 flags
+       (`zf, cf, sf, of_`) and `(regs, mem)`.
+    2. After `ADD`/`SUB`, `testSelf dst` is redundant on `regs`, `mem`, `zf`, and `sf`
+       (hence identical for `eq`/`ne` branches whenever `cf` and `of_` are dead). -/
+theorem rule207_x86_redundant_test_elim (s : W52X86State) (dst src : Gpr) :
+    (∀ op : AluOp, (op = .band ∨ op = .bor ∨ op = .bxor) →
+      let s1 := w52X86Exec [.aluRR op dst src, .testSelf dst] s
+      let s2 := w52X86Exec [.aluRR op dst src] s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags) ∧
+    (∀ op : AluOp,
+      let s1 := w52X86Exec [.aluRR op dst src, .testSelf dst] s
+      let s2 := w52X86Exec [.aluRR op dst src] s
+      s1.regs = s2.regs ∧ s1.mem = s2.mem ∧
+      s1.flags.zf = s2.flags.zf ∧ s1.flags.sf = s2.flags.sf ∧
+      evalCond .eq s1.flags = evalCond .eq s2.flags ∧
+      evalCond .ne s1.flags = evalCond .ne s2.flags) := by
+  refine ⟨?_, ?_⟩
+  · intro op hop
+    rcases hop with rfl | rfl | rfl <;>
+      exact ⟨rfl, rfl, by simp [w52X86Exec, w52X86Step, w52FlagsOfAlu64, updateReg_eq]⟩
+  · intro op
+    cases op
+    · simp [w52X86Exec, w52X86Step, w52FlagsOfAlu64, flagsOfTest, evalAluOp, evalCond, updateReg_eq]
+    · simp [w52X86Exec, w52X86Step, w52FlagsOfAlu64, flagsOfSub, flagsOfTest, evalAluOp, evalCond,
+        updateReg_eq, bv64_sub_eq_zero_iff]
+    · simp [w52X86Exec, w52X86Step, w52FlagsOfAlu64, flagsOfTest, evalAluOp, evalCond, updateReg_eq]
+    · simp [w52X86Exec, w52X86Step, w52FlagsOfAlu64, flagsOfTest, evalAluOp, evalCond, updateReg_eq]
+    · simp [w52X86Exec, w52X86Step, w52FlagsOfAlu64, flagsOfTest, evalAluOp, evalCond, updateReg_eq]
+
+/-- **Rule 208 (`X86ShortenNearBranch`)**:
+    Shortening `jccRel32` (6 B) -> `jccRel8` (2 B) and `jmpRel32` (5 B) -> `jmpRel8` (2 B)
+    when the target matches (`applyRel32 next32 rel32 = w52ApplyRel8 next8 rel8`) preserves
+    taken target PC, `regs`, `mem`, `flags` and strictly shrinks bytes (`-4 B` / `-3 B`). -/
+theorem rule208_x86_shorten_near_branch (s : W52X86State) :
+    (∀ (cc : CondCode) (rel32 : BitVec 32) (rel8 : BitVec 8) (tgt : Nat),
+      applyRel32 (s.pc + 6) rel32 = some tgt →
+      w52ApplyRel8 (s.pc + 2) rel8 = some tgt →
+      evalCond cc s.flags = true →
+      let s1 := w52X86Step (.jccRel32 cc rel32) s
+      let s2 := w52X86Step (.jccRel8 cc rel8) s
+      s1.pc = s2.pc ∧ s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags ∧
+      w52X86ByteLen (.jccRel8 cc rel8) < w52X86ByteLen (.jccRel32 cc rel32)) ∧
+    (∀ (rel32 : BitVec 32) (rel8 : BitVec 8) (tgt : Nat),
+      applyRel32 (s.pc + 5) rel32 = some tgt →
+      w52ApplyRel8 (s.pc + 2) rel8 = some tgt →
+      let s1 := w52X86Step (.jmpRel32 rel32) s
+      let s2 := w52X86Step (.jmpRel8 rel8) s
+      s1.pc = s2.pc ∧ s1.regs = s2.regs ∧ s1.mem = s2.mem ∧ s1.flags = s2.flags ∧
+      w52X86ByteLen (.jmpRel8 rel8) < w52X86ByteLen (.jmpRel32 rel32)) := by
+  refine ⟨?_, ?_⟩
+  · intro cc rel32 rel8 tgt h32 h8 hcond
+    simp [w52X86Step, w52X86ByteLen, h32, h8, hcond]
+  · intro rel32 rel8 tgt h32 h8
+    simp [w52X86Step, w52X86ByteLen, h32, h8]
+
+/-- **Rule 209 (`X86JumpToNextElim`)**:
+    `jmpRel32 0` (5 B) and `jmpRel8 0` (2 B) are exact fallthrough no-ops on `(regs, mem, flags)`
+    and advance PC to `s.pc + len`. -/
+theorem rule209_x86_jump_to_next_elim (s : W52X86State) :
+    let s32 := w52X86Step (.jmpRel32 0#32) s
+    let s8  := w52X86Step (.jmpRel8 0#8) s
+    (s32.pc = s.pc + 5 ∧ s32.regs = s.regs ∧ s32.mem = s.mem ∧ s32.flags = s.flags) ∧
+    (s8.pc = s.pc + 2 ∧ s8.regs = s.regs ∧ s8.mem = s.mem ∧ s8.flags = s.flags) := by
+  have h32 : applyRel32 (s.pc + 5) 0#32 = some (s.pc + 5) := by
+    unfold applyRel32
+    have hz : (0#32 : BitVec 32).toInt = 0 := rfl
+    simp [hz]; omega
+  have h8 : w52ApplyRel8 (s.pc + 2) 0#8 = some (s.pc + 2) := by
+    unfold w52ApplyRel8
+    have hz : (0#8 : BitVec 8).toInt = 0 := rfl
+    simp [hz]; omega
+  exact ⟨by simp [w52X86Step, w52X86ByteLen, h32], by simp [w52X86Step, w52X86ByteLen, h8]⟩
+
+/-- **Rule 210 (`X86ImulPow2Shift`)**:
+    `[movImm64 tmp (1#64 <<< k), imulRR dst tmp]` (`tmp ≠ dst`, `k < 64`) agrees with
+    `[shlImm8 dst k]` on `mem` and EVERY register `r ≠ tmp`, saving 10 bytes (`4 < 14`). -/
+theorem rule210_x86_imul_pow2_shift (s : W52X86State) (dst tmp : Gpr) (k : UInt8)
+    (hne : tmp ≠ dst) (hk : k.toNat < 64) :
+    let sOrig := w52X86Exec [.movImm64 tmp (1#64 <<< k.toNat), .imulRR dst tmp] s
+    let sOpt  := w52X86Exec [.shlImm8 dst k] s
+    (∀ r : Gpr, r ≠ tmp → sOrig.regs r = sOpt.regs r) ∧
+    sOrig.mem = sOpt.mem ∧
+    w52X86ByteLen (.shlImm8 dst k) <
+      w52X86ByteLen (.movImm64 tmp (1#64 <<< k.toNat)) + w52X86ByteLen (.imulRR dst tmp) := by
+  have hmod : k.toNat % 64 = k.toNat := Nat.mod_eq_of_lt hk
+  refine ⟨?_, rfl, by simp [w52X86ByteLen]⟩
+  intro r hr
+  simp only [w52X86Exec, w52X86Step, hmod]
+  by_cases hrd : r = dst
+  · subst hrd
+    rw [updateReg_eq, updateReg_eq, updateReg_ne _ _ (Ne.symm hne), updateReg_eq]
+    exact bv64_mul_pow2 (s.regs r) k.toNat hk
+  · rw [updateReg_ne _ _ hrd, updateReg_ne _ _ hr, updateReg_ne _ _ hrd]
+
+/-- **Rule 211 (`X86RedundantLoadSpillElim`)**:
+    1. Same dst: `[loadSpill d1 off, loadSpill d1 off]` (`d1 ≠ .rbp`) ≡ `[loadSpill d1 off]` (`-4 B`).
+    2. Diff dst: `[loadSpill d1 off, loadSpill d2 off]` (`d1 ≠ .rbp`) ≡ `[loadSpill d1 off, movRR d2 d1]` (`-1 B`). -/
+theorem rule211_x86_redundant_load_spill_elim (s : W52X86State) (off : W) (d1 d2 : Gpr)
+    (hbp : d1 ≠ .rbp) :
+    let sSameOrig := w52X86Exec [.loadSpill d1 off, .loadSpill d1 off] s
+    let sSameOpt  := w52X86Exec [.loadSpill d1 off] s
+    let sDiffOrig := w52X86Exec [.loadSpill d1 off, .loadSpill d2 off] s
+    let sDiffOpt  := w52X86Exec [.loadSpill d1 off, .movRR d2 d1] s
+    (sSameOrig.regs = sSameOpt.regs ∧ sSameOrig.mem = sSameOpt.mem ∧ sSameOrig.flags = sSameOpt.flags) ∧
+    (sDiffOrig.regs = sDiffOpt.regs ∧ sDiffOrig.mem = sDiffOpt.mem ∧ sDiffOrig.flags = sDiffOpt.flags) ∧
+    w52X86ByteLen (.loadSpill d1 off) + w52X86ByteLen (.movRR d2 d1) <
+      w52X86ByteLen (.loadSpill d1 off) + w52X86ByteLen (.loadSpill d2 off) := by
+  refine ⟨⟨?_, rfl, rfl⟩, ⟨?_, rfl, rfl⟩, by simp [w52X86ByteLen]⟩
+  · simp only [w52X86Exec, w52X86Step, updateReg_ne _ _ (Ne.symm hbp), updateReg_overwrite]
+  · simp only [w52X86Exec, w52X86Step, updateReg_ne _ _ (Ne.symm hbp), updateReg_eq]
+
+/-- **Rule 212 (`X86DeadSpillStoreElim`)**:
+    Two consecutive stores to the same spill slot `[rbp - off]` reduce to the second store
+    on exact `(regs, mem, flags)`, saving 4 bytes (`4 < 8`). -/
+theorem rule212_x86_dead_spill_store_elim (s : W52X86State) (off : W) (src1 src2 : Gpr) :
+    let sOrig := w52X86Exec [.storeSpill off src1, .storeSpill off src2] s
+    let sOpt  := w52X86Exec [.storeSpill off src2] s
+    sOrig.regs = sOpt.regs ∧ sOrig.mem = sOpt.mem ∧ sOrig.flags = sOpt.flags ∧
+    w52X86ByteLen (.storeSpill off src2) <
+      w52X86ByteLen (.storeSpill off src1) + w52X86ByteLen (.storeSpill off src2) := by
+  refine ⟨rfl, ?_, rfl, by simp [w52X86ByteLen]⟩
+  simp only [w52X86Exec, w52X86Step, writeMem64Le_overwrite_same]
+
+/-! ### Wave 52 x86-64 Fail-Closed Negative Controls -/
+
+/-- Negative Control W52-x86-1: An intervening `loadSpill` between two stores to the same slot
+    BLOCKS dead spill-store elimination (deleting the first store changes `rax` from `1` to `0`). -/
+theorem neg_w52_x86_intervening_load_blocks_dead_spill_store :
+    let s0 : W52X86State :=
+      { pc := 0
+        regs := fun | .rbp => 0x1000#64 | .rdi => 1#64 | .rsi => 2#64 | _ => 0#64
+        mem := fun _ => 0
+        flags := X86Flags.zero }
+    let sOrig := w52X86Exec [.storeSpill 8#64 .rdi, .loadSpill .rax 8#64, .storeSpill 8#64 .rsi] s0
+    let sBad  := w52X86Exec [.loadSpill .rax 8#64, .storeSpill 8#64 .rsi] s0
+    sOrig.regs .rax = 1#64 ∧ sBad.regs .rax = 0#64 ∧ sOrig.regs .rax ≠ sBad.regs .rax := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Negative Control W52-x86-2: Live `CF` flag blocks eliminating `testSelf` after `ADD`
+    (`0xFFFFFFFFFFFFFFFF + 1` sets `CF = true` on `ADD`, whereas `TEST` clears `CF = false`). -/
+theorem neg_w52_x86_live_cf_blocks_add_test_elim :
+    let s0 : W52X86State :=
+      { pc := 0
+        regs := fun | .rax => 0xFFFFFFFFFFFFFFFF#64 | .rdi => 1#64 | _ => 0#64
+        mem := fun _ => 0
+        flags := X86Flags.zero }
+    let sWithTest := w52X86Exec [.aluRR .add .rax .rdi, .testSelf .rax] s0
+    let sNoTest   := w52X86Exec [.aluRR .add .rax .rdi] s0
+    evalCond .ult sWithTest.flags = false ∧
+    evalCond .ult sNoTest.flags = true ∧
+    sWithTest.flags ≠ sNoTest.flags := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Negative Control W52-x86-3: Signed negative 32-bit immediate (`0x80000000`) CANNOT be
+    compacted from `movImm32S` to `movImm32Z` (`0xFFFFFFFF80000000 ≠ 0x0000000080000000`). -/
+theorem neg_w52_x86_neg_imm32_blocks_mov_zext_compact :
+    BitVec.signExtend 64 (0x80000000#32) ≠ BitVec.zeroExtend 64 (0x80000000#32) := by
+  decide
+
+/-! ============================================================================
+    SECTION 8: Wave 52 Corpus-Firing AArch64 Rewrite Rules (IDs 220–228) + Controls
+    ============================================================================ -/
+
+/-- Architectural AArch64 register index (`X0..X30` modeled as `Fin 31`, SP explicit). -/
+abbrev W52A64Reg := Fin 31
+
+/-- Architectural AArch64 state for Wave 52 corpus peephole & stack-forwarding proofs. -/
+structure W52A64State where
+  pc   : Nat
+  regs : W52A64Reg → W
+  sp   : W
+  mem  : Mem
+  nzcv : BitVec 4
+
+def w52A64UpdateReg (regs : W52A64Reg → W) (dst : W52A64Reg) (val : W) : W52A64Reg → W :=
+  fun r => if r == dst then val else regs r
+
+private theorem w52A64UpdateReg_eq (regs : W52A64Reg → W) (dst : W52A64Reg) (val : W) :
+    w52A64UpdateReg regs dst val dst = val := by simp [w52A64UpdateReg]
+
+private theorem w52A64UpdateReg_ne (regs : W52A64Reg → W) {dst r : W52A64Reg} (val : W) (h : r ≠ dst) :
+    w52A64UpdateReg regs dst val r = regs r := by simp [w52A64UpdateReg, beq_false_of_ne h]
+
+private theorem w52A64UpdateReg_overwrite (regs : W52A64Reg → W) (dst : W52A64Reg) (v1 v2 : W) :
+    w52A64UpdateReg (w52A64UpdateReg regs dst v1) dst v2 = w52A64UpdateReg regs dst v2 := by
+  funext g
+  by_cases h : g = dst
+  · subst h; simp [w52A64UpdateReg_eq]
+  · rw [w52A64UpdateReg_ne _ _ h, w52A64UpdateReg_ne _ _ h, w52A64UpdateReg_ne _ _ h]
+
+private theorem w52A64UpdateReg_self (regs : W52A64Reg → W) (dst : W52A64Reg) :
+    w52A64UpdateReg regs dst (regs dst) = regs := by
+  funext g
+  by_cases h : g = dst
+  · subst h; simp [w52A64UpdateReg_eq]
+  · rw [w52A64UpdateReg_ne _ _ h]
+
+/-- Exact AArch64 `MOVZ rd, #imm16, LSL #(16 * hw)` 64-bit value. -/
+def w52A64MovzVal (imm16 : BitVec 16) (hw : Fin 4) : W :=
+  BitVec.zeroExtend 64 imm16 <<< (16 * hw.val)
+
+/-- Exact AArch64 `MOVK rd, #imm16, LSL #(16 * hw)` 64-bit value (preserves other 3 halfwords). -/
+def w52A64MovkVal (cur : W) (imm16 : BitVec 16) (hw : Fin 4) : W :=
+  (cur &&& ~~~((0xFFFF#64 : W) <<< (16 * hw.val))) |||
+    (BitVec.zeroExtend 64 imm16 <<< (16 * hw.val))
+
+private theorem w52A64Movk_zero_after_movz (imm16 : BitVec 16) (hw1 hw2 : Fin 4) (hne : hw1 ≠ hw2) :
+    w52A64MovkVal (w52A64MovzVal imm16 hw1) 0#16 hw2 = w52A64MovzVal imm16 hw1 := by
+  have hvalNe : hw1.val ≠ hw2.val := fun h => hne (Fin.ext h)
+  have h1 : hw1.val < 4 := hw1.isLt
+  have h2 : hw2.val < 4 := hw2.isLt
+  have hmask : ∀ k : Fin 64, (0xFFFF#64 : W).getLsbD k.val = decide (k.val < 16) := by decide
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [w52A64MovkVal, w52A64MovzVal, BitVec.getLsbD_or, BitVec.getLsbD_and,
+    BitVec.getLsbD_not, BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth,
+    BitVec.getLsbD_zero, hi, decide_true, Bool.true_and, Bool.and_false, Bool.or_false]
+  by_cases hIn1 : 16 * hw1.val ≤ i ∧ i < 16 * hw1.val + 16
+  · have hOut2 : ¬ (16 * hw2.val ≤ i ∧ i < 16 * hw2.val + 16) := by omega
+    by_cases hlt2 : i < 16 * hw2.val
+    · simp [hlt2]
+    · have hsub64 : i - 16 * hw2.val < 64 := by omega
+      have hsub16 : ¬ (i - 16 * hw2.val < 16) := by omega
+      have hm := hmask ⟨i - 16 * hw2.val, hsub64⟩
+      simp [hlt2, hm, hsub16]
+  · by_cases hlt1 : i < 16 * hw1.val
+    · simp [hlt1]
+    · have hzero : imm16.getLsbD (i - 16 * hw1.val) = false := bv_getLsbD_ge imm16 _ (by omega)
+      simp [hlt1, hzero]
+
+/-- Wave 52 AArch64 instruction subset (fixed 4-byte instructions). -/
+inductive W52A64Inst where
+  | branchRel4 (byteOffset : Int)
+  | movRR      (dst src : W52A64Reg)
+  | movz       (dst : W52A64Reg) (imm16 : BitVec 16) (hw : Fin 4)
+  | movk       (dst : W52A64Reg) (imm16 : BitVec 16) (hw : Fin 4)
+  | strU64     (rt : W52A64Reg) (off : W)
+  | ldrU64     (rt : W52A64Reg) (off : W)
+  | aluUse     (dst lhs rhs : W52A64Reg) (op : AluOp)
+  | subsRR     (dst lhs rhs : W52A64Reg)
+  deriving DecidableEq, Repr
+
+def w52A64Step (ins : W52A64Inst) (s : W52A64State) : W52A64State :=
+  match ins with
+  | .branchRel4 byteOff =>
+    let tgt : Int := (s.pc : Int) + byteOff
+    { s with pc := if 0 ≤ tgt then tgt.toNat else s.pc + 4 }
+  | .movRR dst src =>
+    { s with pc := s.pc + 4, regs := w52A64UpdateReg s.regs dst (s.regs src) }
+  | .movz dst imm16 hw =>
+    { s with pc := s.pc + 4, regs := w52A64UpdateReg s.regs dst (w52A64MovzVal imm16 hw) }
+  | .movk dst imm16 hw =>
+    { s with pc := s.pc + 4, regs := w52A64UpdateReg s.regs dst (w52A64MovkVal (s.regs dst) imm16 hw) }
+  | .strU64 rt off =>
+    { s with pc := s.pc + 4, mem := writeMem64Le s.mem (s.sp + off) (s.regs rt) }
+  | .ldrU64 rt off =>
+    { s with pc := s.pc + 4, regs := w52A64UpdateReg s.regs rt (readMem64Le s.mem (s.sp + off)) }
+  | .aluUse dst lhs rhs op =>
+    { s with pc := s.pc + 4, regs := w52A64UpdateReg s.regs dst (evalAluOp op (s.regs lhs) (s.regs rhs)) }
+  | .subsRR dst lhs rhs =>
+    let a := s.regs lhs
+    let b := s.regs rhs
+    let res := a - b
+    let fl : BitVec 4 :=
+      (if res.msb then 8#4 else 0#4) ||| (if res == 0#64 then 4#4 else 0#4)
+    { s with pc := s.pc + 4, regs := w52A64UpdateReg s.regs dst res, nzcv := fl }
+
+def w52A64Exec : List W52A64Inst → W52A64State → W52A64State
+  | [], s => s
+  | ins :: rest, s => w52A64Exec rest (w52A64Step ins s)
+
+/-- Substitute `oldR` -> `newR` in source operands of an AArch64 ALU consumer instruction. -/
+def w52A64SubstAlu (dst lhs rhs oldR newR : W52A64Reg) (op : AluOp) : W52A64Inst :=
+  .aluUse dst (if lhs == oldR then newR else lhs) (if rhs == oldR then newR else rhs) op
+
+/-- **Rule 220 (`A64BranchToNextElim`)**:
+    `B +4` advances PC by 4 bytes with zero architectural state mutation (equivalent to `[]`, `-4 B`). -/
+theorem rule220_a64_branch_to_next_elim (s : W52A64State) :
+    let s1 := w52A64Step (.branchRel4 4) s
+    s1.pc = s.pc + 4 ∧ s1.regs = s.regs ∧ s1.sp = s.sp ∧ s1.mem = s.mem ∧ s1.nzcv = s.nzcv := by
+  refine ⟨?_, rfl, rfl, rfl, rfl⟩
+  simp only [w52A64Step]
+  have hge : (0 : Int) ≤ (s.pc : Int) + 4 := by omega
+  simp only [hge, ↓reduceIte]
+  omega
+
+/-- **Rule 221 (`A64StrLdrSameElim`)**:
+    `[strU64 r1 off, ldrU64 r1 off]` ≡ `[strU64 r1 off]` on exact `(regs, sp, mem, nzcv)` (`-4 B`). -/
+theorem rule221_a64_str_ldr_same_elim (s : W52A64State) (r1 : W52A64Reg) (off : W) :
+    let sOrig := w52A64Exec [.strU64 r1 off, .ldrU64 r1 off] s
+    let sOpt  := w52A64Exec [.strU64 r1 off] s
+    sOrig.regs = sOpt.regs ∧ sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  simp only [w52A64Exec, w52A64Step, readMem64Le_writeMem64Le_eq, w52A64UpdateReg_self]
+
+/-- **Rule 222 (`A64StrLdrForwardUseElim`)**:
+    Covers BOTH 3-inst `[str r1 off, ldr r2 off, use(r2)] -> [str r1 off, use(r1)]` AND
+    4-inst `[str r1 off, ldr r2 off, mid, use(r2)] -> [str r1 off, mid, use(r1)]`
+    (for any straight-line `mid` preserving `r1, r2, sp` and independent of `r2`):
+    exact agreement on `mem`, `sp`, `nzcv`, and ALL registers `r ≠ r2` (and ALL registers
+    including `r2` whenever `dst = r2` overwrites `r2`)! -/
+theorem rule222_a64_str_ldr_forward_use_elim (s : W52A64State)
+    (r1 r2 dst lhs rhs : W52A64Reg) (off : W) (op : AluOp) :
+    -- Case A (3-instruction window)
+    (let sOrig := w52A64Exec [.strU64 r1 off, .ldrU64 r2 off, .aluUse dst lhs rhs op] s
+     let sOpt  := w52A64Exec [.strU64 r1 off, w52A64SubstAlu dst lhs rhs r2 r1 op] s
+     (∀ r : W52A64Reg, (r ≠ r2 ∨ dst = r2) → sOrig.regs r = sOpt.regs r) ∧
+     sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv) ∧
+    -- Case B (4-instruction window with independent middle instruction `mid`)
+    (∀ (mid : W52A64State → W52A64State),
+      (∀ st1 st2 : W52A64State,
+        (∀ r, r ≠ r2 → st1.regs r = st2.regs r) →
+        st1.sp = st2.sp → st1.mem = st2.mem → st1.nzcv = st2.nzcv →
+        (∀ r, r ≠ r2 → (mid st1).regs r = (mid st2).regs r) ∧
+        (mid st1).regs r2 = st1.regs r2 ∧
+        (mid st1).regs r1 = st1.regs r1 ∧
+        (mid st1).sp = (mid st2).sp ∧ (mid st1).mem = (mid st2).mem ∧ (mid st1).nzcv = (mid st2).nzcv) →
+      let s1 := w52A64Step (.aluUse dst lhs rhs op) (mid (w52A64Exec [.strU64 r1 off, .ldrU64 r2 off] s))
+      let s2 := w52A64Step (w52A64SubstAlu dst lhs rhs r2 r1 op) (mid (w52A64Exec [.strU64 r1 off] s))
+      (∀ r : W52A64Reg, (r ≠ r2 ∨ dst = r2) → s1.regs r = s2.regs r) ∧
+      s1.sp = s2.sp ∧ s1.mem = s2.mem ∧ s1.nzcv = s2.nzcv) := by
+  refine ⟨?_, ?_⟩
+  · refine ⟨?_, rfl, rfl, rfl⟩
+    intro r hr
+    simp only [w52A64Exec, w52A64Step, w52A64SubstAlu, readMem64Le_writeMem64Le_eq]
+    have hval : ∀ x : W52A64Reg,
+        w52A64UpdateReg s.regs r2 (s.regs r1) x = s.regs (if x == r2 then r1 else x) := by
+      intro x
+      by_cases hx : x = r2
+      · subst hx; simp [w52A64UpdateReg_eq]
+      · simp [beq_false_of_ne hx, w52A64UpdateReg_ne _ _ hx]
+    by_cases hrd : r = dst
+    · subst hrd; simp [w52A64UpdateReg_eq, hval]
+    · have hne2 : r ≠ r2 := by rcases hr with h | h; exact h; exact fun h2 => hrd (h2.trans h.symm)
+      rw [w52A64UpdateReg_ne _ _ hrd, w52A64UpdateReg_ne _ _ hrd, w52A64UpdateReg_ne _ _ hne2]
+  · intro mid hmid
+    have hpre : ∀ r, r ≠ r2 →
+        (w52A64Exec [.strU64 r1 off, .ldrU64 r2 off] s).regs r = (w52A64Exec [.strU64 r1 off] s).regs r := by
+      intro r hr
+      simp [w52A64Exec, w52A64Step, w52A64UpdateReg_ne _ _ hr]
+    obtain ⟨hmidR, hmidKeep2, hmidKeep1, hmidSp, hmidMem, hmidNz⟩ :=
+      hmid _ _ hpre rfl rfl rfl
+    have hval : ∀ x : W52A64Reg,
+        (mid (w52A64Exec [.strU64 r1 off, .ldrU64 r2 off] s)).regs x =
+        (mid (w52A64Exec [.strU64 r1 off] s)).regs (if x == r2 then r1 else x) := by
+      intro x
+      by_cases hx : x = r2
+      · subst hx
+        simp only [beq_self_eq_true, ↓reduceIte, hmidKeep2]
+        have h1 : (w52A64Exec [.strU64 r1 off, .ldrU64 x off] s).regs x = s.regs r1 := by
+          simp [w52A64Exec, w52A64Step, readMem64Le_writeMem64Le_eq, w52A64UpdateReg_eq]
+        have h2 : (mid (w52A64Exec [.strU64 r1 off] s)).regs r1 = s.regs r1 := by
+          by_cases h12 : r1 = x
+          · subst h12
+            have hmidSame := hmid (w52A64Exec [.strU64 r1 off] s) (w52A64Exec [.strU64 r1 off] s)
+              (fun _ _ => rfl) rfl rfl rfl
+            simpa [w52A64Exec, w52A64Step] using hmidSame.2.2.1
+          · rw [← hmidR r1 h12, hmidKeep1]
+            simp [w52A64Exec, w52A64Step, w52A64UpdateReg_ne _ _ h12]
+        rw [h1, h2]
+      · simp only [beq_false_of_ne hx, Bool.false_eq_true, ↓reduceIte]
+        exact hmidR x hx
+    refine ⟨?_, hmidSp, hmidMem, hmidNz⟩
+    intro r hr
+    simp only [w52A64Step, w52A64SubstAlu]
+    by_cases hrd : r = dst
+    · subst hrd; simp [w52A64UpdateReg_eq, hval]
+    · have hne2 : r ≠ r2 := by rcases hr with h | h; exact h; exact fun h2 => hrd (h2.trans h.symm)
+      rw [w52A64UpdateReg_ne _ _ hrd, w52A64UpdateReg_ne _ _ hrd]
+      exact hmidR r hne2
+
+/-- **Rule 223 (`A64DeadDefElim`)**:
+    A pure AArch64 register definition to `rd` immediately followed by an unconditional overwrite
+    of `rd` (with `nzcv` preserved or dead) is eliminated identically. -/
+theorem rule223_a64_dead_def_elim (s : W52A64State) (rd : W52A64Reg)
+    (deadVal newVal : W) (deadNzcv : Option (BitVec 4)) (owNzcv : Option (BitVec 4))
+    (hNzDead : deadNzcv = none ∨ owNzcv.isSome = true) :
+    let sDead : W52A64State :=
+      { s with regs := w52A64UpdateReg s.regs rd deadVal, nzcv := deadNzcv.getD s.nzcv }
+    let sOrig : W52A64State :=
+      { sDead with regs := w52A64UpdateReg sDead.regs rd newVal, nzcv := owNzcv.getD sDead.nzcv }
+    let sOpt : W52A64State :=
+      { s with regs := w52A64UpdateReg s.regs rd newVal, nzcv := owNzcv.getD s.nzcv }
+    sOrig.regs = sOpt.regs ∧ sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv := by
+  refine ⟨?_, rfl, rfl, ?_⟩
+  · simp only [w52A64UpdateReg_overwrite]
+  · rcases hNzDead with rfl | hsome
+    · rfl
+    · cases owNzcv with
+      | none => simp at hsome
+      | some f => rfl
+
+/-- **Rule 224 (`A64DeadStackStoreElim`)**:
+    A stack store `strU64 r1 off` overwritten by `strU64 r2 off` across an intervening pure
+    computation `mid` that preserves `sp` and neither reads nor writes `[sp + off]` is dead
+    and safely eliminated (`-4 B`). -/
+theorem rule224_a64_dead_stack_store_elim (s : W52A64State) (r1 r2 : W52A64Reg) (off : W)
+    (mid : W52A64State → W52A64State)
+    (hmid : ∀ st1 st2 : W52A64State,
+      st1.regs = st2.regs → st1.sp = st2.sp → st1.nzcv = st2.nzcv →
+      (∀ a : W, (∀ k : Nat, k < 8 → a ≠ st1.sp + off + BitVec.ofNat 64 k) → st1.mem a = st2.mem a) →
+      (mid st1).regs = (mid st2).regs ∧
+      (mid st1).sp = st1.sp ∧ (mid st2).sp = st2.sp ∧
+      (mid st1).nzcv = (mid st2).nzcv ∧
+      (∀ a : W, (∀ k : Nat, k < 8 → a ≠ st1.sp + off + BitVec.ofNat 64 k) →
+        (mid st1).mem a = (mid st2).mem a)) :
+    let sOrig := w52A64Step (.strU64 r2 off) (mid (w52A64Step (.strU64 r1 off) s))
+    let sOpt  := w52A64Step (.strU64 r2 off) (mid s)
+    sOrig.regs = sOpt.regs ∧ sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv := by
+  have hmemOut : ∀ a : W, (∀ k : Nat, k < 8 → a ≠ s.sp + off + BitVec.ofNat 64 k) →
+      (w52A64Step (.strU64 r1 off) s).mem a = s.mem a := by
+    intro a ha
+    exact writeMem64Le_outside s.mem (s.sp + off) (s.regs r1) a ha
+  obtain ⟨hR, hSp1, hSp2, hNz, hMem⟩ := hmid (w52A64Step (.strU64 r1 off) s) s rfl rfl rfl hmemOut
+  have hSp1' : (mid (w52A64Step (.strU64 r1 off) s)).sp = s.sp := hSp1
+  refine ⟨hR, hSp1'.trans hSp2.symm, ?_, hNz⟩
+  change writeMem64Le (mid (w52A64Step (.strU64 r1 off) s)).mem
+      ((mid (w52A64Step (.strU64 r1 off) s)).sp + off)
+      ((mid (w52A64Step (.strU64 r1 off) s)).regs r2) =
+    writeMem64Le (mid s).mem ((mid s).sp + off) ((mid s).regs r2)
+  rw [hSp1', hSp2, hR]
+  funext a
+  unfold writeMem64Le
+  by_cases h0 : a == s.sp + off
+  · simp [h0]
+  by_cases h1 : a == s.sp + off + 1#64
+  · simp [h0, h1]
+  by_cases h2 : a == s.sp + off + 2#64
+  · simp [h0, h1, h2]
+  by_cases h3 : a == s.sp + off + 3#64
+  · simp [h0, h1, h2, h3]
+  by_cases h4 : a == s.sp + off + 4#64
+  · simp [h0, h1, h2, h3, h4]
+  by_cases h5 : a == s.sp + off + 5#64
+  · simp [h0, h1, h2, h3, h4, h5]
+  by_cases h6 : a == s.sp + off + 6#64
+  · simp [h0, h1, h2, h3, h4, h5, h6]
+  by_cases h7 : a == s.sp + off + 7#64
+  · simp [h0, h1, h2, h3, h4, h5, h6, h7]
+  simp only [h0, h1, h2, h3, h4, h5, h6, h7, Bool.false_eq_true, ↓reduceIte]
+  apply hMem a
+  intro k hk
+  have hkCases : k = 0 ∨ k = 1 ∨ k = 2 ∨ k = 3 ∨ k = 4 ∨ k = 5 ∨ k = 6 ∨ k = 7 := by omega
+  rcases hkCases with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · simpa [w52A64Step, BitVec.add_zero] using h0
+  · simpa [w52A64Step] using h1
+  · simpa [w52A64Step] using h2
+  · simpa [w52A64Step] using h3
+  · simpa [w52A64Step] using h4
+  · simpa [w52A64Step] using h5
+  · simpa [w52A64Step] using h6
+  · simpa [w52A64Step] using h7
+
+/-- **Rule 225 (`A64MovPingPongElim`)**:
+    Both `[movRR a b, movRR b a]` and `[movRR a b, movRR a b]` reduce to `[movRR a b]` (`-4 B`). -/
+theorem rule225_a64_mov_ping_pong_elim (s : W52A64State) (a b : W52A64Reg) :
+    let sPing := w52A64Exec [.movRR a b, .movRR b a] s
+    let sDup  := w52A64Exec [.movRR a b, .movRR a b] s
+    let sOpt  := w52A64Exec [.movRR a b] s
+    (sPing.regs = sOpt.regs ∧ sPing.sp = sOpt.sp ∧ sPing.mem = sOpt.mem ∧ sPing.nzcv = sOpt.nzcv) ∧
+    (sDup.regs = sOpt.regs ∧ sDup.sp = sOpt.sp ∧ sDup.mem = sOpt.mem ∧ sDup.nzcv = sOpt.nzcv) := by
+  refine ⟨⟨?_, rfl, rfl, rfl⟩, ⟨?_, rfl, rfl, rfl⟩⟩
+  · simp only [w52A64Exec, w52A64Step, w52A64UpdateReg_eq]
+    funext g
+    by_cases hgb : g = b
+    · subst hgb
+      by_cases hab : g = a
+      · subst hab; simp [w52A64UpdateReg_eq]
+      · rw [w52A64UpdateReg_eq, w52A64UpdateReg_ne _ _ hab]
+    · rw [w52A64UpdateReg_ne _ _ hgb]
+  · simp only [w52A64Exec, w52A64Step]
+    by_cases hab : a = b
+    · subst hab; simp [w52A64UpdateReg_eq, w52A64UpdateReg_self]
+    · rw [w52A64UpdateReg_ne _ _ (Ne.symm hab), w52A64UpdateReg_overwrite]
+
+/-- **Rule 226 (`A64MovzMovkZeroElim`)**:
+    `[movz rd imm16 hw1, movk rd 0#16 hw2]` (`hw1 ≠ hw2`) ≡ `[movz rd imm16 hw1]`
+    on exact `(regs, sp, mem, nzcv)` (`-4 B`). -/
+theorem rule226_a64_movz_movk_zero_elim (s : W52A64State) (rd : W52A64Reg)
+    (imm16 : BitVec 16) (hw1 hw2 : Fin 4) (hne : hw1 ≠ hw2) :
+    let sOrig := w52A64Exec [.movz rd imm16 hw1, .movk rd 0#16 hw2] s
+    let sOpt  := w52A64Exec [.movz rd imm16 hw1] s
+    sOrig.regs = sOpt.regs ∧ sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  simp only [w52A64Exec, w52A64Step, w52A64UpdateReg_eq, w52A64UpdateReg_overwrite,
+    w52A64Movk_zero_after_movz imm16 hw1 hw2 hne]
+
+/-- **Rule 227 (`A64RedundantLdrElim`)**:
+    `[ldrU64 r off, ldrU64 r off]` ≡ `[ldrU64 r off]` on exact `(regs, sp, mem, nzcv)` (`-4 B`). -/
+theorem rule227_a64_redundant_ldr_elim (s : W52A64State) (r : W52A64Reg) (off : W) :
+    let sOrig := w52A64Exec [.ldrU64 r off, .ldrU64 r off] s
+    let sOpt  := w52A64Exec [.ldrU64 r off] s
+    sOrig.regs = sOpt.regs ∧ sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  simp only [w52A64Exec, w52A64Step, w52A64UpdateReg_overwrite]
+
+/-- **Rule 228 (`A64MovRegForwardUseElim`)**:
+    `[movRR dst src, aluUse useDst lhs rhs op]` agrees with
+    `[aluUse useDst (lhs[dst↦src]) (rhs[dst↦src]) op]` on `sp`, `mem`, `nzcv`, and EVERY
+    register `r ≠ dst` (and EVERY register including `dst` when `useDst = dst`) (`-4 B`). -/
+theorem rule228_a64_mov_reg_forward_use_elim (s : W52A64State)
+    (dst src useDst lhs rhs : W52A64Reg) (op : AluOp) :
+    let sOrig := w52A64Exec [.movRR dst src, .aluUse useDst lhs rhs op] s
+    let sOpt  := w52A64Exec [w52A64SubstAlu useDst lhs rhs dst src op] s
+    (∀ r : W52A64Reg, (r ≠ dst ∨ useDst = dst) → sOrig.regs r = sOpt.regs r) ∧
+    sOrig.sp = sOpt.sp ∧ sOrig.mem = sOpt.mem ∧ sOrig.nzcv = sOpt.nzcv := by
+  refine ⟨?_, rfl, rfl, rfl⟩
+  intro r hr
+  simp only [w52A64Exec, w52A64Step, w52A64SubstAlu]
+  have hval : ∀ x : W52A64Reg,
+      w52A64UpdateReg s.regs dst (s.regs src) x = s.regs (if x == dst then src else x) := by
+    intro x
+    by_cases hx : x = dst
+    · subst hx; simp [w52A64UpdateReg_eq]
+    · simp [beq_false_of_ne hx, w52A64UpdateReg_ne _ _ hx]
+  by_cases hru : r = useDst
+  · subst hru; simp [w52A64UpdateReg_eq, hval]
+  · have hne : r ≠ dst := by rcases hr with h | h; exact h; exact fun h2 => hru (h2.trans h.symm)
+    rw [w52A64UpdateReg_ne _ _ hru, w52A64UpdateReg_ne _ _ hru, w52A64UpdateReg_ne _ _ hne]
+
+/-! ### Wave 52 AArch64 Fail-Closed Negative Controls -/
+
+/-- Negative Control W52-A64-1: An intervening `ldrU64` blocks eliminating the earlier
+    `strU64` to the same stack slot (observable load value changes from `0xCAFE` to `0`). -/
+theorem neg_w52_a64_intervening_ldr_blocks_dead_stack_store :
+    let r0 : W52A64Reg := ⟨0, by omega⟩
+    let r1 : W52A64Reg := ⟨1, by omega⟩
+    let r2 : W52A64Reg := ⟨2, by omega⟩
+    let s0 : W52A64State :=
+      { pc := 0
+        regs := fun r => if r == r0 then 0xCAFE#64 else if r == r1 then 0xBEEF#64 else 0#64
+        sp := 0x2000#64, mem := fun _ => 0, nzcv := 0#4 }
+    let sOrig := w52A64Exec [.strU64 r0 0#64, .ldrU64 r2 0#64, .strU64 r1 0#64] s0
+    let sBad  := w52A64Exec [.ldrU64 r2 0#64, .strU64 r1 0#64] s0
+    sOrig.regs r2 = 0xCAFE#64 ∧ sBad.regs r2 = 0#64 ∧ sOrig.regs r2 ≠ sBad.regs r2 := by
+  refine ⟨by decide, by decide, by decide⟩
+
+/-- Negative Control W52-A64-2: Partial `MOVK` (`hw1 = hw2` OR non-`MOVZ` prior value)
+    BLOCKS `A64MovzMovkZeroElim` (`movk rd, #0` genuinely zeroes a non-zero halfword!). -/
+theorem neg_w52_a64_partial_movk_blocks_movz_zero_elim :
+    w52A64MovkVal (w52A64MovzVal 0x1234#16 ⟨0, by omega⟩) 0#16 ⟨0, by omega⟩ ≠
+      w52A64MovzVal 0x1234#16 ⟨0, by omega⟩ ∧
+    w52A64MovkVal 0xABCD000000000000#64 0#16 ⟨3, by omega⟩ ≠ 0xABCD000000000000#64 := by
+  exact ⟨by decide, by decide⟩
+
+/-- Negative Control W52-A64-3: Live `NZCV` flags block eliminating a flag-setting `SUBS`
+    even when its destination register is immediately overwritten. -/
+theorem neg_w52_a64_live_nzcv_blocks_dead_subs_elim :
+    let r0 : W52A64Reg := ⟨0, by omega⟩
+    let r1 : W52A64Reg := ⟨1, by omega⟩
+    let s0 : W52A64State :=
+      { pc := 0
+        regs := fun r => if r == r0 then 5#64 else 5#64
+        sp := 0x2000#64, mem := fun _ => 0, nzcv := 0#4 }
+    let sOrig := w52A64Exec [.subsRR r0 r0 r1, .movz r0 9#16 ⟨0, by omega⟩] s0
+    let sBad  := w52A64Exec [.movz r0 9#16 ⟨0, by omega⟩] s0
+    sOrig.regs = sBad.regs ∧ sOrig.nzcv = 4#4 ∧ sBad.nzcv = 0#4 ∧ sOrig.nzcv ≠ sBad.nzcv := by
+  refine ⟨?_, by decide, by decide, by decide⟩
+  simp only [w52A64Exec, w52A64Step, w52A64UpdateReg_overwrite]
 
 end NobleRewriteTraceExt
 

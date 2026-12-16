@@ -1,6 +1,7 @@
 import NobleNativeRefine
 import NobleRegionMachine
 import NobleNativeSym
+import X86_64Avx2Sem
 
 /-!
 # Extended Reusable Source-to-Native Validator (`NobleNativeRefineExt`)
@@ -73,6 +74,8 @@ open NobleNative (Layout Region Call Cpu Buf w apart locate total disjoint valid
   writeBytes_get_written loadBytes_congr_on roundtrip8 preserve locate_range valid_heap
   valid_frame)
 open NobleNative.Refine (calleeSaved unsaved)
+open X86_64Avx2Sem (Ymm YmmReg getLane8 ofLaneFn ofLaneFnAux getLsbD_ofLaneFnAux
+  getLane8_ofLaneFn clearUpper128 low128Mask)
 
 /-! ============================================================================
     SECTION 1: Extended Bit-Level Primitives & Big-Endian Memory Operations
@@ -600,23 +603,189 @@ theorem loadBE32_storeBE32_roundtrip {a : Call} {s : Cpu} {addr v : W} {o : Nat}
     SECTION 2: Exact x86-64 Byte-Level Instructions, Encoder, Decoder & Roundtrip
     ============================================================================ -/
 
+/-- Base+displacement addressing mode for AVX2 `vmovdqu` memory operands, matching
+    `noble_isa_lap::x86_typed::DispKind` bit-for-bit (`zero` requires `base.low3 ≠ 5`). -/
+inductive ExtDispKind where
+  | zero
+  | disp8  (d : BitVec 8)
+  | disp32 (d : BitVec 32)
+  deriving DecidableEq, Repr
+
+/-- Signed 64-bit byte displacement denoted by `ExtDispKind`. -/
+def ExtDispKind.toW : ExtDispKind → W
+  | .zero     => 0#64
+  | .disp8 d  => d.signExtend 64
+  | .disp32 d => d.signExtend 64
+
+/-- High-bank predicate (`ymm8..ymm15`) on `X86_64Avx2Sem.YmmReg`. -/
+def ymmIsExt (y : YmmReg) : Bool := decide (8 ≤ y.toNat)
+
+/-- Low 3 bits (`0..7`) of `X86_64Avx2Sem.YmmReg`. -/
+def ymmLow3 (y : YmmReg) : UInt8 := UInt8.ofNat (y.toNat % 8)
+
+/-- 4-bit architectural encoding (`0..15`) of `X86_64Avx2Sem.YmmReg`. -/
+def ymmEnc (y : YmmReg) : UInt8 := UInt8.ofNat y.toNat
+
+/-- Reconstruct `YmmReg` from `(isExt, low3)` (`low3 < 8`). -/
+def ymmOfExtLow3 (ext : Bool) (lo : UInt8) : Option YmmReg :=
+  if lo < 8 then some (YmmReg.fromNat ((if ext then 8 else 0) + lo.toNat)) else none
+
 /-- Extended x86-64 instruction set: wraps `X86_64ScalarSuperoptSem.Inst` plus
     `bswap64`, `bswap32`, `bswap16`, `rol64`, `rol64One`, `rol64Cl`, `rol32`,
-    `imulImm32`, `imul32Imm32`, 32-bit zero-extending ALU, and `callRel32` (`0xE8 rel32`). -/
+    `imulImm32`, `imul32Imm32`, 32-bit zero-extending ALU, `callRel32` (`0xE8 rel32`),
+    and AVX2 256-bit VEX ops (`vmovdquLoad`, `vmovdquStore`, `vpaddd`, `vzeroupper`). -/
 inductive ExtInst where
-  | base        (inst : Inst)
-  | bswap64     (r : Gpr)
-  | bswap32     (r : Gpr)
-  | bswap16     (r : Gpr)
-  | rol64       (r : Gpr) (imm : UInt8)
-  | rol64One    (r : Gpr)
-  | rol64Cl     (r : Gpr)
-  | rol32       (r : Gpr) (imm : UInt8)
-  | imulImm32   (dst src : Gpr) (imm : BitVec 32)
-  | imul32Imm32 (dst src : Gpr) (imm : BitVec 32)
-  | alu32       (op : ExtAlu32Op) (dst src : Gpr)
-  | callRel32   (rel : BitVec 32)
+  | base         (inst : Inst)
+  | bswap64      (r : Gpr)
+  | bswap32      (r : Gpr)
+  | bswap16      (r : Gpr)
+  | rol64        (r : Gpr) (imm : UInt8)
+  | rol64One     (r : Gpr)
+  | rol64Cl      (r : Gpr)
+  | rol32        (r : Gpr) (imm : UInt8)
+  | imulImm32    (dst src : Gpr) (imm : BitVec 32)
+  | imul32Imm32  (dst src : Gpr) (imm : BitVec 32)
+  | alu32        (op : ExtAlu32Op) (dst src : Gpr)
+  | callRel32    (rel : BitVec 32)
+  | vmovdquLoad  (dst : YmmReg) (base : Gpr) (disp : ExtDispKind)
+  | vmovdquStore (base : Gpr) (disp : ExtDispKind) (src : YmmReg)
+  | vpaddd       (dst src1 src2 : YmmReg)
+  | vzeroupper
   deriving DecidableEq, Repr
+
+/-- Exact x86-64 VEX 256-bit prefix (`L=1, W=0, X=0, map=0F`): emits canonical 2-byte `0xC5`
+    when `bExt = false` and 3-byte `0xC4` when `bExt = true`, matching `push_vex` bit-for-bit. -/
+def encodeVex256 (rExt bExt : Bool) (vvvv pp : UInt8) : List UInt8 :=
+  let vvvvInv : UInt8 := (0x0F : UInt8) - (vvvv &&& 0x0F)
+  let b2Low : UInt8 := (vvvvInv <<< 3) ||| 0x04 ||| (pp &&& 0x03)
+  if !bExt then
+    [0xC5, (if rExt then (0x00 : UInt8) else 0x80) ||| b2Low]
+  else
+    [0xC4, (if rExt then (0x00 : UInt8) else 0x80) ||| 0x41, b2Low]
+
+/-- Exact x86-64 ModRM (+ SIB `0x24` for `rsp`/`r12` + disp8/disp32) memory operand encoder,
+    matching `noble_isa_lap::x86_typed::push_disp_tail` bit-for-bit. -/
+def encodeDispTail (regLow3 : UInt8) (base : Gpr) (disp : ExtDispKind) : List UInt8 :=
+  let regBits : UInt8 := (regLow3 &&& 7) <<< 3
+  let baseLow3 : UInt8 := base.low3
+  let sib : List UInt8 := if baseLow3 == 4 then [0x24] else []
+  match disp with
+  | .zero =>
+    [(regBits ||| baseLow3)] ++ sib
+  | .disp8 d =>
+    [((0x40 : UInt8) ||| regBits ||| baseLow3)] ++ sib ++ [UInt8.ofBitVec d]
+  | .disp32 d =>
+    [((0x80 : UInt8) ||| regBits ||| baseLow3)] ++ sib ++ u32ToLeBytes d
+
+/-- Prefix-free ModRM (+ SIB + disp8/disp32) memory operand decoder for `[base + disp]`. -/
+def decodeDispTail (bExt : Bool) (bs : List UInt8) :
+    Option (UInt8 × Gpr × ExtDispKind × Nat) :=
+  match bs with
+  | modrm :: rest =>
+    let modBits := modrm >>> 6
+    let regLow3 := (modrm >>> 3) &&& 7
+    let rmLow3 := modrm &&& 7
+    if modBits == 3 then none
+    else match Gpr.ofExtLow3 bExt rmLow3 with
+    | none => none
+    | some base =>
+      if modBits == 0 then
+        if rmLow3 == 5 then none
+        else if rmLow3 == 4 then
+          match rest with
+          | 0x24 :: _ => some (regLow3, base, .zero, 2)
+          | _ => none
+        else some (regLow3, base, .zero, 1)
+      else if modBits == 1 then
+        if rmLow3 == 4 then
+          match rest with
+          | 0x24 :: d8 :: _ => some (regLow3, base, .disp8 d8.toBitVec, 3)
+          | _ => none
+        else
+          match rest with
+          | d8 :: _ => some (regLow3, base, .disp8 d8.toBitVec, 2)
+          | _ => none
+      else
+        if rmLow3 == 4 then
+          match rest with
+          | 0x24 :: b0 :: b1 :: b2 :: b3 :: _ =>
+            some (regLow3, base, .disp32 (leBytesToU32 b0 b1 b2 b3), 6)
+          | _ => none
+        else
+          match rest with
+          | b0 :: b1 :: b2 :: b3 :: _ =>
+            some (regLow3, base, .disp32 (leBytesToU32 b0 b1 b2 b3), 5)
+          | _ => none
+  | [] => none
+
+/-- Decode 2-byte VEX (`0xC5 b1 op ...`) instructions: `vzeroupper`, `vmovdqu` load/store, `vpaddd`. -/
+def decodeVex2 (b1 : UInt8) (rest : List UInt8) : Option (ExtInst × Nat) :=
+  match rest with
+  | op :: tail =>
+    if op == 0x77 then
+      if b1 == 0xF8 then some (.vzeroupper, 3) else none
+    else
+      let rExt := (b1 &&& 0x80) == 0
+      let vvvv := (0x0F : UInt8) - ((b1 >>> 3) &&& 0x0F)
+      let lBit := (b1 &&& 0x04) != 0
+      let pp := b1 &&& 0x03
+      if !lBit then none
+      else if op == 0x6F && pp == 0x02 && vvvv == 0 then
+        match decodeDispTail false tail with
+        | some (regLow3, base, disp, tailLen) =>
+          (ymmOfExtLow3 rExt regLow3).map fun dst => (.vmovdquLoad dst base disp, 3 + tailLen)
+        | none => none
+      else if op == 0x7F && pp == 0x02 && vvvv == 0 then
+        match decodeDispTail false tail with
+        | some (regLow3, base, disp, tailLen) =>
+          (ymmOfExtLow3 rExt regLow3).map fun src => (.vmovdquStore base disp src, 3 + tailLen)
+        | none => none
+      else if op == 0xFE && pp == 0x01 then
+        match tail with
+        | modrm :: _ =>
+          if modrm >>> 6 == 3 then do
+            let dst ← ymmOfExtLow3 rExt ((modrm >>> 3) &&& 7)
+            let src2 ← ymmOfExtLow3 false (modrm &&& 7)
+            some (.vpaddd dst (YmmReg.fromNat vvvv.toNat) src2, 4)
+          else none
+        | [] => none
+      else none
+  | [] => none
+
+/-- Decode 3-byte VEX (`0xC4 b1 b2 op ...`) instructions: `vmovdqu` load/store, `vpaddd`. -/
+def decodeVex3 (b1 : UInt8) (rest : List UInt8) : Option (ExtInst × Nat) :=
+  match rest with
+  | b2 :: op :: tail =>
+    let rExt := (b1 &&& 0x80) == 0
+    let xExt := (b1 &&& 0x40) == 0
+    let bExt := (b1 &&& 0x20) == 0
+    let map  := b1 &&& 0x1F
+    let wBit := (b2 &&& 0x80) != 0
+    let vvvv := (0x0F : UInt8) - ((b2 >>> 3) &&& 0x0F)
+    let lBit := (b2 &&& 0x04) != 0
+    let pp   := b2 &&& 0x03
+    if xExt || map != 1 || wBit || !lBit then none
+    else if op == 0x6F && pp == 0x02 && vvvv == 0 then
+      match decodeDispTail bExt tail with
+      | some (regLow3, base, disp, tailLen) =>
+        (ymmOfExtLow3 rExt regLow3).map fun dst => (.vmovdquLoad dst base disp, 4 + tailLen)
+      | none => none
+    else if op == 0x7F && pp == 0x02 && vvvv == 0 then
+      match decodeDispTail bExt tail with
+      | some (regLow3, base, disp, tailLen) =>
+        (ymmOfExtLow3 rExt regLow3).map fun src => (.vmovdquStore base disp src, 4 + tailLen)
+      | none => none
+    else if op == 0xFE && pp == 0x01 then
+      match tail with
+      | modrm :: _ =>
+        if modrm >>> 6 == 3 then do
+          let dst ← ymmOfExtLow3 rExt ((modrm >>> 3) &&& 7)
+          let src2 ← ymmOfExtLow3 bExt (modrm &&& 7)
+          some (.vpaddd dst (YmmReg.fromNat vvvv.toNat) src2, 5)
+        else none
+      | [] => none
+    else none
+  | _ => none
 
 /-- Exact x86-64 opcode byte for 32-bit `op r/m32, r32`. -/
 def alu32Opcode : ExtAlu32Op → UInt8
@@ -666,6 +835,17 @@ def encodeExtOnly : ExtInst → Option (List UInt8)
     some ((if rb == 0 then [] else [(0x40 : UInt8) ||| rb]) ++ [alu32Opcode op, modrm])
   | .callRel32 rel =>
     some (0xE8 :: u32ToLeBytes rel)
+  | .vmovdquLoad dst base disp =>
+    if disp == .zero && base.low3 == 5 then none
+    else some (encodeVex256 (ymmIsExt dst) base.isExt 0 0x02 ++ [0x6F] ++ encodeDispTail (ymmLow3 dst) base disp)
+  | .vmovdquStore base disp src =>
+    if disp == .zero && base.low3 == 5 then none
+    else some (encodeVex256 (ymmIsExt src) base.isExt 0 0x02 ++ [0x7F] ++ encodeDispTail (ymmLow3 src) base disp)
+  | .vpaddd dst src1 src2 =>
+    let modrm : UInt8 := (0xC0 : UInt8) ||| (ymmLow3 dst <<< 3) ||| ymmLow3 src2
+    some (encodeVex256 (ymmIsExt dst) (ymmIsExt src2) (ymmEnc src1) 0x01 ++ [0xFE, modrm])
+  | .vzeroupper =>
+    some [0xC5, 0xF8, 0x77]
   | .base _ => none
 
 /-- Prefix-free x86-64 byte decoder for the extended instructions, returning `(inst, byteLen)`. -/
@@ -738,6 +918,10 @@ def decodeExtOnly (bs : List UInt8) : Option (ExtInst × Nat) :=
           some (.alu32 aop dst src, 3)
         else none
       | _, _ => none
+    else if op == 0xC5 then
+      decodeVex2 m rest
+    else if op == 0xC4 then
+      decodeVex3 m rest
     else if m >>> 6 == 3 then do
       let aop ← alu32OfOpcode? op
       let src ← Gpr.ofExtLow3 false ((m >>> 3) &&& 7)
@@ -1000,6 +1184,279 @@ private theorem decode_encode_alu32 (op : ExtAlu32Op) (dst src : Gpr) (rest : Li
       (by decide) (by decide) (by decide) (by decide) (by decide)
       hmod (by rw [hreg, ← hs]; exact Gpr.ofExtLow3_eq src) (by rw [hrm, ← hd]; exact Gpr.ofExtLow3_eq dst)
 
+private theorem ymmOfExtLow3_eq (y : YmmReg) : ymmOfExtLow3 (ymmIsExt y) (ymmLow3 y) = some y := by
+  cases y <;> decide
+
+private theorem ymmLow3_lt8 (y : YmmReg) : (ymmLow3 y).toNat < 8 := by
+  cases y <;> decide
+
+private theorem ymmEnc_lt16 (y : YmmReg) : (ymmEnc y).toNat < 16 := by
+  cases y <;> decide
+
+private theorem ymmFromNat_enc (y : YmmReg) : YmmReg.fromNat (ymmEnc y).toNat = y := by
+  cases y <;> decide
+
+private theorem modrm_mem_fin8_decode :
+    ∀ (m : Fin 3) (a b : Fin 8),
+      let mv : UInt8 := UInt8.ofNat (m.val * 64)
+      let av : UInt8 := UInt8.ofNat a.val
+      let bv : UInt8 := UInt8.ofNat b.val
+      let modrm : UInt8 := mv ||| ((av &&& 7) <<< 3) ||| bv
+      (modrm >>> 6) = UInt8.ofNat m.val ∧
+      ((modrm >>> 3) &&& 7) = av ∧
+      (modrm &&& 7) = bv := by
+  decide
+
+private theorem vex2_b1_decode :
+    ∀ (rExt : Bool) (v : Fin 16) (pp : Fin 4),
+      let vv : UInt8 := UInt8.ofNat v.val
+      let ppv : UInt8 := UInt8.ofNat pp.val
+      let b2Low : UInt8 := (((0x0F : UInt8) - (vv &&& 0x0F)) <<< 3) ||| 0x04 ||| (ppv &&& 0x03)
+      let b1 : UInt8 := (if rExt then (0x00 : UInt8) else 0x80) ||| b2Low
+      ((b1 &&& 0x80) == 0) = rExt ∧
+      ((0x0F : UInt8) - ((b1 >>> 3) &&& 0x0F)) = vv ∧
+      ((b1 &&& 0x04) != 0) = true ∧
+      (b1 &&& 0x03) = ppv := by
+  decide
+
+private theorem vex3_b1_b2_decode :
+    ∀ (rExt : Bool) (v : Fin 16) (pp : Fin 4),
+      let vv : UInt8 := UInt8.ofNat v.val
+      let ppv : UInt8 := UInt8.ofNat pp.val
+      let b1 : UInt8 := (if rExt then (0x00 : UInt8) else 0x80) ||| 0x41
+      let b2 : UInt8 := (((0x0F : UInt8) - (vv &&& 0x0F)) <<< 3) ||| 0x04 ||| (ppv &&& 0x03)
+      ((b1 &&& 0x80) == 0) = rExt ∧
+      ((b1 &&& 0x40) == 0) = false ∧
+      ((b1 &&& 0x20) == 0) = true ∧
+      (b1 &&& 0x1F) = 1 ∧
+      ((b2 &&& 0x80) != 0) = false ∧
+      ((0x0F : UInt8) - ((b2 >>> 3) &&& 0x0F)) = vv ∧
+      ((b2 &&& 0x04) != 0) = true ∧
+      (b2 &&& 0x03) = ppv := by
+  decide
+
+private theorem decodeDispTail_encodeDispTail (regLow3 : UInt8) (hreg : regLow3.toNat < 8)
+    (base : Gpr) (disp : ExtDispKind) (hvalid : (disp == .zero && base.low3 == 5) = false)
+    (rest : List UInt8) :
+    decodeDispTail base.isExt (encodeDispTail regLow3 base disp ++ rest) =
+      some (regLow3, base, disp, (encodeDispTail regLow3 base disp).length) := by
+  have hb8 := gpr_low3_lt8 base
+  cases disp with
+  | zero =>
+    have hne5 : (base.low3 == 5) = false := by simpa using hvalid
+    have hm := modrm_mem_fin8_decode ⟨0, by omega⟩ ⟨regLow3.toNat, hreg⟩ ⟨base.low3.toNat, hb8⟩
+    have hm' :
+        let modrm := ((regLow3 &&& 7) <<< 3) ||| base.low3
+        (modrm >>> 6) = 0 ∧ ((modrm >>> 3) &&& 7) = regLow3 ∧ (modrm &&& 7) = base.low3 := by
+      simpa using hm
+    rcases hm' with ⟨hmod, hrg, hrm⟩
+    cases h4 : (base.low3 == 4)
+    · simp only [encodeDispTail, h4, ↓reduceIte, List.append_nil, List.cons_append, List.nil_append,
+        decodeDispTail, hmod, hrg, hrm, Gpr.ofExtLow3_eq, hne5, List.length_singleton]
+      rfl
+    · simp only [encodeDispTail, h4, ↓reduceIte, List.cons_append, List.nil_append,
+        decodeDispTail, hmod, hrg, hrm, Gpr.ofExtLow3_eq, hne5, List.length_cons, List.length_nil]
+      rfl
+  | disp8 d =>
+    have hm := modrm_mem_fin8_decode ⟨1, by omega⟩ ⟨regLow3.toNat, hreg⟩ ⟨base.low3.toNat, hb8⟩
+    have hm' :
+        let modrm := (0x40 : UInt8) ||| ((regLow3 &&& 7) <<< 3) ||| base.low3
+        (modrm >>> 6) = 1 ∧ ((modrm >>> 3) &&& 7) = regLow3 ∧ (modrm &&& 7) = base.low3 := by
+      simpa using hm
+    rcases hm' with ⟨hmod, hrg, hrm⟩
+    cases h4 : (base.low3 == 4)
+    · simp only [encodeDispTail, h4, ↓reduceIte, List.append_nil, List.cons_append, List.nil_append,
+        decodeDispTail, hmod, hrg, hrm, Gpr.ofExtLow3_eq, UInt8.toBitVec_ofBitVec,
+        List.length_cons, List.length_nil]
+      rfl
+    · simp only [encodeDispTail, h4, ↓reduceIte, List.cons_append, List.nil_append,
+        decodeDispTail, hmod, hrg, hrm, Gpr.ofExtLow3_eq, UInt8.toBitVec_ofBitVec,
+        List.length_cons, List.length_nil]
+      rfl
+  | disp32 d =>
+    have hm := modrm_mem_fin8_decode ⟨2, by omega⟩ ⟨regLow3.toNat, hreg⟩ ⟨base.low3.toNat, hb8⟩
+    have hm' :
+        let modrm := (0x80 : UInt8) ||| ((regLow3 &&& 7) <<< 3) ||| base.low3
+        (modrm >>> 6) = 2 ∧ ((modrm >>> 3) &&& 7) = regLow3 ∧ (modrm &&& 7) = base.low3 := by
+      simpa using hm
+    rcases hm' with ⟨hmod, hrg, hrm⟩
+    have hle := ext_leBytesToU32_u32ToLeBytes d
+    cases h4 : (base.low3 == 4)
+    · simp only [encodeDispTail, h4, Bool.false_eq_true, ↓reduceIte, u32ToLeBytes, List.append_nil,
+        List.cons_append, List.nil_append, decodeDispTail, hmod, hrg, hrm, Gpr.ofExtLow3_eq, hle,
+        List.length_cons, List.length_nil]
+      rfl
+    · simp only [encodeDispTail, h4, ↓reduceIte, u32ToLeBytes, List.cons_append, List.nil_append,
+        decodeDispTail, hmod, hrg, hrm, Gpr.ofExtLow3_eq, hle,
+        List.length_cons, List.length_nil]
+      rfl
+
+private theorem decode_encode_vzeroupper (rest : List UInt8) :
+    decodeExtInst (0xC5 :: 0xF8 :: 0x77 :: rest) = some (.vzeroupper, 3) := rfl
+
+private theorem decodeExtInst_vex2 (b1 : UInt8) (rest : List UInt8) {p : ExtInst × Nat}
+    (h : decodeVex2 b1 rest = some p) :
+    decodeExtInst (0xC5 :: b1 :: rest) = some p := by
+  have h1 : ((0xC5 : UInt8) &&& 0xF0 == 0x40) = false := rfl
+  unfold decodeExtInst decodeExtOnly
+  simp [h1, h]
+
+private theorem decodeExtInst_vex3 (b1 : UInt8) (rest : List UInt8) {p : ExtInst × Nat}
+    (h : decodeVex3 b1 rest = some p) :
+    decodeExtInst (0xC4 :: b1 :: rest) = some p := by
+  have h1 : ((0xC4 : UInt8) &&& 0xF0 == 0x40) = false := rfl
+  have h2 : ((0xC4 : UInt8) == 0xC5) = false := rfl
+  unfold decodeExtInst decodeExtOnly
+  simp [h1, h2, h]
+
+private theorem decode_encode_vmovdquLoad (dst : YmmReg) (base : Gpr) (disp : ExtDispKind)
+    (hvalid : (disp == .zero && base.low3 == 5) = false) (rest : List UInt8) :
+    decodeExtInst ((encodeVex256 (ymmIsExt dst) base.isExt 0 0x02 ++ [0x6F] ++ encodeDispTail (ymmLow3 dst) base disp) ++ rest) =
+      some (.vmovdquLoad dst base disp,
+        (encodeVex256 (ymmIsExt dst) base.isExt 0 0x02 ++ [0x6F] ++ encodeDispTail (ymmLow3 dst) base disp).length) := by
+  have hdt := decodeDispTail_encodeDispTail (ymmLow3 dst) (ymmLow3_lt8 dst) base disp hvalid rest
+  cases hb : base.isExt
+  · have hv := vex2_b1_decode (ymmIsExt dst) ⟨0, by omega⟩ ⟨2, by omega⟩
+    have hv' :
+        let b2Low : UInt8 := (((0x0F : UInt8) - ((0 : UInt8) &&& 0x0F)) <<< 3) ||| 0x04 ||| ((0x02 : UInt8) &&& 0x03)
+        let b1 : UInt8 := (if ymmIsExt dst then (0x00 : UInt8) else 0x80) ||| b2Low
+        ((b1 &&& 0x80) == 0) = ymmIsExt dst ∧
+        ((0x0F : UInt8) - ((b1 >>> 3) &&& 0x0F)) = 0 ∧
+        ((b1 &&& 0x04) != 0) = true ∧
+        (b1 &&& 0x03) = 0x02 := by simpa using hv
+    rcases hv' with ⟨hr, hvv, hl, hpp⟩
+    rw [hb] at hdt
+    simp only [encodeVex256, hb, Bool.not_false, ↓reduceIte, List.append_assoc, List.cons_append,
+      List.nil_append, List.length_cons, List.length_append]
+    apply decodeExtInst_vex2
+    simp only [decodeVex2, show ((0x6F : UInt8) == 0x77) = false from rfl, hr, hvv, hl, hpp, hdt,
+      ymmOfExtLow3_eq, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
+      Bool.and_self, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
+    omega
+  · have hv := vex3_b1_b2_decode (ymmIsExt dst) ⟨0, by omega⟩ ⟨2, by omega⟩
+    have hv' :
+        let b1 : UInt8 := (if ymmIsExt dst then (0x00 : UInt8) else 0x80) ||| 0x41
+        let b2 : UInt8 := (((0x0F : UInt8) - ((0 : UInt8) &&& 0x0F)) <<< 3) ||| 0x04 ||| ((0x02 : UInt8) &&& 0x03)
+        ((b1 &&& 0x80) == 0) = ymmIsExt dst ∧
+        ((b1 &&& 0x40) == 0) = false ∧
+        ((b1 &&& 0x20) == 0) = true ∧
+        (b1 &&& 0x1F) = 1 ∧
+        ((b2 &&& 0x80) != 0) = false ∧
+        ((0x0F : UInt8) - ((b2 >>> 3) &&& 0x0F)) = 0 ∧
+        ((b2 &&& 0x04) != 0) = true ∧
+        (b2 &&& 0x03) = 0x02 := by simpa using hv
+    rcases hv' with ⟨hr, hx, hbx, hmap, hw, hvv, hl, hpp⟩
+    rw [hb] at hdt
+    simp only [encodeVex256, hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_assoc,
+      List.cons_append, List.nil_append, List.length_cons, List.length_append]
+    apply decodeExtInst_vex3
+    simp only [decodeVex3, hr, hx, hbx, hmap, hw, hvv, hl, hpp, hdt, ymmOfExtLow3_eq,
+      Bool.not_true, Bool.false_eq_true, Bool.or_self, ↓reduceIte, beq_self_eq_true,
+      bne_self_eq_false, Bool.and_self, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
+    omega
+
+private theorem decode_encode_vmovdquStore (base : Gpr) (disp : ExtDispKind) (src : YmmReg)
+    (hvalid : (disp == .zero && base.low3 == 5) = false) (rest : List UInt8) :
+    decodeExtInst ((encodeVex256 (ymmIsExt src) base.isExt 0 0x02 ++ [0x7F] ++ encodeDispTail (ymmLow3 src) base disp) ++ rest) =
+      some (.vmovdquStore base disp src,
+        (encodeVex256 (ymmIsExt src) base.isExt 0 0x02 ++ [0x7F] ++ encodeDispTail (ymmLow3 src) base disp).length) := by
+  have hdt := decodeDispTail_encodeDispTail (ymmLow3 src) (ymmLow3_lt8 src) base disp hvalid rest
+  cases hb : base.isExt
+  · have hv := vex2_b1_decode (ymmIsExt src) ⟨0, by omega⟩ ⟨2, by omega⟩
+    have hv' :
+        let b2Low : UInt8 := (((0x0F : UInt8) - ((0 : UInt8) &&& 0x0F)) <<< 3) ||| 0x04 ||| ((0x02 : UInt8) &&& 0x03)
+        let b1 : UInt8 := (if ymmIsExt src then (0x00 : UInt8) else 0x80) ||| b2Low
+        ((b1 &&& 0x80) == 0) = ymmIsExt src ∧
+        ((0x0F : UInt8) - ((b1 >>> 3) &&& 0x0F)) = 0 ∧
+        ((b1 &&& 0x04) != 0) = true ∧
+        (b1 &&& 0x03) = 0x02 := by simpa using hv
+    rcases hv' with ⟨hr, hvv, hl, hpp⟩
+    rw [hb] at hdt
+    simp only [encodeVex256, hb, Bool.not_false, ↓reduceIte, List.append_assoc, List.cons_append,
+      List.nil_append, List.length_cons, List.length_append]
+    apply decodeExtInst_vex2
+    simp only [decodeVex2, show ((0x7F : UInt8) == 0x77) = false from rfl, hr, hvv, hl, hpp, hdt,
+      ymmOfExtLow3_eq, Bool.not_true, Bool.false_eq_true, ↓reduceIte, beq_self_eq_true,
+      Bool.and_self, show ((0x7F : UInt8) == 0x6F) = false from rfl, Bool.false_and,
+      Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
+    omega
+  · have hv := vex3_b1_b2_decode (ymmIsExt src) ⟨0, by omega⟩ ⟨2, by omega⟩
+    have hv' :
+        let b1 : UInt8 := (if ymmIsExt src then (0x00 : UInt8) else 0x80) ||| 0x41
+        let b2 : UInt8 := (((0x0F : UInt8) - ((0 : UInt8) &&& 0x0F)) <<< 3) ||| 0x04 ||| ((0x02 : UInt8) &&& 0x03)
+        ((b1 &&& 0x80) == 0) = ymmIsExt src ∧
+        ((b1 &&& 0x40) == 0) = false ∧
+        ((b1 &&& 0x20) == 0) = true ∧
+        (b1 &&& 0x1F) = 1 ∧
+        ((b2 &&& 0x80) != 0) = false ∧
+        ((0x0F : UInt8) - ((b2 >>> 3) &&& 0x0F)) = 0 ∧
+        ((b2 &&& 0x04) != 0) = true ∧
+        (b2 &&& 0x03) = 0x02 := by simpa using hv
+    rcases hv' with ⟨hr, hx, hbx, hmap, hw, hvv, hl, hpp⟩
+    rw [hb] at hdt
+    simp only [encodeVex256, hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_assoc,
+      List.cons_append, List.nil_append, List.length_cons, List.length_append]
+    apply decodeExtInst_vex3
+    simp only [decodeVex3, hr, hx, hbx, hmap, hw, hvv, hl, hpp, hdt, ymmOfExtLow3_eq,
+      Bool.not_true, Bool.false_eq_true, Bool.or_self, ↓reduceIte, beq_self_eq_true,
+      bne_self_eq_false, Bool.and_self, show ((0x7F : UInt8) == 0x6F) = false from rfl,
+      Bool.false_and, Option.map_some, Option.some.injEq, Prod.mk.injEq, true_and]
+    omega
+
+private theorem decode_encode_vpaddd (dst src1 src2 : YmmReg) (rest : List UInt8) :
+    let modrm : UInt8 := (0xC0 : UInt8) ||| (ymmLow3 dst <<< 3) ||| ymmLow3 src2
+    decodeExtInst ((encodeVex256 (ymmIsExt dst) (ymmIsExt src2) (ymmEnc src1) 0x01 ++ [0xFE, modrm]) ++ rest) =
+      some (.vpaddd dst src1 src2,
+        (encodeVex256 (ymmIsExt dst) (ymmIsExt src2) (ymmEnc src1) 0x01 ++ [0xFE, modrm]).length) := by
+  intro modrm
+  have hm := modrm_fin8_decode ⟨(ymmLow3 dst).toNat, ymmLow3_lt8 dst⟩ ⟨(ymmLow3 src2).toNat, ymmLow3_lt8 src2⟩
+  have hm' : (modrm >>> 6 == 3) = true ∧ ((modrm >>> 3) &&& 7) = ymmLow3 dst ∧ (modrm &&& 7) = ymmLow3 src2 := by
+    simpa [modrm] using hm
+  rcases hm' with ⟨hmod, hrg, hrm⟩
+  cases hb : ymmIsExt src2
+  · have hv := vex2_b1_decode (ymmIsExt dst) ⟨(ymmEnc src1).toNat, ymmEnc_lt16 src1⟩ ⟨1, by omega⟩
+    have hv' :
+        let b2Low : UInt8 := (((0x0F : UInt8) - (ymmEnc src1 &&& 0x0F)) <<< 3) ||| 0x04 ||| ((0x01 : UInt8) &&& 0x03)
+        let b1 : UInt8 := (if ymmIsExt dst then (0x00 : UInt8) else 0x80) ||| b2Low
+        ((b1 &&& 0x80) == 0) = ymmIsExt dst ∧
+        ((0x0F : UInt8) - ((b1 >>> 3) &&& 0x0F)) = ymmEnc src1 ∧
+        ((b1 &&& 0x04) != 0) = true ∧
+        (b1 &&& 0x03) = 0x01 := by simpa using hv
+    rcases hv' with ⟨hr, hvv, hl, hpp⟩
+    have hs2 : ymmOfExtLow3 false (ymmLow3 src2) = some src2 := by rw [← hb]; exact ymmOfExtLow3_eq src2
+    simp only [encodeVex256, hb, Bool.not_false, ↓reduceIte, List.append_assoc, List.cons_append,
+      List.nil_append, List.length_cons, List.length_nil]
+    apply decodeExtInst_vex2
+    simp only [decodeVex2, show ((0xFE : UInt8) == 0x77) = false from rfl, hr, hvv, hl, hpp, hmod,
+      hrg, hrm, ymmOfExtLow3_eq, hs2, ymmFromNat_enc, Bool.not_true, Bool.false_eq_true,
+      ↓reduceIte, beq_self_eq_true, Bool.and_self,
+      show ((0xFE : UInt8) == 0x6F) = false from rfl, show ((0xFE : UInt8) == 0x7F) = false from rfl,
+      Bool.false_and, Option.bind_some]
+    rfl
+  · have hv := vex3_b1_b2_decode (ymmIsExt dst) ⟨(ymmEnc src1).toNat, ymmEnc_lt16 src1⟩ ⟨1, by omega⟩
+    have hv' :
+        let b1 : UInt8 := (if ymmIsExt dst then (0x00 : UInt8) else 0x80) ||| 0x41
+        let b2 : UInt8 := (((0x0F : UInt8) - (ymmEnc src1 &&& 0x0F)) <<< 3) ||| 0x04 ||| ((0x01 : UInt8) &&& 0x03)
+        ((b1 &&& 0x80) == 0) = ymmIsExt dst ∧
+        ((b1 &&& 0x40) == 0) = false ∧
+        ((b1 &&& 0x20) == 0) = true ∧
+        (b1 &&& 0x1F) = 1 ∧
+        ((b2 &&& 0x80) != 0) = false ∧
+        ((0x0F : UInt8) - ((b2 >>> 3) &&& 0x0F)) = ymmEnc src1 ∧
+        ((b2 &&& 0x04) != 0) = true ∧
+        (b2 &&& 0x03) = 0x01 := by simpa using hv
+    rcases hv' with ⟨hr, hx, hbx, hmap, hw, hvv, hl, hpp⟩
+    have hs2 : ymmOfExtLow3 true (ymmLow3 src2) = some src2 := by rw [← hb]; exact ymmOfExtLow3_eq src2
+    simp only [encodeVex256, hb, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.append_assoc,
+      List.cons_append, List.nil_append, List.length_cons, List.length_nil]
+    apply decodeExtInst_vex3
+    simp only [decodeVex3, hr, hx, hbx, hmap, hw, hvv, hl, hpp, hmod, hrg, hrm, ymmOfExtLow3_eq,
+      hs2, ymmFromNat_enc, Bool.not_true, Bool.false_eq_true, Bool.or_self, ↓reduceIte,
+      beq_self_eq_true, bne_self_eq_false, Bool.and_self,
+      show ((0xFE : UInt8) == 0x6F) = false from rfl, show ((0xFE : UInt8) == 0x7F) = false from rfl,
+      Bool.false_and, Option.bind_some]
+    rfl
+
 /-- Public exact byte-level roundtrip theorem for all extended instructions. -/
 theorem decodeExtInst_encodeExtOnly {inst : ExtInst} {bs : List UInt8} (rest : List UInt8)
     (henc : encodeExtOnly inst = some bs) :
@@ -1055,6 +1512,28 @@ theorem decodeExtInst_encodeExtOnly {inst : ExtInst} {bs : List UInt8} (rest : L
     simp only [encodeExtOnly, Option.some.injEq] at henc
     subst henc
     simpa [u32ToLeBytes] using decode_encode_callRel32 rel rest
+  | vmovdquLoad dst base disp =>
+    unfold encodeExtOnly at henc
+    cases hv : (disp == .zero && base.low3 == 5)
+    · simp only [hv, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at henc
+      subst henc
+      exact decode_encode_vmovdquLoad dst base disp hv rest
+    · simp [hv] at henc
+  | vmovdquStore base disp src =>
+    unfold encodeExtOnly at henc
+    cases hv : (disp == .zero && base.low3 == 5)
+    · simp only [hv, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at henc
+      subst henc
+      exact decode_encode_vmovdquStore base disp src hv rest
+    · simp [hv] at henc
+  | vpaddd dst src1 src2 =>
+    simp only [encodeExtOnly, Option.some.injEq] at henc
+    subst henc
+    exact decode_encode_vpaddd dst src1 src2 rest
+  | vzeroupper =>
+    simp only [encodeExtOnly, Option.some.injEq] at henc
+    subst henc
+    exact decode_encode_vzeroupper rest
 
 /-- Decode a whole contiguous x86-64 byte stream into `(pc, inst, byteLen)` triples.
     Rejects any undecodable byte, zero-length decode, or trailing unconsumed byte. -/
@@ -1360,8 +1839,10 @@ def stepExtInst (L : Layout) (a : Call) (callees : List ExtCalleeContract)
              1 + c.inclusiveInstBound + 1,
              callIdx + 1)
         else ({s with ok := false}, 1, callIdx)
+  | .vmovdquLoad _ _ _ | .vmovdquStore _ _ _ | .vpaddd _ _ _ | .vzeroupper =>
+    ({s with ok := false}, 1, callIdx)
 
-/-- Restricted flag invariant theorem: every extended op (`bswap`, `rol`, `imulImm32`,
+/-- Restricted flag invariant theorem: every scalar extended op (`bswap`, `rol`, `imulImm32`,
     `alu32`, `callRel32`) leaves `flags = none` (zero stale flags!). -/
 theorem extStep_clears_flags (L : Layout) (a : Call) (callees : List ExtCalleeContract)
     (havoc : Nat → Gpr → W) (callIdx : Nat) (s : Cpu) (nextPC : Nat) (inst : ExtInst)
@@ -1395,6 +1876,8 @@ theorem extStep_clears_flags (L : Layout) (a : Call) (callees : List ExtCalleeCo
           | none => intro h; cases h
           | some rh => intro _; rfl
         · intro h; cases h
+  | vmovdquLoad _ _ _ | vmovdquStore _ _ _ | vpaddd _ _ _ | vzeroupper =>
+    intro h; cases h
 
 /-- Look up the decoded instruction at `pc`. -/
 def findDecodedAtPC (decoded : List (Nat × ExtInst × Nat)) (pc : Nat) :
@@ -4125,6 +4608,8 @@ private theorem symStepExtBody_sound (L : Layout) (a : Call) (callees : List Ext
                 exact extExprBnd_mono (Nat.le_succ _) _ (hrel.stk_bnd pr hpr)
           · cases hrep
         · cases hstep
+  | vmovdquLoad _ _ _ | vmovdquStore _ _ _ | vpaddd _ _ _ | vzeroupper =>
+    cases hstep
 
 /-- Every successful `symExecExtBody` only appends events to `S.events`. -/
 private theorem symExecExtBody_events_prefix (L : Layout) (callees : List ExtCalleeContract)
@@ -4236,6 +4721,8 @@ private theorem symExecExtBody_events_prefix (L : Layout) (callees : List ExtCal
               split at hst
               · cases hst; exact ⟨[_], rfl⟩
               · cases hst
+        | vmovdquLoad _ _ _ | vmovdquStore _ _ _ | vpaddd _ _ _ | vzeroupper =>
+          cases hst
       obtain ⟨e1, he1⟩ := h1
       obtain ⟨e2, he2⟩ := symExecExtBody_events_prefix L callees allowed rest S1 Sfin h
       exact ⟨e1 ++ e2, by rw [he2, he1, List.append_assoc]⟩
@@ -6210,6 +6697,730 @@ theorem neg_inst4_stale_flag_after_bswap16_rol64One_imul32_faults (a : Call) (s 
     sM1.flags = none ∧ sM2.ok = false := by
   refine ⟨rfl, ?_, rfl, ?_, rfl, ?_, rfl, ?_⟩ <;>
     simp [stepExtInst, NobleNative.step, NobleNative.regOp, NobleNative.arith, requireB, put]
+
+/-! ============================================================================
+    SECTION 8: AVX2 256-Bit YMM Operational Semantics, Soundness & ChaCha20 Instance
+    ============================================================================ -/
+
+/-- 256-bit YMM architectural register file (`ymm0..ymm15`, aligned with `X86_64Avx2Sem`). -/
+abbrev ExtYmmFile := YmmReg → Ymm
+
+/-- Update one 256-bit YMM register in `ExtYmmFile`. -/
+def updateExtYmm (yf : ExtYmmFile) (dst : YmmReg) (v : Ymm) : ExtYmmFile :=
+  fun r => if r == dst then v else yf r
+
+private theorem updateExtYmm_eq (yf : ExtYmmFile) (dst : YmmReg) (v : Ymm) :
+    updateExtYmm yf dst v dst = v := by simp [updateExtYmm]
+
+private theorem updateExtYmm_ne (yf : ExtYmmFile) {dst r : YmmReg} (v : Ymm) (h : r ≠ dst) :
+    updateExtYmm yf dst v r = yf r := by simp [updateExtYmm, beq_false_of_ne h]
+
+/-- Extract 32-bit little-endian lane `k` (`0..7`) from a 256-bit `Ymm` register. -/
+def getLane32 (v : Ymm) (k : Nat) : BitVec 32 :=
+  BitVec.extractLsb' (32 * k) 32 v
+
+/-- Exact x86-64 AVX2 `vpaddd ymm, ymm, ymm`: 8×32-bit modular lane-wise addition
+    (zero carry propagation across 32-bit lane boundaries). -/
+def vpaddd256 (a b : Ymm) : Ymm :=
+  ofLaneFn fun j =>
+    let lane := j / 4
+    let byteInLane := j % 4
+    let sum32 : BitVec 32 := getLane32 a lane + getLane32 b lane
+    BitVec.extractLsb' (8 * byteInLane) 8 sum32
+
+/-- Fundamental 8×u32 lane theorem for `vpaddd256` (pure Lean 4.35 kernel, zero `bv_decide`). -/
+theorem getLane32_vpaddd256 (a b : Ymm) (k : Nat) (hk : k < 8) :
+    getLane32 (vpaddd256 a b) k = getLane32 a k + getLane32 b k := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [getLane32, BitVec.getLsbD_extractLsb', vpaddd256, ofLaneFn]
+  rw [getLsbD_ofLaneFnAux _ 32 (32 * k + i) (by omega) (by omega)]
+  have hlt : 32 * k + i < 8 * 32 := by omega
+  have hdiv : (32 * k + i) / 8 / 4 = k := by omega
+  have hmod : (32 * k + i) / 8 % 4 = i / 8 := by omega
+  have hbit : (32 * k + i) % 8 = i % 8 := by omega
+  have hlt8 : i % 8 < 8 := Nat.mod_lt i (by omega)
+  have hre : 8 * (i / 8) + i % 8 = i := by omega
+  simp only [hlt, ↓reduceIte, hdiv, hmod, hbit, BitVec.getLsbD_extractLsb', hlt8, decide_true,
+    Bool.true_and, hre, hi]
+
+/-- `vpaddd256` is commutative on all 256-bit vectors. -/
+theorem vpaddd256_comm (a b : Ymm) : vpaddd256 a b = vpaddd256 b a := by
+  unfold vpaddd256
+  congr 1; funext j; dsimp only
+  rw [BitVec.add_comm]
+
+/-- `vpaddd256` is associative on all 256-bit vectors. -/
+theorem vpaddd256_assoc (a b c : Ymm) :
+    vpaddd256 (vpaddd256 a b) c = vpaddd256 a (vpaddd256 b c) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro bit hbit
+  have hk : bit / 32 < 8 := by omega
+  have hi : bit % 32 < 32 := Nat.mod_lt bit (by omega)
+  have hre : 32 * (bit / 32) + bit % 32 = bit := by omega
+  have hproj : ∀ v : Ymm, v.getLsbD bit = (getLane32 v (bit / 32)).getLsbD (bit % 32) := by
+    intro v
+    simp only [getLane32, BitVec.getLsbD_extractLsb', hi, decide_true, Bool.true_and, hre]
+  rw [hproj, hproj, getLane32_vpaddd256 _ _ _ hk, getLane32_vpaddd256 _ _ _ hk,
+      getLane32_vpaddd256 _ _ _ hk, getLane32_vpaddd256 _ _ _ hk, BitVec.add_assoc]
+
+/-- Exact x86-64 `vzeroupper`: zeroes bits `[128..255]` of all 16 YMM registers while
+    preserving bits `[0..127]`. -/
+def vzeroupperFile (yf : ExtYmmFile) : ExtYmmFile :=
+  fun r => clearUpper128 (yf r)
+
+private theorem low128Mask_getLsbD (i : Nat) (hi : i < 256) :
+    low128Mask.getLsbD i = decide (i < 128) := by
+  unfold low128Mask
+  rw [BitVec.getLsbD_ofNat]
+  simp only [hi, decide_true, Bool.true_and]
+  exact Nat.testBit_two_pow_sub_one 128 i
+
+/-- `vzeroupper` zeroes bits `[128..255]` of every YMM register `r`. -/
+theorem vzeroupper_clears_upper128 (yf : ExtYmmFile) (r : YmmReg) :
+    (vzeroupperFile yf r >>> (128 : Nat)) = 0#256 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [vzeroupperFile, clearUpper128, BitVec.getLsbD_ushiftRight, BitVec.getLsbD_and,
+    BitVec.getLsbD_zero]
+  by_cases hlt : 128 + i < 256
+  · rw [low128Mask_getLsbD (128 + i) hlt]
+    simp [show ¬(128 + i < 128) by omega]
+  · rw [BitVec.getLsbD_of_ge _ _ (by omega)]
+    simp
+
+/-- `vzeroupper` preserves bits `[0..127]` of every YMM register `r`. -/
+theorem vzeroupper_preserves_low128 (yf : ExtYmmFile) (r : YmmReg) :
+    (vzeroupperFile yf r).setWidth 128 = (yf r).setWidth 128 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [vzeroupperFile, clearUpper128, BitVec.getLsbD_setWidth, BitVec.getLsbD_and,
+    hi, decide_true, Bool.true_and]
+  rw [low128Mask_getLsbD i (by omega)]
+  simp [hi]
+
+/-- `vzeroupper` is idempotent. -/
+theorem vzeroupper_idempotent (yf : ExtYmmFile) :
+    vzeroupperFile (vzeroupperFile yf) = vzeroupperFile yf := by
+  funext r
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [vzeroupperFile, clearUpper128, BitVec.getLsbD_and]
+  rw [low128Mask_getLsbD i hi]
+  cases decide (i < 128) <;> simp
+
+/-- Read `n` little-endian bytes from region-backed heap `Buf` into a 256-bit `Ymm`. -/
+def loadBytes256Aux (buf : Buf) (o : Nat) : Nat → Option Ymm
+  | 0 => some 0#256
+  | k + 1 =>
+    match buf[o + k]?, loadBytes256Aux buf o k with
+    | some (some b), some acc =>
+      some (acc ||| (BitVec.zeroExtend 256 b.toBitVec <<< (8 * k)))
+    | _, _ => none
+
+/-- Read 32 initialized little-endian bytes from `buf` at heap offset `o`. -/
+def loadBytes256 (buf : Buf) (o : Nat) : Option Ymm :=
+  loadBytes256Aux buf o 32
+
+/-- Write `n` little-endian bytes from a 256-bit `Ymm` into `buf` at heap offset `o`. -/
+def writeBytes256Aux (o : Nat) (v : Ymm) : Nat → Buf → Buf
+  | 0, buf => buf
+  | k + 1, buf =>
+    let buf' := writeBytes256Aux o v k buf
+    buf'.setIfInBounds (o + k) (some (UInt8.ofBitVec (getLane8 v k)))
+
+/-- Write 32 little-endian bytes from a 256-bit `Ymm` into `buf` at heap offset `o`. -/
+def writeBytes256 (o : Nat) (v : Ymm) (buf : Buf) : Buf :=
+  writeBytes256Aux o v 32 buf
+
+theorem writeBytes256Aux_size (o : Nat) (v : Ymm) : ∀ (n : Nat) (buf : Buf),
+    (writeBytes256Aux o v n buf).size = buf.size
+  | 0, _ => rfl
+  | k + 1, buf => by
+    simp only [writeBytes256Aux, Array.size_setIfInBounds]
+    exact writeBytes256Aux_size o v k buf
+
+theorem writeBytes256_size (o : Nat) (v : Ymm) (buf : Buf) :
+    (writeBytes256 o v buf).size = buf.size :=
+  writeBytes256Aux_size o v 32 buf
+
+theorem writeBytes256Aux_get_of_lt (o : Nat) (v : Ymm) : ∀ (n : Nat) (buf : Buf) (j : Nat),
+    j < o → (writeBytes256Aux o v n buf)[j]? = buf[j]?
+  | 0, _, _, _ => rfl
+  | k + 1, buf, j, hlt => by
+    simp only [writeBytes256Aux]
+    have hne : o + k ≠ j := by omega
+    rw [Array.getElem?_setIfInBounds]
+    simp only [bne_iff_ne, hne, ↓reduceIte, if_neg hne]
+    exact writeBytes256Aux_get_of_lt o v k buf j hlt
+
+theorem writeBytes256Aux_get_of_le (o : Nat) (v : Ymm) : ∀ (n : Nat) (buf : Buf) (j : Nat),
+    o + n ≤ j → (writeBytes256Aux o v n buf)[j]? = buf[j]?
+  | 0, _, _, _ => rfl
+  | k + 1, buf, j, hle => by
+    simp only [writeBytes256Aux]
+    have hne : o + k ≠ j := by omega
+    rw [Array.getElem?_setIfInBounds]
+    simp only [if_neg hne]
+    exact writeBytes256Aux_get_of_le o v k buf j (by omega)
+
+theorem writeBytes256Aux_get_written (o : Nat) (v : Ymm) : ∀ (n : Nat) (buf : Buf) (k : Nat),
+    k < n → o + n ≤ buf.size →
+    (writeBytes256Aux o v n buf)[o + k]? = some (some (UInt8.ofBitVec (getLane8 v k)))
+  | 0, _, _, hk, _ => by omega
+  | m + 1, buf, k, hk, hb => by
+    simp only [writeBytes256Aux]
+    have hsz : (writeBytes256Aux o v m buf).size = buf.size := writeBytes256Aux_size o v m buf
+    have hin : o + m < (writeBytes256Aux o v m buf).size := by omega
+    rw [Array.getElem?_setIfInBounds]
+    by_cases heq : m = k
+    · subst heq; simp [hin]
+    · have hne : o + m ≠ o + k := by omega
+      simp only [if_neg hne]
+      exact writeBytes256Aux_get_written o v m buf k (by omega) (by omega)
+
+private theorem byteTerm256_bits (v : Ymm) (k j : Nat) (hj : j < 256) :
+    ((BitVec.zeroExtend 256 (UInt8.ofBitVec (getLane8 v k)).toBitVec) <<< (8 * k)).getLsbD j =
+      (decide (8 * k ≤ j) && decide (j < 8 * k + 8) && v.getLsbD j) := by
+  rw [BitVec.getLsbD_shiftLeft, decide_eq_true hj, Bool.true_and]
+  by_cases hlt : j < 8 * k
+  · simp [hlt, Nat.not_le.mpr hlt]
+  · have hge : 8 * k ≤ j := Nat.le_of_not_lt hlt
+    have hlt256 : j - 8 * k < 256 := by omega
+    rw [decide_eq_false hlt, Bool.not_false, Bool.true_and, BitVec.getLsbD_setWidth,
+      decide_eq_true hlt256, Bool.true_and, UInt8.toBitVec_ofBitVec, getLane8,
+      BitVec.getLsbD_extractLsb', show 8 * k + (j - 8 * k) = j by omega]
+    simp [hge, show j - 8 * k < 8 ↔ j < 8 * k + 8 by omega]
+
+/-- Exact 32-byte little-endian `loadBytes256` / `writeBytes256` roundtrip theorem. -/
+theorem loadBytes256_writeBytes256_roundtrip (o : Nat) (v : Ymm) (buf : Buf)
+    (hb : o + 32 ≤ buf.size) :
+    loadBytes256 (writeBytes256 o v buf) o = some v := by
+  have h : ∀ k, k ≤ 32 → ∃ x, loadBytes256Aux (writeBytes256Aux o v 32 buf) o k = some x ∧
+      ∀ j, j < 256 → x.getLsbD j = (decide (j < 8 * k) && v.getLsbD j) := by
+    intro k hk
+    induction k with
+    | zero => exact ⟨0#256, rfl, fun j _ => by simp⟩
+    | succ k ih =>
+      obtain ⟨x, prev, bits⟩ := ih (by omega)
+      rw [loadBytes256Aux, writeBytes256Aux_get_written o v 32 buf k (by omega) hb, prev]
+      refine ⟨x ||| (BitVec.zeroExtend 256 (UInt8.ofBitVec (getLane8 v k)).toBitVec <<< (8 * k)), rfl, ?_⟩
+      intro j hj
+      rw [BitVec.getLsbD_or, bits j hj, byteTerm256_bits v k j hj]
+      by_cases lo : j < 8 * k
+      · simp [lo, Nat.not_le.mpr lo, show j < 8 * (k + 1) by omega]
+      · simp [lo, Nat.le_of_not_lt lo, Nat.mul_add]
+  obtain ⟨x, hx, bits⟩ := h 32 (by omega)
+  refine hx.trans (congrArg some (BitVec.eq_of_getLsbD_eq ?_))
+  intro j hj
+  rw [bits j hj, decide_eq_true (show j < 8 * 32 by omega), Bool.true_and]
+
+/-- Writing 32 bytes to an authorized writable region preserves `ExtHeapFootprint`
+    (all read-only regions and all regions outside `allowed` are byte-for-byte untouched!). -/
+theorem writeBytes256_footprint {rs : List Region} {allowed : List Nat} {h : Buf}
+    {addr : W} {v : Ymm} {ridx o : Nat}
+    (hloc : locateIdx rs 0 0 addr.toNat 32 = some (ridx, o, true))
+    (hallow : ridx ∈ allowed) :
+    ExtHeapFootprint rs allowed h (writeBytes256 o v h) := by
+  refine ⟨writeBytes256_size o v h, ?_⟩
+  intro o' idx' wr' hoff hcond
+  have hne : idx' ≠ ridx ∨ wr' ≠ true := by
+    rcases hcond with hro | hnot
+    · exact Or.inr (by simp [hro])
+    · exact Or.inl (fun heq => hnot (heq ▸ hallow))
+  rcases offsetRegionIdx_disjoint_of_ne rs 0 0 addr.toNat 32 ridx o o' idx' true wr' hloc hoff hne with
+    hlt | hle
+  · exact writeBytes256Aux_get_of_lt o v 32 h o' hlt
+  · exact writeBytes256Aux_get_of_le o v 32 h o' hle
+
+/-- Extended AVX2 machine state pairing `NobleNative.Cpu` with the 16 256-bit YMM registers. -/
+structure ExtAvx2Cpu where
+  cpu : Cpu
+  ymm : ExtYmmFile
+
+/-- Single-step execution of ALL `ExtInst` instructions (scalar + linked `callRel32` +
+    AVX2 `vmovdquLoad`, `vmovdquStore`, `vpaddd`, `vzeroupper`) over `ExtAvx2Cpu`.
+    - `vmovdquLoad` enforces 32-byte region bounds + initialized-byte check; faults (`ok := false`) on OOB/uninit.
+    - `vmovdquStore` enforces 32-byte writable-region authorization; faults (`ok := false`) on RO/OOB.
+    - `vpaddd` computes exact 8×u32 modular lane-wise sum (`vpaddd256`).
+    - `vzeroupper` zeroes bits `[128..255]` of all 16 YMM registers (`vzeroupperFile`).
+    - Per Intel SDM Vol. 2, AVX2 VEX ops leave GPRs and RFLAGS unchanged. -/
+def stepExtAvx2Inst (L : Layout) (a : Call) (callees : List ExtCalleeContract)
+    (havoc : Nat → Gpr → W) (callIdx : Nat) (st : ExtAvx2Cpu) (nextPC : Nat) :
+    ExtInst → ExtAvx2Cpu × Nat × Nat
+  | .vmovdquLoad dst base disp =>
+    let addr := st.cpu.r base + disp.toW
+    match locate a.regions 0 addr.toNat 32 with
+    | some (o, _) =>
+      match loadBytes256 st.cpu.heap o with
+      | some v =>
+        ({ cpu := { st.cpu with pc := nextPC }, ymm := updateExtYmm st.ymm dst v }, 1, callIdx)
+      | none =>
+        ({ st with cpu := { st.cpu with ok := false } }, 1, callIdx)
+    | none =>
+      ({ st with cpu := { st.cpu with ok := false } }, 1, callIdx)
+  | .vmovdquStore base disp src =>
+    let addr := st.cpu.r base + disp.toW
+    match locate a.regions 0 addr.toNat 32 with
+    | some (o, true) =>
+      ({ st with cpu := { st.cpu with pc := nextPC, heap := writeBytes256 o (st.ymm src) st.cpu.heap } }, 1, callIdx)
+    | _ =>
+      ({ st with cpu := { st.cpu with ok := false } }, 1, callIdx)
+  | .vpaddd dst src1 src2 =>
+    ({ cpu := { st.cpu with pc := nextPC },
+       ymm := updateExtYmm st.ymm dst (vpaddd256 (st.ymm src1) (st.ymm src2)) }, 1, callIdx)
+  | .vzeroupper =>
+    ({ cpu := { st.cpu with pc := nextPC }, ymm := vzeroupperFile st.ymm }, 1, callIdx)
+  | inst =>
+    let (c', cost, callIdx') := stepExtInst L a callees havoc callIdx st.cpu nextPC inst
+    ({ cpu := c', ymm := st.ymm }, cost, callIdx')
+
+/-- Bounded execution of a decoded extended + AVX2 program from arbitrary `(a, ymm0)`. -/
+def execExtAvx2Run (L : Layout) (a : Call) (callees : List ExtCalleeContract)
+    (havoc : Nat → Gpr → W) (decoded : List (Nat × ExtInst × Nat)) :
+    Nat → Nat → Nat → ExtAvx2Cpu → Option (ExtAvx2Cpu × Nat)
+  | 0, accInsns, _, st =>
+    if st.cpu.ok && st.cpu.returned.isSome then some (st, accInsns) else none
+  | fuel + 1, accInsns, callIdx, st =>
+    if !st.cpu.ok then none
+    else if st.cpu.returned.isSome then some (st, accInsns)
+    else
+      match findDecodedAtPC decoded st.cpu.pc with
+      | none => none
+      | some (inst, len) =>
+        let (st', cost, callIdx') := stepExtAvx2Inst L a callees havoc callIdx st (st.cpu.pc + len) inst
+        if st'.cpu.ok then execExtAvx2Run L a callees havoc decoded fuel (accInsns + cost) callIdx' st'
+        else none
+
+/-- Top-level raw-byte execution of an `ExtProg` on `ExtAvx2Cpu` from arbitrary `(a, ymm0)`. -/
+def execExtAvx2Prog (P : ExtProg) (a : Call) (ymm0 : ExtYmmFile) (havoc : Nat → Gpr → W) (fuel : Nat) :
+    Option (ExtAvx2Cpu × Nat) :=
+  match decodeExtProg P.codeBytes with
+  | none => none
+  | some decoded => execExtAvx2Run P.layout a P.callees havoc decoded fuel 0 0 ⟨entry a, ymm0⟩
+
+/-! ### Instance 5: ChaCha20 64-Byte AVX2 Final-Add Machine-Code Kernel + 4 Fail-Closed Negative Controls -/
+
+/-- Exact 42-byte x86-64 AVX2 machine code for ChaCha20 64-byte final-add (`16×u32` via two
+    256-bit `vmovdqu`+`vpaddd`+`vmovdqu` halves + `vzeroupper` + `xor eax, eax` + `ret`),
+    exercising BOTH 2-byte `0xC5` VEX and 3-byte `0xC4` VEX, low (`ymm0/1`) and high (`ymm8/9`)
+    YMM registers, `DispKind.zero` and `DispKind.disp8 32`:
+    ```
+    00: c5 fe 6f 07          vmovdqu ymm0, [rdi]
+    04: c5 fe 6f 0e          vmovdqu ymm1, [rsi]
+    08: c5 fd fe c1          vpaddd  ymm0, ymm0, ymm1
+    0c: c5 fe 7f 02          vmovdqu [rdx], ymm0
+    10: c5 7e 6f 47 20       vmovdqu ymm8, [rdi+32]
+    15: c5 7e 6f 4e 20       vmovdqu ymm9, [rsi+32]
+    1a: c4 41 3d fe c1       vpaddd  ymm8, ymm8, ymm9
+    1f: c5 7e 7f 42 20       vmovdqu [rdx+32], ymm8
+    24: c5 f8 77             vzeroupper
+    27: 31 c0                xor     eax, eax
+    29: c3                   ret
+    ``` -/
+def chacha20Avx2FinalAddBytes : List UInt8 :=
+  [ 0xC5, 0xFE, 0x6F, 0x07,
+    0xC5, 0xFE, 0x6F, 0x0E,
+    0xC5, 0xFD, 0xFE, 0xC1,
+    0xC5, 0xFE, 0x7F, 0x02,
+    0xC5, 0x7E, 0x6F, 0x47, 0x20,
+    0xC5, 0x7E, 0x6F, 0x4E, 0x20,
+    0xC4, 0x41, 0x3D, 0xFE, 0xC1,
+    0xC5, 0x7E, 0x7F, 0x42, 0x20,
+    0xC5, 0xF8, 0x77,
+    0x31, 0xC0,
+    0xC3 ]
+
+def chacha20Avx2FinalAddProg : ExtProg where
+  layout := ⟨[], [], 0⟩
+  codeBytes := chacha20Avx2FinalAddBytes
+  callees := []
+
+/-- Exact decoded instruction list for `chacha20Avx2FinalAddBytes` (11 instructions, 42 bytes). -/
+def chacha20Avx2FinalAddDecoded : List (Nat × ExtInst × Nat) :=
+  [ (0,  .vmovdquLoad .ymm0 .rdi .zero, 4),
+    (4,  .vmovdquLoad .ymm1 .rsi .zero, 4),
+    (8,  .vpaddd .ymm0 .ymm0 .ymm1, 4),
+    (12, .vmovdquStore .rdx .zero .ymm0, 4),
+    (16, .vmovdquLoad .ymm8 .rdi (.disp8 32#8), 5),
+    (21, .vmovdquLoad .ymm9 .rsi (.disp8 32#8), 5),
+    (26, .vpaddd .ymm8 .ymm8 .ymm9, 5),
+    (31, .vmovdquStore .rdx (.disp8 32#8) .ymm8, 5),
+    (36, .vzeroupper, 3),
+    (39, .alu32 .xor32 .rax .rax, 2),
+    (41, .base (.reg .ret), 1) ]
+
+/-- Instance 5 decodes bit-for-bit via `decodeExtProg` (`rfl`) with exact 11-instruction bound! -/
+theorem inst5_chacha20Avx2FinalAdd_decodes :
+    decodeExtProg chacha20Avx2FinalAddBytes = some chacha20Avx2FinalAddDecoded ∧
+    extInclusiveInstBound chacha20Avx2FinalAddProg = 11 := ⟨rfl, rfl⟩
+
+/-- Factored 11-step execution lemma for Instance 5 (`chacha20Avx2FinalAddProg`), keeping
+    `sumLo`/`sumHi`/`heap1`/`heap2` abstract so neither Lean elaboration nor `nanoda_bin`
+    unfolds 256-bit vector/buffer terms during symbolic stepping. -/
+private theorem inst5_exec_steps (a : Call) (ymm0 : ExtYmmFile) (havoc : Nat → Gpr → W)
+    (oW0 oI0 oO0 oW1 oI1 oO1 : Nat) (wrW0 wrI0 wrW1 wrI1 : Bool)
+    (wLo iLo wHi iHi sumLo sumHi : Ymm) (heap1 heap2 : Buf)
+    (hlW0 : locate a.regions 0 (a.regs .rdi).toNat 32 = some (oW0, wrW0))
+    (hlI0 : locate a.regions 0 (a.regs .rsi).toNat 32 = some (oI0, wrI0))
+    (hlO0 : locate a.regions 0 (a.regs .rdx).toNat 32 = some (oO0, true))
+    (hlW1 : locate a.regions 0 (a.regs .rdi + 32#64).toNat 32 = some (oW1, wrW1))
+    (hlI1 : locate a.regions 0 (a.regs .rsi + 32#64).toNat 32 = some (oI1, wrI1))
+    (hlO1 : locate a.regions 0 (a.regs .rdx + 32#64).toNat 32 = some (oO1, true))
+    (hloadW0 : loadBytes256 a.heap0 oW0 = some wLo)
+    (hloadI0 : loadBytes256 a.heap0 oI0 = some iLo)
+    (hloadW1' : loadBytes256 heap1 oW1 = some wHi)
+    (hloadI1' : loadBytes256 heap1 oI1 = some iHi)
+    (hsumLo : vpaddd256 wLo iLo = sumLo)
+    (hsumHi : vpaddd256 wHi iHi = sumHi)
+    (hheap1 : writeBytes256 oO0 sumLo a.heap0 = heap1)
+    (hheap2 : writeBytes256 oO1 sumHi heap1 = heap2) :
+    let y1 := updateExtYmm ymm0 .ymm0 wLo
+    let y2 := updateExtYmm y1 .ymm1 iLo
+    let y3 := updateExtYmm y2 .ymm0 sumLo
+    let y4 := updateExtYmm y3 .ymm8 wHi
+    let y5 := updateExtYmm y4 .ymm9 iHi
+    let y6 := updateExtYmm y5 .ymm8 sumHi
+    let yFin := vzeroupperFile y6
+    let cFin : Cpu :=
+      { pc := 42,
+        r := updateReg (updateReg a.regs .rax 0#64) .rsp (a.sp + 8#64),
+        flags := none,
+        stack := fun _ => none,
+        heap := heap2,
+        returned := some (readMem64Le a.stackMem0 a.sp),
+        ok := true }
+    execExtAvx2Prog chacha20Avx2FinalAddProg a ymm0 havoc 11 = some (⟨cFin, yFin⟩, 11) := by
+  intro y1 y2 y3 y4 y5 y6 yFin cFin
+  have hdisp32 : ExtDispKind.toW (.disp8 32#8) = 32#64 := rfl
+  have hdisp0 : ExtDispKind.toW .zero = 0#64 := rfl
+  have hy2_0 : y2 .ymm0 = wLo := by
+    dsimp only [y2, y1]
+    rw [updateExtYmm_ne _ _ (by decide : YmmReg.ymm0 ≠ YmmReg.ymm1), updateExtYmm_eq]
+  have hy2_1 : y2 .ymm1 = iLo := by dsimp only [y2]; exact updateExtYmm_eq _ _ _
+  have hy3_0 : y3 .ymm0 = sumLo := by dsimp only [y3]; exact updateExtYmm_eq _ _ _
+  have hy5_8 : y5 .ymm8 = wHi := by
+    dsimp only [y5, y4]
+    rw [updateExtYmm_ne _ _ (by decide : YmmReg.ymm8 ≠ YmmReg.ymm9), updateExtYmm_eq]
+  have hy5_9 : y5 .ymm9 = iHi := by dsimp only [y5]; exact updateExtYmm_eq _ _ _
+  have hy6_8 : y6 .ymm8 = sumHi := by dsimp only [y6]; exact updateExtYmm_eq _ _ _
+  have hstep : ∀ {fuel acc : Nat} {st st' : ExtAvx2Cpu} {inst : ExtInst} {len : Nat},
+      stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 st (st.cpu.pc + len) inst = (st', 1, 0) →
+      st.cpu.ok = true → st.cpu.returned = none →
+      findDecodedAtPC chacha20Avx2FinalAddDecoded st.cpu.pc = some (inst, len) →
+      st'.cpu.ok = true →
+      execExtAvx2Run ⟨[], [], 0⟩ a [] havoc chacha20Avx2FinalAddDecoded (fuel + 1) acc 0 st =
+        execExtAvx2Run ⟨[], [], 0⟩ a [] havoc chacha20Avx2FinalAddDecoded fuel (acc + 1) 0 st' := by
+    intro fuel acc st st' inst len hst hok hret hfind hok'
+    simp only [execExtAvx2Run, hok, hret, hfind, hst, hok', Bool.not_true, Bool.false_eq_true,
+      Option.isSome_none, ↓reduceIte]
+  let c0 : Cpu := entry a
+  let c1 : Cpu := { c0 with pc := 4 }
+  let c2 : Cpu := { c0 with pc := 8 }
+  let c3 : Cpu := { c0 with pc := 12 }
+  let c4 : Cpu := { c0 with pc := 16, heap := heap1 }
+  let c5 : Cpu := { c0 with pc := 21, heap := heap1 }
+  let c6 : Cpu := { c0 with pc := 26, heap := heap1 }
+  let c7 : Cpu := { c0 with pc := 31, heap := heap1 }
+  let c8 : Cpu := { c0 with pc := 36, heap := heap2 }
+  let c9 : Cpu := { c0 with pc := 39, heap := heap2 }
+  let c10 : Cpu := { c0 with pc := 41, r := updateReg a.regs .rax 0#64, flags := none, heap := heap2 }
+  have hst0 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c0, ymm0⟩ 4 (.vmovdquLoad .ymm0 .rdi .zero) = (⟨c1, y1⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c0, c1, y1, entry, hdisp0, BitVec.add_zero, hlW0, hloadW0]
+  have hst1 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c1, y1⟩ 8 (.vmovdquLoad .ymm1 .rsi .zero) = (⟨c2, y2⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c1, c2, c0, y2, entry, hdisp0, BitVec.add_zero, hlI0, hloadI0]
+  have hst2 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c2, y2⟩ 12 (.vpaddd .ymm0 .ymm0 .ymm1) = (⟨c3, y3⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c2, c3, c0, y3, hy2_0, hy2_1, hsumLo]
+  have hst3 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c3, y3⟩ 16 (.vmovdquStore .rdx .zero .ymm0) = (⟨c4, y3⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c3, c4, c0, entry, hdisp0, BitVec.add_zero, hlO0, hy3_0, hheap1]
+  have hst4 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c4, y3⟩ 21 (.vmovdquLoad .ymm8 .rdi (.disp8 32#8)) = (⟨c5, y4⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c4, c5, c0, y4, entry, hdisp32, hlW1, hloadW1']
+  have hst5 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c5, y4⟩ 26 (.vmovdquLoad .ymm9 .rsi (.disp8 32#8)) = (⟨c6, y5⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c5, c6, c0, y5, entry, hdisp32, hlI1, hloadI1']
+  have hst6 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c6, y5⟩ 31 (.vpaddd .ymm8 .ymm8 .ymm9) = (⟨c7, y6⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c6, c7, c0, y6, hy5_8, hy5_9, hsumHi]
+  have hst7 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c7, y6⟩ 36 (.vmovdquStore .rdx (.disp8 32#8) .ymm8) = (⟨c8, y6⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c7, c8, c0, entry, hdisp32, hlO1, hy6_8, hheap2]
+  have hst8 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c8, y6⟩ 39 .vzeroupper = (⟨c9, yFin⟩, 1, 0) := by
+    simp only [stepExtAvx2Inst, c8, c9, c0, yFin]
+  have hst9 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c9, yFin⟩ 41 (.alu32 .xor32 .rax .rax) = (⟨c10, yFin⟩, 1, 0) := by
+    have hxor0 : evalAlu32 .xor32 (a.regs .rax) (a.regs .rax) = 0#64 := by
+      simp [evalAlu32, xor32]
+    simp only [stepExtAvx2Inst, stepExtInst, c9, c10, c0, entry, hxor0, arith, put]
+  have hst10 : stepExtAvx2Inst ⟨[], [], 0⟩ a [] havoc 0 ⟨c10, yFin⟩ 42 (.base (.reg .ret)) = (⟨cFin, yFin⟩, 1, 0) := by
+    have hspEq : updateReg a.regs .rax 0#64 .rsp = a.sp := by
+      rw [updateReg_ne _ _ (by decide)]; rfl
+    simp only [stepExtAvx2Inst, stepExtInst, c10, cFin, c0, entry, NobleNative.step,
+      NobleNative.regOp, put, hspEq, beq_self_eq_true, Bool.true_and]
+    rfl
+  unfold execExtAvx2Prog chacha20Avx2FinalAddProg
+  dsimp only
+  rw [inst5_chacha20Avx2FinalAdd_decodes.1]
+  dsimp only
+  rw [hstep (len := 4) hst0 rfl rfl rfl rfl]
+  rw [hstep (len := 4) hst1 rfl rfl rfl rfl]
+  rw [hstep (len := 4) hst2 rfl rfl rfl rfl]
+  rw [hstep (len := 4) hst3 rfl rfl rfl rfl]
+  rw [hstep (len := 5) hst4 rfl rfl rfl rfl]
+  rw [hstep (len := 5) hst5 rfl rfl rfl rfl]
+  rw [hstep (len := 5) hst6 rfl rfl rfl rfl]
+  rw [hstep (len := 5) hst7 rfl rfl rfl rfl]
+  rw [hstep (len := 3) hst8 rfl rfl rfl rfl]
+  rw [hstep (len := 2) hst9 rfl rfl rfl rfl]
+  rw [hstep (len := 1) hst10 rfl rfl rfl rfl]
+  rfl
+
+private theorem writeBytes256_get_of_lt (o : Nat) (v : Ymm) (buf : Buf) (j : Nat) (h : j < o) :
+    (writeBytes256 o v buf)[j]? = buf[j]? :=
+  writeBytes256Aux_get_of_lt o v 32 buf j h
+
+private theorem writeBytes256_get_of_le (o : Nat) (v : Ymm) (buf : Buf) (j : Nat) (h : o + 32 ≤ j) :
+    (writeBytes256 o v buf)[j]? = buf[j]? :=
+  writeBytes256Aux_get_of_le o v 32 buf j h
+
+private theorem loadBytes256Aux_congr (o : Nat) (h1 h2 : Buf) (n : Nat)
+    (hEq : ∀ k, k < n → h2[o + k]? = h1[o + k]?) :
+    loadBytes256Aux h2 o n = loadBytes256Aux h1 o n := by
+  induction n with
+  | zero => rfl
+  | succ k ih =>
+    simp only [loadBytes256Aux, hEq k (Nat.lt_succ_self k),
+      ih (fun j hj => hEq j (Nat.lt_succ_of_lt hj))]
+
+private theorem offsetRegionIdx_of_locateIdx_add :
+    ∀ (rs : List Region) (idx off j n ridx o k : Nat) (wr : Bool),
+      locateIdx rs idx off j n = some (ridx, o, wr) →
+      k < n →
+      offsetRegionIdx rs idx off (o + k) = some (ridx, wr)
+  | [], _, _, _, _, _, _, _, _, h, _ => by cases h
+  | r :: rest, idx, off, j, n, ridx, o, k, wr, h, hk => by
+    simp only [locateIdx] at h
+    simp only [offsetRegionIdx]
+    split at h
+    · rename_i hin
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at hin
+      cases h
+      have hcond : (decide (off ≤ off + (j - r.base.toNat) + k) &&
+                    decide (off + (j - r.base.toNat) + k < off + r.size)) = true := by
+        simp only [Bool.and_eq_true, decide_eq_true_eq]; omega
+      simp only [hcond, ↓reduceIte]
+    · have ⟨_, hge, _⟩ := locateIdx_range rest (idx + 1) (off + r.size) j n ridx o wr h
+      have hnot : (decide (off ≤ o + k) && decide (o + k < off + r.size)) = false := by
+        simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]; omega
+      simp only [hnot, Bool.false_eq_true, ↓reduceIte]
+      exact offsetRegionIdx_of_locateIdx_add rest (idx + 1) (off + r.size) j n ridx o k wr h hk
+
+private theorem loadBytes256_congr (o : Nat) (h1 h2 : Buf)
+    (hEq : ∀ k, k < 32 → h2[o + k]? = h1[o + k]?) :
+    loadBytes256 h2 o = loadBytes256 h1 o :=
+  loadBytes256Aux_congr o h1 h2 32 hEq
+
+/-- Instance 5 End-to-End AVX2 Soundness Theorem:
+    For ALL valid `Call` (explicit arbitrary `a.stackMem0`, arbitrary initial `ymm0 : ExtYmmFile`,
+    arbitrary initialized 64-byte working state `[rdi..rdi+64)` and initial state `[rsi..rsi+64)`
+    disjoint from writable output region `outIdx` at `[rdx..rdx+64)`):
+    1. Raw-byte execution succeeds in exactly 11 instructions with `ok = true`,
+       `returned = some (readMem64Le a.stackMem0 a.sp)`, and `rax = 0`.
+    2. Output `[rdx..rdx+32)` holds exact `vpaddd256 wLo iLo` (every 32-bit lane `k < 8` equals
+       `getLane32 wLo k + getLane32 iLo k`) and `[rdx+32..rdx+64)` holds exact `vpaddd256 wHi iHi`!
+    3. `ExtHeapFootprint a.regions [outIdx] a.heap0 u.cpu.heap` holds (all RO & other regions untouched).
+    4. `vzeroupper` postcondition holds: `∀ r : YmmReg, (u.ymm r >>> 128) = 0#256`.
+    5. All System V AMD64 callee-saved GPRs and `rsp = a.sp + 8` are strictly preserved! -/
+theorem inst5_chacha20Avx2FinalAdd_sound {a : Call} (ymm0 : ExtYmmFile) (havoc : Nat → Gpr → W)
+    {outIdx oW0 oI0 oO0 oW1 oI1 oO1 : Nat} {wrW0 wrI0 wrW1 wrI1 : Bool}
+    {wLo iLo wHi iHi : Ymm}
+    (hsz : a.heap0.size = total a.regions)
+    (hsp : a.sp.toNat + 8 < 2 ^ 64)
+    (hlocW0 : locateIdx a.regions 0 0 (a.regs .rdi).toNat 32 = some (0, oW0, wrW0))
+    (hlocI0 : locateIdx a.regions 0 0 (a.regs .rsi).toNat 32 = some (1, oI0, wrI0))
+    (hlocO0 : locateIdx a.regions 0 0 (a.regs .rdx).toNat 32 = some (outIdx, oO0, true))
+    (hlocW1 : locateIdx a.regions 0 0 (a.regs .rdi + 32#64).toNat 32 = some (0, oW1, wrW1))
+    (hlocI1 : locateIdx a.regions 0 0 (a.regs .rsi + 32#64).toNat 32 = some (1, oI1, wrI1))
+    (hlocO1 : locateIdx a.regions 0 0 (a.regs .rdx + 32#64).toNat 32 = some (outIdx, oO1, true))
+    (hdisjW : outIdx ≠ 0) (hdisjI : outIdx ≠ 1)
+    (hdisjO : oO0 + 32 ≤ oO1 ∨ oO1 + 32 ≤ oO0)
+    (hloadW0 : loadBytes256 a.heap0 oW0 = some wLo)
+    (hloadI0 : loadBytes256 a.heap0 oI0 = some iLo)
+    (hloadW1 : loadBytes256 a.heap0 oW1 = some wHi)
+    (hloadI1 : loadBytes256 a.heap0 oI1 = some iHi) :
+    ∃ u,
+      execExtAvx2Prog chacha20Avx2FinalAddProg a ymm0 havoc 11 = some (u, 11) ∧
+      u.cpu.ok = true ∧
+      u.cpu.returned = some (readMem64Le a.stackMem0 a.sp) ∧
+      u.cpu.r .rax = 0#64 ∧
+      loadBytes256 u.cpu.heap oO0 = some (vpaddd256 wLo iLo) ∧
+      loadBytes256 u.cpu.heap oO1 = some (vpaddd256 wHi iHi) ∧
+      (∀ k, k < 8 → getLane32 (vpaddd256 wLo iLo) k = getLane32 wLo k + getLane32 iLo k) ∧
+      (∀ k, k < 8 → getLane32 (vpaddd256 wHi iHi) k = getLane32 wHi k + getLane32 iHi k) ∧
+      ExtHeapFootprint a.regions [outIdx] a.heap0 u.cpu.heap ∧
+      (∀ r : YmmReg, (u.ymm r >>> (128 : Nat)) = 0#256) ∧
+      u.cpu.r .rbx = a.regs .rbx ∧ u.cpu.r .rbp = a.regs .rbp ∧
+      u.cpu.r .r12 = a.regs .r12 ∧ u.cpu.r .r13 = a.regs .r13 ∧
+      u.cpu.r .r14 = a.regs .r14 ∧ u.cpu.r .r15 = a.regs .r15 ∧
+      u.cpu.r .rsp = a.sp + 8#64 := by
+  have hL : ∀ {addr : W} {ridx o : Nat} {wr : Bool},
+      locateIdx a.regions 0 0 addr.toNat 32 = some (ridx, o, wr) →
+      locate a.regions 0 addr.toNat 32 = some (o, wr) := by
+    intro addr ridx o wr h
+    have := locateIdx_snd a.regions 0 0 addr.toNat 32
+    rw [h] at this; exact this.symm
+  have hlW0 := hL hlocW0; have hlI0 := hL hlocI0; have hlO0 := hL hlocO0
+  have hlW1 := hL hlocW1; have hlI1 := hL hlocI1; have hlO1 := hL hlocO1
+  have hrO0 := locateIdx_range a.regions 0 0 (a.regs .rdx).toNat 32 outIdx oO0 true hlocO0
+  have hrO1 := locateIdx_range a.regions 0 0 (a.regs .rdx + 32#64).toNat 32 outIdx oO1 true hlocO1
+  have hfp1 : ExtHeapFootprint a.regions [outIdx] a.heap0 (writeBytes256 oO0 (vpaddd256 wLo iLo) a.heap0) :=
+    writeBytes256_footprint hlocO0 (by simp)
+  have hbyteDisj : ∀ {addr : W} {ridx o : Nat} {wr : Bool},
+      locateIdx a.regions 0 0 addr.toNat 32 = some (ridx, o, wr) →
+      ridx ≠ outIdx →
+      ∀ k, k < 32 →
+        (writeBytes256 oO0 (vpaddd256 wLo iLo) a.heap0)[o + k]? = a.heap0[o + k]? := by
+    intro addr ridx o wr hloc hne k hk
+    have hoff := offsetRegionIdx_of_locateIdx_add a.regions 0 0 addr.toNat 32 ridx o k wr hloc hk
+    exact hfp1.2 (o + k) ridx wr hoff (Or.inr (by simp [hne]))
+  have hloadW1' : loadBytes256 (writeBytes256 oO0 (vpaddd256 wLo iLo) a.heap0) oW1 = some wHi := by
+    rw [← hloadW1]
+    exact loadBytes256_congr oW1 a.heap0 _ (hbyteDisj hlocW1 (Ne.symm hdisjW))
+  have hloadI1' : loadBytes256 (writeBytes256 oO0 (vpaddd256 wLo iLo) a.heap0) oI1 = some iHi := by
+    rw [← hloadI1]
+    exact loadBytes256_congr oI1 a.heap0 _ (hbyteDisj hlocI1 (Ne.symm hdisjI))
+  have hO0_bound : oO0 + 32 ≤ a.heap0.size := by
+    rw [hsz]; simpa using hrO0.2.2
+  have hO1_tot : oO1 + 32 ≤ total a.regions := by
+    simpa using hrO1.2.2
+  suffices hgen : ∀ (sumLo sumHi : Ymm) (heap1 heap2 : Buf),
+      vpaddd256 wLo iLo = sumLo →
+      vpaddd256 wHi iHi = sumHi →
+      writeBytes256 oO0 sumLo a.heap0 = heap1 →
+      writeBytes256 oO1 sumHi heap1 = heap2 →
+      ∃ u,
+        execExtAvx2Prog chacha20Avx2FinalAddProg a ymm0 havoc 11 = some (u, 11) ∧
+        u.cpu.ok = true ∧
+        u.cpu.returned = some (readMem64Le a.stackMem0 a.sp) ∧
+        u.cpu.r .rax = 0#64 ∧
+        loadBytes256 u.cpu.heap oO0 = some sumLo ∧
+        loadBytes256 u.cpu.heap oO1 = some sumHi ∧
+        (∀ k, k < 8 → getLane32 sumLo k = getLane32 wLo k + getLane32 iLo k) ∧
+        (∀ k, k < 8 → getLane32 sumHi k = getLane32 wHi k + getLane32 iHi k) ∧
+        ExtHeapFootprint a.regions [outIdx] a.heap0 u.cpu.heap ∧
+        (∀ r : YmmReg, (u.ymm r >>> (128 : Nat)) = 0#256) ∧
+        u.cpu.r .rbx = a.regs .rbx ∧ u.cpu.r .rbp = a.regs .rbp ∧
+        u.cpu.r .r12 = a.regs .r12 ∧ u.cpu.r .r13 = a.regs .r13 ∧
+        u.cpu.r .r14 = a.regs .r14 ∧ u.cpu.r .r15 = a.regs .r15 ∧
+        u.cpu.r .rsp = a.sp + 8#64 by
+    exact hgen (vpaddd256 wLo iLo) (vpaddd256 wHi iHi)
+      (writeBytes256 oO0 (vpaddd256 wLo iLo) a.heap0)
+      (writeBytes256 oO1 (vpaddd256 wHi iHi) (writeBytes256 oO0 (vpaddd256 wLo iLo) a.heap0))
+      rfl rfl rfl rfl
+  intro sumLo sumHi heap1 heap2 hsumLo hsumHi hheap1 hheap2
+  have hfp1' : ExtHeapFootprint a.regions [outIdx] a.heap0 heap1 := by
+    rw [← hheap1, ← hsumLo]; exact hfp1
+  have hfp2 : ExtHeapFootprint a.regions [outIdx] heap1 heap2 := by
+    rw [← hheap2]; exact writeBytes256_footprint hlocO1 (by simp)
+  have hfpAll : ExtHeapFootprint a.regions [outIdx] a.heap0 heap2 := hfp1'.trans hfp2
+  have hloadW1'' : loadBytes256 heap1 oW1 = some wHi := by
+    rw [← hheap1, ← hsumLo]; exact hloadW1'
+  have hloadI1'' : loadBytes256 heap1 oI1 = some iHi := by
+    rw [← hheap1, ← hsumLo]; exact hloadI1'
+  have hrun := inst5_exec_steps a ymm0 havoc oW0 oI0 oO0 oW1 oI1 oO1 wrW0 wrI0 wrW1 wrI1
+    wLo iLo wHi iHi sumLo sumHi heap1 heap2
+    hlW0 hlI0 hlO0 hlW1 hlI1 hlO1 hloadW0 hloadI0 hloadW1'' hloadI1'' hsumLo hsumHi hheap1 hheap2
+  have hO1_bound : oO1 + 32 ≤ heap1.size := by
+    rw [← hheap1, writeBytes256_size, hsz]; exact hO1_tot
+  have hmemO0 : loadBytes256 heap2 oO0 = some sumLo := by
+    have hpresO0 : ∀ k, k < 32 → heap2[oO0 + k]? = heap1[oO0 + k]? := by
+      intro k hk
+      rw [← hheap2]
+      rcases hdisjO with hlt | hle
+      · exact writeBytes256_get_of_lt oO1 sumHi heap1 (oO0 + k) (Nat.lt_of_lt_of_le (Nat.add_lt_add_left hk oO0) hlt)
+      · exact writeBytes256_get_of_le oO1 sumHi heap1 (oO0 + k) (Nat.le_trans hle (Nat.le_add_right oO0 k))
+    rw [loadBytes256_congr oO0 heap1 heap2 hpresO0, ← hheap1]
+    exact loadBytes256_writeBytes256_roundtrip oO0 sumLo a.heap0 hO0_bound
+  have hmemO1 : loadBytes256 heap2 oO1 = some sumHi := by
+    rw [← hheap2]
+    exact loadBytes256_writeBytes256_roundtrip oO1 sumHi heap1 hO1_bound
+  have hregRax : updateReg (updateReg a.regs .rax 0#64) .rsp (a.sp + 8#64) .rax = 0#64 := by
+    rw [updateReg_ne _ _ (by decide : Gpr.rax ≠ Gpr.rsp), updateReg_eq]
+  have hregPres : ∀ g : Gpr, g ≠ .rsp → g ≠ .rax →
+      updateReg (updateReg a.regs .rax 0#64) .rsp (a.sp + 8#64) g = a.regs g := by
+    intro g h1 h2
+    rw [updateReg_ne _ _ h1, updateReg_ne _ _ h2]
+  have hregRsp : updateReg (updateReg a.regs .rax 0#64) .rsp (a.sp + 8#64) .rsp = a.sp + 8#64 :=
+    updateReg_eq _ _ _
+  refine ⟨_, hrun, rfl, rfl, hregRax, hmemO0, hmemO1,
+    fun k hk => by rw [← hsumLo]; exact getLane32_vpaddd256 wLo iLo k hk,
+    fun k hk => by rw [← hsumHi]; exact getLane32_vpaddd256 wHi iHi k hk,
+    hfpAll, fun r => vzeroupper_clears_upper128 _ r,
+    hregPres .rbx (by decide) (by decide),
+    hregPres .rbp (by decide) (by decide),
+    hregPres .r12 (by decide) (by decide),
+    hregPres .r13 (by decide) (by decide),
+    hregPres .r14 (by decide) (by decide),
+    hregPres .r15 (by decide) (by decide),
+    hregRsp⟩
+
+/-- Fail-Closed Negative Control 5a: `vmovdquStore` targeting a read-only region faults
+    (`ok = false`) and leaves heap memory completely untouched! -/
+theorem neg_inst5_vmovdqu_store_ro_faults (ymm0 : ExtYmmFile) :
+    let roCall : Call :=
+      { regs := fun | .rdx => 0x1000#64 | .rsp => 0x8008#64 | _ => 0#64
+        stackMem0 := fun _ => 0x55
+        regions := [⟨0x1000#64, 64, false⟩]
+        heap0 := Array.replicate 64 (some 0xAA) }
+    let st1 := (stepExtAvx2Inst ⟨[], [], 0⟩ roCall [] (fun _ _ => 0#64) 0 ⟨entry roCall, ymm0⟩ 4
+      (.vmovdquStore .rdx .zero .ymm0)).1
+    st1.cpu.ok = false ∧ st1.cpu.heap = roCall.heap0 := ⟨rfl, rfl⟩
+
+/-- Fail-Closed Negative Control 5b: `vmovdquLoad` spanning 32 bytes across a 31-byte region
+    (1 byte out-of-bounds!) faults fail-closed (`ok = false`)! -/
+theorem neg_inst5_vmovdqu_load_oob_faults (ymm0 : ExtYmmFile) :
+    let shortCall : Call :=
+      { regs := fun | .rdi => 0x1000#64 | .rsp => 0x8008#64 | _ => 0#64
+        stackMem0 := fun _ => 0x55
+        regions := [⟨0x1000#64, 31, false⟩]
+        heap0 := Array.replicate 31 (some 0x11) }
+    let st1 := (stepExtAvx2Inst ⟨[], [], 0⟩ shortCall [] (fun _ _ => 0#64) 0 ⟨entry shortCall, ymm0⟩ 4
+      (.vmovdquLoad .ymm0 .rdi .zero)).1
+    st1.cpu.ok = false := rfl
+
+/-- Fail-Closed Negative Control 5c: Omitting `vzeroupper` leaves dirty upper 128 bits in `ymm0`,
+    whereas executing `vzeroupper` (`C5 F8 77`) clears bits `[128..255]` to zero! -/
+theorem neg_inst5_missing_vzeroupper_leaves_upper128_dirty :
+    let dirtyYmm : ExtYmmFile := fun _ => (1#256 <<< 128) ||| 0xDEADBEEF#256
+    let dummyCall : Call :=
+      { regs := fun _ => 0#64, stackMem0 := fun _ => 0, regions := [], heap0 := #[] }
+    let stClean := (stepExtAvx2Inst ⟨[], [], 0⟩ dummyCall [] (fun _ _ => 0#64) 0 ⟨entry dummyCall, dirtyYmm⟩ 3
+      .vzeroupper).1
+    (dirtyYmm .ymm0 >>> (128 : Nat)) ≠ 0#256 ∧
+    (stClean.ymm .ymm0 >>> (128 : Nat)) = 0#256 := by
+  refine ⟨?_, vzeroupper_clears_upper128 _ .ymm0⟩
+  intro h
+  have hb := congrArg (fun v : Ymm => v.getLsbD 0) h
+  simp only [BitVec.getLsbD_ushiftRight, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_zero] at hb
+  simp at hb
+
+/-- Fail-Closed Negative Control 5d: `vpaddd` performs independent 32-bit modular lane addition
+    with ZERO carry into adjacent lanes (`0xFFFFFFFF + 1 = 0` in lane 0 leaves lane 1 = `0`,
+    refuting 64-bit / 256-bit scalar addition confusion!). -/
+theorem neg_inst5_vpaddd_lane_wrap_no_carry :
+    let a : Ymm := 0x00000000FFFFFFFF#256
+    let b : Ymm := 0x0000000000000001#256
+    getLane32 (vpaddd256 a b) 0 = 0#32 ∧
+    getLane32 (vpaddd256 a b) 1 = 0#32 ∧
+    vpaddd256 a b ≠ a + b := by
+  have ha0 : getLane32 0x00000000FFFFFFFF#256 0 = 0xFFFFFFFF#32 := rfl
+  have hb0 : getLane32 0x0000000000000001#256 0 = 1#32 := rfl
+  have ha1 : getLane32 0x00000000FFFFFFFF#256 1 = 0#32 := rfl
+  have hb1 : getLane32 0x0000000000000001#256 1 = 0#32 := rfl
+  have hsum1 : getLane32 (0x00000000FFFFFFFF#256 + 0x0000000000000001#256) 1 = 1#32 := rfl
+  refine ⟨?_, ?_, ?_⟩
+  · rw [getLane32_vpaddd256 _ _ 0 (by omega), ha0, hb0]; rfl
+  · rw [getLane32_vpaddd256 _ _ 1 (by omega), ha1, hb1]; rfl
+  · intro heq
+    have h1 := congrArg (fun v => getLane32 v 1) heq
+    rw [getLane32_vpaddd256 _ _ 1 (by omega), ha1, hb1, hsum1] at h1
+    exact absurd h1 (by decide)
 
 end NobleNativeExt
 
