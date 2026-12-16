@@ -1,0 +1,708 @@
+#![forbid(unsafe_code)]
+//! Comprehensive positive & fail-closed negative-control suite for `noble-witness-check`
+//! `NSTO` v1 store-linked artifact verification, `O(artifacts)` closure pinning, and
+//! monotone hot-swap contract subsumption (`c_new ⊑ c_old`).
+
+use std::collections::BTreeMap;
+
+use noble_witness_check::npkg::store_linked::{
+    compute_nsto_artifact_blake3, compute_nsto_code_blake3, verify_nsto_bytes,
+    verify_nsto_closure_graph, verify_nsto_hotswap_subsumption, verify_nsto_pinned, NstoClosurePin,
+    NstoDepPin, NstoIsa, NSTO_AUTHENTICATED_STATUS, NSTO_DEP_RECORD_SIZE, NSTO_ENTRY_RECORD_SIZE,
+    NSTO_HEADER_SIZE, NSTO_HOTSWAP_STATUS, NSTO_ISA_WIRE_AARCH64_NEON,
+    NSTO_ISA_WIRE_X86_64_BASELINE, NSTO_MAGIC, NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
+};
+
+struct EntrySpec<'a> {
+    contract_id: [u8; 32],
+    body: &'a [u8],
+    pre_gap: &'a [u8],
+    stack_bound_bytes: u32,
+    cap_mask: u64,
+}
+
+fn encode_x86_trampoline(slot_idx: u32, body_offset: u32) -> [u8; 8] {
+    let slot_off = slot_idx * NSTO_TRAMPOLINE_STRIDE;
+    let rel32 = i32::try_from(body_offset - (slot_off + 5)).expect("fits i32");
+    let rel = rel32.to_le_bytes();
+    [0xE9, rel[0], rel[1], rel[2], rel[3], 0xCC, 0xCC, 0xCC]
+}
+
+fn encode_a64_trampoline(slot_idx: u32, body_offset: u32) -> [u8; 8] {
+    let slot_off = slot_idx * NSTO_TRAMPOLINE_STRIDE;
+    let delta = body_offset - slot_off;
+    assert_eq!(delta % 4, 0, "AArch64 delta must be 4-byte aligned");
+    let imm26 = delta / 4;
+    let insn = 0x1400_0000u32 | imm26;
+    let w = insn.to_le_bytes();
+    [w[0], w[1], w[2], w[3], 0x00, 0x00, 0x20, 0xD4]
+}
+
+fn build_nsto_v1(
+    isa: NstoIsa,
+    deps: &[([u8; 32], [u8; 32])],
+    entries: &[EntrySpec<'_>],
+    tail_pad: &[u8],
+) -> Vec<u8> {
+    let entry_count = u32::try_from(entries.len()).expect("entry_count");
+    let dep_count = u32::try_from(deps.len()).expect("dep_count");
+    let table_end =
+        NSTO_HEADER_SIZE + deps.len() * NSTO_DEP_RECORD_SIZE + entries.len() * NSTO_ENTRY_RECORD_SIZE;
+    let code_offset = (table_end + 15) & !15;
+    let tramp_end = usize::try_from(entry_count * NSTO_TRAMPOLINE_STRIDE).expect("tramp_end");
+
+    let mut rx_code = vec![0u8; tramp_end];
+    let mut body_offsets: Vec<u32> = Vec::with_capacity(entries.len());
+
+    for entry in entries {
+        rx_code.extend_from_slice(entry.pre_gap);
+        let body_off = u32::try_from(rx_code.len()).expect("body_off");
+        body_offsets.push(body_off);
+        rx_code.extend_from_slice(entry.body);
+    }
+    rx_code.extend_from_slice(tail_pad);
+
+    for (idx, &body_off) in body_offsets.iter().enumerate() {
+        let slot_idx = u32::try_from(idx).expect("slot_idx");
+        let slot_off = idx * usize::try_from(NSTO_TRAMPOLINE_STRIDE).expect("stride");
+        let tramp = match isa {
+            NstoIsa::X86_64Baseline => encode_x86_trampoline(slot_idx, body_off),
+            NstoIsa::Aarch64Neon => encode_a64_trampoline(slot_idx, body_off),
+        };
+        rx_code[slot_off..slot_off + 8].copy_from_slice(&tramp);
+    }
+
+    let mut out = Vec::with_capacity(code_offset + rx_code.len());
+    // 48-byte header
+    out.extend_from_slice(&NSTO_MAGIC);
+    out.extend_from_slice(&NSTO_VERSION.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags = 0
+    out.extend_from_slice(&isa.wire_id().to_le_bytes());
+    out.extend_from_slice(&entry_count.to_le_bytes());
+    out.extend_from_slice(&dep_count.to_le_bytes());
+    out.extend_from_slice(&NSTO_TRAMPOLINE_STRIDE.to_le_bytes());
+    out.extend_from_slice(&u64::try_from(code_offset).expect("u64").to_le_bytes());
+    out.extend_from_slice(&u64::try_from(rx_code.len()).expect("u64").to_le_bytes());
+    assert_eq!(out.len(), NSTO_HEADER_SIZE);
+
+    // Dependency table
+    for (dep_hash, dep_abi) in deps {
+        out.extend_from_slice(dep_hash);
+        out.extend_from_slice(dep_abi);
+    }
+
+    // Entry table
+    for (idx, entry) in entries.iter().enumerate() {
+        let slot_idx = u32::try_from(idx).expect("slot_idx");
+        let body_len = u32::try_from(entry.body.len()).expect("body_len");
+        out.extend_from_slice(&entry.contract_id);
+        out.extend_from_slice(&slot_idx.to_le_bytes());
+        out.extend_from_slice(&body_offsets[idx].to_le_bytes());
+        out.extend_from_slice(&body_len.to_le_bytes());
+        out.extend_from_slice(&entry.stack_bound_bytes.to_le_bytes());
+        out.extend_from_slice(&entry.cap_mask.to_le_bytes());
+        out.extend_from_slice(&0u64.to_le_bytes()); // reserved = 0
+    }
+
+    // Zero padding gap
+    out.resize(code_offset, 0u8);
+    out.extend_from_slice(&rx_code);
+    out
+}
+
+fn cid(tag: u8) -> [u8; 32] {
+    *blake3::hash(&[b'C', tag]).as_bytes()
+}
+
+fn abi(tag: u8) -> [u8; 32] {
+    *blake3::hash(&[b'A', tag]).as_bytes()
+}
+
+/// Real x86-64 leaf kernel: `lea eax, [rdi + rsi]; ret`
+const X86_ADD: [u8; 4] = [0x8D, 0x04, 0x37, 0xC3];
+/// Real x86-64 leaf kernel: `mov eax, edi; xor eax, esi; ret`
+const X86_XOR: [u8; 5] = [0x89, 0xF8, 0x31, 0xF0, 0xC3];
+/// Real AArch64 leaf kernel: `add w0, w0, w1; ret`
+const A64_ADD: [u8; 8] = [0x00, 0x00, 0x01, 0x0B, 0xC0, 0x03, 0x5F, 0xD6];
+/// Real AArch64 leaf kernel: `eor w0, w0, w1; ret`
+const A64_XOR: [u8; 8] = [0x00, 0x00, 0x01, 0x4A, 0xC0, 0x03, 0x5F, 0xD6];
+const A64_NOP: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
+const A64_BRK: [u8; 4] = [0x00, 0x00, 0x20, 0xD4];
+
+#[test]
+fn positive_x86_64_and_aarch64_nsto_v1_artifacts_verify_with_honest_labels() {
+    let x86_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[
+            EntrySpec {
+                contract_id: cid(1),
+                body: &X86_ADD,
+                pre_gap: &[0xCC, 0xCC, 0x90, 0xCC],
+                stack_bound_bytes: 64,
+                cap_mask: 0b0111,
+            },
+            EntrySpec {
+                contract_id: cid(2),
+                body: &X86_XOR,
+                pre_gap: &[0xCC, 0xCC, 0xCC, 0xCC],
+                stack_bound_bytes: 128,
+                cap_mask: 0b1111,
+            },
+        ],
+        &[0xCC, 0x90, 0xCC],
+    );
+
+    let x86_v = verify_nsto_bytes(&x86_bytes).expect("valid x86-64 NSTO must verify");
+    assert_eq!(x86_v.status(), NSTO_AUTHENTICATED_STATUS);
+    assert!(x86_v.authenticated());
+    assert!(!x86_v.admitted());
+    assert!(!x86_v.verified());
+    assert!(!x86_v.independent_kernel_verified());
+    assert_eq!(x86_v.unverified_text_bytes(), 0);
+    assert!(x86_v.wx_clean());
+    assert_eq!(x86_v.isa(), NstoIsa::X86_64Baseline);
+    assert_eq!(x86_v.isa_wire_id(), NSTO_ISA_WIRE_X86_64_BASELINE);
+    assert_eq!(x86_v.entry_count(), 2);
+    assert_eq!(x86_v.dep_count(), 0);
+    assert_eq!(x86_v.trampoline_stride(), 8);
+    assert_eq!(x86_v.trampoline_bytes(), 16);
+    assert_eq!(x86_v.verified_body_bytes(), 9);
+    assert_eq!(x86_v.verified_padding_bytes(), 11);
+    assert_eq!(x86_v.code_len(), 36);
+    assert_eq!(
+        *x86_v.artifact_blake3_bytes(),
+        compute_nsto_artifact_blake3(&x86_bytes)
+    );
+    let rx_off = usize::try_from(x86_v.code_offset()).expect("usize");
+    assert_eq!(
+        *x86_v.code_blake3_bytes(),
+        compute_nsto_code_blake3(&x86_bytes[rx_off..])
+    );
+
+    // JSON serialization carries exact honest labels.
+    let json = serde_json::to_value(&x86_v).expect("serialize verified NSTO");
+    assert_eq!(json["status"], "authenticated_store_linked_code");
+    assert_eq!(json["authenticated"], true);
+    assert_eq!(json["admitted"], false);
+    assert_eq!(json["verified"], false);
+    assert_eq!(json["independent_kernel_verified"], false);
+    assert_eq!(json["unverified_text_bytes"], 0);
+    assert_eq!(json["wx_clean"], true);
+
+    // Valid AArch64 NSTO v1 artifact with NOP + BRK alignment gaps.
+    let a64_bytes = build_nsto_v1(
+        NstoIsa::Aarch64Neon,
+        &[],
+        &[
+            EntrySpec {
+                contract_id: cid(10),
+                body: &A64_ADD,
+                pre_gap: &A64_NOP,
+                stack_bound_bytes: 32,
+                cap_mask: 0b0011,
+            },
+            EntrySpec {
+                contract_id: cid(11),
+                body: &A64_XOR,
+                pre_gap: &A64_BRK,
+                stack_bound_bytes: 48,
+                cap_mask: 0b0111,
+            },
+        ],
+        &A64_NOP,
+    );
+    let a64_v = verify_nsto_bytes(&a64_bytes).expect("valid AArch64 NSTO must verify");
+    assert_eq!(a64_v.isa(), NstoIsa::Aarch64Neon);
+    assert_eq!(a64_v.isa_wire_id(), NSTO_ISA_WIRE_AARCH64_NEON);
+    assert_eq!(a64_v.unverified_text_bytes(), 0);
+    assert!(a64_v.wx_clean());
+    assert_eq!(a64_v.entries().len(), 2);
+    assert_eq!(a64_v.entries()[0].trampoline_offset(), 0);
+    assert_eq!(a64_v.entries()[1].trampoline_offset(), 8);
+}
+
+#[test]
+fn positive_multi_dependency_o_artifacts_closure_pinning_and_negative_controls() {
+    let dep0_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[EntrySpec {
+            contract_id: cid(20),
+            body: &X86_ADD,
+            pre_gap: &[],
+            stack_bound_bytes: 32,
+            cap_mask: 0x0F,
+        }],
+        &[],
+    );
+    let dep1_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[EntrySpec {
+            contract_id: cid(21),
+            body: &X86_XOR,
+            pre_gap: &[0xCC, 0xCC, 0xCC],
+            stack_bound_bytes: 64,
+            cap_mask: 0x1F,
+        }],
+        &[0xCC],
+    );
+    let dep0_hash = compute_nsto_artifact_blake3(&dep0_bytes);
+    let dep1_hash = compute_nsto_artifact_blake3(&dep1_bytes);
+    let dep0_abi = abi(1);
+    let dep1_abi = abi(2);
+
+    let root_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[(dep0_hash, dep0_abi), (dep1_hash, dep1_abi)],
+        &[EntrySpec {
+            contract_id: cid(22),
+            body: &X86_ADD,
+            pre_gap: &[],
+            stack_bound_bytes: 96,
+            cap_mask: 0x3F,
+        }],
+        &[],
+    );
+    let root_hash = compute_nsto_artifact_blake3(&root_bytes);
+
+    let pin = NstoClosurePin {
+        expected_artifact_blake3: root_hash,
+        expected_code_blake3: None,
+        expected_isa: Some(NstoIsa::X86_64Baseline),
+        dep_pins: vec![
+            NstoDepPin {
+                dep_artifact_blake3: dep0_hash,
+                dep_abi_id: dep0_abi,
+            },
+            NstoDepPin {
+                dep_artifact_blake3: dep1_hash,
+                dep_abi_id: dep1_abi,
+            },
+        ],
+    };
+
+    let pinned = verify_nsto_pinned(&root_bytes, &pin).expect("pinned root must verify");
+    assert_eq!(pinned.dep_count(), 2);
+    assert_eq!(pinned.deps()[0].dep_artifact_blake3_bytes(), &dep0_hash);
+    assert_eq!(pinned.deps()[1].dep_abi_id_bytes(), &dep1_abi);
+
+    let mut dep_map: BTreeMap<[u8; 32], &[u8]> = BTreeMap::new();
+    dep_map.insert(dep0_hash, dep0_bytes.as_slice());
+    dep_map.insert(dep1_hash, dep1_bytes.as_slice());
+
+    let closure =
+        verify_nsto_closure_graph(&root_bytes, &pin, &dep_map).expect("closure graph must verify");
+    assert_eq!(closure.status(), NSTO_AUTHENTICATED_STATUS);
+    assert!(closure.authenticated());
+    assert!(!closure.admitted());
+    assert!(!closure.verified());
+    assert!(!closure.independent_kernel_verified());
+    assert_eq!(closure.resolved_dependencies().len(), 2);
+
+    // Negative: wrong dep ABI pin rejected.
+    let mut bad_abi_pin = pin.clone();
+    bad_abi_pin.dep_pins[1].dep_abi_id = abi(99);
+    let err = verify_nsto_pinned(&root_bytes, &bad_abi_pin).expect_err("wrong dep ABI must fail");
+    assert_eq!(err.code, "E_NSTO_DEP_CLOSURE_MISMATCH");
+
+    // Negative: missing dependency artifact in closure graph rejected.
+    let mut partial_map = dep_map.clone();
+    partial_map.remove(&dep1_hash);
+    let err_missing = verify_nsto_closure_graph(&root_bytes, &pin, &partial_map)
+        .expect_err("missing dep artifact must fail");
+    assert_eq!(err_missing.code, "E_NSTO_MISSING_DEP_ARTIFACT");
+
+    // Negative: 1-bit tampered dependency bytes in closure graph rejected.
+    let mut tampered_dep1 = dep1_bytes.clone();
+    let last = tampered_dep1.len() - 1;
+    tampered_dep1[last] ^= 0x01;
+    let mut tampered_map = dep_map;
+    tampered_map.insert(dep1_hash, tampered_dep1.as_slice());
+    let err_tamper = verify_nsto_closure_graph(&root_bytes, &pin, &tampered_map)
+        .expect_err("tampered dep artifact must fail");
+    assert_eq!(err_tamper.code, "E_NSTO_DEP_ARTIFACT_TAMPERED");
+}
+
+#[test]
+fn positive_zero_rebuild_hotswap_with_shifted_body_offset_and_tighter_envelope() {
+    let v1_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[
+            EntrySpec {
+                contract_id: cid(30),
+                body: &X86_ADD,
+                pre_gap: &[],
+                stack_bound_bytes: 128,
+                cap_mask: 0b1111,
+            },
+            EntrySpec {
+                contract_id: cid(31),
+                body: &X86_XOR,
+                pre_gap: &[],
+                stack_bound_bytes: 256,
+                cap_mask: 0b1011,
+            },
+        ],
+        &[],
+    );
+    // v2 shifts EVERY body_offset (adds 3rd entry + pre_gap padding + longer body), tightens stack & caps!
+    let longer_v2_body = [0x90, 0x90, 0x90, 0x90, 0x8D, 0x04, 0x37, 0xC3];
+    let v2_bytes = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[
+            EntrySpec {
+                contract_id: cid(30),
+                body: &longer_v2_body,
+                pre_gap: &[0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC],
+                stack_bound_bytes: 64, // tightened: 64 <= 128
+                cap_mask: 0b0101,      // attenuated: subset of 0b1111
+            },
+            EntrySpec {
+                contract_id: cid(31),
+                body: &X86_XOR,
+                pre_gap: &[0x90, 0x90, 0x90, 0x90],
+                stack_bound_bytes: 256, // equal
+                cap_mask: 0b1011,       // equal
+            },
+            EntrySpec {
+                contract_id: cid(32),
+                body: &X86_ADD,
+                pre_gap: &[0xCC, 0xCC, 0xCC],
+                stack_bound_bytes: 32,
+                cap_mask: 0xFF,
+            },
+        ],
+        &[0xCC],
+    );
+
+    let v1 = verify_nsto_bytes(&v1_bytes).expect("v1 valid");
+    let v2 = verify_nsto_bytes(&v2_bytes).expect("v2 valid");
+    assert_ne!(v1.entries()[0].body_offset(), v2.entries()[0].body_offset());
+    assert_ne!(v1.entries()[1].body_offset(), v2.entries()[1].body_offset());
+
+    let swap = verify_nsto_hotswap_subsumption(&v1, &v2)
+        .expect("monotone subsumption with shifted body_offsets must succeed");
+    assert_eq!(swap.status(), NSTO_HOTSWAP_STATUS);
+    assert_eq!(swap.preserved_slots(), 2);
+    assert_eq!(swap.added_slots(), 1);
+    assert_eq!(swap.shifted_body_offsets_count(), 2);
+}
+
+#[test]
+fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
+    let valid = build_nsto_v1(
+        NstoIsa::X86_64Baseline,
+        &[],
+        &[
+            EntrySpec {
+                contract_id: cid(50),
+                body: &X86_ADD,
+                pre_gap: &[0xCC, 0xCC],
+                stack_bound_bytes: 64,
+                cap_mask: 0b0101,
+            },
+            EntrySpec {
+                contract_id: cid(51),
+                body: &X86_XOR,
+                pre_gap: &[0xCC, 0xCC],
+                stack_bound_bytes: 128,
+                cap_mask: 0b1111,
+            },
+        ],
+        &[0xCC, 0xCC],
+    );
+    let valid_hash = compute_nsto_artifact_blake3(&valid);
+    let valid_verified = verify_nsto_bytes(&valid).expect("baseline valid");
+    let code_off = usize::try_from(valid_verified.code_offset()).expect("usize");
+
+    // 1. 1-bit tamper rejected by pinned verifier.
+    {
+        let mut mutated = valid.clone();
+        mutated[code_off + 20] ^= 0x01;
+        let pin = NstoClosurePin {
+            expected_artifact_blake3: valid_hash,
+            expected_code_blake3: None,
+            expected_isa: None,
+            dep_pins: vec![],
+        };
+        let err = verify_nsto_pinned(&mutated, &pin).expect_err("1-bit tamper must fail");
+        assert_eq!(err.code, "E_NSTO_ARTIFACT_PIN_MISMATCH");
+    }
+
+    // 2. Bad magic.
+    {
+        let mut mutated = valid.clone();
+        mutated[0] = b'X';
+        let err = verify_nsto_bytes(&mutated).expect_err("bad magic must fail");
+        assert_eq!(err.code, "E_NSTO_BAD_MAGIC");
+    }
+
+    // 3. Bad version.
+    {
+        let mut mutated = valid.clone();
+        mutated[8..12].copy_from_slice(&2u32.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("bad version must fail");
+        assert_eq!(err.code, "E_NSTO_BAD_VERSION");
+    }
+
+    // 4. Non-zero flags.
+    {
+        let mut mutated = valid.clone();
+        mutated[12..16].copy_from_slice(&1u32.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("non-zero flags must fail");
+        assert_eq!(err.code, "E_NSTO_NONZERO_FLAGS");
+    }
+
+    // 5. Non-zero entry reserved field.
+    {
+        let mut mutated = valid.clone();
+        mutated[NSTO_HEADER_SIZE + 56..NSTO_HEADER_SIZE + 64]
+            .copy_from_slice(&1u64.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("non-zero entry reserved must fail");
+        assert_eq!(err.code, "E_NSTO_NONZERO_ENTRY_RESERVED");
+    }
+
+    // 6. Unsupported ISA wire ID.
+    {
+        let mut mutated = valid.clone();
+        mutated[16..20].copy_from_slice(&99u32.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("unsupported ISA must fail");
+        assert_eq!(err.code, "E_NSTO_UNSUPPORTED_ISA");
+    }
+
+    // 7. OOB code_offset.
+    {
+        let mut mutated = valid.clone();
+        mutated[32..40].copy_from_slice(&999_999u64.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("OOB code_offset must fail");
+        assert_eq!(err.code, "E_NSTO_BAD_CODE_OFFSET");
+    }
+
+    // 8. Misaligned code_offset.
+    {
+        let mut mutated = valid.clone();
+        let bad_off = u64::try_from(code_off + 8).expect("u64");
+        mutated[32..40].copy_from_slice(&bad_off.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("misaligned code_offset must fail");
+        assert_eq!(err.code, "E_NSTO_MISALIGNED_CODE_OFFSET");
+    }
+
+    // 9. Dirty padding gap between table_end and shifted code_offset.
+    {
+        let mut mutated = Vec::with_capacity(valid.len() + 16);
+        mutated.extend_from_slice(&valid[..code_off]);
+        mutated.extend_from_slice(&[0u8; 16]);
+        mutated[code_off + 7] = 0xAA; // dirty non-zero padding byte
+        mutated.extend_from_slice(&valid[code_off..]);
+        let shifted_off = u64::try_from(code_off + 16).expect("u64");
+        mutated[32..40].copy_from_slice(&shifted_off.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("dirty padding gap must fail");
+        assert_eq!(err.code, "E_NSTO_DIRTY_PADDING_GAP");
+    }
+
+    // 10. Duplicate contract_id.
+    {
+        let mut mutated = valid.clone();
+        let c0 = cid(50);
+        mutated[NSTO_HEADER_SIZE + NSTO_ENTRY_RECORD_SIZE
+            ..NSTO_HEADER_SIZE + NSTO_ENTRY_RECORD_SIZE + 32]
+            .copy_from_slice(&c0);
+        let err = verify_nsto_bytes(&mutated).expect_err("duplicate contract_id must fail");
+        assert_eq!(err.code, "E_NSTO_DUPLICATE_CONTRACT_ID");
+    }
+
+    // 11. Wrong slot_index.
+    {
+        let mut mutated = valid.clone();
+        mutated[NSTO_HEADER_SIZE + 32..NSTO_HEADER_SIZE + 36]
+            .copy_from_slice(&7u32.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("wrong slot_index must fail");
+        assert_eq!(err.code, "E_NSTO_BAD_SLOT_INDEX");
+    }
+
+    // 12. Overlapping / unsorted bodies.
+    {
+        let mut mutated = valid.clone();
+        // Set entry 1 body_offset equal to entry 0 body_offset (overlapping!).
+        let entry0_body_off = valid_verified.entries()[0].body_offset();
+        let e1_off = NSTO_HEADER_SIZE + NSTO_ENTRY_RECORD_SIZE;
+        mutated[e1_off + 36..e1_off + 40].copy_from_slice(&entry0_body_off.to_le_bytes());
+        let err = verify_nsto_bytes(&mutated).expect_err("overlapping bodies must fail");
+        assert_eq!(err.code, "E_NSTO_BODY_OVERLAP_OR_UNSORTED");
+    }
+
+    // 13. Forged x86-64 jmp rel32 target.
+    {
+        let mut mutated = valid.clone();
+        mutated[code_off + 1] ^= 0x04;
+        let err = verify_nsto_bytes(&mutated).expect_err("forged jmp rel32 must fail");
+        assert_eq!(err.code, "E_NSTO_TRAMPOLINE_TARGET_MISMATCH");
+    }
+
+    // 14. Indirect 0xFF gadget in x86-64 trampoline (`jmp rax` = 0xFF 0xE0) + AArch64 `BR X0`.
+    {
+        let mut mutated = valid.clone();
+        mutated[code_off] = 0xFF;
+        mutated[code_off + 1] = 0xE0;
+        let err = verify_nsto_bytes(&mutated).expect_err("indirect 0xFF gadget must fail");
+        assert_eq!(err.code, "E_NSTO_TRAMPOLINE_INDIRECT_GADGET");
+
+        let mut a64 = build_nsto_v1(
+            NstoIsa::Aarch64Neon,
+            &[],
+            &[EntrySpec {
+                contract_id: cid(60),
+                body: &A64_ADD,
+                pre_gap: &[],
+                stack_bound_bytes: 32,
+                cap_mask: 0x1,
+            }],
+            &[],
+        );
+        let a64_code_off = usize::try_from(
+            verify_nsto_bytes(&a64).expect("a64 baseline").code_offset(),
+        )
+        .expect("usize");
+        // Overwrite slot 0 with `BR X0` (0xD61F0000).
+        a64[a64_code_off..a64_code_off + 4].copy_from_slice(&0xD61F_0000u32.to_le_bytes());
+        let err_a64 = verify_nsto_bytes(&a64).expect_err("AArch64 indirect BR gadget must fail");
+        assert_eq!(err_a64.code, "E_NSTO_TRAMPOLINE_INDIRECT_GADGET");
+    }
+
+    // 15. Unverified gap bytes (both non-trap/NOP byte AND oversized > 15 B gap).
+    {
+        let mut mutated = valid.clone();
+        // Trampoline table is 16 bytes; pre_gap for entry 0 is at [code_off + 16 .. code_off + 18].
+        mutated[code_off + 16] = 0xC3; // unverified `ret` smuggled into gap!
+        let err = verify_nsto_bytes(&mutated).expect_err("unverified gap byte must fail");
+        assert_eq!(err.code, "E_NSTO_UNVERIFIED_CODE_GAP");
+
+        let oversized_gap = build_nsto_v1(
+            NstoIsa::X86_64Baseline,
+            &[],
+            &[EntrySpec {
+                contract_id: cid(61),
+                body: &X86_ADD,
+                pre_gap: &[0xCC; 16], // 16 B > 15 B limit
+                stack_bound_bytes: 32,
+                cap_mask: 0x1,
+            }],
+            &[],
+        );
+        let err_big = verify_nsto_bytes(&oversized_gap).expect_err("oversized gap must fail");
+        assert_eq!(err_big.code, "E_NSTO_UNVERIFIED_CODE_GAP");
+    }
+
+    // 16. Hot-swap capability escalation rejected.
+    {
+        let escalated_bytes = build_nsto_v1(
+            NstoIsa::X86_64Baseline,
+            &[],
+            &[
+                EntrySpec {
+                    contract_id: cid(50),
+                    body: &X86_ADD,
+                    pre_gap: &[],
+                    stack_bound_bytes: 64,
+                    cap_mask: 0b0111, // bit 1 added!
+                },
+                EntrySpec {
+                    contract_id: cid(51),
+                    body: &X86_XOR,
+                    pre_gap: &[],
+                    stack_bound_bytes: 128,
+                    cap_mask: 0b1111,
+                },
+            ],
+            &[],
+        );
+        let escalated = verify_nsto_bytes(&escalated_bytes).expect("structurally valid");
+        let err = verify_nsto_hotswap_subsumption(&valid_verified, &escalated)
+            .expect_err("cap escalation must fail");
+        assert_eq!(err.code, "E_NSTO_HOTSWAP_CAP_ESCALATION");
+    }
+
+    // 17. Hot-swap stack widening rejected.
+    {
+        let widened_bytes = build_nsto_v1(
+            NstoIsa::X86_64Baseline,
+            &[],
+            &[
+                EntrySpec {
+                    contract_id: cid(50),
+                    body: &X86_ADD,
+                    pre_gap: &[],
+                    stack_bound_bytes: 65, // > 64!
+                    cap_mask: 0b0101,
+                },
+                EntrySpec {
+                    contract_id: cid(51),
+                    body: &X86_XOR,
+                    pre_gap: &[],
+                    stack_bound_bytes: 128,
+                    cap_mask: 0b1111,
+                },
+            ],
+            &[],
+        );
+        let widened = verify_nsto_bytes(&widened_bytes).expect("structurally valid");
+        let err = verify_nsto_hotswap_subsumption(&valid_verified, &widened)
+            .expect_err("stack widening must fail");
+        assert_eq!(err.code, "E_NSTO_HOTSWAP_STACK_WIDENED");
+    }
+
+    // 18. Hot-swap contract swap, slot shrink, and trailing byte exhaustion rejected.
+    {
+        let swapped_bytes = build_nsto_v1(
+            NstoIsa::X86_64Baseline,
+            &[],
+            &[
+                EntrySpec {
+                    contract_id: cid(51), // swapped order!
+                    body: &X86_ADD,
+                    pre_gap: &[],
+                    stack_bound_bytes: 64,
+                    cap_mask: 0b0101,
+                },
+                EntrySpec {
+                    contract_id: cid(50),
+                    body: &X86_XOR,
+                    pre_gap: &[],
+                    stack_bound_bytes: 128,
+                    cap_mask: 0b1111,
+                },
+            ],
+            &[],
+        );
+        let swapped = verify_nsto_bytes(&swapped_bytes).expect("structurally valid");
+        let err_swap = verify_nsto_hotswap_subsumption(&valid_verified, &swapped)
+            .expect_err("contract swap must fail");
+        assert_eq!(err_swap.code, "E_NSTO_HOTSWAP_CONTRACT_MISMATCH");
+
+        let shrunk_bytes = build_nsto_v1(
+            NstoIsa::X86_64Baseline,
+            &[],
+            &[EntrySpec {
+                contract_id: cid(50),
+                body: &X86_ADD,
+                pre_gap: &[],
+                stack_bound_bytes: 64,
+                cap_mask: 0b0101,
+            }],
+            &[],
+        );
+        let shrunk = verify_nsto_bytes(&shrunk_bytes).expect("structurally valid");
+        let err_shrink = verify_nsto_hotswap_subsumption(&valid_verified, &shrunk)
+            .expect_err("slot shrink must fail");
+        assert_eq!(err_shrink.code, "E_NSTO_HOTSWAP_ENTRY_SHRINK");
+
+        let mut trailing = valid.clone();
+        trailing.push(0xCC);
+        let err_trail = verify_nsto_bytes(&trailing).expect_err("trailing byte must fail");
+        assert_eq!(err_trail.code, "E_NSTO_LENGTH_MISMATCH");
+    }
+}
