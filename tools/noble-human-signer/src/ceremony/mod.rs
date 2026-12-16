@@ -20,6 +20,9 @@ use alloc::{
     vec::Vec,
 };
 
+use noble_pcc_core::canonical_encode_core::{
+    encode_lp_frame, encode_lp_pair, LP_LEN_HEADER_BYTES,
+};
 #[cfg(feature = "posix-host")]
 use noble_verify_core::pqc_lms::{LmsTreeHeight, VerifiedHssAudit, VerifiedLmsSignature};
 use noble_verify_core::pqc_lms::{
@@ -354,17 +357,54 @@ pub fn compute_transcript_blake3(
     initial_state_blake3: &str,
     created_at_utc: &str,
 ) -> String {
-    let payload = format!(
-        "{CEREMONY_TRANSCRIPT_SCHEMA}\n{}:{ceremony_id}\n{}:{owner}\n{root_height}\n{}:{root_lms_pubkey_hex}\n{}:{hss_pubkey_hex}\n{}:{root_pubkey_blake3}\n{}:{initial_state_blake3}\n{}:{created_at_utc}\n",
-        ceremony_id.len(),
-        owner.len(),
-        root_lms_pubkey_hex.len(),
-        hss_pubkey_hex.len(),
-        root_pubkey_blake3.len(),
-        initial_state_blake3.len(),
-        created_at_utc.len(),
-    );
-    blake3::hash(payload.as_bytes()).to_hex().to_string()
+    let height_le = root_height.to_le_bytes();
+    let fields: [&[u8]; 9] = [
+        CEREMONY_TRANSCRIPT_SCHEMA.as_bytes(),
+        ceremony_id.as_bytes(),
+        owner.as_bytes(),
+        &height_le,
+        root_lms_pubkey_hex.as_bytes(),
+        hss_pubkey_hex.as_bytes(),
+        root_pubkey_blake3.as_bytes(),
+        initial_state_blake3.as_bytes(),
+        created_at_utc.as_bytes(),
+    ];
+    let mut total_len: usize = 0;
+    for f in fields {
+        total_len = total_len
+            .saturating_add(LP_LEN_HEADER_BYTES)
+            .saturating_add(f.len());
+    }
+    let mut buf = alloc::vec![0u8; total_len];
+    let mut off: usize = 0;
+    let encoded_ok = encode_lp_pair(fields[0], fields[1], &mut buf, off)
+        .and_then(|next| {
+            off = next;
+            encode_lp_pair(fields[2], fields[3], &mut buf, off)
+        })
+        .and_then(|next| {
+            off = next;
+            encode_lp_pair(fields[4], fields[5], &mut buf, off)
+        })
+        .and_then(|next| {
+            off = next;
+            encode_lp_pair(fields[6], fields[7], &mut buf, off)
+        })
+        .and_then(|next| {
+            off = next;
+            encode_lp_frame(fields[8], &mut buf, off)
+        });
+    if let Ok(end) = encoded_ok {
+        blake3::hash(&buf[..end]).to_hex().to_string()
+    } else {
+        // Unreachable for valid field sizes <= u32::MAX; fall back to streaming length-prefixed hash.
+        let mut h = blake3::Hasher::new();
+        for f in fields {
+            h.update(&(f.len() as u64).to_le_bytes());
+            h.update(f);
+        }
+        h.finalize().to_hex().to_string()
+    }
 }
 
 pub fn expected_core_lms_height_u32(height: CoreLmsTreeHeight) -> Result<u32, SignerError> {
@@ -787,6 +827,10 @@ mod tests {
         let tx2 = compute_transcript_blake3("c1", "owner", 10, "aa", "bb", "cc", "dd", "2026-12-11T00:00:00Z");
         assert_eq!(tx1, tx2);
         assert_eq!(tx1.len(), 64);
+        // Canonical length-prefixed framing prevents boundary smuggling across adjacent fields.
+        let tx_smuggle_a = compute_transcript_blake3("a\n1:b", "c", 10, "aa", "bb", "cc", "dd", "2026-12-11T00:00:00Z");
+        let tx_smuggle_b = compute_transcript_blake3("a", "b\n1:c", 10, "aa", "bb", "cc", "dd", "2026-12-11T00:00:00Z");
+        assert_ne!(tx_smuggle_a, tx_smuggle_b);
     }
 
     #[test]

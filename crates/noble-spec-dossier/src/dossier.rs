@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
+use noble_pcc_core::dossier_gate_core::{check_mutation_kill_gate, DossierGateError};
 use noble_verify_core::pqc_lms::{
     canonical_approval_signing_message, decode_hex, verify_hss_signature, verify_lms_signature,
     HssPublicKey, HssSignature, LmsPublicKey, LmsSignature,
@@ -578,16 +579,10 @@ fn verify_mutation_kill_summary_strict(
         let Some(results) = results_val.as_array() else {
             return Err("mutation_kill_summary.results must be a JSON array".to_string());
         };
-        let actual_total = results.len() as u64;
-        let mut actual_killed = 0u64;
+        let mut killed_flags = Vec::with_capacity(results.len());
         for (idx, item) in results.iter().enumerate() {
             match item.get("killed").and_then(Value::as_bool) {
-                Some(true) => actual_killed += 1,
-                Some(false) => {
-                    return Err(format!(
-                        "mutation_kill_summary.results[{idx}] reports survived mutant (killed=false)"
-                    ));
-                }
+                Some(flag) => killed_flags.push(flag),
                 None => {
                     return Err(format!(
                         "mutation_kill_summary.results[{idx}] missing boolean `killed` field"
@@ -595,17 +590,35 @@ fn verify_mutation_kill_summary_strict(
                 }
             }
         }
-        let actual_survived = actual_total.saturating_sub(actual_killed);
-        if actual_total == 0
-            || actual_total != declared_total
-            || actual_killed != declared_killed
-            || actual_survived != 0
-            || declared_survived.is_some_and(|s| s != actual_survived)
-        {
-            return Err(format!(
-                "mutation_kill_summary count mismatch: recomputed {actual_killed}/{actual_total} (survived={actual_survived}) vs declared {declared_killed}/{declared_total}"
-            ));
-        }
+        let survived_u64 = match m.get("survived_count") {
+            None => 0u64,
+            Some(v) => v.as_u64().ok_or_else(|| {
+                "mutation_kill_summary.survived_count must be a non-negative integer".to_string()
+            })?,
+        };
+        check_mutation_kill_gate(declared_total, declared_killed, survived_u64, &killed_flags)
+            .map_err(|err| match err {
+                DossierGateError::EmptyMutationResults => {
+                    "mutation_kill_summary.results must be non-empty".to_string()
+                }
+                DossierGateError::NonZeroSurvivedCount => {
+                    "mutation_kill_summary reports non-zero survived_count".to_string()
+                }
+                DossierGateError::MutantSurvived => {
+                    "mutation_kill_summary.results reports survived mutant (killed=false)".to_string()
+                }
+                DossierGateError::DeclaredTotalMismatch
+                | DossierGateError::DeclaredKilledMismatch => format!(
+                    "mutation_kill_summary count mismatch: recomputed {}/{} vs declared {declared_killed}/{declared_total}",
+                    killed_flags.len(),
+                    killed_flags.len()
+                ),
+                DossierGateError::MissingRequiredGrade
+                | DossierGateError::GradeBoundExceeded
+                | DossierGateError::FloatPrecisionWeakened => {
+                    "mutation_kill_summary failed Verus gate".to_string()
+                }
+            })?;
     } else if declared_survived.is_some_and(|s| s != 0) {
         return Err("mutation_kill_summary reports non-zero survived_count".to_string());
     }

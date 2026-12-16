@@ -4,6 +4,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use noble_pcc_core::dossier_gate_core::{
+    check_float_mode_subsumption, check_sparse_grade_subsumption,
+    check_upper_bound_grade_subsumption, DossierGateError, FloatPrecisionMode, SparseGradeProfile,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -477,11 +481,32 @@ fn extract_string_array_strict(obj: &Value, field: &str) -> Result<Vec<String>, 
     Ok(set.into_iter().collect())
 }
 
-fn float_precision_rank(mode: &str) -> Option<u8> {
+fn parse_float_precision_mode(mode: &str) -> Option<FloatPrecisionMode> {
     match mode {
-        "exact" => Some(0),
-        "approx" => Some(1),
+        "exact" => Some(FloatPrecisionMode::Exact),
+        "approx" => Some(FloatPrecisionMode::Approx),
         _ => None,
+    }
+}
+
+fn extract_sparse_grade_profile(map: &BTreeMap<String, CanonValue>) -> SparseGradeProfile {
+    let int_grade = |k: &str| match map.get(k) {
+        Some(CanonValue::Int(v)) => Some(*v),
+        _ => None,
+    };
+    let float_mode = match map.get("float_mode") {
+        Some(CanonValue::Str(s)) => parse_float_precision_mode(s),
+        _ => None,
+    };
+    SparseGradeProfile {
+        max_steps: int_grade("max_steps"),
+        exact_cycles_wcet: int_grade("exact_cycles_wcet"),
+        initiation_interval_cycles: int_grade("initiation_interval_cycles"),
+        lut_budget: int_grade("lut_budget"),
+        bram_bytes: int_grade("bram_bytes"),
+        max_heap_alloc_bytes: int_grade("max_heap_alloc_bytes"),
+        max_scratch_bytes: int_grade("max_scratch_bytes"),
+        float_mode,
     }
 }
 
@@ -717,10 +742,13 @@ pub fn check_subsumption(
         }
     }
 
+    let mut grade_violation_recorded = false;
     for &grade_key in UPPER_BOUND_GRADES {
         if let Some(CanonValue::Int(old_bound)) = g_old_map.get(grade_key) {
             match g_new_map.get(grade_key) {
                 None => {
+                    let _ = check_upper_bound_grade_subsumption(Some(*old_bound), None);
+                    grade_violation_recorded = true;
                     violations.push(Violation {
                         dimension: format!("sparse_grades.{grade_key}"),
                         code: None,
@@ -731,22 +759,37 @@ pub fn check_subsumption(
                         old_val: json!(old_bound),
                     });
                 }
-                Some(CanonValue::Int(new_bound)) if new_bound > old_bound => {
-                    violations.push(Violation {
-                        dimension: format!("sparse_grades.{grade_key}"),
-                        code: None,
-                        reason: format!(
-                            "New grade \"{grade_key}\" ({new_bound}) exceeds old bound ({old_bound})"
-                        ),
-                        new_val: json!(new_bound),
-                        old_val: json!(old_bound),
-                    });
-                }
                 Some(CanonValue::Int(new_bound)) => {
-                    checked_dimensions
-                        .push(format!("grade.{grade_key}:{new_bound}<={old_bound}"));
+                    match check_upper_bound_grade_subsumption(Some(*old_bound), Some(*new_bound)) {
+                        Ok(()) => {
+                            checked_dimensions
+                                .push(format!("grade.{grade_key}:{new_bound}<={old_bound}"));
+                        }
+                        Err(
+                            DossierGateError::GradeBoundExceeded
+                            | DossierGateError::MissingRequiredGrade
+                            | DossierGateError::FloatPrecisionWeakened
+                            | DossierGateError::EmptyMutationResults
+                            | DossierGateError::NonZeroSurvivedCount
+                            | DossierGateError::MutantSurvived
+                            | DossierGateError::DeclaredTotalMismatch
+                            | DossierGateError::DeclaredKilledMismatch,
+                        ) => {
+                            grade_violation_recorded = true;
+                            violations.push(Violation {
+                                dimension: format!("sparse_grades.{grade_key}"),
+                                code: None,
+                                reason: format!(
+                                    "New grade \"{grade_key}\" ({new_bound}) exceeds old bound ({old_bound})"
+                                ),
+                                new_val: json!(new_bound),
+                                old_val: json!(old_bound),
+                            });
+                        }
+                    }
                 }
                 Some(other) => {
+                    grade_violation_recorded = true;
                     violations.push(Violation {
                         dimension: format!("sparse_grades.{grade_key}"),
                         code: None,
@@ -764,14 +807,12 @@ pub fn check_subsumption(
             Some(CanonValue::Str(s)) => Some(s.as_str()),
             _ => None,
         };
-        let ok = match (
-            new_mode_opt.and_then(float_precision_rank),
-            float_precision_rank(old_mode),
-        ) {
-            (Some(rn), Some(ro)) => rn <= ro,
-            _ => false,
-        };
+        let parsed_old = parse_float_precision_mode(old_mode);
+        let parsed_new = new_mode_opt.and_then(parse_float_precision_mode);
+        let ok = parsed_old.is_some()
+            && check_float_mode_subsumption(parsed_old, parsed_new).is_ok();
         if !ok {
+            grade_violation_recorded = true;
             violations.push(Violation {
                 dimension: "sparse_grades.float_mode".to_string(),
                 code: None,
@@ -786,6 +827,21 @@ pub fn check_subsumption(
             });
         } else if let Some(nm) = new_mode_opt {
             checked_dimensions.push(format!("grade.float_mode:{nm}<={old_mode}"));
+        }
+    }
+
+    // Authoritative Verus-verified whole-profile sparse-grade subsumption cross-check.
+    let old_profile = extract_sparse_grade_profile(&g_old_map);
+    let new_profile = extract_sparse_grade_profile(&g_new_map);
+    if !grade_violation_recorded {
+        if let Err(err) = check_sparse_grade_subsumption(&old_profile, &new_profile) {
+            violations.push(Violation {
+                dimension: "sparse_grades".to_string(),
+                code: None,
+                reason: format!("Verus sparse-grade subsumption gate rejected profile: {err:?}"),
+                new_val: g_new_val.clone(),
+                old_val: g_old_val.clone(),
+            });
         }
     }
 
