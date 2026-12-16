@@ -2,14 +2,31 @@
 //! Pure `#![no_std] + alloc`, zero-POSIX `O(artifacts)` `ArtifactBaseTable` Hexagonal Port
 //! and framed RPC state machine for `NSTO` v1 store-linked admission & atomic hot-swap.
 //!
+//! Delegates 100% of `NSTO` v1 header, layout, zero-padding, entry-table, unique-`contract_id`,
+//! 8-byte W^X trampoline, bounded (`<= 15 B`) trap/NOP gap, BLAKE3 pin, W^X base-table
+//! disjointness, slot address resolution, monotone hot-swap subsumption (`c_new ⊑ c_old`),
+//! and canonical `table_blake3` computation directly to Verus-backed
+//! `noble_verify_core::store_linked`.
+//!
 //! Compiles offline for bare-metal targets (`x86_64-unknown-none`, `aarch64-unknown-none`)
 //! with ZERO `std`, ZERO `libc`, ZERO filesystem, and ZERO socket dependencies.
 
 use alloc::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     format,
     string::{String, ToString},
     vec::Vec,
+};
+
+use noble_verify_core::pqc_lms::ct_root_eq;
+use noble_verify_core::store_linked::{
+    compute_nsto_artifact_blake3 as core_compute_artifact_blake3,
+    compute_nsto_code_blake3 as core_compute_code_blake3, parse_and_verify_nsto,
+    parse_and_verify_nsto_with_pins, ArtifactBaseTableCore, BaseTableSlot, NstoArtifact,
+    NstoError, NstoErrorKind, NstoIsa as CoreNstoIsa,
+    NSTO_CODE_DIGEST_DOMAIN as CORE_CODE_DIGEST_DOMAIN,
+    NSTO_MAX_FILE_BYTES as CORE_MAX_FILE_BYTES,
+    NSTO_TABLE_DIGEST_DOMAIN as CORE_TABLE_DIGEST_DOMAIN,
 };
 
 use crate::error::Failure;
@@ -30,28 +47,25 @@ pub const NSTO_PAGE_SIZE: u64 = 4096;
 pub const NSTO_MAX_ENTRIES: u32 = 4096;
 pub const NSTO_MAX_DEPS: u32 = 64;
 pub const NSTO_MAX_CODE_GAP_BYTES: usize = 15;
-pub const NSTO_MAX_FILE_BYTES: usize = 64 * 1024 * 1024;
+pub const NSTO_MAX_FILE_BYTES: usize = CORE_MAX_FILE_BYTES as usize;
 
-pub const NSTO_ISA_WIRE_X86_64_BASELINE: u32 = 3;
-pub const NSTO_ISA_WIRE_AARCH64_NEON: u32 = 4;
+pub const NSTO_ISA_WIRE_X86_64_BASELINE: u32 = CoreNstoIsa::X86_64Baseline.wire_id();
+pub const NSTO_ISA_WIRE_AARCH64_NEON: u32 = CoreNstoIsa::Aarch64Neon.wire_id();
 
-pub const NSTO_CODE_DIGEST_DOMAIN: &[u8] = b"noble-nsto-code/v1\0";
-pub const NSTO_BASE_TABLE_DIGEST_DOMAIN: &[u8] = b"noble-nsto-base-table/v1\0";
+pub const NSTO_CODE_DIGEST_DOMAIN: &[u8] = CORE_CODE_DIGEST_DOMAIN;
+pub const NSTO_BASE_TABLE_DIGEST_DOMAIN: &[u8] = CORE_TABLE_DIGEST_DOMAIN;
 pub const STORE_LINKED_RPC_SCHEMA: &str = "noble-execd-store-linked/v1";
 pub const STORE_LINKED_AUTHENTICATED_STATUS: &str = "authenticated_store_linked_code";
 
-const X86_JMP_REL32_OPCODE: u8 = 0xE9;
-const X86_INT3_BYTE: u8 = 0xCC;
-const X86_NOP_BYTE: u8 = 0x90;
-const X86_INDIRECT_GROUP_OPCODE: u8 = 0xFF;
+/// Disjoint 4 KiB-aligned synthetic probe addresses used exclusively for pre-mapping
+/// Verus hot-swap subsumption validation (`0x0400_0000` == `64 MiB` max artifact size).
+const PROBE_OLD_BASE_ADDR: u64 = 0x1000_0000;
+const PROBE_NEW_BASE_ADDR: u64 = 0x2000_0000;
 
-const A64_B_OPCODE_MASK: u32 = 0xFC00_0000;
-const A64_B_OPCODE_BITS: u32 = 0x1400_0000;
-const A64_INDIRECT_BRANCH_MASK: u32 = 0xFE00_0000;
-const A64_INDIRECT_BRANCH_BITS: u32 = 0xD600_0000;
-const A64_IMM26_MAX_POS_WORDS: u32 = 0x01FF_FFFF;
-const A64_BRK0_BYTES: [u8; 4] = [0x00, 0x00, 0x20, 0xD4];
-const A64_NOP_BYTES: [u8; 4] = [0x1F, 0x20, 0x03, 0xD5];
+const _: () = assert!(NSTO_MAX_FILE_BYTES == 64 * 1024 * 1024);
+const _: () = assert!(PROBE_OLD_BASE_ADDR.is_multiple_of(NSTO_PAGE_SIZE));
+const _: () = assert!(PROBE_NEW_BASE_ADDR.is_multiple_of(NSTO_PAGE_SIZE));
+const _: () = assert!(PROBE_OLD_BASE_ADDR + (NSTO_MAX_FILE_BYTES as u64) < PROBE_NEW_BASE_ADDR);
 
 /// Closed ISA enum for `NSTO` v1 artifacts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -63,22 +77,100 @@ pub enum NstoIsa {
 
 impl NstoIsa {
     pub fn from_wire_id(wire_id: u32) -> Result<Self, Failure> {
-        match wire_id {
-            NSTO_ISA_WIRE_X86_64_BASELINE => Ok(Self::X86_64Baseline),
-            NSTO_ISA_WIRE_AARCH64_NEON => Ok(Self::Aarch64Neon),
-            other => Err(Failure::new(
-                "E_NSTO_UNSUPPORTED_ISA",
-                format!("unsupported NSTO isa_wire_id `{other}` (expected 3 or 4)"),
+        match CoreNstoIsa::from_wire_id(wire_id) {
+            Some(core_isa) => Ok(Self::from_core(core_isa)),
+            None => Err(Failure::new(
+                NstoErrorKind::UnsupportedIsa.code(),
+                format!("unsupported NSTO isa_wire_id `{wire_id}` (expected 3 or 4)"),
             )),
         }
     }
 
-    pub const fn wire_id(self) -> u32 {
-        match self {
-            Self::X86_64Baseline => NSTO_ISA_WIRE_X86_64_BASELINE,
-            Self::Aarch64Neon => NSTO_ISA_WIRE_AARCH64_NEON,
+    pub const fn from_core(core_isa: CoreNstoIsa) -> Self {
+        match core_isa {
+            CoreNstoIsa::X86_64Baseline => Self::X86_64Baseline,
+            CoreNstoIsa::Aarch64Neon => Self::Aarch64Neon,
         }
     }
+
+    pub const fn to_core(self) -> CoreNstoIsa {
+        match self {
+            Self::X86_64Baseline => CoreNstoIsa::X86_64Baseline,
+            Self::Aarch64Neon => CoreNstoIsa::Aarch64Neon,
+        }
+    }
+
+    pub const fn wire_id(self) -> u32 {
+        self.to_core().wire_id()
+    }
+
+    pub const fn label(self) -> &'static str {
+        self.to_core().label()
+    }
+}
+
+/// Exhaustive deterministic mapping from Verus-backed `NstoErrorKind` to canonical `E_NSTO_*` code.
+const fn map_nsto_error_kind(kind: NstoErrorKind) -> &'static str {
+    match kind {
+        NstoErrorKind::TruncatedHeader => "E_NSTO_TRUNCATED_HEADER",
+        NstoErrorKind::BadMagic => "E_NSTO_BAD_MAGIC",
+        NstoErrorKind::UnsupportedVersion => "E_NSTO_UNSUPPORTED_VERSION",
+        NstoErrorKind::NonZeroFlags => "E_NSTO_NONZERO_FLAGS",
+        NstoErrorKind::UnsupportedIsa => "E_NSTO_UNSUPPORTED_ISA",
+        NstoErrorKind::ZeroEntries => "E_NSTO_ZERO_ENTRIES",
+        NstoErrorKind::EntryCountExceedsMax => "E_NSTO_ENTRY_COUNT_EXCEEDS_MAX",
+        NstoErrorKind::DepCountExceedsMax => "E_NSTO_DEP_COUNT_EXCEEDS_MAX",
+        NstoErrorKind::BadTrampolineStride => "E_NSTO_BAD_TRAMPOLINE_STRIDE",
+        NstoErrorKind::LayoutOverflow => "E_NSTO_LAYOUT_OVERFLOW",
+        NstoErrorKind::CodeOffsetMismatch => "E_NSTO_CODE_OFFSET_MISMATCH",
+        NstoErrorKind::CodeTooShortForTrampolines => "E_NSTO_CODE_TOO_SHORT",
+        NstoErrorKind::TotalLenMismatch => "E_NSTO_TOTAL_LEN_MISMATCH",
+        NstoErrorKind::FileTooLarge => "E_NSTO_FILE_TOO_LARGE",
+        NstoErrorKind::BadCodeAlignment => "E_NSTO_BAD_CODE_ALIGNMENT",
+        NstoErrorKind::NonZeroPaddingByte => "E_NSTO_NONZERO_PADDING",
+        NstoErrorKind::EntryOutOfBounds => "E_NSTO_ENTRY_OOB",
+        NstoErrorKind::SlotIndexMismatch => "E_NSTO_SLOT_INDEX_MISMATCH",
+        NstoErrorKind::BodyBeforeTrampolines => "E_NSTO_BODY_BEFORE_TRAMPOLINES",
+        NstoErrorKind::EmptyBody => "E_NSTO_EMPTY_BODY",
+        NstoErrorKind::BodyOutOfBounds => "E_NSTO_BODY_OOB",
+        NstoErrorKind::BodyOrderOrOverlap => "E_NSTO_BODY_OVERLAP",
+        NstoErrorKind::BodyGapExceedsMax => "E_NSTO_GAP_EXCEEDS_MAX",
+        NstoErrorKind::NonZeroEntryReserved => "E_NSTO_NONZERO_ENTRY_RESERVED",
+        NstoErrorKind::BadBodyAlignment => "E_NSTO_BAD_BODY_ALIGNMENT",
+        NstoErrorKind::DuplicateContractId => "E_NSTO_DUPLICATE_CONTRACT_ID",
+        NstoErrorKind::TrampolineOutOfBounds => "E_NSTO_TRAMPOLINE_OOB",
+        NstoErrorKind::BadTrampolineOpcode => "E_NSTO_BAD_TRAMPOLINE_OPCODE",
+        NstoErrorKind::TrampolineTargetMismatch => "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
+        NstoErrorKind::BadTrampolinePadding => "E_NSTO_BAD_TRAMPOLINE_PADDING",
+        NstoErrorKind::TrampolineDisplacementOverflow => "E_NSTO_TRAMPOLINE_DISP_OVERFLOW",
+        NstoErrorKind::UnverifiedGapByte => "E_NSTO_UNVERIFIED_GAP_BYTE",
+        NstoErrorKind::BaseTableExceedsMax => "E_NSTO_BASE_TABLE_FULL",
+        NstoErrorKind::NullOrEmptyBaseRegion => "E_NSTO_NULL_OR_EMPTY_BASE",
+        NstoErrorKind::UnalignedBaseAddress => "E_NSTO_UNALIGNED_BASE",
+        NstoErrorKind::BaseRegionOverflow => "E_NSTO_BASE_OVERFLOW",
+        NstoErrorKind::BaseRegionsOverlap => "E_NSTO_BASE_OVERLAP",
+        NstoErrorKind::InvalidBaseSlotIndex => "E_NSTO_INVALID_BASE_SLOT",
+        NstoErrorKind::InvalidEntrySlotIndex => "E_NSTO_INVALID_ENTRY_SLOT",
+        NstoErrorKind::SlotAddressOverflow => "E_NSTO_SLOT_ADDR_OVERFLOW",
+        NstoErrorKind::HotswapEntryCountShrank => "E_NSTO_HOTSWAP_ENTRY_COUNT_SHRANK",
+        NstoErrorKind::HotswapContractMismatch => "E_NSTO_HOTSWAP_CONTRACT_MISMATCH",
+        NstoErrorKind::HotswapCapEscalation => "E_NSTO_HOTSWAP_CAP_ESCALATION",
+        NstoErrorKind::HotswapStackWidened => "E_NSTO_HOTSWAP_STACK_WIDENED",
+        NstoErrorKind::HotswapIsaMismatch => "E_NSTO_HOTSWAP_ISA_MISMATCH",
+        NstoErrorKind::ArtifactPinMismatch => "E_NSTO_ARTIFACT_PIN_MISMATCH",
+        NstoErrorKind::CodePinMismatch => "E_NSTO_CODE_PIN_MISMATCH",
+        NstoErrorKind::IsaPinMismatch => "E_NSTO_ISA_PIN_MISMATCH",
+        NstoErrorKind::BuildInvalid => "E_NSTO_BUILD_INVALID",
+    }
+}
+
+fn map_nsto_error(err: NstoError) -> Failure {
+    let NstoError {
+        kind,
+        code: _,
+        message,
+    } = err;
+    Failure::new(map_nsto_error_kind(kind), message)
 }
 
 /// Closed policy controlling whether declared `NSTO` dependencies must already be admitted in the
@@ -95,10 +187,16 @@ pub struct BaseAddr(u64);
 
 impl BaseAddr {
     pub fn new(addr: u64) -> Result<Self, Failure> {
-        if addr == 0 || addr % NSTO_PAGE_SIZE != 0 {
+        if addr == 0 {
             return Err(Failure::new(
-                "E_NSTO_BAD_BASE_ADDR",
-                format!("RX base address 0x{addr:016x} must be non-zero and 4 KiB aligned"),
+                NstoErrorKind::NullOrEmptyBaseRegion.code(),
+                "RX base address must be non-zero",
+            ));
+        }
+        if !addr.is_multiple_of(NSTO_PAGE_SIZE) {
+            return Err(Failure::new(
+                NstoErrorKind::UnalignedBaseAddress.code(),
+                format!("RX base address 0x{addr:016x} must be 4 KiB aligned"),
             ));
         }
         Ok(Self(addr))
@@ -164,14 +262,11 @@ impl VerifiedNstoEntry {
 }
 
 /// Sealed `#![no_std]` verified `NSTO` v1 artifact image minted SOLELY by [`verify_nsto_v1_bytes`]
-/// (private fields, ZERO `Deserialize`).
+/// or [`verify_nsto_v1_with_pins`] (private fields, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedNstoImage {
+    core_artifact: NstoArtifact,
     isa: NstoIsa,
-    entry_count: u32,
-    dep_count: u32,
-    code_offset: u64,
-    code_len: u64,
     artifact_blake3: [u8; 32],
     code_blake3: [u8; 32],
     deps: Vec<VerifiedNstoDep>,
@@ -179,24 +274,58 @@ pub struct VerifiedNstoImage {
 }
 
 impl VerifiedNstoImage {
+    fn from_core(core_artifact: NstoArtifact) -> Self {
+        let isa = NstoIsa::from_core(core_artifact.isa());
+        let artifact_blake3 = core_artifact.artifact_blake3();
+        let code_blake3 = core_artifact.code_blake3();
+        let deps = core_artifact
+            .deps()
+            .iter()
+            .map(|d| VerifiedNstoDep {
+                dep_artifact_blake3: d.dep_artifact_blake3,
+                dep_abi_id: d.dep_abi_id,
+            })
+            .collect();
+        let entries = core_artifact
+            .entries()
+            .iter()
+            .map(|e| VerifiedNstoEntry {
+                contract_id: e.contract_id(),
+                slot_index: e.slot_index(),
+                body_offset: e.body_offset(),
+                body_len: e.body_len(),
+                stack_bound_bytes: e.stack_bound_bytes(),
+                cap_mask: e.cap_mask(),
+            })
+            .collect();
+        Self {
+            core_artifact,
+            isa,
+            artifact_blake3,
+            code_blake3,
+            deps,
+            entries,
+        }
+    }
+
     pub const fn isa(&self) -> NstoIsa {
         self.isa
     }
 
     pub const fn entry_count(&self) -> u32 {
-        self.entry_count
+        self.core_artifact.entry_count()
     }
 
     pub const fn dep_count(&self) -> u32 {
-        self.dep_count
+        self.core_artifact.dep_count()
     }
 
     pub const fn code_offset(&self) -> u64 {
-        self.code_offset
+        self.core_artifact.code_offset()
     }
 
     pub const fn code_len(&self) -> u64 {
-        self.code_len
+        self.core_artifact.code_len()
     }
 
     pub const fn artifact_blake3(&self) -> &[u8; 32] {
@@ -205,6 +334,10 @@ impl VerifiedNstoImage {
 
     pub const fn code_blake3(&self) -> &[u8; 32] {
         &self.code_blake3
+    }
+
+    pub const fn unverified_text_bytes(&self) -> u64 {
+        self.core_artifact.unverified_code_bytes()
     }
 
     pub fn deps(&self) -> &[VerifiedNstoDep] {
@@ -216,11 +349,12 @@ impl VerifiedNstoImage {
     }
 }
 
-/// Read-only view of an admitted `ArtifactBaseTable` slot (ZERO `Deserialize`).
+/// Read-only view of an admitted `ArtifactBaseTable` slot (private fields, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct BaseSlotView {
     dep_slot_index: u32,
     base_addr: u64,
+    generation: u64,
     code_len: u64,
     entry_count: u32,
     dep_count: u32,
@@ -237,6 +371,10 @@ impl BaseSlotView {
 
     pub const fn base_addr(&self) -> u64 {
         self.base_addr
+    }
+
+    pub const fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub const fn code_len(&self) -> u64 {
@@ -303,6 +441,7 @@ pub struct StoreLinkedAdmitResponse {
     pub schema: String,
     pub status: String,
     pub authenticated: bool,
+    pub execution_admitted: bool,
     pub admitted: bool,
     pub verified: bool,
     pub independent_kernel_verified: bool,
@@ -312,6 +451,7 @@ pub struct StoreLinkedAdmitResponse {
     pub hot_swapped: bool,
     pub dep_slot_index: u32,
     pub base_addr: u64,
+    pub generation: u64,
     pub code_len: u64,
     pub entry_count: u32,
     pub dep_count: u32,
@@ -387,7 +527,7 @@ pub struct DeterministicArenaRxMapper {
 impl DeterministicArenaRxMapper {
     pub fn new(base_start: u64, arena_bytes: u64) -> Result<Self, Failure> {
         let base = BaseAddr::new(base_start)?;
-        if arena_bytes == 0 || arena_bytes % NSTO_PAGE_SIZE != 0 {
+        if arena_bytes == 0 || !arena_bytes.is_multiple_of(NSTO_PAGE_SIZE) {
             return Err(Failure::new(
                 "E_NSTO_BAD_ARENA_SIZE",
                 "RX arena size must be non-zero and 4 KiB page aligned",
@@ -416,16 +556,16 @@ impl StoreLinkedRxMapperPort for DeterministicArenaRxMapper {
     ) -> Result<BaseAddr, Failure> {
         if rx_code.is_empty() {
             return Err(Failure::new(
-                "E_NSTO_BAD_CODE_LEN",
+                NstoErrorKind::NullOrEmptyBaseRegion.code(),
                 "cannot map empty RX code image",
             ));
         }
         let code_len_u64 = u64::try_from(rx_code.len())
-            .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "rx_code len u64 overflow"))?;
+            .map_err(|_| Failure::new(NstoErrorKind::LayoutOverflow.code(), "rx_code len u64 overflow"))?;
         let aligned_span = code_len_u64
             .checked_add(NSTO_PAGE_SIZE - 1)
             .map(|v| v & !(NSTO_PAGE_SIZE - 1))
-            .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "page align overflow"))?;
+            .ok_or_else(|| Failure::new(NstoErrorKind::LayoutOverflow.code(), "page align overflow"))?;
         let assigned = self.next_addr;
         let next = assigned
             .checked_add(aligned_span)
@@ -467,17 +607,14 @@ pub trait StoreLinkedBaseTablePort {
     fn stats(&self) -> StoreLinkedTableStats;
 }
 
-/// Compute whole-artifact BLAKE3 digest over complete `NSTO` v1 bytes.
+/// Compute whole-artifact BLAKE3 digest over complete `NSTO` v1 bytes (delegated to Verus core).
 pub fn compute_nsto_artifact_blake3(nsto_bytes: &[u8]) -> [u8; 32] {
-    *blake3::hash(nsto_bytes).as_bytes()
+    core_compute_artifact_blake3(nsto_bytes)
 }
 
-/// Compute domain-separated BLAKE3 digest over the `NSTO` v1 RX code image.
+/// Compute domain-separated BLAKE3 digest over the `NSTO` v1 RX code image (delegated to Verus core).
 pub fn compute_nsto_code_blake3(rx_code: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(NSTO_CODE_DIGEST_DOMAIN);
-    hasher.update(rx_code);
-    *hasher.finalize().as_bytes()
+    core_compute_code_blake3(rx_code)
 }
 
 /// Encode 32 bytes as lowercase 64-character hex string (`#![no_std]`).
@@ -520,595 +657,108 @@ fn decode_nibble(b: u8, field: &str) -> Result<u8, Failure> {
     }
 }
 
-fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
-    let mut diff = 0u8;
-    for i in 0..32 {
-        diff |= a[i] ^ b[i];
-    }
-    diff == 0
-}
-
-fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, Failure> {
-    let end = off
-        .checked_add(4)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "u32 offset overflow"))?;
-    let slice = bytes
-        .get(off..end)
-        .ok_or_else(|| Failure::new("E_NSTO_TOO_SHORT", "truncated u32 field in NSTO artifact"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_u64_le(bytes: &[u8], off: usize) -> Result<u64, Failure> {
-    let end = off
-        .checked_add(8)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "u64 offset overflow"))?;
-    let slice = bytes
-        .get(off..end)
-        .ok_or_else(|| Failure::new("E_NSTO_TOO_SHORT", "truncated u64 field in NSTO artifact"))?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
-}
-
-fn read_bytes_32(bytes: &[u8], off: usize) -> Result<[u8; 32], Failure> {
-    let end = off
-        .checked_add(32)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "32-byte offset overflow"))?;
-    let slice = bytes.get(off..end).ok_or_else(|| {
-        Failure::new("E_NSTO_TOO_SHORT", "truncated 32-byte field in NSTO artifact")
-    })?;
-    let mut out = [0u8; 32];
-    out.copy_from_slice(slice);
-    Ok(out)
-}
-
-fn align_up_16(val: usize) -> Result<usize, Failure> {
-    let added = val
-        .checked_add(NSTO_CODE_ALIGN - 1)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "align_up_16 overflow"))?;
-    Ok(added & !(NSTO_CODE_ALIGN - 1))
-}
-
-fn verify_code_gap(gap: &[u8], isa: NstoIsa, label: &str) -> Result<(), Failure> {
-    if gap.len() > NSTO_MAX_CODE_GAP_BYTES {
-        return Err(Failure::new(
-            "E_NSTO_UNVERIFIED_CODE_GAP",
-            format!(
-                "{label} gap length {} exceeds max {NSTO_MAX_CODE_GAP_BYTES} B",
-                gap.len()
-            ),
-        ));
-    }
-    match isa {
-        NstoIsa::X86_64Baseline => {
-            for (idx, &b) in gap.iter().enumerate() {
-                if b != X86_INT3_BYTE && b != X86_NOP_BYTE {
-                    return Err(Failure::new(
-                        "E_NSTO_UNVERIFIED_CODE_GAP",
-                        format!("unverified x86-64 byte 0x{b:02x} in {label} gap at +{idx}"),
-                    ));
-                }
-            }
-            Ok(())
-        }
-        NstoIsa::Aarch64Neon => {
-            if gap.len() % 4 != 0 {
-                return Err(Failure::new(
-                    "E_NSTO_UNVERIFIED_CODE_GAP",
-                    format!("AArch64 {label} gap length {} not 4-byte aligned", gap.len()),
-                ));
-            }
-            for (chunk_idx, chunk) in gap.chunks_exact(4).enumerate() {
-                if chunk != A64_NOP_BYTES && chunk != A64_BRK0_BYTES {
-                    return Err(Failure::new(
-                        "E_NSTO_UNVERIFIED_CODE_GAP",
-                        format!("unverified AArch64 word in {label} gap at index {chunk_idx}"),
-                    ));
-                }
-            }
-            Ok(())
-        }
-    }
-}
-
-fn verify_trampoline_slot(
-    rx_code: &[u8],
-    isa: NstoIsa,
-    slot_idx: u32,
-    body_offset: u32,
-) -> Result<(), Failure> {
-    let slot_off_u32 = slot_idx
-        .checked_mul(NSTO_TRAMPOLINE_STRIDE)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "trampoline offset overflow"))?;
-    let slot_off = usize::try_from(slot_off_u32)
-        .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "trampoline offset usize overflow"))?;
-    let slot_end = slot_off
-        .checked_add(8)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "trampoline end overflow"))?;
-    let slot = rx_code
-        .get(slot_off..slot_end)
-        .ok_or_else(|| Failure::new("E_NSTO_BAD_CODE_LEN", "RX code truncated in trampoline"))?;
-
-    match isa {
-        NstoIsa::X86_64Baseline => {
-            if slot[0] == X86_INDIRECT_GROUP_OPCODE
-                || slot[5] == X86_INDIRECT_GROUP_OPCODE
-                || slot[6] == X86_INDIRECT_GROUP_OPCODE
-                || slot[7] == X86_INDIRECT_GROUP_OPCODE
-            {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_INDIRECT_GADGET",
-                    format!("forbidden 0xFF indirect gadget in x86-64 trampoline slot {slot_idx}"),
-                ));
-            }
-            if slot[0] != X86_JMP_REL32_OPCODE {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_BAD_OPCODE",
-                    format!("x86-64 trampoline slot {slot_idx} opcode 0x{:02x} != 0xE9", slot[0]),
-                ));
-            }
-            let jmp_end = slot_off_u32
-                .checked_add(5)
-                .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "jmp_end overflow"))?;
-            let delta_u32 = body_offset.checked_sub(jmp_end).ok_or_else(|| {
-                Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!("x86-64 trampoline slot {slot_idx} target before jmp_end"),
-                )
-            })?;
-            let expected_rel32 = i32::try_from(delta_u32).map_err(|_| {
-                Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!("x86-64 trampoline slot {slot_idx} displacement exceeds i32::MAX"),
-                )
-            })?;
-            let actual_rel32 = i32::from_le_bytes([slot[1], slot[2], slot[3], slot[4]]);
-            if actual_rel32 != expected_rel32 {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!(
-                        "x86-64 trampoline slot {slot_idx} rel32 {actual_rel32} != expected {expected_rel32}"
-                    ),
-                ));
-            }
-            if slot[5] != X86_INT3_BYTE || slot[6] != X86_INT3_BYTE || slot[7] != X86_INT3_BYTE {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_BAD_PADDING",
-                    format!("x86-64 trampoline slot {slot_idx} trailing padding != 0xCC*3"),
-                ));
-            }
-            Ok(())
-        }
-        NstoIsa::Aarch64Neon => {
-            let insn = u32::from_le_bytes([slot[0], slot[1], slot[2], slot[3]]);
-            if (insn & A64_INDIRECT_BRANCH_MASK) == A64_INDIRECT_BRANCH_BITS {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_INDIRECT_GADGET",
-                    format!("forbidden AArch64 indirect branch in trampoline slot {slot_idx}"),
-                ));
-            }
-            if (insn & A64_B_OPCODE_MASK) != A64_B_OPCODE_BITS {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_BAD_OPCODE",
-                    format!("AArch64 trampoline slot {slot_idx} is not direct B imm26"),
-                ));
-            }
-            let delta = body_offset.checked_sub(slot_off_u32).ok_or_else(|| {
-                Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!("AArch64 trampoline slot {slot_idx} target before slot"),
-                )
-            })?;
-            if delta == 0 || delta % 4 != 0 {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!("AArch64 trampoline slot {slot_idx} delta misaligned"),
-                ));
-            }
-            let imm26 = delta / 4;
-            if imm26 > A64_IMM26_MAX_POS_WORDS {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!("AArch64 trampoline slot {slot_idx} imm26 out of range"),
-                ));
-            }
-            let expected = A64_B_OPCODE_BITS | imm26;
-            if insn != expected {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-                    format!(
-                        "AArch64 trampoline slot {slot_idx} insn 0x{insn:08x} != 0x{expected:08x}"
-                    ),
-                ));
-            }
-            if slot[4..8] != A64_BRK0_BYTES {
-                return Err(Failure::new(
-                    "E_NSTO_TRAMPOLINE_BAD_PADDING",
-                    format!("AArch64 trampoline slot {slot_idx} trailing word != BRK #0"),
-                ));
-            }
-            Ok(())
-        }
-    }
-}
-
 /// Fail-closed `#![no_std]` structural verifier for canonical `NSTO` v1 binary artifacts.
+///
+/// Delegates 100% of parsing, layout, trampoline, and gap validation to Verus-backed
+/// [`noble_verify_core::store_linked::parse_and_verify_nsto`].
 pub fn verify_nsto_v1_bytes(nsto_bytes: &[u8]) -> Result<VerifiedNstoImage, Failure> {
-    if nsto_bytes.len() < NSTO_HEADER_SIZE {
-        return Err(Failure::new(
-            "E_NSTO_TOO_SHORT",
-            format!("NSTO length {} < {NSTO_HEADER_SIZE}", nsto_bytes.len()),
-        ));
-    }
-    if nsto_bytes.len() > NSTO_MAX_FILE_BYTES {
-        return Err(Failure::new(
-            "E_NSTO_TOO_LARGE",
-            format!("NSTO length {} > {NSTO_MAX_FILE_BYTES}", nsto_bytes.len()),
-        ));
-    }
-    if nsto_bytes[0..8] != NSTO_MAGIC {
-        return Err(Failure::new("E_NSTO_BAD_MAGIC", "invalid NSTO v1 magic"));
-    }
-    let version = read_u32_le(nsto_bytes, 8)?;
-    if version != NSTO_VERSION {
-        return Err(Failure::new(
-            "E_NSTO_BAD_VERSION",
-            format!("unsupported NSTO version {version}"),
-        ));
-    }
-    let flags = read_u32_le(nsto_bytes, 12)?;
-    if flags != 0 {
-        return Err(Failure::new(
-            "E_NSTO_NONZERO_FLAGS",
-            format!("NSTO flags must be 0, got 0x{flags:08x}"),
-        ));
-    }
-    let isa = NstoIsa::from_wire_id(read_u32_le(nsto_bytes, 16)?)?;
-    let entry_count = read_u32_le(nsto_bytes, 20)?;
-    if entry_count == 0 || entry_count > NSTO_MAX_ENTRIES {
-        return Err(Failure::new(
-            "E_NSTO_INVALID_ENTRY_COUNT",
-            format!("entry_count {entry_count} outside [1..={NSTO_MAX_ENTRIES}]"),
-        ));
-    }
-    let dep_count = read_u32_le(nsto_bytes, 24)?;
-    if dep_count > NSTO_MAX_DEPS {
-        return Err(Failure::new(
-            "E_NSTO_INVALID_DEP_COUNT",
-            format!("dep_count {dep_count} exceeds {NSTO_MAX_DEPS}"),
-        ));
-    }
-    let trampoline_stride = read_u32_le(nsto_bytes, 28)?;
-    if trampoline_stride != NSTO_TRAMPOLINE_STRIDE {
-        return Err(Failure::new(
-            "E_NSTO_BAD_TRAMPOLINE_STRIDE",
-            format!("trampoline_stride {trampoline_stride} != {NSTO_TRAMPOLINE_STRIDE}"),
-        ));
-    }
-    let code_offset_u64 = read_u64_le(nsto_bytes, 32)?;
-    let code_len_u64 = read_u64_le(nsto_bytes, 40)?;
-
-    let dep_count_usize = usize::try_from(dep_count)
-        .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "dep_count usize overflow"))?;
-    let entry_count_usize = usize::try_from(entry_count)
-        .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "entry_count usize overflow"))?;
-    let deps_bytes = dep_count_usize
-        .checked_mul(NSTO_DEP_RECORD_SIZE)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "deps size overflow"))?;
-    let entries_bytes = entry_count_usize
-        .checked_mul(NSTO_ENTRY_RECORD_SIZE)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "entries size overflow"))?;
-    let entry_table_offset = NSTO_HEADER_SIZE
-        .checked_add(deps_bytes)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "entry table offset overflow"))?;
-    let table_end = entry_table_offset
-        .checked_add(entries_bytes)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "table_end overflow"))?;
-    let expected_code_offset = align_up_16(table_end)?;
-
-    let code_offset = usize::try_from(code_offset_u64)
-        .map_err(|_| Failure::new("E_NSTO_BAD_CODE_OFFSET", "code_offset exceeds usize"))?;
-    if code_offset < table_end || code_offset > nsto_bytes.len() {
-        return Err(Failure::new(
-            "E_NSTO_BAD_CODE_OFFSET",
-            format!("code_offset {code_offset} out of bounds"),
-        ));
-    }
-    if code_offset % NSTO_CODE_ALIGN != 0 {
-        return Err(Failure::new(
-            "E_NSTO_MISALIGNED_CODE_OFFSET",
-            format!("code_offset {code_offset} is not 16-byte aligned"),
-        ));
-    }
-    for (idx, &b) in nsto_bytes[table_end..code_offset].iter().enumerate() {
-        if b != 0 {
-            return Err(Failure::new(
-                "E_NSTO_DIRTY_PADDING_GAP",
-                format!("non-zero padding byte 0x{b:02x} at +{}", table_end.saturating_add(idx)),
-            ));
-        }
-    }
-    if code_offset != expected_code_offset {
-        return Err(Failure::new(
-            "E_NSTO_BAD_CODE_OFFSET",
-            format!("code_offset {code_offset} != canonical {expected_code_offset}"),
-        ));
-    }
-
-    let code_len = usize::try_from(code_len_u64)
-        .map_err(|_| Failure::new("E_NSTO_BAD_CODE_LEN", "code_len exceeds usize"))?;
-    let tramp_end_u64 = u64::from(entry_count)
-        .checked_mul(u64::from(NSTO_TRAMPOLINE_STRIDE))
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "tramp_end overflow"))?;
-    let tramp_end = usize::try_from(tramp_end_u64)
-        .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "tramp_end usize overflow"))?;
-    if code_len < tramp_end {
-        return Err(Failure::new(
-            "E_NSTO_BAD_CODE_LEN",
-            format!("code_len {code_len} < trampoline zone {tramp_end}"),
-        ));
-    }
-    let expected_total = code_offset
-        .checked_add(code_len)
-        .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "code_offset + code_len overflow"))?;
-    if expected_total != nsto_bytes.len() {
-        return Err(Failure::new(
-            "E_NSTO_LENGTH_MISMATCH",
-            format!(
-                "code_offset + code_len ({expected_total}) != total length ({})",
-                nsto_bytes.len()
-            ),
-        ));
-    }
-    if isa == NstoIsa::Aarch64Neon && code_len % 4 != 0 {
-        return Err(Failure::new(
-            "E_NSTO_UNALIGNED_A64_CODE",
-            format!("AArch64 code_len {code_len} not 4-byte aligned"),
-        ));
-    }
-
-    let rx_code = &nsto_bytes[code_offset..expected_total];
-
-    let mut deps = Vec::with_capacity(dep_count_usize);
-    for dep_idx in 0..dep_count_usize {
-        let rec_off = NSTO_HEADER_SIZE
-            .checked_add(
-                dep_idx
-                    .checked_mul(NSTO_DEP_RECORD_SIZE)
-                    .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "dep offset overflow"))?,
-            )
-            .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "dep offset overflow"))?;
-        deps.push(VerifiedNstoDep {
-            dep_artifact_blake3: read_bytes_32(nsto_bytes, rec_off)?,
-            dep_abi_id: read_bytes_32(nsto_bytes, rec_off + 32)?,
-        });
-    }
-
-    let mut entries = Vec::with_capacity(entry_count_usize);
-    let mut seen_contracts: BTreeSet<[u8; 32]> = BTreeSet::new();
-    let mut prev_end = tramp_end;
-
-    for idx_usize in 0..entry_count_usize {
-        let idx = u32::try_from(idx_usize)
-            .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "entry index overflow"))?;
-        let rec_off = entry_table_offset
-            .checked_add(idx_usize.checked_mul(NSTO_ENTRY_RECORD_SIZE).ok_or_else(|| {
-                Failure::new("E_NSTO_OFFSET_OVERFLOW", "entry offset overflow")
-            })?)
-            .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "entry offset overflow"))?;
-        let contract_id = read_bytes_32(nsto_bytes, rec_off)?;
-        if !seen_contracts.insert(contract_id) {
-            return Err(Failure::new(
-                "E_NSTO_DUPLICATE_CONTRACT_ID",
-                format!("duplicate contract_id at entry {idx}"),
-            ));
-        }
-        let slot_index = read_u32_le(nsto_bytes, rec_off + 32)?;
-        if slot_index != idx {
-            return Err(Failure::new(
-                "E_NSTO_BAD_SLOT_INDEX",
-                format!("entry {idx} slot_index {slot_index} != {idx}"),
-            ));
-        }
-        let body_offset = read_u32_le(nsto_bytes, rec_off + 36)?;
-        let body_len = read_u32_le(nsto_bytes, rec_off + 40)?;
-        let stack_bound_bytes = read_u32_le(nsto_bytes, rec_off + 44)?;
-        let cap_mask = read_u64_le(nsto_bytes, rec_off + 48)?;
-        let reserved = read_u64_le(nsto_bytes, rec_off + 56)?;
-        if reserved != 0 {
-            return Err(Failure::new(
-                "E_NSTO_NONZERO_ENTRY_RESERVED",
-                format!("entry {idx} reserved field must be 0"),
-            ));
-        }
-        if body_len == 0 {
-            return Err(Failure::new(
-                "E_NSTO_EMPTY_BODY",
-                format!("entry {idx} body_len must be > 0"),
-            ));
-        }
-
-        let body_offset_usize = usize::try_from(body_offset)
-            .map_err(|_| Failure::new("E_NSTO_BODY_OOB", "body_offset exceeds usize"))?;
-        let body_len_usize = usize::try_from(body_len)
-            .map_err(|_| Failure::new("E_NSTO_BODY_OOB", "body_len exceeds usize"))?;
-        if body_offset_usize < tramp_end {
-            return Err(Failure::new(
-                "E_NSTO_BODY_IN_TRAMPOLINE_ZONE",
-                format!("entry {idx} body overlaps trampoline zone"),
-            ));
-        }
-        if body_offset_usize < prev_end {
-            return Err(Failure::new(
-                "E_NSTO_BODY_OVERLAP_OR_UNSORTED",
-                format!("entry {idx} body overlaps or precedes previous body"),
-            ));
-        }
-        let body_end = body_offset_usize
-            .checked_add(body_len_usize)
-            .ok_or_else(|| Failure::new("E_NSTO_BODY_OOB", "body end overflow"))?;
-        if body_end > code_len {
-            return Err(Failure::new(
-                "E_NSTO_BODY_OOB",
-                format!("entry {idx} body end {body_end} exceeds code_len {code_len}"),
-            ));
-        }
-        if isa == NstoIsa::Aarch64Neon && (body_offset % 4 != 0 || body_len % 4 != 0) {
-            return Err(Failure::new(
-                "E_NSTO_UNALIGNED_A64_BODY",
-                format!("AArch64 entry {idx} body not 4-byte aligned"),
-            ));
-        }
-
-        verify_code_gap(&rx_code[prev_end..body_offset_usize], isa, "inter-body")?;
-        verify_trampoline_slot(rx_code, isa, idx, body_offset)?;
-
-        prev_end = body_end;
-        entries.push(VerifiedNstoEntry {
-            contract_id,
-            slot_index,
-            body_offset,
-            body_len,
-            stack_bound_bytes,
-            cap_mask,
-        });
-    }
-
-    verify_code_gap(&rx_code[prev_end..code_len], isa, "tail")?;
-
-    Ok(VerifiedNstoImage {
-        isa,
-        entry_count,
-        dep_count,
-        code_offset: code_offset_u64,
-        code_len: code_len_u64,
-        artifact_blake3: compute_nsto_artifact_blake3(nsto_bytes),
-        code_blake3: compute_nsto_code_blake3(rx_code),
-        deps,
-        entries,
-    })
+    let artifact = parse_and_verify_nsto(nsto_bytes).map_err(map_nsto_error)?;
+    Ok(VerifiedNstoImage::from_core(artifact))
 }
 
-fn check_hotswap_subsumption(
-    old: &VerifiedNstoImage,
-    new: &VerifiedNstoImage,
+/// Fail-closed `#![no_std]` pinned verifier for canonical `NSTO` v1 binary artifacts.
+///
+/// Delegates 100% to Verus-backed
+/// [`noble_verify_core::store_linked::parse_and_verify_nsto_with_pins`].
+pub fn verify_nsto_v1_with_pins(
+    nsto_bytes: &[u8],
+    expected_artifact_blake3: Option<&[u8; 32]>,
+    expected_code_blake3: Option<&[u8; 32]>,
+    expected_isa_wire_id: Option<u32>,
+) -> Result<VerifiedNstoImage, Failure> {
+    let artifact = parse_and_verify_nsto_with_pins(
+        nsto_bytes,
+        expected_artifact_blake3,
+        expected_code_blake3,
+        expected_isa_wire_id,
+    )
+    .map_err(map_nsto_error)?;
+    Ok(VerifiedNstoImage::from_core(artifact))
+}
+
+fn verify_hotswap_subsumption_artifacts(
+    old_artifact: &NstoArtifact,
+    new_artifact: &NstoArtifact,
 ) -> Result<(), Failure> {
-    if new.isa() != old.isa() {
-        return Err(Failure::new(
-            "E_NSTO_HOTSWAP_ISA_MISMATCH",
-            "hot-swap artifact ISA differs from existing slot ISA",
-        ));
-    }
-    if new.entry_count() < old.entry_count() {
-        return Err(Failure::new(
-            "E_NSTO_HOTSWAP_ENTRY_SHRINK",
-            format!(
-                "hot-swap entry_count {} < existing {}",
-                new.entry_count(),
-                old.entry_count()
-            ),
-        ));
-    }
-    for (idx, old_e) in old.entries().iter().enumerate() {
-        let new_e = new.entries().get(idx).ok_or_else(|| {
-            Failure::new(
-                "E_NSTO_HOTSWAP_ENTRY_SHRINK",
-                format!("hot-swap missing entry {idx}"),
-            )
-        })?;
-        if !ct_eq_32(new_e.contract_id(), old_e.contract_id()) {
-            return Err(Failure::new(
-                "E_NSTO_HOTSWAP_CONTRACT_MISMATCH",
-                format!("hot-swap slot {idx} contract_id mismatch"),
-            ));
-        }
-        let escalated = new_e.cap_mask() & !old_e.cap_mask();
-        if escalated != 0 {
-            return Err(Failure::new(
-                "E_NSTO_HOTSWAP_CAP_ESCALATION",
-                format!("hot-swap slot {idx} escalates capability mask by 0x{escalated:016x}"),
-            ));
-        }
-        if new_e.stack_bound_bytes() > old_e.stack_bound_bytes() {
-            return Err(Failure::new(
-                "E_NSTO_HOTSWAP_STACK_WIDENED",
-                format!(
-                    "hot-swap slot {idx} widens stack {} > {}",
-                    new_e.stack_bound_bytes(),
-                    old_e.stack_bound_bytes()
-                ),
-            ));
-        }
-    }
+    let mut probe = ArtifactBaseTableCore::new();
+    let dep_idx = probe
+        .register_artifact(PROBE_OLD_BASE_ADDR, old_artifact.clone())
+        .map_err(map_nsto_error)?;
+    let _next_gen = probe
+        .hot_swap_artifact(dep_idx, PROBE_NEW_BASE_ADDR, new_artifact.clone())
+        .map_err(map_nsto_error)?;
     Ok(())
 }
 
-fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> Result<bool, Failure> {
-    let a_end = a_start
-        .checked_add(a_len)
-        .ok_or_else(|| Failure::new("E_NSTO_RX_RANGE_OVERFLOW", "RX range A overflow"))?;
-    let b_end = b_start
-        .checked_add(b_len)
-        .ok_or_else(|| Failure::new("E_NSTO_RX_RANGE_OVERFLOW", "RX range B overflow"))?;
-    Ok(a_start < b_end && b_start < a_end)
+/// Fail-closed `#![no_std]` monotone hot-swap contract subsumption check (`c_new ⊑ c_old`),
+/// delegating directly to Verus-backed [`ArtifactBaseTableCore::hot_swap_artifact`].
+pub fn verify_nsto_hotswap_subsumption(
+    old: &VerifiedNstoImage,
+    new: &VerifiedNstoImage,
+) -> Result<(), Failure> {
+    verify_hotswap_subsumption_artifacts(&old.core_artifact, &new.core_artifact)
 }
 
-#[derive(Clone, Debug)]
-struct AdmittedBaseSlot {
-    dep_slot_index: u32,
-    base_addr: BaseAddr,
-    image: VerifiedNstoImage,
-    admitted_at: MonotonicNanos,
+fn slot_to_view(slot: &BaseTableSlot, admitted_at: MonotonicNanos) -> Result<BaseSlotView, Failure> {
+    let dep_slot_index = u32::try_from(slot.dep_idx()).map_err(|_| {
+        Failure::new(NstoErrorKind::LayoutOverflow.code(), "dep_slot_index u32 overflow")
+    })?;
+    let art = slot.artifact();
+    Ok(BaseSlotView {
+        dep_slot_index,
+        base_addr: slot.base_addr(),
+        generation: slot.generation(),
+        code_len: art.code_len(),
+        entry_count: art.entry_count(),
+        dep_count: art.dep_count(),
+        isa_wire_id: art.isa().wire_id(),
+        artifact_blake3: encode_hex_32(&art.artifact_blake3()),
+        code_blake3: encode_hex_32(&art.code_blake3()),
+        admitted_at_nanos: admitted_at.as_u64(),
+    })
 }
 
-impl AdmittedBaseSlot {
-    fn view(&self) -> BaseSlotView {
-        BaseSlotView {
-            dep_slot_index: self.dep_slot_index,
-            base_addr: self.base_addr.as_u64(),
-            code_len: self.image.code_len(),
-            entry_count: self.image.entry_count(),
-            dep_count: self.image.dep_count(),
-            isa_wire_id: self.image.isa().wire_id(),
-            artifact_blake3: encode_hex_32(self.image.artifact_blake3()),
-            code_blake3: encode_hex_32(self.image.code_blake3()),
-            admitted_at_nanos: self.admitted_at.as_u64(),
-        }
-    }
-}
-
-/// Pure `#![no_std]` deterministic `O(artifacts)` `ArtifactBaseTable` admission & hot-swap engine.
+/// Pure `#![no_std]` deterministic `O(artifacts)` `ArtifactBaseTable` admission & hot-swap engine
+/// backed directly by Verus-verified [`ArtifactBaseTableCore`].
 #[derive(Clone, Debug)]
 pub struct StoreLinkedBaseTableEngine<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> {
     mapper: M,
     clock: C,
     dep_policy: DepAdmissionPolicy,
     max_slots: usize,
-    slots: Vec<AdmittedBaseSlot>,
+    core_table: ArtifactBaseTableCore,
+    admitted_at: Vec<MonotonicNanos>,
     digest_to_slot: BTreeMap<[u8; 32], u32>,
-    table_blake3: [u8; 32],
     stats: StoreLinkedTableStats,
 }
 
 impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngine<M, C> {
     pub fn new(mapper: M, clock: C, dep_policy: DepAdmissionPolicy) -> Self {
-        let mut engine = Self {
+        Self {
             mapper,
             clock,
             dep_policy,
             max_slots: MAX_BASE_SLOTS,
-            slots: Vec::new(),
+            core_table: ArtifactBaseTableCore::new(),
+            admitted_at: Vec::new(),
             digest_to_slot: BTreeMap::new(),
-            table_blake3: [0u8; 32],
             stats: StoreLinkedTableStats {
                 cold_admissions: 0,
                 warm_hits: 0,
                 hot_swaps: 0,
                 denials: 0,
             },
-        };
-        engine.recompute_table_blake3();
-        engine
+        }
     }
 
     pub fn with_max_slots(
@@ -1141,8 +791,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
     }
 
     fn slot_count_u32(&self) -> u32 {
-        // Invariant: self.slots.len() <= self.max_slots <= MAX_BASE_SLOTS (64).
-        match u32::try_from(self.slots.len()) {
+        match u32::try_from(self.core_table.len()) {
             Ok(v) => v,
             Err(_) => MAX_BASE_SLOTS as u32,
         }
@@ -1155,76 +804,43 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         }
     }
 
-    fn recompute_table_blake3(&mut self) {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(NSTO_BASE_TABLE_DIGEST_DOMAIN);
-        let slot_count_u32 = self.slot_count_u32();
-        hasher.update(&slot_count_u32.to_le_bytes());
-        for slot in &self.slots {
-            hasher.update(&slot.dep_slot_index.to_le_bytes());
-            hasher.update(&slot.base_addr.as_u64().to_le_bytes());
-            hasher.update(&slot.image.code_len().to_le_bytes());
-            hasher.update(&slot.image.entry_count().to_le_bytes());
-            hasher.update(&slot.image.isa().wire_id().to_le_bytes());
-            hasher.update(slot.image.artifact_blake3());
-            hasher.update(slot.image.code_blake3());
-        }
-        self.table_blake3 = *hasher.finalize().as_bytes();
-    }
-
-    fn ensure_disjoint_mapping(&self, base: BaseAddr, code_len: u64) -> Result<(), Failure> {
-        let base_u64 = base.as_u64();
-        let _end = base_u64
-            .checked_add(code_len)
-            .ok_or_else(|| Failure::new("E_NSTO_RX_RANGE_OVERFLOW", "base + code_len overflow"))?;
-        for existing in &self.slots {
-            if ranges_overlap(
-                base_u64,
-                code_len,
-                existing.base_addr.as_u64(),
-                existing.image.code_len(),
-            )? {
-                return Err(Failure::new(
-                    "E_NSTO_RX_RANGE_OVERLAP",
-                    format!(
-                        "mapped RX range [0x{base_u64:016x}, +0x{code_len:x}) overlaps slot {}",
-                        existing.dep_slot_index
-                    ),
-                ));
-            }
-        }
-        Ok(())
-    }
-
     fn build_admit_response(
         &self,
-        slot: &AdmittedBaseSlot,
+        slot: &BaseTableSlot,
+        admitted_at: MonotonicNanos,
         cache_hit: bool,
         hot_swapped: bool,
-    ) -> StoreLinkedAdmitResponse {
-        StoreLinkedAdmitResponse {
+    ) -> Result<StoreLinkedAdmitResponse, Failure> {
+        let dep_slot_index = u32::try_from(slot.dep_idx()).map_err(|_| {
+            Failure::new(NstoErrorKind::LayoutOverflow.code(), "dep_slot_index u32 overflow")
+        })?;
+        let art = slot.artifact();
+        let table_digest = self.core_table.table_blake3();
+        Ok(StoreLinkedAdmitResponse {
             schema: STORE_LINKED_RPC_SCHEMA.to_string(),
             status: STORE_LINKED_AUTHENTICATED_STATUS.to_string(),
             authenticated: true,
+            execution_admitted: false,
             admitted: false,
             verified: false,
             independent_kernel_verified: false,
             wx_clean: true,
-            unverified_text_bytes: 0,
+            unverified_text_bytes: art.unverified_code_bytes(),
             cache_hit,
             hot_swapped,
-            dep_slot_index: slot.dep_slot_index,
-            base_addr: slot.base_addr.as_u64(),
-            code_len: slot.image.code_len(),
-            entry_count: slot.image.entry_count(),
-            dep_count: slot.image.dep_count(),
-            isa_wire_id: slot.image.isa().wire_id(),
-            artifact_blake3: encode_hex_32(slot.image.artifact_blake3()),
-            code_blake3: encode_hex_32(slot.image.code_blake3()),
-            table_blake3: encode_hex_32(&self.table_blake3),
+            dep_slot_index,
+            base_addr: slot.base_addr(),
+            generation: slot.generation(),
+            code_len: art.code_len(),
+            entry_count: art.entry_count(),
+            dep_count: art.dep_count(),
+            isa_wire_id: art.isa().wire_id(),
+            artifact_blake3: encode_hex_32(&art.artifact_blake3()),
+            code_blake3: encode_hex_32(&art.code_blake3()),
+            table_blake3: encode_hex_32(&table_digest),
             slot_count: self.slot_count_u32(),
-            admitted_at_nanos: slot.admitted_at.as_u64(),
-        }
+            admitted_at_nanos: admitted_at.as_u64(),
+        })
     }
 
     /// Dispatch a decoded [`StoreLinkedRpcRequest`] into a fail-closed [`StoreLinkedRpcResponse`].
@@ -1259,13 +875,13 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                         entry_slot_index,
                         trampoline_addr,
                         artifact_blake3: slot_view.artifact_blake3().to_string(),
-                        table_blake3: encode_hex_32(&self.table_blake3),
+                        table_blake3: encode_hex_32(&self.core_table.table_blake3()),
                     },
                     None => {
                         self.stats.denials = self.stats.denials.saturating_add(1);
                         StoreLinkedRpcResponse::Denied {
                             schema: STORE_LINKED_RPC_SCHEMA.to_string(),
-                            error_code: "E_NSTO_SLOT_NOT_FOUND".to_string(),
+                            error_code: NstoErrorKind::InvalidBaseSlotIndex.code().to_string(),
                             message: format!("slot {dep_slot_index} missing after resolve"),
                         }
                     }
@@ -1283,7 +899,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                 schema: STORE_LINKED_RPC_SCHEMA.to_string(),
                 slot_count: self.slot_count_u32(),
                 max_slots: self.max_slots_u32(),
-                table_blake3: encode_hex_32(&self.table_blake3),
+                table_blake3: encode_hex_32(&self.core_table.table_blake3()),
                 cold_admissions: self.stats.cold_admissions,
                 warm_hits: self.stats.warm_hits,
                 hot_swaps: self.stats.hot_swaps,
@@ -1309,39 +925,37 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         } = req;
         let expected_hash = decode_hex_32(expected_artifact_blake3, "expected_artifact_blake3")?;
         let actual_hash = compute_nsto_artifact_blake3(nsto_bytes);
-        if !ct_eq_32(&actual_hash, &expected_hash) {
-            return Err(Failure::new(
-                "E_NSTO_ARTIFACT_PIN_MISMATCH",
-                format!(
-                    "NSTO artifact digest {} != pinned {}",
-                    encode_hex_32(&actual_hash),
-                    expected_artifact_blake3
-                ),
-            ));
-        }
 
-        // O(1) / O(log K) warm cache hit after cryptographic digest authentication.
-        if let Some(&existing_slot_idx) = self.digest_to_slot.get(&actual_hash) {
-            let slot_usize = usize::try_from(existing_slot_idx)
-                .map_err(|_| Failure::new("E_NSTO_SLOT_NOT_FOUND", "slot index overflow"))?;
-            if let Some(slot) = self.slots.get(slot_usize) {
-                self.stats.warm_hits = self.stats.warm_hits.saturating_add(1);
-                return Ok(self.build_admit_response(slot, true, false));
+        // O(1) / O(log K) warm cache hit ONLY after constant-time cryptographic digest match.
+        if ct_root_eq(&actual_hash, &expected_hash) {
+            if let Some(&existing_slot_idx) = self.digest_to_slot.get(&actual_hash) {
+                let slot_usize = usize::try_from(existing_slot_idx).map_err(|_| {
+                    Failure::new(NstoErrorKind::InvalidBaseSlotIndex.code(), "slot index overflow")
+                })?;
+                if let (Some(slot), Some(&admitted_at)) = (
+                    self.core_table.slot(slot_usize),
+                    self.admitted_at.get(slot_usize),
+                ) {
+                    self.stats.warm_hits = self.stats.warm_hits.saturating_add(1);
+                    return self.build_admit_response(slot, admitted_at, true, false);
+                }
             }
         }
 
-        // Cold miss: verify structure, enforce dependency policy & capacity, map immutable RX.
-        let image = verify_nsto_v1_bytes(nsto_bytes)?;
+        // Cold miss: delegate 100% of parsing, validation, and pin auth to Verus-backed core.
+        let artifact = parse_and_verify_nsto_with_pins(nsto_bytes, Some(&expected_hash), None, None)
+            .map_err(map_nsto_error)?;
+
         match self.dep_policy {
             DepAdmissionPolicy::AllowUnresolvedDeps => {}
             DepAdmissionPolicy::RequireDepsAdmitted => {
-                for (idx, dep) in image.deps().iter().enumerate() {
-                    if !self.digest_to_slot.contains_key(dep.dep_artifact_blake3()) {
+                for (idx, dep) in artifact.deps().iter().enumerate() {
+                    if !self.digest_to_slot.contains_key(&dep.dep_artifact_blake3) {
                         return Err(Failure::new(
                             "E_NSTO_DEP_NOT_ADMITTED",
                             format!(
                                 "dependency slot {idx} ({}) is not admitted in ArtifactBaseTable",
-                                encode_hex_32(dep.dep_artifact_blake3())
+                                encode_hex_32(&dep.dep_artifact_blake3)
                             ),
                         ));
                     }
@@ -1349,47 +963,37 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             }
         }
 
-        if self.slots.len() >= self.max_slots {
+        if self.core_table.len() >= self.max_slots {
             return Err(Failure::new(
-                "E_NSTO_BASE_TABLE_FULL",
+                NstoErrorKind::BaseTableExceedsMax.code(),
                 format!(
                     "ArtifactBaseTable is full ({} / {} slots)",
-                    self.slots.len(),
+                    self.core_table.len(),
                     self.max_slots
                 ),
             ));
         }
 
-        let code_off = usize::try_from(image.code_offset())
-            .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "code_offset usize overflow"))?;
-        let rx_code = nsto_bytes
-            .get(code_off..)
-            .ok_or_else(|| Failure::new("E_NSTO_BAD_CODE_OFFSET", "code slice out of bounds"))?;
-
-        let base_addr = self.mapper.map_immutable_rx(image.artifact_blake3(), rx_code)?;
-        self.ensure_disjoint_mapping(base_addr, image.code_len())?;
-
-        let dep_slot_index = u32::try_from(self.slots.len())
-            .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "slot index overflow"))?;
+        let artifact_key = artifact.artifact_blake3();
+        let base_addr = self
+            .mapper
+            .map_immutable_rx(&artifact_key, artifact.code_bytes())?;
+        let dep_idx = self
+            .core_table
+            .register_artifact(base_addr.as_u64(), artifact)
+            .map_err(map_nsto_error)?;
+        let dep_slot_index = u32::try_from(dep_idx).map_err(|_| {
+            Failure::new(NstoErrorKind::LayoutOverflow.code(), "dep_slot_index overflow")
+        })?;
         let admitted_at = self.clock.now_nanos();
-        let artifact_key = *image.artifact_blake3();
-        self.slots.push(AdmittedBaseSlot {
-            dep_slot_index,
-            base_addr,
-            image,
-            admitted_at,
-        });
+        self.admitted_at.push(admitted_at);
         self.digest_to_slot.insert(artifact_key, dep_slot_index);
-        self.recompute_table_blake3();
         self.stats.cold_admissions = self.stats.cold_admissions.saturating_add(1);
 
-        let slot_usize = usize::try_from(dep_slot_index)
-            .map_err(|_| Failure::new("E_NSTO_SLOT_NOT_FOUND", "slot index overflow"))?;
-        let slot = self
-            .slots
-            .get(slot_usize)
-            .ok_or_else(|| Failure::new("E_NSTO_SLOT_NOT_FOUND", "inserted slot missing"))?;
-        Ok(self.build_admit_response(slot, false, false))
+        let slot = self.core_table.slot(dep_idx).ok_or_else(|| {
+            Failure::new(NstoErrorKind::InvalidBaseSlotIndex.code(), "inserted slot missing")
+        })?;
+        self.build_admit_response(slot, admitted_at, false, false)
     }
 
     fn hot_swap_artifact_inner(
@@ -1407,41 +1011,37 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         let expected_new =
             decode_hex_32(expected_new_artifact_blake3, "expected_new_artifact_blake3")?;
 
-        let slot_usize = usize::try_from(*dep_slot_index)
-            .map_err(|_| Failure::new("E_NSTO_SLOT_NOT_FOUND", "dep_slot_index overflow"))?;
-        let old_slot = self.slots.get(slot_usize).ok_or_else(|| {
+        let slot_usize = usize::try_from(*dep_slot_index).map_err(|_| {
+            Failure::new(NstoErrorKind::InvalidBaseSlotIndex.code(), "dep_slot_index overflow")
+        })?;
+        let old_slot = self.core_table.slot(slot_usize).ok_or_else(|| {
             Failure::new(
-                "E_NSTO_SLOT_NOT_FOUND",
+                NstoErrorKind::InvalidBaseSlotIndex.code(),
                 format!("ArtifactBaseTable slot {dep_slot_index} does not exist"),
             )
         })?;
-        if !ct_eq_32(old_slot.image.artifact_blake3(), &expected_old) {
+        let old_key = old_slot.artifact().artifact_blake3();
+        if !ct_root_eq(&old_key, &expected_old) {
             return Err(Failure::new(
                 "E_NSTO_HOTSWAP_OLD_PIN_MISMATCH",
                 format!(
                     "slot {dep_slot_index} holds {} != expected old {}",
-                    encode_hex_32(old_slot.image.artifact_blake3()),
+                    encode_hex_32(&old_key),
                     expected_old_artifact_blake3
                 ),
             ));
         }
 
-        let actual_new = compute_nsto_artifact_blake3(new_nsto_bytes);
-        if !ct_eq_32(&actual_new, &expected_new) {
-            return Err(Failure::new(
-                "E_NSTO_ARTIFACT_PIN_MISMATCH",
-                format!(
-                    "hot-swap artifact digest {} != pinned {}",
-                    encode_hex_32(&actual_new),
-                    expected_new_artifact_blake3
-                ),
-            ));
-        }
+        // Delegate 100% of parsing, validation, and pin auth to Verus-backed core.
+        let new_artifact =
+            parse_and_verify_nsto_with_pins(new_nsto_bytes, Some(&expected_new), None, None)
+                .map_err(map_nsto_error)?;
 
-        let new_image = verify_nsto_v1_bytes(new_nsto_bytes)?;
-        check_hotswap_subsumption(&old_slot.image, &new_image)?;
+        // Pre-validate ISA & Verus-verified monotone subsumption BEFORE allocating RX pages.
+        verify_hotswap_subsumption_artifacts(old_slot.artifact(), &new_artifact)?;
 
-        if let Some(&existing_slot) = self.digest_to_slot.get(new_image.artifact_blake3()) {
+        let new_key = new_artifact.artifact_blake3();
+        if let Some(&existing_slot) = self.digest_to_slot.get(&new_key) {
             if existing_slot != *dep_slot_index {
                 return Err(Failure::new(
                     "E_NSTO_HOTSWAP_DUPLICATE_ARTIFACT",
@@ -1455,13 +1055,13 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         match self.dep_policy {
             DepAdmissionPolicy::AllowUnresolvedDeps => {}
             DepAdmissionPolicy::RequireDepsAdmitted => {
-                for (idx, dep) in new_image.deps().iter().enumerate() {
-                    if !self.digest_to_slot.contains_key(dep.dep_artifact_blake3()) {
+                for (idx, dep) in new_artifact.deps().iter().enumerate() {
+                    if !self.digest_to_slot.contains_key(&dep.dep_artifact_blake3) {
                         return Err(Failure::new(
                             "E_NSTO_DEP_NOT_ADMITTED",
                             format!(
                                 "hot-swap dependency slot {idx} ({}) is not admitted in ArtifactBaseTable",
-                                encode_hex_32(dep.dep_artifact_blake3())
+                                encode_hex_32(&dep.dep_artifact_blake3)
                             ),
                         ));
                     }
@@ -1469,44 +1069,30 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             }
         }
 
-        let code_off = usize::try_from(new_image.code_offset())
-            .map_err(|_| Failure::new("E_NSTO_OFFSET_OVERFLOW", "code_offset usize overflow"))?;
-        let rx_code = new_nsto_bytes
-            .get(code_off..)
-            .ok_or_else(|| Failure::new("E_NSTO_BAD_CODE_OFFSET", "code slice out of bounds"))?;
-
         let new_base = self
             .mapper
-            .map_immutable_rx(new_image.artifact_blake3(), rx_code)?;
-        self.ensure_disjoint_mapping(new_base, new_image.code_len())?;
+            .map_immutable_rx(&new_key, new_artifact.code_bytes())?;
 
-        let old_key = *old_slot.image.artifact_blake3();
-        let new_key = *new_image.artifact_blake3();
+        // Atomic commit via Verus-verified ArtifactBaseTableCore (disjointness + retiring non-alias + gen++).
+        let _next_gen = self
+            .core_table
+            .hot_swap_artifact(slot_usize, new_base.as_u64(), new_artifact)
+            .map_err(map_nsto_error)?;
+
         let admitted_at = self.clock.now_nanos();
-
-        if let Some(slot_mut) = self.slots.get_mut(slot_usize) {
-            slot_mut.base_addr = new_base;
-            slot_mut.image = new_image;
-            slot_mut.admitted_at = admitted_at;
-        } else {
-            return Err(Failure::new(
-                "E_NSTO_SLOT_NOT_FOUND",
-                format!("slot {dep_slot_index} vanished during hot-swap"),
-            ));
+        if let Some(ts_mut) = self.admitted_at.get_mut(slot_usize) {
+            *ts_mut = admitted_at;
         }
-
-        if !ct_eq_32(&old_key, &new_key) {
+        if !ct_root_eq(&old_key, &new_key) {
             let _ = self.digest_to_slot.remove(&old_key);
         }
         self.digest_to_slot.insert(new_key, *dep_slot_index);
-        self.recompute_table_blake3();
         self.stats.hot_swaps = self.stats.hot_swaps.saturating_add(1);
 
-        let updated = self
-            .slots
-            .get(slot_usize)
-            .ok_or_else(|| Failure::new("E_NSTO_SLOT_NOT_FOUND", "swapped slot missing"))?;
-        Ok(self.build_admit_response(updated, false, true))
+        let updated = self.core_table.slot(slot_usize).ok_or_else(|| {
+            Failure::new(NstoErrorKind::InvalidBaseSlotIndex.code(), "swapped slot missing")
+        })?;
+        self.build_admit_response(updated, admitted_at, false, true)
     }
 }
 
@@ -1537,7 +1123,9 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTablePort
 
     fn lookup_slot(&self, dep_slot_index: u32) -> Option<BaseSlotView> {
         let idx = usize::try_from(dep_slot_index).ok()?;
-        self.slots.get(idx).map(AdmittedBaseSlot::view)
+        let slot = self.core_table.slot(idx)?;
+        let ts = *self.admitted_at.get(idx)?;
+        slot_to_view(slot, ts).ok()
     }
 
     fn lookup_by_artifact(&self, artifact_blake3: &[u8; 32]) -> Option<BaseSlotView> {
@@ -1550,38 +1138,20 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTablePort
         dep_slot_index: u32,
         entry_slot_index: u32,
     ) -> Result<u64, Failure> {
-        let slot_usize = usize::try_from(dep_slot_index)
-            .map_err(|_| Failure::new("E_NSTO_SLOT_NOT_FOUND", "dep_slot_index overflow"))?;
-        let slot = self.slots.get(slot_usize).ok_or_else(|| {
-            Failure::new(
-                "E_NSTO_SLOT_NOT_FOUND",
-                format!("ArtifactBaseTable slot {dep_slot_index} not found"),
-            )
+        let slot_usize = usize::try_from(dep_slot_index).map_err(|_| {
+            Failure::new(NstoErrorKind::InvalidBaseSlotIndex.code(), "dep_slot_index overflow")
         })?;
-        if entry_slot_index >= slot.image.entry_count() {
-            return Err(Failure::new(
-                "E_NSTO_ENTRY_SLOT_OOB",
-                format!(
-                    "entry slot {entry_slot_index} >= entry_count {}",
-                    slot.image.entry_count()
-                ),
-            ));
-        }
-        let offset = u64::from(entry_slot_index)
-            .checked_mul(u64::from(NSTO_TRAMPOLINE_STRIDE))
-            .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "trampoline offset overflow"))?;
-        slot.base_addr
-            .as_u64()
-            .checked_add(offset)
-            .ok_or_else(|| Failure::new("E_NSTO_OFFSET_OVERFLOW", "trampoline address overflow"))
+        self.core_table
+            .resolve_slot_address(slot_usize, entry_slot_index)
+            .map_err(map_nsto_error)
     }
 
     fn table_blake3(&self) -> [u8; 32] {
-        self.table_blake3
+        self.core_table.table_blake3()
     }
 
     fn slot_count(&self) -> usize {
-        self.slots.len()
+        self.core_table.len()
     }
 
     fn stats(&self) -> StoreLinkedTableStats {

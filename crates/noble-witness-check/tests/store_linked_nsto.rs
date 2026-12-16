@@ -7,10 +7,11 @@ use std::collections::BTreeMap;
 
 use noble_witness_check::npkg::store_linked::{
     compute_nsto_artifact_blake3, compute_nsto_code_blake3, verify_nsto_bytes,
-    verify_nsto_closure_graph, verify_nsto_hotswap_subsumption, verify_nsto_pinned, NstoClosurePin,
-    NstoDepPin, NstoIsa, NSTO_AUTHENTICATED_STATUS, NSTO_DEP_RECORD_SIZE, NSTO_ENTRY_RECORD_SIZE,
-    NSTO_HEADER_SIZE, NSTO_HOTSWAP_STATUS, NSTO_ISA_WIRE_AARCH64_NEON,
-    NSTO_ISA_WIRE_X86_64_BASELINE, NSTO_MAGIC, NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
+    verify_nsto_closure_graph, verify_nsto_hotswap_subsumption, verify_nsto_pinned,
+    verify_nsto_with_pins, NstoClosurePin, NstoDepPin, NstoIsa, NSTO_AUTHENTICATED_STATUS,
+    NSTO_DEP_RECORD_SIZE, NSTO_ENTRY_RECORD_SIZE, NSTO_HEADER_SIZE, NSTO_HOTSWAP_STATUS,
+    NSTO_ISA_WIRE_AARCH64_NEON, NSTO_ISA_WIRE_X86_64_BASELINE, NSTO_MAGIC,
+    NSTO_TRAMPOLINE_STRIDE, NSTO_VERSION,
 };
 
 struct EntrySpec<'a> {
@@ -446,7 +447,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         let mut mutated = valid.clone();
         mutated[8..12].copy_from_slice(&2u32.to_le_bytes());
         let err = verify_nsto_bytes(&mutated).expect_err("bad version must fail");
-        assert_eq!(err.code, "E_NSTO_BAD_VERSION");
+        assert_eq!(err.code, "E_NSTO_UNSUPPORTED_VERSION");
     }
 
     // 4. Non-zero flags.
@@ -479,7 +480,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         let mut mutated = valid.clone();
         mutated[32..40].copy_from_slice(&999_999u64.to_le_bytes());
         let err = verify_nsto_bytes(&mutated).expect_err("OOB code_offset must fail");
-        assert_eq!(err.code, "E_NSTO_BAD_CODE_OFFSET");
+        assert_eq!(err.code, "E_NSTO_CODE_OFFSET_MISMATCH");
     }
 
     // 8. Misaligned code_offset.
@@ -488,7 +489,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         let bad_off = u64::try_from(code_off + 8).expect("u64");
         mutated[32..40].copy_from_slice(&bad_off.to_le_bytes());
         let err = verify_nsto_bytes(&mutated).expect_err("misaligned code_offset must fail");
-        assert_eq!(err.code, "E_NSTO_MISALIGNED_CODE_OFFSET");
+        assert_eq!(err.code, "E_NSTO_CODE_OFFSET_MISMATCH");
     }
 
     // 9. Dirty padding gap between table_end and shifted code_offset.
@@ -501,7 +502,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         let shifted_off = u64::try_from(code_off + 16).expect("u64");
         mutated[32..40].copy_from_slice(&shifted_off.to_le_bytes());
         let err = verify_nsto_bytes(&mutated).expect_err("dirty padding gap must fail");
-        assert_eq!(err.code, "E_NSTO_DIRTY_PADDING_GAP");
+        assert_eq!(err.code, "E_NSTO_CODE_OFFSET_MISMATCH");
     }
 
     // 10. Duplicate contract_id.
@@ -521,7 +522,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         mutated[NSTO_HEADER_SIZE + 32..NSTO_HEADER_SIZE + 36]
             .copy_from_slice(&7u32.to_le_bytes());
         let err = verify_nsto_bytes(&mutated).expect_err("wrong slot_index must fail");
-        assert_eq!(err.code, "E_NSTO_BAD_SLOT_INDEX");
+        assert_eq!(err.code, "E_NSTO_SLOT_INDEX_MISMATCH");
     }
 
     // 12. Overlapping / unsorted bodies.
@@ -532,7 +533,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         let e1_off = NSTO_HEADER_SIZE + NSTO_ENTRY_RECORD_SIZE;
         mutated[e1_off + 36..e1_off + 40].copy_from_slice(&entry0_body_off.to_le_bytes());
         let err = verify_nsto_bytes(&mutated).expect_err("overlapping bodies must fail");
-        assert_eq!(err.code, "E_NSTO_BODY_OVERLAP_OR_UNSORTED");
+        assert_eq!(err.code, "E_NSTO_BODY_OVERLAP");
     }
 
     // 13. Forged x86-64 jmp rel32 target.
@@ -549,7 +550,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         mutated[code_off] = 0xFF;
         mutated[code_off + 1] = 0xE0;
         let err = verify_nsto_bytes(&mutated).expect_err("indirect 0xFF gadget must fail");
-        assert_eq!(err.code, "E_NSTO_TRAMPOLINE_INDIRECT_GADGET");
+        assert_eq!(err.code, "E_NSTO_BAD_TRAMPOLINE_OPCODE");
 
         let mut a64 = build_nsto_v1(
             NstoIsa::Aarch64Neon,
@@ -570,7 +571,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         // Overwrite slot 0 with `BR X0` (0xD61F0000).
         a64[a64_code_off..a64_code_off + 4].copy_from_slice(&0xD61F_0000u32.to_le_bytes());
         let err_a64 = verify_nsto_bytes(&a64).expect_err("AArch64 indirect BR gadget must fail");
-        assert_eq!(err_a64.code, "E_NSTO_TRAMPOLINE_INDIRECT_GADGET");
+        assert_eq!(err_a64.code, "E_NSTO_BAD_TRAMPOLINE_OPCODE");
     }
 
     // 15. Unverified gap bytes (both non-trap/NOP byte AND oversized > 15 B gap).
@@ -579,7 +580,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         // Trampoline table is 16 bytes; pre_gap for entry 0 is at [code_off + 16 .. code_off + 18].
         mutated[code_off + 16] = 0xC3; // unverified `ret` smuggled into gap!
         let err = verify_nsto_bytes(&mutated).expect_err("unverified gap byte must fail");
-        assert_eq!(err.code, "E_NSTO_UNVERIFIED_CODE_GAP");
+        assert_eq!(err.code, "E_NSTO_UNVERIFIED_GAP_BYTE");
 
         let oversized_gap = build_nsto_v1(
             NstoIsa::X86_64Baseline,
@@ -594,7 +595,7 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
             &[],
         );
         let err_big = verify_nsto_bytes(&oversized_gap).expect_err("oversized gap must fail");
-        assert_eq!(err_big.code, "E_NSTO_UNVERIFIED_CODE_GAP");
+        assert_eq!(err_big.code, "E_NSTO_GAP_EXCEEDS_MAX");
     }
 
     // 16. Hot-swap capability escalation rejected.
@@ -698,12 +699,12 @@ fn fail_closed_negative_controls_all_18_adversarial_mutations_rejected() {
         let shrunk = verify_nsto_bytes(&shrunk_bytes).expect("structurally valid");
         let err_shrink = verify_nsto_hotswap_subsumption(&valid_verified, &shrunk)
             .expect_err("slot shrink must fail");
-        assert_eq!(err_shrink.code, "E_NSTO_HOTSWAP_ENTRY_SHRINK");
+        assert_eq!(err_shrink.code, "E_NSTO_HOTSWAP_ENTRY_COUNT_SHRANK");
 
         let mut trailing = valid.clone();
         trailing.push(0xCC);
         let err_trail = verify_nsto_bytes(&trailing).expect_err("trailing byte must fail");
-        assert_eq!(err_trail.code, "E_NSTO_LENGTH_MISMATCH");
+        assert_eq!(err_trail.code, "E_NSTO_TOTAL_LEN_MISMATCH");
     }
 }
 
@@ -714,6 +715,12 @@ fn decode_hex_nsto(raw: &str) -> Vec<u8> {
         out.push(u8::from_str_radix(&raw[i..i + 2], 16).expect("valid hex byte"));
     }
     out
+}
+
+fn decode_hex_32(raw: &str) -> [u8; 32] {
+    decode_hex_nsto(raw)
+        .try_into()
+        .expect("32-byte BLAKE3 hex pin")
 }
 
 fn apply_nsto_mutation(mut data: Vec<u8>, mutation: &serde_json::Value, id: &str) -> Vec<u8> {
@@ -747,10 +754,62 @@ fn apply_nsto_mutation(mut data: Vec<u8>, mutation: &serde_json::Value, id: &str
     }
 }
 
+/// Exhaustive 1-to-1 correspondence between the canonical SDK `expected_error_code` in
+/// `tests/nsto-conformance-v1/conformance_vectors.json` and the Verus-backed
+/// `noble_verify_core::store_linked::NstoErrorKind::code()` emitted by all 3 Rust verifiers.
+fn assert_verus_error_matches_conformance_spec(
+    vector_id: &str,
+    spec_error_code: &str,
+    rust_error_code: &str,
+) {
+    let allowed: &[&str] = match spec_error_code {
+        "E_NSTO_TRUNCATED" => &["E_NSTO_TRUNCATED_HEADER"],
+        "E_NSTO_BAD_MAGIC" => &["E_NSTO_BAD_MAGIC"],
+        "E_NSTO_BAD_VERSION" => &["E_NSTO_UNSUPPORTED_VERSION"],
+        "E_NSTO_BAD_FLAGS" => &["E_NSTO_NONZERO_FLAGS"],
+        "E_NSTO_UNSUPPORTED_ISA" => &["E_NSTO_UNSUPPORTED_ISA"],
+        "E_NSTO_BAD_ENTRY_COUNT" => &["E_NSTO_ZERO_ENTRIES", "E_NSTO_ENTRY_COUNT_EXCEEDS_MAX"],
+        "E_NSTO_BAD_DEP_COUNT" => &["E_NSTO_DEP_COUNT_EXCEEDS_MAX"],
+        "E_NSTO_BAD_TRAMPOLINE_STRIDE" => &["E_NSTO_BAD_TRAMPOLINE_STRIDE"],
+        "E_NSTO_BAD_CODE_OFFSET" => &["E_NSTO_CODE_OFFSET_MISMATCH"],
+        "E_NSTO_TRAILING_BYTES" => &["E_NSTO_TOTAL_LEN_MISMATCH"],
+        "E_NSTO_DUPLICATE_CONTRACT_ID" => &["E_NSTO_DUPLICATE_CONTRACT_ID"],
+        "E_NSTO_BAD_SLOT_INDEX" => &["E_NSTO_SLOT_INDEX_MISMATCH"],
+        "E_NSTO_BAD_RESERVED" => &["E_NSTO_NONZERO_ENTRY_RESERVED"],
+        "E_NSTO_BODY_OVERLAP_OR_UNSORTED" => &["E_NSTO_BODY_OVERLAP"],
+        "E_NSTO_BODY_OOB" => &["E_NSTO_BODY_OOB"],
+        "E_NSTO_INDIRECT_GADGET_FORBIDDEN" => &["E_NSTO_BAD_TRAMPOLINE_OPCODE"],
+        "E_NSTO_BAD_TRAMPOLINE_TARGET" => &["E_NSTO_TRAMPOLINE_TARGET_MISMATCH"],
+        "E_NSTO_BAD_TRAMPOLINE_PAD" => &["E_NSTO_BAD_TRAMPOLINE_PADDING"],
+        "E_NSTO_UNVERIFIED_GAP_BYTES" => &["E_NSTO_UNVERIFIED_GAP_BYTE"],
+        "E_NSTO_ARTIFACT_PIN_MISMATCH" => &["E_NSTO_ARTIFACT_PIN_MISMATCH"],
+        "E_NSTO_HOTSWAP_CAP_ESCALATION" => &["E_NSTO_HOTSWAP_CAP_ESCALATION"],
+        "E_NSTO_HOTSWAP_STACK_WIDENED" => &["E_NSTO_HOTSWAP_STACK_WIDENED"],
+        "E_NSTO_HOTSWAP_CONTRACT_MISMATCH" => &["E_NSTO_HOTSWAP_CONTRACT_MISMATCH"],
+        "E_NSTO_HOTSWAP_ISA_MISMATCH" => &["E_NSTO_HOTSWAP_ISA_MISMATCH"],
+        "E_NSTO_DIRTY_HEADER_GAP" => &["E_NSTO_CODE_OFFSET_MISMATCH", "E_NSTO_NONZERO_PADDING"],
+        "E_NSTO_GAP_TOO_LARGE" => &["E_NSTO_GAP_EXCEEDS_MAX"],
+        "E_NSTO_BODY_IN_TRAMPOLINES" => &["E_NSTO_BODY_BEFORE_TRAMPOLINES"],
+        "E_NSTO_EMPTY_BODY" => &["E_NSTO_EMPTY_BODY"],
+        "E_NSTO_A64_UNALIGNED" => &["E_NSTO_BAD_BODY_ALIGNMENT", "E_NSTO_BAD_CODE_ALIGNMENT"],
+        "E_NSTO_HOTSWAP_ENTRY_SHRINK" => &["E_NSTO_HOTSWAP_ENTRY_COUNT_SHRANK"],
+        "E_NSTO_CODE_PIN_MISMATCH" => &["E_NSTO_CODE_PIN_MISMATCH"],
+        "E_NSTO_ISA_MISMATCH" => &["E_NSTO_ISA_PIN_MISMATCH"],
+        unknown => panic!(
+            "{vector_id}: unmapped conformance spec error code `{unknown}` (rust got `{rust_error_code}`)"
+        ),
+    };
+    assert!(
+        allowed.contains(&rust_error_code),
+        "{vector_id}: rust error `{rust_error_code}` does not match conformance spec `{spec_error_code}` (expected one of {allowed:?})"
+    );
+}
+
 #[test]
 fn canonical_nsto_conformance_v1_verus_core_and_witness_check() {
+    use noble_verify_core::pqc_lms::encode_hex as core_encode_hex;
     use noble_verify_core::store_linked::{
-        parse_and_verify_nsto, ArtifactBaseTableCore,
+        parse_and_verify_nsto, parse_and_verify_nsto_with_pins, ArtifactBaseTableCore,
     };
     use std::fs;
     use std::path::Path;
@@ -766,8 +825,9 @@ fn canonical_nsto_conformance_v1_verus_core_and_witness_check() {
     assert_eq!(doc["schema"].as_str(), Some("noble-nsto-conformance-vectors/v1"));
     assert_eq!(doc["known_divergences"].as_array().expect("known_divergences").len(), 0);
     let vectors = doc["vectors"].as_array().expect("vectors");
-    assert!(vectors.len() >= 30, "expected >= 30 NSTO conformance vectors");
+    assert_eq!(vectors.len(), 40, "expected exact 40 canonical NSTO conformance vectors");
 
+    let mut executed = 0usize;
     for v in vectors {
         let id = v["id"].as_str().expect("id");
         let op = v["operation"].as_str().expect("operation");
@@ -776,43 +836,58 @@ fn canonical_nsto_conformance_v1_verus_core_and_witness_check() {
         let base_bytes = fs::read(root.join(nsto_rel)).expect("read nsto fixture");
         let cand_bytes = apply_nsto_mutation(base_bytes, &v["mutation"], id);
 
+        let want_art = v["expected_artifact_blake3"].as_str().map(decode_hex_32);
+        let want_code = v["expected_code_blake3"].as_str().map(decode_hex_32);
+        let want_isa_wire = v["expected_isa_wire_id"]
+            .as_u64()
+            .map(|n| u32::try_from(n).expect("isa u32"));
+        let want_isa_hosted = want_isa_wire
+            .map(|w| NstoIsa::from_wire_id(w).expect("valid conformance expected_isa_wire_id"));
+
         match op {
             "verify" => {
-                let want_art_opt = v["expected_artifact_blake3"].as_str();
-                let hosted_res = verify_nsto_bytes(&cand_bytes).and_then(|h| {
-                    if let Some(want_art) = want_art_opt {
-                        if h.artifact_blake3() != want_art {
-                            return Err(noble_witness_check::WitnessCheckError::new(
-                                "E_NSTO_ARTIFACT_PIN_MISMATCH",
-                                "artifact_blake3 pin mismatch",
-                            ));
-                        }
-                    }
-                    Ok(h)
-                });
-                let core_res = if let Some(want_art) = want_art_opt {
-                    let pin_bytes: [u8; 32] = decode_hex_nsto(want_art)
-                        .try_into()
-                        .expect("32-byte artifact_blake3 pin");
-                    noble_verify_core::store_linked::parse_and_verify_nsto_pinned(
-                        &cand_bytes,
-                        &pin_bytes,
-                    )
-                } else {
-                    parse_and_verify_nsto(&cand_bytes)
-                };
+                let hosted_res = verify_nsto_with_pins(
+                    &cand_bytes,
+                    want_art.as_ref(),
+                    want_code.as_ref(),
+                    want_isa_hosted,
+                );
+                let core_res = parse_and_verify_nsto_with_pins(
+                    &cand_bytes,
+                    want_art.as_ref(),
+                    want_code.as_ref(),
+                    want_isa_wire,
+                );
                 if expected_accept {
                     let h = hosted_res.unwrap_or_else(|e| panic!("{id}: hosted rejected valid vector: {e}"));
                     let c = core_res.unwrap_or_else(|e| panic!("{id}: Verus core rejected valid vector: {e:?}"));
+                    assert_eq!(h.status(), NSTO_AUTHENTICATED_STATUS, "{id}: honest status");
+                    assert!(h.authenticated(), "{id}: authenticated");
+                    assert!(!h.admitted(), "{id}: admitted must be false");
+                    assert!(!h.verified(), "{id}: verified must be false");
+                    assert!(!h.independent_kernel_verified(), "{id}: independent_kernel_verified must be false");
+                    assert_eq!(h.unverified_text_bytes(), 0, "{id}: unverified_text_bytes == 0");
+                    assert!(h.wx_clean(), "{id}: wx_clean == true");
                     assert_eq!(h.artifact_blake3(), v["expected_artifact_blake3"].as_str().expect("art b3"), "{id}: hosted artifact_blake3");
                     assert_eq!(h.code_blake3(), v["expected_code_blake3"].as_str().expect("code b3"), "{id}: hosted code_blake3");
-                    assert_eq!(noble_verify_core::pqc_lms::encode_hex(&c.artifact_blake3()), v["expected_artifact_blake3"].as_str().expect("art b3"), "{id}: core artifact_blake3");
-                    assert_eq!(noble_verify_core::pqc_lms::encode_hex(&c.code_blake3()), v["expected_code_blake3"].as_str().expect("code b3"), "{id}: core code_blake3");
-                    assert_eq!(h.entries().len(), usize::try_from(v["expected_entry_count"].as_u64().expect("entries")).expect("usize"));
-                    assert_eq!(c.entries().len(), h.entries().len());
+                    assert_eq!(core_encode_hex(&c.artifact_blake3()), v["expected_artifact_blake3"].as_str().expect("art b3"), "{id}: core artifact_blake3");
+                    assert_eq!(core_encode_hex(&c.code_blake3()), v["expected_code_blake3"].as_str().expect("code b3"), "{id}: core code_blake3");
+                    assert_eq!(h.isa_wire_id(), want_isa_wire.expect("isa"), "{id}: hosted isa");
+                    assert_eq!(c.isa().wire_id(), h.isa_wire_id(), "{id}: core isa");
+                    assert_eq!(h.entry_count(), u32::try_from(v["expected_entry_count"].as_u64().expect("entries")).expect("u32"), "{id}: entry_count");
+                    assert_eq!(c.entry_count(), h.entry_count(), "{id}: core entry_count");
+                    assert_eq!(h.dep_count(), u32::try_from(v["expected_dep_count"].as_u64().expect("deps")).expect("u32"), "{id}: dep_count");
+                    assert_eq!(c.dep_count(), h.dep_count(), "{id}: core dep_count");
                 } else {
-                    assert!(hosted_res.is_err(), "{id}: hosted MUST reject adversarial NSTO vector");
-                    assert!(core_res.is_err(), "{id}: Verus core MUST reject adversarial NSTO vector");
+                    let hosted_err = hosted_res.expect_err(&format!("{id}: hosted MUST reject adversarial NSTO vector"));
+                    let core_err = core_res.expect_err(&format!("{id}: Verus core MUST reject adversarial NSTO vector"));
+                    assert_eq!(
+                        hosted_err.code, core_err.code,
+                        "{id}: hosted error `{}` != Verus core error `{}`",
+                        hosted_err.code, core_err.code
+                    );
+                    let spec_err = v["expected_error_code"].as_str().expect("expected_error_code");
+                    assert_verus_error_matches_conformance_spec(id, spec_err, core_err.code);
                 }
             }
             "hotswap" => {
@@ -821,23 +896,86 @@ fn canonical_nsto_conformance_v1_verus_core_and_witness_check() {
                 let old_hosted = verify_nsto_bytes(&old_bytes).expect("valid old hosted");
                 let old_core = parse_and_verify_nsto(&old_bytes).expect("valid old core");
 
-                let hosted_res = verify_nsto_bytes(&cand_bytes)
-                    .and_then(|cand| verify_nsto_hotswap_subsumption(&old_hosted, &cand).map(|_| ()));
-                let core_res = parse_and_verify_nsto(&cand_bytes).and_then(|cand| {
+                let hosted_res = verify_nsto_with_pins(
+                    &cand_bytes,
+                    want_art.as_ref(),
+                    want_code.as_ref(),
+                    want_isa_hosted,
+                )
+                .and_then(|cand| {
+                    let swap = verify_nsto_hotswap_subsumption(&old_hosted, &cand)?;
+                    Ok((cand, swap))
+                });
+                let core_res = parse_and_verify_nsto_with_pins(
+                    &cand_bytes,
+                    want_art.as_ref(),
+                    want_code.as_ref(),
+                    want_isa_wire,
+                )
+                .and_then(|cand| {
                     let mut tbl = ArtifactBaseTableCore::new();
-                    let dep_idx = tbl.register_artifact(0x0010_0000, old_core)?;
-                    tbl.hot_swap_artifact(dep_idx, 0x0020_0000, cand).map(|_| ())
+                    let dep_idx = tbl.register_artifact(0x1000_0000, old_core)?;
+                    let gen = tbl.hot_swap_artifact(dep_idx, 0x2000_0000, cand.clone())?;
+                    Ok((cand, gen))
                 });
 
                 if expected_accept {
-                    hosted_res.unwrap_or_else(|e| panic!("{id}: hosted rejected valid hotswap: {e}"));
-                    core_res.unwrap_or_else(|e| panic!("{id}: Verus core rejected valid hotswap: {e:?}"));
+                    let (h, swap) = hosted_res.unwrap_or_else(|e| panic!("{id}: hosted rejected valid hotswap: {e}"));
+                    let (c, gen) = core_res.unwrap_or_else(|e| panic!("{id}: Verus core rejected valid hotswap: {e:?}"));
+                    assert_eq!(gen, 2, "{id}: hot-swap generation must advance to 2");
+                    assert_eq!(swap.status(), NSTO_HOTSWAP_STATUS, "{id}: swap status");
+                    assert_eq!(h.artifact_blake3(), v["expected_artifact_blake3"].as_str().expect("art b3"), "{id}: hosted hotswap artifact_blake3");
+                    assert_eq!(h.code_blake3(), v["expected_code_blake3"].as_str().expect("code b3"), "{id}: hosted hotswap code_blake3");
+                    assert_eq!(core_encode_hex(&c.artifact_blake3()), h.artifact_blake3(), "{id}: core hotswap artifact_blake3");
+                    assert_eq!(core_encode_hex(&c.code_blake3()), h.code_blake3(), "{id}: core hotswap code_blake3");
+                    assert_eq!(h.entry_count(), u32::try_from(v["expected_entry_count"].as_u64().expect("entries")).expect("u32"));
+                    assert_eq!(c.entry_count(), h.entry_count());
                 } else {
-                    assert!(hosted_res.is_err(), "{id}: hosted MUST reject invalid hotswap");
-                    assert!(core_res.is_err(), "{id}: Verus core MUST reject invalid hotswap");
+                    let hosted_err = hosted_res.expect_err(&format!("{id}: hosted MUST reject invalid hotswap"));
+                    let core_err = core_res.expect_err(&format!("{id}: Verus core MUST reject invalid hotswap"));
+                    assert_eq!(
+                        hosted_err.code, core_err.code,
+                        "{id}: hosted hotswap error `{}` != Verus core error `{}`",
+                        hosted_err.code, core_err.code
+                    );
+                    let spec_err = v["expected_error_code"].as_str().expect("expected_error_code");
+                    assert_verus_error_matches_conformance_spec(id, spec_err, core_err.code);
                 }
             }
             other => panic!("{id}: unsupported operation `{other}`"),
         }
+        executed += 1;
     }
+    assert_eq!(executed, 40, "all 40 canonical NSTO conformance vectors must execute");
+
+    // Cross-language golden `table_blake3` parity (Verus core == Python == Bun == Go == noble-execd):
+    // Gen-1: x86_64_v1.nsto @ 0x10000000 (gen 1), aarch64_v1.nsto @ 0x11000000 (gen 1)
+    // Gen-2: hot-swap slot 0 -> x86_64_v2_hotswap.nsto @ 0x12000000 (gen 2)
+    let x86_v1 = parse_and_verify_nsto(&fs::read(root.join("fixtures/x86_64_v1.nsto")).expect("x86_v1"))
+        .expect("parse x86_v1");
+    let a64_v1 = parse_and_verify_nsto(&fs::read(root.join("fixtures/aarch64_v1.nsto")).expect("a64_v1"))
+        .expect("parse a64_v1");
+    let x86_v2 = parse_and_verify_nsto(&fs::read(root.join("fixtures/x86_64_v2_hotswap.nsto")).expect("x86_v2"))
+        .expect("parse x86_v2");
+
+    let mut table = ArtifactBaseTableCore::new();
+    let d0 = table.register_artifact(0x1000_0000, x86_v1).expect("reg d0");
+    let d1 = table.register_artifact(0x1100_0000, a64_v1).expect("reg d1");
+    assert_eq!(d0, 0);
+    assert_eq!(d1, 1);
+    assert_eq!(
+        core_encode_hex(&table.table_blake3()),
+        "50350b720682e632f276ecee9b34d2e1593a0af6d07f85044a1d043484c0e947",
+        "Verus ArtifactBaseTableCore Gen-1 golden table_blake3 mismatch"
+    );
+
+    let gen2 = table
+        .hot_swap_artifact(0, 0x1200_0000, x86_v2)
+        .expect("hot-swap d0 -> x86_v2");
+    assert_eq!(gen2, 2);
+    assert_eq!(
+        core_encode_hex(&table.table_blake3()),
+        "8b457ec4334a3f6139ddc970c9968d1d5fe25f12817386b24d4e815f5540c720",
+        "Verus ArtifactBaseTableCore Gen-2 golden table_blake3 mismatch"
+    );
 }
