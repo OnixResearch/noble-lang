@@ -3058,6 +3058,102 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-evidence-monotonicity = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-evidence-monotonicity";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleEvidenceMonotonicity";
+        receiptName = "lean-tk-evidence-monotonicity.log";
+        passBanner = "TRIPLE_KERNEL_EVIDENCE_MONOTONICITY_PASS";
+        modules = [
+          {
+            name = "NobleEvidenceMonotonicity";
+            minDecls = 2000;
+            theorems = [
+              "NobleEvidenceMonotonicity.evid_no_upgrade_without_full_spec_join"
+              "NobleEvidenceMonotonicity.evid_repackage_antitone_authority"
+              "NobleEvidenceMonotonicity.evid_repackage_chain_monotone"
+              "NobleEvidenceMonotonicity.evid_compose_monotone_assumptions"
+              "NobleEvidenceMonotonicity.evid_upgrade_chain_monotone"
+              "NobleEvidenceMonotonicity.evid_upgrade_chain_anti_rollback"
+              "NobleEvidenceMonotonicity.evid_store_append_preserves_admitted"
+              "NobleEvidenceMonotonicity.evid_gc_retention_monotone"
+              "NobleEvidenceMonotonicity.caller_admitted_under_tighter_callee"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-kernel-fuel-monotonicity = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-kernel-fuel-monotonicity";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleKernelFuelMonotonicity";
+        receiptName = "lean-tk-kernel-fuel-monotonicity.log";
+        passBanner = "TRIPLE_KERNEL_KERNEL_FUEL_MONOTONICITY_PASS";
+        modules = [
+          {
+            name = "NobleKernelFuelMonotonicity";
+            minDecls = 3500;
+            theorems = [
+              "NobleKernelFuelMonotonicity.levelLeqCore_fuel_mono"
+              "NobleKernelFuelMonotonicity.checkDefEqFuel_fuel_mono"
+              "NobleKernelFuelMonotonicity.inferTypeFuel_fuel_mono"
+              "NobleKernelFuelMonotonicity.checkDeclFuel_fuel_mono"
+              "NobleKernelFuelMonotonicity.checkTheoremFuel_fuel_le"
+              "NobleKernelFuelMonotonicity.kf_memo_insert_preserves_sound"
+              "NobleKernelFuelMonotonicity.cic_env_weakening"
+              "NobleKernelFuelMonotonicity.cic_ctx_tail_weakening"
+              "NobleKernelFuelMonotonicity.kf_kleene_converges_within_height"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-rewrite-ct-monotonicity = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-rewrite-ct-monotonicity";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRewriteCtMonotonicity";
+        receiptName = "lean-tk-rewrite-ct-monotonicity.log";
+        passBanner = "TRIPLE_KERNEL_REWRITE_CT_MONOTONICITY_PASS";
+        modules = [
+          {
+            name = "NobleRewriteCtMonotonicity";
+            minDecls = 2000;
+            theorems = [
+              "NobleRewriteCtMonotonicity.applyRule_cost_monotone"
+              "NobleRewriteCtMonotonicity.replayTrace_cost_monotone"
+              "NobleRewriteCtMonotonicity.named_rewrite_rules_cost_monotone"
+              "NobleRewriteCtMonotonicity.ctStepAbstract_monotone_and_safe_antitone"
+              "NobleRewriteCtMonotonicity.ct_taint_non_amplification_named_rules"
+              "NobleRewriteCtMonotonicity.linearBound_input_monotone"
+              "NobleRewriteCtMonotonicity.boundExpr_input_monotone"
+              "NobleRewriteCtMonotonicity.nested_callee_bounds_monotone"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-lifecycle-monotonicity = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-lifecycle-monotonicity";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLifecycleMonotonicity";
+        receiptName = "lean-tk-lifecycle-monotonicity.log";
+        passBanner = "TRIPLE_KERNEL_LIFECYCLE_MONOTONICITY_PASS";
+        modules = [
+          {
+            name = "NobleLifecycleMonotonicity";
+            minDecls = 2000;
+            theorems = [
+              "NobleLifecycleMonotonicity.wx_state_pte_always_strict_wx"
+              "NobleLifecycleMonotonicity.wx_lifecycle_no_backward_transition"
+              "NobleLifecycleMonotonicity.wx_step_preserves_inv"
+              "NobleLifecycleMonotonicity.wx_shootdown_eliminates_stale_tlb_exec"
+              "NobleLifecycleMonotonicity.pddb_trace_keyEpoch_and_records_monotone"
+              "NobleLifecycleMonotonicity.replay_log_prefix_monotone"
+              "NobleLifecycleMonotonicity.crash_recovery_preserves_nonce_lower_bound"
+              "NobleLifecycleMonotonicity.sip_phase_and_tokens_monotone"
+              "NobleLifecycleMonotonicity.continuation_token_single_use_irreversible"
+              "NobleLifecycleMonotonicity.model_migration_soundness_preserved"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3146,6 +3242,10 @@ ${verifyModuleCalls}
           lean-tk-protocol-universal
           lean-tk-aarch64-crypto-parse-universal
           lean-tk-corpus-modular-bridge
+          lean-tk-evidence-monotonicity
+          lean-tk-kernel-fuel-monotonicity
+          lean-tk-rewrite-ct-monotonicity
+          lean-tk-lifecycle-monotonicity
           ;
       };
 

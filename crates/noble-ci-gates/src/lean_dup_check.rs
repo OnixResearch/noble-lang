@@ -122,6 +122,10 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleProtocolUniversal.lean",
     "Aarch64CryptoParseUniversal.lean",
     "NobleCorpusModularBridge.lean",
+    "NobleEvidenceMonotonicity.lean",
+    "NobleKernelFuelMonotonicity.lean",
+    "NobleRewriteCtMonotonicity.lean",
+    "NobleLifecycleMonotonicity.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

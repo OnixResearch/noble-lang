@@ -207,6 +207,10 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleProtocolUniversal.lean",
     "verification/gpu-lower/proofs/Aarch64CryptoParseUniversal.lean",
     "verification/gpu-lower/proofs/NobleCorpusModularBridge.lean",
+    "verification/gpu-lower/proofs/NobleEvidenceMonotonicity.lean",
+    "verification/gpu-lower/proofs/NobleKernelFuelMonotonicity.lean",
+    "verification/gpu-lower/proofs/NobleRewriteCtMonotonicity.lean",
+    "verification/gpu-lower/proofs/NobleLifecycleMonotonicity.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[
