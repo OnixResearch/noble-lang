@@ -1,0 +1,55 @@
+= Wave 7 Capstone: Independent Pass-3 Red-Team Audit, 6-Track Remediation & Unified `v1.0` Release Gate (`2026-12-17`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave7, v1-release-gate, pass3-audit, verus, lean, npkg-v3, wasm-t2, fpga, stage0, lattice, receipts
+:updated: 2026-12-17
+
+== 1. Summary
+
+Wave 7 (`Q18`: `v1-production-readiness-audit-gate`) executed the full 5-track independent read-only Pass-3 adversarial red-team audit across all Waves 3–6 Verus cores, Lean 4.35 proofs, `.npkg` v3 / C-ABI / SDK / Stage0 loaders, `shared_ra` / WASM `T2` / `.nsto` hot-swap / PVH-PDDB, and FPGA / Vein / Spec-Dossier / FastVC pipelines, closed **100% of all P0 and P1 findings** across 6 disjoint parallel remediation tracks with compile-time/type/proof-level fixes and negative exploit tests, verified **`0` open P0 / `0` open P1** on independent 2-track read-only re-audit, and validated the unified clean-tree `workflows/noble-v1-release-gate.ncl` Lattice DAG.
+
+== 2. Pass-3 Adversarial Red-Team Audit & 6-Track Closure Ledger
+
+[cols="2,2,4"]
+|===
+| Track | Commit(s) | P0 & P1 Findings Closed (Type/Proof-Level + Regression Exploits)
+
+| Track 1: Verus Cores & AST Gates (`w7-fix-verus-gates` + batch pin)
+| `a4950023`, `260eb9c1`
+| Closed `#[cfg_attr(...)]` Verus bypass (`verus_ast_gate.rs`, `verify_verus.rs`, `meta_audit_core.rs`); fixed CIC `App`/`Const`/`ForallE` typing & `delta_summaries` 1-to-1 bijection (`lean_kernel_driver_core.rs`); replaced vacuous WHNF quantifier with state-threaded `spec_trace_steps_sound` (`lean_kernel_whnf_core.rs`); closed `strict_json_core` 256-key cap & escape bypass; closed `wasm_interp_core` stack-stealing `Br`/`BrIf`/`End`/`Else`, `Select`, `align_log2`, UTF-8, duplicate exports & zero-memory; closed `nssa_parser_core` cumulative `else if` nesting + pre-parse invocation in `noble-ssa-ast/src/parser.rs`; ratcheted `PCC_PROD_LOC_CEILING = 16,396`, expanded Gate 2/3 & fixed `docs/tcb.lock`. Verus: **`2,242` verified, `0` errors, `690/690` obligations, `627` `spec_fns`, `391` `pub const`s**.
+
+| Track 2: Lean 4.35 Proofs & Flake `minDecls` (`w7-fix-lean-flake`)
+| `a0e03751`, `b512eeb7`
+| Excluded `.rsp` writes in `isStraightLinePure` + negative counterexample (`NobleRewriteTrace`/`NobleRewriteCtMonotonicity`); added universal `A64CalleeHavoc` on `.bl` + disjoint save-area/save-slot/ret-`x30` validator soundness (`Aarch64NativeRefine`); added explicit `tlbFill` + x86-TSO store-buffer drain (`NobleLifecycleMonotonicity`); eliminated all circular helper calls + added explicit Intel SDM RFLAGS & real stack-popping `RET` (`IsaSailAslCorrespondence`); removed 1024B `lmsVerify` cap + added byte-level CBOR/DER decoders & universal `∀` theorems across all 11 standards (`NobleStandardsSpecLib`, 11 regenerated dossiers); calibrated all 13 Wave 2–6 `flake.nix` `minDecls` empirically & exported `lean-tk-nssa-vcgen` (`46` checks); added `abi_id` & non-vacuous chain anti-rollback (`NobleEvidenceMonotonicity`); added RV64 subword memory ops & disjoint writable `rwMem` (`Riscv64LowerRefinement`); threaded `observeOpcodeStep` & `calleeTrace` (`NobleLeakageContract`); parameterized `vcGenAuto_*_spec` over `(retVal, mw, g)` (`NobleNssaVcGen`). All `10/10` modules passed strict 8 MiB `nanoda_bin` + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`.
+
+| Track 3: `.npkg` v3, Witness-Check, ABI & Loaders (`w7-fix-npkg-v3-abi`)
+| `e44b3426`, `260eb9c1`
+| Enforced unconditional monomorphic `Thm` roots (`delta_verify.rs`) and mandatory consumer statement binding (`E_NPKG_V3_UNBOUND_STATEMENT`) for `.npkg` v3 admission/`mprotect(RX)` + cryptographic `nld1_bytes`↔`npkg_bytes` binding (`noble-verify-abi`); fixed `noble-witness-check` v3 CLI auth dispatch (`PinnedEmbeddedLmsSignatureV3` + `PinnedSpecPolicy` + `target_isa` + safe `nld1_dir` path sanitization); enforced non-overlapping symbol coverage, padding-only RX gaps, homogeneous `SingleIsa` & ELF64 W^X; fixed FFI pointer alignment UB (`write_unaligned`/`read_unaligned`) + added 2-level HSS; enforced `DEV_CI_LMS_PUBKEY_BLAKE3` fail-closed rejection across `noble-execd`, `noble-embed`, `noble-pack`, C99 headers & Python/Bun SDKs; set honest `is_independent_kernel_verified: false` for single-kernel replay; `diff-fuzz-5-verifiers` **`250/250` PASS (`0` divergences)**.
+
+| Track 4: Stage0 Freestanding ISO C89 (`w7-fix-stage0-c89`)
+| `47ffe20e`
+| Fixed DAG cycle-check `name_table` alias bypass using canonical `name_hash`; added `.npkg` v3 (`NPTB` + embedded `NLD1`), `riscv64` (`EM_RISCV=243`), `DEV_CI_LMS_PUBKEY_BLAKE3` fail-closed rejection, pinned Lean 4.35 axiom AST shapes (rejecting forged `axiom propext : False`), ELF64 `PT_GNU_STACK`/`PT_INTERP`/`PT_TLS`/`DT_TEXTREL`/physical non-overlap, exact `16 MiB` CLI read boundary, and `nm -u core.o` assertion in `workflows/noble-stage0-verify.ncl`. **`129/129` parity PASS, `ASAN_UBSAN_CLEAN`, `0` undefined symbols**.
+
+| Track 5: WASM T2, `workflow_cli`, `shared_ra`, `.nsto` & PVH/PDDB (`w7-fix-wasm-ra-nsto-pvh`)
+| `a18648b9`, `260eb9c1`
+| Removed synthetic `independent_kernel_verified: true` from untrusted WASM T2 booleans (sealed SP 800-208 LMS token + `[A-Za-z0-9_]+` export sanitization); removed fake `--evidence` JSON escalation & unbound `NLD1` replay in `workflow_cli.rs`; closed all 5 `shared_ra/facts.rs` soundness bugs (`shared_ra_tests 8/8`, `68/68` corpus); enforced non-widening transitive inclusive bounds, `callee_contract` binding, generation-preserving `hot_swap_artifact_subtype` & `unmap_rx` rollback across `.nsto` engines; imported `noble_pcc_core::boot_attest_core` directly into `unikernel.rs`, wired `-DNOBLE_VERIFIED_*` + `-O2`, and closed `os_pddb_nvme_journal.nssa` corrupt-path clobber/epoch-overflow/bank-lane collision.
+
+| Track 6: FPGA DAG, Mod-2^64 Refinements, Dossiers, FastVC & Vein (`w7-fix-fpga-ref-dos-vein`)
+| `077bbfd1`, `b512eeb7`
+| Chained Node 2 `post_pnr.json` BLAKE3 into Node 3 & moved `T1_RTL_HARDWARE` receipt strictly after Node 7 `passed` condition (`workflows/noble-rtl-equiv.ncl`), removed BLAKE2b fallback, added 705-file `trellis_database` Merkle pin, aligned canonical `ResidualAssumption`s; gated `u64` `add`/`sub`/`mul` interval propagation in `refinements.rs` against mod-2^64 wraparound/underflow; enforced `standard_spec_theorem_blake3` + `lean_defs` parity & whole-file forbidden-token scanning (`dossier.rs`/`standards.rs`, `30/30` tests); fixed live Lean 4.35 `IntervalBitmask` lifting + sealed `FastVcReplayEvidence` (`vc_cert_solver_tests 5/5`); hardened `workflows/noble-vein-{audit,proof-index}.ncl` (`mktemp -d`, full JSON validation).
+|===
+
+== 3. Independent Pass-3 Re-Audit & Unified Clean-Tree `v1.0` Release Gate
+
+* **Independent Re-Audit Verdict (`b512eeb7`):**
+  - `w7-reaudit-lean`: **`REAUDIT_LEAN_VERDICT: 0 open P0, 0 open P1`** (`0` `.olean`, `0` forbidden Lean tokens).
+  - `w7-reaudit-rust`: **`REAUDIT_RUST_VERDICT: 0 open P0, 0 open P1`**.
+* **Unified `v1.0` Release Certification DAG (`workflows/noble-v1-release-gate.ncl`):**
+  - Validated with `nickel typecheck`, `lattice import`, and live clean-tree execution (`REQUIRE_CLEAN_TREE=1`):
+  - **Node 0 (`verify-verus`):** **`2,242` verified, `0` errors**, `13` pinned closure hashes, **`690/690`** named obligations, `627` `spec_fns`, `391` `pub const`s, strict `verus-ast-audit` (`0` truncated pins), `49/49` Vermilion roster parity.
+  - **Node 1 (`hygiene-posix-ledger`):** `check-tcb-hygiene` **`14/14` PASS** (`noble-pcc prod_loc = 16,394 <= 16,396`), `check-zero-posix` **`7/7` PASS**, `check-tcb-rule-ledger` **`0` errors** (`tcb_lock_verified: true`), `lean-core-uniqueness` **`0` violations** (`232` `.lean` files, `334` unique active core types), `lap-constructor-audit` **`0` violations** (`x86 47/47`, `a64 58/58`).
+  - **Node 2 (`diff-fuzz-and-spec-verified`):** `diff-fuzz-5-verifiers --seed 53 --cases 250` **`250/250` PASS** (`0` divergences), `npkg_v3_and_release_defaults` + `release_bundle_spec_verified` + `wasm_t2_admission` PASS, `noble-spec-dossier` **`30/30` PASS**, `shared_ra_tests` **`8/8` PASS**, `vc_cert_solver_tests` **`5/5` PASS** (live Lean 4.35).
+  - **Node 3 (`flake-vein-and-cairn`):** Clean working tree, **`46`** exported Nix flake checks (`nix eval --offline .#checks.x86_64-linux`), Vein **`0`** TCB/tool schema drift groups, `cairn doctor` **`0`** validation issues across `42` active changes and `16` accepted specs.
+* **Mandatory Residual Assumptions Preserved:** `docs/SCOPE_CARD.md` and `README.md` preserve explicit non-dischargeable disclosures for `PhysicalCpuSilicon`, `MicroarchitecturalSideChannels`, `HostOsKernel`, `PinnedExternalVerifierBinaries`, `FpgaPlaceRouteBitstreamTooling`, `BrowserWasmJit`, and PVH boot/MMU/DMA boundaries.
+
+Upstream Friction: none
