@@ -15,8 +15,8 @@ pub mod hss_state_core;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
     admission_core, bound_dominance_core, dag_scc_core, elf64_loader, extent_math, interval_math,
-    linked_window_core, nld1_nfat_core, npkg_header_core, store_link_core, text_early_cutoff,
-    wx_hotswap_core,
+    lean_kernel_level_core, linked_window_core, nld1_nfat_core, npkg_header_core, nssa_merkle_core,
+    pqc_lms_core, receipt_admit_core, store_link_core, text_early_cutoff, wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/admission_core.rs"]
@@ -36,6 +36,9 @@ pub mod extent_math;
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/interval_math.rs"]
 pub mod interval_math;
+#[cfg(verus_keep_ghost)]
+#[path = "../../noble-pcc-elf-core/src/lean_kernel_level_core.rs"]
+pub mod lean_kernel_level_core;
 pub mod linear_ring;
 #[cfg(verus_keep_ghost)]
 #[path = "../../noble-pcc-elf-core/src/linked_window_core.rs"]
@@ -45,7 +48,13 @@ pub mod mesh_proto;
 pub mod nld1_nfat_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/npkg_header_core.rs"]
 pub mod npkg_header_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/nssa_merkle_core.rs"]
+pub mod nssa_merkle_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/pqc_lms_core.rs"]
+pub mod pqc_lms_core;
 pub mod pvh_pt_audit;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/receipt_admit_core.rs"]
+pub mod receipt_admit_core;
 pub mod sip_loader;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/store_link_core.rs"] pub mod store_link_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/text_early_cutoff.rs"] pub mod text_early_cutoff;

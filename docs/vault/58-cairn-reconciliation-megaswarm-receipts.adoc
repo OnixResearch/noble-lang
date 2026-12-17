@@ -1,0 +1,60 @@
+= Cairn Formal-Verification Reconciliation Megaswarm (6 Tracks: Verus 1,261/1,261, 12 Triple-Kernel Lean 4.35 Modules & Live Formal Yosys RTL Equivalence)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, cairn, megaswarm, verus, lean435, nanoda, con-ron, yosys, rtl, wasm, lap, pqc, aarch64, native-refine, tcb
+:updated: 2026-12-17
+
+== 1. Overview
+
+Following the proof-vs-check audit and authoring of 6 dependency-wired Cairn changes under `.cairn/changes/` (`tcb-verus-rust-verifier-closure`, `nostd-lean-kernel-soundness-proof`, `shipped-crypto-parser-universal-native-proofs`, `native-refine-validator-and-corpus-closure`, `verified-loader-shell-and-pvh-tcb-reduction`, and `rtl-wasm-and-hardware-model-correspondence`), a 6-worker parallel megaswarm executed Wave 1 across strictly disjoint workspaces, converting high-impact TCB checks, differential tests, and concrete-only proof boundaries into machine-checked **Verus `#![no_std]` proofs**, **triple-kernel Lean 4.35 proofs**, and **formal Yosys sequential RTL equivalence checks**.
+
+== 2. Delivered Proof & Hardening Tracks
+
+=== Track 1 (`tcb-verus-rust-verifier-closure`) — Verus `#![no_std]` TCB Cores
+* Created 3 zero-dependency Verus `#![no_std]` modules in `crates/noble-pcc-elf-core/src/` (`+191` verified items, `0` `assume`/`admit`/`external_body`/`unsafe`/`#[allow]`):
+  ** `pqc_lms_core.rs`: FIPS 202 `keccak_f1600`/SHA3-384/SHA3-512/SHAKE256, SP 800-208 `LMOTS_SHAKE_N32_W8`, `LMS_SHAKE_M32_H5`/`H10`, 2-level HSS verification, and constant-time `ct_root_eq`; wired into `crates/noble-verify-core/src/pqc_lms.rs` (`~400` LOC of duplicated Rust crypto removed).
+  ** `nssa_merkle_core.rs`: Nesting depth cap (`<= 64`), whole-input exhaustion, terminal-`ret` checks, 512-slot definite-assignment bitset monotonicity, and injective Merkle v2 framing; wired into `crates/noble-ssa-ast/src/{merkle,parser}.rs`.
+  ** `receipt_admit_core.rs`: Receipt admission state machine proving `authenticated_unreplayed` and `statement_checked_unadmitted` never promote to `admitted = true` or `spec_verified`, `spec_verified` requires full joined identity, and `ProvenBound` forgery is rejected; wired into `crates/noble-pcc/src/{claim_registry.rs,release/receipt.rs}`.
+
+=== Track 2 (`nostd-lean-kernel-soundness-proof`) — `#![no_std]` CIC Kernel Spec & Verus Level Core
+* `verification/gpu-lower/proofs/LeanExportCicSpec.lean` (`34` public theorems, `0` local imports): Formal Lean 4.35 CIC export typing judgment, universe level algebra, `DefEq`, strict positivity, `Quot`, pinned literals, `NLD1` delta overlay soundness (`delta_overlay_preserves_wf`, `fuel_bounded_checker_sound`), and constructive refutations (`nanoda_bin` 8 MiB: `2,321` decls; `con-ron --verified --jobs=1`: `2,016`; `leanchecker-paranoid --fresh`: PASS).
+* `crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs` (`+37` verified items): Verus-verified universe level normalization, `IMax` laws, `Sort 0`-only proof-irrelevance guard, explicit-fuel fail-closed termination, and `NLD1` delta non-shadowing/acyclicity; wired into `crates/noble-verify-core/src/lean_kernel_nostd.rs` (`7,513 <= 8,460` prod LOC) and `delta_verify.rs` (`binary_delta_bench --release`: `1.158 ms`, `< 5 ms` gate met).
+* Added closed `KernelProofAuthority` enum (`StandaloneNoStdMechanizedKernel` vs `HostedMultiKernelWithNoStd`) and `E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE` in `crates/noble-verify-core/src/evidence.rs`.
+
+=== Track 3 (`shipped-crypto-parser-universal-native-proofs`) — Universal Native Crypto, CT, Parsers & AArch64
+* `NobleAeadStreamingNative.lean` (`979` LOC): Instantiates `NobleAeadStreamingUniversal` on concrete x86-64 streaming Seal/Open drivers (`<= (2^32 - 1) * 64` B, O(1) `<= 1,232 B` stack, counter non-wrap, full zero-wipe on tamper, `2,113 B` non-vacuity witness; `nanoda_bin` 8 MiB: `2,921`; `con-ron`: `2,622`; paranoid: PASS; `llvm-mc 21.1.8` clean).
+* `NobleCtCompositionClosed.lean` (`1,762` LOC): Discharges termination, private spill-frame disjointness, ABI preservation, and instruction-derived child-callee CT trace contracts for `NobleCtComposition.checkCtCfg_sound` + differing-child-trace refutation (`nanoda_bin` 8 MiB: `4,248`; `con-ron`: `3,824`; paranoid: PASS; `llvm-mc 21.1.8` clean).
+* `NobleFullParserShippedReloc.lean` (`1,499` LOC): Lifts shipped HTTP/1.1 (`3,682 B`) and DNS (`1,180 B`) parser contracts via `NobleFullParserRelocatable` to arbitrary disjoint layouts + frozen RFC specs `asn1DerParseSpec` (X.690 DER) and `cborCanonParseSpec` (RFC 8949 §4.2 deterministic CBOR) with relocatable soundness and malformed-input refutations (`nanoda_bin` 8 MiB: `4,892`; `con-ron`: `4,507`; paranoid: PASS).
+* `Aarch64Wave50Refinement.lean` (`2,007` LOC): Machine-code refinement, guard-page-safe `execA64AbiAuth`, callee-saved preservation, and instruction-derived CT traces for all 5 Wave-50 ARM64 kernels (`a64_blake3_g`, `a64_poly1305_step`, `a64_utf8_ascii_fast`, `a64_http_method_gate`, `a64_dns_hdr_gate`; `nanoda_bin` 8 MiB: `3,381`; `con-ron`: `3,037`; paranoid: PASS; `121/121` `llvm-mc 21.1.8 --triple=aarch64` words clean).
+
+=== Track 4 (`native-refine-validator-and-corpus-closure`) — First-Match `literal_find`, Ext2 Validator & Scalar Levenshtein
+* `NobleLitFindSrc.lean` (`2,402` LOC) & `NobleLitFindComplete.lean` (`198` LOC): Upgraded from safety-only to exact first-match behavioral equality against `firstMatchIndex` (`find_run_first_match`, `find_run_search_exact`, `find_run_rejects_out_of_range`; `nanoda_bin` 8 MiB: `3,847` / `6,245`; `con-ron`: `3,451` / `5,660`; paranoid: PASS).
+* `NobleNativeRefineExt2.lean` (`4,020` LOC): Exact x86-64 encode/decode & semantics for `imul imm32`, `rol`, all 7 32-bit zero-extending ALU/shift ops, `bswap r32/r64`, AVX2 `vmovdqu`/`vpcmpeqb`/`vpmovmskb`/`vzeroupper`, symbolic `loadBE`/`storeBE`, linked `call_sw` (`CalleeRegionContract` with concrete `peakStackFn` and `stepBoundFn`), closed-form `validateBound_run` (`ResourceUnit.InclusiveNativeInstructions`, eliminating existential fuel), 4 e2e witnesses, and 5 fail-closed negative controls (`nanoda_bin` 8 MiB: `4,415`; `con-ron`: `3,912`; paranoid: PASS; `llvm-mc 21.1.8` bit-exact).
+* `NobleScalarLevComplete.lean` (`2,279` LOC): Native refinement and exact minimum edit-cost equivalence for the real `415 B` / `116`-insn / `22`-fragment regalloc-lowered `kernels/search/levenshtein_scalar.nssa` binary within closed-form bounds (`nanoda_bin` 8 MiB: `4,544`; `con-ron`: `4,084`; paranoid: PASS).
+
+=== Track 5 (`verified-loader-shell-and-pvh-tcb-reduction`) — Verus Daemon State Machines & PVH Attestation
+* Created 5 zero-dependency Verus `#![no_std]` modules in `crates/noble-pcc-core/src/` (`+84` verified items): `execd_slot_core.rs`, `firewall_http_core.rs`, `ceremony_journal_core.rs`, `gossip_peer_core.rs`, and `boot_attest_core.rs` (`PvhBootAttestation` proving `InGuestSelfMeasuredDiagnostic` alone never satisfies release attestation).
+* Wired directly into production across all 4 standalone tool crates (`noble-execd`: `31/31`, `noble-agent-firewall`: `34/34`, `noble-human-signer`: `15/15`, `noble-iroh-store`: `37/37`) plus `noble-pcc-core` (`42/42`).
+
+=== Track 6 (`rtl-wasm-and-hardware-model-correspondence`) — Formal Yosys RTL Equiv, Full WASM Modules, Symbolic LAP & Residual TCB Typing
+* `NobleRtlNetlistExtract.lean` (`1,309` LOC, `nanoda_bin` `4,476` / `con-ron` `4,089` / paranoid PASS): `RtlNetlist` golden extraction for all 4 ECP5 kernels proved equivalent to `FpgaRtlPipelineSem`/`NobleRtlRecurrenceEquivSem` + minimal RISC-V softcore retirement-equivalence bridge to `Riscv64InOrderSem`.
+* `tools/noble-rtl/golden_netlists.v` + Lattice Nickel DAG `workflows/noble-rtl-equiv.ncl` (`nickel typecheck` PASS): Live formal `yosys 0.62` `equiv_make` + `equiv_induct` + `equiv_status -assert` passed **4/4 pre-synthesis** AND **4/4 post-`synth_ecp5` gate netlists**, and rejected **2/2 1-bit mutant fail-closed controls** (`1` unproven `$equiv` cell on `out_val[0]`).
+* `NobleCoreWasmModuleSem.lean` (`2,301` LOC, `nanoda_bin` `4,907` / `con-ron` `4,494` / paranoid PASS): Full `.wasm` 1.0 module binary encoding/validation, exact 5th-byte ULEB128 `<= 0x0f`, linear-memory bounds, 64-to-32 `i32.wrap_i64` guard, 6 negative controls, and Bun 1.3.10 `WebAssembly.validate` + live parity.
+* `NobleLapSymbolicRoundtrip.lean` (`4,049` LOC, `149` theorems, `nanoda_bin` `4,397` / `con-ron` `3,898` / paranoid PASS): Universal symbolic encode/decode roundtrip proofs across `47/47` x86-64 `RegAllocInst` + `10/10` VEX2/7-byte EVEX-512BW + `58/58` AArch64 `A64Inst`, cross-checked against live `llvm-mc 21.1.8` (`74/74` PASS) and enforced by `noble-ci-gates lap-constructor-audit` (`0` violations).
+* `crates/noble-spec-dossier/`: Added closed 7-variant `ResidualAssumption` enum + `ValidatedResidualAssumptions` + `MechanizedSpecBinding` (`22/22` tests PASS).
+
+== 3. Integrated Verification Receipts
+
+* `cargo --offline xtask verify-verus`: **PASS [PINNED-CLOSURE]** — **`1,261 verified, 0 errors`** (`+312` over `949`), `13` pinned `/nix/store/` closure artifacts, all **`406`** named production obligations (`+118`), **`406`** reviewed-property pins + **`414`** `spec_fns` + **`226`** `consts`, and strict `verus-ast-audit --strict-pin-tokens` (`0` truncated pins).
+* `cargo --offline xtask check-zero-posix`: **7/7 PASS (`ALL_ZERO_POSIX_COMPILE_GATES_PASSED`)** across all 10 FCIS `#![no_std]` cores (`x86_64`, `aarch64`, `riscv64gc`) and 3-target freestanding C99.
+* `noble-ci-gates lean-core-uniqueness`: **PASS (`220` `.lean` files scanned, `175` active core types unique, `0` violations)**.
+* `noble-ci-gates lap-constructor-audit`: **PASS (`x86 RegAlloc=47/47 + 10 VEX2/EVEX`, `A64=58/58`, `0` violations)**.
+* All 12 new/upgraded Lean 4.35 modules verified under Lean 4.35 (`0 sorryAx`, axioms `⊆ [propext, Classical.choice, Quot.sound]`), `nanoda_bin` (strict 8 MiB stack), `con-ron --verified --jobs=1`, and `leanchecker-paranoid --fresh`.
+
+== 4. Honest Remaining Wave-2 Scope (Tracked in `.cairn/changes/`)
+
+* Verus verification of remaining `NoStdLeanKernel` subsystems (`expr_arena_core`, `whnf_defeq_core`, `infer_ind_core`), `optb_stmt_core`, and Vermilion expansion across all newly added Verus modules.
+* Replacing abstract `kpkeEnc`/`kpkeDec` identity oracles in `NobleCnsa2UniversalChannelE2E` with concrete linked ML-KEM-1024 / ML-DSA-87 machine-byte refinement, full AArch64 AEAD/ML-KEM/ML-DSA/parser proofs, and per-symbol `spec_verified` release bundle enforcement.
+* Closing the remaining 76-kernel corpus skips/rejections (`keccak_f1600`, `lms_verify`, `mcp_json_egress_gatekeeper`, `http1_req_parse`), single C-ABI loader (`libnoble_verify_abi`) convergence across C99/Python/Bun/Go SDKs, equal-`-O2` PVH `unverified_text_bytes` reduction (`< 48,294 B` / `< 6,623 B`), Rust `wasm_emit.rs` lowering, and reconciling the `noble-pcc` LOC ratchet + `tcb-rule-ledger` drift introduced by concurrent commit `b2883818`.
+
+Upstream Friction: OnixResearch/kiln: `100.110.43.11:8095` returned `Connection refused` -> used fallback `bots.claims` protocol; OnixResearch/cairn: installed `cairn-0.1.0` rejected `generated_agent_workflow_policy` in external policy JSON -> validated Cairn changes and dependency DAG via `cairn doctor`, `cairn change show`, and `cairn change graph`.

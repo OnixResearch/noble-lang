@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 949;
+pub const MIN_VERIFIED_COUNT: u64 = 1261;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -86,7 +86,7 @@ pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Complete 288-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+/// Complete 406-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
 pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::elf64_loader::read_u16_le",
     "lib::elf64_loader::read_u32_le",
@@ -376,6 +376,124 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::canonical_encode_core::lemma_lp_frame_roundtrip",
     "lib::canonical_encode_core::lemma_lp_frame_injective",
     "lib::canonical_encode_core::lemma_lp_pair_injective",
+    "lib::boot_attest_core::attestation_satisfies_release_gate",
+    "lib::boot_attest_core::lemma_in_guest_diagnostic_never_satisfies_release_gate",
+    "lib::boot_attest_core::lemma_release_gate_requires_pt_audit",
+    "lib::ceremony_journal_core::decide_ceremony_forward_burn",
+    "lib::ceremony_journal_core::decide_hss_forward_burn",
+    "lib::ceremony_journal_core::lemma_ceremony_crash_recovery_never_reuses_leaf",
+    "lib::ceremony_journal_core::lemma_hss_crash_recovery_never_reuses_leaf",
+    "lib::execd_slot_core::advance_slot_generation",
+    "lib::execd_slot_core::digest32_eq_ct",
+    "lib::execd_slot_core::lemma_generation_sequence_strictly_increasing",
+    "lib::execd_slot_core::lemma_in_flight_acquire_release_conserves_budget",
+    "lib::execd_slot_core::normalize_in_flight_reservation",
+    "lib::execd_slot_core::plan_in_flight_acquire",
+    "lib::execd_slot_core::plan_in_flight_release",
+    "lib::execd_slot_core::validate_slot_recovery_integrity",
+    "lib::execd_slot_core::verify_slot_generation_monotone",
+    "lib::firewall_http_core::classify_security_header_name",
+    "lib::firewall_http_core::extract_bearer_token_start",
+    "lib::firewall_http_core::has_disallowed_http_ctrl_bytes",
+    "lib::firewall_http_core::is_allowed_loopback_origin_bytes",
+    "lib::firewall_http_core::is_valid_http_header_name_bytes",
+    "lib::firewall_http_core::is_valid_loopback_host_bytes",
+    "lib::firewall_http_core::lemma_non_loopback_host_rejected",
+    "lib::firewall_http_core::new_security_header_seen",
+    "lib::firewall_http_core::parse_and_record_http_header",
+    "lib::firewall_http_core::parse_http11_request_line",
+    "lib::firewall_http_core::parse_strict_content_length_bytes",
+    "lib::firewall_http_core::verify_execd_library_admit_binding",
+    "lib::gossip_peer_core::decide_learned_peer_upsert",
+    "lib::gossip_peer_core::decide_peer_eviction",
+    "lib::gossip_peer_core::decide_seed_peer_register",
+    "lib::gossip_peer_core::evaluate_existing_peer_quota",
+    "lib::gossip_peer_core::evaluate_new_peer_quota",
+    "lib::gossip_peer_core::lemma_gossip_cannot_overwrite_or_evict_seed",
+    "lib::gossip_peer_core::lemma_peer_stream_acquire_release_conserves",
+    "lib::gossip_peer_core::plan_peer_stream_acquire",
+    "lib::gossip_peer_core::plan_peer_stream_release",
+    "lib::gossip_peer_core::validate_peer_quota_config",
+    "lib::lean_kernel_level_core::check_depth_bound",
+    "lib::lean_kernel_level_core::classify_imax_rule",
+    "lib::lean_kernel_level_core::classify_max_rule",
+    "lib::lean_kernel_level_core::consume_fuel",
+    "lib::lean_kernel_level_core::is_definitely_nonzero",
+    "lib::lean_kernel_level_core::is_strict_prop_sort",
+    "lib::lean_kernel_level_core::lemma_imax_laws",
+    "lib::lean_kernel_level_core::lemma_param_not_strict_prop",
+    "lib::lean_kernel_level_core::lemma_strict_rank_implies_acyclic",
+    "lib::lean_kernel_level_core::level_eq",
+    "lib::lean_kernel_level_core::level_leq",
+    "lib::lean_kernel_level_core::level_node_imax",
+    "lib::lean_kernel_level_core::level_node_max",
+    "lib::lean_kernel_level_core::level_node_param",
+    "lib::lean_kernel_level_core::level_node_succ",
+    "lib::lean_kernel_level_core::level_node_zero",
+    "lib::lean_kernel_level_core::norm_level",
+    "lib::lean_kernel_level_core::to_offset_checked",
+    "lib::lean_kernel_level_core::validate_delta_dag_acyclic_with_ranks",
+    "lib::lean_kernel_level_core::validate_delta_non_shadowing",
+    "lib::lean_kernel_level_core::validate_level_dag_wf",
+    "lib::nssa_merkle_core::blake3_domain_hash_nostd",
+    "lib::nssa_merkle_core::checked_usize_to_u32",
+    "lib::nssa_merkle_core::check_enter_nesting_depth",
+    "lib::nssa_merkle_core::check_stmt_after_ret",
+    "lib::nssa_merkle_core::check_whole_input_exhausted",
+    "lib::nssa_merkle_core::decode_merkle_v2_header",
+    "lib::nssa_merkle_core::def_init_after_for_loop",
+    "lib::nssa_merkle_core::def_init_check_read",
+    "lib::nssa_merkle_core::def_init_define_slot",
+    "lib::nssa_merkle_core::def_init_empty",
+    "lib::nssa_merkle_core::def_init_from_arity",
+    "lib::nssa_merkle_core::def_init_merge_if_else",
+    "lib::nssa_merkle_core::encode_merkle_edge_builtin",
+    "lib::nssa_merkle_core::encode_merkle_edge_sw",
+    "lib::nssa_merkle_core::encode_merkle_v2_header",
+    "lib::nssa_merkle_core::exit_nesting_depth",
+    "lib::nssa_merkle_core::lemma_def_init_if_else_monotone",
+    "lib::nssa_merkle_core::lemma_merkle_v2_header_framing_injective",
+    "lib::nssa_merkle_core::lemma_merkle_v2_tags_pairwise_distinct",
+    "lib::nssa_merkle_core::verify_merkle_v2_header_prefix_and_body",
+    "lib::pqc_lms_core::ct_root_eq",
+    "lib::pqc_lms_core::keccak_f1600",
+    "lib::pqc_lms_core::keccak_sponge_checked",
+    "lib::pqc_lms_core::lemma_ct_root_eq_reflexive_symmetric",
+    "lib::pqc_lms_core::lemma_hss_l2_wire_partition_exact",
+    "lib::pqc_lms_core::lemma_lmots_checksum_max_bound",
+    "lib::pqc_lms_core::lemma_lms_wire_sizes_and_domains_exact",
+    "lib::pqc_lms_core::lmots_chain_step",
+    "lib::pqc_lms_core::lmots_derive_kc",
+    "lib::pqc_lms_core::lmots_q_with_cksm",
+    "lib::pqc_lms_core::lms_compute_root_from_wire",
+    "lib::pqc_lms_core::lms_internal_hash",
+    "lib::pqc_lms_core::lms_leaf_hash",
+    "lib::pqc_lms_core::lms_max_leaves",
+    "lib::pqc_lms_core::lms_signature_wire_bytes",
+    "lib::pqc_lms_core::lms_tree_height_levels",
+    "lib::pqc_lms_core::parse_lms_pubkey_wire",
+    "lib::pqc_lms_core::read_u32_be",
+    "lib::pqc_lms_core::sha3_384",
+    "lib::pqc_lms_core::sha3_512",
+    "lib::pqc_lms_core::shake256",
+    "lib::pqc_lms_core::shake256_32",
+    "lib::pqc_lms_core::tree_height_from_typecode",
+    "lib::pqc_lms_core::validate_lms_signature_wire",
+    "lib::pqc_lms_core::verify_hss_l2_signature_wire",
+    "lib::pqc_lms_core::verify_lms_signature_wire",
+    "lib::receipt_admit_core::classify_receipt_evidence",
+    "lib::receipt_admit_core::lemma_authenticated_unreplayed_never_promotes",
+    "lib::receipt_admit_core::lemma_declarative_claim_never_upgrades_provenance",
+    "lib::receipt_admit_core::lemma_non_live_or_diagnostic_evidence_never_admitted",
+    "lib::receipt_admit_core::lemma_proven_bound_forged_or_substituted_rejected",
+    "lib::receipt_admit_core::lemma_spec_verified_requires_full_joined_identity",
+    "lib::receipt_admit_core::lemma_statement_checked_unadmitted_never_promotes",
+    "lib::receipt_admit_core::receipt_state_is_admitted",
+    "lib::receipt_admit_core::receipt_state_is_spec_verified",
+    "lib::receipt_admit_core::transition_receipt_state_without_replay",
+    "lib::receipt_admit_core::validate_claim_registry_join_pair",
+    "lib::receipt_admit_core::validate_proven_bound_non_forgery",
+    "lib::receipt_admit_core::validate_spec_verified_join",
 ];
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1568,7 +1686,7 @@ Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/n
   2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
      and recursive boolean #[cfg(...)] Verus-bypass audit.
   3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
-     entire_crate=true, success=true, errors=0, verified>=949, and all 288 named obligations.
+     entire_crate=true, success=true, errors=0, verified>=1261, and all 406 named obligations.
   4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
   5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
 "
@@ -1626,7 +1744,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 288);
+        assert_eq!(REQUIRED_FUNCS.len(), 406);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));

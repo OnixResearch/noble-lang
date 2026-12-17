@@ -224,6 +224,9 @@ pub fn check_zero_posix_manifests(root: &Path, crate_dirs: &[&str]) -> Result<()
                         "crates/noble-pcc-core",
                         "noble-pcc-elf-core"
                     ) | (
+                        "crates/noble-ssa-ast",
+                        "noble-pcc-elf-core"
+                    ) | (
                         "crates/noble-verify-core",
                         "noble-pcc-elf-core"
                     ) | (

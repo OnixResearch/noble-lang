@@ -6,10 +6,10 @@
 
 ## Phase 2: Verus-Verified Daemon & Tool State Machines
 
-- [ ] [parallel] Author and Verus-verify `execd_slot_core.rs` (`AtomicFsSlotTable` recovery + `InFlightByteGuard` conservation) and wire into `tools/noble-execd`. r[VLOAD-DAEMON-01]
-- [ ] [parallel] Author and Verus-verify `firewall_http_core.rs` (strict HTTP/1.1 security header parser, CSRF/DNS-rebinding, policy binding) and wire into `tools/noble-agent-firewall`. r[VLOAD-DAEMON-01]
-- [ ] [parallel] Author and Verus-verify `ceremony_journal_core.rs` (1-step forward-burn crash recovery OTS anti-reuse) and `gossip_peer_core.rs` (immutable seed peers + stream quotas) and wire into `tools/noble-human-signer` and `tools/noble-iroh-store`. r[VLOAD-DAEMON-01]
-- [ ] [serial] Pin all new obligations in `cargo xtask verify-verus` + `verus-ast-audit --strict-pin-tokens` and re-run all 5 standalone tool test suites + `16/16` adversarial firewall E2E. r[VLOAD-DAEMON-01]
+- [x] [parallel] Author and Verus-verify `execd_slot_core.rs` (`AtomicFsSlotTable` recovery + `InFlightByteGuard` conservation) and wire into `tools/noble-execd`. r[VLOAD-DAEMON-01]
+- [x] [parallel] Author and Verus-verify `firewall_http_core.rs` (strict HTTP/1.1 security header parser, CSRF/DNS-rebinding, policy binding) and wire into `tools/noble-agent-firewall`. r[VLOAD-DAEMON-01]
+- [x] [parallel] Author and Verus-verify `ceremony_journal_core.rs` (1-step forward-burn crash recovery OTS anti-reuse) and `gossip_peer_core.rs` (immutable seed peers + stream quotas) and wire into `tools/noble-human-signer` and `tools/noble-iroh-store`. r[VLOAD-DAEMON-01]
+- [x] [serial] Pin all new obligations in `cargo xtask verify-verus` + `verus-ast-audit --strict-pin-tokens` and re-run all 5 standalone tool test suites + `16/16` adversarial firewall E2E. r[VLOAD-DAEMON-01]
 
 ## Phase 3: Monotonic PVH Unikernel Shell Reduction & Fixture Closure
 

@@ -1,13 +1,13 @@
 ## Phase 1: 64/64 Superopt Decoder, `loadBE`/`storeBE` & `call_sw`
 
-- [ ] [parallel] Extend the Lean x86-64 decoder and `NobleRegionMachine` with `imul imm32`, `rol`, 32-bit ALU, AVX2 lane ops, and `bswap` so `64/64` superopt-lowered kernels decode completely; verify encode/decode parity against `X86_64EncodingDiff` and `llvm-mc 21.1.8`. r[NATVAL-DEC-01]
-- [ ] [parallel] Extend `NobleNativeSym`, `NobleNativeRefine.validate`, and `locations/v2` with big-endian `loadBE`/`storeBE` (verified on `kv_slot_commit.nssa`) and linked `call_sw` callee contracts (verified on `kv_batch_apply.nssa` -> `kv_slot_commit.nssa`). r[NATVAL-DEC-01]
+- [x] [parallel] Extend the Lean x86-64 decoder and `NobleRegionMachine` with `imul imm32`, `rol`, 32-bit ALU, AVX2 lane ops, and `bswap` so `64/64` superopt-lowered kernels decode completely; verify encode/decode parity against `X86_64EncodingDiff` and `llvm-mc 21.1.8`. r[NATVAL-DEC-01]
+- [x] [parallel] Extend `NobleNativeSym`, `NobleNativeRefine.validate`, and `locations/v2` with big-endian `loadBE`/`storeBE` (verified on `kv_slot_commit.nssa`) and linked `call_sw` callee contracts (verified on `kv_batch_apply.nssa` -> `kv_slot_commit.nssa`). r[NATVAL-DEC-01]
 
 ## Phase 2: Closed-Form Fuel, `literal_find` Spec & Scalar Levenshtein
 
-- [ ] [serial] Upgrade `NobleNativeRefine.validate_run` to derive closed-form `ResourceUnit::InclusiveNativeInstructions` bounds (`validateBound_run`) eliminating existential `∃ N` fuel on regalloc/superopt Myers and `literal_find`. r[NATVAL-FUEL-01]
-- [ ] [parallel] Prove exact first-match behavioral correctness (`firstMatchIndex`) in `NobleLitFindSrc.lean` and `NobleLitFindComplete.lean` (replacing safety-only `find_run`). r[NATVAL-FUEL-01]
-- [ ] [parallel] Prove native refinement and minimum edit-cost equivalence for `kernels/search/levenshtein_scalar.nssa` (`NobleScalarLevComplete.lean`) and bind it in `workflows/noble-regmyers-native.ncl`. r[NATVAL-FUEL-01]
+- [x] [serial] Upgrade `NobleNativeRefine.validate_run` to derive closed-form `ResourceUnit::InclusiveNativeInstructions` bounds (`validateBound_run`) eliminating existential `∃ N` fuel on regalloc/superopt Myers and `literal_find`. r[NATVAL-FUEL-01]
+- [x] [parallel] Prove exact first-match behavioral correctness (`firstMatchIndex`) in `NobleLitFindSrc.lean` and `NobleLitFindComplete.lean` (replacing safety-only `find_run`). r[NATVAL-FUEL-01]
+- [x] [parallel] Prove native refinement and minimum edit-cost equivalence for `kernels/search/levenshtein_scalar.nssa` (`NobleScalarLevComplete.lean`) and bind it in `workflows/noble-regmyers-native.ncl`. r[NATVAL-FUEL-01]
 
 ## Phase 3: 76-Kernel Corpus Closure & VCGen Automation
 
