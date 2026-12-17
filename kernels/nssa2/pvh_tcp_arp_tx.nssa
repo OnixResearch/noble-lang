@@ -1,6 +1,8 @@
-// Noble v2.0 Track 5 (Pillar #4): Verified PVH RFC 1071 Checksum Folding, ARP Frame Synthesis,
-// and TCP SYN-ACK / PSH-ACK TX Framing Kernel (`pvh_tcp_arp_tx_exec`).
+// Noble v2.0 Track 5 (Pillar #4): StoreWorld `.nssa` PVH RFC 1071 Checksum Folding, ARP Frame
+// Synthesis, and TCP SYN-ACK / PSH-ACK TX Framing Kernel (`pvh_tcp_arp_tx_exec`).
 //
+// Status: `.nssa` StoreWorld kernel pending Option-B PVH bundle wiring in `unikernel.rs`
+// (NOT yet Option-B certified in the default PVH unikernel bundle).
 // Compiles directly to a single <= 4 KiB W^X RX x86-64 page via `noble-lower`
 // (`compile_store_world_regalloc` & `compile_store_world_ssa_to_linked_elf`, 0 Clang, 0 C11)
 // and replaces C RFC 1071 checksum folding, ARP reply/request construction, and TCP/IPv4

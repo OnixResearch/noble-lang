@@ -12,7 +12,7 @@
 //!    - Exhaustive adversarial tamper & forged-witness refutation (1-bit tampers + forged trace +
 //!      forged output + skipped loop iteration with distinct fail-closed `ZkAirError` codes)
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,9 +24,10 @@ use noble_lower::unikernel_net::{UNIKERNEL_NET_C, UNIKERNEL_NET_H};
 use noble_lower::unikernel_resp::{UNIKERNEL_RESP_C, UNIKERNEL_RESP_H};
 use noble_lower::zk_air_emit::{
     compile_nssa_to_air, coset_lde, generate_air_trace, ntt_forward, ntt_inverse,
-    verify_trace_directly, zk_prove, zk_prove_from_trace, zk_verify, Goldilocks, ZkAirError,
-    ZkAirSoundnessParams, DEFAULT_MAX_TRACE_STEPS, GOLDILOCKS_COSET_SHIFT, GOLDILOCKS_P,
-    GOLDILOCKS_TWO_ADIC_ROOT_32,
+    validate_air_program, verify_trace_directly, zk_prove, zk_prove_from_lde_rows,
+    zk_prove_from_trace, zk_verify, AirArithmeticDomain, AirInstr, AirProgram, Goldilocks,
+    LdeRowsProofInput, ZkAirError, ZkAirSoundnessParams, CELLS_PER_BUFFER,
+    DEFAULT_MAX_TRACE_STEPS, GOLDILOCKS_COSET_SHIFT, GOLDILOCKS_P, GOLDILOCKS_TWO_ADIC_ROOT_32,
 };
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
@@ -414,6 +415,87 @@ static void poison_stack(void) {{
     (void)buf[0];
 }}
 
+/* Inline-asm SysV AMD64 trampoline checking ALL 6 callee-saved registers (%rbx,%rbp,%r12-%r15)
+ * with distinct 64-bit canaries across every live invocation of `fn(pkt, io, op, arg)`. */
+extern int64_t call_pvh_checked_asm(
+    uint8_t *pkt,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg,
+    noble_pvh_tcp_arp_tx_fn fn,
+    uint64_t *clobber_mask);
+
+extern int64_t dummy_clobber_r12_asm(uint8_t *p, uint8_t *io, int64_t op, int64_t arg);
+
+__asm__(
+    ".text\n"
+    ".globl call_pvh_checked_asm\n"
+    ".type call_pvh_checked_asm, @function\n"
+    "call_pvh_checked_asm:\n"
+    "  pushq %rbx\n"
+    "  pushq %rbp\n"
+    "  pushq %r12\n"
+    "  pushq %r13\n"
+    "  pushq %r14\n"
+    "  pushq %r15\n"
+    "  pushq %r9\n"
+    "  movabsq $0x1111222233334444, %rbx\n"
+    "  movabsq $0x5555666677778888, %rbp\n"
+    "  movabsq $0x9999AAAABBBBCCCC, %r12\n"
+    "  movabsq $0xDDDDEEEEFFFF0123, %r13\n"
+    "  movabsq $0xCAFEBABEDEADBEEF, %r14\n"
+    "  movabsq $0xFEDCBA9876543210, %r15\n"
+    "  call *%r8\n"
+    "  popq %r9\n"
+    "  xorq %r11, %r11\n"
+    "  movabsq $0x1111222233334444, %rcx\n"
+    "  cmpq %rcx, %rbx\n"
+    "  je 1f\n"
+    "  orq $1, %r11\n"
+    "1:\n"
+    "  movabsq $0x5555666677778888, %rcx\n"
+    "  cmpq %rcx, %rbp\n"
+    "  je 2f\n"
+    "  orq $2, %r11\n"
+    "2:\n"
+    "  movabsq $0x9999AAAABBBBCCCC, %rcx\n"
+    "  cmpq %rcx, %r12\n"
+    "  je 3f\n"
+    "  orq $4, %r11\n"
+    "3:\n"
+    "  movabsq $0xDDDDEEEEFFFF0123, %rcx\n"
+    "  cmpq %rcx, %r13\n"
+    "  je 4f\n"
+    "  orq $8, %r11\n"
+    "4:\n"
+    "  movabsq $0xCAFEBABEDEADBEEF, %rcx\n"
+    "  cmpq %rcx, %r14\n"
+    "  je 5f\n"
+    "  orq $16, %r11\n"
+    "5:\n"
+    "  movabsq $0xFEDCBA9876543210, %rcx\n"
+    "  cmpq %rcx, %r15\n"
+    "  je 6f\n"
+    "  orq $32, %r11\n"
+    "6:\n"
+    "  movq %r11, (%r9)\n"
+    "  popq %r15\n"
+    "  popq %r14\n"
+    "  popq %r13\n"
+    "  popq %r12\n"
+    "  popq %rbp\n"
+    "  popq %rbx\n"
+    "  ret\n"
+    ".size call_pvh_checked_asm, .-call_pvh_checked_asm\n"
+    ".globl dummy_clobber_r12_asm\n"
+    ".type dummy_clobber_r12_asm, @function\n"
+    "dummy_clobber_r12_asm:\n"
+    "  xorq $1, %r12\n"
+    "  xorq %rax, %rax\n"
+    "  ret\n"
+    ".size dummy_clobber_r12_asm, .-dummy_clobber_r12_asm\n"
+);
+
 static uint64_t rng = 0x517CC1B727220A95ULL;
 static uint64_t next_u64(void) {{
     rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
@@ -423,6 +505,11 @@ static uint64_t next_u64(void) {{
 static int64_t stub_fail(uint8_t *p, uint8_t *io, int64_t op, int64_t arg) {{
     (void)p; (void)io; (void)op; (void)arg;
     return -1;
+}}
+
+static uint64_t poison_legacy_cksum(const uint8_t *data, int64_t n, uint64_t init_sum) {{
+    (void)data; (void)n; (void)init_sum;
+    return 0x1234ULL;
 }}
 
 typedef struct {{
@@ -472,7 +559,14 @@ int main(void) {{
     uint8_t ref_pkt[2048];
     uint64_t ref_io[8];
 
-    /* 1. 5,400 live AMD Zen 5 PROT_NONE + poisoned-stack parity calls across all ops & edges */
+    /* 0. Negative self-test of inline-asm callee-saved canary detector (must flag %r12 clobber) */
+    {{
+        uint64_t neg_mask = 0ULL;
+        (void)call_pvh_checked_asm(pkt, (uint8_t *)io, 1, 0, dummy_clobber_r12_asm, &neg_mask);
+        assert(neg_mask == 4ULL);
+    }}
+
+    /* 1. 5,400 live AMD Zen 5 PROT_NONE + poisoned-stack + callee-saved canary parity calls */
     for (int iter = 0; iter < 5400; iter++) {{
         int64_t op;
         int64_t arg;
@@ -517,10 +611,12 @@ int main(void) {{
         memcpy(ref_pkt, pkt, 2048);
         memcpy(ref_io, io, 64);
 
+        uint64_t clobber_mask = 0xFFFFULL;
         poison_stack();
-        int64_t got_rc = live(pkt, (uint8_t *)io, op, arg);
+        int64_t got_rc = call_pvh_checked_asm(pkt, (uint8_t *)io, op, arg, live, &clobber_mask);
         int64_t ref_rc = ref_tcp_arp_tx(ref_pkt, ref_io, op, arg);
 
+        assert(clobber_mask == 0ULL);
         assert(got_rc == ref_rc);
         assert(memcmp(pkt, ref_pkt, 2048) == 0);
         assert(memcmp(io, ref_io, 64) == 0);
@@ -620,6 +716,50 @@ int main(void) {{
     uint64_t pong_ps = 0x0A00ULL + 0x020FULL + 0x0A00ULL + 0x0202ULL + 6ULL + 27ULL;
     assert(ref_cksum(cap.frames[0] + 34, 27u, pong_ps) == 0u);
     assert(noble_net_get_tcp_arp_tx_calls() >= 6ULL);
+
+    /* 4. Deterministic coexistence & fail-closed ICMP reply check under -DNOBLE_VERIFIED_TCP_ARP_TX:
+     *    Registering a poison legacy `g_noble_cksum_fn` MUST NOT hijack `noble_cksum16_checked`,
+     *    and failing `g_noble_tcp_arp_tx_fn` MUST emit ZERO corrupted 0xFFFF ICMP replies! */
+    noble_net_register_cksum_fn(poison_legacy_cksum);
+    uint8_t icmp_req[14 + 20 + 12];
+    memset(icmp_req, 0, sizeof(icmp_req));
+    memcpy(icmp_req + 0, guest_mac, 6);
+    memcpy(icmp_req + 6, peer_mac, 6);
+    h_wr_be16(icmp_req + 12, 0x0800u);
+    icmp_req[14] = 0x45u;
+    h_wr_be16(icmp_req + 16, 32u);
+    h_wr_be16(icmp_req + 20, 0x4000u);
+    icmp_req[22] = 64u;
+    icmp_req[23] = 1u; /* ICMP */
+    icmp_req[26] = 10; icmp_req[27] = 0; icmp_req[28] = 2; icmp_req[29] = 2;
+    icmp_req[30] = 10; icmp_req[31] = 0; icmp_req[32] = 2; icmp_req[33] = 15;
+    h_wr_be16(icmp_req + 24, ref_cksum(icmp_req + 14, 20u, 0ULL));
+    icmp_req[34] = 8u; /* Echo Request */
+    icmp_req[35] = 0u;
+    icmp_req[38] = 0x12u; icmp_req[39] = 0x34u;
+    icmp_req[40] = 0x00u; icmp_req[41] = 0x01u;
+    icmp_req[42] = 'N'; icmp_req[43] = 'O'; icmp_req[44] = 'B'; icmp_req[45] = 'L';
+    h_wr_be16(icmp_req + 36, ref_cksum(icmp_req + 34, 12u, 0ULL));
+
+    /* With stub_fail: ZERO ICMP reply emitted (no silent 0xFFFF corruption!) */
+    noble_net_register_tcp_arp_tx_fn(stub_fail);
+    memset(&cap, 0, sizeof(cap));
+    noble_net_process_eth_frame(&st, icmp_req, sizeof(icmp_req), capture_emit, &cap);
+    assert(cap.count == 0u);
+    assert(noble_net_get_tcp_arp_tx_rejects() >= 1ULL);
+    assert(noble_net_get_cksum_calls() == 0ULL);
+
+    /* With live registered alongside poison_legacy_cksum: valid ICMP reply emitted using
+     * `g_noble_tcp_arp_tx_fn` exclusively (legacy cksum calls MUST stay 0!). */
+    noble_net_register_tcp_arp_tx_fn(live);
+    memset(&cap, 0, sizeof(cap));
+    noble_net_process_eth_frame(&st, icmp_req, sizeof(icmp_req), capture_emit, &cap);
+    assert(cap.count == 1u);
+    assert(cap.lens[0] == sizeof(icmp_req));
+    assert(cap.frames[0][34] == 0u); /* Echo Reply */
+    assert(ref_cksum(cap.frames[0] + 14, 20u, 0ULL) == 0u);
+    assert(ref_cksum(cap.frames[0] + 34, 12u, 0ULL) == 0u);
+    assert(noble_net_get_cksum_calls() == 0ULL);
 
     munmap(io_reg, pg * 2);
     munmap(pkt_reg, pg * 2);
@@ -721,15 +861,41 @@ fn goldilocks_field_ntt_coset_lde_and_honest_soundness_params() {
         }
     }
 
-    // Honest soundness parameter disclosure
+    // Deserialization of Goldilocks MUST reject non-canonical values >= GOLDILOCKS_P fail-closed!
+    assert!(
+        serde_json::from_str::<Goldilocks>(&format!("{GOLDILOCKS_P}")).is_err(),
+        "Goldilocks Deserialize must reject GOLDILOCKS_P"
+    );
+    assert!(
+        serde_json::from_str::<Goldilocks>(&format!("{}", u64::MAX)).is_err(),
+        "Goldilocks Deserialize must reject u64::MAX"
+    );
+    assert_eq!(
+        serde_json::from_str::<Goldilocks>(&format!("{}", GOLDILOCKS_P - 1)).unwrap(),
+        Goldilocks::try_from_canonical(GOLDILOCKS_P - 1).unwrap()
+    );
+
+    // Honest soundness parameter disclosure (MUST subtract Schwartz-Zippel log2(M) domain loss!)
     let std_params = ZkAirSoundnessParams::standard();
     assert_eq!(std_params.field_bits, 64);
     assert_eq!(std_params.challenge_field_bits, 64);
+    assert_eq!(
+        std_params.arithmetic_domain,
+        AirArithmeticDomain::GoldilocksExactNonWrapping
+    );
     assert_eq!(std_params.blowup_factor, 8);
     assert_eq!(std_params.num_queries, 40);
     assert!(!std_params.zero_knowledge_blinding);
     assert_eq!(std_params.query_proximity_bits, 80);
-    assert_eq!(std_params.conjectured_soundness_bits, 64);
+    assert!(std_params.schwartz_zippel_domain_loss_bits > 0);
+    assert!(
+        std_params.conjectured_soundness_bits < 64,
+        "base-field 64-bit STARK MUST account for log2(M) Schwartz-Zippel loss"
+    );
+    assert_eq!(
+        std_params.conjectured_soundness_bits,
+        64 - std_params.schwartz_zippel_domain_loss_bits
+    );
     assert!(matches!(
         ZkAirSoundnessParams::new(3, 20),
         Err(ZkAirError::InvalidSoundnessParams(_))
@@ -804,9 +970,18 @@ fn nssa_to_zk_air_bounded_loop_and_fixed_memory_prove_verify_parity() {
     let params = ZkAirSoundnessParams::standard();
     let proof = zk_prove(&air_fib, &inputs, &[], &params, DEFAULT_MAX_TRACE_STEPS)
         .expect("zk_prove fib");
+    assert_eq!(
+        proof.arithmetic_domain,
+        AirArithmeticDomain::GoldilocksExactNonWrapping
+    );
+    assert!(proof.soundness_params.schwartz_zippel_domain_loss_bits > 0);
+    assert!(proof.soundness_params.conjectured_soundness_bits < 64);
     assert_eq!(proof.public_outputs, vec![89]);
     assert_eq!(proof.program_blake3, air_fib.program_blake3);
     assert_eq!(proof.query_proofs.len(), params.num_queries);
+    // All sampled FRI query indices MUST be strictly distinct (zero duplicates).
+    let unique_q: BTreeSet<usize> = proof.query_proofs.iter().map(|q| q.lde_index).collect();
+    assert_eq!(unique_q.len(), proof.query_proofs.len());
     zk_verify(&air_fib, &proof).expect("zk_verify fib MUST pass");
 
     // 2. Fixed-memory + BreakIf + IfNz kernel: parity with `eval_store_world_ssa` + STARK prove/verify
@@ -991,6 +1166,471 @@ fn zk_air_rejects_every_1bit_tamper_and_forged_witness_with_distinct_errors() {
         assert!(
             matches!(err, ZkAirError::FriFinalPolyMismatch { .. }),
             "expected FriFinalPolyMismatch for skipped loop iteration, got {err:?}"
+        );
+    }
+}
+
+// ============================================================================
+// Part 4: Audit Exploit & Remediation Regression Tests (All 3 P0 + All 3 P1)
+// ============================================================================
+
+/// P0 #1 Exploit Regression Test:
+/// Constructs the EXACT universal rational-pole `aux_inv` forgery:
+///   `aux_inv_forged(x) = P_0(x) + c_0 / (x - omega^{0})`
+/// where `Eq(5, 5)` is forged to output `0` instead of `1` while `Q(X)` STILL cancels the pole
+/// cleanly to an EXACT polynomial of degree `< 2*N` (which bypassed Q-only FRI with 100% probability!).
+/// Proves our batched Trace + Composition FRI (`P_batch`) rejects BOTH:
+///   1. Honest batched FRI on the rational-pole `lde_rows` (`FriFinalPolyMismatch`)
+///   2. Adversarial Q-only FRI layer-0 cheat (`CompositionMismatch`)
+///   3. Degree-wraparound `T_c(x) = x^{D - N}` attack (`FriFinalPolyMismatch`)
+#[test]
+fn zk_air_rejects_exact_rational_pole_aux_inv_forgery() {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    const FORGE_EQ_NSSA: &str = r#"
+fn forge_eq_target(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
+  let mut %x = copy %a
+  %eq = i64.eq %x, %b
+  %x = const 6
+  ret %eq
+}
+"#;
+    let parsed = parse_store_world_ssa(FORGE_EQ_NSSA, &reg).expect("parse forge_eq_target");
+    let air = compile_nssa_to_air(&parsed).expect("compile forge_eq_target");
+    let inputs = [5u64, 5, 0, 0];
+    let honest = generate_air_trace(&air, &inputs, &[], DEFAULT_MAX_TRACE_STEPS).unwrap();
+    assert_eq!(honest.public_output, Goldilocks::ONE);
+
+    // Find the exact row `i_eq` where `Eq { dst, lhs, rhs }` executes!
+    let (eq_pc, eq_dst, eq_lhs, eq_rhs) = air
+        .instrs
+        .iter()
+        .enumerate()
+        .find_map(|(pc, ins)| match *ins {
+            AirInstr::Eq { dst, lhs, rhs } => Some((pc, dst, lhs, rhs)),
+            _ => None,
+        })
+        .expect("Eq instruction present");
+    let i_eq = honest
+        .rows
+        .iter()
+        .position(|row| row[0].as_u64() as usize == eq_pc)
+        .expect("Eq execution row");
+
+    // Forge the trace: set `regs[eq_dst] = 0` on all rows after `i_eq`, claiming `Eq(5, 5) == 0`!
+    let mut forged = honest.clone();
+    for row in forged.rows.iter_mut().skip(i_eq + 1) {
+        row[4 + eq_dst] = Goldilocks::ZERO;
+    }
+    forged.public_output = Goldilocks::ZERO;
+    assert!(matches!(
+        verify_trace_directly(&air, &forged),
+        Err(ZkAirError::TraceConstraintViolation { .. })
+    ));
+
+    let n = forged.rows.len();
+    let width = air.trace_width();
+    let blowup = 8usize;
+    let d = n * blowup;
+    let omega_n = Goldilocks::primitive_root_of_unity(n).unwrap();
+    let omega_i_eq = omega_n.pow(i_eq as u64);
+    let omega_d = Goldilocks::primitive_root_of_unity(d).unwrap();
+    let shift = Goldilocks::try_from_canonical(GOLDILOCKS_COSET_SHIFT).unwrap();
+
+    // Interpolate d(X) = reg[lhs](X) - reg[rhs](X) on H and compute exact derivative d'(omega^{i_eq})
+    // so d(X) = (X - omega^{i_eq}) * d_tilde(X) with d_tilde(omega^{i_eq}) = d'(omega^{i_eq}) != 0!
+    let mut d_evals_h: Vec<Goldilocks> = forged
+        .rows
+        .iter()
+        .map(|row| row[4 + eq_lhs].sub(row[4 + eq_rhs]))
+        .collect();
+    assert_eq!(d_evals_h[i_eq], Goldilocks::ZERO);
+    ntt_inverse(&mut d_evals_h).unwrap();
+    let mut d_deriv = Goldilocks::ZERO;
+    let mut x_pow = Goldilocks::ONE;
+    for (k, &coeff) in d_evals_h.iter().enumerate().skip(1) {
+        let term = Goldilocks::from_u64_mod(k as u64).mul(coeff).mul(x_pow);
+        d_deriv = d_deriv.add(term);
+        x_pow = x_pow.mul(omega_i_eq);
+    }
+    let c0 = d_deriv
+        .inv()
+        .expect("d'(omega^{i_eq}) must be nonzero so pole cancels cleanly");
+
+    // Compute coset LDE of all forged trace columns, then inject the rational pole
+    // `aux_inv(x) = P_0(x) + c_0 / (x - omega^{i_eq})` into column 2 (`aux_inv`)!
+    let mut lde_cols: Vec<Vec<Goldilocks>> = Vec::with_capacity(width);
+    for col_idx in 0..width {
+        let col: Vec<Goldilocks> = forged.rows.iter().map(|r| r[col_idx]).collect();
+        lde_cols.push(coset_lde(&col, blowup).unwrap());
+    }
+    let mut x = shift;
+    for j in 0..d {
+        let pole_term = c0.mul(x.sub(omega_i_eq).inv().unwrap());
+        lde_cols[2][j] = lde_cols[2][j].add(pole_term);
+        x = x.mul(omega_d);
+    }
+    let mut forged_lde_rows: Vec<Vec<Goldilocks>> = Vec::with_capacity(d);
+    for j in 0..d {
+        let mut r = Vec::with_capacity(width);
+        for col in &lde_cols {
+            r.push(col[j]);
+        }
+        forged_lde_rows.push(r);
+    }
+
+    let params = ZkAirSoundnessParams::new(blowup, 32).unwrap();
+
+    // Attack variant 1: Adversary runs batched prover honestly on the rational-pole `lde_rows`.
+    // Because `aux_inv` is NOT degree < N, `P_batch` fails FRI with `FriFinalPolyMismatch`!
+    let forged_batched = zk_prove_from_lde_rows(&LdeRowsProofInput {
+        prog: &air,
+        trace_len: n,
+        lde_rows: &forged_lde_rows,
+        public_inputs: &forged.public_inputs,
+        initial_mem: &forged.initial_mem,
+        public_output: forged.public_output,
+        final_mem: &forged.final_mem,
+        params: &params,
+        cheat_q_only_fri_layer0: false,
+    })
+    .unwrap();
+    let err1 = zk_verify(&air, &forged_batched)
+        .expect_err("rational-pole aux_inv MUST be rejected by batched Trace+Composition FRI");
+    assert!(
+        matches!(err1, ZkAirError::FriFinalPolyMismatch { .. }),
+        "expected FriFinalPolyMismatch for rational-pole aux_inv, got {err1:?}"
+    );
+
+    // Attack variant 2: Adversary cheats by committing Q(X) alone (which genuinely folds to a
+    // constant with 100% probability!) as FRI layer 0. `zk_verify` catches the inconsistency
+    // against `P_batch(x_i)` immediately with `CompositionMismatch`!
+    let forged_q_only = zk_prove_from_lde_rows(&LdeRowsProofInput {
+        prog: &air,
+        trace_len: n,
+        lde_rows: &forged_lde_rows,
+        public_inputs: &forged.public_inputs,
+        initial_mem: &forged.initial_mem,
+        public_output: forged.public_output,
+        final_mem: &forged.final_mem,
+        params: &params,
+        cheat_q_only_fri_layer0: true,
+    })
+    .unwrap();
+    let err2 = zk_verify(&air, &forged_q_only)
+        .expect_err("Q-only FRI cheat with rational-pole aux_inv MUST fail consistency check");
+    assert!(
+        matches!(err2, ZkAirError::CompositionMismatch { .. }),
+        "expected CompositionMismatch for Q-only FRI cheat, got {err2:?}"
+    );
+
+    // Attack variant 3: Degree-wraparound `T_2(x) += x^{D - N}` on honest trace (where
+    // `X^N * X^{D - N} = X^D = g^D` wraps to degree 0 on the coset!). Dual-term batching
+    // `(beta_lo + beta_hi * X^N) * T_c(X)` catches this via the unshifted `beta_lo` term!
+    let mut wrap_lde_rows = Vec::with_capacity(d);
+    let mut honest_lde_cols: Vec<Vec<Goldilocks>> = Vec::with_capacity(width);
+    for col_idx in 0..width {
+        let col: Vec<Goldilocks> = honest.rows.iter().map(|r| r[col_idx]).collect();
+        honest_lde_cols.push(coset_lde(&col, blowup).unwrap());
+    }
+    let mut xw = shift;
+    for j in 0..d {
+        let wrap_term = xw.pow((d - n) as u64);
+        honest_lde_cols[2][j] = honest_lde_cols[2][j].add(wrap_term);
+        xw = xw.mul(omega_d);
+    }
+    for j in 0..d {
+        let mut r = Vec::with_capacity(width);
+        for col in &honest_lde_cols {
+            r.push(col[j]);
+        }
+        wrap_lde_rows.push(r);
+    }
+    let wrap_proof = zk_prove_from_lde_rows(&LdeRowsProofInput {
+        prog: &air,
+        trace_len: n,
+        lde_rows: &wrap_lde_rows,
+        public_inputs: &honest.public_inputs,
+        initial_mem: &honest.initial_mem,
+        public_output: honest.public_output,
+        final_mem: &honest.final_mem,
+        params: &params,
+        cheat_q_only_fri_layer0: false,
+    })
+    .unwrap();
+    let err3 = zk_verify(&air, &wrap_proof)
+        .expect_err("degree-wraparound x^{D-N} trace column MUST fail FRI");
+    assert!(
+        matches!(err3, ZkAirError::FriFinalPolyMismatch { .. }),
+        "expected FriFinalPolyMismatch for degree-wraparound attack, got {err3:?}"
+    );
+}
+
+/// P0 #2(a) Regression Test: `sub 0, 1`, `mul 2^32, 2^32`, and `add (p-1), 1` MUST fail closed
+/// with `ArithmeticDomainOverflow` instead of silently diverging between `mod 2^64` and `mod p`!
+#[test]
+fn zk_air_rejects_sub_underflow_and_mul_overflow_fail_closed() {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    const SUB_NSSA: &str = r#"
+fn test_sub(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
+  %r = i64.sub %a, %b
+  ret %r
+}
+"#;
+    const MUL_NSSA: &str = r#"
+fn test_mul(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
+  %r = i64.mul %a, %b
+  ret %r
+}
+"#;
+    const ADD_NSSA: &str = r#"
+fn test_add(%a: i64, %b: i64, %c: i64, %d: i64) -> i64 {
+  %r = i64.add %a, %b
+  ret %r
+}
+"#;
+    let params = ZkAirSoundnessParams::new(8, 16).unwrap();
+
+    // 1. `sub 0, 1`: StoreWorld wraps to u64::MAX, Goldilocks would yield p - 1 -> MUST fail closed!
+    let parsed_sub = parse_store_world_ssa(SUB_NSSA, &reg).unwrap();
+    let air_sub = compile_nssa_to_air(&parsed_sub).unwrap();
+    let mut mem = BTreeMap::new();
+    assert_eq!(
+        eval_store_world_ssa(&parsed_sub, [0, 1, 0, 0], &mut mem).unwrap(),
+        u64::MAX
+    );
+    let err_sub = zk_prove(&air_sub, &[0, 1, 0, 0], &[], &params, DEFAULT_MAX_TRACE_STEPS)
+        .expect_err("sub 0, 1 must fail closed");
+    assert!(
+        matches!(err_sub, ZkAirError::ArithmeticDomainOverflow { ref op, .. } if op == "sub"),
+        "expected ArithmeticDomainOverflow(sub), got {err_sub:?}"
+    );
+    assert_eq!(err_sub.code(), "E_ZKAIR_ARITH_DOMAIN_OVERFLOW");
+
+    // 2. `mul 2^32, 2^32`: StoreWorld wraps to 0, Goldilocks would yield 2^32 - 1 -> MUST fail closed!
+    let parsed_mul = parse_store_world_ssa(MUL_NSSA, &reg).unwrap();
+    let air_mul = compile_nssa_to_air(&parsed_mul).unwrap();
+    let two32 = 1u64 << 32;
+    assert_eq!(
+        eval_store_world_ssa(&parsed_mul, [two32, two32, 0, 0], &mut mem).unwrap(),
+        0
+    );
+    let err_mul = zk_prove(
+        &air_mul,
+        &[two32, two32, 0, 0],
+        &[],
+        &params,
+        DEFAULT_MAX_TRACE_STEPS,
+    )
+    .expect_err("mul 2^32, 2^32 must fail closed");
+    assert!(
+        matches!(err_mul, ZkAirError::ArithmeticDomainOverflow { ref op, .. } if op == "mul"),
+        "expected ArithmeticDomainOverflow(mul), got {err_mul:?}"
+    );
+
+    // 3. `add (GOLDILOCKS_P - 1), 1`: wraps mod p to 0 vs mod 2^64 to GOLDILOCKS_P -> MUST fail closed!
+    let parsed_add = parse_store_world_ssa(ADD_NSSA, &reg).unwrap();
+    let air_add = compile_nssa_to_air(&parsed_add).unwrap();
+    let err_add = zk_prove(
+        &air_add,
+        &[GOLDILOCKS_P - 1, 1, 0, 0],
+        &[],
+        &params,
+        DEFAULT_MAX_TRACE_STEPS,
+    )
+    .expect_err("add (p-1), 1 must fail closed");
+    assert!(
+        matches!(err_add, ZkAirError::ArithmeticDomainOverflow { ref op, .. } if op == "add"),
+        "expected ArithmeticDomainOverflow(add), got {err_add:?}"
+    );
+}
+
+/// P0 #2(b) Regression Test: slots mutated inside `IfNz` or `ForLoop` MUST be invalidated from
+/// `const_slots` (never silently restoring pre-branch constants or assuming loop-carried invariance!).
+#[test]
+fn zk_air_invalidates_mutated_const_slots_in_ifnz_and_forloop() {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+    // 1. Slot mutated inside `IfNz` then used as memory offset -> MUST fail closed (dynamic offset)
+    const IFNZ_MUT_CONST_NSSA: &str = r#"
+@pre writable_const 0 64
+fn ifnz_mut_off(buf.u8 %buf, %cond: i64, %c: i64, %d: i64) -> i64 {
+  let mut %off = const 0
+  if %cond {
+    %off = const 8
+  } else {
+  }
+  %v = buf.load.u64 %buf, %off
+  ret %v
+}
+"#;
+    let p1 = parse_store_world_ssa(IFNZ_MUT_CONST_NSSA, &reg).unwrap();
+    let e1 = compile_nssa_to_air(&p1).expect_err("mutated IfNz offset MUST fail closed");
+    assert!(
+        matches!(e1, ZkAirError::UnsupportedNssaConstruct(_)),
+        "got {e1:?}"
+    );
+
+    // 2. Slot mutated inside `ForLoop` body AFTER being read as offset -> MUST fail closed (loop-carried!)
+    const FORLOOP_BACKEDGE_MUT_NSSA: &str = r#"
+@pre writable_const 0 64
+fn loop_mut_off(buf.u8 %buf, %n: i64, %c: i64, %d: i64) -> i64 {
+  let mut %off = const 0
+  %step = const 8
+  let mut %acc = const 0
+  for %i in 0..%n {
+    %v = buf.load.u64 %buf, %off
+    %acc = i64.add %acc, %v
+    %off = i64.add %off, %step
+  }
+  ret %acc
+}
+"#;
+    let p2 = parse_store_world_ssa(FORLOOP_BACKEDGE_MUT_NSSA, &reg).unwrap();
+    let e2 = compile_nssa_to_air(&p2).expect_err("loop-carried mutated offset MUST fail closed");
+    assert!(
+        matches!(e2, ZkAirError::UnsupportedNssaConstruct(_)),
+        "got {e2:?}"
+    );
+
+    // 3. Slot set to a constant inside `ForLoop` then used after loop -> MUST fail closed (0-trip safety!)
+    const FORLOOP_POST_MUT_NSSA: &str = r#"
+@pre writable_const 0 64
+fn loop_post_off(buf.u8 %buf, %n: i64, %c: i64, %d: i64) -> i64 {
+  let mut %off = const 0
+  for %i in 0..%n {
+    %off = const 8
+  }
+  %v = buf.load.u64 %buf, %off
+  ret %v
+}
+"#;
+    let p3 = parse_store_world_ssa(FORLOOP_POST_MUT_NSSA, &reg).unwrap();
+    let e3 = compile_nssa_to_air(&p3).expect_err("post-loop mutated offset MUST fail closed");
+    assert!(
+        matches!(e3, ZkAirError::UnsupportedNssaConstruct(_)),
+        "got {e3:?}"
+    );
+}
+
+/// P0 #3 Regression Test: `buf0[128]` MUST fail closed with `BufferOffsetOutOfBounds` instead of
+/// silently aliasing `buf1[0]` via `saturating_add`!
+#[test]
+fn zk_air_rejects_cross_buffer_aliasing_and_mutated_base() {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+
+    // 1. `buf0[128]` (cell 16 == CELLS_PER_BUFFER) would previously alias `buf1[0]`!
+    const BUF_ALIAS_NSSA: &str = r#"
+@pre writable_const 0 256
+@pre writable_const 1 64
+fn buf_alias(buf.u8 %buf0, buf.u8 %buf1, %c: i64, %d: i64) -> i64 {
+  %off128 = const 128
+  %off0 = const 0
+  %val = const 77
+  buf.store.u64 %buf0, %off128, %val
+  %read = buf.load.u64 %buf1, %off0
+  ret %read
+}
+"#;
+    let p_alias = parse_store_world_ssa(BUF_ALIAS_NSSA, &reg).unwrap();
+    let e_alias = compile_nssa_to_air(&p_alias).expect_err("buf0[128] MUST fail closed");
+    assert!(
+        matches!(
+            e_alias,
+            ZkAirError::BufferOffsetOutOfBounds {
+                base: 0,
+                byte_offset: 128,
+                cells_per_buffer,
+                ..
+            } if cells_per_buffer == CELLS_PER_BUFFER
+        ),
+        "expected BufferOffsetOutOfBounds(base=0, byte_offset=128), got {e_alias:?}"
+    );
+    assert_eq!(e_alias.code(), "E_ZKAIR_BUFFER_OOB");
+
+    // 2. Unaligned offset `buf0[4]` -> BufferOffsetOutOfBounds
+    const BUF_UNALIGNED_NSSA: &str = r#"
+@pre writable_const 0 64
+fn buf_unaligned(buf.u8 %buf0, %b: i64, %c: i64, %d: i64) -> i64 {
+  %off4 = const 4
+  %v = buf.load.u64 %buf0, %off4
+  ret %v
+}
+"#;
+    let p_unaligned = parse_store_world_ssa(BUF_UNALIGNED_NSSA, &reg).unwrap();
+    let e_unaligned = compile_nssa_to_air(&p_unaligned).expect_err("unaligned offset must fail");
+    assert!(
+        matches!(
+            e_unaligned,
+            ZkAirError::BufferOffsetOutOfBounds { byte_offset: 4, .. }
+        ),
+        "got {e_unaligned:?}"
+    );
+}
+
+/// P1 #4 Regression Test: `zk_verify` and `validate_air_program` MUST reject malformed
+/// deserialized `AirProgram`s without panicking, reject inflated soundness claims, and reject
+/// duplicate FRI query indices.
+#[test]
+fn zk_air_rejects_invalid_deserialized_air_program_and_forged_soundness() {
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed_fib = parse_store_world_ssa(FIB_LOOP_NSSA, &reg).unwrap();
+    let air_fib = compile_nssa_to_air(&parsed_fib).unwrap();
+    let params = ZkAirSoundnessParams::new(8, 16).unwrap();
+    let proof = zk_prove(&air_fib, &[4, 1, 1, 0], &[], &params, DEFAULT_MAX_TRACE_STEPS).unwrap();
+    zk_verify(&air_fib, &proof).expect("valid baseline proof");
+
+    // 1. Out-of-bounds `ret_slot` in deserialized AirProgram -> InvalidAirProgram (no panic!)
+    {
+        let mut bad_prog: AirProgram =
+            serde_json::from_str(&serde_json::to_string(&air_fib).unwrap()).unwrap();
+        bad_prog.ret_slot = bad_prog.num_regs + 5;
+        bad_prog.program_blake3 = bad_prog.recompute_program_blake3();
+        assert!(matches!(
+            validate_air_program(&bad_prog),
+            Err(ZkAirError::InvalidAirProgram(_))
+        ));
+        let err = zk_verify(&bad_prog, &proof).expect_err("invalid ret_slot must fail");
+        assert!(matches!(err, ZkAirError::InvalidAirProgram(_)), "got {err:?}");
+    }
+
+    // 2. Non-Halt instruction at `halt_pc` -> InvalidAirProgram
+    {
+        let mut bad_prog = air_fib.clone();
+        bad_prog.instrs[bad_prog.halt_pc] = AirInstr::Jump { target_pc: 0 };
+        bad_prog.program_blake3 = bad_prog.recompute_program_blake3();
+        let err = zk_verify(&bad_prog, &proof).expect_err("non-halt halt_pc must fail");
+        assert!(matches!(err, ZkAirError::InvalidAirProgram(_)), "got {err:?}");
+    }
+
+    // 3. Non-canonical `SetConst` immediate `>= GOLDILOCKS_P` -> FieldElementOutOfRange
+    {
+        let mut bad_prog = air_fib.clone();
+        bad_prog.instrs[0] = AirInstr::SetConst {
+            dst: 0,
+            imm: GOLDILOCKS_P,
+        };
+        bad_prog.program_blake3 = bad_prog.recompute_program_blake3();
+        let err = zk_verify(&bad_prog, &proof).expect_err("non-canonical imm must fail");
+        assert!(
+            matches!(
+                err,
+                ZkAirError::FieldElementOutOfRange {
+                    value: GOLDILOCKS_P
+                }
+            ),
+            "got {err:?}"
+        );
+    }
+
+    // 4. Forged / inflated `conjectured_soundness_bits = 64` -> InvalidSoundnessParams
+    {
+        let mut bad_proof = proof.clone();
+        bad_proof.soundness_params.schwartz_zippel_domain_loss_bits = 0;
+        bad_proof.soundness_params.conjectured_soundness_bits = 64;
+        let err = zk_verify(&air_fib, &bad_proof).expect_err("inflated soundness must fail");
+        assert!(
+            matches!(err, ZkAirError::InvalidSoundnessParams(_)),
+            "got {err:?}"
         );
     }
 }

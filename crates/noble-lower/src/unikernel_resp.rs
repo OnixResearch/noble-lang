@@ -163,8 +163,9 @@ void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn);
 #endif
 
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
-/* Registers verified `pvh_tcp_arp_tx` call-counter callback so INFO reports live
- * `noble_verified_tcp_arp_tx_calls` when compiled with -DNOBLE_VERIFIED_TCP_ARP_TX. */
+/* Registers StoreWorld `.nssa` `pvh_tcp_arp_tx` call-counter callback (pending Option-B PVH
+ * bundle wiring in `unikernel.rs`) so INFO reports live `noble_nssa_tcp_arp_tx_calls` when
+ * compiled with -DNOBLE_VERIFIED_TCP_ARP_TX. */
 void noble_resp_set_tcp_arp_tx_counter_fn(noble_u64_counter_fn fn);
 #endif
 
@@ -1365,7 +1366,7 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
 #endif
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
         if (g_tcp_arp_tx_counter_fn != (noble_u64_counter_fn)0) {
-            (void)rw_write_cstr(&w, "\r\nnoble_verified_tcp_arp_tx_calls:");
+            (void)rw_write_cstr(&w, "\r\nnoble_nssa_tcp_arp_tx_calls:");
             (void)rw_write_u64(&w, g_tcp_arp_tx_counter_fn());
         }
 #endif

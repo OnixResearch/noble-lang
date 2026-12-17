@@ -2,6 +2,26 @@
   Noble v2.0 Track 5 (Pillar #4): Formal Goldilocks Field & `.nssa` ZK-AIR Semantics
   (`verification/gpu-lower/proofs/NobleZkAirSem.lean`).
 
+  ## Honest Scope & Trust Boundary
+  - **Proved inside this Lean 4.35 module (4-kernel verified):**
+    1. Primality of the Goldilocks modulus `p = 2^64 - 2^32 + 1` (`goldilocksP_prime`) and
+       complete field laws (`gfMul_inv`, `gfMul_eq_zero_iff`, `gfBool_iff`).
+    2. Finite-row algebraic AIR soundness (`air_valid_implies_exec_matches`): ANY finite
+       trace satisfying selector algebra, step transitions, initial `(pc, regs, mem)` boundary,
+       final `(haltPc, outVal, finalMem)` boundary, AND `prog[haltPc]? = some (.halt retSlot)`
+       faithfully matches `execSteps` on `(pc, retSlot, finalMem)`.
+    3. Finite-row AIR completeness (`exec_implies_air_valid`).
+    4. Exact `.nssa` (`mod 2^64`) <-> Goldilocks AIR (`mod p`) semantic equivalence under the
+       non-wrapping integer arithmetic domain precondition (`nssa_no_wrap_refines_zk_air`),
+       matching `AirArithmeticDomain::GoldilocksExactNonWrapping` in `zk_air_emit.rs`, together
+       with constructive divergence counterexamples for wrapping `sub 0 1` and `mul 2^32 2^32`.
+  - **Explicitly OUTSIDE this algebraic row-AIR theorem:**
+    Polynomial low-degree extensions (NTT / coset LDE), batched trace+composition FRI proximity
+    soundness, BLAKE3 Merkle commitment binding, and Fiat-Shamir random-oracle soundness in
+    `crates/noble-lower/src/zk_air_emit.rs` are NOT mechanized in Lean (cryptographic soundness
+    is bounded by 64-bit base-field Schwartz-Zippel minus `ceil(log2(M))` domain loss, and the
+    STARK backend is transparent / non-zero-knowledge).
+
   Pure Lean 4.35 (`Init` only; 0 `sorry`, 0 `axiom`, 0 `native_decide`, 0 `bv_decide`;
   `#print axioms` ⊆ `["propext", "Classical.choice", "Quot.sound"]`).
   Verified by Lean 4.35 + `nanoda_bin` (strict 8 MiB stack) + `con-ron --verified --jobs=1`
@@ -928,9 +948,13 @@ def airTransitionValid (prog : List ZkAirInstr) (numRegs memCells : Nat)
   nxt.mem.length = memCells ∧
   ∀ k (hk : k < prog.length), airInstrTransition numRegs memCells k (prog[k]'hk) cur nxt
 
-/-- Complete AIR trace validity: non-empty, initial/final boundaries, selectors, transitions. -/
+/-- Complete AIR trace validity: halting instruction binding (`prog[haltPc]? = some (.halt retSlot)`),
+    non-empty trace, initial `(pc, step, regs, mem)` boundary, selectors, transitions, and final
+    `(haltPc, outVal, finalMem)` boundary. -/
 def airTraceValid (prog : List ZkAirInstr) (initSt : ZkAirMachineState)
-    (outVal : ZkGoldilocks) (retSlot haltPc : Nat) (trace : List ZkAirRow) : Prop :=
+    (outVal : ZkGoldilocks) (finalMem : List ZkGoldilocks) (retSlot haltPc : Nat)
+    (trace : List ZkAirRow) : Prop :=
+  prog[haltPc]? = some (.halt retSlot) ∧
   ∃ (hne : 0 < trace.length),
     let r0 := trace[0]'hne
     let rLast := trace[trace.length - 1]'(Nat.sub_lt hne (by decide))
@@ -946,7 +970,8 @@ def airTraceValid (prog : List ZkAirInstr) (initSt : ZkAirMachineState)
       airTransitionValid prog initSt.regs.length initSt.mem.length
         (trace[i]'(Nat.lt_of_succ_lt hi)) (trace[i + 1]'hi)) ∧
     rLast.pc = gfOfNat haltPc ∧
-    getSlot rLast.regs retSlot = outVal
+    getSlot rLast.regs retSlot = outVal ∧
+    rLast.mem = finalMem
 
 -- ============================================================================
 -- Section 5: Selector Algebra Lemmas
@@ -1422,21 +1447,29 @@ private theorem airTrace_prefix_sound (prog : List ZkAirInstr)
     exact ⟨st', hexec', hrlen', hmlen', hmatch'⟩
 
 /-- **AIR Soundness Theorem (`air_valid_implies_exec_matches`)**:
-    ANY execution trace satisfying the Goldilocks AIR selector, boundary, and polynomial
-    transition constraints computes the exact `.nssa` step-machine semantics, terminates at
-    `haltPc`, and produces the exact claimed public output `outVal`! -/
+    ANY execution trace satisfying the Goldilocks AIR selector, initial/final `(regs, mem)`
+    boundary, halting instruction binding (`prog[haltPc]? = some (.halt retSlot)`), and
+    polynomial transition constraints computes the exact `.nssa` Goldilocks step-machine
+    semantics, terminates at `haltPc`, and produces the exact claimed `outVal` and `finalMem`! -/
 theorem air_valid_implies_exec_matches (prog : List ZkAirInstr)
-    (initSt : ZkAirMachineState) (outVal : ZkGoldilocks) (retSlot haltPc : Nat)
-    (trace : List ZkAirRow)
+    (initSt : ZkAirMachineState) (outVal : ZkGoldilocks) (finalMem : List ZkGoldilocks)
+    (retSlot haltPc : Nat) (trace : List ZkAirRow)
     (hwf : progWellFormed prog initSt.regs.length initSt.mem.length)
     (hinit_pc : initSt.pc < prog.length)
-    (hhalt_lt : haltPc < prog.length)
-    (hvalid : airTraceValid prog initSt outVal retSlot haltPc trace) :
+    (hvalid : airTraceValid prog initSt outVal finalMem retSlot haltPc trace) :
+    prog[haltPc]? = some (.halt retSlot) ∧
     ∃ finalSt,
       execSteps prog (trace.length - 1) initSt = some finalSt ∧
       finalSt.pc = haltPc ∧
-      getSlot finalSt.regs retSlot = outVal := by
-  rcases hvalid with ⟨hne, hr0_pc, _, hr0_regs, hr0_mem, hsels, htrans, hlast_pc, hlast_out⟩
+      getSlot finalSt.regs retSlot = outVal ∧
+      finalSt.mem = finalMem := by
+  rcases hvalid with ⟨hhalt_instr, hne, hr0_pc, _, hr0_regs, hr0_mem, hsels, htrans, hlast_pc, hlast_out, hlast_mem⟩
+  have hhalt_lt : haltPc < prog.length := by
+    by_cases hlt : haltPc < prog.length
+    · exact hlt
+    · have hnone : prog[haltPc]? = none := List.getElem?_eq_none (Nat.le_of_not_lt hlt)
+      rw [hnone] at hhalt_instr
+      cases hhalt_instr
   have hinit_match : rowMatchesState prog.length initSt (trace[0]'hne) :=
     ⟨hinit_pc, hr0_pc, hr0_regs, hr0_mem⟩
   have hlast_idx : trace.length - 1 < trace.length := Nat.sub_lt hne (by decide)
@@ -1451,7 +1484,9 @@ theorem air_valid_implies_exec_matches (prog : List ZkAirInstr)
     exact hv
   have hout_eq : getSlot finalSt.regs retSlot = outVal := by
     rw [← hmatch_last.2.2.1]; exact hlast_out
-  exact ⟨finalSt, hexec, hpc_eq, hout_eq⟩
+  have hmem_eq : finalSt.mem = finalMem := by
+    rw [← hmatch_last.2.2.2]; exact hlast_mem
+  exact ⟨hhalt_instr, finalSt, hexec, hpc_eq, hout_eq, hmem_eq⟩
 
 -- ============================================================================
 -- Section 7: Trace Generator & Completeness (`exec_implies_air_valid`)
@@ -1831,16 +1866,17 @@ private theorem genAirTraceAux_spec (prog : List ZkAirInstr) :
           exact ht
 
 /-- **AIR Completeness Theorem (`exec_implies_air_valid`)**:
-    Every well-formed `.nssa` step-machine execution producing `finalSt` in `n` steps generates
-    a valid AIR trace `genAirTrace prog initSt n` satisfying ALL selector, boundary, and
-    polynomial transition constraints! -/
+    Every well-formed `.nssa` step-machine execution producing `finalSt` in `n` steps at a valid
+    `halt` instruction generates a valid AIR trace `genAirTrace prog initSt n` satisfying ALL
+    selector, initial/final `(regs, mem)` boundary, and polynomial transition constraints! -/
 theorem exec_implies_air_valid (prog : List ZkAirInstr)
     (initSt finalSt : ZkAirMachineState) (n retSlot haltPc : Nat)
     (hwf : progWellFormed prog initSt.regs.length initSt.mem.length)
     (hinit_pc : initSt.pc < prog.length)
     (hexec : execSteps prog n initSt = some finalSt)
-    (hhalt : finalSt.pc = haltPc) :
-    airTraceValid prog initSt (getSlot finalSt.regs retSlot) retSlot haltPc
+    (hhalt : finalSt.pc = haltPc)
+    (hhalt_instr : prog[haltPc]? = some (.halt retSlot)) :
+    airTraceValid prog initSt (getSlot finalSt.regs retSlot) finalSt.mem retSlot haltPc
       (genAirTrace prog initSt n) := by
   unfold genAirTrace
   rcases genAirTraceAux_spec prog n 0 initSt finalSt hwf hinit_pc hexec with
@@ -1858,13 +1894,273 @@ theorem exec_implies_air_valid (prog : List ZkAirInstr)
       simp only [hidx]
     rw [hcongr]
     exact hlast
-  refine ⟨hne, ?_, ?_, ?_, ?_, hsels, htrans, ?_, ?_⟩
+  refine ⟨hhalt_instr, hne, ?_, ?_, ?_, ?_, hsels, htrans, ?_, ?_, ?_⟩
   · rw [hhead]; rfl
   · rw [hhead]; rfl
   · rw [hhead]; rfl
   · rw [hhead]; rfl
   · rw [hlast', ← hhalt]; rfl
   · rw [hlast']; rfl
+  · rw [hlast']; rfl
+
+-- ============================================================================
+-- Section 7B: Exact `.nssa` (`mod 2^64`) <-> Goldilocks AIR Refinement
+--             Under `GoldilocksExactNonWrapping` (`nssa_no_wrap_refines_zk_air`)
+-- ============================================================================
+
+/-- 64-bit unsigned machine word modulus `2^64`. -/
+def u64Mod : Nat := 2 ^ 64
+
+theorem goldilocksP_lt_u64Mod : goldilocksP < u64Mod := by decide
+
+def u64Add (a b : Nat) : Nat := (a + b) % u64Mod
+def u64Sub (a b : Nat) : Nat := (a + (u64Mod - b % u64Mod)) % u64Mod
+def u64Mul (a b : Nat) : Nat := (a * b) % u64Mod
+
+/-- Concrete 64-bit unsigned (`mod 2^64`) `.nssa` step-machine state. -/
+structure NssaU64State where
+  pc : Nat
+  regs : List Nat
+  mem : List Nat
+  deriving DecidableEq
+
+def getU64Slot (xs : List Nat) (i : Nat) : Nat :=
+  xs.getD i 0
+
+def setU64Slot (xs : List Nat) (i : Nat) (v : Nat) : List Nat :=
+  xs.set i v
+
+/-- Lift a canonical `ZkAirMachineState` (values `< goldilocksP < 2^64`) into `NssaU64State`. -/
+def stateToU64 (st : ZkAirMachineState) : NssaU64State :=
+  { pc := st.pc, regs := st.regs.map ZkGoldilocks.val, mem := st.mem.map ZkGoldilocks.val }
+
+private theorem getU64Slot_map (xs : List ZkGoldilocks) (i : Nat) :
+    getU64Slot (xs.map ZkGoldilocks.val) i = (getSlot xs i).val := by
+  unfold getU64Slot getSlot
+  simp only [List.getD_eq_getElem?_getD, List.getElem?_map]
+  cases xs[i]? with
+  | none => rfl
+  | some v => rfl
+
+private theorem setU64Slot_map (xs : List ZkGoldilocks) (i : Nat) (v : ZkGoldilocks) :
+    setU64Slot (xs.map ZkGoldilocks.val) i v.val = (setSlot xs i v).map ZkGoldilocks.val := by
+  unfold setU64Slot setSlot
+  rw [List.map_set]
+
+/-- Single-step `.nssa` operational semantics under exact 64-bit wrapping arithmetic (`mod 2^64`). -/
+def stepExecU64 (prog : List ZkAirInstr) (st : NssaU64State) : Option NssaU64State :=
+  match prog[st.pc]? with
+  | none => none
+  | some ins =>
+    match ins with
+    | .setConst dst imm =>
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst imm.val }
+    | .copy dst src =>
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst (getU64Slot st.regs src) }
+    | .add dst lhs rhs =>
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst (u64Add (getU64Slot st.regs lhs) (getU64Slot st.regs rhs)) }
+    | .sub dst lhs rhs =>
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst (u64Sub (getU64Slot st.regs lhs) (getU64Slot st.regs rhs)) }
+    | .mul dst lhs rhs =>
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst (u64Mul (getU64Slot st.regs lhs) (getU64Slot st.regs rhs)) }
+    | .eq dst lhs rhs =>
+      let res := if getU64Slot st.regs lhs = getU64Slot st.regs rhs then 1 else 0
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst res }
+    | .ne dst lhs rhs =>
+      let res := if getU64Slot st.regs lhs = getU64Slot st.regs rhs then 0 else 1
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst res }
+    | .memLoad dst cell =>
+      some { st with pc := st.pc + 1, regs := setU64Slot st.regs dst (getU64Slot st.mem cell) }
+    | .memStore cell src =>
+      some { st with pc := st.pc + 1, mem := setU64Slot st.mem cell (getU64Slot st.regs src) }
+    | .jumpIfZero cond targetPc =>
+      let nextPc := if getU64Slot st.regs cond = 0 then targetPc else st.pc + 1
+      some { st with pc := nextPc }
+    | .jump targetPc =>
+      some { st with pc := targetPc }
+    | .halt _ =>
+      some st
+
+/-- Multi-step `.nssa` (`mod 2^64`) operational semantics. -/
+def execStepsU64 (prog : List ZkAirInstr) : Nat → NssaU64State → Option NssaU64State
+  | 0, st => some st
+  | n + 1, st =>
+    match stepExecU64 prog st with
+    | none => none
+    | some st' => execStepsU64 prog n st'
+
+/-- Non-wrapping Goldilocks arithmetic domain precondition on a single step
+    (1:1 with `AirArithmeticDomain::GoldilocksExactNonWrapping` in `zk_air_emit.rs`). -/
+def stepNoWrap (prog : List ZkAirInstr) (st : ZkAirMachineState) : Prop :=
+  match prog[st.pc]? with
+  | some (.add _ lhs rhs) => (getSlot st.regs lhs).val + (getSlot st.regs rhs).val < goldilocksP
+  | some (.sub _ lhs rhs) => (getSlot st.regs rhs).val ≤ (getSlot st.regs lhs).val
+  | some (.mul _ lhs rhs) => (getSlot st.regs lhs).val * (getSlot st.regs rhs).val < goldilocksP
+  | _ => True
+
+/-- Multi-step non-wrapping domain predicate across `n` transitions starting from `initSt`. -/
+def execNoWrap (prog : List ZkAirInstr) : Nat → ZkAirMachineState → Prop
+  | 0, _ => True
+  | n + 1, st =>
+    stepNoWrap prog st ∧
+    match stepExec prog st with
+    | none => True
+    | some st' => execNoWrap prog n st'
+
+private theorem u64Add_eq_gfAdd_no_wrap (a b : ZkGoldilocks)
+    (h : a.val + b.val < goldilocksP) :
+    u64Add a.val b.val = (gfAdd a b).val := by
+  change (a.val + b.val) % u64Mod = (a.val + b.val) % goldilocksP
+  have hlt64 : a.val + b.val < u64Mod := Nat.lt_trans h goldilocksP_lt_u64Mod
+  rw [Nat.mod_eq_of_lt hlt64, Nat.mod_eq_of_lt h]
+
+private theorem u64Sub_eq_gfSub_no_wrap (a b : ZkGoldilocks)
+    (h : b.val ≤ a.val) :
+    u64Sub a.val b.val = (gfSub a b).val := by
+  change (a.val + (u64Mod - b.val % u64Mod)) % u64Mod = (a.val + (goldilocksP - b.val)) % goldilocksP
+  have hb64 : b.val < u64Mod := Nat.lt_trans b.lt_p goldilocksP_lt_u64Mod
+  have ha64 : a.val < u64Mod := Nat.lt_trans a.lt_p goldilocksP_lt_u64Mod
+  have hdiff_p : a.val - b.val < goldilocksP := by have := a.lt_p; omega
+  have hdiff_64 : a.val - b.val < u64Mod := Nat.lt_trans hdiff_p goldilocksP_lt_u64Mod
+  rw [Nat.mod_eq_of_lt hb64]
+  have heq64 : a.val + (u64Mod - b.val) = (a.val - b.val) + u64Mod := by omega
+  have heqp : a.val + (goldilocksP - b.val) = (a.val - b.val) + goldilocksP := by have := b.lt_p; omega
+  rw [heq64, Nat.add_mod_right, Nat.mod_eq_of_lt hdiff_64,
+      heqp, Nat.add_mod_right, Nat.mod_eq_of_lt hdiff_p]
+
+private theorem u64Mul_eq_gfMul_no_wrap (a b : ZkGoldilocks)
+    (h : a.val * b.val < goldilocksP) :
+    u64Mul a.val b.val = (gfMul a b).val := by
+  change (a.val * b.val) % u64Mod = (a.val * b.val) % goldilocksP
+  have hlt64 : a.val * b.val < u64Mod := Nat.lt_trans h goldilocksP_lt_u64Mod
+  rw [Nat.mod_eq_of_lt hlt64, Nat.mod_eq_of_lt h]
+
+/-- Single-step refinement: under `stepNoWrap`, `stepExecU64` (`mod 2^64`) agrees 100% with
+    `stepExec` (`mod goldilocksP`). -/
+theorem stepExec_no_wrap_eq_u64 (prog : List ZkAirInstr) (st st' : ZkAirMachineState)
+    (hnw : stepNoWrap prog st) (hstep : stepExec prog st = some st') :
+    stepExecU64 prog (stateToU64 st) = some (stateToU64 st') := by
+  unfold stepExec at hstep
+  unfold stepExecU64 stateToU64
+  unfold stepNoWrap at hnw
+  cases hget : prog[st.pc]? with
+  | none => rw [hget] at hstep; cases hstep
+  | some ins =>
+    rw [hget] at hstep hnw
+    cases ins with
+    | setConst dst imm =>
+      cases hstep
+      simp only [setU64Slot_map]
+    | copy dst src =>
+      cases hstep
+      simp only [getU64Slot_map, setU64Slot_map]
+    | add dst lhs rhs =>
+      cases hstep
+      simp only [getU64Slot_map, u64Add_eq_gfAdd_no_wrap _ _ hnw, setU64Slot_map]
+    | sub dst lhs rhs =>
+      cases hstep
+      simp only [getU64Slot_map, u64Sub_eq_gfSub_no_wrap _ _ hnw, setU64Slot_map]
+    | mul dst lhs rhs =>
+      cases hstep
+      simp only [getU64Slot_map, u64Mul_eq_gfMul_no_wrap _ _ hnw, setU64Slot_map]
+    | eq dst lhs rhs =>
+      cases hstep
+      simp only [getU64Slot_map]
+      by_cases heq : getSlot st.regs lhs = getSlot st.regs rhs
+      · simp only [heq, ↓reduceIte]
+        have h1 : (1 : Nat) = gfOne.val := rfl
+        rw [h1, setU64Slot_map]
+      · have hv : (getSlot st.regs lhs).val ≠ (getSlot st.regs rhs).val :=
+          fun h => heq (ZkGoldilocks.ext h)
+        simp only [heq, hv, ↓reduceIte]
+        have h0 : (0 : Nat) = gfZero.val := rfl
+        rw [h0, setU64Slot_map]
+    | ne dst lhs rhs =>
+      cases hstep
+      simp only [getU64Slot_map]
+      by_cases heq : getSlot st.regs lhs = getSlot st.regs rhs
+      · simp only [heq, ↓reduceIte]
+        have h0 : (0 : Nat) = gfZero.val := rfl
+        rw [h0, setU64Slot_map]
+      · have hv : (getSlot st.regs lhs).val ≠ (getSlot st.regs rhs).val :=
+          fun h => heq (ZkGoldilocks.ext h)
+        simp only [heq, hv, ↓reduceIte]
+        have h1 : (1 : Nat) = gfOne.val := rfl
+        rw [h1, setU64Slot_map]
+    | memLoad dst cell =>
+      cases hstep
+      simp only [getU64Slot_map, setU64Slot_map]
+    | memStore cell src =>
+      cases hstep
+      simp only [getU64Slot_map, setU64Slot_map]
+    | jumpIfZero cond targetPc =>
+      cases hstep
+      simp only [getU64Slot_map]
+      by_cases hc : getSlot st.regs cond = gfZero
+      · simp only [hc, gfZero, ↓reduceIte]
+      · have hv : (getSlot st.regs cond).val ≠ 0 := fun h => hc (ZkGoldilocks.ext h)
+        simp only [hv, hc, ↓reduceIte]
+    | jump targetPc =>
+      cases hstep; rfl
+    | halt _ =>
+      cases hstep; rfl
+
+/-- Multi-step refinement: under `execNoWrap`, `execStepsU64` (`mod 2^64`) agrees 100% with
+    `execSteps` (`mod goldilocksP`). -/
+theorem execSteps_no_wrap_eq_u64 (prog : List ZkAirInstr) :
+    ∀ n st finalSt,
+      execNoWrap prog n st →
+      execSteps prog n st = some finalSt →
+      execStepsU64 prog n (stateToU64 st) = some (stateToU64 finalSt) := by
+  intro n
+  induction n with
+  | zero =>
+    intro st finalSt _ hexec
+    simp only [execSteps] at hexec
+    cases hexec
+    rfl
+  | succ n ih =>
+    intro st finalSt hnw hexec
+    simp only [execNoWrap] at hnw
+    simp only [execSteps] at hexec
+    cases hstep : stepExec prog st with
+    | none => rw [hstep] at hexec; cases hexec
+    | some mid =>
+      rw [hstep] at hexec hnw
+      have hstep64 := stepExec_no_wrap_eq_u64 prog st mid hnw.1 hstep
+      simp only [execStepsU64, hstep64]
+      exact ih mid finalSt hnw.2 hexec
+
+/-- **Honest End-to-End Algebraic Row-AIR + Non-Wrapping `.nssa` Refinement Theorem
+    (`nssa_no_wrap_refines_zk_air`)**:
+    For ANY finite AIR trace satisfying `airTraceValid` (including `finalMem` and
+    `prog[haltPc]? = some (.halt retSlot)`) on a well-formed program whose execution stays within
+    the `GoldilocksExactNonWrapping` domain (`execNoWrap`), the exact 64-bit unsigned `.nssa`
+    semantics (`execStepsU64`, `mod 2^64`) halts at `haltPc` with the EXACT same output value
+    `outVal.val` and final memory `finalMem.map ZkGoldilocks.val`.
+
+    Explicit boundary: FRI low-degree testing, Merkle commitments, and Fiat-Shamir challenges
+    in `zk_air_emit.rs` are outside this algebraic row-AIR theorem. -/
+theorem nssa_no_wrap_refines_zk_air (prog : List ZkAirInstr)
+    (initSt : ZkAirMachineState) (outVal : ZkGoldilocks) (finalMem : List ZkGoldilocks)
+    (retSlot haltPc : Nat) (trace : List ZkAirRow)
+    (hwf : progWellFormed prog initSt.regs.length initSt.mem.length)
+    (hinit_pc : initSt.pc < prog.length)
+    (hvalid : airTraceValid prog initSt outVal finalMem retSlot haltPc trace)
+    (hnw : execNoWrap prog (trace.length - 1) initSt) :
+    prog[haltPc]? = some (.halt retSlot) ∧
+    ∃ finalSt,
+      execSteps prog (trace.length - 1) initSt = some finalSt ∧
+      execStepsU64 prog (trace.length - 1) (stateToU64 initSt) = some (stateToU64 finalSt) ∧
+      finalSt.pc = haltPc ∧
+      getU64Slot (stateToU64 finalSt).regs retSlot = outVal.val ∧
+      (stateToU64 finalSt).mem = finalMem.map ZkGoldilocks.val := by
+  rcases air_valid_implies_exec_matches prog initSt outVal finalMem retSlot haltPc trace
+      hwf hinit_pc hvalid with ⟨hhalt_instr, finalSt, hexec, hpc, hout, hmem⟩
+  have hexec64 := execSteps_no_wrap_eq_u64 prog (trace.length - 1) initSt finalSt hnw hexec
+  refine ⟨hhalt_instr, finalSt, hexec, hexec64, hpc, ?_, ?_⟩
+  · simp only [stateToU64, getU64Slot_map, hout]
+  · simp only [stateToU64, hmem]
 
 -- ============================================================================
 -- Section 8: Constructive Fail-Closed Negative Counterexamples
@@ -1891,26 +2187,26 @@ theorem sampleProg_wf : progWellFormed sampleProg 3 0 := by
   | 2 => simp [sampleProg, instrWellFormed]
   | k + 3 => simp [sampleProg] at hk; omega
 
-/-- Positive check: honest 2-step execution produces `outVal = 7` and passes `airTraceValid`. -/
+/-- Positive check: honest 2-step execution produces `outVal = 7`, `finalMem = []`, and passes `airTraceValid`. -/
 theorem sampleProg_honest_valid :
-    airTraceValid sampleProg sampleInitSt (gfOfNat 7) 1 2
+    airTraceValid sampleProg sampleInitSt (gfOfNat 7) [] 1 2
       (genAirTrace sampleProg sampleInitSt 2) := by
   have hexec : execSteps sampleProg 2 sampleInitSt =
       some { pc := 2, regs := [gfOfNat 3, gfOfNat 7, gfOfNat 4], mem := [] } := by
     rfl
   exact exec_implies_air_valid sampleProg sampleInitSt
     { pc := 2, regs := [gfOfNat 3, gfOfNat 7, gfOfNat 4], mem := [] }
-    2 1 2 sampleProg_wf (by decide) hexec rfl
+    2 1 2 sampleProg_wf (by decide) hexec rfl rfl
 
 /-- Negative Counterexample #1 (**Forged Output Rejected**):
     NO trace whatsoever (adversarial or otherwise) can satisfy `airTraceValid` for
     `sampleProg` with a forged output `8 ≠ 7` when halting in 2 steps! -/
 theorem neg_forged_output_rejected (trace : List ZkAirRow) (hlen : trace.length = 3) :
-    ¬ airTraceValid sampleProg sampleInitSt (gfOfNat 8) 1 2 trace := by
+    ¬ airTraceValid sampleProg sampleInitSt (gfOfNat 8) [] 1 2 trace := by
   intro hvalid
-  rcases air_valid_implies_exec_matches sampleProg sampleInitSt (gfOfNat 8) 1 2 trace
-      sampleProg_wf (by decide) (by decide) hvalid with
-    ⟨finalSt, hexec, _, hout⟩
+  rcases air_valid_implies_exec_matches sampleProg sampleInitSt (gfOfNat 8) [] 1 2 trace
+      sampleProg_wf (by decide) hvalid with
+    ⟨_, finalSt, hexec, _, hout, _⟩
   rw [hlen] at hexec
   have hexec_true : execSteps sampleProg 2 sampleInitSt =
       some { pc := 2, regs := [gfOfNat 3, gfOfNat 7, gfOfNat 4], mem := [] } := rfl
@@ -1927,11 +2223,11 @@ def skippedStepTrace : List ZkAirRow :=
     mkAirRow sampleProg 1 { pc := 2, regs := [gfOfNat 3, gfOfNat 7, gfOfNat 4], mem := [] } ]
 
 theorem neg_skipped_step_rejected :
-    ¬ airTraceValid sampleProg sampleInitSt (gfOfNat 7) 1 2 skippedStepTrace := by
+    ¬ airTraceValid sampleProg sampleInitSt (gfOfNat 7) [] 1 2 skippedStepTrace := by
   intro hvalid
-  rcases air_valid_implies_exec_matches sampleProg sampleInitSt (gfOfNat 7) 1 2 skippedStepTrace
-      sampleProg_wf (by decide) (by decide) hvalid with
-    ⟨finalSt, hexec, hpc, _⟩
+  rcases air_valid_implies_exec_matches sampleProg sampleInitSt (gfOfNat 7) [] 1 2 skippedStepTrace
+      sampleProg_wf (by decide) hvalid with
+    ⟨_, finalSt, hexec, hpc, _, _⟩
   have hexec1 : execSteps sampleProg 1 sampleInitSt =
       some { pc := 1, regs := [gfOfNat 3, gfZero, gfOfNat 4], mem := [] } := rfl
   change execSteps sampleProg 1 sampleInitSt = some finalSt at hexec
@@ -1960,5 +2256,37 @@ theorem neg_corrupted_state_transition_rejected :
     congrArg ZkGoldilocks.val hval
   revert hv
   decide
+
+/-- Negative Counterexample #4 (**Forged `finalMem` Rejected**):
+    Claiming a forged non-empty `finalMem = [gfOne]` for `sampleProg` (whose true final memory is `[]`)
+    is rejected for ALL traces! -/
+theorem neg_forged_final_mem_rejected (trace : List ZkAirRow) (hlen : trace.length = 3) :
+    ¬ airTraceValid sampleProg sampleInitSt (gfOfNat 7) [gfOne] 1 2 trace := by
+  intro hvalid
+  rcases air_valid_implies_exec_matches sampleProg sampleInitSt (gfOfNat 7) [gfOne] 1 2 trace
+      sampleProg_wf (by decide) hvalid with
+    ⟨_, finalSt, hexec, _, _, hmem⟩
+  rw [hlen] at hexec
+  have hexec_true : execSteps sampleProg 2 sampleInitSt =
+      some { pc := 2, regs := [gfOfNat 3, gfOfNat 7, gfOfNat 4], mem := [] } := rfl
+  rw [hexec_true] at hexec
+  cases hexec
+  cases hmem
+
+/-- Negative Counterexample #5 (**Non-Halt `haltPc` Rejected**):
+    Claiming PC 1 (`add 1 0 2`, NOT `.halt 1`) as `haltPc` is rejected for ALL traces! -/
+theorem neg_non_halt_pc_rejected (trace : List ZkAirRow) :
+    ¬ airTraceValid sampleProg sampleInitSt (gfOfNat 7) [] 1 1 trace := by
+  intro hvalid
+  have h := hvalid.1
+  simp [sampleProg] at h
+
+/-- Negative Counterexample #6 (**Why `stepNoWrap` is Essential — `sub 0 1` & `mul 2^32 2^32` Diverge**):
+    Without `GoldilocksExactNonWrapping`, `u64Sub 0 1 ≠ (gfSub 0 1).val` and
+    `u64Mul (2^32) (2^32) ≠ (gfMul (2^32) (2^32)).val`. -/
+theorem neg_wrap_sub_and_mul_diverge :
+    u64Sub 0 1 ≠ (gfSub gfZero gfOne).val ∧
+    u64Mul (2 ^ 32) (2 ^ 32) ≠ (gfMul (gfOfNat (2 ^ 32)) (gfOfNat (2 ^ 32))).val := by
+  constructor <;> decide
 
 end NobleZkAirSem

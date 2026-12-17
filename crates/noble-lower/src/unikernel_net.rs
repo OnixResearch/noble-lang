@@ -113,11 +113,12 @@ uint64_t noble_net_get_cksum_calls(void);
 uint64_t noble_net_get_cksum_precond_rejects(void);
 
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
-/* Consumer-verified StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis,
- * and TCP SYN-ACK/PSH-ACK reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`,
- * <= 4 KiB single W^X RX page). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum
- * folding, ARP reply/request framing, and TCP/IPv4 TX framing are compiled out completely
- * (zero C fallback). */
+/* StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis, and TCP SYN-ACK/PSH-ACK
+ * reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`, <= 4 KiB single W^X RX page;
+ * pending Option-B PVH bundle wiring in `unikernel.rs` — NOT yet Option-B certified in the
+ * default PVH bundle). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
+ * reply/request framing, and TCP/IPv4 TX framing are compiled out completely (zero C fallback),
+ * and checksums delegate deterministically to `g_noble_tcp_arp_tx_fn`. */
 typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
     uint8_t *pkt,
     uint8_t *io,
@@ -373,11 +374,12 @@ uint64_t noble_net_get_cksum_calls(void);
 uint64_t noble_net_get_cksum_precond_rejects(void);
 
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
-/* Consumer-verified StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis,
- * and TCP SYN-ACK/PSH-ACK reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`,
- * <= 4 KiB single W^X RX page). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum
- * folding, ARP reply/request framing, and TCP/IPv4 TX framing are compiled out completely
- * (zero C fallback). */
+/* StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis, and TCP SYN-ACK/PSH-ACK
+ * reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`, <= 4 KiB single W^X RX page;
+ * pending Option-B PVH bundle wiring in `unikernel.rs` — NOT yet Option-B certified in the
+ * default PVH bundle). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum folding, ARP
+ * reply/request framing, and TCP/IPv4 TX framing are compiled out completely (zero C fallback),
+ * and checksums delegate deterministically to `g_noble_tcp_arp_tx_fn`. */
 typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
     uint8_t *pkt,
     uint8_t *io,
@@ -674,21 +676,29 @@ static uint16_t csum_finish(uint32_t sum) {
 }
 #endif
 
-/* Routes IPv4 header, ICMP echo, and TCP segment RFC 1071 checksums through Noble's
- * nanoda-proved rfc1071_cksum_u8 kernel (or verified pvh_tcp_arp_tx kernel under
- * -DNOBLE_VERIFIED_TCP_ARP_TX), enforcing call-contract preconditions. */
+/* Routes IPv4 header, ICMP echo, UDP, and TCP segment RFC 1071 checksums:
+ * - Under -DNOBLE_VERIFIED_TCP_ARP_TX: delegates deterministically and exclusively to
+ *   `g_noble_tcp_arp_tx_fn` (`.nssa` StoreWorld kernel pending Option-B PVH bundle wiring),
+ *   failing closed (returns 0 without writing `*out_csum`) on NULL/error/len>2048 so no caller
+ *   can ever emit a silently corrupted 0xFFFF checksum.
+ * - Otherwise: routes through Noble's nanoda-proved `rfc1071_cksum_u8` kernel if registered,
+ *   or freestanding C fallback unless -DNOBLE_VERIFIED_CKSUM_ONLY is set. */
 __attribute__((noinline))
-static uint16_t noble_cksum16(const uint8_t *buf, size_t len, uint32_t init_sum) {
-    if (g_noble_cksum_fn != NULL) {
-        uint64_t n = (uint64_t)len;
-        uint64_t in_lo = (uint64_t)(uintptr_t)buf;
-        uint64_t in_hi = 0ULL;
-        if (n < NOBLE_CKSUM_MAX_LEN && !__builtin_add_overflow(in_lo, n, &in_hi)) {
-            uint64_t res = g_noble_cksum_fn(buf, (int64_t)n, (uint64_t)init_sum);
-            g_noble_cksum_calls++;
-            return (uint16_t)(res & 0xFFFFu);
-        }
+static int noble_cksum16_checked(
+    const uint8_t *buf,
+    size_t len,
+    uint32_t init_sum,
+    uint16_t *out_csum) {
+    if (out_csum == NULL) {
+        return 0;
+    }
+    if (buf == NULL && len > 0u) {
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+        g_noble_tcp_arp_tx_rejects++;
+#else
         g_noble_cksum_precond_rejects++;
+#endif
+        return 0;
     }
 #ifdef NOBLE_VERIFIED_TCP_ARP_TX
     if (g_noble_tcp_arp_tx_fn != NULL && len <= 2048u) {
@@ -702,27 +712,44 @@ static uint16_t noble_cksum16(const uint8_t *buf, size_t len, uint32_t init_sum)
             g_tcp_arp_cksum_buf, (uint8_t *)io, PVH_TX_OP_CKSUM_FOLD, (int64_t)len);
         g_noble_tcp_arp_tx_calls++;
         if (res >= 0 && res <= 0xFFFFLL) {
-            return (uint16_t)res;
+            *out_csum = (uint16_t)res;
+            return 1;
         }
     }
     g_noble_tcp_arp_tx_rejects++;
-    return 0xFFFFu;
-#elif defined(NOBLE_VERIFIED_CKSUM_ONLY)
-    return 0xFFFFu;
+    return 0;
 #else
-    return csum_finish(csum_add_bytes(init_sum, buf, len));
+    if (g_noble_cksum_fn != NULL) {
+        uint64_t n = (uint64_t)len;
+        uint64_t in_lo = (uint64_t)(uintptr_t)buf;
+        uint64_t in_hi = 0ULL;
+        if (n < NOBLE_CKSUM_MAX_LEN && !__builtin_add_overflow(in_lo, n, &in_hi)) {
+            uint64_t res = g_noble_cksum_fn(buf, (int64_t)n, (uint64_t)init_sum);
+            g_noble_cksum_calls++;
+            *out_csum = (uint16_t)(res & 0xFFFFu);
+            return 1;
+        }
+        g_noble_cksum_precond_rejects++;
+    }
+#ifdef NOBLE_VERIFIED_CKSUM_ONLY
+    return 0;
+#else
+    *out_csum = csum_finish(csum_add_bytes(init_sum, buf, len));
+    return 1;
+#endif
 #endif
 }
 
-static uint16_t ipv4_hdr_csum(const uint8_t *hdr, size_t ihl_bytes) {
-    return noble_cksum16(hdr, ihl_bytes, 0u);
+static int ipv4_hdr_csum_checked(const uint8_t *hdr, size_t ihl_bytes, uint16_t *out_csum) {
+    return noble_cksum16_checked(hdr, ihl_bytes, 0u, out_csum);
 }
 
-static uint16_t tcp_ipv4_csum(
+static int tcp_ipv4_csum_checked(
     const uint8_t src_ip[4],
     const uint8_t dst_ip[4],
     const uint8_t *tcp_seg,
-    size_t tcp_len) {
+    size_t tcp_len,
+    uint16_t *out_csum) {
     uint32_t pseudo = 0u;
     pseudo += ((uint32_t)src_ip[0] << 8) | (uint32_t)src_ip[1];
     pseudo += ((uint32_t)src_ip[2] << 8) | (uint32_t)src_ip[3];
@@ -730,7 +757,7 @@ static uint16_t tcp_ipv4_csum(
     pseudo += ((uint32_t)dst_ip[2] << 8) | (uint32_t)dst_ip[3];
     pseudo += 6u; /* IPPROTO_TCP */
     pseudo += (uint32_t)tcp_len;
-    return noble_cksum16(tcp_seg, tcp_len, pseudo);
+    return noble_cksum16_checked(tcp_seg, tcp_len, pseudo, out_csum);
 }
 
 /* =========================================================================
@@ -996,6 +1023,12 @@ static void emit_tcp_segment(
     size_t payload_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
+    if (payload == NULL && payload_len > 0u) {
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+        g_noble_tcp_arp_tx_rejects++;
+#endif
+        return;
+    }
     size_t tcp_hdr_len = include_mss_opt ? 24u : 20u;
     size_t max_payload = NOBLE_ETH_FRAME_MAX - ETH_HDR_LEN - 20u - tcp_hdr_len;
     if (payload_len > max_payload) {
@@ -1008,7 +1041,7 @@ static void emit_tcp_segment(
         g_noble_tcp_arp_tx_rejects++;
         return;
     }
-    if (payload_len > 0u && payload != NULL) {
+    if (payload_len > 0u) {
         noble_net_memcpy(f + ETH_HDR_LEN + 20u + tcp_hdr_len, payload, payload_len);
     }
 #ifdef NOBLE_OS_MODE
@@ -1031,7 +1064,7 @@ static void emit_tcp_segment(
         g_noble_tcp_arp_tx_rejects++;
         return;
     }
-    if (payload_len > 0u && payload != NULL) {
+    if (payload_len > 0u) {
         st->tcp_tx_bytes += payload_len;
     }
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, (size_t)eth_tot);
@@ -1058,7 +1091,11 @@ static void emit_tcp_segment(
     ip[11] = 0u;
     noble_net_memcpy(ip + 12u, st->guest_ip, 4u);
     noble_net_memcpy(ip + 16u, dst_ip, 4u);
-    wr_be16(ip + 10u, ipv4_hdr_csum(ip, 20u));
+    uint16_t ip_cs = 0u;
+    if (!ipv4_hdr_csum_checked(ip, 20u, &ip_cs)) {
+        return;
+    }
+    wr_be16(ip + 10u, ip_cs);
 
     /* TCP header */
     uint8_t *tcp = ip + 20u;
@@ -1084,12 +1121,18 @@ static void emit_tcp_segment(
         wr_be16(tcp + 22u, (uint16_t)NOBLE_TCP_ADV_MSS);
     }
 
-    if (payload_len > 0u && payload != NULL) {
+    if (payload_len > 0u) {
         noble_net_memcpy(tcp + tcp_hdr_len, payload, payload_len);
-        st->tcp_tx_bytes += payload_len;
     }
 
-    wr_be16(tcp + 16u, tcp_ipv4_csum(st->guest_ip, dst_ip, tcp, tcp_total));
+    uint16_t tcp_cs = 0u;
+    if (!tcp_ipv4_csum_checked(st->guest_ip, dst_ip, tcp, tcp_total, &tcp_cs)) {
+        return;
+    }
+    wr_be16(tcp + 16u, tcp_cs);
+    if (payload_len > 0u) {
+        st->tcp_tx_bytes += payload_len;
+    }
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, eth_total);
 #endif
 }
@@ -1205,7 +1248,8 @@ static void handle_icmp(
         return;
     }
 #endif
-    if (noble_cksum16(icmp, icmp_len, 0u) != 0u) {
+    uint16_t icmp_rx_cs = 0u;
+    if (!noble_cksum16_checked(icmp, icmp_len, 0u, &icmp_rx_cs) || icmp_rx_cs != 0u) {
         st->rx_bad_frames++;
         return;
     }
@@ -1237,7 +1281,11 @@ static void handle_icmp(
     ip[11] = 0u;
     noble_net_memcpy(ip + 12u, st->guest_ip, 4u);
     noble_net_memcpy(ip + 16u, src_ip, 4u);
-    wr_be16(ip + 10u, ipv4_hdr_csum(ip, 20u));
+    uint16_t ip_cs = 0u;
+    if (!ipv4_hdr_csum_checked(ip, 20u, &ip_cs)) {
+        return;
+    }
+    wr_be16(ip + 10u, ip_cs);
 
     uint8_t *rep = ip + 20u;
     noble_net_memcpy(rep, icmp, icmp_len);
@@ -1245,7 +1293,11 @@ static void handle_icmp(
     rep[1] = 0u;
     rep[2] = 0u;
     rep[3] = 0u;
-    wr_be16(rep + 2u, noble_cksum16(rep, icmp_len, 0u));
+    uint16_t rep_cs = 0u;
+    if (!noble_cksum16_checked(rep, icmp_len, 0u, &rep_cs)) {
+        return;
+    }
+    wr_be16(rep + 2u, rep_cs);
 
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, eth_total);
 }
@@ -1326,7 +1378,8 @@ static int handle_tcp(
         return 0;
     }
 #endif
-    if (tcp_ipv4_csum(src_ip, st->guest_ip, tcp, tcp_len) != 0u) {
+    uint16_t tcp_rx_cs = 0u;
+    if (!tcp_ipv4_csum_checked(src_ip, st->guest_ip, tcp, tcp_len, &tcp_rx_cs) || tcp_rx_cs != 0u) {
         st->rx_bad_frames++;
         return 0;
     }
@@ -1653,11 +1706,12 @@ static int handle_tcp(
 #define IP_PROTO_UDP 17u
 #define UDP_HDR_LEN  8u
 
-static uint16_t udp_ipv4_csum(
+static int udp_ipv4_csum_checked(
     const uint8_t src_ip[4],
     const uint8_t dst_ip[4],
     const uint8_t *udp_seg,
-    size_t udp_len) {
+    size_t udp_len,
+    uint16_t *out_csum) {
     uint32_t pseudo = 0u;
     pseudo += ((uint32_t)src_ip[0] << 8) | (uint32_t)src_ip[1];
     pseudo += ((uint32_t)src_ip[2] << 8) | (uint32_t)src_ip[3];
@@ -1665,7 +1719,7 @@ static uint16_t udp_ipv4_csum(
     pseudo += ((uint32_t)dst_ip[2] << 8) | (uint32_t)dst_ip[3];
     pseudo += IP_PROTO_UDP;
     pseudo += (uint32_t)udp_len;
-    return noble_cksum16(udp_seg, udp_len, pseudo);
+    return noble_cksum16_checked(udp_seg, udp_len, pseudo, out_csum);
 }
 
 /* Builds Ethernet + IPv4 (proto 17) + UDP into g_eth_tx_frame via Lean-proved
@@ -1680,7 +1734,7 @@ static int emit_udp_datagram(
     size_t payload_len,
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
-    if (payload_len > NOBLE_NET_UDP_MAX_PAYLOAD) {
+    if (payload_len > NOBLE_NET_UDP_MAX_PAYLOAD || (payload == NULL && payload_len > 0u)) {
         return -3;
     }
     uint8_t *f = g_eth_tx_frame;
@@ -1698,16 +1752,23 @@ static int emit_udp_datagram(
     if (noble_os_net_frame_verified_rx(f, (uint8_t *)nio, 2LL, 0LL) != 42LL) {
         return -3;
     }
-    /* Compute RFC 1071 IPv4 header checksum via PCC-verified kernel and finalize header */
-    nio[5] = (uint64_t)ipv4_hdr_csum(f + ETH_HDR_LEN, 20u);
+    /* Compute RFC 1071 IPv4 header checksum and finalize header fail-closed */
+    uint16_t ip_cs = 0u;
+    if (!ipv4_hdr_csum_checked(f + ETH_HDR_LEN, 20u, &ip_cs)) {
+        return -3;
+    }
+    nio[5] = (uint64_t)ip_cs;
     (void)noble_os_net_frame_verified_rx(f, (uint8_t *)nio, 2LL, 0LL);
 
     size_t udp_total = UDP_HDR_LEN + payload_len;
     uint8_t *udp = f + 34u;
-    if (payload_len > 0u && payload != NULL) {
+    if (payload_len > 0u) {
         noble_net_memcpy(f + 42u, payload, payload_len);
     }
-    uint16_t cs = udp_ipv4_csum(st->guest_ip, dst_ip, udp, udp_total);
+    uint16_t cs = 0u;
+    if (!udp_ipv4_csum_checked(st->guest_ip, dst_ip, udp, udp_total, &cs)) {
+        return -3;
+    }
     wr_be16(udp + 6u, (cs == 0u) ? 0xFFFFu : cs);
     g_udp_tx++;
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, 42u + payload_len);
@@ -1725,7 +1786,8 @@ static void handle_udp(
     noble_emit_frame_fn emit_frame,
     void *emit_ctx) {
     uint16_t ucsum = rd_be16(udp + 6u);
-    if (ucsum != 0u && udp_ipv4_csum(src_ip, st->guest_ip, udp, ulen) != 0u) {
+    uint16_t rx_cs = 0u;
+    if (ucsum != 0u && (!udp_ipv4_csum_checked(src_ip, st->guest_ip, udp, ulen, &rx_cs) || rx_cs != 0u)) {
         g_udp_bad++;
         st->rx_bad_frames++;
         return;
@@ -1772,7 +1834,8 @@ static int handle_ipv4(
         return 0;
     }
 
-    if (ipv4_hdr_csum(ip, ihl) != 0u) {
+    uint16_t ip_rx_cs = 0u;
+    if (!ipv4_hdr_csum_checked(ip, ihl, &ip_rx_cs) || ip_rx_cs != 0u) {
         st->rx_bad_frames++;
         return 0;
     }
@@ -1845,7 +1908,8 @@ int noble_net_process_eth_frame(
         return 0;
     }
     const uint8_t *ip = frame + ETH_HDR_LEN;
-    if (ipv4_hdr_csum(ip, 20u) != 0u || (rd_be16(ip + 6u) & 0x3FFFu) != 0u) {
+    uint16_t ip_rx_cs = 0u;
+    if (!ipv4_hdr_csum_checked(ip, 20u, &ip_rx_cs) || ip_rx_cs != 0u || (rd_be16(ip + 6u) & 0x3FFFu) != 0u) {
         st->rx_bad_frames++;
         return 0;
     }
