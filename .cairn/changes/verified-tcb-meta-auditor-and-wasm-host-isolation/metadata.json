@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "stage0-posix-hex0-nld1-verifier",
+    "tcb-verus-rust-verifier-closure",
+    "wasm-t2-rust-cutover-and-js-retirement"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

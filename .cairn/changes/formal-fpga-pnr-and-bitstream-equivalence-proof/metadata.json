@@ -1,0 +1,10 @@
+{
+  "depends_on": [
+    "rtl-wasm-and-hardware-model-correspondence"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

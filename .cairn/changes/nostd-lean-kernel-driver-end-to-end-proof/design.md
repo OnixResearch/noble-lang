@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Verus-Verified End-to-End Driver Core:** Extract the recursive/worklist checking driver from `crates/noble-verify-core/src/lean_kernel_nostd.rs` into a pure `#![no_std]` Verus module (`lean_kernel_driver_core.rs`) whose ghost specification mirrors `LeanExportCicSpec.lean` (typing judgment, definitional equality, inductive positivity, recursors, `Quot`, pinned literals, `NLD1` delta non-shadowing).
+2. **Explicit Fuel & Stack-Depth Invariants:** Every recursive step consumes explicit monotone fuel (`consume_fuel`) so termination and `<= 8 MiB` stack safety are proved statically in Verus rather than checked via runtime fuzzing.
+3. **Defense-in-Depth Preserved:** Even after end-to-end Verus verification of the `#![no_std]` driver, hosted CI still cross-checks every canonical Lean proof with triple independent kernels (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`), and `KernelProofAuthority` keeps `#![no_std]` replay vs hosted 4-kernel replay explicitly distinguished.

@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Proved-Complete Meta-Auditor Core:** `meta_audit_core.rs` formalizes the exact Rust/Lean lexical grammar (nested `/* ... */` / `/- ... -/`, raw strings `r#"..."#`, char literals, boolean `#[cfg(all/any/not(...))]` ASTs) in Verus and proves that if a forbidden token or bypass predicate occurs in any non-comment, non-string code span, the scanner MUST reject it (zero false negatives).
+2. **Zero-JIT Verus WASM Core (`wasm_interp_core.rs`):** Implements the exact deterministic execution semantics of `NobleCoreWasmModuleSem.lean` (i32/i64 arithmetic, bounded `load`/`store` with 64-to-32 wrap refusal, structured `block`/`loop`/`br_if`, explicit fuel) in Verus-verified `#![no_std]` Rust. Hosts running `wasm_interp_core` can record `WasmVerifiedInterpreter` instead of `WasmHostJit` (eliminating JIT TCB on high-assurance hosts).
+3. **Zero-POSIX Cleanliness:** Both `meta_audit_core.rs` and `wasm_interp_core.rs` live strictly in `#![no_std]` `noble-pcc-elf-core` (`check-zero-posix` `7/7` PASS).

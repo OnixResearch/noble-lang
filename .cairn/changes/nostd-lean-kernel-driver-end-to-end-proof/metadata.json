@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "monotonic-kernel-fuel-weakening-and-dataflow",
+    "nostd-lean-kernel-soundness-proof"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

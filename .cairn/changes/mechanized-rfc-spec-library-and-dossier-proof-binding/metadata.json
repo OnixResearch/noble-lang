@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "default-spec-verified-release-bundles",
+    "shipped-crypto-parser-universal-native-proofs"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Zero Unverified Bare-Metal C99 Parser:** Prefer compiling Verus-verified `noble-pcc-elf-core` + `noble-verify-core` directly as a freestanding `#![no_std]` `staticlib` (`libnoble_verify_abi_baremetal.a`) for `x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, and `wasm32-unknown-unknown`, retiring hand-written C99 parsing in `noble_npkg_core.h` (or proving full Frama-C/WP equivalence if C source must remain).
+2. **Crash-Safe Effect-Trace Refinement:** `daemon_shell_trace_core.rs` models each daemon's hexagonal port trait (`StoragePort`, `NetPort`, `JournalPort`, `SlotPort`) as an explicit Verus transition system with adversarial crash/power-loss transitions between any two I/O calls, proving OTS anti-reuse (`noble-human-signer`), atomic slot recovery (`noble-execd`), fail-closed HTTP policy (`noble-agent-firewall`), and peer quota conservation (`noble-iroh-store`).
+3. **Port Enforcement:** Every tool shell routes 100% of external I/O through its typed hexagonal port trait (zero ambient `std::fs`/`std::net` outside adapter files), enforced by CI gate.

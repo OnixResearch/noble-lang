@@ -1,0 +1,13 @@
+{
+  "depends_on": [
+    "aarch64-general-regalloc-and-silicon-gate",
+    "monotonic-rewrite-cost-ct-and-callee-bounds",
+    "riscv64-lower-backend-and-npkg-slice",
+    "rtl-wasm-and-hardware-model-correspondence"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
