@@ -14,8 +14,13 @@ use noble_pcc_elf_core::dag_scc_core::{
     IndBlockMemberKind,
 };
 use noble_pcc_elf_core::lean_kernel_ind_core::{
-    classify_permitted_axiom_name, verify_nested_inductive_admission,
-    verify_permitted_axiom_admission, IndCoreError,
+    classify_permitted_axiom_name,
+    driver::{
+        verify_export_delta_driver, DriverCoreError, DriverLimits, TargetRootPolicy,
+        VerifiedDeclSummary, VerifiedDeltaReceipt, AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT,
+        AXIOM_BIT_QUOT_SOUND,
+    },
+    verify_nested_inductive_admission, verify_permitted_axiom_admission, IndCoreError,
 };
 use noble_pcc_elf_core::lean_kernel_level_core::{
     validate_delta_dag_acyclic_with_ranks, validate_delta_non_shadowing, LeanKernelLevelError,
@@ -37,8 +42,8 @@ use super::{
     validate_limits, BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaEnvOverlay,
     DeltaVerifyPolicy, KernelCheckLimits, KernelChecker, KernelEnvSource, NoStdKernelError,
     VisitState, DELTA_ID_BIT, DELTA_NAME_BIT, E_KERNEL_ALLOC_EXCEEDED, E_KERNEL_CYCLIC_DECL,
-    E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_INVALID_CTOR, E_KERNEL_INVALID_IND,
-    E_KERNEL_INVALID_REC, E_KERNEL_UNKNOWN_CONST,
+    E_KERNEL_DECL_LIMIT_EXCEEDED, E_KERNEL_FUEL_EXHAUSTED, E_KERNEL_INVALID_CTOR,
+    E_KERNEL_INVALID_IND, E_KERNEL_INVALID_REC, E_KERNEL_UNKNOWN_CONST,
 };
 
 pub(super) fn decode_binder_info_byte(b: u8) -> BinderInfo {
@@ -568,7 +573,6 @@ pub(super) fn build_delta_overlay(
     }
 
     // 6. Verus-verified NLD1 base-commitment equality, duplicate-freedom & non-shadowing gate.
-    let sorted_base_ids: Vec<u32> = checkpoint.verified_base_decl_ids.iter().copied().collect();
     let sorted_delta_ids: Vec<u32> = decls.keys().copied().collect();
     let delta_base_hash = delta.base_closure_blake3();
     validate_delta_non_shadowing(
@@ -576,7 +580,7 @@ pub(super) fn build_delta_overlay(
         &delta_base_hash,
         checkpoint.base_decl_count() as u64,
         u64::from(delta.base_decl_count()),
-        &sorted_base_ids,
+        &checkpoint.sorted_base_decl_ids,
         &sorted_delta_ids,
     )
     .map_err(|err| match err {
@@ -1190,10 +1194,8 @@ pub fn verify_binary_delta_export(
     let topo_blocks = build_delta_topo_order(base_checkpoint, &overlay, &limits)?;
 
     let mut checker = KernelChecker::new_with_delta(base_checkpoint, &overlay, limits);
-    let mut delta_checked_decls: usize = 0;
-    let mut delta_checked_theorems: usize = 0;
-    let mut delta_checked_defs: usize = 0;
-    let mut axioms_set: BTreeSet<String> = base_checkpoint.axioms_used.iter().cloned().collect();
+    let mut delta_summaries: Vec<VerifiedDeclSummary> =
+        Vec::with_capacity(overlay.decl_order.len());
 
     for block in &topo_blocks {
         for &nm in block {
@@ -1203,7 +1205,7 @@ pub fn verify_binary_delta_export(
                     format!("delta declaration `{}` missing", checker.dag.names().display(nm)),
                 )
             })?;
-            checker.check_decl(decl).map_err(|mut err| {
+            let summary = checker.check_decl(decl).map_err(|mut err| {
                 err.message = format!(
                     "in delta decl `{}` ({}): {}",
                     checker.dag.names().display(nm),
@@ -1212,22 +1214,7 @@ pub fn verify_binary_delta_export(
                 );
                 err
             })?;
-            delta_checked_decls = delta_checked_decls.saturating_add(1);
-            match decl.kind {
-                ExportDeclKind::Thm => {
-                    delta_checked_theorems = delta_checked_theorems.saturating_add(1);
-                }
-                ExportDeclKind::Def | ExportDeclKind::Opaque => {
-                    delta_checked_defs = delta_checked_defs.saturating_add(1);
-                }
-                ExportDeclKind::Axiom => {
-                    axioms_set.insert(checker.dag.names().display(nm));
-                }
-                ExportDeclKind::Ind
-                | ExportDeclKind::Ctor
-                | ExportDeclKind::Rec
-                | ExportDeclKind::Quot => {}
-            }
+            delta_summaries.push(summary);
         }
     }
 
@@ -1236,7 +1223,7 @@ pub fn verify_binary_delta_export(
         overlay: &overlay,
     };
 
-    if let Some(ref root_str) = *target_root {
+    let driver_target_policy = if let Some(ref root_str) = *target_root {
         let root_id = env.names().lookup_dotted(root_str).ok_or_else(|| {
             NoStdKernelError::new(
                 E_KERNEL_UNKNOWN_CONST,
@@ -1259,32 +1246,155 @@ pub fn verify_binary_delta_export(
                 ));
             }
             verify_env_exact_ast(env, root_decl.type_expr, exp_ast, 0)?;
+            TargetRootPolicy::TargetWithStmt {
+                present_in_env: true,
+                is_thm: true,
+                level_params_empty: true,
+                exact_ast_matched: true,
+            }
+        } else {
+            TargetRootPolicy::TargetNoStmt {
+                present_in_env: true,
+            }
         }
     } else if expected_statement.is_some() {
         return Err(NoStdKernelError::new(
             E_NOSTD_OPTB_STMT_MISMATCH,
             "DeltaVerifyPolicy.expected_statement requires target_root to be set",
         ));
-    }
+    } else {
+        TargetRootPolicy::NoTargetNoStmt
+    };
+
+    let sorted_delta_ids: Vec<u32> = overlay.decls.keys().copied().collect();
+    let delta_base_hash = delta.base_closure_blake3();
+    let KernelCheckLimits {
+        max_steps,
+        max_depth,
+        max_expr_nodes,
+        max_decls,
+    } = limits;
+    let receipt = verify_export_delta_driver(
+        &base_checkpoint.closure_blake3,
+        &delta_base_hash,
+        base_checkpoint.base_decl_count() as u64,
+        u64::from(delta.base_decl_count()),
+        &base_checkpoint.sorted_base_decl_ids,
+        &sorted_delta_ids,
+        base_checkpoint.base_permitted_axiom_mask,
+        &delta_summaries,
+        driver_target_policy,
+        DriverLimits {
+            max_steps,
+            max_depth,
+            max_expr_nodes,
+            max_decls,
+        },
+        checker.steps,
+        checker.exprs.base_len(),
+        checker.exprs.delta_len(),
+    )
+    .map_err(|err| match err {
+        DriverCoreError::DeltaBaseHashMismatch | DriverCoreError::DeltaBaseCountMismatch => {
+            NoStdKernelError::new(
+                E_DELTA_BASE_CLOSURE_MISMATCH,
+                format!("delta driver rejected base commitment: {err:?}"),
+            )
+        }
+        DriverCoreError::DeltaDuplicateDecl => NoStdKernelError::new(
+            E_DELTA_DUPLICATE_DECL,
+            "delta driver rejected duplicate delta declaration",
+        ),
+        DriverCoreError::DeltaShadowsBaseDecl => NoStdKernelError::new(
+            E_DELTA_SHADOWS_BASE_DECL,
+            "delta driver rejected base-shadowing declaration",
+        ),
+        DriverCoreError::ForbiddenAxiom | DriverCoreError::ForgedAxiomDigest => {
+            NoStdKernelError::new(
+                E_DELTA_FORBIDDEN_AXIOM,
+                format!("delta driver rejected axiom closure: {err:?}"),
+            )
+        }
+        DriverCoreError::DeclLimitExceeded => NoStdKernelError::new(
+            E_KERNEL_DECL_LIMIT_EXCEEDED,
+            "delta driver rejected declaration limit overflow",
+        ),
+        DriverCoreError::ArenaCapacityExceeded => NoStdKernelError::new(
+            E_KERNEL_ALLOC_EXCEEDED,
+            "delta driver rejected arena capacity overflow",
+        ),
+        DriverCoreError::UnknownConst => NoStdKernelError::new(
+            E_KERNEL_UNKNOWN_CONST,
+            "delta driver rejected missing target root",
+        ),
+        DriverCoreError::StatementBindingInvalid => NoStdKernelError::new(
+            E_NOSTD_OPTB_STMT_MISMATCH,
+            "delta driver rejected statement binding mismatch",
+        ),
+        DriverCoreError::DeltaDagCycle => NoStdKernelError::new(
+            E_KERNEL_CYCLIC_DECL,
+            "delta driver rejected cyclic delta declaration DAG",
+        ),
+        DriverCoreError::InvalidLimits
+        | DriverCoreError::FuelExhausted
+        | DriverCoreError::DepthExceeded
+        | DriverCoreError::UnboundBVar
+        | DriverCoreError::UniverseArityMismatch
+        | DriverCoreError::NotAType
+        | DriverCoreError::NotAFunction
+        | DriverCoreError::TypeMismatch
+        | DriverCoreError::InvalidNatLit
+        | DriverCoreError::UnpinnedLiteralType
+        | DriverCoreError::InvalidProj
+        | DriverCoreError::IllegalPropElim
+        | DriverCoreError::TheoremNotProp
+        | DriverCoreError::DuplicateLevelParam
+        | DriverCoreError::UnpinnedNestedInductive
+        | DriverCoreError::NonStrictlyPositive
+        | DriverCoreError::InvalidInd
+        | DriverCoreError::InvalidCtor
+        | DriverCoreError::InvalidRec
+        | DriverCoreError::InvalidQuot
+        | DriverCoreError::InvalidDecl => NoStdKernelError::new(
+            E_KERNEL_FUEL_EXHAUSTED,
+            format!("delta driver rejected overlay: {err:?}"),
+        ),
+    })?;
+
+    let VerifiedDeltaReceipt {
+        base_decl_count,
+        delta_checked_decls,
+        delta_checked_theorems,
+        delta_checked_defs,
+        permitted_axiom_mask,
+        steps_used,
+        delta_expr_nodes,
+        total_expr_nodes,
+    } = receipt;
 
     let axioms_used: Vec<String> = NOSTD_PERMITTED_AXIOMS
         .iter()
-        .filter(|&&a| axioms_set.contains(a))
+        .filter(|&&a| match a {
+            "propext" => (permitted_axiom_mask & AXIOM_BIT_PROPEXT) != 0,
+            "Classical.choice" => (permitted_axiom_mask & AXIOM_BIT_CLASSICAL_CHOICE) != 0,
+            "Quot.sound" => (permitted_axiom_mask & AXIOM_BIT_QUOT_SOUND) != 0,
+            _ => false,
+        })
         .map(|&a| a.to_string())
         .collect();
 
     Ok(BinaryDeltaKernelReport {
-        base_closure_blake3: delta.base_closure_blake3(),
+        base_closure_blake3: delta_base_hash,
         delta_payload_blake3: delta.delta_payload_blake3(),
         target_root: target_root.clone(),
-        base_decl_count: base_checkpoint.base_decl_count(),
+        base_decl_count: base_decl_count as usize,
         delta_checked_decls,
         delta_checked_theorems,
         delta_checked_defs,
         axioms_used,
-        steps_used: checker.steps,
-        delta_expr_nodes_allocated: checker.exprs.delta_len(),
-        total_expr_nodes_in_env: checker.exprs.len(),
+        steps_used,
+        delta_expr_nodes_allocated: delta_expr_nodes,
+        total_expr_nodes_in_env: total_expr_nodes,
         delta_wire_bytes: delta.wire_bytes_len(),
     })
 }

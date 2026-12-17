@@ -33,17 +33,24 @@ use noble_pcc_elf_core::dag_scc_core::{is_valid_struct_proj_target, validate_quo
 use noble_pcc_elf_core::lean_kernel_arena_core::{
     can_skip_abstract_fvar, can_skip_instantiate, check_arena_alloc_capacity,
     checked_next_binder_offset, classify_instantiate_rev_bvar, compute_expr_meta,
-    is_expr_closed_for_memo, memo_key_matches_query, resolve_layered_expr_slot,
-    shift_bvar_up_for_abstract, ArenaCoreError, ArenaSlotLocation, ClosedTermCacheKey, ExprMeta,
-    ExprNodeKind, MemoCacheKind, SubstBVarAction,
+    is_expr_closed_for_memo, resolve_layered_expr_slot, shift_bvar_up_for_abstract,
+    ArenaCoreError, ArenaSlotLocation, ClosedTermCacheKey, ExprMeta, ExprNodeKind, MemoCacheKind,
+    SubstBVarAction,
+};
+use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
+    check_decl_driver, check_driver_depth_and_step, decide_memo_insert, decide_memo_lookup,
+    infer_type_driver_step, is_def_eq_driver_step, validate_driver_limits, whnf_driver_step,
+    DeclCheckInput, DeclCheckPayload, DefEqStepAction, DefEqStepInput, DriverBudgetState,
+    DriverCoreError, DriverDeclKind, DriverLimits, DriverMemoInsertDecision, DriverMemoVerdict,
+    DriverQuotKind, InferStepAction, InferStepInput, VerifiedDeclSummary, WhnfStepAction,
+    WhnfStepInput, AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
 };
 use noble_pcc_elf_core::lean_kernel_ind_core::{
     check_app_typing, check_const_universe_arity, check_let_typing, check_nat_literal_typing,
     check_pi_typing, check_proj_header_typing, check_proj_prop_field_guard,
-    check_strictly_positive_step, check_string_literal_typing, check_theorem_typing,
-    is_canonical_decimal_nat_bytes, validate_ctor_telescope_and_metadata,
-    validate_ind_all_mutual_scc, validate_rec_telescope_and_elim,
-    verify_nested_inductive_admission, verify_permitted_axiom_admission, verify_pinned_nat_digest,
+    check_strictly_positive_step, check_string_literal_typing, is_canonical_decimal_nat_bytes,
+    validate_ctor_telescope_and_metadata, validate_ind_all_mutual_scc,
+    validate_rec_telescope_and_elim, verify_nested_inductive_admission, verify_pinned_nat_digest,
     verify_pinned_nat_op_digest, verify_pinned_string_digest, IndCoreError, ProjTypingInput,
     RecElimMode, RecTelescopeInput, StrictPosOccurrence,
 };
@@ -55,12 +62,10 @@ use noble_pcc_elf_core::lean_kernel_level_core::{
     LevelNodeKind, MaxReduction,
 };
 use noble_pcc_elf_core::lean_kernel_whnf_core::{
-    choose_delta_unfold_side, compute_beta_batch_count, compute_rec_reduction_layout,
-    eval_pinned_nat_builtin, guard_delta_unfold, guard_k_like_reduction, guard_nat_lit_expand,
-    guard_proj_reduction, guard_proof_irrelevance, guard_quot_reduction, guard_struct_eta_def_eq,
-    guard_struct_eta_expand, guard_zeta_fvar_step, step_def_eq_budget, validate_iota_ctor_args,
-    CoreNatBuiltinOp, CoreQuotKind, CoreReducibilityHint, DeltaUnfoldSide, NatBuiltinOutcome,
-    ProofIrrelDecision, QuotReductionLayout, RecReductionLayout, WhnfCoreError,
+    compute_rec_reduction_layout, eval_pinned_nat_builtin, guard_delta_unfold,
+    guard_k_like_reduction, guard_nat_lit_expand, guard_proj_reduction, guard_quot_reduction,
+    guard_struct_eta_def_eq, guard_struct_eta_expand, validate_iota_ctor_args, CoreNatBuiltinOp,
+    CoreQuotKind, CoreReducibilityHint, NatBuiltinOutcome, QuotReductionLayout, RecReductionLayout,
 };
 
 use crate::binary_delta_export::{
@@ -1905,7 +1910,7 @@ impl<'a> KernelChecker<'a> {
                 expr_id: e.0,
                 kind,
             };
-            if memo_key_matches_query(entry, query, lbr, has_fv, false, self.base_env_epoch) {
+            if decide_memo_lookup(entry, query, lbr, has_fv, false, self.base_env_epoch) {
                 return Some(cached);
             }
         }
@@ -1916,11 +1921,103 @@ impl<'a> KernelChecker<'a> {
                 expr_id: e.0,
                 kind,
             };
-            if memo_key_matches_query(entry, query, lbr, has_fv, true, self.base_env_epoch) {
+            if decide_memo_lookup(entry, query, lbr, has_fv, true, self.base_env_epoch) {
                 return Some(cached);
             }
         }
         None
+    }
+
+    #[inline]
+    fn budget_state(&self) -> DriverBudgetState {
+        DriverBudgetState {
+            steps: self.steps,
+            max_steps: self.limits.max_steps,
+            max_depth: self.limits.max_depth,
+        }
+    }
+
+    #[inline]
+    fn map_driver_step_err(&self, err: DriverCoreError) -> NoStdKernelError {
+        match err {
+            DriverCoreError::DepthExceeded => NoStdKernelError::new(
+                E_KERNEL_DEPTH_EXCEEDED,
+                format!("kernel logical depth exceeded ({})", self.limits.max_depth),
+            ),
+            DriverCoreError::FuelExhausted | DriverCoreError::InvalidLimits => {
+                NoStdKernelError::new(
+                    E_KERNEL_FUEL_EXHAUSTED,
+                    format!("kernel step fuel exhausted ({})", self.limits.max_steps),
+                )
+            }
+            DriverCoreError::UniverseArityMismatch => NoStdKernelError::new(
+                E_KERNEL_UNIVERSE_ARITY_MISMATCH,
+                "universe parameter arity mismatch",
+            ),
+            DriverCoreError::InvalidNatLit => {
+                NoStdKernelError::new(E_KERNEL_INVALID_NAT_LIT, "invalid Nat literal")
+            }
+            DriverCoreError::UnboundBVar => {
+                NoStdKernelError::new(E_KERNEL_UNBOUND_BVAR, "unbound de Bruijn variable")
+            }
+            DriverCoreError::UnknownConst => {
+                NoStdKernelError::new(E_KERNEL_UNKNOWN_CONST, "reference to unknown constant")
+            }
+            DriverCoreError::NotAType => {
+                NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "expression is not a type (Sort u)")
+            }
+            DriverCoreError::NotAFunction => NoStdKernelError::new(
+                E_KERNEL_NOT_A_FUNCTION,
+                "application head is not a function (ForallE)",
+            ),
+            DriverCoreError::TheoremNotProp => NoStdKernelError::new(
+                E_KERNEL_THEOREM_NOT_PROP,
+                "theorem type does not live in Prop (Sort 0)",
+            ),
+            DriverCoreError::ForbiddenAxiom | DriverCoreError::ForgedAxiomDigest => {
+                NoStdKernelError::new(self.axiom_denial_code(), "forbidden or forged axiom")
+            }
+            DriverCoreError::InvalidProj => {
+                NoStdKernelError::new(E_KERNEL_INVALID_PROJ, "invalid structure projection")
+            }
+            DriverCoreError::IllegalPropElim => {
+                NoStdKernelError::new(E_KERNEL_ILLEGAL_PROP_ELIM, "illegal Prop elimination")
+            }
+            DriverCoreError::InvalidQuot => {
+                NoStdKernelError::new(E_KERNEL_INVALID_QUOT, "invalid quotient declaration")
+            }
+            DriverCoreError::InvalidInd
+            | DriverCoreError::UnpinnedNestedInductive
+            | DriverCoreError::UnpinnedLiteralType => {
+                NoStdKernelError::new(E_KERNEL_INVALID_IND, "invalid inductive declaration")
+            }
+            DriverCoreError::InvalidCtor | DriverCoreError::NonStrictlyPositive => {
+                NoStdKernelError::new(E_KERNEL_INVALID_CTOR, "invalid constructor declaration")
+            }
+            DriverCoreError::InvalidRec => {
+                NoStdKernelError::new(E_KERNEL_INVALID_REC, "invalid recursor declaration")
+            }
+            DriverCoreError::DuplicateLevelParam => NoStdKernelError::new(
+                E_KERNEL_UNBOUND_LEVEL_PARAM,
+                "duplicate or unbound universe level parameter",
+            ),
+            DriverCoreError::ArenaCapacityExceeded => {
+                NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "arena capacity exceeded")
+            }
+            DriverCoreError::DeclLimitExceeded => {
+                NoStdKernelError::new(E_KERNEL_DECL_LIMIT_EXCEEDED, "declaration limit exceeded")
+            }
+            DriverCoreError::TypeMismatch
+            | DriverCoreError::InvalidDecl
+            | DriverCoreError::DeltaBaseHashMismatch
+            | DriverCoreError::DeltaBaseCountMismatch
+            | DriverCoreError::DeltaShadowsBaseDecl
+            | DriverCoreError::DeltaDuplicateDecl
+            | DriverCoreError::DeltaDagCycle
+            | DriverCoreError::StatementBindingInvalid => {
+                NoStdKernelError::new(E_KERNEL_TYPE_MISMATCH, "kernel driver check rejected")
+            }
+        }
     }
 
     fn axiom_denial_code(&self) -> &'static str {
@@ -2040,21 +2137,9 @@ impl<'a> KernelChecker<'a> {
 
     #[inline]
     fn check_budget(&mut self, depth: usize) -> Result<(), NoStdKernelError> {
-        self.steps =
-            step_def_eq_budget(self.steps, self.limits.max_steps, depth, self.limits.max_depth)
-                .map_err(|err| match err {
-                    WhnfCoreError::DepthExceeded => NoStdKernelError::new(
-                        E_KERNEL_DEPTH_EXCEEDED,
-                        format!("kernel logical depth exceeded ({})", self.limits.max_depth),
-                    ),
-                    WhnfCoreError::FuelExhausted
-                    | WhnfCoreError::UniverseArityMismatch
-                    | WhnfCoreError::ArithmeticOverflow
-                    | WhnfCoreError::InvalidNatLit => NoStdKernelError::new(
-                        E_KERNEL_FUEL_EXHAUSTED,
-                        format!("kernel step fuel exhausted ({})", self.limits.max_steps),
-                    ),
-                })?;
+        let next = check_driver_depth_and_step(self.budget_state(), depth)
+            .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next.steps;
         Ok(())
     }
 
@@ -3149,11 +3234,11 @@ impl<'a> KernelChecker<'a> {
         }
     }
 
-    /// Core WHNF reduction (β, ζ, ι, Quot, Proj, Nat builtins) WITHOUT top-level δ-unfolding.
+    /// Core WHNF reduction (β, ζ, ι, Quot, Proj, Nat builtins) WITHOUT top-level δ-unfolding,
+    /// driven by Verus-verified `lean_kernel_driver_core::whnf_driver_step` (`r[KDRV-E2E-01]`).
     fn whnf_core(&mut self, mut e: KExprId, depth: usize) -> Result<KExprId, NoStdKernelError> {
         self.check_depth(depth)?;
         loop {
-            self.consume_step()?;
             match self.exprs.get(e).clone() {
                 KExpr::BVar(_)
                 | KExpr::Sort(_)
@@ -3168,10 +3253,25 @@ impl<'a> KernelChecker<'a> {
                     body: _,
                 }
                 | KExpr::Lit(_)
-                | KExpr::Const { name: _, us: _ } => return Ok(e),
+                | KExpr::Const { name: _, us: _ } => {
+                    let (next_budget, _) =
+                        whnf_driver_step(self.budget_state(), depth, WhnfStepInput::WeakHeadValue)
+                            .map_err(|err| self.map_driver_step_err(err))?;
+                    self.steps = next_budget.steps;
+                    return Ok(e);
+                }
                 KExpr::FVar(id) => {
                     let local_val = self.lookup_local(id).and_then(|ld| ld.val);
-                    if guard_zeta_fvar_step(local_val.is_some()) {
+                    let (next_budget, action) = whnf_driver_step(
+                        self.budget_state(),
+                        depth,
+                        WhnfStepInput::FVar {
+                            has_local_val: local_val.is_some(),
+                        },
+                    )
+                    .map_err(|err| self.map_driver_step_err(err))?;
+                    self.steps = next_budget.steps;
+                    if matches!(action, WhnfStepAction::ReduceZetaFVar) {
                         if let Some(v) = local_val {
                             e = v;
                             continue;
@@ -3185,6 +3285,10 @@ impl<'a> KernelChecker<'a> {
                     val,
                     body,
                 } => {
+                    let (next_budget, _) =
+                        whnf_driver_step(self.budget_state(), depth, WhnfStepInput::LetE)
+                            .map_err(|err| self.map_driver_step_err(err))?;
+                    self.steps = next_budget.steps;
                     e = self.instantiate1(body, val)?;
                     continue;
                 }
@@ -3193,60 +3297,110 @@ impl<'a> KernelChecker<'a> {
                     idx,
                     struct_expr,
                 } => {
-                    if let Some(reduced) =
-                        self.try_reduce_proj(type_name, idx, struct_expr, depth.saturating_add(1))?
-                    {
-                        e = reduced;
-                        continue;
+                    let reduced = self.try_reduce_proj(
+                        type_name,
+                        idx,
+                        struct_expr,
+                        depth.saturating_add(1),
+                    )?;
+                    let (next_budget, action) = whnf_driver_step(
+                        self.budget_state(),
+                        depth,
+                        WhnfStepInput::Proj {
+                            reduced: reduced.is_some(),
+                        },
+                    )
+                    .map_err(|err| self.map_driver_step_err(err))?;
+                    self.steps = next_budget.steps;
+                    if matches!(action, WhnfStepAction::ReduceProj) {
+                        if let Some(r) = reduced {
+                            e = r;
+                            continue;
+                        }
                     }
                     return Ok(e);
                 }
                 KExpr::App(_, _) => {
                     let (head, args) = self.exprs.decompose_app(e);
                     let head_w = self.whnf_core(head, depth.saturating_add(1))?;
-                    if let KExpr::Lam {
-                        name: _,
-                        ty: _,
-                        body: _,
-                    } = self.exprs.get(head_w)
-                    {
-                        let mut cur = head_w;
-                        let mut lam_chain = 0usize;
+                    let mut lam_chain = 0usize;
+                    let mut lam_body = head_w;
+                    let head_is_lam = matches!(
+                        self.exprs.get(head_w),
+                        KExpr::Lam {
+                            name: _,
+                            ty: _,
+                            body: _,
+                        }
+                    );
+                    if head_is_lam {
                         while lam_chain < args.len() {
                             if let KExpr::Lam {
                                 name: _,
                                 ty: _,
                                 body,
-                            } = *self.exprs.get(cur)
+                            } = *self.exprs.get(lam_body)
                             {
-                                cur = body;
+                                lam_body = body;
                                 lam_chain = lam_chain.saturating_add(1);
                             } else {
                                 break;
                             }
                         }
-                        let applied = compute_beta_batch_count(lam_chain, args.len());
-                        let inst = self.instantiate_rev(
-                            cur,
-                            &args[..applied],
-                            0,
-                            depth.saturating_add(1),
-                        )?;
-                        e = self.exprs.mk_apps(inst, &args[applied..])?;
-                        continue;
                     }
-                    if let KExpr::Const { name, us } = self.exprs.get(head_w).clone() {
-                        if let Some(decl) = self.dag.get_decl(name) {
-                            match &decl.detail {
-                                ExportDeclDetail::Rec {
-                                    all: _,
-                                    num_params: _,
-                                    num_indices: _,
-                                    num_motives: _,
-                                    num_minors: _,
-                                    rules: _,
-                                    k: _,
-                                } => {
+                    let const_head = if let KExpr::Const { name, us } = self.exprs.get(head_w).clone() {
+                        Some((name, us))
+                    } else {
+                        None
+                    };
+                    let (head_is_rec, head_is_quot, head_is_def_no_us) = match const_head {
+                        Some((name, ref us)) => match self.dag.get_decl(name).map(|d| &d.detail) {
+                            Some(ExportDeclDetail::Rec {
+                                all: _,
+                                num_params: _,
+                                num_indices: _,
+                                num_motives: _,
+                                num_minors: _,
+                                rules: _,
+                                k: _,
+                            }) => (true, false, false),
+                            Some(ExportDeclDetail::Quot { quot_kind: _ }) => (false, true, false),
+                            Some(ExportDeclDetail::Def { hints: _ }) if us.is_empty() => {
+                                (false, false, true)
+                            }
+                            _ => (false, false, false),
+                        },
+                        None => (false, false, false),
+                    };
+                    let (next_budget, action) = whnf_driver_step(
+                        self.budget_state(),
+                        depth,
+                        WhnfStepInput::App {
+                            head_is_lam,
+                            lam_chain_len: lam_chain,
+                            args_len: args.len(),
+                            head_is_rec,
+                            head_is_quot,
+                            head_is_def_no_us,
+                            head_changed: head_w != head,
+                        },
+                    )
+                    .map_err(|err| self.map_driver_step_err(err))?;
+                    self.steps = next_budget.steps;
+                    match action {
+                        WhnfStepAction::ReduceBetaBatch { applied } => {
+                            let inst = self.instantiate_rev(
+                                lam_body,
+                                &args[..applied],
+                                0,
+                                depth.saturating_add(1),
+                            )?;
+                            e = self.exprs.mk_apps(inst, &args[applied..])?;
+                            continue;
+                        }
+                        WhnfStepAction::TryReduceRec => {
+                            if let Some((name, us)) = const_head {
+                                if let Some(decl) = self.dag.get_decl(name) {
                                     if let Some(reduced) = self.try_reduce_rec(
                                         decl,
                                         &us,
@@ -3257,47 +3411,45 @@ impl<'a> KernelChecker<'a> {
                                         continue;
                                     }
                                 }
-                                ExportDeclDetail::Quot { quot_kind } => {
-                                    if let Some(reduced) = self.try_reduce_quot(
-                                        *quot_kind,
-                                        &args,
-                                        depth.saturating_add(1),
-                                    )? {
-                                        e = reduced;
-                                        continue;
-                                    }
-                                }
-                                ExportDeclDetail::Def { hints: _ } => {
-                                    if us.is_empty() {
-                                        if let Some(nat_res) = self.try_reduce_nat_builtin(
-                                            name,
+                            }
+                        }
+                        WhnfStepAction::TryReduceQuot => {
+                            if let Some((name, _)) = const_head {
+                                if let Some(decl) = self.dag.get_decl(name) {
+                                    if let ExportDeclDetail::Quot { quot_kind } = decl.detail {
+                                        if let Some(reduced) = self.try_reduce_quot(
+                                            quot_kind,
                                             &args,
                                             depth.saturating_add(1),
                                         )? {
-                                            e = nat_res;
+                                            e = reduced;
                                             continue;
                                         }
                                     }
                                 }
-                                ExportDeclDetail::Axiom
-                                | ExportDeclDetail::Thm
-                                | ExportDeclDetail::Opaque
-                                | ExportDeclDetail::Ind {
-                                    num_params: _,
-                                    num_indices: _,
-                                    all: _,
-                                    ctors: _,
-                                    is_rec: _,
-                                    is_reflexive: _,
-                                    num_nested: _,
-                                }
-                                | ExportDeclDetail::Ctor {
-                                    induct: _,
-                                    cidx: _,
-                                    num_params: _,
-                                    num_fields: _,
-                                } => {}
                             }
+                        }
+                        WhnfStepAction::TryReduceNatBuiltin => {
+                            if let Some((name, _)) = const_head {
+                                if let Some(nat_res) = self.try_reduce_nat_builtin(
+                                    name,
+                                    &args,
+                                    depth.saturating_add(1),
+                                )? {
+                                    e = nat_res;
+                                    continue;
+                                }
+                            }
+                        }
+                        WhnfStepAction::RebuildAppWithNewHead => {
+                            return self.exprs.mk_apps(head_w, &args);
+                        }
+                        WhnfStepAction::ReturnCurrent
+                        | WhnfStepAction::ReduceZetaFVar
+                        | WhnfStepAction::ReduceZetaLet
+                        | WhnfStepAction::ReduceProj
+                        | WhnfStepAction::UnfoldDef => {
+                            return Ok(e);
                         }
                     }
                     if head_w != head {
@@ -3354,16 +3506,14 @@ impl<'a> KernelChecker<'a> {
         Ok(Some(self.exprs.mk_apps(val_inst, &args)?))
     }
 
-    /// Full WHNF reduction including δ-unfolding of `Def`s (with closed-term memoization).
+    /// Full WHNF reduction including δ-unfolding of `Def`s (with fuel-monotone closed-term memoization).
     fn whnf(&mut self, orig: KExprId, depth: usize) -> Result<KExprId, NoStdKernelError> {
         self.check_depth(depth)?;
         if let Some(cached) = self.lookup_closed_memo(orig, MemoCacheKind::ClosedWhnf) {
             return Ok(cached);
         }
-        let cacheable = is_expr_closed_for_memo(
-            self.exprs.loose_bvar_range(orig),
-            self.exprs.has_fvar(orig),
-        );
+        let orig_lbr = self.exprs.loose_bvar_range(orig);
+        let orig_has_fv = self.exprs.has_fvar(orig);
         let mut e = orig;
         loop {
             e = self.whnf_core(e, depth.saturating_add(1))?;
@@ -3373,8 +3523,10 @@ impl<'a> KernelChecker<'a> {
             }
             break;
         }
-        if cacheable {
-            self.closed_whnf_cache.insert(orig, e);
+        if let DriverMemoInsertDecision::CacheExpr(id) =
+            decide_memo_insert(orig_lbr, orig_has_fv, DriverMemoVerdict::VerifiedExpr(e.0))
+        {
+            self.closed_whnf_cache.insert(orig, KExprId(id));
         }
         Ok(e)
     }
@@ -3410,18 +3562,39 @@ impl<'a> KernelChecker<'a> {
         check: bool,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        self.check_budget(depth)?;
-
         let memo_kind = if check {
             MemoCacheKind::CheckedType
         } else {
             MemoCacheKind::InferredType
         };
-        if let Some(cached) = self.lookup_closed_memo(e, memo_kind) {
-            return Ok(cached);
+        let e_lbr = self.exprs.loose_bvar_range(e);
+        let e_has_fv = self.exprs.has_fvar(e);
+        let cached_opt = self.lookup_closed_memo(e, memo_kind);
+        let cache_key = ClosedTermCacheKey {
+            env_epoch: self.env_epoch,
+            univ_context_hash: 0,
+            expr_id: e.0,
+            kind: memo_kind,
+        };
+        let (next_budget, enter_action) = infer_type_driver_step(
+            self.budget_state(),
+            depth,
+            InferStepInput::Enter {
+                has_cached_hit: cached_opt.is_some(),
+                cached_expr_id: cached_opt.map_or(0, |c| c.0),
+                entry_key: cache_key,
+                query_key: cache_key,
+                query_loose_bvar_range: e_lbr,
+                query_has_fvar: e_has_fv,
+                allow_base_overlay: true,
+                base_env_epoch: self.base_env_epoch,
+            },
+        )
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        if let InferStepAction::ReturnCached(id) = enter_action {
+            return Ok(KExprId(id));
         }
-        let cacheable =
-            is_expr_closed_for_memo(self.exprs.loose_bvar_range(e), self.exprs.has_fvar(e));
 
         let result = match self.exprs.get(e).clone() {
             KExpr::BVar(idx) => {
@@ -3809,10 +3982,13 @@ impl<'a> KernelChecker<'a> {
             }
         };
 
-        if cacheable {
-            self.inferred_type_cache.insert(e, result);
+        if let DriverMemoInsertDecision::CacheExpr(id) =
+            decide_memo_insert(e_lbr, e_has_fv, DriverMemoVerdict::VerifiedExpr(result.0))
+        {
+            let cached_id = KExprId(id);
+            self.inferred_type_cache.insert(e, cached_id);
             if check {
-                self.checked_type_cache.insert(e, result);
+                self.checked_type_cache.insert(e, cached_id);
             }
         }
         Ok(result)
@@ -3904,22 +4080,26 @@ impl<'a> KernelChecker<'a> {
         let KExpr::Sort(u) = *self.exprs.get(sw) else {
             return Ok(None);
         };
-        let decision = guard_proof_irrelevance(
+        let (next_budget, action) = is_def_eq_driver_step(
+            self.budget_state(),
+            depth,
             self.levels.base_slice(),
             &self.levels.nodes,
-            lhs_sort_or_pi,
-            rhs_sort_or_pi,
-            u.0,
-            256,
+            DefEqStepInput::FastCheck {
+                lhs_id: t.0,
+                rhs_id: s.0,
+                lhs_is_sort_or_pi: lhs_sort_or_pi,
+                rhs_is_sort_or_pi: rhs_sort_or_pi,
+                has_inferred_sort: true,
+                sort_level: u.0,
+                level_fuel: 256,
+            },
         )
-        .map_err(|_| {
-            NoStdKernelError::new(
-                E_KERNEL_FUEL_EXHAUSTED,
-                "universe level fuel exhausted during Sort 0 proof-irrelevance guard",
-            )
-        })?;
-        match decision {
-            ProofIrrelDecision::ApplyRequireTypesEq => {
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        match action {
+            DefEqStepAction::ReturnBool(b) => Ok(Some(b)),
+            DefEqStepAction::ApplyProofIrrelCheckTypes => {
                 let s_ty = self.infer_type_core(s, false, depth.saturating_add(1))?;
                 Ok(Some(self.is_def_eq_core(
                     t_ty,
@@ -3927,7 +4107,16 @@ impl<'a> KernelChecker<'a> {
                     depth.saturating_add(1),
                 )?))
             }
-            ProofIrrelDecision::NotApplicable => Ok(None),
+            DefEqStepAction::ContinueStructural
+            | DefEqStepAction::ExpandLeftNatLit
+            | DefEqStepAction::ExpandRightNatLit
+            | DefEqStepAction::CompareBinderPair
+            | DefEqStepAction::ApplyFunEtaLeft
+            | DefEqStepAction::ApplyFunEtaRight
+            | DefEqStepAction::UnfoldLeftDelta
+            | DefEqStepAction::UnfoldRightDelta
+            | DefEqStepAction::RetryAfterFullWhnf
+            | DefEqStepAction::FallbackNeutralOrStructEta => Ok(None),
         }
     }
 
@@ -4011,9 +4200,25 @@ impl<'a> KernelChecker<'a> {
         s_in: KExprId,
         depth: usize,
     ) -> Result<bool, NoStdKernelError> {
-        self.check_budget(depth)?;
-        if t_in == s_in {
-            return Ok(true);
+        let (next_budget, entry_action) = is_def_eq_driver_step(
+            self.budget_state(),
+            depth,
+            self.levels.base_slice(),
+            &self.levels.nodes,
+            DefEqStepInput::FastCheck {
+                lhs_id: t_in.0,
+                rhs_id: s_in.0,
+                lhs_is_sort_or_pi: false,
+                rhs_is_sort_or_pi: false,
+                has_inferred_sort: false,
+                sort_level: 0,
+                level_fuel: 256,
+            },
+        )
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        if let DefEqStepAction::ReturnBool(b) = entry_action {
+            return Ok(b);
         }
         if let Some(irrel) = self.try_proof_irrel(t_in, s_in, depth.saturating_add(1))? {
             return Ok(irrel);
@@ -4151,39 +4356,65 @@ impl<'a> KernelChecker<'a> {
                 _ => {}
             }
 
-            // Lazy delta reduction: try matching identical heads before unfolding
+            // Lazy delta reduction: try matching identical heads before unfolding,
+            // dispatched via Verus `is_def_eq_driver_step(DefEqStepInput::LazyDelta)`.
             let (th, targs) = self.exprs.decompose_app(t);
             let (sh, sargs) = self.exprs.decompose_app(s);
+            let mut same_const_head_and_arity = false;
+            let mut levels_and_args_eq = false;
             if targs.len() == sargs.len() {
                 if let (
                     KExpr::Const { name: n1, us: u1 },
                     KExpr::Const { name: n2, us: u2 },
                 ) = (self.exprs.get(th).clone(), self.exprs.get(sh).clone())
                 {
-                    if n1 == n2
-                        && self.level_list_eq(&u1, &u2)?
-                        && self.is_def_eq_args(&targs, &sargs, depth.saturating_add(1))?
-                    {
-                        return Ok(true);
+                    if n1 == n2 {
+                        same_const_head_and_arity = true;
+                        levels_and_args_eq = self.level_list_eq(&u1, &u2)?
+                            && self.is_def_eq_args(&targs, &sargs, depth.saturating_add(1))?;
                     }
                 }
             }
 
-            // Unfold Def with higher reducibility priority via Verus `choose_delta_unfold_side`
-            match choose_delta_unfold_side(self.def_unfold_hint(t), self.def_unfold_hint(s)) {
-                DeltaUnfoldSide::UnfoldLeft => {
+            let left_hint = self.def_unfold_hint(t);
+            let right_hint = self.def_unfold_hint(s);
+            let (next_budget, delta_action) = is_def_eq_driver_step(
+                self.budget_state(),
+                depth,
+                self.levels.base_slice(),
+                &self.levels.nodes,
+                DefEqStepInput::LazyDelta {
+                    same_const_head_and_arity,
+                    levels_and_args_eq,
+                    left_hint,
+                    right_hint,
+                },
+            )
+            .map_err(|err| self.map_driver_step_err(err))?;
+            self.steps = next_budget.steps;
+            match delta_action {
+                DefEqStepAction::ReturnBool(b) => return Ok(b),
+                DefEqStepAction::UnfoldLeftDelta => {
                     if let Some(ut) = self.try_unfold_def(t, depth.saturating_add(1))? {
                         t = self.whnf_core(ut, depth.saturating_add(1))?;
                         continue;
                     }
                 }
-                DeltaUnfoldSide::UnfoldRight => {
+                DefEqStepAction::UnfoldRightDelta => {
                     if let Some(us_e) = self.try_unfold_def(s, depth.saturating_add(1))? {
                         s = self.whnf_core(us_e, depth.saturating_add(1))?;
                         continue;
                     }
                 }
-                DeltaUnfoldSide::UnfoldNone => break,
+                DefEqStepAction::FallbackNeutralOrStructEta
+                | DefEqStepAction::ApplyProofIrrelCheckTypes
+                | DefEqStepAction::ContinueStructural
+                | DefEqStepAction::ExpandLeftNatLit
+                | DefEqStepAction::ExpandRightNatLit
+                | DefEqStepAction::CompareBinderPair
+                | DefEqStepAction::ApplyFunEtaLeft
+                | DefEqStepAction::ApplyFunEtaRight
+                | DefEqStepAction::RetryAfterFullWhnf => break,
             }
             break;
         }
@@ -4191,7 +4422,19 @@ impl<'a> KernelChecker<'a> {
         // Check if full WHNF makes any further progress (e.g. blocked Rec/Proj)
         let tw = self.whnf(t, depth.saturating_add(1))?;
         let sw = self.whnf(s, depth.saturating_add(1))?;
-        if tw != t || sw != s {
+        let (next_budget, retry_action) = is_def_eq_driver_step(
+            self.budget_state(),
+            depth,
+            self.levels.base_slice(),
+            &self.levels.nodes,
+            DefEqStepInput::FullWhnfRetry {
+                lhs_changed: tw != t,
+                rhs_changed: sw != s,
+            },
+        )
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        if matches!(retry_action, DefEqStepAction::RetryAfterFullWhnf) {
             return self.is_def_eq_core(tw, sw, depth.saturating_add(1));
         }
 
@@ -4907,7 +5150,11 @@ impl<'a> KernelChecker<'a> {
         Ok((params, ind_level))
     }
 
-    fn check_ind_decl(&mut self, decl: &ExportDecl, ty_k: KExprId) -> Result<(), NoStdKernelError> {
+    fn check_ind_decl(
+        &mut self,
+        decl: &ExportDecl,
+        ty_k: KExprId,
+    ) -> Result<VerifiedDeclSummary, NoStdKernelError> {
         let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_IND, msg);
         let ExportDeclDetail::Ind {
             num_params,
@@ -5142,7 +5389,30 @@ impl<'a> KernelChecker<'a> {
                 )));
             }
         }
-        Ok(())
+        let (next_budget, summary) = check_decl_driver(
+            self.budget_state(),
+            self.levels.base_slice(),
+            &self.levels.nodes,
+            DeclCheckInput {
+                decl_name: decl.name,
+                level_params_unique: true,
+                level_params_len: decl.level_params.len(),
+                expr_level_params_valid: true,
+                payload: DeclCheckPayload::Ind {
+                    self_name: decl.name,
+                    all,
+                    has_value_expr: decl.value_expr.is_some(),
+                    num_nested,
+                    is_rec,
+                    is_delta_decl: is_delta,
+                    is_pinned_nested,
+                    ty_is_sort: true,
+                },
+            },
+        )
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        Ok(summary)
     }
 
     fn check_strictly_positive(
@@ -5294,7 +5564,11 @@ impl<'a> KernelChecker<'a> {
         }
     }
 
-    fn check_ctor_decl(&mut self, decl: &ExportDecl, ty_k: KExprId) -> Result<(), NoStdKernelError> {
+    fn check_ctor_decl(
+        &mut self,
+        decl: &ExportDecl,
+        ty_k: KExprId,
+    ) -> Result<VerifiedDeclSummary, NoStdKernelError> {
         let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_CTOR, msg);
         let ExportDeclDetail::Ctor {
             induct,
@@ -5565,7 +5839,41 @@ impl<'a> KernelChecker<'a> {
                 }
             }
             Ok(())
-        })
+        })?;
+        let is_delta = self.is_delta_decl_id(decl.name);
+        let (next_budget, summary) = check_decl_driver(
+            self.budget_state(),
+            self.levels.base_slice(),
+            &self.levels.nodes,
+            DeclCheckInput {
+                decl_name: decl.name,
+                level_params_unique: true,
+                level_params_len: decl.level_params.len(),
+                expr_level_params_valid: true,
+                payload: DeclCheckPayload::Ctor {
+                    has_value_expr: decl.value_expr.is_some(),
+                    ctor_name: decl.name,
+                    cidx,
+                    ctor_num_params: num_params,
+                    ctor_num_fields: num_fields,
+                    ctor_lps: &decl.level_params,
+                    ind_num_params: ind_np,
+                    ind_ctors,
+                    ind_lps: &ind_decl.level_params,
+                    ind_is_rec,
+                    max_depth: self.limits.max_depth,
+                    num_nested,
+                    is_delta_decl: is_delta,
+                    ctor_pinned_nested,
+                    ind_pinned_nested,
+                    ty_is_sort: true,
+                    strict_positivity_ok: true,
+                },
+            },
+        )
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        Ok(summary)
     }
 
     /// Lean 4 subsingleton elimination rule for `Prop` (or potentially-`Prop`) inductives:
@@ -5668,7 +5976,7 @@ impl<'a> KernelChecker<'a> {
         decl: &ExportDecl,
         ty_k: KExprId,
         allowed_lps: &BTreeSet<u32>,
-    ) -> Result<(), NoStdKernelError> {
+    ) -> Result<VerifiedDeclSummary, NoStdKernelError> {
         let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_REC, msg);
         if decl.value_expr.is_some() {
             return Err(inv(format!(
@@ -5719,7 +6027,16 @@ impl<'a> KernelChecker<'a> {
                 let rhs_k = self.import_expr(rule.rhs, 0)?;
                 let _ = self.infer_type_core(rhs_k, true, 0)?;
             }
-            return Ok(());
+            self.check_budget(0)?;
+            return Ok(VerifiedDeclSummary {
+                name: decl.name,
+                kind: DriverDeclKind::Rec,
+                permitted_axiom_bit: 0,
+                is_monomorphic: decl.level_params.is_empty(),
+                type_is_strict_prop: false,
+                value_matches_type: false,
+                kind_obligations_verified: true,
+            });
         }
 
         // Locate target inductive in `all` matching `<target_ind>.rec`.
@@ -5821,24 +6138,25 @@ impl<'a> KernelChecker<'a> {
                     }
                 )
             });
+        let rec_telescope_inp = RecTelescopeInput {
+            has_value_expr: decl.value_expr.is_some(),
+            all_len: all.len(),
+            num_params,
+            ind_num_params: ind_np,
+            num_indices,
+            ind_num_indices: ind_ni,
+            num_motives,
+            num_minors,
+            total_minors,
+            rules_len: rules.len(),
+            target_ctors_len: target_ctors.len(),
+            ind_is_prop,
+            can_large_elim,
+            k_flag: k,
+            k_single_ctor_zero_fields,
+        };
         let elim_mode = validate_rec_telescope_and_elim(
-            RecTelescopeInput {
-                has_value_expr: decl.value_expr.is_some(),
-                all_len: all.len(),
-                num_params,
-                ind_num_params: ind_np,
-                num_indices,
-                ind_num_indices: ind_ni,
-                num_motives,
-                num_minors,
-                total_minors,
-                rules_len: rules.len(),
-                target_ctors_len: target_ctors.len(),
-                ind_is_prop,
-                can_large_elim,
-                k_flag: k,
-                k_single_ctor_zero_fields,
-            },
+            rec_telescope_inp,
             &decl.level_params,
             &target_ind_decl.level_params,
         )
@@ -6451,10 +6769,30 @@ impl<'a> KernelChecker<'a> {
             }
         }
 
-        Ok(())
+        let (next_budget, summary) = check_decl_driver(
+            self.budget_state(),
+            self.levels.base_slice(),
+            &self.levels.nodes,
+            DeclCheckInput {
+                decl_name: decl.name,
+                level_params_unique: true,
+                level_params_len: decl.level_params.len(),
+                expr_level_params_valid: true,
+                payload: DeclCheckPayload::Rec {
+                    inp: rec_telescope_inp,
+                    rec_lps: &decl.level_params,
+                    ind_lps: &target_ind_decl.level_params,
+                    ty_is_sort: true,
+                    rules_verified: true,
+                },
+            },
+        )
+        .map_err(|err| self.map_driver_step_err(err))?;
+        self.steps = next_budget.steps;
+        Ok(summary)
     }
 
-    fn check_decl(&mut self, decl: &ExportDecl) -> Result<(), NoStdKernelError> {
+    fn check_decl(&mut self, decl: &ExportDecl) -> Result<VerifiedDeclSummary, NoStdKernelError> {
         let mut allowed_lps: BTreeSet<u32> = BTreeSet::new();
         for &lp in &decl.level_params {
             if !allowed_lps.insert(lp) {
@@ -6484,35 +6822,51 @@ impl<'a> KernelChecker<'a> {
                     .dag
                     .compute_transitive_decl_digest_by_id(decl.name)
                     .map_err(|e| NoStdKernelError::new(denial, e.message))?;
-                verify_permitted_axiom_admission(ax_name.as_bytes(), &actual_digest).map_err(
-                    |err| match err {
-                        IndCoreError::ForgedAxiomDigest => NoStdKernelError::new(
-                            denial,
-                            format!(
-                                "forged permitted axiom `{ax_name}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom"
-                            ),
-                        ),
-                        _ => NoStdKernelError::new(
-                            denial,
-                            format!("reachable forbidden axiom `{ax_name}`"),
-                        ),
-                    },
-                )?;
                 let _ = self.ensure_sort(ty_k, 0)?;
-                Ok(())
+                let (next_budget, summary) = check_decl_driver(
+                    self.budget_state(),
+                    self.levels.base_slice(),
+                    &self.levels.nodes,
+                    DeclCheckInput {
+                        decl_name: decl.name,
+                        level_params_unique: true,
+                        level_params_len: decl.level_params.len(),
+                        expr_level_params_valid: true,
+                        payload: DeclCheckPayload::Axiom {
+                            ax_name_bytes: ax_name.as_bytes(),
+                            actual_digest: &actual_digest,
+                            ty_is_sort: true,
+                        },
+                    },
+                )
+                .map_err(|err| match err {
+                    DriverCoreError::ForgedAxiomDigest => NoStdKernelError::new(
+                        denial,
+                        format!(
+                            "forged permitted axiom `{ax_name}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom"
+                        ),
+                    ),
+                    DriverCoreError::ForbiddenAxiom => NoStdKernelError::new(
+                        denial,
+                        format!("reachable forbidden axiom `{ax_name}`"),
+                    ),
+                    other => self.map_driver_step_err(other),
+                })?;
+                self.steps = next_budget.steps;
+                Ok(summary)
             }
             ExportDeclDetail::Thm => {
                 let ty_level = self.ensure_sort(ty_k, 0)?;
                 let ty_is_prop = self.levels.is_zero(ty_level)?;
-                check_theorem_typing(true, ty_is_prop, true).map_err(|_| {
-                    NoStdKernelError::new(
+                if !ty_is_prop {
+                    return Err(NoStdKernelError::new(
                         E_KERNEL_THEOREM_NOT_PROP,
                         format!(
                             "theorem `{}` type does not live in Prop (Sort 0)",
                             self.dag.names().display(decl.name)
                         ),
-                    )
-                })?;
+                    ));
+                }
                 let val_id = decl.value_expr.ok_or_else(|| {
                     NoStdKernelError::new(
                         E_KERNEL_TYPE_MISMATCH,
@@ -6522,18 +6876,45 @@ impl<'a> KernelChecker<'a> {
                 let val_k = self.import_expr(val_id, 0)?;
                 let val_ty = self.infer_type_core(val_k, true, 0)?;
                 let eq = self.is_def_eq_core(val_ty, ty_k, 0)?;
-                check_theorem_typing(true, ty_is_prop, eq).map_err(|_| {
-                    NoStdKernelError::new(
+                let (next_budget, summary) = check_decl_driver(
+                    self.budget_state(),
+                    self.levels.base_slice(),
+                    &self.levels.nodes,
+                    DeclCheckInput {
+                        decl_name: decl.name,
+                        level_params_unique: true,
+                        level_params_len: decl.level_params.len(),
+                        expr_level_params_valid: true,
+                        payload: DeclCheckPayload::Thm {
+                            ty_is_sort: true,
+                            ty_sort_level: ty_level.0,
+                            level_fuel: 256,
+                            has_value_expr: true,
+                            val_ty_def_eq_ty: eq,
+                        },
+                    },
+                )
+                .map_err(|err| match err {
+                    DriverCoreError::TheoremNotProp => NoStdKernelError::new(
+                        E_KERNEL_THEOREM_NOT_PROP,
+                        format!(
+                            "theorem `{}` type does not live in Prop (Sort 0)",
+                            self.dag.names().display(decl.name)
+                        ),
+                    ),
+                    DriverCoreError::TypeMismatch => NoStdKernelError::new(
                         E_KERNEL_TYPE_MISMATCH,
                         format!(
                             "theorem `{}` proof term type does not match theorem statement",
                             self.dag.names().display(decl.name)
                         ),
-                    )
+                    ),
+                    other => self.map_driver_step_err(other),
                 })?;
-                Ok(())
+                self.steps = next_budget.steps;
+                Ok(summary)
             }
-            ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Opaque => {
+            ExportDeclDetail::Def { hints: _ } => {
                 let _ = self.ensure_sort(ty_k, 0)?;
                 let val_id = decl.value_expr.ok_or_else(|| {
                     NoStdKernelError::new(
@@ -6543,19 +6924,105 @@ impl<'a> KernelChecker<'a> {
                 })?;
                 let val_k = self.import_expr(val_id, 0)?;
                 let val_ty = self.infer_type_core(val_k, true, 0)?;
-                if !self.is_def_eq_core(val_ty, ty_k, 0)? {
-                    return Err(NoStdKernelError::new(
+                let eq = self.is_def_eq_core(val_ty, ty_k, 0)?;
+                let (next_budget, summary) = check_decl_driver(
+                    self.budget_state(),
+                    self.levels.base_slice(),
+                    &self.levels.nodes,
+                    DeclCheckInput {
+                        decl_name: decl.name,
+                        level_params_unique: true,
+                        level_params_len: decl.level_params.len(),
+                        expr_level_params_valid: true,
+                        payload: DeclCheckPayload::Def {
+                            ty_is_sort: true,
+                            has_value_expr: true,
+                            val_ty_def_eq_ty: eq,
+                        },
+                    },
+                )
+                .map_err(|err| match err {
+                    DriverCoreError::TypeMismatch => NoStdKernelError::new(
                         E_KERNEL_TYPE_MISMATCH,
                         format!(
                             "def `{}` value type does not match declared type",
                             self.dag.names().display(decl.name)
                         ),
-                    ));
-                }
-                Ok(())
+                    ),
+                    other => self.map_driver_step_err(other),
+                })?;
+                self.steps = next_budget.steps;
+                Ok(summary)
+            }
+            ExportDeclDetail::Opaque => {
+                let _ = self.ensure_sort(ty_k, 0)?;
+                let val_id = decl.value_expr.ok_or_else(|| {
+                    NoStdKernelError::new(
+                        E_KERNEL_TYPE_MISMATCH,
+                        format!("def `{}` missing value term", self.dag.names().display(decl.name)),
+                    )
+                })?;
+                let val_k = self.import_expr(val_id, 0)?;
+                let val_ty = self.infer_type_core(val_k, true, 0)?;
+                let eq = self.is_def_eq_core(val_ty, ty_k, 0)?;
+                let (next_budget, summary) = check_decl_driver(
+                    self.budget_state(),
+                    self.levels.base_slice(),
+                    &self.levels.nodes,
+                    DeclCheckInput {
+                        decl_name: decl.name,
+                        level_params_unique: true,
+                        level_params_len: decl.level_params.len(),
+                        expr_level_params_valid: true,
+                        payload: DeclCheckPayload::Opaque {
+                            ty_is_sort: true,
+                            has_value_expr: true,
+                            val_ty_def_eq_ty: eq,
+                        },
+                    },
+                )
+                .map_err(|err| match err {
+                    DriverCoreError::TypeMismatch => NoStdKernelError::new(
+                        E_KERNEL_TYPE_MISMATCH,
+                        format!(
+                            "def `{}` value type does not match declared type",
+                            self.dag.names().display(decl.name)
+                        ),
+                    ),
+                    other => self.map_driver_step_err(other),
+                })?;
+                self.steps = next_budget.steps;
+                Ok(summary)
             }
             ExportDeclDetail::Quot { quot_kind } => {
-                self.check_quot_decl(decl, *quot_kind, ty_k)
+                self.check_quot_decl(decl, *quot_kind, ty_k)?;
+                let driver_qk = match *quot_kind {
+                    QuotKind::Type => DriverQuotKind::Type,
+                    QuotKind::Ctor => DriverQuotKind::Ctor,
+                    QuotKind::Lift => DriverQuotKind::Lift,
+                    QuotKind::Ind => DriverQuotKind::Ind,
+                };
+                let (next_budget, summary) = check_decl_driver(
+                    self.budget_state(),
+                    self.levels.base_slice(),
+                    &self.levels.nodes,
+                    DeclCheckInput {
+                        decl_name: decl.name,
+                        level_params_unique: true,
+                        level_params_len: decl.level_params.len(),
+                        expr_level_params_valid: true,
+                        payload: DeclCheckPayload::Quot {
+                            quot_kind: driver_qk,
+                            has_value_expr: decl.value_expr.is_some(),
+                            quot_eq_single_ctor_valid: true,
+                            ty_is_sort: true,
+                            quot_shape_valid: true,
+                        },
+                    },
+                )
+                .map_err(|err| self.map_driver_step_err(err))?;
+                self.steps = next_budget.steps;
+                Ok(summary)
             }
             ExportDeclDetail::Ind {
                 num_params: _,
@@ -7090,12 +7557,18 @@ pub fn check_export_dag_kernel(
         max_expr_nodes,
         max_decls,
     } = *limits;
-    if max_steps == 0 || max_depth == 0 || max_expr_nodes == 0 || max_decls == 0 {
-        return Err(NoStdKernelError::new(
+    validate_driver_limits(DriverLimits {
+        max_steps,
+        max_depth,
+        max_expr_nodes,
+        max_decls,
+    })
+    .map_err(|_| {
+        NoStdKernelError::new(
             E_KERNEL_FUEL_EXHAUSTED,
             "all KernelCheckLimits budgets must be strictly positive",
-        ));
-    }
+        )
+    })?;
 
     let root_name = dag.names().lookup_dotted(target_root).ok_or_else(|| {
         NoStdKernelError::new(
@@ -7189,6 +7662,8 @@ pub struct BaseEnvCheckpoint {
     closure_blake3: [u8; 32],
     base_decl_names: BTreeSet<String>,
     verified_base_decl_ids: BTreeSet<u32>,
+    sorted_base_decl_ids: Vec<u32>,
+    base_permitted_axiom_mask: u8,
     extra_base_names: BTreeMap<String, u32>,
     base_dag: ExportDag,
     levels: FrozenLevelArena,
@@ -7361,12 +7836,18 @@ fn validate_limits(limits: &KernelCheckLimits) -> Result<(), NoStdKernelError> {
         max_expr_nodes,
         max_decls,
     } = *limits;
-    if max_steps == 0 || max_depth == 0 || max_expr_nodes == 0 || max_decls == 0 {
-        return Err(NoStdKernelError::new(
+    validate_driver_limits(DriverLimits {
+        max_steps,
+        max_depth,
+        max_expr_nodes,
+        max_decls,
+    })
+    .map_err(|_| {
+        NoStdKernelError::new(
             E_KERNEL_FUEL_EXHAUSTED,
             "all KernelCheckLimits budgets must be strictly positive",
-        ));
-    }
+        )
+    })?;
     Ok(())
 }
 
@@ -7599,10 +8080,24 @@ pub fn checkpoint_base_dag(
         .map(|&a| a.to_string())
         .collect();
 
+    let mut base_permitted_axiom_mask: u8 = 0;
+    if axioms_set.contains("propext") {
+        base_permitted_axiom_mask |= AXIOM_BIT_PROPEXT;
+    }
+    if axioms_set.contains("Classical.choice") {
+        base_permitted_axiom_mask |= AXIOM_BIT_CLASSICAL_CHOICE;
+    }
+    if axioms_set.contains("Quot.sound") {
+        base_permitted_axiom_mask |= AXIOM_BIT_QUOT_SOUND;
+    }
+    let sorted_base_decl_ids: Vec<u32> = verified_base_decl_ids.iter().copied().collect();
+
     Ok(BaseEnvCheckpoint {
         closure_blake3,
         base_decl_names,
         verified_base_decl_ids,
+        sorted_base_decl_ids,
+        base_permitted_axiom_mask,
         extra_base_names,
         base_dag,
         levels,
