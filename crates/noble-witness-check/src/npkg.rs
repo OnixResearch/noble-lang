@@ -1072,7 +1072,12 @@ fn verify_keyless_symbol_receipts(
 
     let mut live_kernels = match replay_policy {
         NpkgReplayPolicy::StaticUnreplayed => None,
-        NpkgReplayPolicy::RequireLiveReplay(cfg) => Some((*cfg, verify_pinned_replay_kernels(cfg)?)),
+        NpkgReplayPolicy::RequireLiveReplay(cfg) => {
+            if let Some(s) = symbols.iter().find(|s| pinned.stmt_pin(&s.symbol_name).is_none()) {
+                return Err(werr("E_NPKG_PINNED_STMT_MISSING", format!("consumer pinned-spec manifest must bind `stmt_blake3` for live-replayed symbol `{}`", s.symbol_name)));
+            }
+            Some((*cfg, verify_pinned_replay_kernels(cfg)?))
+        }
     };
 
     let policy = ReleasePolicy::pinned_435();
@@ -1129,22 +1134,10 @@ fn verify_keyless_symbol_receipts(
                 format!("symbol `{symbol_name}` carries ignored per-symbol LMS signature in keyless mode"),
             ));
         }
-        let Some(pinned_stmt_b3) = pinned.stmt_pin(&symbol_name) else {
-            return Err(werr(
-                "E_NPKG_PINNED_STMT_MISSING",
-                format!(
-                    "consumer pinned-spec manifest must bind `stmt_blake3` for keyless witness symbol `{symbol_name}`"
-                ),
-            ));
-        };
-        if pinned_stmt_b3 != sym_stmt_b3 {
-            return Err(werr(
-                "E_NPKG_PINNED_STMT_MISMATCH",
-                format!(
-                    "symbol `{symbol_name}` stmt_blake3 `{stmt_blake3}` differs from consumer pin `{}`",
-                    encode_hex(&pinned_stmt_b3)
-                ),
-            ));
+        match (pinned.stmt_pin(&symbol_name), live_kernels.is_some()) {
+            (Some(p), _) if p != sym_stmt_b3 => return Err(werr("E_NPKG_PINNED_STMT_MISMATCH", format!("symbol `{symbol_name}` stmt_blake3 `{stmt_blake3}` differs from consumer pin `{}`", encode_hex(&p)))),
+            (None, true) => return Err(werr("E_NPKG_PINNED_STMT_MISSING", format!("consumer pinned-spec manifest must bind `stmt_blake3` for live-replayed symbol `{symbol_name}`"))),
+            (Some(_), _) | (None, false) => {}
         }
         let entry_art_b3 = decode_strict_hex_32(&artifact_blake3, "symbol.artifact_blake3")?;
         let claim_b3 = decode_strict_hex_32(&claim_id, "symbol.claim_id")?;

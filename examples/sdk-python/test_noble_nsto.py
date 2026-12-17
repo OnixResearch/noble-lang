@@ -331,9 +331,9 @@ class TestNstoConformanceAndLiveNoDlopen(unittest.TestCase):
             self.assertEqual(tbl.table_blake3().hex(), expected_golden_v2)
 
     def test_verified_abi_bridge_parity_all_40_vectors_and_golden_table(self) -> None:
-        lib_path = os.environ.get("NOBLE_VERIFY_ABI_LIB")
-        if not lib_path or not Path(lib_path).is_file():
-            self.skipTest("NOBLE_VERIFY_ABI_LIB not set")
+        lib_path = nsto.discover_verified_abi_lib()
+        if not lib_path:
+            self.skipTest("libnoble_verify_abi not built")
         doc = json.loads((SUITE_ROOT / "conformance_vectors.json").read_text(encoding="utf-8"))
         vectors = doc["vectors"]
         self.assertEqual(len(vectors), 40)

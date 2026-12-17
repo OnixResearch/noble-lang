@@ -873,6 +873,7 @@ fn verify_symbol_receipt_bundle_witness(
     expected_bundle_b3: Option<&[u8; 32]>,
     selected_by_name: &BTreeMap<&str, &NpkgFlatSymbolEntry>,
     pinned_spec_ids: &BTreeMap<String, [u8; 32]>,
+    pinned_stmt_ids: &BTreeMap<String, [u8; 32]>,
 ) -> Result<(), AbiStatus> {
     let witness_str =
         core::str::from_utf8(view.witness_slice()).map_err(|_| AbiStatus::NpkgWitnessInvalid)?;
@@ -966,7 +967,7 @@ fn verify_symbol_receipt_bundle_witness(
         "option_b_export",
     ];
 
-    let mut entries_by_name: BTreeMap<&str, ([u8; 32], [u8; 32])> = BTreeMap::new();
+    let mut entries_by_name: BTreeMap<&str, ([u8; 32], [u8; 32], [u8; 32])> = BTreeMap::new();
     let mut parsed_entries: Vec<BundleEntry<'_>> = Vec::with_capacity(raw_symbols.len());
 
     for item in raw_symbols {
@@ -989,7 +990,7 @@ fn verify_symbol_receipt_bundle_witness(
         let entry_abi = decode_lower_hex32(obj.get("abi_id"), AbiStatus::NpkgWitnessInvalid)?;
         let entry_art =
             decode_lower_hex32(obj.get("artifact_blake3"), AbiStatus::NpkgWitnessInvalid)?;
-        let _ = decode_lower_hex32(obj.get("stmt_blake3"), AbiStatus::NpkgWitnessInvalid)?;
+        let entry_stmt = decode_lower_hex32(obj.get("stmt_blake3"), AbiStatus::NpkgWitnessInvalid)?;
         let _ = decode_lower_hex32(obj.get("claim_id"), AbiStatus::NpkgWitnessInvalid)?;
         let _ = decode_lower_hex32(
             obj.get("release_receipt_blake3"),
@@ -1012,7 +1013,7 @@ fn verify_symbol_receipt_bundle_witness(
             Some(JsonVal::Str(s)) => Ok(s.as_str()),
             _ => Err(AbiStatus::NpkgWitnessInvalid),
         };
-        entries_by_name.insert(sym_name, (entry_spec, entry_art));
+        entries_by_name.insert(sym_name, (entry_spec, entry_art, entry_stmt));
         parsed_entries.push(BundleEntry {
             symbol_name: sym_name,
             spec_id_str: str_field("spec_id")?,
@@ -1047,7 +1048,7 @@ fn verify_symbol_receipt_bundle_witness(
         return Err(AbiStatus::NpkgWitnessInvalid);
     }
     for (&sym_name, sym) in selected_by_name {
-        let Some(&(entry_spec, entry_art)) = entries_by_name.get(sym_name) else {
+        let Some(&(entry_spec, entry_art, entry_stmt)) = entries_by_name.get(sym_name) else {
             return Err(AbiStatus::NpkgWitnessInvalid);
         };
         let start = sym.exec_offset() as usize;
@@ -1067,6 +1068,11 @@ fn verify_symbol_receipt_bundle_witness(
         };
         if !ct_root_eq(&entry_spec, pinned_spec) {
             return Err(AbiStatus::NpkgPinMismatch);
+        }
+        if let Some(pinned_stmt) = pinned_stmt_ids.get(sym_name) {
+            if !ct_root_eq(&entry_stmt, pinned_stmt) {
+                return Err(AbiStatus::NpkgPinnedStmtMismatch);
+            }
         }
     }
 
@@ -1225,6 +1231,7 @@ pub fn verify_hosted_manifest_and_elf(
     }
 
     let mut pinned_spec_ids: BTreeMap<String, [u8; 32]> = BTreeMap::new();
+    let mut pinned_stmt_ids: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     for (sym_name, pin_val) in symbols_obj {
         let Some(&sym) = selected_by_name.get(sym_name.as_str()) else {
             return Err(AbiStatus::NpkgPinnedSpecMissing);
@@ -1233,7 +1240,10 @@ pub fn verify_hosted_manifest_and_elf(
             return Err(AbiStatus::NpkgPinnedSpecInvalid);
         };
         for key in pin_obj.keys() {
-            if !matches!(key.as_str(), "spec_id" | "artifact_blake3" | "exec_offset") {
+            if !matches!(
+                key.as_str(),
+                "spec_id" | "stmt_blake3" | "artifact_blake3" | "exec_offset"
+            ) {
                 return Err(AbiStatus::NpkgPinnedSpecInvalid);
             }
         }
@@ -1280,6 +1290,16 @@ pub fn verify_hosted_manifest_and_elf(
         } else if requires_spec_id {
             return Err(AbiStatus::NpkgPinnedSpecInvalid);
         }
+        if let Some(stmt_val) = pin_obj.get("stmt_blake3") {
+            if !matches!(stmt_val, JsonVal::Null) {
+                if !requires_spec_id {
+                    return Err(AbiStatus::NpkgPinnedSpecInvalid);
+                }
+                let expected_stmt =
+                    decode_lower_hex32(Some(stmt_val), AbiStatus::NpkgPinnedSpecInvalid)?;
+                pinned_stmt_ids.insert(sym_name.clone(), expected_stmt);
+            }
+        }
     }
 
     if witness_mode != Some("none") {
@@ -1289,6 +1309,7 @@ pub fn verify_hosted_manifest_and_elf(
             expected_bundle_b3.as_ref(),
             &selected_by_name,
             &pinned_spec_ids,
+            &pinned_stmt_ids,
         )?;
     }
 

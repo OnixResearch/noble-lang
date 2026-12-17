@@ -14,6 +14,7 @@ import { describe, expect, test } from "bun:test";
 import { CFunction, FFIType, ptr } from "bun:ffi";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { discoverVerifiedAbiLib } from "./noble_npkg";
 import {
   ArtifactBaseTable,
   NSTO_HONEST_TRUST_LEVEL,
@@ -451,7 +452,7 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
   });
 
   test("executes all 40 NSTO vectors + golden base-table BLAKE3 via Verus-backed libnoble_verify_abi", () => {
-    const libPath = process.env.NOBLE_VERIFY_ABI_LIB;
+    const libPath = discoverVerifiedAbiLib();
     if (!libPath || !existsSync(libPath)) {
       return;
     }

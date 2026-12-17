@@ -14,7 +14,7 @@
  */
 
 import { CFunction, dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
-import { abiStatusCodeString, blake3_256, getVerifiedAbiLib } from "./noble_npkg";
+import { abiStatusCodeString, blake3_256, discoverVerifiedAbiLib, getVerifiedAbiLib } from "./noble_npkg";
 
 // ---------------------------------------------------------------------------
 // Canonical `NSTO` v1 Wire Constants (shared byte-for-byte across Wave 54)
@@ -540,10 +540,69 @@ export function parseAndVerifyNsto(input: Uint8Array): VerifiedNstoArtifact {
   };
 }
 
+function projectVerifiedNstoFromAbi(
+  raw: Uint8Array,
+  summary: VerifiedAbiNstoSummary
+): VerifiedNstoArtifact {
+  const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
+  const deps: NstoDep[] = [];
+  for (let idx = 0; idx < summary.depCount; idx++) {
+    const off = NSTO_HEADER_SIZE + idx * NSTO_DEP_RECORD_SIZE;
+    deps.push({
+      depArtifactBlake3: raw.slice(off, off + 32),
+      depAbiId: raw.slice(off + 32, off + 64),
+    });
+  }
+  const entriesStart = NSTO_HEADER_SIZE + summary.depCount * NSTO_DEP_RECORD_SIZE;
+  const entries: NstoEntry[] = [];
+  for (let idx = 0; idx < summary.entryCount; idx++) {
+    const off = entriesStart + idx * NSTO_ENTRY_RECORD_SIZE;
+    entries.push({
+      contractId: raw.slice(off, off + 32),
+      slotIndex: dv.getUint32(off + 32, true),
+      bodyOffset: dv.getUint32(off + 36, true),
+      bodyLen: dv.getUint32(off + 40, true),
+      stackBoundBytes: dv.getUint32(off + 44, true),
+      capMask: dv.getBigUint64(off + 48, true),
+    });
+  }
+  const rxCode = raw.subarray(summary.codeOffset, summary.codeOffset + summary.codeLen);
+  return {
+    version: summary.version,
+    isaWireId: summary.isaWireId,
+    isaName: summary.isaName,
+    codeOffset: summary.codeOffset,
+    codeLen: summary.codeLen,
+    deps,
+    entries,
+    rxCode,
+    codeBlake3: summary.codeBlake3,
+    artifactBlake3: summary.artifactBlake3,
+    codeBlake3Hex: toHex(summary.codeBlake3),
+    artifactBlake3Hex: toHex(summary.artifactBlake3),
+    entryCount: entries.length,
+    depCount: deps.length,
+    trustLevel: NSTO_HONEST_TRUST_LEVEL,
+    leanProofReplayed: false,
+    admitted: false,
+    independentKernelVerified: false,
+    unverifiedTextBytes: 0,
+    wxClean: true,
+    honestScopeNotice: NSTO_HONEST_SCOPE_NOTICE,
+  };
+}
+
 export function verifyNstoPinned(
   input: Uint8Array,
   opts: NstoPinOptions = {}
 ): VerifiedNstoArtifact {
+  if (process.env.NOBLE_DISABLE_VERIFIED_ABI !== "1") {
+    const abiPath = discoverVerifiedAbiLib();
+    if (abiPath) {
+      const summary = verifyNstoViaVerifiedAbi(input, opts, abiPath);
+      return projectVerifiedNstoFromAbi(input, summary);
+    }
+  }
   const art = parseAndVerifyNsto(input);
   if (opts.expectedIsaWireId !== undefined && opts.expectedIsaWireId !== null) {
     if (art.isaWireId !== opts.expectedIsaWireId) {
@@ -996,6 +1055,12 @@ export class ArtifactBaseTable {
 
   tableBlake3(): Uint8Array {
     this.assertOpen();
+    if (process.env.NOBLE_DISABLE_VERIFIED_ABI !== "1") {
+      const abiPath = discoverVerifiedAbiLib();
+      if (abiPath) {
+        return computeBaseTableBlake3ViaVerifiedAbi(this, abiPath);
+      }
+    }
     const total = NSTO_TABLE_BLAKE3_DOMAIN.length + 4 + this.slots.length * 100;
     const buf = new Uint8Array(total);
     const dv = new DataView(buf.buffer);

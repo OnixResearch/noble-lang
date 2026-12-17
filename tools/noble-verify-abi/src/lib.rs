@@ -12,6 +12,8 @@ use core::ffi::c_char;
 use core::mem::size_of;
 use core::panic::AssertUnwindSafe;
 use core::slice;
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use noble_pcc_elf_core::elf64_loader::{read_u32_le, read_u64_le};
 use noble_pcc_elf_core::store_link_core::{
@@ -22,14 +24,21 @@ use noble_pcc_elf_core::store_link_core::{
 };
 use noble_verify_core::store_linked::{parse_and_verify_nsto_with_pins, NSTO_MAX_FILE_BYTES};
 use noble_verify_core::{
-    ct_root_eq, parse_and_verify_nsto, verify_npkg_structural_bytes, NpkgCoreErrorKind,
-    NpkgCoreIsaProfile, NpkgElfKind, NpkgStructuralView, NstoArtifact, NstoErrorKind, NstoIsa,
-    NPKG_MAX_FILE_BYTES, NPKG_MAX_METADATA_BYTES, NSTO_TABLE_DIGEST_DOMAIN,
+    ct_root_eq, parse_and_verify_nsto, verify_npkg_structural_bytes, BaseCheckpointRoots,
+    BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaVerifyPolicy, KernelCheckLimits,
+    NoStdLeanKernel, NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgStructuralView,
+    NstoArtifact, NstoErrorKind, NstoIsa, E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL,
+    E_DELTA_FORBIDDEN_AXIOM, E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_MAGIC,
+    E_DELTA_PAYLOAD_HASH_MISMATCH, E_DELTA_SHADOWS_BASE_DECL, E_DELTA_TRAILING_BYTES,
+    E_DELTA_TRUNCATED, E_DELTA_UNSUPPORTED_VERSION, E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNKNOWN_CONST,
+    MAX_DELTA_WIRE_BYTES, NPKG_MAX_FILE_BYTES, NPKG_MAX_METADATA_BYTES, NSTO_TABLE_DIGEST_DOMAIN,
 };
 
 pub const NOBLE_VERIFY_ABI_VERSION: u32 = 1;
 const MAX_MANIFEST_JSON_BYTES: usize = 1024 * 1024;
 const MAX_LOOKUP_SYM_BYTES: usize = 256;
+const MAX_NLD1_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+const MAX_CACHED_BASE_CHECKPOINTS: usize = 16;
 
 #[repr(i32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -93,6 +102,7 @@ pub enum AbiStatus {
     NpkgExecTextMismatch = -169,
     NpkgSymtabMismatch = -170,
     NpkgUnsupportedElfKind = -171,
+    NpkgPinnedStmtMismatch = -172,
 
     // `NSTO` v1 container, trampoline, base-table & hot-swap subsumption errors
     NstoTruncated = -201,
@@ -138,6 +148,27 @@ pub enum AbiStatus {
     NstoArtifactPinMismatch = -241,
     NstoCodePinMismatch = -242,
     NstoIsaMismatch = -243,
+
+    // `NLD1` binary Merkle-delta `#![no_std]` CIC proof replay errors
+    Nld1TooLarge = -301,
+    Nld1InvalidMagic = -302,
+    Nld1UnsupportedVersion = -303,
+    Nld1InvalidFlags = -304,
+    Nld1Truncated = -305,
+    Nld1TrailingBytes = -306,
+    Nld1PayloadHashMismatch = -307,
+    Nld1BaseClosureMismatch = -308,
+    Nld1ShadowsBaseDecl = -309,
+    Nld1DuplicateDecl = -310,
+    Nld1ForbiddenAxiom = -311,
+    Nld1InvalidIndex = -312,
+    Nld1MissingSymbolDelta = -313,
+    Nld1BaseInvalid = -314,
+    Nld1KernelTypeMismatch = -315,
+    Nld1KernelUnknownConst = -316,
+    Nld1KernelRejected = -317,
+    Nld1DeltaPinMismatch = -318,
+    Nld1BasePinMismatch = -319,
 }
 
 impl AbiStatus {
@@ -236,6 +267,38 @@ impl AbiStatus {
         Self::from_nsto_kind(NstoErrorKind::from_core(err))
     }
 
+    pub fn from_nld1_error_code(code: &str) -> Self {
+        if code == E_DELTA_INVALID_MAGIC {
+            Self::Nld1InvalidMagic
+        } else if code == E_DELTA_UNSUPPORTED_VERSION {
+            Self::Nld1UnsupportedVersion
+        } else if code == E_DELTA_INVALID_FLAGS {
+            Self::Nld1InvalidFlags
+        } else if code == E_DELTA_TRUNCATED {
+            Self::Nld1Truncated
+        } else if code == E_DELTA_TRAILING_BYTES {
+            Self::Nld1TrailingBytes
+        } else if code == E_DELTA_PAYLOAD_HASH_MISMATCH {
+            Self::Nld1PayloadHashMismatch
+        } else if code == E_DELTA_BASE_CLOSURE_MISMATCH {
+            Self::Nld1BaseClosureMismatch
+        } else if code == E_DELTA_SHADOWS_BASE_DECL {
+            Self::Nld1ShadowsBaseDecl
+        } else if code == E_DELTA_DUPLICATE_DECL {
+            Self::Nld1DuplicateDecl
+        } else if code == E_DELTA_FORBIDDEN_AXIOM {
+            Self::Nld1ForbiddenAxiom
+        } else if code == E_DELTA_INVALID_INDEX {
+            Self::Nld1InvalidIndex
+        } else if code == E_KERNEL_TYPE_MISMATCH {
+            Self::Nld1KernelTypeMismatch
+        } else if code == E_KERNEL_UNKNOWN_CONST {
+            Self::Nld1KernelUnknownConst
+        } else {
+            Self::Nld1KernelRejected
+        }
+    }
+
     pub const fn status_cstr_bytes(code: i32) -> &'static [u8] {
         match code {
             0 => b"OK\0",
@@ -291,6 +354,7 @@ impl AbiStatus {
             -169 => b"E_NPKG_EXEC_TEXT_MISMATCH\0",
             -170 => b"E_NPKG_SYMTAB_MISMATCH\0",
             -171 => b"E_NPKG_UNSUPPORTED_ELF_KIND\0",
+            -172 => b"E_NPKG_PINNED_STMT_MISMATCH\0",
             -201 => b"E_NSTO_TRUNCATED\0",
             -202 => b"E_NSTO_BAD_MAGIC\0",
             -203 => b"E_NSTO_BAD_VERSION\0",
@@ -334,6 +398,25 @@ impl AbiStatus {
             -241 => b"E_NSTO_ARTIFACT_PIN_MISMATCH\0",
             -242 => b"E_NSTO_CODE_PIN_MISMATCH\0",
             -243 => b"E_NSTO_ISA_MISMATCH\0",
+            -301 => b"E_NLD1_TOO_LARGE\0",
+            -302 => b"E_DELTA_INVALID_MAGIC\0",
+            -303 => b"E_DELTA_UNSUPPORTED_VERSION\0",
+            -304 => b"E_DELTA_INVALID_FLAGS\0",
+            -305 => b"E_DELTA_TRUNCATED\0",
+            -306 => b"E_DELTA_TRAILING_BYTES\0",
+            -307 => b"E_DELTA_PAYLOAD_HASH_MISMATCH\0",
+            -308 => b"E_DELTA_BASE_CLOSURE_MISMATCH\0",
+            -309 => b"E_DELTA_SHADOWS_BASE_DECL\0",
+            -310 => b"E_DELTA_DUPLICATE_DECL\0",
+            -311 => b"E_DELTA_FORBIDDEN_AXIOM\0",
+            -312 => b"E_DELTA_INVALID_INDEX\0",
+            -313 => b"E_NLD1_MISSING_SYMBOL_DELTA\0",
+            -314 => b"E_NLD1_BASE_INVALID\0",
+            -315 => b"E_KERNEL_TYPE_MISMATCH\0",
+            -316 => b"E_KERNEL_UNKNOWN_CONST\0",
+            -317 => b"E_NLD1_KERNEL_REJECTED\0",
+            -318 => b"E_NLD1_DELTA_PIN_MISMATCH\0",
+            -319 => b"E_NLD1_BASE_PIN_MISMATCH\0",
             _ => b"E_ABI_UNKNOWN_STATUS\0",
         }
     }
@@ -444,6 +527,89 @@ impl NobleNpkgVerifyOut {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NobleNpkgNld1VerifyOut {
+    pub admitted: u32,
+    pub npkg_version: u32,
+    pub npkg_flags: u32,
+    pub sym_count: u32,
+    pub base_decl_count: u32,
+    pub delta_checked_decls: u32,
+    pub delta_checked_theorems: u32,
+    pub delta_checked_defs: u32,
+    pub exec_text_off: u64,
+    pub exec_text_len: u64,
+    pub steps_used: u64,
+    pub delta_wire_bytes: u64,
+    pub spec_id: [u8; 32],
+    pub contract_id: [u8; 32],
+    pub abi_id: [u8; 32],
+    pub exec_text_blake3: [u8; 32],
+    pub npkg_blake3: [u8; 32],
+    pub base_closure_blake3: [u8; 32],
+    pub delta_payload_blake3: [u8; 32],
+}
+
+impl NobleNpkgNld1VerifyOut {
+    pub const fn zeroed() -> Self {
+        Self {
+            admitted: 0,
+            npkg_version: 0,
+            npkg_flags: 0,
+            sym_count: 0,
+            base_decl_count: 0,
+            delta_checked_decls: 0,
+            delta_checked_theorems: 0,
+            delta_checked_defs: 0,
+            exec_text_off: 0,
+            exec_text_len: 0,
+            steps_used: 0,
+            delta_wire_bytes: 0,
+            spec_id: [0u8; 32],
+            contract_id: [0u8; 32],
+            abi_id: [0u8; 32],
+            exec_text_blake3: [0u8; 32],
+            npkg_blake3: [0u8; 32],
+            base_closure_blake3: [0u8; 32],
+            delta_payload_blake3: [0u8; 32],
+        }
+    }
+
+    fn from_verified(
+        view: &NpkgStructuralView<'_>,
+        npkg_blake3: [u8; 32],
+        report: &BinaryDeltaKernelReport,
+    ) -> Result<Self, AbiStatus> {
+        Ok(Self {
+            admitted: 1u32,
+            npkg_version: view.version(),
+            npkg_flags: view.flags(),
+            sym_count: view.symtab_count(),
+            base_decl_count: u32::try_from(report.base_decl_count())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            delta_checked_decls: u32::try_from(report.delta_checked_decls())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            delta_checked_theorems: u32::try_from(report.delta_checked_theorems())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            delta_checked_defs: u32::try_from(report.delta_checked_defs())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            exec_text_off: view.exec_text_off(),
+            exec_text_len: view.exec_text_len(),
+            steps_used: report.steps_used(),
+            delta_wire_bytes: u64::try_from(report.delta_wire_bytes())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            spec_id: *view.spec_id(),
+            contract_id: *view.contract_id(),
+            abi_id: *view.abi_id(),
+            exec_text_blake3: *view.exec_text_blake3(),
+            npkg_blake3,
+            base_closure_blake3: report.base_closure_blake3(),
+            delta_payload_blake3: report.delta_payload_blake3(),
+        })
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NobleNstoVerifyOut {
     pub version: u32,
     pub isa_wire_id: u32,
@@ -508,6 +674,7 @@ pub struct NobleBaseTableSlotDesc {
 
 // Compile-time layout assertions matching `include/noble_verify_abi.h` on 64-bit LP64/LLP64.
 const _: () = assert!(size_of::<NobleNpkgVerifyOut>() == 32 + 96 + 192);
+const _: () = assert!(size_of::<NobleNpkgNld1VerifyOut>() == 32 + 32 + 224);
 const _: () = assert!(size_of::<NobleNstoVerifyOut>() == 24 + 24 + 64);
 const _: () = assert!(size_of::<NobleBaseTableSlotDesc>() == 16 + 24 + 64);
 const _: () = assert!(NPKG_MAX_METADATA_BYTES <= NPKG_MAX_FILE_BYTES);
@@ -713,6 +880,186 @@ pub unsafe extern "C" fn noble_verify_npkg_v2_abi(
             exp_exec,
             exp_art,
             lookup_sym,
+        )?;
+        unsafe { write_optional_out(out, summary) }?;
+        Ok::<(), AbiStatus>(())
+    }));
+
+    match res {
+        Ok(Ok(())) => AbiStatus::Ok.as_i32(),
+        Ok(Err(code)) => code.as_i32(),
+        Err(_) => AbiStatus::InternalPanic.as_i32(),
+    }
+}
+
+fn cached_base_checkpoint(base_ndjson: &[u8]) -> Result<Arc<BaseEnvCheckpoint>, AbiStatus> {
+    if base_ndjson.is_empty() {
+        return Err(AbiStatus::Nld1BaseInvalid);
+    }
+    let key = *blake3::hash(base_ndjson).as_bytes();
+    static CACHE: OnceLock<Mutex<BTreeMap<[u8; 32], Arc<BaseEnvCheckpoint>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(BTreeMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(Arc::clone(hit));
+        }
+    }
+    let kernel = NoStdLeanKernel::new();
+    let limits = KernelCheckLimits::default_nostd();
+    let ckpt = kernel
+        .checkpoint_base_env(
+            base_ndjson,
+            BaseCheckpointRoots::AllDeclsInDag,
+            MAX_NLD1_BASE_NDJSON_BYTES,
+            &limits,
+        )
+        .map_err(|_| AbiStatus::Nld1BaseInvalid)?;
+    let arc = Arc::new(ckpt);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= MAX_CACHED_BASE_CHECKPOINTS {
+            if let Some(oldest_key) = guard.keys().next().copied() {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(key, Arc::clone(&arc));
+    }
+    Ok(arc)
+}
+
+fn verify_npkg_nld1_inner(
+    npkg_bytes: &[u8],
+    base_ndjson: &[u8],
+    nld1_bytes: &[u8],
+    target_root: &str,
+    expected_spec_id: Option<[u8; 32]>,
+    expected_exec_text_blake3: Option<[u8; 32]>,
+    expected_base_closure_blake3: Option<[u8; 32]>,
+    expected_delta_payload_blake3: Option<[u8; 32]>,
+) -> Result<NobleNpkgNld1VerifyOut, AbiStatus> {
+    if target_root.trim().is_empty() || target_root != target_root.trim() {
+        return Err(AbiStatus::Nld1MissingSymbolDelta);
+    }
+    if nld1_bytes.is_empty() {
+        return Err(AbiStatus::Nld1MissingSymbolDelta);
+    }
+
+    // 1. Verify `.npkg` structural integrity + optional content pins FIRST.
+    let view = verify_npkg_structural_bytes(npkg_bytes)
+        .map_err(|e| AbiStatus::from_npkg_core_kind(e.kind))?;
+
+    if let Some(exp_spec) = expected_spec_id {
+        if !ct_root_eq(view.spec_id(), &exp_spec) {
+            return Err(AbiStatus::NpkgSpecIdMismatch);
+        }
+    }
+    if let Some(exp_exec) = expected_exec_text_blake3 {
+        if !ct_root_eq(view.exec_text_blake3(), &exp_exec) {
+            return Err(AbiStatus::NpkgExecTextHashMismatch);
+        }
+    }
+
+    // 2. Verify or reuse sealed `#![no_std]` BaseEnvCheckpoint.
+    let checkpoint = cached_base_checkpoint(base_ndjson)?;
+    if let Some(exp_base) = expected_base_closure_blake3 {
+        if !ct_root_eq(&checkpoint.closure_blake3(), &exp_base) {
+            return Err(AbiStatus::Nld1BasePinMismatch);
+        }
+    }
+    // Fail closed if `target_root` is already in base (cannot bypass missing symbol delta!).
+    if checkpoint.base_decl_names().contains(target_root) {
+        return Err(AbiStatus::Nld1MissingSymbolDelta);
+    }
+
+    // 3. Independently decode and CIC-typecheck the `NLD1` binary Merkle-delta export.
+    let kernel = NoStdLeanKernel::new();
+    let policy = DeltaVerifyPolicy::for_target_root(target_root);
+    let report = kernel
+        .verify_binary_delta_export(&checkpoint, nld1_bytes, &policy)
+        .map_err(|e| AbiStatus::from_nld1_error_code(e.code))?;
+
+    // Must actually prove at least one new delta declaration + theorem (reject empty deltas).
+    if report.delta_checked_decls() == 0 || report.delta_checked_theorems() == 0 {
+        return Err(AbiStatus::Nld1MissingSymbolDelta);
+    }
+    if let Some(exp_delta) = expected_delta_payload_blake3 {
+        if !ct_root_eq(&report.delta_payload_blake3(), &exp_delta) {
+            return Err(AbiStatus::Nld1DeltaPinMismatch);
+        }
+    }
+
+    let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
+    NobleNpkgNld1VerifyOut::from_verified(&view, npkg_blake3, &report)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn noble_abi_verify_npkg_nld1(
+    npkg_ptr: *const u8,
+    npkg_len: usize,
+    base_ndjson_ptr: *const u8,
+    base_ndjson_len: usize,
+    nld1_ptr: *const u8,
+    nld1_len: usize,
+    target_root_ptr: *const u8,
+    target_root_len: usize,
+    expected_spec_id_32: *const u8,
+    expected_exec_text_blake3_32: *const u8,
+    expected_base_closure_blake3_32: *const u8,
+    expected_delta_payload_blake3_32: *const u8,
+    out: *mut NobleNpkgNld1VerifyOut,
+) -> i32 {
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if !out.is_null() {
+            unsafe {
+                let _ = write_optional_out(out, NobleNpkgNld1VerifyOut::zeroed());
+            }
+        }
+        let npkg_bytes = unsafe {
+            borrow_required_bytes(
+                npkg_ptr,
+                npkg_len,
+                NPKG_MAX_FILE_BYTES as usize,
+                AbiStatus::NpkgTooLarge,
+            )
+        }?;
+        let base_ndjson = unsafe {
+            borrow_required_bytes(
+                base_ndjson_ptr,
+                base_ndjson_len,
+                MAX_NLD1_BASE_NDJSON_BYTES,
+                AbiStatus::Nld1TooLarge,
+            )
+        }?;
+        let nld1_bytes = unsafe {
+            borrow_required_bytes(
+                nld1_ptr,
+                nld1_len,
+                MAX_DELTA_WIRE_BYTES,
+                AbiStatus::Nld1TooLarge,
+            )
+        }?;
+        let target_root_raw = unsafe {
+            borrow_required_bytes(
+                target_root_ptr,
+                target_root_len,
+                MAX_LOOKUP_SYM_BYTES,
+                AbiStatus::InvalidArg,
+            )
+        }?;
+        let target_root = core::str::from_utf8(target_root_raw).map_err(|_| AbiStatus::InvalidArg)?;
+        let exp_spec = unsafe { borrow_optional_pin32(expected_spec_id_32) }?;
+        let exp_exec = unsafe { borrow_optional_pin32(expected_exec_text_blake3_32) }?;
+        let exp_base = unsafe { borrow_optional_pin32(expected_base_closure_blake3_32) }?;
+        let exp_delta = unsafe { borrow_optional_pin32(expected_delta_payload_blake3_32) }?;
+
+        let summary = verify_npkg_nld1_inner(
+            npkg_bytes,
+            base_ndjson,
+            nld1_bytes,
+            target_root,
+            exp_spec,
+            exp_exec,
+            exp_base,
+            exp_delta,
         )?;
         unsafe { write_optional_out(out, summary) }?;
         Ok::<(), AbiStatus>(())

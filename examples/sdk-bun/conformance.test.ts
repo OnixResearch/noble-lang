@@ -12,11 +12,14 @@ import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   blake3_256,
+  discoverVerifiedAbiLib,
   HONEST_TRUST_LEVEL,
   loadVerifiedNpkg,
+  loadVerifiedNpkgNld1,
   NPKG_HEADER_HASH_COVERED,
   NpkgError,
   SCHEMA_PINNED_SPEC_MANIFEST_V2,
+  verifyNpkgNld1ViaVerifiedAbi,
   verifyNpkgViaVerifiedAbi,
   verifyNpkgWithPinnedManifest,
 } from "./noble_npkg";
@@ -265,8 +268,8 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
     expect(applicableRan).toBe(suite.vectors.length);
   });
 
-  test("executes all 46 .npkg vectors via Verus-backed libnoble_verify_abi when NOBLE_VERIFY_ABI_LIB is set", () => {
-    const libPath = process.env.NOBLE_VERIFY_ABI_LIB;
+  test("executes all 46 .npkg vectors via Verus-backed libnoble_verify_abi automatically", () => {
+    const libPath = discoverVerifiedAbiLib();
     if (!libPath || !existsSync(libPath)) {
       return;
     }
@@ -301,5 +304,79 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
         expect(wantCodes).toContain((caught as NpkgError).code);
       }
     }
+  });
+
+  test("admits valid NLD1 proof and rejects 1-bit tampered NLD1 before mprotect(RX)", () => {
+    const libPath = discoverVerifiedAbiLib();
+    if (!libPath || !existsSync(libPath)) {
+      return;
+    }
+    const npkgBytes = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/v1_single_isa.npkg")));
+    const manifestJson = readFileSync(resolve(SUITE_ROOT, "manifests/v1_single_isa_valid.json"), "utf8");
+    const baseNdjson = new TextEncoder().encode(
+      '{"meta":{"format":{"version":"3.1.0"}}}\n' +
+        '{"in":1,"str":{"pre":0,"str":"BaseIdProp"}}\n' +
+        '{"in":2,"str":{"pre":0,"str":"p"}}\n' +
+        '{"in":3,"str":{"pre":0,"str":"hp"}}\n' +
+        '{"ie":0,"sort":0}\n' +
+        '{"ie":1,"bvar":0}\n' +
+        '{"ie":2,"bvar":1}\n' +
+        '{"ie":3,"forallE":{"binderInfo":"default","body":2,"name":3,"type":1}}\n' +
+        '{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":2,"type":0}}\n' +
+        '{"def":{"hints":"abbrev","levelParams":[],"name":1,"safety":"safe","type":0,"value":4}}\n'
+    );
+    const nld1Wire = decodeHex(
+      "4e4c443101000000380616808feeab039756ca68f588ae386f737b4acd3770ea" +
+        "bab32ed714a0d540010000000100000004000000040000000000000005000000" +
+        "17c0d29b6ac0a53fbbfbdb7913e29a105916cad2319767e483bc2afdd0262325" +
+        "0a44656c7461496454686d0a42617365496450726f7001700268700100000100" +
+        "0101000201000302020001000000040400020204030001030201000004"
+    );
+
+    const { mod, nld1 } = loadVerifiedNpkgNld1(
+      npkgBytes,
+      manifestJson,
+      baseNdjson,
+      nld1Wire,
+      "DeltaIdThm",
+      undefined,
+      libPath
+    );
+    try {
+      expect(nld1.admitted).toBe(true);
+      expect(nld1.leanProofReplayed).toBe(true);
+      expect(nld1.deltaCheckedTheorems).toBe(1);
+      if (process.arch === "x64") {
+        const addFn = mod.getFunction("noble_add_u32", {
+          args: [FFIType.u32, FFIType.u32],
+          returns: FFIType.u32,
+        });
+        expect(addFn(19, 23)).toBe(42);
+      }
+    } finally {
+      mod.close();
+    }
+
+    // 1-bit tamper in NLD1 fails closed before mprotect(RX)
+    const badNld1 = new Uint8Array(nld1Wire);
+    badNld1[badNld1.length - 1] ^= 0x01;
+    let caughtTamper: unknown = null;
+    try {
+      loadVerifiedNpkgNld1(npkgBytes, manifestJson, baseNdjson, badNld1, "DeltaIdThm", undefined, libPath);
+    } catch (err) {
+      caughtTamper = err;
+    }
+    expect(caughtTamper).toBeInstanceOf(NpkgError);
+    expect((caughtTamper as NpkgError).code).toBe("E_DELTA_PAYLOAD_HASH_MISMATCH");
+
+    // Missing symbol delta (target in base) fails closed
+    let caughtMissing: unknown = null;
+    try {
+      verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Wire, "BaseIdProp", { libPath });
+    } catch (err) {
+      caughtMissing = err;
+    }
+    expect(caughtMissing).toBeInstanceOf(NpkgError);
+    expect((caughtMissing as NpkgError).code).toBe("E_NLD1_MISSING_SYMBOL_DELTA");
   });
 });

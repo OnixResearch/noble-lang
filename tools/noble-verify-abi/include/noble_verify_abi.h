@@ -5,6 +5,9 @@
  * `#![no_std]` cores in `noble-pcc-elf-core` and `noble-verify-core`:
  *   - `noble_verify_npkg_v2_abi`: `.npkg` v1/v2 container + `NFAT` multi-ISA + optional
  *     keyless BLAKE3 pins + optional `noble-pinned-spec-manifest/v2` + ELF64 `PF_X` binding.
+ *   - `noble_abi_verify_npkg_nld1`: `#![no_std]` `NoStdLeanKernel` + `npkg_core` `NLD1`
+ *     binary Merkle-delta `spec_verified` admission (returns `admitted == 1` ONLY on full
+ *     container + CIC kernel replay; fails closed on 1-bit tamper or missing symbol delta).
  *   - `noble_verify_nsto_v1_abi`: `NSTO` v1 header, dep/entry tables, 8-byte W^X trampolines,
  *     zero unverified gaps, and constant-time BLAKE3/ISA pins.
  *   - `noble_verify_hotswap_subsumption_abi`: Verus-verified monotone hot-swap subsumption
@@ -97,6 +100,7 @@ typedef enum {
     NOBLE_ABI_ERR_NPKG_EXEC_TEXT_MISMATCH        = -169,
     NOBLE_ABI_ERR_NPKG_SYMTAB_MISMATCH           = -170,
     NOBLE_ABI_ERR_NPKG_UNSUPPORTED_ELF_KIND      = -171,
+    NOBLE_ABI_ERR_NPKG_PINNED_STMT_MISMATCH      = -172,
 
     /* `NSTO` v1 container, trampoline, base-table & hot-swap subsumption errors */
     NOBLE_ABI_ERR_NSTO_TRUNCATED                 = -201,
@@ -141,7 +145,28 @@ typedef enum {
     NOBLE_ABI_ERR_NSTO_HOTSWAP_ISA_MISMATCH      = -240,
     NOBLE_ABI_ERR_NSTO_ARTIFACT_PIN_MISMATCH     = -241,
     NOBLE_ABI_ERR_NSTO_CODE_PIN_MISMATCH         = -242,
-    NOBLE_ABI_ERR_NSTO_ISA_MISMATCH              = -243
+    NOBLE_ABI_ERR_NSTO_ISA_MISMATCH              = -243,
+
+    /* `NLD1` binary Merkle-delta `#![no_std]` CIC proof replay errors */
+    NOBLE_ABI_ERR_NLD1_TOO_LARGE                 = -301,
+    NOBLE_ABI_ERR_NLD1_INVALID_MAGIC             = -302,
+    NOBLE_ABI_ERR_NLD1_UNSUPPORTED_VERSION       = -303,
+    NOBLE_ABI_ERR_NLD1_INVALID_FLAGS             = -304,
+    NOBLE_ABI_ERR_NLD1_TRUNCATED                 = -305,
+    NOBLE_ABI_ERR_NLD1_TRAILING_BYTES            = -306,
+    NOBLE_ABI_ERR_NLD1_PAYLOAD_HASH_MISMATCH     = -307,
+    NOBLE_ABI_ERR_NLD1_BASE_CLOSURE_MISMATCH     = -308,
+    NOBLE_ABI_ERR_NLD1_SHADOWS_BASE_DECL         = -309,
+    NOBLE_ABI_ERR_NLD1_DUPLICATE_DECL            = -310,
+    NOBLE_ABI_ERR_NLD1_FORBIDDEN_AXIOM           = -311,
+    NOBLE_ABI_ERR_NLD1_INVALID_INDEX             = -312,
+    NOBLE_ABI_ERR_NLD1_MISSING_SYMBOL_DELTA      = -313,
+    NOBLE_ABI_ERR_NLD1_BASE_INVALID              = -314,
+    NOBLE_ABI_ERR_NLD1_KERNEL_TYPE_MISMATCH      = -315,
+    NOBLE_ABI_ERR_NLD1_KERNEL_UNKNOWN_CONST      = -316,
+    NOBLE_ABI_ERR_NLD1_KERNEL_REJECTED           = -317,
+    NOBLE_ABI_ERR_NLD1_DELTA_PIN_MISMATCH        = -318,
+    NOBLE_ABI_ERR_NLD1_BASE_PIN_MISMATCH         = -319
 } noble_verify_abi_status_t;
 
 /* Output summary written by `noble_verify_npkg_v2_abi` (caller-owned, zeroed on failure). */
@@ -173,6 +198,29 @@ typedef struct {
     uint8_t  exec_text_blake3[32];
     uint8_t  npkg_blake3[32];
 } noble_npkg_verify_out_t;
+
+/* Output summary written by `noble_abi_verify_npkg_nld1` (zeroed on failure; admitted == 1 ONLY on pass). */
+typedef struct {
+    uint32_t admitted;
+    uint32_t npkg_version;
+    uint32_t npkg_flags;
+    uint32_t sym_count;
+    uint32_t base_decl_count;
+    uint32_t delta_checked_decls;
+    uint32_t delta_checked_theorems;
+    uint32_t delta_checked_defs;
+    uint64_t exec_text_off;
+    uint64_t exec_text_len;
+    uint64_t steps_used;
+    uint64_t delta_wire_bytes;
+    uint8_t  spec_id[32];
+    uint8_t  contract_id[32];
+    uint8_t  abi_id[32];
+    uint8_t  exec_text_blake3[32];
+    uint8_t  npkg_blake3[32];
+    uint8_t  base_closure_blake3[32];
+    uint8_t  delta_payload_blake3[32];
+} noble_npkg_nld1_verify_out_t;
 
 /* Output summary written by `noble_verify_nsto_v1_abi` and `noble_verify_hotswap_subsumption_abi`. */
 typedef struct {
@@ -218,6 +266,21 @@ int32_t noble_verify_npkg_v2_abi(
     const uint8_t *lookup_sym_ptr,
     size_t lookup_sym_len,
     noble_npkg_verify_out_t *out);
+
+int32_t noble_abi_verify_npkg_nld1(
+    const uint8_t *npkg_ptr,
+    size_t npkg_len,
+    const uint8_t *base_ndjson_ptr,
+    size_t base_ndjson_len,
+    const uint8_t *nld1_ptr,
+    size_t nld1_len,
+    const uint8_t *target_root_ptr,
+    size_t target_root_len,
+    const uint8_t *expected_spec_id_32,
+    const uint8_t *expected_exec_text_blake3_32,
+    const uint8_t *expected_base_closure_blake3_32,
+    const uint8_t *expected_delta_payload_blake3_32,
+    noble_npkg_nld1_verify_out_t *out);
 
 int32_t noble_verify_nsto_v1_abi(
     const uint8_t *nsto_ptr,

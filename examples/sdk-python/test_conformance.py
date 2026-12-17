@@ -204,9 +204,9 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
         self.assertEqual(applicable_ran, len(vectors))
 
     def test_verified_abi_bridge_parity_all_46_vectors(self) -> None:
-        lib_path = os.environ.get("NOBLE_VERIFY_ABI_LIB")
-        if not lib_path or not Path(lib_path).is_file():
-            self.skipTest("NOBLE_VERIFY_ABI_LIB not set")
+        lib_path = sdk.discover_verified_abi_lib()
+        if not lib_path:
+            self.skipTest("libnoble_verify_abi not built")
         doc = json.loads((SUITE_ROOT / "conformance_vectors.json").read_text(encoding="utf-8"))
         vectors = doc["vectors"]
         self.assertEqual(len(vectors), 46)
@@ -239,6 +239,89 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
                         lib_path=lib_path,
                     )
                 self.assertIn(ctx.exception.code, want_codes, f"{vec_id}: got {ctx.exception.code}")
+
+    def test_verified_abi_nld1_positive_and_1bit_tamper_rejected_before_mprotect(self) -> None:
+        lib_path = sdk.discover_verified_abi_lib()
+        if not lib_path:
+            self.skipTest("libnoble_verify_abi not built")
+        npkg_bytes = (SUITE_ROOT / "fixtures/v1_single_isa.npkg").read_bytes()
+        manifest_json = (SUITE_ROOT / "manifests/v1_single_isa_valid.json").read_text(encoding="utf-8")
+        base_ndjson = (
+            '{"meta":{"format":{"version":"3.1.0"}}}\n'
+            '{"in":1,"str":{"pre":0,"str":"BaseIdProp"}}\n'
+            '{"in":2,"str":{"pre":0,"str":"p"}}\n'
+            '{"in":3,"str":{"pre":0,"str":"hp"}}\n'
+            '{"ie":0,"sort":0}\n'
+            '{"ie":1,"bvar":0}\n'
+            '{"ie":2,"bvar":1}\n'
+            '{"ie":3,"forallE":{"binderInfo":"default","body":2,"name":3,"type":1}}\n'
+            '{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":2,"type":0}}\n'
+            '{"def":{"hints":"abbrev","levelParams":[],"name":1,"safety":"safe","type":0,"value":4}}\n'
+        ).encode("utf-8")
+        nld1_wire = bytes.fromhex(
+            "4e4c443101000000380616808feeab039756ca68f588ae386f737b4acd3770ea"
+            "bab32ed714a0d540010000000100000004000000040000000000000005000000"
+            "17c0d29b6ac0a53fbbfbdb7913e29a105916cad2319767e483bc2afdd0262325"
+            "0a44656c7461496454686d0a42617365496450726f7001700268700100000100"
+            "0101000201000302020001000000040400020204030001030201000004"
+        )
+        base_closure = bytes.fromhex(
+            "380616808feeab039756ca68f588ae386f737b4acd3770eabab32ed714a0d540"
+        )
+
+        # Positive admission + live execution on x86_64.
+        mod, summary = sdk.load_verified_npkg_nld1(
+            npkg_bytes,
+            manifest_json,
+            base_ndjson,
+            nld1_wire,
+            "DeltaIdThm",
+            lib_path=lib_path,
+        )
+        try:
+            self.assertTrue(summary.admitted)
+            self.assertTrue(summary.lean_proof_replayed)
+            self.assertEqual(summary.delta_checked_theorems, 1)
+            self.assertEqual(summary.base_closure_blake3, base_closure)
+            if platform.machine().lower() in ("x86_64", "amd64"):
+                add_fn = mod.get_cfunc("noble_add_u32", ctypes.c_uint32, [ctypes.c_uint32, ctypes.c_uint32])
+                self.assertEqual(add_fn(19, 23), 42)
+        finally:
+            mod.close()
+
+        # 1-bit tamper inside NLD1 proof MUST fail closed BEFORE mprotect(RX) is invoked.
+        bad_nld1 = bytearray(nld1_wire)
+        bad_nld1[-1] ^= 0x01
+        mprotect_called = False
+        orig_load_mprotect = sdk._load_libc_mprotect
+
+        def _spy_mprotect():
+            nonlocal mprotect_called
+            mprotect_called = True
+            return orig_load_mprotect()
+
+        sdk._load_libc_mprotect = _spy_mprotect  # type: ignore[assignment]
+        try:
+            with self.assertRaises(sdk.NpkgError) as ctx:
+                sdk.load_verified_npkg_nld1(
+                    npkg_bytes,
+                    manifest_json,
+                    base_ndjson,
+                    bytes(bad_nld1),
+                    "DeltaIdThm",
+                    lib_path=lib_path,
+                )
+            self.assertEqual(ctx.exception.code, "E_DELTA_PAYLOAD_HASH_MISMATCH")
+            self.assertFalse(mprotect_called, "mprotect(RX) MUST NOT be called on tampered NLD1")
+        finally:
+            sdk._load_libc_mprotect = orig_load_mprotect  # type: ignore[assignment]
+
+        # Missing symbol delta (target pointing to base decl) MUST fail closed.
+        with self.assertRaises(sdk.NpkgError) as ctx_miss:
+            sdk.verify_npkg_nld1_via_verified_abi(
+                npkg_bytes, base_ndjson, nld1_wire, "BaseIdProp", lib_path=lib_path
+            )
+        self.assertEqual(ctx_miss.exception.code, "E_NLD1_MISSING_SYMBOL_DELTA")
 
 
 if __name__ == "__main__":

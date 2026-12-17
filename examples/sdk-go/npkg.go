@@ -8,6 +8,126 @@
 //     manifest. Does NOT replay Lean 4.35 proof exports.
 package noblenpkg
 
+/*
+#cgo linux LDFLAGS: -ldl
+#include <dlfcn.h>
+#include <stdlib.h>
+#include <stdint.h>
+#include "../../tools/noble-verify-abi/include/noble_verify_abi.h"
+
+typedef uint32_t (*noble_abi_version_fn)(void);
+typedef const char *(*noble_abi_status_code_fn)(int32_t);
+typedef int32_t (*noble_abi_verify_npkg_v2_fn)(
+    const uint8_t *, size_t, const uint8_t *, size_t, uint32_t,
+    const uint8_t *, const uint8_t *, const uint8_t *,
+    const uint8_t *, size_t, noble_npkg_verify_out_t *);
+typedef int32_t (*noble_abi_verify_npkg_nld1_fn)(
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const uint8_t *, const uint8_t *, const uint8_t *, const uint8_t *,
+    noble_npkg_nld1_verify_out_t *);
+typedef int32_t (*noble_abi_verify_nsto_v1_fn)(
+    const uint8_t *, size_t, const uint8_t *, const uint8_t *,
+    uint32_t, noble_nsto_verify_out_t *);
+typedef int32_t (*noble_abi_verify_hotswap_fn)(
+    const uint8_t *, size_t, const uint8_t *, size_t, noble_nsto_verify_out_t *);
+typedef int32_t (*noble_abi_compute_base_table_fn)(
+    const noble_base_table_slot_desc_t *, size_t, uint8_t *);
+
+typedef struct {
+    void *handle;
+    noble_abi_version_fn version_fn;
+    noble_abi_status_code_fn status_fn;
+    noble_abi_verify_npkg_v2_fn verify_npkg_v2_fn;
+    noble_abi_verify_npkg_nld1_fn verify_npkg_nld1_fn;
+    noble_abi_verify_nsto_v1_fn verify_nsto_v1_fn;
+    noble_abi_verify_hotswap_fn verify_hotswap_fn;
+    noble_abi_compute_base_table_fn compute_base_table_fn;
+} noble_go_abi_handle_t;
+
+static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
+    void *h = dlopen(path, RTLD_LAZY | RTLD_LOCAL);
+    if (!h) return -1;
+    out->handle = h;
+    out->version_fn = (noble_abi_version_fn)dlsym(h, "noble_verify_abi_version");
+    out->status_fn = (noble_abi_status_code_fn)dlsym(h, "noble_verify_abi_status_code");
+    out->verify_npkg_v2_fn = (noble_abi_verify_npkg_v2_fn)dlsym(h, "noble_verify_npkg_v2_abi");
+    out->verify_npkg_nld1_fn = (noble_abi_verify_npkg_nld1_fn)dlsym(h, "noble_abi_verify_npkg_nld1");
+    out->verify_nsto_v1_fn = (noble_abi_verify_nsto_v1_fn)dlsym(h, "noble_verify_nsto_v1_abi");
+    out->verify_hotswap_fn = (noble_abi_verify_hotswap_fn)dlsym(h, "noble_verify_hotswap_subsumption_abi");
+    out->compute_base_table_fn = (noble_abi_compute_base_table_fn)dlsym(h, "noble_compute_base_table_blake3_abi");
+    if (!out->version_fn || !out->status_fn || !out->verify_npkg_v2_fn ||
+        !out->verify_npkg_nld1_fn || !out->verify_nsto_v1_fn ||
+        !out->verify_hotswap_fn || !out->compute_base_table_fn) {
+        dlclose(h);
+        out->handle = NULL;
+        return -2;
+    }
+    if (out->version_fn() != NOBLE_VERIFY_ABI_VERSION) {
+        dlclose(h);
+        out->handle = NULL;
+        return -3;
+    }
+    return 0;
+}
+
+static const char *noble_go_abi_status(const noble_go_abi_handle_t *h, int32_t rc) {
+    return h->status_fn(rc);
+}
+
+static int32_t noble_go_abi_call_npkg_v2(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *npkg_ptr, size_t npkg_len,
+    const uint8_t *manifest_ptr, size_t manifest_len,
+    uint32_t target_isa,
+    const uint8_t *lookup_ptr, size_t lookup_len,
+    noble_npkg_verify_out_t *out) {
+    return h->verify_npkg_v2_fn(
+        npkg_ptr, npkg_len, manifest_ptr, manifest_len, target_isa,
+        NULL, NULL, NULL, lookup_ptr, lookup_len, out);
+}
+
+static int32_t noble_go_abi_call_npkg_nld1(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *npkg_ptr, size_t npkg_len,
+    const uint8_t *base_ptr, size_t base_len,
+    const uint8_t *nld1_ptr, size_t nld1_len,
+    const uint8_t *root_ptr, size_t root_len,
+    const uint8_t *exp_spec, const uint8_t *exp_exec,
+    const uint8_t *exp_base, const uint8_t *exp_delta,
+    noble_npkg_nld1_verify_out_t *out) {
+    return h->verify_npkg_nld1_fn(
+        npkg_ptr, npkg_len, base_ptr, base_len,
+        nld1_ptr, nld1_len, root_ptr, root_len,
+        exp_spec, exp_exec, exp_base, exp_delta, out);
+}
+
+static int32_t noble_go_abi_call_nsto_v1(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *nsto_ptr, size_t nsto_len,
+    const uint8_t *exp_art, const uint8_t *exp_code,
+    uint32_t exp_isa,
+    noble_nsto_verify_out_t *out) {
+    return h->verify_nsto_v1_fn(nsto_ptr, nsto_len, exp_art, exp_code, exp_isa, out);
+}
+
+static int32_t noble_go_abi_call_hotswap(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *old_ptr, size_t old_len,
+    const uint8_t *new_ptr, size_t new_len,
+    noble_nsto_verify_out_t *out) {
+    return h->verify_hotswap_fn(old_ptr, old_len, new_ptr, new_len, out);
+}
+
+static int32_t noble_go_abi_call_base_table(
+    const noble_go_abi_handle_t *h,
+    const noble_base_table_slot_desc_t *slots, size_t count,
+    uint8_t *out32) {
+    return h->compute_base_table_fn(slots, count, out32);
+}
+*/
+import "C"
+
 import (
 	"bytes"
 	"crypto/subtle"
@@ -17,9 +137,14 @@ import (
 	"fmt"
 	"io"
 	"math/bits"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
+	"unsafe"
 )
 
 const (
@@ -1701,7 +1826,17 @@ func verifySymbolReceiptBundleWitness(
 }
 
 // VerifyWithPinnedManifest strictly validates `.npkg` integrity and `noble-pinned-spec-manifest/v2` pins.
+// Delegates unconditionally to Verus-backed `libnoble_verify_abi` whenever available.
 func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa string) (*AuthenticatedPackage, error) {
+	if os.Getenv("NOBLE_DISABLE_VERIFIED_ABI") != "1" {
+		if abiPath := DiscoverVerifiedAbiLib(""); abiPath != "" {
+			out, err := verifyNpkgViaVerifiedAbiRaw(npkgBytes, manifestJSON, targetIsa, "", abiPath)
+			if err != nil {
+				return nil, err
+			}
+			return buildAuthenticatedFromVerifiedAbi(npkgBytes, manifestJSON, targetIsa, &out), nil
+		}
+	}
 	pkg, err := VerifyStructural(npkgBytes)
 	if err != nil {
 		return nil, err
@@ -1892,4 +2027,558 @@ func VerifyWithPinnedManifest(npkgBytes []byte, manifestJSON []byte, targetIsa s
 		LeanProofReplayed:    false,
 		HonestScopeNotice:    HonestScopeNotice,
 	}, nil
+}
+
+// ---------------------------------------------------------------------------
+// Single Verus-Verified C-ABI Bridge Delegation (`libnoble_verify_abi.so`)
+// ---------------------------------------------------------------------------
+
+// VerifiedAbiNpkgSummary holds the verified summary returned by `noble_verify_npkg_v2_abi`.
+type VerifiedAbiNpkgSummary struct {
+	Version           uint32
+	Flags             uint32
+	ElfKind           uint32
+	IsFatMultiIsa     bool
+	SymCount          uint32
+	FatSliceCount     uint32
+	SelectedIsaWireID uint32
+	ExecTextOff       uint64
+	ExecTextLen       uint64
+	SpecID            [32]byte
+	ContractID        [32]byte
+	AbiID             [32]byte
+	ArtifactBlake3    [32]byte
+	ExecTextBlake3    [32]byte
+	NpkgBlake3        [32]byte
+	TrustLevel        string
+	LeanProofReplayed bool
+}
+
+// VerifiedAbiNpkgNld1Summary holds the admitted summary returned by `noble_abi_verify_npkg_nld1`.
+type VerifiedAbiNpkgNld1Summary struct {
+	Admitted             bool
+	NpkgVersion          uint32
+	NpkgFlags            uint32
+	SymCount             uint32
+	BaseDeclCount        uint32
+	DeltaCheckedDecls    uint32
+	DeltaCheckedTheorems uint32
+	DeltaCheckedDefs     uint32
+	ExecTextOff          uint64
+	ExecTextLen          uint64
+	StepsUsed            uint64
+	DeltaWireBytes       uint64
+	SpecID               [32]byte
+	ContractID           [32]byte
+	AbiID                [32]byte
+	ExecTextBlake3       [32]byte
+	NpkgBlake3           [32]byte
+	BaseClosureBlake3    [32]byte
+	DeltaPayloadBlake3   [32]byte
+	TrustLevel           string
+	LeanProofReplayed    bool
+}
+
+var (
+	abiBridgeMu    sync.Mutex
+	abiBridgeCache = map[string]*C.noble_go_abi_handle_t{}
+)
+
+func isRegularFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	st, err := os.Stat(path)
+	return err == nil && !st.IsDir()
+}
+
+// DiscoverVerifiedAbiLib locates `libnoble_verify_abi.{so,dylib}` automatically.
+func DiscoverVerifiedAbiLib(explicitPath string) string {
+	if explicitPath != "" {
+		if isRegularFile(explicitPath) {
+			return explicitPath
+		}
+		return ""
+	}
+	if envPath := os.Getenv("NOBLE_VERIFY_ABI_LIB"); envPath != "" {
+		if isRegularFile(envPath) {
+			return envPath
+		}
+		return ""
+	}
+	ext := "so"
+	if runtime.GOOS == "darwin" {
+		ext = "dylib"
+	}
+	libName := "libnoble_verify_abi." + ext
+	candidates := make([]string, 0, 8)
+	if cargoTarget := os.Getenv("CARGO_TARGET_DIR"); cargoTarget != "" {
+		candidates = append(candidates,
+			filepath.Join(cargoTarget, "release", libName),
+			filepath.Join(cargoTarget, "debug", libName),
+		)
+	}
+	if _, thisFile, _, ok := runtime.Caller(0); ok {
+		repoRoot := filepath.Clean(filepath.Join(filepath.Dir(thisFile), "..", ".."))
+		for _, base := range []string{
+			filepath.Join(repoRoot, "tools", "noble-verify-abi", "target"),
+			filepath.Join(repoRoot, "target"),
+		} {
+			candidates = append(candidates,
+				filepath.Join(base, "release", libName),
+				filepath.Join(base, "debug", libName),
+			)
+		}
+	}
+	for _, cand := range candidates {
+		if isRegularFile(cand) {
+			return cand
+		}
+	}
+	return ""
+}
+
+func loadVerifiedAbiHandle(explicitPath string) (*C.noble_go_abi_handle_t, error) {
+	resolved := DiscoverVerifiedAbiLib(explicitPath)
+	if resolved == "" {
+		return nil, newErr("E_ABI_NOT_CONFIGURED", "set NOBLE_VERIFY_ABI_LIB or build tools/noble-verify-abi")
+	}
+	abiBridgeMu.Lock()
+	defer abiBridgeMu.Unlock()
+	if h, ok := abiBridgeCache[resolved]; ok {
+		return h, nil
+	}
+	cpath := C.CString(resolved)
+	defer C.free(unsafe.Pointer(cpath))
+	h := new(C.noble_go_abi_handle_t)
+	if rc := C.noble_go_abi_open(cpath, h); rc != 0 {
+		return nil, newErr("E_ABI_LOAD_FAILED", fmt.Sprintf("dlopen/dlsym failed for %s (rc=%d)", resolved, int(rc)))
+	}
+	abiBridgeCache[resolved] = h
+	return h, nil
+}
+
+func abiStatusCode(h *C.noble_go_abi_handle_t, rc C.int32_t) string {
+	cstr := C.noble_go_abi_status(h, rc)
+	if cstr == nil {
+		return "E_ABI_UNKNOWN_STATUS"
+	}
+	return C.GoString(cstr)
+}
+
+func cBytesPtr(b []byte, dummy *byte) *C.uint8_t {
+	if len(b) == 0 {
+		return (*C.uint8_t)(unsafe.Pointer(dummy))
+	}
+	return (*C.uint8_t)(unsafe.Pointer(&b[0]))
+}
+
+func cOptBytesPtr(b []byte) *C.uint8_t {
+	if len(b) == 0 {
+		return nil
+	}
+	return (*C.uint8_t)(unsafe.Pointer(&b[0]))
+}
+
+func cOptPin32Ptr(p *[32]byte) *C.uint8_t {
+	if p == nil {
+		return nil
+	}
+	return (*C.uint8_t)(unsafe.Pointer(&p[0]))
+}
+
+func copyCBytes32(src [32]C.uint8_t) [32]byte {
+	var dst [32]byte
+	for i := 0; i < 32; i++ {
+		dst[i] = byte(src[i])
+	}
+	return dst
+}
+
+func verifyNpkgViaVerifiedAbiRaw(
+	npkgBytes []byte,
+	manifestJSON []byte,
+	targetIsa string,
+	lookupSymbol string,
+	libPath string,
+) (C.noble_npkg_verify_out_t, error) {
+	var zero C.noble_npkg_verify_out_t
+	h, err := loadVerifiedAbiHandle(libPath)
+	if err != nil {
+		return zero, err
+	}
+	var isaWire uint32
+	if targetIsa != "" {
+		w, ok := isaNameToWireID[targetIsa]
+		if !ok {
+			return zero, newErr("E_NPKG_UNKNOWN_ISA", fmt.Sprintf("unknown targetIsa `%s`", targetIsa))
+		}
+		isaWire = w
+	}
+	var dummy byte
+	lookupBytes := []byte(lookupSymbol)
+	var out C.noble_npkg_verify_out_t
+	rc := C.noble_go_abi_call_npkg_v2(
+		h,
+		cBytesPtr(npkgBytes, &dummy),
+		C.size_t(len(npkgBytes)),
+		cOptBytesPtr(manifestJSON),
+		C.size_t(len(manifestJSON)),
+		C.uint32_t(isaWire),
+		cOptBytesPtr(lookupBytes),
+		C.size_t(len(lookupBytes)),
+		&out,
+	)
+	if rc != 0 {
+		return zero, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected .npkg (status=%d)", int(rc)))
+	}
+	return out, nil
+}
+
+func buildAuthenticatedFromVerifiedAbi(
+	npkgBytes []byte,
+	manifestJSON []byte,
+	targetIsa string,
+	out *C.noble_npkg_verify_out_t,
+) *AuthenticatedPackage {
+	isFat := out.is_fat_multi_isa != 0
+	formatName := "single_isa_v1"
+	if uint32(out.version) == NpkgVersionV2 {
+		formatName = "fat_multi_isa_v2"
+	} else if isFat {
+		formatName = "fat_multi_isa_v1"
+	}
+	elfKind := "ET_DYN"
+	if out.elf_kind == 0 {
+		elfKind = "ET_EXEC"
+	}
+
+	symCount := int(out.sym_count)
+	symOff := int(out.symtab_off)
+	symbols := make([]Symbol, 0, symCount)
+	for i := 0; i < symCount; i++ {
+		base := symOff + i*NpkgSymtabEntrySize
+		entry := npkgBytes[base : base+NpkgSymtabEntrySize]
+		nameEnd := bytes.IndexByte(entry[0:NpkgSymNameMax], 0)
+		if nameEnd < 0 {
+			nameEnd = NpkgSymNameMax
+		}
+		isaEnd := bytes.IndexByte(entry[80:128], 0)
+		if isaEnd < 0 {
+			isaEnd = 48
+		}
+		symbols = append(symbols, Symbol{
+			Name:            string(entry[0:nameEnd]),
+			ExecOffset:      binary.LittleEndian.Uint32(entry[64:68]),
+			SizeBytes:       binary.LittleEndian.Uint32(entry[68:72]),
+			StackBoundBytes: binary.LittleEndian.Uint32(entry[72:76]),
+			Isa:             string(entry[80 : 80+isaEnd]),
+		})
+	}
+
+	payloadSlice := npkgBytes[int(out.payload_off) : int(out.payload_off)+int(out.payload_len)]
+	var fatSlices []FatSlice
+	if isFat && out.fat_slice_count > 0 {
+		fatSlices = make([]FatSlice, 0, int(out.fat_slice_count))
+		for i := 0; i < int(out.fat_slice_count); i++ {
+			rec := NfatPayloadHeaderSize + i*NfatSliceRecordSize
+			wireID := binary.LittleEndian.Uint32(payloadSlice[rec : rec+4])
+			slOff := binary.LittleEndian.Uint64(payloadSlice[rec+8 : rec+16])
+			slLen := binary.LittleEndian.Uint64(payloadSlice[rec+16 : rec+24])
+			var slB3 [32]byte
+			copy(slB3[:], payloadSlice[rec+32:rec+64])
+			fatSlices = append(fatSlices, FatSlice{
+				IsaProfile:       isaWireIDToName[wireID],
+				WireID:           wireID,
+				PayloadOffset:    slOff,
+				PayloadSizeBytes: slLen,
+				ArtifactBlake3:   slB3,
+				PayloadBytes:     payloadSlice[int(slOff):int(slOff+slLen)],
+			})
+		}
+	}
+
+	var hdrB3, witB3 [32]byte
+	copy(hdrB3[:], npkgBytes[480:512])
+	copy(witB3[:], npkgBytes[384:416])
+	pkg := &StructuralPackage{
+		FormatName:     formatName,
+		Version:        uint32(out.version),
+		Flags:          uint32(out.flags),
+		ElfKind:        elfKind,
+		IsFatMultiIsa:  isFat,
+		SpecID:         copyCBytes32(out.spec_id),
+		ContractID:     copyCBytes32(out.contract_id),
+		AbiID:          copyCBytes32(out.abi_id),
+		ArtifactBlake3: copyCBytes32(out.artifact_blake3),
+		HeaderBlake3:   hdrB3,
+		ExecTextBlake3: copyCBytes32(out.exec_text_blake3),
+		WitnessBlake3:  witB3,
+		ExecText:       npkgBytes[int(out.exec_text_off) : int(out.exec_text_off)+int(out.exec_text_len)],
+		Payload:        payloadSlice,
+		MetadataBytes:  npkgBytes[int(out.metadata_off) : int(out.metadata_off)+int(out.metadata_len)],
+		WitnessBytes:   npkgBytes[int(out.witness_off) : int(out.witness_off)+int(out.witness_len)],
+		Symbols:        symbols,
+		FatSlices:      fatSlices,
+	}
+
+	pinnedNames := make([]string, 0, len(symbols))
+	authSymbols := make(map[string]Symbol, len(symbols))
+	for _, s := range symbols {
+		if targetIsa == "" || s.Isa == targetIsa {
+			pinnedNames = append(pinnedNames, s.Name)
+			authSymbols[s.Name] = s
+		}
+	}
+	sort.Strings(pinnedNames)
+
+	return &AuthenticatedPackage{
+		Package:              pkg,
+		ManifestSchema:       SchemaPinnedManifestV2,
+		ManifestBlake3Hex:    Blake3_256Hex(manifestJSON),
+		TargetIsa:            targetIsa,
+		PinnedSymbols:        pinnedNames,
+		AuthenticatedSymbols: authSymbols,
+		TrustLevel:           HonestTrustLevel,
+		LeanProofReplayed:    false,
+		HonestScopeNotice:    HonestScopeNotice,
+	}
+}
+
+// VerifyNpkgViaVerifiedAbi delegates `.npkg` v1/v2 verification directly to Verus-backed `libnoble_verify_abi`.
+func VerifyNpkgViaVerifiedAbi(
+	npkgBytes []byte,
+	manifestJSON []byte,
+	targetIsa string,
+	lookupSymbol string,
+	libPath string,
+) (*VerifiedAbiNpkgSummary, error) {
+	out, err := verifyNpkgViaVerifiedAbiRaw(npkgBytes, manifestJSON, targetIsa, lookupSymbol, libPath)
+	if err != nil {
+		return nil, err
+	}
+	return &VerifiedAbiNpkgSummary{
+		Version:           uint32(out.version),
+		Flags:             uint32(out.flags),
+		ElfKind:           uint32(out.elf_kind),
+		IsFatMultiIsa:     out.is_fat_multi_isa != 0,
+		SymCount:          uint32(out.sym_count),
+		FatSliceCount:     uint32(out.fat_slice_count),
+		SelectedIsaWireID: uint32(out.selected_isa_wire_id),
+		ExecTextOff:       uint64(out.exec_text_off),
+		ExecTextLen:       uint64(out.exec_text_len),
+		SpecID:            copyCBytes32(out.spec_id),
+		ContractID:        copyCBytes32(out.contract_id),
+		AbiID:             copyCBytes32(out.abi_id),
+		ArtifactBlake3:    copyCBytes32(out.artifact_blake3),
+		ExecTextBlake3:    copyCBytes32(out.exec_text_blake3),
+		NpkgBlake3:        copyCBytes32(out.npkg_blake3),
+		TrustLevel:        HonestTrustLevel,
+		LeanProofReplayed: false,
+	}, nil
+}
+
+// VerifyNpkgNld1ViaVerifiedAbi delegates `.npkg` + `NLD1` `#![no_std]` CIC proof replay to `libnoble_verify_abi`.
+func VerifyNpkgNld1ViaVerifiedAbi(
+	npkgBytes []byte,
+	baseNdjson []byte,
+	nld1Bytes []byte,
+	targetRoot string,
+	expectedBaseClosure *[32]byte,
+	expectedDeltaPayload *[32]byte,
+	libPath string,
+) (*VerifiedAbiNpkgNld1Summary, error) {
+	h, err := loadVerifiedAbiHandle(libPath)
+	if err != nil {
+		return nil, err
+	}
+	var dummy byte
+	rootBytes := []byte(targetRoot)
+	var out C.noble_npkg_nld1_verify_out_t
+	rc := C.noble_go_abi_call_npkg_nld1(
+		h,
+		cBytesPtr(npkgBytes, &dummy),
+		C.size_t(len(npkgBytes)),
+		cBytesPtr(baseNdjson, &dummy),
+		C.size_t(len(baseNdjson)),
+		cBytesPtr(nld1Bytes, &dummy),
+		C.size_t(len(nld1Bytes)),
+		cBytesPtr(rootBytes, &dummy),
+		C.size_t(len(rootBytes)),
+		nil,
+		nil,
+		cOptPin32Ptr(expectedBaseClosure),
+		cOptPin32Ptr(expectedDeltaPayload),
+		&out,
+	)
+	if rc != 0 || out.admitted != 1 {
+		return nil, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected .npkg+NLD1 (status=%d)", int(rc)))
+	}
+	return &VerifiedAbiNpkgNld1Summary{
+		Admitted:             true,
+		NpkgVersion:          uint32(out.npkg_version),
+		NpkgFlags:            uint32(out.npkg_flags),
+		SymCount:             uint32(out.sym_count),
+		BaseDeclCount:        uint32(out.base_decl_count),
+		DeltaCheckedDecls:    uint32(out.delta_checked_decls),
+		DeltaCheckedTheorems: uint32(out.delta_checked_theorems),
+		DeltaCheckedDefs:     uint32(out.delta_checked_defs),
+		ExecTextOff:          uint64(out.exec_text_off),
+		ExecTextLen:          uint64(out.exec_text_len),
+		StepsUsed:            uint64(out.steps_used),
+		DeltaWireBytes:       uint64(out.delta_wire_bytes),
+		SpecID:               copyCBytes32(out.spec_id),
+		ContractID:           copyCBytes32(out.contract_id),
+		AbiID:                copyCBytes32(out.abi_id),
+		ExecTextBlake3:       copyCBytes32(out.exec_text_blake3),
+		NpkgBlake3:           copyCBytes32(out.npkg_blake3),
+		BaseClosureBlake3:    copyCBytes32(out.base_closure_blake3),
+		DeltaPayloadBlake3:   copyCBytes32(out.delta_payload_blake3),
+		TrustLevel:           "spec_verified_nld1",
+		LeanProofReplayed:    true,
+	}, nil
+}
+
+// VerifiedAbiNstoSummary holds the verified summary returned by `noble_verify_nsto_v1_abi`.
+type VerifiedAbiNstoSummary struct {
+	Version           uint32
+	IsaWireID         uint32
+	IsaName           string
+	EntryCount        uint32
+	DepCount          uint32
+	TrampolineStride  uint32
+	CodeOffset        uint64
+	CodeLen           uint64
+	TrampolineEnd     uint64
+	ArtifactBlake3    [32]byte
+	CodeBlake3        [32]byte
+	TrustLevel        string
+	LeanProofReplayed bool
+}
+
+func nstoSummaryFromC(out *C.noble_nsto_verify_out_t) *VerifiedAbiNstoSummary {
+	isaName := nstoIsaWireIDToName[uint32(out.isa_wire_id)]
+	if isaName == "" {
+		isaName = "unknown"
+	}
+	return &VerifiedAbiNstoSummary{
+		Version:           uint32(out.version),
+		IsaWireID:         uint32(out.isa_wire_id),
+		IsaName:           isaName,
+		EntryCount:        uint32(out.entry_count),
+		DepCount:          uint32(out.dep_count),
+		TrampolineStride:  uint32(out.trampoline_stride),
+		CodeOffset:        uint64(out.code_offset),
+		CodeLen:           uint64(out.code_len),
+		TrampolineEnd:     uint64(out.trampoline_end),
+		ArtifactBlake3:    copyCBytes32(out.artifact_blake3),
+		CodeBlake3:        copyCBytes32(out.code_blake3),
+		TrustLevel:        NstoHonestTrustLevel,
+		LeanProofReplayed: false,
+	}
+}
+
+// VerifyNstoViaVerifiedAbi delegates NSTO v1 verification to Verus-backed `libnoble_verify_abi`.
+func VerifyNstoViaVerifiedAbi(input []byte, opts NstoPinOptions, libPath string) (*VerifiedAbiNstoSummary, error) {
+	h, err := loadVerifiedAbiHandle(libPath)
+	if err != nil {
+		return nil, err
+	}
+	var expArt, expCode *[32]byte
+	if opts.ExpectedArtifactBlake3Hex != "" {
+		v, err := decodeLowerHex32Nsto(opts.ExpectedArtifactBlake3Hex, "expected_artifact_blake3")
+		if err != nil {
+			return nil, err
+		}
+		expArt = &v
+	}
+	if opts.ExpectedCodeBlake3Hex != "" {
+		v, err := decodeLowerHex32Nsto(opts.ExpectedCodeBlake3Hex, "expected_code_blake3")
+		if err != nil {
+			return nil, err
+		}
+		expCode = &v
+	}
+	var expIsa uint32
+	if opts.ExpectedIsaWireID != nil {
+		expIsa = *opts.ExpectedIsaWireID
+	}
+	var dummy byte
+	var out C.noble_nsto_verify_out_t
+	rc := C.noble_go_abi_call_nsto_v1(
+		h,
+		cBytesPtr(input, &dummy),
+		C.size_t(len(input)),
+		cOptPin32Ptr(expArt),
+		cOptPin32Ptr(expCode),
+		C.uint32_t(expIsa),
+		&out,
+	)
+	if rc != 0 {
+		return nil, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected NSTO (status=%d)", int(rc)))
+	}
+	return nstoSummaryFromC(&out), nil
+}
+
+// VerifyHotswapSubsumptionViaVerifiedAbi delegates NSTO v1 hot-swap subsumption to `libnoble_verify_abi`.
+func VerifyHotswapSubsumptionViaVerifiedAbi(oldBytes, newBytes []byte, libPath string) (*VerifiedAbiNstoSummary, error) {
+	h, err := loadVerifiedAbiHandle(libPath)
+	if err != nil {
+		return nil, err
+	}
+	var dummyOld, dummyNew byte
+	var out C.noble_nsto_verify_out_t
+	rc := C.noble_go_abi_call_hotswap(
+		h,
+		cBytesPtr(oldBytes, &dummyOld),
+		C.size_t(len(oldBytes)),
+		cBytesPtr(newBytes, &dummyNew),
+		C.size_t(len(newBytes)),
+		&out,
+	)
+	if rc != 0 {
+		return nil, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected hotswap (status=%d)", int(rc)))
+	}
+	return nstoSummaryFromC(&out), nil
+}
+
+// ComputeBaseTableBlake3ViaVerifiedAbi delegates W^X disjointness + canonical base-table BLAKE3 to `libnoble_verify_abi`.
+func ComputeBaseTableBlake3ViaVerifiedAbi(t *ArtifactBaseTable, libPath string) ([32]byte, error) {
+	var digest [32]byte
+	h, err := loadVerifiedAbiHandle(libPath)
+	if err != nil {
+		return digest, err
+	}
+	var cSlots []C.noble_base_table_slot_desc_t
+	if len(t.slots) > 0 {
+		cSlots = make([]C.noble_base_table_slot_desc_t, len(t.slots))
+		for idx, slot := range t.slots {
+			art := slot.artifact
+			cSlots[idx].dep_idx = C.uint32_t(idx)
+			cSlots[idx].entry_count = C.uint32_t(len(art.Entries))
+			cSlots[idx].isa_wire_id = C.uint32_t(art.IsaWireID)
+			cSlots[idx].reserved = 0
+			cSlots[idx].base_addr = C.uint64_t(slot.baseAddr)
+			cSlots[idx].code_len = C.uint64_t(art.CodeLen)
+			cSlots[idx].generation = C.uint64_t(slot.generation)
+			for i := 0; i < 32; i++ {
+				cSlots[idx].artifact_blake3[i] = C.uint8_t(art.ArtifactBlake3[i])
+				cSlots[idx].code_blake3[i] = C.uint8_t(art.CodeBlake3[i])
+			}
+		}
+	}
+	var slotsPtr *C.noble_base_table_slot_desc_t
+	if len(cSlots) > 0 {
+		slotsPtr = &cSlots[0]
+	}
+	rc := C.noble_go_abi_call_base_table(
+		h,
+		slotsPtr,
+		C.size_t(len(cSlots)),
+		(*C.uint8_t)(unsafe.Pointer(&digest[0])),
+	)
+	if rc != 0 {
+		return [32]byte{}, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected base table digest (status=%d)", int(rc)))
+	}
+	return digest, nil
 }
