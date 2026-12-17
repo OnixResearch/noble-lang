@@ -39,10 +39,41 @@ rustc --edition 2021 examples/verified-stdlib/rust_ffi_example.rs \
 ```python
 import ctypes
 
+
+class NobleStdlibJsonOut(ctypes.Structure):
+    _fields_ = [
+        ("valid", ctypes.c_uint32),
+        ("max_depth_allowed", ctypes.c_uint32),
+        ("bytes_scanned", ctypes.c_uint64),
+        ("doc_blake3", ctypes.c_uint8 * 32),
+    ]
+
+
 lib = ctypes.CDLL("./target/debug/libnoble_verify_abi.so")
+
+lib.noble_stdlib_blake3_256.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.POINTER(ctypes.c_uint8),
+]
+lib.noble_stdlib_blake3_256.restype = ctypes.c_int32
+
+lib.noble_stdlib_strict_json_validate.argtypes = [
+    ctypes.c_char_p,
+    ctypes.c_size_t,
+    ctypes.c_uint32,
+    ctypes.POINTER(NobleStdlibJsonOut),
+]
+lib.noble_stdlib_strict_json_validate.restype = ctypes.c_int32
+
 out = (ctypes.c_uint8 * 32)()
 rc = lib.noble_stdlib_blake3_256(b"noble", 5, out)
 assert rc == 0
-rc_json = lib.noble_stdlib_strict_json_validate(b'{"a":1,"a":2}', 13)
-assert rc_json != 0  # duplicate key rejected fail-closed by Verus strict_json_core
+
+dup_json = b'{"a":1,"a":2}'
+json_out = NobleStdlibJsonOut()
+rc_json = lib.noble_stdlib_strict_json_validate(
+    dup_json, len(dup_json), 16, ctypes.byref(json_out)
+)
+assert rc_json != 0 and json_out.valid == 0  # duplicate key rejected fail-closed by Verus strict_json_core
 ```

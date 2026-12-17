@@ -4,8 +4,8 @@
 //! (`/// @pre ...`, `/// @post ...`, `/// @inv ...`, `/// @ct public(...) secret(...)`).
 
 use crate::ast::{
-    ContractAnnotations, ContractClause, CtPolicyAnnotation, RustPreDirective, SourceSpan,
-    TranspileError, MAX_SOURCE_BYTES,
+    ContractAnnotations, ContractClause, CtPolicyAnnotation, RustPreDirective, RustType,
+    SourceSpan, TranspileError, MAX_SOURCE_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,11 @@ pub enum TokenKind {
     False,
     Pub,
     Ident(String),
-    IntLit { val: u64, signed: bool },
+    IntLit {
+        val: u64,
+        signed: bool,
+        ty: Option<RustType>,
+    },
     LParen,
     RParen,
     LBrace,
@@ -402,27 +406,30 @@ fn parse_doc_contract_comment(
     Ok(())
 }
 
-fn parse_int_literal(raw: &str, span: SourceSpan) -> Result<(u64, bool), TranspileError> {
-    let (digits_part, signed) = if let Some(s) = raw.strip_suffix("i64") {
-        (s, true)
+fn parse_int_literal(
+    raw: &str,
+    span: SourceSpan,
+) -> Result<(u64, bool, Option<RustType>), TranspileError> {
+    let (digits_part, signed, ty) = if let Some(s) = raw.strip_suffix("i64") {
+        (s, true, Some(RustType::I64))
     } else if let Some(s) = raw.strip_suffix("u64") {
-        (s, false)
+        (s, false, Some(RustType::U64))
     } else if let Some(s) = raw.strip_suffix("u32") {
-        (s, false)
+        (s, false, Some(RustType::U32))
     } else if let Some(s) = raw.strip_suffix("u8") {
-        (s, false)
+        (s, false, Some(RustType::U8))
     } else if let Some(s) = raw.strip_suffix("usize") {
-        (s, false)
+        (s, false, Some(RustType::U64))
     } else if let Some(s) = raw.strip_suffix("ULL").or_else(|| raw.strip_suffix("ull")) {
-        (s, false)
+        (s, false, Some(RustType::U64))
     } else if let Some(s) = raw.strip_suffix("UL").or_else(|| raw.strip_suffix("ul")) {
-        (s, false)
+        (s, false, Some(RustType::U64))
     } else if let Some(s) = raw.strip_suffix("LL").or_else(|| raw.strip_suffix("ll")) {
-        (s, true)
+        (s, true, Some(RustType::I64))
     } else if let Some(s) = raw.strip_suffix('U').or_else(|| raw.strip_suffix('u')) {
-        (s, false)
+        (s, false, Some(RustType::U64))
     } else {
-        (raw, false)
+        (raw, false, None)
     };
     let clean = digits_part.replace('_', "");
     let val = if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
@@ -446,7 +453,21 @@ fn parse_int_literal(raw: &str, span: SourceSpan) -> Result<(u64, bool), Transpi
             )
         })?
     };
-    Ok((val, signed))
+    if matches!(ty, Some(RustType::U8)) && val > u64::from(u8::MAX) {
+        return Err(TranspileError::with_span(
+            "E_R2N_LEX",
+            span,
+            format!("u8 literal `{raw}` overflows 0..=255"),
+        ));
+    }
+    if matches!(ty, Some(RustType::U32)) && val > u64::from(u32::MAX) {
+        return Err(TranspileError::with_span(
+            "E_R2N_LEX",
+            span,
+            format!("u32 literal `{raw}` overflows 0..=4294967295"),
+        ));
+    }
+    Ok((val, signed, ty))
 }
 
 pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
@@ -573,9 +594,9 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
                 col = col.saturating_add(1);
             }
             let raw = &src[start..i];
-            let (val, signed) = parse_int_literal(raw, tok_span)?;
+            let (val, signed, ty) = parse_int_literal(raw, tok_span)?;
             tokens.push(Token {
-                kind: TokenKind::IntLit { val, signed },
+                kind: TokenKind::IntLit { val, signed, ty },
                 span: tok_span,
             });
             continue;

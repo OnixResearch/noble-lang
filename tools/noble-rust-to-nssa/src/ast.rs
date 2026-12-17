@@ -120,6 +120,14 @@ impl fmt::Display for TranspileError {
 
 impl std::error::Error for TranspileError {}
 
+/// Source frontend language governing language-specific semantics (e.g., C unsigned wrapping
+/// vs C signed-overflow UB, Rust checked overflow).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceLang {
+    Rust,
+    C,
+}
+
 /// Supported scalar & buffer parameter/variable types in the deterministic Rust subset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RustType {
@@ -135,6 +143,31 @@ pub enum RustType {
 impl RustType {
     pub const fn is_signed(self) -> bool {
         matches!(self, Self::I64)
+    }
+
+    pub const fn is_unsigned_int(self) -> bool {
+        matches!(self, Self::U8 | Self::U32 | Self::U64)
+    }
+
+    pub const fn is_narrow_unsigned(self) -> bool {
+        matches!(self, Self::U8 | Self::U32)
+    }
+
+    pub const fn width_mask(self) -> Option<u64> {
+        match self {
+            Self::U8 => Some(0xff),
+            Self::U32 => Some(0xffff_ffff),
+            Self::U64 | Self::I64 | Self::Bool | Self::SliceU8 | Self::MutSliceU8 => None,
+        }
+    }
+
+    pub const fn bit_width(self) -> Option<u32> {
+        match self {
+            Self::U8 => Some(8),
+            Self::U32 => Some(32),
+            Self::U64 | Self::I64 => Some(64),
+            Self::Bool | Self::SliceU8 | Self::MutSliceU8 => None,
+        }
     }
 
     pub const fn is_buf(self) -> bool {
@@ -216,6 +249,7 @@ impl RustParam {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RustFn {
+    pub source_lang: SourceLang,
     pub pre_directives: Vec<RustPreDirective>,
     pub contracts: ContractAnnotations,
     pub name: String,
@@ -252,6 +286,10 @@ pub enum BinOp {
     Rotr32,
     Rotl64,
     Rotr64,
+    /// Type-directed `.rotate_left(k)` method (dispatches to 8-, 32-, or 64-bit rotation).
+    RotateLeft,
+    /// Type-directed `.rotate_right(k)` method (dispatches to 8-, 32-, or 64-bit rotation).
+    RotateRight,
     Eq,
     Ne,
     Lt,
@@ -284,6 +322,7 @@ pub enum RustExpr {
     IntLit {
         val: u64,
         signed: bool,
+        ty: Option<RustType>,
         span: SourceSpan,
     },
     BoolLit {
@@ -328,6 +367,7 @@ impl RustExpr {
             Self::IntLit {
                 val: _,
                 signed: _,
+                ty: _,
                 span,
             }
             | Self::BoolLit { val: _, span }
@@ -400,6 +440,7 @@ pub enum RustStmt {
     },
     ForRange {
         iter: String,
+        iter_ty: Option<RustType>,
         end: RustExpr,
         body: Vec<RustStmt>,
         span: SourceSpan,
@@ -452,6 +493,7 @@ impl RustStmt {
             }
             | Self::ForRange {
                 iter: _,
+                iter_ty: _,
                 end: _,
                 body: _,
                 span,

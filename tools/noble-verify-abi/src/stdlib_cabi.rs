@@ -41,6 +41,7 @@ pub const STDLIB_MAX_STMT_JSON_BYTES: usize = 64 * 1024;
 
 pub const MCP_FLAG_STRICT_BACKSLASH: u32 = 1 << 0;
 pub const MCP_FLAG_REQUIRE_JSONRPC_2_0: u32 = 1 << 1;
+pub const MCP_FLAGS_KNOWN_MASK: u32 = MCP_FLAG_STRICT_BACKSLASH | MCP_FLAG_REQUIRE_JSONRPC_2_0;
 
 pub const MCP_METHOD_UNKNOWN: u32 = 0;
 pub const MCP_METHOD_INITIALIZE: u32 = 1;
@@ -206,14 +207,19 @@ const _: () = assert!(size_of::<NobleStdlibDnsOut>() == 16);
 const _: () = assert!(size_of::<NobleStdlibAsn1DerHeaderOut>() == 24);
 const _: () = assert!(size_of::<NobleStdlibMcpPolicyOut>() == 24);
 
-fn write_digest32_unaligned(out_ptr: *mut u8, digest: [u8; 32]) -> Result<(), AbiStatus> {
+fn validate_digest32_out(out_ptr: *mut u8) -> Result<(), AbiStatus> {
     if out_ptr.is_null() {
         return Err(AbiStatus::NullArg);
     }
-    check_ptr_range(out_ptr as usize, 32)?;
+    check_ptr_range(out_ptr as usize, 32)
+}
+
+fn write_digest32_unaligned(out_ptr: *mut u8, digest: [u8; 32]) -> Result<(), AbiStatus> {
+    validate_digest32_out(out_ptr)?;
     unsafe {
-        // Alignment-safe copy for byte-backed buffers.
-        core::ptr::copy_nonoverlapping(digest.as_ptr(), out_ptr, 32);
+        // Alignment-safe unaligned write from local stack array (safe even if caller
+        // passed an output buffer overlapping input, since all input borrows have ended).
+        core::ptr::write_unaligned(out_ptr.cast::<[u8; 32]>(), digest);
     }
     Ok(())
 }
@@ -226,20 +232,29 @@ pub unsafe extern "C" fn noble_stdlib_blake3_256(
     out_digest_32: *mut u8,
 ) -> i32 {
     run_abi_boundary(|| {
-        write_digest32_unaligned(out_digest_32, [0u8; 32])?;
-        let input = unsafe {
-            borrow_required_bytes(
-                data_ptr,
-                data_len,
-                STDLIB_MAX_HASH_BYTES,
-                AbiStatus::LenOverflow,
-            )
-        }?;
-        let mut hasher = blake3::Hasher::new();
-        for chunk in input.chunks(4096) {
-            hasher.update(chunk);
+        validate_digest32_out(out_digest_32)?;
+        let digest_res: Result<[u8; 32], AbiStatus> = (|| {
+            let input = unsafe {
+                borrow_required_bytes(
+                    data_ptr,
+                    data_len,
+                    STDLIB_MAX_HASH_BYTES,
+                    AbiStatus::LenOverflow,
+                )
+            }?;
+            let mut hasher = blake3::Hasher::new();
+            for chunk in input.chunks(4096) {
+                hasher.update(chunk);
+            }
+            Ok(*hasher.finalize().as_bytes())
+        })();
+        match digest_res {
+            Ok(digest) => write_digest32_unaligned(out_digest_32, digest),
+            Err(err) => {
+                let _ = write_digest32_unaligned(out_digest_32, [0u8; 32]);
+                Err(err)
+            }
         }
-        write_digest32_unaligned(out_digest_32, *hasher.finalize().as_bytes())
     })
 }
 
@@ -251,40 +266,49 @@ pub unsafe extern "C" fn noble_stdlib_blake3_256_chunks(
     out_digest_32: *mut u8,
 ) -> i32 {
     run_abi_boundary(|| {
-        write_digest32_unaligned(out_digest_32, [0u8; 32])?;
-        if chunk_count > STDLIB_MAX_STREAM_CHUNKS {
-            return Err(AbiStatus::LenOverflow);
-        }
-        let mut hasher = blake3::Hasher::new();
-        let mut total_bytes: usize = 0;
-        if chunk_count > 0 {
-            if chunks_ptr.is_null() {
-                return Err(AbiStatus::NullArg);
+        validate_digest32_out(out_digest_32)?;
+        let digest_res: Result<[u8; 32], AbiStatus> = (|| {
+            if chunk_count > STDLIB_MAX_STREAM_CHUNKS {
+                return Err(AbiStatus::LenOverflow);
             }
-            let desc_bytes = chunk_count
-                .checked_mul(size_of::<NobleStdlibByteSlice>())
-                .ok_or(AbiStatus::LenOverflow)?;
-            check_ptr_range(chunks_ptr as usize, desc_bytes)?;
-            for idx in 0..chunk_count {
-                let desc = unsafe { chunks_ptr.add(idx).read_unaligned() };
-                total_bytes = total_bytes
-                    .checked_add(desc.len)
-                    .ok_or(AbiStatus::LenOverflow)?;
-                if total_bytes > STDLIB_MAX_HASH_BYTES {
-                    return Err(AbiStatus::LenOverflow);
+            let mut hasher = blake3::Hasher::new();
+            let mut total_bytes: usize = 0;
+            if chunk_count > 0 {
+                if chunks_ptr.is_null() {
+                    return Err(AbiStatus::NullArg);
                 }
-                let slice = unsafe {
-                    borrow_required_bytes(
-                        desc.ptr,
-                        desc.len,
-                        STDLIB_MAX_HASH_BYTES,
-                        AbiStatus::LenOverflow,
-                    )
-                }?;
-                hasher.update(slice);
+                let desc_bytes = chunk_count
+                    .checked_mul(size_of::<NobleStdlibByteSlice>())
+                    .ok_or(AbiStatus::LenOverflow)?;
+                check_ptr_range(chunks_ptr as usize, desc_bytes)?;
+                for idx in 0..chunk_count {
+                    let desc = unsafe { chunks_ptr.add(idx).read_unaligned() };
+                    total_bytes = total_bytes
+                        .checked_add(desc.len)
+                        .ok_or(AbiStatus::LenOverflow)?;
+                    if total_bytes > STDLIB_MAX_HASH_BYTES {
+                        return Err(AbiStatus::LenOverflow);
+                    }
+                    let slice = unsafe {
+                        borrow_required_bytes(
+                            desc.ptr,
+                            desc.len,
+                            STDLIB_MAX_HASH_BYTES,
+                            AbiStatus::LenOverflow,
+                        )
+                    }?;
+                    hasher.update(slice);
+                }
+            }
+            Ok(*hasher.finalize().as_bytes())
+        })();
+        match digest_res {
+            Ok(digest) => write_digest32_unaligned(out_digest_32, digest),
+            Err(err) => {
+                let _ = write_digest32_unaligned(out_digest_32, [0u8; 32]);
+                Err(err)
             }
         }
-        write_digest32_unaligned(out_digest_32, *hasher.finalize().as_bytes())
     })
 }
 
@@ -882,6 +906,21 @@ pub unsafe extern "C" fn noble_stdlib_mcp_policy_eval(
             return Err(status);
         }
 
+        if (flags & !MCP_FLAGS_KNOWN_MASK) != 0 {
+            unsafe {
+                let _ = write_optional_out(
+                    out,
+                    NobleStdlibMcpPolicyOut {
+                        decision_code: AbiStatus::InvalidArg.as_i32(),
+                        matched_method_id: MCP_METHOD_UNKNOWN,
+                        offending_offset: 0,
+                        scanned_bytes: bytes.len() as u64,
+                    },
+                );
+            }
+            return Err(AbiStatus::InvalidArg);
+        }
+
         let strict_backslash = (flags & MCP_FLAG_STRICT_BACKSLASH) != 0;
         let require_jsonrpc_2_0 = (flags & MCP_FLAG_REQUIRE_JSONRPC_2_0) != 0;
 
@@ -1083,11 +1122,14 @@ mod stmt_json_parser {
             let mut idx_val: Option<u64> = None;
             let mut level_val: Option<u64> = None;
             let mut name_val: Option<String> = None;
+            let mut value_val: Option<String> = None;
+            let mut type_name_val: Option<String> = None;
             let mut fn_ast: Option<OptionBNoStdExprAst> = None;
             let mut arg_ast: Option<OptionBNoStdExprAst> = None;
             let mut ty_ast: Option<OptionBNoStdExprAst> = None;
             let mut val_ast: Option<OptionBNoStdExprAst> = None;
             let mut body_ast: Option<OptionBNoStdExprAst> = None;
+            let mut struct_expr_ast: Option<OptionBNoStdExprAst> = None;
 
             loop {
                 self.skip_ws();
@@ -1098,15 +1140,66 @@ mod stmt_json_parser {
                 let key = self.parse_plain_string()?;
                 self.expect_byte(b':')?;
                 match key.as_str() {
-                    "kind" => kind = Some(self.parse_plain_string()?),
-                    "idx" => idx_val = Some(self.parse_u64()?),
-                    "level" => level_val = Some(self.parse_u64()?),
-                    "name" => name_val = Some(self.parse_plain_string()?),
-                    "fn" => fn_ast = Some(self.parse_ast(depth + 1)?),
-                    "arg" => arg_ast = Some(self.parse_ast(depth + 1)?),
-                    "ty" => ty_ast = Some(self.parse_ast(depth + 1)?),
-                    "val" => val_ast = Some(self.parse_ast(depth + 1)?),
-                    "body" => body_ast = Some(self.parse_ast(depth + 1)?),
+                    "kind" => {
+                        if kind.replace(self.parse_plain_string()?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "idx" => {
+                        if idx_val.replace(self.parse_u64()?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "level" => {
+                        if level_val.replace(self.parse_u64()?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "name" => {
+                        if name_val.replace(self.parse_plain_string()?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "value" => {
+                        if value_val.replace(self.parse_plain_string()?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "type_name" => {
+                        if type_name_val.replace(self.parse_plain_string()?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "fn" => {
+                        if fn_ast.replace(self.parse_ast(depth + 1)?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "arg" => {
+                        if arg_ast.replace(self.parse_ast(depth + 1)?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "ty" => {
+                        if ty_ast.replace(self.parse_ast(depth + 1)?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "val" => {
+                        if val_ast.replace(self.parse_ast(depth + 1)?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "body" => {
+                        if body_ast.replace(self.parse_ast(depth + 1)?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
+                    "struct_expr" => {
+                        if struct_expr_ast.replace(self.parse_ast(depth + 1)?).is_some() {
+                            return Err(AbiStatus::NpkgV3UnboundStatement);
+                        }
+                    }
                     _ => return Err(AbiStatus::NpkgV3UnboundStatement),
                 }
                 self.skip_ws();
@@ -1120,38 +1213,80 @@ mod stmt_json_parser {
                 }
             }
 
-            match kind.as_deref() {
-                Some("bvar") => Ok(OptionBNoStdExprAst::BVar(
-                    idx_val.ok_or(AbiStatus::NpkgV3UnboundStatement)?,
-                )),
-                Some("sort") => Ok(OptionBNoStdExprAst::Sort(
-                    level_val.ok_or(AbiStatus::NpkgV3UnboundStatement)?,
-                )),
-                Some("const") => Ok(OptionBNoStdExprAst::Const(
-                    name_val.ok_or(AbiStatus::NpkgV3UnboundStatement)?,
-                )),
-                Some("nat") => Ok(OptionBNoStdExprAst::NatVal(
-                    name_val.ok_or(AbiStatus::NpkgV3UnboundStatement)?,
-                )),
-                Some("str") => Ok(OptionBNoStdExprAst::StrVal(
-                    name_val.ok_or(AbiStatus::NpkgV3UnboundStatement)?,
-                )),
-                Some("app") => Ok(OptionBNoStdExprAst::App(
-                    Box::new(fn_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                    Box::new(arg_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                )),
-                Some("forall") => Ok(OptionBNoStdExprAst::ForallE {
-                    ty: Box::new(ty_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                    body: Box::new(body_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                }),
-                Some("lam") => Ok(OptionBNoStdExprAst::Lam {
-                    ty: Box::new(ty_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                    body: Box::new(body_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                }),
-                Some("let") => Ok(OptionBNoStdExprAst::LetE {
-                    ty: Box::new(ty_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                    val: Box::new(val_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
-                    body: Box::new(body_ast.ok_or(AbiStatus::NpkgV3UnboundStatement)?),
+            // Exhaustive per-kind key enforcement: every unexpected extra key fails closed!
+            match (
+                kind.as_deref(),
+                idx_val,
+                level_val,
+                name_val,
+                value_val,
+                type_name_val,
+                fn_ast,
+                arg_ast,
+                ty_ast,
+                val_ast,
+                body_ast,
+                struct_expr_ast,
+            ) {
+                (Some("bvar"), Some(idx), None, None, None, None, None, None, None, None, None, None) => {
+                    Ok(OptionBNoStdExprAst::BVar(idx))
+                }
+                (Some("sort"), None, Some(level), None, None, None, None, None, None, None, None, None) => {
+                    Ok(OptionBNoStdExprAst::Sort(level))
+                }
+                (Some("const"), None, None, Some(name), None, None, None, None, None, None, None, None) => {
+                    Ok(OptionBNoStdExprAst::Const(name))
+                }
+                (Some("nat"), None, None, Some(val), None, None, None, None, None, None, None, None)
+                | (Some("nat"), None, None, None, Some(val), None, None, None, None, None, None, None) => {
+                    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(AbiStatus::NpkgV3UnboundStatement);
+                    }
+                    Ok(OptionBNoStdExprAst::NatVal(val))
+                }
+                (Some("str"), None, None, Some(val), None, None, None, None, None, None, None, None)
+                | (Some("str"), None, None, None, Some(val), None, None, None, None, None, None, None) => {
+                    Ok(OptionBNoStdExprAst::StrVal(val))
+                }
+                (Some("app"), None, None, None, None, None, Some(f), Some(a), None, None, None, None) => {
+                    Ok(OptionBNoStdExprAst::App(Box::new(f), Box::new(a)))
+                }
+                (Some("forall"), None, None, None, None, None, None, None, Some(ty), None, Some(body), None) => {
+                    Ok(OptionBNoStdExprAst::ForallE {
+                        ty: Box::new(ty),
+                        body: Box::new(body),
+                    })
+                }
+                (Some("lam"), None, None, None, None, None, None, None, Some(ty), None, Some(body), None) => {
+                    Ok(OptionBNoStdExprAst::Lam {
+                        ty: Box::new(ty),
+                        body: Box::new(body),
+                    })
+                }
+                (Some("let"), None, None, None, None, None, None, None, Some(ty), Some(val), Some(body), None) => {
+                    Ok(OptionBNoStdExprAst::LetE {
+                        ty: Box::new(ty),
+                        val: Box::new(val),
+                        body: Box::new(body),
+                    })
+                }
+                (
+                    Some("proj"),
+                    Some(idx),
+                    None,
+                    None,
+                    None,
+                    Some(type_name),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    Some(struct_expr),
+                ) => Ok(OptionBNoStdExprAst::Proj {
+                    type_name,
+                    idx,
+                    struct_expr: Box::new(struct_expr),
                 }),
                 _ => Err(AbiStatus::NpkgV3UnboundStatement),
             }
@@ -1268,28 +1403,41 @@ pub unsafe extern "C" fn noble_stdlib_admit_npkg_v3(
             }
         }
 
-        let parsed_pqc = if !lms_pubkey_ptr.is_null() || !lms_sig_ptr.is_null() {
-            let pk_bytes = unsafe {
-                borrow_required_bytes(lms_pubkey_ptr, lms_pubkey_len, 256, AbiStatus::InvalidArg)
-            }?;
-            let sig_bytes = unsafe {
-                borrow_required_bytes(lms_sig_ptr, lms_sig_len, 16_384, AbiStatus::InvalidArg)
-            }?;
-            if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
-                let pk = noble_verify_core::pqc_lms::HssPublicKey::from_bytes(pk_bytes)
-                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-                let sig = noble_verify_core::pqc_lms::HssSignature::from_bytes(sig_bytes)
-                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-                Some(ParsedStdlibPqc::Hss(pk, sig))
-            } else {
-                let pk = noble_verify_core::pqc_lms::LmsPublicKey::from_bytes(pk_bytes)
-                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-                let sig = noble_verify_core::pqc_lms::LmsSignature::from_bytes(sig_bytes)
-                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-                Some(ParsedStdlibPqc::Lms(pk, sig))
+        // Keyless mode ONLY when BOTH (pubkey_ptr, pubkey_len) and (sig_ptr, sig_len) are (NULL, 0).
+        // Reject (NULL, non-zero len) with NullArg and (non-NULL, 0 len) with InvalidArg.
+        let parsed_pqc = match (
+            lms_pubkey_ptr.is_null(),
+            lms_pubkey_len == 0,
+            lms_sig_ptr.is_null(),
+            lms_sig_len == 0,
+        ) {
+            (true, true, true, true) => None,
+            (true, false, _, _) | (_, _, true, false) => return Err(AbiStatus::NullArg),
+            (false, true, _, _) | (_, _, false, true) => return Err(AbiStatus::InvalidArg),
+            (true, true, false, false) | (false, false, true, true) => {
+                return Err(AbiStatus::NullArg);
             }
-        } else {
-            None
+            (false, false, false, false) => {
+                let pk_bytes = unsafe {
+                    borrow_required_bytes(lms_pubkey_ptr, lms_pubkey_len, 256, AbiStatus::InvalidArg)
+                }?;
+                let sig_bytes = unsafe {
+                    borrow_required_bytes(lms_sig_ptr, lms_sig_len, 16_384, AbiStatus::InvalidArg)
+                }?;
+                if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
+                    let pk = noble_verify_core::pqc_lms::HssPublicKey::from_bytes(pk_bytes)
+                        .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                    let sig = noble_verify_core::pqc_lms::HssSignature::from_bytes(sig_bytes)
+                        .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                    Some(ParsedStdlibPqc::Hss(pk, sig))
+                } else {
+                    let pk = noble_verify_core::pqc_lms::LmsPublicKey::from_bytes(pk_bytes)
+                        .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                    let sig = noble_verify_core::pqc_lms::LmsSignature::from_bytes(sig_bytes)
+                        .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                    Some(ParsedStdlibPqc::Lms(pk, sig))
+                }
+            }
         };
 
         let checkpoint = cached_base_checkpoint(base_ndjson)?;
@@ -1846,5 +1994,192 @@ mod tests {
             AbiStatus::NpkgV3UnboundStatement.as_i32()
         );
         assert_eq!(vout.admitted, 0);
+
+        // P1 regression: (NULL, non-zero len) MUST reject with NullArg (never silent keyless fallback!)
+        assert_eq!(
+            unsafe {
+                noble_stdlib_admit_npkg_v3(
+                    npkg.as_ptr(),
+                    npkg.len(),
+                    base_ndjson.as_bytes().as_ptr(),
+                    base_ndjson.len(),
+                    &desc,
+                    1,
+                    core::ptr::null(),
+                    prod_pk.len(),
+                    core::ptr::null(),
+                    v3_sig.len(),
+                    &mut vout,
+                )
+            },
+            AbiStatus::NullArg.as_i32()
+        );
+        assert_eq!(vout.admitted, 0);
+
+        // (non-NULL, 0 len) MUST reject with InvalidArg!
+        assert_eq!(
+            unsafe {
+                noble_stdlib_admit_npkg_v3(
+                    npkg.as_ptr(),
+                    npkg.len(),
+                    base_ndjson.as_bytes().as_ptr(),
+                    base_ndjson.len(),
+                    &desc,
+                    1,
+                    prod_pk.as_ptr(),
+                    0,
+                    v3_sig.as_ptr(),
+                    v3_sig.len(),
+                    &mut vout,
+                )
+            },
+            AbiStatus::InvalidArg.as_i32()
+        );
+        assert_eq!(vout.admitted, 0);
+
+        // Half-supplied pair (pubkey provided, sig NULL+0) MUST reject with NullArg!
+        assert_eq!(
+            unsafe {
+                noble_stdlib_admit_npkg_v3(
+                    npkg.as_ptr(),
+                    npkg.len(),
+                    base_ndjson.as_bytes().as_ptr(),
+                    base_ndjson.len(),
+                    &desc,
+                    1,
+                    prod_pk.as_ptr(),
+                    prod_pk.len(),
+                    core::ptr::null(),
+                    0,
+                    &mut vout,
+                )
+            },
+            AbiStatus::NullArg.as_i32()
+        );
+        assert_eq!(vout.admitted, 0);
+
+        // Explicit keyless mode (BOTH ptrs NULL AND BOTH lens == 0) succeeds.
+        assert_eq!(
+            unsafe {
+                noble_stdlib_admit_npkg_v3(
+                    npkg.as_ptr(),
+                    npkg.len(),
+                    base_ndjson.as_bytes().as_ptr(),
+                    base_ndjson.len(),
+                    &desc,
+                    1,
+                    core::ptr::null(),
+                    0,
+                    core::ptr::null(),
+                    0,
+                    &mut vout,
+                )
+            },
+            0
+        );
+        assert_eq!(vout.admitted, 1);
+    }
+
+    #[test]
+    fn p1_stdlib_overlapping_blake3_unknown_mcp_flags_and_stmt_json_proj_extra_keys() {
+        // 1. Overlapping in-place BLAKE3 one-shot & chunks (exact & partial overlap)
+        let msg = b"noble-overlapping-inplace-blake3-buffer-test!!";
+        let expected = *blake3::hash(msg).as_bytes();
+
+        let mut buf_exact = msg.to_vec();
+        assert_eq!(
+            unsafe {
+                noble_stdlib_blake3_256(buf_exact.as_ptr(), buf_exact.len(), buf_exact.as_mut_ptr())
+            },
+            0
+        );
+        assert_eq!(&buf_exact[..32], &expected);
+
+        let mut buf_partial = msg.to_vec();
+        assert_eq!(
+            unsafe {
+                noble_stdlib_blake3_256(
+                    buf_partial.as_ptr(),
+                    buf_partial.len(),
+                    buf_partial.as_mut_ptr().add(4),
+                )
+            },
+            0
+        );
+        assert_eq!(&buf_partial[4..36], &expected);
+
+        let mut buf_chunks = msg.to_vec();
+        let chunks = [
+            NobleStdlibByteSlice {
+                ptr: buf_chunks.as_ptr(),
+                len: 17,
+            },
+            NobleStdlibByteSlice {
+                ptr: unsafe { buf_chunks.as_ptr().add(17) },
+                len: buf_chunks.len() - 17,
+            },
+        ];
+        assert_eq!(
+            unsafe {
+                noble_stdlib_blake3_256_chunks(
+                    chunks.as_ptr(),
+                    chunks.len(),
+                    buf_chunks.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        assert_eq!(&buf_chunks[..32], &expected);
+
+        // 2. MCP policy eval rejects unknown non-zero flag bits fail-closed
+        let ok_mcp = br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"status"}}"#;
+        let mut mout = NobleStdlibMcpPolicyOut::zeroed();
+        assert_eq!(
+            unsafe {
+                noble_stdlib_mcp_policy_eval(
+                    ok_mcp.as_ptr(),
+                    ok_mcp.len(),
+                    4096,
+                    MCP_FLAG_REQUIRE_JSONRPC_2_0 | (1u32 << 2),
+                    &mut mout,
+                )
+            },
+            AbiStatus::InvalidArg.as_i32()
+        );
+        assert_eq!(mout.decision_code, AbiStatus::InvalidArg.as_i32());
+
+        // 3. stmt_json_parser supports Proj and rejects unexpected extra JSON keys per kind
+        let proj_json =
+            br#"{"kind":"proj","type_name":"Prod","idx":0,"struct_expr":{"kind":"bvar","idx":1}}"#;
+        let parsed_proj = stmt_json_parser::parse_expected_stmt_json(proj_json)
+            .expect("Proj AST JSON must parse");
+        assert_eq!(
+            parsed_proj,
+            noble_verify_core::option_b_dag::OptionBNoStdExprAst::Proj {
+                type_name: "Prod".to_string(),
+                idx: 0,
+                struct_expr: Box::new(
+                    noble_verify_core::option_b_dag::OptionBNoStdExprAst::BVar(1)
+                ),
+            }
+        );
+
+        // Extra unexpected key on "sort" MUST fail closed!
+        let extra_key_sort = br#"{"kind":"sort","level":0,"idx":1}"#;
+        assert_eq!(
+            stmt_json_parser::parse_expected_stmt_json(extra_key_sort),
+            Err(AbiStatus::NpkgV3UnboundStatement)
+        );
+        let extra_key_bvar = br#"{"kind":"bvar","idx":0,"name":"junk"}"#;
+        assert_eq!(
+            stmt_json_parser::parse_expected_stmt_json(extra_key_bvar),
+            Err(AbiStatus::NpkgV3UnboundStatement)
+        );
+        let extra_key_proj =
+            br#"{"kind":"proj","type_name":"Prod","idx":0,"struct_expr":{"kind":"bvar","idx":1},"level":2}"#;
+        assert_eq!(
+            stmt_json_parser::parse_expected_stmt_json(extra_key_proj),
+            Err(AbiStatus::NpkgV3UnboundStatement)
+        );
     }
 }

@@ -11,7 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    AssignOp, BinOp, RustExpr, RustFn, RustStmt, RustType, SourceSpan, TranspileError, UnaryOp,
+    AssignOp, BinOp, RustExpr, RustFn, RustStmt, RustType, SourceLang, SourceSpan, TranspileError,
+    UnaryOp,
 };
 use crate::parser::parse_contract_expr;
 
@@ -106,6 +107,7 @@ impl CtChecker {
             RustExpr::IntLit {
                 val: _,
                 signed: _,
+                ty: _,
                 span: _,
             }
             | RustExpr::BoolLit { val: _, span: _ } => Ok(false),
@@ -275,6 +277,7 @@ impl CtChecker {
                 }
                 RustStmt::ForRange {
                     iter: _,
+                    iter_ty: _,
                     end,
                     body,
                     span,
@@ -357,6 +360,29 @@ fn run_ct_check(func: &RustFn) -> Result<bool, TranspileError> {
 struct Val {
     bits: u64,
     ty: RustType,
+    untyped: bool,
+}
+
+impl Val {
+    const fn concrete(bits: u64, ty: RustType) -> Self {
+        let masked = match ty.width_mask() {
+            Some(m) => bits & m,
+            None => bits,
+        };
+        Self {
+            bits: masked,
+            ty,
+            untyped: false,
+        }
+    }
+
+    const fn untyped_int(bits: u64) -> Self {
+        Self {
+            bits,
+            ty: RustType::U64,
+            untyped: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -449,7 +475,7 @@ fn build_boundary_vectors(func: &RustFn, constraints: &[PreConstraint]) -> Vec<B
                     2 => lo.saturating_add(hi.saturating_sub(lo) / 2),
                     _ => hi,
                 };
-                scalar_args.insert(p.name.clone(), Val { bits: val, ty: p.ty });
+                scalar_args.insert(p.name.clone(), Val::concrete(val, p.ty));
             }
         }
 
@@ -503,10 +529,7 @@ fn build_boundary_vectors(func: &RustFn, constraints: &[PreConstraint]) -> Vec<B
             v.label = format!("edge_{}_max", target_p.name);
             v.scalar_args.insert(
                 target_p.name.clone(),
-                Val {
-                    bits: hi,
-                    ty: target_p.ty,
-                },
+                Val::concrete(hi, target_p.ty),
             );
             for (&ptr_idx, &(len_idx, max_len)) in &slice_len_map {
                 if len_idx == target_idx {
@@ -526,10 +549,45 @@ fn build_boundary_vectors(func: &RustFn, constraints: &[PreConstraint]) -> Vec<B
         }
     }
 
+    // For C functions with unbounded `int64_t` parameters (no `@pre arg_bounds`),
+    // add signed extreme probes (`i64::MAX`, `i64::MIN`, `-1`) so C signed-overflow UB
+    // and negative `for (int64_t i = 0; i < n; i++)` edge cases are exercised fail-closed.
+    if func.source_lang == SourceLang::C {
+        let has_unbounded_i64 = func
+            .params
+            .iter()
+            .enumerate()
+            .any(|(idx, p)| p.ty == RustType::I64 && !scalar_bounds.contains_key(&idx));
+        if has_unbounded_i64 {
+            let signed_edges: [(&str, i64); 3] = [
+                ("c_signed_neg1", -1i64),
+                ("c_signed_max", i64::MAX),
+                ("c_signed_min", i64::MIN),
+            ];
+            for (label, edge_val) in signed_edges {
+                if vectors.len() >= MAX_BOUNDARY_VECTORS {
+                    break;
+                }
+                if let Some(base) = vectors.first().cloned() {
+                    let mut v = base;
+                    v.label = label.to_string();
+                    for (idx, p) in func.params.iter().enumerate() {
+                        if p.ty == RustType::I64 && !scalar_bounds.contains_key(&idx) {
+                            v.scalar_args
+                                .insert(p.name.clone(), Val::concrete(edge_val as u64, RustType::I64));
+                        }
+                    }
+                    vectors.push(v);
+                }
+            }
+        }
+    }
+
     vectors
 }
 
 struct Interp<'a> {
+    source_lang: SourceLang,
     vec_desc: String,
     vars: BTreeMap<String, Val>,
     bufs: BTreeMap<String, SimBuf>,
@@ -646,6 +704,50 @@ impl<'a> Interp<'a> {
         }
     }
 
+    fn resolve_val_type(
+        &self,
+        l: Val,
+        r: Val,
+        span: SourceSpan,
+        strict: bool,
+    ) -> Result<RustType, TranspileError> {
+        if !l.untyped
+            && !r.untyped
+            && l.ty.is_signed() != r.ty.is_signed()
+            && !matches!(l.ty, RustType::Bool)
+            && !matches!(r.ty, RustType::Bool)
+        {
+            if strict {
+                return Err(TranspileError::with_span(
+                    "E_R2N_MIXED_SIGNEDNESS",
+                    span,
+                    format!(
+                        "mixed signed/unsigned operation between `{:?}` and `{:?}` is forbidden",
+                        l.ty, r.ty
+                    ),
+                )
+                .with_hint("insert an explicit cast so both operands share signedness"));
+            }
+        }
+        if l.untyped && r.untyped {
+            Ok(RustType::U64)
+        } else if l.untyped {
+            Ok(r.ty)
+        } else if r.untyped {
+            Ok(l.ty)
+        } else if l.ty == r.ty {
+            Ok(l.ty)
+        } else if l.ty.is_signed() || r.ty.is_signed() {
+            Ok(RustType::I64)
+        } else if l.ty == RustType::U64 || r.ty == RustType::U64 {
+            Ok(RustType::U64)
+        } else if l.ty == RustType::U32 || r.ty == RustType::U32 {
+            Ok(RustType::U32)
+        } else {
+            Ok(l.ty)
+        }
+    }
+
     fn eval_binop(
         &self,
         op: BinOp,
@@ -654,25 +756,158 @@ impl<'a> Interp<'a> {
         span: SourceSpan,
         strict_overflow: bool,
     ) -> Result<Val, TranspileError> {
-        let signed = l.ty.is_signed() || r.ty.is_signed();
-        let res_ty = if signed { RustType::I64 } else { RustType::U64 };
+        // Shifts and rotations: dispatch on LHS type; reject signed shift counts fail-closed.
+        match op {
+            BinOp::Rotl32 => {
+                return Ok(Val::concrete(
+                    u64::from((l.bits as u32).rotate_left((r.bits & 31) as u32)),
+                    RustType::U32,
+                ));
+            }
+            BinOp::Rotr32 => {
+                return Ok(Val::concrete(
+                    u64::from((l.bits as u32).rotate_right((r.bits & 31) as u32)),
+                    RustType::U32,
+                ));
+            }
+            BinOp::Rotl64 => {
+                return Ok(Val::concrete(
+                    l.bits.rotate_left((r.bits & 63) as u32),
+                    RustType::U64,
+                ));
+            }
+            BinOp::Rotr64 => {
+                return Ok(Val::concrete(
+                    l.bits.rotate_right((r.bits & 63) as u32),
+                    RustType::U64,
+                ));
+            }
+            BinOp::RotateLeft | BinOp::RotateRight => {
+                let is_left = matches!(op, BinOp::RotateLeft);
+                let lty = if l.untyped { RustType::U64 } else { l.ty };
+                let bits = match lty {
+                    RustType::U8 => {
+                        let s = (r.bits & 7) as u32;
+                        let v = l.bits as u8;
+                        u64::from(if is_left { v.rotate_left(s) } else { v.rotate_right(s) })
+                    }
+                    RustType::U32 => {
+                        let s = (r.bits & 31) as u32;
+                        let v = l.bits as u32;
+                        u64::from(if is_left { v.rotate_left(s) } else { v.rotate_right(s) })
+                    }
+                    RustType::U64 | RustType::I64 => {
+                        let s = (r.bits & 63) as u32;
+                        if is_left {
+                            l.bits.rotate_left(s)
+                        } else {
+                            l.bits.rotate_right(s)
+                        }
+                    }
+                    _ => l.bits,
+                };
+                return Ok(Val::concrete(bits, lty));
+            }
+            BinOp::Shl => {
+                if strict_overflow && !r.untyped && r.ty.is_signed() {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_MIXED_SIGNEDNESS",
+                        span,
+                        "shift-left count cannot be signed `i64`",
+                    ));
+                }
+                let lty = if l.untyped { RustType::U64 } else { l.ty };
+                let width = lty.bit_width().unwrap_or(64);
+                if strict_overflow && r.bits >= u64::from(width) {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_OVERFLOW_BOUNDARY",
+                        span,
+                        format!("shift-left count {} >= {width} causes masked/UB shift", r.bits),
+                    )
+                    .with_counterexample(self.vec_desc.clone())
+                    .with_hint(format!(
+                        "mask shift count with `& {}` or constrain via `@pre arg_bounds`",
+                        width - 1
+                    )));
+                }
+                let shifted = l.bits.wrapping_shl((r.bits & u64::from(width - 1)) as u32);
+                return Ok(Val::concrete(shifted, lty));
+            }
+            BinOp::Shr => {
+                if strict_overflow && !r.untyped && r.ty.is_signed() {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_MIXED_SIGNEDNESS",
+                        span,
+                        "shift-right count cannot be signed `i64`",
+                    ));
+                }
+                let lty = if l.untyped { RustType::U64 } else { l.ty };
+                let width = lty.bit_width().unwrap_or(64);
+                if strict_overflow && lty.is_signed() {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_SIGNED_SHR_UNSUPPORTED",
+                        span,
+                        "signed arithmetic right shift (`i64 >> k`) is rejected fail-closed because Noble SSA `i64.shr` is unsigned logical shift",
+                    )
+                    .with_hint("cast explicitly to `u64` (`(x as u64) >> k`) if logical shift is intended"));
+                }
+                if strict_overflow && r.bits >= u64::from(width) {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_OVERFLOW_BOUNDARY",
+                        span,
+                        format!("shift-right count {} >= {width} causes masked/UB shift", r.bits),
+                    )
+                    .with_counterexample(self.vec_desc.clone())
+                    .with_hint(format!(
+                        "mask shift count with `& {}` or constrain via `@pre arg_bounds`",
+                        width - 1
+                    )));
+                }
+                let sh = (r.bits & u64::from(width - 1)) as u32;
+                let shifted = if lty.is_signed() {
+                    ((l.bits as i64).wrapping_shr(sh)) as u64
+                } else {
+                    let masked_l = match lty.width_mask() {
+                        Some(m) => l.bits & m,
+                        None => l.bits,
+                    };
+                    masked_l.wrapping_shr(sh)
+                };
+                return Ok(Val::concrete(shifted, lty));
+            }
+            _ => {}
+        }
+
+        let res_ty = self.resolve_val_type(l, r, span, strict_overflow)?;
+        let signed = res_ty.is_signed();
+        // In C, unsigned `+`/`-`/`*` wraps modulo 2^N, whereas signed overflow is UB (checked fail-closed!).
+        // In Rust, non-wrapping `+`/`-`/`*` checks overflow for both signed and unsigned.
+        let check_unsigned_overflow = strict_overflow && self.source_lang == SourceLang::Rust;
+        let check_signed_overflow = strict_overflow;
+
         match op {
             BinOp::Add => {
-                if strict_overflow {
-                    if signed {
-                        if (l.bits as i64).checked_add(r.bits as i64).is_none() {
-                            return Err(TranspileError::with_span(
-                                "E_R2N_OVERFLOW_BOUNDARY",
-                                span,
-                                format!(
-                                    "signed addition overflow: {} + {}",
-                                    l.bits as i64, r.bits as i64
-                                ),
-                            )
-                            .with_counterexample(self.vec_desc.clone())
-                            .with_hint("bound operands with `@pre arg_bounds` or use `.wrapping_add(...)`"));
-                        }
-                    } else if l.bits.checked_add(r.bits).is_none() {
+                if signed {
+                    if check_signed_overflow && (l.bits as i64).checked_add(r.bits as i64).is_none()
+                    {
+                        return Err(TranspileError::with_span(
+                            "E_R2N_OVERFLOW_BOUNDARY",
+                            span,
+                            format!(
+                                "signed addition overflow: {} + {}",
+                                l.bits as i64, r.bits as i64
+                            ),
+                        )
+                        .with_counterexample(self.vec_desc.clone())
+                        .with_hint("bound operands with `@pre arg_bounds` or use unsigned modular arithmetic"));
+                    }
+                } else if check_unsigned_overflow {
+                    let ovf = match res_ty {
+                        RustType::U8 => (l.bits as u8).checked_add(r.bits as u8).is_none(),
+                        RustType::U32 => (l.bits as u32).checked_add(r.bits as u32).is_none(),
+                        _ => l.bits.checked_add(r.bits).is_none(),
+                    };
+                    if ovf {
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -682,57 +917,66 @@ impl<'a> Interp<'a> {
                         .with_hint("bound operands with `@pre arg_bounds` or use `.wrapping_add(...)`"));
                     }
                 }
-                Ok(Val {
-                    bits: l.bits.wrapping_add(r.bits),
-                    ty: res_ty,
-                })
+                Ok(Val::concrete(l.bits.wrapping_add(r.bits), res_ty))
             }
             BinOp::Sub => {
-                if strict_overflow {
-                    if signed {
-                        if (l.bits as i64).checked_sub(r.bits as i64).is_none() {
-                            return Err(TranspileError::with_span(
-                                "E_R2N_OVERFLOW_BOUNDARY",
-                                span,
-                                format!(
-                                    "signed subtraction overflow: {} - {}",
-                                    l.bits as i64, r.bits as i64
-                                ),
-                            )
-                            .with_counterexample(self.vec_desc.clone())
-                            .with_hint("guard subtraction or use `.wrapping_sub(...)`"));
-                        }
-                    } else if l.bits < r.bits {
+                if signed {
+                    if check_signed_overflow && (l.bits as i64).checked_sub(r.bits as i64).is_none()
+                    {
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
-                            format!("unsigned subtraction underflow: {} - {}", l.bits, r.bits),
+                            format!(
+                                "signed subtraction overflow: {} - {}",
+                                l.bits as i64, r.bits as i64
+                            ),
+                        )
+                        .with_counterexample(self.vec_desc.clone())
+                        .with_hint("guard subtraction or bound operands with `@pre arg_bounds`"));
+                    }
+                } else if check_unsigned_overflow {
+                    let lb = match res_ty.width_mask() {
+                        Some(m) => l.bits & m,
+                        None => l.bits,
+                    };
+                    let rb = match res_ty.width_mask() {
+                        Some(m) => r.bits & m,
+                        None => r.bits,
+                    };
+                    if lb < rb {
+                        return Err(TranspileError::with_span(
+                            "E_R2N_OVERFLOW_BOUNDARY",
+                            span,
+                            format!("unsigned subtraction underflow: {lb} - {rb}"),
                         )
                         .with_counterexample(self.vec_desc.clone())
                         .with_hint("guard `lhs >= rhs` before subtracting or use `.wrapping_sub(...)`"));
                     }
                 }
-                Ok(Val {
-                    bits: l.bits.wrapping_sub(r.bits),
-                    ty: res_ty,
-                })
+                Ok(Val::concrete(l.bits.wrapping_sub(r.bits), res_ty))
             }
             BinOp::Mul => {
-                if strict_overflow {
-                    if signed {
-                        if (l.bits as i64).checked_mul(r.bits as i64).is_none() {
-                            return Err(TranspileError::with_span(
-                                "E_R2N_OVERFLOW_BOUNDARY",
-                                span,
-                                format!(
-                                    "signed multiplication overflow: {} * {}",
-                                    l.bits as i64, r.bits as i64
-                                ),
-                            )
-                            .with_counterexample(self.vec_desc.clone())
-                            .with_hint("bound operands or use `.wrapping_mul(...)`"));
-                        }
-                    } else if l.bits.checked_mul(r.bits).is_none() {
+                if signed {
+                    if check_signed_overflow && (l.bits as i64).checked_mul(r.bits as i64).is_none()
+                    {
+                        return Err(TranspileError::with_span(
+                            "E_R2N_OVERFLOW_BOUNDARY",
+                            span,
+                            format!(
+                                "signed multiplication overflow: {} * {}",
+                                l.bits as i64, r.bits as i64
+                            ),
+                        )
+                        .with_counterexample(self.vec_desc.clone())
+                        .with_hint("bound operands with `@pre arg_bounds` or use unsigned modular arithmetic"));
+                    }
+                } else if check_unsigned_overflow {
+                    let ovf = match res_ty {
+                        RustType::U8 => (l.bits as u8).checked_mul(r.bits as u8).is_none(),
+                        RustType::U32 => (l.bits as u32).checked_mul(r.bits as u32).is_none(),
+                        _ => l.bits.checked_mul(r.bits).is_none(),
+                    };
+                    if ovf {
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -742,99 +986,23 @@ impl<'a> Interp<'a> {
                         .with_hint("bound operands or use `.wrapping_mul(...)`"));
                     }
                 }
-                Ok(Val {
-                    bits: l.bits.wrapping_mul(r.bits),
-                    ty: res_ty,
-                })
+                Ok(Val::concrete(l.bits.wrapping_mul(r.bits), res_ty))
             }
-            BinOp::WrappingAdd => Ok(Val {
-                bits: l.bits.wrapping_add(r.bits),
-                ty: res_ty,
-            }),
-            BinOp::WrappingSub => Ok(Val {
-                bits: l.bits.wrapping_sub(r.bits),
-                ty: res_ty,
-            }),
-            BinOp::WrappingMul => Ok(Val {
-                bits: l.bits.wrapping_mul(r.bits),
-                ty: res_ty,
-            }),
-            BinOp::BitAnd => Ok(Val {
-                bits: l.bits & r.bits,
-                ty: res_ty,
-            }),
-            BinOp::BitOr => Ok(Val {
-                bits: l.bits | r.bits,
-                ty: res_ty,
-            }),
-            BinOp::BitXor => Ok(Val {
-                bits: l.bits ^ r.bits,
-                ty: res_ty,
-            }),
-            BinOp::Shl => {
-                if strict_overflow && r.bits >= 64 {
-                    return Err(TranspileError::with_span(
-                        "E_R2N_OVERFLOW_BOUNDARY",
-                        span,
-                        format!("shift-left count {} >= 64 causes masked/UB shift", r.bits),
-                    )
-                    .with_counterexample(self.vec_desc.clone())
-                    .with_hint("mask shift count with `& 63` or constrain via `@pre arg_bounds`"));
-                }
-                Ok(Val {
-                    bits: l.bits.wrapping_shl((r.bits & 63) as u32),
-                    ty: res_ty,
-                })
-            }
-            BinOp::Shr => {
-                if strict_overflow && r.bits >= 64 {
-                    return Err(TranspileError::with_span(
-                        "E_R2N_OVERFLOW_BOUNDARY",
-                        span,
-                        format!("shift-right count {} >= 64 causes masked/UB shift", r.bits),
-                    )
-                    .with_counterexample(self.vec_desc.clone())
-                    .with_hint("mask shift count with `& 63` or constrain via `@pre arg_bounds`"));
-                }
-                Ok(Val {
-                    bits: l.bits.wrapping_shr((r.bits & 63) as u32),
-                    ty: res_ty,
-                })
-            }
-            BinOp::Rotl32 => Ok(Val {
-                bits: u64::from((l.bits as u32).rotate_left((r.bits & 31) as u32)),
-                ty: RustType::U32,
-            }),
-            BinOp::Rotr32 => Ok(Val {
-                bits: u64::from((l.bits as u32).rotate_right((r.bits & 31) as u32)),
-                ty: RustType::U32,
-            }),
-            BinOp::Rotl64 => Ok(Val {
-                bits: l.bits.rotate_left((r.bits & 63) as u32),
-                ty: RustType::U64,
-            }),
-            BinOp::Rotr64 => Ok(Val {
-                bits: l.bits.rotate_right((r.bits & 63) as u32),
-                ty: RustType::U64,
-            }),
-            BinOp::Eq => Ok(Val {
-                bits: u64::from(l.bits == r.bits),
-                ty: RustType::Bool,
-            }),
-            BinOp::Ne => Ok(Val {
-                bits: u64::from(l.bits != r.bits),
-                ty: RustType::Bool,
-            }),
+            BinOp::WrappingAdd => Ok(Val::concrete(l.bits.wrapping_add(r.bits), res_ty)),
+            BinOp::WrappingSub => Ok(Val::concrete(l.bits.wrapping_sub(r.bits), res_ty)),
+            BinOp::WrappingMul => Ok(Val::concrete(l.bits.wrapping_mul(r.bits), res_ty)),
+            BinOp::BitAnd => Ok(Val::concrete(l.bits & r.bits, res_ty)),
+            BinOp::BitOr => Ok(Val::concrete(l.bits | r.bits, res_ty)),
+            BinOp::BitXor => Ok(Val::concrete(l.bits ^ r.bits, res_ty)),
+            BinOp::Eq => Ok(Val::concrete(u64::from(l.bits == r.bits), RustType::Bool)),
+            BinOp::Ne => Ok(Val::concrete(u64::from(l.bits != r.bits), RustType::Bool)),
             BinOp::Lt => {
                 let c = if signed {
                     (l.bits as i64) < (r.bits as i64)
                 } else {
                     l.bits < r.bits
                 };
-                Ok(Val {
-                    bits: u64::from(c),
-                    ty: RustType::Bool,
-                })
+                Ok(Val::concrete(u64::from(c), RustType::Bool))
             }
             BinOp::Le => {
                 let c = if signed {
@@ -842,10 +1010,7 @@ impl<'a> Interp<'a> {
                 } else {
                     l.bits <= r.bits
                 };
-                Ok(Val {
-                    bits: u64::from(c),
-                    ty: RustType::Bool,
-                })
+                Ok(Val::concrete(u64::from(c), RustType::Bool))
             }
             BinOp::Gt => {
                 let c = if signed {
@@ -853,10 +1018,7 @@ impl<'a> Interp<'a> {
                 } else {
                     l.bits > r.bits
                 };
-                Ok(Val {
-                    bits: u64::from(c),
-                    ty: RustType::Bool,
-                })
+                Ok(Val::concrete(u64::from(c), RustType::Bool))
             }
             BinOp::Ge => {
                 let c = if signed {
@@ -864,19 +1026,24 @@ impl<'a> Interp<'a> {
                 } else {
                     l.bits >= r.bits
                 };
-                Ok(Val {
-                    bits: u64::from(c),
-                    ty: RustType::Bool,
-                })
+                Ok(Val::concrete(u64::from(c), RustType::Bool))
             }
-            BinOp::LogAnd => Ok(Val {
-                bits: u64::from(l.bits != 0 && r.bits != 0),
-                ty: RustType::Bool,
-            }),
-            BinOp::LogOr => Ok(Val {
-                bits: u64::from(l.bits != 0 || r.bits != 0),
-                ty: RustType::Bool,
-            }),
+            BinOp::LogAnd => Ok(Val::concrete(
+                u64::from(l.bits != 0 && r.bits != 0),
+                RustType::Bool,
+            )),
+            BinOp::LogOr => Ok(Val::concrete(
+                u64::from(l.bits != 0 || r.bits != 0),
+                RustType::Bool,
+            )),
+            BinOp::Shl
+            | BinOp::Shr
+            | BinOp::Rotl32
+            | BinOp::Rotr32
+            | BinOp::Rotl64
+            | BinOp::Rotr64
+            | BinOp::RotateLeft
+            | BinOp::RotateRight => unreachable!("handled above"),
         }
     }
 
@@ -884,39 +1051,40 @@ impl<'a> Interp<'a> {
         match expr {
             RustExpr::IntLit {
                 val,
-                signed,
+                signed: _,
+                ty,
                 span: _,
-            } => Ok(Val {
-                bits: *val,
-                ty: if *signed { RustType::I64 } else { RustType::U64 },
-            }),
-            RustExpr::BoolLit { val, span: _ } => Ok(Val {
-                bits: u64::from(*val),
-                ty: RustType::Bool,
-            }),
+            } => match ty {
+                Some(concrete) => Ok(Val::concrete(*val, *concrete)),
+                None => Ok(Val::untyped_int(*val)),
+            },
+            RustExpr::BoolLit { val, span: _ } => Ok(Val::concrete(u64::from(*val), RustType::Bool)),
             RustExpr::Var { name, span: _ } => Ok(self
                 .vars
                 .get(name)
                 .copied()
-                .unwrap_or(Val {
-                    bits: 0,
-                    ty: RustType::U64,
-                })),
-            RustExpr::Unary { op, expr, span: _ } => {
+                .unwrap_or(Val::concrete(0, RustType::U64))),
+            RustExpr::Unary { op, expr, span } => {
                 let v = self.eval_expr(expr, strict)?;
                 match op {
-                    UnaryOp::Neg => Ok(Val {
-                        bits: 0u64.wrapping_sub(v.bits),
-                        ty: RustType::I64,
-                    }),
-                    UnaryOp::Not => Ok(Val {
-                        bits: u64::from(v.bits == 0),
-                        ty: RustType::Bool,
-                    }),
-                    UnaryOp::BitNot => Ok(Val {
-                        bits: !v.bits,
-                        ty: RustType::U64,
-                    }),
+                    UnaryOp::Neg => {
+                        if strict && !v.untyped && v.ty.is_signed() && (v.bits as i64).checked_neg().is_none() {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_OVERFLOW_BOUNDARY",
+                                *span,
+                                format!("signed negation overflow: -({})", v.bits as i64),
+                            )
+                            .with_counterexample(self.vec_desc.clone())
+                            .with_hint("bound signed operand away from i64::MIN via `@pre arg_bounds`"));
+                        }
+                        Ok(Val::concrete(0u64.wrapping_sub(v.bits), RustType::I64))
+                    }
+                    UnaryOp::Not => Ok(Val::concrete(u64::from(v.bits == 0), RustType::Bool)),
+                    UnaryOp::BitNot => {
+                        let out_ty = if v.untyped { RustType::U64 } else { v.ty };
+                        let mask = out_ty.width_mask().unwrap_or(u64::MAX);
+                        Ok(Val::concrete((!v.bits) & mask, out_ty))
+                    }
                 }
             }
             RustExpr::Cast { expr, ty, span: _ } => {
@@ -929,17 +1097,17 @@ impl<'a> Interp<'a> {
                         v.bits
                     }
                 };
-                Ok(Val { bits, ty: *ty })
+                Ok(Val::concrete(bits, *ty))
             }
             RustExpr::Index { buf, idx, span } => {
                 let iv = self.eval_expr(idx, strict)?;
                 if strict {
                     self.check_buf_access(buf, iv.bits, 1, *span, "read")?;
                 }
-                Ok(Val {
-                    bits: self.read_buf(buf, iv.bits, 1, false),
-                    ty: RustType::U8,
-                })
+                Ok(Val::concrete(
+                    self.read_buf(buf, iv.bits, 1, false),
+                    RustType::U8,
+                ))
             }
             RustExpr::HelperCall { name, args, span } => {
                 if args.len() == 2 {
@@ -955,18 +1123,32 @@ impl<'a> Interp<'a> {
                             4 => RustType::U32,
                             _ => RustType::U64,
                         };
-                        return Ok(Val {
-                            bits: self.read_buf(bname, off.bits, w, be),
+                        return Ok(Val::concrete(
+                            self.read_buf(bname, off.bits, w, be),
                             ty,
-                        });
+                        ));
                     }
                 }
-                Ok(Val {
-                    bits: 0,
-                    ty: RustType::U64,
-                })
+                Ok(Val::concrete(0, RustType::U64))
             }
             RustExpr::Binary { op, lhs, rhs, span } => {
+                // True short-circuit evaluation for `&&` and `||` (matches lowered control flow!)
+                if matches!(op, BinOp::LogAnd) {
+                    let l = self.eval_expr(lhs, strict)?;
+                    if l.bits == 0 {
+                        return Ok(Val::concrete(0, RustType::Bool));
+                    }
+                    let r = self.eval_expr(rhs, strict)?;
+                    return Ok(Val::concrete(u64::from(r.bits != 0), RustType::Bool));
+                }
+                if matches!(op, BinOp::LogOr) {
+                    let l = self.eval_expr(lhs, strict)?;
+                    if l.bits != 0 {
+                        return Ok(Val::concrete(1, RustType::Bool));
+                    }
+                    let r = self.eval_expr(rhs, strict)?;
+                    return Ok(Val::concrete(u64::from(r.bits != 0), RustType::Bool));
+                }
                 let l = self.eval_expr(lhs, strict)?;
                 let r = self.eval_expr(rhs, strict)?;
                 self.eval_binop(*op, l, r, *span, strict)
@@ -1004,13 +1186,30 @@ impl<'a> Interp<'a> {
                     mutable: _,
                     ty,
                     init,
-                    span: _,
+                    span,
                 } => {
-                    let mut v = self.eval_expr(init, true)?;
-                    if let Some(t) = ty {
-                        v.ty = *t;
-                    }
-                    self.vars.insert(name.clone(), v);
+                    let v = self.eval_expr(init, true)?;
+                    let final_ty = match ty {
+                        Some(declared) => {
+                            if !v.untyped
+                                && v.ty.is_signed() != declared.is_signed()
+                                && !matches!(v.ty, RustType::Bool)
+                                && !matches!(declared, RustType::Bool)
+                            {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_MIXED_SIGNEDNESS",
+                                    *span,
+                                    format!(
+                                        "mixed signed/unsigned initialization of `{name}` ({declared:?} vs {:?})",
+                                        v.ty
+                                    ),
+                                ));
+                            }
+                            *declared
+                        }
+                        None => v.ty,
+                    };
+                    self.vars.insert(name.clone(), Val::concrete(v.bits, final_ty));
                 }
                 RustStmt::Assign {
                     name,
@@ -1019,15 +1218,29 @@ impl<'a> Interp<'a> {
                     span,
                 } => {
                     let rhs = self.eval_expr(value, true)?;
-                    let cur = self.vars.get(name).copied().unwrap_or(Val {
-                        bits: 0,
-                        ty: rhs.ty,
-                    });
+                    let cur = self
+                        .vars
+                        .get(name)
+                        .copied()
+                        .unwrap_or(Val::concrete(0, rhs.ty));
                     let next = match op {
-                        AssignOp::Assign => Val {
-                            bits: rhs.bits,
-                            ty: cur.ty,
-                        },
+                        AssignOp::Assign => {
+                            if !rhs.untyped
+                                && rhs.ty.is_signed() != cur.ty.is_signed()
+                                && !matches!(rhs.ty, RustType::Bool)
+                                && !matches!(cur.ty, RustType::Bool)
+                            {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_MIXED_SIGNEDNESS",
+                                    *span,
+                                    format!(
+                                        "mixed signed/unsigned assignment to `{name}` ({:?} vs {:?})",
+                                        cur.ty, rhs.ty
+                                    ),
+                                ));
+                            }
+                            Val::concrete(rhs.bits, cur.ty)
+                        }
                         AssignOp::AddAssign => {
                             self.eval_binop(BinOp::Add, cur, rhs, *span, true)?
                         }
@@ -1087,23 +1300,49 @@ impl<'a> Interp<'a> {
                 }
                 RustStmt::ForRange {
                     iter,
+                    iter_ty,
                     end,
                     body,
-                    span: _,
+                    span,
                 } => {
                     let ev = self.eval_expr(end, true)?;
-                    let trip = ev.bits.min(256);
+                    let resolved_iter_ty = match iter_ty {
+                        Some(it) => {
+                            if !ev.untyped && it.is_signed() != ev.ty.is_signed() {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_MIXED_SIGNEDNESS",
+                                    *span,
+                                    format!(
+                                        "mixed signed/unsigned for-loop bound ({it:?} vs {:?})",
+                                        ev.ty
+                                    ),
+                                ));
+                            }
+                            *it
+                        }
+                        None => {
+                            if ev.untyped {
+                                RustType::U64
+                            } else {
+                                ev.ty
+                            }
+                        }
+                    };
+                    let trip = if resolved_iter_ty.is_signed() {
+                        if (ev.bits as i64) <= 0 {
+                            0
+                        } else {
+                            ev.bits.min(256)
+                        }
+                    } else {
+                        ev.bits.min(256)
+                    };
                     for i in 0..trip {
                         if !self.tick() {
                             break;
                         }
-                        self.vars.insert(
-                            iter.clone(),
-                            Val {
-                                bits: i,
-                                ty: RustType::U64,
-                            },
-                        );
+                        self.vars
+                            .insert(iter.clone(), Val::concrete(i, resolved_iter_ty));
                         self.check_invs()?;
                         match self.exec_stmts(body)? {
                             StmtFlow::Continue => {}
@@ -1135,6 +1374,7 @@ fn all_vars_bound(expr: &RustExpr, vars: &BTreeMap<String, Val>) -> bool {
         RustExpr::IntLit {
             val: _,
             signed: _,
+            ty: _,
             span: _,
         }
         | RustExpr::BoolLit { val: _, span: _ } => true,
@@ -1188,6 +1428,7 @@ pub fn precheck_rust_fn(func: &RustFn) -> Result<PrecheckReport, TranspileError>
 
     for vec in &vectors {
         let mut interp = Interp {
+            source_lang: func.source_lang,
             vec_desc: vec.format_inputs(),
             vars: vec.scalar_args.clone(),
             bufs: vec.buf_args.clone(),

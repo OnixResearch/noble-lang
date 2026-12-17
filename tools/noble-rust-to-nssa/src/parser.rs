@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::ast::{
     AssignOp, BinOp, ContractAnnotations, RustExpr, RustFn, RustParam, RustPreDirective, RustStmt,
-    RustType, SourceSpan, TranspileError, UnaryOp, MAX_NESTING_DEPTH,
+    RustType, SourceLang, SourceSpan, TranspileError, UnaryOp, MAX_NESTING_DEPTH,
 };
 use crate::lexer::{lex_rust_subset, Token, TokenKind};
 
@@ -186,6 +186,7 @@ impl Parser {
         }
 
         let func = RustFn {
+            source_lang: SourceLang::Rust,
             pre_directives,
             contracts,
             name,
@@ -420,7 +421,11 @@ impl Parser {
         self.expect(&TokenKind::In, "`in`")?;
         let start_tok = self.bump();
         match start_tok.kind {
-            TokenKind::IntLit { val: 0, signed: _ } => {}
+            TokenKind::IntLit {
+                val: 0,
+                signed: _,
+                ty: _,
+            } => {}
             other => {
                 return Err(TranspileError::with_span(
                     "E_R2N_UNSUPPORTED",
@@ -434,6 +439,7 @@ impl Parser {
         let body = self.parse_block()?;
         Ok(RustStmt::ForRange {
             iter,
+            iter_ty: None,
             end,
             body,
             span: tok.span,
@@ -678,8 +684,8 @@ impl Parser {
                 "wrapping_add" => BinOp::WrappingAdd,
                 "wrapping_sub" => BinOp::WrappingSub,
                 "wrapping_mul" => BinOp::WrappingMul,
-                "rotate_left" => BinOp::Rotl64,
-                "rotate_right" => BinOp::Rotr64,
+                "rotate_left" => BinOp::RotateLeft,
+                "rotate_right" => BinOp::RotateRight,
                 "rotate_left_u32" => BinOp::Rotl32,
                 "rotate_right_u32" => BinOp::Rotr32,
                 other => {
@@ -713,9 +719,10 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<RustExpr, TranspileError> {
         let tok = self.bump();
         match tok.kind {
-            TokenKind::IntLit { val, signed } => Ok(RustExpr::IntLit {
+            TokenKind::IntLit { val, signed, ty } => Ok(RustExpr::IntLit {
                 val,
                 signed,
+                ty,
                 span: tok.span,
             }),
             TokenKind::True => Ok(RustExpr::BoolLit {
@@ -939,7 +946,13 @@ fn check_no_recursion_stmts(fn_name: &str, stmts: &[RustStmt]) -> Result<(), Tra
                 check_no_recursion_stmts(fn_name, then_body)?;
                 check_no_recursion_stmts(fn_name, else_body)?;
             }
-            RustStmt::ForRange { iter: _, end, body, span: _ } => {
+            RustStmt::ForRange {
+                iter: _,
+                iter_ty: _,
+                end,
+                body,
+                span: _,
+            } => {
                 check_no_recursion_expr(fn_name, end)?;
                 check_no_recursion_stmts(fn_name, body)?;
             }

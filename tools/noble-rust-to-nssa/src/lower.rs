@@ -14,6 +14,80 @@ use crate::ast::{
 use crate::parser::parse_rust_subset;
 use crate::precheck::precheck_rust_fn;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExprType {
+    Concrete(RustType),
+    UntypedInt,
+}
+
+impl ExprType {
+    const fn default_concrete(self) -> RustType {
+        match self {
+            Self::Concrete(t) => t,
+            Self::UntypedInt => RustType::U64,
+        }
+    }
+}
+
+fn check_compatible_signedness(
+    a: RustType,
+    b: RustType,
+    span: SourceSpan,
+    context: &str,
+) -> Result<(), TranspileError> {
+    if a.is_buf() || b.is_buf() {
+        return Err(TranspileError::with_span(
+            "E_R2N_TYPE",
+            span,
+            format!("cannot apply scalar {context} to buffer slice type"),
+        ));
+    }
+    if a.is_signed() != b.is_signed() && !matches!(a, RustType::Bool) && !matches!(b, RustType::Bool)
+    {
+        return Err(TranspileError::with_span(
+            "E_R2N_MIXED_SIGNEDNESS",
+            span,
+            format!("mixed signed/unsigned {context} between `{a:?}` and `{b:?}` is forbidden"),
+        )
+        .with_hint("add an explicit cast (`as u64` / `as i64` or `(uint64_t)` / `(int64_t)`) so signedness is unambiguous"));
+    }
+    Ok(())
+}
+
+fn resolve_binary_scalar_type(
+    lhs: ExprType,
+    rhs: ExprType,
+    span: SourceSpan,
+    context: &str,
+) -> Result<RustType, TranspileError> {
+    match (lhs, rhs) {
+        (ExprType::Concrete(a), ExprType::Concrete(b)) => {
+            check_compatible_signedness(a, b, span, context)?;
+            if a == b {
+                Ok(a)
+            } else if a == RustType::U64 || b == RustType::U64 {
+                Ok(RustType::U64)
+            } else if a == RustType::U32 || b == RustType::U32 {
+                Ok(RustType::U32)
+            } else {
+                Ok(a)
+            }
+        }
+        (ExprType::Concrete(a), ExprType::UntypedInt)
+        | (ExprType::UntypedInt, ExprType::Concrete(a)) => {
+            if a.is_buf() {
+                return Err(TranspileError::with_span(
+                    "E_R2N_TYPE",
+                    span,
+                    format!("cannot apply scalar {context} to buffer slice type"),
+                ));
+            }
+            Ok(a)
+        }
+        (ExprType::UntypedInt, ExprType::UntypedInt) => Ok(RustType::U64),
+    }
+}
+
 struct VarInfo {
     ssa_name: String,
     ty: RustType,
@@ -56,6 +130,68 @@ impl Lowerer {
         t
     }
 
+    fn emit_mask_for_type(&mut self, val_ssa: String, ty: RustType) -> String {
+        if let Some(mask) = ty.width_mask() {
+            let m = self.emit_const(mask);
+            let dst = self.fresh_tmp();
+            self.emit(format!("{dst} = i64.and {val_ssa}, {m}"));
+            dst
+        } else {
+            val_ssa
+        }
+    }
+
+    fn emit_rotate(&mut self, l_ssa: &str, r_ssa: &str, bits: u32, is_left: bool) -> String {
+        let dst = self.fresh_tmp();
+        if bits == 64 {
+            let mask63 = self.emit_const(63);
+            let sh = self.fresh_tmp();
+            self.emit(format!("{sh} = i64.and {r_ssa}, {mask63}"));
+            let c64 = self.emit_const(64);
+            let inv_raw = self.fresh_tmp();
+            self.emit(format!("{inv_raw} = i64.sub {c64}, {sh}"));
+            let inv = self.fresh_tmp();
+            self.emit(format!("{inv} = i64.and {inv_raw}, {mask63}"));
+            let p1 = self.fresh_tmp();
+            let p2 = self.fresh_tmp();
+            if is_left {
+                self.emit(format!("{p1} = i64.shl {l_ssa}, {sh}"));
+                self.emit(format!("{p2} = i64.shr {l_ssa}, {inv}"));
+            } else {
+                self.emit(format!("{p1} = i64.shr {l_ssa}, {sh}"));
+                self.emit(format!("{p2} = i64.shl {l_ssa}, {inv}"));
+            }
+            self.emit(format!("{dst} = i64.or {p1}, {p2}"));
+            return dst;
+        }
+        let val_mask = if bits == 8 { 0xffu64 } else { 0xffff_ffffu64 };
+        let sh_mask = u64::from(bits - 1);
+        let vm = self.emit_const(val_mask);
+        let val_n = self.fresh_tmp();
+        self.emit(format!("{val_n} = i64.and {l_ssa}, {vm}"));
+        let sm = self.emit_const(sh_mask);
+        let sh = self.fresh_tmp();
+        self.emit(format!("{sh} = i64.and {r_ssa}, {sm}"));
+        let cb = self.emit_const(u64::from(bits));
+        let inv_raw = self.fresh_tmp();
+        self.emit(format!("{inv_raw} = i64.sub {cb}, {sh}"));
+        let inv = self.fresh_tmp();
+        self.emit(format!("{inv} = i64.and {inv_raw}, {sm}"));
+        let p1 = self.fresh_tmp();
+        let p2 = self.fresh_tmp();
+        if is_left {
+            self.emit(format!("{p1} = i64.shl {val_n}, {sh}"));
+            self.emit(format!("{p2} = i64.shr {val_n}, {inv}"));
+        } else {
+            self.emit(format!("{p1} = i64.shr {val_n}, {sh}"));
+            self.emit(format!("{p2} = i64.shl {val_n}, {inv}"));
+        }
+        let joined = self.fresh_tmp();
+        self.emit(format!("{joined} = i64.or {p1}, {p2}"));
+        self.emit(format!("{dst} = i64.and {joined}, {vm}"));
+        dst
+    }
+
     fn lookup_var(&self, name: &str, span: SourceSpan) -> Result<&VarInfo, TranspileError> {
         self.vars.get(name).ok_or_else(|| {
             TranspileError::with_span(
@@ -66,49 +202,75 @@ impl Lowerer {
         })
     }
 
-    fn lower_expr(&mut self, expr: &RustExpr) -> Result<(String, RustType), TranspileError> {
+    fn lower_expr(&mut self, expr: &RustExpr) -> Result<(String, ExprType), TranspileError> {
         match expr {
             RustExpr::IntLit {
                 val,
-                signed,
+                signed: _,
+                ty,
                 span: _,
             } => {
                 let t = self.emit_const(*val);
-                let ty = if *signed { RustType::I64 } else { RustType::U64 };
-                Ok((t, ty))
+                let ety = match ty {
+                    Some(concrete) => ExprType::Concrete(*concrete),
+                    None => ExprType::UntypedInt,
+                };
+                Ok((t, ety))
             }
             RustExpr::BoolLit { val, span: _ } => {
                 let t = self.emit_const(if *val { 1 } else { 0 });
-                Ok((t, RustType::Bool))
+                Ok((t, ExprType::Concrete(RustType::Bool)))
             }
             RustExpr::Var { name, span } => {
                 let info = self.lookup_var(name, *span)?;
-                Ok((info.ssa_name.clone(), info.ty))
+                Ok((info.ssa_name.clone(), ExprType::Concrete(info.ty)))
             }
-            RustExpr::Unary {
-                op,
-                expr,
-                span: _,
-            } => {
-                let (v, _ty) = self.lower_expr(expr)?;
+            RustExpr::Unary { op, expr, span } => {
+                let (v, ety) = self.lower_expr(expr)?;
                 match op {
                     UnaryOp::Neg => {
+                        if let ExprType::Concrete(ct) = ety {
+                            if ct.is_unsigned_int() || ct.is_buf() || ct == RustType::Bool {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_TYPE",
+                                    *span,
+                                    format!("unary negation `-` is forbidden on non-signed type `{ct:?}`"),
+                                ));
+                            }
+                        }
                         let z = self.emit_const(0);
                         let dst = self.fresh_tmp();
                         self.emit(format!("{dst} = i64.sub {z}, {v}"));
-                        Ok((dst, RustType::I64))
+                        Ok((dst, ExprType::Concrete(RustType::I64)))
                     }
                     UnaryOp::Not => {
                         let z = self.emit_const(0);
                         let dst = self.fresh_tmp();
                         self.emit(format!("{dst} = i64.eq {v}, {z}"));
-                        Ok((dst, RustType::Bool))
+                        Ok((dst, ExprType::Concrete(RustType::Bool)))
                     }
                     UnaryOp::BitNot => {
-                        let all_ones = self.emit_const(u64::MAX);
+                        let out_ty = match ety {
+                            ExprType::Concrete(RustType::U8) => RustType::U8,
+                            ExprType::Concrete(RustType::U32) => RustType::U32,
+                            ExprType::Concrete(RustType::U64) | ExprType::UntypedInt => {
+                                RustType::U64
+                            }
+                            ExprType::Concrete(RustType::I64) => RustType::I64,
+                            ExprType::Concrete(other) => {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_TYPE",
+                                    *span,
+                                    format!("bitwise NOT `~` is unsupported on `{other:?}`"),
+                                ));
+                            }
+                        };
+                        let masked_v = self.emit_mask_for_type(v, out_ty);
+                        let mask_bits = out_ty.width_mask().unwrap_or(u64::MAX);
+                        let all_ones = self.emit_const(mask_bits);
                         let dst = self.fresh_tmp();
-                        self.emit(format!("{dst} = i64.xor {v}, {all_ones}"));
-                        Ok((dst, RustType::U64))
+                        self.emit(format!("{dst} = i64.xor {masked_v}, {all_ones}"));
+                        Ok((dst, ExprType::Concrete(out_ty)))
                     }
                 }
             }
@@ -116,24 +278,20 @@ impl Lowerer {
                 let (v, _) = self.lower_expr(expr)?;
                 match ty {
                     RustType::U8 => {
-                        let m = self.emit_const(0xff);
-                        let dst = self.fresh_tmp();
-                        self.emit(format!("{dst} = i64.and {v}, {m}"));
-                        Ok((dst, RustType::U8))
+                        let dst = self.emit_mask_for_type(v, RustType::U8);
+                        Ok((dst, ExprType::Concrete(RustType::U8)))
                     }
                     RustType::U32 => {
-                        let m = self.emit_const(0xffff_ffff);
-                        let dst = self.fresh_tmp();
-                        self.emit(format!("{dst} = i64.and {v}, {m}"));
-                        Ok((dst, RustType::U32))
+                        let dst = self.emit_mask_for_type(v, RustType::U32);
+                        Ok((dst, ExprType::Concrete(RustType::U32)))
                     }
-                    RustType::U64 => Ok((v, RustType::U64)),
-                    RustType::I64 => Ok((v, RustType::I64)),
+                    RustType::U64 => Ok((v, ExprType::Concrete(RustType::U64))),
+                    RustType::I64 => Ok((v, ExprType::Concrete(RustType::I64))),
                     RustType::Bool => {
                         let z = self.emit_const(0);
                         let dst = self.fresh_tmp();
                         self.emit(format!("{dst} = i64.ne {v}, {z}"));
-                        Ok((dst, RustType::Bool))
+                        Ok((dst, ExprType::Concrete(RustType::Bool)))
                     }
                     RustType::SliceU8 | RustType::MutSliceU8 => Err(TranspileError::with_span(
                         "E_R2N_UNSUPPORTED",
@@ -155,7 +313,7 @@ impl Lowerer {
                 let (idx_ssa, _) = self.lower_expr(idx)?;
                 let dst = self.fresh_tmp();
                 self.emit(format!("{dst} = buf.load.u8 {buf_ssa}, {idx_ssa}"));
-                Ok((dst, RustType::U8))
+                Ok((dst, ExprType::Concrete(RustType::U8)))
             }
             RustExpr::HelperCall { name, args, span } => {
                 let (load_op, out_ty) = match name.as_str() {
@@ -210,125 +368,201 @@ impl Lowerer {
                 let (off_ssa, _) = self.lower_expr(&args[1])?;
                 let dst = self.fresh_tmp();
                 self.emit(format!("{dst} = {load_op} {buf_ssa}, {off_ssa}"));
-                Ok((dst, out_ty))
+                Ok((dst, ExprType::Concrete(out_ty)))
             }
-            RustExpr::Binary {
-                op,
-                lhs,
-                rhs,
-                span: _,
-            } => {
-                let (l_ssa, l_ty) = self.lower_expr(lhs)?;
-                let (r_ssa, r_ty) = self.lower_expr(rhs)?;
-                let signed = l_ty.is_signed() || r_ty.is_signed();
-                let dst = self.fresh_tmp();
-                let (op_str, out_ty) = match op {
-                    BinOp::Add | BinOp::WrappingAdd => (
-                        "i64.add",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::Sub | BinOp::WrappingSub => (
-                        "i64.sub",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::Mul | BinOp::WrappingMul => (
-                        "i64.mul",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::BitAnd => (
-                        "i64.and",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::BitOr => (
-                        "i64.or",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::BitXor => (
-                        "i64.xor",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::Shl => (
-                        "i64.shl",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
-                    BinOp::Shr => (
-                        "i64.shr",
-                        if signed { RustType::I64 } else { RustType::U64 },
-                    ),
+            RustExpr::Binary { op, lhs, rhs, span } => {
+                // True short-circuit control flow for `&&` and `||`: NEVER evaluate RHS
+                // when LHS already determines the result (e.g. `i < len && buf[i] == 0`).
+                if matches!(op, BinOp::LogAnd) {
+                    let (l_ssa, _) = self.lower_expr(lhs)?;
+                    let z = self.emit_const(0);
+                    let lb = self.fresh_tmp();
+                    self.emit(format!("{lb} = i64.ne {l_ssa}, {z}"));
+                    let dst = self.fresh_tmp();
+                    self.emit(format!("let mut {dst} = copy {z}"));
+                    self.emit(format!("if {lb} {{"));
+                    self.indent = self.indent.saturating_add(1);
+                    let (r_ssa, _) = self.lower_expr(rhs)?;
+                    let rz = self.emit_const(0);
+                    let rb = self.fresh_tmp();
+                    self.emit(format!("{rb} = i64.ne {r_ssa}, {rz}"));
+                    self.emit(format!("{dst} = copy {rb}"));
+                    self.indent = self.indent.saturating_sub(1);
+                    self.emit("}");
+                    return Ok((dst, ExprType::Concrete(RustType::Bool)));
+                }
+                if matches!(op, BinOp::LogOr) {
+                    let (l_ssa, _) = self.lower_expr(lhs)?;
+                    let z = self.emit_const(0);
+                    let one = self.emit_const(1);
+                    let l_false = self.fresh_tmp();
+                    self.emit(format!("{l_false} = i64.eq {l_ssa}, {z}"));
+                    let dst = self.fresh_tmp();
+                    self.emit(format!("let mut {dst} = copy {one}"));
+                    self.emit(format!("if {l_false} {{"));
+                    self.indent = self.indent.saturating_add(1);
+                    let (r_ssa, _) = self.lower_expr(rhs)?;
+                    let rz = self.emit_const(0);
+                    let rb = self.fresh_tmp();
+                    self.emit(format!("{rb} = i64.ne {r_ssa}, {rz}"));
+                    self.emit(format!("{dst} = copy {rb}"));
+                    self.indent = self.indent.saturating_sub(1);
+                    self.emit("}");
+                    return Ok((dst, ExprType::Concrete(RustType::Bool)));
+                }
+
+                let (l_ssa, l_ety) = self.lower_expr(lhs)?;
+                let (r_ssa, r_ety) = self.lower_expr(rhs)?;
+
+                // Rotations: explicit 32/64-bit helpers OR type-directed `.rotate_left`/`.rotate_right`
+                match op {
                     BinOp::Rotl32 | BinOp::Rotr32 => {
-                        let mask32 = self.emit_const(0xffff_ffff);
-                        let val32 = self.fresh_tmp();
-                        self.emit(format!("{val32} = i64.and {l_ssa}, {mask32}"));
-                        let mask31 = self.emit_const(31);
-                        let sh = self.fresh_tmp();
-                        self.emit(format!("{sh} = i64.and {r_ssa}, {mask31}"));
-                        let c32 = self.emit_const(32);
-                        let inv_raw = self.fresh_tmp();
-                        self.emit(format!("{inv_raw} = i64.sub {c32}, {sh}"));
-                        let inv = self.fresh_tmp();
-                        self.emit(format!("{inv} = i64.and {inv_raw}, {mask31}"));
-                        let p1 = self.fresh_tmp();
-                        let p2 = self.fresh_tmp();
-                        if matches!(op, BinOp::Rotl32) {
-                            self.emit(format!("{p1} = i64.shl {val32}, {sh}"));
-                            self.emit(format!("{p2} = i64.shr {val32}, {inv}"));
-                        } else {
-                            self.emit(format!("{p1} = i64.shr {val32}, {sh}"));
-                            self.emit(format!("{p2} = i64.shl {val32}, {inv}"));
+                        if matches!(r_ety, ExprType::Concrete(RustType::I64)) {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_MIXED_SIGNEDNESS",
+                                *span,
+                                "rotate count cannot be signed `i64`",
+                            ));
                         }
-                        let joined = self.fresh_tmp();
-                        self.emit(format!("{joined} = i64.or {p1}, {p2}"));
-                        self.emit(format!("{dst} = i64.and {joined}, {mask32}"));
-                        return Ok((dst, RustType::U32));
+                        let dst = self.emit_rotate(&l_ssa, &r_ssa, 32, matches!(op, BinOp::Rotl32));
+                        return Ok((dst, ExprType::Concrete(RustType::U32)));
                     }
                     BinOp::Rotl64 | BinOp::Rotr64 => {
-                        let mask63 = self.emit_const(63);
-                        let sh = self.fresh_tmp();
-                        self.emit(format!("{sh} = i64.and {r_ssa}, {mask63}"));
-                        let c64 = self.emit_const(64);
-                        let inv_raw = self.fresh_tmp();
-                        self.emit(format!("{inv_raw} = i64.sub {c64}, {sh}"));
-                        let inv = self.fresh_tmp();
-                        self.emit(format!("{inv} = i64.and {inv_raw}, {mask63}"));
-                        let p1 = self.fresh_tmp();
-                        let p2 = self.fresh_tmp();
-                        if matches!(op, BinOp::Rotl64) {
-                            self.emit(format!("{p1} = i64.shl {l_ssa}, {sh}"));
-                            self.emit(format!("{p2} = i64.shr {l_ssa}, {inv}"));
-                        } else {
-                            self.emit(format!("{p1} = i64.shr {l_ssa}, {sh}"));
-                            self.emit(format!("{p2} = i64.shl {l_ssa}, {inv}"));
+                        if matches!(r_ety, ExprType::Concrete(RustType::I64)) {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_MIXED_SIGNEDNESS",
+                                *span,
+                                "rotate count cannot be signed `i64`",
+                            ));
                         }
-                        self.emit(format!("{dst} = i64.or {p1}, {p2}"));
-                        return Ok((dst, RustType::U64));
+                        let dst = self.emit_rotate(&l_ssa, &r_ssa, 64, matches!(op, BinOp::Rotl64));
+                        return Ok((dst, ExprType::Concrete(RustType::U64)));
                     }
-                    BinOp::Eq => ("i64.eq", RustType::Bool),
-                    BinOp::Ne => ("i64.ne", RustType::Bool),
-                    BinOp::Lt => (if signed { "i64.slt" } else { "i64.ult" }, RustType::Bool),
-                    BinOp::Le => (if signed { "i64.sle" } else { "i64.ule" }, RustType::Bool),
-                    BinOp::Gt => (if signed { "i64.sgt" } else { "i64.ugt" }, RustType::Bool),
-                    BinOp::Ge => (if signed { "i64.sge" } else { "i64.uge" }, RustType::Bool),
-                    BinOp::LogAnd => {
-                        let z = self.emit_const(0);
-                        let lb = self.fresh_tmp();
-                        self.emit(format!("{lb} = i64.ne {l_ssa}, {z}"));
-                        let rb = self.fresh_tmp();
-                        self.emit(format!("{rb} = i64.ne {r_ssa}, {z}"));
-                        self.emit(format!("{dst} = i64.and {lb}, {rb}"));
-                        return Ok((dst, RustType::Bool));
+                    BinOp::RotateLeft | BinOp::RotateRight => {
+                        if matches!(r_ety, ExprType::Concrete(RustType::I64)) {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_MIXED_SIGNEDNESS",
+                                *span,
+                                "rotate count cannot be signed `i64`",
+                            ));
+                        }
+                        let is_left = matches!(op, BinOp::RotateLeft);
+                        let l_ty = l_ety.default_concrete();
+                        let bits = l_ty.bit_width().ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_TYPE",
+                                *span,
+                                format!("`.rotate_*` is unsupported on `{l_ty:?}`"),
+                            )
+                        })?;
+                        let dst = self.emit_rotate(&l_ssa, &r_ssa, bits, is_left);
+                        return Ok((dst, ExprType::Concrete(l_ty)));
                     }
-                    BinOp::LogOr => {
-                        let z = self.emit_const(0);
-                        let lb = self.fresh_tmp();
-                        self.emit(format!("{lb} = i64.ne {l_ssa}, {z}"));
-                        let rb = self.fresh_tmp();
-                        self.emit(format!("{rb} = i64.ne {r_ssa}, {z}"));
-                        self.emit(format!("{dst} = i64.or {lb}, {rb}"));
-                        return Ok((dst, RustType::Bool));
+                    BinOp::Shl => {
+                        if matches!(r_ety, ExprType::Concrete(RustType::I64)) {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_MIXED_SIGNEDNESS",
+                                *span,
+                                "shift-left count cannot be signed `i64`; cast to unsigned",
+                            ));
+                        }
+                        let l_ty = l_ety.default_concrete();
+                        let bits = l_ty.bit_width().ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_TYPE",
+                                *span,
+                                format!("`<<` is unsupported on `{l_ty:?}`"),
+                            )
+                        })?;
+                        let eff_r = if bits < 64 {
+                            let sm = self.emit_const(u64::from(bits - 1));
+                            let t = self.fresh_tmp();
+                            self.emit(format!("{t} = i64.and {r_ssa}, {sm}"));
+                            t
+                        } else {
+                            r_ssa
+                        };
+                        let raw = self.fresh_tmp();
+                        self.emit(format!("{raw} = i64.shl {l_ssa}, {eff_r}"));
+                        let masked = self.emit_mask_for_type(raw, l_ty);
+                        return Ok((masked, ExprType::Concrete(l_ty)));
                     }
+                    BinOp::Shr => {
+                        if matches!(r_ety, ExprType::Concrete(RustType::I64)) {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_MIXED_SIGNEDNESS",
+                                *span,
+                                "shift-right count cannot be signed `i64`; cast to unsigned",
+                            ));
+                        }
+                        let l_ty = l_ety.default_concrete();
+                        if l_ty.is_signed() {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_SIGNED_SHR_UNSUPPORTED",
+                                *span,
+                                "signed arithmetic right shift (`i64 >> k`) is rejected fail-closed because Noble SSA `i64.shr` is unsigned logical shift",
+                            )
+                            .with_hint(
+                                "cast explicitly to `u64` (`(x as u64) >> k`) if unsigned logical shift is intended",
+                            ));
+                        }
+                        let bits = l_ty.bit_width().ok_or_else(|| {
+                            TranspileError::with_span(
+                                "E_R2N_TYPE",
+                                *span,
+                                format!("`>>` is unsupported on `{l_ty:?}`"),
+                            )
+                        })?;
+                        let eff_l = self.emit_mask_for_type(l_ssa, l_ty);
+                        let eff_r = if bits < 64 {
+                            let sm = self.emit_const(u64::from(bits - 1));
+                            let t = self.fresh_tmp();
+                            self.emit(format!("{t} = i64.and {r_ssa}, {sm}"));
+                            t
+                        } else {
+                            r_ssa
+                        };
+                        let dst = self.fresh_tmp();
+                        self.emit(format!("{dst} = i64.shr {eff_l}, {eff_r}"));
+                        return Ok((dst, ExprType::Concrete(l_ty)));
+                    }
+                    _ => {}
+                }
+
+                let common_ty = resolve_binary_scalar_type(l_ety, r_ety, *span, "binary operation")?;
+                let signed = common_ty.is_signed();
+                let dst = self.fresh_tmp();
+                let (op_str, out_ty, needs_narrow_mask) = match op {
+                    BinOp::Add | BinOp::WrappingAdd => ("i64.add", common_ty, true),
+                    BinOp::Sub | BinOp::WrappingSub => ("i64.sub", common_ty, true),
+                    BinOp::Mul | BinOp::WrappingMul => ("i64.mul", common_ty, true),
+                    BinOp::BitAnd => ("i64.and", common_ty, true),
+                    BinOp::BitOr => ("i64.or", common_ty, true),
+                    BinOp::BitXor => ("i64.xor", common_ty, true),
+                    BinOp::Eq => ("i64.eq", RustType::Bool, false),
+                    BinOp::Ne => ("i64.ne", RustType::Bool, false),
+                    BinOp::Lt => (if signed { "i64.slt" } else { "i64.ult" }, RustType::Bool, false),
+                    BinOp::Le => (if signed { "i64.sle" } else { "i64.ule" }, RustType::Bool, false),
+                    BinOp::Gt => (if signed { "i64.sgt" } else { "i64.ugt" }, RustType::Bool, false),
+                    BinOp::Ge => (if signed { "i64.sge" } else { "i64.uge" }, RustType::Bool, false),
+                    BinOp::Shl
+                    | BinOp::Shr
+                    | BinOp::Rotl32
+                    | BinOp::Rotr32
+                    | BinOp::Rotl64
+                    | BinOp::Rotr64
+                    | BinOp::RotateLeft
+                    | BinOp::RotateRight
+                    | BinOp::LogAnd
+                    | BinOp::LogOr => unreachable!("handled above"),
                 };
                 self.emit(format!("{dst} = {op_str} {l_ssa}, {r_ssa}"));
-                Ok((dst, out_ty))
+                let final_ssa = if needs_narrow_mask {
+                    self.emit_mask_for_type(dst, out_ty)
+                } else {
+                    dst
+                };
+                Ok((final_ssa, ExprType::Concrete(out_ty)))
             }
         }
     }
@@ -355,8 +589,16 @@ impl Lowerer {
                     init,
                     span,
                 } => {
-                    let (val_ssa, inferred_ty) = self.lower_expr(init)?;
-                    let final_ty = ty.unwrap_or(inferred_ty);
+                    let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
+                    let final_ty = match (*ty, inferred_ety) {
+                        (Some(declared), ExprType::Concrete(inferred)) => {
+                            check_compatible_signedness(declared, inferred, *span, "variable initialization")?;
+                            declared
+                        }
+                        (Some(declared), ExprType::UntypedInt) => declared,
+                        (None, inferred) => inferred.default_concrete(),
+                    };
+                    let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
                     let ssa_name = format!("%{name}");
                     if *mutable {
                         self.emit(format!("let mut {ssa_name} = copy {val_ssa}"));
@@ -396,35 +638,45 @@ impl Lowerer {
                         ));
                     }
                     let target_ssa = info.ssa_name.clone();
-                    let (val_ssa, _) = self.lower_expr(value)?;
+                    let target_ty = info.ty;
+                    let (val_ssa, val_ety) = self.lower_expr(value)?;
+                    if let ExprType::Concrete(vt) = val_ety {
+                        check_compatible_signedness(target_ty, vt, *span, "assignment")?;
+                    }
                     match op {
                         AssignOp::Assign => {
-                            self.emit(format!("{target_ssa} = copy {val_ssa}"));
+                            let masked = self.emit_mask_for_type(val_ssa, target_ty);
+                            self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                         AssignOp::AddAssign => {
                             let tmp = self.fresh_tmp();
                             self.emit(format!("{tmp} = i64.add {target_ssa}, {val_ssa}"));
-                            self.emit(format!("{target_ssa} = copy {tmp}"));
+                            let masked = self.emit_mask_for_type(tmp, target_ty);
+                            self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                         AssignOp::SubAssign => {
                             let tmp = self.fresh_tmp();
                             self.emit(format!("{tmp} = i64.sub {target_ssa}, {val_ssa}"));
-                            self.emit(format!("{target_ssa} = copy {tmp}"));
+                            let masked = self.emit_mask_for_type(tmp, target_ty);
+                            self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                         AssignOp::BitOrAssign => {
                             let tmp = self.fresh_tmp();
                             self.emit(format!("{tmp} = i64.or {target_ssa}, {val_ssa}"));
-                            self.emit(format!("{target_ssa} = copy {tmp}"));
+                            let masked = self.emit_mask_for_type(tmp, target_ty);
+                            self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                         AssignOp::BitAndAssign => {
                             let tmp = self.fresh_tmp();
                             self.emit(format!("{tmp} = i64.and {target_ssa}, {val_ssa}"));
-                            self.emit(format!("{target_ssa} = copy {tmp}"));
+                            let masked = self.emit_mask_for_type(tmp, target_ty);
+                            self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                         AssignOp::BitXorAssign => {
                             let tmp = self.fresh_tmp();
                             self.emit(format!("{tmp} = i64.xor {target_ssa}, {val_ssa}"));
-                            self.emit(format!("{target_ssa} = copy {tmp}"));
+                            let masked = self.emit_mask_for_type(tmp, target_ty);
+                            self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                     }
                 }
@@ -527,11 +779,21 @@ impl Lowerer {
                 }
                 RustStmt::ForRange {
                     iter,
+                    iter_ty,
                     end,
                     body,
                     span,
                 } => {
-                    let (end_ssa, _) = self.lower_expr(end)?;
+                    let (end_ssa, end_ety) = self.lower_expr(end)?;
+                    let resolved_iter_ty = match (*iter_ty, end_ety) {
+                        (Some(it), ExprType::Concrete(et)) => {
+                            check_compatible_signedness(it, et, *span, "for-loop bound")?;
+                            it
+                        }
+                        (Some(it), ExprType::UntypedInt) => it,
+                        (None, ExprType::Concrete(et)) => et,
+                        (None, ExprType::UntypedInt) => RustType::U64,
+                    };
                     let iter_ssa = format!("%{iter}");
                     if self.vars.contains_key(iter) {
                         return Err(TranspileError::with_span(
@@ -539,6 +801,16 @@ impl Lowerer {
                             *span,
                             format!("loop variable `{iter}` shadows an existing variable"),
                         ));
+                    }
+                    let is_signed_bound = resolved_iter_ty.is_signed();
+                    if is_signed_bound {
+                        // Guard signed loops (`for (int64_t i = 0; i < n; i++)`) with `n > 0`
+                        // so negative `n` executes 0 iterations instead of wrapping to unsigned u64!
+                        let zero = self.emit_const(0);
+                        let pos = self.fresh_tmp();
+                        self.emit(format!("{pos} = i64.sgt {end_ssa}, {zero}"));
+                        self.emit(format!("if {pos} {{"));
+                        self.indent = self.indent.saturating_add(1);
                     }
                     self.emit(format!("for {iter_ssa} in 0..{end_ssa} {{"));
                     self.indent = self.indent.saturating_add(1);
@@ -548,7 +820,7 @@ impl Lowerer {
                         iter.clone(),
                         VarInfo {
                             ssa_name: iter_ssa,
-                            ty: RustType::U64,
+                            ty: resolved_iter_ty,
                             mutable: false,
                         },
                     );
@@ -557,6 +829,10 @@ impl Lowerer {
                     self.loop_depth = self.loop_depth.saturating_sub(1);
                     self.indent = self.indent.saturating_sub(1);
                     self.emit("}");
+                    if is_signed_bound {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    }
                 }
                 RustStmt::Break { span } => {
                     if self.loop_depth == 0 {
@@ -652,6 +928,17 @@ impl Lowerer {
             param_sigs.join(", ")
         ));
         self.indent = 1;
+        // Mask narrow unsigned parameters (u8 / u32) on entry so upper bits from ABI registers
+        // can never leak into narrow arithmetic, rotations, or bitwise NOT.
+        for p in &func.params {
+            if p.ty.is_narrow_unsigned() {
+                let raw_ssa = format!("%{}", p.name);
+                let masked_ssa = self.emit_mask_for_type(raw_ssa, p.ty);
+                if let Some(info) = self.vars.get_mut(&p.name) {
+                    info.ssa_name = masked_ssa;
+                }
+            }
+        }
         let ret_ssa = self.lower_stmts(&func.body, true)?.ok_or_else(|| {
             TranspileError::with_span(
                 "E_R2N_MISSING_RETURN",

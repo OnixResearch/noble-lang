@@ -11,17 +11,23 @@
 //!   digest, binding, cache-key, or admission functions.
 //! - `VerifiedEvalHandle` has strictly private fields, ZERO `Deserialize`, ZERO `Default`,
 //!   and is minted SOLELY after full `.npkg` v3 verification + statement-bound CIC replay.
-//! - Content-addressed handle cache is keyed strictly by `(npkg_blake3, stmt_blake3)` with
-//!   a hard bounded LRU capacity (`1..=MAX_EVAL_CACHE_CAPACITY`, zero unbounded growth),
-//!   and warm hits STILL enforce non-widening capability grants (`allowed_isa`, input/output/step
-//!   caps, dev-key policy) on every invocation.
+//! - Content-addressed handle cache is keyed strictly by `(npkg_blake3, stmt_blake3, auth_blake3)`
+//!   with a hard bounded LRU capacity (`1..=MAX_EVAL_CACHE_CAPACITY`, zero unbounded growth),
+//!   binding the full authentication mode, LMS/HSS pubkey+signature+custody, and optional pins so
+//!   keyless and authenticated calls can NEVER share cache entries; warm hits ALSO re-check auth
+//!   pins and non-widening capability grants (`allowed_isa`, input/output/step caps, dev-key policy)
+//!   on every invocation.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::Instant;
 
 use noble_pcc_core::elf64_loader::{
     parse_elf64_header_for_isa, read_u32_le, TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, PF_W, PF_X,
-    PT_LOAD,
+    PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
+};
+use noble_pcc_core::nld1_nfat_core::{
+    parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
+    NfatSliceEntry, NFAT_MAGIC, NFAT_SLICE_ALIGN_8,
 };
 use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, KernelCheckLimits};
 use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
@@ -33,6 +39,7 @@ use noble_verify_core::npkg_v3_core::{
 use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 
 pub const AGENT_EVAL_STMT_PIN_DOMAIN: &str = "noble-agent-eval-stmt-pin/v1";
+pub const AGENT_EVAL_AUTH_PIN_DOMAIN: &str = "noble-agent-eval-auth-pin/v1";
 pub const DEFAULT_EVAL_CACHE_CAPACITY: usize = 64;
 pub const MAX_EVAL_CACHE_CAPACITY: usize = 4_096;
 pub const MAX_EVAL_INPUT_BYTES: usize = 16 * 1024 * 1024;
@@ -129,19 +136,27 @@ impl EvalCapGrant {
     }
 }
 
-/// Content-addressed bounded cache key binding BOTH exact `.npkg` v3 bytes AND
-/// consumer-owned statement pins + base environment closure.
+/// Content-addressed bounded cache key binding exact `.npkg` v3 bytes,
+/// consumer-owned statement pins + base environment closure, AND the full
+/// canonical digest of [`NpkgV3Auth`] (mode, LMS/HSS pubkey+signature+custody,
+/// and all optional pins).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct EvalCacheKey {
     npkg_blake3: [u8; 32],
     stmt_blake3: [u8; 32],
+    auth_blake3: [u8; 32],
 }
 
 impl EvalCacheKey {
-    pub const fn new(npkg_blake3: [u8; 32], stmt_blake3: [u8; 32]) -> Self {
+    pub const fn new(
+        npkg_blake3: [u8; 32],
+        stmt_blake3: [u8; 32],
+        auth_blake3: [u8; 32],
+    ) -> Self {
         Self {
             npkg_blake3,
             stmt_blake3,
+            auth_blake3,
         }
     }
 
@@ -151,6 +166,10 @@ impl EvalCacheKey {
 
     pub const fn stmt_blake3(&self) -> &[u8; 32] {
         &self.stmt_blake3
+    }
+
+    pub const fn auth_blake3(&self) -> &[u8; 32] {
+        &self.auth_blake3
     }
 }
 
@@ -230,6 +249,9 @@ impl VerifiedEvalHandle {
     }
     pub const fn stmt_blake3(&self) -> &[u8; 32] {
         self.cache_key.stmt_blake3()
+    }
+    pub const fn auth_blake3(&self) -> &[u8; 32] {
+        self.cache_key.auth_blake3()
     }
     pub const fn spec_id(&self) -> &[u8; 32] {
         &self.spec_id
@@ -497,6 +519,148 @@ pub fn compute_expected_statements_blake3(
     *hasher.finalize().as_bytes()
 }
 
+fn hash_opt_bytes32(hasher: &mut blake3::Hasher, opt: &Option<[u8; 32]>) {
+    match opt {
+        None => {
+            hasher.update(&[0u8]);
+        }
+        Some(bytes) => {
+            hasher.update(&[1u8]);
+            hasher.update(bytes);
+        }
+    }
+}
+
+fn custody_tag(custody: ReleaseKeyCustodyProfile) -> u8 {
+    match custody {
+        ReleaseKeyCustodyProfile::ProductionRelease => 0x01,
+        ReleaseKeyCustodyProfile::DevTestOnly => 0x02,
+    }
+}
+
+/// Computes canonical domain-separated BLAKE3-256 over the complete [`NpkgV3Auth`]
+/// policy (mode tag, LMS/HSS public key bytes, signature bytes, custody profile,
+/// and all optional pins). Zero `..` wildcards so adding any field is a compile error.
+pub fn compute_auth_blake3(auth: &NpkgV3Auth<'_>) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AGENT_EVAL_AUTH_PIN_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    match auth {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
+        } => {
+            hasher.update(&[0x01]);
+            hash_opt_bytes32(&mut hasher, expected_spec_id);
+            hash_opt_bytes32(&mut hasher, expected_exec_text_blake3);
+            hash_opt_bytes32(&mut hasher, expected_artifact_blake3);
+        }
+        NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            hasher.update(&[0x02, custody_tag(*custody)]);
+            let pk = pubkey.to_bytes();
+            let sig = signature.to_bytes();
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(&pk);
+            hasher.update(&(sig.len() as u64).to_le_bytes());
+            hasher.update(&sig);
+        }
+        NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            hasher.update(&[0x03, custody_tag(*custody)]);
+            let pk = pubkey.to_bytes();
+            let sig = signature.to_bytes();
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(&pk);
+            hasher.update(&(sig.len() as u64).to_le_bytes());
+            hasher.update(&sig);
+        }
+        NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            hasher.update(&[0x04, custody_tag(*custody)]);
+            let pk = pubkey.to_bytes();
+            let sig = signature.to_bytes();
+            hasher.update(&(pk.len() as u64).to_le_bytes());
+            hasher.update(&pk);
+            hasher.update(&(sig.len() as u64).to_le_bytes());
+            hasher.update(&sig);
+        }
+    }
+    *hasher.finalize().as_bytes()
+}
+
+/// Defense-in-depth re-check of `auth` digest and optional pins on every warm cache hit.
+fn check_warm_auth_pins(
+    auth: &NpkgV3Auth<'_>,
+    expected_auth_blake3: &[u8; 32],
+    hit: &VerifiedEvalHandle,
+) -> Result<(), crate::error::Failure> {
+    if hit.auth_blake3() != expected_auth_blake3 {
+        return Err(crate::error::Failure::new(
+            E_EVAL_LMS_INVALID,
+            "warm cache handle auth_blake3 disagrees with request auth policy",
+        ));
+    }
+    match auth {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id,
+            expected_exec_text_blake3,
+            expected_artifact_blake3,
+        } => {
+            if let Some(exp) = expected_spec_id {
+                if hit.spec_id() != exp {
+                    return Err(crate::error::Failure::new(
+                        E_EVAL_PAYLOAD_TAMPERED,
+                        "warm cache handle spec_id disagrees with expected_spec_id pin",
+                    ));
+                }
+            }
+            if let Some(exp) = expected_exec_text_blake3 {
+                if hit.exec_text_blake3() != exp {
+                    return Err(crate::error::Failure::new(
+                        E_EVAL_PAYLOAD_TAMPERED,
+                        "warm cache handle exec_text_blake3 disagrees with expected_exec_text_blake3 pin",
+                    ));
+                }
+            }
+            if let Some(exp) = expected_artifact_blake3 {
+                if hit.artifact_blake3() != exp {
+                    return Err(crate::error::Failure::new(
+                        E_EVAL_PAYLOAD_TAMPERED,
+                        "warm cache handle artifact_blake3 disagrees with expected_artifact_blake3 pin",
+                    ));
+                }
+            }
+            Ok(())
+        }
+        NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: _,
+            signature: _,
+            custody: _,
+        }
+        | NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey: _,
+            signature: _,
+            custody: _,
+        }
+        | NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey: _,
+            signature: _,
+            custody: _,
+        } => Ok(()),
+    }
+}
+
 fn check_auth_dev_key_firewall(
     auth: &NpkgV3Auth<'_>,
     grant: &EvalCapGrant,
@@ -567,9 +731,10 @@ fn target_isa_for_profile(profile: NpkgCoreIsaProfile) -> Option<TargetIsa> {
     }
 }
 
-/// Explicitly validates ELF64 W^X invariants (`PF_W & PF_X == 0`) on ELF payloads so
-/// any W+X segment fails closed with [`E_EVAL_WX_VIOLATION`].
-fn check_elf_payload_wx(
+/// Explicitly validates ELF64 W^X invariants (`PF_W & PF_X == 0`), rejects executable
+/// `PT_GNU_STACK` (`PF_X`), and rejects forbidden dynamic/TLS segments (`PT_INTERP`, `PT_TLS`)
+/// on a single ELF64 payload slice.
+fn check_single_elf_payload_wx(
     payload: &[u8],
     isa_profile: NpkgCoreIsaProfile,
 ) -> Result<(), crate::error::Failure> {
@@ -602,13 +767,28 @@ fn check_elf_payload_wx(
         let p_type = read_u32_le(payload, base).ok_or_else(|| {
             crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr p_type truncated")
         })?;
-        if p_type != PT_LOAD {
-            continue;
-        }
         let p_flags = read_u32_le(payload, base.saturating_add(4)).ok_or_else(|| {
             crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr p_flags truncated")
         })?;
-        if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+        if p_type == PT_INTERP {
+            return Err(crate::error::Failure::new(
+                E_EVAL_PAYLOAD_TAMPERED,
+                format!("ELF64 phdr[{idx}] has forbidden PT_INTERP segment"),
+            ));
+        }
+        if p_type == PT_TLS {
+            return Err(crate::error::Failure::new(
+                E_EVAL_PAYLOAD_TAMPERED,
+                format!("ELF64 phdr[{idx}] has forbidden PT_TLS segment"),
+            ));
+        }
+        if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
+            return Err(crate::error::Failure::new(
+                E_EVAL_WX_VIOLATION,
+                format!("ELF64 PT_GNU_STACK[{idx}] has forbidden executable PF_X flag 0x{p_flags:x}"),
+            ));
+        }
+        if p_type == PT_LOAD && (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
             return Err(crate::error::Failure::new(
                 E_EVAL_WX_VIOLATION,
                 format!("ELF64 PT_LOAD[{idx}] has forbidden W+X flags 0x{p_flags:x}"),
@@ -616,6 +796,81 @@ fn check_elf_payload_wx(
         }
     }
     Ok(())
+}
+
+/// Explicitly validates ELF64 W^X + segment-type invariants on BOTH SingleIsa ELF64 payloads
+/// AND FatMultiIsa `NFAT` multi-ISA directories (auditing EVERY embedded ISA ELF slice).
+fn check_elf_payload_wx(
+    payload: &[u8],
+    isa_profile: NpkgCoreIsaProfile,
+) -> Result<(), crate::error::Failure> {
+    if payload.starts_with(&NFAT_MAGIC) {
+        let nfat_hdr = parse_nfat_header(payload).map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_PAYLOAD_TAMPERED,
+                format!("invalid NFAT FatMultiIsa header: {e:?}"),
+            )
+        })?;
+        let slice_count = usize::try_from(nfat_hdr.slice_count).map_err(|_| {
+            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice_count overflow")
+        })?;
+        let payload_len_u64 = u64::try_from(payload.len()).map_err(|_| {
+            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT payload len overflow")
+        })?;
+        let mut entries: Vec<NfatSliceEntry> = Vec::with_capacity(slice_count);
+        let mut isas: Vec<NpkgCoreIsaProfile> = Vec::with_capacity(slice_count);
+        for idx in 0..slice_count {
+            let entry =
+                parse_nfat_slice_record(payload, idx, nfat_hdr.slice_count).map_err(|e| {
+                    crate::error::Failure::new(
+                        E_EVAL_PAYLOAD_TAMPERED,
+                        format!("invalid NFAT slice record[{idx}]: {e:?}"),
+                    )
+                })?;
+            let slice_isa =
+                NpkgCoreIsaProfile::from_wire_id(entry.isa_wire_id).ok_or_else(|| {
+                    crate::error::Failure::new(
+                        E_EVAL_ISA_FORBIDDEN,
+                        format!("NFAT slice record[{idx}] has unknown ISA wire_id {}", entry.isa_wire_id),
+                    )
+                })?;
+            entries.push(entry);
+            isas.push(slice_isa);
+        }
+        let _ = verify_nfat_slice_table_and_zero_gaps(
+            payload,
+            nfat_hdr.dir_end,
+            &entries,
+            NFAT_SLICE_ALIGN_8,
+            payload_len_u64,
+        )
+        .map_err(|e| {
+            crate::error::Failure::new(
+                E_EVAL_PAYLOAD_TAMPERED,
+                format!("NFAT slice table / zero-gap audit failed: {e:?}"),
+            )
+        })?;
+        for (entry, slice_isa) in entries.iter().zip(isas.iter().copied()) {
+            let start = usize::try_from(entry.offset).map_err(|_| {
+                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice offset overflow")
+            })?;
+            let len = usize::try_from(entry.len).map_err(|_| {
+                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice len overflow")
+            })?;
+            let end = start.checked_add(len).ok_or_else(|| {
+                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "NFAT slice end overflow")
+            })?;
+            let slice_bytes = payload.get(start..end).ok_or_else(|| {
+                crate::error::Failure::new(
+                    E_EVAL_PAYLOAD_TAMPERED,
+                    format!("NFAT slice [{start}..{end}) out of payload bounds {}", payload.len()),
+                )
+            })?;
+            check_single_elf_payload_wx(slice_bytes, slice_isa)?;
+        }
+        return Ok(());
+    }
+    check_single_elf_payload_wx(payload, isa_profile)
 }
 
 /// Re-asserts zero unverified executable gap bytes across `exec_text` (defense in depth
@@ -701,6 +956,8 @@ fn map_v3_err_to_eval(err: &noble_verify_core::npkg_v3_core::NpkgV3Error) -> cra
         | NpkgV3ErrorKind::UnreplayedForbiddenByDefault => E_EVAL_REPLAY_FAILED,
         NpkgV3ErrorKind::StructuralInvalid => {
             if err.message.contains("W+X")
+                || err.message.contains("W^X")
+                || err.message.contains("PT_GNU_STACK")
                 || err.message.contains("PF_W")
                 || err.message.contains("WxViolation")
             {
@@ -850,13 +1107,17 @@ impl AgentEvalRuntime {
         let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
         let stmt_blake3 =
             compute_expected_statements_blake3(expected_statements, &base_checkpoint.closure_blake3());
-        let cache_key = EvalCacheKey::new(npkg_blake3, stmt_blake3);
+        let auth_blake3 = compute_auth_blake3(auth);
+        let cache_key = EvalCacheKey::new(npkg_blake3, stmt_blake3, auth_blake3);
 
-        // Warm hit check: STILL enforces non-widening grant invariants (allowed_isa, dev-key policy).
+        // Warm hit check: STILL enforces auth pin re-validation + non-widening grant invariants
+        // (allowed_isa, max_steps, dev-key policy). Cache entries are NEVER shared across
+        // different auth modes, pubkeys, signatures, custody profiles, or optional pins.
         if let Some(hit) = self.cache.get(&cache_key) {
             if grant.reject_dev_keys && !hit.dev_keys_rejected() {
                 // Never reuse a dev-key-admitted handle under a stricter production grant.
             } else {
+                check_warm_auth_pins(auth, &auth_blake3, &hit)?;
                 for sym in hit.symbols() {
                     if !grant.allows_isa(sym.isa()) {
                         return Err(crate::error::Failure::new(
@@ -950,7 +1211,15 @@ impl AgentEvalRuntime {
             ));
         }
 
-        if let Some(first_sym) = symbols.first() {
+        if s.is_fat_multi_isa() {
+            if !s.payload_slice().starts_with(&NFAT_MAGIC) {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_PAYLOAD_TAMPERED,
+                    "FatMultiIsa .npkg v3 payload missing NFAT header",
+                ));
+            }
+            check_elf_payload_wx(s.payload_slice(), NpkgCoreIsaProfile::X86_64Baseline)?;
+        } else if let Some(first_sym) = symbols.first() {
             check_elf_payload_wx(s.payload_slice(), first_sym.isa())?;
         }
         check_zero_unverified_rx_gaps(s.exec_text_slice(), &symbols)?;
@@ -1759,5 +2028,348 @@ mod tests {
             .expect("oldest re-admit after eviction");
         assert!(!miss.cache_hit);
         assert_eq!(rt.cache_len(), 3);
+    }
+
+    fn build_forged_zero_lms_sig() -> CoreLmsSig {
+        let mut raw = vec![0u8; 1292];
+        // Valid wire header (q=0, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5), all-zero c/y/path.
+        raw[0..4].copy_from_slice(&0u32.to_be_bytes());
+        raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        raw[1128..1132].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        CoreLmsSig::from_bytes(&raw).expect("parse structurally valid forged zero LMS sig")
+    }
+
+    fn build_elf_carrier_with_extra_phdr(
+        e_machine: u16,
+        wx_violation: bool,
+        extra_phdr: Option<(u32, u32)>,
+    ) -> Vec<u8> {
+        let mut elf = vec![0u8; 4096];
+        let phnum: u16 = if extra_phdr.is_some() { 2 } else { 1 };
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = EV_CURRENT;
+        elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+        elf[56..58].copy_from_slice(&phnum.to_le_bytes());
+
+        let ph0 = ELF64_EHDR_SIZE;
+        let flags = if wx_violation { PF_R | PF_W | PF_X } else { PF_R | PF_X };
+        elf[ph0..ph0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph0 + 4..ph0 + 8].copy_from_slice(&flags.to_le_bytes());
+        elf[ph0 + 8..ph0 + 16].copy_from_slice(&0u64.to_le_bytes());
+        elf[ph0 + 16..ph0 + 24].copy_from_slice(&0u64.to_le_bytes());
+        elf[ph0 + 24..ph0 + 32].copy_from_slice(&0u64.to_le_bytes());
+        elf[ph0 + 32..ph0 + 40].copy_from_slice(&4096u64.to_le_bytes());
+        elf[ph0 + 40..ph0 + 48].copy_from_slice(&4096u64.to_le_bytes());
+        elf[ph0 + 48..ph0 + 56].copy_from_slice(&4096u64.to_le_bytes());
+
+        if let Some((p_type, p_flags)) = extra_phdr {
+            let ph1 = ph0 + usize::from(ELF64_PHENTSIZE);
+            elf[ph1..ph1 + 4].copy_from_slice(&p_type.to_le_bytes());
+            elf[ph1 + 4..ph1 + 8].copy_from_slice(&p_flags.to_le_bytes());
+        }
+        elf
+    }
+
+    fn build_nfat_payload(slices: &[(NpkgCoreIsaProfile, Vec<u8>)]) -> Vec<u8> {
+        use noble_pcc_core::nld1_nfat_core::{NFAT_HEADER_BYTES, NFAT_RECORD_BYTES};
+        let dir_end = NFAT_HEADER_BYTES + slices.len() * NFAT_RECORD_BYTES;
+        let mut out = vec![0u8; dir_end];
+        out[0..8].copy_from_slice(&NFAT_MAGIC);
+        out[8..12].copy_from_slice(&(slices.len() as u32).to_le_bytes());
+        out[12..16].copy_from_slice(&0u32.to_le_bytes());
+        for (idx, (isa, bytes)) in slices.iter().enumerate() {
+            while out.len() % 8 != 0 {
+                out.push(0);
+            }
+            let off = out.len() as u64;
+            out.extend_from_slice(bytes);
+            let rec = NFAT_HEADER_BYTES + idx * NFAT_RECORD_BYTES;
+            out[rec..rec + 4].copy_from_slice(&isa.wire_id().to_le_bytes());
+            out[rec + 4..rec + 8].copy_from_slice(&0u32.to_le_bytes());
+            out[rec + 8..rec + 16].copy_from_slice(&off.to_le_bytes());
+            out[rec + 16..rec + 24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out[rec + 32..rec + 64].copy_from_slice(blake3::hash(bytes).as_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn p0_warm_cache_hit_never_bypasses_lms_signature_or_optional_pins() {
+        let fx = build_eval_fixture();
+        let clean_elf = build_minimal_elf_carrier(false);
+        let (npkg, valid_sig) = build_signed_v3_pkg(
+            &fx,
+            0x71,
+            NpkgCoreIsaProfile::X86_64Avx2,
+            &clean_elf,
+            &fx.prod_signer,
+        );
+        let grant = EvalCapGrant::strict(
+            4096,
+            256,
+            100_000,
+            vec![NpkgCoreIsaProfile::X86_64Avx2],
+        );
+        let mut rt = AgentEvalRuntime::new();
+
+        // 1. Warm the cache with a valid keyless ProofReplayWithOptionalPins call.
+        let keyless_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: None,
+            expected_artifact_blake3: None,
+        };
+        let cold = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &keyless_auth,
+                "ai_eval_kernel",
+                b"warm-keyless",
+                &grant,
+            )
+            .expect("keyless cold replay must succeed");
+        assert!(!cold.cache_hit);
+        assert_eq!(rt.cold_admissions(), 1);
+        assert_eq!(rt.warm_hits(), 0);
+
+        let warm_keyless = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &keyless_auth,
+                "ai_eval_kernel",
+                b"warm-keyless",
+                &grant,
+            )
+            .expect("identical keyless auth hits cache");
+        assert!(warm_keyless.cache_hit);
+        assert_eq!(rt.warm_hits(), 1);
+
+        // 2. EXPLOIT 1: PinnedLmsSignatureV3 with an all-zero forged signature MUST fail closed!
+        let forged_sig = build_forged_zero_lms_sig();
+        let forged_auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.prod_pk,
+            signature: &forged_sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        let forged_err = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &forged_auth,
+                "ai_eval_kernel",
+                b"exploit-forged-lms",
+                &grant,
+            )
+            .expect_err("forged LMS signature MUST NEVER hit keyless warm cache");
+        assert_eq!(forged_err.code(), E_EVAL_LMS_INVALID);
+        assert_eq!(rt.warm_hits(), 1);
+
+        // 3. EXPLOIT 2: ProofReplayWithOptionalPins with mismatched expected_spec_id MUST fail closed!
+        let wrong_spec_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: Some([0xee; 32]),
+            expected_exec_text_blake3: None,
+            expected_artifact_blake3: None,
+        };
+        let pin_err = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &wrong_spec_auth,
+                "ai_eval_kernel",
+                b"exploit-wrong-spec-pin",
+                &grant,
+            )
+            .expect_err("mismatched expected_spec_id pin MUST fail closed even on warm cache");
+        assert_eq!(pin_err.code(), E_EVAL_PAYLOAD_TAMPERED);
+
+        let wrong_exec_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: Some([0xdd; 32]),
+            expected_artifact_blake3: None,
+        };
+        assert_eq!(
+            rt.eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &wrong_exec_auth,
+                "ai_eval_kernel",
+                b"exploit-wrong-exec-pin",
+                &grant,
+            )
+            .expect_err("mismatched expected_exec_text_blake3 MUST fail closed")
+            .code(),
+            E_EVAL_PAYLOAD_TAMPERED
+        );
+
+        let wrong_art_auth = NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: None,
+            expected_exec_text_blake3: None,
+            expected_artifact_blake3: Some([0xcc; 32]),
+        };
+        assert_eq!(
+            rt.eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &wrong_art_auth,
+                "ai_eval_kernel",
+                b"exploit-wrong-artifact-pin",
+                &grant,
+            )
+            .expect_err("mismatched expected_artifact_blake3 MUST fail closed")
+            .code(),
+            E_EVAL_PAYLOAD_TAMPERED
+        );
+
+        // 4. Valid PinnedLmsSignatureV3 MUST NOT reuse keyless entry (must cold-verify LMS first).
+        let valid_lms_auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.prod_pk,
+            signature: &valid_sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        let lms_cold = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &valid_lms_auth,
+                "ai_eval_kernel",
+                b"valid-lms",
+                &grant,
+            )
+            .expect("valid LMS signature succeeds via cold verification");
+        assert!(!lms_cold.cache_hit);
+        assert_eq!(rt.cold_admissions(), 2);
+
+        let lms_warm = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &valid_lms_auth,
+                "ai_eval_kernel",
+                b"valid-lms",
+                &grant,
+            )
+            .expect("identical valid LMS auth hits its own cache entry");
+        assert!(lms_warm.cache_hit);
+        assert_eq!(rt.warm_hits(), 2);
+    }
+
+    #[test]
+    fn p1_elf_wx_audit_covers_nfat_fat_multi_isa_and_rejects_exec_gnu_stack_interp_tls() {
+        const EM_AARCH64: u16 = 183;
+
+        // Single-ISA ELF64 checks:
+        let non_exec_stack = build_elf_carrier_with_extra_phdr(
+            EM_X86_64,
+            false,
+            Some((PT_GNU_STACK, PF_R | PF_W)),
+        );
+        check_elf_payload_wx(&non_exec_stack, NpkgCoreIsaProfile::X86_64Avx2)
+            .expect("non-executable PT_GNU_STACK (RW) must pass");
+
+        let exec_stack = build_elf_carrier_with_extra_phdr(
+            EM_X86_64,
+            false,
+            Some((PT_GNU_STACK, PF_R | PF_W | PF_X)),
+        );
+        assert_eq!(
+            check_elf_payload_wx(&exec_stack, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("executable PT_GNU_STACK MUST fail closed")
+                .code(),
+            E_EVAL_WX_VIOLATION
+        );
+
+        let interp_elf = build_elf_carrier_with_extra_phdr(EM_X86_64, false, Some((PT_INTERP, PF_R)));
+        assert_eq!(
+            check_elf_payload_wx(&interp_elf, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("PT_INTERP MUST fail closed")
+                .code(),
+            E_EVAL_PAYLOAD_TAMPERED
+        );
+
+        let tls_elf = build_elf_carrier_with_extra_phdr(EM_X86_64, false, Some((PT_TLS, PF_R)));
+        assert_eq!(
+            check_elf_payload_wx(&tls_elf, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("PT_TLS MUST fail closed")
+                .code(),
+            E_EVAL_PAYLOAD_TAMPERED
+        );
+
+        // FatMultiIsa NFAT checks: clean slice 0 + clean or malicious slice 1!
+        let clean_x86 = build_elf_carrier_with_extra_phdr(EM_X86_64, false, None);
+        let clean_arm = build_elf_carrier_with_extra_phdr(EM_AARCH64, false, None);
+        let clean_nfat = build_nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Avx2, clean_x86.clone()),
+            (NpkgCoreIsaProfile::Aarch64Neon, clean_arm),
+        ]);
+        check_elf_payload_wx(&clean_nfat, NpkgCoreIsaProfile::X86_64Avx2)
+            .expect("clean FatMultiIsa NFAT must pass");
+
+        let wx_arm = build_elf_carrier_with_extra_phdr(EM_AARCH64, true, None);
+        let wx_nfat = build_nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Avx2, clean_x86.clone()),
+            (NpkgCoreIsaProfile::Aarch64Neon, wx_arm),
+        ]);
+        assert_eq!(
+            check_elf_payload_wx(&wx_nfat, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("NFAT with W+X in second ISA slice MUST fail closed")
+                .code(),
+            E_EVAL_WX_VIOLATION
+        );
+
+        let exec_stack_arm = build_elf_carrier_with_extra_phdr(
+            EM_AARCH64,
+            false,
+            Some((PT_GNU_STACK, PF_R | PF_W | PF_X)),
+        );
+        let exec_stack_nfat = build_nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Avx2, clean_x86.clone()),
+            (NpkgCoreIsaProfile::Aarch64Neon, exec_stack_arm),
+        ]);
+        assert_eq!(
+            check_elf_payload_wx(&exec_stack_nfat, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("NFAT with executable PT_GNU_STACK in second slice MUST fail closed")
+                .code(),
+            E_EVAL_WX_VIOLATION
+        );
+
+        let interp_arm = build_elf_carrier_with_extra_phdr(EM_AARCH64, false, Some((PT_INTERP, PF_R)));
+        let interp_nfat = build_nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Avx2, clean_x86.clone()),
+            (NpkgCoreIsaProfile::Aarch64Neon, interp_arm),
+        ]);
+        assert_eq!(
+            check_elf_payload_wx(&interp_nfat, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("NFAT with PT_INTERP in second slice MUST fail closed")
+                .code(),
+            E_EVAL_PAYLOAD_TAMPERED
+        );
+
+        let tls_arm = build_elf_carrier_with_extra_phdr(EM_AARCH64, false, Some((PT_TLS, PF_R)));
+        let tls_nfat = build_nfat_payload(&[
+            (NpkgCoreIsaProfile::X86_64Avx2, clean_x86),
+            (NpkgCoreIsaProfile::Aarch64Neon, tls_arm),
+        ]);
+        assert_eq!(
+            check_elf_payload_wx(&tls_nfat, NpkgCoreIsaProfile::X86_64Avx2)
+                .expect_err("NFAT with PT_TLS in second slice MUST fail closed")
+                .code(),
+            E_EVAL_PAYLOAD_TAMPERED
+        );
     }
 }

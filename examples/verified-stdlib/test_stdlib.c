@@ -92,6 +92,24 @@ int main(void) {
     assert(noble_stdlib_blake3_256(NULL, 5, digest_one) == NOBLE_ABI_ERR_NULL_ARG);
     assert(noble_stdlib_blake3_256(msg, 5, NULL) == NOBLE_ABI_ERR_NULL_ARG);
 
+    /* Overlapping in-place BLAKE3-256 (exact overlap, partial overlap, and chunked overlap) */
+    uint8_t inplace_buf[64];
+    memcpy(inplace_buf, msg, sizeof(msg) - 1);
+    assert(noble_stdlib_blake3_256(inplace_buf, sizeof(msg) - 1, inplace_buf) == NOBLE_ABI_OK);
+    assert(memcmp(inplace_buf, digest_stream, 32) == 0);
+
+    memcpy(inplace_buf, msg, sizeof(msg) - 1);
+    assert(noble_stdlib_blake3_256(inplace_buf, sizeof(msg) - 1, inplace_buf + 4) == NOBLE_ABI_OK);
+    assert(memcmp(inplace_buf + 4, digest_stream, 32) == 0);
+
+    memcpy(inplace_buf, msg, sizeof(msg) - 1);
+    NobleStdlibByteSlice overlap_chunks[2] = {
+        { inplace_buf, 12 },
+        { inplace_buf + 12, (sizeof(msg) - 1) - 12 }
+    };
+    assert(noble_stdlib_blake3_256_chunks(overlap_chunks, 2, inplace_buf) == NOBLE_ABI_OK);
+    assert(memcmp(inplace_buf, digest_stream, 32) == 0);
+
     /* 2. SP 800-208 LMS verify (valid KAT + DEV_CI_LMS_PUBKEY_BLAKE3 firewall) */
     uint8_t pk[56], lms_msg[64], sig[1292], dev_pk[56];
     size_t pk_len = decode_hex(KAT_LMS_PUB_HEX, pk, sizeof(pk));
@@ -197,6 +215,13 @@ int main(void) {
                (const uint8_t *)shell_mcp, strlen(shell_mcp), 4096,
                NOBLE_MCP_FLAG_REQUIRE_JSONRPC_2_0, &mout)
            == NOBLE_ABI_ERR_STDLIB_MCP_FORBIDDEN_CHAR);
+
+    /* Unknown non-zero MCP flag bit MUST fail closed with NOBLE_ABI_ERR_INVALID_ARG */
+    assert(noble_stdlib_mcp_policy_eval(
+               (const uint8_t *)ok_mcp, strlen(ok_mcp), 4096,
+               NOBLE_MCP_FLAG_REQUIRE_JSONRPC_2_0 | (1u << 2), &mout)
+           == NOBLE_ABI_ERR_INVALID_ARG);
+    assert(mout.decision_code == NOBLE_ABI_ERR_INVALID_ARG);
 
     /* 8. .npkg v3 statement-bound admission fail-closed controls (NULL & empty stmts) */
     NobleNpkgNld1VerifyOut v3out;

@@ -15,7 +15,7 @@
 
 use crate::ast::{
     AssignOp, BinOp, ContractAnnotations, RustExpr, RustFn, RustParam, RustPreDirective, RustStmt,
-    RustType, SourceSpan, TranspileError, TranspileOutput, UnaryOp, MAX_NESTING_DEPTH,
+    RustType, SourceLang, SourceSpan, TranspileError, TranspileOutput, UnaryOp, MAX_NESTING_DEPTH,
 };
 use crate::lexer::{lex_rust_subset, Token, TokenKind};
 use crate::lower::{lower_parsed_fn_to_nssa, transpile_rust_to_nssa};
@@ -222,6 +222,7 @@ impl CParser {
         }
 
         let func = RustFn {
+            source_lang: SourceLang::C,
             pre_directives,
             contracts,
             name,
@@ -346,37 +347,14 @@ impl CParser {
                         };
                         let value = self.parse_expr()?;
                         self.expect(&TokenKind::Semi, "`;`")?;
-                        // C unsigned arithmetic wraps modulo 2^64; desugar `+=` / `-=` via WrappingAdd/Sub.
-                        match op {
-                            AssignOp::AddAssign => Ok(RustStmt::Assign {
-                                name: name.clone(),
-                                op: AssignOp::Assign,
-                                value: RustExpr::Binary {
-                                    op: BinOp::WrappingAdd,
-                                    lhs: Box::new(RustExpr::Var { name, span }),
-                                    rhs: Box::new(value),
-                                    span,
-                                },
-                                span,
-                            }),
-                            AssignOp::SubAssign => Ok(RustStmt::Assign {
-                                name: name.clone(),
-                                op: AssignOp::Assign,
-                                value: RustExpr::Binary {
-                                    op: BinOp::WrappingSub,
-                                    lhs: Box::new(RustExpr::Var { name, span }),
-                                    rhs: Box::new(value),
-                                    span,
-                                },
-                                span,
-                            }),
-                            other_op => Ok(RustStmt::Assign {
-                                name,
-                                op: other_op,
-                                value,
-                                span,
-                            }),
-                        }
+                        // Preserve AddAssign / SubAssign so signed C overflow is checked fail-closed
+                        // (UB in C) while unsigned C arithmetic wraps modulo bit-width.
+                        Ok(RustStmt::Assign {
+                            name,
+                            op,
+                            value,
+                            span,
+                        })
                     }
                     TokenKind::PlusPlus => {
                         self.bump();
@@ -388,6 +366,7 @@ impl CParser {
                             value: RustExpr::IntLit {
                                 val: 1,
                                 signed: false,
+                                ty: None,
                                 span,
                             },
                             span,
@@ -485,12 +464,16 @@ impl CParser {
             ));
         }
 
-        let (_iter_ty, _) = self.parse_c_type(false)?;
+        let (iter_ty, _) = self.parse_c_type(false)?;
         let (iter, iter_span) = self.expect_ident("loop index variable")?;
         self.expect(&TokenKind::Eq, "`=` in `for` init")?;
         let init_tok = self.bump();
         match init_tok.kind {
-            TokenKind::IntLit { val: 0, signed: _ } => {}
+            TokenKind::IntLit {
+                val: 0,
+                signed: _,
+                ty: _,
+            } => {}
             other => {
                 return Err(TranspileError::with_span(
                     "E_R2N_UNBOUNDED_LOOP_FORBIDDEN",
@@ -555,7 +538,14 @@ impl CParser {
                 TokenKind::PlusEq => {
                     self.bump();
                     let inc = self.bump();
-                    if !matches!(inc.kind, TokenKind::IntLit { val: 1, signed: _ }) {
+                    if !matches!(
+                        inc.kind,
+                        TokenKind::IntLit {
+                            val: 1,
+                            signed: _,
+                            ty: _,
+                        }
+                    ) {
                         return Err(TranspileError::with_span(
                             "E_R2N_UNBOUNDED_LOOP_FORBIDDEN",
                             inc.span,
@@ -577,6 +567,7 @@ impl CParser {
         let body = self.parse_block()?;
         Ok(RustStmt::ForRange {
             iter,
+            iter_ty: Some(iter_ty),
             end,
             body,
             span: tok.span,
@@ -737,8 +728,8 @@ impl CParser {
         let mut lhs = self.parse_mul()?;
         loop {
             let op = match self.peek().kind {
-                TokenKind::Plus => BinOp::WrappingAdd,
-                TokenKind::Minus => BinOp::WrappingSub,
+                TokenKind::Plus => BinOp::Add,
+                TokenKind::Minus => BinOp::Sub,
                 _ => break,
             };
             let span = self.bump().span;
@@ -761,7 +752,7 @@ impl CParser {
             let span = self.bump().span;
             let rhs = self.parse_unary()?;
             lhs = RustExpr::Binary {
-                op: BinOp::WrappingMul,
+                op: BinOp::Mul,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
                 span,
@@ -829,9 +820,10 @@ impl CParser {
     fn parse_primary(&mut self) -> Result<RustExpr, TranspileError> {
         let tok = self.bump();
         match tok.kind {
-            TokenKind::IntLit { val, signed } => Ok(RustExpr::IntLit {
+            TokenKind::IntLit { val, signed, ty } => Ok(RustExpr::IntLit {
                 val,
                 signed,
+                ty,
                 span: tok.span,
             }),
             TokenKind::True => Ok(RustExpr::BoolLit {

@@ -747,6 +747,16 @@ fn run_eval_subcommand(raw_args: &[std::ffi::OsString]) -> Result<(), noble_exec
 fn parse_cli_expected_stmt(
     raw: &str,
 ) -> Result<noble_verify_core::option_b_dag::OptionBNoStdExprAst, noble_execd::error::Failure> {
+    noble_pcc_core::tcb_parsers::strict_json_core::validate_strict_json_document(
+        raw.as_bytes(),
+        noble_pcc_core::tcb_parsers::strict_json_core::STRICT_JSON_MAX_DEPTH,
+    )
+    .map_err(|e| {
+        noble_execd::error::Failure::new(
+            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+            format!("--expected-stmt-json failed Verus strict_json_core validation: {e:?}"),
+        )
+    })?;
     let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
         noble_execd::error::Failure::new(
             noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
@@ -756,15 +766,29 @@ fn parse_cli_expected_stmt(
     json_to_expr_ast(&val, 0)
 }
 
+fn ensure_exact_keys(
+    obj: &serde_json::Map<String, serde_json::Value>,
+    kind: &str,
+    expected: &[&str],
+) -> Result<(), noble_execd::error::Failure> {
+    if obj.len() != expected.len() || !obj.keys().all(|k| expected.contains(&k.as_str())) {
+        return Err(noble_execd::error::Failure::new(
+            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+            format!("expected statement AST `{kind}` has unexpected or missing JSON keys"),
+        ));
+    }
+    Ok(())
+}
+
 fn json_to_expr_ast(
     val: &serde_json::Value,
     depth: usize,
 ) -> Result<noble_verify_core::option_b_dag::OptionBNoStdExprAst, noble_execd::error::Failure> {
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
-    if depth > 64 {
+    if depth > noble_pcc_core::tcb_parsers::strict_json_core::STRICT_JSON_MAX_DEPTH {
         return Err(noble_execd::error::Failure::new(
             noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
-            "expected statement AST nesting exceeded 64",
+            "expected statement AST nesting exceeded STRICT_JSON_MAX_DEPTH",
         ));
     }
     let obj = val.as_object().ok_or_else(|| {
@@ -780,27 +804,93 @@ fn json_to_expr_ast(
         )
     })?;
     match kind {
-        "bvar" => Ok(OptionBNoStdExprAst::BVar(
-            obj.get("idx").and_then(|v| v.as_u64()).ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "bvar missing u64 idx")
-            })?,
-        )),
-        "sort" => Ok(OptionBNoStdExprAst::Sort(
-            obj.get("level").and_then(|v| v.as_u64()).ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "sort missing u64 level")
-            })?,
-        )),
-        "const" => Ok(OptionBNoStdExprAst::Const(
-            obj.get("name").and_then(|v| v.as_str()).ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "const missing name")
-            })?.to_string(),
-        )),
+        "bvar" => {
+            ensure_exact_keys(obj, "bvar", &["kind", "idx"])?;
+            Ok(OptionBNoStdExprAst::BVar(
+                obj.get("idx").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    noble_execd::error::Failure::new(
+                        noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                        "bvar missing u64 idx",
+                    )
+                })?,
+            ))
+        }
+        "sort" => {
+            ensure_exact_keys(obj, "sort", &["kind", "level"])?;
+            Ok(OptionBNoStdExprAst::Sort(
+                obj.get("level").and_then(|v| v.as_u64()).ok_or_else(|| {
+                    noble_execd::error::Failure::new(
+                        noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                        "sort missing u64 level",
+                    )
+                })?,
+            ))
+        }
+        "const" => {
+            ensure_exact_keys(obj, "const", &["kind", "name"])?;
+            Ok(OptionBNoStdExprAst::Const(
+                obj.get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| {
+                        noble_execd::error::Failure::new(
+                            noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                            "const missing name",
+                        )
+                    })?
+                    .to_string(),
+            ))
+        }
+        "nat" => {
+            let key = if obj.contains_key("value") {
+                ensure_exact_keys(obj, "nat", &["kind", "value"])?;
+                "value"
+            } else {
+                ensure_exact_keys(obj, "nat", &["kind", "name"])?;
+                "name"
+            };
+            let s = obj.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "nat missing decimal string value",
+                )
+            })?;
+            if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "nat value must be non-empty ASCII decimal digits",
+                ));
+            }
+            Ok(OptionBNoStdExprAst::NatVal(s.to_string()))
+        }
+        "str" => {
+            let key = if obj.contains_key("value") {
+                ensure_exact_keys(obj, "str", &["kind", "value"])?;
+                "value"
+            } else {
+                ensure_exact_keys(obj, "str", &["kind", "name"])?;
+                "name"
+            };
+            let s = obj.get(key).and_then(|v| v.as_str()).ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "str missing string value",
+                )
+            })?;
+            Ok(OptionBNoStdExprAst::StrVal(s.to_string()))
+        }
         "app" => {
+            ensure_exact_keys(obj, "app", &["kind", "fn", "arg"])?;
             let f = obj.get("fn").ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "app missing fn")
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "app missing fn",
+                )
             })?;
             let a = obj.get("arg").ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "app missing arg")
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "app missing arg",
+                )
             })?;
             Ok(OptionBNoStdExprAst::App(
                 Box::new(json_to_expr_ast(f, depth + 1)?),
@@ -808,11 +898,18 @@ fn json_to_expr_ast(
             ))
         }
         "forall" => {
+            ensure_exact_keys(obj, "forall", &["kind", "ty", "body"])?;
             let ty = obj.get("ty").ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "forall missing ty")
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "forall missing ty",
+                )
             })?;
             let body = obj.get("body").ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "forall missing body")
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "forall missing body",
+                )
             })?;
             Ok(OptionBNoStdExprAst::ForallE {
                 ty: Box::new(json_to_expr_ast(ty, depth + 1)?),
@@ -820,15 +917,78 @@ fn json_to_expr_ast(
             })
         }
         "lam" => {
+            ensure_exact_keys(obj, "lam", &["kind", "ty", "body"])?;
             let ty = obj.get("ty").ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "lam missing ty")
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "lam missing ty",
+                )
             })?;
             let body = obj.get("body").ok_or_else(|| {
-                noble_execd::error::Failure::new(noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT, "lam missing body")
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "lam missing body",
+                )
             })?;
             Ok(OptionBNoStdExprAst::Lam {
                 ty: Box::new(json_to_expr_ast(ty, depth + 1)?),
                 body: Box::new(json_to_expr_ast(body, depth + 1)?),
+            })
+        }
+        "let" => {
+            ensure_exact_keys(obj, "let", &["kind", "ty", "val", "body"])?;
+            let ty = obj.get("ty").ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "let missing ty",
+                )
+            })?;
+            let val_node = obj.get("val").ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "let missing val",
+                )
+            })?;
+            let body = obj.get("body").ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "let missing body",
+                )
+            })?;
+            Ok(OptionBNoStdExprAst::LetE {
+                ty: Box::new(json_to_expr_ast(ty, depth + 1)?),
+                val: Box::new(json_to_expr_ast(val_node, depth + 1)?),
+                body: Box::new(json_to_expr_ast(body, depth + 1)?),
+            })
+        }
+        "proj" => {
+            ensure_exact_keys(obj, "proj", &["kind", "type_name", "idx", "struct_expr"])?;
+            let type_name = obj
+                .get("type_name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    noble_execd::error::Failure::new(
+                        noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                        "proj missing string type_name",
+                    )
+                })?
+                .to_string();
+            let idx = obj.get("idx").and_then(|v| v.as_u64()).ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "proj missing u64 idx",
+                )
+            })?;
+            let struct_expr = obj.get("struct_expr").ok_or_else(|| {
+                noble_execd::error::Failure::new(
+                    noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT,
+                    "proj missing struct_expr",
+                )
+            })?;
+            Ok(OptionBNoStdExprAst::Proj {
+                type_name,
+                idx,
+                struct_expr: Box::new(json_to_expr_ast(struct_expr, depth + 1)?),
             })
         }
         other => Err(noble_execd::error::Failure::new(
@@ -959,5 +1119,47 @@ mod tests {
         let _ok = validate_daemon_socket(&sock_path, uid).expect("0o600 socket must pass");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_cli_expected_stmt_enforces_strict_json_and_supports_all_ast_variants() {
+        use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+
+        // Duplicate JSON keys MUST fail closed via Verus strict_json_core!
+        let dup = r#"{"kind":"sort","level":0,"level":1}"#;
+        let err_dup = parse_cli_expected_stmt(dup).expect_err("duplicate key MUST fail closed");
+        assert_eq!(err_dup.code(), noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT);
+
+        // Unexpected extra keys MUST fail closed!
+        let extra = r#"{"kind":"sort","level":0,"idx":99}"#;
+        let err_extra = parse_cli_expected_stmt(extra).expect_err("extra key MUST fail closed");
+        assert_eq!(err_extra.code(), noble_execd::agent_eval::E_EVAL_UNBOUND_STATEMENT);
+
+        // LetE, Proj, NatVal, StrVal all parse cleanly:
+        let let_ast = parse_cli_expected_stmt(
+            r#"{"kind":"let","ty":{"kind":"const","name":"Nat"},"val":{"kind":"nat","value":"42"},"body":{"kind":"bvar","idx":0}}"#,
+        )
+        .expect("LetE + NatVal must parse");
+        assert_eq!(
+            let_ast,
+            OptionBNoStdExprAst::LetE {
+                ty: Box::new(OptionBNoStdExprAst::Const("Nat".to_string())),
+                val: Box::new(OptionBNoStdExprAst::NatVal("42".to_string())),
+                body: Box::new(OptionBNoStdExprAst::BVar(0)),
+            }
+        );
+
+        let proj_ast = parse_cli_expected_stmt(
+            r#"{"kind":"proj","type_name":"Prod","idx":1,"struct_expr":{"kind":"str","name":"hello"}}"#,
+        )
+        .expect("Proj + StrVal must parse");
+        assert_eq!(
+            proj_ast,
+            OptionBNoStdExprAst::Proj {
+                type_name: "Prod".to_string(),
+                idx: 1,
+                struct_expr: Box::new(OptionBNoStdExprAst::StrVal("hello".to_string())),
+            }
+        );
     }
 }

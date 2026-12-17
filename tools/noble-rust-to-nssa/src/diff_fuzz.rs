@@ -871,4 +871,371 @@ int64_t bad_c_rec(uint64_t n) {
         let err = transpile_c_to_nssa(c_rec).expect_err("C recursion MUST fail");
         assert_eq!(err.code, "E_R2N_RECURSION_FORBIDDEN");
     }
+
+    #[test]
+    fn p1_signed_shr_rejected_fail_closed_never_lowered_to_unsigned_shr() {
+        let rust_signed_shr = r#"
+pub fn bad_signed_shr(x: i64) -> i64 {
+    return x >> 1u64;
+}
+"#;
+        let err_r = transpile_rust_to_nssa(rust_signed_shr)
+            .expect_err("signed i64 >> k MUST fail closed in Rust lifter");
+        assert_eq!(err_r.code, "E_R2N_SIGNED_SHR_UNSUPPORTED");
+
+        let c_signed_shr = r#"
+int64_t bad_c_signed_shr(int64_t x) {
+    return x >> 1ULL;
+}
+"#;
+        let err_c = transpile_c_to_nssa(c_signed_shr)
+            .expect_err("signed int64_t >> k MUST fail closed in C lifter");
+        assert_eq!(err_c.code, "E_R2N_SIGNED_SHR_UNSUPPORTED");
+
+        // Explicit unsigned cast `(x as u64) >> 1u64` is unambiguous logical shift and succeeds.
+        let rust_unsigned_shr = r#"
+pub fn ok_logical_shr(x: i64) -> i64 {
+    return ((x as u64) >> 1u64) as i64;
+}
+"#;
+        let out = transpile_rust_to_nssa(rust_unsigned_shr).expect("unsigned logical shr must pass");
+        let prog = parse_store_world_ssa(&out.nssa_source).expect("parse nssa");
+        let (ret, _) = eval_nssa_program(&prog, &[NssaArg::Scalar((-2i64) as u64)], DEFAULT_NSSA_MAX_STEPS)
+            .expect("eval");
+        assert_eq!(ret as u64, ((-2i64) as u64) >> 1);
+    }
+
+    #[test]
+    fn p1_short_circuit_log_and_log_or_never_evaluates_oob_rhs() {
+        // `i < len && buf[i] == 0u8` MUST NOT read `buf[i]` when `i == len`!
+        let rust_sc_and = r#"
+/// @pre readable_slice 0 1 16
+/// @pre arg_bounds 1 0 16
+/// @pre arg_bounds 2 0 16
+pub fn check_zero_at(buf: &[u8], len: u64, i: u64) -> i64 {
+    let mut hit: i64 = 0i64;
+    if i < len && buf[i] == 0u8 {
+        hit = 1i64;
+    }
+    return hit;
+}
+"#;
+        let out_and = transpile_rust_to_nssa(rust_sc_and).expect("short-circuit && must transpile");
+        let prog_and = parse_store_world_ssa(&out_and.nssa_source).expect("parse nssa");
+        let buf = vec![7u8, 0u8, 9u8, 0u8];
+        // i == len (4) WOULD trap OOB if RHS were evaluated eagerly!
+        let (r_oob_safe, _) = eval_nssa_program(
+            &prog_and,
+            &[NssaArg::Buf(buf.clone()), NssaArg::Scalar(4), NssaArg::Scalar(4)],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("i == len MUST short-circuit without OOB load");
+        assert_eq!(r_oob_safe, 0);
+        let (r_hit, _) = eval_nssa_program(
+            &prog_and,
+            &[NssaArg::Buf(buf.clone()), NssaArg::Scalar(4), NssaArg::Scalar(1)],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("i=1 hits zero");
+        assert_eq!(r_hit, 1);
+        let (r_miss, _) = eval_nssa_program(
+            &prog_and,
+            &[NssaArg::Buf(buf.clone()), NssaArg::Scalar(4), NssaArg::Scalar(0)],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("i=0 is non-zero");
+        assert_eq!(r_miss, 0);
+
+        // `i >= len || buf[i] == 0` in C MUST NOT read `buf[i]` when `i == len`!
+        let c_sc_or = r#"
+// @pre readable_slice 0 1 16
+// @pre arg_bounds 1 0 16
+// @pre arg_bounds 2 0 16
+int64_t c_end_or_zero(const uint8_t *buf, uint64_t len, uint64_t i) {
+    int64_t stop = 0;
+    if (i >= len || buf[i] == 0) {
+        stop = 1;
+    }
+    return stop;
+}
+"#;
+        let out_or = transpile_c_to_nssa(c_sc_or).expect("short-circuit || must transpile");
+        let prog_or = parse_store_world_ssa(&out_or.nssa_source).expect("parse nssa");
+        let (r_or_edge, _) = eval_nssa_program(
+            &prog_or,
+            &[NssaArg::Buf(buf.clone()), NssaArg::Scalar(4), NssaArg::Scalar(4)],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("i == len MUST short-circuit || without OOB load");
+        assert_eq!(r_or_edge, 1);
+        let (r_or_false, _) = eval_nssa_program(
+            &prog_or,
+            &[NssaArg::Buf(buf), NssaArg::Scalar(4), NssaArg::Scalar(2)],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("i=2 is non-zero");
+        assert_eq!(r_or_false, 0);
+    }
+
+    #[test]
+    fn p1_u32_rotate_and_narrow_u8_u32_wrapping_and_bitnot_exact_width_1500_cases() {
+        let rust_narrow = r#"
+pub fn narrow_ops(a_in: u32, b_in: u32, c_in: u8, rot: u32) -> i64 {
+    let r_l: u32 = a_in.rotate_left(rot);
+    let r_r: u32 = b_in.rotate_right(rot);
+    let w_add: u32 = r_l.wrapping_add(r_r);
+    let w_sub: u32 = w_add.wrapping_sub(a_in);
+    let w_mul: u32 = w_sub.wrapping_mul(3u32);
+    let inv32: u32 = ~w_mul;
+
+    let b1: u8 = c_in.wrapping_add(200u8);
+    let b2: u8 = b1.wrapping_sub(250u8);
+    let b3: u8 = b2.wrapping_mul(17u8);
+    let b4: u8 = b3.rotate_left(rot);
+    let inv8: u8 = ~b4;
+
+    let combined: u64 = ((inv32 as u64) << 8u64) | (inv8 as u64);
+    return combined as i64;
+}
+"#;
+        let out = transpile_rust_to_nssa(rust_narrow).expect("narrow u8/u32 ops must transpile");
+        let prog = parse_store_world_ssa(&out.nssa_source).expect("parse nssa");
+
+        // Targeted edge vectors: verify u32 rotate is strictly 32-bit (never 64-bit!)
+        // and ~u8 / ~u32 are masked to 0xFF / 0xFFFF_FFFF even with dirty high bits in ABI args!
+        let (edge_ret, _) = eval_nssa_program(
+            &prog,
+            &[
+                NssaArg::Scalar(0xdead_beef_8000_0001u64),
+                NssaArg::Scalar(0xface_b00c_0000_0001u64),
+                NssaArg::Scalar(0xabcd_00ffu64),
+                NssaArg::Scalar(1),
+            ],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("eval narrow edge");
+        let expected_edge = {
+            let a_in = 0x8000_0001u32;
+            let b_in = 0x0000_0001u32;
+            let c_in = 0xffu8;
+            let rot = 1u32;
+            let r_l = a_in.rotate_left(rot);
+            let r_r = b_in.rotate_right(rot);
+            let inv32 = !(r_l.wrapping_add(r_r).wrapping_sub(a_in).wrapping_mul(3));
+            let inv8 = !(c_in.wrapping_add(200).wrapping_sub(250).wrapping_mul(17).rotate_left(rot));
+            ((u64::from(inv32) << 8) | u64::from(inv8)) as i64
+        };
+        assert_eq!(edge_ret, expected_edge);
+
+        let receipt = run_differential_fuzz(
+            &out,
+            1_500,
+            0x3208_beef_cafe_4444,
+            |rng| {
+                vec![
+                    NssaArg::Scalar(rng.next_u64()),
+                    NssaArg::Scalar(rng.next_u64()),
+                    NssaArg::Scalar(rng.next_u64()),
+                    NssaArg::Scalar(rng.next_range(64)),
+                ]
+            },
+            |args| {
+                let (NssaArg::Scalar(a), NssaArg::Scalar(b), NssaArg::Scalar(c), NssaArg::Scalar(rot)) =
+                    (&args[0], &args[1], &args[2], &args[3])
+                else {
+                    unreachable!();
+                };
+                let a_in = *a as u32;
+                let b_in = *b as u32;
+                let c_in = *c as u8;
+                let r = (*rot as u32) & 31;
+                let r_l = a_in.rotate_left(r);
+                let r_r = b_in.rotate_right(r);
+                let w_add = r_l.wrapping_add(r_r);
+                let w_sub = w_add.wrapping_sub(a_in);
+                let w_mul = w_sub.wrapping_mul(3u32);
+                let inv32 = !w_mul;
+                let b1 = c_in.wrapping_add(200u8);
+                let b2 = b1.wrapping_sub(250u8);
+                let b3 = b2.wrapping_mul(17u8);
+                let b4 = b3.rotate_left((*rot as u32) & 7);
+                let inv8 = !b4;
+                ((u64::from(inv32) << 8) | u64::from(inv8)) as i64
+            },
+        )
+        .expect("narrow u8/u32 1500-case differential fuzz must pass with 0 divergences");
+        assert_eq!(receipt.divergences, 0);
+    }
+
+    #[test]
+    fn p1_c_signed_for_loop_guards_negative_n_zero_iterations() {
+        let c_signed_loop = r#"
+// @pre arg_bounds 0 0 64
+int64_t c_count_pos(int64_t n) {
+    int64_t acc = 0;
+    for (int64_t i = 0; i < n; i++) {
+        acc = acc + 1;
+    }
+    return acc;
+}
+"#;
+        let out = transpile_c_to_nssa(c_signed_loop).expect("C signed for loop must transpile");
+        assert!(
+            out.nssa_source.contains("i64.sgt"),
+            "signed for loop MUST emit signed n > 0 guard, got:\n{}",
+            out.nssa_source
+        );
+        let prog = parse_store_world_ssa(&out.nssa_source).expect("parse nssa");
+
+        // Negative bounds MUST execute 0 iterations (NEVER wrap to u64::MAX)!
+        for neg in [-1i64, -2i64, -1000i64, i64::MIN, 0i64] {
+            let (ret, _) = eval_nssa_program(
+                &prog,
+                &[NssaArg::Scalar(neg as u64)],
+                DEFAULT_NSSA_MAX_STEPS,
+            )
+            .expect("negative/zero n must terminate immediately in 0 iterations");
+            assert_eq!(ret, 0, "expected 0 iterations for n={neg}, got {ret}");
+        }
+        for pos in [1i64, 5i64, 37i64] {
+            let (ret, _) = eval_nssa_program(
+                &prog,
+                &[NssaArg::Scalar(pos as u64)],
+                DEFAULT_NSSA_MAX_STEPS,
+            )
+            .expect("positive n must execute exact trip count");
+            assert_eq!(ret, pos);
+        }
+    }
+
+    #[test]
+    fn p1_c_signed_overflow_ub_and_mixed_signedness_rejected_fail_closed() {
+        // 1. Unbounded C signed overflow (`a + b`, `a - b`, `a * b`, `a += b`) MUST fail closed!
+        let c_ovf_add = r#"
+int64_t bad_c_signed_add(int64_t a, int64_t b) {
+    return a + b;
+}
+"#;
+        assert_eq!(
+            transpile_c_to_nssa(c_ovf_add)
+                .expect_err("unbounded C int64_t + MUST reject signed overflow UB")
+                .code,
+            "E_R2N_OVERFLOW_BOUNDARY"
+        );
+
+        let c_ovf_sub = r#"
+int64_t bad_c_signed_sub(int64_t a, int64_t b) {
+    int64_t x = a - 1;
+    return x;
+}
+"#;
+        assert_eq!(
+            transpile_c_to_nssa(c_ovf_sub)
+                .expect_err("unbounded C int64_t - MUST reject signed overflow UB")
+                .code,
+            "E_R2N_OVERFLOW_BOUNDARY"
+        );
+
+        let c_ovf_mul = r#"
+int64_t bad_c_signed_mul(int64_t a, int64_t b) {
+    return a * b;
+}
+"#;
+        assert_eq!(
+            transpile_c_to_nssa(c_ovf_mul)
+                .expect_err("unbounded C int64_t * MUST reject signed overflow UB")
+                .code,
+            "E_R2N_OVERFLOW_BOUNDARY"
+        );
+
+        let c_ovf_addassign = r#"
+// @pre arg_bounds 0 0 9223372036854775807
+int64_t bad_c_signed_addassign(int64_t a) {
+    int64_t x = a;
+    x += 1;
+    return x;
+}
+"#;
+        assert_eq!(
+            transpile_c_to_nssa(c_ovf_addassign)
+                .expect_err("C int64_t += at i64::MAX MUST reject signed overflow UB")
+                .code,
+            "E_R2N_OVERFLOW_BOUNDARY"
+        );
+
+        // Properly bounded C signed arithmetic passes cleanly!
+        let c_bounded_ok = r#"
+// @pre arg_bounds 0 0 1000
+// @pre arg_bounds 1 0 1000
+int64_t ok_c_signed_add(int64_t a, int64_t b) {
+    return a + b;
+}
+"#;
+        let ok_out = transpile_c_to_nssa(c_bounded_ok).expect("bounded C signed add must pass");
+        let ok_prog = parse_store_world_ssa(&ok_out.nssa_source).expect("parse nssa");
+        let (sum, _) = eval_nssa_program(
+            &ok_prog,
+            &[NssaArg::Scalar(123), NssaArg::Scalar(456)],
+            DEFAULT_NSSA_MAX_STEPS,
+        )
+        .expect("eval");
+        assert_eq!(sum, 579);
+
+        // 2. Mixed u64 / i64 arithmetic, comparisons, and loop bounds MUST fail closed!
+        let rust_mix_add = r#"
+pub fn bad_mix_add(a: u64, b: i64) -> i64 {
+    return (a + b) as i64;
+}
+"#;
+        assert_eq!(
+            transpile_rust_to_nssa(rust_mix_add)
+                .expect_err("mixed u64 + i64 MUST fail closed")
+                .code,
+            "E_R2N_MIXED_SIGNEDNESS"
+        );
+
+        let rust_mix_cmp = r#"
+pub fn bad_mix_cmp(a: u64, b: i64) -> i64 {
+    let mut r: i64 = 0i64;
+    if a < b {
+        r = 1i64;
+    }
+    return r;
+}
+"#;
+        assert_eq!(
+            transpile_rust_to_nssa(rust_mix_cmp)
+                .expect_err("mixed u64 < i64 MUST fail closed")
+                .code,
+            "E_R2N_MIXED_SIGNEDNESS"
+        );
+
+        let c_mix_arith = r#"
+int64_t bad_c_mix(uint64_t a, int64_t b) {
+    return (int64_t)(a + b);
+}
+"#;
+        assert_eq!(
+            transpile_c_to_nssa(c_mix_arith)
+                .expect_err("C mixed uint64_t + int64_t MUST fail closed")
+                .code,
+            "E_R2N_MIXED_SIGNEDNESS"
+        );
+
+        let c_mix_for = r#"
+int64_t bad_c_mix_for(int64_t n) {
+    int64_t s = 0;
+    for (uint64_t i = 0; i < n; i++) {
+        s = s + 1;
+    }
+    return s;
+}
+"#;
+        assert_eq!(
+            transpile_c_to_nssa(c_mix_for)
+                .expect_err("C mixed uint64_t i < int64_t n MUST fail closed")
+                .code,
+            "E_R2N_MIXED_SIGNEDNESS"
+        );
+    }
 }
