@@ -1,11 +1,11 @@
 ## Phase 1: RISC-V Sail & ARM ASL Reference Semantics Extraction
 
-- [ ] [parallel] Pin upstream RISC-V Sail Lean 4 output and prove 100% `Rv64Inst` step correspondence against `Riscv64InOrderSem.lean` under triple-kernel Lean 4.35 (`0` native axioms). r[ISACORR-SAIL-01]
-- [ ] [parallel] Pin extracted ARM ASL / x86-64 formal reference semantics subsets and prove step correspondence against `Aarch64PureSem.lean` and `X86_64RegAllocSem.lean` under triple-kernel Lean 4.35 (`0` native axioms). r[ISACORR-SAIL-01]
+- [x] [parallel] Pin upstream RISC-V Sail Lean 4 output and prove 100% `Rv64Inst` step correspondence against `Riscv64InOrderSem.lean` under triple-kernel Lean 4.35 (`0` native axioms). r[ISACORR-SAIL-01]
+- [x] [parallel] Pin extracted ARM ASL / x86-64 formal reference semantics subsets and prove step correspondence against `Aarch64PureSem.lean` and `X86_64RegAllocSem.lean` under triple-kernel Lean 4.35 (`0` native axioms). r[ISACORR-SAIL-01]
 
 ## Phase 2: Microarchitectural Observer CT Upgrade
 
-- [ ] [serial] Extend `NobleLeakageContract.lean` and `NobleCtCompositionClosed.lean` with `MicroArchObserver` (64 B cache lines, PC/branch trace, DIT opcode allowlist) + negative controls rejecting secret-indexed loads and variable-latency ops. r[ISACORR-CT-01]
+- [x] [serial] Extend `NobleLeakageContract.lean` and `NobleCtCompositionClosed.lean` with `MicroArchObserver` (64 B cache lines, PC/branch trace, DIT opcode allowlist) + negative controls rejecting secret-indexed loads and variable-latency ops. r[ISACORR-CT-01]
 
 ## Phase 3: Flake & Receipt Wiring
 

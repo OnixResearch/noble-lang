@@ -591,6 +591,328 @@ theorem neg_leaky_callee_witness_fails_contract (lc : RALinkedCallee) :
   rw [h1, h2] at heq
   cases heq
 
+/-! ============================================================================
+    SECTION 5: Microarchitectural Observer & Hardware DIT Allowlist (`r[ISACORR-CT-01]`)
+    ============================================================================ -/
+
+/-- Target hardware Data-Independent Timing (DIT) architectural mode:
+    Intel DOITM (`IA32_UARCH_MISC_CTL`), ARMv8.4-DIT (`PSTATE.DIT`), or RISC-V `Zkt`. -/
+inductive MicroArchDitIsa where
+  | x86_64_doitm
+  | aarch64_dit
+  | riscv64_zkt
+  deriving DecidableEq, Repr
+
+/-- Microarchitectural instruction latency class distinguishing hardware-DIT fixed-latency
+    operations from data-dependent variable-latency operations (`DIV`/`IDIV`/`REM`/`SQRT`). -/
+inductive MicroArchOpcodeClass where
+  | movRegImm
+  | addSubBitwise
+  | fixedShift
+  | fixedMul
+  | cmovSelect
+  | cmpTest
+  | memLoadStore
+  | branchJumpCallRet
+  | varLatDiv
+  | varLatIdiv
+  | varLatRem
+  | varLatSqrt
+  deriving DecidableEq, Repr
+
+/-- Hardware DIT opcode allowlist (Intel DOITM / ARMv8.4-DIT / RISC-V Zkt):
+    explicitly excludes variable-latency `DIV`/`IDIV`/`REM`/`SQRT` on secret operands. -/
+def isHardwareDitAllowed : MicroArchOpcodeClass → Bool
+  | .movRegImm         => true
+  | .addSubBitwise     => true
+  | .fixedShift        => true
+  | .fixedMul          => true
+  | .cmovSelect        => true
+  | .cmpTest           => true
+  | .memLoadStore      => true
+  | .branchJumpCallRet => true
+  | .varLatDiv         => false
+  | .varLatIdiv        => false
+  | .varLatRem         => false
+  | .varLatSqrt        => false
+
+/-- Exhaustive classification of Noble's `X86_64RegAllocSem.X86Inst` (zero wildcard catch-alls). -/
+def x86InstOpcodeClass : X86_64RegAllocSem.X86Inst → MicroArchOpcodeClass
+  | .pushReg _          => .memLoadStore
+  | .popReg _           => .memLoadStore
+  | .movRR _ _          => .movRegImm
+  | .movImm64 _ _       => .movRegImm
+  | .movImm32Z _ _      => .movRegImm
+  | .movImm32S _ _      => .movRegImm
+  | .xorSelf32 _        => .addSubBitwise
+  | .aluRR _ _ _        => .addSubBitwise
+  | .aluRI8 _ _ _       => .addSubBitwise
+  | .aluRI32 _ _ _      => .addSubBitwise
+  | .imulRR _ _         => .fixedMul
+  | .shiftCl _ _        => .fixedShift
+  | .shiftImm8 _ _ _    => .fixedShift
+  | .cmpRR _ _          => .cmpTest
+  | .cmpRI8 _ _         => .cmpTest
+  | .cmpRI32 _ _        => .cmpTest
+  | .testSelf _         => .cmpTest
+  | .incReg _           => .addSubBitwise
+  | .setccAl _          => .cmovSelect
+  | .movzxAl _          => .movRegImm
+  | .loadSpill _ _      => .memLoadStore
+  | .storeSpill _ _     => .memLoadStore
+  | .loadMemIdx _ _ _   => .memLoadStore
+  | .storeMemIdx _ _ _  => .memLoadStore
+  | .jccRel32 _ _       => .branchJumpCallRet
+  | .jmpRel32 _         => .branchJumpCallRet
+  | .ret                => .branchJumpCallRet
+
+/-- Exhaustive classification of Noble's `LinkedX86Inst` (zero wildcard catch-alls). -/
+def linkedInstOpcodeClass : LinkedX86Inst → MicroArchOpcodeClass
+  | .base inst          => x86InstOpcodeClass inst
+  | .callRel32 _        => .branchJumpCallRet
+  | .loadMemSub _ _ _ _ => .memLoadStore
+  | .storeMemSub _ _ _ _ => .memLoadStore
+  | .bswap16Reg _       => .addSubBitwise
+  | .bswap32Reg _       => .addSubBitwise
+  | .bswap64Reg _       => .addSubBitwise
+  | .loadSpillNeg128 _  => .memLoadStore
+  | .storeSpillNeg128 _ => .memLoadStore
+  | .loadSpill32 _ _    => .memLoadStore
+  | .storeSpill32 _ _   => .memLoadStore
+
+/-- Every instruction in Noble's verified `LinkedX86Inst` backend lies strictly inside the
+    hardware DIT opcode allowlist (zero `DIV`/`IDIV`/`REM`/`SQRT` instructions exist in the ISA subset). -/
+theorem linkedInst_all_dit_allowed (inst : LinkedX86Inst) :
+    isHardwareDitAllowed (linkedInstOpcodeClass inst) = true := by
+  cases inst with
+  | base b => cases b <;> rfl
+  | callRel32 _ => rfl
+  | loadMemSub _ _ _ _ => rfl
+  | storeMemSub _ _ _ _ => rfl
+  | bswap16Reg _ => rfl
+  | bswap32Reg _ => rfl
+  | bswap64Reg _ => rfl
+  | loadSpillNeg128 _ => rfl
+  | storeSpillNeg128 _ => rfl
+  | loadSpill32 _ _ => rfl
+  | storeSpill32 _ _ => rfl
+
+/-- Project a 64-bit byte address to its 64-byte cache-line index (`addr >>> 6`). -/
+def cacheLineIndex (addr : BitVec 64) : BitVec 64 := addr >>> 6
+
+/-- Microarchitectural side-channel observation emitted per architectural event:
+    - `pcFetch`: instruction fetch PC,
+    - `branchDir`: branch-predictor PC & taken/not-taken outcome,
+    - `cacheLineLoad` / `cacheLineStore`: 64-byte cache-line access index (`addr >>> 6`),
+    - `varLatTiming`: data-dependent execution latency observation for non-DIT opcodes
+      (`DIV`/`IDIV`/`REM`/`SQRT`) leaking the secret operand value. -/
+inductive MicroArchEvent where
+  | pcFetch        (pc : Nat)
+  | branchDir      (pc : Nat) (taken : Bool)
+  | cacheLineLoad  (lineIdx : BitVec 64)
+  | cacheLineStore (lineIdx : BitVec 64)
+  | varLatTiming   (pc : Nat) (op : MicroArchOpcodeClass) (operandVal : BitVec 64)
+  deriving DecidableEq, Repr
+
+/-- Parameterized microarchitectural observer (`MicroArchObserver`, `r[ISACORR-CT-01]`):
+    tracks 64-byte cache-line access addresses (`addr >>> cacheLineShift`), PC & branch-direction
+    trace, and the hardware DIT (Intel DOITM / ARMv8.4-DIT / RISC-V Zkt) opcode allowlist.
+    Speculative transient execution (Spectre/Meltdown) remains honestly outside this observer
+    and is disclosed in `ResidualAssumption::CpuMicroarchitecture`. -/
+structure MicroArchObserver where
+  name             : String
+  isa              : MicroArchDitIsa
+  cacheLineShift   : Nat := 6
+  observePc        : Bool := true
+  observeBranchDir : Bool := true
+  observeCacheLine : Bool := true
+  ditAllowlist     : MicroArchOpcodeClass → Bool := isHardwareDitAllowed
+  calleeTrace      : RALinkedCallee → MemAbiInitState → List CtLeakEvent
+
+/-- Canonical microarchitectural DIT observer name. -/
+def microArchDitObserverName : String := "noble-microarch-dit-cacheline64-pc-branch/v1"
+
+/-- Construct the canonical 64-byte cache-line + PC/branch + hardware-DIT `MicroArchObserver`. -/
+def mkHardwareDitObserver (isa : MicroArchDitIsa)
+    (calleeTrace : RALinkedCallee → MemAbiInitState → List CtLeakEvent) : MicroArchObserver where
+  name             := microArchDitObserverName
+  isa              := isa
+  cacheLineShift   := 6
+  observePc        := true
+  observeBranchDir := true
+  observeCacheLine := true
+  ditAllowlist     := isHardwareDitAllowed
+  calleeTrace      := calleeTrace
+
+/-- Project a single architectural `CtLeakEvent` to its `MicroArchEvent` (projecting every load/store
+    address to its 64-byte cache line `addr >>> obs.cacheLineShift`). -/
+def MicroArchObserver.observeEvent (obs : MicroArchObserver) (ev : CtLeakEvent) :
+    Option MicroArchEvent :=
+  match ev with
+  | .fetchPc pc      => if obs.observePc then some (.pcFetch pc) else none
+  | .branch pc taken => if obs.observeBranchDir then some (.branchDir pc taken) else none
+  | .memLoad addr _  => if obs.observeCacheLine then some (.cacheLineLoad (addr >>> obs.cacheLineShift)) else none
+  | .memStore addr _ => if obs.observeCacheLine then some (.cacheLineStore (addr >>> obs.cacheLineShift)) else none
+
+/-- Project a complete `CtLeakEvent` trace under `MicroArchObserver`. -/
+def MicroArchObserver.observeTrace (obs : MicroArchObserver) (tr : List CtLeakEvent) :
+    List MicroArchEvent :=
+  tr.filterMap obs.observeEvent
+
+/-- Observe an instruction outside or inside the hardware DIT allowlist executing on `operandVal`:
+    - Inside `obs.ditAllowlist`: emits only `[.pcFetch pc]` (data-independent timing).
+    - Outside `obs.ditAllowlist` (e.g., `DIV`/`IDIV`/`REM`/`SQRT`): leaks `operandVal` via
+      `varLatTiming`! -/
+def MicroArchObserver.observeOpcodeStep (obs : MicroArchObserver) (pc : Nat)
+    (op : MicroArchOpcodeClass) (operandVal : BitVec 64) : List MicroArchEvent :=
+  let base := if obs.observePc then [.pcFetch pc] else []
+  if obs.ditAllowlist op then base else base ++ [.varLatTiming pc op operandVal]
+
+/-- Hardware DIT observer well-formedness predicate: 64-byte cache-line granularity (`shift = 6`),
+    canonical hardware DIT allowlist, and every instruction in Noble's `LinkedX86Inst` backend
+    permitted by `obs.ditAllowlist`. -/
+def MicroArchDitDiscipline (obs : MicroArchObserver) : Prop :=
+  obs.cacheLineShift = 6 ∧
+  obs.ditAllowlist = isHardwareDitAllowed ∧
+  (∀ inst : LinkedX86Inst, obs.ditAllowlist (linkedInstOpcodeClass inst) = true)
+
+theorem mkHardwareDitObserver_dit_discipline (isa : MicroArchDitIsa)
+    (ct : RALinkedCallee → MemAbiInitState → List CtLeakEvent) :
+    MicroArchDitDiscipline (mkHardwareDitObserver isa ct) :=
+  ⟨rfl, rfl, linkedInst_all_dit_allowed⟩
+
+/-- General microarchitectural noninterference predicate for any secret-parameterized trace
+    producer `run : BitVec 64 → List MicroArchEvent`. -/
+def MicroArchTraceNonInterference (run : BitVec 64 → List MicroArchEvent) : Prop :=
+  ∀ s1 s2 : BitVec 64, run s1 = run s2
+
+/-- **Microarchitectural DIT Constant-Time Noninterference Theorem
+    (`dit_ct_program_microarch_noninterference`)**:
+    ANY program `c : CtSite` passing Noble's CT discipline (`c.Checked` + `c.Contracts`,
+    discharged constructively for all shipped crypto callers by `NobleCtCompositionClosed.lean`!)
+    over hardware-DIT-allowed opcodes (`MicroArchDitDiscipline mobs`) produces:
+    1. Exact equal step counts (`n = m`),
+    2. Exact equal architectural leakage traces (`tr = ur`),
+    3. IDENTICAL `MicroArchObserver` traces (`mobs.observeTrace tr = mobs.observeTrace ur`,
+       covering 64-byte cache-line accesses, PC fetches, and branch directions), AND
+    4. 100% hardware DIT allowlist compliance across every `LinkedX86Inst` opcode! -/
+theorem dit_ct_program_microarch_noninterference
+    {c : CtSite} {mobs : MicroArchObserver}
+    {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
+    {tr ur : List CtLeakEvent} {n m : Nat}
+    (checked : c.Checked)
+    (contracts : c.Contracts)
+    (hdit : MicroArchDitDiscipline mobs)
+    (sa : c.Safe bit h a) (sb : c.Safe bit g b)
+    (aa : a.pc = c.base) (bb : b.pc = c.base)
+    (la : a.halted = false) (lb : b.halted = false)
+    (ag : CtTaintAgree c.entry a b)
+    (ra : c.Run h n a x tr) (rb : c.Run g m b y ur)
+    (hx : x.halted = true) (hy : y.halted = true) :
+    n = m ∧
+    tr = ur ∧
+    mobs.observeTrace tr = mobs.observeTrace ur ∧
+    (∀ inst : LinkedX86Inst, mobs.ditAllowlist (linkedInstOpcodeClass inst) = true) := by
+  obtain ⟨hnm, htr⟩ := checkCtCfg_sound checked contracts sa sb aa bb la lb ag ra rb hx hy
+  exact ⟨hnm, htr, congrArg mobs.observeTrace htr, hdit.2.2⟩
+
+/-- Compositional corollary lifting `ComposedLeakageEnv c obs` directly to `MicroArchObserver`
+    noninterference (`dit_ct_composed_env_microarch_noninterference`). -/
+theorem dit_ct_composed_env_microarch_noninterference
+    {c : CtSite} {obs : ObserverModel} {mobs : MicroArchObserver}
+    {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
+    {tr ur : List CtLeakEvent} {n m : Nat}
+    (checked : c.Checked)
+    (env : ComposedLeakageEnv c obs)
+    (hdit : MicroArchDitDiscipline mobs)
+    (sa : c.Safe bit h a) (sb : c.Safe bit g b)
+    (aa : a.pc = c.base) (bb : b.pc = c.base)
+    (la : a.halted = false) (lb : b.halted = false)
+    (ag : CtTaintAgree c.entry a b)
+    (ra : c.Run h n a x tr) (rb : c.Run g m b y ur)
+    (hx : x.halted = true) (hy : y.halted = true) :
+    n = m ∧
+    tr = ur ∧
+    mobs.observeTrace tr = mobs.observeTrace ur ∧
+    (∀ inst : LinkedX86Inst, mobs.ditAllowlist (linkedInstOpcodeClass inst) = true) :=
+  dit_ct_program_microarch_noninterference checked (composedLeakageEnv_to_ctContracts checked env)
+    hdit sa sb aa bb la lb ag ra rb hx hy
+
+/-! ============================================================================
+    SECTION 6: Concrete Microarchitectural Negative Controls (`r[ISACORR-CT-01]`)
+    ============================================================================ -/
+
+/-- **MicroArch Negative Control 1 (`neg_secret_indexed_cacheline_leaks`)**:
+    A secret-indexed table load (`base + (secret <<< 6)` with `base = 0x10000#64`) accesses
+    distinct 64-byte cache lines (`0x400#64` vs `0x401#64`) for `secret = 0#64` vs `secret = 1#64`,
+    producing strictly diverging `MicroArchObserver` traces and refuting `MicroArchTraceNonInterference`! -/
+def negSecretTableLoadTrace (mobs : MicroArchObserver) (secret : BitVec 64) : List MicroArchEvent :=
+  mobs.observeTrace [.fetchPc 0, .memLoad (0x10000#64 + (secret <<< 6)) 8]
+
+theorem neg_secret_indexed_cacheline_leaks (isa : MicroArchDitIsa)
+    (ct : RALinkedCallee → MemAbiInitState → List CtLeakEvent) :
+    let mobs := mkHardwareDitObserver isa ct
+    negSecretTableLoadTrace mobs 0#64 ≠ negSecretTableLoadTrace mobs 1#64 ∧
+    ¬ MicroArchTraceNonInterference (negSecretTableLoadTrace mobs) := by
+  intro mobs
+  have h0 : negSecretTableLoadTrace mobs 0#64 = [.pcFetch 0, .cacheLineLoad 0x400#64] := rfl
+  have h1 : negSecretTableLoadTrace mobs 1#64 = [.pcFetch 0, .cacheLineLoad 0x401#64] := rfl
+  have hne : negSecretTableLoadTrace mobs 0#64 ≠ negSecretTableLoadTrace mobs 1#64 := by
+    rw [h0, h1]
+    intro heq
+    cases heq
+  exact ⟨hne, fun hni => hne (hni 0#64 1#64)⟩
+
+/-- **MicroArch Negative Control 2 (`neg_secret_branch_pc_leaks`)**:
+    A secret-dependent conditional branch at PC `16` (`taken := secret != 0#64`) emits distinct
+    branch-direction and target-PC observations (`branchDir 16 false; pcFetch 22` vs
+    `branchDir 16 true; pcFetch 48`), refuting `MicroArchTraceNonInterference`! -/
+def negSecretBranchTrace (mobs : MicroArchObserver) (secret : BitVec 64) : List MicroArchEvent :=
+  let taken := secret != 0#64
+  let nextPc := if taken then 48 else 22
+  mobs.observeTrace [.fetchPc 16, .branch 16 taken, .fetchPc nextPc]
+
+theorem neg_secret_branch_pc_leaks (isa : MicroArchDitIsa)
+    (ct : RALinkedCallee → MemAbiInitState → List CtLeakEvent) :
+    let mobs := mkHardwareDitObserver isa ct
+    negSecretBranchTrace mobs 0#64 ≠ negSecretBranchTrace mobs 1#64 ∧
+    ¬ MicroArchTraceNonInterference (negSecretBranchTrace mobs) := by
+  intro mobs
+  have h0 : negSecretBranchTrace mobs 0#64 = [.pcFetch 16, .branchDir 16 false, .pcFetch 22] := rfl
+  have h1 : negSecretBranchTrace mobs 1#64 = [.pcFetch 16, .branchDir 16 true, .pcFetch 48] := rfl
+  have hne : negSecretBranchTrace mobs 0#64 ≠ negSecretBranchTrace mobs 1#64 := by
+    rw [h0, h1]
+    intro heq
+    cases heq
+  exact ⟨hne, fun hni => hne (hni 0#64 1#64)⟩
+
+/-- **MicroArch Negative Control 3 (`neg_non_dit_div_leaks`)**:
+    Executing variable-latency `UDIV`/`DIV` (`.varLatDiv`) on a secret operand (`1#64` vs
+    `0x7fffffffffffffff#64`) is BOTH rejected fail-closed by the hardware DIT allowlist
+    (`ditAllowlist .varLatDiv = false`) AND leaks the secret operand into the `MicroArchObserver`
+    trace, refuting `MicroArchTraceNonInterference` across Intel DOITM, ARMv8.4-DIT, and RISC-V Zkt! -/
+def negNonDitDivTrace (mobs : MicroArchObserver) (secret : BitVec 64) : List MicroArchEvent :=
+  mobs.observeOpcodeStep 0 .varLatDiv secret
+
+theorem neg_non_dit_div_leaks (isa : MicroArchDitIsa)
+    (ct : RALinkedCallee → MemAbiInitState → List CtLeakEvent) :
+    let mobs := mkHardwareDitObserver isa ct
+    mobs.ditAllowlist .varLatDiv = false ∧
+    mobs.ditAllowlist .varLatIdiv = false ∧
+    mobs.ditAllowlist .varLatRem = false ∧
+    negNonDitDivTrace mobs 1#64 ≠ negNonDitDivTrace mobs 0x7fffffffffffffff#64 ∧
+    ¬ MicroArchTraceNonInterference (negNonDitDivTrace mobs) := by
+  intro mobs
+  have h0 : negNonDitDivTrace mobs 1#64 =
+      [.pcFetch 0, .varLatTiming 0 .varLatDiv 1#64] := rfl
+  have h1 : negNonDitDivTrace mobs 0x7fffffffffffffff#64 =
+      [.pcFetch 0, .varLatTiming 0 .varLatDiv 0x7fffffffffffffff#64] := rfl
+  have hne : negNonDitDivTrace mobs 1#64 ≠ negNonDitDivTrace mobs 0x7fffffffffffffff#64 := by
+    rw [h0, h1]
+    intro heq
+    cases heq
+  exact ⟨rfl, rfl, rfl, hne, fun hni => hne (hni 1#64 0x7fffffffffffffff#64)⟩
+
 end NobleLeakageContract
 
 #print axioms NobleLeakageContract.observeTrace_full_eq_id
@@ -601,3 +923,10 @@ end NobleLeakageContract
 #print axioms NobleLeakageContract.neg_hostile_all_public_evasion_rejected_rfl
 #print axioms NobleLeakageContract.neg_differing_callee_trace_breaks_composition
 #print axioms NobleLeakageContract.neg_leaky_callee_witness_fails_contract
+#print axioms NobleLeakageContract.linkedInst_all_dit_allowed
+#print axioms NobleLeakageContract.mkHardwareDitObserver_dit_discipline
+#print axioms NobleLeakageContract.dit_ct_program_microarch_noninterference
+#print axioms NobleLeakageContract.dit_ct_composed_env_microarch_noninterference
+#print axioms NobleLeakageContract.neg_secret_indexed_cacheline_leaks
+#print axioms NobleLeakageContract.neg_secret_branch_pc_leaks
+#print axioms NobleLeakageContract.neg_non_dit_div_leaks
