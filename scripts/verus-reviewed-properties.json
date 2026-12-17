@@ -1142,6 +1142,14 @@
       "sha256": "2a5daf9f30ecfba3f74444f54b91be05976cedc9bd7a23261636369062d292f3",
       "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
     },
+    "lib::meta_audit_core::RUST_KW_CFG_ATTR": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RUST_KW_CFG_ATTR: [u8; 8] = [0x63, 0x66, 0x67, 0x5f, 0x61, 0x74, 0x74, 0x72];",
+      "sha256": "da37ba9f001850fac2d20a8c397906126aee7b049286a823e5fad4a4dfa71fdd",
+      "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
+    },
     "lib::meta_audit_core::RUST_KW_EXPECT": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -3012,6 +3020,14 @@
       ],
       "declaration": "pub const WASM_CORE_MAX_CTRL_DEPTH: usize = 128;",
       "sha256": "b854d5aebb3bcc203f542fb0a6b4e7cb6a6b3f48d0c962b33ac7db71481e9df3",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_interp_core.rs"
+    },
+    "lib::tcb_parsers::wasm_interp_core::WASM_CORE_MAX_EXPORTS": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const WASM_CORE_MAX_EXPORTS: usize = 64;",
+      "sha256": "0dc0fe7b7602d89093799eb327d328307655be7bda85026db01080a857cf61cc",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/wasm_interp_core.rs"
     },
     "lib::tcb_parsers::wasm_interp_core::WASM_CORE_MAX_FUNCS": {
@@ -6585,6 +6601,23 @@
       "signature": "pub proof fn lemma_env_wf_implies_axioms_and_unique( base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, exprs: Seq<CicExprNode>, env: Seq<CicDeclEntry>, cfg: CicEnvConfig, )",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
     },
+    "lib::lean_kernel_ind_core::driver::lemma_expr_closed_above_mono": {
+      "attributes": [],
+      "decreases": [
+        "f1,"
+      ],
+      "ensures": [
+        "spec_expr_closed_above(exprs, e, cutoff, f2),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "f1 <= f2, spec_expr_closed_above(exprs, e, cutoff, f1),"
+      ],
+      "sha256": "38a7f61c55e0b9532acf2307f8ca00ccec90562ccf89264ecf95bed65594d829",
+      "signature": "pub proof fn lemma_expr_closed_above_mono( exprs: Seq<CicExprNode>, e: u32, cutoff: u32, f1: nat, f2: nat, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
+    },
     "lib::lean_kernel_ind_core::driver::lemma_level_is_strict_prop_iff": {
       "attributes": [],
       "decreases": [],
@@ -6684,14 +6717,14 @@
     },
     "lib::lean_kernel_ind_core::driver::verify_export_delta_driver": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => spec_driver_limits_valid(limits) && spec_delta_non_shadowing_valid( base_closure_blake3@, delta_base_closure_blake3@, base_decl_count, delta_base_decl_count, sorted_base_decl_ids@, sorted_delta_decl_ids@, ) && spec_axiom_mask_permitted(base_permitted_axiom_mask) && spec_axiom_mask_permitted(receipt.permitted_axiom_mask) && spec_target_root_policy_ok(target_policy) && receipt.base_decl_count == base_decl_count && receipt.delta_checked_decls == delta_summaries@.len() && receipt.delta_checked_decls <= limits.max_decls && receipt.delta_checked_theorems <= receipt.delta_checked_decls && receipt.delta_checked_defs <= receipt.delta_checked_decls && receipt.steps_used == steps_used && receipt.steps_used <= limits.max_steps && receipt.delta_expr_nodes == delta_expr_nodes && receipt.delta_expr_nodes <= limits.max_expr_nodes && (receipt.total_expr_nodes as int) == (base_expr_nodes as int) + (delta_expr_nodes as int) && (forall|k: int| #![trigger delta_summaries@[k]] 0 <= k < delta_summaries@.len() ==> spec_verified_decl_summary_wf(delta_summaries@[k])), Err(_) => true, }, ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => spec_driver_limits_valid(limits) && spec_delta_non_shadowing_valid( base_closure_blake3@, delta_base_closure_blake3@, base_decl_count, delta_base_decl_count, sorted_base_decl_ids@, sorted_delta_decl_ids@, ) && spec_axiom_mask_permitted(base_permitted_axiom_mask) && spec_axiom_mask_permitted(receipt.permitted_axiom_mask) && spec_target_root_policy_ok(target_policy) && receipt.base_decl_count == base_decl_count && delta_summaries@.len() == sorted_delta_decl_ids@.len() && receipt.delta_checked_decls == delta_summaries@.len() && receipt.delta_checked_decls <= limits.max_decls && receipt.delta_checked_theorems <= receipt.delta_checked_decls && receipt.delta_checked_defs <= receipt.delta_checked_decls && receipt.steps_used == steps_used && receipt.steps_used <= limits.max_steps && receipt.delta_expr_nodes == delta_expr_nodes && receipt.delta_expr_nodes <= limits.max_expr_nodes && (receipt.total_expr_nodes as int) == (base_expr_nodes as int) + (delta_expr_nodes as int) && (forall|k: int| #![trigger delta_summaries@[k]] 0 <= k < delta_summaries@.len() ==> spec_verified_decl_summary_wf(delta_summaries@[k])) && (forall|i: int, j: int| #![trigger delta_summaries@[i], delta_summaries@[j]] 0 <= i < j < delta_summaries@.len() ==> delta_summaries@[i].name != delta_summaries@[j].name) && (forall|i: int| #![trigger delta_summaries@[i]] 0 <= i < delta_summaries@.len() ==> spec_delta_id_in_seq(sorted_delta_decl_ids@, delta_summaries@[i].name)) && (forall|k: int| #![trigger sorted_delta_decl_ids@[k]] 0 <= k < sorted_delta_decl_ids@.len() ==> spec_delta_name_in_summaries( delta_summaries@, delta_summaries@.len() as int, sorted_delta_decl_ids@[k], )), Err(_) => true, }, ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "9d934608d9bf7aad41555bb68e92cead29acdfdbc76c0149c4427ce6975eddd4",
+      "sha256": "03d6833f1d0822b21734cb237d2406419936de0848016e225090c3b12dd48192",
       "signature": "pub fn verify_export_delta_driver( base_closure_blake3: &[u8; 32], delta_base_closure_blake3: &[u8; 32], base_decl_count: u64, delta_base_decl_count: u64, sorted_base_decl_ids: &[u32], sorted_delta_decl_ids: &[u32], base_permitted_axiom_mask: u8, delta_summaries: &[VerifiedDeclSummary], target_policy: TargetRootPolicy, limits: DriverLimits, steps_used: u64, base_expr_nodes: usize, delta_expr_nodes: usize, ) -> Result<VerifiedDeltaReceipt, DriverCoreError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
     },
@@ -7402,14 +7435,14 @@
     },
     "lib::lean_kernel_whnf_core::verify_def_eq_trace_fuel_bounded": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_level_dag_wf(base_levels@, delta_levels@), ensures fuel == 0u32 ==> res == Err(WhnfCoreError::FuelExhausted), res == Ok(true) ==> spec_def_eq_trace_accepts( base_levels@, delta_levels@, lhs, rhs, steps@, idx as int, fuel as nat, ), res == Ok(true) ==> forall|spec_def_eq: spec_fn(u32, u32) -> bool| #![trigger spec_def_eq(lhs, rhs)] (spec_def_eq_is_equivalence(spec_def_eq) && (forall|k: int, cur_l: u32, cur_r: u32| #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])] (idx as int) <= k < steps@.len() ==> spec_step_evidence_sound( spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k], ))) ==> spec_def_eq(lhs, rhs), decreases fuel, ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_level_dag_wf(base_levels@, delta_levels@), ensures fuel == 0u32 ==> res == Err(WhnfCoreError::FuelExhausted), res == Ok(true) ==> spec_def_eq_trace_accepts( base_levels@, delta_levels@, lhs, rhs, steps@, idx as int, fuel as nat, ), res == Ok(true) ==> forall|spec_def_eq: spec_fn(u32, u32) -> bool| #![trigger spec_def_eq(lhs, rhs)] (spec_def_eq_is_equivalence(spec_def_eq) && spec_trace_steps_sound( spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@, idx as int, )) ==> spec_def_eq(lhs, rhs), decreases fuel, ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "fe1ecbc77adf13fe1706db408ef1df949af8afcad897bf222c2f33daf9793cdf",
+      "sha256": "3898769fef114a23b5168eab2083c77b6d1855253cb8844a0df48bff5dc55b8b",
       "signature": "pub fn verify_def_eq_trace_fuel_bounded( base_levels: &[LevelNode], delta_levels: &[LevelNode], lhs: u32, rhs: u32, steps: &[DefEqStepEvidence], idx: usize, fuel: u32, ) -> Result<bool, WhnfCoreError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
     },
@@ -10977,14 +11010,14 @@
     },
     "lib::tcb_parsers::nssa_parser_core::classify_nssa_line": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec( requires lo < hi && hi <= bytes@.len(), ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires lo < hi && hi <= bytes@.len(), ensures bytes@[lo as int] == 0x40u8 ==> res == NssaLineKind::Directive, (bytes@[lo as int] == 0x7du8 && lo + 1 == hi) ==> res == NssaLineKind::CloseBrace, (res == NssaLineKind::ElseOpen || res == NssaLineKind::ElseIfOpen) ==> bytes@[lo as int] == 0x7du8, ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "9e34478dc29b0a4cc983100fd291c30edd5ce76eb8ca67ecef8d0a64219dd443",
+      "sha256": "382eb04c40b2640b4ceb236359c526709aa3c1132d5c6288e01c3705140f32bb",
       "signature": "pub fn classify_nssa_line(bytes: &[u8], lo: usize, hi: usize) -> NssaLineKind",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
     },
@@ -11097,14 +11130,14 @@
     },
     "lib::tcb_parsers::nssa_parser_core::validate_nssa_source_structure": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(line_count) => bytes@.len() <= NSSA_PARSER_MAX_SOURCE_BYTES && line_count >= 2, Err(_) => true, } ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures bytes@.len() > NSSA_PARSER_MAX_SOURCE_BYTES ==> res == Err::<usize, NssaParserCoreError>(NssaParserCoreError::SourceTooLarge), bytes@.len() == 0 ==> res == Err::<usize, NssaParserCoreError>(NssaParserCoreError::UnclosedBlock), match res { Ok(line_count) => bytes@.len() > 0 && bytes@.len() <= NSSA_PARSER_MAX_SOURCE_BYTES && line_count >= 3, Err(_) => true, } ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "dd011397ec1bd95b5c09e79541b34f63943c5d44d206c578316bfd627151bf85",
+      "sha256": "45396e753235c4895a44404725a0368b23160d12689874ab484ae9ffa79cbe17",
       "signature": "pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
     },
@@ -11569,14 +11602,14 @@
     },
     "lib::tcb_parsers::strict_json_core::validate_strict_json_document": {
       "attributes": [
-        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires max_depth <= STRICT_JSON_MAX_DEPTH, ensures match res { Ok(()) => bytes@.len() > 0, Err(_) => true, } ))]"
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires max_depth <= STRICT_JSON_MAX_DEPTH, ensures bytes@.len() == 0 ==> res == Err(StrictJsonCoreError::UnexpectedEof), (forall|k: int| 0 <= k < bytes@.len() ==> spec_is_json_ws(#[trigger] bytes@[k])) ==> res == Err(StrictJsonCoreError::UnexpectedEof), match res { Ok(()) => bytes@.len() > 0 && exists|k: int| 0 <= k < bytes@.len() && !spec_is_json_ws(bytes@[k]), Err(_) => true, } ))]"
       ],
       "decreases": [],
       "ensures": [],
       "invariant": [],
       "recommends": [],
       "requires": [],
-      "sha256": "17bd04d188adcb6e83f84a49d325b4abd44e9778b89040c2128d62edbf5a0a26",
+      "sha256": "251512da3745ac1d8b50b38384c496b3a7700da2c1a263121ece7df760d23e85",
       "signature": "pub fn validate_strict_json_document( bytes: &[u8], max_depth: usize, ) -> Result<(), StrictJsonCoreError>",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/strict_json_core.rs"
     },
@@ -13755,8 +13788,8 @@
     },
     "lib::lean_kernel_ind_core::driver::spec_cic_has_type_in": {
       "attributes": [],
-      "definition": "pub open spec fn spec_cic_has_type_in( height: nat, base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, exprs: Seq<CicExprNode>, env: Seq<CicDeclEntry>, cfg: CicEnvConfig, ctx: Seq<u32>, e: u32, ty: u32, ) -> bool decreases height, { if (e as int) >= exprs.len() || (ty as int) >= exprs.len() || height == 0nat { false } else { let h = (height - 1) as nat; let node = exprs[e as int]; match node.kind { CicExprKind::BVar => (node.a as int) < ctx.len() && ty == ctx[node.a as int], CicExprKind::Sort => { let tn = exprs[ty as int]; tn.kind == CicExprKind::Sort && (node.a as int) < spec_layered_len(base_levels, delta_levels) && (tn.a as int) < spec_layered_len(base_levels, delta_levels) && forall|val: spec_fn(u32) -> nat| #![trigger spec_eval_level(base_levels, delta_levels, tn.a as int, val)] spec_eval_level(base_levels, delta_levels, tn.a as int, val) == spec_eval_level(base_levels, delta_levels, node.a as int, val) + 1nat } CicExprKind::Const => match spec_env_lookup(env, node.a) { Some(d) => node.b == d.level_params_len && (node.b == 0u32 ==> ty == d.type_expr) && (node.b > 0u32 ==> ty == node.c), None => false, }, CicExprKind::App => { exists|f_ty: u32, a_ty: u32, dom_sort: u32| #![trigger exprs[f_ty as int], spec_def_eq_at(height, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a), exprs[dom_sort as int] ] (f_ty as int) < exprs.len() && (a_ty as int) < exprs.len() && exprs[f_ty as int].kind == CicExprKind::ForallE && (dom_sort as int) < exprs.len() && exprs[dom_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, f_ty, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.b, a_ty, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, exprs[f_ty as int].a, dom_sort, ) && spec_def_eq_at( height, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a, ) && ty == node.c } CicExprKind::Lam => { ty == node.c && exprs[ty as int].kind == CicExprKind::ForallE && exprs[ty as int].a == node.a && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, seq![node.a].add(ctx), node.b, exprs[ty as int].b, ) && exists|dom_sort: u32| #![trigger exprs[dom_sort as int]] (dom_sort as int) < exprs.len() && exprs[dom_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, dom_sort, ) } CicExprKind::ForallE => { exists|u_sort: u32, v_sort: u32| #![trigger exprs[u_sort as int], exprs[v_sort as int]] (u_sort as int) < exprs.len() && (v_sort as int) < exprs.len() && exprs[u_sort as int].kind == CicExprKind::Sort && exprs[v_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, u_sort, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, seq![node.a].add(ctx), node.b, v_sort, ) && ty == node.c && exprs[ty as int].kind == CicExprKind::Sort } CicExprKind::LetE => { exists|ty_sort: u32, val_ty: u32| #![trigger exprs[ty_sort as int], spec_def_eq_at(height, base_levels, delta_levels, exprs, val_ty, node.a) ] (ty_sort as int) < exprs.len() && (val_ty as int) < exprs.len() && exprs[ty_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, ty_sort, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.b, val_ty, ) && spec_def_eq_at( height, base_levels, delta_levels, exprs, val_ty, node.a, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, seq![node.a].add(ctx), node.c, ty, ) } CicExprKind::LitNat => cfg.nat_pinned && spec_env_has_name(env, cfg.nat_name) && ty == cfg.nat_const_expr, CicExprKind::LitStr => cfg.string_pinned && spec_env_has_name(env, cfg.string_name) && ty == cfg.string_const_expr, CicExprKind::Proj => false, } } }",
-      "sha256": "2cbcf5b099fa4ec0f589fb548ded70a3530dcb8ea17ecf64578d9abfc21c4f7e",
+      "definition": "pub open spec fn spec_cic_has_type_in( height: nat, base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, exprs: Seq<CicExprNode>, env: Seq<CicDeclEntry>, cfg: CicEnvConfig, ctx: Seq<u32>, e: u32, ty: u32, ) -> bool decreases height, { if (e as int) >= exprs.len() || (ty as int) >= exprs.len() || height == 0nat { false } else { let h = (height - 1) as nat; let node = exprs[e as int]; match node.kind { CicExprKind::BVar => (node.a as int) < ctx.len() && ty == ctx[node.a as int], CicExprKind::Sort => { let tn = exprs[ty as int]; tn.kind == CicExprKind::Sort && (node.a as int) < spec_layered_len(base_levels, delta_levels) && (tn.a as int) < spec_layered_len(base_levels, delta_levels) && forall|val: spec_fn(u32) -> nat| #![trigger spec_eval_level(base_levels, delta_levels, tn.a as int, val)] spec_eval_level(base_levels, delta_levels, tn.a as int, val) == spec_eval_level(base_levels, delta_levels, node.a as int, val) + 1nat } CicExprKind::Const => match spec_env_lookup(env, node.a) { Some(d) => node.b == 0u32 && d.level_params_len == 0u32 && ty == d.type_expr, None => false, }, CicExprKind::App => { exists|f_ty: u32, a_ty: u32, dom_sort: u32| #![trigger exprs[f_ty as int], spec_def_eq_at(height, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a), exprs[dom_sort as int] ] (f_ty as int) < exprs.len() && (a_ty as int) < exprs.len() && exprs[f_ty as int].kind == CicExprKind::ForallE && (dom_sort as int) < exprs.len() && exprs[dom_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, f_ty, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.b, a_ty, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, exprs[f_ty as int].a, dom_sort, ) && spec_def_eq_at( height, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a, ) && spec_expr_closed_above(exprs, exprs[f_ty as int].b, 0u32, height) && node.c == exprs[f_ty as int].b && ty == exprs[f_ty as int].b } CicExprKind::Lam => { ty == node.c && exprs[ty as int].kind == CicExprKind::ForallE && exprs[ty as int].a == node.a && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, seq![node.a].add(ctx), node.b, exprs[ty as int].b, ) && exists|dom_sort: u32| #![trigger exprs[dom_sort as int]] (dom_sort as int) < exprs.len() && exprs[dom_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, dom_sort, ) } CicExprKind::ForallE => { exists|u_sort: u32, v_sort: u32| #![trigger exprs[u_sort as int], exprs[v_sort as int]] (u_sort as int) < exprs.len() && (v_sort as int) < exprs.len() && exprs[u_sort as int].kind == CicExprKind::Sort && exprs[v_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, u_sort, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, seq![node.a].add(ctx), node.b, v_sort, ) && ty == node.c && exprs[ty as int].kind == CicExprKind::Sort && spec_level_is_imax( base_levels, delta_levels, exprs[u_sort as int].a, exprs[v_sort as int].a, exprs[ty as int].a, ) } CicExprKind::LetE => { exists|ty_sort: u32, val_ty: u32| #![trigger exprs[ty_sort as int], spec_def_eq_at(height, base_levels, delta_levels, exprs, val_ty, node.a) ] (ty_sort as int) < exprs.len() && (val_ty as int) < exprs.len() && exprs[ty_sort as int].kind == CicExprKind::Sort && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, ty_sort, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, ctx, node.b, val_ty, ) && spec_def_eq_at( height, base_levels, delta_levels, exprs, val_ty, node.a, ) && spec_cic_has_type_in( h, base_levels, delta_levels, exprs, env, cfg, seq![node.a].add(ctx), node.c, ty, ) } CicExprKind::LitNat => cfg.nat_pinned && spec_env_has_name(env, cfg.nat_name) && ty == cfg.nat_const_expr, CicExprKind::LitStr => cfg.string_pinned && spec_env_has_name(env, cfg.string_name) && ty == cfg.string_const_expr, CicExprKind::Proj => false, } } }",
+      "sha256": "2c964b2871b397f03724083cb413cd7c9ff77a3ab2da6788a4f6d627377aeb0c",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
     },
     "lib::lean_kernel_ind_core::driver::spec_decl_permitted_axiom": {
@@ -13771,6 +13804,18 @@
       ],
       "definition": "pub open spec fn spec_def_eq_at( height: nat, base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, exprs: Seq<CicExprNode>, e1: u32, e2: u32, ) -> bool { spec_cic_def_eq_in(height, base_levels, delta_levels, exprs, e1, e2) }",
       "sha256": "313543b7f66e2b3d4d0db1f6fedf1389c83d00d4989652a716974ff3c736dd82",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
+    },
+    "lib::lean_kernel_ind_core::driver::spec_delta_id_in_seq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_delta_id_in_seq(slice: Seq<u32>, needle: u32) -> bool { exists|k: int| #![trigger slice[k]] 0 <= k < slice.len() && slice[k] == needle }",
+      "sha256": "5038e9b9caf5e73539cfb38143918b3399618eb748ee780263c3c07e3e47ebd2",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
+    },
+    "lib::lean_kernel_ind_core::driver::spec_delta_name_in_summaries": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_delta_name_in_summaries( summaries: Seq<VerifiedDeclSummary>, prefix_len: int, needle: u32, ) -> bool { exists|k: int| #![trigger summaries[k]] 0 <= k < prefix_len && summaries[k].name == needle }",
+      "sha256": "62436e33bf3e75cf41c3608d6d642e8fcd625dfdb2cf38e310543a157823babf",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
     },
     "lib::lean_kernel_ind_core::driver::spec_delta_no_shadow": {
@@ -13815,10 +13860,22 @@
       "sha256": "417d2f6ac6870e009c135ac5bdb5590f024c0d98b3fe17c95db54644ee53f959",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
     },
+    "lib::lean_kernel_ind_core::driver::spec_expr_closed_above": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_expr_closed_above( exprs: Seq<CicExprNode>, e: u32, cutoff: u32, fuel: nat, ) -> bool decreases fuel, { if (e as int) >= exprs.len() || fuel == 0nat { false } else { let f = (fuel - 1) as nat; let node = exprs[e as int]; match node.kind { CicExprKind::BVar => node.a < cutoff, CicExprKind::Sort | CicExprKind::Const | CicExprKind::LitNat | CicExprKind::LitStr => true, CicExprKind::App => spec_expr_closed_above(exprs, node.a, cutoff, f) && spec_expr_closed_above(exprs, node.b, cutoff, f), CicExprKind::Lam | CicExprKind::ForallE => cutoff < u32::MAX && spec_expr_closed_above(exprs, node.a, cutoff, f) && spec_expr_closed_above(exprs, node.b, (cutoff + 1u32) as u32, f), CicExprKind::LetE => cutoff < u32::MAX && spec_expr_closed_above(exprs, node.a, cutoff, f) && spec_expr_closed_above(exprs, node.b, cutoff, f) && spec_expr_closed_above(exprs, node.c, (cutoff + 1u32) as u32, f), CicExprKind::Proj => spec_expr_closed_above(exprs, node.c, cutoff, f), } } }",
+      "sha256": "e5cd14cfb426fbdb18b4b8f969b84c82f35e204a2b35c4d0c0746da1bcb56566",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
+    },
     "lib::lean_kernel_ind_core::driver::spec_is_valid_struct_proj_target_env": {
       "attributes": [],
       "definition": "pub open spec fn spec_is_valid_struct_proj_target_env( env: Seq<CicDeclEntry>, type_name: u32, ) -> bool { match spec_env_lookup(env, type_name) { Some(d) => d.kind == DriverDeclKind::Ind && d.is_struct_proj_target, None => false, } }",
       "sha256": "2d95c77a62837d4daf5daa8add4d00f3962b9ba5850e455a624aeb82666abb11",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
+    },
+    "lib::lean_kernel_ind_core::driver::spec_level_is_imax": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_level_is_imax( base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, u: u32, v: u32, out: u32, ) -> bool { (u as int) < spec_layered_len(base_levels, delta_levels) && (v as int) < spec_layered_len(base_levels, delta_levels) && (out as int) < spec_layered_len(base_levels, delta_levels) && forall|val: spec_fn(u32) -> nat| #![trigger spec_eval_level(base_levels, delta_levels, out as int, val)] { let uv = spec_eval_level(base_levels, delta_levels, u as int, val); let vv = spec_eval_level(base_levels, delta_levels, v as int, val); spec_eval_level(base_levels, delta_levels, out as int, val) == if vv == 0nat { 0nat } else if uv >= vv { uv } else { vv } } }",
+      "sha256": "7ef4e66a9f448c486468a5aec54b0f774d0acef63516f69ff357890857fd21c2",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_driver_core.rs"
     },
     "lib::lean_kernel_ind_core::driver::spec_level_is_strict_prop": {
@@ -14111,6 +14168,12 @@
       "sha256": "227ed19751d1dd7d7368a94a735d6ce5c16d089aa80e0eebe6aafde428e04756",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
     },
+    "lib::lean_kernel_whnf_core::spec_trace_steps_sound": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_trace_steps_sound( spec_def_eq: spec_fn(u32, u32) -> bool, base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, lhs: u32, rhs: u32, steps: Seq<DefEqStepEvidence>, idx: int, ) -> bool decreases (if idx < steps.len() { steps.len() - idx } else { 0 }), { if lhs == rhs || idx < 0 || idx >= steps.len() { true } else { let step = steps[idx]; spec_step_evidence_sound(spec_def_eq, base_levels, delta_levels, lhs, rhs, step) && match step { DefEqStepEvidence::Refl => true, DefEqStepEvidence::WhnfLeft { next_lhs, rule: _ } => spec_trace_steps_sound( spec_def_eq, base_levels, delta_levels, next_lhs, rhs, steps, idx + 1, ), DefEqStepEvidence::WhnfRight { next_rhs, rule: _ } => spec_trace_steps_sound( spec_def_eq, base_levels, delta_levels, lhs, next_rhs, steps, idx + 1, ), DefEqStepEvidence::ProofIrrel { t_ty, s_ty, sort_level: _ } => spec_trace_steps_sound( spec_def_eq, base_levels, delta_levels, t_ty, s_ty, steps, idx + 1, ), DefEqStepEvidence::EtaEquiv { next_lhs, next_rhs } => spec_trace_steps_sound( spec_def_eq, base_levels, delta_levels, next_lhs, next_rhs, steps, idx + 1, ), } } }",
+      "sha256": "9e9d2bce2e41631b2353a15360ef724387105ffc646e0b347cdcbefdf24e57cf",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
     "lib::linear_ring::spec_count_owner": {
       "attributes": [],
       "definition": "pub open spec fn spec_count_owner(slots: Seq<RingDescriptor>, who: SlotOwner) -> nat decreases slots.len(), { if slots.len() == 0 { 0nat } else { spec_count_owner(slots.drop_last(), who) + spec_owner_match(slots.last().owner, who) } }",
@@ -14341,8 +14404,8 @@
     },
     "lib::meta_audit_core::spec_match_rust_attr_allow_expect": {
       "attributes": [],
-      "definition": "pub open spec fn spec_match_rust_attr_allow_expect(src: Seq<u8>, pos: int) -> Option<(RustForbiddenToken, int)> { if pos < 0 || pos >= src.len() || src[pos] != 0x23u8 { None } else { let p0 = spec_skip_ws(src, pos + 1); let p1 = if p0 < src.len() && src[p0] == 0x21u8 { spec_skip_ws(src, p0 + 1) } else { p0 }; if p1 < src.len() && src[p1] == 0x5bu8 { let p2 = spec_skip_ws(src, p1 + 1); let w_end = spec_rust_ident_end(src, p2); if spec_slice_matches_bytes(src, p2, w_end, RUST_KW_ALLOW@) { Some((RustForbiddenToken::AllowAttr, w_end - pos)) } else if spec_slice_matches_bytes(src, p2, w_end, RUST_KW_EXPECT@) { Some((RustForbiddenToken::ExpectAttr, w_end - pos)) } else { None } } else { None } } }",
-      "sha256": "c3023c6516b84d6728f3ce1b4f597ea9de1a3e753f7b029ba6fb4415bf454d6e",
+      "definition": "pub open spec fn spec_match_rust_attr_allow_expect(src: Seq<u8>, pos: int) -> Option<(RustForbiddenToken, int)> { if pos < 0 || pos >= src.len() || src[pos] != 0x23u8 { None } else { let p0 = spec_skip_ws(src, pos + 1); let p1 = if p0 < src.len() && src[p0] == 0x21u8 { spec_skip_ws(src, p0 + 1) } else { p0 }; if p1 < src.len() && src[p1] == 0x5bu8 { let p2 = spec_skip_ws(src, p1 + 1); let id_start = spec_skip_raw_ident_prefix(src, p2); let w_end = spec_rust_ident_end(src, id_start); if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_ALLOW@) { Some((RustForbiddenToken::AllowAttr, w_end - pos)) } else if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_EXPECT@) { Some((RustForbiddenToken::ExpectAttr, w_end - pos)) } else if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_CFG_ATTR@) { let p3 = spec_skip_ws(src, w_end); if p3 < src.len() && src[p3] == 0x28u8 { match spec_scan_cfg_attr_args(src, p3 + 1, 1nat) { Some((tok, end_pos)) => Some((tok, end_pos - pos)), None => None, } } else { None } } else { None } } else { None } } }",
+      "sha256": "50a1689bee219a93e593c32b12f67442ad6a3c85f10cd1a76fcc17f4c9f64785",
       "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
     },
     "lib::meta_audit_core::spec_match_rust_char_literal": {
@@ -14353,8 +14416,8 @@
     },
     "lib::meta_audit_core::spec_match_rust_compound_ident": {
       "attributes": [],
-      "definition": "pub open spec fn spec_match_rust_compound_ident(src: Seq<u8>, pos: int, end_pos: int) -> Option<(RustForbiddenToken, int)> { if spec_slice_matches_bytes(src, pos, end_pos, RUST_KW_VERIFIER@) { let p1 = spec_skip_ws(src, end_pos); if p1 + 1 < src.len() && src[p1] == 0x3au8 && src[p1 + 1] == 0x3au8 { let p2 = spec_skip_ws(src, p1 + 2); let w2_end = spec_rust_ident_end(src, p2); if spec_slice_matches_bytes(src, p2, w2_end, RUST_KW_AXIOM@) { Some((RustForbiddenToken::VerifierAxiom, w2_end - pos)) } else { None } } else { None } } else if spec_slice_matches_bytes(src, pos, end_pos, RUST_KW_AXIOM@) { let p1 = spec_skip_ws(src, end_pos); if p1 > end_pos { let w1_end = spec_rust_ident_end(src, p1); if spec_slice_matches_bytes(src, p1, w1_end, RUST_KW_FN@) { Some((RustForbiddenToken::AxiomFn, w1_end - pos)) } else if spec_slice_matches_bytes(src, p1, w1_end, RUST_KW_PROOF@) || spec_slice_matches_bytes(src, p1, w1_end, RUST_KW_BROADCAST@) { let p2 = spec_skip_ws(src, w1_end); if p2 > w1_end { let w2_end = spec_rust_ident_end(src, p2); if spec_slice_matches_bytes(src, p2, w2_end, RUST_KW_FN@) { Some((RustForbiddenToken::AxiomFn, w2_end - pos)) } else { None } } else { None } } else { None } } else { None } } else { None } }",
-      "sha256": "8c92d48b52a34d3d4b91fecfdcf8b75feeda468c62d97c89c7f645d0c00b4626",
+      "definition": "pub open spec fn spec_match_rust_compound_ident(src: Seq<u8>, pos: int, end_pos: int) -> Option<(RustForbiddenToken, int)> { if spec_slice_matches_bytes(src, pos, end_pos, RUST_KW_VERIFIER@) { let p1 = spec_skip_ws(src, end_pos); if p1 + 1 < src.len() && src[p1] == 0x3au8 && src[p1 + 1] == 0x3au8 { let p2 = spec_skip_ws(src, p1 + 2); let id2 = spec_skip_raw_ident_prefix(src, p2); let w2_end = spec_rust_ident_end(src, id2); if spec_slice_matches_bytes(src, id2, w2_end, RUST_KW_AXIOM@) { Some((RustForbiddenToken::VerifierAxiom, w2_end - pos)) } else { None } } else { None } } else if spec_slice_matches_bytes(src, pos, end_pos, RUST_KW_AXIOM@) { let p1 = spec_skip_ws(src, end_pos); if p1 > end_pos { let w1_end = spec_rust_ident_end(src, p1); if spec_slice_matches_bytes(src, p1, w1_end, RUST_KW_FN@) { Some((RustForbiddenToken::AxiomFn, w1_end - pos)) } else if spec_slice_matches_bytes(src, p1, w1_end, RUST_KW_PROOF@) || spec_slice_matches_bytes(src, p1, w1_end, RUST_KW_BROADCAST@) { let p2 = spec_skip_ws(src, w1_end); if p2 > w1_end { let w2_end = spec_rust_ident_end(src, p2); if spec_slice_matches_bytes(src, p2, w2_end, RUST_KW_FN@) { Some((RustForbiddenToken::AxiomFn, w2_end - pos)) } else { Some((RustForbiddenToken::VerifierAxiom, end_pos - pos)) } } else { Some((RustForbiddenToken::VerifierAxiom, end_pos - pos)) } } else { Some((RustForbiddenToken::VerifierAxiom, end_pos - pos)) } } else { Some((RustForbiddenToken::VerifierAxiom, end_pos - pos)) } } else { None } }",
+      "sha256": "68884793e00e072341587835ecf5b94d55fb7b1f39d03cded503ac4d84c39722",
       "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
     },
     "lib::meta_audit_core::spec_match_rust_raw_string": {
@@ -14383,8 +14446,14 @@
     },
     "lib::meta_audit_core::spec_rust_scan": {
       "attributes": [],
-      "definition": "pub open spec fn spec_rust_scan(src: Seq<u8>, pos: int) -> Result<(), RustAuditError> decreases src.len() - pos, { if pos < 0 || pos >= src.len() { Ok(()) } else if pos + 1 < src.len() && src[pos] == 0x2fu8 && src[pos + 1] == 0x2fu8 { let next_pos = spec_skip_to_newline(src, pos + 2); if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { Ok(()) } } else if pos + 1 < src.len() && src[pos] == 0x2fu8 && src[pos + 1] == 0x2au8 { match spec_skip_nested_block(src, pos + 2, 1, 0x2fu8, 0x2au8, 0x2au8, 0x2fu8) { Some(next_pos) => { if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { Err(RustAuditError::UnclosedBlockComment { offset: pos as usize }) } }, None => Err(RustAuditError::UnclosedBlockComment { offset: pos as usize }), } } else { match spec_match_rust_raw_string(src, pos) { RawStringMatch::Closed(next_pos) => { if (next_pos as int) > pos && (next_pos as int) <= src.len() { spec_rust_scan(src, next_pos as int) } else { Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }) } }, RawStringMatch::Unclosed => { Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }) }, RawStringMatch::NotRawString => { if src[pos] == 0x22u8 { match spec_skip_quoted_string(src, pos + 1) { Some(next_pos) => { if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }) } }, None => Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }), } } else if src[pos] == 0x27u8 { match spec_match_rust_char_literal(src, pos) { Some(next_pos) => { if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { spec_rust_scan(src, pos + 1) } }, None => spec_rust_scan(src, pos + 1), } } else if src[pos] == 0x23u8 { match spec_match_rust_attr_allow_expect(src, pos) { Some((tok, tok_len)) => Err(RustAuditError::ForbiddenToken { token: tok, offset: pos as usize, len: tok_len as usize, }), None => spec_rust_scan(src, pos + 1), } } else if spec_is_ident_start(src[pos]) { let end_pos = spec_rust_ident_end(src, pos); match spec_classify_rust_word(src, pos, end_pos) { Some(tok) => Err(RustAuditError::ForbiddenToken { token: tok, offset: pos as usize, len: (end_pos - pos) as usize, }), None => match spec_match_rust_compound_ident(src, pos, end_pos) { Some((tok, tok_len)) => Err(RustAuditError::ForbiddenToken { token: tok, offset: pos as usize, len: tok_len as usize, }), None => { if end_pos > pos && end_pos <= src.len() { spec_rust_scan(src, end_pos) } else { Ok(()) } }, }, } } else { spec_rust_scan(src, pos + 1) } }, } } }",
-      "sha256": "59ef6561c68f282e329257dc9aceb2fc6f6c37e112b80a050e618b7563d611f7",
+      "definition": "pub open spec fn spec_rust_scan(src: Seq<u8>, pos: int) -> Result<(), RustAuditError> decreases src.len() - pos, { if pos < 0 || pos >= src.len() { Ok(()) } else if pos + 1 < src.len() && src[pos] == 0x2fu8 && src[pos + 1] == 0x2fu8 { let next_pos = spec_skip_to_newline(src, pos + 2); if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { Ok(()) } } else if pos + 1 < src.len() && src[pos] == 0x2fu8 && src[pos + 1] == 0x2au8 { match spec_skip_nested_block(src, pos + 2, 1, 0x2fu8, 0x2au8, 0x2au8, 0x2fu8) { Some(next_pos) => { if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { Err(RustAuditError::UnclosedBlockComment { offset: pos as usize }) } }, None => Err(RustAuditError::UnclosedBlockComment { offset: pos as usize }), } } else { match spec_match_rust_raw_string(src, pos) { RawStringMatch::Closed(next_pos) => { if (next_pos as int) > pos && (next_pos as int) <= src.len() { spec_rust_scan(src, next_pos as int) } else { Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }) } }, RawStringMatch::Unclosed => { Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }) }, RawStringMatch::NotRawString => { if src[pos] == 0x22u8 { match spec_skip_quoted_string(src, pos + 1) { Some(next_pos) => { if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }) } }, None => Err(RustAuditError::UnclosedStringLiteral { offset: pos as usize }), } } else if src[pos] == 0x27u8 { match spec_match_rust_char_literal(src, pos) { Some(next_pos) => { if next_pos > pos && next_pos <= src.len() { spec_rust_scan(src, next_pos) } else { spec_rust_scan(src, pos + 1) } }, None => spec_rust_scan(src, pos + 1), } } else if src[pos] == 0x23u8 { match spec_match_rust_attr_allow_expect(src, pos) { Some((tok, tok_len)) => Err(RustAuditError::ForbiddenToken { token: tok, offset: pos as usize, len: tok_len as usize, }), None => spec_rust_scan(src, pos + 1), } } else if spec_is_ident_start(src[pos]) { let id_start = spec_skip_raw_ident_prefix(src, pos); let end_pos = spec_rust_ident_end(src, id_start); match spec_classify_rust_word(src, id_start, end_pos) { Some(tok) => Err(RustAuditError::ForbiddenToken { token: tok, offset: pos as usize, len: (end_pos - pos) as usize, }), None => match spec_match_rust_compound_ident(src, id_start, end_pos) { Some((tok, tok_len)) => Err(RustAuditError::ForbiddenToken { token: tok, offset: pos as usize, len: ((id_start - pos) + tok_len) as usize, }), None => { if end_pos > pos && end_pos <= src.len() { spec_rust_scan(src, end_pos) } else { Ok(()) } }, }, } } else { spec_rust_scan(src, pos + 1) } }, } } }",
+      "sha256": "33cfcc281a7adb4c8706606b527b75d05e94f88b65d4b88de48c76bc21f5a8df",
+      "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
+    },
+    "lib::meta_audit_core::spec_scan_cfg_attr_args": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_scan_cfg_attr_args( src: Seq<u8>, pos: int, depth: nat, ) -> Option<(RustForbiddenToken, int)> decreases src.len() - pos, { if pos < 0 || pos >= src.len() || depth == 0nat { None } else if src[pos] == 0x28u8 { spec_scan_cfg_attr_args(src, pos + 1, depth + 1nat) } else if src[pos] == 0x29u8 { if depth == 1nat { None } else { spec_scan_cfg_attr_args(src, pos + 1, (depth - 1) as nat) } } else if src[pos] == 0x2cu8 { let p = spec_skip_ws(src, pos + 1); let id_start = spec_skip_raw_ident_prefix(src, p); let w_end = spec_rust_ident_end(src, id_start); if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_ALLOW@) { Some((RustForbiddenToken::AllowAttr, w_end)) } else if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_EXPECT@) { Some((RustForbiddenToken::ExpectAttr, w_end)) } else { spec_scan_cfg_attr_args(src, pos + 1, depth) } } else { spec_scan_cfg_attr_args(src, pos + 1, depth) } }",
+      "sha256": "2896ee74341e154aa1b492334387786fde68be0ae452862492e891137ffb4567",
       "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
     },
     "lib::meta_audit_core::spec_skip_nested_block": {
@@ -14397,6 +14466,12 @@
       "attributes": [],
       "definition": "pub open spec fn spec_skip_quoted_string(src: Seq<u8>, pos: int) -> Option<int> decreases src.len() - pos, { if pos < 0 || pos >= src.len() { None } else if src[pos] == 0x5cu8 { if pos + 1 < src.len() { spec_skip_quoted_string(src, pos + 2) } else { None } } else if src[pos] == 0x22u8 { Some(pos + 1) } else { spec_skip_quoted_string(src, pos + 1) } }",
       "sha256": "e98cacd3be7f8d984c09263c4d94b47bb1290d70074f084116aba98d5c66aca0",
+      "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
+    },
+    "lib::meta_audit_core::spec_skip_raw_ident_prefix": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_skip_raw_ident_prefix(src: Seq<u8>, pos: int) -> int { if 0 <= pos && pos + 2 < src.len() && src[pos] == 0x72u8 && src[pos + 1] == 0x23u8 && spec_is_ident_start(src[pos + 2]) { pos + 2 } else { pos } }",
+      "sha256": "84fa6ca75941c50eaeabf0d908770388ca1ef123a4390697a1a01ff6912d3dd1",
       "source": "crates/noble-pcc-elf-core/src/meta_audit_core.rs"
     },
     "lib::meta_audit_core::spec_skip_rust_unicode_escape": {
@@ -15723,6 +15798,12 @@
       "attributes": [],
       "definition": "pub open spec fn spec_is_var_body_byte(b: u8) -> bool { spec_is_ident_cont(b) || b == 0x2eu8 }",
       "sha256": "57b06279a05dc447c7189e194913e1306a154e53a0fde562b66633061e21c137",
+      "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
+    },
+    "lib::tcb_parsers::nssa_parser_core::spec_sum_usize": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_sum_usize(arr: Seq<usize>, n: int) -> nat decreases (if n > 0 { n as nat } else { 0nat }), { if n <= 0 { 0nat } else { spec_sum_usize(arr, n - 1) + (arr[n - 1] as nat) } }",
+      "sha256": "1f5e25c01d6963c56d8578e86aa150cb619fd581e3c037ee756fbc5a1817f46a",
       "source": "crates/noble-pcc-elf-core/src/tcb_parsers/nssa_parser_core.rs"
     },
     "lib::tcb_parsers::release_checker_core::spec_bytes_eq": {

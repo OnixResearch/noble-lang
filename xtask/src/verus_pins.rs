@@ -2317,8 +2317,8 @@ EOF
         // 1. Check matches committed pins with exact counts.
         let m = verify_pins_match(&root).expect("live pins must match");
         assert_eq!(m.reviewed_functions, REQUIRED_FUNCS.len());
-        assert_eq!(m.reviewed_spec_fns, 619);
-        assert_eq!(m.reviewed_consts, 389);
+        assert_eq!(m.reviewed_spec_fns, 627);
+        assert_eq!(m.reviewed_consts, 391);
 
         // 2. Regenerated JSON must have bit-for-bit identical SHA-256 to committed file.
         let generated = build_pins_value(&root, &req).expect("build_pins_value");

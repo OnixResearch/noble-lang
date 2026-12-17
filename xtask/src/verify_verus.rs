@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2208;
+pub const MIN_VERIFIED_COUNT: u64 = 2242;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -86,7 +86,7 @@ pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Complete 689-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+/// Complete 690-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
 pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::elf64_loader::read_u16_le",
     "lib::elf64_loader::read_u32_le",
@@ -659,6 +659,7 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::lean_kernel_ind_core::driver::lemma_driver_budget_fuel_mono",
     "lib::lean_kernel_ind_core::driver::lemma_env_lookup_append_of_not_in_prefix",
     "lib::lean_kernel_ind_core::driver::lemma_env_wf_implies_axioms_and_unique",
+    "lib::lean_kernel_ind_core::driver::lemma_expr_closed_above_mono",
     "lib::lean_kernel_ind_core::driver::lemma_level_is_strict_prop_iff",
     "lib::lean_kernel_ind_core::driver::lemma_memo_insert_preserves_sound",
     "lib::lean_kernel_ind_core::driver::lemma_refutation_delta_shadowing_rejected",
@@ -2173,7 +2174,7 @@ Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/n
   2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
      and recursive boolean #[cfg(...)] Verus-bypass audit.
   3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
-     entire_crate=true, success=true, errors=0, verified>=2208, and all 689 named obligations.
+     entire_crate=true, success=true, errors=0, verified>=2242, and all 690 named obligations.
   4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
   5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
 "
@@ -2231,7 +2232,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 689);
+        assert_eq!(REQUIRED_FUNCS.len(), 690);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));
