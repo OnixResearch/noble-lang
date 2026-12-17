@@ -6,6 +6,7 @@ pub mod ca_fs;
 pub mod canonical_encode_core;
 pub mod cap_arena;
 pub mod ceremony_journal_core;
+pub mod daemon_shell_trace_core;
 pub mod dossier_gate_core;
 pub mod egress_core;
 pub mod execd_slot_core;
@@ -2977,6 +2978,151 @@ mod tests {
         assert_eq!(
             plan_peer_stream_release(0, 0),
             Err(StreamQuotaError::StreamReleaseUnderflow)
+        );
+    }
+
+    #[test]
+    fn daemon_shell_trace_core_all_five_daemons_crash_safe_and_negatives() {
+        use crate::daemon_shell_trace_core::{
+            init_execd_slot_trace, init_firewall_trace, init_iroh_blob_trace,
+            init_pack_emit_trace, init_signer_trace, step_execd_slot_trace, step_firewall_trace,
+            step_iroh_blob_trace, step_pack_emit_trace, step_signer_trace, verify_execd_slot_trace,
+            verify_firewall_trace, verify_iroh_blob_trace, verify_pack_emit_trace,
+            verify_signer_trace, DaemonTraceError, ExecdSlotOp, FirewallOp, IrohBlobOp,
+            PackEmitOp, SignerOp,
+        };
+
+        // 1. noble-execd
+        let execd_ok = verify_execd_slot_trace(
+            1,
+            &[
+                ExecdSlotOp::WriteTmp { target_gen: 2 },
+                ExecdSlotOp::FsyncTmp,
+                ExecdSlotOp::Rename,
+                ExecdSlotOp::Crash {
+                    rename_persisted: true,
+                },
+                ExecdSlotOp::Recover,
+                ExecdSlotOp::WriteTmp { target_gen: 3 },
+                ExecdSlotOp::FsyncTmp,
+                ExecdSlotOp::Rename,
+                ExecdSlotOp::FsyncDir,
+            ],
+        )
+        .expect("execd trace ok");
+        assert_eq!(execd_ok.committed_generation, 3);
+        assert!(!execd_ok.exposed_corrupt && !execd_ok.partial_visible);
+        let ew = step_execd_slot_trace(
+            init_execd_slot_trace(1),
+            ExecdSlotOp::WriteTmp { target_gen: 2 },
+        )
+        .expect("write tmp");
+        assert_eq!(
+            step_execd_slot_trace(ew, ExecdSlotOp::Rename),
+            Err(DaemonTraceError::RenameBeforeFsync)
+        );
+
+        // 2. noble-agent-firewall
+        let fw_ok = verify_firewall_trace(&[
+            FirewallOp::ParseHttp,
+            FirewallOp::PolicyVerify {
+                policy_allowed: true,
+            },
+            FirewallOp::Crash,
+            FirewallOp::ParseHttp,
+            FirewallOp::PolicyVerify {
+                policy_allowed: true,
+            },
+            FirewallOp::EgressScan { egress_clean: true },
+            FirewallOp::AuditAppend,
+            FirewallOp::Forward,
+        ])
+        .expect("firewall trace ok");
+        assert_eq!(fw_ok.forwarded_count, 1);
+        assert_eq!(fw_ok.audited_forwarded_count, 1);
+        assert!(!fw_ok.unauthenticated_forward);
+        assert_eq!(
+            step_firewall_trace(init_firewall_trace(), FirewallOp::Forward),
+            Err(DaemonTraceError::ForwardBeforePolicyVerify)
+        );
+
+        // 3. noble-human-signer
+        let sg_ok = verify_signer_trace(
+            32,
+            &[
+                SignerOp::BurnLeafJournal { leaf_idx: 0 },
+                SignerOp::FsyncJournal,
+                SignerOp::SignLmots { leaf_idx: 0 },
+                SignerOp::Crash {
+                    uncommitted_io_persisted: true,
+                },
+                SignerOp::RecoverForwardBurn,
+                SignerOp::BurnLeafJournal { leaf_idx: 1 },
+                SignerOp::FsyncJournal,
+                SignerOp::SignLmots { leaf_idx: 1 },
+                SignerOp::CommitState,
+                SignerOp::FsyncStateDir,
+            ],
+        )
+        .expect("signer trace ok");
+        assert_eq!(sg_ok.state_cursor, 2);
+        assert!(!sg_ok.ots_leaf_reused);
+        let sa = step_signer_trace(
+            init_signer_trace(32).expect("init signer"),
+            SignerOp::BurnLeafJournal { leaf_idx: 0 },
+        )
+        .expect("append");
+        assert_eq!(
+            step_signer_trace(sa, SignerOp::SignLmots { leaf_idx: 0 }),
+            Err(DaemonTraceError::SignBeforeFsyncJournal)
+        );
+
+        // 4. noble-iroh-store
+        let ir_ok = verify_iroh_blob_trace(&[
+            IrohBlobOp::WriteBlobTmp {
+                digest_matches: true,
+            },
+            IrohBlobOp::VerifyBlake3,
+            IrohBlobOp::Crash,
+            IrohBlobOp::WriteBlobTmp {
+                digest_matches: true,
+            },
+            IrohBlobOp::VerifyBlake3,
+            IrohBlobOp::FsyncTmp,
+            IrohBlobOp::AtomicRename,
+            IrohBlobOp::FsyncDir,
+        ])
+        .expect("iroh trace ok");
+        assert_eq!(ir_ok.published_valid_blobs, 1);
+        assert!(!ir_ok.corrupt_blob_published);
+        let iw = step_iroh_blob_trace(
+            init_iroh_blob_trace(),
+            IrohBlobOp::WriteBlobTmp {
+                digest_matches: true,
+            },
+        )
+        .expect("write blob");
+        assert_eq!(
+            step_iroh_blob_trace(iw, IrohBlobOp::AtomicRename),
+            Err(DaemonTraceError::RenameBeforeDigestVerify)
+        );
+
+        // 5. noble-pack
+        let pk_ok = verify_pack_emit_trace(&[
+            PackEmitOp::StageSections,
+            PackEmitOp::ComputeDigests,
+            PackEmitOp::Crash,
+            PackEmitOp::StageSections,
+            PackEmitOp::ComputeDigests,
+            PackEmitOp::SealHeader,
+            PackEmitOp::Sign,
+        ])
+        .expect("pack trace ok");
+        assert_eq!(pk_ok.emitted_packages, 1);
+        assert!(!pk_ok.unsealed_or_corrupt_emit);
+        assert_eq!(
+            step_pack_emit_trace(init_pack_emit_trace(), PackEmitOp::Sign),
+            Err(DaemonTraceError::SignBeforeSeal)
         );
     }
 }

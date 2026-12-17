@@ -7,10 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_verify_abi::{
-    noble_abi_verify_npkg_nld1, noble_compute_base_table_blake3_abi, noble_verify_abi_status_code,
-    noble_verify_abi_version, noble_verify_hotswap_subsumption_abi, noble_verify_npkg_v2_abi,
-    noble_verify_nsto_v1_abi, AbiStatus, NobleBaseTableSlotDesc, NobleNpkgNld1VerifyOut,
-    NobleNpkgVerifyOut, NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
+    noble_abi_verify_npkg_nld1, noble_baremetal_blake3_abi, noble_baremetal_verify_npkg_abi,
+    noble_compute_base_table_blake3_abi, noble_verify_abi_status_code, noble_verify_abi_version,
+    noble_verify_hotswap_subsumption_abi, noble_verify_npkg_v2_abi, noble_verify_nsto_v1_abi,
+    AbiStatus, NobleBaseTableSlotDesc, NobleNpkgNld1VerifyOut, NobleNpkgVerifyOut,
+    NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
 };
 use noble_verify_core::{
     compute_base_closure_blake3, decode_hex32_strict, encode_delta_from_text_export,
@@ -1312,4 +1313,178 @@ int main(int argc, char **argv) {
     }
 
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn baremetal_nostd_npkg_verifier_and_c99_delegation_parity() {
+    let suite_root = repo_root().join("tests").join("npkg-conformance-v1");
+    let v1_bytes = fs::read(suite_root.join("fixtures/v1_single_isa.npkg")).expect("read v1");
+    let fat_bytes = fs::read(suite_root.join("fixtures/v2_fat_multi_isa.npkg")).expect("read fat");
+
+    // 1. Bare-metal `#![no_std]` BLAKE3 KAT check (empty + "abc").
+    let mut b3_empty = [0u8; 32];
+    let rc_empty = unsafe { noble_baremetal_blake3_abi(core::ptr::null(), 0, b3_empty.as_mut_ptr()) };
+    assert_eq!(rc_empty, AbiStatus::Ok.as_i32());
+    assert_eq!(b3_empty, *blake3::hash(b"").as_bytes());
+
+    let mut b3_abc = [0u8; 32];
+    let rc_abc = unsafe { noble_baremetal_blake3_abi(b"abc".as_ptr(), 3, b3_abc.as_mut_ptr()) };
+    assert_eq!(rc_abc, AbiStatus::Ok.as_i32());
+    assert_eq!(b3_abc, *blake3::hash(b"abc").as_bytes());
+
+    // 2. Bare-metal Verus-backed `.npkg` v1 + v2 NFAT verification parity with hosted ABI.
+    for (label, bytes) in [("v1_single_isa", &v1_bytes), ("v2_fat_multi_isa", &fat_bytes)] {
+        let mut bm_out = NobleNpkgVerifyOut::zeroed();
+        let bm_rc = unsafe {
+            noble_baremetal_verify_npkg_abi(bytes.as_ptr(), bytes.len(), &mut bm_out)
+        };
+        assert_eq!(
+            bm_rc,
+            AbiStatus::Ok.as_i32(),
+            "{label}: baremetal verifier rejected valid fixture ({})",
+            status_code_str(bm_rc)
+        );
+
+        let mut hosted_out = NobleNpkgVerifyOut::zeroed();
+        let hosted_rc = unsafe {
+            noble_verify_npkg_v2_abi(
+                bytes.as_ptr(),
+                bytes.len(),
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                &mut hosted_out,
+            )
+        };
+        assert_eq!(hosted_rc, AbiStatus::Ok.as_i32());
+        assert_eq!(bm_out, hosted_out, "{label}: baremetal vs hosted output drift");
+
+        // 1-bit tamper controls across header, payload, and exec_text MUST fail closed & zero out.
+        for flip_off in [16usize, 480usize, bm_out.payload_off as usize, bm_out.exec_text_off as usize] {
+            let mut tampered = bytes.clone();
+            tampered[flip_off] ^= 0x01;
+            let mut bad_out = bm_out;
+            let bad_rc = unsafe {
+                noble_baremetal_verify_npkg_abi(tampered.as_ptr(), tampered.len(), &mut bad_out)
+            };
+            assert_ne!(bad_rc, 0, "{label}: 1-bit tamper at {flip_off} MUST fail closed");
+            assert_eq!(bad_out, NobleNpkgVerifyOut::zeroed());
+        }
+    }
+
+    // 3. Verify `noble_npkg_core.h` activates Verus bare-metal ABI delegation cleanly when
+    //    `noble_verify_abi.h` is on the include path and links against `libnoble_verify_abi.so`.
+    let root = repo_root();
+    let exe_dir = std::env::current_exe()
+        .expect("current_exe")
+        .parent()
+        .expect("deps")
+        .parent()
+        .expect("profile")
+        .to_path_buf();
+    let so_path = exe_dir.join("libnoble_verify_abi.so");
+    if so_path.is_file() {
+        let clang = std::env::var("CC").unwrap_or_else(|_| "clang".to_string());
+        if std::process::Command::new(&clang).arg("--version").output().is_ok() {
+            let tmp = std::env::temp_dir().join(format!(
+                "noble-baremetal-c99-abi-test-{}",
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            fs::create_dir_all(&tmp).expect("mkdir tmp");
+            let bm_c = tmp.join("bm_core_delegate.c");
+            let bm_bin = tmp.join("bm_core_delegate");
+            fs::write(
+                &bm_c,
+                r#"#include "noble_npkg_core.h"
+#if !defined(NOBLE_NPKG_CORE_VERUS_BAREMETAL_ABI_ACTIVE)
+#error "noble_npkg_core.h must activate Verus bare-metal ABI when noble_verify_abi.h is available"
+#endif
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+static uint8_t *read_all(const char *p, size_t *out_len) {
+    FILE *f = fopen(p, "rb");
+    assert(f != NULL);
+    assert(fseek(f, 0, SEEK_END) == 0);
+    long sz = ftell(f);
+    assert(sz > 0);
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    size_t len1 = 0, len2 = 0;
+    uint8_t *b1 = read_all(argv[1], &len1);
+    uint8_t *b2 = read_all(argv[2], &len2);
+    noble_npkg_core_view_t v1, v2;
+    const char *err = NULL;
+    assert(noble_npkg_core_parse_and_verify(b1, len1, &v1, &err));
+    assert(v1.verified && v1.sym_count == 2u);
+    assert(noble_npkg_core_parse_and_verify(b2, len2, &v2, &err));
+    assert(v2.verified && (v2.header.flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) != 0u);
+    b1[4096] ^= 0x01u;
+    noble_npkg_core_view_t bad;
+    err = NULL;
+    assert(!noble_npkg_core_parse_and_verify(b1, len1, &bad, &err));
+    assert(!bad.verified && err != NULL);
+    free(b1);
+    free(b2);
+    printf("BAREMETAL_C99_DELEGATION_OK err=%s\n", err);
+    return 0;
+}
+"#,
+            )
+            .expect("write bm_core_delegate.c");
+            let compile = std::process::Command::new(&clang)
+                .args([
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-I",
+                    root.join("tools/noble-pack/include").to_str().unwrap(),
+                    "-I",
+                    root.join("tools/noble-verify-abi/include").to_str().unwrap(),
+                    bm_c.to_str().unwrap(),
+                    so_path.to_str().unwrap(),
+                    &format!("-Wl,-rpath,{}", exe_dir.display()),
+                    "-o",
+                    bm_bin.to_str().unwrap(),
+                ])
+                .output()
+                .expect("compile bm_core_delegate");
+            assert!(
+                compile.status.success(),
+                "baremetal C99 delegation compile failed:\n{}",
+                String::from_utf8_lossy(&compile.stderr)
+            );
+            let run = std::process::Command::new(&bm_bin)
+                .args([
+                    suite_root.join("fixtures/v1_single_isa.npkg").to_str().unwrap(),
+                    suite_root.join("fixtures/v2_fat_multi_isa.npkg").to_str().unwrap(),
+                ])
+                .output()
+                .expect("run bm_core_delegate");
+            assert!(
+                run.status.success(),
+                "baremetal C99 delegation run failed:\n{}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            assert!(String::from_utf8_lossy(&run.stdout).contains("BAREMETAL_C99_DELEGATION_OK"));
+            let _ = fs::remove_dir_all(&tmp);
+        }
+    }
 }

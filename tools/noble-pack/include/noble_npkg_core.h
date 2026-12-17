@@ -37,6 +37,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#if !defined(NOBLE_NPKG_NO_VERIFIED_ABI) && \
+    (defined(NOBLE_NPKG_USE_VERIFIED_ABI) || \
+     (defined(__has_include) && __has_include("noble_verify_abi.h")))
+/* Bare-metal `#![no_std]` zero-alloc Verus-verified C-ABI delegation (`r[DSHELL-C99-01]`).
+ * Automatically active whenever `noble_verify_abi.h` is on the include path: delegates
+ * `.npkg` v1/v2 header/geometry/padding/symtab/NFAT/BLAKE3 verification directly to the
+ * Verus-verified `noble_pcc_elf_core`-backed static library (`noble_baremetal_verify_npkg_abi`)
+ * BEFORE any executable mapping. */
+#include "noble_verify_abi.h"
+#define NOBLE_NPKG_CORE_VERUS_BAREMETAL_ABI_ACTIVE 1
+#endif
+
 #if defined(__GNUC__) || defined(__clang__)
 #define NOBLE_NPKG_UNUSED __attribute__((unused))
 #else
@@ -593,7 +605,7 @@ typedef struct {
     uint64_t end;
 } noble_npkg_span_;
 
-static void noble_npkg_sort_spans_(noble_npkg_span_ *spans, size_t nspans) {
+static NOBLE_NPKG_UNUSED void noble_npkg_sort_spans_(noble_npkg_span_ *spans, size_t nspans) {
     for (size_t i = 1; i < nspans; ++i) {
         noble_npkg_span_ key = spans[i];
         size_t j = i;
@@ -610,7 +622,7 @@ static void noble_npkg_sort_spans_(noble_npkg_span_ *spans, size_t nspans) {
     }
 }
 
-static bool noble_npkg_checked_span_(uint64_t off, uint64_t len, uint64_t total, noble_npkg_span_ *sp) {
+static NOBLE_NPKG_UNUSED bool noble_npkg_checked_span_(uint64_t off, uint64_t len, uint64_t total, noble_npkg_span_ *sp) {
     if (len == 0) {
         if (off != 0) {
             return false;
@@ -852,6 +864,55 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_core_parse_and_verify(
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
         return false;
     }
+#ifdef NOBLE_NPKG_CORE_VERUS_BAREMETAL_ABI_ACTIVE
+    noble_npkg_verify_out_t abi_out;
+    noble_npkg_memset(&abi_out, 0, sizeof(abi_out));
+    int32_t abi_rc = noble_baremetal_verify_npkg_abi(buf, len, &abi_out);
+    if (abi_rc != NOBLE_ABI_OK) {
+        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        return false;
+    }
+    noble_npkg_header_t hdr;
+    noble_npkg_memset(&hdr, 0, sizeof(hdr));
+    hdr.version = abi_out.version;
+    hdr.flags = abi_out.flags;
+    noble_npkg_memcpy(hdr.spec_id, abi_out.spec_id, 32);
+    noble_npkg_memcpy(hdr.contract_id, abi_out.contract_id, 32);
+    noble_npkg_memcpy(hdr.abi_id, abi_out.abi_id, 32);
+    noble_npkg_memcpy(hdr.artifact_blake3, abi_out.artifact_blake3, 32);
+    hdr.symtab_off = abi_out.symtab_off;
+    hdr.symtab_count = abi_out.sym_count;
+    hdr.symtab_entry_size = NOBLE_NPKG_SYMTAB_ENTRY_SIZE;
+    hdr.metadata_off = abi_out.metadata_off;
+    hdr.metadata_len = abi_out.metadata_len;
+    hdr.payload_off = abi_out.payload_off;
+    hdr.payload_len = abi_out.payload_len;
+    hdr.exec_text_off = abi_out.exec_text_off;
+    hdr.exec_text_len = abi_out.exec_text_len;
+    hdr.witness_off = abi_out.witness_off;
+    hdr.witness_len = abi_out.witness_len;
+    hdr.approval_off = abi_out.approval_off;
+    hdr.approval_len = abi_out.approval_len;
+    hdr.total_file_len = abi_out.total_file_len;
+    hdr.reserved_zero = 0ULL;
+    noble_npkg_memcpy(hdr.symtab_blake3, buf + 256, 32);
+    noble_npkg_memcpy(hdr.metadata_blake3, buf + 288, 32);
+    noble_npkg_memcpy(hdr.payload_blake3, buf + 320, 32);
+    noble_npkg_memcpy(hdr.exec_text_blake3, abi_out.exec_text_blake3, 32);
+    noble_npkg_memcpy(hdr.witness_blake3, buf + 384, 32);
+    noble_npkg_memcpy(hdr.approval_blake3, buf + 416, 32);
+    noble_npkg_memcpy(hdr.header_blake3, buf + 480, 32);
+    noble_npkg_memcpy(out->npkg_blake3, abi_out.npkg_blake3, 32);
+    out->header = hdr;
+    out->buf = buf;
+    out->buf_len = len;
+    out->symtab_bytes = (hdr.symtab_count > 0u) ? (buf + (size_t)hdr.symtab_off) : NULL;
+    out->sym_count = hdr.symtab_count;
+    out->exec_text_bytes = (hdr.exec_text_len > 0u) ? (buf + (size_t)hdr.exec_text_off) : NULL;
+    out->exec_text_len = (size_t)hdr.exec_text_len;
+    out->verified = true;
+    return true;
+#else
     if ((uint64_t)len < (uint64_t)NOBLE_NPKG_HEADER_SIZE) {
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_TOO_SHORT));
         return false;
@@ -953,6 +1014,7 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_core_parse_and_verify(
     out->exec_text_len = (size_t)hdr.exec_text_len;
     out->verified = true;
     return true;
+#endif
 }
 
 /* =========================================================================

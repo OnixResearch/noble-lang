@@ -42,6 +42,10 @@ name = "hss_signer_integration"
 path = "tests/hss_signer_integration.rs"
 required-features = ["posix-host"]
 
+[[test]]
+name = "daemon_shell_trace_replay"
+path = "tests/daemon_shell_trace_replay.rs"
+
 [dependencies]
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-spec-dossier = { path = "../../crates/noble-spec-dossier", optional = true }
