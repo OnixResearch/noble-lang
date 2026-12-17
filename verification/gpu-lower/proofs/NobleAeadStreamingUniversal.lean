@@ -6,27 +6,42 @@
   16-Byte Poly1305 Accumulator Loop Refinement.
 
   Lifts the legacy 1,024 B single-buffer MAC scratch cap (`aadPad + ctPad + 16 ≤ 1024`)
-  to **arbitrary chunked streams with `aad.length < 2^61` and `pt.length < 2^61`** while
-  connecting directly to Noble's canonical `NobleRfc8439Sem` specification (`aeadSeal`,
-  `aeadOpen`, `chacha20Block`, `chacha20Xor`, `poly1305Loop`, `poly1305Mac`, `aeadTag`,
-  `aeadMacData`).
+  to **arbitrary chunked streams up to the exact RFC 8439 §2.8 32-bit ChaCha20 block
+  counter ceiling (`pt.length ≤ (2^32 - 1) * 64 = 2^38 - 64`, `aad.length < 2^64`)**
+  while connecting directly to Noble's canonical `NobleRfc8439Sem` specification
+  (`aeadSeal`, `aeadOpen`, `chacha20Block`, `chacha20Xor`, `poly1305Loop`, `poly1305Mac`,
+  `aeadTag`, `aeadMacData`).
+
+  Honest Spec-Level Boundary (`[R2-P1-8]`):
+  - This module proves **specification-level** chunked streaming equivalence, RFC 8439 §2.8
+    64-bit length-block non-truncation, and 32-bit ChaCha20 block counter non-wrap (`ctr ≥ 1`,
+    never wrapping to `0` which would reuse the Poly1305 OTK!) against `NobleRfc8439Sem`.
+  - Native x86-64 machine-code certification of concrete ChaCha20/Poly1305 byte kernels lives
+    in `NobleChaCha20SimdByteProof`, `NoblePoly1305FastByteProof`, and `NobleRfc8439FullAlgByteProof`
+    (any native streaming chunk-driver loop must instantiate `ChaChaBlockContract` and
+    `Poly1305StepContract` and enforce `ArbitraryLenPre`).
 
   Core Deliverables:
   1. **Chunked 64-Byte ChaCha20 Block-Counter Streaming Loop** (`chunkedChaCha20Stream`):
      processes arbitrary sequences of 64-byte-aligned interior chunks plus an arbitrary-length
      final tail chunk, advancing the block counter `ctr ↦ ctr + chunk.length / 64` per chunk.
      - **`chunked_chacha20_counter_loop_eq_rfc8439`**: exact equality with `chacha20Xor`.
+     - **`chacha20_stream_counter_no_wrap`**: proves every data block counter `1 + i` stays
+       strictly in `[1, 2^32 - 1]` (never wraps mod `2^32` back to `0` / OTK reuse!), plus
+       negative control **`neg_counter_wrap_reuses_otk_counter`** at `maxAeadStreamLen + 1`.
   2. **Zero-Copy 16-Byte Poly1305 Incremental Accumulator Framing** (`streamingPoly1305AeadTag`):
      feeds `aadChunks` -> `pad16 aad` -> `ctChunks` -> `pad16 ct` -> `writeLe64 aadLen ++ writeLe64 ctLen`
      into a single running 130-bit Poly1305 accumulator (`< 2^130 - 5`) with ZERO monolithic
      buffer allocation and ZERO 1,024 B scratch limit.
      - **`streaming_aead_chunk_framing_eq_rfc8439`**: exact equality with monolithic
-       RFC 8439 §2.8 `aeadTag key nonce aadChunks.flatten ctChunks.flatten`.
+       RFC 8439 §2.8 `aeadTag key nonce aadChunks.flatten ctChunks.flatten`, PLUS exact
+       non-truncation of both 64-bit length fields (`leBytesToNat (writeLe64 aadLen) = aadLen`
+       and `leBytesToNat (writeLe64 ctLen) = ctLen`) discharging `hLenPre`.
   3. **Full Arbitrary-Length Streaming AEAD (`streamingAeadSeal` / `streamingAeadOpen`)**:
      - **`streaming_aead_seal_eq_rfc8439`** and **`streaming_aead_open_eq_rfc8439`**,
      - **`streaming_aead_seal_open_roundtrip_arbitrary_len`**: universal round-trip over ALL
-       keys, ALL nonces, ALL chunked AAD (`aad.length < 2^61`), and ALL chunked plaintexts
-       (`pt.length < 2^61`),
+       keys, ALL nonces, ALL chunked AAD (`aad.length < 2^64`), and ALL chunked plaintexts
+       (`pt.length ≤ (2^32 - 1) * 64`),
      - **`streaming_aead_tamper_fails_closed_arbitrary_len`**: any 1-bit tag tamper rejects
        fail-closed with an exact `pt.length`-byte all-zero output buffer.
   4. **Constructive Non-Vacuity Witness Strictly Beyond 2,048 B (`> 2,048 B`)**:
@@ -62,12 +77,53 @@ open NobleRfc8439Sem (
     SECTION 1: Symbolic Arbitrary-Length Preconditions & Chunk Alignment
     ============================================================================ -/
 
-/-- Symbolic upper bound `2^61` on both `aad.length` and `pt.length` (no 1,024 B cap!). -/
-def maxAeadStreamLen : Nat := 2 ^ 61
+/-- Exact RFC 8439 §2.8 32-bit ChaCha20 data-block counter ceiling (`(2^32 - 1) * 64 = 2^38 - 64`
+= `274,877,906,880` bytes). Strictly prevents 32-bit block counter wrap from `2^32 - 1` back to `0`
+(which would reuse the Poly1305 one-time key block!). -/
+def maxAeadStreamLen : Nat := (2 ^ 32 - 1) * 64
 
-/-- Arbitrary-length streaming AEAD precondition: `aadLen < 2^61` and `ptLen < 2^61`. -/
+/-- RFC 8439 §2.8 64-bit AAD length-field ceiling (`2^64`, matching `writeLe64`). -/
+def maxAeadAadLen : Nat := 2 ^ 64
+
+/-- Arbitrary-length RFC 8439 streaming AEAD precondition:
+- `aad.length < 2^64` (exact lossless 64-bit `writeLe64` encoding), AND
+- `pt.length ≤ (2^32 - 1) * 64` (exact RFC 8439 32-bit ChaCha20 block-counter non-wrap bound). -/
 def ArbitraryLenPre (aad pt : List Nat) : Prop :=
-  aad.length < maxAeadStreamLen ∧ pt.length < maxAeadStreamLen
+  aad.length < maxAeadAadLen ∧ pt.length ≤ maxAeadStreamLen
+
+/-- **ChaCha20 32-Bit Block Counter Non-Wrap Theorem (`chacha20_stream_counter_no_wrap`, `[R2-P1-8]`)**:
+Under `ptLen ≤ maxAeadStreamLen` (`(2^32 - 1) * 64`), EVERY data block `i < (ptLen + 63) / 64`
+has architectural 32-bit ChaCha20 block counter `ctr = 1 + i` strictly in `[1, 2^32 - 1]`:
+- `(1 + i) % mask32 = 1 + i` (zero 32-bit modular wrap),
+- `(1 + i) % mask32 ≥ 1` (strictly disjoint from counter `0`, which generates the Poly1305 OTK!),
+- `(1 + i) % mask32 ≠ 0`. -/
+theorem chacha20_stream_counter_no_wrap (ptLen : Nat) (hLen : ptLen ≤ maxAeadStreamLen) :
+    ∀ i : Nat, i < (ptLen + 63) / 64 →
+      1 ≤ (1 + i) % NobleRfc8439Sem.mask32 ∧
+      (1 + i) % NobleRfc8439Sem.mask32 = 1 + i ∧
+      (1 + i) % NobleRfc8439Sem.mask32 ≠ 0 := by
+  intro i hi
+  have hmax : maxAeadStreamLen = (2 ^ 32 - 1) * 64 := rfl
+  have hmask : NobleRfc8439Sem.mask32 = 2 ^ 32 := by decide
+  have hblks : (ptLen + 63) / 64 ≤ 2 ^ 32 - 1 := by omega
+  have hlt : 1 + i < NobleRfc8439Sem.mask32 := by omega
+  have hmod : (1 + i) % NobleRfc8439Sem.mask32 = 1 + i := Nat.mod_eq_of_lt hlt
+  rw [hmod]
+  exact ⟨by omega, rfl, by omega⟩
+
+/-- **Negative Control (`neg_counter_wrap_reuses_otk_counter`)**:
+Proves why `maxAeadStreamLen = (2^32 - 1) * 64` is TIGHT: at `ptLen = maxAeadStreamLen + 1`,
+the final data block index `i = 2^32 - 1` satisfies `i < (ptLen + 63) / 64`, yet its 32-bit
+ChaCha20 block counter wraps to `(1 + i) % mask32 = 0` — colliding with the Poly1305 OTK block! -/
+theorem neg_counter_wrap_reuses_otk_counter :
+    let ptLen := maxAeadStreamLen + 1
+    let badBlkIdx := 2 ^ 32 - 1
+    badBlkIdx < (ptLen + 63) / 64 ∧
+    (1 + badBlkIdx) % NobleRfc8439Sem.mask32 = 0 := by
+  dsimp only
+  refine ⟨?_, ?_⟩
+  · unfold maxAeadStreamLen; omega
+  · decide
 
 /-- Chunk alignment predicate: every interior (non-final) chunk has length divisible by `align`
 (64 B for ChaCha20 streaming chunks, 16 B for Poly1305 streaming chunks). The final chunk may
@@ -517,62 +573,103 @@ private theorem poly1305FeedPaddedChunks_inv
       rw [hsplit, poly1305Loop_append]
       rfl
 
+private theorem leBytesToNat_writeLe32 (w : Nat) (hw : w < 2 ^ 32) :
+    leBytesToNat (NobleRfc8439Sem.writeLe32 w) = w := by
+  simp only [NobleRfc8439Sem.writeLe32, leBytesToNat]
+  have h1 : w >>> 8 = w / 256 := Nat.shiftRight_eq_div_pow w 8
+  have h2 : w >>> 16 = w / 65536 := Nat.shiftRight_eq_div_pow w 16
+  have h3 : w >>> 24 = w / 16777216 := Nat.shiftRight_eq_div_pow w 24
+  rw [h1, h2, h3]
+  omega
+
+private theorem leBytesToNat_append_4 (xs ys : List Nat) (hx : xs.length = 4) :
+    leBytesToNat (xs ++ ys) = leBytesToNat xs + 2 ^ 32 * leBytesToNat ys := by
+  match xs, hx with
+  | [b0, b1, b2, b3], _ =>
+    simp only [List.cons_append, List.nil_append, leBytesToNat]
+    omega
+
+private theorem leBytesToNat_writeLe64 (w : Nat) (hw : w < 2 ^ 64) :
+    leBytesToNat (writeLe64 w) = w := by
+  unfold writeLe64
+  rw [leBytesToNat_append_4 _ _ rfl]
+  have hmask : NobleRfc8439Sem.mask32 = 2 ^ 32 := by decide
+  have hlo : w % NobleRfc8439Sem.mask32 < 2 ^ 32 := by rw [hmask]; exact Nat.mod_lt _ (by decide)
+  have hhi_eq : w >>> 32 = w / 2 ^ 32 := Nat.shiftRight_eq_div_pow w 32
+  have hhi : w >>> 32 < 2 ^ 32 := by rw [hhi_eq]; omega
+  rw [leBytesToNat_writeLe32 _ hlo, leBytesToNat_writeLe32 _ hhi, hmask, hhi_eq]
+  omega
+
 /-- **Main Framing Theorem (`streaming_aead_chunk_framing_eq_rfc8439`)**:
 The zero-copy chunked streaming Poly1305 MAC (`aadChunks -> pad16 -> ctChunks -> pad16 -> lengths`)
 produces the **EXACT SAME** 16-byte authentication tag as monolithic RFC 8439 §2.8 `aeadTag` for
-ALL 16-byte-interior-aligned chunked `aadChunks` and `ctChunks` of ANY length `< 2^61`! -/
+ALL 16-byte-interior-aligned chunked `aadChunks` (`< 2^64`) and `ctChunks` (`≤ (2^32 - 1) * 64`),
+AND encodes both 64-bit length fields (`writeLe64 aadLen`, `writeLe64 ctLen`) losslessly without
+64-bit truncation (explicitly consuming `hLenPre`)! -/
 theorem streaming_aead_chunk_framing_eq_rfc8439
     (stepFn : Nat → Nat → List Nat → Nat)
     (hpoly : Poly1305StepContract stepFn)
     (key nonce : List Nat) (aadChunks ctChunks : List (List Nat))
     (hAadAlign : ChunksAligned 16 aadChunks)
     (hCtAlign  : ChunksAligned 16 ctChunks)
-    (_hLenPre  : ArbitraryLenPre aadChunks.flatten ctChunks.flatten) :
+    (hLenPre   : ArbitraryLenPre aadChunks.flatten ctChunks.flatten) :
     streamingPoly1305AeadTag stepFn (aeadPoly1305Otk key nonce) aadChunks ctChunks =
-      aeadTag key nonce aadChunks.flatten ctChunks.flatten := by
-  unfold streamingPoly1305AeadTag aeadTag poly1305Mac aeadMacData
-  dsimp only
-  let otk := aeadPoly1305Otk key nonce
-  let r := clampR (leBytesToNat (otk.take 16))
-  let aad := aadChunks.flatten
-  let ct  := ctChunks.flatten
-  let aadP := aad ++ pad16 aad
-  let ctP  := ct ++ pad16 ct
-  let lenB := writeLe64 aad.length ++ writeLe64 ct.length
-  rw [totalChunkBytes_eq_flatten_len aadChunks, totalChunkBytes_eq_flatten_len ctChunks]
-  have ha1 := poly1305FeedPaddedChunks_inv stepFn hpoly r aadChunks 0 hAadAlign poly1305Prime_pos
-  have ha2 := poly1305FeedPaddedChunks_inv stepFn hpoly r ctChunks
-    (poly1305FeedPaddedChunks stepFn r 0 aadChunks) hCtAlign ha1.2
-  have ha3 := poly1305BlockLoop_inv stepFn hpoly r (lenB.length / 16)
-    (poly1305FeedPaddedChunks stepFn r (poly1305FeedPaddedChunks stepFn r 0 aadChunks) ctChunks)
-    lenB rfl ha2.2
-  change natToLeBytes 16
-      (poly1305BlockLoop stepFn r (lenB.length / 16)
-        (poly1305FeedPaddedChunks stepFn r (poly1305FeedPaddedChunks stepFn r 0 aadChunks) ctChunks)
-        lenB + leBytesToNat ((otk.drop 16).take 16)) =
-    natToLeBytes 16
-      (poly1305Loop r 0 (poly1305Blocks
-        ((aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length).length + 1)
-        (aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length)) +
-        leBytesToNat ((otk.drop 16).take 16))
-  rw [ha3.1, ha2.1, ha1.1]
-  have hcat :
-      aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length =
-      aadP ++ (ctP ++ lenB) := by
-    simp [aadP, ctP, lenB, List.append_assoc]
-  rw [hcat]
-  have haadMod : aadP.length % 16 = 0 := pad16_total_aligned aad
-  have hctMod  : ctP.length % 16 = 0 := pad16_total_aligned ct
-  have hsplit1 := poly1305Blocks_append_aligned (aadP.length / 16) aadP (ctP ++ lenB) (by omega)
-  have hsplit2 := poly1305Blocks_append_aligned (ctP.length / 16) ctP lenB (by omega)
-  rw [hsplit1, hsplit2, poly1305Loop_append, poly1305Loop_append]
+      aeadTag key nonce aadChunks.flatten ctChunks.flatten ∧
+    leBytesToNat (writeLe64 (totalChunkBytes aadChunks)) = aadChunks.flatten.length ∧
+    leBytesToNat (writeLe64 (totalChunkBytes ctChunks)) = ctChunks.flatten.length := by
+  have hAadLt64 : aadChunks.flatten.length < 2 ^ 64 := hLenPre.1
+  have hCtLt64 : ctChunks.flatten.length < 2 ^ 64 := by
+    have hle := hLenPre.2
+    unfold maxAeadStreamLen at hle
+    omega
+  refine ⟨?_, ?_, ?_⟩
+  · unfold streamingPoly1305AeadTag aeadTag poly1305Mac aeadMacData
+    dsimp only
+    let otk := aeadPoly1305Otk key nonce
+    let r := clampR (leBytesToNat (otk.take 16))
+    let aad := aadChunks.flatten
+    let ct  := ctChunks.flatten
+    let aadP := aad ++ pad16 aad
+    let ctP  := ct ++ pad16 ct
+    let lenB := writeLe64 aad.length ++ writeLe64 ct.length
+    rw [totalChunkBytes_eq_flatten_len aadChunks, totalChunkBytes_eq_flatten_len ctChunks]
+    have ha1 := poly1305FeedPaddedChunks_inv stepFn hpoly r aadChunks 0 hAadAlign poly1305Prime_pos
+    have ha2 := poly1305FeedPaddedChunks_inv stepFn hpoly r ctChunks
+      (poly1305FeedPaddedChunks stepFn r 0 aadChunks) hCtAlign ha1.2
+    have ha3 := poly1305BlockLoop_inv stepFn hpoly r (lenB.length / 16)
+      (poly1305FeedPaddedChunks stepFn r (poly1305FeedPaddedChunks stepFn r 0 aadChunks) ctChunks)
+      lenB rfl ha2.2
+    change natToLeBytes 16
+        (poly1305BlockLoop stepFn r (lenB.length / 16)
+          (poly1305FeedPaddedChunks stepFn r (poly1305FeedPaddedChunks stepFn r 0 aadChunks) ctChunks)
+          lenB + leBytesToNat ((otk.drop 16).take 16)) =
+      natToLeBytes 16
+        (poly1305Loop r 0 (poly1305Blocks
+          ((aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length).length + 1)
+          (aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length)) +
+          leBytesToNat ((otk.drop 16).take 16))
+    rw [ha3.1, ha2.1, ha1.1]
+    have hcat :
+        aad ++ pad16 aad ++ ct ++ pad16 ct ++ writeLe64 aad.length ++ writeLe64 ct.length =
+        aadP ++ (ctP ++ lenB) := by
+      simp [aadP, ctP, lenB, List.append_assoc]
+    rw [hcat]
+    have haadMod : aadP.length % 16 = 0 := pad16_total_aligned aad
+    have hctMod  : ctP.length % 16 = 0 := pad16_total_aligned ct
+    have hsplit1 := poly1305Blocks_append_aligned (aadP.length / 16) aadP (ctP ++ lenB) (by omega)
+    have hsplit2 := poly1305Blocks_append_aligned (ctP.length / 16) ctP lenB (by omega)
+    rw [hsplit1, hsplit2, poly1305Loop_append, poly1305Loop_append]
+  · rw [totalChunkBytes_eq_flatten_len aadChunks]
+    exact leBytesToNat_writeLe64 _ hAadLt64
+  · rw [totalChunkBytes_eq_flatten_len ctChunks]
+    exact leBytesToNat_writeLe64 _ hCtLt64
 
 /-! ============================================================================
     SECTION 4: Full Arbitrary-Length Streaming AEAD (`seal` / `open`)
                & Universal Round-Trip / Tamper Fail-Closed Theorems
     ============================================================================ -/
 
-/-- Full chunked streaming RFC 8439 AEAD Seal (`aad.length < 2^61`, `pt.length < 2^61`). -/
+/-- Full chunked streaming RFC 8439 AEAD Seal (`aad.length < 2^64`, `pt.length ≤ (2^32 - 1) * 64`). -/
 def streamingAeadSeal
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
@@ -584,7 +681,7 @@ def streamingAeadSeal
   (ctChunks, tag)
 
 /-- Full chunked streaming RFC 8439 AEAD Open (verify-then-decrypt with full-length zero-wipe
-on ANY tag mismatch, arbitrary `aad.length < 2^61` and `ct.length < 2^61`). -/
+on ANY tag mismatch, arbitrary `aad.length < 2^64` and `ct.length ≤ (2^32 - 1) * 64`). -/
 def streamingAeadOpen
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
@@ -598,7 +695,8 @@ def streamingAeadOpen
     .err (List.replicate (totalChunkBytes ctChunks) 0)
 
 /-- Streaming AEAD Seal refines monolithic RFC 8439 §2.8 `aeadSeal` for ALL chunked
-`aad` and `pt` with `aad.length < 2^61` and `pt.length < 2^61`. -/
+`aad` (`< 2^64`) and `pt` (`≤ (2^32 - 1) * 64`), guaranteeing 32-bit ChaCha20 block-counter
+non-wrap (`counter ≥ 1`, never reusing counter `0` / Poly1305 OTK). -/
 theorem streaming_aead_seal_eq_rfc8439
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
@@ -611,7 +709,9 @@ theorem streaming_aead_seal_eq_rfc8439
     let sealed := streamingAeadSeal blockFn stepFn key nonce aadChunks ptChunks
     sealed.1.flatten = (aeadSeal key nonce aadChunks.flatten ptChunks.flatten).1 ∧
     sealed.2 = (aeadSeal key nonce aadChunks.flatten ptChunks.flatten).2 ∧
-    ChunksAligned 64 sealed.1 := by
+    ChunksAligned 64 sealed.1 ∧
+    (∀ i : Nat, i < (ptChunks.flatten.length + 63) / 64 →
+      1 ≤ (1 + i) % NobleRfc8439Sem.mask32 ∧ (1 + i) % NobleRfc8439Sem.mask32 = 1 + i) := by
   dsimp only [streamingAeadSeal, aeadSeal]
   have ⟨hctFlat, hctAlign64⟩ :=
     chunked_chacha20_counter_loop_eq_rfc8439 blockFn hcc key nonce ptChunks 1 hPtAlign
@@ -628,12 +728,17 @@ theorem streaming_aead_seal_eq_rfc8439
       streamingPoly1305AeadTag stepFn ((blockFn key 0 nonce).take 32) aadChunks
         (chunkedChaCha20Stream blockFn key nonce 1 ptChunks) =
       aeadTag key nonce aadChunks.flatten (chacha20Xor key 1 nonce ptChunks.flatten) := by
-    rw [hotk, streaming_aead_chunk_framing_eq_rfc8439 stepFn hpoly key nonce aadChunks _
-          hAadAlign hctAlign16 hLenCt, hctFlat]
-  exact ⟨hctFlat, htag, hctAlign64⟩
+    rw [hotk, (streaming_aead_chunk_framing_eq_rfc8439 stepFn hpoly key nonce aadChunks _
+          hAadAlign hctAlign16 hLenCt).1, hctFlat]
+  have hNoWrap : ∀ i : Nat, i < (ptChunks.flatten.length + 63) / 64 →
+      1 ≤ (1 + i) % NobleRfc8439Sem.mask32 ∧ (1 + i) % NobleRfc8439Sem.mask32 = 1 + i := by
+    intro i hi
+    have h := chacha20_stream_counter_no_wrap ptChunks.flatten.length hLenPre.2 i hi
+    exact ⟨h.1, h.2.1⟩
+  exact ⟨hctFlat, htag, hctAlign64, hNoWrap⟩
 
 /-- Streaming AEAD Open refines monolithic RFC 8439 §2.8 `aeadOpen` for ALL chunked
-`aad` and `ct` with `aad.length < 2^61` and `ct.length < 2^61`. -/
+`aad` (`< 2^64`) and `ct` (`≤ (2^32 - 1) * 64`). -/
 theorem streaming_aead_open_eq_rfc8439
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
@@ -653,16 +758,16 @@ theorem streaming_aead_open_eq_rfc8439
   have ⟨hptFlat, _⟩ :=
     chunked_chacha20_counter_loop_eq_rfc8439 blockFn hcc key nonce ctChunks 1 hCtAlign
   rw [hotk,
-      streaming_aead_chunk_framing_eq_rfc8439 stepFn hpoly key nonce aadChunks ctChunks
-        hAadAlign hctAlign16 hLenPre,
+      (streaming_aead_chunk_framing_eq_rfc8439 stepFn hpoly key nonce aadChunks ctChunks
+        hAadAlign hctAlign16 hLenPre).1,
       hptFlat,
       totalChunkBytes_eq_flatten_len ctChunks]
 
 /-- **Main Round-Trip Theorem (`streaming_aead_seal_open_roundtrip_arbitrary_len`)**:
-For ALL keys, ALL nonces, ALL well-chunked AAD (`aad.length < 2^61`), and ALL well-chunked
-plaintexts (`pt.length < 2^61`, all bytes `< 256`), chunked streaming AEAD `seal` followed
-by chunked streaming AEAD `open` recovers the EXACT plaintext byte-for-byte — lifting the
-1,024 B single-buffer cap completely! -/
+For ALL keys, ALL nonces, ALL well-chunked AAD (`aad.length < 2^64`), and ALL well-chunked
+plaintexts (`pt.length ≤ (2^32 - 1) * 64`, all bytes `< 256`), chunked streaming AEAD `seal`
+followed by chunked streaming AEAD `open` recovers the EXACT plaintext byte-for-byte — lifting
+the 1,024 B single-buffer cap up to the exact RFC 8439 32-bit block-counter ceiling! -/
 theorem streaming_aead_seal_open_roundtrip_arbitrary_len
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
@@ -677,7 +782,7 @@ theorem streaming_aead_seal_open_roundtrip_arbitrary_len
     streamingAeadOpen blockFn stepFn key nonce aadChunks sealed.1 sealed.2 =
       .ok ptChunks.flatten := by
   dsimp only
-  have ⟨hctFlat, htag, hctAlign64⟩ :=
+  have ⟨hctFlat, htag, hctAlign64, _⟩ :=
     streaming_aead_seal_eq_rfc8439 blockFn stepFn hcc hpoly key nonce aadChunks ptChunks
       hAadAlign hPtAlign hLenPre
   have hLenCt : ArbitraryLenPre aadChunks.flatten
@@ -692,8 +797,9 @@ theorem streaming_aead_seal_open_roundtrip_arbitrary_len
   exact aead_roundtrip key nonce aadChunks.flatten ptChunks.flatten hBytes
 
 /-- **Universal Tamper Fail-Closed Theorem (`streaming_aead_tamper_fails_closed_arbitrary_len`)**:
-Any modified authentication tag on ANY arbitrary-length chunked stream (`< 2^61`) is rejected
-fail-closed with an exact `pt.length`-byte all-zero output buffer. -/
+Any modified authentication tag on ANY RFC-8439-bounded chunked stream (`aad.length < 2^64`,
+`pt.length ≤ (2^32 - 1) * 64`) is rejected fail-closed with an exact `pt.length`-byte all-zero
+output buffer. -/
 theorem streaming_aead_tamper_fails_closed_arbitrary_len
     (blockFn : List Nat → Nat → List Nat → List Nat)
     (stepFn  : Nat → Nat → List Nat → Nat)
@@ -707,7 +813,7 @@ theorem streaming_aead_tamper_fails_closed_arbitrary_len
     streamingAeadOpen blockFn stepFn key nonce aadChunks
       (streamingAeadSeal blockFn stepFn key nonce aadChunks ptChunks).1 tag' =
       .err (List.replicate ptChunks.flatten.length 0) := by
-  have ⟨hctFlat, htag, hctAlign64⟩ :=
+  have ⟨hctFlat, htag, hctAlign64, _⟩ :=
     streaming_aead_seal_eq_rfc8439 blockFn stepFn hcc hpoly key nonce aadChunks ptChunks
       hAadAlign hPtAlign hLenPre
   have hLenCt : ArbitraryLenPre aadChunks.flatten
@@ -749,12 +855,11 @@ private theorem witnessPt_len : witnessPtChunksGt2048.flatten.length = 2113 := b
   simp only [witnessPtChunksGt2048, List.flatten_cons, List.flatten_nil, List.append_nil,
     List.length_append, List.length_replicate]
 
-private theorem lt_pow61_of_lt_4096 {n : Nat} (h : n < 4096) : n < maxAeadStreamLen := by
-  have h1 : (4096 : Nat) = 2 ^ 12 := by decide
-  have h2 : 2 ^ 12 ≤ 2 ^ 61 := Nat.pow_le_pow_right (by decide) (by decide)
-  unfold maxAeadStreamLen
-  rw [h1] at h
-  exact Nat.lt_of_lt_of_le h h2
+private theorem lt_aadMax_of_lt_4096 {n : Nat} (h : n < 4096) : n < maxAeadAadLen := by
+  unfold maxAeadAadLen; omega
+
+private theorem le_streamMax_of_lt_4096 {n : Nat} (h : n < 4096) : n ≤ maxAeadStreamLen := by
+  unfold maxAeadStreamLen; omega
 
 private theorem witnessPt_bytes_lt256 :
     ∀ b ∈ witnessPtChunksGt2048.flatten, b < 256 := by
@@ -799,8 +904,8 @@ theorem streaming_aead_nonvacuous_gt_2048 :
     refine .cons _ _ (fun h => by cases h) (by rw [List.length_replicate]) ?_
     refine .cons _ _ (fun h => by cases h) (by rw [List.length_replicate]) (.single _)
   have hLenPre : ArbitraryLenPre witnessAadChunks.flatten witnessPtChunksGt2048.flatten :=
-    ⟨lt_pow61_of_lt_4096 (by rw [witnessAad_len]; decide),
-     lt_pow61_of_lt_4096 (by rw [witnessPt_len]; decide)⟩
+    ⟨lt_aadMax_of_lt_4096 (by rw [witnessAad_len]; decide),
+     le_streamMax_of_lt_4096 (by rw [witnessPt_len]; decide)⟩
   have hNotCap : ¬ LegacySingleBufferCap1024 witnessAadChunks.flatten witnessPtChunksGt2048.flatten := by
     intro hcap
     unfold LegacySingleBufferCap1024 at hcap
