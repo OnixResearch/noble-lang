@@ -78,6 +78,13 @@ pub const E_NSTO_TOO_MANY_MODULES: &str = "E_NSTO_TOO_MANY_MODULES";
 pub const E_NSTO_HOTSWAP_DEP_EVICTED: &str = "E_NSTO_HOTSWAP_DEP_EVICTED";
 /// Denial code: hot-swap candidate loosened `local_insn_bound` above active callee contract.
 pub const E_NSTO_HOTSWAP_INSN_WIDENED: &str = "E_NSTO_HOTSWAP_INSN_WIDENED";
+/// Denial code: hot-swap candidate widened transitive `inclusive_stack_bytes` above active callee.
+pub const E_NSTO_HOTSWAP_INCLUSIVE_STACK_WIDENED: &str = "E_NSTO_HOTSWAP_INCLUSIVE_STACK_WIDENED";
+/// Denial code: hot-swap candidate widened transitive `inclusive_insn_bound` above active callee.
+pub const E_NSTO_HOTSWAP_INCLUSIVE_INSN_WIDENED: &str = "E_NSTO_HOTSWAP_INCLUSIVE_INSN_WIDENED";
+/// Denial code: `hot_swap_tighter_callee` attempted unverified overwrite of `callee_contract`.
+pub const E_NSTO_CALLEE_CONTRACT_OVERWRITE_FORBIDDEN: &str =
+    "E_NSTO_CALLEE_CONTRACT_OVERWRITE_FORBIDDEN";
 /// Denial code: hot-swap target module slot index does not exist.
 pub const E_NSTO_INVALID_MODULE_SLOT: &str = "E_NSTO_INVALID_MODULE_SLOT";
 /// Denial code: base address allocation overflowed `u64` or failed 4 KiB alignment.
@@ -102,6 +109,9 @@ pub enum NstoDagLinkErrorKind {
     ResourceLimitExceeded,
     HotswapDepEvicted,
     HotswapInsnWidened,
+    HotswapInclusiveStackWidened,
+    HotswapInclusiveInsnWidened,
+    CalleeContractOverwriteForbidden,
     InvalidModuleSlot,
     BaseAllocOverflow,
     RefinementContractMissing,
@@ -126,6 +136,9 @@ impl NstoDagLinkErrorKind {
             Self::ResourceLimitExceeded => E_NSTO_RESOURCE_LIMIT_EXCEEDED,
             Self::HotswapDepEvicted => E_NSTO_HOTSWAP_DEP_EVICTED,
             Self::HotswapInsnWidened => E_NSTO_HOTSWAP_INSN_WIDENED,
+            Self::HotswapInclusiveStackWidened => E_NSTO_HOTSWAP_INCLUSIVE_STACK_WIDENED,
+            Self::HotswapInclusiveInsnWidened => E_NSTO_HOTSWAP_INCLUSIVE_INSN_WIDENED,
+            Self::CalleeContractOverwriteForbidden => E_NSTO_CALLEE_CONTRACT_OVERWRITE_FORBIDDEN,
             Self::InvalidModuleSlot => E_NSTO_INVALID_MODULE_SLOT,
             Self::BaseAllocOverflow => E_NSTO_BASE_ALLOC_OVERFLOW,
             Self::RefinementContractMissing => E_NSTO_REFINEMENT_CONTRACT_MISSING,
@@ -496,6 +509,24 @@ fn validate_module_contract_binding(
         ));
     }
     if let Some(ref contract) = unit.callee_contract {
+        let canonical_cid = contract.canonical_contract_id().map_err(|e| {
+            NstoDagLinkError::new(
+                NstoDagLinkErrorKind::ContractIdMismatch,
+                format!(
+                    "module `{}` RefinementCalleeContract canonical_contract_id failed: {e}",
+                    unit.module_name
+                ),
+            )
+        })?;
+        if !ct_root_eq(&canonical_cid, &unit.contract_id) {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::ContractIdMismatch,
+                format!(
+                    "module `{}` RefinementCalleeContract canonical_contract_id disagrees with unit.contract_id",
+                    unit.module_name
+                ),
+            ));
+        }
         let local_stack = artifact_local_max_stack(artifact);
         if local_stack > contract.max_stack_bytes {
             return Err(NstoDagLinkError::new(
@@ -1105,6 +1136,19 @@ impl LinkedNstoDag {
                 ),
             ));
         }
+        // P0-4: Forbid unverified `callee_contract` overwrite in `hot_swap_tighter_callee`!
+        if candidate.callee_contract.is_some()
+            && candidate.callee_contract.as_ref() != old_slot.callee_contract.as_ref()
+        {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::CalleeContractOverwriteForbidden,
+                "hot_swap_tighter_callee forbids unverified callee_contract replacement; use hot_swap_with_refinement_subtyping",
+            ));
+        }
+
+        let old_inclusive_stack = old_slot.inclusive_stack_bytes;
+        let old_inclusive_insn = old_slot.inclusive_insn_bound;
+        let preserved_callee_contract = old_slot.callee_contract.clone();
 
         let new_artifact = parse_and_verify_nsto(&candidate.nsto_bytes)
             .map_err(NstoDagLinkError::from_nsto_error)?;
@@ -1168,7 +1212,7 @@ impl LinkedNstoDag {
         staged_slots[dep_slot_index].local_insn_bound = candidate.local_insn_bound;
         staged_slots[dep_slot_index].bound_deps = bound_deps;
         staged_slots[dep_slot_index].trampoline_addrs = new_trampolines;
-        staged_slots[dep_slot_index].callee_contract = candidate.callee_contract.clone();
+        staged_slots[dep_slot_index].callee_contract = preserved_callee_contract;
 
         // Update dependent callers' bound trampoline base pointers (zero caller rebuild!).
         let preserved_caller_slots = self.dependent_caller_slots(dep_slot_index);
@@ -1182,6 +1226,26 @@ impl LinkedNstoDag {
         }
 
         self.recompute_inclusive_bounds_for_all_slots(&mut staged_slots)?;
+
+        // P0-4: Enforce non-widening *inclusive* stack & instruction bounds on zero-reproof hot-swap!
+        if staged_slots[dep_slot_index].inclusive_stack_bytes > old_inclusive_stack {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::HotswapInclusiveStackWidened,
+                format!(
+                    "zero-reproof hot-swap widened transitive inclusive_stack_bytes ({} > {})",
+                    staged_slots[dep_slot_index].inclusive_stack_bytes, old_inclusive_stack
+                ),
+            ));
+        }
+        if staged_slots[dep_slot_index].inclusive_insn_bound > old_inclusive_insn {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::HotswapInclusiveInsnWidened,
+                format!(
+                    "zero-reproof hot-swap widened transitive inclusive_insn_bound ({} > {})",
+                    staged_slots[dep_slot_index].inclusive_insn_bound, old_inclusive_insn
+                ),
+            ));
+        }
 
         let new_digest = compute_dag_digest(self.isa, &staged_table, &staged_slots);
 
@@ -1260,6 +1324,31 @@ impl LinkedNstoDag {
             .authorize_zero_reproof_upgrade(old_contract, new_contract)
             .map_err(NstoDagLinkError::from_subtype_error)?;
 
+        // P1-1(d): Validate calling-convention / primitive-width ABI compatibility on subtype swap.
+        let zero_abi = [0u8; 32];
+        if ct_root_eq(&candidate.abi_id, &zero_abi) {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::AbiIdMismatch,
+                "subtype hot-swap candidate abi_id must be non-zero",
+            ));
+        }
+        if old_contract.param_types.len() != new_contract.param_types.len()
+            || old_contract.return_type.base_prim() != new_contract.return_type.base_prim()
+            || old_contract
+                .param_types
+                .iter()
+                .zip(new_contract.param_types.iter())
+                .any(|(o, n)| o.base_prim() != n.base_prim())
+        {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::AbiIdMismatch,
+                "subtype hot-swap candidate changed parameter/return calling-convention primitive ABI",
+            ));
+        }
+
+        let old_inclusive_stack = old_slot.inclusive_stack_bytes;
+        let old_inclusive_insn = old_slot.inclusive_insn_bound;
+
         // 2. Parse & verify candidate .nsto binary + contract_id binding.
         let new_artifact = parse_and_verify_nsto(&candidate.nsto_bytes)
             .map_err(NstoDagLinkError::from_nsto_error)?;
@@ -1298,41 +1387,8 @@ impl LinkedNstoDag {
         let new_dep_slots =
             self.verify_candidate_deps_and_acyclicity(dep_slot_index, old_key, &new_artifact)?;
 
-        // 4. Enforce non-escalating capability masks and non-widening stack across all existing entries.
-        let old_art = self
-            .base_table
-            .slot(dep_slot_index)
-            .ok_or_else(|| {
-                NstoDagLinkError::new(
-                    NstoDagLinkErrorKind::InvalidModuleSlot,
-                    "base table slot missing",
-                )
-            })?
-            .artifact();
-        if new_artifact.entry_count() < old_art.entry_count() {
-            return Err(NstoDagLinkError::new(
-                NstoDagLinkErrorKind::NstoCore(NstoErrorKind::HotswapEntryCountShrank),
-                "subtype hot-swap shrank exported entry count",
-            ));
-        }
-        for (old_e, new_e) in old_art.entries().iter().zip(new_artifact.entries().iter()) {
-            if (new_e.cap_mask() & !old_e.cap_mask()) != 0 {
-                return Err(NstoDagLinkError::new(
-                    NstoDagLinkErrorKind::NstoCore(NstoErrorKind::HotswapCapEscalation),
-                    "subtype hot-swap escalated entry capability mask",
-                ));
-            }
-            if new_e.stack_bound_bytes() > old_e.stack_bound_bytes() {
-                return Err(NstoDagLinkError::new(
-                    NstoDagLinkErrorKind::NstoCore(NstoErrorKind::HotswapStackWidened),
-                    "subtype hot-swap widened entry stack_bound_bytes",
-                ));
-            }
-        }
-
-        // 5. Allocate a fresh disjoint 4 KiB-aligned RX region and rebuild the Verus-verified
-        //    ArtifactBaseTableCore proving pairwise W^X disjointness against ALL active slots AND
-        //    against the retiring old slot region!
+        // 4. Verify `old_slot` actually exports `cert.old_contract_id()` and allocate disjoint 4 KiB
+        //    RX region, preserving ALL `ArtifactBaseTableCore` slot generations!
         let aligned_span = align_up_4k(new_artifact.code_len())?;
         let new_base_addr = self.next_alloc_addr;
         let next_cursor = new_base_addr.checked_add(aligned_span).ok_or_else(|| {
@@ -1341,44 +1397,20 @@ impl LinkedNstoDag {
                 "subtype hot-swap RX allocation overflowed u64",
             )
         })?;
-
         let old_base_addr = old_slot.base_addr;
-        let new_generation = old_slot.generation.checked_add(1).ok_or_else(|| {
-            NstoDagLinkError::new(
-                NstoDagLinkErrorKind::NstoCore(NstoErrorKind::LayoutOverflow),
-                "subtype hot-swap generation overflow",
+
+        // Stage into a cloned `ArtifactBaseTableCore` via `hot_swap_artifact_subtype` so ALL
+        // other slots preserve their generations and slot `dep_slot_index` advances `gen -> gen + 1`!
+        let mut staged_table = self.base_table.clone();
+        let new_generation = staged_table
+            .hot_swap_artifact_subtype(
+                dep_slot_index,
+                new_base_addr,
+                new_artifact.clone(),
+                &cert.old_contract_id(),
+                &cert.new_contract_id(),
             )
-        })?;
-
-        // Validate disjointness between retiring old slot and new staged region using Verus table.
-        let mut retiring_check = ArtifactBaseTableCore::new();
-        let _ = retiring_check
-            .register_artifact(old_base_addr, old_art.clone())
             .map_err(NstoDagLinkError::from_nsto_error)?;
-        let _ = retiring_check
-            .register_artifact(new_base_addr, new_artifact.clone())
-            .map_err(NstoDagLinkError::from_nsto_error)?;
-
-        // Build replacement ArtifactBaseTableCore with exact slot indices preserved and Verus
-        // W^X disjointness verified across all slots.
-        let mut staged_table = ArtifactBaseTableCore::new();
-        for s_idx in 0..self.base_table.len() {
-            if s_idx == dep_slot_index {
-                let _ = staged_table
-                    .register_artifact(new_base_addr, new_artifact.clone())
-                    .map_err(NstoDagLinkError::from_nsto_error)?;
-            } else {
-                let s = self.base_table.slot(s_idx).ok_or_else(|| {
-                    NstoDagLinkError::new(
-                        NstoDagLinkErrorKind::InvalidModuleSlot,
-                        "missing existing slot during subtype table rebuild",
-                    )
-                })?;
-                let _ = staged_table
-                    .register_artifact(s.base_addr(), s.artifact().clone())
-                    .map_err(NstoDagLinkError::from_nsto_error)?;
-            }
-        }
 
         let mut new_trampolines = Vec::with_capacity(new_artifact.entry_count() as usize);
         for e_idx in 0..new_artifact.entry_count() {
@@ -1424,6 +1456,27 @@ impl LinkedNstoDag {
         }
 
         self.recompute_inclusive_bounds_for_all_slots(&mut staged_slots)?;
+
+        // P0-4: Enforce non-widening *inclusive* stack & instruction bounds on subtype hot-swap!
+        if staged_slots[dep_slot_index].inclusive_stack_bytes > old_inclusive_stack {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::HotswapInclusiveStackWidened,
+                format!(
+                    "subtype hot-swap widened transitive inclusive_stack_bytes ({} > {})",
+                    staged_slots[dep_slot_index].inclusive_stack_bytes, old_inclusive_stack
+                ),
+            ));
+        }
+        if staged_slots[dep_slot_index].inclusive_insn_bound > old_inclusive_insn {
+            return Err(NstoDagLinkError::new(
+                NstoDagLinkErrorKind::HotswapInclusiveInsnWidened,
+                format!(
+                    "subtype hot-swap widened transitive inclusive_insn_bound ({} > {})",
+                    staged_slots[dep_slot_index].inclusive_insn_bound, old_inclusive_insn
+                ),
+            ));
+        }
+
         let new_digest = compute_dag_digest(self.isa, &staged_table, &staged_slots);
 
         // Atomic commit.
@@ -1454,3 +1507,267 @@ impl LinkedNstoDag {
 /// Compile-time invariant check verifying page size and max file size alignment.
 const _: () = assert!(NSTO_DAG_PAGE_SIZE_4K == 4096);
 const _: () = assert!(NSTO_MAX_FILE_BYTES == 64 * 1024 * 1024);
+
+#[cfg(test)]
+mod p0_4_p1_1_hotswap_tests {
+    use super::*;
+    use crate::nsto_subtype_edges::parse_canonical_refined_type;
+    use noble_verify_core::store_linked::{
+        build_nsto_bytes, compute_nsto_artifact_blake3, NstoDepRecord, NstoEntrySpec,
+    };
+    use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
+
+    fn tag(s: &str) -> [u8; 32] {
+        *blake3::hash(s.as_bytes()).as_bytes()
+    }
+
+    fn mk_unit(
+        name: &str,
+        spec_id: [u8; 32],
+        contract_id: [u8; 32],
+        abi_id: [u8; 32],
+        deps: &[([u8; 32], [u8; 32])],
+        body: Vec<u8>,
+        stack: u32,
+        insn: u64,
+        callee_contract: Option<RefinementCalleeContract>,
+    ) -> NstoModuleUnit {
+        let dep_recs: Vec<NstoDepRecord> = deps
+            .iter()
+            .map(|&(a, b)| NstoDepRecord {
+                dep_artifact_blake3: a,
+                dep_abi_id: b,
+            })
+            .collect();
+        let nsto_bytes = build_nsto_bytes(
+            NstoIsa::X86_64Baseline,
+            &dep_recs,
+            &[NstoEntrySpec {
+                contract_id,
+                body,
+                stack_bound_bytes: stack,
+                cap_mask: 0x03,
+            }],
+        )
+        .expect("build nsto");
+        NstoModuleUnit {
+            module_name: String::from(name),
+            spec_id,
+            contract_id,
+            abi_id,
+            local_insn_bound: insn,
+            nsto_bytes,
+            callee_contract,
+        }
+    }
+
+    #[test]
+    fn neg_p0_4_transitive_inclusive_bound_widening_rejected() {
+        let heavy = mk_unit(
+            "heavy",
+            tag("spec:heavy"),
+            tag("cid:heavy"),
+            tag("abi:heavy"),
+            &[],
+            vec![0x90, 0xC3],
+            1000,
+            500,
+            None,
+        );
+        let heavy_b3 = compute_nsto_artifact_blake3(&heavy.nsto_bytes);
+
+        let leaf_spec = tag("spec:leaf");
+        let leaf_cid = tag("cid:leaf");
+        let leaf_abi = tag("abi:leaf");
+        let leaf = mk_unit(
+            "leaf",
+            leaf_spec,
+            leaf_cid,
+            leaf_abi,
+            &[],
+            vec![0xC3],
+            128,
+            50,
+            None,
+        );
+        let leaf_b3 = compute_nsto_artifact_blake3(&leaf.nsto_bytes);
+
+        let caller = mk_unit(
+            "caller",
+            tag("spec:caller"),
+            tag("cid:caller"),
+            tag("abi:caller"),
+            &[(leaf_b3, leaf_abi)],
+            vec![0x90, 0x90, 0xC3],
+            64,
+            20,
+            None,
+        );
+
+        let policy = NstoDagLinkPolicy {
+            expected_isa: Some(NstoIsa::X86_64Baseline),
+            base_addr_start: 0x6000_0000,
+            budget: NstoResourceBudget {
+                max_inclusive_stack_bytes: 8192,
+                max_inclusive_insn_bound: 8192,
+            },
+        };
+        let mut dag = link_nsto_dag(&[heavy, leaf, caller], &policy).expect("link dag");
+        let leaf_slot = dag.slot_by_name("leaf").expect("leaf").dep_slot_index();
+        let digest_before = *dag.dag_digest_blake3();
+
+        // Exploit: swap 128B leaf -> 64B local stack + 1000B admitted dep (= 1064B inclusive > 128B)!
+        let widened_leaf = mk_unit(
+            "leaf",
+            leaf_spec,
+            leaf_cid,
+            leaf_abi,
+            &[(heavy_b3, tag("abi:heavy"))],
+            vec![0x48, 0x31, 0xC0, 0xC3],
+            64,
+            10,
+            None,
+        );
+        let err = dag
+            .hot_swap_tighter_callee(leaf_slot, &widened_leaf)
+            .expect_err("transitive inclusive stack widening (1064B > 128B) MUST fail closed");
+        assert_eq!(err.code, E_NSTO_HOTSWAP_INCLUSIVE_STACK_WIDENED);
+        assert_eq!(*dag.dag_digest_blake3(), digest_before);
+    }
+
+    #[test]
+    fn neg_p0_4_two_step_callee_contract_poisoning_rejected_and_generations_preserved() {
+        let in_v1 = parse_canonical_refined_type(RefinePrimType::U64, "self <= 1024").expect("in1");
+        let out_v1 = parse_canonical_refined_type(RefinePrimType::U64, "self <= 4096").expect("out1");
+        let c_v1 = RefinementCalleeContract {
+            param_types: vec![in_v1.clone()],
+            return_type: out_v1.clone(),
+            max_stack_bytes: 128,
+            max_insn_bound: 100,
+        };
+        let cid_v1 = c_v1.canonical_contract_id().expect("cid1");
+        let spec_a = tag("spec:a");
+        let abi_a = tag("abi:a:v1");
+        let mod_a = mk_unit(
+            "mod_a",
+            spec_a,
+            cid_v1,
+            abi_a,
+            &[],
+            vec![0xC3],
+            128,
+            100,
+            Some(c_v1.clone()),
+        );
+
+        let spec_b = tag("spec:b");
+        let cid_b = tag("cid:b");
+        let abi_b = tag("abi:b");
+        let mod_b = mk_unit(
+            "mod_b",
+            spec_b,
+            cid_b,
+            abi_b,
+            &[],
+            vec![0x90, 0xC3],
+            64,
+            50,
+            None,
+        );
+
+        let policy = NstoDagLinkPolicy {
+            expected_isa: Some(NstoIsa::X86_64Baseline),
+            base_addr_start: 0x7000_0000,
+            budget: NstoResourceBudget {
+                max_inclusive_stack_bytes: 4096,
+                max_inclusive_insn_bound: 4096,
+            },
+        };
+        let mut dag = link_nsto_dag(&[mod_a, mod_b], &policy).expect("link");
+        let slot_a = dag.slot_by_name("mod_a").expect("a").dep_slot_index();
+        let slot_b = dag.slot_by_name("mod_b").expect("b").dep_slot_index();
+
+        // Advance mod_b to generation 2 via regular hot-swap.
+        let mod_b_v2 = mk_unit(
+            "mod_b",
+            spec_b,
+            cid_b,
+            abi_b,
+            &[],
+            vec![0x90, 0x90, 0xC3],
+            32,
+            25,
+            None,
+        );
+        let r_b = dag
+            .hot_swap_tighter_callee(slot_b, &mod_b_v2)
+            .expect("swap b gen 1 -> 2");
+        assert_eq!(r_b.new_generation(), 2);
+        assert_eq!(dag.base_table().slot(slot_b).expect("slot b").generation(), 2);
+
+        // Exploit: 2-step callee_contract poisoning via hot_swap_tighter_callee!
+        let weak_contract = RefinementCalleeContract {
+            param_types: vec![in_v1.clone()],
+            return_type: parse_canonical_refined_type(RefinePrimType::U64, "self <= 999999")
+                .expect("weak"),
+            max_stack_bytes: 128,
+            max_insn_bound: 100,
+        };
+        let poison_a = mk_unit(
+            "mod_a",
+            spec_a,
+            cid_v1,
+            abi_a,
+            &[],
+            vec![0x90, 0xC3],
+            96,
+            80,
+            Some(weak_contract),
+        );
+        let err_poison = dag
+            .hot_swap_tighter_callee(slot_a, &poison_a)
+            .expect_err("unverified callee_contract overwrite MUST be rejected fail-closed");
+        assert_eq!(err_poison.code, E_NSTO_CALLEE_CONTRACT_OVERWRITE_FORBIDDEN);
+
+        // Positive P1-1: Valid subtype hot-swap on mod_a MUST advance slot_a gen 1 -> 2
+        // AND preserve slot_b's ArtifactBaseTableCore generation == 2 (NOT reset to 1)!
+        let in_v2 = parse_canonical_refined_type(RefinePrimType::U64, "self <= 2048").expect("in2");
+        let out_v2 = parse_canonical_refined_type(RefinePrimType::U64, "self <= 2048").expect("out2");
+        let c_v2 = RefinementCalleeContract {
+            param_types: vec![in_v2.clone()],
+            return_type: out_v2.clone(),
+            max_stack_bytes: 64,
+            max_insn_bound: 60,
+        };
+        let cid_v2 = c_v2.canonical_contract_id().expect("cid2");
+        let mut catalog = NstoSubtypeEdgeCatalog::new();
+        catalog.prove_and_insert_edge(&in_v1, &in_v2).expect("in edge");
+        catalog.prove_and_insert_edge(&out_v2, &out_v1).expect("out edge");
+
+        let mod_a_v2 = mk_unit(
+            "mod_a",
+            spec_a,
+            cid_v2,
+            tag("abi:a:v2"),
+            &[],
+            vec![0x48, 0x89, 0xF8, 0xC3],
+            64,
+            60,
+            Some(c_v2),
+        );
+        let r_sub = dag
+            .hot_swap_with_refinement_subtyping(slot_a, &mod_a_v2, &catalog)
+            .expect("valid subtype swap");
+        assert_eq!(r_sub.new_generation(), 2);
+        assert_eq!(
+            dag.base_table().slot(slot_a).expect("slot a").generation(),
+            2,
+            "swapped slot generation in ArtifactBaseTableCore must advance to 2"
+        );
+        assert_eq!(
+            dag.base_table().slot(slot_b).expect("slot b").generation(),
+            2,
+            "sibling slot generation in ArtifactBaseTableCore MUST be preserved (NOT reset to 1)"
+        );
+    }
+}

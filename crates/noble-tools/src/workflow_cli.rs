@@ -20,6 +20,7 @@
 //!   `SimulatedWxMemoryPort`) or consumer-owned sibling binaries (`noble-pcc` /
 //!   `noble-witness-check`).
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::io::Read;
@@ -35,6 +36,7 @@ use noble_verify_core::lean_kernel_nostd::{
 use noble_verify_core::npkg_core::{
     verify_npkg_structural_bytes, NpkgContainerFormat, NpkgElfKind, NPKG_MAX_FILE_BYTES,
 };
+use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
 use noble_verify_core::ports::{
     ExecMemoryPort, NoStdLeanKernel, SimulatedWxMemoryPort, WxPageState, NOSTD_LEAN_KERNEL_ID,
 };
@@ -1089,13 +1091,22 @@ pub fn derive_four_layer_identity(
     Ok(id)
 }
 
-/// Read-only inspection of an external evidence/receipt JSON file (CLI NEVER mints receipts!).
+/// Read-only diagnostic inspection of an external evidence/receipt JSON file.
+///
+/// SECURITY INVARIANT (`P0-2`): Untrusted JSON evidence files NEVER grant `SpecVerified`
+/// or `proof_replayed = true` and NEVER admit execution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ExternalEvidenceSummary {
-    verification_depth: VerificationDepth,
-    proof_replayed: bool,
+    diagnostic_depth: VerificationDepth,
     spec_id: Option<String>,
     artifact_blake3: Option<String>,
+}
+
+fn clamp_unauthenticated_depth(depth: VerificationDepth) -> VerificationDepth {
+    match depth {
+        VerificationDepth::SpecVerified => VerificationDepth::AuthenticatedUnreplayed,
+        other => other,
+    }
 }
 
 fn parse_external_evidence_file(path: &Path) -> Result<ExternalEvidenceSummary, WorkflowError> {
@@ -1110,7 +1121,7 @@ fn parse_external_evidence_file(path: &Path) -> Result<ExternalEvidenceSummary, 
         WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, "evidence JSON must be an object")
     })?;
 
-    let depth = if let Some(raw_depth) = obj.get("verification_depth").and_then(Value::as_str) {
+    let raw_depth = if let Some(raw_depth) = obj.get("verification_depth").and_then(Value::as_str) {
         VerificationDepth::parse_strict(raw_depth)?
     } else if let Some(status) = obj.get("status").and_then(Value::as_str) {
         match status {
@@ -1123,16 +1134,13 @@ fn parse_external_evidence_file(path: &Path) -> Result<ExternalEvidenceSummary, 
         VerificationDepth::Unverified
     };
 
-    let proof_replayed = obj
-        .get("proof_replayed")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    // Never trust raw JSON booleans or unauthenticated `spec_verified` labels to escalate admission!
+    let diagnostic_depth = clamp_unauthenticated_depth(raw_depth);
     let spec_id = optional_json_hex64(obj, "spec_id", E_NCLI_INVALID_ARTIFACT)?;
     let artifact_blake3 = optional_json_hex64(obj, "artifact_blake3", E_NCLI_INVALID_ARTIFACT)?;
 
     Ok(ExternalEvidenceSummary {
-        verification_depth: depth,
-        proof_replayed,
+        diagnostic_depth,
         spec_id,
         artifact_blake3,
     })
@@ -1308,19 +1316,39 @@ pub fn evaluate_admission_gate(
     }
 }
 
-/// Replays an `NLD1` binary delta export through the embedded `#![no_std]` CIC kernel (`NoStdLeanKernel`).
+/// Consumer-owned expected Lean 4 theorem statement AST binding the verified `.npkg` header
+/// `spec_id` and executable `exec_text_blake3` inside `NoStdLeanKernel::verify_binary_delta_export`:
+/// `NobleSpecVerified (NobleSpecId.<spec_id_hex>) (NobleExecText.<exec_text_blake3>)`.
+pub fn build_workflow_expected_statement(
+    spec_id_hex: &str,
+    exec_text_blake3: &str,
+) -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::app_chain(
+        OptionBNoStdExprAst::Const("NobleSpecVerified".to_string()),
+        vec![
+            OptionBNoStdExprAst::Const(format!("NobleSpecId.{spec_id_hex}")),
+            OptionBNoStdExprAst::Const(format!("NobleExecText.{exec_text_blake3}")),
+        ],
+    )
+}
+
+/// Replays an `NLD1` binary delta export through the embedded `#![no_std]` CIC kernel (`NoStdLeanKernel`)
+/// against a consumer-derived expected theorem statement bound to `(spec_id, exec_text_blake3)`.
 struct Nld1ReplaySummary {
     delta_blake3: String,
     base_closure_blake3: String,
     delta_checked_decls: usize,
     axioms_used: Vec<String>,
     replayed_by_nostd_kernel: bool,
+    statement_bound: bool,
 }
 
 fn verify_nld1_payload(
     nld1_bytes: &[u8],
     base_ndjson_path: Option<&Path>,
     target_decl: Option<String>,
+    expected_spec_id_hex: &str,
+    expected_exec_text_blake3: &str,
 ) -> Result<Nld1ReplaySummary, WorkflowError> {
     let delta_blake3 = encode_hex(blake3::hash(nld1_bytes).as_bytes());
     let decoded = decode_binary_delta_export(nld1_bytes).map_err(|e| {
@@ -1333,6 +1361,20 @@ fn verify_nld1_payload(
 
     if let Some(base_path) = base_ndjson_path {
         let base_bytes = read_regular_file_nofollow(base_path, MAX_NDJSON_FILE_BYTES)?;
+        let resolved_root = target_decl.or_else(|| {
+            decoded
+                .decls()
+                .last()
+                .map(|d| decoded.display_name(d.name))
+        });
+        let Some(root_name) = resolved_root else {
+            return Err(WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                "NLD1 delta contains zero declarations; cannot bind target theorem",
+            ));
+        };
+        let expected_stmt =
+            build_workflow_expected_statement(expected_spec_id_hex, expected_exec_text_blake3);
         let kernel = NoStdLeanKernel::new();
         let checkpoint = kernel
             .checkpoint_base_env(
@@ -1343,8 +1385,8 @@ fn verify_nld1_payload(
             )
             .map_err(|e| WorkflowError::fail(e.code, e.message))?;
         let policy = DeltaVerifyPolicy {
-            target_root: target_decl,
-            expected_statement: None,
+            target_root: Some(root_name),
+            expected_statement: Some(expected_stmt),
             max_wire_bytes: MAX_DELTA_WIRE_BYTES,
             limits: WORKFLOW_KERNEL_LIMITS,
         };
@@ -1357,6 +1399,7 @@ fn verify_nld1_payload(
             delta_checked_decls: report.delta_checked_decls(),
             axioms_used: report.axioms_used().to_vec(),
             replayed_by_nostd_kernel: true,
+            statement_bound: true,
         })
     } else {
         Ok(Nld1ReplaySummary {
@@ -1365,11 +1408,16 @@ fn verify_nld1_payload(
             delta_checked_decls: usize::try_from(decoded.delta_decl_count()).unwrap_or(0),
             axioms_used: Vec::new(),
             replayed_by_nostd_kernel: false,
+            statement_bound: false,
         })
     }
 }
 
-/// Inspects metadata embedded inside `.npkg` JSON trailer (if present) for `verification_depth`.
+/// Inspects unauthenticated metadata embedded inside `.npkg` JSON trailer (if present).
+///
+/// SECURITY INVARIANT (`P0-2`): Unauthenticated `.npkg` metadata MUST NEVER return
+/// `VerificationDepth::SpecVerified`; any self-claimed `"spec_verified"` is downgraded to
+/// `VerificationDepth::AuthenticatedUnreplayed` until consumer-bound `NLD1` replay succeeds.
 fn inspect_npkg_embedded_depth(metadata_json: &[u8]) -> (VerificationDepth, Option<String>) {
     if metadata_json.is_empty() {
         return (VerificationDepth::AuthenticatedUnreplayed, None);
@@ -1380,11 +1428,12 @@ fn inspect_npkg_embedded_depth(metadata_json: &[u8]) -> (VerificationDepth, Opti
     let Some(obj) = val.as_object() else {
         return (VerificationDepth::Unverified, None);
     };
-    let depth = obj
+    let raw_depth = obj
         .get("verification_depth")
         .and_then(Value::as_str)
         .and_then(|s| VerificationDepth::parse_strict(s).ok())
         .unwrap_or(VerificationDepth::AuthenticatedUnreplayed);
+    let depth = clamp_unauthenticated_depth(raw_depth);
     let spec_id = obj
         .get("spec_id")
         .and_then(Value::as_str)
@@ -1561,7 +1610,8 @@ pub fn cmd_workflow_build(
     let (verification_depth, proof_replayed) = match evidence_path.as_deref() {
         Some(ep) => {
             let ev = parse_external_evidence_file(ep)?;
-            (ev.verification_depth, ev.proof_replayed)
+            // Untrusted evidence JSON NEVER escalates to SpecVerified or proof_replayed = true!
+            (ev.diagnostic_depth, false)
         }
         None => (VerificationDepth::Unverified, false),
     };
@@ -1817,6 +1867,15 @@ pub fn cmd_workflow_verify(
         )
     })?;
     let (embedded_depth, embedded_spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
+    let header_spec_id_hex = encode_hex(view.spec_id());
+    let exec_code_slice = if !view.exec_text_slice().is_empty() {
+        view.exec_text_slice()
+    } else if !view.payload_slice().is_empty() {
+        view.payload_slice()
+    } else {
+        &npkg_bytes[..]
+    };
+    let exec_text_blake3 = encode_hex(blake3::hash(exec_code_slice).as_bytes());
 
     let effective_nld1 = match nld1_path.as_deref() {
         Some(p) => Some(read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?),
@@ -1827,11 +1886,14 @@ pub fn cmd_workflow_verify(
             bytes,
             base_ndjson_path.as_deref(),
             target_decl,
+            &header_spec_id_hex,
+            &exec_text_blake3,
         )?),
         None => None,
     };
 
     let (depth, proof_replayed, resolved_spec_id) = resolve_verification_posture(
+        &header_spec_id_hex,
         embedded_depth,
         embedded_spec_id,
         evidence_path.as_deref(),
@@ -1990,6 +2052,20 @@ pub fn cmd_workflow_pack(
                 &WORKFLOW_KERNEL_LIMITS,
             )
             .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid base-ndjson: {e}")))?;
+            let mut expected_statements: BTreeMap<(String, String), OptionBNoStdExprAst> =
+                BTreeMap::new();
+            let exec_text = v3.exec_text_slice();
+            for sym in v3.symbols() {
+                let start = sym.exec_offset() as usize;
+                let end = start.saturating_add(sym.size_bytes() as usize);
+                let sym_bytes = exec_text.get(start..end).unwrap_or(&[]);
+                let sym_text_hex = encode_hex(blake3::hash(sym_bytes).as_bytes());
+                let sym_spec_hex = encode_hex(v3.spec_id());
+                expected_statements.insert(
+                    (sym.name().to_string(), sym.isa().to_string()),
+                    build_workflow_expected_statement(&sym_spec_hex, &sym_text_hex),
+                );
+            }
             let _ = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
                 &bytes,
                 &noble_verify_core::npkg_v3_core::NpkgV3Auth::ProofReplayWithOptionalPins {
@@ -2000,7 +2076,7 @@ pub fn cmd_workflow_pack(
                 &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
                     base_checkpoint: &ckpt,
                     expected_symbol_spec_ids: None,
-                    expected_statements: None,
+                    expected_statements: Some(&expected_statements),
                     limits: WORKFLOW_KERNEL_LIMITS,
                 },
             )
@@ -2271,6 +2347,15 @@ pub fn cmd_workflow_run(
         )
     })?;
     let (embedded_depth, embedded_spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
+    let header_spec_id_hex = encode_hex(view.spec_id());
+    let exec_code_slice = if !view.exec_text_slice().is_empty() {
+        view.exec_text_slice()
+    } else if !view.payload_slice().is_empty() {
+        view.payload_slice()
+    } else {
+        &npkg_bytes[..]
+    };
+    let exec_text_blake3 = encode_hex(blake3::hash(exec_code_slice).as_bytes());
 
     let effective_nld1 = match nld1_path.as_deref() {
         Some(p) => Some(read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?),
@@ -2281,11 +2366,14 @@ pub fn cmd_workflow_run(
             bytes,
             base_ndjson_path.as_deref(),
             target_decl,
+            &header_spec_id_hex,
+            &exec_text_blake3,
         )?),
         None => None,
     };
 
     let (depth, proof_replayed, resolved_spec_id) = resolve_verification_posture(
+        &header_spec_id_hex,
         embedded_depth,
         embedded_spec_id,
         evidence_path.as_deref(),
@@ -2660,6 +2748,7 @@ fn load_target_artifact(
 }
 
 fn resolve_verification_posture(
+    header_spec_id: &str,
     embedded_depth: VerificationDepth,
     embedded_spec_id: Option<String>,
     evidence_path: Option<&Path>,
@@ -2667,15 +2756,21 @@ fn resolve_verification_posture(
     nld1_summary: Option<&Nld1ReplaySummary>,
     artifact_blake3: &str,
 ) -> Result<(VerificationDepth, bool, Option<String>), WorkflowError> {
-    let mut depth = embedded_depth;
-    let mut proof_replayed = false;
-    let mut spec_id = embedded_spec_id;
+    // SECURITY INVARIANT (`P0-2`):
+    // - Untrusted `--evidence` JSON files, cached JSON booleans, and unauthenticated `.npkg`
+    //   metadata MUST NEVER escalate `verification_depth` to `SpecVerified` or set
+    //   `proof_replayed = true`!
+    // - ONLY live consumer-bound `NoStdLeanKernel` replay against the consumer-derived
+    //   `expected_statement` (`NobleSpecVerified <spec_id> <exec_text_blake3>`) may establish
+    //   `(VerificationDepth::SpecVerified, true)`.
+    let mut depth = clamp_unauthenticated_depth(embedded_depth);
+    let mut spec_id = embedded_spec_id.or_else(|| Some(header_spec_id.to_string()));
 
     if let Some(rec) = cached_record {
-        if rec.verification_depth != VerificationDepth::Unverified {
-            depth = rec.verification_depth;
+        let clamped_rec_depth = clamp_unauthenticated_depth(rec.verification_depth);
+        if clamped_rec_depth != VerificationDepth::Unverified {
+            depth = clamped_rec_depth;
         }
-        proof_replayed = proof_replayed || rec.proof_replayed;
         if spec_id.is_none() {
             spec_id = Some(rec.identity.spec_id.clone());
         }
@@ -2693,20 +2788,23 @@ fn resolve_verification_posture(
                 ));
             }
         }
-        depth = ev.verification_depth;
-        proof_replayed = proof_replayed || ev.proof_replayed;
-        if ev.spec_id.is_some() {
-            spec_id = ev.spec_id;
+        // Diagnostic metadata only — never escalates to SpecVerified or proof_replayed=true!
+        if ev.diagnostic_depth != VerificationDepth::Unverified {
+            depth = ev.diagnostic_depth;
         }
     }
 
     if let Some(nld1) = nld1_summary {
-        if nld1.replayed_by_nostd_kernel {
-            proof_replayed = true;
+        if nld1.replayed_by_nostd_kernel && nld1.statement_bound {
+            return Ok((
+                VerificationDepth::SpecVerified,
+                true,
+                Some(header_spec_id.to_string()),
+            ));
         }
     }
 
-    Ok((depth, proof_replayed, spec_id))
+    Ok((clamp_unauthenticated_depth(depth), false, spec_id))
 }
 
 fn npkg_format_label(fmt: NpkgContainerFormat) -> &'static str {

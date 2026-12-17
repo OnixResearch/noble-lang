@@ -11,30 +11,36 @@
 
 use noble_pcc::pqc_lms::encode_hex;
 use noble_pcc::release::wasm_t2::{
-    admit_wasm_t2_module_receipt, build_consumer_wasm_t2_statement, build_wasm_t2_option_b_stmt_ast,
+    admit_wasm_t2_module_receipt, admit_wasm_t2_module_with_token,
+    build_consumer_wasm_t2_statement, build_wasm_t2_option_b_stmt_ast,
     execute_admitted_wasm_t2_verified, AdmittedWasmT2Receipt, ConsumerWasmT2Statement,
 };
 use noble_pcc_elf_core::tcb_parsers::wasm_interp_core::WasmExecOutcome;
+use noble_verify_core::pqc_lms::{LmsPublicKey, LmsSignature};
 use serde::Serialize;
 
 pub use noble_pcc::release::wasm_t2::{
     build_consumer_wasm_t2_statement as build_wasm_t2_statement,
     build_wasm_t2_option_b_stmt_ast as build_wasm_t2_optb_ast, compute_wasm_t2_artifact_blake3,
-    compute_wasm_t2_receipt_blake3, ConsumerWasmT2Spec, ResidualAssumption,
-    UntrustedWasmT2ReceiptInput, WasmT2ExecutionMode, E_WASM_T2_BINDING_MISMATCH,
-    E_WASM_T2_EXPORT_NOT_FOUND, E_WASM_T2_FORBIDDEN_AXIOM, E_WASM_T2_INVALID_MODULE,
-    E_WASM_T2_KERNEL_GATE_FAILED, E_WASM_T2_MISSING_BASELINE_RESIDUAL,
-    E_WASM_T2_MISSING_HOST_JIT_RESIDUAL, E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL,
-    E_WASM_T2_RECEIPT_DIGEST_MISMATCH, E_WASM_T2_ROGUE_IMPORT, E_WASM_T2_SEMANTICS_MISMATCH,
+    compute_wasm_t2_receipt_blake3, wasm_t2_lms_signing_message, ConsumerWasmT2Spec,
+    LiveTripleKernelWasmT2Proof, ResidualAssumption, UntrustedWasmT2ReceiptInput,
+    VerifiedWasmT2LiveReplayToken, WasmT2ExecutionMode, E_WASM_T2_BINDING_MISMATCH,
+    E_WASM_T2_EXPORT_NOT_FOUND, E_WASM_T2_FORBIDDEN_AXIOM, E_WASM_T2_INVALID_EXPORT_NAME,
+    E_WASM_T2_INVALID_MODULE, E_WASM_T2_KERNEL_GATE_FAILED, E_WASM_T2_LMS_AUTH_FAILED,
+    E_WASM_T2_MISSING_BASELINE_RESIDUAL, E_WASM_T2_MISSING_HOST_JIT_RESIDUAL,
+    E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL, E_WASM_T2_RECEIPT_DIGEST_MISMATCH,
+    E_WASM_T2_RESIDUAL_MISMATCH, E_WASM_T2_ROGUE_IMPORT, E_WASM_T2_SEMANTICS_MISMATCH,
     E_WASM_T2_TIER_FORBIDDEN, E_WASM_T2_ULEB128_OVERFLOW, E_WASM_T2_UNGUARDED_WRAP,
-    WASM_T2_NANODA_STACK_BYTES, WASM_T2_PERMITTED_AXIOMS, WASM_T2_RECEIPT_SCHEMA,
-    WASM_T2_SEMANTICS_MODULE, WASM_T2_SOUNDNESS_THEOREM, WASM_T2_TIER_CANONICAL,
+    E_WASM_T2_UNSUPPORTED_EXEC_MODE, E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN,
+    WASM_T2_LIVE_REPLAYED_MODE, WASM_T2_NANODA_STACK_BYTES, WASM_T2_PERMITTED_AXIOMS,
+    WASM_T2_RECEIPT_SCHEMA, WASM_T2_SEMANTICS_MODULE, WASM_T2_SOUNDNESS_THEOREM,
+    WASM_T2_STRUCTURAL_ONLY_MODE, WASM_T2_TIER_CANONICAL,
 };
 pub use noble_pcc_elf_core::tcb_parsers::wasm_interp_core::{
     WasmCoreVal, WasmImportAllowlistPolicy, WASM_CORE_PAGE_SIZE,
 };
 
-use crate::{WitnessCheckError, EXPORT_DAG_UNREPLAYED_MODE, TRIPLE_KERNEL_LIVE_REPLAYED_MODE};
+use crate::{WitnessCheckError, TRIPLE_KERNEL_LIVE_REPLAYED_MODE};
 
 /// Sealed `T2_PORTABLE_BYTECODE` WASM witness verdict (`Serialize` ONLY, ZERO `Deserialize`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -56,6 +62,7 @@ pub struct VerifiedWasmT2ReceiptWitness {
     execution_mode: &'static str,
     host_wasm_jit_outside_lean_tcb: bool,
     residual_assumptions: Vec<&'static str>,
+    admitted: bool,
     live_replayed: bool,
     independent_kernel_verified: bool,
     nanoda_stack_size_bytes: u64,
@@ -80,30 +87,24 @@ impl VerifiedWasmT2ReceiptWitness {
     pub const fn execution_mode(&self) -> &'static str { self.execution_mode }
     pub const fn host_wasm_jit_outside_lean_tcb(&self) -> bool { self.host_wasm_jit_outside_lean_tcb }
     pub fn residual_assumptions(&self) -> &[&'static str] { &self.residual_assumptions }
+    pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
     pub const fn nanoda_stack_size_bytes(&self) -> u64 { self.nanoda_stack_size_bytes }
     pub fn lean_statement_signature(&self) -> &str { &self.lean_statement_signature }
 }
 
-/// Consumer-owned `T2_PORTABLE_BYTECODE` WASM statement derivation + Option B AST + receipt admission.
-pub fn verify_wasm_t2_receipt_standalone(
-    consumer_spec: &ConsumerWasmT2Spec<'_>,
-    untrusted_receipt: &UntrustedWasmT2ReceiptInput<'_>,
-) -> Result<(VerifiedWasmT2ReceiptWitness, AdmittedWasmT2Receipt), WitnessCheckError> {
-    let stmt: ConsumerWasmT2Statement = build_consumer_wasm_t2_statement(consumer_spec)
-        .map_err(|e| WitnessCheckError::new(e.code, e.message))?;
-    let _optb_ast = build_wasm_t2_option_b_stmt_ast(&stmt, "wasmArtifactBytes", "wasmCoreExpr");
-    let admitted = admit_wasm_t2_module_receipt(&stmt, consumer_spec.wasm_bytes, untrusted_receipt)
-        .map_err(WitnessCheckError::from_denial)?;
-
-    let witness = VerifiedWasmT2ReceiptWitness {
+fn build_witness_from_admitted(
+    stmt: &ConsumerWasmT2Statement,
+    admitted: &AdmittedWasmT2Receipt,
+) -> VerifiedWasmT2ReceiptWitness {
+    VerifiedWasmT2ReceiptWitness {
         schema: admitted.schema(),
         verification_tier: admitted.verification_tier(),
-        verification_mode: if admitted.live_replayed() {
+        verification_mode: if admitted.independent_kernel_verified() && admitted.admitted() {
             TRIPLE_KERNEL_LIVE_REPLAYED_MODE
         } else {
-            EXPORT_DAG_UNREPLAYED_MODE
+            WASM_T2_STRUCTURAL_ONLY_MODE
         },
         semantics_module: admitted.semantics_module(),
         soundness_theorem: admitted.soundness_theorem(),
@@ -123,11 +124,47 @@ pub fn verify_wasm_t2_receipt_standalone(
             .iter()
             .map(|r| r.canonical_str())
             .collect(),
+        admitted: admitted.admitted(),
         live_replayed: admitted.live_replayed(),
         independent_kernel_verified: admitted.independent_kernel_verified(),
         nanoda_stack_size_bytes: admitted.nanoda_stack_size_bytes(),
         lean_statement_signature: stmt.lean_statement_signature().to_string(),
-    };
+    }
+}
+
+/// Consumer-owned `T2_PORTABLE_BYTECODE` WASM structural check over an untrusted JSON receipt.
+///
+/// SECURITY INVARIANT (`P0-1`): Untrusted JSON booleans NEVER mint `admitted: true` or
+/// `independent_kernel_verified: true`. Returns `verification_mode == "structural_only_unverified"`.
+/// Use [`verify_wasm_t2_receipt_with_lms_proof`] with a real SP 800-208 LMS signature to admit!
+pub fn verify_wasm_t2_receipt_standalone(
+    consumer_spec: &ConsumerWasmT2Spec<'_>,
+    untrusted_receipt: &UntrustedWasmT2ReceiptInput<'_>,
+) -> Result<(VerifiedWasmT2ReceiptWitness, AdmittedWasmT2Receipt), WitnessCheckError> {
+    let stmt: ConsumerWasmT2Statement = build_consumer_wasm_t2_statement(consumer_spec)
+        .map_err(|e| WitnessCheckError::new(e.code, e.message))?;
+    let _optb_ast = build_wasm_t2_option_b_stmt_ast(&stmt, "wasmArtifactBytes", "wasmCoreExpr");
+    let structural = admit_wasm_t2_module_receipt(&stmt, consumer_spec.wasm_bytes, untrusted_receipt)
+        .map_err(WitnessCheckError::from_denial)?;
+    let witness = build_witness_from_admitted(&stmt, &structural);
+    Ok((witness, structural))
+}
+
+/// Authenticated consumer-owned `T2_PORTABLE_BYTECODE` WASM admission backed by a verified
+/// NIST SP 800-208 LMS signature over the consumer-derived `ConsumerWasmT2Statement`.
+pub fn verify_wasm_t2_receipt_with_lms_proof(
+    consumer_spec: &ConsumerWasmT2Spec<'_>,
+    pubkey: &LmsPublicKey,
+    sig: &LmsSignature,
+) -> Result<(VerifiedWasmT2ReceiptWitness, AdmittedWasmT2Receipt), WitnessCheckError> {
+    let stmt: ConsumerWasmT2Statement = build_consumer_wasm_t2_statement(consumer_spec)
+        .map_err(|e| WitnessCheckError::new(e.code, e.message))?;
+    let _optb_ast = build_wasm_t2_option_b_stmt_ast(&stmt, "wasmArtifactBytes", "wasmCoreExpr");
+    let token = VerifiedWasmT2LiveReplayToken::verify_lms_signature(&stmt, pubkey, sig)
+        .map_err(|e| WitnessCheckError::new(e.code, e.message))?;
+    let admitted = admit_wasm_t2_module_with_token(&stmt, consumer_spec.wasm_bytes, &token)
+        .map_err(WitnessCheckError::from_denial)?;
+    let witness = build_witness_from_admitted(&stmt, &admitted);
     Ok((witness, admitted))
 }
 

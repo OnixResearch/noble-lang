@@ -5,18 +5,139 @@
 //! Zero dependency on `noble-lower` — exercises the standalone TCB admission path strictly via
 //! `noble-witness-check::option_b::wasm_t2` + `noble-pcc` + Verus-verified `wasm_interp_core`.
 
+use noble_verify_core::pqc_lms::{
+    shake256_32, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
+};
 use noble_witness_check::option_b::wasm_t2::{
     build_wasm_t2_optb_ast, build_wasm_t2_statement, compute_wasm_t2_receipt_blake3,
-    execute_verified_wasm_t2, verify_wasm_t2_receipt_standalone, ConsumerWasmT2Spec,
+    execute_verified_wasm_t2, verify_wasm_t2_receipt_standalone,
+    verify_wasm_t2_receipt_with_lms_proof, wasm_t2_lms_signing_message, ConsumerWasmT2Spec,
     ResidualAssumption, UntrustedWasmT2ReceiptInput, WasmCoreVal, WasmImportAllowlistPolicy,
     WasmT2ExecutionMode, E_WASM_T2_BINDING_MISMATCH, E_WASM_T2_EXPORT_NOT_FOUND,
-    E_WASM_T2_FORBIDDEN_AXIOM, E_WASM_T2_KERNEL_GATE_FAILED, E_WASM_T2_MISSING_HOST_JIT_RESIDUAL,
+    E_WASM_T2_FORBIDDEN_AXIOM, E_WASM_T2_INVALID_EXPORT_NAME, E_WASM_T2_KERNEL_GATE_FAILED,
+    E_WASM_T2_LMS_AUTH_FAILED, E_WASM_T2_MISSING_HOST_JIT_RESIDUAL,
     E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL, E_WASM_T2_RECEIPT_DIGEST_MISMATCH,
-    E_WASM_T2_ROGUE_IMPORT, E_WASM_T2_SEMANTICS_MISMATCH, E_WASM_T2_TIER_FORBIDDEN,
-    E_WASM_T2_ULEB128_OVERFLOW, E_WASM_T2_UNGUARDED_WRAP, WASM_CORE_PAGE_SIZE,
-    WASM_T2_NANODA_STACK_BYTES, WASM_T2_PERMITTED_AXIOMS, WASM_T2_RECEIPT_SCHEMA,
-    WASM_T2_SEMANTICS_MODULE, WASM_T2_SOUNDNESS_THEOREM, WASM_T2_TIER_CANONICAL,
+    E_WASM_T2_RESIDUAL_MISMATCH, E_WASM_T2_ROGUE_IMPORT, E_WASM_T2_SEMANTICS_MISMATCH,
+    E_WASM_T2_TIER_FORBIDDEN, E_WASM_T2_ULEB128_OVERFLOW, E_WASM_T2_UNGUARDED_WRAP,
+    E_WASM_T2_UNSUPPORTED_EXEC_MODE, E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN, WASM_CORE_PAGE_SIZE,
+    WASM_T2_LIVE_REPLAYED_MODE, WASM_T2_NANODA_STACK_BYTES, WASM_T2_PERMITTED_AXIOMS,
+    WASM_T2_RECEIPT_SCHEMA, WASM_T2_SEMANTICS_MODULE, WASM_T2_SOUNDNESS_THEOREM,
+    WASM_T2_STRUCTURAL_ONLY_MODE, WASM_T2_TIER_CANONICAL,
 };
+
+struct TestLmsH5 {
+    tree_i: [u8; 16],
+    seed: [u8; 32],
+    nodes: [[u8; 32]; 64],
+}
+
+impl TestLmsH5 {
+    fn ots_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+        let mut buf = [0u8; 55];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(&q.to_be_bytes());
+        buf[20..22].copy_from_slice(&i.to_be_bytes());
+        buf[22] = 0xff;
+        buf[23..55].copy_from_slice(seed);
+        shake256_32(&buf)
+    }
+
+    fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
+        let mut buf = [0u8; 55];
+        buf[0..16].copy_from_slice(tree_i);
+        buf[16..20].copy_from_slice(q_be);
+        buf[20..22].copy_from_slice(&i.to_be_bytes());
+        buf[22] = j;
+        buf[23..55].copy_from_slice(tmp);
+        shake256_32(&buf)
+    }
+
+    fn from_seed(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+        let mut nodes = [[0u8; 32]; 64];
+        for q in 0u32..32 {
+            let q_be = q.to_be_bytes();
+            let mut kc = [0u8; 22 + LMOTS_P * 32];
+            kc[0..16].copy_from_slice(&tree_i);
+            kc[16..20].copy_from_slice(&q_be);
+            kc[20..22].copy_from_slice(&[0x80, 0x80]);
+            for i in 0..LMOTS_P {
+                let mut tmp = Self::ots_secret(&seed, &tree_i, q, i as u16);
+                for j in 0u8..255u8 {
+                    tmp = Self::chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                }
+                kc[22 + i * 32..22 + (i + 1) * 32].copy_from_slice(&tmp);
+            }
+            let k_pub = shake256_32(&kc);
+            let mut leaf_in = [0u8; 54];
+            let r = 32 + q;
+            leaf_in[0..16].copy_from_slice(&tree_i);
+            leaf_in[16..20].copy_from_slice(&r.to_be_bytes());
+            leaf_in[20..22].copy_from_slice(&[0x82, 0x82]);
+            leaf_in[22..54].copy_from_slice(&k_pub);
+            nodes[r as usize] = shake256_32(&leaf_in);
+        }
+        for r in (1..32).rev() {
+            let mut buf = [0u8; 86];
+            buf[0..16].copy_from_slice(&tree_i);
+            buf[16..20].copy_from_slice(&(r as u32).to_be_bytes());
+            buf[20..22].copy_from_slice(&[0x83, 0x83]);
+            buf[22..54].copy_from_slice(&nodes[2 * r]);
+            buf[54..86].copy_from_slice(&nodes[2 * r + 1]);
+            nodes[r] = shake256_32(&buf);
+        }
+        Self {
+            tree_i,
+            seed,
+            nodes,
+        }
+    }
+
+    fn public_key(&self) -> LmsPublicKey {
+        let mut raw = [0u8; 56];
+        raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        raw[8..24].copy_from_slice(&self.tree_i);
+        raw[24..56].copy_from_slice(&self.nodes[1]);
+        LmsPublicKey::from_bytes(&raw).expect("valid LMS pk")
+    }
+
+    fn sign(&self, q: u32, c: [u8; 32], msg: &[u8]) -> LmsSignature {
+        let q_be = q.to_be_bytes();
+        let mut q_in = Vec::with_capacity(54 + msg.len());
+        q_in.extend_from_slice(&self.tree_i);
+        q_in.extend_from_slice(&q_be);
+        q_in.extend_from_slice(&[0x81, 0x81]);
+        q_in.extend_from_slice(&c);
+        q_in.extend_from_slice(msg);
+        let q_hash = shake256_32(&q_in);
+        let mut sum: u16 = 0;
+        for &b in &q_hash {
+            sum += 255 - u16::from(b);
+        }
+        let mut q_cksm = [0u8; LMOTS_P];
+        q_cksm[0..32].copy_from_slice(&q_hash);
+        q_cksm[32..34].copy_from_slice(&sum.to_be_bytes());
+
+        let mut sig = Vec::with_capacity(1292);
+        sig.extend_from_slice(&q_be);
+        sig.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        sig.extend_from_slice(&c);
+        for (i, &a) in q_cksm.iter().enumerate() {
+            let mut tmp = Self::ots_secret(&self.seed, &self.tree_i, q, i as u16);
+            for j in 0..a {
+                tmp = Self::chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+            }
+            sig.extend_from_slice(&tmp);
+        }
+        sig.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        let mut r = (32 + q) as usize;
+        for _ in 0..5 {
+            sig.extend_from_slice(&self.nodes[r ^ 1]);
+            r >>= 1;
+        }
+        LmsSignature::from_bytes(&sig).expect("valid LMS sig")
+    }
+}
 
 /// Build a valid self-contained WASM 1.0 binary (`(func (export "add_i64") (param i64 i64) (result i64) local.get 0; local.get 1; i64.add)`
 /// with bounded 1..4 page defined memory and ZERO imports).
@@ -131,9 +252,10 @@ fn positive_t2_admission_host_jit_and_verified_interp_zero_jit_execution() {
         live_replayed: true,
         receipt_blake3: Some(expected_receipt_b3),
     };
-    let (witness, _admitted) =
-        verify_wasm_t2_receipt_standalone(&spec, &untrusted).expect("admit valid T2 HostWasmJit");
+    let (witness, _structural) =
+        verify_wasm_t2_receipt_standalone(&spec, &untrusted).expect("structural check valid T2 HostWasmJit");
     assert_eq!(witness.verification_tier(), "T2_PORTABLE_BYTECODE");
+    assert_eq!(witness.verification_mode(), WASM_T2_STRUCTURAL_ONLY_MODE);
     assert_eq!(witness.semantics_module(), "NobleCoreWasmModuleSem");
     assert_eq!(
         witness.soundness_theorem(),
@@ -143,10 +265,38 @@ fn positive_t2_admission_host_jit_and_verified_interp_zero_jit_execution() {
     assert!(witness
         .residual_assumptions()
         .contains(&"host_wasm_jit_outside_lean_tcb"));
-    assert!(witness.live_replayed());
-    assert!(witness.independent_kernel_verified());
+    // P0-1: untrusted caller booleans (all true!) MUST NEVER mint admitted/independent_kernel_verified!
+    assert!(!witness.admitted());
+    assert!(!witness.live_replayed());
+    assert!(!witness.independent_kernel_verified());
 
-    // 2. Zero-JIT VerifiedWasmInterpCore mode: admit + execute directly inside Verus wasm_interp_core!
+    // Real SP 800-208 LMS authentication over consumer statement mints independent_kernel_verified: true!
+    let signer = TestLmsH5::from_seed([0x21u8; 16], [0x55u8; 32]);
+    let pk = signer.public_key();
+    let host_sig = signer.sign(0, [0x77u8; 32], &wasm_t2_lms_signing_message(&stmt));
+    let (host_auth_witness, host_auth_admitted) =
+        verify_wasm_t2_receipt_with_lms_proof(&spec, &pk, &host_sig)
+            .expect("LMS-authenticated HostWasmJit admission");
+    assert_eq!(host_auth_witness.verification_mode(), WASM_T2_LIVE_REPLAYED_MODE);
+    assert!(host_auth_witness.admitted());
+    assert!(host_auth_witness.live_replayed());
+    assert!(host_auth_witness.independent_kernel_verified());
+
+    // P1-2: HostWasmJit admitted receipt MUST be refused by execute_verified_wasm_t2!
+    let mut mem_jit = vec![0u8; WASM_CORE_PAGE_SIZE as usize];
+    let err_jit_mode = execute_verified_wasm_t2(
+        &host_auth_admitted,
+        &wasm,
+        &[WasmCoreVal::I64(1), WasmCoreVal::I64(2)],
+        &mut mem_jit,
+        1,
+        10_000,
+    )
+    .expect_err("HostWasmJit mode MUST be rejected by VerifiedWasmInterpCore executor");
+    assert_eq!(err_jit_mode.code, E_WASM_T2_UNSUPPORTED_EXEC_MODE);
+
+    // 2. Zero-JIT VerifiedWasmInterpCore mode: structural check is NOT executable;
+    //    LMS-authenticated receipt IS admitted and executes cleanly inside Verus wasm_interp_core!
     let interp_residuals = ResidualAssumption::mandatory_for_verified_interp();
     let interp_spec = ConsumerWasmT2Spec {
         spec_id,
@@ -160,6 +310,12 @@ fn positive_t2_admission_host_jit_and_verified_interp_zero_jit_execution() {
         declared_residuals: &interp_residuals,
     };
     let interp_stmt = build_wasm_t2_statement(&interp_spec).expect("build VerifiedWasmInterpCore stmt");
+    assert!(
+        interp_stmt
+            .lean_statement_signature()
+            .contains("hostWasmJitOutsideLeanTcb = false"),
+        "VerifiedWasmInterpCore statement must reflect hostWasmJitOutsideLeanTcb = false"
+    );
     let interp_untrusted = UntrustedWasmT2ReceiptInput {
         schema: WASM_T2_RECEIPT_SCHEMA,
         verification_tier: WASM_T2_TIER_CANONICAL,
@@ -179,20 +335,43 @@ fn positive_t2_admission_host_jit_and_verified_interp_zero_jit_execution() {
         nanoda_stack_size_bytes: WASM_T2_NANODA_STACK_BYTES,
         con_ron_passed: true,
         leanchecker_paranoid_passed: true,
-        live_replayed: false,
+        live_replayed: true, // Even with all-true booleans, untrusted receipt cannot execute!
         receipt_blake3: None,
     };
-    let (interp_witness, interp_admitted) =
+    let (interp_witness, interp_structural) =
         verify_wasm_t2_receipt_standalone(&interp_spec, &interp_untrusted)
-            .expect("admit VerifiedWasmInterpCore");
+            .expect("structural check VerifiedWasmInterpCore");
     assert!(!interp_witness.host_wasm_jit_outside_lean_tcb());
     assert!(interp_witness
         .residual_assumptions()
         .contains(&"wasm_verified_interpreter"));
+    assert_eq!(interp_witness.verification_mode(), WASM_T2_STRUCTURAL_ONLY_MODE);
+    assert!(!interp_witness.admitted());
     assert!(!interp_witness.live_replayed());
     assert!(!interp_witness.independent_kernel_verified());
 
+    // P1-2: Unverified structural receipt MUST be rejected by execute_verified_wasm_t2!
     let mut mem = vec![0u8; WASM_CORE_PAGE_SIZE as usize];
+    let err_unverified_exec = execute_verified_wasm_t2(
+        &interp_structural,
+        &wasm,
+        &[WasmCoreVal::I64(40), WasmCoreVal::I64(2)],
+        &mut mem,
+        1,
+        10_000,
+    )
+    .expect_err("structural-only unverified receipt MUST NOT execute");
+    assert_eq!(err_unverified_exec.code, E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN);
+
+    // Authenticated via real SP 800-208 LMS signature -> executes cleanly!
+    let interp_sig = signer.sign(1, [0x88u8; 32], &wasm_t2_lms_signing_message(&interp_stmt));
+    let (interp_auth_witness, interp_admitted) =
+        verify_wasm_t2_receipt_with_lms_proof(&interp_spec, &pk, &interp_sig)
+            .expect("LMS-authenticated VerifiedWasmInterpCore admission");
+    assert!(interp_auth_witness.admitted());
+    assert!(interp_auth_witness.independent_kernel_verified());
+    assert_eq!(interp_auth_witness.verification_mode(), WASM_T2_LIVE_REPLAYED_MODE);
+
     let exec = execute_verified_wasm_t2(
         &interp_admitted,
         &wasm,
@@ -462,5 +641,69 @@ fn negative_controls_rogue_imports_missing_wasm_host_jit_tier_spoof_and_tamperin
             .expect_err("tampered artifact_blake3 must fail closed")
             .code,
         E_WASM_T2_BINDING_MISMATCH
+    );
+
+    // 15. P0-1 Exploit: Raw untrusted receipt with ALL-TRUE booleans MUST NEVER mint
+    //     `independent_kernel_verified: true` or `admitted: true`!
+    let all_true_exploit = make_good_untrusted();
+    assert!(all_true_exploit.nanoda_passed);
+    assert!(all_true_exploit.con_ron_passed);
+    assert!(all_true_exploit.leanchecker_paranoid_passed);
+    assert!(all_true_exploit.live_replayed);
+    let (exploit_witness, exploit_receipt) =
+        verify_wasm_t2_receipt_standalone(&good_spec, &all_true_exploit)
+            .expect("structural check succeeds as unverified only");
+    assert_eq!(exploit_witness.verification_mode(), WASM_T2_STRUCTURAL_ONLY_MODE);
+    assert!(!exploit_witness.admitted());
+    assert!(!exploit_witness.live_replayed());
+    assert!(!exploit_witness.independent_kernel_verified());
+    assert!(!exploit_receipt.admitted());
+    assert!(!exploit_receipt.independent_kernel_verified());
+
+    // 16. P1-2 Exploit: Extra/mismatched residual assumptions MUST fail closed with E_WASM_T2_RESIDUAL_MISMATCH!
+    let extra_residuals = [
+        ResidualAssumption::PhysicalCpuSilicon,
+        ResidualAssumption::MicroarchitecturalSideChannels,
+        ResidualAssumption::PinnedExternalVerifierBinaries,
+        ResidualAssumption::WasmHostJit,
+        ResidualAssumption::WasmVerifiedInterpreter,
+    ];
+    let mut mismatch_res = make_good_untrusted();
+    mismatch_res.residual_assumptions = &extra_residuals;
+    assert_eq!(
+        verify_wasm_t2_receipt_standalone(&good_spec, &mismatch_res)
+            .expect_err("residual set mismatch MUST fail closed")
+            .code,
+        E_WASM_T2_RESIDUAL_MISMATCH
+    );
+
+    // 17. P1-2 Exploit: Export name Lean syntax injection MUST fail closed with E_WASM_T2_INVALID_EXPORT_NAME!
+    let injected_spec = ConsumerWasmT2Spec {
+        spec_id,
+        contract_id,
+        abi_id,
+        ssa_blake3,
+        export_name: "add_i64\" : True := by sorry --",
+        wasm_bytes: &pure_wasm,
+        import_policy: WasmImportAllowlistPolicy::DenyAll,
+        execution_mode: WasmT2ExecutionMode::HostWasmJit,
+        declared_residuals: &host_jit_residuals,
+    };
+    assert_eq!(
+        build_wasm_t2_statement(&injected_spec)
+            .expect_err("Lean syntax injection in export_name MUST fail closed")
+            .code,
+        E_WASM_T2_INVALID_EXPORT_NAME
+    );
+
+    // 18. P0-1 Exploit: Tampered/wrong-key LMS signature MUST fail closed with E_WASM_T2_LMS_AUTH_FAILED!
+    let signer_a = TestLmsH5::from_seed([0x01u8; 16], [0x02u8; 32]);
+    let signer_b = TestLmsH5::from_seed([0x03u8; 16], [0x04u8; 32]);
+    let bad_sig = signer_b.sign(0, [0x99u8; 32], &wasm_t2_lms_signing_message(&good_stmt));
+    assert_eq!(
+        verify_wasm_t2_receipt_with_lms_proof(&good_spec, &signer_a.public_key(), &bad_sig)
+            .expect_err("wrong-key LMS signature MUST fail closed")
+            .code,
+        E_WASM_T2_LMS_AUTH_FAILED
     );
 }

@@ -139,8 +139,11 @@ pub enum StoreLinkedPortError {
     WxRevokedRangeReuse,
     WxRevokedHistoryFull,
     WxCrashRollback,
+    WxTailPaddingTampered,
     SubtypeVarianceViolation,
+    SubtypeAbiIncompatible,
     RefinementContractMissing,
+    CalleeContractOverwriteForbidden,
 }
 
 impl StoreLinkedPortError {
@@ -162,8 +165,11 @@ impl StoreLinkedPortError {
             Self::WxRevokedRangeReuse => "E_EXECD_WX_REVOKED_RANGE_REUSE",
             Self::WxRevokedHistoryFull => "E_EXECD_WX_REVOKED_HISTORY_FULL",
             Self::WxCrashRollback => "E_EXECD_WX_CRASH_ROLLBACK",
+            Self::WxTailPaddingTampered => "E_EXECD_WX_TAIL_PADDING_TAMPERED",
             Self::SubtypeVarianceViolation => E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
+            Self::SubtypeAbiIncompatible => "E_NSTO_SUBTYPE_ABI_INCOMPATIBLE",
             Self::RefinementContractMissing => "E_NSTO_REFINEMENT_CONTRACT_MISSING",
+            Self::CalleeContractOverwriteForbidden => "E_NSTO_CALLEE_CONTRACT_OVERWRITE_FORBIDDEN",
         }
     }
 }
@@ -625,6 +631,9 @@ pub trait StoreLinkedRxMapperPort {
         artifact_blake3: &[u8; 32],
         rx_code: &[u8],
     ) -> Result<BaseAddr, Failure>;
+
+    /// Unmap / reclaim a previously mapped RX region on post-map validation or commit rollback.
+    fn unmap_rx(&mut self, _base_addr: BaseAddr) {}
 }
 
 /// Deterministic zero-POSIX `#![no_std]` virtual-address arena mapper for bare-metal / unit harnesses.
@@ -633,6 +642,8 @@ pub struct DeterministicArenaRxMapper {
     next_addr: u64,
     limit_addr: u64,
     map_invocations: u64,
+    unmap_invocations: u64,
+    last_mapped: Option<(u64, u64)>,
 }
 
 impl DeterministicArenaRxMapper {
@@ -654,11 +665,17 @@ impl DeterministicArenaRxMapper {
             next_addr: base.as_u64(),
             limit_addr,
             map_invocations: 0,
+            unmap_invocations: 0,
+            last_mapped: None,
         })
     }
 
     pub const fn map_invocations(&self) -> u64 {
         self.map_invocations
+    }
+
+    pub const fn unmap_invocations(&self) -> u64 {
+        self.unmap_invocations
     }
 }
 
@@ -695,8 +712,19 @@ impl StoreLinkedRxMapperPort for DeterministicArenaRxMapper {
         }
         let base = BaseAddr::new(assigned)?;
         self.next_addr = next;
+        self.last_mapped = Some((assigned, aligned_span));
         self.map_invocations = self.map_invocations.saturating_add(1);
         Ok(base)
+    }
+
+    fn unmap_rx(&mut self, base_addr: BaseAddr) {
+        self.unmap_invocations = self.unmap_invocations.saturating_add(1);
+        if let Some((last_base, last_span)) = self.last_mapped {
+            if last_base == base_addr.as_u64() && self.next_addr == last_base.saturating_add(last_span) {
+                self.next_addr = last_base;
+                self.last_mapped = None;
+            }
+        }
     }
 }
 
@@ -858,6 +886,7 @@ pub struct StoreLinkedBaseTableEngine<M: StoreLinkedRxMapperPort, C: MonotonicCl
     wx_slots: Vec<WxPageSlot>,
     revoked_wx_slots: Vec<WxPageSlot>,
     callee_contracts: Vec<Option<RefinementCalleeContract>>,
+    inclusive_stack_bytes: Vec<u64>,
     admitted_at: Vec<MonotonicNanos>,
     digest_to_slot: BTreeMap<[u8; 32], u32>,
     /// Fixed-size per-slot dependency adjacency bitmask (`MAX_BASE_SLOTS == 64`):
@@ -877,6 +906,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             wx_slots: Vec::new(),
             revoked_wx_slots: Vec::new(),
             callee_contracts: Vec::new(),
+            inclusive_stack_bytes: Vec::new(),
             admitted_at: Vec::new(),
             digest_to_slot: BTreeMap::new(),
             slot_dep_masks: [0u64; MAX_BASE_SLOTS],
@@ -931,8 +961,68 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         wx_can_execute(slot).map_err(|e| map_wx_error(e, "wx_can_execute failed"))
     }
 
+    pub fn slot_inclusive_stack_bytes(&self, dep_slot_index: u32) -> Option<u64> {
+        let idx = usize::try_from(dep_slot_index).ok()?;
+        self.inclusive_stack_bytes.get(idx).copied()
+    }
+
+    pub fn core_slot_generation(&self, dep_slot_index: u32) -> Option<u64> {
+        let idx = usize::try_from(dep_slot_index).ok()?;
+        self.core_table.slot(idx).map(|s| s.generation())
+    }
+
+    fn artifact_own_max_stack(artifact: &NstoArtifact) -> u64 {
+        artifact
+            .entries()
+            .iter()
+            .map(|e| u64::from(e.stack_bound_bytes()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn compute_candidate_inclusive_stacks(
+        num_nodes: usize,
+        own_stacks: &[u64],
+        masks: &[u64; MAX_BASE_SLOTS],
+    ) -> Result<Vec<u64>, Failure> {
+        // The DAG has already been verified acyclic by `validate_dep_graph_acyclic_masks`.
+        // Compute exact transitive `inclusive_stack[u] = own[u] + max_{v in adj[u]} inclusive[v]`
+        // via bounded fixed-point relaxation (`<= num_nodes` passes).
+        let mut inc: Vec<u64> = own_stacks.to_vec();
+        for _ in 0..num_nodes {
+            let mut changed = false;
+            for u in 0..num_nodes {
+                let mask = masks[u];
+                let mut max_dep = 0u64;
+                for v in 0..num_nodes {
+                    if (mask & (1u64 << v)) != 0 && inc[v] > max_dep {
+                        max_dep = inc[v];
+                    }
+                }
+                let next_inc = own_stacks[u].checked_add(max_dep).ok_or_else(|| {
+                    Failure::new(
+                        NstoErrorKind::LayoutOverflow.code(),
+                        "transitive inclusive_stack_bytes overflow",
+                    )
+                })?;
+                if next_inc != inc[u] {
+                    inc[u] = next_inc;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        Ok(inc)
+    }
+
     /// Bind a verified [`RefinementCalleeContract`] to an already-admitted slot so subsequent
     /// zero-reproof refinement-subtyping hot-swaps can verify variance against it.
+    ///
+    /// Fail-closed: verifies `canonical_contract_id` matches an exported entry, verifies entry
+    /// stack bounds fit within `contract.max_stack_bytes`, and forbids overwriting a previously
+    /// bound contract with a distinct contract.
     pub fn register_slot_refinement_contract(
         &mut self,
         dep_slot_index: u32,
@@ -947,6 +1037,17 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                 format!("ArtifactBaseTable slot {dep_slot_index} does not exist"),
             )
         })?;
+        if let Some(Some(existing)) = self.callee_contracts.get(idx) {
+            if existing != &contract {
+                return Err(Failure::new(
+                    StoreLinkedPortError::CalleeContractOverwriteForbidden.code(),
+                    format!(
+                        "slot {dep_slot_index} already has a bound RefinementCalleeContract; overwrite forbidden"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
         let cid = contract.canonical_contract_id().map_err(|e| {
             Failure::new(
                 StoreLinkedPortError::SubtypeVarianceViolation.code(),
@@ -962,6 +1063,16 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             return Err(Failure::new(
                 NstoErrorKind::HotswapContractMismatch.code(),
                 "RefinementCalleeContract canonical_contract_id does not match slot entry contract_id",
+            ));
+        }
+        let max_entry_stack = Self::artifact_own_max_stack(slot.artifact());
+        if max_entry_stack > contract.max_stack_bytes {
+            return Err(Failure::new(
+                NstoErrorKind::HotswapStackWidened.code(),
+                format!(
+                    "slot {dep_slot_index} entry stack bound ({max_entry_stack}) exceeds contract max_stack_bytes ({})",
+                    contract.max_stack_bytes
+                ),
             ));
         }
         if let Some(slot_contract) = self.callee_contracts.get_mut(idx) {
@@ -1018,38 +1129,116 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         Ok(())
     }
 
-    fn stage_seal_and_flush_wx(
-        &self,
+    /// Stage code into a page-aligned (`4096 * num_pages`) buffer, run copy/pre-seal hooks,
+    /// verify zero/trap (`0x00`/`0xCC`) tail padding across `[code.len()..4096 * num_pages)`,
+    /// and cryptographically re-hash `&staged_buf[..code.len()]` against `artifact.code_blake3()`
+    /// BEFORE mapping any RX page!
+    fn prepare_verified_staged_code(
         artifact: &NstoArtifact,
-        base_addr: u64,
         next_gen: u64,
         wx_port: &mut dyn ExecdWxTransitionPort,
-    ) -> Result<WxPageSlot, Failure> {
+    ) -> Result<(Vec<u8>, u64, u64), Failure> {
         let code = artifact.code_bytes();
         let code_len_u64 = u64::try_from(code.len()).map_err(|_| {
             Failure::new(NstoErrorKind::LayoutOverflow.code(), "code length exceeds u64")
         })?;
         let num_pages = Self::required_pages_4k(code_len_u64)?;
+        let backing_len_u64 = num_pages
+            .checked_mul(WX_PAGE_SIZE_4K)
+            .ok_or_else(|| map_wx_error(WxHotswapError::RangeSizeOverflow, "backing size overflow"))?;
+        let backing_len = usize::try_from(backing_len_u64).map_err(|_| {
+            Failure::new(NstoErrorKind::LayoutOverflow.code(), "backing size usize overflow")
+        })?;
 
-        // 1. Verus `wx_begin_stage`: `RwNx` (writable, NON-executable).
+        let probe_slot = wx_begin_stage(PROBE_NEW_BASE_ADDR, num_pages, code_len_u64, next_gen)
+            .map_err(|e| map_wx_error(e, "wx_begin_stage probe failed"))?;
+
+        let mut staged_buf = alloc::vec![0u8; backing_len];
+        staged_buf[..code.len()].copy_from_slice(code);
+        wx_port.on_stage_copy(probe_slot, &mut staged_buf)?;
+        wx_port.on_before_seal(probe_slot)?;
+
+        if staged_buf.len() != backing_len {
+            return Err(Failure::new(
+                StoreLinkedPortError::WxTailPaddingTampered.code(),
+                format!(
+                    "staged buffer length {} != page-aligned backing length {backing_len}",
+                    staged_buf.len()
+                ),
+            ));
+        }
+        // Fail-closed: verify every byte in the page tail `[code.len()..4096*N)` is zero or INT3 (`0xCC`).
+        for (offset, &byte) in staged_buf[code.len()..].iter().enumerate() {
+            if byte != 0x00 && byte != 0xCC {
+                return Err(Failure::new(
+                    StoreLinkedPortError::WxTailPaddingTampered.code(),
+                    format!(
+                        "staged RX page tail byte at +{} is 0x{byte:02x} (expected 0x00 or 0xCC)",
+                        code.len() + offset
+                    ),
+                ));
+            }
+        }
+        let observed_code_b3 = compute_nsto_code_blake3(&staged_buf[..code.len()]);
+        if !ct_root_eq(&observed_code_b3, &artifact.code_blake3()) {
+            return Err(map_wx_error(
+                WxHotswapError::BytesHashMismatch,
+                "staged code buffer BLAKE3 mismatch before RX map",
+            ));
+        }
+        Ok((staged_buf, num_pages, code_len_u64))
+    }
+
+    fn seal_and_flush_mapped_wx(
+        &self,
+        base_addr: u64,
+        num_pages: u64,
+        code_len_u64: u64,
+        next_gen: u64,
+        wx_port: &mut dyn ExecdWxTransitionPort,
+    ) -> Result<WxPageSlot, Failure> {
         let staged = wx_begin_stage(base_addr, num_pages, code_len_u64, next_gen)
             .map_err(|e| map_wx_error(e, "wx_begin_stage failed"))?;
         self.ensure_disjoint_from_revoked_wx(staged)?;
-
-        // 2. Copy into private staged buffer, invoke copy/pre-seal hooks, and re-hash directly
-        //    from the staged buffer (zero TOCTOU!) BEFORE sealing to `RxClean`.
-        let mut staged_buf = code.to_vec();
-        wx_port.on_stage_copy(staged, &mut staged_buf)?;
-        wx_port.on_before_seal(staged)?;
-        let observed_code_b3 = compute_nsto_code_blake3(&staged_buf);
-        let hash_matched = ct_root_eq(&observed_code_b3, &artifact.code_blake3());
-
-        // 3. Verus `wx_seal_rx_after_verify`: `RwNx -> RxClean` (`tlb_flushed == false`).
-        let sealed = wx_seal_rx_after_verify(staged, true, hash_matched)
+        let sealed = wx_seal_rx_after_verify(staged, true, true)
             .map_err(|e| map_wx_error(e, "wx_seal_rx_after_verify failed"))?;
-
-        // 4. Hardware TLB / icache flush via port (`wx_mark_tlb_flushed`).
         wx_port.on_flush_tlb(sealed)
+    }
+
+    fn verify_subtype_abi_compatible(
+        old_contract: &RefinementCalleeContract,
+        new_contract: &RefinementCalleeContract,
+    ) -> Result<(), Failure> {
+        if old_contract.param_types.len() != new_contract.param_types.len() {
+            return Err(Failure::new(
+                StoreLinkedPortError::SubtypeAbiIncompatible.code(),
+                format!(
+                    "subtype ABI parameter count mismatch ({} != {})",
+                    old_contract.param_types.len(),
+                    new_contract.param_types.len()
+                ),
+            ));
+        }
+        for (idx, (old_p, new_p)) in old_contract
+            .param_types
+            .iter()
+            .zip(new_contract.param_types.iter())
+            .enumerate()
+        {
+            if old_p.base_prim() != new_p.base_prim() {
+                return Err(Failure::new(
+                    StoreLinkedPortError::SubtypeAbiIncompatible.code(),
+                    format!("subtype ABI param {idx} primitive register type mismatch"),
+                ));
+            }
+        }
+        if old_contract.return_type.base_prim() != new_contract.return_type.base_prim() {
+            return Err(Failure::new(
+                StoreLinkedPortError::SubtypeAbiIncompatible.code(),
+                "subtype ABI return primitive register type mismatch",
+            ));
+        }
+        Ok(())
     }
 
     fn dependent_caller_slots(&self, target_slot: usize) -> Vec<u32> {
@@ -1209,7 +1398,8 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         res
     }
 
-    /// Admit an ordered multi-module `.nsto` DAG atomically (all-or-nothing rollback on ANY failure).
+    /// Admit an ordered multi-module `.nsto` DAG atomically (all-or-nothing rollback on ANY failure,
+    /// including `unmap_rx` cleanup for any modules mapped earlier in the batch).
     pub fn admit_nsto_dag(
         &mut self,
         requests: &[StoreLinkedAdmitRequest],
@@ -1219,20 +1409,33 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         let saved_wx = self.wx_slots.clone();
         let saved_revoked = self.revoked_wx_slots.clone();
         let saved_contracts = self.callee_contracts.clone();
+        let saved_inclusive_stacks = self.inclusive_stack_bytes.clone();
         let saved_admitted_at = self.admitted_at.clone();
         let saved_digest_to_slot = self.digest_to_slot.clone();
         let saved_dep_masks = self.slot_dep_masks;
         let saved_stats = self.stats;
 
         let mut responses = Vec::with_capacity(requests.len());
+        let mut newly_mapped_bases: Vec<BaseAddr> = Vec::new();
         for req in requests {
             match self.admit_artifact_inner(req, wx_port) {
-                Ok(resp) => responses.push(resp),
+                Ok(resp) => {
+                    if !resp.cache_hit {
+                        if let Ok(base) = BaseAddr::new(resp.base_addr) {
+                            newly_mapped_bases.push(base);
+                        }
+                    }
+                    responses.push(resp);
+                }
                 Err(err) => {
+                    for mapped_base in newly_mapped_bases.into_iter().rev() {
+                        self.mapper.unmap_rx(mapped_base);
+                    }
                     self.core_table = saved_table;
                     self.wx_slots = saved_wx;
                     self.revoked_wx_slots = saved_revoked;
                     self.callee_contracts = saved_contracts;
+                    self.inclusive_stack_bytes = saved_inclusive_stacks;
                     self.admitted_at = saved_admitted_at;
                     self.digest_to_slot = saved_digest_to_slot;
                     self.slot_dep_masks = saved_dep_masks;
@@ -1307,26 +1510,55 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
 
         let artifact_key = artifact.artifact_blake3();
         let next_slot_idx = self.core_table.len();
+        let new_num_nodes = next_slot_idx.saturating_add(1);
         let candidate_masks = self.compute_candidate_dep_masks_for_admit(next_slot_idx, &artifact);
-        Self::validate_dep_graph_acyclic_masks(next_slot_idx.saturating_add(1), &candidate_masks)?;
+        Self::validate_dep_graph_acyclic_masks(new_num_nodes, &candidate_masks)?;
 
+        let mut own_stacks: Vec<u64> = Vec::with_capacity(new_num_nodes);
+        for s in self.core_table.slots() {
+            own_stacks.push(Self::artifact_own_max_stack(s.artifact()));
+        }
+        own_stacks.push(Self::artifact_own_max_stack(&artifact));
+        let candidate_inclusive_stacks =
+            Self::compute_candidate_inclusive_stacks(new_num_nodes, &own_stacks, &candidate_masks)?;
+
+        // Stage, verify tail padding [code.len()..4096*N), and re-hash BEFORE mapping RX pages.
+        let (staged_buf, num_pages, code_len_u64) =
+            Self::prepare_verified_staged_code(&artifact, 1u64, wx_port)?;
+        let code_len = artifact.code_bytes().len();
+
+        // Map strictly from the verified staged buffer; unmap on ANY subsequent error!
         let base_addr = self
             .mapper
-            .map_immutable_rx(&artifact_key, artifact.code_bytes())?;
+            .map_immutable_rx(&artifact_key, &staged_buf[..code_len])?;
 
-        // Stage into cloned ArtifactBaseTableCore FIRST so any W^X / overlap error rolls back atomically.
-        let mut staged_table = self.core_table.clone();
-        let dep_idx = staged_table
-            .register_artifact(base_addr.as_u64(), artifact.clone())
-            .map_err(map_nsto_error)?;
+        let post_map = (|| -> Result<(ArtifactBaseTableCore, usize, WxPageSlot), Failure> {
+            let mut staged_table = self.core_table.clone();
+            let dep_idx = staged_table
+                .register_artifact(base_addr.as_u64(), artifact.clone())
+                .map_err(map_nsto_error)?;
+            let ready_wx = self.seal_and_flush_mapped_wx(
+                base_addr.as_u64(),
+                num_pages,
+                code_len_u64,
+                1u64,
+                wx_port,
+            )?;
+            wx_can_execute(ready_wx)
+                .map_err(|e| map_wx_error(e, "admit_artifact wx_can_execute failed"))?;
+            Ok((staged_table, dep_idx, ready_wx))
+        })();
 
-        // Execute Verus `wx_hotswap_core` lifecycle (`RwNx -> RxClean -> TLB flushed -> wx_can_execute`).
-        let ready_wx =
-            self.stage_seal_and_flush_wx(&artifact, base_addr.as_u64(), 1u64, wx_port)?;
-        wx_can_execute(ready_wx)
-            .map_err(|e| map_wx_error(e, "admit_artifact wx_can_execute failed"))?;
+        let (staged_table, dep_idx, ready_wx) = match post_map {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.mapper.unmap_rx(base_addr);
+                return Err(err);
+            }
+        };
 
         let dep_slot_index = u32::try_from(dep_idx).map_err(|_| {
+            self.mapper.unmap_rx(base_addr);
             Failure::new(NstoErrorKind::LayoutOverflow.code(), "dep_slot_index overflow")
         })?;
         let admitted_at = self.clock.now_nanos();
@@ -1335,6 +1567,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         self.core_table = staged_table;
         self.wx_slots.push(ready_wx);
         self.callee_contracts.push(None);
+        self.inclusive_stack_bytes = candidate_inclusive_stacks;
         self.admitted_at.push(admitted_at);
         self.digest_to_slot.insert(artifact_key, dep_slot_index);
         self.slot_dep_masks = candidate_masks;
@@ -1587,20 +1820,38 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             }
         }
 
-        // Enforce Verus-verified global DAG acyclicity across ALL slots BEFORE mapping RX pages.
+        // Enforce Verus-verified global DAG acyclicity & non-widening transitive inclusive stack
+        // BEFORE mapping any RX pages!
+        let num_nodes = self.core_table.len();
         let candidate_masks =
             self.compute_candidate_dep_masks_for_hotswap(slot_usize, old_key, &new_artifact);
-        Self::validate_dep_graph_acyclic_masks(self.core_table.len(), &candidate_masks)?;
+        Self::validate_dep_graph_acyclic_masks(num_nodes, &candidate_masks)?;
 
-        let new_base = self
-            .mapper
-            .map_immutable_rx(&new_key, new_artifact.code_bytes())?;
+        let old_inclusive_stack = self
+            .inclusive_stack_bytes
+            .get(slot_usize)
+            .copied()
+            .unwrap_or_else(|| Self::artifact_own_max_stack(old_slot.artifact()));
+        let mut own_stacks: Vec<u64> = Vec::with_capacity(num_nodes);
+        for (idx, s) in self.core_table.slots().iter().enumerate() {
+            if idx == slot_usize {
+                own_stacks.push(Self::artifact_own_max_stack(&new_artifact));
+            } else {
+                own_stacks.push(Self::artifact_own_max_stack(s.artifact()));
+            }
+        }
+        let candidate_inclusive_stacks =
+            Self::compute_candidate_inclusive_stacks(num_nodes, &own_stacks, &candidate_masks)?;
+        if candidate_inclusive_stacks[slot_usize] > old_inclusive_stack {
+            return Err(Failure::new(
+                NstoErrorKind::HotswapStackWidened.code(),
+                format!(
+                    "zero-reproof hot-swap widened transitive inclusive_stack_bytes ({} > {})",
+                    candidate_inclusive_stacks[slot_usize], old_inclusive_stack
+                ),
+            ));
+        }
 
-        // Stage into cloned ArtifactBaseTableCore FIRST (enforces Verus disjointness + retiring non-alias).
-        let mut staged_table = self.core_table.clone();
-        let _table_next_gen = staged_table
-            .hot_swap_artifact(slot_usize, new_base.as_u64(), new_artifact.clone())
-            .map_err(map_nsto_error)?;
         let prev_wx_gen = old_wx.generation();
         let next_gen = prev_wx_gen.checked_add(1u64).ok_or_else(|| {
             Failure::new(NstoErrorKind::LayoutOverflow.code(), "generation counter overflow")
@@ -1613,15 +1864,43 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                 )
             })?;
 
-        // Execute Verus `wx_hotswap_core` lifecycle (`RwNx -> RxClean -> TLB flushed -> wx_commit_hotswap`).
-        // Any failure here triggers 100% atomic rollback leaving `self.core_table` & `self.wx_slots` untouched!
-        let ready_wx =
-            self.stage_seal_and_flush_wx(&new_artifact, new_base.as_u64(), next_gen, wx_port)?;
-        wx_port.on_before_commit(old_wx, ready_wx)?;
-        let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_wx, ready_wx)
-            .map_err(|e| map_wx_error(e, "wx_commit_hotswap failed"))?;
-        wx_can_execute(new_active_wx)
-            .map_err(|e| map_wx_error(e, "post-commit wx_can_execute failed"))?;
+        // Stage, verify tail padding [code.len()..4096*N), and re-hash BEFORE mapping RX pages.
+        let (staged_buf, num_pages, code_len_u64) =
+            Self::prepare_verified_staged_code(&new_artifact, next_gen, wx_port)?;
+        let code_len = new_artifact.code_bytes().len();
+
+        // Map strictly from verified staged buffer; unmap on ANY subsequent error!
+        let new_base = self
+            .mapper
+            .map_immutable_rx(&new_key, &staged_buf[..code_len])?;
+
+        let post_map = (|| -> Result<(ArtifactBaseTableCore, WxPageSlot, WxPageSlot), Failure> {
+            let mut staged_table = self.core_table.clone();
+            let _table_next_gen = staged_table
+                .hot_swap_artifact(slot_usize, new_base.as_u64(), new_artifact.clone())
+                .map_err(map_nsto_error)?;
+            let ready_wx = self.seal_and_flush_mapped_wx(
+                new_base.as_u64(),
+                num_pages,
+                code_len_u64,
+                next_gen,
+                wx_port,
+            )?;
+            wx_port.on_before_commit(old_wx, ready_wx)?;
+            let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_wx, ready_wx)
+                .map_err(|e| map_wx_error(e, "wx_commit_hotswap failed"))?;
+            wx_can_execute(new_active_wx)
+                .map_err(|e| map_wx_error(e, "post-commit wx_can_execute failed"))?;
+            Ok((staged_table, new_active_wx, revoked_old_wx))
+        })();
+
+        let (staged_table, new_active_wx, revoked_old_wx) = match post_map {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.mapper.unmap_rx(new_base);
+                return Err(err);
+            }
+        };
 
         let preserved_caller_slots = self.dependent_caller_slots(slot_usize);
 
@@ -1631,6 +1910,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             *wx_mut = new_active_wx;
         }
         self.revoked_wx_slots.push(revoked_old_wx);
+        self.inclusive_stack_bytes = candidate_inclusive_stacks;
 
         let admitted_at = self.clock.now_nanos();
         if let Some(ts_mut) = self.admitted_at.get_mut(slot_usize) {
@@ -1735,7 +2015,8 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             ));
         }
 
-        // 1. Contravariant-input / covariant-output refinement subtyping variance verification!
+        // 1. Contravariant-input / covariant-output refinement subtyping variance & ABI verification!
+        Self::verify_subtype_abi_compatible(old_contract, new_callee_contract)?;
         let cert = check_refinement_subtyping_variance(old_contract, new_callee_contract).map_err(
             |e| {
                 Failure::new(
@@ -1744,6 +2025,17 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                 )
             },
         )?;
+        let old_exports_cid = old_slot
+            .artifact()
+            .entries()
+            .iter()
+            .any(|e| ct_root_eq(&e.contract_id(), &cert.old_contract_id()));
+        if !old_exports_cid {
+            return Err(Failure::new(
+                NstoErrorKind::HotswapContractMismatch.code(),
+                "active slot .nsto does not export RefinementUpgradeCertificate.old_contract_id",
+            ));
+        }
 
         // 2. Parse & verify candidate .nsto binary and entry bindings.
         let new_artifact =
@@ -1805,7 +2097,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             }
         }
 
-        // 3. Verus non-self-eviction and global DAG acyclicity checks.
+        // 3. Verus non-self-eviction, global DAG acyclicity, and non-widening inclusive stack!
         if matches!(self.dep_policy, DepAdmissionPolicy::RequireDepsAdmitted) {
             let table_slots: Vec<[u8; 32]> = self
                 .core_table
@@ -1827,43 +2119,37 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                 )
             })?;
         }
+        let num_nodes = self.core_table.len();
         let candidate_masks =
             self.compute_candidate_dep_masks_for_hotswap(slot_usize, old_key, &new_artifact);
-        Self::validate_dep_graph_acyclic_masks(self.core_table.len(), &candidate_masks)?;
+        Self::validate_dep_graph_acyclic_masks(num_nodes, &candidate_masks)?;
 
-        let new_base = self
-            .mapper
-            .map_immutable_rx(&new_key, new_artifact.code_bytes())?;
-
-        // 4. Verify pairwise W^X disjointness against retiring slot AND all active slots via Verus table.
-        let mut retiring_check = ArtifactBaseTableCore::new();
-        let _ = retiring_check
-            .register_artifact(old_slot.base_addr(), old_slot.artifact().clone())
-            .map_err(map_nsto_error)?;
-        let _ = retiring_check
-            .register_artifact(new_base.as_u64(), new_artifact.clone())
-            .map_err(map_nsto_error)?;
-
-        let mut staged_table = ArtifactBaseTableCore::new();
-        for s_idx in 0..self.core_table.len() {
-            if s_idx == slot_usize {
-                let _ = staged_table
-                    .register_artifact(new_base.as_u64(), new_artifact.clone())
-                    .map_err(map_nsto_error)?;
+        let old_inclusive_stack = self
+            .inclusive_stack_bytes
+            .get(slot_usize)
+            .copied()
+            .unwrap_or_else(|| Self::artifact_own_max_stack(old_slot.artifact()));
+        let mut own_stacks: Vec<u64> = Vec::with_capacity(num_nodes);
+        for (idx, s) in self.core_table.slots().iter().enumerate() {
+            if idx == slot_usize {
+                own_stacks.push(Self::artifact_own_max_stack(&new_artifact));
             } else {
-                let s = self.core_table.slot(s_idx).ok_or_else(|| {
-                    Failure::new(
-                        NstoErrorKind::InvalidBaseSlotIndex.code(),
-                        "slot vanished during subtype table rebuild",
-                    )
-                })?;
-                let _ = staged_table
-                    .register_artifact(s.base_addr(), s.artifact().clone())
-                    .map_err(map_nsto_error)?;
+                own_stacks.push(Self::artifact_own_max_stack(s.artifact()));
             }
         }
+        let candidate_inclusive_stacks =
+            Self::compute_candidate_inclusive_stacks(num_nodes, &own_stacks, &candidate_masks)?;
+        if candidate_inclusive_stacks[slot_usize] > old_inclusive_stack {
+            return Err(Failure::new(
+                NstoErrorKind::HotswapStackWidened.code(),
+                format!(
+                    "subtype hot-swap widened transitive inclusive_stack_bytes ({} > {})",
+                    candidate_inclusive_stacks[slot_usize], old_inclusive_stack
+                ),
+            ));
+        }
 
-        // 5. Verus generation monotonicity + full `wx_hotswap_core` transition.
+        // 4. Verus generation monotonicity + pre-map staging/tail-padding/hash verification.
         let next_gen = prev_gen.checked_add(1u64).ok_or_else(|| {
             Failure::new(NstoErrorKind::LayoutOverflow.code(), "generation overflow")
         })?;
@@ -1874,13 +2160,51 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                     "subtype hot-swap generation counter failed Verus monotonicity check",
                 )
             })?;
-        let ready_wx =
-            self.stage_seal_and_flush_wx(&new_artifact, new_base.as_u64(), next_gen, wx_port)?;
-        wx_port.on_before_commit(old_wx, ready_wx)?;
-        let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_wx, ready_wx)
-            .map_err(|e| map_wx_error(e, "subtype wx_commit_hotswap failed"))?;
-        wx_can_execute(new_active_wx)
-            .map_err(|e| map_wx_error(e, "subtype post-commit wx_can_execute failed"))?;
+        let (staged_buf, num_pages, code_len_u64) =
+            Self::prepare_verified_staged_code(&new_artifact, next_gen, wx_port)?;
+        let code_len = new_artifact.code_bytes().len();
+
+        // Map strictly from verified staged buffer; unmap on ANY subsequent error!
+        let new_base = self
+            .mapper
+            .map_immutable_rx(&new_key, &staged_buf[..code_len])?;
+
+        // 5. Preserve ALL sibling & target ArtifactBaseTableCore generations via
+        //    `hot_swap_artifact_subtype` (NEVER reset via `ArtifactBaseTableCore::new()`!),
+        //    verify Verus W^X disjointness, and complete `wx_hotswap_core` lifecycle!
+        let post_map = (|| -> Result<(ArtifactBaseTableCore, WxPageSlot, WxPageSlot), Failure> {
+            let mut staged_table = self.core_table.clone();
+            let _table_next_gen = staged_table
+                .hot_swap_artifact_subtype(
+                    slot_usize,
+                    new_base.as_u64(),
+                    new_artifact.clone(),
+                    &cert.old_contract_id(),
+                    &cert.new_contract_id(),
+                )
+                .map_err(map_nsto_error)?;
+            let ready_wx = self.seal_and_flush_mapped_wx(
+                new_base.as_u64(),
+                num_pages,
+                code_len_u64,
+                next_gen,
+                wx_port,
+            )?;
+            wx_port.on_before_commit(old_wx, ready_wx)?;
+            let (new_active_wx, revoked_old_wx) = wx_commit_hotswap(old_wx, ready_wx)
+                .map_err(|e| map_wx_error(e, "subtype wx_commit_hotswap failed"))?;
+            wx_can_execute(new_active_wx)
+                .map_err(|e| map_wx_error(e, "subtype post-commit wx_can_execute failed"))?;
+            Ok((staged_table, new_active_wx, revoked_old_wx))
+        })();
+
+        let (staged_table, new_active_wx, revoked_old_wx) = match post_map {
+            Ok(ok) => ok,
+            Err(err) => {
+                self.mapper.unmap_rx(new_base);
+                return Err(err);
+            }
+        };
 
         let preserved_caller_slots = self.dependent_caller_slots(slot_usize);
 
@@ -1890,6 +2214,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             *wx_mut = new_active_wx;
         }
         self.revoked_wx_slots.push(revoked_old_wx);
+        self.inclusive_stack_bytes = candidate_inclusive_stacks;
         if let Some(c_mut) = self.callee_contracts.get_mut(slot_usize) {
             *c_mut = Some(new_callee_contract.clone());
         }
@@ -2163,6 +2488,220 @@ mod tests {
                 ..base
             }),
             Err(SlotRecoveryError::FragmentBindingIndistinguishable)
+        );
+    }
+
+    fn make_x86_nsto_with_stack(
+        contract_id: [u8; 32],
+        body_byte: u8,
+        stack_bound_bytes: u32,
+        deps: &[([u8; 32], u8)],
+    ) -> Vec<u8> {
+        let dep_recs: Vec<NstoDepRecord> = deps
+            .iter()
+            .map(|&(art_b3, abi_tag)| NstoDepRecord {
+                dep_artifact_blake3: art_b3,
+                dep_abi_id: [abi_tag; 32],
+            })
+            .collect();
+        let entry = NstoEntrySpec {
+            contract_id,
+            body: alloc::vec![0xB8, body_byte, 0x00, 0x00, 0x00, 0xC3],
+            stack_bound_bytes,
+            cap_mask: 0x01,
+        };
+        build_nsto_bytes(CoreNstoIsa::X86_64Baseline, &dep_recs, &[entry]).expect("build NSTO")
+    }
+
+    #[test]
+    fn neg_p0_4_execd_transitive_inclusive_stack_widening_rejected_fail_closed() {
+        let mapper = DeterministicArenaRxMapper::new(0x7000_0000, 64 * 4096).expect("arena");
+        let clock = FixedMonotonicClock::new(MonotonicNanos::new(300));
+        let mut engine =
+            StoreLinkedBaseTableEngine::new(mapper, clock, DepAdmissionPolicy::RequireDepsAdmitted);
+
+        // Slot 0: leaf (128B own stack, no deps -> inclusive = 128B)
+        let leaf_v1 = make_x86_nsto_with_stack([0x41; 32], 0x01, 128, &[]);
+        let leaf_v1_b3 = compute_nsto_artifact_blake3(&leaf_v1);
+        engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&leaf_v1_b3),
+                nsto_bytes: leaf_v1,
+            })
+            .expect("admit leaf");
+        assert_eq!(engine.slot_inclusive_stack_bytes(0), Some(128));
+
+        // Slot 1: heavy helper (1000B own stack, no deps -> inclusive = 1000B)
+        let heavy = make_x86_nsto_with_stack([0x42; 32], 0x02, 1000, &[]);
+        let heavy_b3 = compute_nsto_artifact_blake3(&heavy);
+        engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&heavy_b3),
+                nsto_bytes: heavy,
+            })
+            .expect("admit heavy");
+        assert_eq!(engine.slot_inclusive_stack_bytes(1), Some(1000));
+
+        let maps_before = engine.mapper().map_invocations();
+
+        // Exploit: hot-swap leaf (128B) with leaf_v2 (64B own stack, depends on heavy 1000B -> 1064B inclusive > 128B)!
+        let leaf_v2 = make_x86_nsto_with_stack([0x41; 32], 0x03, 64, &[(heavy_b3, 0xAA)]);
+        let leaf_v2_b3 = compute_nsto_artifact_blake3(&leaf_v2);
+        let err = engine
+            .hot_swap_artifact(&StoreLinkedHotSwapRequest {
+                dep_slot_index: 0,
+                expected_old_artifact_blake3: encode_hex_32(&leaf_v1_b3),
+                expected_new_artifact_blake3: encode_hex_32(&leaf_v2_b3),
+                new_nsto_bytes: leaf_v2,
+            })
+            .expect_err("transitive inclusive stack widening 128B -> 64B+1000B MUST be rejected");
+        assert_eq!(err.code(), NstoErrorKind::HotswapStackWidened.code());
+        assert_eq!(engine.mapper().map_invocations(), maps_before);
+        assert_eq!(engine.slot_inclusive_stack_bytes(0), Some(128));
+    }
+
+    #[test]
+    fn neg_p1_1_execd_subtype_preserves_core_generations_checks_tail_padding_and_unmaps_on_rollback()
+    {
+        use alloc::collections::BTreeSet;
+        use noble_verify_core::vcgen_refine_pipeline::refinements::{
+            canonicalize_refinement_type, CanonicalRefinedType, RefinePrimType,
+        };
+
+        let refined_u64 = |pred: &str| -> CanonicalRefinedType {
+            canonicalize_refinement_type(RefinePrimType::U64, pred, Some("self"), &BTreeSet::new())
+                .expect("canonicalize refinement")
+        };
+
+        struct TailTamperWxPort;
+        impl ExecdWxTransitionPort for TailTamperWxPort {
+            fn on_stage_copy(
+                &mut self,
+                _slot: WxPageSlot,
+                staged_code: &mut Vec<u8>,
+            ) -> Result<(), Failure> {
+                if let Some(last) = staged_code.last_mut() {
+                    *last = 0x90; // Non-zero, non-INT3 tail byte!
+                }
+                Ok(())
+            }
+        }
+
+        struct SkipTlbWxPort;
+        impl ExecdWxTransitionPort for SkipTlbWxPort {
+            fn on_flush_tlb(&mut self, sealed: WxPageSlot) -> Result<WxPageSlot, Failure> {
+                Ok(sealed)
+            }
+        }
+
+        let mapper = DeterministicArenaRxMapper::new(0x7800_0000, 64 * 4096).expect("arena");
+        let clock = FixedMonotonicClock::new(MonotonicNanos::new(400));
+        let mut engine =
+            StoreLinkedBaseTableEngine::new(mapper, clock, DepAdmissionPolicy::RequireDepsAdmitted);
+        let mut ok_wx = DefaultExecdWxTransitionPort;
+
+        let c_old = RefinementCalleeContract {
+            param_types: alloc::vec![refined_u64("self <= 1024")],
+            return_type: refined_u64("self <= 4096"),
+            max_stack_bytes: 128,
+            max_insn_bound: 100,
+        };
+        let cid_old = c_old.canonical_contract_id().expect("cid_old");
+        let s0_v1 = make_x86_nsto_with_stack(cid_old, 0x01, 128, &[]);
+        let s0_v1_b3 = compute_nsto_artifact_blake3(&s0_v1);
+        engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&s0_v1_b3),
+                nsto_bytes: s0_v1,
+            })
+            .expect("admit slot 0");
+        engine
+            .register_slot_refinement_contract(0, c_old.clone())
+            .expect("register slot 0 contract");
+
+        // Slot 1: sibling bumped to core generation 2 via regular hot-swap.
+        let s1_v1 = make_x86_nsto_with_stack([0x55; 32], 0x10, 64, &[]);
+        let s1_v1_b3 = compute_nsto_artifact_blake3(&s1_v1);
+        engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&s1_v1_b3),
+                nsto_bytes: s1_v1,
+            })
+            .expect("admit slot 1");
+        let s1_v2 = make_x86_nsto_with_stack([0x55; 32], 0x11, 64, &[]);
+        let s1_v2_b3 = compute_nsto_artifact_blake3(&s1_v2);
+        engine
+            .hot_swap_artifact(&StoreLinkedHotSwapRequest {
+                dep_slot_index: 1,
+                expected_old_artifact_blake3: encode_hex_32(&s1_v1_b3),
+                expected_new_artifact_blake3: encode_hex_32(&s1_v2_b3),
+                new_nsto_bytes: s1_v2,
+            })
+            .expect("bump slot 1 to gen 2");
+        assert_eq!(engine.core_slot_generation(1), Some(2));
+
+        // Tail padding tamper MUST fail closed BEFORE map_immutable_rx!
+        let c_new = RefinementCalleeContract {
+            param_types: alloc::vec![refined_u64("self <= 2048")],
+            return_type: refined_u64("self <= 2048"),
+            max_stack_bytes: 96,
+            max_insn_bound: 80,
+        };
+        let cid_new = c_new.canonical_contract_id().expect("cid_new");
+        let s0_v2 = make_x86_nsto_with_stack(cid_new, 0x02, 96, &[]);
+        let s0_v2_b3 = compute_nsto_artifact_blake3(&s0_v2);
+        let maps_before_tamper = engine.mapper().map_invocations();
+        let err_tail = engine
+            .hot_swap_artifact_with_refinement_subtyping(
+                &StoreLinkedSubtypeHotSwapRequest {
+                    dep_slot_index: 0,
+                    expected_old_artifact_blake3: encode_hex_32(&s0_v1_b3),
+                    expected_new_artifact_blake3: encode_hex_32(&s0_v2_b3),
+                    new_nsto_bytes: s0_v2.clone(),
+                    new_callee_contract: c_new.clone(),
+                },
+                &mut TailTamperWxPort,
+            )
+            .expect_err("non-zero/non-INT3 tail padding MUST fail closed");
+        assert_eq!(err_tail.code(), StoreLinkedPortError::WxTailPaddingTampered.code());
+        assert_eq!(engine.mapper().map_invocations(), maps_before_tamper);
+
+        // Post-map failure (SkipTlb) MUST invoke `unmap_rx` to reclaim mapped page!
+        let unmaps_before = engine.mapper().unmap_invocations();
+        let err_tlb = engine
+            .hot_swap_artifact_with_refinement_subtyping(
+                &StoreLinkedSubtypeHotSwapRequest {
+                    dep_slot_index: 0,
+                    expected_old_artifact_blake3: encode_hex_32(&s0_v1_b3),
+                    expected_new_artifact_blake3: encode_hex_32(&s0_v2_b3),
+                    new_nsto_bytes: s0_v2.clone(),
+                    new_callee_contract: c_new.clone(),
+                },
+                &mut SkipTlbWxPort,
+            )
+            .expect_err("unflushed TLB MUST fail closed and unmap");
+        assert_eq!(err_tlb.code(), StoreLinkedPortError::WxTlbNotFlushed.code());
+        assert_eq!(engine.mapper().unmap_invocations(), unmaps_before + 1);
+
+        // Valid subtype hot-swap on slot 0 MUST bump slot 0 core gen 1->2 AND preserve slot 1 core gen == 2!
+        let swapped = engine
+            .hot_swap_artifact_with_refinement_subtyping(
+                &StoreLinkedSubtypeHotSwapRequest {
+                    dep_slot_index: 0,
+                    expected_old_artifact_blake3: encode_hex_32(&s0_v1_b3),
+                    expected_new_artifact_blake3: encode_hex_32(&s0_v2_b3),
+                    new_nsto_bytes: s0_v2,
+                    new_callee_contract: c_new,
+                },
+                &mut ok_wx,
+            )
+            .expect("valid subtype hot-swap succeeds");
+        assert_eq!(swapped.new_active_wx().generation(), 2);
+        assert_eq!(engine.core_slot_generation(0), Some(2));
+        assert_eq!(
+            engine.core_slot_generation(1),
+            Some(2),
+            "sibling slot 1 ArtifactBaseTableCore generation MUST NOT reset to 1!"
         );
     }
 }

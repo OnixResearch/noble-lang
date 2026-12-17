@@ -105,19 +105,19 @@ fn os_pddb_nvme_journal_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64
   if %is_key_op {
     %ik0 = buf.load.u64 %io, %c0
     %ik1 = buf.load.u64 %io, %c8
-    buf.store.u64 %st, %c16, %c0
-    buf.store.u64 %st, %c56, %c0
-    buf.store.u64 %st, %c64, %ik0
-    buf.store.u64 %st, %c72, %ik1
     if %is_init {
       %arg_zero = i64.eq %arg, %c0
       %max_n = i64.add %arg, %arg_zero
       buf.store.u64 %st, %c0, %jmagic
       buf.store.u64 %st, %c8, %c1
+      buf.store.u64 %st, %c16, %c0
       buf.store.u64 %st, %c24, %max_n
       buf.store.u64 %st, %c32, %c1
       buf.store.u64 %st, %c40, %c0
       buf.store.u64 %st, %c48, %c0
+      buf.store.u64 %st, %c56, %c0
+      buf.store.u64 %st, %c64, %ik0
+      buf.store.u64 %st, %c72, %ik1
       for %b in 0..8 {
         %bo_s = i64.shl %b, 6
         %bo = i64.and %bo_s, 448
@@ -131,11 +131,18 @@ fn os_pddb_nvme_journal_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64
       %rc = copy %c0
     } else {
       %mag_ok = i64.eq %mag_cur, %jmagic
-      if %mag_ok {
+      %ep_max = const 0x7FFFFFFFFFFFFFFF
+      %ep_no_ovf = i64.ult %ep_cur, %ep_max
+      %rot_ok = i64.and %mag_ok, %ep_no_ovf
+      if %rot_ok {
         %ep1 = i64.add %ep_cur, %c1
         %seq1 = i64.add %seq_cur, %c1
         buf.store.u64 %st, %c8, %ep1
+        buf.store.u64 %st, %c16, %c0
         buf.store.u64 %st, %c32, %seq1
+        buf.store.u64 %st, %c56, %c0
+        buf.store.u64 %st, %c64, %ik0
+        buf.store.u64 %st, %c72, %ik1
         buf.store.u64 %io, %c0, %ep1
         buf.store.u64 %io, %c8, %seq1
         %rc = copy %ep1
@@ -235,9 +242,13 @@ fn os_pddb_nvme_journal_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64
     let mut %ks1 = 0
     let mut %tag = 0
     for %pass in 0..2 {
-      let mut %a = i64.xor %k0, %sig0
-      let mut %b = i64.xor %k1, %sig1
-      let mut %c = i64.xor %c_epoch, %bank
+      %bank_hi = i64.shl %bank, %c56
+      %bank_mix = i64.xor %bank, %bank_hi
+      %a0 = i64.xor %k0, %sig0
+      let mut %a = i64.add %a0, %bank_hi
+      %b0 = i64.xor %k1, %sig1
+      let mut %b = i64.xor %b0, %bank_mix
+      let mut %c = copy %c_epoch
       let mut %d = copy %c_nonce
       if %pass {
         %a = i64.xor %a, %mac_iv0

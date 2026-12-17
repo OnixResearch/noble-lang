@@ -31,6 +31,8 @@ use noble_pcc_elf_core::tcb_parsers::wasm_interp_core::{
     WasmInterpError, WasmModuleSummary, WASM_CORE_PAGE_SIZE,
 };
 
+use crate::pqc_lms::{ct_root_eq, verify_lms_signature, LmsPublicKey, LmsSignature};
+
 pub const WASM_T2_TIER_CANONICAL: &str = "T2_PORTABLE_BYTECODE";
 pub const WASM_T2_SEMANTICS_MODULE: &str = "NobleCoreWasmModuleSem";
 pub const WASM_T2_VALIDATOR_FN: &str = "NobleCoreWasmModuleSem.validateWasmModule";
@@ -40,6 +42,9 @@ pub const WASM_T2_ARTIFACT_DOMAIN: &str = "noble-wasm-module-artifact/v1";
 pub const WASM_T2_STATEMENT_DOMAIN: &str = "noble-wasm-t2-statement/v1";
 pub const WASM_T2_RECEIPT_DOMAIN: &str = "noble-wasm-t2-receipt/v1";
 pub const WASM_T2_RECEIPT_SCHEMA: &str = "noble-wasm-t2-receipt/v1";
+pub const WASM_T2_STRUCTURAL_ONLY_MODE: &str = "structural_only_unverified";
+pub const WASM_T2_LIVE_REPLAYED_MODE: &str = "triple_kernel_live_replayed";
+pub const WASM_T2_LMS_SIGN_DOMAIN: &[u8] = b"noble-wasm-t2-lms-auth/v1\0";
 pub const WASM_T2_NANODA_STACK_BYTES: u64 = 8_388_608;
 pub const WASM_T2_PERMITTED_AXIOMS: [&str; 3] = ["propext", "Classical.choice", "Quot.sound"];
 
@@ -48,16 +53,21 @@ pub const E_WASM_T2_MISSING_HOST_JIT_RESIDUAL: &str = "E_WASM_T2_MISSING_HOST_JI
 pub const E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL: &str =
     "E_WASM_T2_MISSING_VERIFIED_INTERP_RESIDUAL";
 pub const E_WASM_T2_MISSING_BASELINE_RESIDUAL: &str = "E_WASM_T2_MISSING_BASELINE_RESIDUAL";
+pub const E_WASM_T2_RESIDUAL_MISMATCH: &str = "E_WASM_T2_RESIDUAL_MISMATCH";
 pub const E_WASM_T2_ROGUE_IMPORT: &str = "E_WASM_T2_ROGUE_IMPORT";
 pub const E_WASM_T2_ULEB128_OVERFLOW: &str = "E_WASM_T2_ULEB128_OVERFLOW";
 pub const E_WASM_T2_UNGUARDED_WRAP: &str = "E_WASM_T2_UNGUARDED_WRAP";
 pub const E_WASM_T2_INVALID_MODULE: &str = "E_WASM_T2_INVALID_MODULE";
 pub const E_WASM_T2_EXPORT_NOT_FOUND: &str = "E_WASM_T2_EXPORT_NOT_FOUND";
+pub const E_WASM_T2_INVALID_EXPORT_NAME: &str = "E_WASM_T2_INVALID_EXPORT_NAME";
 pub const E_WASM_T2_SEMANTICS_MISMATCH: &str = "E_WASM_T2_SEMANTICS_MISMATCH";
 pub const E_WASM_T2_BINDING_MISMATCH: &str = "E_WASM_T2_BINDING_MISMATCH";
 pub const E_WASM_T2_FORBIDDEN_AXIOM: &str = "E_WASM_T2_FORBIDDEN_AXIOM";
 pub const E_WASM_T2_KERNEL_GATE_FAILED: &str = "E_WASM_T2_KERNEL_GATE_FAILED";
 pub const E_WASM_T2_RECEIPT_DIGEST_MISMATCH: &str = "E_WASM_T2_RECEIPT_DIGEST_MISMATCH";
+pub const E_WASM_T2_LMS_AUTH_FAILED: &str = "E_WASM_T2_LMS_AUTH_FAILED";
+pub const E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN: &str = "E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN";
+pub const E_WASM_T2_UNSUPPORTED_EXEC_MODE: &str = "E_WASM_T2_UNSUPPORTED_EXEC_MODE";
 pub const E_WASM_T2_EXECUTION_FAILED: &str = "E_WASM_T2_EXECUTION_FAILED";
 
 /// Structured fail-closed error emitted by `T2_PORTABLE_BYTECODE` WASM PCC admission.
@@ -240,11 +250,61 @@ pub struct UntrustedWasmT2ReceiptInput<'a> {
     pub receipt_blake3: Option<[u8; 32]>,
 }
 
-/// Sealed admitted `T2_PORTABLE_BYTECODE` WASM receipt (private fields, ZERO `Deserialize`).
+/// Private-constructor cryptographic/live-replay admission token for `T2_PORTABLE_BYTECODE` WASM.
+///
+/// ZERO `Deserialize`, ZERO raw-boolean constructor: can ONLY be minted by real SP 800-208 LMS
+/// cryptographic verification over the consumer statement (`verify_lms_signature`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedWasmT2LiveReplayToken {
+    statement_blake3: [u8; 32],
+    artifact_blake3: [u8; 32],
+    wasm_raw_blake3: [u8; 32],
+    lms_pubkey_blake3: String,
+    lms_signature_blake3: String,
+}
+
+impl VerifiedWasmT2LiveReplayToken {
+    /// Mint a `VerifiedWasmT2LiveReplayToken` strictly by verifying a real NIST SP 800-208 /
+    /// RFC 8554 LMS signature over [`wasm_t2_lms_signing_message(stmt)`].
+    pub fn verify_lms_signature(
+        stmt: &ConsumerWasmT2Statement,
+        pubkey: &LmsPublicKey,
+        sig: &LmsSignature,
+    ) -> Result<Self, WasmT2AdmissionError> {
+        let msg = wasm_t2_lms_signing_message(stmt);
+        let verified = verify_lms_signature(pubkey, sig, &msg).map_err(|e| {
+            WasmT2AdmissionError::new(
+                E_WASM_T2_LMS_AUTH_FAILED,
+                format!("WASM T2 LMS signature verification failed: {e}"),
+            )
+        })?;
+        Ok(Self {
+            statement_blake3: *stmt.statement_blake3(),
+            artifact_blake3: *stmt.artifact_blake3(),
+            wasm_raw_blake3: *stmt.wasm_raw_blake3(),
+            lms_pubkey_blake3: verified.pubkey_blake3().to_string(),
+            lms_signature_blake3: verified.signature_blake3().to_string(),
+        })
+    }
+
+    pub const fn statement_blake3(&self) -> &[u8; 32] { &self.statement_blake3 }
+    pub const fn artifact_blake3(&self) -> &[u8; 32] { &self.artifact_blake3 }
+    pub const fn wasm_raw_blake3(&self) -> &[u8; 32] { &self.wasm_raw_blake3 }
+    pub fn lms_pubkey_blake3(&self) -> &str { &self.lms_pubkey_blake3 }
+    pub fn lms_signature_blake3(&self) -> &str { &self.lms_signature_blake3 }
+}
+
+/// Sealed `T2_PORTABLE_BYTECODE` WASM receipt verdict (private fields, ZERO `Deserialize`).
+///
+/// Untrusted JSON receipt checks ALWAYS produce `admitted == false`, `live_replayed == false`,
+/// `independent_kernel_verified == false`, `verification_mode == "structural_only_unverified"`.
+/// ONLY an authenticated [`VerifiedWasmT2LiveReplayToken`] may mint `admitted == true` and
+/// `independent_kernel_verified == true`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdmittedWasmT2Receipt {
     schema: &'static str,
     verification_tier: &'static str,
+    verification_mode: &'static str,
     semantics_module: &'static str,
     soundness_theorem: &'static str,
     spec_id: [u8; 32],
@@ -260,6 +320,7 @@ pub struct AdmittedWasmT2Receipt {
     execution_mode: WasmT2ExecutionMode,
     host_wasm_jit_outside_lean_tcb: bool,
     residual_assumptions: Vec<ResidualAssumption>,
+    admitted: bool,
     live_replayed: bool,
     independent_kernel_verified: bool,
     nanoda_stack_size_bytes: u64,
@@ -268,6 +329,7 @@ pub struct AdmittedWasmT2Receipt {
 impl AdmittedWasmT2Receipt {
     pub const fn schema(&self) -> &'static str { self.schema }
     pub const fn verification_tier(&self) -> &'static str { self.verification_tier }
+    pub const fn verification_mode(&self) -> &'static str { self.verification_mode }
     pub const fn semantics_module(&self) -> &'static str { self.semantics_module }
     pub const fn soundness_theorem(&self) -> &'static str { self.soundness_theorem }
     pub const fn spec_id(&self) -> &[u8; 32] { &self.spec_id }
@@ -283,6 +345,7 @@ impl AdmittedWasmT2Receipt {
     pub const fn execution_mode(&self) -> WasmT2ExecutionMode { self.execution_mode }
     pub const fn host_wasm_jit_outside_lean_tcb(&self) -> bool { self.host_wasm_jit_outside_lean_tcb }
     pub fn residual_assumptions(&self) -> &[ResidualAssumption] { &self.residual_assumptions }
+    pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn live_replayed(&self) -> bool { self.live_replayed }
     pub const fn independent_kernel_verified(&self) -> bool { self.independent_kernel_verified }
     pub const fn nanoda_stack_size_bytes(&self) -> u64 { self.nanoda_stack_size_bytes }
@@ -465,7 +528,51 @@ pub fn compute_wasm_t2_receipt_blake3(
     *h.finalize().as_bytes()
 }
 
+/// Compute the canonical domain-separated SP 800-208 LMS signing message binding a consumer-owned
+/// `ConsumerWasmT2Statement` (4-layer identity + raw `.wasm` + statement hash).
+pub fn wasm_t2_lms_signing_message(stmt: &ConsumerWasmT2Statement) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(280);
+    msg.extend_from_slice(WASM_T2_LMS_SIGN_DOMAIN);
+    msg.extend_from_slice(WASM_T2_TIER_CANONICAL.as_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(WASM_T2_SEMANTICS_MODULE.as_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(stmt.spec_id());
+    msg.extend_from_slice(stmt.contract_id());
+    msg.extend_from_slice(stmt.abi_id());
+    msg.extend_from_slice(stmt.ssa_blake3());
+    msg.extend_from_slice(stmt.wasm_raw_blake3());
+    msg.extend_from_slice(stmt.artifact_blake3());
+    msg.extend_from_slice(stmt.statement_blake3());
+    msg
+}
+
+/// Strictly validate a WASM export identifier (`[A-Za-z0-9_]+`, `1..=128` bytes) before
+/// interpolating it into Lean 4.35 theorem syntax.
+pub fn validate_wasm_export_name_ident(export_name: &str) -> Result<(), WasmT2AdmissionError> {
+    if export_name.is_empty() {
+        return Err(WasmT2AdmissionError::new(
+            E_WASM_T2_EXPORT_NOT_FOUND,
+            "export_name must be non-empty",
+        ));
+    }
+    if export_name.len() > 128
+        || !export_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(WasmT2AdmissionError::new(
+            E_WASM_T2_INVALID_EXPORT_NAME,
+            format!(
+                "export_name `{export_name}` must match [A-Za-z0-9_]+ (1..=128 bytes) for Lean syntax safety"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Validate a raw `.wasm` binary completely through Verus-verified `wasm_interp_core`:
+/// - Strict export identifier charset (`[A-Za-z0-9_]+`),
 /// - Header, ascending non-duplicate sections, 5th-byte ULEB128 `<= 0x0f`, memory `<= 65536` pages,
 /// - Strict import allowlist (`WasmImportAllowlistPolicy`),
 /// - Guarded `i32.wrap_i64` (`check_guarded_i32_wrap_i64_ops`) across EVERY code body,
@@ -475,12 +582,7 @@ pub fn validate_wasm_binary_for_t2(
     import_policy: WasmImportAllowlistPolicy,
     export_name: &str,
 ) -> Result<WasmModuleSummary, WasmT2AdmissionError> {
-    if export_name.is_empty() {
-        return Err(WasmT2AdmissionError::new(
-            E_WASM_T2_EXPORT_NOT_FOUND,
-            "export_name must be non-empty",
-        ));
-    }
+    validate_wasm_export_name_ident(export_name)?;
     let summary = validate_wasm_module_core(wasm_bytes, import_policy)
         .map_err(|e| map_interp_err(e, "module validation"))?;
 
@@ -530,6 +632,7 @@ pub fn build_consumer_wasm_t2_statement(
         declared_residuals,
     } = *spec;
 
+    validate_wasm_export_name_ident(export_name)?;
     let residuals = validate_residual_set(execution_mode, declared_residuals)?;
     let module_summary = validate_wasm_binary_for_t2(wasm_bytes, import_policy, export_name)?;
     let wasm_raw_blake3 = *blake3::hash(wasm_bytes).as_bytes();
@@ -547,9 +650,10 @@ pub fn build_consumer_wasm_t2_statement(
         &residuals,
     );
 
+    let host_jit_outside = execution_mode.host_wasm_jit_outside_lean_tcb();
     let lean_statement_signature = format!(
         "theorem wasm_t2_{}_certified : {WASM_T2_BOUNDARY_CONST}.tier = .T2_WASM_BYTECODE /\\ \
-         {WASM_T2_BOUNDARY_CONST}.hostWasmJitOutsideLeanTcb = true /\\ \
+         {WASM_T2_BOUNDARY_CONST}.hostWasmJitOutsideLeanTcb = {host_jit_outside} /\\ \
          {WASM_T2_VALIDATOR_FN} {WASM_T2_SEMANTICS_MODULE}.{} artifactBytes \"{export_name}\" coreExpr = true",
         export_name,
         policy_tag(import_policy),
@@ -572,8 +676,15 @@ pub fn build_consumer_wasm_t2_statement(
     })
 }
 
-/// Fail-closed consumer admission of an untrusted `T2_PORTABLE_BYTECODE` WASM receipt against
-/// consumer-owned `ConsumerWasmT2Statement` and raw `.wasm` binary bytes.
+/// Structural fail-closed check of an untrusted `T2_PORTABLE_BYTECODE` WASM receipt JSON candidate
+/// against a consumer-owned `ConsumerWasmT2Statement` and raw `.wasm` binary bytes.
+///
+/// SECURITY INVARIANT (`P0-1`): Because `UntrustedWasmT2ReceiptInput` carries only untrusted
+/// caller booleans with ZERO live triple-kernel replay and ZERO LMS cryptographic signature,
+/// this function NEVER stamps `admitted = true`, `live_replayed = true`, or
+/// `independent_kernel_verified = true`! It ALWAYS returns `verification_mode =
+/// "structural_only_unverified"` (`admitted = false`, `independent_kernel_verified = false`).
+/// Use [`admit_wasm_t2_with_token`] with a verified [`VerifiedWasmT2LiveReplayToken`] to admit.
 pub fn admit_wasm_t2_receipt(
     consumer_stmt: &ConsumerWasmT2Statement,
     wasm_bytes: &[u8],
@@ -653,9 +764,15 @@ pub fn admit_wasm_t2_receipt(
         ));
     }
 
-    // Enforce mandatory residual assumptions (`WasmHostJit` or `WasmVerifiedInterpreter`).
+    // Enforce mandatory residual assumptions AND exact residual set equality (`P1-2`).
     let checked_residuals =
         validate_residual_set(consumer_stmt.execution_mode(), residual_assumptions)?;
+    if checked_residuals.as_slice() != consumer_stmt.residual_assumptions() {
+        return Err(WasmT2AdmissionError::new(
+            E_WASM_T2_RESIDUAL_MISMATCH,
+            "untrusted WASM T2 receipt residual_assumptions disagrees with consumer statement residual set",
+        ));
+    }
 
     // Enforce permitted Lean 4.35 axiom allowlist and strict triple-kernel flags.
     for &ax in axioms {
@@ -691,9 +808,12 @@ pub fn admit_wasm_t2_receipt(
         }
     }
 
+    // Structural-only verdict: untrusted caller booleans can NEVER mint live-replayed admission!
+    let structural_receipt_blake3 = compute_wasm_t2_receipt_blake3(consumer_stmt, false);
     Ok(AdmittedWasmT2Receipt {
         schema: WASM_T2_RECEIPT_SCHEMA,
         verification_tier: WASM_T2_TIER_CANONICAL,
+        verification_mode: WASM_T2_STRUCTURAL_ONLY_MODE,
         semantics_module: WASM_T2_SEMANTICS_MODULE,
         soundness_theorem: WASM_T2_SOUNDNESS_THEOREM,
         spec_id,
@@ -703,7 +823,7 @@ pub fn admit_wasm_t2_receipt(
         wasm_raw_blake3,
         artifact_blake3,
         statement_blake3,
-        receipt_blake3: expected_receipt_blake3,
+        receipt_blake3: structural_receipt_blake3,
         export_name: export_name.to_string(),
         import_policy: consumer_stmt.import_policy(),
         execution_mode: consumer_stmt.execution_mode(),
@@ -711,14 +831,75 @@ pub fn admit_wasm_t2_receipt(
             .execution_mode()
             .host_wasm_jit_outside_lean_tcb(),
         residual_assumptions: checked_residuals,
-        live_replayed,
-        independent_kernel_verified: live_replayed,
+        admitted: false,
+        live_replayed: false,
+        independent_kernel_verified: false,
         nanoda_stack_size_bytes,
     })
 }
 
+/// Consumer-owned admission of a `T2_PORTABLE_BYTECODE` WASM artifact backed by an authenticated
+/// [`VerifiedWasmT2LiveReplayToken`] (minted strictly via real SP 800-208 LMS verification over
+/// `consumer_stmt`, never from untrusted caller booleans).
+pub fn admit_wasm_t2_with_token(
+    consumer_stmt: &ConsumerWasmT2Statement,
+    wasm_bytes: &[u8],
+    token: &VerifiedWasmT2LiveReplayToken,
+) -> Result<AdmittedWasmT2Receipt, WasmT2AdmissionError> {
+    let _summary = validate_wasm_binary_for_t2(
+        wasm_bytes,
+        consumer_stmt.import_policy(),
+        consumer_stmt.export_name(),
+    )?;
+    let recomputed_raw = *blake3::hash(wasm_bytes).as_bytes();
+    let recomputed_art = compute_wasm_t2_artifact_blake3(consumer_stmt.ssa_blake3(), wasm_bytes);
+
+    if !ct_root_eq(&recomputed_raw, consumer_stmt.wasm_raw_blake3())
+        || !ct_root_eq(&recomputed_art, consumer_stmt.artifact_blake3())
+        || !ct_root_eq(token.statement_blake3(), consumer_stmt.statement_blake3())
+        || !ct_root_eq(token.artifact_blake3(), consumer_stmt.artifact_blake3())
+        || !ct_root_eq(token.wasm_raw_blake3(), consumer_stmt.wasm_raw_blake3())
+    {
+        return Err(WasmT2AdmissionError::new(
+            E_WASM_T2_BINDING_MISMATCH,
+            "VerifiedWasmT2LiveReplayToken binding disagrees with consumer statement or raw .wasm bytes",
+        ));
+    }
+
+    let receipt_blake3 = compute_wasm_t2_receipt_blake3(consumer_stmt, true);
+    Ok(AdmittedWasmT2Receipt {
+        schema: WASM_T2_RECEIPT_SCHEMA,
+        verification_tier: WASM_T2_TIER_CANONICAL,
+        verification_mode: WASM_T2_LIVE_REPLAYED_MODE,
+        semantics_module: WASM_T2_SEMANTICS_MODULE,
+        soundness_theorem: WASM_T2_SOUNDNESS_THEOREM,
+        spec_id: *consumer_stmt.spec_id(),
+        contract_id: *consumer_stmt.contract_id(),
+        abi_id: *consumer_stmt.abi_id(),
+        ssa_blake3: *consumer_stmt.ssa_blake3(),
+        wasm_raw_blake3: *consumer_stmt.wasm_raw_blake3(),
+        artifact_blake3: *consumer_stmt.artifact_blake3(),
+        statement_blake3: *consumer_stmt.statement_blake3(),
+        receipt_blake3,
+        export_name: consumer_stmt.export_name().to_string(),
+        import_policy: consumer_stmt.import_policy(),
+        execution_mode: consumer_stmt.execution_mode(),
+        host_wasm_jit_outside_lean_tcb: consumer_stmt
+            .execution_mode()
+            .host_wasm_jit_outside_lean_tcb(),
+        residual_assumptions: consumer_stmt.residual_assumptions().to_vec(),
+        admitted: true,
+        live_replayed: true,
+        independent_kernel_verified: true,
+        nanoda_stack_size_bytes: WASM_T2_NANODA_STACK_BYTES,
+    })
+}
+
 /// Execute an admitted `T2_PORTABLE_BYTECODE` module strictly through Verus-verified
-/// `wasm_interp_core` (zero host JIT), re-checking `wasm_raw_blake3` before execution!
+/// `wasm_interp_core` (zero host JIT), enforcing:
+/// 1. `admitted.admitted() && admitted.independent_kernel_verified()` (`E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN`),
+/// 2. `admitted.execution_mode() == WasmT2ExecutionMode::VerifiedWasmInterpCore` (`E_WASM_T2_UNSUPPORTED_EXEC_MODE`),
+/// 3. Exact `wasm_raw_blake3` re-check before execution (`E_WASM_T2_BINDING_MISMATCH`).
 pub fn execute_admitted_wasm_t2_verified(
     admitted: &AdmittedWasmT2Receipt,
     wasm_bytes: &[u8],
@@ -727,6 +908,18 @@ pub fn execute_admitted_wasm_t2_verified(
     mem_pages: u32,
     fuel: u64,
 ) -> Result<WasmExecOutcome, WasmT2AdmissionError> {
+    if !admitted.admitted() || !admitted.independent_kernel_verified() {
+        return Err(WasmT2AdmissionError::new(
+            E_WASM_T2_UNVERIFIED_EXEC_FORBIDDEN,
+            "refusing to execute WASM T2 artifact without independent_kernel_verified admission",
+        ));
+    }
+    if admitted.execution_mode() != WasmT2ExecutionMode::VerifiedWasmInterpCore {
+        return Err(WasmT2AdmissionError::new(
+            E_WASM_T2_UNSUPPORTED_EXEC_MODE,
+            "execute_admitted_wasm_t2_verified requires WasmT2ExecutionMode::VerifiedWasmInterpCore",
+        ));
+    }
     if *blake3::hash(wasm_bytes).as_bytes() != *admitted.wasm_raw_blake3() {
         return Err(WasmT2AdmissionError::new(
             E_WASM_T2_BINDING_MISMATCH,
