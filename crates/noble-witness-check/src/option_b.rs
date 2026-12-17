@@ -28,17 +28,8 @@ use crate::{CertifiedExecutionBound, decode_strict_hex_32, werr, WitnessCheckErr
 mod certification;
 mod release_bundle;
 mod witness;
-pub use certification::{
-    certify_npkg_store_world, certify_npkg_store_world_release_bundle, certify_store_world_export,
-    CertifiedStoreWorldSymbols, ReleaseBundleSymbolRequest, StoreWorldSymbolRequest,
-};
-pub use release_bundle::{
-    certify_release_bundle_slices, CertifiedReleaseBundle, CertifiedReleaseSlice,
-    ClaimEvidenceTier, ReleaseSymbolSliceSpec, SymbolSliceEvidence, SymbolSliceKey,
-    E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN, E_RELEASE_MISSING_SPEC_VERIFIED,
-    E_RELEASE_NON_UNIVERSAL_EVIDENCE, RELEASE_BUNDLE_ADMISSION_DOMAIN,
-    RELEASE_BUNDLE_ADMISSION_SCHEMA,
-};
+pub use certification::{certify_npkg_store_world, certify_store_world_export, CertifiedStoreWorldSymbols, StoreWorldSymbolRequest};
+pub use release_bundle::{certify_npkg_store_world_release_bundle, certify_release_bundle_slices, CertifiedReleaseBundle, CertifiedReleaseSlice, ClaimEvidenceTier, ReleaseBundleSymbolRequest, ReleaseSymbolSliceSpec, SymbolSliceEvidence, SymbolSliceKey, E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN, E_RELEASE_MISSING_SPEC_VERIFIED, E_RELEASE_NON_UNIVERSAL_EVIDENCE, RELEASE_BUNDLE_ADMISSION_DOMAIN, RELEASE_BUNDLE_ADMISSION_SCHEMA};
 pub use witness::certify_option_b_export_witness;
 
 const MAX_AST_MATERIALIZE_DEPTH: usize = 512;

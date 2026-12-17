@@ -2975,6 +2975,89 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-protocol-universal = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-protocol-universal";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleProtocolUniversal";
+        receiptName = "lean-tk-protocol-universal.log";
+        passBanner = "TRIPLE_KERNEL_PROTOCOL_UNIVERSAL_PASS";
+        modules = [
+          {
+            name = "NobleProtocolUniversal";
+            minDecls = 10000;
+            theorems = [
+              "NobleProtocolUniversal.mlkem1024_universal_all_input_native_linked"
+              "NobleProtocolUniversal.mldsa87_universal_all_input_native_linked"
+              "NobleProtocolUniversal.cnsa2ConcreteKpkeEnc_ne_msg"
+              "NobleProtocolUniversal.cnsa2ConcreteKpke_roundtrip"
+              "NobleProtocolUniversal.cnsa2ConcreteKpke_fo_consistent"
+              "NobleProtocolUniversal.cnsa2ConcreteOracles_exact_fips_bindings"
+              "NobleProtocolUniversal.cnsa2_universal_channel_concrete_linked"
+              "NobleProtocolUniversal.cnsa2_universal_channel_concrete_linked_nonvacuous"
+              "NobleProtocolUniversal.neg_cnsa2_concrete_ek_1byte_ge_q_rejected"
+              "NobleProtocolUniversal.neg_cnsa2_concrete_sig_tamper_rejected"
+              "NobleProtocolUniversal.neg_cnsa2_oracle_mismatch_rejected"
+              "NobleProtocolUniversal.neg_cnsa2_concrete_ct_tamper_fo_implicit_reject"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-aarch64-crypto-parse-universal = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-aarch64-crypto-parse-universal";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Aarch64CryptoParseUniversal";
+        receiptName = "lean-tk-aarch64-crypto-parse-universal.log";
+        passBanner = "TRIPLE_KERNEL_AARCH64_CRYPTO_PARSE_UNIVERSAL_PASS";
+        modules = [
+          {
+            name = "Aarch64CryptoParseUniversal";
+            minDecls = 3000;
+            theorems = [
+              "Aarch64CryptoParseUniversal.a64_aead_ct_tag_verify_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_aead_xor_block8_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_aead_universal_composed_sound"
+              "Aarch64CryptoParseUniversal.a64_mlkem1024_ntt_butterfly_modq_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_mlkem1024_ct_select_32b_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_mldsa87_ntt_butterfly_modq_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_mldsa87_verify_gate_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_utf8_reloc_8b_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_http_reloc_method_gate_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.a64_dns_reloc_hdr_gate_sound_auth_ct"
+              "Aarch64CryptoParseUniversal.neg_a64_guard_page_fault_tag_verify_unreadable"
+              "Aarch64CryptoParseUniversal.neg_a64_guard_page_fault_xor_unwritable"
+              "Aarch64CryptoParseUniversal.neg_a64_crypto_parse_opcode_tamper_rejected"
+              "Aarch64CryptoParseUniversal.neg_a64_mldsa87_verify_gate_rejects_with_identical_ct_trace"
+              "Aarch64CryptoParseUniversal.a64_crypto_parse_universal_all_verified"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-corpus-modular-bridge = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-corpus-modular-bridge";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCorpusModularBridge";
+        receiptName = "lean-tk-corpus-modular-bridge.log";
+        passBanner = "TRIPLE_KERNEL_CORPUS_MODULAR_BRIDGE_PASS";
+        modules = [
+          {
+            name = "NobleCorpusModularBridge";
+            minDecls = 3500;
+            theorems = [
+              "NobleCorpusModularBridge.safeUnitDepth_within_nanoda_8mib"
+              "NobleCorpusModularBridge.pipeline_all_units_within_nanoda_8mib"
+              "NobleCorpusModularBridge.chunked_loop_compose_sound"
+              "NobleCorpusModularBridge.keccak_f1600_modular_e2e"
+              "NobleCorpusModularBridge.lms_verify_modular_e2e"
+              "NobleCorpusModularBridge.mcp_gatekeeper_modular_e2e"
+              "NobleCorpusModularBridge.http1_req_parse_modular_e2e"
+              "NobleCorpusModularBridge.corpus76_zero_skips_complete"
+              "NobleCorpusModularBridge.neg1_monolithic_exceeds_nanoda_8mib"
+              "NobleCorpusModularBridge.neg2_lms_stack_headroom_overflow_faults"
+              "NobleCorpusModularBridge.neg3_mcp_ro_footprint_tamper_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3060,6 +3143,9 @@ ${verifyModuleCalls}
           lean-tk-rtl-netlist-extract
           lean-tk-core-wasm-module
           lean-tk-lap-symbolic-roundtrip
+          lean-tk-protocol-universal
+          lean-tk-aarch64-crypto-parse-universal
+          lean-tk-corpus-modular-bridge
           ;
       };
 

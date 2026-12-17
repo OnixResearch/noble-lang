@@ -6,9 +6,9 @@
 ## Phase 2: Verus Verification of `#![no_std]` Kernel Subsystems
 
 - [x] [parallel] Verify `level_core.rs` in Verus proving universe level normalization, `level_eq`, `level_leq`, and `IMax` soundness with respect to `spec_eval_level`. r[NKERN-SUBSYS-01]
-- [ ] [parallel] Verify `expr_arena_core.rs` in Verus proving `KExprArena` hash-consing injectivity, de Bruijn shift/substitution laws, and closed-term cache soundness. r[NKERN-SUBSYS-01]
-- [ ] [serial] Verify `whnf_defeq_core.rs` in Verus proving β/ζ/δ/ι/K/η/`Quot`/`Proj`/`Nat` WHNF steps and `is_def_eq` (including `Sort 0`-guarded proof irrelevance) preserve `spec_def_eq` and fail closed on fuel exhaustion. r[NKERN-SUBSYS-01]
-- [ ] [serial] Verify `infer_ind_core.rs` and `delta_overlay_core.rs` in Verus proving `infer_type`, mutual-SCC strict positivity, recursor rule typing, `PINNED_LEAN435_NESTED_INDUCTIVE_DECLS`, permitted-axiom subset, and `NLD1` non-shadowing/acyclicity. r[NKERN-SUBSYS-01] r[NKERN-SOUND-01]
+- [x] [parallel] Verify `expr_arena_core.rs` in Verus proving `KExprArena` hash-consing injectivity, de Bruijn shift/substitution laws, and closed-term cache soundness. r[NKERN-SUBSYS-01]
+- [x] [serial] Verify `whnf_defeq_core.rs` in Verus proving β/ζ/δ/ι/K/η/`Quot`/`Proj`/`Nat` WHNF steps and `is_def_eq` (including `Sort 0`-guarded proof irrelevance) preserve `spec_def_eq` and fail closed on fuel exhaustion. r[NKERN-SUBSYS-01]
+- [x] [serial] Verify `infer_ind_core.rs` and `delta_overlay_core.rs` in Verus proving `infer_type`, mutual-SCC strict positivity, recursor rule typing, `PINNED_LEAN435_NESTED_INDUCTIVE_DECLS`, permitted-axiom subset, and `NLD1` non-shadowing/acyclicity. r[NKERN-SUBSYS-01] r[NKERN-SOUND-01]
 
 ## Phase 3: Production Wiring, Defense-in-Depth & Benchmarks
 

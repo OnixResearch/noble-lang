@@ -6,10 +6,10 @@
 
 ## Phase 2: Rust WASM Pipeline & Module-Level `NobleCoreWasmT2Sem`
 
-- [ ] [parallel] Port `.nssa -> .wasm` lowering from `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` into `crates/noble-lower/src/wasm_emit.rs` (`#![forbid(unsafe_code)]`, `0` raw sites) and extend `NobleCoreWasmT2Sem.lean` to full `.wasm` module binary encoding, import policy, linear-memory bounds, and 64-to-32 index-wrap prevention (`NobleCoreWasmModuleSem.lean`). r[HWCORR-WASM-01]
+- [x] [parallel] Port `.nssa -> .wasm` lowering from `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` into `crates/noble-lower/src/wasm_emit.rs` (`#![forbid(unsafe_code)]`, `0` raw sites) and extend `NobleCoreWasmT2Sem.lean` to full `.wasm` module binary encoding, import policy, linear-memory bounds, and 64-to-32 index-wrap prevention (`NobleCoreWasmModuleSem.lean`). r[HWCORR-WASM-01]
 
 ## Phase 3: Symbolic LAP Proof Closure & Typed Residual TCB Accounting
 
 - [x] [parallel] Upgrade `X86_64EncodingDiff.lean` and `Aarch64EncodingDiff.lean` to universal symbolic encode/decode roundtrip theorems across 100% of active `X86Inst` and `A64Inst` constructors and add a 1-to-1 Rust-vs-Lean constructor inventory check in `noble-ci-gates` (keeping `llvm-mc 21.1.8` parity as an external ISA check). r[HWCORR-LAP-01]
 - [x] [serial] Add mechanized Lean RFC/math spec theorem bindings to `crates/noble-spec-dossier/` and enforce a closed, mandatory `BTreeSet<ResidualAssumption>` enum across `ClaimRegistry` and `ReleaseReceipt` in `crates/noble-pcc` and `crates/noble-verify-core`. r[HWCORR-RESID-01]
-- [ ] [serial] Wire all new Lean modules and equivalence gates into `flake.nix`, `cargo xtask check-tcb-hygiene`, and `noble-ci-gates lean-core-uniqueness`, verifying `nix flake check --offline -L` passes cleanly. r[HWCORR-RTL-01] r[HWCORR-WASM-01] r[HWCORR-LAP-01] r[HWCORR-RESID-01]
+- [x] [serial] Wire all new Lean modules and equivalence gates into `flake.nix`, `cargo xtask check-tcb-hygiene`, and `noble-ci-gates lean-core-uniqueness`, verifying `nix flake check --offline -L` passes cleanly. r[HWCORR-RTL-01] r[HWCORR-WASM-01] r[HWCORR-LAP-01] r[HWCORR-RESID-01]

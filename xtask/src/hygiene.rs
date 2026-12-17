@@ -204,6 +204,9 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleRtlNetlistExtract.lean",
     "verification/gpu-lower/proofs/NobleCoreWasmModuleSem.lean",
     "verification/gpu-lower/proofs/NobleLapSymbolicRoundtrip.lean",
+    "verification/gpu-lower/proofs/NobleProtocolUniversal.lean",
+    "verification/gpu-lower/proofs/Aarch64CryptoParseUniversal.lean",
+    "verification/gpu-lower/proofs/NobleCorpusModularBridge.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

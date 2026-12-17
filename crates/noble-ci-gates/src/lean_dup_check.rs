@@ -119,6 +119,9 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleRtlNetlistExtract.lean",
     "NobleCoreWasmModuleSem.lean",
     "NobleLapSymbolicRoundtrip.lean",
+    "NobleProtocolUniversal.lean",
+    "Aarch64CryptoParseUniversal.lean",
+    "NobleCorpusModularBridge.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

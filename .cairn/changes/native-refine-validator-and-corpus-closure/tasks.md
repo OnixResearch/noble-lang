@@ -11,6 +11,6 @@
 
 ## Phase 3: 76-Kernel Corpus Closure & VCGen Automation
 
-- [ ] [serial] Unblock the 4 resource-skipped kernels (`keccak_f1600`, `lms_verify`, `mcp_json_egress_gatekeeper`, `http1_req_parse`) under strict 8 MiB `nanoda_bin` stack via modular `call_sw` + `NobleNativeRefine`/`NLD1`, and resolve all remaining `20` rejections and `7` uncompiled kernels (excluding the explicit must-reject negative controls). r[NATVAL-CORPUS-01]
-- [ ] [serial] Wire `@pre`/`@post`/`@inv` annotations end-to-end through `NobleNssaVcGen` and `noble-witness-check certify-native-refine` so bounded-loop source VCs discharge automatically without hand-written per-kernel Lean proofs. r[NATVAL-VCGEN-01]
-- [ ] [serial] Replace `unpinned-dev` corpus coverage with a pinned triple-kernel Lattice workflow (`workflows/noble-corpus-pcc.ncl`), passing `nix flake check --offline -L`, `cargo xtask check-tcb-hygiene`, and `baseline-manifest --check`. r[NATVAL-CORPUS-01] r[NATVAL-VCGEN-01]
+- [x] [serial] Unblock the 4 resource-skipped kernels (`keccak_f1600`, `lms_verify`, `mcp_json_egress_gatekeeper`, `http1_req_parse`) under strict 8 MiB `nanoda_bin` stack via modular `call_sw` + `NobleNativeRefine`/`NLD1`, and resolve all remaining `20` rejections and `7` uncompiled kernels (excluding the explicit must-reject negative controls). r[NATVAL-CORPUS-01]
+- [x] [serial] Wire `@pre`/`@post`/`@inv` annotations end-to-end through `NobleNssaVcGen` and `noble-witness-check certify-native-refine` so bounded-loop source VCs discharge automatically without hand-written per-kernel Lean proofs. r[NATVAL-VCGEN-01]
+- [x] [serial] Replace `unpinned-dev` corpus coverage with a pinned triple-kernel Lattice workflow (`workflows/noble-corpus-pcc.ncl`), passing `nix flake check --offline -L`, `cargo xtask check-tcb-hygiene`, and `baseline-manifest --check`. r[NATVAL-CORPUS-01] r[NATVAL-VCGEN-01]

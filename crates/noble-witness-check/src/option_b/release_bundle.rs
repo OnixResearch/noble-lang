@@ -21,6 +21,7 @@ use noble_pcc::release::ReleaseReceipt;
 use serde::Serialize;
 
 use crate::{werr, WitnessCheckError};
+use super::certification::{certify_with_profile, StoreWorldSymbolRequest};
 
 pub const E_RELEASE_MISSING_SPEC_VERIFIED: &str = "E_RELEASE_MISSING_SPEC_VERIFIED";
 pub const E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN: &str = "E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN";
@@ -579,6 +580,244 @@ pub fn certify_release_bundle_slices(
         certified_slices,
         bundle_admission_blake3,
     })
+}
+
+
+/// Guard helper for [`super::certification::certify_npkg_store_world`].
+pub(super) fn check_symbol_isa_matches_package(
+    pkg_isa: Option<&str>,
+    sym_name: &str,
+    sym_isa: &str,
+) -> Result<(), WitnessCheckError> {
+    if let Some(expected) = pkg_isa {
+        if sym_isa != expected {
+            return Err(werr(
+                E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+                format!("symbol `{sym_name}` ISA `{sym_isa}` disagrees with verified package target_isa `{expected}`"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Guard helper enforcing required `spec_verified` depth when requested.
+pub(super) fn check_required_spec_depth(
+    require_spec_verified: bool,
+    sym_name: &str,
+    depth: VerificationDepth,
+) -> Result<(), WitnessCheckError> {
+    if require_spec_verified {
+        match depth {
+            VerificationDepth::SpecVerified => {}
+            VerificationDepth::CompilationVerified | VerificationDepth::StatementChecked => {
+                return Err(werr(
+                    E_RELEASE_MISSING_SPEC_VERIFIED,
+                    format!("symbol `{sym_name}` achieved `{}` instead of required `spec_verified`", depth.as_str()),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Consumer-supplied per-symbol, per-ISA-slice request for strict release bundle admission.
+pub struct ReleaseBundleSymbolRequest<'a> {
+    pub symbol_request: StoreWorldSymbolRequest<'a>,
+    pub target_isa: &'a str,
+    pub evidence_tier: ClaimEvidenceTier,
+}
+
+/// Strict per-symbol, per-ISA-slice `spec_verified` release bundle certification over a verified
+/// `.npkg` witness.
+///
+/// Rejects:
+/// - Any symbol lacking consumer-derived `VerificationDepth::SpecVerified`
+///   (`E_RELEASE_MISSING_SPEC_VERIFIED`),
+/// - Any attempt to credit proof evidence across ISA slices or mismatched symbol/ABI/artifact
+///   bindings (`E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN`),
+/// - Any evidence tier weaker than `ClaimEvidenceTier::RelocatableUniversalNative`
+///   (`E_RELEASE_NON_UNIVERSAL_EVIDENCE`).
+pub fn certify_npkg_store_world_release_bundle(
+    pkg: &crate::VerifiedNpkgWitness,
+    consumers: &BTreeMap<SymbolSliceKey, ReleaseBundleSymbolRequest<'_>>,
+) -> Result<CertifiedReleaseBundle, WitnessCheckError> {
+    let bundle = pkg.symbol_receipts().ok_or_else(|| {
+        werr(
+            E_RELEASE_MISSING_SPEC_VERIFIED,
+            "release bundle requires signed per-symbol receipts for every exported symbol",
+        )
+    })?;
+    let count = pkg.exported_symbol_count();
+    if count == 0
+        || count != bundle.symbols().len()
+        || !bundle.all_exported_symbols_bound()
+        || count != pkg.authenticated_symbol_count()
+    {
+        return Err(werr(
+            E_RELEASE_MISSING_SPEC_VERIFIED,
+            "release bundle symbol receipt coverage is incomplete",
+        ));
+    }
+
+    let entries: BTreeMap<_, _> = bundle
+        .symbols()
+        .iter()
+        .map(|s| (s.symbol_name(), s))
+        .collect();
+    let mut required_slices = Vec::with_capacity(count);
+    let mut provided_evidence = Vec::with_capacity(count);
+
+    for symbol in pkg.symbols() {
+        let sym_name = symbol.name();
+        let sym_isa = symbol.isa();
+        if let Some(pkg_isa) = pkg.target_isa() {
+            if sym_isa != pkg_isa {
+                return Err(werr(
+                    E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+                    format!(
+                        "symbol `{sym_name}` ISA `{sym_isa}` disagrees with verified package target_isa `{pkg_isa}`"
+                    ),
+                ));
+            }
+        }
+        let entry = entries.get(sym_name).ok_or_else(|| {
+            werr(
+                E_RELEASE_MISSING_SPEC_VERIFIED,
+                format!("missing packaged receipt entry for `{sym_name}` on ISA `{sym_isa}`"),
+            )
+        })?;
+        let key = SymbolSliceKey::new(sym_isa, sym_name);
+        let Some(input) = consumers.get(&key) else {
+            if let Some(other_key) = consumers
+                .keys()
+                .find(|k| k.symbol_name() == sym_name && k.isa() != sym_isa)
+            {
+                return Err(werr(
+                    E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+                    format!(
+                        "symbol `{sym_name}` requires ISA `{sym_isa}`, cannot credit consumer input for ISA `{}`",
+                        other_key.isa()
+                    ),
+                ));
+            }
+            return Err(werr(
+                E_RELEASE_MISSING_SPEC_VERIFIED,
+                format!("missing consumer certification input for ({sym_isa}, `{sym_name}`)"),
+            ));
+        };
+
+        let ReleaseBundleSymbolRequest {
+            ref symbol_request,
+            target_isa,
+            evidence_tier,
+        } = *input;
+        if target_isa != sym_isa {
+            return Err(werr(
+                E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+                format!(
+                    "consumer target_isa `{target_isa}` disagrees with packaged symbol `{sym_name}` ISA `{sym_isa}`"
+                ),
+            ));
+        }
+        if !evidence_tier.is_universal_relocatable_native() {
+            return Err(werr(
+                E_RELEASE_NON_UNIVERSAL_EVIDENCE,
+                format!(
+                    "slice ({sym_isa}, `{sym_name}`) claims `{}`; release admission requires `relocatable_universal_native`",
+                    evidence_tier.as_str()
+                ),
+            ));
+        }
+
+        let req = &symbol_request.request;
+        if !req.require_spec_verified || req.spec_ast_blake3.is_none() {
+            return Err(werr(
+                E_RELEASE_MISSING_SPEC_VERIFIED,
+                format!(
+                    "slice ({sym_isa}, `{sym_name}`) must set require_spec_verified=true with a pinned behavioral spec digest"
+                ),
+            ));
+        }
+        if symbol.slice_blake3() != req.expected_artifact_blake3
+            || entry.artifact_blake3() != symbol.slice_blake3()
+            || entry.size_bytes() != req.artifact_len
+            || usize::try_from(symbol.size()).ok() != Some(req.artifact_len)
+        {
+            return Err(werr(
+                E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+                format!("slice ({sym_isa}, `{sym_name}`) artifact bytes disagree with consumer request"),
+            ));
+        }
+
+        let (receipt, profile) = certify_with_profile(req, symbol_request.nonvacuous_theorem)?;
+        if entry.receipt_blake3() != receipt.receipt_blake3()
+            || entry.claim_id() != receipt.claim_id()
+            || entry.spec_id() != encode_hex(profile.spec_id())
+            || entry.abi_id() != encode_hex(profile.abi_id())
+            || entry.abi_id() != pkg.abi_id()
+            || pkg.contract_id() != encode_hex(profile.contract_id())
+            || entry.stmt_blake3() != encode_hex(profile.target_theorem_ast_blake3())
+            || u64::from(symbol.stack_bound()) != profile.max_stack_bytes()
+        {
+            return Err(werr(
+                E_RELEASE_MISSING_SPEC_VERIFIED,
+                format!("slice ({sym_isa}, `{sym_name}`) receipt/profile binding disagrees with packaged symbol"),
+            ));
+        }
+
+        required_slices.push(ReleaseSymbolSliceSpec {
+            symbol_name: sym_name.to_string(),
+            isa: sym_isa.to_string(),
+            abi_id: entry.abi_id().to_string(),
+            spec_id: entry.spec_id().to_string(),
+            artifact_blake3: symbol.slice_blake3().to_string(),
+            stmt_blake3: entry.stmt_blake3().to_string(),
+            stack_bound: u64::from(symbol.stack_bound()),
+        });
+        provided_evidence.push(SymbolSliceEvidence::from_certified_receipt(
+            sym_name,
+            sym_isa,
+            &receipt,
+            &profile,
+            evidence_tier,
+            true,
+        ));
+    }
+
+    if consumers.len() != count {
+        for key in consumers.keys() {
+            let matched = pkg
+                .symbols()
+                .iter()
+                .any(|s| s.name() == key.symbol_name() && s.isa() == key.isa());
+            if !matched {
+                let same_sym_other_isa = pkg
+                    .symbols()
+                    .iter()
+                    .any(|s| s.name() == key.symbol_name() && s.isa() != key.isa());
+                if same_sym_other_isa {
+                    return Err(werr(
+                        E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+                        format!(
+                            "unexpected consumer input for `{}` targeting non-matching ISA `{}`",
+                            key.symbol_name(),
+                            key.isa()
+                        ),
+                    ));
+                }
+                return Err(werr(
+                    E_RELEASE_MISSING_SPEC_VERIFIED,
+                    format!(
+                        "unexpected extra consumer input for unexported slice ({}, `{}`)",
+                        key.isa(),
+                        key.symbol_name()
+                    ),
+                ));
+            }
+        }
+    }
+
+    certify_release_bundle_slices(pkg.npkg_blake3(), &required_slices, &provided_evidence)
 }
 
 #[cfg(test)]

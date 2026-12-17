@@ -1,6 +1,6 @@
 ## Phase 1: Single Verus-Verified Loader ABI (`libnoble_verify_abi`)
 
-- [ ] [serial] Expose a `#![no_std]`, zero-allocation C-ABI library (`libnoble_verify_abi`) backed directly by Verus-verified `noble-pcc-elf-core` + `noble-verify-core` (`npkg_header_core`, `store_link_core`, `blake3_core`, `pqc_lms_core`, `wx_hotswap_core`). r[VLOAD-CORE-01]
+- [x] [serial] Expose a `#![no_std]`, zero-allocation C-ABI library (`libnoble_verify_abi`) backed directly by Verus-verified `noble-pcc-elf-core` + `noble-verify-core` (`npkg_header_core`, `store_link_core`, `blake3_core`, `pqc_lms_core`, `wx_hotswap_core`). r[VLOAD-CORE-01]
 - [ ] [parallel] Migrate `tools/noble-pack/include/noble_npkg.h` and Python/Bun/Go SDKs (`examples/sdk-{python,bun,go}/`) to delegate container parsing, hashing, LMS verification, and `ArtifactBaseTable` checks to `libnoble_verify_abi`, reducing language code to minimal `mmap(ANON RW) -> verify -> mprotect(RX)` shims. r[VLOAD-CORE-01]
 - [ ] [serial] Verify `cargo xtask generate-npkg-fixtures --check`, `generate-nsto-fixtures --check`, `diff-fuzz-5-verifiers --seed 53 --cases 250`, and `check-zero-posix` (`7/7`) pass with zero divergences. r[VLOAD-CORE-01]
 

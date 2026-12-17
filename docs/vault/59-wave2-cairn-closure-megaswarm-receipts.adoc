@@ -1,0 +1,45 @@
+= Wave 2 Cairn Closure Megaswarm Receipts & Verus 1,500 Ratchet
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, verus, lean4, aarch64, pvh, wasm, vcgen, cairn, wave2
+:updated: 2026-12-17
+
+== Summary
+
+Wave 2 executed 6 strictly disjoint parallel swarm tracks (`w2-rust-wasm-flake`, `w2-verus-cic-kernel`, `w2-pcc-hygiene-stmt`, `w2-loader-abi-pvh`, `w2-corpus-vcgen`, `w2-lean-cnsa2-aarch64`) closing the remaining Phase 1–4 deliverables across all 6 Wave-1 proof-vs-check Cairns, ratcheting Verus from `1,261` to **`1,500 verified, 0 errors`** (`406 -> 503` pinned production obligations, `467` `spec_fns`, `278` `consts`), restoring `crates/noble-pcc/src/` prod LOC to **`16,396 <= 16,463`** (`14/14` `check-tcb-hygiene` PASS), and adding 3 new triple-kernel Lean 4.35 modules wired into `flake.nix`, `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES`.
+
+== Track-by-Track Verified Receipts
+
+=== Track 1: Rust WASM Emitter & Flake Wiring (`w2-rust-wasm-flake`, `cbe43995`)
+* Added `#![forbid(unsafe_code)]` `crates/noble-lower/src/wasm_emit.rs` + `tests/wasm_emit_parity.rs` (`5/5` live Bun 1.3.10 `WebAssembly.validate` + execution parity + 7 negative controls; `noble-lower --lib` `155/155` PASS).
+* Wired all 10 Wave-1 Lean 4.35 modules into `flake.nix`, `crates/noble-ci-gates/src/lean_dup_check.rs` (`ACTIVE_CORE_PROOF_FILES`), and `xtask/src/hygiene.rs` (`REQUIRED_LEAN_FILES`).
+
+=== Track 2: Verus `#![no_std]` CIC Kernel Subsystems (`w2-verus-cic-kernel`, `9f09dafa`)
+* Added 3 Verus-verified `#![no_std]` modules in `crates/noble-pcc-elf-core/src/`: `lean_kernel_arena_core.rs`, `lean_kernel_whnf_core.rs`, and `lean_kernel_ind_core.rs` (`+135` Verus items), covering hash-consed arena injectivity, de Bruijn substitution/memo soundness, β/ζ/δ/ι/K/η/`Quot`/`Proj`/`Nat` WHNF & `Sort 0`-guarded proof irrelevance, mutual-SCC strict positivity, and pinned `NLD1` delta admission.
+* Wired directly into `crates/noble-verify-core/src/lean_kernel_nostd.rs` (`7,673 <= 8,460` prod LOC) & `delta_verify.rs`; `binary_delta_bench --release = 1.226 ms < 5 ms`.
+
+=== Track 3: Universal CNSA 2.0, AArch64 Crypto/Parse & Per-Symbol `spec_verified` Bundle Gate (`w2-lean-cnsa2-aarch64`, `b36204b6`)
+* `verification/gpu-lower/proofs/NobleProtocolUniversal.lean` (`756` lines, `13` exported theorems): universal all-input linked native ML-KEM-1024 & ML-DSA-87 proofs + concrete linked CNSA 2.0 channel E2E (`cnsa2_universal_channel_concrete_linked`, eliminating abstract `kpkeEnc`/`kpkeDec` identity oracle shortcut) + non-vacuity + 4 negative controls. Triple-kernel PASS: `nanoda_bin` (strict 8 MiB stack): `11,291` decls; `con-ron --verified --jobs=1`: `10,452` decls; `leanchecker-paranoid --fresh`: PASS; `0` native axioms.
+* `verification/gpu-lower/proofs/Aarch64CryptoParseUniversal.lean` (`2,802` lines, `25` exported theorems): universal machine-code refinement, guard-page-safe `execA64AbiAuth`, AAPCS64 callee-saved preservation, and instruction-derived CT traces for 9 ARM64 kernels (`176/176` words / `704 B` verified against `llvm-mc 21.1.8 --triple=aarch64 --disassemble`) + 4 negative controls. Triple-kernel PASS: `nanoda_bin` (strict 8 MiB), `con-ron` (`3,260` decls), `leanchecker-paranoid --fresh`; `0` native axioms.
+* `crates/noble-witness-check/src/option_b/{release_bundle,certification}.rs`: closed `ClaimEvidenceTier` + `E_RELEASE_MISSING_SPEC_VERIFIED`, `E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN`, `E_RELEASE_NON_UNIVERSAL_EVIDENCE` per-symbol / per-ISA-slice `spec_verified` release bundle gate + `tests/release_bundle_spec_verified.rs` + fixed `witness_check_cli.rs` (`54/54` PASS).
+
+=== Track 4: Modular 76-Kernel Corpus Closure & Bounded-Loop VCGen (`w2-corpus-vcgen`, `63dc7619`)
+* `verification/gpu-lower/proofs/NobleCorpusModularBridge.lean` (`981` lines, `23` exported theorems): `O(1)` per-unit `< 8 MiB` `nanoda_bin` compositional theorem, concrete `validateBoundExt2` + `validateBound_run` E2E proofs on all 4 formerly skipped kernels (`keccak_f1600`, `lms_verify`, `mcp_json_egress_gatekeeper`, `http1_req_parse`), 76-kernel zero-skip accounting (`45 + 4 + 26 + 1 = 76`, `0` skips, `6/6` must-reject rules), and 3 negative controls. Triple-kernel PASS: `nanoda_bin` (strict 8 MiB): `4,226` decls; `con-ron`: `3,719` decls; `leanchecker-paranoid --fresh`; `0` native axioms.
+* `workflows/noble-corpus-pcc.ncl`: typed Lattice Nickel DAG passing `nickel typecheck` + `nickel export`.
+* `crates/noble-lower/src/store_world_regalloc.rs` (`call_sw` `locations/v2` emission) + `crates/noble-verify-core/src/vcgen_refine_pipeline/` (`loop_vcgen.rs` & `location_hints.rs` extracted to keep `vcgen_refine_pipeline.rs` strictly under its `3,172` bedrock LOC ceiling): `#![no_std]` bounded-loop `@pre`/`@post`/`@inv`/`@decreases` 4-obligation VCGen with live Lean 4.35 + `#![no_std]` CIC kernel positive test (`noble_mem_zero`) and mutated-`@inv` fail-closed negative control (`9/9` `native_refine_pipeline` PASS).
+
+=== Track 5: Verus `blake3_core` & `optb_stmt_core`, `noble-pcc` LOC Restoration (`w2-pcc-hygiene-stmt`, `f9d16df6`)
+* Added 2 Verus-verified `#![no_std]` modules in `crates/noble-pcc-elf-core/src/`: `blake3_core.rs` and `optb_stmt_core.rs` (`+104` Verus items), wired directly into `crates/noble-pcc/src/release/{option_b_stmt_builder,option_b_sandbox,claim_registry}.rs`.
+* Restored `crates/noble-pcc/src/` prod LOC to `16,396 <= 16,463` and reconciled `docs/tcb.lock` + `docs/tcb-rule-ledger.json` (`0` errors).
+
+=== Track 6: Verus Loader C-ABI & PVH RESP Reply Kernel (`w2-loader-abi-pvh`, `2dcb9c84`)
+* Added standalone `tools/noble-verify-abi/` (`libnoble_verify_abi.so`/`.a` + `include/noble_verify_abi.h`) with **86/86** bit-exact C-ABI parity (`46/46` `.npkg` + `40/40` `.nsto`), opt-in `-DNOBLE_NPKG_USE_VERIFIED_ABI` in `tools/noble-pack/include/noble_npkg.h`, and live Python/Bun FFI (`12/12`, `1,983` assertions).
+* Added `kernels/nssa2/resp_reply_format.nssa` (`874 B` <= 4 KiB) + `#ifdef NOBLE_VERIFIED_REPLY_FORMAT` in `crates/noble-lower/src/unikernel_resp.rs`: equal-`-O2` `unikernel_resp.o` C `.text` dropped `23,459 B -> 16,656 B` (`-6,803 B`, `-29.0%`) with `5,200/5,200` live AMD Zen 5 `PROT_NONE` parity + live stub ablation.
+* Added `NON_RELEASE_LOCAL_FIXTURE` + fail-closed `E_LOCAL_FIXTURE_OPT_IN_REQUIRED` on `wan-mesh-daemon` (`crates/noble-workflow-tools/src/sandbox.rs`) and explicit fixture disclosure on `kernels/os/os_pddb_basis.nssa`.
+
+== Integrated Wave-2 Verification & Cairn Expansion
+* **Verus Pinned Closure (`cargo xtask verify-verus`):** `1,500 verified, 0 errors`, `503` named production obligations, `503` reviewed-property pins + `467` `spec_fns` + `278` `consts`, strict `verus-ast-audit --strict-pin-tokens` (`0` truncated pins).
+* **Flake & Core Proof Wiring:** All 3 Wave-2 Lean modules (`NobleProtocolUniversal`, `Aarch64CryptoParseUniversal`, `NobleCorpusModularBridge`) registered in `flake.nix`, `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES`.
+* **Cairn Roadmap Expansion:** Authored and dependency-wired 25 new Cairns across monotonicity (`4`), v1.0 capstones (`2`), `stage0-posix` `hex0` checker (`1`), core feature gaps (`8`), check-to-proof closures (`7`), Vein automation (`3`), and Alien-adapted refinements / `< 10 ms` certifying VC solver / read-only syntax viewer (`3`; total `52` active Cairns, `0` validation issues).
+
+Upstream Friction: OnixResearch/cairn: `cairn doctor`/`validate` looks for repo-local `cairn-policy/generated/cairn-policy.json` (0 structural validation issues across all 52 changes); OnixResearch/vein: missing `--verify-triple-kernel` and `nssa`/`c`/`go` frontends (tracked in `vein-upstream-triple-kernel-and-nssa-c-go-frontends`).
