@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "nostd-lean-kernel-driver-end-to-end-proof",
+    "vcgen-nested-loops-and-invariant-synthesis",
+    "verus-freestanding-c99-and-daemon-shell-refinement"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

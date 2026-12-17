@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Retrieval Is Untrusted Hinting; Kernels Are Final Authority:** `vein mcp` (`vein_find_similar`) supplies candidate `proof_template` / `proof_guidance` hints (already filtering `sound: false`), while every generated or hoisted Lean proof MUST pass Noble's cold triple-kernel check (`nanoda_bin` 8 MiB + `con-ron` + `leanchecker-paranoid`, `0` native axioms) and `noble-ci-gates lean-core-uniqueness` (`0` violations).
+2. **Elaborated `Lean.Expr` Dumping Without Stray `.olean`s:** `workflows/noble-vein-proof-index.ncl` runs Vein's `--emit-lean-dumper` in an isolated build scratch directory so `verification/gpu-lower/proofs/` strictly retains `0` stray `.olean` files (Gate 5 of `check-tcb-hygiene`).
+3. **FCIS + Vermilion Automation:** `--audit-architecture` flags impure-shell / pure-core boundaries across the 5 daemons and `crates/noble-pcc`, feeding candidate pure functions directly into `vein --find-algo-equiv` / `vermilion_proof.rs` and `cargo xtask verify-vermilion-core`.

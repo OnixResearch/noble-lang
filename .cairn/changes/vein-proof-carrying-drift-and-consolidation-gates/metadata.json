@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "loader-abi-default-cutover-and-sdk-shims",
+    "tcb-verus-rust-verifier-closure",
+    "verus-tcb-parsers-and-sandbox-orchestration-proof"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

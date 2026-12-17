@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "vein-lean-fleet-index-and-vermilion-automation",
+    "vein-proof-carrying-drift-and-consolidation-gates"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
