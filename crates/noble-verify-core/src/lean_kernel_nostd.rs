@@ -30,6 +30,23 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::dag_scc_core::{is_valid_struct_proj_target, validate_quot_eq_single_ctor};
+use noble_pcc_elf_core::lean_kernel_arena_core::{
+    can_skip_abstract_fvar, can_skip_instantiate, check_arena_alloc_capacity,
+    checked_next_binder_offset, classify_instantiate_rev_bvar, compute_expr_meta,
+    is_expr_closed_for_memo, memo_key_matches_query, resolve_layered_expr_slot,
+    shift_bvar_up_for_abstract, ArenaCoreError, ArenaSlotLocation, ClosedTermCacheKey, ExprMeta,
+    ExprNodeKind, MemoCacheKind, SubstBVarAction,
+};
+use noble_pcc_elf_core::lean_kernel_ind_core::{
+    check_app_typing, check_const_universe_arity, check_let_typing, check_nat_literal_typing,
+    check_pi_typing, check_proj_header_typing, check_proj_prop_field_guard,
+    check_strictly_positive_step, check_string_literal_typing, check_theorem_typing,
+    is_canonical_decimal_nat_bytes, validate_ctor_telescope_and_metadata,
+    validate_ind_all_mutual_scc, validate_rec_telescope_and_elim,
+    verify_nested_inductive_admission, verify_permitted_axiom_admission, verify_pinned_nat_digest,
+    verify_pinned_nat_op_digest, verify_pinned_string_digest, IndCoreError, ProjTypingInput,
+    RecElimMode, RecTelescopeInput, StrictPosOccurrence,
+};
 use noble_pcc_elf_core::lean_kernel_level_core::{
     check_depth_bound, classify_imax_rule, classify_max_rule, consume_fuel,
     is_definitely_nonzero as verus_level_is_definitely_nonzero, is_strict_prop_sort,
@@ -37,15 +54,22 @@ use noble_pcc_elf_core::lean_kernel_level_core::{
     level_node_succ, level_node_zero, IMaxReduction, LeanKernelLevelError, LevelNode,
     LevelNodeKind, MaxReduction,
 };
+use noble_pcc_elf_core::lean_kernel_whnf_core::{
+    choose_delta_unfold_side, compute_beta_batch_count, compute_rec_reduction_layout,
+    eval_pinned_nat_builtin, guard_delta_unfold, guard_k_like_reduction, guard_nat_lit_expand,
+    guard_proj_reduction, guard_proof_irrelevance, guard_quot_reduction, guard_struct_eta_def_eq,
+    guard_struct_eta_expand, guard_zeta_fvar_step, step_def_eq_budget, validate_iota_ctor_args,
+    CoreNatBuiltinOp, CoreQuotKind, CoreReducibilityHint, DeltaUnfoldSide, NatBuiltinOutcome,
+    ProofIrrelDecision, QuotReductionLayout, RecReductionLayout, WhnfCoreError,
+};
 
 use crate::binary_delta_export::{
     compute_base_closure_blake3, E_DELTA_FORBIDDEN_AXIOM, MAX_DELTA_WIRE_BYTES,
 };
 use crate::option_b_dag::{
-    decode_hex32_strict, is_canonical_decimal_nat, ExportDag, ExportDecl, ExportDeclDetail,
-    ExportDeclKind, ExportExpr, ExportLevel, ExportLit, ExportRecRule, OptionBNoStdError,
-    OptionBNoStdExprAst, QuotKind, ReducibilityHint, MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS,
-    NOSTD_PINNED_PERMITTED_AXIOM_PINS, OPTB_BASE_DECL_DIGEST_DOMAIN,
+    ExportDag, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
+    ExportRecRule, OptionBNoStdError, OptionBNoStdExprAst, QuotKind, ReducibilityHint,
+    MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS, OPTB_BASE_DECL_DIGEST_DOMAIN,
 };
 
 /// Denial code: reachable declaration references an unknown/undeclared constant.
@@ -93,49 +117,6 @@ pub const E_KERNEL_ALLOC_EXCEEDED: &str = "E_KERNEL_ALLOC_EXCEEDED";
 /// Denial code: reachable declaration count cap exceeded (`KernelCheckLimits::max_decls`).
 pub const E_KERNEL_DECL_LIMIT_EXCEEDED: &str = "E_KERNEL_DECL_LIMIT_EXCEEDED";
 
-/// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digest for `Init.Prelude.Nat`.
-const PINNED_LEAN435_NAT_DIGEST: [u8; 32] = [
-    0x6d, 0x89, 0xb8, 0x85, 0xa6, 0xae, 0x3c, 0x9b, 0x7f, 0x63, 0x53, 0xf2, 0x6f, 0xfa, 0x67, 0xf6,
-    0x0b, 0xdb, 0xa5, 0xa3, 0xca, 0xcd, 0x84, 0x0d, 0x24, 0x6e, 0xbf, 0xa4, 0x2b, 0x61, 0xda, 0x57,
-];
-/// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digest for `Init.Prelude.String`.
-const PINNED_LEAN435_STRING_DIGEST: [u8; 32] = [
-    0xff, 0x93, 0x9c, 0xd7, 0x49, 0xf3, 0x2c, 0x89, 0xe0, 0x78, 0xbb, 0xc8, 0x2d, 0x1a, 0x52, 0x5f,
-    0x75, 0x56, 0x68, 0x57, 0x63, 0xc8, 0x27, 0x9a, 0x9c, 0xcf, 0xbf, 0x74, 0x06, 0x69, 0x5b, 0xa6,
-];
-const PINNED_LEAN435_NAT_ADD_DIGEST: [u8; 32] = [
-    0x50, 0x89, 0x2b, 0xd3, 0x69, 0x44, 0x6b, 0xe7, 0xeb, 0xf6, 0x9b, 0x0b, 0xfa, 0x4f, 0x8c, 0xbc,
-    0xab, 0xa5, 0x3f, 0x2c, 0xf0, 0xc9, 0x12, 0xf5, 0x45, 0x84, 0x38, 0x7d, 0x2d, 0x50, 0xc5, 0xbd,
-];
-const PINNED_LEAN435_NAT_SUB_DIGEST: [u8; 32] = [
-    0x1f, 0xfe, 0xc8, 0x6f, 0x3e, 0x94, 0xab, 0xa1, 0xf4, 0x7d, 0x17, 0x7b, 0xff, 0xe2, 0xe6, 0x4e,
-    0xf4, 0x7c, 0xc6, 0x91, 0xfc, 0xa3, 0x2e, 0x58, 0xb5, 0x94, 0x76, 0xb5, 0xcd, 0xa4, 0x1b, 0x66,
-];
-const PINNED_LEAN435_NAT_MUL_DIGEST: [u8; 32] = [
-    0xba, 0x41, 0xd3, 0x1c, 0x81, 0x4c, 0x16, 0x77, 0x29, 0xd4, 0xa7, 0xfc, 0x06, 0xf9, 0x05, 0x29,
-    0xaf, 0xab, 0x70, 0x07, 0x46, 0x28, 0x71, 0xe0, 0xb5, 0x4b, 0xa0, 0x77, 0x4e, 0x1d, 0xc0, 0x7d,
-];
-const PINNED_LEAN435_NAT_DIV_DIGEST: [u8; 32] = [
-    0xb4, 0xa1, 0xd0, 0xfd, 0x5f, 0x38, 0xd4, 0xcc, 0x3d, 0x4c, 0x36, 0x6b, 0x2c, 0xa1, 0xa2, 0xd5,
-    0x1c, 0xdf, 0x67, 0x96, 0x77, 0xe4, 0x91, 0x91, 0x18, 0x30, 0x8b, 0xf2, 0xbf, 0x23, 0x1a, 0xd6,
-];
-const PINNED_LEAN435_NAT_MOD_DIGEST: [u8; 32] = [
-    0xf5, 0x40, 0xb1, 0x8d, 0x3b, 0xaa, 0xb7, 0xee, 0x3a, 0x06, 0x42, 0x48, 0x2d, 0x4d, 0xd7, 0x1a,
-    0xf2, 0x0e, 0x30, 0xcc, 0x2b, 0x07, 0x29, 0x66, 0xde, 0x8d, 0xbd, 0x8d, 0xc8, 0x88, 0x38, 0x0e,
-];
-const PINNED_LEAN435_NAT_POW_DIGEST: [u8; 32] = [
-    0x89, 0x41, 0xbf, 0xbc, 0x5d, 0x82, 0xb8, 0x8e, 0x81, 0xa6, 0x05, 0x9f, 0xf3, 0x17, 0xc9, 0xfd,
-    0x3f, 0xeb, 0xe7, 0x02, 0x7b, 0x71, 0x41, 0xc2, 0x17, 0x8b, 0x96, 0xe3, 0x4e, 0x46, 0x17, 0x73,
-];
-const PINNED_LEAN435_NAT_BEQ_DIGEST: [u8; 32] = [
-    0x49, 0xbc, 0x06, 0xa4, 0xca, 0x04, 0x8d, 0x8e, 0x8d, 0x52, 0x37, 0x43, 0x62, 0x25, 0x94, 0xa1,
-    0x60, 0x27, 0xa1, 0x02, 0xf9, 0xbb, 0x8d, 0x8a, 0x88, 0x48, 0x3f, 0x02, 0x66, 0xa0, 0xd1, 0x3f,
-];
-const PINNED_LEAN435_NAT_BLE_DIGEST: [u8; 32] = [
-    0x1a, 0x10, 0x54, 0xe9, 0x2e, 0x03, 0xa2, 0x7d, 0x85, 0x05, 0xf7, 0x09, 0x7b, 0xb2, 0xaf, 0x11,
-    0x2b, 0x6a, 0x44, 0xc4, 0x5d, 0xe2, 0x96, 0x88, 0xd5, 0x56, 0x64, 0xbb, 0x66, 0xf6, 0x2d, 0x6c,
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NatBuiltinOp {
     Add = 0,
@@ -162,16 +143,16 @@ impl NatBuiltinOp {
         }
     }
 
-    const fn pinned_digest(self) -> [u8; 32] {
+    const fn to_core_op(self) -> CoreNatBuiltinOp {
         match self {
-            Self::Add => PINNED_LEAN435_NAT_ADD_DIGEST,
-            Self::Sub => PINNED_LEAN435_NAT_SUB_DIGEST,
-            Self::Mul => PINNED_LEAN435_NAT_MUL_DIGEST,
-            Self::Div => PINNED_LEAN435_NAT_DIV_DIGEST,
-            Self::Mod => PINNED_LEAN435_NAT_MOD_DIGEST,
-            Self::Pow => PINNED_LEAN435_NAT_POW_DIGEST,
-            Self::Beq => PINNED_LEAN435_NAT_BEQ_DIGEST,
-            Self::Ble => PINNED_LEAN435_NAT_BLE_DIGEST,
+            Self::Add => CoreNatBuiltinOp::Add,
+            Self::Sub => CoreNatBuiltinOp::Sub,
+            Self::Mul => CoreNatBuiltinOp::Mul,
+            Self::Div => CoreNatBuiltinOp::Div,
+            Self::Mod => CoreNatBuiltinOp::Mod,
+            Self::Pow => CoreNatBuiltinOp::Pow,
+            Self::Beq => CoreNatBuiltinOp::Beq,
+            Self::Ble => CoreNatBuiltinOp::Ble,
         }
     }
 }
@@ -740,14 +721,26 @@ impl<'base> KExprArena<'base> {
     }
 
     fn node(&self, id: KExprId) -> &KExprNode {
-        let idx = id.0 as usize;
-        if let Some(base) = self.base {
-            if idx < base.nodes.len() {
-                return &base.nodes[idx];
+        let base_len = self.base_len();
+        match resolve_layered_expr_slot(id.0, base_len, self.nodes.len()) {
+            Ok(ArenaSlotLocation::Base(i)) => {
+                if let Some(base) = self.base {
+                    &base.nodes[i]
+                } else {
+                    &self.nodes[i]
+                }
             }
-            return &self.nodes[idx.saturating_sub(base.nodes.len())];
+            Ok(ArenaSlotLocation::Delta(i)) => &self.nodes[i],
+            Err(_) => &self.nodes[id.0 as usize],
         }
-        &self.nodes[idx]
+    }
+
+    fn meta(&self, id: KExprId) -> ExprMeta {
+        let n = self.node(id);
+        ExprMeta {
+            loose_bvar_range: n.loose_bvar_range,
+            has_fvar: n.has_fvar,
+        }
     }
 
     fn get(&self, id: KExprId) -> &KExpr {
@@ -771,27 +764,61 @@ impl<'base> KExprArena<'base> {
         if let Some(&existing) = self.intern.get(&expr) {
             return Ok(existing);
         }
-        if self.nodes.len() >= self.max_nodes {
-            return Err(NoStdKernelError::new(
-                E_KERNEL_ALLOC_EXCEEDED,
-                format!(
-                    "kernel expression arena exceeded limit ({})",
-                    self.max_nodes
+        let id = check_arena_alloc_capacity(self.base_len(), self.nodes.len(), self.max_nodes)
+            .map_err(|err| match err {
+                ArenaCoreError::ArenaCapacityExceeded => NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    format!(
+                        "kernel expression arena exceeded limit ({})",
+                        self.max_nodes
+                    ),
                 ),
-            ));
-        }
-        let (loose_bvar_range, has_fvar) = match &expr {
-            KExpr::BVar(idx) => (idx.saturating_add(1), false),
-            KExpr::FVar(_) => (0, true),
-            KExpr::Sort(_) | KExpr::Const { name: _, us: _ } | KExpr::Lit(_) => (0, false),
+                ArenaCoreError::ArenaIdOverflow
+                | ArenaCoreError::ExprIdOutOfBounds
+                | ArenaCoreError::BVarIndexOverflow
+                | ArenaCoreError::SubstLenOverflow
+                | ArenaCoreError::BinderOffsetOverflow => NoStdKernelError::new(
+                    E_KERNEL_ALLOC_EXCEEDED,
+                    "expression arena id overflow",
+                ),
+            })?;
+        let zero_meta = ExprMeta {
+            loose_bvar_range: 0,
+            has_fvar: false,
+        };
+        let (kind, bvar_idx, c1, c2, c3) = match &expr {
+            KExpr::BVar(idx) => (ExprNodeKind::BVar, *idx, zero_meta, zero_meta, zero_meta),
+            KExpr::FVar(_) => (ExprNodeKind::FVar, 0, zero_meta, zero_meta, zero_meta),
+            KExpr::Sort(_) => (ExprNodeKind::Sort, 0, zero_meta, zero_meta, zero_meta),
+            KExpr::Const { name: _, us: _ } => {
+                (ExprNodeKind::Const, 0, zero_meta, zero_meta, zero_meta)
+            }
+            KExpr::Lit(KLiteral::Nat(_)) => {
+                (ExprNodeKind::LitNat, 0, zero_meta, zero_meta, zero_meta)
+            }
+            KExpr::Lit(KLiteral::Str(_)) => {
+                (ExprNodeKind::LitStr, 0, zero_meta, zero_meta, zero_meta)
+            }
             KExpr::App(f, a) => (
-                self.loose_bvar_range(*f).max(self.loose_bvar_range(*a)),
-                self.has_fvar(*f) || self.has_fvar(*a),
+                ExprNodeKind::App,
+                0,
+                self.meta(*f),
+                self.meta(*a),
+                zero_meta,
             ),
-            KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => (
-                self.loose_bvar_range(*ty)
-                    .max(self.loose_bvar_range(*body).saturating_sub(1)),
-                self.has_fvar(*ty) || self.has_fvar(*body),
+            KExpr::Lam { name: _, ty, body } => (
+                ExprNodeKind::Lam,
+                0,
+                self.meta(*ty),
+                self.meta(*body),
+                zero_meta,
+            ),
+            KExpr::ForallE { name: _, ty, body } => (
+                ExprNodeKind::ForallE,
+                0,
+                self.meta(*ty),
+                self.meta(*body),
+                zero_meta,
             ),
             KExpr::LetE {
                 name: _,
@@ -799,25 +826,29 @@ impl<'base> KExprArena<'base> {
                 val,
                 body,
             } => (
-                self.loose_bvar_range(*ty)
-                    .max(self.loose_bvar_range(*val))
-                    .max(self.loose_bvar_range(*body).saturating_sub(1)),
-                self.has_fvar(*ty) || self.has_fvar(*val) || self.has_fvar(*body),
+                ExprNodeKind::LetE,
+                0,
+                self.meta(*ty),
+                self.meta(*val),
+                self.meta(*body),
             ),
             KExpr::Proj {
                 type_name: _,
                 idx: _,
                 struct_expr,
             } => (
-                self.loose_bvar_range(*struct_expr),
-                self.has_fvar(*struct_expr),
+                ExprNodeKind::Proj,
+                0,
+                self.meta(*struct_expr),
+                zero_meta,
+                zero_meta,
             ),
         };
-        let total = self.base_len().checked_add(self.nodes.len()).ok_or_else(|| {
-            NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "expression arena id overflow")
-        })?;
-        let id = u32::try_from(total).map_err(|_| {
-            NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "expression arena id overflow")
+        let ExprMeta {
+            loose_bvar_range,
+            has_fvar,
+        } = compute_expr_meta(kind, bvar_idx, c1, c2, c3).map_err(|_| {
+            NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "expression BVar metadata overflow")
         })?;
         let kid = KExprId(id);
         self.intern.insert(expr.clone(), kid);
@@ -856,6 +887,11 @@ struct LocalDecl {
     id: u32,
     ty: KExprId,
     val: Option<KExprId>,
+}
+
+#[inline]
+fn is_canonical_decimal_nat(s: &str) -> bool {
+    is_canonical_decimal_nat_bytes(s.as_bytes())
 }
 
 fn dec_decimal_str(s: &str) -> Option<String> {
@@ -1739,6 +1775,8 @@ struct KernelChecker<'a> {
     nat_pin_ok: Option<bool>,
     string_pin_ok: Option<bool>,
     nat_op_pin_ok: [Option<bool>; 8],
+    env_epoch: u64,
+    base_env_epoch: u64,
 }
 
 impl<'a> KernelChecker<'a> {
@@ -1772,6 +1810,8 @@ impl<'a> KernelChecker<'a> {
             nat_pin_ok: None,
             string_pin_ok: None,
             nat_op_pin_ok: [None; 8],
+            env_epoch: 1,
+            base_env_epoch: 0,
         }
     }
 
@@ -1791,6 +1831,11 @@ impl<'a> KernelChecker<'a> {
                 nat_op_pin_ok[slot] = Some(true);
             }
         }
+        let c = checkpoint.closure_blake3;
+        let base_env_epoch = u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]);
+        let env_epoch = base_env_epoch
+            ^ (overlay.decls.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ 1;
         Self {
             dag: env,
             limits,
@@ -1828,7 +1873,54 @@ impl<'a> KernelChecker<'a> {
                 None
             },
             nat_op_pin_ok,
+            env_epoch,
+            base_env_epoch,
         }
+    }
+
+    #[inline]
+    fn lookup_closed_memo(&self, e: KExprId, kind: MemoCacheKind) -> Option<KExprId> {
+        let lbr = self.exprs.loose_bvar_range(e);
+        let has_fv = self.exprs.has_fvar(e);
+        if !is_expr_closed_for_memo(lbr, has_fv) {
+            return None;
+        }
+        let query = ClosedTermCacheKey {
+            env_epoch: self.env_epoch,
+            univ_context_hash: 0,
+            expr_id: e.0,
+            kind,
+        };
+        let (local_map, base_map) = match kind {
+            MemoCacheKind::ClosedWhnf => (&self.closed_whnf_cache, self.base_closed_whnf_cache),
+            MemoCacheKind::CheckedType => (&self.checked_type_cache, self.base_checked_type_cache),
+            MemoCacheKind::InferredType => {
+                (&self.inferred_type_cache, self.base_inferred_type_cache)
+            }
+        };
+        if let Some(&cached) = local_map.get(&e) {
+            let entry = ClosedTermCacheKey {
+                env_epoch: self.env_epoch,
+                univ_context_hash: 0,
+                expr_id: e.0,
+                kind,
+            };
+            if memo_key_matches_query(entry, query, lbr, has_fv, false, self.base_env_epoch) {
+                return Some(cached);
+            }
+        }
+        if let Some(&cached) = base_map.and_then(|m| m.get(&e)) {
+            let entry = ClosedTermCacheKey {
+                env_epoch: self.base_env_epoch,
+                univ_context_hash: 0,
+                expr_id: e.0,
+                kind,
+            };
+            if memo_key_matches_query(entry, query, lbr, has_fv, true, self.base_env_epoch) {
+                return Some(cached);
+            }
+        }
+        None
     }
 
     fn axiom_denial_code(&self) -> &'static str {
@@ -1838,6 +1930,16 @@ impl<'a> KernelChecker<'a> {
                 checkpoint: _,
                 overlay: _,
             } => E_DELTA_FORBIDDEN_AXIOM,
+        }
+    }
+
+    fn is_delta_decl_id(&self, name: u32) -> bool {
+        match self.dag {
+            KernelEnvSource::FullDag(_) => false,
+            KernelEnvSource::DeltaOverlay {
+                checkpoint: _,
+                overlay,
+            } => overlay.decls.contains_key(&name),
         }
     }
 
@@ -1862,11 +1964,10 @@ impl<'a> KernelChecker<'a> {
                     )
             })
         });
-        let verified = structural_ok
-            && self
-                .dag
-                .compute_transitive_decl_digest("Nat")
-                .is_ok_and(|d| d == PINNED_LEAN435_NAT_DIGEST);
+        let verified = self
+            .dag
+            .compute_transitive_decl_digest("Nat")
+            .is_ok_and(|d| verify_pinned_nat_digest(structural_ok, &d));
         self.nat_pin_ok = Some(verified);
         verified
     }
@@ -1892,11 +1993,10 @@ impl<'a> KernelChecker<'a> {
                     )
             })
         });
-        let verified = structural_ok
-            && self
-                .dag
-                .compute_transitive_decl_digest("String")
-                .is_ok_and(|d| d == PINNED_LEAN435_STRING_DIGEST);
+        let verified = self
+            .dag
+            .compute_transitive_decl_digest("String")
+            .is_ok_and(|d| verify_pinned_string_digest(structural_ok, &d));
         self.string_pin_ok = Some(verified);
         verified
     }
@@ -1912,7 +2012,7 @@ impl<'a> KernelChecker<'a> {
         let verified = self
             .dag
             .compute_transitive_decl_digest(op.decl_name())
-            .is_ok_and(|d| d == op.pinned_digest());
+            .is_ok_and(|d| verify_pinned_nat_op_digest(op as u8, true, &d));
         self.nat_op_pin_ok[slot] = Some(verified);
         verified
     }
@@ -1936,6 +2036,26 @@ impl<'a> KernelChecker<'a> {
                 format!("kernel logical depth exceeded ({})", self.limits.max_depth),
             )
         })
+    }
+
+    #[inline]
+    fn check_budget(&mut self, depth: usize) -> Result<(), NoStdKernelError> {
+        self.steps =
+            step_def_eq_budget(self.steps, self.limits.max_steps, depth, self.limits.max_depth)
+                .map_err(|err| match err {
+                    WhnfCoreError::DepthExceeded => NoStdKernelError::new(
+                        E_KERNEL_DEPTH_EXCEEDED,
+                        format!("kernel logical depth exceeded ({})", self.limits.max_depth),
+                    ),
+                    WhnfCoreError::FuelExhausted
+                    | WhnfCoreError::UniverseArityMismatch
+                    | WhnfCoreError::ArithmeticOverflow
+                    | WhnfCoreError::InvalidNatLit => NoStdKernelError::new(
+                        E_KERNEL_FUEL_EXHAUSTED,
+                        format!("kernel step fuel exhausted ({})", self.limits.max_steps),
+                    ),
+                })?;
+        Ok(())
     }
 
     fn import_level(
@@ -2216,23 +2336,26 @@ impl<'a> KernelChecker<'a> {
         offset: u32,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        if subst.is_empty() || self.exprs.loose_bvar_range(e) <= offset {
+        if can_skip_instantiate(self.exprs.loose_bvar_range(e), offset, subst.len()) {
             return Ok(e);
         }
-        self.check_depth(depth)?;
-        self.consume_step()?;
-        let n = subst.len() as u32;
+        self.check_budget(depth)?;
         match self.exprs.get(e).clone() {
             KExpr::BVar(idx) => {
-                if idx >= offset && idx < offset.saturating_add(n) {
-                    let sub_idx = (idx.saturating_sub(offset)) as usize;
-                    // subst[0] corresponds to the outermost binder in a reverse-ordered slice,
-                    // OR we pass subst where subst[len - 1] is BVar(0):
-                    Ok(subst[subst.len().saturating_sub(1).saturating_sub(sub_idx)])
-                } else if idx >= offset.saturating_add(n) {
-                    self.exprs.alloc(KExpr::BVar(idx.saturating_sub(n)))
-                } else {
-                    Ok(e)
+                let action = classify_instantiate_rev_bvar(idx, offset, subst.len()).map_err(
+                    |_| {
+                        NoStdKernelError::new(
+                            E_KERNEL_ALLOC_EXCEEDED,
+                            "de Bruijn substitution index overflow",
+                        )
+                    },
+                )?;
+                match action {
+                    SubstBVarAction::KeepBound => Ok(e),
+                    SubstBVarAction::ReplaceWithSubst { subst_pos } => Ok(subst[subst_pos]),
+                    SubstBVarAction::ShiftDown { new_idx } => {
+                        self.exprs.alloc(KExpr::BVar(new_idx))
+                    }
                 }
             }
             KExpr::App(f, a) => {
@@ -2245,13 +2368,11 @@ impl<'a> KernelChecker<'a> {
                 }
             }
             KExpr::Lam { name, ty, body } => {
+                let next_off = checked_next_binder_offset(offset).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
+                })?;
                 let nt = self.instantiate_rev(ty, subst, offset, depth.saturating_add(1))?;
-                let nb = self.instantiate_rev(
-                    body,
-                    subst,
-                    offset.saturating_add(1),
-                    depth.saturating_add(1),
-                )?;
+                let nb = self.instantiate_rev(body, subst, next_off, depth.saturating_add(1))?;
                 if nt == ty && nb == body {
                     Ok(e)
                 } else {
@@ -2263,13 +2384,11 @@ impl<'a> KernelChecker<'a> {
                 }
             }
             KExpr::ForallE { name, ty, body } => {
+                let next_off = checked_next_binder_offset(offset).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
+                })?;
                 let nt = self.instantiate_rev(ty, subst, offset, depth.saturating_add(1))?;
-                let nb = self.instantiate_rev(
-                    body,
-                    subst,
-                    offset.saturating_add(1),
-                    depth.saturating_add(1),
-                )?;
+                let nb = self.instantiate_rev(body, subst, next_off, depth.saturating_add(1))?;
                 if nt == ty && nb == body {
                     Ok(e)
                 } else {
@@ -2286,14 +2405,12 @@ impl<'a> KernelChecker<'a> {
                 val,
                 body,
             } => {
+                let next_off = checked_next_binder_offset(offset).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
+                })?;
                 let nt = self.instantiate_rev(ty, subst, offset, depth.saturating_add(1))?;
                 let nv = self.instantiate_rev(val, subst, offset, depth.saturating_add(1))?;
-                let nb = self.instantiate_rev(
-                    body,
-                    subst,
-                    offset.saturating_add(1),
-                    depth.saturating_add(1),
-                )?;
+                let nb = self.instantiate_rev(body, subst, next_off, depth.saturating_add(1))?;
                 if nt == ty && nv == val && nb == body {
                     Ok(e)
                 } else {
@@ -2339,11 +2456,14 @@ impl<'a> KernelChecker<'a> {
         offset: u32,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        if !self.exprs.has_fvar(e) && self.exprs.loose_bvar_range(e) <= offset {
+        if can_skip_abstract_fvar(
+            self.exprs.has_fvar(e),
+            self.exprs.loose_bvar_range(e),
+            offset,
+        ) {
             return Ok(e);
         }
-        self.check_depth(depth)?;
-        self.consume_step()?;
+        self.check_budget(depth)?;
         match self.exprs.get(e).clone() {
             KExpr::FVar(id) => {
                 if id == fvar_id {
@@ -2353,10 +2473,16 @@ impl<'a> KernelChecker<'a> {
                 }
             }
             KExpr::BVar(idx) => {
-                if idx >= offset {
-                    self.exprs.alloc(KExpr::BVar(idx.saturating_add(1)))
-                } else {
+                let shifted = shift_bvar_up_for_abstract(idx, offset).map_err(|_| {
+                    NoStdKernelError::new(
+                        E_KERNEL_ALLOC_EXCEEDED,
+                        "de Bruijn abstraction shift overflow",
+                    )
+                })?;
+                if shifted == idx {
                     Ok(e)
+                } else {
+                    self.exprs.alloc(KExpr::BVar(shifted))
                 }
             }
             KExpr::App(f, a) => {
@@ -2369,13 +2495,11 @@ impl<'a> KernelChecker<'a> {
                 }
             }
             KExpr::Lam { name, ty, body } => {
+                let next_off = checked_next_binder_offset(offset).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
+                })?;
                 let nt = self.abstract_fvar(ty, fvar_id, offset, depth.saturating_add(1))?;
-                let nb = self.abstract_fvar(
-                    body,
-                    fvar_id,
-                    offset.saturating_add(1),
-                    depth.saturating_add(1),
-                )?;
+                let nb = self.abstract_fvar(body, fvar_id, next_off, depth.saturating_add(1))?;
                 if nt == ty && nb == body {
                     Ok(e)
                 } else {
@@ -2387,13 +2511,11 @@ impl<'a> KernelChecker<'a> {
                 }
             }
             KExpr::ForallE { name, ty, body } => {
+                let next_off = checked_next_binder_offset(offset).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
+                })?;
                 let nt = self.abstract_fvar(ty, fvar_id, offset, depth.saturating_add(1))?;
-                let nb = self.abstract_fvar(
-                    body,
-                    fvar_id,
-                    offset.saturating_add(1),
-                    depth.saturating_add(1),
-                )?;
+                let nb = self.abstract_fvar(body, fvar_id, next_off, depth.saturating_add(1))?;
                 if nt == ty && nb == body {
                     Ok(e)
                 } else {
@@ -2410,14 +2532,12 @@ impl<'a> KernelChecker<'a> {
                 val,
                 body,
             } => {
+                let next_off = checked_next_binder_offset(offset).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "binder offset overflow")
+                })?;
                 let nt = self.abstract_fvar(ty, fvar_id, offset, depth.saturating_add(1))?;
                 let nv = self.abstract_fvar(val, fvar_id, offset, depth.saturating_add(1))?;
-                let nb = self.abstract_fvar(
-                    body,
-                    fvar_id,
-                    offset.saturating_add(1),
-                    depth.saturating_add(1),
-                )?;
+                let nb = self.abstract_fvar(body, fvar_id, next_off, depth.saturating_add(1))?;
                 if nt == ty && nv == val && nb == body {
                     Ok(e)
                 } else {
@@ -2646,7 +2766,8 @@ impl<'a> KernelChecker<'a> {
         // Cryptographically gate fast-path Nat.* reduction on BOTH `Nat` AND `Nat.<op>`
         // matching the compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digests.
         // Any shadowed or non-standard `Nat.*` falls strictly through to true CIC delta/iota reduction.
-        if !self.is_pinned_lean435_nat_op(op) {
+        let pinned = self.is_pinned_lean435_nat_op(op);
+        if !pinned {
             return Ok(None);
         }
         let Some(a) = self.eval_nat_u128(args[0], depth.saturating_add(1))? else {
@@ -2655,9 +2776,9 @@ impl<'a> KernelChecker<'a> {
         let Some(b) = self.eval_nat_u128(args[1], depth.saturating_add(1))? else {
             return Ok(None);
         };
-        match op {
-            NatBuiltinOp::Beq => {
-                let res_nm = if a == b {
+        match eval_pinned_nat_builtin(op.to_core_op(), pinned, a, b) {
+            NatBuiltinOutcome::BoolVal(flag) => {
+                let res_nm = if flag {
                     self.nm_bool_true
                 } else {
                     self.nm_bool_false
@@ -2670,42 +2791,10 @@ impl<'a> KernelChecker<'a> {
                 }
                 Ok(None)
             }
-            NatBuiltinOp::Ble => {
-                let res_nm = if a <= b {
-                    self.nm_bool_true
-                } else {
-                    self.nm_bool_false
-                };
-                if let Some(bn) = res_nm {
-                    return Ok(Some(self.exprs.alloc(KExpr::Const {
-                        name: bn,
-                        us: Vec::new(),
-                    })?));
-                }
-                Ok(None)
-            }
-            NatBuiltinOp::Add
-            | NatBuiltinOp::Sub
-            | NatBuiltinOp::Mul
-            | NatBuiltinOp::Div
-            | NatBuiltinOp::Mod
-            | NatBuiltinOp::Pow => {
-                let val_opt = match op {
-                    NatBuiltinOp::Add => a.checked_add(b),
-                    NatBuiltinOp::Sub => Some(a.saturating_sub(b)),
-                    NatBuiltinOp::Mul => a.checked_mul(b),
-                    NatBuiltinOp::Div => Some(a.checked_div(b).unwrap_or(0)),
-                    NatBuiltinOp::Mod => Some(a.checked_rem(b).unwrap_or(a)),
-                    NatBuiltinOp::Pow => u32::try_from(b).ok().and_then(|exp| a.checked_pow(exp)),
-                    NatBuiltinOp::Beq | NatBuiltinOp::Ble => None,
-                };
-                if let Some(v) = val_opt {
-                    return Ok(Some(
-                        self.exprs.alloc(KExpr::Lit(KLiteral::Nat(v.to_string())))?,
-                    ));
-                }
-                Ok(None)
-            }
+            NatBuiltinOutcome::NatVal(v) => Ok(Some(
+                self.exprs.alloc(KExpr::Lit(KLiteral::Nat(v.to_string())))?,
+            )),
+            NatBuiltinOutcome::FallbackToCic => Ok(None),
         }
     }
 
@@ -2713,14 +2802,17 @@ impl<'a> KernelChecker<'a> {
         let KExpr::Lit(KLiteral::Nat(s)) = self.exprs.get(e).clone() else {
             return Ok(None);
         };
-        if !is_canonical_decimal_nat(&s) {
-            return Err(NoStdKernelError::new(
-                E_KERNEL_INVALID_NAT_LIT,
-                format!("non-canonical or invalid natVal literal `{s}`"),
-            ));
-        }
-        if !self.is_pinned_lean435_nat() {
-            return Ok(None);
+        let is_canon = is_canonical_decimal_nat_bytes(s.as_bytes());
+        let is_pinned = is_canon && self.is_pinned_lean435_nat();
+        match guard_nat_lit_expand(is_canon, is_pinned) {
+            Err(_) => {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_NAT_LIT,
+                    format!("non-canonical or invalid natVal literal `{s}`"),
+                ));
+            }
+            Ok(false) => return Ok(None),
+            Ok(true) => {}
         }
         if s == "0" {
             let Some(z) = self.nm_nat_zero else {
@@ -2766,7 +2858,9 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(None);
         };
-        if !is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested) {
+        let is_struct_target =
+            is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested);
+        if !is_struct_target {
             return Ok(None);
         }
         let ctor_name = ctors[0];
@@ -2787,11 +2881,10 @@ impl<'a> KernelChecker<'a> {
         // Never project data out of a Prop inductive
         let sort_ty = self.infer_type_core(major_ty_whnf, false, depth.saturating_add(1))?;
         let sort_whnf = self.whnf(sort_ty, depth.saturating_add(1))?;
-        if let KExpr::Sort(u) = *self.exprs.get(sort_whnf) {
-            if self.levels.is_zero(u)? {
-                return Ok(None);
-            }
-        }
+        let major_is_prop = match *self.exprs.get(sort_whnf) {
+            KExpr::Sort(u) => self.levels.is_zero(u)?,
+            _ => false,
+        };
         let (ty_head, ty_args) = self.exprs.decompose_app(major_ty_whnf);
         let KExpr::Const {
             name: ty_ind,
@@ -2800,7 +2893,13 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(None);
         };
-        if ty_ind != ind_name || (ty_args.len() as u64) != num_params {
+        if !guard_struct_eta_expand(
+            is_struct_target,
+            major_is_prop,
+            ty_ind == ind_name,
+            ty_args.len(),
+            num_params,
+        ) {
             return Ok(None);
         }
         let mut res = self.exprs.alloc(KExpr::Const {
@@ -2838,8 +2937,21 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(None);
         };
-        if rec_us.len() != rec_decl.level_params.len() {
-            return Err(NoStdKernelError::new(
+        let Some(RecReductionLayout {
+            pm_end,
+            major_idx,
+            tail_start,
+        }) = compute_rec_reduction_layout(
+            num_params,
+            num_motives,
+            num_minors,
+            num_indices,
+            args.len(),
+            rec_decl.level_params.len(),
+            rec_us.len(),
+        )
+        .map_err(|_| {
+            NoStdKernelError::new(
                 E_KERNEL_UNIVERSE_ARITY_MISMATCH,
                 format!(
                     "recursor `{}` expects {} universe args, got {}",
@@ -2847,21 +2959,11 @@ impl<'a> KernelChecker<'a> {
                     rec_decl.level_params.len(),
                     rec_us.len()
                 ),
-            ));
-        }
-        let major_idx_u64 = num_params
-            .saturating_add(num_motives)
-            .saturating_add(num_minors)
-            .saturating_add(num_indices);
-        let Ok(major_idx) = usize::try_from(major_idx_u64) else {
+            )
+        })?
+        else {
             return Ok(None);
         };
-        if args.len() <= major_idx {
-            return Ok(None);
-        }
-        let pm_end = num_params
-            .saturating_add(num_motives)
-            .saturating_add(num_minors) as usize;
         let major_raw = args[major_idx];
 
         // K-like reduction (e.g. Eq.rec) when major is any proof of `I params indices`
@@ -2874,12 +2976,12 @@ impl<'a> KernelChecker<'a> {
                 us: ind_us,
             } = self.exprs.get(ty_head).clone()
             {
-                let ctor_ok = ind_name == all[0]
-                    && self
-                        .dag
-                        .get_decl(rules[0].ctor)
-                        .is_some_and(|cd| cd.level_params.len() == ind_us.len());
-                if ctor_ok {
+                let ind_matches = ind_name == all[0];
+                let ctor_lp_ok = self
+                    .dag
+                    .get_decl(rules[0].ctor)
+                    .is_some_and(|cd| cd.level_params.len() == ind_us.len());
+                if ind_matches && ctor_lp_ok {
                     let ctor_c = self.exprs.alloc(KExpr::Const {
                         name: rules[0].ctor,
                         us: ind_us,
@@ -2887,7 +2989,17 @@ impl<'a> KernelChecker<'a> {
                     let ctor_app = self.exprs.mk_apps(ctor_c, &args[..num_params as usize])?;
                     let ctor_ty =
                         self.infer_type_core(ctor_app, false, depth.saturating_add(1))?;
-                    if self.is_def_eq_core(ctor_ty, major_ty_whnf, depth.saturating_add(1))? {
+                    let types_eq =
+                        self.is_def_eq_core(ctor_ty, major_ty_whnf, depth.saturating_add(1))?;
+                    if guard_k_like_reduction(
+                        k,
+                        rules.len(),
+                        rules[0].nfields,
+                        all.len(),
+                        ind_matches,
+                        ctor_lp_ok,
+                        types_eq,
+                    ) {
                         let rhs_raw = self.import_expr(rules[0].rhs, depth.saturating_add(1))?;
                         let rhs_inst = self.inst_expr_levels(
                             rhs_raw,
@@ -2896,9 +3008,7 @@ impl<'a> KernelChecker<'a> {
                             depth.saturating_add(1),
                         )?;
                         let mut out = self.exprs.mk_apps(rhs_inst, &args[..pm_end])?;
-                        out = self
-                            .exprs
-                            .mk_apps(out, &args[major_idx.saturating_add(1)..])?;
+                        out = self.exprs.mk_apps(out, &args[tail_start..])?;
                         return Ok(Some(out));
                     }
                 }
@@ -2932,10 +3042,11 @@ impl<'a> KernelChecker<'a> {
         let Some(rule) = rules.iter().find(|r| r.ctor == ctor_name) else {
             return Ok(None);
         };
-        let expected_m_args = num_params.saturating_add(rule.nfields) as usize;
-        if m_args.len() != expected_m_args {
+        let Some((fields_start, fields_end)) =
+            validate_iota_ctor_args(num_params, rule.nfields, m_args.len())
+        else {
             return Ok(None);
-        }
+        };
         let rhs_raw = self.import_expr(rule.rhs, depth.saturating_add(1))?;
         let rhs_inst = self.inst_expr_levels(
             rhs_raw,
@@ -2944,12 +3055,8 @@ impl<'a> KernelChecker<'a> {
             depth.saturating_add(1),
         )?;
         let mut out = self.exprs.mk_apps(rhs_inst, &args[..pm_end])?;
-        out = self
-            .exprs
-            .mk_apps(out, &m_args[num_params as usize..expected_m_args])?;
-        out = self
-            .exprs
-            .mk_apps(out, &args[major_idx.saturating_add(1)..])?;
+        out = self.exprs.mk_apps(out, &m_args[fields_start..fields_end])?;
+        out = self.exprs.mk_apps(out, &args[tail_start..])?;
         Ok(Some(out))
     }
 
@@ -2959,39 +3066,50 @@ impl<'a> KernelChecker<'a> {
         args: &[KExprId],
         depth: usize,
     ) -> Result<Option<KExprId>, NoStdKernelError> {
-        let (f_idx, major_idx) = match qkind {
-            QuotKind::Lift => (3usize, 5usize),
-            QuotKind::Ind => (3usize, 4usize),
-            QuotKind::Type | QuotKind::Ctor => return Ok(None),
+        let core_qkind = match qkind {
+            QuotKind::Type => CoreQuotKind::Type,
+            QuotKind::Ctor => CoreQuotKind::Ctor,
+            QuotKind::Lift => CoreQuotKind::Lift,
+            QuotKind::Ind => CoreQuotKind::Ind,
         };
-        if args.len() <= major_idx {
+        let Some(QuotReductionLayout {
+            f_idx: _,
+            major_idx,
+            tail_start: _,
+        }) = guard_quot_reduction(core_qkind, args.len(), true, 3)
+        else {
             return Ok(None);
-        }
+        };
         let major = self.whnf(args[major_idx], depth.saturating_add(1))?;
         let (m_head, m_args) = self.exprs.decompose_app(major);
-        if let KExpr::Const { name, us: _ } = *self.exprs.get(m_head) {
-            if let Some(ExportDecl {
-                name: _,
-                kind: _,
-                level_params: _,
-                type_expr: _,
-                value_expr: _,
-                detail:
-                    ExportDeclDetail::Quot {
+        let is_quot_ctor = if let KExpr::Const { name, us: _ } = *self.exprs.get(m_head) {
+            matches!(
+                self.dag.get_decl(name),
+                Some(ExportDecl {
+                    name: _,
+                    kind: _,
+                    level_params: _,
+                    type_expr: _,
+                    value_expr: _,
+                    detail: ExportDeclDetail::Quot {
                         quot_kind: QuotKind::Ctor,
                     },
-            }) = self.dag.get_decl(name)
-            {
-                if m_args.len() == 3 {
-                    let mut out = self.exprs.alloc(KExpr::App(args[f_idx], m_args[2]))?;
-                    out = self
-                        .exprs
-                        .mk_apps(out, &args[major_idx.saturating_add(1)..])?;
-                    return Ok(Some(out));
-                }
-            }
-        }
-        Ok(None)
+                })
+            )
+        } else {
+            false
+        };
+        let Some(QuotReductionLayout {
+            f_idx,
+            major_idx: _,
+            tail_start,
+        }) = guard_quot_reduction(core_qkind, args.len(), is_quot_ctor, m_args.len())
+        else {
+            return Ok(None);
+        };
+        let mut out = self.exprs.alloc(KExpr::App(args[f_idx], m_args[2]))?;
+        out = self.exprs.mk_apps(out, &args[tail_start..])?;
+        Ok(Some(out))
     }
 
     fn try_reduce_proj(
@@ -3022,11 +3140,9 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(None);
         };
-        if induct != type_name || idx >= num_fields {
-            return Ok(None);
-        }
-        let field_pos = num_params.saturating_add(idx) as usize;
-        if field_pos < args.len() {
+        if let Some(field_pos) =
+            guard_proj_reduction(induct, type_name, idx, num_params, num_fields, args.len())
+        {
             Ok(Some(args[field_pos]))
         } else {
             Ok(None)
@@ -3054,14 +3170,12 @@ impl<'a> KernelChecker<'a> {
                 | KExpr::Lit(_)
                 | KExpr::Const { name: _, us: _ } => return Ok(e),
                 KExpr::FVar(id) => {
-                    if let Some(LocalDecl {
-                        id: _,
-                        ty: _,
-                        val: Some(v),
-                    }) = self.lookup_local(id)
-                    {
-                        e = v;
-                        continue;
+                    let local_val = self.lookup_local(id).and_then(|ld| ld.val);
+                    if guard_zeta_fvar_step(local_val.is_some()) {
+                        if let Some(v) = local_val {
+                            e = v;
+                            continue;
+                        }
                     }
                     return Ok(e);
                 }
@@ -3097,8 +3211,8 @@ impl<'a> KernelChecker<'a> {
                     } = self.exprs.get(head_w)
                     {
                         let mut cur = head_w;
-                        let mut applied = 0usize;
-                        while applied < args.len() {
+                        let mut lam_chain = 0usize;
+                        while lam_chain < args.len() {
                             if let KExpr::Lam {
                                 name: _,
                                 ty: _,
@@ -3106,11 +3220,12 @@ impl<'a> KernelChecker<'a> {
                             } = *self.exprs.get(cur)
                             {
                                 cur = body;
-                                applied = applied.saturating_add(1);
+                                lam_chain = lam_chain.saturating_add(1);
                             } else {
                                 break;
                             }
                         }
+                        let applied = compute_beta_batch_count(lam_chain, args.len());
                         let inst = self.instantiate_rev(
                             cur,
                             &args[..applied],
@@ -3206,11 +3321,14 @@ impl<'a> KernelChecker<'a> {
         let Some(decl) = self.dag.get_decl(name) else {
             return Ok(None);
         };
-        if decl.kind != ExportDeclKind::Def {
-            return Ok(None);
-        }
-        if us.len() != decl.level_params.len() {
-            return Err(NoStdKernelError::new(
+        let should_unfold = guard_delta_unfold(
+            decl.kind == ExportDeclKind::Def,
+            decl.value_expr.is_some(),
+            decl.level_params.len(),
+            us.len(),
+        )
+        .map_err(|_| {
+            NoStdKernelError::new(
                 E_KERNEL_UNIVERSE_ARITY_MISMATCH,
                 format!(
                     "def `{}` expects {} universe args, got {}",
@@ -3218,7 +3336,10 @@ impl<'a> KernelChecker<'a> {
                     decl.level_params.len(),
                     us.len()
                 ),
-            ));
+            )
+        })?;
+        if !should_unfold {
+            return Ok(None);
         }
         let Some(val_export_id) = decl.value_expr else {
             return Ok(None);
@@ -3236,16 +3357,13 @@ impl<'a> KernelChecker<'a> {
     /// Full WHNF reduction including δ-unfolding of `Def`s (with closed-term memoization).
     fn whnf(&mut self, orig: KExprId, depth: usize) -> Result<KExprId, NoStdKernelError> {
         self.check_depth(depth)?;
-        let cacheable = !self.exprs.has_fvar(orig) && self.exprs.loose_bvar_range(orig) == 0;
-        if cacheable {
-            if let Some(&cached) = self
-                .closed_whnf_cache
-                .get(&orig)
-                .or_else(|| self.base_closed_whnf_cache.and_then(|m| m.get(&orig)))
-            {
-                return Ok(cached);
-            }
+        if let Some(cached) = self.lookup_closed_memo(orig, MemoCacheKind::ClosedWhnf) {
+            return Ok(cached);
         }
+        let cacheable = is_expr_closed_for_memo(
+            self.exprs.loose_bvar_range(orig),
+            self.exprs.has_fvar(orig),
+        );
         let mut e = orig;
         loop {
             e = self.whnf_core(e, depth.saturating_add(1))?;
@@ -3292,27 +3410,18 @@ impl<'a> KernelChecker<'a> {
         check: bool,
         depth: usize,
     ) -> Result<KExprId, NoStdKernelError> {
-        self.check_depth(depth)?;
-        self.consume_step()?;
+        self.check_budget(depth)?;
 
-        let cacheable = !self.exprs.has_fvar(e) && self.exprs.loose_bvar_range(e) == 0;
-        if cacheable {
-            if check {
-                if let Some(&cached) = self
-                    .checked_type_cache
-                    .get(&e)
-                    .or_else(|| self.base_checked_type_cache.and_then(|m| m.get(&e)))
-                {
-                    return Ok(cached);
-                }
-            } else if let Some(&cached) = self
-                .inferred_type_cache
-                .get(&e)
-                .or_else(|| self.base_inferred_type_cache.and_then(|m| m.get(&e)))
-            {
-                return Ok(cached);
-            }
+        let memo_kind = if check {
+            MemoCacheKind::CheckedType
+        } else {
+            MemoCacheKind::InferredType
+        };
+        if let Some(cached) = self.lookup_closed_memo(e, memo_kind) {
+            return Ok(cached);
         }
+        let cacheable =
+            is_expr_closed_for_memo(self.exprs.loose_bvar_range(e), self.exprs.has_fvar(e));
 
         let result = match self.exprs.get(e).clone() {
             KExpr::BVar(idx) => {
@@ -3335,54 +3444,61 @@ impl<'a> KernelChecker<'a> {
                 self.exprs.alloc(KExpr::Sort(su))?
             }
             KExpr::Lit(KLiteral::Nat(s)) => {
-                if !is_canonical_decimal_nat(&s) {
+                let nat_decl_present = self
+                    .nm_nat
+                    .is_some_and(|nat_nm| self.dag.get_decl(nat_nm).is_some());
+                let nat_pinned = nat_decl_present && self.is_pinned_lean435_nat();
+                check_nat_literal_typing(s.as_bytes(), nat_decl_present, nat_pinned).map_err(
+                    |err| match err {
+                        IndCoreError::InvalidNatLit => NoStdKernelError::new(
+                            E_KERNEL_INVALID_NAT_LIT,
+                            format!("non-canonical or invalid natVal literal `{s}`"),
+                        ),
+                        _ if !nat_decl_present => NoStdKernelError::new(
+                            E_KERNEL_UNKNOWN_CONST,
+                            "Nat literal used without `Nat` declaration in export DAG",
+                        ),
+                        _ => NoStdKernelError::new(
+                            E_KERNEL_INVALID_IND,
+                            "Nat literal typing requires pinned Lean 4.35 `Nat` inductive (Type 0 with Nat.zero/Nat.succ)",
+                        ),
+                    },
+                )?;
+                let Some(nat_nm) = self.nm_nat else {
                     return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_NAT_LIT,
-                        format!("non-canonical or invalid natVal literal `{s}`"),
-                    ));
-                }
-                let nat_nm = self.nm_nat.ok_or_else(|| {
-                    NoStdKernelError::new(
                         E_KERNEL_UNKNOWN_CONST,
                         "Nat literal used without `Nat` declaration in export DAG",
-                    )
-                })?;
-                if self.dag.get_decl(nat_nm).is_none() {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_UNKNOWN_CONST,
-                        "`Nat` declaration absent from export DAG",
                     ));
-                }
-                if !self.is_pinned_lean435_nat() {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_IND,
-                        "Nat literal typing requires pinned Lean 4.35 `Nat` inductive (Type 0 with Nat.zero/Nat.succ)",
-                    ));
-                }
+                };
                 self.exprs.alloc(KExpr::Const {
                     name: nat_nm,
                     us: Vec::new(),
                 })?
             }
             KExpr::Lit(KLiteral::Str(_)) => {
-                let str_nm = self.nm_string.ok_or_else(|| {
-                    NoStdKernelError::new(
+                let str_decl_present = self
+                    .nm_string
+                    .is_some_and(|str_nm| self.dag.get_decl(str_nm).is_some());
+                let str_pinned = str_decl_present && self.is_pinned_lean435_string();
+                check_string_literal_typing(str_decl_present, str_pinned).map_err(|_| {
+                    if !str_decl_present {
+                        NoStdKernelError::new(
+                            E_KERNEL_UNKNOWN_CONST,
+                            "String literal used without `String` declaration in export DAG",
+                        )
+                    } else {
+                        NoStdKernelError::new(
+                            E_KERNEL_INVALID_IND,
+                            "String literal typing requires pinned Lean 4.35 `String` inductive (Type 0)",
+                        )
+                    }
+                })?;
+                let Some(str_nm) = self.nm_string else {
+                    return Err(NoStdKernelError::new(
                         E_KERNEL_UNKNOWN_CONST,
                         "String literal used without `String` declaration in export DAG",
-                    )
-                })?;
-                if self.dag.get_decl(str_nm).is_none() {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_UNKNOWN_CONST,
-                        "`String` declaration absent from export DAG",
                     ));
-                }
-                if !self.is_pinned_lean435_string() {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_IND,
-                        "String literal typing requires pinned Lean 4.35 `String` inductive (Type 0)",
-                    ));
-                }
+                };
                 self.exprs.alloc(KExpr::Const {
                     name: str_nm,
                     us: Vec::new(),
@@ -3398,8 +3514,8 @@ impl<'a> KernelChecker<'a> {
                         ),
                     )
                 })?;
-                if us.len() != decl.level_params.len() {
-                    return Err(NoStdKernelError::new(
+                check_const_universe_arity(decl.level_params.len(), us.len()).map_err(|_| {
+                    NoStdKernelError::new(
                         E_KERNEL_LEVEL_ARITY_MISMATCH,
                         format!(
                             "constant `{}` expects {} universe args, got {}",
@@ -3407,8 +3523,8 @@ impl<'a> KernelChecker<'a> {
                             decl.level_params.len(),
                             us.len()
                         ),
-                    ));
-                }
+                    )
+                })?;
                 let ty_k = self.import_expr(decl.type_expr, depth.saturating_add(1))?;
                 self.inst_expr_levels(ty_k, &decl.level_params, &us, depth.saturating_add(1))?
             }
@@ -3421,24 +3537,24 @@ impl<'a> KernelChecker<'a> {
                     body: cod,
                 } = *self.exprs.get(f_ty_whnf)
                 else {
+                    let _ = check_app_typing(false, check, false);
                     return Err(NoStdKernelError::new(
                         E_KERNEL_NOT_A_FUNCTION,
                         "application head does not have a function (ForallE) type",
                     ));
                 };
-                if check {
+                let arg_ok = if check {
                     let a_ty = self.infer_type_core(a, true, depth.saturating_add(1))?;
-                    if !self.is_def_eq_core(a_ty, dom, depth.saturating_add(1))? {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_TYPE_MISMATCH,
-                            format!(
-                                "application argument type ({:?}) does not match function domain ({:?})",
-                                self.exprs.get(a_ty),
-                                self.exprs.get(dom),
-                            ),
-                        ));
-                    }
-                }
+                    self.is_def_eq_core(a_ty, dom, depth.saturating_add(1))?
+                } else {
+                    true
+                };
+                check_app_typing(true, check, arg_ok).map_err(|_| {
+                    NoStdKernelError::new(
+                        E_KERNEL_TYPE_MISMATCH,
+                        "application argument type does not match function domain",
+                    )
+                })?;
                 self.instantiate1(cod, a)?
             }
             KExpr::Lam { name, ty, body } => {
@@ -3460,7 +3576,14 @@ impl<'a> KernelChecker<'a> {
             KExpr::ForallE { name: _, ty, body } => {
                 let u_ty = self.infer_type_core(ty, check, depth.saturating_add(1))?;
                 let u_whnf = self.whnf(u_ty, depth.saturating_add(1))?;
-                let KExpr::Sort(u) = *self.exprs.get(u_whnf) else {
+                let u_opt = match *self.exprs.get(u_whnf) {
+                    KExpr::Sort(u) => Some(u),
+                    _ => None,
+                };
+                check_pi_typing(u_opt.is_some(), true).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE domain is not a Sort")
+                })?;
+                let Some(u) = u_opt else {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_NOT_A_TYPE,
                         "ForallE domain is not a Sort",
@@ -3472,7 +3595,14 @@ impl<'a> KernelChecker<'a> {
                 self.lctx.pop();
                 let v_ty = v_res?;
                 let v_whnf = self.whnf(v_ty, depth.saturating_add(1))?;
-                let KExpr::Sort(v) = *self.exprs.get(v_whnf) else {
+                let v_opt = match *self.exprs.get(v_whnf) {
+                    KExpr::Sort(v) => Some(v),
+                    _ => None,
+                };
+                check_pi_typing(true, v_opt.is_some()).map_err(|_| {
+                    NoStdKernelError::new(E_KERNEL_NOT_A_TYPE, "ForallE codomain is not a Sort")
+                })?;
+                let Some(v) = v_opt else {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_NOT_A_TYPE,
                         "ForallE codomain is not a Sort",
@@ -3490,12 +3620,13 @@ impl<'a> KernelChecker<'a> {
                 if check {
                     let _ = self.ensure_sort(ty, depth.saturating_add(1))?;
                     let val_ty = self.infer_type_core(val, true, depth.saturating_add(1))?;
-                    if !self.is_def_eq_core(val_ty, ty, depth.saturating_add(1))? {
-                        return Err(NoStdKernelError::new(
+                    let eq = self.is_def_eq_core(val_ty, ty, depth.saturating_add(1))?;
+                    check_let_typing(true, true, eq).map_err(|_| {
+                        NoStdKernelError::new(
                             E_KERNEL_TYPE_MISMATCH,
                             "LetE value type disagrees with declared type",
-                        ));
-                    }
+                        )
+                    })?;
                 }
                 let (fv_id, fv_expr) = self.push_local(ty, Some(val))?;
                 let opened = self.instantiate1(body, fv_expr)?;
@@ -3523,16 +3654,6 @@ impl<'a> KernelChecker<'a> {
                         "Proj target does not have an inductive type",
                     ));
                 };
-                if ind_name != type_name {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_PROJ,
-                        format!(
-                            "Proj typeName `{}` disagrees with struct type `{}`",
-                            self.dag.names().display(type_name),
-                            self.dag.names().display(ind_name)
-                        ),
-                    ));
-                }
                 let ind_decl = self.dag.get_decl(ind_name).ok_or_else(|| {
                     NoStdKernelError::new(E_KERNEL_INVALID_PROJ, "Proj inductive missing")
                 })?;
@@ -3551,9 +3672,7 @@ impl<'a> KernelChecker<'a> {
                         "Proj typeName is not an inductive type",
                     ));
                 };
-                if !is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested)
-                    || (ty_args.len() as u64) != num_params
-                {
+                if ctors.is_empty() {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_INVALID_PROJ,
                         "Proj requires a non-recursive, non-mutual, non-nested 1-constructor non-indexed structure",
@@ -3574,14 +3693,22 @@ impl<'a> KernelChecker<'a> {
                         "Proj constructor has wrong decl kind",
                     ));
                 };
-                if idx >= num_fields {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_PROJ,
-                        format!("Proj index {idx} out of range (num_fields={num_fields})"),
-                    ));
-                }
-                if ind_us.len() != ctor_decl.level_params.len() {
-                    return Err(NoStdKernelError::new(
+                check_proj_header_typing(ProjTypingInput {
+                    ind_matches_type_name: ind_name == type_name,
+                    is_rec,
+                    num_indices,
+                    ctors_len: ctors.len(),
+                    all_len: all.len(),
+                    num_nested,
+                    ty_args_len: ty_args.len(),
+                    num_params,
+                    proj_idx: idx,
+                    num_fields,
+                    ind_us_len: ind_us.len(),
+                    ctor_lps_len: ctor_decl.level_params.len(),
+                })
+                .map_err(|err| match err {
+                    IndCoreError::LevelArityMismatch => NoStdKernelError::new(
                         E_KERNEL_UNIVERSE_ARITY_MISMATCH,
                         format!(
                             "Proj constructor `{}` expects {} universe args, got {}",
@@ -3589,8 +3716,12 @@ impl<'a> KernelChecker<'a> {
                             ctor_decl.level_params.len(),
                             ind_us.len()
                         ),
-                    ));
-                }
+                    ),
+                    _ => NoStdKernelError::new(
+                        E_KERNEL_INVALID_PROJ,
+                        "Proj requires a valid non-recursive, non-mutual, non-nested 1-constructor non-indexed structure",
+                    ),
+                })?;
                 let ctor_ty_raw = self.import_expr(ctor_decl.type_expr, depth.saturating_add(1))?;
                 let mut cur_ty = self.inst_expr_levels(
                     ctor_ty_raw,
@@ -3627,15 +3758,20 @@ impl<'a> KernelChecker<'a> {
                             "malformed structure constructor field telescope",
                         ));
                     };
-                    if struct_is_prop && !self.is_prop_type(prev_ty, depth.saturating_add(1))? {
-                        return Err(NoStdKernelError::new(
+                    let prev_is_prop = if struct_is_prop {
+                        self.is_prop_type(prev_ty, depth.saturating_add(1))?
+                    } else {
+                        true
+                    };
+                    check_proj_prop_field_guard(struct_is_prop, prev_is_prop).map_err(|_| {
+                        NoStdKernelError::new(
                             E_KERNEL_ILLEGAL_PROP_ELIM,
                             format!(
                                 "illegal projection from Prop structure `{}` across non-Prop prior field {prev_i}",
                                 self.dag.names().display(type_name)
                             ),
-                        ));
-                    }
+                        )
+                    })?;
                     let prev_proj = self.exprs.alloc(KExpr::Proj {
                         type_name,
                         idx: prev_i,
@@ -3655,15 +3791,20 @@ impl<'a> KernelChecker<'a> {
                         "malformed structure field type",
                     ));
                 };
-                if struct_is_prop && !self.is_prop_type(field_ty, depth.saturating_add(1))? {
-                    return Err(NoStdKernelError::new(
+                let field_is_prop = if struct_is_prop {
+                    self.is_prop_type(field_ty, depth.saturating_add(1))?
+                } else {
+                    true
+                };
+                check_proj_prop_field_guard(struct_is_prop, field_is_prop).map_err(|_| {
+                    NoStdKernelError::new(
                         E_KERNEL_ILLEGAL_PROP_ELIM,
                         format!(
                             "illegal projection of non-Prop field {idx} from Prop structure `{}`",
                             self.dag.names().display(type_name)
                         ),
-                    ));
-                }
+                    )
+                })?;
                 field_ty
             }
         };
@@ -3697,7 +3838,7 @@ impl<'a> KernelChecker<'a> {
         Ok(true)
     }
 
-    fn def_unfold_rank(&self, e: KExprId) -> Option<(u8, u32)> {
+    fn def_unfold_hint(&self, e: KExprId) -> Option<CoreReducibilityHint> {
         let (head, _) = self.exprs.decompose_app(e);
         let KExpr::Const { name, us: _ } = *self.exprs.get(head) else {
             return None;
@@ -3705,9 +3846,9 @@ impl<'a> KernelChecker<'a> {
         let decl = self.dag.get_decl(name)?;
         match decl.detail {
             ExportDeclDetail::Def { hints } => Some(match hints {
-                ReducibilityHint::Abbrev => (2, u32::MAX),
-                ReducibilityHint::Regular(h) => (1, h),
-                ReducibilityHint::Opaque => (0, 0),
+                ReducibilityHint::Abbrev => CoreReducibilityHint::Abbrev,
+                ReducibilityHint::Regular(h) => CoreReducibilityHint::Regular(h),
+                ReducibilityHint::Opaque => CoreReducibilityHint::Opaque,
             }),
             _ => None,
         }
@@ -3736,7 +3877,7 @@ impl<'a> KernelChecker<'a> {
         s: KExprId,
         depth: usize,
     ) -> Result<Option<bool>, NoStdKernelError> {
-        if matches!(
+        let lhs_sort_or_pi = matches!(
             self.exprs.get(t),
             KExpr::Sort(_)
                 | KExpr::ForallE {
@@ -3744,7 +3885,8 @@ impl<'a> KernelChecker<'a> {
                     ty: _,
                     body: _,
                 }
-        ) || matches!(
+        );
+        let rhs_sort_or_pi = matches!(
             self.exprs.get(s),
             KExpr::Sort(_)
                 | KExpr::ForallE {
@@ -3752,19 +3894,41 @@ impl<'a> KernelChecker<'a> {
                     ty: _,
                     body: _,
                 }
-        ) {
+        );
+        if lhs_sort_or_pi || rhs_sort_or_pi {
             return Ok(None);
         }
         let t_ty = self.infer_type_core(t, false, depth.saturating_add(1))?;
-        if self.is_prop_type(t_ty, depth.saturating_add(1))? {
-            let s_ty = self.infer_type_core(s, false, depth.saturating_add(1))?;
-            return Ok(Some(self.is_def_eq_core(
-                t_ty,
-                s_ty,
-                depth.saturating_add(1),
-            )?));
+        let sort_ty = self.infer_type_core(t_ty, false, depth.saturating_add(1))?;
+        let sw = self.whnf(sort_ty, depth.saturating_add(1))?;
+        let KExpr::Sort(u) = *self.exprs.get(sw) else {
+            return Ok(None);
+        };
+        let decision = guard_proof_irrelevance(
+            self.levels.base_slice(),
+            &self.levels.nodes,
+            lhs_sort_or_pi,
+            rhs_sort_or_pi,
+            u.0,
+            256,
+        )
+        .map_err(|_| {
+            NoStdKernelError::new(
+                E_KERNEL_FUEL_EXHAUSTED,
+                "universe level fuel exhausted during Sort 0 proof-irrelevance guard",
+            )
+        })?;
+        match decision {
+            ProofIrrelDecision::ApplyRequireTypesEq => {
+                let s_ty = self.infer_type_core(s, false, depth.saturating_add(1))?;
+                Ok(Some(self.is_def_eq_core(
+                    t_ty,
+                    s_ty,
+                    depth.saturating_add(1),
+                )?))
+            }
+            ProofIrrelDecision::NotApplicable => Ok(None),
         }
-        Ok(None)
     }
 
     fn try_eta_struct(
@@ -3808,23 +3972,32 @@ impl<'a> KernelChecker<'a> {
         else {
             return Ok(false);
         };
-        if !is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested)
-            || (args.len() as u64) != num_params.saturating_add(num_fields)
+        let is_struct_target =
+            is_valid_struct_proj_target(is_rec, num_indices, ctors.len(), all.len(), num_nested);
+        if guard_struct_eta_def_eq(is_struct_target, args.len(), num_params, num_fields, true)
+            .is_none()
         {
             return Ok(false);
         }
         let ty1 = self.infer_type_core(ctor_side, false, depth.saturating_add(1))?;
         let ty2 = self.infer_type_core(other_side, false, depth.saturating_add(1))?;
-        if !self.is_def_eq_core(ty1, ty2, depth.saturating_add(1))? {
+        let tys_eq = self.is_def_eq_core(ty1, ty2, depth.saturating_add(1))?;
+        let Some(params_start) = guard_struct_eta_def_eq(
+            is_struct_target,
+            args.len(),
+            num_params,
+            num_fields,
+            tys_eq,
+        ) else {
             return Ok(false);
-        }
+        };
         for i in 0..num_fields {
             let proj = self.exprs.alloc(KExpr::Proj {
                 type_name: induct,
                 idx: i,
                 struct_expr: other_side,
             })?;
-            let field_val = args[num_params.saturating_add(i) as usize];
+            let field_val = args[params_start.saturating_add(i as usize)];
             if !self.is_def_eq_core(field_val, proj, depth.saturating_add(1))? {
                 return Ok(false);
             }
@@ -3838,8 +4011,7 @@ impl<'a> KernelChecker<'a> {
         s_in: KExprId,
         depth: usize,
     ) -> Result<bool, NoStdKernelError> {
-        self.check_depth(depth)?;
-        self.consume_step()?;
+        self.check_budget(depth)?;
         if t_in == s_in {
             return Ok(true);
         }
@@ -3997,32 +4169,21 @@ impl<'a> KernelChecker<'a> {
                 }
             }
 
-            // Unfold Def with higher reducibility priority
-            match (self.def_unfold_rank(t), self.def_unfold_rank(s)) {
-                (Some(rt), Some(rs)) => {
-                    if rt >= rs {
-                        if let Some(ut) = self.try_unfold_def(t, depth.saturating_add(1))? {
-                            t = self.whnf_core(ut, depth.saturating_add(1))?;
-                            continue;
-                        }
-                    } else if let Some(us_e) = self.try_unfold_def(s, depth.saturating_add(1))? {
-                        s = self.whnf_core(us_e, depth.saturating_add(1))?;
-                        continue;
-                    }
-                }
-                (Some(_), None) => {
+            // Unfold Def with higher reducibility priority via Verus `choose_delta_unfold_side`
+            match choose_delta_unfold_side(self.def_unfold_hint(t), self.def_unfold_hint(s)) {
+                DeltaUnfoldSide::UnfoldLeft => {
                     if let Some(ut) = self.try_unfold_def(t, depth.saturating_add(1))? {
                         t = self.whnf_core(ut, depth.saturating_add(1))?;
                         continue;
                     }
                 }
-                (None, Some(_)) => {
+                DeltaUnfoldSide::UnfoldRight => {
                     if let Some(us_e) = self.try_unfold_def(s, depth.saturating_add(1))? {
                         s = self.whnf_core(us_e, depth.saturating_add(1))?;
                         continue;
                     }
                 }
-                (None, None) => break,
+                DeltaUnfoldSide::UnfoldNone => break,
             }
             break;
         }
@@ -4748,12 +4909,6 @@ impl<'a> KernelChecker<'a> {
 
     fn check_ind_decl(&mut self, decl: &ExportDecl, ty_k: KExprId) -> Result<(), NoStdKernelError> {
         let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_IND, msg);
-        if decl.value_expr.is_some() {
-            return Err(inv(format!(
-                "inductive `{}` unexpectedly carries a value expression",
-                self.dag.names().display(decl.name)
-            )));
-        }
         let ExportDeclDetail::Ind {
             num_params,
             num_indices: _,
@@ -4766,34 +4921,29 @@ impl<'a> KernelChecker<'a> {
         else {
             return Err(inv("expected Ind detail".to_string()));
         };
-        if num_nested != 0 && !is_rec {
-            return Err(inv(format!(
-                "nested inductive `{}` declares isRec=false",
-                self.dag.names().display(decl.name)
-            )));
-        }
-        if num_nested != 0 && !self.dag.is_pinned_lean435_nested_decl(decl.name) {
-            return Err(inv(format!(
+        let is_delta = self.is_delta_decl_id(decl.name);
+        let is_pinned_nested = num_nested != 0 && self.dag.is_pinned_lean435_nested_decl(decl.name);
+        validate_ind_all_mutual_scc(
+            decl.name,
+            all,
+            decl.value_expr.is_some(),
+            num_nested,
+            is_rec,
+            is_delta,
+            is_pinned_nested,
+        )
+        .map_err(|err| match err {
+            IndCoreError::UnpinnedNestedInductive => inv(format!(
                 "unsupported nested inductive `{}` (num_nested={num_nested})",
                 self.dag.names().display(decl.name)
-            )));
-        }
-        if all.is_empty() || !all.contains(&decl.name) {
-            return Err(inv(format!(
-                "inductive `{}` has empty `all` or omits itself from `all`",
+            )),
+            _ => inv(format!(
+                "inductive `{}` failed Verus validate_ind_all_mutual_scc ({err:?})",
                 self.dag.names().display(decl.name)
-            )));
-        }
-        let mut seen_all: BTreeSet<u32> = BTreeSet::new();
+            )),
+        })?;
         let mut block_names: BTreeSet<u32> = BTreeSet::new();
         for &sib in all {
-            if !seen_all.insert(sib) {
-                return Err(inv(format!(
-                    "inductive `{}` has duplicate entry `{}` in `all`",
-                    self.dag.names().display(decl.name),
-                    self.dag.names().display(sib)
-                )));
-            }
             block_names.insert(sib);
             let sdecl = self.dag.get_decl(sib).ok_or_else(|| {
                 inv(format!(
@@ -4807,7 +4957,7 @@ impl<'a> KernelChecker<'a> {
                 num_indices: _,
                 all: ref s_all,
                 ctors: ref s_ctors,
-                is_rec: _,
+                is_rec: s_is_rec,
                 is_reflexive: _,
                 num_nested: s_nested,
             } = sdecl.detail
@@ -4818,11 +4968,21 @@ impl<'a> KernelChecker<'a> {
                     self.dag.names().display(sib)
                 )));
             };
+            let sib_pinned_nested =
+                s_nested != 0 && self.dag.is_pinned_lean435_nested_decl(sib);
+            let sib_nested_ok = verify_nested_inductive_admission(
+                s_nested,
+                s_is_rec,
+                self.is_delta_decl_id(sib),
+                sib_pinned_nested,
+                sib_pinned_nested,
+            )
+            .is_ok();
             if sdecl.level_params != decl.level_params
                 || s_np != num_params
                 || s_all != all
                 || s_nested != num_nested
-                || (s_nested != 0 && !self.dag.is_pinned_lean435_nested_decl(sib))
+                || !sib_nested_ok
             {
                 return Err(inv(format!(
                     "inductive `{}` mutual sibling `{}` disagrees on levelParams/numParams/all",
@@ -4993,14 +5153,15 @@ impl<'a> KernelChecker<'a> {
         ind_lps: &[u32],
         depth: usize,
     ) -> Result<bool, NoStdKernelError> {
-        self.check_depth(depth)?;
-        self.consume_step()?;
+        self.check_budget(depth)?;
         if !self.expr_mentions_any(field_ty, ind_block, 0)? {
-            return Ok(false);
+            return Ok(check_strictly_positive_step(StrictPosOccurrence::NoIndMention)
+                .unwrap_or(false));
         }
         let w = self.whnf(field_ty, depth.saturating_add(1))?;
         if !self.expr_mentions_any(w, ind_block, 0)? {
-            return Ok(false);
+            return Ok(check_strictly_positive_step(StrictPosOccurrence::NoIndMention)
+                .unwrap_or(false));
         }
         match self.exprs.get(w).clone() {
             KExpr::ForallE {
@@ -5010,12 +5171,16 @@ impl<'a> KernelChecker<'a> {
             } => {
                 // Strictly positive: NO occurrence of any inductive in the block may appear
                 // to the left of an arrow in a constructor field domain.
-                if self.expr_mentions_any(dom, ind_block, 0)? {
-                    return Err(NoStdKernelError::new(
+                let dom_mentions_ind = self.expr_mentions_any(dom, ind_block, 0)?;
+                let _ = check_strictly_positive_step(StrictPosOccurrence::ForallArrow {
+                    dom_mentions_ind,
+                })
+                .map_err(|_| {
+                    NoStdKernelError::new(
                         E_KERNEL_INVALID_CTOR,
                         "non-strictly-positive occurrence of inductive type to the left of an arrow",
-                    ));
-                }
+                    )
+                })?;
                 let (_, fv) = self.push_local(dom, None)?;
                 let opened = self.instantiate1(body, fv)?;
                 let res = self.check_strictly_positive(
@@ -5031,12 +5196,26 @@ impl<'a> KernelChecker<'a> {
             _ => {
                 let (head, args) = self.exprs.decompose_app(w);
                 let KExpr::Const { name: ind_nm, us } = self.exprs.get(head).clone() else {
+                    let _ = check_strictly_positive_step(StrictPosOccurrence::AppliedHead {
+                        head_is_const: false,
+                        head_in_ind_all: false,
+                        us_len: 0,
+                        ind_lps_len: ind_lps.len(),
+                        all_us_eq_params: false,
+                        args_len: args.len(),
+                        target_num_params: 0,
+                        target_num_indices: 0,
+                        param_fvs_len: param_fvs.len(),
+                        all_params_def_eq: false,
+                        any_index_mentions_ind: false,
+                    });
                     return Err(NoStdKernelError::new(
                         E_KERNEL_INVALID_CTOR,
                         "non-strictly-positive recursive occurrence of inductive type in constructor field",
                     ));
                 };
-                if !ind_block.contains(&ind_nm) {
+                let head_in_ind_all = ind_block.contains(&ind_nm);
+                if !head_in_ind_all {
                     return Err(NoStdKernelError::new(
                         E_KERNEL_INVALID_CTOR,
                         format!(
@@ -5063,57 +5242,60 @@ impl<'a> KernelChecker<'a> {
                         "target recursive head is not an inductive",
                     ));
                 };
-                if us.len() != ind_lps.len() {
-                    return Err(NoStdKernelError::new(
+                let mut all_us_eq_params = us.len() == ind_lps.len();
+                if all_us_eq_params {
+                    for (&u, &lp) in us.iter().zip(ind_lps.iter()) {
+                        let expected_u = self.levels.alloc(KLevel::Param(lp))?;
+                        if !self.levels.is_eq(u, expected_u)? {
+                            all_us_eq_params = false;
+                            break;
+                        }
+                    }
+                }
+                let mut all_params_def_eq =
+                    args.len() >= param_fvs.len() && (param_fvs.len() as u64) == t_np;
+                if all_params_def_eq {
+                    for (i, &p_fv) in param_fvs.iter().enumerate() {
+                        if !self.is_def_eq_core(args[i], p_fv, depth.saturating_add(1))? {
+                            all_params_def_eq = false;
+                            break;
+                        }
+                    }
+                }
+                let mut any_index_mentions_ind = false;
+                if args.len() >= param_fvs.len() {
+                    for &idx_arg in &args[param_fvs.len()..] {
+                        if self.expr_mentions_any(idx_arg, ind_block, 0)? {
+                            any_index_mentions_ind = true;
+                            break;
+                        }
+                    }
+                }
+                check_strictly_positive_step(StrictPosOccurrence::AppliedHead {
+                    head_is_const: true,
+                    head_in_ind_all,
+                    us_len: us.len(),
+                    ind_lps_len: ind_lps.len(),
+                    all_us_eq_params,
+                    args_len: args.len(),
+                    target_num_params: t_np,
+                    target_num_indices: t_ni,
+                    param_fvs_len: param_fvs.len(),
+                    all_params_def_eq,
+                    any_index_mentions_ind,
+                })
+                .map_err(|_| {
+                    NoStdKernelError::new(
                         E_KERNEL_INVALID_CTOR,
-                        "recursive inductive application has wrong universe argument count",
-                    ));
-                }
-                for (&u, &lp) in us.iter().zip(ind_lps.iter()) {
-                    let expected_u = self.levels.alloc(KLevel::Param(lp))?;
-                    if !self.levels.is_eq(u, expected_u)? {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_INVALID_CTOR,
-                            "recursive inductive application universe level disagrees with inductive levelParams",
-                        ));
-                    }
-                }
-                let expected_arity = (t_np as usize).saturating_add(t_ni as usize);
-                if args.len() != expected_arity || param_fvs.len() != t_np as usize {
-                    return Err(NoStdKernelError::new(
-                        E_KERNEL_INVALID_CTOR,
-                        "recursive inductive application arity mismatch",
-                    ));
-                }
-                for (i, &p_fv) in param_fvs.iter().enumerate() {
-                    if !self.is_def_eq_core(args[i], p_fv, depth.saturating_add(1))? {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_INVALID_CTOR,
-                            "recursive inductive application parameter does not match inductive parameter",
-                        ));
-                    }
-                }
-                for &idx_arg in &args[param_fvs.len()..] {
-                    if self.expr_mentions_any(idx_arg, ind_block, 0)? {
-                        return Err(NoStdKernelError::new(
-                            E_KERNEL_INVALID_CTOR,
-                            "inductive type occurs illegally inside index argument of recursive field",
-                        ));
-                    }
-                }
-                Ok(true)
+                        "recursive inductive application failed Verus strict-positivity check",
+                    )
+                })
             }
         }
     }
 
     fn check_ctor_decl(&mut self, decl: &ExportDecl, ty_k: KExprId) -> Result<(), NoStdKernelError> {
         let inv = |msg: String| NoStdKernelError::new(E_KERNEL_INVALID_CTOR, msg);
-        if decl.value_expr.is_some() {
-            return Err(inv(format!(
-                "ctor `{}` unexpectedly carries a value expression",
-                self.dag.names().display(decl.name)
-            )));
-        }
         let ExportDeclDetail::Ctor {
             induct,
             cidx,
@@ -5146,37 +5328,37 @@ impl<'a> KernelChecker<'a> {
                 self.dag.names().display(induct)
             )));
         };
-        let is_pinned_nested = num_nested != 0
-            && self.dag.is_pinned_lean435_nested_decl(decl.name)
-            && self.dag.is_pinned_lean435_nested_decl(induct);
-        if num_nested != 0 && !is_pinned_nested {
-            return Err(inv(format!(
+        let ctor_pinned_nested =
+            num_nested != 0 && self.dag.is_pinned_lean435_nested_decl(decl.name);
+        let ind_pinned_nested = num_nested != 0 && self.dag.is_pinned_lean435_nested_decl(induct);
+        let (nf, is_pinned_nested) = validate_ctor_telescope_and_metadata(
+            decl.value_expr.is_some(),
+            decl.name,
+            cidx,
+            num_params,
+            num_fields,
+            &decl.level_params,
+            ind_np,
+            ind_ctors,
+            &ind_decl.level_params,
+            ind_is_rec,
+            self.limits.max_depth,
+            num_nested,
+            self.is_delta_decl_id(decl.name),
+            ctor_pinned_nested,
+            ind_pinned_nested,
+        )
+        .map_err(|err| match err {
+            IndCoreError::UnpinnedNestedInductive => inv(format!(
                 "ctor `{}` belongs to unsupported nested inductive `{}`",
                 self.dag.names().display(decl.name),
                 self.dag.names().display(induct)
-            )));
-        }
-        let cidx_usize = usize::try_from(cidx)
-            .map_err(|_| inv("ctor cidx exceeds usize".to_string()))?;
-        if ind_ctors.get(cidx_usize).copied() != Some(decl.name) {
-            return Err(inv(format!(
-                "forged ctor `{}` is not listed at cidx {cidx} of inductive `{}`",
-                self.dag.names().display(decl.name),
-                self.dag.names().display(induct)
-            )));
-        }
-        if decl.level_params != ind_decl.level_params || num_params != ind_np {
-            return Err(inv(format!(
-                "ctor `{}` levelParams/numParams disagree with inductive `{}`",
-                self.dag.names().display(decl.name),
-                self.dag.names().display(induct)
-            )));
-        }
-        let nf = usize::try_from(num_fields)
-            .map_err(|_| inv("ctor num_fields exceeds usize".to_string()))?;
-        if nf > self.limits.max_depth {
-            return Err(inv("ctor num_fields exceeds depth limit".to_string()));
-        }
+            )),
+            _ => inv(format!(
+                "ctor `{}` failed Verus validate_ctor_telescope_and_metadata ({err:?})",
+                self.dag.names().display(decl.name)
+            )),
+        })?;
 
         // Constructor types MUST NOT reference any sibling/own Ctor or any Rec of their own
         // inductive SCC (only Ind types from `ind_all` are in scope when checking constructors).
@@ -5518,8 +5700,18 @@ impl<'a> KernelChecker<'a> {
         // detail digests (authenticating `num_params`, `num_indices`, `num_motives`, `num_minors`,
         // `k`, `all`, and every `rule.{ctor,nfields,rhs}`), AND the recursor type and every
         // `rule.rhs` pass level-parameter validation and CIC type inference.
-        if self.dag.is_pinned_lean435_nested_decl(decl.name)
-            && self.dag.is_pinned_lean435_nested_decl(all[0])
+        let rec_pinned_nested = self.dag.is_pinned_lean435_nested_decl(decl.name);
+        let parent_pinned_nested = self.dag.is_pinned_lean435_nested_decl(all[0]);
+        if rec_pinned_nested
+            && parent_pinned_nested
+            && verify_nested_inductive_admission(
+                1,
+                true,
+                self.is_delta_decl_id(decl.name),
+                rec_pinned_nested,
+                parent_pinned_nested,
+            )
+            .is_ok()
         {
             let _ = self.ensure_sort(ty_k, 0)?;
             for rule in rules {
@@ -5606,21 +5798,8 @@ impl<'a> KernelChecker<'a> {
             total_minors = total_minors.saturating_add(s_ctors.len() as u64);
         }
 
-        if num_params != ind_np
-            || num_indices != ind_ni
-            || num_motives != all.len() as u64
-            || num_minors != total_minors
-            || rules.len() != target_ctors.len()
-        {
-            return Err(inv(format!(
-                "recursor `{rec_name_str}` arity mismatch (params={num_params}/{ind_np}, indices={num_indices}/{ind_ni}, motives={num_motives}/{}, minors={num_minors}/{total_minors}, rules={}/{})",
-                all.len(),
-                rules.len(),
-                target_ctors.len()
-            )));
-        }
-
-        // Check level_params, large-elimination eligibility, and K-like reduction eligibility.
+        // Check level_params, large-elimination eligibility, and K-like reduction eligibility
+        // via Verus `validate_rec_telescope_and_elim`.
         let ind_level = self.with_saved_lctx(|checker| {
             let (_, lvl) =
                 checker.open_ind_params_and_level(target_ind_decl, E_KERNEL_INVALID_REC)?;
@@ -5630,61 +5809,54 @@ impl<'a> KernelChecker<'a> {
         let ind_def_nonzero = self.levels.is_definitely_nonzero(ind_level, 0);
         let can_large_elim =
             ind_def_nonzero || self.ind_supports_subsingleton_elim(target_ind_decl)?;
-
-        let elim_level = if decl.level_params.len() == target_ind_decl.level_params.len().saturating_add(1) {
-            if !can_large_elim {
-                return Err(NoStdKernelError::new(
-                    E_KERNEL_ILLEGAL_PROP_ELIM,
-                    format!(
-                        "recursor `{rec_name_str}` illegally eliminates non-subsingleton Prop inductive into Sort u"
-                    ),
-                ));
-            }
-            if decl.level_params[1..] != target_ind_decl.level_params[..] {
-                return Err(inv(format!(
-                    "recursor `{rec_name_str}` levelParams suffix disagrees with inductive levelParams"
-                )));
-            }
-            self.levels.alloc(KLevel::Param(decl.level_params[0]))?
-        } else if decl.level_params.len() == target_ind_decl.level_params.len() {
-            if decl.level_params != target_ind_decl.level_params {
-                return Err(inv(format!(
-                    "recursor `{rec_name_str}` levelParams disagree with inductive levelParams"
-                )));
-            }
-            self.levels.zero()
-        } else {
-            return Err(inv(format!(
-                "recursor `{rec_name_str}` has invalid levelParams count {} (inductive has {})",
-                decl.level_params.len(),
-                target_ind_decl.level_params.len()
-            )));
+        let k_single_ctor_zero_fields = target_ctors.len() == 1
+            && self.dag.get_decl(target_ctors[0]).is_some_and(|cd| {
+                matches!(
+                    cd.detail,
+                    ExportDeclDetail::Ctor {
+                        induct: _,
+                        cidx: _,
+                        num_params: _,
+                        num_fields: 0,
+                    }
+                )
+            });
+        let elim_mode = validate_rec_telescope_and_elim(
+            RecTelescopeInput {
+                has_value_expr: decl.value_expr.is_some(),
+                all_len: all.len(),
+                num_params,
+                ind_num_params: ind_np,
+                num_indices,
+                ind_num_indices: ind_ni,
+                num_motives,
+                num_minors,
+                total_minors,
+                rules_len: rules.len(),
+                target_ctors_len: target_ctors.len(),
+                ind_is_prop,
+                can_large_elim,
+                k_flag: k,
+                k_single_ctor_zero_fields,
+            },
+            &decl.level_params,
+            &target_ind_decl.level_params,
+        )
+        .map_err(|err| match err {
+            IndCoreError::IllegalPropElim => NoStdKernelError::new(
+                E_KERNEL_ILLEGAL_PROP_ELIM,
+                format!(
+                    "recursor `{rec_name_str}` illegally eliminates non-subsingleton Prop inductive into Sort u"
+                ),
+            ),
+            _ => inv(format!(
+                "recursor `{rec_name_str}` failed Verus validate_rec_telescope_and_elim ({err:?})"
+            )),
+        })?;
+        let elim_level = match elim_mode {
+            RecElimMode::LargeElimParam => self.levels.alloc(KLevel::Param(decl.level_params[0]))?,
+            RecElimMode::PropOnly => self.levels.zero(),
         };
-
-        if k {
-            let k_allowed = ind_is_prop
-                && all.len() == 1
-                && match target_ctors.len() {
-                    0 => true,
-                    1 => self.dag.get_decl(target_ctors[0]).is_some_and(|cd| {
-                        matches!(
-                            cd.detail,
-                            ExportDeclDetail::Ctor {
-                                induct: _,
-                                cidx: _,
-                                num_params: _,
-                                num_fields: 0,
-                            }
-                        )
-                    }),
-                    _ => false,
-                };
-            if !k_allowed {
-                return Err(inv(format!(
-                    "recursor `{rec_name_str}` sets k=true on an inductive ineligible for K-reduction"
-                )));
-            }
-        }
 
         // Verify rule list matches `target_ctors` 1-to-1 with exact nfields.
         for (idx, (&expected_ctor, rule)) in target_ctors.iter().zip(rules.iter()).enumerate() {
@@ -6307,51 +6479,40 @@ impl<'a> KernelChecker<'a> {
         match &decl.detail {
             ExportDeclDetail::Axiom => {
                 let denial = self.axiom_denial_code();
-                let mut pinned_hex: Option<&str> = None;
-                for &(allowed_name, digest_hex) in &NOSTD_PINNED_PERMITTED_AXIOM_PINS {
-                    if self.dag.names().matches_dotted_str(decl.name, allowed_name) {
-                        pinned_hex = Some(digest_hex);
-                        break;
-                    }
-                }
-                let Some(expected_hex) = pinned_hex else {
-                    return Err(NoStdKernelError::new(
-                        denial,
-                        format!(
-                            "reachable forbidden axiom `{}`",
-                            self.dag.names().display(decl.name)
-                        ),
-                    ));
-                };
-                let expected_digest = decode_hex32_strict(expected_hex)
-                    .map_err(|e| NoStdKernelError::new(denial, e.message))?;
+                let ax_name = self.dag.names().display(decl.name);
                 let actual_digest = self
                     .dag
                     .compute_transitive_decl_digest_by_id(decl.name)
                     .map_err(|e| NoStdKernelError::new(denial, e.message))?;
-                if actual_digest != expected_digest {
-                    return Err(NoStdKernelError::new(
-                        denial,
-                        format!(
-                            "forged permitted axiom `{}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom",
-                            self.dag.names().display(decl.name)
+                verify_permitted_axiom_admission(ax_name.as_bytes(), &actual_digest).map_err(
+                    |err| match err {
+                        IndCoreError::ForgedAxiomDigest => NoStdKernelError::new(
+                            denial,
+                            format!(
+                                "forged permitted axiom `{ax_name}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom"
+                            ),
                         ),
-                    ));
-                }
+                        _ => NoStdKernelError::new(
+                            denial,
+                            format!("reachable forbidden axiom `{ax_name}`"),
+                        ),
+                    },
+                )?;
                 let _ = self.ensure_sort(ty_k, 0)?;
                 Ok(())
             }
             ExportDeclDetail::Thm => {
                 let ty_level = self.ensure_sort(ty_k, 0)?;
-                if !self.levels.is_zero(ty_level)? {
-                    return Err(NoStdKernelError::new(
+                let ty_is_prop = self.levels.is_zero(ty_level)?;
+                check_theorem_typing(true, ty_is_prop, true).map_err(|_| {
+                    NoStdKernelError::new(
                         E_KERNEL_THEOREM_NOT_PROP,
                         format!(
                             "theorem `{}` type does not live in Prop (Sort 0)",
                             self.dag.names().display(decl.name)
                         ),
-                    ));
-                }
+                    )
+                })?;
                 let val_id = decl.value_expr.ok_or_else(|| {
                     NoStdKernelError::new(
                         E_KERNEL_TYPE_MISMATCH,
@@ -6360,15 +6521,16 @@ impl<'a> KernelChecker<'a> {
                 })?;
                 let val_k = self.import_expr(val_id, 0)?;
                 let val_ty = self.infer_type_core(val_k, true, 0)?;
-                if !self.is_def_eq_core(val_ty, ty_k, 0)? {
-                    return Err(NoStdKernelError::new(
+                let eq = self.is_def_eq_core(val_ty, ty_k, 0)?;
+                check_theorem_typing(true, ty_is_prop, eq).map_err(|_| {
+                    NoStdKernelError::new(
                         E_KERNEL_TYPE_MISMATCH,
                         format!(
                             "theorem `{}` proof term type does not match theorem statement",
                             self.dag.names().display(decl.name)
                         ),
-                    ));
-                }
+                    )
+                })?;
                 Ok(())
             }
             ExportDeclDetail::Def { hints: _ } | ExportDeclDetail::Opaque => {
