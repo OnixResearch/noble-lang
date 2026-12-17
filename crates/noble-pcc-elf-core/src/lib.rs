@@ -7,6 +7,7 @@ pub mod dag_scc_core;
 pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
+pub mod lean_kernel_level_core;
 pub mod linked_window_core;
 pub mod nld1_nfat_core;
 pub mod npkg_header_core;
@@ -690,6 +691,136 @@ mod tests {
         assert_eq!(
             validate_nsto_dep_graph_acyclic(2, &[0], &[0], &mut ranks),
             Err(NstoDepCoreError::DepGraphCycle)
+        );
+    }
+
+    #[test]
+    fn lean_kernel_level_core_algebra_prop_guard_fuel_and_delta_non_shadowing() {
+        use crate::lean_kernel_level_core::{
+            check_depth_bound, classify_imax_rule, classify_max_rule, consume_fuel,
+            is_definitely_nonzero, is_strict_prop_sort, level_eq, level_leq, level_node_imax,
+            level_node_max, level_node_param, level_node_succ, level_node_zero, norm_level,
+            to_offset_checked, validate_delta_dag_acyclic_with_ranks, validate_delta_non_shadowing,
+            validate_level_dag_wf, IMaxReduction, LeanKernelLevelError, MaxReduction,
+            NormLevelResult,
+        };
+
+        // Layered DAG: base = [0: Zero, 1: Succ(0), 2: Param(7)], delta = [3: Succ(2), 4: Max(0, 2), 5: IMax(2, 0), 6: IMax(2, 1), 7: IMax(0, 2)]
+        let base = [
+            level_node_zero(),
+            level_node_succ(0),
+            level_node_param(7),
+        ];
+        let delta = [
+            level_node_succ(2),
+            level_node_max(0, 2),
+            level_node_imax(2, 0),
+            level_node_imax(2, 1),
+            level_node_imax(0, 2),
+        ];
+        assert_eq!(validate_level_dag_wf(&base, &delta), Ok(()));
+        // Cyclic DAG fails closed
+        let cyclic = [level_node_zero(), level_node_succ(1)];
+        assert_eq!(
+            validate_level_dag_wf(&cyclic, &[]),
+            Err(LeanKernelLevelError::LevelDagCycle)
+        );
+
+        // Fuel & depth guards fail closed
+        assert_eq!(consume_fuel(0, 1), Ok(1));
+        assert_eq!(consume_fuel(1, 1), Err(LeanKernelLevelError::FuelExhausted));
+        assert_eq!(check_depth_bound(256, 256), Ok(()));
+        assert_eq!(
+            check_depth_bound(257, 256),
+            Err(LeanKernelLevelError::DepthExceeded)
+        );
+        assert_eq!(
+            level_leq(&base, &delta, 0, 1, 0, 0),
+            Err(LeanKernelLevelError::FuelExhausted)
+        );
+        assert_eq!(
+            is_strict_prop_sort(&base, &delta, 0, 0),
+            Err(LeanKernelLevelError::FuelExhausted)
+        );
+
+        // Normalization, IMax zero/succ laws, level_leq, level_eq
+        assert_eq!(is_definitely_nonzero(&base, &delta, 0, 16), Ok(false));
+        assert_eq!(is_definitely_nonzero(&base, &delta, 1, 16), Ok(true));
+        assert_eq!(is_definitely_nonzero(&base, &delta, 2, 16), Ok(false));
+        assert_eq!(is_definitely_nonzero(&base, &delta, 3, 16), Ok(true));
+        assert_eq!(to_offset_checked(&base, &delta, 3, 16), Ok((2, 1)));
+        assert_eq!(
+            norm_level(&base, &delta, 4, 16),
+            Ok(NormLevelResult { base: 2, offset: 0 })
+        );
+        assert_eq!(
+            norm_level(&base, &delta, 5, 16),
+            Ok(NormLevelResult { base: 0, offset: 0 })
+        );
+        assert_eq!(
+            classify_imax_rule(&base, &delta, 2, 0, 16),
+            Ok(IMaxReduction::Zero)
+        );
+        assert_eq!(
+            classify_imax_rule(&base, &delta, 2, 1, 16),
+            Ok(IMaxReduction::MaxOfBoth)
+        );
+        assert_eq!(
+            classify_imax_rule(&base, &delta, 0, 2, 16),
+            Ok(IMaxReduction::Second)
+        );
+        assert_eq!(
+            classify_max_rule(&base, &delta, 2, 3, 16),
+            Ok(MaxReduction::Second)
+        );
+        assert_eq!(level_leq(&base, &delta, 2, 3, 0, 16), Ok(true));
+        assert_eq!(level_leq(&base, &delta, 3, 2, 0, 16), Ok(false));
+        assert_eq!(level_eq(&base, &delta, 4, 2, 16), Ok(true));
+        assert_eq!(level_eq(&base, &delta, 5, 0, 16), Ok(true));
+        assert_eq!(level_eq(&base, &delta, 7, 2, 16), Ok(true));
+
+        // Sort 0-only Prop guard rejects Param(7) and Succ(0) fail-closed
+        assert_eq!(is_strict_prop_sort(&base, &delta, 0, 16), Ok(true));
+        assert_eq!(is_strict_prop_sort(&base, &delta, 5, 16), Ok(true));
+        assert_eq!(is_strict_prop_sort(&base, &delta, 1, 16), Ok(false));
+        assert_eq!(is_strict_prop_sort(&base, &delta, 2, 16), Ok(false));
+
+        // NLD1 delta non-shadowing & rank-order acyclicity
+        let h = [0xABu8; 32];
+        let mut bad_h = h;
+        bad_h[0] ^= 1;
+        assert_eq!(
+            validate_delta_non_shadowing(&h, &h, 3, 3, &[10, 20, 30], &[15, 25]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_delta_non_shadowing(&h, &bad_h, 3, 3, &[10, 20, 30], &[15, 25]),
+            Err(LeanKernelLevelError::DeltaBaseHashMismatch)
+        );
+        assert_eq!(
+            validate_delta_non_shadowing(&h, &h, 3, 4, &[10, 20, 30], &[15, 25]),
+            Err(LeanKernelLevelError::DeltaBaseCountMismatch)
+        );
+        assert_eq!(
+            validate_delta_non_shadowing(&h, &h, 3, 3, &[10, 20, 30], &[15, 20]),
+            Err(LeanKernelLevelError::DeltaShadowsBaseDecl)
+        );
+        assert_eq!(
+            validate_delta_non_shadowing(&h, &h, 3, 3, &[10, 20, 30], &[15, 15]),
+            Err(LeanKernelLevelError::DeltaDuplicateDecl)
+        );
+
+        assert_eq!(
+            validate_delta_dag_acyclic_with_ranks(3, &[0, 1], &[1, 2], &[0, 1, 2]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_delta_dag_acyclic_with_ranks(3, &[0, 1, 2], &[1, 2, 0], &[0, 1, 2]),
+            Err(LeanKernelLevelError::DeltaDagCycle)
+        );
+        assert_eq!(
+            validate_delta_dag_acyclic_with_ranks(2, &[0], &[0], &[0, 1]),
+            Err(LeanKernelLevelError::DeltaDagCycle)
         );
     }
 }

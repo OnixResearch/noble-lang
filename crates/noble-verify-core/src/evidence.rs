@@ -35,6 +35,10 @@ pub const ADMISSION_CAPABILITY_DIGEST_DOMAIN: &str = "noble-admission-capability
 pub const ADMISSION_SLOT_BINDING_DIGEST_DOMAIN: &str = "noble-admission-slot-binding-digest/v1";
 /// Domain tag for canonical BLAKE3 digest of [`CallableCalleeWitness`].
 pub const CALLABLE_CALLEE_WITNESS_DIGEST_DOMAIN: &str = "noble-callable-callee-witness-digest/v1";
+/// Domain tag for canonical BLAKE3 digest of [`KernelProofAuthority`].
+pub const KERNEL_PROOF_AUTHORITY_DIGEST_DOMAIN: &str = "noble-kernel-proof-authority-digest/v1";
+/// Domain tag for canonical BLAKE3 digest of [`KernelAuthorityBinding`].
+pub const KERNEL_AUTHORITY_BINDING_DIGEST_DOMAIN: &str = "noble-kernel-authority-binding-digest/v1";
 
 /// Denial code: adapter assumed zeroed initial stack memory instead of arbitrary `stackMem0`.
 pub const E_ADAPTER_ZEROED_STACK_ASSUMPTION: &str = "E_ADAPTER_ZEROED_STACK_ASSUMPTION";
@@ -93,6 +97,8 @@ pub const E_ADMISSION_BOUNDED_DOMAIN_REJECTED: &str = "E_ADMISSION_BOUNDED_DOMAI
 pub const E_POLICY_CHECKER_DIGEST_REQUIRED: &str = "E_POLICY_CHECKER_DIGEST_REQUIRED";
 /// Denial code: `final_memory.stack_bound` execution model does not match the admitted native model.
 pub const E_ADMISSION_STACK_BOUND_MODEL_MISMATCH: &str = "E_ADMISSION_STACK_BOUND_MODEL_MISMATCH";
+/// Denial code: proof authority attempted to downgrade below consumer-required kernel authority.
+pub const E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE: &str = "E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE";
 
 /// Fail-closed error returned by evidence construction, adapter repackaging, or admission policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2232,6 +2238,138 @@ impl CallableCalleeWitness {
     }
 }
 
+/// Closed enum distinguishing standalone mechanized `#![no_std]` kernel proof authority from
+/// hosted multi-kernel defense-in-depth replay (`r[NKERN-DEFENSE-01]`).
+///
+/// ZERO `Deserialize`, ZERO `Default`: consumers MUST explicitly declare the required authority
+/// tier, and downgrading `HostedMultiKernelWithNoStd` to `StandaloneNoStdMechanizedKernel` ALWAYS
+/// fails closed with [`E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum KernelProofAuthority {
+    /// Standalone bare-metal / enclave `#![no_std]` acceptance backed by the Verus-verified
+    /// `NoStdLeanKernel` (`LeanExportCicSpec` + `lean_kernel_level_core`).
+    StandaloneNoStdMechanizedKernel,
+    /// Hosted release defense-in-depth replay: Verus-verified `NoStdLeanKernel` PLUS external
+    /// triple-kernel verification (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
+    /// `leanchecker-paranoid --fresh`).
+    HostedMultiKernelWithNoStd,
+}
+
+impl KernelProofAuthority {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StandaloneNoStdMechanizedKernel => "standalone_nostd_mechanized_kernel",
+            Self::HostedMultiKernelWithNoStd => "hosted_multi_kernel_with_nostd",
+        }
+    }
+
+    pub fn parse_strict(raw: &str) -> Result<Self, AdmissionPolicyError> {
+        match raw {
+            "standalone_nostd_mechanized_kernel" => Ok(Self::StandaloneNoStdMechanizedKernel),
+            "hosted_multi_kernel_with_nostd" => Ok(Self::HostedMultiKernelWithNoStd),
+            other => Err(AdmissionPolicyError::new(
+                E_EVIDENCE_INVALID_IDENTIFIER,
+                format!("unknown or unverified kernel proof authority `{other}`"),
+            )),
+        }
+    }
+
+    pub const fn is_hosted_multi_kernel(self) -> bool {
+        match self {
+            Self::StandaloneNoStdMechanizedKernel => false,
+            Self::HostedMultiKernelWithNoStd => true,
+        }
+    }
+
+    /// Returns `true` iff `self` meets or exceeds `required` (monotone non-downgrade lattice).
+    pub const fn satisfies(self, required: Self) -> bool {
+        match (self, required) {
+            (Self::HostedMultiKernelWithNoStd, Self::HostedMultiKernelWithNoStd) => true,
+            (Self::HostedMultiKernelWithNoStd, Self::StandaloneNoStdMechanizedKernel) => true,
+            (Self::StandaloneNoStdMechanizedKernel, Self::StandaloneNoStdMechanizedKernel) => true,
+            (Self::StandaloneNoStdMechanizedKernel, Self::HostedMultiKernelWithNoStd) => false,
+        }
+    }
+
+    /// Fails closed with [`E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE`] whenever `self` is weaker
+    /// than `required`.
+    pub fn require_at_least(self, required: Self) -> Result<Self, AdmissionPolicyError> {
+        if !self.satisfies(required) {
+            return Err(AdmissionPolicyError::new(
+                E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE,
+                format!(
+                    "kernel proof authority `{}` cannot satisfy required `{}` (downgrade forbidden)",
+                    self.as_str(),
+                    required.as_str()
+                ),
+            ));
+        }
+        Ok(self)
+    }
+
+    pub fn digest_blake3(self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(KERNEL_PROOF_AUTHORITY_DIGEST_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        let label = self.as_str();
+        h.update(&(label.len() as u64).to_le_bytes());
+        h.update(label.as_bytes());
+        *h.finalize().as_bytes()
+    }
+}
+
+/// Sealed binding coupling an authorized [`AdmissionCapability`] with an explicit
+/// [`KernelProofAuthority`] that satisfies consumer policy (`ZERO Deserialize`, `ZERO Default`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KernelAuthorityBinding {
+    capability_blake3: [u8; 32],
+    authority: KernelProofAuthority,
+    required_authority: KernelProofAuthority,
+    binding_blake3: [u8; 32],
+}
+
+impl KernelAuthorityBinding {
+    /// Binds `capability` to `authority` only after proving `authority` does NOT downgrade
+    /// below `required_authority`.
+    pub fn bind(
+        capability: &AdmissionCapability,
+        authority: KernelProofAuthority,
+        required_authority: KernelProofAuthority,
+    ) -> Result<Self, AdmissionPolicyError> {
+        let verified_authority = authority.require_at_least(required_authority)?;
+        let cap_hash = capability.capability_blake3();
+        let mut h = blake3::Hasher::new();
+        h.update(KERNEL_AUTHORITY_BINDING_DIGEST_DOMAIN.as_bytes());
+        h.update(&[0u8]);
+        h.update(&cap_hash);
+        h.update(&verified_authority.digest_blake3());
+        h.update(&required_authority.digest_blake3());
+        let binding_blake3 = *h.finalize().as_bytes();
+        Ok(Self {
+            capability_blake3: cap_hash,
+            authority: verified_authority,
+            required_authority,
+            binding_blake3,
+        })
+    }
+
+    pub const fn capability_blake3(&self) -> [u8; 32] {
+        self.capability_blake3
+    }
+
+    pub const fn authority(&self) -> KernelProofAuthority {
+        self.authority
+    }
+
+    pub const fn required_authority(&self) -> KernelProofAuthority {
+        self.required_authority
+    }
+
+    pub const fn binding_blake3(&self) -> [u8; 32] {
+        self.binding_blake3
+    }
+}
+
 fn hash_prop_theorem(h: &mut blake3::Hasher, label: &[u8], status: &PropertyStatus<TheoremRef>) {
     h.update(label);
     match status {
@@ -2663,5 +2801,84 @@ mod tests {
                 .code,
             E_ADMISSION_LEAKAGE_POLICY_MISMATCH
         );
+    }
+
+    #[test]
+    fn kernel_proof_authority_non_downgrade_fail_closed() {
+        let standalone = KernelProofAuthority::StandaloneNoStdMechanizedKernel;
+        let hosted = KernelProofAuthority::HostedMultiKernelWithNoStd;
+
+        // Strict round-trip parsing and unknown/prototype rejection.
+        assert_eq!(
+            KernelProofAuthority::parse_strict(standalone.as_str()),
+            Ok(standalone)
+        );
+        assert_eq!(
+            KernelProofAuthority::parse_strict(hosted.as_str()),
+            Ok(hosted)
+        );
+        assert_eq!(
+            KernelProofAuthority::parse_strict("unverified_prototype_replay")
+                .expect_err("unverified prototype authority must be rejected")
+                .code,
+            E_EVIDENCE_INVALID_IDENTIFIER
+        );
+        assert!(!standalone.is_hosted_multi_kernel());
+        assert!(hosted.is_hosted_multi_kernel());
+        assert_ne!(standalone.digest_blake3(), hosted.digest_blake3());
+
+        // Monotone lattice: hosted satisfies both; standalone NEVER satisfies hosted.
+        assert!(hosted.satisfies(hosted));
+        assert!(hosted.satisfies(standalone));
+        assert!(standalone.satisfies(standalone));
+        assert!(!standalone.satisfies(hosted));
+        assert_eq!(hosted.require_at_least(hosted), Ok(hosted));
+        assert_eq!(hosted.require_at_least(standalone), Ok(hosted));
+        assert_eq!(standalone.require_at_least(standalone), Ok(standalone));
+        assert_eq!(
+            standalone
+                .require_at_least(hosted)
+                .expect_err("downgrading hosted requirement to standalone must fail closed")
+                .code,
+            E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE
+        );
+
+        // KernelAuthorityBinding enforces non-downgrade on an authorized AdmissionCapability.
+        let checker = [0x88u8; 32];
+        let spec_id = [0x77u8; 32];
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("strict policy");
+        let ids = EvidenceIdentities {
+            kernel_name: "nostd_verified_kernel".to_string(),
+            artifact_blake3: [0x11u8; 32],
+            source_ssa_blake3: [0x22u8; 32],
+            spec_id: Some(spec_id),
+            checker_digest: checker,
+            statement_authority: policy
+                .mint_verified_authority([0x33u8; 32])
+                .expect("consumer authority"),
+        };
+        let ev = ResearchEvidence::new(
+            ids,
+            ExecutionModel::X86_64NativeAdmitted,
+            ProofScope::UnboundedSymbolic,
+            sound_meta(),
+            full_props(ExecutionModel::X86_64NativeAdmitted, spec_id),
+        )
+        .expect("evidence");
+        let cap = policy
+            .authorize(&ev, ReleaseProfile::CompilationVerified)
+            .expect("authorized");
+
+        let b_hosted = KernelAuthorityBinding::bind(&cap, hosted, hosted).expect("hosted ok");
+        let b_standalone =
+            KernelAuthorityBinding::bind(&cap, standalone, standalone).expect("standalone ok");
+        assert_eq!(b_hosted.capability_blake3(), cap.capability_blake3());
+        assert_eq!(b_hosted.authority(), hosted);
+        assert_eq!(b_standalone.authority(), standalone);
+        assert_ne!(b_hosted.binding_blake3(), b_standalone.binding_blake3());
+
+        let downgrade_err = KernelAuthorityBinding::bind(&cap, standalone, hosted)
+            .expect_err("KernelAuthorityBinding must fail closed on authority downgrade");
+        assert_eq!(downgrade_err.code, E_ADMISSION_KERNEL_AUTHORITY_DOWNGRADE);
     }
 }

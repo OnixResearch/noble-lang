@@ -30,6 +30,13 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::dag_scc_core::{is_valid_struct_proj_target, validate_quot_eq_single_ctor};
+use noble_pcc_elf_core::lean_kernel_level_core::{
+    check_depth_bound, classify_imax_rule, classify_max_rule, consume_fuel,
+    is_definitely_nonzero as verus_level_is_definitely_nonzero, is_strict_prop_sort,
+    level_leq as verus_level_leq, level_node_imax, level_node_max, level_node_param,
+    level_node_succ, level_node_zero, IMaxReduction, LeanKernelLevelError, LevelNode,
+    LevelNodeKind, MaxReduction,
+};
 
 use crate::binary_delta_export::{
     compute_base_closure_blake3, E_DELTA_FORBIDDEN_AXIOM, MAX_DELTA_WIRE_BYTES,
@@ -275,15 +282,61 @@ enum KLevel {
     Param(u32),
 }
 
+fn klevel_to_node(lvl: KLevel) -> LevelNode {
+    match lvl {
+        KLevel::Zero => level_node_zero(),
+        KLevel::Succ(a) => level_node_succ(a.0),
+        KLevel::Max(a, b) => level_node_max(a.0, b.0),
+        KLevel::IMax(a, b) => level_node_imax(a.0, b.0),
+        KLevel::Param(p) => level_node_param(p),
+    }
+}
+
+fn node_to_klevel(node: LevelNode) -> KLevel {
+    let LevelNode { kind, a, b } = node;
+    match kind {
+        LevelNodeKind::Zero => KLevel::Zero,
+        LevelNodeKind::Succ => KLevel::Succ(KLevelId(a)),
+        LevelNodeKind::Max => KLevel::Max(KLevelId(a), KLevelId(b)),
+        LevelNodeKind::IMax => KLevel::IMax(KLevelId(a), KLevelId(b)),
+        LevelNodeKind::Param => KLevel::Param(a),
+    }
+}
+
+fn map_level_core_err(err: LeanKernelLevelError) -> NoStdKernelError {
+    match err {
+        LeanKernelLevelError::FuelExhausted => {
+            NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "universe level fuel exhausted")
+        }
+        LeanKernelLevelError::DepthExceeded => {
+            NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "universe level depth exceeded")
+        }
+        LeanKernelLevelError::InvalidLevelId
+        | LeanKernelLevelError::LevelDagCycle
+        | LeanKernelLevelError::OffsetOverflow => {
+            NoStdKernelError::new(E_KERNEL_DEPTH_EXCEEDED, "invalid or overflowed universe level DAG")
+        }
+        LeanKernelLevelError::DeltaBaseHashMismatch
+        | LeanKernelLevelError::DeltaBaseCountMismatch
+        | LeanKernelLevelError::DeltaBaseNotSorted
+        | LeanKernelLevelError::DeltaShadowsBaseDecl
+        | LeanKernelLevelError::DeltaDuplicateDecl
+        | LeanKernelLevelError::DeltaDagCycle
+        | LeanKernelLevelError::DeltaInvalidRank => {
+            NoStdKernelError::new(E_KERNEL_CYCLIC_DECL, "delta level overlay invariant violated")
+        }
+    }
+}
+
 struct FrozenLevelArena {
-    nodes: Vec<KLevel>,
-    intern: BTreeMap<KLevel, KLevelId>,
+    nodes: Vec<LevelNode>,
+    intern: BTreeMap<LevelNode, KLevelId>,
 }
 
 struct KLevelArena<'base> {
     base: Option<&'base FrozenLevelArena>,
-    nodes: Vec<KLevel>,
-    intern: BTreeMap<KLevel, KLevelId>,
+    nodes: Vec<LevelNode>,
+    intern: BTreeMap<LevelNode, KLevelId>,
     max_nodes: usize,
 }
 
@@ -295,8 +348,9 @@ impl<'base> KLevelArena<'base> {
             intern: BTreeMap::new(),
             max_nodes,
         };
-        arena.nodes.push(KLevel::Zero);
-        arena.intern.insert(KLevel::Zero, KLevelId(0));
+        let z = level_node_zero();
+        arena.nodes.push(z);
+        arena.intern.insert(z, KLevelId(0));
         arena
     }
 
@@ -316,6 +370,10 @@ impl<'base> KLevelArena<'base> {
         }
     }
 
+    fn base_slice(&self) -> &[LevelNode] {
+        self.base.map_or(&[], |b| b.nodes.as_slice())
+    }
+
     fn base_len(&self) -> usize {
         self.base.map_or(0, |b| b.nodes.len())
     }
@@ -326,22 +384,26 @@ impl<'base> KLevelArena<'base> {
 
     fn get(&self, id: KLevelId) -> KLevel {
         let idx = id.0 as usize;
-        if let Some(base) = self.base {
+        let node = if let Some(base) = self.base {
             if idx < base.nodes.len() {
-                return base.nodes[idx];
+                base.nodes[idx]
+            } else {
+                self.nodes[idx.saturating_sub(base.nodes.len())]
             }
-            return self.nodes[idx.saturating_sub(base.nodes.len())];
-        }
-        self.nodes[idx]
+        } else {
+            self.nodes[idx]
+        };
+        node_to_klevel(node)
     }
 
     fn alloc(&mut self, lvl: KLevel) -> Result<KLevelId, NoStdKernelError> {
+        let node = klevel_to_node(lvl);
         if let Some(base) = self.base {
-            if let Some(&id) = base.intern.get(&lvl) {
+            if let Some(&id) = base.intern.get(&node) {
                 return Ok(id);
             }
         }
-        if let Some(&id) = self.intern.get(&lvl) {
+        if let Some(&id) = self.intern.get(&node) {
             return Ok(id);
         }
         if self.nodes.len() >= self.max_nodes {
@@ -357,22 +419,13 @@ impl<'base> KLevelArena<'base> {
             NoStdKernelError::new(E_KERNEL_ALLOC_EXCEEDED, "universe level id overflow")
         })?;
         let kid = KLevelId(id);
-        self.nodes.push(lvl);
-        self.intern.insert(lvl, kid);
+        self.nodes.push(node);
+        self.intern.insert(node, kid);
         Ok(kid)
     }
 
     fn succ(&mut self, a: KLevelId) -> Result<KLevelId, NoStdKernelError> {
         self.alloc(KLevel::Succ(a))
-    }
-
-    fn to_offset(&self, mut id: KLevelId) -> (KLevelId, u32) {
-        let mut off: u32 = 0;
-        while let KLevel::Succ(inner) = self.get(id) {
-            id = inner;
-            off = off.saturating_add(1);
-        }
-        (id, off)
     }
 
     fn add_offset(&mut self, mut base: KLevelId, off: u32) -> Result<KLevelId, NoStdKernelError> {
@@ -383,59 +436,42 @@ impl<'base> KLevelArena<'base> {
     }
 
     fn is_definitely_nonzero(&self, id: KLevelId, depth: usize) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        match self.get(id) {
-            KLevel::Zero | KLevel::Param(_) => false,
-            KLevel::Succ(_) => true,
-            KLevel::Max(a, b) => {
-                self.is_definitely_nonzero(a, depth.saturating_add(1))
-                    || self.is_definitely_nonzero(b, depth.saturating_add(1))
-            }
-            KLevel::IMax(_, b) => self.is_definitely_nonzero(b, depth.saturating_add(1)),
-        }
+        let fuel = 65usize.saturating_sub(depth) as u32;
+        verus_level_is_definitely_nonzero(self.base_slice(), &self.nodes, id.0, fuel)
+            .unwrap_or(false)
     }
 
     fn mk_max(&mut self, a: KLevelId, b: KLevelId) -> Result<KLevelId, NoStdKernelError> {
-        if a == b {
-            return Ok(a);
+        match classify_max_rule(self.base_slice(), &self.nodes, a.0, b.0, 256)
+            .map_err(map_level_core_err)?
+        {
+            MaxReduction::First => Ok(a),
+            MaxReduction::Second => Ok(b),
+            MaxReduction::ShiftCommon {
+                base_a,
+                rem_a,
+                base_b,
+                rem_b,
+                common,
+            } => {
+                let a_rem = self.add_offset(KLevelId(base_a), rem_a)?;
+                let b_rem = self.add_offset(KLevelId(base_b), rem_b)?;
+                let m = self.mk_max(a_rem, b_rem)?;
+                self.add_offset(m, common)
+            }
+            MaxReduction::KeepMax => self.alloc(KLevel::Max(a, b)),
         }
-        if a == self.zero() {
-            return Ok(b);
-        }
-        if b == self.zero() {
-            return Ok(a);
-        }
-        let (ba, oa) = self.to_offset(a);
-        let (bb, ob) = self.to_offset(b);
-        if ba == bb {
-            return Ok(if oa >= ob { a } else { b });
-        }
-        if ba == self.zero() && bb == self.zero() {
-            return Ok(if oa >= ob { a } else { b });
-        }
-        if oa > 0 && ob > 0 {
-            let common = oa.min(ob);
-            let a_rem = self.add_offset(ba, oa.saturating_sub(common))?;
-            let b_rem = self.add_offset(bb, ob.saturating_sub(common))?;
-            let m = self.mk_max(a_rem, b_rem)?;
-            return self.add_offset(m, common);
-        }
-        self.alloc(KLevel::Max(a, b))
     }
 
     fn mk_imax(&mut self, a: KLevelId, b: KLevelId) -> Result<KLevelId, NoStdKernelError> {
-        if b == self.zero() {
-            return Ok(self.zero());
+        match classify_imax_rule(self.base_slice(), &self.nodes, a.0, b.0, 256)
+            .map_err(map_level_core_err)?
+        {
+            IMaxReduction::Zero => Ok(self.zero()),
+            IMaxReduction::Second => Ok(b),
+            IMaxReduction::MaxOfBoth => self.mk_max(a, b),
+            IMaxReduction::KeepIMax => self.alloc(KLevel::IMax(a, b)),
         }
-        if self.is_definitely_nonzero(b, 0) {
-            return self.mk_max(a, b);
-        }
-        if a == self.zero() || a == b {
-            return Ok(b);
-        }
-        self.alloc(KLevel::IMax(a, b))
     }
 
     fn subst_param(
@@ -490,7 +526,8 @@ impl<'base> KLevelArena<'base> {
         }
     }
 
-    /// Exact Lean 4 semantic universe inequality `a <= b` (with IMax param case-splitting).
+    /// Exact Lean 4 semantic universe inequality `a <= b` (with IMax param case-splitting
+    /// and Verus-verified `lean_kernel_level_core::level_leq` core).
     fn is_leq(
         &mut self,
         a: KLevelId,
@@ -523,54 +560,9 @@ impl<'base> KLevelArena<'base> {
             let b1 = self.subst_param(b, p, sp, 0)?;
             return self.is_leq(a1, b1, balance, depth.saturating_add(1));
         }
-        self.is_leq_no_imax(a, b, balance, depth)
-    }
-
-    fn is_leq_no_imax(
-        &mut self,
-        a: KLevelId,
-        b: KLevelId,
-        balance: i64,
-        depth: usize,
-    ) -> Result<bool, NoStdKernelError> {
-        if depth > 96 {
-            return Err(NoStdKernelError::new(
-                E_KERNEL_DEPTH_EXCEEDED,
-                "universe level comparison depth exceeded",
-            ));
-        }
-        let (ba, oa) = self.to_offset(a);
-        let (bb, ob) = self.to_offset(b);
-        let net = balance
-            .saturating_add(ob as i64)
-            .saturating_sub(oa as i64);
-        if matches!(self.get(ba), KLevel::Zero) && net >= 0 {
-            return Ok(true);
-        }
-        match (self.get(ba), self.get(bb)) {
-            (KLevel::Max(a1, a2), _) => {
-                Ok(self.is_leq_no_imax(a1, bb, net, depth.saturating_add(1))?
-                    && self.is_leq_no_imax(a2, bb, net, depth.saturating_add(1))?)
-            }
-            (_, KLevel::Max(b1, b2)) => {
-                Ok(self.is_leq_no_imax(ba, b1, net, depth.saturating_add(1))?
-                    || self.is_leq_no_imax(ba, b2, net, depth.saturating_add(1))?)
-            }
-            (KLevel::Zero, _) => Ok(net >= 0),
-            (KLevel::Param(p1), KLevel::Param(p2)) => Ok(p1 == p2 && net >= 0),
-            (KLevel::IMax(a1, a2), _) => {
-                // Non-param IMax fallback: conservative upper bound max(a1, a2) <= bb
-                Ok(self.is_leq_no_imax(a1, bb, net, depth.saturating_add(1))?
-                    && self.is_leq_no_imax(a2, bb, net, depth.saturating_add(1))?)
-            }
-            (_, KLevel::IMax(b1, b2)) => {
-                Ok(self.is_leq_no_imax(ba, b2, net, depth.saturating_add(1))?
-                    || (self.is_definitely_nonzero(b2, 0)
-                        && self.is_leq_no_imax(ba, b1, net, depth.saturating_add(1))?))
-            }
-            (KLevel::Param(_), KLevel::Zero) => Ok(false),
-            (KLevel::Succ(_), _) | (_, KLevel::Succ(_)) => Ok(false),
-        }
+        let fuel = 97usize.saturating_sub(depth) as u32;
+        verus_level_leq(self.base_slice(), &self.nodes, a.0, b.0, balance, fuel)
+            .map_err(map_level_core_err)
     }
 
     fn is_eq(&mut self, a: KLevelId, b: KLevelId) -> Result<bool, NoStdKernelError> {
@@ -581,6 +573,10 @@ impl<'base> KLevelArena<'base> {
     }
 
     fn is_zero(&mut self, a: KLevelId) -> Result<bool, NoStdKernelError> {
+        if self.find_imax_param(a, 0).is_none() {
+            return is_strict_prop_sort(self.base_slice(), &self.nodes, a.0, 97)
+                .map_err(map_level_core_err);
+        }
         let z = self.zero();
         self.is_eq(a, z)
     }
@@ -1923,25 +1919,23 @@ impl<'a> KernelChecker<'a> {
 
     #[inline]
     fn consume_step(&mut self) -> Result<(), NoStdKernelError> {
-        self.steps = self.steps.saturating_add(1);
-        if self.steps > self.limits.max_steps {
-            return Err(NoStdKernelError::new(
+        self.steps = consume_fuel(self.steps, self.limits.max_steps).map_err(|_| {
+            NoStdKernelError::new(
                 E_KERNEL_FUEL_EXHAUSTED,
                 format!("kernel step fuel exhausted ({})", self.limits.max_steps),
-            ));
-        }
+            )
+        })?;
         Ok(())
     }
 
     #[inline]
     fn check_depth(&self, depth: usize) -> Result<(), NoStdKernelError> {
-        if depth > self.limits.max_depth {
-            return Err(NoStdKernelError::new(
+        check_depth_bound(depth, self.limits.max_depth).map_err(|_| {
+            NoStdKernelError::new(
                 E_KERNEL_DEPTH_EXCEEDED,
                 format!("kernel logical depth exceeded ({})", self.limits.max_depth),
-            ));
-        }
-        Ok(())
+            )
+        })
     }
 
     fn import_level(

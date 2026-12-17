@@ -13,6 +13,9 @@ use noble_pcc_elf_core::dag_scc_core::{
     is_valid_delta_str_segment, validate_ind_block_membership, IndBlockMemberDesc,
     IndBlockMemberKind,
 };
+use noble_pcc_elf_core::lean_kernel_level_core::{
+    validate_delta_dag_acyclic_with_ranks, validate_delta_non_shadowing, LeanKernelLevelError,
+};
 
 use crate::binary_delta_export::{
     decode_binary_delta_export_with_limit, BinaryDeltaExport, DeltaDecl, DeltaDeclDetail,
@@ -557,6 +560,34 @@ pub(super) fn build_delta_overlay(
         }
     }
 
+    // 6. Verus-verified NLD1 base-commitment equality, duplicate-freedom & non-shadowing gate.
+    let sorted_base_ids: Vec<u32> = checkpoint.verified_base_decl_ids.iter().copied().collect();
+    let sorted_delta_ids: Vec<u32> = decls.keys().copied().collect();
+    let delta_base_hash = delta.base_closure_blake3();
+    validate_delta_non_shadowing(
+        &checkpoint.closure_blake3,
+        &delta_base_hash,
+        checkpoint.base_decl_count() as u64,
+        u64::from(delta.base_decl_count()),
+        &sorted_base_ids,
+        &sorted_delta_ids,
+    )
+    .map_err(|err| match err {
+        LeanKernelLevelError::DeltaBaseHashMismatch
+        | LeanKernelLevelError::DeltaBaseCountMismatch => NoStdKernelError::new(
+            E_DELTA_BASE_CLOSURE_MISMATCH,
+            format!("delta base commitment failed Verus validate_delta_non_shadowing: {err:?}"),
+        ),
+        LeanKernelLevelError::DeltaDuplicateDecl => NoStdKernelError::new(
+            E_DELTA_DUPLICATE_DECL,
+            "duplicate delta declaration rejected by Verus validate_delta_non_shadowing",
+        ),
+        _ => NoStdKernelError::new(
+            E_DELTA_SHADOWS_BASE_DECL,
+            format!("delta non-shadowing gate rejected overlay: {err:?}"),
+        ),
+    })?;
+
     Ok(DeltaEnvOverlay {
         delta_names,
         delta_name_by_display,
@@ -930,6 +961,41 @@ pub(super) fn build_delta_topo_order(
             }
         }
     }
+
+    let mut rep_to_topo_idx: BTreeMap<u32, usize> = BTreeMap::new();
+    let mut ranks: Vec<usize> = Vec::with_capacity(topo_blocks.len());
+    for (idx, members) in topo_blocks.iter().enumerate() {
+        ranks.push(idx);
+        for &m in members {
+            let r = *rep_of.get(&m).unwrap_or(&m);
+            rep_to_topo_idx.insert(r, idx);
+        }
+    }
+    let mut edge_src: Vec<usize> = Vec::new();
+    let mut edge_dst: Vec<usize> = Vec::new();
+    for (dst_idx, members) in topo_blocks.iter().enumerate() {
+        if let Some(&first_m) = members.first() {
+            let rep = *rep_of.get(&first_m).unwrap_or(&first_m);
+            let deps = collect_block_deps(rep)?;
+            for dep_rep in deps {
+                let src_idx = rep_to_topo_idx.get(&dep_rep).copied().ok_or_else(|| {
+                    NoStdKernelError::new(
+                        E_KERNEL_CYCLIC_DECL,
+                        "delta topological rank missing dependency block",
+                    )
+                })?;
+                edge_src.push(src_idx);
+                edge_dst.push(dst_idx);
+            }
+        }
+    }
+    validate_delta_dag_acyclic_with_ranks(topo_blocks.len(), &edge_src, &edge_dst, &ranks)
+        .map_err(|err| {
+            NoStdKernelError::new(
+                E_KERNEL_CYCLIC_DECL,
+                format!("delta dependency DAG failed Verus acyclicity rank check: {err:?}"),
+            )
+        })?;
 
     Ok(topo_blocks)
 }
