@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Untrusted Synthesis vs Trusted Checking:** Any invariant inference (`crates/noble-lower/src/vcgen_synth.rs`) is strictly untrusted — it outputs candidate `@inv`/`@decreases` clauses as data hints only. `crates/noble-verify-core/src/vcgen_refine_pipeline/` reconstructs the full 4-obligation VC bundle (entry, preservation, exit, strict lexicographic decrease) and refuses admission unless Lean 4.35 / `NoStdLeanKernel` discharges every obligation.
+2. **Lexicographic Termination & Nested Frame Composition:** Nested loops carry explicit `(m_outer, m_inner)` measures verified well-founded under `Prod.Lex (<) (<)` in `NobleNssaVcGen.lean` (`0 sorryAx`, `0` native axioms), with inner-loop `writes_only` footprints proven to be subsets of outer-loop frames.
+3. **Bedrock LOC Discipline:** New nested-loop logic lives cleanly in `crates/noble-verify-core/src/vcgen_refine_pipeline/loop_vcgen.rs` so `vcgen_refine_pipeline.rs` remains strictly under its bedrock LOC firewall (`<= 3,172`).

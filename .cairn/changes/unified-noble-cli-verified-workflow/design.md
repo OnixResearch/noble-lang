@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Strict TCB Separation Under One CLI:** `noble` CLI is an untrusted UX coordinator that invokes `noble-lower` in an untrusted phase and hands only consumer-owned inputs (`.nssa` spec, frozen dossier, loader-view `.npkg`/ELF, and data-only `.nld1` witness) to `noble-pcc` / `noble-witness-check` / `noble-verify-core`. The CLI never mints `ReleaseReceipt`s or `independent_kernel_verified: true` directly.
+2. **4-Layer Content-Addressed Cache:** Local cache entries under `.noble-cache/` are indexed by `(spec_id, contract_id, abi_id, artifact_blake3, verifier_closure_sha256)`. Cache hits are re-validated via `< 5 ms` `#![no_std]` `NLD1` replay or pinned receipt checks before admission — never trusted blindly from disk.
+3. **Diagnostic Modes Fail Closed:** Any `--allow-unreplayed-auth-only` or `--allow-compilation-verified-only` diagnostic flag emits explicit `admitted: false` JSON and refuses `noble run` unless `--unsafe-diagnostic-exec` is explicitly set.

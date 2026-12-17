@@ -1,0 +1,36 @@
+# Multi-module `.nsto` DAG linker and live zero-downtime W^X hot-swap
+
+## ADDED Requirements
+
+### Requirement: NLINK-DAG-01
+r[NLINK-DAG-01]
+
+The `.nsto` DAG linker MUST resolve arbitrary acyclic multi-module `.nssa` dependency graphs by 4-layer BLAKE3 identity (`spec_id`, `contract_id`, `abi_id`), populate `ArtifactBaseTable` slots, and verify transitive inclusive stack and instruction bounds via `store_link_core`.
+
+#### Scenario: NLINK-CASE-01 4-module diamond DAG links and executes end-to-end
+
+- GIVEN a 4-module diamond `.nssa` DAG (`top -> {left, right} -> leaf`) compiled to `.nsto` artifacts
+- WHEN linked and admitted through `noble-store-core` / `noble-witness-check`
+- THEN all 4 modules resolve into disjoint `ArtifactBaseTable` slots with verified transitive stack/instruction bounds and bit-exact execution
+
+### Requirement: NLINK-HOTSWAP-01
+r[NLINK-HOTSWAP-01]
+
+`tools/noble-execd` and `noble-embed` (PVH) MUST perform live generational hot-swap strictly through Verus-verified `wx_hotswap_core` transitions (`RwNx -> RxUnflushed -> RxReady -> Active`, revoking the old slot) with zero downtime and atomic rollback on any verification or crash failure.
+
+#### Scenario: NLINK-CASE-02 live callee hot-swap upgrades running service with zero dropped requests
+
+- GIVEN a running multi-module service in `noble-execd` (and PVH) handling continuous traffic
+- WHEN a tighter verified callee `C'` is hot-swapped live
+- THEN zero requests fail, callers remain valid without re-proof, old slot transitions to `Revoked`, and an injected bad `C''` rolls back cleanly leaving `C'` active
+
+### Requirement: NLINK-SAFETY-01
+r[NLINK-SAFETY-01]
+
+Live `.nsto` linking and hot-swap MUST fail closed on dependency cycles, self-evicting live callees (`HotswapDepEvicted`), loosened callee stack/instruction bounds, or un-flushed TLB execution attempts.
+
+#### Scenario: NLINK-CASE-03 cyclic graph and loosened-bound hot-swap rejected fail-closed
+
+- GIVEN a cyclic `.nsto` graph (`A -> B -> A`) and a hot-swap callee whose `max_stack_bytes` exceeds the caller's contract
+- WHEN submitted to the linker and hot-swap controller
+- THEN both are rejected fail-closed with zero mutation to active slots or page permissions

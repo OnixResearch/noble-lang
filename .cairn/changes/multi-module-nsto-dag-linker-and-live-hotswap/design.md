@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Verus-Verified Linker Core:** All topological acyclicity (`validate_nsto_dep_graph_acyclic`), dependency non-eviction (`check_hotswap_dep_not_evicted`), and W^X generational slot transitions (`wx_hotswap_core`) execute strictly inside Verus-verified `#![no_std]` cores — untrusted linker/runtime orchestration supplies only candidate graphs and staged bytes.
+2. **Zero-Rebuild Tighter-Callee Upgrades:** Upgrading a callee `C -> C'` whose new `(stack_bound', insn_bound') <= (stack_bound, insn_bound)` with identical `spec_id`/`abi_id` commits atomically into the `ArtifactBaseTable` without recompiling or re-proving dependent callers; any loosened bound or `abi_id` drift fails closed.
+3. **Atomic Rollback & Crash Recovery:** In `tools/noble-execd` and PVH unikernels, an interrupted or verification-failing hot-swap leaves the prior generation active and untouched (`AtomicFsSlotTable` + `wx_hotswap_core`), never exposing an unsealed `RW` page or un-flushed TLB window.

@@ -1,0 +1,12 @@
+{
+  "depends_on": [
+    "monotonic-replay-migration-and-wx-tlb-lifecycle",
+    "unison-codebase-identity",
+    "verified-loader-shell-and-pvh-tcb-reduction"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
