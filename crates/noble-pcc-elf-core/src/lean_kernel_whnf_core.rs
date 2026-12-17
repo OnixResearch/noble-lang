@@ -317,17 +317,116 @@ pub proof fn lemma_nat_pow_square(base: nat, k: nat)
     }
 }
 
+/// Predicate indicating step counter `steps` lies within fuel bound `max_steps`
+/// (used for fuel-monotonicity postconditions matching `NobleKernelFuelMonotonicity.lean`).
+pub open spec fn spec_fuel_within(steps: u64, max_steps: u64) -> bool {
+    steps <= max_steps
+}
+
+/// Fuel-indexed acceptance specification for `verify_def_eq_trace_fuel_bounded`
+/// (`r[MONOKERN-FUEL-01]`, mirroring `NobleKernelFuelMonotonicity.checkDefEqFuel`).
+pub open spec fn spec_def_eq_trace_accepts(
+    base_levels: Seq<LevelNode>,
+    delta_levels: Seq<LevelNode>,
+    lhs: u32,
+    rhs: u32,
+    steps: Seq<DefEqStepEvidence>,
+    idx: int,
+    fuel: nat,
+) -> bool
+    decreases fuel,
+{
+    if fuel == 0nat {
+        false
+    } else if lhs == rhs {
+        true
+    } else if idx < 0 || idx >= steps.len() {
+        false
+    } else {
+        let nf = (fuel - 1) as nat;
+        match steps[idx] {
+            DefEqStepEvidence::Refl => lhs == rhs,
+            DefEqStepEvidence::WhnfLeft { next_lhs, rule: _ } =>
+                spec_def_eq_trace_accepts(base_levels, delta_levels, next_lhs, rhs, steps, idx + 1, nf),
+            DefEqStepEvidence::WhnfRight { next_rhs, rule: _ } =>
+                spec_def_eq_trace_accepts(base_levels, delta_levels, lhs, next_rhs, steps, idx + 1, nf),
+            DefEqStepEvidence::ProofIrrel { t_ty, s_ty, sort_level } =>
+                (sort_level as int) < spec_layered_len(base_levels, delta_levels)
+                    && (forall|env: spec_fn(u32) -> nat|
+                        #![trigger spec_eval_level(base_levels, delta_levels, sort_level as int, env)]
+                        spec_eval_level(base_levels, delta_levels, sort_level as int, env) == 0nat)
+                    && spec_def_eq_trace_accepts(base_levels, delta_levels, t_ty, s_ty, steps, idx + 1, nf),
+            DefEqStepEvidence::EtaEquiv { next_lhs, next_rhs } =>
+                spec_def_eq_trace_accepts(base_levels, delta_levels, next_lhs, next_rhs, steps, idx + 1, nf),
+        }
+    }
+}
+
+/// Fuel monotonicity (`fuel1 <= fuel2`) for `spec_def_eq_trace_accepts`, matching
+/// `NobleKernelFuelMonotonicity.checkDefEqFuel_fuel_mono`: raising fuel NEVER flips an
+/// accepted definitional-equality trace to rejected, and `fuel == 0` ALWAYS fails closed.
+pub proof fn lemma_def_eq_trace_fuel_mono(
+    base_levels: Seq<LevelNode>,
+    delta_levels: Seq<LevelNode>,
+    lhs: u32,
+    rhs: u32,
+    steps: Seq<DefEqStepEvidence>,
+    idx: int,
+    fuel1: nat,
+    fuel2: nat,
+)
+    requires
+        fuel1 <= fuel2,
+        spec_def_eq_trace_accepts(base_levels, delta_levels, lhs, rhs, steps, idx, fuel1),
+    ensures
+        spec_def_eq_trace_accepts(base_levels, delta_levels, lhs, rhs, steps, idx, fuel2),
+    decreases fuel1,
+{
+    if fuel1 == 0nat || lhs == rhs || idx < 0 || idx >= steps.len() {
+    } else {
+        let nf1 = (fuel1 - 1) as nat;
+        let nf2 = (fuel2 - 1) as nat;
+        match steps[idx] {
+            DefEqStepEvidence::Refl => {}
+            DefEqStepEvidence::WhnfLeft { next_lhs, rule: _ } => {
+                lemma_def_eq_trace_fuel_mono(
+                    base_levels, delta_levels, next_lhs, rhs, steps, idx + 1, nf1, nf2,
+                );
+            }
+            DefEqStepEvidence::WhnfRight { next_rhs, rule: _ } => {
+                lemma_def_eq_trace_fuel_mono(
+                    base_levels, delta_levels, lhs, next_rhs, steps, idx + 1, nf1, nf2,
+                );
+            }
+            DefEqStepEvidence::ProofIrrel { t_ty, s_ty, sort_level: _ } => {
+                lemma_def_eq_trace_fuel_mono(
+                    base_levels, delta_levels, t_ty, s_ty, steps, idx + 1, nf1, nf2,
+                );
+            }
+            DefEqStepEvidence::EtaEquiv { next_lhs, next_rhs } => {
+                lemma_def_eq_trace_fuel_mono(
+                    base_levels, delta_levels, next_lhs, next_rhs, steps, idx + 1, nf1, nf2,
+                );
+            }
+        }
+    }
+}
+
 } // verus!
 
 /// Enforces both logical recursion depth (`depth <= max_depth`) and explicit step fuel
-/// (`steps < max_steps`) in one atomic fail-closed guard.
+/// (`steps < max_steps`) in one atomic fail-closed guard, with fuel monotonicity
+/// (`r[MONOKERN-FUEL-01]`): any `max_steps2 >= max_steps` preserves the exact next step count.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
             Ok(next_steps) =>
                 depth <= max_depth
                 && steps < max_steps
-                && (next_steps as int) == (steps as int) + 1,
+                && (next_steps as int) == (steps as int) + 1
+                && (forall|max_steps2: u64|
+                    #![trigger spec_fuel_within(next_steps, max_steps2)]
+                    max_steps <= max_steps2 ==> spec_fuel_within(next_steps, max_steps2)),
             Err(WhnfCoreError::DepthExceeded) => depth > max_depth,
             Err(WhnfCoreError::FuelExhausted) => depth <= max_depth && steps >= max_steps,
             Err(_) => false,
@@ -943,6 +1042,9 @@ pub fn guard_proof_irrelevance(
         spec_level_dag_wf(base_levels@, delta_levels@),
     ensures
         fuel == 0u32 ==> res == Err(WhnfCoreError::FuelExhausted),
+        res == Ok(true) ==> spec_def_eq_trace_accepts(
+            base_levels@, delta_levels@, lhs, rhs, steps@, idx as int, fuel as nat,
+        ),
         res == Ok(true) ==> forall|spec_def_eq: spec_fn(u32, u32) -> bool|
             #![trigger spec_def_eq(lhs, rhs)]
             (spec_def_eq_is_equivalence(spec_def_eq)

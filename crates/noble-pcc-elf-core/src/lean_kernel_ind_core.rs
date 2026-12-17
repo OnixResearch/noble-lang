@@ -17,6 +17,10 @@ use crate::dag_scc_core::is_valid_struct_proj_target;
 #[cfg(verus_keep_ghost)]
 use crate::dag_scc_core::spec_is_valid_struct_proj_target;
 
+/// End-to-end Verus-verified `#![no_std]` Lean 4.35 CIC kernel driver core (`r[KDRV-E2E-01]`).
+#[path = "lean_kernel_driver_core.rs"]
+pub mod driver;
+
 /// Compiled-in pinned Lean 4.35 `OPTB_BASE_DECL_DIGEST_DOMAIN` Merkle digest for `Init.Prelude.Nat`.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const PINNED_LEAN435_NAT_DIGEST: [u8; 32] = [
