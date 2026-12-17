@@ -783,32 +783,52 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         AdmitDecision::Admitted(_)
     ));
 
-    // 5. Exact DEV_CI_LMS_PUBKEY_BLAKE3 firewall test (load real dev key from pins/dev-ci-lms-pubkey.json if present, or synthesize verified match)
-    let dev_pin_path = repo_root().join("pins/dev-ci-lms-pubkey.json");
-    if let Ok(json_txt) = fs::read_to_string(&dev_pin_path) {
-        if let Some(hex_start) = json_txt.find("\"pubkey_hex\"") {
-            let rest = &json_txt[hex_start..];
-            let quotes: Vec<usize> = rest.match_indices('"').map(|(i, _)| i).collect();
-            if quotes.len() >= 4 {
-                let hex = &rest[quotes[2] + 1..quotes[3]];
-                if hex.len() == 112 {
-                    let mut dev_pk = [0u8; 56];
-                    for i in 0..56 {
-                        dev_pk[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
-                    }
-                    assert_eq!(blake3_hash_256(&dev_pk), DEV_CI_LMS_PUBKEY_BLAKE3);
-                    assert!(is_dev_ci_pubkey_wire(&dev_pk));
-                    let auth_dev = AdmitAuth::LmsV3 {
-                        pubkey_bytes: &dev_pk,
-                        sig_bytes: &lms_sig,
-                    };
-                    assert!(matches!(
-                        admit_npkg_v3(&npkg, &auth_dev, &policy_bound),
-                        AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::DevKeyForbidden
-                    ));
+    // 5. Unconditional exact DEV_CI_LMS_PUBKEY_BLAKE3 firewall test using deterministic dev_ci_default() tree
+    {
+        let dev_tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
+        let dev_seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
+        let max_leaves = lms_max_leaves(CoreLmsTreeHeight::H5);
+        let mut dev_nodes = vec![[0u8; 32]; (max_leaves as usize) * 2];
+        for q in 0..max_leaves {
+            let q_be = q.to_be_bytes();
+            let mut zs = [[0u8; 32]; LMOTS_P];
+            for (i, slot) in zs.iter_mut().enumerate() {
+                let mut sbuf = [0u8; 55];
+                sbuf[0..16].copy_from_slice(&dev_tree_i);
+                sbuf[16..20].copy_from_slice(&q_be);
+                sbuf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+                sbuf[22] = 0xff;
+                sbuf[23..55].copy_from_slice(&dev_seed);
+                let mut tmp = shake256_32(&sbuf);
+                for j in 0..255u8 {
+                    tmp = lmots_chain_step(&dev_tree_i, &q_be, i as u16, j, &tmp);
                 }
+                *slot = tmp;
             }
+            let kc = lmots_derive_kc(&dev_tree_i, &q_be, &zs);
+            dev_nodes[(max_leaves + q) as usize] =
+                lms_leaf_hash(&dev_tree_i, CoreLmsTreeHeight::H5, q, &kc);
         }
+        for r in (1..max_leaves as usize).rev() {
+            dev_nodes[r] =
+                lms_internal_hash(&dev_tree_i, r as u32, &dev_nodes[2 * r], &dev_nodes[2 * r + 1]);
+        }
+        let mut dev_pk = [0u8; 56];
+        dev_pk[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        dev_pk[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        dev_pk[8..24].copy_from_slice(&dev_tree_i);
+        dev_pk[24..56].copy_from_slice(&dev_nodes[1]);
+        assert_eq!(blake3_hash_256(&dev_pk), DEV_CI_LMS_PUBKEY_BLAKE3);
+        assert!(is_dev_ci_pubkey_wire(&dev_pk));
+        let dev_sig = sign_h5(&dev_nodes, dev_tree_i, dev_seed, 0, [0x99u8; 32], &sign_msg);
+        let auth_dev = AdmitAuth::LmsV3 {
+            pubkey_bytes: &dev_pk,
+            sig_bytes: &dev_sig,
+        };
+        assert!(matches!(
+            admit_npkg_v3(&npkg, &auth_dev, &policy_bound),
+            AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::DevKeyForbidden
+        ));
     }
 
     // 6. AArch64 and RISC-V 64 valid .npkg v3 admission (with real ELF PT_LOAD PF_X == exec_text)
@@ -1335,6 +1355,161 @@ fn exploit_regression_npkg_elf_exectext_spec_binding() {
     assert!(verify_npkg_v3_structure(&pkg_mix).is_err(), "mixed avx2/avx512vl in single-ISA must fail");
 }
 
+fn nssa_mix(h: u64, x: u64) -> u64 {
+    (h ^ x).wrapping_mul(0x100000001b3u64)
+}
+
+/// Computes the exact 64-bit canonical structural statement digest matching
+/// `tools/noble-pcc-self/admitter_nld1_cic_full.nssa` for the last monomorphic `Thm`
+/// root's `type_expr` in an `NLD1` wire buffer.
+fn compute_nssa_nld1_thm_stmt_digest(wire: &[u8]) -> u64 {
+    let mut pos = 96usize;
+    let d_cnt = u32::from_le_bytes(wire[44..48].try_into().unwrap()) as usize;
+    let s_cnt = u32::from_le_bytes(wire[48..52].try_into().unwrap()) as usize;
+    let n_cnt = u32::from_le_bytes(wire[52..56].try_into().unwrap()) as usize;
+    let l_cnt = u32::from_le_bytes(wire[56..60].try_into().unwrap()) as usize;
+    let e_cnt = u32::from_le_bytes(wire[60..64].try_into().unwrap()) as usize;
+    let read_u64 = |p: &mut usize| -> u64 {
+        let (mut out, mut sh) = (0u64, 0u32);
+        loop {
+            let b = wire[*p];
+            *p += 1;
+            out |= u64::from(b & 0x7f) << sh;
+            if (b & 0x80) == 0 {
+                return out;
+            }
+            sh += 7;
+        }
+    };
+    let mut sh = Vec::with_capacity(s_cnt);
+    for _ in 0..s_cnt {
+        let len = read_u64(&mut pos) as usize;
+        let mut h = nssa_mix(0x243f6a8885a308d3u64, len as u64);
+        for &b in &wire[pos..pos + len] {
+            h = nssa_mix(h, u64::from(b));
+        }
+        pos += len;
+        sh.push(h);
+    }
+    let mut nh = Vec::with_capacity(n_cnt);
+    for _ in 0..n_cnt {
+        let tag = wire[pos];
+        pos += 1;
+        let par = read_u64(&mut pos) as usize;
+        let pnh = if par == 0 { 0x13198a2e03707344u64 } else { nh[par - 1] };
+        let h = if tag == 1 {
+            let si = read_u64(&mut pos) as usize;
+            nssa_mix(nssa_mix(nssa_mix(0x5a5a0001u64, pnh), 1), sh[si])
+        } else {
+            let v = read_u64(&mut pos);
+            nssa_mix(nssa_mix(nssa_mix(0x5a5a0002u64, pnh), 2), v)
+        };
+        nh.push(h);
+    }
+    let mut lh = Vec::with_capacity(l_cnt);
+    let get_lh = |lh: &[u64], id: usize| if id == 0 { 0x452821e638d01377u64 } else { lh[id - 1] };
+    for _ in 0..l_cnt {
+        let tag = wire[pos];
+        pos += 1;
+        let a = read_u64(&mut pos) as usize;
+        let h = match tag {
+            1 => nssa_mix(0x5b5b0001u64, get_lh(&lh, a)),
+            2 => {
+                let b = read_u64(&mut pos) as usize;
+                nssa_mix(nssa_mix(0x5b5b0002u64, get_lh(&lh, a)), get_lh(&lh, b))
+            }
+            3 => {
+                let b = read_u64(&mut pos) as usize;
+                nssa_mix(nssa_mix(0x5b5b0003u64, get_lh(&lh, a)), get_lh(&lh, b))
+            }
+            4 => nssa_mix(0x5b5b0004u64, nh[a - 1]),
+            _ => unreachable!(),
+        };
+        lh.push(h);
+    }
+    let mut eh = Vec::with_capacity(e_cnt);
+    for _ in 0..e_cnt {
+        let tag = wire[pos];
+        pos += 1;
+        let h = match tag {
+            0 => nssa_mix(0x5c5c0000u64, read_u64(&mut pos)),
+            1 => nssa_mix(0x5c5c0001u64, get_lh(&lh, read_u64(&mut pos) as usize)),
+            2 => {
+                let nm = read_u64(&mut pos) as usize;
+                let ulen = read_u64(&mut pos) as usize;
+                let mut h = nssa_mix(nssa_mix(0x5c5c0002u64, nh[nm - 1]), ulen as u64);
+                for _ in 0..ulen {
+                    h = nssa_mix(h, get_lh(&lh, read_u64(&mut pos) as usize));
+                }
+                h
+            }
+            3 => {
+                let f = read_u64(&mut pos) as usize;
+                let a = read_u64(&mut pos) as usize;
+                nssa_mix(nssa_mix(0x5c5c0003u64, eh[f]), eh[a])
+            }
+            4 | 5 => {
+                let _bn = read_u64(&mut pos);
+                let bi = u64::from(wire[pos]);
+                pos += 1;
+                let ty = read_u64(&mut pos) as usize;
+                let bd = read_u64(&mut pos) as usize;
+                let seed = if tag == 4 { 0x5c5c0004u64 } else { 0x5c5c0005u64 };
+                nssa_mix(nssa_mix(nssa_mix(seed, bi), eh[ty]), eh[bd])
+            }
+            6 => {
+                let _dn = read_u64(&mut pos);
+                let nd = u64::from(wire[pos]);
+                pos += 1;
+                let ty = read_u64(&mut pos) as usize;
+                let vl = read_u64(&mut pos) as usize;
+                let bd = read_u64(&mut pos) as usize;
+                nssa_mix(nssa_mix(nssa_mix(nssa_mix(0x5c5c0006u64, nd), eh[ty]), eh[vl]), eh[bd])
+            }
+            7 => nssa_mix(0x5c5c0007u64, sh[read_u64(&mut pos) as usize]),
+            8 => nssa_mix(0x5c5c0008u64, sh[read_u64(&mut pos) as usize]),
+            9 => {
+                let tn = read_u64(&mut pos) as usize;
+                let pi = read_u64(&mut pos);
+                let st = read_u64(&mut pos) as usize;
+                nssa_mix(nssa_mix(nssa_mix(0x5c5c0009u64, nh[tn - 1]), pi), eh[st])
+            }
+            _ => unreachable!(),
+        };
+        eh.push(h);
+    }
+    let mut last_thm = 0u64;
+    for _ in 0..d_cnt {
+        let kt = wire[pos];
+        pos += 1;
+        let _nm = read_u64(&mut pos);
+        let lplen = read_u64(&mut pos) as usize;
+        for _ in 0..lplen {
+            let _ = read_u64(&mut pos);
+        }
+        let tye = read_u64(&mut pos) as usize;
+        match kt {
+            0 => {}
+            1 => {
+                let _v = read_u64(&mut pos);
+                let hb = wire[pos];
+                pos += 1;
+                if hb == 2 {
+                    let _ = read_u64(&mut pos);
+                }
+            }
+            2 | 3 => {
+                let _v = read_u64(&mut pos);
+                if kt == 2 && lplen == 0 {
+                    last_thm = if eh[tye] == 0 { 1 } else { eh[tye] };
+                }
+            }
+            _ => unreachable!(),
+        }
+    }
+    last_thm
+}
+
 #[test]
 fn three_way_differential_parity_zen5_prot_none() {
     let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -1343,15 +1518,20 @@ fn three_way_differential_parity_zen5_prot_none() {
     // 1. Compile BOTH self-hosted .nssa admitter kernels with noble-lower shared_ra!
     let npkg_nssa = fs::read_to_string(crate_dir.join("admitter_npkg_v3.nssa"))
         .expect("read admitter_npkg_v3.nssa");
-    let nld1_nssa = fs::read_to_string(crate_dir.join("admitter_nld1_check.nssa"))
-        .expect("read admitter_nld1_check.nssa");
+    let nld1_nssa = fs::read_to_string(crate_dir.join("admitter_nld1_cic_full.nssa"))
+        .expect("read admitter_nld1_cic_full.nssa");
 
     let npkg_art = compile_store_world_ssa_with_shared_ra(&npkg_nssa, RegAllocPolicy::OptimizedLeaf)
         .expect("compile admitter_npkg_v3.nssa via shared_ra");
     let nld1_art = compile_store_world_ssa_with_shared_ra(&nld1_nssa, RegAllocPolicy::OptimizedLeaf)
-        .expect("compile admitter_nld1_check.nssa via shared_ra");
+        .expect("compile admitter_nld1_cic_full.nssa via shared_ra");
     assert!(!npkg_art.lowered.text_bytes.is_empty());
     assert!(!nld1_art.lowered.text_bytes.is_empty());
+    assert!(
+        nld1_art.lowered.text_bytes.len() <= 16_384,
+        "admitter_nld1_cic_full.nssa compiled x86-64 size {} B exceeds 16 KiB (16384 B) ceiling!",
+        nld1_art.lowered.text_bytes.len()
+    );
 
     // 2. Build >= 245 differential parity vectors!
     let valid_nld1 = build_valid_nld1("thm_ok");
@@ -1895,6 +2075,95 @@ fn three_way_differential_parity_zen5_prot_none() {
             add_nld1_neg(format!("nld1_forged_{fname}"), seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 4, 4, 0, 2, &pf));
         }
 
+        // Forged Quot.sound (direct + Succ(u) spoof), Classical.choice Succ(u) spoof, duplicate decl
+        // — all MUST be rejected fail-closed by BOTH Rust AND compiled admitter_nld1_cic_full.nssa!
+        for use_succ_spoof in [false, true] {
+            let mut p = Vec::new();
+            for s in ["Quot", "sound", "u", "Eq", "True", "False", "P", "p", "thm_qs"] {
+                push_var_u32(&mut p, s.len() as u32);
+                p.extend_from_slice(s.as_bytes());
+            }
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 1: Quot
+            p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 2: Quot.sound
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 3: u
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: Eq
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 4); // 5: True
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: False
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 6); // 7: P
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 7); // 8: p
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 8); // 9: thm_qs
+            p.push(4); push_var_u32(&mut p, 3); // lvl 1: Param(u)
+            p.push(1); push_var_u32(&mut p, 1); // lvl 2: Succ(Param(u))
+            let ul = if use_succ_spoof { 2u32 } else { 1u32 };
+            p.push(1); push_var_u32(&mut p, 0); // 0: Sort 0
+            p.push(1); push_var_u32(&mut p, ul); // 1: Sort ul
+            p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 1); push_var_u32(&mut p, ul); // 2: Eq.{ul}
+            p.push(2); push_var_u32(&mut p, 5); push_var_u32(&mut p, 0); // 3: True
+            p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 0); // 4: False
+            p.push(3); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 5
+            p.push(3); push_var_u32(&mut p, 5); push_var_u32(&mut p, 3); // 6
+            p.push(3); push_var_u32(&mut p, 6); push_var_u32(&mut p, 4); // 7
+            p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 7); // 8
+            p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 8); // 9
+            p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 9); // 10
+            p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 10); // 11
+            p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 11); // 12
+            p.push(2); push_var_u32(&mut p, 7); push_var_u32(&mut p, 0); // 13: P
+            p.push(2); push_var_u32(&mut p, 8); push_var_u32(&mut p, 0); // 14: p
+            p.push(0); push_var_u32(&mut p, 2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 3); push_var_u32(&mut p, 12);
+            p.push(2); push_var_u32(&mut p, 9); push_var_u32(&mut p, 0); push_var_u32(&mut p, 13); push_var_u32(&mut p, 14);
+            add_nld1_neg(
+                format!("nld1_forged_quot_sound_spoof_{use_succ_spoof}"),
+                seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 9, 9, 2, 15, &p),
+            );
+        }
+        // Classical.choice Succ(lp) spoof
+        {
+            let mut p = Vec::new();
+            for s in ["Classical", "choice", "u", "Nonempty", "P", "p", "thm_cc"] {
+                push_var_u32(&mut p, s.len() as u32);
+                p.extend_from_slice(s.as_bytes());
+            }
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 1: u
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 2: Classical
+            p.push(1); push_var_u32(&mut p, 2); push_var_u32(&mut p, 1); // 3: Classical.choice
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: Nonempty
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 4); // 5: P
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: p
+            p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 6); // 7: thm_cc
+            p.push(1); push_var_u32(&mut p, 0); // lvl 1: Succ(0)
+            p.push(1); push_var_u32(&mut p, 1); // lvl 2: Succ(1) (a == 1 == lp!)
+            p.push(1); push_var_u32(&mut p, 2); // 0: Sort(Succ(1))
+            p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 1: Nonempty.{Succ(1)}
+            p.push(0); push_var_u32(&mut p, 0); // 2: BVar 0
+            p.push(0); push_var_u32(&mut p, 1); // 3: BVar 1
+            p.push(3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 4
+            p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 4); push_var_u32(&mut p, 3); // 5
+            p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6
+            p.push(2); push_var_u32(&mut p, 5); push_var_u32(&mut p, 0); // 7: P
+            p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 0); // 8: p
+            p.push(0); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 6);
+            p.push(2); push_var_u32(&mut p, 7); push_var_u32(&mut p, 0); push_var_u32(&mut p, 7); push_var_u32(&mut p, 8);
+            add_nld1_neg(
+                "nld1_forged_choice_succ_spoof".into(),
+                seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 7, 7, 2, 9, &p),
+            );
+        }
+        // Duplicate declaration name -> rejected by Rust (-duplicate), Stage0, AND admitter_nld1_cic_full (-80)!
+        {
+            let mut p = Vec::new();
+            for s in ["P", "p", "thm_dup"] { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+            for idx in 0..3u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+            p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // 0: P
+            p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 1: p
+            p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1);
+            p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1);
+            add_nld1_neg(
+                "nld1_duplicate_decl".into(),
+                seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 3, 3, 0, 2, &p),
+            );
+        }
+
         // Valid canonical propext + Classical.choice + Quot.sound + mono Thm -> accepted by Rust axiom checker, .nssa, AND Stage0!
         let canon_with_thm = build_canonical_three_axioms_with_thm_nld1();
         let dec_c = decode_nld1_wire(&canon_with_thm).expect("decode canonical 3 axioms + thm");
@@ -1908,16 +2177,33 @@ fn three_way_differential_parity_zen5_prot_none() {
         });
     }
 
-    assert!(cases.len() >= 245, "need >= 245 parity cases, got {}", cases.len());
+    assert!(cases.len() >= 266, "need >= 266 4-way DDC parity cases, got {}", cases.len());
+
+    // Build explicit consumer-supplied statement-binding test vectors for admitter_nld1_cic_full.nssa:
+    // (wire, expected_stmt_digest, want_rc)
+    let valid_canon_3ax = build_canonical_three_axioms_with_thm_nld1();
+    let d_valid = compute_nssa_nld1_thm_stmt_digest(&valid_nld1);
+    let d_canon3 = compute_nssa_nld1_thm_stmt_digest(&valid_canon_3ax);
+    assert_ne!(d_valid, 0);
+    assert_ne!(d_canon3, 0);
+    let stmt_pin_cases: Vec<(&str, Vec<u8>, u64, i64)> = vec![
+        ("stmt_match_valid_thm", valid_nld1.clone(), d_valid, 0),
+        ("stmt_mismatch_flip_bit0", valid_nld1.clone(), d_valid ^ 1, -87),
+        ("stmt_mismatch_flip_bit63", valid_nld1.clone(), d_valid ^ (1u64 << 63), -87),
+        ("stmt_match_canon_3ax_thm", valid_canon_3ax.clone(), d_canon3, 0),
+        ("stmt_mismatch_canon_3ax_thm", valid_canon_3ax.clone(), d_canon3 ^ 0x55, -87),
+    ];
 
     // 3. Serialize binary test-vector stream + both compiled x86_64 machine-code blobs into a temp dir,
-    //    compile & run the AMD Zen 5 PROT_NONE + Stage0 C89 3-way harness!
-    let tmp_dir = std::env::temp_dir().join(format!("noble-v2-self-parity-{}", std::process::id()));
+    //    compile & run TWO independent C-compiler harnesses (Clang + GCC) for 4-way bit-identical DDC parity!
+    let tmp_dir = std::env::temp_dir().join(format!("noble-v3-ddc-parity-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
     fs::create_dir_all(&tmp_dir).expect("create tmp dir");
 
     let npkg_bin_path = tmp_dir.join("admitter_npkg_v3.bin");
-    let nld1_bin_path = tmp_dir.join("admitter_nld1_check.bin");
+    let nld1_bin_path = tmp_dir.join("admitter_nld1_cic_full.bin");
     let vec_path = tmp_dir.join("parity_vectors.bin");
+    let stmt_vec_path = tmp_dir.join("stmt_pin_vectors.bin");
     fs::write(&npkg_bin_path, &npkg_art.lowered.text_bytes).expect("write npkg x86");
     fs::write(&nld1_bin_path, &nld1_art.lowered.text_bytes).expect("write nld1 x86");
 
@@ -1932,6 +2218,16 @@ fn three_way_differential_parity_zen5_prot_none() {
         vec_buf.extend_from_slice(&c.bytes);
     }
     fs::write(&vec_path, &vec_buf).expect("write vectors");
+
+    let mut sbuf = Vec::new();
+    sbuf.extend_from_slice(&(stmt_pin_cases.len() as u32).to_le_bytes());
+    for &(_, ref wire, digest, want_rc) in &stmt_pin_cases {
+        sbuf.extend_from_slice(&digest.to_le_bytes());
+        sbuf.extend_from_slice(&want_rc.to_le_bytes());
+        sbuf.extend_from_slice(&(wire.len() as u32).to_le_bytes());
+        sbuf.extend_from_slice(wire);
+    }
+    fs::write(&stmt_vec_path, &sbuf).expect("write stmt vectors");
 
     let harness_c = r#"
 #define _GNU_SOURCE
@@ -2010,7 +2306,7 @@ static const uint8_t DEV_CI_B3[32] = {
 };
 
 int main(int argc, char** argv) {
-    if (argc != 4) return 2;
+    if (argc != 6) return 2;
     size_t sz1 = 0, sz2 = 0;
     nssa_fn_t fn_npkg = (nssa_fn_t)map_rx_code(argv[1], &sz1);
     nssa_fn_t fn_nld1 = (nssa_fn_t)map_rx_code(argv[2], &sz2);
@@ -2024,7 +2320,16 @@ int main(int argc, char** argv) {
     if (!vbuf || (long)fread(vbuf, 1, (size_t)flen, f) != flen) return 2;
     fclose(f);
 
-    /* Allocate PROT_NONE-bracketed 64 KiB input region and 4 KiB output region */
+    FILE* sf = fopen(argv[4], "rb");
+    if (!sf) { perror(argv[4]); return 2; }
+    fseek(sf, 0, SEEK_END);
+    long sflen = ftell(sf);
+    fseek(sf, 0, SEEK_SET);
+    uint8_t* sbuf = malloc((size_t)sflen);
+    if (!sbuf || (long)fread(sbuf, 1, (size_t)sflen, sf) != sflen) return 2;
+    fclose(sf);
+
+    /* Allocate PROT_NONE-bracketed 64 KiB input region and 16 KiB output region */
     size_t page = (size_t)sysconf(_SC_PAGESIZE);
     size_t in_data_sz = 65536;
     uint8_t* in_map = mmap(NULL, page + in_data_sz + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -2033,16 +2338,19 @@ int main(int argc, char** argv) {
     if (mprotect(in_map + page + in_data_sz, page, PROT_NONE) != 0) return 2;
     uint8_t* in_base = in_map + page;
 
-    uint8_t* out_map = mmap(NULL, page + page + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    size_t out_data_sz = 16384;
+    uint8_t* out_map = mmap(NULL, page + out_data_sz + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (out_map == MAP_FAILED) return 2;
     if (mprotect(out_map, page, PROT_NONE) != 0) return 2;
-    if (mprotect(out_map + page + page, page, PROT_NONE) != 0) return 2;
+    if (mprotect(out_map + page + out_data_sz, page, PROT_NONE) != 0) return 2;
     uint8_t* out_base = out_map + page;
 
     uint32_t count = 0;
     memcpy(&count, vbuf, 4);
+    uint8_t* verdicts = calloc(count, 1);
+    if (!verdicts) return 2;
     uint32_t mismatches = 0, abi_errs = 0, npkg_cases = 0, nld1_cases = 0, total_hw_calls = 0;
-    const uint32_t PASSES = 21; /* 21 * 245 = 5,145 live Zen 5 PROT_NONE hardware calls */
+    const uint32_t PASSES = 20; /* 20 * >=270 = >= 5,400 live Zen 5 PROT_NONE hardware calls */
 
     for (uint32_t pass = 0; pass < PASSES; pass++) {
     size_t pos = 4;
@@ -2059,7 +2367,8 @@ int main(int argc, char** argv) {
         /* Alternate flush against LO guard page and HI PROT_NONE guard page every pass! */
         uint8_t* placed = ((idx + pass) & 1u) ? (in_base + in_data_sz - blen) : in_base;
         if (blen > 0) memcpy(placed, data, blen);
-        memset(out_base, 0, page);
+        /* Poison scratch with 0xCC on odd passes to prove zero dependence on zero-init! */
+        memset(out_base, (pass & 1u) ? 0xCC : 0x00, out_data_sz);
         if (dev_key) memcpy(out_base + 32, DEV_CI_B3, 32);
 
         int abi_err = 0;
@@ -2075,6 +2384,7 @@ int main(int argc, char** argv) {
                 int s0_rc = s0_verify_npkg_structural(data, blen, 1, &view);
                 if (s0_rc == S0_OK && dev_key) s0_rc = S0_ERR_DEV_KEY_FORBIDDEN;
                 s0_ok = (s0_rc == S0_OK) ? 1 : 0;
+                verdicts[idx] = (uint8_t)((s0_ok ? 1 : 0) | ((nssa_rc == 0) ? 2 : 0));
             } else {
                 s0_ok = (int)rust_ok;
             }
@@ -2089,6 +2399,7 @@ int main(int argc, char** argv) {
                 int s0_rc = s0_verify_nld1(data, blen, &pol, &g_arena, &sum);
                 if (s0_rc == S0_OK && sum.thm_count == 0) s0_rc = S0_ERR_NPKG_V3_MISSING_PROOF;
                 s0_ok = (s0_rc == S0_OK) ? 1 : 0;
+                verdicts[idx] = (uint8_t)((s0_ok ? 1 : 0) | ((nssa_rc == 0) ? 2 : 0));
             } else {
                 s0_ok = (int)rust_ok;
             }
@@ -2114,64 +2425,180 @@ int main(int argc, char** argv) {
     }
     }
 
-    printf("THREE_WAY_PARITY_PASSED unique_cases=%u npkg=%u nld1=%u zen5_prot_none_calls=%u mismatches=%u abi_errs=%u\n",
-           count, npkg_cases, nld1_cases, total_hw_calls, mismatches, abi_errs);
+    /* Run explicit consumer-supplied statement-digest match & mismatch checks on Zen 5 PROT_NONE */
+    uint32_t scount = 0;
+    memcpy(&scount, sbuf, 4);
+    size_t spos = 4;
+    for (uint32_t i = 0; i < scount; i++) {
+        uint64_t exp_digest = 0;
+        int64_t want_rc = 0;
+        uint32_t blen = 0;
+        memcpy(&exp_digest, sbuf + spos, 8);
+        memcpy(&want_rc, sbuf + spos + 8, 8);
+        memcpy(&blen, sbuf + spos + 16, 4);
+        spos += 20;
+        const uint8_t* data = sbuf + spos;
+        spos += blen;
+
+        uint8_t* placed = (i & 1u) ? (in_base + in_data_sz - blen) : in_base;
+        memcpy(placed, data, blen);
+        memset(out_base, 0x5A, out_data_sz);
+        int abi_err = 0;
+        total_hw_calls++;
+        int64_t rc = call_nssa_checked(fn_nld1, placed, out_base, (uint64_t)blen, exp_digest, &abi_err);
+        uint64_t got_digest = 0;
+        memcpy(&got_digest, out_base + 24, 8);
+        if (abi_err != 0) abi_errs++;
+        if (rc != want_rc) {
+            fprintf(stderr, "MISMATCH[stmt-pin] idx=%u want_rc=%lld got_rc=%lld exp_digest=%016llx got_digest=%016llx\n",
+                    i, (long long)want_rc, (long long)rc, (unsigned long long)exp_digest, (unsigned long long)got_digest);
+            mismatches++;
+        }
+        if (want_rc == 0 && got_digest != exp_digest) {
+            fprintf(stderr, "MISMATCH[stmt-out] idx=%u exp=%016llx got=%016llx\n",
+                    i, (unsigned long long)exp_digest, (unsigned long long)got_digest);
+            mismatches++;
+        }
+    }
+
+    FILE* vf = fopen(argv[5], "wb");
+    if (!vf || fwrite(verdicts, 1, count, vf) != count) return 2;
+    fclose(vf);
+
+    printf("FOUR_WAY_DDC_PARITY_PASSED unique_cases=%u npkg=%u nld1=%u stmt_pin=%u zen5_prot_none_calls=%u mismatches=%u abi_errs=%u\n",
+           count, npkg_cases, nld1_cases, scount, total_hw_calls, mismatches, abi_errs);
+    free(verdicts);
+    free(sbuf);
     free(vbuf);
     return (mismatches == 0 && abi_errs == 0) ? 0 : 1;
 }
 "#;
 
-    let harness_c_path = tmp_dir.join("zen5_3way_harness.c");
-    let harness_bin = tmp_dir.join("zen5_3way_harness");
+    let harness_c_path = tmp_dir.join("zen5_4way_ddc_harness.c");
     fs::write(&harness_c_path, harness_c).expect("write harness.c");
 
-    let cc = std::env::var("NOBLE_HOST_CC").unwrap_or_else(|_| {
-        let wrapped = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
-        if PathBuf::from(wrapped).exists() {
-            wrapped.to_string()
-        } else {
-            "gcc".to_string()
-        }
-    });
+    let clang_bin = std::env::var("NOBLE_CLANG")
+        .or_else(|_| std::env::var("NOBLE_HOST_CC"))
+        .unwrap_or_else(|_| "clang".to_string());
+    let gcc_bin = std::env::var("NOBLE_GCC").unwrap_or_else(|_| "gcc".to_string());
+    let nm_bin = std::env::var("NOBLE_NM").unwrap_or_else(|_| "nm".to_string());
+
+    // Confirm two genuinely distinct C compilers (Clang + GCC)
+    let clang_ver = Command::new(&clang_bin).arg("--version").output().expect("clang --version");
+    assert!(clang_ver.status.success(), "clang --version failed for `{clang_bin}`");
+    let clang_ver_str = String::from_utf8_lossy(&clang_ver.stdout);
+    assert!(
+        clang_ver_str.to_ascii_lowercase().contains("clang"),
+        "NOBLE_CLANG `{clang_bin}` is not clang: {clang_ver_str}"
+    );
+    let gcc_ver = Command::new(&gcc_bin).arg("--version").output().expect("gcc --version");
+    assert!(gcc_ver.status.success(), "gcc --version failed for `{gcc_bin}`");
+    let gcc_ver_str = String::from_utf8_lossy(&gcc_ver.stdout);
+    assert!(
+        gcc_ver_str.to_ascii_lowercase().contains("gcc")
+            && !gcc_ver_str.to_ascii_lowercase().contains("clang"),
+        "NOBLE_GCC `{gcc_bin}` is not GNU GCC: {gcc_ver_str}"
+    );
+
     let stage0_dir = root.join("tools/noble-stage0-check");
-    let compile_out = Command::new(&cc)
-        .arg("-O2")
-        .arg("-DSTAGE0_NO_MAIN")
-        .arg(format!("-I{}", stage0_dir.display()))
-        .arg(&harness_c_path)
-        .arg(stage0_dir.join("nld1_stage0_check.c"))
-        .arg("-o")
-        .arg(&harness_bin)
-        .output()
-        .expect("invoke C compiler for Zen 5 3-way harness");
-    assert!(
-        compile_out.status.success(),
-        "C harness compile failed:\n{}",
-        String::from_utf8_lossy(&compile_out.stderr)
+    let stage0_c = stage0_dir.join("nld1_stage0_check.c");
+
+    // 2-Compiler Freestanding ISO C89 DDC object check (0 undefined symbols on BOTH clang AND gcc!)
+    for (tag, cc) in [("clang", &clang_bin), ("gcc", &gcc_bin)] {
+        let obj_path = tmp_dir.join(format!("core_{tag}.o"));
+        let obj_out = Command::new(cc)
+            .env("NIX_HARDENING_ENABLE", "")
+            .args([
+                "-std=c89",
+                "-pedantic-errors",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-ffreestanding",
+                "-fno-builtin",
+                "-fno-stack-protector",
+                "-DSTAGE0_FREESTANDING",
+                "-c",
+            ])
+            .arg(&stage0_c)
+            .arg("-o")
+            .arg(&obj_path)
+            .output()
+            .expect("compile freestanding Stage0 object");
+        assert!(
+            obj_out.status.success(),
+            "freestanding Stage0 C89 compile failed for {tag} ({cc}):\n{}",
+            String::from_utf8_lossy(&obj_out.stderr)
+        );
+        let nm_out = Command::new(&nm_bin)
+            .args(["-u"])
+            .arg(&obj_path)
+            .output()
+            .expect("run nm -u");
+        assert!(nm_out.status.success(), "nm -u failed for {tag}");
+        let undef = String::from_utf8_lossy(&nm_out.stdout);
+        assert!(
+            undef.trim().is_empty(),
+            "freestanding core_{tag}.o has undefined symbols:\n{undef}"
+        );
+    }
+
+    // Compile & run BOTH Clang-compiled AND GCC-compiled 4-way DDC parity harnesses!
+    let mut compiler_verdicts: Vec<(String, Vec<u8>, String)> = Vec::new();
+    for (tag, cc) in [("clang", &clang_bin), ("gcc", &gcc_bin)] {
+        let harness_bin = tmp_dir.join(format!("zen5_4way_ddc_{tag}"));
+        let verdicts_path = tmp_dir.join(format!("verdicts_{tag}.bin"));
+        let compile_out = Command::new(cc)
+            .args(["-O2", "-DSTAGE0_NO_MAIN"])
+            .arg(format!("-I{}", stage0_dir.display()))
+            .arg(&harness_c_path)
+            .arg(&stage0_c)
+            .arg("-o")
+            .arg(&harness_bin)
+            .output()
+            .expect("compile Zen 5 4-way DDC harness");
+        assert!(
+            compile_out.status.success(),
+            "C harness compile failed for {tag} ({cc}):\n{}",
+            String::from_utf8_lossy(&compile_out.stderr)
+        );
+
+        let run_out = Command::new(&harness_bin)
+            .arg(&npkg_bin_path)
+            .arg(&nld1_bin_path)
+            .arg(&vec_path)
+            .arg(&stmt_vec_path)
+            .arg(&verdicts_path)
+            .output()
+            .expect("execute Zen 5 PROT_NONE 4-way DDC harness");
+        let stdout = String::from_utf8_lossy(&run_out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&run_out.stderr).into_owned();
+        assert!(
+            run_out.status.success(),
+            "4-way DDC parity harness ({tag}) failed!\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        assert!(
+            stdout.contains("FOUR_WAY_DDC_PARITY_PASSED")
+                && stdout.contains("mismatches=0 abi_errs=0"),
+            "unexpected harness ({tag}) output:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        let vbytes = fs::read(&verdicts_path).expect("read verdicts");
+        assert_eq!(vbytes.len(), cases.len());
+        compiler_verdicts.push((tag.to_string(), vbytes, stdout));
+    }
+
+    // Assert BIT-IDENTICAL verdicts between Clang-compiled Stage0 and GCC-compiled Stage0!
+    assert_eq!(
+        compiler_verdicts[0].1, compiler_verdicts[1].1,
+        "DDC DIVERGENCE: clang-compiled Stage0 and gcc-compiled Stage0 produced different verdicts!"
     );
 
-    let run_out = Command::new(&harness_bin)
-        .arg(&npkg_bin_path)
-        .arg(&nld1_bin_path)
-        .arg(&vec_path)
-        .output()
-        .expect("execute Zen 5 PROT_NONE 3-way harness");
-    let stdout = String::from_utf8_lossy(&run_out.stdout);
-    let stderr = String::from_utf8_lossy(&run_out.stderr);
     let _ = fs::remove_dir_all(&tmp_dir);
-
-    assert!(
-        run_out.status.success(),
-        "3-way parity harness failed!\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains("THREE_WAY_PARITY_PASSED") && stdout.contains("mismatches=0 abi_errs=0"),
-        "unexpected harness output:\nstdout: {stdout}\nstderr: {stderr}"
-    );
     eprintln!(
-        "ZEN5_3WAY_PARITY npkg_x86_bytes={} nld1_x86_bytes={} {}",
+        "ZEN5_4WAY_DDC_PARITY npkg_x86_bytes={} nld1_cic_full_x86_bytes={} clang_line=\"{}\" gcc_line=\"{}\"",
         npkg_art.lowered.text_bytes.len(),
         nld1_art.lowered.text_bytes.len(),
-        stdout.trim()
+        compiler_verdicts[0].2.trim(),
+        compiler_verdicts[1].2.trim(),
     );
 }

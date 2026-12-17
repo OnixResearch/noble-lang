@@ -1242,7 +1242,7 @@ int s0_verify_lms_wire(
         s0_memcpy(zs[i], tmp, 32u);
     }
 
-    s0_lmots_derive_kc(pk.tree_i, q_be, zs, kc);
+    s0_lmots_derive_kc(pk.tree_i, q_be, (const s0_u8 (*)[32])zs, kc);
     node_num = pk.max_leaves + hdr.q;
     s0_lms_leaf_hash(pk.tree_i, pk.max_leaves, hdr.q, kc, cur);
 

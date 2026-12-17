@@ -72,11 +72,19 @@ name = "noble-pcc-elf-core"
 version = "0.1.0"
 
 [[package]]
+name = "noble-pcc-self"
+version = "0.1.0"
+dependencies = [
+ "noble-pcc-elf-core",
+]
+
+[[package]]
 name = "noble-verify-abi"
 version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-elf-core",
+ "noble-pcc-self",
  "noble-verify-core",
 ]
 

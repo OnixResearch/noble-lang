@@ -329,7 +329,7 @@ static void test_build_lms_tree(
                 }
                 memcpy(zs[i], tmp, 32u);
             }
-            s0_lmots_derive_kc(tree_i, q_be, zs, kc);
+            s0_lmots_derive_kc(tree_i, q_be, (const s0_u8 (*)[32])zs, kc);
         } else {
             s0_u8 tag[52];
             memcpy(tag, tree_i, 16u);
@@ -375,7 +375,7 @@ static void test_build_full_lms_h5_tree(
             }
             memcpy(zs[i], tmp, 32u);
         }
-        s0_lmots_derive_kc(tree_i, q_be, zs, kc);
+        s0_lmots_derive_kc(tree_i, q_be, (const s0_u8 (*)[32])zs, kc);
         s0_lms_leaf_hash(tree_i, S0_LMS_H5_MAX_LEAVES, q, kc, g_tree_nodes[S0_LMS_H5_MAX_LEAVES + q]);
     }
     for (r = S0_LMS_H5_MAX_LEAVES - 1u; r >= 1u; r--) {

@@ -12,10 +12,18 @@
 //! `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, and `wasm32-unknown-none` backed
 //! directly by Verus-verified `noble-pcc-elf-core` + pure `#![no_std]` BLAKE3.
 
+pub mod admit_minimal_bridge;
 pub mod baremetal_npkg;
 #[cfg(feature = "std")]
 mod manifest_elf;
 pub mod stdlib_cabi;
+
+pub use admit_minimal_bridge::{
+    decode_minimal_base_checkpoint_wire, encode_minimal_base_checkpoint_wire,
+    noble_verify_abi_admit_npkg_v3_minimal, NobleMinimalAdmitOut, NobleMinimalExpectedStmtDesc,
+    NOBLE_MINIMAL_AUTH_HSS_L2_V3, NOBLE_MINIMAL_AUTH_KEYLESS_PINNED_SPEC,
+    NOBLE_MINIMAL_AUTH_LMS_V3,
+};
 
 use core::ffi::c_char;
 use core::mem::size_of;

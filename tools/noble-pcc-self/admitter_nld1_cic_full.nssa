@@ -1,0 +1,1690 @@
+// Self-Hosted Pure Noble SSA (.nssa) Full `NLD1` CIC, Axiom-Shape & Statement-Binding Admitter
+//
+// System V AMD64 C ABI:
+//   int64_t noble_admit_nld1_cic_full(const uint8_t *wire, uint8_t *out,
+//                                     uint64_t wire_len, uint64_t expected_stmt_digest);
+//
+// Inputs:
+//   %wire                 : readable [0, %wire_len), <= 65536 B
+//   %out                  : writable 16384 B (16 KiB) scratch + telemetry buffer:
+//                           [0..8)       = delta_decl_count
+//                           [8..16)      = monomorphic Thm root count
+//                           [16..24)     = permitted axiom count
+//                           [24..32)     = matched (or last) monomorphic Thm structural stmt digest
+//                           [32..40)     = expr_table_len
+//                           [64..320)    = str_flags[256] (bit0=canonical_nat, bit1=valid_seg)
+//                           [320..576)   = name_flags[256] (bit0=forbidden native const)
+//                           [576..1088)  = lvl_desc[256] (u16: (ltag<<12) | (a & 0xfff))
+//                           [1088..2048) = expr_top[240] (u32: etag | (aux<<8) | (c0<<16))
+//                           [2048..4096) = str_hash[256] (u64); reused for seen_decl_nh[256] in decl phase
+//                           [4096..6144) = name_hash[256] (u64)
+//                           [6144..8192) = lvl_hash[256] (u64)
+//                           [8192..16384)= expr_hash[1024] (u64)
+//   %wire_len             : exact byte length of NLD1 wire buffer
+//   %expected_stmt_digest : optional consumer-supplied 64-bit canonical structural statement digest
+//                           (0 = skip digest pin; non-zero = require monomorphic Thm type_expr match)
+//
+// Return codes (0 = ACCEPT, negative = fail-closed denial matching Stage0 C89 & Rust codes):
+//    0  : ACCEPT
+//   -49 : E_MISSING_MONO_THM_ROOT
+//   -70 : E_NLD1_WIRE_TOO_LARGE
+//   -71 : E_NLD1_TRUNCATED
+//   -72 : E_NLD1_BAD_MAGIC
+//   -73 : E_NLD1_UNSUPPORTED_VERSION
+//   -74 : E_NLD1_INVALID_FLAGS
+//   -76 : E_NLD1_LIMIT_EXCEEDED
+//   -77 : E_NLD1_INVALID_TAG (non-canonical / unterminated LEB128 / invalid tag / unverified Ind/Ctor/Rec/Quot)
+//   -79 : E_NLD1_INVALID_INDEX (out-of-bounds or forward/cyclic DAG reference)
+//   -80 : E_NLD1_DUPLICATE_DECL
+//   -83 : E_NLD1_FORBIDDEN_AXIOM (sorryAx, Lean.ofReduceBool/Nat, Lean.trustCompiler, forged axiom / level spoof)
+//   -84 : E_NLD1_UNPINNED_NESTED (Ind num_nested != 0)
+//   -86 : E_NLD1_TRAILING_BYTES
+//   -87 : E_NLD1_STMT_DIGEST_MISMATCH
+@pre readable_slice 0 2 65536
+@pre writable_const 1 16384
+fn noble_admit_nld1_cic_full(buf.u8 %wire, buf.u8 %out, %wire_len: i64, %expected_stmt_digest: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c12 = const 12
+  %c15 = const 15
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c30 = const 30
+  %c32 = const 32
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c64 = const 64
+  %c96 = const 96
+  %c240 = const 240
+  %c256 = const 256
+  %c320 = const 320
+  %c576 = const 576
+  %c1024 = const 1024
+  %c1088 = const 1088
+  %c2048 = const 2048
+  %c4096 = const 4096
+  %c6144 = const 6144
+  %c8192 = const 8192
+  %c65536 = const 65536
+  %c131072 = const 131072
+  %max_base = const 500000
+  %magic_nld1 = const 0x31444c4e
+  %c0x20 = const 0x20
+  %c0x23 = const 0x23
+  %c0x2e = const 0x2e
+  %c0x30 = const 0x30
+  %c0x39 = const 0x39
+  %c0x7f = const 0x7f
+  %c0x80 = const 0x80
+  %c0xff = const 0xff
+  %c0xfff = const 0xfff
+  %lvl_param_hi = const 0x4000
+
+  // FNV-1a 64-bit prime and domain seeds
+  %fnv_p = const 0x100000001b3
+  %sh_seed = const 0x243f6a8885a308d3
+  %nh_anon = const 0x13198a2e03707344
+  %nh_str_s = const 0x5a5a0001
+  %nh_num_s = const 0x5a5a0002
+  %lh_zero = const 0x452821e638d01377
+  %lh_succ_s = const 0x5b5b0001
+  %lh_max_s = const 0x5b5b0002
+  %lh_imax_s = const 0x5b5b0003
+  %lh_param_s = const 0x5b5b0004
+  %eh_bvar_s = const 0x5c5c0000
+  %eh_sort_s = const 0x5c5c0001
+  %eh_const_s = const 0x5c5c0002
+  %eh_app_s = const 0x5c5c0003
+  %eh_lam_s = const 0x5c5c0004
+  %eh_pi_s = const 0x5c5c0005
+  %eh_let_s = const 0x5c5c0006
+  %eh_nat_s = const 0x5c5c0007
+  %eh_str_s = const 0x5c5c0008
+  %eh_proj_s = const 0x5c5c0009
+
+  // Precomputed canonical Lean 4.35 name & AST structural hash constants (FNV-1a 64-bit)
+  %nh_sorry_ax = const 0x0b03afef88c351be
+  %nh_of_reduce_bool = const 0x085e04498e3064cf
+  %nh_of_reduce_nat = const 0xd1355b947fe1c587
+  %nh_trust_compiler = const 0xe82d8e59e8f1630e
+  %nh_propext = const 0x3c3ffc9ade3384aa
+  %nh_classical_choice = const 0x2a463fd6c667c427
+  %nh_quot_sound = const 0x1184704faf27ac7f
+  %nh_eq = const 0x5e21b89b7a06ad79
+  %nh_nonempty = const 0xc4fdc22708927ee9
+  %nh_quot = const 0x30153288a0bf5046
+  %nh_quot_mk = const 0x7131d1d48e155a4d
+  %e_bv0 = const 0x5c00009cf0540000
+  %e_bv1 = const 0x5c00019cf05401b3
+  %e_bv2 = const 0x5c00029cf0540366
+  %e_bv3 = const 0x5c00039cf0540519
+  %e_bv4 = const 0x5c00049cf05406cc
+  %eh_propext = const 0x5017a8243b15727f
+  %e_r_ty = const 0x4ae5a48bace10a6d
+  %e_rab = const 0xc11e25f3e5ed05df
+
+  // State machine IDs (5 flat range buckets: 10..19, 20..29, 30..39, 40..59, 60..79)
+  %st_str_start = const 10
+  %st_str_len = const 11
+  %st_nm_start = const 20
+  %st_nm_par = const 21
+  %st_nm_str = const 22
+  %st_nm_num = const 23
+  %st_lv_start = const 30
+  %st_lv_a = const 31
+  %st_lv_b = const 32
+  %st_ex_start = const 40
+  %st_ex_bvar = const 41
+  %st_ex_sort = const 42
+  %st_ex_cnm = const 43
+  %st_ex_culen = const 44
+  %st_ex_cu = const 45
+  %st_ex_appf = const 46
+  %st_ex_appa = const 47
+  %st_ex_lfbn = const 48
+  %st_ex_lfty = const 49
+  %st_ex_lfbd = const 50
+  %st_ex_ltdn = const 51
+  %st_ex_ltty = const 52
+  %st_ex_ltvl = const 53
+  %st_ex_ltbd = const 54
+  %st_ex_lit = const 55
+  %st_ex_ptn = const 56
+  %st_ex_pidx = const 57
+  %st_ex_pst = const 58
+  %st_dl_start = const 60
+  %st_dl_nm = const 61
+  %st_dl_lplen = const 62
+  %st_dl_lp = const 63
+  %st_dl_ty = const 64
+  %st_dl_defv = const 65
+  %st_dl_defh = const 66
+  %st_dl_thmv = const 67
+  %st_dl_ind_np = const 68
+  %st_dl_ind_ni = const 69
+  %st_dl_ind_alen = const 70
+  %st_dl_ind_aitem = const 71
+  %st_dl_ind_clen = const 72
+  %st_dl_ind_citem = const 73
+  %st_dl_ind_flags = const 74
+  %st_dl_ind_nest = const 75
+
+  let mut %rc = 0
+  let mut %pos = 96
+  let mut %mono_thms = 0
+  let mut %axioms = 0
+  let mut %delta_cnt = 0
+  let mut %expr_cnt = 0
+  let mut %stmt_matched = 0
+  let mut %out_stmt_digest = 0
+
+  // 1. Wire size & 96-byte NLD1 header checks
+  %too_large = i64.ugt %wire_len, %c65536
+  if %too_large {
+    %e70 = const -70
+    %rc = copy %e70
+  } else {
+    %too_short = i64.ult %wire_len, %c96
+    if %too_short {
+      %e71 = const -71
+      %rc = copy %e71
+    }
+  }
+
+  %ok0 = i64.eq %rc, %c0
+  if %ok0 {
+    %mg = buf.load.u32 %wire, %c0
+    %ver = buf.load.u16 %wire, %c4
+    %fl = buf.load.u16 %wire, %c6
+    %base_cnt = buf.load.u32 %wire, %c40
+    %d_cnt = buf.load.u32 %wire, %c44
+    %s_cnt = buf.load.u32 %wire, %c48
+    %n_cnt = buf.load.u32 %wire, %c52
+    %l_cnt = buf.load.u32 %wire, %c56
+    %e_cnt = buf.load.u32 %wire, %c60
+    %delta_cnt = copy %d_cnt
+    %expr_cnt = copy %e_cnt
+
+    %bad_mg = i64.ne %mg, %magic_nld1
+    %bad_ver = i64.ne %ver, %c1
+    %bad_fl = i64.ne %fl, %c0
+    if %bad_mg {
+      %e72 = const -72
+      %rc = copy %e72
+    } else {
+      if %bad_ver {
+        %e73 = const -73
+        %rc = copy %e73
+      } else {
+        if %bad_fl {
+          %e74 = const -74
+          %rc = copy %e74
+        } else {
+          %lb = i64.ugt %base_cnt, %max_base
+          %ld = i64.ugt %d_cnt, %c256
+          %ls = i64.ugt %s_cnt, %c256
+          %ln = i64.ugt %n_cnt, %c256
+          %ll = i64.ugt %l_cnt, %c256
+          %le = i64.ugt %e_cnt, %c1024
+          %la = i64.or %lb, %ld
+          %lb2 = i64.or %ls, %ln
+          %lc = i64.or %ll, %le
+          %lab = i64.or %la, %lb2
+          %any_lim = i64.or %lab, %lc
+          if %any_lim {
+            %e76 = const -76
+            %rc = copy %e76
+          }
+        }
+      }
+    }
+
+    // 2. Unified bounded state machine with SINGLE shared canonical/terminated LEB128 decoder
+    %ok_sm = i64.eq %rc, %c0
+    if %ok_sm {
+      let mut %state = 10
+      let mut %need_var = 0
+      let mut %v_val = 0
+      let mut %idx = 0
+      let mut %sub_rem = 0
+      let mut %cur_tag = 0
+      let mut %cur_a = 0
+      let mut %cur_b = 0
+      let mut %cur_c = 0
+      let mut %cur_h = 0
+      let mut %dname_nh = 0
+      let mut %lplen = 0
+      let mut %lp0 = 0
+      let mut %tye = 0
+      let mut %done = 0
+
+      for %step in 0..%c131072 {
+        break_if %done
+        %rc_nz = i64.ne %rc, %c0
+        if %rc_nz {
+          %done = copy %c1
+        } else {
+          // Shared canonical + terminated LEB128 varint decoder (need_var: 1=u32, 2=u64)
+          %do_var = i64.ne %need_var, %c0
+          if %do_var {
+            %is_u64 = i64.eq %need_var, %c2
+            let mut %vmax = 5
+            let mut %lstep = 4
+            let mut %lmax = 15
+            if %is_u64 {
+              %vmax = copy %c10
+              %lstep = copy %c9
+              %lmax = copy %c1
+            }
+            %v_val = copy %c0
+            let mut %v_sh = 0
+            let mut %v_done = 0
+            for %vs in 0..%vmax {
+              break_if %v_done
+              %eof_v = i64.uge %pos, %wire_len
+              if %eof_v {
+                %e71v = const -71
+                %rc = copy %e71v
+                %v_done = copy %c1
+              } else {
+                %vb = buf.load.u8 %wire, %pos
+                %pos = i64.add %pos, %c1
+                %vlo = i64.and %vb, %c0x7f
+                %vhi = i64.and %vb, %c0x80
+                %vlast = i64.eq %vhi, %c0
+                %vgt0 = i64.ugt %vs, %c0
+                %vlo0 = i64.eq %vlo, %c0
+                %vnc1 = i64.and %vgt0, %vlast
+                %vncz = i64.and %vnc1, %vlo0
+                %visl = i64.eq %vs, %lstep
+                %vovf = i64.ugt %vlo, %lmax
+                %vncf = i64.and %visl, %vovf
+                %vbad = i64.or %vncz, %vncf
+                if %vbad {
+                  %e77v = const -77
+                  %rc = copy %e77v
+                  %v_done = copy %c1
+                } else {
+                  %vpt = i64.shl %vlo, %v_sh
+                  %v_val = i64.or %v_val, %vpt
+                  %v_sh = i64.add %v_sh, %c7
+                  if %vlast {
+                    %v_done = copy %c1
+                  }
+                }
+              }
+            }
+            %v_ok = i64.eq %rc, %c0
+            if %v_ok {
+              %v_ut = i64.eq %v_done, %c0
+              if %v_ut {
+                %e77vu = const -77
+                %rc = copy %e77vu
+              }
+            }
+            %need_var = copy %c0
+          }
+
+          %st_ok = i64.eq %rc, %c0
+          if %st_ok {
+            %in_b1 = i64.ult %state, %c20
+            %in_b2 = i64.ult %state, %c30
+            %in_b3 = i64.ult %state, %c40
+            %in_b4 = i64.ult %state, %c60
+
+            // ===== BUCKET 1: STRINGS (10..11) =====
+            if %in_b1 {
+              %is_s10 = i64.eq %state, %st_str_start
+              if %is_s10 {
+                %s_end = i64.uge %idx, %s_cnt
+                if %s_end {
+                  %idx = copy %c0
+                  %state = copy %st_nm_start
+                } else {
+                  %need_var = copy %c1
+                  %state = copy %st_str_len
+                }
+              } else {
+                // st_str_len (11)
+                %rem_s = i64.sub %wire_len, %pos
+                %s_oob = i64.ugt %v_val, %rem_s
+                if %s_oob {
+                  %e71s = const -71
+                  %rc = copy %e71s
+                } else {
+                  %h0 = i64.xor %sh_seed, %v_val
+                  let mut %sh = 0
+                  %sh = i64.mul %h0, %fnv_p
+                  %non_empty = i64.ne %v_val, %c0
+                  let mut %is_nat = 0
+                  let mut %is_seg = 0
+                  let mut %hash_num = 0
+                  if %non_empty {
+                    %is_nat = copy %c1
+                    %is_seg = copy %c1
+                    %fb = buf.load.u8 %wire, %pos
+                    %len_gt1 = i64.ugt %v_val, %c1
+                    %fb_zero = i64.eq %fb, %c0x30
+                    %lead0 = i64.and %len_gt1, %fb_zero
+                    if %lead0 {
+                      %is_nat = copy %c0
+                    }
+                    %fb_hash = i64.eq %fb, %c0x23
+                    %hash_num = i64.and %len_gt1, %fb_hash
+                  }
+                  for %sk in 0..%v_val {
+                    %sp = i64.add %pos, %sk
+                    %sb = buf.load.u8 %wire, %sp
+                    %tx0 = i64.xor %sh, %sb
+                    %sh = i64.mul %tx0, %fnv_p
+                    %lt0 = i64.ult %sb, %c0x30
+                    %gt9 = i64.ugt %sb, %c0x39
+                    %not_dig = i64.or %lt0, %gt9
+                    if %not_dig {
+                      %is_nat = copy %c0
+                      %sk_ge1 = i64.uge %sk, %c1
+                      if %sk_ge1 {
+                        %hash_num = copy %c0
+                      }
+                    }
+                    %is_dot = i64.eq %sb, %c0x2e
+                    %lt_sp = i64.ult %sb, %c0x20
+                    %is_del = i64.eq %sb, %c0x7f
+                    %bad_s1 = i64.or %is_dot, %lt_sp
+                    %bad_seg = i64.or %bad_s1, %is_del
+                    if %bad_seg {
+                      %is_seg = copy %c0
+                    }
+                  }
+                  if %hash_num {
+                    %is_seg = copy %c0
+                  }
+                  %seg_bit = i64.shl %is_seg, %c1
+                  %sflags = i64.or %is_nat, %seg_bit
+                  %sf_off = i64.add %c64, %idx
+                  buf.store.u8 %out, %sf_off, %sflags
+                  %sh_off0 = i64.mul %idx, %c8
+                  %sh_off = i64.add %c2048, %sh_off0
+                  buf.store.u64 %out, %sh_off, %sh
+                  %pos = i64.add %pos, %v_val
+                  %idx = i64.add %idx, %c1
+                  %state = copy %st_str_start
+                }
+              }
+            } else {
+              // ===== BUCKET 2: NAMES (20..23) =====
+              if %in_b2 {
+                %is_s20 = i64.eq %state, %st_nm_start
+                if %is_s20 {
+                  %n_end = i64.uge %idx, %n_cnt
+                  if %n_end {
+                    %idx = copy %c0
+                    %state = copy %st_lv_start
+                  } else {
+                    %eof_n = i64.uge %pos, %wire_len
+                    if %eof_n {
+                      %e71n = const -71
+                      %rc = copy %e71n
+                    } else {
+                      %cur_tag = buf.load.u8 %wire, %pos
+                      %pos = i64.add %pos, %c1
+                      %nt1 = i64.eq %cur_tag, %c1
+                      %nt2 = i64.eq %cur_tag, %c2
+                      %nt_ok = i64.or %nt1, %nt2
+                      if %nt_ok {
+                        %need_var = copy %c1
+                        %state = copy %st_nm_par
+                      } else {
+                        %e77n = const -77
+                        %rc = copy %e77n
+                      }
+                    }
+                  }
+                } else {
+                  %is_s21 = i64.eq %state, %st_nm_par
+                  if %is_s21 {
+                    %ni1 = i64.add %idx, %c1
+                    %p_cyc = i64.uge %v_val, %ni1
+                    if %p_cyc {
+                      %e79n = const -79
+                      %rc = copy %e79n
+                    } else {
+                      %p_is0 = i64.eq %v_val, %c0
+                      if %p_is0 {
+                        %cur_a = copy %nh_anon
+                      } else {
+                        %pm1 = i64.sub %v_val, %c1
+                        %po0 = i64.mul %pm1, %c8
+                        %po = i64.add %c4096, %po0
+                        %cur_a = buf.load.u64 %out, %po
+                      }
+                      %is_ns = i64.eq %cur_tag, %c1
+                      if %is_ns {
+                        %need_var = copy %c1
+                        %state = copy %st_nm_str
+                      } else {
+                        %need_var = copy %c2
+                        %state = copy %st_nm_num
+                      }
+                    }
+                  } else {
+                    // st_nm_str (22) or st_nm_num (23)
+                    %is_s22 = i64.eq %state, %st_nm_str
+                    let mut %nh_val = 0
+                    let mut %n_forb = 0
+                    if %is_s22 {
+                      %si_oob = i64.uge %v_val, %s_cnt
+                      if %si_oob {
+                        %e79ns = const -79
+                        %rc = copy %e79ns
+                      } else {
+                        %sf_p = i64.add %c64, %v_val
+                        %sf_b = buf.load.u8 %out, %sf_p
+                        %seg_ok = i64.and %sf_b, %c2
+                        %seg_bad = i64.eq %seg_ok, %c0
+                        if %seg_bad {
+                          %e77sg = const -77
+                          %rc = copy %e77sg
+                        } else {
+                          %sh_p0 = i64.mul %v_val, %c8
+                          %sh_p = i64.add %c2048, %sh_p0
+                          %sv_h = buf.load.u64 %out, %sh_p
+                          %a0 = i64.xor %nh_str_s, %cur_a
+                          %a1 = i64.mul %a0, %fnv_p
+                          %b0 = i64.xor %a1, %c1
+                          %b1 = i64.mul %b0, %fnv_p
+                          %c0_ = i64.xor %b1, %sv_h
+                          %nh_val = i64.mul %c0_, %fnv_p
+                          %f0 = i64.eq %nh_val, %nh_sorry_ax
+                          %f1 = i64.eq %nh_val, %nh_of_reduce_bool
+                          %f2 = i64.eq %nh_val, %nh_of_reduce_nat
+                          %f3 = i64.eq %nh_val, %nh_trust_compiler
+                          %fa = i64.or %f0, %f1
+                          %fb_ = i64.or %f2, %f3
+                          %n_forb = i64.or %fa, %fb_
+                        }
+                      }
+                    } else {
+                      %a0 = i64.xor %nh_num_s, %cur_a
+                      %a1 = i64.mul %a0, %fnv_p
+                      %b0 = i64.xor %a1, %c2
+                      %b1 = i64.mul %b0, %fnv_p
+                      %c0_ = i64.xor %b1, %v_val
+                      %nh_val = i64.mul %c0_, %fnv_p
+                    }
+                    %nm_ok = i64.eq %rc, %c0
+                    if %nm_ok {
+                      %nf_p = i64.add %c320, %idx
+                      buf.store.u8 %out, %nf_p, %n_forb
+                      %nh_p0 = i64.mul %idx, %c8
+                      %nh_p = i64.add %c4096, %nh_p0
+                      buf.store.u64 %out, %nh_p, %nh_val
+                      %idx = i64.add %idx, %c1
+                      %state = copy %st_nm_start
+                    }
+                  }
+                }
+              } else {
+                // ===== BUCKET 3: LEVELS (30..32) =====
+                if %in_b3 {
+                  %is_s30 = i64.eq %state, %st_lv_start
+                  if %is_s30 {
+                    %l_end = i64.uge %idx, %l_cnt
+                    if %l_end {
+                      %idx = copy %c0
+                      %state = copy %st_ex_start
+                    } else {
+                      %eof_l = i64.uge %pos, %wire_len
+                      if %eof_l {
+                        %e71l = const -71
+                        %rc = copy %e71l
+                      } else {
+                        %cur_tag = buf.load.u8 %wire, %pos
+                        %pos = i64.add %pos, %c1
+                        %lt_lo = i64.ult %cur_tag, %c1
+                        %lt_hi = i64.ugt %cur_tag, %c4
+                        %lt_bad = i64.or %lt_lo, %lt_hi
+                        if %lt_bad {
+                          %e77l = const -77
+                          %rc = copy %e77l
+                        } else {
+                          %need_var = copy %c1
+                          %state = copy %st_lv_a
+                        }
+                      }
+                    }
+                  } else {
+                    let mut %lv_emit = 0
+                    let mut %lv_h = 0
+                    %is_s31 = i64.eq %state, %st_lv_a
+                    if %is_s31 {
+                      %li1 = i64.add %idx, %c1
+                      %is_lp = i64.eq %cur_tag, %c4
+                      if %is_lp {
+                        %lp_z = i64.eq %v_val, %c0
+                        %lp_oob = i64.ugt %v_val, %n_cnt
+                        %lp_bad = i64.or %lp_z, %lp_oob
+                        if %lp_bad {
+                          %e79lp = const -79
+                          %rc = copy %e79lp
+                        } else {
+                          %cur_b = copy %v_val
+                          %nm_m1 = i64.sub %v_val, %c1
+                          %nm_o0 = i64.mul %nm_m1, %c8
+                          %nm_o = i64.add %c4096, %nm_o0
+                          %nm_h = buf.load.u64 %out, %nm_o
+                          %t0 = i64.xor %lh_param_s, %nm_h
+                          %lv_h = i64.mul %t0, %fnv_p
+                          %lv_emit = copy %c1
+                        }
+                      } else {
+                        %la_cyc = i64.uge %v_val, %li1
+                        if %la_cyc {
+                          %e79la = const -79
+                          %rc = copy %e79la
+                        } else {
+                          %cur_b = copy %v_val
+                          %la_is0 = i64.eq %v_val, %c0
+                          if %la_is0 {
+                            %cur_a = copy %lh_zero
+                          } else {
+                            %lm1 = i64.sub %v_val, %c1
+                            %lo0 = i64.mul %lm1, %c8
+                            %lo = i64.add %c6144, %lo0
+                            %cur_a = buf.load.u64 %out, %lo
+                          }
+                          %is_su = i64.eq %cur_tag, %c1
+                          if %is_su {
+                            %t0 = i64.xor %lh_succ_s, %cur_a
+                            %lv_h = i64.mul %t0, %fnv_p
+                            %lv_emit = copy %c1
+                          } else {
+                            %need_var = copy %c1
+                            %state = copy %st_lv_b
+                          }
+                        }
+                      }
+                    } else {
+                      // st_lv_b (32)
+                      %li1 = i64.add %idx, %c1
+                      %lb_cyc = i64.uge %v_val, %li1
+                      if %lb_cyc {
+                        %e79lb = const -79
+                        %rc = copy %e79lb
+                      } else {
+                        let mut %lhb = 0
+                        %lb_is0 = i64.eq %v_val, %c0
+                        if %lb_is0 {
+                          %lhb = copy %lh_zero
+                        } else {
+                          %lm1 = i64.sub %v_val, %c1
+                          %lo0 = i64.mul %lm1, %c8
+                          %lo = i64.add %c6144, %lo0
+                          %lhb = buf.load.u64 %out, %lo
+                        }
+                        let mut %lseed = 0
+                        %is_mx = i64.eq %cur_tag, %c2
+                        if %is_mx {
+                          %lseed = copy %lh_max_s
+                        } else {
+                          %lseed = copy %lh_imax_s
+                        }
+                        %a0 = i64.xor %lseed, %cur_a
+                        %a1 = i64.mul %a0, %fnv_p
+                        %b0 = i64.xor %a1, %lhb
+                        %lv_h = i64.mul %b0, %fnv_p
+                        %lv_emit = copy %c1
+                      }
+                    }
+                    if %lv_emit {
+                      %ld_hi = i64.shl %cur_tag, %c12
+                      %ld_lo = i64.and %cur_b, %c0xfff
+                      %ld_enc = i64.or %ld_hi, %ld_lo
+                      %ld_o0 = i64.mul %idx, %c2
+                      %ld_o = i64.add %c576, %ld_o0
+                      buf.store.u16 %out, %ld_o, %ld_enc
+                      %lh_o0 = i64.mul %idx, %c8
+                      %lh_o = i64.add %c6144, %lh_o0
+                      buf.store.u64 %out, %lh_o, %lv_h
+                      %idx = i64.add %idx, %c1
+                      %state = copy %st_lv_start
+                    }
+                  }
+                } else {
+                  // ===== BUCKET 4: EXPRS (40..58) =====
+                  if %in_b4 {
+                    %c50 = const 50
+                    %in_e_lo = i64.ult %state, %c50
+                    if %in_e_lo {
+                      %is_s40 = i64.eq %state, %st_ex_start
+                      if %is_s40 {
+                        %e_end = i64.uge %idx, %e_cnt
+                        if %e_end {
+                          %idx = copy %c0
+                          %state = copy %st_dl_start
+                        } else {
+                          %eof_e = i64.uge %pos, %wire_len
+                          if %eof_e {
+                            %e71e = const -71
+                            %rc = copy %e71e
+                          } else {
+                            %cur_tag = buf.load.u8 %wire, %pos
+                            %pos = i64.add %pos, %c1
+                            %et_bad = i64.ugt %cur_tag, %c9
+                            if %et_bad {
+                              %e77e = const -77
+                              %rc = copy %e77e
+                            } else {
+                              %fit_z = i64.ult %idx, %c240
+                              if %fit_z {
+                                %tz0 = i64.mul %idx, %c4
+                                %tz = i64.add %c1088, %tz0
+                                buf.store.u32 %out, %tz, %c0
+                              }
+                              %e_0 = i64.eq %cur_tag, %c0
+                              if %e_0 {
+                                %need_var = copy %c2
+                                %state = copy %st_ex_bvar
+                              } else {
+                                %need_var = copy %c1
+                                %e_1 = i64.eq %cur_tag, %c1
+                                if %e_1 {
+                                  %state = copy %st_ex_sort
+                                }
+                                %e_2 = i64.eq %cur_tag, %c2
+                                if %e_2 {
+                                  %state = copy %st_ex_cnm
+                                }
+                                %e_3 = i64.eq %cur_tag, %c3
+                                if %e_3 {
+                                  %state = copy %st_ex_appf
+                                }
+                                %e_4 = i64.eq %cur_tag, %c4
+                                %e_5 = i64.eq %cur_tag, %c5
+                                %e_45 = i64.or %e_4, %e_5
+                                if %e_45 {
+                                  %state = copy %st_ex_lfbn
+                                }
+                                %e_6 = i64.eq %cur_tag, %c6
+                                if %e_6 {
+                                  %state = copy %st_ex_ltdn
+                                }
+                                %e_7 = i64.eq %cur_tag, %c7
+                                %e_8 = i64.eq %cur_tag, %c8
+                                %e_78 = i64.or %e_7, %e_8
+                                if %e_78 {
+                                  %state = copy %st_ex_lit
+                                }
+                                %e_9 = i64.eq %cur_tag, %c9
+                                if %e_9 {
+                                  %state = copy %st_ex_ptn
+                                }
+                              }
+                            }
+                          }
+                        }
+                      } else {
+                        %is_s41 = i64.eq %state, %st_ex_bvar
+                        if %is_s41 {
+                          %t0 = i64.xor %eh_bvar_s, %v_val
+                          %eh = i64.mul %t0, %fnv_p
+                          %eo0 = i64.mul %idx, %c8
+                          %eo = i64.add %c8192, %eo0
+                          buf.store.u64 %out, %eo, %eh
+                          %idx = i64.add %idx, %c1
+                          %state = copy %st_ex_start
+                        } else {
+                          %is_s42 = i64.eq %state, %st_ex_sort
+                          if %is_s42 {
+                            %sl_bad = i64.ugt %v_val, %l_cnt
+                            if %sl_bad {
+                              %e79sl = const -79
+                              %rc = copy %e79sl
+                            } else {
+                              let mut %slh = 0
+                              %sl_z = i64.eq %v_val, %c0
+                              if %sl_z {
+                                %slh = copy %lh_zero
+                              } else {
+                                %sm1 = i64.sub %v_val, %c1
+                                %so0 = i64.mul %sm1, %c8
+                                %so = i64.add %c6144, %so0
+                                %slh = buf.load.u64 %out, %so
+                              }
+                              %t0 = i64.xor %eh_sort_s, %slh
+                              %eh = i64.mul %t0, %fnv_p
+                              %eo0 = i64.mul %idx, %c8
+                              %eo = i64.add %c8192, %eo0
+                              buf.store.u64 %out, %eo, %eh
+                              %fit_top = i64.ult %idx, %c240
+                              if %fit_top {
+                                %v_sh16 = i64.shl %v_val, %c16
+                                %top_e = i64.or %c1, %v_sh16
+                                %to0 = i64.mul %idx, %c4
+                                %to = i64.add %c1088, %to0
+                                buf.store.u32 %out, %to, %top_e
+                              }
+                              %idx = i64.add %idx, %c1
+                              %state = copy %st_ex_start
+                            }
+                          } else {
+                            %is_s43 = i64.eq %state, %st_ex_cnm
+                            if %is_s43 {
+                              %cn_z = i64.eq %v_val, %c0
+                              %cn_oob = i64.ugt %v_val, %n_cnt
+                              %cn_bad = i64.or %cn_z, %cn_oob
+                              if %cn_bad {
+                                %e79cn = const -79
+                                %rc = copy %e79cn
+                              } else {
+                                %cm1 = i64.sub %v_val, %c1
+                                %nf_p = i64.add %c320, %cm1
+                                %nf_v = buf.load.u8 %out, %nf_p
+                                %is_fb = i64.ne %nf_v, %c0
+                                if %is_fb {
+                                  %e83fb = const -83
+                                  %rc = copy %e83fb
+                                } else {
+                                  %no0 = i64.mul %cm1, %c8
+                                  %no = i64.add %c4096, %no0
+                                  %cur_a = buf.load.u64 %out, %no
+                                  %need_var = copy %c1
+                                  %state = copy %st_ex_culen
+                                }
+                              }
+                            } else {
+                              %is_s44 = i64.eq %state, %st_ex_culen
+                              if %is_s44 {
+                                %cu_big = i64.ugt %v_val, %c256
+                                if %cu_big {
+                                  %e76cu = const -76
+                                  %rc = copy %e76cu
+                                } else {
+                                  %a0 = i64.xor %eh_const_s, %cur_a
+                                  %a1 = i64.mul %a0, %fnv_p
+                                  %b0 = i64.xor %a1, %v_val
+                                  %cur_h = i64.mul %b0, %fnv_p
+                                  %sub_rem = copy %v_val
+                                  %cu_z = i64.eq %sub_rem, %c0
+                                  if %cu_z {
+                                    %eo0 = i64.mul %idx, %c8
+                                    %eo = i64.add %c8192, %eo0
+                                    buf.store.u64 %out, %eo, %cur_h
+                                    %idx = i64.add %idx, %c1
+                                    %state = copy %st_ex_start
+                                  } else {
+                                    %need_var = copy %c1
+                                    %state = copy %st_ex_cu
+                                  }
+                                }
+                              } else {
+                                %is_s45 = i64.eq %state, %st_ex_cu
+                                if %is_s45 {
+                                  %u_oob = i64.ugt %v_val, %l_cnt
+                                  if %u_oob {
+                                    %e79cu = const -79
+                                    %rc = copy %e79cu
+                                  } else {
+                                    let mut %ulh = 0
+                                    %u_z = i64.eq %v_val, %c0
+                                    if %u_z {
+                                      %ulh = copy %lh_zero
+                                    } else {
+                                      %um1 = i64.sub %v_val, %c1
+                                      %uo0 = i64.mul %um1, %c8
+                                      %uo = i64.add %c6144, %uo0
+                                      %ulh = buf.load.u64 %out, %uo
+                                    }
+                                    %t0 = i64.xor %cur_h, %ulh
+                                    %cur_h = i64.mul %t0, %fnv_p
+                                    %sub_rem = i64.sub %sub_rem, %c1
+                                    %u_done = i64.eq %sub_rem, %c0
+                                    if %u_done {
+                                      %eo0 = i64.mul %idx, %c8
+                                      %eo = i64.add %c8192, %eo0
+                                      buf.store.u64 %out, %eo, %cur_h
+                                      %idx = i64.add %idx, %c1
+                                      %state = copy %st_ex_start
+                                    } else {
+                                      %need_var = copy %c1
+                                    }
+                                  }
+                                } else {
+                                  %is_s46 = i64.eq %state, %st_ex_appf
+                                  if %is_s46 {
+                                    %af_cyc = i64.uge %v_val, %idx
+                                    if %af_cyc {
+                                      %e79af = const -79
+                                      %rc = copy %e79af
+                                    } else {
+                                      %fo0 = i64.mul %v_val, %c8
+                                      %fo = i64.add %c8192, %fo0
+                                      %cur_a = buf.load.u64 %out, %fo
+                                      %need_var = copy %c1
+                                      %state = copy %st_ex_appa
+                                    }
+                                  } else {
+                                    %is_s47 = i64.eq %state, %st_ex_appa
+                                    if %is_s47 {
+                                      %aa_cyc = i64.uge %v_val, %idx
+                                      if %aa_cyc {
+                                        %e79aa = const -79
+                                        %rc = copy %e79aa
+                                      } else {
+                                        %ao0 = i64.mul %v_val, %c8
+                                        %ao = i64.add %c8192, %ao0
+                                        %ah = buf.load.u64 %out, %ao
+                                        %a0 = i64.xor %eh_app_s, %cur_a
+                                        %a1 = i64.mul %a0, %fnv_p
+                                        %b0 = i64.xor %a1, %ah
+                                        %eh = i64.mul %b0, %fnv_p
+                                        %eo0 = i64.mul %idx, %c8
+                                        %eo = i64.add %c8192, %eo0
+                                        buf.store.u64 %out, %eo, %eh
+                                        %idx = i64.add %idx, %c1
+                                        %state = copy %st_ex_start
+                                      }
+                                    } else {
+                                      %is_s48 = i64.eq %state, %st_ex_lfbn
+                                      if %is_s48 {
+                                        %bn_oob = i64.ugt %v_val, %n_cnt
+                                        if %bn_oob {
+                                          %e79bn = const -79
+                                          %rc = copy %e79bn
+                                        } else {
+                                          %eof_bi = i64.uge %pos, %wire_len
+                                          if %eof_bi {
+                                            %e71bi = const -71
+                                            %rc = copy %e71bi
+                                          } else {
+                                            %cur_b = buf.load.u8 %wire, %pos
+                                            %pos = i64.add %pos, %c1
+                                            %bi_bad = i64.ugt %cur_b, %c3
+                                            if %bi_bad {
+                                              %e77bi = const -77
+                                              %rc = copy %e77bi
+                                            } else {
+                                              %need_var = copy %c1
+                                              %state = copy %st_ex_lfty
+                                            }
+                                          }
+                                        }
+                                      } else {
+                                        // st_ex_lfty (49)
+                                        %ty_cyc = i64.uge %v_val, %idx
+                                        if %ty_cyc {
+                                          %e79ty = const -79
+                                          %rc = copy %e79ty
+                                        } else {
+                                          %cur_c = copy %v_val
+                                          %to0 = i64.mul %v_val, %c8
+                                          %to = i64.add %c8192, %to0
+                                          %cur_a = buf.load.u64 %out, %to
+                                          %need_var = copy %c1
+                                          %state = copy %st_ex_lfbd
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    } else {
+                      // EXPRS HI (50..58)
+                      %is_s50 = i64.eq %state, %st_ex_lfbd
+                      if %is_s50 {
+                        %bd_cyc = i64.uge %v_val, %idx
+                        if %bd_cyc {
+                          %e79bd = const -79
+                          %rc = copy %e79bd
+                        } else {
+                          %bo0 = i64.mul %v_val, %c8
+                          %bo = i64.add %c8192, %bo0
+                          %bh = buf.load.u64 %out, %bo
+                          let mut %lseed = 0
+                          %is_lm = i64.eq %cur_tag, %c4
+                          if %is_lm {
+                            %lseed = copy %eh_lam_s
+                          } else {
+                            %lseed = copy %eh_pi_s
+                          }
+                          %a0 = i64.xor %lseed, %cur_b
+                          %a1 = i64.mul %a0, %fnv_p
+                          %b0 = i64.xor %a1, %cur_a
+                          %b1 = i64.mul %b0, %fnv_p
+                          %c0_ = i64.xor %b1, %bh
+                          %eh = i64.mul %c0_, %fnv_p
+                          %eo0 = i64.mul %idx, %c8
+                          %eo = i64.add %c8192, %eo0
+                          buf.store.u64 %out, %eo, %eh
+                          %fit_top = i64.ult %idx, %c240
+                          if %fit_top {
+                            %bi_s8 = i64.shl %cur_b, %c8
+                            %ty_s16 = i64.shl %cur_c, %c16
+                            %tp0 = i64.or %cur_tag, %bi_s8
+                            %tp1 = i64.or %tp0, %ty_s16
+                            %to0 = i64.mul %idx, %c4
+                            %to = i64.add %c1088, %to0
+                            buf.store.u32 %out, %to, %tp1
+                          }
+                          %idx = i64.add %idx, %c1
+                          %state = copy %st_ex_start
+                        }
+                      } else {
+                        %is_s51 = i64.eq %state, %st_ex_ltdn
+                        if %is_s51 {
+                          %dn_oob = i64.ugt %v_val, %n_cnt
+                          if %dn_oob {
+                            %e79dn = const -79
+                            %rc = copy %e79dn
+                          } else {
+                            %eof_nd = i64.uge %pos, %wire_len
+                            if %eof_nd {
+                              %e71nd = const -71
+                              %rc = copy %e71nd
+                            } else {
+                              %nd_b = buf.load.u8 %wire, %pos
+                              %pos = i64.add %pos, %c1
+                              %nd_bad = i64.ugt %nd_b, %c1
+                              if %nd_bad {
+                                %e77nd = const -77
+                                %rc = copy %e77nd
+                              } else {
+                                %t0 = i64.xor %eh_let_s, %nd_b
+                                %cur_h = i64.mul %t0, %fnv_p
+                                %need_var = copy %c1
+                                %state = copy %st_ex_ltty
+                              }
+                            }
+                          }
+                        } else {
+                          %is_s52 = i64.eq %state, %st_ex_ltty
+                          %is_s53 = i64.eq %state, %st_ex_ltvl
+                          %is_s54 = i64.eq %state, %st_ex_ltbd
+                          %is_lt_ch = i64.or %is_s52, %is_s53
+                          %is_lt_any = i64.or %is_lt_ch, %is_s54
+                          if %is_lt_any {
+                            %lt_cyc = i64.uge %v_val, %idx
+                            if %lt_cyc {
+                              %e79lt = const -79
+                              %rc = copy %e79lt
+                            } else {
+                              %co0 = i64.mul %v_val, %c8
+                              %co = i64.add %c8192, %co0
+                              %ch = buf.load.u64 %out, %co
+                              %t0 = i64.xor %cur_h, %ch
+                              %cur_h = i64.mul %t0, %fnv_p
+                              if %is_s54 {
+                                %eo0 = i64.mul %idx, %c8
+                                %eo = i64.add %c8192, %eo0
+                                buf.store.u64 %out, %eo, %cur_h
+                                %idx = i64.add %idx, %c1
+                                %state = copy %st_ex_start
+                              } else {
+                                %need_var = copy %c1
+                                %state = i64.add %state, %c1
+                              }
+                            }
+                          } else {
+                            %is_s55 = i64.eq %state, %st_ex_lit
+                            if %is_s55 {
+                              %si_oob = i64.uge %v_val, %s_cnt
+                              if %si_oob {
+                                %e79ls = const -79
+                                %rc = copy %e79ls
+                              } else {
+                                %is_nl = i64.eq %cur_tag, %c7
+                                if %is_nl {
+                                  %sf_p = i64.add %c64, %v_val
+                                  %sf_b = buf.load.u8 %out, %sf_p
+                                  %nat_ok = i64.and %sf_b, %c1
+                                  %nat_bad = i64.eq %nat_ok, %c0
+                                  if %nat_bad {
+                                    %e77nl = const -77
+                                    %rc = copy %e77nl
+                                  }
+                                }
+                                %lit_ok = i64.eq %rc, %c0
+                                if %lit_ok {
+                                  %so0 = i64.mul %v_val, %c8
+                                  %so = i64.add %c2048, %so0
+                                  %sv = buf.load.u64 %out, %so
+                                  let mut %lseed = 0
+                                  if %is_nl {
+                                    %lseed = copy %eh_nat_s
+                                  } else {
+                                    %lseed = copy %eh_str_s
+                                  }
+                                  %t0 = i64.xor %lseed, %sv
+                                  %eh = i64.mul %t0, %fnv_p
+                                  %eo0 = i64.mul %idx, %c8
+                                  %eo = i64.add %c8192, %eo0
+                                  buf.store.u64 %out, %eo, %eh
+                                  %idx = i64.add %idx, %c1
+                                  %state = copy %st_ex_start
+                                }
+                              }
+                            } else {
+                              %is_s56 = i64.eq %state, %st_ex_ptn
+                              if %is_s56 {
+                                %tn_z = i64.eq %v_val, %c0
+                                %tn_oob = i64.ugt %v_val, %n_cnt
+                                %tn_bad = i64.or %tn_z, %tn_oob
+                                if %tn_bad {
+                                  %e79tn = const -79
+                                  %rc = copy %e79tn
+                                } else {
+                                  %tm1 = i64.sub %v_val, %c1
+                                  %no0 = i64.mul %tm1, %c8
+                                  %no = i64.add %c4096, %no0
+                                  %nh_t = buf.load.u64 %out, %no
+                                  %t0 = i64.xor %eh_proj_s, %nh_t
+                                  %cur_h = i64.mul %t0, %fnv_p
+                                  %need_var = copy %c2
+                                  %state = copy %st_ex_pidx
+                                }
+                              } else {
+                                %is_s57 = i64.eq %state, %st_ex_pidx
+                                if %is_s57 {
+                                  %t0 = i64.xor %cur_h, %v_val
+                                  %cur_h = i64.mul %t0, %fnv_p
+                                  %need_var = copy %c1
+                                  %state = copy %st_ex_pst
+                                } else {
+                                  // st_ex_pst (58)
+                                  %ps_cyc = i64.uge %v_val, %idx
+                                  if %ps_cyc {
+                                    %e79ps = const -79
+                                    %rc = copy %e79ps
+                                  } else {
+                                    %po0 = i64.mul %v_val, %c8
+                                    %po = i64.add %c8192, %po0
+                                    %ph = buf.load.u64 %out, %po
+                                    %t0 = i64.xor %cur_h, %ph
+                                    %eh = i64.mul %t0, %fnv_p
+                                    %eo0 = i64.mul %idx, %c8
+                                    %eo = i64.add %c8192, %eo0
+                                    buf.store.u64 %out, %eo, %eh
+                                    %idx = i64.add %idx, %c1
+                                    %state = copy %st_ex_start
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  } else {
+                    // ===== BUCKET 5: DECLS (60..75) =====
+                    %c68 = const 68
+                    %in_d_lo = i64.ult %state, %c68
+                    if %in_d_lo {
+                      %is_s60 = i64.eq %state, %st_dl_start
+                      if %is_s60 {
+                        %d_end = i64.uge %idx, %d_cnt
+                        if %d_end {
+                          %done = copy %c1
+                        } else {
+                          %eof_d = i64.uge %pos, %wire_len
+                          if %eof_d {
+                            %e71d = const -71
+                            %rc = copy %e71d
+                          } else {
+                            %cur_tag = buf.load.u8 %wire, %pos
+                            %pos = i64.add %pos, %c1
+                            %kt_bad = i64.ugt %cur_tag, %c7
+                            if %kt_bad {
+                              %e77d = const -77
+                              %rc = copy %e77d
+                            } else {
+                              %need_var = copy %c1
+                              %state = copy %st_dl_nm
+                            }
+                          }
+                        }
+                      } else {
+                        %is_s61 = i64.eq %state, %st_dl_nm
+                        if %is_s61 {
+                          %dn_z = i64.eq %v_val, %c0
+                          %dn_oob = i64.ugt %v_val, %n_cnt
+                          %dn_bad = i64.or %dn_z, %dn_oob
+                          if %dn_bad {
+                            %e79dn2 = const -79
+                            %rc = copy %e79dn2
+                          } else {
+                            %dm1 = i64.sub %v_val, %c1
+                            %do0 = i64.mul %dm1, %c8
+                            %do_ = i64.add %c4096, %do0
+                            %dname_nh = buf.load.u64 %out, %do_
+                            for %di in 0..%idx {
+                              %sd_stop = i64.ne %rc, %c0
+                              break_if %sd_stop
+                              %sdo0 = i64.mul %di, %c8
+                              %sdo = i64.add %c2048, %sdo0
+                              %prev_nh = buf.load.u64 %out, %sdo
+                              %dup = i64.eq %prev_nh, %dname_nh
+                              if %dup {
+                                %e80 = const -80
+                                %rc = copy %e80
+                              }
+                            }
+                            %d_nodup = i64.eq %rc, %c0
+                            if %d_nodup {
+                              %sdo0 = i64.mul %idx, %c8
+                              %sdo = i64.add %c2048, %sdo0
+                              buf.store.u64 %out, %sdo, %dname_nh
+                              %need_var = copy %c1
+                              %state = copy %st_dl_lplen
+                            }
+                          }
+                        } else {
+                          %is_s62 = i64.eq %state, %st_dl_lplen
+                          if %is_s62 {
+                            %lp_big = i64.ugt %v_val, %c64
+                            if %lp_big {
+                              %e76lp = const -76
+                              %rc = copy %e76lp
+                            } else {
+                              %lplen = copy %v_val
+                              %lp0 = copy %c0
+                              %sub_rem = copy %v_val
+                              %need_var = copy %c1
+                              %lp_z = i64.eq %sub_rem, %c0
+                              if %lp_z {
+                                %state = copy %st_dl_ty
+                              } else {
+                                %state = copy %st_dl_lp
+                              }
+                            }
+                          } else {
+                            %is_s63 = i64.eq %state, %st_dl_lp
+                            if %is_s63 {
+                              %lpi_z = i64.eq %v_val, %c0
+                              %lpi_oob = i64.ugt %v_val, %n_cnt
+                              %lpi_bad = i64.or %lpi_z, %lpi_oob
+                              if %lpi_bad {
+                                %e79lpi = const -79
+                                %rc = copy %e79lpi
+                              } else {
+                                %lp0_z = i64.eq %lp0, %c0
+                                if %lp0_z {
+                                  %lp0 = copy %v_val
+                                }
+                                %sub_rem = i64.sub %sub_rem, %c1
+                                %need_var = copy %c1
+                                %lp_end = i64.eq %sub_rem, %c0
+                                if %lp_end {
+                                  %state = copy %st_dl_ty
+                                }
+                              }
+                            } else {
+                              %is_s64 = i64.eq %state, %st_dl_ty
+                              if %is_s64 {
+                                %ty_oob = i64.uge %v_val, %e_cnt
+                                if %ty_oob {
+                                  %e79dty = const -79
+                                  %rc = copy %e79dty
+                                } else {
+                                  %tye = copy %v_val
+                                  %k_ax = i64.eq %cur_tag, %c0
+                                  if %k_ax {
+                                    // Strict canonical AST shape + level-param check for propext / Classical.choice / Quot.sound
+                                    %teo0 = i64.mul %tye, %c8
+                                    %teo = i64.add %c8192, %teo0
+                                    %ty_h = buf.load.u64 %out, %teo
+                                    let mut %ax_ok = 0
+                                    %is_pe = i64.eq %dname_nh, %nh_propext
+                                    %lp_eq0 = i64.eq %lplen, %c0
+                                    %pe_m = i64.eq %ty_h, %eh_propext
+                                    %pe_a = i64.and %is_pe, %lp_eq0
+                                    %pe_ok = i64.and %pe_a, %pe_m
+                                    if %pe_ok {
+                                      %ax_ok = copy %c1
+                                    }
+                                    %is_cc = i64.eq %dname_nh, %nh_classical_choice
+                                    %is_qs = i64.eq %dname_nh, %nh_quot_sound
+                                    %is_cq = i64.or %is_cc, %is_qs
+                                    %lp_eq1 = i64.eq %lplen, %c1
+                                    %try_cq = i64.and %is_cq, %lp_eq1
+                                    if %try_cq {
+                                      let mut %lp_desc_ok = 0
+                                      %ty_fit = i64.ult %tye, %c240
+                                      if %ty_fit {
+                                        %tp_o0 = i64.mul %tye, %c4
+                                        %tp_o = i64.add %c1088, %tp_o0
+                                        %tp_w = buf.load.u32 %out, %tp_o
+                                        %tp_t = i64.and %tp_w, %c0xff
+                                        %tp_b0 = i64.shr %tp_w, %c8
+                                        %tp_bi = i64.and %tp_b0, %c0xff
+                                        %tp_ta = i64.shr %tp_w, %c16
+                                        %f_ok0 = i64.eq %tp_t, %c5
+                                        %f_ok1 = i64.eq %tp_bi, %c1
+                                        %f_ok2 = i64.ult %tp_ta, %c240
+                                        %f_a = i64.and %f_ok0, %f_ok1
+                                        %f_ok = i64.and %f_a, %f_ok2
+                                        if %f_ok {
+                                          %st_o0 = i64.mul %tp_ta, %c4
+                                          %st_o = i64.add %c1088, %st_o0
+                                          %st_w = buf.load.u32 %out, %st_o
+                                          %st_t = i64.and %st_w, %c0xff
+                                          %st_l = i64.shr %st_w, %c16
+                                          %s_ok0 = i64.eq %st_t, %c1
+                                          %s_ok1 = i64.ne %st_l, %c0
+                                          %s_ok = i64.and %s_ok0, %s_ok1
+                                          if %s_ok {
+                                            %lm1 = i64.sub %st_l, %c1
+                                            %lo0 = i64.mul %lm1, %c2
+                                            %lo = i64.add %c576, %lo0
+                                            %ld_v = buf.load.u16 %out, %lo
+                                            %want_ld = i64.or %lvl_param_hi, %lp0
+                                            %lp_desc_ok = i64.eq %ld_v, %want_ld
+                                          }
+                                        }
+                                      }
+                                      if %lp_desc_ok {
+                                        %lpm1 = i64.sub %lp0, %c1
+                                        %lpno0 = i64.mul %lpm1, %c8
+                                        %lpno = i64.add %c4096, %lpno0
+                                        %lp_nh = buf.load.u64 %out, %lpno
+                                        %lu0 = i64.xor %lh_param_s, %lp_nh
+                                        %lh_u = i64.mul %lu0, %fnv_p
+                                        %su0 = i64.xor %eh_sort_s, %lh_u
+                                        %e_su = i64.mul %su0, %fnv_p
+                                        %pi1_b0 = i64.xor %eh_pi_s, %c1
+                                        %pi1_b = i64.mul %pi1_b0, %fnv_p
+                                        if %is_cc {
+                                          %n0 = i64.xor %eh_const_s, %nh_nonempty
+                                          %n1 = i64.mul %n0, %fnv_p
+                                          %n2 = i64.xor %n1, %c1
+                                          %n3 = i64.mul %n2, %fnv_p
+                                          %n4 = i64.xor %n3, %lh_u
+                                          %e_ne = i64.mul %n4, %fnv_p
+                                          %p0 = i64.xor %eh_app_s, %e_ne
+                                          %p1 = i64.mul %p0, %fnv_p
+                                          %p2 = i64.xor %p1, %e_bv0
+                                          %e_nea = i64.mul %p2, %fnv_p
+                                          %q0 = i64.xor %eh_pi_s, %c0
+                                          %q1 = i64.mul %q0, %fnv_p
+                                          %q2 = i64.xor %q1, %e_nea
+                                          %q3 = i64.mul %q2, %fnv_p
+                                          %q4 = i64.xor %q3, %e_bv1
+                                          %e_in = i64.mul %q4, %fnv_p
+                                          %r0 = i64.xor %pi1_b, %e_su
+                                          %r1 = i64.mul %r0, %fnv_p
+                                          %r2 = i64.xor %r1, %e_in
+                                          %e_cc = i64.mul %r2, %fnv_p
+                                          %ax_ok = i64.eq %ty_h, %e_cc
+                                        } else {
+                                          %u0 = i64.xor %eh_const_s, %nh_quot
+                                          %u1 = i64.mul %u0, %fnv_p
+                                          %u2 = i64.xor %u1, %c1
+                                          %u3 = i64.mul %u2, %fnv_p
+                                          %u4 = i64.xor %u3, %lh_u
+                                          %e_q = i64.mul %u4, %fnv_p
+                                          %v0 = i64.xor %eh_app_s, %e_q
+                                          %v1 = i64.mul %v0, %fnv_p
+                                          %v2 = i64.xor %v1, %e_bv4
+                                          %e_qa = i64.mul %v2, %fnv_p
+                                          %w0 = i64.xor %eh_app_s, %e_qa
+                                          %w1 = i64.mul %w0, %fnv_p
+                                          %w2 = i64.xor %w1, %e_bv3
+                                          %e_qar = i64.mul %w2, %fnv_p
+                                          %m0 = i64.xor %eh_const_s, %nh_quot_mk
+                                          %m1 = i64.mul %m0, %fnv_p
+                                          %m2 = i64.xor %m1, %c1
+                                          %m3 = i64.mul %m2, %fnv_p
+                                          %m4 = i64.xor %m3, %lh_u
+                                          %e_qm = i64.mul %m4, %fnv_p
+                                          %x0 = i64.xor %eh_app_s, %e_qm
+                                          %x1 = i64.mul %x0, %fnv_p
+                                          %x2 = i64.xor %x1, %e_bv4
+                                          %e_qma = i64.mul %x2, %fnv_p
+                                          %y0 = i64.xor %eh_app_s, %e_qma
+                                          %y1 = i64.mul %y0, %fnv_p
+                                          %y2 = i64.xor %y1, %e_bv3
+                                          %e_qmr = i64.mul %y2, %fnv_p
+                                          %z0 = i64.xor %eh_app_s, %e_qmr
+                                          %z1 = i64.mul %z0, %fnv_p
+                                          %z2 = i64.xor %z1, %e_bv2
+                                          %e_lhs = i64.mul %z2, %fnv_p
+                                          %z3 = i64.xor %z1, %e_bv1
+                                          %e_rhs = i64.mul %z3, %fnv_p
+                                          %k0 = i64.xor %eh_const_s, %nh_eq
+                                          %k1 = i64.mul %k0, %fnv_p
+                                          %k2 = i64.xor %k1, %c1
+                                          %k3 = i64.mul %k2, %fnv_p
+                                          %k4 = i64.xor %k3, %lh_u
+                                          %e_eqc = i64.mul %k4, %fnv_p
+                                          %j0 = i64.xor %eh_app_s, %e_eqc
+                                          %j1 = i64.mul %j0, %fnv_p
+                                          %j2 = i64.xor %j1, %e_qar
+                                          %e_eq1 = i64.mul %j2, %fnv_p
+                                          %j3 = i64.xor %eh_app_s, %e_eq1
+                                          %j4 = i64.mul %j3, %fnv_p
+                                          %j5 = i64.xor %j4, %e_lhs
+                                          %e_eq2 = i64.mul %j5, %fnv_p
+                                          %j6 = i64.xor %eh_app_s, %e_eq2
+                                          %j7 = i64.mul %j6, %fnv_p
+                                          %j8 = i64.xor %j7, %e_rhs
+                                          %e_eq3 = i64.mul %j8, %fnv_p
+                                          %p00 = i64.xor %eh_pi_s, %c0
+                                          %p01 = i64.mul %p00, %fnv_p
+                                          %p02 = i64.xor %p01, %e_rab
+                                          %p03 = i64.mul %p02, %fnv_p
+                                          %p04 = i64.xor %p03, %e_eq3
+                                          %ef0 = i64.mul %p04, %fnv_p
+                                          %q10 = i64.xor %pi1_b, %e_bv2
+                                          %q11 = i64.mul %q10, %fnv_p
+                                          %q12 = i64.xor %q11, %ef0
+                                          %ef1 = i64.mul %q12, %fnv_p
+                                          %q20 = i64.xor %pi1_b, %e_bv1
+                                          %q21 = i64.mul %q20, %fnv_p
+                                          %q22 = i64.xor %q21, %ef1
+                                          %ef2 = i64.mul %q22, %fnv_p
+                                          %q30 = i64.xor %pi1_b, %e_r_ty
+                                          %q31 = i64.mul %q30, %fnv_p
+                                          %q32 = i64.xor %q31, %ef2
+                                          %ef3 = i64.mul %q32, %fnv_p
+                                          %q40 = i64.xor %pi1_b, %e_su
+                                          %q41 = i64.mul %q40, %fnv_p
+                                          %q42 = i64.xor %q41, %ef3
+                                          %e_qs = i64.mul %q42, %fnv_p
+                                          %ax_ok = i64.eq %ty_h, %e_qs
+                                        }
+                                      }
+                                    }
+                                    if %ax_ok {
+                                      %axioms = i64.add %axioms, %c1
+                                      %idx = i64.add %idx, %c1
+                                      %state = copy %st_dl_start
+                                    } else {
+                                      %e83ax = const -83
+                                      %rc = copy %e83ax
+                                    }
+                                  } else {
+                                    %k_def = i64.eq %cur_tag, %c1
+                                    if %k_def {
+                                      %need_var = copy %c1
+                                      %state = copy %st_dl_defv
+                                    } else {
+                                      %k_thm = i64.eq %cur_tag, %c2
+                                      %k_opq = i64.eq %cur_tag, %c3
+                                      %k_to = i64.or %k_thm, %k_opq
+                                      if %k_to {
+                                        %need_var = copy %c1
+                                        %state = copy %st_dl_thmv
+                                      } else {
+                                        %k_ind = i64.eq %cur_tag, %c5
+                                        if %k_ind {
+                                          %need_var = copy %c2
+                                          %state = copy %st_dl_ind_np
+                                        } else {
+                                          %e77cr = const -77
+                                          %rc = copy %e77cr
+                                        }
+                                      }
+                                    }
+                                  }
+                                }
+                              } else {
+                                %is_s65 = i64.eq %state, %st_dl_defv
+                                if %is_s65 {
+                                  %dv_oob = i64.uge %v_val, %e_cnt
+                                  if %dv_oob {
+                                    %e79dv = const -79
+                                    %rc = copy %e79dv
+                                  } else {
+                                    %eof_h = i64.uge %pos, %wire_len
+                                    if %eof_h {
+                                      %e71h = const -71
+                                      %rc = copy %e71h
+                                    } else {
+                                      %hb = buf.load.u8 %wire, %pos
+                                      %pos = i64.add %pos, %c1
+                                      %hb_01 = i64.ule %hb, %c1
+                                      if %hb_01 {
+                                        %idx = i64.add %idx, %c1
+                                        %state = copy %st_dl_start
+                                      } else {
+                                        %hb_2 = i64.eq %hb, %c2
+                                        if %hb_2 {
+                                          %need_var = copy %c1
+                                          %state = copy %st_dl_defh
+                                        } else {
+                                          %e77h = const -77
+                                          %rc = copy %e77h
+                                        }
+                                      }
+                                    }
+                                  }
+                                } else {
+                                  %is_s66 = i64.eq %state, %st_dl_defh
+                                  if %is_s66 {
+                                    %idx = i64.add %idx, %c1
+                                    %state = copy %st_dl_start
+                                  } else {
+                                    // st_dl_thmv (67)
+                                    %tv_oob = i64.uge %v_val, %e_cnt
+                                    if %tv_oob {
+                                      %e79tv = const -79
+                                      %rc = copy %e79tv
+                                    } else {
+                                      %is_th = i64.eq %cur_tag, %c2
+                                      %is_mn = i64.eq %lplen, %c0
+                                      %is_mt = i64.and %is_th, %is_mn
+                                      if %is_mt {
+                                        %mono_thms = i64.add %mono_thms, %c1
+                                        %tho0 = i64.mul %tye, %c8
+                                        %tho = i64.add %c8192, %tho0
+                                        %th_raw = buf.load.u64 %out, %tho
+                                        let mut %th_d = 0
+                                        %th_z = i64.eq %th_raw, %c0
+                                        if %th_z {
+                                          %th_d = copy %c1
+                                        } else {
+                                          %th_d = copy %th_raw
+                                        }
+                                        %no_mt = i64.eq %stmt_matched, %c0
+                                        if %no_mt {
+                                          %out_stmt_digest = copy %th_d
+                                        }
+                                        %has_exp = i64.ne %expected_stmt_digest, %c0
+                                        if %has_exp {
+                                          %d_eq = i64.eq %th_d, %expected_stmt_digest
+                                          if %d_eq {
+                                            %stmt_matched = copy %c1
+                                            %out_stmt_digest = copy %th_d
+                                          }
+                                        }
+                                      }
+                                      %idx = i64.add %idx, %c1
+                                      %state = copy %st_dl_start
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    } else {
+                      // DECLS HI: Ind (68..75)
+                      %is_s68 = i64.eq %state, %st_dl_ind_np
+                      if %is_s68 {
+                        %need_var = copy %c2
+                        %state = copy %st_dl_ind_ni
+                      } else {
+                        %is_s69 = i64.eq %state, %st_dl_ind_ni
+                        if %is_s69 {
+                          %need_var = copy %c1
+                          %state = copy %st_dl_ind_alen
+                        } else {
+                          %is_s70 = i64.eq %state, %st_dl_ind_alen
+                          if %is_s70 {
+                            %al_big = i64.ugt %v_val, %c256
+                            if %al_big {
+                              %e76ia = const -76
+                              %rc = copy %e76ia
+                            } else {
+                              %sub_rem = copy %v_val
+                              %need_var = copy %c1
+                              %al_z = i64.eq %sub_rem, %c0
+                              if %al_z {
+                                %state = copy %st_dl_ind_clen
+                              } else {
+                                %state = copy %st_dl_ind_aitem
+                              }
+                            }
+                          } else {
+                            %is_s71 = i64.eq %state, %st_dl_ind_aitem
+                            if %is_s71 {
+                              %ai_z = i64.eq %v_val, %c0
+                              %ai_oob = i64.ugt %v_val, %n_cnt
+                              %ai_bad = i64.or %ai_z, %ai_oob
+                              if %ai_bad {
+                                %e79ia = const -79
+                                %rc = copy %e79ia
+                              } else {
+                                %sub_rem = i64.sub %sub_rem, %c1
+                                %need_var = copy %c1
+                                %al_e = i64.eq %sub_rem, %c0
+                                if %al_e {
+                                  %state = copy %st_dl_ind_clen
+                                }
+                              }
+                            } else {
+                              %is_s72 = i64.eq %state, %st_dl_ind_clen
+                              if %is_s72 {
+                                %cl_big = i64.ugt %v_val, %c256
+                                if %cl_big {
+                                  %e76ic = const -76
+                                  %rc = copy %e76ic
+                                } else {
+                                  %sub_rem = copy %v_val
+                                  %cl_z = i64.eq %sub_rem, %c0
+                                  if %cl_z {
+                                    %state = copy %st_dl_ind_flags
+                                  } else {
+                                    %need_var = copy %c1
+                                    %state = copy %st_dl_ind_citem
+                                  }
+                                }
+                              } else {
+                                %is_s73 = i64.eq %state, %st_dl_ind_citem
+                                if %is_s73 {
+                                  %ci_z = i64.eq %v_val, %c0
+                                  %ci_oob = i64.ugt %v_val, %n_cnt
+                                  %ci_bad = i64.or %ci_z, %ci_oob
+                                  if %ci_bad {
+                                    %e79ic = const -79
+                                    %rc = copy %e79ic
+                                  } else {
+                                    %sub_rem = i64.sub %sub_rem, %c1
+                                    %cl_e = i64.eq %sub_rem, %c0
+                                    if %cl_e {
+                                      %state = copy %st_dl_ind_flags
+                                    } else {
+                                      %need_var = copy %c1
+                                    }
+                                  }
+                                } else {
+                                  %is_s74 = i64.eq %state, %st_dl_ind_flags
+                                  if %is_s74 {
+                                    %rem_i = i64.sub %wire_len, %pos
+                                    %sh_i = i64.ult %rem_i, %c3
+                                    if %sh_i {
+                                      %e71i = const -71
+                                      %rc = copy %e71i
+                                    } else {
+                                      %ir0 = buf.load.u8 %wire, %pos
+                                      %pos = i64.add %pos, %c1
+                                      %ir1 = buf.load.u8 %wire, %pos
+                                      %pos = i64.add %pos, %c1
+                                      %ir_b0 = i64.ugt %ir0, %c1
+                                      %ir_b1 = i64.ugt %ir1, %c1
+                                      %ir_bad = i64.or %ir_b0, %ir_b1
+                                      if %ir_bad {
+                                        %e77ib = const -77
+                                        %rc = copy %e77ib
+                                      } else {
+                                        %need_var = copy %c2
+                                        %state = copy %st_dl_ind_nest
+                                      }
+                                    }
+                                  } else {
+                                    // st_dl_ind_nest (75)
+                                    %nz_nest = i64.ne %v_val, %c0
+                                    if %nz_nest {
+                                      %e84 = const -84
+                                      %rc = copy %e84
+                                    } else {
+                                      %e77in = const -77
+                                      %rc = copy %e77in
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 3. Exact stream exhaustion + >= 1 monomorphic Thm root + optional consumer statement digest match
+    %ok_fin = i64.eq %rc, %c0
+    if %ok_fin {
+      %has_trail = i64.ne %pos, %wire_len
+      if %has_trail {
+        %e86 = const -86
+        %rc = copy %e86
+      } else {
+        %no_thm = i64.eq %mono_thms, %c0
+        if %no_thm {
+          %e49 = const -49
+          %rc = copy %e49
+        } else {
+          %want_stmt = i64.ne %expected_stmt_digest, %c0
+          %missed_stmt = i64.eq %stmt_matched, %c0
+          %stmt_fail = i64.and %want_stmt, %missed_stmt
+          if %stmt_fail {
+            %e87 = const -87
+            %rc = copy %e87
+          }
+        }
+      }
+    }
+  }
+
+  buf.store.u64 %out, %c0, %delta_cnt
+  buf.store.u64 %out, %c8, %mono_thms
+  buf.store.u64 %out, %c16, %axioms
+  buf.store.u64 %out, %c24, %out_stmt_digest
+  buf.store.u64 %out, %c32, %expr_cnt
+  ret %rc
+}
