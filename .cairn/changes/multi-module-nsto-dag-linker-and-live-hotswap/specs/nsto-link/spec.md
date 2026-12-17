@@ -24,6 +24,17 @@ r[NLINK-HOTSWAP-01]
 - WHEN a tighter verified callee `C'` is hot-swapped live
 - THEN zero requests fail, callers remain valid without re-proof, old slot transitions to `Revoked`, and an injected bad `C''` rolls back cleanly leaving `C'` active
 
+### Requirement: NLINK-SUBTYPE-01
+r[NLINK-SUBTYPE-01]
+
+`.nsto` and `noble-iroh-store` MUST store content-addressed **refinement subtyping certificate edges** (`refine_type_id_A <: refine_type_id_B`, verified by `vc_cert_checker_core` / `NLD1`) and permit zero-reproof live callee upgrades `C -> C'` whenever `C'` has contravariantly wider input refinements (`in_C <: in_C'`), covariantly narrower output refinements (`out_C' <: out_C`), and tighter resource bounds (`stack'/insn' <= stack/insn`), rejecting inverted or weakened variance fail-closed (`E_NSTO_SUBTYPE_VARIANCE_VIOLATION`).
+
+#### Scenario: NLINK-CASE-02B tighter-output / wider-input callee hot-swaps zero-reproof via stored subtyping edge
+
+- GIVEN a live caller expecting callee `C : (u64 where self <= 1024) -> (u64 where self <= 4096)` and a candidate upgrade `C' : (u64 where self <= 4096) -> (u64 where self <= 1024)` paired with verified subtyping edges in `.nsto`
+- WHEN `C'` is submitted for live hot-swap (vs a weakened `C''` returning `u64 where self <= 8192`)
+- THEN `C'` commits atomically into `ArtifactBaseTable` with zero caller reproof while `C''` fails closed with `E_NSTO_SUBTYPE_VARIANCE_VIOLATION`
+
 ### Requirement: NLINK-SAFETY-01
 r[NLINK-SAFETY-01]
 

@@ -1,6 +1,7 @@
 ## Phase 1: AST Syntax, Alias Cycle Checker & Canonical Hashing
 
-- [ ] [serial] Add `@type` refinement aliases, inline parameter/return refinements, and POD field invariants to `crates/noble-ssa-ast` with cycle-detection (`E_REFINE_ALIAS_CYCLE`), capture-avoiding substitution, and canonical `contract_id` BLAKE3 binding. r[NREF-SYNTAX-01] r[NREF-DESUGAR-01]
+- [ ] [serial] Add `@type` refinement aliases, inline parameter/return refinements, and POD field invariants to `crates/noble-ssa-ast` with cycle-detection (`E_REFINE_ALIAS_CYCLE`) and capture-avoiding substitution. r[NREF-SYNTAX-01] r[NREF-DESUGAR-01]
+- [ ] [serial] Add Verus-verified canonical predicate normalizer & `refine_type_id` (`BLAKE3("noble-refine-type/v1", ...)`) in `crates/noble-pcc-elf-core/src/nssa_merkle_core.rs` folded into `contract_id` and verified against `text_early_cutoff` (`SKIP_ALL_CALLERS`) on alias renames / reordered conjuncts; pin in `cargo xtask verify-verus`. r[NREF-CANON-01]
 
 ## Phase 2: Consumer-Owned Desugaring & `NobleNssaVcGen` Proof
 

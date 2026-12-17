@@ -6,6 +6,7 @@
 ## Phase 2: Live Zero-Downtime Hot-Swap in `noble-execd` & PVH
 
 - [ ] [serial] Wire `wx_hotswap_core` + `check_hotswap_dep_not_evicted` + `caller_admitted_under_tighter_callee` live hot-swap and atomic rollback into `tools/noble-execd` and `crates/noble-embed` (PVH unikernel). r[NLINK-HOTSWAP-01]
+- [ ] [serial] Add content-addressed refinement subtyping certificate edges (`refine_type_id_A <: refine_type_id_B`) to `.nsto` / `noble-iroh-store` supporting contravariant-input / covariant-output zero-reproof hot-swap and fail-closed `E_NSTO_SUBTYPE_VARIANCE_VIOLATION` rejection on weakened variance. r[NLINK-SUBTYPE-01]
 
 ## Phase 3: Adversarial Chaos, Crash-Recovery & Zero-POSIX Verification
 

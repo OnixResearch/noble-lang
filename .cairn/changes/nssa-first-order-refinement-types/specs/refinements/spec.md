@@ -13,6 +13,17 @@ r[NREF-SYNTAX-01]
 - WHEN parsed and hashed by `noble-ssa-ast` and `vcgen_refine_pipeline`
 - THEN both aliases expand deterministically with capture-avoiding binder renaming and any change to a predicate changes `contract_id`
 
+### Requirement: NREF-CANON-01
+r[NREF-CANON-01]
+
+`nssa_merkle_core` MUST canonicalize first-order refinement predicates (alpha-normalizing binders to de Bruijn indices, orienting `>`/`>=` to `<`/`<=`, flattening and lexicographically sorting commutative `&&`/`||` conjuncts, and constant-folding literals) before computing content-addressed `refine_type_id` = `BLAKE3("noble-refine-type/v1", canon_pred)` folded into Layer 2 `contract_id`, preserving `text_early_cutoff` (`SKIP_ALL_CALLERS`) across alias renames and syntactically equivalent reorderings.
+
+#### Scenario: NREF-CASE-01B renamed alias and reordered conjuncts yield bit-identical `refine_type_id` and `contract_id`
+
+- GIVEN `@type Port = u64 where 1 <= p && p <= 65535` and `@type TcpPort = u64 where x <= 65535 && x >= 1`
+- WHEN canonicalized and hashed by `nssa_merkle_core`
+- THEN both produce the exact same `refine_type_id` and `contract_id`, triggering `SKIP_ALL_CALLERS` in `text_early_cutoff` without world-store hash fragmentation
+
 ### Requirement: NREF-DESUGAR-01
 r[NREF-DESUGAR-01]
 

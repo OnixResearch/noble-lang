@@ -1,6 +1,7 @@
 {
   "depends_on": [
     "monotonic-replay-migration-and-wx-tlb-lifecycle",
+    "nssa-first-order-refinement-types",
     "unison-codebase-identity",
     "verified-loader-shell-and-pvh-tcb-reduction"
   ],
