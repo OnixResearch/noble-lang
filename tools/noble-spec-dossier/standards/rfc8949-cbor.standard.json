@@ -1,6 +1,6 @@
 {
-  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"40aa149437b0c07224d224b5c7f5268853159721fe2dd9bedb28a5a61d9e8946\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
-  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"8cba21ffc472975a6fff992c64684aacbb1a9b0d9b25edbde730f3b35f149916\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc8949_cbor\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"7f4dde462facde0c8eb2866ff54be50be51cad667f831f33f9a2930297ed936f\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"bc48d4cfd564187fa98e676685bfb6a8321c8addfea31a08b81f710b145c3fc0\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc8949_cbor\"}}",
   "dossier": {
     "assumption_ledger": [
       {
@@ -36,7 +36,7 @@
         "tag": -1
       }
     ],
-    "dossier_blake3": "a7977117aacaeb42fefa417ea35c6fb1222187ca4b906f11863e5d80d135a9d8",
+    "dossier_blake3": "7a8c5ad3d0ac565ef847373dd7f48a444f447c5c62a0c76cbae1d355a7344142",
     "dual_spec_agreement": {
       "agreed": true,
       "proof_authority": "lean_4_35_triple_kernel_correspondence",
@@ -46,17 +46,17 @@
     "identity": {
       "abi_ids": [
         {
-          "abi_id": "6000d626190ba8afa71fa789d6573e03b2b0b6cb9df36feba3fe0da3805fa43d",
+          "abi_id": "7380978c5c7286cf4a045b713190bc226c5544b70a16eba233c679bd843777cb",
           "calling_conv": "sysv64",
           "fabric": "ooo_cpu",
           "max_stack_bytes": 512,
           "target": "x86_64-unknown-linux-gnu"
         }
       ],
-      "contract_id": "40aa149437b0c07224d224b5c7f5268853159721fe2dd9bedb28a5a61d9e8946",
+      "contract_id": "7f4dde462facde0c8eb2866ff54be50be51cad667f831f33f9a2930297ed936f",
       "spec_binding_kind": "behavioral_lean_v2",
       "spec_domain": "noble-spec/v2",
-      "spec_id": "8cba21ffc472975a6fff992c64684aacbb1a9b0d9b25edbde730f3b35f149916",
+      "spec_id": "bc48d4cfd564187fa98e676685bfb6a8321c8addfea31a08b81f710b145c3fc0",
       "spec_sem_id": "noble-standard-rfc8949-cbor-sem/v2"
     },
     "mutation_kill_summary": {
@@ -135,12 +135,12 @@
     "standard_spec_binding": {
       "standard_id": "rfc8949_cbor",
       "standard_spec_theorem": "NobleStandardsSpecLib.std_rfc8949_cbor_correspondence",
-      "standard_spec_theorem_blake3": "790bc655e0723940b1abdb9c51a4e39178991c44da0d6be1f50f6c336e00baee",
-      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standard_spec_theorem_blake3": "48f47710c332667dbe13bbbea37b08e784f967b83d362886aa7660ea4964c1cc",
+      "standards_lib_blake3": "240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527",
       "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
     },
     "title": "IETF RFC 8949 §4.2 (rfc8949_cbor) Mechanized Standard-Spec Dossier v2"
   },
   "schema": "noble-frozen-spec-dossier-artifact/v2",
-  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"3ccf5488d5c9c0de3e6696054f3086106cd2272cdd00695165cd3463a4c95bbd\",\"lean_defs\":[\"cborCanonGateSpec\",\"cborMinCanonVal\",\"stdUlt64Msb\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def cborCanonGateSpec (aiFlags argVal minCanon hdrLen payloadLen remBuf depth : BitVec 64) : BitVec 64 := let total := hdrLen + payloadLen (((aiFlags ||| (depth >>> 5)) ||| stdUlt64Msb argVal minCanon) ||| stdUlt64Msb total hdrLen) ||| stdUlt64Msb remBuf total\\ndef cborMinCanonVal (ai : Nat) : Option Nat := if ai < 24 then some 0 else if ai == 24 then some 24 else if ai == 25 then some 256 else if ai == 26 then some 65536 else if ai == 27 then some 4294967296 else none\\ndef stdUlt64Msb (x y : BitVec 64) : BitVec 64 := let d := x - y; (d ^^^ ((d ^^^ y) &&& (x ^^^ y))) >>> 63\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc8949_cbor\",\"standard_ref\":\"IETF RFC 8949 §4.2\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc8949_cbor_correspondence\",\"standard_spec_theorem_blake3\":\"790bc655e0723940b1abdb9c51a4e39178991c44da0d6be1f50f6c336e00baee\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc8949-cbor-sem/v2\"}"
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"3ccf5488d5c9c0de3e6696054f3086106cd2272cdd00695165cd3463a4c95bbd\",\"lean_defs\":[\"cborCanonGateSpec\",\"cborMinCanonVal\",\"stdUlt64Msb\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def cborCanonGateSpec (aiFlags argVal minCanon hdrLen payloadLen remBuf depth : BitVec 64) : BitVec 64 := let total := hdrLen + payloadLen (((aiFlags ||| (depth >>> 5)) ||| stdUlt64Msb argVal minCanon) ||| stdUlt64Msb total hdrLen) ||| stdUlt64Msb remBuf total\\ndef cborMinCanonVal (ai : Nat) : Option Nat := if ai < 24 then some 0 else if ai == 24 then some 24 else if ai == 25 then some 256 else if ai == 26 then some 65536 else if ai == 27 then some 4294967296 else none\\ndef stdUlt64Msb (x y : BitVec 64) : BitVec 64 := let d := x - y; (d ^^^ ((d ^^^ y) &&& (x ^^^ y))) >>> 63\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc8949_cbor\",\"standard_ref\":\"IETF RFC 8949 §4.2\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc8949_cbor_correspondence\",\"standard_spec_theorem_blake3\":\"48f47710c332667dbe13bbbea37b08e784f967b83d362886aa7660ea4964c1cc\",\"standards_lib_blake3\":\"240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc8949-cbor-sem/v2\"}"
 }

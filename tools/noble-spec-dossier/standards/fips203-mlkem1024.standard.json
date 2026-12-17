@@ -1,6 +1,6 @@
 {
-  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"a017621ded438b99c224b3adf6055c93dc8ea3a3cbc45c9a4a855154ad53e6d7\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
-  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"1d6ae1f1dcb1b19119ead85f0bf7df84c10c8d2ddf41be935bfae1c4150e9df3\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"fips203_mlkem1024\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"d6d9af2231f5c8fe0cce4ca548fcf18e0403d7101b150c6e2be982bd74622ad4\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"d0d41b255578af3b168430a4df3319ab53cdc5ca216c3451a5ac7cef269638b7\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"fips203_mlkem1024\"}}",
   "dossier": {
     "assumption_ledger": [
       {
@@ -44,7 +44,7 @@
         "tag": -1
       }
     ],
-    "dossier_blake3": "035b6c8d8d15fc15073a90a8fe11b0f78582fe56353895d244dc1b1aeed43a4d",
+    "dossier_blake3": "1365dbb8862926a528cb141525ae96473049225adf4e5cbc219bc4281456266f",
     "dual_spec_agreement": {
       "agreed": true,
       "proof_authority": "lean_4_35_triple_kernel_correspondence",
@@ -54,17 +54,17 @@
     "identity": {
       "abi_ids": [
         {
-          "abi_id": "8c746b93c910700b990b95bd53176ab4b123ccda5a3ccd2dbe9db7810e7a1ef6",
+          "abi_id": "947eb328faf80bfadb8978f18986221da19fa0f0597b40e8fc83bca453c3a201",
           "calling_conv": "sysv64",
           "fabric": "ooo_cpu",
           "max_stack_bytes": 512,
           "target": "x86_64-unknown-linux-gnu"
         }
       ],
-      "contract_id": "a017621ded438b99c224b3adf6055c93dc8ea3a3cbc45c9a4a855154ad53e6d7",
+      "contract_id": "d6d9af2231f5c8fe0cce4ca548fcf18e0403d7101b150c6e2be982bd74622ad4",
       "spec_binding_kind": "behavioral_lean_v2",
       "spec_domain": "noble-spec/v2",
-      "spec_id": "1d6ae1f1dcb1b19119ead85f0bf7df84c10c8d2ddf41be935bfae1c4150e9df3",
+      "spec_id": "d0d41b255578af3b168430a4df3319ab53cdc5ca216c3451a5ac7cef269638b7",
       "spec_sem_id": "noble-standard-fips203-mlkem1024-sem/v2"
     },
     "mutation_kill_summary": {
@@ -143,12 +143,12 @@
     "standard_spec_binding": {
       "standard_id": "fips203_mlkem1024",
       "standard_spec_theorem": "NobleStandardsSpecLib.std_fips203_mlkem1024_correspondence",
-      "standard_spec_theorem_blake3": "6a19939e63494328c9eb9804ae2ca0a67f8b87d674d25aba59b3b82fd1f8ff90",
-      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standard_spec_theorem_blake3": "ae797df3a8ebdeb4fea8ef63815ec8684f208e4ded01599cd63bab4ccc503615",
+      "standards_lib_blake3": "240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527",
       "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
     },
     "title": "NIST FIPS 203 (fips203_mlkem1024) Mechanized Standard-Spec Dossier v2"
   },
   "schema": "noble-frozen-spec-dossier-artifact/v2",
-  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"1b95c6edf9586ef68bbeb71b4488d79d0371c3b25dd59340fcc2d977dc048c50\",\"lean_defs\":[\"mlkemBarrettReduce\",\"mlkemBaseCaseMultiply\",\"mlkemByteDecode12PairChecked\",\"mlkemCompressExact\",\"mlkemCompressFast\",\"mlkemCtSelectWord\",\"mlkemDecompress\",\"mlkemMontReduce\",\"mlkemNttFwdButterfly\",\"mlkemNttInvButterfly\",\"mlkemQ\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def mlkemBarrettReduce (x : Nat) : Nat := let t := (x * mlkemBarrettMul) / (2 ^ 32) let r := x - t * mlkemQ if r ≥ mlkemQ then r - mlkemQ else r\\ndef mlkemBaseCaseMultiply (a0 a1 b0 b1 gamma : Nat) : Nat × Nat := ((a0 * b0 + ((a1 * b1) % mlkemQ) * gamma) % mlkemQ, (a0 * b1 + a1 * b0) % mlkemQ)\\ndef mlkemByteDecode12PairChecked (b0 b1 b2 : Nat) : Option (Nat × Nat) := let (a, b) := mlkemByteDecode12Pair b0 b1 b2 if a < mlkemQ ∧ b < mlkemQ then some (a, b) else none\\ndef mlkemCompressExact (d x : Nat) : Nat := ((x * (2 ^ (d + 1)) + mlkemQ) / (2 * mlkemQ)) % (2 ^ d)\\ndef mlkemCompressFast (d x : Nat) : Nat := (((x * (2 ^ (d + 1)) + mlkemQ) * 10321340) / (2 ^ 36)) % (2 ^ d)\\ndef mlkemCtSelectWord (real rej ctEq : BitVec 64) : BitVec 64 := let isEq : BitVec 64 := if ctEq == 0#64 then 1#64 else 0#64 let mask : BitVec 64 := 0#64 - isEq rej ^^^ ((real ^^^ rej) &&& mask)\\ndef mlkemDecompress (d y : Nat) : Nat := (y * mlkemQ + 2 ^ (d - 1)) / (2 ^ d)\\ndef mlkemMontReduce (a : Nat) : Nat := let m := (a * mlkemMontQInv) % 65536 let t := (a + m * mlkemQ) / 65536 if t ≥ mlkemQ then t - mlkemQ else t\\ndef mlkemNttFwdButterfly (a b z : Nat) : Nat × Nat := let t := (z * b) % mlkemQ ((a + t) % mlkemQ, (a + mlkemQ - t) % mlkemQ)\\ndef mlkemNttInvButterfly (a' b' z : Nat) : Nat × Nat := ((a' + b') % mlkemQ, (z * ((b' + mlkemQ - a') % mlkemQ)) % mlkemQ)\\ndef mlkemQ : Nat := 3329\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"fips203_mlkem1024\",\"standard_ref\":\"NIST FIPS 203\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_fips203_mlkem1024_correspondence\",\"standard_spec_theorem_blake3\":\"6a19939e63494328c9eb9804ae2ca0a67f8b87d674d25aba59b3b82fd1f8ff90\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-fips203-mlkem1024-sem/v2\"}"
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"1b95c6edf9586ef68bbeb71b4488d79d0371c3b25dd59340fcc2d977dc048c50\",\"lean_defs\":[\"mlkemBarrettReduce\",\"mlkemBaseCaseMultiply\",\"mlkemByteDecode12PairChecked\",\"mlkemCompressExact\",\"mlkemCompressFast\",\"mlkemCtSelectWord\",\"mlkemDecompress\",\"mlkemMontReduce\",\"mlkemNttFwdButterfly\",\"mlkemNttInvButterfly\",\"mlkemQ\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def mlkemBarrettReduce (x : Nat) : Nat := let t := (x * mlkemBarrettMul) / (2 ^ 32) let r := x - t * mlkemQ if r ≥ mlkemQ then r - mlkemQ else r\\ndef mlkemBaseCaseMultiply (a0 a1 b0 b1 gamma : Nat) : Nat × Nat := ((a0 * b0 + ((a1 * b1) % mlkemQ) * gamma) % mlkemQ, (a0 * b1 + a1 * b0) % mlkemQ)\\ndef mlkemByteDecode12PairChecked (b0 b1 b2 : Nat) : Option (Nat × Nat) := let (a, b) := mlkemByteDecode12Pair b0 b1 b2 if a < mlkemQ ∧ b < mlkemQ then some (a, b) else none\\ndef mlkemCompressExact (d x : Nat) : Nat := ((x * (2 ^ (d + 1)) + mlkemQ) / (2 * mlkemQ)) % (2 ^ d)\\ndef mlkemCompressFast (d x : Nat) : Nat := (((x * (2 ^ (d + 1)) + mlkemQ) * 10321340) / (2 ^ 36)) % (2 ^ d)\\ndef mlkemCtSelectWord (real rej ctEq : BitVec 64) : BitVec 64 := let isEq : BitVec 64 := if ctEq == 0#64 then 1#64 else 0#64 let mask : BitVec 64 := 0#64 - isEq rej ^^^ ((real ^^^ rej) &&& mask)\\ndef mlkemDecompress (d y : Nat) : Nat := (y * mlkemQ + 2 ^ (d - 1)) / (2 ^ d)\\ndef mlkemMontReduce (a : Nat) : Nat := let m := (a * mlkemMontQInv) % 65536 let t := (a + m * mlkemQ) / 65536 if t ≥ mlkemQ then t - mlkemQ else t\\ndef mlkemNttFwdButterfly (a b z : Nat) : Nat × Nat := let t := (z * b) % mlkemQ ((a + t) % mlkemQ, (a + mlkemQ - t) % mlkemQ)\\ndef mlkemNttInvButterfly (a' b' z : Nat) : Nat × Nat := ((a' + b') % mlkemQ, (z * ((b' + mlkemQ - a') % mlkemQ)) % mlkemQ)\\ndef mlkemQ : Nat := 3329\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"fips203_mlkem1024\",\"standard_ref\":\"NIST FIPS 203\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_fips203_mlkem1024_correspondence\",\"standard_spec_theorem_blake3\":\"ae797df3a8ebdeb4fea8ef63815ec8684f208e4ded01599cd63bab4ccc503615\",\"standards_lib_blake3\":\"240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-fips203-mlkem1024-sem/v2\"}"
 }

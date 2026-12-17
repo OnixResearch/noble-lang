@@ -1,6 +1,6 @@
 {
-  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"137dff63cd32571ad6e16ededd632615db54e61b656d0bcfae75983a3d5a2df9\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
-  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"ab7dc3e3410d7e11456aacffbd35c0dae43abea22dcde740a80ca3ac7b017e70\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc1035_dns\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"a6a127be39f02b6bc9d05be0a540acf57920ccd14b65a0ccabf1ce0e25a9f362\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"7aecd77281641a169838772a76bd5df97f0dde5a9ad2ed54573b6ff29a215494\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc1035_dns\"}}",
   "dossier": {
     "assumption_ledger": [
       {
@@ -38,7 +38,7 @@
         "tag": -1
       }
     ],
-    "dossier_blake3": "bf163787b9acd6f4ac90d381f24ca3db3a5ea74f7d315afb18d504c46b05328e",
+    "dossier_blake3": "c04625db74fcbedb857820ed02dcf896c4736c3c3092ab9e7d55309ab1881d8c",
     "dual_spec_agreement": {
       "agreed": true,
       "proof_authority": "lean_4_35_triple_kernel_correspondence",
@@ -48,17 +48,17 @@
     "identity": {
       "abi_ids": [
         {
-          "abi_id": "214f17b132e97cde529c0b5bc1fee9ca892ca9a24ed9152874e428a46f297582",
+          "abi_id": "d5443b94e756a377690c70d481ce8e0e99961ed53afd01d602c0b9e44adf7566",
           "calling_conv": "sysv64",
           "fabric": "ooo_cpu",
           "max_stack_bytes": 512,
           "target": "x86_64-unknown-linux-gnu"
         }
       ],
-      "contract_id": "137dff63cd32571ad6e16ededd632615db54e61b656d0bcfae75983a3d5a2df9",
+      "contract_id": "a6a127be39f02b6bc9d05be0a540acf57920ccd14b65a0ccabf1ce0e25a9f362",
       "spec_binding_kind": "behavioral_lean_v2",
       "spec_domain": "noble-spec/v2",
-      "spec_id": "ab7dc3e3410d7e11456aacffbd35c0dae43abea22dcde740a80ca3ac7b017e70",
+      "spec_id": "7aecd77281641a169838772a76bd5df97f0dde5a9ad2ed54573b6ff29a215494",
       "spec_sem_id": "noble-standard-rfc1035-dns-sem/v2"
     },
     "mutation_kill_summary": {
@@ -137,12 +137,12 @@
     "standard_spec_binding": {
       "standard_id": "rfc1035_dns",
       "standard_spec_theorem": "NobleStandardsSpecLib.std_rfc1035_dns_correspondence",
-      "standard_spec_theorem_blake3": "f24f546e29dbe8ce57c6b0e84521ae24d3408094e68ae7d9e3911c78b2b22c2d",
-      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standard_spec_theorem_blake3": "cda21784f2e4097f6c938a7489641d9f3bc7280a9cb220f51310de7ce37885ed",
+      "standards_lib_blake3": "240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527",
       "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
     },
     "title": "IETF RFC 1035 (rfc1035_dns) Mechanized Standard-Spec Dossier v2"
   },
   "schema": "noble-frozen-spec-dossier-artifact/v2",
-  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"dce5dacd3a2f914d678c78a9db19e855bef96164ad38e810ea2c1dbe8a716cb9\",\"lean_defs\":[\"dnsDecodeName\",\"dnsNameStep\",\"dnsParseRecords\",\"dnsWalkNameFuel\",\"dnsWireParseSpec\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def dnsDecodeName (pkt : List Nat) (startOff : Nat) : Int × Nat := let init : StdDnsNameState := { err := 0, cur := startOff, nameLen := 0, jumped := false, wireEnd := startOff, done := false } let res := dnsWalkNameFuel pkt 64 init if res.err != 0 then (res.err, res.wireEnd) else if !res.done then (-3, res.wireEnd) else (0, res.wireEnd)\\ndef dnsNameStep (pkt : List Nat) (st : StdDnsNameState) : StdDnsNameState := if st.err != 0 || st.done then st else if st.cur ≥ pkt.length then { st with err := -2 } else let tag := pkt.getD st.cur 0 if tag == 0 then let nl := st.nameLen + 1 if nl > 255 then { st with err := -5 } else { st with nameLen := nl wireEnd := if st.jumped then st.wireEnd else st.cur + 1 done := true } else if (tag &&& 0xC0) == 0xC0 then if st.cur + 1 ≥ pkt.length then { st with err := -2 } else let lo := pkt.getD (st.cur + 1) 0 let ptr := ((tag &&& 0x3F) <<< 8) ||| lo if 12 ≤ ptr && ptr < st.cur then { st with cur := ptr jumped := true wireEnd := if st.jumped then st.wireEnd else st.cur + 2 } else { st with err := -3 } else if (tag &&& 0xC0) == 0 then let adv := tag + 1 let nextCur := st.cur + adv if nextCur > pkt.length then { st with err := -2 } else let nl := st.nameLen + adv if nl > 255 then { st with err := -5 } else { st with cur := nextCur, nameLen := nl } else { st with err := -4 }\\ndef dnsParseRecords (pkt : List Nat) (qdCount : Nat) : Nat → Nat → Nat → Int | 0, _, _ => 0 | rem + 1, recIdx, off => let (nErr, nextOff) := dnsDecodeName pkt off if nErr != 0 then nErr else if recIdx < qdCount then if nextOff + 4 > pkt.length then -2 else dnsParseRecords pkt qdCount rem (recIdx + 1) (nextOff + 4) else if nextOff + 10 > pkt.length then -2 else let rdLen := (pkt.getD (nextOff + 8) 0 <<< 8) ||| pkt.getD (nextOff + 9) 0 if nextOff + 10 + rdLen > pkt.length then -2 else dnsParseRecords pkt qdCount rem (recIdx + 1) (nextOff + 10 + rdLen)\\ndef dnsWalkNameFuel (pkt : List Nat) : Nat → StdDnsNameState → StdDnsNameState | 0, st => st | k + 1, st => dnsWalkNameFuel pkt k (dnsNameStep pkt st)\\ndef dnsWireParseSpec (op : Int) (pkt : List Nat) : Int := if op != 1 then -44 else if pkt.length < 12 || pkt.length > 512 then -1 else let qd := (pkt.getD 4 0 <<< 8) ||| pkt.getD 5 0 let an := (pkt.getD 6 0 <<< 8) ||| pkt.getD 7 0 let ns := (pkt.getD 8 0 <<< 8) ||| pkt.getD 9 0 let ar := (pkt.getD 10 0 <<< 8) ||| pkt.getD 11 0 let totalRecs := qd + an + ns + ar if totalRecs > 128 then -2 else dnsParseRecords pkt qd totalRecs 0 12\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc1035_dns\",\"standard_ref\":\"IETF RFC 1035\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc1035_dns_correspondence\",\"standard_spec_theorem_blake3\":\"f24f546e29dbe8ce57c6b0e84521ae24d3408094e68ae7d9e3911c78b2b22c2d\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc1035-dns-sem/v2\"}"
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"dce5dacd3a2f914d678c78a9db19e855bef96164ad38e810ea2c1dbe8a716cb9\",\"lean_defs\":[\"dnsDecodeName\",\"dnsNameStep\",\"dnsParseRecords\",\"dnsWalkNameFuel\",\"dnsWireParseSpec\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def dnsDecodeName (pkt : List Nat) (startOff : Nat) : Int × Nat := let init : StdDnsNameState := { err := 0, cur := startOff, nameLen := 0, jumped := false, wireEnd := startOff, done := false } let res := dnsWalkNameFuel pkt 64 init if res.err != 0 then (res.err, res.wireEnd) else if !res.done then (-3, res.wireEnd) else (0, res.wireEnd)\\ndef dnsNameStep (pkt : List Nat) (st : StdDnsNameState) : StdDnsNameState := if st.err != 0 || st.done then st else if st.cur ≥ pkt.length then { st with err := -2 } else let tag := pkt.getD st.cur 0 if tag == 0 then let nl := st.nameLen + 1 if nl > 255 then { st with err := -5 } else { st with nameLen := nl wireEnd := if st.jumped then st.wireEnd else st.cur + 1 done := true } else if (tag &&& 0xC0) == 0xC0 then if st.cur + 1 ≥ pkt.length then { st with err := -2 } else let lo := pkt.getD (st.cur + 1) 0 let ptr := ((tag &&& 0x3F) <<< 8) ||| lo if 12 ≤ ptr && ptr < st.cur then { st with cur := ptr jumped := true wireEnd := if st.jumped then st.wireEnd else st.cur + 2 } else { st with err := -3 } else if (tag &&& 0xC0) == 0 then let adv := tag + 1 let nextCur := st.cur + adv if nextCur > pkt.length then { st with err := -2 } else let nl := st.nameLen + adv if nl > 255 then { st with err := -5 } else { st with cur := nextCur, nameLen := nl } else { st with err := -4 }\\ndef dnsParseRecords (pkt : List Nat) (qdCount : Nat) : Nat → Nat → Nat → Int | 0, _, _ => 0 | rem + 1, recIdx, off => let (nErr, nextOff) := dnsDecodeName pkt off if nErr != 0 then nErr else if recIdx < qdCount then if nextOff + 4 > pkt.length then -2 else dnsParseRecords pkt qdCount rem (recIdx + 1) (nextOff + 4) else if nextOff + 10 > pkt.length then -2 else let rdLen := (pkt.getD (nextOff + 8) 0 <<< 8) ||| pkt.getD (nextOff + 9) 0 if nextOff + 10 + rdLen > pkt.length then -2 else dnsParseRecords pkt qdCount rem (recIdx + 1) (nextOff + 10 + rdLen)\\ndef dnsWalkNameFuel (pkt : List Nat) : Nat → StdDnsNameState → StdDnsNameState | 0, st => st | k + 1, st => dnsWalkNameFuel pkt k (dnsNameStep pkt st)\\ndef dnsWireParseSpec (op : Int) (pkt : List Nat) : Int := if op != 1 then -44 else if pkt.length < 12 || pkt.length > 512 then -1 else let qd := (pkt.getD 4 0 <<< 8) ||| pkt.getD 5 0 let an := (pkt.getD 6 0 <<< 8) ||| pkt.getD 7 0 let ns := (pkt.getD 8 0 <<< 8) ||| pkt.getD 9 0 let ar := (pkt.getD 10 0 <<< 8) ||| pkt.getD 11 0 let totalRecs := qd + an + ns + ar if totalRecs > 128 then -2 else dnsParseRecords pkt qd totalRecs 0 12\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc1035_dns\",\"standard_ref\":\"IETF RFC 1035\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc1035_dns_correspondence\",\"standard_spec_theorem_blake3\":\"cda21784f2e4097f6c938a7489641d9f3bc7280a9cb220f51310de7ce37885ed\",\"standards_lib_blake3\":\"240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc1035-dns-sem/v2\"}"
 }

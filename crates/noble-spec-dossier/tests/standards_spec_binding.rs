@@ -257,7 +257,7 @@ fn rfcspec_case_02_tampered_standard_spec_correspondence_rejected_fail_closed() 
 
     // 9. Smuggling `sorry` into a correspondence theorem -> E_DOSSIER_STANDARD_SPEC_UNPROVED.
     let sorry_src = orig_src.replacen(
-        "⟨blake3_kat_empty_vector, blake3_kat_64b_vector, blake3_kat_multichunk_vector⟩",
+        "blake3_kat_empty_vector",
         "sorry",
         1,
     );

@@ -1,6 +1,6 @@
 {
-  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"c9a1f43408ba286d34511997df1e16cbf31572ebef18353c1adc2cb620d5f032\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
-  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"0512a7eabc77485cbdc499a9b9c55df2ff4ff36a8bf77f9d18f8298bd4a9dfb7\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc3629_utf8\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"2f839a35ac28990c6cfab091f0854e911c5dc3a2be8bd6de4a555b7e9d32b61c\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"b43ed7ab3c4faa96d854da6f445a23509c853047587eb9994a46ad52b4079e8d\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc3629_utf8\"}}",
   "dossier": {
     "assumption_ledger": [
       {
@@ -37,7 +37,7 @@
         "tag": -1
       }
     ],
-    "dossier_blake3": "17f411e68cd4edfce2fd9644dde5ea548c9d4eb9f923dfac50f817d24b679604",
+    "dossier_blake3": "2f3b79fc7a6dcd799b0cb0b5282a3157167fe52f0e7abdf66cc13aaeb6df2b1e",
     "dual_spec_agreement": {
       "agreed": true,
       "proof_authority": "lean_4_35_triple_kernel_correspondence",
@@ -47,17 +47,17 @@
     "identity": {
       "abi_ids": [
         {
-          "abi_id": "de4d3d2266547d81d762d04fb173694493272fc2d31f1eba4bc3fb1cb75706fb",
+          "abi_id": "b10ea72038c46cfddd4b3669c66bace5d0383b6c766402f4327cefb3cafce46d",
           "calling_conv": "sysv64",
           "fabric": "ooo_cpu",
           "max_stack_bytes": 512,
           "target": "x86_64-unknown-linux-gnu"
         }
       ],
-      "contract_id": "c9a1f43408ba286d34511997df1e16cbf31572ebef18353c1adc2cb620d5f032",
+      "contract_id": "2f839a35ac28990c6cfab091f0854e911c5dc3a2be8bd6de4a555b7e9d32b61c",
       "spec_binding_kind": "behavioral_lean_v2",
       "spec_domain": "noble-spec/v2",
-      "spec_id": "0512a7eabc77485cbdc499a9b9c55df2ff4ff36a8bf77f9d18f8298bd4a9dfb7",
+      "spec_id": "b43ed7ab3c4faa96d854da6f445a23509c853047587eb9994a46ad52b4079e8d",
       "spec_sem_id": "noble-standard-rfc3629-utf8-sem/v2"
     },
     "mutation_kill_summary": {
@@ -136,12 +136,12 @@
     "standard_spec_binding": {
       "standard_id": "rfc3629_utf8",
       "standard_spec_theorem": "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence",
-      "standard_spec_theorem_blake3": "e70fecdd5b62fcc8d86fd151674ee4c6af3b75d4c5dc4bf51bda04b9152deb85",
-      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standard_spec_theorem_blake3": "1232d26a82e0331af9426fd027bd67acc714137e0735374e6d9aa9dd05b83f9b",
+      "standards_lib_blake3": "240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527",
       "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
     },
     "title": "IETF RFC 3629 (rfc3629_utf8) Mechanized Standard-Spec Dossier v2"
   },
   "schema": "noble-frozen-spec-dossier-artifact/v2",
-  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"a2edb7b818d48b1bffea2d33f7f2d6d091d7bf4dd49ec52e0db69ceaa8f79e24\",\"lean_defs\":[\"inByteSpan\",\"utf8StepAt\",\"utf8ValidateFuel\",\"utf8ValidateList\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"@[inline] def inByteSpan (b lo span : Nat) : Bool := lo ≤ b && b < lo + span\\ndef utf8StepAt (rd : Nat → Nat) (len off : Nat) : Option Nat := let b0 := rd off if b0 < 0x80 then some (off + 1) else if b0 < 0xC2 then none else if b0 < 0xE0 then if off + 2 ≤ len then let b1 := rd (off + 1) if inByteSpan b1 0x80 0x40 then some (off + 2) else none else none else if b0 < 0xF0 then if off + 3 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) if !inByteSpan b2 0x80 0x40 then none else if b0 == 0xE0 then if inByteSpan b1 0xA0 0x20 then some (off + 3) else none else if b0 == 0xED then if inByteSpan b1 0x80 0x20 then some (off + 3) else none else if inByteSpan b1 0x80 0x40 then some (off + 3) else none else none else if b0 ≤ 0xF4 then if off + 4 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) let b3 := rd (off + 3) if !inByteSpan b2 0x80 0x40 then none else if !inByteSpan b3 0x80 0x40 then none else if b0 == 0xF0 then if inByteSpan b1 0x90 0x30 then some (off + 4) else none else if b0 == 0xF4 then if inByteSpan b1 0x80 0x10 then some (off + 4) else none else if inByteSpan b1 0x80 0x40 then some (off + 4) else none else none else none\\ndef utf8ValidateFuel (rd : Nat → Nat) (len : Nat) : Nat → Nat → Bool | 0, off => off ≥ len | fuel + 1, off => if off ≥ len then true else match utf8StepAt rd len off with | some nextOff => utf8ValidateFuel rd len fuel nextOff | none => false\\ndef utf8ValidateList (bs : List Nat) : Bool := let rd := fun i => bs.getD i 0 utf8ValidateFuel rd bs.length bs.length 0\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc3629_utf8\",\"standard_ref\":\"IETF RFC 3629\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc3629_utf8_correspondence\",\"standard_spec_theorem_blake3\":\"e70fecdd5b62fcc8d86fd151674ee4c6af3b75d4c5dc4bf51bda04b9152deb85\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc3629-utf8-sem/v2\"}"
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"a2edb7b818d48b1bffea2d33f7f2d6d091d7bf4dd49ec52e0db69ceaa8f79e24\",\"lean_defs\":[\"inByteSpan\",\"utf8StepAt\",\"utf8ValidateFuel\",\"utf8ValidateList\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"@[inline] def inByteSpan (b lo span : Nat) : Bool := lo ≤ b && b < lo + span\\ndef utf8StepAt (rd : Nat → Nat) (len off : Nat) : Option Nat := let b0 := rd off if b0 < 0x80 then some (off + 1) else if b0 < 0xC2 then none else if b0 < 0xE0 then if off + 2 ≤ len then let b1 := rd (off + 1) if inByteSpan b1 0x80 0x40 then some (off + 2) else none else none else if b0 < 0xF0 then if off + 3 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) if !inByteSpan b2 0x80 0x40 then none else if b0 == 0xE0 then if inByteSpan b1 0xA0 0x20 then some (off + 3) else none else if b0 == 0xED then if inByteSpan b1 0x80 0x20 then some (off + 3) else none else if inByteSpan b1 0x80 0x40 then some (off + 3) else none else none else if b0 ≤ 0xF4 then if off + 4 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) let b3 := rd (off + 3) if !inByteSpan b2 0x80 0x40 then none else if !inByteSpan b3 0x80 0x40 then none else if b0 == 0xF0 then if inByteSpan b1 0x90 0x30 then some (off + 4) else none else if b0 == 0xF4 then if inByteSpan b1 0x80 0x10 then some (off + 4) else none else if inByteSpan b1 0x80 0x40 then some (off + 4) else none else none else none\\ndef utf8ValidateFuel (rd : Nat → Nat) (len : Nat) : Nat → Nat → Bool | 0, off => off ≥ len | fuel + 1, off => if off ≥ len then true else match utf8StepAt rd len off with | some nextOff => utf8ValidateFuel rd len fuel nextOff | none => false\\ndef utf8ValidateList (bs : List Nat) : Bool := let rd := fun i => bs.getD i 0 utf8ValidateFuel rd bs.length bs.length 0\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc3629_utf8\",\"standard_ref\":\"IETF RFC 3629\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc3629_utf8_correspondence\",\"standard_spec_theorem_blake3\":\"1232d26a82e0331af9426fd027bd67acc714137e0735374e6d9aa9dd05b83f9b\",\"standards_lib_blake3\":\"240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc3629-utf8-sem/v2\"}"
 }

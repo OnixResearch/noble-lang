@@ -1,6 +1,6 @@
 {
-  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"5efcfee0ff065fef7ec23a26eb514461e3a5db5a4543a9530a78e4644923952e\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
-  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"35f501ce595133266f1898fa538988e114df7933df63968659dea029e1bbeedc\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"sp800_208_lms_hss\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"8244ba67e6dd3d86935dd434305ad2b5069ffa2b1562e87a1f5b0dcb46e51dd5\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"a6f90b78c3ab02cca74e177fb842ba38e8361ef26b73924b688e1e91071140b3\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"sp800_208_lms_hss\"}}",
   "dossier": {
     "assumption_ledger": [
       {
@@ -9,7 +9,7 @@
       }
     ],
     "behavioral_spec_binding": {
-      "canonical_behavioral_spec_blake3": "7b440b4ff2218110231d4d6a540f7c261fd3935d6872fb7ee0231f3778fb4861",
+      "canonical_behavioral_spec_blake3": "a76d0ef3d8cf36d216bf98d567cb41be2df575b7bcc31474a1a6039fc66b11cb",
       "lean_defs": [
         "hssL2Verify",
         "lmotsChain",
@@ -42,7 +42,7 @@
         "tag": -1
       }
     ],
-    "dossier_blake3": "131d76f336a8513ee9fc9db236fcb48d8e48583e117e2617ce514967087a2fb6",
+    "dossier_blake3": "dd72861b06e8b1f91acdec57bf7682d8a202897b8b72f3dd4b6026b59cab0854",
     "dual_spec_agreement": {
       "agreed": true,
       "proof_authority": "lean_4_35_triple_kernel_correspondence",
@@ -52,17 +52,17 @@
     "identity": {
       "abi_ids": [
         {
-          "abi_id": "b30edd4ab45ca9becd2c8574693ac6dad6450767b43eda4a16234d7053bceb66",
+          "abi_id": "f495ba9a06c00d7b3b1f7e3213fbd21215f95c580ccf80f46f93b9c7fbd4f163",
           "calling_conv": "sysv64",
           "fabric": "ooo_cpu",
           "max_stack_bytes": 512,
           "target": "x86_64-unknown-linux-gnu"
         }
       ],
-      "contract_id": "5efcfee0ff065fef7ec23a26eb514461e3a5db5a4543a9530a78e4644923952e",
+      "contract_id": "8244ba67e6dd3d86935dd434305ad2b5069ffa2b1562e87a1f5b0dcb46e51dd5",
       "spec_binding_kind": "behavioral_lean_v2",
       "spec_domain": "noble-spec/v2",
-      "spec_id": "35f501ce595133266f1898fa538988e114df7933df63968659dea029e1bbeedc",
+      "spec_id": "a6f90b78c3ab02cca74e177fb842ba38e8361ef26b73924b688e1e91071140b3",
       "spec_sem_id": "noble-standard-sp800-208-lms-hss-sem/v2"
     },
     "mutation_kill_summary": {
@@ -141,12 +141,12 @@
     "standard_spec_binding": {
       "standard_id": "sp800_208_lms_hss",
       "standard_spec_theorem": "NobleStandardsSpecLib.std_sp800_208_lms_hss_correspondence",
-      "standard_spec_theorem_blake3": "9211b7966c9f929daae7e6a8b88576781dc37e92285953be08ec118133822b40",
-      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standard_spec_theorem_blake3": "0cc2aca3d851b1445dcc70bfdd5b511f6e90457a32afe1190852aaf62111fcd0",
+      "standards_lib_blake3": "240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527",
       "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
     },
     "title": "NIST SP 800-208 / RFC 8554 (sp800_208_lms_hss) Mechanized Standard-Spec Dossier v2"
   },
   "schema": "noble-frozen-spec-dossier-artifact/v2",
-  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"7b440b4ff2218110231d4d6a540f7c261fd3935d6872fb7ee0231f3778fb4861\",\"lean_defs\":[\"hssL2Verify\",\"lmotsChain\",\"lmotsChainStep\",\"lmotsCksmSum\",\"lmotsShakeN32W8\",\"lmsMerkleClimb\",\"lmsShakeM32H5\",\"lmsVerify\",\"lmsWellFormed\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def hssL2Verify (rootPub childPub : StdLmsPubKey) (rootSig childSig : StdLmsSig) (msg : List Nat) : StdLmsVerifyResult := match lmsVerify rootPub rootSig (lmsSerializePubKey childPub) with | .ok => lmsVerify childPub childSig msg | .err c => .err c\\ndef lmotsChain (I : List Nat) (q i : Nat) : Nat → Nat → List Nat → List Nat | _, 0, tmp => tmp | j, steps + 1, tmp => lmotsChain I q i (j + 1) steps (lmotsChainStep I q i j tmp)\\ndef lmotsChainStep (I : List Nat) (q i j : Nat) (tmp : List Nat) : List Nat := shake256_32 (I ++ u32be q ++ u16be i ++ [j % 256] ++ tmp)\\ndef lmotsCksmSum : List Nat → Nat | [] => 0 | b :: bs => (255 - b % 256) + lmotsCksmSum bs\\ndef lmotsShakeN32W8 : Nat := 0x0000000c\\ndef lmsMerkleClimb (I : List Nat) : Nat → List Nat → List (List Nat) → List Nat | _, cur, [] => cur | nodeNum, cur, sib :: rest => let parent := nodeNum / 2 let next := if nodeNum % 2 == 1 then lmsInternalHash I parent sib cur else lmsInternalHash I parent cur sib lmsMerkleClimb I parent next rest\\ndef lmsShakeM32H5 : Nat := 0x0000000f\\ndef lmsVerify (pub : StdLmsPubKey) (sig : StdLmsSig) (msg : List Nat) : StdLmsVerifyResult := if msg.length > 1024 then .err (-1) else if pub.lmsType != lmsShakeM32H5 || pub.otsType != lmotsShakeN32W8 then .err (-2) else if sig.otsType != lmotsShakeN32W8 || sig.lmsType != lmsShakeM32H5 then .err (-3) else if sig.q ≥ 32 then .err (-4) else if !lmsWellFormed pub sig then .err (-5) else let tc := lmsComputeRoot pub.treeI sig msg if ctBytesEq tc pub.root then .ok else .err (-33)\\ndef lmsWellFormed (pub : StdLmsPubKey) (sig : StdLmsSig) : Bool := pub.treeI.length == 16 && pub.root.length == 32 && sig.C.length == 32 && sig.y.length == 34 && sig.path.length == 5 && sig.y.all (·.length == 32) && sig.path.all (·.length == 32)\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"sp800_208_lms_hss\",\"standard_ref\":\"NIST SP 800-208 / RFC 8554\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_sp800_208_lms_hss_correspondence\",\"standard_spec_theorem_blake3\":\"9211b7966c9f929daae7e6a8b88576781dc37e92285953be08ec118133822b40\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-sp800-208-lms-hss-sem/v2\"}"
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"a76d0ef3d8cf36d216bf98d567cb41be2df575b7bcc31474a1a6039fc66b11cb\",\"lean_defs\":[\"hssL2Verify\",\"lmotsChain\",\"lmotsChainStep\",\"lmotsCksmSum\",\"lmotsShakeN32W8\",\"lmsMerkleClimb\",\"lmsShakeM32H5\",\"lmsVerify\",\"lmsWellFormed\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def hssL2Verify (rootPub childPub : StdLmsPubKey) (rootSig childSig : StdLmsSig) (msg : List Nat) : StdLmsVerifyResult := match lmsVerify rootPub rootSig (lmsSerializePubKey childPub) with | .ok => lmsVerify childPub childSig msg | .err c => .err c\\ndef lmotsChain (I : List Nat) (q i : Nat) : Nat → Nat → List Nat → List Nat | _, 0, tmp => tmp | j, steps + 1, tmp => lmotsChain I q i (j + 1) steps (lmotsChainStep I q i j tmp)\\ndef lmotsChainStep (I : List Nat) (q i j : Nat) (tmp : List Nat) : List Nat := shake256_32 (I ++ u32be q ++ u16be i ++ [j % 256] ++ tmp)\\ndef lmotsCksmSum : List Nat → Nat | [] => 0 | b :: bs => (255 - b % 256) + lmotsCksmSum bs\\ndef lmotsShakeN32W8 : Nat := 0x0000000c\\ndef lmsMerkleClimb (I : List Nat) : Nat → List Nat → List (List Nat) → List Nat | _, cur, [] => cur | nodeNum, cur, sib :: rest => let parent := nodeNum / 2 let next := if nodeNum % 2 == 1 then lmsInternalHash I parent sib cur else lmsInternalHash I parent cur sib lmsMerkleClimb I parent next rest\\ndef lmsShakeM32H5 : Nat := 0x0000000f\\ndef lmsVerify (pub : StdLmsPubKey) (sig : StdLmsSig) (msg : List Nat) : StdLmsVerifyResult := if pub.lmsType != lmsShakeM32H5 || pub.otsType != lmotsShakeN32W8 then .err (-2) else if sig.otsType != lmotsShakeN32W8 || sig.lmsType != lmsShakeM32H5 then .err (-3) else if sig.q ≥ 32 then .err (-4) else if !lmsWellFormed pub sig then .err (-5) else let tc := lmsComputeRoot pub.treeI sig msg if ctBytesEq tc pub.root then .ok else .err (-33)\\ndef lmsWellFormed (pub : StdLmsPubKey) (sig : StdLmsSig) : Bool := pub.treeI.length == 16 && pub.root.length == 32 && sig.C.length == 32 && sig.y.length == 34 && sig.path.length == 5 && sig.y.all (·.length == 32) && sig.path.all (·.length == 32)\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"sp800_208_lms_hss\",\"standard_ref\":\"NIST SP 800-208 / RFC 8554\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_sp800_208_lms_hss_correspondence\",\"standard_spec_theorem_blake3\":\"0cc2aca3d851b1445dcc70bfdd5b511f6e90457a32afe1190852aaf62111fcd0\",\"standards_lib_blake3\":\"240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-sp800-208-lms-hss-sem/v2\"}"
 }

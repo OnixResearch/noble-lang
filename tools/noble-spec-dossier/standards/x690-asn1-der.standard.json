@@ -1,6 +1,6 @@
 {
-  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"ed3ea25dec8cba014d5cc34eca2744088e2e0770163265523b7fb7c576d4ef96\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
-  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"3cc16495898bd7a8f230c12a54545a76dc82e9344e485d48215c8f127e8fb6c3\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"x690_asn1_der\"}}",
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"8f8df5ae389dfc9623270bed931eb7e1b54720e9ef9260d89a42f639bafcc73d\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"79964bd816a650ea7f4819372e9d2847a67249459bf5906a1b2c3bda13e7e1b8\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"x690_asn1_der\"}}",
   "dossier": {
     "assumption_ledger": [
       {
@@ -36,7 +36,7 @@
         "tag": -1
       }
     ],
-    "dossier_blake3": "578f184422f62e82917c9d16e8e7c47f5a6be17b9431a6059729566a49858859",
+    "dossier_blake3": "baf97c520e59e5ccd11d176b17c3458b240a71979ab829193d2dae5263702fc1",
     "dual_spec_agreement": {
       "agreed": true,
       "proof_authority": "lean_4_35_triple_kernel_correspondence",
@@ -46,17 +46,17 @@
     "identity": {
       "abi_ids": [
         {
-          "abi_id": "8d27860f1b65db3ed86300b583780543c9f51cdb1584544a602b6a83bdbb07f3",
+          "abi_id": "9bae11336d36c4f81d3f13acb6bb366deb2244201b49679c300f4dac39267c17",
           "calling_conv": "sysv64",
           "fabric": "ooo_cpu",
           "max_stack_bytes": 512,
           "target": "x86_64-unknown-linux-gnu"
         }
       ],
-      "contract_id": "ed3ea25dec8cba014d5cc34eca2744088e2e0770163265523b7fb7c576d4ef96",
+      "contract_id": "8f8df5ae389dfc9623270bed931eb7e1b54720e9ef9260d89a42f639bafcc73d",
       "spec_binding_kind": "behavioral_lean_v2",
       "spec_domain": "noble-spec/v2",
-      "spec_id": "3cc16495898bd7a8f230c12a54545a76dc82e9344e485d48215c8f127e8fb6c3",
+      "spec_id": "79964bd816a650ea7f4819372e9d2847a67249459bf5906a1b2c3bda13e7e1b8",
       "spec_sem_id": "noble-standard-x690-asn1-der-sem/v2"
     },
     "mutation_kill_summary": {
@@ -135,12 +135,12 @@
     "standard_spec_binding": {
       "standard_id": "x690_asn1_der",
       "standard_spec_theorem": "NobleStandardsSpecLib.std_x690_asn1_der_correspondence",
-      "standard_spec_theorem_blake3": "056532c7953c03deecd18e19f016ad9ddbb427031da9c85d8fd543150b0b8af2",
-      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standard_spec_theorem_blake3": "ca26274b5caa055ad94a5a01ef7b6ed3d3a9b12515167e6a4e5a490168d3d75a",
+      "standards_lib_blake3": "240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527",
       "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
     },
     "title": "ITU-T X.690 DER (x690_asn1_der) Mechanized Standard-Spec Dossier v2"
   },
   "schema": "noble-frozen-spec-dossier-artifact/v2",
-  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"b931faff17eae749f978f81d56d93205633d2c95b09323df7a391074284a8fe3\",\"lean_defs\":[\"asn1DerGateSpec\",\"derLengthFormCanonical\",\"stdUlt64Msb\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def asn1DerGateSpec (hdrFlags isLong contentLen hdrLen remBuf depth trailing : BitVec 64) : BitVec 64 := let nzLong := (((0#64 - isLong) ||| isLong) >>> 63) let c128 := contentLen >>> 7 let ge128 := (((0#64 - c128) ||| c128) >>> 63) let nonMin := nzLong &&& (ge128 ^^^ nzLong) let total := hdrLen + contentLen ((((hdrFlags ||| (depth >>> 5)) ||| trailing) ||| nonMin) ||| stdUlt64Msb total hdrLen) ||| stdUlt64Msb remBuf total\\ndef derLengthFormCanonical (isLong : Bool) (contentLen : Nat) : Bool := if isLong then contentLen ≥ 128 else contentLen < 128\\ndef stdUlt64Msb (x y : BitVec 64) : BitVec 64 := let d := x - y; (d ^^^ ((d ^^^ y) &&& (x ^^^ y))) >>> 63\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"x690_asn1_der\",\"standard_ref\":\"ITU-T X.690 DER\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_x690_asn1_der_correspondence\",\"standard_spec_theorem_blake3\":\"056532c7953c03deecd18e19f016ad9ddbb427031da9c85d8fd543150b0b8af2\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-x690-asn1-der-sem/v2\"}"
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"b931faff17eae749f978f81d56d93205633d2c95b09323df7a391074284a8fe3\",\"lean_defs\":[\"asn1DerGateSpec\",\"derLengthFormCanonical\",\"stdUlt64Msb\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def asn1DerGateSpec (hdrFlags isLong contentLen hdrLen remBuf depth trailing : BitVec 64) : BitVec 64 := let nzLong := (((0#64 - isLong) ||| isLong) >>> 63) let c128 := contentLen >>> 7 let ge128 := (((0#64 - c128) ||| c128) >>> 63) let nonMin := nzLong &&& (ge128 ^^^ nzLong) let total := hdrLen + contentLen ((((hdrFlags ||| (depth >>> 5)) ||| trailing) ||| nonMin) ||| stdUlt64Msb total hdrLen) ||| stdUlt64Msb remBuf total\\ndef derLengthFormCanonical (isLong : Bool) (contentLen : Nat) : Bool := if isLong then contentLen ≥ 128 else contentLen < 128\\ndef stdUlt64Msb (x y : BitVec 64) : BitVec 64 := let d := x - y; (d ^^^ ((d ^^^ y) &&& (x ^^^ y))) >>> 63\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"x690_asn1_der\",\"standard_ref\":\"ITU-T X.690 DER\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_x690_asn1_der_correspondence\",\"standard_spec_theorem_blake3\":\"ca26274b5caa055ad94a5a01ef7b6ed3d3a9b12515167e6a4e5a490168d3d75a\",\"standards_lib_blake3\":\"240c6efcb622bb86a27ae8ef74c4f4e089dcf4aa4f285caef8fcdc5eee48b527\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-x690-asn1-der-sem/v2\"}"
 }
