@@ -16,15 +16,16 @@
 //!      slot via Verus-verified `wx_hotswap_core` (`RwNx -> RxClean -> TLB flushed`) and
 //!      sealed via `ExecMemoryPort` BEFORE atomic commit (`wx_commit_hotswap`).
 //!   4. Old active slots transition atomically to `PagePermState::Revoked` (`P=0` guard page)
-//!      and are NEVER reused; atomic rollback re-stages the previous verified generation into
-//!      a fresh disjoint W^X page range (`2 -> 1` logical generation, strictly monotonic
-//!      hardware `wx_epoch`).
+//!      and their underlying RX regions are immediately unmapped via [`RevocableExecMemoryPort`]
+//!      (`RxClean -> GuardUnmapped`, zero leaked RX pages); atomic rollback re-stages the previous
+//!      verified artifact into a fresh disjoint W^X page range with strictly monotonic logical
+//!      generation (`2 -> 3`, never backwards `2 -> 1`) and strictly monotonic hardware `wx_epoch`.
 //!
 //! Security & TCB Invariants:
 //! - `#![no_std]` + `alloc`, `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`,
 //!   ZERO `..` struct wildcards, ZERO `Deserialize` on verified receipts/handles.
 
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{collections::BTreeMap, format, string::String, vec::Vec};
 use core::fmt;
 
 use noble_pcc_elf_core::wx_hotswap_core::{
@@ -32,13 +33,20 @@ use noble_pcc_elf_core::wx_hotswap_core::{
     wx_seal_rx_after_verify, WxHotswapError, WxPageSlot, WX_MAX_PAGES, WX_PAGE_SIZE_4K,
 };
 use noble_verify_core::npkg_v3_core::{
-    NpkgV3Auth, NpkgV3ReplayPolicy, E_NPKG_V3_UNBOUND_STATEMENT,
+    NpkgV3Auth, NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView, E_NPKG_V3_UNBOUND_STATEMENT,
 };
-use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
+use noble_verify_core::ports::{
+    ExecMemoryError, ExecMemoryPort, ExecRegionId, SealedExecRegion, SimulatedWxMemoryPort,
+    WxPageState, E_EXEC_MEM_UNKNOWN_REGION,
+};
 use noble_verify_core::pqc_lms::{ct_root_eq, encode_hex};
+use noble_verify_core::vcgen_refine_pipeline::refinements::{
+    check_refinement_subtyping_variance, RefinementCalleeContract,
+    E_NSTO_SUBTYPE_VARIANCE_VIOLATION,
+};
 
 use crate::baremetal_hotswap::{MAX_BAREMETAL_CODE_BYTES, MAX_REVOKED_SLOT_HISTORY};
-use crate::npkg_v3::{verify_npkg_v3_and_seal_rx, verify_npkg_v3_embed_nostd, VerifiedNpkgV3EmbedBinding};
+use crate::npkg_v3::{verify_npkg_v3_embed_nostd, VerifiedNpkgV3EmbedBinding};
 
 /// 4 KiB chunk-group granularity (bit-identical with `noble-iroh-store::bao_stream_verify`).
 pub const SPEC_BAO_CHUNK_GROUP_BYTES: usize = 4096;
@@ -75,6 +83,189 @@ pub const E_SPEC_HOTSWAP_REVOKED_RANGE_REUSE: &str = "E_SPEC_HOTSWAP_REVOKED_RAN
 pub const E_SPEC_HOTSWAP_GENERATION_OVERFLOW: &str = "E_SPEC_HOTSWAP_GENERATION_OVERFLOW";
 pub const E_SPEC_HOTSWAP_NO_ROLLBACK_HISTORY: &str = "E_SPEC_HOTSWAP_NO_ROLLBACK_HISTORY";
 pub const E_SPEC_HOTSWAP_NOT_EXECUTABLE: &str = "E_SPEC_HOTSWAP_NOT_EXECUTABLE";
+pub const E_SPEC_HOTSWAP_STACK_BELOW_PROVEN: &str = "E_SPEC_HOTSWAP_STACK_BELOW_PROVEN";
+pub const E_SPEC_HOTSWAP_STACK_WIDENED: &str = "E_SPEC_HOTSWAP_STACK_WIDENED";
+pub const E_SPEC_HOTSWAP_FUEL_WIDENED: &str = "E_SPEC_HOTSWAP_FUEL_WIDENED";
+pub const E_SPEC_HOTSWAP_SUBTYPE_VARIANCE_VIOLATION: &str = E_NSTO_SUBTYPE_VARIANCE_VIOLATION;
+pub const E_SPEC_HOTSWAP_EXEC_MEM_REVOKE_FAILED: &str = "E_SPEC_HOTSWAP_EXEC_MEM_REVOKE_FAILED";
+pub const E_EXEC_MEM_ALREADY_REVOKED: &str = "E_EXEC_MEM_ALREADY_REVOKED";
+pub const E_EXEC_MEM_NOT_SEALED: &str = "E_EXEC_MEM_NOT_SEALED";
+pub const E_EXEC_MEM_SEAL_MISMATCH: &str = "E_EXEC_MEM_SEAL_MISMATCH";
+
+/// Lifecycle state tracked by [`RevocableInMemoryExecPort`] for W^X RX regions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RevocableRxState {
+    RwNx,
+    RxClean,
+    GuardUnmapped,
+}
+
+/// Hardware/simulator RX revocation extension port for [`ExecMemoryPort`].
+///
+/// Defined directly in `noble-embed::spec_hotswap` (leaving bedrock `noble_verify_core::ports`
+/// untouched) so [`SpecHandle`] can immediately revoke replaced and failed-commit RX regions
+/// (`RxClean -> GuardUnmapped`), guaranteeing at most ONE live `RxClean` region per handle.
+pub trait RevocableExecMemoryPort: ExecMemoryPort {
+    /// Permanently revoke / unmap a sealed `RxClean` region (`RxClean -> GuardUnmapped`).
+    fn revoke_rx_region(&mut self, region: SealedExecRegion) -> Result<(), ExecMemoryError>;
+
+    /// Number of currently live, unrevoked `RxClean` executable regions.
+    fn active_rx_region_count(&self) -> usize;
+}
+
+/// Safe `#![no_std]` + `alloc` revocable W^X executable memory port wrapping
+/// [`SimulatedWxMemoryPort`] with explicit `RwNx -> RxClean -> GuardUnmapped` state transitions.
+#[derive(Debug)]
+pub struct RevocableInMemoryExecPort {
+    inner: SimulatedWxMemoryPort,
+    states: BTreeMap<ExecRegionId, RevocableRxState>,
+    active_rx_regions: BTreeMap<ExecRegionId, SealedExecRegion>,
+    revoked_regions: BTreeMap<ExecRegionId, SealedExecRegion>,
+    active_rx_bytes: usize,
+}
+
+impl RevocableInMemoryExecPort {
+    pub const fn new(max_total_bytes: usize) -> Self {
+        Self {
+            inner: SimulatedWxMemoryPort::new(max_total_bytes),
+            states: BTreeMap::new(),
+            active_rx_regions: BTreeMap::new(),
+            revoked_regions: BTreeMap::new(),
+            active_rx_bytes: 0,
+        }
+    }
+
+    pub const fn allocated_bytes(&self) -> usize {
+        self.inner.allocated_bytes()
+    }
+
+    pub const fn active_rx_bytes(&self) -> usize {
+        self.active_rx_bytes
+    }
+
+    pub fn active_rx_region_count(&self) -> usize {
+        self.active_rx_regions.len()
+    }
+
+    pub fn revoked_rx_region_count(&self) -> usize {
+        self.revoked_regions.len()
+    }
+
+    pub fn revocable_state(&self, region: ExecRegionId) -> Option<RevocableRxState> {
+        self.states.get(&region).copied()
+    }
+
+    /// Inspect immutable bytes of a currently active (non-revoked) `RxClean` region.
+    pub fn read_sealed_bytes(&self, region: ExecRegionId) -> Result<&[u8], ExecMemoryError> {
+        match self.states.get(&region) {
+            Some(RevocableRxState::GuardUnmapped) => Err(ExecMemoryError::new(
+                E_EXEC_MEM_ALREADY_REVOKED,
+                format!("region {} was revoked to GuardUnmapped", region.raw()),
+            )),
+            _ => self.inner.read_sealed_bytes(region),
+        }
+    }
+}
+
+impl ExecMemoryPort for RevocableInMemoryExecPort {
+    fn alloc_rw_pages(&mut self, byte_len: usize) -> Result<ExecRegionId, ExecMemoryError> {
+        let id = self.inner.alloc_rw_pages(byte_len)?;
+        self.states.insert(id, RevocableRxState::RwNx);
+        Ok(id)
+    }
+
+    fn write_code(
+        &mut self,
+        region: ExecRegionId,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), ExecMemoryError> {
+        if matches!(self.states.get(&region), Some(RevocableRxState::GuardUnmapped)) {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_ALREADY_REVOKED,
+                format!("write rejected on revoked GuardUnmapped region {}", region.raw()),
+            ));
+        }
+        self.inner.write_code(region, offset, bytes)
+    }
+
+    fn seal_rx_and_flush(
+        &mut self,
+        region: ExecRegionId,
+    ) -> Result<SealedExecRegion, ExecMemoryError> {
+        if matches!(self.states.get(&region), Some(RevocableRxState::GuardUnmapped)) {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_ALREADY_REVOKED,
+                format!("seal rejected on revoked GuardUnmapped region {}", region.raw()),
+            ));
+        }
+        let sealed = self.inner.seal_rx_and_flush(region)?;
+        self.states.insert(region, RevocableRxState::RxClean);
+        self.active_rx_regions.insert(region, sealed);
+        self.active_rx_bytes = self
+            .active_rx_bytes
+            .saturating_add(sealed.page_aligned_len());
+        Ok(sealed)
+    }
+
+    fn region_state(&self, region: ExecRegionId) -> Result<WxPageState, ExecMemoryError> {
+        if matches!(self.states.get(&region), Some(RevocableRxState::GuardUnmapped)) {
+            return Err(ExecMemoryError::new(
+                E_EXEC_MEM_ALREADY_REVOKED,
+                format!("region {} is GuardUnmapped (revoked)", region.raw()),
+            ));
+        }
+        self.inner.region_state(region)
+    }
+}
+
+impl RevocableExecMemoryPort for RevocableInMemoryExecPort {
+    fn revoke_rx_region(&mut self, region: SealedExecRegion) -> Result<(), ExecMemoryError> {
+        let id = region.region_id();
+        match self.states.get(&id).copied() {
+            Some(RevocableRxState::RxClean) => {
+                let recorded = self.active_rx_regions.get(&id).copied().ok_or_else(|| {
+                    ExecMemoryError::new(
+                        E_EXEC_MEM_UNKNOWN_REGION,
+                        format!("active RX table missing region {}", id.raw()),
+                    )
+                })?;
+                if recorded != region {
+                    return Err(ExecMemoryError::new(
+                        E_EXEC_MEM_SEAL_MISMATCH,
+                        format!(
+                            "revoke_rx_region witness mismatch for region {}",
+                            id.raw()
+                        ),
+                    ));
+                }
+                let _removed = self.active_rx_regions.remove(&id);
+                self.states.insert(id, RevocableRxState::GuardUnmapped);
+                self.revoked_regions.insert(id, region);
+                self.active_rx_bytes = self
+                    .active_rx_bytes
+                    .saturating_sub(region.page_aligned_len());
+                Ok(())
+            }
+            Some(RevocableRxState::GuardUnmapped) => Err(ExecMemoryError::new(
+                E_EXEC_MEM_ALREADY_REVOKED,
+                format!("region {} is already revoked (GuardUnmapped)", id.raw()),
+            )),
+            Some(RevocableRxState::RwNx) => Err(ExecMemoryError::new(
+                E_EXEC_MEM_NOT_SEALED,
+                format!("cannot revoke unsealed RwNx region {}", id.raw()),
+            )),
+            None => Err(ExecMemoryError::new(
+                E_EXEC_MEM_UNKNOWN_REGION,
+                format!("unknown executable region id {}", id.raw()),
+            )),
+        }
+    }
+
+    fn active_rx_region_count(&self) -> usize {
+        self.active_rx_regions.len()
+    }
+}
 
 /// Immutable content-addressed Layer-1 specification identity (`spec_id`).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -127,6 +318,11 @@ pub enum SpecHotSwapErrorKind {
     GenerationOverflow,
     NoRollbackHistory,
     NotExecutable,
+    StackBelowProven,
+    StackWidened,
+    FuelWidened,
+    SubtypeVarianceViolation,
+    ExecMemRevokeFailed,
     WxCore(WxHotswapError),
 }
 
@@ -151,6 +347,11 @@ impl SpecHotSwapErrorKind {
             Self::GenerationOverflow => E_SPEC_HOTSWAP_GENERATION_OVERFLOW,
             Self::NoRollbackHistory => E_SPEC_HOTSWAP_NO_ROLLBACK_HISTORY,
             Self::NotExecutable => E_SPEC_HOTSWAP_NOT_EXECUTABLE,
+            Self::StackBelowProven => E_SPEC_HOTSWAP_STACK_BELOW_PROVEN,
+            Self::StackWidened => E_SPEC_HOTSWAP_STACK_WIDENED,
+            Self::FuelWidened => E_SPEC_HOTSWAP_FUEL_WIDENED,
+            Self::SubtypeVarianceViolation => E_SPEC_HOTSWAP_SUBTYPE_VARIANCE_VIOLATION,
+            Self::ExecMemRevokeFailed => E_SPEC_HOTSWAP_EXEC_MEM_REVOKE_FAILED,
             Self::WxCore(err) => match err {
                 WxHotswapError::NullBaseVaddr => "E_BM_WX_NULL_BASE_VADDR",
                 WxHotswapError::UnalignedBaseVaddr => "E_BM_WX_UNALIGNED_BASE_VADDR",
@@ -249,13 +450,19 @@ const fn chunk_count_for_len(total_len: u64) -> u64 {
     }
 }
 
-fn spec_bao_leaf_cv(chunk_index: u64, data: &[u8]) -> [u8; 32] {
+fn spec_bao_leaf_cv(chunk_index: u64, data: &[u8]) -> Result<[u8; 32], SpecHotSwapError> {
+    let len_u32 = u32::try_from(data.len()).map_err(|_| {
+        SpecHotSwapError::new(
+            SpecHotSwapErrorKind::BaoLengthMismatch,
+            format!("Bao leaf chunk length {} exceeds u32::MAX", data.len()),
+        )
+    })?;
     let mut h = blake3::Hasher::new();
     h.update(SPEC_BAO_LEAF_DOMAIN);
     h.update(&chunk_index.to_le_bytes());
-    h.update(&(data.len() as u32).to_le_bytes());
+    h.update(&len_u32.to_le_bytes());
     h.update(data);
-    *h.finalize().as_bytes()
+    Ok(*h.finalize().as_bytes())
 }
 
 fn spec_bao_parent_cv(left: &[u8; 32], right: &[u8; 32]) -> [u8; 32] {
@@ -403,10 +610,10 @@ pub fn encode_spec_bao_stream(data: &[u8]) -> Result<SpecBaoStream, SpecHotSwapE
     let chunk_count = chunk_count_for_len(total_len);
     let mut leaf_cvs = Vec::with_capacity(chunk_count as usize);
     if data.is_empty() {
-        leaf_cvs.push(spec_bao_leaf_cv(0, &[]));
+        leaf_cvs.push(spec_bao_leaf_cv(0, &[])?);
     } else {
         for (idx, chunk) in data.chunks(SPEC_BAO_CHUNK_GROUP_BYTES).enumerate() {
-            leaf_cvs.push(spec_bao_leaf_cv(idx as u64, chunk));
+            leaf_cvs.push(spec_bao_leaf_cv(idx as u64, chunk)?);
         }
     }
     let tree = MiniBaoNode::build(&leaf_cvs, 0, chunk_count);
@@ -467,7 +674,8 @@ pub fn verify_bao_stream_4k_incremental(
         ));
     }
 
-    let mut verified_slots: Vec<Option<Vec<u8>>> = vec![None; expected_chunks as usize];
+    // Lazy allocation: zero slot pre-allocation prior to chunk #0 passing verification!
+    let mut verified_slots: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
     let mut verified_count = 0u64;
     let mut packets_processed = 0usize;
 
@@ -485,7 +693,7 @@ pub fn verify_bao_stream_4k_incremental(
                 packets_processed,
             ));
         }
-        if verified_slots[*chunk_index as usize].is_some() {
+        if verified_slots.contains_key(chunk_index) {
             return Err(SpecHotSwapError::with_packets(
                 SpecHotSwapErrorKind::BaoDuplicateChunk,
                 format!("duplicate chunk_index {chunk_index}"),
@@ -512,7 +720,9 @@ pub fn verify_bao_stream_4k_incremental(
                 packets_processed,
             ));
         }
-        let mut cv = spec_bao_leaf_cv(*chunk_index, data);
+        let mut cv = spec_bao_leaf_cv(*chunk_index, data).map_err(|err| {
+            SpecHotSwapError::with_packets(err.kind, err.message, packets_processed)
+        })?;
         for (sib, is_right) in auth_path.iter().zip(turns.iter()) {
             cv = if *is_right {
                 spec_bao_parent_cv(sib, &cv)
@@ -528,7 +738,7 @@ pub fn verify_bao_stream_4k_incremental(
                 packets_processed,
             ));
         }
-        verified_slots[*chunk_index as usize] = Some(data.clone());
+        verified_slots.insert(*chunk_index, data.clone());
         verified_count = verified_count.saturating_add(1);
     }
 
@@ -540,16 +750,23 @@ pub fn verify_bao_stream_4k_incremental(
         ));
     }
 
-    let mut out = Vec::with_capacity(*total_len as usize);
-    for slot in verified_slots {
-        let chunk = slot.ok_or_else(|| {
+    let total_len_usize = usize::try_from(*total_len).map_err(|_| {
+        SpecHotSwapError::with_packets(
+            SpecHotSwapErrorKind::BaoCapacityExceeded,
+            "stream total_len exceeds usize::MAX",
+            packets_processed,
+        )
+    })?;
+    let mut out = Vec::with_capacity(total_len_usize);
+    for expected_idx in 0..expected_chunks {
+        let chunk = verified_slots.get(&expected_idx).ok_or_else(|| {
             SpecHotSwapError::with_packets(
                 SpecHotSwapErrorKind::BaoProofTruncated,
-                "missing chunk during Bao reassembly",
+                format!("missing chunk {expected_idx} during Bao reassembly"),
                 packets_processed,
             )
         })?;
-        out.extend_from_slice(&chunk);
+        out.extend_from_slice(chunk);
     }
     if (out.len() as u64) != *total_len {
         return Err(SpecHotSwapError::with_packets(
@@ -590,12 +807,14 @@ pub struct SpecHotSwapReceipt {
     pub active_new_slot: WxPageSlot,
 }
 
-/// Receipt emitted after an atomic `SpecHandle` rollback (`gen -> restored_gen`).
+/// Receipt emitted after an atomic `SpecHandle` rollback with strictly monotonic logical
+/// generation (`from_generation -> new_generation = from_generation + 1`, NEVER backwards).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SpecRollbackReceipt {
     pub spec_id: FrozenSpecId,
     pub from_generation: u64,
-    pub restored_generation: u64,
+    pub restored_from_generation: u64,
+    pub new_generation: u64,
     pub wx_epoch: u64,
     pub restored_artifact_blake3: [u8; 32],
     pub revoked_slot: WxPageSlot,
@@ -609,6 +828,8 @@ struct ActiveSpecGeneration {
     wx_slot: WxPageSlot,
     sealed_region: SealedExecRegion,
     binding: VerifiedNpkgV3EmbedBinding,
+    max_symbol_stack_bound: u32,
+    callee_contract: RefinementCalleeContract,
     npkg_bytes: Vec<u8>,
     exec_code: Vec<u8>,
 }
@@ -618,6 +839,88 @@ struct RollbackGenerationRecord {
     logical_generation: u64,
     npkg_bytes: Vec<u8>,
     expected_artifact_blake3: [u8; 32],
+    max_symbol_stack_bound: u32,
+    callee_contract: RefinementCalleeContract,
+}
+
+fn extract_max_symbol_stack_bound(view: &NpkgV3SpecVerifiedView<'_>) -> u32 {
+    let mut max_stack = 0u32;
+    for entry in view.structure().proof_entries() {
+        if entry.stack_bound_bytes() > max_stack {
+            max_stack = entry.stack_bound_bytes();
+        }
+    }
+    max_stack
+}
+
+/// Stage and seal verified executable bytes into `mem` (`RwNx -> RxClean`) and verify the
+/// sealed digest matches `expected_exec_text_blake3`, immediately revoking on any mismatch.
+fn seal_verified_code_rx<M: RevocableExecMemoryPort>(
+    mem: &mut M,
+    exec_code: &[u8],
+    expected_exec_text_blake3: &[u8; 32],
+) -> Result<SealedExecRegion, SpecHotSwapError> {
+    let region = mem
+        .alloc_rw_pages(exec_code.len())
+        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
+    mem.write_code(region, 0, exec_code)
+        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
+    let sealed = mem
+        .seal_rx_and_flush(region)
+        .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
+    if !ct_root_eq(&sealed.code_blake3(), expected_exec_text_blake3) {
+        let _cleanup = mem.revoke_rx_region(sealed);
+        return Err(SpecHotSwapError::new(
+            SpecHotSwapErrorKind::NotExecutable,
+            "sealed RX region BLAKE3 diverged from verified exec_text_blake3 (region revoked)",
+        ));
+    }
+    Ok(sealed)
+}
+
+/// Atomically commit `wx_commit_hotswap` and guarantee ZERO leaked RX regions:
+/// - If `wx_commit_hotswap` fails AFTER `staged_region` was sealed, immediately calls
+///   `mem.revoke_rx_region(staged_region)` before returning `Err`.
+/// - On successful commit, immediately calls `mem.revoke_rx_region(old_active_region)` so at most
+///   ONE active `RxClean` region exists per `SpecHandle` at any point in time.
+fn commit_wx_and_revoke_old<M: RevocableExecMemoryPort>(
+    mem: &mut M,
+    old_active_slot: WxPageSlot,
+    old_active_region: SealedExecRegion,
+    staged_flushed_slot: WxPageSlot,
+    staged_region: SealedExecRegion,
+) -> Result<(WxPageSlot, WxPageSlot), SpecHotSwapError> {
+    let (active_new_slot, revoked_old_slot) =
+        match wx_commit_hotswap(old_active_slot, staged_flushed_slot) {
+            Ok(pair) => pair,
+            Err(wx_err) => {
+                if let Err(rev_err) = mem.revoke_rx_region(staged_region) {
+                    return Err(SpecHotSwapError::new(
+                        SpecHotSwapErrorKind::ExecMemRevokeFailed,
+                        format!(
+                            "wx_commit_hotswap failed ({wx_err:?}) AND failed to revoke staged RX region: {rev_err}"
+                        ),
+                    ));
+                }
+                return Err(SpecHotSwapError::new(
+                    SpecHotSwapErrorKind::WxCore(wx_err),
+                    format!("{wx_err:?}"),
+                ));
+            }
+        };
+
+    if let Err(rev_err) = mem.revoke_rx_region(old_active_region) {
+        let _cleanup_staged = mem.revoke_rx_region(staged_region);
+        return Err(SpecHotSwapError::new(
+            SpecHotSwapErrorKind::ExecMemRevokeFailed,
+            format!(
+                "failed to revoke replaced active RX region {}: {rev_err}",
+                old_active_region.region_id().raw()
+            ),
+        ));
+    }
+
+    Ok((active_new_slot, revoked_old_slot))
 }
 
 fn required_pages_4k(code_len: usize) -> Result<u64, SpecHotSwapError> {
@@ -664,9 +967,10 @@ fn ranges_overlap(a_start: u64, a_pages: u64, b_start: u64, b_pages: u64) -> Opt
 /// Generation-preserving live W^X handle pinned immutably to a [`FrozenSpecId`].
 ///
 /// Applications call [`SpecHandle::execute`] without knowing which superoptimized implementation
-/// is currently active. Verified upgrades stream in over 4 KiB Bao chunks, pass live `#![no_std]`
-/// `NoStdLeanKernel` CIC replay against consumer `expected_statements`, and atomically swap
-/// hardware W^X slots with bounded rollback history.
+/// is currently active. Verified upgrades stream in over 4 KiB Bao chunks, pass a SINGLE live
+/// `#![no_std]` `NoStdLeanKernel` CIC replay against consumer `expected_statements`, pass
+/// non-widening stack/fuel/subtype checks against the incumbent, and atomically swap hardware
+/// W^X slots while revoking replaced RX regions via [`RevocableExecMemoryPort`].
 #[derive(Clone, Debug)]
 pub struct SpecHandle {
     spec_id: FrozenSpecId,
@@ -677,17 +981,19 @@ pub struct SpecHandle {
     revoked_slots: Vec<WxPageSlot>,
     next_vaddr: u64,
     rejected_upgrades: u64,
+    cic_replay_count: u64,
 }
 
 impl SpecHandle {
     /// Bind a new [`SpecHandle`] to a frozen `(spec_id, contract_id, abi_id)` using an initial
-    /// `.npkg` v3 baseline artifact at `logical_generation = 1`.
-    pub fn bind_initial<M: ExecMemoryPort>(
+    /// `.npkg` v3 baseline artifact and initial [`RefinementCalleeContract`] at `logical_generation = 1`.
+    pub fn bind_initial<M: RevocableExecMemoryPort>(
         mem: &mut M,
         spec_id: FrozenSpecId,
         contract_id: [u8; 32],
         abi_id: [u8; 32],
         initial_npkg_v3: &[u8],
+        callee_contract: RefinementCalleeContract,
         auth: &NpkgV3Auth<'_>,
         replay_policy: &NpkgV3ReplayPolicy<'_>,
     ) -> Result<Self, SpecHotSwapError> {
@@ -698,10 +1004,28 @@ impl SpecHandle {
             ));
         }
 
-        // Pre-verify structure & identity BEFORE allocating or sealing any RX page
-        let (preview_binding, view) = verify_npkg_v3_embed_nostd(initial_npkg_v3, auth, replay_policy)
+        // Single `#![no_std]` NoStdLeanKernel CIC replay (zero duplicate replay!)
+        let (binding, view) = verify_npkg_v3_embed_nostd(initial_npkg_v3, auth, replay_policy)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message))?;
-        Self::check_identity_pins(&preview_binding, spec_id, &contract_id, &abi_id)?;
+        if !binding.admitted() || !binding.spec_verified() || !view.statement_bound() {
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
+                "SpecHandle::bind_initial refused: statement binding not established",
+            ));
+        }
+        Self::check_identity_pins(&binding, spec_id, &contract_id, &abi_id)?;
+
+        let max_symbol_stack_bound = extract_max_symbol_stack_bound(&view);
+        if callee_contract.max_stack_bytes < max_symbol_stack_bound as u64 {
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::StackBelowProven,
+                format!(
+                    "initial callee_contract.max_stack_bytes ({}) < proven symbol stack bound ({max_symbol_stack_bound})",
+                    callee_contract.max_stack_bytes
+                ),
+            ));
+        }
+
         let exec_code = view.structure().exec_text_slice().to_vec();
         let num_pages = required_pages_4k(exec_code.len())?;
 
@@ -710,10 +1034,10 @@ impl SpecHandle {
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, 1)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
         let rehashed = *blake3::hash(&exec_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&rehashed, preview_binding.exec_text_blake3());
+        let bytes_hash_matched = ct_root_eq(&rehashed, binding.exec_text_blake3());
         let rx_slot = wx_seal_rx_after_verify(
             staged_slot,
-            preview_binding.admitted() && preview_binding.spec_verified(),
+            binding.admitted() && binding.spec_verified(),
             bytes_hash_matched,
         )
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
@@ -721,12 +1045,6 @@ impl SpecHandle {
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
         wx_can_execute(flushed_slot)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
-
-        // Seal RX through ExecMemoryPort AFTER replay & W^X verification
-        let (binding, sealed_region) =
-            verify_npkg_v3_and_seal_rx(mem, initial_npkg_v3, auth, replay_policy).map_err(|e| {
-                SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
-            })?;
 
         let mapped_bytes = num_pages.checked_mul(WX_PAGE_SIZE_4K).ok_or_else(|| {
             SpecHotSwapError::new(
@@ -745,6 +1063,9 @@ impl SpecHandle {
                 )
             })?;
 
+        // Seal RX through RevocableExecMemoryPort AFTER single replay & W^X verification
+        let sealed_region = seal_verified_code_rx(mem, &exec_code, binding.exec_text_blake3())?;
+
         Ok(Self {
             spec_id,
             contract_id,
@@ -755,6 +1076,8 @@ impl SpecHandle {
                 wx_slot: flushed_slot,
                 sealed_region,
                 binding,
+                max_symbol_stack_bound,
+                callee_contract,
                 npkg_bytes: initial_npkg_v3.to_vec(),
                 exec_code,
             },
@@ -762,6 +1085,7 @@ impl SpecHandle {
             revoked_slots: Vec::new(),
             next_vaddr,
             rejected_upgrades: 0,
+            cic_replay_count: 1,
         })
     }
 
@@ -836,6 +1160,18 @@ impl SpecHandle {
         self.rejected_upgrades
     }
 
+    pub const fn cic_replay_count(&self) -> u64 {
+        self.cic_replay_count
+    }
+
+    pub fn active_callee_contract(&self) -> &RefinementCalleeContract {
+        &self.active.callee_contract
+    }
+
+    pub const fn active_max_symbol_stack_bound(&self) -> u32 {
+        self.active.max_symbol_stack_bound
+    }
+
     /// Execute against the currently active verified RX generation.
     ///
     /// Enforces Verus-verified `wx_can_execute(&self.active.wx_slot)` and `admitted() == true`
@@ -903,16 +1239,19 @@ impl SpecHandle {
     }
 
     /// Receive an untrusted `.npkg` v3 upgrade over a 4 KiB Bao stream, verify chunks
-    /// incrementally, replay embedded `NLD1` proofs via `#![no_std]` `NoStdLeanKernel` against
-    /// consumer `expected_statements`, and atomically W^X hot-swap `gen -> gen + 1`.
+    /// incrementally, run a SINGLE `#![no_std]` `NoStdLeanKernel` CIC replay against consumer
+    /// `expected_statements`, enforce non-widening stack/fuel/subtype checks against the
+    /// incumbent, seal the new RX region, atomically W^X hot-swap `gen -> gen + 1`, and
+    /// immediately revoke the replaced RX region via [`RevocableExecMemoryPort`].
     ///
-    /// Any failure leaves `self.active`, `self.generation()`, and `self.active_wx_slot()` 100%
-    /// untouched with zero service interruption!
-    pub fn hotswap_from_bao_stream<M: ExecMemoryPort>(
+    /// Any failure leaves `self.active`, `self.generation()`, `self.active_wx_slot()`, and
+    /// `mem.active_rx_region_count() == 1` 100% intact with zero leaked RX pages!
+    pub fn hotswap_from_bao_stream<M: RevocableExecMemoryPort>(
         &mut self,
         mem: &mut M,
         expected_bao_root: &[u8; 32],
         stream: &SpecBaoStream,
+        candidate_contract: RefinementCalleeContract,
         auth: &NpkgV3Auth<'_>,
         replay_policy: &NpkgV3ReplayPolicy<'_>,
     ) -> Result<SpecHotSwapReceipt, SpecHotSwapError> {
@@ -942,8 +1281,9 @@ impl SpecHandle {
             ));
         }
 
-        // 3. Unconditional `#![no_std]` NoStdLeanKernel CIC replay + dev-key firewall
-        let (preview_binding, view) =
+        // 3. SINGLE unconditional `#![no_std]` NoStdLeanKernel CIC replay + dev-key firewall
+        self.cic_replay_count = self.cic_replay_count.saturating_add(1);
+        let (binding, view) =
             match verify_npkg_v3_embed_nostd(&npkg_bytes, auth, replay_policy) {
                 Ok(pair) => pair,
                 Err(e) => {
@@ -954,15 +1294,70 @@ impl SpecHandle {
                     ));
                 }
             };
+        if !binding.admitted() || !binding.spec_verified() || !view.statement_bound() {
+            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
+                "hotswap refused: consumer statement binding not established",
+            ));
+        }
 
         if let Err(err) = Self::check_identity_pins(
-            &preview_binding,
+            &binding,
             self.spec_id,
             &self.contract_id,
             &self.abi_id,
         ) {
             self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
             return Err(err);
+        }
+
+        // 4. Enforce non-widening stack / fuel / subtype variance against incumbent BEFORE sealing RX!
+        let candidate_max_symbol_stack = extract_max_symbol_stack_bound(&view);
+        if candidate_contract.max_stack_bytes < candidate_max_symbol_stack as u64 {
+            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::StackBelowProven,
+                format!(
+                    "candidate callee_contract.max_stack_bytes ({}) < proven symbol stack bound ({candidate_max_symbol_stack})",
+                    candidate_contract.max_stack_bytes
+                ),
+            ));
+        }
+        if candidate_max_symbol_stack > self.active.max_symbol_stack_bound
+            || candidate_contract.max_stack_bytes > self.active.callee_contract.max_stack_bytes
+        {
+            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::StackWidened,
+                format!(
+                    "non-widening stack bound violated: candidate (sym={}, contract={}) > incumbent (sym={}, contract={})",
+                    candidate_max_symbol_stack,
+                    candidate_contract.max_stack_bytes,
+                    self.active.max_symbol_stack_bound,
+                    self.active.callee_contract.max_stack_bytes
+                ),
+            ));
+        }
+        if candidate_contract.max_insn_bound > self.active.callee_contract.max_insn_bound {
+            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::FuelWidened,
+                format!(
+                    "non-widening fuel bound violated: candidate max_insn_bound ({}) > incumbent ({})",
+                    candidate_contract.max_insn_bound,
+                    self.active.callee_contract.max_insn_bound
+                ),
+            ));
+        }
+        if let Err(sub_err) =
+            check_refinement_subtyping_variance(&self.active.callee_contract, &candidate_contract)
+        {
+            self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::SubtypeVarianceViolation,
+                format!("non-widening subtype variance check failed: {sub_err}"),
+            ));
         }
 
         let exec_code = view.structure().exec_text_slice().to_vec();
@@ -989,38 +1384,44 @@ impl SpecHandle {
 
         let (base_vaddr, next_vaddr) = self.allocate_disjoint_vaddr(num_pages)?;
 
-        // 4. Verus W^X transition: RwNx -> anti-TOCTOU hash -> RxClean -> TLB flush
+        // 5. Verus W^X transition: RwNx -> anti-TOCTOU hash -> RxClean -> TLB flush
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, new_wx_epoch)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
         let rehashed = *blake3::hash(&exec_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&rehashed, preview_binding.exec_text_blake3());
+        let bytes_hash_matched = ct_root_eq(&rehashed, binding.exec_text_blake3());
         let rx_slot = wx_seal_rx_after_verify(
             staged_slot,
-            preview_binding.admitted() && preview_binding.spec_verified(),
+            binding.admitted() && binding.spec_verified(),
             bytes_hash_matched,
         )
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
         let flushed_slot = wx_mark_tlb_flushed(rx_slot)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
-        // 5. Seal RX through ExecMemoryPort
-        let (binding, sealed_region) =
-            match verify_npkg_v3_and_seal_rx(mem, &npkg_bytes, auth, replay_policy) {
-                Ok(pair) => pair,
-                Err(e) => {
-                    self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
-                    return Err(SpecHotSwapError::new(
-                        SpecHotSwapErrorKind::EmbedVerify(e.code),
-                        e.message,
-                    ));
-                }
-            };
+        // 6. Seal RX through RevocableExecMemoryPort (ZERO duplicate CIC replay!)
+        let sealed_region = match seal_verified_code_rx(mem, &exec_code, binding.exec_text_blake3())
+        {
+            Ok(region) => region,
+            Err(err) => {
+                self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+                return Err(err);
+            }
+        };
 
-        // 6. Atomic Verus W^X commit: returns (active_new_slot, revoked_old_slot)
-        let (active_new_slot, revoked_old_slot) =
-            wx_commit_hotswap(self.active.wx_slot, flushed_slot).map_err(|e| {
-                SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}"))
-            })?;
+        // 7. Atomic Verus W^X commit + immediate RX revocation of replaced (or failed-commit) region!
+        let (active_new_slot, revoked_old_slot) = match commit_wx_and_revoke_old(
+            mem,
+            self.active.wx_slot,
+            self.active.sealed_region,
+            flushed_slot,
+            sealed_region,
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.rejected_upgrades = self.rejected_upgrades.saturating_add(1);
+                return Err(err);
+            }
+        };
 
         let old_generation = self.active.logical_generation;
         let old_artifact_blake3 = *self.active.binding.artifact_blake3();
@@ -1035,6 +1436,8 @@ impl SpecHandle {
             logical_generation: old_generation,
             npkg_bytes: self.active.npkg_bytes.clone(),
             expected_artifact_blake3: old_artifact_blake3,
+            max_symbol_stack_bound: self.active.max_symbol_stack_bound,
+            callee_contract: self.active.callee_contract.clone(),
         });
         self.revoked_slots.push(revoked_old_slot);
         self.next_vaddr = next_vaddr;
@@ -1044,6 +1447,8 @@ impl SpecHandle {
             wx_slot: active_new_slot,
             sealed_region,
             binding,
+            max_symbol_stack_bound: candidate_max_symbol_stack,
+            callee_contract: candidate_contract,
             npkg_bytes,
             exec_code,
         };
@@ -1063,14 +1468,21 @@ impl SpecHandle {
         })
     }
 
-    /// Atomically roll back to the previous verified generation (e.g., `2 -> 1`) by re-verifying
-    /// and staging into a fresh disjoint W^X page slot without ever un-revoking a `P=0` guard page.
-    pub fn rollback<M: ExecMemoryPort>(
+    /// Atomically roll back to the previous verified artifact with strictly monotonic logical
+    /// generation (`2 -> 3`, NEVER backwards `2 -> 1`), staging into a fresh disjoint W^X page
+    /// slot via a SINGLE CIC replay and immediately revoking the replaced RX region!
+    pub fn rollback<M: RevocableExecMemoryPort>(
         &mut self,
         mem: &mut M,
         auth: &NpkgV3Auth<'_>,
         replay_policy: &NpkgV3ReplayPolicy<'_>,
     ) -> Result<SpecRollbackReceipt, SpecHotSwapError> {
+        if replay_policy.expected_statements.is_none() {
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
+                "SpecHandle::rollback refuses unbound replay without expected_statements",
+            ));
+        }
         let prior = self.rollback_stack.last().ok_or_else(|| {
             SpecHotSwapError::new(
                 SpecHotSwapErrorKind::NoRollbackHistory,
@@ -1084,15 +1496,20 @@ impl SpecHandle {
             ));
         }
 
-        let (preview_binding, view) =
+        // SINGLE CIC replay for rollback verification (zero duplicate replay!)
+        self.cic_replay_count = self.cic_replay_count.saturating_add(1);
+        let (binding, view) =
             verify_npkg_v3_embed_nostd(&prior.npkg_bytes, auth, replay_policy).map_err(|e| {
                 SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
             })?;
-        Self::check_identity_pins(&preview_binding, self.spec_id, &self.contract_id, &self.abi_id)?;
-        if !ct_root_eq(
-            preview_binding.artifact_blake3(),
-            &prior.expected_artifact_blake3,
-        ) {
+        if !binding.admitted() || !binding.spec_verified() || !view.statement_bound() {
+            return Err(SpecHotSwapError::new(
+                SpecHotSwapErrorKind::EmbedVerify(E_NPKG_V3_UNBOUND_STATEMENT),
+                "rollback refused: statement binding not established",
+            ));
+        }
+        Self::check_identity_pins(&binding, self.spec_id, &self.contract_id, &self.abi_id)?;
+        if !ct_root_eq(binding.artifact_blake3(), &prior.expected_artifact_blake3) {
             return Err(SpecHotSwapError::new(
                 SpecHotSwapErrorKind::NotExecutable,
                 "rollback snapshot artifact_blake3 mismatch",
@@ -1101,6 +1518,13 @@ impl SpecHandle {
 
         let exec_code = view.structure().exec_text_slice().to_vec();
         let num_pages = required_pages_4k(exec_code.len())?;
+        // Strictly monotonic logical generation on rollback (`2 -> 3`, NEVER backwards!)
+        let new_generation = self.active.logical_generation.checked_add(1).ok_or_else(|| {
+            SpecHotSwapError::new(
+                SpecHotSwapErrorKind::GenerationOverflow,
+                "logical generation overflow during rollback",
+            )
+        })?;
         let new_wx_epoch = self.active.wx_epoch.checked_add(1).ok_or_else(|| {
             SpecHotSwapError::new(
                 SpecHotSwapErrorKind::GenerationOverflow,
@@ -1112,25 +1536,26 @@ impl SpecHandle {
         let staged_slot = wx_begin_stage(base_vaddr, num_pages, exec_code.len() as u64, new_wx_epoch)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
         let rehashed = *blake3::hash(&exec_code).as_bytes();
-        let bytes_hash_matched = ct_root_eq(&rehashed, preview_binding.exec_text_blake3());
+        let bytes_hash_matched = ct_root_eq(&rehashed, binding.exec_text_blake3());
         let rx_slot = wx_seal_rx_after_verify(
             staged_slot,
-            preview_binding.admitted() && preview_binding.spec_verified(),
+            binding.admitted() && binding.spec_verified(),
             bytes_hash_matched,
         )
         .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
         let flushed_slot = wx_mark_tlb_flushed(rx_slot)
             .map_err(|e| SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}")))?;
 
-        let (binding, sealed_region) =
-            verify_npkg_v3_and_seal_rx(mem, &prior.npkg_bytes, auth, replay_policy).map_err(|e| {
-                SpecHotSwapError::new(SpecHotSwapErrorKind::EmbedVerify(e.code), e.message)
-            })?;
+        let sealed_region = seal_verified_code_rx(mem, &exec_code, binding.exec_text_blake3())?;
 
-        let (active_restored_slot, revoked_slot) =
-            wx_commit_hotswap(self.active.wx_slot, flushed_slot).map_err(|e| {
-                SpecHotSwapError::new(SpecHotSwapErrorKind::WxCore(e), format!("{e:?}"))
-            })?;
+        // Atomic Verus W^X commit + immediate RX revocation of replaced (or failed-commit) region!
+        let (active_restored_slot, revoked_slot) = commit_wx_and_revoke_old(
+            mem,
+            self.active.wx_slot,
+            self.active.sealed_region,
+            flushed_slot,
+            sealed_region,
+        )?;
 
         let popped = self.rollback_stack.pop().ok_or_else(|| {
             SpecHotSwapError::new(
@@ -1139,17 +1564,19 @@ impl SpecHandle {
             )
         })?;
         let from_generation = self.active.logical_generation;
-        let restored_generation = popped.logical_generation;
+        let restored_from_generation = popped.logical_generation;
         let restored_artifact_blake3 = *binding.artifact_blake3();
 
         self.revoked_slots.push(revoked_slot);
         self.next_vaddr = next_vaddr;
         self.active = ActiveSpecGeneration {
-            logical_generation: restored_generation,
+            logical_generation: new_generation,
             wx_epoch: new_wx_epoch,
             wx_slot: active_restored_slot,
             sealed_region,
             binding,
+            max_symbol_stack_bound: popped.max_symbol_stack_bound,
+            callee_contract: popped.callee_contract,
             npkg_bytes: popped.npkg_bytes,
             exec_code,
         };
@@ -1157,7 +1584,8 @@ impl SpecHandle {
         Ok(SpecRollbackReceipt {
             spec_id: self.spec_id,
             from_generation,
-            restored_generation,
+            restored_from_generation,
+            new_generation,
             wx_epoch: new_wx_epoch,
             restored_artifact_blake3,
             revoked_slot,
@@ -1173,22 +1601,25 @@ mod tests {
         boxed::Box,
         collections::{BTreeMap, BTreeSet},
         string::ToString,
+        vec,
     };
     use std::time::Instant;
 
     use noble_pcc_elf_core::wx_hotswap_core::PagePermState;
 
+    use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol, ReleaseKeyCustodyProfile,
         E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
-    use noble_verify_core::ports::{SimulatedWxMemoryPort, WxPageState};
+    use noble_verify_core::ports::WxPageState;
     use noble_verify_core::pqc_lms::{
         shake256, LmsPublicKey, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
         LMS_TREE_HEIGHT,
     };
+    use noble_verify_core::vcgen_refine_pipeline::refinements::RefinePrimType;
     use noble_verify_core::{
         checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
         KernelCheckLimits,
@@ -1382,12 +1813,13 @@ mod tests {
         }
     }
 
-    fn build_npkg_v3(
+    fn build_npkg_v3_with_stack(
         fx: &HotSwapFixture,
         spec_id: FrozenSpecId,
         contract_id: [u8; 32],
         abi_id: [u8; 32],
         exec_text: &[u8],
+        stack_bound_bytes: u32,
         target_root: &str,
         payload_tag: u8,
     ) -> Vec<u8> {
@@ -1398,7 +1830,7 @@ mod tests {
             name: "noble_hotswap_kernel",
             exec_offset: 0,
             size_bytes: exec_text.len() as u32,
-            stack_bound_bytes: 64,
+            stack_bound_bytes,
             isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
             spec_id: *spec_id.as_bytes(),
             target_root,
@@ -1420,14 +1852,28 @@ mod tests {
         .expect("build npkg v3")
     }
 
+    fn make_contract(
+        in_pred: &str,
+        out_pred: &str,
+        max_stack_bytes: u64,
+        max_insn_bound: u64,
+    ) -> RefinementCalleeContract {
+        RefinementCalleeContract {
+            param_types: vec![parse_canonical_refined_type(RefinePrimType::U64, in_pred).unwrap()],
+            return_type: parse_canonical_refined_type(RefinePrimType::U64, out_pred).unwrap(),
+            max_stack_bytes,
+            max_insn_bound,
+        }
+    }
+
     #[test]
-    fn spec_handle_live_wx_hotswap_sub_2ms_replay_tamper_rejection_and_rollback() {
+    fn spec_handle_live_wx_hotswap_sub_2ms_replay_tamper_rejection_zero_rx_leaks_and_monotonic_rollback() {
         let fx = build_hotswap_fixture();
         let spec_id = FrozenSpecId::from_bytes([0x7a; 32]);
         let contract_id = [0x8b; 32];
         let abi_id = [0x9c; 32];
 
-        let mut mem = SimulatedWxMemoryPort::new(256 * 1024);
+        let mut mem = RevocableInMemoryExecPort::new(256 * 1024);
 
         let policy = NpkgV3ReplayPolicy {
             base_checkpoint: &fx.checkpoint,
@@ -1441,26 +1887,39 @@ mod tests {
             expected_artifact_blake3: None,
         };
 
-        // 1. Bind baseline v1 .npkg v3 -> execute (gen = 1)
+        // 1. Bind baseline v1 .npkg v3 -> execute (gen = 1, active RX regions == 1, single CIC replay)
         let v1_code = [0x90u8; 32];
-        let v1_npkg = build_npkg_v3(
+        let v1_npkg = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
             &v1_code,
+            128,
             "HotSwapThm",
             0x11,
         );
-        let mut handle =
-            SpecHandle::bind_initial(&mut mem, spec_id, contract_id, abi_id, &v1_npkg, &auth, &policy)
-                .expect("bind initial v1");
+        let c_v1 = make_contract("self <= 100", "self <= 50", 128, 300);
+        let mut handle = SpecHandle::bind_initial(
+            &mut mem,
+            spec_id,
+            contract_id,
+            abi_id,
+            &v1_npkg,
+            c_v1,
+            &auth,
+            &policy,
+        )
+        .expect("bind initial v1");
         assert_eq!(handle.spec_id(), spec_id);
         assert_eq!(handle.generation(), 1);
         assert_eq!(handle.wx_epoch(), 1);
+        assert_eq!(handle.cic_replay_count(), 1);
         assert_eq!(handle.active_wx_slot().perm(), PagePermState::RxClean);
+        assert_eq!(mem.active_rx_region_count(), 1);
+        assert_eq!(mem.revoked_rx_region_count(), 0);
 
-        let v1_exec_out = handle
+        let v1_region_id = handle
             .execute(|view| {
                 assert_eq!(view.spec_id, spec_id);
                 assert_eq!(view.logical_generation, 1);
@@ -1468,19 +1927,20 @@ mod tests {
                     mem.region_state(view.sealed_region.region_id()).unwrap(),
                     WxPageState::RxClean
                 );
-                view.code_bytes.len()
+                assert_eq!(view.code_bytes.len(), 32);
+                view.sealed_region.region_id()
             })
             .expect("execute v1");
-        assert_eq!(v1_exec_out, 32);
 
-        // 2. Stream faster v2 .npkg v3 over 4 KiB Bao -> measure replay + hot-swap (< 2 ms!)
+        // 2. Stream faster & tighter v2 .npkg v3 over 4 KiB Bao -> measure replay + hot-swap (< 2 ms!)
         let v2_code = [0xc3u8; 16];
-        let v2_npkg = build_npkg_v3(
+        let v2_npkg = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
             &v2_code,
+            64,
             "HotSwapThm",
             0x22,
         );
@@ -1500,8 +1960,16 @@ mod tests {
             max_replay_us
         );
 
+        let c_v2 = make_contract("self <= 200", "self <= 40", 64, 150);
         let swap_receipt = handle
-            .hotswap_from_bao_stream(&mut mem, &v2_stream.root_hash, &v2_stream, &auth, &policy)
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v2_stream.root_hash,
+                &v2_stream,
+                c_v2.clone(),
+                &auth,
+                &policy,
+            )
             .expect("atomic W^X hot-swap 1 -> 2");
         assert_eq!(swap_receipt.old_generation, 1);
         assert_eq!(swap_receipt.new_generation, 2);
@@ -1509,27 +1977,39 @@ mod tests {
         assert_eq!(swap_receipt.revoked_old_slot.perm(), PagePermState::Revoked);
         assert_eq!(swap_receipt.active_new_slot.perm(), PagePermState::RxClean);
         assert_eq!(handle.generation(), 2);
+        assert_eq!(handle.cic_replay_count(), 2); // Single CIC replay per transition!
         assert_eq!(handle.revoked_slots().len(), 1);
+        // P0: Old v1 RX region was immediately revoked -> active_rx_region_count == 1!
+        assert_eq!(mem.active_rx_region_count(), 1);
+        assert_eq!(mem.revoked_rx_region_count(), 1);
+        assert_eq!(
+            mem.revocable_state(v1_region_id),
+            Some(RevocableRxState::GuardUnmapped)
+        );
+        assert_eq!(
+            mem.read_sealed_bytes(v1_region_id).unwrap_err().code,
+            E_EXEC_MEM_ALREADY_REVOKED
+        );
 
-        let v2_exec_out = handle
+        let v2_region_id = handle
             .execute(|view| {
                 assert_eq!(view.logical_generation, 2);
                 assert_eq!(view.code_bytes, &v2_code);
-                view.code_bytes.len()
+                view.sealed_region.region_id()
             })
             .expect("execute v2");
-        assert_eq!(v2_exec_out, 16);
 
         let alloc_before_attacks = mem.allocated_bytes();
 
         // 3a. Reject tampered v3 candidate: 1-bit Bao chunk-0 flip -> rejected on packet #1!
         let v3_code = [0x48u8; 16];
-        let v3_npkg = build_npkg_v3(
+        let v3_npkg = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
             &v3_code,
+            64,
             "HotSwapThm",
             0x33,
         );
@@ -1541,6 +2021,7 @@ mod tests {
                 &mut mem,
                 &v3_stream.root_hash,
                 &tampered_v3_stream,
+                c_v2.clone(),
                 &auth,
                 &policy,
             )
@@ -1549,12 +2030,13 @@ mod tests {
         assert_eq!(err_bao.packets_processed, 1);
 
         // 3b. Reject forged NLD1 proof root
-        let forged_v3 = build_npkg_v3(
+        let forged_v3 = build_npkg_v3_with_stack(
             &fx,
             spec_id,
             contract_id,
             abi_id,
             &v3_code,
+            64,
             "ForgedThm",
             0x34,
         );
@@ -1564,6 +2046,7 @@ mod tests {
                 &mut mem,
                 &forged_stream.root_hash,
                 &forged_stream,
+                c_v2.clone(),
                 &auth,
                 &policy,
             )
@@ -1582,6 +2065,7 @@ mod tests {
                 &mut mem,
                 &v3_stream.root_hash,
                 &v3_stream,
+                c_v2.clone(),
                 &auth,
                 &unbound_policy,
             )
@@ -1590,12 +2074,13 @@ mod tests {
 
         // 3d. Reject wrong spec_id
         let wrong_spec = FrozenSpecId::from_bytes([0xff; 32]);
-        let wrong_v3 = build_npkg_v3(
+        let wrong_v3 = build_npkg_v3_with_stack(
             &fx,
             wrong_spec,
             contract_id,
             abi_id,
             &v3_code,
+            64,
             "HotSwapThm",
             0x35,
         );
@@ -1610,6 +2095,7 @@ mod tests {
                 &mut mem,
                 &wrong_stream.root_hash,
                 &wrong_stream,
+                c_v2.clone(),
                 &open_auth,
                 &policy,
             )
@@ -1624,14 +2110,75 @@ mod tests {
             custody: ReleaseKeyCustodyProfile::ProductionRelease,
         };
         let err_dev = handle
-            .hotswap_from_bao_stream(&mut mem, &v3_stream.root_hash, &v3_stream, &dev_auth, &policy)
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v3_stream.root_hash,
+                &v3_stream,
+                c_v2.clone(),
+                &dev_auth,
+                &policy,
+            )
             .expect_err("dev CI LMS key must fail closed");
         assert_eq!(err_dev.code, E_RELEASE_DEV_KEY_FORBIDDEN);
 
-        // Zero service interruption & zero RX allocation leaked across all 5 rejected attacks!
+        // 3f. P1: Reject widened stack bound (128 > incumbent 64) inside hotswap_from_bao_stream!
+        let wide_stack_npkg = build_npkg_v3_with_stack(
+            &fx,
+            spec_id,
+            contract_id,
+            abi_id,
+            &v3_code,
+            128,
+            "HotSwapThm",
+            0x36,
+        );
+        let wide_stack_stream = encode_spec_bao_stream(&wide_stack_npkg).expect("encode wide stack");
+        let c_wide_stack = make_contract("self <= 200", "self <= 40", 128, 150);
+        let err_wide_stack = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &wide_stack_stream.root_hash,
+                &wide_stack_stream,
+                c_wide_stack,
+                &auth,
+                &policy,
+            )
+            .expect_err("widened stack must fail closed");
+        assert_eq!(err_wide_stack.code, E_SPEC_HOTSWAP_STACK_WIDENED);
+
+        // 3g. P1: Reject widened fuel bound (250 > incumbent 150) inside hotswap_from_bao_stream!
+        let c_wide_fuel = make_contract("self <= 200", "self <= 40", 64, 250);
+        let err_wide_fuel = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v3_stream.root_hash,
+                &v3_stream,
+                c_wide_fuel,
+                &auth,
+                &policy,
+            )
+            .expect_err("widened fuel must fail closed");
+        assert_eq!(err_wide_fuel.code, E_SPEC_HOTSWAP_FUEL_WIDENED);
+
+        // 3h. P1: Reject weakened subtype variance (covariant output self <= 80 does NOT imply self <= 40)!
+        let c_weak_sub = make_contract("self <= 200", "self <= 80", 64, 150);
+        let err_weak_sub = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v3_stream.root_hash,
+                &v3_stream,
+                c_weak_sub,
+                &auth,
+                &policy,
+            )
+            .expect_err("weakened subtype variance must fail closed");
+        assert_eq!(err_weak_sub.code, E_SPEC_HOTSWAP_SUBTYPE_VARIANCE_VIOLATION);
+
+        // Zero service interruption & zero RX allocation leaked across all 8 rejected attacks!
         assert_eq!(handle.generation(), 2);
-        assert_eq!(handle.rejected_upgrades(), 5);
+        assert_eq!(handle.rejected_upgrades(), 8);
         assert_eq!(mem.allocated_bytes(), alloc_before_attacks);
+        assert_eq!(mem.active_rx_region_count(), 1);
         let still_v2 = handle
             .execute(|view| {
                 assert_eq!(view.logical_generation, 2);
@@ -1641,12 +2188,15 @@ mod tests {
             .expect("v2 still executing seamlessly");
         assert_eq!(still_v2, 16);
 
-        // 4. Atomic rollback 2 -> 1 (fresh disjoint W^X slot at wx_epoch = 3; v2 slot Revoked!)
+        // 4. Atomic rollback: logical generation advances MONOTONICALLY 2 -> 3 (NEVER backwards 2 -> 1!),
+        // fresh disjoint W^X slot at wx_epoch = 3, v2 RX region immediately revoked -> active_rx_region_count == 1!
+        let replays_before_rb = handle.cic_replay_count();
         let rb = handle
             .rollback(&mut mem, &auth, &policy)
-            .expect("atomic rollback 2 -> 1");
+            .expect("atomic monotonic rollback 2 -> 3");
         assert_eq!(rb.from_generation, 2);
-        assert_eq!(rb.restored_generation, 1);
+        assert_eq!(rb.restored_from_generation, 1);
+        assert_eq!(rb.new_generation, 3);
         assert_eq!(rb.wx_epoch, 3);
         assert_eq!(rb.revoked_slot.perm(), PagePermState::Revoked);
         assert_eq!(rb.active_restored_slot.perm(), PagePermState::RxClean);
@@ -1658,17 +2208,108 @@ mod tests {
             rb.active_restored_slot.base_vaddr(),
             rb.revoked_slot.base_vaddr()
         );
-        assert_eq!(handle.generation(), 1);
+        assert_eq!(handle.generation(), 3);
         assert_eq!(handle.wx_epoch(), 3);
+        assert_eq!(handle.cic_replay_count(), replays_before_rb + 1); // Single CIC replay!
         assert_eq!(handle.revoked_slots().len(), 2);
+        assert_eq!(mem.active_rx_region_count(), 1);
+        assert_eq!(mem.revoked_rx_region_count(), 2);
+        assert_eq!(
+            mem.revocable_state(v2_region_id),
+            Some(RevocableRxState::GuardUnmapped)
+        );
 
-        let restored_exec_out = handle
+        let restored_region_id = handle
             .execute(|view| {
-                assert_eq!(view.logical_generation, 1);
+                assert_eq!(view.logical_generation, 3);
                 assert_eq!(view.code_bytes, &v1_code);
-                view.code_bytes.len()
+                view.sealed_region.region_id()
             })
-            .expect("v1 executes after rollback");
-        assert_eq!(restored_exec_out, 32);
+            .expect("v1 executes after monotonic rollback");
+
+        // 5. Subsequent hotswap after rollback advances monotonically 3 -> 4 with active_rx_region_count == 1!
+        let swap_after_rb = handle
+            .hotswap_from_bao_stream(
+                &mut mem,
+                &v3_stream.root_hash,
+                &v3_stream,
+                c_v2,
+                &auth,
+                &policy,
+            )
+            .expect("hotswap after rollback 3 -> 4");
+        assert_eq!(swap_after_rb.old_generation, 3);
+        assert_eq!(swap_after_rb.new_generation, 4);
+        assert_eq!(swap_after_rb.wx_epoch, 4);
+        assert_eq!(handle.generation(), 4);
+        assert_eq!(mem.active_rx_region_count(), 1);
+        assert_eq!(mem.revoked_rx_region_count(), 3);
+        assert_eq!(
+            mem.revocable_state(restored_region_id),
+            Some(RevocableRxState::GuardUnmapped)
+        );
+    }
+
+    #[test]
+    fn p0_failed_wx_commit_immediately_revokes_staged_rx_region_zero_leaks() {
+        let mut mem = RevocableInMemoryExecPort::new(64 * 1024);
+
+        // Seal an initial active RX region at DEFAULT_SPEC_WX_BASE_VADDR (1 active RX region)
+        let active_code = [0x90u8; 32];
+        let active_hash = *blake3::hash(&active_code).as_bytes();
+        let active_region = seal_verified_code_rx(&mut mem, &active_code, &active_hash)
+            .expect("seal active");
+        let active_slot = wx_mark_tlb_flushed(
+            wx_seal_rx_after_verify(
+                wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, active_code.len() as u64, 1)
+                    .unwrap(),
+                true,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(mem.active_rx_region_count(), 1);
+
+        // Seal a candidate RX region, then force wx_commit_hotswap to FAIL by giving it an
+        // overlapping base_vaddr (SlotsNotDisjoint)!
+        let staged_code = [0xc3u8; 16];
+        let staged_hash = *blake3::hash(&staged_code).as_bytes();
+        let staged_region = seal_verified_code_rx(&mut mem, &staged_code, &staged_hash)
+            .expect("seal staged");
+        assert_eq!(mem.active_rx_region_count(), 2);
+
+        let overlapping_staged_slot = wx_mark_tlb_flushed(
+            wx_seal_rx_after_verify(
+                wx_begin_stage(DEFAULT_SPEC_WX_BASE_VADDR, 1, staged_code.len() as u64, 2)
+                    .unwrap(),
+                true,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let err = commit_wx_and_revoke_old(
+            &mut mem,
+            active_slot,
+            active_region,
+            overlapping_staged_slot,
+            staged_region,
+        )
+        .expect_err("overlapping wx_commit_hotswap must fail closed");
+        assert_eq!(err.kind, SpecHotSwapErrorKind::WxCore(WxHotswapError::SlotsNotDisjoint));
+
+        // P0: Failed commit MUST have immediately revoked staged_region -> active_rx_region_count == 1!
+        assert_eq!(mem.active_rx_region_count(), 1);
+        assert_eq!(mem.revoked_rx_region_count(), 1);
+        assert_eq!(
+            mem.revocable_state(staged_region.region_id()),
+            Some(RevocableRxState::GuardUnmapped)
+        );
+        assert_eq!(
+            mem.revocable_state(active_region.region_id()),
+            Some(RevocableRxState::RxClean)
+        );
     }
 }

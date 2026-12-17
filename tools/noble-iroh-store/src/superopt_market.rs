@@ -22,10 +22,10 @@ use std::fmt;
 use std::time::Instant;
 
 use noble_store_core::spec_market::{
-    CandidateAdmissionInput, CandidateAuthProof, FrozenSpecId, MarketRollbackReceipt,
-    MarketSlotKey, MarketTournamentOutcome, PerfMetric, SelectionObjective, SpecMarketError,
-    SpecMarketIndex, TargetIsa, VerifiedCandidateCert, VerifiedReplayEvidence, MAX_MARKET_SLOTS,
-    MAX_ROLLBACK_HISTORY_PER_SLOT,
+    CandidateAdmissionInput, CandidateAuthProof, ConsumerMeasuredPerf, FrozenSpecId,
+    MarketRollbackReceipt, MarketSlotKey, MarketTournamentOutcome, SelectionObjective,
+    SpecMarketError, SpecMarketIndex, TargetIsa, VerifiedCandidateCert, VerifiedReplayEvidence,
+    MAX_MARKET_SLOTS, MAX_ROLLBACK_HISTORY_PER_SLOT,
 };
 use noble_verify_core::npkg_v3_core::{
     verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
@@ -34,7 +34,7 @@ use noble_verify_core::npkg_v3_core::{
 use noble_verify_core::vcgen_refine_pipeline::refinements::RefinementCalleeContract;
 
 use crate::bao_stream_verify::{
-    encode_bao_stream, BaoEncodedStream, BaoStreamError, BaoStreamVerifier,
+    encode_bao_stream, BaoEncodedStream, BaoStreamError, BaoStreamErrorKind, BaoStreamVerifier,
 };
 
 /// Hard upper bound on verified `.npkg` v3 blobs cached in [`SuperoptMarketStore`].
@@ -113,7 +113,7 @@ pub struct SuperoptCandidateSubmission<'a> {
     pub expected_abi_id: [u8; 32],
     pub target_isa: TargetIsa,
     pub objective: SelectionObjective,
-    pub perf: PerfMetric,
+    pub consumer_perf: ConsumerMeasuredPerf,
     pub fuel_bound: u64,
     pub callee_contract: RefinementCalleeContract,
     pub expected_bao_root: [u8; 32],
@@ -149,6 +149,7 @@ struct CachedVerifiedArtifact {
 pub struct SuperoptMarketStore {
     index: SpecMarketIndex,
     verified_blobs: BTreeMap<[u8; 32], CachedVerifiedArtifact>,
+    max_cached_artifacts: usize,
     rejected_submissions: u64,
     accepted_submissions: u64,
 }
@@ -164,9 +165,39 @@ impl SuperoptMarketStore {
         Self {
             index: SpecMarketIndex::new(),
             verified_blobs: BTreeMap::new(),
+            max_cached_artifacts: MAX_MARKET_CACHED_ARTIFACTS,
             rejected_submissions: 0,
             accepted_submissions: 0,
         }
+    }
+
+    /// Construct a bounded market store with explicit tighter slot, rollback-history, and
+    /// artifact-cache caps. Fails closed if any cap is `0` or exceeds its global hard bound.
+    pub fn with_caps(
+        max_slots: usize,
+        max_rollback_history: usize,
+        max_cached_artifacts: usize,
+    ) -> Result<Self, SuperoptMarketError> {
+        let index = SpecMarketIndex::with_caps(max_slots, max_rollback_history)
+            .map_err(|err| SuperoptMarketError::from_market(err, 0))?;
+        if max_cached_artifacts == 0 || max_cached_artifacts > MAX_MARKET_CACHED_ARTIFACTS {
+            return Err(SuperoptMarketError::from_market(
+                SpecMarketError::new(
+                    noble_store_core::spec_market::SpecMarketErrorKind::InvalidCapacity,
+                    format!(
+                        "max_cached_artifacts ({max_cached_artifacts}) must be in 1..={MAX_MARKET_CACHED_ARTIFACTS}"
+                    ),
+                ),
+                0,
+            ));
+        }
+        Ok(Self {
+            index,
+            verified_blobs: BTreeMap::new(),
+            max_cached_artifacts,
+            rejected_submissions: 0,
+            accepted_submissions: 0,
+        })
     }
 
     pub fn index(&self) -> &SpecMarketIndex {
@@ -183,6 +214,22 @@ impl SuperoptMarketStore {
 
     pub fn cached_artifact_count(&self) -> usize {
         self.verified_blobs.len()
+    }
+
+    /// Evict ONLY cached blobs that are NOT referenced as the active winner OR in rollback
+    /// history of ANY slot. Never deletes a referenced active or rollback-history blob.
+    pub fn evict_unreferenced_blobs(&mut self) -> usize {
+        let unreferenced: Vec<[u8; 32]> = self
+            .verified_blobs
+            .keys()
+            .copied()
+            .filter(|digest| !self.index.is_artifact_referenced(digest))
+            .collect();
+        let count = unreferenced.len();
+        for digest in unreferenced {
+            self.verified_blobs.remove(&digest);
+        }
+        count
     }
 
     pub fn winner(
@@ -219,7 +266,7 @@ impl SuperoptMarketStore {
             expected_abi_id,
             target_isa,
             objective,
-            perf,
+            consumer_perf,
             fuel_bound,
             callee_contract,
             expected_bao_root,
@@ -237,6 +284,21 @@ impl SuperoptMarketStore {
                 return Err(SuperoptMarketError::from_bao(err, 0));
             }
         };
+        if stream.chunk_count != verifier.chunk_count() {
+            self.rejected_submissions = self.rejected_submissions.saturating_add(1);
+            return Err(SuperoptMarketError::from_bao(
+                BaoStreamError::new(
+                    BaoStreamErrorKind::LengthMismatch,
+                    format!(
+                        "stream chunk_count {} != expected {} for total_len={}",
+                        stream.chunk_count,
+                        verifier.chunk_count(),
+                        stream.total_len
+                    ),
+                ),
+                0,
+            ));
+        }
 
         let mut packets_processed = 0usize;
         for packet in &stream.packets {
@@ -284,16 +346,33 @@ impl SuperoptMarketStore {
         let artifact_blake3 = *replay_evidence.artifact_blake3();
         let npkg_blake3 = *blake3::hash(&npkg_bytes).as_bytes();
 
+        // Evict any unreferenced blobs BEFORE capacity enforcement so prior rollbacks or
+        // evictions can NEVER jam the cache with E_SUPEROPT_CACHE_FULL.
+        let _evicted_before_cap = self.evict_unreferenced_blobs();
+
+        // If promoting this candidate will evict a uniquely-referenced oldest rollback-history
+        // entry from the same slot, the net cached blob count remains <= max_cached_artifacts.
+        let will_free_unreferenced_on_promote = self
+            .index
+            .slot_oldest_eviction_candidate(expected_spec_id, target_isa)
+            .is_some_and(|evict_cand| {
+                evict_cand != artifact_blake3
+                    && self.verified_blobs.contains_key(&evict_cand)
+                    && self.index.artifact_reference_count(&evict_cand) == 1
+            });
+
         // Enforce bounded artifact cache cap before mutating index state
         if !self.verified_blobs.contains_key(&artifact_blake3)
-            && self.verified_blobs.len() >= MAX_MARKET_CACHED_ARTIFACTS
+            && self.verified_blobs.len() >= self.max_cached_artifacts
+            && !will_free_unreferenced_on_promote
         {
             self.rejected_submissions = self.rejected_submissions.saturating_add(1);
             return Err(SuperoptMarketError {
                 kind: SuperoptMarketErrorKind::CacheFull,
                 code: E_SUPEROPT_CACHE_FULL,
                 message: format!(
-                    "verified artifact cache reached hard cap {MAX_MARKET_CACHED_ARTIFACTS}"
+                    "verified artifact cache reached hard cap {}",
+                    self.max_cached_artifacts
                 ),
                 packets_processed_before_reject: packets_processed,
             });
@@ -307,7 +386,7 @@ impl SuperoptMarketStore {
                 expected_contract_id,
                 expected_abi_id,
                 target_isa,
-                perf,
+                consumer_perf,
                 fuel_bound,
                 callee_contract,
                 replay_evidence: &replay_evidence,
@@ -340,6 +419,13 @@ impl SuperoptMarketStore {
             } => (*new_generation, *new_cert_blake3, *evicted_oldest_artifact_blake3),
         };
 
+        // Only evict the displaced history blob if ZERO slots (active OR rollback history) still
+        // reference it! Remove before inserting so len stays <= max_cached_artifacts.
+        if let Some(evicted) = evicted_artifact {
+            if evicted != artifact_blake3 && !self.index.is_artifact_referenced(&evicted) {
+                self.verified_blobs.remove(&evicted);
+            }
+        }
         self.verified_blobs.insert(
             artifact_blake3,
             CachedVerifiedArtifact {
@@ -347,11 +433,6 @@ impl SuperoptMarketStore {
                 npkg_v3_bytes: npkg_bytes,
             },
         );
-        if let Some(evicted) = evicted_artifact {
-            if evicted != artifact_blake3 {
-                self.verified_blobs.remove(&evicted);
-            }
-        }
         self.accepted_submissions = self.accepted_submissions.saturating_add(1);
 
         Ok(SuperoptSubmissionReceipt {
@@ -410,15 +491,26 @@ impl SuperoptMarketStore {
         Ok((cert.clone(), stream))
     }
 
-    /// Atomically roll back a market slot to its previous verified winner.
+    /// Atomically roll back a market slot to its previous verified winner and immediately
+    /// clean up any rolled-back blob no longer referenced by ANY slot's active winner or
+    /// rollback history.
     pub fn rollback_slot(
         &mut self,
         spec_id: FrozenSpecId,
         target_isa: TargetIsa,
     ) -> Result<MarketRollbackReceipt, SuperoptMarketError> {
-        self.index
+        let receipt = self
+            .index
             .rollback(spec_id, target_isa)
-            .map_err(|err| SuperoptMarketError::from_market(err, 0))
+            .map_err(|err| SuperoptMarketError::from_market(err, 0))?;
+        if !self
+            .index
+            .is_artifact_referenced(&receipt.rolled_back_artifact_blake3)
+        {
+            self.verified_blobs
+                .remove(&receipt.rolled_back_artifact_blake3);
+        }
+        Ok(receipt)
     }
 
     pub fn slot_key(spec_id: FrozenSpecId, target_isa: TargetIsa) -> MarketSlotKey {
@@ -433,8 +525,8 @@ mod tests {
 
     use noble_store_core::nsto_subtype_edges::parse_canonical_refined_type;
     use noble_store_core::spec_market::{
-        E_MARKET_DEV_KEY_FORBIDDEN, E_MARKET_NOT_STRICTLY_IMPROVING, E_MARKET_SPEC_ID_MISMATCH,
-        E_MARKET_STACK_WIDENED,
+        E_MARKET_AUTH_FAILED, E_MARKET_DEV_KEY_FORBIDDEN, E_MARKET_INVALID_CAPACITY,
+        E_MARKET_NOT_STRICTLY_IMPROVING, E_MARKET_SPEC_ID_MISMATCH, E_MARKET_STACK_WIDENED,
     };
     use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NpkgElfKind, NpkgFatLayoutMode};
     use noble_verify_core::npkg_v3_core::{
@@ -751,9 +843,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 900,
-                    code_bytes: 64,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 900,
                     peak_stack_bytes: 128,
                 },
                 fuel_bound: 300,
@@ -801,9 +892,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 300,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -838,9 +928,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 300,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -885,9 +974,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 300,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -924,9 +1012,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 300,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -947,7 +1034,6 @@ mod tests {
                 market_auth: CandidateAuthProof::PinnedLmsSignature {
                     pubkey: &dev_pk,
                     signature: &dev_sig,
-                    signing_message: b"dev-msg",
                 },
             })
             .expect_err("dev key must fail closed");
@@ -974,9 +1060,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 300,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -1013,9 +1098,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 950,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 950,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -1060,9 +1144,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 200,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 200,
                     peak_stack_bytes: 256,
                 },
                 fuel_bound: 150,
@@ -1088,7 +1171,45 @@ mod tests {
             .expect_err("widened stack must be rejected");
         assert_eq!(err_wide.code, E_MARKET_STACK_WIDENED);
 
-        // 9. Positive promotion: verified faster v2 promotes generation 1 -> 2 and serves over Bao!
+        // 9. Reject forged/unrelated production LMS signature replay over v2
+        let prod_signer = MiniH5Signer::new([0x21; 16], [0x43; 32]);
+        let prod_pk = prod_signer.public_key();
+        let unrelated_sig = prod_signer.sign(0, [0x99; 32], b"unrelated-signed-message");
+        let err_replay = store
+            .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                objective: SelectionObjective::ParetoDominates,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
+                    peak_stack_bytes: 64,
+                },
+                fuel_bound: 150,
+                callee_contract: make_contract("self <= 200", "self <= 40", 64, 150),
+                expected_bao_root: v2_stream.root_hash,
+                stream: &v2_stream,
+                v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                    expected_spec_id: Some(*spec_id.as_bytes()),
+                    expected_exec_text_blake3: None,
+                    expected_artifact_blake3: Some(v2_artifact),
+                },
+                replay_policy: NpkgV3ReplayPolicy {
+                    base_checkpoint: &fx.checkpoint,
+                    expected_symbol_spec_ids: None,
+                    expected_statements: Some(&fx.expected_stmts),
+                    limits: KernelCheckLimits::default_nostd(),
+                },
+                market_auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_pk,
+                    signature: &unrelated_sig,
+                },
+            })
+            .expect_err("unrelated LMS signature replay must be rejected fail-closed");
+        assert_eq!(err_replay.code, E_MARKET_AUTH_FAILED);
+
+        // 10. Positive promotion: verified faster v2 promotes generation 1 -> 2 and serves over Bao!
         let r2 = store
             .submit_candidate_bao_stream(SuperoptCandidateSubmission {
                 expected_spec_id: spec_id,
@@ -1096,9 +1217,8 @@ mod tests {
                 expected_abi_id: abi_id,
                 target_isa: TargetIsa::X86_64,
                 objective: SelectionObjective::ParetoDominates,
-                perf: PerfMetric {
-                    latency_ns: 300,
-                    code_bytes: 32,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 300,
                     peak_stack_bytes: 64,
                 },
                 fuel_bound: 150,
@@ -1124,7 +1244,7 @@ mod tests {
             .expect("v2 promotion");
         assert_eq!(r2.generation, 2);
         assert_eq!(store.slot_generation(spec_id, TargetIsa::X86_64), Some(2));
-        assert_eq!(store.rejected_submissions(), 7);
+        assert_eq!(store.rejected_submissions(), 8);
         assert_eq!(store.accepted_submissions(), 2);
 
         // Serve winner over verified 4 KiB Bao stream
@@ -1132,18 +1252,271 @@ mod tests {
             .serve_winner_bao_stream(spec_id, TargetIsa::X86_64)
             .expect("serve winner");
         assert_eq!(winner_cert.latency_ns(), 300);
+        assert_eq!(winner_cert.code_bytes(), 32);
         assert_eq!(served_stream.root_hash, v2_stream.root_hash);
 
-        // Rollback 2 -> 3 (restoring v1 artifact) and serve v1 over Bao stream
+        // Rollback 2 -> 3 (restoring v1 artifact), evicting unreferenced v2 blob, and serving v1
         let rb = store
             .rollback_slot(spec_id, TargetIsa::X86_64)
             .expect("rollback");
         assert_eq!(rb.restored_from_generation, 1);
         assert_eq!(rb.new_generation, 3);
+        assert_eq!(store.cached_artifact_count(), 1);
         let (restored_cert, restored_stream) = store
             .serve_winner_bao_stream(spec_id, TargetIsa::X86_64)
             .expect("serve restored");
         assert_eq!(restored_cert.latency_ns(), 900);
         assert_eq!(restored_stream.root_hash, v1_stream.root_hash);
+    }
+
+    #[test]
+    fn p1_cache_eviction_preserves_referenced_blobs_and_never_jams_across_rollbacks() {
+        // with_caps(0, ..) must fail closed
+        assert_eq!(
+            SuperoptMarketStore::with_caps(0, 1, 2).unwrap_err().code,
+            E_MARKET_INVALID_CAPACITY
+        );
+        assert_eq!(
+            SuperoptMarketStore::with_caps(1, 0, 2).unwrap_err().code,
+            E_MARKET_INVALID_CAPACITY
+        );
+        assert_eq!(
+            SuperoptMarketStore::with_caps(1, 1, 0).unwrap_err().code,
+            E_MARKET_INVALID_CAPACITY
+        );
+
+        let fx = build_fixture();
+        let contract_id = [0x62; 32];
+        let abi_id = [0x73; 32];
+        let spec_a = FrozenSpecId::from_bytes([0xa1; 32]);
+        let spec_b = FrozenSpecId::from_bytes([0xb2; 32]);
+
+        // Part A: Tight cache cap (1 slot, 1 rollback history, max 2 cached blobs).
+        // Repeated promotions + rollbacks MUST NEVER jam with E_SUPEROPT_CACHE_FULL!
+        let mut tight = SuperoptMarketStore::with_caps(1, 1, 2).expect("tight caps");
+        let (b1, a1) = build_npkg_v3_candidate(
+            &fx,
+            spec_a,
+            contract_id,
+            abi_id,
+            &[0x90; 64],
+            128,
+            "SuperoptThm",
+            0x10,
+        );
+        let s1 = encode_bao_stream(&b1).unwrap();
+        tight
+            .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                expected_spec_id: spec_a,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                objective: SelectionObjective::MinLatency,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 1000,
+                    peak_stack_bytes: 128,
+                },
+                fuel_bound: 300,
+                callee_contract: make_contract("self <= 100", "self <= 50", 128, 300),
+                expected_bao_root: s1.root_hash,
+                stream: &s1,
+                v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                    expected_spec_id: Some(*spec_a.as_bytes()),
+                    expected_exec_text_blake3: None,
+                    expected_artifact_blake3: Some(a1),
+                },
+                replay_policy: NpkgV3ReplayPolicy {
+                    base_checkpoint: &fx.checkpoint,
+                    expected_symbol_spec_ids: None,
+                    expected_statements: Some(&fx.expected_stmts),
+                    limits: KernelCheckLimits::default_nostd(),
+                },
+                market_auth: CandidateAuthProof::PinnedSpecProofReplay {
+                    expected_spec_id: spec_a,
+                    expected_artifact_blake3: a1,
+                },
+            })
+            .expect("install initial");
+        assert_eq!(tight.cached_artifact_count(), 1);
+
+        // Promote v2 -> v3 -> rollback -> promote v4 -> promote v5 -> rollback
+        // Cache capacity is 2; must never hit E_SUPEROPT_CACHE_FULL!
+        for (step, (lat, tag)) in [(800u64, 0x11u8), (600, 0x12), (400, 0x13), (200, 0x14)]
+            .into_iter()
+            .enumerate()
+        {
+            let (bytes, art) = build_npkg_v3_candidate(
+                &fx,
+                spec_a,
+                contract_id,
+                abi_id,
+                &[0x90; 64],
+                128,
+                "SuperoptThm",
+                tag,
+            );
+            let stream = encode_bao_stream(&bytes).unwrap();
+            tight
+                .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                    expected_spec_id: spec_a,
+                    expected_contract_id: contract_id,
+                    expected_abi_id: abi_id,
+                    target_isa: TargetIsa::X86_64,
+                    objective: SelectionObjective::MinLatency,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: lat,
+                        peak_stack_bytes: 128,
+                    },
+                    fuel_bound: 300,
+                    callee_contract: make_contract("self <= 100", "self <= 50", 128, 300),
+                    expected_bao_root: stream.root_hash,
+                    stream: &stream,
+                    v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                        expected_spec_id: Some(*spec_a.as_bytes()),
+                        expected_exec_text_blake3: None,
+                        expected_artifact_blake3: Some(art),
+                    },
+                    replay_policy: NpkgV3ReplayPolicy {
+                        base_checkpoint: &fx.checkpoint,
+                        expected_symbol_spec_ids: None,
+                        expected_statements: Some(&fx.expected_stmts),
+                        limits: KernelCheckLimits::default_nostd(),
+                    },
+                    market_auth: CandidateAuthProof::PinnedSpecProofReplay {
+                        expected_spec_id: spec_a,
+                        expected_artifact_blake3: art,
+                    },
+                })
+                .expect("tight-cap promote must not jam");
+            assert!(tight.cached_artifact_count() <= 2);
+            if step == 1 || step == 3 {
+                tight
+                    .rollback_slot(spec_a, TargetIsa::X86_64)
+                    .expect("rollback must succeed and clean up unreferenced blob");
+                assert_eq!(tight.cached_artifact_count(), 1);
+                let _ = tight
+                    .serve_winner_bao_stream(spec_a, TargetIsa::X86_64)
+                    .expect("restored winner must still be cached and servable");
+            }
+        }
+
+        // Part B: Shared artifact_blake3 across two slots MUST NOT be deleted when evicted from Slot A's history!
+        let mut shared = SuperoptMarketStore::with_caps(2, 1, 4).expect("shared caps");
+        // Both spec_a and spec_b build with identical payload bytes (same payload_tag + exec_text),
+        // producing the same artifact_blake3 while targeting distinct spec_ids.
+        let (sa_v1_bytes, shared_art) = build_npkg_v3_candidate(
+            &fx,
+            spec_a,
+            contract_id,
+            abi_id,
+            &[0x90; 64],
+            128,
+            "SuperoptThm",
+            0x77,
+        );
+        let (sb_v1_bytes, sb_art) = build_npkg_v3_candidate(
+            &fx,
+            spec_b,
+            contract_id,
+            abi_id,
+            &[0x90; 64],
+            128,
+            "SuperoptThm",
+            0x77,
+        );
+        assert_eq!(shared_art, sb_art);
+        let sa_v1_stream = encode_bao_stream(&sa_v1_bytes).unwrap();
+        let sb_v1_stream = encode_bao_stream(&sb_v1_bytes).unwrap();
+
+        for (sid, st, art) in [
+            (spec_a, &sa_v1_stream, shared_art),
+            (spec_b, &sb_v1_stream, sb_art),
+        ] {
+            shared
+                .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                    expected_spec_id: sid,
+                    expected_contract_id: contract_id,
+                    expected_abi_id: abi_id,
+                    target_isa: TargetIsa::X86_64,
+                    objective: SelectionObjective::MinLatency,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 900,
+                        peak_stack_bytes: 128,
+                    },
+                    fuel_bound: 300,
+                    callee_contract: make_contract("self <= 100", "self <= 50", 128, 300),
+                    expected_bao_root: st.root_hash,
+                    stream: st,
+                    v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                        expected_spec_id: Some(*sid.as_bytes()),
+                        expected_exec_text_blake3: None,
+                        expected_artifact_blake3: Some(art),
+                    },
+                    replay_policy: NpkgV3ReplayPolicy {
+                        base_checkpoint: &fx.checkpoint,
+                        expected_symbol_spec_ids: None,
+                        expected_statements: Some(&fx.expected_stmts),
+                        limits: KernelCheckLimits::default_nostd(),
+                    },
+                    market_auth: CandidateAuthProof::PinnedSpecProofReplay {
+                        expected_spec_id: sid,
+                        expected_artifact_blake3: art,
+                    },
+                })
+                .expect("install shared");
+        }
+
+        // Promote spec_a twice so shared_art is evicted from spec_a's rollback history (cap=1).
+        for (lat, tag) in [(500u64, 0x78u8), (200u64, 0x79u8)] {
+            let (bytes, art) = build_npkg_v3_candidate(
+                &fx,
+                spec_a,
+                contract_id,
+                abi_id,
+                &[0x90; 64],
+                128,
+                "SuperoptThm",
+                tag,
+            );
+            let stream = encode_bao_stream(&bytes).unwrap();
+            shared
+                .submit_candidate_bao_stream(SuperoptCandidateSubmission {
+                    expected_spec_id: spec_a,
+                    expected_contract_id: contract_id,
+                    expected_abi_id: abi_id,
+                    target_isa: TargetIsa::X86_64,
+                    objective: SelectionObjective::MinLatency,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: lat,
+                        peak_stack_bytes: 128,
+                    },
+                    fuel_bound: 300,
+                    callee_contract: make_contract("self <= 100", "self <= 50", 128, 300),
+                    expected_bao_root: stream.root_hash,
+                    stream: &stream,
+                    v3_auth: NpkgV3Auth::ProofReplayWithOptionalPins {
+                        expected_spec_id: Some(*spec_a.as_bytes()),
+                        expected_exec_text_blake3: None,
+                        expected_artifact_blake3: Some(art),
+                    },
+                    replay_policy: NpkgV3ReplayPolicy {
+                        base_checkpoint: &fx.checkpoint,
+                        expected_symbol_spec_ids: None,
+                        expected_statements: Some(&fx.expected_stmts),
+                        limits: KernelCheckLimits::default_nostd(),
+                    },
+                    market_auth: CandidateAuthProof::PinnedSpecProofReplay {
+                        expected_spec_id: spec_a,
+                        expected_artifact_blake3: art,
+                    },
+                })
+                .expect("promote spec_a");
+        }
+
+        // spec_b MUST STILL be able to serve shared_art (never evicted while still referenced!)
+        let (sb_winner, _sb_served) = shared
+            .serve_winner_bao_stream(spec_b, TargetIsa::X86_64)
+            .expect("shared artifact must NOT be evicted while still referenced by spec_b");
+        assert_eq!(sb_winner.artifact_blake3(), &shared_art);
     }
 }

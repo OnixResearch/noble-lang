@@ -6,14 +6,15 @@
 //! executable slot requires live triple-kernel replay by `noble-witness-check`.
 
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
 use noble_iroh_store::bao_stream_verify::{
-    encode_bao_stream, BaoEncodedStream, BaoStreamVerifier,
+    encode_bao_stream, BaoEncodedStream, BaoStreamVerifier, E_BAO_LENGTH_MISMATCH,
+    MAX_BAO_STREAM_BYTES,
 };
 use noble_iroh_store::core::{
     AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId, ContractId, ImplBundle,
@@ -1225,10 +1226,81 @@ fn cmd_mantle_verify_bridge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
+    let lmeta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat `{}`: {e}", path.display()))?;
+    if lmeta.file_type().is_symlink() {
+        return Err(format!(
+            "refusing symlink input `{}` (regular file required)",
+            path.display()
+        ));
+    }
+    if !lmeta.file_type().is_file() {
+        return Err(format!(
+            "refusing non-regular input `{}` (regular file required)",
+            path.display()
+        ));
+    }
+    if lmeta.len() > max_bytes {
+        return Err(format!(
+            "input `{}` size {} exceeds hard cap {max_bytes} bytes",
+            path.display(),
+            lmeta.len()
+        ));
+    }
+    let max_bytes_usize = usize::try_from(max_bytes)
+        .map_err(|_| format!("max_bytes {max_bytes} exceeds usize::MAX"))?;
+    // Open with O_NOFOLLOW | O_NONBLOCK + fstat regular-file check + bounded take()
+    let raw = noble_iroh_store::fs_slot::read_regular_file_nofollow(path, max_bytes_usize)
+        .map_err(|e| {
+            format!(
+                "read regular file `{}` (cap {max_bytes} bytes): {}",
+                path.display(),
+                noble_iroh_store::local_disk::map_read_err(path, e)
+            )
+        })?;
+    if (raw.len() as u64) > max_bytes {
+        return Err(format!(
+            "input `{}` read size {} exceeds hard cap {max_bytes} bytes",
+            path.display(),
+            raw.len()
+        ));
+    }
+    // Defensive double-check bounded slice via std::io::Read::take semantics already enforced
+    let _bounded_reader = io::Cursor::new(&raw).take(max_bytes);
+    Ok(raw)
+}
+
+fn verify_bao_stream_file_bounded(
+    in_path: &Path,
+    expected_root: [u8; 32],
+    max_file_bytes: u64,
+) -> Result<(Vec<u8>, u64), String> {
+    let raw = read_bounded_regular_file(in_path, max_file_bytes)?;
+    let stream: BaoEncodedStream =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse bao stream JSON: {e}"))?;
+    let mut verifier =
+        BaoStreamVerifier::new(expected_root, stream.total_len).map_err(|e| e.to_string())?;
+    if stream.chunk_count != verifier.chunk_count() {
+        return Err(format!(
+            "{E_BAO_LENGTH_MISMATCH}: stream.chunk_count ({}) != verified expected chunk_count ({}) for total_len={}",
+            stream.chunk_count,
+            verifier.chunk_count(),
+            stream.total_len
+        ));
+    }
+    for packet in &stream.packets {
+        verifier.verify_chunk(packet).map_err(|e| e.to_string())?;
+    }
+    let verified_chunk_count = verifier.chunks_verified();
+    let verified = verifier.finish().map_err(|e| e.to_string())?;
+    Ok((verified, verified_chunk_count))
+}
+
 fn cmd_bao_encode(args: &[String]) -> Result<(), String> {
     let in_path = PathBuf::from(req_flag(args, "--in")?);
     let out_path = PathBuf::from(req_flag(args, "--out")?);
-    let raw = fs::read(&in_path).map_err(|e| format!("read `{}`: {e}", in_path.display()))?;
+    let raw = read_bounded_regular_file(&in_path, MAX_BAO_STREAM_BYTES)?;
     let stream = encode_bao_stream(&raw).map_err(|e| e.to_string())?;
     let json = serde_json::to_vec(&stream).map_err(|e| format!("serialize bao stream: {e}"))?;
     write_file_atomic_nofollow(&out_path, &json).map_err(|e| e.to_string())?;
@@ -1257,26 +1329,106 @@ fn cmd_bao_verify(args: &[String]) -> Result<(), String> {
     let mut expected_root = [0u8; 32];
     expected_root.copy_from_slice(&expected_vec);
 
-    let raw = fs::read(&in_path).map_err(|e| format!("read `{}`: {e}", in_path.display()))?;
-    let stream: BaoEncodedStream =
-        serde_json::from_slice(&raw).map_err(|e| format!("parse bao stream JSON: {e}"))?;
-    let mut verifier =
-        BaoStreamVerifier::new(expected_root, stream.total_len).map_err(|e| e.to_string())?;
-    for packet in &stream.packets {
-        verifier.verify_chunk(packet).map_err(|e| e.to_string())?;
-    }
-    let verified = verifier.finish().map_err(|e| e.to_string())?;
+    let (verified, verified_chunk_count) =
+        verify_bao_stream_file_bounded(&in_path, expected_root, MAX_BAO_STREAM_BYTES)?;
     if let Some(out_path) = opt_flag(args, "--out") {
         write_file_atomic_nofollow(Path::new(&out_path), &verified).map_err(|e| e.to_string())?;
     }
     let summary = serde_json::json!({
         "status": "bao_stream_verified",
-        "bao_root": expected_root_hex,
+        "bao_root": hex::encode(expected_root),
         "verified_bytes": verified.len(),
-        "chunk_count": stream.chunk_count
+        "chunk_count": verified_chunk_count
     });
     println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
     Ok(())
+}
+
+#[cfg(test)]
+mod bao_cli_tests {
+    use super::*;
+
+    struct ScopedTempDir(PathBuf);
+
+    impl ScopedTempDir {
+        fn new(label: &str) -> Self {
+            let pid = std::process::id();
+            let seq = noble_iroh_store::fs_slot::next_atomic_write_seq();
+            let dir = std::env::temp_dir().join(format!("noble-bao-cli-test-{label}-{pid}-{seq}"));
+            fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for ScopedTempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn p1_bao_cli_rejects_symlinks_non_regular_oversized_and_chunk_count_mismatch() {
+        let dir = ScopedTempDir::new("p1");
+        let payload = vec![0x42u8; 9000];
+        let mut stream = encode_bao_stream(&payload).expect("encode");
+        assert_eq!(stream.chunk_count, 3);
+
+        // 1. Valid roundtrip echoes verified chunk_count == 3
+        let valid_path = dir.path().join("valid.bao.json");
+        fs::write(&valid_path, serde_json::to_vec(&stream).unwrap()).unwrap();
+        let (verified, verified_chunks) =
+            verify_bao_stream_file_bounded(&valid_path, stream.root_hash, MAX_BAO_STREAM_BYTES)
+                .expect("valid bao stream must verify");
+        assert_eq!(verified, payload);
+        assert_eq!(verified_chunks, 3);
+
+        // 2. Mismatched stream.chunk_count != verifier.chunk_count() MUST fail closed!
+        stream.chunk_count = 999;
+        let bad_count_path = dir.path().join("bad-count.bao.json");
+        fs::write(&bad_count_path, serde_json::to_vec(&stream).unwrap()).unwrap();
+        let err_count =
+            verify_bao_stream_file_bounded(&bad_count_path, stream.root_hash, MAX_BAO_STREAM_BYTES)
+                .expect_err("mismatched chunk_count must fail closed");
+        assert!(
+            err_count.contains(E_BAO_LENGTH_MISMATCH),
+            "unexpected error: {err_count}"
+        );
+
+        // 3. Oversized file (> cap) MUST fail closed!
+        let err_oversized = verify_bao_stream_file_bounded(&valid_path, stream.root_hash, 64)
+            .expect_err("oversized file must fail closed");
+        assert!(
+            err_oversized.contains("exceeds hard cap"),
+            "unexpected error: {err_oversized}"
+        );
+
+        // 4. Non-regular file (directory) MUST fail closed!
+        let err_dir =
+            verify_bao_stream_file_bounded(dir.path(), stream.root_hash, MAX_BAO_STREAM_BYTES)
+                .expect_err("directory must fail closed");
+        assert!(
+            err_dir.contains("non-regular"),
+            "unexpected error: {err_dir}"
+        );
+
+        // 5. Symlink input MUST fail closed!
+        #[cfg(unix)]
+        {
+            let link_path = dir.path().join("link.bao.json");
+            std::os::unix::fs::symlink(&valid_path, &link_path).expect("create symlink");
+            let err_link =
+                verify_bao_stream_file_bounded(&link_path, stream.root_hash, MAX_BAO_STREAM_BYTES)
+                    .expect_err("symlink input must fail closed");
+            assert!(
+                err_link.contains("symlink"),
+                "unexpected error: {err_link}"
+            );
+        }
+    }
 }
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]

@@ -49,6 +49,15 @@ use crate::nsto_subtype_edges::VerifiedNstoUpgradeCert;
 /// Domain separator for canonical `VerifiedCandidateCert` BLAKE3 commitment.
 pub const SPEC_MARKET_CERT_DOMAIN: &str = "noble-spec-market-cert/v1";
 
+/// Domain separator for canonical LMS/HSS candidate admission signing message.
+///
+/// Binds `spec_id`, `contract_id`, `abi_id`, `artifact_blake3`, `exec_text_blake3`,
+/// `proof_table_blake3`, `target_isa`, verified `exec_text_len`/`code_bytes`,
+/// `consumer_measured_latency_ns`, `peak_stack_bytes`, `fuel_bound`, and
+/// `callee_contract_id` inside `admit_candidate` so signatures can never be replayed
+/// across candidates or tampered metrics.
+pub const SPEC_MARKET_CANDIDATE_SIG_DOMAIN: &str = "noble-spec-market-candidate-sig/v1";
+
 /// Domain separator for `SpecMarketIndex` slot state digest.
 pub const SPEC_MARKET_SLOT_DOMAIN: &str = "noble-spec-market-slot/v1";
 
@@ -75,6 +84,7 @@ pub const E_MARKET_SUBTYPE_VARIANCE_VIOLATION: &str = E_NSTO_SUBTYPE_VARIANCE_VI
 pub const E_MARKET_NOT_STRICTLY_IMPROVING: &str = "E_MARKET_NOT_STRICTLY_IMPROVING";
 pub const E_MARKET_OBJECTIVE_MISMATCH: &str = "E_MARKET_OBJECTIVE_MISMATCH";
 pub const E_MARKET_CAPACITY_EXCEEDED: &str = "E_MARKET_CAPACITY_EXCEEDED";
+pub const E_MARKET_INVALID_CAPACITY: &str = "E_MARKET_INVALID_CAPACITY";
 pub const E_MARKET_GENERATION_OVERFLOW: &str = "E_MARKET_GENERATION_OVERFLOW";
 pub const E_MARKET_SLOT_NOT_FOUND: &str = "E_MARKET_SLOT_NOT_FOUND";
 pub const E_MARKET_NO_ROLLBACK_HISTORY: &str = "E_MARKET_NO_ROLLBACK_HISTORY";
@@ -100,6 +110,7 @@ pub enum SpecMarketErrorKind {
     NotStrictlyImproving,
     ObjectiveMismatch,
     CapacityExceeded,
+    InvalidCapacity,
     GenerationOverflow,
     SlotNotFound,
     NoRollbackHistory,
@@ -126,6 +137,7 @@ impl SpecMarketErrorKind {
             Self::NotStrictlyImproving => E_MARKET_NOT_STRICTLY_IMPROVING,
             Self::ObjectiveMismatch => E_MARKET_OBJECTIVE_MISMATCH,
             Self::CapacityExceeded => E_MARKET_CAPACITY_EXCEEDED,
+            Self::InvalidCapacity => E_MARKET_INVALID_CAPACITY,
             Self::GenerationOverflow => E_MARKET_GENERATION_OVERFLOW,
             Self::SlotNotFound => E_MARKET_SLOT_NOT_FOUND,
             Self::NoRollbackHistory => E_MARKET_NO_ROLLBACK_HISTORY,
@@ -266,10 +278,28 @@ impl TargetIsa {
     }
 }
 
-/// Deterministic performance and resource metrics attached to a verified candidate.
+/// Consumer-measured (or LMS/HSS-signed benchmark) performance and stack resource bounds.
+///
+/// `code_bytes` is intentionally ABSENT from this input struct: [`admit_candidate`] binds
+/// `code_bytes` directly from the verified `.npkg` v3 `exec_text_len` so an untrusted
+/// submitter can NEVER self-report a smaller code size.
+/// `consumer_measured_latency_ns` and `peak_stack_bytes` are cryptographically bound into
+/// [`canonical_candidate_signing_message`] along with `fuel_bound` and `callee_contract`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ConsumerMeasuredPerf {
+    pub consumer_measured_latency_ns: u64,
+    pub peak_stack_bytes: u32,
+}
+
+/// Verified deterministic performance and resource metrics attached to an admitted candidate.
+///
+/// - `consumer_measured_latency_ns`: explicitly labeled consumer-measured / signed-benchmark metric.
+/// - `code_bytes`: derived strictly from verified `.npkg` v3 `exec_text_len` (never self-reported).
+/// - `peak_stack_bytes`: checked `>= max_symbol_stack_bound`, matched to `callee_contract`, and
+///   bound into the canonical LMS/HSS signing message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PerfMetric {
-    pub latency_ns: u64,
+    pub consumer_measured_latency_ns: u64,
     pub code_bytes: u32,
     pub peak_stack_bytes: u32,
 }
@@ -277,12 +307,12 @@ pub struct PerfMetric {
 /// Closed consumer objective function governing tournament winner promotion.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SelectionObjective {
-    /// Strictly lower measured latency (`candidate.latency_ns < incumbent.latency_ns`).
+    /// Strictly lower consumer-measured latency (`candidate < incumbent`).
     MinLatency,
     /// Strictly smaller verified code footprint (`candidate.code_bytes < incumbent.code_bytes`).
     MinCodeBytes,
-    /// Candidate is `<=` incumbent on EVERY dimension `(latency_ns, code_bytes, peak_stack_bytes,
-    /// fuel_bound)` and strictly `<` on at least one dimension.
+    /// Candidate is `<=` incumbent on EVERY dimension `(consumer_measured_latency_ns, code_bytes,
+    /// peak_stack_bytes, fuel_bound)` and strictly `<` on at least one dimension.
     ParetoDominates,
 }
 
@@ -303,14 +333,19 @@ impl SelectionObjective {
         incumbent_fuel: u64,
     ) -> bool {
         match self {
-            Self::MinLatency => candidate_perf.latency_ns < incumbent_perf.latency_ns,
+            Self::MinLatency => {
+                candidate_perf.consumer_measured_latency_ns
+                    < incumbent_perf.consumer_measured_latency_ns
+            }
             Self::MinCodeBytes => candidate_perf.code_bytes < incumbent_perf.code_bytes,
             Self::ParetoDominates => {
-                let no_regression = candidate_perf.latency_ns <= incumbent_perf.latency_ns
+                let no_regression = candidate_perf.consumer_measured_latency_ns
+                    <= incumbent_perf.consumer_measured_latency_ns
                     && candidate_perf.code_bytes <= incumbent_perf.code_bytes
                     && candidate_perf.peak_stack_bytes <= incumbent_perf.peak_stack_bytes
                     && candidate_fuel <= incumbent_fuel;
-                let strict_gain = candidate_perf.latency_ns < incumbent_perf.latency_ns
+                let strict_gain = candidate_perf.consumer_measured_latency_ns
+                    < incumbent_perf.consumer_measured_latency_ns
                     || candidate_perf.code_bytes < incumbent_perf.code_bytes
                     || candidate_perf.peak_stack_bytes < incumbent_perf.peak_stack_bytes
                     || candidate_fuel < incumbent_fuel;
@@ -341,20 +376,20 @@ impl CandidateAuthKind {
 /// Closed authentication proof supplied to [`admit_candidate`].
 ///
 /// Production LMS/HSS arms enforce `ReleaseKeyCustodyProfile::ProductionRelease`, rejecting
-/// [`DEV_CI_LMS_PUBKEY_BLAKE3`] fail-closed with [`E_MARKET_DEV_KEY_FORBIDDEN`].
+/// [`DEV_CI_LMS_PUBKEY_BLAKE3`] fail-closed with [`E_MARKET_DEV_KEY_FORBIDDEN`], and ALWAYS
+/// verify the signature over the canonical message reconstructed internally by [`admit_candidate`]
+/// via [`canonical_candidate_signing_message`] (NEVER an untrusted caller-supplied message!).
 #[derive(Clone, Debug)]
 pub enum CandidateAuthProof<'a> {
-    /// Non-dev 1-level SP 800-208 LMS signature over `signing_message`.
+    /// Non-dev 1-level SP 800-208 LMS signature over the internally reconstructed canonical message.
     PinnedLmsSignature {
         pubkey: &'a LmsPublicKey,
         signature: &'a LmsSignature,
-        signing_message: &'a [u8],
     },
-    /// Non-dev 2-level SP 800-208 HSS signature over `signing_message`.
+    /// Non-dev 2-level SP 800-208 HSS signature over the internally reconstructed canonical message.
     PinnedHssSignature {
         pubkey: &'a HssPublicKey,
         signature: &'a HssSignature,
-        signing_message: &'a [u8],
     },
     /// Keyless zero-trust mode pinned strictly to `(expected_spec_id, expected_artifact_blake3)`.
     PinnedSpecProofReplay {
@@ -473,7 +508,7 @@ pub struct CandidateAdmissionInput<'a> {
     pub expected_contract_id: [u8; 32],
     pub expected_abi_id: [u8; 32],
     pub target_isa: TargetIsa,
-    pub perf: PerfMetric,
+    pub consumer_perf: ConsumerMeasuredPerf,
     pub fuel_bound: u64,
     pub callee_contract: RefinementCalleeContract,
     pub replay_evidence: &'a VerifiedReplayEvidence,
@@ -537,8 +572,12 @@ impl VerifiedCandidateCert {
         self.perf
     }
 
+    pub const fn consumer_measured_latency_ns(&self) -> u64 {
+        self.perf.consumer_measured_latency_ns
+    }
+
     pub const fn latency_ns(&self) -> u64 {
-        self.perf.latency_ns
+        self.perf.consumer_measured_latency_ns
     }
 
     pub const fn code_bytes(&self) -> u32 {
@@ -586,6 +625,144 @@ impl VerifiedCandidateCert {
     }
 }
 
+fn derive_verified_code_bytes(exec_text_len: u64) -> Result<u32, SpecMarketError> {
+    if exec_text_len == 0 {
+        return Err(SpecMarketError::new(
+            SpecMarketErrorKind::CodeBytesInvalid,
+            "verified .npkg v3 exec_text_len must be > 0",
+        ));
+    }
+    u32::try_from(exec_text_len).map_err(|_| {
+        SpecMarketError::new(
+            SpecMarketErrorKind::CodeBytesInvalid,
+            format!(
+                "verified .npkg v3 exec_text_len ({exec_text_len}) exceeds u32::MAX ({})",
+                u32::MAX
+            ),
+        )
+    })
+}
+
+/// Explicit canonical fields hashed into [`canonical_candidate_signing_message_from_parts`].
+#[derive(Clone, Copy, Debug)]
+pub struct CanonicalCandidateSigningParts<'a> {
+    pub spec_id: FrozenSpecId,
+    pub contract_id: &'a [u8; 32],
+    pub abi_id: &'a [u8; 32],
+    pub artifact_blake3: &'a [u8; 32],
+    pub exec_text_blake3: &'a [u8; 32],
+    pub proof_table_blake3: &'a [u8; 32],
+    pub exec_text_len: u64,
+    pub target_isa: TargetIsa,
+    pub perf: PerfMetric,
+    pub fuel_bound: u64,
+    pub callee_contract_id: &'a [u8; 32],
+}
+
+/// Deterministically construct the canonical domain-separated signing message over exact
+/// candidate digests, target ISA, verified `exec_text_len` / `code_bytes`, consumer-measured
+/// performance metrics, `fuel_bound`, and canonical `callee_contract_id`.
+///
+/// Used internally by [`admit_candidate`] when verifying [`CandidateAuthProof::PinnedLmsSignature`]
+/// and [`CandidateAuthProof::PinnedHssSignature`] so no signature can ever be replayed across
+/// unrelated messages, candidates, or altered metrics.
+pub fn canonical_candidate_signing_message_from_parts(
+    parts: CanonicalCandidateSigningParts<'_>,
+) -> Vec<u8> {
+    let CanonicalCandidateSigningParts {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        proof_table_blake3,
+        exec_text_len,
+        target_isa,
+        perf,
+        fuel_bound,
+        callee_contract_id,
+    } = parts;
+    let PerfMetric {
+        consumer_measured_latency_ns,
+        code_bytes,
+        peak_stack_bytes,
+    } = perf;
+    let mut msg = Vec::with_capacity(SPEC_MARKET_CANDIDATE_SIG_DOMAIN.len() + 1 + 32 * 7 + 1 + 32);
+    msg.extend_from_slice(SPEC_MARKET_CANDIDATE_SIG_DOMAIN.as_bytes());
+    msg.push(0u8);
+    msg.extend_from_slice(spec_id.as_bytes());
+    msg.extend_from_slice(contract_id);
+    msg.extend_from_slice(abi_id);
+    msg.extend_from_slice(artifact_blake3);
+    msg.extend_from_slice(exec_text_blake3);
+    msg.extend_from_slice(proof_table_blake3);
+    msg.push(target_isa.wire_byte());
+    msg.extend_from_slice(&exec_text_len.to_le_bytes());
+    msg.extend_from_slice(&consumer_measured_latency_ns.to_le_bytes());
+    msg.extend_from_slice(&code_bytes.to_le_bytes());
+    msg.extend_from_slice(&peak_stack_bytes.to_le_bytes());
+    msg.extend_from_slice(&fuel_bound.to_le_bytes());
+    msg.extend_from_slice(callee_contract_id);
+    msg
+}
+
+/// Deterministically reconstruct the exact canonical LMS/HSS signing message for a candidate
+/// directly from its [`VerifiedReplayEvidence`], [`TargetIsa`], [`ConsumerMeasuredPerf`],
+/// `fuel_bound`, and [`RefinementCalleeContract`].
+pub fn canonical_candidate_signing_message(
+    replay_evidence: &VerifiedReplayEvidence,
+    target_isa: TargetIsa,
+    consumer_perf: ConsumerMeasuredPerf,
+    fuel_bound: u64,
+    callee_contract: &RefinementCalleeContract,
+) -> Result<Vec<u8>, SpecMarketError> {
+    let VerifiedReplayEvidence {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        exec_text_blake3,
+        proof_table_blake3,
+        exec_text_len,
+        max_symbol_stack_bound: _,
+        replayed_symbol_count: _,
+        statement_bound: _,
+        nld1_replayed: _,
+        observed_isas: _,
+    } = replay_evidence;
+    let code_bytes = derive_verified_code_bytes(*exec_text_len)?;
+    let ConsumerMeasuredPerf {
+        consumer_measured_latency_ns,
+        peak_stack_bytes,
+    } = consumer_perf;
+    let perf = PerfMetric {
+        consumer_measured_latency_ns,
+        code_bytes,
+        peak_stack_bytes,
+    };
+    let callee_contract_id = callee_contract.canonical_contract_id().map_err(|e| {
+        SpecMarketError::new(
+            SpecMarketErrorKind::ContractResourceMismatch,
+            format!("canonicalize callee_contract: {e}"),
+        )
+    })?;
+    Ok(canonical_candidate_signing_message_from_parts(
+        CanonicalCandidateSigningParts {
+            spec_id: *spec_id,
+            contract_id,
+            abi_id,
+            artifact_blake3,
+            exec_text_blake3,
+            proof_table_blake3,
+            exec_text_len: *exec_text_len,
+            target_isa,
+            perf,
+            fuel_bound,
+            callee_contract_id: &callee_contract_id,
+        },
+    ))
+}
+
 fn compute_candidate_cert_blake3(
     spec_id: FrozenSpecId,
     contract_id: &[u8; 32],
@@ -604,7 +781,7 @@ fn compute_candidate_cert_blake3(
     upgrade_cert_blake3: Option<[u8; 32]>,
 ) -> [u8; 32] {
     let PerfMetric {
-        latency_ns,
+        consumer_measured_latency_ns,
         code_bytes,
         peak_stack_bytes,
     } = perf;
@@ -618,7 +795,7 @@ fn compute_candidate_cert_blake3(
     hasher.update(exec_text_blake3);
     hasher.update(proof_table_blake3);
     hasher.update(&[target_isa.wire_byte()]);
-    hasher.update(&latency_ns.to_le_bytes());
+    hasher.update(&consumer_measured_latency_ns.to_le_bytes());
     hasher.update(&code_bytes.to_le_bytes());
     hasher.update(&peak_stack_bytes.to_le_bytes());
     hasher.update(&fuel_bound.to_le_bytes());
@@ -650,11 +827,13 @@ pub fn is_forbidden_dev_lms_pubkey(pubkey: &LmsPublicKey) -> bool {
 /// 1. `statement_bound == true` AND `nld1_replayed == true` from [`VerifiedReplayEvidence`],
 /// 2. Exact constant-time `spec_id`, `contract_id`, and `abi_id` equality,
 /// 3. Target ISA consistency with replayed `.npkg` v3 proof entries (when present),
-/// 4. Non-dev LMS/HSS signature verification (rejecting `DEV_CI_LMS_PUBKEY_BLAKE3` with
-///    `E_RELEASE_DEV_KEY_FORBIDDEN`) or pinned-spec constant-time digest binding,
-/// 5. Metric honesty (`code_bytes >= exec_text_len`, `code_bytes > 0`,
+/// 4. Verified `code_bytes` derived strictly from `.npkg` v3 `exec_text_len` (never self-reported),
 ///    `peak_stack_bytes >= max_symbol_stack_bound`, and exact match against
-///    `callee_contract.max_stack_bytes` / `callee_contract.max_insn_bound`),
+///    `callee_contract.max_stack_bytes` / `callee_contract.max_insn_bound`,
+/// 5. Non-dev LMS/HSS signature verification over the internally reconstructed canonical message
+///    ([`canonical_candidate_signing_message_from_parts`], rejecting `DEV_CI_LMS_PUBKEY_BLAKE3`
+///    with `E_RELEASE_DEV_KEY_FORBIDDEN` and rejecting any signature replay/metric forgery with
+///    `E_MARKET_AUTH_FAILED`) or pinned-spec constant-time digest binding,
 /// 6. When replacing an `incumbent`, strict monotonic non-widening subtype verification via
 ///    [`VerifiedNstoUpgradeCert::prove`] (`candidate.peak_stack_bytes <= incumbent.peak_stack_bytes`,
 ///    `candidate.fuel_bound <= incumbent.fuel_bound`, contravariant inputs, covariant outputs).
@@ -667,7 +846,7 @@ pub fn admit_candidate(
         expected_contract_id,
         expected_abi_id,
         target_isa,
-        perf,
+        consumer_perf,
         fuel_bound,
         callee_contract,
         replay_evidence,
@@ -743,20 +922,18 @@ pub fn admit_candidate(
         ));
     }
 
-    let PerfMetric {
-        latency_ns: _latency_ns,
+    // Bind `code_bytes` strictly from verified `.npkg` v3 `exec_text_len` (never self-reported!).
+    let code_bytes = derive_verified_code_bytes(*ev_exec_text_len)?;
+    let ConsumerMeasuredPerf {
+        consumer_measured_latency_ns,
+        peak_stack_bytes,
+    } = consumer_perf;
+    let perf = PerfMetric {
+        consumer_measured_latency_ns,
         code_bytes,
         peak_stack_bytes,
-    } = perf;
+    };
 
-    if code_bytes == 0 || (code_bytes as u64) < *ev_exec_text_len {
-        return Err(SpecMarketError::new(
-            SpecMarketErrorKind::CodeBytesInvalid,
-            format!(
-                "candidate code_bytes ({code_bytes}) must be > 0 and >= verified exec_text_len ({ev_exec_text_len})"
-            ),
-        ));
-    }
     if peak_stack_bytes < *ev_max_symbol_stack_bound {
         return Err(SpecMarketError::new(
             SpecMarketErrorKind::StackBelowProven,
@@ -780,37 +957,55 @@ pub fn admit_candidate(
         ));
     }
 
+    let callee_contract_id = callee_contract.canonical_contract_id().map_err(|e| {
+        SpecMarketError::new(
+            SpecMarketErrorKind::ContractResourceMismatch,
+            format!("canonicalize callee_contract: {e}"),
+        )
+    })?;
+
+    // Reconstruct the canonical domain-separated signing message strictly inside `admit_candidate`
+    // from verified digests, ISA, verified `code_bytes`, consumer-measured latency, stack bound,
+    // `fuel_bound`, and `callee_contract_id`. Never trust an arbitrary caller-supplied message!
+    let canonical_signing_message = canonical_candidate_signing_message_from_parts(
+        CanonicalCandidateSigningParts {
+            spec_id: *ev_spec_id,
+            contract_id: ev_contract_id,
+            abi_id: ev_abi_id,
+            artifact_blake3: ev_artifact_blake3,
+            exec_text_blake3: ev_exec_text_blake3,
+            proof_table_blake3: ev_proof_table_blake3,
+            exec_text_len: *ev_exec_text_len,
+            target_isa,
+            perf,
+            fuel_bound,
+            callee_contract_id: &callee_contract_id,
+        },
+    );
+
     let auth_kind = match auth {
-        CandidateAuthProof::PinnedLmsSignature {
-            pubkey,
-            signature,
-            signing_message,
-        } => {
+        CandidateAuthProof::PinnedLmsSignature { pubkey, signature } => {
             enforce_release_lms_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
                 .map_err(|e| {
                     SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
                 })?;
-            verify_lms_signature(pubkey, signature, signing_message).map_err(|e| {
+            verify_lms_signature(pubkey, signature, &canonical_signing_message).map_err(|e| {
                 SpecMarketError::new(
                     SpecMarketErrorKind::AuthFailed,
-                    format!("LMS signature verification failed: {e}"),
+                    format!("LMS signature verification over canonical candidate message failed: {e}"),
                 )
             })?;
             CandidateAuthKind::ProductionLmsSignature
         }
-        CandidateAuthProof::PinnedHssSignature {
-            pubkey,
-            signature,
-            signing_message,
-        } => {
+        CandidateAuthProof::PinnedHssSignature { pubkey, signature } => {
             enforce_release_hss_key_custody(pubkey, ReleaseKeyCustodyProfile::ProductionRelease)
                 .map_err(|e| {
                     SpecMarketError::new(SpecMarketErrorKind::DevKeyForbidden, e.message)
                 })?;
-            verify_hss_signature(pubkey, signing_message, signature).map_err(|e| {
+            verify_hss_signature(pubkey, &canonical_signing_message, signature).map_err(|e| {
                 SpecMarketError::new(
                     SpecMarketErrorKind::AuthFailed,
-                    format!("HSS signature verification failed: {e}"),
+                    format!("HSS signature verification over canonical candidate message failed: {e}"),
                 )
             })?;
             CandidateAuthKind::ProductionHssSignature
@@ -834,13 +1029,6 @@ pub fn admit_candidate(
             CandidateAuthKind::PinnedSpecProofReplay
         }
     };
-
-    let callee_contract_id = callee_contract.canonical_contract_id().map_err(|e| {
-        SpecMarketError::new(
-            SpecMarketErrorKind::ContractResourceMismatch,
-            format!("canonicalize callee_contract: {e}"),
-        )
-    })?;
 
     let upgrade_cert_blake3 = match incumbent {
         Some(inc) => {
@@ -981,6 +1169,7 @@ pub struct MarketRollbackReceipt {
     pub previous_generation: u64,
     pub restored_from_generation: u64,
     pub new_generation: u64,
+    pub rolled_back_artifact_blake3: [u8; 32],
     pub restored_cert_blake3: [u8; 32],
     pub restored_artifact_blake3: [u8; 32],
 }
@@ -1023,24 +1212,81 @@ impl SpecMarketIndex {
         }
     }
 
-    /// Construct a bounded market index with explicit tighter capacity caps (clamped to global
-    /// maxima so callers can never exceed `MAX_MARKET_SLOTS` / `MAX_ROLLBACK_HISTORY_PER_SLOT`).
-    pub fn with_caps(max_slots: usize, max_rollback_history: usize) -> Self {
-        let bounded_slots = if max_slots == 0 || max_slots > MAX_MARKET_SLOTS {
-            MAX_MARKET_SLOTS
-        } else {
-            max_slots
-        };
-        let bounded_hist =
-            if max_rollback_history == 0 || max_rollback_history > MAX_ROLLBACK_HISTORY_PER_SLOT {
-                MAX_ROLLBACK_HISTORY_PER_SLOT
-            } else {
-                max_rollback_history
-            };
-        Self {
+    /// Construct a bounded market index with explicit tighter capacity caps.
+    ///
+    /// Fails closed with [`E_MARKET_INVALID_CAPACITY`] if `max_slots` or `max_rollback_history`
+    /// is `0` or exceeds the global hard maxima (`MAX_MARKET_SLOTS` / `MAX_ROLLBACK_HISTORY_PER_SLOT`)
+    /// — never silently widening `0` to global maxima!
+    pub fn with_caps(
+        max_slots: usize,
+        max_rollback_history: usize,
+    ) -> Result<Self, SpecMarketError> {
+        if max_slots == 0 || max_slots > MAX_MARKET_SLOTS {
+            return Err(SpecMarketError::new(
+                SpecMarketErrorKind::InvalidCapacity,
+                format!(
+                    "max_slots ({max_slots}) must be in 1..={MAX_MARKET_SLOTS}"
+                ),
+            ));
+        }
+        if max_rollback_history == 0 || max_rollback_history > MAX_ROLLBACK_HISTORY_PER_SLOT {
+            return Err(SpecMarketError::new(
+                SpecMarketErrorKind::InvalidCapacity,
+                format!(
+                    "max_rollback_history ({max_rollback_history}) must be in 1..={MAX_ROLLBACK_HISTORY_PER_SLOT}"
+                ),
+            ));
+        }
+        Ok(Self {
             slots: BTreeMap::new(),
-            max_slots: bounded_slots,
-            max_rollback_history: bounded_hist,
+            max_slots,
+            max_rollback_history,
+        })
+    }
+
+    pub const fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    pub const fn max_rollback_history(&self) -> usize {
+        self.max_rollback_history
+    }
+
+    /// Returns the total number of live references to `artifact_blake3` across ALL slots'
+    /// active winners and bounded rollback history entries.
+    pub fn artifact_reference_count(&self, artifact_blake3: &[u8; 32]) -> usize {
+        let mut count = 0usize;
+        for entry in self.slots.values() {
+            if ct_root_eq(entry.winner.artifact_blake3(), artifact_blake3) {
+                count = count.saturating_add(1);
+            }
+            for hist in &entry.history {
+                if ct_root_eq(hist.cert.artifact_blake3(), artifact_blake3) {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        count
+    }
+
+    /// Returns `true` if `artifact_blake3` is currently referenced as the active winner
+    /// OR in the rollback history of ANY slot.
+    pub fn is_artifact_referenced(&self, artifact_blake3: &[u8; 32]) -> bool {
+        self.artifact_reference_count(artifact_blake3) > 0
+    }
+
+    /// If promoting a new winner for `(spec_id, target_isa)` would evict the oldest entry from
+    /// that slot's bounded rollback history, returns that oldest entry's `artifact_blake3`.
+    pub fn slot_oldest_eviction_candidate(
+        &self,
+        spec_id: FrozenSpecId,
+        target_isa: TargetIsa,
+    ) -> Option<[u8; 32]> {
+        let entry = self.slots.get(&MarketSlotKey::new(spec_id, target_isa))?;
+        if entry.history.len() >= self.max_rollback_history {
+            entry.history.first().map(|h| *h.cert.artifact_blake3())
+        } else {
+            None
         }
     }
 
@@ -1275,6 +1521,7 @@ impl SpecMarketIndex {
         })?;
         let restored_cert_blake3 = *prior.cert.cert_blake3();
         let restored_artifact_blake3 = *prior.cert.artifact_blake3();
+        let rolled_back_artifact_blake3 = *entry.winner.artifact_blake3();
         entry.winner = prior.cert;
         entry.generation = new_generation;
         Ok(MarketRollbackReceipt {
@@ -1282,6 +1529,7 @@ impl SpecMarketIndex {
             previous_generation,
             restored_from_generation: prior.generation,
             new_generation,
+            rolled_back_artifact_blake3,
             restored_cert_blake3,
             restored_artifact_blake3,
         })
@@ -1606,7 +1854,7 @@ mod tests {
 
         let mut market = SpecMarketIndex::new();
 
-        // v1 baseline: latency 500ns, code 64B, stack 128B, fuel 200
+        // v1 baseline: latency 500ns, verified code 64B, stack 128B, fuel 200
         let (_npkg1, ev1) =
             make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 64], 128, true);
         let c1 = make_contract("self <= 100", "self <= 50", 128, 200);
@@ -1618,9 +1866,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 500,
-                        code_bytes: 64,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 500,
                         peak_stack_bytes: 128,
                     },
                     fuel_bound: 200,
@@ -1643,6 +1890,7 @@ mod tests {
             }
         ));
         assert_eq!(market.slot_generation(spec_id, TargetIsa::X86_64), Some(1));
+        assert_eq!(market.winner(spec_id, TargetIsa::X86_64).unwrap().code_bytes(), 64);
 
         // Negative: unbound statement (`expected_statements: None`) MUST fail closed
         let (_npkg_unbound, ev_unbound) =
@@ -1656,9 +1904,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 200,
-                        code_bytes: 32,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 200,
                         peak_stack_bytes: 64,
                     },
                     fuel_bound: 150,
@@ -1686,9 +1933,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 100,
-                        code_bytes: 48,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 100,
                         peak_stack_bytes: 256,
                     },
                     fuel_bound: 150,
@@ -1715,9 +1961,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 100,
-                        code_bytes: 40,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 100,
                         peak_stack_bytes: 64,
                     },
                     fuel_bound: 250,
@@ -1744,9 +1989,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 150,
-                        code_bytes: 36,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 150,
                         peak_stack_bytes: 64,
                     },
                     fuel_bound: 150,
@@ -1761,7 +2005,7 @@ mod tests {
             .expect_err("weakened subtype variance must be rejected");
         assert_eq!(err_sub.code, E_MARKET_SUBTYPE_VARIANCE_VIOLATION);
 
-        // Negative: non-dominating candidate (faster latency 200ns, but larger code 80 > 64)
+        // Negative: non-dominating candidate (faster latency 200ns, but larger verified code 80 > 64)
         let (_npkg_nondom, ev_nondom) =
             make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 80], 64, true);
         let err_nondom = market
@@ -1772,9 +2016,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 200,
-                        code_bytes: 80,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 200,
                         peak_stack_bytes: 64,
                     },
                     fuel_bound: 150,
@@ -1789,20 +2032,31 @@ mod tests {
             .expect_err("non-Pareto-dominating candidate must be rejected");
         assert_eq!(err_nondom.code, E_MARKET_NOT_STRICTLY_IMPROVING);
 
-        // Positive: Pareto-dominating v2 with non-dev production LMS signature promotes gen 1 -> 2!
+        // Positive: Pareto-dominating v2 with non-dev production LMS signature over canonical message
         let (_npkg2, ev2) =
             make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 32], 64, true);
+        let v2_perf = ConsumerMeasuredPerf {
+            consumer_measured_latency_ns: 200,
+            peak_stack_bytes: 64,
+        };
+        let canonical_msg_v2 = canonical_candidate_signing_message(
+            &ev2,
+            TargetIsa::X86_64,
+            v2_perf,
+            150,
+            &c_fast,
+        )
+        .expect("canonical signing message");
         let prod_signer = MiniH5Signer::new([0x31; 16], [0x57; 32]);
         let prod_pk = prod_signer.public_key();
         assert!(!is_forbidden_dev_lms_pubkey(&prod_pk));
-        let msg = b"noble-spec-market-prod-v2";
-        let prod_sig = prod_signer.sign(0, [0x12; 32], msg);
+        let prod_sig = prod_signer.sign(0, [0x12; 32], &canonical_msg_v2);
 
         // First verify dev-CI key is rejected fail-closed with E_RELEASE_DEV_KEY_FORBIDDEN!
         let dev_signer = MiniH5Signer::dev_ci_default();
         let dev_pk = dev_signer.public_key();
         assert!(is_forbidden_dev_lms_pubkey(&dev_pk));
-        let dev_sig = dev_signer.sign(0, [0x34; 32], msg);
+        let dev_sig = dev_signer.sign(0, [0x34; 32], &canonical_msg_v2);
         let err_dev = market
             .register_or_compete(
                 SelectionObjective::ParetoDominates,
@@ -1811,18 +2065,13 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 200,
-                        code_bytes: 32,
-                        peak_stack_bytes: 64,
-                    },
+                    consumer_perf: v2_perf,
                     fuel_bound: 150,
                     callee_contract: c_fast.clone(),
                     replay_evidence: &ev2,
                     auth: CandidateAuthProof::PinnedLmsSignature {
                         pubkey: &dev_pk,
                         signature: &dev_sig,
-                        signing_message: msg,
                     },
                 },
             )
@@ -1838,18 +2087,13 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 200,
-                        code_bytes: 32,
-                        peak_stack_bytes: 64,
-                    },
+                    consumer_perf: v2_perf,
                     fuel_bound: 150,
                     callee_contract: c_fast,
                     replay_evidence: &ev2,
                     auth: CandidateAuthProof::PinnedLmsSignature {
                         pubkey: &prod_pk,
                         signature: &prod_sig,
-                        signing_message: msg,
                     },
                 },
             )
@@ -1881,6 +2125,10 @@ mod tests {
             market.winner(spec_id, TargetIsa::X86_64).unwrap().latency_ns(),
             200
         );
+        assert_eq!(
+            market.winner(spec_id, TargetIsa::X86_64).unwrap().code_bytes(),
+            32
+        );
 
         // Rollback restores v1 winner with strictly monotonic generation (2 -> 3)
         let rb = market
@@ -1889,6 +2137,8 @@ mod tests {
         assert_eq!(rb.previous_generation, 2);
         assert_eq!(rb.restored_from_generation, 1);
         assert_eq!(rb.new_generation, 3);
+        assert_eq!(rb.rolled_back_artifact_blake3, *ev2.artifact_blake3());
+        assert_eq!(rb.restored_artifact_blake3, *ev1.artifact_blake3());
         assert_eq!(
             market.winner(spec_id, TargetIsa::X86_64).unwrap().latency_ns(),
             500
@@ -1897,11 +2147,208 @@ mod tests {
     }
 
     #[test]
-    fn market_enforces_bounded_slot_capacity_and_min_latency_objective() {
+    fn p0_lms_and_hss_signature_replay_forgery_rejected_fail_closed() {
+        let fx = build_test_fixture();
+        let spec_id = FrozenSpecId::from_bytes([0x66; 32]);
+        let contract_id = [0x77; 32];
+        let abi_id = [0x88; 32];
+
+        let (_npkg_a, ev_a) =
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0x90; 48], 64, true);
+        let (_npkg_b, ev_b) =
+            make_replayed_evidence(&fx, spec_id, contract_id, abi_id, &[0xc3; 48], 64, true);
+        assert_ne!(ev_a.artifact_blake3(), ev_b.artifact_blake3());
+
+        let perf_a = ConsumerMeasuredPerf {
+            consumer_measured_latency_ns: 400,
+            peak_stack_bytes: 64,
+        };
+        let contract_a = make_contract("self <= 100", "self <= 50", 64, 200);
+        let canonical_a = canonical_candidate_signing_message(
+            &ev_a,
+            TargetIsa::X86_64,
+            perf_a,
+            200,
+            &contract_a,
+        )
+        .expect("canonical A");
+
+        // 1. Real production LMS key signs an UNRELATED message -> MUST reject fail-closed!
+        let prod_lms = MiniH5Signer::new([0x41; 16], [0x61; 32]);
+        let prod_lms_pk = prod_lms.public_key();
+        assert!(!is_forbidden_dev_lms_pubkey(&prod_lms_pk));
+        let unrelated_sig = prod_lms.sign(0, [0x01; 32], b"unrelated-arbitrary-message");
+        let err_unrelated = admit_candidate(
+            None,
+            CandidateAdmissionInput {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                consumer_perf: perf_a,
+                fuel_bound: 200,
+                callee_contract: contract_a.clone(),
+                replay_evidence: &ev_a,
+                auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_lms_pk,
+                    signature: &unrelated_sig,
+                },
+            },
+        )
+        .expect_err("LMS signature over unrelated message MUST be rejected");
+        assert_eq!(err_unrelated.code, E_MARKET_AUTH_FAILED);
+
+        // 2. Real production LMS key signs Candidate A -> replay on Candidate B (different artifact_blake3) MUST fail!
+        let sig_a = prod_lms.sign(1, [0x02; 32], &canonical_a);
+        let err_cross_artifact = admit_candidate(
+            None,
+            CandidateAdmissionInput {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                consumer_perf: perf_a,
+                fuel_bound: 200,
+                callee_contract: contract_a.clone(),
+                replay_evidence: &ev_b,
+                auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_lms_pk,
+                    signature: &sig_a,
+                },
+            },
+        )
+        .expect_err("replaying Candidate A LMS sig on Candidate B MUST fail closed");
+        assert_eq!(err_cross_artifact.code, E_MARKET_AUTH_FAILED);
+
+        // 3. Forging consumer_measured_latency_ns = 0 with Candidate A's signature MUST fail!
+        let err_forged_latency = admit_candidate(
+            None,
+            CandidateAdmissionInput {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                consumer_perf: ConsumerMeasuredPerf {
+                    consumer_measured_latency_ns: 0,
+                    peak_stack_bytes: 64,
+                },
+                fuel_bound: 200,
+                callee_contract: contract_a.clone(),
+                replay_evidence: &ev_a,
+                auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_lms_pk,
+                    signature: &sig_a,
+                },
+            },
+        )
+        .expect_err("forging latency_ns = 0 under valid Candidate A LMS sig MUST fail closed");
+        assert_eq!(err_forged_latency.code, E_MARKET_AUTH_FAILED);
+
+        // 4. Forging fuel_bound = 1 (even updating callee_contract to match) under Candidate A's signature MUST fail!
+        let contract_forged_fuel = make_contract("self <= 100", "self <= 50", 64, 1);
+        let err_forged_fuel = admit_candidate(
+            None,
+            CandidateAdmissionInput {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                consumer_perf: perf_a,
+                fuel_bound: 1,
+                callee_contract: contract_forged_fuel,
+                replay_evidence: &ev_a,
+                auth: CandidateAuthProof::PinnedLmsSignature {
+                    pubkey: &prod_lms_pk,
+                    signature: &sig_a,
+                },
+            },
+        )
+        .expect_err("forging fuel_bound = 1 under valid Candidate A LMS sig MUST fail closed");
+        assert_eq!(err_forged_fuel.code, E_MARKET_AUTH_FAILED);
+
+        // 5. Real production 2-level HSS signature: positive on exact Candidate A, replay rejected on Candidate B / forged latency!
+        let hss_root = MiniH5Signer::new([0x51; 16], [0x71; 32]);
+        let hss_child = MiniH5Signer::new([0x52; 16], [0x72; 32]);
+        let hss_pk = HssPublicKey::from_top_lms_pubkey(hss_root.public_key());
+        let child_pk = hss_child.public_key();
+        let sig0 = hss_root.sign(0, [0x03; 32], &child_pk.to_bytes());
+        let sig1_a = hss_child.sign(0, [0x04; 32], &canonical_a);
+        let hss_sig_a = HssSignature::from_parts(sig0, child_pk, sig1_a).expect("HSS sig A");
+
+        let admitted_hss = admit_candidate(
+            None,
+            CandidateAdmissionInput {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                consumer_perf: perf_a,
+                fuel_bound: 200,
+                callee_contract: contract_a.clone(),
+                replay_evidence: &ev_a,
+                auth: CandidateAuthProof::PinnedHssSignature {
+                    pubkey: &hss_pk,
+                    signature: &hss_sig_a,
+                },
+            },
+        )
+        .expect("canonical HSS signature on Candidate A must succeed");
+        assert_eq!(admitted_hss.auth_kind(), CandidateAuthKind::ProductionHssSignature);
+        assert_eq!(admitted_hss.code_bytes(), 48);
+
+        let err_hss_replay = admit_candidate(
+            None,
+            CandidateAdmissionInput {
+                expected_spec_id: spec_id,
+                expected_contract_id: contract_id,
+                expected_abi_id: abi_id,
+                target_isa: TargetIsa::X86_64,
+                consumer_perf: perf_a,
+                fuel_bound: 200,
+                callee_contract: contract_a,
+                replay_evidence: &ev_b,
+                auth: CandidateAuthProof::PinnedHssSignature {
+                    pubkey: &hss_pk,
+                    signature: &hss_sig_a,
+                },
+            },
+        )
+        .expect_err("replaying Candidate A HSS sig on Candidate B MUST fail closed");
+        assert_eq!(err_hss_replay.code, E_MARKET_AUTH_FAILED);
+    }
+
+    #[test]
+    fn market_enforces_bounded_slot_capacity_rejects_zero_caps_and_min_latency_objective() {
+        // P1: with_caps(0, _) and with_caps(_, 0) MUST fail closed, never widen to MAX!
+        assert_eq!(
+            SpecMarketIndex::with_caps(0, 0).unwrap_err().code,
+            E_MARKET_INVALID_CAPACITY
+        );
+        assert_eq!(
+            SpecMarketIndex::with_caps(0, 2).unwrap_err().code,
+            E_MARKET_INVALID_CAPACITY
+        );
+        assert_eq!(
+            SpecMarketIndex::with_caps(2, 0).unwrap_err().code,
+            E_MARKET_INVALID_CAPACITY
+        );
+        assert_eq!(
+            SpecMarketIndex::with_caps(MAX_MARKET_SLOTS + 1, 1)
+                .unwrap_err()
+                .code,
+            E_MARKET_INVALID_CAPACITY
+        );
+        assert_eq!(
+            SpecMarketIndex::with_caps(1, MAX_ROLLBACK_HISTORY_PER_SLOT + 1)
+                .unwrap_err()
+                .code,
+            E_MARKET_INVALID_CAPACITY
+        );
+
         let fx = build_test_fixture();
         let contract_id = [0x11; 32];
         let abi_id = [0x22; 32];
-        let mut market = SpecMarketIndex::with_caps(1, 2);
+        let mut market = SpecMarketIndex::with_caps(1, 2).expect("valid caps");
 
         let spec_a = FrozenSpecId::from_bytes([0xaa; 32]);
         let (_n1, ev1) =
@@ -1915,9 +2362,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 400,
-                        code_bytes: 48,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 400,
                         peak_stack_bytes: 64,
                     },
                     fuel_bound: 100,
@@ -1943,9 +2389,8 @@ mod tests {
                     expected_contract_id: contract_id,
                     expected_abi_id: abi_id,
                     target_isa: TargetIsa::X86_64,
-                    perf: PerfMetric {
-                        latency_ns: 300,
-                        code_bytes: 48,
+                    consumer_perf: ConsumerMeasuredPerf {
+                        consumer_measured_latency_ns: 300,
                         peak_stack_bytes: 64,
                     },
                     fuel_bound: 100,

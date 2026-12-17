@@ -13,6 +13,7 @@
 //! - O(K + log N) sparse byte-range slice proofs (`extract_slice_proof` / `verify_slice_proof`)
 //!   authenticate arbitrary byte ranges without transferring or buffering untouched chunks.
 
+use std::collections::BTreeMap;
 use std::fmt;
 
 use noble_verify_core::pqc_lms::ct_root_eq;
@@ -178,18 +179,45 @@ pub fn expected_chunk_len(total_len: u64, chunk_index: u64) -> Result<usize, Bao
                 "final chunk byte length underflow",
             )
         })?;
-        Ok(rem as usize)
+        usize::try_from(rem).map_err(|_| {
+            BaoStreamError::new(
+                BaoStreamErrorKind::LengthMismatch,
+                format!("final chunk byte length {rem} exceeds usize::MAX"),
+            )
+        })
     }
 }
 
+/// Validate that a leaf chunk byte length fits losslessly in a 32-bit unsigned integer (`<= u32::MAX`).
+pub fn validate_bao_leaf_len(len: u64) -> Result<u32, BaoStreamError> {
+    u32::try_from(len).map_err(|_| {
+        BaoStreamError::new(
+            BaoStreamErrorKind::LengthMismatch,
+            format!(
+                "Bao leaf chunk length {len} exceeds u32::MAX ({})",
+                u32::MAX
+            ),
+        )
+    })
+}
+
 /// Compute domain-separated BLAKE3 leaf chaining value for chunk `(chunk_index, data)`.
-pub fn bao_leaf_cv(chunk_index: u64, data: &[u8]) -> [u8; 32] {
+///
+/// Fails closed if `data.len() > u32::MAX as usize` (zero silent `as u32` narrowing).
+pub fn bao_leaf_cv(chunk_index: u64, data: &[u8]) -> Result<[u8; 32], BaoStreamError> {
+    let data_len_u64 = u64::try_from(data.len()).map_err(|_| {
+        BaoStreamError::new(
+            BaoStreamErrorKind::LengthMismatch,
+            "Bao leaf chunk length exceeds u64::MAX",
+        )
+    })?;
+    let len_u32 = validate_bao_leaf_len(data_len_u64)?;
     let mut h = blake3::Hasher::new();
     h.update(BAO_LEAF_DOMAIN);
     h.update(&chunk_index.to_le_bytes());
-    h.update(&(data.len() as u32).to_le_bytes());
+    h.update(&len_u32.to_le_bytes());
     h.update(data);
-    *h.finalize().as_bytes()
+    Ok(*h.finalize().as_bytes())
 }
 
 /// Compute domain-separated BLAKE3 internal parent chaining value.
@@ -370,12 +398,18 @@ fn validate_stream_len(total_len: u64) -> Result<u64, BaoStreamError> {
 fn compute_leaf_cvs(data: &[u8]) -> Result<(u64, Vec<[u8; 32]>), BaoStreamError> {
     let total_len = data.len() as u64;
     let total_chunks = validate_stream_len(total_len)?;
-    let mut leaf_cvs = Vec::with_capacity(total_chunks as usize);
+    let total_chunks_usize = usize::try_from(total_chunks).map_err(|_| {
+        BaoStreamError::new(
+            BaoStreamErrorKind::CapacityExceeded,
+            "chunk count exceeds usize::MAX",
+        )
+    })?;
+    let mut leaf_cvs = Vec::with_capacity(total_chunks_usize);
     if data.is_empty() {
-        leaf_cvs.push(bao_leaf_cv(0, &[]));
+        leaf_cvs.push(bao_leaf_cv(0, &[])?);
     } else {
         for (idx, chunk) in data.chunks(BAO_CHUNK_GROUP_BYTES).enumerate() {
-            leaf_cvs.push(bao_leaf_cv(idx as u64, chunk));
+            leaf_cvs.push(bao_leaf_cv(idx as u64, chunk)?);
         }
     }
     Ok((total_chunks, leaf_cvs))
@@ -424,13 +458,13 @@ pub fn encode_bao_stream(data: &[u8]) -> Result<BaoEncodedStream, BaoStreamError
 /// Fail-closed incremental 4 KiB chunk-group Bao stream verifier.
 ///
 /// Rejects any 1-bit tamper in chunk #0 (or any chunk `k`) immediately on arrival BEFORE
-/// storing unverified bytes or buffering the rest of the stream.
+/// storing unverified bytes or pre-allocating slots for unverified chunks.
 #[derive(Clone, Debug)]
 pub struct BaoStreamVerifier {
     expected_root: [u8; 32],
     total_len: u64,
     chunk_count: u64,
-    verified_chunks: Vec<Option<Vec<u8>>>,
+    verified_chunks: BTreeMap<u64, Vec<u8>>,
     chunks_verified: u64,
     buffered_verified_bytes: u64,
     aborted: bool,
@@ -438,15 +472,16 @@ pub struct BaoStreamVerifier {
 
 impl BaoStreamVerifier {
     /// Initialize a fail-closed stream verifier pinned strictly to `(expected_root, total_len)`.
+    ///
+    /// Performs ZERO slot pre-allocation prior to chunk #0 verification so an untrusted peer
+    /// claiming a 256 MiB stream cannot force heap allocation before proving packet #0.
     pub fn new(expected_root: [u8; 32], total_len: u64) -> Result<Self, BaoStreamError> {
         let chunk_count = validate_stream_len(total_len)?;
-        let mut verified_chunks = Vec::with_capacity(chunk_count as usize);
-        verified_chunks.resize(chunk_count as usize, None);
         Ok(Self {
             expected_root,
             total_len,
             chunk_count,
-            verified_chunks,
+            verified_chunks: BTreeMap::new(),
             chunks_verified: 0,
             buffered_verified_bytes: 0,
             aborted: false,
@@ -471,6 +506,11 @@ impl BaoStreamVerifier {
 
     pub const fn buffered_verified_bytes(&self) -> u64 {
         self.buffered_verified_bytes
+    }
+
+    /// Number of lazily allocated verified chunk slots currently held in memory.
+    pub fn allocated_slot_count(&self) -> usize {
+        self.verified_chunks.len()
     }
 
     pub const fn is_aborted(&self) -> bool {
@@ -506,7 +546,7 @@ impl BaoStreamVerifier {
             ));
         }
 
-        if self.verified_chunks[*chunk_index as usize].is_some() {
+        if self.verified_chunks.contains_key(chunk_index) {
             self.aborted = true;
             return Err(BaoStreamError::new(
                 BaoStreamErrorKind::DuplicateChunk,
@@ -514,7 +554,13 @@ impl BaoStreamVerifier {
             ));
         }
 
-        let expected_len = expected_chunk_len(self.total_len, *chunk_index)?;
+        let expected_len = match expected_chunk_len(self.total_len, *chunk_index) {
+            Ok(len) => len,
+            Err(err) => {
+                self.aborted = true;
+                return Err(err);
+            }
+        };
         if data.len() != expected_len {
             self.aborted = true;
             return Err(BaoStreamError::new(
@@ -526,7 +572,13 @@ impl BaoStreamVerifier {
             ));
         }
 
-        let turns = expected_path_turns(*chunk_index, self.chunk_count)?;
+        let turns = match expected_path_turns(*chunk_index, self.chunk_count) {
+            Ok(t) => t,
+            Err(err) => {
+                self.aborted = true;
+                return Err(err);
+            }
+        };
         if auth_path.len() != turns.len() {
             self.aborted = true;
             return Err(BaoStreamError::new(
@@ -539,7 +591,13 @@ impl BaoStreamVerifier {
             ));
         }
 
-        let mut cv = bao_leaf_cv(*chunk_index, data);
+        let mut cv = match bao_leaf_cv(*chunk_index, data) {
+            Ok(v) => v,
+            Err(err) => {
+                self.aborted = true;
+                return Err(err);
+            }
+        };
         for (sib, is_right) in auth_path.iter().zip(turns.iter()) {
             cv = if *is_right {
                 bao_parent_cv(sib, &cv)
@@ -560,7 +618,7 @@ impl BaoStreamVerifier {
             ));
         }
 
-        self.verified_chunks[*chunk_index as usize] = Some(data.clone());
+        self.verified_chunks.insert(*chunk_index, data.clone());
         self.chunks_verified = self.chunks_verified.saturating_add(1);
         self.buffered_verified_bytes = self
             .buffered_verified_bytes
@@ -594,15 +652,21 @@ impl BaoStreamVerifier {
                 ),
             ));
         }
-        let mut out = Vec::with_capacity(self.total_len as usize);
-        for maybe_chunk in self.verified_chunks {
-            let chunk = maybe_chunk.ok_or_else(|| {
+        let total_len_usize = usize::try_from(self.total_len).map_err(|_| {
+            BaoStreamError::new(
+                BaoStreamErrorKind::CapacityExceeded,
+                "verified total_len exceeds usize::MAX",
+            )
+        })?;
+        let mut out = Vec::with_capacity(total_len_usize);
+        for expected_idx in 0..self.chunk_count {
+            let chunk = self.verified_chunks.get(&expected_idx).ok_or_else(|| {
                 BaoStreamError::new(
                     BaoStreamErrorKind::ProofTruncated,
-                    "missing verified chunk during Bao stream finish",
+                    format!("missing verified chunk {expected_idx} during Bao stream finish"),
                 )
             })?;
-            out.extend_from_slice(&chunk);
+            out.extend_from_slice(chunk);
         }
         if (out.len() as u64) != self.total_len {
             return Err(BaoStreamError::new(
@@ -710,7 +774,7 @@ fn verify_slice_subtree(
                 ),
             ));
         }
-        return Ok(bao_leaf_cv(lo, chunk_bytes));
+        return bao_leaf_cv(lo, chunk_bytes);
     }
     let left_chunks = largest_power_of_two_less_than(count);
     let left_cv = verify_slice_subtree(
@@ -961,5 +1025,37 @@ mod tests {
             verify_slice_proof(&root, &trunc_slice).unwrap_err().code,
             E_BAO_PROOF_TRUNCATED
         );
+    }
+
+    #[test]
+    fn p1_bao_verifier_lazy_allocation_zero_slots_before_chunk_0_and_u32_len_check() {
+        // Claiming maximum 256 MiB stream (65,536 chunks) MUST NOT pre-allocate any chunk slots
+        // prior to verifying packet #0!
+        let fake_root = [0xab; 32];
+        let mut verifier =
+            BaoStreamVerifier::new(fake_root, MAX_BAO_STREAM_BYTES).expect("init 256 MiB verifier");
+        assert_eq!(verifier.chunk_count(), MAX_BAO_CHUNKS as u64);
+        assert_eq!(verifier.allocated_slot_count(), 0);
+        assert_eq!(verifier.buffered_verified_bytes(), 0);
+
+        // Sending a forged chunk #0 fails immediately with ZERO chunk slots allocated!
+        let bogus_pkt0 = BaoChunkPacket {
+            chunk_index: 0,
+            data: vec![0x55; BAO_CHUNK_GROUP_BYTES],
+            auth_path: vec![[0x11; 32]; 16],
+        };
+        let err = verifier
+            .verify_chunk(&bogus_pkt0)
+            .expect_err("forged chunk #0 must fail immediately");
+        assert_eq!(err.code, E_BAO_ROOT_MISMATCH);
+        assert!(verifier.is_aborted());
+        assert_eq!(verifier.allocated_slot_count(), 0);
+        assert_eq!(verifier.buffered_verified_bytes(), 0);
+
+        // bao_leaf_cv u32::MAX length guard rejects lengths > u32::MAX fail-closed
+        assert_eq!(validate_bao_leaf_len(u32::MAX as u64).unwrap(), u32::MAX);
+        let overflow_err = validate_bao_leaf_len((u32::MAX as u64) + 1)
+            .expect_err("length > u32::MAX must fail closed");
+        assert_eq!(overflow_err.code, E_BAO_LENGTH_MISMATCH);
     }
 }

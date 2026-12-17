@@ -3,14 +3,17 @@
 #
 # Chains three parallel verification stages into a native Lattice `merge` + `condition`
 # fail-closed gate:
-#   0. `store-core-spec-market`        : `noble-store-core` `spec_market` tournament, subtype
-#                                        non-widening, dev-key rejection, rollback & `#![no_std]` check
+#   0. `store-core-spec-market`        : `noble-store-core` `spec_market` tournament, canonical
+#                                        LMS/HSS signing-message binding, subtype non-widening,
+#                                        dev-key rejection, rollback & `#![no_std]` check
 #   1. `iroh-store-bao-superopt-market`: `noble-iroh-store` 4 KiB `bao_stream_verify` (O(log N)
-#                                        packet-#1 1-bit tamper rejection + sparse slice proofs) and
-#                                        `superopt_market` end-to-end admission + tamper rejections
+#                                        packet-#1 1-bit tamper rejection, lazy slot allocation,
+#                                        sparse slice proofs), `superopt_market` cache-safe
+#                                        eviction/rollback, and hardened `bao_cli_tests`
 #   2. `embed-spec-hotswap`            : `noble-embed` `SpecHandle(FrozenSpecId)` live W^X hot-swap
-#                                        (`1 -> 2`, `< 2 ms` `NLD1` replay, 5-vector tamper rejection,
-#                                        atomic rollback `2 -> 1`) & `#![no_std]` check
+#                                        (`1 -> 2`, `< 2 ms` single `NLD1` replay, 8-vector tamper/
+#                                        non-widening rejection, zero leaked RX regions, monotonic
+#                                        atomic rollback `2 -> 3 -> 4`) & `#![no_std]` check
 #
 # Validate:
 #   nickel typecheck workflows/noble-spec-superopt-market.ncl
@@ -76,13 +79,14 @@ in
         printf 'store-core-market-ok\n'
       "%,
 
-      # Stage 1: 4 KiB bao-tree streaming verification + permissionless superopt market store.
+      # Stage 1: 4 KiB bao-tree streaming verification + permissionless superopt market store + CLI.
       run_stage 1 600 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$HOME/.cache/noble-v2-market}"
         cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml -- bao_stream_verify >&2
         cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml -- superopt_market >&2
+        cargo --offline test --manifest-path tools/noble-iroh-store/Cargo.toml --bin noble-iroh-store -- bao_cli_tests >&2
         printf 'iroh-market-ok\n'
       "%,
 
