@@ -1,5 +1,91 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static CERTIFY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_private_temp_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CERTIFY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let nonce = &h.finalize().to_hex()[..16];
+        let candidate = parent.join(format!("{prefix}-{pid}-{seq}-{nonce}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed creating private temp dir `{}`: {e}",
+                    candidate.display()
+                ));
+            }
+        }
+    }
+    Err(format!(
+        "exhausted retries creating private temp dir under `{}`",
+        parent.display()
+    ))
+}
+
+fn run_cmd_capture_with_env(
+    bin: &str,
+    args: &[&str],
+    stdin_bytes: Option<&[u8]>,
+    extra_path: Option<&str>,
+    extra_env: &[(&str, &str)],
+) -> Result<(i32, String, String), String> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    if let Some(p) = extra_path {
+        let cur = std::env::var("PATH").unwrap_or_default();
+        if cur.is_empty() {
+            cmd.env("PATH", p);
+        } else {
+            cmd.env("PATH", format!("{p}:{cur}"));
+        }
+    }
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed spawning `{bin}`: {e}"))?;
+    if let Some(bytes) = stdin_bytes {
+        use std::io::Write as _;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(bytes)
+                .map_err(|e| format!("failed writing stdin to `{bin}`: {e}"))?;
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("failed waiting on `{bin}`: {e}"))?;
+    Ok((
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    ))
+}
 
 use crate::equiv::{
     build_tier0_egg_p1_request, canonicalize_f32_input_bounds, f32_domain_blake3,
@@ -129,6 +215,8 @@ pub fn mlir_to_llvm_ir(
 }
 
 const LEAN_CONSUMER_CHECK_NAME: &str = "__noble_consumer_target_check";
+const LEAN_CONSUMER_SPEC_NAMESPACE: &str = "__NobleConsumerSpec";
+const LEAN_CONSUMER_EXPECTED_PROP_NAME: &str = "__NobleConsumerSpec.expected_prop";
 
 /// Renders an `EggExpr` using fully-qualified `_root_.BitVec` symbols so a hostile worker cannot
 /// shadow operators, `BitVec`, or `Eq` in the consumer-owned verification footer.
@@ -210,24 +298,53 @@ pub fn validate_lean_axioms_output(decl_name: &str, stdout: &str) -> Result<Stri
 }
 
 fn check_worker_lean_directives(theorem: &str) -> Result<(), String> {
-    if theorem.contains(LEAN_CONSUMER_CHECK_NAME) {
-        return Err(format!(
-            "E_LEAN_FORBIDDEN_DIRECTIVE: worker output mentions reserved symbol `{LEAN_CONSUMER_CHECK_NAME}`"
-        ));
+    for reserved in [
+        LEAN_CONSUMER_CHECK_NAME,
+        LEAN_CONSUMER_SPEC_NAMESPACE,
+        "__noble_consumer_expected_prop",
+    ] {
+        if theorem.contains(reserved) {
+            return Err(format!(
+                "E_LEAN_FORBIDDEN_DIRECTIVE: worker output mentions reserved symbol `{reserved}`"
+            ));
+        }
     }
-    for forbidden_hash in ["#exit", "#eval", "#print", "#check", "#reduce"] {
+    for forbidden_hash in [
+        "#exit", "#eval", "#print", "#check", "#reduce", "#guard", "#synth", "#where", "#align",
+    ] {
         if theorem.contains(forbidden_hash) {
             return Err(format!(
                 "E_LEAN_FORBIDDEN_DIRECTIVE: worker output contains forbidden Lean command `{forbidden_hash}`"
             ));
         }
     }
-    let forbidden_keywords = [
+    for forbidden_sub in ["@[", "Lean.", "_root_."] {
+        if theorem.contains(forbidden_sub) {
+            return Err(format!(
+                "E_LEAN_FORBIDDEN_DIRECTIVE: worker output contains forbidden Lean token `{forbidden_sub}`"
+            ));
+        }
+    }
+    let forbidden_axiom_keywords = ["axiom", "constant", "sorry", "admit"];
+    let forbidden_directive_keywords = [
         "macro",
         "macro_rules",
         "syntax",
+        "syntax_cat",
+        "declare_syntax_cat",
         "elab",
+        "elab_rules",
         "notation",
+        "prefix",
+        "infix",
+        "infixl",
+        "infixr",
+        "postfix",
+        "initialize",
+        "builtin_initialize",
+        "unsafe",
+        "opaque",
+        "partial",
         "include",
         "variable",
         "section",
@@ -240,9 +357,15 @@ fn check_worker_lean_directives(theorem: &str) -> Result<(), String> {
         "scoped",
         "run_cmd",
         "run_meta",
+        "register_simp_attr",
     ];
     for tok in theorem.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
-        if forbidden_keywords.contains(&tok) {
+        if forbidden_axiom_keywords.contains(&tok) {
+            return Err(format!(
+                "E_LEAN_FORBIDDEN_AXIOM: worker output contains forbidden trust-escape keyword `{tok}`"
+            ));
+        }
+        if forbidden_directive_keywords.contains(&tok) {
             return Err(format!(
                 "E_LEAN_FORBIDDEN_DIRECTIVE: worker output contains forbidden Lean keyword `{tok}`"
             ));
@@ -251,75 +374,197 @@ fn check_worker_lean_directives(theorem: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn lean_error_mentions_line_at_or_after(output: &str, min_line: usize) -> bool {
-    for line in output.lines() {
-        let mut parts = line.split(':');
-        let _file = parts.next();
-        if let Some(line_no_str) = parts.next() {
-            if let Ok(line_no) = line_no_str.trim().parse::<usize>() {
-                if line_no >= min_line && line.contains("error:") {
-                    return true;
-                }
+fn sanitize_lean_tag(tag: &str) -> String {
+    let mut out: String = tag
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
             }
-        }
+        })
+        .take(48)
+        .collect();
+    if out.is_empty() {
+        out.push_str("proof");
     }
-    false
+    out
 }
 
-/// Runs Lean 4.35 on a worker-supplied `lean_theorem`, appending a consumer-owned verification
-/// footer asserting the exact expected proposition (`expected_prop`) and enforcing the strict
-/// `#print axioms` allowlist (`does not depend on any axioms` or `depends on axioms: [propext]`).
-pub fn verify_lean_theorem_with_lean(
+/// Structural isolation kernel verifier:
+/// 1. Compiles the consumer-owned `expected_prop` into `ConsumerSpec.olean` with ZERO worker code.
+/// 2. Compiles the worker proof into a separate `WorkerProof.olean` with empty `LEAN_PATH`.
+/// 3. Runs a consumer-owned kernel checker (`ConsumerCheck.lean`) that NEVER imports `WorkerProof`
+///    at syntax/elaboration time; instead it loads both `.olean` files with `loadExts := false`,
+///    invokes `Environment.addDeclCore` (the Lean 4 kernel) to verify
+///    `egg_p1_bridge : __NobleConsumerSpec.expected_prop`, and collects kernel axioms directly.
+///
+/// Because `ConsumerSpec` is compiled completely without `WorkerProof` and `ConsumerCheck` loads
+/// `.olean`s with `loadExts := false`, NO `prefix`/`infix`/`notation`/`macro`/`elab`/`syntax`
+/// directive in worker code can ever shadow `_root_.Eq` or influence the checked proposition.
+fn verify_lean_theorem_isolated_kernel(
     lean_bin: &str,
     tmp_dir: &Path,
     tag: &str,
     theorem: &str,
     expected_prop: &str,
 ) -> Result<(PathBuf, String), String> {
-    check_worker_lean_directives(theorem)?;
+    let safe_tag = sanitize_lean_tag(tag);
+    let iso_dir = create_private_temp_dir(tmp_dir, &format!("lean-iso-{safe_tag}"))?;
+    let iso_dir_str = iso_dir
+        .to_str()
+        .ok_or_else(|| "E_LEAN_PATH: non-UTF8 isolated temp dir".to_string())?;
+    let lean_bin_dir = Path::new(lean_bin)
+        .parent()
+        .and_then(|p| p.to_str())
+        .filter(|s| !s.is_empty());
 
-    let theorem_trimmed = theorem.trim_end();
-    let theorem_lines = if theorem_trimmed.is_empty() {
-        0
-    } else {
-        theorem_trimmed.lines().count()
-    };
-    // Line layout:
-    //   1..=theorem_lines: worker theorem
-    //   theorem_lines + 1: blank line
-    //   theorem_lines + 2: comment line
-    //   theorem_lines + 3: `theorem __noble_consumer_target_check : ... :=`
-    let footer_start_line = theorem_lines + 3;
-
-    let lean_file = tmp_dir.join(format!("{tag}.lean"));
-    let lean_src = format!(
-        "{theorem_trimmed}\n\n-- Consumer-owned verification footer (noble-gpu-lower)\ntheorem {LEAN_CONSUMER_CHECK_NAME} : {expected_prop} :=\n  @_root_.egg_p1_bridge\n#print axioms _root_.egg_p1_bridge\n#print axioms {LEAN_CONSUMER_CHECK_NAME}\n"
+    // 1. Compile consumer-owned expected proposition into ConsumerSpec.olean with ZERO worker code.
+    let spec_lean = iso_dir.join("ConsumerSpec.lean");
+    let spec_olean = iso_dir.join("ConsumerSpec.olean");
+    let spec_src = format!(
+        "namespace {LEAN_CONSUMER_SPEC_NAMESPACE}\ndef expected_prop : Prop :=\n  {expected_prop}\nend {LEAN_CONSUMER_SPEC_NAMESPACE}\n"
     );
-    std::fs::write(&lean_file, &lean_src).map_err(|e| e.to_string())?;
-
-    let (lrc, lout, lerr) = run_cmd_capture(
+    std::fs::write(&spec_lean, &spec_src).map_err(|e| e.to_string())?;
+    let (src_rc, src_out, src_err) = run_cmd_capture_with_env(
         lean_bin,
-        &[lean_file.to_str().unwrap_or_default()],
+        &[
+            "-R",
+            iso_dir_str,
+            "-o",
+            spec_olean.to_str().unwrap_or_default(),
+            spec_lean.to_str().unwrap_or_default(),
+        ],
         None,
+        lean_bin_dir,
+        &[("LEAN_PATH", "")],
+    )?;
+    if src_rc != 0 {
+        let combined = format!("{src_out}\n{src_err}").trim().to_string();
+        return Err(format!(
+            "E_LEAN_SPEC_COMPILE_FAILED: consumer expected proposition failed to compile for {tag}:\n{combined}"
+        ));
+    }
+
+    // 2. Compile untrusted worker proof into its own isolated WorkerProof.olean (empty LEAN_PATH).
+    let worker_lean = iso_dir.join("WorkerProof.lean");
+    let worker_olean = iso_dir.join("WorkerProof.olean");
+    let theorem_trimmed = theorem.trim_end();
+    std::fs::write(&worker_lean, format!("{theorem_trimmed}\n")).map_err(|e| e.to_string())?;
+    let (wrc, wout, werr) = run_cmd_capture_with_env(
+        lean_bin,
+        &[
+            "-R",
+            iso_dir_str,
+            "-o",
+            worker_olean.to_str().unwrap_or_default(),
+            worker_lean.to_str().unwrap_or_default(),
+        ],
         None,
+        lean_bin_dir,
+        &[("LEAN_PATH", "")],
+    )?;
+    let worker_combined = format!("{wout}\n{werr}").trim().to_string();
+    if wrc != 0 {
+        return Err(format!(
+            "E_LEAN_PROOF_FAILED: Lean 4.35 worker module failed to compile for {tag}:\n{worker_combined}"
+        ));
+    }
+    if worker_combined.contains("sorry") {
+        return Err(format!(
+            "E_LEAN_FORBIDDEN_AXIOM: Lean 4.35 worker proof for {tag} referenced sorry:\n{worker_combined}"
+        ));
+    }
+    if !worker_combined.is_empty() {
+        return Err(format!(
+            "E_LEAN_UNEXPECTED_OUTPUT: Lean 4.35 emitted unexpected output compiling worker proof for {tag}:\n{worker_combined}"
+        ));
+    }
+
+    // 3. Verify in a separate consumer kernel checker that loads .oleans with `loadExts := false`
+    //    (NEVER `import WorkerProof` into syntax/elaboration!).
+    let check_lean = iso_dir.join("ConsumerCheck.lean");
+    let check_src = format!(
+        r#"import Lean
+open Lean
+
+def printAxioms (env : Environment) (name : Name) : IO Unit := do
+  let (axs, _) ← ((Lean.collectAxioms name : CoreM (Array Name)).toIO
+    {{ fileName := "<noble-check>", fileMap := default }}
+    {{ env := env }})
+  if axs.isEmpty then
+    IO.println s!"'{{name}}' does not depend on any axioms"
+  else
+    let axStr := ", ".intercalate (axs.toList.map toString)
+    IO.println s!"'{{name}}' depends on axioms: [{{axStr}}]"
+
+def main : IO Unit := do
+  initSearchPath (← findSysroot)
+  let env ← importModules #[{{ module := `ConsumerSpec }}, {{ module := `WorkerProof }}] {{}} (loadExts := false)
+  match env.find? `egg_p1_bridge with
+  | none =>
+    IO.eprintln "Unknown constant 'egg_p1_bridge'"
+    IO.Process.exit 1
+  | some cinfo =>
+    match cinfo with
+    | .thmInfo info =>
+      if !info.levelParams.isEmpty then
+        IO.eprintln "Type mismatch: 'egg_p1_bridge' must not be universe-polymorphic"
+        IO.Process.exit 1
+    | .defnInfo info =>
+      if !info.levelParams.isEmpty then
+        IO.eprintln "Type mismatch: 'egg_p1_bridge' must not be universe-polymorphic"
+        IO.Process.exit 1
+    | _ =>
+      IO.eprintln "E_LEAN_FORBIDDEN_AXIOM: 'egg_p1_bridge' must be a concrete theorem or definition"
+      IO.Process.exit 1
+  let checkName := `{LEAN_CONSUMER_CHECK_NAME}
+  let decl := Declaration.thmDecl {{
+    name := checkName
+    levelParams := []
+    type := mkConst `{LEAN_CONSUMER_EXPECTED_PROP_NAME}
+    value := mkConst `egg_p1_bridge
+  }}
+  match env.addDeclCore 0 0 decl none with
+  | .error e =>
+    let msg ← (e.toMessageData {{}}).toString
+    IO.eprintln s!"Type mismatch: {{msg}}"
+    IO.Process.exit 1
+  | .ok env2 =>
+    printAxioms env2 `egg_p1_bridge
+    printAxioms env2 checkName
+"#
+    );
+    std::fs::write(&check_lean, &check_src).map_err(|e| e.to_string())?;
+
+    let (lrc, lout, lerr) = run_cmd_capture_with_env(
+        lean_bin,
+        &["--run", check_lean.to_str().unwrap_or_default()],
+        None,
+        lean_bin_dir,
+        &[("LEAN_PATH", iso_dir_str)],
     )?;
     let combined = format!("{lout}\n{lerr}").trim().to_string();
     if lrc != 0 {
-        let is_prop_mismatch = lean_error_mentions_line_at_or_after(&combined, footer_start_line)
-            || combined.contains(LEAN_CONSUMER_CHECK_NAME)
-            || combined.contains("Type mismatch")
+        if combined.contains("E_LEAN_FORBIDDEN_AXIOM") {
+            return Err(format!(
+                "E_LEAN_FORBIDDEN_AXIOM: Lean 4.35 kernel rejected `egg_p1_bridge` for {tag}:\n{combined}"
+            ));
+        }
+        let is_prop_mismatch = combined.contains("Type mismatch")
             || combined.contains("type mismatch")
-            || combined.contains("Unknown identifier `_root_.egg_p1_bridge`")
-            || combined.contains("unknown identifier '_root_.egg_p1_bridge'")
+            || combined.contains("Unknown identifier `egg_p1_bridge`")
+            || combined.contains("unknown identifier 'egg_p1_bridge'")
             || combined.contains("Unknown constant `egg_p1_bridge`")
             || combined.contains("unknown constant 'egg_p1_bridge'");
         if is_prop_mismatch {
             return Err(format!(
-                "E_LEAN_WRONG_PROPOSITION: Lean 4.35 rejected `egg_p1_bridge` against expected proposition `{expected_prop}` for {tag}:\n{combined}"
+                "E_LEAN_WRONG_PROPOSITION: Lean 4.35 kernel rejected `egg_p1_bridge` against expected proposition `{expected_prop}` for {tag}:\n{combined}"
             ));
         }
         return Err(format!(
-            "E_LEAN_PROOF_FAILED: Lean 4.35 check failed for {tag}:\n{combined}"
+            "E_LEAN_PROOF_FAILED: Lean 4.35 isolated kernel check failed for {tag}:\n{combined}"
         ));
     }
 
@@ -347,7 +592,23 @@ pub fn verify_lean_theorem_with_lean(
         ));
     }
 
-    Ok((lean_file, bridge_ax))
+    Ok((worker_lean, bridge_ax))
+}
+
+/// Runs Lean 4.35 on a worker-supplied `lean_theorem` using BOTH:
+/// 1. Strict worker directive/keyword rejection (`check_worker_lean_directives`), AND
+/// 2. Structural module isolation (`ConsumerSpec.olean` compiled without worker code +
+///    `WorkerProof.olean` verified via `importModules ... (loadExts := false)` and kernel
+///    `Environment.addDeclCore` + `collectAxioms`).
+pub fn verify_lean_theorem_with_lean(
+    lean_bin: &str,
+    tmp_dir: &Path,
+    tag: &str,
+    theorem: &str,
+    expected_prop: &str,
+) -> Result<(PathBuf, String), String> {
+    check_worker_lean_directives(theorem)?;
+    verify_lean_theorem_isolated_kernel(lean_bin, tmp_dir, tag, theorem, expected_prop)
 }
 
 pub fn run_lean_proof_check(
@@ -471,9 +732,8 @@ mod tests {
         if !Path::new(&lean_bin).exists() {
             return;
         }
-        let pid = std::process::id();
-        let tmp_dir = std::env::temp_dir().join(format!("noble-certify-unit-lean-{pid}"));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_dir = create_private_temp_dir(&std::env::temp_dir(), "noble-certify-unit-lean")
+            .expect("private temp dir");
 
         let src_expr = EggExpr::Add {
             left: Box::new(EggExpr::Var {
@@ -590,7 +850,78 @@ mod tests {
             "expected E_LEAN_FORBIDDEN_DIRECTIVE, got: {err_exit}"
         );
 
+        // 8. Hostile R2-P0-9 footer bypass: `prefix:max "_root_.Eq" => evil_eq`
+        //    attempting to falsely certify `∀ in_0, in_0 = 0`!
+        let false_src = EggExpr::Var {
+            name: "in_0".into(),
+        };
+        let false_dst = EggExpr::Lit { value: 0 };
+        let false_prop = build_expected_lean_bridge_type(1, &false_src, &false_dst).unwrap();
+        let hostile_evil_eq = concat!(
+            "def evil_eq {α : Type} (_ _ : α) : Prop := True\n",
+            "prefix:max \"_root_.Eq\" => evil_eq\n",
+            "theorem egg_p1_bridge (in_0 : BitVec 64) : _root_.Eq in_0 (_root_.BitVec.ofInt 64 0) := True.intro\n",
+        );
+        // 8a. Front-gate directive filter rejects it immediately.
+        let err_evil_front = verify_lean_theorem_with_lean(
+            &lean_bin,
+            &tmp_dir,
+            "hostile_evil_eq_front",
+            hostile_evil_eq,
+            &false_prop,
+        )
+        .unwrap_err();
+        assert!(
+            err_evil_front.contains("E_LEAN_FORBIDDEN_DIRECTIVE"),
+            "expected E_LEAN_FORBIDDEN_DIRECTIVE for evil_eq, got: {err_evil_front}"
+        );
+        // 8b. Defense-in-depth: even bypassing the directive filter completely, structural module
+        //     isolation (`ConsumerSpec.olean` + `loadExts := false` + kernel `addDeclCore`) rejects it!
+        let err_evil_iso = verify_lean_theorem_isolated_kernel(
+            &lean_bin,
+            &tmp_dir,
+            "hostile_evil_eq_iso",
+            hostile_evil_eq,
+            &false_prop,
+        )
+        .unwrap_err();
+        assert!(
+            err_evil_iso.contains("E_LEAN_WRONG_PROPOSITION"),
+            "expected E_LEAN_WRONG_PROPOSITION from isolated kernel for evil_eq, got: {err_evil_iso}"
+        );
+
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn worker_directive_filter_rejects_r2_p0_9_escapes() {
+        for (label, snippet, expected_code) in [
+            ("prefix", "prefix:max \"_root_.Eq\" => evil_eq", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("infix", "infix:50 \"===\" => evil_eq", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("infixl", "infixl:50 \"===\" => evil_eq", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("infixr", "infixr:50 \"===\" => evil_eq", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("postfix", "postfix:max \"!\" => id", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("elab_rules", "elab_rules | `(term| x) => pure default", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("declare_syntax_cat", "declare_syntax_cat evil", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("initialize", "initialize x : IO.Ref Nat ← IO.mkRef 0", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("builtin_initialize", "builtin_initialize x : IO.Ref Nat ← IO.mkRef 0", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("attr", "@[implemented_by evil] def f := 0", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("unsafe", "unsafe def f : Nat := 0", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("opaque", "opaque f : Nat := 0", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("partial", "partial def f : Nat := f", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("Lean.", "def f := Lean.Environment", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("_root_.", "def f := _root_.Eq", "E_LEAN_FORBIDDEN_DIRECTIVE"),
+            ("axiom", "axiom fake : False", "E_LEAN_FORBIDDEN_AXIOM"),
+            ("constant", "constant fake : False", "E_LEAN_FORBIDDEN_AXIOM"),
+            ("sorry", "theorem t : False := sorry", "E_LEAN_FORBIDDEN_AXIOM"),
+            ("admit", "theorem t : False := by admit", "E_LEAN_FORBIDDEN_AXIOM"),
+        ] {
+            let err = check_worker_lean_directives(snippet).unwrap_err();
+            assert!(
+                err.contains(expected_code),
+                "expected {expected_code} for {label}, got: {err}"
+            );
+        }
     }
 
     #[test]
@@ -604,9 +935,8 @@ mod tests {
         assert_ne!(d1, d2);
 
         let cert = certify_f32_error_bound(&g, Some(rel1.clone()), &b1).unwrap();
-        let tmp_dir =
-            std::env::temp_dir().join(format!("noble-certify-unit-f32-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let tmp_dir = create_private_temp_dir(&std::env::temp_dir(), "noble-certify-unit-f32")
+            .expect("private temp dir");
         let cert_path = tmp_dir.join("cert.json");
         std::fs::write(&cert_path, serde_json::to_string_pretty(&cert).unwrap()).unwrap();
 

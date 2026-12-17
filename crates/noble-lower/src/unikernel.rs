@@ -5220,20 +5220,43 @@ void noble_unikernel_main(uint64_t hvm_start_info_paddr) {
 }
 "#;
 
+static UNIKERNEL_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn make_private_build_dir() -> Result<PathBuf, PccElfError> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("noble_pvh_build_{pid}_{nanos}"));
-    std::fs::create_dir_all(&base).map_err(|e| {
-        PccElfError::new(
-            "E_UNIKERNEL_BUILD_FAILED",
-            format!("failed creating build dir {}: {e}", base.display()),
-        )
-    })?;
-    Ok(base)
+    for _ in 0..64 {
+        let seq = UNIKERNEL_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let nonce = &h.finalize().to_hex()[..16];
+        let base = std::env::temp_dir().join(format!("noble_pvh_build_{pid}_{seq}_{nonce}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&base) {
+            Ok(()) => return Ok(base),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(PccElfError::new(
+                    "E_UNIKERNEL_BUILD_FAILED",
+                    format!("failed creating private build dir {}: {e}", base.display()),
+                ));
+            }
+        }
+    }
+    Err(PccElfError::new(
+        "E_UNIKERNEL_BUILD_FAILED",
+        "exhausted retries creating private PVH build dir",
+    ))
 }
 
 fn run_tool(bin: &Path, args: &[&str], label: &str) -> Result<(), PccElfError> {

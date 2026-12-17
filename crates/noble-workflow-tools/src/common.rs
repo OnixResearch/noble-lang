@@ -1275,3 +1275,110 @@ pub fn build_boundary_package_envelope_v2(
         "lms_signature_hex": encode_hex(&sig),
     }))
 }
+
+pub const E_YOSYS_INVALID_IDENT: &str = "E_YOSYS_INVALID_IDENT";
+pub const E_YOSYS_INVALID_PATH: &str = "E_YOSYS_INVALID_PATH";
+
+/// Validates a Verilog / Yosys module identifier strictly against `^[A-Za-z_][A-Za-z0-9_]*$`
+/// (max 256 bytes) to eliminate Yosys script/command injection.
+pub fn validate_yosys_ident<'a>(ident: &'a str, label: &str) -> Result<&'a str, String> {
+    if ident.is_empty() || ident.len() > 256 {
+        return Err(format!(
+            "{E_YOSYS_INVALID_IDENT}: invalid {label} identifier length ({})",
+            ident.len()
+        ));
+    }
+    let bytes = ident.as_bytes();
+    let first_ok = bytes[0].is_ascii_alphabetic() || bytes[0] == b'_';
+    let rest_ok = bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_');
+    if !first_ok || !rest_ok {
+        return Err(format!(
+            "{E_YOSYS_INVALID_IDENT}: {label} `{ident}` must match ^[A-Za-z_][A-Za-z0-9_]*$"
+        ));
+    }
+    Ok(ident)
+}
+
+/// Validates a file path for safe inclusion in a Yosys `.ys` script using a strict character
+/// allowlist (`[A-Za-z0-9/._+-]`, non-empty, no leading `-`) that forbids whitespace, quotes,
+/// semicolons, newlines, backticks, `$`, `!`, `#`, and all shell/Yosys metacharacters.
+pub fn validate_yosys_path<'a>(path: &'a Path, label: &str) -> Result<&'a str, String> {
+    let s = path
+        .to_str()
+        .ok_or_else(|| format!("{E_YOSYS_INVALID_PATH}: non-UTF8 {label} path"))?;
+    if s.is_empty() || s.starts_with('-') {
+        return Err(format!(
+            "{E_YOSYS_INVALID_PATH}: invalid {label} path `{s}`"
+        ));
+    }
+    if !s
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+'))
+    {
+        return Err(format!(
+            "{E_YOSYS_INVALID_PATH}: {label} path `{s}` contains forbidden characters"
+        ));
+    }
+    Ok(s)
+}
+
+static WORKFLOW_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Creates a unique private `0o700` temporary directory via atomic `mkdir` (`O_EXCL` semantics).
+pub fn create_private_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = WORKFLOW_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let nonce = &h.finalize().to_hex()[..16];
+        let dir = env::temp_dir().join(format!("{prefix}-{pid}-{seq}-{nonce}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "E_PRIVATE_TMPDIR: failed creating {}: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err("E_PRIVATE_TMPDIR: exhausted retries creating private temp dir".to_string())
+}
+
+/// RAII private `0o700` directory holding a single Yosys `.ys` script file.
+pub struct PrivateYosysScript {
+    dir: PathBuf,
+    pub script_path: PathBuf,
+}
+
+impl PrivateYosysScript {
+    pub fn write(prefix: &str, script_body: &str) -> Result<Self, String> {
+        let dir = create_private_temp_dir(prefix)?;
+        let script_path = dir.join("run.ys");
+        fs::write(&script_path, script_body)
+            .map_err(|e| format!("E_YOSYS_SCRIPT_WRITE: {e}"))?;
+        Ok(Self { dir, script_path })
+    }
+}
+
+impl Drop for PrivateYosysScript {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}

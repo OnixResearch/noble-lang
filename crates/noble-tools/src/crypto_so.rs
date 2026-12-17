@@ -647,35 +647,87 @@ fn write_u64_le(buf: &mut [u8], off: usize, v: u64) {
 fn write_i64_le(buf: &mut [u8], off: usize, v: i64) {
     buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
 }
-fn read_u16_le(buf: &[u8], off: usize) -> u16 {
-    u16::from_le_bytes([buf[off], buf[off + 1]])
+fn read_u8(buf: &[u8], off: usize) -> Result<u8, String> {
+    buf.get(off)
+        .copied()
+        .ok_or_else(|| format!("E_ELF_OOB: u8 read at offset {off} exceeds len {}", buf.len()))
 }
-fn read_u32_le(buf: &[u8], off: usize) -> u32 {
-    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+fn read_slice(buf: &[u8], off: usize, len: usize) -> Result<&[u8], String> {
+    let end = off
+        .checked_add(len)
+        .ok_or_else(|| format!("E_ELF_OOB: slice overflow ({off} + {len})"))?;
+    buf.get(off..end)
+        .ok_or_else(|| format!("E_ELF_OOB: slice [{off}..{end}) exceeds len {}", buf.len()))
 }
-fn read_u64_le(buf: &[u8], off: usize) -> u64 {
-    u64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
+fn read_u16_le(buf: &[u8], off: usize) -> Result<u16, String> {
+    let s = read_slice(buf, off, 2)?;
+    Ok(u16::from_le_bytes([s[0], s[1]]))
 }
-fn read_i64_le(buf: &[u8], off: usize) -> i64 {
-    i64::from_le_bytes([
-        buf[off],
-        buf[off + 1],
-        buf[off + 2],
-        buf[off + 3],
-        buf[off + 4],
-        buf[off + 5],
-        buf[off + 6],
-        buf[off + 7],
-    ])
+fn read_u32_le(buf: &[u8], off: usize) -> Result<u32, String> {
+    let s = read_slice(buf, off, 4)?;
+    Ok(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+fn read_u64_le(buf: &[u8], off: usize) -> Result<u64, String> {
+    let s = read_slice(buf, off, 8)?;
+    Ok(u64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+fn read_i64_le(buf: &[u8], off: usize) -> Result<i64, String> {
+    let s = read_slice(buf, off, 8)?;
+    Ok(i64::from_le_bytes([
+        s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+    ]))
+}
+
+fn u64_to_usize_checked(v: u64, label: &str) -> Result<usize, String> {
+    usize::try_from(v).map_err(|_| format!("E_ELF_OOB: {label} ({v}) overflows usize"))
+}
+
+/// Resolves a manifest-relative path strictly inside `repo_root`, rejecting absolute paths,
+/// `..` traversal components, and symlinks resolving outside `repo_root`.
+pub fn resolve_confined_manifest_path(repo_root: &Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty() {
+        return Err("E_MANIFEST_PATH_TRAVERSAL: empty manifest path".to_string());
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute() {
+        return Err(format!(
+            "E_MANIFEST_PATH_TRAVERSAL: absolute path `{rel}` forbidden in manifest"
+        ));
+    }
+    for comp in rel_path.components() {
+        match comp {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
+                return Err(format!(
+                    "E_MANIFEST_PATH_TRAVERSAL: path traversal component forbidden in `{rel}`"
+                ));
+            }
+            std::path::Component::Normal(_) | std::path::Component::CurDir => {}
+        }
+    }
+    let canon_root = fs::canonicalize(repo_root).map_err(|e| {
+        format!(
+            "E_MANIFEST_PATH_TRAVERSAL: failed canonicalizing repo_root `{}`: {e}",
+            repo_root.display()
+        )
+    })?;
+    let joined = repo_root.join(rel_path);
+    let canon_target = fs::canonicalize(&joined).map_err(|e| {
+        format!(
+            "E_MANIFEST_PATH_TRAVERSAL: failed canonicalizing `{}`: {e}",
+            joined.display()
+        )
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err(format!(
+            "E_MANIFEST_PATH_TRAVERSAL: `{rel}` escapes repo_root `{}`",
+            canon_root.display()
+        ));
+    }
+    Ok(canon_target)
 }
 
 pub fn build_elf64_shared_object(
@@ -927,28 +979,42 @@ pub fn verify_so_matches_lean_proofs(
     elf: &[u8],
     manifest: &Value,
 ) -> Result<Value, String> {
-    if elf.len() < 64 || &elf[0..4] != b"\x7fELF" {
+    if elf.len() < 64 || elf.get(0..4) != Some(b"\x7fELF") {
         return Err("Invalid ELF64 magic".to_string());
     }
-    let e_type = read_u16_le(elf, 16);
-    let e_machine = read_u16_le(elf, 18);
-    let phoff = read_u64_le(elf, 32) as usize;
-    let shoff = read_u64_le(elf, 40) as usize;
-    let phentsize = read_u16_le(elf, 54) as usize;
-    let phnum = read_u16_le(elf, 56) as usize;
-    let shentsize = read_u16_le(elf, 58) as usize;
-    let shnum = read_u16_le(elf, 60) as usize;
+    let e_type = read_u16_le(elf, 16)?;
+    let e_machine = read_u16_le(elf, 18)?;
+    let phoff = u64_to_usize_checked(read_u64_le(elf, 32)?, "e_phoff")?;
+    let shoff = u64_to_usize_checked(read_u64_le(elf, 40)?, "e_shoff")?;
+    let phentsize = read_u16_le(elf, 54)? as usize;
+    let phnum = read_u16_le(elf, 56)? as usize;
+    let shentsize = read_u16_le(elf, 58)? as usize;
+    let shnum = read_u16_le(elf, 60)? as usize;
 
     if e_type != 3 || e_machine != 62 {
         return Err(format!(
             "Expected ET_DYN/EM_X86_64, got e_type={e_type} e_machine={e_machine}"
         ));
     }
-    if shoff == 0 || shentsize != 64 || shnum < 2 {
+    if phentsize != 56 || phnum == 0 {
         return Err(format!(
-            "Expected valid minimal section header table, got shoff={shoff} shnum={shnum}"
+            "Expected valid program header table, got phentsize={phentsize} phnum={phnum}"
         ));
     }
+    let phtab_bytes = phnum
+        .checked_mul(phentsize)
+        .ok_or_else(|| "E_ELF_OOB: phnum * phentsize overflow".to_string())?;
+    let _ = read_slice(elf, phoff, phtab_bytes)?;
+
+    if shoff == 0 || shentsize != 64 || shnum < 2 {
+        return Err(format!(
+            "Expected valid minimal section header table, got shoff={shoff} shentsize={shentsize} shnum={shnum}"
+        ));
+    }
+    let shtab_bytes = shnum
+        .checked_mul(shentsize)
+        .ok_or_else(|| "E_ELF_OOB: shnum * shentsize overflow".to_string())?;
+    let _ = read_slice(elf, shoff, shtab_bytes)?;
 
     let mut ro_seg: Option<PhdrInfo> = None;
     let mut rx_seg: Option<PhdrInfo> = None;
@@ -956,13 +1022,19 @@ pub fn verify_so_matches_lean_proofs(
     let mut gnu_stack_flags: Option<u32> = None;
 
     for i in 0..phnum {
-        let b = phoff + i * phentsize;
-        let p_type = read_u32_le(elf, b);
-        let p_flags = read_u32_le(elf, b + 4);
-        let p_off = read_u64_le(elf, b + 8) as usize;
-        let p_vaddr = read_u64_le(elf, b + 16) as usize;
-        let p_filesz = read_u64_le(elf, b + 32) as usize;
-        let p_memsz = read_u64_le(elf, b + 40) as usize;
+        let b = phoff
+            .checked_add(
+                i.checked_mul(phentsize)
+                    .ok_or_else(|| "E_ELF_OOB: phdr offset overflow".to_string())?,
+            )
+            .ok_or_else(|| "E_ELF_OOB: phdr base overflow".to_string())?;
+        let p_type = read_u32_le(elf, b)?;
+        let p_flags = read_u32_le(elf, b + 4)?;
+        let p_off = u64_to_usize_checked(read_u64_le(elf, b + 8)?, "p_offset")?;
+        let p_vaddr = u64_to_usize_checked(read_u64_le(elf, b + 16)?, "p_vaddr")?;
+        let p_filesz = u64_to_usize_checked(read_u64_le(elf, b + 32)?, "p_filesz")?;
+        let p_memsz = u64_to_usize_checked(read_u64_le(elf, b + 40)?, "p_memsz")?;
+        let p_align = read_u64_le(elf, b + 48)?;
         let info = PhdrInfo {
             p_flags,
             p_off,
@@ -972,6 +1044,15 @@ pub fn verify_so_matches_lean_proofs(
         };
         match p_type {
             1 => {
+                if p_align == 0 || !p_align.is_power_of_two() {
+                    return Err(format!(
+                        "E_ELF_BAD_ALIGN: PT_LOAD[{i}] has invalid p_align={p_align}"
+                    ));
+                }
+                let _ = read_slice(elf, p_off, p_filesz)?;
+                p_vaddr
+                    .checked_add(p_memsz)
+                    .ok_or_else(|| format!("E_ELF_OOB: PT_LOAD[{i}] vaddr+memsz overflow"))?;
                 if (p_flags & 0x1) != 0 {
                     if (p_flags & 0x2) != 0 {
                         return Err("W^X violation on PF_X PT_LOAD".to_string());
@@ -984,7 +1065,10 @@ pub fn verify_so_matches_lean_proofs(
                     ro_seg = Some(info);
                 }
             }
-            2 => dyn_seg = Some(info),
+            2 => {
+                let _ = read_slice(elf, p_off, p_filesz)?;
+                dyn_seg = Some(info);
+            }
             0x6474_e551 => gnu_stack_flags = Some(p_flags),
             other => return Err(format!("Unexpected program header p_type=0x{other:x}")),
         }
@@ -1004,31 +1088,60 @@ pub fn verify_so_matches_lean_proofs(
     if dyn_s.p_filesz != dyn_s.p_memsz {
         return Err("PT_DYNAMIC p_filesz != p_memsz".to_string());
     }
+    if dyn_s.p_filesz % 16 != 0 {
+        return Err("E_ELF_BAD_DYNAMIC: PT_DYNAMIC p_filesz not a multiple of 16".to_string());
+    }
     if (ro.p_flags & 0x1) != 0 {
         return Err("RO PT_LOAD must not be executable".to_string());
     }
 
-    let text_sh = shoff + shentsize;
-    if read_u32_le(elf, text_sh + 4) != 1
-        || read_u64_le(elf, text_sh + 8) != 0x6
-        || read_u64_le(elf, text_sh + 16) as usize != rx.p_vaddr
-        || read_u64_le(elf, text_sh + 32) as usize != rx.p_filesz
+    let text_sh = shoff
+        .checked_add(shentsize)
+        .ok_or_else(|| "E_ELF_OOB: text_sh overflow".to_string())?;
+    let text_sh_addralign = read_u64_le(elf, text_sh + 48)?;
+    let text_sh_entsize = read_u64_le(elf, text_sh + 56)?;
+    if text_sh_addralign == 0 {
+        return Err("E_ELF_BAD_ALIGN: .text sh_addralign == 0".to_string());
+    }
+    if text_sh_entsize != 0 && (rx.p_filesz as u64) % text_sh_entsize != 0 {
+        return Err("E_ELF_BAD_SHDR: .text sh_size not divisible by sh_entsize".to_string());
+    }
+    if read_u32_le(elf, text_sh + 4)? != 1
+        || read_u64_le(elf, text_sh + 8)? != 0x6
+        || u64_to_usize_checked(read_u64_le(elf, text_sh + 16)?, "text sh_addr")? != rx.p_vaddr
+        || u64_to_usize_checked(read_u64_le(elf, text_sh + 32)?, "text sh_size")? != rx.p_filesz
     {
         return Err("Section header [1] (.text) disagrees with PF_X PT_LOAD".to_string());
     }
 
     // Invariant #9: PT_DYNAMIC mapped-byte equality
-    let dyn_file_slice = &elf[dyn_s.p_off..dyn_s.p_off + dyn_s.p_filesz];
-    let dyn_mapped_off = ro.p_off + (dyn_s.p_vaddr - ro.p_vaddr);
-    let dyn_mapped_slice = &elf[dyn_mapped_off..dyn_mapped_off + dyn_s.p_filesz];
+    let dyn_file_slice = read_slice(elf, dyn_s.p_off, dyn_s.p_filesz)?;
+    let dyn_vaddr_delta = dyn_s.p_vaddr.checked_sub(ro.p_vaddr).ok_or_else(|| {
+        "E_ELF_OOB: PT_DYNAMIC p_vaddr precedes RO PT_LOAD p_vaddr".to_string()
+    })?;
+    if dyn_vaddr_delta
+        .checked_add(dyn_s.p_filesz)
+        .is_none_or(|end| end > ro.p_filesz)
+    {
+        return Err("E_ELF_OOB: PT_DYNAMIC extends outside RO PT_LOAD".to_string());
+    }
+    let dyn_mapped_off = ro
+        .p_off
+        .checked_add(dyn_vaddr_delta)
+        .ok_or_else(|| "E_ELF_OOB: dyn_mapped_off overflow".to_string())?;
+    let dyn_mapped_slice = read_slice(elf, dyn_mapped_off, dyn_s.p_filesz)?;
     if dyn_file_slice != dyn_mapped_slice {
         return Err("PT_DYNAMIC file slice != PT_LOAD mapped slice".to_string());
     }
 
     let mut dyn_map: BTreeMap<i64, usize> = BTreeMap::new();
     for off in (0..dyn_s.p_filesz).step_by(16) {
-        let tag = read_i64_le(elf, dyn_s.p_off + off);
-        let val = read_u64_le(elf, dyn_s.p_off + off + 8) as usize;
+        let entry_off = dyn_s
+            .p_off
+            .checked_add(off)
+            .ok_or_else(|| "E_ELF_OOB: dyn entry offset overflow".to_string())?;
+        let tag = read_i64_le(elf, entry_off)?;
+        let val = u64_to_usize_checked(read_u64_le(elf, entry_off + 8)?, "d_val")?;
         if tag == 0 {
             break;
         }
@@ -1041,32 +1154,67 @@ pub fn verify_so_matches_lean_proofs(
         dyn_map.get(&10),
         dyn_map.get(&11),
     ) else {
-        return Err("Missing required DT_HASH/DT_STRTAB/DT_SYMTAB/DT_STRSZ/DT_SYMENT entries".to_string());
+        return Err(
+            "Missing required DT_HASH/DT_STRTAB/DT_SYMTAB/DT_STRSZ/DT_SYMENT entries".to_string(),
+        );
     };
     if syment != 24 {
         return Err(format!("Unexpected DT_SYMENT: {syment}"));
     }
+    let strtab_end = strtab_off
+        .checked_add(strsz)
+        .ok_or_else(|| "E_ELF_OOB: DT_STRTAB + DT_STRSZ overflow".to_string())?;
+    let _ = read_slice(elf, strtab_off, strsz)?;
 
     let manifest_syms = manifest["symbols"]
         .as_array()
         .ok_or("manifest missing symbols")?;
-    let nbucket = read_u32_le(elf, hash_off) as usize;
-    let nchain = read_u32_le(elf, hash_off + 4) as usize;
-    if nchain != manifest_syms.len() + 1 {
+    let nbucket = read_u32_le(elf, hash_off)? as usize;
+    let nchain = read_u32_le(elf, hash_off.checked_add(4).ok_or("E_ELF_OOB: hash_off")?)? as usize;
+    if nbucket == 0 {
+        return Err("E_ELF_BAD_HASH: DT_HASH nbucket must be > 0".to_string());
+    }
+    let expected_nchain = manifest_syms
+        .len()
+        .checked_add(1)
+        .ok_or_else(|| "E_ELF_OOB: manifest symbols overflow".to_string())?;
+    if nchain != expected_nchain {
         return Err(format!(
-            "DT_HASH nchain ({nchain}) != symbols.length + 1 ({})",
-            manifest_syms.len() + 1
+            "DT_HASH nchain ({nchain}) != symbols.length + 1 ({expected_nchain})"
         ));
     }
+    let hash_words = 2usize
+        .checked_add(nbucket)
+        .and_then(|v| v.checked_add(nchain))
+        .ok_or_else(|| "E_ELF_OOB: DT_HASH size overflow".to_string())?;
+    let hash_bytes = hash_words
+        .checked_mul(4)
+        .ok_or_else(|| "E_ELF_OOB: DT_HASH byte length overflow".to_string())?;
+    let _ = read_slice(elf, hash_off, hash_bytes)?;
+
+    let symtab_bytes = nchain
+        .checked_mul(24)
+        .ok_or_else(|| "E_ELF_OOB: DT_SYMTAB size overflow".to_string())?;
+    let _ = read_slice(elf, symtab_off, symtab_bytes)?;
+
+    let rx_end = rx
+        .p_vaddr
+        .checked_add(rx.p_filesz)
+        .ok_or_else(|| "E_ELF_OOB: rx_end overflow".to_string())?;
 
     for idx in 1..nchain {
-        let s_base = symtab_off + idx * 24;
-        let st_info = elf[s_base + 4];
+        let s_base = symtab_off
+            .checked_add(
+                idx.checked_mul(24)
+                    .ok_or_else(|| "E_ELF_OOB: sym idx overflow".to_string())?,
+            )
+            .ok_or_else(|| "E_ELF_OOB: s_base overflow".to_string())?;
+        let st_info = read_u8(elf, s_base + 4)?;
         let st_type = st_info & 0xf;
         let st_bind = st_info >> 4;
-        let st_shndx = read_u16_le(elf, s_base + 6);
-        let st_value = read_u64_le(elf, s_base + 8) as usize;
-        let st_size = read_u64_le(elf, s_base + 16) as usize;
+        let st_shndx = read_u16_le(elf, s_base + 6)?;
+        let st_value = u64_to_usize_checked(read_u64_le(elf, s_base + 8)?, "st_value")?;
+        let st_size = u64_to_usize_checked(read_u64_le(elf, s_base + 16)?, "st_size")?;
         if st_type == 10 {
             return Err(format!(
                 "E_ELF_FORBIDDEN_IFUNC: .dynsym[{idx}] has forbidden STT_GNU_IFUNC type"
@@ -1082,19 +1230,36 @@ pub fn verify_so_matches_lean_proofs(
                 "E_ELF_BAD_SHNDX: .dynsym[{idx}] st_shndx={st_shndx} != 1 (.text)"
             ));
         }
-        if st_size == 0 || st_value < rx.p_vaddr || st_value + st_size > rx.p_vaddr + rx.p_filesz {
+        let Some(st_end) = st_value.checked_add(st_size) else {
+            return Err(format!(
+                "E_ELF_SYMBOL_OOB: .dynsym[{idx}] st_value+st_size overflow"
+            ));
+        };
+        if st_size == 0 || st_value < rx.p_vaddr || st_end > rx_end {
             return Err(format!(
                 "E_ELF_SYMBOL_OOB: .dynsym[{idx}] [0x{st_value:x}, +{st_size}) outside PF_X"
             ));
         }
     }
 
-    let read_cstr = |off: usize| -> String {
+    let read_cstr = |st_name: usize| -> Result<String, String> {
+        let off = strtab_off
+            .checked_add(st_name)
+            .ok_or_else(|| "E_ELF_OOB: st_name offset overflow".to_string())?;
+        if off >= strtab_end {
+            return Err(format!(
+                "E_ELF_OOB: st_name offset {off} outside DT_STRTAB [0x{strtab_off:x}..0x{strtab_end:x})"
+            ));
+        }
         let mut end = off;
-        while end < strtab_off + strsz && elf[end] != 0 {
+        while end < strtab_end {
+            if read_u8(elf, end)? == 0 {
+                break;
+            }
             end += 1;
         }
-        String::from_utf8_lossy(&elf[off..end]).into_owned()
+        let bytes = read_slice(elf, off, end - off)?;
+        Ok(String::from_utf8_lossy(bytes).into_owned())
     };
 
     let mut sorted_syms: Vec<&Value> = manifest_syms.iter().collect();
@@ -1103,28 +1268,57 @@ pub fn verify_so_matches_lean_proofs(
     let mut covered_end = rx.p_vaddr;
     for sym in &sorted_syms {
         let name = sym["name"].as_str().ok_or("symbol missing name")?;
-        let vaddr = sym["vaddr"].as_u64().ok_or("symbol missing vaddr")? as usize;
-        let size_bytes = sym["size_bytes"].as_u64().ok_or("symbol missing size_bytes")? as usize;
+        let vaddr = u64_to_usize_checked(
+            sym["vaddr"].as_u64().ok_or("symbol missing vaddr")?,
+            "manifest vaddr",
+        )?;
+        let size_bytes = u64_to_usize_checked(
+            sym["size_bytes"]
+                .as_u64()
+                .ok_or("symbol missing size_bytes")?,
+            "manifest size_bytes",
+        )?;
         if vaddr != covered_end {
             return Err(format!(
                 "Non-contiguous PF_X layout before '{name}': expected vaddr 0x{covered_end:x}, got 0x{vaddr:x}"
             ));
         }
         let bucket_idx = (elf_hash(name) as usize) % nbucket;
-        let mut sym_idx = read_u32_le(elf, hash_off + 8 + bucket_idx * 4) as usize;
+        let bucket_off = hash_off
+            .checked_add(8)
+            .and_then(|v| v.checked_add(bucket_idx.checked_mul(4)?))
+            .ok_or_else(|| "E_ELF_OOB: bucket offset overflow".to_string())?;
+        let mut sym_idx = read_u32_le(elf, bucket_off)? as usize;
         let mut found: Option<(usize, usize)> = None;
         let mut hops = 0usize;
         while sym_idx != 0 && hops <= nchain {
-            let s_base = symtab_off + sym_idx * 24;
-            let st_name = read_u32_le(elf, s_base) as usize;
-            if read_cstr(strtab_off + st_name) == name {
+            if sym_idx >= nchain {
+                return Err(format!(
+                    "E_ELF_OOB: DT_HASH symbol index {sym_idx} >= nchain {nchain}"
+                ));
+            }
+            let s_base = symtab_off
+                .checked_add(
+                    sym_idx
+                        .checked_mul(24)
+                        .ok_or_else(|| "E_ELF_OOB: sym_idx * 24 overflow".to_string())?,
+                )
+                .ok_or_else(|| "E_ELF_OOB: s_base overflow".to_string())?;
+            let st_name = read_u32_le(elf, s_base)? as usize;
+            if read_cstr(st_name)? == name {
                 found = Some((
-                    read_u64_le(elf, s_base + 8) as usize,
-                    read_u64_le(elf, s_base + 16) as usize,
+                    u64_to_usize_checked(read_u64_le(elf, s_base + 8)?, "found st_value")?,
+                    u64_to_usize_checked(read_u64_le(elf, s_base + 16)?, "found st_size")?,
                 ));
                 break;
             }
-            sym_idx = read_u32_le(elf, hash_off + 8 + (nbucket + sym_idx) * 4) as usize;
+            let chain_entry = nbucket
+                .checked_add(sym_idx)
+                .and_then(|v| v.checked_mul(4))
+                .and_then(|v| v.checked_add(8))
+                .and_then(|v| hash_off.checked_add(v))
+                .ok_or_else(|| "E_ELF_OOB: DT_HASH chain offset overflow".to_string())?;
+            sym_idx = read_u32_le(elf, chain_entry)? as usize;
             hops += 1;
         }
         let Some((f_vaddr, f_size)) = found else {
@@ -1136,11 +1330,15 @@ pub fn verify_so_matches_lean_proofs(
             ));
         }
 
-        let lean_rel = sym["lean_proof"].as_str().ok_or("symbol missing lean_proof")?;
+        let lean_rel = sym["lean_proof"]
+            .as_str()
+            .ok_or("symbol missing lean_proof")?;
         let lean_def = sym["lean_def"].as_str().ok_or("symbol missing lean_def")?;
-        let lean_prog = sym["lean_prog"].as_str().ok_or("symbol missing lean_prog")?;
+        let lean_prog = sym["lean_prog"]
+            .as_str()
+            .ok_or("symbol missing lean_prog")?;
         let lean_plan = sym["lean_plan"].as_str();
-        let lean_abs = repo_root.join(lean_rel);
+        let lean_abs = resolve_confined_manifest_path(repo_root, lean_rel)?;
         let lean_bytes = extract_lean_chunks(&lean_abs, lean_def)?;
         if lean_bytes.len() != f_size {
             return Err(format!(
@@ -1155,16 +1353,24 @@ pub fn verify_so_matches_lean_proofs(
                 "Symbol '{name}' stack_bound_bytes ({declared_stack}) < Lean-proved static stack bound ({proved_stack})"
             ));
         }
-        let file_off = rx.p_off + (f_vaddr - rx.p_vaddr);
-        if &elf[file_off..file_off + f_size] != lean_bytes.as_slice() {
+        let vaddr_delta = f_vaddr
+            .checked_sub(rx.p_vaddr)
+            .ok_or_else(|| format!("E_ELF_OOB: symbol '{name}' vaddr precedes rx.p_vaddr"))?;
+        let file_off = rx
+            .p_off
+            .checked_add(vaddr_delta)
+            .ok_or_else(|| format!("E_ELF_OOB: symbol '{name}' file_off overflow"))?;
+        let sym_slice = read_slice(elf, file_off, f_size)?;
+        if sym_slice != lean_bytes.as_slice() {
             return Err(format!(
                 "Byte mismatch between ELF '{name}' and Lean '{lean_rel}:{lean_def}'"
             ));
         }
-        covered_end += f_size;
+        covered_end = covered_end
+            .checked_add(f_size)
+            .ok_or_else(|| "E_ELF_OOB: covered_end overflow".to_string())?;
     }
 
-    let rx_end = rx.p_vaddr + rx.p_filesz;
     if covered_end != rx_end {
         return Err(format!(
             "Uncovered RX bytes detected: coveredEnd=0x{covered_end:x} != rxEnd=0x{rx_end:x}"
@@ -1172,10 +1378,17 @@ pub fn verify_so_matches_lean_proofs(
     }
 
     for (req_sym, req_off) in LINKED_PREFIX_OFFSETS {
-        let Some(sym) = sorted_syms.iter().find(|s| s["name"].as_str() == Some(req_sym)) else {
+        let Some(sym) = sorted_syms
+            .iter()
+            .find(|s| s["name"].as_str() == Some(req_sym))
+        else {
             return Err(format!("Missing required linked-prefix symbol '{req_sym}'"));
         };
-        let actual_off = sym["vaddr"].as_u64().unwrap_or(0) - (rx.p_vaddr as u64);
+        let actual_off = sym["vaddr"]
+            .as_u64()
+            .unwrap_or(0)
+            .checked_sub(rx.p_vaddr as u64)
+            .ok_or_else(|| format!("E_ELF_OOB: linked-prefix symbol '{req_sym}' underflow"))?;
         if actual_off != req_off {
             return Err(format!(
                 "Linked-prefix offset mismatch for '{req_sym}': expected {req_off}, got {actual_off}"
@@ -1702,14 +1915,35 @@ pub fn build_lib_noble_crypto(
     })
 }
 
+static CRYPTO_SO_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn make_temp_dir(prefix: &str) -> Result<PathBuf, String> {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = env::temp_dir().join(format!("{prefix}-{}-{nanos}", std::process::id()));
-    fs::create_dir_all(&dir).map_err(|e| format!("failed creating temp dir: {e}"))?;
-    Ok(dir)
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CRYPTO_SO_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let nonce = &h.finalize().to_hex()[..16];
+        let dir = env::temp_dir().join(format!("{prefix}-{pid}-{seq}-{nonce}"));
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed creating private temp dir: {e}")),
+        }
+    }
+    Err("exhausted retries creating private temp dir".to_string())
 }
 
 fn run_parser_negative_controls() -> Result<(), String> {
@@ -1746,29 +1980,41 @@ fn run_parser_negative_controls() -> Result<(), String> {
 
 fn patch_first_symbol_to_ifunc(elf: &[u8]) -> Result<Vec<u8>, String> {
     let mut mutated = elf.to_vec();
-    let phoff = read_u64_le(&mutated, 32) as usize;
-    let phentsize = read_u16_le(&mutated, 54) as usize;
-    let phnum = read_u16_le(&mutated, 56) as usize;
+    let phoff = u64_to_usize_checked(read_u64_le(&mutated, 32)?, "e_phoff")?;
+    let phentsize = read_u16_le(&mutated, 54)? as usize;
+    let phnum = read_u16_le(&mutated, 56)? as usize;
     let mut dyn_off = None;
     let mut dyn_size = 0usize;
     for i in 0..phnum {
-        let b = phoff + i * phentsize;
-        if read_u32_le(&mutated, b) == 2 {
-            dyn_off = Some(read_u64_le(&mutated, b + 8) as usize);
-            dyn_size = read_u64_le(&mutated, b + 32) as usize;
+        let b = phoff
+            .checked_add(i.checked_mul(phentsize).ok_or("E_ELF_OOB: phdr overflow")?)
+            .ok_or("E_ELF_OOB: phdr base overflow")?;
+        if read_u32_le(&mutated, b)? == 2 {
+            dyn_off = Some(u64_to_usize_checked(read_u64_le(&mutated, b + 8)?, "p_offset")?);
+            dyn_size = u64_to_usize_checked(read_u64_le(&mutated, b + 32)?, "p_filesz")?;
             break;
         }
     }
     let dyn_off = dyn_off.ok_or("PT_DYNAMIC not found")?;
     let mut symtab_off = None;
     for off in (0..dyn_size).step_by(16) {
-        if read_i64_le(&mutated, dyn_off + off) == 6 {
-            symtab_off = Some(read_u64_le(&mutated, dyn_off + off + 8) as usize);
+        let entry = dyn_off.checked_add(off).ok_or("E_ELF_OOB: dyn overflow")?;
+        if read_i64_le(&mutated, entry)? == 6 {
+            symtab_off = Some(u64_to_usize_checked(
+                read_u64_le(&mutated, entry + 8)?,
+                "DT_SYMTAB",
+            )?);
             break;
         }
     }
     let symtab_off = symtab_off.ok_or("DT_SYMTAB not found")?;
-    mutated[symtab_off + 24 + 4] = (1 << 4) | 10;
+    let target = symtab_off
+        .checked_add(28)
+        .ok_or("E_ELF_OOB: symtab target overflow")?;
+    let slot = mutated
+        .get_mut(target)
+        .ok_or("E_ELF_OOB: symtab target OOB")?;
+    *slot = (1 << 4) | 10;
     Ok(mutated)
 }
 
@@ -2993,5 +3239,131 @@ pub fn run_cli(repo_root: &Path, args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "unknown crypto-so subcommand '{other}' (expected: build, verify-and-smoke, iroh-hotswap, inspect-chunks)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_p2_18_manifest_path_traversal_and_symlinks_rejected() {
+        let root = make_temp_dir("noble-cryptoso-root").expect("root dir");
+        let outside = make_temp_dir("noble-cryptoso-outside").expect("outside dir");
+        let secret = outside.join("secret.lean");
+        fs::write(&secret, "def x := 1\n").unwrap();
+        let inside = root.join("ok.lean");
+        fs::write(&inside, "def x := 1\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{symlink, PermissionsExt};
+            let mode = fs::metadata(&root).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "make_temp_dir must create mode 0o700 dir");
+            symlink(&secret, root.join("escape.lean")).unwrap();
+        }
+
+        assert!(resolve_confined_manifest_path(&root, "ok.lean").is_ok());
+
+        for bad in ["", "/etc/passwd", "../secret.lean", "sub/../../secret.lean"] {
+            let err = resolve_confined_manifest_path(&root, bad).unwrap_err();
+            assert!(
+                err.contains("E_MANIFEST_PATH_TRAVERSAL"),
+                "expected E_MANIFEST_PATH_TRAVERSAL for `{bad}`, got: {err}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            let err = resolve_confined_manifest_path(&root, "escape.lean").unwrap_err();
+            assert!(
+                err.contains("E_MANIFEST_PATH_TRAVERSAL"),
+                "expected E_MANIFEST_PATH_TRAVERSAL for symlink escape, got: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn r2_p2_18_malformed_elf_rejected_without_panics() {
+        let root = make_temp_dir("noble-cryptoso-elf").expect("root dir");
+        let empty_manifest = json!({ "symbols": [] });
+
+        // 1. Truncated / OOB phoff & shoff
+        let mut elf = vec![0u8; 64];
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        write_u16_le(&mut elf, 16, 3); // ET_DYN
+        write_u16_le(&mut elf, 18, 62); // EM_X86_64
+        write_u64_le(&mut elf, 32, 0xFFFF_0000); // OOB phoff
+        write_u64_le(&mut elf, 40, 0xFFFF_0000); // OOB shoff
+        write_u16_le(&mut elf, 54, 56);
+        write_u16_le(&mut elf, 56, 4);
+        write_u16_le(&mut elf, 58, 64);
+        write_u16_le(&mut elf, 60, 3);
+        let err = verify_so_matches_lean_proofs(&root, &elf, &empty_manifest).unwrap_err();
+        assert!(err.contains("E_ELF_OOB"), "got: {err}");
+
+        // 2. Build a valid minimal ELF, then test p_align == 0, shentsize == 0, nbucket == 0
+        let built = build_elf64_shared_object(
+            &[ElfKernelInput {
+                symbol: "noble_test_fn".to_string(),
+                bytes: vec![0xc3; 16],
+                stack_bound_bytes: 0,
+            }],
+            62,
+        )
+        .expect("build valid elf");
+        let valid_elf = built.elf;
+
+        // 2a. Zero p_align on first PT_LOAD
+        let mut zero_align = valid_elf.clone();
+        let phoff = read_u64_le(&zero_align, 32).unwrap() as usize;
+        write_u64_le(&mut zero_align, phoff + 48, 0);
+        let err_align = verify_so_matches_lean_proofs(&root, &zero_align, &empty_manifest).unwrap_err();
+        assert!(err_align.contains("E_ELF_BAD_ALIGN"), "got: {err_align}");
+
+        // 2b. Zero shentsize
+        let mut zero_shent = valid_elf.clone();
+        write_u16_le(&mut zero_shent, 58, 0);
+        assert!(verify_so_matches_lean_proofs(&root, &zero_shent, &empty_manifest).is_err());
+
+        // 2c. Zero DT_HASH nbucket (must not divide by zero!)
+        let mut zero_nbucket = valid_elf.clone();
+        // Find DT_HASH offset from PT_DYNAMIC
+        let phentsize = read_u16_le(&zero_nbucket, 54).unwrap() as usize;
+        let phnum = read_u16_le(&zero_nbucket, 56).unwrap() as usize;
+        let mut dyn_off = 0usize;
+        let mut dyn_sz = 0usize;
+        for i in 0..phnum {
+            let b = phoff + i * phentsize;
+            if read_u32_le(&zero_nbucket, b).unwrap() == 2 {
+                dyn_off = read_u64_le(&zero_nbucket, b + 8).unwrap() as usize;
+                dyn_sz = read_u64_le(&zero_nbucket, b + 32).unwrap() as usize;
+            }
+        }
+        let mut hash_off = 0usize;
+        for off in (0..dyn_sz).step_by(16) {
+            if read_i64_le(&zero_nbucket, dyn_off + off).unwrap() == 4 {
+                hash_off = read_u64_le(&zero_nbucket, dyn_off + off + 8).unwrap() as usize;
+            }
+        }
+        write_u32_le(&mut zero_nbucket, hash_off, 0);
+        let sym_manifest = json!({
+            "symbols": [{
+                "name": "noble_test_fn",
+                "vaddr": 0x1000u64,
+                "size_bytes": 16,
+                "lean_proof": "ok.lean",
+                "lean_def": "chunks",
+                "lean_prog": "prog",
+                "stack_bound_bytes": 0
+            }]
+        });
+        let err_nb = verify_so_matches_lean_proofs(&root, &zero_nbucket, &sym_manifest).unwrap_err();
+        assert!(err_nb.contains("E_ELF_BAD_HASH"), "got: {err_nb}");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

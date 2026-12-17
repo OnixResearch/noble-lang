@@ -143,8 +143,23 @@ impl SpanTok {
     }
 }
 
+fn floor_char_boundary(s: &str, idx: usize) -> usize {
+    let mut clamped = idx.min(s.len());
+    while clamped > 0 && !s.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
+    clamped
+}
+
+fn safe_str_prefix(s: &str, max_bytes: usize) -> &str {
+    let end = floor_char_boundary(s, max_bytes);
+    s.get(..end).unwrap_or("")
+}
+
 fn byte_offset_to_utf16_col(line: &str, byte_idx: usize) -> u32 {
-    line[..byte_idx.min(line.len())].encode_utf16().count() as u32
+    let clamped = floor_char_boundary(line, byte_idx);
+    line.get(..clamped)
+        .map_or(0, |prefix| prefix.encode_utf16().count() as u32)
 }
 
 fn strip_comment(raw_line: &str) -> &str {
@@ -155,7 +170,7 @@ fn strip_comment(raw_line: &str) -> &str {
         if bytes[i] == b'#' {
             // Preserve content-addressed `#<hex>` references (e.g. `call #a1b2c3d4(...)`)
             // while still treating leading `# ...` or non-hash `# ...` as comments.
-            let has_code_before = !s[..i].trim().is_empty();
+            let has_code_before = !s.get(..i).unwrap_or("").trim().is_empty();
             let mut j = i + 1;
             while j < bytes.len() && bytes[j].is_ascii_hexdigit() {
                 j += 1;
@@ -168,7 +183,7 @@ fn strip_comment(raw_line: &str) -> &str {
                 i = j;
                 continue;
             }
-            return &s[..i];
+            return s.get(..i).unwrap_or("");
         }
         i += 1;
     }
@@ -183,18 +198,15 @@ fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
         let bytes = code.as_bytes();
         let mut i = 0usize;
         while i < bytes.len() {
-            let ch = bytes[i] as char;
-            if ch.is_ascii_whitespace() {
+            if bytes[i].is_ascii_whitespace() {
                 i += 1;
                 continue;
             }
-            if i + 1 < bytes.len()
-                && (&code[i..i + 2] == "->" || &code[i..i + 2] == "=>" || &code[i..i + 2] == "::")
-            {
+            if let Some(two @ (b"->" | b"=>" | b"::")) = bytes.get(i..i + 2) {
                 let start_col = byte_offset_to_utf16_col(code, i);
                 let end_col = byte_offset_to_utf16_col(code, i + 2);
                 toks.push(SpanTok {
-                    text: code[i..i + 2].to_string(),
+                    text: String::from_utf8_lossy(two).into_owned(),
                     line0,
                     start_col,
                     end_col,
@@ -202,7 +214,11 @@ fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
                 i += 2;
                 continue;
             }
-            if matches!(ch, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';') {
+            if matches!(
+                bytes[i],
+                b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';'
+            ) {
+                let ch = bytes[i] as char;
                 let start_col = byte_offset_to_utf16_col(code, i);
                 let end_col = byte_offset_to_utf16_col(code, i + 1);
                 toks.push(SpanTok {
@@ -216,25 +232,26 @@ fn tokenize_with_spans(src: &str) -> Vec<SpanTok> {
             }
             let start = i;
             while i < bytes.len() {
-                let c = bytes[i] as char;
-                if c.is_ascii_whitespace()
-                    || matches!(c, '(' | ')' | '{' | '}' | ',' | ':' | '=' | ';')
+                let b = bytes[i];
+                if b.is_ascii_whitespace()
+                    || matches!(b, b'(' | b')' | b'{' | b'}' | b',' | b':' | b'=' | b';')
                 {
                     break;
                 }
-                if i + 1 < bytes.len()
-                    && (&code[i..i + 2] == "->"
-                        || &code[i..i + 2] == "=>"
-                        || &code[i..i + 2] == "::")
-                {
+                if matches!(bytes.get(i..i + 2), Some(b"->" | b"=>" | b"::")) {
                     break;
                 }
-                i += 1;
+                let step = code
+                    .get(i..)
+                    .and_then(|rest| rest.chars().next())
+                    .map_or(1, char::len_utf8);
+                i += step;
             }
             let start_col = byte_offset_to_utf16_col(code, start);
             let end_col = byte_offset_to_utf16_col(code, i);
+            let tok_text = code.get(start..i).unwrap_or("").to_string();
             toks.push(SpanTok {
-                text: code[start..i].to_string(),
+                text: tok_text,
                 line0,
                 start_col,
                 end_col,
@@ -1602,11 +1619,16 @@ fn slice_source_range(src: &str, range: LspRange) -> String {
     let e_line = (range.end.line as usize).min(line_starts.len() - 1);
     let (sl_start, sl_end) = line_starts[s_line];
     let (el_start, el_end) = line_starts[e_line];
-    let start_byte =
-        sl_start + utf16_col_to_byte_offset(&src[sl_start..sl_end], range.start.character);
-    let end_byte = el_start + utf16_col_to_byte_offset(&src[el_start..el_end], range.end.character);
-    if start_byte <= end_byte && end_byte <= src.len() {
-        src[start_byte..end_byte].to_string()
+    let start_byte = sl_start
+        + utf16_col_to_byte_offset(src.get(sl_start..sl_end).unwrap_or(""), range.start.character);
+    let end_byte = el_start
+        + utf16_col_to_byte_offset(src.get(el_start..el_end).unwrap_or(""), range.end.character);
+    if start_byte <= end_byte
+        && end_byte <= src.len()
+        && src.is_char_boundary(start_byte)
+        && src.is_char_boundary(end_byte)
+    {
+        src.get(start_byte..end_byte).unwrap_or("").to_string()
     } else {
         String::new()
     }
@@ -1632,7 +1654,7 @@ fn format_provenance_status(
 fn format_fn_hover_markdown(uri: &str, def: &FnDefLocation) -> String {
     let (zero_alloca_str, noalias_str) =
         format_provenance_status(def.zero_alloca_verified, def.noalias_verified);
-    let short_hash = &def.alpha_blake3[..def.alpha_blake3.len().min(16)];
+    let short_hash = safe_str_prefix(&def.alpha_blake3, 16);
     format!(
         "```nssa\n{}\n```\n\n- **nickname**: `{}` (`#{}`)\n- **alpha_blake3**: `{}`\n- **defined**: `{}` line {}\n- **zero_alloca**: {}\n- **noalias provenance**: {}\n- **buffers**: {}",
         def.signature,
@@ -1834,12 +1856,34 @@ struct TempDirGuard {
 
 impl TempDirGuard {
     fn new(prefix: &str) -> Result<Self, String> {
-        let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
-        let dir = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}"));
-        std::fs::create_dir_all(&dir)
-            .map_err(|e| format!("failed creating temp dir {}: {e}", dir.display()))?;
-        Ok(Self { path: dir })
+        for _ in 0..64 {
+            let seq = TMP_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let mut h = blake3::Hasher::new();
+            h.update(&pid.to_le_bytes());
+            h.update(&seq.to_le_bytes());
+            h.update(&nanos.to_le_bytes());
+            let nonce = &h.finalize().to_hex()[..16];
+            let dir = std::env::temp_dir().join(format!("{prefix}_{pid}_{seq}_{nonce}"));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&dir) {
+                Ok(()) => return Ok(Self { path: dir }),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => {
+                    return Err(format!("failed creating private temp dir {}: {e}", dir.display()));
+                }
+            }
+        }
+        Err("exhausted retries creating private temp dir".to_string())
     }
 }
 
@@ -2152,9 +2196,14 @@ pub fn run_check_cli(args: &CheckCliArgs) -> Result<(Value, bool), String> {
 // JSON-RPC 2.0 / LSP 3.17 Transport & Server State Machine
 // ---------------------------------------------------------------------------
 
+/// Hard upper bound on LSP `Content-Length` (16 MiB) enforced before allocation to prevent OOM DoS.
+pub const MAX_LSP_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+const MAX_LSP_HEADER_LINES: usize = 64;
+
 pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_header = false;
+    let mut header_lines = 0usize;
     let mut line = String::new();
 
     loop {
@@ -2176,18 +2225,34 @@ pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, Str
             continue;
         }
         saw_any_header = true;
+        header_lines += 1;
+        if header_lines > MAX_LSP_HEADER_LINES {
+            return Err(format!(
+                "E_LSP_HEADER_LIMIT: exceeded maximum {MAX_LSP_HEADER_LINES} LSP header lines"
+            ));
+        }
         if let Some((name, val)) = trimmed.split_once(':') {
             if name.trim().eq_ignore_ascii_case("Content-Length") {
                 let len = val
                     .trim()
                     .parse::<usize>()
                     .map_err(|e| format!("invalid Content-Length `{val}`: {e}"))?;
+                if len > MAX_LSP_CONTENT_LENGTH {
+                    return Err(format!(
+                        "E_LSP_CONTENT_LENGTH_EXCEEDED: Content-Length {len} exceeds maximum {MAX_LSP_CONTENT_LENGTH} bytes"
+                    ));
+                }
                 content_length = Some(len);
             }
         }
     }
 
     let len = content_length.ok_or_else(|| "missing Content-Length header".to_string())?;
+    if len > MAX_LSP_CONTENT_LENGTH {
+        return Err(format!(
+            "E_LSP_CONTENT_LENGTH_EXCEEDED: Content-Length {len} exceeds maximum {MAX_LSP_CONTENT_LENGTH} bytes"
+        ));
+    }
     let mut body = vec![0u8; len];
     reader
         .read_exact(&mut body)
@@ -2241,7 +2306,7 @@ pub fn apply_text_edits(src: &str, edits: &[LspTextEdit]) -> String {
     let pos_to_byte = |p: LspPosition| -> usize {
         let line_idx = (p.line as usize).min(line_starts.len() - 1);
         let (ls, le) = line_starts[line_idx];
-        ls + utf16_col_to_byte_offset(&src[ls..le], p.character)
+        ls + utf16_col_to_byte_offset(src.get(ls..le).unwrap_or(""), p.character)
     };
 
     let mut byte_edits: Vec<(usize, usize, &str)> = edits
@@ -2257,9 +2322,16 @@ pub fn apply_text_edits(src: &str, edits: &[LspTextEdit]) -> String {
     byte_edits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 
     let mut out = src.to_string();
+    let mut prev_start = usize::MAX;
     for (start, end, replacement) in byte_edits {
-        if start <= end && end <= out.len() {
+        if start <= end
+            && end <= out.len()
+            && end <= prev_start
+            && out.is_char_boundary(start)
+            && out.is_char_boundary(end)
+        {
             out.replace_range(start..end, replacement);
+            prev_start = start;
         }
     }
     out
@@ -2649,7 +2721,7 @@ impl LspServer {
                                 candidates.len(),
                                 candidates
                                     .iter()
-                                    .map(|h| format!("#{}", &h[..h.len().min(12)]))
+                                    .map(|h| format!("#{}", safe_str_prefix(h, 12)))
                                     .collect::<Vec<_>>()
                                     .join(", ")
                             ),
@@ -2660,7 +2732,7 @@ impl LspServer {
                             let emitted_name = if def_uri == uri {
                                 def_loc.fn_name.clone()
                             } else if local_fn_names.contains(&def_loc.fn_name) {
-                                format!("__noble_h_{}", &full_hash[..full_hash.len().min(16)])
+                                format!("__noble_h_{}", safe_str_prefix(&full_hash, 16))
                             } else {
                                 def_loc.fn_name.clone()
                             };
@@ -2772,7 +2844,7 @@ impl LspServer {
                             if let Some((t_uri, t_loc)) = defs.first() {
                                 let t_emit =
                                     if local_fn_names.contains(&t_loc.fn_name) && t_uri != uri {
-                                        format!("__noble_h_{}", &fh[..fh.len().min(16)])
+                                        format!("__noble_h_{}", safe_str_prefix(&fh, 16))
                                     } else {
                                         t_loc.fn_name.clone()
                                     };
@@ -3147,17 +3219,15 @@ impl LspServer {
             None => return Vec::new(),
         };
         self.documents.remove(&uri);
-        if let Some(ref root) = self.root_uri {
-            if uri.starts_with(root.as_str()) {
-                if let Some(path) = uri_to_path(&uri) {
-                    if let Ok(src) = std::fs::read_to_string(&path) {
-                        self.workspace_files
-                            .insert(uri.clone(), parse_nssa_structure(&src));
-                    } else {
-                        self.workspace_files.remove(&uri);
-                    }
-                }
+        if let Ok(path) = resolve_confined_workspace_file(self.root_uri.as_deref(), &uri) {
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                self.workspace_files
+                    .insert(uri.clone(), parse_nssa_structure(&src));
+            } else {
+                self.workspace_files.remove(&uri);
             }
+        } else {
+            self.workspace_files.remove(&uri);
         }
         self.rebuild_workspace_index(None);
         vec![Self::publish_diagnostics_notification(&uri, None, &[])]
@@ -3188,7 +3258,7 @@ impl LspServer {
                     hashes.len(),
                     hashes
                         .iter()
-                        .map(|h| format!("- `#{}`", &h[..h.len().min(16)]))
+                        .map(|h| format!("- `#{}`", safe_str_prefix(h, 16)))
                         .collect::<Vec<_>>()
                         .join("\n")
                 )),
@@ -3998,7 +4068,9 @@ impl LspServer {
             ))?;
             if let Some(doc) = self.get_doc_analysis(&doc_uri) {
                 doc
-            } else if let Some(fs_path) = uri_to_path(&doc_uri) {
+            } else if uri_to_path(&doc_uri).is_some() {
+                let fs_path =
+                    resolve_confined_workspace_file(self.root_uri.as_deref(), &doc_uri)?;
                 let src = std::fs::read_to_string(&fs_path)
                     .map_err(|e| (-32602, format!("failed reading {}: {e}", fs_path.display())))?;
                 owned_analysis = Some(index_nssa_document(&src));
@@ -4045,12 +4117,18 @@ fn collect_nssa_files(
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if path.is_dir() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
             if name.starts_with('.') || name == "target" || name == "node_modules" {
                 continue;
             }
             collect_nssa_files(&path, depth + 1, max_depth, max_files, out);
-        } else if path.extension().and_then(|e| e.to_str()) == Some("nssa") {
+        } else if meta.is_file() && path.extension().and_then(|e| e.to_str()) == Some("nssa") {
             out.push(path);
         }
     }
@@ -4060,6 +4138,74 @@ fn uri_to_path(uri: &str) -> Option<PathBuf> {
     uri.strip_prefix("file://")
         .map(Path::new)
         .map(Path::to_path_buf)
+}
+
+/// Resolves a `file://` URI strictly inside the canonical workspace `root_uri`, rejecting:
+/// - uninitialized workspace roots,
+/// - any `..` (`Component::ParentDir`) traversal component,
+/// - any symlink or path resolving outside the canonical workspace root.
+fn resolve_confined_workspace_file(
+    root_uri: Option<&str>,
+    doc_uri: &str,
+) -> Result<PathBuf, (i32, String)> {
+    let root_uri = root_uri.ok_or_else(|| {
+        (
+            -32602,
+            "E_LSP_PATH_OUTSIDE_WORKSPACE: no workspace root initialized".to_string(),
+        )
+    })?;
+    let root_path = uri_to_path(root_uri).ok_or_else(|| {
+        (
+            -32602,
+            format!("E_LSP_PATH_OUTSIDE_WORKSPACE: invalid workspace root URI `{root_uri}`"),
+        )
+    })?;
+    let canon_root = std::fs::canonicalize(&root_path).map_err(|e| {
+        (
+            -32602,
+            format!(
+                "E_LSP_PATH_OUTSIDE_WORKSPACE: cannot canonicalize workspace root `{}`: {e}",
+                root_path.display()
+            ),
+        )
+    })?;
+    let raw_path = uri_to_path(doc_uri).ok_or_else(|| {
+        (
+            -32602,
+            format!("E_LSP_PATH_OUTSIDE_WORKSPACE: non-file URI `{doc_uri}`"),
+        )
+    })?;
+    if raw_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err((
+            -32602,
+            format!(
+                "E_LSP_PATH_OUTSIDE_WORKSPACE: parent-directory traversal `..` forbidden in `{doc_uri}`"
+            ),
+        ));
+    }
+    let canon_target = std::fs::canonicalize(&raw_path).map_err(|e| {
+        (
+            -32602,
+            format!(
+                "E_LSP_PATH_OUTSIDE_WORKSPACE: failed canonicalizing `{}`: {e}",
+                raw_path.display()
+            ),
+        )
+    })?;
+    if !canon_target.starts_with(&canon_root) {
+        return Err((
+            -32602,
+            format!(
+                "E_LSP_PATH_OUTSIDE_WORKSPACE: `{}` escapes workspace root `{}`",
+                doc_uri,
+                canon_root.display()
+            ),
+        ));
+    }
+    Ok(canon_target)
 }
 
 fn extract_text_doc_position(params: &Value) -> Option<(String, LspPosition)> {
@@ -4945,5 +5091,145 @@ fn run_all(%u: i64, %v: i64) -> i64 {{
         );
         assert_eq!(def_out[0]["result"]["range"]["start"]["line"], 0);
         assert_eq!(def_out[0]["result"]["range"]["start"]["character"], 3);
+    }
+
+    #[test]
+    fn r2_p1_23_lsp_rejects_oversized_content_length_before_allocating() {
+        let oversized = format!(
+            "Content-Length: {}\r\n\r\n{{}}",
+            MAX_LSP_CONTENT_LENGTH + 1
+        );
+        let mut reader = std::io::BufReader::new(oversized.as_bytes());
+        let err = read_lsp_message(&mut reader).unwrap_err();
+        assert!(
+            err.contains("E_LSP_CONTENT_LENGTH_EXCEEDED"),
+            "expected E_LSP_CONTENT_LENGTH_EXCEEDED, got: {err}"
+        );
+
+        let huge = "Content-Length: 999999999999\r\n\r\n";
+        let mut reader2 = std::io::BufReader::new(huge.as_bytes());
+        let err2 = read_lsp_message(&mut reader2).unwrap_err();
+        assert!(
+            err2.contains("E_LSP_CONTENT_LENGTH_EXCEEDED"),
+            "expected E_LSP_CONTENT_LENGTH_EXCEEDED, got: {err2}"
+        );
+    }
+
+    #[test]
+    fn r2_p1_23_lsp_confines_verify_alive2_uri_and_ignores_symlinks() {
+        let ws = TempDirGuard::new("noble_lsp_ws").expect("ws dir");
+        let outside = TempDirGuard::new("noble_lsp_outside").expect("outside dir");
+        let secret_file = outside.path.join("secret.nssa");
+        std::fs::write(&secret_file, "fn secret(%x: i64) -> i64 {\n  ret %x\n}\n").unwrap();
+
+        let inside_file = ws.path.join("inside.nssa");
+        std::fs::write(&inside_file, "fn ok(%x: i64) -> i64 {\n  ret %x\n}\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&secret_file, ws.path.join("escape_file.nssa")).unwrap();
+            symlink(&outside.path, ws.path.join("escape_dir")).unwrap();
+        }
+
+        // 1. collect_nssa_files MUST NOT follow symlinks (neither file nor dir symlinks).
+        let mut collected = Vec::new();
+        collect_nssa_files(&ws.path, 0, 4, 100, &mut collected);
+        assert_eq!(collected.len(), 1, "expected only inside.nssa, got: {collected:?}");
+        assert_eq!(collected[0], inside_file);
+
+        // 2. resolve_confined_workspace_file rejects `..`, absolute outside, symlink escape, and missing root.
+        let root_uri = format!("file://{}", ws.path.display());
+        let inside_uri = format!("file://{}", inside_file.display());
+        assert!(resolve_confined_workspace_file(Some(&root_uri), &inside_uri).is_ok());
+
+        let dotdot_uri = format!("file://{}/../secret.nssa", ws.path.display());
+        let err_dd = resolve_confined_workspace_file(Some(&root_uri), &dotdot_uri).unwrap_err();
+        assert!(err_dd.1.contains("E_LSP_PATH_OUTSIDE_WORKSPACE"));
+
+        let outside_uri = format!("file://{}", secret_file.display());
+        let err_out = resolve_confined_workspace_file(Some(&root_uri), &outside_uri).unwrap_err();
+        assert!(err_out.1.contains("E_LSP_PATH_OUTSIDE_WORKSPACE"));
+
+        let err_noroot = resolve_confined_workspace_file(None, &inside_uri).unwrap_err();
+        assert!(err_noroot.1.contains("E_LSP_PATH_OUTSIDE_WORKSPACE"));
+
+        #[cfg(unix)]
+        {
+            let sym_uri = format!("file://{}/escape_file.nssa", ws.path.display());
+            let err_sym = resolve_confined_workspace_file(Some(&root_uri), &sym_uri).unwrap_err();
+            assert!(err_sym.1.contains("E_LSP_PATH_OUTSIDE_WORKSPACE"));
+
+            // Also verify through LspServer::handle_message for `noble.verifyAlive2`.
+            let mut server = LspServer::new();
+            let _ = server.handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": { "rootUri": root_uri }
+            }));
+            let (resp_sym, _) = server.handle_message(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "workspace/executeCommand",
+                "params": {
+                    "command": "noble.verifyAlive2",
+                    "arguments": [{ "uri": sym_uri }]
+                }
+            }));
+            assert!(
+                resp_sym[0]["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("E_LSP_PATH_OUTSIDE_WORKSPACE"),
+                "expected E_LSP_PATH_OUTSIDE_WORKSPACE, got: {}",
+                resp_sym[0]
+            );
+        }
+
+        // Verify TempDirGuard sets private 0o700 permissions on Unix.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&ws.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "TempDirGuard must be mode 0o700");
+        }
+    }
+
+    #[test]
+    fn r2_p1_23_utf8_multibyte_tokenizing_and_text_edits_never_panic() {
+        let src = "fn f_éλ🦀(%x: i64) -> i64 {\n  // comment café → 🦀\n  %y = i64.add %x, 1\n  ret %y\n}\n";
+        let toks = tokenize_with_spans(src);
+        assert!(toks.iter().any(|t| t.text == "f_éλ🦀"));
+        assert!(toks.iter().any(|t| t.text == "->"));
+
+        // Non-char-boundary byte offsets must floor safely instead of panicking.
+        // "é" (2B, 1 UTF-16), "λ" (2B, 1 UTF-16), "🦀" (4B, 2 UTF-16).
+        assert_eq!(byte_offset_to_utf16_col("éλ🦀", 1), 0);
+        assert_eq!(byte_offset_to_utf16_col("éλ🦀", 3), 1);
+        assert_eq!(byte_offset_to_utf16_col("éλ🦀", 5), 2);
+        assert_eq!(safe_str_prefix("éλ🦀", 1), "");
+        assert_eq!(safe_str_prefix("éλ🦀", 3), "é");
+        assert_eq!(safe_str_prefix("éλ🦀", 5), "éλ");
+
+        // Overlapping / emoji edits must not panic.
+        let edits = vec![
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition { line: 0, character: 3 },
+                    end: LspPosition { line: 0, character: 9 },
+                },
+                new_text: "g_ok".to_string(),
+            },
+            LspTextEdit {
+                range: LspRange {
+                    start: LspPosition { line: 0, character: 5 },
+                    end: LspPosition { line: 0, character: 10 },
+                },
+                new_text: "overlap".to_string(),
+            },
+        ];
+        let edited = apply_text_edits(src, &edits);
+        assert!(edited.contains("fn "));
     }
 }

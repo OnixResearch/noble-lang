@@ -23,6 +23,7 @@ pub const PQ_LMS_PARAMETERS: &str = "LMS_SHAKE_M32_H5+LMOTS_SHAKE_N32_W8";
 pub const SHIP_LMS_SIGNING_DOMAIN: &str = "noble-ship-impl-cert-lms/v1";
 pub const E_SHIP_BAD_SIGNATURE: &str = "E_SHIP_BAD_SIGNATURE";
 pub const E_SHIP_CLASSICAL_SIG_FORBIDDEN: &str = "E_SHIP_CLASSICAL_SIG_FORBIDDEN";
+pub const E_SHIP_UNTRUSTED_PUBKEY: &str = "E_SHIP_UNTRUSTED_PUBKEY";
 
 const FORBIDDEN_CLASSICAL_PREFIXES: &[&str] = &[
     "ed25519", "ed448", "rsa", "rs256", "rs384", "rs512", "ps256", "ps384", "ps512", "ecdsa",
@@ -83,7 +84,10 @@ pub fn sign_ship_impl_cert(
     })
 }
 
-pub fn verify_signed_ship_impl_cert(cert: &SignedShipImplCert) -> Result<String, String> {
+pub fn verify_signed_ship_impl_cert(
+    cert: &SignedShipImplCert,
+    trusted_pubkeys_hex: &[&str],
+) -> Result<String, String> {
     if is_forbidden_classical_algorithm(&cert.signature_algorithm) {
         return Err(format!(
             "{E_SHIP_CLASSICAL_SIG_FORBIDDEN}: classical algorithm '{}' is forbidden; require {PQ_SIGNATURE_ALGORITHM}",
@@ -96,6 +100,30 @@ pub fn verify_signed_ship_impl_cert(cert: &SignedShipImplCert) -> Result<String,
             cert.signature_algorithm
         ));
     }
+    if trusted_pubkeys_hex.is_empty() {
+        return Err(format!(
+            "{E_SHIP_UNTRUSTED_PUBKEY}: caller must supply at least one pinned trusted LMS public key"
+        ));
+    }
+    let pk_bytes = decode_hex(&cert.pubkey_hex)
+        .map_err(|_| format!("{E_SHIP_BAD_SIGNATURE}: invalid pubkey_hex"))?;
+    let mut matched_trusted_pk: Option<LmsPublicKey> = None;
+    for trusted_hex in trusted_pubkeys_hex {
+        let trusted_bytes = decode_hex(trusted_hex.trim())
+            .map_err(|_| format!("{E_SHIP_UNTRUSTED_PUBKEY}: invalid trusted pubkey_hex"))?;
+        let trusted_pk = LmsPublicKey::from_bytes(&trusted_bytes).map_err(|e| {
+            format!("{E_SHIP_UNTRUSTED_PUBKEY}: invalid trusted LMS public key: {e:?}")
+        })?;
+        if trusted_bytes == pk_bytes {
+            matched_trusted_pk = Some(trusted_pk);
+        }
+    }
+    let pk = matched_trusted_pk.ok_or_else(|| {
+        format!(
+            "{E_SHIP_UNTRUSTED_PUBKEY}: certificate pubkey_hex does not match any caller-pinned trusted public key"
+        )
+    })?;
+
     let canon = canonicalize_serde_value(&cert.payload)
         .map_err(|e| format!("{E_SHIP_BAD_SIGNATURE}: canonicalization failed: {e}"))?;
     let computed_b3 = blake3_hex(canon.as_str().as_bytes());
@@ -106,12 +134,8 @@ pub fn verify_signed_ship_impl_cert(cert: &SignedShipImplCert) -> Result<String,
         ));
     }
     let msg = build_impl_cert_signing_message(&cert.payload_blake3)?;
-    let pk_bytes = decode_hex(&cert.pubkey_hex)
-        .map_err(|_| format!("{E_SHIP_BAD_SIGNATURE}: invalid pubkey_hex"))?;
     let sig_bytes = decode_hex(&cert.signature_hex)
         .map_err(|_| format!("{E_SHIP_BAD_SIGNATURE}: invalid signature_hex"))?;
-    let pk = LmsPublicKey::from_bytes(&pk_bytes)
-        .map_err(|e| format!("{E_SHIP_BAD_SIGNATURE}: invalid LMS public key: {e:?}"))?;
     let sig = LmsSignature::from_bytes(&sig_bytes)
         .map_err(|e| format!("{E_SHIP_BAD_SIGNATURE}: invalid LMS signature: {e:?}"))?;
     verify_lms_signature(&pk, &sig, &msg)
@@ -122,7 +146,7 @@ pub fn verify_signed_ship_impl_cert(cert: &SignedShipImplCert) -> Result<String,
 pub fn run_ship_cli(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(
-            "Usage: noble-workflow-tools ship <verify-cert --in CERT.json | sign-demo --in PAYLOAD.json [--leaf 0]>"
+            "Usage: noble-workflow-tools ship <verify-cert --in CERT.json (--trusted-pubkey HEX | --trusted-pubkey-file FILE) | sign-demo --in PAYLOAD.json [--leaf 0]>"
                 .to_string(),
         );
     }
@@ -135,9 +159,32 @@ pub fn run_ship_cli(args: &[String]) -> Result<(), String> {
 
     match args[0].as_str() {
         "verify-cert" => {
+            let mut trusted_owned: Vec<String> = Vec::new();
+            if let Some(pk_hex) = parsed.get("trusted-pubkey") {
+                for entry in pk_hex.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    trusted_owned.push(entry.to_string());
+                }
+            }
+            if let Some(pk_file) = parsed.get("trusted-pubkey-file") {
+                let raw_keys = fs::read_to_string(pk_file)
+                    .map_err(|e| format!("Failed reading trusted pubkey file {pk_file}: {e}"))?;
+                for line in raw_keys
+                    .lines()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && !s.starts_with('#'))
+                {
+                    trusted_owned.push(line.to_string());
+                }
+            }
+            if trusted_owned.is_empty() {
+                return Err(format!(
+                    "{E_SHIP_UNTRUSTED_PUBKEY}: verify-cert requires --trusted-pubkey <HEX> or --trusted-pubkey-file <FILE>"
+                ));
+            }
+            let trusted_refs: Vec<&str> = trusted_owned.iter().map(String::as_str).collect();
             let cert: SignedShipImplCert =
                 serde_json::from_str(&raw).map_err(|e| format!("Invalid cert JSON: {e}"))?;
-            let digest = verify_signed_ship_impl_cert(&cert)?;
+            let digest = verify_signed_ship_impl_cert(&cert, &trusted_refs)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({

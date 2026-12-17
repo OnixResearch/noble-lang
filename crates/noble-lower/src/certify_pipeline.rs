@@ -1,6 +1,57 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static CERTIFY_PIPELINE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn create_private_certify_temp_dir(prefix: &str) -> Result<PathBuf, String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = CERTIFY_PIPELINE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let nonce = &h.finalize().to_hex()[..16];
+        let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}-{nonce}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(format!(
+                    "failed creating private temp dir `{}`: {e}",
+                    dir.display()
+                ));
+            }
+        }
+    }
+    Err("exhausted retries creating private temp dir".to_string())
+}
+
+fn resolve_cargo_target_dir(workspace: Option<&Path>) -> String {
+    if let Ok(v) = std::env::var("CARGO_TARGET_DIR") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    workspace
+        .map(|w| w.join("target"))
+        .unwrap_or_else(|| PathBuf::from("target"))
+        .to_string_lossy()
+        .into_owned()
+}
 
 use noble_research::certify::{
     build_f32_cache_domain, env_or, mlir_to_llvm_ir, run_cmd_capture, run_lean_proof_check,
@@ -32,7 +83,7 @@ pub fn run_certify_kernel(args: &CertifyArgs) -> Result<serde_json::Value, Strin
         .map_err(|e| format!("failed reading `{}`: {e}", args.ngraph_path.display()))?;
     let graph = parse_ngraph(&ngraph_src)?;
 
-    let target_dir = env_or("CARGO_TARGET_DIR", "/home/brittonr/.cargo-target");
+    let target_dir = resolve_cargo_target_dir(Some(&args.workspace));
     let codebase_bin = env_or(
         "NOBLE_CODEBASE_BIN",
         &format!("{target_dir}/release/noble-codebase"),
@@ -112,12 +163,7 @@ pub fn run_certify_kernel(args: &CertifyArgs) -> Result<serde_json::Value, Strin
             get_args.push("--export-dir");
             get_args.push(&exp_str_owned);
         } else if f32_domain.is_some() {
-            let pid = std::process::id();
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let vdir = std::env::temp_dir().join(format!("noble-cert-hitcheck-{pid}-{nanos}"));
+            let vdir = create_private_certify_temp_dir("noble-cert-hitcheck")?;
             exp_str_owned = vdir.to_string_lossy().to_string();
             temp_verify_dir = Some(vdir);
             get_args.push("--export-dir");
@@ -195,13 +241,7 @@ pub fn run_certify_kernel(args: &CertifyArgs) -> Result<serde_json::Value, Strin
     }
 
     // 3. Cache miss or invalidation: run full multi-target compilation + formal certification!
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dir = std::env::temp_dir().join(format!("noble-certify-{pid}-{nanos}"));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let tmp_dir = create_private_certify_temp_dir("noble-certify")?;
 
     let result = (|| -> Result<serde_json::Value, String> {
         let mlir = emit_mlir(&graph)?;
@@ -773,7 +813,7 @@ pub fn run_unified_certify(args: &CertifyArgs) -> Result<serde_json::Value, Stri
         return Err("unified-certify requires an ngraph-i64/0 kernel".to_string());
     }
 
-    let target_dir = env_or("CARGO_TARGET_DIR", "/home/brittonr/.cargo-target");
+    let target_dir = resolve_cargo_target_dir(Some(&args.workspace));
     let worker_bin = env_or(
         "NOBLE_EGGLOG_WORKER",
         &format!("{target_dir}/release/noble-egglog-worker"),
@@ -803,12 +843,7 @@ pub fn run_unified_certify(args: &CertifyArgs) -> Result<serde_json::Value, Stri
         "/nix/store/cmd2szycwm1v9y3fd5qb9xbyzzjcq18a-compiler-lab-alive2-llvm21-913e1556032ee70a9ebf147b5a0c7e10086b7490/bin/alive-tv",
     );
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "noble-unified-{}-{}",
-        std::process::id(),
-        t0.elapsed().as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let tmp_dir = create_private_certify_temp_dir("noble-unified")?;
 
     let result = (|| -> Result<serde_json::Value, String> {
         // Pillar 1: Run `noble-egglog-worker` e-graph saturation (`ngraph-opt`)
@@ -1155,7 +1190,7 @@ pub struct BuildNativeArgs {
 /// executables AND Apple M4 `arm64-apple-darwin` Mach-O `.o` binaries!
 pub fn run_build_native(args: &BuildNativeArgs) -> Result<serde_json::Value, String> {
     let t0 = Instant::now();
-    let target_dir = env_or("CARGO_TARGET_DIR", "/home/brittonr/.cargo-target");
+    let target_dir = resolve_cargo_target_dir(Some(&args.workspace));
     let llvm21_bin_dir = env_or(
         "NOBLE_LLVM21_BIN_DIR",
         "/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin",
@@ -1328,7 +1363,7 @@ static int64_t noble_parse_i64(const char* s) {{\n\
         v = v * 10u + (uint64_t)(*s - '0');\n\
         ++s;\n\
     }}\n\
-    return neg ? -(int64_t)v : (int64_t)v;\n\
+    return neg ? (int64_t)(0ULL - v) : (int64_t)v;\n\
 }}\n\
 static void noble_print_i64(int64_t x) {{\n\
     char buf[32];\n\
@@ -1514,5 +1549,25 @@ int main(int argc, char** argv) {{\n{parse_lines}  {ret_c} res = {}({});\n{print
         "no_libc_exe_blake3": no_libc_exe_blake3,
         "elapsed_ms": t0.elapsed().as_millis() as u64,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_p2_22_and_p3_9_private_temp_dir_and_no_hardcoded_home_target() {
+        let dir = create_private_certify_temp_dir("noble-certify-unit").expect("private temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "temp dir must be private 0o700");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let fallback = resolve_cargo_target_dir(Some(Path::new("/tmp/ws_example")));
+        assert!(!fallback.contains("/home/brittonr/.cargo-target"));
+    }
 }
 
