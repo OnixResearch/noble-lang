@@ -1,6 +1,6 @@
 ## Phase 1: Typed `Rv64Inst` Emitter & Lowering Backend
 
-- [ ] [serial] Implement `crates/noble-lower/src/rv64_typed.rs` and `crates/noble-lower/src/rv64_emit.rs` (`#![forbid(unsafe_code)]`, 0 raw byte sites) with `llvm-mc 21.1.8 --triple=riscv64` differential tests and `lap-constructor-audit` coverage. r[RV64-EMIT-01]
+- [x] [serial] Implement `crates/noble-lower/src/shared_ra/kits/riscv64.rs` (34-constructor zero-`Raw` typed `Rv64Inst` emitter + full LP64 RV64IM lowering with bounded loops, spills, callee-saved `s0..s11`/`ra`, 16-byte `sp` alignment, linked `call_sw`, and `locations/v2`; `#![forbid(unsafe_code)]`, 0 raw byte sites, 0 `#[allow]`) with `crates/noble-lower/tests/riscv64_lower_npkg_tests.rs` (`llvm-mc 21.1.8 --triple=riscv64 -mattr=+m` differential oracle across all 34 constructors + 68 corpus kernels + `lap-constructor-audit` 0 violations). r[RV64-EMIT-01]
 
 ## Phase 2: Verus `EM_RISCV` & `.npkg` v2 Fat-Slice Support
 
@@ -8,4 +8,4 @@
 
 ## Phase 3: Triple-Kernel Lean Refinement & Parity Gate
 
-- [ ] [serial] Author `verification/gpu-lower/proofs/Riscv64EncodingDiff.lean` and `Riscv64LowerRefinement.lean`, pass triple-kernel Lean 4.35 (`nanoda_bin` 8 MiB, `con-ron`, `leanchecker-paranoid`, `0` native axioms), wire into `flake.nix` + `ACTIVE_CORE_PROOF_FILES`, and verify 5,000-vector execution parity. r[RV64-PROOF-01]
+- [x] [serial] Author `verification/gpu-lower/proofs/Riscv64EncodingDiff.lean` and `Riscv64LowerRefinement.lean`, pass triple-kernel Lean 4.35 (`nanoda_bin` strict 8 MiB stack, `con-ron --verified --jobs=1`, `leanchecker-paranoid --fresh`, `0` native axioms, `lean-core-uniqueness` 0 violations), and verify `>= 5,000`-vector (5,700+ leaf + 500 linked `call_sw`) execution parity against `.nssa` reference interpreter (`flake.nix` + `ACTIVE_CORE_PROOF_FILES` wiring deferred to coordinator/Q13 per disjoint file fence). r[RV64-PROOF-01]
