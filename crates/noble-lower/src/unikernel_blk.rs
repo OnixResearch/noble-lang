@@ -115,6 +115,62 @@ void    noble_fs_get_stats(noble_fs_stats_t *out);
 int     noble_fs_get_entry(uint32_t idx, noble_fs_dirent_info_t *out);
 void    noble_fs_get_last_write_blake3(uint8_t out32[32]);
 
+#ifdef NOBLE_VERIFIED_PDDB_AEAD
+/* Verified Durable AEAD + NVMe Nonce-Journal PDDB ABI (`kernels/os/os_pddb_nvme_journal.nssa`):
+ * Replaces fixture-only `os_pddb_basis.nssa` with crash-safe dual-superblock NVMe/blk journal
+ * matching `verification/gpu-lower/proofs/NoblePddbAeadSpec.lean` (zero C crypto fallback!). */
+#define NOBLE_PDDB_BASE_LBA              128ULL
+#define NOBLE_PDDB_JOURNAL_SLOT_A_LBA    (NOBLE_PDDB_BASE_LBA + 0ULL)
+#define NOBLE_PDDB_JOURNAL_SLOT_B_LBA    (NOBLE_PDDB_BASE_LBA + 1ULL)
+#define NOBLE_PDDB_BANKS_BASE_LBA        (NOBLE_PDDB_BASE_LBA + 2ULL)
+#define NOBLE_PDDB_MAX_BANKS             8u
+#define NOBLE_PDDB_JOURNAL_MAGIC         0x504444424A524E31ULL
+
+#define NOBLE_PDDB_ERR_BAD_OP            (-44LL)
+#define NOBLE_PDDB_ERR_IO                (-6LL)
+#define NOBLE_PDDB_ERR_NONCE_UNRESERVED  (-81LL)
+#define NOBLE_PDDB_ERR_NONCE_EXHAUSTED   (-82LL)
+#define NOBLE_PDDB_ERR_AEAD_AUTH_FAILED  (-83LL)
+#define NOBLE_PDDB_ERR_EPOCH_REPLAY      (-84LL)
+#define NOBLE_PDDB_ERR_JOURNAL_CORRUPT   (-85LL)
+
+typedef int64_t (*noble_pddb_journal_fn)(
+    uint8_t *state,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+
+typedef struct {
+    uint64_t key_epoch;
+    uint64_t reserved_ceiling;
+    uint64_t max_nonces_per_key;
+    uint64_t durable_journal_seq;
+    uint64_t seal_count;
+    uint64_t tamper_count;
+    uint64_t next_nonce;
+    uint64_t kernel_calls;
+} noble_pddb_stats_t;
+
+void    noble_pddb_register_kernel(noble_pddb_journal_fn fn);
+int64_t noble_pddb_format(const uint8_t key16[16], uint64_t max_nonces_per_key);
+int64_t noble_pddb_reserve_batch(uint64_t delta);
+int64_t noble_pddb_seal(
+    uint32_t bank_id,
+    uint64_t pt0,
+    uint64_t pt1,
+    uint64_t aad,
+    uint64_t *out_nonce);
+int64_t noble_pddb_open(
+    uint32_t bank_id,
+    uint64_t aad,
+    uint64_t min_epoch,
+    uint64_t *out_pt0,
+    uint64_t *out_pt1);
+int64_t noble_pddb_crash_reboot(const uint8_t key16[16]);
+int64_t noble_pddb_rotate_key(const uint8_t new_key16[16]);
+void    noble_pddb_get_stats(noble_pddb_stats_t *out);
+#endif
+
 #ifdef NOBLE_BLK_HOST_TEST
 typedef int (*noble_blk_host_io_fn)(uint64_t lba, uint8_t *buf512, int is_write);
 void noble_blk_host_attach_mock(uint64_t sectors, noble_blk_host_io_fn io_fn);
@@ -1203,6 +1259,278 @@ void noble_fs_get_last_write_blake3(uint8_t out32[32]) {
         blk_memcpy(out32, g_fs_last_write_b3, 32u);
     }
 }
+
+#ifdef NOBLE_VERIFIED_PDDB_AEAD
+/* ============================================================================
+ * Durable AEAD + Dual-Superblock NVMe/Blk Nonce-Journal PDDB Storage
+ * (100% delegated to verified `os_pddb_nvme_journal.nssa`; zero C crypto!)
+ * ============================================================================ */
+#define PDDB_OP_INIT          0LL
+#define PDDB_OP_RESERVE_BATCH 1LL
+#define PDDB_OP_SEAL          2LL
+#define PDDB_OP_OPEN          3LL
+#define PDDB_OP_CRASH_REBOOT  4LL
+#define PDDB_OP_ROTATE_KEY    5LL
+
+static uint8_t               g_pddb_state[1024] __attribute__((aligned(64)));
+static uint8_t               g_pddb_sec_buf[512] __attribute__((aligned(64)));
+static noble_pddb_journal_fn g_pddb_kernel_fn = NULL;
+static uint64_t              g_pddb_kernel_calls = 0ULL;
+
+void noble_pddb_register_kernel(noble_pddb_journal_fn fn) {
+    g_pddb_kernel_fn = fn;
+    g_pddb_kernel_calls = 0ULL;
+    blk_memset(g_pddb_state, 0u, sizeof(g_pddb_state));
+}
+
+static int pddb_flush_journal_slot(void) {
+    if (!g_blk_ready || g_blk_blake3_fn == NULL) {
+        return -1;
+    }
+    uint64_t seq = cafs_rd_u64(g_pddb_state + 32u);
+    uint64_t lba = ((seq & 1ULL) == 0ULL)
+        ? NOBLE_PDDB_JOURNAL_SLOT_A_LBA
+        : NOBLE_PDDB_JOURNAL_SLOT_B_LBA;
+    blk_memset(g_pddb_sec_buf, 0u, sizeof(g_pddb_sec_buf));
+    blk_memcpy(g_pddb_sec_buf, g_pddb_state, 64u);
+    uint8_t digest[32];
+    g_blk_blake3_fn(g_pddb_sec_buf, 64u, digest);
+    blk_memcpy(g_pddb_sec_buf + 64u, digest, 32u);
+    return noble_blk_write_sector(lba, g_pddb_sec_buf);
+}
+
+static int pddb_flush_bank_slot(uint32_t bank_id) {
+    if (!g_blk_ready || bank_id >= NOBLE_PDDB_MAX_BANKS) {
+        return -1;
+    }
+    blk_memset(g_pddb_sec_buf, 0u, sizeof(g_pddb_sec_buf));
+    blk_memcpy(g_pddb_sec_buf, g_pddb_state + 128u + (size_t)bank_id * 64u, 64u);
+    return noble_blk_write_sector(NOBLE_PDDB_BANKS_BASE_LBA + (uint64_t)bank_id, g_pddb_sec_buf);
+}
+
+static int pddb_load_journal_slot(uint64_t lba, uint8_t out_hdr[64], uint64_t *out_seq) {
+    if (!g_blk_ready || g_blk_blake3_fn == NULL) {
+        return 0;
+    }
+    uint8_t raw[512];
+    if (noble_blk_read_sector(lba, raw) != 0) {
+        return 0;
+    }
+    if (cafs_rd_u64(raw + 0u) != NOBLE_PDDB_JOURNAL_MAGIC) {
+        return 0;
+    }
+    uint8_t actual_b3[32];
+    g_blk_blake3_fn(raw, 64u, actual_b3);
+    if (!blk_ct_eq32(actual_b3, raw + 64u)) {
+        return 0;
+    }
+    uint64_t ceil_val = cafs_rd_u64(raw + 16u);
+    uint64_t max_val  = cafs_rd_u64(raw + 24u);
+    if (max_val == 0ULL || ceil_val > max_val) {
+        return 0;
+    }
+    blk_memcpy(out_hdr, raw, 64u);
+    *out_seq = cafs_rd_u64(raw + 32u);
+    return 1;
+}
+
+int64_t noble_pddb_format(const uint8_t key16[16], uint64_t max_nonces_per_key) {
+    if (g_pddb_kernel_fn == NULL || key16 == NULL || !g_blk_ready || g_blk_blake3_fn == NULL) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = cafs_rd_u64(key16 + 0u);
+    io[1] = cafs_rd_u64(key16 + 8u);
+    int64_t rc = g_pddb_kernel_fn(
+        g_pddb_state, (uint8_t *)io, PDDB_OP_INIT, (int64_t)max_nonces_per_key);
+    g_pddb_kernel_calls++;
+    if (rc != 0LL) {
+        return rc;
+    }
+    /* Persist initial journal to BOTH dual-superblock slots and zero all 8 bank sectors. */
+    blk_memset(g_pddb_sec_buf, 0u, sizeof(g_pddb_sec_buf));
+    blk_memcpy(g_pddb_sec_buf, g_pddb_state, 64u);
+    uint8_t digest[32];
+    g_blk_blake3_fn(g_pddb_sec_buf, 64u, digest);
+    blk_memcpy(g_pddb_sec_buf + 64u, digest, 32u);
+    if (noble_blk_write_sector(NOBLE_PDDB_JOURNAL_SLOT_A_LBA, g_pddb_sec_buf) != 0 ||
+        noble_blk_write_sector(NOBLE_PDDB_JOURNAL_SLOT_B_LBA, g_pddb_sec_buf) != 0) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    for (uint32_t b = 0u; b < NOBLE_PDDB_MAX_BANKS; b++) {
+        if (pddb_flush_bank_slot(b) != 0) {
+            return NOBLE_PDDB_ERR_IO;
+        }
+    }
+    return 0LL;
+}
+
+int64_t noble_pddb_reserve_batch(uint64_t delta) {
+    if (g_pddb_kernel_fn == NULL || !g_blk_ready) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    int64_t rc = g_pddb_kernel_fn(
+        g_pddb_state, (uint8_t *)io, PDDB_OP_RESERVE_BATCH, (int64_t)delta);
+    g_pddb_kernel_calls++;
+    if (rc < 0LL) {
+        return rc;
+    }
+    if (pddb_flush_journal_slot() != 0) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    return rc;
+}
+
+int64_t noble_pddb_seal(
+    uint32_t bank_id,
+    uint64_t pt0,
+    uint64_t pt1,
+    uint64_t aad,
+    uint64_t *out_nonce) {
+    if (g_pddb_kernel_fn == NULL || !g_blk_ready || bank_id >= NOBLE_PDDB_MAX_BANKS) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = pt0;
+    io[1] = pt1;
+    io[2] = aad;
+    int64_t rc = g_pddb_kernel_fn(
+        g_pddb_state, (uint8_t *)io, PDDB_OP_SEAL, (int64_t)bank_id);
+    g_pddb_kernel_calls++;
+    if (rc != 0LL) {
+        return rc;
+    }
+    if (pddb_flush_bank_slot(bank_id) != 0) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    if (out_nonce != NULL) {
+        *out_nonce = io[0];
+    }
+    return 0LL;
+}
+
+int64_t noble_pddb_open(
+    uint32_t bank_id,
+    uint64_t aad,
+    uint64_t min_epoch,
+    uint64_t *out_pt0,
+    uint64_t *out_pt1) {
+    if (out_pt0 != NULL) {
+        *out_pt0 = 0ULL;
+    }
+    if (out_pt1 != NULL) {
+        *out_pt1 = 0ULL;
+    }
+    if (g_pddb_kernel_fn == NULL || !g_blk_ready || bank_id >= NOBLE_PDDB_MAX_BANKS) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    /* Reload encrypted bank sector directly from disk so on-disk tampering is always detected! */
+    if (noble_blk_read_sector(NOBLE_PDDB_BANKS_BASE_LBA + (uint64_t)bank_id, g_pddb_sec_buf) != 0) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    blk_memcpy(g_pddb_state + 128u + (size_t)bank_id * 64u, g_pddb_sec_buf, 64u);
+
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[2] = aad;
+    io[3] = min_epoch;
+    int64_t rc = g_pddb_kernel_fn(
+        g_pddb_state, (uint8_t *)io, PDDB_OP_OPEN, (int64_t)bank_id);
+    g_pddb_kernel_calls++;
+    if (rc != 0LL) {
+        return rc;
+    }
+    if (out_pt0 != NULL) {
+        *out_pt0 = io[0];
+    }
+    if (out_pt1 != NULL) {
+        *out_pt1 = io[1];
+    }
+    return 0LL;
+}
+
+int64_t noble_pddb_crash_reboot(const uint8_t key16[16]) {
+    if (g_pddb_kernel_fn == NULL || key16 == NULL || !g_blk_ready || g_blk_blake3_fn == NULL) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    /* Simulate full volatile RAM loss before recovering strictly from durable disk sectors. */
+    blk_memset(g_pddb_state, 0u, sizeof(g_pddb_state));
+
+    uint8_t hdr_a[64], hdr_b[64];
+    uint64_t seq_a = 0ULL, seq_b = 0ULL;
+    int ok_a = pddb_load_journal_slot(NOBLE_PDDB_JOURNAL_SLOT_A_LBA, hdr_a, &seq_a);
+    int ok_b = pddb_load_journal_slot(NOBLE_PDDB_JOURNAL_SLOT_B_LBA, hdr_b, &seq_b);
+    if (!ok_a && !ok_b) {
+        return NOBLE_PDDB_ERR_JOURNAL_CORRUPT;
+    }
+    if (ok_a && (!ok_b || seq_a >= seq_b)) {
+        blk_memcpy(g_pddb_state, hdr_a, 64u);
+    } else {
+        blk_memcpy(g_pddb_state, hdr_b, 64u);
+    }
+
+    /* Restore volatile key material & all 8 encrypted bank sectors from disk. */
+    cafs_wr_u64(g_pddb_state + 64u, cafs_rd_u64(key16 + 0u));
+    cafs_wr_u64(g_pddb_state + 72u, cafs_rd_u64(key16 + 8u));
+    for (uint32_t b = 0u; b < NOBLE_PDDB_MAX_BANKS; b++) {
+        if (noble_blk_read_sector(NOBLE_PDDB_BANKS_BASE_LBA + (uint64_t)b, g_pddb_sec_buf) != 0) {
+            return NOBLE_PDDB_ERR_IO;
+        }
+        blk_memcpy(g_pddb_state + 128u + (size_t)b * 64u, g_pddb_sec_buf, 64u);
+    }
+
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    int64_t rc = g_pddb_kernel_fn(
+        g_pddb_state, (uint8_t *)io, PDDB_OP_CRASH_REBOOT, 0LL);
+    g_pddb_kernel_calls++;
+    if (rc < 0LL) {
+        return rc;
+    }
+    if (pddb_flush_journal_slot() != 0) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    return rc;
+}
+
+int64_t noble_pddb_rotate_key(const uint8_t new_key16[16]) {
+    if (g_pddb_kernel_fn == NULL || new_key16 == NULL || !g_blk_ready) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    uint64_t io[8];
+    blk_memset(io, 0u, sizeof(io));
+    io[0] = cafs_rd_u64(new_key16 + 0u);
+    io[1] = cafs_rd_u64(new_key16 + 8u);
+    int64_t rc = g_pddb_kernel_fn(
+        g_pddb_state, (uint8_t *)io, PDDB_OP_ROTATE_KEY, 0LL);
+    g_pddb_kernel_calls++;
+    if (rc < 0LL) {
+        return rc;
+    }
+    if (pddb_flush_journal_slot() != 0) {
+        return NOBLE_PDDB_ERR_IO;
+    }
+    return rc;
+}
+
+void noble_pddb_get_stats(noble_pddb_stats_t *out) {
+    if (out == NULL) {
+        return;
+    }
+    out->key_epoch           = cafs_rd_u64(g_pddb_state + 8u);
+    out->reserved_ceiling    = cafs_rd_u64(g_pddb_state + 16u);
+    out->max_nonces_per_key  = cafs_rd_u64(g_pddb_state + 24u);
+    out->durable_journal_seq = cafs_rd_u64(g_pddb_state + 32u);
+    out->seal_count          = cafs_rd_u64(g_pddb_state + 40u);
+    out->tamper_count        = cafs_rd_u64(g_pddb_state + 48u);
+    out->next_nonce          = cafs_rd_u64(g_pddb_state + 56u);
+    out->kernel_calls        = g_pddb_kernel_calls;
+}
+#endif
 "##;
 
 #[cfg(test)]
