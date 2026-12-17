@@ -11,9 +11,10 @@
 #                                 `#![forbid(unsafe_code)]`, `0` `#[allow]`, and `0` `..` wildcards.
 #   2. `three-way-parity-zen5`  : runs all `.npkg` v3 security invariant tests (LMS/HSS, unconditional
 #                                 `DEV_CI_LMS_PUBKEY_BLAKE3` firewall, unbound statement rejection,
-#                                 Verus `lean_kernel_driver_core` replay) AND `>= 200` 3-way
-#                                 differential parity cases comparing minimal Rust admitter vs live
-#                                 AMD Zen 5 `PROT_NONE` compiled `.nssa` kernels vs ISO C89 Stage0.
+#                                 Verus `lean_kernel_driver_core` CIC replay + forgery/axiom/ELF
+#                                 exploit regressions) AND `>= 245` 3-way differential parity cases
+#                                 comparing minimal Rust admitter vs live AMD Zen 5 `PROT_NONE`
+#                                 compiled `.nssa` kernels vs ISO C89 Stage0.
 #   3. `stage0-c89-freestanding`: compiles freestanding zero-libc ISO C89 Stage0 core object and
 #                                 verifies `0` undefined symbols.
 #
@@ -49,7 +50,7 @@ in
   {
     meta = {
       name = "noble-minimal-tcb",
-      description = "Noble v2.0 Pillar #2 minimal #![no_std] .npkg v3 admitter gate: verifies bare-metal x86_64/aarch64/riscv64 zero-dep build, < 1,500 prod LOC facade ceiling, freestanding ISO C89 Stage0 core, and >= 200 3-way Rust + Zen 5 PROT_NONE .nssa + Stage0 differential parity cases.",
+      description = "Noble v2.0 Pillar #2 minimal #![no_std] .npkg v3 admitter gate: verifies bare-metal x86_64/aarch64/riscv64 zero-dep build, < 1,500 prod LOC facade ceiling, freestanding ISO C89 Stage0 core, CIC/axiom/ELF exploit regressions, and >= 245 3-way Rust + Zen 5 PROT_NONE .nssa + Stage0 differential parity cases.",
       created = "2026-12-17T00:00:00Z",
       modified = "2026-12-17T00:00:00Z",
     },

@@ -145,14 +145,9 @@ impl ExpectedStatement {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MinimalBaseCheckpoint {
-    pub base_closure_blake3: [u8; 32],
-    pub base_decl_count: u32,
-    pub base_permitted_axiom_mask: u8,
-    pub base_levels: Vec<LevelNode>,
-    pub base_exprs: Vec<CicExprNode>,
-    pub base_env: Vec<CicDeclEntry>,
-    pub base_decl_names: BTreeMap<String, u32>,
-    pub env_cfg: CicEnvConfig,
+    pub base_closure_blake3: [u8; 32], pub base_decl_count: u32, pub base_permitted_axiom_mask: u8,
+    pub base_levels: Vec<LevelNode>, pub base_exprs: Vec<CicExprNode>, pub base_env: Vec<CicDeclEntry>,
+    pub base_decl_names: BTreeMap<String, u32>, pub env_cfg: CicEnvConfig,
 }
 
 #[derive(Clone)]
@@ -160,8 +155,7 @@ pub struct AdmitPolicy<'a> {
     pub base_checkpoint: &'a MinimalBaseCheckpoint,
     pub expected_statements: Option<&'a BTreeMap<(String, String), ExpectedStatement>>,
     pub expected_symbol_spec_ids: Option<&'a BTreeMap<(String, String), [u8; 32]>>,
-    pub limits: DriverLimits,
-    pub fuel: u32,
+    pub limits: DriverLimits, pub fuel: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

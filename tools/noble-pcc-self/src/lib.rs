@@ -41,104 +41,57 @@ use crate::types::{
 /// 3. Mandatory consumer-owned `expected_statements` coverage for 100% of symbols (missing
 ///    statements immediately return `AdmitDecision::UnboundRejected` — never `Admitted`).
 /// 4. Unconditional Verus-verified `lean_kernel_driver_core` CIC replay + statement binding.
-pub fn admit_npkg_v3(
-    npkg_bytes: &[u8],
-    auth: &AdmitAuth<'_>,
-    policy: &AdmitPolicy<'_>,
-) -> AdmitDecision {
+pub fn admit_npkg_v3(npkg_bytes: &[u8], auth: &AdmitAuth<'_>, policy: &AdmitPolicy<'_>) -> AdmitDecision {
     let structure = match verify_npkg_v3_structure(npkg_bytes) {
-        Ok(s) => s,
-        Err(e) => return AdmitDecision::Denied(e),
+        Ok(s) => s, Err(e) => return AdmitDecision::Denied(e),
     };
     let auth_verdict = match verify_v3_auth(&structure.signing_inputs, auth) {
-        Ok(v) => v,
-        Err(e) => return AdmitDecision::Denied(e),
+        Ok(v) => v, Err(e) => return AdmitDecision::Denied(e),
     };
     let Some(expected_stmts) = policy.expected_statements else {
         return AdmitDecision::UnboundRejected(UnboundRejection {
             code: E_NPKG_V3_UNBOUND_STATEMENT,
-            reason: "consumer expected_statements missing; unbound replay cannot be admitted"
-                .to_owned(),
+            reason: "consumer expected_statements missing; unbound replay cannot be admitted".to_owned(),
             is_independent_kernel_verified: false,
         });
     };
-
-    let mut replayed: Vec<ReplayedSymbolReceipt> =
-        Vec::with_capacity(structure.proof_entries.len());
-
+    let mut replayed: Vec<ReplayedSymbolReceipt> = Vec::with_capacity(structure.proof_entries.len());
     for entry in &structure.proof_entries {
-        let key = (
-            entry.isa_profile.as_str().to_owned(),
-            entry.symbol_name.clone(),
-        );
+        let key = (entry.isa_profile.as_str().to_owned(), entry.symbol_name.clone());
         if let Some(spec_map) = policy.expected_symbol_spec_ids {
             let Some(want_spec) = spec_map.get(&key) else {
-                return AdmitDecision::Denied(AdmitError::new(
-                    AdmitErrorKind::SpecIdMismatch,
-                    format!("symbol `{}@{}` missing from expected_symbol_spec_ids", key.1, key.0),
-                ));
+                return AdmitDecision::Denied(AdmitError::new(AdmitErrorKind::SpecIdMismatch, format!("symbol `{}@{}` missing spec_id pin", key.1, key.0)));
             };
             if !ct_root_eq(&entry.spec_id, want_spec) {
-                return AdmitDecision::Denied(AdmitError::new(
-                    AdmitErrorKind::SpecIdMismatch,
-                    format!("symbol `{}@{}` spec_id pin mismatch", key.1, key.0),
-                ));
+                return AdmitDecision::Denied(AdmitError::new(AdmitErrorKind::SpecIdMismatch, format!("symbol `{}@{}` spec_id mismatch", key.1, key.0)));
             }
         }
         let Some(expected_stmt) = expected_stmts.get(&key) else {
             return AdmitDecision::UnboundRejected(UnboundRejection {
                 code: E_NPKG_V3_UNBOUND_STATEMENT,
-                reason: format!(
-                    "symbol `{}@{}` missing from consumer expected_statements",
-                    key.1, key.0
-                ),
+                reason: format!("symbol `{}@{}` missing from consumer expected_statements", key.1, key.0),
                 is_independent_kernel_verified: false,
             });
         };
         let (delta_receipt, stmt_b3) = match replay_nld1_with_driver(
-            policy.base_checkpoint,
-            entry.nld1_slice,
-            &entry.target_root,
-            expected_stmt,
-            policy.limits,
-            policy.fuel,
+            policy.base_checkpoint, entry.nld1_slice, &entry.target_root, expected_stmt, policy.limits, policy.fuel,
         ) {
-            Ok(pair) => pair,
-            Err(e) => return AdmitDecision::Denied(e),
+            Ok(pair) => pair, Err(e) => return AdmitDecision::Denied(e),
         };
         if delta_receipt.delta_checked_theorems == 0 {
-            return AdmitDecision::Denied(AdmitError::new(
-                AdmitErrorKind::MissingEmbeddedNld1,
-                "embedded NLD1 proved zero delta theorems",
-            ));
+            return AdmitDecision::Denied(AdmitError::new(AdmitErrorKind::MissingEmbeddedNld1, "embedded NLD1 proved zero delta theorems"));
         }
         replayed.push(ReplayedSymbolReceipt::new(
-            entry.symbol_name.clone(),
-            entry.isa_profile,
-            entry.target_root.clone(),
-            entry.spec_id,
-            entry.artifact_blake3,
-            entry.nld1_blake3,
-            stmt_b3,
-            delta_receipt,
+            entry.symbol_name.clone(), entry.isa_profile, entry.target_root.clone(),
+            entry.spec_id, entry.artifact_blake3, entry.nld1_blake3, stmt_b3, delta_receipt,
         ));
     }
-
     if replayed.is_empty() || replayed.len() != structure.proof_entries.len() {
-        return AdmitDecision::Denied(AdmitError::new(
-            AdmitErrorKind::MissingEmbeddedNld1,
-            "incomplete symbol replay coverage",
-        ));
+        return AdmitDecision::Denied(AdmitError::new(AdmitErrorKind::MissingEmbeddedNld1, "incomplete symbol replay coverage"));
     }
-
+    let si = &structure.signing_inputs;
     AdmitDecision::Admitted(AdmittedNpkgV3Receipt::mint(
-        structure.signing_inputs.spec_id,
-        structure.signing_inputs.contract_id,
-        structure.signing_inputs.abi_id,
-        structure.signing_inputs.artifact_blake3,
-        structure.signing_inputs.exec_text_blake3,
-        structure.signing_inputs.proof_table_blake3,
-        auth_verdict,
-        replayed,
+        si.spec_id, si.contract_id, si.abi_id, si.artifact_blake3, si.exec_text_blake3,
+        si.proof_table_blake3, auth_verdict, replayed,
     ))
 }

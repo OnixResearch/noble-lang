@@ -46,6 +46,7 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
   %c3 = const 3
   %c4 = const 4
   %c5 = const 5
+  %c6 = const 6
   %c7 = const 7
   %c8 = const 8
   %c12 = const 12
@@ -102,6 +103,14 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
   %c0x08 = const 0x08
   %c0x10 = const 0x10
   %c0x20 = const 0x20
+  %mask6 = const 0x0000ffffffffffff
+  %mask7 = const 0x00ffffffffffffff
+  %isa_x86_p = const 0x000034365f363878
+  %isa_arm_p = const 0x0034366863726161
+  %isa_rv_p = const 0x0034367663736972
+  %isa_wasm_w = const 0x000032336d736177
+  %nop_arm = const 0xd503201f
+  %nop_rv = const 0x00000013
   %magic_v3 = const 0x00000003474b504e
   %magic_nptb = const 0x000000014254504e
   %magic_nld1 = const 0x31444c4e
@@ -313,10 +322,33 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
             %err20 = const -20
             %rc = copy %err20
           } else {
-            // Pairwise disjointness across payload, exec_text, proof_table
+            // Pairwise disjointness across ALL 5 sections: symtab, metadata, payload, exec_text, proof_table (10 pairs)
+            %sym_end = i64.add %sym_off, %sym_len
+            %meta_end = i64.add %meta_off, %meta_len
             %pay_end = i64.add %pay_off, %pay_len
             %et_end = i64.add %et_off, %et_len
             %pt_end = i64.add %pt_off, %pt_len
+            %ov_sm1 = i64.ugt %sym_end, %meta_off
+            %ov_sm2 = i64.ugt %meta_end, %sym_off
+            %ov_sm = i64.and %ov_sm1, %ov_sm2
+            %ov_sp1 = i64.ugt %sym_end, %pay_off
+            %ov_sp2 = i64.ugt %pay_end, %sym_off
+            %ov_sp = i64.and %ov_sp1, %ov_sp2
+            %ov_se1 = i64.ugt %sym_end, %et_off
+            %ov_se2 = i64.ugt %et_end, %sym_off
+            %ov_se = i64.and %ov_se1, %ov_se2
+            %ov_st1 = i64.ugt %sym_end, %pt_off
+            %ov_st2 = i64.ugt %pt_end, %sym_off
+            %ov_st = i64.and %ov_st1, %ov_st2
+            %ov_mp1 = i64.ugt %meta_end, %pay_off
+            %ov_mp2 = i64.ugt %pay_end, %meta_off
+            %ov_mp = i64.and %ov_mp1, %ov_mp2
+            %ov_me1 = i64.ugt %meta_end, %et_off
+            %ov_me2 = i64.ugt %et_end, %meta_off
+            %ov_me = i64.and %ov_me1, %ov_me2
+            %ov_mt1 = i64.ugt %meta_end, %pt_off
+            %ov_mt2 = i64.ugt %pt_end, %meta_off
+            %ov_mt = i64.and %ov_mt1, %ov_mt2
             %ov_pe1 = i64.ugt %pay_end, %et_off
             %ov_pe2 = i64.ugt %et_end, %pay_off
             %ov_pe = i64.and %ov_pe1, %ov_pe2
@@ -326,8 +358,15 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
             %ov_et1 = i64.ugt %et_end, %pt_off
             %ov_et2 = i64.ugt %pt_end, %et_off
             %ov_et = i64.and %ov_et1, %ov_et2
-            %ov1 = i64.or %ov_pe, %ov_pt
-            %any_ov = i64.or %ov1, %ov_et
+            %ova = i64.or %ov_sm, %ov_sp
+            %ovb = i64.or %ov_se, %ov_st
+            %ovc = i64.or %ov_mp, %ov_me
+            %ovd = i64.or %ov_mt, %ov_pe
+            %ove = i64.or %ov_pt, %ov_et
+            %ovab = i64.or %ova, %ovb
+            %ovcd = i64.or %ovc, %ovd
+            %ovabcd = i64.or %ovab, %ovcd
+            %any_ov = i64.or %ovabcd, %ove
             if %any_ov {
               %err22 = const -22
               %rc = copy %err22
@@ -355,7 +394,7 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                 if %nptb_ok {
                   let mut %prev_nld1_end = copy %dir_end
                   let mut %prev_rx_end = 0
-                  let mut %first_isa_w = 0
+                  let mut %prev_isa_cls = 0
                   let mut %first_isa_set = 0
                   %hdr_flags2 = buf.load.u32 %pkg, %c12
                   %is_fat = i64.and %hdr_flags2, %c0x20
@@ -379,31 +418,72 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                     %s_sr = buf.load.u32 %pkg, %o_sr
                     %s_isa_w = buf.load.u64 %pkg, %o_isa
 
+                    // Classify ISA family from sym.isa: 1=x86_64, 2=aarch64, 3=riscv64, 4=wasm32
+                    let mut %isa_cls = 0
+                    %isa_lo6 = i64.and %s_isa_w, %mask6
+                    %isa_lo7 = i64.and %s_isa_w, %mask7
+                    %c_x86 = i64.eq %isa_lo6, %isa_x86_p
+                    %c_arm = i64.eq %isa_lo7, %isa_arm_p
+                    %c_rv = i64.eq %isa_lo7, %isa_rv_p
+                    %c_wm = i64.eq %s_isa_w, %isa_wasm_w
+                    if %c_x86 {
+                      %isa_cls = copy %c1
+                    } else {
+                      if %c_arm {
+                        %isa_cls = copy %c2
+                      } else {
+                        if %c_rv {
+                          %isa_cls = copy %c3
+                        } else {
+                          if %c_wm {
+                            %isa_cls = copy %c4
+                          }
+                        }
+                      }
+                    }
+
                     %s_zero = i64.eq %s_sz, %c0
                     %s_bad_res = i64.ne %s_sr, %c0
+                    %s_bad_isa = i64.eq %isa_cls, %c0
                     %s_end = i64.add %s_off, %s_sz
                     %s_oob = i64.ugt %s_end, %et_len
                     %s_bad1 = i64.or %s_zero, %s_bad_res
-                    %s_bad = i64.or %s_bad1, %s_oob
+                    %s_bad2 = i64.or %s_oob, %s_bad_isa
+                    %s_bad = i64.or %s_bad1, %s_bad2
                     if %s_bad {
                       %err19b = const -19
                       %rc = copy %err19b
                     } else {
-                      // Single-ISA homogeneous check
+                      // Full 48-byte ISA string homogeneous check in SingleIsa mode (stored in out[64..112))
                       if %is_single {
                         if %first_isa_set {
-                          %isa_diff = i64.ne %s_isa_w, %first_isa_w
-                          if %isa_diff {
-                            %err19c = const -19
-                            %rc = copy %err19c
+                          for %iw in 0..%c6 {
+                            %iw_stop = i64.ne %rc, %c0
+                            break_if %iw_stop
+                            %iw_b = i64.mul %iw, %c8
+                            %pkg_io = i64.add %o_isa, %iw_b
+                            %out_io = i64.add %c64, %iw_b
+                            %w_cur = buf.load.u64 %pkg, %pkg_io
+                            %w_ref = buf.load.u64 %out, %out_io
+                            %w_diff = i64.ne %w_cur, %w_ref
+                            if %w_diff {
+                              %err19c = const -19
+                              %rc = copy %err19c
+                            }
                           }
                         } else {
-                          %first_isa_w = copy %s_isa_w
+                          for %iw0 in 0..%c6 {
+                            %iw0_b = i64.mul %iw0, %c8
+                            %pkg_io0 = i64.add %o_isa, %iw0_b
+                            %out_io0 = i64.add %c64, %iw0_b
+                            %w0 = buf.load.u64 %pkg, %pkg_io0
+                            buf.store.u64 %out, %out_io0, %w0
+                          }
                           %first_isa_set = copy %c1
                         }
                       }
 
-                      // Check RX gap before symbol if monotonically increasing
+                      // Check ISA-specific RX gap padding before symbol
                       %rx_ok_now = i64.eq %rc, %c0
                       if %rx_ok_now {
                         %rx_ov = i64.ult %s_off, %prev_rx_end
@@ -412,98 +492,217 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                           %rc = copy %err22b
                         } else {
                           %rx_gap_len = i64.sub %s_off, %prev_rx_end
-                          for %g in 0..%rx_gap_len {
-                            %g_stop = i64.ne %rc, %c0
-                            break_if %g_stop
-                            %g_rel = i64.add %prev_rx_end, %g
-                            %g_abs = i64.add %et_off, %g_rel
-                            %gb = buf.load.u8 %pkg, %g_abs
-                            %is_0 = i64.eq %gb, %c0
-                            %is_90 = i64.eq %gb, %c0x90
-                            %is_cc = i64.eq %gb, %c0xcc
-                            %ok_p1 = i64.or %is_0, %is_90
-                            %ok_p = i64.or %ok_p1, %is_cc
-                            if %ok_p {
+                          %gap_nz = i64.ne %rx_gap_len, %c0
+                          if %gap_nz {
+                            let mut %gap_isa = copy %isa_cls
+                            %has_prev_i = i64.ne %prev_isa_cls, %c0
+                            if %has_prev_i {
+                              %same_i = i64.eq %prev_isa_cls, %isa_cls
+                              if %same_i {
+                              } else {
+                                %gap_isa = copy %c4
+                              }
+                            }
+                            %gi_x86 = i64.eq %gap_isa, %c1
+                            %gi_arm = i64.eq %gap_isa, %c2
+                            %gi_rv = i64.eq %gap_isa, %c3
+                            if %gi_x86 {
+                              for %g in 0..%rx_gap_len {
+                                %g_stop = i64.ne %rc, %c0
+                                break_if %g_stop
+                                %g_rel = i64.add %prev_rx_end, %g
+                                %g_abs = i64.add %et_off, %g_rel
+                                %gb = buf.load.u8 %pkg, %g_abs
+                                %is_0 = i64.eq %gb, %c0
+                                %is_90 = i64.eq %gb, %c0x90
+                                %is_cc = i64.eq %gb, %c0xcc
+                                %ok_p1 = i64.or %is_0, %is_90
+                                %ok_p = i64.or %ok_p1, %is_cc
+                                if %ok_p {
+                                } else {
+                                  %err23r = const -23
+                                  %rc = copy %err23r
+                                }
+                              }
                             } else {
-                              %err23r = const -23
-                              %rc = copy %err23r
+                              %gi_4b = i64.or %gi_arm, %gi_rv
+                              if %gi_4b {
+                                let mut %any_gnz = 0
+                                for %g4 in 0..%rx_gap_len {
+                                  %g4_rel = i64.add %prev_rx_end, %g4
+                                  %g4_abs = i64.add %et_off, %g4_rel
+                                  %g4b = buf.load.u8 %pkg, %g4_abs
+                                  %g4_nz = i64.ne %g4b, %c0
+                                  if %g4_nz {
+                                    %any_gnz = copy %c1
+                                  }
+                                }
+                                if %any_gnz {
+                                  %ga_al = i64.and %prev_rx_end, %c3
+                                  %gl_al = i64.and %rx_gap_len, %c3
+                                  %g_mis = i64.or %ga_al, %gl_al
+                                  %g_mis_nz = i64.ne %g_mis, %c0
+                                  if %g_mis_nz {
+                                    %err23a = const -23
+                                    %rc = copy %err23a
+                                  } else {
+                                    let mut %want_nop = copy %nop_rv
+                                    if %gi_arm {
+                                      %want_nop = copy %nop_arm
+                                    }
+                                    %w_cnt = i64.shr %rx_gap_len, %c2
+                                    for %wi in 0..%w_cnt {
+                                      %wi_stop = i64.ne %rc, %c0
+                                      break_if %wi_stop
+                                      %wi_off = i64.mul %wi, %c4
+                                      %wi_rel = i64.add %prev_rx_end, %wi_off
+                                      %wi_abs = i64.add %et_off, %wi_rel
+                                      %gw = buf.load.u32 %pkg, %wi_abs
+                                      %gw_0 = i64.eq %gw, %c0
+                                      %gw_n = i64.eq %gw, %want_nop
+                                      %gw_ok = i64.or %gw_0, %gw_n
+                                      if %gw_ok {
+                                      } else {
+                                        %err23w = const -23
+                                        %rc = copy %err23w
+                                      }
+                                    }
+                                  }
+                                }
+                              } else {
+                                for %gz in 0..%rx_gap_len {
+                                  %gz_stop = i64.ne %rc, %c0
+                                  break_if %gz_stop
+                                  %gz_rel = i64.add %prev_rx_end, %gz
+                                  %gz_abs = i64.add %et_off, %gz_rel
+                                  %gzb = buf.load.u8 %pkg, %gz_abs
+                                  %gz_nz = i64.ne %gzb, %c0
+                                  if %gz_nz {
+                                    %err23z = const -23
+                                    %rc = copy %err23z
+                                  }
+                                }
+                              }
                             }
                           }
                           %prev_rx_end = copy %s_end
+                          %prev_isa_cls = copy %isa_cls
                         }
                       }
 
-                      // NPTB entry i bijection check
+                      // NPTB entry i bijection + spec_id binding check
                       %pt_ok_now = i64.eq %rc, %c0
                       if %pt_ok_now {
                         %e_rel = i64.mul %i, %c256
                         %e_hdr = i64.add %pt_off, %c16
                         %e_base = i64.add %e_hdr, %e_rel
+                        // Bind entry e_spec [0..32) to container header spec_id [16..48)
+                        for %sw in 0..%c4 {
+                          %sw_stop = i64.ne %rc, %c0
+                          break_if %sw_stop
+                          %sw_b = i64.mul %sw, %c8
+                          %h_so = i64.add %c16, %sw_b
+                          %e_so = i64.add %e_base, %sw_b
+                          %hs = buf.load.u64 %pkg, %h_so
+                          %es = buf.load.u64 %pkg, %e_so
+                          %sd = i64.ne %hs, %es
+                          if %sd {
+                            %err47s = const -47
+                            %rc = copy %err47s
+                          }
+                        }
                         %eo_off = i64.add %e_base, %c160
                         %eo_len = i64.add %e_base, %c168
                         %eo_sb = i64.add %e_base, %c176
+                        %eo_isa = i64.add %e_base, %c180
                         %eo_dp = i64.add %e_base, %c184
                         %eo_rs = i64.add %e_base, %c188
                         %n_off = buf.load.u64 %pkg, %eo_off
                         %n_len = buf.load.u64 %pkg, %eo_len
                         %n_sb = buf.load.u32 %pkg, %eo_sb
+                        %n_isa = buf.load.u32 %pkg, %eo_isa
                         %n_dp = buf.load.u32 %pkg, %eo_dp
                         %n_rs = buf.load.u32 %pkg, %eo_rs
 
-                        %bad_ndp = i64.ne %n_dp, %c3
-                        if %bad_ndp {
-                          %err45b = const -45
-                          %rc = copy %err45b
-                        } else {
-                          %bad_nrs = i64.ne %n_rs, %c0
-                          %bad_nsb = i64.ne %n_sb, %s_sb
-                          %bad_nal = i64.and %n_off, %c7
-                          %nal_nz = i64.ne %bad_nal, %c0
-                          %n_small = i64.ult %n_len, %c96
-                          %n_unsort = i64.ult %n_off, %prev_nld1_end
-                          %n_oob1 = i64.ugt %n_off, %pt_len
-                          %n_rem = i64.sub %pt_len, %n_off
-                          %n_oob2 = i64.ugt %n_len, %n_rem
-                          %nb1 = i64.or %bad_nrs, %bad_nsb
-                          %nb2 = i64.or %nal_nz, %n_small
-                          %nb3 = i64.or %n_unsort, %n_oob1
-                          %nb4 = i64.or %nb1, %nb2
-                          %nb5 = i64.or %nb3, %n_oob2
-                          %nb_any = i64.or %nb4, %nb5
-                          if %nb_any {
-                            %err46c = const -46
-                            %rc = copy %err46c
+                        %ok_sp = i64.eq %rc, %c0
+                        if %ok_sp {
+                          %bad_ndp = i64.ne %n_dp, %c3
+                          if %bad_ndp {
+                            %err45b = const -45
+                            %rc = copy %err45b
                           } else {
-                            // Zero-gap check in proof_table before NLD1 blob
-                            %pgap_len = i64.sub %n_off, %prev_nld1_end
-                            for %pg in 0..%pgap_len {
-                              %pg_stop = i64.ne %rc, %c0
-                              break_if %pg_stop
-                              %pg_rel = i64.add %prev_nld1_end, %pg
-                              %pg_abs = i64.add %pt_off, %pg_rel
-                              %pb = buf.load.u8 %pkg, %pg_abs
-                              %pb_nz = i64.ne %pb, %c0
-                              if %pb_nz {
-                                %err47g = const -47
-                                %rc = copy %err47g
+                            // Check NPTB isa_wire_id matches symbol ISA family
+                            let mut %n_isa_ok = 0
+                            %ic_1 = i64.eq %isa_cls, %c1
+                            %ic_2 = i64.eq %isa_cls, %c2
+                            %ic_3 = i64.eq %isa_cls, %c3
+                            if %ic_1 {
+                              %i1 = i64.uge %n_isa, %c1
+                              %i2 = i64.ule %n_isa, %c3
+                              %n_isa_ok = i64.and %i1, %i2
+                            } else {
+                              if %ic_2 {
+                                %n_isa_ok = i64.eq %n_isa, %c4
+                              } else {
+                                if %ic_3 {
+                                  %n_isa_ok = i64.eq %n_isa, %c6
+                                } else {
+                                  %n_isa_ok = i64.eq %n_isa, %c5
+                                }
                               }
                             }
-                            %still_ok = i64.eq %rc, %c0
-                            if %still_ok {
-                              // Embedded NLD1 magic + version sanity
-                              %nld1_abs = i64.add %pt_off, %n_off
-                              %nld1_mg = buf.load.u32 %pkg, %nld1_abs
-                              %nld1_v_off = i64.add %nld1_abs, %c4
-                              %nld1_ver = buf.load.u16 %pkg, %nld1_v_off
-                              %mg_bad = i64.ne %nld1_mg, %magic_nld1
-                              %ver_bad = i64.ne %nld1_ver, %c1
-                              %hdr_bad = i64.or %mg_bad, %ver_bad
-                              if %hdr_bad {
-                                %err47m = const -47
-                                %rc = copy %err47m
+                            %bad_nisa = i64.eq %n_isa_ok, %c0
+                            %bad_nrs = i64.ne %n_rs, %c0
+                            %bad_nsb = i64.ne %n_sb, %s_sb
+                            %bad_nal = i64.and %n_off, %c7
+                            %nal_nz = i64.ne %bad_nal, %c0
+                            %n_small = i64.ult %n_len, %c96
+                            %n_unsort = i64.ult %n_off, %prev_nld1_end
+                            %n_oob1 = i64.ugt %n_off, %pt_len
+                            %n_rem = i64.sub %pt_len, %n_off
+                            %n_oob2 = i64.ugt %n_len, %n_rem
+                            %nb0 = i64.or %bad_nrs, %bad_nisa
+                            %nb1 = i64.or %nb0, %bad_nsb
+                            %nb2 = i64.or %nal_nz, %n_small
+                            %nb3 = i64.or %n_unsort, %n_oob1
+                            %nb4 = i64.or %nb1, %nb2
+                            %nb5 = i64.or %nb3, %n_oob2
+                            %nb_any = i64.or %nb4, %nb5
+                            if %nb_any {
+                              %err46c = const -46
+                              %rc = copy %err46c
+                            } else {
+                              // Zero-gap check in proof_table before NLD1 blob
+                              %pgap_len = i64.sub %n_off, %prev_nld1_end
+                              for %pg in 0..%pgap_len {
+                                %pg_stop = i64.ne %rc, %c0
+                                break_if %pg_stop
+                                %pg_rel = i64.add %prev_nld1_end, %pg
+                                %pg_abs = i64.add %pt_off, %pg_rel
+                                %pb = buf.load.u8 %pkg, %pg_abs
+                                %pb_nz = i64.ne %pb, %c0
+                                if %pb_nz {
+                                  %err47g = const -47
+                                  %rc = copy %err47g
+                                }
                               }
+                              %still_ok = i64.eq %rc, %c0
+                              if %still_ok {
+                                // Embedded NLD1 magic + version sanity
+                                %nld1_abs = i64.add %pt_off, %n_off
+                                %nld1_mg = buf.load.u32 %pkg, %nld1_abs
+                                %nld1_v_off = i64.add %nld1_abs, %c4
+                                %nld1_ver = buf.load.u16 %pkg, %nld1_v_off
+                                %mg_bad = i64.ne %nld1_mg, %magic_nld1
+                                %ver_bad = i64.ne %nld1_ver, %c1
+                                %hdr_bad = i64.or %mg_bad, %ver_bad
+                                if %hdr_bad {
+                                  %err47m = const -47
+                                  %rc = copy %err47m
+                                }
+                              }
+                              %prev_nld1_end = i64.add %n_off, %n_len
                             }
-                            %prev_nld1_end = i64.add %n_off, %n_len
                           }
                         }
                       }
@@ -528,43 +727,109 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                     }
                   }
 
-                  // Trailing exec_text RX padding check
+                  // Trailing exec_text ISA-specific RX padding check
                   %ok_t2 = i64.eq %rc, %c0
                   if %ok_t2 {
                     %rx_tail = i64.sub %et_len, %prev_rx_end
-                    for %rg in 0..%rx_tail {
-                      %rg_stop = i64.ne %rc, %c0
-                      break_if %rg_stop
-                      %rg_rel = i64.add %prev_rx_end, %rg
-                      %rg_abs = i64.add %et_off, %rg_rel
-                      %rb = buf.load.u8 %pkg, %rg_abs
-                      %r0 = i64.eq %rb, %c0
-                      %r90 = i64.eq %rb, %c0x90
-                      %rcc = i64.eq %rb, %c0xcc
-                      %rok1 = i64.or %r0, %r90
-                      %rok = i64.or %rok1, %rcc
-                      if %rok {
+                    %tail_nz = i64.ne %rx_tail, %c0
+                    if %tail_nz {
+                      %ti_x86 = i64.eq %prev_isa_cls, %c1
+                      %ti_arm = i64.eq %prev_isa_cls, %c2
+                      %ti_rv = i64.eq %prev_isa_cls, %c3
+                      if %ti_x86 {
+                        for %rg in 0..%rx_tail {
+                          %rg_stop = i64.ne %rc, %c0
+                          break_if %rg_stop
+                          %rg_rel = i64.add %prev_rx_end, %rg
+                          %rg_abs = i64.add %et_off, %rg_rel
+                          %rb = buf.load.u8 %pkg, %rg_abs
+                          %r0 = i64.eq %rb, %c0
+                          %r90 = i64.eq %rb, %c0x90
+                          %rcc = i64.eq %rb, %c0xcc
+                          %rok1 = i64.or %r0, %r90
+                          %rok = i64.or %rok1, %rcc
+                          if %rok {
+                          } else {
+                            %err23t = const -23
+                            %rc = copy %err23t
+                          }
+                        }
                       } else {
-                        %err23t = const -23
-                        %rc = copy %err23t
+                        %ti_4b = i64.or %ti_arm, %ti_rv
+                        if %ti_4b {
+                          let mut %any_tnz = 0
+                          for %rg4 in 0..%rx_tail {
+                            %rg4_rel = i64.add %prev_rx_end, %rg4
+                            %rg4_abs = i64.add %et_off, %rg4_rel
+                            %rg4b = buf.load.u8 %pkg, %rg4_abs
+                            %rg4_nz = i64.ne %rg4b, %c0
+                            if %rg4_nz {
+                              %any_tnz = copy %c1
+                            }
+                          }
+                          if %any_tnz {
+                            %ta_al = i64.and %prev_rx_end, %c3
+                            %tl_al = i64.and %rx_tail, %c3
+                            %t_mis = i64.or %ta_al, %tl_al
+                            %t_mis_nz = i64.ne %t_mis, %c0
+                            if %t_mis_nz {
+                              %err23ta = const -23
+                              %rc = copy %err23ta
+                            } else {
+                              let mut %want_tnop = copy %nop_rv
+                              if %ti_arm {
+                                %want_tnop = copy %nop_arm
+                              }
+                              %tw_cnt = i64.shr %rx_tail, %c2
+                              for %twi in 0..%tw_cnt {
+                                %tw_stop = i64.ne %rc, %c0
+                                break_if %tw_stop
+                                %tw_off = i64.mul %twi, %c4
+                                %tw_rel = i64.add %prev_rx_end, %tw_off
+                                %tw_abs = i64.add %et_off, %tw_rel
+                                %tw = buf.load.u32 %pkg, %tw_abs
+                                %tw_0 = i64.eq %tw, %c0
+                                %tw_n = i64.eq %tw, %want_tnop
+                                %tw_ok = i64.or %tw_0, %tw_n
+                                if %tw_ok {
+                                } else {
+                                  %err23tw = const -23
+                                  %rc = copy %err23tw
+                                }
+                              }
+                            }
+                          }
+                        } else {
+                          for %rgz in 0..%rx_tail {
+                            %rgz_stop = i64.ne %rc, %c0
+                            break_if %rgz_stop
+                            %rgz_rel = i64.add %prev_rx_end, %rgz
+                            %rgz_abs = i64.add %et_off, %rgz_rel
+                            %rgzb = buf.load.u8 %pkg, %rgz_abs
+                            %rgz_nz = i64.ne %rgzb, %c0
+                            if %rgz_nz {
+                              %err23tz = const -23
+                              %rc = copy %err23tz
+                            }
+                          }
+                        }
                       }
                     }
                   }
 
-                  // 6. ELF64 W^X + forbidden phdr + physical placement check on ELF payload
+                  // 6. Unconditional ELF64 W^X + e_phnum>0 + PF_X==exec_text binding check on SingleIsa ELF payload
                   %ok_elf = i64.eq %rc, %c0
                   if %ok_elf {
-                    %can_elf = i64.uge %pay_len, %c4
-                    if %can_elf {
-                      %emg = buf.load.u32 %pkg, %pay_off
-                      %is_elf = i64.eq %emg, %magic_elf
-                      if %is_elf {
-                        %elf_checked = copy %c1
-                        %elf_short = i64.ult %pay_len, %c64
-                        if %elf_short {
-                          %err36 = const -36
-                          %rc = copy %err36
-                        } else {
+                    if %is_single {
+                      %elf_short = i64.ult %pay_len, %c64
+                      if %elf_short {
+                        %err36 = const -36
+                        %rc = copy %err36
+                      } else {
+                        %emg = buf.load.u32 %pkg, %pay_off
+                        %is_elf = i64.eq %emg, %magic_elf
+                        if %is_elf {
+                          %elf_checked = copy %c1
                           %o_cl = i64.add %pay_off, %c4
                           %o_dt = i64.add %pay_off, %c5
                           %o_et = i64.add %pay_off, %c16
@@ -583,7 +848,9 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                           %cl_ok = i64.eq %e_cl, %c2
                           %dt_ok = i64.eq %e_dt, %c1
                           %pe_ok = i64.eq %e_pe, %c56
-                          %pn_ok = i64.ule %e_pn, %c32
+                          %pn_nz = i64.ne %e_pn, %c0
+                          %pn_le = i64.ule %e_pn, %c32
+                          %pn_ok = i64.and %pn_nz, %pn_le
                           %mc_x86 = i64.eq %e_mc, %c62
                           %mc_arm = i64.eq %e_mc, %c183
                           %mc_rv = i64.eq %e_mc, %c243
@@ -607,6 +874,7 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                                   %rc = copy %err38b
                                 } else {
                                   %is_et_exec = i64.eq %e_ty, %c2
+                                  let mut %et_match_pos = 0
                                   for %p in 0..%e_pn {
                                     %p_stop = i64.ne %rc, %c0
                                     break_if %p_stop
@@ -674,11 +942,54 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                                                     %rc = copy %err43
                                                   }
                                                 }
+                                                %ok_pfx = i64.eq %rc, %c0
+                                                if %ok_pfx {
+                                                  %is_pfx = i64.and %pt_flags, %c1
+                                                  if %is_pfx {
+                                                    %pfx_bss = i64.ne %l_fs, %l_ms
+                                                    if %pfx_bss {
+                                                      %err37b = const -37
+                                                      %rc = copy %err37b
+                                                    } else {
+                                                      %et_rem2 = i64.sub %et_len, %et_match_pos
+                                                      %pfx_big = i64.ugt %l_fs, %et_rem2
+                                                      if %pfx_big {
+                                                        %err23p = const -23
+                                                        %rc = copy %err23p
+                                                      } else {
+                                                        for %bi in 0..%l_fs {
+                                                          %bi_stop = i64.ne %rc, %c0
+                                                          break_if %bi_stop
+                                                          %p_b1 = i64.add %pay_off, %l_off
+                                                          %p_b = i64.add %p_b1, %bi
+                                                          %e_b1 = i64.add %et_off, %et_match_pos
+                                                          %e_b = i64.add %e_b1, %bi
+                                                          %pb_v = buf.load.u8 %pkg, %p_b
+                                                          %eb_v = buf.load.u8 %pkg, %e_b
+                                                          %b_diff = i64.ne %pb_v, %eb_v
+                                                          if %b_diff {
+                                                            %err23m = const -23
+                                                            %rc = copy %err23m
+                                                          }
+                                                        }
+                                                        %et_match_pos = i64.add %et_match_pos, %l_fs
+                                                      }
+                                                    }
+                                                  }
+                                                }
                                               }
                                             }
                                           }
                                         }
                                       }
+                                    }
+                                  }
+                                  %ok_em = i64.eq %rc, %c0
+                                  if %ok_em {
+                                    %et_mism = i64.ne %et_match_pos, %et_len
+                                    if %et_mism {
+                                      %err23e = const -23
+                                      %rc = copy %err23e
                                     }
                                   }
                                 }
@@ -691,6 +1002,9 @@ fn noble_admit_npkg_v3(buf.u8 %pkg, buf.u8 %out, %pkg_len: i64, %check_dev_key: 
                             %err44 = const -44
                             %rc = copy %err44
                           }
+                        } else {
+                          %err36m = const -36
+                          %rc = copy %err36m
                         }
                       }
                     }

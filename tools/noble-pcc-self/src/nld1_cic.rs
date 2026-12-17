@@ -3,13 +3,12 @@ use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec,
 use noble_pcc_elf_core::blake3_core::{blake3_hash_256, Blake3CoreHasher};
 use noble_pcc_elf_core::dag_scc_core::is_valid_delta_str_segment;
 use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
-    check_theorem_fuel_driver, verify_export_delta_driver, CicDeclEntry, CicExprKind, CicExprNode,
-    DriverDeclKind, DriverLimits, TargetRootPolicy, VerifiedDeclSummary, VerifiedDeltaReceipt,
-    AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
+    check_decl_fuel_driver, check_theorem_fuel_driver, verify_export_delta_driver, CicDeclEntry,
+    CicExprKind, CicExprNode, DriverDeclKind, DriverLimits, TargetRootPolicy, VerifiedDeclSummary,
+    VerifiedDeltaReceipt, AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
 };
 use noble_pcc_elf_core::lean_kernel_level_core::{
-    is_strict_prop_sort, level_node_imax, level_node_max, level_node_param, level_node_succ,
-    LevelNode, LevelNodeKind,
+    level_node_imax, level_node_max, level_node_param, level_node_succ, LevelNode, LevelNodeKind,
 };
 use noble_pcc_elf_core::nld1_nfat_core::{
     parse_nld1_header_envelope, validate_nld1_stream_exhaustion, validate_nld1_table_bounds,
@@ -39,7 +38,7 @@ enum RawExpr {
 #[derive(Clone)]
 struct RawDecl {
     name_str: String, name_hash: [u8; 32], kind: DriverDeclKind, level_params: Vec<u32>,
-    type_expr: u32, value_expr: Option<u32>, ctor_parent: u32, is_struct_proj_target: bool,
+    type_expr: u32, value_expr: Option<u32>,
 }
 
 pub struct DecodedNld1 {
@@ -114,23 +113,37 @@ fn verify_permitted_axiom_shape(
 ) -> Result<u8, AdmitError> {
     let is_sort0 = |id: u32| matches!(exprs.get(id as usize), Some(RawExpr::Sort(0)));
     let is_bvar = |id: u32, want: u64| matches!(exprs.get(id as usize), Some(&RawExpr::BVar(v)) if v == want);
-    let is_param = |lid: u32, lp: u32| lid > 0 && levels.get((lid - 1) as usize).map(|n| n.a == lp).unwrap_or(false);
+    let is_succ0 = |lid: u32| lid > 0 && levels.get((lid - 1) as usize)
+        .map(|n| matches!(n.kind, LevelNodeKind::Succ) && n.a == 0).unwrap_or(false);
+    let is_param = |lid: u32, lp: u32| lid > 0 && levels.get((lid - 1) as usize)
+        .map(|n| matches!(n.kind, LevelNodeKind::Param) && n.a == lp).unwrap_or(false);
     let is_const1 = |id: u32, want: &str, lp: u32| matches!(
         exprs.get(id as usize),
         Some(RawExpr::Const { name, us }) if us.len() == 1 && is_param(us[0], lp) && render_name(strings, names, *name) == want
     );
+    let as_app = |id: u32| match exprs.get(id as usize) { Some(&RawExpr::App { f, a }) => Some((f, a)), _ => None };
+    let as_pi = |id: u32, want_bi: u8| match exprs.get(id as usize) {
+        Some(&RawExpr::Forall { bi, ty, body }) if bi == want_bi => Some((ty, body)), _ => None,
+    };
+    let is_quot_mk = |id: u32, lp: u32, arg_bv: u64| -> bool {
+        let Some((f0, a0)) = as_app(id) else { return false };
+        let Some((f1, a1)) = as_app(f0) else { return false };
+        let Some((f2, a2)) = as_app(f1) else { return false };
+        is_bvar(a0, arg_bv) && is_bvar(a1, 3) && is_bvar(a2, 4) && is_const1(f2, "Quot.mk", lp)
+    };
     match decl.name_str.as_str() {
         "propext" if decl.level_params.is_empty() => {
-            if let Some(&RawExpr::Forall { bi: 1, ty: ta, body: ba }) = exprs.get(decl.type_expr as usize) {
-                if let Some(&RawExpr::Forall { bi: 1, ty: tb, body: bb }) = exprs.get(ba as usize) {
-                    if let Some(&RawExpr::Forall { bi: 0, ty: tiff, body: beq }) = exprs.get(bb as usize) {
-                        let iff_ok = matches!(exprs.get(tiff as usize), Some(&RawExpr::App { f: f0, a: a0 }) if is_bvar(a0, 0)
-                            && matches!(exprs.get(f0 as usize), Some(&RawExpr::App { f: f1, a: a1 }) if is_bvar(a1, 1)
-                            && matches!(exprs.get(f1 as usize), Some(RawExpr::Const { name, us }) if us.is_empty() && render_name(strings, names, *name) == "Iff")));
-                        let eq_ok = matches!(exprs.get(beq as usize), Some(&RawExpr::App { f: f0, a: r }) if is_bvar(r, 1)
-                            && matches!(exprs.get(f0 as usize), Some(&RawExpr::App { f: f1, a: l }) if is_bvar(l, 2)
-                            && matches!(exprs.get(f1 as usize), Some(&RawExpr::App { f: f2, a: ty }) if is_sort0(ty)
-                            && matches!(exprs.get(f2 as usize), Some(RawExpr::Const { name, us }) if us.len() == 1 && render_name(strings, names, *name) == "Eq"))));
+            if let Some((ta, ba)) = as_pi(decl.type_expr, 1) {
+                if let Some((tb, bb)) = as_pi(ba, 1) {
+                    if let Some((tiff, beq)) = as_pi(bb, 0) {
+                        let iff_ok = as_app(tiff).and_then(|(f0, a0)| as_app(f0).map(|(f1, a1)| (f1, a1, a0)))
+                            .map(|(f1, a1, a0)| is_bvar(a0, 0) && is_bvar(a1, 1)
+                                && matches!(exprs.get(f1 as usize), Some(RawExpr::Const { name, us }) if us.is_empty() && render_name(strings, names, *name) == "Iff"))
+                            .unwrap_or(false);
+                        let eq_ok = as_app(beq).and_then(|(f0, r)| as_app(f0).and_then(|(f1, l)| as_app(f1).map(|(f2, ty)| (f2, ty, l, r))))
+                            .map(|(f2, ty, l, r)| is_bvar(r, 1) && is_bvar(l, 2) && is_sort0(ty)
+                                && matches!(exprs.get(f2 as usize), Some(RawExpr::Const { name, us }) if us.len() == 1 && is_succ0(us[0]) && render_name(strings, names, *name) == "Eq"))
+                            .unwrap_or(false);
                         if is_sort0(ta) && is_sort0(tb) && iff_ok && eq_ok { return Ok(AXIOM_BIT_PROPEXT); }
                     }
                 }
@@ -139,10 +152,10 @@ fn verify_permitted_axiom_shape(
         }
         "Classical.choice" if decl.level_params.len() == 1 => {
             let lp = decl.level_params[0];
-            if let Some(&RawExpr::Forall { bi: 1, ty: ta, body: ba }) = exprs.get(decl.type_expr as usize) {
+            if let Some((ta, ba)) = as_pi(decl.type_expr, 1) {
                 if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp)) {
-                    if let Some(&RawExpr::Forall { bi: 0, ty: tne, body: bres }) = exprs.get(ba as usize) {
-                        if matches!(exprs.get(tne as usize), Some(&RawExpr::App { f, a }) if is_bvar(a, 0) && is_const1(f, "Nonempty", lp)) && is_bvar(bres, 1) {
+                    if let Some((tne, bres)) = as_pi(ba, 0) {
+                        if matches!(as_app(tne), Some((f, a)) if is_bvar(a, 0) && is_const1(f, "Nonempty", lp)) && is_bvar(bres, 1) {
                             return Ok(AXIOM_BIT_CLASSICAL_CHOICE);
                         }
                     }
@@ -152,16 +165,23 @@ fn verify_permitted_axiom_shape(
         }
         "Quot.sound" if decl.level_params.len() == 1 => {
             let lp = decl.level_params[0];
-            if let Some(&RawExpr::Forall { bi: 1, ty: ta, body: ba }) = exprs.get(decl.type_expr as usize) {
+            if let Some((ta, ba)) = as_pi(decl.type_expr, 1) {
                 if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp)) {
-                    if let Some(&RawExpr::Forall { bi: 1, ty: _, body: br }) = exprs.get(ba as usize) {
-                        if let Some(&RawExpr::Forall { bi: 1, ty: _, body: ba2 }) = exprs.get(br as usize) {
-                            if let Some(&RawExpr::Forall { bi: 1, ty: _, body: bb2 }) = exprs.get(ba2 as usize) {
-                                if let Some(&RawExpr::Forall { bi: 0, ty: _, body: beq }) = exprs.get(bb2 as usize) {
-                                    if matches!(exprs.get(beq as usize), Some(&RawExpr::App { f: f0, a: _ })
-                                        if matches!(exprs.get(f0 as usize), Some(&RawExpr::App { f: f1, a: _ })
-                                        if matches!(exprs.get(f1 as usize), Some(&RawExpr::App { f: f2, a: _ }) if is_const1(f2, "Eq", lp))))
-                                    {
+                    if let Some((tr, br)) = as_pi(ba, 1) {
+                        let r_ok = as_pi(tr, 0).and_then(|(r0, rb0)| as_pi(rb0, 0).map(|(r1, rb1)| (r0, r1, rb1)))
+                            .map(|(r0, r1, rb1)| is_bvar(r0, 0) && is_bvar(r1, 1) && is_sort0(rb1)).unwrap_or(false);
+                        if let Some((ta2, ba2)) = as_pi(br, 1) {
+                            if let Some((tb2, bb2)) = as_pi(ba2, 1) {
+                                if let Some((trab, beq)) = as_pi(bb2, 0) {
+                                    let rab_ok = as_app(trab).and_then(|(f0, b0)| as_app(f0).map(|(f1, a0)| (f1, a0, b0)))
+                                        .map(|(f1, a0, b0)| is_bvar(b0, 0) && is_bvar(a0, 1) && is_bvar(f1, 2)).unwrap_or(false);
+                                    let eq_ok = as_app(beq).and_then(|(f0, rhs)| as_app(f0).and_then(|(f1, lhs)| as_app(f1).map(|(f2, q)| (f2, q, lhs, rhs))))
+                                        .map(|(f2, q, lhs, rhs)| {
+                                            let q_ok = as_app(q).and_then(|(qf0, qr)| as_app(qf0).map(|(qf1, qa)| (qf1, qa, qr)))
+                                                .map(|(qf1, qa, qr)| is_bvar(qr, 3) && is_bvar(qa, 4) && is_const1(qf1, "Quot", lp)).unwrap_or(false);
+                                            is_const1(f2, "Eq", lp) && q_ok && is_quot_mk(lhs, lp, 2) && is_quot_mk(rhs, lp, 1)
+                                        }).unwrap_or(false);
+                                    if r_ok && is_bvar(ta2, 1) && is_bvar(tb2, 2) && rab_ok && eq_ok {
                                         return Ok(AXIOM_BIT_QUOT_SOUND);
                                     }
                                 }
@@ -174,6 +194,16 @@ fn verify_permitted_axiom_shape(
         }
         _ => deny(AdmitErrorKind::ReplayFailed, format!("unpermitted axiom `{}`", decl.name_str)),
     }
+}
+
+pub fn verify_nld1_permitted_axioms(decoded: &DecodedNld1) -> Result<u8, AdmitError> {
+    let mut mask = 0u8;
+    for d in &decoded.decls {
+        if matches!(d.kind, DriverDeclKind::Axiom) {
+            mask |= verify_permitted_axiom_shape(&decoded.strings, &decoded.names, &decoded.levels, &decoded.exprs, d)?;
+        }
+    }
+    Ok(mask)
 }
 
 fn check_decl_acyclic(decls: &[RawDecl], exprs: &[RawExpr], strings: &[String], names: &[RawName]) -> Result<(), AdmitError> {
@@ -377,7 +407,7 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
         }
         let type_expr = cur.var_u32()?;
         if type_expr >= env.expr_table_len { return deny(AdmitErrorKind::ProofTampered, "bad decl type"); }
-        let (mut value_expr, mut ctor_parent, mut is_struct_proj_target) = (None, 0u32, false);
+        let mut value_expr = None;
         let kind = match ktag {
             0 => DriverDeclKind::Axiom,
             1 => {
@@ -395,16 +425,14 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
             }
             4 => { if cur.u8()? > 3 { return deny(AdmitErrorKind::ProofTampered, "bad quot"); } DriverDeclKind::Quot }
             5 => {
-                let (_np, ni) = (cur.var_u64()?, cur.var_u64()?);
-                let all_len = cur.skip_name_list(env.name_table_len)?;
-                let ctors_len = cur.skip_name_list(env.name_table_len)?;
-                let (is_rec, _is_refl, num_nested) = (cur.bool()?, cur.bool()?, cur.var_u64()?);
+                let (_, _) = (cur.var_u64()?, cur.var_u64()?);
+                let (_, _) = (cur.skip_name_list(env.name_table_len)?, cur.skip_name_list(env.name_table_len)?);
+                let (_, _, num_nested) = (cur.bool()?, cur.bool()?, cur.var_u64()?);
                 if num_nested != 0 { return deny(AdmitErrorKind::ReplayFailed, "unpinned num_nested != 0"); }
-                is_struct_proj_target = !is_rec && ni == 0 && all_len == 1 && ctors_len == 1;
                 DriverDeclKind::Ind
             }
             6 => {
-                ctor_parent = cur.var_u32()?;
+                let ctor_parent = cur.var_u32()?;
                 if ctor_parent == 0 || ctor_parent > env.name_table_len { return deny(AdmitErrorKind::ProofTampered, "bad ctor parent"); }
                 let (_, _, _) = (cur.var_u64()?, cur.var_u64()?, cur.var_u64()?);
                 DriverDeclKind::Ctor
@@ -423,7 +451,7 @@ pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
             }
             _ => return deny(AdmitErrorKind::ProofTampered, "bad decl kind"),
         };
-        decls.push(RawDecl { name_str, name_hash, kind, level_params, type_expr, value_expr, ctor_parent, is_struct_proj_target });
+        decls.push(RawDecl { name_str, name_hash, kind, level_params, type_expr, value_expr });
     }
     validate_nld1_stream_exhaustion(cur.pos, wire.len())
         .map_err(|e| AdmitError::new(AdmitErrorKind::ProofTampered, format!("trailing bytes: {e:?}")))?;
@@ -486,12 +514,98 @@ fn ensure_sort(
     let succ_lvl_id = base_lvl_len + delta_lvls.len() as u32;
     delta_lvls.push(level_node_succ(lvl_id));
     let succ_expr_id = exs.len() as u32;
-    let cur_expr_id = succ_expr_id + 1;
-    exs.push(CicExprNode { kind: CicExprKind::Sort, a: succ_lvl_id, b: succ_expr_id, c: 0 });
+    exs.push(CicExprNode { kind: CicExprKind::Sort, a: succ_lvl_id, b: u32::MAX, c: 0 });
+    let cur_expr_id = exs.len() as u32;
     exs.push(CicExprNode { kind: CicExprKind::Sort, a: lvl_id, b: succ_expr_id, c: 0 });
-    sort_cache.insert(succ_lvl_id, succ_expr_id);
     sort_cache.insert(lvl_id, cur_expr_id);
     cur_expr_id
+}
+
+struct LowerCtx<'a> {
+    decoded: &'a DecodedNld1, base_lvl_len: u32,
+    base_cfg: noble_pcc_elf_core::lean_kernel_ind_core::driver::CicEnvConfig,
+    name_to_id: &'a BTreeMap<String, u32>, decl_type_by_id: BTreeMap<u32, u32>,
+    sort_cache: BTreeMap<u32, u32>, intern: BTreeMap<(u8, u32, u32, u32), u32>,
+    delta_levels: Vec<LevelNode>, exprs: Vec<CicExprNode>, map_eid: Vec<Option<u32>>,
+}
+
+impl<'a> LowerCtx<'a> {
+    fn lower(&mut self, root: u32) -> Result<u32, AdmitError> {
+        let mut stack = vec![(root, false)];
+        while let Some((eid, ready)) = stack.pop() {
+            if self.map_eid[eid as usize].is_some() { continue; }
+            if !ready {
+                stack.push((eid, true));
+                match &self.decoded.exprs[eid as usize] {
+                    RawExpr::App { f, a } => { stack.push((*a, false)); stack.push((*f, false)); }
+                    RawExpr::Lam { bi: _, ty, body } | RawExpr::Forall { bi: _, ty, body } => { stack.push((*body, false)); stack.push((*ty, false)); }
+                    RawExpr::Let { nondep: _, ty, val, body } => { stack.push((*body, false)); stack.push((*val, false)); stack.push((*ty, false)); }
+                    RawExpr::Proj { ty_name: _, idx: _, st } => stack.push((*st, false)),
+                    RawExpr::BVar(_) | RawExpr::Sort(_) | RawExpr::Const { name: _, us: _ } | RawExpr::NatLit(_) | RawExpr::StrLit(_) => {}
+                }
+                continue;
+            }
+            let get = |m: &[Option<u32>], x: u32| m[x as usize].ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "unlowered child"));
+            let node = match &self.decoded.exprs[eid as usize] {
+                RawExpr::BVar(v) => CicExprNode { kind: CicExprKind::BVar, a: (*v).min(u32::MAX as u64) as u32, b: 0, c: 0 },
+                RawExpr::Sort(lid) => {
+                    let mapped = if *lid == 0 { 0 } else { self.base_lvl_len + *lid - 1 };
+                    let id = ensure_sort(mapped, self.base_lvl_len, &mut self.sort_cache, &mut self.delta_levels, &mut self.exprs);
+                    self.map_eid[eid as usize] = Some(id);
+                    continue;
+                }
+                RawExpr::Const { name, us } => {
+                    let rendered = render_name(&self.decoded.strings, &self.decoded.names, *name);
+                    let cid = *self.name_to_id.get(&rendered).ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("unknown const `{rendered}`")))?;
+                    let cty = *self.decl_type_by_id.get(&cid).ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("const `{rendered}` not declared")))?;
+                    CicExprNode { kind: CicExprKind::Const, a: cid, b: us.len() as u32, c: cty }
+                }
+                RawExpr::App { f, a } => {
+                    let (fi, ai) = (get(&self.map_eid, *f)?, get(&self.map_eid, *a)?);
+                    let cod = match self.exprs[fi as usize] {
+                        CicExprNode { kind: CicExprKind::Const, a: _, b: _, c }
+                        | CicExprNode { kind: CicExprKind::App, a: _, b: _, c } => match self.exprs[c as usize] {
+                            CicExprNode { kind: CicExprKind::ForallE, a: _, b: body_ty, c: _ } => body_ty,
+                            CicExprNode { kind: _, a: _, b: _, c: _ } => 0,
+                        },
+                        CicExprNode { kind: _, a: _, b: _, c: _ } => 0,
+                    };
+                    CicExprNode { kind: CicExprKind::App, a: fi, b: ai, c: cod }
+                }
+                RawExpr::Lam { bi: _, ty, body } => {
+                    let (ti, bi) = (get(&self.map_eid, *ty)?, get(&self.map_eid, *body)?);
+                    let prop = ensure_sort(0, self.base_lvl_len, &mut self.sort_cache, &mut self.delta_levels, &mut self.exprs);
+                    let pi = self.exprs.len() as u32;
+                    self.exprs.push(CicExprNode { kind: CicExprKind::ForallE, a: ti, b: bi, c: prop });
+                    CicExprNode { kind: CicExprKind::Lam, a: ti, b: bi, c: pi }
+                }
+                RawExpr::Forall { bi: _, ty, body } => {
+                    let (ti, bi) = (get(&self.map_eid, *ty)?, get(&self.map_eid, *body)?);
+                    let prop = ensure_sort(0, self.base_lvl_len, &mut self.sort_cache, &mut self.delta_levels, &mut self.exprs);
+                    CicExprNode { kind: CicExprKind::ForallE, a: ti, b: bi, c: prop }
+                }
+                RawExpr::Let { nondep: _, ty, val, body } => CicExprNode {
+                    kind: CicExprKind::LetE, a: get(&self.map_eid, *ty)?, b: get(&self.map_eid, *val)?, c: get(&self.map_eid, *body)?,
+                },
+                RawExpr::NatLit(si) => CicExprNode { kind: CicExprKind::LitNat, a: *si, b: self.base_cfg.nat_const_expr, c: 0 },
+                RawExpr::StrLit(si) => CicExprNode { kind: CicExprKind::LitStr, a: *si, b: self.base_cfg.string_const_expr, c: 0 },
+                RawExpr::Proj { ty_name, idx: fi, st } => {
+                    let rendered = render_name(&self.decoded.strings, &self.decoded.names, *ty_name);
+                    let tid = *self.name_to_id.get(&rendered).ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("unknown proj `{rendered}`")))?;
+                    CicExprNode { kind: CicExprKind::Proj, a: tid, b: (*fi).min(u32::MAX as u64) as u32, c: get(&self.map_eid, *st)? }
+                }
+            };
+            let key = (node.kind as u8, node.a, node.b, node.c);
+            let id = if let Some(&existing) = self.intern.get(&key) { existing } else {
+                let new_id = self.exprs.len() as u32;
+                self.exprs.push(node);
+                self.intern.insert(key, new_id);
+                new_id
+            };
+            self.map_eid[eid as usize] = Some(id);
+        }
+        self.map_eid[root as usize].ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "failed to lower expr"))
+    }
 }
 
 pub fn replay_nld1_with_driver(
@@ -504,7 +618,7 @@ pub fn replay_nld1_with_driver(
     let decoded = decode_nld1_wire(nld1_wire)?;
     let base_lvl_len = base.base_levels.len() as u32;
     let remap_lvl = |lid: u32| if lid == 0 { 0 } else { base_lvl_len + lid - 1 };
-    let mut delta_levels: Vec<LevelNode> = decoded.levels.iter().map(|&n| match n.kind {
+    let delta_levels: Vec<LevelNode> = decoded.levels.iter().map(|&n| match n.kind {
         LevelNodeKind::Zero | LevelNodeKind::Param => n,
         LevelNodeKind::Succ => level_node_succ(remap_lvl(n.a)),
         LevelNodeKind::Max => level_node_max(remap_lvl(n.a), remap_lvl(n.b)),
@@ -526,111 +640,59 @@ pub fn replay_nld1_with_driver(
         .ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "target_root missing in delta"))?;
 
     let base_expr_len = base.base_exprs.len() as u32;
-    let mut exprs = base.base_exprs.clone();
-    let mut sort_cache = BTreeMap::new();
-    let mut intern: BTreeMap<(u8, u32, u32, u32), u32> = BTreeMap::new();
-    for (idx, e) in exprs.iter().enumerate() {
+    let (mut sort_cache, mut intern) = (BTreeMap::new(), BTreeMap::<(u8, u32, u32, u32), u32>::new());
+    for (idx, e) in base.base_exprs.iter().enumerate() {
         intern.insert((e.kind as u8, e.a, e.b, e.c), idx as u32);
-        if matches!(e.kind, CicExprKind::Sort) { sort_cache.insert(e.a, idx as u32); }
+        if matches!(e.kind, CicExprKind::Sort) && (e.b as usize) < base.base_exprs.len() && e.b != idx as u32 {
+            sort_cache.insert(e.a, idx as u32);
+        }
     }
     let mut decl_type_by_id = BTreeMap::new();
     for d in &base.base_env { decl_type_by_id.insert(d.name, d.type_expr); }
+    let mut ctx = LowerCtx {
+        decoded: &decoded, base_lvl_len, base_cfg: base.env_cfg, name_to_id: &name_to_id,
+        decl_type_by_id, sort_cache, intern, delta_levels,
+        exprs: base.base_exprs.clone(), map_eid: vec![None; decoded.exprs.len()],
+    };
 
-    let mut map_eid: Vec<u32> = Vec::with_capacity(decoded.exprs.len());
-    for raw in &decoded.exprs {
-        let node = match raw {
-            RawExpr::BVar(v) => CicExprNode { kind: CicExprKind::BVar, a: (*v).min(u32::MAX as u64) as u32, b: 0, c: 0 },
-            RawExpr::Sort(lid) => {
-                let mapped = remap_lvl(*lid);
-                let succ_lvl = base_lvl_len + delta_levels.len() as u32;
-                delta_levels.push(level_node_succ(mapped));
-                let succ_sort = ensure_sort(succ_lvl, base_lvl_len, &mut sort_cache, &mut delta_levels, &mut exprs);
-                CicExprNode { kind: CicExprKind::Sort, a: mapped, b: succ_sort, c: 0 }
-            }
-            RawExpr::Const { name, us } => {
-                let rendered = render_name(&decoded.strings, &decoded.names, *name);
-                let cid = *name_to_id.get(&rendered)
-                    .ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("unknown const `{rendered}`")))?;
-                CicExprNode { kind: CicExprKind::Const, a: cid, b: us.len() as u32, c: decl_type_by_id.get(&cid).copied().unwrap_or(0) }
-            }
-            RawExpr::App { f, a } => {
-                let (fi, ai) = (map_eid[*f as usize], map_eid[*a as usize]);
-                let cod = match exprs[fi as usize] {
-                    CicExprNode { kind: CicExprKind::Const, a: _, b: _, c }
-                    | CicExprNode { kind: CicExprKind::App, a: _, b: _, c } => match exprs[c as usize] {
-                        CicExprNode { kind: CicExprKind::ForallE, a: _, b: body_ty, c: _ } => body_ty,
-                        CicExprNode { kind: _, a: _, b: _, c: _ } => 0,
-                    },
-                    CicExprNode { kind: _, a: _, b: _, c: _ } => 0,
-                };
-                CicExprNode { kind: CicExprKind::App, a: fi, b: ai, c: cod }
-            }
-            RawExpr::Lam { bi: _, ty, body } => {
-                let (ti, bi) = (map_eid[*ty as usize], map_eid[*body as usize]);
-                let prop = ensure_sort(0, base_lvl_len, &mut sort_cache, &mut delta_levels, &mut exprs);
-                let pi = exprs.len() as u32;
-                exprs.push(CicExprNode { kind: CicExprKind::ForallE, a: ti, b: bi, c: prop });
-                CicExprNode { kind: CicExprKind::Lam, a: ti, b: bi, c: pi }
-            }
-            RawExpr::Forall { bi: _, ty, body } => {
-                let prop = ensure_sort(0, base_lvl_len, &mut sort_cache, &mut delta_levels, &mut exprs);
-                CicExprNode { kind: CicExprKind::ForallE, a: map_eid[*ty as usize], b: map_eid[*body as usize], c: prop }
-            }
-            RawExpr::Let { nondep: _, ty, val, body } => CicExprNode {
-                kind: CicExprKind::LetE, a: map_eid[*ty as usize], b: map_eid[*val as usize], c: map_eid[*body as usize],
-            },
-            RawExpr::NatLit(si) => CicExprNode { kind: CicExprKind::LitNat, a: *si, b: base.env_cfg.nat_const_expr, c: 0 },
-            RawExpr::StrLit(si) => CicExprNode { kind: CicExprKind::LitStr, a: *si, b: base.env_cfg.string_const_expr, c: 0 },
-            RawExpr::Proj { ty_name, idx: fi, st } => {
-                let tid = *name_to_id.get(&render_name(&decoded.strings, &decoded.names, *ty_name)).unwrap_or(&0);
-                CicExprNode { kind: CicExprKind::Proj, a: tid, b: (*fi).min(u32::MAX as u64) as u32, c: map_eid[*st as usize] }
-            }
-        };
-        let key = (node.kind as u8, node.a, node.b, node.c);
-        let id = if let Some(&existing) = intern.get(&key) {
-            existing
-        } else {
-            let new_id = exprs.len() as u32;
-            exprs.push(node);
-            intern.insert(key, new_id);
-            if matches!(node.kind, CicExprKind::Sort) { sort_cache.entry(node.a).or_insert(new_id); }
-            new_id
-        };
-        map_eid.push(id);
-    }
-    for (d, &did) in decoded.decls.iter().zip(delta_ids.iter()) {
-        decl_type_by_id.insert(did, map_eid[d.type_expr as usize]);
-    }
+    let n = decoded.decls.len();
+    let mut env = Vec::with_capacity(n + base.base_env.len());
+    env.resize(n, CicDeclEntry {
+        name: 0, kind: DriverDeclKind::Axiom, level_params_len: 0, type_expr: 0, value_expr: None,
+        axiom_permitted: false, quot_eq_single_ctor: false, ind_mutual_scc_valid: false,
+        ind_ctors_strictly_positive: false, ctor_parent_ind: 0, is_struct_proj_target: false,
+    });
+    env.extend_from_slice(&base.base_env);
 
-    let (mut env, mut summaries) = (Vec::with_capacity(decoded.decls.len() + base.base_env.len()), Vec::with_capacity(decoded.decls.len()));
-    let mut target_info = None;
-    for (d, &did) in decoded.decls.iter().zip(delta_ids.iter()).rev() {
+    let (mut summaries, mut target_info) = (Vec::with_capacity(n), None);
+    for (idx, (d, &did)) in decoded.decls.iter().zip(delta_ids.iter()).enumerate() {
+        if matches!(d.kind, DriverDeclKind::Quot | DriverDeclKind::Ind | DriverDeclKind::Ctor | DriverDeclKind::Rec) {
+            return deny(AdmitErrorKind::ReplayFailed, format!("unverified delta {:?} `{}` forbidden", d.kind, d.name_str));
+        }
         let axiom_bit = if matches!(d.kind, DriverDeclKind::Axiom) {
             verify_permitted_axiom_shape(&decoded.strings, &decoded.names, &decoded.levels, &decoded.exprs, d)?
         } else { 0u8 };
-        let (type_id, val_id) = (map_eid[d.type_expr as usize], d.value_expr.map(|v| map_eid[v as usize]));
-        let parent_id = if d.ctor_parent == 0 { 0 } else {
-            *name_to_id.get(&render_name(&decoded.strings, &decoded.names, d.ctor_parent)).unwrap_or(&0)
-        };
-        env.push(CicDeclEntry {
+        let type_id = ctx.lower(d.type_expr)?;
+        let val_id = match d.value_expr { Some(v) => Some(ctx.lower(v)?), None => None };
+        let entry = CicDeclEntry {
             name: did, kind: d.kind, level_params_len: d.level_params.len() as u32,
             type_expr: type_id, value_expr: val_id, axiom_permitted: axiom_bit != 0,
-            quot_eq_single_ctor: true, ind_mutual_scc_valid: true, ind_ctors_strictly_positive: true,
-            ctor_parent_ind: parent_id, is_struct_proj_target: d.is_struct_proj_target,
-        });
-        let type_is_strict_prop = matches!(d.kind, DriverDeclKind::Thm) && match exprs.get(type_id as usize) {
-            Some(&CicExprNode { kind: CicExprKind::Sort, a, b: _, c: _ }) => is_strict_prop_sort(&base.base_levels, &delta_levels, a, fuel).unwrap_or(false),
-            _ => true,
+            quot_eq_single_ctor: false, ind_mutual_scc_valid: false, ind_ctors_strictly_positive: false,
+            ctor_parent_ind: 0, is_struct_proj_target: false,
         };
+        check_decl_fuel_driver(&base.base_levels, &ctx.delta_levels, &ctx.exprs, &env[n - idx..], base.env_cfg, entry, fuel)
+            .map_err(|e| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("check_decl_fuel_driver `{}`: {e:?}", d.name_str)))?;
+        env[n - 1 - idx] = entry;
+        ctx.decl_type_by_id.insert(did, type_id);
         if did == target_id { target_info = Some((matches!(d.kind, DriverDeclKind::Thm), d.level_params.is_empty(), d.type_expr)); }
         summaries.push(VerifiedDeclSummary {
             name: did, kind: d.kind, permitted_axiom_bit: axiom_bit, is_monomorphic: d.level_params.is_empty(),
-            type_is_strict_prop, value_matches_type: true, kind_obligations_verified: true,
+            type_is_strict_prop: matches!(d.kind, DriverDeclKind::Thm),
+            value_matches_type: val_id.is_some(), kind_obligations_verified: true,
         });
     }
-    env.extend_from_slice(&base.base_env);
 
-    let _checked_ty = check_theorem_fuel_driver(&base.base_levels, &delta_levels, &exprs, &env, base.env_cfg, target_id, fuel)
+    let _checked_ty = check_theorem_fuel_driver(&base.base_levels, &ctx.delta_levels, &ctx.exprs, &env, base.env_cfg, target_id, fuel)
         .map_err(|e| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("check_theorem_fuel_driver: {e:?}")))?;
     let (is_thm, level_params_empty, raw_ty) = target_info.ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "target_root absent"))?;
     let stmt_b3 = compute_canonical_expr_blake3(&decoded, raw_ty);

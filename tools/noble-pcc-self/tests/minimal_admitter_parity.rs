@@ -32,7 +32,10 @@ use noble_pcc_elf_core::pqc_lms_core::{
 use noble_pcc_self::auth::{
     canonical_v3_signing_message, is_dev_ci_pubkey_wire, DEV_CI_LMS_PUBKEY_BLAKE3,
 };
-use noble_pcc_self::nld1_cic::{compute_canonical_expr_blake3, decode_nld1_wire};
+use noble_pcc_self::nld1_cic::{
+    compute_canonical_expr_blake3, decode_nld1_wire, replay_nld1_with_driver,
+    verify_nld1_permitted_axioms,
+};
 use noble_pcc_self::npkg_v3::verify_npkg_v3_structure;
 use noble_pcc_self::types::{
     AdmitAuth, AdmitDecision, AdmitErrorKind, AdmitPolicy, ExpectedStatement, MinimalBaseCheckpoint,
@@ -222,8 +225,36 @@ fn expected_stmt_for_nld1(nld1: &[u8]) -> ExpectedStatement {
     ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 0))
 }
 
-fn build_valid_elf64(e_type: u16, e_machine: u16) -> Vec<u8> {
-    let mut elf = vec![0u8; 4096];
+fn build_exec_text_and_spans(syms: &[SymBuild<'_>], rx_gap_word: &[u8]) -> (Vec<u8>, Vec<(u32, u32)>) {
+    let mut exec_text = Vec::new();
+    let mut sym_spans = Vec::new();
+    let pad_to = |buf: &mut Vec<u8>, target: usize| {
+        while buf.len() < target {
+            let rem = target - buf.len();
+            if rem >= rx_gap_word.len() {
+                buf.extend_from_slice(rx_gap_word);
+            } else {
+                buf.push(0);
+            }
+        }
+    };
+    for (idx, s) in syms.iter().enumerate() {
+        if idx > 0 {
+            let aligned = align_up(exec_text.len(), 16);
+            pad_to(&mut exec_text, aligned);
+        }
+        let off = exec_text.len() as u32;
+        exec_text.extend_from_slice(s.code);
+        sym_spans.push((off, s.code.len() as u32));
+    }
+    let exec_padded = align_up(exec_text.len().max(16), 16);
+    pad_to(&mut exec_text, exec_padded);
+    (exec_text, sym_spans)
+}
+
+fn build_valid_elf64_with_exec(e_type: u16, e_machine: u16, exec_text: &[u8]) -> Vec<u8> {
+    let p_off: usize = 0x1000;
+    let mut elf = vec![0u8; p_off + exec_text.len()];
     elf[0..4].copy_from_slice(&ELF_MAGIC);
     elf[4] = ELFCLASS64;
     elf[5] = ELFDATA2LSB;
@@ -231,30 +262,37 @@ fn build_valid_elf64(e_type: u16, e_machine: u16) -> Vec<u8> {
     elf[16..18].copy_from_slice(&e_type.to_le_bytes());
     elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
     elf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
-    let entry: u64 = 0x1000;
+    let entry: u64 = 0x2000;
     elf[24..32].copy_from_slice(&entry.to_le_bytes());
     elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
     elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
     elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
     elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // 2 phdrs: PT_LOAD(RX) + PT_GNU_STACK(RW)
 
-    // Phdr 0: PT_LOAD (PF_R | PF_X), offset=0x1000? Use offset=0x200, vaddr=0x1200 (congruent mod 4096!)
-    // Actually offset=0x000, vaddr=0x1000, filesz=0x400, memsz=0x400 -> congruent mod 4096 AND entry=0x1000 inside!
+    // Phdr 0: PT_LOAD (PF_R | PF_X), offset=0x1000, vaddr=0x2000, paddr=0x2000, filesz=memsz=exec_text.len()
     let p0 = 64;
+    let flen = exec_text.len() as u64;
     elf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
     elf[p0 + 4..p0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
-    elf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
-    elf[p0 + 16..p0 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
-    elf[p0 + 24..p0 + 32].copy_from_slice(&0x1000u64.to_le_bytes());
-    elf[p0 + 32..p0 + 40].copy_from_slice(&0x400u64.to_le_bytes());
-    elf[p0 + 40..p0 + 48].copy_from_slice(&0x400u64.to_le_bytes());
+    elf[p0 + 8..p0 + 16].copy_from_slice(&(p_off as u64).to_le_bytes());
+    elf[p0 + 16..p0 + 24].copy_from_slice(&entry.to_le_bytes());
+    elf[p0 + 24..p0 + 32].copy_from_slice(&entry.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&flen.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&flen.to_le_bytes());
     elf[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
 
     // Phdr 1: PT_GNU_STACK (PF_R | PF_W, NX!)
     let p1 = 64 + 56;
     elf[p1..p1 + 4].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
     elf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+
+    elf[p_off..p_off + exec_text.len()].copy_from_slice(exec_text);
     elf
+}
+
+fn build_valid_elf64(e_type: u16, e_machine: u16) -> Vec<u8> {
+    let default_exec = [0x48u8, 0x31, 0xc0, 0xc3, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90];
+    build_valid_elf64_with_exec(e_type, e_machine, &default_exec)
 }
 
 struct SymBuild<'a> {
@@ -270,31 +308,17 @@ fn align_up(v: usize, a: usize) -> usize {
     (v + a - 1) & !(a - 1)
 }
 
-fn build_valid_npkg_v3(
+fn build_valid_npkg_v3_with_gap(
     spec_id: [u8; 32],
     elf_exec: bool,
     payload: &[u8],
     syms: &[SymBuild<'_>],
-    rx_gap_byte: u8,
+    rx_gap_word: &[u8],
 ) -> Vec<u8> {
     let contract_id = [0x22u8; 32];
     let abi_id = [0x33u8; 32];
     let metadata = br#"{"schema":"noble-npkg-v3-test/v1"}"#;
-
-    // Build exec_text with 16-byte alignment between symbols using rx_gap_byte
-    let mut exec_text = Vec::new();
-    let mut sym_spans = Vec::new();
-    for (idx, s) in syms.iter().enumerate() {
-        if idx > 0 {
-            let aligned = align_up(exec_text.len(), 16);
-            exec_text.resize(aligned, rx_gap_byte);
-        }
-        let off = exec_text.len() as u32;
-        exec_text.extend_from_slice(s.code);
-        sym_spans.push((off, s.code.len() as u32));
-    }
-    let exec_padded = align_up(exec_text.len().max(16), 16);
-    exec_text.resize(exec_padded, rx_gap_byte);
+    let (exec_text, sym_spans) = build_exec_text_and_spans(syms, rx_gap_word);
 
     // Build symtab (128 B each)
     let mut symtab = vec![0u8; syms.len() * 128];
@@ -396,6 +420,28 @@ fn build_valid_npkg_v3(
 
     reseal_npkg_v3_header(&mut buf);
     buf
+}
+
+fn build_valid_npkg_v3(
+    spec_id: [u8; 32],
+    elf_exec: bool,
+    payload: &[u8],
+    syms: &[SymBuild<'_>],
+    rx_gap_byte: u8,
+) -> Vec<u8> {
+    build_valid_npkg_v3_with_gap(spec_id, elf_exec, payload, syms, &[rx_gap_byte])
+}
+
+fn build_valid_npkg_v3_auto_elf(
+    spec_id: [u8; 32],
+    elf_exec: bool,
+    e_machine: u16,
+    syms: &[SymBuild<'_>],
+    rx_gap_word: &[u8],
+) -> Vec<u8> {
+    let (exec_text, _) = build_exec_text_and_spans(syms, rx_gap_word);
+    let elf = build_valid_elf64_with_exec(if elf_exec { ET_EXEC } else { ET_DYN }, e_machine, &exec_text);
+    build_valid_npkg_v3_with_gap(spec_id, elf_exec, &elf, syms, rx_gap_word)
 }
 
 fn reseal_npkg_v3_header(buf: &mut [u8]) {
@@ -765,16 +811,15 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
         }
     }
 
-    // 6. AArch64 and RISC-V 64 valid .npkg v3 admission
-    for (isa, mach, code4) in [
-        (MinimalIsaProfile::Aarch64Neon, EM_AARCH64, [0xc0u8, 0x03, 0x5f, 0xd6]),
-        (MinimalIsaProfile::Riscv64, EM_RISCV, [0x67u8, 0x80, 0x00, 0x00]),
+    // 6. AArch64 and RISC-V 64 valid .npkg v3 admission (with real ELF PT_LOAD PF_X == exec_text)
+    for (isa, mach, code4, nop4) in [
+        (MinimalIsaProfile::Aarch64Neon, EM_AARCH64, [0xc0u8, 0x03, 0x5f, 0xd6], [0x1fu8, 0x20, 0x03, 0xd5]),
+        (MinimalIsaProfile::Riscv64, EM_RISCV, [0x67u8, 0x80, 0x00, 0x00], [0x13u8, 0x00, 0x00, 0x00]),
     ] {
-        let elf_t = build_valid_elf64(ET_DYN, mach);
-        let pkg_t = build_valid_npkg_v3(
+        let pkg_t = build_valid_npkg_v3_auto_elf(
             spec_id,
             false,
-            &elf_t,
+            mach,
             &[SymBuild {
                 name: "k_ret",
                 isa,
@@ -783,7 +828,7 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
                 target_root: "thm_kernel_ok",
                 nld1: &nld1,
             }],
-            0x00,
+            &nop4,
         );
         let mut sm = BTreeMap::new();
         sm.insert((isa.as_str().to_string(), "k_ret".to_string()), exp_stmt);
@@ -799,6 +844,495 @@ fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
             AdmitDecision::Admitted(_)
         ));
     }
+}
+
+/// P0-1 & P1-3 Exploit Regression Suite:
+/// - Rejects forged `Rec fake_rec : False`, `Ind fake_ind : False`, `Quot fake_quot : False`,
+///   `Ctor fake_ctor : False`, `Thm bad_val : P := f` / `False := p`, and `Def bad_def : False := p`.
+/// - Confirms valid multi-decl delta call (`Def g : P -> P := f; Thm root : P := g p`) resolves
+///   `decl_type_by_id` + `App.c` cleanly and `Sort` lowering emits zero self-cycles.
+#[test]
+fn exploit_regression_cic_forgery_and_delta_order() {
+    let base = test_base_checkpoint();
+    let limits = default_limits();
+
+    // Helper: build NLD1 with `[fake_decl : False, Thm root : False := Const(fake_decl)]`
+    let build_false_forgery = |kind: u8, fake_name: &str| -> (Vec<u8>, ExpectedStatement) {
+        let mut p = Vec::new();
+        let strs = ["False", fake_name, "root_false", "P"];
+        for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        for idx in 0..4u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+        // Expr 0: Const("False", []), Expr 1: Const(fake_name, [])
+        p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0);
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0);
+        // Decl 0: forged decl of kind `kind` with type_expr = 0 (False)
+        p.push(kind);
+        push_var_u32(&mut p, 2); // name = fake_name
+        push_var_u32(&mut p, 0); // lps = []
+        push_var_u32(&mut p, 0); // type = False
+        match kind {
+            4 => p.push(0), // Quot(QuotKind::Type)
+            5 => {
+                // Ind: np=0, ni=0, all=[fake_name], ctors=[], is_rec=false, is_refl=false, num_nested=0
+                push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+                push_var_u32(&mut p, 0);
+                p.push(0); p.push(0); push_var_u32(&mut p, 0);
+            }
+            6 => {
+                // Ctor: parent=4 ("P"), cidx=0, np=0, nf=0
+                push_var_u32(&mut p, 4);
+                push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+            }
+            7 => {
+                // Rec: all=[fake_name], np=0, ni=0, nm=0, nmin=0, rules=[], k=false
+                push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+                for _ in 0..4 { push_var_u32(&mut p, 0); }
+                push_var_u32(&mut p, 0);
+                p.push(0);
+            }
+            _ => unreachable!(),
+        }
+        // Decl 1: Thm root_false : False := Const(fake_name)
+        p.push(2);
+        push_var_u32(&mut p, 3);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 0);
+        push_var_u32(&mut p, 1);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 4, 4, 0, 2, &p);
+        let exp = expected_stmt_for_nld1(&wire);
+        (wire, exp)
+    };
+
+    for (kind, name) in [(7u8, "fake_rec"), (5u8, "fake_ind"), (4u8, "fake_quot"), (6u8, "fake_ctor")] {
+        let (wire, exp) = build_false_forgery(kind, name);
+        let res = replay_nld1_with_driver(&base, &wire, "root_false", &exp, limits, 64);
+        assert!(res.is_err(), "P0-1 EXPLOIT BYPASS: forged {name} (kind={kind}) proved False!");
+    }
+
+    // Exploit: Thm bad_val : False := Const(p) (wrong value type P != False)
+    {
+        let mut p = Vec::new();
+        for s in ["False", "p", "thm_bad_val"] { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        for idx in 0..3u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+        p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // 0: False
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 1: p
+        p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 2, &p);
+        let exp = expected_stmt_for_nld1(&wire);
+        assert!(
+            replay_nld1_with_driver(&base, &wire, "thm_bad_val", &exp, limits, 64).is_err(),
+            "P0-1 EXPLOIT BYPASS: Thm bad_val : False := p was accepted!"
+        );
+    }
+
+    // Exploit: Def bad_def : False := Const(p) followed by valid Thm ok : P := p
+    {
+        let mut p = Vec::new();
+        for s in ["False", "P", "p", "bad_def", "thm_ok"] { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        for idx in 0..5u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+        p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // 0: False
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 1: P
+        p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); // 2: p
+        // Decl 0: Def bad_def : False := p (hint=0)
+        p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); p.push(0);
+        // Decl 1: Thm thm_ok : P := p
+        p.push(2); push_var_u32(&mut p, 5); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 5, 5, 0, 3, &p);
+        let dec = decode_nld1_wire(&wire).expect("decode");
+        let exp = ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 1));
+        assert!(
+            replay_nld1_with_driver(&base, &wire, "thm_ok", &exp, limits, 64).is_err(),
+            "P0-1 EXPLOIT BYPASS: ill-typed Def bad_def : False := p was accepted!"
+        );
+    }
+
+    // Positive control (Finding 3): delta Def g : P -> P := f; Thm root_delta_call : P := g p
+    // AND Def my_prop : Sort(Succ 0) := Sort(0) (tests ensure_sort non-cycle!)
+    {
+        let mut p = Vec::new();
+        for s in ["P", "f", "p", "g", "my_prop", "root_delta_call"] {
+            push_var_u32(&mut p, s.len() as u32);
+            p.extend_from_slice(s.as_bytes());
+        }
+        for idx in 0..6u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+        // Levels (1-based): 1 = Succ(0)
+        p.push(1); push_var_u32(&mut p, 0);
+        // Exprs:
+        // 0: Const("P")
+        p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0);
+        // 1: Forall(0, 0, P, P) = P -> P
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+        // 2: Const("f")
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0);
+        // 3: Const("g")
+        p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 0);
+        // 4: Const("p")
+        p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0);
+        // 5: App(g, p)
+        p.push(3); push_var_u32(&mut p, 3); push_var_u32(&mut p, 4);
+        // 6: Sort(0) = Prop
+        p.push(1); push_var_u32(&mut p, 0);
+        // 7: Sort(1) = Type 0 (Succ 0)
+        p.push(1); push_var_u32(&mut p, 1);
+        // Decl 0: Def g : P -> P := f
+        p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); p.push(0);
+        // Decl 1: Def my_prop : Sort(Succ 0) := Sort(0)
+        p.push(1); push_var_u32(&mut p, 5); push_var_u32(&mut p, 0); push_var_u32(&mut p, 7); push_var_u32(&mut p, 6); p.push(0);
+        // Decl 2: Thm root_delta_call : P := g p
+        p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 3, 6, 6, 1, 8, &p);
+        let exp = expected_stmt_for_nld1(&wire);
+        let (rcpt, _) = replay_nld1_with_driver(&base, &wire, "root_delta_call", &exp, limits, 64)
+            .expect("valid delta Def g + Sort(Succ 0) + Thm g p must pass");
+        assert_eq!(rcpt.delta_checked_defs, 2);
+        assert_eq!(rcpt.delta_checked_theorems, 1);
+    }
+}
+
+/// P0-2 Exploit Regression Suite:
+/// - Rejects forged `axiom Quot.sound.{u} {α : Sort u} {_ _ _ _ : Prop} : @Eq.{u} Prop True False`
+/// - Rejects `Succ(lp)` level spoof in `Classical.choice` and `Quot.sound`
+/// - Rejects `propext` with `@Eq.{0}` (instead of `@Eq.{Succ 0}`)
+/// - Confirms exact canonical Lean 4.35 `propext`, `Classical.choice`, and `Quot.sound` ALL pass!
+#[test]
+fn exploit_regression_forged_axioms_and_level_param() {
+    // 1. Exploit: axiom Quot.sound.{u} {α : Sort u} {_ _ _ _ : Prop} : @Eq.{u} Prop True False
+    let build_forged_quot_sound = |use_succ_spoof: bool| -> Vec<u8> {
+        let mut p = Vec::new();
+        let strs = ["Quot", "sound", "u", "Eq", "True", "False"];
+        for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        // Names (1-based): 1=Quot, 2=Quot.sound, 3=u, 4=Eq, 5=True, 6=False
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 1: Quot
+        p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 2: Quot.sound
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 3: u
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: Eq
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 4); // 5: True
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: False
+        // Levels: 1 = Param(3), 2 = Succ(1) (if spoofed, use level 2 where Param(3) expected!)
+        p.push(4); push_var_u32(&mut p, 3); // 1: Param(u)
+        p.push(1); push_var_u32(&mut p, 1); // 2: Succ(Param(u))
+        let u_lvl = if use_succ_spoof { 2u32 } else { 1u32 };
+        // Exprs:
+        // 0: Sort(0) = Prop
+        p.push(1); push_var_u32(&mut p, 0);
+        // 1: Sort(u_lvl)
+        p.push(1); push_var_u32(&mut p, u_lvl);
+        // 2: Const("Eq", [u_lvl])
+        p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 1); push_var_u32(&mut p, u_lvl);
+        // 3: Const("True", [])
+        p.push(2); push_var_u32(&mut p, 5); push_var_u32(&mut p, 0);
+        // 4: Const("False", [])
+        p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 0);
+        // 5: App(Eq, Prop)
+        p.push(3); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0);
+        // 6: App(App(Eq, Prop), True)
+        p.push(3); push_var_u32(&mut p, 5); push_var_u32(&mut p, 3);
+        // 7: App(App(App(Eq, Prop), True), False)
+        p.push(3); push_var_u32(&mut p, 6); push_var_u32(&mut p, 4);
+        // 8: Forall(bi=0, Prop, 7)
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 7);
+        // 9: Forall(bi=1, Prop, 8)
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 8);
+        // 10: Forall(bi=1, Prop, 9)
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 9);
+        // 11: Forall(bi=1, Prop, 10)
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 10);
+        // 12: Forall(bi=1, Sort(u_lvl), 11)
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 11);
+        // Decl: Axiom Quot.sound.{u} : expr 12
+        p.push(0); push_var_u32(&mut p, 2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 3); push_var_u32(&mut p, 12);
+        seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 6, 6, 2, 13, &p)
+    };
+
+    for spoof in [false, true] {
+        let wire = build_forged_quot_sound(spoof);
+        let dec = decode_nld1_wire(&wire).expect("structurally valid NLD1");
+        assert!(
+            verify_nld1_permitted_axioms(&dec).is_err(),
+            "P0-2 EXPLOIT BYPASS: forged Quot.sound (succ_spoof={spoof}) accepted!"
+        );
+    }
+
+    // 2. Exploit: Classical.choice with Succ(lp) spoof (level 2 = Succ(Param(u)) where Param(u) expected!)
+    //    AND level 2 = Succ(0) where a = 0 != lp vs level 2 = Succ(lp_name_idx) where n.a == lp!
+    {
+        let mut p = Vec::new();
+        let strs = ["Classical", "choice", "u", "Nonempty"];
+        for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        // Names: 1=u, 2=Classical, 3=Classical.choice, 4=Nonempty
+        // Put "u" at name_idx=1 so Succ(lvl_id=1) has LevelNode.a == 1 == lp!!
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 1: u
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 2: Classical
+        p.push(1); push_var_u32(&mut p, 2); push_var_u32(&mut p, 1); // 3: Classical.choice
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: Nonempty
+        // Levels: 1 = Succ(0), 2 = Succ(1) -> LevelNode { kind: Succ, a: 1 } == lp!
+        p.push(1); push_var_u32(&mut p, 0); // 1: Succ(0)
+        p.push(1); push_var_u32(&mut p, 1); // 2: Succ(1) -> has a == 1 == lp!
+        // Exprs:
+        p.push(1); push_var_u32(&mut p, 2); // 0: Sort(Succ(1))
+        p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 1: Nonempty.{Succ(1)}
+        p.push(0); push_var_u32(&mut p, 0); // 2: BVar(0)
+        p.push(0); push_var_u32(&mut p, 1); // 3: BVar(1)
+        p.push(3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 4: App(Nonempty, BVar(0))
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 4); push_var_u32(&mut p, 3); // 5: Nonempty α -> α
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: ∀ {α : Sort(Succ 1)}, ...
+        p.push(0); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 6);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 4, 4, 2, 7, &p);
+        let dec = decode_nld1_wire(&wire).expect("decode");
+        assert!(
+            verify_nld1_permitted_axioms(&dec).is_err(),
+            "P0-2 EXPLOIT BYPASS: Succ(lp) spoof on Classical.choice accepted!"
+        );
+    }
+
+    // 3. Exploit: propext with Eq.{Zero} instead of Eq.{Succ 0}
+    {
+        let mut p = Vec::new();
+        for s in ["propext", "Iff", "Eq"] { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        for idx in 0..3u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+        p.push(1); push_var_u32(&mut p, 0); // 0: Sort 0
+        p.push(0); push_var_u32(&mut p, 0); // 1: BVar 0
+        p.push(0); push_var_u32(&mut p, 1); // 2: BVar 1
+        p.push(0); push_var_u32(&mut p, 2); // 3: BVar 2
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 4: Iff
+        p.push(3); push_var_u32(&mut p, 4); push_var_u32(&mut p, 2); // 5: Iff a
+        p.push(3); push_var_u32(&mut p, 5); push_var_u32(&mut p, 1); // 6: Iff a b
+        p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // 7: Eq.{0} (WRONG!)
+        p.push(3); push_var_u32(&mut p, 7); push_var_u32(&mut p, 0); // 8: Eq.{0} Prop
+        p.push(3); push_var_u32(&mut p, 8); push_var_u32(&mut p, 3); // 9: Eq.{0} Prop a
+        p.push(3); push_var_u32(&mut p, 9); push_var_u32(&mut p, 2); // 10: Eq.{0} Prop a b
+        p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 6); push_var_u32(&mut p, 10);
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 11);
+        p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 12);
+        p.push(0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 13);
+        let wire = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 14, &p);
+        let dec = decode_nld1_wire(&wire).expect("decode");
+        assert!(
+            verify_nld1_permitted_axioms(&dec).is_err(),
+            "P0-2 EXPLOIT BYPASS: propext with Eq.{{0}} accepted!"
+        );
+    }
+
+    // 4. Positive control: exact canonical Lean 4.35 propext + Classical.choice + Quot.sound ALL pass!
+    let canon_axioms = build_canonical_three_axioms_nld1();
+    let dec = decode_nld1_wire(&canon_axioms).expect("decode canonical axioms");
+    assert_eq!(
+        verify_nld1_permitted_axioms(&dec).expect("canonical Lean 4.35 axioms must pass"),
+        0b111
+    );
+}
+
+fn build_canonical_three_axioms_nld1() -> Vec<u8> {
+    let mut p = Vec::new();
+    let strs = ["propext", "Iff", "Eq", "Classical", "choice", "Nonempty", "Quot", "sound", "mk", "u"];
+    for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+    // Names (1-based):
+    // 1=propext, 2=Iff, 3=Eq, 4=Classical, 5=Classical.choice, 6=Nonempty, 7=Quot, 8=Quot.sound, 9=Quot.mk, 10=u
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 1: propext
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); // 2: Iff
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 3: Eq
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: Classical
+    p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 4); // 5: Classical.choice
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: Nonempty
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 6); // 7: Quot
+    p.push(1); push_var_u32(&mut p, 7); push_var_u32(&mut p, 7); // 8: Quot.sound
+    p.push(1); push_var_u32(&mut p, 7); push_var_u32(&mut p, 8); // 9: Quot.mk
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 9); // 10: u
+    // Levels: 1 = Succ(0), 2 = Param(10 = u)
+    p.push(1); push_var_u32(&mut p, 0); // 1: Succ(0)
+    p.push(4); push_var_u32(&mut p, 10); // 2: Param(u)
+    // Shared atoms (0..7):
+    p.push(1); push_var_u32(&mut p, 0); // 0: Sort 0
+    p.push(1); push_var_u32(&mut p, 2); // 1: Sort u
+    p.push(0); push_var_u32(&mut p, 0); // 2: BVar 0
+    p.push(0); push_var_u32(&mut p, 1); // 3: BVar 1
+    p.push(0); push_var_u32(&mut p, 2); // 4: BVar 2
+    p.push(0); push_var_u32(&mut p, 3); // 5: BVar 3
+    p.push(0); push_var_u32(&mut p, 4); // 6: BVar 4
+    // propext (7..16):
+    p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 7: Iff
+    p.push(3); push_var_u32(&mut p, 7); push_var_u32(&mut p, 3); // 8: Iff a
+    p.push(3); push_var_u32(&mut p, 8); push_var_u32(&mut p, 2); // 9: Iff a b
+    p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 10: Eq.{Succ 0}
+    p.push(3); push_var_u32(&mut p, 10); push_var_u32(&mut p, 0); // 11: Eq.{Succ 0} Prop
+    p.push(3); push_var_u32(&mut p, 11); push_var_u32(&mut p, 4); // 12: Eq Prop a
+    p.push(3); push_var_u32(&mut p, 12); push_var_u32(&mut p, 3); // 13: Eq Prop a b
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 9); push_var_u32(&mut p, 13); // 14
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 14); // 15
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 15); // 16: propext ty
+    // Classical.choice (17..20):
+    p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 17: Nonempty.{u}
+    p.push(3); push_var_u32(&mut p, 17); push_var_u32(&mut p, 2); // 18: Nonempty α
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 18); push_var_u32(&mut p, 3); // 19
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 19); // 20: choice ty
+    // Quot.sound (21..41):
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); // 21: α -> Prop (BVar 1 -> Sort 0)
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 2); push_var_u32(&mut p, 21); // 22: α -> α -> Prop
+    p.push(3); push_var_u32(&mut p, 4); push_var_u32(&mut p, 3); // 23: r a
+    p.push(3); push_var_u32(&mut p, 23); push_var_u32(&mut p, 2); // 24: r a b
+    p.push(2); push_var_u32(&mut p, 7); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 25: Quot.{u}
+    p.push(3); push_var_u32(&mut p, 25); push_var_u32(&mut p, 6); // 26: Quot α
+    p.push(3); push_var_u32(&mut p, 26); push_var_u32(&mut p, 5); // 27: Quot α r
+    p.push(2); push_var_u32(&mut p, 9); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 28: Quot.mk.{u}
+    p.push(3); push_var_u32(&mut p, 28); push_var_u32(&mut p, 6); // 29: Quot.mk α
+    p.push(3); push_var_u32(&mut p, 29); push_var_u32(&mut p, 5); // 30: Quot.mk α r
+    p.push(3); push_var_u32(&mut p, 30); push_var_u32(&mut p, 4); // 31: Quot.mk α r a
+    p.push(3); push_var_u32(&mut p, 30); push_var_u32(&mut p, 3); // 32: Quot.mk α r b
+    p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2); // 33: Eq.{u}
+    p.push(3); push_var_u32(&mut p, 33); push_var_u32(&mut p, 27); // 34: Eq (Quot α r)
+    p.push(3); push_var_u32(&mut p, 34); push_var_u32(&mut p, 31); // 35: Eq ... (mk a)
+    p.push(3); push_var_u32(&mut p, 35); push_var_u32(&mut p, 32); // 36: Eq ... (mk a) (mk b)
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 24); push_var_u32(&mut p, 36); // 37
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 37); // 38: {b:α}
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 3); push_var_u32(&mut p, 38); // 39: {a:α}
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 22); push_var_u32(&mut p, 39); // 40: {r}
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 40); // 41: Quot.sound ty
+    // Decls:
+    p.push(0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 16);
+    p.push(0); push_var_u32(&mut p, 5); push_var_u32(&mut p, 1); push_var_u32(&mut p, 10); push_var_u32(&mut p, 20);
+    p.push(0); push_var_u32(&mut p, 8); push_var_u32(&mut p, 1); push_var_u32(&mut p, 10); push_var_u32(&mut p, 41);
+    seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 3, 10, 10, 2, 42, &p)
+}
+
+fn build_canonical_three_axioms_with_thm_nld1() -> Vec<u8> {
+    let mut p = Vec::new();
+    let strs = ["propext", "Iff", "Eq", "Classical", "choice", "Nonempty", "Quot", "sound", "mk", "u", "P", "p", "thm_ax_ok"];
+    for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 1: propext
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); // 2: Iff
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 3: Eq
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: Classical
+    p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 4); // 5: Classical.choice
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 5); // 6: Nonempty
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 6); // 7: Quot
+    p.push(1); push_var_u32(&mut p, 7); push_var_u32(&mut p, 7); // 8: Quot.sound
+    p.push(1); push_var_u32(&mut p, 7); push_var_u32(&mut p, 8); // 9: Quot.mk
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 9); // 10: u
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 10); // 11: P
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 11); // 12: p
+    p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 12); // 13: thm_ax_ok
+    p.push(1); push_var_u32(&mut p, 0); // lvl 1: Succ(0)
+    p.push(4); push_var_u32(&mut p, 10); // lvl 2: Param(u)
+    p.push(1); push_var_u32(&mut p, 0); // 0: Sort 0
+    p.push(1); push_var_u32(&mut p, 2); // 1: Sort u
+    for bv in 0..5u32 { p.push(0); push_var_u32(&mut p, bv); } // 2..6: BVar 0..4
+    // propext (7..16)
+    p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0);
+    p.push(3); push_var_u32(&mut p, 7); push_var_u32(&mut p, 3);
+    p.push(3); push_var_u32(&mut p, 8); push_var_u32(&mut p, 2);
+    p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1);
+    p.push(3); push_var_u32(&mut p, 10); push_var_u32(&mut p, 0);
+    p.push(3); push_var_u32(&mut p, 11); push_var_u32(&mut p, 4);
+    p.push(3); push_var_u32(&mut p, 12); push_var_u32(&mut p, 3);
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 9); push_var_u32(&mut p, 13);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 14);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 15);
+    // Classical.choice (17..20)
+    p.push(2); push_var_u32(&mut p, 6); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+    p.push(3); push_var_u32(&mut p, 17); push_var_u32(&mut p, 2);
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 18); push_var_u32(&mut p, 3);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 19);
+    // Quot.sound (21..41)
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0);
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 2); push_var_u32(&mut p, 21);
+    p.push(3); push_var_u32(&mut p, 4); push_var_u32(&mut p, 3);
+    p.push(3); push_var_u32(&mut p, 23); push_var_u32(&mut p, 2);
+    p.push(2); push_var_u32(&mut p, 7); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+    p.push(3); push_var_u32(&mut p, 25); push_var_u32(&mut p, 6);
+    p.push(3); push_var_u32(&mut p, 26); push_var_u32(&mut p, 5);
+    p.push(2); push_var_u32(&mut p, 9); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+    p.push(3); push_var_u32(&mut p, 28); push_var_u32(&mut p, 6);
+    p.push(3); push_var_u32(&mut p, 29); push_var_u32(&mut p, 5);
+    p.push(3); push_var_u32(&mut p, 30); push_var_u32(&mut p, 4);
+    p.push(3); push_var_u32(&mut p, 30); push_var_u32(&mut p, 3);
+    p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 1); push_var_u32(&mut p, 2);
+    p.push(3); push_var_u32(&mut p, 33); push_var_u32(&mut p, 27);
+    p.push(3); push_var_u32(&mut p, 34); push_var_u32(&mut p, 31);
+    p.push(3); push_var_u32(&mut p, 35); push_var_u32(&mut p, 32);
+    p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 24); push_var_u32(&mut p, 36);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 4); push_var_u32(&mut p, 37);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 3); push_var_u32(&mut p, 38);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 22); push_var_u32(&mut p, 39);
+    p.push(5); push_var_u32(&mut p, 0); p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 40);
+    // 42: Const("P"), 43: Const("p")
+    p.push(2); push_var_u32(&mut p, 11); push_var_u32(&mut p, 0);
+    p.push(2); push_var_u32(&mut p, 12); push_var_u32(&mut p, 0);
+    // Decls: 3 canonical axioms + mono Thm thm_ax_ok : P := p
+    p.push(0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 16);
+    p.push(0); push_var_u32(&mut p, 5); push_var_u32(&mut p, 1); push_var_u32(&mut p, 10); push_var_u32(&mut p, 20);
+    p.push(0); push_var_u32(&mut p, 8); push_var_u32(&mut p, 1); push_var_u32(&mut p, 10); push_var_u32(&mut p, 41);
+    p.push(2); push_var_u32(&mut p, 13); push_var_u32(&mut p, 0); push_var_u32(&mut p, 42); push_var_u32(&mut p, 43);
+    seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 4, 13, 13, 2, 44, &p)
+}
+
+/// P1-3 Exploit Regression Suite:
+/// - Rejects non-ELF payloads under `NPKG_FLAG_ELF_EXEC` / `NPKG_FLAG_ELF_DYN`
+/// - Rejects ELF64 with `e_phnum == 0`
+/// - Rejects `exec_text != ELF PT_LOAD PF_X`
+/// - Rejects `NPTB` `e_spec != header.spec_id`
+/// - Rejects single-ISA mixing `x86_64-avx2` and `x86_64-avx512vl` (shared 8-byte prefix)
+#[test]
+fn exploit_regression_npkg_elf_exectext_spec_binding() {
+    let nld1 = build_valid_nld1("thm_ok");
+    let spec_id = [0x11u8; 32];
+    let x86_code = [0x48u8, 0x31, 0xc0, 0xc3];
+    let sym = [SymBuild {
+        name: "k0", isa: MinimalIsaProfile::X86_64Baseline, code: &x86_code,
+        stack_bound: 64, target_root: "thm_ok", nld1: &nld1,
+    }];
+
+    // 1. Non-ELF payload under ELF_EXEC & ELF_DYN -> REJECTED!
+    let non_elf = vec![0x41u8; 4096];
+    for exec_f in [true, false] {
+        let pkg = build_valid_npkg_v3(spec_id, exec_f, &non_elf, &sym, 0x90);
+        assert!(verify_npkg_v3_structure(&pkg).is_err(), "non-ELF payload under ELF flag must fail");
+    }
+
+    // 2. ELF64 with e_phnum == 0 -> REJECTED!
+    let mut elf_zero_ph = build_valid_elf64(ET_EXEC, EM_X86_64);
+    elf_zero_ph[56..58].copy_from_slice(&0u16.to_le_bytes());
+    let pkg_zero_ph = build_valid_npkg_v3(spec_id, true, &elf_zero_ph, &sym, 0x90);
+    assert!(matches!(
+        verify_npkg_v3_structure(&pkg_zero_ph),
+        Err(e) if e.kind == AdmitErrorKind::ElfWxViolation
+    ));
+
+    // 3. ELF64 PT_LOAD(PF_X) bytes differ from exec_text -> REJECTED!
+    let mut elf_diff = build_valid_elf64(ET_EXEC, EM_X86_64);
+    elf_diff[0x1000] ^= 0x01;
+    let pkg_diff = build_valid_npkg_v3(spec_id, true, &elf_diff, &sym, 0x90);
+    assert!(matches!(
+        verify_npkg_v3_structure(&pkg_diff),
+        Err(e) if e.kind == AdmitErrorKind::ArtifactBindingMismatch
+    ));
+
+    // 4. NPTB entry e_spec != header.spec_id -> REJECTED!
+    let mut pkg_bad_spec = build_valid_npkg_v3_auto_elf(spec_id, true, EM_X86_64, &sym, &[0x90]);
+    let pt_off = u64::from_le_bytes(pkg_bad_spec[512..520].try_into().unwrap()) as usize;
+    let pt_len = u64::from_le_bytes(pkg_bad_spec[520..528].try_into().unwrap()) as usize;
+    pkg_bad_spec[pt_off + 16] ^= 0xff; // mutate e_spec[0]
+    let pb3 = blake3_hash_256(&pkg_bad_spec[pt_off..pt_off + pt_len]);
+    pkg_bad_spec[544..576].copy_from_slice(&pb3);
+    reseal_npkg_v3_header(&mut pkg_bad_spec);
+    assert!(matches!(
+        verify_npkg_v3_structure(&pkg_bad_spec),
+        Err(e) if e.kind == AdmitErrorKind::SpecIdMismatch
+    ));
+
+    // 5. Single-ISA mixing x86_64-avx2 and x86_64-avx512vl (identical 8-byte prefix "x86_64-a"!) -> REJECTED!
+    let nld1_b = build_valid_nld1("thm_ok_b");
+    let pkg_mix = build_valid_npkg_v3_auto_elf(
+        spec_id,
+        true,
+        EM_X86_64,
+        &[
+            SymBuild { name: "k_a", isa: MinimalIsaProfile::X86_64Avx2, code: &x86_code, stack_bound: 64, target_root: "thm_ok", nld1: &nld1 },
+            SymBuild { name: "k_b", isa: MinimalIsaProfile::X86_64Avx512Vl, code: &x86_code, stack_bound: 64, target_root: "thm_ok_b", nld1: &nld1_b },
+        ],
+        &[0x90],
+    );
+    assert!(verify_npkg_v3_structure(&pkg_mix).is_err(), "mixed avx2/avx512vl in single-ISA must fail");
 }
 
 #[test]
@@ -819,11 +1353,9 @@ fn three_way_differential_parity_zen5_prot_none() {
     assert!(!npkg_art.lowered.text_bytes.is_empty());
     assert!(!nld1_art.lowered.text_bytes.is_empty());
 
-    // 2. Build >= 200 (240 total: 120 .npkg v3 + 120 NLD1) differential parity vectors!
+    // 2. Build >= 245 differential parity vectors!
     let valid_nld1 = build_valid_nld1("thm_ok");
     let valid_x86_elf = build_valid_elf64(ET_EXEC, EM_X86_64);
-    let valid_arm_elf = build_valid_elf64(ET_DYN, EM_AARCH64);
-    let valid_rv_elf = build_valid_elf64(ET_DYN, EM_RISCV);
     let spec_id = [0x11u8; 32];
     let x86_code = [0x48u8, 0x31, 0xc0, 0xc3];
     let arm_code = [0xc0u8, 0x03, 0x5f, 0xd6];
@@ -854,36 +1386,40 @@ fn three_way_differential_parity_zen5_prot_none() {
     }
     let mut cases: Vec<Case> = Vec::with_capacity(260);
 
-    // --- Part A: 125 .npkg v3 cases ---
-    // A1: 25 valid .npkg v3 variations (x86_64, aarch64, riscv64, multi-sym, different stack bounds/padding)
+    // --- Part A: valid + fail-closed .npkg v3 cases ---
+    // A1: 25 valid .npkg v3 variations (x86_64, aarch64 with 0x1F2003D5 NOPs, riscv64 with 0x13000000 NOPs, multi-sym)
+    let arm_nop = [0x1fu8, 0x20, 0x03, 0xd5];
+    let rv_nop = [0x13u8, 0x00, 0x00, 0x00];
+    let zero1 = [0x00u8];
+    let x86_nop = [0x90u8];
     for i in 0..25usize {
-        let (isa, elf_ref, exec_flag, code_ref, gap_b) = match i % 3 {
-            0 => (MinimalIsaProfile::X86_64Baseline, &valid_x86_elf, true, &x86_code[..], if i % 2 == 0 { 0x90 } else { 0x00 }),
-            1 => (MinimalIsaProfile::Aarch64Neon, &valid_arm_elf, false, &arm_code[..], 0x00),
-            _ => (MinimalIsaProfile::Riscv64, &valid_rv_elf, false, &rv_code[..], 0x00),
+        let (isa, mach, exec_flag, code_ref, gap_w): (_, u16, bool, &[u8], &[u8]) = match i % 3 {
+            0 => (MinimalIsaProfile::X86_64Baseline, EM_X86_64, true, &x86_code[..], if i % 2 == 0 { &x86_nop } else { &zero1 }),
+            1 => (MinimalIsaProfile::Aarch64Neon, EM_AARCH64, false, &arm_code[..], if i % 2 == 0 { &arm_nop } else { &zero1 }),
+            _ => (MinimalIsaProfile::Riscv64, EM_RISCV, false, &rv_code[..], if i % 2 == 0 { &rv_nop } else { &zero1 }),
         };
         let thm_a = format!("thm_v_{i}_a");
         let thm_b = format!("thm_v_{i}_b");
         let nld1_a = build_valid_nld1(&thm_a);
         let nld1_b = build_valid_nld1(&thm_b);
         let pkg = if i % 4 == 0 {
-            build_valid_npkg_v3(
+            build_valid_npkg_v3_auto_elf(
                 [i as u8; 32],
                 exec_flag,
-                elf_ref,
+                mach,
                 &[
                     SymBuild { name: "sym_a", isa, code: code_ref, stack_bound: 64 + (i as u32) * 8, target_root: &thm_a, nld1: &nld1_a },
                     SymBuild { name: "sym_b", isa, code: code_ref, stack_bound: 128, target_root: &thm_b, nld1: &nld1_b },
                 ],
-                gap_b,
+                gap_w,
             )
         } else {
-            build_valid_npkg_v3(
+            build_valid_npkg_v3_auto_elf(
                 [i as u8; 32],
                 exec_flag,
-                elf_ref,
+                mach,
                 &[SymBuild { name: "sym_a", isa, code: code_ref, stack_bound: 32 + (i as u32) * 4, target_root: &thm_a, nld1: &nld1_a }],
-                gap_b,
+                gap_w,
             )
         };
         assert!(verify_npkg_v3_structure(&pkg).is_ok(), "valid case {i} must pass Rust");
@@ -994,7 +1530,7 @@ fn three_way_differential_parity_zen5_prot_none() {
             1 => elf[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes()), // exec PT_GNU_STACK
             2 => elf[64 + 56..64 + 60].copy_from_slice(&PT_INTERP.to_le_bytes()), // PT_INTERP
             3 => elf[64 + 56..64 + 60].copy_from_slice(&PT_TLS.to_le_bytes()), // PT_TLS
-            4 => elf[64 + 24..64 + 32].copy_from_slice(&0x2000u64.to_le_bytes()), // ET_EXEC p_paddr != p_vaddr
+            4 => elf[64 + 24..64 + 32].copy_from_slice(&0x3000u64.to_le_bytes()), // ET_EXEC p_paddr != p_vaddr
             5 => elf[18..20].copy_from_slice(&40u16.to_le_bytes()), // bad e_machine (ARM32)
             6 => elf[18..20].copy_from_slice(&3u16.to_le_bytes()), // bad e_machine (x86-32)
             7 => elf[64 + 32..64 + 40].copy_from_slice(&0x500u64.to_le_bytes()), // p_filesz > p_memsz
@@ -1004,7 +1540,7 @@ fn three_way_differential_parity_zen5_prot_none() {
             11 => elf[54..56].copy_from_slice(&32u16.to_le_bytes()), // bad phentsize
             12 => elf[56..58].copy_from_slice(&200u16.to_le_bytes()), // phdr table OOB
             13 => elf[32..40].copy_from_slice(&0x2000u64.to_le_bytes()), // e_phoff OOB
-            14 => elf[64 + 40..64 + 48].copy_from_slice(&0x100u64.to_le_bytes()), // p_filesz > p_memsz
+            14 => elf[64 + 40..64 + 48].copy_from_slice(&0x04u64.to_le_bytes()), // p_filesz > p_memsz
             _ => elf[64 + 4..64 + 8].copy_from_slice(&(PF_W | PF_X).to_le_bytes()), // W|X without R
         }
         let pkg = build_valid_npkg_v3(
@@ -1022,6 +1558,60 @@ fn three_way_differential_parity_zen5_prot_none() {
             0x90,
         );
         add_npkg_neg(format!("npkg_elf_mut_{i}"), pkg, false);
+    }
+    // 10 audit-remediation .npkg v3 negative parity cases (non-ELF, e_phnum=0, PF_X!=exec_text,
+    // e_spec!=spec_id, avx2+avx512vl 48B ISA collision, x86 0x90/0xCC in AArch64/RV64 RX gap,
+    // symtab/metadata overlap with payload/exec_text)
+    {
+        let sym1 = [SymBuild { name: "sym0", isa: MinimalIsaProfile::X86_64Baseline, code: &x86_code, stack_bound: 64, target_root: "thm_ok", nld1: &valid_nld1 }];
+        // Non-ELF payload
+        add_npkg_neg("npkg_non_elf".into(), build_valid_npkg_v3(spec_id, true, &vec![0x42u8; 4096], &sym1, 0x90), false);
+        // e_phnum == 0
+        let mut e0 = valid_x86_elf.clone();
+        e0[56..58].copy_from_slice(&0u16.to_le_bytes());
+        add_npkg_neg("npkg_ephnum_0".into(), build_valid_npkg_v3(spec_id, true, &e0, &sym1, 0x90), false);
+        // PF_X != exec_text
+        let mut ed = valid_x86_elf.clone();
+        ed[0x1000] ^= 0x01;
+        add_npkg_neg("npkg_pfx_mismatch".into(), build_valid_npkg_v3(spec_id, true, &ed, &sym1, 0x90), false);
+        // e_spec != header.spec_id
+        let mut bs = base_pkg.clone();
+        let pt_off = u64::from_le_bytes(bs[512..520].try_into().unwrap()) as usize;
+        let pt_len = u64::from_le_bytes(bs[520..528].try_into().unwrap()) as usize;
+        bs[pt_off + 16] ^= 0xff;
+        let pb3 = blake3_hash_256(&bs[pt_off..pt_off + pt_len]);
+        bs[544..576].copy_from_slice(&pb3);
+        reseal_npkg_v3_header(&mut bs);
+        add_npkg_neg("npkg_espec_mismatch".into(), bs, false);
+        // 48B ISA collision: x86_64-avx2 + x86_64-avx512vl
+        let nld1_b = build_valid_nld1("thm_ok_b");
+        add_npkg_neg("npkg_isa_48b_avx2_avx512".into(), build_valid_npkg_v3_auto_elf(
+            spec_id, true, EM_X86_64,
+            &[
+                SymBuild { name: "a", isa: MinimalIsaProfile::X86_64Avx2, code: &x86_code, stack_bound: 64, target_root: "thm_ok", nld1: &valid_nld1 },
+                SymBuild { name: "b", isa: MinimalIsaProfile::X86_64Avx512Vl, code: &x86_code, stack_bound: 64, target_root: "thm_ok_b", nld1: &nld1_b },
+            ],
+            &[0x90],
+        ), false);
+        // x86 0x90/0xCC in AArch64 and RV64 RX gaps -> REJECTED!
+        for (tag, isa, mach, code4, bad_b) in [
+            ("arm_x86_90", MinimalIsaProfile::Aarch64Neon, EM_AARCH64, arm_code, 0x90u8),
+            ("arm_x86_cc", MinimalIsaProfile::Aarch64Neon, EM_AARCH64, arm_code, 0xccu8),
+            ("rv_x86_90", MinimalIsaProfile::Riscv64, EM_RISCV, rv_code, 0x90u8),
+            ("rv_x86_cc", MinimalIsaProfile::Riscv64, EM_RISCV, rv_code, 0xccu8),
+        ] {
+            add_npkg_neg(format!("npkg_rxgap_{tag}"), build_valid_npkg_v3_auto_elf(
+                spec_id, false, mach,
+                &[SymBuild { name: "k", isa, code: &code4, stack_bound: 32, target_root: "thm_ok", nld1: &valid_nld1 }],
+                &[bad_b],
+            ), false);
+        }
+        // Symtab overlaps metadata (5-section pairwise disjointness!)
+        let mut bo = base_pkg.clone();
+        let sym_off_u64 = u64::from_le_bytes(bo[144..152].try_into().unwrap());
+        bo[160..168].copy_from_slice(&sym_off_u64.to_le_bytes()); // metadata_off = symtab_off!
+        reseal_npkg_v3_header(&mut bo);
+        add_npkg_neg("npkg_sym_meta_overlap".into(), bo, false);
     }
     // 12 NPTB zero-gap & embedded NLD1 header tamper mutations
     for i in 0..12usize {
@@ -1245,7 +1835,80 @@ fn three_way_differential_parity_zen5_prot_none() {
         }
     }
 
-    assert!(cases.len() >= 200, "need >= 200 parity cases, got {}", cases.len());
+    // 10 audit-remediation NLD1 negative parity cases (Lean.ofReduceBool/Nat/trustCompiler,
+    // unterminated & 5th-byte-overflow LEB128 varints, forged propext/Quot.sound, Rec/Ind forgery)
+    for forb_sub in ["ofReduceBool", "ofReduceNat", "trustCompiler"] {
+        let mut p = Vec::new();
+        for s in ["Lean", forb_sub, "P", "thm_forb"] { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // 1: Lean
+        p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // 2: Lean.<forb_sub>
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 2); // 3: P
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 3); // 4: thm_forb
+        p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); // 0: Const("P")
+        p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // 1: Const("Lean.<forb_sub>")
+        p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1);
+        let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 4, 4, 0, 2, &p);
+        add_nld1_neg(format!("nld1_forb_lean_{forb_sub}"), w);
+    }
+    {
+        // Unterminated 5-byte varint in string_table (all continuation bits set: 0x81 * 5)
+        let p = vec![0x81u8, 0x81, 0x81, 0x81, 0x81, 0x00];
+        add_nld1_neg("nld1_unterminated_varint".into(), seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 1, 0, 0, 0, &p));
+        // 5th-byte u32 overflow varint (0x10 > 0x0f in 5th byte)
+        let p2 = vec![0x80u8, 0x80, 0x80, 0x80, 0x10];
+        add_nld1_neg("nld1_u32_5th_byte_ovf".into(), seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 1, 0, 0, 0, &p2));
+        // Forged propext : Sort 0 (missing canonical shape)
+        let mut p3 = Vec::new();
+        for s in ["propext", "P", "p", "thm_p"] { push_var_u32(&mut p3, s.len() as u32); p3.extend_from_slice(s.as_bytes()); }
+        for idx in 0..4u32 { p3.push(1); push_var_u32(&mut p3, 0); push_var_u32(&mut p3, idx); }
+        p3.push(1); push_var_u32(&mut p3, 0); // 0: Sort 0
+        p3.push(2); push_var_u32(&mut p3, 2); push_var_u32(&mut p3, 0); // 1: P
+        p3.push(2); push_var_u32(&mut p3, 3); push_var_u32(&mut p3, 0); // 2: p
+        p3.push(0); push_var_u32(&mut p3, 1); push_var_u32(&mut p3, 0); push_var_u32(&mut p3, 0); // Axiom propext : Sort 0
+        p3.push(2); push_var_u32(&mut p3, 4); push_var_u32(&mut p3, 0); push_var_u32(&mut p3, 1); push_var_u32(&mut p3, 2);
+        add_nld1_neg("nld1_forged_propext".into(), seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 4, 4, 0, 3, &p3));
+
+        // Forged Rec / Ind / Quot / Ctor proving False + forged Quot.sound + Succ(lp) spoof
+        for (kind, fname) in [(7u8, "fake_rec"), (5u8, "fake_ind"), (4u8, "fake_quot"), (6u8, "fake_ctor")] {
+            let mut pf = Vec::new();
+            for s in ["False", fname, "thm_ok", "P"] { push_var_u32(&mut pf, s.len() as u32); pf.extend_from_slice(s.as_bytes()); }
+            for idx in 0..4u32 { pf.push(1); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, idx); }
+            pf.push(2); push_var_u32(&mut pf, 1); push_var_u32(&mut pf, 0);
+            pf.push(2); push_var_u32(&mut pf, 2); push_var_u32(&mut pf, 0);
+            pf.push(kind); push_var_u32(&mut pf, 2); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0);
+            match kind {
+                4 => pf.push(0),
+                5 => {
+                    push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0);
+                    push_var_u32(&mut pf, 1); push_var_u32(&mut pf, 2);
+                    push_var_u32(&mut pf, 0); pf.push(0); pf.push(0); push_var_u32(&mut pf, 0);
+                }
+                6 => { push_var_u32(&mut pf, 4); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0); }
+                7 => {
+                    push_var_u32(&mut pf, 1); push_var_u32(&mut pf, 2);
+                    for _ in 0..4 { push_var_u32(&mut pf, 0); }
+                    push_var_u32(&mut pf, 0); pf.push(0);
+                }
+                _ => unreachable!(),
+            }
+            pf.push(2); push_var_u32(&mut pf, 3); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 0); push_var_u32(&mut pf, 1);
+            add_nld1_neg(format!("nld1_forged_{fname}"), seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 2, 4, 4, 0, 2, &pf));
+        }
+
+        // Valid canonical propext + Classical.choice + Quot.sound + mono Thm -> accepted by Rust axiom checker, .nssa, AND Stage0!
+        let canon_with_thm = build_canonical_three_axioms_with_thm_nld1();
+        let dec_c = decode_nld1_wire(&canon_with_thm).expect("decode canonical 3 axioms + thm");
+        assert_eq!(verify_nld1_permitted_axioms(&dec_c).expect("canonical 3 axioms must pass Rust"), 0b111);
+        cases.push(Case {
+            _label: "nld1_valid_canon_3_axioms_plus_thm".into(),
+            kind: 1,
+            bytes: canon_with_thm,
+            dev_key_check: false,
+            rust_ok: true,
+        });
+    }
+
+    assert!(cases.len() >= 245, "need >= 245 parity cases, got {}", cases.len());
 
     // 3. Serialize binary test-vector stream + both compiled x86_64 machine-code blobs into a temp dir,
     //    compile & run the AMD Zen 5 PROT_NONE + Stage0 C89 3-way harness!

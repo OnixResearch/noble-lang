@@ -5,7 +5,7 @@ use noble_pcc_elf_core::elf64_loader::{
     parse_elf64_header_for_isa, read_u32_le, read_u64_le,
     validate_dynamic_carrier_header_and_pt_loads, validate_isa_code_slice,
     validate_isa_entry_point, validate_pt_load_geometry, validate_pvh_physical_placement,
-    validate_static_pvh_phdr_and_shdr, PtLoadEntry, ELF64_PHENTSIZE, ELF_MAGIC, ET_DYN, ET_EXEC,
+    validate_static_pvh_phdr_and_shdr, PtLoadEntry, ELF64_PHENTSIZE, ET_DYN, ET_EXEC,
     PF_W, PF_X, PT_GNU_STACK, PT_INTERP, PT_LOAD, PT_TLS,
 };
 use noble_pcc_elf_core::nld1_nfat_core::{
@@ -52,20 +52,12 @@ const RISCV64_NOP_LE: [u8; 4] = [0x13, 0x00, 0x00, 0x00];
 
 #[derive(Clone, Debug)]
 pub struct ParsedProofEntry<'a> {
-    pub symbol_name: String,
-    pub isa_profile: MinimalIsaProfile,
-    pub spec_id: [u8; 32],
-    pub artifact_blake3: [u8; 32],
-    pub nld1_blake3: [u8; 32],
-    pub target_root: String,
-    pub nld1_slice: &'a [u8],
+    pub symbol_name: String, pub isa_profile: MinimalIsaProfile, pub spec_id: [u8; 32],
+    pub artifact_blake3: [u8; 32], pub nld1_blake3: [u8; 32], pub target_root: String, pub nld1_slice: &'a [u8],
 }
 
 #[derive(Clone, Debug)]
-pub struct VerifiedV3Structure<'a> {
-    pub signing_inputs: V3SigningInputs,
-    pub proof_entries: Vec<ParsedProofEntry<'a>>,
-}
+pub struct VerifiedV3Structure<'a> { pub signing_inputs: V3SigningInputs, pub proof_entries: Vec<ParsedProofEntry<'a>> }
 
 fn read_arr<const N: usize>(buf: &[u8], off: usize) -> Result<[u8; N], AdmitError> {
     let end = off.checked_add(N).ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "offset overflow"))?;
@@ -74,14 +66,8 @@ fn read_arr<const N: usize>(buf: &[u8], off: usize) -> Result<[u8; N], AdmitErro
     out.copy_from_slice(s);
     Ok(out)
 }
-
-fn hdr_u32(buf: &[u8], off: usize) -> Result<u32, AdmitError> {
-    read_u32_le(buf, off).ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "truncated u32"))
-}
-
-fn hdr_u64(buf: &[u8], off: usize) -> Result<u64, AdmitError> {
-    read_u64_le(buf, off).ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "truncated u64"))
-}
+fn hdr_u32(buf: &[u8], off: usize) -> Result<u32, AdmitError> { read_u32_le(buf, off).ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "truncated u32")) }
+fn hdr_u64(buf: &[u8], off: usize) -> Result<u64, AdmitError> { read_u64_le(buf, off).ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "truncated u64")) }
 
 fn checked_slice<'a>(buf: &'a [u8], off: u64, len: u64, name: &str) -> Result<&'a [u8], AdmitError> {
     if len == 0 {
@@ -160,7 +146,7 @@ fn verify_rx_gap_padding(gap: &[u8], gap_off: usize, isa: MinimalIsaProfile) -> 
     Ok(())
 }
 
-fn verify_elf64_payload(elf: &[u8], elf_kind: MinimalElfKind, isa: MinimalIsaProfile) -> Result<(), AdmitError> {
+fn verify_elf64_payload(elf: &[u8], elf_kind: MinimalElfKind, isa: MinimalIsaProfile) -> Result<Vec<u8>, AdmitError> {
     let target = isa.target_isa().ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "wasm32 ELF64"))?;
     let hdr = parse_elf64_header_for_isa(elf, target)
         .map_err(|e| AdmitError::new(AdmitErrorKind::StructuralInvalid, format!("ELF64 hdr: {e:?}")))?;
@@ -172,16 +158,14 @@ fn verify_elf64_payload(elf: &[u8], elf_kind: MinimalElfKind, isa: MinimalIsaPro
         validate_static_pvh_phdr_and_shdr(elf, &hdr)
             .map_err(|e| AdmitError::new(AdmitErrorKind::ElfWxViolation, format!("ET_EXEC phdr/shdr: {e:?}")))?;
     }
-    if hdr.e_phnum == 0 { return Ok(()); }
+    if hdr.e_phnum == 0 { return deny(AdmitErrorKind::ElfWxViolation, "ELF64 e_phnum == 0"); }
     let phoff = usize::try_from(hdr.e_phoff).map_err(|_| AdmitError::new(AdmitErrorKind::StructuralInvalid, "phoff"))?;
     let phent = usize::from(ELF64_PHENTSIZE);
-    let mut loads: Vec<PtLoadEntry> = Vec::new();
-    let mut entry_in_pf_x = false;
+    let (mut loads, mut entry_in_pf_x) = (Vec::<PtLoadEntry>::new(), false);
     for idx in 0..usize::from(hdr.e_phnum) {
         let base = idx.checked_mul(phent).and_then(|o| phoff.checked_add(o))
             .ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "phdr off"))?;
-        let p_type = hdr_u32(elf, base)?;
-        let p_flags = hdr_u32(elf, base + 4)?;
+        let (p_type, p_flags) = (hdr_u32(elf, base)?, hdr_u32(elf, base + 4)?);
         if p_type == PT_INTERP || p_type == PT_TLS { return deny(AdmitErrorKind::ElfWxViolation, "PT_INTERP/PT_TLS"); }
         if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 { return deny(AdmitErrorKind::ElfWxViolation, "exec stack"); }
         if p_type == PT_LOAD {
@@ -197,23 +181,32 @@ fn verify_elf64_payload(elf: &[u8], elf_kind: MinimalElfKind, isa: MinimalIsaPro
             loads.push(PtLoadEntry { p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz });
         }
     }
+    if loads.is_empty() { return deny(AdmitErrorKind::ElfWxViolation, "ELF64 missing PT_LOAD"); }
     loads.sort_by_key(|s| s.p_vaddr);
     let elf_len = u64::try_from(elf.len()).map_err(|_| AdmitError::new(AdmitErrorKind::StructuralInvalid, "elf len"))?;
     validate_pt_load_geometry(&loads, elf_len)
         .map_err(|e| AdmitError::new(AdmitErrorKind::ElfWxViolation, format!("PT_LOAD geom: {e:?}")))?;
-    if !loads.is_empty() {
-        match elf_kind {
-            MinimalElfKind::Exec => validate_pvh_physical_placement(&loads)
-                .map_err(|e| AdmitError::new(AdmitErrorKind::ElfWxViolation, format!("PVH phys: {e:?}")))?,
-            MinimalElfKind::Dyn => validate_dynamic_carrier_header_and_pt_loads(&hdr, &loads)
-                .map_err(|e| AdmitError::new(AdmitErrorKind::ElfWxViolation, format!("ET_DYN geom: {e:?}")))?,
-        }
-        if hdr.e_entry != 0 && !entry_in_pf_x { return deny(AdmitErrorKind::ElfWxViolation, "e_entry outside PF_X"); }
+    match elf_kind {
+        MinimalElfKind::Exec => validate_pvh_physical_placement(&loads)
+            .map_err(|e| AdmitError::new(AdmitErrorKind::ElfWxViolation, format!("PVH phys: {e:?}")))?,
+        MinimalElfKind::Dyn => validate_dynamic_carrier_header_and_pt_loads(&hdr, &loads)
+            .map_err(|e| AdmitError::new(AdmitErrorKind::ElfWxViolation, format!("ET_DYN geom: {e:?}")))?,
     }
-    Ok(())
+    if hdr.e_entry != 0 && !entry_in_pf_x { return deny(AdmitErrorKind::ElfWxViolation, "e_entry outside PF_X"); }
+    let mut pf_x = Vec::new();
+    for seg in &loads {
+        if (seg.p_flags & PF_X) != 0 {
+            if seg.p_filesz != seg.p_memsz { return deny(AdmitErrorKind::ElfWxViolation, "non-file-backed PF_X"); }
+            pf_x.extend_from_slice(checked_slice(elf, seg.p_offset, seg.p_filesz, "elf_pf_x")?);
+        }
+    }
+    if pf_x.is_empty() { return deny(AdmitErrorKind::ElfWxViolation, "ELF64 missing PF_X"); }
+    Ok(pf_x)
 }
 
-fn verify_nfat_payload(payload: &[u8], elf_kind: MinimalElfKind) -> Result<(), AdmitError> {
+fn verify_nfat_payload(
+    payload: &[u8], elf_kind: MinimalElfKind, exec_text: &[u8], syms: &[(String, u32, u32, MinimalIsaProfile)],
+) -> Result<(), AdmitError> {
     let hdr = parse_nfat_header(payload)
         .map_err(|e| AdmitError::new(AdmitErrorKind::StructuralInvalid, format!("NFAT hdr: {e:?}")))?;
     let cnt = usize::try_from(hdr.slice_count).map_err(|_| AdmitError::new(AdmitErrorKind::StructuralInvalid, "NFAT cnt"))?;
@@ -224,16 +217,36 @@ fn verify_nfat_payload(payload: &[u8], elf_kind: MinimalElfKind) -> Result<(), A
             .map_err(|e| AdmitError::new(AdmitErrorKind::StructuralInvalid, format!("NFAT rec: {e:?}")))?;
         let isa = MinimalIsaProfile::from_wire_id(e.isa_wire_id)
             .ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "unknown NFAT ISA"))?;
-        let b3 = read_arr::<32>(payload, NFAT_HEADER_BYTES + idx * NFAT_RECORD_BYTES + 32)?;
         entries.push(e);
-        metas.push((isa, b3));
+        metas.push((isa, read_arr::<32>(payload, NFAT_HEADER_BYTES + idx * NFAT_RECORD_BYTES + 32)?));
     }
     let _ = verify_nfat_slice_table_and_zero_gaps(payload, hdr.dir_end, &entries, NFAT_SLICE_ALIGN_8, plen)
         .map_err(|e| AdmitError::new(AdmitErrorKind::StructuralInvalid, format!("NFAT table: {e:?}")))?;
+    let mut covered = BTreeSet::new();
     for (e, (isa, b3)) in entries.into_iter().zip(metas.into_iter()) {
         let s = checked_slice(payload, e.offset, e.len, "nfat_slice")?;
         if !ct_root_eq(&blake3_hash_256(s), &b3) { return deny(AdmitErrorKind::ProofTampered, "NFAT slice hash"); }
-        if s.starts_with(&ELF_MAGIC) { verify_elf64_payload(s, elf_kind, isa)?; }
+        if isa.target_isa().is_some() {
+            let pfx = verify_elf64_payload(s, elf_kind, isa)?;
+            let mut span: Option<(usize, usize)> = None;
+            for &(_, off, sz, p) in syms {
+                if p == isa {
+                    let (lo, hi) = (off as usize, (off + sz) as usize);
+                    span = Some(match span { None => (lo, hi), Some((a, b)) => (a.min(lo), b.max(hi)) });
+                }
+            }
+            let (lo, hi) = span.ok_or_else(|| AdmitError::new(AdmitErrorKind::ArtifactBindingMismatch, "orphan NFAT ELF slice"))?;
+            let end = lo.checked_add(pfx.len()).ok_or_else(|| AdmitError::new(AdmitErrorKind::ArtifactBindingMismatch, "NFAT PF_X ovf"))?;
+            if end < hi || end > exec_text.len() || pfx.as_slice() != &exec_text[lo..end]
+                || syms.iter().any(|&(_, o, sz, p)| p != isa && (o as usize) < end && ((o + sz) as usize) > lo)
+            {
+                return deny(AdmitErrorKind::ArtifactBindingMismatch, "NFAT ELF PF_X != exec_text");
+            }
+            covered.insert(isa);
+        }
+    }
+    if syms.iter().any(|&(_, _, _, p)| p.target_isa().is_some() && !covered.contains(&p)) {
+        return deny(AdmitErrorKind::ArtifactBindingMismatch, "missing NFAT ELF slice for symbol ISA");
     }
     Ok(())
 }
@@ -391,11 +404,13 @@ pub fn verify_npkg_v3_structure<'a>(bytes: &'a [u8]) -> Result<VerifiedV3Structu
 
     match layout {
         MinimalFatLayout::SingleIsa => {
-            if let Some(&(_, _, _, p0)) = syms.first() {
-                if payload.starts_with(&ELF_MAGIC) { verify_elf64_payload(payload, elf_kind, p0)?; }
+            let &(_, _, _, p0) = syms.first().ok_or_else(|| AdmitError::new(AdmitErrorKind::StructuralInvalid, "empty symtab"))?;
+            let pfx = verify_elf64_payload(payload, elf_kind, p0)?;
+            if pfx.as_slice() != exec_text {
+                return deny(AdmitErrorKind::ArtifactBindingMismatch, "exec_text != ELF PT_LOAD PF_X");
             }
         }
-        MinimalFatLayout::FatMultiIsa => verify_nfat_payload(payload, elf_kind)?,
+        MinimalFatLayout::FatMultiIsa => verify_nfat_payload(payload, elf_kind, exec_text, &syms)?,
     }
 
     let pt_hdr = parse_npkg_v3_proof_table_header(proof_table, symtab_count)
@@ -425,6 +440,9 @@ pub fn verify_npkg_v3_structure<'a>(bytes: &'a [u8]) -> Result<VerifiedV3Structu
     for ((geom, (e_spec, e_contract, e_abi, e_art, e_nld1, target_root)), (sym_name, sym_off, sym_sz, sym_prof)) in
         geoms.into_iter().zip(metas.into_iter()).zip(syms.into_iter())
     {
+        if !ct_root_eq(&e_spec, &spec_id) {
+            return deny(AdmitErrorKind::SpecIdMismatch, "proof entry spec_id mismatch");
+        }
         if !ct_root_eq(&e_contract, &contract_id) || !ct_root_eq(&e_abi, &abi_id) {
             return deny(AdmitErrorKind::ArtifactBindingMismatch, "proof entry contract/abi mismatch");
         }
