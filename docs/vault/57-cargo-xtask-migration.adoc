@@ -1,0 +1,43 @@
+= Pure-Rust `cargo xtask` Migration (All 33 Bash & Python Scripts Converted + Gate 14 Zero-Script Ratchet)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, xtask, rust, hygiene, verus, pqc, conformance, ci, nix, workflows, ratchet
+:updated: 2026-12-16
+
+== 1. Overview
+
+Converted all **33** repository bash and Python automation scripts across `scripts/`, `tests/`, `tools/`, `verification/levenshtein/`, and the repository root into a pure-Rust `#![forbid(unsafe_code)]` workspace crate (`xtask/`) invoked via `cargo xtask <subcommand>` (`.cargo/config.toml`), with **zero new external Cargo dependencies** and **zero `#[allow(...)]` safety-lint suppressions**.
+
+Deleted all 33 replaced scripts and added **Gate 14 (Zero Bash/Python Scripts Ratchet)** to `cargo xtask check-tcb-hygiene`, permanently locking the repository to an exact 8-file non-automation allowlist (`examples/sdk-python/*` [5 Python consumer SDK files], `tools/noble-release/verify-and-run.sh` [shipped inside the zero-Rust consumer release tarball], `tools/noble-rtl/ecp5_jtagg_driver.py` [`ctypes` FFI driver for `libftdi1`], and `verification/gpu-lower/train-hw46-lora.py` [PyTorch/CUDA LoRA training script]).
+
+== 2. Migrated `xtask` Architecture (16 Modules, 27 Subcommands)
+
+* **Hygiene, Zero-POSIX, Vault & CLI (`xtask/src/{hygiene,zero_posix,mneme_vault,noble_cli}.rs`):**
+  ** Replaced `scripts/check-tcb-hygiene.sh`, `scripts/check-zero-posix.sh`, `scripts/sync-mneme-vault.sh`, `scripts/test-gate-coverage-controls.sh`, and `scripts/noble`.
+  ** `cargo xtask check-tcb-hygiene` runs all 14 gates in pure Rust with **zero `python3`/`bash`/`grep` subshells** and bit-for-bit parity against the legacy scanners (`AGENTS.md` `14,338 <= 22,000` B, `noble-pcc` `prod_loc=16,417 <= 16,463`, `29/29` `.mjs`, `73/73` `/nix/store/` ratchet, `8/8` Gate 14 script allowlist).
+* **Verus, Reviewed-Property Pins & Vermilion (`xtask/src/{verify_verus,verus_pins,vermilion}.rs`):**
+  ** Replaced `scripts/verify-verus.sh`, `scripts/verus-reviewed-properties.py`, `scripts/verify-vermilion-core.sh`, `scripts/lib/vermilion_core_report.py`, and all `scripts/tests/*.py` suites (ported directly into `cargo test -p xtask`).
+  ** `cargo xtask verus-reviewed-properties --check` reproduces the exact bit-for-bit `pins_sha256` (`b4faa3654cd1a3b96c0709ffdd48a1e7cb0111abe6c4f4a7e2c98a39ff316c59`) and `cargo xtask verify-verus` executes the full pinned closure + `949/949` Verus check + strict `verus-ast-audit --strict-pin-tokens` in-process with zero Python.
+* **PQC CI, Lean Diagnostics & Silicon Harnesses (`xtask/src/{verify_pqc,lean_checks,pqc_silicon}.rs`):**
+  ** Replaced `scripts/verify-pqc-ci.sh`, `scripts/verify-mean-bean-4th-kernel.sh`, `scripts/lean-diagnostic-module-check.sh`, `scripts/step3-check-cross-ab.py`, and `tools/pqc-silicon-harness/{run-all.sh,run-acvp-streaming.sh,keccak_lms_parity.py}`; updated `crates/noble-pcc/tests/mean_bean_polyglot_probe.rs`.
+  ** Verified live across `verify-pqc-ci --mode hosted`, `verify-pqc-ci --mode byte-levenshtein` (`5/5` triple-kernel), `lean-diagnostic-module-check`, and `pqc-silicon-run-all` (`26,119` live Zen 5 `PROT_NONE` calls across 24 `.so` binaries, `0` mismatches).
+* **Conformance Generators & 5-Verifier Differential Fuzzer (`xtask/src/{npkg_fixtures,npkg_diff_fuzz,nsto_fixtures}.rs`):**
+  ** Replaced `tests/npkg-conformance-v1/{generate_fixtures.py,diff_fuzz_5_verifiers.py}` and `tests/nsto-conformance-v1/generate_nsto_fixtures.py`.
+  ** `generate-npkg-fixtures --check` (`3` `.npkg`, `16` manifests, `46` vectors) and `generate-nsto-fixtures --check` (`8` `.nsto`, `40` vectors) match committed fixtures byte-for-byte; `diff-fuzz-5-verifiers --seed 53 --cases 250` passes `250/250` (`0` divergences, `0` panics, `0` false accepts) in `1.18s`.
+* **OS/VMM, Release Bundle, Bench & Levenshtein Binders (`xtask/src/{os_vmm,release_bundle,bench_misc}.rs`):**
+  ** Replaced `scripts/{run-noble-os-chv.sh,run-pure-noble-os-chv.sh,test-r5-composed-nvme-kvm.sh}`, `tools/noble-release/{build-consumer-bundle.sh,test-cleanroom.sh}`, `tools/noble-smp-spsc-bench/run.sh`, `autoresearch{,.checks}.sh`, and `verification/levenshtein/bind-{blocks,myers,regmyers}.py`.
+* **CI, Nix, Lattice Workflows, MCP & Docs Wiring:**
+  ** Updated `.github/workflows/noble-ci.yml`, `flake.nix` (`noble-xtask` package + 23 checks), all 11 referencing `workflows/*.ncl` Lattice DAGs (`27/27` `nickel typecheck`/`export` pass), `crates/noble-tools/src/mcp_server.rs`, `tools/noble-release/Dockerfile.verifier`, `AGENTS.md`, and 6 READMEs.
+
+== 3. Final Integrated Verification Receipts
+
+* `cargo --offline xtask check-tcb-hygiene` (zero `python3` on `PATH`): **14/14 PASS** (`ALL_TCB_HYGIENE_GATES_PASSED`, Gate 14 `8 <= 8` allowlist clean).
+* `cargo test --offline -p xtask`: **71/71 PASS** (0 failures, 0 warnings).
+* `cargo --offline xtask verify-verus`: **PASS [PINNED-CLOSURE]** (`949 verified, 0 errors`, `288` obligations & pins, `333` `spec_fns`, `184` `consts`, `0` truncated pins, strict `verus-ast-audit` PASS).
+* `cargo --offline xtask generate-npkg-fixtures --check` & `generate-nsto-fixtures --check`: **BYTE-FOR-BYTE MATCH**.
+* `cargo --offline xtask diff-fuzz-5-verifiers --seed 53 --cases 250`: **250/250 PASS (`0` divergences)**.
+* `cargo test --offline -p noble-tools`: **27/27 PASS** (including live MCP server `check-tcb-hygiene` self-test).
+* `cargo test --offline -p noble-pcc --test mean_bean_polyglot_probe`: **5/5 PASS**.
+* `cargo test --offline -p noble-ci-gates` (`58/58`), `check-tcb-rule-ledger` (`tcb_lock_verified: true`), and `lean-core-uniqueness` (`210` files, `0` violations): **ALL PASS**.
+
+Upstream Friction: none
