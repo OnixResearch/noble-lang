@@ -346,8 +346,11 @@ pub fn compute_elision_witness_blake3(report: &ElisionReport) -> String {
 pub struct FactEnvironment {
     pub dom_map: GuardDominanceMap,
     pub facts: Vec<PinnedFact>,
-    /// Single-def constant vregs (read-only constants known globally).
+    /// Single-def constant vregs whose definition dominates every use across reachable blocks.
     pub const_vregs: BTreeMap<VReg, u64>,
+    /// Exact definition site `(def_block, def_inst_idx, imm)` for every reachable single-def
+    /// constant vreg, used for per-query dominance checks (`dominating_const_at`).
+    pub const_def_sites: BTreeMap<VReg, (BlockId, u32, u64)>,
     /// Blocks that overwrite each vreg (via block params or instructions).
     pub written_in_blocks: BTreeMap<VReg, BTreeSet<BlockId>>,
     /// Blocks whose block-parameter list overwrites each vreg at block entry.
@@ -360,6 +363,44 @@ pub struct FactEnvironment {
     pub entry_backedge_blocks: BTreeSet<BlockId>,
 }
 
+/// Collect exact `(def_block, def_inst_idx, imm)` sites for every reachable single-def `Const`
+/// vreg in `func` (excluding entry params and block params).
+pub fn collect_single_def_const_sites(
+    func: &MirFunc,
+    dom_map: &GuardDominanceMap,
+) -> BTreeMap<VReg, (BlockId, u32, u64)> {
+    let mut def_counts: BTreeMap<VReg, usize> = BTreeMap::new();
+    let mut const_vals: BTreeMap<VReg, (BlockId, u32, u64)> = BTreeMap::new();
+
+    for &v in &func.entry_vregs {
+        *def_counts.entry(v).or_insert(0) += 1;
+    }
+    for blk in &func.blocks {
+        for &p in &blk.params {
+            *def_counts.entry(p).or_insert(0) += 1;
+        }
+        let reachable = dom_map.idom.contains_key(&blk.id);
+        for (inst_idx, inst) in blk.insts.iter().enumerate() {
+            if let Some(d) = inst.def() {
+                *def_counts.entry(d).or_insert(0) += 1;
+                if reachable {
+                    if let MirInst::Const { imm, .. } = inst {
+                        const_vals.insert(d, (blk.id, inst_idx as u32, *imm));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut sites = BTreeMap::new();
+    for (v, site) in const_vals {
+        if def_counts.get(&v).copied().unwrap_or(0) == 1 {
+            sites.insert(v, site);
+        }
+    }
+    sites
+}
+
 fn find_latest_live_cmp_in_block(
     blk: &MirBlock,
     cond: VReg,
@@ -368,7 +409,14 @@ fn find_latest_live_cmp_in_block(
         if inst.def() == Some(cond) {
             match *inst {
                 MirInst::BinOp { op, dst, lhs, rhs } if dst == cond && op.is_comparison() => {
-                    Some(Some((idx, op, lhs, rhs)))
+                    // Reject self-overwriting comparisons (`dst == lhs || dst == rhs`):
+                    // writing the 0/1 comparison result into `lhs` or `rhs` destroys the
+                    // compared operand value immediately at `cmp_idx`.
+                    if dst == lhs || dst == rhs {
+                        Some(None)
+                    } else {
+                        Some(Some((idx, op, lhs, rhs)))
+                    }
                 }
                 _ => Some(None),
             }
@@ -390,18 +438,13 @@ impl FactEnvironment {
     /// Construct an empty environment with exact dominator tree and write-site tracking.
     pub fn new(func: &MirFunc) -> Self {
         let dom_map = GuardDominanceMap::compute(func);
-        let mut def_counts: BTreeMap<VReg, usize> = BTreeMap::new();
-        let mut const_vals: BTreeMap<VReg, u64> = BTreeMap::new();
+        let const_def_sites = collect_single_def_const_sites(func, &dom_map);
         let mut written_in_blocks: BTreeMap<VReg, BTreeSet<BlockId>> = BTreeMap::new();
         let mut written_params_in_blocks: BTreeMap<VReg, BTreeSet<BlockId>> = BTreeMap::new();
         let mut write_insts_in_blocks: BTreeMap<(VReg, BlockId), Vec<u32>> = BTreeMap::new();
 
-        for &v in &func.entry_vregs {
-            *def_counts.entry(v).or_insert(0) += 1;
-        }
         for blk in &func.blocks {
             for &p in &blk.params {
-                *def_counts.entry(p).or_insert(0) += 1;
                 written_in_blocks.entry(p).or_default().insert(blk.id);
                 written_params_in_blocks
                     .entry(p)
@@ -410,21 +453,50 @@ impl FactEnvironment {
             }
             for (inst_idx, inst) in blk.insts.iter().enumerate() {
                 if let Some(d) = inst.def() {
-                    *def_counts.entry(d).or_insert(0) += 1;
                     written_in_blocks.entry(d).or_default().insert(blk.id);
                     write_insts_in_blocks
                         .entry((d, blk.id))
                         .or_default()
                         .push(inst_idx as u32);
-                    if let MirInst::Const { imm, .. } = inst {
-                        const_vals.insert(d, *imm);
-                    }
                 }
             }
         }
+
+        // Only expose a constant in `const_vregs` if its defining instruction strictly
+        // dominates EVERY reachable use (and if unused, only when defined in `BlockId::ENTRY`).
+        let mut use_sites: BTreeMap<VReg, Vec<(BlockId, u32)>> = BTreeMap::new();
+        let mut inst_uses = Vec::new();
+        for &bid in &dom_map.rpo {
+            let blk = &func.blocks[bid.index()];
+            for (inst_idx, inst) in blk.insts.iter().enumerate() {
+                inst_uses.clear();
+                inst.uses(&mut inst_uses);
+                for &u in &inst_uses {
+                    if const_def_sites.contains_key(&u) {
+                        use_sites.entry(u).or_default().push((bid, inst_idx as u32));
+                    }
+                }
+            }
+            inst_uses.clear();
+            blk.terminator.uses(&mut inst_uses);
+            let term_idx = blk.insts.len() as u32;
+            for &u in &inst_uses {
+                if const_def_sites.contains_key(&u) {
+                    use_sites.entry(u).or_default().push((bid, term_idx));
+                }
+            }
+        }
+
         let mut const_vregs = BTreeMap::new();
-        for (v, val) in const_vals {
-            if def_counts.get(&v).copied().unwrap_or(0) == 1 {
+        for (&v, &(def_blk, def_idx, val)) in &const_def_sites {
+            let all_dominated = match use_sites.get(&v) {
+                None => def_blk == BlockId::ENTRY,
+                Some(uses) => uses.iter().all(|&(use_blk, use_idx)| {
+                    dom_map.strictly_dominates(def_blk, use_blk)
+                        || (def_blk == use_blk && def_idx < use_idx)
+                }),
+            };
+            if all_dominated {
                 const_vregs.insert(v, val);
             }
         }
@@ -454,11 +526,30 @@ impl FactEnvironment {
             dom_map,
             facts: Vec::new(),
             const_vregs,
+            const_def_sites,
             written_in_blocks,
             written_params_in_blocks,
             write_insts_in_blocks,
             loop_body_blocks,
             entry_backedge_blocks,
+        }
+    }
+
+    /// Return the constant value of `v` if `v` is a single-def constant whose definition
+    /// strictly dominates `(use_block, use_inst)`.
+    pub fn dominating_const_at(
+        &self,
+        v: VReg,
+        use_block: BlockId,
+        use_inst: u32,
+    ) -> Option<u64> {
+        let &(def_blk, def_idx, val) = self.const_def_sites.get(&v)?;
+        if self.dom_map.strictly_dominates(def_blk, use_block)
+            || (def_blk == use_block && def_idx < use_inst)
+        {
+            Some(val)
+        } else {
+            None
         }
     }
 
@@ -831,19 +922,22 @@ impl FactEnvironment {
         let type_id = ty.refine_type_id().to_hex();
         let mut added = 0usize;
 
-        // 1. Base primitive type range bound (`u8 -> [0, 255]`, `u16 -> [0, 65535]`, etc.).
-        let base_hi: Option<u64> = match ty.base_prim() {
-            RefinePrimType::Bool => Some(1),
-            RefinePrimType::U8 => Some(u64::from(u8::MAX)),
-            RefinePrimType::U16 => Some(u64::from(u16::MAX)),
-            RefinePrimType::U32 => Some(u64::from(u32::MAX)),
-            RefinePrimType::U64 => Some(u64::MAX),
-            RefinePrimType::I8
-            | RefinePrimType::I16
-            | RefinePrimType::I32
-            | RefinePrimType::I64 => None,
+        // 1. Distinguish unsigned vs signed primitive base types:
+        //    - Unsigned/Bool have direct unsigned range `[0, base_hi]`.
+        //    - Signed (`I8`, `I16`, `I32`, `I64`) MUST NOT feed unsigned range extraction unless
+        //      the predicate ALSO proves a non-negative lower bound (`v >= 0` in signed order)!
+        let (unsigned_hi, signed_max): (Option<u64>, Option<u64>) = match ty.base_prim() {
+            RefinePrimType::Bool => (Some(1), None),
+            RefinePrimType::U8 => (Some(u64::from(u8::MAX)), None),
+            RefinePrimType::U16 => (Some(u64::from(u16::MAX)), None),
+            RefinePrimType::U32 => (Some(u64::from(u32::MAX)), None),
+            RefinePrimType::U64 => (Some(u64::MAX), None),
+            RefinePrimType::I8 => (None, Some(i8::MAX as u64)),
+            RefinePrimType::I16 => (None, Some(i16::MAX as u64)),
+            RefinePrimType::I32 => (None, Some(i32::MAX as u64)),
+            RefinePrimType::I64 => (None, Some(i64::MAX as u64)),
         };
-        if let Some(hi) = base_hi {
+        if let Some(hi) = unsigned_hi {
             self.add_fact(
                 func,
                 PinnedFact {
@@ -878,7 +972,25 @@ impl FactEnvironment {
         added += 1;
 
         // 3. Extract range, non-zero, upper-bound-var, and alignment facts from `canon_pred`.
-        let extracted = extract_facts_from_canon_pred(ty.canon_pred(), named_vregs);
+        //    For signed base types (`I8`/`I16`/`I32`/`I64`), ONLY extract unsigned facts if a
+        //    non-negative lower bound (`v >= 0`, `c <= signed_max`) is ALSO established!
+        let extracted = match signed_max {
+            None => extract_facts_from_canon_pred(ty.canon_pred(), named_vregs),
+            Some(smax) => {
+                if canon_pred_proves_nonneg(ty.canon_pred(), smax) {
+                    let mut facts = vec![PinnedFactKind::Range { lo: 0, hi: smax }];
+                    collect_canon_pred_facts_bounded(
+                        ty.canon_pred(),
+                        named_vregs,
+                        Some(smax),
+                        &mut facts,
+                    );
+                    facts
+                } else {
+                    Vec::new()
+                }
+            }
+        };
         for kind in extracted {
             self.add_fact(
                 func,
@@ -965,15 +1077,17 @@ impl FactEnvironment {
             if then_edge.target == else_edge.target {
                 continue;
             }
-            // Require the LATEST def of `cond` in `blk` to be the comparison with NO subsequent
-            // def of `lhs` or `rhs` in `blk`.
-            let Some((op, lhs, rhs, _cmp_idx)) = find_latest_live_cmp_in_block(blk, *cond) else {
+            // Require the LATEST def of `cond` in `blk` to be a non-self-overwriting comparison
+            // with NO subsequent def of `lhs` or `rhs` in `blk`.
+            let Some((op, lhs, rhs, cmp_idx)) = find_latest_live_cmp_in_block(blk, *cond) else {
                 continue;
             };
+            let lhs_const = self.dominating_const_at(lhs, bid, cmp_idx as u32);
+            let rhs_const = self.dominating_const_at(rhs, bid, cmp_idx as u32);
 
             // Pin facts on `then_edge.target` ONLY if `bid` is its sole predecessor (and != ENTRY).
             if self.dom_map.is_sole_predecessor(bid, then_edge.target) {
-                for (v, kind) in derive_branch_facts(op, lhs, rhs, true, &self.const_vregs) {
+                for (v, kind) in derive_branch_facts(op, lhs, rhs, true, lhs_const, rhs_const) {
                     self.add_fact(
                         func,
                         PinnedFact {
@@ -993,7 +1107,7 @@ impl FactEnvironment {
 
             // Pin negated facts on `else_edge.target` ONLY if `bid` is its sole predecessor (and != ENTRY).
             if self.dom_map.is_sole_predecessor(bid, else_edge.target) {
-                for (v, kind) in derive_branch_facts(op, lhs, rhs, false, &self.const_vregs) {
+                for (v, kind) in derive_branch_facts(op, lhs, rhs, false, lhs_const, rhs_const) {
                     self.add_fact(
                         func,
                         PinnedFact {
@@ -1021,11 +1135,10 @@ fn derive_branch_facts(
     lhs: VReg,
     rhs: VReg,
     taken: bool,
-    consts: &BTreeMap<VReg, u64>,
+    lhs_const: Option<u64>,
+    rhs_const: Option<u64>,
 ) -> Vec<(VReg, PinnedFactKind)> {
     let mut out = Vec::new();
-    let rhs_const = consts.get(&rhs).copied();
-    let lhs_const = consts.get(&lhs).copied();
     match (op, taken) {
         (MirBinOp::Ult, true) => {
             out.push((
@@ -1102,72 +1215,120 @@ fn derive_branch_facts(
     out
 }
 
-/// Extract sound [`PinnedFactKind`]s from a canonical `.nssa` refinement predicate (`#0`).
+/// Return `true` iff `pred` (top-level conjunction or atomic comparison) proves a signed
+/// non-negative lower bound `0 <= #0` using only non-negative immediates `<= signed_max`.
+fn canon_pred_proves_nonneg(pred: &CanonRefinePred, signed_max: u64) -> bool {
+    match pred {
+        CanonRefinePred::And(conjuncts) => conjuncts
+            .iter()
+            .any(|c| canon_pred_proves_nonneg(c, signed_max)),
+        CanonRefinePred::Cmp { op, lhs, rhs } => match (op, lhs, rhs) {
+            // `C <= #0` (canonicalized from `#0 >= C`) with non-negative `C <= signed_max`.
+            (CanonCmpOp::Le, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
+                *c <= signed_max
+            }
+            // `C < #0` (canonicalized from `#0 > C`) with non-negative `C < signed_max`.
+            (CanonCmpOp::Lt, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
+                *c < signed_max
+            }
+            // `#0 == C` or `C == #0` with non-negative `C <= signed_max`.
+            (CanonCmpOp::Eq, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Imm(c))
+            | (CanonCmpOp::Eq, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
+                *c <= signed_max
+            }
+            _ => false,
+        },
+        CanonRefinePred::BoolLit(_) | CanonRefinePred::Not(_) | CanonRefinePred::Or(_) => false,
+    }
+}
+
+/// Extract sound unsigned [`PinnedFactKind`]s from a canonical `.nssa` refinement predicate (`#0`).
+///
+/// Callers with signed base types (`RefinePrimType::{I8,I16,I32,I64}`) MUST establish a
+/// non-negative lower bound before extracting unsigned bounds (enforced by
+/// [`FactEnvironment::ingest_canonical_refined_type`]).
 pub fn extract_facts_from_canon_pred(
     pred: &CanonRefinePred,
     named_vregs: &BTreeMap<String, VReg>,
 ) -> Vec<PinnedFactKind> {
     let mut out = Vec::new();
-    collect_canon_pred_facts(pred, named_vregs, &mut out);
+    collect_canon_pred_facts_bounded(pred, named_vregs, None, &mut out);
     out
 }
 
-fn collect_canon_pred_facts(
+fn collect_canon_pred_facts_bounded(
     pred: &CanonRefinePred,
     named_vregs: &BTreeMap<String, VReg>,
+    signed_max: Option<u64>,
     out: &mut Vec<PinnedFactKind>,
 ) {
+    let hi_cap = signed_max.unwrap_or(u64::MAX);
+    let imm_ok = |c: u64| -> bool { signed_max.is_none_or(|smax| c <= smax) };
+
     match pred {
         CanonRefinePred::And(conjuncts) => {
             for c in conjuncts {
-                collect_canon_pred_facts(c, named_vregs, out);
+                collect_canon_pred_facts_bounded(c, named_vregs, signed_max, out);
             }
         }
         CanonRefinePred::Cmp { op, lhs, rhs } => match (op, lhs, rhs) {
             // `#0 < C`
             (CanonCmpOp::Lt, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Imm(c)) => {
-                if *c > 0 {
-                    out.push(PinnedFactKind::Range { lo: 0, hi: c - 1 });
+                if *c > 0 && imm_ok(*c) {
+                    out.push(PinnedFactKind::Range {
+                        lo: 0,
+                        hi: (c - 1).min(hi_cap),
+                    });
                 }
             }
             // `#0 <= C`
             (CanonCmpOp::Le, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Imm(c)) => {
-                out.push(PinnedFactKind::Range { lo: 0, hi: *c });
+                if imm_ok(*c) {
+                    out.push(PinnedFactKind::Range {
+                        lo: 0,
+                        hi: (*c).min(hi_cap),
+                    });
+                }
             }
             // `C < #0` (from canonicalized `#0 > C`)
             (CanonCmpOp::Lt, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
-                if let Some(lo) = c.checked_add(1) {
-                    out.push(PinnedFactKind::Range { lo, hi: u64::MAX });
-                    if lo >= 1 {
-                        out.push(PinnedFactKind::NonZero);
+                if imm_ok(*c) {
+                    if let Some(lo) = c.checked_add(1) {
+                        if lo <= hi_cap {
+                            out.push(PinnedFactKind::Range { lo, hi: hi_cap });
+                            if lo >= 1 {
+                                out.push(PinnedFactKind::NonZero);
+                            }
+                        }
                     }
                 }
             }
             // `C <= #0` (from canonicalized `#0 >= C`)
             (CanonCmpOp::Le, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
-                out.push(PinnedFactKind::Range {
-                    lo: *c,
-                    hi: u64::MAX,
-                });
-                if *c >= 1 {
-                    out.push(PinnedFactKind::NonZero);
+                if imm_ok(*c) && *c <= hi_cap {
+                    out.push(PinnedFactKind::Range {
+                        lo: *c,
+                        hi: hi_cap,
+                    });
+                    if *c >= 1 {
+                        out.push(PinnedFactKind::NonZero);
+                    }
                 }
             }
             // `#0 != 0` or `0 != #0`
             (CanonCmpOp::Ne, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Imm(0))
             | (CanonCmpOp::Ne, CanonRefineExpr::Imm(0), CanonRefineExpr::DeBruijn(0)) => {
                 out.push(PinnedFactKind::NonZero);
-                out.push(PinnedFactKind::Range {
-                    lo: 1,
-                    hi: u64::MAX,
-                });
+                out.push(PinnedFactKind::Range { lo: 1, hi: hi_cap });
             }
             // `#0 == C` or `C == #0`
             (CanonCmpOp::Eq, CanonRefineExpr::DeBruijn(0), CanonRefineExpr::Imm(c))
             | (CanonCmpOp::Eq, CanonRefineExpr::Imm(c), CanonRefineExpr::DeBruijn(0)) => {
-                out.push(PinnedFactKind::Range { lo: *c, hi: *c });
-                if *c != 0 {
-                    out.push(PinnedFactKind::NonZero);
+                if imm_ok(*c) {
+                    out.push(PinnedFactKind::Range { lo: *c, hi: *c });
+                    if *c != 0 {
+                        out.push(PinnedFactKind::NonZero);
+                    }
                 }
             }
             // `#0 < var` / `#0 <= var`
@@ -1226,13 +1387,13 @@ fn collect_canon_pred_facts(
 }
 
 /// Tightest unsigned interval `[lo, hi]` entailed by all dominating facts on `vreg`.
-fn tight_range_for(
+pub(crate) fn tight_range_for(
     env: &FactEnvironment,
     vreg: VReg,
     blk: BlockId,
     inst: u32,
 ) -> (u64, u64, Option<&PinnedFact>) {
-    if let Some(&c) = env.const_vregs.get(&vreg) {
+    if let Some(c) = env.dominating_const_at(vreg, blk, inst) {
         return (c, c, None);
     }
     let mut lo = 0u64;
@@ -2141,5 +2302,226 @@ mod p0_3_fact_soundness_tests {
         let rep_lhs = apply_fact_elisions(&mut stale_lhs_func, &stale_lhs_env).expect("elide");
         assert_eq!(rep_lhs.bounds_checks_elided, 0);
         assert_eq!(stale_lhs_func.bounds_check_count(), 1);
+    }
+
+    /// P0-1 Counterexample: Self-overwriting comparison (`v0 = Ult(v0, v1); cond_br v0 -> bb1`)
+    /// destroys the pre-comparison value of `v0` at `cmp_idx` itself (e.g. `v0=0, v1=1` sets
+    /// `v0=1`, violating `v0 < v1` in `bb1`). MUST NOT harvest branch/loop facts or elide!
+    #[test]
+    fn neg_p0_self_overwriting_cmp_does_not_elide_bounds_check() {
+        let mut func = make_func(
+            "neg_self_overwrite_cmp",
+            2,
+            2,
+            vec![VReg(0), VReg(1)],
+            VReg(0),
+            vec![
+                MirBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![MirInst::BinOp {
+                        op: MirBinOp::Ult,
+                        dst: VReg(0),
+                        lhs: VReg(0),
+                        rhs: VReg(1),
+                    }],
+                    terminator: MirTerminator::CondBranch {
+                        cond: VReg(0),
+                        then_edge: BlockArgEdge::plain(BlockId(1)),
+                        else_edge: BlockArgEdge::plain(BlockId(2)),
+                    },
+                    loop_depth: 0,
+                },
+                MirBlock {
+                    id: BlockId(1),
+                    params: vec![],
+                    insts: vec![MirInst::BoundsCheck {
+                        value: VReg(0),
+                        limit: VReg(1),
+                        inclusive: false,
+                        site_id: 101,
+                    }],
+                    terminator: MirTerminator::Return { value: VReg(0) },
+                    loop_depth: 0,
+                },
+                MirBlock {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::Return { value: VReg(1) },
+                    loop_depth: 0,
+                },
+            ],
+            vec![],
+        );
+
+        let mut env = FactEnvironment::new(&func);
+        env.harvest_cfg_and_loop_guards(&func).expect("harvest");
+        assert!(
+            env.facts.is_empty(),
+            "self-overwriting comparison MUST NOT pin any branch facts, got {:?}",
+            env.facts
+        );
+        let rep = apply_fact_elisions(&mut func, &env).expect("elide");
+        assert_eq!(rep.bounds_checks_elided, 0);
+        assert_eq!(func.bounds_check_count(), 1);
+    }
+
+    /// P0-2 Counterexample: Signed refinement `i64 where v < 64` (satisfied by `v = -1i64`,
+    /// bit-pattern `u64::MAX`) MUST NOT pin unsigned `[0, 63]` or elide unsigned `BoundsCheck`!
+    /// Only when a non-negative lower bound (`v >= 0 && v < 64`) is ALSO proved may unsigned
+    /// `[0, 63]` be pinned.
+    #[test]
+    fn neg_p0_signed_refinement_without_nonneg_does_not_elide_unsigned_bounds_check() {
+        let signed_unbounded_lo = canonicalize_refinement_type(
+            RefinePrimType::I64,
+            "v < 64",
+            Some("v"),
+            &BTreeSet::new(),
+        )
+        .expect("canonicalize i64 where v < 64");
+
+        let make_bchk_func = || {
+            make_func(
+                "signed_bchk",
+                1,
+                2,
+                vec![VReg(0)],
+                VReg(0),
+                vec![MirBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![
+                        MirInst::Const {
+                            dst: VReg(1),
+                            imm: 64,
+                        },
+                        MirInst::BoundsCheck {
+                            value: VReg(0),
+                            limit: VReg(1),
+                            inclusive: false,
+                            site_id: 202,
+                        },
+                    ],
+                    terminator: MirTerminator::Return { value: VReg(0) },
+                    loop_depth: 0,
+                }],
+                vec![],
+            )
+        };
+
+        let mut func_neg = make_bchk_func();
+        let mut env_neg = FactEnvironment::new(&func_neg);
+        env_neg
+            .ingest_canonical_refined_type(&func_neg, VReg(0), &signed_unbounded_lo, &BTreeMap::new())
+            .expect("ingest signed v < 64");
+        assert!(
+            env_neg
+                .facts
+                .iter()
+                .all(|f| !matches!(f.kind, PinnedFactKind::Range { .. })),
+            "signed `i64 where v < 64` MUST NOT pin any unsigned Range fact: {:?}",
+            env_neg.facts
+        );
+        let rep_neg = apply_fact_elisions(&mut func_neg, &env_neg).expect("elide");
+        assert_eq!(
+            rep_neg.bounds_checks_elided, 0,
+            "signed `i64 where v < 64` (v = -1i64) MUST NOT elide unsigned BoundsCheck"
+        );
+        assert_eq!(func_neg.bounds_check_count(), 1);
+
+        // Positive control: `i64 where v >= 0 && v < 64` DOES establish non-negativity!
+        let signed_nonneg = canonicalize_refinement_type(
+            RefinePrimType::I64,
+            "v >= 0 && v < 64",
+            Some("v"),
+            &BTreeSet::new(),
+        )
+        .expect("canonicalize i64 where v >= 0 && v < 64");
+        let mut func_pos = make_bchk_func();
+        let mut env_pos = FactEnvironment::new(&func_pos);
+        env_pos
+            .ingest_canonical_refined_type(&func_pos, VReg(0), &signed_nonneg, &BTreeMap::new())
+            .expect("ingest signed v >= 0 && v < 64");
+        let rep_pos = apply_fact_elisions(&mut func_pos, &env_pos).expect("elide");
+        assert_eq!(
+            rep_pos.bounds_checks_elided, 1,
+            "signed `i64 where v >= 0 && v < 64` SHOULD elide unsigned BoundsCheck(v < 64)"
+        );
+    }
+
+    /// P0-3 Counterexample: Non-dominating single-def constant (`bb0: cond_br flag -> bb1 else bb2;
+    /// bb1: v_lim = Const 100; jmp bb2; bb2: BoundsCheck(v0 < v_lim)`) MUST NOT treat `v_lim` as
+    /// globally constant `100` or elide `BoundsCheck`!
+    #[test]
+    fn neg_p0_non_dominating_single_def_const_does_not_elide_bounds_check() {
+        // v0 = value (pinned in [0, 50]), v1 = flag, v2 = v_lim (only defined in bb1!)
+        let mut func = make_func(
+            "neg_nondom_const",
+            2,
+            3,
+            vec![VReg(0), VReg(1)],
+            VReg(0),
+            vec![
+                MirBlock {
+                    id: BlockId(0),
+                    params: vec![],
+                    insts: vec![],
+                    terminator: MirTerminator::CondBranch {
+                        cond: VReg(1),
+                        then_edge: BlockArgEdge::plain(BlockId(1)),
+                        else_edge: BlockArgEdge::plain(BlockId(2)),
+                    },
+                    loop_depth: 0,
+                },
+                MirBlock {
+                    id: BlockId(1),
+                    params: vec![],
+                    insts: vec![MirInst::Const {
+                        dst: VReg(2),
+                        imm: 100,
+                    }],
+                    terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(2))),
+                    loop_depth: 0,
+                },
+                MirBlock {
+                    id: BlockId(2),
+                    params: vec![],
+                    insts: vec![MirInst::BoundsCheck {
+                        value: VReg(0),
+                        limit: VReg(2),
+                        inclusive: false,
+                        site_id: 303,
+                    }],
+                    terminator: MirTerminator::Return { value: VReg(0) },
+                    loop_depth: 0,
+                },
+            ],
+            vec![],
+        );
+
+        let mut env = FactEnvironment::new(&func);
+        assert!(
+            !env.const_vregs.contains_key(&VReg(2)),
+            "non-dominating single-def const v2 in bb1 MUST NOT be in global const_vregs"
+        );
+        assert_eq!(env.dominating_const_at(VReg(2), BlockId(2), 0), None);
+        env.add_fact(
+            &func,
+            PinnedFact {
+                vreg: VReg(0),
+                kind: PinnedFactKind::Range { lo: 0, hi: 50 },
+                origin: GuardOrigin::EntryPrecondition { pre_index: 0 },
+                guard_block: BlockId::ENTRY,
+                valid_from_inst: 0,
+            },
+        )
+        .expect("add range fact on v0");
+        let rep = apply_fact_elisions(&mut func, &env).expect("elide");
+        assert_eq!(
+            rep.bounds_checks_elided, 0,
+            "non-dominating v_lim=100 from bb1 MUST NOT elide BoundsCheck(v0 < v_lim) in bb2"
+        );
+        assert_eq!(func.bounds_check_count(), 1);
     }
 }

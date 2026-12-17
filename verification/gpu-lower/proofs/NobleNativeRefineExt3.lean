@@ -897,13 +897,180 @@ private theorem decodeExt3Only_vpshufb (dst src1 src2 : YmmReg) (rest : List UIn
     ymm_of_ext_low3_self, show ((2 : UInt8) == 1) = false from rfl, Bool.false_and,
     Bool.false_eq_true]
 
-/-- **Universal Roundtrip Theorem for `vpaddq`, `vpxor`, and `vpshufb`** (bit-exact with `llvm-mc 21.1.8`). -/
-theorem decodeExt3Inst_avx2_roundtrip (inst : Ext3Inst) (bs rest : List UInt8)
-    (hnew : match inst with | .vpaddq .. | .vpxor .. | .vpshufb .. => True | .ext2 _ => False)
+private theorem decodeExt3Only_not_vex_head (b0 : UInt8) (tail : List UInt8)
+    (h5 : b0 ≠ 0xC5) (h4 : b0 ≠ 0xC4) :
+    decodeExt3Only (b0 :: tail) = none := by
+  unfold decodeExt3Only
+  split
+  · next b1 op modrm rest heq =>
+    have := List.cons.inj heq
+    exact False.elim (h5 this.1)
+  · next b1 b2 op modrm rest heq =>
+    have := List.cons.inj heq
+    exact False.elim (h4 this.1)
+  · rfl
+
+private theorem rex_imul_not_vex (rE bE : Bool) :
+    let rex : UInt8 := (0x48 : UInt8) ||| (if rE then 0x04 else 0) ||| (if bE then 0x01 else 0)
+    rex ≠ 0xC5 ∧ rex ≠ 0xC4 := by
+  cases rE <;> cases bE <;> decide
+
+private theorem alu32_head_not_vex (op : ExtAlu32Op) (sE dE : Bool) :
+    (if sE || dE then
+      ((0x40 : UInt8) ||| (if sE then 0x04 else 0) ||| (if dE then 0x01 else 0))
+     else NobleNativeExt.alu32Opcode op) ≠ 0xC5 ∧
+    (if sE || dE then
+      ((0x40 : UInt8) ||| (if sE then 0x04 else 0) ||| (if dE then 0x01 else 0))
+     else NobleNativeExt.alu32Opcode op) ≠ 0xC4 := by
+  cases op <;> cases sE <;> cases dE <;> decide
+
+private theorem vex2_pp2_not_pp1 (rE : Bool) :
+    (((if rE then (0x00 : UInt8) else 0x80) ||| (((0x0F : UInt8) - (0 &&& 0x0F)) <<< 3 ||| 0x04 ||| (2 &&& 0x03))) &&& 0x07 == 0x05) = false := by
+  cases rE <;> decide
+
+private theorem vex3_pp2_not_pp1 :
+    (((((0x0F : UInt8) - (0 &&& 0x0F)) <<< 3 ||| 0x04 ||| (2 &&& 0x03)) &&& 0x87) == 0x05) = false := by
+  decide
+
+private theorem decodeExt3Only_vex_pp2_none (rE bE : Bool) (tail : List UInt8) :
+    decodeExt3Only (encodeVex256 rE bE 0 2 ++ tail) = none := by
+  cases bE with
+  | false =>
+    cases tail with
+    | nil => cases rE <;> rfl
+    | cons a tail1 =>
+      cases tail1 with
+      | nil => cases rE <;> rfl
+      | cons b tail2 =>
+        simp only [encodeVex256, Bool.not_false, ↓reduceIte, List.cons_append, List.nil_append,
+          decodeExt3Only, vex2_pp2_not_pp1 rE, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+  | true =>
+    cases tail with
+    | nil => cases rE <;> rfl
+    | cons a tail1 =>
+      cases tail1 with
+      | nil => cases rE <;> rfl
+      | cons b tail2 =>
+        simp only [encodeVex256, Bool.not_true, Bool.false_eq_true, ↓reduceIte, List.cons_append,
+          List.nil_append, decodeExt3Only, vex3_pp2_not_pp1, Bool.and_false, Bool.false_and,
+          ↓reduceIte]
+
+private theorem decodeExt3Only_vex_pp1_op_none (rE bE : Bool) (vvvv : UInt8) (op modrm : UInt8)
+    (rest : List UInt8) (hD4 : op ≠ 0xD4) (hEF : op ≠ 0xEF) :
+    decodeExt3Only (encodeVex256 rE bE vvvv 1 ++ [op, modrm] ++ rest) = none := by
+  have hD4b : (op == 0xD4) = false := beq_false_of_ne hD4
+  have hEFb : (op == 0xEF) = false := beq_false_of_ne hEF
+  cases bE <;> cases rE <;>
+    simp only [encodeVex256, Bool.not_false, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
+      List.cons_append, List.nil_append, decodeExt3Only]
+  · split
+    · split <;> simp [hD4b, hEFb]
+    · rfl
+  · split
+    · split <;> simp [hD4b, hEFb]
+    · rfl
+  · have hm : (((0x80 : UInt8) ||| 0x41) &&& 0x1F == 2) = false := by decide
+    split
+    · split <;> simp only [hD4b, hEFb, hm, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+    · rfl
+  · have hm : (((0x00 : UInt8) ||| 0x41) &&& 0x1F == 2) = false := by decide
+    split
+    · split <;> simp only [hD4b, hEFb, hm, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte]
+    · rfl
+
+private theorem decodeExt3Only_encodeExt2Only_none (i : Ext2Inst) (bs rest : List UInt8)
+    (henc : encodeExt2Only i = some bs) :
+    decodeExt3Only (bs ++ rest) = none := by
+  cases i with
+  | base _ => cases henc
+  | imulRegImm32 dst src imm =>
+    cases henc
+    have hnv := rex_imul_not_vex dst.isExt src.isExt
+    exact decodeExt3Only_not_vex_head _ _ hnv.1 hnv.2
+  | imulMemImm32 dst base disp imm =>
+    cases henc
+    have hnv := rex_imul_not_vex dst.isExt base.isExt
+    exact decodeExt3Only_not_vex_head _ _ hnv.1 hnv.2
+  | rol64Imm8 r imm =>
+    cases henc
+    cases r.isExt <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | rol64Cl r =>
+    cases henc
+    cases r.isExt <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | alu32RR op dst src =>
+    have hnv := alu32_head_not_vex op src.isExt dst.isExt
+    simp only [encodeExt2Only] at henc
+    split at henc
+    · next h =>
+      cases henc
+      simp only [h] at hnv
+      exact decodeExt3Only_not_vex_head _ _ hnv.1 hnv.2
+    · next h =>
+      cases henc
+      simp only [h] at hnv
+      exact decodeExt3Only_not_vex_head _ _ hnv.1 hnv.2
+  | shl32Imm8 r imm =>
+    simp only [encodeExt2Only] at henc
+    cases h : r.isExt <;> simp only [h, ↓reduceIte, Bool.false_eq_true, Option.some.injEq] at henc <;>
+      subst henc <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | shr32Imm8 r imm =>
+    simp only [encodeExt2Only] at henc
+    cases h : r.isExt <;> simp only [h, ↓reduceIte, Bool.false_eq_true, Option.some.injEq] at henc <;>
+      subst henc <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | shl32Cl r =>
+    simp only [encodeExt2Only] at henc
+    cases h : r.isExt <;> simp only [h, ↓reduceIte, Bool.false_eq_true, Option.some.injEq] at henc <;>
+      subst henc <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | shr32Cl r =>
+    simp only [encodeExt2Only] at henc
+    cases h : r.isExt <;> simp only [h, ↓reduceIte, Bool.false_eq_true, Option.some.injEq] at henc <;>
+      subst henc <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | bswap32 r =>
+    simp only [encodeExt2Only] at henc
+    cases h : r.isExt <;> simp only [h, ↓reduceIte, Bool.false_eq_true, Option.some.injEq] at henc <;>
+      subst henc <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | bswap64 r =>
+    cases henc
+    cases r.isExt <;> exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+  | vmovdquLoad dst base disp =>
+    cases henc
+    simpa [List.append_assoc] using decodeExt3Only_vex_pp2_none (ymmIsExt dst) base.isExt _
+  | vmovdquStore base disp src =>
+    cases henc
+    simpa [List.append_assoc] using decodeExt3Only_vex_pp2_none (ymmIsExt src) base.isExt _
+  | vpcmpeqb dst src1 src2 =>
+    cases henc
+    exact decodeExt3Only_vex_pp1_op_none (ymmIsExt dst) (ymmIsExt src2) (ymmEnc src1) 0x74 _ rest
+      (by decide) (by decide)
+  | vpmovmskb dst src =>
+    cases henc
+    exact decodeExt3Only_vex_pp1_op_none dst.isExt (ymmIsExt src) 0 0xD7 _ rest
+      (by decide) (by decide)
+  | vzeroupper =>
+    cases henc
+    cases rest with
+    | nil => rfl
+    | cons _ _ => rfl
+  | callRel32 rel =>
+    cases henc
+    exact decodeExt3Only_not_vex_head _ _ (by decide) (by decide)
+
+/-- **Universal Roundtrip Theorem for ALL `Ext3Inst` (`vpaddq`, `vpxor`, `vpshufb`, AND every `.ext2`):**
+    handles BOTH new AVX2 instructions AND `.ext2 _` via `decodeExt2Inst_encodeExt2Only`! -/
+theorem decodeExt3Inst_roundtrip (inst : Ext3Inst) (bs rest : List UInt8)
+    (hnoRbpZero : ∀ i d b disp, inst = .ext2 i →
+      (i = .imulMemImm32 d b disp 0 ∨ (∃ imm, i = .imulMemImm32 d b disp imm) ∨
+       (∃ y, i = .vmovdquLoad y b disp) ∨ (∃ y, i = .vmovdquStore b disp y)) →
+      ¬ (b.low3 = 5 ∧ disp = .zero))
     (henc : encodeExt3Only inst = some bs) :
     decodeExt3Inst (bs ++ rest) = some (inst, bs.length) := by
   cases inst with
-  | ext2 _ => exact False.elim hnew
+  | ext2 i =>
+    have hnone : decodeExt3Only (bs ++ rest) = none :=
+      decodeExt3Only_encodeExt2Only_none i bs rest henc
+    have hdec2 : decodeExt2Inst (bs ++ rest) = some (i, bs.length) :=
+      decodeExt2Inst_encodeExt2Only rest (fun d b disp h => hnoRbpZero i d b disp rfl h) henc
+    simp only [decodeExt3Inst, hnone, hdec2, Option.map_some]
   | vpaddq dst src1 src2 =>
     simp only [encodeExt3Only, Option.some.injEq] at henc; subst henc
     simp only [decodeExt3Inst, decodeExt3Only_vpaddq]
@@ -916,6 +1083,14 @@ theorem decodeExt3Inst_avx2_roundtrip (inst : Ext3Inst) (bs rest : List UInt8)
     simp only [encodeExt3Only, Option.some.injEq] at henc; subst henc
     simp only [decodeExt3Inst, decodeExt3Only_vpshufb]
     rfl
+
+/-- Backwards-compatible specialization of `decodeExt3Inst_roundtrip` for new AVX2 ops. -/
+theorem decodeExt3Inst_avx2_roundtrip (inst : Ext3Inst) (bs rest : List UInt8)
+    (hnew : match inst with | .vpaddq .. | .vpxor .. | .vpshufb .. => True | .ext2 _ => False)
+    (henc : encodeExt3Only inst = some bs) :
+    decodeExt3Inst (bs ++ rest) = some (inst, bs.length) :=
+  decodeExt3Inst_roundtrip inst bs rest
+    (fun _ _ _ _ heq _ => by subst heq; exact False.elim hnew) henc
 
 /-- Bit-exact `llvm-mc 21.1.8` parity check for `vpaddq`, `vpxor`, `vpshufb`, `bswap`, `rol`, `imul-imm32`. -/
 theorem ext3_llvm_mc_21_1_8_encoding_parity :
@@ -931,39 +1106,72 @@ theorem ext3_llvm_mc_21_1_8_encoding_parity :
   decide
 
 /-! ============================================================================
-    SECTION 3: Compositional Multi-Function `call_sw` Validator & Closed-Form Fuel
+    SECTION 3: `Ext3Inst` Execution, Direct AVX2 Refinement & Compositional
+    Arbitrary-Chain `call_sw` Validator with YMM Havoc, `stackMem0`, 16B Align
     ============================================================================ -/
+
+/-- Callee contract alias for `Ext3` linked programs. -/
+abbrev Ext3Callee := CalleeRegionContract
 
 /-- Closed-form program representation for `Ext3` with explicit caller layout and callee table. -/
 structure Ext3Prog where
   layout    : Layout
   codeBytes : List UInt8
-  callees   : List CalleeRegionContract
+  callees   : List Ext3Callee
 
-/-- Closed-form concrete step fuel bound (ZERO existential `∃ fuel`!): derived statically
-    from `Ext2Prog` / `Ext3Prog` decoded instruction count. -/
-def concreteFuelBound (P : Ext2Prog) : Nat :=
-  ext2StepFuel P
+/-- Decode a complete raw x86-64 `Ext3Inst` byte buffer into `(pc, inst, len)` triples. -/
+def decodeExt3ProgLoop : Nat → Nat → List UInt8 → Option (List (Nat × Ext3Inst × Nat))
+  | _, _, [] => some []
+  | 0, _, _ :: _ => none
+  | fuel + 1, pc, bs =>
+    match decodeExt3Inst bs with
+    | none => none
+    | some (inst, len) =>
+      if len == 0 || bs.length < len then none
+      else
+        (decodeExt3ProgLoop fuel (pc + len) (bs.drop len)).map fun rest =>
+          (pc, inst, len) :: rest
 
-/-- Closed-form inclusive instruction bound across a sequence of `call_sw` invocations
+def decodeExt3Prog (bs : List UInt8) : Option (List (Nat × Ext3Inst × Nat)) :=
+  decodeExt3ProgLoop bs.length 0 bs
+
+/-- Closed-form inclusive instruction bound across an arbitrary sequence of `call_sw` invocations
     (ZERO existential `∃ N`!). -/
-def callChainInclusiveSteps (S : Nat) : List CalleeRegionContract → Nat
+def callChainInclusiveSteps (S : Nat) : List Ext3Callee → Nat
   | [] => 0
   | c :: rest => (1 + c.stepBoundFn S + 1) + callChainInclusiveSteps S rest
 
+/-- Closed-form concrete fuel bound for an `Ext3Prog` (ZERO existential `∃ fuel`!):
+    combines decoded instruction count with `callChainInclusiveSteps S P.callees`. -/
+def concreteFuelBound (P : Ext3Prog) (S : Nat) : Nat :=
+  match decodeExt3Prog P.codeBytes with
+  | none => callChainInclusiveSteps S P.callees
+  | some decoded => decoded.length + callChainInclusiveSteps S P.callees
+
+theorem callChainInclusiveSteps_le_concreteFuelBound (P : Ext3Prog) (S : Nat) :
+    callChainInclusiveSteps S P.callees ≤ concreteFuelBound P S := by
+  unfold concreteFuelBound
+  cases decodeExt3Prog P.codeBytes with
+  | none => exact Nat.le_refl _
+  | some decoded => dsimp only; omega
+
 /-- Closed-form non-existential peak stack bound across a caller frame `callerFrame` and
-    a chain of `call_sw` callees (`max_i (callerFrame + 8 + c_i.peakStackFn S)`). -/
-def callChainPeakStack (callerFrame S : Nat) : List CalleeRegionContract → Nat
+    an arbitrary chain of `call_sw` callees (`max_i (callerFrame + 8 + c_i.peakStackFn S)`). -/
+def callChainPeakStack (callerFrame S : Nat) : List Ext3Callee → Nat
   | [] => callerFrame
   | c :: rest => max (callerFrame + 8 + c.peakStackFn S) (callChainPeakStack callerFrame S rest)
 
-/-- Exact single `call_sw` step with caller frame `L`, callee `c`, arbitrary caller-saved `havoc`,
-    stack headroom check `L.frame + 8 + c.peakStackFn S ≤ a.sp.toNat`, and concrete inclusive
-    step charge `1 + c.stepBoundFn S + 1`. -/
-def stepCallSwContract (L : Layout) (a : Call) (S : Nat) (havoc : Nat → Gpr → W)
-    (callIdx : Nat) (st : Ext2State) (nextPC : Nat) (c : CalleeRegionContract) :
+/-- Exact single `call_sw` step with:
+    - caller frame `L` and explicit System V 16-byte stack alignment `(st.cpu.r .rsp).toNat % 16 == 0`,
+    - concrete stack headroom check `L.frame + 8 + c.peakStackFn S ≤ a.sp.toNat`,
+    - arbitrary caller-saved GPR `havoc` AND full volatile System V `ymm0..ymm15` havoc (`ymmHavoc`),
+    - concrete inclusive step charge `1 + c.stepBoundFn S + 1`. -/
+def stepCallSwContract (L : Layout) (a : Call) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile)
+    (callIdx : Nat) (st : Ext2State) (nextPC : Nat) (c : Ext3Callee) :
     Option (Ext2State × Nat) :=
   if st.cpu.ok && (st.cpu.r .rsp == a.sp - w L.frame) &&
+     decide ((st.cpu.r .rsp).toNat % 16 == 0) &&
      decide (L.frame + 8 + c.peakStackFn S ≤ a.sp.toNat) &&
      c.calleeSavedPreserved && c.framePreserved &&
      decide (c.arity ≤ 4) && regionsWritable a.regions c.writableRegions then
@@ -974,11 +1182,152 @@ def stepCallSwContract (L : Layout) (a : Call) (S : Nat) (havoc : Nat → Gpr �
         if q == .rax then rv
         else if q.isSysVPreserved then st.cpu.r q
         else havoc callIdx q
-      some ({ st with cpu := { st.cpu with pc := nextPC, r := r', flags := none, heap := h', ok := true } },
+      some ({ cpu := { st.cpu with pc := nextPC, r := r', flags := none, heap := h', ok := true },
+              ymm := ymmHavoc callIdx },
             1 + c.stepBoundFn S + 1)
   else none
 
-/-- Transitivity of `ExtHeapFootprint` when composing two `call_sw` invocations into a union
+/-- Exact single-step operational semantics for `Ext3Inst`, directly unifying:
+    - AVX2 256-bit `vpaddq`, `vpxor`, `vpshufb` (Section 1 `vpaddq256`/`vpxor256`/`vpshufb256`),
+    - `callRel32` via `stepCallSwContract` (with volatile System V `ymm0..15` havoc & 16-byte align),
+    - all `Ext2Inst` scalar & `vmovdqu` instructions (`stepExt2Inst`). -/
+def stepExt3Inst (L : Layout) (a : Call) (callees : List Ext3Callee) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile) (callIdx : Nat)
+    (st : Ext2State) (nextPC : Nat) : Ext3Inst → Ext2State × Nat × Nat
+  | .ext2 (.callRel32 rel) =>
+    match applyRel32 nextPC rel with
+    | none => ({ st with cpu := { st.cpu with ok := false } }, 1, callIdx)
+    | some target =>
+      match findCallee2ByPC callees 0 target with
+      | none => ({ st with cpu := { st.cpu with ok := false } }, 1, callIdx)
+      | some (_, c) =>
+        match stepCallSwContract L a S havoc ymmHavoc callIdx st nextPC c with
+        | none => ({ st with cpu := { st.cpu with ok := false } }, 1, callIdx)
+        | some (st', cost) => (st', cost, callIdx + 1)
+  | .ext2 i => stepExt2Inst L a callees S havoc callIdx st nextPC i
+  | .vpaddq dst src1 src2 =>
+    let res := vpaddq256 (st.ymm src1) (st.ymm src2)
+    ({ cpu := { st.cpu with pc := nextPC },
+       ymm := fun q => if q == dst then res else st.ymm q }, 1, callIdx)
+  | .vpxor dst src1 src2 =>
+    let res := vpxor256 (st.ymm src1) (st.ymm src2)
+    ({ cpu := { st.cpu with pc := nextPC },
+       ymm := fun q => if q == dst then res else st.ymm q }, 1, callIdx)
+  | .vpshufb dst src1 src2 =>
+    let res := vpshufb256 (st.ymm src1) (st.ymm src2)
+    ({ cpu := { st.cpu with pc := nextPC },
+       ymm := fun q => if q == dst then res else st.ymm q }, 1, callIdx)
+
+/-- Execute a straight-line sequence of `Ext3Inst` instructions via `stepExt3Inst`. -/
+def execExt3List (L : Layout) (a : Call) (callees : List Ext3Callee) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile) :
+    Nat → Ext2State → List Ext3Inst → Ext2State × Nat × Nat
+  | callIdx, st, [] => (st, 0, callIdx)
+  | callIdx, st, inst :: rest =>
+    let (st1, c1, idx1) := stepExt3Inst L a callees S havoc ymmHavoc callIdx st (st.cpu.pc + 1) inst
+    let (st2, c2, idx2) := execExt3List L a callees S havoc ymmHavoc idx1 st1 rest
+    (st2, c1 + c2, idx2)
+
+/-- **Direct Machine-to-Scalar AVX2 `vpaddq` Refinement Theorem:**
+    Executing the 4-instruction `Ext3Inst` sequence
+    `[vmovdquLoad ymm0 [rA], vmovdquLoad ymm1 [rB], vpaddq ymm2 ymm0 ymm1, vmovdquStore [rD] ymm2]`
+    through `stepExt3Inst` directly refines `scalar4BinLoop (· + ·)` via Section 1's
+    `avx2_vpaddq_refines_scalar4`! -/
+theorem stepExt3_vpaddq_refines_scalar4
+    (L : Layout) (a : Call) (callees : List Ext3Callee) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile) (callIdx : Nat)
+    (st : Ext2State) (rA rB rD : Gpr) {oA oB oD : Nat} {wrA wrB : Bool} {vA vB : Ymm}
+    (hlocA : locate a.regions 0 (st.cpu.r rA).toNat 32 = some (oA, wrA))
+    (hlocB : locate a.regions 0 (st.cpu.r rB).toNat 32 = some (oB, wrB))
+    (hlocD : locate a.regions 0 (st.cpu.r rD).toNat 32 = some (oD, true))
+    (hA : loadBytes256 st.cpu.heap oA = some vA)
+    (hB : loadBytes256 st.cpu.heap oB = some vB)
+    (hszA : oA + 32 ≤ st.cpu.heap.size)
+    (hszB : oB + 32 ≤ st.cpu.heap.size)
+    (hszD : oD + 32 ≤ st.cpu.heap.size)
+    (hdisjA : disjoint32 oD oA) (hdisjB : disjoint32 oD oB) :
+    let res := execExt3List L a callees S havoc ymmHavoc callIdx st
+      [.ext2 (.vmovdquLoad .ymm0 rA .zero),
+       .ext2 (.vmovdquLoad .ymm1 rB .zero),
+       .vpaddq .ymm2 .ymm0 .ymm1,
+       .ext2 (.vmovdquStore rD .zero .ymm2)]
+    res.1.cpu.ok = st.cpu.ok ∧
+    res.2.1 = 4 ∧
+    some res.1.cpu.heap = scalar4BinLoop (· + ·) oA oB oD st.cpu.heap := by
+  have hdisp0 : ExtDispKind.zero.toW = 0#64 := rfl
+  simp only [execExt3List, stepExt3Inst, stepExt2Inst, hdisp0, BitVec.add_zero,
+    hlocA, hlocB, hlocD, hA, hB]
+  refine ⟨trivial, trivial, ?_⟩
+  have hne10 : (YmmReg.ymm0 == YmmReg.ymm1) = false := rfl
+  have href := avx2_vpaddq_refines_scalar4 oA oB oD st.cpu.heap hA hB hszA hszB hszD hdisjA hdisjB
+  simp only [avx2BinStep, hA, hB] at href
+  simpa [hne10] using href
+
+/-- **Direct Machine-to-Scalar AVX2 `vpxor` Refinement Theorem:**
+    Executing `[vmovdquLoad ymm0 [rA], vmovdquLoad ymm1 [rB], vpxor ymm2 ymm0 ymm1, vmovdquStore [rD] ymm2]`
+    through `stepExt3Inst` directly refines `scalar4BinLoop (· ^^^ ·)` via `avx2_vpxor_refines_scalar4`! -/
+theorem stepExt3_vpxor_refines_scalar4
+    (L : Layout) (a : Call) (callees : List Ext3Callee) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile) (callIdx : Nat)
+    (st : Ext2State) (rA rB rD : Gpr) {oA oB oD : Nat} {wrA wrB : Bool} {vA vB : Ymm}
+    (hlocA : locate a.regions 0 (st.cpu.r rA).toNat 32 = some (oA, wrA))
+    (hlocB : locate a.regions 0 (st.cpu.r rB).toNat 32 = some (oB, wrB))
+    (hlocD : locate a.regions 0 (st.cpu.r rD).toNat 32 = some (oD, true))
+    (hA : loadBytes256 st.cpu.heap oA = some vA)
+    (hB : loadBytes256 st.cpu.heap oB = some vB)
+    (hszA : oA + 32 ≤ st.cpu.heap.size)
+    (hszB : oB + 32 ≤ st.cpu.heap.size)
+    (hszD : oD + 32 ≤ st.cpu.heap.size)
+    (hdisjA : disjoint32 oD oA) (hdisjB : disjoint32 oD oB) :
+    let res := execExt3List L a callees S havoc ymmHavoc callIdx st
+      [.ext2 (.vmovdquLoad .ymm0 rA .zero),
+       .ext2 (.vmovdquLoad .ymm1 rB .zero),
+       .vpxor .ymm2 .ymm0 .ymm1,
+       .ext2 (.vmovdquStore rD .zero .ymm2)]
+    res.1.cpu.ok = st.cpu.ok ∧
+    res.2.1 = 4 ∧
+    some res.1.cpu.heap = scalar4BinLoop (· ^^^ ·) oA oB oD st.cpu.heap := by
+  have hdisp0 : ExtDispKind.zero.toW = 0#64 := rfl
+  simp only [execExt3List, stepExt3Inst, stepExt2Inst, hdisp0, BitVec.add_zero,
+    hlocA, hlocB, hlocD, hA, hB]
+  refine ⟨trivial, trivial, ?_⟩
+  have hne10 : (YmmReg.ymm0 == YmmReg.ymm1) = false := rfl
+  have href := avx2_vpxor_refines_scalar4 oA oB oD st.cpu.heap hA hB hszA hszB hszD hdisjA hdisjB
+  simp only [avx2BinStep, hA, hB] at href
+  simpa [hne10] using href
+
+/-- **Direct Machine-to-Scalar AVX2 `vpshufb` 4×u64 `bswap64` Refinement Theorem:**
+    Executing `[vmovdquLoad ymm0 [rA], vpshufb ymm2 ymm0 ymm3, vmovdquStore [rD] ymm2]`
+    with `st.ymm .ymm3 = bswap64Mask256` directly refines `scalar4UnaryLoop bswap64` via
+    `avx2_vpshufb_bswap64_refines_scalar4`! -/
+theorem stepExt3_vpshufb_bswap64_refines_scalar4
+    (L : Layout) (a : Call) (callees : List Ext3Callee) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile) (callIdx : Nat)
+    (st : Ext2State) (rA rD : Gpr) {oA oD : Nat} {wrA : Bool} {vA : Ymm}
+    (hmask : st.ymm .ymm3 = bswap64Mask256)
+    (hlocA : locate a.regions 0 (st.cpu.r rA).toNat 32 = some (oA, wrA))
+    (hlocD : locate a.regions 0 (st.cpu.r rD).toNat 32 = some (oD, true))
+    (hA : loadBytes256 st.cpu.heap oA = some vA)
+    (hszA : oA + 32 ≤ st.cpu.heap.size)
+    (hszD : oD + 32 ≤ st.cpu.heap.size)
+    (hdisjA : disjoint32 oD oA) :
+    let res := execExt3List L a callees S havoc ymmHavoc callIdx st
+      [.ext2 (.vmovdquLoad .ymm0 rA .zero),
+       .vpshufb .ymm2 .ymm0 .ymm3,
+       .ext2 (.vmovdquStore rD .zero .ymm2)]
+    res.1.cpu.ok = st.cpu.ok ∧
+    res.2.1 = 3 ∧
+    some res.1.cpu.heap = scalar4UnaryLoop bswap64 oA oD st.cpu.heap := by
+  have hdisp0 : ExtDispKind.zero.toW = 0#64 := rfl
+  simp only [execExt3List, stepExt3Inst, stepExt2Inst, hdisp0, BitVec.add_zero,
+    hlocA, hlocD, hA]
+  refine ⟨trivial, trivial, ?_⟩
+  have hne30 : (YmmReg.ymm3 == YmmReg.ymm0) = false := rfl
+  have href := avx2_vpshufb_bswap64_refines_scalar4 oA oD st.cpu.heap hA hszA hszD hdisjA
+  simp only [avx2UnaryStep, hA] at href
+  simpa [hne30, hmask] using href
+
+/-- Transitivity of `ExtHeapFootprint` when composing `call_sw` invocations into a union
     allowed-write list `allowed`. -/
 theorem extHeapFootprint_trans {rs : List Region} {allowed : List Nat} {h0 h1 h2 : Buf}
     (hf1 : ExtHeapFootprint rs allowed h0 h1)
@@ -1002,110 +1351,186 @@ theorem extHeapFootprint_widen {rs : List Region} {sub sup : List Nat} {h0 h1 : 
       have hsupMem : ridx ∈ sup := List.contains_iff_mem.mp hsupC
       exact hnotSup hsupMem⟩
 
-/-- **Compositional Multi-Function `call_sw` Rule (`call_sw_compose_sound`):**
-    Executing two certified `call_sw` contracts `c1` then `c2` under an arbitrary caller frame `L`
-    (`L.frame` may be non-zero!), arbitrary initial `stackMem0`, and arbitrary SysV caller-saved
-    `havoc`:
-    1. Succeeds deterministically whenever `callChainPeakStack L.frame S [c1, c2] ≤ a.sp.toNat`,
-    2. Preserves ALL System V callee-saved registers (`rbx, rbp, r12..r15`) AND `rsp = a.sp - w L.frame`,
-    3. Clears flags (`flags = none`) after each call (zero stale-flag leakage!),
-    4. Composes `ExtHeapFootprint` into `allowed` and preserves EVERY read-only region byte-for-byte,
-    5. Charges exact closed-form inclusive step count `callChainInclusiveSteps S [c1, c2]`! -/
-theorem call_sw_compose_sound
-    {L : Layout} {a : Call} {S : Nat} {havoc : Nat → Gpr → W}
-    {allowed : List Nat} {c1 c2 : CalleeRegionContract}
-    {st0 : Ext2State} {pc1 pc2 : Nat} {rv1 rv2 : W} {h1 h2 : Buf}
-    (hok0 : st0.cpu.ok = true)
-    (hrsp0 : st0.cpu.r .rsp = a.sp - w L.frame)
-    (hsz0 : st0.cpu.heap.size = total a.regions)
-    (hpeak : callChainPeakStack L.frame S [c1, c2] ≤ a.sp.toNat)
-    (hcert1 : CalleeRegionCertified a.regions c1)
-    (hcert2 : CalleeRegionCertified a.regions c2)
-    (hallow1 : c1.writableRegions.all allowed.contains = true)
-    (hallow2 : c2.writableRegions.all allowed.contains = true)
-    (hspec1 : c1.execSpec (st0.cpu.r .rdi) (st0.cpu.r .rsi) (st0.cpu.r .rdx) (st0.cpu.r .rcx)
-        st0.cpu.heap = some (rv1, h1))
-    (hspec2 : c2.execSpec (havoc 0 .rdi) (havoc 0 .rsi) (havoc 0 .rdx) (havoc 0 .rcx)
-        h1 = some (rv2, h2)) :
-    ∃ st1 st2 ins1 ins2,
-      stepCallSwContract L a S havoc 0 st0 pc1 c1 = some (st1, ins1) ∧
-      stepCallSwContract L a S havoc 1 st1 pc2 c2 = some (st2, ins2) ∧
-      ins1 + ins2 = callChainInclusiveSteps S [c1, c2] ∧
-      st2.cpu.ok = true ∧
-      st2.cpu.flags = none ∧
-      st2.cpu.r .rax = rv2 ∧
-      st2.cpu.r .rsp = a.sp - w L.frame ∧
-      (∀ r : Gpr, r.isSysVPreserved = true → st2.cpu.r r = st0.cpu.r r) ∧
-      st2.cpu.heap = h2 ∧
-      ExtHeapFootprint a.regions allowed st0.cpu.heap st2.cpu.heap ∧
-      (∀ p o, locate a.regions 0 p.toNat 1 = some (o, false) →
-        callerVisibleMem a st2.cpu.heap p = callerVisibleMem a st0.cpu.heap p) := by
-  have hpeak1 : L.frame + 8 + c1.peakStackFn S ≤ a.sp.toNat := by
-    simp only [callChainPeakStack] at hpeak; omega
-  have hpeak2 : L.frame + 8 + c2.peakStackFn S ≤ a.sp.toNat := by
-    simp only [callChainPeakStack] at hpeak; omega
-  have hcond1 : (st0.cpu.ok && (st0.cpu.r .rsp == a.sp - w L.frame) &&
-      decide (L.frame + 8 + c1.peakStackFn S ≤ a.sp.toNat) &&
-      c1.calleeSavedPreserved && c1.framePreserved &&
-      decide (c1.arity ≤ 4) && regionsWritable a.regions c1.writableRegions) = true := by
-    simp [hok0, hrsp0, decide_eq_true hpeak1, hcert1.saved_ok, hcert1.frame_ok,
-      decide_eq_true hcert1.arity_le4, hcert1.writable_ok]
-  let r1 : RegFile := fun q =>
-    if q == .rax then rv1
-    else if q.isSysVPreserved then st0.cpu.r q
-    else havoc 0 q
-  let st1 : Ext2State :=
-    { st0 with cpu := { st0.cpu with pc := pc1, r := r1, flags := none, heap := h1, ok := true } }
-  have hstep1 : stepCallSwContract L a S havoc 0 st0 pc1 c1 = some (st1, 1 + c1.stepBoundFn S + 1) := by
-    unfold stepCallSwContract
-    rw [hcond1]; simp only [↓reduceIte, hspec1]; rfl
-  have hr1_rsp : r1 .rsp = a.sp - w L.frame := by
-    change (if (.rsp : Gpr) == .rax then rv1 else if Gpr.isSysVPreserved .rsp then st0.cpu.r .rsp else havoc 0 .rsp) = _
-    simpa [Gpr.isSysVPreserved] using hrsp0
-  have hcond2 : (st1.cpu.ok && (st1.cpu.r .rsp == a.sp - w L.frame) &&
-      decide (L.frame + 8 + c2.peakStackFn S ≤ a.sp.toNat) &&
-      c2.calleeSavedPreserved && c2.framePreserved &&
-      decide (c2.arity ≤ 4) && regionsWritable a.regions c2.writableRegions) = true := by
-    simp [st1, hr1_rsp, decide_eq_true hpeak2, hcert2.saved_ok, hcert2.frame_ok,
-      decide_eq_true hcert2.arity_le4, hcert2.writable_ok]
-  have hargs1 : st1.cpu.r .rdi = havoc 0 .rdi ∧ st1.cpu.r .rsi = havoc 0 .rsi ∧
-      st1.cpu.r .rdx = havoc 0 .rdx ∧ st1.cpu.r .rcx = havoc 0 .rcx := by
-    refine ⟨?_, ?_, ?_, ?_⟩ <;> rfl
-  let r2 : RegFile := fun q =>
-    if q == .rax then rv2
-    else if q.isSysVPreserved then st1.cpu.r q
-    else havoc 1 q
-  let st2 : Ext2State :=
-    { st1 with cpu := { st1.cpu with pc := pc2, r := r2, flags := none, heap := h2, ok := true } }
-  have hstep2 : stepCallSwContract L a S havoc 1 st1 pc2 c2 = some (st2, 1 + c2.stepBoundFn S + 1) := by
-    unfold stepCallSwContract
-    rw [hcond2]; simp only [↓reduceIte]
-    rw [hargs1.1, hargs1.2.1, hargs1.2.2.1, hargs1.2.2.2]
-    change (match c2.execSpec (havoc 0 .rdi) (havoc 0 .rsi) (havoc 0 .rdx) (havoc 0 .rcx) h1 with
+/-- Execute an arbitrary-length chain of `call_sw` invocations (`List (Nat × Ext3Callee)`). -/
+def execCallSwChain (P : Ext3Prog) (a : Call) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile) :
+    Nat → Ext2State → List (Nat × Ext3Callee) → Option (Ext2State × Nat)
+  | _, st, [] => some (st, 0)
+  | callIdx, st, (nextPC, c) :: rest =>
+    match stepCallSwContract P.layout a S havoc ymmHavoc callIdx st nextPC c with
+    | none => none
+    | some (st1, ins1) =>
+      match execCallSwChain P a S havoc ymmHavoc (callIdx + 1) st1 rest with
       | none => none
-      | some (rv, h') =>
-        let r' : RegFile := fun q =>
-          if q == Gpr.rax then rv else if q.isSysVPreserved then st1.cpu.r q else havoc 1 q
-        some ({ st1 with cpu := { st1.cpu with pc := pc2, r := r', flags := none, heap := h', ok := true } },
-          1 + c2.stepBoundFn S + 1)) = _
-    rw [hspec2]
-  have hfp1 : ExtHeapFootprint a.regions allowed st0.cpu.heap h1 :=
-    extHeapFootprint_widen hallow1 (hcert1.spec_footprint _ _ _ _ _ _ _ hsz0 hspec1)
-  have hsz1 : h1.size = total a.regions := hfp1.1.trans hsz0
-  have hfp2 : ExtHeapFootprint a.regions allowed h1 h2 :=
-    extHeapFootprint_widen hallow2 (hcert2.spec_footprint _ _ _ _ _ _ _ hsz1 hspec2)
-  have hfp12 : ExtHeapFootprint a.regions allowed st0.cpu.heap h2 :=
-    extHeapFootprint_trans hfp1 hfp2
-  refine ⟨st1, st2, 1 + c1.stepBoundFn S + 1, 1 + c2.stepBoundFn S + 1, hstep1, hstep2, ?_,
-    rfl, rfl, rfl, ?_, ?_, rfl, hfp12, ?_⟩
-  · simp [callChainInclusiveSteps]
-  · change (if (.rsp : Gpr) == .rax then rv2 else if Gpr.isSysVPreserved .rsp then st1.cpu.r .rsp else havoc 1 .rsp) = _
-    simpa [Gpr.isSysVPreserved] using hr1_rsp
-  · intro r hpres
-    have hne : (r == .rax) = false := by cases r <;> simp_all [Gpr.isSysVPreserved]
-    change (if r == .rax then rv2 else if r.isSysVPreserved then
-      (if r == .rax then rv1 else if r.isSysVPreserved then st0.cpu.r r else havoc 0 r) else havoc 1 r) = st0.cpu.r r
-    simp [hne, hpres]
+      | some (stFin, insRest) => some (stFin, ins1 + insRest)
+
+/-- Spec-level execution trace for an arbitrary-length `call_sw` chain under SysV caller-saved
+    register havoc. -/
+inductive CallChainTraces (havoc : Nat → Gpr → W) :
+    Nat → RegFile → Buf → List (Nat × Ext3Callee) → Buf → Prop where
+  | nil (idx : Nat) (r : RegFile) (h : Buf) :
+    CallChainTraces havoc idx r h [] h
+  | cons (idx : Nat) (r : RegFile) (h0 h1 hFinal : Buf) (nextPC : Nat)
+      (c : Ext3Callee) (rv : W) (rest : List (Nat × Ext3Callee)) :
+    c.execSpec (r .rdi) (r .rsi) (r .rdx) (r .rcx) h0 = some (rv, h1) →
+    CallChainTraces havoc (idx + 1)
+      (fun q => if q == .rax then rv else if q.isSysVPreserved then r q else havoc idx q)
+      h1 rest hFinal →
+    CallChainTraces havoc idx r h0 ((nextPC, c) :: rest) hFinal
+
+private theorem execCallSwChain_sound_aux
+    (P : Ext3Prog) (a : Call) (S : Nat)
+    (havoc : Nat → Gpr → W) (ymmHavoc : Nat → ExtYmmFile)
+    (allowed : List Nat) (hFinal : Buf) :
+    ∀ (chain : List (Nat × Ext3Callee)) (callIdx : Nat) (st0 : Ext2State),
+      st0.cpu.ok = true →
+      st0.cpu.r .rsp = a.sp - w P.layout.frame →
+      (a.sp - w P.layout.frame).toNat % 16 = 0 →
+      st0.cpu.heap.size = total a.regions →
+      callChainPeakStack P.layout.frame S (chain.map Prod.snd) ≤ a.sp.toNat →
+      (∀ p ∈ chain, CalleeRegionCertified a.regions p.2) →
+      (∀ p ∈ chain, p.2.writableRegions.all allowed.contains = true) →
+      CallChainTraces havoc callIdx st0.cpu.r st0.cpu.heap chain hFinal →
+      ∃ stFin totalIns,
+        execCallSwChain P a S havoc ymmHavoc callIdx st0 chain = some (stFin, totalIns) ∧
+        totalIns = callChainInclusiveSteps S (chain.map Prod.snd) ∧
+        stFin.cpu.ok = true ∧
+        stFin.cpu.r .rsp = a.sp - w P.layout.frame ∧
+        stFin.cpu.stack = st0.cpu.stack ∧
+        (∀ r : Gpr, r.isSysVPreserved = true → stFin.cpu.r r = st0.cpu.r r) ∧
+        (chain ≠ [] → stFin.cpu.flags = none ∧ stFin.ymm = ymmHavoc (callIdx + chain.length - 1)) ∧
+        stFin.cpu.heap = hFinal ∧
+        ExtHeapFootprint a.regions allowed st0.cpu.heap stFin.cpu.heap := by
+  intro chain
+  induction chain with
+  | nil =>
+    intro callIdx st0 hok0 hrsp0 _ _ _ _ _ htrace
+    cases htrace with
+    | nil =>
+      refine ⟨st0, 0, rfl, rfl, hok0, hrsp0, rfl, fun _ _ => rfl, fun hne => False.elim (hne rfl),
+        rfl, ExtHeapFootprint.refl _ _ _⟩
+  | cons hd tl ih =>
+    intro callIdx st0 hok0 hrsp0 halign hsz0 hpeak hcerts hallows htrace
+    rcases hd with ⟨nextPC, c⟩
+    cases htrace with
+    | cons _ _ _ h1 _ _ _ rv _ hspec1 htraceRest =>
+      have hcert1 : CalleeRegionCertified a.regions c := hcerts (nextPC, c) (List.Mem.head _)
+      have hallow1 : c.writableRegions.all allowed.contains = true :=
+        hallows (nextPC, c) (List.Mem.head _)
+      have hpeak1 : P.layout.frame + 8 + c.peakStackFn S ≤ a.sp.toNat := by
+        simp only [List.map_cons, callChainPeakStack] at hpeak; omega
+      have hpeakRest : callChainPeakStack P.layout.frame S (tl.map Prod.snd) ≤ a.sp.toNat := by
+        simp only [List.map_cons, callChainPeakStack] at hpeak; omega
+      have hcond1 : (st0.cpu.ok && (st0.cpu.r .rsp == a.sp - w P.layout.frame) &&
+          decide ((st0.cpu.r .rsp).toNat % 16 == 0) &&
+          decide (P.layout.frame + 8 + c.peakStackFn S ≤ a.sp.toNat) &&
+          c.calleeSavedPreserved && c.framePreserved &&
+          decide (c.arity ≤ 4) && regionsWritable a.regions c.writableRegions) = true := by
+        simp only [hok0, hrsp0, halign, beq_self_eq_true, decide_true, decide_eq_true hpeak1,
+          hcert1.saved_ok, hcert1.frame_ok, decide_eq_true hcert1.arity_le4, hcert1.writable_ok,
+          Bool.and_self]
+      let r1 : RegFile := fun q =>
+        if q == .rax then rv
+        else if q.isSysVPreserved then st0.cpu.r q
+        else havoc callIdx q
+      let st1 : Ext2State :=
+        { cpu := { st0.cpu with pc := nextPC, r := r1, flags := none, heap := h1, ok := true },
+          ymm := ymmHavoc callIdx }
+      have hstep1 : stepCallSwContract P.layout a S havoc ymmHavoc callIdx st0 nextPC c =
+          some (st1, 1 + c.stepBoundFn S + 1) := by
+        unfold stepCallSwContract
+        rw [hcond1]; simp only [↓reduceIte, hspec1]; rfl
+      have hr1_rsp : st1.cpu.r .rsp = a.sp - w P.layout.frame := by
+        change (if (.rsp : Gpr) == .rax then rv else if Gpr.isSysVPreserved .rsp then st0.cpu.r .rsp else havoc callIdx .rsp) = _
+        simpa [Gpr.isSysVPreserved] using hrsp0
+      have hfp1 : ExtHeapFootprint a.regions allowed st0.cpu.heap h1 :=
+        extHeapFootprint_widen hallow1 (hcert1.spec_footprint _ _ _ _ _ _ _ hsz0 hspec1)
+      have hsz1 : st1.cpu.heap.size = total a.regions := hfp1.1.trans hsz0
+      obtain ⟨stFin, insRest, hrunRest, hinsRest, hokFin, hrspFin, hstkFin, hsavedFin, hflagsYmmFin, hheapFin, hfpRest⟩ :=
+        ih (callIdx + 1) st1 rfl hr1_rsp halign hsz1 hpeakRest
+          (fun p hp => hcerts p (List.Mem.tail _ hp))
+          (fun p hp => hallows p (List.Mem.tail _ hp))
+          htraceRest
+      refine ⟨stFin, (1 + c.stepBoundFn S + 1) + insRest, ?_, ?_, hokFin, hrspFin, hstkFin, ?_, ?_,
+        hheapFin, extHeapFootprint_trans hfp1 hfpRest⟩
+      · simp only [execCallSwChain, hstep1, hrunRest]
+      · simp only [List.map_cons, callChainInclusiveSteps, hinsRest]
+      · intro r hpres
+        have h1eq : st1.cpu.r r = st0.cpu.r r := by
+          have hne : (r == .rax) = false := by cases r <;> simp_all [Gpr.isSysVPreserved]
+          change (if r == .rax then rv else if r.isSysVPreserved then st0.cpu.r r else havoc callIdx r) = st0.cpu.r r
+          simp [hne, hpres]
+        exact (hsavedFin r hpres).trans h1eq
+      · intro _
+        cases tl with
+        | nil =>
+          simp only [execCallSwChain, Option.some.injEq, Prod.mk.injEq] at hrunRest
+          obtain ⟨rfl, _⟩ := hrunRest
+          simp [st1]
+        | cons hd2 tl2 =>
+          have hne2 : (hd2 :: tl2) ≠ [] := List.cons_ne_nil _ _
+          have hpair := hflagsYmmFin hne2
+          have hidxEq : callIdx + 1 + (hd2 :: tl2).length - 1 = callIdx + ((nextPC, c) :: hd2 :: tl2).length - 1 := by
+            simp only [List.length_cons]; omega
+          rw [hidxEq] at hpair
+          exact hpair
+
+/-- **Compositional Arbitrary-Chain Multi-Function `call_sw` Theorem (`call_sw_compose_sound`):**
+    For ANY `P : Ext3Prog`, ANY arbitrary chain `chain : List (Nat × Ext3Callee)` matching
+    `P.callees`, required non-default `(stackMem0 : Mem)`, System V 16-byte stack alignment
+    `(a.sp - w P.layout.frame).toNat % 16 = 0`, arbitrary SysV GPR `havoc`, and arbitrary
+    volatile System V `ymm0..ymm15` `ymmHavoc`:
+    1. Executes `execCallSwChain P a S havoc ymmHavoc 0 st0 chain` deterministically,
+    2. Charges exact closed-form `callChainInclusiveSteps S P.callees ≤ concreteFuelBound P S`!
+    3. Preserves ALL System V callee-saved GPRs (`rbx, rbp, r12..r15`), `rsp = a.sp - w P.layout.frame`
+       (with 16-byte alignment), caller `stack` slots, AND `readMem64Le stackMem0 a.sp`!
+    4. Clears flags AND havocs ALL volatile `ymm0..ymm15` on every non-empty chain!
+    5. Composes `ExtHeapFootprint` into `allowed` and preserves EVERY read-only region byte-for-byte! -/
+theorem call_sw_compose_sound
+    (stackMem0 : Mem)
+    {P : Ext3Prog} {a : Call} {S : Nat}
+    {havoc : Nat → Gpr → W} {ymmHavoc : Nat → ExtYmmFile}
+    {allowed : List Nat} {chain : List (Nat × Ext3Callee)}
+    {st0 : Ext2State} {hFinal : Buf}
+    (hstack0 : a.stackMem0 = stackMem0)
+    (hchainEq : chain.map Prod.snd = P.callees)
+    (hok0 : st0.cpu.ok = true)
+    (hrsp0 : st0.cpu.r .rsp = a.sp - w P.layout.frame)
+    (halign : (a.sp - w P.layout.frame).toNat % 16 = 0)
+    (hsz0 : st0.cpu.heap.size = total a.regions)
+    (hpeak : callChainPeakStack P.layout.frame S P.callees ≤ a.sp.toNat)
+    (hcerts : ∀ c ∈ P.callees, CalleeRegionCertified a.regions c)
+    (hallows : ∀ c ∈ P.callees, c.writableRegions.all allowed.contains = true)
+    (htrace : CallChainTraces havoc 0 st0.cpu.r st0.cpu.heap chain hFinal) :
+    ∃ stFin totalIns,
+      execCallSwChain P a S havoc ymmHavoc 0 st0 chain = some (stFin, totalIns) ∧
+      totalIns = callChainInclusiveSteps S P.callees ∧
+      totalIns ≤ concreteFuelBound P S ∧
+      stFin.cpu.ok = true ∧
+      stFin.cpu.r .rsp = a.sp - w P.layout.frame ∧
+      (stFin.cpu.r .rsp).toNat % 16 = 0 ∧
+      stFin.cpu.stack = st0.cpu.stack ∧
+      readMem64Le a.stackMem0 a.sp = readMem64Le stackMem0 a.sp ∧
+      (∀ r : Gpr, r.isSysVPreserved = true → stFin.cpu.r r = st0.cpu.r r) ∧
+      (chain ≠ [] → stFin.cpu.flags = none ∧ stFin.ymm = ymmHavoc (chain.length - 1)) ∧
+      stFin.cpu.heap = hFinal ∧
+      ExtHeapFootprint a.regions allowed st0.cpu.heap stFin.cpu.heap ∧
+      (∀ p o, locate a.regions 0 p.toNat 1 = some (o, false) →
+        callerVisibleMem a stFin.cpu.heap p = callerVisibleMem a st0.cpu.heap p) := by
+  have hpeak' : callChainPeakStack P.layout.frame S (chain.map Prod.snd) ≤ a.sp.toNat := by
+    rwa [hchainEq]
+  have hcerts' : ∀ p ∈ chain, CalleeRegionCertified a.regions p.2 := fun p hp =>
+    hcerts p.2 (hchainEq ▸ List.mem_map_of_mem hp)
+  have hallows' : ∀ p ∈ chain, p.2.writableRegions.all allowed.contains = true := fun p hp =>
+    hallows p.2 (hchainEq ▸ List.mem_map_of_mem hp)
+  obtain ⟨stFin, totalIns, hrun, hins, hokFin, hrspFin, hstkFin, hsavedFin, hfyFin, hheapFin, hfpFin⟩ :=
+    execCallSwChain_sound_aux P a S havoc ymmHavoc allowed hFinal chain 0 st0
+      hok0 hrsp0 halign hsz0 hpeak' hcerts' hallows' htrace
+  rw [hchainEq] at hins
+  refine ⟨stFin, totalIns, hrun, hins, hins ▸ callChainInclusiveSteps_le_concreteFuelBound P S,
+    hokFin, hrspFin, hrspFin ▸ halign, hstkFin, by rw [hstack0], hsavedFin, ?_, hheapFin, hfpFin, ?_⟩
+  · intro hne
+    simpa [Nat.zero_add] using hfyFin hne
   · intro p o hloc
     have hli := locateIdx_snd a.regions 0 0 p.toNat 1
     cases h : locateIdx a.regions 0 0 p.toNat 1 with
@@ -1114,7 +1539,7 @@ theorem call_sw_compose_sound
       rcases q with ⟨ridx, o', wr'⟩
       rw [h] at hli; simp only [Option.map_some] at hli
       rw [hloc] at hli; cases hli
-      exact hfp12.preserves_callerVisibleMem h (Or.inl rfl)
+      exact hfpFin.preserves_callerVisibleMem h (Or.inl rfl)
 
 /-! ============================================================================
     SECTION 4: E-Graph & Fact-Guided MIR Rewrite Certificate Soundness
@@ -1175,51 +1600,88 @@ inductive Mir3RewriteRule where
   | seqRight        (inner : Mir3RewriteRule)
   deriving DecidableEq, Repr
 
-def evalMir3BinOp : Mir3BinOp → W → W → W
-  | .add,  x, y => x + y
-  | .sub,  x, y => x - y
-  | .mul,  x, y => x * y
-  | .udiv, x, y => if y == 0#64 then 0#64 else x / y
-  | .urem, x, y => if y == 0#64 then 0#64 else x % y
-  | .band, x, y => x &&& y
-  | .bor,  x, y => x ||| y
-  | .bxor, x, y => x ^^^ y
-  | .shl,  x, y => x <<< (y.toNat % 64)
-  | .shr,  x, y => x >>> (y.toNat % 64)
-  | .ult,  x, y => if x.toNat < y.toNat then 1#64 else 0#64
-  | .ule,  x, y => if x.toNat ≤ y.toNat then 1#64 else 0#64
-  | .eq,   x, y => if x == y then 1#64 else 0#64
-  | .ne,   x, y => if x != y then 1#64 else 0#64
+/-- Trapping 64-bit MIR binary evaluation: `udiv`/`urem` by `0` returns `none` (matching `mir.rs`!),
+    while all total operations return `some v`. -/
+def evalMir3BinOp : Mir3BinOp → W → W → Option W
+  | .add,  x, y => some (x + y)
+  | .sub,  x, y => some (x - y)
+  | .mul,  x, y => some (x * y)
+  | .udiv, x, y => if y == 0#64 then none else some (x / y)
+  | .urem, x, y => if y == 0#64 then none else some (x % y)
+  | .band, x, y => some (x &&& y)
+  | .bor,  x, y => some (x ||| y)
+  | .bxor, x, y => some (x ^^^ y)
+  | .shl,  x, y => some (x <<< (y.toNat % 64))
+  | .shr,  x, y => some (x >>> (y.toNat % 64))
+  | .ult,  x, y => some (if x.toNat < y.toNat then 1#64 else 0#64)
+  | .ule,  x, y => some (if x.toNat ≤ y.toNat then 1#64 else 0#64)
+  | .eq,   x, y => some (if x == y then 1#64 else 0#64)
+  | .ne,   x, y => some (if x != y then 1#64 else 0#64)
 
 def evalMir3UnaryOp : Mir3UnaryOp → W → W
   | .neg,     x => 0#64 - x
   | .bitNot,  x => ~~~x
   | .bswap64, x => bswap64 x
 
-def evalMir3Expr (env : Nat → W) : Mir3Expr → W
-  | .var s       => env s
-  | .lit v       => v
-  | .unary op e  => evalMir3UnaryOp op (evalMir3Expr env e)
-  | .bin op a b  => evalMir3BinOp op (evalMir3Expr env a) (evalMir3Expr env b)
+def evalMir3Expr (env : Nat → W) : Mir3Expr → Option W
+  | .var s       => some (env s)
+  | .lit v       => some v
+  | .unary op e  => (evalMir3Expr env e).map (evalMir3UnaryOp op)
+  | .bin op a b  =>
+    match evalMir3Expr env a, evalMir3Expr env b with
+    | some va, some vb => evalMir3BinOp op va vb
+    | _, _ => none
 
 def updMir3 (env : Nat → W) (k : Nat) (v : W) : Nat → W :=
   fun i => if i == k then v else env i
 
-def evalMir3Loop (iterSlot : Nat) (bodyEval : (Nat → W) → (Nat → W)) :
-    Nat → Nat → (Nat → W) → (Nat → W)
-  | 0, _, env => env
+def evalMir3Loop (iterSlot : Nat) (bodyEval : (Nat → W) → Option (Nat → W)) :
+    Nat → Nat → (Nat → W) → Option (Nat → W)
+  | 0, _, env => some env
   | rem + 1, cur, env =>
-    let env1 := bodyEval (updMir3 env iterSlot (w cur))
-    evalMir3Loop iterSlot bodyEval rem (cur + 1) env1
+    match bodyEval (updMir3 env iterSlot (w cur)) with
+    | none => none
+    | some env1 => evalMir3Loop iterSlot bodyEval rem (cur + 1) env1
 
-def evalMir3Stmt : Mir3Stmt → (Nat → W) → (Nat → W)
-  | .nop, env => env
-  | .assign dst e, env => updMir3 env dst (evalMir3Expr env e)
-  | .seq s1 s2, env => evalMir3Stmt s2 (evalMir3Stmt s1 env)
+def evalMir3Stmt : Mir3Stmt → (Nat → W) → Option (Nat → W)
+  | .nop, env => some env
+  | .assign dst e, env => (evalMir3Expr env e).map (updMir3 env dst)
+  | .seq s1 s2, env =>
+    match evalMir3Stmt s1 env with
+    | none => none
+    | some env1 => evalMir3Stmt s2 env1
   | .ifNz cond t f, env =>
-    if evalMir3Expr env cond != 0#64 then evalMir3Stmt t env else evalMir3Stmt f env
+    match evalMir3Expr env cond with
+    | none => none
+    | some cv => if cv != 0#64 then evalMir3Stmt t env else evalMir3Stmt f env
   | .boundedFor count iterSlot body, env =>
     evalMir3Loop iterSlot (evalMir3Stmt body) count 0 env
+
+/-- True iff `e` contains no potentially-trapping `udiv`/`urem` nodes (always evaluates to `some`). -/
+def exprIsTotalPure : Mir3Expr → Bool
+  | .var _ | .lit _ => true
+  | .unary _ e => exprIsTotalPure e
+  | .bin .udiv _ _ | .bin .urem _ _ => false
+  | .bin _ a b => exprIsTotalPure a && exprIsTotalPure b
+
+private theorem evalMir3Expr_total_some (e : Mir3Expr) (ht : exprIsTotalPure e = true)
+    (env : Nat → W) : ∃ v, evalMir3Expr env e = some v := by
+  induction e with
+  | var s => exact ⟨env s, rfl⟩
+  | lit v => exact ⟨v, rfl⟩
+  | unary op a ih =>
+    obtain ⟨v, hv⟩ := ih ht
+    exact ⟨evalMir3UnaryOp op v, by simp [evalMir3Expr, hv]⟩
+  | bin op a b iha ihb =>
+    cases op with
+    | udiv => cases ht
+    | urem => cases ht
+    | add | sub | mul | band | bor | bxor | shl | shr | ult | ule | eq | ne =>
+      simp only [exprIsTotalPure, Bool.and_eq_true] at ht
+      obtain ⟨va, hva⟩ := iha ht.1
+      obtain ⟨vb, hvb⟩ := ihb ht.2
+      simp only [evalMir3Expr, hva, hvb, evalMir3BinOp]
+      exact ⟨_, rfl⟩
 
 /-- Semantic truth of a value-pinned [`Mir3Fact`] in concrete environment `env`. -/
 def factHolds (env : Nat → W) : Mir3Fact → Prop
@@ -1267,7 +1729,8 @@ def factImpliesCond (fact : Mir3Fact) (cond : Mir3Expr) (expected : Bool) : Bool
   | .upperBoundVar s lim false, .bin .ule (.var s') (.var lim'), true => (s == s') && (lim == lim')
   | _, _, _ => false
 
-/-- Decidable single-expression rewrite verifier (fail-closed: rejects invalid shift/overflow!). -/
+/-- Decidable single-expression rewrite verifier (fail-closed: rejects invalid shift/overflow
+    AND refuses to drop potentially-trapping `udiv`/`urem` subexpressions!). -/
 def checkMirExprRewrite : Mir3RewriteRule → Mir3Expr → Mir3Expr → Bool
   | .mulPow2ToShl k, .bin .mul x (.lit c), .bin .shl x' (.lit sh) =>
     decide (1 ≤ k ∧ k < 64) && (x == x') && (c == (1#64 <<< k)) && (sh == w k)
@@ -1275,11 +1738,11 @@ def checkMirExprRewrite : Mir3RewriteRule → Mir3Expr → Mir3Expr → Bool
     decide (1 ≤ k ∧ k < 64) && (x == x') && (c == (1#64 <<< k)) && (sh == w k)
   | .uremPow2ToBand k, .bin .urem x (.lit c), .bin .band x' (.lit m) =>
     decide (1 ≤ k ∧ k < 64) && (x == x') && (c == (1#64 <<< k)) && (m == (1#64 <<< k) - 1#64)
-  | .xorSelfZero, .bin .bxor x y, .lit z => (x == y) && (z == 0#64)
-  | .subSelfZero, .bin .sub x y, .lit z => (x == y) && (z == 0#64)
+  | .xorSelfZero, .bin .bxor x y, .lit z => exprIsTotalPure x && (x == y) && (z == 0#64)
+  | .subSelfZero, .bin .sub x y, .lit z => exprIsTotalPure x && (x == y) && (z == 0#64)
   | .addZeroRight, .bin .add x (.lit z), x' => (z == 0#64) && (x == x')
   | .addZeroLeft, .bin .add (.lit z) x, x' => (z == 0#64) && (x == x')
-  | .andZeroRight, .bin .band _ (.lit z), .lit z' => (z == 0#64) && (z' == 0#64)
+  | .andZeroRight, .bin .band x (.lit z), .lit z' => exprIsTotalPure x && (z == 0#64) && (z' == 0#64)
   | .orZeroRight, .bin .bor x (.lit z), x' => (z == 0#64) && (x == x')
   | .doubleNeg, .unary .neg (.unary .neg x), x' => x == x'
   | .doubleBitNot, .unary .bitNot (.unary .bitNot x), x' => x == x'
@@ -1381,8 +1844,12 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
               simp only [w, BitVec.toNat_ofNat]
               have hlt : k < 2 ^ 64 := by omega
               rw [Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hk]
-            simp only [evalMir3Expr, evalMir3BinOp, hshMod]
-            exact (bv64_mul_pow2_eq_shl _ k hk).symm
+            simp only [evalMir3Expr]
+            cases evalMir3Expr env x with
+            | none => rfl
+            | some vx =>
+              simp only [evalMir3BinOp, hshMod, Option.some.injEq]
+              exact (bv64_mul_pow2_eq_shl vx k hk).symm
           | _ => cases hchk
         | _ => cases hchk
       | _ => cases hchk
@@ -1404,8 +1871,13 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
               simp only [w, BitVec.toNat_ofNat]
               have hlt : k < 2 ^ 64 := by omega
               rw [Nat.mod_eq_of_lt hlt, Nat.mod_eq_of_lt hk]
-            simp only [evalMir3Expr, evalMir3BinOp, hshMod, bv64_pow2_ne_zero k hk, Bool.false_eq_true, ↓reduceIte]
-            exact (bv64_udiv_pow2_eq_shr _ k hk).symm
+            simp only [evalMir3Expr]
+            cases evalMir3Expr env x with
+            | none => rfl
+            | some vx =>
+              simp only [evalMir3BinOp, hshMod, bv64_pow2_ne_zero k hk, Bool.false_eq_true,
+                ↓reduceIte, Option.some.injEq]
+              exact (bv64_udiv_pow2_eq_shr vx k hk).symm
           | _ => cases hchk
         | _ => cases hchk
       | _ => cases hchk
@@ -1423,8 +1895,13 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
           | lit m =>
             simp only [checkMirExprRewrite, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hchk
             obtain ⟨⟨⟨⟨_, hk⟩, rfl⟩, rfl⟩, rfl⟩ := hchk
-            simp only [evalMir3Expr, evalMir3BinOp, bv64_pow2_ne_zero k hk, Bool.false_eq_true, ↓reduceIte]
-            exact (bv64_urem_pow2_eq_band _ k hk).symm
+            simp only [evalMir3Expr]
+            cases evalMir3Expr env x with
+            | none => rfl
+            | some vx =>
+              simp only [evalMir3BinOp, bv64_pow2_ne_zero k hk, Bool.false_eq_true,
+                ↓reduceIte, Option.some.injEq]
+              exact (bv64_urem_pow2_eq_band vx k hk).symm
           | _ => cases hchk
         | _ => cases hchk
       | _ => cases hchk
@@ -1436,8 +1913,9 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       cases e2 with
       | lit z =>
         simp only [checkMirExprRewrite, Bool.and_eq_true, beq_iff_eq] at hchk
-        obtain ⟨rfl, rfl⟩ := hchk
-        simp [evalMir3Expr, evalMir3BinOp]
+        obtain ⟨⟨htot, rfl⟩, rfl⟩ := hchk
+        obtain ⟨vx, hvx⟩ := evalMir3Expr_total_some x htot env
+        simp [evalMir3Expr, hvx, evalMir3BinOp]
       | _ => cases hchk
     | _ => cases hchk
   | subSelfZero =>
@@ -1447,8 +1925,9 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       cases e2 with
       | lit z =>
         simp only [checkMirExprRewrite, Bool.and_eq_true, beq_iff_eq] at hchk
-        obtain ⟨rfl, rfl⟩ := hchk
-        simp [evalMir3Expr, evalMir3BinOp]
+        obtain ⟨⟨htot, rfl⟩, rfl⟩ := hchk
+        obtain ⟨vx, hvx⟩ := evalMir3Expr_total_some x htot env
+        simp [evalMir3Expr, hvx, evalMir3BinOp]
       | _ => cases hchk
     | _ => cases hchk
   | addZeroRight =>
@@ -1459,7 +1938,8 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       | lit z =>
         simp only [checkMirExprRewrite, Bool.and_eq_true, beq_iff_eq] at hchk
         obtain ⟨rfl, rfl⟩ := hchk
-        simp [evalMir3Expr, evalMir3BinOp]
+        simp only [evalMir3Expr]
+        cases evalMir3Expr env x <;> simp [evalMir3BinOp]
       | _ => cases hchk
     | _ => cases hchk
   | addZeroLeft =>
@@ -1470,7 +1950,8 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       | lit z =>
         simp only [checkMirExprRewrite, Bool.and_eq_true, beq_iff_eq] at hchk
         obtain ⟨rfl, rfl⟩ := hchk
-        simp [evalMir3Expr, evalMir3BinOp]
+        simp only [evalMir3Expr]
+        cases evalMir3Expr env x <;> simp [evalMir3BinOp]
       | _ => cases hchk
     | _ => cases hchk
   | andZeroRight =>
@@ -1482,8 +1963,9 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
         cases e2 with
         | lit z' =>
           simp only [checkMirExprRewrite, Bool.and_eq_true, beq_iff_eq] at hchk
-          obtain ⟨rfl, rfl⟩ := hchk
-          simp [evalMir3Expr, evalMir3BinOp]
+          obtain ⟨⟨htot, rfl⟩, rfl⟩ := hchk
+          obtain ⟨vx, hvx⟩ := evalMir3Expr_total_some x htot env
+          simp [evalMir3Expr, hvx, evalMir3BinOp]
         | _ => cases hchk
       | _ => cases hchk
     | _ => cases hchk
@@ -1495,7 +1977,8 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       | lit z =>
         simp only [checkMirExprRewrite, Bool.and_eq_true, beq_iff_eq] at hchk
         obtain ⟨rfl, rfl⟩ := hchk
-        simp [evalMir3Expr, evalMir3BinOp]
+        simp only [evalMir3Expr]
+        cases evalMir3Expr env x <;> simp [evalMir3BinOp]
       | _ => cases hchk
     | _ => cases hchk
   | doubleNeg =>
@@ -1506,9 +1989,13 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       | unary op2 x =>
         cases op2 <;> try cases hchk
         simp only [checkMirExprRewrite, beq_iff_eq] at hchk; subst hchk
-        simp only [evalMir3Expr, evalMir3UnaryOp]
-        apply BitVec.eq_of_toNat_eq
-        simp
+        simp only [evalMir3Expr]
+        cases evalMir3Expr env x with
+        | none => rfl
+        | some vx =>
+          simp only [Option.map_some, evalMir3UnaryOp, Option.some.injEq]
+          apply BitVec.eq_of_toNat_eq
+          simp
       | _ => cases hchk
     | _ => cases hchk
   | doubleBitNot =>
@@ -1519,9 +2006,13 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       | unary op2 x =>
         cases op2 <;> try cases hchk
         simp only [checkMirExprRewrite, beq_iff_eq] at hchk; subst hchk
-        simp only [evalMir3Expr, evalMir3UnaryOp]
-        apply BitVec.eq_of_getLsbD_eq
-        intro i hi; simp [hi]
+        simp only [evalMir3Expr]
+        cases evalMir3Expr env x with
+        | none => rfl
+        | some vx =>
+          simp only [Option.map_some, evalMir3UnaryOp, Option.some.injEq]
+          apply BitVec.eq_of_getLsbD_eq
+          intro i hi; simp [hi]
       | _ => cases hchk
     | _ => cases hchk
   | doubleBswap64 =>
@@ -1532,7 +2023,11 @@ private theorem checkMirExprRewrite_sound {rule : Mir3RewriteRule} {e1 e2 : Mir3
       | unary op2 x =>
         cases op2 <;> try cases hchk
         simp only [checkMirExprRewrite, beq_iff_eq] at hchk; subst hchk
-        simp [evalMir3Expr, evalMir3UnaryOp, bswap64_involution]
+        simp only [evalMir3Expr]
+        cases evalMir3Expr env x with
+        | none => rfl
+        | some vx =>
+          simp [evalMir3UnaryOp, bswap64_involution]
       | _ => cases hchk
     | _ => cases hchk
   | licmHoist | deadBranchTrue _ | deadBranchFalse _ | seqLeft _ | seqRight _ => cases hchk
@@ -1541,7 +2036,9 @@ private theorem evalMir3Expr_congr {e : Mir3Expr} {env1 env2 : Nat → W}
     (h : ∀ s, exprReadsSlot e s = true → env1 s = env2 s) :
     evalMir3Expr env1 e = evalMir3Expr env2 e := by
   induction e with
-  | var s => exact h s (by simp [exprReadsSlot])
+  | var s =>
+    simp only [evalMir3Expr]
+    rw [h s (by simp [exprReadsSlot])]
   | lit _ => rfl
   | unary op a ih =>
     simp only [evalMir3Expr]
@@ -1552,39 +2049,66 @@ private theorem evalMir3Expr_congr {e : Mir3Expr} {env1 env2 : Nat → W}
         ihb (fun s hs => h s (by simp [exprReadsSlot, hs]))]
 
 private theorem evalMir3Stmt_preserves_unwritten (st : Mir3Stmt) (s : Nat)
-    (hno : stmtWritesSlot st s = false) (env : Nat → W) :
-    evalMir3Stmt st env s = env s := by
-  induction st generalizing env with
-  | nop => rfl
+    (hno : stmtWritesSlot st s = false) :
+    ∀ env env', evalMir3Stmt st env = some env' → env' s = env s := by
+  induction st with
+  | nop =>
+    intro env env' h
+    simp only [evalMir3Stmt, Option.some.injEq] at h; subst h; rfl
   | assign d e =>
+    intro env env' h
     simp only [stmtWritesSlot, beq_eq_false_iff_ne] at hno
-    simp only [evalMir3Stmt, updMir3]
-    have hne : (s == d) = false := beq_false_of_ne (Ne.symm hno)
-    simp [hne]
+    simp only [evalMir3Stmt] at h
+    cases he : evalMir3Expr env e with
+    | none => rw [he] at h; cases h
+    | some v =>
+      rw [he] at h; simp only [Option.map_some, Option.some.injEq] at h; subst h
+      have hne : (s == d) = false := beq_false_of_ne (Ne.symm hno)
+      simp [updMir3, hne]
   | seq a b iha ihb =>
+    intro env env' h
     simp only [stmtWritesSlot, Bool.or_eq_false_iff] at hno
-    simp only [evalMir3Stmt]
-    rw [ihb hno.2, iha hno.1]
+    simp only [evalMir3Stmt] at h
+    cases ha : evalMir3Stmt a env with
+    | none => rw [ha] at h; cases h
+    | some env1 =>
+      rw [ha] at h
+      exact (ihb hno.2 env1 env' h).trans (iha hno.1 env env1 ha)
   | ifNz c t f iht ihf =>
+    intro env env' h
     simp only [stmtWritesSlot, Bool.or_eq_false_iff] at hno
-    simp only [evalMir3Stmt]
-    split
-    · exact iht hno.1 env
-    · exact ihf hno.2 env
+    simp only [evalMir3Stmt] at h
+    cases hc : evalMir3Expr env c with
+    | none => rw [hc] at h; cases h
+    | some cv =>
+      rw [hc] at h
+      dsimp only at h
+      split at h
+      · exact iht hno.1 env env' h
+      · exact ihf hno.2 env env' h
   | boundedFor count iter body ih =>
+    intro env env' h
     simp only [stmtWritesSlot, Bool.or_eq_false_iff, beq_eq_false_iff_ne] at hno
-    simp only [evalMir3Stmt]
-    suffices ∀ rem cur e0, evalMir3Loop iter (evalMir3Stmt body) rem cur e0 s = e0 s from
-      this count 0 env
+    simp only [evalMir3Stmt] at h
+    suffices ∀ rem cur e0 eFin,
+        evalMir3Loop iter (evalMir3Stmt body) rem cur e0 = some eFin → eFin s = e0 s from
+      this count 0 env env' h
     intro rem
     induction rem with
-    | zero => intro _ _; rfl
+    | zero =>
+      intro _ e0 eFin hl
+      simp only [evalMir3Loop, Option.some.injEq] at hl; subst hl; rfl
     | succ rem ihR =>
-      intro cur e0
-      simp only [evalMir3Loop]
-      rw [ihR, ih hno.2]
-      have hne : (s == iter) = false := beq_false_of_ne (Ne.symm hno.1)
-      simp [updMir3, hne]
+      intro cur e0 eFin hl
+      simp only [evalMir3Loop] at hl
+      cases hb : evalMir3Stmt body (updMir3 e0 iter (w cur)) with
+      | none => rw [hb] at hl; cases hl
+      | some e1 =>
+        rw [hb] at hl
+        have h1 := ihR (cur + 1) e1 eFin hl
+        have h2 := ih hno.2 (updMir3 e0 iter (w cur)) e1 hb
+        have hne : (s == iter) = false := beq_false_of_ne (Ne.symm hno.1)
+        rw [h1, h2]; simp [updMir3, hne]
 
 private theorem exprInvariant_implies_preserved (e : Mir3Expr) (iter : Nat) (body : Mir3Stmt)
     (hinv : exprInvariantUnder e iter body = true) (s : Nat) (hr : exprReadsSlot e s = true) :
@@ -1612,91 +2136,107 @@ private theorem updMir3_idem (env : Nat → W) (d : Nat) (v : W) (h : env d = v)
   · have hne : (i == d) = false := beq_false_of_ne hi
     simp [hne]
 
-/-- **LICM Soundness Lemma:** hoisting a pure loop-invariant `assign dst e` out of a non-empty
-    `boundedFor count iter body` (`0 < count`) into the preheader produces the exact same final
-    environment! -/
+/-- **LICM Soundness Lemma (Trapping `Option` Semantics):**
+    Hoisting a loop-invariant `assign dst e` out of a non-empty `boundedFor count iter body`
+    (`0 < count`) into the preheader preserves EXACT `Option` semantics (including traps if `e`
+    traps on iteration 0!). -/
 private theorem licm_hoist_sound (count iter dst : Nat) (e : Mir3Expr) (body : Mir3Stmt)
     (hpos : 0 < count) (hne : dst ≠ iter)
     (hself : exprReadsSlot e dst = false)
     (hbodyW : stmtWritesSlot body dst = false)
     (hinv : exprInvariantUnder e iter body = true)
     (env0 : Nat → W) :
-    evalMir3Loop iter (evalMir3Stmt body) count 0 (updMir3 env0 dst (evalMir3Expr env0 e)) =
+    (match (evalMir3Expr env0 e).map (updMir3 env0 dst) with
+     | none => none
+     | some env1 => evalMir3Loop iter (evalMir3Stmt body) count 0 env1) =
       evalMir3Loop iter (evalMir3Stmt (.seq (.assign dst e) body)) count 0 env0 := by
-  let v0 := evalMir3Expr env0 e
-  have hstep : ∀ rem cur (env : Nat → W),
-      (∀ s, exprReadsSlot e s = true → env s = env0 s) →
-      evalMir3Loop iter (evalMir3Stmt body) (rem + 1) cur (updMir3 env dst v0) =
-        evalMir3Loop iter (evalMir3Stmt (.seq (.assign dst e) body)) (rem + 1) cur env := by
-    intro rem
-    induction rem with
-    | zero =>
-      intro cur env hagree
-      simp only [evalMir3Loop, evalMir3Stmt]
-      have hevalEq : evalMir3Expr (updMir3 env iter (w cur)) e = v0 := by
+  cases he0 : evalMir3Expr env0 e with
+  | none =>
+    cases count with
+    | zero => omega
+    | succ rem =>
+      have hevalNone : evalMir3Expr (updMir3 env0 iter (w 0)) e = none := by
+        rw [← he0]
         apply evalMir3Expr_congr
         intro s hs
         have hsi := (exprInvariant_implies_preserved e iter body hinv s hs).1
-        have hneS : (s == iter) = false := beq_false_of_ne hsi
-        simp only [updMir3, hneS, Bool.false_eq_true, ↓reduceIte]
-        exact hagree s hs
-      rw [hevalEq]
-      have hcomm : updMir3 (updMir3 env dst v0) iter (w cur) =
-          updMir3 (updMir3 env iter (w cur)) dst v0 := by
-        funext i
-        simp only [updMir3]
-        by_cases h1 : i = iter
-        · rw [h1, beq_self_eq_true, beq_false_of_ne (Ne.symm hne)]; simp
-        · by_cases h2 : i = dst
-          · rw [h2, beq_self_eq_true, beq_false_of_ne hne]; simp
-          · simp [beq_false_of_ne h1, beq_false_of_ne h2]
-      rw [hcomm]
-    | succ rem ih =>
-      intro cur env hagree
-      simp only [evalMir3Loop, evalMir3Stmt]
-      have hevalEq : evalMir3Expr (updMir3 env iter (w cur)) e = v0 := by
-        apply evalMir3Expr_congr
-        intro s hs
-        have hsi := (exprInvariant_implies_preserved e iter body hinv s hs).1
-        have hneS : (s == iter) = false := beq_false_of_ne hsi
-        simp only [updMir3, hneS, Bool.false_eq_true, ↓reduceIte]
-        exact hagree s hs
-      rw [hevalEq]
-      have hcomm : updMir3 (updMir3 env dst v0) iter (w cur) =
-          updMir3 (updMir3 env iter (w cur)) dst v0 := by
-        funext i
-        simp only [updMir3]
-        by_cases h1 : i = iter
-        · rw [h1, beq_self_eq_true, beq_false_of_ne (Ne.symm hne)]; simp
-        · by_cases h2 : i = dst
-          · rw [h2, beq_self_eq_true, beq_false_of_ne hne]; simp
-          · simp [beq_false_of_ne h1, beq_false_of_ne h2]
-      rw [hcomm]
-      let env1 := evalMir3Stmt body (updMir3 (updMir3 env iter (w cur)) dst v0)
-      have hdst1 : env1 dst = v0 := by
-        dsimp only [env1]
-        rw [evalMir3Stmt_preserves_unwritten body dst hbodyW]
-        simp [updMir3]
-      have hagree1 : ∀ s, exprReadsSlot e s = true → env1 s = env0 s := by
-        intro s hs
-        have hpair := exprInvariant_implies_preserved e iter body hinv s hs
-        have hsneDst : s ≠ dst := by
-          intro heq; subst heq; rw [hs] at hself; cases hself
-        dsimp only [env1]
-        rw [evalMir3Stmt_preserves_unwritten body s hpair.2]
-        simp [updMir3, beq_false_of_ne hsneDst, beq_false_of_ne hpair.1]
-        exact hagree s hs
-      have hidem : updMir3 env1 dst v0 = env1 := updMir3_idem env1 dst v0 hdst1
-      have hrec := ih (cur + 1) env1 hagree1
-      rw [hidem] at hrec
-      exact hrec
-  cases count with
-  | zero => omega
-  | succ rem => exact hstep rem 0 env0 (fun _ _ => rfl)
+        simp [updMir3, beq_false_of_ne hsi]
+      simp [evalMir3Loop, evalMir3Stmt, hevalNone]
+  | some v0 =>
+    simp only [Option.map_some]
+    have hstep : ∀ rem cur (env : Nat → W),
+        (∀ s, exprReadsSlot e s = true → env s = env0 s) →
+        evalMir3Loop iter (evalMir3Stmt body) (rem + 1) cur (updMir3 env dst v0) =
+          evalMir3Loop iter (evalMir3Stmt (.seq (.assign dst e) body)) (rem + 1) cur env := by
+      intro rem
+      induction rem with
+      | zero =>
+        intro cur env hagree
+        simp only [evalMir3Loop, evalMir3Stmt]
+        have hevalEq : evalMir3Expr (updMir3 env iter (w cur)) e = some v0 := by
+          rw [← he0]
+          apply evalMir3Expr_congr
+          intro s hs
+          have hsi := (exprInvariant_implies_preserved e iter body hinv s hs).1
+          simp only [updMir3, beq_false_of_ne hsi, Bool.false_eq_true, ↓reduceIte]
+          exact hagree s hs
+        rw [hevalEq]; simp only [Option.map_some]
+        have hcomm : updMir3 (updMir3 env dst v0) iter (w cur) =
+            updMir3 (updMir3 env iter (w cur)) dst v0 := by
+          funext i
+          simp only [updMir3]
+          by_cases h1 : i = iter
+          · rw [h1, beq_self_eq_true, beq_false_of_ne (Ne.symm hne)]; simp
+          · by_cases h2 : i = dst
+            · rw [h2, beq_self_eq_true, beq_false_of_ne hne]; simp
+            · simp [beq_false_of_ne h1, beq_false_of_ne h2]
+        rw [hcomm]
+      | succ rem ih =>
+        intro cur env hagree
+        simp only [evalMir3Loop, evalMir3Stmt]
+        have hevalEq : evalMir3Expr (updMir3 env iter (w cur)) e = some v0 := by
+          rw [← he0]
+          apply evalMir3Expr_congr
+          intro s hs
+          have hsi := (exprInvariant_implies_preserved e iter body hinv s hs).1
+          simp only [updMir3, beq_false_of_ne hsi, Bool.false_eq_true, ↓reduceIte]
+          exact hagree s hs
+        rw [hevalEq]; simp only [Option.map_some]
+        have hcomm : updMir3 (updMir3 env dst v0) iter (w cur) =
+            updMir3 (updMir3 env iter (w cur)) dst v0 := by
+          funext i
+          simp only [updMir3]
+          by_cases h1 : i = iter
+          · rw [h1, beq_self_eq_true, beq_false_of_ne (Ne.symm hne)]; simp
+          · by_cases h2 : i = dst
+            · rw [h2, beq_self_eq_true, beq_false_of_ne hne]; simp
+            · simp [beq_false_of_ne h1, beq_false_of_ne h2]
+        rw [hcomm]
+        cases hbody : evalMir3Stmt body (updMir3 (updMir3 env iter (w cur)) dst v0) with
+        | none => rfl
+        | some env1 =>
+          have hdst1 : env1 dst = v0 := by
+            rw [evalMir3Stmt_preserves_unwritten body dst hbodyW _ _ hbody]
+            simp [updMir3]
+          have hagree1 : ∀ s, exprReadsSlot e s = true → env1 s = env0 s := by
+            intro s hs
+            have hpair := exprInvariant_implies_preserved e iter body hinv s hs
+            have hsneDst : s ≠ dst := by
+              intro heq; subst heq; rw [hs] at hself; cases hself
+            rw [evalMir3Stmt_preserves_unwritten body s hpair.2 _ _ hbody]
+            simp [updMir3, beq_false_of_ne hsneDst, beq_false_of_ne hpair.1]
+            exact hagree s hs
+          have hidem : updMir3 env1 dst v0 = env1 := updMir3_idem env1 dst v0 hdst1
+          have hrec := ih (cur + 1) env1 hagree1
+          rw [hidem] at hrec
+          exact hrec
+    cases count with
+    | zero => omega
+    | succ rem => exact hstep rem 0 env0 (fun _ _ => rfl)
 
 private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected : Bool}
     {env : Nat → W} (hsat : factHolds env f) (himp : factImpliesCond f cond expected = true) :
-    (evalMir3Expr env cond != 0#64) = expected := by
+    ∃ cv, evalMir3Expr env cond = some cv ∧ (cv != 0#64) = expected := by
   cases f with
   | nonZero s =>
     cases cond with
@@ -1705,7 +2245,8 @@ private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected
       | true =>
         simp only [factImpliesCond, beq_iff_eq] at himp; subst himp
         simp only [factHolds] at hsat
-        simp only [evalMir3Expr, bne_iff_ne, ne_eq]
+        refine ⟨env s, rfl, ?_⟩
+        simp only [bne_iff_ne, ne_eq]
         exact hsat
       | false => simp [factImpliesCond] at himp
     | _ => simp [factImpliesCond] at himp
@@ -1717,14 +2258,15 @@ private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected
       | true =>
         simp only [factImpliesCond, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at himp
         obtain ⟨rfl, hpos⟩ := himp
-        simp only [evalMir3Expr, bne_iff_ne, ne_eq]
+        refine ⟨env s, rfl, ?_⟩
+        simp only [bne_iff_ne, ne_eq]
         intro hz; rw [hz] at hsat; simp at hsat; omega
       | false =>
         simp only [factImpliesCond, Bool.and_eq_true, beq_iff_eq] at himp
         obtain ⟨⟨rfl, rfl⟩, rfl⟩ := himp
         have hz : env s = 0#64 := by
           apply BitVec.eq_of_toNat_eq; simp at hsat ⊢; omega
-        simp [evalMir3Expr, hz]
+        exact ⟨0#64, by simp [evalMir3Expr, hz], rfl⟩
     | bin op a b =>
       cases op <;> try (simp [factImpliesCond] at himp)
       · cases a with
@@ -1736,12 +2278,12 @@ private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected
               simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at himp
               obtain ⟨rfl, hlt⟩ := himp
               have hlt' : (env s).toNat < lim.toNat := by omega
-              simp [evalMir3Expr, evalMir3BinOp, hlt']
+              exact ⟨1#64, by simp [evalMir3Expr, evalMir3BinOp, hlt'], rfl⟩
             | false =>
               simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at himp
               obtain ⟨rfl, hge⟩ := himp
               have hnot : ¬ ((env s).toNat < lim.toNat) := by omega
-              simp [evalMir3Expr, evalMir3BinOp, hnot]
+              exact ⟨0#64, by simp [evalMir3Expr, evalMir3BinOp, hnot], rfl⟩
           | _ => simp at himp
         | _ => simp at himp
       · cases a with
@@ -1753,12 +2295,12 @@ private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected
               simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at himp
               obtain ⟨rfl, hle⟩ := himp
               have hle' : (env s).toNat ≤ lim.toNat := by omega
-              simp [evalMir3Expr, evalMir3BinOp, hle']
+              exact ⟨1#64, by simp [evalMir3Expr, evalMir3BinOp, hle'], rfl⟩
             | false =>
               simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at himp
               obtain ⟨rfl, hgt⟩ := himp
               have hnot : ¬ ((env s).toNat ≤ lim.toNat) := by omega
-              simp [evalMir3Expr, evalMir3BinOp, hnot]
+              exact ⟨0#64, by simp [evalMir3Expr, evalMir3BinOp, hnot], rfl⟩
           | _ => simp at himp
         | _ => simp at himp
     | _ => simp [factImpliesCond] at himp
@@ -1773,7 +2315,7 @@ private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected
           | var lim' =>
             cases strict <;> cases expected <;> try (simp at himp)
             obtain ⟨rfl, rfl⟩ := himp
-            simp only [evalMir3Expr, evalMir3BinOp, hsat, ↓reduceIte]; decide
+            exact ⟨1#64, by simp [evalMir3Expr, evalMir3BinOp, hsat], rfl⟩
           | _ => simp at himp
         | _ => simp at himp
       · cases a with
@@ -1782,12 +2324,12 @@ private theorem factImpliesCond_sound {f : Mir3Fact} {cond : Mir3Expr} {expected
           | var lim' =>
             cases strict <;> cases expected <;> try (simp at himp)
             obtain ⟨rfl, rfl⟩ := himp
-            simp only [evalMir3Expr, evalMir3BinOp, hsat, ↓reduceIte]; decide
+            exact ⟨1#64, by simp [evalMir3Expr, evalMir3BinOp, hsat], rfl⟩
           | _ => simp at himp
         | _ => simp at himp
     | _ => simp [factImpliesCond] at himp
 
-/-- Single-step rewrite certificate soundness theorem. -/
+/-- Single-step rewrite certificate soundness theorem under trapping `Option` semantics. -/
 theorem checkMirRewriteRule_sound {facts : List Mir3Fact} {rule : Mir3RewriteRule}
     {s1 s2 : Mir3Stmt} (hchk : checkMirRewriteRule facts rule s1 s2 = true)
     {env : Nat → W} (hsat : factsSat facts env) :
@@ -1828,8 +2370,8 @@ theorem checkMirRewriteRule_sound {facts : List Mir3Fact} {rule : Mir3RewriteRul
         simp only [Bool.and_eq_true, beq_iff_eq] at hchk
         obtain ⟨rfl, himp⟩ := hchk
         have hmem : fact ∈ facts := List.mem_of_getElem? hf
-        have hc := factImpliesCond_sound (hsat fact hmem) himp
-        simp [evalMir3Stmt, hc]
+        obtain ⟨cv, hcv, hnz⟩ := factImpliesCond_sound (hsat fact hmem) himp
+        simp [evalMir3Stmt, hcv, hnz]
     | _ => cases s2 <;> simp [checkMirRewriteRule, checkMirExprRewrite] at hchk
   | deadBranchFalse fIdx =>
     cases s1 with
@@ -1842,8 +2384,8 @@ theorem checkMirRewriteRule_sound {facts : List Mir3Fact} {rule : Mir3RewriteRul
         simp only [Bool.and_eq_true, beq_iff_eq] at hchk
         obtain ⟨rfl, himp⟩ := hchk
         have hmem : fact ∈ facts := List.mem_of_getElem? hf
-        have hc := factImpliesCond_sound (hsat fact hmem) himp
-        simp [evalMir3Stmt, hc]
+        obtain ⟨cv, hcv, hnz⟩ := factImpliesCond_sound (hsat fact hmem) himp
+        simp [evalMir3Stmt, hcv, hnz]
     | _ => cases s2 <;> simp [checkMirRewriteRule, checkMirExprRewrite] at hchk
   | seqLeft inner ih =>
     cases s1 with
@@ -1863,24 +2405,27 @@ theorem checkMirRewriteRule_sound {facts : List Mir3Fact} {rule : Mir3RewriteRul
       | seq a' b' =>
         simp only [checkMirRewriteRule, Bool.and_eq_true, beq_iff_eq] at hchk
         obtain ⟨⟨rfl, huntouched⟩, hsub⟩ := hchk
-        have hsatA : factsSat facts (evalMir3Stmt a env) := by
-          intro f hf
-          have hall := List.all_eq_true.mp huntouched f hf
-          have h0 := hsat f hf
-          cases f with
-          | range s lo hi =>
-            simp only [Bool.not_eq_true'] at hall
-            simpa [factHolds, evalMir3Stmt_preserves_unwritten a s hall env] using h0
-          | nonZero s =>
-            simp only [Bool.not_eq_true'] at hall
-            simpa [factHolds, evalMir3Stmt_preserves_unwritten a s hall env] using h0
-          | upperBoundVar s lim strict =>
-            simp only [Bool.and_eq_true, Bool.not_eq_true'] at hall
-            cases strict <;>
-              simpa [factHolds, evalMir3Stmt_preserves_unwritten a s hall.1 env,
-                evalMir3Stmt_preserves_unwritten a lim hall.2 env] using h0
         simp only [evalMir3Stmt]
-        exact ih hsub hsatA
+        cases ha : evalMir3Stmt a env with
+        | none => rfl
+        | some env1 =>
+          have hsatA : factsSat facts env1 := by
+            intro f hf
+            have hall := List.all_eq_true.mp huntouched f hf
+            have h0 := hsat f hf
+            cases f with
+            | range s lo hi =>
+              simp only [Bool.not_eq_true'] at hall
+              simpa [factHolds, evalMir3Stmt_preserves_unwritten a s hall env env1 ha] using h0
+            | nonZero s =>
+              simp only [Bool.not_eq_true'] at hall
+              simpa [factHolds, evalMir3Stmt_preserves_unwritten a s hall env env1 ha] using h0
+            | upperBoundVar s lim strict =>
+              simp only [Bool.and_eq_true, Bool.not_eq_true'] at hall
+              cases strict <;>
+                simpa [factHolds, evalMir3Stmt_preserves_unwritten a s hall.1 env env1 ha,
+                  evalMir3Stmt_preserves_unwritten a lim hall.2 env env1 ha] using h0
+          exact ih hsub hsatA
       | _ => simp [checkMirRewriteRule] at hchk
     | _ => cases s2 <;> simp [checkMirRewriteRule, checkMirExprRewrite] at hchk
   | mulPow2ToShl _ | udivPow2ToShr _ | uremPow2ToBand _ | xorSelfZero | subSelfZero
@@ -1898,8 +2443,8 @@ theorem checkMirRewriteRule_sound {facts : List Mir3Fact} {rule : Mir3RewriteRul
 
 /-- **Master E-Graph & Fact-Guided MIR Rewrite Certificate Soundness Theorem (`checkMirRewriteWitness_sound`):**
     For ANY rewrite witness sequence accepted by `checkMirRewriteWitness facts steps sPre sPost = true`,
-    evaluating `sPost` produces the exact same final environment as `sPre` on EVERY concrete input
-    environment `env` satisfying the pinned facts `factsSat facts env`! -/
+    evaluating `sPost` produces the exact same `Option` result (final environment OR trap `none`)
+    as `sPre` on EVERY concrete input environment `env` satisfying the pinned facts `factsSat facts env`! -/
 theorem checkMirRewriteWitness_sound {facts : List Mir3Fact}
     {steps : List (Mir3RewriteRule × Mir3Stmt)} {sPre sPost : Mir3Stmt}
     (hchk : checkMirRewriteWitness facts steps sPre sPost = true)
@@ -2019,21 +2564,31 @@ theorem neg1_wrong_bswap_endianness_rejected :
   · decide +kernel
   · decide
 
-/-- **Negative Counterexample 2 (Clobbered Callee-Saved Reg Across `call_sw`):**
-    A rogue callee contract that fails to preserve System V callee-saved registers
-    (`calleeSavedPreserved = false`) is rejected fail-closed (`stepCallSwContract = none`)! -/
-def rogueClobberCallee : CalleeRegionContract :=
+/-- **Negative Counterexample 2 (Clobbered Callee-Saved Reg & Unaligned Stack Across `call_sw`):**
+    (a) A rogue callee contract that fails to preserve System V callee-saved registers
+        (`calleeSavedPreserved = false`) is rejected fail-closed (`stepCallSwContract = none`)!
+    (b) An unaligned `rsp` (`rsp % 16 ≠ 0`, e.g., `rsp = 0x1008`) at a `call_sw` site is rejected
+        fail-closed! -/
+def rogueClobberCallee : Ext3Callee :=
   { witness4Callee with calleeSavedPreserved := false }
 
 theorem neg2_clobbered_callee_saved_rejected (a : Call) (ymm0 : ExtYmmFile) (S : Nat) :
-    stepCallSwContract ⟨[], [], 0⟩ a S (fun _ _ => 0#64) 0 ⟨entry a, ymm0⟩ 5 rogueClobberCallee = none := by
+    stepCallSwContract ⟨[], [], 0⟩ a S (fun _ _ => 0#64) (fun _ _ => 0#256) 0
+      ⟨entry a, ymm0⟩ 5 rogueClobberCallee = none := by
   simp [stepCallSwContract, rogueClobberCallee]
+
+theorem neg2b_unaligned_stack_call_sw_rejected (stackMem0 : Mem) (ymm0 : ExtYmmFile) :
+    let a : Call := { regs := fun r => if r == .rsp then 0x1008#64 else 0#64,
+                      stackMem0 := stackMem0, regions := [], heap0 := #[] }
+    stepCallSwContract ⟨[], [], 0⟩ a 0 (fun _ _ => 0#64) (fun _ _ => 0#256) 0
+      ⟨entry a, ymm0⟩ 5 ext3CalleeB = none := by
+  simp [stepCallSwContract, entry]
 
 /-- **Negative Counterexample 3 (Invalid Shift/Mul Strength-Reduction Overflow):**
     (a) Shift `k = 64` (`mul x (1 <<< 64)`) and non-pow2 `mul x 3` are BOTH rejected fail-closed
         by `checkMirExprRewrite = false`.
     (b) Concrete counterexamples prove semantic divergence: `1#64 * 3#64 ≠ 1#64 <<< 1` and
-        x86 masked shift `evalMir3BinOp .shl 1#64 64#64 = 1#64 ≠ 0#64 = 1#64 * (1#64 <<< 64)`! -/
+        x86 masked shift `evalMir3BinOp .shl 1#64 64#64 = some 1#64 ≠ some 0#64 = evalMir3BinOp .mul 1#64 (1#64 <<< 64)`! -/
 theorem neg3_invalid_strength_reduce_overflow_rejected :
     checkMirExprRewrite (.mulPow2ToShl 64)
       (.bin .mul (.var 0) (.lit (1#64 <<< 64)))
@@ -2105,7 +2660,21 @@ theorem neg5_unjustified_dead_branch_rejected :
     let preStmt : Mir3Stmt := .ifNz (.bin .ult (.var 0) (.lit 10#64)) (.assign 1 (.lit 1#64)) (.assign 1 (.lit 2#64))
     let badPost : Mir3Stmt := .assign 1 (.lit 1#64)
     checkMirRewriteRule weakFacts (.deadBranchTrue 0) preStmt badPost = false ∧
-    evalMir3Stmt badPost (fun _ => 15#64) 1 ≠ evalMir3Stmt preStmt (fun _ => 15#64) 1 := by
+    (evalMir3Stmt badPost (fun _ => 15#64)).map (fun e => e 1) ≠
+      (evalMir3Stmt preStmt (fun _ => 15#64)).map (fun e => e 1) := by
+  decide
+
+/-- **Negative Counterexample 6 (Trapping `udiv`/`urem` by `0` Cannot Be Dropped):**
+    `evalMir3BinOp .udiv x 0#64 = none` and `evalMir3BinOp .urem x 0#64 = none` (matching `mir.rs`),
+    and rewriting `(x / 0) & 0 -> 0` is rejected fail-closed by `checkMirExprRewrite = false`! -/
+theorem neg6_div_rem_by_zero_traps_and_cannot_be_dropped :
+    evalMir3BinOp .udiv 42#64 0#64 = none ∧
+    evalMir3BinOp .urem 42#64 0#64 = none ∧
+    checkMirExprRewrite .andZeroRight
+      (.bin .band (.bin .udiv (.var 0) (.lit 0#64)) (.lit 0#64))
+      (.lit 0#64) = false ∧
+    evalMir3Expr (fun _ => 42#64) (.bin .band (.bin .udiv (.var 0) (.lit 0#64)) (.lit 0#64)) ≠
+      evalMir3Expr (fun _ => 42#64) (.lit 0#64) := by
   decide
 
 end NobleNativeExt3

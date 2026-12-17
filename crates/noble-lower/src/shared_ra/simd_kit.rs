@@ -432,105 +432,353 @@ pub struct SimdVectorizedArtifact {
     pub superopt_witness: SuperoptRewriteWitness,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VectorLaneVal {
+    Const(u64),
+    ByteOff,
+    Load { arg_idx: usize, endian: MirEndian },
+    BinLane {
+        op: VectorLaneOp,
+        a_arg: usize,
+        b_arg: usize,
+    },
+    BswapLane { a_arg: usize },
+}
+
 /// Detect whether `func` is a single-loop 4-lane independent `u64` array kernel eligible for
 /// AVX2 256-bit vectorization (`vpaddq`, `vpxor`, or `vpshufb`-based `bswap64`).
+///
+/// Strictly validates ALL 4 CFG blocks (`bb0`, `header`, `body`, `exit`), loop control flow,
+/// zero pre-loop side effects, exact `Ult(iter, count)` header, unconditional `Jump(header)`
+/// back-edge (NO `BreakIf`/`CondBranch`/`Trap`), strict pre-increment `off = iter * 8` ordering,
+/// zero mutation of entry args (`count`/`dst`/`src`), and strict `Return(count)` exit!
 pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop> {
-    if func.loops.len() != 1 || func.arity < 3 || func.arity > 4 {
-        return None;
-    }
-    let lp = &func.loops[0];
-    // Single-block body (no inner branches/early breaks) returning `count` or `0` after the loop.
-    if lp.body_blocks.len() != 1 || lp.body_entry_block != lp.latch_block {
-        return None;
-    }
-    let arg_idx_of = |v: VReg| -> Option<usize> {
-        func.entry_vregs.iter().position(|&ev| ev == v)
-    };
-    let count_arg_idx = arg_idx_of(lp.count_vreg)?;
-
-    // Check exit block: must contain only Nops/Const(0) and return either `count_vreg` or `0`.
-    let exit_blk = &func.blocks[lp.exit_block.index()];
-    let valid_exit = match exit_blk.terminator {
-        MirTerminator::Return { value } => value == lp.count_vreg,
-        _ => false,
-    };
-    if !valid_exit {
-        return None;
-    }
-    if exit_blk
-        .insts
-        .iter()
-        .any(|i| !matches!(i, MirInst::Nop | MirInst::Const { .. }))
+    if func.loops.len() != 1
+        || func.arity < 3
+        || func.arity > 4
+        || func.entry_vregs.len() != func.arity
     {
         return None;
     }
-
-    // Collect single-def constants across the function to recognize `off = iter << 3` or `iter * 8`.
-    let mut consts: BTreeMap<VReg, u64> = BTreeMap::new();
-    let mut def_counts: BTreeMap<VReg, usize> = BTreeMap::new();
-    for &v in &func.entry_vregs {
-        *def_counts.entry(v).or_insert(0) += 1;
+    let lp = &func.loops[0];
+    // Single-block body (no inner branches/early breaks) with exact 4-block reachable CFG.
+    if lp.body_blocks.len() != 1
+        || lp.body_entry_block != lp.latch_block
+        || !lp.body_blocks.contains(&lp.body_entry_block)
+    {
+        return None;
     }
-    for blk in &func.blocks {
-        for inst in &blk.insts {
-            if let Some(d) = inst.def() {
-                *def_counts.entry(d).or_insert(0) += 1;
-                if let MirInst::Const { imm, .. } = inst {
-                    consts.insert(d, *imm);
+    let entry_id = BlockId::ENTRY;
+    let hdr_id = lp.header_block;
+    let body_id = lp.body_entry_block;
+    let exit_id = lp.exit_block;
+    if entry_id == hdr_id
+        || entry_id == body_id
+        || entry_id == exit_id
+        || hdr_id == body_id
+        || hdr_id == exit_id
+        || body_id == exit_id
+    {
+        return None;
+    }
+    let entry_blk = func.blocks.get(entry_id.index())?;
+    let hdr_blk = func.blocks.get(hdr_id.index())?;
+    let body_blk = func.blocks.get(body_id.index())?;
+    let exit_blk = func.blocks.get(exit_id.index())?;
+
+    if !entry_blk.params.is_empty()
+        || !hdr_blk.params.is_empty()
+        || !body_blk.params.is_empty()
+        || !exit_blk.params.is_empty()
+    {
+        return None;
+    }
+    let reachable: BTreeSet<BlockId> = func.reachable_rpo().into_iter().collect();
+    let expected_blocks: BTreeSet<BlockId> = [entry_id, hdr_id, body_id, exit_id]
+        .into_iter()
+        .collect();
+    if reachable != expected_blocks {
+        return None;
+    }
+
+    let arg_idx_of = |v: VReg| -> Option<usize> {
+        func.entry_vregs.iter().position(|&ev| ev == v)
+    };
+    let entry_set: BTreeSet<VReg> = func.entry_vregs.iter().copied().collect();
+    let count_arg_idx = arg_idx_of(lp.count_vreg)?;
+    if entry_set.contains(&lp.iter_vreg) {
+        return None;
+    }
+
+    // 1. Strictly validate `bb0` (entry/preheader):
+    //    - Must unconditionally `Jump(header_block)` with empty edge args.
+    //    - Only `Nop` or pure `Const` instructions (ZERO Store/Load/BoundsCheck/Call/BinOp/UnaryOp/Copy).
+    //    - Zero mutation of entry arguments.
+    //    - Final definition of `lp.iter_vreg` in `bb0` MUST be `Const 0`.
+    match &entry_blk.terminator {
+        MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
+        _ => return None,
+    }
+    let mut bb0_consts: BTreeMap<VReg, u64> = BTreeMap::new();
+    let mut iter_init: Option<u64> = None;
+    for inst in &entry_blk.insts {
+        match *inst {
+            MirInst::Nop => {}
+            MirInst::Const { dst, imm } => {
+                if entry_set.contains(&dst) {
+                    return None;
+                }
+                if dst == lp.iter_vreg {
+                    iter_init = Some(imm);
+                } else {
+                    bb0_consts.insert(dst, imm);
                 }
             }
+            MirInst::Copy { .. }
+            | MirInst::UnaryOp { .. }
+            | MirInst::BinOp { .. }
+            | MirInst::Load { .. }
+            | MirInst::Store { .. }
+            | MirInst::BoundsCheck { .. }
+            | MirInst::Call { .. } => return None,
         }
     }
-    let const_of = |v: VReg| -> Option<u64> {
-        if def_counts.get(&v).copied().unwrap_or(0) == 1 {
-            consts.get(&v).copied()
-        } else {
-            None
-        }
-    };
+    if iter_init != Some(0) {
+        return None;
+    }
 
-    // Inspect body block instructions (excluding latch `iter = iter + 1`).
-    let body_blk = &func.blocks[lp.body_entry_block.index()];
-    let mut byte_off_vregs: BTreeSet<VReg> = BTreeSet::new();
-    let mut loads: BTreeMap<VReg, (usize, MirEndian)> = BTreeMap::new();
-    let mut bin_defs: BTreeMap<VReg, (MirBinOp, VReg, VReg)> = BTreeMap::new();
-    let mut unary_defs: BTreeMap<VReg, (MirUnaryOp, VReg)> = BTreeMap::new();
-    let mut stores: Vec<(usize, MirEndian, VReg)> = Vec::new();
+    // 2. Strictly validate `lp.header_block`:
+    //    - Must end with `CondBranch { cond, then_edge: body, else_edge: exit }` (empty args).
+    //    - Instructions may ONLY be `Nop`, pure `Const` (not touching entry args or `iter`), or
+    //      non-self-overwriting `Ult(iter, count)` computing `cond` with no later overwrite.
+    let hdr_cond = match &hdr_blk.terminator {
+        MirTerminator::CondBranch {
+            cond,
+            then_edge,
+            else_edge,
+        } if then_edge.target == body_id
+            && then_edge.args.is_empty()
+            && else_edge.target == exit_id
+            && else_edge.args.is_empty() =>
+        {
+            *cond
+        }
+        _ => return None,
+    };
+    let mut hdr_written: BTreeSet<VReg> = BTreeSet::new();
+    let mut hdr_consts: BTreeMap<VReg, u64> = BTreeMap::new();
+    let mut cond_is_exact_ult = false;
+    for inst in &hdr_blk.insts {
+        match *inst {
+            MirInst::Nop => {}
+            MirInst::Const { dst, imm } => {
+                if dst == lp.iter_vreg || entry_set.contains(&dst) {
+                    return None;
+                }
+                hdr_written.insert(dst);
+                hdr_consts.insert(dst, imm);
+                if dst == hdr_cond {
+                    cond_is_exact_ult = false;
+                }
+            }
+            MirInst::BinOp {
+                op: MirBinOp::Ult,
+                dst,
+                lhs,
+                rhs,
+            } if dst == hdr_cond
+                && lhs == lp.iter_vreg
+                && rhs == lp.count_vreg
+                && dst != lhs
+                && dst != rhs
+                && !entry_set.contains(&dst) =>
+            {
+                hdr_written.insert(dst);
+                hdr_consts.remove(&dst);
+                cond_is_exact_ult = true;
+            }
+            MirInst::Copy { .. }
+            | MirInst::UnaryOp { .. }
+            | MirInst::BinOp { .. }
+            | MirInst::Load { .. }
+            | MirInst::Store { .. }
+            | MirInst::BoundsCheck { .. }
+            | MirInst::Call { .. } => return None,
+        }
+    }
+    if !cond_is_exact_ult {
+        return None;
+    }
+
+    // 3. Strictly validate `exit_blk`:
+    //    - Must return `lp.count_vreg` with ZERO redefinition of `lp.count_vreg` and ZERO side effects.
+    match exit_blk.terminator {
+        MirTerminator::Return { value } if value == lp.count_vreg => {}
+        _ => return None,
+    }
+    for inst in &exit_blk.insts {
+        match *inst {
+            MirInst::Nop => {}
+            MirInst::Const { dst, .. } if dst != lp.count_vreg => {}
+            _ => return None,
+        }
+    }
+
+    // 4. Strictly validate `body_blk`:
+    //    - Terminator MUST be exact unconditional back-edge `Jump(header_block)` (NO BreakIf/CondBranch/Trap!).
+    //    - Zero in-body mutation of ANY entry argument (`count`, `dst`, `src_a`, `src_b`).
+    //    - Strict sequential ordering: `off = iter * 8` (or `iter << 3`) BEFORE `iter = iter + 1`,
+    //      all `Load`s BEFORE the single `Store`, and exact `iter = iter + 1` once.
+    match &body_blk.terminator {
+        MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
+        _ => return None,
+    }
+
+    // Any vreg mutated in `body_blk` cannot carry a cross-iteration `bb0` constant value!
+    let mut body_written: BTreeSet<VReg> = BTreeSet::new();
+    for inst in &body_blk.insts {
+        if let Some(d) = inst.def() {
+            if entry_set.contains(&d) {
+                return None;
+            }
+            body_written.insert(d);
+        }
+    }
+
+    let mut lane_vals: BTreeMap<VReg, VectorLaneVal> = BTreeMap::new();
+    for (&v, &imm) in &bb0_consts {
+        if !hdr_written.contains(&v) && !body_written.contains(&v) {
+            lane_vals.insert(v, VectorLaneVal::Const(imm));
+        }
+    }
+    for (&v, &imm) in &hdr_consts {
+        if !body_written.contains(&v) {
+            lane_vals.insert(v, VectorLaneVal::Const(imm));
+        }
+    }
+
+    let mut iter_incremented = false;
+    let mut matched_store: Option<(VectorLaneOp, usize, usize, Option<usize>)> = None;
 
     for inst in &body_blk.insts {
+        let const_of = |v: VReg, map: &BTreeMap<VReg, VectorLaneVal>| -> Option<u64> {
+            match map.get(&v) {
+                Some(&VectorLaneVal::Const(c)) => Some(c),
+                _ => None,
+            }
+        };
+
         match *inst {
-            MirInst::Nop | MirInst::Const { .. } => {}
-            MirInst::Copy { dst, src } => {
-                if byte_off_vregs.contains(&src) {
-                    byte_off_vregs.insert(dst);
+            MirInst::Nop => {}
+            MirInst::Const { dst, imm } => {
+                if dst == lp.iter_vreg || entry_set.contains(&dst) {
+                    return None;
                 }
-                if let Some(&l) = loads.get(&src) {
-                    loads.insert(dst, l);
+                lane_vals.insert(dst, VectorLaneVal::Const(imm));
+            }
+            MirInst::Copy { dst, src } => {
+                if dst == lp.iter_vreg || entry_set.contains(&dst) {
+                    return None;
+                }
+                if let Some(&lv) = lane_vals.get(&src) {
+                    lane_vals.insert(dst, lv);
+                } else {
+                    lane_vals.remove(&dst);
                 }
             }
             MirInst::BinOp { op, dst, lhs, rhs } => {
-                if dst == lp.iter_vreg {
-                    // Latch increment `iter = iter + 1`
-                    if op == MirBinOp::Add && lhs == lp.iter_vreg && const_of(rhs) == Some(1) {
-                        continue;
-                    }
+                if entry_set.contains(&dst) {
                     return None;
                 }
-                // Check `off = iter << 3` or `off = iter * 8`
+                if dst == lp.iter_vreg {
+                    // Exact single latch increment `iter = iter + 1`.
+                    if iter_incremented {
+                        return None;
+                    }
+                    let is_inc1 = op == MirBinOp::Add
+                        && ((lhs == lp.iter_vreg && const_of(rhs, &lane_vals) == Some(1))
+                            || (rhs == lp.iter_vreg && const_of(lhs, &lane_vals) == Some(1)));
+                    if !is_inc1 {
+                        return None;
+                    }
+                    iter_incremented = true;
+                    continue;
+                }
+                // Check `off = iter << 3` or `off = iter * 8` — MUST precede `iter = iter + 1`!
                 let is_stride8 = (op == MirBinOp::Shl
                     && lhs == lp.iter_vreg
-                    && const_of(rhs) == Some(3))
+                    && const_of(rhs, &lane_vals) == Some(3))
                     || (op == MirBinOp::Mul
-                        && ((lhs == lp.iter_vreg && const_of(rhs) == Some(8))
-                            || (rhs == lp.iter_vreg && const_of(lhs) == Some(8))));
+                        && ((lhs == lp.iter_vreg && const_of(rhs, &lane_vals) == Some(8))
+                            || (rhs == lp.iter_vreg && const_of(lhs, &lane_vals) == Some(8))));
                 if is_stride8 {
-                    byte_off_vregs.insert(dst);
+                    if iter_incremented {
+                        return None;
+                    }
+                    lane_vals.insert(dst, VectorLaneVal::ByteOff);
                 } else {
-                    bin_defs.insert(dst, (op, lhs, rhs));
+                    if lhs == lp.iter_vreg || rhs == lp.iter_vreg {
+                        return None;
+                    }
+                    let next_val = match (op, lane_vals.get(&lhs), lane_vals.get(&rhs)) {
+                        (
+                            MirBinOp::Add,
+                            Some(&VectorLaneVal::Load {
+                                arg_idx: a_arg,
+                                endian: MirEndian::Little,
+                            }),
+                            Some(&VectorLaneVal::Load {
+                                arg_idx: b_arg,
+                                endian: MirEndian::Little,
+                            }),
+                        ) => Some(VectorLaneVal::BinLane {
+                            op: VectorLaneOp::AddU64,
+                            a_arg,
+                            b_arg,
+                        }),
+                        (
+                            MirBinOp::Bxor,
+                            Some(&VectorLaneVal::Load {
+                                arg_idx: a_arg,
+                                endian: MirEndian::Little,
+                            }),
+                            Some(&VectorLaneVal::Load {
+                                arg_idx: b_arg,
+                                endian: MirEndian::Little,
+                            }),
+                        ) => Some(VectorLaneVal::BinLane {
+                            op: VectorLaneOp::XorU64,
+                            a_arg,
+                            b_arg,
+                        }),
+                        _ => None,
+                    };
+                    if let Some(lv) = next_val {
+                        lane_vals.insert(dst, lv);
+                    } else {
+                        lane_vals.remove(&dst);
+                    }
                 }
             }
             MirInst::UnaryOp { op, dst, src } => {
-                unary_defs.insert(dst, (op, src));
+                if dst == lp.iter_vreg || entry_set.contains(&dst) {
+                    return None;
+                }
+                let next_val = match (op, lane_vals.get(&src)) {
+                    (
+                        MirUnaryOp::Bswap64,
+                        Some(&VectorLaneVal::Load {
+                            arg_idx: a_arg,
+                            endian: MirEndian::Little,
+                        }),
+                    ) => Some(VectorLaneVal::BswapLane { a_arg }),
+                    _ => None,
+                };
+                if let Some(lv) = next_val {
+                    lane_vals.insert(dst, lv);
+                } else {
+                    lane_vals.remove(&dst);
+                }
             }
             MirInst::Load {
                 region: MirMemRegion::Ram,
@@ -540,11 +788,20 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
                 base,
                 idx,
             } => {
-                if !byte_off_vregs.contains(&idx) {
+                if dst == lp.iter_vreg || entry_set.contains(&dst) || matched_store.is_some() {
+                    return None;
+                }
+                if lane_vals.get(&idx) != Some(&VectorLaneVal::ByteOff) {
                     return None;
                 }
                 let base_arg = arg_idx_of(base)?;
-                loads.insert(dst, (base_arg, endian));
+                lane_vals.insert(
+                    dst,
+                    VectorLaneVal::Load {
+                        arg_idx: base_arg,
+                        endian,
+                    },
+                );
             }
             MirInst::Store {
                 region: MirMemRegion::Ram,
@@ -554,11 +811,31 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
                 idx,
                 val,
             } => {
-                if !byte_off_vregs.contains(&idx) {
+                if matched_store.is_some() {
                     return None;
                 }
-                let base_arg = arg_idx_of(base)?;
-                stores.push((base_arg, endian, val));
+                if lane_vals.get(&idx) != Some(&VectorLaneVal::ByteOff) {
+                    return None;
+                }
+                let dst_arg_idx = arg_idx_of(base)?;
+                let matched = match lane_vals.get(&val) {
+                    Some(&VectorLaneVal::BinLane { op, a_arg, b_arg })
+                        if endian == MirEndian::Little =>
+                    {
+                        (op, dst_arg_idx, a_arg, Some(b_arg))
+                    }
+                    Some(&VectorLaneVal::BswapLane { a_arg }) if endian == MirEndian::Little => {
+                        (VectorLaneOp::Bswap64Pshufb, dst_arg_idx, a_arg, None)
+                    }
+                    Some(&VectorLaneVal::Load {
+                        arg_idx: a_arg,
+                        endian: load_endian,
+                    }) if load_endian != endian => {
+                        (VectorLaneOp::Bswap64Pshufb, dst_arg_idx, a_arg, None)
+                    }
+                    _ => return None,
+                };
+                matched_store = Some(matched);
             }
             MirInst::Load { .. }
             | MirInst::Store { .. }
@@ -567,76 +844,52 @@ pub fn detect_vectorizable_u64_loop(func: &MirFunc) -> Option<DetectedVectorLoop
         }
     }
 
-    if stores.len() != 1 {
+    if !iter_incremented {
         return None;
     }
-    let (dst_arg_idx, store_endian, stored_val) = stores[0];
-
-    // Pattern 1: Binary lane-wise `AddU64` or `XorU64` (little-endian loads & store).
-    if store_endian == MirEndian::Little {
-        if let Some(&(op, lhs, rhs)) = bin_defs.get(&stored_val) {
-            if let (Some(&(a_arg, MirEndian::Little)), Some(&(b_arg, MirEndian::Little))) =
-                (loads.get(&lhs), loads.get(&rhs))
-            {
-                let lane_op = match op {
-                    MirBinOp::Add => VectorLaneOp::AddU64,
-                    MirBinOp::Bxor => VectorLaneOp::XorU64,
-                    _ => return None,
-                };
-                if dst_arg_idx != count_arg_idx && a_arg != count_arg_idx && b_arg != count_arg_idx
-                {
-                    return Some(DetectedVectorLoop {
-                        loop_ordinal: lp.ordinal,
-                        op: lane_op,
-                        dst_arg_idx,
-                        src_a_arg_idx: a_arg,
-                        src_b_arg_idx: Some(b_arg),
-                        count_arg_idx,
-                    });
-                }
-            }
-        }
+    let (op, dst_arg_idx, src_a_arg_idx, src_b_arg_idx) = matched_store?;
+    if dst_arg_idx == count_arg_idx
+        || src_a_arg_idx == count_arg_idx
+        || src_b_arg_idx == Some(count_arg_idx)
+    {
+        return None;
     }
 
-    // Pattern 2: 4×u64 byte-swap (`LoadBE -> StoreLE`, `LoadLE -> StoreBE`, or `UnaryOp::Bswap64`).
-    if let Some(&(MirUnaryOp::Bswap64, src_v)) = unary_defs.get(&stored_val) {
-        if let Some(&(a_arg, MirEndian::Little)) = loads.get(&src_v) {
-            if store_endian == MirEndian::Little && dst_arg_idx != count_arg_idx {
-                return Some(DetectedVectorLoop {
-                    loop_ordinal: lp.ordinal,
-                    op: VectorLaneOp::Bswap64Pshufb,
-                    dst_arg_idx,
-                    src_a_arg_idx: a_arg,
-                    src_b_arg_idx: None,
-                    count_arg_idx,
-                });
-            }
-        }
-    }
-    if let Some(&(a_arg, load_endian)) = loads.get(&stored_val) {
-        if load_endian != store_endian && dst_arg_idx != count_arg_idx {
-            return Some(DetectedVectorLoop {
-                loop_ordinal: lp.ordinal,
-                op: VectorLaneOp::Bswap64Pshufb,
-                dst_arg_idx,
-                src_a_arg_idx: a_arg,
-                src_b_arg_idx: None,
-                count_arg_idx,
-            });
-        }
-    }
-
-    None
+    Some(DetectedVectorLoop {
+        loop_ordinal: lp.ordinal,
+        op,
+        dst_arg_idx,
+        src_a_arg_idx,
+        src_b_arg_idx,
+        count_arg_idx,
+    })
 }
 
 /// Emit System V AMD64 AVX2 256-bit vectorized code for a [`DetectedVectorLoop`]:
-/// - Processes 4×u64 (32 bytes) per vector iteration using `vmovdqu`, `vpaddq`/`vpxor`/`vpshufb`.
-/// - Processes remaining `0..3` lanes via an exact scalar epilogue loop.
-/// - Emits mandatory `vzeroupper` before `ret` and preserves all System V callee-saved registers!
+/// - Guards `count < 4` and `count >= (1 << 61)` (preventing `count << 3` overflow) by branching
+///   to an exact element-indexed scalar fallback loop (`iter = 0..count`).
+/// - Emits an explicit runtime non-aliasing / disjointness guard comparing `[dst, dst + count*8)`
+///   against `[src_a, src_a + count*8)` (and `[src_b, src_b + count*8)` for binary ops, including
+///   64-bit unsigned address wraparound), falling back to the exact scalar loop whenever overlapping
+///   (matching `NobleNativeRefineExt3.lean` `disjoint32`).
+/// - Processes 4×u64 (32 bytes) per vector iteration using `vmovdqu`, `vpaddq`/`vpxor`/`vpshufb`,
+///   plus `0..3` tail elements, with mandatory `vzeroupper` and zero callee-saved clobbers!
 pub fn emit_vectorized_u64_loop_avx2(
     detected: &DetectedVectorLoop,
 ) -> Result<(Vec<u8>, usize), SharedRaError> {
     let arg_gprs = [Gpr::Rdi, Gpr::Rsi, Gpr::Rdx, Gpr::Rcx];
+    if detected.dst_arg_idx >= arg_gprs.len()
+        || detected.src_a_arg_idx >= arg_gprs.len()
+        || detected.count_arg_idx >= arg_gprs.len()
+        || detected
+            .src_b_arg_idx
+            .is_some_and(|idx| idx >= arg_gprs.len())
+    {
+        return Err(SharedRaError::UnsupportedOp {
+            op: "avx2_vectorize_arg_idx",
+            detail: "DetectedVectorLoop argument index exceeds 4-arg System V ABI".to_string(),
+        });
+    }
     let dst_in = arg_gprs[detected.dst_arg_idx];
     let src_a_in = arg_gprs[detected.src_a_arg_idx];
     let count_in = arg_gprs[detected.count_arg_idx];
@@ -646,8 +899,6 @@ pub fn emit_vectorized_u64_loop_avx2(
     // - `r9`  = src_a ptr
     // - `r10` = src_b ptr (if binary)
     // - `r11` = count (saved for return in `rax`)
-    // - `rcx` = byte offset (`i * 8`)
-    // - `rax` = vector byte limit (`(count & !3) * 8`) / total byte limit (`count * 8`)
     // Zero callee-saved registers modified!
     let mut asm: TypedAsmProgram<SimdKitInst> = TypedAsmProgram::new();
 
@@ -671,6 +922,126 @@ pub fn emit_vectorized_u64_loop_avx2(
         src: count_in,
     }));
 
+    let vec_loop_lbl = asm.new_label();
+    let tail_loop_lbl = asm.new_label();
+    let vec_done_lbl = asm.new_label();
+    let scalar_fallback_lbl = asm.new_label();
+    let scalar_loop_lbl = asm.new_label();
+    let done_lbl = asm.new_label();
+
+    // Guard 1: If `count < 4`, skip AVX2 vectorization and run exact scalar loop directly.
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRI8 {
+        lhs: Gpr::R11,
+        imm8: 4,
+    }));
+    asm.jcc(CondCode::Ult, scalar_fallback_lbl);
+
+    // Guard 2 (Overflow): If `count >= (1u64 << 61)`, `count << 3` overflows u64!
+    // Check `(count >> 61) != 0` and branch to element-indexed scalar fallback.
+    asm.push(SimdKitInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rax,
+        src: Gpr::R11,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::ShiftImm8 {
+        op: ShiftOp::Shr,
+        dst: Gpr::Rax,
+        shamt: 61,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::TestSelf(Gpr::Rax)));
+    asm.jcc(CondCode::Ne, scalar_fallback_lbl);
+
+    // `rsi = count << 3` (total byte length; guaranteed not to overflow since `4 <= count < 2^61`).
+    asm.push(SimdKitInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rsi,
+        src: Gpr::R11,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::ShiftImm8 {
+        op: ShiftOp::Shl,
+        dst: Gpr::Rsi,
+        shamt: 3,
+    }));
+
+    // Guard 3 (Runtime Non-Aliasing / Disjointness Guard):
+    // Verify `[dst, dst + bytes)` does not wrap around 2^64 and is strictly disjoint from
+    // `[src_a, src_a + bytes)` (and `[src_b, src_b + bytes)` for binary ops).
+    // `rdx = dst_end = r8 + rsi`; if `rdx < r8` (wraparound), fall back to scalar.
+    asm.push(SimdKitInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rdx,
+        src: Gpr::R8,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+        op: AluOp::Add,
+        dst: Gpr::Rdx,
+        src: Gpr::Rsi,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rdx,
+        rhs: Gpr::R8,
+    }));
+    asm.jcc(CondCode::Ult, scalar_fallback_lbl);
+
+    // Check `src_a` (`r9`): `rax = r9 + rsi`; wraparound if `rax < r9`;
+    // disjoint iff `dst_end <= r9` (`rdx <= r9`) OR `src_a_end <= r8` (`rax <= r8`).
+    let src_a_ok_lbl = asm.new_label();
+    asm.push(SimdKitInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rax,
+        src: Gpr::R9,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+        op: AluOp::Add,
+        dst: Gpr::Rax,
+        src: Gpr::Rsi,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rax,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Ult, scalar_fallback_lbl);
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rdx,
+        rhs: Gpr::R9,
+    }));
+    asm.jcc(CondCode::Ule, src_a_ok_lbl);
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rax,
+        rhs: Gpr::R8,
+    }));
+    asm.jcc(CondCode::Ule, src_a_ok_lbl);
+    asm.jmp(scalar_fallback_lbl);
+    asm.bind_label(src_a_ok_lbl);
+
+    // If binary op, check `src_b` (`r10`) symmetrically.
+    if detected.src_b_arg_idx.is_some() {
+        let src_b_ok_lbl = asm.new_label();
+        asm.push(SimdKitInst::base(RegAllocInst::MovRR {
+            dst: Gpr::Rax,
+            src: Gpr::R10,
+        }));
+        asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+            op: AluOp::Add,
+            dst: Gpr::Rax,
+            src: Gpr::Rsi,
+        }));
+        asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rax,
+            rhs: Gpr::R10,
+        }));
+        asm.jcc(CondCode::Ult, scalar_fallback_lbl);
+        asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rdx,
+            rhs: Gpr::R10,
+        }));
+        asm.jcc(CondCode::Ule, src_b_ok_lbl);
+        asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rax,
+            rhs: Gpr::R8,
+        }));
+        asm.jcc(CondCode::Ule, src_b_ok_lbl);
+        asm.jmp(scalar_fallback_lbl);
+        asm.bind_label(src_b_ok_lbl);
+    }
+
+    // --- Vector Fast Path (strictly non-overlapping, 4 <= count < 2^61) ---
     // For `Bswap64Pshufb`, allocate 32-byte local frame holding the 256-bit lane-reversal mask:
     // Lane 0 (bytes 0..7):  [7,6,5,4,3,2,1,0] -> 0x0001_0203_0405_0607
     // Lane 1 (bytes 8..15): [15,14,13,12,11,10,9,8] -> 0x0809_0a0b_0c0d_0e0f
@@ -717,12 +1088,7 @@ pub fn emit_vectorized_u64_loop_avx2(
         asm.push(SimdKitInst::vmovdqu_load(Ymm::Ymm3, Gpr::Rsp, DispKind::Zero));
     }
 
-    let vec_loop_lbl = asm.new_label();
-    let tail_check_lbl = asm.new_label();
-    let tail_loop_lbl = asm.new_label();
-    let done_lbl = asm.new_label();
-
-    // `rcx = 0` (byte offset), `rdi = (count & !3) << 3` (vector byte limit), `rsi = count << 3` (total byte limit).
+    // `rcx = 0` (byte offset), `rdi = (count & !3) << 3` (vector byte limit); `rsi = count << 3`.
     asm.push(SimdKitInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rcx }));
     asm.push(SimdKitInst::base(RegAllocInst::MovRR {
         dst: Gpr::Rdi,
@@ -738,15 +1104,6 @@ pub fn emit_vectorized_u64_loop_avx2(
         dst: Gpr::Rdi,
         shamt: 3,
     }));
-    asm.push(SimdKitInst::base(RegAllocInst::MovRR {
-        dst: Gpr::Rsi,
-        src: Gpr::R11,
-    }));
-    asm.push(SimdKitInst::base(RegAllocInst::ShiftImm8 {
-        op: ShiftOp::Shl,
-        dst: Gpr::Rsi,
-        shamt: 3,
-    }));
 
     // Vector 4×u64 loop: while rcx < rdi (32 bytes / iteration)
     asm.bind_label(vec_loop_lbl);
@@ -754,7 +1111,7 @@ pub fn emit_vectorized_u64_loop_avx2(
         lhs: Gpr::Rcx,
         rhs: Gpr::Rdi,
     }));
-    asm.jcc(CondCode::Uge, tail_check_lbl);
+    asm.jcc(CondCode::Uge, tail_loop_lbl);
 
     match detected.op {
         VectorLaneOp::AddU64 => {
@@ -786,14 +1143,13 @@ pub fn emit_vectorized_u64_loop_avx2(
     }));
     asm.jmp(vec_loop_lbl);
 
-    // Scalar tail loop: while rcx < rsi (8 bytes / iteration)
-    asm.bind_label(tail_check_lbl);
+    // Scalar tail loop for remaining `0..3` elements: while rcx < rsi (8 bytes / iteration)
     asm.bind_label(tail_loop_lbl);
     asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
         lhs: Gpr::Rcx,
         rhs: Gpr::Rsi,
     }));
-    asm.jcc(CondCode::Uge, done_lbl);
+    asm.jcc(CondCode::Uge, vec_done_lbl);
     asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdx {
         dst: Gpr::Rax,
         base: Gpr::R9,
@@ -840,8 +1196,8 @@ pub fn emit_vectorized_u64_loop_avx2(
     }));
     asm.jmp(tail_loop_lbl);
 
-    // Epilogue: mandatory `vzeroupper`, restore local stack mask frame, return `count` in `rax`.
-    asm.bind_label(done_lbl);
+    // Vector path epilogue: mandatory `vzeroupper` + restore 32-byte mask frame -> `done_lbl`.
+    asm.bind_label(vec_done_lbl);
     asm.push(SimdKitInst::vzeroupper());
     if uses_stack_mask {
         asm.push(SimdKitInst::base(RegAllocInst::AluRI8 {
@@ -850,6 +1206,75 @@ pub fn emit_vectorized_u64_loop_avx2(
             imm8: 32,
         }));
     }
+    asm.jmp(done_lbl);
+
+    // --- Exact Element-Indexed Scalar Fallback (overlapping buffers / count < 4 / count >= 2^61) ---
+    asm.bind_label(scalar_fallback_lbl);
+    asm.push(SimdKitInst::base(RegAllocInst::XorSelf32 { dst: Gpr::Rcx }));
+    asm.bind_label(scalar_loop_lbl);
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rcx,
+        rhs: Gpr::R11,
+    }));
+    asm.jcc(CondCode::Uge, done_lbl);
+    // `rdi = rcx << 3` (exact 64-bit wrapping byte offset matching MIR `iter << 3`)
+    asm.push(SimdKitInst::base(RegAllocInst::MovRR {
+        dst: Gpr::Rdi,
+        src: Gpr::Rcx,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::ShiftImm8 {
+        op: ShiftOp::Shl,
+        dst: Gpr::Rdi,
+        shamt: 3,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdx {
+        dst: Gpr::Rax,
+        base: Gpr::R9,
+        idx: Gpr::Rdi,
+    }));
+    match detected.op {
+        VectorLaneOp::AddU64 => {
+            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdx {
+                dst: Gpr::Rdx,
+                base: Gpr::R10,
+                idx: Gpr::Rdi,
+            }));
+            asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+                op: AluOp::Add,
+                dst: Gpr::Rax,
+                src: Gpr::Rdx,
+            }));
+        }
+        VectorLaneOp::XorU64 => {
+            asm.push(SimdKitInst::base(RegAllocInst::LoadMemIdx {
+                dst: Gpr::Rdx,
+                base: Gpr::R10,
+                idx: Gpr::Rdi,
+            }));
+            asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+                op: AluOp::Bxor,
+                dst: Gpr::Rax,
+                src: Gpr::Rdx,
+            }));
+        }
+        VectorLaneOp::Bswap64Pshufb => {
+            asm.push(SimdKitInst::base(RegAllocInst::Bswap64Reg(Gpr::Rax)));
+        }
+    }
+    asm.push(SimdKitInst::base(RegAllocInst::StoreMemIdx {
+        base: Gpr::R8,
+        idx: Gpr::Rdi,
+        src: Gpr::Rax,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::AluRI8 {
+        op: AluOp::Add,
+        dst: Gpr::Rcx,
+        imm8: 1,
+    }));
+    asm.jmp(scalar_loop_lbl);
+
+    // Shared epilogue: return `count` in `rax`.
+    asm.bind_label(done_lbl);
     asm.push(SimdKitInst::base(RegAllocInst::MovRR {
         dst: Gpr::Rax,
         src: Gpr::R11,
@@ -1125,8 +1550,20 @@ pub fn compile_mir_extended_scalar_superopt(
     facts_env: Option<&FactEnvironment>,
 ) -> Result<ExtendedScalarArtifact, SharedRaError> {
     let (opt_mir, witness) = superoptimize_mir(func, facts_env)?;
-    let liveness = analyze_liveness(&opt_mir);
     let reg_file: RegFileSpec = X86_64BackendKit.reg_file();
+    if opt_mir.arity > reg_file.arg_regs.len()
+        || opt_mir.entry_vregs.len() > reg_file.arg_regs.len()
+    {
+        return Err(SharedRaError::UnsupportedOp {
+            op: "arity",
+            detail: format!(
+                "x86-64 extended-scalar ABI supports at most {} scalar args, got {}",
+                reg_file.arg_regs.len(),
+                opt_mir.arity.max(opt_mir.entry_vregs.len())
+            ),
+        });
+    }
+    let liveness = analyze_liveness(&opt_mir);
     let alloc = allocate_registers(&opt_mir, &liveness, &reg_file, policy)?;
 
     let mut asm: TypedAsmProgram<SimdKitInst> = TypedAsmProgram::new();

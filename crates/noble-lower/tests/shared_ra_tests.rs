@@ -50,12 +50,12 @@ use noble_lower::shared_ra::simd_kit::{
     VectorLaneOp,
 };
 use noble_lower::shared_ra::superopt::{
-    superoptimize_mir, verify_superopt_witness_integrity, SuperoptRewriteRule,
-    E_LOWRA_SUPEROPT_WITNESS_INVALID,
+    compute_superopt_witness_blake3, superoptimize_mir, verify_superopt_witness_integrity,
+    SuperoptRewriteRule, E_LOWRA_SUPEROPT_WITNESS_INVALID, MAX_EGRAPH_NODES,
 };
 use noble_lower::shared_ra::{
     compile_mir_superoptimized_with_kit, compile_mir_with_kit,
-    compile_store_world_ssa_with_shared_ra, compile_store_world_with_shared_ra,
+    compile_store_world_ssa_with_shared_ra, compile_store_world_with_shared_ra, SharedRaError,
 };
 use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
@@ -1780,6 +1780,10 @@ fn superopt_egraph_rewrites_licm_facts_and_fail_closed_witness_tamper() {
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleBswap64)));
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::LicmHoist { .. })));
     assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::FactDeadBranchElision { taken_branch: true, .. })));
+    assert!(
+        has_rule(|r| matches!(r, SuperoptRewriteRule::FactBoundsCheckElision { site_id: 77, .. })),
+        "P2 fix: FactBoundsCheckElision MUST record exact BoundsCheck.site_id (77), not inst_index (0)"
+    );
 
     // Differential MIR interpreter equivalence across 256 randomized inputs!
     let mut rng = 0xCAFE_BABE_1234_5678u64;
@@ -1847,6 +1851,79 @@ fn superopt_egraph_rewrites_licm_facts_and_fail_closed_witness_tamper() {
     bad_digest.witness_blake3 = "0".repeat(64);
     let err5 = verify_superopt_witness_integrity(&pre, &post, &bad_digest).unwrap_err();
     assert!(err5.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    // P1-8 Real step-replay tamper controls (with validly RECOMPUTED witness_blake3!):
+    // 6. Wrong `site_id` on `FactBoundsCheckElision` (999 instead of 77).
+    let mut bad_site = witness.clone();
+    let bchk_pos = bad_site
+        .steps
+        .iter()
+        .position(|s| matches!(s.rule, SuperoptRewriteRule::FactBoundsCheckElision { .. }))
+        .expect("has FactBoundsCheckElision step");
+    if let SuperoptRewriteRule::FactBoundsCheckElision { ref mut site_id, .. } =
+        bad_site.steps[bchk_pos].rule
+    {
+        *site_id = 999;
+    }
+    bad_site.witness_blake3 = compute_superopt_witness_blake3(&bad_site);
+    let err6 = verify_superopt_witness_integrity(&pre, &post, &bad_site).unwrap_err();
+    assert!(err6.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    // 7. Valid shift amount (`shift: 3`), valid recomputed digest, BUT claimed on an `AlgXorSelf`
+    //    (non-`Mul`) instruction! Real step replay MUST reject opcode mismatch!
+    let mut bad_opcode = witness.clone();
+    let xor_pos = bad_opcode
+        .steps
+        .iter()
+        .position(|s| matches!(s.rule, SuperoptRewriteRule::AlgXorSelf))
+        .expect("has AlgXorSelf step");
+    bad_opcode.steps[xor_pos].rule = SuperoptRewriteRule::StrengthReduceMulPow2 { shift: 3 };
+    bad_opcode.witness_blake3 = compute_superopt_witness_blake3(&bad_opcode);
+    let err7 = verify_superopt_witness_integrity(&pre, &post, &bad_opcode).unwrap_err();
+    assert!(err7.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    // 8. Tampered `DeadPureInstElim` pointing to an instruction that is NOT `Nop` in `post`.
+    let mut bad_dce = witness.clone();
+    let dce_pos = bad_dce
+        .steps
+        .iter()
+        .position(|s| matches!(s.rule, SuperoptRewriteRule::DeadPureInstElim))
+        .expect("has DeadPureInstElim step");
+    let non_nop_idx = post.blocks[0]
+        .insts
+        .iter()
+        .position(|i| !matches!(i, MirInst::Nop))
+        .expect("post bb0 has non-nop inst");
+    bad_dce.steps[dce_pos].block = BlockId(0);
+    bad_dce.steps[dce_pos].inst_index = non_nop_idx as u32;
+    bad_dce.witness_blake3 = compute_superopt_witness_blake3(&bad_dce);
+    let err8 = verify_superopt_witness_integrity(&pre, &post, &bad_dce).unwrap_err();
+    assert!(err8.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    // 9. Tampered `LicmHoist` claiming non-existent loop ordinal `99`.
+    let mut bad_licm = witness.clone();
+    let licm_pos = bad_licm
+        .steps
+        .iter()
+        .position(|s| matches!(s.rule, SuperoptRewriteRule::LicmHoist { .. }))
+        .expect("has LicmHoist step");
+    if let SuperoptRewriteRule::LicmHoist {
+        ref mut loop_ordinal,
+        ..
+    } = bad_licm.steps[licm_pos].rule
+    {
+        *loop_ordinal = 99;
+    }
+    bad_licm.witness_blake3 = compute_superopt_witness_blake3(&bad_licm);
+    let err9 = verify_superopt_witness_integrity(&pre, &post, &bad_licm).unwrap_err();
+    assert!(err9.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    // 10. Tampered embedded `elision_report.witness_blake3` with recomputed outer witness digest.
+    let mut bad_elision_dig = witness.clone();
+    bad_elision_dig.elision_report.witness_blake3 = "a".repeat(64);
+    bad_elision_dig.witness_blake3 = compute_superopt_witness_blake3(&bad_elision_dig);
+    let err10 = verify_superopt_witness_integrity(&pre, &post, &bad_elision_dig).unwrap_err();
+    assert!(err10.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
 }
 
 #[test]
@@ -2312,6 +2389,66 @@ int main(int argc, char **argv) {
         total_mis += mis; total_clob += clob;
     }
 
+    /* 4: P0-6b Overlapping-buffer aliasing guard tests (`dst = a + 8`, `dst = a - 8`, `dst = a`, `dst = b + 8`) */
+    {
+        GuardedMem buf0 = alloc_guarded_rw(4096), buf1 = alloc_guarded_rw(4096);
+        GuardedMem b_in = alloc_guarded_rw(4096);
+        uint64_t mis = 0, clob = 0;
+        for (uint64_t i = 0; i < 64; i++) {
+            uint64_t cnt = 4 + i;
+            size_t total_bytes = (size_t)(cnt + 4) * 8;
+            fill_rand(buf0.data, total_bytes, &rng);
+            memcpy(buf1.data, buf0.data, total_bytes);
+            fill_rand(b_in.data, total_bytes, &rng);
+            uint64_t c0 = 0, c1 = 0;
+            /* Overlapping dst = a + 8 on AddU64 (carries sequential loop dependency across lanes!) */
+            uint64_t r0 = call_abi_checked(b_add.data, (uint64_t)(uintptr_t)(buf0.data + 8), (uint64_t)(uintptr_t)buf0.data, (uint64_t)(uintptr_t)b_in.data, cnt, &c0);
+            uint64_t r1 = call_abi_checked(v_add.data, (uint64_t)(uintptr_t)(buf1.data + 8), (uint64_t)(uintptr_t)buf1.data, (uint64_t)(uintptr_t)b_in.data, cnt, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != cnt || r1 != cnt || memcmp(buf0.data, buf1.data, total_bytes) != 0) mis++;
+
+            /* Overlapping dst = b + 8 on XorU64 */
+            fill_rand(buf0.data, total_bytes, &rng);
+            memcpy(buf1.data, buf0.data, total_bytes);
+            c0 = 0; c1 = 0;
+            r0 = call_abi_checked(b_xor.data, (uint64_t)(uintptr_t)(buf0.data + 8), (uint64_t)(uintptr_t)b_in.data, (uint64_t)(uintptr_t)buf0.data, cnt, &c0);
+            r1 = call_abi_checked(v_xor.data, (uint64_t)(uintptr_t)(buf1.data + 8), (uint64_t)(uintptr_t)b_in.data, (uint64_t)(uintptr_t)buf1.data, cnt, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != cnt || r1 != cnt || memcmp(buf0.data, buf1.data, total_bytes) != 0) mis++;
+
+            /* Overlapping dst = a + 8 on Bswap64Pshufb */
+            fill_rand(buf0.data, total_bytes, &rng);
+            memcpy(buf1.data, buf0.data, total_bytes);
+            c0 = 0; c1 = 0;
+            r0 = call_abi_checked(b_bs.data, (uint64_t)(uintptr_t)(buf0.data + 8), (uint64_t)(uintptr_t)buf0.data, cnt, 0, &c0);
+            r1 = call_abi_checked(v_bs.data, (uint64_t)(uintptr_t)(buf1.data + 8), (uint64_t)(uintptr_t)buf1.data, cnt, 0, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != cnt || r1 != cnt || memcmp(buf0.data, buf1.data, total_bytes) != 0) mis++;
+        }
+        printf("ALIAS_OVERLAP_GUARD_CHECKS 192 MISMATCHES %llu CLOBBERS %llu\n", (unsigned long long)mis, (unsigned long long)clob);
+        total_mis += mis; total_clob += clob;
+    }
+
+    /* 5: P0-6c Byte-limit overflow guard test (`count = 1ULL << 61`):
+       MUST branch to scalar fallback and hit PROT_NONE guard page (SIGSEGV), NOT wrap `count << 3` to 0! */
+    {
+        GuardedMem a = alloc_guarded_rw(4096), b = alloc_guarded_rw(4096), d = alloc_guarded_rw(4096);
+        pid_t pid = fork();
+        if (pid < 0) { perror("fork overflow"); return 4; }
+        if (pid == 0) {
+            uint64_t cl = 0;
+            (void)call_abi_checked(v_add.data, (uint64_t)(uintptr_t)d.data, (uint64_t)(uintptr_t)a.data, (uint64_t)(uintptr_t)b.data, (1ULL << 61), &cl);
+            _exit(0);
+        }
+        int status = 0;
+        if (waitpid(pid, &status, 0) != pid) { perror("waitpid overflow"); return 4; }
+        if (!(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV)) {
+            fprintf(stderr, "P0-6c FAILURE: count = 1<<61 silently returned instead of executing scalar fallback!\n");
+            return 5;
+        }
+        printf("OVERFLOW_COUNT_1SHL61_GUARD_OK\n");
+    }
+
     /* Latency / throughput benchmark on live AMD Zen 5 (512 u64 elements = 4 KiB per call, 20,000 calls) */
     {
         typedef uint64_t (*fn4_t)(uint64_t, uint64_t, uint64_t, uint64_t);
@@ -2426,7 +2563,857 @@ int main(int argc, char **argv) {
         "stdout:\n{stdout}"
     );
     assert!(
+        stdout.contains("ALIAS_OVERLAP_GUARD_CHECKS 192 MISMATCHES 0 CLOBBERS 0"),
+        "expected 192 overlapping-buffer aliasing guard checks with 0 mismatches, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("OVERFLOW_COUNT_1SHL61_GUARD_OK"),
+        "expected count = 1 << 61 overflow guard check to pass, got:\n{stdout}"
+    );
+    assert!(
         stdout.contains("TOTAL_CALLS 8000 MISMATCHES 0 CLOBBERS 0"),
         "expected 8,000 zero-mismatch zero-clobber runs, got:\n{stdout}"
+    );
+}
+
+// ============================================================================
+// Track 2 Audit Remediation P0/P1 Counterexample Regression Suite
+// ============================================================================
+
+/// P0-3: Non-dominating single-def constant (`bb0: cond_br flag -> bb1 else bb2;
+/// bb1: v_lim = Const 100; jmp bb2; bb2: BoundsCheck(v0 < v_lim); v_res = Add(v0, v_lim)`)
+/// MUST NOT be folded, elided, or hoisted as `100` by either `facts.rs` or `superopt.rs`!
+#[test]
+fn neg_p0_3_non_dominating_const_superopt_no_fold_or_elide() {
+    // Args: v0 = x (pinned in [0, 50]), v1 = flag
+    // bb0: cond_br v1 -> bb1 else bb2
+    // bb1: v2 = Const 100; jmp bb2
+    // bb2: BoundsCheck(v0 < v2); v3 = Add(v0, v2); ret v3
+    // Also test non-dominating const as `Udiv` divisor in a loop (must NOT LICM-hoist!).
+    let func = MirFunc {
+        name: "neg_p0_3_nondom_const_superopt".to_string(),
+        ssa_blake3: "a".repeat(64),
+        arity: 2,
+        num_vregs: 4,
+        vreg_classes: vec![RegClass::Gpr; 4],
+        entry_vregs: vec![VReg(0), VReg(1)],
+        ret_vreg: VReg(3),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(1),
+                    then_edge: BlockArgEdge::plain(BlockId(1)),
+                    else_edge: BlockArgEdge::plain(BlockId(2)),
+                },
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::Const {
+                    dst: VReg(2),
+                    imm: 100,
+                }],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(2))),
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    MirInst::BoundsCheck {
+                        value: VReg(0),
+                        limit: VReg(2),
+                        inclusive: false,
+                        site_id: 31,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Mul,
+                        dst: VReg(3),
+                        lhs: VReg(0),
+                        rhs: VReg(2),
+                    },
+                ],
+                terminator: MirTerminator::Return { value: VReg(3) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let mut env = FactEnvironment::new(&func);
+    env.add_fact(
+        &func,
+        PinnedFact {
+            vreg: VReg(0),
+            kind: PinnedFactKind::Range { lo: 0, hi: 50 },
+            origin: GuardOrigin::EntryPrecondition { pre_index: 0 },
+            guard_block: BlockId::ENTRY,
+            valid_from_inst: 0,
+        },
+    )
+    .expect("add range fact");
+
+    let (post, witness) = superoptimize_mir(&func, Some(&env)).expect("superopt");
+    assert_eq!(
+        witness.elision_report.bounds_checks_elided, 0,
+        "non-dominating Const 100 in bb1 MUST NOT elide BoundsCheck in bb2"
+    );
+    assert_eq!(post.bounds_check_count(), 1);
+    assert!(
+        post.blocks[2]
+            .insts
+            .iter()
+            .any(|i| matches!(i, MirInst::BinOp { op: MirBinOp::Mul, dst: VReg(3), lhs: VReg(0), rhs: VReg(2) })),
+        "non-dominating Const 100 MUST NOT constant-fold Mul(v0, v2) in bb2"
+    );
+}
+
+/// P0-4: E-graph `MAX_EGRAPH_NODES` (4096) saturation MUST unconditionally evict stale `cur_val`
+/// mappings (and NEVER fall back to stale `Sym(v, 0)`), so `v1 = Add(v0, v0)` does NOT miscompile
+/// to `Const 0`!
+#[test]
+fn neg_p0_4_egraph_4096_node_saturation_no_stale_cur_val() {
+    // v0 = arg0 (initial value), v1 = target result, v2 = scratch overwritten after saturation,
+    // v3 = tmp filling e-graph to MAX_EGRAPH_NODES (4096).
+    let mut insts = Vec::with_capacity(MAX_EGRAPH_NODES + 16);
+    // 1. Seed `v2 = Const 0` (so `cur_val[v2]` = ec(0) AND `Add(0, 0)` exists in hashcons!).
+    insts.push(MirInst::Const {
+        dst: VReg(2),
+        imm: 0,
+    });
+    insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(3),
+        lhs: VReg(2),
+        rhs: VReg(2),
+    });
+    // Also read `v0` once early so `Sym(v0, 0)` enters `hashcons`!
+    insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(4),
+        lhs: VReg(0),
+        rhs: VReg(2),
+    });
+    // 2. Saturate `eg` to exactly `MAX_EGRAPH_NODES` (4096) with distinct constants.
+    for i in 1..=(MAX_EGRAPH_NODES as u64 + 8) {
+        insts.push(MirInst::Const {
+            dst: VReg(3),
+            imm: i,
+        });
+    }
+    // 3. Now `eg` is at capacity (4096 nodes):
+    //    (a) Redefine `v2 = Add(v0, v3)` -> `eg.add(...)` returns `None`!
+    //        Old buggy code left stale `cur_val[v2] = ec(0)`, causing `v1 = Add(v2, v2)` to hit
+    //        cached `Add(0, 0)` -> miscompile to `Const 0`!
+    insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(2),
+        lhs: VReg(0),
+        rhs: VReg(3),
+    });
+    insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(1),
+        lhs: VReg(2),
+        rhs: VReg(2),
+    });
+    //    (b) Also redefine `v0 = Add(v0, v3)` after saturation and add to `v1`, ensuring
+    //        `v0` does NOT alias stale `Sym(v0, 0)`!
+    insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(0),
+        lhs: VReg(0),
+        rhs: VReg(3),
+    });
+    insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(1),
+        lhs: VReg(1),
+        rhs: VReg(0),
+    });
+
+    let func = MirFunc {
+        name: "neg_p0_4_egraph_saturation".to_string(),
+        ssa_blake3: "b".repeat(64),
+        arity: 1,
+        num_vregs: 5,
+        vreg_classes: vec![RegClass::Gpr; 5],
+        entry_vregs: vec![VReg(0)],
+        ret_vreg: VReg(1),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts,
+            terminator: MirTerminator::Return { value: VReg(1) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let (post, witness) = superoptimize_mir(&func, None).expect("superopt succeeds at capacity");
+    assert_eq!(witness.egraph_nodes_peak, MAX_EGRAPH_NODES);
+    // Verify exact semantic equivalence against original MIR!
+    for x in [0u64, 1, 7, 42, 0x1234_5678] {
+        let mut m_pre = BTreeMap::new();
+        let mut m_post = BTreeMap::new();
+        let r_pre = eval_mir_func(&func, &[x], &mut m_pre, 100_000).expect("eval pre");
+        let r_post = eval_mir_func(&post, &[x], &mut m_post, 100_000).expect("eval post");
+        assert_eq!(
+            r_pre, r_post,
+            "saturated e-graph MUST preserve exact semantics for x={x} (no stale Const 0 miscompile!)"
+        );
+        // Expected: v3 = 4104, v2 = x + 4104, v1 = 2*(x+4104) + (x+4104) = 3*(x+4104)
+        let expected = 3u64.wrapping_mul(x.wrapping_add(MAX_EGRAPH_NODES as u64 + 8));
+        assert_eq!(r_post, MirEvalOutcome::Returned(expected));
+    }
+}
+
+/// P0-5: LICM MUST NOT hoist out of:
+/// (a) a nested 0-trip loop when `dst` is live on the 0-trip exit path,
+/// (b) a conditional `IfNz` branch inside a loop body,
+/// (c) a block after `BreakIf` inside a loop body;
+/// AND SHOULD hoist a live-out invariant when `count >= 1` IS proved by a dominating `facts.rs` fact!
+#[test]
+fn neg_p0_5_licm_rejects_nested_zero_trip_ifnz_and_breakif_and_allows_proven_pos_count() {
+    // (a) Nested 0-trip loop counterexample:
+    // Outer loop: i = 0..2
+    //   On i == 0: x = 10, n_inner = 1 -> inner runs once -> v_inv = x * 8 = 80 -> acc += v_inv (80)
+    //   On i == 1: x = 99, n_inner = 0 -> inner runs 0 times -> v_inv stays 80 -> acc += v_inv (160)
+    // Unsound LICM hoisting `v_inv = x * 8` into inner preheader produces 80 + 792 = 872 != 160!
+    // VRegs:
+    // v0=unused_arg, v1=i, v2=two(2), v3=acc, v4=x, v5=n_inner, v6=j, v7=v_inv (SINGLE DEF!),
+    // v8=c8(8), v9=c1(1), v10=c0(0), v11=cmp_outer, v12=cmp_i0, v13=cmp_inner
+    let mut inner_body = BTreeSet::new();
+    inner_body.insert(BlockId(6));
+    let mut outer_body = BTreeSet::new();
+    for b in [2u32, 3, 4, 5, 6, 7] {
+        outer_body.insert(BlockId(b));
+    }
+    let nested_func = MirFunc {
+        name: "neg_p0_5_nested_zero_trip_licm".to_string(),
+        ssa_blake3: "c".repeat(64),
+        arity: 1,
+        num_vregs: 14,
+        vreg_classes: vec![RegClass::Gpr; 14],
+        entry_vregs: vec![VReg(0)],
+        ret_vreg: VReg(3),
+        blocks: vec![
+            // bb0: init i=0, two=2, acc=0, c8=8, c1=1, c0=0 -> jump bb1
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const { dst: VReg(1), imm: 0 },
+                    MirInst::Const { dst: VReg(2), imm: 2 },
+                    MirInst::Const { dst: VReg(3), imm: 0 },
+                    MirInst::Const { dst: VReg(8), imm: 8 },
+                    MirInst::Const { dst: VReg(9), imm: 1 },
+                    MirInst::Const { dst: VReg(10), imm: 0 },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            // bb1: outer header (i < 2)
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(11),
+                    lhs: VReg(1),
+                    rhs: VReg(2),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(11),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(8)),
+                },
+                loop_depth: 1,
+            },
+            // bb2: if i == 0 -> bb3 else bb4
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Eq,
+                    dst: VReg(12),
+                    lhs: VReg(1),
+                    rhs: VReg(10),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(12),
+                    then_edge: BlockArgEdge::plain(BlockId(3)),
+                    else_edge: BlockArgEdge::plain(BlockId(4)),
+                },
+                loop_depth: 1,
+            },
+            // bb3: x = 10, n_inner = 1 -> jump bb9 (inner preheader)
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const { dst: VReg(4), imm: 10 },
+                    MirInst::Const { dst: VReg(5), imm: 1 },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(9))),
+                loop_depth: 1,
+            },
+            // bb4: x = 99, n_inner = 0 -> jump bb9 (inner preheader)
+            MirBlock {
+                id: BlockId(4),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const { dst: VReg(4), imm: 99 },
+                    MirInst::Const { dst: VReg(5), imm: 0 },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(9))),
+                loop_depth: 1,
+            },
+            // bb5: inner header (j < n_inner)
+            MirBlock {
+                id: BlockId(5),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(13),
+                    lhs: VReg(6),
+                    rhs: VReg(5),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(13),
+                    then_edge: BlockArgEdge::plain(BlockId(6)),
+                    else_edge: BlockArgEdge::plain(BlockId(7)),
+                },
+                loop_depth: 2,
+            },
+            // bb6: inner body: v_inv = x * 8 (SINGLE DEF!), j = j + 1 -> jump bb5
+            MirBlock {
+                id: BlockId(6),
+                params: vec![],
+                insts: vec![
+                    MirInst::BinOp {
+                        op: MirBinOp::Mul,
+                        dst: VReg(7),
+                        lhs: VReg(4),
+                        rhs: VReg(8),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(6),
+                        lhs: VReg(6),
+                        rhs: VReg(9),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(5))),
+                loop_depth: 2,
+            },
+            // bb7: inner exit / outer latch: acc = acc + v_inv; i = i + 1 -> jump bb1
+            MirBlock {
+                id: BlockId(7),
+                params: vec![],
+                insts: vec![
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(3),
+                        lhs: VReg(3),
+                        rhs: VReg(7),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(1),
+                        lhs: VReg(1),
+                        rhs: VReg(9),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+            // bb8: outer exit: return acc
+            MirBlock {
+                id: BlockId(8),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Return { value: VReg(3) },
+                loop_depth: 0,
+            },
+            // bb9: unique inner preheader: j = 0 -> jump bb5
+            MirBlock {
+                id: BlockId(9),
+                params: vec![],
+                insts: vec![MirInst::Const { dst: VReg(6), imm: 0 }],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(5))),
+                loop_depth: 1,
+            },
+        ],
+        loops: vec![
+            MirLoopMeta {
+                ordinal: 0,
+                header_block: BlockId(5),
+                body_entry_block: BlockId(6),
+                latch_block: BlockId(6),
+                exit_block: BlockId(7),
+                iter_vreg: VReg(6),
+                count_vreg: VReg(5),
+                iter_slot: 6,
+                count_slot: 5,
+                body_blocks: inner_body,
+            },
+            MirLoopMeta {
+                ordinal: 1,
+                header_block: BlockId(1),
+                body_entry_block: BlockId(2),
+                latch_block: BlockId(7),
+                exit_block: BlockId(8),
+                iter_vreg: VReg(1),
+                count_vreg: VReg(2),
+                iter_slot: 1,
+                count_slot: 2,
+                body_blocks: {
+                    outer_body.insert(BlockId(9));
+                    outer_body
+                },
+            },
+        ],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let (nested_post, nested_wit) = superoptimize_mir(&nested_func, None).expect("superopt nested");
+    assert!(
+        !nested_wit.steps.iter().any(|s| {
+            matches!(s.rule, SuperoptRewriteRule::LicmHoist { .. }) && s.dst_vreg == Some(VReg(7))
+        }),
+        "LICM MUST NOT hoist live-out v7 out of potentially 0-trip inner loop!"
+    );
+    let mut m_pre = BTreeMap::new();
+    let mut m_post = BTreeMap::new();
+    let r_pre = eval_mir_func(&nested_func, &[0], &mut m_pre, 10_000).expect("eval pre");
+    let r_post = eval_mir_func(&nested_post, &[0], &mut m_post, 10_000).expect("eval post");
+    assert_eq!(r_pre, MirEvalOutcome::Returned(160));
+    assert_eq!(r_post, MirEvalOutcome::Returned(160));
+
+    // (b) Conditional `IfNz` body block + (c) Post-`BreakIf` body block MUST NOT hoist!
+    // Loop: bb0 -> bb1 (header) -> bb2 (BreakIf brk -> bb5 else bb3)
+    //   bb3 (after BreakIf, cond_br flag -> bb4 else bb6)
+    //   bb4 (inside IfNz: v_inv = x * 8 -> bb6)
+    //   bb6 (latch: iter += 1 -> bb1)
+    //   bb5 (exit: ret acc)
+    let mut cond_body = BTreeSet::new();
+    for b in [2u32, 3, 4, 6] {
+        cond_body.insert(BlockId(b));
+    }
+    let cond_loop_func = MirFunc {
+        name: "neg_p0_5_cond_and_breakif_licm".to_string(),
+        ssa_blake3: "d".repeat(64),
+        arity: 3,
+        num_vregs: 11,
+        vreg_classes: vec![RegClass::Gpr; 11],
+        entry_vregs: vec![VReg(0), VReg(1), VReg(2)], // v0=x, v1=count, v2=flag
+        ret_vreg: VReg(9),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const { dst: VReg(3), imm: 0 }, // iter
+                    MirInst::Const { dst: VReg(4), imm: 8 },
+                    MirInst::Const { dst: VReg(5), imm: 1 },
+                    MirInst::Const { dst: VReg(9), imm: 0 }, // acc
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(6),
+                    lhs: VReg(3),
+                    rhs: VReg(1),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(6),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(5)),
+                },
+                loop_depth: 1,
+            },
+            // bb2: BreakIf (if flag -> exit bb5 else bb3)
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(2),
+                    then_edge: BlockArgEdge::plain(BlockId(5)),
+                    else_edge: BlockArgEdge::plain(BlockId(3)),
+                },
+                loop_depth: 1,
+            },
+            // bb3: post-BreakIf block with pure op v7 = x * 8, plus IfNz branch to bb4
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Mul,
+                    dst: VReg(7),
+                    lhs: VReg(0),
+                    rhs: VReg(4),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(0),
+                    then_edge: BlockArgEdge::plain(BlockId(4)),
+                    else_edge: BlockArgEdge::plain(BlockId(6)),
+                },
+                loop_depth: 1,
+            },
+            // bb4: inside IfNz branch with pure op v8 = x + 1
+            MirBlock {
+                id: BlockId(4),
+                params: vec![],
+                insts: vec![
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(8),
+                        lhs: VReg(0),
+                        rhs: VReg(5),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(9),
+                        lhs: VReg(9),
+                        rhs: VReg(8),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(6))),
+                loop_depth: 1,
+            },
+            // bb5: exit
+            MirBlock {
+                id: BlockId(5),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Return { value: VReg(9) },
+                loop_depth: 0,
+            },
+            // bb6: latch
+            MirBlock {
+                id: BlockId(6),
+                params: vec![],
+                insts: vec![
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(9),
+                        lhs: VReg(9),
+                        rhs: VReg(7),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(3),
+                        lhs: VReg(3),
+                        rhs: VReg(5),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+        ],
+        loops: vec![MirLoopMeta {
+            ordinal: 0,
+            header_block: BlockId(1),
+            body_entry_block: BlockId(2),
+            latch_block: BlockId(6),
+            exit_block: BlockId(5),
+            iter_vreg: VReg(3),
+            count_vreg: VReg(1),
+            iter_slot: 3,
+            count_slot: 1,
+            body_blocks: cond_body,
+        }],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let (_cpost, cwit) = superoptimize_mir(&cond_loop_func, None).expect("superopt cond loop");
+    assert!(
+        !cwit
+            .steps
+            .iter()
+            .any(|s| matches!(s.rule, SuperoptRewriteRule::LicmHoist { .. })),
+        "LICM MUST NOT hoist from post-BreakIf (bb3) or inside-IfNz (bb4) blocks: {:?}",
+        cwit.steps
+    );
+
+    // (d) Positive control: when `count >= 1` IS proved by a dominating `facts.rs` fact,
+    //     a live-out invariant in a dominating body block DOES hoist!
+    let mut pos_body = BTreeSet::new();
+    pos_body.insert(BlockId(2));
+    let pos_func = MirFunc {
+        name: "pos_p0_5_licm_proven_nonempty".to_string(),
+        ssa_blake3: "e".repeat(64),
+        arity: 2,
+        num_vregs: 7,
+        vreg_classes: vec![RegClass::Gpr; 7],
+        entry_vregs: vec![VReg(0), VReg(1)], // v0=x, v1=count (pinned >= 1!)
+        ret_vreg: VReg(5),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const { dst: VReg(2), imm: 0 }, // iter
+                    MirInst::Const { dst: VReg(3), imm: 8 },
+                    MirInst::Const { dst: VReg(6), imm: 1 },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(4),
+                    lhs: VReg(2),
+                    rhs: VReg(1),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(4),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(3)),
+                },
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    MirInst::BinOp {
+                        op: MirBinOp::Mul,
+                        dst: VReg(5),
+                        lhs: VReg(0),
+                        rhs: VReg(3),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(2),
+                        lhs: VReg(2),
+                        rhs: VReg(6),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Return { value: VReg(5) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![MirLoopMeta {
+            ordinal: 0,
+            header_block: BlockId(1),
+            body_entry_block: BlockId(2),
+            latch_block: BlockId(2),
+            exit_block: BlockId(3),
+            iter_vreg: VReg(2),
+            count_vreg: VReg(1),
+            iter_slot: 2,
+            count_slot: 1,
+            body_blocks: pos_body,
+        }],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+    let mut pos_env = FactEnvironment::new(&pos_func);
+    pos_env
+        .add_fact(
+            &pos_func,
+            PinnedFact {
+                vreg: VReg(1),
+                kind: PinnedFactKind::Range { lo: 1, hi: 64 },
+                origin: GuardOrigin::EntryPrecondition { pre_index: 0 },
+                guard_block: BlockId::ENTRY,
+                valid_from_inst: 0,
+            },
+        )
+        .expect("add count >= 1 fact");
+    let (pos_post, pos_wit) = superoptimize_mir(&pos_func, Some(&pos_env)).expect("superopt pos");
+    assert!(
+        pos_wit.steps.iter().any(|s| {
+            matches!(s.rule, SuperoptRewriteRule::LicmHoist { .. }) && s.dst_vreg == Some(VReg(5))
+        }),
+        "with proved count >= 1, live-out invariant v5 SHOULD hoist to bb0"
+    );
+    let mut m1 = BTreeMap::new();
+    let mut m2 = BTreeMap::new();
+    assert_eq!(
+        eval_mir_func(&pos_func, &[11, 5], &mut m1, 10_000).expect("eval pre"),
+        eval_mir_func(&pos_post, &[11, 5], &mut m2, 10_000).expect("eval post")
+    );
+}
+
+/// P0-6a: AVX2 vectorizer pattern matcher MUST reject:
+/// - pre-loop side effects (`Store` / `BoundsCheck` / `Call`) in `bb0`,
+/// - non-zero `iter` initialization in `bb0`,
+/// - `BreakIf` / `CondBranch` / `Trap` in `body_blk.terminator`,
+/// - `iter = iter + 1` reordered BEFORE `off = iter * 8`,
+/// - in-body mutation of `count` / `dst` / `src`,
+/// - `exit_blk` redefining `count` before `Return(count)`,
+/// - non-`Ult` header comparison!
+#[test]
+fn neg_p0_6_avx2_vectorizer_rejects_preloop_side_effects_breakif_reordered_iter_and_arg_mutation() {
+    let base = build_vec_u64_loop_mir("clean_add", VectorLaneOp::AddU64);
+    assert!(detect_vectorizable_u64_loop(&base).is_some());
+
+    // 1. Pre-loop side effect (`Store`) in `bb0`.
+    let mut pre_store = base.clone();
+    pre_store.blocks[0].insts.push(MirInst::Store {
+        region: MirMemRegion::Ram,
+        width: MirWidth::U64,
+        endian: MirEndian::Little,
+        base: VReg(0),
+        idx: VReg(4),
+        val: VReg(3),
+    });
+    assert!(
+        detect_vectorizable_u64_loop(&pre_store).is_none(),
+        "pre-loop Store in bb0 MUST be rejected"
+    );
+
+    // 2. Pre-loop `BoundsCheck` in `bb0`.
+    let mut pre_bchk = base.clone();
+    pre_bchk.blocks[0].insts.push(MirInst::BoundsCheck {
+        value: VReg(4),
+        limit: VReg(3),
+        inclusive: false,
+        site_id: 1,
+    });
+    assert!(
+        detect_vectorizable_u64_loop(&pre_bchk).is_none(),
+        "pre-loop BoundsCheck in bb0 MUST be rejected"
+    );
+
+    // 3. `BreakIf` (`CondBranch`) in `body_blk.terminator`.
+    let mut breakif_body = base.clone();
+    breakif_body.blocks[2].terminator = MirTerminator::CondBranch {
+        cond: VReg(10),
+        then_edge: BlockArgEdge::plain(BlockId(3)),
+        else_edge: BlockArgEdge::plain(BlockId(1)),
+    };
+    assert!(
+        detect_vectorizable_u64_loop(&breakif_body).is_none(),
+        "BreakIf / CondBranch in body_blk MUST be rejected"
+    );
+
+    // 4. `iter = iter + 1` BEFORE `off = iter * 8`.
+    let mut reordered = base.clone();
+    let inc_const = reordered.blocks[2].insts.remove(6); // Const 1
+    let inc_add = reordered.blocks[2].insts.remove(6);   // iter = iter + 1
+    reordered.blocks[2].insts.insert(0, inc_const);
+    reordered.blocks[2].insts.insert(1, inc_add);
+    assert!(
+        detect_vectorizable_u64_loop(&reordered).is_none(),
+        "iter = iter + 1 before off = iter * 8 MUST be rejected"
+    );
+
+    // 5. In-body mutation of `count` (`VReg(3)`).
+    let mut mutate_count = base.clone();
+    mutate_count.blocks[2].insts.push(MirInst::Const {
+        dst: VReg(3),
+        imm: 0,
+    });
+    assert!(
+        detect_vectorizable_u64_loop(&mutate_count).is_none(),
+        "in-body mutation of count MUST be rejected"
+    );
+
+    // 6. `exit_blk` redefining `count` (`VReg(3)`) before `Return(VReg(3))`.
+    let mut exit_redef = base.clone();
+    exit_redef.blocks[3].insts.push(MirInst::Const {
+        dst: VReg(3),
+        imm: 999,
+    });
+    assert!(
+        detect_vectorizable_u64_loop(&exit_redef).is_none(),
+        "exit_blk redefining count MUST be rejected"
+    );
+
+    // 7. Header comparison changed from `Ult` to `Ule`.
+    let mut bad_hdr = base.clone();
+    bad_hdr.blocks[1].insts[0] = MirInst::BinOp {
+        op: MirBinOp::Ule,
+        dst: VReg(5),
+        lhs: VReg(4),
+        rhs: VReg(3),
+    };
+    assert!(
+        detect_vectorizable_u64_loop(&bad_hdr).is_none(),
+        "header Ule (instead of Ult) MUST be rejected"
+    );
+
+    // 8. Non-zero `iter` init in `bb0`.
+    let mut bad_init = base.clone();
+    bad_init.blocks[0].insts[0] = MirInst::Const {
+        dst: VReg(4),
+        imm: 1,
+    };
+    assert!(
+        detect_vectorizable_u64_loop(&bad_init).is_none(),
+        "non-zero iter init in bb0 MUST be rejected"
+    );
+}
+
+/// P1-8: `compile_mir_extended_scalar_superopt` MUST return `Err(SharedRaError::UnsupportedOp)`
+/// when `arity > 4` instead of panicking on OOB `reg_file.arg_regs[idx]`.
+#[test]
+fn neg_p1_8_extended_scalar_arity_gt_4_returns_err_instead_of_panic() {
+    let func = MirFunc {
+        name: "arity_5_ext_scalar".to_string(),
+        ssa_blake3: "f".repeat(64),
+        arity: 5,
+        num_vregs: 6,
+        vreg_classes: vec![RegClass::Gpr; 6],
+        entry_vregs: vec![VReg(0), VReg(1), VReg(2), VReg(3), VReg(4)],
+        ret_vreg: VReg(5),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![MirInst::BinOp {
+                op: MirBinOp::Add,
+                dst: VReg(5),
+                lhs: VReg(0),
+                rhs: VReg(4),
+            }],
+            terminator: MirTerminator::Return { value: VReg(5) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let err = compile_mir_extended_scalar_superopt(&func, RegAllocPolicy::OptimizedLeaf, None)
+        .expect_err("arity=5 MUST fail closed with UnsupportedOp, not panic");
+    assert!(
+        matches!(err, SharedRaError::UnsupportedOp { op: "arity", .. }),
+        "unexpected error variant: {err:?}"
     );
 }

@@ -21,7 +21,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use super::facts::{apply_fact_elisions, ElisionKind, ElisionReport, FactEnvironment};
+use super::facts::{
+    apply_fact_elisions, collect_single_def_const_sites, compute_elision_witness_blake3,
+    tight_range_for, ElisionKind, ElisionReport, FactEnvironment, GuardDominanceMap,
+    ELISION_WITNESS_SCHEMA,
+};
 use super::liveness::analyze_liveness;
 use super::mir::{
     BlockArgEdge, BlockId, MirBinOp, MirBlock, MirEndian, MirFunc, MirInst, MirLoopMeta,
@@ -460,7 +464,46 @@ pub fn compute_superopt_witness_blake3(w: &SuperoptRewriteWitness) -> String {
     h.finalize().to_hex().to_string()
 }
 
-/// Fail-closed integrity check for a [`SuperoptRewriteWitness`] against `(pre, post)` MIR.
+fn witness_err(detail: impl Into<String>) -> SharedRaError {
+    SharedRaError::ForgedFact {
+        detail: format!("{E_LOWRA_SUPEROPT_WITNESS_INVALID}: {}", detail.into()),
+    }
+}
+
+fn rule_stage(rule: &SuperoptRewriteRule) -> u8 {
+    match rule {
+        SuperoptRewriteRule::FactBoundsCheckElision { .. }
+        | SuperoptRewriteRule::FactDeadBranchElision { .. } => 1,
+        SuperoptRewriteRule::LicmHoist { .. } => 2,
+        SuperoptRewriteRule::StrengthReduceMulPow2 { .. }
+        | SuperoptRewriteRule::StrengthReduceUdivPow2 { .. }
+        | SuperoptRewriteRule::StrengthReduceUremPow2 { .. }
+        | SuperoptRewriteRule::AlgXorSelf
+        | SuperoptRewriteRule::AlgSubSelf
+        | SuperoptRewriteRule::AlgAndZero
+        | SuperoptRewriteRule::AlgOrZero
+        | SuperoptRewriteRule::AlgAddZero
+        | SuperoptRewriteRule::AlgSubZero
+        | SuperoptRewriteRule::AlgXorZero
+        | SuperoptRewriteRule::AlgAndAllOnes
+        | SuperoptRewriteRule::AlgAndSelf
+        | SuperoptRewriteRule::AlgOrSelf
+        | SuperoptRewriteRule::AlgMulOne
+        | SuperoptRewriteRule::AlgMulZero
+        | SuperoptRewriteRule::AlgUdivOne
+        | SuperoptRewriteRule::AlgUremOne
+        | SuperoptRewriteRule::AlgShiftZero
+        | SuperoptRewriteRule::AlgDoubleNeg
+        | SuperoptRewriteRule::AlgDoubleBitNot
+        | SuperoptRewriteRule::AlgDoubleBswap64
+        | SuperoptRewriteRule::AlgConstFold { .. }
+        | SuperoptRewriteRule::CopyPropagation => 3,
+        SuperoptRewriteRule::DeadPureInstElim => 4,
+    }
+}
+
+/// Fail-closed integrity check & step-by-step replay validator for a [`SuperoptRewriteWitness`]
+/// against `(pre, post)` MIR.
 pub fn verify_superopt_witness_integrity(
     pre: &MirFunc,
     post: &MirFunc,
@@ -483,80 +526,464 @@ pub fn verify_superopt_witness_integrity(
     } = witness;
 
     if *schema != SUPEROPT_WITNESS_SCHEMA {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!("{E_LOWRA_SUPEROPT_WITNESS_INVALID}: schema mismatch `{schema}`"),
-        });
+        return Err(witness_err(format!("schema mismatch `{schema}`")));
     }
     if *trust_role != "untrusted_compiler_data_only" || *execution_admitted {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: untrusted witness must have execution_admitted=false"
-            ),
-        });
+        return Err(witness_err(
+            "untrusted witness must have execution_admitted=false",
+        ));
+    }
+    if steps.len() > MAX_REWRITE_STEPS {
+        return Err(witness_err(format!(
+            "rewrite step count {} exceeds MAX_REWRITE_STEPS ({MAX_REWRITE_STEPS})",
+            steps.len()
+        )));
     }
     if *egraph_iterations > MAX_EGRAPH_ITERS * pre.blocks.len().max(1)
         || *egraph_nodes_peak > MAX_EGRAPH_NODES
     {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!("{E_LOWRA_SUPEROPT_WITNESS_INVALID}: e-graph budget exceeded"),
-        });
+        return Err(witness_err("e-graph budget exceeded"));
     }
     let expected_pre = compute_mir_blake3(pre);
     if *pre_mir_blake3 != expected_pre {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: pre_mir_blake3 mismatch (expected {expected_pre}, got {pre_mir_blake3})"
-            ),
-        });
+        return Err(witness_err(format!(
+            "pre_mir_blake3 mismatch (expected {expected_pre}, got {pre_mir_blake3})"
+        )));
     }
     let expected_post = compute_mir_blake3(post);
     if *post_mir_blake3 != expected_post {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: post_mir_blake3 mismatch (expected {expected_post}, got {post_mir_blake3})"
-            ),
-        });
+        return Err(witness_err(format!(
+            "post_mir_blake3 mismatch (expected {expected_post}, got {post_mir_blake3})"
+        )));
     }
     if *pre_active_insts != pre.active_inst_count() {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: pre_active_insts mismatch"
-            ),
-        });
+        return Err(witness_err("pre_active_insts mismatch"));
     }
     if *post_active_insts != post.active_inst_count() {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: post_active_insts mismatch"
-            ),
-        });
+        return Err(witness_err("post_active_insts mismatch"));
     }
-    if elision_report.execution_admitted {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: embedded elision_report forged execution_admitted=true"
-            ),
-        });
+    if pre.blocks.len() != post.blocks.len() {
+        return Err(witness_err(format!(
+            "block count mismatch between pre ({}) and post ({})",
+            pre.blocks.len(),
+            post.blocks.len()
+        )));
     }
-    for step in steps {
+
+    // Verify embedded `elision_report` integrity & dominance in `pre`.
+    if elision_report.schema != ELISION_WITNESS_SCHEMA
+        || elision_report.trust_role != "untrusted_compiler_data_only"
+        || elision_report.execution_admitted
+    {
+        return Err(witness_err(
+            "embedded elision_report has invalid schema, trust_role, or execution_admitted=true",
+        ));
+    }
+    let expected_elision_digest = compute_elision_witness_blake3(elision_report);
+    if elision_report.witness_blake3 != expected_elision_digest {
+        return Err(witness_err("embedded elision_report witness_blake3 mismatch"));
+    }
+    let pre_dom = GuardDominanceMap::compute(pre);
+    let mut counted_bchk = 0usize;
+    let mut counted_branch = 0usize;
+    for w in &elision_report.witnesses {
+        if w.block.index() >= pre.blocks.len()
+            || w.justifying_guard_block.index() >= pre.blocks.len()
+        {
+            return Err(witness_err("elision witness references out-of-range block"));
+        }
+        if !pre_dom.dominates(w.justifying_guard_block, w.block) {
+            return Err(witness_err(format!(
+                "elision witness guard {} does not dominate {}",
+                w.justifying_guard_block, w.block
+            )));
+        }
+        match w.kind {
+            ElisionKind::RedundantBoundsCheck => counted_bchk += 1,
+            ElisionKind::DeadBranchAlwaysTrue | ElisionKind::DeadBranchAlwaysFalse => {
+                counted_branch += 1
+            }
+        }
+    }
+    if counted_bchk != elision_report.bounds_checks_elided
+        || counted_branch != elision_report.dead_branches_elided
+    {
+        return Err(witness_err(
+            "elision_report counts do not match embedded witnesses",
+        ));
+    }
+
+    let expected_digest = compute_superopt_witness_blake3(witness);
+    if *witness_blake3 != expected_digest {
+        return Err(witness_err(format!(
+            "witness_blake3 mismatch (expected {expected_digest}, got {witness_blake3})"
+        )));
+    }
+
+    // Collect Stage-4 DCE sites so Stage-3 post-instruction verification can distinguish
+    // an instruction legitimately eliminated by Stage-4 DCE from a tampered post-MIR.
+    let dce_sites: BTreeSet<(BlockId, usize)> = steps
+        .iter()
+        .filter(|s| matches!(s.rule, SuperoptRewriteRule::DeadPureInstElim))
+        .map(|s| (s.block, s.inst_index as usize))
+        .collect();
+
+    // Replay Stage 1 (Facts) and Stage 2 (LICM) onto `cur`, then validate Stage 3 (E-Graph)
+    // against `(cur, post)` and Stage 4 (DCE) against `post`.
+    let mut cur = pre.clone();
+    let mut max_stage_seen: u8 = 0;
+    let mut stage1_idx: usize = 0;
+    let mut stage2_dom: Option<GuardDominanceMap> = None;
+    let mut stage2_preds: Option<Vec<Vec<BlockId>>> = None;
+    let mut stage2_const_sites: Option<BTreeMap<VReg, (BlockId, u32, u64)>> = None;
+    let mut stage3_expansions: BTreeMap<BlockId, usize> = BTreeMap::new();
+    let complete_log = steps.len() < MAX_REWRITE_STEPS;
+
+    for (step_ord, step) in steps.iter().enumerate() {
+        let stg = rule_stage(&step.rule);
+        if stg < max_stage_seen {
+            return Err(witness_err(format!(
+                "step #{step_ord} violates monotonic stage order (stage {stg} after {max_stage_seen})"
+            )));
+        }
+        max_stage_seen = stg;
+
+        if step.block.index() >= cur.blocks.len() {
+            return Err(witness_err(format!(
+                "step #{step_ord} block {} out of range",
+                step.block
+            )));
+        }
+
         match step.rule {
-            SuperoptRewriteRule::StrengthReduceMulPow2 { shift }
-            | SuperoptRewriteRule::StrengthReduceUdivPow2 { shift } => {
+            SuperoptRewriteRule::FactBoundsCheckElision {
+                site_id,
+                justifying_guard_block,
+            } => {
+                let Some(ew) = elision_report.witnesses.get(stage1_idx) else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactBoundsCheckElision missing matching elision_report witness"
+                    )));
+                };
+                stage1_idx += 1;
+                if ew.kind != ElisionKind::RedundantBoundsCheck
+                    || ew.block != step.block
+                    || ew.inst_index != step.inst_index
+                    || ew.justifying_guard_block != justifying_guard_block
+                    || step.dst_vreg != Some(ew.subject_vreg)
+                {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactBoundsCheckElision mismatches elision_report witness"
+                    )));
+                }
+                let idx = step.inst_index as usize;
+                let (value, pre_site_id) = match cur.blocks[step.block.index()].insts.get(idx) {
+                    Some(MirInst::BoundsCheck {
+                        value,
+                        limit: _,
+                        inclusive: _,
+                        site_id: pre_site_id,
+                    }) => (*value, *pre_site_id),
+                    _ => {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} FactBoundsCheckElision target {}:inst {idx} is not BoundsCheck",
+                            step.block
+                        )));
+                    }
+                };
+                if pre_site_id != site_id || value != ew.subject_vreg {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactBoundsCheckElision site_id/value mismatch (expected site_id={pre_site_id}, got {site_id})"
+                    )));
+                }
+                cur.blocks[step.block.index()].insts[idx] = MirInst::Nop;
+            }
+            SuperoptRewriteRule::FactDeadBranchElision {
+                taken_branch,
+                justifying_guard_block,
+            } => {
+                let Some(ew) = elision_report.witnesses.get(stage1_idx) else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactDeadBranchElision missing matching elision_report witness"
+                    )));
+                };
+                stage1_idx += 1;
+                let expected_kind = if taken_branch {
+                    ElisionKind::DeadBranchAlwaysTrue
+                } else {
+                    ElisionKind::DeadBranchAlwaysFalse
+                };
+                if ew.kind != expected_kind
+                    || ew.block != step.block
+                    || ew.inst_index != step.inst_index
+                    || ew.justifying_guard_block != justifying_guard_block
+                    || step.dst_vreg != Some(ew.subject_vreg)
+                {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactDeadBranchElision mismatches elision_report witness"
+                    )));
+                }
+                let term = cur.blocks[step.block.index()].terminator.clone();
+                let MirTerminator::CondBranch {
+                    cond: _,
+                    then_edge,
+                    else_edge,
+                } = term
+                else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactDeadBranchElision target {} is not CondBranch",
+                        step.block
+                    )));
+                };
+                if step.inst_index != cur.blocks[step.block.index()].insts.len() as u32 {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} FactDeadBranchElision inst_index does not match terminator position"
+                    )));
+                }
+                let chosen = if taken_branch { then_edge } else { else_edge };
+                cur.blocks[step.block.index()].terminator = MirTerminator::Jump(chosen);
+            }
+            SuperoptRewriteRule::LicmHoist {
+                loop_ordinal,
+                from_block,
+                to_preheader,
+            } => {
+                if step.block != from_block || to_preheader.index() >= cur.blocks.len() {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist invalid block/preheader"
+                    )));
+                }
+                let dom = stage2_dom.get_or_insert_with(|| GuardDominanceMap::compute(&cur));
+                let preds = stage2_preds.get_or_insert_with(|| cur.cfg_edges().1);
+                let const_sites = stage2_const_sites
+                    .get_or_insert_with(|| collect_single_def_const_sites(&cur, dom));
+
+                let Some(lp) = cur.loops.iter().find(|l| l.ordinal == loop_ordinal).cloned() else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist references unknown loop_ordinal {loop_ordinal}"
+                    )));
+                };
+                if !lp.body_blocks.contains(&from_block) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist from_block {from_block} not in loop {loop_ordinal}"
+                    )));
+                }
+                let mut loop_blocks = lp.body_blocks.clone();
+                loop_blocks.insert(lp.header_block);
+                let outside_preds: Vec<BlockId> = preds[lp.header_block.index()]
+                    .iter()
+                    .copied()
+                    .filter(|p| !loop_blocks.contains(p))
+                    .collect();
+                if outside_preds.len() != 1 || outside_preds[0] != to_preheader {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist to_preheader {to_preheader} is not unique outside pred of {}",
+                        lp.header_block
+                    )));
+                }
+                if !matches!(
+                    &cur.blocks[to_preheader.index()].terminator,
+                    MirTerminator::Jump(edge) if edge.target == lp.header_block && edge.args.is_empty()
+                ) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist preheader {to_preheader} does not unconditionally jump to {}",
+                        lp.header_block
+                    )));
+                }
+                // Verify `from_block` dominates latch & all body exits.
+                if !dom.dominates(from_block, lp.latch_block) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist from_block {from_block} does not dominate latch {}",
+                        lp.latch_block
+                    )));
+                }
+                for &bb in &lp.body_blocks {
+                    let term = &cur.blocks[bb.index()].terminator;
+                    let exits_or_back = matches!(
+                        term,
+                        MirTerminator::Return { .. } | MirTerminator::Trap { .. }
+                    ) || term
+                        .successors()
+                        .iter()
+                        .any(|s| !loop_blocks.contains(s) || *s == lp.header_block);
+                    if exits_or_back && !dom.dominates(from_block, bb) {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} LicmHoist from_block {from_block} does not dominate exiting/latch block {bb}"
+                        )));
+                    }
+                }
+                let idx = step.inst_index as usize;
+                let Some(inst) = cur.blocks[from_block.index()].insts.get(idx).cloned() else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist inst_index {idx} out of bounds in {from_block}"
+                    )));
+                };
+                if inst.def() != step.dst_vreg || step.dst_vreg.is_none() {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist dst_vreg mismatch"
+                    )));
+                }
+                if step.before_summary != summarize_inst(&inst) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist before_summary mismatch"
+                    )));
+                }
+                let pure_ok = match &inst {
+                    MirInst::Const { .. } | MirInst::Copy { .. } | MirInst::UnaryOp { .. } => true,
+                    MirInst::BinOp { op, rhs, .. } => {
+                        op.is_total_pure()
+                            || const_sites
+                                .get(rhs)
+                                .is_some_and(|&(db, _, v)| v != 0 && dom.dominates(db, to_preheader))
+                    }
+                    MirInst::Nop
+                    | MirInst::Load { .. }
+                    | MirInst::Store { .. }
+                    | MirInst::BoundsCheck { .. }
+                    | MirInst::Call { .. } => false,
+                };
+                if !pure_ok {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} LicmHoist hoisted impure/trapping instruction"
+                    )));
+                }
+                // Replay hoist on `cur`!
+                cur.blocks[to_preheader.index()].insts.push(inst);
+                cur.blocks[from_block.index()].insts[idx] = MirInst::Nop;
+            }
+            SuperoptRewriteRule::StrengthReduceMulPow2 { shift } => {
                 if shift == 0 || shift >= 64 {
-                    return Err(SharedRaError::ForgedFact {
-                        detail: format!(
-                            "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: invalid shift amount {shift} (must be 1..=63)"
-                        ),
-                    });
+                    return Err(witness_err(format!(
+                        "invalid shift amount {shift} (must be 1..=63)"
+                    )));
+                }
+                let pre_inst = cur.blocks[step.block.index()]
+                    .insts
+                    .get(step.inst_index as usize)
+                    .ok_or_else(|| witness_err(format!("step #{step_ord} inst_index OOB")))?;
+                let MirInst::BinOp {
+                    op: MirBinOp::Mul,
+                    dst,
+                    ..
+                } = *pre_inst
+                else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} StrengthReduceMulPow2 target is not BinOp::Mul"
+                    )));
+                };
+                if step.dst_vreg != Some(dst) || step.before_summary != summarize_inst(pre_inst) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} StrengthReduceMulPow2 dst/summary mismatch"
+                    )));
+                }
+                if complete_log {
+                    let off = stage3_expansions.entry(step.block).or_insert(0);
+                    let post_idx = step.inst_index as usize + *off;
+                    *off += 1;
+                    let p0 = post.blocks[step.block.index()].insts.get(post_idx);
+                    let p1 = post.blocks[step.block.index()].insts.get(post_idx + 1);
+                    let ok0 = matches!(p0, Some(MirInst::Const { imm, .. }) if *imm == u64::from(shift))
+                        || (matches!(p0, Some(MirInst::Nop))
+                            && dce_sites.contains(&(step.block, post_idx)));
+                    let ok1 = matches!(p1, Some(MirInst::BinOp { op: MirBinOp::Shl, dst: d, .. }) if *d == dst)
+                        || (matches!(p1, Some(MirInst::Nop))
+                            && dce_sites.contains(&(step.block, post_idx + 1)));
+                    if !ok0 || !ok1 {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} StrengthReduceMulPow2 post-MIR mismatch at {}:inst {post_idx}",
+                            step.block
+                        )));
+                    }
+                }
+            }
+            SuperoptRewriteRule::StrengthReduceUdivPow2 { shift } => {
+                if shift == 0 || shift >= 64 {
+                    return Err(witness_err(format!(
+                        "invalid shift amount {shift} (must be 1..=63)"
+                    )));
+                }
+                let pre_inst = cur.blocks[step.block.index()]
+                    .insts
+                    .get(step.inst_index as usize)
+                    .ok_or_else(|| witness_err(format!("step #{step_ord} inst_index OOB")))?;
+                let MirInst::BinOp {
+                    op: MirBinOp::Udiv,
+                    dst,
+                    ..
+                } = *pre_inst
+                else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} StrengthReduceUdivPow2 target is not BinOp::Udiv"
+                    )));
+                };
+                if step.dst_vreg != Some(dst) || step.before_summary != summarize_inst(pre_inst) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} StrengthReduceUdivPow2 dst/summary mismatch"
+                    )));
+                }
+                if complete_log {
+                    let off = stage3_expansions.entry(step.block).or_insert(0);
+                    let post_idx = step.inst_index as usize + *off;
+                    *off += 1;
+                    let p0 = post.blocks[step.block.index()].insts.get(post_idx);
+                    let p1 = post.blocks[step.block.index()].insts.get(post_idx + 1);
+                    let ok0 = matches!(p0, Some(MirInst::Const { imm, .. }) if *imm == u64::from(shift))
+                        || (matches!(p0, Some(MirInst::Nop))
+                            && dce_sites.contains(&(step.block, post_idx)));
+                    let ok1 = matches!(p1, Some(MirInst::BinOp { op: MirBinOp::Shr, dst: d, .. }) if *d == dst)
+                        || (matches!(p1, Some(MirInst::Nop))
+                            && dce_sites.contains(&(step.block, post_idx + 1)));
+                    if !ok0 || !ok1 {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} StrengthReduceUdivPow2 post-MIR mismatch at {}:inst {post_idx}",
+                            step.block
+                        )));
+                    }
                 }
             }
             SuperoptRewriteRule::StrengthReduceUremPow2 { mask } => {
                 if mask == 0 || mask == u64::MAX || !(mask + 1).is_power_of_two() {
-                    return Err(SharedRaError::ForgedFact {
-                        detail: format!(
-                            "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: invalid urem mask {mask:#x} (mask+1 must be pow2 >= 2)"
-                        ),
-                    });
+                    return Err(witness_err(format!(
+                        "invalid urem mask {mask:#x} (mask+1 must be pow2 >= 2)"
+                    )));
+                }
+                let pre_inst = cur.blocks[step.block.index()]
+                    .insts
+                    .get(step.inst_index as usize)
+                    .ok_or_else(|| witness_err(format!("step #{step_ord} inst_index OOB")))?;
+                let MirInst::BinOp {
+                    op: MirBinOp::Urem,
+                    dst,
+                    ..
+                } = *pre_inst
+                else {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} StrengthReduceUremPow2 target is not BinOp::Urem"
+                    )));
+                };
+                if step.dst_vreg != Some(dst) || step.before_summary != summarize_inst(pre_inst) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} StrengthReduceUremPow2 dst/summary mismatch"
+                    )));
+                }
+                if complete_log {
+                    let off = stage3_expansions.entry(step.block).or_insert(0);
+                    let post_idx = step.inst_index as usize + *off;
+                    *off += 1;
+                    let p0 = post.blocks[step.block.index()].insts.get(post_idx);
+                    let p1 = post.blocks[step.block.index()].insts.get(post_idx + 1);
+                    let ok0 = matches!(p0, Some(MirInst::Const { imm, .. }) if *imm == mask)
+                        || (matches!(p0, Some(MirInst::Nop))
+                            && dce_sites.contains(&(step.block, post_idx)));
+                    let ok1 = matches!(p1, Some(MirInst::BinOp { op: MirBinOp::Band, dst: d, .. }) if *d == dst)
+                        || (matches!(p1, Some(MirInst::Nop))
+                            && dce_sites.contains(&(step.block, post_idx + 1)));
+                    if !ok0 || !ok1 {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} StrengthReduceUremPow2 post-MIR mismatch at {}:inst {post_idx}",
+                            step.block
+                        )));
+                    }
                 }
             }
             SuperoptRewriteRule::AlgXorSelf
@@ -577,32 +1004,157 @@ pub fn verify_superopt_witness_integrity(
             | SuperoptRewriteRule::AlgDoubleNeg
             | SuperoptRewriteRule::AlgDoubleBitNot
             | SuperoptRewriteRule::AlgDoubleBswap64
-            | SuperoptRewriteRule::AlgConstFold { value: _ }
-            | SuperoptRewriteRule::CopyPropagation
-            | SuperoptRewriteRule::LicmHoist {
-                loop_ordinal: _,
-                from_block: _,
-                to_preheader: _,
+            | SuperoptRewriteRule::AlgConstFold { .. }
+            | SuperoptRewriteRule::CopyPropagation => {
+                let pre_inst = cur.blocks[step.block.index()]
+                    .insts
+                    .get(step.inst_index as usize)
+                    .ok_or_else(|| witness_err(format!("step #{step_ord} inst_index OOB")))?;
+                if step.dst_vreg != pre_inst.def() || step.before_summary != summarize_inst(pre_inst)
+                {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} {:?} dst_vreg or before_summary mismatch",
+                        step.rule
+                    )));
+                }
+                let op_matches = match (&step.rule, pre_inst) {
+                    (SuperoptRewriteRule::AlgXorSelf, MirInst::BinOp { op: MirBinOp::Bxor, .. })
+                    | (SuperoptRewriteRule::AlgSubSelf, MirInst::BinOp { op: MirBinOp::Sub, .. })
+                    | (SuperoptRewriteRule::AlgAndZero, MirInst::BinOp { op: MirBinOp::Band, .. })
+                    | (SuperoptRewriteRule::AlgOrZero, MirInst::BinOp { op: MirBinOp::Bor, .. })
+                    | (SuperoptRewriteRule::AlgAddZero, MirInst::BinOp { op: MirBinOp::Add, .. })
+                    | (SuperoptRewriteRule::AlgSubZero, MirInst::BinOp { op: MirBinOp::Sub, .. })
+                    | (SuperoptRewriteRule::AlgXorZero, MirInst::BinOp { op: MirBinOp::Bxor, .. })
+                    | (
+                        SuperoptRewriteRule::AlgAndAllOnes,
+                        MirInst::BinOp { op: MirBinOp::Band, .. },
+                    )
+                    | (SuperoptRewriteRule::AlgAndSelf, MirInst::BinOp { op: MirBinOp::Band, .. })
+                    | (SuperoptRewriteRule::AlgOrSelf, MirInst::BinOp { op: MirBinOp::Bor, .. })
+                    | (SuperoptRewriteRule::AlgMulOne, MirInst::BinOp { op: MirBinOp::Mul, .. })
+                    | (SuperoptRewriteRule::AlgMulZero, MirInst::BinOp { op: MirBinOp::Mul, .. })
+                    | (SuperoptRewriteRule::AlgUdivOne, MirInst::BinOp { op: MirBinOp::Udiv, .. })
+                    | (SuperoptRewriteRule::AlgUremOne, MirInst::BinOp { op: MirBinOp::Urem, .. })
+                    | (
+                        SuperoptRewriteRule::AlgShiftZero,
+                        MirInst::BinOp {
+                            op: MirBinOp::Shl | MirBinOp::Shr | MirBinOp::Rol,
+                            ..
+                        },
+                    )
+                    | (
+                        SuperoptRewriteRule::AlgDoubleNeg,
+                        MirInst::UnaryOp { op: MirUnaryOp::Neg, .. }
+                        | MirInst::BinOp { op: MirBinOp::Sub, .. },
+                    )
+                    | (
+                        SuperoptRewriteRule::AlgDoubleBitNot,
+                        MirInst::UnaryOp { op: MirUnaryOp::BitNot, .. }
+                        | MirInst::BinOp { op: MirBinOp::Bxor, .. },
+                    )
+                    | (
+                        SuperoptRewriteRule::AlgDoubleBswap64,
+                        MirInst::UnaryOp { op: MirUnaryOp::Bswap64, .. },
+                    )
+                    | (
+                        SuperoptRewriteRule::AlgConstFold { .. },
+                        MirInst::BinOp { .. } | MirInst::UnaryOp { .. } | MirInst::Copy { .. },
+                    ) => true,
+                    (SuperoptRewriteRule::CopyPropagation, inst) => {
+                        !matches!(inst, MirInst::Nop | MirInst::Const { .. })
+                    }
+                    _ => false,
+                };
+                if !op_matches {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} rule {:?} incompatible with pre-MIR instruction `{}`",
+                        step.rule,
+                        summarize_inst(pre_inst)
+                    )));
+                }
+                if complete_log {
+                    let off = stage3_expansions.get(&step.block).copied().unwrap_or(0);
+                    let post_idx = step.inst_index as usize + off;
+                    let Some(post_inst) = post.blocks[step.block.index()].insts.get(post_idx) else {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} mapped post_idx {post_idx} OOB in {}",
+                            step.block
+                        )));
+                    };
+                    let dce_nop = matches!(post_inst, MirInst::Nop)
+                        && dce_sites.contains(&(step.block, post_idx));
+                    let post_ok = match &step.rule {
+                        SuperoptRewriteRule::AlgXorSelf
+                        | SuperoptRewriteRule::AlgSubSelf
+                        | SuperoptRewriteRule::AlgAndZero
+                        | SuperoptRewriteRule::AlgMulZero
+                        | SuperoptRewriteRule::AlgUremOne => {
+                            dce_nop
+                                || matches!(post_inst, MirInst::Const { dst, imm: 0 } if Some(*dst) == step.dst_vreg)
+                        }
+                        SuperoptRewriteRule::AlgConstFold { value } => {
+                            dce_nop
+                                || matches!(post_inst, MirInst::Const { dst, imm } if Some(*dst) == step.dst_vreg && *imm == *value)
+                        }
+                        SuperoptRewriteRule::AlgOrZero
+                        | SuperoptRewriteRule::AlgAddZero
+                        | SuperoptRewriteRule::AlgSubZero
+                        | SuperoptRewriteRule::AlgXorZero
+                        | SuperoptRewriteRule::AlgAndAllOnes
+                        | SuperoptRewriteRule::AlgAndSelf
+                        | SuperoptRewriteRule::AlgOrSelf
+                        | SuperoptRewriteRule::AlgMulOne
+                        | SuperoptRewriteRule::AlgUdivOne
+                        | SuperoptRewriteRule::AlgShiftZero
+                        | SuperoptRewriteRule::AlgDoubleNeg
+                        | SuperoptRewriteRule::AlgDoubleBitNot
+                        | SuperoptRewriteRule::AlgDoubleBswap64 => {
+                            matches!(post_inst, MirInst::Nop)
+                                || matches!(post_inst, MirInst::Copy { dst, .. } if Some(*dst) == step.dst_vreg)
+                        }
+                        SuperoptRewriteRule::CopyPropagation => {
+                            dce_nop
+                                || matches!(post_inst, MirInst::Nop)
+                                || post_inst.def() == step.dst_vreg
+                        }
+                        _ => true,
+                    };
+                    if !post_ok {
+                        return Err(witness_err(format!(
+                            "step #{step_ord} {:?} inconsistent with post-MIR `{}` at {}:inst {post_idx}",
+                            step.rule,
+                            summarize_inst(post_inst),
+                            step.block
+                        )));
+                    }
+                }
             }
-            | SuperoptRewriteRule::FactDeadBranchElision {
-                taken_branch: _,
-                justifying_guard_block: _,
+            SuperoptRewriteRule::DeadPureInstElim => {
+                if step.dst_vreg.is_none() || step.after_summary != "nop" {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} DeadPureInstElim missing dst_vreg or after_summary != nop"
+                    )));
+                }
+                let post_inst = post.blocks[step.block.index()]
+                    .insts
+                    .get(step.inst_index as usize);
+                if !matches!(post_inst, Some(MirInst::Nop)) {
+                    return Err(witness_err(format!(
+                        "step #{step_ord} DeadPureInstElim target {}:inst {} is not Nop in post-MIR",
+                        step.block, step.inst_index
+                    )));
+                }
             }
-            | SuperoptRewriteRule::FactBoundsCheckElision {
-                site_id: _,
-                justifying_guard_block: _,
-            }
-            | SuperoptRewriteRule::DeadPureInstElim => {}
         }
     }
-    let expected_digest = compute_superopt_witness_blake3(witness);
-    if *witness_blake3 != expected_digest {
-        return Err(SharedRaError::ForgedFact {
-            detail: format!(
-                "{E_LOWRA_SUPEROPT_WITNESS_INVALID}: witness_blake3 mismatch (expected {expected_digest}, got {witness_blake3})"
-            ),
-        });
+
+    if complete_log && stage1_idx != elision_report.witnesses.len() {
+        return Err(witness_err(format!(
+            "Stage-1 step count ({stage1_idx}) != elision_report.witnesses.len() ({})",
+            elision_report.witnesses.len()
+        )));
     }
+
     post.validate()?;
     Ok(())
 }
@@ -1016,47 +1568,187 @@ fn alloc_fresh_vreg(func: &mut MirFunc) -> Result<VReg, SharedRaError> {
     Ok(v)
 }
 
-/// Collect single-def global constants across the function (identical discipline to `facts.rs`).
-fn collect_global_consts(func: &MirFunc) -> BTreeMap<VReg, u64> {
-    let mut def_counts: BTreeMap<VReg, usize> = BTreeMap::new();
-    let mut const_vals: BTreeMap<VReg, u64> = BTreeMap::new();
-    for &v in &func.entry_vregs {
-        *def_counts.entry(v).or_insert(0) += 1;
+/// Check whether `lp` is provably guaranteed to execute at least 1 iteration upon entering
+/// `lp.header_block` from `preheader` (i.e. `iter == 0` and `count >= 1`, with header testing
+/// `Ult(iter, count)` branching to `lp.body_entry_block`).
+fn is_loop_guaranteed_nonempty(
+    func: &MirFunc,
+    lp: &MirLoopMeta,
+    preheader: BlockId,
+    orig_preheader_len: u32,
+    dom_map: &GuardDominanceMap,
+    const_sites: &BTreeMap<VReg, (BlockId, u32, u64)>,
+    facts_env: Option<&FactEnvironment>,
+) -> bool {
+    // 1. Header must branch to `lp.body_entry_block` on a live non-self-overwriting `Ult(iter, count)`.
+    let hdr_blk = &func.blocks[lp.header_block.index()];
+    let MirTerminator::CondBranch {
+        cond,
+        then_edge,
+        else_edge,
+    } = &hdr_blk.terminator
+    else {
+        return false;
+    };
+    if then_edge.target != lp.body_entry_block || then_edge.target == else_edge.target {
+        return false;
     }
-    for blk in &func.blocks {
-        for &p in &blk.params {
-            *def_counts.entry(p).or_insert(0) += 1;
-        }
-        for inst in &blk.insts {
-            if let Some(d) = inst.def() {
-                *def_counts.entry(d).or_insert(0) += 1;
-                if let MirInst::Const { imm, .. } = inst {
-                    const_vals.insert(d, *imm);
+    let cmp_ok = hdr_blk
+        .insts
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(idx, inst)| {
+            if inst.def() == Some(*cond) {
+                match *inst {
+                    MirInst::BinOp {
+                        op: MirBinOp::Ult,
+                        dst,
+                        lhs,
+                        rhs,
+                    } if dst == *cond
+                        && lhs == lp.iter_vreg
+                        && rhs == lp.count_vreg
+                        && dst != lhs
+                        && dst != rhs =>
+                    {
+                        let clobbered = hdr_blk.insts[idx + 1..]
+                            .iter()
+                            .any(|i| i.def() == Some(lhs) || i.def() == Some(rhs));
+                        Some(!clobbered)
+                    }
+                    _ => Some(false),
                 }
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false);
+    if !cmp_ok {
+        return false;
+    }
+
+    // 2. `lp.iter_vreg` must be provably 0 at the end of `preheader`.
+    let pre_blk = &func.blocks[preheader.index()];
+    let iter_is_zero = match pre_blk
+        .insts
+        .iter()
+        .rev()
+        .find(|i| i.def() == Some(lp.iter_vreg))
+    {
+        Some(MirInst::Const { imm: 0, .. }) => true,
+        Some(_) => false,
+        None => {
+            const_sites
+                .get(&lp.iter_vreg)
+                .is_some_and(|&(db, _, v)| v == 0 && dom_map.strictly_dominates(db, preheader))
+                || facts_env.is_some_and(|env| {
+                    let (lo, hi, _) = tight_range_for(env, lp.iter_vreg, preheader, orig_preheader_len);
+                    lo == 0 && hi == 0
+                })
+        }
+    };
+    if !iter_is_zero {
+        return false;
+    }
+
+    // 3. `lp.count_vreg` must be provably `>= 1` at the end of `preheader` (either via a
+    //    dominating constant `>= 1` or via a dominating `facts.rs` `Range { lo >= 1 }` / `NonZero`).
+    let count_is_pos = const_sites
+        .get(&lp.count_vreg)
+        .is_some_and(|&(db, _, v)| v >= 1 && dom_map.dominates(db, preheader))
+        || facts_env.is_some_and(|env| {
+            let (lo, _, _) = tight_range_for(env, lp.count_vreg, preheader, orig_preheader_len);
+            lo >= 1
+        });
+    count_is_pos
+}
+
+/// Check that every use of `dst` within `lp.header_block ∪ lp.body_blocks` is strictly dominated
+/// by `(def_blk, def_inst_idx)` (preventing hoisting an instruction whose `dst` is read earlier
+/// on iteration 0 inside the loop).
+fn all_in_loop_uses_dominated(
+    func: &MirFunc,
+    lp: &MirLoopMeta,
+    dom_map: &GuardDominanceMap,
+    def_blk: BlockId,
+    def_inst_idx: usize,
+    dst: VReg,
+) -> bool {
+    let mut uses = Vec::new();
+    // Never allow reads of `dst` in `header_block`.
+    let hdr = &func.blocks[lp.header_block.index()];
+    for inst in &hdr.insts {
+        uses.clear();
+        inst.uses(&mut uses);
+        if uses.contains(&dst) {
+            return false;
+        }
+    }
+    uses.clear();
+    hdr.terminator.uses(&mut uses);
+    if uses.contains(&dst) {
+        return false;
+    }
+
+    for &bb in &lp.body_blocks {
+        let blk = &func.blocks[bb.index()];
+        if bb == def_blk {
+            for inst in &blk.insts[..def_inst_idx] {
+                uses.clear();
+                inst.uses(&mut uses);
+                if uses.contains(&dst) {
+                    return false;
+                }
+            }
+        } else {
+            let mut used_in_bb = false;
+            for inst in &blk.insts {
+                uses.clear();
+                inst.uses(&mut uses);
+                if uses.contains(&dst) {
+                    used_in_bb = true;
+                    break;
+                }
+            }
+            if !used_in_bb {
+                uses.clear();
+                blk.terminator.uses(&mut uses);
+                if uses.contains(&dst) {
+                    used_in_bb = true;
+                }
+            }
+            if used_in_bb && !dom_map.strictly_dominates(def_blk, bb) {
+                return false;
             }
         }
     }
-    let mut out = BTreeMap::new();
-    for (v, c) in const_vals {
-        if def_counts.get(&v).copied().unwrap_or(0) == 1 {
-            out.insert(v, c);
-        }
-    }
-    out
+    true
 }
 
 /// Hoist strictly pure, non-trapping, loop-invariant instructions out of structured `ForLoop`
 /// bodies into a unique dominating preheader block (`LicmHoist`).
-fn run_licm(func: &mut MirFunc, steps: &mut Vec<SuperoptRewriteStep>) {
+///
+/// Soundness invariants (matching `NobleNativeRefineExt3.lean`):
+/// 1. `bid` MUST dominate `lp.latch_block` AND every loop-exiting / back-edge block inside
+///    `lp.body_blocks` (never hoist out of `IfNz` branches or after `BreakIf`!).
+/// 2. Either `dst` is provably dead on the 0-trip exit path (never live-in to `header_block`
+///    or any non-body successor of `header_block`) OR `count > 0` is proved at `preheader`
+///    by a dominating `facts.rs` fact (`Range { lo >= 1 }`) / dominating non-zero constant!
+fn run_licm(
+    func: &mut MirFunc,
+    facts_env: Option<&FactEnvironment>,
+    steps: &mut Vec<SuperoptRewriteStep>,
+) {
     if func.loops.is_empty() {
         return;
     }
+    let dom_map = GuardDominanceMap::compute(func);
     let (_, preds) = func.cfg_edges();
-    let global_consts = collect_global_consts(func);
+    let const_sites = collect_single_def_const_sites(func, &dom_map);
 
     // Count total definitions per vreg across the entire function; we ONLY hoist defs of
-    // single-def vregs (excluding entry params) so hoisting can NEVER clobber a value live
-    // on a zero-trip path bypassing the loop!
+    // single-def vregs (excluding entry params).
     let mut total_defs: BTreeMap<VReg, usize> = BTreeMap::new();
     let mut entry_set: BTreeSet<VReg> = BTreeSet::new();
     for &v in &func.entry_vregs {
@@ -1089,6 +1781,9 @@ fn run_licm(func: &mut MirFunc, steps: &mut Vec<SuperoptRewriteStep>) {
             continue;
         }
         let preheader = outside_preds[0];
+        if !dom_map.dominates(preheader, lp.header_block) {
+            continue;
+        }
         let valid_preheader = matches!(
             &func.blocks[preheader.index()].terminator,
             MirTerminator::Jump(edge) if edge.target == lp.header_block && edge.args.is_empty()
@@ -1096,6 +1791,42 @@ fn run_licm(func: &mut MirFunc, steps: &mut Vec<SuperoptRewriteStep>) {
         if !valid_preheader {
             continue;
         }
+        let orig_preheader_len = func.blocks[preheader.index()].insts.len() as u32;
+
+        // Collect all targets inside `lp.body_blocks` that every hoisted block MUST dominate:
+        // `lp.latch_block`, any block with a back-edge to `lp.header_block`, and any block
+        // that exits the loop (`BreakIf` / `Return` / `Trap`).
+        let mut must_dom_targets: Vec<BlockId> = vec![lp.latch_block];
+        for &bb in &lp.body_blocks {
+            let term = &func.blocks[bb.index()].terminator;
+            let exits_or_back = matches!(
+                term,
+                MirTerminator::Return { .. } | MirTerminator::Trap { .. }
+            ) || term
+                .successors()
+                .iter()
+                .any(|s| !loop_blocks.contains(s) || *s == lp.header_block);
+            if exits_or_back && !must_dom_targets.contains(&bb) {
+                must_dom_targets.push(bb);
+            }
+        }
+
+        let liveness = analyze_liveness(func);
+        let non_body_hdr_succs: Vec<BlockId> = func.blocks[lp.header_block.index()]
+            .terminator
+            .successors()
+            .into_iter()
+            .filter(|s| !lp.body_blocks.contains(s))
+            .collect();
+        let loop_nonempty = is_loop_guaranteed_nonempty(
+            func,
+            lp,
+            preheader,
+            orig_preheader_len,
+            &dom_map,
+            &const_sites,
+            facts_env,
+        );
 
         // Compute all vregs written anywhere in the loop; iteratively peel off hoistable defs.
         let mut loop_written: BTreeSet<VReg> = BTreeSet::new();
@@ -1117,6 +1848,13 @@ fn run_licm(func: &mut MirFunc, steps: &mut Vec<SuperoptRewriteStep>) {
             hoisted_any = false;
             let ordered_body: Vec<BlockId> = lp.body_blocks.iter().copied().collect();
             for bid in ordered_body {
+                // Condition (a): `bid` must be dominated by `header_block` AND dominate
+                // `latch_block` plus every exiting/back-edge block in `lp.body_blocks`!
+                if !dom_map.dominates(lp.header_block, bid)
+                    || !must_dom_targets.iter().all(|&t| dom_map.dominates(bid, t))
+                {
+                    continue;
+                }
                 let n_insts = func.blocks[bid.index()].insts.len();
                 for inst_idx in 0..n_insts {
                     let inst = func.blocks[bid.index()].insts[inst_idx].clone();
@@ -1130,14 +1868,16 @@ fn run_licm(func: &mut MirFunc, steps: &mut Vec<SuperoptRewriteStep>) {
                     {
                         continue;
                     }
-                    // Must be strictly pure and non-trapping.
+                    // Must be strictly pure and non-trapping at `preheader`.
                     let is_pure_hoistable = match &inst {
                         MirInst::Const { .. }
                         | MirInst::Copy { .. }
                         | MirInst::UnaryOp { .. } => true,
                         MirInst::BinOp { op, rhs, .. } => {
                             op.is_total_pure()
-                                || global_consts.get(rhs).copied().unwrap_or(0) != 0
+                                || const_sites
+                                    .get(rhs)
+                                    .is_some_and(|&(db, _, v)| v != 0 && dom_map.dominates(db, preheader))
                         }
                         MirInst::Nop
                         | MirInst::Load { .. }
@@ -1148,12 +1888,28 @@ fn run_licm(func: &mut MirFunc, steps: &mut Vec<SuperoptRewriteStep>) {
                     if !is_pure_hoistable {
                         continue;
                     }
-                    // Avoid hoisting loop-latch increment constant `1` if it's only used by latch
-                    //? Actually hoisting a `Const 1` used only in the latch is ALSO strictly valid
-                    // and saves re-materializing `1` every iteration!
                     let mut uses = Vec::new();
                     inst.uses(&mut uses);
                     if uses.iter().any(|u| loop_written.contains(u)) {
+                        continue;
+                    }
+                    // Ensure `dst` is never read before `(bid, inst_idx)` inside the loop.
+                    if !all_in_loop_uses_dominated(func, lp, &dom_map, bid, inst_idx, dst) {
+                        continue;
+                    }
+                    // Condition (b): Either `count > 0` is proved OR `dst` is provably dead on
+                    // the 0-trip exit path (not live-in to header or any 0-trip exit successor).
+                    let dead_on_zero_trip = !liveness
+                        .live_in
+                        .get(&lp.header_block)
+                        .is_some_and(|s| s.contains(&dst))
+                        && non_body_hdr_succs.iter().all(|s| {
+                            !liveness
+                                .live_in
+                                .get(s)
+                                .is_some_and(|set| set.contains(&dst))
+                        });
+                    if !loop_nonempty && !dead_on_zero_trip {
                         continue;
                     }
 
@@ -1192,7 +1948,8 @@ fn run_egraph_block_superopt(
     func: &mut MirFunc,
     steps: &mut Vec<SuperoptRewriteStep>,
 ) -> Result<(usize, usize, usize), SharedRaError> {
-    let global_consts = collect_global_consts(func);
+    let dom_map = GuardDominanceMap::compute(func);
+    let const_sites = collect_single_def_const_sites(func, &dom_map);
     let rpo = func.reachable_rpo();
     let mut total_iters = 0usize;
     let mut peak_nodes = 0usize;
@@ -1208,68 +1965,99 @@ fn run_egraph_block_superopt(
         let mut eg = MirEGraph::new();
         let mut cur_val: BTreeMap<VReg, EClassId> = BTreeMap::new();
         let mut versions: BTreeMap<VReg, u32> = BTreeMap::new();
+        let mut written_in_block: BTreeSet<VReg> = BTreeSet::new();
+        let mut entry_syms_read: BTreeSet<VReg> = BTreeSet::new();
         let mut inst_eclass: Vec<Option<EClassId>> = vec![None; orig_insts.len()];
 
-        // Seed globally constant single-def vregs into this block's e-graph.
-        for (&v, &c) in &global_consts {
-            if let Some(ec) = eg.add(ENode::Const(c)) {
-                cur_val.insert(v, ec);
+        // Seed ONLY single-def constants whose defining block STRICTLY DOMINATES `bid`!
+        // (Same-block `Const` defs are processed sequentially below so they never float upward.)
+        for (&v, &(def_blk, _def_idx, c)) in &const_sites {
+            if dom_map.strictly_dominates(def_blk, bid) {
+                if let Some(ec) = eg.add(ENode::Const(c)) {
+                    cur_val.insert(v, ec);
+                }
             }
         }
 
-        let get_or_sym =
-            |v: VReg, eg: &mut MirEGraph, cur_val: &mut BTreeMap<VReg, EClassId>| -> Option<EClassId> {
-                if let Some(&ec) = cur_val.get(&v) {
-                    return Some(eg.find(ec));
-                }
-                let ec = eg.add(ENode::Sym(v, 0))?;
-                cur_val.insert(v, ec);
-                Some(ec)
-            };
+        let get_or_sym = |v: VReg,
+                          eg: &mut MirEGraph,
+                          cur_val: &mut BTreeMap<VReg, EClassId>,
+                          written: &BTreeSet<VReg>,
+                          entry_reads: &mut BTreeSet<VReg>|
+         -> Option<EClassId> {
+            if let Some(&ec) = cur_val.get(&v) {
+                return Some(eg.find(ec));
+            }
+            // If `v` was ALREADY written earlier in this block and lost its e-class due to
+            // `MAX_EGRAPH_NODES` saturation, NEVER fall back to `Sym(v, 0)` (which aliases
+            // the stale block-entry value of `v`)!
+            if written.contains(&v) {
+                return None;
+            }
+            let ec = eg.add(ENode::Sym(v, 0))?;
+            entry_reads.insert(v);
+            cur_val.insert(v, ec);
+            Some(ec)
+        };
 
         for (idx, inst) in orig_insts.iter().enumerate() {
-            match *inst {
-                MirInst::Nop => {}
-                MirInst::Const { dst, imm } => {
-                    if let Some(ec) = eg.add(ENode::Const(imm)) {
-                        cur_val.insert(dst, ec);
-                        inst_eclass[idx] = Some(ec);
-                    }
-                }
-                MirInst::Copy { dst, src } => {
-                    if let Some(src_ec) = get_or_sym(src, &mut eg, &mut cur_val) {
-                        cur_val.insert(dst, src_ec);
-                        inst_eclass[idx] = Some(src_ec);
-                    }
-                }
-                MirInst::UnaryOp { op, dst, src } => {
-                    if let Some(src_ec) = get_or_sym(src, &mut eg, &mut cur_val) {
-                        if let Some(ec) = eg.add(ENode::Unary(op, src_ec)) {
-                            cur_val.insert(dst, ec);
-                            inst_eclass[idx] = Some(ec);
-                        }
-                    }
-                }
-                MirInst::BinOp { op, dst, lhs, rhs } => {
-                    if let (Some(l_ec), Some(r_ec)) = (
-                        get_or_sym(lhs, &mut eg, &mut cur_val),
-                        get_or_sym(rhs, &mut eg, &mut cur_val),
-                    ) {
-                        if let Some(ec) = eg.add(ENode::Bin(op, l_ec, r_ec)) {
-                            cur_val.insert(dst, ec);
-                            inst_eclass[idx] = Some(ec);
-                        }
+            // Read operands BEFORE updating `cur_val` / `written_in_block` for `dst`.
+            let new_ec: Option<EClassId> = match *inst {
+                MirInst::Nop | MirInst::Store { .. } | MirInst::BoundsCheck { .. } => None,
+                MirInst::Const { imm, .. } => eg.add(ENode::Const(imm)),
+                MirInst::Copy { src, .. } => get_or_sym(
+                    src,
+                    &mut eg,
+                    &mut cur_val,
+                    &written_in_block,
+                    &mut entry_syms_read,
+                ),
+                MirInst::UnaryOp { op, src, .. } => get_or_sym(
+                    src,
+                    &mut eg,
+                    &mut cur_val,
+                    &written_in_block,
+                    &mut entry_syms_read,
+                )
+                .and_then(|src_ec| eg.add(ENode::Unary(op, src_ec))),
+                MirInst::BinOp { op, lhs, rhs, .. } => {
+                    let l_opt = get_or_sym(
+                        lhs,
+                        &mut eg,
+                        &mut cur_val,
+                        &written_in_block,
+                        &mut entry_syms_read,
+                    );
+                    let r_opt = get_or_sym(
+                        rhs,
+                        &mut eg,
+                        &mut cur_val,
+                        &written_in_block,
+                        &mut entry_syms_read,
+                    );
+                    match (l_opt, r_opt) {
+                        (Some(l_ec), Some(r_ec)) => eg.add(ENode::Bin(op, l_ec, r_ec)),
+                        _ => None,
                     }
                 }
                 MirInst::Load { dst, .. } | MirInst::Call { dst, .. } => {
                     let ver = versions.entry(dst).or_insert(0);
                     *ver += 1;
-                    if let Some(ec) = eg.add(ENode::Sym(dst, *ver)) {
-                        cur_val.insert(dst, ec);
-                        inst_eclass[idx] = Some(ec);
-                    }
+                    eg.add(ENode::Sym(dst, *ver))
                 }
-                MirInst::Store { .. } | MirInst::BoundsCheck { .. } => {}
+            };
+
+            if let Some(dst) = inst.def() {
+                written_in_block.insert(dst);
+                if let Some(ec) = new_ec {
+                    cur_val.insert(dst, ec);
+                    inst_eclass[idx] = Some(ec);
+                } else {
+                    // Unconditionally evict any stale `cur_val` mapping whenever capacity is
+                    // exhausted or operands could not be represented!
+                    cur_val.remove(&dst);
+                    inst_eclass[idx] = None;
+                }
             }
         }
 
@@ -1282,17 +2070,18 @@ fn run_egraph_block_superopt(
         // Phase C: Re-walk block sequentially, maintaining exact currently-live vreg->eclass map
         // so every extracted rewrite is 100% sound under mutable StoreWorld slots!
         let mut live_ec: BTreeMap<VReg, EClassId> = BTreeMap::new();
-        for (&v, &c) in &global_consts {
-            if let Some(&ec) = eg.hashcons.get(&ENode::Const(c)) {
-                live_ec.insert(v, eg.find(ec));
+        for (&v, &(def_blk, _def_idx, c)) in &const_sites {
+            if dom_map.strictly_dominates(def_blk, bid) {
+                if let Some(&ec) = eg.hashcons.get(&ENode::Const(c)) {
+                    live_ec.insert(v, eg.find(ec));
+                }
             }
         }
-        // Also seed entry symbols for vregs read before being written in this block.
-        for (&v, &ec) in &cur_val {
+        // Also seed entry symbols for vregs upward-exposed at block entry.
+        for &v in &entry_syms_read {
             if let Some(&sym0) = eg.hashcons.get(&ENode::Sym(v, 0)) {
                 live_ec.entry(v).or_insert_with(|| eg.find(sym0));
             }
-            let _ = ec;
         }
 
         let find_live_vreg_for = |target: EClassId,
@@ -1825,8 +2614,16 @@ pub fn superoptimize_mir(
             for w in &rep.witnesses {
                 let rule = match w.kind {
                     ElisionKind::RedundantBoundsCheck => {
+                        let actual_site_id = match func
+                            .blocks
+                            .get(w.block.index())
+                            .and_then(|b| b.insts.get(w.inst_index as usize))
+                        {
+                            Some(MirInst::BoundsCheck { site_id, .. }) => *site_id,
+                            _ => w.inst_index,
+                        };
                         SuperoptRewriteRule::FactBoundsCheckElision {
-                            site_id: w.inst_index,
+                            site_id: actual_site_id,
                             justifying_guard_block: w.justifying_guard_block,
                         }
                     }
@@ -1862,7 +2659,7 @@ pub fn superoptimize_mir(
     };
 
     // Stage 2: Pure Loop-Invariant Code Motion (LICM).
-    run_licm(&mut mir, &mut steps);
+    run_licm(&mut mir, facts_env, &mut steps);
 
     // Stage 3: Bounded deterministic E-Graph equality saturation + strength reduction + copy prop.
     let (egraph_iterations, egraph_nodes_peak, egraph_classes_peak) =
