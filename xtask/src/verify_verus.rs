@@ -1415,8 +1415,93 @@ fn find_forbidden_path_redirect(chars: &[char]) -> Option<usize> {
 
 enum CfgOpenKind {
     Cfg,
-    CfgAttr,
+    CfgAttr { is_inner: bool },
     CfgMacro,
+}
+
+fn split_cfg_attr_top_level_commas(inner: &str) -> Result<Vec<String>, String> {
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    let mut depth = 0isize;
+    for ch in inner.chars() {
+        match ch {
+            '(' | '[' | '{' => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return Err("unbalanced closing delimiter in `cfg_attr(...)`".to_string());
+                }
+                cur.push(ch);
+            }
+            ',' if depth == 0 => {
+                parts.push(cur);
+                cur = String::new();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    if depth != 0 {
+        return Err("unbalanced opening delimiter in `cfg_attr(...)`".to_string());
+    }
+    if !cur.trim().is_empty() {
+        parts.push(cur);
+    }
+    Ok(parts)
+}
+
+fn is_allowed_cfg_attr_payload_str(payload: &str, is_crate_root_inner: bool) -> bool {
+    let trimmed = payload.trim();
+    if trimmed == "verus_verify" {
+        return true;
+    }
+    if let Some(rest) = trimmed.strip_prefix("verus_spec") {
+        let rest_t = rest.trim();
+        if rest_t.starts_with('(') && rest_t.ends_with(')') {
+            let chars: Vec<char> = rest_t.chars().collect();
+            if let Ok(close_idx) = find_matching_delim(&chars, 0, '(', ')') {
+                return close_idx + 1 == chars.len();
+            }
+        }
+        return false;
+    }
+    if is_crate_root_inner {
+        if let Some(rest) = trimmed.strip_prefix("feature") {
+            let rest_t = rest.trim();
+            if let Some(inner) = rest_t.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+                return inner.trim() == "proc_macro_hygiene";
+            }
+        }
+    }
+    false
+}
+
+/// Strictly enforce the `#[cfg_attr(...)]` allowlist in verified TCB crates:
+/// ONLY `verus_verify` and `verus_spec(...)` under exact `verus_keep_ghost`, plus
+/// `#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]` on crate roots.
+/// Rejects `cfg`, `cfg_attr`, `path`, `allow`, `expect`, and any other payload or predicate.
+pub fn audit_cfg_attr_inner(inner: &str, is_crate_root_inner: bool) -> Result<(), String> {
+    let parts = split_cfg_attr_top_level_commas(inner)?;
+    if parts.len() < 2 {
+        return Err("malformed `cfg_attr(...)` missing predicate or payload".to_string());
+    }
+    let pred = parts[0].trim();
+    if pred != "verus_keep_ghost" {
+        return Err(format!(
+            "forbidden `cfg_attr` predicate `{pred}`: only exact `verus_keep_ghost` is allowlisted"
+        ));
+    }
+    for payload in &parts[1..] {
+        if !is_allowed_cfg_attr_payload_str(payload, is_crate_root_inner) {
+            return Err(format!(
+                "forbidden `cfg_attr` payload `{}`: only `verus_verify` and `verus_spec(...)` (plus `#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]` on crate roots) are allowlisted",
+                payload.trim()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Find all `#!?\[\s*(cfg_attr|cfg)\s*\(` and `\bcfg\s*!\s*\(` occurrences.
@@ -1427,16 +1512,18 @@ fn find_cfg_openings(chars: &[char]) -> Vec<(usize, usize, CfgOpenKind)> {
     let mut i = 0usize;
     while i < n {
         if chars[i] == '#' {
-            let mut p = i + 1;
+            let mut p = skip_ws(chars, i + 1);
+            let mut is_inner = false;
             if p < n && chars[p] == '!' {
-                p += 1;
+                is_inner = true;
+                p = skip_ws(chars, p + 1);
             }
             if p < n && chars[p] == '[' {
                 let p = skip_ws(chars, p + 1);
                 if let Some(after) = match_word(chars, p, "cfg_attr") {
                     let open = skip_ws(chars, after);
                     if open < n && chars[open] == '(' {
-                        out.push((i, open, CfgOpenKind::CfgAttr));
+                        out.push((i, open, CfgOpenKind::CfgAttr { is_inner }));
                         i = open + 1;
                         continue;
                     }
@@ -1464,6 +1551,38 @@ fn find_cfg_openings(chars: &[char]) -> Vec<(usize, usize, CfgOpenKind)> {
         i += 1;
     }
     out
+}
+
+pub fn audit_cfg_rules_in_stripped_source(
+    stripped: &[char],
+    is_crate_root: bool,
+    display_path: &str,
+) -> Result<(), String> {
+    for (start, open_paren, kind) in find_cfg_openings(stripped) {
+        let close_paren = find_matching_delim(stripped, open_paren, '(', ')')
+            .unwrap_or_else(|_| stripped.len().saturating_sub(1));
+        let inner: String = stripped[open_paren + 1..close_paren].iter().collect();
+        match kind {
+            CfgOpenKind::CfgAttr { is_inner } => {
+                if let Err(reason) = audit_cfg_attr_inner(&inner, is_inner && is_crate_root) {
+                    let line_no = stripped[..start].iter().filter(|&&c| c == '\n').count() + 1;
+                    return Err(format!(
+                        "ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: {reason} at {display_path}:{line_no}"
+                    ));
+                }
+            }
+            CfgOpenKind::Cfg | CfgOpenKind::CfgMacro => {
+                if cfg_predicate_bypasses_verus(&inner) {
+                    let line_no = stripped[..start].iter().filter(|&&c| c == '\n').count() + 1;
+                    return Err(format!(
+                        "ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: forbidden Verus-bypassing cfg predicate `{}` outside test module or noble_pcc_elf_core re-export at {display_path}:{line_no}",
+                        inner.trim()
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn check_module_parity_and_cfg_audit(
@@ -1611,38 +1730,9 @@ fn check_module_parity_and_cfg_audit(
             ));
         }
 
-        for (start, open_paren, kind) in find_cfg_openings(&stripped) {
-            let close_paren = find_matching_delim(&stripped, open_paren, '(', ')')
-                .unwrap_or_else(|_| stripped.len().saturating_sub(1));
-            let inner: String = stripped[open_paren + 1..close_paren].iter().collect();
-            let pred = match kind {
-                CfgOpenKind::CfgAttr => {
-                    let mut depth = 0isize;
-                    let mut pred_end = inner.len();
-                    for (byte_idx, ch) in inner.char_indices() {
-                        match ch {
-                            '(' | '[' | '{' => depth += 1,
-                            ')' | ']' | '}' => depth -= 1,
-                            ',' if depth == 0 => {
-                                pred_end = byte_idx;
-                                break;
-                            }
-                            _ => {}
-                        }
-                    }
-                    &inner[..pred_end]
-                }
-                CfgOpenKind::Cfg | CfgOpenKind::CfgMacro => &inner,
-            };
-            if cfg_predicate_bypasses_verus(pred) {
-                let line_no = stripped[..start].iter().filter(|&&c| c == '\n').count() + 1;
-                return Err(format!(
-                    "ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: forbidden Verus-bypassing cfg predicate `{}` outside test module or noble_pcc_elf_core re-export at {}:{line_no}",
-                    pred.trim(),
-                    norm_path.display()
-                ));
-            }
-        }
+        let is_crate_root = norm_path == core_lib || norm_path == elf_core_lib;
+        let display_path = norm_path.display().to_string();
+        audit_cfg_rules_in_stripped_source(&stripped, is_crate_root, &display_path)?;
     }
     Ok(())
 }
@@ -2170,5 +2260,68 @@ mod tests {
         assert!(line_has_forbidden_token("    #[verifier::axiom]").is_some());
         assert!(line_has_forbidden_token("    unsafe { }").is_some());
         assert!(line_has_forbidden_token("    pub fn safe_check(x: u64) -> u64 { x }").is_none());
+    }
+
+    #[test]
+    fn pass3_p0_cfg_attr_allowlist_rejects_nested_cfg_bypasses() {
+        let check = |src: &str, is_root: bool| {
+            let chars: Vec<char> = src.chars().collect();
+            audit_cfg_rules_in_stripped_source(&chars, is_root, "test.rs")
+        };
+
+        // P0 exploits: BOTH must be rejected fail-closed.
+        assert!(
+            check("#[cfg_attr(all(), cfg(not(verus_keep_ghost)))] pub fn evil1() {}", false)
+                .is_err()
+        );
+        assert!(
+            check("#[cfg_attr(verus_keep_ghost, cfg(any()))] pub fn evil2() {}", false).is_err()
+        );
+        assert!(
+            check("#[cfg_attr(verus_keep_ghost, cfg_attr(all(), verus_verify))] pub fn evil3() {}", false)
+                .is_err()
+        );
+        assert!(
+            check("#[cfg_attr(verus_keep_ghost, path = \"evil.rs\")] mod m;", false).is_err()
+        );
+        assert!(
+            check(
+                concat!("#", "[cfg_attr(verus_keep_ghost, allow(dead_code))] pub fn evil4() {}"),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                concat!("#", "[cfg_attr(verus_keep_ghost, expect(unused))] pub fn evil5() {}"),
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            check("#[cfg_attr(verus_keep_ghost, verus_verify, cfg(any()))] pub fn evil6() {}", false)
+                .is_err()
+        );
+        // `feature(proc_macro_hygiene)` rejected on non-root or outer attribute
+        assert!(
+            check("#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]", false).is_err()
+        );
+        assert!(
+            check("#[cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))] pub fn x() {}", true)
+                .is_err()
+        );
+
+        // Allowlisted forms pass cleanly
+        assert!(
+            check(
+                "#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]\n\
+                 #[cfg_attr(verus_keep_ghost, verus_verify)]\n\
+                 pub const A: u32 = 1;\n\
+                 #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == A))]\n\
+                 pub fn get_a() -> u32 { A }\n",
+                true
+            )
+            .is_ok()
+        );
     }
 }

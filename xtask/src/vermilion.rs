@@ -2079,8 +2079,8 @@ Options:
   --vermilion-root <dir> | --vermilion-home <dir>
                                  Path to Vermilion checkout or installed home
   --allow-unpinned-vermilion     Allow non-pinned Vermilion revision (dev only)
-  --modules <m1,m2,...>          Comma-separated target module list (default: all 44 userland Verus TCB modules)
-  --all-modules                  Verify all 45 core modules (including pvh_pt_audit)
+  --modules <m1,m2,...>          Comma-separated target module list (default: all 48 userland Verus TCB modules)
+  --all-modules                  Verify all 49 core modules (including pvh_pt_audit)
   --rung-budget <N>              Ladder rung budget (default: $VRML_RUNG_BUDGET or 5000)
   --saturate-budget <N>          Saturate budget (default: $VRML_SATURATE_BUDGET or 160000)
   --smt-budget <N>               SMT budget (default: $VRML_SMT_BUDGET or 2000)

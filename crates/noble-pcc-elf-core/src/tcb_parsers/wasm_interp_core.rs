@@ -61,6 +61,10 @@ pub const WASM_CORE_MAX_TYPES: usize = 64;
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const WASM_CORE_MAX_FUNCS: usize = 64;
 
+/// Maximum exports per module tracked for `#![no_std]` duplicate-export rejection.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const WASM_CORE_MAX_EXPORTS: usize = 64;
+
 /// Closed fail-closed error enum for WASM validation and bounded-fuel execution.
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -101,6 +105,9 @@ pub enum WasmInterpError {
     IntegerOverflow,
     InvalidArgCount,
     InvalidMemorySize,
+    InvalidMemArg,
+    DuplicateExport,
+    NoMemoryDeclared,
 }
 
 /// WebAssembly 1.0 integer value type (`i32 = 0x7f`, `i64 = 0x7e`).
@@ -832,14 +839,22 @@ fn decode_blocktype_byte(b: u8) -> Result<WasmCoreBlockType, WasmInterpError> {
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         offset <= bytes@.len(),
+        max_align_log2 <= 3u32,
     ensures
         match res {
             Ok((_off, next)) => offset < next && next <= bytes@.len(),
             Err(_) => true,
         }
 ))]
-fn decode_memarg_offset(bytes: &[u8], offset: usize) -> Result<(u32, usize), WasmInterpError> {
-    let (_align, pos1) = decode_uleb128_u32_core(bytes, offset)?;
+fn decode_memarg_offset(
+    bytes: &[u8],
+    offset: usize,
+    max_align_log2: u32,
+) -> Result<(u32, usize), WasmInterpError> {
+    let (align_log2, pos1) = decode_uleb128_u32_core(bytes, offset)?;
+    if align_log2 > max_align_log2 {
+        return Err(WasmInterpError::InvalidMemArg);
+    }
     let (mem_off, pos2) = decode_uleb128_u32_core(bytes, pos1)?;
     Ok((mem_off, pos2))
 }
@@ -1087,72 +1102,72 @@ pub fn decode_wasm_body_ops(
                 WasmCoreOp::LocalTee(idx)
             }
             0x28u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 2u32)?;
                 pos = next;
                 WasmCoreOp::I32Load(off)
             }
             0x29u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 3u32)?;
                 pos = next;
                 WasmCoreOp::I64Load(off)
             }
             0x2du8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 0u32)?;
                 pos = next;
                 WasmCoreOp::I32Load8U(off)
             }
             0x2fu8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 1u32)?;
                 pos = next;
                 WasmCoreOp::I32Load16U(off)
             }
             0x31u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 0u32)?;
                 pos = next;
                 WasmCoreOp::I64Load8U(off)
             }
             0x33u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 1u32)?;
                 pos = next;
                 WasmCoreOp::I64Load16U(off)
             }
             0x35u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 2u32)?;
                 pos = next;
                 WasmCoreOp::I64Load32U(off)
             }
             0x36u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 2u32)?;
                 pos = next;
                 WasmCoreOp::I32Store(off)
             }
             0x37u8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 3u32)?;
                 pos = next;
                 WasmCoreOp::I64Store(off)
             }
             0x3au8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 0u32)?;
                 pos = next;
                 WasmCoreOp::I32Store8(off)
             }
             0x3bu8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 1u32)?;
                 pos = next;
                 WasmCoreOp::I32Store16(off)
             }
             0x3cu8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 0u32)?;
                 pos = next;
                 WasmCoreOp::I64Store8(off)
             }
             0x3du8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 1u32)?;
                 pos = next;
                 WasmCoreOp::I64Store16(off)
             }
             0x3eu8 => {
-                let (off, next) = decode_memarg_offset(expr_bytes, pos)?;
+                let (off, next) = decode_memarg_offset(expr_bytes, pos, 2u32)?;
                 pos = next;
                 WasmCoreOp::I64Store32(off)
             }
@@ -1245,6 +1260,26 @@ pub fn decode_wasm_body_ops(
 // ============================================================================
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures true,
+))]
+fn validate_utf8_name_bytes(name: &[u8]) -> Result<(), WasmInterpError> {
+    let mut i: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            i <= name@.len(),
+        decreases name@.len() - i,
+    ))]
+    while i < name.len() {
+        let step = match super::strict_json_core::validate_utf8_char_at(name, i) {
+            Ok(s) => s,
+            Err(_) => return Err(WasmInterpError::InvalidUtf8),
+        };
+        i = i + step;
+    }
+    Ok(())
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         offset <= bytes@.len(),
     ensures
@@ -1259,7 +1294,123 @@ fn decode_name_span(bytes: &[u8], offset: usize) -> Result<(usize, usize), WasmI
     if bytes.len() - start < len {
         return Err(WasmInterpError::Truncated);
     }
-    Ok((start, start + len))
+    let end = start + len;
+    validate_utf8_name_bytes(&bytes[start..end])?;
+    Ok((start, end))
+}
+
+/// Zero-allocation expression scanner run during Section 10 validation to enforce:
+/// - Reject ANY memory opcode (`0x28..=0x3f`) when `has_memory == false` (`NoMemoryDeclared`),
+/// - Reject ANY `memarg` with `align_log2 > log2(width)` (`InvalidMemArg`),
+/// - Balanced structured control flow ending in `0x0b` (`end`) with zero trailing bytes.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures true,
+))]
+fn validate_wasm_body_mem_and_align(
+    expr_bytes: &[u8],
+    has_memory: bool,
+) -> Result<(), WasmInterpError> {
+    let mut pos: usize = 0;
+    let mut depth: usize = 0;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            pos <= expr_bytes@.len(),
+            depth <= WASM_CORE_MAX_CTRL_DEPTH,
+        decreases expr_bytes@.len() - pos,
+    ))]
+    while pos < expr_bytes.len() {
+        let op_byte = expr_bytes[pos];
+        pos = pos + 1;
+        match op_byte {
+            0x00u8 | 0x01u8 | 0x0fu8 | 0x1au8 | 0x1bu8 => {}
+            0x02u8 | 0x03u8 | 0x04u8 => {
+                if pos >= expr_bytes.len() {
+                    return Err(WasmInterpError::Truncated);
+                }
+                let _bt = decode_blocktype_byte(expr_bytes[pos])?;
+                pos = pos + 1;
+                if depth >= WASM_CORE_MAX_CTRL_DEPTH {
+                    return Err(WasmInterpError::ControlDepthExceeded);
+                }
+                depth = depth + 1;
+            }
+            0x05u8 => {
+                if depth == 0 {
+                    return Err(WasmInterpError::UnbalancedControlFlow);
+                }
+            }
+            0x0bu8 => {
+                if depth == 0 {
+                    if pos != expr_bytes.len() {
+                        return Err(WasmInterpError::TrailingBytes);
+                    }
+                    return Ok(());
+                }
+                depth = depth - 1;
+            }
+            0x0cu8 | 0x0du8 | 0x20u8 | 0x21u8 | 0x22u8 => {
+                let (_v, next) = decode_uleb128_u32_core(expr_bytes, pos)?;
+                pos = next;
+            }
+            0x28u8 | 0x35u8 | 0x36u8 | 0x3eu8 => {
+                if !has_memory {
+                    return Err(WasmInterpError::NoMemoryDeclared);
+                }
+                let (_off, next) = decode_memarg_offset(expr_bytes, pos, 2u32)?;
+                pos = next;
+            }
+            0x29u8 | 0x37u8 => {
+                if !has_memory {
+                    return Err(WasmInterpError::NoMemoryDeclared);
+                }
+                let (_off, next) = decode_memarg_offset(expr_bytes, pos, 3u32)?;
+                pos = next;
+            }
+            0x2du8 | 0x31u8 | 0x3au8 | 0x3cu8 => {
+                if !has_memory {
+                    return Err(WasmInterpError::NoMemoryDeclared);
+                }
+                let (_off, next) = decode_memarg_offset(expr_bytes, pos, 0u32)?;
+                pos = next;
+            }
+            0x2fu8 | 0x33u8 | 0x3bu8 | 0x3du8 => {
+                if !has_memory {
+                    return Err(WasmInterpError::NoMemoryDeclared);
+                }
+                let (_off, next) = decode_memarg_offset(expr_bytes, pos, 1u32)?;
+                pos = next;
+            }
+            0x3fu8 => {
+                if !has_memory {
+                    return Err(WasmInterpError::NoMemoryDeclared);
+                }
+                if pos >= expr_bytes.len() {
+                    return Err(WasmInterpError::Truncated);
+                }
+                if expr_bytes[pos] != 0x00u8 {
+                    return Err(WasmInterpError::UnsupportedOpcode);
+                }
+                pos = pos + 1;
+            }
+            0x41u8 => {
+                let (_v, next) = decode_sleb128_i32_core(expr_bytes, pos)?;
+                pos = next;
+            }
+            0x42u8 => {
+                let (_v, next) = decode_sleb128_i64_core(expr_bytes, pos)?;
+                pos = next;
+            }
+            0x45u8..=0x5au8
+            | 0x6au8..=0x6cu8
+            | 0x71u8..=0x76u8
+            | 0x7cu8..=0x8au8
+            | 0xa7u8
+            | 0xacu8
+            | 0xadu8 => {}
+            _ => return Err(WasmInterpError::UnsupportedOpcode),
+        }
+    }
+    Err(WasmInterpError::Truncated)
 }
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -1732,14 +1883,23 @@ fn parse_wasm_module_internal(
             if p > sec_end {
                 return Err(WasmInterpError::Truncated);
             }
+            if (cnt as usize) > WASM_CORE_MAX_EXPORTS {
+                return Err(WasmInterpError::TableCapacityExceeded);
+            }
             let total_mems = imported_mem_count + defined_mem_count;
+            let mut export_starts: [usize; WASM_CORE_MAX_EXPORTS] = [0usize; WASM_CORE_MAX_EXPORTS];
+            let mut export_ends: [usize; WASM_CORE_MAX_EXPORTS] = [0usize; WASM_CORE_MAX_EXPORTS];
             let mut ei: u32 = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
                     sec_end <= bytes@.len(),
                     p <= sec_end,
                     ei <= cnt,
+                    (cnt as usize) <= WASM_CORE_MAX_EXPORTS,
                     found_export ==> found_func_idx < func_count,
+                    forall|k: int| 0 <= k < (ei as int) ==>
+                        (#[trigger] export_starts[k]) <= export_ends[k]
+                            && export_ends[k] <= bytes@.len(),
                 decreases cnt - ei,
             ))]
             while ei < cnt {
@@ -1747,6 +1907,29 @@ fn parse_wasm_module_internal(
                 if ne >= sec_end {
                     return Err(WasmInterpError::Truncated);
                 }
+                let mut prev_e: usize = 0;
+                #[cfg_attr(verus_keep_ghost, verus_spec(
+                    invariant
+                        ei < cnt,
+                        (cnt as usize) <= WASM_CORE_MAX_EXPORTS,
+                        prev_e <= (ei as usize),
+                        ns <= ne && ne <= bytes@.len(),
+                        forall|k: int| 0 <= k < (ei as int) ==>
+                            (#[trigger] export_starts[k]) <= export_ends[k]
+                                && export_ends[k] <= bytes@.len(),
+                    decreases (ei as usize) - prev_e,
+                ))]
+                while prev_e < (ei as usize) {
+                    if slice_eq_bytes(
+                        &bytes[export_starts[prev_e]..export_ends[prev_e]],
+                        &bytes[ns..ne],
+                    ) {
+                        return Err(WasmInterpError::DuplicateExport);
+                    }
+                    prev_e = prev_e + 1;
+                }
+                export_starts[ei as usize] = ns;
+                export_ends[ei as usize] = ne;
                 let kind_byte = bytes[ne];
                 let (idx, next_p) = decode_uleb128_u32_core(bytes, ne + 1)?;
                 if next_p > sec_end {
@@ -1784,6 +1967,7 @@ fn parse_wasm_module_internal(
             if (cnt as usize) > WASM_CORE_MAX_FUNCS {
                 return Err(WasmInterpError::TableCapacityExceeded);
             }
+            let has_memory = (imported_mem_count + defined_mem_count) > 0u32;
             let mut ci: u32 = 0;
             #[cfg_attr(verus_keep_ghost, verus_spec(
                 invariant
@@ -1827,6 +2011,7 @@ fn parse_wasm_module_internal(
                     bp = next_bp + 1;
                     di = di + 1;
                 }
+                validate_wasm_body_mem_and_align(&bytes[bp..body_end], has_memory)?;
                 code_starts[ci as usize] = body_start;
                 code_ends[ci as usize] = body_end;
                 p = body_end;
@@ -2092,6 +2277,38 @@ fn block_result_info(bt: WasmCoreBlockType) -> (bool, bool) {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> (
+            (expect_i64 && match val { WasmCoreVal::I64(_) => true, WasmCoreVal::I32(_) => false })
+            || (!expect_i64 && match val { WasmCoreVal::I32(_) => true, WasmCoreVal::I64(_) => false })
+        ),
+))]
+fn val_matches_i64(val: WasmCoreVal, expect_i64: bool) -> bool {
+    match val {
+        WasmCoreVal::I64(_) => expect_i64,
+        WasmCoreVal::I32(_) => !expect_i64,
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> match (a, b) {
+            (WasmCoreVal::I32(_), WasmCoreVal::I32(_)) => true,
+            (WasmCoreVal::I64(_), WasmCoreVal::I64(_)) => true,
+            (WasmCoreVal::I32(_), WasmCoreVal::I64(_)) => false,
+            (WasmCoreVal::I64(_), WasmCoreVal::I32(_)) => false,
+        },
+))]
+fn same_val_type(a: WasmCoreVal, b: WasmCoreVal) -> bool {
+    match (a, b) {
+        (WasmCoreVal::I32(_), WasmCoreVal::I32(_)) => true,
+        (WasmCoreVal::I64(_), WasmCoreVal::I64(_)) => true,
+        (WasmCoreVal::I32(_), WasmCoreVal::I64(_))
+        | (WasmCoreVal::I64(_), WasmCoreVal::I32(_)) => false,
+    }
+}
+
 /// Execute decoded instructions `ops[..ops_len]` with pre-resolved jump table `targets[..ops_len]`
 /// strictly within `fuel` steps and strictly within linear memory `mem[0..mem.len())`.
 ///
@@ -2249,6 +2466,19 @@ pub fn exec_wasm_ops_bounded(
                     return Err(WasmInterpError::UnbalancedControlFlow);
                 }
                 let frame = ctrl_stack[cp - 1];
+                if !matches!(frame.kind, WasmCtrlKind::If) {
+                    return Err(WasmInterpError::UnbalancedControlFlow);
+                }
+                if frame.has_result {
+                    if sp <= frame.stack_height || sp != frame.stack_height + 1 {
+                        return Err(WasmInterpError::StackUnderflow);
+                    }
+                    if !val_matches_i64(val_stack[sp - 1], frame.result_is_i64) {
+                        return Err(WasmInterpError::TypeMismatch);
+                    }
+                } else if sp != frame.stack_height {
+                    return Err(WasmInterpError::StackUnderflow);
+                }
                 cp = cp - 1;
                 pc = frame.end_pc + 1;
             }
@@ -2256,6 +2486,17 @@ pub fn exec_wasm_ops_bounded(
                 if cp == 0 {
                     // Function return at top-level `end`.
                     break;
+                }
+                let frame = ctrl_stack[cp - 1];
+                if frame.has_result {
+                    if sp <= frame.stack_height || sp != frame.stack_height + 1 {
+                        return Err(WasmInterpError::StackUnderflow);
+                    }
+                    if !val_matches_i64(val_stack[sp - 1], frame.result_is_i64) {
+                        return Err(WasmInterpError::TypeMismatch);
+                    }
+                } else if sp != frame.stack_height {
+                    return Err(WasmInterpError::StackUnderflow);
                 }
                 cp = cp - 1;
                 pc = pc + 1;
@@ -2273,20 +2514,29 @@ pub fn exec_wasm_ops_bounded(
                 let frame = ctrl_stack[target_idx];
                 match frame.kind {
                     WasmCtrlKind::Loop => {
+                        if sp < frame.stack_height {
+                            return Err(WasmInterpError::StackUnderflow);
+                        }
                         sp = frame.stack_height;
                         cp = target_idx + 1;
                         pc = frame.start_pc + 1;
                     }
                     WasmCtrlKind::Block | WasmCtrlKind::If => {
                         if frame.has_result {
-                            if sp == 0 || frame.stack_height >= val_stack.len() {
+                            if sp <= frame.stack_height || frame.stack_height >= val_stack.len() {
                                 return Err(WasmInterpError::StackUnderflow);
                             }
                             let top_val = val_stack[sp - 1];
+                            if !val_matches_i64(top_val, frame.result_is_i64) {
+                                return Err(WasmInterpError::TypeMismatch);
+                            }
                             sp = frame.stack_height;
                             val_stack[sp] = top_val;
                             sp = sp + 1;
                         } else {
+                            if sp < frame.stack_height {
+                                return Err(WasmInterpError::StackUnderflow);
+                            }
                             sp = frame.stack_height;
                         }
                         cp = target_idx;
@@ -2311,20 +2561,29 @@ pub fn exec_wasm_ops_bounded(
                     let frame = ctrl_stack[target_idx];
                     match frame.kind {
                         WasmCtrlKind::Loop => {
+                            if sp < frame.stack_height {
+                                return Err(WasmInterpError::StackUnderflow);
+                            }
                             sp = frame.stack_height;
                             cp = target_idx + 1;
                             pc = frame.start_pc + 1;
                         }
                         WasmCtrlKind::Block | WasmCtrlKind::If => {
                             if frame.has_result {
-                                if sp == 0 || frame.stack_height >= val_stack.len() {
+                                if sp <= frame.stack_height || frame.stack_height >= val_stack.len() {
                                     return Err(WasmInterpError::StackUnderflow);
                                 }
                                 let top_val = val_stack[sp - 1];
+                                if !val_matches_i64(top_val, frame.result_is_i64) {
+                                    return Err(WasmInterpError::TypeMismatch);
+                                }
                                 sp = frame.stack_height;
                                 val_stack[sp] = top_val;
                                 sp = sp + 1;
                             } else {
+                                if sp < frame.stack_height {
+                                    return Err(WasmInterpError::StackUnderflow);
+                                }
                                 sp = frame.stack_height;
                             }
                             cp = target_idx;
@@ -2350,6 +2609,9 @@ pub fn exec_wasm_ops_bounded(
                 }
                 let v2 = val_stack[sp1 - 1];
                 let v1 = val_stack[sp1 - 2];
+                if !same_val_type(v1, v2) {
+                    return Err(WasmInterpError::TypeMismatch);
+                }
                 let chosen = if cond != 0u32 { v1 } else { v2 };
                 val_stack[sp1 - 2] = chosen;
                 sp = sp1 - 1;
@@ -2856,4 +3118,168 @@ pub fn exec_wasm_ops_bounded(
         steps_executed: fuel - remaining_fuel,
         fuel_remaining: remaining_fuel,
     })
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+
+    fn run_expr(expr: &[u8], expect_i64: bool) -> Result<WasmExecOutcome, WasmInterpError> {
+        let mut ops = [WasmCoreOp::Nop; 64];
+        let mut targets = [WasmCtrlTarget {
+            has_else: false,
+            else_pc: 0,
+            end_pc: 0,
+        }; 64];
+        let ops_len = decode_wasm_body_ops(expr, &mut ops, &mut targets)?;
+        let mut locals = [WasmCoreVal::I32(0); 8];
+        let mut val_stack = [WasmCoreVal::I32(0); 64];
+        let mut ctrl_stack = [WasmCtrlFrame {
+            kind: WasmCtrlKind::Block,
+            start_pc: 0,
+            end_pc: 0,
+            stack_height: 0,
+            has_result: false,
+            result_is_i64: false,
+        }; 16];
+        let mut mem = [0u8; 0];
+        exec_wasm_ops_bounded(
+            &ops,
+            &targets,
+            ops_len,
+            &mut locals,
+            0,
+            &mut val_stack,
+            &mut ctrl_stack,
+            &mut mem,
+            0,
+            1000,
+            expect_i64,
+        )
+    }
+
+    #[test]
+    fn pass3_p1_wasm_rejects_stack_stealing_br_wrong_block_type_and_mixed_select() {
+        // 1. Stack-stealing Br: i32.const 7; block (result i32); br 0; end; i32.add; end
+        let stack_steal_br = [
+            0x41, 0x07, // i32.const 7 (outside block -> stack_height = 1)
+            0x02, 0x7f, // block (result i32)
+            0x0c, 0x00, // br 0 (sp == 1 == frame.stack_height -> MUST fail!)
+            0x0b,       // end block
+            0x6a,       // i32.add
+            0x0b,       // end func
+        ];
+        assert_eq!(run_expr(&stack_steal_br, false), Err(WasmInterpError::StackUnderflow));
+
+        // 2. Wrong result type on Br: block (result i64); i32.const 1; br 0; end; end
+        let bad_type_br = [
+            0x02, 0x7e, // block (result i64)
+            0x41, 0x01, // i32.const 1 (wrong type!)
+            0x0c, 0x00, // br 0
+            0x0b,       // end block
+            0x0b,       // end func
+        ];
+        assert_eq!(run_expr(&bad_type_br, true), Err(WasmInterpError::TypeMismatch));
+
+        // 3. Wrong result type on End: block (result i64); i32.const 1; end; end
+        let bad_type_end = [
+            0x02, 0x7e, // block (result i64)
+            0x41, 0x01, // i32.const 1
+            0x0b,       // end block
+            0x0b,       // end func
+        ];
+        assert_eq!(run_expr(&bad_type_end, true), Err(WasmInterpError::TypeMismatch));
+
+        // 4. Wrong result type on Else: i32.const 1; if (result i64); i32.const 2; else; i64.const 3; end; end
+        let bad_type_else = [
+            0x41, 0x01, // cond = 1
+            0x04, 0x7e, // if (result i64)
+            0x41, 0x02, // i32.const 2 (wrong type!)
+            0x05,       // else
+            0x42, 0x03, // i64.const 3
+            0x0b,       // end if
+            0x0b,       // end func
+        ];
+        assert_eq!(run_expr(&bad_type_else, true), Err(WasmInterpError::TypeMismatch));
+
+        // 5. Mixed-type Select: i32.const 1; i64.const 2; i32.const 1; select; end
+        let mixed_select = [
+            0x41, 0x01, // i32.const 1
+            0x42, 0x02, // i64.const 2
+            0x41, 0x01, // cond = 1
+            0x1b,       // select
+            0x0b,       // end
+        ];
+        assert_eq!(run_expr(&mixed_select, false), Err(WasmInterpError::TypeMismatch));
+
+        // 6. Bad align_log2 in decode_memarg_offset: i32.load align=3 (max is log2(4)=2)
+        let bad_align_expr = [
+            0x41, 0x00,       // i32.const 0
+            0x28, 0x03, 0x00, // i32.load align=3 offset=0
+            0x0b,             // end
+        ];
+        let mut ops = [WasmCoreOp::Nop; 16];
+        let mut targets = [WasmCtrlTarget {
+            has_else: false,
+            else_pc: 0,
+            end_pc: 0,
+        }; 16];
+        assert_eq!(
+            decode_wasm_body_ops(&bad_align_expr, &mut ops, &mut targets),
+            Err(WasmInterpError::InvalidMemArg)
+        );
+    }
+
+    #[test]
+    fn pass3_p1_wasm_module_rejects_bad_utf8_dup_exports_and_undeclared_mem_ops() {
+        // 1. Invalid UTF-8 in Section 7 export name ([0xff, 0xfe]) -> InvalidUtf8
+        let bad_utf8_mod: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, // header
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00, // type 0: () -> ()
+            0x03, 0x02, 0x01, 0x00, // func 0: type 0
+            0x07, 0x06, 0x01, 0x02, 0xff, 0xfe, 0x00, 0x00, // export invalid UTF-8
+            0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b, // code 0: 0 locals, end
+        ];
+        assert_eq!(
+            validate_wasm_module_core(bad_utf8_mod, WasmImportAllowlistPolicy::DenyAll),
+            Err(WasmInterpError::InvalidUtf8)
+        );
+
+        // 2. Duplicate export name "f" in Section 7 -> DuplicateExport
+        let dup_export_mod: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00,
+            0x07, 0x09, 0x02,
+            0x01, b'f', 0x00, 0x00,
+            0x01, b'f', 0x00, 0x00,
+            0x0a, 0x04, 0x01, 0x02, 0x00, 0x0b,
+        ];
+        assert_eq!(
+            validate_wasm_module_core(dup_export_mod, WasmImportAllowlistPolicy::DenyAll),
+            Err(WasmInterpError::DuplicateExport)
+        );
+
+        // 3. Memory op (memory.size = 0x3f 0x00) with zero memories declared -> NoMemoryDeclared
+        let no_mem_mod: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f, // () -> i32
+            0x03, 0x02, 0x01, 0x00,
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x3f, 0x00, 0x0b, // memory.size; end
+        ];
+        assert_eq!(
+            validate_wasm_module_core(no_mem_mod, WasmImportAllowlistPolicy::DenyAll),
+            Err(WasmInterpError::NoMemoryDeclared)
+        );
+
+        // 4. Positive control: same module WITH Section 5 memory (min=1) passes validation!
+        let with_mem_mod: &[u8] = &[
+            0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+            0x03, 0x02, 0x01, 0x00,
+            0x05, 0x03, 0x01, 0x00, 0x01, // memory min=1
+            0x0a, 0x06, 0x01, 0x04, 0x00, 0x3f, 0x00, 0x0b,
+        ];
+        assert!(validate_wasm_module_core(with_mem_mod, WasmImportAllowlistPolicy::DenyAll).is_ok());
+    }
 }

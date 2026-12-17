@@ -58,12 +58,12 @@ use crate::lean_kernel_ind_core::{
     spec_u32_seq_eq, spec_u32_tail_eq,
 };
 use crate::lean_kernel_level_core::{
-    is_strict_prop_sort, level_eq, validate_delta_non_shadowing, LeanKernelLevelError, LevelNode,
-    LevelNodeKind,
+    is_strict_prop_sort, level_eq, to_offset_checked, validate_delta_non_shadowing,
+    LeanKernelLevelError, LevelNode, LevelNodeKind,
 };
 #[cfg(verus_keep_ghost)]
 use crate::lean_kernel_level_core::{
-    lemma_param_not_strict_prop, spec_delta_non_shadowing_valid, spec_eval_level,
+    lemma_param_not_strict_prop, spec_delta_non_shadowing_valid, spec_eval_level, spec_imax,
     spec_layered_get, spec_layered_len, spec_level_dag_wf,
 };
 use crate::lean_kernel_whnf_core::{
@@ -637,6 +637,20 @@ pub open spec fn spec_verified_decl_summary_wf(s: VerifiedDeclSummary) -> bool {
         }
 }
 
+/// True iff `needle` occurs in `slice`.
+pub open spec fn spec_delta_id_in_seq(slice: Seq<u32>, needle: u32) -> bool {
+    exists|k: int| #![trigger slice[k]] 0 <= k < slice.len() && slice[k] == needle
+}
+
+/// True iff `needle` occurs as a `.name` in `summaries[..prefix_len]`.
+pub open spec fn spec_delta_name_in_summaries(
+    summaries: Seq<VerifiedDeclSummary>,
+    prefix_len: int,
+    needle: u32,
+) -> bool {
+    exists|k: int| #![trigger summaries[k]] 0 <= k < prefix_len && summaries[k].name == needle
+}
+
 /// True iff `policy` is satisfied (1-to-1 with `verify_binary_delta_export` target binding).
 pub open spec fn spec_target_root_policy_ok(policy: TargetRootPolicy) -> bool {
     match policy {
@@ -1113,6 +1127,119 @@ pub open spec fn spec_theorem_checked_witness(
         && spec_cic_def_eq(base_levels, delta_levels, exprs, w.val_ty, ty_expr)
 }
 
+/// True iff expression `e` has no free `BVar` at or above de Bruijn `cutoff` within `fuel` steps.
+/// For `cutoff == 0`, `e` contains no loose `BVar`s, so instantiating `BVar(0)` in `e` is the identity.
+pub open spec fn spec_expr_closed_above(
+    exprs: Seq<CicExprNode>,
+    e: u32,
+    cutoff: u32,
+    fuel: nat,
+) -> bool
+    decreases fuel,
+{
+    if (e as int) >= exprs.len() || fuel == 0nat {
+        false
+    } else {
+        let f = (fuel - 1) as nat;
+        let node = exprs[e as int];
+        match node.kind {
+            CicExprKind::BVar => node.a < cutoff,
+            CicExprKind::Sort
+            | CicExprKind::Const
+            | CicExprKind::LitNat
+            | CicExprKind::LitStr => true,
+            CicExprKind::App =>
+                spec_expr_closed_above(exprs, node.a, cutoff, f)
+                    && spec_expr_closed_above(exprs, node.b, cutoff, f),
+            CicExprKind::Lam | CicExprKind::ForallE =>
+                cutoff < u32::MAX
+                    && spec_expr_closed_above(exprs, node.a, cutoff, f)
+                    && spec_expr_closed_above(exprs, node.b, (cutoff + 1u32) as u32, f),
+            CicExprKind::LetE =>
+                cutoff < u32::MAX
+                    && spec_expr_closed_above(exprs, node.a, cutoff, f)
+                    && spec_expr_closed_above(exprs, node.b, cutoff, f)
+                    && spec_expr_closed_above(exprs, node.c, (cutoff + 1u32) as u32, f),
+            CicExprKind::Proj =>
+                spec_expr_closed_above(exprs, node.c, cutoff, f),
+        }
+    }
+}
+
+/// Fuel monotonicity for `spec_expr_closed_above`.
+pub proof fn lemma_expr_closed_above_mono(
+    exprs: Seq<CicExprNode>,
+    e: u32,
+    cutoff: u32,
+    f1: nat,
+    f2: nat,
+)
+    requires
+        f1 <= f2,
+        spec_expr_closed_above(exprs, e, cutoff, f1),
+    ensures
+        spec_expr_closed_above(exprs, e, cutoff, f2),
+    decreases f1,
+{
+    if f1 == 0nat {
+    } else {
+        let p1 = (f1 - 1) as nat;
+        let p2 = (f2 - 1) as nat;
+        let node = exprs[e as int];
+        match node.kind {
+            CicExprKind::BVar
+            | CicExprKind::Sort
+            | CicExprKind::Const
+            | CicExprKind::LitNat
+            | CicExprKind::LitStr => {}
+            CicExprKind::App => {
+                lemma_expr_closed_above_mono(exprs, node.a, cutoff, p1, p2);
+                lemma_expr_closed_above_mono(exprs, node.b, cutoff, p1, p2);
+            }
+            CicExprKind::Lam | CicExprKind::ForallE => {
+                lemma_expr_closed_above_mono(exprs, node.a, cutoff, p1, p2);
+                lemma_expr_closed_above_mono(exprs, node.b, (cutoff + 1u32) as u32, p1, p2);
+            }
+            CicExprKind::LetE => {
+                lemma_expr_closed_above_mono(exprs, node.a, cutoff, p1, p2);
+                lemma_expr_closed_above_mono(exprs, node.b, cutoff, p1, p2);
+                lemma_expr_closed_above_mono(exprs, node.c, (cutoff + 1u32) as u32, p1, p2);
+            }
+            CicExprKind::Proj => {
+                lemma_expr_closed_above_mono(exprs, node.c, cutoff, p1, p2);
+            }
+        }
+    }
+}
+
+/// Semantic exact `imax(u, v)` universe rule for `ForallE` under ALL parameter valuations:
+/// `eval(out, val) == if eval(v, val) == 0 { 0 } else if eval(u, val) >= eval(v, val) { eval(u, val) } else { eval(v, val) }`.
+pub open spec fn spec_level_is_imax(
+    base_levels: Seq<LevelNode>,
+    delta_levels: Seq<LevelNode>,
+    u: u32,
+    v: u32,
+    out: u32,
+) -> bool {
+    (u as int) < spec_layered_len(base_levels, delta_levels)
+        && (v as int) < spec_layered_len(base_levels, delta_levels)
+        && (out as int) < spec_layered_len(base_levels, delta_levels)
+        && forall|val: spec_fn(u32) -> nat|
+            #![trigger spec_eval_level(base_levels, delta_levels, out as int, val)]
+            {
+                let uv = spec_eval_level(base_levels, delta_levels, u as int, val);
+                let vv = spec_eval_level(base_levels, delta_levels, v as int, val);
+                spec_eval_level(base_levels, delta_levels, out as int, val)
+                    == if vv == 0nat {
+                        0nat
+                    } else if uv >= vv {
+                        uv
+                    } else {
+                        vv
+                    }
+            }
+}
+
 /// Height-indexed bidirectional CIC typing judgment `env; ctx ⊢ e : ty`
 /// (1-to-1 with `LeanExportCicSpec.CicHasType`).
 pub open spec fn spec_cic_has_type_in(
@@ -1149,9 +1276,9 @@ pub open spec fn spec_cic_has_type_in(
             CicExprKind::Const =>
                 match spec_env_lookup(env, node.a) {
                     Some(d) =>
-                        node.b == d.level_params_len
-                            && (node.b == 0u32 ==> ty == d.type_expr)
-                            && (node.b > 0u32 ==> ty == node.c),
+                        node.b == 0u32
+                            && d.level_params_len == 0u32
+                            && ty == d.type_expr,
                     None => false,
                 },
             CicExprKind::App => {
@@ -1179,7 +1306,9 @@ pub open spec fn spec_cic_has_type_in(
                         && spec_def_eq_at(
                             height, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a,
                         )
-                        && ty == node.c
+                        && spec_expr_closed_above(exprs, exprs[f_ty as int].b, 0u32, height)
+                        && node.c == exprs[f_ty as int].b
+                        && ty == exprs[f_ty as int].b
             }
             CicExprKind::Lam => {
                 ty == node.c
@@ -1213,6 +1342,13 @@ pub open spec fn spec_cic_has_type_in(
                         )
                         && ty == node.c
                         && exprs[ty as int].kind == CicExprKind::Sort
+                        && spec_level_is_imax(
+                            base_levels,
+                            delta_levels,
+                            exprs[u_sort as int].a,
+                            exprs[v_sort as int].a,
+                            exprs[ty as int].a,
+                        )
             }
             CicExprKind::LetE => {
                 exists|ty_sort: u32, val_ty: u32|
@@ -1590,7 +1726,9 @@ pub proof fn lemma_cic_has_type_env_weakening(
                                 height, base_levels, delta_levels, exprs, a_ty,
                                 exprs[f_ty as int].a,
                             )
-                            && ty == node.c;
+                            && spec_expr_closed_above(exprs, exprs[f_ty as int].b, 0u32, height)
+                            && node.c == exprs[f_ty as int].b
+                            && ty == exprs[f_ty as int].b;
                 lemma_cic_has_type_env_weakening(
                     h, base_levels, delta_levels, exprs, env, env_prime, cfg, ctx, node.a, f_ty,
                 );
@@ -1633,7 +1771,14 @@ pub proof fn lemma_cic_has_type_env_weakening(
                             seq![node.a].add(ctx), node.b, v_sort,
                         )
                         && ty == node.c
-                        && exprs[ty as int].kind == CicExprKind::Sort;
+                        && exprs[ty as int].kind == CicExprKind::Sort
+                        && spec_level_is_imax(
+                            base_levels,
+                            delta_levels,
+                            exprs[u_sort as int].a,
+                            exprs[v_sort as int].a,
+                            exprs[ty as int].a,
+                        );
                 lemma_cic_has_type_env_weakening(
                     h, base_levels, delta_levels, exprs, env, env_prime, cfg, ctx, node.a, u_sort,
                 );
@@ -1750,7 +1895,9 @@ pub proof fn lemma_cic_has_type_in_fuel_mono(
                                 h1, base_levels, delta_levels, exprs, a_ty,
                                 exprs[f_ty as int].a,
                             )
-                            && ty == node.c;
+                            && spec_expr_closed_above(exprs, exprs[f_ty as int].b, 0u32, h1)
+                            && node.c == exprs[f_ty as int].b
+                            && ty == exprs[f_ty as int].b;
                 lemma_cic_has_type_in_fuel_mono(
                     p1, p2, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, f_ty,
                 );
@@ -1770,6 +1917,7 @@ pub proof fn lemma_cic_has_type_in_fuel_mono(
                 lemma_def_eq_at_iff(
                     h2, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a,
                 );
+                lemma_expr_closed_above_mono(exprs, exprs[f_ty as int].b, 0u32, h1, h2);
             }
             CicExprKind::Lam => {
                 let dom_sort: u32 = choose|dom_sort: u32|
@@ -1802,7 +1950,14 @@ pub proof fn lemma_cic_has_type_in_fuel_mono(
                             seq![node.a].add(ctx), node.b, v_sort,
                         )
                         && ty == node.c
-                        && exprs[ty as int].kind == CicExprKind::Sort;
+                        && exprs[ty as int].kind == CicExprKind::Sort
+                        && spec_level_is_imax(
+                            base_levels,
+                            delta_levels,
+                            exprs[u_sort as int].a,
+                            exprs[v_sort as int].a,
+                            exprs[ty as int].a,
+                        );
                 lemma_cic_has_type_in_fuel_mono(
                     p1, p2, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, u_sort,
                 );
@@ -1848,6 +2003,172 @@ pub proof fn lemma_cic_has_type_in_fuel_mono(
                 lemma_def_eq_at_iff(h1, base_levels, delta_levels, exprs, val_ty, node.a);
                 lemma_cic_def_eq_in_mono(h1, h2, base_levels, delta_levels, exprs, val_ty, node.a);
                 lemma_def_eq_at_iff(h2, base_levels, delta_levels, exprs, val_ty, node.a);
+            }
+        }
+    }
+}
+
+/// Tail context weakening: appending outer bindings `extra` to the back of `ctx`
+/// preserves all de Bruijn indices `< ctx.len()` and therefore preserves `spec_cic_has_type_in`.
+proof fn lemma_cic_has_type_ctx_append(
+    height: nat,
+    base_levels: Seq<LevelNode>,
+    delta_levels: Seq<LevelNode>,
+    exprs: Seq<CicExprNode>,
+    env: Seq<CicDeclEntry>,
+    cfg: CicEnvConfig,
+    ctx: Seq<u32>,
+    extra: Seq<u32>,
+    e: u32,
+    ty: u32,
+)
+    requires
+        spec_cic_has_type_in(height, base_levels, delta_levels, exprs, env, cfg, ctx, e, ty),
+    ensures
+        spec_cic_has_type_in(
+            height, base_levels, delta_levels, exprs, env, cfg, ctx.add(extra), e, ty,
+        ),
+    decreases height,
+{
+    if height == 0nat {
+    } else {
+        let h = (height - 1) as nat;
+        let node = exprs[e as int];
+        match node.kind {
+            CicExprKind::BVar => {
+                assert(ctx.add(extra)[node.a as int] == ctx[node.a as int]);
+            }
+            CicExprKind::Sort
+            | CicExprKind::Const
+            | CicExprKind::LitNat
+            | CicExprKind::LitStr
+            | CicExprKind::Proj => {}
+            CicExprKind::App => {
+                let (f_ty, a_ty, dom_sort): (u32, u32, u32) =
+                    choose|f_ty: u32, a_ty: u32, dom_sort: u32|
+                        #![trigger
+                            exprs[f_ty as int],
+                            spec_def_eq_at(height, base_levels, delta_levels, exprs, a_ty, exprs[f_ty as int].a),
+                            exprs[dom_sort as int]
+                        ]
+                        (f_ty as int) < exprs.len()
+                            && (a_ty as int) < exprs.len()
+                            && exprs[f_ty as int].kind == CicExprKind::ForallE
+                            && (dom_sort as int) < exprs.len()
+                            && exprs[dom_sort as int].kind == CicExprKind::Sort
+                            && spec_cic_has_type_in(
+                                h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, f_ty,
+                            )
+                            && spec_cic_has_type_in(
+                                h, base_levels, delta_levels, exprs, env, cfg, ctx, node.b, a_ty,
+                            )
+                            && spec_cic_has_type_in(
+                                h, base_levels, delta_levels, exprs, env, cfg, ctx,
+                                exprs[f_ty as int].a, dom_sort,
+                            )
+                            && spec_def_eq_at(
+                                height, base_levels, delta_levels, exprs, a_ty,
+                                exprs[f_ty as int].a,
+                            )
+                            && spec_expr_closed_above(exprs, exprs[f_ty as int].b, 0u32, height)
+                            && node.c == exprs[f_ty as int].b
+                            && ty == exprs[f_ty as int].b;
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra, node.a, f_ty,
+                );
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra, node.b, a_ty,
+                );
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra,
+                    exprs[f_ty as int].a, dom_sort,
+                );
+            }
+            CicExprKind::Lam => {
+                let dom_sort: u32 = choose|dom_sort: u32|
+                    #![trigger exprs[dom_sort as int]]
+                    (dom_sort as int) < exprs.len()
+                        && exprs[dom_sort as int].kind == CicExprKind::Sort
+                        && spec_cic_has_type_in(
+                            h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, dom_sort,
+                        );
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra, node.a, dom_sort,
+                );
+                let ext = seq![node.a].add(ctx);
+                assert(ext.add(extra) =~= seq![node.a].add(ctx.add(extra)));
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ext, extra, node.b,
+                    exprs[ty as int].b,
+                );
+            }
+            CicExprKind::ForallE => {
+                let (u_sort, v_sort): (u32, u32) = choose|u_sort: u32, v_sort: u32|
+                    #![trigger exprs[u_sort as int], exprs[v_sort as int]]
+                    (u_sort as int) < exprs.len()
+                        && (v_sort as int) < exprs.len()
+                        && exprs[u_sort as int].kind == CicExprKind::Sort
+                        && exprs[v_sort as int].kind == CicExprKind::Sort
+                        && spec_cic_has_type_in(
+                            h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, u_sort,
+                        )
+                        && spec_cic_has_type_in(
+                            h, base_levels, delta_levels, exprs, env, cfg,
+                            seq![node.a].add(ctx), node.b, v_sort,
+                        )
+                        && ty == node.c
+                        && exprs[ty as int].kind == CicExprKind::Sort
+                        && spec_level_is_imax(
+                            base_levels,
+                            delta_levels,
+                            exprs[u_sort as int].a,
+                            exprs[v_sort as int].a,
+                            exprs[ty as int].a,
+                        );
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra, node.a, u_sort,
+                );
+                let ext = seq![node.a].add(ctx);
+                assert(ext.add(extra) =~= seq![node.a].add(ctx.add(extra)));
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ext, extra, node.b, v_sort,
+                );
+                assert(exprs[u_sort as int] == exprs[u_sort as int]);
+                assert(exprs[v_sort as int] == exprs[v_sort as int]);
+            }
+            CicExprKind::LetE => {
+                let (ty_sort, val_ty): (u32, u32) = choose|ty_sort: u32, val_ty: u32|
+                    #![trigger
+                        exprs[ty_sort as int],
+                        spec_def_eq_at(height, base_levels, delta_levels, exprs, val_ty, node.a)
+                    ]
+                    (ty_sort as int) < exprs.len()
+                        && (val_ty as int) < exprs.len()
+                        && exprs[ty_sort as int].kind == CicExprKind::Sort
+                        && spec_cic_has_type_in(
+                            h, base_levels, delta_levels, exprs, env, cfg, ctx, node.a, ty_sort,
+                        )
+                        && spec_cic_has_type_in(
+                            h, base_levels, delta_levels, exprs, env, cfg, ctx, node.b, val_ty,
+                        )
+                        && spec_def_eq_at(
+                            height, base_levels, delta_levels, exprs, val_ty, node.a,
+                        )
+                        && spec_cic_has_type_in(
+                            h, base_levels, delta_levels, exprs, env, cfg,
+                            seq![node.a].add(ctx), node.c, ty,
+                        );
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra, node.a, ty_sort,
+                );
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ctx, extra, node.b, val_ty,
+                );
+                let ext = seq![node.a].add(ctx);
+                assert(ext.add(extra) =~= seq![node.a].add(ctx.add(extra)));
+                lemma_cic_has_type_ctx_append(
+                    h, base_levels, delta_levels, exprs, env, cfg, ext, extra, node.c, ty,
+                );
             }
         }
     }
@@ -3217,6 +3538,90 @@ pub const fn verify_decl_summary_wf(s: VerifiedDeclSummary) -> bool {
     }
 }
 
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res <==> spec_delta_id_in_seq(slice@, needle),
+))]
+fn slice_contains_u32(slice: &[u32], needle: u32) -> bool {
+    let mut k: usize = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= k <= slice@.len(),
+            forall|j: int| #![trigger slice@[j]] 0 <= j < k ==> slice@[j] != needle,
+        decreases slice@.len() - k,
+    ))]
+    while k < slice.len() {
+        if slice[k] == needle {
+            return true;
+        }
+        k = k + 1usize;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        prefix_len <= summaries@.len(),
+    ensures
+        res <==> spec_delta_name_in_summaries(summaries@, prefix_len as int, needle),
+))]
+fn summaries_prefix_contains_name(
+    summaries: &[VerifiedDeclSummary],
+    prefix_len: usize,
+    needle: u32,
+) -> bool {
+    let mut k: usize = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= k <= prefix_len,
+            prefix_len <= summaries@.len(),
+            forall|j: int| #![trigger summaries@[j]] 0 <= j < k ==> summaries@[j].name != needle,
+        decreases prefix_len - k,
+    ))]
+    while k < prefix_len {
+        if summaries[k].name == needle {
+            return true;
+        }
+        k = k + 1usize;
+    }
+    false
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        res.is_ok() ==> forall|k: int| #![trigger sorted_delta_decl_ids@[k]]
+            0 <= k < sorted_delta_decl_ids@.len() ==>
+                spec_delta_name_in_summaries(
+                    delta_summaries@, delta_summaries@.len() as int, sorted_delta_decl_ids@[k],
+                ),
+))]
+fn check_all_delta_ids_covered(
+    sorted_delta_decl_ids: &[u32],
+    delta_summaries: &[VerifiedDeclSummary],
+) -> Result<(), DriverCoreError> {
+    let mut d_idx: usize = 0usize;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            0 <= d_idx <= sorted_delta_decl_ids@.len(),
+            forall|k: int| #![trigger sorted_delta_decl_ids@[k]]
+                0 <= k < d_idx ==> spec_delta_name_in_summaries(
+                    delta_summaries@, delta_summaries@.len() as int, sorted_delta_decl_ids@[k],
+                ),
+        decreases sorted_delta_decl_ids@.len() - d_idx,
+    ))]
+    while d_idx < sorted_delta_decl_ids.len() {
+        if !summaries_prefix_contains_name(
+            delta_summaries,
+            delta_summaries.len(),
+            sorted_delta_decl_ids[d_idx],
+        ) {
+            return Err(DriverCoreError::InvalidDecl);
+        }
+        d_idx = d_idx + 1usize;
+    }
+    Ok(())
+}
+
 /// End-to-end Verus-verified `NLD1` delta-overlay & declaration-stream certification driver
 /// (`verify_export_delta_driver`, `r[KDRV-E2E-01]`, `r[KDRV-INV-01]`):
 ///
@@ -3226,11 +3631,14 @@ pub const fn verify_decl_summary_wf(s: VerifiedDeclSummary) -> bool {
 ///    exact `base_decl_count` match, zero duplicate delta decls, zero shadowing of ANY base decl,
 /// 3. Arena capacity bounds (`delta_expr_nodes <= limits.max_expr_nodes`, zero `u32`/`usize`
 ///    overflow on `base_expr_nodes + delta_expr_nodes`),
-/// 4. Every delta declaration summary in `delta_summaries` satisfies
+/// 4. Exact 1-to-1 bijection between `delta_summaries` names and `sorted_delta_decl_ids`
+///    (same cardinality, pairwise distinct summary names, every summary name present in
+///    `sorted_delta_decl_ids`, every delta decl ID covered by a verified summary),
+/// 5. Every delta declaration summary in `delta_summaries` satisfies
 ///    `spec_verified_decl_summary_wf` (`Thm` strict `Sort 0` + matching proof, `Def`/`Opaque`
 ///    matching value, permitted axioms strictly `⊆ {propext, Classical.choice, Quot.sound}`),
-/// 5. Combined `permitted_axiom_mask` (base + delta) satisfies `spec_axiom_mask_permitted`,
-/// 6. Consumer-owned `TargetRootPolicy` satisfied (`spec_target_root_policy_ok`).
+/// 6. Combined `permitted_axiom_mask` (base + delta) satisfies `spec_axiom_mask_permitted`,
+/// 7. Consumer-owned `TargetRootPolicy` satisfied (`spec_target_root_policy_ok`).
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
@@ -3248,6 +3656,7 @@ pub const fn verify_decl_summary_wf(s: VerifiedDeclSummary) -> bool {
                 && spec_axiom_mask_permitted(receipt.permitted_axiom_mask)
                 && spec_target_root_policy_ok(target_policy)
                 && receipt.base_decl_count == base_decl_count
+                && delta_summaries@.len() == sorted_delta_decl_ids@.len()
                 && receipt.delta_checked_decls == delta_summaries@.len()
                 && receipt.delta_checked_decls <= limits.max_decls
                 && receipt.delta_checked_theorems <= receipt.delta_checked_decls
@@ -3260,7 +3669,19 @@ pub const fn verify_decl_summary_wf(s: VerifiedDeclSummary) -> bool {
                     == (base_expr_nodes as int) + (delta_expr_nodes as int)
                 && (forall|k: int| #![trigger delta_summaries@[k]]
                     0 <= k < delta_summaries@.len() ==>
-                        spec_verified_decl_summary_wf(delta_summaries@[k])),
+                        spec_verified_decl_summary_wf(delta_summaries@[k]))
+                && (forall|i: int, j: int|
+                    #![trigger delta_summaries@[i], delta_summaries@[j]]
+                    0 <= i < j < delta_summaries@.len() ==>
+                        delta_summaries@[i].name != delta_summaries@[j].name)
+                && (forall|i: int| #![trigger delta_summaries@[i]]
+                    0 <= i < delta_summaries@.len() ==>
+                        spec_delta_id_in_seq(sorted_delta_decl_ids@, delta_summaries@[i].name))
+                && (forall|k: int| #![trigger sorted_delta_decl_ids@[k]]
+                    0 <= k < sorted_delta_decl_ids@.len() ==>
+                        spec_delta_name_in_summaries(
+                            delta_summaries@, delta_summaries@.len() as int, sorted_delta_decl_ids@[k],
+                        )),
             Err(_) => true,
         },
 ))]
@@ -3324,6 +3745,9 @@ pub fn verify_export_delta_driver(
         }
     }
 
+    if delta_summaries.len() != sorted_delta_decl_ids.len() {
+        return Err(DriverCoreError::InvalidDecl);
+    }
     if delta_summaries.len() > limits.max_decls {
         return Err(DriverCoreError::DeclLimitExceeded);
     }
@@ -3336,17 +3760,30 @@ pub fn verify_export_delta_driver(
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
             0 <= i <= delta_summaries@.len(),
+            delta_summaries@.len() == sorted_delta_decl_ids@.len(),
             delta_summaries@.len() <= limits.max_decls,
             checked_theorems <= i,
             checked_defs <= i,
             spec_axiom_mask_permitted(axiom_mask),
             forall|k: int| #![trigger delta_summaries@[k]]
                 0 <= k < i ==> spec_verified_decl_summary_wf(delta_summaries@[k]),
+            forall|a: int, b: int|
+                #![trigger delta_summaries@[a], delta_summaries@[b]]
+                0 <= a < b < i ==> delta_summaries@[a].name != delta_summaries@[b].name,
+            forall|a: int| #![trigger delta_summaries@[a]]
+                0 <= a < i ==>
+                    spec_delta_id_in_seq(sorted_delta_decl_ids@, delta_summaries@[a].name),
         decreases delta_summaries@.len() - i,
     ))]
     while i < delta_summaries.len() {
         let s = delta_summaries[i];
         if !verify_decl_summary_wf(s) {
+            return Err(DriverCoreError::InvalidDecl);
+        }
+        if summaries_prefix_contains_name(delta_summaries, i, s.name) {
+            return Err(DriverCoreError::DeltaDuplicateDecl);
+        }
+        if !slice_contains_u32(sorted_delta_decl_ids, s.name) {
             return Err(DriverCoreError::InvalidDecl);
         }
         let bit = s.permitted_axiom_bit;
@@ -3370,6 +3807,8 @@ pub fn verify_export_delta_driver(
         }
         i = i + 1usize;
     }
+
+    check_all_delta_ids_covered(sorted_delta_decl_ids, delta_summaries)?;
 
     let target_ok = match target_policy {
         TargetRootPolicy::NoTargetNoStmt => true,
@@ -3535,6 +3974,269 @@ pub fn check_def_eq_fuel_driver(
     Ok(ans)
 }
 
+/// Fuel-bounded closedness check matching `spec_expr_closed_above`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        fuel == 0u32 ==> res == Err(DriverCoreError::FuelExhausted),
+        res == Ok(true) ==> spec_expr_closed_above(exprs@, e, cutoff, fuel as nat),
+    decreases fuel,
+))]
+fn expr_closed_above_fuel(
+    exprs: &[CicExprNode],
+    e: u32,
+    cutoff: u32,
+    fuel: u32,
+) -> Result<bool, DriverCoreError> {
+    if fuel == 0u32 {
+        return Err(DriverCoreError::FuelExhausted);
+    }
+    if (e as usize) >= exprs.len() {
+        return Ok(false);
+    }
+    let sub_fuel = fuel - 1u32;
+    let node = exprs[e as usize];
+    match node.kind {
+        CicExprKind::BVar => Ok(node.a < cutoff),
+        CicExprKind::Sort | CicExprKind::Const | CicExprKind::LitNat | CicExprKind::LitStr => {
+            Ok(true)
+        }
+        CicExprKind::App => {
+            let ok_a = expr_closed_above_fuel(exprs, node.a, cutoff, sub_fuel)?;
+            if !ok_a {
+                return Ok(false);
+            }
+            expr_closed_above_fuel(exprs, node.b, cutoff, sub_fuel)
+        }
+        CicExprKind::Lam | CicExprKind::ForallE => {
+            if cutoff == u32::MAX {
+                return Ok(false);
+            }
+            let ok_a = expr_closed_above_fuel(exprs, node.a, cutoff, sub_fuel)?;
+            if !ok_a {
+                return Ok(false);
+            }
+            expr_closed_above_fuel(exprs, node.b, cutoff + 1u32, sub_fuel)
+        }
+        CicExprKind::LetE => {
+            if cutoff == u32::MAX {
+                return Ok(false);
+            }
+            let ok_a = expr_closed_above_fuel(exprs, node.a, cutoff, sub_fuel)?;
+            if !ok_a {
+                return Ok(false);
+            }
+            let ok_b = expr_closed_above_fuel(exprs, node.b, cutoff, sub_fuel)?;
+            if !ok_b {
+                return Ok(false);
+            }
+            expr_closed_above_fuel(exprs, node.c, cutoff + 1u32, sub_fuel)
+        }
+        CicExprKind::Proj => expr_closed_above_fuel(exprs, node.c, cutoff, sub_fuel),
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(node) => (id as int) < spec_layered_len(base_levels@, delta_levels@)
+                && node == spec_layered_get(base_levels@, delta_levels@, id as int),
+            Err(_) => (id as int) >= spec_layered_len(base_levels@, delta_levels@),
+        },
+))]
+fn get_layered_level_node(
+    base_levels: &[LevelNode],
+    delta_levels: &[LevelNode],
+    id: u32,
+) -> Result<LevelNode, DriverCoreError> {
+    let idx = id as usize;
+    let base_len = base_levels.len();
+    if idx < base_len {
+        return Ok(base_levels[idx]);
+    }
+    let d_idx = idx - base_len;
+    if d_idx < delta_levels.len() {
+        return Ok(delta_levels[d_idx]);
+    }
+    Err(DriverCoreError::TypeMismatch)
+}
+
+/// Verifies `spec_level_is_imax(base_levels, delta_levels, u, v, out)` fail-closed.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        spec_level_dag_wf(base_levels@, delta_levels@),
+    ensures
+        fuel == 0u32 ==> res == Err(DriverCoreError::FuelExhausted),
+        res == Ok(true) ==> spec_level_is_imax(base_levels@, delta_levels@, u, v, out),
+))]
+fn check_level_is_imax(
+    base_levels: &[LevelNode],
+    delta_levels: &[LevelNode],
+    u: u32,
+    v: u32,
+    out: u32,
+    fuel: u32,
+) -> Result<bool, DriverCoreError> {
+    if fuel == 0u32 {
+        return Err(DriverCoreError::FuelExhausted);
+    }
+    let _u_node = match get_layered_level_node(base_levels, delta_levels, u) {
+        Ok(n) => n,
+        Err(_) => return Ok(false),
+    };
+    let _v_node = match get_layered_level_node(base_levels, delta_levels, v) {
+        Ok(n) => n,
+        Err(_) => return Ok(false),
+    };
+    let out_node = match get_layered_level_node(base_levels, delta_levels, out) {
+        Ok(n) => n,
+        Err(_) => return Ok(false),
+    };
+    if matches!(out_node.kind, LevelNodeKind::IMax) && out_node.a == u && out_node.b == v {
+        #[cfg(verus_keep_ghost)]
+        proof! {
+            assert forall|val: spec_fn(u32) -> nat|
+                #![trigger spec_eval_level(base_levels@, delta_levels@, out as int, val)]
+                {
+                    let uv = spec_eval_level(base_levels@, delta_levels@, u as int, val);
+                    let vv = spec_eval_level(base_levels@, delta_levels@, v as int, val);
+                    spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                        == if vv == 0nat {
+                            0nat
+                        } else if uv >= vv {
+                            uv
+                        } else {
+                            vv
+                        }
+                } by {
+                assert(spec_layered_get(base_levels@, delta_levels@, out as int) == out_node);
+                assert(spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                    == spec_imax(
+                        spec_eval_level(base_levels@, delta_levels@, u as int, val),
+                        spec_eval_level(base_levels@, delta_levels@, v as int, val),
+                    ));
+            };
+        }
+        return Ok(true);
+    }
+    let v_is_prop = match is_strict_prop_sort(base_levels, delta_levels, v, fuel) {
+        Ok(b) => b,
+        Err(_) => return Err(DriverCoreError::FuelExhausted),
+    };
+    if v_is_prop {
+        let out_is_prop = match is_strict_prop_sort(base_levels, delta_levels, out, fuel) {
+            Ok(b) => b,
+            Err(_) => return Err(DriverCoreError::FuelExhausted),
+        };
+        if out_is_prop {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|val: spec_fn(u32) -> nat|
+                    #![trigger spec_eval_level(base_levels@, delta_levels@, out as int, val)]
+                    {
+                        let uv = spec_eval_level(base_levels@, delta_levels@, u as int, val);
+                        let vv = spec_eval_level(base_levels@, delta_levels@, v as int, val);
+                        spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                            == if vv == 0nat {
+                                0nat
+                            } else if uv >= vv {
+                                uv
+                            } else {
+                                vv
+                            }
+                    } by {
+                    assert(spec_eval_level(base_levels@, delta_levels@, v as int, val) == 0nat);
+                    assert(spec_eval_level(base_levels@, delta_levels@, out as int, val) == 0nat);
+                };
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let u_is_prop = match is_strict_prop_sort(base_levels, delta_levels, u, fuel) {
+        Ok(b) => b,
+        Err(_) => return Err(DriverCoreError::FuelExhausted),
+    };
+    if u_is_prop || u == v {
+        let eq = match level_eq(base_levels, delta_levels, out, v, fuel) {
+            Ok(b) => b,
+            Err(_) => return Err(DriverCoreError::FuelExhausted),
+        };
+        if eq {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|val: spec_fn(u32) -> nat|
+                    #![trigger spec_eval_level(base_levels@, delta_levels@, out as int, val)]
+                    {
+                        let uv = spec_eval_level(base_levels@, delta_levels@, u as int, val);
+                        let vv = spec_eval_level(base_levels@, delta_levels@, v as int, val);
+                        spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                            == if vv == 0nat {
+                                0nat
+                            } else if uv >= vv {
+                                uv
+                            } else {
+                                vv
+                            }
+                    } by {
+                    assert(spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                        == spec_eval_level(base_levels@, delta_levels@, v as int, val));
+                    if u_is_prop {
+                        assert(spec_eval_level(base_levels@, delta_levels@, u as int, val) == 0nat);
+                    }
+                };
+            }
+            return Ok(true);
+        }
+        return Ok(false);
+    }
+    let (bu, ou) = match to_offset_checked(base_levels, delta_levels, u, fuel) {
+        Ok(pair) => pair,
+        Err(LeanKernelLevelError::FuelExhausted) => return Err(DriverCoreError::FuelExhausted),
+        Err(_) => return Ok(false),
+    };
+    let (bv, ov) = match to_offset_checked(base_levels, delta_levels, v, fuel) {
+        Ok(pair) => pair,
+        Err(LeanKernelLevelError::FuelExhausted) => return Err(DriverCoreError::FuelExhausted),
+        Err(_) => return Ok(false),
+    };
+    let (bo, oo) = match to_offset_checked(base_levels, delta_levels, out, fuel) {
+        Ok(pair) => pair,
+        Err(LeanKernelLevelError::FuelExhausted) => return Err(DriverCoreError::FuelExhausted),
+        Err(_) => return Ok(false),
+    };
+    if bu == bv && bv == bo && ov > 0u32 {
+        let expected_off = if ou >= ov { ou } else { ov };
+        if oo == expected_off {
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                assert forall|val: spec_fn(u32) -> nat|
+                    #![trigger spec_eval_level(base_levels@, delta_levels@, out as int, val)]
+                    {
+                        let uv = spec_eval_level(base_levels@, delta_levels@, u as int, val);
+                        let vv = spec_eval_level(base_levels@, delta_levels@, v as int, val);
+                        spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                            == if vv == 0nat {
+                                0nat
+                            } else if uv >= vv {
+                                uv
+                            } else {
+                                vv
+                            }
+                    } by {
+                    assert(spec_eval_level(base_levels@, delta_levels@, u as int, val)
+                        == spec_eval_level(base_levels@, delta_levels@, bu as int, val) + ou as nat);
+                    assert(spec_eval_level(base_levels@, delta_levels@, v as int, val)
+                        == spec_eval_level(base_levels@, delta_levels@, bv as int, val) + ov as nat);
+                    assert(spec_eval_level(base_levels@, delta_levels@, out as int, val)
+                        == spec_eval_level(base_levels@, delta_levels@, bo as int, val) + oo as nat);
+                };
+            }
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Fuel-bounded closed-context bidirectional type inference (`LeanExportCicSpec.inferTypeFuel`):
 /// - `fuel == 0 ==> Err(FuelExhausted)` (fail-closed),
 /// - `Ok(ty) ==> spec_cic_has_type(base_levels, delta_levels, exprs, env, cfg, Seq::empty(), e, ty)`.
@@ -3615,10 +4317,10 @@ pub fn infer_type_closed_fuel_driver(
         }
         CicExprKind::Const => match env_lookup_exec(env, node.a) {
             Some(d) => {
-                if node.b != d.level_params_len {
+                if node.b != d.level_params_len || node.b > 0u32 {
                     return Err(DriverCoreError::UniverseArityMismatch);
                 }
-                let out_ty = if node.b == 0u32 { d.type_expr } else { node.c };
+                let out_ty = d.type_expr;
                 if (out_ty as usize) >= exprs.len() {
                     return Err(DriverCoreError::TypeMismatch);
                 }
@@ -3642,6 +4344,14 @@ pub fn infer_type_closed_fuel_driver(
                 return Err(DriverCoreError::NotAFunction);
             }
             let dom = f_ty_node.a;
+            let cod = f_ty_node.b;
+            if node.c != cod {
+                return Err(DriverCoreError::TypeMismatch);
+            }
+            let cod_closed = expr_closed_above_fuel(exprs, cod, 0u32, fuel)?;
+            if !cod_closed {
+                return Err(DriverCoreError::TypeMismatch);
+            }
             let a_ty = infer_type_closed_fuel_driver(
                 base_levels, delta_levels, exprs, env, cfg, node.b, sub_fuel,
             )?;
@@ -3658,6 +4368,7 @@ pub fn infer_type_closed_fuel_driver(
             #[cfg(verus_keep_ghost)]
             proof! {
                 assert(dom == exprs@[f_ty as int].a);
+                assert(cod == exprs@[f_ty as int].b);
                 assert(((fuel as nat) - 1) as nat == (sub_fuel as nat));
                 lemma_def_eq_at_iff(
                     fuel as nat, base_levels@, delta_levels@, exprs@, a_ty, exprs@[f_ty as int].a,
@@ -3665,6 +4376,61 @@ pub fn infer_type_closed_fuel_driver(
                 assert(exprs@[f_ty as int] == exprs@[f_ty as int]);
                 assert(exprs@[a_ty as int] == exprs@[a_ty as int]);
                 assert(exprs@[dom_sort as int] == exprs@[dom_sort as int]);
+                assert(spec_cic_has_type_in(
+                    fuel as nat, base_levels@, delta_levels@, exprs@, env@, cfg, Seq::empty(),
+                    e, cod,
+                ));
+            }
+            Ok(cod)
+        }
+        CicExprKind::ForallE => {
+            let u_sort = infer_type_closed_fuel_driver(
+                base_levels, delta_levels, exprs, env, cfg, node.a, sub_fuel,
+            )?;
+            let u_node = exprs[u_sort as usize];
+            if !matches!(u_node.kind, CicExprKind::Sort) {
+                return Err(DriverCoreError::NotAType);
+            }
+            let v_sort = infer_type_closed_fuel_driver(
+                base_levels, delta_levels, exprs, env, cfg, node.b, sub_fuel,
+            )?;
+            let v_node = exprs[v_sort as usize];
+            if !matches!(v_node.kind, CicExprKind::Sort) {
+                return Err(DriverCoreError::NotAType);
+            }
+            let out_node = exprs[node.c as usize];
+            if !matches!(out_node.kind, CicExprKind::Sort) {
+                return Err(DriverCoreError::NotAType);
+            }
+            let imax_ok = check_level_is_imax(
+                base_levels,
+                delta_levels,
+                u_node.a,
+                v_node.a,
+                out_node.a,
+                fuel,
+            )?;
+            if !imax_ok {
+                return Err(DriverCoreError::TypeMismatch);
+            }
+            #[cfg(verus_keep_ghost)]
+            proof! {
+                let extra = seq![node.a];
+                assert(Seq::<u32>::empty().add(extra) =~= seq![node.a].add(Seq::<u32>::empty()));
+                lemma_cic_has_type_ctx_append(
+                    sub_fuel as nat,
+                    base_levels@,
+                    delta_levels@,
+                    exprs@,
+                    env@,
+                    cfg,
+                    Seq::empty(),
+                    extra,
+                    node.b,
+                    v_sort,
+                );
+                assert(exprs@[u_sort as int] == u_node);
+                assert(exprs@[v_sort as int] == v_node);
                 assert(spec_cic_has_type_in(
                     fuel as nat, base_levels@, delta_levels@, exprs@, env@, cfg, Seq::empty(),
                     e, node.c,
@@ -3704,7 +4470,7 @@ pub fn infer_type_closed_fuel_driver(
             }
             Ok(cfg.string_const_expr)
         }
-        CicExprKind::Lam | CicExprKind::ForallE | CicExprKind::LetE | CicExprKind::Proj => {
+        CicExprKind::Lam | CicExprKind::LetE | CicExprKind::Proj => {
             Err(DriverCoreError::TypeMismatch)
         }
     }
@@ -3975,4 +4741,286 @@ pub fn check_theorem_fuel_driver(
         ));
     }
     Ok(d.type_expr)
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+    use crate::lean_kernel_level_core::{
+        level_node_imax, level_node_param, level_node_succ, level_node_zero,
+    };
+
+    fn test_cfg() -> CicEnvConfig {
+        CicEnvConfig {
+            nat_name: 100,
+            nat_const_expr: 0,
+            nat_pinned: false,
+            string_name: 101,
+            string_const_expr: 0,
+            string_pinned: false,
+        }
+    }
+
+    fn mk_decl(
+        name: u32,
+        kind: DriverDeclKind,
+        level_params_len: u32,
+        type_expr: u32,
+        value_expr: Option<u32>,
+        permitted: bool,
+    ) -> CicDeclEntry {
+        CicDeclEntry {
+            name,
+            kind,
+            level_params_len,
+            type_expr,
+            value_expr,
+            axiom_permitted: permitted,
+            quot_eq_single_ctor: false,
+            ind_mutual_scc_valid: true,
+            ind_ctors_strictly_positive: true,
+            ctor_parent_ind: 0,
+            is_struct_proj_target: false,
+        }
+    }
+
+    #[test]
+    fn pass3_p0_cic_app_const_foralle_reject_forgeries_fail_closed() {
+        let levels = [
+            level_node_zero(),      // 0: 0 (Prop)
+            level_node_succ(0),     // 1: 1 (Type 0)
+            level_node_succ(1),     // 2: 2 (Type 1)
+            level_node_param(9),    // 3: u
+            level_node_imax(3, 0),  // 4: imax(u, 0) == 0
+        ];
+        let delta_levels: [LevelNode; 0] = [];
+        let cfg = test_cfg();
+
+        // Expressions:
+        // 0: Sort 0 (Prop) -> succ 1
+        // 1: Sort 1 (Type 0) -> succ 2
+        // 2: Sort 2 (Type 1)
+        // 3: Const(1 = P)
+        // 4: Const(2 = False)
+        // 5: ForallE(P -> P) with c = Sort 0 (imax(0, 0) = 0)
+        // 6: Const(3 = f) : P -> P
+        // 7: Const(4 = p) : P
+        // 8: App(f, p) with FORGED c = False (4)
+        // 9: App(f, p) with VALID c = P (3)
+        // 10: Const(5 = poly_c) with level_params_len=1, forged c = False (4)
+        // 11: ForallE(Type 0 -> Prop) with FORGED c = Sort 1 (wrong imax(1, 0) = 0 != 1)
+        // 12: ForallE(Type 0 -> Prop) with VALID c = Sort 0 (imax(1, 0) = 0)
+        // 13: ForallE(Prop -> Type 0) with FORGED c = Sort 0 (wrong imax(0, 1) = 1 != 0)
+        // 14: ForallE(Prop -> Type 0) with VALID c = Sort 1 (imax(0, 1) = 1)
+        // 15: BVar(0)
+        // 16: ForallE(P -> BVar(0)) (dependent codomain) with c = Sort 0
+        // 17: Const(6 = dep_f) : ForallE(P -> BVar(0))
+        // 18: App(dep_f, p) with c = BVar(0) (15)
+        let exprs = [
+            CicExprNode { kind: CicExprKind::Sort, a: 0, b: 1, c: 0 },    // 0: Prop
+            CicExprNode { kind: CicExprKind::Sort, a: 1, b: 2, c: 0 },    // 1: Type 0
+            CicExprNode { kind: CicExprKind::Sort, a: 2, b: 2, c: 0 },    // 2: Type 1
+            CicExprNode { kind: CicExprKind::Const, a: 1, b: 0, c: 0 },   // 3: P
+            CicExprNode { kind: CicExprKind::Const, a: 2, b: 0, c: 0 },   // 4: False
+            CicExprNode { kind: CicExprKind::ForallE, a: 3, b: 3, c: 0 }, // 5: P -> P : Prop
+            CicExprNode { kind: CicExprKind::Const, a: 3, b: 0, c: 0 },   // 6: f
+            CicExprNode { kind: CicExprKind::Const, a: 4, b: 0, c: 0 },   // 7: p
+            CicExprNode { kind: CicExprKind::App, a: 6, b: 7, c: 4 },     // 8: App(f, p) forged False
+            CicExprNode { kind: CicExprKind::App, a: 6, b: 7, c: 3 },     // 9: App(f, p) valid P
+            CicExprNode { kind: CicExprKind::Const, a: 5, b: 1, c: 4 },   // 10: poly_c forged False
+            CicExprNode { kind: CicExprKind::ForallE, a: 1, b: 3, c: 1 }, // 11: Type0->P (u=2,v=0,imax=0) bad Sort 1
+            CicExprNode { kind: CicExprKind::ForallE, a: 1, b: 3, c: 0 }, // 12: Type0->P (u=2,v=0,imax=0) ok Sort 0
+            CicExprNode { kind: CicExprKind::ForallE, a: 3, b: 0, c: 0 }, // 13: P->Prop (u=0,v=1,imax=1) bad Sort 0
+            CicExprNode { kind: CicExprKind::ForallE, a: 3, b: 0, c: 1 }, // 14: P->Prop (u=0,v=1,imax=1) ok Sort 1
+            CicExprNode { kind: CicExprKind::BVar, a: 0, b: 0, c: 0 },    // 15: BVar(0)
+            CicExprNode { kind: CicExprKind::ForallE, a: 3, b: 15, c: 0 }, // 16: dependent Pi
+            CicExprNode { kind: CicExprKind::Const, a: 6, b: 0, c: 0 },   // 17: dep_f
+            CicExprNode { kind: CicExprKind::App, a: 17, b: 7, c: 15 },   // 18: App(dep_f, p)
+        ];
+
+        // 1. P0 Exploit: f : P -> P applied to p : P with node.c = False MUST FAIL check_theorem_fuel_driver!
+        let forged_app_env = [
+            mk_decl(20, DriverDeclKind::Thm, 0, 4, Some(8), false), // thm bad : False := App(f, p)[c=False]
+            mk_decl(4, DriverDeclKind::Axiom, 0, 3, None, true),    // p : P
+            mk_decl(3, DriverDeclKind::Axiom, 0, 5, None, true),    // f : P -> P
+            mk_decl(2, DriverDeclKind::Axiom, 0, 0, None, true),    // False : Prop
+            mk_decl(1, DriverDeclKind::Axiom, 0, 0, None, true),    // P : Prop
+        ];
+        assert_eq!(
+            check_theorem_fuel_driver(&levels, &delta_levels, &exprs, &forged_app_env, cfg, 20, 32),
+            Err(DriverCoreError::TypeMismatch)
+        );
+
+        // 2. Positive control: f : P -> P applied to p : P with node.c = P MUST PASS!
+        let valid_app_env = [
+            mk_decl(21, DriverDeclKind::Thm, 0, 3, Some(9), false), // thm ok : P := App(f, p)[c=P]
+            mk_decl(4, DriverDeclKind::Axiom, 0, 3, None, true),
+            mk_decl(3, DriverDeclKind::Axiom, 0, 5, None, true),
+            mk_decl(2, DriverDeclKind::Axiom, 0, 0, None, true),
+            mk_decl(1, DriverDeclKind::Axiom, 0, 0, None, true),
+        ];
+        assert_eq!(
+            check_theorem_fuel_driver(&levels, &delta_levels, &exprs, &valid_app_env, cfg, 21, 32),
+            Ok(3)
+        );
+
+        // 3. P0 Const exploit: polymorphic Const (node.b > 0) with forged node.c = False MUST FAIL!
+        let forged_const_env = [
+            mk_decl(22, DriverDeclKind::Thm, 0, 4, Some(10), false),
+            mk_decl(5, DriverDeclKind::Axiom, 1, 3, None, true),
+            mk_decl(2, DriverDeclKind::Axiom, 0, 0, None, true),
+            mk_decl(1, DriverDeclKind::Axiom, 0, 0, None, true),
+        ];
+        assert_eq!(
+            check_theorem_fuel_driver(&levels, &delta_levels, &exprs, &forged_const_env, cfg, 22, 32),
+            Err(DriverCoreError::UniverseArityMismatch)
+        );
+
+        // 4. P0 ForallE imax check: wrong Sort MUST FAIL, exact imax MUST PASS!
+        assert_eq!(
+            infer_type_closed_fuel_driver(&levels, &delta_levels, &exprs, &valid_app_env, cfg, 11, 16),
+            Err(DriverCoreError::TypeMismatch)
+        );
+        assert_eq!(
+            infer_type_closed_fuel_driver(&levels, &delta_levels, &exprs, &valid_app_env, cfg, 12, 16),
+            Ok(0)
+        );
+        assert_eq!(
+            infer_type_closed_fuel_driver(&levels, &delta_levels, &exprs, &valid_app_env, cfg, 13, 16),
+            Err(DriverCoreError::TypeMismatch)
+        );
+        assert_eq!(
+            infer_type_closed_fuel_driver(&levels, &delta_levels, &exprs, &valid_app_env, cfg, 14, 16),
+            Ok(1)
+        );
+
+        // 5. P0 Dependent App codomain (contains free BVar(0)) MUST FAIL closed!
+        let dep_env = [
+            mk_decl(6, DriverDeclKind::Axiom, 0, 16, None, true),
+            mk_decl(4, DriverDeclKind::Axiom, 0, 3, None, true),
+            mk_decl(1, DriverDeclKind::Axiom, 0, 0, None, true),
+        ];
+        assert_eq!(
+            infer_type_closed_fuel_driver(&levels, &delta_levels, &exprs, &dep_env, cfg, 18, 16),
+            Err(DriverCoreError::TypeMismatch)
+        );
+    }
+
+    #[test]
+    fn pass3_p1_verify_export_delta_driver_enforces_summary_bijection() {
+        let base_hash = [0x11u8; 32];
+        let base_ids = [1u32, 2];
+        let delta_ids = [10u32, 20];
+        let limits = DriverLimits {
+            max_steps: 1000,
+            max_depth: 64,
+            max_expr_nodes: 1024,
+            max_decls: 64,
+        };
+        let s10 = VerifiedDeclSummary {
+            name: 10,
+            kind: DriverDeclKind::Def,
+            permitted_axiom_bit: 0,
+            is_monomorphic: true,
+            type_is_strict_prop: false,
+            value_matches_type: true,
+            kind_obligations_verified: true,
+        };
+        let s20 = VerifiedDeclSummary {
+            name: 20,
+            kind: DriverDeclKind::Thm,
+            permitted_axiom_bit: 0,
+            is_monomorphic: true,
+            type_is_strict_prop: true,
+            value_matches_type: true,
+            kind_obligations_verified: true,
+        };
+        let s99 = VerifiedDeclSummary {
+            name: 99,
+            kind: DriverDeclKind::Def,
+            permitted_axiom_bit: 0,
+            is_monomorphic: true,
+            type_is_strict_prop: false,
+            value_matches_type: true,
+            kind_obligations_verified: true,
+        };
+
+        // Permuted (topological) order matching exact set MUST PASS.
+        assert!(verify_export_delta_driver(
+            &base_hash,
+            &base_hash,
+            2,
+            2,
+            &base_ids,
+            &delta_ids,
+            0,
+            &[s20, s10],
+            TargetRootPolicy::NoTargetNoStmt,
+            limits,
+            10,
+            100,
+            5,
+        )
+        .is_ok());
+
+        // Mismatched length (missing summary) MUST FAIL.
+        assert_eq!(
+            verify_export_delta_driver(
+                &base_hash,
+                &base_hash,
+                2,
+                2,
+                &base_ids,
+                &delta_ids,
+                0,
+                &[s10],
+                TargetRootPolicy::NoTargetNoStmt,
+                limits,
+                10,
+                100,
+                5,
+            ),
+            Err(DriverCoreError::InvalidDecl)
+        );
+
+        // Mismatched name (s99 not in delta_ids) MUST FAIL.
+        assert_eq!(
+            verify_export_delta_driver(
+                &base_hash,
+                &base_hash,
+                2,
+                2,
+                &base_ids,
+                &delta_ids,
+                0,
+                &[s10, s99],
+                TargetRootPolicy::NoTargetNoStmt,
+                limits,
+                10,
+                100,
+                5,
+            ),
+            Err(DriverCoreError::InvalidDecl)
+        );
+
+        // Duplicate summary name MUST FAIL with DeltaDuplicateDecl.
+        assert_eq!(
+            verify_export_delta_driver(
+                &base_hash,
+                &base_hash,
+                2,
+                2,
+                &base_ids,
+                &delta_ids,
+                0,
+                &[s10, s10],
+                TargetRootPolicy::NoTargetNoStmt,
+                limits,
+                10,
+                100,
+                5,
+            ),
+            Err(DriverCoreError::DeltaDuplicateDecl)
+        );
+    }
 }

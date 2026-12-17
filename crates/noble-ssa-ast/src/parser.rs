@@ -786,22 +786,42 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
 pub fn parse_store_world_ssa_with_resolver<R: CalleeLookup>(
     src: &str, resolver: &R,
 ) -> Result<StoreWorldSsaProgram, AstError> {
-    if nssa_parser_core::validate_nssa_source_envelope(src.as_bytes(), MAX_STORE_WORLD_SSA_BYTES).is_err() {
-        return Err(AstError::new(
-            "E_SW_PARSE", format!("StoreWorld .nssa source size {} exceeds limit {} or invalid UTF-8", src.len(), MAX_STORE_WORLD_SSA_BYTES),
-        ));
+    if let Err(err) = nssa_parser_core::validate_nssa_source_envelope(src.as_bytes(), MAX_STORE_WORLD_SSA_BYTES)
+        .and_then(|()| nssa_parser_core::validate_nssa_source_structure(src.as_bytes()).map(|_| ()))
+    {
+        let code = match err {
+            NssaParserCoreError::TrailingSource => "E_SW_TRAILING_SOURCE",
+            NssaParserCoreError::NestingDepthExceeded => "E_SW_NESTING_TOO_DEEP",
+            NssaParserCoreError::UnreachableAfterRet => "E_SW_UNREACHABLE_AFTER_RET",
+            NssaParserCoreError::BreakOutsideLoop => "E_SW_BREAK_OUTSIDE_LOOP",
+            NssaParserCoreError::SourceTooLarge | NssaParserCoreError::InvalidUtf8 | NssaParserCoreError::EmptyIdent | NssaParserCoreError::InvalidIdent | NssaParserCoreError::MissingVarPrefix | NssaParserCoreError::InvalidVarName | NssaParserCoreError::InvalidImmediate | NssaParserCoreError::LeadingPlusForbidden | NssaParserCoreError::UnmatchedCloseBrace | NssaParserCoreError::UnclosedBlock | NssaParserCoreError::RetNotAtTopLevel | NssaParserCoreError::MissingTopLevelRet | NssaParserCoreError::MalformedCallSyntax | NssaParserCoreError::MissingCallHashBinding | NssaParserCoreError::TooManyArgs | NssaParserCoreError::ZeroSwCallArgs => "E_SW_PARSE",
+        };
+        return Err(AstError::new(code, format!("StoreWorld .nssa source failed Verus structural validation: {err:?}")));
     }
-    let mut parser = SwParser::new(src, resolver);
-    let program = parser.parse_program()?;
-    if nssa_parser_core::validate_nssa_source_structure(src.as_bytes()).is_err() {
-        return Err(AstError::new(
-            "E_SW_PARSE", "StoreWorld .nssa source failed Verus structural validation",
-        ));
-    }
-    Ok(program)
+    SwParser::new(src, resolver).parse_program()
 }
 
 /// Parse a leaf `StoreWorld` `.nssa` source string (zero external `call`/`call_sw` edges).
 pub fn parse_store_world_ssa(src: &str) -> Result<StoreWorldSsaProgram, AstError> {
     parse_store_world_ssa_with_resolver(src, &EmptyCalleeResolver)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass3_p1_parse_store_world_runs_verus_structural_gate_before_recursion() {
+        let mut deep_else_if = String::from("fn chain(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n");
+        for _ in 0..64 {
+            deep_else_if.push_str("  } else if %a {\n    %x = const 2\n");
+        }
+        deep_else_if.push_str("  }\n  ret %a\n}\n");
+        let err = parse_store_world_ssa(&deep_else_if).expect_err("65-branch else-if must fail");
+        assert_eq!(err.code, "E_SW_NESTING_TOO_DEEP");
+
+        let nested_trailing = "fn f(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n  } junk\n  ret %a\n}\n";
+        let err = parse_store_world_ssa(nested_trailing).expect_err("nested trailing must fail");
+        assert_eq!(err.code, "E_SW_TRAILING_SOURCE");
+    }
 }

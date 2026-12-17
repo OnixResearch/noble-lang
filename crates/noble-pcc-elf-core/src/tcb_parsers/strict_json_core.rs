@@ -53,6 +53,7 @@ pub enum StrictJsonCoreError {
     EmptyNumber,
     InvalidHexDigit,
     InvalidSurrogate,
+    KeyCapacityExceeded,
 }
 
 #[cfg(verus_keep_ghost)]
@@ -776,17 +777,101 @@ fn match_lit_null(bytes: &[u8], pos: usize) -> Result<usize, StrictJsonCoreError
     }
 }
 
+/// Scan a strict RFC 8259 JSON object key string starting at `bytes[start] == b'"'`,
+/// rejecting ANY backslash escape (`0x5cu8`) fail-closed (`InvalidEscape`) so raw byte
+/// equality (`spec_spans_equal`) is exact decoded equality and blocks `{"a":1,"\u0061":2}`.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        start <= bytes@.len(),
+    ensures
+        match res {
+            Ok(end) => {
+                start < bytes@.len()
+                    && bytes@[start as int] == 0x22u8
+                    && start + 2 <= end
+                    && end <= bytes@.len()
+                    && bytes@[end as int - 1] == 0x22u8
+                    && (forall|j: int| (start as int) + 1 <= j < (end as int) - 1 ==>
+                        #[trigger] bytes@[j] != 0x5cu8
+                            && bytes@[j] != 0x22u8
+                            && bytes@[j] >= 0x20u8)
+            },
+            Err(_) => true,
+        }
+))]
+fn scan_json_key_string_end(bytes: &[u8], start: usize) -> Result<usize, StrictJsonCoreError> {
+    if start >= bytes.len() {
+        return Err(StrictJsonCoreError::UnexpectedEof);
+    }
+    if bytes[start] != 0x22u8 {
+        return Err(StrictJsonCoreError::UnexpectedByte);
+    }
+    let mut i = start + 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            start < bytes@.len(),
+            bytes@[start as int] == 0x22u8,
+            start + 1 <= i <= bytes@.len(),
+            forall|j: int| (start as int) + 1 <= j < i as int ==>
+                #[trigger] bytes@[j] != 0x5cu8
+                    && bytes@[j] != 0x22u8
+                    && bytes@[j] >= 0x20u8,
+        decreases bytes@.len() - i,
+    ))]
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x22u8 {
+            return Ok(i + 1);
+        } else if b == 0x5cu8 {
+            return Err(StrictJsonCoreError::InvalidEscape);
+        } else if b < 0x20u8 {
+            return Err(StrictJsonCoreError::UnescapedControlChar);
+        } else {
+            let step = validate_utf8_char_at(bytes, i)?;
+            // For multi-byte UTF-8 sequences (`b >= 0x80`), every lead and continuation byte
+            // is >= 0x80 (hence != 0x5c, != 0x22, >= 0x20). Check explicitly so Z3 knows
+            // every byte in `i..i+step` is escape-free and non-control.
+            let next_i = i + step;
+            let mut j: usize = i;
+            #[cfg_attr(verus_keep_ghost, verus_spec(
+                invariant
+                    start + 1 <= i <= j <= next_i,
+                    next_i <= bytes@.len(),
+                    forall|m: int| (start as int) + 1 <= m < j as int ==>
+                        #[trigger] bytes@[m] != 0x5cu8
+                            && bytes@[m] != 0x22u8
+                            && bytes@[m] >= 0x20u8,
+                decreases next_i - j,
+            ))]
+            while j < next_i {
+                let c = bytes[j];
+                if c == 0x5cu8 || c == 0x22u8 || c < 0x20u8 {
+                    return Err(StrictJsonCoreError::InvalidUtf8);
+                }
+                j = j + 1;
+            }
+            i = next_i;
+        }
+    }
+    Err(StrictJsonCoreError::UnexpectedEof)
+}
+
 /// Iterative, zero-allocation, Verus-verified strict RFC 8259 JSON document validator.
 ///
 /// Proves totality/termination, container nesting depth `<= max_depth <= STRICT_JSON_MAX_DEPTH`,
 /// zero trailing garbage, valid UTF-8 and escapes, canonical exact integers (zero floats or
-/// leading zeros), and raw duplicate-key rejection within inline key frames.
+/// leading zeros), escape-free object keys, and fail-closed duplicate-key & key-capacity
+/// (`STRICT_JSON_INLINE_KEY_CAP`) rejection.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         max_depth <= STRICT_JSON_MAX_DEPTH,
     ensures
+        bytes@.len() == 0 ==> res == Err(StrictJsonCoreError::UnexpectedEof),
+        (forall|k: int| 0 <= k < bytes@.len() ==> spec_is_json_ws(#[trigger] bytes@[k]))
+            ==> res == Err(StrictJsonCoreError::UnexpectedEof),
         match res {
-            Ok(()) => bytes@.len() > 0,
+            Ok(()) => bytes@.len() > 0
+                && exists|k: int| 0 <= k < bytes@.len() && !spec_is_json_ws(bytes@[k]),
             Err(_) => true,
         }
 ))]
@@ -806,6 +891,7 @@ pub fn validate_strict_json_document(
     if pos >= bytes.len() {
         return Err(StrictJsonCoreError::UnexpectedEof);
     }
+    let _first_non_ws: usize = pos;
 
     #[cfg_attr(verus_keep_ghost, verus_spec(
         invariant
@@ -813,12 +899,19 @@ pub fn validate_strict_json_document(
             depth <= max_depth,
             pos <= bytes@.len(),
             bytes@.len() > 0,
+            _first_non_ws < bytes@.len(),
+            !spec_is_json_ws(bytes@[_first_non_ws as int]),
             key_top <= STRICT_JSON_INLINE_KEY_CAP,
             forall|m: int| 0 <= m < depth as int ==> #[trigger] obj_key_base@[m] <= key_top,
             forall|a: int, b: int| 0 <= a <= b && b < depth as int ==> obj_key_base@[a] <= obj_key_base@[b],
             forall|k: int| 0 <= k < key_top as int ==>
-                #[trigger] key_starts@[k] <= #[trigger] key_ends@[k]
+                #[trigger] key_starts@[k] + 2 <= #[trigger] key_ends@[k]
                     && key_ends@[k] <= bytes@.len(),
+            forall|k: int, j: int|
+                #![trigger key_starts@[k], bytes@[j]]
+                0 <= k < key_top as int
+                    && (key_starts@[k] as int) + 1 <= j < (key_ends@[k] as int) - 1
+                    ==> bytes@[j] != 0x5cu8,
         decreases bytes@.len() - pos,
     ))]
     while pos <= bytes.len() {
@@ -864,19 +957,30 @@ pub fn validate_strict_json_document(
                 return Err(StrictJsonCoreError::UnexpectedByte);
             }
             let k_start = pos;
-            let k_end = scan_json_string_end(bytes, pos)?;
+            let k_end = scan_json_key_string_end(bytes, pos)?;
             if depth > 0 {
                 let base = obj_key_base[depth - 1];
                 let mut prev = base;
                 #[cfg_attr(verus_keep_ghost, verus_spec(
                     invariant
                         depth > 0 && depth <= max_depth && max_depth <= STRICT_JSON_MAX_DEPTH,
+                        bytes@.len() > 0,
+                        _first_non_ws < bytes@.len(),
+                        !spec_is_json_ws(bytes@[_first_non_ws as int]),
                         base <= prev <= key_top,
                         key_top <= STRICT_JSON_INLINE_KEY_CAP,
-                        k_start <= k_end && k_end <= bytes@.len(),
+                        k_start + 2 <= k_end && k_end <= bytes@.len(),
                         forall|k: int| 0 <= k < key_top as int ==>
-                            #[trigger] key_starts@[k] <= #[trigger] key_ends@[k]
+                            #[trigger] key_starts@[k] + 2 <= #[trigger] key_ends@[k]
                                 && key_ends@[k] <= bytes@.len(),
+                        forall|p: int| base as int <= p < prev as int ==>
+                            !spec_spans_equal(
+                                bytes@,
+                                key_starts@[p] as int,
+                                key_ends@[p] as int,
+                                k_start as int,
+                                k_end as int,
+                            ),
                     decreases key_top - prev,
                 ))]
                 while prev < key_top {
@@ -885,11 +989,12 @@ pub fn validate_strict_json_document(
                     }
                     prev = prev + 1;
                 }
-                if key_top < STRICT_JSON_INLINE_KEY_CAP {
-                    key_starts[key_top] = k_start;
-                    key_ends[key_top] = k_end;
-                    key_top = key_top + 1;
+                if key_top >= STRICT_JSON_INLINE_KEY_CAP {
+                    return Err(StrictJsonCoreError::KeyCapacityExceeded);
                 }
+                key_starts[key_top] = k_start;
+                key_ends[key_top] = k_end;
+                key_top = key_top + 1;
             }
             pos = skip_json_ws(bytes, k_end);
             if pos >= bytes.len() {
@@ -954,4 +1059,82 @@ pub fn validate_strict_json_document(
         }
     }
     Err(StrictJsonCoreError::UnexpectedEof)
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+
+    fn build_object_with_n_keys(n: usize) -> [u8; 4096] {
+        let mut buf = [0u8; 4096];
+        let mut p = 0usize;
+        buf[p] = b'{';
+        p += 1;
+        let mut i = 0usize;
+        while i < n {
+            if i > 0 {
+                buf[p] = b',';
+                p += 1;
+            }
+            buf[p] = b'"';
+            p += 1;
+            buf[p] = b'k';
+            p += 1;
+            let d2 = (i / 100) as u8;
+            let d1 = ((i / 10) % 10) as u8;
+            let d0 = (i % 10) as u8;
+            buf[p] = b'0' + d2;
+            p += 1;
+            buf[p] = b'0' + d1;
+            p += 1;
+            buf[p] = b'0' + d0;
+            p += 1;
+            buf[p] = b'"';
+            p += 1;
+            buf[p] = b':';
+            p += 1;
+            buf[p] = b'1';
+            p += 1;
+            i += 1;
+        }
+        buf[p] = b'}';
+        buf
+    }
+
+    #[test]
+    fn pass3_p1_strict_json_rejects_257_keys_and_escaped_duplicate_keys() {
+        // 1. 257 keys exceeds STRICT_JSON_INLINE_KEY_CAP (256) -> fail closed with KeyCapacityExceeded!
+        let buf_257 = build_object_with_n_keys(257);
+        let len_257 = 1 + 257 * 8 + 256 + 1; // '{' + 257*`"k000":1` + 256*',' + '}'
+        assert_eq!(
+            validate_strict_json_document(&buf_257[..len_257], STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::KeyCapacityExceeded)
+        );
+
+        // 2. 256 distinct keys fits inline cap -> Ok(())
+        let buf_256 = build_object_with_n_keys(256);
+        let len_256 = 1 + 256 * 8 + 255 + 1;
+        assert_eq!(
+            validate_strict_json_document(&buf_256[..len_256], STRICT_JSON_MAX_DEPTH),
+            Ok(())
+        );
+
+        // 3. Escaped key collision `{"a":1,"\u0061":2}` -> fail closed with InvalidEscape!
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":1,"\u0061":2}"#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::InvalidEscape)
+        );
+
+        // 4. Escapes inside VALUES remain valid when keys are unescaped!
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":"\u0061"}"#, STRICT_JSON_MAX_DEPTH),
+            Ok(())
+        );
+
+        // 5. Raw duplicate key still rejected with DuplicateKey.
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":1,"a":2}"#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::DuplicateKey)
+        );
+    }
 }

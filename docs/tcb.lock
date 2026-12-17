@@ -1,7 +1,7 @@
 {
   "schema": "noble-tcb-lock/v1",
   "repo": "OnixResearch/noble-lang",
-  "description": "Declared, version-pinned Trusted Computing Base (TCB) crate dependency, forbidden-edge, and cryptographic toolchain lockfile audited fail-closed by scripts/check-tcb-rule-ledger.mjs.",
+  "description": "Declared, version-pinned Trusted Computing Base (TCB) crate dependency, forbidden-edge, and cryptographic toolchain lockfile audited fail-closed by noble-ci-gates check-tcb-rule-ledger.",
   "forbidden_transitive_deps": [
     "noble-lower",
     "noble-research",

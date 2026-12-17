@@ -277,6 +277,79 @@ pub open spec fn spec_step_evidence_sound(
     }
 }
 
+/// State-threaded soundness of every step traversed along a `DefEqStepEvidence` trace
+/// starting from `(lhs, rhs)` at index `idx`.
+///
+/// Unlike a universal quantifier over arbitrary `(cur_l, cur_r)`, this threads the exact
+/// active `(lhs, rhs)` pair produced by each transition so the hypothesis is genuinely
+/// satisfiable by non-trivial CIC equivalence relations.
+pub open spec fn spec_trace_steps_sound(
+    spec_def_eq: spec_fn(u32, u32) -> bool,
+    base_levels: Seq<LevelNode>,
+    delta_levels: Seq<LevelNode>,
+    lhs: u32,
+    rhs: u32,
+    steps: Seq<DefEqStepEvidence>,
+    idx: int,
+) -> bool
+    decreases (if idx < steps.len() { steps.len() - idx } else { 0 }),
+{
+    if lhs == rhs || idx < 0 || idx >= steps.len() {
+        true
+    } else {
+        let step = steps[idx];
+        spec_step_evidence_sound(spec_def_eq, base_levels, delta_levels, lhs, rhs, step)
+            && match step {
+                DefEqStepEvidence::Refl => true,
+                DefEqStepEvidence::WhnfLeft { next_lhs, rule: _ } =>
+                    spec_trace_steps_sound(
+                        spec_def_eq, base_levels, delta_levels, next_lhs, rhs, steps, idx + 1,
+                    ),
+                DefEqStepEvidence::WhnfRight { next_rhs, rule: _ } =>
+                    spec_trace_steps_sound(
+                        spec_def_eq, base_levels, delta_levels, lhs, next_rhs, steps, idx + 1,
+                    ),
+                DefEqStepEvidence::ProofIrrel { t_ty, s_ty, sort_level: _ } =>
+                    spec_trace_steps_sound(
+                        spec_def_eq, base_levels, delta_levels, t_ty, s_ty, steps, idx + 1,
+                    ),
+                DefEqStepEvidence::EtaEquiv { next_lhs, next_rhs } =>
+                    spec_trace_steps_sound(
+                        spec_def_eq, base_levels, delta_levels, next_lhs, next_rhs, steps, idx + 1,
+                    ),
+            }
+    }
+}
+
+/// Non-vacuity witness proving `spec_trace_steps_sound` is satisfied by a non-trivial
+/// equivalence relation on a non-empty WHNF derivation trace.
+proof fn lemma_trace_steps_sound_non_vacuous(
+    base_levels: Seq<LevelNode>,
+    delta_levels: Seq<LevelNode>,
+)
+    ensures
+        exists|spec_def_eq: spec_fn(u32, u32) -> bool|
+            spec_def_eq_is_equivalence(spec_def_eq)
+            && !spec_def_eq(10u32, 30u32)
+            && spec_trace_steps_sound(
+                spec_def_eq,
+                base_levels,
+                delta_levels,
+                10u32,
+                20u32,
+                seq![DefEqStepEvidence::WhnfLeft { next_lhs: 20u32, rule: WhnfRuleKind::Beta }],
+                0int,
+            ),
+{
+    let eq_rel = |a: u32, b: u32| (a == b) || (a == 10u32 && b == 20u32) || (a == 20u32 && b == 10u32);
+    let steps = seq![DefEqStepEvidence::WhnfLeft { next_lhs: 20u32, rule: WhnfRuleKind::Beta }];
+    assert(spec_def_eq_is_equivalence(eq_rel));
+    assert(!eq_rel(10u32, 30u32));
+    assert(spec_step_evidence_sound(eq_rel, base_levels, delta_levels, 10u32, 20u32, steps[0]));
+    assert(spec_trace_steps_sound(eq_rel, base_levels, delta_levels, 20u32, 20u32, steps, 1int));
+    assert(spec_trace_steps_sound(eq_rel, base_levels, delta_levels, 10u32, 20u32, steps, 0int));
+}
+
 /// Proves that `spec_nat_pow(base, a + b) == spec_nat_pow(base, a) * spec_nat_pow(base, b)`.
 pub proof fn lemma_nat_pow_add(base: nat, a: nat, b: nat)
     ensures
@@ -1048,12 +1121,9 @@ pub fn guard_proof_irrelevance(
         res == Ok(true) ==> forall|spec_def_eq: spec_fn(u32, u32) -> bool|
             #![trigger spec_def_eq(lhs, rhs)]
             (spec_def_eq_is_equivalence(spec_def_eq)
-                && (forall|k: int, cur_l: u32, cur_r: u32|
-                    #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])]
-                    (idx as int) <= k < steps@.len() ==>
-                        spec_step_evidence_sound(
-                            spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k],
-                        )))
+                && spec_trace_steps_sound(
+                    spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@, idx as int,
+                ))
                 ==> spec_def_eq(lhs, rhs),
     decreases fuel,
 ))]
@@ -1095,15 +1165,15 @@ pub fn verify_def_eq_trace_fuel_bounded(
                     assert forall|spec_def_eq: spec_fn(u32, u32) -> bool|
                         #![trigger spec_def_eq(lhs, rhs)]
                         (spec_def_eq_is_equivalence(spec_def_eq)
-                            && (forall|k: int, cur_l: u32, cur_r: u32|
-                                #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])]
-                                (idx as int) <= k < steps@.len() ==>
-                                    spec_step_evidence_sound(
-                                        spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k],
-                                    )))
+                            && spec_trace_steps_sound(
+                                spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@, idx as int,
+                            ))
                         implies spec_def_eq(lhs, rhs) by {
                         assert(spec_step_evidence_sound(
                             spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@[idx as int],
+                        ));
+                        assert(spec_trace_steps_sound(
+                            spec_def_eq, base_levels@, delta_levels@, next_lhs, rhs, steps@, (idx + 1usize) as int,
                         ));
                         assert(spec_def_eq(lhs, next_lhs));
                         assert(spec_def_eq(next_lhs, rhs));
@@ -1130,15 +1200,15 @@ pub fn verify_def_eq_trace_fuel_bounded(
                     assert forall|spec_def_eq: spec_fn(u32, u32) -> bool|
                         #![trigger spec_def_eq(lhs, rhs)]
                         (spec_def_eq_is_equivalence(spec_def_eq)
-                            && (forall|k: int, cur_l: u32, cur_r: u32|
-                                #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])]
-                                (idx as int) <= k < steps@.len() ==>
-                                    spec_step_evidence_sound(
-                                        spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k],
-                                    )))
+                            && spec_trace_steps_sound(
+                                spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@, idx as int,
+                            ))
                         implies spec_def_eq(lhs, rhs) by {
                         assert(spec_step_evidence_sound(
                             spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@[idx as int],
+                        ));
+                        assert(spec_trace_steps_sound(
+                            spec_def_eq, base_levels@, delta_levels@, lhs, next_rhs, steps@, (idx + 1usize) as int,
                         ));
                         assert(spec_def_eq(rhs, next_rhs));
                         assert(spec_def_eq(next_rhs, rhs));
@@ -1179,15 +1249,15 @@ pub fn verify_def_eq_trace_fuel_bounded(
                         assert forall|spec_def_eq: spec_fn(u32, u32) -> bool|
                             #![trigger spec_def_eq(lhs, rhs)]
                             (spec_def_eq_is_equivalence(spec_def_eq)
-                                && (forall|k: int, cur_l: u32, cur_r: u32|
-                                    #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])]
-                                    (idx as int) <= k < steps@.len() ==>
-                                        spec_step_evidence_sound(
-                                            spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k],
-                                        )))
+                                && spec_trace_steps_sound(
+                                    spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@, idx as int,
+                                ))
                             implies spec_def_eq(lhs, rhs) by {
                             assert(spec_step_evidence_sound(
                                 spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@[idx as int],
+                            ));
+                            assert(spec_trace_steps_sound(
+                                spec_def_eq, base_levels@, delta_levels@, t_ty, s_ty, steps@, (idx + 1usize) as int,
                             ));
                             assert(spec_def_eq(t_ty, s_ty));
                         };
@@ -1213,15 +1283,15 @@ pub fn verify_def_eq_trace_fuel_bounded(
                     assert forall|spec_def_eq: spec_fn(u32, u32) -> bool|
                         #![trigger spec_def_eq(lhs, rhs)]
                         (spec_def_eq_is_equivalence(spec_def_eq)
-                            && (forall|k: int, cur_l: u32, cur_r: u32|
-                                #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])]
-                                (idx as int) <= k < steps@.len() ==>
-                                    spec_step_evidence_sound(
-                                        spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k],
-                                    )))
+                            && spec_trace_steps_sound(
+                                spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@, idx as int,
+                            ))
                         implies spec_def_eq(lhs, rhs) by {
                         assert(spec_step_evidence_sound(
                             spec_def_eq, base_levels@, delta_levels@, lhs, rhs, steps@[idx as int],
+                        ));
+                        assert(spec_trace_steps_sound(
+                            spec_def_eq, base_levels@, delta_levels@, next_lhs, next_rhs, steps@, (idx + 1usize) as int,
                         ));
                         assert(spec_def_eq(next_lhs, next_rhs));
                     };

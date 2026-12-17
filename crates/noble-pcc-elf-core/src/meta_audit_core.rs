@@ -97,6 +97,8 @@ pub const RUST_KW_FN: [u8; 2] = [0x66, 0x6e];
 pub const RUST_KW_ALLOW: [u8; 5] = [0x61, 0x6c, 0x6c, 0x6f, 0x77];
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const RUST_KW_EXPECT: [u8; 6] = [0x65, 0x78, 0x70, 0x65, 0x63, 0x74];
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const RUST_KW_CFG_ATTR: [u8; 8] = [0x63, 0x66, 0x67, 0x5f, 0x61, 0x74, 0x74, 0x72];
 
 #[cfg_attr(verus_keep_ghost, verus_verify)]
 pub const CFG_KW_VERUS_KEEP_GHOST: [u8; 16] = [
@@ -841,6 +843,51 @@ pub open spec fn spec_match_rust_char_literal(src: Seq<u8>, pos: int) -> Option<
     }
 }
 
+pub open spec fn spec_skip_raw_ident_prefix(src: Seq<u8>, pos: int) -> int {
+    if 0 <= pos && pos + 2 < src.len()
+        && src[pos] == 0x72u8
+        && src[pos + 1] == 0x23u8
+        && spec_is_ident_start(src[pos + 2])
+    {
+        pos + 2
+    } else {
+        pos
+    }
+}
+
+pub open spec fn spec_scan_cfg_attr_args(
+    src: Seq<u8>,
+    pos: int,
+    depth: nat,
+) -> Option<(RustForbiddenToken, int)>
+    decreases src.len() - pos,
+{
+    if pos < 0 || pos >= src.len() || depth == 0nat {
+        None
+    } else if src[pos] == 0x28u8 {
+        spec_scan_cfg_attr_args(src, pos + 1, depth + 1nat)
+    } else if src[pos] == 0x29u8 {
+        if depth == 1nat {
+            None
+        } else {
+            spec_scan_cfg_attr_args(src, pos + 1, (depth - 1) as nat)
+        }
+    } else if src[pos] == 0x2cu8 {
+        let p = spec_skip_ws(src, pos + 1);
+        let id_start = spec_skip_raw_ident_prefix(src, p);
+        let w_end = spec_rust_ident_end(src, id_start);
+        if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_ALLOW@) {
+            Some((RustForbiddenToken::AllowAttr, w_end))
+        } else if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_EXPECT@) {
+            Some((RustForbiddenToken::ExpectAttr, w_end))
+        } else {
+            spec_scan_cfg_attr_args(src, pos + 1, depth)
+        }
+    } else {
+        spec_scan_cfg_attr_args(src, pos + 1, depth)
+    }
+}
+
 pub open spec fn spec_match_rust_attr_allow_expect(src: Seq<u8>, pos: int) -> Option<(RustForbiddenToken, int)> {
     if pos < 0 || pos >= src.len() || src[pos] != 0x23u8 {
         None
@@ -853,11 +900,22 @@ pub open spec fn spec_match_rust_attr_allow_expect(src: Seq<u8>, pos: int) -> Op
         };
         if p1 < src.len() && src[p1] == 0x5bu8 {
             let p2 = spec_skip_ws(src, p1 + 1);
-            let w_end = spec_rust_ident_end(src, p2);
-            if spec_slice_matches_bytes(src, p2, w_end, RUST_KW_ALLOW@) {
+            let id_start = spec_skip_raw_ident_prefix(src, p2);
+            let w_end = spec_rust_ident_end(src, id_start);
+            if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_ALLOW@) {
                 Some((RustForbiddenToken::AllowAttr, w_end - pos))
-            } else if spec_slice_matches_bytes(src, p2, w_end, RUST_KW_EXPECT@) {
+            } else if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_EXPECT@) {
                 Some((RustForbiddenToken::ExpectAttr, w_end - pos))
+            } else if spec_slice_matches_bytes(src, id_start, w_end, RUST_KW_CFG_ATTR@) {
+                let p3 = spec_skip_ws(src, w_end);
+                if p3 < src.len() && src[p3] == 0x28u8 {
+                    match spec_scan_cfg_attr_args(src, p3 + 1, 1nat) {
+                        Some((tok, end_pos)) => Some((tok, end_pos - pos)),
+                        None => None,
+                    }
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -872,8 +930,9 @@ pub open spec fn spec_match_rust_compound_ident(src: Seq<u8>, pos: int, end_pos:
         let p1 = spec_skip_ws(src, end_pos);
         if p1 + 1 < src.len() && src[p1] == 0x3au8 && src[p1 + 1] == 0x3au8 {
             let p2 = spec_skip_ws(src, p1 + 2);
-            let w2_end = spec_rust_ident_end(src, p2);
-            if spec_slice_matches_bytes(src, p2, w2_end, RUST_KW_AXIOM@) {
+            let id2 = spec_skip_raw_ident_prefix(src, p2);
+            let w2_end = spec_rust_ident_end(src, id2);
+            if spec_slice_matches_bytes(src, id2, w2_end, RUST_KW_AXIOM@) {
                 Some((RustForbiddenToken::VerifierAxiom, w2_end - pos))
             } else {
                 None
@@ -896,16 +955,16 @@ pub open spec fn spec_match_rust_compound_ident(src: Seq<u8>, pos: int, end_pos:
                     if spec_slice_matches_bytes(src, p2, w2_end, RUST_KW_FN@) {
                         Some((RustForbiddenToken::AxiomFn, w2_end - pos))
                     } else {
-                        None
+                        Some((RustForbiddenToken::VerifierAxiom, end_pos - pos))
                     }
                 } else {
-                    None
+                    Some((RustForbiddenToken::VerifierAxiom, end_pos - pos))
                 }
             } else {
-                None
+                Some((RustForbiddenToken::VerifierAxiom, end_pos - pos))
             }
         } else {
-            None
+            Some((RustForbiddenToken::VerifierAxiom, end_pos - pos))
         }
     } else {
         None
@@ -982,18 +1041,19 @@ pub open spec fn spec_rust_scan(src: Seq<u8>, pos: int) -> Result<(), RustAuditE
                         None => spec_rust_scan(src, pos + 1),
                     }
                 } else if spec_is_ident_start(src[pos]) {
-                    let end_pos = spec_rust_ident_end(src, pos);
-                    match spec_classify_rust_word(src, pos, end_pos) {
+                    let id_start = spec_skip_raw_ident_prefix(src, pos);
+                    let end_pos = spec_rust_ident_end(src, id_start);
+                    match spec_classify_rust_word(src, id_start, end_pos) {
                         Some(tok) => Err(RustAuditError::ForbiddenToken {
                             token: tok,
                             offset: pos as usize,
                             len: (end_pos - pos) as usize,
                         }),
-                        None => match spec_match_rust_compound_ident(src, pos, end_pos) {
+                        None => match spec_match_rust_compound_ident(src, id_start, end_pos) {
                             Some((tok, tok_len)) => Err(RustAuditError::ForbiddenToken {
                                 token: tok,
                                 offset: pos as usize,
-                                len: tok_len as usize,
+                                len: ((id_start - pos) + tok_len) as usize,
                             }),
                             None => {
                                 if end_pos > pos && end_pos <= src.len() {
@@ -1105,23 +1165,41 @@ pub proof fn lemma_rust_pure_code_catches_forbidden(src: Seq<u8>, pos: int, star
         lemma_rust_ident_end_exact(src, start, end);
         assert(spec_is_ident_start(src[start]));
         assert(spec_rust_ident_end(src, start) == end);
+        if pos + 2 < src.len()
+            && src[pos] == 0x72u8
+            && src[pos + 1] == 0x23u8
+            && spec_is_ident_start(src[pos + 2])
+        {
+            // Forbidden words have length >= 5 and all ident_cont bytes; `#` cannot occur at start + 1.
+            assert(end - start >= 5);
+            assert(spec_is_ident_cont(src[start + 1]));
+            assert(false);
+        }
+        assert(spec_skip_raw_ident_prefix(src, pos) == start);
     } else if src[pos] == 0x23u8 {
         if spec_match_rust_attr_allow_expect(src, pos).is_none() {
             lemma_rust_pure_code_catches_forbidden(src, pos + 1, start, end);
         }
     } else if spec_is_ident_start(src[pos]) {
-        lemma_rust_ident_end_bounds(src, pos);
-        let e = spec_rust_ident_end(src, pos);
-        if e > start {
-            assert(pos <= start - 1 < e);
-            assert(spec_is_ident_cont(src[start - 1]));
-            assert(false);
-        }
-        assert(pos < e <= start);
-        if spec_classify_rust_word(src, pos, e).is_none()
-            && spec_match_rust_compound_ident(src, pos, e).is_none()
-        {
-            lemma_rust_pure_code_catches_forbidden(src, e, start, end);
+        let id_start = spec_skip_raw_ident_prefix(src, pos);
+        if id_start == start {
+            lemma_rust_ident_end_exact(src, start, end);
+            assert(spec_rust_ident_end(src, id_start) == end);
+        } else {
+            assert(id_start < start);
+            lemma_rust_ident_end_bounds(src, id_start);
+            let e = spec_rust_ident_end(src, id_start);
+            if e > start {
+                assert(id_start <= start - 1 < e);
+                assert(spec_is_ident_cont(src[start - 1]));
+                assert(false);
+            }
+            assert(pos < e <= start);
+            if spec_classify_rust_word(src, id_start, e).is_none()
+                && spec_match_rust_compound_ident(src, id_start, e).is_none()
+            {
+                lemma_rust_pure_code_catches_forbidden(src, e, start, end);
+            }
         }
     } else {
         lemma_rust_pure_code_catches_forbidden(src, pos + 1, start, end);
@@ -1942,6 +2020,75 @@ fn match_rust_char_literal(src: &[u8], pos: usize) -> Option<usize> {
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
+        pos <= src@.len(),
+    ensures
+        res as int == spec_skip_raw_ident_prefix(src@, pos as int),
+        pos <= res <= src@.len(),
+))]
+fn skip_raw_ident_prefix(src: &[u8], pos: usize) -> usize {
+    let n = src.len();
+    if n - pos >= 3 && src[pos] == 0x72u8 && src[pos + 1] == 0x23u8 && is_ident_start(src[pos + 2]) {
+        pos + 2
+    } else {
+        pos
+    }
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
+        1 <= pos <= src@.len(),
+    ensures
+        match res {
+            Some((tok, end_pos)) =>
+                spec_scan_cfg_attr_args(src@, pos as int, 1nat) == Some((tok, end_pos as int))
+                && pos <= end_pos <= src@.len(),
+            None => spec_scan_cfg_attr_args(src@, pos as int, 1nat).is_none(),
+        },
+))]
+fn scan_cfg_attr_args(src: &[u8], pos: usize) -> Option<(RustForbiddenToken, usize)> {
+    let n = src.len();
+    let mut i = pos;
+    let mut depth: usize = 1;
+    #[cfg_attr(verus_keep_ghost, verus_spec(
+        invariant
+            n == src@.len(),
+            1 <= pos <= i <= n,
+            depth <= 1 + (i - pos),
+            spec_scan_cfg_attr_args(src@, i as int, depth as nat)
+                == spec_scan_cfg_attr_args(src@, pos as int, 1nat),
+        decreases n - i,
+    ))]
+    while i < n && depth > 0 {
+        let b = src[i];
+        if b == 0x28u8 {
+            depth += 1;
+            i += 1;
+        } else if b == 0x29u8 {
+            if depth == 1 {
+                return None;
+            }
+            depth -= 1;
+            i += 1;
+        } else if b == 0x2cu8 {
+            let p = skip_ws(src, i + 1);
+            let id_start = skip_raw_ident_prefix(src, p);
+            let w_end = scan_rust_ident_end(src, id_start);
+            if slice_matches_bytes(src, id_start, w_end, &RUST_KW_ALLOW) {
+                return Some((RustForbiddenToken::AllowAttr, w_end));
+            }
+            if slice_matches_bytes(src, id_start, w_end, &RUST_KW_EXPECT) {
+                return Some((RustForbiddenToken::ExpectAttr, w_end));
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    requires
         pos < src@.len(),
         src@[pos as int] == 0x23u8,
     ensures
@@ -1961,12 +2108,21 @@ fn match_rust_attr_allow_expect(src: &[u8], pos: usize) -> Option<(RustForbidden
     };
     if p1 < n && src[p1] == 0x5bu8 {
         let p2 = skip_ws(src, p1 + 1);
-        let w_end = scan_rust_ident_end(src, p2);
-        if slice_matches_bytes(src, p2, w_end, &RUST_KW_ALLOW) {
+        let id_start = skip_raw_ident_prefix(src, p2);
+        let w_end = scan_rust_ident_end(src, id_start);
+        if slice_matches_bytes(src, id_start, w_end, &RUST_KW_ALLOW) {
             return Some((RustForbiddenToken::AllowAttr, w_end - pos));
         }
-        if slice_matches_bytes(src, p2, w_end, &RUST_KW_EXPECT) {
+        if slice_matches_bytes(src, id_start, w_end, &RUST_KW_EXPECT) {
             return Some((RustForbiddenToken::ExpectAttr, w_end - pos));
+        }
+        if slice_matches_bytes(src, id_start, w_end, &RUST_KW_CFG_ATTR) {
+            let p3 = skip_ws(src, w_end);
+            if p3 < n && src[p3] == 0x28u8 {
+                if let Some((tok, end_pos)) = scan_cfg_attr_args(src, p3 + 1) {
+                    return Some((tok, end_pos - pos));
+                }
+            }
         }
     }
     None
@@ -1988,8 +2144,9 @@ fn match_rust_compound_ident(src: &[u8], pos: usize, end_pos: usize) -> Option<(
         let p1 = skip_ws(src, end_pos);
         if n - p1 >= 2 && src[p1] == 0x3au8 && src[p1 + 1] == 0x3au8 {
             let p2 = skip_ws(src, p1 + 2);
-            let w2_end = scan_rust_ident_end(src, p2);
-            if slice_matches_bytes(src, p2, w2_end, &RUST_KW_AXIOM) {
+            let id2 = skip_raw_ident_prefix(src, p2);
+            let w2_end = scan_rust_ident_end(src, id2);
+            if slice_matches_bytes(src, id2, w2_end, &RUST_KW_AXIOM) {
                 return Some((RustForbiddenToken::VerifierAxiom, w2_end - pos));
             }
         }
@@ -2014,6 +2171,7 @@ fn match_rust_compound_ident(src: &[u8], pos: usize, end_pos: usize) -> Option<(
                 }
             }
         }
+        return Some((RustForbiddenToken::VerifierAxiom, end_pos - pos));
     }
     None
 }
@@ -2089,19 +2247,20 @@ pub fn scan_rust_forbidden_tokens(src: &[u8]) -> Result<(), RustAuditError> {
                         }
                         i += 1;
                     } else if is_ident_start(src[i]) {
-                        let end_i = scan_rust_ident_end(src, i);
-                        if let Some(tok) = classify_rust_word(src, i, end_i) {
+                        let id_start = skip_raw_ident_prefix(src, i);
+                        let end_i = scan_rust_ident_end(src, id_start);
+                        if let Some(tok) = classify_rust_word(src, id_start, end_i) {
                             return Err(RustAuditError::ForbiddenToken {
                                 token: tok,
                                 offset: i,
                                 len: end_i - i,
                             });
                         }
-                        if let Some((tok, tok_len)) = match_rust_compound_ident(src, i, end_i) {
+                        if let Some((tok, tok_len)) = match_rust_compound_ident(src, id_start, end_i) {
                             return Err(RustAuditError::ForbiddenToken {
                                 token: tok,
                                 offset: i,
-                                len: tok_len,
+                                len: (id_start - i) + tok_len,
                             });
                         }
                         i = end_i;
@@ -2692,4 +2851,49 @@ pub fn canonical_pin_bytes_eq(a: &[u8], b: &[u8]) -> bool {
         assert(a@ =~= b@);
     }
     true
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass3_p0_meta_audit_catches_cfg_attr_allow_standalone_axiom_and_raw_idents() {
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"#[cfg_attr(all(), allow(dead_code))] fn f() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::AllowAttr, offset: 0, len: _ })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"#[cfg_attr(verus_keep_ghost, expect(unused))] fn f() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::ExpectAttr, offset: 0, len: _ })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"#[cfg_attr(all(), cfg_attr(all(), r#allow(warnings)))] fn f() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::AllowAttr, offset: 0, len: _ })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"#[r#allow(clippy::all)] fn f() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::AllowAttr, offset: 0, len: _ })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"use vstd::axiom;"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::VerifierAxiom, offset: 10, len: 5 })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { r#assume(false); }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::Assume, offset: 9, len: 8 })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { r#unsafe { } }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::Unsafe, offset: 9, len: 8 })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { let _ = r#axiom; }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::VerifierAxiom, offset: 17, len: 7 })
+        ));
+        assert_eq!(
+            scan_rust_forbidden_tokens(b"#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == 0))] pub fn ok() -> u32 { 0 }"),
+            Ok(())
+        );
+    }
 }
