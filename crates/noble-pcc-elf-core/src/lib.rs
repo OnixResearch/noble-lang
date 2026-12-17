@@ -13,6 +13,7 @@ pub mod lean_kernel_ind_core;
 pub mod lean_kernel_level_core;
 pub mod lean_kernel_whnf_core;
 pub mod linked_window_core;
+pub mod meta_audit_core;
 pub mod nld1_nfat_core;
 pub mod npkg_header_core;
 pub mod nssa_merkle_core;
@@ -21,6 +22,7 @@ pub mod pqc_lms_core;
 pub mod receipt_admit_core;
 pub mod store_link_core;
 pub mod text_early_cutoff;
+pub mod vc_cert_checker_core;
 pub mod wx_hotswap_core;
 
 pub use text_early_cutoff::{blake3_hash_nostd, evaluate_floating_npkg_cutoff, evaluate_floating_npkg_cutoff_from_bytes, Blake3HasherNoStd, CutoffChangeReason, FloatingNpkgEarlyCutoff, TextEarlyCutoffError, TextManifestDigestV1, PINNED_SPEC_MANIFEST_SCHEMA_V2, TEXT_MANIFEST_CUTOFF_DOMAIN_V1};
@@ -2221,6 +2223,310 @@ mod tests {
         assert_eq!(
             validate_residual_assumption_mask(0x81),
             Err(OptBStmtCoreError::ResidualAssumptionUnknown)
+        );
+    }
+
+    #[test]
+    fn meta_audit_core_lean_rust_cfg_evasion_and_dogfood_controls() {
+        use crate::meta_audit_core::{
+            canonical_pin_bytes_eq, cfg_predicate_bypasses_verus, scan_lean_forbidden_tokens,
+            scan_rust_forbidden_tokens, LeanAuditError, LeanForbiddenToken, RustAuditError,
+            RustForbiddenToken,
+        };
+
+        // --- Lean scanner: comments/strings allowed, code tokens & unclosed delimiters fail closed ---
+        let lean_clean = concat!(
+            "-- line comment mentioning sorry and bv_decide\n",
+            "/- outer comment /- nested sorry -/ still in outer comment admit -/\n",
+            "def msg : String := \"escaped \\\" sorry native_decide\"\n",
+            "def raw : String := r##\"raw \"# bv_decide \"##\n",
+            "theorem ok_sorry_suffix : True := trivial\n",
+        );
+        assert_eq!(scan_lean_forbidden_tokens(lean_clean.as_bytes()), Ok(()));
+
+        // Adversarial smuggling right after nested comment closes
+        let lean_smuggled = b"/- outer /- inner -/ -/ sorry";
+        assert_eq!(
+            scan_lean_forbidden_tokens(lean_smuggled),
+            Err(LeanAuditError::ForbiddenToken {
+                token: LeanForbiddenToken::Sorry,
+                offset: 24,
+                len: 5,
+            })
+        );
+        assert!(matches!(
+            scan_lean_forbidden_tokens(b"theorem t : True := by admit"),
+            Err(LeanAuditError::ForbiddenToken { token: LeanForbiddenToken::Admit, .. })
+        ));
+        assert!(matches!(
+            scan_lean_forbidden_tokens(b"theorem t : True := by native_decide"),
+            Err(LeanAuditError::ForbiddenToken { token: LeanForbiddenToken::NativeDecide, .. })
+        ));
+        assert!(matches!(
+            scan_lean_forbidden_tokens(b"theorem t : True := by bv_decide"),
+            Err(LeanAuditError::ForbiddenToken { token: LeanForbiddenToken::BvDecide, .. })
+        ));
+        // Unclosed nested comment & unclosed string MUST fail closed
+        assert!(matches!(
+            scan_lean_forbidden_tokens(b"/- outer /- inner -/ sorry"),
+            Err(LeanAuditError::UnclosedBlockComment { offset: 0 })
+        ));
+        assert!(matches!(
+            scan_lean_forbidden_tokens(b"def s := \"unclosed sorry"),
+            Err(LeanAuditError::UnclosedStringLiteral { offset: 9 })
+        ));
+
+        // --- Rust scanner: nested comments/raw strings/lifetimes allowed, bypasses fail closed ---
+        let rust_clean = concat!(
+            "// comment with unsafe and assume and #[allow(all)]\n",
+            "/* outer /* nested external_body */ still comment admit */\n",
+            "pub fn f<'a, 'static>(x: &'a u8) -> char {\n",
+            "    let s = r#\"raw \" unsafe assume \"#;\n",
+            "    let b = br##\"raw \"# external_body \"##;\n",
+            "    let c = '\\'';\n",
+            "    let h = '\\x7f';\n",
+            "    let u = '\\u{1234}';\n",
+            "    let _ = (x, s, b, h, u);\n",
+            "    c\n",
+            "}\n",
+        );
+        assert_eq!(scan_rust_forbidden_tokens(rust_clean.as_bytes()), Ok(()));
+
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"/* outer /* inner */ */ assume(false);"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::Assume, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { admit(); }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::Admit, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"#[verifier::external_body] fn f() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::ExternalBody, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { unsafe { } }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::Unsafe, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { # ! [ allow (dead_code) ] let x = 1; }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::AllowAttr, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"fn f() { #[expect(warnings)] let x = 1; }"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::ExpectAttr, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"#[verifier::axiom] proof fn ax() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::VerifierAxiom, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"axiom proof fn ax() {}"),
+            Err(RustAuditError::ForbiddenToken { token: RustForbiddenToken::AxiomFn, .. })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"/* unclosed /* inner */ unsafe"),
+            Err(RustAuditError::UnclosedBlockComment { offset: 0 })
+        ));
+        assert!(matches!(
+            scan_rust_forbidden_tokens(b"let s = r#\"unclosed unsafe"),
+            Err(RustAuditError::UnclosedStringLiteral { offset: 8 })
+        ));
+
+        // --- Boolean #[cfg(...)] Verus-bypass truth-table evaluator ---
+        assert!(!cfg_predicate_bypasses_verus(b"verus_keep_ghost"));
+        assert!(!cfg_predicate_bypasses_verus(b"all(test, not(verus_keep_ghost))"));
+        assert!(!cfg_predicate_bypasses_verus(b"target_arch = \"x86_64\""));
+        assert!(!cfg_predicate_bypasses_verus(b"all(verus_keep_ghost, feature = \"ghost\")"));
+        assert!(cfg_predicate_bypasses_verus(b"not(verus_keep_ghost)"));
+        assert!(cfg_predicate_bypasses_verus(b"any(test, not(verus_keep_ghost))"));
+        assert!(cfg_predicate_bypasses_verus(
+            b"all(not(target_arch = \"arm\"), any(foo, not(verus_keep_ghost)))"
+        ));
+        assert!(cfg_predicate_bypasses_verus(b"not(all(verus_keep_ghost, foo))"));
+        // Malformed / unparseable / >12 atoms mentioning verus_keep_ghost MUST fail closed (`true`)
+        assert!(cfg_predicate_bypasses_verus(b"not(verus_keep_ghost"));
+        assert!(cfg_predicate_bypasses_verus(b"unknown_macro(verus_keep_ghost)"));
+        assert!(cfg_predicate_bypasses_verus(
+            b"all(a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,verus_keep_ghost)"
+        ));
+
+        // Canonical pin byte equality
+        assert!(canonical_pin_bytes_eq(b"fn foo(x: u64) -> u64", b"fn foo(x: u64) -> u64"));
+        assert!(!canonical_pin_bytes_eq(b"fn foo(x: u64) -> u64", b"fn foo(x: u64) -> u32"));
+    }
+
+    #[test]
+    fn vc_cert_checker_core_soundness_and_forged_cert_negative_controls() {
+        use crate::vc_cert_checker_core::{
+            local_vc_receipt_permits_spec_verified, verify_bitmask_interval_cert, verify_cc_cert,
+            verify_farkas_lia_cert, verify_vc_proof_cert, CcBinOp, CcCert, CcProofStep,
+            CcStepRule, CcTerm, FarkasLiaCert, FarkasMode, IntervalBitmaskCert,
+            LocalVcEvidenceStatus, RangeExpr, RangeFact, RangeHyp, RangeProofStep, RangeStepRule,
+            VcCertError, VcProofCert, VcProofCertKind,
+        };
+
+        // --- 1. Farkas LIA: (i <= len - 1) /\ (len <= cap) ==> i + 1 <= cap ---
+        // Variables: [i, len, cap]
+        // H0:  i - len <= -1
+        // H1:  len - cap <= 0
+        // Goal: i - cap <= -1
+        let hyp_coeffs = [1i64, -1, 0, 0, 1, -1];
+        let hyp_rhs = [-1i128, 0i128];
+        let goal_coeffs = [1i64, 0, -1];
+        let mults = [1u64, 1u64];
+        let lia_ok = FarkasLiaCert {
+            num_vars: 3,
+            hyp_coeffs: &hyp_coeffs,
+            hyp_rhs: &hyp_rhs,
+            goal_coeffs: &goal_coeffs,
+            goal_rhs: -1,
+            multipliers: &mults,
+            mode: FarkasMode::ImpliesGoal { scale: 1 },
+        };
+        let r_lia = verify_vc_proof_cert(&VcProofCert::FarkasLia(lia_ok)).expect("valid LIA cert");
+        assert_eq!(r_lia.status, LocalVcEvidenceStatus::LocalVcCheckedUnreplayed);
+        assert!(!r_lia.admitted_for_release);
+        assert!(!r_lia.spec_verified);
+        assert_eq!(r_lia.kind, VcProofCertKind::FarkasLia);
+        assert!(!local_vc_receipt_permits_spec_verified(r_lia));
+
+        // Forged LIA certs: flipped multiplier, zero scale, tightened RHS
+        let bad_mults = [1u64, 0u64];
+        assert_eq!(
+            verify_farkas_lia_cert(&FarkasLiaCert { multipliers: &bad_mults, ..lia_ok }),
+            Err(VcCertError::FarkasCoeffNotDominated)
+        );
+        assert_eq!(
+            verify_farkas_lia_cert(&FarkasLiaCert {
+                mode: FarkasMode::ImpliesGoal { scale: 0 },
+                ..lia_ok
+            }),
+            Err(VcCertError::ZeroScale)
+        );
+        assert_eq!(
+            verify_farkas_lia_cert(&FarkasLiaCert { goal_rhs: -2, ..lia_ok }),
+            Err(VcCertError::FarkasRhsNotBounded)
+        );
+
+        // Unsat hypotheses: x <= 5 /\ -x <= -10 ==> anything
+        let unsat_cert = FarkasLiaCert {
+            num_vars: 1,
+            hyp_coeffs: &[1i64, -1],
+            hyp_rhs: &[5i128, -10],
+            goal_coeffs: &[1i64],
+            goal_rhs: -999,
+            multipliers: &[1u64, 1u64],
+            mode: FarkasMode::HypothesesUnsat,
+        };
+        assert!(verify_farkas_lia_cert(&unsat_cert).is_ok());
+        assert_eq!(
+            verify_farkas_lia_cert(&FarkasLiaCert { hyp_rhs: &[10i128, -10], ..unsat_cert }),
+            Err(VcCertError::FarkasUnsatNotStrictNegative)
+        );
+
+        // --- 2. Congruence Closure: x == y ==> (x + z) == (z + y) ---
+        let cc_terms = [
+            CcTerm::Var { var_idx: 0 }, // 0: x
+            CcTerm::Var { var_idx: 1 }, // 1: y
+            CcTerm::Var { var_idx: 2 }, // 2: z
+            CcTerm::Binary { op: CcBinOp::AddWrap, lhs: 0, rhs: 2 }, // 3: x + z
+            CcTerm::Binary { op: CcBinOp::AddWrap, lhs: 1, rhs: 2 }, // 4: y + z
+            CcTerm::Binary { op: CcBinOp::AddWrap, lhs: 2, rhs: 1 }, // 5: z + y
+        ];
+        let cc_steps = [
+            CcProofStep { lhs: 0, rhs: 1, rule: CcStepRule::Hyp { hyp_idx: 0 } },
+            CcProofStep { lhs: 2, rhs: 2, rule: CcStepRule::Refl },
+            CcProofStep { lhs: 3, rhs: 4, rule: CcStepRule::CongBinary { lhs_step: 0, rhs_step: 1 } },
+            CcProofStep { lhs: 4, rhs: 5, rule: CcStepRule::CommBinary },
+            CcProofStep { lhs: 3, rhs: 5, rule: CcStepRule::Trans { left_step: 2, right_step: 3 } },
+        ];
+        let cc_ok = CcCert {
+            num_vars: 3,
+            terms: &cc_terms,
+            hyp_eqs: &[(0, 1)],
+            goal_lhs: 3,
+            goal_rhs: 5,
+            steps: &cc_steps,
+        };
+        let r_cc = verify_vc_proof_cert(&VcProofCert::CongruenceClosure(cc_ok)).expect("valid CC cert");
+        assert!(!local_vc_receipt_permits_spec_verified(r_cc));
+
+        // Forged CC: self-referential step & broken congruence edge
+        let forged_cc_steps = [
+            CcProofStep { lhs: 3, rhs: 5, rule: CcStepRule::Symm { prev_step: 0 } },
+        ];
+        assert_eq!(
+            verify_cc_cert(&CcCert { steps: &forged_cc_steps, ..cc_ok }),
+            Err(VcCertError::StepNotPrior)
+        );
+        let forged_comm = [
+            CcProofStep { lhs: 0, rhs: 1, rule: CcStepRule::CommBinary },
+        ];
+        assert_eq!(
+            verify_cc_cert(&CcCert { steps: &forged_comm, ..cc_ok }),
+            Err(VcCertError::CcRuleMismatch)
+        );
+
+        // --- 3. Interval & Bitmask: 8-byte aligned base + (idx << 3) stays aligned & bounded ---
+        let r_exprs = [
+            RangeExpr::Var { var_idx: 0 },                      // 0: base in [0x1000, 0x2000], align 8 (mz=7)
+            RangeExpr::Var { var_idx: 1 },                      // 1: idx in [0, 63]
+            RangeExpr::ShlConst { arg: 1, shift: 3 },           // 2: idx << 3 in [0, 504], align 8 (mz=7)
+            RangeExpr::Add { lhs: 0, rhs: 2 },                  // 3: base + (idx << 3) in [0x1000, 0x21f8], mz=7
+        ];
+        let r_hyps = [
+            RangeHyp { var_idx: 0, fact: RangeFact { lo: 0x1000, hi: 0x2000, must_zero: 7, must_one: 0 } },
+            RangeHyp { var_idx: 1, fact: RangeFact { lo: 0, hi: 63, must_zero: !63u64, must_one: 0 } },
+        ];
+        let r_steps = [
+            RangeProofStep {
+                expr_id: 0,
+                fact: RangeFact { lo: 0x1000, hi: 0x2000, must_zero: 7, must_one: 0 },
+                rule: RangeStepRule::Hyp { hyp_idx: 0 },
+            },
+            RangeProofStep {
+                expr_id: 1,
+                fact: RangeFact { lo: 0, hi: 63, must_zero: !63u64, must_one: 0 },
+                rule: RangeStepRule::Hyp { hyp_idx: 1 },
+            },
+            RangeProofStep {
+                expr_id: 2,
+                fact: RangeFact { lo: 0, hi: 504, must_zero: (!63u64 << 3) | 7, must_one: 0 },
+                rule: RangeStepRule::ShlConstRule { arg_step: 1 },
+            },
+            RangeProofStep {
+                expr_id: 3,
+                fact: RangeFact { lo: 0x1000, hi: 0x21f8, must_zero: 7, must_one: 0 },
+                rule: RangeStepRule::AddNoOverflow { lhs_step: 0, rhs_step: 2, align_bits: 3 },
+            },
+        ];
+        let r_ok = IntervalBitmaskCert {
+            num_vars: 2,
+            exprs: &r_exprs,
+            hyps: &r_hyps,
+            goal_expr_id: 3,
+            goal_fact: RangeFact { lo: 0x1000, hi: 0x2200, must_zero: 7, must_one: 0 },
+            steps: &r_steps,
+        };
+        let r_bm = verify_vc_proof_cert(&VcProofCert::IntervalBitmask(r_ok)).expect("valid bitmask cert");
+        assert!(!local_vc_receipt_permits_spec_verified(r_bm));
+
+        // Forged bitmask: claiming 16-byte alignment (must_zero = 15) fails closed!
+        assert_eq!(
+            verify_bitmask_interval_cert(&IntervalBitmaskCert {
+                goal_fact: RangeFact { lo: 0x1000, hi: 0x2200, must_zero: 15, must_one: 0 },
+                ..r_ok
+            }),
+            Err(VcCertError::RangeGoalNotImplied)
+        );
+        // Forged interval: claiming tighter upper bound fails closed!
+        assert_eq!(
+            verify_bitmask_interval_cert(&IntervalBitmaskCert {
+                goal_fact: RangeFact { lo: 0x1000, hi: 0x21f7, must_zero: 7, must_one: 0 },
+                ..r_ok
+            }),
+            Err(VcCertError::RangeGoalNotImplied)
         );
     }
 }
