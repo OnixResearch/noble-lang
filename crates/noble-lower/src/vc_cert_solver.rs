@@ -21,10 +21,11 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use noble_pcc_elf_core::vc_cert_checker_core::{
-    local_vc_receipt_permits_spec_verified, verify_vc_proof_cert, CcBinOp, CcCert, CcProofStep,
-    CcStepRule, CcTerm, CcUnaryOp, FarkasLiaCert, FarkasMode, IntervalBitmaskCert,
-    LocalVcCheckReceipt, RangeExpr, RangeFact, RangeHyp, RangeProofStep, RangeStepRule,
-    VcCertError, VcProofCert,
+    local_vc_receipt_permits_spec_verified, verify_vc_proof_cert, BvCongExpr, BvCongHyp,
+    BvCongRule, BvCongStep, BvCongruenceCert, BvMaskFact, CcBinOp, CcCert, CcProofStep, CcStepRule,
+    CcTerm, CcUnaryOp, FarkasLiaCert, FarkasMode, IntervalBitmaskCert, LiaFarkasCert, LiaVarDomain,
+    LocalVcCheckReceipt, LoopInvInductCert, RangeExpr, RangeFact, RangeHyp, RangeProofStep,
+    RangeStepRule, SliceDisjointFrameCert, SliceWindow, VcCertError, VcProofCert,
 };
 
 // ============================================================================
@@ -139,12 +140,200 @@ impl OwnedIntervalBitmaskCert {
     }
 }
 
-/// Unified owned proof certificate across all three theories.
+/// General signed or non-negative LIA Farkas problem:
+/// `(forall k, hyp_coeffs[k] . x <= hyp_rhs[k]) ==> goal_coeffs . x <= goal_rhs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiaFarkasProblem {
+    pub name: String,
+    pub num_vars: usize,
+    pub domain: LiaVarDomain,
+    pub hyp_coeffs: Vec<i64>,
+    pub hyp_rhs: Vec<i128>,
+    pub goal_coeffs: Vec<i64>,
+    pub goal_rhs: i128,
+}
+
+/// Owned `LiaFarkas` certificate with explicit signed multipliers (`>= 0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLiaFarkasCert {
+    pub num_vars: usize,
+    pub domain: LiaVarDomain,
+    pub hyp_coeffs: Vec<i64>,
+    pub hyp_rhs: Vec<i128>,
+    pub goal_coeffs: Vec<i64>,
+    pub goal_rhs: i128,
+    pub multipliers: Vec<i64>,
+    pub scale: i64,
+}
+
+impl OwnedLiaFarkasCert {
+    pub fn as_core_cert(&self) -> LiaFarkasCert<'_> {
+        LiaFarkasCert {
+            num_vars: self.num_vars,
+            hyp_coeffs: &self.hyp_coeffs,
+            hyp_rhs: &self.hyp_rhs,
+            goal_coeffs: &self.goal_coeffs,
+            goal_rhs: self.goal_rhs,
+            multipliers: &self.multipliers,
+            scale: self.scale,
+            domain: self.domain,
+        }
+    }
+}
+
+/// 64-bit bitvector congruence / mask-equivalence problem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BvCongruenceProblem {
+    pub name: String,
+    pub num_vars: u16,
+    pub exprs: Vec<BvCongExpr>,
+    pub hyps: Vec<BvCongHyp>,
+    pub goal_expr_id: u16,
+    pub goal_fact: BvMaskFact,
+}
+
+/// Owned 64-bit bitvector congruence certificate convertible to [`BvCongruenceCert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedBvCongruenceCert {
+    pub num_vars: u16,
+    pub exprs: Vec<BvCongExpr>,
+    pub hyps: Vec<BvCongHyp>,
+    pub goal_expr_id: u16,
+    pub goal_fact: BvMaskFact,
+    pub steps: Vec<BvCongStep>,
+}
+
+impl OwnedBvCongruenceCert {
+    pub fn as_core_cert(&self) -> BvCongruenceCert<'_> {
+        BvCongruenceCert {
+            num_vars: self.num_vars,
+            exprs: &self.exprs,
+            hyps: &self.hyps,
+            goal_expr_id: self.goal_expr_id,
+            goal_fact: self.goal_fact,
+            steps: &self.steps,
+        }
+    }
+}
+
+/// Disjoint memory slice framing problem.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SliceDisjointFrameProblem {
+    pub name: String,
+    pub write_slice: SliceWindow,
+    pub frame_slice: SliceWindow,
+    pub sub_writes: Vec<SliceWindow>,
+}
+
+/// Owned disjoint memory slice framing certificate convertible to [`SliceDisjointFrameCert`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedSliceDisjointFrameCert {
+    pub write_slice: SliceWindow,
+    pub frame_slice: SliceWindow,
+    pub sub_writes: Vec<SliceWindow>,
+}
+
+impl OwnedSliceDisjointFrameCert {
+    pub fn as_core_cert(&self) -> SliceDisjointFrameCert<'_> {
+        SliceDisjointFrameCert {
+            write_slice: self.write_slice,
+            frame_slice: self.frame_slice,
+            sub_writes: &self.sub_writes,
+        }
+    }
+}
+
+/// Inductive loop-invariant triple problem (`Base + Preservation + Fuel + Exit`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoopInvInductProblem {
+    pub name: String,
+    pub num_vars: usize,
+    pub domain: LiaVarDomain,
+    pub pre_coeffs: Vec<i64>,
+    pub pre_rhs: Vec<i128>,
+    pub inv_coeffs: Vec<i64>,
+    pub inv_rhs: Vec<i128>,
+    pub guard_coeffs: Vec<i64>,
+    pub guard_rhs: Vec<i128>,
+    pub not_guard_coeffs: Vec<i64>,
+    pub not_guard_rhs: Vec<i128>,
+    pub step_coeffs: Vec<i64>,
+    pub step_rhs: Vec<i128>,
+    pub variant_coeffs: Vec<i64>,
+    pub variant_const: i128,
+    pub post_coeffs: Vec<i64>,
+    pub post_rhs: i128,
+}
+
+/// Owned inductive loop-invariant triple certificate checked by `verify_loop_inv_induct_cert`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OwnedLoopInvInductCert {
+    pub num_vars: usize,
+    pub domain: LiaVarDomain,
+    pub pre_coeffs: Vec<i64>,
+    pub pre_rhs: Vec<i128>,
+    pub inv_coeffs: Vec<i64>,
+    pub inv_rhs: Vec<i128>,
+    pub guard_coeffs: Vec<i64>,
+    pub guard_rhs: Vec<i128>,
+    pub not_guard_coeffs: Vec<i64>,
+    pub not_guard_rhs: Vec<i128>,
+    pub step_coeffs: Vec<i64>,
+    pub step_rhs: Vec<i128>,
+    pub variant_coeffs: Vec<i64>,
+    pub variant_const: i128,
+    pub post_coeffs: Vec<i64>,
+    pub post_rhs: i128,
+    pub base_certs: Vec<OwnedLiaFarkasCert>,
+    pub step_certs: Vec<OwnedLiaFarkasCert>,
+    pub variant_nonneg_cert: OwnedLiaFarkasCert,
+    pub variant_decrease_cert: OwnedLiaFarkasCert,
+    pub exit_cert: OwnedLiaFarkasCert,
+}
+
+impl OwnedLoopInvInductCert {
+    pub fn verify_with_verus_core(&self) -> Result<LocalVcCheckReceipt, VcCertError> {
+        let base_refs: Vec<LiaFarkasCert<'_>> =
+            self.base_certs.iter().map(OwnedLiaFarkasCert::as_core_cert).collect();
+        let step_refs: Vec<LiaFarkasCert<'_>> =
+            self.step_certs.iter().map(OwnedLiaFarkasCert::as_core_cert).collect();
+        let core_cert = LoopInvInductCert {
+            num_vars: self.num_vars,
+            domain: self.domain,
+            pre_coeffs: &self.pre_coeffs,
+            pre_rhs: &self.pre_rhs,
+            inv_coeffs: &self.inv_coeffs,
+            inv_rhs: &self.inv_rhs,
+            guard_coeffs: &self.guard_coeffs,
+            guard_rhs: &self.guard_rhs,
+            not_guard_coeffs: &self.not_guard_coeffs,
+            not_guard_rhs: &self.not_guard_rhs,
+            step_coeffs: &self.step_coeffs,
+            step_rhs: &self.step_rhs,
+            variant_coeffs: &self.variant_coeffs,
+            variant_const: self.variant_const,
+            post_coeffs: &self.post_coeffs,
+            post_rhs: self.post_rhs,
+            base_certs: &base_refs,
+            step_certs: &step_refs,
+            variant_nonneg_cert: self.variant_nonneg_cert.as_core_cert(),
+            variant_decrease_cert: self.variant_decrease_cert.as_core_cert(),
+            exit_cert: self.exit_cert.as_core_cert(),
+        };
+        verify_vc_proof_cert(&VcProofCert::LoopInvInduct(core_cert))
+    }
+}
+
+/// Unified owned proof certificate across all seven theories.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedVcProofCert {
     FarkasLia(OwnedFarkasLiaCert),
     CongruenceClosure(OwnedCcCert),
     IntervalBitmask(OwnedIntervalBitmaskCert),
+    LiaFarkas(OwnedLiaFarkasCert),
+    BvCongruence(OwnedBvCongruenceCert),
+    SliceDisjointFrame(OwnedSliceDisjointFrameCert),
+    LoopInvInduct(OwnedLoopInvInductCert),
 }
 
 impl OwnedVcProofCert {
@@ -160,6 +349,16 @@ impl OwnedVcProofCert {
             OwnedVcProofCert::IntervalBitmask(c) => {
                 verify_vc_proof_cert(&VcProofCert::IntervalBitmask(c.as_core_cert()))
             }
+            OwnedVcProofCert::LiaFarkas(c) => {
+                verify_vc_proof_cert(&VcProofCert::LiaFarkas(c.as_core_cert()))
+            }
+            OwnedVcProofCert::BvCongruence(c) => {
+                verify_vc_proof_cert(&VcProofCert::BvCongruence(c.as_core_cert()))
+            }
+            OwnedVcProofCert::SliceDisjointFrame(c) => {
+                verify_vc_proof_cert(&VcProofCert::SliceDisjointFrame(c.as_core_cert()))
+            }
+            OwnedVcProofCert::LoopInvInduct(c) => c.verify_with_verus_core(),
         }
     }
 }
@@ -1867,6 +2066,1206 @@ pub fn solve_interval_bitmask(prob: &IntervalBitmaskProblem) -> VcSolveOutcome {
 }
 
 // ============================================================================
+// Theory 4: General Signed / Non-Negative Farkas LIA Certifying Solver
+// ============================================================================
+
+/// Certifying solver for [`LiaFarkasProblem`] supporting both `NonNegativeU64` and `SignedI64`.
+///
+/// For `SignedI64`, splits each signed variable `x_j = u_j - v_j` (`u_j, v_j >= 0`) so exact
+/// rational simplex yields exact column equality `sum_k mult[k] * A[k, j] == scale * g_j`.
+/// Immediately verifies every emitted certificate via Verus-verified `verify_lia_farkas_cert`.
+pub fn solve_lia_farkas(prob: &LiaFarkasProblem) -> VcSolveOutcome {
+    let t0 = Instant::now();
+    let n = prob.num_vars;
+    let m = prob.hyp_rhs.len();
+    if prob.goal_coeffs.len() != n || prob.hyp_coeffs.len() != m.saturating_mul(n) {
+        return VcSolveOutcome::Unknown {
+            reason: "dimension mismatch in LiaFarkasProblem".to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        };
+    }
+
+    let (expanded_prob, signed_split) = match prob.domain {
+        LiaVarDomain::NonNegativeU64 => (
+            FarkasLiaProblem {
+                name: prob.name.clone(),
+                num_vars: n,
+                hyp_coeffs: prob.hyp_coeffs.clone(),
+                hyp_rhs: prob.hyp_rhs.clone(),
+                goal_coeffs: prob.goal_coeffs.clone(),
+                goal_rhs: prob.goal_rhs,
+            },
+            false,
+        ),
+        LiaVarDomain::SignedI64 => {
+            let two_n = n.saturating_mul(2);
+            let mut exp_hyp = Vec::with_capacity(m.saturating_mul(two_n));
+            for k in 0..m {
+                for j in 0..n {
+                    let c = prob.hyp_coeffs[k * n + j];
+                    let Some(neg_c) = c.checked_neg() else {
+                        return VcSolveOutcome::Unknown {
+                            reason: "i64::MIN coefficient overflow in SignedI64 split".to_string(),
+                            solve_us: t0.elapsed().as_micros(),
+                        };
+                    };
+                    exp_hyp.push(c);
+                    exp_hyp.push(neg_c);
+                }
+            }
+            let mut exp_goal = Vec::with_capacity(two_n);
+            for &g in &prob.goal_coeffs {
+                let Some(neg_g) = g.checked_neg() else {
+                    return VcSolveOutcome::Unknown {
+                        reason: "i64::MIN goal coefficient overflow in SignedI64 split".to_string(),
+                        solve_us: t0.elapsed().as_micros(),
+                    };
+                };
+                exp_goal.push(g);
+                exp_goal.push(neg_g);
+            }
+            (
+                FarkasLiaProblem {
+                    name: prob.name.clone(),
+                    num_vars: two_n,
+                    hyp_coeffs: exp_hyp,
+                    hyp_rhs: prob.hyp_rhs.clone(),
+                    goal_coeffs: exp_goal,
+                    goal_rhs: prob.goal_rhs,
+                },
+                true,
+            )
+        }
+    };
+
+    match solve_farkas_lia(&expanded_prob) {
+        VcSolveOutcome::Certified {
+            cert: OwnedVcProofCert::FarkasLia(fl),
+            ..
+        } => {
+            let scale_u64 = match fl.mode {
+                FarkasMode::ImpliesGoal { scale } => scale,
+                FarkasMode::HypothesesUnsat => {
+                    return VcSolveOutcome::Unknown {
+                        reason: "LiaFarkas requires direct implication witness (hypotheses unsat)"
+                            .to_string(),
+                        solve_us: t0.elapsed().as_micros(),
+                    };
+                }
+            };
+            let Ok(scale_i64) = i64::try_from(scale_u64) else {
+                return VcSolveOutcome::Unknown {
+                    reason: "Farkas scale exceeded i64::MAX".to_string(),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            };
+            let mut mult_i64 = Vec::with_capacity(fl.multipliers.len());
+            for &mk in &fl.multipliers {
+                let Ok(mi) = i64::try_from(mk) else {
+                    return VcSolveOutcome::Unknown {
+                        reason: "Farkas multiplier exceeded i64::MAX".to_string(),
+                        solve_us: t0.elapsed().as_micros(),
+                    };
+                };
+                mult_i64.push(mi);
+            }
+            let owned = OwnedLiaFarkasCert {
+                num_vars: prob.num_vars,
+                domain: prob.domain,
+                hyp_coeffs: prob.hyp_coeffs.clone(),
+                hyp_rhs: prob.hyp_rhs.clone(),
+                goal_coeffs: prob.goal_coeffs.clone(),
+                goal_rhs: prob.goal_rhs,
+                multipliers: mult_i64,
+                scale: scale_i64,
+            };
+            let cert = OwnedVcProofCert::LiaFarkas(owned);
+            match cert.verify_with_verus_core() {
+                Ok(receipt) => VcSolveOutcome::Certified {
+                    cert,
+                    receipt,
+                    solve_and_check_us: t0.elapsed().as_micros(),
+                },
+                Err(e) => VcSolveOutcome::Unknown {
+                    reason: format!("Verus checker rejected LiaFarkas cert: {e:?}"),
+                    solve_us: t0.elapsed().as_micros(),
+                },
+            }
+        }
+        VcSolveOutcome::Counterexample {
+            assignment,
+            detail,
+            ..
+        } => {
+            let mapped = if signed_split {
+                let mut out = Vec::with_capacity(n);
+                for j in 0..n {
+                    let u = assignment.get(2 * j).copied().unwrap_or(0);
+                    let v = assignment.get(2 * j + 1).copied().unwrap_or(0);
+                    out.push(u.wrapping_sub(v));
+                }
+                out
+            } else {
+                assignment
+            };
+            VcSolveOutcome::Counterexample {
+                assignment: mapped,
+                detail,
+                solve_us: t0.elapsed().as_micros(),
+            }
+        }
+        VcSolveOutcome::Unknown { reason, .. } => VcSolveOutcome::Unknown {
+            reason,
+            solve_us: t0.elapsed().as_micros(),
+        },
+        VcSolveOutcome::Certified { .. } => VcSolveOutcome::Unknown {
+            reason: "unexpected non-FarkasLia outcome".to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        },
+    }
+}
+
+// ============================================================================
+// Theory 5: 64-Bit Bitvector Congruence Certifying Solver
+// ============================================================================
+
+fn bv_mask_implies_concrete(strong: BvMaskFact, weak: BvMaskFact) -> bool {
+    (weak.mask & strong.mask) == weak.mask && (strong.val & weak.mask) == weak.val
+}
+
+fn bv_val_satisfies_mask_concrete(v: u64, f: BvMaskFact) -> bool {
+    (v & f.mask) == f.val
+}
+
+fn eval_bv_expr_concrete(exprs: &[BvCongExpr], env: &[u64], eid: usize) -> u64 {
+    match exprs[eid] {
+        BvCongExpr::Var { var_idx } => env[var_idx as usize],
+        BvCongExpr::Const { value } => value,
+        BvCongExpr::BitNot { arg } => !eval_bv_expr_concrete(exprs, env, arg as usize),
+        BvCongExpr::BitAnd { lhs, rhs } => {
+            eval_bv_expr_concrete(exprs, env, lhs as usize)
+                & eval_bv_expr_concrete(exprs, env, rhs as usize)
+        }
+        BvCongExpr::BitOr { lhs, rhs } => {
+            eval_bv_expr_concrete(exprs, env, lhs as usize)
+                | eval_bv_expr_concrete(exprs, env, rhs as usize)
+        }
+        BvCongExpr::BitXor { lhs, rhs } => {
+            eval_bv_expr_concrete(exprs, env, lhs as usize)
+                ^ eval_bv_expr_concrete(exprs, env, rhs as usize)
+        }
+        BvCongExpr::ShlConst { arg, shift } => {
+            eval_bv_expr_concrete(exprs, env, arg as usize) << (shift as u64)
+        }
+        BvCongExpr::ShrConst { arg, shift } => {
+            eval_bv_expr_concrete(exprs, env, arg as usize) >> (shift as u64)
+        }
+        BvCongExpr::AddWrap { lhs, rhs } => eval_bv_expr_concrete(exprs, env, lhs as usize)
+            .wrapping_add(eval_bv_expr_concrete(exprs, env, rhs as usize)),
+    }
+}
+
+fn candidate_values_for_bv_fact(f: BvMaskFact) -> Vec<u64> {
+    let mut out = Vec::new();
+    let mut push_valid = |raw: u64| {
+        let v = (raw & !f.mask) | (f.val & f.mask);
+        if bv_val_satisfies_mask_concrete(v, f) && !out.contains(&v) {
+            out.push(v);
+        }
+    };
+    for seed in [
+        0u64,
+        1,
+        3,
+        7,
+        8,
+        0x55,
+        0xaa,
+        0xff,
+        0x100,
+        0xffff,
+        0x5555_5555_5555_5555,
+        0xaaaa_aaaa_aaaa_aaaa,
+        u64::MAX,
+    ] {
+        push_valid(seed);
+    }
+    out
+}
+
+/// Certifying 64-bit bitvector congruence / mask-equivalence solver producing a Verus-checked
+/// [`OwnedBvCongruenceCert`] or a concrete `u64` counterexample.
+pub fn solve_bv_congruence(prob: &BvCongruenceProblem) -> VcSolveOutcome {
+    let t0 = Instant::now();
+    let n = prob.exprs.len();
+    if n == 0 || (prob.goal_expr_id as usize) >= n {
+        return VcSolveOutcome::Unknown {
+            reason: "empty exprs or invalid goal_expr_id in BvCongruenceProblem".to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        };
+    }
+
+    let mut steps: Vec<BvCongStep> = Vec::with_capacity(n + 1);
+    let mut derived: Vec<Option<(BvMaskFact, u16)>> = vec![None; n];
+
+    for (eid, &expr) in prob.exprs.iter().enumerate() {
+        let entry: Option<(BvMaskFact, BvCongRule)> = match expr {
+            BvCongExpr::Var { var_idx } => prob
+                .hyps
+                .iter()
+                .enumerate()
+                .find(|(_, h)| h.var_idx == var_idx && (h.fact.val & !h.fact.mask) == 0)
+                .map(|(hi, h)| (h.fact, BvCongRule::Hyp { hyp_idx: hi as u16 })),
+            BvCongExpr::Const { value } => Some((
+                BvMaskFact {
+                    mask: u64::MAX,
+                    val: value,
+                },
+                BvCongRule::ConstVal,
+            )),
+            BvCongExpr::BitNot { arg } => derived[arg as usize].map(|(fa, astep)| {
+                (
+                    BvMaskFact {
+                        mask: fa.mask,
+                        val: (!fa.val) & fa.mask,
+                    },
+                    BvCongRule::BitNotRule { arg_step: astep },
+                )
+            }),
+            BvCongExpr::BitAnd { lhs, rhs } => {
+                if let (Some((fl, ls)), Some((fr, rs))) =
+                    (derived[lhs as usize], derived[rhs as usize])
+                {
+                    let dm =
+                        ((fl.mask & !fl.val) | (fr.mask & !fr.val)) | (fl.val & fr.val);
+                    let dv = fl.val & fr.val;
+                    Some((
+                        BvMaskFact { mask: dm, val: dv },
+                        BvCongRule::BitAndRule {
+                            lhs_step: ls,
+                            rhs_step: rs,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            BvCongExpr::BitOr { lhs, rhs } => {
+                if let (Some((fl, ls)), Some((fr, rs))) =
+                    (derived[lhs as usize], derived[rhs as usize])
+                {
+                    let dm =
+                        ((fl.mask & !fl.val) & (fr.mask & !fr.val)) | (fl.val | fr.val);
+                    let dv = fl.val | fr.val;
+                    Some((
+                        BvMaskFact { mask: dm, val: dv },
+                        BvCongRule::BitOrRule {
+                            lhs_step: ls,
+                            rhs_step: rs,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            BvCongExpr::BitXor { lhs, rhs } => {
+                if let (Some((fl, ls)), Some((fr, rs))) =
+                    (derived[lhs as usize], derived[rhs as usize])
+                {
+                    let dm = fl.mask & fr.mask;
+                    let dv = (fl.val ^ fr.val) & dm;
+                    Some((
+                        BvMaskFact { mask: dm, val: dv },
+                        BvCongRule::BitXorRule {
+                            lhs_step: ls,
+                            rhs_step: rs,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+            BvCongExpr::ShlConst { arg, shift } => {
+                if shift < 64 {
+                    derived[arg as usize].map(|(fa, astep)| {
+                        let lo_z = if shift == 0 {
+                            0u64
+                        } else {
+                            (1u64 << (shift as u64)).wrapping_sub(1u64)
+                        };
+                        (
+                            BvMaskFact {
+                                mask: (fa.mask << (shift as u64)) | lo_z,
+                                val: fa.val << (shift as u64),
+                            },
+                            BvCongRule::ShlConstRule { arg_step: astep },
+                        )
+                    })
+                } else {
+                    None
+                }
+            }
+            BvCongExpr::ShrConst { arg, shift } => {
+                if shift < 64 {
+                    derived[arg as usize].map(|(fa, astep)| {
+                        let hi_z = if shift == 0 {
+                            0u64
+                        } else {
+                            !(u64::MAX >> (shift as u64))
+                        };
+                        (
+                            BvMaskFact {
+                                mask: (fa.mask >> (shift as u64)) | hi_z,
+                                val: fa.val >> (shift as u64),
+                            },
+                            BvCongRule::ShrConstRule { arg_step: astep },
+                        )
+                    })
+                } else {
+                    None
+                }
+            }
+            BvCongExpr::AddWrap { lhs, rhs } => {
+                if let (Some((fl, ls)), Some((fr, rs))) =
+                    (derived[lhs as usize], derived[rhs as usize])
+                {
+                    let both = fl.mask & fr.mask;
+                    let low_bits = if both == u64::MAX {
+                        64u8
+                    } else {
+                        both.trailing_ones() as u8
+                    };
+                    let lm = if low_bits == 0 {
+                        0u64
+                    } else if low_bits >= 64 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (low_bits as u64)).wrapping_sub(1u64)
+                    };
+                    Some((
+                        BvMaskFact {
+                            mask: lm,
+                            val: fl.val.wrapping_add(fr.val) & lm,
+                        },
+                        BvCongRule::AddLowBitsRule {
+                            lhs_step: ls,
+                            rhs_step: rs,
+                            low_bits,
+                        },
+                    ))
+                } else {
+                    None
+                }
+            }
+        };
+
+        if let Some((fact, rule)) = entry {
+            let step_idx = steps.len() as u16;
+            steps.push(BvCongStep {
+                expr_id: eid as u16,
+                fact,
+                rule,
+            });
+            derived[eid] = Some((fact, step_idx));
+        }
+    }
+
+    if let Some((goal_derived, g_step)) = derived[prob.goal_expr_id as usize] {
+        if (prob.goal_fact.val & !prob.goal_fact.mask) == 0
+            && bv_mask_implies_concrete(goal_derived, prob.goal_fact)
+        {
+            if goal_derived != prob.goal_fact {
+                steps.push(BvCongStep {
+                    expr_id: prob.goal_expr_id,
+                    fact: prob.goal_fact,
+                    rule: BvCongRule::Weaken { prev_step: g_step },
+                });
+            }
+            let owned = OwnedBvCongruenceCert {
+                num_vars: prob.num_vars,
+                exprs: prob.exprs.clone(),
+                hyps: prob.hyps.clone(),
+                goal_expr_id: prob.goal_expr_id,
+                goal_fact: prob.goal_fact,
+                steps,
+            };
+            let cert = OwnedVcProofCert::BvCongruence(owned);
+            return match cert.verify_with_verus_core() {
+                Ok(receipt) => VcSolveOutcome::Certified {
+                    cert,
+                    receipt,
+                    solve_and_check_us: t0.elapsed().as_micros(),
+                },
+                Err(e) => VcSolveOutcome::Unknown {
+                    reason: format!("Verus checker rejected BvCongruence cert: {e:?}"),
+                    solve_us: t0.elapsed().as_micros(),
+                },
+            };
+        }
+    }
+
+    // Search concrete assignments for a counterexample
+    let nv = prob.num_vars as usize;
+    let mut domains: Vec<Vec<u64>> = vec![vec![0, 1, 7, 8, 0x55, 0xff, u64::MAX]; nv];
+    for h in &prob.hyps {
+        if (h.var_idx as usize) < nv {
+            let cands = candidate_values_for_bv_fact(h.fact);
+            if !cands.is_empty() {
+                domains[h.var_idx as usize] = cands;
+            }
+        }
+    }
+    let mut env = vec![0u64; nv];
+    let mut found_cex: Option<Vec<u64>> = None;
+    fn dfs_bv_cex(
+        var: usize,
+        domains: &[Vec<u64>],
+        prob: &BvCongruenceProblem,
+        env: &mut [u64],
+        out: &mut Option<Vec<u64>>,
+        budget: &mut usize,
+    ) {
+        if out.is_some() || *budget == 0 {
+            return;
+        }
+        if var == domains.len() {
+            *budget -= 1;
+            let hyps_ok = prob.hyps.iter().all(|h| {
+                (h.var_idx as usize) < env.len()
+                    && bv_val_satisfies_mask_concrete(env[h.var_idx as usize], h.fact)
+            });
+            if hyps_ok {
+                let gv = eval_bv_expr_concrete(&prob.exprs, env, prob.goal_expr_id as usize);
+                if !bv_val_satisfies_mask_concrete(gv, prob.goal_fact) {
+                    *out = Some(env.to_vec());
+                }
+            }
+            return;
+        }
+        for &v in &domains[var] {
+            env[var] = v;
+            dfs_bv_cex(var + 1, domains, prob, env, out, budget);
+            if out.is_some() || *budget == 0 {
+                return;
+            }
+        }
+    }
+    let mut budget = 4096usize;
+    dfs_bv_cex(0, &domains, prob, &mut env, &mut found_cex, &mut budget);
+    if let Some(cex) = found_cex {
+        return VcSolveOutcome::Counterexample {
+            assignment: cex,
+            detail: "concrete bitvector assignment violates goal mask congruence".to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        };
+    }
+
+    VcSolveOutcome::Unknown {
+        reason: "abstract bitvector mask fact does not entail goal".to_string(),
+        solve_us: t0.elapsed().as_micros(),
+    }
+}
+
+// ============================================================================
+// Theory 6: Disjoint Memory Slice Framing Certifying Solver
+// ============================================================================
+
+/// Certifying disjoint memory slice framing solver producing a Verus-checked
+/// [`OwnedSliceDisjointFrameCert`] or a concrete overlapping/overflowing counterexample.
+pub fn solve_slice_disjoint_frame(prob: &SliceDisjointFrameProblem) -> VcSolveOutcome {
+    let t0 = Instant::now();
+    let owned = OwnedSliceDisjointFrameCert {
+        write_slice: prob.write_slice,
+        frame_slice: prob.frame_slice,
+        sub_writes: prob.sub_writes.clone(),
+    };
+    let cert = OwnedVcProofCert::SliceDisjointFrame(owned);
+    match cert.verify_with_verus_core() {
+        Ok(receipt) => VcSolveOutcome::Certified {
+            cert,
+            receipt,
+            solve_and_check_us: t0.elapsed().as_micros(),
+        },
+        Err(VcCertError::SliceFrameOverlap) => {
+            let overlap_addr = prob.write_slice.base.max(prob.frame_slice.base);
+            VcSolveOutcome::Counterexample {
+                assignment: vec![overlap_addr],
+                detail: format!(
+                    "write slice [0x{:x}, +{}) overlaps frame slice [0x{:x}, +{}) at address 0x{:x}",
+                    prob.write_slice.base,
+                    prob.write_slice.len,
+                    prob.frame_slice.base,
+                    prob.frame_slice.len,
+                    overlap_addr
+                ),
+                solve_us: t0.elapsed().as_micros(),
+            }
+        }
+        Err(VcCertError::SliceBoundsOverflow) => VcSolveOutcome::Counterexample {
+            assignment: vec![prob.write_slice.base, prob.frame_slice.base],
+            detail: "slice [base, base + len) overflows 64-bit address space".to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        },
+        Err(e) => VcSolveOutcome::Counterexample {
+            assignment: vec![prob.write_slice.base, prob.frame_slice.base],
+            detail: format!("slice disjoint framing rejected by Verus core: {e:?}"),
+            solve_us: t0.elapsed().as_micros(),
+        },
+    }
+}
+
+// ============================================================================
+// Theory 7: Inductive Loop-Invariant Triple + Fuel Certifying Solver
+// ============================================================================
+
+fn build_step_hyps_matrix(prob: &LoopInvInductProblem) -> (Vec<i64>, Vec<i128>) {
+    let n = prob.num_vars;
+    let two_n = n * 2;
+    let m_inv = prob.inv_rhs.len();
+    let m_guard = prob.guard_rhs.len();
+    let m_step = prob.step_rhs.len();
+    let mut hyps_c = Vec::with_capacity((m_inv + m_guard + m_step) * two_n);
+    let mut hyps_r = Vec::with_capacity(m_inv + m_guard + m_step);
+    for r in 0..m_inv {
+        hyps_c.extend_from_slice(&prob.inv_coeffs[r * n..(r + 1) * n]);
+        hyps_c.extend(std::iter::repeat_n(0i64, n));
+        hyps_r.push(prob.inv_rhs[r]);
+    }
+    for g in 0..m_guard {
+        hyps_c.extend_from_slice(&prob.guard_coeffs[g * n..(g + 1) * n]);
+        hyps_c.extend(std::iter::repeat_n(0i64, n));
+        hyps_r.push(prob.guard_rhs[g]);
+    }
+    hyps_c.extend_from_slice(&prob.step_coeffs);
+    hyps_r.extend_from_slice(&prob.step_rhs);
+    (hyps_c, hyps_r)
+}
+
+/// Certifying inductive loop-invariant solver: automatically discharges Base, Preservation,
+/// Fuel Non-Negativity, Strict Fuel Decrease, and Exit via `solve_lia_farkas`, then verifies
+/// the assembled [`OwnedLoopInvInductCert`] via Verus-verified `verify_loop_inv_induct_cert`.
+pub fn solve_loop_inv_induct(prob: &LoopInvInductProblem) -> VcSolveOutcome {
+    let t0 = Instant::now();
+    let n = prob.num_vars;
+    let m_inv = prob.inv_rhs.len();
+    if n == 0 || m_inv == 0 {
+        return VcSolveOutcome::Unknown {
+            reason: "empty loop variables or invariant in LoopInvInductProblem".to_string(),
+            solve_us: t0.elapsed().as_micros(),
+        };
+    }
+
+    // 1. Base case sub-certificates: Pre(s) ==> Inv_r(s)
+    let mut base_certs = Vec::with_capacity(m_inv);
+    for r in 0..m_inv {
+        let sub = LiaFarkasProblem {
+            name: format!("{}_base_{r}", prob.name),
+            num_vars: n,
+            domain: prob.domain,
+            hyp_coeffs: prob.pre_coeffs.clone(),
+            hyp_rhs: prob.pre_rhs.clone(),
+            goal_coeffs: prob.inv_coeffs[r * n..(r + 1) * n].to_vec(),
+            goal_rhs: prob.inv_rhs[r],
+        };
+        match solve_lia_farkas(&sub) {
+            VcSolveOutcome::Certified {
+                cert: OwnedVcProofCert::LiaFarkas(c),
+                ..
+            } => base_certs.push(c),
+            VcSolveOutcome::Counterexample {
+                assignment, detail, ..
+            } => {
+                return VcSolveOutcome::Counterexample {
+                    assignment,
+                    detail: format!("loop base invariant row {r} falsified: {detail}"),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            }
+            VcSolveOutcome::Unknown { reason, .. } => {
+                return VcSolveOutcome::Unknown {
+                    reason: format!("loop base invariant row {r} unknown: {reason}"),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            }
+            VcSolveOutcome::Certified { .. } => {
+                return VcSolveOutcome::Unknown {
+                    reason: "unexpected cert kind in loop base".to_string(),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            }
+        }
+    }
+
+    // 2. Preservation sub-certificates: Inv(s) ∧ Guard(s) ∧ Step(s, s') ==> Inv_r(s')
+    let (step_hyps_c, step_hyps_r) = build_step_hyps_matrix(prob);
+    let mut step_certs = Vec::with_capacity(m_inv);
+    for r in 0..m_inv {
+        let mut goal_c = vec![0i64; n];
+        goal_c.extend_from_slice(&prob.inv_coeffs[r * n..(r + 1) * n]);
+        let sub = LiaFarkasProblem {
+            name: format!("{}_step_{r}", prob.name),
+            num_vars: 2 * n,
+            domain: prob.domain,
+            hyp_coeffs: step_hyps_c.clone(),
+            hyp_rhs: step_hyps_r.clone(),
+            goal_coeffs: goal_c,
+            goal_rhs: prob.inv_rhs[r],
+        };
+        match solve_lia_farkas(&sub) {
+            VcSolveOutcome::Certified {
+                cert: OwnedVcProofCert::LiaFarkas(c),
+                ..
+            } => step_certs.push(c),
+            VcSolveOutcome::Counterexample {
+                assignment, detail, ..
+            } => {
+                return VcSolveOutcome::Counterexample {
+                    assignment,
+                    detail: format!("loop preservation row {r} falsified: {detail}"),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            }
+            VcSolveOutcome::Unknown { reason, .. } => {
+                return VcSolveOutcome::Unknown {
+                    reason: format!("loop preservation row {r} unknown: {reason}"),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            }
+            VcSolveOutcome::Certified { .. } => {
+                return VcSolveOutcome::Unknown {
+                    reason: "unexpected cert kind in loop preservation".to_string(),
+                    solve_us: t0.elapsed().as_micros(),
+                };
+            }
+        }
+    }
+
+    // 3. Fuel non-negativity: Inv(s) ∧ Guard(s) ==> -variant . s <= variant_const
+    let mut ig_c = prob.inv_coeffs.clone();
+    ig_c.extend_from_slice(&prob.guard_coeffs);
+    let mut ig_r = prob.inv_rhs.clone();
+    ig_r.extend_from_slice(&prob.guard_rhs);
+    let mut neg_v = Vec::with_capacity(n);
+    for &vc in &prob.variant_coeffs {
+        let Some(nv) = vc.checked_neg() else {
+            return VcSolveOutcome::Unknown {
+                reason: "variant coefficient overflow".to_string(),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        };
+        neg_v.push(nv);
+    }
+    let vn_prob = LiaFarkasProblem {
+        name: format!("{}_variant_nonneg", prob.name),
+        num_vars: n,
+        domain: prob.domain,
+        hyp_coeffs: ig_c,
+        hyp_rhs: ig_r,
+        goal_coeffs: neg_v.clone(),
+        goal_rhs: prob.variant_const,
+    };
+    let variant_nonneg_cert = match solve_lia_farkas(&vn_prob) {
+        VcSolveOutcome::Certified {
+            cert: OwnedVcProofCert::LiaFarkas(c),
+            ..
+        } => c,
+        VcSolveOutcome::Counterexample {
+            assignment, detail, ..
+        } => {
+            return VcSolveOutcome::Counterexample {
+                assignment,
+                detail: format!("loop fuel non-negativity falsified: {detail}"),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+        VcSolveOutcome::Unknown { reason, .. } => {
+            return VcSolveOutcome::Unknown {
+                reason: format!("loop fuel non-negativity unknown: {reason}"),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+        VcSolveOutcome::Certified { .. } => {
+            return VcSolveOutcome::Unknown {
+                reason: "unexpected cert kind in fuel non-negativity".to_string(),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+    };
+
+    // 4. Fuel strict decrease: Inv(s) ∧ Guard(s) ∧ Step(s, s') ==> V(s') - V(s) <= -1
+    let mut diff_v = neg_v;
+    diff_v.extend_from_slice(&prob.variant_coeffs);
+    let vd_prob = LiaFarkasProblem {
+        name: format!("{}_variant_decrease", prob.name),
+        num_vars: 2 * n,
+        domain: prob.domain,
+        hyp_coeffs: step_hyps_c,
+        hyp_rhs: step_hyps_r,
+        goal_coeffs: diff_v,
+        goal_rhs: -1,
+    };
+    let variant_decrease_cert = match solve_lia_farkas(&vd_prob) {
+        VcSolveOutcome::Certified {
+            cert: OwnedVcProofCert::LiaFarkas(c),
+            ..
+        } => c,
+        VcSolveOutcome::Counterexample {
+            assignment, detail, ..
+        } => {
+            return VcSolveOutcome::Counterexample {
+                assignment,
+                detail: format!("loop fuel decrease falsified: {detail}"),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+        VcSolveOutcome::Unknown { reason, .. } => {
+            return VcSolveOutcome::Unknown {
+                reason: format!("loop fuel decrease unknown: {reason}"),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+        VcSolveOutcome::Certified { .. } => {
+            return VcSolveOutcome::Unknown {
+                reason: "unexpected cert kind in fuel decrease".to_string(),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+    };
+
+    // 5. Exit implication: Inv(s) ∧ NotGuard(s) ==> Post(s)
+    let mut ing_c = prob.inv_coeffs.clone();
+    ing_c.extend_from_slice(&prob.not_guard_coeffs);
+    let mut ing_r = prob.inv_rhs.clone();
+    ing_r.extend_from_slice(&prob.not_guard_rhs);
+    let exit_prob = LiaFarkasProblem {
+        name: format!("{}_exit", prob.name),
+        num_vars: n,
+        domain: prob.domain,
+        hyp_coeffs: ing_c,
+        hyp_rhs: ing_r,
+        goal_coeffs: prob.post_coeffs.clone(),
+        goal_rhs: prob.post_rhs,
+    };
+    let exit_cert = match solve_lia_farkas(&exit_prob) {
+        VcSolveOutcome::Certified {
+            cert: OwnedVcProofCert::LiaFarkas(c),
+            ..
+        } => c,
+        VcSolveOutcome::Counterexample {
+            assignment, detail, ..
+        } => {
+            return VcSolveOutcome::Counterexample {
+                assignment,
+                detail: format!("loop exit postcondition falsified: {detail}"),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+        VcSolveOutcome::Unknown { reason, .. } => {
+            return VcSolveOutcome::Unknown {
+                reason: format!("loop exit postcondition unknown: {reason}"),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+        VcSolveOutcome::Certified { .. } => {
+            return VcSolveOutcome::Unknown {
+                reason: "unexpected cert kind in loop exit".to_string(),
+                solve_us: t0.elapsed().as_micros(),
+            };
+        }
+    };
+
+    let owned = OwnedLoopInvInductCert {
+        num_vars: prob.num_vars,
+        domain: prob.domain,
+        pre_coeffs: prob.pre_coeffs.clone(),
+        pre_rhs: prob.pre_rhs.clone(),
+        inv_coeffs: prob.inv_coeffs.clone(),
+        inv_rhs: prob.inv_rhs.clone(),
+        guard_coeffs: prob.guard_coeffs.clone(),
+        guard_rhs: prob.guard_rhs.clone(),
+        not_guard_coeffs: prob.not_guard_coeffs.clone(),
+        not_guard_rhs: prob.not_guard_rhs.clone(),
+        step_coeffs: prob.step_coeffs.clone(),
+        step_rhs: prob.step_rhs.clone(),
+        variant_coeffs: prob.variant_coeffs.clone(),
+        variant_const: prob.variant_const,
+        post_coeffs: prob.post_coeffs.clone(),
+        post_rhs: prob.post_rhs,
+        base_certs,
+        step_certs,
+        variant_nonneg_cert,
+        variant_decrease_cert,
+        exit_cert,
+    };
+    let cert = OwnedVcProofCert::LoopInvInduct(owned);
+    match cert.verify_with_verus_core() {
+        Ok(receipt) => VcSolveOutcome::Certified {
+            cert,
+            receipt,
+            solve_and_check_us: t0.elapsed().as_micros(),
+        },
+        Err(e) => VcSolveOutcome::Unknown {
+            reason: format!("Verus checker rejected LoopInvInduct cert: {e:?}"),
+            solve_us: t0.elapsed().as_micros(),
+        },
+    }
+}
+
+// ============================================================================
+// Digest-Bound Multi-Theory Fast-VC Bundle (`SynthesizedFastVcBundle`)
+// ============================================================================
+
+fn hash_lia_farkas_cert(h: &mut blake3::Hasher, c: &OwnedLiaFarkasCert) {
+    let OwnedLiaFarkasCert {
+        num_vars,
+        domain,
+        hyp_coeffs,
+        hyp_rhs,
+        goal_coeffs,
+        goal_rhs,
+        multipliers,
+        scale,
+    } = c;
+    h.update(&[0x04u8]);
+    h.update(&(*num_vars as u64).to_le_bytes());
+    h.update(&[match domain {
+        LiaVarDomain::NonNegativeU64 => 0u8,
+        LiaVarDomain::SignedI64 => 1u8,
+    }]);
+    h.update(&(hyp_coeffs.len() as u64).to_le_bytes());
+    for &v in hyp_coeffs {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&(hyp_rhs.len() as u64).to_le_bytes());
+    for &v in hyp_rhs {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&(goal_coeffs.len() as u64).to_le_bytes());
+    for &v in goal_coeffs {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&goal_rhs.to_le_bytes());
+    h.update(&(multipliers.len() as u64).to_le_bytes());
+    for &v in multipliers {
+        h.update(&v.to_le_bytes());
+    }
+    h.update(&scale.to_le_bytes());
+}
+
+fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
+    match cert {
+        OwnedVcProofCert::FarkasLia(c) => {
+            let OwnedFarkasLiaCert {
+                num_vars,
+                hyp_coeffs,
+                hyp_rhs,
+                goal_coeffs,
+                goal_rhs,
+                multipliers,
+                mode,
+            } = c;
+            h.update(&[0x01u8]);
+            h.update(&(*num_vars as u64).to_le_bytes());
+            for &v in hyp_coeffs {
+                h.update(&v.to_le_bytes());
+            }
+            for &v in hyp_rhs {
+                h.update(&v.to_le_bytes());
+            }
+            for &v in goal_coeffs {
+                h.update(&v.to_le_bytes());
+            }
+            h.update(&goal_rhs.to_le_bytes());
+            for &v in multipliers {
+                h.update(&v.to_le_bytes());
+            }
+            match mode {
+                FarkasMode::ImpliesGoal { scale } => {
+                    h.update(&[0u8]);
+                    h.update(&scale.to_le_bytes());
+                }
+                FarkasMode::HypothesesUnsat => {
+                    h.update(&[1u8]);
+                }
+            }
+        }
+        OwnedVcProofCert::CongruenceClosure(c) => {
+            let OwnedCcCert {
+                num_vars,
+                terms,
+                hyp_eqs,
+                goal_lhs,
+                goal_rhs,
+                steps,
+            } = c;
+            h.update(&[0x02u8]);
+            h.update(&num_vars.to_le_bytes());
+            h.update(&(terms.len() as u64).to_le_bytes());
+            h.update(&(hyp_eqs.len() as u64).to_le_bytes());
+            h.update(&goal_lhs.to_le_bytes());
+            h.update(&goal_rhs.to_le_bytes());
+            h.update(&(steps.len() as u64).to_le_bytes());
+        }
+        OwnedVcProofCert::IntervalBitmask(c) => {
+            let OwnedIntervalBitmaskCert {
+                num_vars,
+                exprs,
+                hyps,
+                goal_expr_id,
+                goal_fact,
+                steps,
+            } = c;
+            h.update(&[0x03u8]);
+            h.update(&num_vars.to_le_bytes());
+            h.update(&(exprs.len() as u64).to_le_bytes());
+            h.update(&(hyps.len() as u64).to_le_bytes());
+            h.update(&goal_expr_id.to_le_bytes());
+            h.update(&goal_fact.lo.to_le_bytes());
+            h.update(&goal_fact.hi.to_le_bytes());
+            h.update(&goal_fact.must_zero.to_le_bytes());
+            h.update(&goal_fact.must_one.to_le_bytes());
+            h.update(&(steps.len() as u64).to_le_bytes());
+        }
+        OwnedVcProofCert::LiaFarkas(c) => hash_lia_farkas_cert(h, c),
+        OwnedVcProofCert::BvCongruence(c) => {
+            let OwnedBvCongruenceCert {
+                num_vars,
+                exprs,
+                hyps,
+                goal_expr_id,
+                goal_fact,
+                steps,
+            } = c;
+            h.update(&[0x05u8]);
+            h.update(&num_vars.to_le_bytes());
+            h.update(&(exprs.len() as u64).to_le_bytes());
+            for e in exprs {
+                match *e {
+                    BvCongExpr::Var { var_idx } => {
+                        h.update(&[0u8]);
+                        h.update(&var_idx.to_le_bytes());
+                    }
+                    BvCongExpr::Const { value } => {
+                        h.update(&[1u8]);
+                        h.update(&value.to_le_bytes());
+                    }
+                    BvCongExpr::BitNot { arg } => {
+                        h.update(&[2u8]);
+                        h.update(&arg.to_le_bytes());
+                    }
+                    BvCongExpr::BitAnd { lhs, rhs } => {
+                        h.update(&[3u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    BvCongExpr::BitOr { lhs, rhs } => {
+                        h.update(&[4u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    BvCongExpr::BitXor { lhs, rhs } => {
+                        h.update(&[5u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    BvCongExpr::ShlConst { arg, shift } => {
+                        h.update(&[6u8]);
+                        h.update(&arg.to_le_bytes());
+                        h.update(&[shift]);
+                    }
+                    BvCongExpr::ShrConst { arg, shift } => {
+                        h.update(&[7u8]);
+                        h.update(&arg.to_le_bytes());
+                        h.update(&[shift]);
+                    }
+                    BvCongExpr::AddWrap { lhs, rhs } => {
+                        h.update(&[8u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                }
+            }
+            h.update(&(hyps.len() as u64).to_le_bytes());
+            for hyp in hyps {
+                h.update(&hyp.var_idx.to_le_bytes());
+                h.update(&hyp.fact.mask.to_le_bytes());
+                h.update(&hyp.fact.val.to_le_bytes());
+            }
+            h.update(&goal_expr_id.to_le_bytes());
+            h.update(&goal_fact.mask.to_le_bytes());
+            h.update(&goal_fact.val.to_le_bytes());
+            h.update(&(steps.len() as u64).to_le_bytes());
+            for st in steps {
+                h.update(&st.expr_id.to_le_bytes());
+                h.update(&st.fact.mask.to_le_bytes());
+                h.update(&st.fact.val.to_le_bytes());
+            }
+        }
+        OwnedVcProofCert::SliceDisjointFrame(c) => {
+            let OwnedSliceDisjointFrameCert {
+                write_slice,
+                frame_slice,
+                sub_writes,
+            } = c;
+            h.update(&[0x06u8]);
+            h.update(&write_slice.base.to_le_bytes());
+            h.update(&write_slice.len.to_le_bytes());
+            h.update(&frame_slice.base.to_le_bytes());
+            h.update(&frame_slice.len.to_le_bytes());
+            h.update(&(sub_writes.len() as u64).to_le_bytes());
+            for sw in sub_writes {
+                h.update(&sw.base.to_le_bytes());
+                h.update(&sw.len.to_le_bytes());
+            }
+        }
+        OwnedVcProofCert::LoopInvInduct(c) => {
+            let OwnedLoopInvInductCert {
+                num_vars,
+                domain,
+                pre_coeffs,
+                pre_rhs,
+                inv_coeffs,
+                inv_rhs,
+                guard_coeffs,
+                guard_rhs,
+                not_guard_coeffs,
+                not_guard_rhs,
+                step_coeffs,
+                step_rhs,
+                variant_coeffs,
+                variant_const,
+                post_coeffs,
+                post_rhs,
+                base_certs,
+                step_certs,
+                variant_nonneg_cert,
+                variant_decrease_cert,
+                exit_cert,
+            } = c;
+            h.update(&[0x07u8]);
+            h.update(&(*num_vars as u64).to_le_bytes());
+            h.update(&[match domain {
+                LiaVarDomain::NonNegativeU64 => 0u8,
+                LiaVarDomain::SignedI64 => 1u8,
+            }]);
+            for slice in [
+                pre_coeffs.as_slice(),
+                inv_coeffs.as_slice(),
+                guard_coeffs.as_slice(),
+                not_guard_coeffs.as_slice(),
+                step_coeffs.as_slice(),
+                variant_coeffs.as_slice(),
+                post_coeffs.as_slice(),
+            ] {
+                h.update(&(slice.len() as u64).to_le_bytes());
+                for &v in slice {
+                    h.update(&v.to_le_bytes());
+                }
+            }
+            for slice in [
+                pre_rhs.as_slice(),
+                inv_rhs.as_slice(),
+                guard_rhs.as_slice(),
+                not_guard_rhs.as_slice(),
+                step_rhs.as_slice(),
+            ] {
+                h.update(&(slice.len() as u64).to_le_bytes());
+                for &v in slice {
+                    h.update(&v.to_le_bytes());
+                }
+            }
+            h.update(&variant_const.to_le_bytes());
+            h.update(&post_rhs.to_le_bytes());
+            h.update(&(base_certs.len() as u64).to_le_bytes());
+            for bc in base_certs {
+                hash_lia_farkas_cert(h, bc);
+            }
+            h.update(&(step_certs.len() as u64).to_le_bytes());
+            for sc in step_certs {
+                hash_lia_farkas_cert(h, sc);
+            }
+            hash_lia_farkas_cert(h, variant_nonneg_cert);
+            hash_lia_farkas_cert(h, variant_decrease_cert);
+            hash_lia_farkas_cert(h, exit_cert);
+        }
+    }
+}
+
+/// Digest-bound bundle of Verus-checked Fast-VC certificates synthesized for one `.nssa` function.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SynthesizedFastVcBundle {
+    pub fn_name: String,
+    pub entries: Vec<(String, OwnedVcProofCert)>,
+    pub bundle_blake3: [u8; 32],
+}
+
+impl SynthesizedFastVcBundle {
+    pub fn compute_digest(fn_name: &str, entries: &[(String, OwnedVcProofCert)]) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-fastvc-bundle/v2");
+        h.update(&[0u8]);
+        h.update(&(fn_name.len() as u64).to_le_bytes());
+        h.update(fn_name.as_bytes());
+        h.update(&(entries.len() as u64).to_le_bytes());
+        for (label, cert) in entries {
+            h.update(&(label.len() as u64).to_le_bytes());
+            h.update(label.as_bytes());
+            hash_owned_vc_cert(&mut h, cert);
+        }
+        *h.finalize().as_bytes()
+    }
+
+    /// Build a bundle ONLY after every constituent certificate passes `vc_cert_checker_core`.
+    pub fn build_verified(
+        fn_name: String,
+        entries: Vec<(String, OwnedVcProofCert)>,
+    ) -> Result<(Self, Vec<LocalVcCheckReceipt>), VcCertError> {
+        if entries.is_empty() {
+            return Err(VcCertError::EmptyCertificate);
+        }
+        let mut receipts = Vec::with_capacity(entries.len());
+        for (_, cert) in &entries {
+            receipts.push(cert.verify_with_verus_core()?);
+        }
+        let bundle_blake3 = Self::compute_digest(&fn_name, &entries);
+        Ok((
+            Self {
+                fn_name,
+                entries,
+                bundle_blake3,
+            },
+            receipts,
+        ))
+    }
+
+    /// Fail-closed audit: verifies `bundle_blake3` integrity AND re-checks every certificate
+    /// with Verus-verified `vc_cert_checker_core`.
+    pub fn verify_integrity_and_verus(&self) -> Result<Vec<LocalVcCheckReceipt>, &'static str> {
+        if self.entries.is_empty() {
+            return Err("E_FASTVC_EMPTY_BUNDLE");
+        }
+        let recomputed = Self::compute_digest(&self.fn_name, &self.entries);
+        if recomputed != self.bundle_blake3 {
+            return Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH");
+        }
+        let mut receipts = Vec::with_capacity(self.entries.len());
+        for (_, cert) in &self.entries {
+            let receipt = cert
+                .verify_with_verus_core()
+                .map_err(|_| "E_FASTVC_VERUS_CORE_REJECTED_BUNDLE_CERT")?;
+            if local_vc_receipt_permits_spec_verified(receipt)
+                || receipt.admitted_for_release
+                || receipt.spec_verified
+            {
+                return Err("E_FASTVC_INVARIANT_VIOLATION");
+            }
+            receipts.push(receipt);
+        }
+        Ok(receipts)
+    }
+}
+
+// ============================================================================
 // Deterministic `VcProofCert -> Pure-Kernel Lean 4.35` Proof-Term Lifter
 // ============================================================================
 
@@ -2407,6 +3806,12 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
             let last_idx = c.steps.len() - 1;
             let _ = writeln!(out, "  exact s{last_idx}");
         }
+        OwnedVcProofCert::LiaFarkas(_)
+        | OwnedVcProofCert::BvCongruence(_)
+        | OwnedVcProofCert::SliceDisjointFrame(_)
+        | OwnedVcProofCert::LoopInvInduct(_) => {
+            return lift_vc_cert_against_noble_fast_vc_sound(theorem_name, cert);
+        }
     }
     let _ = writeln!(out, "end NobleFastVcLifted");
     let _ = writeln!(out, "#print axioms NobleFastVcLifted.{theorem_name}");
@@ -2422,6 +3827,576 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
         lean_source: out,
         canonical_blake3: digest,
     })
+}
+
+// ============================================================================
+// `NobleFastVcSound.lean` Term Serialization & Universal Soundness Lifter
+// ============================================================================
+
+fn format_lean_u64(v: u64) -> String {
+    format!("({v} : UInt64)")
+}
+
+fn format_lean_i64(v: i64) -> String {
+    format!("({v} : Int)")
+}
+
+fn format_lean_i128(v: i128) -> String {
+    format!("({v} : Int)")
+}
+
+fn format_lean_int_list_i64(vals: &[i64]) -> String {
+    let parts: Vec<String> = vals.iter().map(|&v| format_lean_i64(v)).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn format_lean_lia_domain(domain: LiaVarDomain) -> &'static str {
+    match domain {
+        LiaVarDomain::NonNegativeU64 => "NobleFastVcSound.LiaVarDomain.nonNegU64",
+        LiaVarDomain::SignedI64 => "NobleFastVcSound.LiaVarDomain.signedInt",
+    }
+}
+
+fn format_lean_lia_constraint(coeffs: &[i64], rhs: i128) -> String {
+    format!(
+        "{{ coeffs := {}, rhs := {} }}",
+        format_lean_int_list_i64(coeffs),
+        format_lean_i128(rhs)
+    )
+}
+
+fn format_lean_lia_constraints(coeffs: &[i64], rhs: &[i128], cols: usize) -> String {
+    let mut rows = Vec::with_capacity(rhs.len());
+    for (k, &rk) in rhs.iter().enumerate() {
+        let start = k.saturating_mul(cols);
+        let end = start.saturating_add(cols).min(coeffs.len());
+        rows.push(format_lean_lia_constraint(&coeffs[start..end], rk));
+    }
+    format!("[{}]", rows.join(", "))
+}
+
+fn format_lean_range_fact(f: RangeFact) -> String {
+    format!(
+        "{{ lo := {}, hi := {}, mustZero := {}, mustOne := {} }}",
+        format_lean_u64(f.lo),
+        format_lean_u64(f.hi),
+        format_lean_u64(f.must_zero),
+        format_lean_u64(f.must_one)
+    )
+}
+
+fn format_lean_interval_bitmask_cert(c: &OwnedIntervalBitmaskCert) -> String {
+    let OwnedIntervalBitmaskCert {
+        num_vars,
+        exprs,
+        hyps,
+        goal_expr_id,
+        goal_fact,
+        steps,
+    } = c;
+    let exprs_s: Vec<String> = exprs
+        .iter()
+        .map(|e| match *e {
+            RangeExpr::Var { var_idx } => format!(".var {var_idx}"),
+            RangeExpr::Const { value } => format!(".const {}", format_lean_u64(value)),
+            RangeExpr::Add { lhs, rhs } => format!(".add {lhs} {rhs}"),
+            RangeExpr::Sub { lhs, rhs } => format!(".sub {lhs} {rhs}"),
+            RangeExpr::BitAnd { lhs, rhs } => format!(".bitAnd {lhs} {rhs}"),
+            RangeExpr::BitOr { lhs, rhs } => format!(".bitOr {lhs} {rhs}"),
+            RangeExpr::BitXor { lhs, rhs } => format!(".bitXor {lhs} {rhs}"),
+            RangeExpr::ShrConst { arg, shift } => format!(".shrConst {arg} {shift}"),
+            RangeExpr::ShlConst { arg, shift } => format!(".shlConst {arg} {shift}"),
+        })
+        .collect();
+    let hyps_s: Vec<String> = hyps
+        .iter()
+        .map(|h| {
+            format!(
+                "{{ varIdx := {}, fact := {} }}",
+                h.var_idx,
+                format_lean_range_fact(h.fact)
+            )
+        })
+        .collect();
+    let steps_s: Vec<String> = steps
+        .iter()
+        .map(|st| {
+            let rule_s = match st.rule {
+                RangeStepRule::Hyp { hyp_idx } => format!(".hyp {hyp_idx}"),
+                RangeStepRule::ConstVal => ".constVal".to_string(),
+                RangeStepRule::Weaken { prev_step } => format!(".weaken {prev_step}"),
+                RangeStepRule::AddNoOverflow {
+                    lhs_step,
+                    rhs_step,
+                    align_bits,
+                } => format!(".addNoOverflow {lhs_step} {rhs_step} {align_bits}"),
+                RangeStepRule::SubNoUnderflow { lhs_step, rhs_step } => {
+                    format!(".subNoUnderflow {lhs_step} {rhs_step}")
+                }
+                RangeStepRule::BitAndRule { lhs_step, rhs_step } => {
+                    format!(".bitAndRule {lhs_step} {rhs_step}")
+                }
+                RangeStepRule::BitOrRule { lhs_step, rhs_step } => {
+                    format!(".bitOrRule {lhs_step} {rhs_step}")
+                }
+                RangeStepRule::BitXorRule { lhs_step, rhs_step } => {
+                    format!(".bitXorRule {lhs_step} {rhs_step}")
+                }
+                RangeStepRule::ShrConstRule { arg_step } => format!(".shrConstRule {arg_step}"),
+                RangeStepRule::ShlConstRule { arg_step } => format!(".shlConstRule {arg_step}"),
+            };
+            format!(
+                "{{ exprId := {}, fact := {}, rule := {rule_s} }}",
+                st.expr_id,
+                format_lean_range_fact(st.fact)
+            )
+        })
+        .collect();
+    format!(
+        "{{ numVars := {num_vars}, exprs := [{}], hyps := [{}], goalExprId := {goal_expr_id}, goalFact := {}, steps := [{}] }}",
+        exprs_s.join(", "),
+        hyps_s.join(", "),
+        format_lean_range_fact(*goal_fact),
+        steps_s.join(", ")
+    )
+}
+
+fn format_lean_lia_farkas_cert(c: &OwnedLiaFarkasCert) -> String {
+    let OwnedLiaFarkasCert {
+        num_vars,
+        domain,
+        hyp_coeffs,
+        hyp_rhs,
+        goal_coeffs,
+        goal_rhs,
+        multipliers,
+        scale,
+    } = c;
+    format!(
+        "{{ numVars := {num_vars}, domain := {}, hyps := {}, goal := {}, multipliers := {}, scale := {} }}",
+        format_lean_lia_domain(*domain),
+        format_lean_lia_constraints(hyp_coeffs, hyp_rhs, *num_vars),
+        format_lean_lia_constraint(goal_coeffs, *goal_rhs),
+        format_lean_int_list_i64(multipliers),
+        format_lean_i64(*scale),
+    )
+}
+
+fn format_lean_bv_mask_fact(f: BvMaskFact) -> String {
+    format!(
+        "{{ mask := {}, val := {} }}",
+        format_lean_u64(f.mask),
+        format_lean_u64(f.val)
+    )
+}
+
+fn format_lean_bv_congruence_cert(c: &OwnedBvCongruenceCert) -> String {
+    let OwnedBvCongruenceCert {
+        num_vars,
+        exprs,
+        hyps,
+        goal_expr_id,
+        goal_fact,
+        steps,
+    } = c;
+    let exprs_s: Vec<String> = exprs
+        .iter()
+        .map(|e| match *e {
+            BvCongExpr::Var { var_idx } => format!(".var {var_idx}"),
+            BvCongExpr::Const { value } => format!(".const {}", format_lean_u64(value)),
+            BvCongExpr::BitNot { arg } => format!(".bitNot {arg}"),
+            BvCongExpr::BitAnd { lhs, rhs } => format!(".bitAnd {lhs} {rhs}"),
+            BvCongExpr::BitOr { lhs, rhs } => format!(".bitOr {lhs} {rhs}"),
+            BvCongExpr::BitXor { lhs, rhs } => format!(".bitXor {lhs} {rhs}"),
+            BvCongExpr::ShlConst { arg, shift } => format!(".shlConst {arg} {shift}"),
+            BvCongExpr::ShrConst { arg, shift } => format!(".shrConst {arg} {shift}"),
+            BvCongExpr::AddWrap { lhs, rhs } => format!(".addWrap {lhs} {rhs}"),
+        })
+        .collect();
+    let hyps_s: Vec<String> = hyps
+        .iter()
+        .map(|h| {
+            format!(
+                "{{ varIdx := {}, fact := {} }}",
+                h.var_idx,
+                format_lean_bv_mask_fact(h.fact)
+            )
+        })
+        .collect();
+    let steps_s: Vec<String> = steps
+        .iter()
+        .map(|st| {
+            let rule_s = match st.rule {
+                BvCongRule::Hyp { hyp_idx } => format!(".hyp {hyp_idx}"),
+                BvCongRule::ConstVal => ".constVal".to_string(),
+                BvCongRule::Weaken { prev_step } => format!(".weaken {prev_step}"),
+                BvCongRule::BitNotRule { arg_step } => format!(".bitNotRule {arg_step}"),
+                BvCongRule::BitAndRule { lhs_step, rhs_step } => {
+                    format!(".bitAndRule {lhs_step} {rhs_step}")
+                }
+                BvCongRule::BitOrRule { lhs_step, rhs_step } => {
+                    format!(".bitOrRule {lhs_step} {rhs_step}")
+                }
+                BvCongRule::BitXorRule { lhs_step, rhs_step } => {
+                    format!(".bitXorRule {lhs_step} {rhs_step}")
+                }
+                BvCongRule::ShlConstRule { arg_step } => format!(".shlConstRule {arg_step}"),
+                BvCongRule::ShrConstRule { arg_step } => format!(".shrConstRule {arg_step}"),
+                BvCongRule::AddLowBitsRule {
+                    lhs_step,
+                    rhs_step,
+                    low_bits,
+                } => format!(".addLowBitsRule {lhs_step} {rhs_step} {low_bits}"),
+            };
+            format!(
+                "{{ exprId := {}, fact := {}, rule := {rule_s} }}",
+                st.expr_id,
+                format_lean_bv_mask_fact(st.fact)
+            )
+        })
+        .collect();
+    format!(
+        "{{ numVars := {num_vars}, exprs := [{}], hyps := [{}], goalExprId := {goal_expr_id}, goalFact := {}, steps := [{}] }}",
+        exprs_s.join(", "),
+        hyps_s.join(", "),
+        format_lean_bv_mask_fact(*goal_fact),
+        steps_s.join(", ")
+    )
+}
+
+fn format_lean_slice_window(w: SliceWindow) -> String {
+    format!(
+        "{{ base := {}, len := {} }}",
+        format_lean_u64(w.base),
+        format_lean_u64(w.len)
+    )
+}
+
+fn format_lean_slice_disjoint_frame_cert(c: &OwnedSliceDisjointFrameCert) -> String {
+    let OwnedSliceDisjointFrameCert {
+        write_slice,
+        frame_slice,
+        sub_writes,
+    } = c;
+    let subs: Vec<String> = sub_writes
+        .iter()
+        .map(|&sw| format_lean_slice_window(sw))
+        .collect();
+    format!(
+        "{{ writeSlice := {}, frameSlice := {}, subWrites := [{}] }}",
+        format_lean_slice_window(*write_slice),
+        format_lean_slice_window(*frame_slice),
+        subs.join(", ")
+    )
+}
+
+fn format_lean_loop_inv_induct_cert(c: &OwnedLoopInvInductCert) -> String {
+    let OwnedLoopInvInductCert {
+        num_vars,
+        domain,
+        pre_coeffs,
+        pre_rhs,
+        inv_coeffs,
+        inv_rhs,
+        guard_coeffs,
+        guard_rhs,
+        not_guard_coeffs,
+        not_guard_rhs,
+        step_coeffs,
+        step_rhs,
+        variant_coeffs,
+        variant_const,
+        post_coeffs,
+        post_rhs,
+        base_certs,
+        step_certs,
+        variant_nonneg_cert,
+        variant_decrease_cert,
+        exit_cert,
+    } = c;
+    let base_s: Vec<String> = base_certs.iter().map(format_lean_lia_farkas_cert).collect();
+    let step_s: Vec<String> = step_certs.iter().map(format_lean_lia_farkas_cert).collect();
+    format!(
+        "{{ numVars := {num_vars}, domain := {}, pre := {}, inv := {}, guard := {}, notGuard := {}, step := {}, variantCoeffs := {}, variantConst := {}, post := {}, baseCerts := [{}], stepCerts := [{}], variantNonNegCert := {}, variantDecreaseCert := {}, exitCert := {} }}",
+        format_lean_lia_domain(*domain),
+        format_lean_lia_constraints(pre_coeffs, pre_rhs, *num_vars),
+        format_lean_lia_constraints(inv_coeffs, inv_rhs, *num_vars),
+        format_lean_lia_constraints(guard_coeffs, guard_rhs, *num_vars),
+        format_lean_lia_constraints(not_guard_coeffs, not_guard_rhs, *num_vars),
+        format_lean_lia_constraints(step_coeffs, step_rhs, num_vars.saturating_mul(2)),
+        format_lean_int_list_i64(variant_coeffs),
+        format_lean_i128(*variant_const),
+        format_lean_lia_constraint(post_coeffs, *post_rhs),
+        base_s.join(", "),
+        step_s.join(", "),
+        format_lean_lia_farkas_cert(variant_nonneg_cert),
+        format_lean_lia_farkas_cert(variant_decrease_cert),
+        format_lean_lia_farkas_cert(exit_cert),
+    )
+}
+
+fn format_lean_fast_vc_cert(cert: &OwnedVcProofCert) -> Result<String, VcCertError> {
+    match cert {
+        OwnedVcProofCert::IntervalBitmask(c) => Ok(format!(
+            "NobleFastVcSound.FastVcCert.intervalBitmask {}",
+            format_lean_interval_bitmask_cert(c)
+        )),
+        OwnedVcProofCert::LiaFarkas(c) => Ok(format!(
+            "NobleFastVcSound.FastVcCert.liaFarkas {}",
+            format_lean_lia_farkas_cert(c)
+        )),
+        OwnedVcProofCert::BvCongruence(c) => Ok(format!(
+            "NobleFastVcSound.FastVcCert.bvCongruence {}",
+            format_lean_bv_congruence_cert(c)
+        )),
+        OwnedVcProofCert::SliceDisjointFrame(c) => Ok(format!(
+            "NobleFastVcSound.FastVcCert.sliceDisjointFrame {}",
+            format_lean_slice_disjoint_frame_cert(c)
+        )),
+        OwnedVcProofCert::LoopInvInduct(c) => Ok(format!(
+            "NobleFastVcSound.FastVcCert.loopInvInduct {}",
+            format_lean_loop_inv_induct_cert(c)
+        )),
+        OwnedVcProofCert::FarkasLia(c) => {
+            let FarkasMode::ImpliesGoal { scale } = c.mode else {
+                return Err(VcCertError::EmptyCertificate);
+            };
+            let Ok(scale_i64) = i64::try_from(scale) else {
+                return Err(VcCertError::ArithmeticOverflow);
+            };
+            let mut mults = Vec::with_capacity(c.multipliers.len());
+            for &m in &c.multipliers {
+                let Ok(mi) = i64::try_from(m) else {
+                    return Err(VcCertError::ArithmeticOverflow);
+                };
+                mults.push(mi);
+            }
+            let lia = OwnedLiaFarkasCert {
+                num_vars: c.num_vars,
+                domain: LiaVarDomain::NonNegativeU64,
+                hyp_coeffs: c.hyp_coeffs.clone(),
+                hyp_rhs: c.hyp_rhs.clone(),
+                goal_coeffs: c.goal_coeffs.clone(),
+                goal_rhs: c.goal_rhs,
+                multipliers: mults,
+                scale: scale_i64,
+            };
+            Ok(format!(
+                "NobleFastVcSound.FastVcCert.liaFarkas {}",
+                format_lean_lia_farkas_cert(&lia)
+            ))
+        }
+        OwnedVcProofCert::CongruenceClosure(_) => Err(VcCertError::EmptyCertificate),
+    }
+}
+
+/// Lift any Verus-checked Fast-VC certificate into a pure Lean 4.35 theorem referencing the
+/// triple-kernel-verified `NobleFastVcSound` soundness library (`0 sorry`, `0` native axioms).
+pub fn lift_vc_cert_against_noble_fast_vc_sound(
+    theorem_name: &str,
+    cert: &OwnedVcProofCert,
+) -> Result<LiftedLeanProof, VcCertError> {
+    let _receipt = cert.verify_with_verus_core()?;
+    let cert_term = format_lean_fast_vc_cert(cert)?;
+    let mut out = String::new();
+    let _ = writeln!(out, "import NobleFastVcSound");
+    let _ = writeln!(out, "set_option autoImplicit false");
+    let _ = writeln!(out, "namespace NobleFastVcLifted");
+    let _ = writeln!(
+        out,
+        "def {theorem_name}_cert : NobleFastVcSound.FastVcCert :=\n  {cert_term}"
+    );
+    let _ = writeln!(
+        out,
+        "theorem {theorem_name} : NobleFastVcSound.fastVcCertValid {theorem_name}_cert :="
+    );
+    let _ = writeln!(
+        out,
+        "  NobleFastVcSound.checkFastVcCert_sound {theorem_name}_cert (by decide)"
+    );
+    let _ = writeln!(out, "end NobleFastVcLifted");
+    let _ = writeln!(out, "#print axioms NobleFastVcLifted.{theorem_name}");
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-fastvc-lean-lift-sound/v2");
+    hasher.update(theorem_name.as_bytes());
+    hasher.update(out.as_bytes());
+    let digest = *hasher.finalize().as_bytes();
+
+    Ok(LiftedLeanProof {
+        theorem_name: theorem_name.to_string(),
+        lean_source: out,
+        canonical_blake3: digest,
+    })
+}
+
+/// Lift an entire digest-bound [`SynthesizedFastVcBundle`] into a single pure Lean 4.35 module
+/// referencing `NobleFastVcSound.checkFastVcBundle_sound`.
+///
+/// Fail-closed: re-verifies `bundle.verify_integrity_and_verus()` BEFORE lifting so tampered
+/// digests or forged certificates are strictly rejected.
+pub fn lift_fast_vc_bundle_to_lean4(
+    theorem_name: &str,
+    bundle: &SynthesizedFastVcBundle,
+) -> Result<LiftedLeanProof, &'static str> {
+    let _receipts = bundle.verify_integrity_and_verus()?;
+    let mut cert_terms = Vec::with_capacity(bundle.entries.len());
+    for (_, cert) in &bundle.entries {
+        let term = format_lean_fast_vc_cert(cert)
+            .map_err(|_| "E_FASTVC_BUNDLE_CERT_NOT_LIFTABLE_TO_FASTVC_SOUND")?;
+        cert_terms.push(term);
+    }
+    let mut out = String::new();
+    let _ = writeln!(out, "import NobleFastVcSound");
+    let _ = writeln!(out, "set_option autoImplicit false");
+    let _ = writeln!(out, "namespace NobleFastVcLifted");
+    let _ = writeln!(
+        out,
+        "def {theorem_name}_bundle : NobleFastVcSound.FastVcBundle :=\n  {{ certs := [\n    {}\n  ] }}",
+        cert_terms.join(",\n    ")
+    );
+    let _ = writeln!(
+        out,
+        "theorem {theorem_name} :\n    {theorem_name}_bundle.certs ≠ [] ∧ ∀ c, c ∈ {theorem_name}_bundle.certs → NobleFastVcSound.fastVcCertValid c :="
+    );
+    let _ = writeln!(
+        out,
+        "  NobleFastVcSound.checkFastVcBundle_sound {theorem_name}_bundle (by decide)"
+    );
+    let _ = writeln!(out, "end NobleFastVcLifted");
+    let _ = writeln!(out, "#print axioms NobleFastVcLifted.{theorem_name}");
+
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-fastvc-bundle-lean-lift/v2");
+    hasher.update(&bundle.bundle_blake3);
+    hasher.update(theorem_name.as_bytes());
+    hasher.update(out.as_bytes());
+    let digest = *hasher.finalize().as_bytes();
+
+    Ok(LiftedLeanProof {
+        theorem_name: theorem_name.to_string(),
+        lean_source: out,
+        canonical_blake3: digest,
+    })
+}
+
+/// Construct a realistic signed-integer `LiaFarkasProblem` (`SignedI64`) proving signed offset safety.
+pub fn build_signed_lia_farkas_vc() -> LiaFarkasProblem {
+    // Signed vars: [delta, len]
+    // H0: delta <= 64
+    // H1: -delta <= 64     (delta >= -64)
+    // H2: delta - len <= -1 (delta < len)
+    // Goal: 2*delta - len <= 63  (sum of H0 + H2)
+    LiaFarkasProblem {
+        name: "signed_delta_window_bound".to_string(),
+        num_vars: 2,
+        domain: LiaVarDomain::SignedI64,
+        hyp_coeffs: vec![1, 0, -1, 0, 1, -1],
+        hyp_rhs: vec![64, 64, -1],
+        goal_coeffs: vec![2, -1],
+        goal_rhs: 63,
+    }
+}
+
+/// Construct a realistic crypto-style 64-bit `BvCongruenceProblem` (mask + shift + xor + wrapping add).
+pub fn build_crypto_bv_congruence_vc() -> BvCongruenceProblem {
+    // x0: 8-byte aligned state word (low 3 bits == 0)
+    // x1: arbitrary 64-bit input word
+    // expr2 = 0xff00
+    // expr3 = x1 & 0xff00           -> bits outside 0xff00 are 0 (low 8 bits == 0)
+    // expr4 = expr3 >> 4            -> low 4 bits == 0, upper 52 bits == 0
+    // expr5 = x0 ^ expr4            -> low 3 bits == 0
+    // expr6 = 16                    -> low 4 bits == 0
+    // expr7 = addWrap(expr5, expr6) -> low 3 bits == 0 (mod 8 == 0)
+    BvCongruenceProblem {
+        name: "crypto_round_low3_congruence".to_string(),
+        num_vars: 2,
+        exprs: vec![
+            BvCongExpr::Var { var_idx: 0 },
+            BvCongExpr::Var { var_idx: 1 },
+            BvCongExpr::Const { value: 0xff00 },
+            BvCongExpr::BitAnd { lhs: 1, rhs: 2 },
+            BvCongExpr::ShrConst { arg: 3, shift: 4 },
+            BvCongExpr::BitXor { lhs: 0, rhs: 4 },
+            BvCongExpr::Const { value: 16 },
+            BvCongExpr::AddWrap { lhs: 5, rhs: 6 },
+        ],
+        hyps: vec![
+            BvCongHyp {
+                var_idx: 0,
+                fact: BvMaskFact { mask: 7, val: 0 },
+            },
+            BvCongHyp {
+                var_idx: 1,
+                fact: BvMaskFact { mask: 0, val: 0 },
+            },
+        ],
+        goal_expr_id: 7,
+        goal_fact: BvMaskFact { mask: 7, val: 0 },
+    }
+}
+
+/// Construct a realistic disjoint buffer slice framing problem (`out` vs `ro` + loop sub-writes).
+pub fn build_slice_copy_disjoint_frame_vc() -> SliceDisjointFrameProblem {
+    SliceDisjointFrameProblem {
+        name: "slice_copy_out_ro_frame".to_string(),
+        write_slice: SliceWindow {
+            base: 0x2000_0000,
+            len: 4096,
+        },
+        frame_slice: SliceWindow {
+            base: 0x1000_0000,
+            len: 4096,
+        },
+        sub_writes: vec![
+            SliceWindow {
+                base: 0x2000_0000,
+                len: 64,
+            },
+            SliceWindow {
+                base: 0x2000_0040,
+                len: 4032,
+            },
+        ],
+    }
+}
+
+/// Construct a realistic inductive loop-invariant triple + termination fuel problem (`for %i in 0..%len`).
+pub fn build_bounded_loop_inv_induct_vc() -> LoopInvInductProblem {
+    // Non-negative vars: [i, len]
+    // Pre: i <= 0  (i == 0)
+    // Inv: i - len <= 0  (i <= len)
+    // Guard: i - len <= -1  (i < len)
+    // NotGuard: -i + len <= 0  (i >= len)
+    // Step(i, len, i', len'):
+    //   i' - i <= 1,  i - i' <= -1  (i' == i + 1)
+    //   len' - len <= 0,  len - len' <= 0  (len' == len)
+    // Variant V(i, len) = len - i >= 0, strictly decreases by 1 per iteration
+    // Post: -i + len <= 0  (and Inv gives i - len <= 0, so i == len at exit)
+    LoopInvInductProblem {
+        name: "bounded_for_loop_inv_induct".to_string(),
+        num_vars: 2,
+        domain: LiaVarDomain::NonNegativeU64,
+        pre_coeffs: vec![1, 0],
+        pre_rhs: vec![0],
+        inv_coeffs: vec![1, -1],
+        inv_rhs: vec![0],
+        guard_coeffs: vec![1, -1],
+        guard_rhs: vec![-1],
+        not_guard_coeffs: vec![-1, 1],
+        not_guard_rhs: vec![0],
+        step_coeffs: vec![
+            -1, 0, 1, 0, // i' - i <= 1
+            1, 0, -1, 0, // i - i' <= -1
+            0, -1, 0, 1, // len' - len <= 0
+            0, 1, 0, -1, // len - len' <= 0
+        ],
+        step_rhs: vec![1, -1, 0, 0],
+        variant_coeffs: vec![-1, 1],
+        variant_const: 0,
+        post_coeffs: vec![-1, 1],
+        post_rhs: 0,
+    }
 }
 
 // ============================================================================
