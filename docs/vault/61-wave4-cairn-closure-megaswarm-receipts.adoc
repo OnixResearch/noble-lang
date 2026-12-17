@@ -1,0 +1,49 @@
+= Wave 4 Megaswarm Receipts: Shared RA, WASM JS Retirement, FPGA Post-P&R/Bitstream Equiv, RFC Standards Lib, Nested VCGen & Verus TCB Parsers (`2026-12-17`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave4, megaswarm, shared-ra, wasm, fpga, trellis, nextpnr, rfc, vcgen, verus, tcb, receipts
+:updated: 2026-12-17
+
+== 1. Summary
+
+Wave 4 completed all 6 parallel megaswarm tracks (`Q1`–`Q6`), closing major compiler, WebAssembly, FPGA hardware, standards-specification, VCGen, and TCB verification milestones:
+
+* **`Q1` (`w4-shared-ra-core`, `2f49b707`):** Target-independent `shared_ra` core (`crates/noble-lower/src/shared_ra/`) with dense vreg MIR, lifetime-hole linear scan, 16 B spill-frame planner, cycle-safe parallel-copy resolver, `TargetBackendKit` trait (`x86_64`, `aarch64`, `riscv64` kits), and value-pinned guard-dominance refinement fact propagation (`E_LOWRA_UNGUARDED_FACT`/`E_LOWRA_FORGED_FACT`). Verified on `65/65` leaf corpus kernels + **`6,000/6,000` live AMD Zen 5 `PROT_NONE` + poisoned-stack parity calls** (`0` mismatches, `0` clobbers, `lap-constructor-audit 0` violations).
+* **`Q2` (`w4-wasm-cutover-interp`, `f7283b75`):** Verus-verified `#![no_std]` bounded-fuel WebAssembly interpreter (`tcb_parsers::wasm_interp_core`, `75 verified, 0 errors`), complete Rust `wasm_emit.rs` lowering across 100% of browser unikernel kernels, `T2_PORTABLE_BYTECODE` consumer PCC admission (`NobleCoreWasmModuleSem.lean` + mandatory `ResidualAssumption::WasmHostJit` / `WasmVerifiedInterpreter`, `14` negative controls), and permanent deletion of `tools/noble-wasm-unikernel/nssa-to-wasm.mjs` ratcheting Gate 12 downward (`29 -> 28` tracked `.mjs` files).
+* **`Q3` (`w4-fpga-pnr-bitstream`, `44801171`):** Live formal equivalence checking across the full Lattice ECP5 physical backend (`yosys 0.62` + `nextpnr-ecp5 0.9` + `ecppack` + `ecpunpack`/`pytrellis` + `trellis-database`) in `workflows/noble-rtl-equiv.ncl` (`10` nodes): **`4/4` kernels proved post-P&R AND post-bitstream-decompilation** (`0` unproven `$equiv` cells, routed `fmax >= 25 MHz` with `fnv1a=62.39`, `rfc1071=104.88`, `k1=166.61`, `chacha20=190.77 MHz`), plus **`5/5` mutants rejected** including a live 1-bit physical CRAM LUT flip directly inside a `1,927,725`-byte `.bit` file (`E_FPGA_BITSTREAM_EQUIV_FAILED`), bound into `T1_RTL_HARDWARE` receipt (`ResidualAssumption::FpgaSilicon`).
+* **`Q4` (`w4-rfc-spec-lib`, `599082a8`):** Standalone pure Lean 4.35 `NobleStandardsSpecLib.lean` (`58` exported theorems, triple-kernel `nanoda_bin` `4,351` / `con-ron` `4,003` / `leanchecker-paranoid --fresh`, `0` native axioms) unifying all 11 shipped crypto & parser RFC/FIPS/SP-800 specs + KATs, bound into `crates/noble-spec-dossier/src/standards.rs` + 11 canonical dossiers (`tools/noble-spec-dossier/standards/`, fail-closed `E_DOSSIER_STANDARD_SPEC_UNPROVED`, `27/27` tests PASS).
+* **`Q5` (`w4-vcgen-nested-synth`, `96747205`):** Extended `NobleNssaVcGen.lean` (preserving all 50 compiled-in Merkle base pins bit-exact; triple-kernel `nanoda_bin` `6,838` / `con-ron` `6,176` / `leanchecker-paranoid --fresh`, `0` native axioms) with lexicographic `Prod.Lex` nested-loop soundness, inner-frame subset composition, bitwise/slice predicates, and first-order refinement desugaring + POD field-invariant preservation (`nssa-first-order-refinement-types` `4/4` complete). Certified **4 real multi-loop / nested-2D / bitwise corpus kernels at `spec_verified` with zero bespoke per-kernel Lean proofs** + `8` adversarial poisoned-hint negative controls (`native_refine_pipeline 9/9`, `vcgen_nested_synth 3/3`).
+* **`Q6` (`w4-verus-tcb-parsers`, `14308a88`):** Six new Verus `#![no_std]` TCB parser & sandbox cores under `crates/noble-pcc-elf-core/src/tcb_parsers/` (`strict_json_core`, `export_dag_parse_core`, `nssa_parser_core`, `base_olean_stage_core`, `seccomp_cbpf_core`, `release_checker_core`) plus Verus canonical `refine_type_id` normalizer in `nssa_merkle_core.rs` (`+239` net Verus obligations), wired into `noble-verify-core`, `noble-ssa-ast`, and `noble-pcc/src/release/` while shrinking `crates/noble-pcc/src/` prod LOC (`16,396 -> 16,311 -> 16,377 <= 16,396`).
+
+== 2. Track Receipts
+
+[cols="2,2,4"]
+|===
+| Track | Commit | Verified Receipts
+
+| `w4-shared-ra-core` (`Q1`)
+| `2f49b707`
+| `shared_ra_tests 8/8` (`6,000/6,000` live Zen 5 `PROT_NONE` + poisoned-stack, `65/65` corpus parity, `E_LOWRA_UNGUARDED_FACT`), `lap-constructor-audit 0` violations.
+
+| `w4-wasm-cutover-interp` (`Q2`)
+| `f7283b75`
+| `wasm_interp_core` (`75` Verus verified), `wasm_emit_tests 4/4` + `wasm_emit_parity 5/5`, `wasm_t2_admission 2/2`, `site.test.mjs 7/7` (`270` expects), `6/6` WASM demo verifiers, `nssa-to-wasm.mjs` deleted (Gate 12 `28 <= 28`).
+
+| `w4-fpga-pnr-bitstream` (`Q3`)
+| `44801171`
+| `NOBLE_RTL_EQUIV_WORKFLOW_PASS` (`kernels=4/4 post_pnr=4/4 bitstream_decompile=4/4 timing=4/4 mutants_rejected=5/5`, 1-bit CRAM LUT flip rejected `E_FPGA_BITSTREAM_EQUIV_FAILED`), `check-tcb-hygiene 14/14`.
+
+| `w4-rfc-spec-lib` (`Q4`)
+| `599082a8`
+| `NobleStandardsSpecLib.lean` (`58` thms, `nanoda 4,351` / `con-ron 4,003` / `leanchecker-paranoid`), `noble-spec-dossier 27/27`, 11 canonical standards dossiers, wired into `flake.nix`.
+
+| `w4-vcgen-nested-synth` (`Q5`)
+| `96747205`
+| `NobleNssaVcGen.lean` (`nanoda 6,838` / `con-ron 6,176` / `leanchecker-paranoid`), `noble-verify-core 89/89`, `native_refine_pipeline 9/9`, `vcgen_nested_synth 3/3` (4 kernels certified + 8 poisoned-hint controls).
+
+| `w4-verus-tcb-parsers` (`Q6`)
+| `14308a88`
+| `+239` Verus obligations (`tcb_parsers/*` + `nssa_merkle_core`), `247/247` lib tests, `noble-pcc` prod LOC ratcheted down (`16,377 <= 16,396`), `check-tcb-rule-ledger 0` errors.
+|===
+
+Upstream Friction: noble-lang: `NobleNssaVcGen.vcStmt` static `LoopInv` prevented outer-counter capture in nested loops -> fixed via continuation-parameterized `VcGenNestedAnnStmt`/`vcGenNested_to_bridge_spec_verified` in `96747205` while keeping all 50 compiled-in Merkle base pins bit-exact.

@@ -127,6 +127,7 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleRewriteCtMonotonicity.lean",
     "NobleLifecycleMonotonicity.lean",
     "NobleStandardsSpecLib.lean",
+    "Aarch64NativeRefine.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

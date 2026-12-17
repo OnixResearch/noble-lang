@@ -212,6 +212,7 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleRewriteCtMonotonicity.lean",
     "verification/gpu-lower/proofs/NobleLifecycleMonotonicity.lean",
     "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean",
+    "verification/gpu-lower/proofs/Aarch64NativeRefine.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

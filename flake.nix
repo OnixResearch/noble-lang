@@ -3180,6 +3180,33 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-aarch64-native-refine = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-aarch64-native-refine";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Aarch64NativeRefine";
+        receiptName = "lean-tk-aarch64-native-refine.log";
+        passBanner = "TRIPLE_KERNEL_AARCH64_NATIVE_REFINE_PASS";
+        modules = [
+          {
+            name = "Aarch64NativeRefine";
+            minDecls = 3000;
+            theorems = [
+              "Aarch64NativeRefine.a64_stp_ldp_roundtrip_arbitrary_mem"
+              "Aarch64NativeRefine.execA64ExtLogged_ro_preserved"
+              "Aarch64NativeRefine.a64_sp_16_aligned_preserved"
+              "Aarch64NativeRefine.a64_spill_callee_save_sound"
+              "Aarch64NativeRefine.a64_bounded_loop_ro_sound"
+              "Aarch64NativeRefine.a64_linked_call_sw_sound"
+              "Aarch64NativeRefine.neg_callee_saved_x19_clobber_rejected"
+              "Aarch64NativeRefine.neg_misaligned_stack_frame_rejected"
+              "Aarch64NativeRefine.neg_ro_buffer_write_rejected"
+              "Aarch64NativeRefine.neg_linked_stack_headroom_overflow_rejected"
+              "Aarch64NativeRefine.neg_tampered_opcode_word_rejected"
+              "Aarch64NativeRefine.neg_bl_without_saved_lr_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3273,6 +3300,7 @@ ${verifyModuleCalls}
           lean-tk-rewrite-ct-monotonicity
           lean-tk-lifecycle-monotonicity
           lean-tk-standards-spec-lib
+          lean-tk-aarch64-native-refine
           ;
       };
 

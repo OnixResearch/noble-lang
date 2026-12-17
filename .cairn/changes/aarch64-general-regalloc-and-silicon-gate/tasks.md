@@ -6,7 +6,7 @@
 ## Phase 2: Lean 4.35 `Aarch64NativeRefine` Validator
 
 - [x] [serial] Author `verification/gpu-lower/proofs/Aarch64NativeRefine.lean` proving AAPCS64 prologue/epilogue, callee-saved registers, read-only regions, concrete `peakStackFn`, and closed-form instruction bounds under triple-kernel Lean 4.35 (`nanoda_bin` 8 MiB, `con-ron`, `leanchecker-paranoid`, `0` native axioms). r[A64GEN-REFINE-01]
-- [ ] [parallel] Wire `Aarch64NativeRefine.lean` into `flake.nix`, `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES`. r[A64GEN-REFINE-01]
+- [x] [parallel] Wire `Aarch64NativeRefine.lean` into `flake.nix`, `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES`. r[A64GEN-REFINE-01]
 
 ## Phase 3: Live ARM64 `PROT_NONE` Parity Gate
 
