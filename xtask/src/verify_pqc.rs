@@ -1809,6 +1809,20 @@ fn run_lean_triple_kernel(
                 "leanchecker-paranoid missing expected replay sentinel for {module}:\n{par_combined}"
             ));
         }
+        let par_lower = par_combined.to_ascii_lowercase();
+        for forbidden in [
+            "rejects the solution",
+            "(kernel)",
+            "unknown constant",
+            "uncaught exception",
+            "error:",
+        ] {
+            if par_lower.contains(forbidden) {
+                return Err(format!(
+                    "leanchecker-paranoid emitted forbidden diagnostic `{forbidden}` for {module}:\n{par_combined}"
+                ));
+            }
+        }
         println!("  [leanchecker-paranoid --fresh OK] {module} verified");
 
         // 7. Module-specific interpreter/regeneration/corpus checks.

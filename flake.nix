@@ -739,6 +739,7 @@ PY
         dontConfigure = true;
         dontFixup = true;
         buildPhase = ''
+          set -eo pipefail
           runHook preBuild
 
           export HOME="$TMPDIR/home"
@@ -823,6 +824,7 @@ PY
           dontConfigure = true;
           dontFixup = true;
           buildPhase = ''
+            set -eo pipefail
             runHook preBuild
 
             export HOME="$TMPDIR/home"
@@ -2202,6 +2204,11 @@ EOF
 
               if ! grep -qF "replaying $mod with --fresh" "$paranoid_out"; then
                 echo "ERROR: leanchecker-paranoid missing expected replay sentinel for $mod:" >&2
+                cat "$paranoid_out" >&2
+                exit 1
+              fi
+              if grep -qiE 'rejects the solution|\(kernel\)|unknown constant|uncaught exception|error:' "$paranoid_out"; then
+                echo "ERROR: leanchecker-paranoid emitted forbidden error diagnostics for $mod:" >&2
                 cat "$paranoid_out" >&2
                 exit 1
               fi

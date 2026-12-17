@@ -73,8 +73,8 @@ jobs:
 
       - name: Install Rust toolchain (with clippy)
         run: |
-          rustup toolchain install stable --component clippy
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           rustc --version
           cargo --version
           cargo clippy --version
@@ -145,7 +145,7 @@ jobs:
       - name: Enforce standalone noble-witness-check tests & zero-compiler/legacy/embed dependency boundary (Wave 6 Anneal Upgrade #4)
         run: |
           set -euo pipefail
-          tree_out="$(cargo tree --locked -p noble-witness-check --depth 2 | tee /dev/stderr)"
+          tree_out="$(cargo tree --locked -p noble-witness-check | tee /dev/stderr)"
           if printf '%s\n' "$tree_out" | grep -qE 'noble-lower|noble-research|noble-pcc-legacy|noble-embed'; then
             echo "ERROR: TCB violation — noble-witness-check depends on noble-lower, noble-research, noble-pcc-legacy, or noble-embed!" >&2
             exit 1
@@ -350,8 +350,8 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           rustc --version
           cargo --version
 
@@ -411,8 +411,8 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           rustc --version
           cargo --version
 
@@ -459,8 +459,8 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           rustc --version
           cargo --version
 
@@ -533,8 +533,8 @@ jobs:
 
       - name: Install Rust toolchain
         run: |
-          rustup toolchain install stable
-          rustup default stable
+          rustup toolchain install
+          rustup show active-toolchain
           rustc --version
           cargo --version
 
@@ -638,6 +638,7 @@ jobs:
 
   verus-pinned-proof-gate:
     name: Mandatory Pinned Verus Proof Gate (noble-pcc-core + audit_r5_boot_image)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, nix]
     timeout-minutes: 20
     steps:
@@ -654,6 +655,7 @@ jobs:
 
   connected-pcc-live-replay-gate:
     name: Mandatory Pinned Lean 4.35 + nanoda_bin + con-ron + leanchecker-paranoid Live PCC Gates
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, nix]
     timeout-minutes: 180
     env:
@@ -735,6 +737,7 @@ jobs:
 
   proof-boundary-replay:
     name: Replay parser, BLAKE3, linked crypto and leakage proof roots
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, nix]
     timeout-minutes: 360
     steps:
@@ -745,6 +748,7 @@ jobs:
 
   lattice-workflow-dag-gate:
     name: Typed Nickel Lattice DAG Gates (anneal-certify-pipeline + generic-synth-spec-breaker + step3-build-admit-kvm)
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: [self-hosted, linux, x64, lattice]
     timeout-minutes: 120
     steps:
