@@ -1,0 +1,953 @@
+//! Canonical 86/86 C-ABI Conformance Suite (`46` `.npkg` + `40` `.nsto` vectors)
+//! + Base-Table W^X Disjointness + Null/Overflow Boundary Tests for `noble-verify-abi`.
+
+use core::ffi::CStr;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use noble_verify_abi::{
+    noble_compute_base_table_blake3_abi, noble_verify_abi_status_code, noble_verify_abi_version,
+    noble_verify_hotswap_subsumption_abi, noble_verify_npkg_v2_abi, noble_verify_nsto_v1_abi,
+    AbiStatus, NobleBaseTableSlotDesc, NobleNpkgVerifyOut, NobleNstoVerifyOut,
+    NOBLE_VERIFY_ABI_VERSION,
+};
+use noble_verify_core::{
+    decode_hex32_strict, parse_and_verify_nsto, ArtifactBaseTableCore, NpkgCoreIsaProfile,
+    NPKG_HEADER_HASH_COVERED,
+};
+
+#[derive(Clone, Debug)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Int(i64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(BTreeMap<String, JsonVal>),
+}
+
+struct StrictJsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> StrictJsonParser<'a> {
+    fn new(raw: &'a str) -> Self {
+        Self {
+            bytes: raw.as_bytes(),
+            pos: 0,
+        }
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn next_byte(&mut self) -> Result<u8, String> {
+        let Some(&b) = self.bytes.get(self.pos) else {
+            return Err(format!("EOF at {}", self.pos));
+        };
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn parse_root(mut self) -> Result<JsonVal, String> {
+        let v = self.parse_value(0)?;
+        self.skip_ws();
+        if self.pos != self.bytes.len() {
+            return Err("trailing bytes".to_string());
+        }
+        Ok(v)
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if depth > 64 {
+            return Err("depth exceeded".to_string());
+        }
+        self.skip_ws();
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth + 1),
+            Some(b'[') => self.parse_array(depth + 1),
+            Some(b'"') => self.parse_string().map(JsonVal::Str),
+            Some(b't') => self.parse_lit(b"true", JsonVal::Bool(true)),
+            Some(b'f') => self.parse_lit(b"false", JsonVal::Bool(false)),
+            Some(b'n') => self.parse_lit(b"null", JsonVal::Null),
+            Some(b'-' | b'0'..=b'9') => self.parse_int().map(JsonVal::Int),
+            other => Err(format!("unexpected {:?} at {}", other, self.pos)),
+        }
+    }
+
+    fn parse_lit(&mut self, lit: &[u8], val: JsonVal) -> Result<JsonVal, String> {
+        let end = self.pos + lit.len();
+        if self.bytes.get(self.pos..end) != Some(lit) {
+            return Err("bad literal".to_string());
+        }
+        self.pos = end;
+        Ok(val)
+    }
+
+    fn parse_int(&mut self) -> Result<i64, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(&b) = self.bytes.get(self.pos) {
+            if b.is_ascii_digit() {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
+        s.parse::<i64>().map_err(|e| e.to_string())
+    }
+
+    fn parse_string(&mut self) -> Result<String, String> {
+        if self.next_byte()? != b'"' {
+            return Err("expected quote".to_string());
+        }
+        let mut out = String::new();
+        loop {
+            let b = self.next_byte()?;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => match self.next_byte()? {
+                    b'"' => out.push('"'),
+                    b'\\' => out.push('\\'),
+                    b'/' => out.push('/'),
+                    b'n' => out.push('\n'),
+                    b'r' => out.push('\r'),
+                    b't' => out.push('\t'),
+                    other => return Err(format!("unsupported escape {other}")),
+                },
+                c => out.push(char::from(c)),
+            }
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if self.next_byte()? != b'[' {
+            return Err("expected [".to_string());
+        }
+        let mut arr = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(arr));
+        }
+        loop {
+            arr.push(self.parse_value(depth)?);
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b']' => break,
+                _ => return Err("expected , or ]".to_string()),
+            }
+        }
+        Ok(JsonVal::Arr(arr))
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Result<JsonVal, String> {
+        if self.next_byte()? != b'{' {
+            return Err("expected {".to_string());
+        }
+        let mut map = BTreeMap::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(map));
+        }
+        loop {
+            self.skip_ws();
+            let k = self.parse_string()?;
+            self.skip_ws();
+            if self.next_byte()? != b':' {
+                return Err("expected :".to_string());
+            }
+            let v = self.parse_value(depth)?;
+            if map.insert(k, v).is_some() {
+                return Err("duplicate key".to_string());
+            }
+            self.skip_ws();
+            match self.next_byte()? {
+                b',' => continue,
+                b'}' => break,
+                _ => return Err("expected , or }".to_string()),
+            }
+        }
+        Ok(JsonVal::Obj(map))
+    }
+}
+
+fn as_obj<'a>(v: &'a JsonVal, ctx: &str) -> &'a BTreeMap<String, JsonVal> {
+    match v {
+        JsonVal::Obj(m) => m,
+        other => panic!("{ctx}: expected obj, got {other:?}"),
+    }
+}
+
+fn as_arr<'a>(v: &'a JsonVal, ctx: &str) -> &'a [JsonVal] {
+    match v {
+        JsonVal::Arr(a) => a,
+        other => panic!("{ctx}: expected arr, got {other:?}"),
+    }
+}
+
+fn as_str<'a>(v: &'a JsonVal, ctx: &str) -> &'a str {
+    match v {
+        JsonVal::Str(s) => s.as_str(),
+        other => panic!("{ctx}: expected str, got {other:?}"),
+    }
+}
+
+fn as_opt_str<'a>(v: &'a JsonVal, ctx: &str) -> Option<&'a str> {
+    match v {
+        JsonVal::Null => None,
+        JsonVal::Str(s) => Some(s.as_str()),
+        other => panic!("{ctx}: expected opt str, got {other:?}"),
+    }
+}
+
+fn as_bool(v: &JsonVal, ctx: &str) -> bool {
+    match v {
+        JsonVal::Bool(b) => *b,
+        other => panic!("{ctx}: expected bool, got {other:?}"),
+    }
+}
+
+fn as_usize(v: &JsonVal, ctx: &str) -> usize {
+    match v {
+        JsonVal::Int(n) if *n >= 0 => usize::try_from(*n).expect("usize"),
+        other => panic!("{ctx}: expected non-negative int, got {other:?}"),
+    }
+}
+
+fn as_opt_u32(v: &JsonVal, ctx: &str) -> Option<u32> {
+    match v {
+        JsonVal::Null => None,
+        JsonVal::Int(n) if *n >= 0 => Some(u32::try_from(*n).expect("u32")),
+        other => panic!("{ctx}: expected opt u32, got {other:?}"),
+    }
+}
+
+fn decode_hex_bytes(raw: &str) -> Vec<u8> {
+    assert_eq!(raw.len() % 2, 0);
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for idx in (0..raw.len()).step_by(2) {
+        out.push(u8::from_str_radix(&raw[idx..idx + 2], 16).expect("hex"));
+    }
+    out
+}
+
+fn status_code_str(status: i32) -> &'static str {
+    let ptr = noble_verify_abi_status_code(status);
+    assert!(!ptr.is_null());
+    unsafe { CStr::from_ptr(ptr) }
+        .to_str()
+        .expect("utf8 status code")
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+}
+
+fn apply_npkg_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
+    match mutation {
+        JsonVal::Null => data,
+        JsonVal::Obj(m) => {
+            let kind = as_str(m.get("kind").expect("kind"), id);
+            match kind {
+                "xor_byte" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    data[off] ^= mask;
+                    data
+                }
+                "xor_byte_rehash_outer_payload" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    data[off] ^= mask;
+                    let pay_off =
+                        u64::from_le_bytes(data[176..184].try_into().expect("pay_off")) as usize;
+                    let pay_len =
+                        u64::from_le_bytes(data[184..192].try_into().expect("pay_len")) as usize;
+                    let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+                    data[112..144].copy_from_slice(&pay_b3);
+                    data[320..352].copy_from_slice(&pay_b3);
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
+                "overwrite_metadata_rehash" => {
+                    let meta_off =
+                        u64::from_le_bytes(data[160..168].try_into().expect("meta_off")) as usize;
+                    let meta_len =
+                        u64::from_le_bytes(data[168..176].try_into().expect("meta_len")) as usize;
+                    let replacement = as_str(m.get("metadata_json").expect("metadata_json"), id)
+                        .as_bytes();
+                    let mut padded = vec![b' '; meta_len];
+                    padded[..replacement.len()].copy_from_slice(replacement);
+                    data[meta_off..meta_off + meta_len].copy_from_slice(&padded);
+                    let meta_b3 = *blake3::hash(&padded).as_bytes();
+                    data[288..320].copy_from_slice(&meta_b3);
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
+                "truncate" => {
+                    data.truncate(as_usize(m.get("len").expect("len"), id));
+                    data
+                }
+                "append_hex" => {
+                    data.extend_from_slice(&decode_hex_bytes(as_str(
+                        m.get("bytes_hex").expect("bytes_hex"),
+                        id,
+                    )));
+                    data
+                }
+                "overwrite_hex" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    data[off..off + patch.len()].copy_from_slice(&patch);
+                    data
+                }
+                "xor_header_rehash" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    data[off] ^= mask;
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
+                "overwrite_hex_rehash_outer_payload" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    data[off..off + patch.len()].copy_from_slice(&patch);
+                    let pay_off =
+                        u64::from_le_bytes(data[176..184].try_into().expect("pay_off")) as usize;
+                    let pay_len =
+                        u64::from_le_bytes(data[184..192].try_into().expect("pay_len")) as usize;
+                    let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+                    data[112..144].copy_from_slice(&pay_b3);
+                    data[320..352].copy_from_slice(&pay_b3);
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
+                "overwrite_nfat_slice_hex_rehash" => {
+                    let slice_idx = as_usize(m.get("slice_index").expect("slice_index"), id);
+                    let rel_off =
+                        as_usize(m.get("slice_rel_offset").expect("slice_rel_offset"), id);
+                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    let pay_off =
+                        u64::from_le_bytes(data[176..184].try_into().expect("pay_off")) as usize;
+                    let pay_len =
+                        u64::from_le_bytes(data[184..192].try_into().expect("pay_len")) as usize;
+                    let rec = pay_off + 16 + slice_idx * 64;
+                    let s_off =
+                        u64::from_le_bytes(data[rec + 8..rec + 16].try_into().expect("s_off"))
+                            as usize;
+                    let s_len =
+                        u64::from_le_bytes(data[rec + 16..rec + 24].try_into().expect("s_len"))
+                            as usize;
+                    let abs_off = pay_off + s_off + rel_off;
+                    data[abs_off..abs_off + patch.len()].copy_from_slice(&patch);
+                    let s_b3 =
+                        *blake3::hash(&data[pay_off + s_off..pay_off + s_off + s_len]).as_bytes();
+                    data[rec + 32..rec + 64].copy_from_slice(&s_b3);
+                    let pay_b3 = *blake3::hash(&data[pay_off..pay_off + pay_len]).as_bytes();
+                    data[112..144].copy_from_slice(&pay_b3);
+                    data[320..352].copy_from_slice(&pay_b3);
+                    let hdr_b3 = *blake3::hash(&data[0..NPKG_HEADER_HASH_COVERED]).as_bytes();
+                    data[480..512].copy_from_slice(&hdr_b3);
+                    data
+                }
+                other => panic!("{id}: unsupported npkg mutation `{other}`"),
+            }
+        }
+        other => panic!("{id}: invalid mutation {other:?}"),
+    }
+}
+
+fn apply_nsto_mutation(mut data: Vec<u8>, mutation: &JsonVal, id: &str) -> Vec<u8> {
+    match mutation {
+        JsonVal::Null => data,
+        JsonVal::Obj(m) => {
+            let kind = as_str(m.get("kind").expect("kind"), id);
+            match kind {
+                "truncate" => {
+                    data.truncate(as_usize(m.get("len").expect("len"), id));
+                    data
+                }
+                "xor_byte" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let mask = u8::try_from(as_usize(m.get("mask").expect("mask"), id)).expect("u8");
+                    data[off] ^= mask;
+                    data
+                }
+                "overwrite_hex" => {
+                    let off = as_usize(m.get("offset").expect("offset"), id);
+                    let patch = decode_hex_bytes(as_str(m.get("bytes_hex").expect("bytes_hex"), id));
+                    data[off..off + patch.len()].copy_from_slice(&patch);
+                    data
+                }
+                "append_hex" => {
+                    data.extend_from_slice(&decode_hex_bytes(as_str(
+                        m.get("bytes_hex").expect("bytes_hex"),
+                        id,
+                    )));
+                    data
+                }
+                other => panic!("{id}: unsupported nsto mutation `{other}`"),
+            }
+        }
+        other => panic!("{id}: invalid mutation {other:?}"),
+    }
+}
+
+fn npkg_code_matches_class(code: &str, class: &str) -> bool {
+    match class {
+        "section_hash_mismatch" => code == "E_NPKG_SECTION_HASH_MISMATCH",
+        "header_hash_mismatch" => code == "E_NPKG_HEADER_HASH_MISMATCH",
+        "slice_hash_mismatch" => code == "E_NPKG_SLICE_HASH_MISMATCH",
+        "v1_manifest_rejected" => code == "E_NPKG_PINNED_SPEC_V1_REJECTED",
+        "symbol_bijection_mismatch" => code == "E_NPKG_PINNED_SPEC_MISSING",
+        "pin_offset_mismatch" => code == "E_NPKG_PIN_OFFSET_MISMATCH",
+        "pin_artifact_mismatch" => code == "E_NPKG_PIN_MISMATCH",
+        "pin_spec_id_mismatch" => code == "E_NPKG_PIN_MISMATCH",
+        "target_isa_required" => code == "E_NPKG_TARGET_ISA_REQUIRED",
+        "isa_slice_not_found" => code == "E_NPKG_ISA_SLICE_NOT_FOUND",
+        "unpinned_symbol_lookup" => code == "E_NPKG_UNPINNED_SYMBOL",
+        "witness_missing" => code == "E_NPKG_WITNESS_MISSING",
+        "unexpected_witness" => code == "E_NPKG_UNEXPECTED_WITNESS",
+        "witness_hash_mismatch" => code == "E_NPKG_WITNESS_HASH_MISMATCH",
+        "duplicate_json_key" => matches!(
+            code,
+            "E_NPKG_MANIFEST_DUPLICATE_KEY"
+                | "E_NPKG_METADATA_DUPLICATE_KEY"
+                | "E_NPKG_WITNESS_DUPLICATE_KEY"
+        ),
+        "metadata_id_mismatch" => code == "E_NPKG_METADATA_ID_MISMATCH",
+        "invalid_metadata" => code == "E_NPKG_INVALID_METADATA",
+        "too_short" => code == "E_NPKG_TOO_SHORT",
+        "length_mismatch" => code == "E_NPKG_LENGTH_MISMATCH",
+        "bad_magic" => code == "E_NPKG_BAD_MAGIC",
+        "padding_tamper" => code == "E_NPKG_PADDING_TAMPER",
+        "invalid_elf_slice" => matches!(code, "E_NPKG_ELF_HEADER" | "E_NPKG_ELF_INVALID"),
+        "exec_text_mismatch" => code == "E_NPKG_EXEC_TEXT_MISMATCH",
+        "duplicate_isa_profile" => code == "E_NPKG_DUPLICATE_ISA",
+        "overlap" => code == "E_NPKG_OVERLAP",
+        "unaligned_section" => code == "E_NPKG_UNALIGNED_SECTION",
+        "invalid_fat" => code == "E_NPKG_INVALID_FAT",
+        "flag_mismatch" => code == "E_NPKG_FLAG_MISMATCH",
+        "nonzero_reserved" => code == "E_NPKG_NONZERO_RESERVED",
+        other => panic!("unexpected error class `{other}`"),
+    }
+}
+
+#[test]
+fn abi_conformance_all_46_npkg_vectors() {
+    assert_eq!(noble_verify_abi_version(), NOBLE_VERIFY_ABI_VERSION);
+    let suite_root = repo_root().join("tests").join("npkg-conformance-v1");
+    let raw = fs::read_to_string(suite_root.join("conformance_vectors.json"))
+        .expect("read npkg conformance_vectors.json");
+    let doc = StrictJsonParser::new(&raw).parse_root().expect("parse json");
+    let obj = as_obj(&doc, "root");
+    assert_eq!(
+        as_str(obj.get("schema").expect("schema"), "schema"),
+        "noble-npkg-conformance-vectors/v1"
+    );
+    let vectors = as_arr(obj.get("vectors").expect("vectors"), "vectors");
+    assert_eq!(vectors.len(), 46, "expected exactly 46 .npkg conformance vectors");
+
+    let mut passed = 0usize;
+    for raw_vec in vectors {
+        let v = as_obj(raw_vec, "vec");
+        let id = as_str(v.get("id").expect("id"), "id");
+        let base_bytes = fs::read(suite_root.join(as_str(v.get("npkg_file").expect("npkg_file"), id)))
+            .expect("read fixture");
+        let npkg_bytes = apply_npkg_mutation(base_bytes, v.get("mutation").expect("mutation"), id);
+        let manifest_bytes =
+            fs::read(suite_root.join(as_str(v.get("manifest_file").expect("manifest_file"), id)))
+                .expect("read manifest");
+        let target_isa_wire = match as_opt_str(v.get("target_isa").expect("target_isa"), id) {
+            None => 0u32,
+            Some(s) => NpkgCoreIsaProfile::parse_strict(s)
+                .expect("valid isa")
+                .wire_id(),
+        };
+        let lookup_sym = as_opt_str(
+            v.get("post_auth_lookup_symbol").expect("post_auth_lookup_symbol"),
+            id,
+        );
+        let (lookup_ptr, lookup_len) = match lookup_sym {
+            None => (core::ptr::null(), 0usize),
+            Some(s) => (s.as_ptr(), s.len()),
+        };
+
+        let mut out = NobleNpkgVerifyOut::zeroed();
+        let status = unsafe {
+            noble_verify_npkg_v2_abi(
+                npkg_bytes.as_ptr(),
+                npkg_bytes.len(),
+                manifest_bytes.as_ptr(),
+                manifest_bytes.len(),
+                target_isa_wire,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                lookup_ptr,
+                lookup_len,
+                &mut out,
+            )
+        };
+        let code_str = status_code_str(status);
+        let expected_accept = as_bool(v.get("expected_accept").expect("expected_accept"), id);
+        if expected_accept {
+            assert_eq!(
+                status,
+                AbiStatus::Ok.as_i32(),
+                "{id}: expected OK, got status={status} ({code_str})"
+            );
+            assert_eq!(out.total_file_len, npkg_bytes.len() as u64, "{id}");
+            assert_eq!(
+                out.npkg_blake3,
+                *blake3::hash(&npkg_bytes).as_bytes(),
+                "{id}: npkg_blake3 mismatch"
+            );
+            assert!(out.exec_text_len > 0, "{id}");
+        } else {
+            let cls = as_opt_str(
+                v.get("expected_error_class").expect("expected_error_class"),
+                id,
+            )
+            .expect("error class");
+            assert_ne!(status, 0, "{id}: MUST reject adversarial vector");
+            assert!(
+                npkg_code_matches_class(code_str, cls),
+                "{id}: got status={status} ({code_str}), expected class `{cls}`"
+            );
+            assert_eq!(out, NobleNpkgVerifyOut::zeroed(), "{id}: out MUST be zeroed on failure");
+        }
+        passed += 1;
+    }
+    assert_eq!(passed, 46);
+}
+
+#[test]
+fn abi_conformance_all_40_nsto_vectors() {
+    let suite_root = repo_root().join("tests").join("nsto-conformance-v1");
+    let raw = fs::read_to_string(suite_root.join("conformance_vectors.json"))
+        .expect("read nsto conformance_vectors.json");
+    let doc = StrictJsonParser::new(&raw).parse_root().expect("parse json");
+    let obj = as_obj(&doc, "root");
+    assert_eq!(
+        as_str(obj.get("schema").expect("schema"), "schema"),
+        "noble-nsto-conformance-vectors/v1"
+    );
+    let vectors = as_arr(obj.get("vectors").expect("vectors"), "vectors");
+    assert_eq!(vectors.len(), 40, "expected exactly 40 .nsto conformance vectors");
+
+    let mut passed = 0usize;
+    for raw_vec in vectors {
+        let v = as_obj(raw_vec, "vec");
+        let id = as_str(v.get("id").expect("id"), "id");
+        let op = as_str(v.get("operation").expect("operation"), id);
+        let base_bytes = fs::read(suite_root.join(as_str(v.get("nsto_file").expect("nsto_file"), id)))
+            .expect("read nsto fixture");
+        let nsto_bytes = apply_nsto_mutation(base_bytes, v.get("mutation").expect("mutation"), id);
+        let expected_accept = as_bool(v.get("expected_accept").expect("expected_accept"), id);
+        let expected_err = as_opt_str(
+            v.get("expected_error_code").expect("expected_error_code"),
+            id,
+        );
+
+        let mut out = NobleNstoVerifyOut::zeroed();
+        let status = match op {
+            "verify" => {
+                let exp_art = as_opt_str(
+                    v.get("expected_artifact_blake3")
+                        .expect("expected_artifact_blake3"),
+                    id,
+                )
+                .map(|h| decode_hex32_strict(h).expect("art hex"));
+                let exp_code = as_opt_str(
+                    v.get("expected_code_blake3")
+                        .expect("expected_code_blake3"),
+                    id,
+                )
+                .map(|h| decode_hex32_strict(h).expect("code hex"));
+                let exp_isa = as_opt_u32(
+                    v.get("expected_isa_wire_id")
+                        .expect("expected_isa_wire_id"),
+                    id,
+                )
+                .unwrap_or(0u32);
+                unsafe {
+                    noble_verify_nsto_v1_abi(
+                        nsto_bytes.as_ptr(),
+                        nsto_bytes.len(),
+                        exp_art.as_ref().map_or(core::ptr::null(), |b| b.as_ptr()),
+                        exp_code.as_ref().map_or(core::ptr::null(), |b| b.as_ptr()),
+                        exp_isa,
+                        &mut out,
+                    )
+                }
+            }
+            "hotswap" => {
+                let old_file = as_opt_str(v.get("base_nsto_file").expect("base_nsto_file"), id)
+                    .expect("hotswap base_nsto_file");
+                let old_bytes = fs::read(suite_root.join(old_file)).expect("read base nsto");
+                unsafe {
+                    noble_verify_hotswap_subsumption_abi(
+                        old_bytes.as_ptr(),
+                        old_bytes.len(),
+                        nsto_bytes.as_ptr(),
+                        nsto_bytes.len(),
+                        &mut out,
+                    )
+                }
+            }
+            other => panic!("{id}: unknown operation `{other}`"),
+        };
+
+        let code_str = status_code_str(status);
+        if expected_accept {
+            assert_eq!(
+                status,
+                AbiStatus::Ok.as_i32(),
+                "{id}: expected OK, got status={status} ({code_str})"
+            );
+            let want_art = decode_hex32_strict(
+                as_opt_str(v.get("expected_artifact_blake3").expect("art"), id).expect("art str"),
+            )
+            .expect("art hex");
+            let want_code = decode_hex32_strict(
+                as_opt_str(v.get("expected_code_blake3").expect("code"), id).expect("code str"),
+            )
+            .expect("code hex");
+            assert_eq!(out.artifact_blake3, want_art, "{id}: artifact_blake3 mismatch");
+            assert_eq!(out.code_blake3, want_code, "{id}: code_blake3 mismatch");
+            assert_eq!(
+                out.isa_wire_id,
+                as_opt_u32(v.get("expected_isa_wire_id").expect("isa"), id).expect("isa"),
+                "{id}"
+            );
+            assert_eq!(
+                out.entry_count,
+                as_opt_u32(v.get("expected_entry_count").expect("entries"), id).expect("entries"),
+                "{id}"
+            );
+            assert_eq!(
+                out.dep_count,
+                as_opt_u32(v.get("expected_dep_count").expect("deps"), id).expect("deps"),
+                "{id}"
+            );
+        } else {
+            let want_code = expected_err.expect("negative error code");
+            assert_ne!(status, 0, "{id}: MUST reject adversarial NSTO vector");
+            assert_eq!(
+                code_str, want_code,
+                "{id}: got status={status} ({code_str}), want `{want_code}`"
+            );
+            assert_eq!(out, NobleNstoVerifyOut::zeroed(), "{id}: out MUST be zeroed on failure");
+        }
+        passed += 1;
+    }
+    assert_eq!(passed, 40);
+}
+
+#[test]
+fn abi_base_table_blake3_bit_exact_and_fail_closed_boundaries() {
+    let suite_root = repo_root().join("tests").join("nsto-conformance-v1");
+    let v1_bytes = fs::read(suite_root.join("fixtures/x86_64_v1.nsto")).expect("read v1");
+    let md_bytes = fs::read(suite_root.join("fixtures/x86_64_multi_dep.nsto")).expect("read md");
+    let art0 = parse_and_verify_nsto(&v1_bytes).expect("parse v1");
+    let art1 = parse_and_verify_nsto(&md_bytes).expect("parse md");
+
+    let mut table = ArtifactBaseTableCore::new();
+    let base0 = 0x1000_0000u64;
+    let base1 = 0x1001_0000u64;
+    assert_eq!(table.register_artifact(base0, art0.clone()).expect("reg0"), 0);
+    assert_eq!(table.register_artifact(base1, art1.clone()).expect("reg1"), 1);
+    let expected_digest = table.table_blake3();
+
+    let descs = [
+        NobleBaseTableSlotDesc {
+            dep_idx: 0,
+            entry_count: art0.entry_count(),
+            isa_wire_id: art0.isa().wire_id(),
+            reserved: 0,
+            base_addr: base0,
+            code_len: art0.code_len(),
+            generation: 1,
+            artifact_blake3: art0.artifact_blake3(),
+            code_blake3: art0.code_blake3(),
+        },
+        NobleBaseTableSlotDesc {
+            dep_idx: 1,
+            entry_count: art1.entry_count(),
+            isa_wire_id: art1.isa().wire_id(),
+            reserved: 0,
+            base_addr: base1,
+            code_len: art1.code_len(),
+            generation: 1,
+            artifact_blake3: art1.artifact_blake3(),
+            code_blake3: art1.code_blake3(),
+        },
+    ];
+
+    let mut abi_digest = [0u8; 32];
+    let rc = unsafe {
+        noble_compute_base_table_blake3_abi(descs.as_ptr(), descs.len(), abi_digest.as_mut_ptr())
+    };
+    assert_eq!(rc, AbiStatus::Ok.as_i32());
+    assert_eq!(abi_digest, expected_digest);
+
+    // Fail-closed: overlapping W^X regions rejected by Verus `validate_base_table_disjoint_wx`.
+    let mut bad_overlap = descs;
+    bad_overlap[1].base_addr = base0;
+    let mut bad_out = [0xAAu8; 32];
+    let rc_ov = unsafe {
+        noble_compute_base_table_blake3_abi(
+            bad_overlap.as_ptr(),
+            bad_overlap.len(),
+            bad_out.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_ov, AbiStatus::NstoBaseOverlap.as_i32());
+    assert_eq!(bad_out, [0u8; 32]);
+
+    // Fail-closed: unaligned base address rejected.
+    let mut bad_align = descs;
+    bad_align[0].base_addr = base0 + 16;
+    let rc_al = unsafe {
+        noble_compute_base_table_blake3_abi(
+            bad_align.as_ptr(),
+            bad_align.len(),
+            bad_out.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_al, AbiStatus::NstoUnalignedBase.as_i32());
+
+    // Fail-closed: null pointers and overflow lengths rejected cleanly without UB/panic.
+    assert_eq!(
+        unsafe {
+            noble_verify_npkg_v2_abi(
+                core::ptr::null(),
+                512,
+                core::ptr::null(),
+                0,
+                0,
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+            )
+        },
+        AbiStatus::NullArg.as_i32()
+    );
+    assert_eq!(
+        unsafe {
+            noble_verify_nsto_v1_abi(
+                core::ptr::null(),
+                48,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+            )
+        },
+        AbiStatus::NullArg.as_i32()
+    );
+    assert_eq!(
+        unsafe {
+            noble_verify_nsto_v1_abi(
+                v1_bytes.as_ptr(),
+                usize::MAX,
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null_mut(),
+            )
+        },
+        AbiStatus::NstoFileTooLarge.as_i32()
+    );
+    assert_eq!(
+        unsafe { noble_compute_base_table_blake3_abi(descs.as_ptr(), 65, bad_out.as_mut_ptr()) },
+        AbiStatus::NstoBaseTableFull.as_i32()
+    );
+    assert_eq!(
+        unsafe { noble_compute_base_table_blake3_abi(descs.as_ptr(), 2, core::ptr::null_mut()) },
+        AbiStatus::NullArg.as_i32()
+    );
+}
+
+#[test]
+fn c99_header_freestanding_and_noble_npkg_verified_abi_delegation_live() {
+    use std::process::Command;
+
+    let root = repo_root();
+    let clang = {
+        let wrapped = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+        if Path::new(wrapped).exists() {
+            wrapped.to_string()
+        } else {
+            "clang".to_string()
+        }
+    };
+    let tmp = std::env::temp_dir().join(format!(
+        "noble-verify-abi-c99-test-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+    // 1. Verify `include/noble_verify_abi.h` is strictly freestanding C99 (-Wall -Wextra -Werror).
+    let fs_c = tmp.join("freestanding_check.c");
+    fs::write(
+        &fs_c,
+        r#"#include "noble_verify_abi.h"
+int noble_abi_header_check(void) {
+    return (int)(sizeof(noble_npkg_verify_out_t) + sizeof(noble_nsto_verify_out_t) + sizeof(noble_base_table_slot_desc_t));
+}
+"#,
+    )
+    .expect("write freestanding_check.c");
+    let fs_out = Command::new(&clang)
+        .env("NIX_HARDENING_ENABLE", "")
+        .args([
+            "-std=c99",
+            "-ffreestanding",
+            "-nostdlib",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            root.join("tools/noble-verify-abi/include").to_str().unwrap(),
+            "-c",
+            fs_c.to_str().unwrap(),
+            "-o",
+            tmp.join("freestanding_check.o").to_str().unwrap(),
+        ])
+        .output()
+        .expect("run clang freestanding");
+    assert!(
+        fs_out.status.success(),
+        "freestanding C99 header compile failed:\n{}",
+        String::from_utf8_lossy(&fs_out.stderr)
+    );
+
+    // 2. Verify `tools/noble-pack/include/noble_npkg.h` with `-DNOBLE_NPKG_USE_VERIFIED_ABI`
+    //    compiles, links against `libnoble_verify_abi.so`, opens & executes `v1_single_isa.npkg`,
+    //    and rejects a 1-bit tampered copy BEFORE any PROT_EXEC mmap!
+    let exe_dir = std::env::current_exe()
+        .expect("current_exe")
+        .parent()
+        .expect("deps dir")
+        .parent()
+        .expect("profile dir")
+        .to_path_buf();
+    let so_path = exe_dir.join("libnoble_verify_abi.so");
+    if so_path.is_file() {
+        let smoke_c = tmp.join("npkg_abi_smoke.c");
+        let smoke_bin = tmp.join("npkg_abi_smoke");
+        let valid_npkg = root.join("tests/npkg-conformance-v1/fixtures/v1_single_isa.npkg");
+        let tampered_npkg = tmp.join("tampered.npkg");
+        let mut bad_bytes = fs::read(&valid_npkg).expect("read valid npkg");
+        bad_bytes[4096] ^= 0x01;
+        fs::write(&tampered_npkg, &bad_bytes).expect("write tampered npkg");
+
+        fs::write(
+            &smoke_c,
+            r#"#define NOBLE_NPKG_USE_VERIFIED_ABI 1
+#include "noble_npkg.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint32_t (*add_u32_fn)(uint32_t, uint32_t);
+
+int main(int argc, char **argv) {
+    assert(argc == 3);
+    noble_npkg_t pkg;
+    const char *err = NULL;
+    assert(noble_npkg_open(argv[1], &pkg, &err));
+    assert(pkg.full_verified);
+    assert(pkg.sym_count == 2);
+#if defined(__x86_64__)
+    add_u32_fn fn = (add_u32_fn)noble_npkg_lookup(&pkg, "noble_add_u32");
+    assert(fn != NULL);
+    assert(fn(19u, 23u) == 42u);
+#endif
+    noble_npkg_close(&pkg);
+
+    uint64_t mmaps_before = noble_npkg_exec_mmap_count();
+    noble_npkg_t bad;
+    err = NULL;
+    assert(!noble_npkg_open(argv[2], &bad, &err));
+    assert(err != NULL);
+    assert(noble_npkg_exec_mmap_count() == mmaps_before);
+    printf("C99_VERIFIED_ABI_OK err=%s\n", err);
+    return 0;
+}
+"#,
+        )
+        .expect("write smoke_c");
+
+        let link_out = Command::new(&clang)
+            .args([
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                root.join("tools/noble-pack/include").to_str().unwrap(),
+                "-I",
+                root.join("tools/noble-verify-abi/include").to_str().unwrap(),
+                smoke_c.to_str().unwrap(),
+                so_path.to_str().unwrap(),
+                &format!("-Wl,-rpath,{}", exe_dir.display()),
+                "-o",
+                smoke_bin.to_str().unwrap(),
+            ])
+            .output()
+            .expect("compile C99 smoke");
+        assert!(
+            link_out.status.success(),
+            "C99 NOBLE_NPKG_USE_VERIFIED_ABI link failed:\n{}",
+            String::from_utf8_lossy(&link_out.stderr)
+        );
+        let run_out = Command::new(&smoke_bin)
+            .args([valid_npkg.to_str().unwrap(), tampered_npkg.to_str().unwrap()])
+            .output()
+            .expect("run C99 smoke");
+        assert!(
+            run_out.status.success(),
+            "C99 smoke failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&run_out.stdout),
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&run_out.stdout).contains("C99_VERIFIED_ABI_OK"),
+            "unexpected C99 output"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

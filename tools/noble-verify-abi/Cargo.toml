@@ -1,0 +1,32 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-verify-abi"]
+cargo_check_args = ["--lib"]
+
+[package]
+name = "noble-verify-abi"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Standalone bounded C-ABI bridge over Verus-verified noble-pcc-elf-core + noble-verify-core for .npkg v1/v2 and NSTO v1 loaders (C99/Python/Bun/Go)."
+
+[lib]
+name = "noble_verify_abi"
+path = "src/lib.rs"
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[dependencies]
+noble-pcc-elf-core = { path = "../../crates/noble-pcc-elf-core" }
+noble-verify-core = { path = "../../crates/noble-verify-core" }
+blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "abort"
+overflow-checks = true
+lto = true
+codegen-units = 1

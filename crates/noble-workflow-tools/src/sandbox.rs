@@ -3,6 +3,12 @@
 //!
 //! Ports `tools/noble-sandbox/wan-mesh-daemon.mjs` and `tools/noble-sandbox/noble-sandbox.mjs`.
 //!
+//! NON_RELEASE_LOCAL_FIXTURE Disclosure:
+//! - The UDP WAN mesh daemon in this module is a loopback-only local test fixture
+//!   (`NON_RELEASE_LOCAL_FIXTURE`) and is NOT a production internet transport.
+//! - Live daemon startup (`wan-mesh-daemon`) refuses to bind fail-closed with
+//!   `E_LOCAL_FIXTURE_OPT_IN_REQUIRED` unless `--allow-local-fixture` is explicitly passed.
+//!
 //! Security Invariant (TCB Hygiene Gate #5):
 //! - WAN mesh test fixtures MUST ONLY bind to IPv4 loopback `127.0.0.1` (`E_WAN_LOOPBACK_ONLY`).
 //! - Any non-loopback address (including wildcard or LAN interfaces) is rejected fail-closed
@@ -19,6 +25,10 @@ use crate::common::{repo_root_default, resolve_binary, ParsedArgs};
 
 /// Mandatory loopback-only guard error code checked by `scripts/check-tcb-hygiene.sh`.
 pub const E_WAN_LOOPBACK_ONLY: &str = "E_WAN_LOOPBACK_ONLY";
+/// Explicit fixture disclosure classification tag for the loopback-only WAN mesh prototype.
+pub const NON_RELEASE_LOCAL_FIXTURE: &str = "NON_RELEASE_LOCAL_FIXTURE";
+/// Fail-closed runtime refusal code when `wan-mesh-daemon` is launched without `--allow-local-fixture`.
+pub const E_LOCAL_FIXTURE_OPT_IN_REQUIRED: &str = "E_LOCAL_FIXTURE_OPT_IN_REQUIRED";
 
 pub const DEFAULT_WAN_UDP_PORT: u16 = 4242;
 pub const EXPECTED_BOOT_BANNER: &str = "NOBLE_PURE_OS_READY c_lines=0 clang=0 verified_kernels=8";
@@ -275,6 +285,7 @@ pub fn run_sandbox_cli(args: &[String]) -> Result<(), String> {
                 let out = json!({
                     "schema": "noble-wan-mesh-config/v1",
                     "ok": true,
+                    "fixture_classification": NON_RELEASE_LOCAL_FIXTURE,
                     "loopback_only_guard": E_WAN_LOOPBACK_ONLY,
                     "node_id": cfg.node_id,
                     "host": cfg.bind_addr.host().to_string(),
@@ -286,11 +297,17 @@ pub fn run_sandbox_cli(args: &[String]) -> Result<(), String> {
                 );
                 return Ok(());
             }
+            if !parsed.has_flag("allow-local-fixture") {
+                return Err(format!(
+                    "{E_LOCAL_FIXTURE_OPT_IN_REQUIRED}: wan-mesh-daemon is a {NON_RELEASE_LOCAL_FIXTURE} loopback prototype (not release transport); pass --allow-local-fixture explicitly to bind"
+                ));
+            }
             let daemon = WanMeshDaemon::bind(cfg)?;
             let addr = daemon.local_addr();
             let out = json!({
                 "schema": "noble-wan-mesh-daemon/v1",
                 "ok": true,
+                "fixture_classification": NON_RELEASE_LOCAL_FIXTURE,
                 "loopback_only_guard": E_WAN_LOOPBACK_ONLY,
                 "node_id": daemon.config().node_id,
                 "listening": format!("udp://{addr}"),
@@ -323,5 +340,34 @@ pub fn run_sandbox_cli(args: &[String]) -> Result<(), String> {
         other => Err(format!(
             "Unknown sandbox subcommand '{other}' (expected wan-mesh-daemon, validate-bind, or build-image)"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wan_mesh_daemon_refuses_without_allow_local_fixture_opt_in() {
+        let args = vec![
+            "wan-mesh-daemon".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+        ];
+        let err = run_sandbox_cli(&args).expect_err("must fail closed without --allow-local-fixture");
+        assert!(err.contains(E_LOCAL_FIXTURE_OPT_IN_REQUIRED), "got: {err}");
+        assert!(err.contains(NON_RELEASE_LOCAL_FIXTURE), "got: {err}");
+
+        let ok_args = vec![
+            "wan-mesh-daemon".to_string(),
+            "--host".to_string(),
+            "127.0.0.1".to_string(),
+            "--port".to_string(),
+            "0".to_string(),
+            "--allow-local-fixture".to_string(),
+        ];
+        run_sandbox_cli(&ok_args).expect("explicit --allow-local-fixture opt-in succeeds on loopback");
     }
 }

@@ -16,12 +16,13 @@ import ctypes
 import ctypes.util
 import hmac
 import mmap
+import os
 import platform
 import struct
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from noble_npkg import blake3_256
+from noble_npkg import blake3_256, load_verified_abi_bridge
 
 # ---------------------------------------------------------------------------
 # Canonical `NSTO` v1 Wire Constants (shared byte-for-byte across Wave 54)
@@ -993,3 +994,201 @@ class ArtifactBaseTable:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+# ---------------------------------------------------------------------------
+# Single Verus-Verified C-ABI Bridge Delegation (`libnoble_verify_abi.so`)
+# ---------------------------------------------------------------------------
+
+
+class _CNstoVerifyOut(ctypes.Structure):
+    _fields_ = [
+        ("version", ctypes.c_uint32),
+        ("isa_wire_id", ctypes.c_uint32),
+        ("entry_count", ctypes.c_uint32),
+        ("dep_count", ctypes.c_uint32),
+        ("trampoline_stride", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("code_offset", ctypes.c_uint64),
+        ("code_len", ctypes.c_uint64),
+        ("trampoline_end", ctypes.c_uint64),
+        ("artifact_blake3", ctypes.c_uint8 * 32),
+        ("code_blake3", ctypes.c_uint8 * 32),
+    ]
+
+
+class _CBaseTableSlotDesc(ctypes.Structure):
+    _fields_ = [
+        ("dep_idx", ctypes.c_uint32),
+        ("entry_count", ctypes.c_uint32),
+        ("isa_wire_id", ctypes.c_uint32),
+        ("reserved", ctypes.c_uint32),
+        ("base_addr", ctypes.c_uint64),
+        ("code_len", ctypes.c_uint64),
+        ("generation", ctypes.c_uint64),
+        ("artifact_blake3", ctypes.c_uint8 * 32),
+        ("code_blake3", ctypes.c_uint8 * 32),
+    ]
+
+
+@dataclass(frozen=True)
+class VerifiedAbiNstoSummary:
+    version: int
+    isa_wire_id: int
+    isa_name: str
+    entry_count: int
+    dep_count: int
+    trampoline_stride: int
+    code_offset: int
+    code_len: int
+    trampoline_end: int
+    artifact_blake3: bytes
+    code_blake3: bytes
+    trust_level: str = NSTO_HONEST_TRUST_LEVEL
+    lean_proof_replayed: bool = False
+
+
+def _configure_nsto_abi_fns(lib: ctypes.CDLL) -> None:
+    if getattr(lib, "_noble_nsto_abi_configured", False):
+        return
+    lib.noble_verify_nsto_v1_abi.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.POINTER(_CNstoVerifyOut),
+    ]
+    lib.noble_verify_nsto_v1_abi.restype = ctypes.c_int32
+    lib.noble_verify_hotswap_subsumption_abi.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_CNstoVerifyOut),
+    ]
+    lib.noble_verify_hotswap_subsumption_abi.restype = ctypes.c_int32
+    lib.noble_compute_base_table_blake3_abi.argtypes = [
+        ctypes.POINTER(_CBaseTableSlotDesc),
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.noble_compute_base_table_blake3_abi.restype = ctypes.c_int32
+    setattr(lib, "_noble_nsto_abi_configured", True)
+
+
+def _summary_from_c_nsto(out: _CNstoVerifyOut) -> VerifiedAbiNstoSummary:
+    return VerifiedAbiNstoSummary(
+        version=out.version,
+        isa_wire_id=out.isa_wire_id,
+        isa_name=NSTO_ISA_WIRE_ID_TO_NAME.get(out.isa_wire_id, "unknown"),
+        entry_count=out.entry_count,
+        dep_count=out.dep_count,
+        trampoline_stride=out.trampoline_stride,
+        code_offset=out.code_offset,
+        code_len=out.code_len,
+        trampoline_end=out.trampoline_end,
+        artifact_blake3=bytes(out.artifact_blake3),
+        code_blake3=bytes(out.code_blake3),
+    )
+
+
+def verify_nsto_via_verified_abi(
+    data: bytes | bytearray | memoryview,
+    *,
+    expected_artifact_blake3: Optional[bytes | str] = None,
+    expected_code_blake3: Optional[bytes | str] = None,
+    expected_isa_wire_id: Optional[int] = None,
+    lib_path: Optional[str] = None,
+) -> VerifiedAbiNstoSummary:
+    """Delegate `NSTO` v1 verification to Verus-backed `libnoble_verify_abi`."""
+    bridge = load_verified_abi_bridge(lib_path)
+    _configure_nsto_abi_fns(bridge.lib)
+    raw = bytes(data)
+    raw_buf = ctypes.create_string_buffer(raw, len(raw)) if raw else ctypes.create_string_buffer(1)
+    art_pin = (
+        _normalize_pin32(expected_artifact_blake3, "expected_artifact_blake3")
+        if expected_artifact_blake3 is not None
+        else None
+    )
+    code_pin = (
+        _normalize_pin32(expected_code_blake3, "expected_code_blake3")
+        if expected_code_blake3 is not None
+        else None
+    )
+    art_buf = ctypes.create_string_buffer(art_pin, 32) if art_pin is not None else None
+    code_buf = ctypes.create_string_buffer(code_pin, 32) if code_pin is not None else None
+    out = _CNstoVerifyOut()
+    rc = bridge.lib.noble_verify_nsto_v1_abi(
+        ctypes.addressof(raw_buf),
+        len(raw),
+        ctypes.addressof(art_buf) if art_buf is not None else None,
+        ctypes.addressof(code_buf) if code_buf is not None else None,
+        expected_isa_wire_id or 0,
+        ctypes.byref(out),
+    )
+    if rc != 0:
+        raise NstoError(bridge.status_code(rc), f"libnoble_verify_abi rejected NSTO (status={rc})")
+    return _summary_from_c_nsto(out)
+
+
+def verify_hotswap_subsumption_via_verified_abi(
+    old_nsto_bytes: bytes | bytearray | memoryview,
+    new_nsto_bytes: bytes | bytearray | memoryview,
+    *,
+    lib_path: Optional[str] = None,
+) -> VerifiedAbiNstoSummary:
+    """Delegate `NSTO` v1 monotone hot-swap subsumption (`c_new <= c_old`) to `libnoble_verify_abi`."""
+    bridge = load_verified_abi_bridge(lib_path)
+    _configure_nsto_abi_fns(bridge.lib)
+    old_raw = bytes(old_nsto_bytes)
+    new_raw = bytes(new_nsto_bytes)
+    old_buf = ctypes.create_string_buffer(old_raw, len(old_raw)) if old_raw else ctypes.create_string_buffer(1)
+    new_buf = ctypes.create_string_buffer(new_raw, len(new_raw)) if new_raw else ctypes.create_string_buffer(1)
+    out = _CNstoVerifyOut()
+    rc = bridge.lib.noble_verify_hotswap_subsumption_abi(
+        ctypes.addressof(old_buf),
+        len(old_raw),
+        ctypes.addressof(new_buf),
+        len(new_raw),
+        ctypes.byref(out),
+    )
+    if rc != 0:
+        raise NstoError(bridge.status_code(rc), f"libnoble_verify_abi rejected hotswap (status={rc})")
+    return _summary_from_c_nsto(out)
+
+
+def compute_base_table_blake3_via_verified_abi(
+    table: ArtifactBaseTable,
+    *,
+    lib_path: Optional[str] = None,
+) -> bytes:
+    """Delegate W^X disjointness + canonical base-table BLAKE3 digest to `libnoble_verify_abi`."""
+    bridge = load_verified_abi_bridge(lib_path)
+    _configure_nsto_abi_fns(bridge.lib)
+    slots = table._slots
+    arr_ty = _CBaseTableSlotDesc * len(slots)
+    c_slots = arr_ty()
+    for idx, slot in enumerate(slots):
+        art = slot.artifact
+        c_slots[idx].dep_idx = idx
+        c_slots[idx].entry_count = art.entry_count
+        c_slots[idx].isa_wire_id = art.isa_wire_id
+        c_slots[idx].reserved = 0
+        c_slots[idx].base_addr = slot.base_addr
+        c_slots[idx].code_len = art.code_len
+        c_slots[idx].generation = slot.generation
+        ctypes.memmove(c_slots[idx].artifact_blake3, art.artifact_blake3, 32)
+        ctypes.memmove(c_slots[idx].code_blake3, art.code_blake3, 32)
+    digest_out = (ctypes.c_uint8 * 32)()
+    rc = bridge.lib.noble_compute_base_table_blake3_abi(
+        c_slots if len(slots) > 0 else None,
+        len(slots),
+        ctypes.addressof(digest_out),
+    )
+    if rc != 0:
+        raise NstoError(
+            bridge.status_code(rc),
+            f"libnoble_verify_abi rejected base table digest (status={rc})",
+        )
+    return bytes(digest_out)

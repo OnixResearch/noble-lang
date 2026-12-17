@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import platform
 import struct
 import sys
@@ -201,6 +202,43 @@ class TestCanonicalNpkgConformanceV1Python(unittest.TestCase):
                 )
 
         self.assertEqual(applicable_ran, len(vectors))
+
+    def test_verified_abi_bridge_parity_all_46_vectors(self) -> None:
+        lib_path = os.environ.get("NOBLE_VERIFY_ABI_LIB")
+        if not lib_path or not Path(lib_path).is_file():
+            self.skipTest("NOBLE_VERIFY_ABI_LIB not set")
+        doc = json.loads((SUITE_ROOT / "conformance_vectors.json").read_text(encoding="utf-8"))
+        vectors = doc["vectors"]
+        self.assertEqual(len(vectors), 46)
+        for vec in vectors:
+            vec_id = vec["id"]
+            base_bytes = (SUITE_ROOT / vec["npkg_file"]).read_bytes()
+            npkg_bytes = apply_mutation(base_bytes, vec["mutation"], vec_id)
+            manifest_json = (SUITE_ROOT / vec["manifest_file"]).read_text(encoding="utf-8")
+            target_isa = vec["target_isa"]
+            lookup_sym = vec["post_auth_lookup_symbol"]
+            if vec["expected_accept"]:
+                summary = sdk.verify_npkg_via_verified_abi(
+                    npkg_bytes,
+                    manifest_json=manifest_json,
+                    target_isa=target_isa,
+                    lookup_symbol=lookup_sym,
+                    lib_path=lib_path,
+                )
+                self.assertEqual(summary.trust_level, "authenticated_pinned_code", vec_id)
+                self.assertFalse(summary.lean_proof_replayed, vec_id)
+                self.assertEqual(summary.npkg_blake3, sdk.blake3_256(npkg_bytes), vec_id)
+            else:
+                want_codes = ERROR_CLASS_TO_CODES[vec["expected_error_class"]]
+                with self.assertRaises(sdk.NpkgError, msg=f"{vec_id} ABI must reject") as ctx:
+                    sdk.verify_npkg_via_verified_abi(
+                        npkg_bytes,
+                        manifest_json=manifest_json,
+                        target_isa=target_isa,
+                        lookup_symbol=lookup_sym,
+                        lib_path=lib_path,
+                    )
+                self.assertIn(ctx.exception.code, want_codes, f"{vec_id}: got {ctx.exception.code}")
 
 
 if __name__ == "__main__":
