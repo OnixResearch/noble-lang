@@ -109,6 +109,16 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleAeadStreamingUniversal.lean",
     "NobleFullParserRelocatable.lean",
     "NobleRoPtImmutabilitySem.lean",
+    "LeanExportCicSpec.lean",
+    "NobleAeadStreamingNative.lean",
+    "NobleCtCompositionClosed.lean",
+    "NobleFullParserShippedReloc.lean",
+    "Aarch64Wave50Refinement.lean",
+    "NobleNativeRefineExt2.lean",
+    "NobleScalarLevComplete.lean",
+    "NobleRtlNetlistExtract.lean",
+    "NobleCoreWasmModuleSem.lean",
+    "NobleLapSymbolicRoundtrip.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

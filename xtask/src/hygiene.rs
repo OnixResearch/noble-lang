@@ -194,6 +194,16 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/NobleAeadStreamingUniversal.lean",
     "verification/gpu-lower/proofs/NobleFullParserRelocatable.lean",
     "verification/gpu-lower/proofs/NobleRoPtImmutabilitySem.lean",
+    "verification/gpu-lower/proofs/LeanExportCicSpec.lean",
+    "verification/gpu-lower/proofs/NobleAeadStreamingNative.lean",
+    "verification/gpu-lower/proofs/NobleCtCompositionClosed.lean",
+    "verification/gpu-lower/proofs/NobleFullParserShippedReloc.lean",
+    "verification/gpu-lower/proofs/Aarch64Wave50Refinement.lean",
+    "verification/gpu-lower/proofs/NobleNativeRefineExt2.lean",
+    "verification/gpu-lower/proofs/NobleScalarLevComplete.lean",
+    "verification/gpu-lower/proofs/NobleRtlNetlistExtract.lean",
+    "verification/gpu-lower/proofs/NobleCoreWasmModuleSem.lean",
+    "verification/gpu-lower/proofs/NobleLapSymbolicRoundtrip.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[
