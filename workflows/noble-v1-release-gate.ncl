@@ -148,13 +148,14 @@ in
         python3 - "$SCRATCH/schema-drift.json" "$SCRATCH/cairn-doctor.json" >&2 <<'PY'
 import json, sys
 drift = json.load(open(sys.argv[1]))
-if drift.get("drifted_groups", -1) != 0:
-    raise SystemExit(f"Vein schema drift non-zero: {drift.get('drifted_groups')}")
+report = drift.get("report", drift)
+if report.get("drifted_groups", -1) != 0:
+    raise SystemExit(f"Vein schema drift non-zero: {report.get('drifted_groups')}")
 cairn = json.load(open(sys.argv[2]))
 issues = cairn.get("validation_issue_count", -1)
 if issues != 0:
     raise SystemExit(f"Cairn validation_issue_count non-zero: {issues}")
-print(f"flake_checks_ok vein_drifted_groups=0 cairn_validation_issues=0")
+print(f"flake_checks_ok vein_schemas={report.get('schemas_extracted', 0)} vein_drifted_groups=0 cairn_validation_issues=0")
 PY
         printf 'flake-vein-gate-ok\n'
       "%,
