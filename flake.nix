@@ -3154,6 +3154,32 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-standards-spec-lib = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-standards-spec-lib";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleStandardsSpecLib";
+        receiptName = "lean-tk-standards-spec-lib.log";
+        passBanner = "TRIPLE_KERNEL_STANDARDS_SPEC_LIB_PASS";
+        modules = [
+          {
+            name = "NobleStandardsSpecLib";
+            minDecls = 3500;
+            theorems = [
+              "NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence"
+              "NobleStandardsSpecLib.std_blake3_correspondence"
+              "NobleStandardsSpecLib.std_fips202_sha3_shake256_correspondence"
+              "NobleStandardsSpecLib.std_fips203_mlkem1024_correspondence"
+              "NobleStandardsSpecLib.std_fips204_mldsa87_correspondence"
+              "NobleStandardsSpecLib.std_sp800_208_lms_hss_correspondence"
+              "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence"
+              "NobleStandardsSpecLib.std_rfc9112_http1_correspondence"
+              "NobleStandardsSpecLib.std_rfc1035_dns_correspondence"
+              "NobleStandardsSpecLib.std_rfc8949_cbor_correspondence"
+              "NobleStandardsSpecLib.std_x690_asn1_der_correspondence"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3246,6 +3272,7 @@ ${verifyModuleCalls}
           lean-tk-kernel-fuel-monotonicity
           lean-tk-rewrite-ct-monotonicity
           lean-tk-lifecycle-monotonicity
+          lean-tk-standards-spec-lib
           ;
       };
 

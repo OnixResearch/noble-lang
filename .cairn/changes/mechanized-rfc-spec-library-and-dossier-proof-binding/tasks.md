@@ -1,7 +1,7 @@
 ## Phase 1: Mechanized Standards Spec Library (`NobleStandardsSpecLib.lean`)
 
 - [x] [serial] Author `verification/gpu-lower/proofs/NobleStandardsSpecLib.lean` unifying all 11 shipped crypto & parser RFC/FIPS/SP-800 mathematical specs + official KAT theorems under triple-kernel Lean 4.35 (`nanoda_bin` 8 MiB, `con-ron`, `leanchecker-paranoid`, `0` native axioms). r[RFCSPEC-LIB-01]
-- [ ] [parallel] Wire `NobleStandardsSpecLib.lean` into `flake.nix`, `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES`. r[RFCSPEC-LIB-01]
+- [x] [parallel] Wire `NobleStandardsSpecLib.lean` into `flake.nix`, `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES`. r[RFCSPEC-LIB-01]
 
 ## Phase 2: Dossier Correspondence Theorem Binding
 
