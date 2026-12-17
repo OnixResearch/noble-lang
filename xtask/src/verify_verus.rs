@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 1261;
+pub const MIN_VERIFIED_COUNT: u64 = 1500;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -86,7 +86,7 @@ pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Complete 406-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+/// Complete 503-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
 pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::elf64_loader::read_u16_le",
     "lib::elf64_loader::read_u32_le",
@@ -494,6 +494,103 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::receipt_admit_core::validate_claim_registry_join_pair",
     "lib::receipt_admit_core::validate_proven_bound_non_forgery",
     "lib::receipt_admit_core::validate_spec_verified_join",
+    "lib::blake3_core::Blake3CoreHasher::default",
+    "lib::blake3_core::Blake3CoreHasher::finalize",
+    "lib::blake3_core::Blake3CoreHasher::new",
+    "lib::blake3_core::Blake3CoreHasher::update",
+    "lib::blake3_core::Blake3CoreHasher::update_byte",
+    "lib::blake3_core::Blake3CoreHasher::update_len_prefixed",
+    "lib::blake3_core::Blake3CoreHasher::update_u64_le",
+    "lib::blake3_core::blake3_compress",
+    "lib::blake3_core::blake3_compress_bytes",
+    "lib::blake3_core::blake3_digest_eq",
+    "lib::blake3_core::blake3_g",
+    "lib::blake3_core::blake3_hash_256",
+    "lib::blake3_core::blake3_hash_domain_framed",
+    "lib::blake3_core::blake3_hash_domain_nul_payload",
+    "lib::blake3_core::blake3_hash_domain_pair",
+    "lib::blake3_core::blake3_parent_cv",
+    "lib::blake3_core::blake3_parent_root_bytes",
+    "lib::blake3_core::blake3_permute",
+    "lib::blake3_core::blake3_round",
+    "lib::blake3_core::blake3_words_from_le_bytes",
+    "lib::lean_kernel_arena_core::can_skip_abstract_fvar",
+    "lib::lean_kernel_arena_core::can_skip_instantiate",
+    "lib::lean_kernel_arena_core::check_arena_alloc_capacity",
+    "lib::lean_kernel_arena_core::checked_next_binder_offset",
+    "lib::lean_kernel_arena_core::classify_instantiate_rev_bvar",
+    "lib::lean_kernel_arena_core::compute_expr_meta",
+    "lib::lean_kernel_arena_core::expr_shape_key_eq",
+    "lib::lean_kernel_arena_core::is_expr_closed_for_memo",
+    "lib::lean_kernel_arena_core::lemma_abstract_shift_instantiate1_roundtrip",
+    "lib::lean_kernel_arena_core::lemma_closed_memo_non_aliasing",
+    "lib::lean_kernel_arena_core::lemma_hashcons_append_preserves_injectivity",
+    "lib::lean_kernel_arena_core::lemma_hashcons_id_eq_iff_structural_eq",
+    "lib::lean_kernel_arena_core::lemma_instantiate_reduces_bvar_bound",
+    "lib::lean_kernel_arena_core::lemma_skip_instantiate_preserves_all_bvars",
+    "lib::lean_kernel_arena_core::lookup_hashcons_slot",
+    "lib::lean_kernel_arena_core::memo_key_matches_query",
+    "lib::lean_kernel_arena_core::resolve_layered_expr_slot",
+    "lib::lean_kernel_arena_core::shift_bvar_up_for_abstract",
+    "lib::lean_kernel_ind_core::bytes32_eq",
+    "lib::lean_kernel_ind_core::check_app_typing",
+    "lib::lean_kernel_ind_core::check_const_universe_arity",
+    "lib::lean_kernel_ind_core::check_let_typing",
+    "lib::lean_kernel_ind_core::check_nat_literal_typing",
+    "lib::lean_kernel_ind_core::check_pi_typing",
+    "lib::lean_kernel_ind_core::check_proj_header_typing",
+    "lib::lean_kernel_ind_core::check_proj_prop_field_guard",
+    "lib::lean_kernel_ind_core::check_strictly_positive_step",
+    "lib::lean_kernel_ind_core::check_string_literal_typing",
+    "lib::lean_kernel_ind_core::check_theorem_typing",
+    "lib::lean_kernel_ind_core::classify_permitted_axiom_name",
+    "lib::lean_kernel_ind_core::is_canonical_decimal_nat_bytes",
+    "lib::lean_kernel_ind_core::lemma_negative_arrow_occurrence_rejected",
+    "lib::lean_kernel_ind_core::lemma_unpinned_or_delta_nested_always_rejected",
+    "lib::lean_kernel_ind_core::validate_ctor_telescope_and_metadata",
+    "lib::lean_kernel_ind_core::validate_ind_all_mutual_scc",
+    "lib::lean_kernel_ind_core::validate_rec_telescope_and_elim",
+    "lib::lean_kernel_ind_core::verify_nested_inductive_admission",
+    "lib::lean_kernel_ind_core::verify_permitted_axiom_admission",
+    "lib::lean_kernel_ind_core::verify_pinned_nat_digest",
+    "lib::lean_kernel_ind_core::verify_pinned_nat_op_digest",
+    "lib::lean_kernel_ind_core::verify_pinned_nested_decl_digests",
+    "lib::lean_kernel_ind_core::verify_pinned_string_digest",
+    "lib::lean_kernel_whnf_core::checked_pow_u128",
+    "lib::lean_kernel_whnf_core::choose_delta_unfold_side",
+    "lib::lean_kernel_whnf_core::compute_beta_batch_count",
+    "lib::lean_kernel_whnf_core::compute_rec_reduction_layout",
+    "lib::lean_kernel_whnf_core::eval_pinned_nat_builtin",
+    "lib::lean_kernel_whnf_core::guard_delta_unfold",
+    "lib::lean_kernel_whnf_core::guard_k_like_reduction",
+    "lib::lean_kernel_whnf_core::guard_nat_lit_expand",
+    "lib::lean_kernel_whnf_core::guard_proj_reduction",
+    "lib::lean_kernel_whnf_core::guard_proof_irrelevance",
+    "lib::lean_kernel_whnf_core::guard_quot_reduction",
+    "lib::lean_kernel_whnf_core::guard_struct_eta_def_eq",
+    "lib::lean_kernel_whnf_core::guard_struct_eta_expand",
+    "lib::lean_kernel_whnf_core::guard_zeta_fvar_step",
+    "lib::lean_kernel_whnf_core::lemma_nat_pow_add",
+    "lib::lean_kernel_whnf_core::lemma_nat_pow_square",
+    "lib::lean_kernel_whnf_core::step_def_eq_budget",
+    "lib::lean_kernel_whnf_core::validate_iota_ctor_args",
+    "lib::lean_kernel_whnf_core::verify_def_eq_trace_fuel_bounded",
+    "lib::optb_stmt_core::check_optb_dag_visit_step",
+    "lib::optb_stmt_core::classify_permitted_axiom",
+    "lib::optb_stmt_core::compute_optb_base_decl_frame_digest",
+    "lib::optb_stmt_core::core_residual_assumption_bit",
+    "lib::optb_stmt_core::lemma_optb_topological_rank_implies_no_directed_cycle",
+    "lib::optb_stmt_core::parse_core_residual_assumption",
+    "lib::optb_stmt_core::validate_artifact_byte_binding",
+    "lib::optb_stmt_core::validate_consumer_statement_binding",
+    "lib::optb_stmt_core::validate_dag_axiom_subset",
+    "lib::optb_stmt_core::validate_optb_dag_acyclic",
+    "lib::optb_stmt_core::validate_option_b_theorem_shape",
+    "lib::optb_stmt_core::validate_permitted_axiom_and_pin",
+    "lib::optb_stmt_core::validate_pinned_base_decl_digest",
+    "lib::optb_stmt_core::validate_protected_namespace_membership",
+    "lib::optb_stmt_core::validate_residual_assumption_mask",
+    "lib::optb_stmt_core::verify_optb_base_decl_frame_digest",
 ];
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1686,7 +1783,7 @@ Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/n
   2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
      and recursive boolean #[cfg(...)] Verus-bypass audit.
   3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
-     entire_crate=true, success=true, errors=0, verified>=1261, and all 406 named obligations.
+     entire_crate=true, success=true, errors=0, verified>=1500, and all 503 named obligations.
   4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
   5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
 "
@@ -1744,7 +1841,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 406);
+        assert_eq!(REQUIRED_FUNCS.len(), 503);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));

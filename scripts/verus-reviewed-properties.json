@@ -104,6 +104,78 @@
       "sha256": "b4f9b0bc04fe6581fe4fdc477a99fc0cb6bfb1f8b714a8714e1f54c4bf5bb213",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
+    "lib::blake3_core::BLAKE3_BLOCK_LEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_BLOCK_LEN: usize = 64;",
+      "sha256": "b18b53695478d17bbdc9327f529c9953ce89606f9128d337f2240cd501ed76d9",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_CHUNK_END": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_CHUNK_END: u32 = 1 << 1;",
+      "sha256": "bb3aae0c557dbfc6923718e7bcde98c60998769dfa9c0183f7c12ab98b071007",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_CHUNK_LEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_CHUNK_LEN: usize = 1024;",
+      "sha256": "e119d5967a4384bc05638f19ec72c11944dd8e77c9a64c5fe4d16d1b8688126a",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_CHUNK_START": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_CHUNK_START: u32 = 1 << 0;",
+      "sha256": "475f3e53c7986217217a5b6f76b05411d6f6f6424ed81fac67a0cd6e0d38b67f",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_CV_STACK_CAP": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_CV_STACK_CAP: usize = 54;",
+      "sha256": "06ca96b0743c603d6322db4030ca347da79d080916482b5191f8e74120b0f99f",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_IV": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_IV: [u32; 8] = [ 0x6A09_E667, 0xBB67_AE85, 0x3C6E_F372, 0xA54F_F53A, 0x510E_527F, 0x9B05_688C, 0x1F83_D9AB, 0x5BE0_CD19, ];",
+      "sha256": "9a51c783fdfdd75f2d1f420765ab15619ece80ae8fcfd4c24fe6d65128ef1f3f",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_OUT_LEN": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_OUT_LEN: usize = 32;",
+      "sha256": "dfaf2d075f5e444b18efd63cc7d4e4bf9d34ee0d94fe8f420c4ee0405ed95934",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_PARENT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_PARENT: u32 = 1 << 2;",
+      "sha256": "fee20d5135ede6901bd6f028c0e26a7aa67897e17c8095942c1374ac3055549b",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::BLAKE3_ROOT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const BLAKE3_ROOT: u32 = 1 << 3;",
+      "sha256": "011bb911e5a0adcdadc9fa7bd9702d76e68226daad951c5c8fe1b63b088f3104",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
     "lib::ca_fs::CAFS_BLOCK_SIZE": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -550,6 +622,238 @@
       "sha256": "1ee3e2df1ed9865813f083b305e87d12ece04577ad04d531046e7b31d49bc2a2",
       "source": "crates/noble-pcc-elf-core/src/extent_math.rs"
     },
+    "lib::lean_kernel_ind_core::PINNED_AXIOM_CLASSICAL_CHOICE_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_AXIOM_CLASSICAL_CHOICE_DIGEST: [u8; 32] = [ 0x33, 0xf8, 0x56, 0x06, 0xa1, 0x92, 0x82, 0x4c, 0xba, 0x6f, 0xbd, 0xe9, 0x75, 0xf0, 0xd5, 0x3a, 0x9f, 0x46, 0x41, 0xe5, 0x13, 0x31, 0xfe, 0x90, 0xd8, 0x0f, 0xb2, 0xfd, 0x37, 0xb6, 0x5b, 0x52, ];",
+      "sha256": "fd579f01493b3f8eb69ffb6ddaef3de488e6f9341e3b7d4d21e022801875c96a",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_AXIOM_PROPEXT_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_AXIOM_PROPEXT_DIGEST: [u8; 32] = [ 0x05, 0x8e, 0xd4, 0x2b, 0xc1, 0xc2, 0x43, 0x99, 0x45, 0x69, 0x7c, 0xae, 0xd0, 0xa1, 0xd8, 0x05, 0x85, 0x77, 0x1f, 0x64, 0xff, 0xaf, 0x84, 0xe9, 0x3b, 0x7e, 0x97, 0x1f, 0xf3, 0x34, 0xf9, 0x7a, ];",
+      "sha256": "f97e4986f1cad7b0a0858cda26e21e356237d4b763a8482d25267036e84ff744",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_AXIOM_QUOT_SOUND_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_AXIOM_QUOT_SOUND_DIGEST: [u8; 32] = [ 0xa6, 0x1d, 0x69, 0x83, 0x3b, 0xaf, 0x16, 0x30, 0x8c, 0xb4, 0x65, 0x5d, 0x5e, 0xe1, 0xab, 0x26, 0x3f, 0xfe, 0x73, 0xbd, 0x63, 0xf8, 0x50, 0xf5, 0xf3, 0x29, 0xe7, 0xb9, 0x40, 0xdd, 0xd6, 0x51, ];",
+      "sha256": "d1435fb8f5ffd50902f86d08a8217e27fe3a63b6f339cf884339cb3aa94b1c28",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_ADD_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_ADD_DIGEST: [u8; 32] = [ 0x50, 0x89, 0x2b, 0xd3, 0x69, 0x44, 0x6b, 0xe7, 0xeb, 0xf6, 0x9b, 0x0b, 0xfa, 0x4f, 0x8c, 0xbc, 0xab, 0xa5, 0x3f, 0x2c, 0xf0, 0xc9, 0x12, 0xf5, 0x45, 0x84, 0x38, 0x7d, 0x2d, 0x50, 0xc5, 0xbd, ];",
+      "sha256": "fe31570f2aa5e1d610b190fc9e8a396be91bdcaf0c253dce066ff0a91fd02df1",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_BEQ_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_BEQ_DIGEST: [u8; 32] = [ 0x49, 0xbc, 0x06, 0xa4, 0xca, 0x04, 0x8d, 0x8e, 0x8d, 0x52, 0x37, 0x43, 0x62, 0x25, 0x94, 0xa1, 0x60, 0x27, 0xa1, 0x02, 0xf9, 0xbb, 0x8d, 0x8a, 0x88, 0x48, 0x3f, 0x02, 0x66, 0xa0, 0xd1, 0x3f, ];",
+      "sha256": "0c2e8068e73b30824cfb2b8eb243c0813a802936d2f0bdc09f9ee57b90c5b0d1",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_BLE_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_BLE_DIGEST: [u8; 32] = [ 0x1a, 0x10, 0x54, 0xe9, 0x2e, 0x03, 0xa2, 0x7d, 0x85, 0x05, 0xf7, 0x09, 0x7b, 0xb2, 0xaf, 0x11, 0x2b, 0x6a, 0x44, 0xc4, 0x5d, 0xe2, 0x96, 0x88, 0xd5, 0x56, 0x64, 0xbb, 0x66, 0xf6, 0x2d, 0x6c, ];",
+      "sha256": "562bb0b205b8d2c46567a3fb178babe37ee3b2d806e72630c5c9997b60f89d5d",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_DIGEST: [u8; 32] = [ 0x6d, 0x89, 0xb8, 0x85, 0xa6, 0xae, 0x3c, 0x9b, 0x7f, 0x63, 0x53, 0xf2, 0x6f, 0xfa, 0x67, 0xf6, 0x0b, 0xdb, 0xa5, 0xa3, 0xca, 0xcd, 0x84, 0x0d, 0x24, 0x6e, 0xbf, 0xa4, 0x2b, 0x61, 0xda, 0x57, ];",
+      "sha256": "40de1d7179d7c29c2bb106f54d8d9b0bdaef72f6e59eb7763080087d6a634ee0",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_DIV_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_DIV_DIGEST: [u8; 32] = [ 0xb4, 0xa1, 0xd0, 0xfd, 0x5f, 0x38, 0xd4, 0xcc, 0x3d, 0x4c, 0x36, 0x6b, 0x2c, 0xa1, 0xa2, 0xd5, 0x1c, 0xdf, 0x67, 0x96, 0x77, 0xe4, 0x91, 0x91, 0x18, 0x30, 0x8b, 0xf2, 0xbf, 0x23, 0x1a, 0xd6, ];",
+      "sha256": "4fbd4374e71154a5c44bd7a0651f7d10718a771c99a65e8f9012d56c0dab0c59",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_MOD_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_MOD_DIGEST: [u8; 32] = [ 0xf5, 0x40, 0xb1, 0x8d, 0x3b, 0xaa, 0xb7, 0xee, 0x3a, 0x06, 0x42, 0x48, 0x2d, 0x4d, 0xd7, 0x1a, 0xf2, 0x0e, 0x30, 0xcc, 0x2b, 0x07, 0x29, 0x66, 0xde, 0x8d, 0xbd, 0x8d, 0xc8, 0x88, 0x38, 0x0e, ];",
+      "sha256": "e62ed76d7666bb5c57210004d3c608156923273d9e7becba070faacd56b1d1fb",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_MUL_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_MUL_DIGEST: [u8; 32] = [ 0xba, 0x41, 0xd3, 0x1c, 0x81, 0x4c, 0x16, 0x77, 0x29, 0xd4, 0xa7, 0xfc, 0x06, 0xf9, 0x05, 0x29, 0xaf, 0xab, 0x70, 0x07, 0x46, 0x28, 0x71, 0xe0, 0xb5, 0x4b, 0xa0, 0x77, 0x4e, 0x1d, 0xc0, 0x7d, ];",
+      "sha256": "781e64192b84c66106e5fd10f5b9d57403700e99538cab3f34fc3c0ebfc6873e",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_POW_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_POW_DIGEST: [u8; 32] = [ 0x89, 0x41, 0xbf, 0xbc, 0x5d, 0x82, 0xb8, 0x8e, 0x81, 0xa6, 0x05, 0x9f, 0xf3, 0x17, 0xc9, 0xfd, 0x3f, 0xeb, 0xe7, 0x02, 0x7b, 0x71, 0x41, 0xc2, 0x17, 0x8b, 0x96, 0xe3, 0x4e, 0x46, 0x17, 0x73, ];",
+      "sha256": "02878e07fbec6757d9ae78b9c952b5f20f659cf6a32d874256c095d55ba04d27",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_NAT_SUB_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_NAT_SUB_DIGEST: [u8; 32] = [ 0x1f, 0xfe, 0xc8, 0x6f, 0x3e, 0x94, 0xab, 0xa1, 0xf4, 0x7d, 0x17, 0x7b, 0xff, 0xe2, 0xe6, 0x4e, 0xf4, 0x7c, 0xc6, 0x91, 0xfc, 0xa3, 0x2e, 0x58, 0xb5, 0x94, 0x76, 0xb5, 0xcd, 0xa4, 0x1b, 0x66, ];",
+      "sha256": "0d30b66b58a8c6c9fab6f1988c55f908f8bf0cbb83d1bba52623b98deb8937a3",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_LEAN435_STRING_DIGEST": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_LEAN435_STRING_DIGEST: [u8; 32] = [ 0xff, 0x93, 0x9c, 0xd7, 0x49, 0xf3, 0x2c, 0x89, 0xe0, 0x78, 0xbb, 0xc8, 0x2d, 0x1a, 0x52, 0x5f, 0x75, 0x56, 0x68, 0x57, 0x63, 0xc8, 0x27, 0x9a, 0x9c, 0xcf, 0xbf, 0x74, 0x06, 0x69, 0x5b, 0xa6, ];",
+      "sha256": "ce715a51e61aef91f4547379d8dd1524dbcbaa3195f871f429576d3508abb41f",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_ATOM_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_ATOM_DETAIL: [u8; 32] = [ 0xb3, 0xac, 0x19, 0xfd, 0x98, 0x75, 0x6a, 0xdd, 0x6b, 0x44, 0xe1, 0xe4, 0xf2, 0xb2, 0x53, 0x3a, 0xb6, 0x6a, 0xde, 0x1c, 0xeb, 0x5f, 0x49, 0x8f, 0x3f, 0xed, 0x71, 0x89, 0xb8, 0x18, 0x88, 0xa1, ];",
+      "sha256": "0308e692568572945de9f0f43b8d1ca68ccd360762d7962d0ef69916f4ec5298",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_ATOM_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_ATOM_MERKLE: [u8; 32] = [ 0x21, 0x28, 0x55, 0x14, 0xb1, 0x37, 0x21, 0x91, 0x3f, 0x49, 0x28, 0x45, 0x9c, 0x9e, 0x2f, 0x34, 0x00, 0xb7, 0x61, 0xd8, 0xdb, 0xd4, 0x9c, 0x12, 0xfb, 0xaa, 0x43, 0xfa, 0x2b, 0x78, 0xb2, 0x6e, ];",
+      "sha256": "b6fe415143779f0ecc59505a53707368f3bd9a17afab88b5a0c0d536a8dabad9",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_IDENT_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_IDENT_DETAIL: [u8; 32] = [ 0xc0, 0x53, 0x56, 0x6d, 0x96, 0xb4, 0xa5, 0x76, 0x99, 0x16, 0x23, 0xb8, 0xc6, 0xe2, 0xda, 0xd1, 0x00, 0xeb, 0x6f, 0x0a, 0x1d, 0xf7, 0xa3, 0x61, 0xb8, 0xb6, 0x9f, 0xe5, 0x4f, 0xaf, 0x79, 0x9c, ];",
+      "sha256": "e91feb69f9c287e0ee4f829aae2d68988b019952a3beea5db8407c9bff2fdac5",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_IDENT_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_IDENT_MERKLE: [u8; 32] = [ 0xcd, 0xc5, 0x1d, 0xb1, 0xcd, 0x53, 0x7f, 0x99, 0x73, 0xdf, 0xf3, 0x5e, 0x20, 0x4f, 0x56, 0x9b, 0xe7, 0x39, 0xd6, 0x28, 0x63, 0x5f, 0x09, 0x78, 0xf5, 0x20, 0x62, 0x6f, 0xe2, 0x02, 0x26, 0x9f, ];",
+      "sha256": "92ad6a1a68e5007f0b9791d4c6bf5f3da50c10b6879353647e359d561ab3b1d3",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_MISSING_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_MISSING_DETAIL: [u8; 32] = [ 0xb9, 0xcc, 0x87, 0x3a, 0x15, 0xf3, 0x4e, 0xa9, 0x28, 0x78, 0x8c, 0xa4, 0xf7, 0x42, 0xe5, 0x1b, 0x89, 0xe7, 0x88, 0xb3, 0x1f, 0x5d, 0x84, 0x58, 0xc7, 0x74, 0x23, 0x60, 0xb5, 0xf7, 0x7a, 0xa6, ];",
+      "sha256": "4357d0c2eee248b6adfcf17017f0f7f2d7088a90830c0d7fe621ec9cf6679c51",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_MISSING_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_MISSING_MERKLE: [u8; 32] = [ 0xdf, 0xf9, 0xf8, 0x46, 0xf1, 0xf0, 0x14, 0x4c, 0x4b, 0x12, 0xdf, 0x1d, 0x75, 0xa2, 0x8b, 0x35, 0x79, 0x42, 0xcd, 0x8f, 0x35, 0x6a, 0x74, 0x68, 0x65, 0x41, 0x6e, 0x6b, 0x6c, 0xa4, 0xb5, 0x44, ];",
+      "sha256": "64daabc3ef985f75539bd530f0bfe30579b5b5708a7969fa4352b6f405a37b73",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_NODE_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_NODE_DETAIL: [u8; 32] = [ 0x02, 0x69, 0x4a, 0xcb, 0x56, 0xd0, 0x01, 0xdb, 0x57, 0x66, 0xb1, 0xec, 0x7b, 0x44, 0x34, 0xe3, 0xf2, 0x2a, 0x48, 0x68, 0x91, 0x2b, 0x39, 0x68, 0x33, 0xe8, 0x02, 0x7b, 0x5d, 0xcd, 0xfa, 0x46, ];",
+      "sha256": "3d6652409b6b79df45910769c34277227a75352bb65997b0a14142b55caec7ff",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_NODE_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_NODE_MERKLE: [u8; 32] = [ 0xfa, 0xfe, 0x74, 0xdf, 0x15, 0x9d, 0x17, 0x9b, 0x93, 0x95, 0x0a, 0xd7, 0xee, 0xe3, 0xd3, 0x84, 0xc1, 0xb6, 0x92, 0x78, 0xe3, 0xc6, 0x69, 0x97, 0x6a, 0xe2, 0x1a, 0x7c, 0x03, 0x46, 0x1f, 0xbf, ];",
+      "sha256": "b068bdaaa219130353fb8d8fd6bd31c0274907f529a11f47530c02ee51f5dda6",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_REC1_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_REC1_DETAIL: [u8; 32] = [ 0x59, 0x66, 0x69, 0x68, 0xe2, 0x83, 0x0b, 0xb5, 0x27, 0xd2, 0x05, 0x6a, 0xff, 0x40, 0x2d, 0xef, 0x52, 0xf8, 0x83, 0x25, 0x3b, 0x90, 0xb8, 0x1e, 0x4e, 0x7c, 0x35, 0x84, 0xcc, 0x20, 0x45, 0xa7, ];",
+      "sha256": "1d72def7301d7d50cacde1da6dbaa50fafb273f238ba13a69a9f317aeeafed46",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_REC1_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_REC1_MERKLE: [u8; 32] = [ 0x16, 0x7a, 0x45, 0x7e, 0x1e, 0x1e, 0xba, 0xbe, 0x0e, 0x19, 0x4d, 0x0d, 0x6e, 0xcd, 0xd1, 0x09, 0xac, 0xdc, 0xc2, 0x15, 0x3d, 0x2b, 0xdb, 0x2f, 0xa9, 0x71, 0x78, 0x65, 0x65, 0x73, 0x08, 0x59, ];",
+      "sha256": "d8f39c2e12730f31592fb3ecc855253321786b28fa98d23f2c41fabd757c7c4d",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_REC2_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_REC2_DETAIL: [u8; 32] = [ 0x21, 0x6f, 0x4b, 0xe7, 0x83, 0x6e, 0x54, 0x1b, 0xdd, 0xba, 0xfd, 0x1d, 0x96, 0x98, 0xd3, 0x35, 0xaf, 0xdf, 0xa2, 0x4d, 0xc9, 0x41, 0xe8, 0x57, 0xec, 0x09, 0x61, 0xd0, 0x73, 0x7d, 0x7a, 0xfd, ];",
+      "sha256": "371d4e4fcb69a1fe824813940279d26016519a2c9e975f452c10fe5ed8e0819c",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_REC2_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_REC2_MERKLE: [u8; 32] = [ 0x5f, 0xa5, 0x48, 0x34, 0xc9, 0x35, 0x51, 0xac, 0x9d, 0xc7, 0x2b, 0x5e, 0x44, 0x95, 0xfa, 0x25, 0xe2, 0x4a, 0xbf, 0xb4, 0x27, 0x87, 0x27, 0xd4, 0x4c, 0x91, 0x8b, 0x86, 0x87, 0x73, 0xc0, 0x2c, ];",
+      "sha256": "ff5f35be7d12949260aa5b0a40c1f87139a7e8002fe1fae0c1fa5559c9346ec1",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_REC_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_REC_DETAIL: [u8; 32] = [ 0x05, 0xc1, 0xa3, 0xcd, 0xfb, 0xab, 0x3e, 0x93, 0xd0, 0x99, 0x0d, 0xc4, 0xc2, 0xf8, 0x4f, 0x24, 0x9c, 0xca, 0x19, 0x07, 0xa6, 0x16, 0x36, 0xdd, 0x43, 0xa0, 0x5a, 0xa4, 0xfa, 0x63, 0x6f, 0xb5, ];",
+      "sha256": "a38d09c76eda8c8baf2346f5b36ef8089ab426dc256a6a699e4c3f77c4437767",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_REC_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_REC_MERKLE: [u8; 32] = [ 0xd1, 0xff, 0xf1, 0xbb, 0x4e, 0x73, 0x56, 0xb9, 0x45, 0x75, 0xc4, 0xa0, 0xbc, 0xed, 0xed, 0xbb, 0x84, 0x7c, 0xff, 0xba, 0x4b, 0xe4, 0xf7, 0x62, 0xeb, 0x28, 0xee, 0xd6, 0xfe, 0x65, 0xea, 0xbe, ];",
+      "sha256": "702f3587d6327e57637f33c7750e0b58aea14a52bf6b63b1f5415a7f11cee505",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_SYNTAX_DETAIL": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_SYNTAX_DETAIL: [u8; 32] = [ 0xf0, 0x28, 0xcf, 0x80, 0xc2, 0x59, 0x35, 0x82, 0xe1, 0xce, 0x36, 0xd6, 0x08, 0x87, 0xb0, 0x8a, 0xdd, 0x9d, 0x73, 0x75, 0x38, 0xc4, 0xc0, 0xfe, 0x77, 0x3e, 0x9e, 0xc6, 0xcd, 0x2f, 0x76, 0x50, ];",
+      "sha256": "2aa3933fb35277a4e5e87a09b2303aa78256d9e2244de43925eb6d7eef3b33ee",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::PINNED_NESTED_SYNTAX_MERKLE": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const PINNED_NESTED_SYNTAX_MERKLE: [u8; 32] = [ 0xdf, 0x08, 0xf2, 0x3b, 0x1d, 0x5b, 0x7c, 0x72, 0xac, 0xa8, 0x8e, 0x53, 0x53, 0x29, 0x62, 0x98, 0x00, 0xee, 0xb3, 0x57, 0x29, 0x92, 0x64, 0x2c, 0xa4, 0x3b, 0xc9, 0x44, 0x86, 0x75, 0xbe, 0x8a, ];",
+      "sha256": "cfffa4da4add080ee22618b4f6f4f337552575a47246ad3a4badcd759b80d6a6",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
     "lib::mesh_proto::MESH_HEADER_BYTES": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_verify)]"
@@ -841,6 +1145,116 @@
       "declaration": "pub const NSSA_TAG_NODE_STORE_WORLD_V2: u8 = 0x57;",
       "sha256": "4cc43fadbd17fa8c36c7f333f9e9a37c76b4d6278bda5b0abc833e33535f3e9b",
       "source": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs"
+    },
+    "lib::optb_stmt_core::AXIOM_CLASSICAL_CHOICE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const AXIOM_CLASSICAL_CHOICE_BYTES: [u8; 16] = [ 67u8, 108u8, 97u8, 115u8, 115u8, 105u8, 99u8, 97u8, 108u8, 46u8, 99u8, 104u8, 111u8, 105u8, 99u8, 101u8, ];",
+      "sha256": "46689f69437c2bb80119aa44b888b0cbfd90c2e269cb4727a69e661ceacb6cd2",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::AXIOM_PROPEXT_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const AXIOM_PROPEXT_BYTES: [u8; 7] = [112u8, 114u8, 111u8, 112u8, 101u8, 120u8, 116u8];",
+      "sha256": "de648964bc23c66418849dd081807238ba7d59762ab45b8924d44d194cc35173",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::AXIOM_QUOT_SOUND_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const AXIOM_QUOT_SOUND_BYTES: [u8; 10] = [ 81u8, 117u8, 111u8, 116u8, 46u8, 115u8, 111u8, 117u8, 110u8, 100u8, ];",
+      "sha256": "da0f816f8b922e574d212a3c5871004f5864acf13884e8dc7dd09dae2fa31207",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::OPTB_BASE_DECL_DIGEST_DOMAIN": {
+      "attributes": [],
+      "declaration": "pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = \"noble-pcc-optb-base-decl/v1\";",
+      "sha256": "a113f8d52f439e384977f3909f6d1db5b1b1c2f225b801c10edc507adadd479d",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::OPTB_BASE_DECL_DIGEST_DOMAIN_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_BASE_DECL_DIGEST_DOMAIN_BYTES: [u8; 27] = [ 110u8, 111u8, 98u8, 108u8, 101u8, 45u8, 112u8, 99u8, 99u8, 45u8, 111u8, 112u8, 116u8, 98u8, 45u8, 98u8, 97u8, 115u8, 101u8, 45u8, 100u8, 101u8, 99u8, 108u8, 47u8, 118u8, 49u8, ];",
+      "sha256": "62dbc21ca226011be185e531ee99ee202cda39a28fdfbe7c19c3cdfc39cf58c6",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::OPTB_MAX_DAG_DECL_DEPTH": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_MAX_DAG_DECL_DEPTH: usize = 2048;",
+      "sha256": "0c282c442f215cc1b6e0230c47a027243200e1c2290a83297040118300af29db",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::OPTB_PERMITTED_AXIOM_COUNT": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const OPTB_PERMITTED_AXIOM_COUNT: usize = 3;",
+      "sha256": "7792addc3d7eb9d64e65cb4246813c3e262d15a6741fb370ce503be30f1932f1",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_CPU_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_CPU_BYTES: [u8; 20] = [ 112u8, 104u8, 121u8, 115u8, 105u8, 99u8, 97u8, 108u8, 95u8, 99u8, 112u8, 117u8, 95u8, 115u8, 105u8, 108u8, 105u8, 99u8, 111u8, 110u8, ];",
+      "sha256": "15484701a152d3740f6f0ffa58310f81fd888d1b5d77341b0e3e85ed35feeec2",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_FPGA_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_FPGA_BYTES: [u8; 34] = [ 102u8, 112u8, 103u8, 97u8, 95u8, 112u8, 108u8, 97u8, 99u8, 101u8, 95u8, 114u8, 111u8, 117u8, 116u8, 101u8, 95u8, 98u8, 105u8, 116u8, 115u8, 116u8, 114u8, 101u8, 97u8, 109u8, 95u8, 116u8, 111u8, 111u8, 108u8, 105u8, 110u8, 103u8, ];",
+      "sha256": "6f161c5755cda95a68ef7c31bc6fd7474ba5b5b3bf835b8e54e39434256d2eb5",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_HOST_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_HOST_BYTES: [u8; 29] = [ 104u8, 111u8, 115u8, 116u8, 95u8, 108u8, 105u8, 110u8, 117u8, 120u8, 95u8, 107u8, 101u8, 114u8, 110u8, 101u8, 108u8, 95u8, 97u8, 110u8, 100u8, 95u8, 115u8, 97u8, 110u8, 100u8, 98u8, 111u8, 120u8, ];",
+      "sha256": "5b84a6e8763b7852550bd80f0dd309c3bdfe8ee08003bbfd675e0798e31acfaa",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_PVH_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_PVH_BYTES: [u8; 27] = [ 112u8, 118u8, 104u8, 95u8, 108u8, 111u8, 97u8, 100u8, 101u8, 114u8, 95u8, 97u8, 110u8, 100u8, 95u8, 109u8, 109u8, 117u8, 95u8, 104u8, 97u8, 114u8, 100u8, 119u8, 97u8, 114u8, 101u8, ];",
+      "sha256": "d32efeedba92d70066a6b690ad23fea7c966a83568f4560f6565b94930625ede",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_SIDE_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_SIDE_BYTES: [u8; 32] = [ 109u8, 105u8, 99u8, 114u8, 111u8, 97u8, 114u8, 99u8, 104u8, 105u8, 116u8, 101u8, 99u8, 116u8, 117u8, 114u8, 97u8, 108u8, 95u8, 115u8, 105u8, 100u8, 101u8, 95u8, 99u8, 104u8, 97u8, 110u8, 110u8, 101u8, 108u8, 115u8, ];",
+      "sha256": "bf1878652f25061522ff24bd978114e983cca29168da7761bd3ec963b790154e",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_VERIFIER_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_VERIFIER_BYTES: [u8; 33] = [ 112u8, 105u8, 110u8, 110u8, 101u8, 100u8, 95u8, 101u8, 120u8, 116u8, 101u8, 114u8, 110u8, 97u8, 108u8, 95u8, 118u8, 101u8, 114u8, 105u8, 102u8, 105u8, 101u8, 114u8, 95u8, 98u8, 105u8, 110u8, 97u8, 114u8, 105u8, 101u8, 115u8, ];",
+      "sha256": "88a26adf036556b3c9fc223464c70c05e9496b3cc7dd05bfd7674620e3679444",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::RESID_WASM_BYTES": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "declaration": "pub const RESID_WASM_BYTES: [u8; 30] = [ 104u8, 111u8, 115u8, 116u8, 95u8, 119u8, 97u8, 115u8, 109u8, 95u8, 106u8, 105u8, 116u8, 95u8, 111u8, 117u8, 116u8, 115u8, 105u8, 100u8, 101u8, 95u8, 108u8, 101u8, 97u8, 110u8, 95u8, 116u8, 99u8, 98u8, ];",
+      "sha256": "33e86ab57d5ff6493c0f71430e376aa046b300b661256f215e91353873502a8d",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
     "lib::pqc_lms_core::D_INTR": {
       "attributes": [
@@ -1998,6 +2412,276 @@
       "sha256": "6a1b6e3f2d50c72adbad7b7e09b4d5bc4ec7ded6a3ef791baa4536648884eafb",
       "signature": "pub fn validate_stack_bound_against_evidence( input: &StackBoundEvidenceInput, ) -> Result<(), ReceiptBoundCoreError>",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::default": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5597b5b9c7c14817cdc1a3fac8e3112e09d839fb1f7f30f7ac05680982e18bcb",
+      "signature": "fn default() -> Self",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::finalize": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c47f86440444ef7cebfb5d8b7ad29d8794a25800b419315568bf7751873085ed",
+      "signature": "pub fn finalize(&self) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::new": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1d72b17f7f23da33d20217020379cc6aade2b196ae0756bc5d76aa60520f8423",
+      "signature": "pub const fn new() -> Self",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::update": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec( ensures spec_hasher_wf(*old(self)) ==> spec_hasher_wf(*final(self)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e736a2c4003170d84e4b1f8286cecf2c5f028f59f92b41be67d326e9282ece41",
+      "signature": "pub fn update(&mut self, input: &[u8])",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::update_byte": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec( ensures spec_hasher_wf(*old(self)) ==> spec_hasher_wf(*final(self)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d63f22cc3d0923156a2dc7a4aad630636d89847ffd6309eca8e7dd80acf6d40d",
+      "signature": "pub fn update_byte(&mut self, b: u8)",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::update_len_prefixed": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec( ensures spec_hasher_wf(*old(self)) ==> spec_hasher_wf(*final(self)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b24f11017b86e3d105015858a46fd75442bd14d78c68149ac99073b0c813c251",
+      "signature": "pub fn update_len_prefixed(&mut self, bytes: &[u8])",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::Blake3CoreHasher::update_u64_le": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec( ensures spec_hasher_wf(*old(self)) ==> spec_hasher_wf(*final(self)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0b494155e861943a5465b26f0e51f3335bec85a8e53a1074e7a8132cb8fbbe98",
+      "signature": "pub fn update_u64_le(&mut self, v: u64)",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_compress": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_blake3_compress(*chaining_value, *block_words, counter, block_len, flags), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6b161bfa82214f7b770f3b3111ac3deea212d73c614559d71fad115c7d58ad46",
+      "signature": "pub fn blake3_compress( chaining_value: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: u32, flags: u32, ) -> [u32; 16]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_compress_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures forall|i: int| 0 <= i < 16 ==> { let w = (#[trigger] spec_blake3_compress(*chaining_value, *block_words, counter, block_len, flags)[i]); let le = spec_u32_to_le4(w); res@[i * 4] == le[0] && res@[i * 4 + 1] == le[1] && res@[i * 4 + 2] == le[2] && res@[i * 4 + 3] == le[3] }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e024ac63e9ff941a2fcbe768138d4d5e38e379fdcb556e73bd04b2ed654bac19",
+      "signature": "pub fn blake3_compress_bytes( chaining_value: &[u32; 8], block_words: &[u32; 16], counter: u64, block_len: u32, flags: u32, ) -> [u8; 64]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_digest_eq": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_digest_eq(a@, b@), ))]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9440d17995ea5e65f713ed3a3c7ead139f95b7754ad2caacc19fcc36be065eca",
+      "signature": "pub fn blake3_digest_eq(a: &[u8; 32], b: &[u8; 32]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_g": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_blake3_g(va, vb, vc, vd, mx, my), ))]",
+        "#[inline]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7467853573d55fd66dc25f82ea7b5e91b194380cd4864351ae5dd7aa6fe5d59e",
+      "signature": "pub fn blake3_g(va: u32, vb: u32, vc: u32, vd: u32, mx: u32, my: u32) -> (u32, u32, u32, u32)",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_hash_256": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "53e0be7156434eb88e5853e0a7bc0c4667d7aed64b39e440c4bc5d817da880f3",
+      "signature": "pub fn blake3_hash_256(data: &[u8]) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_hash_domain_framed": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4d4675437979e75dece402d84ee075ea311fcbca99f2671466309e854c57d83b",
+      "signature": "pub fn blake3_hash_domain_framed(domain: &[u8], payload: &[u8]) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_hash_domain_nul_payload": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "7fe82995413f64a2c7d01e15b2293053f90541cfc774eec70404d212b1c939e4",
+      "signature": "pub fn blake3_hash_domain_nul_payload(domain: &[u8], payload: &[u8]) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_hash_domain_pair": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a3494550540e191a3e3f11da14a43fa3630eba9e203da124f70458fd722bc8c2",
+      "signature": "pub fn blake3_hash_domain_pair(domain: &[u8], first: &[u8], second: &[u8]) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_parent_cv": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_parent_cv(left_child_cv, right_child_cv, key_words, flags), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d681e827e182840fa307785cd37c7579cf6bfed0fe8adc99dc350420767f497f",
+      "signature": "pub fn blake3_parent_cv( left_child_cv: [u32; 8], right_child_cv: [u32; 8], key_words: [u32; 8], flags: u32, ) -> [u32; 8]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_parent_root_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a63774ff5676ca655e62c2a8297a0ee3353a2f932ce1e26750b0ab4a41e3b3af",
+      "signature": "pub fn blake3_parent_root_bytes( left_child_cv: [u32; 8], right_child_cv: [u32; 8], key_words: [u32; 8], flags: u32, ) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_permute": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_blake3_permute(m), ))]",
+        "#[inline]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "16969a23d6018d424dd58bf8b55adb7de5a66a519537bdae2ec38aa7ab54ab5e",
+      "signature": "pub fn blake3_permute(m: [u32; 16]) -> [u32; 16]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_round": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_blake3_round(state, *m), ))]",
+        "#[inline]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b55dbb8cbf4472fe1807e39f56ce99528e14fb7a3ee1558cbe4d9e68358e43b9",
+      "signature": "pub fn blake3_round(state: [u32; 16], m: &[u32; 16]) -> [u32; 16]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::blake3_words_from_le_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures forall|i: int| 0 <= i < 16 ==> (#[trigger] res@[i]) == spec_u32_from_le4( bytes@[i * 4], bytes@[i * 4 + 1], bytes@[i * 4 + 2], bytes@[i * 4 + 3], ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9729ef680bdceb0438e3d6c17d8ec033637e30e28bdfeb1cb80e53297c68175a",
+      "signature": "pub fn blake3_words_from_le_bytes(bytes: &[u8; 64]) -> [u32; 16]",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
     },
     "lib::boot_attest_core::attestation_satisfies_release_gate": {
       "attributes": [
@@ -3873,6 +4557,564 @@
       "signature": "pub fn validate_canonical_intervals(ranges: &[HalfOpenInterval]) -> Result<u64, IntervalCoreError>",
       "source": "crates/noble-pcc-elf-core/src/interval_math.rs"
     },
+    "lib::lean_kernel_arena_core::can_skip_abstract_fvar": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> (!has_fvar && loose_bvar_range <= offset), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5f79a4dd04b2716c5275d8889d5735b0b71a2a977d1e579f0e3bb536f2e67af5",
+      "signature": "pub const fn can_skip_abstract_fvar( has_fvar: bool, loose_bvar_range: u32, offset: u32, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::can_skip_instantiate": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> (subst_len == 0usize || loose_bvar_range <= offset), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "aecc0ae04b035d98bc75506fba66b98e118a2925be63194d4f60ff84a70fd5aa",
+      "signature": "pub const fn can_skip_instantiate( loose_bvar_range: u32, offset: u32, subst_len: usize, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::check_arena_alloc_capacity": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(id) => delta_len < max_delta_nodes && (base_len as int) + (delta_len as int) <= (u32::MAX as int) && (id as int) == (base_len as int) + (delta_len as int) && (id as int) >= (base_len as int), Err(ArenaCoreError::ArenaCapacityExceeded) => delta_len >= max_delta_nodes, Err(ArenaCoreError::ArenaIdOverflow) => delta_len < max_delta_nodes && (base_len as int) + (delta_len as int) > (u32::MAX as int), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "bd86639b8976d64a3a565196fd73e84ebda700b24056e1c8f9376c8b2a4e663f",
+      "signature": "pub fn check_arena_alloc_capacity( base_len: usize, delta_len: usize, max_delta_nodes: usize, ) -> Result<u32, ArenaCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::checked_next_binder_offset": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(next) => (offset as int) < (u32::MAX as int) && (next as int) == (offset as int) + 1, Err(ArenaCoreError::BinderOffsetOverflow) => offset == u32::MAX, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "4c7f0f96df45de7a638394cb19aa4ec6758bf54b74c40978878f471d718c4536",
+      "signature": "pub const fn checked_next_binder_offset(offset: u32) -> Result<u32, ArenaCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::classify_instantiate_rev_bvar": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(SubstBVarAction::KeepBound) => (subst_len as int) <= (u32::MAX as int) && (offset as int) + (subst_len as int) <= (u32::MAX as int) && idx < offset, Ok(SubstBVarAction::ReplaceWithSubst { subst_pos }) => (subst_len as int) <= (u32::MAX as int) && (offset as int) + (subst_len as int) <= (u32::MAX as int) && (offset as int) <= (idx as int) && (idx as int) < (offset as int) + (subst_len as int) && subst_pos < subst_len && (subst_pos as int) == (subst_len as int) - 1 - ((idx as int) - (offset as int)), Ok(SubstBVarAction::ShiftDown { new_idx }) => (subst_len as int) <= (u32::MAX as int) && (offset as int) + (subst_len as int) <= (u32::MAX as int) && (idx as int) >= (offset as int) + (subst_len as int) && (new_idx as int) == (idx as int) - (subst_len as int) && new_idx >= offset, Err(ArenaCoreError::SubstLenOverflow) => (subst_len as int) > (u32::MAX as int) || (offset as int) + (subst_len as int) > (u32::MAX as int), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "addc28ee9416db3cfb8e22f99c270cc834e063bc78438e2f3fc08c519ffac58b",
+      "signature": "pub fn classify_instantiate_rev_bvar( idx: u32, offset: u32, subst_len: usize, ) -> Result<SubstBVarAction, ArenaCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::compute_expr_meta": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(meta) => (kind == ExprNodeKind::BVar ==> bvar_idx < u32::MAX) && meta == spec_expr_meta(kind, bvar_idx, child1, child2, child3), Err(ArenaCoreError::BVarIndexOverflow) => kind == ExprNodeKind::BVar && bvar_idx == u32::MAX, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0c9a8f0ef5fefde8e530ad817760ed0164f4554ead740309dc7b4e8312360ad1",
+      "signature": "pub fn compute_expr_meta( kind: ExprNodeKind, bvar_idx: u32, child1: ExprMeta, child2: ExprMeta, child3: ExprMeta, ) -> Result<ExprMeta, ArenaCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::expr_shape_key_eq": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_expr_key_eq(k1, k2), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b95553b7a0152dff8f61e271592677d4d161c1f44fa9094e25d6ed1b34319d77",
+      "signature": "pub fn expr_shape_key_eq(k1: ExprShapeKey, k2: ExprShapeKey) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::is_expr_closed_for_memo": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_is_closed_expr(loose_bvar_range, has_fvar), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "170dbcf9b905356599431c48509763106153712646649a83c065d6d3876af661",
+      "signature": "pub const fn is_expr_closed_for_memo(loose_bvar_range: u32, has_fvar: bool) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lemma_abstract_shift_instantiate1_roundtrip": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "idx < offset ==> idx < offset, idx >= offset ==> { let shifted: int = (idx as int) + 1; shifted >= (offset as int) + 1 && shifted - 1 == (idx as int) },"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "(idx as int) < (u32::MAX as int), (offset as int) < (u32::MAX as int),"
+      ],
+      "sha256": "2db019085b025302d2cf08aeccb994254c3be909035776434676dfe6ecab0a10",
+      "signature": "pub proof fn lemma_abstract_shift_instantiate1_roundtrip(idx: u32, offset: u32)",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lemma_closed_memo_non_aliasing": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(query_lbr > 0u32 || query_has_fvar) ==> !spec_memo_key_transparent_match( entry, query, query_lbr, query_has_fvar, allow_base_overlay, base_env_epoch, ), entry.univ_context_hash != query.univ_context_hash ==> !spec_memo_key_transparent_match( entry, query, query_lbr, query_has_fvar, allow_base_overlay, base_env_epoch, ), entry.kind != query.kind ==> !spec_memo_key_transparent_match( entry, query, query_lbr, query_has_fvar, allow_base_overlay, base_env_epoch, ), (!allow_base_overlay && entry.env_epoch != query.env_epoch) ==> !spec_memo_key_transparent_match( entry, query, query_lbr, query_has_fvar, allow_base_overlay, base_env_epoch, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ca7b3f95a15270b54ed1335d260b9e6250ef40555fdfe30f2dd926f2ae3e02da",
+      "signature": "pub proof fn lemma_closed_memo_non_aliasing( entry: ClosedTermCacheKey, query: ClosedTermCacheKey, query_lbr: u32, query_has_fvar: bool, allow_base_overlay: bool, base_env_epoch: u64, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lemma_hashcons_append_preserves_injectivity": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "spec_hashcons_injective(base_keys, delta_keys.push(new_key)),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_hashcons_injective(base_keys, delta_keys), forall|k: int| #![trigger spec_layered_key_get(base_keys, delta_keys, k)] 0 <= k < base_keys.len() + delta_keys.len() ==> !spec_expr_key_eq(spec_layered_key_get(base_keys, delta_keys, k), new_key),"
+      ],
+      "sha256": "d52e63213487796659ec5cb693e4b395c24965a7e8beb1db3821b54ed88c2c81",
+      "signature": "pub proof fn lemma_hashcons_append_preserves_injectivity( base_keys: Seq<ExprShapeKey>, delta_keys: Seq<ExprShapeKey>, new_key: ExprShapeKey, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lemma_hashcons_id_eq_iff_structural_eq": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "(id1 == id2) <==> spec_expr_key_eq( spec_layered_key_get(base_keys, delta_keys, id1), spec_layered_key_get(base_keys, delta_keys, id2), ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_hashcons_injective(base_keys, delta_keys), 0 <= id1 < base_keys.len() + delta_keys.len(), 0 <= id2 < base_keys.len() + delta_keys.len(),"
+      ],
+      "sha256": "83255af4cda5b098eefd265bbf02cdb55a9a4e4bad03290a3302bf1a625af615",
+      "signature": "pub proof fn lemma_hashcons_id_eq_iff_structural_eq( base_keys: Seq<ExprShapeKey>, delta_keys: Seq<ExprShapeKey>, id1: int, id2: int, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lemma_instantiate_reduces_bvar_bound": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "idx < offset || (offset <= idx && idx < offset + n),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "0 <= offset, 0 <= n, 0 <= idx < bound_before, bound_before <= offset + n,"
+      ],
+      "sha256": "2115b4728ab83f2373c3510cd09df3ba0a88d56d28e223bd0627b6ad4966dfb3",
+      "signature": "pub proof fn lemma_instantiate_reduces_bvar_bound( idx: int, offset: int, n: int, bound_before: int, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lemma_skip_instantiate_preserves_all_bvars": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "idx < offset,"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "loose_bvar_range <= offset, idx < loose_bvar_range,"
+      ],
+      "sha256": "8840b4964b3f1f259a3c871311e119e5c883686b79017d865340e72040214a72",
+      "signature": "pub proof fn lemma_skip_instantiate_preserves_all_bvars( loose_bvar_range: u32, offset: u32, idx: u32, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::lookup_hashcons_slot": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_hashcons_injective(base_keys@, delta_keys@), base_keys@.len() + delta_keys@.len() <= (u32::MAX as int), ensures match res { Some(id) => (id as int) < base_keys@.len() + delta_keys@.len() && spec_expr_key_eq(spec_layered_key_get(base_keys@, delta_keys@, id as int), key) && (forall|other: int| #![trigger spec_layered_key_get(base_keys@, delta_keys@, other)] 0 <= other < base_keys@.len() + delta_keys@.len() && other != (id as int) ==> !spec_expr_key_eq( spec_layered_key_get(base_keys@, delta_keys@, other), key, )), None => forall|k: int| #![trigger spec_layered_key_get(base_keys@, delta_keys@, k)] 0 <= k < base_keys@.len() + delta_keys@.len() ==> !spec_expr_key_eq(spec_layered_key_get(base_keys@, delta_keys@, k), key), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a6a6ef10583db655258e4140bb155f628a3c1e56c9b30028f280e7b23ee0e2a4",
+      "signature": "pub fn lookup_hashcons_slot( base_keys: &[ExprShapeKey], delta_keys: &[ExprShapeKey], key: ExprShapeKey, ) -> Option<u32>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::memo_key_matches_query": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_memo_key_transparent_match( entry, query, query_loose_bvar_range, query_has_fvar, allow_base_overlay, base_env_epoch, ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "309f38ba22c393f5612e438af66f3fbc0486385a287dc54914384c76a844ec42",
+      "signature": "pub fn memo_key_matches_query( entry: ClosedTermCacheKey, query: ClosedTermCacheKey, query_loose_bvar_range: u32, query_has_fvar: bool, allow_base_overlay: bool, base_env_epoch: u64, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::resolve_layered_expr_slot": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(ArenaSlotLocation::Base(i)) => (id as int) < (base_len as int) && (i as int) == (id as int) && i < base_len, Ok(ArenaSlotLocation::Delta(i)) => (id as int) >= (base_len as int) && (id as int) < (base_len as int) + (delta_len as int) && (i as int) == (id as int) - (base_len as int) && i < delta_len, Err(ArenaCoreError::ExprIdOutOfBounds) => (id as int) >= (base_len as int) + (delta_len as int), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "dec8c772a8917eecf21ad2d782dc6b3b4a5c14178d429f0d700837a5f32325aa",
+      "signature": "pub fn resolve_layered_expr_slot( id: u32, base_len: usize, delta_len: usize, ) -> Result<ArenaSlotLocation, ArenaCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::shift_bvar_up_for_abstract": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(new_idx) => (idx < offset && new_idx == idx) || (idx >= offset && (idx as int) < (u32::MAX as int) && (new_idx as int) == (idx as int) + 1), Err(ArenaCoreError::BVarIndexOverflow) => idx >= offset && idx == u32::MAX, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "cea175a0c587d5e6ed29ca31b9a49c71efd3792932737e3f67b15ce8975f3701",
+      "signature": "pub const fn shift_bvar_up_for_abstract( idx: u32, offset: u32, ) -> Result<u32, ArenaCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_ind_core::bytes32_eq": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_bytes32_eq(a@, b@), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f25ba28a85e668579c2291436801d2e477250bf9b9baa0f9207d679814cafe66",
+      "signature": "pub fn bytes32_eq(a: &[u8; 32], b: &[u8; 32]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_app_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (head_ty_is_forall && (!check_mode || arg_ty_def_eq_dom)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "96d45f639f26132b45ada9b48179b1a323159819dda91ab8595e843d5704ec03",
+      "signature": "pub const fn check_app_typing( head_ty_is_forall: bool, check_mode: bool, arg_ty_def_eq_dom: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_const_universe_arity": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (expected_level_params == actual_us), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ccb83a8f8b31ad70c87a604b67fbf83b53692ef1af35a0616517f822164d6a4f",
+      "signature": "pub const fn check_const_universe_arity( expected_level_params: usize, actual_us: usize, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_let_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (!check_mode || (ty_is_sort && val_ty_def_eq_ty)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b8ce27e1b68f4e6c55ad1515822e0743a95b1c64085e16a09de460ee1eaadd53",
+      "signature": "pub const fn check_let_typing( check_mode: bool, ty_is_sort: bool, val_ty_def_eq_ty: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_nat_literal_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (spec_is_canonical_dec_nat(lit_bytes@) && nat_decl_present && nat_is_pinned), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "c091f5e6c039478221fb26e04e38a5b20172e7f9b476cf334d077b9d0f7ef98a",
+      "signature": "pub fn check_nat_literal_typing( lit_bytes: &[u8], nat_decl_present: bool, nat_is_pinned: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_pi_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (dom_is_sort && cod_is_sort), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "63dd97d695daa63c6604a9a021cc6a3f5738ebbb3e6939ffcc4b764d21feac42",
+      "signature": "pub const fn check_pi_typing(dom_is_sort: bool, cod_is_sort: bool) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_proj_header_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( inp.ind_matches_type_name && spec_is_valid_struct_proj_target( inp.is_rec, inp.num_indices, inp.ctors_len, inp.all_len, inp.num_nested, ) && (inp.ty_args_len as u64) == inp.num_params && inp.proj_idx < inp.num_fields && inp.ind_us_len == inp.ctor_lps_len ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "03f3020bf5b1e5963f3fe8defa55bdf99b7ec417003f00d5ff39c1a4666fc44c",
+      "signature": "pub fn check_proj_header_typing(inp: ProjTypingInput) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_proj_prop_field_guard": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (!struct_is_prop || field_is_prop), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d043f86fc985a4c9d597e1b87384830efe93f59ddc019b7be914c21f4f376782",
+      "signature": "pub const fn check_proj_prop_field_guard( struct_is_prop: bool, field_is_prop: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_strictly_positive_step": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_strict_pos_step_ok(occ), match res { Ok(is_positive_step) => is_positive_step <==> !matches!(occ, StrictPosOccurrence::NoIndMention), Err(IndCoreError::NonStrictlyPositive) => !spec_strict_pos_step_ok(occ), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2028aaa7ed247d31f95d75aafa7e4d7d78038639f414368331c88f93d0450ab1",
+      "signature": "pub fn check_strictly_positive_step(occ: StrictPosOccurrence) -> Result<bool, IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_string_literal_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (str_decl_present && str_is_pinned), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8341b5ebd10ced88bcb7794596d8fd703672808ab3cd77a33dbe1cfa46a16bc6",
+      "signature": "pub const fn check_string_literal_typing( str_decl_present: bool, str_is_pinned: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::check_theorem_typing": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (ty_is_sort && ty_sort_is_strict_prop && val_ty_def_eq_ty), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d03be4254fd7bb3301cdaee335d9e2d164a27ba8213e502f00d17872e865aa8c",
+      "signature": "pub const fn check_theorem_typing( ty_is_sort: bool, ty_sort_is_strict_prop: bool, val_ty_def_eq_ty: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::classify_permitted_axiom_name": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_permitted_axiom_kind(name_bytes@), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "760dfbb827953edb29696609be6ffc8e47b0f32f1b269cccb4b669416fa87855",
+      "signature": "pub fn classify_permitted_axiom_name(name_bytes: &[u8]) -> Option<PermittedAxiomKind>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::is_canonical_decimal_nat_bytes": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> spec_is_canonical_dec_nat(bytes@), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9ffdc10f12cda8163212066fadf4af707a7c699d9e47fb22d3783e0944f133b0",
+      "signature": "pub fn is_canonical_decimal_nat_bytes(bytes: &[u8]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::lemma_negative_arrow_occurrence_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_strict_pos_step_ok(StrictPosOccurrence::ForallArrow { dom_mentions_ind: true, }),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "17fcd2370427f8462fc1b9b0d998591bdcffdca99d4fcd27f487debe2fc591e4",
+      "signature": "pub proof fn lemma_negative_arrow_occurrence_rejected()",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::lemma_unpinned_or_delta_nested_always_rejected": {
+      "attributes": [],
+      "decreases": [],
+      "ensures": [
+        "!spec_nested_admission_ok( num_nested, is_rec, is_delta_decl, decl_is_pinned_nested, parent_is_pinned_nested, ),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "num_nested != 0u64, is_delta_decl || !is_rec || !decl_is_pinned_nested || !parent_is_pinned_nested,"
+      ],
+      "sha256": "9ec9efaccc7d722f2f20b1b4aeb4c74ad4e933fb707b4a7f95fdc37d31bc886b",
+      "signature": "pub proof fn lemma_unpinned_or_delta_nested_always_rejected( num_nested: u64, is_rec: bool, is_delta_decl: bool, decl_is_pinned_nested: bool, parent_is_pinned_nested: bool, )",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::validate_ctor_telescope_and_metadata": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok((nf, is_pinned_nested)) => !has_value_expr && spec_nested_admission_ok( num_nested, ind_is_rec, is_delta_decl, ctor_pinned_nested, ind_pinned_nested, ) && (is_pinned_nested <==> num_nested != 0u64) && (cidx as int) < ind_ctors@.len() && ind_ctors@[cidx as int] == ctor_name && ctor_num_params == ind_num_params && spec_u32_seq_eq(ctor_lps@, ind_lps@) && (nf as int) == (ctor_num_fields as int) && nf <= max_depth, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5e71d2dcd62a576ae5e3ff5898ce7991e1dab9e3138223ccfa046d547687298d",
+      "signature": "pub fn validate_ctor_telescope_and_metadata( has_value_expr: bool, ctor_name: u32, cidx: u64, ctor_num_params: u64, ctor_num_fields: u64, ctor_lps: &[u32], ind_num_params: u64, ind_ctors: &[u32], ind_lps: &[u32], ind_is_rec: bool, max_depth: usize, num_nested: u64, is_delta_decl: bool, ctor_pinned_nested: bool, ind_pinned_nested: bool, ) -> Result<(usize, bool), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::validate_ind_all_mutual_scc": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( !has_value_expr && spec_nested_admission_ok( num_nested, is_rec, is_delta_decl, is_pinned_nested, is_pinned_nested, ) && all@.len() > 0 && spec_mem_u32(all@, self_name) && spec_all_distinct_u32(all@) ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b4ecc01fc269e432bb19d70c07acebbf17e46adab9d8850b18473d9cc03cc9f5",
+      "signature": "pub fn validate_ind_all_mutual_scc( self_name: u32, all: &[u32], has_value_expr: bool, num_nested: u64, is_rec: bool, is_delta_decl: bool, is_pinned_nested: bool, ) -> Result<(), IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::validate_rec_telescope_and_elim": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(RecElimMode::LargeElimParam) => !inp.has_value_expr && inp.all_len > 0usize && inp.num_params == inp.ind_num_params && inp.num_indices == inp.ind_num_indices && (inp.num_motives as int) == (inp.all_len as int) && inp.num_minors == inp.total_minors && inp.rules_len == inp.target_ctors_len && inp.can_large_elim && spec_u32_tail_eq(rec_lps@, ind_lps@) && (!inp.k_flag || (inp.ind_is_prop && inp.all_len == 1usize && (inp.target_ctors_len == 0usize || (inp.target_ctors_len == 1usize && inp.k_single_ctor_zero_fields)))), Ok(RecElimMode::PropOnly) => !inp.has_value_expr && inp.all_len > 0usize && inp.num_params == inp.ind_num_params && inp.num_indices == inp.ind_num_indices && (inp.num_motives as int) == (inp.all_len as int) && inp.num_minors == inp.total_minors && inp.rules_len == inp.target_ctors_len && spec_u32_seq_eq(rec_lps@, ind_lps@) && (!inp.k_flag || (inp.ind_is_prop && inp.all_len == 1usize && (inp.target_ctors_len == 0usize || (inp.target_ctors_len == 1usize && inp.k_single_ctor_zero_fields)))), Err(IndCoreError::IllegalPropElim) => rec_lps@.len() == ind_lps@.len() + 1 && !inp.can_large_elim, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a4762265e0e8f3e8704b105e6be7e2476adbeef62e1fc6cf530035f3ba1b8810",
+      "signature": "pub fn validate_rec_telescope_and_elim( inp: RecTelescopeInput, rec_lps: &[u32], ind_lps: &[u32], ) -> Result<RecElimMode, IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::verify_nested_inductive_admission": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_nested_admission_ok( num_nested, is_rec, is_delta_decl, decl_is_pinned_nested, parent_is_pinned_nested, ), match res { Ok(is_pinned_nested_path) => is_pinned_nested_path <==> (num_nested != 0u64), Err(IndCoreError::InvalidInd) => num_nested != 0u64 && !is_delta_decl && !is_rec, Err(IndCoreError::UnpinnedNestedInductive) => num_nested != 0u64 && (is_delta_decl || !decl_is_pinned_nested || !parent_is_pinned_nested), Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d26284b821078d6f395cebae0a66ae7e544937a2c8888aaf6641ccc823d71420",
+      "signature": "pub const fn verify_nested_inductive_admission( num_nested: u64, is_rec: bool, is_delta_decl: bool, decl_is_pinned_nested: bool, parent_is_pinned_nested: bool, ) -> Result<bool, IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::verify_permitted_axiom_admission": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(kind) => spec_permitted_axiom_kind(name_bytes@) == Some(kind) && spec_bytes32_eq(actual_digest@, spec_permitted_axiom_digest(kind)), Err(IndCoreError::ForbiddenAxiom) => spec_permitted_axiom_kind(name_bytes@).is_none(), Err(IndCoreError::ForgedAxiomDigest) => match spec_permitted_axiom_kind(name_bytes@) { Some(k) => !spec_bytes32_eq(actual_digest@, spec_permitted_axiom_digest(k)), None => false, }, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a4f42c35815f80f6ba64c934cbe13ec31a50d4d059d9b223221a28d1f771de74",
+      "signature": "pub fn verify_permitted_axiom_admission( name_bytes: &[u8], actual_digest: &[u8; 32], ) -> Result<PermittedAxiomKind, IndCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::verify_pinned_nat_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> (structural_ok && spec_bytes32_eq(actual_digest@, PINNED_LEAN435_NAT_DIGEST@)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "2c38296efa8a1ed19df0e43eb963af8c96e2f78a185dc4014c732f830763c2bf",
+      "signature": "pub fn verify_pinned_nat_digest(structural_ok: bool, actual_digest: &[u8; 32]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::verify_pinned_nat_op_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures !nat_pinned ==> !res, op_idx >= 8u8 ==> !res, res ==> nat_pinned && op_idx < 8u8, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "44d30cb84b50cb393a3ac296c9d2d65e9f8f60b58a335b73525ab796de635983",
+      "signature": "pub fn verify_pinned_nat_op_digest( op_idx: u8, nat_pinned: bool, actual_digest: &[u8; 32], ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::verify_pinned_nested_decl_digests": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> ( spec_bytes32_eq(actual_merkle@, spec_pinned_nested_merkle(kind)) && spec_bytes32_eq(actual_detail@, spec_pinned_nested_detail(kind)) ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ab107e28d6e2a2e5b02dd566c0970bb48346127edad00e33bd787d755603a443",
+      "signature": "pub fn verify_pinned_nested_decl_digests( kind: PinnedNestedDeclKind, actual_merkle: &[u8; 32], actual_detail: &[u8; 32], ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::verify_pinned_string_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> (structural_ok && spec_bytes32_eq(actual_digest@, PINNED_LEAN435_STRING_DIGEST@)), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a49fe1ed17f93b877aa141104c1654763d73df1dfa4c4f24a7ddec854e887ba7",
+      "signature": "pub fn verify_pinned_string_digest(structural_ok: bool, actual_digest: &[u8; 32]) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
     "lib::lean_kernel_level_core::check_depth_bound": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> depth <= max_depth, depth > max_depth ==> res == Err(LeanKernelLevelError::DepthExceeded), ))]"
@@ -4151,6 +5393,257 @@
       "sha256": "2f1713fdaa8f0b3b46c029f09783d6ede0a054f5410b6834285c8a5a67295aae",
       "signature": "pub fn validate_level_dag_wf( base_nodes: &[LevelNode], delta_nodes: &[LevelNode], ) -> Result<(), LeanKernelLevelError>",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::checked_pow_u128": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some(v) => (v as nat) == spec_nat_pow(base as nat, exp as nat), None => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "6a000b6834c508f050cac9d9bf77579fa1670902eff2fd219ae862f6f9e89bfa",
+      "signature": "pub fn checked_pow_u128(base: u128, exp: u32) -> Option<u128>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::choose_delta_unfold_side": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match (left_hint, right_hint) { (Some(lh), Some(rh)) => (spec_hint_geq(lh, rh) && res == DeltaUnfoldSide::UnfoldLeft) || (!spec_hint_geq(lh, rh) && res == DeltaUnfoldSide::UnfoldRight), (Some(_), None) => res == DeltaUnfoldSide::UnfoldLeft, (None, Some(_)) => res == DeltaUnfoldSide::UnfoldRight, (None, None) => res == DeltaUnfoldSide::UnfoldNone, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "df52129385cf81358bd4916041c1fad640395473218f5f0520c4eaee91c169e1",
+      "signature": "pub fn choose_delta_unfold_side( left_hint: Option<CoreReducibilityHint>, right_hint: Option<CoreReducibilityHint>, ) -> DeltaUnfoldSide",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::compute_beta_batch_count": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <= lam_chain_len, res <= arg_count, (lam_chain_len > 0usize && arg_count > 0usize) ==> res >= 1usize, (lam_chain_len <= arg_count ==> res == lam_chain_len), (arg_count < lam_chain_len ==> res == arg_count), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "16fd7cb51839684b477d1eb89a9e9fa99f39975c7c72bced0dda6f0cc85d610e",
+      "signature": "pub const fn compute_beta_batch_count(lam_chain_len: usize, arg_count: usize) -> usize",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::compute_rec_reduction_layout": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(Some(lay)) => actual_us == expected_lps && (num_params as int) <= (lay.pm_end as int) && (lay.pm_end as int) == (num_params as int) + (num_motives as int) + (num_minors as int) && (lay.major_idx as int) == (lay.pm_end as int) + (num_indices as int) && lay.major_idx < args_len && (lay.tail_start as int) == (lay.major_idx as int) + 1 && lay.tail_start <= args_len, Ok(None) => actual_us == expected_lps, Err(WhnfCoreError::UniverseArityMismatch) => actual_us != expected_lps, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9ba69c5efa99b2c9c0ee87ce1dd850f9cd61641de150168e24cedba5e7746aa5",
+      "signature": "pub fn compute_rec_reduction_layout( num_params: u64, num_motives: u64, num_minors: u64, num_indices: u64, args_len: usize, expected_lps: usize, actual_us: usize, ) -> Result<Option<RecReductionLayout>, WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::eval_pinned_nat_builtin": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures spec_nat_op_sound(op, nat_and_op_pinned, a, b, res), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "91569c371c1175cab91287f9cf851b6c9250e8fee59bed2e4cdb7e38345f5793",
+      "signature": "pub fn eval_pinned_nat_builtin( op: CoreNatBuiltinOp, nat_and_op_pinned: bool, a: u128, b: u128, ) -> NatBuiltinOutcome",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_delta_unfold": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(true) => is_def_kind && has_value && expected_lps == actual_us, Ok(false) => !is_def_kind || (expected_lps == actual_us && !has_value), Err(WhnfCoreError::UniverseArityMismatch) => is_def_kind && expected_lps != actual_us, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9004b19fdb3333e0c525faa439004e4ced62f5082024f034ddae562e2dadaeec",
+      "signature": "pub const fn guard_delta_unfold( is_def_kind: bool, has_value: bool, expected_lps: usize, actual_us: usize, ) -> Result<bool, WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_k_like_reduction": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> ( k_flag && rules_len == 1usize && rule0_nfields == 0u64 && all_len == 1usize && ind_name_matches_all0 && ctor_lp_arity_matches && ctor_ty_def_eq_major_ty ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "890f619ec7104f31e5b0a62990a3bd66140ec7157f9079f93922f4cef8dfe04b",
+      "signature": "pub const fn guard_k_like_reduction( k_flag: bool, rules_len: usize, rule0_nfields: u64, all_len: usize, ind_name_matches_all0: bool, ctor_lp_arity_matches: bool, ctor_ty_def_eq_major_ty: bool, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_nat_lit_expand": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(true) => is_canonical_decimal && is_pinned_nat, Ok(false) => is_canonical_decimal && !is_pinned_nat, Err(WhnfCoreError::InvalidNatLit) => !is_canonical_decimal, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "075be6dc92400567487547548f7dd6d4db428d9c10f4c55ec5a0709d53f1212c",
+      "signature": "pub const fn guard_nat_lit_expand( is_canonical_decimal: bool, is_pinned_nat: bool, ) -> Result<bool, WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_proj_reduction": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some(field_pos) => ctor_induct == proj_type_name && proj_idx < num_fields && (field_pos as int) == (num_params as int) + (proj_idx as int) && field_pos < ctor_args_len, None => ctor_induct != proj_type_name || proj_idx >= num_fields || (num_params as int) + (proj_idx as int) >= (ctor_args_len as int), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b8abbe1de90bbde43dd9040bff310ac19ed4071f1f2bc7b9d4824fc136ae5281",
+      "signature": "pub fn guard_proj_reduction( ctor_induct: u32, proj_type_name: u32, proj_idx: u64, num_params: u64, num_fields: u64, ctor_args_len: usize, ) -> Option<usize>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_proof_irrelevance": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_level_dag_wf(base_levels@, delta_levels@), ensures match res { Ok(ProofIrrelDecision::ApplyRequireTypesEq) => !lhs_is_sort_or_pi && !rhs_is_sort_or_pi && (sort_level as int) < spec_layered_len(base_levels@, delta_levels@) && (forall|env: spec_fn(u32) -> nat| #![trigger spec_eval_level(base_levels@, delta_levels@, sort_level as int, env)] spec_eval_level(base_levels@, delta_levels@, sort_level as int, env) == 0nat), Ok(ProofIrrelDecision::NotApplicable) => true, Err(WhnfCoreError::FuelExhausted) => true, Err(_) => false, }, ((sort_level as int) < spec_layered_len(base_levels@, delta_levels@) && spec_layered_get(base_levels@, delta_levels@, sort_level as int).kind == LevelNodeKind::Param) ==> res != Ok(ProofIrrelDecision::ApplyRequireTypesEq), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9b4e58443154ead078167ef03ef5648343b7e476ed739759b32b1d7042d16624",
+      "signature": "pub fn guard_proof_irrelevance( base_levels: &[LevelNode], delta_levels: &[LevelNode], lhs_is_sort_or_pi: bool, rhs_is_sort_or_pi: bool, sort_level: u32, level_fuel: u32, ) -> Result<ProofIrrelDecision, WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_quot_reduction": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some(lay) => major_is_quot_ctor && major_args_len == 3usize && lay.f_idx == 3usize && lay.f_idx < args_len && lay.major_idx < args_len && lay.tail_start == lay.major_idx + 1usize && lay.tail_start <= args_len && ((qkind == CoreQuotKind::Lift && lay.major_idx == 5usize) || (qkind == CoreQuotKind::Ind && lay.major_idx == 4usize)), None => qkind == CoreQuotKind::Type || qkind == CoreQuotKind::Ctor || !major_is_quot_ctor || major_args_len != 3usize || (qkind == CoreQuotKind::Lift && args_len <= 5usize) || (qkind == CoreQuotKind::Ind && args_len <= 4usize), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "786823a1108478ce0bbedbd82ebaa9f5eeca2aa436b2f1e5e7e2b3e6acbd978a",
+      "signature": "pub fn guard_quot_reduction( qkind: CoreQuotKind, args_len: usize, major_is_quot_ctor: bool, major_args_len: usize, ) -> Option<QuotReductionLayout>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_struct_eta_def_eq": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some(p) => is_struct_target && types_def_eq && (p as int) == (num_params as int) && (num_params as int) + (num_fields as int) == (ctor_args_len as int), None => !is_struct_target || !types_def_eq || (num_params as int) + (num_fields as int) != (ctor_args_len as int), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "caccb67c9c4a2d6efacd76a334c99617e62d228a8fe009d883b67d5c6f95d2a7",
+      "signature": "pub fn guard_struct_eta_def_eq( is_struct_target: bool, ctor_args_len: usize, num_params: u64, num_fields: u64, types_def_eq: bool, ) -> Option<usize>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_struct_eta_expand": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> ( is_struct_target && !major_is_prop && ty_ind_matches && (ty_args_len as u64) == num_params ), major_is_prop ==> !res, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9c61e3b9ce475cc48d5912cfd320790b74e3294737b62183c3460717e53d5fed",
+      "signature": "pub const fn guard_struct_eta_expand( is_struct_target: bool, major_is_prop: bool, ty_ind_matches: bool, ty_args_len: usize, num_params: u64, ) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::guard_zeta_fvar_step": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res <==> has_local_val, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5e3014db790e8c72021669cf501154116477745d1bebfba6e6c448737b0832db",
+      "signature": "pub const fn guard_zeta_fvar_step(has_local_val: bool) -> bool",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::lemma_nat_pow_add": {
+      "attributes": [],
+      "decreases": [
+        "a,"
+      ],
+      "ensures": [
+        "spec_nat_pow(base, a + b) == spec_nat_pow(base, a) * spec_nat_pow(base, b),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "b2273296e43d8c1c22e5948336b2ffeeda0b8f09760d46a23c29348e4b541ff8",
+      "signature": "pub proof fn lemma_nat_pow_add(base: nat, a: nat, b: nat)",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::lemma_nat_pow_square": {
+      "attributes": [],
+      "decreases": [
+        "k,"
+      ],
+      "ensures": [
+        "spec_nat_pow(base, 2nat * k) == spec_nat_pow(base * base, k),"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a49e1a43db6c1a85125d64e350384914e28bfe8a5353180679771620d15447e4",
+      "signature": "pub proof fn lemma_nat_pow_square(base: nat, k: nat)",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::step_def_eq_budget": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(next_steps) => depth <= max_depth && steps < max_steps && (next_steps as int) == (steps as int) + 1, Err(WhnfCoreError::DepthExceeded) => depth > max_depth, Err(WhnfCoreError::FuelExhausted) => depth <= max_depth && steps >= max_steps, Err(_) => false, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1a05c4e639766d439531b2fb5439acd274c96a8d1863f47af942ed27dd714279",
+      "signature": "pub const fn step_def_eq_budget( steps: u64, max_steps: u64, depth: usize, max_depth: usize, ) -> Result<u64, WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::validate_iota_ctor_args": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Some((start, end)) => (start as int) == (num_params as int) && (end as int) == (num_params as int) + (rule_nfields as int) && start <= end && end == major_args_len, None => (num_params as int) + (rule_nfields as int) != (major_args_len as int), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "865afa106779678e8fdb0ca2c73d95c1b7efec97f0ac134a86cebc3b246e53fb",
+      "signature": "pub fn validate_iota_ctor_args( num_params: u64, rule_nfields: u64, major_args_len: usize, ) -> Option<(usize, usize)>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::verify_def_eq_trace_fuel_bounded": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => requires spec_level_dag_wf(base_levels@, delta_levels@), ensures fuel == 0u32 ==> res == Err(WhnfCoreError::FuelExhausted), res == Ok(true) ==> forall|spec_def_eq: spec_fn(u32, u32) -> bool| #![trigger spec_def_eq(lhs, rhs)] (spec_def_eq_is_equivalence(spec_def_eq) && (forall|k: int, cur_l: u32, cur_r: u32| #![trigger steps@[k], spec_step_evidence_sound(spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k])] (idx as int) <= k < steps@.len() ==> spec_step_evidence_sound( spec_def_eq, base_levels@, delta_levels@, cur_l, cur_r, steps@[k], ))) ==> spec_def_eq(lhs, rhs), decreases fuel, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f0ffaa81f2d91ff27ec1bafff9a9b2ea785440de86a8d71641812c32abbc4827",
+      "signature": "pub fn verify_def_eq_trace_fuel_bounded( base_levels: &[LevelNode], delta_levels: &[LevelNode], lhs: u32, rhs: u32, steps: &[DefEqStepEvidence], idx: usize, fuel: u32, ) -> Result<bool, WhnfCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
     },
     "lib::linear_ring::init_linear_ring": {
       "attributes": [
@@ -5178,6 +6671,222 @@
       "sha256": "79c5a8308cf968c88ce4145887af8106bdf28b78629b050e626d06e1d7eb33a9",
       "signature": "pub fn verify_merkle_v2_header_prefix_and_body( raw: &[u8], expected_header: &[u8], ) -> Result<usize, NssaMerkleCoreError>",
       "source": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs"
+    },
+    "lib::optb_stmt_core::check_optb_dag_visit_step": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures (depth >= max_depth) ==> res == Err(OptBStmtCoreError::DagDepthExceeded), (depth < max_depth && state == OptBDagVisitState::Visiting) ==> res == Err(OptBStmtCoreError::DagCycleDetected), (depth < max_depth && state == OptBDagVisitState::Done) ==> res == Ok(OptBDagVisitAction::UseMemoized), (depth < max_depth && state == OptBDagVisitState::Unvisited) ==> res == Ok(OptBDagVisitAction::EnterAndRecurse), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "1d99d3aa1ad7990a8ae35182bad190c8d0edffed876777ad815242ce102ada6e",
+      "signature": "pub const fn check_optb_dag_visit_step( state: OptBDagVisitState, depth: usize, max_depth: usize, ) -> Result<OptBDagVisitAction, OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::classify_permitted_axiom": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_classify_permitted_axiom(name@), res.is_some() <==> spec_is_permitted_axiom(name@), ))]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "d3121e188836e53d53985c04ab5ecde99752b94571b487be88b58aaa32a59840",
+      "signature": "pub fn classify_permitted_axiom(name: &[u8]) -> Option<CorePermittedAxiom>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::compute_optb_base_decl_frame_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "a82e01262388d5bb2475698d09031019dc7ea45be8167c2ca77f9d670a479bbe",
+      "signature": "pub fn compute_optb_base_decl_frame_digest( kind_bytes: &[u8], name_bytes: &[u8], body_digest: &[u8; 32], ) -> [u8; 32]",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::core_residual_assumption_bit": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res != 0u8, res <= 0x40u8, ))]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "8d90d12b04717fec66e56389523d5e9c230d895d3f261d6914a13dfb0026032d",
+      "signature": "pub const fn core_residual_assumption_bit(a: CoreResidualAssumption) -> u8",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::lemma_optb_topological_rank_implies_no_directed_cycle": {
+      "attributes": [],
+      "decreases": [
+        "path.len(),"
+      ],
+      "ensures": [
+        "(ranks[path[0]] as int) < (ranks[path[path.len() - 1]] as int), path[0] != path[path.len() - 1],"
+      ],
+      "invariant": [],
+      "recommends": [],
+      "requires": [
+        "spec_optb_topological_rank_valid(num_nodes, edge_from, edge_to, ranks), spec_optb_directed_path(path, edge_from, edge_to),"
+      ],
+      "sha256": "4eefb0e8dbee3649b405789c2446c8a139ade2644af3d586f2af04aa45f855b7",
+      "signature": "pub proof fn lemma_optb_topological_rank_implies_no_directed_cycle( num_nodes: int, edge_from: Seq<usize>, edge_to: Seq<usize>, ranks: Seq<usize>, path: Seq<int>, )",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::parse_core_residual_assumption": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == spec_parse_residual_assumption(raw@), ))]",
+        "#[must_use]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "62ebe2c5902f804a842b0b5fdcf57d5b704e324ab48b2ed4b4c262371243d3cd",
+      "signature": "pub fn parse_core_residual_assumption(raw: &[u8]) -> Option<CoreResidualAssumption>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_artifact_byte_binding": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> has_matching_artifact_def, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "3ba84e2ceba19d78e2abbd2dfa1a1240b943d4eef11a36f09329fd30f21929c9",
+      "signature": "pub const fn validate_artifact_byte_binding( has_matching_artifact_def: bool, ) -> Result<(), OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_consumer_statement_binding": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> spec_consumer_statement_binding_valid(*input), (input.is_linked && input.prog_binding_mode == CoreProgBindingMode::CompanionProgEq) ==> !res.is_ok(), match res { Ok(v) => v.is_spec_verified == input.has_behavioral_spec && v.requires_caller_def == (input.is_linked && !input.caller_equals_artifact_def) && v.uses_companion_prog_eq == (input.prog_binding_mode == CoreProgBindingMode::CompanionProgEq), Err(_) => !spec_consumer_statement_binding_valid(*input), }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0cf30e0c72e8b5eccdde00dc42b27ead5b6efd77d109818cffcf8e0739af88ff",
+      "signature": "pub fn validate_consumer_statement_binding( input: &CoreStatementBindingInput, ) -> Result<CoreStatementBindingVerdict, OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_dag_axiom_subset": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> ( axiom_is_permitted@.len() == axiom_pin_matched@.len() && (forall|k: int| 0 <= k < axiom_is_permitted@.len() ==> #[trigger] spec_axiom_entry_ok(axiom_is_permitted@, axiom_pin_matched@, k)) ), match res { Ok(count) => count == axiom_is_permitted@.len(), Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "0043f2a5fc0b43348f876b37540d36d7c564ab243493059beffb2a1a9d1d9ff6",
+      "signature": "pub fn validate_dag_axiom_subset( axiom_is_permitted: &[bool], axiom_pin_matched: &[bool], ) -> Result<usize, OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_optb_dag_acyclic": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures final(rank_buf)@.len() == old(rank_buf)@.len(), res.is_ok() ==> spec_optb_topological_rank_valid( num_nodes as int, edge_from@, edge_to@, final(rank_buf)@, ), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "46ff9d326c1a53d9ec40cd8d63b81d3daf04d5a913d7306bc658f3ae1d6cae04",
+      "signature": "pub fn validate_optb_dag_acyclic( num_nodes: usize, edge_from: &[usize], edge_to: &[usize], rank_buf: &mut [usize], ) -> Result<(), OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_option_b_theorem_shape": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (shape == CoreOptionBTheoremShape::StoreWorldLinked), (shape == CoreOptionBTheoremShape::RegAllocLinked) ==> res == Err(OptBStmtCoreError::RegAllocLinkedQuarantined), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "942429b0fd268a6f872b30a0e83742f5a71a3dcd11a6d1b87049b0e0c60dabdc",
+      "signature": "pub const fn validate_option_b_theorem_shape( shape: CoreOptionBTheoremShape, ) -> Result<(), OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_permitted_axiom_and_pin": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (spec_is_permitted_axiom(name@) && has_compiled_pin && crate::blake3_core::spec_digest_eq(actual_digest@, expected_digest@)), !spec_is_permitted_axiom(name@) ==> res == Err(OptBStmtCoreError::ForbiddenAxiom), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "839c4192d8e9a12430c0439d3d7ee6d1872a4601575a5750c9d4e837f7f618af",
+      "signature": "pub fn validate_permitted_axiom_and_pin( name: &[u8], has_compiled_pin: bool, actual_digest: &[u8; 32], expected_digest: &[u8; 32], ) -> Result<CorePermittedAxiom, OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_pinned_base_decl_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures (!present_in_dag && required) ==> res == Err(OptBStmtCoreError::MissingRequiredBaseDecl), (!present_in_dag && !required) ==> res == Ok(false), (present_in_dag && crate::blake3_core::spec_digest_eq(actual_digest@, expected_digest@)) ==> res == Ok(true), (present_in_dag && !crate::blake3_core::spec_digest_eq(actual_digest@, expected_digest@)) ==> res == Err(OptBStmtCoreError::PinnedDigestMismatch), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fb38d249c8f45057297ad573f00c440338c8f3d852d7e262dcaeb41c7df925a1",
+      "signature": "pub fn validate_pinned_base_decl_digest( required: bool, present_in_dag: bool, actual_digest: &[u8; 32], expected_digest: &[u8; 32], ) -> Result<bool, OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_protected_namespace_membership": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (!in_protected_namespace || is_authorized_base), (in_protected_namespace && !is_authorized_base) ==> res == Err(OptBStmtCoreError::UnpinnedProtectedNamespaceDecl), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "f57f0675a6b0064d98400bff6ed5c37854789ca2ccaa5f85aaa39dc499cdd1fa",
+      "signature": "pub const fn validate_protected_namespace_membership( in_protected_namespace: bool, is_authorized_base: bool, ) -> Result<(), OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::validate_residual_assumption_mask": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res.is_ok() <==> (mask != 0u8 && (mask & 0x80u8) == 0u8), (mask == 0u8) ==> res == Err(OptBStmtCoreError::ResidualAssumptionsEmpty), (mask != 0u8 && (mask & 0x80u8) != 0u8) ==> res == Err(OptBStmtCoreError::ResidualAssumptionUnknown), ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "9091e2da96e3dec855803ad879f236b913ed4093a54ca7f1d6496d1170f828b7",
+      "signature": "pub const fn validate_residual_assumption_mask(mask: u8) -> Result<u8, OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::verify_optb_base_decl_frame_digest": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_verify)]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "5e6019681b575ad82590e42046dcb42898e438bc8c4d807b57e48404fc8ffd6b",
+      "signature": "pub fn verify_optb_base_decl_frame_digest( kind_bytes: &[u8], name_bytes: &[u8], body_digest: &[u8; 32], expected_digest: &[u8; 32], ) -> Result<(), OptBStmtCoreError>",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
     "lib::pqc_lms_core::ct_root_eq": {
       "attributes": [
@@ -7399,6 +9108,92 @@
       "sha256": "33fef1008fea2ab35dea31e4f32920d398de5b45f3c9687a9fc0dbab60726d71",
       "source": "crates/noble-pcc-elf-core/src/admission_core.rs"
     },
+    "lib::blake3_core::spec_blake3_compress": {
+      "attributes": [
+        "#[verifier::opaque]"
+      ],
+      "definition": "pub open spec fn spec_blake3_compress( cv: [u32; 8], block_words: [u32; 16], counter: u64, block_len: u32, flags: u32, ) -> [u32; 16] { let state0 = [ cv[0], cv[1], cv[2], cv[3], cv[4], cv[5], cv[6], cv[7], BLAKE3_IV[0], BLAKE3_IV[1], BLAKE3_IV[2], BLAKE3_IV[3], counter as u32, (counter >> 32u64) as u32, block_len, flags, ]; let s1 = spec_blake3_round(state0, block_words); let b2 = spec_blake3_permute(block_words); let s2 = spec_blake3_round(s1, b2); let b3 = spec_blake3_permute(b2); let s3 = spec_blake3_round(s2, b3); let b4 = spec_blake3_permute(b3); let s4 = spec_blake3_round(s3, b4); let b5 = spec_blake3_permute(b4); let s5 = spec_blake3_round(s4, b5); let b6 = spec_blake3_permute(b5); let s6 = spec_blake3_round(s5, b6); let b7 = spec_blake3_permute(b6); let s = spec_blake3_round(s6, b7); [ s[0] ^ s[8], s[1] ^ s[9], s[2] ^ s[10], s[3] ^ s[11], s[4] ^ s[12], s[5] ^ s[13], s[6] ^ s[14], s[7] ^ s[15], s[8] ^ cv[0], s[9] ^ cv[1], s[10] ^ cv[2], s[11] ^ cv[3], s[12] ^ cv[4], s[13] ^ cv[5], s[14] ^ cv[6], s[15] ^ cv[7], ] }",
+      "sha256": "d3ade0c07ac23571f3d08c7dc864e23bf9418600ccada657eec9123f0e07c20b",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_blake3_g": {
+      "attributes": [
+        "#[verifier::opaque]"
+      ],
+      "definition": "pub open spec fn spec_blake3_g( va: u32, vb: u32, vc: u32, vd: u32, mx: u32, my: u32, ) -> (u32, u32, u32, u32) { let a1 = va.wrapping_add(vb).wrapping_add(mx); let d1 = spec_rotr32(vd ^ a1, 16u32); let c1 = vc.wrapping_add(d1); let b1 = spec_rotr32(vb ^ c1, 12u32); let a2 = a1.wrapping_add(b1).wrapping_add(my); let d2 = spec_rotr32(d1 ^ a2, 8u32); let c2 = c1.wrapping_add(d2); let b2 = spec_rotr32(b1 ^ c2, 7u32); (a2, b2, c2, d2) }",
+      "sha256": "90c7f3441df8c6b920758f2bd106e0bbff40df15ace57017f1f80fd3bbfba7ec",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_blake3_permute": {
+      "attributes": [
+        "#[verifier::opaque]"
+      ],
+      "definition": "pub open spec fn spec_blake3_permute(m: [u32; 16]) -> [u32; 16] { [ m[2], m[6], m[3], m[10], m[7], m[0], m[4], m[13], m[1], m[11], m[12], m[5], m[9], m[14], m[15], m[8], ] }",
+      "sha256": "f0addc35e4ab6f71d0e03f5c85c037bbd656db5ff2d7d62ae016a781ae4cd559",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_blake3_round": {
+      "attributes": [
+        "#[verifier::opaque]"
+      ],
+      "definition": "pub open spec fn spec_blake3_round(state: [u32; 16], m: [u32; 16]) -> [u32; 16] { let (s0, s4, s8, s12) = spec_blake3_g(state[0], state[4], state[8], state[12], m[0], m[1]); let (s1, s5, s9, s13) = spec_blake3_g(state[1], state[5], state[9], state[13], m[2], m[3]); let (s2, s6, s10, s14) = spec_blake3_g(state[2], state[6], state[10], state[14], m[4], m[5]); let (s3, s7, s11, s15) = spec_blake3_g(state[3], state[7], state[11], state[15], m[6], m[7]); let (e0, f1, g2, h3) = spec_blake3_g(s0, s5, s10, s15, m[8], m[9]); let (e1, f2, g3, h0) = spec_blake3_g(s1, s6, s11, s12, m[10], m[11]); let (e2, f3, g0, h1) = spec_blake3_g(s2, s7, s8, s13, m[12], m[13]); let (e3, f0, g1, h2) = spec_blake3_g(s3, s4, s9, s14, m[14], m[15]); [e0, e1, e2, e3, f0, f1, f2, f3, g0, g1, g2, g3, h0, h1, h2, h3] }",
+      "sha256": "4506407dc40131f6815330a006303cedad632f3f6ba799cd90f419c65b912df5",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_chunk_state_wf": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_chunk_state_wf(cs: Blake3CoreChunkState) -> bool { cs.block_len <= 64u8 && cs.blocks_compressed <= 16u8 && (cs.blocks_compressed as int) * 64 + (cs.block_len as int) <= 1024 }",
+      "sha256": "021c11c910b5b8453731a14b8a31db76ee77cde42d1097218583447995f594ec",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_digest_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_digest_eq(a: Seq<u8>, b: Seq<u8>) -> bool { a.len() == 32 && b.len() == 32 && forall|i: int| 0 <= i < 32 ==> #[trigger] a[i] == b[i] }",
+      "sha256": "7bd331abc68d8fe6db41a5e84631fd4b207ff0198d15ec44a4beba135b38f595",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_first_8_words": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_first_8_words(out: [u32; 16]) -> [u32; 8] { [out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7]] }",
+      "sha256": "27ff32a72125582b7c37ce12a377df8626fa260b1a41476e774248d36bb110c3",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_hasher_wf": {
+      "attributes": [],
+      "definition": "pub closed spec fn spec_hasher_wf(h: Blake3CoreHasher) -> bool { spec_chunk_state_wf(h.chunk_state) && h.cv_stack_len <= BLAKE3_CV_STACK_CAP as u8 }",
+      "sha256": "cd805bab4f537154871fc696e3d504a7b6021cec04f3263c4efcfb1576bb8f1f",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_parent_block_words": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_parent_block_words(left_cv: [u32; 8], right_cv: [u32; 8]) -> [u32; 16] { [ left_cv[0], left_cv[1], left_cv[2], left_cv[3], left_cv[4], left_cv[5], left_cv[6], left_cv[7], right_cv[0], right_cv[1], right_cv[2], right_cv[3], right_cv[4], right_cv[5], right_cv[6], right_cv[7], ] }",
+      "sha256": "080af38a04b668d90a7ecc02ae178203a08b75dfda670b410c965656897eecba",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_parent_cv": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_parent_cv( left_cv: [u32; 8], right_cv: [u32; 8], key_words: [u32; 8], flags: u32, ) -> [u32; 8] { spec_first_8_words(spec_blake3_compress( key_words, spec_parent_block_words(left_cv, right_cv), 0u64, BLAKE3_BLOCK_LEN as u32, BLAKE3_PARENT | flags, )) }",
+      "sha256": "173227339fb8f5923cc1ad176452f120a41d5076e26ffea341a4f9854d7580fd",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_rotr32": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_rotr32(x: u32, n: u32) -> u32 { (x >> n) | (x << (sub(32u32, n))) }",
+      "sha256": "0ca361dd6ab0457b460d53f5722f2fa6f5b67f606fc403d43317f6e198087337",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_u32_from_le4": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_u32_from_le4(b0: u8, b1: u8, b2: u8, b3: u8) -> u32 { (b0 as u32) | ((b1 as u32) << 8u32) | ((b2 as u32) << 16u32) | ((b3 as u32) << 24u32) }",
+      "sha256": "354bf004bb708f19d2984fa7550dcd91d4d1d3b363fa7363eb9787fde63d84c3",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
+    "lib::blake3_core::spec_u32_to_le4": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_u32_to_le4(v: u32) -> [u8; 4] { [ (v & 0xffu32) as u8, ((v >> 8u32) & 0xffu32) as u8, ((v >> 16u32) & 0xffu32) as u8, ((v >> 24u32) & 0xffu32) as u8, ] }",
+      "sha256": "c7857f0d888c37e40f9cd79f6293bcd9a15f58bd81e8a495b745dac3f874b945",
+      "source": "crates/noble-pcc-elf-core/src/blake3_core.rs"
+    },
     "lib::boot_attest_core::spec_attestation_satisfies_release_gate": {
       "attributes": [],
       "definition": "pub open spec fn spec_attestation_satisfies_release_gate(att: PvhBootAttestation) -> bool { match att { PvhBootAttestation::HostPreBootVerified { pvh_pt_audit_passed, boot_image_blake3_verified, } => pvh_pt_audit_passed && boot_image_blake3_verified, PvhBootAttestation::HardwareRootAttested { hardware_quote_verified, pvh_pt_audit_passed, } => hardware_quote_verified && pvh_pt_audit_passed, PvhBootAttestation::InGuestSelfMeasuredDiagnostic { guest_rx_hash_matched: _, } => false, } }",
@@ -8395,6 +10190,156 @@
       "sha256": "e56612810dfc03e4ed4fba99934e4721cca41c6eb86d62ac0ebe1e1f20e19cc6",
       "source": "crates/noble-pcc-elf-core/src/interval_math.rs"
     },
+    "lib::lean_kernel_arena_core::spec_arena_total_len": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_arena_total_len(base_len: int, delta_len: int) -> int { base_len + delta_len }",
+      "sha256": "71de2ac5503138f90300fd8c9d0a845963e642de98e7a75336b095e05db8b64e",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_dec1_u32": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_dec1_u32(x: u32) -> u32 { if x == 0u32 { 0u32 } else { (x - 1) as u32 } }",
+      "sha256": "1b084c6f8bf355032ee46966815c8ba1a5070177b4345d0db200c247385801fa",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_expr_key_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_expr_key_eq(k1: ExprShapeKey, k2: ExprShapeKey) -> bool { k1.kind == k2.kind && k1.a == k2.a && k1.b == k2.b && k1.c == k2.c && k1.d == k2.d && k1.aux_tag == k2.aux_tag }",
+      "sha256": "e9e2a3d41bbb4367248161e44bb3c2039aa0634465de1a23a122bd12a059ccbd",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_expr_meta": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_expr_meta( kind: ExprNodeKind, bvar_idx: u32, c1: ExprMeta, c2: ExprMeta, c3: ExprMeta, ) -> ExprMeta { match kind { ExprNodeKind::BVar => ExprMeta { loose_bvar_range: (bvar_idx + 1) as u32, has_fvar: false, }, ExprNodeKind::FVar => ExprMeta { loose_bvar_range: 0u32, has_fvar: true, }, ExprNodeKind::Sort | ExprNodeKind::Const | ExprNodeKind::LitNat | ExprNodeKind::LitStr => ExprMeta { loose_bvar_range: 0u32, has_fvar: false, }, ExprNodeKind::App => ExprMeta { loose_bvar_range: spec_max_u32(c1.loose_bvar_range, c2.loose_bvar_range), has_fvar: c1.has_fvar || c2.has_fvar, }, ExprNodeKind::Lam | ExprNodeKind::ForallE => ExprMeta { loose_bvar_range: spec_max_u32(c1.loose_bvar_range, spec_dec1_u32(c2.loose_bvar_range)), has_fvar: c1.has_fvar || c2.has_fvar, }, ExprNodeKind::LetE => ExprMeta { loose_bvar_range: spec_max_u32( spec_max_u32(c1.loose_bvar_range, c2.loose_bvar_range), spec_dec1_u32(c3.loose_bvar_range), ), has_fvar: c1.has_fvar || c2.has_fvar || c3.has_fvar, }, ExprNodeKind::Proj => ExprMeta { loose_bvar_range: c1.loose_bvar_range, has_fvar: c1.has_fvar, }, } }",
+      "sha256": "394ee6d2abf34f8ea9ec164bedf6088a60c0c4d6d6d7a6dba3a2aa5bcdd13a20",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_hashcons_injective": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hashcons_injective( base_keys: Seq<ExprShapeKey>, delta_keys: Seq<ExprShapeKey>, ) -> bool { forall|i: int, j: int| #![trigger spec_layered_key_get(base_keys, delta_keys, i), spec_layered_key_get(base_keys, delta_keys, j)] 0 <= i < j < base_keys.len() + delta_keys.len() ==> !spec_expr_key_eq( spec_layered_key_get(base_keys, delta_keys, i), spec_layered_key_get(base_keys, delta_keys, j), ) }",
+      "sha256": "35b06ffa46dc8fc810b8d8eb5d027520502942828202fdfcfe428687462b487d",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_is_closed_expr": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_closed_expr(loose_bvar_range: u32, has_fvar: bool) -> bool { loose_bvar_range == 0u32 && !has_fvar }",
+      "sha256": "8152dc9796578e69f7b02fb5c4b4c67ef93c37278df276883d16ff8c36cb8c27",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_layered_key_get": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_layered_key_get( base_keys: Seq<ExprShapeKey>, delta_keys: Seq<ExprShapeKey>, idx: int, ) -> ExprShapeKey recommends 0 <= idx < base_keys.len() + delta_keys.len(), { if idx < base_keys.len() { base_keys[idx] } else { delta_keys[idx - base_keys.len()] } }",
+      "sha256": "c05199e335a85cee110a674a3eed46af90573c6f167ea9b3e4af8b5ff18ad9d1",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_max_u32": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_max_u32(x: u32, y: u32) -> u32 { if x >= y { x } else { y } }",
+      "sha256": "9430205e89964750cc9f38425f7920671149bbda850f073db5ec6e1630c03542",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_arena_core::spec_memo_key_transparent_match": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_memo_key_transparent_match( entry: ClosedTermCacheKey, query: ClosedTermCacheKey, query_loose_bvar_range: u32, query_has_fvar: bool, allow_base_overlay: bool, base_env_epoch: u64, ) -> bool { spec_is_closed_expr(query_loose_bvar_range, query_has_fvar) && entry.expr_id == query.expr_id && entry.kind == query.kind && entry.univ_context_hash == query.univ_context_hash && (entry.env_epoch == query.env_epoch || (allow_base_overlay && entry.env_epoch == base_env_epoch)) }",
+      "sha256": "7734294f752e586ffb1dc0f2958f73ecf8e86d2286941cd3ebdca580f36e8784",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_arena_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_all_distinct_u32": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_all_distinct_u32(s: Seq<u32>) -> bool { forall|i: int, j: int| #![trigger s[i], s[j]] 0 <= i < j < s.len() ==> s[i] != s[j] }",
+      "sha256": "8ec55468d50ed13a7721d6d638aa4311c8822c56b12ed27d276bae13346bfbbc",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_bytes32_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bytes32_eq(a: Seq<u8>, b: Seq<u8>) -> bool { a.len() == 32 && b.len() == 32 && forall|i: int| #![trigger a[i], b[i]] 0 <= i < 32 ==> a[i] == b[i] }",
+      "sha256": "aad97d4e000bad456fa397a46ebb696ba7a45ca4a191413c8dfe31ddc3b94661",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_is_canonical_dec_nat": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_canonical_dec_nat(bytes: Seq<u8>) -> bool { bytes.len() > 0 && (bytes.len() == 1 || bytes[0] != 0x30u8) && forall|i: int| #![trigger bytes[i]] 0 <= i < bytes.len() ==> spec_is_dec_digit(bytes[i]) }",
+      "sha256": "8795ddbe2f4690765dda637b680cb94610f494dbf98265ef476bda350a6da514",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_is_classical_choice_name": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_classical_choice_name(s: Seq<u8>) -> bool { s.len() == 16 && s[0] == 0x43u8 && s[1] == 0x6cu8 && s[2] == 0x61u8 && s[3] == 0x73u8 && s[4] == 0x73u8 && s[5] == 0x69u8 && s[6] == 0x63u8 && s[7] == 0x61u8 && s[8] == 0x6cu8 && s[9] == 0x2eu8 && s[10] == 0x63u8 && s[11] == 0x68u8 && s[12] == 0x6fu8 && s[13] == 0x69u8 && s[14] == 0x63u8 && s[15] == 0x65u8 }",
+      "sha256": "08a711e946cd84f1ace6472d3e651ddb156ad4bffd458b01eb804c26fc470ef7",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_is_dec_digit": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_dec_digit(b: u8) -> bool { 0x30u8 <= b && b <= 0x39u8 }",
+      "sha256": "fc955f0e8e56cbf0c544e27af75db5925c4d4203b3343221842b4c72822958d9",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_is_propext_name": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_propext_name(s: Seq<u8>) -> bool { s.len() == 7 && s[0] == 0x70u8 && s[1] == 0x72u8 && s[2] == 0x6fu8 && s[3] == 0x70u8 && s[4] == 0x65u8 && s[5] == 0x78u8 && s[6] == 0x74u8 }",
+      "sha256": "f8f86b5e9c8ace6e47023e861a2f058378d0bb7ef30ee721706d2605a298e76a",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_is_quot_sound_name": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_quot_sound_name(s: Seq<u8>) -> bool { s.len() == 10 && s[0] == 0x51u8 && s[1] == 0x75u8 && s[2] == 0x6fu8 && s[3] == 0x74u8 && s[4] == 0x2eu8 && s[5] == 0x73u8 && s[6] == 0x6fu8 && s[7] == 0x75u8 && s[8] == 0x6eu8 && s[9] == 0x64u8 }",
+      "sha256": "ee5e05e8a5ba9ebb5492f3b0ce6b3ec02b4ca069805c9907a2cf3a88b5b280b0",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_mem_u32": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_mem_u32(s: Seq<u32>, x: u32) -> bool { exists|i: int| #![trigger s[i]] 0 <= i < s.len() && s[i] == x }",
+      "sha256": "4eae516edc1deb710fa3f85b9121f70c7971cc4edec9fbb71f5cdcffea0dd473",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_nested_admission_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_nested_admission_ok( num_nested: u64, is_rec: bool, is_delta_decl: bool, decl_is_pinned_nested: bool, parent_is_pinned_nested: bool, ) -> bool { num_nested == 0u64 || (!is_delta_decl && is_rec && decl_is_pinned_nested && parent_is_pinned_nested) }",
+      "sha256": "acdab8e8ad908d186df5da1474e82696dd338f79fff263325e29362729ef20f4",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_permitted_axiom_digest": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_permitted_axiom_digest(k: PermittedAxiomKind) -> Seq<u8> { match k { PermittedAxiomKind::Propext => PINNED_AXIOM_PROPEXT_DIGEST@, PermittedAxiomKind::ClassicalChoice => PINNED_AXIOM_CLASSICAL_CHOICE_DIGEST@, PermittedAxiomKind::QuotSound => PINNED_AXIOM_QUOT_SOUND_DIGEST@, } }",
+      "sha256": "b42668f553bb499a821b1b0d793213894d418a784ef212773a54da06b34eb5db",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_permitted_axiom_kind": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_permitted_axiom_kind(s: Seq<u8>) -> Option<PermittedAxiomKind> { if spec_is_propext_name(s) { Some(PermittedAxiomKind::Propext) } else if spec_is_classical_choice_name(s) { Some(PermittedAxiomKind::ClassicalChoice) } else if spec_is_quot_sound_name(s) { Some(PermittedAxiomKind::QuotSound) } else { None } }",
+      "sha256": "49c69aae357ba78bad80f57ee09f76f1481617636e827abb2febd9f383384907",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_pinned_nested_detail": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_pinned_nested_detail(k: PinnedNestedDeclKind) -> Seq<u8> { match k { PinnedNestedDeclKind::LeanSyntax => PINNED_NESTED_SYNTAX_DETAIL@, PinnedNestedDeclKind::LeanSyntaxMissing => PINNED_NESTED_MISSING_DETAIL@, PinnedNestedDeclKind::LeanSyntaxNode => PINNED_NESTED_NODE_DETAIL@, PinnedNestedDeclKind::LeanSyntaxAtom => PINNED_NESTED_ATOM_DETAIL@, PinnedNestedDeclKind::LeanSyntaxIdent => PINNED_NESTED_IDENT_DETAIL@, PinnedNestedDeclKind::LeanSyntaxRec => PINNED_NESTED_REC_DETAIL@, PinnedNestedDeclKind::LeanSyntaxRec1 => PINNED_NESTED_REC1_DETAIL@, PinnedNestedDeclKind::LeanSyntaxRec2 => PINNED_NESTED_REC2_DETAIL@, } }",
+      "sha256": "bc5391d67c3539ae2883807082ef20c460a05216bff4fc10a12c762d0614325b",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_pinned_nested_merkle": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_pinned_nested_merkle(k: PinnedNestedDeclKind) -> Seq<u8> { match k { PinnedNestedDeclKind::LeanSyntax => PINNED_NESTED_SYNTAX_MERKLE@, PinnedNestedDeclKind::LeanSyntaxMissing => PINNED_NESTED_MISSING_MERKLE@, PinnedNestedDeclKind::LeanSyntaxNode => PINNED_NESTED_NODE_MERKLE@, PinnedNestedDeclKind::LeanSyntaxAtom => PINNED_NESTED_ATOM_MERKLE@, PinnedNestedDeclKind::LeanSyntaxIdent => PINNED_NESTED_IDENT_MERKLE@, PinnedNestedDeclKind::LeanSyntaxRec => PINNED_NESTED_REC_MERKLE@, PinnedNestedDeclKind::LeanSyntaxRec1 => PINNED_NESTED_REC1_MERKLE@, PinnedNestedDeclKind::LeanSyntaxRec2 => PINNED_NESTED_REC2_MERKLE@, } }",
+      "sha256": "323d69d6e5d7878ec9c75435a187b03087081f22c5b84ee8a208a33641d1a4b9",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_strict_pos_step_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_strict_pos_step_ok(occ: StrictPosOccurrence) -> bool { match occ { StrictPosOccurrence::NoIndMention => true, StrictPosOccurrence::ForallArrow { dom_mentions_ind } => !dom_mentions_ind, StrictPosOccurrence::AppliedHead { head_is_const, head_in_ind_all, us_len, ind_lps_len, all_us_eq_params, args_len, target_num_params, target_num_indices, param_fvs_len, all_params_def_eq, any_index_mentions_ind, } => { head_is_const && head_in_ind_all && us_len == ind_lps_len && all_us_eq_params && (param_fvs_len as int) == (target_num_params as int) && (args_len as int) == (target_num_params as int) + (target_num_indices as int) && all_params_def_eq && !any_index_mentions_ind }, } }",
+      "sha256": "60edc0f3b9e2cc8bd8ed9aedf50db73703b6b52da42f83d3be9dd060a9fcc600",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_u32_seq_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_u32_seq_eq(a: Seq<u32>, b: Seq<u32>) -> bool { a.len() == b.len() && forall|i: int| #![trigger a[i], b[i]] 0 <= i < a.len() ==> a[i] == b[i] }",
+      "sha256": "7c5952dd86fc194ce35f4be2753d28f1687dbc1f1d193a93e2427d9f3025f444",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
+    "lib::lean_kernel_ind_core::spec_u32_tail_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_u32_tail_eq(a: Seq<u32>, b: Seq<u32>) -> bool { a.len() == b.len() + 1 && forall|i: int| #![trigger b[i]] 0 <= i < b.len() ==> a[i + 1] == b[i] }",
+      "sha256": "475c5d7ca358b327e2a0f78e62a0de23cd4d7ff1b5929e4046d9191474b69341",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs"
+    },
     "lib::lean_kernel_level_core::spec_dag_strict_rank_order": {
       "attributes": [],
       "definition": "pub open spec fn spec_dag_strict_rank_order( num_nodes: int, edge_src: Seq<usize>, edge_dst: Seq<usize>, rank: Seq<usize>, ) -> bool { edge_src.len() == edge_dst.len() && rank.len() == num_nodes && forall|e: int| #![trigger edge_src[e]] #![trigger edge_dst[e]] 0 <= e < edge_src.len() ==> spec_edge_rank_ok(num_nodes, edge_src, edge_dst, rank, e) }",
@@ -8472,6 +10417,48 @@
       "definition": "pub open spec fn spec_strictly_sorted_u32(s: Seq<u32>) -> bool { forall|i: int, j: int| #![trigger s[i], s[j]] 0 <= i < j < s.len() ==> s[i] < s[j] }",
       "sha256": "80d0058177c9ab34182aa4ffe6e1ec274f5a9f2dd4282d99f4cd4715151df76c",
       "source": "crates/noble-pcc-elf-core/src/lean_kernel_level_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_def_eq_is_equivalence": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_def_eq_is_equivalence(spec_def_eq: spec_fn(u32, u32) -> bool) -> bool { (forall|x: u32| #![trigger spec_def_eq(x, x)] spec_def_eq(x, x)) && (forall|x: u32, y: u32| #![trigger spec_def_eq(x, y)] spec_def_eq(x, y) ==> spec_def_eq(y, x)) && (forall|x: u32, y: u32, z: u32| #![trigger spec_def_eq(x, y), spec_def_eq(y, z)] spec_def_eq(x, y) && spec_def_eq(y, z) ==> spec_def_eq(x, z)) }",
+      "sha256": "0348fd92d17ab9333107a4aa3658768e19e2c8d004315cd031766a78a2050fb8",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_hint_geq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hint_geq(l: CoreReducibilityHint, r: CoreReducibilityHint) -> bool { spec_hint_rank_tier(l) > spec_hint_rank_tier(r) || (spec_hint_rank_tier(l) == spec_hint_rank_tier(r) && spec_hint_rank_height(l) >= spec_hint_rank_height(r)) }",
+      "sha256": "ffd66090b0cad310eaa1b89204a8ac468343d4ece81baeb0e65d3abdd7e91e46",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_hint_rank_height": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hint_rank_height(h: CoreReducibilityHint) -> int { match h { CoreReducibilityHint::Abbrev => u32::MAX as int, CoreReducibilityHint::Regular(v) => v as int, CoreReducibilityHint::Opaque => 0int, } }",
+      "sha256": "f58ad31d998c1f2c4d427c43f3cc41b2fc8072417d8bd67d0bc41b9d51fad1d4",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_hint_rank_tier": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_hint_rank_tier(h: CoreReducibilityHint) -> int { match h { CoreReducibilityHint::Abbrev => 2int, CoreReducibilityHint::Regular(_) => 1int, CoreReducibilityHint::Opaque => 0int, } }",
+      "sha256": "d62918daa16b952efb5cf59732ea5e0a3d7f669e848b7573cf05c5bc9fb1c760",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_nat_op_sound": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_nat_op_sound( op: CoreNatBuiltinOp, nat_and_op_pinned: bool, a: u128, b: u128, out: NatBuiltinOutcome, ) -> bool { if !nat_and_op_pinned { out == NatBuiltinOutcome::FallbackToCic } else { match op { CoreNatBuiltinOp::Add => match out { NatBuiltinOutcome::NatVal(v) => (v as int) == (a as int) + (b as int), NatBuiltinOutcome::FallbackToCic => (a as int) + (b as int) > (u128::MAX as int), NatBuiltinOutcome::BoolVal(_) => false, }, CoreNatBuiltinOp::Sub => match out { NatBuiltinOutcome::NatVal(v) => ((a >= b && (v as int) == (a as int) - (b as int)) || (a < b && v == 0u128)), _ => false, }, CoreNatBuiltinOp::Mul => match out { NatBuiltinOutcome::NatVal(v) => (v as int) == (a as int) * (b as int), NatBuiltinOutcome::FallbackToCic => (a as int) * (b as int) > (u128::MAX as int), NatBuiltinOutcome::BoolVal(_) => false, }, CoreNatBuiltinOp::Div => match out { NatBuiltinOutcome::NatVal(v) => ((b == 0u128 && v == 0u128) || (b > 0u128 && (v as int) == (a as int) / (b as int))), _ => false, }, CoreNatBuiltinOp::Mod => match out { NatBuiltinOutcome::NatVal(v) => ((b == 0u128 && v == a) || (b > 0u128 && (v as int) == (a as int) % (b as int))), _ => false, }, CoreNatBuiltinOp::Pow => match out { NatBuiltinOutcome::NatVal(v) => (b as int) <= (u32::MAX as int) && (v as nat) == spec_nat_pow(a as nat, b as nat), NatBuiltinOutcome::FallbackToCic => true, NatBuiltinOutcome::BoolVal(_) => false, }, CoreNatBuiltinOp::Beq => out == NatBuiltinOutcome::BoolVal(a == b), CoreNatBuiltinOp::Ble => out == NatBuiltinOutcome::BoolVal(a <= b), } } }",
+      "sha256": "55dbf95f7b33ecc50d9f252b7d0f5db402a2073f62cc823a30a0f192cf4025c1",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_nat_pow": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_nat_pow(base: nat, exp: nat) -> nat decreases exp, { if exp == 0nat { 1nat } else { base * spec_nat_pow(base, (exp - 1) as nat) } }",
+      "sha256": "ba287e04be4917cd767d5baf43c197cb512d674e17df8830d80b7d9e833347d9",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
+    },
+    "lib::lean_kernel_whnf_core::spec_step_evidence_sound": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_step_evidence_sound( spec_def_eq: spec_fn(u32, u32) -> bool, base_levels: Seq<LevelNode>, delta_levels: Seq<LevelNode>, lhs: u32, rhs: u32, step: DefEqStepEvidence, ) -> bool { match step { DefEqStepEvidence::Refl => lhs == rhs, DefEqStepEvidence::WhnfLeft { next_lhs, rule: _ } => spec_def_eq(lhs, next_lhs), DefEqStepEvidence::WhnfRight { next_rhs, rule: _ } => spec_def_eq(rhs, next_rhs), DefEqStepEvidence::ProofIrrel { t_ty, s_ty, sort_level, } => { ((sort_level as int) < spec_layered_len(base_levels, delta_levels) && (forall|env: spec_fn(u32) -> nat| #![trigger spec_eval_level(base_levels, delta_levels, sort_level as int, env)] spec_eval_level(base_levels, delta_levels, sort_level as int, env) == 0nat) && spec_def_eq(t_ty, s_ty)) ==> spec_def_eq(lhs, rhs) }, DefEqStepEvidence::EtaEquiv { next_lhs, next_rhs } => { spec_def_eq(next_lhs, next_rhs) ==> spec_def_eq(lhs, rhs) }, } }",
+      "sha256": "227ed19751d1dd7d7368a94a735d6ce5c16d089aa80e0eebe6aafde428e04756",
+      "source": "crates/noble-pcc-elf-core/src/lean_kernel_whnf_core.rs"
     },
     "lib::linear_ring::spec_count_owner": {
       "attributes": [],
@@ -8760,6 +10747,54 @@
       "definition": "pub open spec fn spec_u32_le(b: Seq<u8>, off: int) -> u32 { (b[off] as u32) | ((b[off + 1] as u32) << 8u32) | ((b[off + 2] as u32) << 16u32) | ((b[off + 3] as u32) << 24u32) }",
       "sha256": "60f13e52d6509d23ed31328d3c7faaacfceb5ca82d9b1a4fb6d53fdb3fa0cd91",
       "source": "crates/noble-pcc-elf-core/src/nssa_merkle_core.rs"
+    },
+    "lib::optb_stmt_core::spec_axiom_entry_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_axiom_entry_ok(perm: Seq<bool>, pin_ok: Seq<bool>, k: int) -> bool { perm[k] && pin_ok[k] }",
+      "sha256": "82ff162ffd879c0911a21b8799faa25c558cc1291c039c624720a1316e384648",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_bytes_eq": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bytes_eq(a: Seq<u8>, b: Seq<u8>) -> bool { a.len() == b.len() && forall|i: int| 0 <= i < a.len() ==> #[trigger] a[i] == b[i] }",
+      "sha256": "6b23ddfe77ad8ed5b9f7c8203bde4bc4576d79597b2eccb782c86b44f03ca949",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_classify_permitted_axiom": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_classify_permitted_axiom(name: Seq<u8>) -> Option<CorePermittedAxiom> { if spec_bytes_eq(name, AXIOM_PROPEXT_BYTES@) { Some(CorePermittedAxiom::Propext) } else if spec_bytes_eq(name, AXIOM_CLASSICAL_CHOICE_BYTES@) { Some(CorePermittedAxiom::ClassicalChoice) } else if spec_bytes_eq(name, AXIOM_QUOT_SOUND_BYTES@) { Some(CorePermittedAxiom::QuotSound) } else { None } }",
+      "sha256": "4b14f94f8fe835cbc0566e1e1f9d422c482fefe0827cfe0fc6408c057bd6fe50",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_consumer_statement_binding_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_consumer_statement_binding_valid(inp: CoreStatementBindingInput) -> bool { let base_ids_ok = inp.theorem_name_nonempty && inp.artifact_def_name_nonempty && inp.prog_def_name_nonempty && inp.entry_pre_def_name_nonempty && inp.nonvacuous_theorem_name_nonempty; let prog_mode_ok = match inp.prog_binding_mode { CoreProgBindingMode::DirectExactDef => true, CoreProgBindingMode::CompanionProgEq => { !inp.is_linked && inp.companion_theorem_name_nonempty }, }; let linked_ok = if inp.is_linked { inp.caller_def_name_nonempty && inp.caller_ssa_matches && inp.linked_image_matches && inp.composed_stack_bytes <= inp.max_stack_bytes && (!inp.caller_equals_artifact_def || (inp.direct_callees_empty && inp.caller_code_matches_artifact)) } else { true }; base_ids_ok && prog_mode_ok && linked_ok }",
+      "sha256": "0bd1524ef042fb690279f9d70091ce06a45124ea7a96b41917d73f7dc551cec1",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_is_permitted_axiom": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_is_permitted_axiom(name: Seq<u8>) -> bool { spec_classify_permitted_axiom(name).is_some() }",
+      "sha256": "00498a7fc98fe42815d52519364b1f135577bf7e4fcd59dac5a99a7a34d68fb6",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_optb_directed_path": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_optb_directed_path( path: Seq<int>, edge_from: Seq<usize>, edge_to: Seq<usize>, ) -> bool { path.len() >= 2 && (forall|i: int| #![trigger path[i]] 0 <= i < path.len() - 1 ==> exists|e: int| #![trigger edge_from[e]] 0 <= e < edge_from.len() && (edge_from[e] as int) == path[i] && (edge_to[e] as int) == path[i + 1]) }",
+      "sha256": "e6c911462115605afe88b46ac529d6a5a3cc9468afb15f37611eb921407ac653",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_optb_topological_rank_valid": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_optb_topological_rank_valid( num_nodes: int, edge_from: Seq<usize>, edge_to: Seq<usize>, ranks: Seq<usize>, ) -> bool { edge_from.len() == edge_to.len() && ranks.len() >= num_nodes && (forall|k: int| #![trigger edge_from[k]] 0 <= k < edge_from.len() ==> { let u = edge_from[k] as int; let v = edge_to[k] as int; 0 <= u < num_nodes && 0 <= v < num_nodes && (ranks[u] as int) < (ranks[v] as int) }) }",
+      "sha256": "c35a164ee9fda310fca7e6d581a7d1249eba0405a24838a1e5f4e6e4cc2d9edb",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
+    },
+    "lib::optb_stmt_core::spec_parse_residual_assumption": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_parse_residual_assumption(raw: Seq<u8>) -> Option<CoreResidualAssumption> { if spec_bytes_eq(raw, RESID_CPU_BYTES@) { Some(CoreResidualAssumption::PhysicalCpuSilicon) } else if spec_bytes_eq(raw, RESID_SIDE_BYTES@) { Some(CoreResidualAssumption::MicroarchitecturalSideChannels) } else if spec_bytes_eq(raw, RESID_HOST_BYTES@) { Some(CoreResidualAssumption::HostLinuxKernelAndSandbox) } else if spec_bytes_eq(raw, RESID_VERIFIER_BYTES@) { Some(CoreResidualAssumption::PinnedExternalVerifierBinaries) } else if spec_bytes_eq(raw, RESID_WASM_BYTES@) { Some(CoreResidualAssumption::HostWasmJitOutsideLeanTcb) } else if spec_bytes_eq(raw, RESID_FPGA_BYTES@) { Some(CoreResidualAssumption::FpgaPlaceRouteBitstreamTooling) } else if spec_bytes_eq(raw, RESID_PVH_BYTES@) { Some(CoreResidualAssumption::PvhLoaderAndMmuHardware) } else { None } }",
+      "sha256": "e9d8a956bb78bdb7090a086c6ba093471da51e41f0e3d3663bb53657852ff6c3",
+      "source": "crates/noble-pcc-elf-core/src/optb_stmt_core.rs"
     },
     "lib::pqc_lms_core::spec_height_from_typecode": {
       "attributes": [],
