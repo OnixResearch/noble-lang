@@ -511,19 +511,18 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         "linked regalloc locations/v2 structural issues: {:?}",
         linked_stats.locations_v2_invalid_kernels
     );
-    // Wave 53: `vmovdquLoad`, `vmovdquStore`, `vpaddd`, and `vzeroupper` proved in
-    // `NobleNativeRefineExt.lean`, closing the final 2/64 AVX2 ChaCha20 superopt gap:
-    //   - regalloc_leaf:   64/64 (100.0%) NobleNativeRefineExt-eligible!
-    //   - regalloc_linked: 70/70 (100.0% of safe compiled kernels) NobleNativeRefineExt-eligible
+    // Wave 53 + PVH RESP reply kernel (`kernels/nssa2/resp_reply_format.nssa`):
+    //   - regalloc_leaf:   65/65 (100.0%) NobleNativeRefineExt-eligible!
+    //   - regalloc_linked: 71/71 (100.0% of safe compiled kernels) NobleNativeRefineExt-eligible
     //     (only `unsafe_oob_caller` rejected fail-closed with `E_PCC_PROG_SAFETY_FAILED`)!
-    //   - superopt_leaf:   64/64 (100.0%) NobleNativeRefineExt-eligible (0 blocking ops)!
+    //   - superopt_leaf:   65/65 (100.0%) NobleNativeRefineExt-eligible (0 blocking ops)!
     assert_eq!(
-        leaf_stats.compiled, 64,
-        "expected 64 compiled leaf regalloc kernels"
+        leaf_stats.compiled, 65,
+        "expected 65 compiled leaf regalloc kernels"
     );
     assert_eq!(
         leaf_stats.ext_eligible, leaf_stats.compiled,
-        "100.0% (64/64) of compiled leaf regalloc kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        "100.0% (65/65) of compiled leaf regalloc kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
         leaf_stats.blocking_kernels
     );
     assert!(
@@ -532,13 +531,13 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         leaf_stats.blocking_op_counts
     );
     assert_eq!(
-        linked_stats.compiled, 71,
-        "expected 71 compiled linked regalloc kernels (70 safe + 1 unsafe_oob_caller control)"
+        linked_stats.compiled, 72,
+        "expected 72 compiled linked regalloc kernels (71 safe + 1 unsafe_oob_caller control)"
     );
     assert_eq!(
         linked_stats.ext_eligible,
         linked_stats.compiled - 1,
-        "100.0% (70/70) of safe compiled linked regalloc kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        "100.0% (71/71) of safe compiled linked regalloc kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
         linked_stats.blocking_kernels
     );
     assert_eq!(
@@ -550,12 +549,12 @@ fn full_corpus_locations_v2_native_refine_ext_and_aarch64_coverage() {
         "only unsafe_oob_caller negative control may be rejected in linked regalloc"
     );
     assert_eq!(
-        superopt_stats.compiled, 64,
-        "expected 64 compiled superopt leaf kernels"
+        superopt_stats.compiled, 65,
+        "expected 65 compiled superopt leaf kernels"
     );
     assert_eq!(
         superopt_stats.ext_eligible, superopt_stats.compiled,
-        "100.0% (64/64) of compiled superopt leaf kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
+        "100.0% (65/65) of compiled superopt leaf kernels must be NobleNativeRefineExt-eligible; blocking={:?}",
         superopt_stats.blocking_kernels
     );
     assert!(
