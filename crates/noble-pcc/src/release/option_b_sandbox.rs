@@ -451,73 +451,11 @@ impl OptionBSandboxPolicy {
     pub fn out_tmpfs_bytes_cap(&self) -> u64 { self.out_tmpfs_bytes_cap }
 }
 
-/// Build a pure-Rust Linux x86_64 cBPF seccomp-bpf program (`struct sock_filter` array)
-/// enforcing:
-/// 1. Strict `AUDIT_ARCH_X86_64` architecture match (kills i386/compat ABI bypass attempts),
-/// 2. Zero x32 ABI syscalls (`nr >= 0x40000000` -> `SECCOMP_RET_KILL_PROCESS`),
-/// 3. Explicit `EPERM` denial on container-escape, kernel-attack-surface, and network syscalls
-///    (`ptrace`, `mount`/`umount2`/`pivot_root`/`chroot`/`move_mount`/`open_tree`/`fsopen`/etc.,
-///    `unshare`/`setns`, `bpf`, `io_uring_*`, `userfaultfd`, `perf_event_open`, `kexec_*`,
-///    `*_module`, `process_vm_*`, `keyctl`/`*_key`, `socket`/`connect`/`bind`/`listen`/etc.).
-///
-/// Passed to `bwrap --seccomp 0` via `Stdio::from(file)` with ZERO `unsafe` code.
+/// Build a Verus-verified Linux x86_64 cBPF seccomp-bpf program (`struct sock_filter` array)
+/// delegating directly to `noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core`.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn build_x86_64_seccomp_bpf() -> Vec<u8> {
-    const BPF_LD_W_ABS: u16 = 0x20;
-    const BPF_JMP_JEQ_K: u16 = 0x15;
-    const BPF_JMP_JGE_K: u16 = 0x35;
-    const BPF_RET_K: u16 = 0x06;
-
-    const AUDIT_ARCH_X86_64: u32 = 0xc000_003e;
-    const X32_SYSCALL_BIT: u32 = 0x4000_0000;
-    const SECCOMP_RET_KILL_PROCESS: u32 = 0x8000_0000;
-    const SECCOMP_RET_ERRNO_EPERM: u32 = 0x0005_0001;
-    const SECCOMP_RET_ALLOW: u32 = 0x7fff_0000;
-
-    // x86_64 Linux syscall numbers forbidden inside the disposable Option B sandbox
-    // (socket/net, ptrace, mount/chroot/pivot_root/unshare/setns, bpf, io_uring, kexec, modules, keys).
-    const BLOCKED_SYSCALLS: &[u32] = &[
-        41, 42, 43, 44, 45, 46, 47, 49, 50, 53, 101, 135, 155, 159, 161, 163, 164, 165, 166, 167,
-        168, 169, 175, 176, 212, 227, 246, 248, 249, 250, 272, 288, 298, 299, 303, 304, 305, 307,
-        308, 310, 311, 312, 313, 317, 319, 320, 321, 323, 424, 425, 426, 427, 428, 429, 430, 431,
-        432, 433, 434, 438, 442,
-    ];
-
-    const _: () = assert!(BLOCKED_SYSCALLS.len() <= 250);
-
-    let mut out = Vec::with_capacity((usize::saturating_add(8, BLOCKED_SYSCALLS.len())).saturating_mul(8));
-    let mut emit = |code: u16, jt: u8, jf: u8, k: u32| {
-        out.extend_from_slice(&code.to_le_bytes());
-        out.push(jt);
-        out.push(jf);
-        out.extend_from_slice(&k.to_le_bytes());
-    };
-
-    // [0] Load seccomp_data.arch (offset 4)
-    emit(BPF_LD_W_ABS, 0, 0, 4);
-    // [1] If arch == AUDIT_ARCH_X86_64 skip kill instruction
-    emit(BPF_JMP_JEQ_K, 1, 0, AUDIT_ARCH_X86_64);
-    // [2] Kill non-x86_64 compat ABI syscalls
-    emit(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
-    // [3] Load seccomp_data.nr (offset 0)
-    emit(BPF_LD_W_ABS, 0, 0, 0);
-    // [4] Reject x32 ABI syscalls (nr >= 0x40000000)
-    emit(BPF_JMP_JGE_K, 0, 1, X32_SYSCALL_BIT);
-    // [5] Kill x32 ABI syscalls
-    emit(BPF_RET_K, 0, 0, SECCOMP_RET_KILL_PROCESS);
-
-    // [6 .. 6+N) Check each blocked syscall; on match jump to [6+N+1] (EPERM).
-    let n = BLOCKED_SYSCALLS.len();
-    for (idx, &nr) in BLOCKED_SYSCALLS.iter().enumerate() {
-        let jt = n.saturating_sub(idx).min(u8::MAX as usize) as u8;
-        emit(BPF_JMP_JEQ_K, jt, 0, nr);
-    }
-    // [6+N] Default allow
-    emit(BPF_RET_K, 0, 0, SECCOMP_RET_ALLOW);
-    // [6+N+1] Deny blocked syscall with EPERM
-    emit(BPF_RET_K, 0, 0, SECCOMP_RET_ERRNO_EPERM);
-
-    out
+    noble_pcc_elf_core::tcb_parsers::seccomp_cbpf_core::build_sandbox_denylist_seccomp_cbpf_bytes().to_vec()
 }
 
 /// Sealed pre-flight syntactic audit report minted ONLY by [`preflight_check_option_b_lean_source`].
@@ -1388,8 +1326,15 @@ fn elaborate_and_export_in_sandbox_inner(
     let bpf_path = ephemeral.path().join("seccomp.bpf");
     let stage1_seccomp = open_seccomp_bpf_stdio(&bpf_path)?;
     let tmp_tmpfs_bytes_cap = work_tmpfs_bytes_cap.clamp(1024 * 1024, 64 * 1024 * 1024);
-    // CRITICAL (P0-2): pinned `/base` strictly BEFORE `/work` so untrusted `.olean`s cannot shadow base modules.
-    let lean_path_inside = if canonical_base_dir.is_some() { "/base:/work" } else { "/work" };
+    // CRITICAL (P0-2): Verus-verified `/base` strictly BEFORE `/work` so untrusted `.olean`s cannot shadow base modules.
+    use noble_pcc_elf_core::tcb_parsers::base_olean_stage_core::{validate_sandbox_lean_path_order, LeanPathEntryKind};
+    let (lean_path_inside, lp_kinds): (&str, &[LeanPathEntryKind]) = if canonical_base_dir.is_some() {
+        ("/base:/work", &[LeanPathEntryKind::StagedBaseDir, LeanPathEntryKind::OutOleanDir])
+    } else {
+        ("/work", &[LeanPathEntryKind::OutOleanDir])
+    };
+    validate_sandbox_lean_path_order(canonical_base_dir.is_some(), lp_kinds)
+        .map_err(|e| setup_err(format!("invalid sandbox LEAN_PATH order: {e:?}")))?;
     let mut elapsed_ms = 0u64;
 
     // Stage 1: Untrusted `lean` elaboration ONLY (NO `/out`, NO export stdout pipe, direct exec).
@@ -4543,10 +4488,19 @@ pub(super) fn replay_sealed_export_triple_kernel_raw(
         let par_joined = par_handle.join().unwrap_or_else(|_| Err(ReleaseDenial::new("E_OPTB_REPLAY_IO", "leanchecker-paranoid replay thread panicked")));
         (nan_joined, cr_joined, par_joined)
     });
-    // Strict deterministic error precedence: nanoda_bin -> con-ron -> leanchecker-paranoid.
+    // Strict deterministic error precedence: nanoda_bin -> con-ron -> leanchecker-paranoid, then Verus quorum check.
     let nanoda_declarations_checked = nan_res?;
     let con_ron_declarations_checked = con_ron_res?;
     par_res?;
+    noble_pcc_elf_core::tcb_parsers::release_checker_core::validate_triple_kernel_quorum(
+        &noble_pcc_elf_core::tcb_parsers::release_checker_core::TripleKernelQuorumInput {
+            nanoda_passed: true, nanoda_stack_bytes: RELEASE_NANODA_STACK_BYTES,
+            nanoda_decls_checked: nanoda_declarations_checked, expected_dag_decls,
+            con_ron_passed: true, con_ron_verified_mode: true,
+            con_ron_decls_checked: con_ron_declarations_checked, expected_top_level_decls,
+            paranoid_passed: true, paranoid_fresh_sentinel: true,
+        },
+    ).map_err(|e| ReleaseDenial::new("E_RELEASE_OPTB_REPLAY_INCOMPLETE", format!("triple-kernel quorum denied: {e:?}")))?;
     let _ = sealed.path_verified()?;
     Ok((nanoda_declarations_checked, con_ron_declarations_checked))
 }

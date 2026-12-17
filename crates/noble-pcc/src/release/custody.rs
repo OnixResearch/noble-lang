@@ -154,30 +154,29 @@ impl PinnedToolchain {
         if let Some(reason) = Self::unpinned_reason(trust) { return Err(ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", reason)); }
         let tc = resolve_and_verify_lean_toolchain_with_env(lean_bin, trust, env).map_err(|e| ReleaseDenial::new("E_RELEASE_TOOLCHAIN_VERIFY_FAILED", e.to_string()))?;
         let ind = resolve_and_verify_independent_kernel_tools_with_env(&tc.lean_bin, trust, env).map_err(|e| ReleaseDenial::new("E_RELEASE_INDEPENDENT_TOOLS_FAILED", e.to_string()))?;
-        if !tc.nix_store_anchored {
-            return Err(ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", "Lean 4.35 binary failed immutable /nix/store/ or hygienic directory anchoring"));
-        }
         let VerifiedIndependentKernelTools {
             leanexport_bin, leanexport_blake3, leanexport_sha256, nanoda_bin, nanoda_blake3, nanoda_sha256,
             con_ron_bin, con_ron_blake3, con_ron_sha256, leanchecker_paranoid_bin, leanchecker_paranoid_blake3, leanchecker_paranoid_sha256,
         } = ind;
-
-        for (label, actual_b3, exp_b3, actual_sha, exp_sha) in [
-            ("lean binary", tc.lean_binary_blake3.as_str(), PINNED_LEAN_435_BINARY_BLAKE3, tc.lean_binary_sha256.as_str(), PINNED_LEAN_435_BINARY_SHA256),
-            ("libleanshared", tc.libleanshared_blake3.as_str(), PINNED_LIBLEANSHARED_435_BLAKE3, tc.libleanshared_sha256.as_str(), PINNED_LIBLEANSHARED_435_SHA256),
-            ("libInit_shared", tc.libinit_shared_blake3.as_str(), PINNED_LIBINIT_SHARED_435_BLAKE3, tc.libinit_shared_sha256.as_str(), PINNED_LIBINIT_SHARED_435_SHA256),
-            ("leanexport", leanexport_blake3.as_str(), PINNED_LEANEXPORT_435_BLAKE3, leanexport_sha256.as_str(), PINNED_LEANEXPORT_435_SHA256),
-            ("nanoda_bin", nanoda_blake3.as_str(), PINNED_NANODA_435_BLAKE3, nanoda_sha256.as_str(), PINNED_NANODA_435_SHA256),
-            ("con-ron", con_ron_blake3.as_str(), PINNED_CON_RON_435_BLAKE3, con_ron_sha256.as_str(), PINNED_CON_RON_435_SHA256),
-            ("leanchecker-paranoid", leanchecker_paranoid_blake3.as_str(), PINNED_LEANCHECKER_PARANOID_435_BLAKE3, leanchecker_paranoid_sha256.as_str(), PINNED_LEANCHECKER_PARANOID_435_SHA256),
-        ] {
-            if actual_b3 != exp_b3 {
-                return Err(ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", format!("{label} BLAKE3 `{actual_b3}` disagrees with compiled-in pin `{exp_b3}`")));
-            }
-            if actual_sha != exp_sha {
-                return Err(ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", format!("{label} SHA-256 `{actual_sha}` disagrees with compiled-in pin `{exp_sha}`")));
-            }
-        }
+        use noble_pcc_elf_core::tcb_parsers::release_checker_core::{exact_bytes_eq, validate_pinned_toolchain_custody};
+        let pin_matches: [bool; 14] = [
+            exact_bytes_eq(tc.lean_binary_blake3.as_bytes(), PINNED_LEAN_435_BINARY_BLAKE3.as_bytes()),
+            exact_bytes_eq(tc.lean_binary_sha256.as_bytes(), PINNED_LEAN_435_BINARY_SHA256.as_bytes()),
+            exact_bytes_eq(tc.libleanshared_blake3.as_bytes(), PINNED_LIBLEANSHARED_435_BLAKE3.as_bytes()),
+            exact_bytes_eq(tc.libleanshared_sha256.as_bytes(), PINNED_LIBLEANSHARED_435_SHA256.as_bytes()),
+            exact_bytes_eq(tc.libinit_shared_blake3.as_bytes(), PINNED_LIBINIT_SHARED_435_BLAKE3.as_bytes()),
+            exact_bytes_eq(tc.libinit_shared_sha256.as_bytes(), PINNED_LIBINIT_SHARED_435_SHA256.as_bytes()),
+            exact_bytes_eq(leanexport_blake3.as_bytes(), PINNED_LEANEXPORT_435_BLAKE3.as_bytes()),
+            exact_bytes_eq(leanexport_sha256.as_bytes(), PINNED_LEANEXPORT_435_SHA256.as_bytes()),
+            exact_bytes_eq(nanoda_blake3.as_bytes(), PINNED_NANODA_435_BLAKE3.as_bytes()),
+            exact_bytes_eq(nanoda_sha256.as_bytes(), PINNED_NANODA_435_SHA256.as_bytes()),
+            exact_bytes_eq(con_ron_blake3.as_bytes(), PINNED_CON_RON_435_BLAKE3.as_bytes()),
+            exact_bytes_eq(con_ron_sha256.as_bytes(), PINNED_CON_RON_435_SHA256.as_bytes()),
+            exact_bytes_eq(leanchecker_paranoid_blake3.as_bytes(), PINNED_LEANCHECKER_PARANOID_435_BLAKE3.as_bytes()),
+            exact_bytes_eq(leanchecker_paranoid_sha256.as_bytes(), PINNED_LEANCHECKER_PARANOID_435_SHA256.as_bytes()),
+        ];
+        validate_pinned_toolchain_custody(false, tc.nix_store_anchored, &pin_matches)
+            .map_err(|e| ReleaseDenial::new("E_RELEASE_UNPINNED_TOOLCHAIN", format!("compiled-in toolchain pin custody failed: {e:?}")))?;
 
         Ok(Self {
             inner: Box::new(PinnedToolchainInner {

@@ -21,6 +21,7 @@ pub mod optb_stmt_core;
 pub mod pqc_lms_core;
 pub mod receipt_admit_core;
 pub mod store_link_core;
+pub mod tcb_parsers;
 pub mod text_early_cutoff;
 pub mod vc_cert_checker_core;
 pub mod wx_hotswap_core;
@@ -2526,5 +2527,328 @@ mod tests {
             }),
             Err(VcCertError::RangeGoalNotImplied)
         );
+    }
+
+    #[test]
+    fn tcb_parsers_strict_json_and_export_dag_cores() {
+        use crate::tcb_parsers::export_dag_parse_core::{
+            check_export_id_insert, check_export_json_depth, check_ndjson_record_eof,
+            check_parent_ref_strictly_prior, decode_hex32_nostd, is_canonical_nat_val_bytes,
+            validate_export_id_table_order, validate_export_str_segment, ExportDagParseCoreError,
+            EXPORT_DAG_MAX_JSON_DEPTH,
+        };
+        use crate::tcb_parsers::strict_json_core::{
+            check_no_duplicate_key_spans, parse_strict_u64_decimal, validate_strict_json_document,
+            StrictJsonCoreError, STRICT_JSON_MAX_DEPTH,
+        };
+
+        // Strict JSON positive & negative controls
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":1,"b":[true,false,null,"hi\n\u0041\uD83D\uDE00",-42]}"#, STRICT_JSON_MAX_DEPTH),
+            Ok(())
+        );
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":1,"a":2}"#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::DuplicateKey)
+        );
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":1} trailing"#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::TrailingGarbage)
+        );
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":01}"#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::LeadingZeroNumber)
+        );
+        assert_eq!(
+            validate_strict_json_document(br#"{"a":1.5}"#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::FloatForbidden)
+        );
+        assert_eq!(
+            validate_strict_json_document(br#""\x41""#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::InvalidEscape)
+        );
+        assert_eq!(
+            validate_strict_json_document(br#""\uD800""#, STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::InvalidSurrogate)
+        );
+        assert_eq!(
+            validate_strict_json_document(b"\"a\x07b\"", STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::UnescapedControlChar)
+        );
+        let depth32 = std::format!("{}{}", "[".repeat(32), "]".repeat(32));
+        let depth33 = std::format!("{}{}", "[".repeat(33), "]".repeat(33));
+        assert_eq!(validate_strict_json_document(depth32.as_bytes(), STRICT_JSON_MAX_DEPTH), Ok(()));
+        assert_eq!(
+            validate_strict_json_document(depth33.as_bytes(), STRICT_JSON_MAX_DEPTH),
+            Err(StrictJsonCoreError::DepthExceeded)
+        );
+
+        assert_eq!(parse_strict_u64_decimal(b"0"), Ok(0));
+        assert_eq!(parse_strict_u64_decimal(b"18446744073709551615"), Ok(u64::MAX));
+        assert_eq!(
+            parse_strict_u64_decimal(b"18446744073709551616"),
+            Err(StrictJsonCoreError::IntegerOverflow)
+        );
+        assert_eq!(parse_strict_u64_decimal(b"-1"), Err(StrictJsonCoreError::NegativeInteger));
+        assert_eq!(parse_strict_u64_decimal(b"00"), Err(StrictJsonCoreError::LeadingZeroNumber));
+        assert_eq!(check_no_duplicate_key_spans(b"a,b,a", &[0, 2, 4], &[1, 3, 5], 3), Err(StrictJsonCoreError::DuplicateKey));
+
+        // ExportDag core positive & negative controls
+        assert!(is_canonical_nat_val_bytes(b"0"));
+        assert!(is_canonical_nat_val_bytes(b"42"));
+        assert!(!is_canonical_nat_val_bytes(b""));
+        assert!(!is_canonical_nat_val_bytes(b"00"));
+        assert!(!is_canonical_nat_val_bytes(b"01"));
+        assert_eq!(validate_export_str_segment(b"Nat"), Ok(()));
+        assert_eq!(validate_export_str_segment(b"#abc"), Ok(()));
+        assert_eq!(validate_export_str_segment(b"#42"), Err(ExportDagParseCoreError::InvalidStrSegment));
+        assert_eq!(validate_export_str_segment(b"a.b"), Err(ExportDagParseCoreError::InvalidStrSegment));
+        assert_eq!(validate_export_id_table_order(&[1, 2, 3], &[0, 1, 2]), Ok(()));
+        assert_eq!(validate_export_id_table_order(&[1, 1], &[0, 0]), Err(ExportDagParseCoreError::DuplicateId));
+        assert_eq!(validate_export_id_table_order(&[1, 2], &[2, 0]), Err(ExportDagParseCoreError::OutOfOrderParentRef));
+        assert_eq!(check_parent_ref_strictly_prior(5, 5, true), Err(ExportDagParseCoreError::OutOfOrderParentRef));
+        assert_eq!(check_export_id_insert(1, 1, false, false), Ok(true));
+        assert_eq!(check_export_id_insert(1, 1, false, true), Err(ExportDagParseCoreError::DuplicateId));
+        assert_eq!(check_export_json_depth(EXPORT_DAG_MAX_JSON_DEPTH), Err(ExportDagParseCoreError::JsonDepthExceeded));
+        assert_eq!(check_ndjson_record_eof(b"{}  ", 2), Ok(()));
+        assert_eq!(check_ndjson_record_eof(b"{} x", 2), Err(ExportDagParseCoreError::TrailingTokens));
+        assert_eq!(decode_hex32_nostd(&[b'a'; 64]), Ok([0xaau8; 32]));
+        assert_eq!(decode_hex32_nostd(&[b'g'; 64]), Err(ExportDagParseCoreError::InvalidHexDigest));
+    }
+
+    #[test]
+    fn tcb_parsers_nssa_and_refine_type_id_early_cutoff() {
+        use crate::nssa_merkle_core::{
+            compute_refine_type_id_nostd, evaluate_refine_contract_early_cutoff,
+            fold_refine_type_ids_into_contract_id_nostd, CoreRefineAtom, CoreRefineCmpOp,
+            CoreRefinePrimType, CoreRefineSurfaceClause,
+        };
+        use crate::tcb_parsers::nssa_parser_core::{
+            find_call_parens_and_hash, parse_nssa_u64_imm, validate_nssa_ident,
+            validate_nssa_source_structure, validate_nssa_var_name, validate_utf8_bytes,
+            NssaParserCoreError,
+        };
+        use crate::text_early_cutoff::{CutoffChangeReason, FloatingNpkgEarlyCutoff};
+
+        // `.nssa` lexer & structural parser checks
+        assert_eq!(validate_utf8_bytes("fn ok(%x: i64)".as_bytes()), Ok(()));
+        assert_eq!(validate_utf8_bytes(&[0xed, 0xa0, 0x80]), Err(NssaParserCoreError::InvalidUtf8)); // surrogate
+        assert_eq!(validate_utf8_bytes(&[0xc0, 0xaf]), Err(NssaParserCoreError::InvalidUtf8)); // overlong
+        assert_eq!(validate_nssa_ident(b"my_fn_1"), Ok(()));
+        assert_eq!(validate_nssa_ident(b"1bad"), Err(NssaParserCoreError::InvalidIdent));
+        assert_eq!(validate_nssa_var_name(b"%v.0"), Ok(()));
+        assert_eq!(validate_nssa_var_name(b"v0"), Err(NssaParserCoreError::MissingVarPrefix));
+        assert_eq!(parse_nssa_u64_imm(b"0xff_00"), Ok(0xff00));
+        assert_eq!(parse_nssa_u64_imm(b"-1"), Ok(u64::MAX));
+        assert_eq!(parse_nssa_u64_imm(b"+1"), Err(NssaParserCoreError::LeadingPlusForbidden));
+        assert_eq!(find_call_parens_and_hash(b"foo#abcd(%x)"), Ok((3, 8, 11)));
+        assert_eq!(find_call_parens_and_hash(b"foo#abcd(%x) junk"), Err(NssaParserCoreError::TrailingSource));
+        assert_eq!(find_call_parens_and_hash(b"foo(%x)"), Err(NssaParserCoreError::MissingCallHashBinding));
+
+        let valid_nssa = b"@pre has_world_token false\nfn f(%x: i64) -> i64 {\n  for %i in 0..4 {\n    break_if %i\n  }\n  ret %x\n}\n";
+        assert!(validate_nssa_source_structure(valid_nssa).is_ok());
+        let trailing_nssa = b"fn f(%x: i64) -> i64 {\n  ret %x\n}\n%y = 1\n";
+        assert_eq!(validate_nssa_source_structure(trailing_nssa), Err(NssaParserCoreError::TrailingSource));
+        let non_top_ret = b"fn f(%x: i64) -> i64 {\n  if %x {\n    ret %x\n  }\n  ret %x\n}\n";
+        assert_eq!(validate_nssa_source_structure(non_top_ret), Err(NssaParserCoreError::RetNotAtTopLevel));
+        let after_ret = b"fn f(%x: i64) -> i64 {\n  ret %x\n  %y = 1\n}\n";
+        assert_eq!(validate_nssa_source_structure(after_ret), Err(NssaParserCoreError::UnreachableAfterRet));
+        let bad_break = b"fn f(%x: i64) -> i64 {\n  break_if %x\n  ret %x\n}\n";
+        assert_eq!(validate_nssa_source_structure(bad_break), Err(NssaParserCoreError::BreakOutsideLoop));
+
+        // `r[NREF-CANON-01]`: `Port` (1 <= p && p <= 65535) vs `TcpPort` (x <= 65535 && x >= 1)
+        let db0 = CoreRefineAtom::DeBruijn(0);
+        let port_clauses = [
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Le, lhs: CoreRefineAtom::Imm(1), rhs: db0 },
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Le, lhs: db0, rhs: CoreRefineAtom::Imm(65535) },
+        ];
+        let tcp_port_clauses = [
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Le, lhs: db0, rhs: CoreRefineAtom::Imm(65535) },
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Ge, lhs: db0, rhs: CoreRefineAtom::Imm(1) },
+            // Duplicate clause & tautology folded away
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Lt, lhs: CoreRefineAtom::Imm(1), rhs: CoreRefineAtom::Imm(2) },
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Ge, lhs: db0, rhs: CoreRefineAtom::Imm(1) },
+        ];
+        let port_tid = compute_refine_type_id_nostd(CoreRefinePrimType::U64, &port_clauses).expect("port tid");
+        let tcp_tid = compute_refine_type_id_nostd(CoreRefinePrimType::U64, &tcp_port_clauses).expect("tcp tid");
+        assert_eq!(port_tid, tcp_tid, "alias rename + reordered conjuncts must produce bit-identical refine_type_id");
+
+        let spec_digest = [0x42u8; 32];
+        let cid_port = fold_refine_type_ids_into_contract_id_nostd(&spec_digest, &[port_tid], &port_tid).expect("cid port");
+        let cid_tcp = fold_refine_type_ids_into_contract_id_nostd(&spec_digest, &[tcp_tid], &tcp_tid).expect("cid tcp");
+        assert_eq!(cid_port, cid_tcp, "folded contract_id must be invariant to alias rename + conjunct reordering");
+
+        // Early cutoff MUST hit `ReuseSignedNpkgEarlyCutoff` (SKIP_ALL_CALLERS) on alias rename + reorder!
+        let text = b"\x55\x48\x89\xe5\x5d\xc3";
+        let cutoff = evaluate_refine_contract_early_cutoff(
+            text, cid_port, [0x11u8; 32], [0x22u8; 32], text, cid_tcp, [0x33u8; 32],
+        ).expect("early cutoff");
+        assert!(matches!(
+            cutoff,
+            FloatingNpkgEarlyCutoff::ReuseSignedNpkgEarlyCutoff { proof_only_refactor: true, .. }
+        ));
+
+        // Tightened upper bound (65534) MUST change `refine_type_id`, `contract_id`, and force ceremony!
+        let tighter_clauses = [
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Le, lhs: CoreRefineAtom::Imm(1), rhs: db0 },
+            CoreRefineSurfaceClause::Cmp { op: CoreRefineCmpOp::Le, lhs: db0, rhs: CoreRefineAtom::Imm(65534) },
+        ];
+        let tighter_tid = compute_refine_type_id_nostd(CoreRefinePrimType::U64, &tighter_clauses).expect("tighter");
+        assert_ne!(port_tid, tighter_tid);
+        let cid_tighter = fold_refine_type_ids_into_contract_id_nostd(&spec_digest, &[tighter_tid], &tighter_tid).expect("cid tighter");
+        let changed = evaluate_refine_contract_early_cutoff(
+            text, cid_port, [0x11u8; 32], [0x22u8; 32], text, cid_tighter, [0x33u8; 32],
+        ).expect("changed cutoff");
+        assert!(matches!(
+            changed,
+            FloatingNpkgEarlyCutoff::EmitNewNpkgRequiresLmsCeremony {
+                change_reason: CutoffChangeReason::ManifestSpecChanged,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn tcb_parsers_staging_seccomp_cbpf_and_release_checker_cores() {
+        use crate::tcb_parsers::base_olean_stage_core::{
+            audit_stage_file_metadata, compute_base_olean_stage_cache_key_nostd,
+            validate_base_olean_manifest_integrity, validate_enumerated_stage_entries,
+            validate_sandbox_lean_path_order, validate_staged_lean_path_order,
+            BaseOleanManifestAuditInput, BaseOleanManifestVersion, BaseOleanStageCoreError,
+            LeanPathEntryKind, BASE_OLEAN_MAX_SINGLE_BYTES,
+        };
+        use crate::tcb_parsers::release_checker_core::{
+            check_no_olean_cache_configured, classify_con_ron_exit_code, is_permitted_axiom_bytes,
+            validate_option_b_cutover_admission, validate_pinned_toolchain_custody,
+            validate_triple_kernel_quorum, validate_verified_stack_bound_mint, CoreConRonExitKind,
+            OptionBCutoverAdmissionInput, ReleaseCheckerCoreError, TripleKernelQuorumInput,
+            RELEASE_CORE_NANODA_STACK_BYTES,
+        };
+        use crate::tcb_parsers::seccomp_cbpf_core::{
+            build_sandbox_denylist_seccomp_cbpf, build_sandbox_denylist_seccomp_cbpf_bytes,
+            build_strict_allowlist_seccomp_cbpf, build_strict_allowlist_seccomp_cbpf_bytes,
+            eval_cbpf_program, validate_cbpf_program_bounds, AUDIT_ARCH_X86_64,
+            OPENAT_FORBIDDEN_WRITE_FLAGS, OPTB_BLOCKED_SYSCALLS, OPTB_DENYLIST_BYTES_LEN,
+            SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO_EPERM, SECCOMP_RET_KILL_PROCESS,
+            STRICT_ALLOWLIST_BYTES_LEN, SYS_CONNECT, SYS_EXECVE, SYS_OPENAT, SYS_PTRACE,
+            SYS_SOCKET, X32_SYSCALL_BIT,
+        };
+
+        // 1. Base `.olean` staging core
+        assert_eq!(
+            validate_staged_lean_path_order(&[LeanPathEntryKind::OutOleanDir, LeanPathEntryKind::StagedBaseDir]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_staged_lean_path_order(&[LeanPathEntryKind::StagedBaseDir, LeanPathEntryKind::OutOleanDir]),
+            Err(BaseOleanStageCoreError::InvalidLeanPathOrder)
+        );
+        assert_eq!(
+            validate_staged_lean_path_order(&[LeanPathEntryKind::OutOleanDir, LeanPathEntryKind::RawUntrustedOleanDir]),
+            Err(BaseOleanStageCoreError::RawOleanDirForbidden)
+        );
+        assert_eq!(
+            validate_sandbox_lean_path_order(true, &[LeanPathEntryKind::StagedBaseDir, LeanPathEntryKind::OutOleanDir]),
+            Ok(())
+        );
+        assert_eq!(
+            validate_sandbox_lean_path_order(true, &[LeanPathEntryKind::OutOleanDir, LeanPathEntryKind::StagedBaseDir]),
+            Err(BaseOleanStageCoreError::InvalidLeanPathOrder)
+        );
+        assert_eq!(validate_enumerated_stage_entries(11, 11, false, false, false), Ok(()));
+        assert_eq!(validate_enumerated_stage_entries(11, 11, true, false, false), Err(BaseOleanStageCoreError::SymlinkForbidden));
+        assert_eq!(validate_enumerated_stage_entries(11, 10, false, false, false), Err(BaseOleanStageCoreError::MissingRequiredFile));
+        assert_eq!(audit_stage_file_metadata(false, true, 0o400, 1024, BASE_OLEAN_MAX_SINGLE_BYTES), Ok(true));
+        assert_eq!(audit_stage_file_metadata(false, true, 0o644, 1024, BASE_OLEAN_MAX_SINGLE_BYTES), Ok(false));
+        assert_eq!(audit_stage_file_metadata(true, true, 0o400, 1024, BASE_OLEAN_MAX_SINGLE_BYTES), Err(BaseOleanStageCoreError::SymlinkForbidden));
+        let manifest_ok = BaseOleanManifestAuditInput {
+            is_schema_v1: false, is_schema_v2: true, has_blake3_map: true,
+            expected_module_count: 10, sha256_map_len: 10, blake3_map_len: 10,
+            lean_sha256_matches: true, libleanshared_sha256_matches: true,
+            base_closure_matches: true, cache_key_matches: true, manifest_blake3_matches: true,
+        };
+        assert_eq!(validate_base_olean_manifest_integrity(&manifest_ok), Ok(BaseOleanManifestVersion::V2WithBlake3));
+        assert_eq!(
+            validate_base_olean_manifest_integrity(&BaseOleanManifestAuditInput { manifest_blake3_matches: false, ..manifest_ok }),
+            Err(BaseOleanStageCoreError::ManifestDigestMismatch)
+        );
+        assert_ne!(compute_base_olean_stage_cache_key_nostd(b"a", b"b", b"c"), [0u8; 32]);
+
+        // 2. cBPF seccomp strict default-kill allowlist & sandbox denylist
+        let strict_prog = build_strict_allowlist_seccomp_cbpf();
+        assert_eq!(validate_cbpf_program_bounds(&strict_prog), Ok(()));
+        assert_eq!(build_strict_allowlist_seccomp_cbpf_bytes().len(), STRICT_ALLOWLIST_BYTES_LEN);
+        assert_eq!(eval_cbpf_program(&strict_prog, 0x4000_0003, 0, 0), SECCOMP_RET_KILL_PROCESS); // i386 arch killed
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, X32_SYSCALL_BIT | 0, 0), SECCOMP_RET_KILL_PROCESS); // x32 killed
+        for killed_nr in [SYS_EXECVE, SYS_SOCKET, SYS_CONNECT, SYS_PTRACE, 56, 321, 999] {
+            assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, killed_nr, 0), SECCOMP_RET_KILL_PROCESS);
+        }
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, SYS_OPENAT, 0), SECCOMP_RET_ALLOW); // RO openat allowed
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, SYS_OPENAT, 0x80000), SECCOMP_RET_ALLOW); // O_CLOEXEC allowed
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, SYS_OPENAT, 1), SECCOMP_RET_KILL_PROCESS); // O_WRONLY killed
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, SYS_OPENAT, OPENAT_FORBIDDEN_WRITE_FLAGS), SECCOMP_RET_KILL_PROCESS);
+        assert_eq!(eval_cbpf_program(&strict_prog, AUDIT_ARCH_X86_64, 0, 0), SECCOMP_RET_ALLOW); // read allowed
+
+        let deny_prog = build_sandbox_denylist_seccomp_cbpf();
+        assert_eq!(validate_cbpf_program_bounds(&deny_prog), Ok(()));
+        assert_eq!(build_sandbox_denylist_seccomp_cbpf_bytes().len(), OPTB_DENYLIST_BYTES_LEN);
+        for &blocked in &OPTB_BLOCKED_SYSCALLS {
+            assert_eq!(eval_cbpf_program(&deny_prog, AUDIT_ARCH_X86_64, blocked, 0), SECCOMP_RET_ERRNO_EPERM);
+        }
+
+        // 3. Release checker triple-kernel quorum & receipt admission core
+        assert_eq!(check_no_olean_cache_configured(false), Ok(()));
+        assert_eq!(check_no_olean_cache_configured(true), Err(ReleaseCheckerCoreError::OleanCacheForbidden));
+        assert_eq!(validate_pinned_toolchain_custody(false, true, &[true; 14]), Ok(()));
+        let mut bad_pins = [true; 14];
+        bad_pins[13] = false;
+        assert_eq!(validate_pinned_toolchain_custody(false, true, &bad_pins), Err(ReleaseCheckerCoreError::ToolPinMismatch));
+        assert!(is_permitted_axiom_bytes(b"propext"));
+        assert!(is_permitted_axiom_bytes(b"Classical.choice"));
+        assert!(is_permitted_axiom_bytes(b"Quot.sound"));
+        assert!(!is_permitted_axiom_bytes(b"sorryAx"));
+        assert!(!is_permitted_axiom_bytes(b"Lean.ofReduceBool"));
+        assert!(!is_permitted_axiom_bytes(b"Lean.trustCompiler"));
+
+        let q_ok = TripleKernelQuorumInput {
+            nanoda_passed: true, nanoda_stack_bytes: RELEASE_CORE_NANODA_STACK_BYTES,
+            nanoda_decls_checked: 100, expected_dag_decls: 100,
+            con_ron_passed: true, con_ron_verified_mode: true,
+            con_ron_decls_checked: 80, expected_top_level_decls: 80,
+            paranoid_passed: true, paranoid_fresh_sentinel: true,
+        };
+        assert_eq!(validate_triple_kernel_quorum(&q_ok), Ok(()));
+        assert_eq!(
+            validate_triple_kernel_quorum(&TripleKernelQuorumInput { nanoda_stack_bytes: 16 * 1024 * 1024, ..q_ok }),
+            Err(ReleaseCheckerCoreError::NanodaStackLimitInvalid)
+        );
+        assert_eq!(
+            validate_triple_kernel_quorum(&TripleKernelQuorumInput { paranoid_fresh_sentinel: false, ..q_ok }),
+            Err(ReleaseCheckerCoreError::ParanoidFailed)
+        );
+
+        let cut_ok = OptionBCutoverAdmissionInput {
+            export_blake3_matches: true, binding_matches: true, verification_depth_matches: true,
+            statement_authority_matches: true, trust_model_matches: true,
+            replay_nanoda_stack_bytes: RELEASE_CORE_NANODA_STACK_BYTES,
+            toolchain_nanoda_stack_bytes: RELEASE_CORE_NANODA_STACK_BYTES,
+            paranoid_passed: true, nanoda_decls_checked: 10, dag_decl_count: 10,
+            con_ron_decls_checked: 8, dag_top_level_decl_count: 8,
+            axioms_match_export: true, all_axioms_permitted: true,
+            manifest_spec_id_matches: true, manifest_contract_id_matches: true,
+            manifest_abi_id_matches: true, manifest_closure_matches: true,
+            manifest_theorem_ast_matches: true,
+        };
+        assert!(validate_option_b_cutover_admission(&cut_ok).is_ok());
+        assert_eq!(
+            validate_option_b_cutover_admission(&OptionBCutoverAdmissionInput { all_axioms_permitted: false, ..cut_ok }),
+            Err(ReleaseCheckerCoreError::ForbiddenAxiom)
+        );
+        assert_eq!(validate_verified_stack_bound_mint(true, false, true, true), Ok(()));
+        assert_eq!(validate_verified_stack_bound_mint(false, false, true, true), Err(ReleaseCheckerCoreError::LegacyStatementForbidden));
+        assert_eq!(classify_con_ron_exit_code(true, true, 0), CoreConRonExitKind::Accepted);
+        assert_eq!(classify_con_ron_exit_code(false, true, 1), CoreConRonExitKind::Rejected);
+        assert_eq!(classify_con_ron_exit_code(false, true, 2), CoreConRonExitKind::Declined);
+        assert_eq!(classify_con_ron_exit_code(false, false, -1), CoreConRonExitKind::Failed);
     }
 }

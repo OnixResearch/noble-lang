@@ -10,6 +10,9 @@ use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{Stri
 use core::fmt;
 
 use noble_pcc_elf_core::nssa_merkle_core::{self, NssaDefInitBitset, NSSA_MAX_SLOTS};
+use noble_pcc_elf_core::tcb_parsers::nssa_parser_core::{
+    self, NssaParserCoreError,
+};
 
 use crate::ast::{
     AstError, Blake3Hex, ByteOrder, CalleeLookup, CheckedDefInit, EmptyCalleeResolver, LoadWidth,
@@ -53,56 +56,38 @@ pub fn seq_sw_stmts(stmts: Vec<StoreWorldStmt>) -> StoreWorldStmt {
 }
 
 fn strip_comment(line: &str) -> &str {
-    match line.find("//") {
-        Some(idx) => &line[..idx],
-        None => line,
-    }
+    let end = nssa_parser_core::strip_comment_end(line.as_bytes());
+    &line[..end]
 }
 
 fn validate_ident(name: &str, line_no: usize) -> Result<String, AstError> {
     let trimmed = name.trim();
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
-        return Err(parse_err(line_no, "empty function identifier"));
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-        return Err(parse_err(line_no, format!("invalid function identifier `{trimmed}`")));
+    match nssa_parser_core::validate_nssa_ident(trimmed.as_bytes()) {
+        Ok(()) => Ok(trimmed.to_string()),
+        Err(NssaParserCoreError::EmptyIdent) => Err(parse_err(line_no, "empty function identifier")),
+        Err(_) => Err(parse_err(line_no, format!("invalid function identifier `{trimmed}`"))),
     }
-    Ok(trimmed.to_string())
 }
 
 pub(crate) fn validate_var_name(name: &str, line_no: usize) -> Result<String, AstError> {
     let trimmed = name.trim();
-    let Some(rest) = trimmed.strip_prefix('%') else {
-        return Err(parse_err(line_no, format!("expected SSA variable starting with `%`, got `{trimmed}`")));
-    };
-    if rest.is_empty() || !rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.') {
-        return Err(parse_err(line_no, format!("invalid SSA variable name `{trimmed}`")));
+    match nssa_parser_core::validate_nssa_var_name(trimmed.as_bytes()) {
+        Ok(()) => Ok(trimmed.to_string()),
+        Err(NssaParserCoreError::MissingVarPrefix) => Err(parse_err(
+            line_no,
+            format!("expected SSA variable starting with `%`, got `{trimmed}`"),
+        )),
+        Err(_) => Err(parse_err(line_no, format!("invalid SSA variable name `{trimmed}`"))),
     }
-    Ok(trimmed.to_string())
 }
 
 pub(crate) fn parse_u64_imm(tok: &str, line_no: usize) -> Result<u64, AstError> {
-    let s = tok.trim().replace('_', "");
-    if s.starts_with('+') {
-        return Err(parse_err(line_no, format!("leading `+` not permitted in immediate `{tok}`")));
-    }
-    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        if hex.starts_with('+') || hex.starts_with('-') {
-            return Err(parse_err(line_no, format!("invalid signed hex immediate `{tok}`")));
+    match nssa_parser_core::parse_nssa_u64_imm(tok.as_bytes()) {
+        Ok(v) => Ok(v),
+        Err(NssaParserCoreError::LeadingPlusForbidden) => {
+            Err(parse_err(line_no, format!("leading `+` not permitted in immediate `{tok}`")))
         }
-        u64::from_str_radix(hex, 16)
-            .map_err(|e| parse_err(line_no, format!("invalid hex immediate `{tok}`: {e}")))
-    } else if let Some(neg) = s.strip_prefix('-') {
-        if neg.starts_with('+') || neg.starts_with('-') {
-            return Err(parse_err(line_no, format!("invalid negative immediate `{tok}`")));
-        }
-        let mag = neg.parse::<u64>()
-            .map_err(|e| parse_err(line_no, format!("invalid negative immediate `{tok}`: {e}")))?;
-        Ok(0u64.wrapping_sub(mag))
-    } else {
-        s.parse::<u64>()
-            .map_err(|e| parse_err(line_no, format!("invalid integer immediate `{tok}`: {e}")))
+        Err(_) => Err(parse_err(line_no, format!("invalid integer immediate `{tok}`"))),
     }
 }
 
@@ -121,17 +106,22 @@ fn parse_arg_idx(tok: &str, line_no: usize) -> Result<usize, AstError> {
 }
 
 fn split_call_syntax<'a>(call_expr: &'a str, line_no: usize, kind: &str, missing_code: &str) -> Result<(&'a str, &'a str), AstError> {
-    let open = call_expr.find('(').ok_or_else(|| parse_err(line_no, format!("expected `(` in {kind} `{call_expr}`")))?;
-    let close = call_expr.rfind(')').ok_or_else(|| parse_err(line_no, format!("expected `)` in {kind} `{call_expr}`")))?;
-    if close < open || !call_expr[close.saturating_add(1)..].trim().is_empty() {
-        return Err(parse_err(line_no, format!("malformed {kind} expression `{call_expr}`")));
-    }
+    let (hash_pos, open, close) = match nssa_parser_core::find_call_parens_and_hash(call_expr.as_bytes()) {
+        Ok(tuple) => tuple,
+        Err(NssaParserCoreError::MissingCallHashBinding) => {
+            return Err(coded_err(
+                missing_code,
+                line_no,
+                format!("{kind} target `{call_expr}` missing mandatory `#<blake3>` hash binding"),
+            ));
+        }
+        Err(_) => return Err(parse_err(line_no, format!("malformed {kind} expression `{call_expr}`"))),
+    };
     let target = call_expr[..open].trim();
-    let (_, hash_selector) = target.split_once('#').ok_or_else(|| {
-        coded_err(missing_code, line_no, format!("{kind} target `{target}` missing mandatory `#<blake3>` hash binding"))
-    })?;
+    let hash_selector = &call_expr[hash_pos.saturating_add(1)..open];
     let hash_selector = if kind == "call_sw" {
-        hash_selector
+        // Preserve exact target trim semantics: slice past `#` inside `target`.
+        target.split_once('#').map_or(hash_selector, |(_, h)| h)
     } else {
         hash_selector.trim()
     };
@@ -796,13 +786,19 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
 pub fn parse_store_world_ssa_with_resolver<R: CalleeLookup>(
     src: &str, resolver: &R,
 ) -> Result<StoreWorldSsaProgram, AstError> {
-    if src.len() > MAX_STORE_WORLD_SSA_BYTES {
+    if nssa_parser_core::validate_nssa_source_envelope(src.as_bytes(), MAX_STORE_WORLD_SSA_BYTES).is_err() {
         return Err(AstError::new(
-            "E_SW_PARSE", format!("StoreWorld .nssa source size {} exceeds limit {}", src.len(), MAX_STORE_WORLD_SSA_BYTES),
+            "E_SW_PARSE", format!("StoreWorld .nssa source size {} exceeds limit {} or invalid UTF-8", src.len(), MAX_STORE_WORLD_SSA_BYTES),
         ));
     }
     let mut parser = SwParser::new(src, resolver);
-    parser.parse_program()
+    let program = parser.parse_program()?;
+    if nssa_parser_core::validate_nssa_source_structure(src.as_bytes()).is_err() {
+        return Err(AstError::new(
+            "E_SW_PARSE", "StoreWorld .nssa source failed Verus structural validation",
+        ));
+    }
+    Ok(program)
 }
 
 /// Parse a leaf `StoreWorld` `.nssa` source string (zero external `call`/`call_sw` edges).

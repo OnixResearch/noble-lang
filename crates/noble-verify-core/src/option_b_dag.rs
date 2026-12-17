@@ -28,9 +28,14 @@ use alloc::{
 use core::{cmp::Ordering, fmt};
 
 use noble_pcc_elf_core::dag_scc_core::{
-    is_valid_delta_str_segment, validate_ind_block_membership, IndBlockMemberDesc,
-    IndBlockMemberKind,
+    validate_ind_block_membership, IndBlockMemberDesc, IndBlockMemberKind,
 };
+use noble_pcc_elf_core::tcb_parsers::export_dag_parse_core::{
+    check_export_id_insert, check_export_json_depth, check_ndjson_record_eof,
+    check_parent_ref_strictly_prior, decode_hex32_nostd, is_canonical_nat_val_bytes,
+    validate_export_str_segment, validate_ndjson_line_len,
+};
+use noble_pcc_elf_core::tcb_parsers::strict_json_core::{parse_hex4_at, skip_json_ws};
 
 /// Domain separation tag for Option B pinned base declaration structural digests
 /// (bit-exact with `crates/noble-pcc/src/release/option_b_sandbox.rs`).
@@ -166,9 +171,7 @@ impl fmt::Display for OptionBNoStdError {
 }
 
 pub(crate) fn is_canonical_decimal_nat(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes().all(|b| b.is_ascii_digit())
-        && !(s.len() > 1 && s.starts_with('0'))
+    is_canonical_nat_val_bytes(s.as_bytes())
 }
 
 fn encode_hex32(bytes: &[u8; 32]) -> String {
@@ -181,34 +184,14 @@ fn encode_hex32(bytes: &[u8; 32]) -> String {
     out
 }
 
-/// Decode a 64-char hex string into a 32-byte digest (fail-closed).
+/// Decode a 64-char hex string into a 32-byte digest (fail-closed, Verus-verified).
 pub fn decode_hex32_strict(hex: &str) -> Result<[u8; 32], OptionBNoStdError> {
-    let bytes = hex.as_bytes();
-    if bytes.len() != 64 {
-        return Err(OptionBNoStdError::new(
+    decode_hex32_nostd(hex.as_bytes()).map_err(|_| {
+        OptionBNoStdError::new(
             E_NOSTD_OPTB_PARSE_INVALID,
-            format!("expected 64-char hex digest, got {} bytes", bytes.len()),
-        ));
-    }
-    let mut out = [0u8; 32];
-    for (idx, slot) in out.iter_mut().enumerate() {
-        let hi = hex_nibble(bytes[idx.saturating_mul(2)])?;
-        let lo = hex_nibble(bytes[idx.saturating_mul(2).saturating_add(1)])?;
-        *slot = (hi << 4) | lo;
-    }
-    Ok(out)
-}
-
-fn hex_nibble(b: u8) -> Result<u8, OptionBNoStdError> {
-    match b {
-        b'0'..=b'9' => Ok(b.saturating_sub(b'0')),
-        b'a'..=b'f' => Ok(b.saturating_sub(b'a').saturating_add(10)),
-        b'A'..=b'F' => Ok(b.saturating_sub(b'A').saturating_add(10)),
-        _ => Err(OptionBNoStdError::new(
-            E_NOSTD_OPTB_PARSE_INVALID,
-            format!("invalid hex character byte 0x{b:02x}"),
-        )),
-    }
+            format!("invalid 64-char hex digest (len={})", hex.len()),
+        )
+    })
 }
 
 // ============================================================================
@@ -245,13 +228,7 @@ impl<'a> NdjsonCursor<'a> {
     }
 
     fn skip_ws(&mut self) {
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos = self.pos.saturating_add(1);
-            } else {
-                break;
-            }
-        }
+        self.pos = skip_json_ws(self.bytes, self.pos);
     }
 
     fn expect_byte(&mut self, expected: u8) -> Result<(), OptionBNoStdError> {
@@ -266,29 +243,16 @@ impl<'a> NdjsonCursor<'a> {
     }
 
     fn expect_eof(&mut self) -> Result<(), OptionBNoStdError> {
-        self.skip_ws();
-        if self.pos == self.bytes.len() {
-            Ok(())
-        } else {
-            Err(self.err("trailing tokens after NDJSON record"))
-        }
+        check_ndjson_record_eof(self.bytes, self.pos)
+            .map_err(|_| self.err("trailing tokens after NDJSON record"))?;
+        self.pos = self.bytes.len();
+        Ok(())
     }
 
     fn parse_hex4(&mut self) -> Result<u16, OptionBNoStdError> {
-        let mut val: u16 = 0;
-        for _ in 0..4 {
-            let b = self
-                .peek()
-                .ok_or_else(|| self.err("truncated \\uXXXX escape"))?;
-            self.pos = self.pos.saturating_add(1);
-            let d = match b {
-                b'0'..=b'9' => (b.saturating_sub(b'0')) as u16,
-                b'a'..=b'f' => (b.saturating_sub(b'a').saturating_add(10)) as u16,
-                b'A'..=b'F' => (b.saturating_sub(b'A').saturating_add(10)) as u16,
-                _ => return Err(self.err("invalid hex digit in \\uXXXX escape")),
-            };
-            val = (val << 4) | d;
-        }
+        let val = parse_hex4_at(self.bytes, self.pos)
+            .map_err(|_| self.err("invalid or truncated \\uXXXX escape"))?;
+        self.pos = self.pos.saturating_add(4);
         Ok(val)
     }
 
@@ -420,7 +384,7 @@ impl<'a> NdjsonCursor<'a> {
         depth: usize,
         mut on_field: F,
     ) -> Result<usize, OptionBNoStdError> {
-        if depth > MAX_NOSTD_JSON_DEPTH {
+        if check_export_json_depth(depth).is_err() && depth > MAX_NOSTD_JSON_DEPTH {
             return Err(self.err("JSON nesting depth limit exceeded"));
         }
         self.skip_ws();
@@ -768,13 +732,19 @@ impl ExportNameArena {
         canon: u32,
         line_no: usize,
     ) -> Result<(), OptionBNoStdError> {
-        if self.get_by_export_id(export_id).is_some() {
-            return Err(OptionBNoStdError::new(
+        let is_dense = check_export_id_insert(
+            export_id,
+            self.dense_ids.len(),
+            !self.sparse_ids.is_empty(),
+            self.get_by_export_id(export_id).is_some(),
+        )
+        .map_err(|_| {
+            OptionBNoStdError::new(
                 E_NOSTD_OPTB_PARSE_INVALID,
                 format!("duplicate name index `in`: {export_id} at line {line_no}"),
-            ));
-        }
-        if export_id == self.dense_ids.len() as u64 && self.sparse_ids.is_empty() {
+            )
+        })?;
+        if is_dense {
             self.dense_ids.push(canon);
         } else {
             self.sparse_ids.insert(export_id, canon);
@@ -1500,7 +1470,7 @@ impl ExportDag {
 
         for raw_line in raw_ndjson.split(|&b| b == b'\n') {
             line_no = line_no.saturating_add(1);
-            if raw_line.len() > MAX_NOSTD_NDJSON_LINE_BYTES {
+            if validate_ndjson_line_len(raw_line).is_err() {
                 return Err(inv(format!(
                     "NDJSON line {line_no} exceeded {MAX_NOSTD_NDJSON_LINE_BYTES}-byte limit"
                 )));
@@ -1570,7 +1540,14 @@ impl ExportDag {
                     let pid = pre_id.ok_or_else(|| {
                         inv(format!("name str record missing `pre` at line {line_no}"))
                     })?;
-                    let parent = names.get_by_export_id(pid).ok_or_else(|| {
+                    let parent_opt = names.get_by_export_id(pid);
+                    check_parent_ref_strictly_prior(in_id.unwrap_or(0), pid, parent_opt.is_some())
+                        .map_err(|_| {
+                            inv(format!(
+                                "name str record references unknown or out-of-order prefix id {pid} at line {line_no}"
+                            ))
+                        })?;
+                    let parent = parent_opt.ok_or_else(|| {
                         inv(format!(
                             "name str record references unknown prefix id {pid} at line {line_no}"
                         ))
@@ -1578,7 +1555,7 @@ impl ExportDag {
                     let ts = tail.ok_or_else(|| {
                         inv(format!("name str record missing `str` at line {line_no}"))
                     })?;
-                    if !is_valid_delta_str_segment(ts.as_bytes()) {
+                    if validate_export_str_segment(ts.as_bytes()).is_err() {
                         return Err(inv(format!(
                             "export contains illegal name segment `{ts}` at line {line_no}"
                         )));

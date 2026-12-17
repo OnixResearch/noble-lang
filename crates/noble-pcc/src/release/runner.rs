@@ -275,28 +275,26 @@ pub(super) fn classify_con_ron_outcome(
     out: &SubprocessOutcome,
     mod_name: &str,
 ) -> Result<usize, ReleaseDenial> {
-    match (out.success, out.exit_code) {
-        (true, Some(0)) => parse_con_ron_verified_count(&out.stdout, &out.stderr),
-        (_, Some(1)) => Err(ReleaseDenial::new(
+    use noble_pcc_elf_core::tcb_parsers::release_checker_core::{
+        classify_con_ron_exit_code, CoreConRonExitKind,
+    };
+    let (has_code, code) = match out.exit_code {
+        Some(c) => (true, c),
+        None => (false, -1),
+    };
+    match classify_con_ron_exit_code(out.success, has_code, code) {
+        CoreConRonExitKind::Accepted => parse_con_ron_verified_count(&out.stdout, &out.stderr),
+        CoreConRonExitKind::Rejected => Err(ReleaseDenial::new(
             "E_RELEASE_CON_RON_REJECTED",
-            format!(
-                "pinned con-ron --verified rejected `{mod_name}` (exit 1): {}\n{}",
-                out.stdout, out.stderr
-            ),
+            format!("pinned con-ron --verified rejected `{mod_name}` (exit 1): {}\n{}", out.stdout, out.stderr),
         )),
-        (_, Some(2)) => Err(ReleaseDenial::new(
+        CoreConRonExitKind::Declined => Err(ReleaseDenial::new(
             "E_RELEASE_CON_RON_DECLINED",
-            format!(
-                "pinned con-ron --verified declined `{mod_name}` (exit 2): {}\n{}",
-                out.stdout, out.stderr
-            ),
+            format!("pinned con-ron --verified declined `{mod_name}` (exit 2): {}\n{}", out.stdout, out.stderr),
         )),
-        (_, other) => Err(ReleaseDenial::new(
+        CoreConRonExitKind::Failed => Err(ReleaseDenial::new(
             "E_RELEASE_CON_RON_FAILED",
-            format!(
-                "pinned con-ron --verified failed for `{mod_name}` (exit {other:?}): {}\n{}",
-                out.stdout, out.stderr
-            ),
+            format!("pinned con-ron --verified failed for `{mod_name}` (exit {:?}): {}\n{}", out.exit_code, out.stdout, out.stderr),
         )),
     }
 }
