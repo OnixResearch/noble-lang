@@ -414,37 +414,11 @@ where
 }
 
 fn is_valid_loopback_host(host: &str) -> bool {
-    let h = host.trim();
-    if h.is_empty() {
-        return false;
-    }
-    if let Some(rest) = h.strip_prefix("[::1]") {
-        return rest.is_empty()
-            || rest
-                .strip_prefix(':')
-                .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
-    }
-    let (name, port_opt) = match h.split_once(':') {
-        Some((n, p)) => (n, Some(p)),
-        None => (h, None),
-    };
-    if let Some(port) = port_opt {
-        if port.is_empty() || port.parse::<u16>().is_err() {
-            return false;
-        }
-    }
-    name == "127.0.0.1" || name.eq_ignore_ascii_case("localhost")
+    noble_pcc_core::firewall_http_core::is_valid_loopback_host_bytes(host.as_bytes())
 }
 
 fn is_allowed_loopback_origin(origin: &str) -> bool {
-    let trimmed = origin.trim();
-    if let Some(host) = trimmed.strip_prefix("http://") {
-        return is_valid_loopback_host(host);
-    }
-    if let Some(host) = trimmed.strip_prefix("https://") {
-        return is_valid_loopback_host(host);
-    }
-    false
+    noble_pcc_core::firewall_http_core::is_allowed_loopback_origin_bytes(origin.as_bytes())
 }
 
 fn is_json_content_type(ct: &str) -> bool {
@@ -461,34 +435,6 @@ fn ct_bytes_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
-}
-
-fn is_valid_http_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.bytes().all(|b| {
-            b.is_ascii_alphanumeric()
-                || matches!(
-                    b,
-                    b'!' | b'#'
-                        | b'$'
-                        | b'%'
-                        | b'&'
-                        | b'\''
-                        | b'*'
-                        | b'+'
-                        | b'-'
-                        | b'.'
-                        | b'^'
-                        | b'_'
-                        | b'`'
-                        | b'|'
-                        | b'~'
-                )
-        })
-}
-
-fn has_disallowed_http_ctrl(s: &str) -> bool {
-    s.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
 }
 
 fn handle_http_connection<F>(
@@ -544,24 +490,29 @@ where
             br#"{"error":"non-utf8 request line"}"#,
         );
     };
-    if has_disallowed_http_ctrl(req_str) {
-        return write_http_response(
-            &mut stream,
-            "400 Bad Request",
-            br#"{"error":"control char in request line"}"#,
-        );
-    }
-    let parts: Vec<&str> = req_str.split(' ').collect();
-    if parts.len() != 3 || parts[2] != "HTTP/1.1" {
-        return write_http_response(
-            &mut stream,
-            "400 Bad Request",
-            br#"{"error":"strict HTTP/1.1 request line required"}"#,
-        );
-    }
-    let http_method = parts[0];
-    let http_path = parts[1];
+    let parsed_rl = match noble_pcc_core::firewall_http_core::parse_http11_request_line(
+        req_str.as_bytes(),
+    ) {
+        Ok(rl) => rl,
+        Err(noble_pcc_core::firewall_http_core::HttpCoreError::ControlCharForbidden) => {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"control char in request line"}"#,
+            );
+        }
+        Err(_) => {
+            return write_http_response(
+                &mut stream,
+                "400 Bad Request",
+                br#"{"error":"strict HTTP/1.1 request line required"}"#,
+            );
+        }
+    };
+    let http_method = &req_str[..parsed_rl.method_end];
+    let http_path = &req_str[parsed_rl.path_start..parsed_rl.path_end];
 
+    let mut seen_headers = noble_pcc_core::firewall_http_core::new_security_header_seen();
     let mut content_length: Option<usize> = None;
     let mut host_header: Option<String> = None;
     let mut origin_header: Option<String> = None;
@@ -607,113 +558,99 @@ where
                 br#"{"error":"non-utf8 header"}"#,
             );
         };
-        if has_disallowed_http_ctrl(line_str) {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                br#"{"error":"control char in header"}"#,
-            );
-        }
-        // Reject obs-fold (leading SP/HTAB) fail-closed per RFC 9112 §5.2.
-        if line_str.starts_with(' ') || line_str.starts_with('\t') {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                br#"{"error":"obs-fold header forbidden"}"#,
-            );
-        }
-        let Some(colon) = line_str.find(':') else {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                br#"{"error":"header missing colon"}"#,
-            );
+        let parsed_hdr = match noble_pcc_core::firewall_http_core::parse_and_record_http_header(
+            line_str.as_bytes(),
+            &mut seen_headers,
+        ) {
+            Ok(h) => h,
+            Err(err) => {
+                let err_body: &[u8] = match err {
+                    noble_pcc_core::firewall_http_core::HttpCoreError::ControlCharForbidden => {
+                        br#"{"error":"control char in header"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::ObsFoldForbidden => {
+                        br#"{"error":"obs-fold header forbidden"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::MissingColon => {
+                        br#"{"error":"header missing colon"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::InvalidHeaderName => {
+                        br#"{"error":"invalid header field name"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::TransferEncodingForbidden => {
+                        br#"{"error":"Transfer-Encoding forbidden (anti-smuggling)"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::DuplicateContentLength => {
+                        br#"{"error":"duplicate Content-Length header forbidden"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::DuplicateHost => {
+                        br#"{"error":"duplicate Host header forbidden"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::DuplicateOrigin => {
+                        br#"{"error":"duplicate Origin header forbidden"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::DuplicateSecFetchSite => {
+                        br#"{"error":"duplicate Sec-Fetch-Site header forbidden"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::DuplicateContentType => {
+                        br#"{"error":"duplicate Content-Type header forbidden"}"#
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::DuplicateAuthorization => {
+                        br#"{"error":"duplicate Authorization header forbidden"}"#
+                    }
+                    _ => br#"{"error":"malformed HTTP header"}"#,
+                };
+                return write_http_response(&mut stream, "400 Bad Request", err_body);
+            }
         };
-        // RFC 9112 §5.1: NO whitespace allowed between header field-name and colon!
-        let name = &line_str[..colon];
-        if !is_valid_http_header_name(name) {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                br#"{"error":"invalid header field name"}"#,
-            );
-        }
-        let val = line_str[colon.saturating_add(1)..].trim_matches(|c| c == ' ' || c == '\t');
-        if name.eq_ignore_ascii_case("transfer-encoding") {
-            return write_http_response(
-                &mut stream,
-                "400 Bad Request",
-                br#"{"error":"Transfer-Encoding forbidden (anti-smuggling)"}"#,
-            );
-        }
-        if name.eq_ignore_ascii_case("content-length") {
-            if content_length.is_some() {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"duplicate Content-Length header forbidden"}"#,
-                );
+        let val = &line_str[parsed_hdr.val_start..parsed_hdr.val_end];
+        match parsed_hdr.kind {
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::ContentLength => {
+                let parsed_cl_u64 = match noble_pcc_core::firewall_http_core::parse_strict_content_length_bytes(
+                    val.as_bytes(),
+                ) {
+                    Ok(v) => v,
+                    Err(noble_pcc_core::firewall_http_core::HttpCoreError::ContentLengthOverflow) => {
+                        return write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            br#"{"error":"Content-Length overflow"}"#,
+                        );
+                    }
+                    Err(_) => {
+                        return write_http_response(
+                            &mut stream,
+                            "400 Bad Request",
+                            br#"{"error":"invalid Content-Length header"}"#,
+                        );
+                    }
+                };
+                let Ok(parsed_cl) = usize::try_from(parsed_cl_u64) else {
+                    return write_http_response(
+                        &mut stream,
+                        "400 Bad Request",
+                        br#"{"error":"Content-Length overflow"}"#,
+                    );
+                };
+                content_length = Some(parsed_cl);
             }
-            if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"invalid Content-Length header"}"#,
-                );
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::Host => {
+                host_header = Some(val.to_string());
             }
-            let Ok(parsed_cl) = val.parse::<usize>() else {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"Content-Length overflow"}"#,
-                );
-            };
-            content_length = Some(parsed_cl);
-        } else if name.eq_ignore_ascii_case("host") {
-            if host_header.is_some() {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"duplicate Host header forbidden"}"#,
-                );
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::Origin => {
+                origin_header = Some(val.to_string());
             }
-            host_header = Some(val.to_string());
-        } else if name.eq_ignore_ascii_case("origin") {
-            if origin_header.is_some() {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"duplicate Origin header forbidden"}"#,
-                );
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::SecFetchSite => {
+                sec_fetch_site = Some(val.to_string());
             }
-            origin_header = Some(val.to_string());
-        } else if name.eq_ignore_ascii_case("sec-fetch-site") {
-            if sec_fetch_site.is_some() {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"duplicate Sec-Fetch-Site header forbidden"}"#,
-                );
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::ContentType => {
+                content_type = Some(val.to_string());
             }
-            sec_fetch_site = Some(val.to_string());
-        } else if name.eq_ignore_ascii_case("content-type") {
-            if content_type.is_some() {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"duplicate Content-Type header forbidden"}"#,
-                );
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::Authorization => {
+                auth_header = Some(val.to_string());
             }
-            content_type = Some(val.to_string());
-        } else if name.eq_ignore_ascii_case("authorization") {
-            if auth_header.is_some() {
-                return write_http_response(
-                    &mut stream,
-                    "400 Bad Request",
-                    br#"{"error":"duplicate Authorization header forbidden"}"#,
-                );
-            }
-            auth_header = Some(val.to_string());
+            noble_pcc_core::firewall_http_core::HttpHeaderKind::TransferEncoding
+            | noble_pcc_core::firewall_http_core::HttpHeaderKind::Other => {}
         }
     }
 
@@ -821,17 +758,8 @@ where
 }
 
 fn extract_bearer_token(header: &str) -> Option<&str> {
-    let bytes = header.as_bytes();
-    if bytes.len() < 7 {
-        return None;
-    }
-    if !header.get(..6)?.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    if bytes[6] != b' ' {
-        return None;
-    }
-    header.get(7..)
+    let start = noble_pcc_core::firewall_http_core::extract_bearer_token_start(header.as_bytes())?;
+    header.get(start..)
 }
 
 fn write_http_response(
@@ -1193,6 +1121,30 @@ mod tests {
         assert!(
             resp.starts_with("HTTP/1.1 200 OK\r\n"),
             "case-insensitive BEARER auth scheme MUST succeed, got: {resp}"
+        );
+
+        // 6. Duplicate Host header -> 400 Bad Request (Verus firewall_http_core)
+        let dup_host = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: localhost\r\n\r\n";
+        let resp = send_raw_http_to_server(dup_host, None);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "duplicate Host header MUST return 400, got: {resp}"
+        );
+
+        // 7. DNS-rebinding Host: evil.example -> 403 Forbidden
+        let rebind_host = "GET /health HTTP/1.1\r\nHost: evil.example\r\n\r\n";
+        let resp = send_raw_http_to_server(rebind_host, None);
+        assert!(
+            resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "DNS-rebinding Host MUST return 403, got: {resp}"
+        );
+
+        // 8. Transfer-Encoding smuggling -> 400 Bad Request
+        let te_smuggle = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let resp = send_raw_http_to_server(te_smuggle, None);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "Transfer-Encoding MUST return 400, got: {resp}"
         );
     }
 }

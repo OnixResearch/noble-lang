@@ -566,6 +566,44 @@ pub fn authenticate_policy_bundle_from_paths_with_policy_pin(
     )
 }
 
+#[cfg(feature = "posix-host")]
+fn parse_hex32_strict(hex: &str, label: &str) -> Result<[u8; 32], FirewallError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != 64 {
+        return Err(FirewallError::new(
+            E_POLICY_UNVERIFIED,
+            format!("{label} must be 64 lowercase hex chars"),
+        ));
+    }
+    let mut out = [0u8; 32];
+    let mut i = 0usize;
+    while i < 32 {
+        let hi = match bytes[i * 2] {
+            b'0'..=b'9' => bytes[i * 2] - b'0',
+            b'a'..=b'f' => bytes[i * 2] - b'a' + 10,
+            _ => {
+                return Err(FirewallError::new(
+                    E_POLICY_UNVERIFIED,
+                    format!("{label} contains non-lowercase-hex byte"),
+                ));
+            }
+        };
+        let lo = match bytes[i * 2 + 1] {
+            b'0'..=b'9' => bytes[i * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[i * 2 + 1] - b'a' + 10,
+            _ => {
+                return Err(FirewallError::new(
+                    E_POLICY_UNVERIFIED,
+                    format!("{label} contains non-lowercase-hex byte"),
+                ));
+            }
+        };
+        out[i] = (hi << 4) | lo;
+        i += 1;
+    }
+    Ok(out)
+}
+
 /// Authenticate a gatekeeper `.npkg` policy bundle from disk with explicit
 /// [`PolicyPinRequirement`] enforcement.
 #[cfg(feature = "posix-host")]
@@ -592,33 +630,74 @@ pub fn authenticate_policy_bundle_from_paths_with_requirement(
             )?;
             let npkg_bytes =
                 read_regular_file_bounded(npkg_path, NPKG_MAX_FILE_BYTES, "gatekeeper .npkg")?;
-            let computed_npkg_blake3 = blake3::hash(&npkg_bytes).to_hex().to_string();
-            if !ct_str_eq(&computed_npkg_blake3, &admitted.npkg_blake3) {
-                return Err(FirewallError::new(
-                    E_POLICY_UNVERIFIED,
-                    format!(
-                        "on-disk .npkg BLAKE3 `{computed_npkg_blake3}` disagrees with noble-execd admitted `{}`",
-                        admitted.npkg_blake3
-                    ),
-                ));
-            }
+            let computed_npkg_hash = *blake3::hash(&npkg_bytes).as_bytes();
             let core_view = verify_npkg_structural_bytes(&npkg_bytes)
                 .map_err(|e| FirewallError::from_verify_core(&e))?;
-            if !ct_str_eq(&encode_hex(core_view.header_blake3()), &admitted.header_blake3)
-                || !ct_str_eq(&encode_hex(core_view.spec_id()), &admitted.spec_id)
-                || !ct_str_eq(&encode_hex(core_view.contract_id()), &admitted.contract_id)
-                || !ct_str_eq(&encode_hex(core_view.abi_id()), &admitted.abi_id)
-                || !ct_str_eq(&encode_hex(core_view.artifact_blake3()), &admitted.artifact_blake3)
-            {
-                return Err(FirewallError::new(
-                    E_POLICY_UNVERIFIED,
-                    "on-disk .npkg container digests disagreed with noble-execd LibraryAdmit response",
-                ));
-            }
             let metadata_pinned =
                 check_npkg_metadata_policy_binding(core_view.metadata_slice(), &policy_blake3)?;
             let policy_pinned = cli_pinned || metadata_pinned;
-            enforce_policy_pin_requirement(policy_pinned, pin_requirement)?;
+            let policy_b3_bytes = parse_hex32_strict(&policy_blake3, "policy_blake3")?;
+            let pinned_policy_bytes = if let Some(exp) = expected_policy_blake3 {
+                parse_hex32_strict(exp.trim(), "expected_policy_blake3")?
+            } else {
+                policy_b3_bytes
+            };
+            let binding = noble_pcc_core::firewall_http_core::ExecdAdmitDigestBinding {
+                computed_npkg_blake3: computed_npkg_hash,
+                admitted_npkg_blake3: parse_hex32_strict(
+                    &admitted.npkg_blake3,
+                    "admitted.npkg_blake3",
+                )?,
+                core_header_blake3: *core_view.header_blake3(),
+                admitted_header_blake3: parse_hex32_strict(
+                    &admitted.header_blake3,
+                    "admitted.header_blake3",
+                )?,
+                core_spec_id: *core_view.spec_id(),
+                admitted_spec_id: parse_hex32_strict(&admitted.spec_id, "admitted.spec_id")?,
+                core_contract_id: *core_view.contract_id(),
+                admitted_contract_id: parse_hex32_strict(
+                    &admitted.contract_id,
+                    "admitted.contract_id",
+                )?,
+                core_abi_id: *core_view.abi_id(),
+                admitted_abi_id: parse_hex32_strict(&admitted.abi_id, "admitted.abi_id")?,
+                core_artifact_blake3: *core_view.artifact_blake3(),
+                admitted_artifact_blake3: parse_hex32_strict(
+                    &admitted.artifact_blake3,
+                    "admitted.artifact_blake3",
+                )?,
+                policy_blake3: policy_b3_bytes,
+                has_pinned_policy_digest: policy_pinned,
+                pinned_policy_blake3: pinned_policy_bytes,
+                require_policy_pin: matches!(
+                    pin_requirement,
+                    PolicyPinRequirement::RequireCryptographicPin
+                ),
+            };
+            noble_pcc_core::firewall_http_core::verify_execd_library_admit_binding(&binding)
+                .map_err(|err| match err {
+                    noble_pcc_core::firewall_http_core::HttpCoreError::ExecdNpkgDigestMismatch => {
+                        FirewallError::new(
+                            E_POLICY_UNVERIFIED,
+                            format!(
+                                "on-disk .npkg BLAKE3 `{}` disagrees with noble-execd admitted `{}`",
+                                encode_hex(&computed_npkg_hash),
+                                admitted.npkg_blake3
+                            ),
+                        )
+                    }
+                    noble_pcc_core::firewall_http_core::HttpCoreError::PolicyPinRequired => {
+                        FirewallError::new(
+                            E_POLICY_UNVERIFIED,
+                            "policy.json is unauthenticated: supply --expected-policy-blake3 or pin `policy_blake3` in .npkg metadata",
+                        )
+                    }
+                    _ => FirewallError::new(
+                        E_POLICY_UNVERIFIED,
+                        "on-disk .npkg container digests or policy pin disagreed with noble-execd LibraryAdmit response",
+                    ),
+                })?;
             if let Some(req_sym) = policy.expected_npkg_symbol() {
                 if !admitted.verified_symbols.iter().any(|s| s == req_sym) {
                     return Err(FirewallError::new(

@@ -506,62 +506,101 @@ pub fn recover_ceremony_state_forward_burn(
     let (journal_next, journal_chain, tail_entry) =
         replay_leaf_journal_with_tail(&journal_path, pubkey_blake3, height)?;
 
-    if next_leaf_index == journal_next && state_chain_blake3 == journal_chain {
-        return Ok(CeremonyCrashRecoveryOutcome::AlreadyConsistent {
-            next_leaf_index,
-            state_chain_blake3,
-        });
-    }
-
-    let Some(last_entry) = tail_entry else {
-        return Err(SignerError::new(
-            E_CEREMONY_STATE_CORRUPT,
-            "state.json disagrees with empty leaf_journal.ndjson",
-        ));
+    let recovery_input = noble_pcc_core::ceremony_journal_core::CeremonyRecoveryInput {
+        state_next_leaf: next_leaf_index,
+        journal_next_leaf: journal_next,
+        max_leaves: expected_max,
+        has_tail_entry: tail_entry.is_some(),
+        tail_reserved_leaf: tail_entry.as_ref().map_or(0, |e| e.reserved_leaf_index),
+        state_chain_matches_journal: state_chain_blake3 == journal_chain,
+        tail_prev_chain_matches_state: tail_entry
+            .as_ref()
+            .is_some_and(|e| e.prev_chain_blake3 == state_chain_blake3),
+        tail_chain_matches_journal: tail_entry
+            .as_ref()
+            .is_some_and(|e| e.chain_blake3 == journal_chain),
     };
-    let expected_next = next_leaf_index.checked_add(1).ok_or_else(|| {
-        SignerError::new(E_CEREMONY_STATE_CORRUPT, "next_leaf_index overflow")
+    let decision = noble_pcc_core::ceremony_journal_core::decide_ceremony_forward_burn(
+        recovery_input,
+    )
+    .map_err(|err| match err {
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::EmptyJournalDisagreement => {
+            SignerError::new(
+                E_CEREMONY_STATE_CORRUPT,
+                "state.json disagrees with empty leaf_journal.ndjson",
+            )
+        }
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::InvalidMaxLeaves
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::StateCursorOutOfRange
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::JournalCursorOutOfRange
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::HssCursorInvalid => {
+            SignerError::new(
+                E_CEREMONY_STATE_CORRUPT,
+                "ceremony cursor out of range during Verus crash-recovery validation",
+            )
+        }
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::ChainLinkMismatch
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::GapExceedsOneStep
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::RollbackOrStateAhead
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::TailLeafMismatch => {
+            SignerError::new(
+                E_CEREMONY_LEAF_REUSE,
+                format!(
+                    "refusing ceremony crash recovery: state next_leaf_index={next_leaf_index} is not strictly 1 leaf behind journal high-water={journal_next} with matching prev_chain_blake3"
+                ),
+            )
+        }
     })?;
-    if journal_next != expected_next
-        || last_entry.reserved_leaf_index != next_leaf_index
-        || last_entry.prev_chain_blake3 != state_chain_blake3
-        || last_entry.chain_blake3 != journal_chain
-    {
-        return Err(SignerError::new(
-            E_CEREMONY_LEAF_REUSE,
-            format!(
-                "refusing ceremony crash recovery: state next_leaf_index={next_leaf_index} is not strictly 1 leaf behind journal high-water={journal_next} with matching prev_chain_blake3"
-            ),
-        ));
+
+    match decision {
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryDecision::AlreadyConsistent {
+            next_leaf_index: consistent_next,
+        } => {
+            return Ok(CeremonyCrashRecoveryOutcome::AlreadyConsistent {
+                next_leaf_index: consistent_next,
+                state_chain_blake3,
+            });
+        }
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryDecision::ForwardBurnOneLeaf {
+            burned_leaf_index,
+            recovered_next_leaf_index,
+        } => {
+            let Some(last_entry) = tail_entry else {
+                return Err(SignerError::new(
+                    E_CEREMONY_STATE_CORRUPT,
+                    "state.json disagrees with empty leaf_journal.ndjson",
+                ));
+            };
+            issued_leaves.push(IssuedLeafRecord {
+                leaf_index: burned_leaf_index,
+                target_id: last_entry.target_id.clone(),
+                target_digest_blake3: last_entry.target_digest_blake3,
+                issued_at_utc: last_entry.recorded_at_utc,
+                chain_blake3: journal_chain.clone(),
+            });
+            let recovered_state = CeremonyLeafState {
+                schema: CEREMONY_STATE_SCHEMA.to_string(),
+                pubkey_blake3: pubkey_blake3.to_string(),
+                height,
+                max_leaves,
+                next_leaf_index: recovered_next_leaf_index,
+                state_chain_blake3: journal_chain.clone(),
+                issued_leaves,
+                last_updated_utc: current_utc_rfc3339(),
+            };
+            let recovered_bytes = serde_json::to_vec_pretty(&recovered_state).map_err(|e| {
+                SignerError::new(E_SIGNER_BAD_JSON, format!("serialize recovered state: {e}"))
+            })?;
+            atomic_write_file(&state_path, &recovered_bytes, 0o600)?;
+
+            Ok(CeremonyCrashRecoveryOutcome::ForwardBurnedUncommittedLeaf {
+                burned_leaf_index,
+                recovered_next_leaf_index,
+                burned_target_id: last_entry.target_id,
+                state_chain_blake3: journal_chain,
+            })
+        }
     }
-
-    issued_leaves.push(IssuedLeafRecord {
-        leaf_index: last_entry.reserved_leaf_index,
-        target_id: last_entry.target_id.clone(),
-        target_digest_blake3: last_entry.target_digest_blake3,
-        issued_at_utc: last_entry.recorded_at_utc,
-        chain_blake3: journal_chain.clone(),
-    });
-    let recovered_state = CeremonyLeafState {
-        schema: CEREMONY_STATE_SCHEMA.to_string(),
-        pubkey_blake3: pubkey_blake3.to_string(),
-        height,
-        max_leaves,
-        next_leaf_index: journal_next,
-        state_chain_blake3: journal_chain.clone(),
-        issued_leaves,
-        last_updated_utc: current_utc_rfc3339(),
-    };
-    let recovered_bytes = serde_json::to_vec_pretty(&recovered_state)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize recovered state: {e}")))?;
-    atomic_write_file(&state_path, &recovered_bytes, 0o600)?;
-
-    Ok(CeremonyCrashRecoveryOutcome::ForwardBurnedUncommittedLeaf {
-        burned_leaf_index: last_entry.reserved_leaf_index,
-        recovered_next_leaf_index: journal_next,
-        burned_target_id: last_entry.target_id,
-        state_chain_blake3: journal_chain,
-    })
 }
 
 #[cfg(test)]
@@ -671,6 +710,20 @@ mod tests {
         )
         .expect_err("gap > 1 MUST fail closed");
         assert_eq!(gap2_err.code, E_CEREMONY_LEAF_REUSE);
+
+        // Forged state_chain_blake3 even at 1-step behind (or matching leaf) MUST fail closed!
+        let mut tampered_state: CeremonyLeafState = serde_json::from_slice(&state_at_0).unwrap();
+        tampered_state.state_chain_blake3 = "ff".repeat(32);
+        let tampered_bytes = serde_json::to_vec_pretty(&tampered_state).unwrap();
+        fs::write(&state_path, &tampered_bytes).unwrap();
+        fs::set_permissions(&state_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let chain_err = recover_ceremony_state_forward_burn(
+            &root_dir,
+            "ceremony_root",
+            GitRepoKeyGuard::AllowTempForTest,
+        )
+        .expect_err("forged state_chain_blake3 MUST fail closed");
+        assert_eq!(chain_err.code, E_CEREMONY_LEAF_REUSE);
 
         let _ = fs::remove_dir_all(&dir);
     }

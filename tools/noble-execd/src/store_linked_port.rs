@@ -1130,6 +1130,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             )
         })?;
         let old_key = old_slot.artifact().artifact_blake3();
+        let prev_gen = old_slot.generation();
         if !ct_root_eq(&old_key, &expected_old) {
             return Err(Failure::new(
                 StoreLinkedPortError::HotswapOldPinMismatch.code(),
@@ -1208,10 +1209,17 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             .map_immutable_rx(&new_key, new_artifact.code_bytes())?;
 
         // Atomic commit via Verus-verified ArtifactBaseTableCore (disjointness + retiring non-alias + gen++).
-        let _next_gen = self
+        let next_gen = self
             .core_table
             .hot_swap_artifact(slot_usize, new_base.as_u64(), new_artifact)
             .map_err(map_nsto_error)?;
+        noble_pcc_core::execd_slot_core::verify_slot_generation_monotone(prev_gen, next_gen)
+            .map_err(|_| {
+                Failure::new(
+                    NstoErrorKind::LayoutOverflow.code(),
+                    "hot-swap generation counter failed Verus monotonicity check",
+                )
+            })?;
 
         let admitted_at = self.clock.now_nanos();
         if let Some(ts_mut) = self.admitted_at.get_mut(slot_usize) {
@@ -1427,5 +1435,50 @@ mod tests {
             })
             .expect_err("2-slot mutual cycle MUST be rejected even under AllowUnresolvedDeps");
         assert_eq!(err.code(), StoreLinkedPortError::DepGraphCycle.code());
+    }
+
+    #[test]
+    fn verus_slot_recovery_integrity_rejects_tampered_layout_and_receipt_digests() {
+        use noble_pcc_core::execd_slot_core::{
+            validate_slot_recovery_integrity, SlotRecoveryDigestCheck, SlotRecoveryError,
+        };
+
+        let base = SlotRecoveryDigestCheck {
+            artifact_len: 8192,
+            max_artifact_bytes: 16 * 1024 * 1024,
+            declared_artifact_blake3: [0xAAu8; 32],
+            actual_artifact_blake3: [0xAAu8; 32],
+            layout_has_fragment_binding: false,
+            declared_layout_binding_blake3: [0xBBu8; 32],
+            recomputed_no_frag_layout_blake3: [0xBBu8; 32],
+            declared_slot_receipt_blake3: [0xCCu8; 32],
+            recomputed_slot_receipt_blake3: [0xCCu8; 32],
+        };
+        assert_eq!(validate_slot_recovery_integrity(&base), Ok(()));
+
+        // Tampered layout_binding_blake3 MUST be rejected
+        assert_eq!(
+            validate_slot_recovery_integrity(&SlotRecoveryDigestCheck {
+                declared_layout_binding_blake3: [0xBDu8; 32],
+                ..base
+            }),
+            Err(SlotRecoveryError::LayoutBindingMismatch)
+        );
+        // Tampered slot_receipt_blake3 MUST be rejected
+        assert_eq!(
+            validate_slot_recovery_integrity(&SlotRecoveryDigestCheck {
+                declared_slot_receipt_blake3: [0xCDu8; 32],
+                ..base
+            }),
+            Err(SlotRecoveryError::SlotReceiptMismatch)
+        );
+        // Fragment-bound layout aliasing no-fragment digest MUST be rejected
+        assert_eq!(
+            validate_slot_recovery_integrity(&SlotRecoveryDigestCheck {
+                layout_has_fragment_binding: true,
+                ..base
+            }),
+            Err(SlotRecoveryError::FragmentBindingIndistinguishable)
+        );
     }
 }

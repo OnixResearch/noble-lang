@@ -78,9 +78,11 @@ impl AdmissionIndex {
     }
 }
 
-/// RAII reservation guard for concurrent in-flight admission bytes.
+/// RAII reservation guard for concurrent in-flight admission bytes, backed by
+/// Verus-verified `noble_pcc_core::execd_slot_core::{plan_in_flight_acquire, plan_in_flight_release}`.
 struct InFlightByteGuard<'a> {
     counter: &'a std::sync::atomic::AtomicU64,
+    limit: u64,
     reserved: u64,
 }
 
@@ -90,23 +92,39 @@ impl<'a> InFlightByteGuard<'a> {
         limit: u64,
         bytes: u64,
     ) -> Result<Self, crate::error::Failure> {
-        let needed = bytes.max(1);
         let mut current = counter.load(std::sync::atomic::Ordering::Acquire);
         loop {
-            let Some(next) = current.checked_add(needed) else {
-                return Err(crate::error::Failure::new(
-                    crate::error::E_CONCURRENCY_LIMIT,
-                    "daemon in-flight admission byte budget overflow",
-                ));
+            let (next, needed) = match noble_pcc_core::execd_slot_core::plan_in_flight_acquire(
+                current, limit, bytes,
+            ) {
+                Ok(planned) => planned,
+                Err(noble_pcc_core::execd_slot_core::InFlightBudgetError::BudgetOverflow) => {
+                    return Err(crate::error::Failure::new(
+                        crate::error::E_CONCURRENCY_LIMIT,
+                        "daemon in-flight admission byte budget overflow",
+                    ));
+                }
+                Err(noble_pcc_core::execd_slot_core::InFlightBudgetError::BudgetExceeded) => {
+                    let needed =
+                        noble_pcc_core::execd_slot_core::normalize_in_flight_reservation(bytes);
+                    return Err(crate::error::Failure::new(
+                        crate::error::E_CONCURRENCY_LIMIT,
+                        format!(
+                            "daemon in-flight admission byte budget exhausted ({current} + {needed} > {limit} B)"
+                        ),
+                    ));
+                }
+                Err(
+                    noble_pcc_core::execd_slot_core::InFlightBudgetError::InvalidBudgetLimit
+                    | noble_pcc_core::execd_slot_core::InFlightBudgetError::InFlightExceedsLimit
+                    | noble_pcc_core::execd_slot_core::InFlightBudgetError::ReleaseUnderflow,
+                ) => {
+                    return Err(crate::error::Failure::new(
+                        crate::error::E_CONCURRENCY_LIMIT,
+                        "daemon in-flight admission byte budget invariant violated",
+                    ));
+                }
             };
-            if next > limit {
-                return Err(crate::error::Failure::new(
-                    crate::error::E_CONCURRENCY_LIMIT,
-                    format!(
-                        "daemon in-flight admission byte budget exhausted ({current} + {needed} > {limit} B)"
-                    ),
-                ));
-            }
             match counter.compare_exchange_weak(
                 current,
                 next,
@@ -116,6 +134,7 @@ impl<'a> InFlightByteGuard<'a> {
                 Ok(_) => {
                     return Ok(Self {
                         counter,
+                        limit,
                         reserved: needed,
                     });
                 }
@@ -131,8 +150,38 @@ impl<'a> InFlightByteGuard<'a> {
 
 impl Drop for InFlightByteGuard<'_> {
     fn drop(&mut self) {
-        self.counter
-            .fetch_sub(self.reserved, std::sync::atomic::Ordering::AcqRel);
+        let mut current = self.counter.load(std::sync::atomic::Ordering::Acquire);
+        loop {
+            let Ok(next) = noble_pcc_core::execd_slot_core::plan_in_flight_release(
+                current,
+                self.limit,
+                self.reserved,
+            ) else {
+                // Fail-safe non-underflowing floor if counter was externally corrupted.
+                let floored = current.saturating_sub(self.reserved);
+                match self.counter.compare_exchange_weak(
+                    current,
+                    floored,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => {
+                        current = observed;
+                        continue;
+                    }
+                }
+            };
+            match self.counter.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => current = observed,
+            }
+        }
     }
 }
 
@@ -528,4 +577,45 @@ pub(crate) fn denied_response(err: &crate::error::Failure) -> crate::rpc::protoc
         error_code: err.code().to_string(),
         message: err.message().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn in_flight_byte_guard_enforces_verus_budget_conservation_and_rejects_exhaustion() {
+        let counter = AtomicU64::new(0);
+        let limit = 1024u64;
+
+        let g1 = InFlightByteGuard::try_acquire(&counter, limit, 600).expect("acquire 600");
+        assert_eq!(g1.reserved_bytes(), 600);
+        assert_eq!(counter.load(Ordering::Acquire), 600);
+
+        // Zero-byte request still consumes 1 byte via Verus normalization
+        let g0 = InFlightByteGuard::try_acquire(&counter, limit, 0).expect("acquire 0->1");
+        assert_eq!(g0.reserved_bytes(), 1);
+        assert_eq!(counter.load(Ordering::Acquire), 601);
+
+        // Exhaustion exploit attempt: 601 + 424 = 1025 > 1024 MUST fail closed without mutating counter
+        let err = InFlightByteGuard::try_acquire(&counter, limit, 424)
+            .err()
+            .expect("exceeding max_in_flight_bytes MUST fail closed");
+        assert_eq!(err.code(), crate::error::E_CONCURRENCY_LIMIT);
+        assert_eq!(counter.load(Ordering::Acquire), 601);
+
+        // Overflow exploit attempt: u64::MAX MUST fail closed
+        let overflow_err = InFlightByteGuard::try_acquire(&counter, u64::MAX, u64::MAX)
+            .err()
+            .expect("u64 overflow MUST fail closed");
+        assert_eq!(overflow_err.code(), crate::error::E_CONCURRENCY_LIMIT);
+        assert_eq!(counter.load(Ordering::Acquire), 601);
+
+        // Exact conservation on Drop
+        drop(g0);
+        assert_eq!(counter.load(Ordering::Acquire), 600);
+        drop(g1);
+        assert_eq!(counter.load(Ordering::Acquire), 0);
+    }
 }

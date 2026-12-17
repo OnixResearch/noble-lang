@@ -1470,56 +1470,88 @@ pub fn recover_hss_state_forward_burn(
         total_signatures_issued: journal_total,
     };
 
-    if verify_journal_matches_cursor(state_cursor, journal_cursor, max_leaves).is_ok() {
-        return Ok(HssCrashRecoveryOutcome::AlreadyConsistent {
-            next_level0_q,
-            next_level1_q,
-            total_signatures_issued,
+    let decision = noble_pcc_core::ceremony_journal_core::decide_hss_forward_burn(
+        state_cursor,
+        journal_cursor,
+        max_leaves,
+        tail_entry.is_some(),
+        tail_entry.as_ref().map_or(0, |e| e.reserved_level0_q),
+        tail_entry.as_ref().map_or(0, |e| e.reserved_level1_q),
+    )
+    .map_err(|err| match err {
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::EmptyJournalDisagreement => {
+            SignerError::new(
+                E_SIGNER_STATE_CORRUPT,
+                "state.json disagrees with empty leaf_journal.ndjson",
+            )
+        }
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::InvalidMaxLeaves
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::StateCursorOutOfRange
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::JournalCursorOutOfRange
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::HssCursorInvalid => {
+            SignerError::new(
+                E_SIGNER_STATE_CORRUPT,
+                "state.json or journal failed Verus HSS cursor validation",
+            )
+        }
+        noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::ChainLinkMismatch
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::GapExceedsOneStep
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::RollbackOrStateAhead
+        | noble_pcc_core::ceremony_journal_core::CeremonyRecoveryError::TailLeafMismatch => {
+            SignerError::new(
+                E_SIGNER_LEAF_REUSE,
+                format!(
+                    "refusing crash recovery: state ({next_level0_q},{next_level1_q}) total={total_signatures_issued} is not strictly 1 leaf behind journal ({journal_l0},{journal_l1}) total={journal_total}"
+                ),
+            )
+        }
+    })?;
+
+    match decision {
+        noble_pcc_core::ceremony_journal_core::HssRecoveryDecision::AlreadyConsistent {
+            cursor,
+        } => Ok(HssCrashRecoveryOutcome::AlreadyConsistent {
+            next_level0_q: cursor.level0_q,
+            next_level1_q: cursor.level1_q,
+            total_signatures_issued: cursor.total_signatures_issued,
             journal_chain_blake3: journal_chain,
-        });
+        }),
+        noble_pcc_core::ceremony_journal_core::HssRecoveryDecision::ForwardBurnOneLeaf {
+            burned_level0_q,
+            burned_level1_q,
+            recovered_cursor,
+        } => {
+            let Some(last_entry) = tail_entry else {
+                return Err(SignerError::new(
+                    E_SIGNER_STATE_CORRUPT,
+                    "state.json disagrees with empty leaf_journal.ndjson",
+                ));
+            };
+            let recovered_state = SignerLeafState {
+                schema: STATE_SCHEMA.to_string(),
+                root_pubkey_blake3,
+                height,
+                next_level0_q: recovered_cursor.level0_q,
+                next_level1_q: recovered_cursor.level1_q,
+                total_signatures_issued: recovered_cursor.total_signatures_issued,
+                last_updated_utc: current_utc_rfc3339(),
+            };
+            let recovered_bytes = serde_json::to_vec_pretty(&recovered_state).map_err(|e| {
+                SignerError::new(E_SIGNER_BAD_JSON, format!("serialize recovered state: {e}"))
+            })?;
+            atomic_write_file(&state_path, &recovered_bytes, 0o600)?;
+
+            Ok(HssCrashRecoveryOutcome::ForwardBurnedUncommittedLeaf {
+                burned_level0_q,
+                burned_level1_q,
+                recovered_next_level0_q: recovered_cursor.level0_q,
+                recovered_next_level1_q: recovered_cursor.level1_q,
+                total_signatures_issued: recovered_cursor.total_signatures_issued,
+                burned_dossier_blake3: last_entry.dossier_blake3,
+                journal_chain_blake3: journal_chain,
+            })
+        }
     }
-
-    let expected_after_one = advance_hss_leaf_cursor(state_cursor, max_leaves).ok();
-    let Some(last_entry) = tail_entry else {
-        return Err(SignerError::new(
-            E_SIGNER_STATE_CORRUPT,
-            "state.json disagrees with empty leaf_journal.ndjson",
-        ));
-    };
-    if expected_after_one != Some(journal_cursor)
-        || last_entry.reserved_level0_q != state_cursor.level0_q
-        || last_entry.reserved_level1_q != state_cursor.level1_q
-    {
-        return Err(SignerError::new(
-            E_SIGNER_LEAF_REUSE,
-            format!(
-                "refusing crash recovery: state ({next_level0_q},{next_level1_q}) total={total_signatures_issued} is not strictly 1 leaf behind journal ({journal_l0},{journal_l1}) total={journal_total}"
-            ),
-        ));
-    }
-
-    let recovered_state = SignerLeafState {
-        schema: STATE_SCHEMA.to_string(),
-        root_pubkey_blake3,
-        height,
-        next_level0_q: journal_l0,
-        next_level1_q: journal_l1,
-        total_signatures_issued: journal_total,
-        last_updated_utc: current_utc_rfc3339(),
-    };
-    let recovered_bytes = serde_json::to_vec_pretty(&recovered_state)
-        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize recovered state: {e}")))?;
-    atomic_write_file(&state_path, &recovered_bytes, 0o600)?;
-
-    Ok(HssCrashRecoveryOutcome::ForwardBurnedUncommittedLeaf {
-        burned_level0_q: state_cursor.level0_q,
-        burned_level1_q: state_cursor.level1_q,
-        recovered_next_level0_q: journal_l0,
-        recovered_next_level1_q: journal_l1,
-        total_signatures_issued: journal_total,
-        burned_dossier_blake3: last_entry.dossier_blake3,
-        journal_chain_blake3: journal_chain,
-    })
 }
 
 /// Extract and cryptographically verify `(dossier_blake3, spec_id, contract_id, abi_id)` from

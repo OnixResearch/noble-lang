@@ -1,11 +1,16 @@
 #![no_std]
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+pub mod boot_attest_core;
 pub mod ca_fs;
 pub mod canonical_encode_core;
 pub mod cap_arena;
+pub mod ceremony_journal_core;
 pub mod dossier_gate_core;
 pub mod egress_core;
+pub mod execd_slot_core;
+pub mod firewall_http_core;
+pub mod gossip_peer_core;
 pub mod hss_state_core;
 #[cfg(not(verus_keep_ghost))]
 pub use noble_pcc_elf_core::{
@@ -2537,5 +2542,444 @@ mod tests {
             Err(CanonicalEncodeError::BufferTooSmall)
         );
         assert_eq!(small, [0xAAu8; 7]);
+    }
+
+    #[test]
+    fn boot_attest_core_rejects_in_guest_diagnostic_for_release_gate() {
+        use crate::boot_attest_core::{
+            attestation_satisfies_release_gate, BootAttestationGateError, PvhBootAttestation,
+        };
+
+        assert_eq!(
+            attestation_satisfies_release_gate(PvhBootAttestation::HostPreBootVerified {
+                pvh_pt_audit_passed: true,
+                boot_image_blake3_verified: true,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            attestation_satisfies_release_gate(PvhBootAttestation::HardwareRootAttested {
+                hardware_quote_verified: true,
+                pvh_pt_audit_passed: true,
+            }),
+            Ok(())
+        );
+        assert_eq!(
+            attestation_satisfies_release_gate(PvhBootAttestation::HostPreBootVerified {
+                pvh_pt_audit_passed: true,
+                boot_image_blake3_verified: false,
+            }),
+            Err(BootAttestationGateError::IncompleteHostPreBootVerification)
+        );
+        assert_eq!(
+            attestation_satisfies_release_gate(PvhBootAttestation::HardwareRootAttested {
+                hardware_quote_verified: false,
+                pvh_pt_audit_passed: true,
+            }),
+            Err(BootAttestationGateError::IncompleteHardwareAttestation)
+        );
+        // Even when guest self-reported RX hash matched, diagnostic self-measurement
+        // MUST NEVER satisfy hardware/pre-boot release attestation!
+        assert_eq!(
+            attestation_satisfies_release_gate(PvhBootAttestation::InGuestSelfMeasuredDiagnostic {
+                guest_rx_hash_matched: true,
+            }),
+            Err(BootAttestationGateError::DiagnosticSelfMeasurementForbidden)
+        );
+        assert_eq!(
+            attestation_satisfies_release_gate(PvhBootAttestation::InGuestSelfMeasuredDiagnostic {
+                guest_rx_hash_matched: false,
+            }),
+            Err(BootAttestationGateError::DiagnosticSelfMeasurementForbidden)
+        );
+    }
+
+    #[test]
+    fn execd_slot_core_recovery_integrity_monotone_generation_and_budget_conservation() {
+        use crate::execd_slot_core::{
+            advance_slot_generation, normalize_in_flight_reservation, plan_in_flight_acquire,
+            plan_in_flight_release, validate_slot_recovery_integrity,
+            verify_slot_generation_monotone, InFlightBudgetError, SlotRecoveryDigestCheck,
+            SlotRecoveryError,
+        };
+
+        let valid = SlotRecoveryDigestCheck {
+            artifact_len: 4096,
+            max_artifact_bytes: 16 * 1024 * 1024,
+            declared_artifact_blake3: [0x11u8; 32],
+            actual_artifact_blake3: [0x11u8; 32],
+            layout_has_fragment_binding: false,
+            declared_layout_binding_blake3: [0x22u8; 32],
+            recomputed_no_frag_layout_blake3: [0x22u8; 32],
+            declared_slot_receipt_blake3: [0x33u8; 32],
+            recomputed_slot_receipt_blake3: [0x33u8; 32],
+        };
+        assert_eq!(validate_slot_recovery_integrity(&valid), Ok(()));
+
+        // Fragment-bound layout MUST differ from no-fragment recomputation
+        let frag_ok = SlotRecoveryDigestCheck {
+            layout_has_fragment_binding: true,
+            declared_layout_binding_blake3: [0x44u8; 32],
+            ..valid
+        };
+        assert_eq!(validate_slot_recovery_integrity(&frag_ok), Ok(()));
+        let frag_aliased = SlotRecoveryDigestCheck {
+            layout_has_fragment_binding: true,
+            ..valid
+        };
+        assert_eq!(
+            validate_slot_recovery_integrity(&frag_aliased),
+            Err(SlotRecoveryError::FragmentBindingIndistinguishable)
+        );
+        assert_eq!(
+            validate_slot_recovery_integrity(&SlotRecoveryDigestCheck {
+                declared_slot_receipt_blake3: [0x99u8; 32],
+                ..valid
+            }),
+            Err(SlotRecoveryError::SlotReceiptMismatch)
+        );
+        assert_eq!(
+            validate_slot_recovery_integrity(&SlotRecoveryDigestCheck {
+                declared_artifact_blake3: [0x99u8; 32],
+                ..valid
+            }),
+            Err(SlotRecoveryError::ArtifactDigestMismatch)
+        );
+        assert_eq!(
+            validate_slot_recovery_integrity(&SlotRecoveryDigestCheck {
+                artifact_len: 0,
+                ..valid
+            }),
+            Err(SlotRecoveryError::ArtifactLenZero)
+        );
+
+        // Monotone generation counter
+        assert_eq!(advance_slot_generation(0), Ok(1));
+        assert_eq!(advance_slot_generation(u64::MAX), Err(SlotRecoveryError::GenerationOverflow));
+        assert_eq!(verify_slot_generation_monotone(1, 2), Ok(()));
+        assert_eq!(
+            verify_slot_generation_monotone(2, 2),
+            Err(SlotRecoveryError::GenerationNotMonotone)
+        );
+        assert_eq!(
+            verify_slot_generation_monotone(5, 3),
+            Err(SlotRecoveryError::GenerationNotMonotone)
+        );
+
+        // InFlightByteGuard conservation
+        assert_eq!(normalize_in_flight_reservation(0), 1);
+        assert_eq!(normalize_in_flight_reservation(512), 512);
+        let (after_acq, reserved) = plan_in_flight_acquire(100, 1024, 512).expect("acquire");
+        assert_eq!((after_acq, reserved), (612, 512));
+        assert_eq!(
+            plan_in_flight_acquire(612, 1024, 512),
+            Err(InFlightBudgetError::BudgetExceeded)
+        );
+        assert_eq!(
+            plan_in_flight_acquire(u64::MAX, u64::MAX, 1),
+            Err(InFlightBudgetError::BudgetOverflow)
+        );
+        let after_rel = plan_in_flight_release(after_acq, 1024, reserved).expect("release");
+        assert_eq!(after_rel, 100);
+        assert_eq!(
+            plan_in_flight_release(50, 1024, 51),
+            Err(InFlightBudgetError::ReleaseUnderflow)
+        );
+    }
+
+    #[test]
+    fn firewall_http_core_rejects_duplicate_headers_rebinding_and_enforces_bearer_and_admit() {
+        use crate::firewall_http_core::{
+            extract_bearer_token_start, is_allowed_loopback_origin_bytes,
+            is_valid_loopback_host_bytes, new_security_header_seen, parse_and_record_http_header,
+            parse_http11_request_line, parse_strict_content_length_bytes,
+            verify_execd_library_admit_binding, ExecdAdmitDigestBinding, HttpCoreError,
+            HttpHeaderKind,
+        };
+
+        let rl = parse_http11_request_line(b"POST /mcp HTTP/1.1").expect("valid request line");
+        assert_eq!((rl.method_end, rl.path_start, rl.path_end), (4, 5, 9));
+        assert_eq!(
+            parse_http11_request_line(b"POST /mcp HTTP/1.0"),
+            Err(HttpCoreError::UnsupportedHttpVersion)
+        );
+        assert_eq!(
+            parse_http11_request_line(b"POST /mcp\x00 HTTP/1.1"),
+            Err(HttpCoreError::ControlCharForbidden)
+        );
+
+        let mut seen = new_security_header_seen();
+        let h1 = parse_and_record_http_header(b"Host: 127.0.0.1:8080", &mut seen).expect("host");
+        assert_eq!(h1.kind, HttpHeaderKind::Host);
+        assert_eq!(
+            parse_and_record_http_header(b"host: localhost", &mut seen),
+            Err(HttpCoreError::DuplicateHost)
+        );
+        let h2 = parse_and_record_http_header(b"Origin: http://127.0.0.1:3000", &mut seen)
+            .expect("origin");
+        assert_eq!(h2.kind, HttpHeaderKind::Origin);
+        assert_eq!(
+            parse_and_record_http_header(b"Origin: https://evil.example", &mut seen),
+            Err(HttpCoreError::DuplicateOrigin)
+        );
+        let h3 = parse_and_record_http_header(b"Authorization: BEARER tok123", &mut seen)
+            .expect("auth");
+        assert_eq!(h3.kind, HttpHeaderKind::Authorization);
+        assert_eq!(
+            parse_and_record_http_header(b"Authorization: Bearer other", &mut seen),
+            Err(HttpCoreError::DuplicateAuthorization)
+        );
+        assert_eq!(
+            parse_and_record_http_header(b"Transfer-Encoding: chunked", &mut seen),
+            Err(HttpCoreError::TransferEncodingForbidden)
+        );
+        assert_eq!(
+            parse_and_record_http_header(b" Host: 127.0.0.1", &mut seen),
+            Err(HttpCoreError::ObsFoldForbidden)
+        );
+
+        assert_eq!(parse_strict_content_length_bytes(b"4096"), Ok(4096));
+        assert_eq!(
+            parse_strict_content_length_bytes(b"99999999999999999999999999"),
+            Err(HttpCoreError::ContentLengthOverflow)
+        );
+
+        assert!(is_valid_loopback_host_bytes(b"127.0.0.1:8080"));
+        assert!(is_valid_loopback_host_bytes(b"LOCALHOST:3000"));
+        assert!(is_valid_loopback_host_bytes(b"[::1]:9000"));
+        assert!(!is_valid_loopback_host_bytes(b"evil.example"));
+        assert!(!is_valid_loopback_host_bytes(b"127.0.0.1:99999"));
+        assert!(is_allowed_loopback_origin_bytes(b"http://127.0.0.1:8080"));
+        assert!(is_allowed_loopback_origin_bytes(b"https://[::1]"));
+        assert!(!is_allowed_loopback_origin_bytes(b"https://evil.example"));
+
+        assert_eq!(extract_bearer_token_start(b"BeArEr secret"), Some(7));
+        assert_eq!(extract_bearer_token_start(b"Bearer\tsecret"), None);
+        assert_eq!(extract_bearer_token_start(b"Basic secret"), None);
+
+        let binding = ExecdAdmitDigestBinding {
+            computed_npkg_blake3: [0x10u8; 32],
+            admitted_npkg_blake3: [0x10u8; 32],
+            core_header_blake3: [0x20u8; 32],
+            admitted_header_blake3: [0x20u8; 32],
+            core_spec_id: [0x30u8; 32],
+            admitted_spec_id: [0x30u8; 32],
+            core_contract_id: [0x40u8; 32],
+            admitted_contract_id: [0x40u8; 32],
+            core_abi_id: [0x50u8; 32],
+            admitted_abi_id: [0x50u8; 32],
+            core_artifact_blake3: [0x60u8; 32],
+            admitted_artifact_blake3: [0x60u8; 32],
+            policy_blake3: [0x70u8; 32],
+            has_pinned_policy_digest: true,
+            pinned_policy_blake3: [0x70u8; 32],
+            require_policy_pin: true,
+        };
+        assert_eq!(verify_execd_library_admit_binding(&binding), Ok(()));
+        assert_eq!(
+            verify_execd_library_admit_binding(&ExecdAdmitDigestBinding {
+                pinned_policy_blake3: [0x71u8; 32],
+                ..binding
+            }),
+            Err(HttpCoreError::PolicyDigestMismatch)
+        );
+        assert_eq!(
+            verify_execd_library_admit_binding(&ExecdAdmitDigestBinding {
+                has_pinned_policy_digest: false,
+                ..binding
+            }),
+            Err(HttpCoreError::PolicyPinRequired)
+        );
+    }
+
+    #[test]
+    fn ceremony_journal_core_forward_burn_and_anti_reuse_rejection() {
+        use crate::ceremony_journal_core::{
+            decide_ceremony_forward_burn, decide_hss_forward_burn, CeremonyRecoveryDecision,
+            CeremonyRecoveryError, CeremonyRecoveryInput, HssRecoveryDecision,
+        };
+        use crate::hss_state_core::HssLeafCursor;
+
+        let consistent = CeremonyRecoveryInput {
+            state_next_leaf: 3,
+            journal_next_leaf: 3,
+            max_leaves: 32,
+            has_tail_entry: true,
+            tail_reserved_leaf: 2,
+            state_chain_matches_journal: true,
+            tail_prev_chain_matches_state: false,
+            tail_chain_matches_journal: true,
+        };
+        assert_eq!(
+            decide_ceremony_forward_burn(consistent),
+            Ok(CeremonyRecoveryDecision::AlreadyConsistent { next_leaf_index: 3 })
+        );
+
+        let one_step = CeremonyRecoveryInput {
+            state_next_leaf: 3,
+            journal_next_leaf: 4,
+            max_leaves: 32,
+            has_tail_entry: true,
+            tail_reserved_leaf: 3,
+            state_chain_matches_journal: false,
+            tail_prev_chain_matches_state: true,
+            tail_chain_matches_journal: true,
+        };
+        assert_eq!(
+            decide_ceremony_forward_burn(one_step),
+            Ok(CeremonyRecoveryDecision::ForwardBurnOneLeaf {
+                burned_leaf_index: 3,
+                recovered_next_leaf_index: 4,
+            })
+        );
+
+        // Gap > 1, rollback, and chain tamper MUST fail closed
+        assert_eq!(
+            decide_ceremony_forward_burn(CeremonyRecoveryInput {
+                journal_next_leaf: 5,
+                ..one_step
+            }),
+            Err(CeremonyRecoveryError::GapExceedsOneStep)
+        );
+        assert_eq!(
+            decide_ceremony_forward_burn(CeremonyRecoveryInput {
+                state_next_leaf: 5,
+                journal_next_leaf: 4,
+                ..one_step
+            }),
+            Err(CeremonyRecoveryError::RollbackOrStateAhead)
+        );
+        assert_eq!(
+            decide_ceremony_forward_burn(CeremonyRecoveryInput {
+                tail_prev_chain_matches_state: false,
+                ..one_step
+            }),
+            Err(CeremonyRecoveryError::ChainLinkMismatch)
+        );
+
+        // 2-level HSS 1-step forward-burn across level-1 rollover
+        let st = HssLeafCursor {
+            level0_q: 0,
+            level1_q: 31,
+            total_signatures_issued: 31,
+        };
+        let jr = HssLeafCursor {
+            level0_q: 1,
+            level1_q: 0,
+            total_signatures_issued: 32,
+        };
+        assert_eq!(
+            decide_hss_forward_burn(st, jr, 32, true, 0, 31),
+            Ok(HssRecoveryDecision::ForwardBurnOneLeaf {
+                burned_level0_q: 0,
+                burned_level1_q: 31,
+                recovered_cursor: jr,
+            })
+        );
+        let jr_gap2 = HssLeafCursor {
+            level0_q: 1,
+            level1_q: 1,
+            total_signatures_issued: 33,
+        };
+        assert_eq!(
+            decide_hss_forward_burn(st, jr_gap2, 32, true, 0, 31),
+            Err(CeremonyRecoveryError::GapExceedsOneStep)
+        );
+    }
+
+    #[test]
+    fn gossip_peer_core_seed_immutability_and_stream_byte_quota_conservation() {
+        use crate::gossip_peer_core::{
+            decide_learned_peer_upsert, decide_peer_eviction, decide_seed_peer_register,
+            evaluate_existing_peer_quota, evaluate_new_peer_quota, plan_peer_stream_acquire,
+            plan_peer_stream_release, validate_peer_quota_config, PeerBookAction, PeerQuotaConfig,
+            PeerQuotaError, PeerTableSnapshot, PeerWindowState, SeedPeerPolicy, StreamQuotaError,
+        };
+
+        let policy = SeedPeerPolicy {
+            max_persisted_peers: 256,
+            max_reserved_seed_peers: 64,
+        };
+        let seed_snap = PeerTableSnapshot {
+            total_peers: 10,
+            seed_peers: 2,
+            target_is_seed: true,
+            target_exists: true,
+            evictable_non_seed_available: true,
+        };
+        // Untrusted gossip MUST NEVER overwrite or evict a seed peer
+        assert_eq!(
+            decide_learned_peer_upsert(policy, seed_snap),
+            PeerBookAction::RejectSeedImmutable
+        );
+        assert!(!decide_peer_eviction(true, true));
+        assert!(decide_peer_eviction(false, true));
+        assert_eq!(
+            decide_seed_peer_register(
+                policy,
+                PeerTableSnapshot {
+                    total_peers: 256,
+                    seed_peers: 2,
+                    target_is_seed: false,
+                    target_exists: false,
+                    evictable_non_seed_available: true,
+                }
+            ),
+            PeerBookAction::EvictNonSeedThenInsert
+        );
+
+        let qcfg = PeerQuotaConfig {
+            max_messages_per_window: 2,
+            max_bytes_per_window: 1024,
+            window_secs: 60,
+            max_tracked_peers: 4,
+        };
+        assert_eq!(validate_peer_quota_config(qcfg), Ok(()));
+        let w1 = evaluate_new_peer_quota(qcfg, 3, 600, 100).expect("new peer ok");
+        assert_eq!(
+            w1,
+            PeerWindowState {
+                window_start_secs: 100,
+                messages: 1,
+                bytes: 600,
+            }
+        );
+        assert_eq!(
+            evaluate_new_peer_quota(qcfg, 4, 100, 100),
+            Err(PeerQuotaError::TrackedPeerCapacityExceeded)
+        );
+        assert_eq!(
+            evaluate_existing_peer_quota(qcfg, w1, 500, 120),
+            Err(PeerQuotaError::ByteLimitExceeded)
+        );
+        let w2 = evaluate_existing_peer_quota(qcfg, w1, 424, 120).expect("within byte cap");
+        assert_eq!(w2.messages, 2);
+        assert_eq!(w2.bytes, 1024);
+        assert_eq!(
+            evaluate_existing_peer_quota(qcfg, w2, 1, 120),
+            Err(PeerQuotaError::MessageLimitExceeded)
+        );
+        // Window reset at t=160 restores full budget
+        let w3 = evaluate_existing_peer_quota(qcfg, w2, 512, 160).expect("window reset");
+        assert_eq!(w3.messages, 1);
+        assert_eq!(w3.bytes, 512);
+
+        // Stream quota conservation
+        let (s1, t1) = plan_peer_stream_acquire(0, 0, false, 2, 4).expect("first stream");
+        assert_eq!((s1, t1), (1, 1));
+        let (s2, t2) = plan_peer_stream_acquire(s1, t1, true, 2, 4).expect("second stream");
+        assert_eq!((s2, t2), (2, 1));
+        assert_eq!(
+            plan_peer_stream_acquire(s2, t2, true, 2, 4),
+            Err(StreamQuotaError::PerPeerStreamLimitExceeded)
+        );
+        let (r1, rt1) = plan_peer_stream_release(s2, t2).expect("release 1");
+        assert_eq!((r1, rt1), (1, 1));
+        let (r2, rt2) = plan_peer_stream_release(r1, rt1).expect("release 2");
+        assert_eq!((r2, rt2), (0, 0));
+        assert_eq!(
+            plan_peer_stream_release(0, 0),
+            Err(StreamQuotaError::StreamReleaseUnderflow)
+        );
     }
 }
