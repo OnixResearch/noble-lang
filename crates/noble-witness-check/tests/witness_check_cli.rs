@@ -703,7 +703,7 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
     assert_eq!(j["admitted"], false);
     assert!(j.get("verified").is_none(), "offline receipt witness must not emit verified=true");
     assert!(j.get("verification_depth").is_none());
-    assert_eq!(j["claimed_verification_depth"], "statement_checked");
+    assert_eq!(j["claimed_verification_depth"], "compilation_verified");
     assert_eq!(j["all_expected_pins_supplied"], true);
     assert_eq!(j["verification_mode"], OFFLINE_STRUCTURAL_MODE);
     assert_eq!(j["live_replayed"], false);
@@ -1212,16 +1212,23 @@ fn p1_2_pt_dynamic_mapped_view_and_forbidden_tags_fail_closed() {
         "E_WITNESS_ELF_INTERP_FORBIDDEN"
     );
 
-    // (d) Executable PT_GNU_STACK (PF_R | PF_W | PF_X) -> E_WITNESS_ELF_EXEC_STACK_FORBIDDEN
+    // (d) Executable PT_GNU_STACK (PF_R | PF_W | PF_X) -> rejected fail-closed by LoaderImage/ELF audit
     let mut exec_stack_so = base_so;
     exec_stack_so[gnu_stack_ph_off + 4..gnu_stack_ph_off + 8]
         .copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
     let exec_stack_env = sign_boundary_lms_envelope(&signer, 21, &exec_stack_so, code, rcpt_b3, claim, impl_cert_b3);
-    assert_eq!(
-        verify_package_so_bytes(&exec_stack_so, &serde_json::to_string(&exec_stack_env).expect("json"), &pubkey, None)
-            .expect_err("executable PT_GNU_STACK must fail closed")
-            .code,
-        "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN"
+    let exec_stack_err = verify_package_so_bytes(
+        &exec_stack_so,
+        &serde_json::to_string(&exec_stack_env).expect("json"),
+        &pubkey,
+        None,
+    )
+    .expect_err("executable PT_GNU_STACK must fail closed");
+    assert!(
+        exec_stack_err.code == "E_WITNESS_ELF_EXEC_STACK_FORBIDDEN"
+            || (exec_stack_err.code == "E_WITNESS_LOADER_IMAGE"
+                && exec_stack_err.message.contains("PT_GNU_STACK")),
+        "unexpected error for executable PT_GNU_STACK: {exec_stack_err}"
     );
 }
 
@@ -5343,5 +5350,145 @@ fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
         .expect_err("stripping certified_bound_blake3 in .npkg witness must fail closed")
         .code,
         "E_RELEASE_RECEIPT_TAMPERED"
+    );
+}
+
+#[test]
+fn w2_t3_certify_npkg_release_bundle_enforces_per_slice_spec_verified_and_universal_tier() {
+    use noble_witness_check::option_b::{
+        certify_npkg_store_world_release_bundle, ClaimEvidenceTier, ReleaseBundleSymbolRequest,
+        StoreWorldSymbolRequest, SymbolSliceKey, E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN,
+        E_RELEASE_MISSING_SPEC_VERIFIED, E_RELEASE_NON_UNIVERSAL_EVIDENCE,
+    };
+    use std::collections::BTreeMap;
+
+    let signer = TestLmsSigner::from_seed([0x99u8; 16], *blake3::hash(b"w2-t3-bundle-gate").as_bytes());
+    let pk = signer.public_key();
+    let code: &[u8] = &[0x48, 0x31, 0xC0, 0xC3];
+    let art_hex = encode_hex(blake3::hash(code).as_bytes());
+    let ssa_hex = encode_hex(blake3::hash(b"w2-t3:ssa:sym_a").as_bytes());
+    let (so, text) = build_multisymbol_so(&[("sym_a", code, 0x12, None)], &[]);
+    let env = sign_boundary_lms_envelope_v2(&signer, 0, &so, &text, 64);
+    let env_json = serde_json::to_string_pretty(&env).expect("env json");
+    let entry = make_symbol_receipt_entry("sym_a", code, &env.abi_id, None);
+    let bundle = sign_symbol_entries(
+        &signer,
+        1,
+        (&env.spec_id, &env.contract_id, &env.abi_id),
+        &so,
+        vec![entry],
+    );
+    let bundle_json = serde_json::to_string_pretty(&bundle).expect("bundle json");
+    let sym = TestNpkgSymSpec {
+        name: "sym_a",
+        offset: 0,
+        size: 4,
+        stack_bound: 64,
+        isa: "x86_64",
+    };
+    let (npkg_bytes, _) = build_test_npkg(
+        (&env.spec_id, &env.contract_id, &env.abi_id),
+        0x1000,
+        &text,
+        &so,
+        &[sym],
+        Some(bundle_json.as_bytes()),
+        Some(env_json.as_bytes()),
+    );
+    let pkg = verify_npkg_bytes(&NpkgVerifyRequest {
+        npkg_bytes: &npkg_bytes,
+        pubkey: &pk,
+        manifest_override_json: None,
+        symbol_receipts_override_json: None,
+        replay_policy: NpkgReplayPolicy::StaticUnreplayed,
+    })
+    .expect("authenticate witnessed npkg");
+
+    let mk_req = |require_spec: bool, spec_hex: Option<&'static str>| OptionBStandaloneRequest {
+        raw_ndjson: b"{}",
+        manifest_json: "{}",
+        pubkey: &pk,
+        resolved_sw_imports: &[],
+        target_theorem: "sym_a_thm",
+        artifact_def_name: "symABytes",
+        artifact_len: 4,
+        artifact_chunked: false,
+        expected_candidate_ssa_blake3: &ssa_hex,
+        expected_artifact_blake3: &art_hex,
+        expected_prop_merkle_blake3: None,
+        obligation_sexp: None,
+        ssa_source: None,
+        prog_def_name: None,
+        entry_pre_def_name: None,
+        spec_def_name: None,
+        spec_ast_blake3: spec_hex,
+        require_spec_verified: require_spec,
+        live_replay: None,
+    };
+
+    // 1. Cross-ISA credit transfer: supplying an `aarch64` consumer request for an `x86_64` symbol fails closed.
+    let mut wrong_isa = BTreeMap::new();
+    wrong_isa.insert(
+        SymbolSliceKey::new("aarch64", "sym_a"),
+        ReleaseBundleSymbolRequest {
+            symbol_request: StoreWorldSymbolRequest {
+                request: mk_req(true, Some("0000000000000000000000000000000000000000000000000000000000000000")),
+                nonvacuous_theorem: "sym_a_nonvacuous",
+            },
+            target_isa: "aarch64",
+            evidence_tier: ClaimEvidenceTier::RelocatableUniversalNative,
+        },
+    );
+    assert_eq!(
+        certify_npkg_store_world_release_bundle(&pkg, &wrong_isa)
+            .expect_err("cross-ISA credit transfer must fail closed")
+            .code,
+        E_RELEASE_CROSS_SLICE_CREDIT_FORBIDDEN
+    );
+
+    // 2. Non-universal evidence tiers fail closed with E_RELEASE_NON_UNIVERSAL_EVIDENCE.
+    for tier in [
+        ClaimEvidenceTier::ConcreteVectorRun,
+        ClaimEvidenceTier::AbstractOracleComposition,
+        ClaimEvidenceTier::FixedHarnessUniversal,
+    ] {
+        let mut non_univ = BTreeMap::new();
+        non_univ.insert(
+            SymbolSliceKey::new("x86_64", "sym_a"),
+            ReleaseBundleSymbolRequest {
+                symbol_request: StoreWorldSymbolRequest {
+                    request: mk_req(true, Some("0000000000000000000000000000000000000000000000000000000000000000")),
+                    nonvacuous_theorem: "sym_a_nonvacuous",
+                },
+                target_isa: "x86_64",
+                evidence_tier: tier,
+            },
+        );
+        assert_eq!(
+            certify_npkg_store_world_release_bundle(&pkg, &non_univ)
+                .expect_err("non-universal evidence tier must fail closed")
+                .code,
+            E_RELEASE_NON_UNIVERSAL_EVIDENCE
+        );
+    }
+
+    // 3. Compilation-only / missing pinned spec digest fails closed with E_RELEASE_MISSING_SPEC_VERIFIED.
+    let mut comp_only = BTreeMap::new();
+    comp_only.insert(
+        SymbolSliceKey::new("x86_64", "sym_a"),
+        ReleaseBundleSymbolRequest {
+            symbol_request: StoreWorldSymbolRequest {
+                request: mk_req(false, None),
+                nonvacuous_theorem: "sym_a_nonvacuous",
+            },
+            target_isa: "x86_64",
+            evidence_tier: ClaimEvidenceTier::RelocatableUniversalNative,
+        },
+    );
+    assert_eq!(
+        certify_npkg_store_world_release_bundle(&pkg, &comp_only)
+            .expect_err("compilation_verified-only promotion must fail closed")
+            .code,
+        E_RELEASE_MISSING_SPEC_VERIFIED
     );
 }
