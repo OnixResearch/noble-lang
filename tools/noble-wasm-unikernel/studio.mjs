@@ -813,17 +813,27 @@ const WASM_SECTION_META = {
   11: { key: 'data', name: 'Data', id: 11 },
 };
 
-function readU32Leb(bytes, pos) {
+export function readU32Leb(bytes, pos) {
   let result = 0;
   let shift = 0;
   let cursor = pos;
   while (cursor < bytes.length) {
     const b = bytes[cursor++];
+    if (shift === 28 && b > 0x0f) {
+      throw new Error(
+        `E_WASM_ULEB128_OVERFLOW: 5th ULEB128 byte 0x${b.toString(16).padStart(2, '0')} exceeds 0x0f`,
+      );
+    }
     result |= (b & 0x7f) << shift;
-    if ((b & 0x80) === 0) break;
+    if ((b & 0x80) === 0) {
+      return { value: result >>> 0, nextPos: cursor };
+    }
     shift += 7;
+    if (shift > 28) {
+      throw new Error('E_WASM_ULEB128_OVERFLOW: ULEB128 exceeds 5 bytes');
+    }
   }
-  return { value: result >>> 0, nextPos: cursor };
+  throw new Error('E_WASM_ULEB128_EOF: truncated ULEB128 varint');
 }
 
 export function decodeWasmSections(wasmBytes) {

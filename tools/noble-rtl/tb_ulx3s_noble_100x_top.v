@@ -139,7 +139,17 @@ module tb_ulx3s_noble_100x_top;
         check_u64("FABRIC_INFO", info, {16'd8, 16'd4, 16'd4, 16'd5});
 
         // 2. ChaCha20 QR RFC 8439 §2.1.1 KAT on ALL 8 lanes (0..7)
+        //    Poison hops with an all-zero vector before each lane so any stale systolic hop
+        //    hazard on lanes 6..7 (sv_cc_hop3) immediately fails instead of masking via identical KATs.
         for (lane = 0; lane < 8; lane = lane + 1) begin
+            jtag_er1(32'h1000_0000);
+            jtag_er1(32'h1100_0000);
+            jtag_er1(32'h1200_0000);
+            jtag_er1(32'h1300_0000);
+            jtag_er1(32'h1400_0000);
+            jtag_er1(32'h1500_0000);
+            jtag_er1(32'h1600_0000);
+            jtag_er1(32'h1700_0000);
             jtag_er1(32'h1000_1111);
             jtag_er1(32'h1100_1111);
             jtag_er1(32'h1200_0304);
@@ -182,7 +192,20 @@ module tb_ulx3s_noble_100x_top;
         // 4. BLAKE3 G-function KAT across ALL 4 lanes (0..3)
         // (0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x12345678, 0x9ABCDEF0)
         // -> ab=64'h6000e4f6e1f5abfc, cd=64'h774be4d21c7e5e76
+        // Poison hops with an all-zero vector before each lane so any stale hop on lanes 2..3 fails.
         for (lane = 0; lane < 4; lane = lane + 1) begin
+            jtag_er1(32'h3000_0000);
+            jtag_er1(32'h3100_0000);
+            jtag_er1(32'h3200_0000);
+            jtag_er1(32'h3300_0000);
+            jtag_er1(32'h3400_0000);
+            jtag_er1(32'h3500_0000);
+            jtag_er1(32'h3600_0000);
+            jtag_er1(32'h3700_0000);
+            jtag_er1(32'h3800_0000);
+            jtag_er1(32'h3900_0000);
+            jtag_er1(32'h3A00_0000);
+            jtag_er1(32'h3B00_0000);
             jtag_er1(32'h3000_E667);
             jtag_er1(32'h3100_6A09);
             jtag_er1(32'h3200_AE85);

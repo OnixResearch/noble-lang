@@ -97,6 +97,8 @@ async function main() {
       const verified = await fetchAndCompileVerifiedStoreKernel(baseUrl, item.canonicalBlake3);
       assert.equal(verified.verified, true);
       assert.equal(verified.canonicalBlake3, item.canonicalBlake3);
+      assert.equal(verified.fnName, item.exportName, `fnName must match exportName for ${item.programId}`);
+      assert.match(verified.wasmBlake3, /^[0-9a-f]{64}$/, `wasmBlake3 must be 64-hex BLAKE3 for ${item.programId}`);
       assert.ok(verified.wasmBytes.length > 0);
     }
 

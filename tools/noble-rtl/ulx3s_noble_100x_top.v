@@ -308,7 +308,9 @@ module ulx3s_noble_100x_top #(
     reg [63:0] burst_digest_hi = 64'd0;
 
     // Single-vector host command registers + systolic pipeline hops (no 1024-wire star!)
-    reg [3:0]  sv_cc_arm       = 4'd0;
+    // 5-bit arm shift register: bit 0 is set at cmd_strobe (cycle 0 when sv_cc_d[31:16] loads),
+    // hop0..hop3 latch the updated vector at cycles 1..4, so bit 4 fires when hop3 is valid.
+    reg [4:0]  sv_cc_arm       = 5'd0;
     reg [2:0]  sv_cc_lane      = 3'd0;
     reg [31:0] sv_cc_a         = 32'd0;
     reg [31:0] sv_cc_b         = 32'd0;
@@ -326,7 +328,9 @@ module ulx3s_noble_100x_top #(
     reg [11:0] sv_ntt_v        = 12'd0;
     reg [11:0] sv_ntt_zeta     = 12'd0;
 
-    reg [1:0]  sv_b3_arm       = 2'd0;
+    // 3-bit arm shift register: bit 0 is set at cmd_strobe (cycle 0 when sv_b3_my[31:16] loads),
+    // hop0..hop1 latch the updated vector at cycles 1..2, so bit 2 fires when hop1 is valid.
+    reg [2:0]  sv_b3_arm       = 3'd0;
     reg [1:0]  sv_b3_lane      = 2'd0;
     reg [31:0] sv_b3_a         = 32'd0;
     reg [31:0] sv_b3_b         = 32'd0;
@@ -338,8 +342,8 @@ module ulx3s_noble_100x_top #(
     (* keep = "true" *) reg [191:0] sv_b3_hop0 = 192'd0;
     (* keep = "true" *) reg [191:0] sv_b3_hop1 = 192'd0;
 
-    wire sv_cc_fire    = sv_cc_arm[3];
-    wire sv_b3_fire    = sv_b3_arm[1];
+    wire sv_cc_fire    = sv_cc_arm[4];
+    wire sv_b3_fire    = sv_b3_arm[2];
     wire burst_active  = (burst_state != B_IDLE);
     wire burst_feed    = (burst_state == B_FEED);
     wire burst_is_last = burst_feed && (burst_rem == 24'd1);
@@ -592,9 +596,9 @@ module ulx3s_noble_100x_top #(
             fold_last       <= 1'b0;
             fold_lo         <= 64'd0;
             fold_hi         <= 64'd0;
-            sv_cc_arm       <= 4'd0;
+            sv_cc_arm       <= 5'd0;
             sv_ntt_valid    <= 1'b0;
-            sv_b3_arm       <= 2'd0;
+            sv_b3_arm       <= 3'd0;
             bf_cc0          <= 1'b0;
             bf_cc1          <= 1'b0;
             bf_cc2          <= 1'b0;
@@ -604,9 +608,9 @@ module ulx3s_noble_100x_top #(
             bf_b31          <= 1'b0;
             led_reg         <= 8'h51;
         end else begin
-            sv_cc_arm    <= {sv_cc_arm[2:0], 1'b0};
+            sv_cc_arm    <= {sv_cc_arm[3:0], 1'b0};
             sv_ntt_valid <= 1'b0;
-            sv_b3_arm    <= {sv_b3_arm[0], 1'b0};
+            sv_b3_arm    <= {sv_b3_arm[1:0], 1'b0};
 
             cc_h_valid   <= (cc_out_valid_mask != 8'd0);
             cc_h_last    <= cc_out_valid_mask[0] && cc_out_last;

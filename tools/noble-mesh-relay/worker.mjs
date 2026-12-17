@@ -14,6 +14,31 @@ const RATE_LIMIT_MAX_MSGS = 60;
 const ROOM_ID_RE = /^[a-zA-Z0-9_-]{2,32}$/;
 const UTF8_ENCODER = new TextEncoder();
 
+export const DEFAULT_ALLOWED_ORIGINS = Object.freeze([
+  'https://noble-lang.org',
+  'https://www.noble-lang.org',
+]);
+
+export function isAllowedOrigin(origin, env = null) {
+  if (typeof origin !== 'string' || origin.trim().length === 0) {
+    return false;
+  }
+  const normalized = origin.trim();
+  if (normalized === 'null' || normalized === '*') {
+    return false;
+  }
+  const allowed = new Set(DEFAULT_ALLOWED_ORIGINS);
+  if (env && typeof env.ALLOWED_ORIGINS === 'string') {
+    for (const rawEntry of env.ALLOWED_ORIGINS.split(',')) {
+      const entry = rawEntry.trim();
+      if (entry && entry !== '*' && entry !== 'null') {
+        allowed.add(entry);
+      }
+    }
+  }
+  return allowed.has(normalized);
+}
+
 export class MeshRoom {
   constructor(ctx, env) {
     this.ctx = ctx;
@@ -22,6 +47,9 @@ export class MeshRoom {
   }
 
   async fetch(request) {
+    if (!isAllowedOrigin(request.headers.get('Origin'), this.env)) {
+      return new Response('Forbidden origin', { status: 403 });
+    }
     if (request.headers.get('Upgrade')?.toLowerCase() !== 'websocket') {
       return new Response('Expected WebSocket upgrade', { status: 426 });
     }
@@ -108,6 +136,10 @@ export default {
     const match = url.pathname.match(/^\/ws\/room\/([a-zA-Z0-9_-]{2,32})$/);
     if (!match || !ROOM_ID_RE.test(match[1])) {
       return new Response('Not Found', { status: 404 });
+    }
+
+    if (!isAllowedOrigin(request.headers.get('Origin'), env)) {
+      return new Response('Forbidden origin', { status: 403 });
     }
 
     const roomId = match[1];

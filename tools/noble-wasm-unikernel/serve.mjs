@@ -27,10 +27,27 @@ const MIME_TYPES = {
   '.wat': 'text/plain; charset=utf-8',
 };
 
+export const DEV_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "worker-src 'self' blob:",
+  "connect-src 'self' ws: wss:",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
+
 const COMMON_HEADERS = {
   'Cache-Control': 'no-store',
   'Cross-Origin-Opener-Policy': 'same-origin',
   'Cross-Origin-Embedder-Policy': 'require-corp',
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Content-Security-Policy': DEV_CSP,
 };
 
 /**
@@ -86,7 +103,7 @@ function jsonResponse(obj, status = 200, extraHeaders = {}) {
 }
 
 export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __dirname } = {}) {
-  const resolvedRoot = path.resolve(rootDir);
+  const resolvedRoot = fs.realpathSync(path.resolve(rootDir));
   const store = buildContentStore(resolvedRoot);
 
   const server = Bun.serve({
@@ -94,7 +111,15 @@ export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __di
     port,
     fetch(req) {
       const url = new URL(req.url);
-      let reqPath = decodeURIComponent(url.pathname);
+      let reqPath;
+      try {
+        reqPath = decodeURIComponent(url.pathname);
+      } catch {
+        return new Response('Bad Request', { status: 400, headers: COMMON_HEADERS });
+      }
+      if (reqPath.includes('\0') || reqPath.includes('\\')) {
+        return new Response('Bad Request', { status: 400, headers: COMMON_HEADERS });
+      }
 
       // Content-addressed BLAKE3 store routes: `/store` and `/store/<blake3>`
       if (reqPath === '/store' || reqPath === '/store/') {
@@ -132,18 +157,30 @@ export function startDevServer({ host = '127.0.0.1', port = 8088, rootDir = __di
 
       if (reqPath.endsWith('/')) reqPath += 'index.html';
 
-      // Strict path traversal guard
+      // Strict path traversal & symlink subtree containment guard (`fs.realpathSync`)
       const candidate = path.resolve(resolvedRoot, `.${reqPath}`);
       if (!candidate.startsWith(resolvedRoot + path.sep) && candidate !== resolvedRoot) {
-        return new Response('Forbidden', { status: 403 });
+        return new Response('Forbidden', { status: 403, headers: COMMON_HEADERS });
       }
-      if (!fs.existsSync(candidate) || fs.statSync(candidate).isDirectory()) {
-        return new Response('Not Found', { status: 404 });
+      if (!fs.existsSync(candidate)) {
+        return new Response('Not Found', { status: 404, headers: COMMON_HEADERS });
+      }
+      let candidateReal;
+      try {
+        candidateReal = fs.realpathSync(candidate);
+      } catch {
+        return new Response('Not Found', { status: 404, headers: COMMON_HEADERS });
+      }
+      if (candidateReal !== resolvedRoot && !candidateReal.startsWith(resolvedRoot + path.sep)) {
+        return new Response('Forbidden', { status: 403, headers: COMMON_HEADERS });
+      }
+      if (fs.statSync(candidateReal).isDirectory()) {
+        return new Response('Not Found', { status: 404, headers: COMMON_HEADERS });
       }
 
-      const ext = path.extname(candidate).toLowerCase();
+      const ext = path.extname(candidateReal).toLowerCase();
       const contentType = MIME_TYPES[ext] || 'application/octet-stream';
-      const bytes = fs.readFileSync(candidate);
+      const bytes = fs.readFileSync(candidateReal);
 
       return new Response(bytes, {
         status: 200,

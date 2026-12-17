@@ -687,8 +687,13 @@ PY
           head -c 400 "$TMPDIR/tcb-footprint.json"
           echo
 
-          echo "=== [6/6] noble-ci-gates baseline-manifest --check ==="
+          echo "=== [6/7] noble-ci-gates baseline-manifest --check ==="
           "$GATES_BIN" baseline-manifest --check --noble-lower "$LOWER_BIN"
+
+          echo "=== [7/7] noble-ci-gates verus-ast-audit ==="
+          "$GATES_BIN" verus-ast-audit > "$TMPDIR/verus-ast-audit.json"
+          head -c 400 "$TMPDIR/verus-ast-audit.json"
+          echo
 
           runHook postCheck
         '';
@@ -696,6 +701,17 @@ PY
           description = "Offline Rust TCB core tests, Adapted LAP + live Lean 4.35 encoding differential, and noble-ci-gates proof check";
         };
       };
+
+      verus-ast-audit = pkgs.runCommand "noble-verus-ast-audit"
+        {
+          nativeBuildInputs = [ rust-tcb-lap-and-gates ];
+        }
+        ''
+          set -euo pipefail
+          mkdir -p "$out"
+          noble-ci-gates verus-ast-audit --repo-root "${self}" > "$out/verus-ast-audit.json"
+          echo "VERUS_AST_AUDIT_PASS" > "$out/status.txt"
+        '';
 
       tcb-hygiene-and-zero-posix = pkgs.stdenvNoCC.mkDerivation {
         pname = "noble-tcb-hygiene-and-zero-posix";
@@ -2379,13 +2395,13 @@ ${verifyModuleCalls}
 
       lean-tk-aarch64-lower = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-aarch64-lower";
-        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Aarch64LowerRefinement (ARM64 FNV-1a + RFC 8439 ChaCha20 QR)";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Aarch64LowerRefinement (ARM64 FNV-1a + RFC 8439 ChaCha20 QR + MemAuth guard-page safety)";
         receiptName = "lean-tk-aarch64-lower.log";
         passBanner = "TRIPLE_KERNEL_AARCH64_LOWER_PASS";
         modules = [
           {
             name = "Aarch64LowerRefinement";
-            minDecls = 10;
+            minDecls = 15;
             theorems = [
               "Aarch64LowerRefinement.a64_lowered_cap_attenuate_matches_pure_sem"
               "Aarch64LowerRefinement.a64_lowered_mesh_delegate_matches_pure_sem"
@@ -2395,6 +2411,11 @@ ${verifyModuleCalls}
               "Aarch64LowerRefinement.a64_fnv1a_tamper_1bit_rejected"
               "Aarch64LowerRefinement.a64_chacha20_tamper_1bit_rejected"
               "Aarch64LowerRefinement.a64_callee_saved_x19_clobber_rejected"
+              "Aarch64LowerRefinement.a64_cap_attenuate_sound_auth"
+              "Aarch64LowerRefinement.a64_mesh_delegate_sound_auth"
+              "Aarch64LowerRefinement.a64_sip_subsumption_sound_auth"
+              "Aarch64LowerRefinement.a64_chacha20_quarter_round_sound_auth"
+              "Aarch64LowerRefinement.a64_all_5_kernels_guard_page_safe_auth"
             ];
           }
         ];
@@ -2425,13 +2446,13 @@ ${verifyModuleCalls}
 
       lean-tk-rewrite-trace-ext = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-rewrite-trace-ext";
-        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRewriteTraceExt";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRewriteTraceExt (incl. byte-level scalar/VEX2/EVEX decoder roundtrip)";
         receiptName = "lean-tk-rewrite-trace-ext.log";
         passBanner = "TRIPLE_KERNEL_REWRITE_TRACE_EXT_PASS";
         modules = [
           {
             name = "NobleRewriteTraceExt";
-            minDecls = 21;
+            minDecls = 24;
             theorems = [
               "NobleRewriteTraceExt.totalCertifiedRewriteRuleCount_ge_20"
               "NobleRewriteTraceExt.totalCertifiedRewriteRuleCount_eq_50"
@@ -2445,6 +2466,9 @@ ${verifyModuleCalls}
               "NobleRewriteTraceExt.neg_ext_secret_load_addr_rejected"
               "NobleRewriteTraceExt.neg_ext_secret_store_addr_rejected"
               "NobleRewriteTraceExt.neg_ext_addImm_overflow_rejected"
+              "NobleRewriteTraceExt.decodeExtInst_encodeExtInst_roundtrip"
+              "NobleRewriteTraceExt.decodeExtProg_encodeExtProg_roundtrip"
+              "NobleRewriteTraceExt.neg_ext_truncated_5byte_evex_rejected"
             ];
           }
         ];
@@ -2452,13 +2476,13 @@ ${verifyModuleCalls}
 
       lean-tk-store-linked = mkLeanTripleKernelCheck {
         pname = "noble-lean-tk-store-linked";
-        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of StoreLinkedBaseSem (NSTO v1 storeld semantics, zero-rebuild hot-swap soundness & O(artifacts) relocations)";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of StoreLinkedBaseSem (NSTO v1 storeld semantics, decoded-body bridge, zero-rebuild hot-swap soundness & O(artifacts) relocations)";
         receiptName = "lean-tk-store-linked.log";
         passBanner = "TRIPLE_KERNEL_STORE_LINKED_PASS";
         modules = [
           {
             name = "StoreLinkedBaseSem";
-            minDecls = 30;
+            minDecls = 35;
             theorems = [
               "StoreLinkedBaseSem.decodeX86NstoTrampoline_encode_roundtrip"
               "StoreLinkedBaseSem.x86NstoTrampoline_zero_indirect_gadgets"
@@ -2477,6 +2501,167 @@ ${verifyModuleCalls}
               "StoreLinkedBaseSem.neg_indirect_gadget_in_trampoline_rejected"
               "StoreLinkedBaseSem.neg_hotswap_cap_escalation_rejected"
               "StoreLinkedBaseSem.neg_hotswap_stack_widening_rejected"
+              "StoreLinkedBaseSem.storeld_decoded_x86_call_agrees"
+              "StoreLinkedBaseSem.storeld_decoded_a64_call_agrees"
+              "StoreLinkedBaseSem.storeld_hotswap_preserves_decoded_x86_call"
+              "StoreLinkedBaseSem.storeld_hotswap_preserves_decoded_a64_call"
+              "StoreLinkedBaseSem.witness_decoded_x86_hotswap_e2e"
+              "StoreLinkedBaseSem.witness_decoded_a64_fnv1a_hotswap_e2e"
+              "StoreLinkedBaseSem.neg_trap_body_fails_decoded_bridge"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-zero-trust-auto-opt = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-zero-trust-auto-opt";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleZeroTrustAutoOpt (incl. byte-level core instruction decoder roundtrip)";
+        receiptName = "lean-tk-zero-trust-auto-opt.log";
+        passBanner = "TRIPLE_KERNEL_ZERO_TRUST_AUTO_OPT_PASS";
+        modules = [
+          {
+            name = "NobleZeroTrustAutoOpt";
+            minDecls = 80;
+            theorems = [
+              "NobleZeroTrustAutoOpt.ztDecodeCoreInsn_encode_roundtrip"
+              "NobleZeroTrustAutoOpt.ztDecodeCoreProg_encode_roundtrip"
+              "NobleZeroTrustAutoOpt.neg_zt_decode_invalid_bytes_none"
+              "NobleZeroTrustAutoOpt.zero_trust_adversarial_safety"
+              "NobleZeroTrustAutoOpt.auto_opt_step_preserves_invariant"
+              "NobleZeroTrustAutoOpt.auto_opt_step_preserves_spec_ct_and_improves_bound"
+              "NobleZeroTrustAutoOpt.auto_opt_trace_invariant"
+              "NobleZeroTrustAutoOpt.auto_opt_channel_trace_invariant"
+              "NobleZeroTrustAutoOpt.auto_opt_preserves_caller_without_reproof"
+              "NobleZeroTrustAutoOpt.zt_concrete_rewrite_auto_opt_sequence"
+              "NobleZeroTrustAutoOpt.neg_zt_secret_branch_rejected"
+              "NobleZeroTrustAutoOpt.neg_zt_fake_bound_rejected"
+              "NobleZeroTrustAutoOpt.neg_zt_byte_tamper_rejected"
+              "NobleZeroTrustAutoOpt.neg_zt_rewrite_encoding_mismatch_rejected"
+              "NobleZeroTrustAutoOpt.neg_zt_stack_budget_exceeded_rejected"
+              "NobleZeroTrustAutoOpt.zt_auto_opt_nonvacuous"
+              "NobleZeroTrustAutoOpt.zt_sample_callees_decode_roundtrip"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-companion-link = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-companion-link";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCompanionLinkSoundSem";
+        receiptName = "lean-tk-companion-link.log";
+        passBanner = "TRIPLE_KERNEL_COMPANION_LINK_PASS";
+        modules = [
+          {
+            name = "NobleCompanionLinkSoundSem";
+            minDecls = 10;
+            theorems = [
+              "NobleCompanionLinkSoundSem.neg_empty_link_companion_unsound"
+              "NobleCompanionLinkSoundSem.linked_companion_eq_preserves_refinement"
+              "NobleCompanionLinkSoundSem.linked_companion_eq_transfers_validated_inclusive"
+              "NobleCompanionLinkSoundSem.linked_companion_eq_nonvacuous"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-os-roles-loop = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-os-roles-loop";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleOsRolesLoopSoundSem";
+        receiptName = "lean-tk-os-roles-loop.log";
+        passBanner = "TRIPLE_KERNEL_OS_ROLES_LOOP_PASS";
+        modules = [
+          {
+            name = "NobleOsRolesLoopSoundSem";
+            minDecls = 30;
+            theorems = [
+              "NobleOsRolesLoopSoundSem.checkBody_preserves_shape"
+              "NobleOsRolesLoopSoundSem.checkBody_sound"
+              "NobleOsRolesLoopSoundSem.os_roles_converged_loop_sound"
+              "NobleOsRolesLoopSoundSem.checkForLoop_sound"
+              "NobleOsRolesLoopSoundSem.neg_dropped_break_if_unsound"
+              "NobleOsRolesLoopSoundSem.neg_nonconvergent_3pass_shift_register_unsound"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-affine-conservation = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-affine-conservation";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleAffineConservationSem";
+        receiptName = "lean-tk-affine-conservation.log";
+        passBanner = "TRIPLE_KERNEL_AFFINE_CONSERVATION_PASS";
+        modules = [
+          {
+            name = "NobleAffineConservationSem";
+            minDecls = 30;
+            theorems = [
+              "NobleAffineConservationSem.affine_check_preserves_linear_conservation"
+              "NobleAffineConservationSem.affine_check_init_linear_conservation"
+              "NobleAffineConservationSem.neg_branch_discard_duplicates_handle"
+              "NobleAffineConservationSem.neg_iterate_stack_double_free"
+              "NobleAffineConservationSem.neg_inl_laundering_duplicates_handle"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-aead-streaming = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-aead-streaming";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleAeadStreamingUniversal";
+        receiptName = "lean-tk-aead-streaming.log";
+        passBanner = "TRIPLE_KERNEL_AEAD_STREAMING_PASS";
+        modules = [
+          {
+            name = "NobleAeadStreamingUniversal";
+            minDecls = 20;
+            theorems = [
+              "NobleAeadStreamingUniversal.chunksAligned_64_imp_16"
+              "NobleAeadStreamingUniversal.chacha20BlockLoop_eq_rfc8439"
+              "NobleAeadStreamingUniversal.chunked_chacha20_counter_loop_eq_rfc8439"
+              "NobleAeadStreamingUniversal.streaming_aead_chunk_framing_eq_rfc8439"
+              "NobleAeadStreamingUniversal.streaming_aead_seal_eq_rfc8439"
+              "NobleAeadStreamingUniversal.streaming_aead_open_eq_rfc8439"
+              "NobleAeadStreamingUniversal.streaming_aead_seal_open_roundtrip_arbitrary_len"
+              "NobleAeadStreamingUniversal.streaming_aead_tamper_fails_closed_arbitrary_len"
+              "NobleAeadStreamingUniversal.streaming_aead_nonvacuous_gt_2048"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-full-parser-relocatable = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-full-parser-relocatable";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleFullParserRelocatable";
+        receiptName = "lean-tk-full-parser-relocatable.log";
+        passBanner = "TRIPLE_KERNEL_FULL_PARSER_RELOCATABLE_PASS";
+        modules = [
+          {
+            name = "NobleFullParserRelocatable";
+            minDecls = 25;
+            theorems = [
+              "NobleFullParserRelocatable.stepPicInst_reloc_sim"
+              "NobleFullParserRelocatable.pic_parser_relocation_sound"
+              "NobleFullParserRelocatable.pic_parser_universal_abi_wrapper_sound"
+              "NobleFullParserRelocatable.pic_parser_relocatable_two_layouts_nonvacuous"
+              "NobleFullParserRelocatable.neg_overlapping_out_in_breaks_isolation"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-ro-pt-immutability = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-ro-pt-immutability";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRoPtImmutabilitySem";
+        receiptName = "lean-tk-ro-pt-immutability.log";
+        passBanner = "TRIPLE_KERNEL_RO_PT_IMMUTABILITY_PASS";
+        modules = [
+          {
+            name = "NobleRoPtImmutabilitySem";
+            minDecls = 20;
+            theorems = [
+              "NobleRoPtImmutabilitySem.ro_pt_frames_immutable_single_store"
+              "NobleRoPtImmutabilitySem.ro_pt_frames_immutable_under_ring0_writes"
+              "NobleRoPtImmutabilitySem.neg_writable_pt_frame_breaks_wx"
             ];
           }
         ];
@@ -2537,6 +2722,7 @@ ${verifyModuleCalls}
         noble-shared-regalloc-oleans = nobleSharedRegAllocOleans;
         inherit
           rust-tcb-lap-and-gates
+          verus-ast-audit
           tcb-hygiene-and-zero-posix
           sdk-conformance-and-workflows
           lean-triple-kernel-master
@@ -2548,6 +2734,13 @@ ${verifyModuleCalls}
           lean-tk-rewrite-trace-sem
           lean-tk-rewrite-trace-ext
           lean-tk-store-linked
+          lean-tk-zero-trust-auto-opt
+          lean-tk-companion-link
+          lean-tk-os-roles-loop
+          lean-tk-affine-conservation
+          lean-tk-aead-streaming
+          lean-tk-full-parser-relocatable
+          lean-tk-ro-pt-immutability
           ;
       };
 

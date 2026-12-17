@@ -1,6 +1,6 @@
 {
   "schema": "noble-pure-ssa-rwkv-demo-receipt-v1",
-  "verifiedAtUtc": "2026-12-01T19:54:47.690Z",
+  "verifiedAtUtc": "2026-12-17T01:33:43.974Z",
   "status": "PASS",
   "zeroC": true,
   "zeroClangLlvm": true,
@@ -13,9 +13,9 @@
     "blake3": "414ded7fd55fbac1944b1fd5027a2f3d74cb74d296e3f7da6d4b2d3fcae8b021"
   },
   "wasm": {
-    "bytes": 2697,
-    "blake3": "9a9c83ffc1a8e73d4902a43e05e841fda35385d8477fd790abb90bc7404a6e4a",
-    "compileMs": 5.258,
+    "bytes": 4027,
+    "blake3": "cd67d8b4333df2b77d6350e91ff7185e951c9006bab42619c76c627cbd6aa6bd",
+    "compileMs": 6.038,
     "exports": [
       "rwkv_reset",
       "rwkv_step"
@@ -41,9 +41,9 @@
   },
   "performance": {
     "benchSteps": 5000,
-    "benchMs": 19.146,
-    "tokensPerSec": 261152,
-    "usPerToken": 3.83
+    "benchMs": 59.386,
+    "tokensPerSec": 84196,
+    "usPerToken": 11.88
   },
   "presets": [
     {
@@ -176,7 +176,7 @@
       "endpoint": "/demos/rwkv/index.html",
       "status": 200,
       "contentType": "text/html; charset=utf-8",
-      "bytes": 20941
+      "bytes": 24437
     },
     {
       "endpoint": "/demos/rwkv/rwkv-demo.mjs",
@@ -200,7 +200,7 @@
       "endpoint": "/nssa-to-wasm.mjs",
       "status": 200,
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 46554
+      "bytes": 46199
     }
   ]
 }

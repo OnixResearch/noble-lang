@@ -164,9 +164,9 @@ export async function fetchAndCompileVerifiedStoreKernel(baseUrl, expectedBlake3
     verified: true,
     canonicalBlake3: check.canonicalBlake3,
     rawBlake3: check.rawBlake3,
-    fnName: compiled.fnName,
+    fnName: compiled.exports?.[0] ?? entry.exportName ?? null,
     wasmBytes: compiled.wasmBytes,
-    wasmBlake3: compiled.wasmBlake3,
+    wasmBlake3: compiled.blake3,
     instance,
     memory,
   };
@@ -591,6 +591,59 @@ export function base64ToBytes(b64) {
   return out;
 }
 
+export const TILE_RENDER_LIMITS = Object.freeze({
+  maxTileW: 512,
+  maxTileH: 512,
+  maxTilePixels: 32704, // (2 * 65536 - 256) / 4: exact fit in 2-page linear memory at offset 256
+  maxIter: 4096,
+  maxCacheEntries: 8,
+  deadlineMs: 1000,
+});
+
+export function validateTileRequestParams({
+  x0Q16,
+  y0Q16,
+  dxQ16,
+  dyQ16,
+  tileW = 64,
+  tileH = 64,
+  maxIter = 80,
+  nodeColorId = 0,
+}) {
+  if (
+    !Number.isInteger(tileW) ||
+    !Number.isInteger(tileH) ||
+    tileW < 1 ||
+    tileW > TILE_RENDER_LIMITS.maxTileW ||
+    tileH < 1 ||
+    tileH > TILE_RENDER_LIMITS.maxTileH
+  ) {
+    throw new Error(
+      `E_TILE_BOUNDS_EXCEEDED: tile dimensions ${tileW}x${tileH} outside [1..${TILE_RENDER_LIMITS.maxTileW}]x[1..${TILE_RENDER_LIMITS.maxTileH}]`,
+    );
+  }
+  if (tileW * tileH > TILE_RENDER_LIMITS.maxTilePixels) {
+    throw new Error(
+      `E_TILE_BOUNDS_EXCEEDED: tile area ${tileW * tileH} exceeds ${TILE_RENDER_LIMITS.maxTilePixels} pixels`,
+    );
+  }
+  if (!Number.isInteger(maxIter) || maxIter < 1 || maxIter > TILE_RENDER_LIMITS.maxIter) {
+    throw new Error(
+      `E_TILE_BOUNDS_EXCEEDED: maxIter ${maxIter} outside [1..${TILE_RENDER_LIMITS.maxIter}]`,
+    );
+  }
+  if (
+    !Number.isSafeInteger(x0Q16) ||
+    !Number.isSafeInteger(y0Q16) ||
+    !Number.isSafeInteger(dxQ16) ||
+    !Number.isSafeInteger(dyQ16) ||
+    !Number.isSafeInteger(nodeColorId)
+  ) {
+    throw new Error('E_TILE_BOUNDS_EXCEEDED: tile coordinates and nodeColorId must be safe integers');
+  }
+  return { x0Q16, y0Q16, dxQ16, dyQ16, tileW, tileH, maxIter, nodeColorId };
+}
+
 /**
  * Pure-WASM Mandelbrot tile renderer compiled from `mandelbrot.nssa`
  * after client-side canonical BLAKE3 verification.
@@ -630,20 +683,35 @@ export class MandelbrotWasmWorker {
   }
 
   renderTile({ x0Q16, y0Q16, dxQ16, dyQ16, tileW = 64, tileH = 64, maxIter = 80, nodeColorId = 0 }) {
-    const params = new BigInt64Array(this.memory.buffer, 0, 16);
-    params[0] = BigInt(x0Q16);
-    params[1] = BigInt(y0Q16);
-    params[2] = BigInt(dxQ16);
-    params[3] = BigInt(dyQ16);
-    params[4] = BigInt(tileW);
-    params[5] = BigInt(tileH);
-    params[6] = BigInt(maxIter);
-    params[7] = BigInt(nodeColorId);
+    const valid = validateTileRequestParams({
+      x0Q16,
+      y0Q16,
+      dxQ16,
+      dyQ16,
+      tileW,
+      tileH,
+      maxIter,
+      nodeColorId,
+    });
     const outOff = 256;
+    const byteLen = valid.tileW * valid.tileH * 4;
+    if (outOff + byteLen > this.memory.buffer.byteLength) {
+      throw new Error(
+        `E_TILE_BOUNDS_EXCEEDED: output buffer ${byteLen} B at offset ${outOff} exceeds ${this.memory.buffer.byteLength} B linear memory`,
+      );
+    }
+    const params = new BigInt64Array(this.memory.buffer, 0, 16);
+    params[0] = BigInt(valid.x0Q16);
+    params[1] = BigInt(valid.y0Q16);
+    params[2] = BigInt(valid.dxQ16);
+    params[3] = BigInt(valid.dyQ16);
+    params[4] = BigInt(valid.tileW);
+    params[5] = BigInt(valid.tileH);
+    params[6] = BigInt(valid.maxIter);
+    params[7] = BigInt(valid.nodeColorId);
     const t0 = performance.now();
     const totalIters = BigInt(this.fn(0, outOff));
     const elapsedMs = performance.now() - t0;
-    const byteLen = tileW * tileH * 4;
     const rgba = new Uint8Array(this.memory.buffer.slice(outOff, outOff + byteLen));
     return { rgba, totalIters, elapsedMs };
   }
@@ -760,6 +828,78 @@ export function runInTerminableWorker({
       inputText,
       maxInputBytes,
       maxOutputBytes,
+    });
+  });
+}
+
+export function runMandelbrotTileInTerminableWorker({
+  source,
+  tileParams,
+  deadlineMs = TILE_RENDER_LIMITS.deadlineMs,
+}) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let worker;
+    try {
+      worker = new globalThis.Worker(new URL('./wasm-job-worker.mjs', import.meta.url), {
+        type: 'module',
+      });
+      if (typeof worker.unref === 'function') worker.unref();
+    } catch (err) {
+      resolve({
+        ok: false,
+        error: `E_TILE_WORKER_INIT_FAILED: ${String(err?.message || err)}`,
+      });
+      return;
+    }
+
+    const finish = (payload) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try {
+        worker.terminate();
+      } catch {
+        /* ignore */
+      }
+      resolve(payload);
+    };
+
+    const timer = setTimeout(() => {
+      finish({
+        ok: false,
+        error: `E_TILE_DEADLINE_EXCEEDED: tile worker terminated after ${deadlineMs} ms`,
+      });
+    }, Math.max(1, Number(deadlineMs) || TILE_RENDER_LIMITS.deadlineMs));
+
+    worker.onmessage = (ev) => {
+      const data = ev?.data;
+      if (!data || !data.ok) {
+        finish({
+          ok: false,
+          error: data?.error || 'E_TILE_WORKER_FAILED: empty tile response',
+        });
+        return;
+      }
+      finish({
+        ok: true,
+        rgba: data.rgba instanceof Uint8Array ? data.rgba : new Uint8Array(data.rgba),
+        totalIters: BigInt(data.totalIters || '0'),
+        elapsedMs: Number(data.elapsedMs || 0),
+      });
+    };
+
+    worker.onerror = (err) => {
+      finish({
+        ok: false,
+        error: `E_TILE_WORKER_ERROR: ${String(err?.message || err)}`,
+      });
+    };
+
+    worker.postMessage({
+      mode: 'mandelbrot_tile',
+      source,
+      ...tileParams,
     });
   });
 }
@@ -908,6 +1048,87 @@ export class RoomClusterPeer {
     this._localJobGrants = new Map();
     this._grantSeq = 0;
     this._activeRemoteJobs = new Map();
+    this._tileWorker = null;
+    this._tileWorkerPending = new Map();
+    this._tileWorkerSeq = 0;
+  }
+
+  _setMandelbrotCache(hash, worker) {
+    if (this._mandelbrotCache.has(hash)) {
+      this._mandelbrotCache.delete(hash);
+    } else if (this._mandelbrotCache.size >= TILE_RENDER_LIMITS.maxCacheEntries) {
+      const oldestKey = this._mandelbrotCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        this._mandelbrotCache.delete(oldestKey);
+      }
+    }
+    this._mandelbrotCache.set(hash, worker);
+  }
+
+  _resetTileWorker(reason) {
+    const w = this._tileWorker;
+    this._tileWorker = null;
+    if (w) {
+      try {
+        w.terminate();
+      } catch {
+        /* ignore */
+      }
+    }
+    for (const [id, entry] of this._tileWorkerPending.entries()) {
+      clearTimeout(entry.timer);
+      this._tileWorkerPending.delete(id);
+      entry.reject(new Error(reason));
+    }
+  }
+
+  _renderPinnedTileInWorker(source, tileParams, deadlineMs = TILE_RENDER_LIMITS.deadlineMs) {
+    return new Promise((resolve, reject) => {
+      if (!this._tileWorker) {
+        try {
+          const w = new globalThis.Worker(new URL('./wasm-job-worker.mjs', import.meta.url), {
+            type: 'module',
+          });
+          if (typeof w.unref === 'function') w.unref();
+          w.onmessage = (ev) => {
+            const data = ev?.data;
+            const jobId = data?.jobId;
+            const pending = this._tileWorkerPending.get(jobId);
+            if (!pending) return;
+            clearTimeout(pending.timer);
+            this._tileWorkerPending.delete(jobId);
+            if (!data.ok) {
+              pending.reject(new Error(data.error || 'E_TILE_WORKER_FAILED'));
+              return;
+            }
+            pending.resolve({
+              rgba: data.rgba instanceof Uint8Array ? data.rgba : new Uint8Array(data.rgba),
+              totalIters: BigInt(data.totalIters || '0'),
+              elapsedMs: Number(data.elapsedMs || 0),
+            });
+          };
+          w.onerror = (err) => {
+            this._resetTileWorker(`E_TILE_WORKER_ERROR: ${String(err?.message || err)}`);
+          };
+          this._tileWorker = w;
+        } catch (err) {
+          reject(new Error(`E_TILE_WORKER_INIT_FAILED: ${String(err?.message || err)}`));
+          return;
+        }
+      }
+      const jobId = `tile-${++this._tileWorkerSeq}`;
+      const timer = setTimeout(() => {
+        if (!this._tileWorkerPending.has(jobId)) return;
+        this._resetTileWorker(`E_TILE_DEADLINE_EXCEEDED: tile worker terminated after ${deadlineMs} ms`);
+      }, Math.max(1, Number(deadlineMs) || TILE_RENDER_LIMITS.deadlineMs));
+      this._tileWorkerPending.set(jobId, { resolve, reject, timer });
+      this._tileWorker.postMessage({
+        mode: 'mandelbrot_tile',
+        jobId,
+        source,
+        ...tileParams,
+      });
+    });
   }
 
   /**
@@ -1123,7 +1344,7 @@ export class RoomClusterPeer {
     let worker = this._mandelbrotCache.get(hash);
     if (!worker) {
       worker = await MandelbrotWasmWorker.fromVerifiedSource(source, hash);
-      this._mandelbrotCache.set(hash, worker);
+      this._setMandelbrotCache(hash, worker);
     }
     this.localMpixelsPerSec = worker.benchmarkMpixelsPerSec();
     return worker;
@@ -1163,6 +1384,7 @@ export class RoomClusterPeer {
       try { this.ws.close(); } catch { /* ignore */ }
       this.ws = null;
     }
+    this._resetTileWorker('E_TILE_PEER_STOPPED: peer stopped');
     this.relayConnected = false;
   }
 
@@ -1341,12 +1563,7 @@ export class RoomClusterPeer {
     } else if (msg.type === 'TILE_REQ') {
       if (msg.to !== this.identity.endpointId) return;
       try {
-        let worker = this._mandelbrotCache.get(msg.mandelbrotBlake3);
-        if (!worker) {
-          worker = await MandelbrotWasmWorker.fromVerifiedSource(msg.mandelbrotSource, msg.mandelbrotBlake3);
-          this._mandelbrotCache.set(msg.mandelbrotBlake3, worker);
-        }
-        const rendered = worker.renderTile({
+        const tileParams = validateTileRequestParams({
           x0Q16: msg.x0Q16,
           y0Q16: msg.y0Q16,
           dxQ16: msg.dxQ16,
@@ -1356,6 +1573,94 @@ export class RoomClusterPeer {
           maxIter: msg.maxIter,
           nodeColorId: msg.nodeColorId || 0,
         });
+
+        const reqHash = String(msg.mandelbrotBlake3 || '').trim().toLowerCase();
+        const matchesPinned = Boolean(
+          this.mandelbrotSource && this.mandelbrotBlake3 && reqHash === this.mandelbrotBlake3,
+        );
+
+        let rendered;
+        if (matchesPinned) {
+          // NEVER compile remote msg.mandelbrotSource: always run ONLY our local pinned this.mandelbrotSource.
+          if (typeof globalThis.Worker === 'function') {
+            rendered = await this._renderPinnedTileInWorker(
+              this.mandelbrotSource,
+              tileParams,
+              TILE_RENDER_LIMITS.deadlineMs,
+            );
+          } else {
+            let worker = this._mandelbrotCache.get(this.mandelbrotBlake3);
+            if (!worker) {
+              worker = await MandelbrotWasmWorker.fromVerifiedSource(
+                this.mandelbrotSource,
+                this.mandelbrotBlake3,
+              );
+              this._setMandelbrotCache(this.mandelbrotBlake3, worker);
+            }
+            rendered = worker.renderTile(tileParams);
+          }
+        } else {
+          // Non-pinned remote tile kernel requires explicit opt-in + active local JobGrant + terminable Worker.
+          if (!this.allowRemoteCustomCode) {
+            throw new Error(
+              'E_TILE_UNTRUSTED_KERNEL: TILE_REQ hash does not match local pinned mandelbrotBlake3',
+            );
+          }
+          const preHashSrcBytes = new TextEncoder().encode(String(msg.mandelbrotSource ?? '')).byteLength;
+          if (preHashSrcBytes > DEFAULT_JOB_GRANT_LIMITS.maxSourceBytes) {
+            throw new Error(
+              `E_REMOTE_JOB_SOURCE_TOO_LARGE: source ${preHashSrcBytes} B exceeds hard pre-hash limit ${DEFAULT_JOB_GRANT_LIMITS.maxSourceBytes} B`,
+            );
+          }
+          const check = verifyKernelStoreEntry({ source: msg.mandelbrotSource }, reqHash);
+          if (!check.ok) {
+            throw new Error(check.error);
+          }
+          const grant = this._findMatchingLocalJobGrant(msg.from, check.canonicalBlake3);
+          if (!grant) {
+            throw new Error(
+              `E_TILE_UNTRUSTED_KERNEL: no active local JobGrant for peer ${String(msg.from || '').slice(0, 12)} and tile kernel ${check.canonicalBlake3.slice(0, 16)}`,
+            );
+          }
+          if (preHashSrcBytes > grant.maxSourceBytes) {
+            throw new Error(
+              `E_REMOTE_JOB_SOURCE_TOO_LARGE: source ${preHashSrcBytes} B exceeds grant limit ${grant.maxSourceBytes} B`,
+            );
+          }
+          if (typeof globalThis.Worker !== 'function') {
+            throw new Error(
+              'E_REMOTE_JOB_WORKER_REQUIRED: terminable Web Worker capability is unavailable for granted remote tile',
+            );
+          }
+          const peerKey = String(msg.from || 'unknown');
+          const active = this._activeRemoteJobs.get(peerKey) || 0;
+          if (active >= grant.maxConcurrentPerPeer) {
+            throw new Error(
+              `E_REMOTE_JOB_CONCURRENCY_LIMIT: peer ${peerKey.slice(0, 12)} has ${active} active jobs (limit ${grant.maxConcurrentPerPeer})`,
+            );
+          }
+          grant.remainingUses -= 1;
+          this._activeRemoteJobs.set(peerKey, active + 1);
+          try {
+            const workerOut = await runMandelbrotTileInTerminableWorker({
+              source: msg.mandelbrotSource,
+              tileParams,
+              deadlineMs: grant.deadlineMs,
+            });
+            if (!workerOut.ok) {
+              throw new Error(workerOut.error || 'E_TILE_WORKER_FAILED');
+            }
+            rendered = workerOut;
+          } finally {
+            const cur = this._activeRemoteJobs.get(peerKey) || 1;
+            if (cur <= 1) {
+              this._activeRemoteJobs.delete(peerKey);
+            } else {
+              this._activeRemoteJobs.set(peerKey, cur - 1);
+            }
+          }
+        }
+
         this.localTilesExecuted += 1;
         this._sendAll({
           type: 'TILE_RES',

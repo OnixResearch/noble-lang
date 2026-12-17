@@ -470,23 +470,31 @@ async function resolveWasmBytes(wasmBytesOrUrl) {
   throw new Error('NobleUnikernel.boot expects Uint8Array, ArrayBuffer, Response, or URL string');
 }
 
-function readU32Leb(bytes, state) {
+export function readU32Leb(bytes, state) {
   let result = 0;
   let shift = 0;
   while (state.pos < bytes.length) {
     const b = bytes[state.pos++];
+    if (shift === 28 && b > 0x0f) {
+      throw new Error(
+        `E_WASM_ULEB128_OVERFLOW: 5th ULEB128 byte 0x${b.toString(16).padStart(2, '0')} exceeds 0x0f`,
+      );
+    }
     result |= (b & 0x7f) << shift;
     if ((b & 0x80) === 0) return result >>> 0;
     shift += 7;
+    if (shift > 28) {
+      throw new Error('E_WASM_ULEB128_OVERFLOW: ULEB128 exceeds 5 bytes');
+    }
   }
-  return result >>> 0;
+  throw new Error('E_WASM_ULEB128_EOF: truncated ULEB128 varint');
 }
 
 /**
  * Inspect a WebAssembly binary's Import section (id=2) to read the declared minimum
  * page count of `env.memory` (returns `null` if the module does not import memory).
  */
-function readWasmImportedMemoryMinPages(wasmBytes) {
+export function readWasmImportedMemoryMinPages(wasmBytes) {
   if (wasmBytes.length < 8) return null;
   const st = { pos: 8 };
   while (st.pos < wasmBytes.length) {

@@ -2169,7 +2169,7 @@
     async function bootFromLocation() {
       const params = new URLSearchParams(window.location.search);
       const hashParam = params.get('hash');
-      const kernelParam = params.get('kernel');
+      const kernelParam = params.get('kernel') || params.get('program');
 
       if (hashParam) {
         try {

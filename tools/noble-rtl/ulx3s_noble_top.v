@@ -3,7 +3,7 @@
 //
 // Instantiates the REAL Lean-proved `.nssa ->` Verilog RTL modules emitted by
 // `tools/noble-rtl/nssa-to-verilog.mjs`:
-//   - `noble_fnv1a_hash_u8`    (1 byte/cycle, II = 1, LATENCY_CYCLES = 1)
+//   - `noble_fnv1a_hash_u8`    (1 byte/cycle, II = 1, LATENCY_CYCLES = 2)
 //   - `noble_rfc1071_cksum_u8` (2 bytes/cycle, II = 1, LATENCY_CYCLES = 2)
 //
 // Host <-> ECP5 Transport: Built-in Lattice ECP5 `JTAGG` primitive (`ER1`/`ER2`)
@@ -173,6 +173,7 @@ module ulx3s_noble_top (
         .in_valid            (fnv_in_valid),
         .in_byte             (fnv_in_byte),
         .in_last             (fnv_in_last),
+        .in_stall            (1'b0),
         .out_valid           (fnv_out_valid),
         .out_val             (fnv_out_val),
         .out_last            (fnv_out_last),

@@ -784,7 +784,7 @@
                 <span class="exec-val num" id="stageX86Size">...</span>
               </div>
             </div>
-            <a class="inline-link" id="stageStudioLink" href="./studio.html?program=rfc1071_cksum_u8">Inspect full module in Studio</a>
+            <a class="inline-link" id="stageStudioLink" href="./studio.html?kernel=rfc1071_cksum_u8">Inspect full module in Studio</a>
           </div>
         </div>
       </div>
@@ -1086,7 +1086,7 @@
       elInputSummary.textContent = sample.inputSummary;
       elResult.textContent = exec.primaryValue;
       elX86Size.textContent = `${prog.x86Counterpart.sizeBytes} bytes (0 sorry)`;
-      elStudioLink.href = `./studio.html?program=${encodeURIComponent(prog.id)}`;
+      elStudioLink.href = `./studio.html?kernel=${encodeURIComponent(prog.id)}`;
     }
 
     for (const btn of segButtons) {

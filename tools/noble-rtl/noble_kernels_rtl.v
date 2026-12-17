@@ -38,7 +38,7 @@ module noble_fnv1a_hash_u8 (
     localparam [63:0] FNV1A_PRIME        = 64'h0000_0100_0000_01B3;
     localparam [63:0] SPEC_ID_LO         = 64'h33B0_4FC5_4622_DFB6;
     localparam [63:0] SSA_BLAKE3_LO      = 64'h8BE8_23FA_FBEC_A8E6;
-    localparam [31:0] LATENCY_CYCLES     = 32'd1;
+    localparam [31:0] LATENCY_CYCLES     = 32'd2;
     localparam [31:0] II_CYCLES          = 32'd1;
 
     assign meta_spec_id_lo     = SPEC_ID_LO;

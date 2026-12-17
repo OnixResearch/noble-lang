@@ -340,13 +340,13 @@ async function main() {
 
   // Pure unikernel assertions
   const u = liveBench.unikernel;
-  assert(u.pass && u.cLines === 0 && u.wasmBytes === 13820, `Unexpected pure_unikernel size: ${u.wasmBytes}`);
+  assert(u.pass && u.cLines === 0 && u.wasmBytes === 19460, `Unexpected pure_unikernel size: ${u.wasmBytes}`);
   assert(u.arp.ok && u.icmp.ok && u.tcpKvOk && u.finAckVerified, 'pure_unikernel protocol checks failed');
   assert(u.tcpPingReqPerSec > 10000, `pure_unikernel TCP PING req/s unexpectedly low: ${u.tcpPingReqPerSec}`);
 
   // RWKV assertions
   const r = liveBench.rwkv;
-  assert(r.pass && r.cLines === 0 && r.wasmBytes === 2697, `Unexpected rwkv_tiny size: ${r.wasmBytes}`);
+  assert(r.pass && r.cLines === 0 && r.wasmBytes === 4027, `Unexpected rwkv_tiny size: ${r.wasmBytes}`);
   assert(r.sampleExactMatch, `RWKV sample mismatch: ${r.sampleCompletion}`);
   assert(r.tokensPerSec > 10000, `RWKV tok/s unexpectedly low: ${r.tokensPerSec}`);
   // Test interactive secondary prompt via returned runner
@@ -358,7 +358,7 @@ async function main() {
 
   // Snake assertions + autopilot preview smoke test
   const s = liveBench.snake;
-  assert(s.pass && s.cLines === 0 && s.wasmBytes === 5114, `Unexpected noble_snake size: ${s.wasmBytes}`);
+  assert(s.pass && s.cLines === 0 && s.wasmBytes === 5960, `Unexpected noble_snake size: ${s.wasmBytes}`);
   assert(s.opaquePixels === 4096, `Snake framebuffer pixel count mismatch: ${s.opaquePixels}`);
   assert(s.theoreticalFps > 1000, `Snake FPS unexpectedly low: ${s.theoreticalFps}`);
   for (let step = 0; step < 12; step++) {

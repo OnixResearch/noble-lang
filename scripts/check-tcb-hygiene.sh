@@ -242,11 +242,48 @@ required_files = [
     "verification/gpu-lower/proofs/NobleAeadUniversalE2E.lean",
     "verification/gpu-lower/proofs/NobleCnsa2UniversalChannelE2E.lean",
     "verification/gpu-lower/proofs/Aarch64EncodingDiff.lean",
+    "verification/gpu-lower/proofs/Aarch64LowerRefinement.lean",
+    "verification/gpu-lower/proofs/NobleNativeRefineExt.lean",
+    "verification/gpu-lower/proofs/NobleRewriteTraceSem.lean",
+    "verification/gpu-lower/proofs/NobleRewriteTraceExt.lean",
+    "verification/gpu-lower/proofs/StoreLinkedBaseSem.lean",
+    "verification/gpu-lower/proofs/NobleCompanionLinkSoundSem.lean",
+    "verification/gpu-lower/proofs/NobleOsRolesLoopSoundSem.lean",
+    "verification/gpu-lower/proofs/NobleAffineConservationSem.lean",
+    "verification/gpu-lower/proofs/NobleAeadStreamingUniversal.lean",
+    "verification/gpu-lower/proofs/NobleFullParserRelocatable.lean",
+    "verification/gpu-lower/proofs/NobleRoPtImmutabilitySem.lean",
 ]
 hits = []
+required_set = set(required_files)
 for lf in required_files:
     if not os.path.exists(lf):
         hits.append(f"MISSING required canonical Lean module: {lf}")
+# [R2-P3-10] Keep flake.nix mkLeanTripleKernelCheck root modules and check-tcb-hygiene.sh required_files in sync
+if not os.path.exists("flake.nix"):
+    hits.append("MISSING flake.nix for Lean triple-kernel sync check")
+else:
+    flake_src = open("flake.nix", encoding="utf-8").read()
+    flake_tk_mods = sorted(set(re.findall(r'name\s*=\s*"([A-Z][A-Za-z0-9_]+)"\s*;', flake_src)))
+    if not flake_tk_mods:
+        hits.append("E_FLAKE_SYNC: zero mkLeanTripleKernelCheck modules found in flake.nix")
+    for mod in flake_tk_mods:
+        rel_path = f"verification/gpu-lower/proofs/{mod}.lean"
+        if rel_path not in required_set:
+            hits.append(
+                f"E_FLAKE_HYGIENE_DRIFT: flake.nix mkLeanTripleKernelCheck module `{mod}` missing from check-tcb-hygiene.sh required_files"
+            )
+    tk_defs = sorted(set(re.findall(r'^\s*([a-z0-9-]+)\s*=\s*mkLeanTripleKernelCheck\b', flake_src, re.MULTILINE)))
+    checks_match = re.search(r'checks\.\$\{system\}\s*=\s*\{(.*?)\n\s*\};', flake_src, re.S)
+    if not checks_match:
+        hits.append("E_FLAKE_SYNC: could not locate checks.${system} block in flake.nix")
+    else:
+        checks_body = checks_match.group(1)
+        for tk_attr in tk_defs:
+            if not re.search(rf'\b{re.escape(tk_attr)}\b', checks_body):
+                hits.append(
+                    f"E_FLAKE_CHECK_UNEXPORTED: `{tk_attr}` defined via mkLeanTripleKernelCheck is missing from checks.${{system}}"
+                )
 all_proof_files = sorted(set(required_files) | set(glob.glob("verification/gpu-lower/proofs/*.lean")))
 if len(all_proof_files) < len(required_files):
     hits.append(f"UNEXPECTEDLY FEW Lean proof files: {len(all_proof_files)}")

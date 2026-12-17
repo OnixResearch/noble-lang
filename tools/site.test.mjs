@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,11 +7,24 @@ import { fileURLToPath } from 'node:url';
 import {
   ORIGIN,
   SHARED_RUNTIME_ASSETS,
+  STATIC_CSP,
   STUDIO_STATIC_FILES,
   assertSafeOutDir,
   buildSite,
   repositoryFile,
 } from './site.mjs';
+import relayWorker, { MeshRoom, isAllowedOrigin } from './noble-mesh-relay/worker.mjs';
+import { compileNssaToWasm } from './noble-wasm-unikernel/nssa-to-wasm.mjs';
+import { readU32Leb as vmReadU32Leb, readWasmImportedMemoryMinPages } from './noble-wasm-unikernel/noble-vm.mjs';
+import { decodeWasmSections, readU32Leb as studioReadU32Leb } from './noble-wasm-unikernel/studio.mjs';
+import { startDevServer } from './noble-wasm-unikernel/serve.mjs';
+import {
+  MandelbrotWasmWorker,
+  RoomClusterPeer,
+  TILE_RENDER_LIMITS,
+  computeAlphaNormalizedBlake3,
+  validateTileRequestParams,
+} from './noble-wasm-unikernel/join/tab-mesh.mjs';
 
 const ROOT = fileURLToPath(new URL('../', import.meta.url));
 
@@ -92,10 +105,12 @@ describe('noble-lang.org WASM Studio static site build', () => {
       }
       expect(checkedImports).toBeGreaterThanOrEqual(15);
 
-      // Verify Cloudflare Pages _headers carries COOP/COEP + WASM/module/store MIME rules
+      // Verify Cloudflare Pages _headers carries COOP/COEP + CSP + WASM/module/store MIME rules
       const headers = readFileSync(path.join(outDir, '_headers'), 'utf8');
       expect(headers).toContain('Cross-Origin-Opener-Policy: same-origin');
       expect(headers).toContain('Cross-Origin-Embedder-Policy: require-corp');
+      expect(headers).toContain(`Content-Security-Policy: ${STATIC_CSP}`);
+      expect(headers).toContain('X-Frame-Options: DENY');
       expect(headers).toContain('Content-Type: application/wasm');
       expect(headers).toContain('/store/*');
 
@@ -155,6 +170,309 @@ describe('noble-lang.org WASM Studio static site build', () => {
       expect(diskManifest.file_count).toBe(manifest.file_count);
     } finally {
       if (server) server.stop(true);
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('[R2-P0-10] noble-mesh-relay enforces strict WebSocket Origin allowlisting (403 on missing/untrusted)', async () => {
+    expect(isAllowedOrigin('https://noble-lang.org')).toBe(true);
+    expect(isAllowedOrigin('https://www.noble-lang.org')).toBe(true);
+    expect(isAllowedOrigin(null)).toBe(false);
+    expect(isAllowedOrigin('')).toBe(false);
+    expect(isAllowedOrigin('null')).toBe(false);
+    expect(isAllowedOrigin('*')).toBe(false);
+    expect(isAllowedOrigin('http://noble-lang.org')).toBe(false);
+    expect(isAllowedOrigin('https://evil.example')).toBe(false);
+    expect(isAllowedOrigin('https://noble-lang.org.evil.com')).toBe(false);
+    expect(isAllowedOrigin('https://preview.noble-lang.org', { ALLOWED_ORIGINS: 'https://preview.noble-lang.org' })).toBe(true);
+
+    let doCalled = false;
+    const fakeEnv = {
+      MESH_ROOM: {
+        idFromName: () => 'id',
+        get: () => ({
+          fetch: async () => {
+            doCalled = true;
+            return new Response('ok', { status: 200 });
+          },
+        }),
+      },
+    };
+
+    for (const badOrigin of [null, 'null', 'https://evil.example', 'https://noble-lang.org.evil.com', 'http://noble-lang.org']) {
+      const hdrs = { Upgrade: 'websocket' };
+      if (badOrigin !== null) hdrs.Origin = badOrigin;
+      const req = new Request('https://noble-lang.org/ws/room/testroom', { headers: hdrs });
+      const res = await relayWorker.fetch(req, fakeEnv);
+      expect(res.status).toBe(403);
+      expect(doCalled).toBe(false);
+
+      const room = new MeshRoom({ getWebSockets: () => [] }, {});
+      const doRes = await room.fetch(req);
+      expect(doRes.status).toBe(403);
+    }
+
+    // Trusted Origin passes top-level relay Origin gate and reaches the Durable Object
+    const okReq = new Request('https://noble-lang.org/ws/room/testroom', {
+      headers: { Upgrade: 'websocket', Origin: 'https://noble-lang.org' },
+    });
+    const okRes = await relayWorker.fetch(okReq, fakeEnv);
+    expect(okRes.status).toBe(200);
+    expect(doCalled).toBe(true);
+  });
+
+  test('[R2-P0-10] tab-mesh TILE_REQ rejects forged remote source/hash, oversized tile/iter, and caps cache at 8', async () => {
+    const mandelbrotSrc = readFileSync(
+      path.join(ROOT, 'tools', 'noble-wasm-unikernel', 'join', 'mandelbrot.nssa'),
+      'utf8',
+    );
+    const pinnedHash = computeAlphaNormalizedBlake3(mandelbrotSrc).canonicalBlake3;
+    const attackerSrc = `fn mandelbrot_tile(buf %params, buf.u8 %out) -> i64 {\n  buf.store.u8 %out, 0, 99\n  ret 999999\n}\n`;
+    const attackerHash = computeAlphaNormalizedBlake3(attackerSrc).canonicalBlake3;
+    expect(attackerHash).not.toBe(pinnedHash);
+
+    // Parameter bounds checks
+    expect(() =>
+      validateTileRequestParams({ x0Q16: 0, y0Q16: 0, dxQ16: 1, dyQ16: 1, tileW: 513, tileH: 64, maxIter: 80 }),
+    ).toThrow(/E_TILE_BOUNDS_EXCEEDED/);
+    expect(() =>
+      validateTileRequestParams({ x0Q16: 0, y0Q16: 0, dxQ16: 1, dyQ16: 1, tileW: 64, tileH: 513, maxIter: 80 }),
+    ).toThrow(/E_TILE_BOUNDS_EXCEEDED/);
+    expect(() =>
+      validateTileRequestParams({ x0Q16: 0, y0Q16: 0, dxQ16: 1, dyQ16: 1, tileW: 512, tileH: 512, maxIter: 80 }),
+    ).toThrow(/E_TILE_BOUNDS_EXCEEDED/);
+    expect(() =>
+      validateTileRequestParams({ x0Q16: 0, y0Q16: 0, dxQ16: 1, dyQ16: 1, tileW: 64, tileH: 64, maxIter: 4097 }),
+    ).toThrow(/E_TILE_BOUNDS_EXCEEDED/);
+
+    const peer = new RoomClusterPeer({
+      roomId: 'sec-test',
+      mandelbrotSource: mandelbrotSrc,
+      mandelbrotBlake3: pinnedHash,
+      useBroadcastChannel: false,
+    });
+    const sent = [];
+    peer._sendAll = (body) => sent.push(body);
+
+    // 1. Self-consistent forged attacker source + attacker BLAKE3 MUST be rejected fail-closed
+    await peer._handleEnvelope(
+      {
+        type: 'TILE_REQ',
+        roomId: 'sec-test',
+        from: 'a'.repeat(64),
+        to: peer.identity.endpointId,
+        jobId: 'forged-1',
+        tileIdx: 0,
+        x0Q16: -131072,
+        y0Q16: -78643,
+        dxQ16: 384,
+        dyQ16: 491,
+        tileW: 16,
+        tileH: 16,
+        maxIter: 40,
+        mandelbrotSource: attackerSrc,
+        mandelbrotBlake3: attackerHash,
+      },
+      'ws',
+    );
+    expect(sent.length).toBe(1);
+    expect(sent[0].type).toBe('TILE_RES');
+    expect(String(sent[0].error)).toContain('E_TILE_UNTRUSTED_KERNEL');
+
+    // 2. Oversized tileW / maxIter MUST be rejected fail-closed
+    await peer._handleEnvelope(
+      {
+        type: 'TILE_REQ',
+        roomId: 'sec-test',
+        from: 'a'.repeat(64),
+        to: peer.identity.endpointId,
+        jobId: 'oversize-1',
+        tileIdx: 1,
+        x0Q16: 0,
+        y0Q16: 0,
+        dxQ16: 1,
+        dyQ16: 1,
+        tileW: 600,
+        tileH: 64,
+        maxIter: 80,
+        mandelbrotSource: mandelbrotSrc,
+        mandelbrotBlake3: pinnedHash,
+      },
+      'ws',
+    );
+    expect(String(sent[1].error)).toContain('E_TILE_BOUNDS_EXCEEDED');
+
+    // 3. Matching pinned hash with poisoned msg.mandelbrotSource MUST ignore remote source & run local pinned kernel
+    await peer._handleEnvelope(
+      {
+        type: 'TILE_REQ',
+        roomId: 'sec-test',
+        from: 'a'.repeat(64),
+        to: peer.identity.endpointId,
+        jobId: 'pinned-1',
+        tileIdx: 2,
+        x0Q16: -131072,
+        y0Q16: -78643,
+        dxQ16: 384,
+        dyQ16: 491,
+        tileW: 8,
+        tileH: 8,
+        maxIter: 20,
+        mandelbrotSource: attackerSrc,
+        mandelbrotBlake3: pinnedHash,
+      },
+      'ws',
+    );
+    expect(sent[2].error).toBeUndefined();
+    expect(sent[2].totalIters).not.toBe('999999');
+
+    // 4. _mandelbrotCache MUST stay capped at <= 8 entries
+    const localWorker = await MandelbrotWasmWorker.fromVerifiedSource(mandelbrotSrc, pinnedHash);
+    for (let i = 0; i < 15; i++) {
+      peer._setMandelbrotCache(`hash-${i}`, localWorker);
+    }
+    expect(peer._mandelbrotCache.size).toBeLessThanOrEqual(TILE_RENDER_LIMITS.maxCacheEntries);
+    expect(peer._mandelbrotCache.size).toBe(8);
+    peer.stop();
+  });
+
+  test('[R2-P1-24] nssa-to-wasm blocks 64->32 i32.wrap_i64 index wrap bypass at idx=0x20000000n', async () => {
+    // 1. slice.load with idx = 0x20000000n MUST fail closed (0n) instead of wrapping to index 0
+    const sliceLoadSrc = `
+fn test_slice_wrap(buf %b, %len: i64, %idx: i64) -> i64 {
+  %s = slice.view %b, 0, %len
+  %v = slice.load %s, %idx
+  ret %v
+}
+`;
+    const c1 = compileNssaToWasm(sliceLoadSrc);
+    expect(WebAssembly.validate(c1.wasmBytes)).toBe(true);
+    const mem1 = new WebAssembly.Memory({ initial: 1 });
+    new BigInt64Array(mem1.buffer, 0, 4)[0] = 0x1122334455667788n;
+    const { instance: i1 } = await WebAssembly.instantiate(c1.wasmBytes, { env: { memory: mem1 } });
+    expect(i1.exports.test_slice_wrap(0, 0x30000000n, 0n)).toBe(0x1122334455667788n);
+    expect(i1.exports.test_slice_wrap(0, 0x30000000n, 0x20000000n)).toBe(0n);
+
+    // 2. slice.store with idx = 0x20000000n MUST NOT wrap and overwrite mem[0]
+    const sliceStoreSrc = `
+fn test_slice_store_wrap(buf %b, %len: i64, %idx: i64, %val: i64) -> i64 {
+  %s = slice.view %b, 0, %len
+  slice.store %s, %idx, %val
+  %v = buf.load %b, 0
+  ret %v
+}
+`;
+    const c2 = compileNssaToWasm(sliceStoreSrc);
+    expect(WebAssembly.validate(c2.wasmBytes)).toBe(true);
+    const mem2 = new WebAssembly.Memory({ initial: 1 });
+    new BigInt64Array(mem2.buffer, 0, 4)[0] = 0x123456789abcdef0n;
+    const { instance: i2 } = await WebAssembly.instantiate(c2.wasmBytes, { env: { memory: mem2 } });
+    expect(i2.exports.test_slice_store_wrap(0, 0x30000000n, 0x20000000n, 0xdeadbeefn)).toBe(0x123456789abcdef0n);
+
+    // 3. slice.view with off = 0x20000000n MUST trap instead of wrapping base offset to 0
+    const sliceViewSrc = `
+fn test_view_wrap(buf %b, %off: i64) -> i64 {
+  %s = slice.view %b, %off, 1
+  %v = slice.load %s, 0
+  ret %v
+}
+`;
+    const c3 = compileNssaToWasm(sliceViewSrc);
+    expect(WebAssembly.validate(c3.wasmBytes)).toBe(true);
+    const mem3 = new WebAssembly.Memory({ initial: 1 });
+    new BigInt64Array(mem3.buffer, 0, 4)[0] = 0x55aa55aan;
+    const { instance: i3 } = await WebAssembly.instantiate(c3.wasmBytes, { env: { memory: mem3 } });
+    expect(() => i3.exports.test_view_wrap(0, 0x20000000n)).toThrow();
+
+    // 4. buf.load with idx = 0x20000000n MUST trap instead of wrapping to index 0
+    const bufLoadSrc = `
+fn test_buf_wrap(buf %b, %idx: i64) -> i64 {
+  %v = buf.load %b, %idx
+  ret %v
+}
+`;
+    const c4 = compileNssaToWasm(bufLoadSrc);
+    expect(WebAssembly.validate(c4.wasmBytes)).toBe(true);
+    const mem4 = new WebAssembly.Memory({ initial: 1 });
+    new BigInt64Array(mem4.buffer, 0, 4)[0] = 0x7777n;
+    const { instance: i4 } = await WebAssembly.instantiate(c4.wasmBytes, { env: { memory: mem4 } });
+    expect(i4.exports.test_buf_wrap(0, 0n)).toBe(0x7777n);
+    expect(() => i4.exports.test_buf_wrap(0, 0x20000000n)).toThrow();
+  });
+
+  test('[R2-P2-23] rejects multi-accumulator iterate and enforces 5th-byte ULEB128 + EOF guards', () => {
+    const multiAccSrc = `
+fn bad_multi(%n: i64) -> i64 {
+  %r = iterate %n (%i, %a = 0, %b = 1) {
+    %next = i64.add %a, %b
+    yield %next
+  }
+  ret %r
+}
+`;
+    expect(() => compileNssaToWasm(multiAccSrc)).toThrow(/E_UNSUPPORTED_MULTI_ACCUMULATOR/);
+
+    // 20 80 80 80 80 10 0b -> opcode 0x20 followed by 5-byte ULEB128 with 5th byte 0x10 (> 0x0f)
+    const badUlebSeq = new Uint8Array([0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b]);
+    expect(() => vmReadU32Leb(badUlebSeq, { pos: 1 })).toThrow(/E_WASM_ULEB128_OVERFLOW/);
+    expect(() => studioReadU32Leb(badUlebSeq, 1)).toThrow(/E_WASM_ULEB128_OVERFLOW/);
+
+    // Truncated ULEB128 varint MUST fail closed with E_WASM_ULEB128_EOF
+    const truncUleb = new Uint8Array([0x80, 0x80]);
+    expect(() => vmReadU32Leb(truncUleb, { pos: 0 })).toThrow(/E_WASM_ULEB128_EOF/);
+    expect(() => studioReadU32Leb(truncUleb, 0)).toThrow(/E_WASM_ULEB128_EOF/);
+
+    // Malformed WASM binary with overlong 5th-byte ULEB128 section length fails BOTH WebAssembly.validate and decoders
+    const badWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      0x02, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b,
+    ]);
+    expect(WebAssembly.validate(badWasm)).toBe(false);
+    expect(() => readWasmImportedMemoryMinPages(badWasm)).toThrow(/E_WASM_ULEB128_OVERFLOW/);
+    expect(() => decodeWasmSections(badWasm)).toThrow(/E_WASM_ULEB128_OVERFLOW/);
+  });
+
+  test('[R2-P2-24/R2-P3-4/R2-P3-5] dev server CSP + decodeURIComponent + realpathSync containment, query param alignment, and HTML escaping', async () => {
+    const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'noble-serve-sec-'));
+    const rootSub = path.join(tmpDir, 'root');
+    const outsideFile = path.join(tmpDir, 'secret.txt');
+    let devServer = null;
+    try {
+      const studioDir = path.join(ROOT, 'tools', 'noble-wasm-unikernel');
+      writeFileSync(outsideFile, 'TOP_SECRET_OUTSIDE_ROOT');
+      const { mkdirSync } = await import('node:fs');
+      mkdirSync(rootSub, { recursive: true });
+      writeFileSync(path.join(rootSub, 'ok.txt'), 'hello-safe');
+      symlinkSync(outsideFile, path.join(rootSub, 'escape.txt'));
+
+      devServer = startDevServer({ host: '127.0.0.1', port: 0, rootDir: rootSub });
+      const base = `http://127.0.0.1:${devServer.port}`;
+
+      const okRes = await fetch(`${base}/ok.txt`);
+      expect(okRes.status).toBe(200);
+      expect(okRes.headers.get('content-security-policy')).toContain("default-src 'self'");
+      expect(okRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+      // Malformed percent-encoding returns 400 (no uncaught URIError crash)
+      const badPct = await fetch(`${base}/%ZZ`);
+      expect(badPct.status).toBe(400);
+
+      // Symlink pointing outside rootDir MUST fail closed with 403
+      const symEscape = await fetch(`${base}/escape.txt`);
+      expect(symEscape.status).toBe(403);
+
+      // R2-P3-4: index.html links use ?kernel= and studio.html accepts both ?kernel= and ?program=
+      const indexHtml = readFileSync(path.join(studioDir, 'index.html'), 'utf8');
+      const studioHtml = readFileSync(path.join(studioDir, 'studio.html'), 'utf8');
+      expect(indexHtml).toContain('./studio.html?kernel=');
+      expect(indexHtml).not.toContain('./studio.html?program=');
+      expect(studioHtml).toContain("params.get('kernel') || params.get('program')");
+
+      // R2-P3-5: pure-os-mesh.html never interpolates ${item.note} into innerHTML
+      const meshHtml = readFileSync(path.join(studioDir, 'pure-os-mesh.html'), 'utf8');
+      expect(meshHtml).not.toContain('${item.note}');
+    } finally {
+      if (devServer) devServer.stop(true);
       rmSync(tmpDir, { recursive: true, force: true });
     }
   });

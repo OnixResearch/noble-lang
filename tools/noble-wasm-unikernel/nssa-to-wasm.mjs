@@ -374,6 +374,12 @@ class NssaParser {
       };
     }
 
+    if (accInits.length > 1) {
+      throw new SyntaxError(
+        `Line ${iterTok.line}: E_UNSUPPORTED_MULTI_ACCUMULATOR: \`iterate\` supports at most 1 accumulator in nssa-to-wasm (got ${accInits.length})`,
+      );
+    }
+
     if (dstId === null) {
       throw new SyntaxError(
         `Line ${iterTok.line}: \`iterate\` with accumulator must bind its result to \`%dst = iterate ...\``,
@@ -697,16 +703,22 @@ const OP_I64_LOAD = 0x29;
 const OP_I64_LOAD8_U = 0x31;
 const OP_I64_STORE = 0x37;
 const OP_I64_STORE8 = 0x3c;
+const OP_UNREACHABLE = 0x00;
+const OP_MEMORY_SIZE = 0x3f;
 const OP_I32_CONST = 0x41;
 const OP_I64_CONST = 0x42;
+const OP_I32_EQZ = 0x45;
 const OP_I64_NE = 0x52;
 const OP_I64_LT_S = 0x53;
+const OP_I64_LT_U = 0x54;
+const OP_I64_LE_U = 0x58;
 const OP_I64_GE_S = 0x59;
 const OP_I32_ADD = 0x6a;
 const OP_I32_AND = 0x71;
 const OP_I32_SHL = 0x74;
 const OP_I64_ADD = 0x7c;
 const OP_I64_SUB = 0x7d;
+const OP_I64_SHL = 0x86;
 const OP_I32_WRAP_I64 = 0xa7;
 const OP_I64_EXTEND_I32_U = 0xad;
 
@@ -840,41 +852,141 @@ class FuncCodegen {
     }
   }
 
-  emitEffectiveAddr(baseOp, idxOp, shift) {
-    // Fast constant offset folding into WASM memarg.offset when 0 <= byteOff < 2^32
-    if (idxOp.kind === 'imm' && idxOp.val >= 0n) {
-      const byteOff = idxOp.val << BigInt(shift);
-      if (byteOff >= 0n && byteOff <= 0xffffffffn) {
-        this.emitPtrOperand(baseOp);
-        return Number(byteOff);
-      }
-    }
+  emitCheckedMemFitCond(baseOp, idxOp, shift, elemSize, requireU32Ptr = false) {
+    // Enforce 64-bit unsigned index + checked byte address fit strictly inside WASM linear memory
+    // BEFORE any `i32.wrap_i64` / `i32.shl` / `i32.add` so 64->32 truncation can NEVER wrap to 0.
+    //   1. idx <=_u maxIdx (0x1FFFFFFF for 8-byte elements, 0xFFFFFFFF for 1-byte elements)
+    //   2. i64.extend_i32_u(base) + (idx << shift) + elemSize <=_u (i64.extend_i32_u(memory.size 0) << 16)
+    //   3. (when requireU32Ptr) i64.extend_i32_u(base) + (idx << shift) <=_u 0xFFFFFFFF
+    const maxIdx = shift === 3 ? 0x1fffffffn : 0xffffffffn;
+
+    this.emitI64Operand(idxOp);
+    this.code.push(OP_I64_CONST);
+    pushS64Leb(this.code, maxIdx);
+    this.w(`i64.const ${maxIdx.toString()}`);
+    this.code.push(OP_I64_LE_U);
+    this.w('i64.le_u');
+
     this.emitPtrOperand(baseOp);
-    if (idxOp.kind === 'imm') {
-      const off32 = Number(BigInt.asUintN(32, idxOp.val << BigInt(shift))) | 0;
-      this.code.push(OP_I32_CONST);
-      pushS32Leb(this.code, off32);
-      this.w(`i32.const ${off32}`);
-    } else {
+    this.code.push(OP_I64_EXTEND_I32_U);
+    this.w('i64.extend_i32_u');
+
+    this.emitI64Operand(idxOp);
+    if (shift > 0) {
+      this.code.push(OP_I64_CONST);
+      pushS64Leb(this.code, BigInt(shift));
+      this.w(`i64.const ${shift}`);
+      this.code.push(OP_I64_SHL);
+      this.w('i64.shl');
+    }
+    this.code.push(OP_I64_ADD);
+    this.w('i64.add');
+
+    if (elemSize > 0n) {
+      this.code.push(OP_I64_CONST);
+      pushS64Leb(this.code, elemSize);
+      this.w(`i64.const ${elemSize.toString()}`);
+      this.code.push(OP_I64_ADD);
+      this.w('i64.add');
+    }
+
+    this.code.push(OP_MEMORY_SIZE, 0x00);
+    this.w('memory.size');
+    this.code.push(OP_I64_EXTEND_I32_U);
+    this.w('i64.extend_i32_u');
+    this.code.push(OP_I64_CONST);
+    pushS64Leb(this.code, 16n);
+    this.w('i64.const 16');
+    this.code.push(OP_I64_SHL);
+    this.w('i64.shl');
+
+    this.code.push(OP_I64_LE_U);
+    this.w('i64.le_u');
+
+    this.code.push(OP_I32_AND);
+    this.w('i32.and');
+
+    if (requireU32Ptr) {
+      this.emitPtrOperand(baseOp);
+      this.code.push(OP_I64_EXTEND_I32_U);
+      this.w('i64.extend_i32_u');
       this.emitI64Operand(idxOp);
-      this.code.push(OP_I32_WRAP_I64);
-      this.w('i32.wrap_i64');
       if (shift > 0) {
-        this.code.push(OP_I32_CONST);
-        pushS32Leb(this.code, shift);
-        this.w(`i32.const ${shift}`);
-        this.code.push(OP_I32_SHL);
-        this.w('i32.shl');
+        this.code.push(OP_I64_CONST);
+        pushS64Leb(this.code, BigInt(shift));
+        this.w(`i64.const ${shift}`);
+        this.code.push(OP_I64_SHL);
+        this.w('i64.shl');
       }
+      this.code.push(OP_I64_ADD);
+      this.w('i64.add');
+      this.code.push(OP_I64_CONST);
+      pushS64Leb(this.code, 0xffffffffn);
+      this.w('i64.const 4294967295');
+      this.code.push(OP_I64_LE_U);
+      this.w('i64.le_u');
+      this.code.push(OP_I32_AND);
+      this.w('i32.and');
+    }
+  }
+
+  emitTrapUnlessMemFits(baseOp, idxOp, shift, elemSize, requireU32Ptr = false) {
+    this.emitCheckedMemFitCond(baseOp, idxOp, shift, elemSize, requireU32Ptr);
+    this.code.push(OP_I32_EQZ);
+    this.w('i32.eqz');
+    this.code.push(OP_IF, WASM_BLOCKTYPE_VOID);
+    this.w('if');
+    this.indent++;
+    this.code.push(OP_UNREACHABLE);
+    this.w('unreachable');
+    this.indent--;
+    this.code.push(OP_END);
+    this.w('end');
+  }
+
+  emitEffectiveAddr(baseOp, idxOp, shift) {
+    const maxIdx = shift === 3 ? 0x1fffffffn : 0xffffffffn;
+    const elemSize = 1n << BigInt(shift);
+    // Fast constant offset folding into WASM memarg.offset (exact u33 math in WASM 1.0)
+    // when 0 <= idx <= maxIdx; fail closed with `unreachable` on out-of-range immediates.
+    if (idxOp.kind === 'imm') {
+      if (idxOp.val < 0n || idxOp.val > maxIdx) {
+        this.code.push(OP_UNREACHABLE);
+        this.w('unreachable');
+        this.code.push(OP_I32_CONST);
+        pushS32Leb(this.code, 0);
+        this.w('i32.const 0');
+        return 0;
+      }
+      const byteOff = idxOp.val << BigInt(shift);
+      this.emitPtrOperand(baseOp);
+      return Number(byteOff);
+    }
+    this.emitTrapUnlessMemFits(baseOp, idxOp, shift, elemSize, false);
+    this.emitPtrOperand(baseOp);
+    this.emitI64Operand(idxOp);
+    this.code.push(OP_I32_WRAP_I64);
+    this.w('i32.wrap_i64');
+    if (shift > 0) {
+      this.code.push(OP_I32_CONST);
+      pushS32Leb(this.code, shift);
+      this.w(`i32.const ${shift}`);
+      this.code.push(OP_I32_SHL);
+      this.w('i32.shl');
     }
     this.code.push(OP_I32_ADD);
     this.w('i32.add');
     return 0;
   }
 
-  emitSliceInBoundsCond(idxOp, lenOp) {
-    // (idx >=_s 0) & (idx <_s len) -> i32 {0, 1}
-    this.emitI64Operand(idxOp);
+  emitSliceInBoundsCond(baseOp, idxOp, lenOp, shift) {
+    // Enforce BOTH:
+    //   1. (len >=_s 0) & (idx <_u len)  [unsigned 64-bit bounds check, rejecting negative len/idx]
+    //   2. idx <=_u maxIdx & (base + (idx << shift) + elemSize <=_u mem_bytes)
+    // BEFORE any `i32.wrap_i64` can execute.
+    const elemSize = 1n << BigInt(shift);
+
+    this.emitI64Operand(lenOp);
     this.code.push(OP_I64_CONST);
     pushS64Leb(this.code, 0n);
     this.w('i64.const 0');
@@ -883,9 +995,13 @@ class FuncCodegen {
 
     this.emitI64Operand(idxOp);
     this.emitI64Operand(lenOp);
-    this.code.push(OP_I64_LT_S);
-    this.w('i64.lt_s');
+    this.code.push(OP_I64_LT_U);
+    this.w('i64.lt_u');
 
+    this.code.push(OP_I32_AND);
+    this.w('i32.and');
+
+    this.emitCheckedMemFitCond(baseOp, idxOp, shift, elemSize, false);
     this.code.push(OP_I32_AND);
     this.w('i32.and');
   }
@@ -913,6 +1029,7 @@ class FuncCodegen {
       }
 
       case 'ptrOffset': {
+        this.emitTrapUnlessMemFits(s.base, s.off, s.shift, 0n, true);
         this.emitPtrOperand(s.base);
         this.emitI64Operand(s.off);
         this.code.push(OP_I32_WRAP_I64);
@@ -996,7 +1113,7 @@ class FuncCodegen {
       }
 
       case 'sliceLoadU8': {
-        this.emitSliceInBoundsCond(s.idx, s.len);
+        this.emitSliceInBoundsCond(s.base, s.idx, s.len, 0);
         this.code.push(OP_IF, WASM_VALTYPE_I64);
         this.w('if (result i64)');
         this.indent++;
@@ -1020,7 +1137,7 @@ class FuncCodegen {
       }
 
       case 'sliceStoreU8': {
-        this.emitSliceInBoundsCond(s.idx, s.len);
+        this.emitSliceInBoundsCond(s.base, s.idx, s.len, 0);
         this.code.push(OP_IF, WASM_BLOCKTYPE_VOID);
         this.w('if');
         this.indent++;
@@ -1037,7 +1154,7 @@ class FuncCodegen {
       }
 
       case 'sliceLoad': {
-        this.emitSliceInBoundsCond(s.idx, s.len);
+        this.emitSliceInBoundsCond(s.base, s.idx, s.len, 3);
         this.code.push(OP_IF, WASM_VALTYPE_I64);
         this.w('if (result i64)');
         this.indent++;
@@ -1061,7 +1178,7 @@ class FuncCodegen {
       }
 
       case 'sliceStore': {
-        this.emitSliceInBoundsCond(s.idx, s.len);
+        this.emitSliceInBoundsCond(s.base, s.idx, s.len, 3);
         this.code.push(OP_IF, WASM_BLOCKTYPE_VOID);
         this.w('if');
         this.indent++;

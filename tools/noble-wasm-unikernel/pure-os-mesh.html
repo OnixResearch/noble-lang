@@ -706,31 +706,55 @@
     }
 
     function renderPackets() {
+      pktList.textContent = '';
       if (wireLog.length === 0) {
-        pktList.innerHTML = '<div class="empty-note">No NMSH v1 packets captured yet.</div>';
+        const empty = document.createElement('div');
+        empty.className = 'empty-note';
+        empty.textContent = 'No NMSH v1 packets captured yet.';
+        pktList.appendChild(empty);
         return;
       }
-      pktList.innerHTML = '';
       for (const item of wireLog) {
         const card = document.createElement('div');
         card.className = `pkt-card${item.rc < 0 ? ' denied' : ''}`;
         const h = item.header || {};
-        card.innerHTML = `
-          <div class="pkt-card-head">
-            <span><span class="pill ${item.rc < 0 ? 'transferred' : 'tx'}">${item.dir}</span> <strong>${h.opcodeName || 'UNKNOWN'}</strong> · ${item.note}</span>
-            <span>rc=${item.rc} · ${item.totalBytes} B</span>
-          </div>
-          <div class="pkt-fields">
-            <span>magic=${h.magicAscii || '?'}</span>
-            <span>ver=${h.version ?? '?'}</span>
-            <span>caps=0x${(h.capMask ?? 0).toString(16).padStart(2, '0')}</span>
-            <span>hops=${h.hopCount ?? 0}</span>
-            <span>seq=${h.seq ?? 0}</span>
-            <span>plen=${h.payloadLen ?? 0}</span>
-            <span>src=${h.srcNodeId ?? 0}</span>
-          </div>
-          <div class="pkt-hex">${item.hex}</div>
-        `;
+
+        const head = document.createElement('div');
+        head.className = 'pkt-card-head';
+
+        const left = document.createElement('span');
+        const pill = document.createElement('span');
+        pill.className = `pill ${item.rc < 0 ? 'transferred' : 'tx'}`;
+        pill.textContent = String(item.dir ?? '');
+        const opStrong = document.createElement('strong');
+        opStrong.textContent = String(h.opcodeName || 'UNKNOWN');
+        left.append(pill, ' ', opStrong, ` · ${String(item.note ?? '')}`);
+
+        const right = document.createElement('span');
+        right.textContent = `rc=${item.rc} · ${item.totalBytes} B`;
+        head.append(left, right);
+
+        const fields = document.createElement('div');
+        fields.className = 'pkt-fields';
+        for (const label of [
+          `magic=${h.magicAscii || '?'}`,
+          `ver=${h.version ?? '?'}`,
+          `caps=0x${(h.capMask ?? 0).toString(16).padStart(2, '0')}`,
+          `hops=${h.hopCount ?? 0}`,
+          `seq=${h.seq ?? 0}`,
+          `plen=${h.payloadLen ?? 0}`,
+          `src=${h.srcNodeId ?? 0}`,
+        ]) {
+          const sp = document.createElement('span');
+          sp.textContent = label;
+          fields.appendChild(sp);
+        }
+
+        const hexDiv = document.createElement('div');
+        hexDiv.className = 'pkt-hex';
+        hexDiv.textContent = String(item.hex ?? '');
+
+        card.append(head, fields, hexDiv);
         pktList.appendChild(card);
       }
     }

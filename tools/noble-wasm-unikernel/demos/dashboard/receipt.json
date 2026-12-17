@@ -1,17 +1,17 @@
 {
   "schema": "noble-multi-target-live-dashboard-receipt/v1",
-  "timestamp_utc": "2026-12-03T20:55:19.733Z",
+  "timestamp_utc": "2026-12-17T01:36:46.488Z",
   "status": "PASS",
   "all_passed": true,
   "total_checks": 6,
   "passed_checks": 6,
-  "total_wall_ms": 145.74,
+  "total_wall_ms": 260.13,
   "zero_external_deps": true,
   "zero_cdn_urls": true,
   "files": {
     "index.html": {
-      "bytes": 53909,
-      "blake3": "87297057da6d4e6b33056e7d41aaf2a2954b779d5557e6eed7686ef2e47ed50f"
+      "bytes": 54729,
+      "blake3": "dd759d96f1079eb25903eef366d6c73ef2d0fb05f99b13b159d85d31e1904f88"
     },
     "dashboard.mjs": {
       "bytes": 48131,
@@ -67,8 +67,8 @@
     },
     "specDossier": {
       "path": "tools/noble-spec-dossier/receipts/spec-dossier-receipt.json",
-      "bytes": 22660,
-      "blake3": "9a85ee4740bf605543a5a66774ff13d12746c210ccedeaf6cf08def78384db65"
+      "bytes": 23339,
+      "blake3": "ee4571ad614e3de30fb90937ae36426805442daa007160140b6a6e48bff75bf5"
     },
     "checkEnv": {
       "path": "verification/gpu-lower/receipts/check-env-receipt.json",
@@ -79,101 +79,101 @@
   "live_wasm_benchmarks": {
     "total_artifacts": 8,
     "passed_artifacts": 8,
-    "total_wasm_bytes": 22578,
-    "total_suite_ms": 79.79,
+    "total_wasm_bytes": 30618,
+    "total_suite_ms": 149.85,
     "kernels": [
       {
         "id": "resp_index_lf",
         "export_name": "resp_index_lf",
-        "wasm_bytes": 177,
-        "compile_ms": 0.775,
+        "wasm_bytes": 244,
+        "compile_ms": 1.511,
         "canonical_blake3": "e89113f638ecb9064e9cf52cdb00f8650976ae0d30ef8356300950d875b597e8",
-        "wasm_blake3": "5e971d0611506bb6422aa9002726b14fd813cb695257a29e0ff1eec8ddcf47b5",
+        "wasm_blake3": "cc7a10e268a0ab7aaee382656cdd59c8d0840251b467a61f559649642aa18e49",
         "check_passed": true,
         "check_summary": "7 LF offsets",
         "iterations": 10000,
-        "ops_per_sec": 7389350,
-        "per_call_us": 0.1353,
-        "throughput": "218.5 MB/s"
+        "ops_per_sec": 5982625,
+        "per_call_us": 0.1672,
+        "throughput": "176.9 MB/s"
       },
       {
         "id": "bytes_eq",
         "export_name": "bytes_eq",
-        "wasm_bytes": 145,
-        "compile_ms": 0.15,
+        "wasm_bytes": 209,
+        "compile_ms": 0.369,
         "canonical_blake3": "a553caf23cbf30378cee94ca5785dfd4d15a6c14ce9490e29dc9810e79a390b0",
-        "wasm_blake3": "6b717eb6a8f6502af7abcce31358ab10a9b5255c2593a8d43f4c7a413491b9ab",
+        "wasm_blake3": "78438ec627970d50d06eaac6ce4f3de9bd3f43858bc9a319fc662394f199a4c2",
         "check_passed": true,
         "check_summary": "1 (28B MATCH)",
         "iterations": 10000,
-        "ops_per_sec": 16532177,
-        "per_call_us": 0.0605,
-        "throughput": "882.9 MB/s"
+        "ops_per_sec": 7712306,
+        "per_call_us": 0.1297,
+        "throughput": "411.9 MB/s"
       },
       {
         "id": "rfc1071_cksum_u8",
         "export_name": "rfc1071_cksum_u8",
-        "wasm_bytes": 245,
-        "compile_ms": 0.188,
+        "wasm_bytes": 276,
+        "compile_ms": 0.305,
         "canonical_blake3": "9621c8d4d37514c446b37ab68e60e9f1191885e3dc0c8f8315b26da28adf5cd6",
-        "wasm_blake3": "01db0305fd80faa298fc4f0492d9ba8e71ae264cd707f51097c732a92e4daf38",
+        "wasm_blake3": "9516e868bb16066be20b1def5a92d70c713a4c3f8d9beffa1c76503a5acfddc7",
         "check_passed": true,
         "check_summary": "0x220d",
         "iterations": 10000,
-        "ops_per_sec": 19292059,
-        "per_call_us": 0.0518,
-        "throughput": "147.2 MB/s"
+        "ops_per_sec": 11796891,
+        "per_call_us": 0.0848,
+        "throughput": "90.0 MB/s"
       },
       {
         "id": "fnv1a_hash_u8",
         "export_name": "fnv1a_hash_u8",
-        "wasm_bytes": 143,
-        "compile_ms": 0.115,
+        "wasm_bytes": 174,
+        "compile_ms": 0.194,
         "canonical_blake3": "bb6dd69cb84ce1309110a149030f6165d2685d6445c149e5b64327b0127d272f",
-        "wasm_blake3": "98e4105336d23b5b12fb0042f0757f3111ad5917874f23f77cc00abc5c82ad43",
+        "wasm_blake3": "5898610bc30a382e10f7d4e53d0708a8cc7e822248dc27a58d02eb7303a48565",
         "check_passed": true,
         "check_summary": "0x6483bf846f…",
         "iterations": 10000,
-        "ops_per_sec": 15365798,
-        "per_call_us": 0.0651,
-        "throughput": "219.8 MB/s"
+        "ops_per_sec": 11709972,
+        "per_call_us": 0.0854,
+        "throughput": "167.5 MB/s"
       },
       {
         "id": "k1_resp_ctrl_scan",
         "export_name": "resp_wire_ctrl_scan",
-        "wasm_bytes": 237,
-        "compile_ms": 0.209,
+        "wasm_bytes": 268,
+        "compile_ms": 0.265,
         "canonical_blake3": "ceacf012b85d9f27d66bfe92fb907a631f7f8751521c8064b26f429a135f38e3",
-        "wasm_blake3": "f40a7ce65aa56e060fa03744ccec7b3420c0e401318b02d341e930ef6d705f37",
+        "wasm_blake3": "1e5b4c76b6c16ca83a4250b3d179eae74fa78f8bda00d05f05580392e42c025e",
         "check_passed": true,
         "check_summary": "18 ctrl bytes",
         "iterations": 10000,
-        "ops_per_sec": 8801314,
-        "per_call_us": 0.1136,
-        "throughput": "260.2 MB/s"
+        "ops_per_sec": 5905600,
+        "per_call_us": 0.1693,
+        "throughput": "174.6 MB/s"
       }
     ],
     "pure_unikernel": {
-      "wasm_bytes": 13820,
+      "wasm_bytes": 19460,
       "c_lines": 0,
-      "compile_ms": 6.267,
+      "compile_ms": 11.437,
       "source_blake3": "2759a94aa410c14a2114e6f1a242b550069f0b75662cd2fdf9ee80685066b6c7",
-      "wasm_blake3": "cc88aa301b3d9bd23a9b335e309279f747ae227f7a207efbcb94a9f0e6a5d8f8",
+      "wasm_blake3": "bcdb24bcd652bf1dccd48110803e19179a71bc07eb37fb458f44d75c42a8a15a",
       "arp_mac": "52:54:00:4e:4f:42",
       "arp_ip": "10.0.2.15",
-      "icmp_rtt_us": 18.06,
+      "icmp_rtt_us": 27.67,
       "tcp_kv_ok": true,
       "fin_ack_verified": true,
       "tcp_ping_iters": 1500,
-      "tcp_ping_req_per_sec": 518303,
-      "tcp_ping_us_per_req": 1.93
+      "tcp_ping_req_per_sec": 363384,
+      "tcp_ping_us_per_req": 2.75
     },
     "rwkv_tiny": {
-      "wasm_bytes": 2697,
+      "wasm_bytes": 4027,
       "c_lines": 0,
-      "compile_ms": 1.17,
+      "compile_ms": 2.112,
       "source_blake3": "414ded7fd55fbac1944b1fd5027a2f3d74cb74d296e3f7da6d4b2d3fcae8b021",
-      "wasm_blake3": "9a9c83ffc1a8e73d4902a43e05e841fda35385d8477fd790abb90bc7404a6e4a",
+      "wasm_blake3": "cd67d8b4333df2b77d6350e91ff7185e951c9006bab42619c76c627cbd6aa6bd",
       "dim": 32,
       "vocab": 48,
       "total_params": 9488,
@@ -181,19 +181,19 @@
       "sample_completion": "noble ssa compiles to verified bare metal.",
       "sample_exact_match": true,
       "bench_steps": 1500,
-      "tokens_per_sec": 221421,
-      "us_per_token": 4.52
+      "tokens_per_sec": 60853,
+      "us_per_token": 16.43
     },
     "noble_snake": {
-      "wasm_bytes": 5114,
+      "wasm_bytes": 5960,
       "c_lines": 0,
-      "compile_ms": 5.028,
+      "compile_ms": 7.156,
       "source_blake3": "8c4dfbfdd6cb43241e9a1c531999ba86b93c102244c63c213fa464ba39a40d14",
-      "wasm_blake3": "de3ae9b088e6408617e3184fae3cbb12f60e738d7cc009e4c93f5d3bb85b786c",
+      "wasm_blake3": "ae1bf74b478b5e2cf39df3804d150b67125f7c66ad5d26343ff848ced39048f8",
       "framebuffer": "64x64 RGBA (4096 opaque px)",
       "bench_frames": 1000,
-      "theoretical_fps": 62458,
-      "us_per_frame": 16.01
+      "theoretical_fps": 30609,
+      "us_per_frame": 32.67
     }
   },
   "http_endpoints": [
@@ -201,13 +201,13 @@
       "path": "/demos/dashboard/",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 53909
+      "bytes": 54729
     },
     {
       "path": "/demos/dashboard/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 53909
+      "bytes": 54729
     },
     {
       "path": "/demos/dashboard/dashboard.mjs",
@@ -219,43 +219,43 @@
       "path": "/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 73501
+      "bytes": 33513
     },
     {
       "path": "/pure-noble-mvp/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 31559
+      "bytes": 31413
     },
     {
       "path": "/demos/rwkv/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 23612
+      "bytes": 24437
     },
     {
       "path": "/demos/game/index.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 19964
+      "bytes": 20789
     },
     {
       "path": "/unikernel.html",
       "status": 200,
       "content_type": "text/html; charset=utf-8",
-      "bytes": 52669
+      "bytes": 52515
     },
     {
       "path": "/nssa-to-wasm.mjs",
       "status": 200,
       "content_type": "text/javascript; charset=utf-8",
-      "bytes": 42180
+      "bytes": 46199
     },
     {
       "path": "/studio.mjs",
       "status": 200,
       "content_type": "text/javascript; charset=utf-8",
-      "bytes": 54289
+      "bytes": 54648
     },
     {
       "path": "/pure-noble-mvp/pure-vm.mjs",
@@ -331,13 +331,13 @@
       "ok": true,
       "total_artifacts": 8,
       "passed_artifacts": 8,
-      "total_wasm_bytes": 22578,
-      "total_suite_ms": 79.79,
+      "total_wasm_bytes": 30618,
+      "total_suite_ms": 149.85,
       "kernels_passed": 5,
-      "pure_unikernel_tcp_ping_req_s": 518303,
-      "rwkv_tok_s": 221421,
-      "snake_fps": 62458,
-      "snake_us_per_frame": 16.01
+      "pure_unikernel_tcp_ping_req_s": 363384,
+      "rwkv_tok_s": 60853,
+      "snake_fps": 30609,
+      "snake_us_per_frame": 32.67
     },
     {
       "name": "offline_svg_charts_generation",

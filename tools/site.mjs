@@ -131,13 +131,28 @@ export function assertSafeOutDir(resolvedRoot, resolvedOut) {
   }
 }
 
+export const STATIC_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data: blob:",
+  "worker-src 'self' blob:",
+  "connect-src 'self' wss://noble-lang.org",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "frame-ancestors 'none'",
+  "form-action 'self'",
+].join('; ');
+
 function buildStaticHeaders() {
   return [
     '/*',
     '  Cross-Origin-Opener-Policy: same-origin',
     '  Cross-Origin-Embedder-Policy: require-corp',
     '  X-Content-Type-Options: nosniff',
+    '  X-Frame-Options: DENY',
     '  Referrer-Policy: no-referrer',
+    `  Content-Security-Policy: ${STATIC_CSP}`,
     '',
     '/*.wasm',
     '  Content-Type: application/wasm',

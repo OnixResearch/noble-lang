@@ -103,6 +103,12 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleLitFindFirstMatch.lean",
     "NobleAeadUniversalE2E.lean",
     "NobleCnsa2UniversalChannelE2E.lean",
+    "NobleCompanionLinkSoundSem.lean",
+    "NobleOsRolesLoopSoundSem.lean",
+    "NobleAffineConservationSem.lean",
+    "NobleAeadStreamingUniversal.lean",
+    "NobleFullParserRelocatable.lean",
+    "NobleRoPtImmutabilitySem.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
