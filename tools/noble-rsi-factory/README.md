@@ -35,8 +35,8 @@ bun tools/noble-rsi-factory/run-factory-e2e.mjs
 bun tools/noble-rsi-factory/run-factory-e2e.mjs --record-ledger
 
 # Terrane-style metric & fail-closed gate harness
-./autoresearch.sh
-./autoresearch.checks.sh
+cargo xtask autoresearch
+cargo xtask autoresearch-checks
 ```
 
 ## Live Verified Results (Wave 17)

@@ -155,7 +155,7 @@ in
 let mcp_and_skills_cmd =
   prologue
   ++ "\"$TOOLS_BIN\" mcp-server --self-test > \"$OUT_ROOT/mcp-server-test.json\"; "
-  ++ "./scripts/noble skill list > \"$OUT_ROOT/skill-list.txt\"; "
+  ++ "\"$CARGO\" xtask noble skill list > \"$OUT_ROOT/skill-list.txt\"; "
   ++ "python3 -c 'import json, sys; r = json.load(open(sys.argv[1])); sys.exit(0 if r.get(\"passed\") is True and r.get(\"assertions_passed\", 0) >= 101 and r.get(\"skills_verified\") == 4 else 1)' "
   ++ "\"$OUT_ROOT/mcp-server-test.json\"; "
   ++ "echo \"mcp_and_skills_gate:pass\""
@@ -163,7 +163,7 @@ in
 
 let tcb_hygiene_cmd =
   prologue
-  ++ "./scripts/check-tcb-hygiene.sh > \"$OUT_ROOT/tcb-hygiene.log\"; "
+  ++ "\"$CARGO\" xtask check-tcb-hygiene > \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "echo \"tcb_hygiene_gate:pass\""
 in
@@ -184,9 +184,9 @@ in
 let vermilion_zero_z3_core_cmd =
   prologue
   ++ "if [ -n \"${NOBLE_VERMILION_ROOT:-}\" ]; then "
-  ++ "  bash scripts/verify-vermilion-core.sh --vermilion-root \"$NOBLE_VERMILION_ROOT\" > \"$OUT_ROOT/vermilion-core.json\"; "
+  ++ "  \"$CARGO\" xtask verify-vermilion-core --vermilion-root \"$NOBLE_VERMILION_ROOT\" > \"$OUT_ROOT/vermilion-core.json\"; "
   ++ "else "
-  ++ "  bash scripts/verify-vermilion-core.sh > \"$OUT_ROOT/vermilion-core.json\"; "
+  ++ "  \"$CARGO\" xtask verify-vermilion-core > \"$OUT_ROOT/vermilion-core.json\"; "
   ++ "fi; "
   ++ "\"$BUN\" -e ' "
   ++ "const fs = require(\"node:fs\"); "

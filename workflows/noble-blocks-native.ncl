@@ -51,7 +51,7 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       umask 077
       out="${NOBLE_BLOCKS_OUT:?}.lean"
       mkdir "$out"
-      if ! bash scripts/verify-pqc-ci.sh --mode blocks-native >"$out/replay.log" 2>&1; then
+      if ! cargo xtask verify-pqc-ci --mode blocks-native >"$out/replay.log" 2>&1; then
         cat "$out/replay.log" >&2; exit 1
       fi
       grep -Fq 'PASS: PQC-CI blocks-native mode (20/20 modules' "$out/replay.log"
@@ -64,7 +64,7 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       for tag in binary-ready proof-ready; do
         case "$merged" in *"$tag"*) ;; *) echo missing; exit 0;; esac
       done
-      python3 verification/levenshtein/bind-blocks.py "${NOBLE_BLOCKS_OUT:?}"
+      cargo xtask levenshtein-bind blocks "${NOBLE_BLOCKS_OUT:?}"
     "%,
     (config 4 "condition" "") & { condition_branches = [
       { label = "pass", predicate = "contains:exact executable PT_LOAD" },

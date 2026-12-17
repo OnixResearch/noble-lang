@@ -53,7 +53,7 @@ Measured on pinned CPU 2 (`aspen3`, 40 interleaved samples, 5 warmups, 72/72 bit
 bun tools/noble-crypto-so/build-so.mjs --out-dir ./dist
 
 # 2. For a signed package, authenticate using an independently obtained LMS key.
-./scripts/noble verify-npkg --npkg ./signed/libnoble_crypto.npkg --pubkey-json ./lms-pubkey.json
+cargo xtask noble verify-npkg --npkg ./signed/libnoble_crypto.npkg --pubkey-json ./lms-pubkey.json
 
 # 3. Exercise static authentication, negative controls, zero-copy KATs and ABI fuzzing.
 bun tools/noble-crypto-so/verify-and-smoke.mjs

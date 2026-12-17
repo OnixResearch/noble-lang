@@ -145,7 +145,7 @@ in
 let mk_kvm_cmd = fun cid ssa =>
   prologue
   ++ "if [ -n \"${NOBLE_OLEAN_DIR:-}\" ]; then "
-  ++ "bash scripts/test-r5-composed-nvme-kvm.sh "
+  ++ "cargo xtask test-r5-composed-nvme-kvm "
   ++ "--profile r5-hw-authorized-nvme-submit "
   ++ "--candidate-nvme-ssa \"" ++ ssa ++ "\" "
   ++ "--elf \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
@@ -155,7 +155,7 @@ let mk_kvm_cmd = fun cid ssa =>
   ++ "--replay-admission --verify-tamper-control "
   ++ "--out-json \"$OUT_ROOT/" ++ cid ++ "/kvm-observed-run.json\"; "
   ++ "else "
-  ++ "bash scripts/test-r5-composed-nvme-kvm.sh "
+  ++ "cargo xtask test-r5-composed-nvme-kvm "
   ++ "--profile r5-hw-authorized-nvme-submit "
   ++ "--candidate-nvme-ssa \"" ++ ssa ++ "\" "
   ++ "--elf \"$OUT_ROOT/" ++ cid ++ "/r5-hw-composed.elf\" "
@@ -169,7 +169,7 @@ in
 
 let cross_ab_cmd =
   prologue
-  ++ "python3 scripts/step3-check-cross-ab.py "
+  ++ "cargo xtask step3-check-cross-ab "
   ++ "--out-root \"$OUT_ROOT\" "
   ++ "--pcc-bin \"$PCC\""
 in

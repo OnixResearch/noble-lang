@@ -67,5 +67,5 @@ noble-iroh-store serve --bundle bundle.json --author peer-a
 cargo test --offline --manifest-path tools/noble-iroh-store/Cargo.toml
 cargo clippy --offline --manifest-path tools/noble-iroh-store/Cargo.toml --all-targets -- -D warnings
 (cd tools/noble-iroh-store && cargo-octet check -- --offline --lib)
-./scripts/check-tcb-hygiene.sh
+cargo xtask check-tcb-hygiene
 ```

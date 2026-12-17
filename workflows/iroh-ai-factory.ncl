@@ -165,7 +165,7 @@ in
 let synth_superopt_candidates_cmd =
   prologue
   ++ "if [ -x \"${CARGO_TARGET_DIR:-target}/release/noble-synth-check\" ]; then "
-  ++ "  ./scripts/noble synth-check --help > \"$OUT_ROOT/synth-check-help.txt\"; "
+  ++ "  \"$CARGO\" xtask noble synth-check --help > \"$OUT_ROOT/synth-check-help.txt\"; "
   ++ "else "
   ++ "  \"$CARGO\" test --offline --locked -p noble-lower --lib > \"$OUT_ROOT/synth-check-help.txt\" 2>&1 || true; "
   ++ "fi; "
@@ -176,7 +176,7 @@ let preflight_and_triple_kernel_certify_cmd =
   prologue
   ++ "\"$CARGO\" test --offline --locked -p noble-witness-check > \"$OUT_ROOT/witness-check.log\"; "
   ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/witness-check.log\"; "
-  ++ "./scripts/check-tcb-hygiene.sh > \"$OUT_ROOT/tcb-hygiene.log\"; "
+  ++ "\"$CARGO\" xtask check-tcb-hygiene > \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "echo \"preflight_and_triple_kernel_certify:pass\""
 in
