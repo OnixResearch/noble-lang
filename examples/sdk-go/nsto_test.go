@@ -380,3 +380,85 @@ func TestNstoCanonicalTableBlake3Golden(t *testing.T) {
 		t.Fatalf("golden v2 table_blake3 mismatch:\n got:  %s\n want: %s", got, expectedGoldenV2)
 	}
 }
+
+func TestNstoVerifiedAbiBridgeParityAll40VectorsAndGoldenTable(t *testing.T) {
+	libPath := DiscoverVerifiedAbiLib("")
+	if libPath == "" {
+		t.Skip("libnoble_verify_abi not built")
+	}
+	suiteRoot := filepath.Join("..", "..", "tests", "nsto-conformance-v1")
+	suiteBytes, err := os.ReadFile(filepath.Join(suiteRoot, "conformance_vectors.json"))
+	if err != nil {
+		t.Fatalf("read conformance_vectors.json: %v", err)
+	}
+	var suite nstoConformanceSuite
+	if err := json.Unmarshal(suiteBytes, &suite); err != nil {
+		t.Fatalf("unmarshal conformance_vectors.json: %v", err)
+	}
+	if len(suite.Vectors) != 40 {
+		t.Fatalf("expected 40 vectors, got %d", len(suite.Vectors))
+	}
+	for _, vec := range suite.Vectors {
+		raw, err := os.ReadFile(filepath.Join(suiteRoot, vec.NstoFile))
+		if err != nil {
+			t.Fatalf("%s: read %s: %v", vec.ID, vec.NstoFile, err)
+		}
+		mutated := applyNstoConformanceMutation(t, raw, vec.Mutation)
+		opts := NstoPinOptions{ExpectedIsaWireID: vec.ExpectedIsaWireID}
+		if vec.ExpectedArtifactBlake3 != nil {
+			opts.ExpectedArtifactBlake3Hex = *vec.ExpectedArtifactBlake3
+		}
+		if vec.ExpectedCodeBlake3 != nil {
+			opts.ExpectedCodeBlake3Hex = *vec.ExpectedCodeBlake3
+		}
+		var sum *VerifiedAbiNstoSummary
+		var runErr error
+		if vec.Operation == "verify" {
+			sum, runErr = VerifyNstoViaVerifiedAbi(mutated, opts, libPath)
+		} else {
+			baseRaw, err := os.ReadFile(filepath.Join(suiteRoot, *vec.BaseNstoFile))
+			if err != nil {
+				t.Fatalf("%s: read base: %v", vec.ID, err)
+			}
+			sum, runErr = VerifyHotswapSubsumptionViaVerifiedAbi(baseRaw, mutated, libPath)
+		}
+		if vec.ExpectedAccept {
+			if runErr != nil {
+				t.Fatalf("%s: ABI rejected valid NSTO vector: %v", vec.ID, runErr)
+			}
+			if vec.ExpectedArtifactBlake3 != nil && hex.EncodeToString(sum.ArtifactBlake3[:]) != *vec.ExpectedArtifactBlake3 {
+				t.Fatalf("%s: ABI artifact_blake3 mismatch", vec.ID)
+			}
+			if vec.ExpectedCodeBlake3 != nil && hex.EncodeToString(sum.CodeBlake3[:]) != *vec.ExpectedCodeBlake3 {
+				t.Fatalf("%s: ABI code_blake3 mismatch", vec.ID)
+			}
+		} else {
+			assertNstoErrorCode(t, runErr, *vec.ExpectedErrorCode, vec.ID)
+		}
+	}
+
+	// Golden base-table BLAKE3 parity via libnoble_verify_abi.
+	x86V1, err := os.ReadFile(filepath.Join(suiteRoot, "fixtures", "x86_64_v1.nsto"))
+	if err != nil {
+		t.Fatalf("read x86_64_v1.nsto: %v", err)
+	}
+	a64V1, err := os.ReadFile(filepath.Join(suiteRoot, "fixtures", "aarch64_v1.nsto"))
+	if err != nil {
+		t.Fatalf("read aarch64_v1.nsto: %v", err)
+	}
+	tbl := NewArtifactBaseTable()
+	if _, err := tbl.RegisterArtifact(x86V1, NstoPinOptions{}, 0x10000000); err != nil {
+		t.Fatalf("register x86: %v", err)
+	}
+	if _, err := tbl.RegisterArtifact(a64V1, NstoPinOptions{}, 0x11000000); err != nil {
+		t.Fatalf("register a64: %v", err)
+	}
+	abiDigest, err := ComputeBaseTableBlake3ViaVerifiedAbi(tbl, libPath)
+	if err != nil {
+		t.Fatalf("ComputeBaseTableBlake3ViaVerifiedAbi: %v", err)
+	}
+	const expectedGoldenV1 = "50350b720682e632f276ecee9b34d2e1593a0af6d07f85044a1d043484c0e947"
+	if got := hex.EncodeToString(abiDigest[:]); got != expectedGoldenV1 {
+		t.Fatalf("ABI golden v1 table_blake3 mismatch: got %s want %s", got, expectedGoldenV1)
+	}
+}

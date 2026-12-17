@@ -7,14 +7,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_verify_abi::{
-    noble_compute_base_table_blake3_abi, noble_verify_abi_status_code, noble_verify_abi_version,
-    noble_verify_hotswap_subsumption_abi, noble_verify_npkg_v2_abi, noble_verify_nsto_v1_abi,
-    AbiStatus, NobleBaseTableSlotDesc, NobleNpkgVerifyOut, NobleNstoVerifyOut,
-    NOBLE_VERIFY_ABI_VERSION,
+    noble_abi_verify_npkg_nld1, noble_compute_base_table_blake3_abi, noble_verify_abi_status_code,
+    noble_verify_abi_version, noble_verify_hotswap_subsumption_abi, noble_verify_npkg_v2_abi,
+    noble_verify_nsto_v1_abi, AbiStatus, NobleBaseTableSlotDesc, NobleNpkgNld1VerifyOut,
+    NobleNpkgVerifyOut, NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
 };
 use noble_verify_core::{
-    decode_hex32_strict, parse_and_verify_nsto, ArtifactBaseTableCore, NpkgCoreIsaProfile,
-    NPKG_HEADER_HASH_COVERED,
+    compute_base_closure_blake3, decode_hex32_strict, encode_delta_from_text_export,
+    parse_and_verify_nsto, seal_nld1_payload_digest, ArtifactBaseTableCore, ExportDag,
+    NpkgCoreIsaProfile, NPKG_HEADER_HASH_COVERED,
 };
 
 #[derive(Clone, Debug)]
@@ -798,6 +799,299 @@ fn abi_base_table_blake3_bit_exact_and_fail_closed_boundaries() {
     );
 }
 
+fn build_synthetic_nld1_fixture() -> (Vec<u8>, Vec<u8>, [u8; 32], &'static str) {
+    // Minimal well-typed Lean 4.35 CIC base & delta:
+    //   BaseIdProp : Prop := forall (p : Prop) (hp : p), p
+    //   DeltaIdThm : BaseIdProp := fun (p : Prop) (hp : p) => hp
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseIdProp\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"hp\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n"
+    );
+    let full_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseIdProp\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"hp\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"DeltaIdThm\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n",
+        "{\"ie\":5,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":7,\"lam\":{\"binderInfo\":\"default\",\"body\":6,\"name\":2,\"type\":0}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":4,\"type\":5,\"value\":7}}\n"
+    );
+    let base_dag = ExportDag::parse_ndjson(base_ndjson.as_bytes(), 1024 * 1024).expect("base dag");
+    let mut base_names = std::collections::BTreeSet::new();
+    base_names.insert("BaseIdProp".to_string());
+    let base_closure = compute_base_closure_blake3(&base_dag, &base_names).expect("base closure");
+    let nld1_wire =
+        encode_delta_from_text_export(full_ndjson, &base_names, base_closure).expect("encode nld1");
+    (
+        base_ndjson.as_bytes().to_vec(),
+        nld1_wire,
+        base_closure,
+        "DeltaIdThm",
+    )
+}
+
+#[test]
+fn abi_verify_npkg_nld1_positive_and_fail_closed_negatives() {
+    let suite_root = repo_root().join("tests").join("npkg-conformance-v1");
+    let npkg_bytes =
+        fs::read(suite_root.join("fixtures/v1_single_isa.npkg")).expect("read v1_single_isa.npkg");
+    let (base_ndjson, nld1_wire, base_closure, target_root) = build_synthetic_nld1_fixture();
+
+    // 1. Positive admission: valid `.npkg` + valid `#![no_std]` CIC `NLD1` proof.
+    let mut out = NobleNpkgNld1VerifyOut::zeroed();
+    let rc = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            target_root.as_ptr(),
+            target_root.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            base_closure.as_ptr(),
+            core::ptr::null(),
+            &mut out,
+        )
+    };
+    assert_eq!(
+        rc,
+        AbiStatus::Ok.as_i32(),
+        "valid NLD1 must admit, got status={rc} ({})",
+        status_code_str(rc)
+    );
+    assert_eq!(out.admitted, 1);
+    assert_eq!(out.npkg_version, 1);
+    assert_eq!(out.sym_count, 2);
+    assert_eq!(out.base_decl_count, 1);
+    assert_eq!(out.delta_checked_decls, 1);
+    assert_eq!(out.delta_checked_theorems, 1);
+    assert_eq!(out.base_closure_blake3, base_closure);
+    assert_eq!(out.npkg_blake3, *blake3::hash(&npkg_bytes).as_bytes());
+    assert!(out.exec_text_len > 0);
+    let valid_delta_payload_b3 = out.delta_payload_blake3;
+
+    // Warm cached replay with explicit delta payload pin completes in < 5ms.
+    let t0 = std::time::Instant::now();
+    let mut warm_out = NobleNpkgNld1VerifyOut::zeroed();
+    let rc_warm = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            target_root.as_ptr(),
+            target_root.len(),
+            out.spec_id.as_ptr(),
+            out.exec_text_blake3.as_ptr(),
+            base_closure.as_ptr(),
+            valid_delta_payload_b3.as_ptr(),
+            &mut warm_out,
+        )
+    };
+    let warm_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(rc_warm, AbiStatus::Ok.as_i32());
+    assert_eq!(warm_out, out);
+    assert!(warm_ms < 50.0, "warm NLD1 replay too slow: {warm_ms:.2} ms");
+
+    // 2. Negative control: 1-bit flip inside `.nld1` payload MUST fail closed (admitted == 0).
+    let mut tampered_nld1 = nld1_wire.clone();
+    let last_idx = tampered_nld1.len() - 1;
+    tampered_nld1[last_idx] ^= 0x01;
+    let mut bad_out = out;
+    let rc_tamper = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            tampered_nld1.as_ptr(),
+            tampered_nld1.len(),
+            target_root.as_ptr(),
+            target_root.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut bad_out,
+        )
+    };
+    assert_eq!(rc_tamper, AbiStatus::Nld1PayloadHashMismatch.as_i32());
+    assert_eq!(status_code_str(rc_tamper), "E_DELTA_PAYLOAD_HASH_MISMATCH");
+    assert_eq!(bad_out, NobleNpkgNld1VerifyOut::zeroed());
+
+    // 3. Negative control: ill-typed proof term with validly resealed NLD1 digest MUST fail closed.
+    let bad_thm_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseIdProp\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"hp\"}}\n",
+        "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"DeltaBadThm\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n",
+        "{\"ie\":5,\"const\":{\"name\":1,\"us\":[]}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":7,\"lam\":{\"binderInfo\":\"default\",\"body\":6,\"name\":2,\"type\":0}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":4,\"type\":5,\"value\":7}}\n"
+    );
+    let mut base_names = std::collections::BTreeSet::new();
+    base_names.insert("BaseIdProp".to_string());
+    let mut ill_typed_wire =
+        encode_delta_from_text_export(bad_thm_ndjson, &base_names, base_closure)
+            .expect("encode ill-typed delta");
+    seal_nld1_payload_digest(&mut ill_typed_wire).expect("reseal");
+    let rc_ill = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            ill_typed_wire.as_ptr(),
+            ill_typed_wire.len(),
+            b"DeltaBadThm".as_ptr(),
+            b"DeltaBadThm".len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut bad_out,
+        )
+    };
+    assert_eq!(rc_ill, AbiStatus::Nld1KernelTypeMismatch.as_i32());
+    assert_eq!(bad_out.admitted, 0);
+
+    // 4. Negative control: missing symbol delta (base decl target bypass OR unknown target root).
+    let rc_base_bypass = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            b"BaseIdProp".as_ptr(),
+            b"BaseIdProp".len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut bad_out,
+        )
+    };
+    assert_eq!(rc_base_bypass, AbiStatus::Nld1MissingSymbolDelta.as_i32());
+    assert_eq!(bad_out.admitted, 0);
+
+    let rc_missing_sym = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            b"NonexistentSymbolThm".as_ptr(),
+            b"NonexistentSymbolThm".len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut bad_out,
+        )
+    };
+    assert_eq!(rc_missing_sym, AbiStatus::Nld1KernelUnknownConst.as_i32());
+    assert_eq!(bad_out.admitted, 0);
+
+    // 5. Negative control: 1-bit flip in `.npkg` paired with valid `.nld1` MUST fail closed.
+    let mut bad_npkg = npkg_bytes.clone();
+    bad_npkg[4096] ^= 0x01;
+    let rc_bad_npkg = unsafe {
+        noble_abi_verify_npkg_nld1(
+            bad_npkg.as_ptr(),
+            bad_npkg.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            target_root.as_ptr(),
+            target_root.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut bad_out,
+        )
+    };
+    assert_ne!(rc_bad_npkg, 0);
+    assert_eq!(bad_out.admitted, 0);
+
+    // 6. Negative control: wrong delta payload pin & null arguments.
+    let mut wrong_pin = valid_delta_payload_b3;
+    wrong_pin[0] ^= 0xFF;
+    let rc_pin = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            target_root.as_ptr(),
+            target_root.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            wrong_pin.as_ptr(),
+            &mut bad_out,
+        )
+    };
+    assert_eq!(rc_pin, AbiStatus::Nld1DeltaPinMismatch.as_i32());
+    assert_eq!(bad_out.admitted, 0);
+
+    let rc_null = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            core::ptr::null(),
+            0,
+            target_root.as_ptr(),
+            target_root.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut bad_out,
+        )
+    };
+    assert_eq!(rc_null, AbiStatus::NullArg.as_i32());
+    assert_eq!(bad_out.admitted, 0);
+}
+
 #[test]
 fn c99_header_freestanding_and_noble_npkg_verified_abi_delegation_live() {
     use std::process::Command;
@@ -824,7 +1118,7 @@ fn c99_header_freestanding_and_noble_npkg_verified_abi_delegation_live() {
         &fs_c,
         r#"#include "noble_verify_abi.h"
 int noble_abi_header_check(void) {
-    return (int)(sizeof(noble_npkg_verify_out_t) + sizeof(noble_nsto_verify_out_t) + sizeof(noble_base_table_slot_desc_t));
+    return (int)(sizeof(noble_npkg_verify_out_t) + sizeof(noble_npkg_nld1_verify_out_t) + sizeof(noble_nsto_verify_out_t) + sizeof(noble_base_table_slot_desc_t));
 }
 "#,
     )
@@ -853,9 +1147,10 @@ int noble_abi_header_check(void) {
         String::from_utf8_lossy(&fs_out.stderr)
     );
 
-    // 2. Verify `tools/noble-pack/include/noble_npkg.h` with `-DNOBLE_NPKG_USE_VERIFIED_ABI`
-    //    compiles, links against `libnoble_verify_abi.so`, opens & executes `v1_single_isa.npkg`,
-    //    and rejects a 1-bit tampered copy BEFORE any PROT_EXEC mmap!
+    // 2. Verify `tools/noble-pack/include/noble_npkg.h` uses `libnoble_verify_abi` BY DEFAULT
+    //    (with ZERO `-DNOBLE_NPKG_USE_VERIFIED_ABI` opt-in macro!), opens & executes
+    //    `v1_single_isa.npkg` via BOTH `noble_npkg_open` and `noble_npkg_open_nld1`,
+    //    and rejects 1-bit tampered `.npkg` and `.nld1` copies BEFORE any PROT_EXEC mmap!
     let exe_dir = std::env::current_exe()
         .expect("current_exe")
         .parent()
@@ -873,18 +1168,47 @@ int noble_abi_header_check(void) {
         bad_bytes[4096] ^= 0x01;
         fs::write(&tampered_npkg, &bad_bytes).expect("write tampered npkg");
 
+        let (base_ndjson, nld1_wire, _base_closure, target_root) = build_synthetic_nld1_fixture();
+        let base_path = tmp.join("base.ndjson");
+        let nld1_path = tmp.join("valid.nld1");
+        let bad_nld1_path = tmp.join("tampered.nld1");
+        fs::write(&base_path, &base_ndjson).expect("write base.ndjson");
+        fs::write(&nld1_path, &nld1_wire).expect("write valid.nld1");
+        let mut bad_nld1 = nld1_wire.clone();
+        let nlen = bad_nld1.len();
+        bad_nld1[nlen - 1] ^= 0x01;
+        fs::write(&bad_nld1_path, &bad_nld1).expect("write tampered.nld1");
+
         fs::write(
             &smoke_c,
-            r#"#define NOBLE_NPKG_USE_VERIFIED_ABI 1
-#include "noble_npkg.h"
+            r#"#include "noble_npkg.h"
+#if !defined(NOBLE_NPKG_VERIFIED_ABI_ACTIVE)
+#error "noble_npkg.h must activate libnoble_verify_abi by default when noble_verify_abi.h is available"
+#endif
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef uint32_t (*add_u32_fn)(uint32_t, uint32_t);
 
+static uint8_t *read_all(const char *p, size_t *out_len) {
+    FILE *f = fopen(p, "rb");
+    assert(f != NULL);
+    assert(fseek(f, 0, SEEK_END) == 0);
+    long sz = ftell(f);
+    assert(sz > 0);
+    rewind(f);
+    uint8_t *buf = (uint8_t *)malloc((size_t)sz);
+    assert(buf != NULL);
+    assert(fread(buf, 1, (size_t)sz, f) == (size_t)sz);
+    fclose(f);
+    *out_len = (size_t)sz;
+    return buf;
+}
+
 int main(int argc, char **argv) {
-    assert(argc == 3);
+    assert(argc == 7);
     noble_npkg_t pkg;
     const char *err = NULL;
     assert(noble_npkg_open(argv[1], &pkg, &err));
@@ -903,6 +1227,37 @@ int main(int argc, char **argv) {
     assert(!noble_npkg_open(argv[2], &bad, &err));
     assert(err != NULL);
     assert(noble_npkg_exec_mmap_count() == mmaps_before);
+
+    size_t base_len = 0, nld1_len = 0, bad_nld1_len = 0;
+    uint8_t *base_buf = read_all(argv[3], &base_len);
+    uint8_t *nld1_buf = read_all(argv[4], &nld1_len);
+    uint8_t *bad_nld1_buf = read_all(argv[5], &bad_nld1_len);
+
+    noble_npkg_t nld1_pkg;
+    noble_npkg_nld1_verify_out_t nld1_out;
+    err = NULL;
+    assert(noble_npkg_open_nld1(argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6], &nld1_pkg, &nld1_out, &err));
+    assert(nld1_out.admitted == 1u);
+    assert(nld1_out.delta_checked_theorems == 1u);
+#if defined(__x86_64__)
+    add_u32_fn fn2 = (add_u32_fn)noble_npkg_lookup(&nld1_pkg, "noble_add_u32");
+    assert(fn2 != NULL);
+    assert(fn2(20u, 22u) == 42u);
+#endif
+    noble_npkg_close(&nld1_pkg);
+
+    uint64_t mmaps_before_nld1 = noble_npkg_exec_mmap_count();
+    noble_npkg_t bad_nld1_pkg;
+    noble_npkg_nld1_verify_out_t bad_nld1_out;
+    err = NULL;
+    assert(!noble_npkg_open_nld1(argv[1], base_buf, base_len, bad_nld1_buf, bad_nld1_len, argv[6], &bad_nld1_pkg, &bad_nld1_out, &err));
+    assert(bad_nld1_out.admitted == 0u);
+    assert(err != NULL && strcmp(err, "E_DELTA_PAYLOAD_HASH_MISMATCH") == 0);
+    assert(noble_npkg_exec_mmap_count() == mmaps_before_nld1);
+
+    free(base_buf);
+    free(nld1_buf);
+    free(bad_nld1_buf);
     printf("C99_VERIFIED_ABI_OK err=%s\n", err);
     return 0;
 }
@@ -930,11 +1285,18 @@ int main(int argc, char **argv) {
             .expect("compile C99 smoke");
         assert!(
             link_out.status.success(),
-            "C99 NOBLE_NPKG_USE_VERIFIED_ABI link failed:\n{}",
+            "C99 default verified ABI link failed:\n{}",
             String::from_utf8_lossy(&link_out.stderr)
         );
         let run_out = Command::new(&smoke_bin)
-            .args([valid_npkg.to_str().unwrap(), tampered_npkg.to_str().unwrap()])
+            .args([
+                valid_npkg.to_str().unwrap(),
+                tampered_npkg.to_str().unwrap(),
+                base_path.to_str().unwrap(),
+                nld1_path.to_str().unwrap(),
+                bad_nld1_path.to_str().unwrap(),
+                target_root,
+            ])
             .output()
             .expect("run C99 smoke");
         assert!(

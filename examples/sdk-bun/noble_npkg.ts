@@ -11,6 +11,8 @@
  */
 
 import { CFunction, CString, dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 
 export const NPKG_MAGIC_V1 = new Uint8Array([0x4e, 0x50, 0x4b, 0x47, 0x01, 0x00, 0x00, 0x00]);
 export const NPKG_MAGIC_V2 = new Uint8Array([0x4e, 0x50, 0x4b, 0x47, 0x02, 0x00, 0x00, 0x00]);
@@ -1682,11 +1684,120 @@ function verifySymbolReceiptBundleWitness(
 // Strict `noble-pinned-spec-manifest/v2` Verification
 // ---------------------------------------------------------------------------
 
+function buildAuthenticatedFromVerifiedAbi(
+  npkgBytes: Uint8Array,
+  manifestJson: string,
+  targetIsa: string | undefined,
+  outBuf: Uint8Array
+): AuthenticatedNpkgPackage {
+  const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+  const version = dv.getUint32(0, true);
+  const flags = dv.getUint32(4, true);
+  const elfKindNum = dv.getUint32(8, true);
+  const isFat = dv.getUint32(12, true) !== 0;
+  const symCount = dv.getUint32(16, true);
+  const fatSliceCount = dv.getUint32(20, true);
+  const symtabOff = Number(dv.getBigUint64(32, true));
+  const metadataOff = Number(dv.getBigUint64(40, true));
+  const metadataLen = Number(dv.getBigUint64(48, true));
+  const payloadOff = Number(dv.getBigUint64(56, true));
+  const payloadLen = Number(dv.getBigUint64(64, true));
+  const execTextOff = Number(dv.getBigUint64(72, true));
+  const execTextLen = Number(dv.getBigUint64(80, true));
+  const witnessOff = Number(dv.getBigUint64(88, true));
+  const witnessLen = Number(dv.getBigUint64(96, true));
+
+  const formatName: "single_isa_v1" | "fat_multi_isa_v1" | "fat_multi_isa_v2" =
+    version === NPKG_VERSION_V2 ? "fat_multi_isa_v2" : isFat ? "fat_multi_isa_v1" : "single_isa_v1";
+  const elfKind: "ET_EXEC" | "ET_DYN" = elfKindNum === 0 ? "ET_EXEC" : "ET_DYN";
+
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const symbols: NpkgSymbol[] = [];
+  for (let idx = 0; idx < symCount; idx++) {
+    const base = symtabOff + idx * NPKG_SYMTAB_ENTRY_SIZE;
+    const entry = npkgBytes.subarray(base, base + NPKG_SYMTAB_ENTRY_SIZE);
+    const edv = new DataView(entry.buffer, entry.byteOffset, entry.byteLength);
+    const nameSlice = entry.subarray(0, NPKG_SYM_NAME_MAX);
+    const nameNul = nameSlice.indexOf(0);
+    const name = decoder.decode(nameSlice.subarray(0, nameNul === -1 ? nameSlice.length : nameNul));
+    const execOffset = edv.getUint32(64, true);
+    const sizeBytes = edv.getUint32(68, true);
+    const stackBoundBytes = edv.getUint32(72, true);
+    const isaSlice = entry.subarray(80, 128);
+    const isaNul = isaSlice.indexOf(0);
+    const isa = decoder.decode(isaSlice.subarray(0, isaNul === -1 ? isaSlice.length : isaNul));
+    symbols.push({ name, execOffset, sizeBytes, stackBoundBytes, isa });
+  }
+
+  const payloadSlice = npkgBytes.subarray(payloadOff, payloadOff + payloadLen);
+  const fatSlices: NpkgFatSlice[] = [];
+  if (isFat && fatSliceCount > 0) {
+    const pdv = new DataView(payloadSlice.buffer, payloadSlice.byteOffset, payloadSlice.byteLength);
+    for (let idx = 0; idx < fatSliceCount; idx++) {
+      const recOff = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE;
+      const wireId = pdv.getUint32(recOff, true);
+      const slOff = Number(pdv.getBigUint64(recOff + 8, true));
+      const slLen = Number(pdv.getBigUint64(recOff + 16, true));
+      const slB3 = payloadSlice.subarray(recOff + 32, recOff + 64);
+      fatSlices.push({
+        isaProfile: ISA_WIRE_ID_TO_NAME[wireId] ?? "unknown",
+        wireId,
+        payloadOffset: slOff,
+        payloadSizeBytes: slLen,
+        artifactBlake3: new Uint8Array(slB3),
+        payloadBytes: payloadSlice.subarray(slOff, slOff + slLen),
+      });
+    }
+  }
+
+  const pkg: NpkgStructuralPackage = {
+    formatName,
+    version,
+    flags,
+    elfKind,
+    isFatMultiIsa: isFat,
+    specId: outBuf.slice(128, 160),
+    contractId: outBuf.slice(160, 192),
+    abiId: outBuf.slice(192, 224),
+    artifactBlake3: outBuf.slice(224, 256),
+    headerBlake3: new Uint8Array(npkgBytes.subarray(480, 512)),
+    execTextBlake3: outBuf.slice(256, 288),
+    witnessBlake3: new Uint8Array(npkgBytes.subarray(384, 416)),
+    execText: npkgBytes.subarray(execTextOff, execTextOff + execTextLen),
+    payload: payloadSlice,
+    metadataBytes: npkgBytes.subarray(metadataOff, metadataOff + metadataLen),
+    metadataTextVaddr: null,
+    witnessBytes: npkgBytes.subarray(witnessOff, witnessOff + witnessLen),
+    symbols,
+    fatSlices,
+  };
+  const selected = symbols.filter((s) => targetIsa === undefined || s.isa === targetIsa);
+  return {
+    pkg,
+    manifestSchema: SCHEMA_PINNED_SPEC_MANIFEST_V2,
+    manifestBlake3Hex: blake3_256Hex(new TextEncoder().encode(manifestJson)),
+    targetIsa,
+    pinnedSymbols: selected.map((s) => s.name).sort(),
+    authenticatedSymbols: selected,
+    trustLevel: HONEST_TRUST_LEVEL,
+    leanProofReplayed: false,
+    honestScopeNotice: HONEST_SCOPE_NOTICE,
+  };
+}
+
 export function verifyNpkgWithPinnedManifest(
   npkgBytes: Uint8Array,
   manifestJson: string,
   targetIsa?: string
 ): AuthenticatedNpkgPackage {
+  if (process.env.NOBLE_DISABLE_VERIFIED_ABI !== "1") {
+    const abiPath = discoverVerifiedAbiLib();
+    if (abiPath) {
+      const outBuf = verifyNpkgViaVerifiedAbiRaw(npkgBytes, manifestJson, targetIsa, undefined, abiPath);
+      return buildAuthenticatedFromVerifiedAbi(npkgBytes, manifestJson, targetIsa, outBuf);
+    }
+  }
+
   const pkg = verifyNpkgStructural(npkgBytes);
   const obj = parseStrictJsonObject(
     manifestJson,
@@ -2041,9 +2152,57 @@ export interface VerifiedAbiNpkgSummary {
   readonly leanProofReplayed: false;
 }
 
+export interface VerifiedAbiNpkgNld1Summary {
+  readonly admitted: boolean;
+  readonly npkgVersion: number;
+  readonly npkgFlags: number;
+  readonly symCount: number;
+  readonly baseDeclCount: number;
+  readonly deltaCheckedDecls: number;
+  readonly deltaCheckedTheorems: number;
+  readonly deltaCheckedDefs: number;
+  readonly execTextOff: number;
+  readonly execTextLen: number;
+  readonly stepsUsed: number;
+  readonly deltaWireBytes: number;
+  readonly specId: Uint8Array;
+  readonly contractId: Uint8Array;
+  readonly abiId: Uint8Array;
+  readonly execTextBlake3: Uint8Array;
+  readonly npkgBlake3: Uint8Array;
+  readonly baseClosureBlake3: Uint8Array;
+  readonly deltaPayloadBlake3: Uint8Array;
+  readonly trustLevel: "spec_verified_nld1";
+  readonly leanProofReplayed: true;
+}
+
 const NOBLE_NPKG_VERIFY_OUT_SIZE = 320;
+const NOBLE_NPKG_NLD1_VERIFY_OUT_SIZE = 288;
 
 const cachedAbiBridges = new Map<string, ReturnType<typeof openVerifiedAbiLib>>();
+
+export function discoverVerifiedAbiLib(libPath?: string): string | null {
+  if (libPath) return existsSync(libPath) ? libPath : null;
+  const envLib = process.env.NOBLE_VERIFY_ABI_LIB;
+  if (envLib) return existsSync(envLib) ? envLib : null;
+  const ext = process.platform === "darwin" ? "dylib" : "so";
+  const libName = `libnoble_verify_abi.${ext}`;
+  const candidates: string[] = [];
+  const cargoTarget = process.env.CARGO_TARGET_DIR;
+  if (cargoTarget) {
+    candidates.push(resolve(cargoTarget, "release", libName));
+    candidates.push(resolve(cargoTarget, "debug", libName));
+  }
+  const repoRoot = resolve(import.meta.dir, "../..");
+  for (const base of [resolve(repoRoot, "tools/noble-verify-abi/target"), resolve(repoRoot, "target")]) {
+    candidates.push(resolve(base, "release", libName));
+    candidates.push(resolve(base, "debug", libName));
+  }
+  for (const cand of candidates) {
+    if (existsSync(cand)) return cand;
+  }
+  return null;
+}
 
 function openVerifiedAbiLib(libPath: string) {
   const lib = dlopen(libPath, {
@@ -2067,6 +2226,24 @@ function openVerifiedAbiLib(libPath: string) {
         FFIType.ptr,
         FFIType.ptr,
         FFIType.u64,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
+    noble_abi_verify_npkg_nld1: {
+      args: [
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
         FFIType.ptr,
       ],
       returns: FFIType.i32,
@@ -2099,9 +2276,9 @@ function openVerifiedAbiLib(libPath: string) {
 }
 
 export function getVerifiedAbiLib(libPath?: string) {
-  const resolved = libPath ?? process.env.NOBLE_VERIFY_ABI_LIB ?? "";
+  const resolved = discoverVerifiedAbiLib(libPath) ?? "";
   if (!resolved) {
-    throw new NpkgError("E_ABI_NOT_CONFIGURED", "set NOBLE_VERIFY_ABI_LIB or pass libPath");
+    throw new NpkgError("E_ABI_NOT_CONFIGURED", "set NOBLE_VERIFY_ABI_LIB or build tools/noble-verify-abi");
   }
   let lib = cachedAbiBridges.get(resolved);
   if (!lib) {
@@ -2120,13 +2297,13 @@ export function abiStatusCodeString(
   return new CString(rawPtr).toString();
 }
 
-export function verifyNpkgViaVerifiedAbi(
+function verifyNpkgViaVerifiedAbiRaw(
   npkgBytes: Uint8Array,
   manifestJson?: string,
   targetIsa?: string,
   lookupSymbol?: string,
   libPath?: string
-): VerifiedAbiNpkgSummary {
+): Uint8Array {
   const lib = getVerifiedAbiLib(libPath);
   const enc = new TextEncoder();
   const npkgBuf = npkgBytes.length > 0 ? npkgBytes : new Uint8Array(1);
@@ -2161,7 +2338,17 @@ export function verifyNpkgViaVerifiedAbi(
     const code = abiStatusCodeString(lib, rc);
     throw new NpkgError(code, `libnoble_verify_abi rejected .npkg (status=${rc})`);
   }
+  return outBuf;
+}
 
+export function verifyNpkgViaVerifiedAbi(
+  npkgBytes: Uint8Array,
+  manifestJson?: string,
+  targetIsa?: string,
+  lookupSymbol?: string,
+  libPath?: string
+): VerifiedAbiNpkgSummary {
+  const outBuf = verifyNpkgViaVerifiedAbiRaw(npkgBytes, manifestJson, targetIsa, lookupSymbol, libPath);
   const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
   return {
     version: dv.getUint32(0, true),
@@ -2182,4 +2369,93 @@ export function verifyNpkgViaVerifiedAbi(
     trustLevel: HONEST_TRUST_LEVEL,
     leanProofReplayed: false,
   };
+}
+
+export function verifyNpkgNld1ViaVerifiedAbi(
+  npkgBytes: Uint8Array,
+  baseNdjson: Uint8Array,
+  nld1Bytes: Uint8Array,
+  targetRoot: string,
+  opts: {
+    expectedSpecId?: Uint8Array;
+    expectedExecTextBlake3?: Uint8Array;
+    expectedBaseClosureBlake3?: Uint8Array;
+    expectedDeltaPayloadBlake3?: Uint8Array;
+    libPath?: string;
+  } = {}
+): VerifiedAbiNpkgNld1Summary {
+  const lib = getVerifiedAbiLib(opts.libPath);
+  const enc = new TextEncoder();
+  const npkgBuf = npkgBytes.length > 0 ? npkgBytes : new Uint8Array(1);
+  const baseBuf = baseNdjson.length > 0 ? baseNdjson : new Uint8Array(1);
+  const nld1Buf = nld1Bytes.length > 0 ? nld1Bytes : new Uint8Array(1);
+  const rootBuf = enc.encode(targetRoot);
+  const rootArg = rootBuf.length > 0 ? rootBuf : new Uint8Array(1);
+
+  const checkPin32 = (p?: Uint8Array) => {
+    if (!p) return null;
+    if (p.length !== 32) throw new NpkgError("E_ABI_INVALID_ARG", "32-byte pin required");
+    return ptr(p);
+  };
+
+  const outBuf = new Uint8Array(NOBLE_NPKG_NLD1_VERIFY_OUT_SIZE);
+  const rc = lib.symbols.noble_abi_verify_npkg_nld1(
+    ptr(npkgBuf),
+    BigInt(npkgBytes.length),
+    ptr(baseBuf),
+    BigInt(baseNdjson.length),
+    ptr(nld1Buf),
+    BigInt(nld1Bytes.length),
+    ptr(rootArg),
+    BigInt(rootBuf.length),
+    checkPin32(opts.expectedSpecId),
+    checkPin32(opts.expectedExecTextBlake3),
+    checkPin32(opts.expectedBaseClosureBlake3),
+    checkPin32(opts.expectedDeltaPayloadBlake3),
+    ptr(outBuf)
+  ) as number;
+
+  const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+  const admitted = dv.getUint32(0, true);
+  if (rc !== 0 || admitted !== 1) {
+    const code = abiStatusCodeString(lib, rc);
+    throw new NpkgError(code, `libnoble_verify_abi rejected .npkg+NLD1 (status=${rc})`);
+  }
+  return {
+    admitted: true,
+    npkgVersion: dv.getUint32(4, true),
+    npkgFlags: dv.getUint32(8, true),
+    symCount: dv.getUint32(12, true),
+    baseDeclCount: dv.getUint32(16, true),
+    deltaCheckedDecls: dv.getUint32(20, true),
+    deltaCheckedTheorems: dv.getUint32(24, true),
+    deltaCheckedDefs: dv.getUint32(28, true),
+    execTextOff: Number(dv.getBigUint64(32, true)),
+    execTextLen: Number(dv.getBigUint64(40, true)),
+    stepsUsed: Number(dv.getBigUint64(48, true)),
+    deltaWireBytes: Number(dv.getBigUint64(56, true)),
+    specId: outBuf.slice(64, 96),
+    contractId: outBuf.slice(96, 128),
+    abiId: outBuf.slice(128, 160),
+    execTextBlake3: outBuf.slice(160, 192),
+    npkgBlake3: outBuf.slice(192, 224),
+    baseClosureBlake3: outBuf.slice(224, 256),
+    deltaPayloadBlake3: outBuf.slice(256, 288),
+    trustLevel: "spec_verified_nld1",
+    leanProofReplayed: true,
+  };
+}
+
+export function loadVerifiedNpkgNld1(
+  npkgBytes: Uint8Array,
+  manifestJson: string,
+  baseNdjson: Uint8Array,
+  nld1Bytes: Uint8Array,
+  targetRoot: string,
+  targetIsa?: string,
+  libPath?: string
+): { mod: LoadedNpkgModule; nld1: VerifiedAbiNpkgNld1Summary } {
+  const nld1 = verifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Bytes, targetRoot, { libPath });
+  const auth = verifyNpkgWithPinnedManifest(npkgBytes, manifestJson, targetIsa);
+  return { mod: new LoadedNpkgModule(auth), nld1 };
 }

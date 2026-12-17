@@ -1357,12 +1357,110 @@ def _verify_symbol_receipt_bundle_witness(
 # ---------------------------------------------------------------------------
 
 
+def _build_authenticated_from_verified_abi(
+    npkg_bytes: bytes,
+    manifest_json: str,
+    target_isa: Optional[str],
+    out: "_CNpkgVerifyOut",
+) -> AuthenticatedNpkgPackage:
+    """Project an already Verus-ABI-verified `.npkg` into an `AuthenticatedNpkgPackage` without re-verifying."""
+    is_fat = bool(out.is_fat_multi_isa)
+    if out.version == NPKG_VERSION_V2:
+        format_name = "fat_multi_isa_v2"
+    else:
+        format_name = "fat_multi_isa_v1" if is_fat else "single_isa_v1"
+    elf_kind = "ET_EXEC" if out.elf_kind == 0 else "ET_DYN"
+
+    symtab_bytes = npkg_bytes[out.symtab_off : out.symtab_off + out.sym_count * NPKG_SYMTAB_ENTRY_SIZE]
+    symbols: List[NpkgSymbol] = []
+    for idx in range(out.sym_count):
+        base = idx * NPKG_SYMTAB_ENTRY_SIZE
+        entry = symtab_bytes[base : base + NPKG_SYMTAB_ENTRY_SIZE]
+        name = entry[0:NPKG_SYM_NAME_MAX].split(b"\x00", 1)[0].decode("utf-8")
+        exec_off, size_bytes, stack_bound, _rsv = struct.unpack_from("<IIII", entry, 64)
+        isa = entry[80:128].split(b"\x00", 1)[0].decode("utf-8")
+        symbols.append(
+            NpkgSymbol(
+                name=name,
+                exec_offset=exec_off,
+                size_bytes=size_bytes,
+                stack_bound_bytes=stack_bound,
+                isa=isa,
+            )
+        )
+
+    payload_slice = npkg_bytes[out.payload_off : out.payload_off + out.payload_len]
+    fat_slices: List[NpkgFatSlice] = []
+    if is_fat and out.fat_slice_count > 0:
+        for idx in range(out.fat_slice_count):
+            rec_off = NFAT_PAYLOAD_HEADER_SIZE + idx * NFAT_SLICE_RECORD_SIZE
+            wire_id, _rsv0, sl_off, sl_len, _rsv1 = struct.unpack_from("<IIQQQ", payload_slice, rec_off)
+            sl_b3 = payload_slice[rec_off + 32 : rec_off + 64]
+            fat_slices.append(
+                NpkgFatSlice(
+                    isa_profile=ISA_WIRE_ID_TO_NAME[wire_id],
+                    wire_id=wire_id,
+                    payload_offset=sl_off,
+                    payload_size_bytes=sl_len,
+                    artifact_blake3=sl_b3,
+                    payload_bytes=payload_slice[sl_off : sl_off + sl_len],
+                )
+            )
+
+    metadata_slice = npkg_bytes[out.metadata_off : out.metadata_off + out.metadata_len]
+    exec_text_slice = npkg_bytes[out.exec_text_off : out.exec_text_off + out.exec_text_len]
+    witness_slice = npkg_bytes[out.witness_off : out.witness_off + out.witness_len]
+
+    pkg = NpkgStructuralPackage(
+        format_name=format_name,
+        version=out.version,
+        flags=out.flags,
+        elf_kind=elf_kind,
+        is_fat_multi_isa=is_fat,
+        spec_id=bytes(out.spec_id),
+        contract_id=bytes(out.contract_id),
+        abi_id=bytes(out.abi_id),
+        artifact_blake3=bytes(out.artifact_blake3),
+        header_blake3=npkg_bytes[480:512],
+        exec_text_blake3=bytes(out.exec_text_blake3),
+        witness_blake3=npkg_bytes[384:416],
+        exec_text=exec_text_slice,
+        payload=payload_slice,
+        metadata_bytes=metadata_slice,
+        metadata_text_vaddr=None,
+        witness_bytes=witness_slice,
+        symbols=tuple(symbols),
+        fat_slices=tuple(fat_slices),
+    )
+    selected_syms = tuple(s for s in symbols if (target_isa is None or s.isa == target_isa))
+    return AuthenticatedNpkgPackage(
+        package=pkg,
+        manifest_schema=SCHEMA_PINNED_SPEC_MANIFEST_V2,
+        manifest_blake3_hex=blake3_256_hex(manifest_json.encode("utf-8")),
+        target_isa=target_isa,
+        pinned_symbols=tuple(sorted(s.name for s in selected_syms)),
+        authenticated_symbols=selected_syms,
+    )
+
+
 def verify_npkg_with_pinned_manifest(
     npkg_bytes: bytes,
     manifest_json: str,
     target_isa: Optional[str] = None,
 ) -> AuthenticatedNpkgPackage:
-    """Verify `.npkg` structural integrity + `noble-pinned-spec-manifest/v2` exact symbol pins."""
+    """Verify `.npkg` structural integrity + `noble-pinned-spec-manifest/v2` exact symbol pins.
+
+    Delegates unconditionally to Verus-backed `libnoble_verify_abi` whenever available.
+    """
+    if os.environ.get("NOBLE_DISABLE_VERIFIED_ABI") != "1":
+        abi_path = discover_verified_abi_lib()
+        if abi_path is not None:
+            bridge = load_verified_abi_bridge(abi_path)
+            raw_out = bridge.verify_npkg_v2_raw(
+                npkg_bytes, manifest_json=manifest_json, target_isa=target_isa
+            )
+            return _build_authenticated_from_verified_abi(npkg_bytes, manifest_json, target_isa, raw_out)
+
     pkg = verify_npkg_structural(npkg_bytes)
     doc = _parse_strict_json_object(
         manifest_json,
@@ -1720,7 +1818,83 @@ class VerifiedAbiNpkgSummary:
     lean_proof_replayed: bool = False
 
 
+class _CNpkgNld1VerifyOut(ctypes.Structure):
+    _fields_ = [
+        ("admitted", ctypes.c_uint32),
+        ("npkg_version", ctypes.c_uint32),
+        ("npkg_flags", ctypes.c_uint32),
+        ("sym_count", ctypes.c_uint32),
+        ("base_decl_count", ctypes.c_uint32),
+        ("delta_checked_decls", ctypes.c_uint32),
+        ("delta_checked_theorems", ctypes.c_uint32),
+        ("delta_checked_defs", ctypes.c_uint32),
+        ("exec_text_off", ctypes.c_uint64),
+        ("exec_text_len", ctypes.c_uint64),
+        ("steps_used", ctypes.c_uint64),
+        ("delta_wire_bytes", ctypes.c_uint64),
+        ("spec_id", ctypes.c_uint8 * 32),
+        ("contract_id", ctypes.c_uint8 * 32),
+        ("abi_id", ctypes.c_uint8 * 32),
+        ("exec_text_blake3", ctypes.c_uint8 * 32),
+        ("npkg_blake3", ctypes.c_uint8 * 32),
+        ("base_closure_blake3", ctypes.c_uint8 * 32),
+        ("delta_payload_blake3", ctypes.c_uint8 * 32),
+    ]
+
+
+@dataclass(frozen=True)
+class VerifiedAbiNpkgNld1Summary:
+    admitted: bool
+    npkg_version: int
+    npkg_flags: int
+    sym_count: int
+    base_decl_count: int
+    delta_checked_decls: int
+    delta_checked_theorems: int
+    delta_checked_defs: int
+    exec_text_off: int
+    exec_text_len: int
+    steps_used: int
+    delta_wire_bytes: int
+    spec_id: bytes
+    contract_id: bytes
+    abi_id: bytes
+    exec_text_blake3: bytes
+    npkg_blake3: bytes
+    base_closure_blake3: bytes
+    delta_payload_blake3: bytes
+    trust_level: str = "spec_verified_nld1"
+    lean_proof_replayed: bool = True
+
+
 _CACHED_ABI_LIBS: Dict[str, "VerifiedAbiBridge"] = {}
+
+
+def discover_verified_abi_lib(lib_path: Optional[str] = None) -> Optional[str]:
+    """Locate `libnoble_verify_abi.{so,dylib}` automatically without requiring opt-in flags."""
+    if lib_path:
+        return lib_path if os.path.isfile(lib_path) else None
+    env_lib = os.environ.get("NOBLE_VERIFY_ABI_LIB")
+    if env_lib:
+        return env_lib if os.path.isfile(env_lib) else None
+    ext = "dylib" if platform.system() == "Darwin" else "so"
+    lib_name = f"libnoble_verify_abi.{ext}"
+    candidates: List[str] = []
+    cargo_target = os.environ.get("CARGO_TARGET_DIR")
+    if cargo_target:
+        candidates.append(os.path.join(cargo_target, "release", lib_name))
+        candidates.append(os.path.join(cargo_target, "debug", lib_name))
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+    for base in (
+        os.path.join(repo_root, "tools", "noble-verify-abi", "target"),
+        os.path.join(repo_root, "target"),
+    ):
+        candidates.append(os.path.join(base, "release", lib_name))
+        candidates.append(os.path.join(base, "debug", lib_name))
+    for cand in candidates:
+        if os.path.isfile(cand):
+            return cand
+    return None
 
 
 class VerifiedAbiBridge:
@@ -1746,6 +1920,22 @@ class VerifiedAbiBridge:
             ctypes.POINTER(_CNpkgVerifyOut),
         ]
         lib.noble_verify_npkg_v2_abi.restype = ctypes.c_int32
+        lib.noble_abi_verify_npkg_nld1.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_CNpkgNld1VerifyOut),
+        ]
+        lib.noble_abi_verify_npkg_nld1.restype = ctypes.c_int32
         ver = lib.noble_verify_abi_version()
         if ver != 1:
             raise NpkgError("E_ABI_VERSION_MISMATCH", f"unsupported noble_verify_abi version {ver}")
@@ -1756,13 +1946,13 @@ class VerifiedAbiBridge:
         raw = self.lib.noble_verify_abi_status_code(status)
         return raw.decode("ascii") if raw else "E_ABI_UNKNOWN_STATUS"
 
-    def verify_npkg_v2(
+    def verify_npkg_v2_raw(
         self,
         npkg_bytes: bytes,
         manifest_json: Optional[str] = None,
         target_isa: Optional[str] = None,
         lookup_symbol: Optional[str] = None,
-    ) -> VerifiedAbiNpkgSummary:
+    ) -> _CNpkgVerifyOut:
         npkg_buf = ctypes.create_string_buffer(npkg_bytes, len(npkg_bytes)) if npkg_bytes else ctypes.create_string_buffer(1)
         manifest_bytes = manifest_json.encode("utf-8") if manifest_json is not None else b""
         manifest_buf = ctypes.create_string_buffer(manifest_bytes, len(manifest_bytes)) if manifest_bytes else None
@@ -1792,6 +1982,21 @@ class VerifiedAbiBridge:
         if rc != 0:
             code = self.status_code(rc)
             raise NpkgError(code, f"libnoble_verify_abi rejected .npkg (status={rc})")
+        return out
+
+    def verify_npkg_v2(
+        self,
+        npkg_bytes: bytes,
+        manifest_json: Optional[str] = None,
+        target_isa: Optional[str] = None,
+        lookup_symbol: Optional[str] = None,
+    ) -> VerifiedAbiNpkgSummary:
+        out = self.verify_npkg_v2_raw(
+            npkg_bytes,
+            manifest_json=manifest_json,
+            target_isa=target_isa,
+            lookup_symbol=lookup_symbol,
+        )
         return VerifiedAbiNpkgSummary(
             version=out.version,
             flags=out.flags,
@@ -1810,11 +2015,82 @@ class VerifiedAbiBridge:
             npkg_blake3=bytes(out.npkg_blake3),
         )
 
+    def verify_npkg_nld1(
+        self,
+        npkg_bytes: bytes,
+        base_ndjson: bytes,
+        nld1_bytes: bytes,
+        target_root: str,
+        *,
+        expected_spec_id: Optional[bytes] = None,
+        expected_exec_text_blake3: Optional[bytes] = None,
+        expected_base_closure_blake3: Optional[bytes] = None,
+        expected_delta_payload_blake3: Optional[bytes] = None,
+    ) -> VerifiedAbiNpkgNld1Summary:
+        npkg_buf = ctypes.create_string_buffer(npkg_bytes, len(npkg_bytes)) if npkg_bytes else ctypes.create_string_buffer(1)
+        base_buf = ctypes.create_string_buffer(base_ndjson, len(base_ndjson)) if base_ndjson else ctypes.create_string_buffer(1)
+        nld1_buf = ctypes.create_string_buffer(nld1_bytes, len(nld1_bytes)) if nld1_bytes else ctypes.create_string_buffer(1)
+        root_bytes = target_root.encode("utf-8")
+        root_buf = ctypes.create_string_buffer(root_bytes, len(root_bytes)) if root_bytes else ctypes.create_string_buffer(1)
+
+        def _pin_buf(val: Optional[bytes]) -> Optional[ctypes.Array[ctypes.c_char]]:
+            if val is None:
+                return None
+            if len(val) != 32:
+                raise NpkgError("E_ABI_INVALID_ARG", "32-byte pin required")
+            return ctypes.create_string_buffer(val, 32)
+
+        spec_buf = _pin_buf(expected_spec_id)
+        exec_buf = _pin_buf(expected_exec_text_blake3)
+        base_pin_buf = _pin_buf(expected_base_closure_blake3)
+        delta_pin_buf = _pin_buf(expected_delta_payload_blake3)
+
+        out = _CNpkgNld1VerifyOut()
+        rc = self.lib.noble_abi_verify_npkg_nld1(
+            ctypes.addressof(npkg_buf),
+            len(npkg_bytes),
+            ctypes.addressof(base_buf),
+            len(base_ndjson),
+            ctypes.addressof(nld1_buf),
+            len(nld1_bytes),
+            ctypes.addressof(root_buf),
+            len(root_bytes),
+            ctypes.addressof(spec_buf) if spec_buf is not None else None,
+            ctypes.addressof(exec_buf) if exec_buf is not None else None,
+            ctypes.addressof(base_pin_buf) if base_pin_buf is not None else None,
+            ctypes.addressof(delta_pin_buf) if delta_pin_buf is not None else None,
+            ctypes.byref(out),
+        )
+        if rc != 0 or out.admitted != 1:
+            code = self.status_code(rc)
+            raise NpkgError(code, f"libnoble_verify_abi rejected .npkg+NLD1 (status={rc})")
+        return VerifiedAbiNpkgNld1Summary(
+            admitted=bool(out.admitted),
+            npkg_version=out.npkg_version,
+            npkg_flags=out.npkg_flags,
+            sym_count=out.sym_count,
+            base_decl_count=out.base_decl_count,
+            delta_checked_decls=out.delta_checked_decls,
+            delta_checked_theorems=out.delta_checked_theorems,
+            delta_checked_defs=out.delta_checked_defs,
+            exec_text_off=out.exec_text_off,
+            exec_text_len=out.exec_text_len,
+            steps_used=out.steps_used,
+            delta_wire_bytes=out.delta_wire_bytes,
+            spec_id=bytes(out.spec_id),
+            contract_id=bytes(out.contract_id),
+            abi_id=bytes(out.abi_id),
+            exec_text_blake3=bytes(out.exec_text_blake3),
+            npkg_blake3=bytes(out.npkg_blake3),
+            base_closure_blake3=bytes(out.base_closure_blake3),
+            delta_payload_blake3=bytes(out.delta_payload_blake3),
+        )
+
 
 def load_verified_abi_bridge(lib_path: Optional[str] = None) -> VerifiedAbiBridge:
-    resolved = lib_path or os.environ.get("NOBLE_VERIFY_ABI_LIB") or ""
+    resolved = discover_verified_abi_lib(lib_path) or ""
     if not resolved:
-        raise NpkgError("E_ABI_NOT_CONFIGURED", "set NOBLE_VERIFY_ABI_LIB or pass lib_path")
+        raise NpkgError("E_ABI_NOT_CONFIGURED", "set NOBLE_VERIFY_ABI_LIB or build tools/noble-verify-abi")
     cached = _CACHED_ABI_LIBS.get(resolved)
     if cached is None:
         cached = VerifiedAbiBridge(resolved)
@@ -1836,3 +2112,52 @@ def verify_npkg_via_verified_abi(
         target_isa=target_isa,
         lookup_symbol=lookup_symbol,
     )
+
+
+def verify_npkg_nld1_via_verified_abi(
+    npkg_bytes: bytes,
+    base_ndjson: bytes,
+    nld1_bytes: bytes,
+    target_root: str,
+    *,
+    expected_spec_id: Optional[bytes] = None,
+    expected_exec_text_blake3: Optional[bytes] = None,
+    expected_base_closure_blake3: Optional[bytes] = None,
+    expected_delta_payload_blake3: Optional[bytes] = None,
+    lib_path: Optional[str] = None,
+) -> VerifiedAbiNpkgNld1Summary:
+    """Delegate `.npkg` + `NLD1` `#![no_std]` CIC proof replay to `libnoble_verify_abi`."""
+    return load_verified_abi_bridge(lib_path).verify_npkg_nld1(
+        npkg_bytes,
+        base_ndjson,
+        nld1_bytes,
+        target_root,
+        expected_spec_id=expected_spec_id,
+        expected_exec_text_blake3=expected_exec_text_blake3,
+        expected_base_closure_blake3=expected_base_closure_blake3,
+        expected_delta_payload_blake3=expected_delta_payload_blake3,
+    )
+
+
+def load_verified_npkg_nld1(
+    npkg_bytes: bytes,
+    manifest_json: str,
+    base_ndjson: bytes,
+    nld1_bytes: bytes,
+    target_root: str,
+    *,
+    target_isa: Optional[str] = None,
+    lib_path: Optional[str] = None,
+) -> Tuple[LoadedNpkgModule, VerifiedAbiNpkgNld1Summary]:
+    """Verify `.npkg` + `NLD1` CIC proof via `libnoble_verify_abi` BEFORE any `mprotect(RX)`."""
+    nld1_summary = verify_npkg_nld1_via_verified_abi(
+        npkg_bytes,
+        base_ndjson,
+        nld1_bytes,
+        target_root,
+        lib_path=lib_path,
+    )
+    authenticated = verify_npkg_with_pinned_manifest(
+        npkg_bytes, manifest_json, target_isa=target_isa
+    )
+    return LoadedNpkgModule(authenticated), nld1_summary

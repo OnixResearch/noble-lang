@@ -510,10 +510,20 @@ fn keyless_witness_requires_consumer_statement_pins() {
     for entry in missing["symbols"].as_object_mut().expect("symbols").values_mut() {
         entry.as_object_mut().expect("entry").remove("stmt_blake3");
     }
-    let (code, v) = verify_cli(&rel.bytes, &[], Some(&missing));
+    // Live replay (--require-replayed) MUST reject missing stmt_blake3 fail-closed
+    // BEFORE spawning any replay kernel (prevents proving a trivial theorem in keyless mode).
+    let (code, v) = verify_cli(&rel.bytes, &["--require-replayed"], Some(&missing));
     assert_eq!(code, Some(1), "{v}");
     assert_eq!(v["error_code"], "E_NPKG_PINNED_STMT_MISSING");
 
+    // Static unreplayed keyless mode authenticates exact code bytes + offsets (admitted=false, verified=false).
+    let (code, v) = verify_cli(&rel.bytes, &[], Some(&missing));
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["authenticated"], true);
+    assert_eq!(v["admitted"], false);
+    assert_eq!(v["verified"], false);
+
+    // When stmt_blake3 IS supplied in static keyless mode, any mismatch MUST still fail closed.
     let mut wrong = v2_pins(&rel);
     let old = wrong["symbols"][OPEN]["stmt_blake3"].as_str().expect("stmt").to_string();
     wrong["symbols"][OPEN]["stmt_blake3"] = serde_json::json!(b3hex(b"different statement"));

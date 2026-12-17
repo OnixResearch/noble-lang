@@ -279,6 +279,116 @@ func TestCanonicalNpkgConformanceV1Go(t *testing.T) {
 	}
 }
 
+func TestVerifiedAbiBridgeParityAll46VectorsAndNld1(t *testing.T) {
+	libPath := DiscoverVerifiedAbiLib("")
+	if libPath == "" {
+		t.Skip("libnoble_verify_abi not built")
+	}
+	suiteRoot := filepath.Join("..", "..", "tests", "npkg-conformance-v1")
+	raw, err := os.ReadFile(filepath.Join(suiteRoot, "conformance_vectors.json"))
+	if err != nil {
+		t.Fatalf("read conformance_vectors.json: %v", err)
+	}
+	var suite conformanceSuite
+	if err := json.Unmarshal(raw, &suite); err != nil {
+		t.Fatalf("unmarshal conformance_vectors.json: %v", err)
+	}
+	if len(suite.Vectors) != 46 {
+		t.Fatalf("expected 46 vectors, got %d", len(suite.Vectors))
+	}
+
+	for _, vec := range suite.Vectors {
+		baseBytes, err := os.ReadFile(filepath.Join(suiteRoot, vec.NpkgFile))
+		if err != nil {
+			t.Fatalf("%s: read npkg: %v", vec.ID, err)
+		}
+		npkgBytes := applyConformanceMutation(t, baseBytes, vec.Mutation, vec.ID)
+		manifestBytes, err := os.ReadFile(filepath.Join(suiteRoot, vec.ManifestFile))
+		if err != nil {
+			t.Fatalf("%s: read manifest: %v", vec.ID, err)
+		}
+		targetIsa := ""
+		if vec.TargetIsa != nil {
+			targetIsa = *vec.TargetIsa
+		}
+		lookupSym := ""
+		if vec.PostAuthLookupSymbol != nil {
+			lookupSym = *vec.PostAuthLookupSymbol
+		}
+		summary, verifyErr := VerifyNpkgViaVerifiedAbi(npkgBytes, manifestBytes, targetIsa, lookupSym, libPath)
+		if vec.ExpectedAccept {
+			if verifyErr != nil {
+				t.Fatalf("%s: ABI rejected valid vector: %v", vec.ID, verifyErr)
+			}
+			if summary.TrustLevel != HonestTrustLevel || summary.LeanProofReplayed {
+				t.Fatalf("%s: unexpected trust summary %+v", vec.ID, summary)
+			}
+			if summary.NpkgBlake3 != Blake3_256(npkgBytes) {
+				t.Fatalf("%s: npkg_blake3 mismatch", vec.ID)
+			}
+		} else {
+			if verifyErr == nil {
+				t.Fatalf("%s: ABI MUST reject adversarial vector", vec.ID)
+			}
+			assertGoErrorClass(t, vec.ID, verifyErr, *vec.ExpectedErrorClass)
+		}
+	}
+
+	// NLD1 positive admission + 1-bit tamper + missing symbol delta fail-closed checks.
+	npkgBytes, err := os.ReadFile(filepath.Join(suiteRoot, "fixtures", "v1_single_isa.npkg"))
+	if err != nil {
+		t.Fatalf("read v1_single_isa.npkg: %v", err)
+	}
+	baseNdjson := []byte(
+		"{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n" +
+			"{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BaseIdProp\"}}\n" +
+			"{\"in\":2,\"str\":{\"pre\":0,\"str\":\"p\"}}\n" +
+			"{\"in\":3,\"str\":{\"pre\":0,\"str\":\"hp\"}}\n" +
+			"{\"ie\":0,\"sort\":0}\n" +
+			"{\"ie\":1,\"bvar\":0}\n" +
+			"{\"ie\":2,\"bvar\":1}\n" +
+			"{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n" +
+			"{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n" +
+			"{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n",
+	)
+	nld1Wire, err := hex.DecodeString(
+		"4e4c443101000000380616808feeab039756ca68f588ae386f737b4acd3770ea" +
+			"bab32ed714a0d540010000000100000004000000040000000000000005000000" +
+			"17c0d29b6ac0a53fbbfbdb7913e29a105916cad2319767e483bc2afdd0262325" +
+			"0a44656c7461496454686d0a42617365496450726f7001700268700100000100" +
+			"0101000201000302020001000000040400020204030001030201000004",
+	)
+	if err != nil {
+		t.Fatalf("decode nld1 hex: %v", err)
+	}
+	baseClosureBytes, _ := hex.DecodeString("380616808feeab039756ca68f588ae386f737b4acd3770eabab32ed714a0d540")
+	var baseClosure [32]byte
+	copy(baseClosure[:], baseClosureBytes)
+
+	nld1Out, err := VerifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Wire, "DeltaIdThm", &baseClosure, nil, libPath)
+	if err != nil {
+		t.Fatalf("valid NLD1 must admit: %v", err)
+	}
+	if !nld1Out.Admitted || !nld1Out.LeanProofReplayed || nld1Out.DeltaCheckedTheorems != 1 {
+		t.Fatalf("unexpected NLD1 summary: %+v", nld1Out)
+	}
+
+	// 1-bit mutated NLD1 proof MUST fail closed.
+	badNld1 := append([]byte(nil), nld1Wire...)
+	badNld1[len(badNld1)-1] ^= 0x01
+	_, err = VerifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, badNld1, "DeltaIdThm", nil, nil, libPath)
+	var nerr *Error
+	if !errors.As(err, &nerr) || nerr.Code != "E_DELTA_PAYLOAD_HASH_MISMATCH" {
+		t.Fatalf("expected E_DELTA_PAYLOAD_HASH_MISMATCH for 1-bit tampered NLD1, got %v", err)
+	}
+
+	// Missing symbol delta (base decl bypass) MUST fail closed.
+	_, err = VerifyNpkgNld1ViaVerifiedAbi(npkgBytes, baseNdjson, nld1Wire, "BaseIdProp", nil, nil, libPath)
+	if !errors.As(err, &nerr) || nerr.Code != "E_NLD1_MISSING_SYMBOL_DELTA" {
+		t.Fatalf("expected E_NLD1_MISSING_SYMBOL_DELTA for base decl target, got %v", err)
+	}
+}
+
 func TestDiffFuzzBatch(t *testing.T) {
 	casesPath := os.Getenv("NOBLE_DIFF_FUZZ_CASES_JSON")
 	outPath := os.Getenv("NOBLE_DIFF_FUZZ_OUT_JSON")

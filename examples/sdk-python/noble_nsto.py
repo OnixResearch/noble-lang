@@ -22,7 +22,7 @@ import struct
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
-from noble_npkg import blake3_256, load_verified_abi_bridge
+from noble_npkg import blake3_256, discover_verified_abi_lib, load_verified_abi_bridge
 
 # ---------------------------------------------------------------------------
 # Canonical `NSTO` v1 Wire Constants (shared byte-for-byte across Wave 54)
@@ -453,6 +453,54 @@ def parse_and_verify_nsto(data: bytes | bytearray | memoryview) -> VerifiedNstoA
     )
 
 
+def _project_verified_nsto_from_abi(
+    raw: bytes,
+    summary: "VerifiedAbiNstoSummary",
+) -> VerifiedNstoArtifact:
+    """Project an already Verus-ABI-verified `NSTO` v1 buffer without re-verifying."""
+    deps_start = NSTO_HEADER_SIZE
+    deps: List[NstoDep] = []
+    for idx in range(summary.dep_count):
+        off = deps_start + idx * NSTO_DEP_RECORD_SIZE
+        deps.append(
+            NstoDep(
+                dep_artifact_blake3=raw[off : off + 32],
+                dep_abi_id=raw[off + 32 : off + 64],
+            )
+        )
+    entries_start = deps_start + summary.dep_count * NSTO_DEP_RECORD_SIZE
+    entries: List[NstoEntry] = []
+    for idx in range(summary.entry_count):
+        off = entries_start + idx * NSTO_ENTRY_RECORD_SIZE
+        contract_id = raw[off : off + 32]
+        slot_index, body_offset, body_len, stack_bound_bytes, cap_mask, _rsv = struct.unpack_from(
+            "<IIIIQQ", raw, off + 32
+        )
+        entries.append(
+            NstoEntry(
+                contract_id=contract_id,
+                slot_index=slot_index,
+                body_offset=body_offset,
+                body_len=body_len,
+                stack_bound_bytes=stack_bound_bytes,
+                cap_mask=cap_mask,
+            )
+        )
+    rx_code = raw[summary.code_offset : summary.code_offset + summary.code_len]
+    return VerifiedNstoArtifact(
+        version=summary.version,
+        isa_wire_id=summary.isa_wire_id,
+        isa_name=summary.isa_name,
+        code_offset=summary.code_offset,
+        code_len=summary.code_len,
+        deps=tuple(deps),
+        entries=tuple(entries),
+        rx_code=rx_code,
+        code_blake3=summary.code_blake3,
+        artifact_blake3=summary.artifact_blake3,
+    )
+
+
 def verify_nsto_pinned(
     data: bytes | bytearray | memoryview,
     *,
@@ -460,7 +508,23 @@ def verify_nsto_pinned(
     expected_code_blake3: Optional[bytes | str] = None,
     expected_isa_wire_id: Optional[int] = None,
 ) -> VerifiedNstoArtifact:
-    """Verify `NSTO` v1 structure and enforce optional content-addressed BLAKE3 & ISA pins."""
+    """Verify `NSTO` v1 structure and enforce optional content-addressed BLAKE3 & ISA pins.
+
+    Delegates unconditionally to Verus-backed `libnoble_verify_abi` whenever available.
+    """
+    if os.environ.get("NOBLE_DISABLE_VERIFIED_ABI") != "1":
+        abi_path = discover_verified_abi_lib()
+        if abi_path is not None:
+            raw = bytes(data)
+            summary = verify_nsto_via_verified_abi(
+                raw,
+                expected_artifact_blake3=expected_artifact_blake3,
+                expected_code_blake3=expected_code_blake3,
+                expected_isa_wire_id=expected_isa_wire_id,
+                lib_path=abi_path,
+            )
+            return _project_verified_nsto_from_abi(raw, summary)
+
     art = parse_and_verify_nsto(data)
     if expected_isa_wire_id is not None and art.isa_wire_id != expected_isa_wire_id:
         raise NstoError(
@@ -958,6 +1022,10 @@ class ArtifactBaseTable:
     def table_blake3(self) -> bytes:
         """Canonical BLAKE3-256 digest matching `noble-verify-core::ArtifactBaseTableCore::table_blake3`."""
         self._assert_open()
+        if os.environ.get("NOBLE_DISABLE_VERIFIED_ABI") != "1":
+            abi_path = discover_verified_abi_lib()
+            if abi_path is not None:
+                return compute_base_table_blake3_via_verified_abi(self, lib_path=abi_path)
         buf = bytearray(NSTO_TABLE_BLAKE3_DOMAIN)
         buf.extend(struct.pack("<I", len(self._slots)))
         for dep_idx, slot in enumerate(self._slots):

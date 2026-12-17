@@ -71,12 +71,16 @@
 
 #include "noble_npkg_core.h"
 
-#ifdef NOBLE_NPKG_USE_VERIFIED_ABI
-/* Optional single-core Verus-verified C-ABI delegation (`tools/noble-verify-abi/`).
- * When enabled, all `.npkg` v1/v2 container geometry, zero-padding gap, NFAT directory,
- * and section BLAKE3 verification delegates directly to `noble_verify_npkg_v2_abi`
- * (backed by Verus `noble-pcc-elf-core` + `noble-verify-core`) BEFORE any W^X mapping. */
+#if !defined(NOBLE_NPKG_NO_VERIFIED_ABI) && \
+    (defined(NOBLE_NPKG_USE_VERIFIED_ABI) || \
+     (defined(__has_include) && __has_include("noble_verify_abi.h")))
+/* Default single-core Verus-verified C-ABI delegation (`tools/noble-verify-abi/`).
+ * Automatically active whenever `noble_verify_abi.h` is on the include path (zero
+ * opt-in macro required): delegates 100% of `.npkg` v1/v2 container geometry, zero-padding
+ * gap, NFAT directory, section BLAKE3, and `NLD1` `#![no_std]` CIC proof replay directly
+ * to `libnoble_verify_abi` BEFORE any `PROT_EXEC` mapping. */
 #include "noble_verify_abi.h"
+#define NOBLE_NPKG_VERIFIED_ABI_ACTIVE 1
 #endif
 
 #ifdef __cplusplus
@@ -409,7 +413,7 @@ static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err
     close(fd);
 
     noble_npkg_core_view_t view;
-#ifdef NOBLE_NPKG_USE_VERIFIED_ABI
+#ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
     noble_npkg_verify_out_t abi_out;
     memset(&abi_out, 0, sizeof(abi_out));
     int32_t abi_rc = noble_verify_npkg_v2_abi(
@@ -557,6 +561,142 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open(const char *path, noble_npkg_t *ou
                                               const char **err_out) {
     return noble_npkg_open_ex(path, NOBLE_NPKG_OPEN_FULL, out, err_out);
 }
+
+#ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
+    const char *path,
+    const uint8_t *base_ndjson,
+    size_t base_ndjson_len,
+    const uint8_t *nld1_bytes,
+    size_t nld1_len,
+    const char *target_root,
+    noble_npkg_t *out,
+    noble_npkg_nld1_verify_out_t *nld1_out,
+    const char **err_out) {
+    if (nld1_out != NULL) {
+        memset(nld1_out, 0, sizeof(*nld1_out));
+    }
+    if (path == NULL || out == NULL || base_ndjson == NULL || nld1_bytes == NULL || target_root == NULL) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    oflags |= O_NONBLOCK;
+#endif
+    int fd = open(path, oflags);
+    if (fd < 0) {
+        noble_npkg_set_err_(err_out, "E_OPEN");
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)NOBLE_NPKG_HEADER_SIZE ||
+        (uint64_t)st.st_size > NOBLE_NPKG_MAX_FILE_BYTES) {
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_NPKG_BAD_FILE_SIZE");
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *snapshot = (uint8_t *)malloc(fsz);
+    if (!snapshot) {
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_OOM");
+        return false;
+    }
+    if (!noble_npkg_pread_exact_(fd, snapshot, fsz, 0)) {
+        free(snapshot);
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_PREAD");
+        return false;
+    }
+    close(fd);
+
+    noble_npkg_nld1_verify_out_t local_nld1;
+    memset(&local_nld1, 0, sizeof(local_nld1));
+    int32_t abi_rc = noble_abi_verify_npkg_nld1(
+        snapshot,
+        fsz,
+        base_ndjson,
+        base_ndjson_len,
+        nld1_bytes,
+        nld1_len,
+        (const uint8_t *)target_root,
+        strlen(target_root),
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        &local_nld1);
+    if (abi_rc != NOBLE_ABI_OK || local_nld1.admitted != 1u) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        return false;
+    }
+
+    noble_npkg_header_t hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    if (!noble_npkg_core_parse_header(snapshot, fsz, &hdr, err_out)) {
+        free(snapshot);
+        return false;
+    }
+    if (local_nld1.exec_text_len == 0u ||
+        local_nld1.exec_text_off > (uint64_t)fsz ||
+        local_nld1.exec_text_len > (uint64_t)fsz - local_nld1.exec_text_off ||
+        hdr.symtab_off > (uint64_t)fsz ||
+        (uint64_t)hdr.symtab_count * NOBLE_NPKG_SYMTAB_ENTRY_SIZE > (uint64_t)fsz - hdr.symtab_off) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));
+        return false;
+    }
+    const uint8_t *sym_buf = (hdr.symtab_count > 0u) ? (snapshot + (size_t)hdr.symtab_off) : NULL;
+    noble_npkg_sym_t *syms = NULL;
+    if (!noble_npkg_alloc_syms_from_buf_(sym_buf, hdr.symtab_count, &syms, err_out)) {
+        free(snapshot);
+        return false;
+    }
+
+    size_t exec_len = (size_t)local_nld1.exec_text_len;
+    void *anon_rx = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (anon_rx == MAP_FAILED) {
+        free(syms);
+        free(snapshot);
+        noble_npkg_set_err_(err_out, "E_MMAP_RW");
+        return false;
+    }
+    memcpy(anon_rx, snapshot + (size_t)local_nld1.exec_text_off, exec_len);
+    free(snapshot);
+
+    noble_npkg_clear_icache_(anon_rx, exec_len);
+    noble_npkg_exec_mmap_inc_();
+    if (mprotect(anon_rx, exec_len, PROT_READ | PROT_EXEC) != 0) {
+        munmap(anon_rx, exec_len);
+        free(syms);
+        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
+        return false;
+    }
+
+    out->fd = -1;
+    out->header = hdr;
+    out->syms = syms;
+    out->sym_count = hdr.symtab_count;
+    out->exec_map = anon_rx;
+    out->exec_map_len = exec_len;
+    memcpy(out->npkg_blake3, local_nld1.npkg_blake3, 32u);
+    out->full_verified = true;
+    if (nld1_out != NULL) {
+        *nld1_out = local_nld1;
+    }
+    return true;
+}
+#endif
 
 /* =========================================================================
  * 4. Portable Host ISA Detection (CPUID Leaf 7 / aarch64 AT_HWCAP) &

@@ -15,6 +15,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"math"
+	"os"
 )
 
 const (
@@ -411,8 +412,64 @@ func ParseAndVerifyNsto(input []byte) (*VerifiedNstoArtifact, error) {
 	}, nil
 }
 
+func projectVerifiedNstoFromAbi(raw []byte, summary *VerifiedAbiNstoSummary) *VerifiedNstoArtifact {
+	deps := make([]NstoDep, 0, summary.DepCount)
+	for i := uint32(0); i < summary.DepCount; i++ {
+		off := NstoHeaderSize + int(i)*NstoDepRecordSize
+		var depArt, depAbi [32]byte
+		copy(depArt[:], raw[off:off+32])
+		copy(depAbi[:], raw[off+32:off+64])
+		deps = append(deps, NstoDep{DepArtifactBlake3: depArt, DepAbiID: depAbi})
+	}
+	entriesStart := NstoHeaderSize + int(summary.DepCount)*NstoDepRecordSize
+	entries := make([]NstoEntry, 0, summary.EntryCount)
+	for i := uint32(0); i < summary.EntryCount; i++ {
+		off := entriesStart + int(i)*NstoEntryRecordSize
+		var cid [32]byte
+		copy(cid[:], raw[off:off+32])
+		entries = append(entries, NstoEntry{
+			ContractID:      cid,
+			SlotIndex:       binary.LittleEndian.Uint32(raw[off+32 : off+36]),
+			BodyOffset:      binary.LittleEndian.Uint32(raw[off+36 : off+40]),
+			BodyLen:         binary.LittleEndian.Uint32(raw[off+40 : off+44]),
+			StackBoundBytes: binary.LittleEndian.Uint32(raw[off+44 : off+48]),
+			CapMask:         binary.LittleEndian.Uint64(raw[off+48 : off+56]),
+		})
+	}
+	rxCode := raw[int(summary.CodeOffset) : int(summary.CodeOffset)+int(summary.CodeLen)]
+	return &VerifiedNstoArtifact{
+		Version:                   summary.Version,
+		IsaWireID:                 summary.IsaWireID,
+		IsaName:                   summary.IsaName,
+		CodeOffset:                summary.CodeOffset,
+		CodeLen:                   summary.CodeLen,
+		Deps:                      deps,
+		Entries:                   entries,
+		RxCode:                    rxCode,
+		CodeBlake3:                summary.CodeBlake3,
+		ArtifactBlake3:            summary.ArtifactBlake3,
+		TrustLevel:                NstoHonestTrustLevel,
+		LeanProofReplayed:         false,
+		Admitted:                  false,
+		IndependentKernelVerified: false,
+		UnverifiedTextBytes:       0,
+		WxClean:                   true,
+		HonestScopeNotice:         NstoHonestScopeNotice,
+	}
+}
+
 // VerifyNstoPinned verifies NSTO v1 structure and optional content-addressed BLAKE3/ISA pins.
+// Delegates unconditionally to Verus-backed `libnoble_verify_abi` whenever available.
 func VerifyNstoPinned(input []byte, opts NstoPinOptions) (*VerifiedNstoArtifact, error) {
+	if os.Getenv("NOBLE_DISABLE_VERIFIED_ABI") != "1" {
+		if abiPath := DiscoverVerifiedAbiLib(""); abiPath != "" {
+			summary, err := VerifyNstoViaVerifiedAbi(input, opts, abiPath)
+			if err != nil {
+				return nil, err
+			}
+			return projectVerifiedNstoFromAbi(input, summary), nil
+		}
+	}
 	art, err := ParseAndVerifyNsto(input)
 	if err != nil {
 		return nil, err
@@ -611,6 +668,13 @@ func (t *ArtifactBaseTable) HotSwapArtifact(depIdx int, newNstoBytes []byte, opt
 
 // TableBlake3 computes the canonical BLAKE3-256 digest matching `noble-verify-core::ArtifactBaseTableCore::table_blake3`.
 func (t *ArtifactBaseTable) TableBlake3() [32]byte {
+	if os.Getenv("NOBLE_DISABLE_VERIFIED_ABI") != "1" {
+		if abiPath := DiscoverVerifiedAbiLib(""); abiPath != "" {
+			if digest, err := ComputeBaseTableBlake3ViaVerifiedAbi(t, abiPath); err == nil {
+				return digest
+			}
+		}
+	}
 	buf := make([]byte, 0, len(NstoTableBlake3Domain)+4+len(t.slots)*100)
 	buf = append(buf, NstoTableBlake3Domain...)
 	var tmp4 [4]byte
