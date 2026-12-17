@@ -1,0 +1,65 @@
+= Wave 3 Megaswarm Receipts & Legacy Depth-0 Cairn Archival (`2026-12-17`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave3, megaswarm, verus, lean, monotonicity, fastvc, refinements, cli, viewer, loader-abi, stage0, cairn, receipts
+:updated: 2026-12-17
+
+== 1. Summary
+
+Wave 3 completed all 6 parallel, strictly file-disjoint megaswarm tracks plus the legacy Depth-0 Cairn archival pass (`Q17`), landing:
+
+* **91 new triple-kernel Lean 4.35 monotonicity theorems** across 4 modules wired into `flake.nix` (`40` exported checks), `ACTIVE_CORE_PROOF_FILES`, and `REQUIRED_LEAN_FILES` (`0 sorryAx`, `0` native axioms, `nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`).
+* **+234 new Verus `#![no_std]` obligations** (`1,500 -> 1,734 verified, 0 errors`; `517` named obligations, `517` pins, `525` `spec_fns`, `308` `consts`, `0` truncated pins) via `meta_audit_core.rs` (`124` verified) and `vc_cert_checker_core.rs` (`110` verified), paired with an untrusted `< 10 ms` certifying solver (`vc_cert_solver.rs`) and live pure-kernel Lean 4.35 lifting.
+* **First-order `.nssa` refinement types** (`crates/noble-ssa-ast/src/refinement_types.rs` + `crates/noble-verify-core/src/vcgen_refine_pipeline/refinements.rs`): `@type`, inline/POD refinements, capture-avoiding alpha-renaming, canonical `refine_type_id = BLAKE3("noble-refine-type/v1", canon_pred)`, consumer desugaring (`E_REFINE_INVARIANT_FORGERY`), and contravariant-input / covariant-output subtyping variance (`check_refinement_subtyping_variance`).
+* **Unified `noble` CLI & strictly read-only syntax viewer** (`crates/noble-tools/src/{view,workflow_cli}.rs`): `noble view --style rust|c|nssa-annotated` (`NON_AUTHORITATIVE_VIEW_ONLY`, zero reverse parser), unified `build`/`verify`/`pack`/`run`/`inspect`/`view`, 4-layer `.noble-cache/` with `text_early_cutoff` & 1-bit disk tamper fail-closed checks (`E_NCLI_CACHE_TAMPERED`), and default `spec_verified` enforcement (`E_NCLI_UNVERIFIED_EXEC_FORBIDDEN`).
+* **Loader ABI `NLD1` export, default SDK cutover, and 0-divergence 5-verifier fuzz closure**: `noble_abi_verify_npkg_nld1` in `tools/noble-verify-abi/`, default FFI delegation in `noble_npkg.h` and Python/Bun/Go SDKs, and `diff-fuzz-5-verifiers --seed 53 --cases 250` closed to **`250/250` (`0` divergences, `0` panics, `0` false accepts/rejects)** + `npkg_conformance_v1` `3/3 PASS`.
+* **Minimal `M2-Planet`-compatible freestanding ISO C89 independent verifier** (`tools/noble-stage0-check/` + `workflows/noble-stage0-verify.ncl`): zero libc (`0` undefined symbols), zero `malloc`, zero recursion, BLAKE3-256 + FIPS 202 + SP 800-208 LMS/HSS + `.npkg` v1/v2 (`24/24`) + `NLD1` structural/axiom/DAG checks (`94/94` parity, `ASAN_UBSAN_CLEAN`).
+* **Legacy pre-NSSA v0 Depth-0 Cairn archival (`Q17`)**: All `12/12` superseded pre-NSSA v0/MC1/MC2 Depth-0 Cairns archived intact to `.cairn/archive/2026-12-17-<slug>/` with `ARCHIVED-SUPERSEDED.md` tombstones and `docs/cairn-depth0-legacy-triage.md` (`cairn 0.2.1 validate`: `valid=true`, `42` active changes, `0` issues).
+
+== 2. Track Receipts
+
+[cols="2,2,4"]
+|===
+| Track | Commit | Verified Receipts
+
+| `w3-monotonic-lean-core`
+| `3e45974b`
+| `NobleEvidenceMonotonicity` (`31` thms, `nanoda 2,556` / `con-ron 2,261`), `NobleKernelFuelMonotonicity` (`26` thms, `4,560` / `4,143`), `NobleRewriteCtMonotonicity` (`15` thms, `2,966` / `2,577`), `NobleLifecycleMonotonicity` (`19` thms, `2,752` / `2,400`); all triple-kernel PASS, `0` native axioms, wired into `flake.nix`.
+
+| `w3-verus-meta-fastvc`
+| `54b54c15`
+| `meta_audit_core.rs` (`124` verified) + `vc_cert_checker_core.rs` (`110` verified) mirrored & pinned in `noble-pcc-core` (`1,734 verified, 0 errors`, `517` obligations, `525` `spec_fns`, `308` `consts`); `vc_cert_solver_tests` `5/5` (`< 10 ms` solve+check, live Lean 4.35 axiom check `0 sorryAx`).
+
+| `w3-nssa-refinements`
+| `60e7777f`
+| `noble-ssa-ast` `11/11` (`14/14` with `experimental-vcgen-annotations`), `noble-verify-core` `81/81`, bare-metal `x86_64-unknown-none` & `aarch64-unknown-none` `#![no_std]` PASS.
+
+| `w3-noble-cli-viewer`
+| `25377e48`
+| `noble-tools` `33/33` PASS (`noble_cli_view_workflow` `6/6`, 100% corpus rendering, rendered-view rejection, zero TCB dep, 1-bit cache tamper & default `spec_verified` enforcement).
+
+| `w3-loader-abi-diffuzz`
+| `da6ed4e8`
+| `noble-verify-abi` `5/5`, `diff-fuzz-5-verifiers --seed 53 --cases 250` **`250/250` (`0` divergences)**, `npkg_conformance_v1` `3/3`, Python/Bun/Go SDK suites PASS.
+
+| `w3-stage0-hex0-checker`
+| `4c388436`
+| Freestanding C89 (`0` undefined symbols, reproducible object BLAKE3 `d517dae3...`), `test_stage0_parity` `94/94` (`ASAN_UBSAN_CLEAN`), `workflows/noble-stage0-verify.ncl` Nickel typecheck PASS.
+
+| `w6-legacy-depth0-close`
+| `e929702e`
+| `12/12` legacy pre-NSSA v0 Cairns archived to `.cairn/archive/2026-12-17-*`, `docs/cairn-depth0-legacy-triage.md`, `cairn 0.2.1 validate` `0` issues (`42` active changes).
+|===
+
+== 3. Integrated Gate Summary
+
+* `cargo --offline xtask verify-verus`: **`1,734 verified, 0 errors`**, `13` pinned closure artifacts, `517` obligations, `517` pins + `525` `spec_fns` + `308` `consts`, `0` truncated pins.
+* `cargo --offline xtask diff-fuzz-5-verifiers --seed 53 --cases 250`: **`250/250` PASS (`0` divergences, `0` panics, `0` false accepts/rejects)**.
+* `cargo --offline xtask check-tcb-hygiene`: **`14/14` PASS** (`noble-pcc prod_loc=16396 <= 16463`, `0` stray `.olean`s, `0` unallowlisted `/nix/store/` literals).
+* `cargo --offline xtask check-zero-posix`: **`7/7` PASS**.
+* `noble-ci-gates check-tcb-rule-ledger`: **PASS (`0` errors, `31` rules, `65` bedrock files)**.
+* `noble-ci-gates lean-core-uniqueness`: **PASS (`227` `.lean` files, `281` active unique types, `0` violations)**.
+* `noble-ci-gates lap-constructor-audit`: **PASS (`x86=47/47`, `A64=58/58`, `0` violations)**.
+* `nix eval --offline .#checks.x86_64-linux --apply builtins.attrNames --json`: **`40` checks exported**.
+
+Upstream Friction: OnixResearch/cairn: `cairn archive` lacks a `--superseded`/`--abandoned` disposition mode for archiving superseded changes with legitimately unexecuted tasks without falsifying checkboxes -> logged for upstream Cairn follow-up; `noble-lower/tests/vc_cert_solver_tests.rs` hardcoded Lean path replaced with env/`PATH` lookup in-tree.

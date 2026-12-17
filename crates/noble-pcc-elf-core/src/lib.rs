@@ -24,9 +24,7 @@ pub mod store_link_core;
 pub mod text_early_cutoff;
 pub mod vc_cert_checker_core;
 pub mod wx_hotswap_core;
-
 pub use text_early_cutoff::{blake3_hash_nostd, evaluate_floating_npkg_cutoff, evaluate_floating_npkg_cutoff_from_bytes, Blake3HasherNoStd, CutoffChangeReason, FloatingNpkgEarlyCutoff, TextEarlyCutoffError, TextManifestDigestV1, PINNED_SPEC_MANIFEST_SCHEMA_V2, TEXT_MANIFEST_CUTOFF_DOMAIN_V1};
-
 #[cfg(test)]
 #[cfg(not(verus_keep_ghost))]
 mod tests {

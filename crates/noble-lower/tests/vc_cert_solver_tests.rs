@@ -20,8 +20,29 @@ use noble_pcc_elf_core::vc_cert_checker_core::{
     RangeStepRule, VcCertError,
 };
 
-const PINNED_LEAN_BIN: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
+fn resolve_lean_bin() -> Option<std::path::PathBuf> {
+    if let Ok(bin) = std::env::var("LEAN_BIN") {
+        let p = std::path::PathBuf::from(bin);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(dir) = std::env::var("NOBLE_TOOLCHAIN_DIR") {
+        let p = std::path::PathBuf::from(dir).join("bin").join("lean");
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for entry in std::env::split_paths(&path_var) {
+            let p = entry.join("lean");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    None
+}
 
 #[test]
 fn fastvc_suite_discharges_and_verus_checks_under_10ms() {
@@ -393,8 +414,8 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
         "lifted CC Lean proof must contain zero sorry/admit/native_decide/bv_decide"
     );
 
-    // If pinned Lean 4.35 is installed on host, live-check both lifted proofs and verify axioms!
-    if Path::new(PINNED_LEAN_BIN).is_file() {
+    // If pinned Lean 4.35 is available via LEAN_BIN / NOBLE_TOOLCHAIN_DIR / PATH, live-check both lifted proofs and verify axioms!
+    if let Some(lean_bin) = resolve_lean_bin() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "noble-fastvc-lean-check-{}",
             std::process::id()
@@ -403,7 +424,7 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
         for lifted in [&lift_a, &lift_cc] {
             let file_path = tmp_dir.join(format!("{}.lean", lifted.theorem_name));
             std::fs::write(&file_path, &lifted.lean_source).expect("write lean file");
-            let out = Command::new(PINNED_LEAN_BIN)
+            let out = Command::new(&lean_bin)
                 .arg(&file_path)
                 .output()
                 .expect("run pinned Lean 4.35");

@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 1500;
+pub const MIN_VERIFIED_COUNT: u64 = 1734;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -86,7 +86,7 @@ pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Complete 503-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+/// Complete 517-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
 pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::elf64_loader::read_u16_le",
     "lib::elf64_loader::read_u32_le",
@@ -591,6 +591,20 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::optb_stmt_core::validate_protected_namespace_membership",
     "lib::optb_stmt_core::validate_residual_assumption_mask",
     "lib::optb_stmt_core::verify_optb_base_decl_frame_digest",
+    "lib::meta_audit_core::canonical_pin_bytes_eq",
+    "lib::meta_audit_core::cfg_ast_bypasses_verus",
+    "lib::meta_audit_core::cfg_predicate_bypasses_verus",
+    "lib::meta_audit_core::lemma_lean_pure_code_catches_forbidden",
+    "lib::meta_audit_core::lemma_lean_scan_witness_valid",
+    "lib::meta_audit_core::lemma_rust_pure_code_catches_forbidden",
+    "lib::meta_audit_core::parse_cfg_predicate",
+    "lib::meta_audit_core::scan_lean_forbidden_tokens",
+    "lib::meta_audit_core::scan_rust_forbidden_tokens",
+    "lib::vc_cert_checker_core::local_vc_receipt_permits_spec_verified",
+    "lib::vc_cert_checker_core::verify_bitmask_interval_cert",
+    "lib::vc_cert_checker_core::verify_cc_cert",
+    "lib::vc_cert_checker_core::verify_farkas_lia_cert",
+    "lib::vc_cert_checker_core::verify_vc_proof_cert",
 ];
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1783,7 +1797,7 @@ Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/n
   2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
      and recursive boolean #[cfg(...)] Verus-bypass audit.
   3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
-     entire_crate=true, success=true, errors=0, verified>=1500, and all 503 named obligations.
+     entire_crate=true, success=true, errors=0, verified>=1734, and all 517 named obligations.
   4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
   5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
 "
@@ -1841,7 +1855,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 503);
+        assert_eq!(REQUIRED_FUNCS.len(), 517);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));
