@@ -387,51 +387,204 @@ pub enum VcSolveOutcome {
 pub struct LiftedLeanProof {
     pub theorem_name: String,
     pub lean_source: String,
+    /// Canonical BLAKE3 digest of the Verus-checked certificate or bundle this proof lifts.
+    pub cert_blake3: [u8; 32],
     pub canonical_blake3: [u8; 32],
 }
 
-/// Private-constructor witness attesting that a lifted Lean 4.35 VC proof module passed
-/// independent triple-kernel replay (`lean 4.35 + nanoda_bin 8 MiB + con-ron --verified
-/// + leanchecker-paranoid --fresh`). Zero `Deserialize`, zero `Default`, zero public fields
-/// (Invariant #16: Make Invalid States Unrepresentable).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TripleKernelReplayWitness {
-    lifted_blake3: [u8; 32],
-    theorem_name: String,
-    nanoda_stack_bytes: u64,
+/// Fail-closed error enum for Lean 4.35 proof lifting (`validate_lean_theorem_name` + Verus core).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VcLiftError {
+    InvalidTheoremName(&'static str),
+    Cert(VcCertError),
+    UnsupportedCertForSoundLibrary,
+}
+
+/// Strictly validate a Lean 4.35 theorem identifier before interpolating into generated Lean source.
+///
+/// Enforces `[A-Za-z_][A-Za-z0-9_]*`, non-empty, `<= 128` bytes, and rejects Lean 4 reserved
+/// keywords and injection tokens fail-closed.
+pub fn validate_lean_theorem_name(name: &str) -> Result<(), &'static str> {
+    const MAX_THEOREM_NAME_LEN: usize = 128;
+    const LEAN_RESERVED_KEYWORDS: &[&str] = &[
+        "_",
+        "abbrev",
+        "admit",
+        "as",
+        "at",
+        "attribute",
+        "axiom",
+        "by",
+        "class",
+        "def",
+        "deriving",
+        "do",
+        "elab",
+        "else",
+        "end",
+        "example",
+        "export",
+        "extends",
+        "false",
+        "for",
+        "from",
+        "fun",
+        "have",
+        "hiding",
+        "if",
+        "import",
+        "in",
+        "include",
+        "inductive",
+        "infix",
+        "init",
+        "instance",
+        "is",
+        "lemma",
+        "let",
+        "macro",
+        "match",
+        "mutual",
+        "namespace",
+        "noncomputable",
+        "notation",
+        "of",
+        "omit",
+        "opaque",
+        "open",
+        "partial",
+        "postfix",
+        "prefix",
+        "private",
+        "Prop",
+        "protected",
+        "public",
+        "renaming",
+        "return",
+        "section",
+        "set",
+        "set_option",
+        "sorry",
+        "Sort",
+        "structure",
+        "syntax",
+        "then",
+        "theorem",
+        "true",
+        "Type",
+        "universe",
+        "unsafe",
+        "using",
+        "variable",
+        "variables",
+        "where",
+        "with",
+    ];
+
+    if name.is_empty() {
+        return Err("E_FASTVC_THEOREM_NAME_EMPTY");
+    }
+    if name.len() > MAX_THEOREM_NAME_LEN {
+        return Err("E_FASTVC_THEOREM_NAME_TOO_LONG");
+    }
+    let bytes = name.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err("E_FASTVC_THEOREM_NAME_INVALID_CHARS");
+    }
+    if !bytes
+        .iter()
+        .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err("E_FASTVC_THEOREM_NAME_INVALID_CHARS");
+    }
+    if LEAN_RESERVED_KEYWORDS.contains(&name) {
+        return Err("E_FASTVC_THEOREM_NAME_RESERVED_KEYWORD");
+    }
+    Ok(())
+}
+
+/// Digest-bound local check receipt tying a Verus-verified `vc_cert_checker_core` receipt
+/// cryptographically to the exact canonical BLAKE3 digest of the checked [`OwnedVcProofCert`].
+///
+/// Private fields + `_sealed`: zero `Deserialize`, zero `Default`, zero public mutation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BoundLocalVcReceipt {
+    receipt: LocalVcCheckReceipt,
+    cert_blake3: [u8; 32],
     _sealed: (),
 }
 
-impl TripleKernelReplayWitness {
-    pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
-
-    /// Construct a replay witness ONLY from a concrete [`LiftedLeanProof`] and verified
-    /// independent kernel replay parameters (non-empty theorem, non-zero digest, strict 8 MiB
-    /// `nanoda_bin` stack, `con-ron --verified`, and `leanchecker-paranoid --fresh`).
-    pub fn from_verified_replay(
-        lifted: &LiftedLeanProof,
-        nanoda_stack_bytes: u64,
-        con_ron_verified: bool,
-        leanchecker_paranoid_fresh: bool,
-    ) -> Result<Self, &'static str> {
-        if lifted.theorem_name.is_empty() || lifted.canonical_blake3 == [0u8; 32] {
-            return Err("E_FASTVC_INVALID_LIFTED_PROOF");
+impl BoundLocalVcReceipt {
+    /// Verify `cert` through Verus-verified `vc_cert_checker_core` and bind the resulting
+    /// local receipt to `compute_owned_vc_cert_digest(cert)`.
+    pub fn verify_cert(cert: &OwnedVcProofCert) -> Result<Self, VcCertError> {
+        let receipt = cert.verify_with_verus_core()?;
+        if local_vc_receipt_permits_spec_verified(receipt)
+            || receipt.admitted_for_release
+            || receipt.spec_verified
+        {
+            return Err(VcCertError::EmptyCertificate);
         }
-        if nanoda_stack_bytes != Self::REQUIRED_NANODA_STACK_BYTES {
-            return Err("E_FASTVC_NANODA_STACK_MISMATCH");
-        }
-        if !con_ron_verified || !leanchecker_paranoid_fresh {
-            return Err("E_FASTVC_TRIPLE_KERNEL_REPLAY_INCOMPLETE");
-        }
+        let cert_blake3 = compute_owned_vc_cert_digest(cert);
         Ok(Self {
-            lifted_blake3: lifted.canonical_blake3,
-            theorem_name: lifted.theorem_name.clone(),
-            nanoda_stack_bytes,
+            receipt,
+            cert_blake3,
             _sealed: (),
         })
     }
 
-    pub fn lifted_blake3(&self) -> &[u8; 32] {
+    pub const fn receipt(&self) -> LocalVcCheckReceipt {
+        self.receipt
+    }
+
+    pub const fn cert_blake3(&self) -> &[u8; 32] {
+        &self.cert_blake3
+    }
+}
+
+/// Explicitly non-authoritative local diagnostic replay record inside untrusted `noble-lower`.
+///
+/// Per Never-Regress Invariant #1, `noble-lower` is untrusted and can NEVER mint release
+/// admission or `independent_kernel_verified: true`; ONLY consumer-owned `noble-pcc` can mint
+/// a release receipt. Accordingly, this type has ZERO boolean attestation parameters, ALWAYS
+/// fixes `release_admitted == false` and `independent_kernel_verified == false`, and binds
+/// `cert_blake3` + `lifted_blake3` + `theorem_name` to a concrete [`LiftedLeanProof`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntrustedLocalDiagnosticReplay {
+    cert_blake3: [u8; 32],
+    lifted_blake3: [u8; 32],
+    theorem_name: String,
+    release_admitted: bool,
+    independent_kernel_verified: bool,
+    _sealed: (),
+}
+
+impl UntrustedLocalDiagnosticReplay {
+    /// Record a non-authoritative diagnostic replay reference bound to `lifted`.
+    /// ALWAYS sets `release_admitted = false` and `independent_kernel_verified = false`.
+    pub fn record_untrusted_diagnostic(lifted: &LiftedLeanProof) -> Result<Self, &'static str> {
+        validate_lean_theorem_name(&lifted.theorem_name)?;
+        if lifted.cert_blake3 == [0u8; 32]
+            || lifted.canonical_blake3 == [0u8; 32]
+            || lifted.lean_source.is_empty()
+        {
+            return Err("E_FASTVC_INVALID_LIFTED_PROOF");
+        }
+        Ok(Self {
+            cert_blake3: lifted.cert_blake3,
+            lifted_blake3: lifted.canonical_blake3,
+            theorem_name: lifted.theorem_name.clone(),
+            release_admitted: false,
+            independent_kernel_verified: false,
+            _sealed: (),
+        })
+    }
+
+    pub const fn cert_blake3(&self) -> &[u8; 32] {
+        &self.cert_blake3
+    }
+
+    pub const fn lifted_blake3(&self) -> &[u8; 32] {
         &self.lifted_blake3
     }
 
@@ -439,44 +592,72 @@ impl TripleKernelReplayWitness {
         &self.theorem_name
     }
 
-    pub const fn nanoda_stack_bytes(&self) -> u64 {
-        self.nanoda_stack_bytes
+    pub const fn release_admitted(&self) -> bool {
+        self.release_admitted
+    }
+
+    pub const fn independent_kernel_verified(&self) -> bool {
+        self.independent_kernel_verified
     }
 }
 
-/// Closed admission evidence enum replacing raw `bool` in [`check_fastvc_release_admission`].
+/// Closed replay evidence enum for [`check_fastvc_release_admission`].
+///
+/// Neither variant inside untrusted `noble-lower` can mint release admission; both bind
+/// strictly to concrete digests and fail closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FastVcReplayEvidence {
     /// Local `vc_cert_checker_core` check only — NEVER admitted for release / `spec_verified`.
     LocalUnreplayedOnly,
-    /// Lifted Lean 4.35 proof replayed through all independent kernels.
-    TripleKernelReplayed(TripleKernelReplayWitness),
+    /// Non-authoritative local diagnostic replay inside untrusted `noble-lower`.
+    /// ALWAYS carries `release_admitted == false` and `independent_kernel_verified == false`.
+    UntrustedLocalDiagnostic(UntrustedLocalDiagnosticReplay),
 }
 
-/// Honest release-admission gate enforcing `r[FASTVC-LIFT-01]`:
-/// an unlifted local `vc_cert_checker_core` check can NEVER promote to `spec_verified`.
+/// Honest fail-closed release-admission gate enforcing `r[FASTVC-LIFT-01]` and Never-Regress #1:
+/// 1. Rejects any forged local receipt claiming `spec_verified` or `admitted_for_release`.
+/// 2. Cryptographically binds `local_receipt.cert_blake3()` to `lifted.cert_blake3` and
+///    `replay_evidence`'s `lifted_blake3` + `cert_blake3` + `theorem_name` fail-closed.
+/// 3. Strictly refuses release admission inside untrusted `noble-lower` — ONLY consumer-owned
+///    `noble-pcc` can mint `spec_verified` / `admitted_for_release: true` via live triple-kernel
+///    replay.
 pub fn check_fastvc_release_admission(
-    local_receipt: LocalVcCheckReceipt,
+    local_receipt: &BoundLocalVcReceipt,
+    lifted: &LiftedLeanProof,
     replay_evidence: &FastVcReplayEvidence,
 ) -> Result<(), &'static str> {
-    if local_vc_receipt_permits_spec_verified(local_receipt) {
+    let raw_receipt = local_receipt.receipt();
+    if local_vc_receipt_permits_spec_verified(raw_receipt) {
         return Err("E_FASTVC_INVARIANT_VIOLATION: local receipt claimed spec_verified");
     }
-    if local_receipt.admitted_for_release || local_receipt.spec_verified {
+    if raw_receipt.admitted_for_release || raw_receipt.spec_verified {
         return Err("E_FASTVC_LOCAL_RECEIPT_FORGED");
+    }
+    if local_receipt.cert_blake3() == &[0u8; 32]
+        || lifted.cert_blake3 == [0u8; 32]
+        || lifted.canonical_blake3 == [0u8; 32]
+        || validate_lean_theorem_name(&lifted.theorem_name).is_err()
+    {
+        return Err("E_FASTVC_INVALID_LIFTED_PROOF");
+    }
+    if local_receipt.cert_blake3() != &lifted.cert_blake3 {
+        return Err("E_FASTVC_RECEIPT_CERT_BINDING_MISMATCH");
     }
     match replay_evidence {
         FastVcReplayEvidence::LocalUnreplayedOnly => {
             Err("E_FASTVC_UNLIFTED_LOCAL_CHECK_CANNOT_PROMOTE_SPEC_VERIFIED")
         }
-        FastVcReplayEvidence::TripleKernelReplayed(witness) => {
-            if witness.nanoda_stack_bytes() != TripleKernelReplayWitness::REQUIRED_NANODA_STACK_BYTES
-                || witness.theorem_name().is_empty()
-                || witness.lifted_blake3() == &[0u8; 32]
+        FastVcReplayEvidence::UntrustedLocalDiagnostic(diag) => {
+            if diag.cert_blake3() != local_receipt.cert_blake3()
+                || diag.lifted_blake3() != &lifted.canonical_blake3
+                || diag.theorem_name() != lifted.theorem_name
             {
-                return Err("E_FASTVC_INVALID_REPLAY_WITNESS");
+                return Err("E_FASTVC_REPLAY_LIFT_BINDING_MISMATCH");
             }
-            Ok(())
+            if diag.release_admitted() || diag.independent_kernel_verified() {
+                return Err("E_FASTVC_UNTRUSTED_DIAGNOSTIC_CLAIMED_ADMISSION");
+            }
+            Err("E_FASTVC_NOBLE_LOWER_CANNOT_MINT_RELEASE_ADMISSION")
         }
     }
 }
@@ -2474,7 +2655,11 @@ pub fn solve_bv_congruence(prob: &BvCongruenceProblem) -> VcSolveOutcome {
         if (prob.goal_fact.val & !prob.goal_fact.mask) == 0
             && bv_mask_implies_concrete(goal_derived, prob.goal_fact)
         {
-            if goal_derived != prob.goal_fact {
+            if goal_derived != prob.goal_fact
+                || steps
+                    .last()
+                    .is_none_or(|last| last.expr_id != prob.goal_expr_id)
+            {
                 steps.push(BvCongStep {
                     expr_id: prob.goal_expr_id,
                     fact: prob.goal_fact,
@@ -2952,6 +3137,31 @@ fn hash_lia_farkas_cert(h: &mut blake3::Hasher, c: &OwnedLiaFarkasCert) {
     h.update(&scale.to_le_bytes());
 }
 
+fn hash_range_fact(h: &mut blake3::Hasher, fact: RangeFact) {
+    let RangeFact {
+        lo,
+        hi,
+        must_zero,
+        must_one,
+    } = fact;
+    h.update(&lo.to_le_bytes());
+    h.update(&hi.to_le_bytes());
+    h.update(&must_zero.to_le_bytes());
+    h.update(&must_one.to_le_bytes());
+}
+
+fn hash_bv_mask_fact(h: &mut blake3::Hasher, fact: BvMaskFact) {
+    let BvMaskFact { mask, val } = fact;
+    h.update(&mask.to_le_bytes());
+    h.update(&val.to_le_bytes());
+}
+
+fn hash_slice_window(h: &mut blake3::Hasher, w: SliceWindow) {
+    let SliceWindow { base, len } = w;
+    h.update(&base.to_le_bytes());
+    h.update(&len.to_le_bytes());
+}
+
 fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
     match cert {
         OwnedVcProofCert::FarkasLia(c) => {
@@ -2966,20 +3176,24 @@ fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
             } = c;
             h.update(&[0x01u8]);
             h.update(&(*num_vars as u64).to_le_bytes());
+            h.update(&(hyp_coeffs.len() as u64).to_le_bytes());
             for &v in hyp_coeffs {
                 h.update(&v.to_le_bytes());
             }
+            h.update(&(hyp_rhs.len() as u64).to_le_bytes());
             for &v in hyp_rhs {
                 h.update(&v.to_le_bytes());
             }
+            h.update(&(goal_coeffs.len() as u64).to_le_bytes());
             for &v in goal_coeffs {
                 h.update(&v.to_le_bytes());
             }
             h.update(&goal_rhs.to_le_bytes());
+            h.update(&(multipliers.len() as u64).to_le_bytes());
             for &v in multipliers {
                 h.update(&v.to_le_bytes());
             }
-            match mode {
+            match *mode {
                 FarkasMode::ImpliesGoal { scale } => {
                     h.update(&[0u8]);
                     h.update(&scale.to_le_bytes());
@@ -3001,10 +3215,96 @@ fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
             h.update(&[0x02u8]);
             h.update(&num_vars.to_le_bytes());
             h.update(&(terms.len() as u64).to_le_bytes());
+            for t in terms {
+                match *t {
+                    CcTerm::Var { var_idx } => {
+                        h.update(&[0u8]);
+                        h.update(&var_idx.to_le_bytes());
+                    }
+                    CcTerm::Const { value } => {
+                        h.update(&[1u8]);
+                        h.update(&value.to_le_bytes());
+                    }
+                    CcTerm::Unary { op, arg } => {
+                        h.update(&[2u8]);
+                        match op {
+                            CcUnaryOp::BitNot => h.update(&[0u8]),
+                            CcUnaryOp::NegWrap => h.update(&[1u8]),
+                            CcUnaryOp::Uninterp(tag) => {
+                                h.update(&[2u8]);
+                                h.update(&tag.to_le_bytes())
+                            }
+                        };
+                        h.update(&arg.to_le_bytes());
+                    }
+                    CcTerm::Binary { op, lhs, rhs } => {
+                        h.update(&[3u8]);
+                        match op {
+                            CcBinOp::AddWrap => h.update(&[0u8]),
+                            CcBinOp::SubWrap => h.update(&[1u8]),
+                            CcBinOp::MulWrap => h.update(&[2u8]),
+                            CcBinOp::BitAnd => h.update(&[3u8]),
+                            CcBinOp::BitOr => h.update(&[4u8]),
+                            CcBinOp::BitXor => h.update(&[5u8]),
+                            CcBinOp::Uninterp(tag) => {
+                                h.update(&[6u8]);
+                                h.update(&tag.to_le_bytes())
+                            }
+                        };
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                }
+            }
             h.update(&(hyp_eqs.len() as u64).to_le_bytes());
+            for &(l, r) in hyp_eqs {
+                h.update(&l.to_le_bytes());
+                h.update(&r.to_le_bytes());
+            }
             h.update(&goal_lhs.to_le_bytes());
             h.update(&goal_rhs.to_le_bytes());
             h.update(&(steps.len() as u64).to_le_bytes());
+            for st in steps {
+                let CcProofStep { lhs, rhs, rule } = *st;
+                h.update(&lhs.to_le_bytes());
+                h.update(&rhs.to_le_bytes());
+                match rule {
+                    CcStepRule::Refl => {
+                        h.update(&[0u8]);
+                    }
+                    CcStepRule::Hyp { hyp_idx } => {
+                        h.update(&[1u8]);
+                        h.update(&hyp_idx.to_le_bytes());
+                    }
+                    CcStepRule::Symm { prev_step } => {
+                        h.update(&[2u8]);
+                        h.update(&prev_step.to_le_bytes());
+                    }
+                    CcStepRule::Trans {
+                        left_step,
+                        right_step,
+                    } => {
+                        h.update(&[3u8]);
+                        h.update(&left_step.to_le_bytes());
+                        h.update(&right_step.to_le_bytes());
+                    }
+                    CcStepRule::CongUnary { arg_step } => {
+                        h.update(&[4u8]);
+                        h.update(&arg_step.to_le_bytes());
+                    }
+                    CcStepRule::CongBinary { lhs_step, rhs_step } => {
+                        h.update(&[5u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    CcStepRule::CommBinary => {
+                        h.update(&[6u8]);
+                    }
+                    CcStepRule::EvalConst => {
+                        h.update(&[7u8]);
+                    }
+                }
+            }
         }
         OwnedVcProofCert::IntervalBitmask(c) => {
             let OwnedIntervalBitmaskCert {
@@ -3018,13 +3318,122 @@ fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
             h.update(&[0x03u8]);
             h.update(&num_vars.to_le_bytes());
             h.update(&(exprs.len() as u64).to_le_bytes());
+            for e in exprs {
+                match *e {
+                    RangeExpr::Var { var_idx } => {
+                        h.update(&[0u8]);
+                        h.update(&var_idx.to_le_bytes());
+                    }
+                    RangeExpr::Const { value } => {
+                        h.update(&[1u8]);
+                        h.update(&value.to_le_bytes());
+                    }
+                    RangeExpr::Add { lhs, rhs } => {
+                        h.update(&[2u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    RangeExpr::Sub { lhs, rhs } => {
+                        h.update(&[3u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    RangeExpr::BitAnd { lhs, rhs } => {
+                        h.update(&[4u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    RangeExpr::BitOr { lhs, rhs } => {
+                        h.update(&[5u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    RangeExpr::BitXor { lhs, rhs } => {
+                        h.update(&[6u8]);
+                        h.update(&lhs.to_le_bytes());
+                        h.update(&rhs.to_le_bytes());
+                    }
+                    RangeExpr::ShrConst { arg, shift } => {
+                        h.update(&[7u8]);
+                        h.update(&arg.to_le_bytes());
+                        h.update(&[shift]);
+                    }
+                    RangeExpr::ShlConst { arg, shift } => {
+                        h.update(&[8u8]);
+                        h.update(&arg.to_le_bytes());
+                        h.update(&[shift]);
+                    }
+                }
+            }
             h.update(&(hyps.len() as u64).to_le_bytes());
+            for hyp in hyps {
+                let RangeHyp { var_idx, fact } = *hyp;
+                h.update(&var_idx.to_le_bytes());
+                hash_range_fact(h, fact);
+            }
             h.update(&goal_expr_id.to_le_bytes());
-            h.update(&goal_fact.lo.to_le_bytes());
-            h.update(&goal_fact.hi.to_le_bytes());
-            h.update(&goal_fact.must_zero.to_le_bytes());
-            h.update(&goal_fact.must_one.to_le_bytes());
+            hash_range_fact(h, *goal_fact);
             h.update(&(steps.len() as u64).to_le_bytes());
+            for st in steps {
+                let RangeProofStep {
+                    expr_id,
+                    fact,
+                    rule,
+                } = *st;
+                h.update(&expr_id.to_le_bytes());
+                hash_range_fact(h, fact);
+                match rule {
+                    RangeStepRule::Hyp { hyp_idx } => {
+                        h.update(&[0u8]);
+                        h.update(&hyp_idx.to_le_bytes());
+                    }
+                    RangeStepRule::ConstVal => {
+                        h.update(&[1u8]);
+                    }
+                    RangeStepRule::Weaken { prev_step } => {
+                        h.update(&[2u8]);
+                        h.update(&prev_step.to_le_bytes());
+                    }
+                    RangeStepRule::AddNoOverflow {
+                        lhs_step,
+                        rhs_step,
+                        align_bits,
+                    } => {
+                        h.update(&[3u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                        h.update(&[align_bits]);
+                    }
+                    RangeStepRule::SubNoUnderflow { lhs_step, rhs_step } => {
+                        h.update(&[4u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    RangeStepRule::BitAndRule { lhs_step, rhs_step } => {
+                        h.update(&[5u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    RangeStepRule::BitOrRule { lhs_step, rhs_step } => {
+                        h.update(&[6u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    RangeStepRule::BitXorRule { lhs_step, rhs_step } => {
+                        h.update(&[7u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    RangeStepRule::ShrConstRule { arg_step } => {
+                        h.update(&[8u8]);
+                        h.update(&arg_step.to_le_bytes());
+                    }
+                    RangeStepRule::ShlConstRule { arg_step } => {
+                        h.update(&[9u8]);
+                        h.update(&arg_step.to_le_bytes());
+                    }
+                }
+            }
         }
         OwnedVcProofCert::LiaFarkas(c) => hash_lia_farkas_cert(h, c),
         OwnedVcProofCert::BvCongruence(c) => {
@@ -3087,18 +3496,71 @@ fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
             }
             h.update(&(hyps.len() as u64).to_le_bytes());
             for hyp in hyps {
-                h.update(&hyp.var_idx.to_le_bytes());
-                h.update(&hyp.fact.mask.to_le_bytes());
-                h.update(&hyp.fact.val.to_le_bytes());
+                let BvCongHyp { var_idx, fact } = *hyp;
+                h.update(&var_idx.to_le_bytes());
+                hash_bv_mask_fact(h, fact);
             }
             h.update(&goal_expr_id.to_le_bytes());
-            h.update(&goal_fact.mask.to_le_bytes());
-            h.update(&goal_fact.val.to_le_bytes());
+            hash_bv_mask_fact(h, *goal_fact);
             h.update(&(steps.len() as u64).to_le_bytes());
             for st in steps {
-                h.update(&st.expr_id.to_le_bytes());
-                h.update(&st.fact.mask.to_le_bytes());
-                h.update(&st.fact.val.to_le_bytes());
+                let BvCongStep {
+                    expr_id,
+                    fact,
+                    rule,
+                } = *st;
+                h.update(&expr_id.to_le_bytes());
+                hash_bv_mask_fact(h, fact);
+                match rule {
+                    BvCongRule::Hyp { hyp_idx } => {
+                        h.update(&[0u8]);
+                        h.update(&hyp_idx.to_le_bytes());
+                    }
+                    BvCongRule::ConstVal => {
+                        h.update(&[1u8]);
+                    }
+                    BvCongRule::Weaken { prev_step } => {
+                        h.update(&[2u8]);
+                        h.update(&prev_step.to_le_bytes());
+                    }
+                    BvCongRule::BitNotRule { arg_step } => {
+                        h.update(&[3u8]);
+                        h.update(&arg_step.to_le_bytes());
+                    }
+                    BvCongRule::BitAndRule { lhs_step, rhs_step } => {
+                        h.update(&[4u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    BvCongRule::BitOrRule { lhs_step, rhs_step } => {
+                        h.update(&[5u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    BvCongRule::BitXorRule { lhs_step, rhs_step } => {
+                        h.update(&[6u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                    }
+                    BvCongRule::ShlConstRule { arg_step } => {
+                        h.update(&[7u8]);
+                        h.update(&arg_step.to_le_bytes());
+                    }
+                    BvCongRule::ShrConstRule { arg_step } => {
+                        h.update(&[8u8]);
+                        h.update(&arg_step.to_le_bytes());
+                    }
+                    BvCongRule::AddLowBitsRule {
+                        lhs_step,
+                        rhs_step,
+                        low_bits,
+                    } => {
+                        h.update(&[9u8]);
+                        h.update(&lhs_step.to_le_bytes());
+                        h.update(&rhs_step.to_le_bytes());
+                        h.update(&[low_bits]);
+                    }
+                }
             }
         }
         OwnedVcProofCert::SliceDisjointFrame(c) => {
@@ -3108,14 +3570,11 @@ fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
                 sub_writes,
             } = c;
             h.update(&[0x06u8]);
-            h.update(&write_slice.base.to_le_bytes());
-            h.update(&write_slice.len.to_le_bytes());
-            h.update(&frame_slice.base.to_le_bytes());
-            h.update(&frame_slice.len.to_le_bytes());
+            hash_slice_window(h, *write_slice);
+            hash_slice_window(h, *frame_slice);
             h.update(&(sub_writes.len() as u64).to_le_bytes());
-            for sw in sub_writes {
-                h.update(&sw.base.to_le_bytes());
-                h.update(&sw.len.to_le_bytes());
+            for &sw in sub_writes {
+                hash_slice_window(h, sw);
             }
         }
         OwnedVcProofCert::LoopInvInduct(c) => {
@@ -3191,6 +3650,15 @@ fn hash_owned_vc_cert(h: &mut blake3::Hasher, cert: &OwnedVcProofCert) {
     }
 }
 
+/// Compute canonical domain-separated BLAKE3 digest over every field and element of `cert`.
+pub fn compute_owned_vc_cert_digest(cert: &OwnedVcProofCert) -> [u8; 32] {
+    let mut h = blake3::Hasher::new();
+    h.update(b"noble-fastvc-cert/v3");
+    h.update(&[0u8]);
+    hash_owned_vc_cert(&mut h, cert);
+    *h.finalize().as_bytes()
+}
+
 /// Digest-bound bundle of Verus-checked Fast-VC certificates synthesized for one `.nssa` function.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SynthesizedFastVcBundle {
@@ -3202,7 +3670,7 @@ pub struct SynthesizedFastVcBundle {
 impl SynthesizedFastVcBundle {
     pub fn compute_digest(fn_name: &str, entries: &[(String, OwnedVcProofCert)]) -> [u8; 32] {
         let mut h = blake3::Hasher::new();
-        h.update(b"noble-fastvc-bundle/v2");
+        h.update(b"noble-fastvc-bundle/v3");
         h.update(&[0u8]);
         h.update(&(fn_name.len() as u64).to_le_bytes());
         h.update(fn_name.as_bytes());
@@ -3360,8 +3828,10 @@ fn format_lean_range_expr(exprs: &[RangeExpr], eid: usize) -> String {
 pub fn lift_vc_cert_to_lean4(
     theorem_name: &str,
     cert: &OwnedVcProofCert,
-) -> Result<LiftedLeanProof, VcCertError> {
-    let _receipt = cert.verify_with_verus_core()?;
+) -> Result<LiftedLeanProof, VcLiftError> {
+    validate_lean_theorem_name(theorem_name).map_err(VcLiftError::InvalidTheoremName)?;
+    let _receipt = cert.verify_with_verus_core().map_err(VcLiftError::Cert)?;
+    let cert_blake3 = compute_owned_vc_cert_digest(cert);
     let mut out = String::new();
     let _ = writeln!(out, "set_option autoImplicit false");
     let _ = writeln!(out, "namespace NobleFastVcLifted");
@@ -3760,11 +4230,30 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
                 "\n    : satisfiesRange {goal_expr} {} {} {} {} := by",
                 c.goal_fact.lo, c.goal_fact.hi, c.goal_fact.must_zero, c.goal_fact.must_one
             );
+            let wrap_range_weaken = |derived: RangeFact, target: RangeFact, inner: String| -> String {
+                if derived == target {
+                    inner
+                } else {
+                    format!(
+                        "satisfiesRange_weaken (lo1 := {}) (hi1 := {}) (mz1 := {}) (mo1 := {}) ({inner}) (by decide) (by decide) (by decide) (by decide)",
+                        derived.lo, derived.hi, derived.must_zero, derived.must_one
+                    )
+                }
+            };
             for (si, step) in c.steps.iter().enumerate() {
                 let e_str = format_lean_range_expr(&c.exprs, step.expr_id as usize);
                 let f = step.fact;
                 let proof_term = match step.rule {
-                    RangeStepRule::Hyp { hyp_idx } => format!("h{hyp_idx}"),
+                    RangeStepRule::Hyp { hyp_idx } => {
+                        let hyp_fact = c.hyps[hyp_idx as usize].fact;
+                        if hyp_fact == f {
+                            format!("h{hyp_idx}")
+                        } else {
+                            format!(
+                                "satisfiesRange_weaken h{hyp_idx} (by decide) (by decide) (by decide) (by decide)"
+                            )
+                        }
+                    }
                     RangeStepRule::ConstVal => {
                         "⟨by decide, by decide, by decide, by decide⟩".to_string()
                     }
@@ -3775,27 +4264,133 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
                         lhs_step,
                         rhs_step,
                         align_bits,
-                    } => format!(
-                        "satisfiesRange_add s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) {align_bits} (by decide) (by decide) (by decide)"
-                    ),
-                    RangeStepRule::SubNoUnderflow { lhs_step, rhs_step } => format!(
-                        "satisfiesRange_sub s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide)"
-                    ),
-                    RangeStepRule::BitAndRule { lhs_step, rhs_step } => format!(
-                        "satisfiesRange_bitand s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
-                    ),
-                    RangeStepRule::BitOrRule { lhs_step, rhs_step } => format!(
-                        "satisfiesRange_bitor s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
-                    ),
-                    RangeStepRule::BitXorRule { lhs_step, rhs_step } => format!(
-                        "satisfiesRange_bitxor s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
-                    ),
-                    RangeStepRule::ShrConstRule { arg_step } => format!(
-                        "satisfiesRange_shr s{arg_step} (by decide) (by decide) (by decide) (by decide) (by decide)"
-                    ),
-                    RangeStepRule::ShlConstRule { arg_step } => format!(
-                        "satisfiesRange_shl s{arg_step} (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)"
-                    ),
+                    } => {
+                        let pl = c.steps[lhs_step as usize].fact;
+                        let pr = c.steps[rhs_step as usize].fact;
+                        let amask = if align_bits == 0 {
+                            0u64
+                        } else {
+                            (1u64 << (align_bits as u64)).wrapping_sub(1u64)
+                        };
+                        let derived = RangeFact {
+                            lo: pl.lo.wrapping_add(pr.lo),
+                            hi: pl.hi.wrapping_add(pr.hi),
+                            must_zero: amask,
+                            must_one: 0u64,
+                        };
+                        let inner = format!(
+                            "satisfiesRange_add s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) {align_bits} (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
+                    RangeStepRule::SubNoUnderflow { lhs_step, rhs_step } => {
+                        let pl = c.steps[lhs_step as usize].fact;
+                        let pr = c.steps[rhs_step as usize].fact;
+                        let derived = RangeFact {
+                            lo: pl.lo.wrapping_sub(pr.hi),
+                            hi: pl.hi.wrapping_sub(pr.lo),
+                            must_zero: 0u64,
+                            must_one: 0u64,
+                        };
+                        let inner = format!(
+                            "satisfiesRange_sub s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
+                    RangeStepRule::BitAndRule { lhs_step, rhs_step } => {
+                        let pl = c.steps[lhs_step as usize].fact;
+                        let pr = c.steps[rhs_step as usize].fact;
+                        let mz = pl.must_zero | pr.must_zero;
+                        let mo = pl.must_one & pr.must_one;
+                        let hi = pl.hi.min(pr.hi).min(!mz);
+                        let derived = RangeFact {
+                            lo: mo,
+                            hi,
+                            must_zero: mz,
+                            must_one: mo,
+                        };
+                        let inner = format!(
+                            "satisfiesRange_bitand s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
+                    RangeStepRule::BitOrRule { lhs_step, rhs_step } => {
+                        let pl = c.steps[lhs_step as usize].fact;
+                        let pr = c.steps[rhs_step as usize].fact;
+                        let mz = pl.must_zero & pr.must_zero;
+                        let mo = pl.must_one | pr.must_one;
+                        let lo = pl.lo.max(pr.lo).max(mo);
+                        let derived = RangeFact {
+                            lo,
+                            hi: !mz,
+                            must_zero: mz,
+                            must_one: mo,
+                        };
+                        let inner = format!(
+                            "satisfiesRange_bitor s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
+                    RangeStepRule::BitXorRule { lhs_step, rhs_step } => {
+                        let pl = c.steps[lhs_step as usize].fact;
+                        let pr = c.steps[rhs_step as usize].fact;
+                        let mz = (pl.must_zero & pr.must_zero) | (pl.must_one & pr.must_one);
+                        let mo = (pl.must_zero & pr.must_one) | (pl.must_one & pr.must_zero);
+                        let derived = RangeFact {
+                            lo: mo,
+                            hi: !mz,
+                            must_zero: mz,
+                            must_one: mo,
+                        };
+                        let inner = format!(
+                            "satisfiesRange_bitxor s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
+                    RangeStepRule::ShrConstRule { arg_step } => {
+                        let pa = c.steps[arg_step as usize].fact;
+                        let RangeExpr::ShrConst { shift, .. } = c.exprs[step.expr_id as usize]
+                        else {
+                            return Err(VcLiftError::Cert(VcCertError::RangeRuleMismatch));
+                        };
+                        let shr_upper = if shift == 0 {
+                            0u64
+                        } else {
+                            !(u64::MAX >> (shift as u64))
+                        };
+                        let derived = RangeFact {
+                            lo: pa.lo >> (shift as u64),
+                            hi: pa.hi >> (shift as u64),
+                            must_zero: (pa.must_zero >> (shift as u64)) | shr_upper,
+                            must_one: pa.must_one >> (shift as u64),
+                        };
+                        let inner = format!(
+                            "satisfiesRange_shr s{arg_step} (by decide) (by decide) (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
+                    RangeStepRule::ShlConstRule { arg_step } => {
+                        let pa = c.steps[arg_step as usize].fact;
+                        let RangeExpr::ShlConst { shift, .. } = c.exprs[step.expr_id as usize]
+                        else {
+                            return Err(VcLiftError::Cert(VcCertError::RangeRuleMismatch));
+                        };
+                        let shl_lower = if shift == 0 {
+                            0u64
+                        } else {
+                            (1u64 << (shift as u64)).wrapping_sub(1u64)
+                        };
+                        let derived = RangeFact {
+                            lo: pa.lo << (shift as u64),
+                            hi: pa.hi << (shift as u64),
+                            must_zero: (pa.must_zero << (shift as u64)) | shl_lower,
+                            must_one: pa.must_one << (shift as u64),
+                        };
+                        let inner = format!(
+                            "satisfiesRange_shl s{arg_step} (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)"
+                        );
+                        wrap_range_weaken(derived, f, inner)
+                    }
                 };
                 let _ = writeln!(
                     out,
@@ -3804,7 +4399,14 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
                 );
             }
             let last_idx = c.steps.len() - 1;
-            let _ = writeln!(out, "  exact s{last_idx}");
+            if c.steps[last_idx].fact == c.goal_fact {
+                let _ = writeln!(out, "  exact s{last_idx}");
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  exact satisfiesRange_weaken s{last_idx} (by decide) (by decide) (by decide) (by decide)"
+                );
+            }
         }
         OwnedVcProofCert::LiaFarkas(_)
         | OwnedVcProofCert::BvCongruence(_)
@@ -3817,7 +4419,8 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
     let _ = writeln!(out, "#print axioms NobleFastVcLifted.{theorem_name}");
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noble-fastvc-lean-lift/v1");
+    hasher.update(b"noble-fastvc-lean-lift/v2");
+    hasher.update(&cert_blake3);
     hasher.update(theorem_name.as_bytes());
     hasher.update(out.as_bytes());
     let digest = *hasher.finalize().as_bytes();
@@ -3825,6 +4428,7 @@ private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
     Ok(LiftedLeanProof {
         theorem_name: theorem_name.to_string(),
         lean_source: out,
+        cert_blake3,
         canonical_blake3: digest,
     })
 }
@@ -4195,9 +4799,12 @@ fn format_lean_fast_vc_cert(cert: &OwnedVcProofCert) -> Result<String, VcCertErr
 pub fn lift_vc_cert_against_noble_fast_vc_sound(
     theorem_name: &str,
     cert: &OwnedVcProofCert,
-) -> Result<LiftedLeanProof, VcCertError> {
-    let _receipt = cert.verify_with_verus_core()?;
-    let cert_term = format_lean_fast_vc_cert(cert)?;
+) -> Result<LiftedLeanProof, VcLiftError> {
+    validate_lean_theorem_name(theorem_name).map_err(VcLiftError::InvalidTheoremName)?;
+    let _receipt = cert.verify_with_verus_core().map_err(VcLiftError::Cert)?;
+    let cert_blake3 = compute_owned_vc_cert_digest(cert);
+    let cert_term = format_lean_fast_vc_cert(cert)
+        .map_err(|_| VcLiftError::UnsupportedCertForSoundLibrary)?;
     let mut out = String::new();
     let _ = writeln!(out, "import NobleFastVcSound");
     let _ = writeln!(out, "set_option autoImplicit false");
@@ -4218,7 +4825,8 @@ pub fn lift_vc_cert_against_noble_fast_vc_sound(
     let _ = writeln!(out, "#print axioms NobleFastVcLifted.{theorem_name}");
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noble-fastvc-lean-lift-sound/v2");
+    hasher.update(b"noble-fastvc-lean-lift-sound/v3");
+    hasher.update(&cert_blake3);
     hasher.update(theorem_name.as_bytes());
     hasher.update(out.as_bytes());
     let digest = *hasher.finalize().as_bytes();
@@ -4226,6 +4834,7 @@ pub fn lift_vc_cert_against_noble_fast_vc_sound(
     Ok(LiftedLeanProof {
         theorem_name: theorem_name.to_string(),
         lean_source: out,
+        cert_blake3,
         canonical_blake3: digest,
     })
 }
@@ -4233,12 +4842,13 @@ pub fn lift_vc_cert_against_noble_fast_vc_sound(
 /// Lift an entire digest-bound [`SynthesizedFastVcBundle`] into a single pure Lean 4.35 module
 /// referencing `NobleFastVcSound.checkFastVcBundle_sound`.
 ///
-/// Fail-closed: re-verifies `bundle.verify_integrity_and_verus()` BEFORE lifting so tampered
-/// digests or forged certificates are strictly rejected.
+/// Fail-closed: validates `theorem_name` AND re-verifies `bundle.verify_integrity_and_verus()`
+/// BEFORE lifting so injected identifiers, tampered digests, or forged certificates are strictly rejected.
 pub fn lift_fast_vc_bundle_to_lean4(
     theorem_name: &str,
     bundle: &SynthesizedFastVcBundle,
 ) -> Result<LiftedLeanProof, &'static str> {
+    validate_lean_theorem_name(theorem_name)?;
     let _receipts = bundle.verify_integrity_and_verus()?;
     let mut cert_terms = Vec::with_capacity(bundle.entries.len());
     for (_, cert) in &bundle.entries {
@@ -4267,7 +4877,7 @@ pub fn lift_fast_vc_bundle_to_lean4(
     let _ = writeln!(out, "#print axioms NobleFastVcLifted.{theorem_name}");
 
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"noble-fastvc-bundle-lean-lift/v2");
+    hasher.update(b"noble-fastvc-bundle-lean-lift/v3");
     hasher.update(&bundle.bundle_blake3);
     hasher.update(theorem_name.as_bytes());
     hasher.update(out.as_bytes());
@@ -4276,6 +4886,7 @@ pub fn lift_fast_vc_bundle_to_lean4(
     Ok(LiftedLeanProof {
         theorem_name: theorem_name.to_string(),
         lean_source: out,
+        cert_blake3: bundle.bundle_blake3,
         canonical_blake3: digest,
     })
 }

@@ -8,12 +8,13 @@ use noble_lower::vc_cert_solver::{
     build_bounded_loop_inv_induct_vc, build_crypto_bv_congruence_vc,
     build_noble_mem_zero_align_bitmask_vc, build_nssa_lia_vc_suite, build_resp_reply_cursor_cc_vc,
     build_signed_lia_farkas_vc, build_slice_copy_disjoint_frame_vc,
-    check_fastvc_release_admission, lift_fast_vc_bundle_to_lean4,
+    check_fastvc_release_admission, compute_owned_vc_cert_digest, lift_fast_vc_bundle_to_lean4,
     lift_vc_cert_against_noble_fast_vc_sound, lift_vc_cert_to_lean4, solve_bv_congruence,
     solve_congruence_closure, solve_farkas_lia, solve_interval_bitmask, solve_lia_farkas,
-    solve_loop_inv_induct, solve_slice_disjoint_frame, CcProblem, FarkasLiaProblem,
-    FastVcReplayEvidence, IntervalBitmaskProblem, LiftedLeanProof, LoopInvInductProblem,
-    OwnedVcProofCert, SynthesizedFastVcBundle, TripleKernelReplayWitness, VcSolveOutcome,
+    solve_loop_inv_induct, solve_slice_disjoint_frame, BoundLocalVcReceipt, CcProblem,
+    FarkasLiaProblem, FastVcReplayEvidence, IntervalBitmaskProblem, LiftedLeanProof,
+    LoopInvInductProblem, OwnedIntervalBitmaskCert, OwnedVcProofCert, SynthesizedFastVcBundle,
+    UntrustedLocalDiagnosticReplay, VcLiftError, VcSolveOutcome,
 };
 use noble_lower::vcgen_synth::{
     synthesize_and_prove_nssa_fastvc_bundle, FastVcFactorySliceConfig, VCGEN_FASTVC_FACTORY_SCHEMA,
@@ -481,11 +482,10 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
         panic!("expected Certified LIA");
     };
 
-    // Unlifted local check MUST NEVER promote to `spec_verified`!
-    assert!(
-        check_fastvc_release_admission(lia_receipt, &FastVcReplayEvidence::LocalUnreplayedOnly)
-            .is_err()
-    );
+    let lia_bound = BoundLocalVcReceipt::verify_cert(&lia_cert)
+        .expect("bind local Verus receipt to cert_blake3");
+    assert_eq!(lia_bound.receipt(), lia_receipt);
+    assert_eq!(lia_bound.cert_blake3(), &compute_owned_vc_cert_digest(&lia_cert));
 
     // Deterministic lifting
     let lift_a = lift_vc_cert_to_lean4("noble_mem_zero_write_bounds", &lia_cert)
@@ -493,49 +493,74 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
     let lift_b = lift_vc_cert_to_lean4("noble_mem_zero_write_bounds", &lia_cert)
         .expect("lift LIA deterministic");
     assert_eq!(lift_a, lift_b);
+    assert_eq!(lift_a.cert_blake3, *lia_bound.cert_blake3());
     assert_eq!(
         scan_lean_forbidden_tokens(lift_a.lean_source.as_bytes()),
         Ok(()),
         "lifted LIA Lean proof must contain zero sorry/admit/native_decide/bv_decide"
     );
 
-    // Replay witness rejects wrong nanoda stack size or incomplete kernel replay, and passes when valid.
-    assert!(
-        TripleKernelReplayWitness::from_verified_replay(&lift_a, 4_194_304, true, true).is_err()
-    );
-    assert!(
-        TripleKernelReplayWitness::from_verified_replay(
+    // Unlifted local check MUST NEVER promote to `spec_verified`!
+    assert_eq!(
+        check_fastvc_release_admission(
+            &lia_bound,
             &lift_a,
-            TripleKernelReplayWitness::REQUIRED_NANODA_STACK_BYTES,
-            false,
-            true,
-        )
-        .is_err()
+            &FastVcReplayEvidence::LocalUnreplayedOnly,
+        ),
+        Err("E_FASTVC_UNLIFTED_LOCAL_CHECK_CANNOT_PROMOTE_SPEC_VERIFIED")
     );
-    let witness = TripleKernelReplayWitness::from_verified_replay(
-        &lift_a,
-        TripleKernelReplayWitness::REQUIRED_NANODA_STACK_BYTES,
-        true,
-        true,
-    )
-    .expect("construct valid replay witness");
-    assert!(check_fastvc_release_admission(
-        lia_receipt,
-        &FastVcReplayEvidence::TripleKernelReplayed(witness),
-    )
-    .is_ok());
+
+    // Untrusted diagnostic replay in `noble-lower` ALWAYS sets release_admitted=false and
+    // independent_kernel_verified=false, binds strictly to `cert_blake3`/`lifted_blake3`,
+    // and can NEVER mint release admission (only `noble-pcc` can mint admission).
+    let diag_a = UntrustedLocalDiagnosticReplay::record_untrusted_diagnostic(&lift_a)
+        .expect("record non-authoritative local diagnostic replay");
+    assert!(!diag_a.release_admitted());
+    assert!(!diag_a.independent_kernel_verified());
+    assert_eq!(diag_a.cert_blake3(), lia_bound.cert_blake3());
+    assert_eq!(diag_a.lifted_blake3(), &lift_a.canonical_blake3);
+    assert_eq!(
+        check_fastvc_release_admission(
+            &lia_bound,
+            &lift_a,
+            &FastVcReplayEvidence::UntrustedLocalDiagnostic(diag_a.clone()),
+        ),
+        Err("E_FASTVC_NOBLE_LOWER_CANNOT_MINT_RELEASE_ADMISSION")
+    );
 
     let VcSolveOutcome::Certified { cert: cc_cert, .. } =
         solve_congruence_closure(&build_resp_reply_cursor_cc_vc())
     else {
         panic!("expected Certified CC");
     };
+    let cc_bound = BoundLocalVcReceipt::verify_cert(&cc_cert)
+        .expect("bind local CC Verus receipt");
     let lift_cc =
         lift_vc_cert_to_lean4("resp_reply_format_cursor_cc", &cc_cert).expect("lift CC to Lean 4");
     assert_eq!(
         scan_lean_forbidden_tokens(lift_cc.lean_source.as_bytes()),
         Ok(()),
         "lifted CC Lean proof must contain zero sorry/admit/native_decide/bv_decide"
+    );
+
+    // Cross-certificate receipt <-> lifted-proof binding mismatch MUST fail closed!
+    assert_eq!(
+        check_fastvc_release_admission(
+            &cc_bound,
+            &lift_a,
+            &FastVcReplayEvidence::UntrustedLocalDiagnostic(diag_a.clone()),
+        ),
+        Err("E_FASTVC_RECEIPT_CERT_BINDING_MISMATCH")
+    );
+    let diag_cc = UntrustedLocalDiagnosticReplay::record_untrusted_diagnostic(&lift_cc)
+        .expect("record CC diagnostic replay");
+    assert_eq!(
+        check_fastvc_release_admission(
+            &lia_bound,
+            &lift_a,
+            &FastVcReplayEvidence::UntrustedLocalDiagnostic(diag_cc),
+        ),
+        Err("E_FASTVC_REPLAY_LIFT_BINDING_MISMATCH")
     );
 
     // Lift IntervalBitmask VCs (`AddNoOverflow` + `ShlConst` + `Weaken`, plus `BitAnd` + `ShrConst`)!
@@ -1215,5 +1240,605 @@ fn simple_copy(buf.u8 %ro, buf.u8 %out, %len: i64) -> i64 {
     assert_eq!(
         lift_fast_vc_bundle_to_lean4("tampered_bundle_should_fail", &bundle),
         Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+}
+
+#[test]
+fn fastvc_p0_bundle_digest_binds_full_cert_contents_and_rules() {
+    // 1. IntervalBitmask: same-length replacement of `exprs`, `hyps`, and `steps` MUST change
+    //    `bundle_blake3` and be rejected by `verify_integrity_and_verus()`!
+    let VcSolveOutcome::Certified {
+        cert: OwnedVcProofCert::IntervalBitmask(ibm_cert),
+        ..
+    } = solve_interval_bitmask(&build_noble_mem_zero_align_bitmask_vc())
+    else {
+        panic!("expected Certified IntervalBitmask");
+    };
+    let (base_ibm_bundle, _) = SynthesizedFastVcBundle::build_verified(
+        "p0_ibm_digest".to_string(),
+        vec![("ibm".to_string(), OwnedVcProofCert::IntervalBitmask(ibm_cert.clone()))],
+    )
+    .expect("build valid IntervalBitmask bundle");
+
+    // 1a. Mutate `exprs` in-place (same length!)
+    let mut ibm_mut_expr = base_ibm_bundle.clone();
+    if let OwnedVcProofCert::IntervalBitmask(ref mut c) = ibm_mut_expr.entries[0].1 {
+        c.exprs[2] = RangeExpr::ShlConst { arg: 1, shift: 4 };
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&ibm_mut_expr.fn_name, &ibm_mut_expr.entries),
+        base_ibm_bundle.bundle_blake3,
+        "mutating IntervalBitmask exprs (same length) MUST change bundle_blake3"
+    );
+    assert_eq!(
+        ibm_mut_expr.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    // 1b. Mutate `hyps` in-place (same length!)
+    let mut ibm_mut_hyp = base_ibm_bundle.clone();
+    if let OwnedVcProofCert::IntervalBitmask(ref mut c) = ibm_mut_hyp.entries[0].1 {
+        c.hyps[0].fact.lo = 0x1_0008;
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&ibm_mut_hyp.fn_name, &ibm_mut_hyp.entries),
+        base_ibm_bundle.bundle_blake3,
+        "mutating IntervalBitmask hyps (same length) MUST change bundle_blake3"
+    );
+    assert_eq!(
+        ibm_mut_hyp.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    // 1c. Mutate `steps` in-place (same length!)
+    let mut ibm_mut_step = base_ibm_bundle.clone();
+    if let OwnedVcProofCert::IntervalBitmask(ref mut c) = ibm_mut_step.entries[0].1 {
+        c.steps[0].fact.hi = c.steps[0].fact.hi.saturating_add(8);
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&ibm_mut_step.fn_name, &ibm_mut_step.entries),
+        base_ibm_bundle.bundle_blake3,
+        "mutating IntervalBitmask steps (same length) MUST change bundle_blake3"
+    );
+    assert_eq!(
+        ibm_mut_step.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    // 2. CongruenceClosure: same-length replacement of `terms`, `hyp_eqs`, and `steps` MUST
+    //    change `bundle_blake3` and be rejected by `verify_integrity_and_verus()`!
+    let VcSolveOutcome::Certified {
+        cert: OwnedVcProofCert::CongruenceClosure(cc_cert),
+        ..
+    } = solve_congruence_closure(&build_resp_reply_cursor_cc_vc())
+    else {
+        panic!("expected Certified CongruenceClosure");
+    };
+    let (base_cc_bundle, _) = SynthesizedFastVcBundle::build_verified(
+        "p0_cc_digest".to_string(),
+        vec![("cc".to_string(), OwnedVcProofCert::CongruenceClosure(cc_cert.clone()))],
+    )
+    .expect("build valid CC bundle");
+
+    let mut cc_mut_term = base_cc_bundle.clone();
+    if let OwnedVcProofCert::CongruenceClosure(ref mut c) = cc_mut_term.entries[0].1 {
+        c.terms[4] = CcTerm::Binary {
+            op: CcBinOp::BitXor,
+            lhs: 1,
+            rhs: 3,
+        };
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&cc_mut_term.fn_name, &cc_mut_term.entries),
+        base_cc_bundle.bundle_blake3,
+        "mutating CongruenceClosure terms (same length) MUST change bundle_blake3"
+    );
+    assert_eq!(
+        cc_mut_term.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    let mut cc_mut_hyp = base_cc_bundle.clone();
+    if let OwnedVcProofCert::CongruenceClosure(ref mut c) = cc_mut_hyp.entries[0].1 {
+        c.hyp_eqs[0] = (0, 2);
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&cc_mut_hyp.fn_name, &cc_mut_hyp.entries),
+        base_cc_bundle.bundle_blake3,
+        "mutating CongruenceClosure hyp_eqs (same length) MUST change bundle_blake3"
+    );
+    assert_eq!(
+        cc_mut_hyp.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    let mut cc_mut_step = base_cc_bundle.clone();
+    if let OwnedVcProofCert::CongruenceClosure(ref mut c) = cc_mut_step.entries[0].1 {
+        c.steps[0].rule = if matches!(c.steps[0].rule, CcStepRule::Refl) {
+            CcStepRule::EvalConst
+        } else {
+            CcStepRule::Refl
+        };
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&cc_mut_step.fn_name, &cc_mut_step.entries),
+        base_cc_bundle.bundle_blake3,
+        "mutating CongruenceClosure steps (same length) MUST change bundle_blake3"
+    );
+    assert_eq!(
+        cc_mut_step.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    // 3. BvCongruence: mutating ONLY `st.rule` (preserving `expr_id` and `fact`) MUST change
+    //    `bundle_blake3` and be rejected by `verify_integrity_and_verus()`!
+    let VcSolveOutcome::Certified {
+        cert: OwnedVcProofCert::BvCongruence(bv_cert),
+        ..
+    } = solve_bv_congruence(&build_crypto_bv_congruence_vc())
+    else {
+        panic!("expected Certified BvCongruence");
+    };
+    let (base_bv_bundle, _) = SynthesizedFastVcBundle::build_verified(
+        "p0_bv_digest".to_string(),
+        vec![("bv".to_string(), OwnedVcProofCert::BvCongruence(bv_cert.clone()))],
+    )
+    .expect("build valid BvCongruence bundle");
+
+    let mut bv_mut_rule = base_bv_bundle.clone();
+    if let OwnedVcProofCert::BvCongruence(ref mut c) = bv_mut_rule.entries[0].1 {
+        let last = c.steps.last_mut().expect("non-empty steps");
+        last.rule = BvCongRule::ConstVal;
+    }
+    assert_ne!(
+        SynthesizedFastVcBundle::compute_digest(&bv_mut_rule.fn_name, &bv_mut_rule.entries),
+        base_bv_bundle.bundle_blake3,
+        "mutating BvCongruence step.rule MUST change bundle_blake3"
+    );
+    assert_eq!(
+        bv_mut_rule.verify_integrity_and_verus(),
+        Err("E_FASTVC_BUNDLE_DIGEST_MISMATCH")
+    );
+
+    // 4. FarkasLia: length-prefix boundary disambiguation (same concatenated elements,
+    //    different slice lengths) MUST produce distinct digests!
+    let VcSolveOutcome::Certified {
+        cert: OwnedVcProofCert::FarkasLia(lia_a),
+        ..
+    } = solve_farkas_lia(&build_nssa_lia_vc_suite()[0])
+    else {
+        panic!("expected Certified FarkasLia");
+    };
+    let mut lia_b = lia_a.clone();
+    let moved = lia_b.hyp_coeffs.pop().expect("non-empty hyp_coeffs");
+    lia_b.goal_coeffs.insert(0, moved);
+    assert_ne!(
+        compute_owned_vc_cert_digest(&OwnedVcProofCert::FarkasLia(lia_a)),
+        compute_owned_vc_cert_digest(&OwnedVcProofCert::FarkasLia(lia_b)),
+        "FarkasLia digest MUST length-prefix every slice to prevent boundary collisions"
+    );
+}
+
+#[test]
+fn fastvc_p1_standalone_interval_bitmask_weakened_steps_and_theorem_name_injection() {
+    // 1. Construct a Verus-valid `OwnedIntervalBitmaskCert` with weakened `Hyp`, weakened
+    //    `ConstVal`, weakened `ShlConstRule`, weakened `AddNoOverflow`, AND weakened final `goal_fact`!
+    let weakened_cert = OwnedVcProofCert::IntervalBitmask(OwnedIntervalBitmaskCert {
+        num_vars: 2,
+        exprs: vec![
+            RangeExpr::Var { var_idx: 0 },            // 0: base
+            RangeExpr::Var { var_idx: 1 },            // 1: idx
+            RangeExpr::Const { value: 16 },           // 2: 16
+            RangeExpr::ShlConst { arg: 1, shift: 3 }, // 3: idx << 3
+            RangeExpr::Add { lhs: 0, rhs: 3 },        // 4: base + (idx << 3)
+            RangeExpr::Add { lhs: 4, rhs: 2 },        // 5: (base + (idx << 3)) + 16
+        ],
+        hyps: vec![
+            RangeHyp {
+                var_idx: 0,
+                fact: RangeFact {
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    must_zero: 15, // 16-byte aligned
+                    must_one: 0,
+                },
+            },
+            RangeHyp {
+                var_idx: 1,
+                fact: RangeFact {
+                    lo: 0,
+                    hi: 63,
+                    must_zero: !63u64,
+                    must_one: 0,
+                },
+            },
+        ],
+        goal_expr_id: 5,
+        // Final goal weakened strictly beyond last step's fact!
+        goal_fact: RangeFact {
+            lo: 0x0800,
+            hi: 0x4000,
+            must_zero: 3, // weakened from 7
+            must_one: 0,
+        },
+        steps: vec![
+            // Weakened Hyp step (lo=0x1000..0x2000, mz=15 weakened to lo=0x1000..0x2000, mz=7)
+            RangeProofStep {
+                expr_id: 0,
+                fact: RangeFact {
+                    lo: 0x1000,
+                    hi: 0x2000,
+                    must_zero: 7,
+                    must_one: 0,
+                },
+                rule: RangeStepRule::Hyp { hyp_idx: 0 },
+            },
+            RangeProofStep {
+                expr_id: 1,
+                fact: RangeFact {
+                    lo: 0,
+                    hi: 63,
+                    must_zero: !63u64,
+                    must_one: 0,
+                },
+                rule: RangeStepRule::Hyp { hyp_idx: 1 },
+            },
+            // Weakened ConstVal step (exact 16 weakened to [8, 32], must_zero=7, must_one=0)
+            RangeProofStep {
+                expr_id: 2,
+                fact: RangeFact {
+                    lo: 8,
+                    hi: 32,
+                    must_zero: 7,
+                    must_one: 0,
+                },
+                rule: RangeStepRule::ConstVal,
+            },
+            // Weakened ShlConstRule step (derived [0, 504], mz=!504 weakened to [0, 512], mz=7)
+            RangeProofStep {
+                expr_id: 3,
+                fact: RangeFact {
+                    lo: 0,
+                    hi: 512,
+                    must_zero: 7,
+                    must_one: 0,
+                },
+                rule: RangeStepRule::ShlConstRule { arg_step: 1 },
+            },
+            // Weakened AddNoOverflow step (derived [0x1000, 0x2200] weakened to [0x0f00, 0x2400])
+            RangeProofStep {
+                expr_id: 4,
+                fact: RangeFact {
+                    lo: 0x0f00,
+                    hi: 0x2400,
+                    must_zero: 7,
+                    must_one: 0,
+                },
+                rule: RangeStepRule::AddNoOverflow {
+                    lhs_step: 0,
+                    rhs_step: 3,
+                    align_bits: 3,
+                },
+            },
+            // Weakened AddNoOverflow step (derived [0x0f08, 0x2420] weakened to [0x0e00, 0x3000])
+            RangeProofStep {
+                expr_id: 5,
+                fact: RangeFact {
+                    lo: 0x0e00,
+                    hi: 0x3000,
+                    must_zero: 7,
+                    must_one: 0,
+                },
+                rule: RangeStepRule::AddNoOverflow {
+                    lhs_step: 4,
+                    rhs_step: 2,
+                    align_bits: 3,
+                },
+            },
+        ],
+    });
+
+    // Must pass Verus-verified checker AND standalone Lean 4.35 lifter AND live Lean 4.35!
+    assert!(weakened_cert.verify_with_verus_core().is_ok());
+    let lifted_weak = lift_vc_cert_to_lean4("weakened_interval_bitmask_live", &weakened_cert)
+        .expect("standalone lifter must accept Verus-valid weakened IntervalBitmask steps");
+    assert_eq!(
+        scan_lean_forbidden_tokens(lifted_weak.lean_source.as_bytes()),
+        Ok(())
+    );
+
+    let lean_bin =
+        resolve_lean_bin().expect("pinned Lean 4.35 must be available for weakened step check");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "noble-fastvc-weakened-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+    let file_path = tmp_dir.join("weakened_interval_bitmask_live.lean");
+    std::fs::write(&file_path, &lifted_weak.lean_source).expect("write weakened lean file");
+    let out = Command::new(&lean_bin)
+        .arg(&file_path)
+        .output()
+        .expect("run Lean 4.35 on weakened IntervalBitmask proof");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "Lean 4.35 rejected standalone weakened IntervalBitmask proof:\nstdout:\n{stdout}\nstderr:\n{stderr}\nsource:\n{}",
+        lifted_weak.lean_source
+    );
+    assert!(
+        !stdout.contains("sorryAx")
+            && !stdout.contains("ofReduceBool")
+            && !stdout.contains("ofReduceNat"),
+        "weakened IntervalBitmask proof used forbidden axioms:\n{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    // 2. Theorem name injection / invalid identifiers MUST fail closed in ALL THREE lifters!
+    let (bundle, _) = SynthesizedFastVcBundle::build_verified(
+        "inj_test".to_string(),
+        vec![("weak".to_string(), weakened_cert.clone())],
+    )
+    .expect("build bundle");
+    let long_name = "a".repeat(129);
+    let injected_names = [
+        "foo : True := by sorry --",
+        "",
+        "1starts_with_digit",
+        "has-hyphen",
+        "has space",
+        "good\naxiom evil : False",
+        "theorem",
+        "sorry",
+        "axiom",
+        "_",
+        long_name.as_str(),
+    ];
+    for bad_name in injected_names {
+        assert!(
+            matches!(
+                lift_vc_cert_to_lean4(bad_name, &weakened_cert),
+                Err(VcLiftError::InvalidTheoremName(_))
+            ),
+            "lift_vc_cert_to_lean4 must reject injected/invalid theorem_name `{bad_name}`"
+        );
+        assert!(
+            matches!(
+                lift_vc_cert_against_noble_fast_vc_sound(bad_name, &weakened_cert),
+                Err(VcLiftError::InvalidTheoremName(_))
+            ),
+            "lift_vc_cert_against_noble_fast_vc_sound must reject `{bad_name}`"
+        );
+        assert!(
+            lift_fast_vc_bundle_to_lean4(bad_name, &bundle).is_err(),
+            "lift_fast_vc_bundle_to_lean4 must reject `{bad_name}`"
+        );
+    }
+}
+
+#[test]
+fn fastvc_p1_ast_driven_nssa_factory_tracks_bounds_offsets_and_rejects_invalid_mutations() {
+    // 1. Mutating concrete loop bound `%n` changes the synthesized `LoopInvInduct` + `LiaFarkas`
+    //    VCs and `bundle_blake3`, and exceeding buffer capacity fails closed!
+    let bounded_n8 = r#"
+@requires slice %ro base=0x10000000 len=16
+@requires slice %out base=0x20000000 len=16
+fn bounded_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c255 = const 255
+  %n = const 8
+  %byte = i64.and %val, %c255
+  for %i in 0..%n {
+    buf.store.u8 %out, %i, %byte
+  }
+  ret %n
+}
+"#;
+    let bounded_n12 = bounded_n8.replace("%n = const 8", "%n = const 12");
+    let bounded_n20_oob = bounded_n8.replace("%n = const 8", "%n = const 20");
+
+    let rep8 = synthesize_and_prove_nssa_fastvc_bundle(bounded_n8, None)
+        .expect("n=8 <= len=16 must succeed");
+    let rep12 = synthesize_and_prove_nssa_fastvc_bundle(&bounded_n12, None)
+        .expect("n=12 <= len=16 must succeed");
+    assert_ne!(
+        rep8.bundle().bundle_blake3,
+        rep12.bundle().bundle_blake3,
+        "mutating .nssa loop bound MUST change synthesized VC bundle_blake3"
+    );
+    // Confirm actual constant bounds 8 vs 12 are embedded in the LoopInvInduct certificates
+    let loop8_rhs = rep8
+        .bundle()
+        .entries
+        .iter()
+        .find_map(|(_, c)| match c {
+            OwnedVcProofCert::LoopInvInduct(l) => Some(l.inv_rhs.clone()),
+            _ => None,
+        })
+        .expect("loop cert in rep8");
+    let loop12_rhs = rep12
+        .bundle()
+        .entries
+        .iter()
+        .find_map(|(_, c)| match c {
+            OwnedVcProofCert::LoopInvInduct(l) => Some(l.inv_rhs.clone()),
+            _ => None,
+        })
+        .expect("loop cert in rep12");
+    assert!(loop8_rhs.contains(&8) && !loop8_rhs.contains(&12));
+    assert!(loop12_rhs.contains(&12) && !loop12_rhs.contains(&8));
+
+    let err_oob = synthesize_and_prove_nssa_fastvc_bundle(&bounded_n20_oob, None)
+        .expect_err("n=20 > len=16 MUST fail closed");
+    assert_eq!(err_oob.code, "E_SYNTH_LIA_COUNTEREXAMPLE");
+
+    // 2. Mutating `@requires slice` base/len and loop index offset changes the synthesized
+    //    `SliceDisjointFrame` + `LiaFarkas` VCs, and invalid offsets/overlaps fail closed!
+    let offset_ok_nssa = r#"
+@requires slice %ro base=0x10000000 len=64
+@requires slice %out base=0x20000000 len=64
+fn offset_fill(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c255 = const 255
+  %n = const 32
+  %off = const 4
+  %byte = i64.and %val, %c255
+  for %i in 0..%n {
+    %idx = i64.add %i, %off
+    buf.store.u8 %out, %idx, %byte
+  }
+  ret %n
+}
+"#;
+    let offset_reloc = offset_ok_nssa.replace("base=0x20000000", "base=0x30000000");
+    let offset_oob = offset_ok_nssa.replace("%off = const 4", "%off = const 40");
+    let slice_overlap = offset_ok_nssa.replace("base=0x20000000", "base=0x10000020");
+
+    let rep_off = synthesize_and_prove_nssa_fastvc_bundle(offset_ok_nssa, None)
+        .expect("32 + 4 <= 64 must succeed");
+    let rep_reloc = synthesize_and_prove_nssa_fastvc_bundle(&offset_reloc, None)
+        .expect("relocated disjoint slice must succeed");
+    assert_ne!(
+        rep_off.bundle().bundle_blake3,
+        rep_reloc.bundle().bundle_blake3,
+        "mutating @requires slice base MUST change synthesized VC bundle_blake3"
+    );
+    let has_reloc_base = rep_reloc.bundle().entries.iter().any(|(_, c)| match c {
+        OwnedVcProofCert::SliceDisjointFrame(s) => s.write_slice.base == 0x3000_0000,
+        _ => false,
+    });
+    assert!(has_reloc_base, "SliceDisjointFrame must embed actual parsed base 0x3000_0000");
+
+    let err_off_oob = synthesize_and_prove_nssa_fastvc_bundle(&offset_oob, None)
+        .expect_err("32 + 40 > 64 MUST fail closed");
+    assert_eq!(err_off_oob.code, "E_SYNTH_LIA_COUNTEREXAMPLE");
+
+    let err_overlap = synthesize_and_prove_nssa_fastvc_bundle(&slice_overlap, None)
+        .expect_err("overlapping @requires slices MUST fail closed");
+    assert_eq!(err_overlap.code, "E_SYNTH_SLICE_FRAME_FAILED");
+
+    // 3. No dummy `[0x2000_0000, +4096)` slice is fabricated when `slice_cfg == None` and no
+    //    `@requires slice` is declared!
+    let no_slice_decl = r#"
+@pre readable_const 0 8
+fn no_dummy_slice(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  for %i in 0..%len {
+    %b = buf.load.u8 %ro, %i
+    buf.store.u8 %out, %i, %b
+  }
+  ret %len
+}
+"#;
+    let rep_no_slice = synthesize_and_prove_nssa_fastvc_bundle(no_slice_decl, None)
+        .expect("symbolic slice copy without concrete slice geometry succeeds");
+    assert!(
+        !rep_no_slice
+            .bundle()
+            .entries
+            .iter()
+            .any(|(_, c)| matches!(c, OwnedVcProofCert::SliceDisjointFrame(_))),
+        "must NOT fabricate dummy SliceDisjointFrame when neither slice_cfg nor @requires slice is supplied"
+    );
+
+    // 4. Symbolic loop index mutation (`%i + 1` on `0..%len`) MUST fail closed!
+    let symbolic_oob_offset = r#"
+@pre readable_const 0 8
+fn sym_off_by_one(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c1 = const 1
+  for %i in 0..%len {
+    %idx = i64.add %i, %c1
+    %b = buf.load.u8 %ro, %i
+    buf.store.u8 %out, %idx, %b
+  }
+  ret %len
+}
+"#;
+    let err_sym = synthesize_and_prove_nssa_fastvc_bundle(symbolic_oob_offset, None)
+        .expect_err("symbolic i + 1 store under 0..len MUST fail closed");
+    assert_eq!(err_sym.code, "E_SYNTH_LIA_COUNTEREXAMPLE");
+
+    // 5. Unsupported constructs & unsound mutations MUST fail closed!
+    let branch_nssa = r#"
+@pre readable_const 0 8
+fn with_branch(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  if %val {
+    %c0 = const 0
+    buf.store.u8 %out, %c0, %c0
+  } else {
+    %c1 = const 1
+  }
+  ret %len
+}
+"#;
+    let err_branch = synthesize_and_prove_nssa_fastvc_bundle(branch_nssa, None)
+        .expect_err("unsupported `if` statement MUST fail closed");
+    assert_eq!(err_branch.code, "E_SYNTH_UNSUPPORTED_STMT");
+
+    let mutate_iter_nssa = r#"
+@pre readable_const 0 8
+fn mutates_iter(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c1 = const 1
+  for %i in 0..%len {
+    %i = i64.add %i, %c1
+  }
+  ret %len
+}
+"#;
+    let err_mut_iter = synthesize_and_prove_nssa_fastvc_bundle(mutate_iter_nssa, None)
+        .expect_err("mutating loop iterator MUST fail closed");
+    assert_eq!(err_mut_iter.code, "E_SYNTH_LOOP_MUTATES_BOUND_OR_ITER");
+
+    let unbounded_idx_nssa = r#"
+@pre readable_const 0 8
+fn unbounded_idx(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c0 = const 0
+  buf.store.u8 %out, %val, %c0
+  ret %len
+}
+"#;
+    let err_unbounded = synthesize_and_prove_nssa_fastvc_bundle(unbounded_idx_nssa, None)
+        .expect_err("unbounded variable memory index MUST fail closed");
+    assert_eq!(err_unbounded.code, "E_SYNTH_UNBOUNDED_MEM_INDEX");
+
+    // 6. Sound loop-invariant BvCongruence fixed point: toggling bit 0 inside a loop MUST NOT
+    //    unroll once and falsely claim bit 0 is fixed!
+    let toggle_bit0_nssa = r#"
+@pre readable_const 0 8
+fn toggle_bit0(buf.u8 %ro, buf.u8 %out, %len: i64, %val: i64) -> i64 {
+  %c1 = const 1
+  %c255 = const 255
+  %acc = const 1
+  for %r in 0..%len {
+    %acc = i64.xor %acc, %c1
+  }
+  %outb = i64.and %acc, %c255
+  for %i in 0..%len {
+    buf.store.u8 %out, %i, %outb
+  }
+  ret %len
+}
+"#;
+    let rep_toggle = synthesize_and_prove_nssa_fastvc_bundle(toggle_bit0_nssa, None)
+        .expect("toggle_bit0 loop invariant must synthesize soundly");
+    for (_, cert) in &rep_toggle.bundle().entries {
+        if let OwnedVcProofCert::BvCongruence(bv) = cert {
+            assert_eq!(
+                bv.goal_fact.mask & 1,
+                0,
+                "toggling bit 0 across arbitrary iterations MUST NOT claim bit 0 is fixed (no 1-iter unrolling!)"
+            );
+        }
+    }
+
+    // Live Lean 4.35 verification of all newly synthesized AST-driven bundles!
+    live_check_lifted_proofs_against_noble_fast_vc_sound(
+        "p1_ast_factory",
+        &[
+            rep8.lifted_lean(),
+            rep12.lifted_lean(),
+            rep_off.lifted_lean(),
+            rep_reloc.lifted_lean(),
+            rep_toggle.lifted_lean(),
+        ],
     );
 }
