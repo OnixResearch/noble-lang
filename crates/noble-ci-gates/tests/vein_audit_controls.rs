@@ -51,23 +51,49 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
+fn strict_tool_availability_required() -> bool {
+    env::var("NOBLE_REQUIRE_VEIN_TOOLS")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+        || env::var("CI")
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false)
+}
+
+/// Resolve an external tool binary via `env_var` or `PATH`.
+///
+/// Fail-closed behavior:
+/// - If `env_var` is explicitly set (non-empty) and points to a missing/non-file path, panics
+///   immediately rather than silently falling back or skipping.
+/// - If `NOBLE_REQUIRE_VEIN_TOOLS=1` or `CI=true` and the binary is absent, panics immediately.
+/// - Otherwise emits an explicit diagnostic on stderr naming the missing tool and env var.
 fn resolve_tool(env_var: &str, bin_name: &str) -> Option<PathBuf> {
     if let Ok(explicit) = env::var(env_var) {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
             let p = PathBuf::from(trimmed);
-            if p.is_file() {
-                return Some(p);
+            assert!(
+                p.is_file(),
+                "{env_var}=`{trimmed}` was explicitly configured but does not point to an executable file"
+            );
+            return Some(p);
+        }
+    }
+    if let Some(path_var) = env::var_os("PATH") {
+        for dir in env::split_paths(&path_var) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Some(cand);
             }
         }
     }
-    let path_var = env::var_os("PATH")?;
-    for dir in env::split_paths(&path_var) {
-        let cand = dir.join(bin_name);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
+    assert!(
+        !strict_tool_availability_required(),
+        "required tool `{bin_name}` not found in `{env_var}` or PATH while NOBLE_REQUIRE_VEIN_TOOLS/CI is enabled"
+    );
+    eprintln!(
+        "[vein_audit_controls] NOTICE: `{bin_name}` not found on PATH and `{env_var}` unset; set `{env_var}` or `NOBLE_REQUIRE_VEIN_TOOLS=1` to enforce fail-closed live execution"
+    );
     None
 }
 
@@ -190,12 +216,48 @@ fn lattice_vein_workflows_typecheck_evaluate_and_enforce_fail_closed_gates() {
     }
 
     assert!(
+        index_src.contains("mktemp -d"),
+        "workflows/noble-vein-proof-index.ncl must allocate scratch directory via mktemp -d"
+    );
+    assert!(
+        !index_src.contains("/tmp/vein-w6-index"),
+        "workflows/noble-vein-proof-index.ncl must not hardcode /tmp/vein-w6-index"
+    );
+    assert!(
+        !index_src.contains("DumpElab.lean") && !index_src.contains("\"LEAN_BIN\""),
+        "workflows/noble-vein-proof-index.ncl must not retain dead LEAN_BIN or unexecuted DumpElab.lean"
+    );
+    assert!(
         index_src.contains("trap 'rm -rf \"$SCRATCH_DIR\"' EXIT"),
         "workflows/noble-vein-proof-index.ncl must clean up isolated scratch directory"
     );
     assert!(
         index_src.contains("-name '*.olean'"),
         "workflows/noble-vein-proof-index.ncl must enforce zero stray .olean files"
+    );
+    assert!(
+        index_src.contains("missing_or_invalid_verified_fleet_index"),
+        "workflows/noble-vein-proof-index.ncl Stage 4 must verify verified-fleet-index.json exists and is valid JSON"
+    );
+    for required_audit_check in [
+        "semantic-drift.sarif",
+        "algo-equiv.json",
+        "schema-drift.json",
+        "rust-nickel-drift.json",
+        "nickel-seams.json",
+        "arch-audit.json",
+        "require_head_missing_semantic_drift_sarif",
+        "require_head_missing_rust_nickel_drift",
+        "GATE_FAIL:missing_or_invalid_arch_audit",
+    ] {
+        assert!(
+            audit_src.contains(required_audit_check),
+            "workflows/noble-vein-audit.ncl Stage 5 missing fail-closed check `{required_audit_check}`"
+        );
+    }
+    assert!(
+        !audit_src.contains("grep -Fq '\"drifted_groups\": 0'"),
+        "workflows/noble-vein-audit.ncl must not use whitespace-sensitive grep for schema-drift JSON"
     );
 
     if let Some(nickel) = resolve_tool("NICKEL_BIN", "nickel") {

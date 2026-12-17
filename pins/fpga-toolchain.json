@@ -108,7 +108,10 @@
     },
     "trellis_database": {
       "version": "trellis-database (ECP5 LFE5U-85F)",
-      "nix_store_prefix": "/nix/store/lgnv5k4789pidnpsw9pwsf9vv84k3066-trellis-database/"
+      "nix_store_prefix": "/nix/store/lgnv5k4789pidnpsw9pwsf9vv84k3066-trellis-database/",
+      "file_count": 705,
+      "merkle_format": "sorted_relpath_nul_file_blake3_lf",
+      "merkle_blake3": "0250a34d7640ad0ee789b89db82c9df785e724219ea76a9a89ce15fa6d5ed619"
     }
   }
 }

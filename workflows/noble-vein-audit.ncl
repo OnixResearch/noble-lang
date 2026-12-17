@@ -196,7 +196,8 @@ in
       # Stage 4: Native Lattice Merge collecting all four audit verdicts.
       shared.merge_config 4 ["semantic_drift", "schema_drift", "rust_nickel_drift", "arch_audit"],
 
-      # Stage 5: Fail-closed gate evaluator verifying all required stage tokens and zero schema drift.
+      # Stage 5: Fail-closed gate evaluator verifying all 4 stage tokens, whitespace-insensitive
+      # JSON validity of all 4 stage artifacts, zero schema drift, and `VEIN_REQUIRE_HEAD=1` compliance.
       run_stage 5 120 true m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
@@ -207,10 +208,83 @@ in
             *) echo "GATE_FAIL:missing=$tag"; exit 0 ;;
           esac
         done
-        if [ ! -s "$VEIN_AUDIT_OUT/schema-drift.json" ] || ! grep -Fq '"drifted_groups": 0' "$VEIN_AUDIT_OUT/schema-drift.json"; then
-          echo "GATE_FAIL:schema_drift_nonzero"
+
+        validate_json_file() {
+          f="$1"
+          if [ ! -s "$f" ]; then
+            return 1
+          fi
+          if command -v jq >/dev/null 2>&1; then
+            jq -e 'type == "object" or type == "array"' "$f" >/dev/null 2>&1
+          elif command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import json, sys; v = json.load(open(sys.argv[1], encoding="utf-8")); assert isinstance(v, (dict, list))' "$f" >/dev/null 2>&1
+          else
+            return 1
+          fi
+        }
+
+        check_zero_schema_drift() {
+          f="$1"
+          if [ ! -s "$f" ]; then
+            return 1
+          fi
+          if command -v jq >/dev/null 2>&1; then
+            jq -e '((.report.drifted_groups // .drifted_groups) | type == "number") and ((.report.drifted_groups // .drifted_groups) == 0)' "$f" >/dev/null 2>&1
+          elif command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1], encoding="utf-8")); rep = d.get("report", d); dg = rep.get("drifted_groups"); assert isinstance(dg, int) and dg == 0' "$f" >/dev/null 2>&1
+          else
+            return 1
+          fi
+        }
+
+        # Stage 0 artifact check (`semantic-drift.sarif` required under VEIN_REQUIRE_HEAD=1, else `algo-equiv.json` allowed)
+        if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+          if ! validate_json_file "$VEIN_AUDIT_OUT/semantic-drift.sarif"; then
+            echo "GATE_FAIL:require_head_missing_semantic_drift_sarif"
+            exit 0
+          fi
+        else
+          if ! validate_json_file "$VEIN_AUDIT_OUT/semantic-drift.sarif" && ! validate_json_file "$VEIN_AUDIT_OUT/algo-equiv.json"; then
+            echo "GATE_FAIL:missing_or_invalid_stage0_artifact"
+            exit 0
+          fi
+        fi
+
+        # Stage 1 artifact check (`schema-drift.json` valid JSON with drifted_groups == 0; plus 5-SDK under VEIN_REQUIRE_HEAD=1)
+        if ! check_zero_schema_drift "$VEIN_AUDIT_OUT/schema-drift.json"; then
+          echo "GATE_FAIL:schema_drift_nonzero_or_invalid_json"
           exit 0
         fi
+        if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+          if ! validate_json_file "$VEIN_AUDIT_OUT/schema-drift-5sdk.json"; then
+            echo "GATE_FAIL:require_head_missing_schema_drift_5sdk"
+            exit 0
+          fi
+          if [ "${VEIN_FAIL_ON_SDK_DRIFT:-0}" = "1" ] && ! check_zero_schema_drift "$VEIN_AUDIT_OUT/schema-drift-5sdk.json"; then
+            echo "GATE_FAIL:sdk_schema_drift_nonzero"
+            exit 0
+          fi
+        fi
+
+        # Stage 2 artifact check (`rust-nickel-drift.json` required under VEIN_REQUIRE_HEAD=1, else `nickel-seams.json` allowed)
+        if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+          if ! validate_json_file "$VEIN_AUDIT_OUT/rust-nickel-drift.json"; then
+            echo "GATE_FAIL:require_head_missing_rust_nickel_drift"
+            exit 0
+          fi
+        else
+          if ! validate_json_file "$VEIN_AUDIT_OUT/rust-nickel-drift.json" && ! validate_json_file "$VEIN_AUDIT_OUT/nickel-seams.json"; then
+            echo "GATE_FAIL:missing_or_invalid_stage2_artifact"
+            exit 0
+          fi
+        fi
+
+        # Stage 3 artifact check (`arch-audit.json` valid JSON)
+        if ! validate_json_file "$VEIN_AUDIT_OUT/arch-audit.json"; then
+          echo "GATE_FAIL:missing_or_invalid_arch_audit"
+          exit 0
+        fi
+
         echo "GATE_PASS"
       "%,
 

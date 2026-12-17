@@ -191,11 +191,74 @@ pub struct LiftedLeanProof {
     pub canonical_blake3: [u8; 32],
 }
 
+/// Private-constructor witness attesting that a lifted Lean 4.35 VC proof module passed
+/// independent triple-kernel replay (`lean 4.35 + nanoda_bin 8 MiB + con-ron --verified
+/// + leanchecker-paranoid --fresh`). Zero `Deserialize`, zero `Default`, zero public fields
+/// (Invariant #16: Make Invalid States Unrepresentable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TripleKernelReplayWitness {
+    lifted_blake3: [u8; 32],
+    theorem_name: String,
+    nanoda_stack_bytes: u64,
+    _sealed: (),
+}
+
+impl TripleKernelReplayWitness {
+    pub const REQUIRED_NANODA_STACK_BYTES: u64 = 8_388_608;
+
+    /// Construct a replay witness ONLY from a concrete [`LiftedLeanProof`] and verified
+    /// independent kernel replay parameters (non-empty theorem, non-zero digest, strict 8 MiB
+    /// `nanoda_bin` stack, `con-ron --verified`, and `leanchecker-paranoid --fresh`).
+    pub fn from_verified_replay(
+        lifted: &LiftedLeanProof,
+        nanoda_stack_bytes: u64,
+        con_ron_verified: bool,
+        leanchecker_paranoid_fresh: bool,
+    ) -> Result<Self, &'static str> {
+        if lifted.theorem_name.is_empty() || lifted.canonical_blake3 == [0u8; 32] {
+            return Err("E_FASTVC_INVALID_LIFTED_PROOF");
+        }
+        if nanoda_stack_bytes != Self::REQUIRED_NANODA_STACK_BYTES {
+            return Err("E_FASTVC_NANODA_STACK_MISMATCH");
+        }
+        if !con_ron_verified || !leanchecker_paranoid_fresh {
+            return Err("E_FASTVC_TRIPLE_KERNEL_REPLAY_INCOMPLETE");
+        }
+        Ok(Self {
+            lifted_blake3: lifted.canonical_blake3,
+            theorem_name: lifted.theorem_name.clone(),
+            nanoda_stack_bytes,
+            _sealed: (),
+        })
+    }
+
+    pub fn lifted_blake3(&self) -> &[u8; 32] {
+        &self.lifted_blake3
+    }
+
+    pub fn theorem_name(&self) -> &str {
+        &self.theorem_name
+    }
+
+    pub const fn nanoda_stack_bytes(&self) -> u64 {
+        self.nanoda_stack_bytes
+    }
+}
+
+/// Closed admission evidence enum replacing raw `bool` in [`check_fastvc_release_admission`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FastVcReplayEvidence {
+    /// Local `vc_cert_checker_core` check only — NEVER admitted for release / `spec_verified`.
+    LocalUnreplayedOnly,
+    /// Lifted Lean 4.35 proof replayed through all independent kernels.
+    TripleKernelReplayed(TripleKernelReplayWitness),
+}
+
 /// Honest release-admission gate enforcing `r[FASTVC-LIFT-01]`:
 /// an unlifted local `vc_cert_checker_core` check can NEVER promote to `spec_verified`.
 pub fn check_fastvc_release_admission(
     local_receipt: LocalVcCheckReceipt,
-    lifted_triple_kernel_replayed: bool,
+    replay_evidence: &FastVcReplayEvidence,
 ) -> Result<(), &'static str> {
     if local_vc_receipt_permits_spec_verified(local_receipt) {
         return Err("E_FASTVC_INVARIANT_VIOLATION: local receipt claimed spec_verified");
@@ -203,10 +266,20 @@ pub fn check_fastvc_release_admission(
     if local_receipt.admitted_for_release || local_receipt.spec_verified {
         return Err("E_FASTVC_LOCAL_RECEIPT_FORGED");
     }
-    if !lifted_triple_kernel_replayed {
-        return Err("E_FASTVC_UNLIFTED_LOCAL_CHECK_CANNOT_PROMOTE_SPEC_VERIFIED");
+    match replay_evidence {
+        FastVcReplayEvidence::LocalUnreplayedOnly => {
+            Err("E_FASTVC_UNLIFTED_LOCAL_CHECK_CANNOT_PROMOTE_SPEC_VERIFIED")
+        }
+        FastVcReplayEvidence::TripleKernelReplayed(witness) => {
+            if witness.nanoda_stack_bytes() != TripleKernelReplayWitness::REQUIRED_NANODA_STACK_BYTES
+                || witness.theorem_name().is_empty()
+                || witness.lifted_blake3() == &[0u8; 32]
+            {
+                return Err("E_FASTVC_INVALID_REPLAY_WITNESS");
+            }
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 // ============================================================================
@@ -1993,10 +2066,284 @@ pub fn lift_vc_cert_to_lean4(
             let _ = writeln!(out, "  exact s{last_idx}");
         }
         OwnedVcProofCert::IntervalBitmask(c) => {
-            let _ = writeln!(
-                out,
-                "def satisfiesRange (v lo hi mz mo : UInt64) : Prop :=\n  lo.toNat ≤ v.toNat ∧ v.toNat ≤ hi.toNat ∧ (v &&& mz) = 0 ∧ (v &&& mo) = mo"
-            );
+            const INTERVAL_BITMASK_PRELUDE: &str = r#"def satisfiesRange (v lo hi mz mo : UInt64) : Prop :=
+  lo.toNat ≤ v.toNat ∧ v.toNat ≤ hi.toNat ∧ (v &&& mz) = 0 ∧ (v &&& mo) = mo
+
+private theorem ui64_eq_of_toNat {a b : UInt64} (h : a.toNat = b.toNat) : a = b :=
+  UInt64.eq_of_toBitVec_eq (BitVec.eq_of_toNat_eq h)
+
+private theorem ui64_eq_of_testBit {a b : UInt64}
+    (h : ∀ i : Nat, i < 64 → a.toNat.testBit i = b.toNat.testBit i) : a = b := by
+  apply ui64_eq_of_toNat
+  apply Nat.eq_of_testBit_eq
+  intro i
+  by_cases hi : i < 64
+  · exact h i hi
+  · have ha : a.toNat < 2 ^ 64 := a.toNat_lt_size
+    have hb : b.toNat < 2 ^ 64 := b.toNat_lt_size
+    rw [Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le ha (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 64 ≤ i))),
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hb (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 64 ≤ i)))]
+
+private theorem ui64_testBit_not (x : UInt64) {i : Nat} (hi : i < 64) :
+    (~~~x).toNat.testBit i = !(x.toNat.testBit i) := by
+  have h1 : (~~~x).toBitVec[i]'hi = !(x.toBitVec[i]'hi) := by
+    simp [UInt64.toBitVec_not]
+  simpa [BitVec.getElem_eq_testBit_toNat] using h1
+
+private theorem bv_and_zero_imp_le_not {v mz : UInt64} (h : (v &&& mz) = 0) :
+    v.toNat ≤ (~~~mz).toNat := by
+  have hv : v = v &&& ~~~mz := by
+    apply ui64_eq_of_testBit
+    intro i hi
+    have h0 := congrArg (fun x : UInt64 => x.toNat.testBit i) h
+    simp only [UInt64.toNat_and, UInt64.toNat_zero, Nat.testBit_and, Nat.zero_testBit] at h0 ⊢
+    rw [ui64_testBit_not mz hi]
+    cases hv' : v.toNat.testBit i <;> cases hm' : mz.toNat.testBit i <;> simp_all
+  rw [hv]
+  exact Nat.and_le_right
+
+private theorem bv_and_eq_imp_le {v mo : UInt64} (h : (v &&& mo) = mo) :
+    mo.toNat ≤ v.toNat := by
+  have hnat : (v &&& mo).toNat = mo.toNat := congrArg UInt64.toNat h
+  rw [← hnat]
+  exact Nat.and_le_left
+
+private theorem satisfiesRange_weaken {v lo1 hi1 mz1 mo1 lo2 hi2 mz2 mo2 : UInt64}
+    (h : satisfiesRange v lo1 hi1 mz1 mo1)
+    (hlo : lo2.toNat ≤ lo1.toNat) (hhi : hi1.toNat ≤ hi2.toNat)
+    (hmz : (mz2 &&& mz1) = mz2) (hmo : (mo2 &&& mo1) = mo2)
+    : satisfiesRange v lo2 hi2 mz2 mo2 := by
+  rcases h with ⟨h1, h2, h3, h4⟩
+  refine ⟨Nat.le_trans hlo h1, Nat.le_trans h2 hhi, ?_, ?_⟩
+  · apply ui64_eq_of_testBit
+    intro i _
+    have hb3 := congrArg (fun x : UInt64 => x.toNat.testBit i) h3
+    have hbmz := congrArg (fun x : UInt64 => x.toNat.testBit i) hmz
+    simp only [UInt64.toNat_and, UInt64.toNat_zero, Nat.testBit_and, Nat.zero_testBit] at hb3 hbmz ⊢
+    cases hv' : v.toNat.testBit i <;> cases h1' : mz1.toNat.testBit i <;> cases h2' : mz2.toNat.testBit i <;> simp_all
+  · apply ui64_eq_of_testBit
+    intro i _
+    have hb4 := congrArg (fun x : UInt64 => x.toNat.testBit i) h4
+    have hbmo := congrArg (fun x : UInt64 => x.toNat.testBit i) hmo
+    simp only [UInt64.toNat_and, Nat.testBit_and] at hb4 hbmo ⊢
+    cases hv' : v.toNat.testBit i <;> cases h1' : mo1.toNat.testBit i <;> cases h2' : mo2.toNat.testBit i <;> simp_all
+
+private theorem satisfiesRange_add {a b lo1 hi1 mz1 mo1 lo2 hi2 mz2 mo2 lo hi amask : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hb : satisfiesRange b lo2 hi2 mz2 mo2)
+    (hlo : lo.toNat = lo1.toNat + lo2.toNat)
+    (hhi : hi.toNat = hi1.toNat + hi2.toNat)
+    (hnoovf : hi1.toNat + hi2.toNat < UInt64.size)
+    (k : Nat) (hmask : amask.toNat = 2 ^ k - 1)
+    (hmza : (amask &&& mz1) = amask) (hmzb : (amask &&& mz2) = amask)
+    : satisfiesRange (a + b) lo hi amask 0 := by
+  have ha_w := satisfiesRange_weaken (mo2 := 0) ha (Nat.le_refl _) (Nat.le_refl _) hmza (by apply ui64_eq_of_toNat; simp)
+  have hb_w := satisfiesRange_weaken (mo2 := 0) hb (Nat.le_refl _) (Nat.le_refl _) hmzb (by apply ui64_eq_of_toNat; simp)
+  rcases ha_w with ⟨ha1, ha2, ha_am, _⟩
+  rcases hb_w with ⟨hb1, hb2, hb_am, _⟩
+  have hsum_lt : a.toNat + b.toNat < UInt64.size := by omega
+  have hsum : (a + b).toNat = a.toNat + b.toNat := by
+    rw [UInt64.toNat_add, Nat.mod_eq_of_lt hsum_lt]
+  refine ⟨by omega, by omega, ?_, by apply ui64_eq_of_toNat; simp⟩
+  apply ui64_eq_of_toNat
+  have ha_mod : a.toNat % 2 ^ k = 0 := by
+    have h0 : (a &&& amask).toNat = 0 := congrArg UInt64.toNat ha_am
+    rw [UInt64.toNat_and, hmask, Nat.and_two_pow_sub_one_eq_mod] at h0
+    exact h0
+  have hb_mod : b.toNat % 2 ^ k = 0 := by
+    have h0 : (b &&& amask).toNat = 0 := congrArg UInt64.toNat hb_am
+    rw [UInt64.toNat_and, hmask, Nat.and_two_pow_sub_one_eq_mod] at h0
+    exact h0
+  rw [UInt64.toNat_and, hmask, Nat.and_two_pow_sub_one_eq_mod, hsum, Nat.add_mod, ha_mod, hb_mod]
+  simp
+
+private theorem satisfiesRange_sub {a b lo1 hi1 mz1 mo1 lo2 hi2 mz2 mo2 lo hi : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hb : satisfiesRange b lo2 hi2 mz2 mo2)
+    (hnound : hi2.toNat ≤ lo1.toNat)
+    (hlo : lo.toNat = lo1.toNat - hi2.toNat)
+    (hhi : hi.toNat = hi1.toNat - lo2.toNat)
+    : satisfiesRange (a - b) lo hi 0 0 := by
+  rcases ha with ⟨ha1, ha2, _, _⟩
+  rcases hb with ⟨hb1, hb2, _, _⟩
+  have hle : b ≤ a := UInt64.le_iff_toNat_le.mpr (by omega)
+  have hsub : (a - b).toNat = a.toNat - b.toNat := UInt64.toNat_sub_of_le a b hle
+  refine ⟨by omega, by omega, by apply ui64_eq_of_toNat; simp, by apply ui64_eq_of_toNat; simp⟩
+
+private theorem satisfiesRange_bitand {a b lo1 hi1 mz1 mo1 lo2 hi2 mz2 mo2 lo hi mz mo : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hb : satisfiesRange b lo2 hi2 mz2 mo2)
+    (hmz : mz = (mz1 ||| mz2)) (hmo : mo = (mo1 &&& mo2))
+    (hlo : lo.toNat ≤ mo.toNat)
+    (hhi1 : hi1.toNat ≤ hi.toNat ∨ hi2.toNat ≤ hi.toNat ∨ (~~~mz).toNat ≤ hi.toNat)
+    : satisfiesRange (a &&& b) lo hi mz mo := by
+  rcases ha with ⟨_, ha2, ha3, ha4⟩
+  rcases hb with ⟨_, hb2, hb3, hb4⟩
+  have hmz_ok : ((a &&& b) &&& mz) = 0 := by
+    subst hmz
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba := congrArg (fun x : UInt64 => x.toNat.testBit i) ha3
+    have hbb := congrArg (fun x : UInt64 => x.toNat.testBit i) hb3
+    simp only [UInt64.toNat_and, UInt64.toNat_or, UInt64.toNat_zero, Nat.testBit_and, Nat.testBit_or, Nat.zero_testBit] at hba hbb ⊢
+    cases ha' : a.toNat.testBit i <;> cases hb' : b.toNat.testBit i <;> cases hm1 : mz1.toNat.testBit i <;> cases hm2 : mz2.toNat.testBit i <;> simp_all
+  have hmo_ok : ((a &&& b) &&& mo) = mo := by
+    subst hmo
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba := congrArg (fun x : UInt64 => x.toNat.testBit i) ha4
+    have hbb := congrArg (fun x : UInt64 => x.toNat.testBit i) hb4
+    simp only [UInt64.toNat_and, Nat.testBit_and] at hba hbb ⊢
+    cases ha' : a.toNat.testBit i <;> cases hb' : b.toNat.testBit i <;> cases hm1 : mo1.toNat.testBit i <;> cases hm2 : mo2.toNat.testBit i <;> simp_all
+  refine ⟨Nat.le_trans hlo (bv_and_eq_imp_le hmo_ok), ?_, hmz_ok, hmo_ok⟩
+  rcases hhi1 with h | h | h
+  · exact Nat.le_trans Nat.and_le_left (Nat.le_trans ha2 h)
+  · exact Nat.le_trans Nat.and_le_right (Nat.le_trans hb2 h)
+  · exact Nat.le_trans (bv_and_zero_imp_le_not hmz_ok) h
+
+private theorem satisfiesRange_bitor {a b lo1 hi1 mz1 mo1 lo2 hi2 mz2 mo2 lo hi mz mo : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hb : satisfiesRange b lo2 hi2 mz2 mo2)
+    (hmz : mz = (mz1 &&& mz2)) (hmo : mo = (mo1 ||| mo2))
+    (hlo : lo.toNat ≤ lo1.toNat ∨ lo.toNat ≤ lo2.toNat ∨ lo.toNat ≤ mo.toNat)
+    (hhi : (~~~mz).toNat ≤ hi.toNat)
+    : satisfiesRange (a ||| b) lo hi mz mo := by
+  rcases ha with ⟨ha1, _, ha3, ha4⟩
+  rcases hb with ⟨hb1, _, hb3, hb4⟩
+  have hmz_ok : ((a ||| b) &&& mz) = 0 := by
+    subst hmz
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba := congrArg (fun x : UInt64 => x.toNat.testBit i) ha3
+    have hbb := congrArg (fun x : UInt64 => x.toNat.testBit i) hb3
+    simp only [UInt64.toNat_and, UInt64.toNat_or, UInt64.toNat_zero, Nat.testBit_and, Nat.testBit_or, Nat.zero_testBit] at hba hbb ⊢
+    cases ha' : a.toNat.testBit i <;> cases hb' : b.toNat.testBit i <;> cases hm1 : mz1.toNat.testBit i <;> cases hm2 : mz2.toNat.testBit i <;> simp_all
+  have hmo_ok : ((a ||| b) &&& mo) = mo := by
+    subst hmo
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba := congrArg (fun x : UInt64 => x.toNat.testBit i) ha4
+    have hbb := congrArg (fun x : UInt64 => x.toNat.testBit i) hb4
+    simp only [UInt64.toNat_and, UInt64.toNat_or, Nat.testBit_and, Nat.testBit_or] at hba hbb ⊢
+    cases ha' : a.toNat.testBit i <;> cases hb' : b.toNat.testBit i <;> cases hm1 : mo1.toNat.testBit i <;> cases hm2 : mo2.toNat.testBit i <;> simp_all
+  refine ⟨?_, Nat.le_trans (bv_and_zero_imp_le_not hmz_ok) hhi, hmz_ok, hmo_ok⟩
+  rcases hlo with h | h | h
+  · exact Nat.le_trans h (Nat.le_trans ha1 Nat.left_le_or)
+  · exact Nat.le_trans h (Nat.le_trans hb1 Nat.right_le_or)
+  · exact Nat.le_trans h (bv_and_eq_imp_le hmo_ok)
+
+private theorem satisfiesRange_bitxor {a b lo1 hi1 mz1 mo1 lo2 hi2 mz2 mo2 lo hi mz mo : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hb : satisfiesRange b lo2 hi2 mz2 mo2)
+    (hmz : mz = ((mz1 &&& mz2) ||| (mo1 &&& mo2)))
+    (hmo : mo = ((mz1 &&& mo2) ||| (mo1 &&& mz2)))
+    (hlo : lo.toNat ≤ mo.toNat) (hhi : (~~~mz).toNat ≤ hi.toNat)
+    : satisfiesRange (a ^^^ b) lo hi mz mo := by
+  rcases ha with ⟨_, _, ha3, ha4⟩
+  rcases hb with ⟨_, _, hb3, hb4⟩
+  have hmz_ok : ((a ^^^ b) &&& mz) = 0 := by
+    subst hmz
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba3 := congrArg (fun x : UInt64 => x.toNat.testBit i) ha3
+    have hbb3 := congrArg (fun x : UInt64 => x.toNat.testBit i) hb3
+    have hba4 := congrArg (fun x : UInt64 => x.toNat.testBit i) ha4
+    have hbb4 := congrArg (fun x : UInt64 => x.toNat.testBit i) hb4
+    simp only [UInt64.toNat_and, UInt64.toNat_or, UInt64.toNat_xor, UInt64.toNat_zero,
+      Nat.testBit_and, Nat.testBit_or, Nat.testBit_xor, Nat.zero_testBit] at hba3 hbb3 hba4 hbb4 ⊢
+    cases ha' : a.toNat.testBit i <;> cases hb' : b.toNat.testBit i <;> cases hm1 : mz1.toNat.testBit i <;> cases hm2 : mz2.toNat.testBit i <;> cases ho1 : mo1.toNat.testBit i <;> cases ho2 : mo2.toNat.testBit i <;> simp_all
+  have hmo_ok : ((a ^^^ b) &&& mo) = mo := by
+    subst hmo
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba3 := congrArg (fun x : UInt64 => x.toNat.testBit i) ha3
+    have hbb3 := congrArg (fun x : UInt64 => x.toNat.testBit i) hb3
+    have hba4 := congrArg (fun x : UInt64 => x.toNat.testBit i) ha4
+    have hbb4 := congrArg (fun x : UInt64 => x.toNat.testBit i) hb4
+    simp only [UInt64.toNat_and, UInt64.toNat_or, UInt64.toNat_xor, UInt64.toNat_zero,
+      Nat.testBit_and, Nat.testBit_or, Nat.testBit_xor, Nat.zero_testBit] at hba3 hbb3 hba4 hbb4 ⊢
+    cases ha' : a.toNat.testBit i <;> cases hb' : b.toNat.testBit i <;> cases hm1 : mz1.toNat.testBit i <;> cases hm2 : mz2.toNat.testBit i <;> cases ho1 : mo1.toNat.testBit i <;> cases ho2 : mo2.toNat.testBit i <;> simp_all
+  exact ⟨Nat.le_trans hlo (bv_and_eq_imp_le hmo_ok),
+         Nat.le_trans (bv_and_zero_imp_le_not hmz_ok) hhi, hmz_ok, hmo_ok⟩
+
+private theorem satisfiesRange_shr {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hs : s.toNat < 64)
+    (hlo : lo.toNat = lo1.toNat / 2 ^ s.toNat) (hhi : hi.toNat = hi1.toNat / 2 ^ s.toNat)
+    (hmz : ((mz &&& ~~~(mz1 >>> s)) <<< s) = 0)
+    (hmo : mo = (mo1 >>> s))
+    : satisfiesRange (a >>> s) lo hi mz mo := by
+  rcases ha with ⟨ha1, ha2, ha3, ha4⟩
+  have hsm : s.toNat % 64 = s.toNat := Nat.mod_eq_of_lt hs
+  have hshr_nat : (a >>> s).toNat = a.toNat / 2 ^ s.toNat := by
+    rw [UInt64.toNat_shiftRight, hsm, Nat.shiftRight_eq_div_pow]
+  refine ⟨by rw [hlo, hshr_nat]; exact Nat.div_le_div_right ha1,
+          by rw [hhi, hshr_nat]; exact Nat.div_le_div_right ha2, ?_, ?_⟩
+  · apply ui64_eq_of_testBit
+    intro i hi'
+    simp only [UInt64.toNat_and, UInt64.toNat_shiftRight, UInt64.toNat_zero,
+      Nat.testBit_and, Nat.testBit_shiftRight, Nat.zero_testBit, hsm]
+    by_cases hlt : i + s.toNat < 64
+    · have hba := congrArg (fun x : UInt64 => x.toNat.testBit (i + s.toNat)) ha3
+      have hbm := congrArg (fun x : UInt64 => x.toNat.testBit (i + s.toNat)) hmz
+      simp only [UInt64.toNat_and, UInt64.toNat_shiftLeft, UInt64.toNat_zero, Nat.testBit_and,
+        Nat.zero_testBit, hsm, Nat.testBit_mod_two_pow, hlt, decide_true, Bool.true_and,
+        Nat.testBit_shiftLeft] at hba hbm
+      have hge : s.toNat ≤ i + s.toNat := Nat.le_add_left _ _
+      have hsub : i + s.toNat - s.toNat = i := Nat.add_sub_cancel i s.toNat
+      simp only [hge, decide_true, Bool.true_and, hsub] at hbm
+      rw [ui64_testBit_not (mz1 >>> s) hi', UInt64.toNat_shiftRight, hsm, Nat.testBit_shiftRight, Nat.add_comm s.toNat i] at hbm
+      rw [Nat.add_comm s.toNat i]
+      cases h1 : a.toNat.testBit (i + s.toNat) <;> cases h2 : mz1.toNat.testBit (i + s.toNat) <;> cases h3 : mz.toNat.testBit i <;> simp_all
+    · have ha_f : a.toNat.testBit (s.toNat + i) = false :=
+        Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le a.toNat_lt_size (Nat.pow_le_pow_right (by decide : 0 < 2) (by omega : 64 ≤ s.toNat + i)))
+      simp [ha_f]
+  · subst hmo
+    apply ui64_eq_of_testBit
+    intro i _
+    have hba := congrArg (fun x : UInt64 => x.toNat.testBit (s.toNat + i)) ha4
+    simp only [UInt64.toNat_and, UInt64.toNat_shiftRight, Nat.testBit_and, Nat.testBit_shiftRight, hsm] at hba ⊢
+    exact hba
+
+private theorem satisfiesRange_shl {a lo1 hi1 mz1 mo1 lo hi mz mo s : UInt64}
+    (ha : satisfiesRange a lo1 hi1 mz1 mo1) (hs : s.toNat < 64)
+    (hnoovf : hi1.toNat * 2 ^ s.toNat < UInt64.size)
+    (hlo : lo.toNat = lo1.toNat * 2 ^ s.toNat) (hhi : hi.toNat = hi1.toNat * 2 ^ s.toNat)
+    (hmz : ((mz &&& ~~~(mz1 <<< s)) >>> s) = 0)
+    (hmo : mo = (mo1 <<< s))
+    : satisfiesRange (a <<< s) lo hi mz mo := by
+  rcases ha with ⟨ha1, ha2, ha3, ha4⟩
+  have hsm : s.toNat % 64 = s.toNat := Nat.mod_eq_of_lt hs
+  have hmul_lt : a.toNat * 2 ^ s.toNat < UInt64.size :=
+    Nat.lt_of_le_of_lt (Nat.mul_le_mul_right _ ha2) hnoovf
+  have hshl_nat : (a <<< s).toNat = a.toNat * 2 ^ s.toNat := by
+    rw [UInt64.toNat_shiftLeft, hsm, Nat.shiftLeft_eq, Nat.mod_eq_of_lt hmul_lt]
+  have hshl_tb : ∀ i : Nat, i < 64 → (a <<< s).toNat.testBit i = (decide (s.toNat ≤ i) && a.toNat.testBit (i - s.toNat)) := by
+    intro i _
+    rw [hshl_nat, ← Nat.shiftLeft_eq, Nat.testBit_shiftLeft]
+  refine ⟨by rw [hlo, hshl_nat]; exact Nat.mul_le_mul_right _ ha1,
+          by rw [hhi, hshl_nat]; exact Nat.mul_le_mul_right _ ha2, ?_, ?_⟩
+  · apply ui64_eq_of_testBit
+    intro i hi'
+    simp only [UInt64.toNat_and, UInt64.toNat_zero, Nat.testBit_and, Nat.zero_testBit, hshl_tb i hi']
+    by_cases hge : s.toNat ≤ i
+    · have hba := congrArg (fun x : UInt64 => x.toNat.testBit (i - s.toNat)) ha3
+      have hbm := congrArg (fun x : UInt64 => x.toNat.testBit (i - s.toNat)) hmz
+      simp only [UInt64.toNat_and, UInt64.toNat_shiftRight, UInt64.toNat_zero, Nat.testBit_and,
+        Nat.testBit_shiftRight, Nat.zero_testBit, hsm] at hba hbm
+      have hadd : s.toNat + (i - s.toNat) = i := Nat.add_sub_of_le hge
+      rw [hadd, ui64_testBit_not (mz1 <<< s) hi', UInt64.toNat_shiftLeft, hsm, Nat.testBit_mod_two_pow] at hbm
+      simp only [hi', decide_true, Bool.true_and, Nat.testBit_shiftLeft, hge] at hbm
+      cases h1 : a.toNat.testBit (i - s.toNat) <;> cases h2 : mz1.toNat.testBit (i - s.toNat) <;> cases h3 : mz.toNat.testBit i <;> simp_all
+    · simp [hge]
+  · subst hmo
+    apply ui64_eq_of_testBit
+    intro i hi'
+    have hmo_tb : (mo1 <<< s).toNat.testBit i = (decide (s.toNat ≤ i) && mo1.toNat.testBit (i - s.toNat)) := by
+      rw [UInt64.toNat_shiftLeft, hsm, Nat.testBit_mod_two_pow]
+      simp [hi', Nat.testBit_shiftLeft]
+    simp only [UInt64.toNat_and, Nat.testBit_and, hshl_tb i hi', hmo_tb]
+    by_cases hge : s.toNat ≤ i
+    · have hba := congrArg (fun x : UInt64 => x.toNat.testBit (i - s.toNat)) ha4
+      simp only [UInt64.toNat_and, Nat.testBit_and] at hba
+      simp [hge, hba]
+    · simp [hge]
+"#;
+            let _ = writeln!(out, "{INTERVAL_BITMASK_PRELUDE}");
             let _ = write!(out, "theorem {theorem_name}");
             for j in 0..c.num_vars {
                 let _ = write!(out, " (x{j} : UInt64)");
@@ -2014,13 +2361,51 @@ pub fn lift_vc_cert_to_lean4(
                 "\n    : satisfiesRange {goal_expr} {} {} {} {} := by",
                 c.goal_fact.lo, c.goal_fact.hi, c.goal_fact.must_zero, c.goal_fact.must_one
             );
-            let _ = writeln!(out, "  -- Soundness certificate carries {} Verus-checked steps", c.steps.len());
-            let _ = writeln!(out, "  unfold satisfiesRange at *");
-            let _ = writeln!(out, "  refine ⟨?_, ?_, ?_, ?_⟩");
-            let _ = writeln!(out, "  · omega");
-            let _ = writeln!(out, "  · omega");
-            let _ = writeln!(out, "  · apply UInt64.eq_of_toBitVec_eq; simp_all [UInt64.toBitVec_and, UInt64.toBitVec_add, UInt64.toBitVec_shiftLeft]");
-            let _ = writeln!(out, "  · apply UInt64.eq_of_toBitVec_eq; simp_all [UInt64.toBitVec_and]");
+            for (si, step) in c.steps.iter().enumerate() {
+                let e_str = format_lean_range_expr(&c.exprs, step.expr_id as usize);
+                let f = step.fact;
+                let proof_term = match step.rule {
+                    RangeStepRule::Hyp { hyp_idx } => format!("h{hyp_idx}"),
+                    RangeStepRule::ConstVal => {
+                        "⟨by decide, by decide, by decide, by decide⟩".to_string()
+                    }
+                    RangeStepRule::Weaken { prev_step } => format!(
+                        "satisfiesRange_weaken s{prev_step} (by decide) (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::AddNoOverflow {
+                        lhs_step,
+                        rhs_step,
+                        align_bits,
+                    } => format!(
+                        "satisfiesRange_add s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) {align_bits} (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::SubNoUnderflow { lhs_step, rhs_step } => format!(
+                        "satisfiesRange_sub s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::BitAndRule { lhs_step, rhs_step } => format!(
+                        "satisfiesRange_bitand s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::BitOrRule { lhs_step, rhs_step } => format!(
+                        "satisfiesRange_bitor s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::BitXorRule { lhs_step, rhs_step } => format!(
+                        "satisfiesRange_bitxor s{lhs_step} s{rhs_step} (by decide) (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::ShrConstRule { arg_step } => format!(
+                        "satisfiesRange_shr s{arg_step} (by decide) (by decide) (by decide) (by decide) (by decide)"
+                    ),
+                    RangeStepRule::ShlConstRule { arg_step } => format!(
+                        "satisfiesRange_shl s{arg_step} (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)"
+                    ),
+                };
+                let _ = writeln!(
+                    out,
+                    "  have s{si} : satisfiesRange {e_str} {} {} {} {} := {proof_term}",
+                    f.lo, f.hi, f.must_zero, f.must_one
+                );
+            }
+            let last_idx = c.steps.len() - 1;
+            let _ = writeln!(out, "  exact s{last_idx}");
         }
     }
     let _ = writeln!(out, "end NobleFastVcLifted");

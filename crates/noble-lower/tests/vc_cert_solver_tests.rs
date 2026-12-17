@@ -7,8 +7,8 @@ use std::time::Instant;
 use noble_lower::vc_cert_solver::{
     build_noble_mem_zero_align_bitmask_vc, build_nssa_lia_vc_suite, build_resp_reply_cursor_cc_vc,
     check_fastvc_release_admission, lift_vc_cert_to_lean4, solve_congruence_closure,
-    solve_farkas_lia, solve_interval_bitmask, CcProblem, FarkasLiaProblem, IntervalBitmaskProblem,
-    OwnedVcProofCert, VcSolveOutcome,
+    solve_farkas_lia, solve_interval_bitmask, CcProblem, FarkasLiaProblem, FastVcReplayEvidence,
+    IntervalBitmaskProblem, OwnedVcProofCert, TripleKernelReplayWitness, VcSolveOutcome,
 };
 use noble_pcc_elf_core::meta_audit_core::{
     scan_lean_forbidden_tokens, scan_rust_forbidden_tokens,
@@ -386,8 +386,10 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
     };
 
     // Unlifted local check MUST NEVER promote to `spec_verified`!
-    assert!(check_fastvc_release_admission(lia_receipt, false).is_err());
-    assert!(check_fastvc_release_admission(lia_receipt, true).is_ok());
+    assert!(
+        check_fastvc_release_admission(lia_receipt, &FastVcReplayEvidence::LocalUnreplayedOnly)
+            .is_err()
+    );
 
     // Deterministic lifting
     let lift_a = lift_vc_cert_to_lean4("noble_mem_zero_write_bounds", &lia_cert)
@@ -400,6 +402,32 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
         Ok(()),
         "lifted LIA Lean proof must contain zero sorry/admit/native_decide/bv_decide"
     );
+
+    // Replay witness rejects wrong nanoda stack size or incomplete kernel replay, and passes when valid.
+    assert!(
+        TripleKernelReplayWitness::from_verified_replay(&lift_a, 4_194_304, true, true).is_err()
+    );
+    assert!(
+        TripleKernelReplayWitness::from_verified_replay(
+            &lift_a,
+            TripleKernelReplayWitness::REQUIRED_NANODA_STACK_BYTES,
+            false,
+            true,
+        )
+        .is_err()
+    );
+    let witness = TripleKernelReplayWitness::from_verified_replay(
+        &lift_a,
+        TripleKernelReplayWitness::REQUIRED_NANODA_STACK_BYTES,
+        true,
+        true,
+    )
+    .expect("construct valid replay witness");
+    assert!(check_fastvc_release_admission(
+        lia_receipt,
+        &FastVcReplayEvidence::TripleKernelReplayed(witness),
+    )
+    .is_ok());
 
     let VcSolveOutcome::Certified { cert: cc_cert, .. } =
         solve_congruence_closure(&build_resp_reply_cursor_cc_vc())
@@ -414,14 +442,68 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
         "lifted CC Lean proof must contain zero sorry/admit/native_decide/bv_decide"
     );
 
-    // If pinned Lean 4.35 is available via LEAN_BIN / NOBLE_TOOLCHAIN_DIR / PATH, live-check both lifted proofs and verify axioms!
+    // Lift IntervalBitmask VCs (`AddNoOverflow` + `ShlConst` + `Weaken`, plus `BitAnd` + `ShrConst`)!
+    let VcSolveOutcome::Certified { cert: bm_cert, .. } =
+        solve_interval_bitmask(&build_noble_mem_zero_align_bitmask_vc())
+    else {
+        panic!("expected Certified IntervalBitmask");
+    };
+    let lift_bm = lift_vc_cert_to_lean4("noble_mem_zero_align8_bitmask", &bm_cert)
+        .expect("lift IntervalBitmask to Lean 4.35");
+    assert_eq!(
+        scan_lean_forbidden_tokens(lift_bm.lean_source.as_bytes()),
+        Ok(()),
+        "lifted IntervalBitmask Lean proof must contain zero sorry/admit/native_decide/bv_decide"
+    );
+
+    let mask_prob = IntervalBitmaskProblem {
+        name: "resp_len_bitand_mask".to_string(),
+        num_vars: 1,
+        exprs: vec![
+            RangeExpr::Var { var_idx: 0 },
+            RangeExpr::Const { value: 0x3ff },
+            RangeExpr::BitAnd { lhs: 0, rhs: 1 },
+            RangeExpr::ShrConst { arg: 2, shift: 2 },
+        ],
+        hyps: vec![RangeHyp {
+            var_idx: 0,
+            fact: RangeFact {
+                lo: 0,
+                hi: u64::MAX,
+                must_zero: 0,
+                must_one: 0,
+            },
+        }],
+        goal_expr_id: 3,
+        goal_fact: RangeFact {
+            lo: 0,
+            hi: 255,
+            must_zero: !255u64,
+            must_one: 0,
+        },
+    };
+    let VcSolveOutcome::Certified {
+        cert: bm_mask_cert, ..
+    } = solve_interval_bitmask(&mask_prob)
+    else {
+        panic!("expected Certified BitAnd/Shr IntervalBitmask");
+    };
+    let lift_bm_mask = lift_vc_cert_to_lean4("resp_len_bitand_shr_bitmask", &bm_mask_cert)
+        .expect("lift BitAnd/Shr IntervalBitmask to Lean 4.35");
+    assert_eq!(
+        scan_lean_forbidden_tokens(lift_bm_mask.lean_source.as_bytes()),
+        Ok(()),
+        "lifted BitAnd/Shr Lean proof must contain zero sorry/admit/native_decide/bv_decide"
+    );
+
+    // If pinned Lean 4.35 is available via LEAN_BIN / NOBLE_TOOLCHAIN_DIR / PATH, live-check ALL lifted proofs (LIA, CC, IntervalBitmask) and verify pure axioms!
     if let Some(lean_bin) = resolve_lean_bin() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "noble-fastvc-lean-check-{}",
             std::process::id()
         ));
         std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
-        for lifted in [&lift_a, &lift_cc] {
+        for lifted in [&lift_a, &lift_cc, &lift_bm, &lift_bm_mask] {
             let file_path = tmp_dir.join(format!("{}.lean", lifted.theorem_name));
             std::fs::write(&file_path, &lifted.lean_source).expect("write lean file");
             let out = Command::new(&lean_bin)
@@ -437,7 +519,9 @@ fn fastvc_deterministic_lean4_lifting_pure_axioms_and_non_promotion_gate() {
                 lifted.lean_source
             );
             assert!(
-                !stdout.contains("sorryAx") && !stdout.contains("ofReduceBool"),
+                !stdout.contains("sorryAx")
+                    && !stdout.contains("ofReduceBool")
+                    && !stdout.contains("ofReduceNat"),
                 "lifted proof {} used forbidden axioms:\n{stdout}",
                 lifted.theorem_name
             );

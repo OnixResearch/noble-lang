@@ -5,7 +5,7 @@
     "golden_netlists.v == tools/noble-rtl/noble_kernels_rtl.v (4/4 pre-synth)",
     "golden_netlists.v == synth_ecp5(noble_kernels_rtl.v) (4/4 post-synth_ecp5)",
     "golden_netlists.v == nextpnr-ecp5 --write post_pnr.json (4/4 post-P&R)",
-    "post_pnr.json == decompile(ecpunpack(ecppack(out.config))) (4/4 bitstream decompilation)"
+    "Node2.post_pnr.json (BLAKE3-matched) == decompile(ecpunpack(ecppack(out.config))) (4/4 bitstream decompilation)"
   ],
   "kernels": {
     "noble_chacha20_qr_rtl": {
@@ -19,8 +19,9 @@
       "decompiled_netlist_blake3": "844e514cfcc642566a9b7b4a2b876a67cbf0f64bbd2fd716c989b3c82d88955d",
       "decompiled_nets": 1615,
       "decompiled_routing_arcs": 8728,
-      "elapsed_ms": 13353.88,
+      "elapsed_ms": 15195.49,
       "post_pnr_blake3": "b6db6105a03473765a49042699db31e23577da46eebcbe88a9537946d96e8622",
+      "post_pnr_chain_blake3_matched": true,
       "post_pnr_equiv_passed": true,
       "target_device": "LFE5U-85F-6CABGA756",
       "target_fmax_mhz": 25.0,
@@ -39,8 +40,9 @@
       "decompiled_netlist_blake3": "7f157f05d6282f005789510a91be396d769f89671b265021d4fc6de2733234fb",
       "decompiled_nets": 1247,
       "decompiled_routing_arcs": 5130,
-      "elapsed_ms": 27828.28,
+      "elapsed_ms": 38523.34,
       "post_pnr_blake3": "e079515d1ea61af1a73ecaa892008a7013156a8b4bf1c84197b4a1faa581e452",
+      "post_pnr_chain_blake3_matched": true,
       "post_pnr_equiv_passed": true,
       "target_device": "LFE5U-85F-6CABGA756",
       "target_fmax_mhz": 25.0,
@@ -59,8 +61,9 @@
       "decompiled_netlist_blake3": "8222744e27062075f6eb6cb0060e0a6930250c9995e1a41702dea6e1dc823515",
       "decompiled_nets": 789,
       "decompiled_routing_arcs": 3176,
-      "elapsed_ms": 9179.53,
+      "elapsed_ms": 10391.44,
       "post_pnr_blake3": "e521e6adca318dbb57533d2ff27d48e092f92001f0f1e82f6db9982f5f3092b5",
+      "post_pnr_chain_blake3_matched": true,
       "post_pnr_equiv_passed": true,
       "target_device": "LFE5U-85F-6CABGA756",
       "target_fmax_mhz": 25.0,
@@ -79,8 +82,9 @@
       "decompiled_netlist_blake3": "090dec4838045b51eaee6650e16b23c1a4da02deac93eb04a9963863fafe6436",
       "decompiled_nets": 1092,
       "decompiled_routing_arcs": 4652,
-      "elapsed_ms": 13735.27,
+      "elapsed_ms": 16506.95,
       "post_pnr_blake3": "49cce22b26d9137cb87f965cb7c392e3e2f6962620ae5f72eaf3724fdd79c6be",
+      "post_pnr_chain_blake3_matched": true,
       "post_pnr_equiv_passed": true,
       "target_device": "LFE5U-85F-6CABGA756",
       "target_fmax_mhz": 25.0,
@@ -132,15 +136,17 @@
     "FPGAPNR-BIT-01",
     "FPGAPNR-TIMING-01"
   ],
-  "residual_assumption_notes": "Physical FPGA silicon fabrication, power/thermal/EM side-channels, and SRAM SEU radiation faults remain outside the formal EDA equivalence proof boundary.",
+  "residual_assumption_notes": "Physical FPGA silicon fabrication, power/thermal/EM side-channels, SRAM SEU radiation faults, and pinned external EDA/verifier binaries remain outside the formal equivalence proof boundary.",
   "residual_assumptions": [
-    "FpgaSilicon"
+    "fpga_place_route_bitstream_tooling",
+    "microarchitectural_side_channels",
+    "pinned_external_verifier_binaries"
   ],
   "schema": "noble-fpga-pnr-bitstream-equiv-receipt/v1",
   "sources": {
     "ecp5_cell_simlib_blake3": "03e205530341e7e511c4c63a448bbc580283610a2e727cb9c984d2857494e835",
     "ecp5_cell_simlib_path": "tools/noble-rtl/ecp5_post_pnr_cells.v",
-    "fpga_toolchain_pins_blake3": "75ae157ac0aad3a171afab8b778fbbaa81572c02d1357e7296381fb703c46558",
+    "fpga_toolchain_pins_blake3": "04872e24d661eecbb14108e0d11be0f1e8aa04d4494b5c67139a3e3c19dafcb2",
     "fpga_toolchain_pins_path": "pins/fpga-toolchain.json",
     "lean_golden_netlists_path": "tools/noble-rtl/golden_netlists.v",
     "lean_netlist_blake3": "b13cc7a94c8b5f7d73240ac1b111331d5529292ab140f7d24299d14aa08a38cf",
@@ -150,10 +156,11 @@
   "status": "PASS",
   "summary": {
     "bitstream_decompile_equiv_passed": 4,
-    "elapsed_ms": 74682.45,
+    "elapsed_ms": 94575.02,
     "kernels_total": 4,
     "min_achieved_fmax_mhz": 62.39,
     "mutants_rejected": "5/5",
+    "post_pnr_chain_verified": true,
     "post_pnr_equiv_passed": 4,
     "post_synth_ecp5_equiv_passed": 4,
     "pre_synth_equiv_passed": 4,
@@ -161,13 +168,17 @@
     "timing_closure_passed": 4
   },
   "toolchain_live_execution": {
+    "all_tool_pins_verified": true,
     "ecppack_blake3": "8d9485a2699a04fb6d311be53471680349baf97fc307230fe247b17ffcbe1b55",
     "ecppack_version": "Project Trellis ecppack Version 1.4-12-ge821bcb",
     "ecpunpack_blake3": "f0649bcdeb639eea2325bb9f10a945db4a4f7277a9a4414b32fb458a1bd98b73",
     "nextpnr_ecp5_blake3": "8b8a85eb371e3d67d19545697dd14510acb8b05658069db6d460ca6411b734b4",
     "nextpnr_ecp5_version": "\"nextpnr-ecp5\" -- Next Generation Place and Route (Version nextpnr-35f1433)",
     "nextpnr_seed": 1,
+    "pytrellis_blake3": "0c91c404130373aebde9263cfca22b4498f781c302a1dd5b9fc13ae7cbf01b5e",
     "timing_allow_fail": false,
+    "trellis_database_file_count": 705,
+    "trellis_database_merkle_blake3": "0250a34d7640ad0ee789b89db82c9df785e724219ea76a9a89ce15fa6d5ed619",
     "yosys_blake3": "adfb4fbae6d21ca1a23b5c802c259ff5846926b9341503200d82af961ca23582",
     "yosys_version": "Yosys 0.62 (git sha1 v0.62, g++ 15.2.0 -fPIC -O3)"
   },

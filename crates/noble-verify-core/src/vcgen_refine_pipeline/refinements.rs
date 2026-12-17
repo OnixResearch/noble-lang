@@ -2331,6 +2331,7 @@ impl AbstractFactEnv {
     }
 
     fn eval_interval(&self, expr: &CanonRefineExpr) -> Option<(i128, i128)> {
+        let u64_max = i128::from(u64::MAX);
         match expr {
             CanonRefineExpr::Imm(v) => Some((i128::from(*v), i128::from(*v))),
             CanonRefineExpr::DeBruijn(_)
@@ -2343,24 +2344,58 @@ impl AbstractFactEnv {
                 let (l_lo, l_hi) = self.eval_interval(lhs)?;
                 let (r_lo, r_hi) = self.eval_interval(rhs)?;
                 match op {
-                    RefineArithOp::Add => Some((l_lo.checked_add(r_lo)?, l_hi.checked_add(r_hi)?)),
-                    RefineArithOp::Sub => Some((l_lo.checked_sub(r_hi)?, l_hi.checked_sub(r_lo)?)),
+                    // Unsigned mod-2^64 arithmetic: only propagate tight intervals when
+                    // wraparound is provably impossible (`0 <= lo <= hi <= u64::MAX`).
+                    RefineArithOp::Add => {
+                        if l_lo >= 0 && r_lo >= 0 {
+                            let lo = l_lo.checked_add(r_lo)?;
+                            let hi = l_hi.checked_add(r_hi)?;
+                            if hi <= u64_max {
+                                Some((lo, hi))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    // Unsigned mod-2^64 subtraction: underflows whenever `l_lo < r_hi`.
+                    RefineArithOp::Sub => {
+                        if l_lo >= 0 && r_lo >= 0 && l_lo >= r_hi && l_hi <= u64_max {
+                            let lo = l_lo.checked_sub(r_hi)?;
+                            let hi = l_hi.checked_sub(r_lo)?;
+                            if lo >= 0 && hi <= u64_max {
+                                Some((lo, hi))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    // Unsigned mod-2^64 multiplication: wraps whenever `hi > u64::MAX`.
                     RefineArithOp::Mul => {
                         if l_lo >= 0 && r_lo >= 0 {
-                            Some((l_lo.checked_mul(r_lo)?, l_hi.checked_mul(r_hi)?))
+                            let lo = l_lo.checked_mul(r_lo)?;
+                            let hi = l_hi.checked_mul(r_hi)?;
+                            if hi <= u64_max {
+                                Some((lo, hi))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }
                     }
                     RefineArithOp::Band => {
                         if l_lo >= 0 && r_lo >= 0 {
-                            Some((0, l_hi.min(r_hi)))
+                            Some((0, l_hi.min(r_hi).min(u64_max)))
                         } else {
                             None
                         }
                     }
                     RefineArithOp::Shr => {
-                        if l_lo >= 0 && r_lo == r_hi && (0..64).contains(&r_lo) {
+                        if l_lo >= 0 && l_hi <= u64_max && r_lo == r_hi && (0..64).contains(&r_lo) {
                             let s = r_lo as u32;
                             Some((l_lo >> s, l_hi >> s))
                         } else {
@@ -3794,8 +3829,11 @@ fn check_body_block(
                         };
                         let mut fact = ScalarFact::from_prim(RefinePrimType::U64);
                         if let Some((lo, hi)) = env.eval_interval(&expr) {
-                            fact.lo = lo;
-                            fact.hi = hi;
+                            // Defense-in-depth: never narrow a `u64` result outside `[0, u64::MAX]`.
+                            if lo >= 0 && hi <= i128::from(u64::MAX) && lo <= hi {
+                                fact.lo = lo;
+                                fact.hi = hi;
+                            }
                         }
                         if op == RefineArithOp::Band {
                             if let CanonRefineExpr::Imm(mask) =
@@ -4675,5 +4713,85 @@ fn caller_early_guard(%x: u64) -> u64 {
         ]));
         assert_eq!(gen.fresh_binder(), "__nref_2");
         assert_eq!(gen.fresh_binder(), "__nref_3");
+    }
+
+    #[test]
+    fn mod_2_64_wraparound_prevents_add_sub_mul_refinement_forgery() {
+        // Negative exploit 1: `add %a, %b` where `%a >= 10, %b >= 10` can wrap mod 2^64 to 0
+        // (e.g. a = 10, b = u64::MAX - 9 => a.wrapping_add(b) == 0).
+        // Must NOT prove `%c != 0` or `%c >= 1`!
+        let add_nonzero_exploit = r#"
+@type Ge10 = u64 where self >= 10
+@type NonZero = u64 where self != 0
+fn forge_add_nonzero(%a: Ge10, %b: Ge10) -> NonZero {
+    %c = add %a, %b
+    ret %c
+}
+"#;
+        let err_add_ne0 = desugar_and_check_refinement_module(add_nonzero_exploit).unwrap_err();
+        assert_eq!(err_add_ne0.code, E_REFINE_INVARIANT_FORGERY);
+
+        let add_ge1_exploit = r#"
+@type Ge10 = u64 where self >= 10
+@type Pos = u64 where self >= 1
+fn forge_add_pos(%a: Ge10, %b: Ge10) -> Pos {
+    %c = add %a, %b
+    ret %c
+}
+"#;
+        let err_add_ge1 = desugar_and_check_refinement_module(add_ge1_exploit).unwrap_err();
+        assert_eq!(err_add_ge1.code, E_REFINE_INVARIANT_FORGERY);
+
+        // Negative exploit 2: `sub %a, %b` where `%a <= 10`, `20 <= %b <= 30` underflows mod 2^64
+        // (e.g. a = 10, b = 30 => a.wrapping_sub(b) == u64::MAX - 19 > 100).
+        // Must NOT prove `%c <= 100`!
+        let sub_underflow_exploit = r#"
+@type Le10 = u64 where self <= 10
+@type Range20To30 = u64 where self >= 20 && self <= 30
+@type Le100 = u64 where self <= 100
+fn forge_sub_le100(%a: Le10, %b: Range20To30) -> Le100 {
+    %c = sub %a, %b
+    ret %c
+}
+"#;
+        let err_sub = desugar_and_check_refinement_module(sub_underflow_exploit).unwrap_err();
+        assert_eq!(err_sub.code, E_REFINE_INVARIANT_FORGERY);
+
+        // Negative exploit 3: `mul %a, %b` where `%a >= 2, %b >= 2` can wrap mod 2^64 to 0
+        // (e.g. a = 1 << 32, b = 1 << 32 => a.wrapping_mul(b) == 0).
+        let mul_overflow_exploit = r#"
+@type Ge2 = u64 where self >= 2
+@type NonZero = u64 where self != 0
+fn forge_mul_nonzero(%a: Ge2, %b: Ge2) -> NonZero {
+    %c = mul %a, %b
+    ret %c
+}
+"#;
+        let err_mul = desugar_and_check_refinement_module(mul_overflow_exploit).unwrap_err();
+        assert_eq!(err_mul.code, E_REFINE_INVARIANT_FORGERY);
+
+        // Positive control: bounded non-wrapping add/sub/mul STILL discharge cleanly!
+        let safe_bounded = r#"
+@type Small = u64 where self >= 10 && self <= 1000
+@type Mid = u64 where self >= 20 && self <= 2000
+@type Tiny = u64 where self >= 1 && self <= 5
+@type SafeSub = u64 where self >= 5 && self <= 999
+@type SafeMul = u64 where self >= 10 && self <= 5000
+fn safe_arith(%a: Small, %b: Small, %t: Tiny) -> Mid {
+    %sum = add %a, %b
+    ret %sum
+}
+fn safe_sub(%a: Small, %t: Tiny) -> SafeSub {
+    %diff = sub %a, %t
+    ret %diff
+}
+fn safe_mul(%a: Small, %t: Tiny) -> SafeMul {
+    %prod = mul %a, %t
+    ret %prod
+}
+"#;
+        let ok = desugar_and_check_refinement_module(safe_bounded)
+            .expect("bounded non-wrapping u64 add/sub/mul must verify");
+        assert_eq!(ok.len(), 3);
     }
 }

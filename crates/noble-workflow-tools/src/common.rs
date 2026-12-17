@@ -202,15 +202,85 @@ pub fn find_on_path(bin_name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Read a pinned binary or shared-library path from `pins/fpga-toolchain.json` without
+/// Read a pinned binary or shared-library field from `pins/fpga-toolchain.json` without
 /// hardcoding any host store paths in Rust source.
+///
+/// Checks `flake_equiv_profile` first (synthesizing `path` from `nix_store_prefix` + `rel_path`
+/// when `field == "path"`), then falls back to `binaries`.
 pub fn read_fpga_pin_field(repo_root: &Path, tool_key: &str, field: &str) -> Option<String> {
     let pin_path = repo_root.join("pins/fpga-toolchain.json");
     let raw = fs::read_to_string(pin_path).ok()?;
     let val: Value = serde_json::from_str(&raw).ok()?;
-    val.pointer(&format!("/binaries/{tool_key}/{field}"))
+    if field == "path" {
+        for section in ["flake_equiv_profile", "binaries"] {
+            if let Some(p) = val
+                .pointer(&format!("/{section}/{tool_key}/path"))
+                .and_then(Value::as_str)
+            {
+                if Path::new(p).exists() {
+                    return Some(p.to_string());
+                }
+            }
+            if let (Some(prefix), Some(rel)) = (
+                val.pointer(&format!("/{section}/{tool_key}/nix_store_prefix"))
+                    .and_then(Value::as_str),
+                val.pointer(&format!("/{section}/{tool_key}/rel_path"))
+                    .and_then(Value::as_str),
+            ) {
+                let joined = format!("{}{}", prefix.trim_end_matches('/'), format!("/{}", rel.trim_start_matches('/')));
+                if Path::new(&joined).exists() {
+                    return Some(joined);
+                }
+            }
+        }
+        // Fallback: return declared path even if not materialized on this host.
+        return val
+            .pointer(&format!("/flake_equiv_profile/{tool_key}/nix_store_prefix"))
+            .and_then(Value::as_str)
+            .zip(
+                val.pointer(&format!("/flake_equiv_profile/{tool_key}/rel_path"))
+                    .and_then(Value::as_str),
+            )
+            .map(|(prefix, rel)| {
+                format!(
+                    "{}/{}",
+                    prefix.trim_end_matches('/'),
+                    rel.trim_start_matches('/')
+                )
+            })
+            .or_else(|| {
+                val.pointer(&format!("/binaries/{tool_key}/path"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+    }
+    val.pointer(&format!("/flake_equiv_profile/{tool_key}/{field}"))
+        .or_else(|| val.pointer(&format!("/binaries/{tool_key}/{field}")))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+/// Collect all pinned BLAKE3 digests for `tool_key` across `flake_equiv_profile` and `binaries`.
+fn read_fpga_pin_blake3_candidates(repo_root: &Path, tool_key: &str) -> Vec<String> {
+    let pin_path = repo_root.join("pins/fpga-toolchain.json");
+    let Ok(raw) = fs::read_to_string(pin_path) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for section in ["flake_equiv_profile", "binaries"] {
+        if let Some(b3) = val
+            .pointer(&format!("/{section}/{tool_key}/blake3"))
+            .and_then(Value::as_str)
+        {
+            if !out.iter().any(|s| s == b3) {
+                out.push(b3.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// Resolve an FPGA tool or library cleanly for pure-sandbox + live execution:
@@ -261,19 +331,20 @@ pub fn resolve_fpga_tool(
     bin_name.to_string()
 }
 
-/// Check resolved FPGA tool BLAKE3 against `pins/fpga-toolchain.json` when present.
+/// Check resolved FPGA tool BLAKE3 against `pins/fpga-toolchain.json` (`flake_equiv_profile` or `binaries`).
 pub fn check_fpga_tool_provenance(
     repo_root: &Path,
     pin_key: &str,
     resolved_path: &str,
 ) -> Value {
-    let expected = read_fpga_pin_field(repo_root, pin_key, "blake3");
+    let candidates = read_fpga_pin_blake3_candidates(repo_root, pin_key);
+    let expected = candidates.first().cloned();
     let version = read_fpga_pin_field(repo_root, pin_key, "version").unwrap_or_default();
     let p = Path::new(resolved_path);
     let actual = fs::read(p).ok().map(|b| blake3_hex(&b));
-    let pin_match = match (&expected, &actual) {
-        (Some(e), Some(a)) => e == a,
-        _ => false,
+    let pin_match = match &actual {
+        Some(a) => candidates.iter().any(|e| e == a),
+        None => false,
     };
     json!({
         "tool": pin_key,
