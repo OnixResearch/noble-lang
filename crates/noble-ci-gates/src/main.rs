@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use noble_ci_gates::baseline_manifest::run_baseline_manifest_cli;
 use noble_ci_gates::find_repo_root;
 use noble_ci_gates::full_parser_refinement::run_full_parser_refinement_cli;
+use noble_ci_gates::lap_constructor_audit::run_lap_constructor_audit_cli;
 use noble_ci_gates::lean_dup_check::run_lean_core_uniqueness_cli;
 use noble_ci_gates::mjs_ratchet::run_mjs_ratchet_cli;
 use noble_ci_gates::pcc_safety_diagnose::run_pcc_safety_diagnose_cli;
@@ -35,6 +36,7 @@ fn print_usage() {
          \x20 verify-release-claims [--check-only] [--live-replay] [--olean-dir <DIR>]\n\
          \x20                       [--out-admitted-composed-elf <PATH>] [--out-admitted-composed-json <PATH>]\n\
          \x20 lean-core-uniqueness [--proof-dir <DIR>] [--json]\n\
+         \x20 lap-constructor-audit [--repo-root <DIR>] [--json]\n\
          \x20 verus-ast-audit [--repo-root <DIR>] [--pins <PATH>] [--ast-pins <PATH>]\n\
          \x20                 [--write-ast-pins <PATH>] [--strict-pin-tokens] [--allow-legacy-truncated-pins] [--include-inventory]\n"
     );
@@ -77,6 +79,7 @@ fn main() -> ExitCode {
         "check-full-parser-refinement" => run_full_parser_refinement_cli(&repo_root, rest),
         "verify-release-claims" => run_verify_release_claims_cli(&repo_root, rest),
         "lean-core-uniqueness" => run_lean_core_uniqueness_cli(&repo_root, rest),
+        "lap-constructor-audit" => run_lap_constructor_audit_cli(&repo_root, rest),
         "verus-ast-audit" => run_verus_ast_audit_cli(&repo_root, rest),
         other => {
             eprintln!("noble-ci-gates: unknown subcommand `{other}`");
