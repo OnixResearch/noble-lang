@@ -1,0 +1,13 @@
+{
+  "depends_on": [
+    "default-spec-verified-release-bundles",
+    "fast-certifying-vc-solver-and-verus-checker",
+    "loader-abi-default-cutover-and-sdk-shims",
+    "nostd-lean-kernel-driver-end-to-end-proof"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

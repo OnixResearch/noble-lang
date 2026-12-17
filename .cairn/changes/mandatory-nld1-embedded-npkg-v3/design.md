@@ -1,0 +1,6 @@
+## Architecture & Trust Boundaries
+
+1. **Unverified `.npkg` Unrepresentable on the Wire:** `.npkg` v3 adds a mandatory `proof_table` section indexed identically to the `(isa_slice, exported_symbol)` table. `npkg_header_core.rs` (Verus-verified `#![no_std]`) proves exact table bijection, bounds containment, non-overlap, and zero missing or extra proof entries before any byte is mapped.
+2. **Compromised-Key Resilience:** Even if an attacker steals the SP 800-208 LMS/HSS signing key and signs a malicious `.npkg` v3, the loader's `#![no_std]` `NoStdLeanKernel` replays the embedded `NLD1` proof against the consumer's expected `spec_id` and exact mapped RX bytes and rejects the forged payload fail-closed before `mprotect(RX)`.
+3. **Cold-Load Latency & Zero Call Overhead:** Replay runs once per load (`~1.2 ms` per symbol, `< 20 ms` for a 14-symbol crypto library); once sealed `PROT_READ | PROT_EXEC`, native calls run at full Zen 5 / ARM64 hardware speed (`0 ns` verification overhead).
+4. **Honest Residual Boundary:** Embedded `NLD1` proofs close compiler, key-compromise, and transport trust; `ResidualAssumption` continues to disclose physical CPU microarchitecture and OS `mmap`/`mprotect` enforcement honestly.

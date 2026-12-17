@@ -1,6 +1,7 @@
 {
   "depends_on": [
     "default-spec-verified-release-bundles",
+    "mandatory-nld1-embedded-npkg-v3",
     "monotonic-kernel-fuel-weakening-and-dataflow",
     "monotonic-replay-migration-and-wx-tlb-lifecycle",
     "rtl-wasm-and-hardware-model-correspondence"
