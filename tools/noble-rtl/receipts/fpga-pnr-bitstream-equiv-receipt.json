@@ -1,0 +1,176 @@
+{
+  "change_id": "formal-fpga-pnr-and-bitstream-equivalence-proof",
+  "equivalence_chain": [
+    "Lean 4.35 NobleRtlNetlistExtract.lean == tools/noble-rtl/golden_netlists.v",
+    "golden_netlists.v == tools/noble-rtl/noble_kernels_rtl.v (4/4 pre-synth)",
+    "golden_netlists.v == synth_ecp5(noble_kernels_rtl.v) (4/4 post-synth_ecp5)",
+    "golden_netlists.v == nextpnr-ecp5 --write post_pnr.json (4/4 post-P&R)",
+    "post_pnr.json == decompile(ecpunpack(ecppack(out.config))) (4/4 bitstream decompilation)"
+  ],
+  "kernels": {
+    "noble_chacha20_qr_rtl": {
+      "achieved_fmax_mhz": 190.77,
+      "bitstream_blake3": "087151ac8f6e3252e7ebb00ea1eb6ea38ee0c5e18b5049df71ee00c0bdac9b65",
+      "bitstream_bytes": 1927725,
+      "bitstream_decompile_equiv_passed": true,
+      "bitstream_sha256": "8ac98a35f758f01dc1ea4514731361d1b7d5076533d5b7ff5595e36c3de07ff1",
+      "decompiled_comb_cells": 279,
+      "decompiled_ff_cells": 520,
+      "decompiled_netlist_blake3": "844e514cfcc642566a9b7b4a2b876a67cbf0f64bbd2fd716c989b3c82d88955d",
+      "decompiled_nets": 1615,
+      "decompiled_routing_arcs": 8728,
+      "elapsed_ms": 13353.88,
+      "post_pnr_blake3": "b6db6105a03473765a49042699db31e23577da46eebcbe88a9537946d96e8622",
+      "post_pnr_equiv_passed": true,
+      "target_device": "LFE5U-85F-6CABGA756",
+      "target_fmax_mhz": 25.0,
+      "timing_closure_passed": true,
+      "timing_margin_mhz": 165.77,
+      "unpacked_config_blake3": "39c019589eb8fb131307873ecd7e0c021d66a518f732843714e0991cfd14dc6a"
+    },
+    "noble_fnv1a_hash_u8": {
+      "achieved_fmax_mhz": 62.39,
+      "bitstream_blake3": "f63b305da200a9107e10d03a86c9c6c80b6bc2b08a9f0c0bb3b6062ed8f39842",
+      "bitstream_bytes": 1927725,
+      "bitstream_decompile_equiv_passed": true,
+      "bitstream_sha256": "e5f2c0f68b44865a0273a205409c8371e69dacd9e50653f590920f508e7ab844",
+      "decompiled_comb_cells": 433,
+      "decompiled_ff_cells": 139,
+      "decompiled_netlist_blake3": "7f157f05d6282f005789510a91be396d769f89671b265021d4fc6de2733234fb",
+      "decompiled_nets": 1247,
+      "decompiled_routing_arcs": 5130,
+      "elapsed_ms": 27828.28,
+      "post_pnr_blake3": "e079515d1ea61af1a73ecaa892008a7013156a8b4bf1c84197b4a1faa581e452",
+      "post_pnr_equiv_passed": true,
+      "target_device": "LFE5U-85F-6CABGA756",
+      "target_fmax_mhz": 25.0,
+      "timing_closure_passed": true,
+      "timing_margin_mhz": 37.39,
+      "unpacked_config_blake3": "920fa0e6a35b30b2cbc796b8b23decca9085e1533bf6bc2ea4433689ead9ec43"
+    },
+    "noble_k1_axi_stream": {
+      "achieved_fmax_mhz": 166.61,
+      "bitstream_blake3": "98d7db4f8f32cd7a1a118039b31636166032f235ffdbefd8c44adf8eebe17c11",
+      "bitstream_bytes": 1927725,
+      "bitstream_decompile_equiv_passed": true,
+      "bitstream_sha256": "0fcf3020ca1626356bf9482f0df54ab7bd25e7b66307b92223400ac8d90c4a0a",
+      "decompiled_comb_cells": 209,
+      "decompiled_ff_cells": 197,
+      "decompiled_netlist_blake3": "8222744e27062075f6eb6cb0060e0a6930250c9995e1a41702dea6e1dc823515",
+      "decompiled_nets": 789,
+      "decompiled_routing_arcs": 3176,
+      "elapsed_ms": 9179.53,
+      "post_pnr_blake3": "e521e6adca318dbb57533d2ff27d48e092f92001f0f1e82f6db9982f5f3092b5",
+      "post_pnr_equiv_passed": true,
+      "target_device": "LFE5U-85F-6CABGA756",
+      "target_fmax_mhz": 25.0,
+      "timing_closure_passed": true,
+      "timing_margin_mhz": 141.61,
+      "unpacked_config_blake3": "81be1da251439003cbce3f1daa6a5593ce816097ffe2a180fd80c62272603b07"
+    },
+    "noble_rfc1071_cksum_u8": {
+      "achieved_fmax_mhz": 104.88,
+      "bitstream_blake3": "be2e45388ed40831ffa4a6950286a6dcbf72c5631b38f7ef093253f4ff126ed4",
+      "bitstream_bytes": 1927725,
+      "bitstream_decompile_equiv_passed": true,
+      "bitstream_sha256": "e18eab59d4b048192117d63c50c70d6169c9f9c813d228e7e8e07c01a47f7c54",
+      "decompiled_comb_cells": 340,
+      "decompiled_ff_cells": 146,
+      "decompiled_netlist_blake3": "090dec4838045b51eaee6650e16b23c1a4da02deac93eb04a9963863fafe6436",
+      "decompiled_nets": 1092,
+      "decompiled_routing_arcs": 4652,
+      "elapsed_ms": 13735.27,
+      "post_pnr_blake3": "49cce22b26d9137cb87f965cb7c392e3e2f6962620ae5f72eaf3724fdd79c6be",
+      "post_pnr_equiv_passed": true,
+      "target_device": "LFE5U-85F-6CABGA756",
+      "target_fmax_mhz": 25.0,
+      "timing_closure_passed": true,
+      "timing_margin_mhz": 79.88,
+      "unpacked_config_blake3": "3e3d4563a80043e710819c40d8057bf211d151c1ca4787e7511c9421a6b325db"
+    }
+  },
+  "negative_controls": {
+    "bitstream_1bit_cram_lut_flip": {
+      "bitstream_differing_bytes": 3,
+      "error_code": "E_FPGA_BITSTREAM_EQUIV_FAILED",
+      "kernel": "noble_k1_axi_stream",
+      "mutated_bitstream_blake3": "0719cc2024dc5518e4e1ee1b4030579a3e66f8e10720e3efe311e6d7f28e4fda",
+      "mutation": {
+        "cram_bit": 10,
+        "cram_frame": 10,
+        "lut_entry_bit": 15,
+        "new_val": 0,
+        "old_val": 1,
+        "tile": "R31C61:PLC2",
+        "word": "SLICEA.K0.INIT"
+      },
+      "rejected": true
+    },
+    "post_pnr_1lut_bit_flip": {
+      "error_code": "E_FPGA_POST_PNR_EQUIV_FAILED",
+      "kernel": "noble_fnv1a_hash_u8",
+      "rejected": true
+    },
+    "post_pnr_1wire_routing_swap": {
+      "error_code": "E_FPGA_POST_PNR_EQUIV_FAILED",
+      "kernel": "noble_k1_axi_stream",
+      "rejected": true
+    },
+    "post_synth_ecp5_1bit_mutant": {
+      "error_code": "E_FPGA_POST_SYNTH_EQUIV_FAILED",
+      "kernel": "mutant_noble_fnv1a_hash_u8_1bit",
+      "rejected": true
+    },
+    "pre_synth_1bit_mutant": {
+      "error_code": "E_FPGA_PRE_SYNTH_EQUIV_FAILED",
+      "kernel": "mutant_noble_fnv1a_hash_u8_1bit",
+      "rejected": true
+    }
+  },
+  "requirements": [
+    "FPGAPNR-PNR-01",
+    "FPGAPNR-BIT-01",
+    "FPGAPNR-TIMING-01"
+  ],
+  "residual_assumption_notes": "Physical FPGA silicon fabrication, power/thermal/EM side-channels, and SRAM SEU radiation faults remain outside the formal EDA equivalence proof boundary.",
+  "residual_assumptions": [
+    "FpgaSilicon"
+  ],
+  "schema": "noble-fpga-pnr-bitstream-equiv-receipt/v1",
+  "sources": {
+    "ecp5_cell_simlib_blake3": "03e205530341e7e511c4c63a448bbc580283610a2e727cb9c984d2857494e835",
+    "ecp5_cell_simlib_path": "tools/noble-rtl/ecp5_post_pnr_cells.v",
+    "fpga_toolchain_pins_blake3": "75ae157ac0aad3a171afab8b778fbbaa81572c02d1357e7296381fb703c46558",
+    "fpga_toolchain_pins_path": "pins/fpga-toolchain.json",
+    "lean_golden_netlists_path": "tools/noble-rtl/golden_netlists.v",
+    "lean_netlist_blake3": "b13cc7a94c8b5f7d73240ac1b111331d5529292ab140f7d24299d14aa08a38cf",
+    "rtl_kernels_path": "tools/noble-rtl/noble_kernels_rtl.v",
+    "rtl_source_blake3": "f05df8aeadd5dbb9021c76f802e2ca7bf08baa838b84e5960c1bbc36c3691d4c"
+  },
+  "status": "PASS",
+  "summary": {
+    "bitstream_decompile_equiv_passed": 4,
+    "elapsed_ms": 74682.45,
+    "kernels_total": 4,
+    "min_achieved_fmax_mhz": 62.39,
+    "mutants_rejected": "5/5",
+    "post_pnr_equiv_passed": 4,
+    "post_synth_ecp5_equiv_passed": 4,
+    "pre_synth_equiv_passed": 4,
+    "target_fmax_mhz": 25.0,
+    "timing_closure_passed": 4
+  },
+  "toolchain_live_execution": {
+    "ecppack_blake3": "8d9485a2699a04fb6d311be53471680349baf97fc307230fe247b17ffcbe1b55",
+    "ecppack_version": "Project Trellis ecppack Version 1.4-12-ge821bcb",
+    "ecpunpack_blake3": "f0649bcdeb639eea2325bb9f10a945db4a4f7277a9a4414b32fb458a1bd98b73",
+    "nextpnr_ecp5_blake3": "8b8a85eb371e3d67d19545697dd14510acb8b05658069db6d460ca6411b734b4",
+    "nextpnr_ecp5_version": "\"nextpnr-ecp5\" -- Next Generation Place and Route (Version nextpnr-35f1433)",
+    "nextpnr_seed": 1,
+    "timing_allow_fail": false,
+    "yosys_blake3": "adfb4fbae6d21ca1a23b5c802c259ff5846926b9341503200d82af961ca23582",
+    "yosys_version": "Yosys 0.62 (git sha1 v0.62, g++ 15.2.0 -fPIC -O3)"
+  },
+  "verification_tier": "T1_RTL_HARDWARE",
+  "workflow": "workflows/noble-rtl-equiv.ncl"
+}
