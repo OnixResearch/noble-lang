@@ -1,0 +1,55 @@
+= Noble `v2.0` 100x Swarm: All 5 Pillars, Pass-4 Adversarial Red-Team Audit & Zero-Open-P0/P1 Receipts (`2026-12-17`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, v2, 100x, fastvc, superopt, avx2, minimal-tcb, agent-eval, stdlib, zk-air, spec-market, bao-tree, verus, lean, audit, receipts
+:updated: 2026-12-17
+
+== 1. Summary
+
+The Noble `v2.0` 100x Swarm executed **6 strictly file-disjoint parallel implementation tracks** covering all 5 structural leap pillars over Noble `v1.0` (`f93c9214`), followed by an independent **2-track read-only adversarial red-team audit** (surfacing `15` concrete P0s and `16` P1s), a **6-track parallel remediation wave** closing 100% of all findings with compile-time/type/proof-level fixes and exploit regression tests, and an **independent 2-track read-only re-audit** confirming **`0` open P0, `0` open P1** (`2307fb89`).
+
+== 2. Delivered Pillars & Verified Receipts
+
+[cols="2,2,4"]
+|===
+| Track / Pillar | Commits | Verified Deliverables & Hardened Receipts
+
+| Track 1 (Pillar #1): FastVC Proof Factory
+| `bae7a18e`, `e514a436`, `ceeeb60d`
+| Extended Verus `#![no_std]` `crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs` (`224` module verified; full `verify-verus`: **`2,356` verified, `0` errors, `694/694` named obligations, `649` `spec_fns`, `391` `consts`, `0` truncated pins**) with 4 new proof-carrying certificate theories (`LiaFarkas`, `BvCongruence`, `SliceDisjointFrame`, `LoopInvInduct`). Proved universal soundness + 6 fail-closed counterexamples in pure Lean 4.35 `verification/gpu-lower/proofs/NobleFastVcSound.lean` (`nanoda_bin` 8 MiB `3,404` decls, `con-ron` `3,037` decls, `leanchecker-paranoid --fresh` PASS, `0` native axioms). Built AST-driven closed-loop `.nssa -> FastVC -> live Lean 4.35` synthesizer (`vc_cert_solver.rs`, `vcgen_synth.rs`; `11/11` `vc_cert_solver_tests` + `4/4` `vcgen_synth` PASS).
+
+| Track 2 (Pillars #1 + #4): `NobleNativeRefineExt3` + Verified E-Graph Superopt & AVX2 SIMD
+| `48fa4196`, `69e3fc11`
+| Proved compositional `call_sw` (arbitrary `List` chains, required `(stackMem0 : Mem)`, 16B alignment, volatile System V `ymm0..15` havoc, concrete closed-form `concreteFuelBound`), big-endian/subword/32-bit/`bswap`/`rol`/`imul-imm32`, AVX2 4×u64 `stepExt3Inst` refinement (`vpaddq`/`vpxor`/`vpshufb`), `Option` trapping div-by-0, and e-graph rewrite soundness in `verification/gpu-lower/proofs/NobleNativeRefineExt3.lean` (`33` public thms, `nanoda_bin` 8 MiB `4,657` decls, `con-ron` `4,094` decls, `leanchecker-paranoid --fresh` PASS, `0` native axioms). Built bounded deterministic e-graph MIR superoptimizer (`superopt.rs`) with witness replay + `facts.rs` dominance hardening + AVX2 4-lane vectorizer (`simd_kit.rs`) with runtime non-aliasing & `count >= 1<<61` overflow guards (`16/16` `shared_ra_tests`, `69/69` corpus across x86-64/AArch64/RV64, **`14,192+` live AMD Zen 5 `PROT_NONE` poisoned-stack calls**, `0` mismatches, `0` clobbers, **`-60.2%` code size** on `superopt_arith`, **`10.36x` speedup** on `avx2_vpaddq_512u64`).
+
+| Track 3 (Pillar #2): Minimal Zero-Glue `#![no_std]` Admitter & Self-Hosted `.nssa` Kernels
+| `6265b859`, `d348ac01`
+| Built standalone zero-glue `#![no_std]` `.npkg` v3 admitter crate `tools/noble-pcc-self/` (**`1,477` prod LOC facade `< 1,500`**, `#![forbid(unsafe_code)]`, `0` `#[allow]`, `0` `..` wildcards, ONLY `noble-pcc-elf-core` prod dep — zero `std`/`noble-pcc`/`noble-witness-check`/`noble-verify-core`/`serde`), compiling offline on bare-metal `x86_64-unknown-none`, `aarch64-unknown-none`, and `riscv64gc-unknown-none-elf`. Runs chronological Verus `check_decl_fuel_driver` + `check_theorem_fuel_driver` + zero-wildcard Lean 4.35 `propext`/`Classical.choice`/`Quot.sound` shape checks + unconditional ELF64 `PF_X == exec_text` + `DEV_CI_LMS_PUBKEY_BLAKE3` firewall. Authored self-hosted `.nssa` admitter kernels (`admitter_npkg_v3.nssa`, `admitter_nld1_check.nssa`) verified across **`266` unique 3-way differential parity cases** (**`5,586` live Zen 5 `PROT_NONE` calls**) against Rust admitter and ISO C89 Stage0 (`0` mismatches, `0` ABI errors). Certified via typed Lattice DAG `workflows/noble-minimal-tcb.ncl` (`9/9` nodes PASS).
+
+| Track 4 (Pillar #3): Sub-2 ms AI `eval()` Runtime + Verified C-ABI Stdlib + Rust/C→`.nssa` Lifter
+| `1a3722b8`, `f6c1e40e`
+| Built proof-carrying `AgentEvalRuntime` (`tools/noble-execd/src/agent_eval.rs`, `noble-exec eval`, **`1.53 ms` cold CIC replay / `7 µs` warm**, full auth/pin digest bound in `EvalCacheKey`, full `NFAT` ELF64 + `PT_GNU_STACK`/`PT_INTERP`/`PT_TLS` audit, `44/44` tests PASS). Built alignment-safe, overlap-safe, fail-closed drop-in verified C-ABI stdlib (`tools/noble-verify-abi/src/stdlib_cabi.rs` + `examples/verified-stdlib/{noble_stdlib.h,test_stdlib.c,rust_ffi_example.rs}`, `10/10` Rust tests + live `clang -Wall -Wextra -Werror` C11 suite PASS). Upgraded Rust/C→`.nssa` lifter (`tools/noble-rust-to-nssa/`) with `@requires`/`@ensures`/`@invariant`, true short-circuit `&&`/`||`, exact-width narrow rotations/masks, guarded C signed `for`-loops, checked signed ops, Dual-Spec Dossier emission, and `6,000+` randomized differential fuzz cases (`19/19` tests, `0` divergences).
+
+| Track 5 (Pillar #4): PVH Unverified-C Shrink & Goldilocks Batched-FRI ZK-AIR Backend
+| `cb28313c`, `32f4acf8`
+| Authored `kernels/nssa2/pvh_tcp_arp_tx.nssa` (`1,649 B <= 4,096 B` single W^X RX page) implementing RFC 1071 checksums, ARP reply synthesis, and TCP SYN-ACK/PSH-ACK framing behind `-DNOBLE_VERIFIED_TCP_ARP_TX` at equal `UNIKERNEL_C_OPT_FLAG = "-O2"` with `#ifdef` C fallback removal (**`-960 B`** equal-`-O2` `unikernel_net.o` `.text` shrink, `5,400` live Zen 5 `PROT_NONE` calls with inline-asm `%rbx/%rbp/%r12-%r15` canary checks + live `-1` stub ablation; honestly labeled pending Option-B PVH bundle wiring). Built pure-Rust Goldilocks (`p = 2^64 - 2^32 + 1`) NTT + coset LDE + **dual-term batched Trace+Composition FRI** (`P_batch(X) = Q(X) + sum_c (beta_lo[c] + beta_hi[c] * X^N) * T_c(X)`) + BLAKE3 Merkle + Fiat-Shamir prover/verifier (`crates/noble-lower/src/zk_air_emit.rs`, `9/9` `zk_air_tests` incl. rational-pole `aux_inv` forgery, `X^{D-N}` wraparound, `GoldilocksExactNonWrapping` overflow, `IfNz`/`ForLoop` `const_slots`, and per-buffer isolation exploits). Proved Goldilocks Lucas primality, AIR completeness/soundness (`finalMem` + `haltPc`), and `nssa_no_wrap_refines_zk_air` in `verification/gpu-lower/proofs/NobleZkAirSem.lean` (`51` thms, `nanoda_bin` 8 MiB `2,163` decls, `con-ron` `1,972` decls, `leanchecker-paranoid --fresh` PASS, `0` native axioms).
+
+| Track 6 (Pillar #5): Permissionless `spec_id` Superoptimization Market + `bao-tree` + Live W^X Hot-Swap
+| `e2f8da39`, `6d2fe788`
+| Built `#![no_std]` zero-trust `spec_id` market (`crates/noble-store-core/src/spec_market.rs`) with internally reconstructed domain-separated canonical LMS/HSS signing messages (`noble-spec-market-candidate-sig/v1`), verified `exec_text_len`, `ConsumerMeasuredPerf`, non-widening subtype checks, fail-closed `with_caps`, and bounded Pareto tournament selection. Built O(log N) 4 KiB BLAKE3 `bao-tree` incremental streaming verifier (`tools/noble-iroh-store/src/bao_stream_verify.rs`, lazy `BTreeMap` alloc, 1-bit chunk-0 tamper rejected on packet #1 with `0` buffered bytes) + unreferenced-only blob cache eviction (`superopt_market.rs`). Built `#![no_std]` `SpecHandle(FrozenSpecId)` live W^X hot-swap (`crates/noble-embed/src/spec_hotswap.rs`) with `RevocableExecMemoryPort` (`active_rx_region_count == 1`, zero RX leaks on commit/rollback/failure), monotonic `logical_generation` across rollbacks (`2 -> 3`), and single CIC replay per transition. Certified via typed Lattice DAG `workflows/noble-spec-superopt-market.ncl` (`8/8` nodes PASS).
+|===
+
+== 3. Pass-4 Adversarial Red-Team Audit & Re-Audit Ledger
+
+* **Initial Read-Only Red-Team Audit (`e514a436`):** `v2-audit-proofs` (`10` P0, `10` P1) + `v2-audit-runtime` (`5` P0, `6` P1) = **`15` P0, `16` P1**.
+* **6-Track Parallel Remediation (`ceeeb60d`, `32f4acf8`, `6d2fe788`, `d348ac01`, `f6c1e40e`, `69e3fc11`, `2307fb89`):** Closed all `15` P0s and all `16` P1s (registering all 3 new Lean modules in `crates/noble-ci-gates/src/lean_dup_check.rs`; `xtask/src/hygiene.rs` and `flake.nix` deferred cleanly due to peer Kiln claims).
+* **Independent Read-Only Re-Audit (`2307fb89`):**
+  - `v2-reaudit-runtime`: **`REAUDIT_RUNTIME_VERDICT: 0 open P0, 0 open P1`**
+  - `v2-reaudit-proofs`: **`REAUDIT_PROOFS_VERDICT: 0 open P0, 0 open P1`**
+* **Full Clean-Tree Gate Receipts (`2307fb89`):**
+  - `cargo --offline xtask verify-verus`: **`2,356` verified, `0` errors**, `694/694` named obligations, `649` `spec_fns`, `391` `consts`, `0` truncated pins.
+  - `cargo --offline xtask check-tcb-hygiene`: **`14/14` PASS** (`noble-pcc` `16,394 <= 16,396`, `AGENTS.md` `14,338 <= 22,000` B, `28 <= 28` `.mjs`, `8 <= 8` scripts, `0` `.olean`, `0` unallowlisted store paths).
+  - `cargo --offline xtask check-zero-posix`: **`7/7` PASS**.
+  - `noble-ci-gates`: `check-tcb-rule-ledger` **`0` errors** (`tcb_lock_verified: true`), `lean-core-uniqueness` **`0` violations** (`235` `.lean` files), `lap-constructor-audit` **`0` violations**.
+
+Upstream Friction: OnixResearch/noble-lang: peer agent Kiln claim holds `flake.nix` and `xtask/src/hygiene.rs` (omp session `01a281e1`, claims `<18f1eb804696b00a.3216541.0@swarm.local>` & `<18f1ebc8e0a998ec.3300491.0@swarm.local>`) -> deferred adding `NobleFastVcSound`/`NobleNativeRefineExt3`/`NobleZkAirSem` to `flake.nix` & `xtask/src/hygiene.rs` without colliding (already registered in `crates/noble-ci-gates/src/lean_dup_check.rs` and triple-kernel verified)
