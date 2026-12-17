@@ -339,11 +339,44 @@ structure A64LinkedCalleeSpec where
   retFn        : A64RegFile → Mem → BitVec 64
 
 /-- Check that caller stack frame + callee concrete `peakStackFn` fits within available
-    stack headroom (`sp - stackLow`). -/
+    stack headroom (`sp - stackLow`) and `sp ≤ stackHigh`. -/
 def checkA64LinkedStackHeadroom (pol : A64MemPolicy) (curSp : BitVec 64)
     (callee : A64LinkedCalleeSpec) (argSize : Nat) : Bool :=
   decide (pol.stackLow.toNat ≤ curSp.toNat ∧
+          curSp.toNat ≤ pol.stackHigh.toNat ∧
           callee.peakStackFn argSize ≤ curSp.toNat - pol.stackLow.toNat)
+
+/-- Explicit adversarial callee havoc applied on every `BL` call site (zero silent preservation
+    of AAPCS64 caller-saved registers `x1..x18`, `NZCV` flags, or callee stack `[sp - peak, sp)`):
+    - `callerSavedRegs stepIdx r`: arbitrary post-call value for caller-saved `x1..x18`.
+    - `flags stepIdx`: arbitrary post-call `NZCV` flags.
+    - `calleeStackBytes stepIdx a`: arbitrary byte written inside `[sp - callee.peakStackFn, sp)`. -/
+structure A64CalleeHavoc where
+  callerSavedRegs  : Nat → A64Reg → BitVec 64
+  flags            : Nat → A64Flags
+  calleeStackBytes : Nat → BitVec 64 → UInt8
+
+/-- Apply AAPCS64 caller-saved register havoc on `BL`:
+    - `x0` receives `retVal`;
+    - `x1..x18` are universally overwritten by `havoc.callerSavedRegs stepIdx`;
+    - `x30` (`LR`) receives `linkAddr = pc + 4`;
+    - `x19..x29` (AAPCS64 callee-saved) are preserved. -/
+def havocA64CallerSavedRegs (havoc : A64CalleeHavoc) (stepIdx : Nat)
+    (regs : A64RegFile) (retVal linkAddr : BitVec 64) : A64RegFile :=
+  fun r =>
+    if r.val == 0 then retVal
+    else if r.val ≤ 18 then havoc.callerSavedRegs stepIdx r
+    else if r.val == 30 then linkAddr
+    else regs r
+
+/-- Apply callee stack havoc on `[curSp - peak, curSp)`: every byte strictly inside the callee's
+    stack window `[curSp - peak, curSp)` is overwritten by `havoc.calleeStackBytes stepIdx`. -/
+def havocA64CalleeStack (havoc : A64CalleeHavoc) (stepIdx : Nat)
+    (mem : Mem) (curSp : BitVec 64) (peak : Nat) : Mem :=
+  fun a =>
+    if decide (peak ≤ curSp.toNat ∧ curSp.toNat - peak ≤ a.toNat ∧ a.toNat < curSp.toNat) then
+      havoc.calleeStackBytes stepIdx a
+    else mem a
 
 /-- AAPCS64 initial machine state requiring an explicit arbitrary `(stackMem0 : Mem)`
     (NEVER defaulted to `emptyMem`!) plus 16-byte stack alignment and link register `lr`. -/
@@ -388,9 +421,11 @@ def findLinkedCallee (callees : List A64LinkedCalleeSpec) (targetPc : Nat) :
     Option A64LinkedCalleeSpec :=
   callees.find? (fun c => c.targetOffset == targetPc)
 
-/-- Execute one `A64ExtInstr` with `A64MemPolicy` permission enforcement and
+/-- Execute one `A64ExtInstr` with `A64MemPolicy` permission enforcement, explicit adversarial
+    `calleeHavoc` on `BL` (havocing `x1..x18`, `NZCV`, and `[sp - callee.peakStackFn, sp)`), and
     instruction-derived `A64MemAccess` logging. -/
 def stepA64ExtLogged (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (calleeHavoc : A64CalleeHavoc)
     (st : A64NRState) (instr : A64ExtInstr) : Option A64NRState :=
   match instr with
   | .base bi =>
@@ -448,11 +483,17 @@ def stepA64ExtLogged (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
         | some callee =>
             if !checkA64LinkedStackHeadroom pol st.sp callee st.argSize then none
             else
+              let peak := callee.peakStackFn st.argSize
               let retVal := callee.retFn st.regs st.mem
-              let regs1 := writeRegZ st.regs ⟨30, by decide⟩ (st.pc + 4#64)
-              let regs2 := writeRegZ regs1 ⟨0, by decide⟩ retVal
-              some { st with regs := regs2, pc := st.pc + 4#64,
-                             steps := st.steps + 1 + callee.stepBoundFn st.argSize }
+              let regs' := havocA64CallerSavedRegs calleeHavoc st.steps st.regs retVal (st.pc + 4#64)
+              let flags' := calleeHavoc.flags st.steps
+              let mem' := havocA64CalleeStack calleeHavoc st.steps st.mem st.sp peak
+              let calleeStackBase := st.sp - BitVec.ofNat 64 peak
+              let ev : A64MemAccess := { isWrite := true, addr := calleeStackBase, width := peak }
+              some { st with regs := regs', flags := flags', mem := mem',
+                             pc := st.pc + 4#64,
+                             steps := st.steps + 1 + callee.stepBoundFn st.argSize,
+                             log := st.log ++ [ev] }
   | .stpSigned rt1 rt2 rn imm7 =>
       let addr := readRegSp st.regs st.sp rn + pairOffset7 imm7
       if a64CanWriteRange pol addr 8 && a64CanWriteRange pol (addr + 8#64) 8 then
@@ -526,34 +567,56 @@ def stepA64ExtLogged (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
 
 /-- Fetch-decode-execute one logged extended ARMv8-A instruction. -/
 def stepOneA64ExtLogged (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (calleeHavoc : A64CalleeHavoc)
     (bytes : List UInt8) (st : A64NRState) : Option A64NRState :=
   if st.halted then some st
   else
     match fetchDecodeA64Ext bytes st.pc.toNat with
-    | some instr => stepA64ExtLogged pol callees st instr
+    | some instr => stepA64ExtLogged pol callees calleeHavoc st instr
     | none => none
 
 /-- Bounded-fuel logged extended ARMv8-A execution. -/
 def execA64ExtLogged (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (calleeHavoc : A64CalleeHavoc)
     (bytes : List UInt8) : Nat → A64NRState → Option A64NRState
   | 0, st => if st.halted then some st else none
   | fuel + 1, st =>
       if st.halted then some st
       else
-        match stepOneA64ExtLogged pol callees bytes st with
-        | some st' => execA64ExtLogged pol callees bytes fuel st'
+        match stepOneA64ExtLogged pol callees calleeHavoc bytes st with
+        | some st' => execA64ExtLogged pol callees calleeHavoc bytes fuel st'
         | none => none
 
 private theorem execA64ExtLogged_step {pol : A64MemPolicy} {callees : List A64LinkedCalleeSpec}
-    {bytes : List UInt8} {fuel : Nat} {st st' : A64NRState}
-    (hnh : st.halted = false) (hs : stepOneA64ExtLogged pol callees bytes st = some st') :
-    execA64ExtLogged pol callees bytes (fuel + 1) st = execA64ExtLogged pol callees bytes fuel st' := by
+    {calleeHavoc : A64CalleeHavoc} {bytes : List UInt8} {fuel : Nat} {st st' : A64NRState}
+    (hnh : st.halted = false) (hs : stepOneA64ExtLogged pol callees calleeHavoc bytes st = some st') :
+    execA64ExtLogged pol callees calleeHavoc bytes (fuel + 1) st =
+      execA64ExtLogged pol callees calleeHavoc bytes fuel st' := by
   simp [execA64ExtLogged, hnh, hs]
 
 private theorem execA64ExtLogged_halted {pol : A64MemPolicy} {callees : List A64LinkedCalleeSpec}
-    {bytes : List UInt8} {fuel : Nat} {st : A64NRState} (hh : st.halted = true) :
-    execA64ExtLogged pol callees bytes fuel st = some st := by
+    {calleeHavoc : A64CalleeHavoc} {bytes : List UInt8} {fuel : Nat} {st : A64NRState}
+    (hh : st.halted = true) :
+    execA64ExtLogged pol callees calleeHavoc bytes fuel st = some st := by
   cases fuel <;> simp [execA64ExtLogged, hh]
+
+/-- Exact `k`-step transition relation (without requiring halt at step `k`) for compositional
+    loop invariants and static validator soundness; composes seamlessly with `execA64ExtLogged`! -/
+def execA64ExtSteps (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (calleeHavoc : A64CalleeHavoc)
+    (bytes : List UInt8) : Nat → A64NRState → Option A64NRState
+  | 0, st => some st
+  | k + 1, st =>
+      match stepOneA64ExtLogged pol callees calleeHavoc bytes st with
+      | some st' => execA64ExtSteps pol callees calleeHavoc bytes k st'
+      | none => none
+
+private theorem execA64ExtSteps_step {pol : A64MemPolicy} {callees : List A64LinkedCalleeSpec}
+    {calleeHavoc : A64CalleeHavoc} {bytes : List UInt8} {k : Nat} {st st' : A64NRState}
+    (hs : stepOneA64ExtLogged pol callees calleeHavoc bytes st = some st') :
+    execA64ExtSteps pol callees calleeHavoc bytes (k + 1) st =
+      execA64ExtSteps pol callees calleeHavoc bytes k st' := by
+  simp [execA64ExtSteps, hs]
 
 /-! ### Instruction-Derived Memory-Safety & Read-Only Buffer Immutability Theorems -/
 
@@ -586,13 +649,64 @@ private theorem writeMem32Le_outside (mem : Mem) (addr val a : BitVec 64)
   have h3 : (a == addr + 3#64) = false := beq_false_of_ne (h 3 (by omega))
   simp [writeMem32Le, h0, h1, h2, h3]
 
+private theorem callee_stack_canWrite_of_headroom (pol : A64MemPolicy) (curSp : BitVec 64)
+    (callee : A64LinkedCalleeSpec) (argSize : Nat)
+    (hchk : checkA64LinkedStackHeadroom pol curSp callee argSize = true) :
+    let peak := callee.peakStackFn argSize
+    a64CanWriteRange pol (curSp - BitVec.ofNat 64 peak) peak = true := by
+  dsimp only
+  simp only [checkA64LinkedStackHeadroom, decide_eq_true_eq] at hchk
+  rcases hchk with ⟨hlo, hhi, hpeak⟩
+  unfold a64CanWriteRange a64SpanInRange
+  have hsp_lt : curSp.toNat < 2 ^ 64 := curSp.isLt
+  have hhi_lt : pol.stackHigh.toNat < 2 ^ 64 := pol.stackHigh.isLt
+  have hpm : callee.peakStackFn argSize % 2 ^ 64 = callee.peakStackFn argSize :=
+    Nat.mod_eq_of_lt (by omega)
+  have hsub : (curSp - BitVec.ofNat 64 (callee.peakStackFn argSize)).toNat =
+      curSp.toNat - callee.peakStackFn argSize := by
+    rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hpm]
+    have h1 : 2 ^ 64 - callee.peakStackFn argSize + curSp.toNat =
+        (curSp.toNat - callee.peakStackFn argSize) + 2 ^ 64 := by omega
+    rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+  have hs : decide (pol.stackLow.toNat ≤ (curSp - BitVec.ofNat 64 (callee.peakStackFn argSize)).toNat ∧
+      (curSp - BitVec.ofNat 64 (callee.peakStackFn argSize)).toNat + callee.peakStackFn argSize ≤
+        pol.stackLow.toNat + (pol.stackHigh.toNat - pol.stackLow.toNat) ∧
+      pol.stackLow.toNat + (pol.stackHigh.toNat - pol.stackLow.toNat) ≤ 2 ^ 64) = true := by
+    rw [hsub, decide_eq_true_eq]
+    omega
+  simp only [hs, Bool.true_or]
+
+private theorem havocA64CalleeStack_outside (havoc : A64CalleeHavoc) (stepIdx : Nat)
+    (mem : Mem) (curSp : BitVec 64) (peak : Nat) (a : BitVec 64)
+    (h : ∀ k : Nat, k < peak → a ≠ (curSp - BitVec.ofNat 64 peak) + BitVec.ofNat 64 k) :
+    havocA64CalleeStack havoc stepIdx mem curSp peak a = mem a := by
+  unfold havocA64CalleeStack
+  have hnot : ¬ (peak ≤ curSp.toNat ∧ curSp.toNat - peak ≤ a.toNat ∧ a.toNat < curSp.toNat) := by
+    rintro ⟨hple, hlo, hhi⟩
+    have hsp_lt : curSp.toNat < 2 ^ 64 := curSp.isLt
+    have hpm : peak % 2 ^ 64 = peak := Nat.mod_eq_of_lt (by omega)
+    have hsub : (curSp - BitVec.ofNat 64 peak).toNat = curSp.toNat - peak := by
+      rw [BitVec.toNat_sub, BitVec.toNat_ofNat, hpm]
+      have h1 : 2 ^ 64 - peak + curSp.toNat = (curSp.toNat - peak) + 2 ^ 64 := by omega
+      rw [h1, Nat.add_mod_right, Nat.mod_eq_of_lt (by omega)]
+    let k := a.toNat - (curSp.toNat - peak)
+    have hk : k < peak := by omega
+    have heq : a = (curSp - BitVec.ofNat 64 peak) + BitVec.ofNat 64 k := by
+      apply BitVec.eq_of_toNat_eq
+      rw [BitVec.toNat_add, hsub, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+      omega
+    exact h k hk heq
+  simp only [decide_eq_false hnot, Bool.false_eq_true, ↓reduceIte]
+
 /-- Single-step read-only / write-protected byte preservation theorem:
-    ANY clean `stepA64ExtLogged` step preserves every write-protected byte `a`. -/
+    ANY clean `stepA64ExtLogged` step (including `BL` with arbitrary `calleeHavoc`) preserves
+    every write-protected byte `a`. -/
 theorem stepA64ExtLogged_write_protected_preserved
-    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec) (calleeHavoc : A64CalleeHavoc)
     (st st' : A64NRState) (instr : A64ExtInstr) (a : BitVec 64)
     (hprot : a64ByteWriteProtected pol a)
-    (hstep : stepA64ExtLogged pol callees st instr = some st') :
+    (hstep : stepA64ExtLogged pol callees calleeHavoc st instr = some st') :
     st'.mem a = st.mem a := by
   cases instr with
   | base bi =>
@@ -636,9 +750,19 @@ theorem stepA64ExtLogged_write_protected_preserved
       · contradiction
       · split at hstep
         · contradiction
-        · split at hstep
+        · rename_i callee _
+          split at hstep
           · contradiction
-          · injection hstep with hst; rw [← hst]
+          · rename_i hnotchk
+            have hchk : checkA64LinkedStackHeadroom pol st.sp callee st.argSize = true := by
+              cases hc : checkA64LinkedStackHeadroom pol st.sp callee st.argSize
+              · simp [hc] at hnotchk
+              · rfl
+            injection hstep with hst
+            rw [← hst]
+            exact havocA64CalleeStack_outside calleeHavoc st.steps st.mem st.sp
+              (callee.peakStackFn st.argSize) a
+              (hprot _ _ (callee_stack_canWrite_of_headroom pol st.sp callee st.argSize hchk))
   | stpSigned rt1 rt2 rn imm7 =>
       simp only [stepA64ExtLogged] at hstep
       split at hstep
@@ -686,14 +810,14 @@ theorem stepA64ExtLogged_write_protected_preserved
       · contradiction
 
 /-- Multi-step Read-Only Buffer Immutability Theorem:
-    for ANY fuel, ANY bytecode `bytes`, and ANY arbitrary initial memory `st.mem`,
-    every write-protected byte (including every byte of every read-only buffer disjoint
-    from stack and writable regions) is preserved bit-for-bit by `execA64ExtLogged`! -/
+    for ANY fuel, ANY bytecode `bytes`, ANY adversarial `calleeHavoc`, and ANY arbitrary initial
+    memory `st.mem`, every write-protected byte (including every byte of every read-only buffer
+    disjoint from stack and writable regions) is preserved bit-for-bit by `execA64ExtLogged`! -/
 theorem execA64ExtLogged_ro_preserved
-    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec) (calleeHavoc : A64CalleeHavoc)
     (bytes : List UInt8) (a : BitVec 64) (hprot : a64ByteWriteProtected pol a) :
     ∀ (fuel : Nat) (st post : A64NRState),
-      execA64ExtLogged pol callees bytes fuel st = some post →
+      execA64ExtLogged pol callees calleeHavoc bytes fuel st = some post →
       post.mem a = st.mem a
   | 0, st, post, hex => by
       simp only [execA64ExtLogged] at hex
@@ -704,11 +828,11 @@ theorem execA64ExtLogged_ro_preserved
       simp only [execA64ExtLogged] at hex
       split at hex
       · injection hex with h; rw [← h]
-      · cases h1 : stepOneA64ExtLogged pol callees bytes st with
+      · cases h1 : stepOneA64ExtLogged pol callees calleeHavoc bytes st with
         | none => simp [h1] at hex
         | some st1 =>
             simp only [h1] at hex
-            have hih := execA64ExtLogged_ro_preserved pol callees bytes a hprot fuel st1 post hex
+            have hih := execA64ExtLogged_ro_preserved pol callees calleeHavoc bytes a hprot fuel st1 post hex
             have hstep_mem : st1.mem a = st.mem a := by
               unfold stepOneA64ExtLogged at h1
               split at h1
@@ -717,15 +841,16 @@ theorem execA64ExtLogged_ro_preserved
                 | none => simp [hd] at h1
                 | some instr =>
                     simp only [hd] at h1
-                    exact stepA64ExtLogged_write_protected_preserved pol callees st st1 instr a hprot h1
+                    exact stepA64ExtLogged_write_protected_preserved pol callees calleeHavoc st st1 instr a hprot h1
             rw [hih, hstep_mem]
 
 /-- Instruction-derived write-trace completeness: every memory byte modified by
-    `stepA64ExtLogged` is explicitly covered by a logged `isWrite = true` event! -/
+    `stepA64ExtLogged` (including callee stack havoc on `BL`) is explicitly covered by a
+    logged `isWrite = true` event! -/
 theorem stepA64ExtLogged_mem_change_logged
-    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec) (calleeHavoc : A64CalleeHavoc)
     (st st' : A64NRState) (instr : A64ExtInstr) (a : BitVec 64)
-    (hstep : stepA64ExtLogged pol callees st instr = some st')
+    (hstep : stepA64ExtLogged pol callees calleeHavoc st instr = some st')
     (hchg : st'.mem a ≠ st.mem a) :
     ∃ ev ∈ st'.log, ev.isWrite = true ∧ ∃ k : Nat, k < ev.width ∧ a = ev.addr + BitVec.ofNat 64 k := by
   cases instr with
@@ -762,9 +887,16 @@ theorem stepA64ExtLogged_mem_change_logged
       · contradiction
       · split at hstep
         · contradiction
-        · split at hstep
+        · rename_i callee _
+          split at hstep
           · contradiction
-          · injection hstep with hst; rw [← hst] at hchg; exact absurd rfl hchg
+          · injection hstep with hst
+            rw [← hst] at hchg ⊢
+            refine ⟨{ isWrite := true, addr := st.sp - BitVec.ofNat 64 (callee.peakStackFn st.argSize),
+                      width := callee.peakStackFn st.argSize }, by simp, rfl, ?_⟩
+            exact Classical.byContradiction (fun hno =>
+              hchg (havocA64CalleeStack_outside calleeHavoc st.steps st.mem st.sp
+                (callee.peakStackFn st.argSize) a (fun k hk heq => hno ⟨k, hk, heq⟩)))
   | stpSigned rt1 rt2 rn imm7 =>
       simp only [stepA64ExtLogged] at hstep
       split at hstep
@@ -846,26 +978,57 @@ structure A64FrameSpec where
 def isA64CalleeSaved (r : A64Reg) : Bool :=
   decide (19 ≤ r.val)
 
+/-- List of all callee-saved register encodings saved by `spec`. -/
+def savedRegEncs (spec : A64FrameSpec) : List Nat :=
+  spec.savedCalleePairs.foldl (fun acc (r1, r2, _) => r1.val :: r2.val :: acc) []
+
+/-- Check that a list of natural numbers has pairwise distinct elements (no duplicates). -/
+def listNoDupNat : List Nat → Bool
+  | [] => true
+  | x :: xs => !xs.contains x && listNoDupNat xs
+
+/-- Check that every saved 16-byte register-pair slot `[off, off + 16)` in `pairs` is
+    pairwise disjoint from every other saved pair slot. -/
+def pairSaveRangesDisjoint : List (A64Reg × A64Reg × Nat) → Bool
+  | [] => true
+  | (_, _, off1) :: rest =>
+      rest.all (fun (_, _, off2) => decide (off1 + 16 ≤ off2 ∨ off2 + 16 ≤ off1)) &&
+      pairSaveRangesDisjoint rest
+
 /-- Validate AAPCS64 stack-frame structural invariants:
     - 16-byte stack alignment (`frameBytes % 16 = 0`) and `frameBytes ≤ 4080`;
+    - concrete `peakStackFn 0 ≥ frameBytes`;
     - every saved pair uses distinct callee-saved registers at 8-byte aligned offsets
       strictly inside `[0, frameBytes - 16]`;
-    - concrete `peakStackFn 0 ≥ frameBytes`. -/
+    - all saved registers across ALL pairs are pairwise distinct (`listNoDupNat`);
+    - all 16-byte save slots `[off, off + 16)` across ALL pairs are pairwise disjoint
+      (`pairSaveRangesDisjoint`). -/
 def validateA64FrameSpec (spec : A64FrameSpec) : Bool :=
   (spec.frameBytes % 16 == 0) &&
   decide (spec.frameBytes ≤ 4080) &&
   decide (spec.frameBytes ≤ spec.peakStackFn 0) &&
   spec.savedCalleePairs.all (fun (r1, r2, off) =>
     isA64CalleeSaved r1 && isA64CalleeSaved r2 && (r1 != r2) &&
-    (off % 8 == 0) && decide (off + 16 ≤ spec.frameBytes))
+    (off % 8 == 0) && decide (off + 16 ≤ spec.frameBytes)) &&
+  listNoDupNat (savedRegEncs spec) &&
+  pairSaveRangesDisjoint spec.savedCalleePairs
 
-/-- List of all callee-saved register encodings saved by `spec`. -/
-def savedRegEncs (spec : A64FrameSpec) : List Nat :=
-  spec.savedCalleePairs.foldl (fun acc (r1, r2, _) => r1.val :: r2.val :: acc) []
+/-- Check whether an `sp`-relative store `[off, off + width)` is strictly inside `[0, frameBytes)`
+    and disjoint from every 16-byte callee-saved pair slot `[saveOff, saveOff + 16)` in `spec`. -/
+def a64StoreDisjointFromSaveArea (spec : A64FrameSpec) (off width : Nat) : Bool :=
+  decide (off + width ≤ spec.frameBytes) &&
+  spec.savedCalleePairs.all (fun (_, _, saveOff) =>
+    decide (off + width ≤ saveOff ∨ saveOff + 16 ≤ off))
 
-/-- Check whether a body instruction writes ONLY caller-saved registers, `xzr`, or
-    explicitly saved callee-saved registers (never `sp`, never unsaved `x19..x30`). -/
-def instrBodyRespectsSaved (saved : List Nat) (instr : A64ExtInstr) : Bool :=
+/-- Check whether a body instruction respects `spec`:
+    - writes ONLY caller-saved registers (`x0..x17`), `xzr`, or explicitly saved callee-saved
+      registers (never `sp`, never unsaved `x19..x30`);
+    - rejects any `sp`-relative body store (`strU64`, `stpSigned`, `strbU8`, `strhU16`, `strU32`)
+      whose byte range overlaps the frame save area (or uses negative `stpSigned` offset);
+    - restricts `ret` strictly to `x30` (`LR`) — rejects `ret` on non-`x30` registers;
+    - requires `x30` (`LR`) saved before any `BL`. -/
+def instrBodyRespectsSaved (spec : A64FrameSpec) (instr : A64ExtInstr) : Bool :=
+  let saved := savedRegEncs spec
   let allowedDst (r : A64Reg5) : Bool :=
     r.val < 18 || r.val == 31 || saved.contains r.val
   let allowedDstNoSp (r : A64Reg5) : Bool :=
@@ -880,26 +1043,567 @@ def instrBodyRespectsSaved (saved : List Nat) (instr : A64ExtInstr) : Bool :=
           allowedDst rd
       | .addImm rd _ _ | .subImm rd _ _ | .andImm rd _ _ | .orrImm rd _ _ | .eorImm rd _ _ =>
           allowedDstNoSp rd
-      | .bCond _ _ | .cbz _ _ | .cbnz _ _ | .strU64 _ _ _ | .ret _ => true
+      | .strU64 _ rn uimm12 =>
+          if rn.val == 31 then a64StoreDisjointFromSaveArea spec (uimm12.toNat * 8) 8 else true
+      | .ret rn =>
+          rn.val == 30
+      | .bCond _ _ | .cbz _ _ | .cbnz _ _ => true
   | .mul rd _ _ | .movk rd _ _ | .ldrhU16 rd _ _ | .ldrU32 rd _ _ => allowedDst rd
-  | .b _ | .strbU8 _ _ _ | .strhU16 _ _ _ | .strU32 _ _ _ | .nop | .brk _ | .dmb _ => true
+  | .b _ | .nop | .brk _ | .dmb _ => true
   | .bl _ => saved.contains 30 -- non-leaf BL requires LR (x30) saved!
-  | .stpSigned _ _ _ _ => true
+  | .stpSigned _ _ rn imm7 =>
+      if rn.val == 31 then
+        !imm7.msb && a64StoreDisjointFromSaveArea spec (imm7.toNat * 8) 16
+      else true
   | .ldpSigned rt1 rt2 _ _ => allowedDst rt1 && allowedDst rt2
+  | .strbU8 _ rn uimm12 =>
+      if rn.val == 31 then a64StoreDisjointFromSaveArea spec uimm12.toNat 1 else true
+  | .strhU16 _ rn uimm12 =>
+      if rn.val == 31 then a64StoreDisjointFromSaveArea spec (uimm12.toNat * 2) 2 else true
+  | .strU32 _ rn uimm12 =>
+      if rn.val == 31 then a64StoreDisjointFromSaveArea spec (uimm12.toNat * 4) 4 else true
 
 /-- Validate a complete AArch64 machine-word body under `spec`:
-    every word decodes cleanly under `decodeA64Ext` and obeys `instrBodyRespectsSaved`. -/
+    `spec` passes `validateA64FrameSpec`, `bodyWords` is non-empty, and every word decodes
+    cleanly under `decodeA64Ext` and obeys `instrBodyRespectsSaved spec`. -/
 def validateA64BodyWords (spec : A64FrameSpec) (bodyWords : List UInt32) : Bool :=
   validateA64FrameSpec spec &&
   !bodyWords.isEmpty &&
   bodyWords.all (fun w =>
     match decodeA64Ext w with
-    | some instr => instrBodyRespectsSaved (savedRegEncs spec) instr
+    | some instr => instrBodyRespectsSaved spec instr
     | none => false)
 
 /-- Strict AAPCS64 callee-saved preservation predicate on `A64NRState`. -/
 def a64NRCalleeSavedPreserved (init : A64NRInit) (post : A64NRState) : Prop :=
   (∀ r ∈ a64CalleeSavedRegs, post.regs r = init.regs r) ∧ post.sp = init.sp
+
+/-- Byte `a` lies inside one of the 16-byte callee-saved pair slots `[sp + saveOff, sp + saveOff + 16)`
+    declared by `spec`. -/
+def a64SaveAreaByte (sp : BitVec 64) (spec : A64FrameSpec) (a : BitVec 64) : Prop :=
+  ∃ p ∈ spec.savedCalleePairs,
+    sp.toNat + p.2.2 ≤ a.toNat ∧ a.toNat < sp.toNat + p.2.2 + 16
+
+private theorem nat_testBit_byte_slice_a64 (n shift j : Nat) (hlo : shift ≤ j) (hhi : j < shift + 8) :
+    ((n / 2 ^ shift) % 256).testBit (j - shift) = n.testBit j := by
+  rw [show (256 : Nat) = 2 ^ 8 by rfl, Nat.testBit_mod_two_pow]
+  have hlt : j - shift < 8 := by omega
+  simp only [hlt, decide_true, Bool.true_and]
+  rw [Nat.testBit_div_two_pow]
+  have hadd : (j - shift) + shift = j := by omega
+  rw [hadd]
+
+private theorem word32_reassemble_le_a64 (w : UInt32) :
+    UInt32.ofNat
+      ((UInt8.ofNat (w.toNat &&& 0xff)).toNat |||
+       ((UInt8.ofNat ((w.toNat >>> 8) &&& 0xff)).toNat <<< 8) |||
+       ((UInt8.ofNat ((w.toNat >>> 16) &&& 0xff)).toNat <<< 16) |||
+       ((UInt8.ofNat ((w.toNat >>> 24) &&& 0xff)).toNat <<< 24)) = w := by
+  apply UInt32.eq_of_toBitVec_eq
+  apply BitVec.eq_of_toNat_eq
+  have hlt : w.toNat < 2 ^ 32 := w.toBitVec.isLt
+  have hb0 : (UInt8.ofNat (w.toNat &&& 0xff)).toNat = w.toNat % 256 := by
+    have h1 : w.toNat &&& 0xff = w.toNat % 256 := by
+      simpa using Nat.and_two_pow_sub_one_eq_mod w.toNat 8
+    rw [h1, UInt8.toNat_ofNat', Nat.mod_eq_of_lt (Nat.mod_lt _ (by decide))]
+  have hb1 : (UInt8.ofNat ((w.toNat >>> 8) &&& 0xff)).toNat = (w.toNat / 2 ^ 8) % 256 := by
+    have h1 : (w.toNat >>> 8) &&& 0xff = (w.toNat >>> 8) % 256 := by
+      simpa using Nat.and_two_pow_sub_one_eq_mod (w.toNat >>> 8) 8
+    rw [h1, Nat.shiftRight_eq_div_pow, UInt8.toNat_ofNat',
+        Nat.mod_eq_of_lt (Nat.mod_lt _ (by decide))]
+  have hb2 : (UInt8.ofNat ((w.toNat >>> 16) &&& 0xff)).toNat = (w.toNat / 2 ^ 16) % 256 := by
+    have h1 : (w.toNat >>> 16) &&& 0xff = (w.toNat >>> 16) % 256 := by
+      simpa using Nat.and_two_pow_sub_one_eq_mod (w.toNat >>> 16) 8
+    rw [h1, Nat.shiftRight_eq_div_pow, UInt8.toNat_ofNat',
+        Nat.mod_eq_of_lt (Nat.mod_lt _ (by decide))]
+  have hb3 : (UInt8.ofNat ((w.toNat >>> 24) &&& 0xff)).toNat = (w.toNat / 2 ^ 24) % 256 := by
+    have h1 : (w.toNat >>> 24) &&& 0xff = (w.toNat >>> 24) % 256 := by
+      simpa using Nat.and_two_pow_sub_one_eq_mod (w.toNat >>> 24) 8
+    rw [h1, Nat.shiftRight_eq_div_pow, UInt8.toNat_ofNat',
+        Nat.mod_eq_of_lt (Nat.mod_lt _ (by decide))]
+  have hsum :
+      (w.toNat % 256) |||
+      (((w.toNat / 2 ^ 8) % 256) <<< 8) |||
+      (((w.toNat / 2 ^ 16) % 256) <<< 16) |||
+      (((w.toNat / 2 ^ 24) % 256) <<< 24) = w.toNat := by
+    apply Nat.eq_of_testBit_eq
+    intro j
+    simp only [Nat.testBit_or, Nat.testBit_shiftLeft]
+    have hmod_ge : ∀ x k : Nat, 8 ≤ k → (x % 256).testBit k = false := fun x k hk => by
+      rw [show (256 : Nat) = 2 ^ 8 by rfl, Nat.testBit_mod_two_pow]
+      simp [show ¬ (k < 8) by omega]
+    by_cases hj8 : j < 8
+    · have h0 : (w.toNat % 256).testBit j = w.toNat.testBit j := by
+        rw [show (256 : Nat) = 2 ^ 8 by rfl, Nat.testBit_mod_two_pow]; simp [hj8]
+      simp [show ¬ (8 ≤ j) by omega, show ¬ (16 ≤ j) by omega, show ¬ (24 ≤ j) by omega, h0]
+    · by_cases hj16 : j < 16
+      · simp [show 8 ≤ j by omega, show ¬ (16 ≤ j) by omega, show ¬ (24 ≤ j) by omega,
+          hmod_ge _ j (by omega), nat_testBit_byte_slice_a64 w.toNat 8 j (by omega) (by omega)]
+      · by_cases hj24 : j < 24
+        · simp [show 8 ≤ j by omega, show 16 ≤ j by omega, show ¬ (24 ≤ j) by omega,
+            hmod_ge _ j (by omega), hmod_ge _ (j - 8) (by omega),
+            nat_testBit_byte_slice_a64 w.toNat 16 j (by omega) (by omega)]
+        · by_cases hj32 : j < 32
+          · simp [show 8 ≤ j by omega, show 16 ≤ j by omega, show 24 ≤ j by omega,
+              hmod_ge _ j (by omega), hmod_ge _ (j - 8) (by omega), hmod_ge _ (j - 16) (by omega),
+              nat_testBit_byte_slice_a64 w.toNat 24 j (by omega) (by omega)]
+          · have hw0 : w.toNat.testBit j = false :=
+              Nat.testBit_lt_two_pow (Nat.lt_of_lt_of_le hlt (Nat.pow_le_pow_right (by omega) (by omega)))
+            simp [show 8 ≤ j by omega, show 16 ≤ j by omega, show 24 ≤ j by omega,
+              hmod_ge _ j (by omega), hmod_ge _ (j - 8) (by omega), hmod_ge _ (j - 16) (by omega),
+              hmod_ge _ (j - 24) (by omega), hw0]
+  simp only [hb0, hb1, hb2, hb3, hsum]
+  exact Nat.mod_eq_of_lt hlt
+
+private theorem fetchWord32Le_wordsToLeBytes_mem :
+    ∀ (ws : List UInt32) (off : Nat) (w : UInt32),
+      fetchWord32Le (wordsToLeBytes ws) off = some w → w ∈ ws
+  | [], off, w, h => by
+      simp only [wordsToLeBytes, fetchWord32Le] at h
+      split at h
+      · contradiction
+      · simp at h
+  | w0 :: rest, off, w, h => by
+      simp only [wordsToLeBytes, fetchWord32Le] at h
+      split at h
+      · contradiction
+      · rename_i hmod
+        have hmod0 : off % 4 = 0 := by
+          cases hc : (off % 4 == 0)
+          · simp [bne, hc] at hmod
+          · exact of_decide_eq_true hc
+        by_cases hz : off = 0
+        · subst hz
+          simp only [word32ToLeBytes, List.cons_append, List.nil_append,
+            List.getElem?_cons_zero, List.getElem?_cons_succ, Option.some.injEq] at h
+          have heq : w0 = w := (word32_reassemble_le_a64 w0).symm.trans h
+          subst heq
+          exact List.mem_cons_self
+        · have hge4 : 4 ≤ off := by omega
+          have hlen : (word32ToLeBytes w0).length = 4 := rfl
+          have hidx : ∀ k : Nat,
+              (word32ToLeBytes w0 ++ wordsToLeBytes rest)[off + k]? =
+                (wordsToLeBytes rest)[(off - 4) + k]? := fun k => by
+            rw [List.getElem?_append_right (by omega), hlen]
+            congr 1; omega
+          have h0 := hidx 0; simp only [Nat.add_zero] at h0
+          rw [h0, hidx 1, hidx 2, hidx 3] at h
+          have hsub_mod : ((off - 4) % 4 != 0) = false := by
+            have : (off - 4) % 4 = 0 := by omega
+            simp [this]
+          have hrec : fetchWord32Le (wordsToLeBytes rest) (off - 4) = some w := by
+            unfold fetchWord32Le
+            rw [hsub_mod]
+            exact h
+          exact List.mem_cons_of_mem w0 (fetchWord32Le_wordsToLeBytes_mem rest (off - 4) w hrec)
+
+private theorem a64CalleeSaved_ge19 (r : A64Reg) (hr : r ∈ a64CalleeSavedRegs) : 19 ≤ r.val := by
+  simp only [a64CalleeSavedRegs, List.mem_cons, List.not_mem_nil, or_false] at hr
+  rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide
+
+private theorem writeRegZ_preserves_unsaved_callee
+    (saved : List Nat) (regs : A64RegFile) (rd : A64Reg5) (v : BitVec 64) (r : A64Reg)
+    (hr : r ∈ a64CalleeSavedRegs) (hns : !(saved.contains r.val) = true)
+    (hallow : (rd.val < 18 || rd.val == 31 || saved.contains rd.val) = true) :
+    writeRegZ regs rd v r = regs r := by
+  have h19 : 19 ≤ r.val := a64CalleeSaved_ge19 r hr
+  have hnotSaved : saved.contains r.val = false := by
+    cases hc : saved.contains r.val <;> simp_all
+  unfold writeRegZ
+  split
+  · rename_i hlt31
+    have hne : r.val ≠ rd.val := by
+      intro heq
+      rw [← heq, hnotSaved] at hallow
+      have h1 : decide (r.val < 18) = false := decide_eq_false (by omega)
+      have h2 : (r.val == 31) = false := beq_false_of_ne (by have := r.isLt; omega)
+      simp [h1, h2] at hallow
+    have hneq : (r == ⟨rd.val, hlt31⟩) = false := by
+      apply beq_false_of_ne
+      intro heq
+      exact hne (congrArg Fin.val heq)
+    simp only [hneq, Bool.false_eq_true, ↓reduceIte]
+  · rfl
+
+private theorem writeRegSp_preserves_unsaved_callee
+    (saved : List Nat) (regs : A64RegFile) (sp : BitVec 64) (rd : A64Reg5) (v : BitVec 64)
+    (hallow : (rd.val < 18 || saved.contains rd.val) = true)
+    (hsavedLt31 : ∀ x ∈ saved, x < 31) :
+    (writeRegSp regs sp rd v).2 = sp ∧
+    ∀ r ∈ a64CalleeSavedRegs, !(saved.contains r.val) = true →
+      (writeRegSp regs sp rd v).1 r = regs r := by
+  have hrd_lt31 : rd.val < 31 := by
+    simp only [Bool.or_eq_true, decide_eq_true_eq] at hallow
+    rcases hallow with h18 | hin
+    · omega
+    · exact hsavedLt31 rd.val (List.contains_iff_mem.mp hin)
+  unfold writeRegSp
+  simp only [hrd_lt31, ↓reduceDIte]
+  refine ⟨trivial, ?_⟩
+  intro r hr hns
+  have h19 : 19 ≤ r.val := a64CalleeSaved_ge19 r hr
+  have hnotSaved : saved.contains r.val = false := by
+    cases hc : saved.contains r.val <;> simp_all
+  have hne : r.val ≠ rd.val := by
+    intro heq
+    rw [← heq, hnotSaved] at hallow
+    have h1 : decide (r.val < 18) = false := decide_eq_false (by omega)
+    simp [h1] at hallow
+  have hneq : (r == ⟨rd.val, hrd_lt31⟩) = false := by
+    apply beq_false_of_ne
+    intro heq
+    exact hne (congrArg Fin.val heq)
+  simp only [hneq, Bool.false_eq_true, ↓reduceIte]
+
+private theorem savedRegEncs_lt31 (spec : A64FrameSpec) :
+    ∀ x ∈ savedRegEncs spec, x < 31 := by
+  have haux : ∀ (pairs : List (A64Reg × A64Reg × Nat)) (acc : List Nat),
+      (∀ y ∈ acc, y < 31) →
+      ∀ x ∈ pairs.foldl (fun a (r1, r2, _) => r1.val :: r2.val :: a) acc, x < 31 := by
+    intro pairs
+    induction pairs with
+    | nil => intro acc hacc x hx; exact hacc x hx
+    | cons hd tl ih =>
+        intro acc hacc x hx
+        rcases hd with ⟨r1, r2, off⟩
+        apply ih (r1.val :: r2.val :: acc) ?_ x hx
+        intro y hy
+        simp only [List.mem_cons] at hy
+        rcases hy with rfl | rfl | hy
+        · exact r1.isLt
+        · exact r2.isLt
+        · exact hacc y hy
+  exact haux spec.savedCalleePairs [] (fun _ h => nomatch h)
+
+/-- Single-step soundness lemma for `instrBodyRespectsSaved`:
+    any single `stepA64ExtLogged` step of a validated body instruction preserves `sp`
+    and preserves every unsaved AAPCS64 callee-saved register `r ∈ a64CalleeSavedRegs`,
+    universally across ALL `pol`, `callees`, and adversarial `calleeHavoc`! -/
+theorem stepA64ExtLogged_body_preserves_callee_saved
+    (spec : A64FrameSpec) (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (calleeHavoc : A64CalleeHavoc) (st st' : A64NRState) (instr : A64ExtInstr)
+    (hresp : instrBodyRespectsSaved spec instr = true)
+    (hstep : stepA64ExtLogged pol callees calleeHavoc st instr = some st') :
+    st'.sp = st.sp ∧
+    (∀ r ∈ a64CalleeSavedRegs, !(savedRegEncs spec).contains r.val = true →
+      st'.regs r = st.regs r) := by
+  have hlt31 := savedRegEncs_lt31 spec
+  cases instr with
+  | base bi =>
+      cases bi with
+      | ldrbU8 rt rn uimm12 =>
+          simp only [stepA64ExtLogged] at hstep
+          split at hstep
+          · injection hstep with hst; rw [← hst]
+            exact ⟨rfl, fun r hr hns => writeRegZ_preserves_unsaved_callee _ _ rt _ r hr hns hresp⟩
+          · contradiction
+      | ldrU64 rt rn uimm12 =>
+          simp only [stepA64ExtLogged] at hstep
+          split at hstep
+          · injection hstep with hst; rw [← hst]
+            exact ⟨rfl, fun r hr hns => writeRegZ_preserves_unsaved_callee _ _ rt _ r hr hns hresp⟩
+          · contradiction
+      | strU64 rt rn uimm12 =>
+          simp only [stepA64ExtLogged] at hstep
+          split at hstep
+          · injection hstep with hst; rw [← hst]; exact ⟨rfl, fun _ _ _ => rfl⟩
+          · contradiction
+      | addReg rd _ _ | subReg rd _ _ | subsReg rd _ _ | subsImm rd _ _
+      | andReg rd _ _ | orrReg rd _ _ | eorReg rd _ _
+      | lslReg rd _ _ | lsrReg rd _ _ | lslImm rd _ _ | lsrImm rd _ _
+      | movz rd _ _ | movn rd _ _ | csinc rd _ _ _ =>
+          simp only [stepA64ExtLogged, stepInstrA64] at hstep
+          injection hstep with hst; rw [← hst]
+          exact ⟨rfl, fun r hr hns => writeRegZ_preserves_unsaved_callee _ _ rd _ r hr hns hresp⟩
+      | addImm rd _ _ | subImm rd _ _ | andImm rd _ _ | orrImm rd _ _ | eorImm rd _ _ =>
+          simp only [stepA64ExtLogged, stepInstrA64] at hstep
+          injection hstep with hst; rw [← hst]
+          exact writeRegSp_preserves_unsaved_callee _ _ _ rd _ hresp hlt31
+      | bCond _ _ | cbz _ _ | cbnz _ _ | ret _ =>
+          simp only [stepA64ExtLogged, stepInstrA64] at hstep
+          injection hstep with hst; rw [← hst]; exact ⟨rfl, fun _ _ _ => rfl⟩
+  | mul rd _ _ | movk rd _ _ =>
+      simp only [stepA64ExtLogged] at hstep
+      injection hstep with hst; rw [← hst]
+      exact ⟨rfl, fun r hr hns => writeRegZ_preserves_unsaved_callee _ _ rd _ r hr hns hresp⟩
+  | ldrhU16 rd _ _ | ldrU32 rd _ _ =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+        exact ⟨rfl, fun r hr hns => writeRegZ_preserves_unsaved_callee _ _ rd _ r hr hns hresp⟩
+      · contradiction
+  | b _ | nop | dmb _ =>
+      simp only [stepA64ExtLogged] at hstep
+      injection hstep with hst; rw [← hst]; exact ⟨rfl, fun _ _ _ => rfl⟩
+  | brk _ =>
+      simp only [stepA64ExtLogged] at hstep; contradiction
+  | stpSigned _ _ _ _ | strbU8 _ _ _ | strhU16 _ _ _ | strU32 _ _ _ =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]; exact ⟨rfl, fun _ _ _ => rfl⟩
+      · contradiction
+  | ldpSigned rt1 rt2 _ _ =>
+      simp only [instrBodyRespectsSaved, Bool.and_eq_true] at hresp
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+        refine ⟨rfl, fun r hr hns => ?_⟩
+        dsimp only
+        rw [writeRegZ_preserves_unsaved_callee _ _ rt2 _ r hr hns hresp.2]
+        exact writeRegZ_preserves_unsaved_callee _ _ rt1 _ r hr hns hresp.1
+      · contradiction
+  | bl imm26 =>
+      simp only [instrBodyRespectsSaved] at hresp
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · contradiction
+      · split at hstep
+        · contradiction
+        · split at hstep
+          · contradiction
+          · injection hstep with hst; rw [← hst]
+            refine ⟨rfl, fun r hr hns => ?_⟩
+            have h19 : 19 ≤ r.val := a64CalleeSaved_ge19 r hr
+            have hnot30 : r.val ≠ 30 := by
+              intro h30
+              rw [h30, hresp] at hns
+              exact Bool.noConfusion hns
+            have hne0 : (r.val == 0) = false := beq_false_of_ne (by omega)
+            have hle18 : ¬ (r.val ≤ 18) := by omega
+            have hne30 : (r.val == 30) = false := beq_false_of_ne hnot30
+            simp [havocA64CallerSavedRegs, hne0, hle18, hne30]
+
+/-- **Static Body Validator Soundness Theorem (`validateA64BodyWords_preserves_callee_saved`):**
+    If `validateA64BodyWords spec bodyWords = true`, then across ANY number of steps `k`,
+    ANY memory policy `pol`, ANY linked callees `callees`, and ANY adversarial `calleeHavoc`:
+    1. `sp` is strictly invariant (`post.sp = st.sp`).
+    2. Every unsaved AAPCS64 callee-saved register `r ∈ a64CalleeSavedRegs` (`r ∉ savedRegEncs spec`)
+       is preserved bit-for-bit (`post.regs r = st.regs r`). -/
+theorem validateA64BodyWords_preserves_callee_saved
+    (spec : A64FrameSpec) (bodyWords : List UInt32)
+    (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec) (calleeHavoc : A64CalleeHavoc)
+    (hval : validateA64BodyWords spec bodyWords = true) :
+    ∀ (k : Nat) (st post : A64NRState),
+      execA64ExtSteps pol callees calleeHavoc (wordsToLeBytes bodyWords) k st = some post →
+      post.sp = st.sp ∧
+      (∀ r ∈ a64CalleeSavedRegs, !(savedRegEncs spec).contains r.val = true →
+        post.regs r = st.regs r)
+  | 0, st, post, hex => by
+      simp only [execA64ExtSteps, Option.some.injEq] at hex
+      rw [← hex]
+      exact ⟨rfl, fun _ _ _ => rfl⟩
+  | k + 1, st, post, hex => by
+      simp only [execA64ExtSteps] at hex
+      cases h1 : stepOneA64ExtLogged pol callees calleeHavoc (wordsToLeBytes bodyWords) st with
+      | none => simp [h1] at hex
+      | some st1 =>
+          simp only [h1] at hex
+          have hih := validateA64BodyWords_preserves_callee_saved
+            spec bodyWords pol callees calleeHavoc hval k st1 post hex
+          have hstep1 : st1.sp = st.sp ∧
+              (∀ r ∈ a64CalleeSavedRegs, !(savedRegEncs spec).contains r.val = true →
+                st1.regs r = st.regs r) := by
+            unfold stepOneA64ExtLogged at h1
+            split at h1
+            · injection h1 with heq; rw [← heq]; exact ⟨rfl, fun _ _ _ => rfl⟩
+            · unfold fetchDecodeA64Ext at h1
+              cases hfw : fetchWord32Le (wordsToLeBytes bodyWords) st.pc.toNat with
+              | none => simp [hfw] at h1
+              | some w =>
+                  simp only [hfw] at h1
+                  have hw_mem : w ∈ bodyWords := fetchWord32Le_wordsToLeBytes_mem bodyWords st.pc.toNat w hfw
+                  simp only [validateA64BodyWords, Bool.and_eq_true, List.all_eq_true] at hval
+                  have hw_ok := hval.2 w hw_mem
+                  cases hdec : decodeA64Ext w with
+                  | none => simp [hdec] at h1
+                  | some instr =>
+                      simp only [hdec] at h1 hw_ok
+                      exact stepA64ExtLogged_body_preserves_callee_saved
+                        spec pol callees calleeHavoc st st1 instr hw_ok h1
+          exact ⟨hih.1.trans hstep1.1, fun r hr hns => (hih.2 r hr hns).trans (hstep1.2 r hr hns)⟩
+
+private theorem saveArea_disjoint_sp_store (sp a : BitVec 64) (spec : A64FrameSpec)
+    (off width : Nat) (hspBound : sp.toNat + spec.frameBytes ≤ 2 ^ 64)
+    (hdisj : a64StoreDisjointFromSaveArea spec off width = true)
+    (hsave : a64SaveAreaByte sp spec a) :
+    ∀ k : Nat, k < width → a ≠ (sp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k := by
+  rcases hsave with ⟨⟨r1, r2, saveOff⟩, hmem, hlo, hhi⟩
+  dsimp only at hlo hhi
+  simp only [a64StoreDisjointFromSaveArea, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hdisj
+  have hsep := hdisj.2 (r1, r2, saveOff) hmem
+  dsimp only at hsep
+  intro k hk heq
+  have hnat := congrArg BitVec.toNat heq
+  have hadd : ((sp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k).toNat = sp.toNat + off + k := by
+    rw [BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega),
+        Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+  rw [hadd] at hnat
+  omega
+
+/-- Single-step save-area preservation for `sp`-relative body stores and `BL` callee-stack havoc:
+    for ANY instruction validated by `instrBodyRespectsSaved spec`, every `sp`-relative store
+    (`strU64`, `stpSigned`, `strbU8`, `strhU16`, `strU32`) and every `BL` callee-stack havoc
+    preserves every byte of the callee-saved pair save area `[sp + saveOff, sp + saveOff + 16)`
+    (provided `sp + frameBytes ≤ 2^64`). -/
+theorem stepA64ExtLogged_body_sp_stores_preserve_save_area
+    (spec : A64FrameSpec) (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
+    (calleeHavoc : A64CalleeHavoc) (st st' : A64NRState) (instr : A64ExtInstr) (a : BitVec 64)
+    (hspBound : st.sp.toNat + spec.frameBytes ≤ 2 ^ 64)
+    (hsave : a64SaveAreaByte st.sp spec a)
+    (hresp : instrBodyRespectsSaved spec instr = true)
+    (hnonSp : match instr with
+      | .base (.strU64 _ rn uimm12) =>
+          rn.val ≠ 31 → ∀ k : Nat, k < 8 →
+            a ≠ (readRegSp st.regs st.sp rn + (BitVec.zeroExtend 64 uimm12 <<< 3)) + BitVec.ofNat 64 k
+      | .stpSigned _ _ rn imm7 =>
+          rn.val ≠ 31 → ∀ k : Nat, k < 8 →
+            a ≠ (readRegSp st.regs st.sp rn + pairOffset7 imm7) + BitVec.ofNat 64 k ∧
+            a ≠ ((readRegSp st.regs st.sp rn + pairOffset7 imm7) + 8#64) + BitVec.ofNat 64 k
+      | .strbU8 _ rn uimm12 =>
+          rn.val ≠ 31 → a ≠ readRegSp st.regs st.sp rn + BitVec.zeroExtend 64 uimm12
+      | .strhU16 _ rn uimm12 =>
+          rn.val ≠ 31 → ∀ k : Nat, k < 2 →
+            a ≠ (readRegSp st.regs st.sp rn + (BitVec.zeroExtend 64 uimm12 <<< 1)) + BitVec.ofNat 64 k
+      | .strU32 _ rn uimm12 =>
+          rn.val ≠ 31 → ∀ k : Nat, k < 4 →
+            a ≠ (readRegSp st.regs st.sp rn + (BitVec.zeroExtend 64 uimm12 <<< 2)) + BitVec.ofNat 64 k
+      | _ => True)
+    (hstep : stepA64ExtLogged pol callees calleeHavoc st instr = some st') :
+    st'.mem a = st.mem a := by
+  cases instr with
+  | base bi =>
+      cases bi with
+      | strU64 rt rn uimm12 =>
+          simp only [stepA64ExtLogged] at hstep
+          split at hstep
+          · injection hstep with hst; rw [← hst]
+            by_cases hrn : rn.val = 31
+            · have hsp_r : readRegSp st.regs st.sp rn = st.sp := by
+                unfold readRegSp; simp [show ¬ (rn.val < 31) by omega]
+              have hdisj : a64StoreDisjointFromSaveArea spec (uimm12.toNat * 8) 8 = true := by
+                simp only [instrBodyRespectsSaved, hrn, beq_self_eq_true, ↓reduceIte] at hresp
+                exact hresp
+              have hoff : (BitVec.zeroExtend 64 uimm12 <<< 3) = BitVec.ofNat 64 (uimm12.toNat * 8) := by
+                apply BitVec.eq_of_toNat_eq
+                have hu := uimm12.isLt
+                simp [BitVec.toNat_shiftLeft, BitVec.toNat_setWidth, Nat.shiftLeft_eq]
+              rw [hsp_r, hoff]
+              exact writeMem64Le_outside st.mem _ _ a
+                (saveArea_disjoint_sp_store st.sp a spec (uimm12.toNat * 8) 8 hspBound hdisj hsave)
+            · exact writeMem64Le_outside st.mem _ _ a (hnonSp hrn)
+          · contradiction
+      | ldrbU8 _ _ _ | ldrU64 _ _ _ =>
+          simp only [stepA64ExtLogged] at hstep
+          split at hstep
+          · injection hstep with hst; rw [← hst]
+          · contradiction
+      | addReg _ _ _ | subReg _ _ _ | subsReg _ _ _ | addImm _ _ _ | subImm _ _ _
+      | subsImm _ _ _ | andReg _ _ _ | orrReg _ _ _ | eorReg _ _ _ | andImm _ _ _
+      | orrImm _ _ _ | eorImm _ _ _ | lslReg _ _ _ | lsrReg _ _ _ | lslImm _ _ _
+      | lsrImm _ _ _ | movz _ _ _ | movn _ _ _ | csinc _ _ _ _ | bCond _ _
+      | cbz _ _ | cbnz _ _ | ret _ =>
+          simp only [stepA64ExtLogged, stepInstrA64] at hstep
+          injection hstep with hst; rw [← hst]
+  | mul _ _ _ | movk _ _ _ | b _ | nop | dmb _ =>
+      simp only [stepA64ExtLogged] at hstep
+      injection hstep with hst; rw [← hst]
+  | brk _ =>
+      simp only [stepA64ExtLogged] at hstep; contradiction
+  | ldpSigned _ _ _ _ | ldrhU16 _ _ _ | ldrU32 _ _ _ =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+      · contradiction
+  | bl imm26 =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · contradiction
+      · split at hstep
+        · contradiction
+        · split at hstep
+          · contradiction
+          · injection hstep with hst; rw [← hst]
+            rcases hsave with ⟨⟨_, _, saveOff⟩, _, hlo, _⟩
+            unfold havocA64CalleeStack
+            have hnot : ¬ (a.toNat < st.sp.toNat) := by omega
+            simp [hnot]
+  | stpSigned rt1 rt2 rn imm7 =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+        by_cases hrn : rn.val = 31
+        · have hsp_r : readRegSp st.regs st.sp rn = st.sp := by
+            unfold readRegSp; simp [show ¬ (rn.val < 31) by omega]
+          simp only [instrBodyRespectsSaved, hrn, beq_self_eq_true, ↓reduceIte, Bool.and_eq_true] at hresp
+          have hmsb : imm7.msb = false := by
+            cases hm : imm7.msb <;> simp_all
+          have hpo : pairOffset7 imm7 = BitVec.ofNat 64 (imm7.toNat * 8) := by
+            apply BitVec.eq_of_toNat_eq
+            have hi := imm7.isLt
+            unfold pairOffset7
+            rw [BitVec.toNat_shiftLeft, BitVec.toNat_signExtend, BitVec.toNat_setWidth, hmsb]
+            simp [Nat.shiftLeft_eq]
+          have hdisj := saveArea_disjoint_sp_store st.sp a spec (imm7.toNat * 8) 16 hspBound hresp.2 hsave
+          dsimp only
+          rw [hsp_r, hpo]
+          rw [writeMem64Le_outside _ _ _ a (fun k hk => by
+                have h1 := hdisj (8 + k) (by omega)
+                have heq : (st.sp + BitVec.ofNat 64 (imm7.toNat * 8) + 8#64) + BitVec.ofNat 64 k =
+                    (st.sp + BitVec.ofNat 64 (imm7.toNat * 8)) + BitVec.ofNat 64 (8 + k) := by
+                  rw [BitVec.add_assoc]; congr 1
+                  apply BitVec.eq_of_toNat_eq; simp [BitVec.toNat_add]
+                rw [heq]; exact h1)]
+          exact writeMem64Le_outside st.mem _ _ a (fun k hk => hdisj k (by omega))
+        · dsimp only
+          rw [writeMem64Le_outside _ _ _ a (fun k hk => (hnonSp hrn k hk).2)]
+          exact writeMem64Le_outside st.mem _ _ a (fun k hk => (hnonSp hrn k hk).1)
+      · contradiction
+  | strbU8 rt rn uimm12 =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+        by_cases hrn : rn.val = 31
+        · have hsp_r : readRegSp st.regs st.sp rn = st.sp := by
+            unfold readRegSp; simp [show ¬ (rn.val < 31) by omega]
+          simp only [instrBodyRespectsSaved, hrn, beq_self_eq_true, ↓reduceIte] at hresp
+          have hoff : BitVec.zeroExtend 64 uimm12 = BitVec.ofNat 64 uimm12.toNat := by
+            apply BitVec.eq_of_toNat_eq; have := uimm12.isLt; simp [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega : uimm12.toNat < 2 ^ 64)]
+          rw [hsp_r, hoff]
+          exact writeMem8_outside st.mem _ _ a
+            (by simpa [BitVec.add_zero] using saveArea_disjoint_sp_store st.sp a spec uimm12.toNat 1 hspBound hresp hsave 0 (by omega))
+        · exact writeMem8_outside st.mem _ _ a (hnonSp hrn)
+      · contradiction
+  | strhU16 rt rn uimm12 =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+        by_cases hrn : rn.val = 31
+        · have hsp_r : readRegSp st.regs st.sp rn = st.sp := by
+            unfold readRegSp; simp [show ¬ (rn.val < 31) by omega]
+          simp only [instrBodyRespectsSaved, hrn, beq_self_eq_true, ↓reduceIte] at hresp
+          have hoff : (BitVec.zeroExtend 64 uimm12 <<< 1) = BitVec.ofNat 64 (uimm12.toNat * 2) := by
+            apply BitVec.eq_of_toNat_eq; have := uimm12.isLt; simp [BitVec.toNat_shiftLeft, BitVec.toNat_setWidth, Nat.shiftLeft_eq]
+          rw [hsp_r, hoff]
+          exact writeMem16Le_outside st.mem _ _ a
+            (saveArea_disjoint_sp_store st.sp a spec (uimm12.toNat * 2) 2 hspBound hresp hsave)
+        · exact writeMem16Le_outside st.mem _ _ a (hnonSp hrn)
+      · contradiction
+  | strU32 rt rn uimm12 =>
+      simp only [stepA64ExtLogged] at hstep
+      split at hstep
+      · injection hstep with hst; rw [← hst]
+        by_cases hrn : rn.val = 31
+        · have hsp_r : readRegSp st.regs st.sp rn = st.sp := by
+            unfold readRegSp; simp [show ¬ (rn.val < 31) by omega]
+          simp only [instrBodyRespectsSaved, hrn, beq_self_eq_true, ↓reduceIte] at hresp
+          have hoff : (BitVec.zeroExtend 64 uimm12 <<< 2) = BitVec.ofNat 64 (uimm12.toNat * 4) := by
+            apply BitVec.eq_of_toNat_eq; have := uimm12.isLt; simp [BitVec.toNat_shiftLeft, BitVec.toNat_setWidth, Nat.shiftLeft_eq]
+          rw [hsp_r, hoff]
+          exact writeMem32Le_outside st.mem _ _ a
+            (saveArea_disjoint_sp_store st.sp a spec (uimm12.toNat * 4) 4 hspBound hresp hsave)
+        · exact writeMem32Le_outside st.mem _ _ a (hnonSp hrn)
+      · contradiction
 
 /-! ============================================================================
     SECTION 5: Reusable Register & Execution Helpers (8 MiB `nanoda_bin`-Safe)
@@ -1054,12 +1758,12 @@ private theorem w1_spill_disjoint_save (base : BitVec 64) (off : Nat) (hoff : of
     3. Full AAPCS64 callee-saved & 16-byte `sp` preservation (`x19..x28`, `x29`, `x30`, `sp`).
     4. Every write-protected / read-only byte outside the 32-byte stack frame is untouched! -/
 theorem a64_spill_callee_save_sound
-    (init : A64NRInit) (roRegions : List A64BufRegion)
+    (init : A64NRInit) (roRegions : List A64BufRegion) (calleeHavoc : A64CalleeHavoc)
     (hsp32 : 32 ≤ init.sp.toNat) :
     let spLow := init.sp - 32#64
     let pol : A64MemPolicy := { stackLow := spLow, stackHigh := init.sp, regions := roRegions }
     ∃ post : A64NRState,
-      execA64ExtLogged pol [] a64SpillCalleeSaveBytes 11 (initA64NRState init) = some post ∧
+      execA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes 11 (initA64NRState init) = some post ∧
       post.halted = true ∧
       post.steps = 11 ∧
       post.regs regX0 = init.regs regX0 * init.regs regX1 + init.regs regX0 ∧
@@ -1107,12 +1811,12 @@ theorem a64_spill_callee_save_sound
   let m1 := writeMem64Le init.stackMem0 (spLow + 16#64) (init.regs regX19)
   let m2 := writeMem64Le m1 ((spLow + 16#64) + 8#64) (init.regs regX20)
   let m3 := writeMem64Le m2 spLow (init.regs regX0)
-  have hs0 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s0 =
+  have hs0 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s0 =
       some { s0 with sp := spLow, pc := 4#64, steps := 1 } := by
     simp [s0, initA64NRState, stepOneA64ExtLogged, w1_dec_0, stepA64ExtLogged, stepInstrA64,
           nr_readRegSp_sp, nr_writeRegSp_sp, hz32, spLow]
   let s1 := { s0 with sp := spLow, pc := 4#64, steps := 1 }
-  have hs1 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s1 =
+  have hs1 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s1 =
       some { s1 with mem := m2, pc := 8#64, steps := 2,
                      log := [{ isWrite := true, addr := spLow + 16#64, width := 8 },
                              { isWrite := true, addr := (spLow + 16#64) + 8#64, width := 8 }] } := by
@@ -1122,7 +1826,7 @@ theorem a64_spill_callee_save_sound
     [{ isWrite := true, addr := spLow + 16#64, width := 8 },
      { isWrite := true, addr := (spLow + 16#64) + 8#64, width := 8 }]
   let s2 := { s1 with mem := m2, pc := 8#64, steps := 2, log := log1 }
-  have hs2 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s2 =
+  have hs2 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s2 =
       some { s2 with mem := m3, pc := 12#64, steps := 3,
                      log := log1 ++ [{ isWrite := true, addr := spLow, width := 8 }] } := by
     simp [s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_8, stepA64ExtLogged,
@@ -1130,14 +1834,14 @@ theorem a64_spill_callee_save_sound
   let log2 := log1 ++ [{ isWrite := true, addr := spLow, width := 8 }]
   let s3 := { s2 with mem := m3, pc := 12#64, steps := 3, log := log2 }
   let r4 := writeRegZ init.regs ⟨19, by decide⟩ (init.regs regX0)
-  have hs3 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s3 =
+  have hs3 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s3 =
       some { s3 with regs := r4, pc := 16#64, steps := 4 } := by
     simp [s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_12, stepA64ExtLogged,
           stepInstrA64, nr_readRegZ_31, nr_readRegZ_0, r4]
   let s4 := { s3 with regs := r4, pc := 16#64, steps := 4 }
   have hr4_1 : r4 regX1 = init.regs regX1 := nr_writeRegZ_ne (by decide) _ regX1 (by decide)
   let r5 := writeRegZ r4 ⟨20, by decide⟩ (init.regs regX1)
-  have hs4 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s4 =
+  have hs4 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s4 =
       some { s4 with regs := r5, pc := 20#64, steps := 5 } := by
     simp [s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_16, stepA64ExtLogged,
           stepInstrA64, nr_readRegZ_31, nr_readRegZ_1, r5, hr4_1]
@@ -1148,7 +1852,7 @@ theorem a64_spill_callee_save_sound
     exact nr_writeRegZ_eq (by decide) _
   have hr5_20 : r5 regX20 = init.regs regX1 := nr_writeRegZ_eq (by decide) _
   let r6 := writeRegZ r5 ⟨0, by decide⟩ (init.regs regX0 * init.regs regX1)
-  have hs5 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s5 =
+  have hs5 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s5 =
       some { s5 with regs := r6, pc := 24#64, steps := 6 } := by
     simp [s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_20, stepA64ExtLogged,
           nr_readRegZ_19, nr_readRegZ_20, r6, hr5_19, hr5_20]
@@ -1157,7 +1861,7 @@ theorem a64_spill_callee_save_sound
     readMem64Le_writeMem64Le_eq m2 spLow (init.regs regX0)
   let r7 := writeRegZ r6 ⟨9, by decide⟩ (init.regs regX0)
   let log3 := log2 ++ [{ isWrite := false, addr := spLow, width := 8 }]
-  have hs6 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s6 =
+  have hs6 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s6 =
       some { s6 with regs := r7, pc := 28#64, steps := 7, log := log3 } := by
     simp [s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_24, stepA64ExtLogged,
           nr_readRegSp_sp, hr0, hm3_0, r7, log3]
@@ -1168,7 +1872,7 @@ theorem a64_spill_callee_save_sound
     exact nr_writeRegZ_eq (by decide) _
   have hr7_9 : r7 regX9 = init.regs regX0 := nr_writeRegZ_eq (by decide) _
   let r8 := writeRegZ r7 ⟨0, by decide⟩ (init.regs regX0 * init.regs regX1 + init.regs regX0)
-  have hs7 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s7 =
+  have hs7 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s7 =
       some { s7 with regs := r8, pc := 32#64, steps := 8 } := by
     simp [s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_28, stepA64ExtLogged,
           stepInstrA64, nr_readRegZ_0, nr_readRegZ_9, r8, hr7_0, hr7_9]
@@ -1191,12 +1895,12 @@ theorem a64_spill_callee_save_sound
   let r9 := writeRegZ (writeRegZ r8 ⟨19, by decide⟩ (init.regs regX19)) ⟨20, by decide⟩ (init.regs regX20)
   let log4 := log3 ++ [{ isWrite := false, addr := spLow + 16#64, width := 8 },
                        { isWrite := false, addr := (spLow + 16#64) + 8#64, width := 8 }]
-  have hs8 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s8 =
+  have hs8 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s8 =
       some { s8 with regs := r9, pc := 36#64, steps := 9, log := log4 } := by
     simp [s8, s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_32, stepA64ExtLogged,
           nr_readRegSp_sp, hpo2, hr16, hr24, hm3_16, hm3_24, r9, log4]
   let s9 := { s8 with regs := r9, pc := 36#64, steps := 9, log := log4 }
-  have hs9 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s9 =
+  have hs9 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s9 =
       some { s9 with sp := init.sp, pc := 40#64, steps := 10 } := by
     simp [s9, s8, s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w1_dec_36, stepA64ExtLogged,
           stepInstrA64, nr_readRegSp_sp, nr_writeRegSp_sp, hz32, hsp_restore]
@@ -1213,10 +1917,10 @@ theorem a64_spill_callee_save_sound
           nr_writeRegZ_ne (by decide) _ regLr (by decide)]
     rw [hlr, init.lrMatches]
   let s11 := { s10 with pc := init.retAddr, halted := true, steps := 11 }
-  have hs10 : stepOneA64ExtLogged pol [] a64SpillCalleeSaveBytes s10 = some s11 := by
+  have hs10 : stepOneA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes s10 = some s11 := by
     simp [s11, s10, s9, s8, s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged,
           w1_dec_40, stepA64ExtLogged, stepInstrA64, nr_readRegZ_30, hr9_lr]
-  have hexec : execA64ExtLogged pol [] a64SpillCalleeSaveBytes 11 s0 = some s11 := by
+  have hexec : execA64ExtLogged pol [] calleeHavoc a64SpillCalleeSaveBytes 11 s0 = some s11 := by
     rw [execA64ExtLogged_step rfl hs0,
         execA64ExtLogged_step rfl hs1,
         execA64ExtLogged_step rfl hs2,
@@ -1255,7 +1959,7 @@ theorem a64_spill_callee_save_sound
           nr_writeRegZ_ne (by decide) _ _ (by decide)]
   · -- Read-only / write-protected byte immutability
     intro a hprot
-    exact execA64ExtLogged_ro_preserved pol [] a64SpillCalleeSaveBytes a hprot 11 s0 s11 hexec
+    exact execA64ExtLogged_ro_preserved pol [] calleeHavoc a64SpillCalleeSaveBytes a hprot 11 s0 s11 hexec
 
 /-! ============================================================================
     SECTION 7: Witness 2 — Bounded Loop Over Read-Only Buffer & Closed-Form Steps
@@ -1343,22 +2047,12 @@ private theorem w2_dec_56 : fetchDecodeA64Ext a64BoundedLoopRoBytes 56 = some (.
 private theorem w2_br_exit : (20#64 : BitVec 64) + branchOffset19 6#19 = 44#64 := rfl
 private theorem w2_br_back : (40#64 : BitVec 64) + branchOffset26 0x3fffffa#26 = 16#64 := rfl
 
-/-- Exact `k`-step transition relation (without requiring halt at step `k`) for compositional
-    loop invariants; composes seamlessly with `execA64ExtLogged`! -/
-def execA64ExtSteps (pol : A64MemPolicy) (callees : List A64LinkedCalleeSpec)
-    (bytes : List UInt8) : Nat → A64NRState → Option A64NRState
-  | 0, st => some st
-  | k + 1, st =>
-      match stepOneA64ExtLogged pol callees bytes st with
-      | some st' => execA64ExtSteps pol callees bytes k st'
-      | none => none
-
 private theorem execA64ExtLogged_of_steps {pol : A64MemPolicy} {callees : List A64LinkedCalleeSpec}
-    {bytes : List UInt8} :
+    {calleeHavoc : A64CalleeHavoc} {bytes : List UInt8} :
     ∀ (k rem : Nat) (st mid post : A64NRState),
-      execA64ExtSteps pol callees bytes k st = some mid →
-      execA64ExtLogged pol callees bytes rem mid = some post →
-      execA64ExtLogged pol callees bytes (k + rem) st = some post
+      execA64ExtSteps pol callees calleeHavoc bytes k st = some mid →
+      execA64ExtLogged pol callees calleeHavoc bytes rem mid = some post →
+      execA64ExtLogged pol callees calleeHavoc bytes (k + rem) st = some post
   | 0, rem, st, mid, post, hsteps, hrest => by
       simp only [execA64ExtSteps] at hsteps
       injection hsteps with h
@@ -1366,7 +2060,7 @@ private theorem execA64ExtLogged_of_steps {pol : A64MemPolicy} {callees : List A
       simpa using hrest
   | k + 1, rem, st, mid, post, hsteps, hrest => by
       simp only [execA64ExtSteps] at hsteps
-      cases h1 : stepOneA64ExtLogged pol callees bytes st with
+      cases h1 : stepOneA64ExtLogged pol callees calleeHavoc bytes st with
       | none => simp [h1] at hsteps
       | some st1 =>
           simp only [h1] at hsteps
@@ -1404,21 +2098,15 @@ private theorem w2_canRead_ro (pol : A64MemPolicy) (buf : BitVec 64) (n k : Nat)
     exact ⟨⟨buf, n, false⟩, hro, hs⟩
   simp [hany]
 
-private theorem execA64ExtSteps_step {pol : A64MemPolicy} {callees : List A64LinkedCalleeSpec}
-    {bytes : List UInt8} {k : Nat} {st st' : A64NRState}
-    (hs : stepOneA64ExtLogged pol callees bytes st = some st') :
-    execA64ExtSteps pol callees bytes (k + 1) st = execA64ExtSteps pol callees bytes k st' := by
-  simp [execA64ExtSteps, hs]
-
 /-- Base case (`k = n`) for Witness 2 loop: 2 steps exit from `pc = 16` to `pc = 44`. -/
 private theorem w2_loop_exit
-    (pol : A64MemPolicy) (n : Nat) (st : A64NRState)
+    (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (n : Nat) (st : A64NRState)
     (hnh : st.halted = false)
     (hpc : st.pc = 16#64)
     (hx1 : st.regs regX1 = BitVec.ofNat 64 n)
     (hx20 : st.regs regX20 = BitVec.ofNat 64 n) :
     ∃ stExit : A64NRState,
-      execA64ExtSteps pol [] a64BoundedLoopRoBytes 2 st = some stExit ∧
+      execA64ExtSteps pol [] calleeHavoc a64BoundedLoopRoBytes 2 st = some stExit ∧
       stExit.halted = false ∧
       stExit.pc = 44#64 ∧
       stExit.sp = st.sp ∧
@@ -1429,14 +2117,14 @@ private theorem w2_loop_exit
   let st1 : A64NRState :=
     { st with flags := subFlags64 (BitVec.ofNat 64 n) (BitVec.ofNat 64 n),
               pc := 20#64, steps := st.steps + 1 }
-  have hs0 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st = some st1 := by
+  have hs0 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st = some st1 := by
     simp [st1, stepOneA64ExtLogged, hnh, hpc, w2_dec_16, stepA64ExtLogged, stepInstrA64,
           nr_readRegZ_20, nr_readRegZ_1, nr_writeRegZ_31, hx20, hx1]
   have heval : evalCond st1.flags .hs = true := by
     simp [st1, evalCond, subFlags64]
   let st2 : A64NRState :=
     { st with flags := st1.flags, pc := 44#64, steps := st.steps + 2 }
-  have hs1 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st1 = some st2 := by
+  have hs1 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st1 = some st2 := by
     simp [st2, st1, stepOneA64ExtLogged, hnh, w2_dec_20, stepA64ExtLogged, stepInstrA64,
           heval, w2_br_exit]
   refine ⟨st2, ?_, hnh, rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -1444,20 +2132,20 @@ private theorem w2_loop_exit
   rfl
 
 -- Factored single-step lemmas for Witness 2 loop body (8 MiB `nanoda_bin` stack & speed safe).
-private theorem w2_step_16 (pol : A64MemPolicy) (n k : Nat) (st : A64NRState)
+private theorem w2_step_16 (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (n k : Nat) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 16#64)
     (hx1 : st.regs regX1 = BitVec.ofNat 64 n) (hx20 : st.regs regX20 = BitVec.ofNat 64 k) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with flags := subFlags64 (BitVec.ofNat 64 k) (BitVec.ofNat 64 n),
                      pc := 20#64, steps := st.steps + 1 } := by
   simp [stepOneA64ExtLogged, hnh, hpc, w2_dec_16, stepA64ExtLogged, stepInstrA64,
         nr_readRegZ_20, nr_readRegZ_1, nr_writeRegZ_31, hx20, hx1]
 
-private theorem w2_step_20_not_taken (pol : A64MemPolicy) (n k : Nat)
+private theorem w2_step_20_not_taken (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (n k : Nat)
     (hk : k < n) (hn : n < 2 ^ 64) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 20#64)
     (hfl : st.flags = subFlags64 (BitVec.ofNat 64 k) (BitVec.ofNat 64 n)) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with pc := 24#64, steps := st.steps + 1 } := by
   have hknat : (BitVec.ofNat 64 k).toNat = k := by
     rw [BitVec.toNat_ofNat]; exact Nat.mod_eq_of_lt (by omega)
@@ -1468,39 +2156,39 @@ private theorem w2_step_20_not_taken (pol : A64MemPolicy) (n k : Nat)
     omega
   simp [stepOneA64ExtLogged, hnh, hpc, hfl, w2_dec_20, stepA64ExtLogged, stepInstrA64, hev]
 
-private theorem w2_step_24 (pol : A64MemPolicy) (buf : BitVec 64) (k : Nat) (st : A64NRState)
+private theorem w2_step_24 (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (buf : BitVec 64) (k : Nat) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 24#64)
     (hx0 : st.regs regX0 = buf) (hx20 : st.regs regX20 = BitVec.ofNat 64 k) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with regs := writeRegZ st.regs ⟨9, by decide⟩ (buf + BitVec.ofNat 64 k),
                      pc := 28#64, steps := st.steps + 1 } := by
   simp [stepOneA64ExtLogged, hnh, hpc, w2_dec_24, stepA64ExtLogged, stepInstrA64,
         nr_readRegZ_0, nr_readRegZ_20, hx0, hx20]
 
-private theorem w2_step_28 (pol : A64MemPolicy) (buf : BitVec 64) (k : Nat) (st : A64NRState)
+private theorem w2_step_28 (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (buf : BitVec 64) (k : Nat) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 28#64)
     (hr9 : st.regs regX9 = buf + BitVec.ofNat 64 k)
     (hcanr : a64CanReadRange pol (buf + BitVec.ofNat 64 k) 1 = true) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with regs := writeRegZ st.regs ⟨10, by decide⟩
                                (BitVec.zeroExtend 64 (st.mem (buf + BitVec.ofNat 64 k)).toBitVec),
                      pc := 32#64, steps := st.steps + 1,
                      log := st.log ++ [{ isWrite := false, addr := buf + BitVec.ofNat 64 k, width := 1 }] } := by
   simp [stepOneA64ExtLogged, hnh, hpc, w2_dec_28, stepA64ExtLogged, nr_readRegSp_9, hr9, hcanr]
 
-private theorem w2_step_32 (pol : A64MemPolicy) (bval : BitVec 64) (st : A64NRState)
+private theorem w2_step_32 (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (bval : BitVec 64) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 32#64)
     (hx10 : st.regs regX10 = bval) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with regs := writeRegZ st.regs ⟨19, by decide⟩ (st.regs regX19 + bval),
                      pc := 36#64, steps := st.steps + 1 } := by
   simp [stepOneA64ExtLogged, hnh, hpc, w2_dec_32, stepA64ExtLogged, stepInstrA64,
         nr_readRegZ_19, nr_readRegZ_10, hx10]
 
-private theorem w2_step_36 (pol : A64MemPolicy) (k : Nat) (hk : k + 1 < 2 ^ 64) (st : A64NRState)
+private theorem w2_step_36 (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (k : Nat) (hk : k + 1 < 2 ^ 64) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 36#64)
     (hr20 : st.regs regX20 = BitVec.ofNat 64 k) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with regs := writeRegZ st.regs ⟨20, by decide⟩ (BitVec.ofNat 64 (k + 1)),
                      pc := 40#64, steps := st.steps + 1 } := by
   have hk1 : BitVec.ofNat 64 k + 1#64 = BitVec.ofNat 64 (k + 1) := by
@@ -1511,9 +2199,9 @@ private theorem w2_step_36 (pol : A64MemPolicy) (k : Nat) (hk : k + 1 < 2 ^ 64) 
   simp [stepOneA64ExtLogged, hnh, hpc, w2_dec_36, stepA64ExtLogged, stepInstrA64,
         nr_readRegSp_20, nr_writeRegSp_20, hr20, hk1]
 
-private theorem w2_step_40 (pol : A64MemPolicy) (st : A64NRState)
+private theorem w2_step_40 (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (st : A64NRState)
     (hnh : st.halted = false) (hpc : st.pc = 40#64) :
-    stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st =
+    stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st =
       some { st with pc := 16#64, steps := st.steps + 1 } := by
   simp [stepOneA64ExtLogged, hnh, hpc, w2_dec_40, stepA64ExtLogged, w2_br_back]
 
@@ -1521,7 +2209,7 @@ private theorem w2_step_40 (pol : A64MemPolicy) (st : A64NRState)
     increment `x20` by `1`, accumulate `mem[buf + k]` into `x19`, and preserve `sp`, `mem`,
     `retAddr`, and all registers other than `x9, x10, x19, x20`. -/
 private theorem w2_loop_iter
-    (pol : A64MemPolicy) (buf : BitVec 64) (n k : Nat)
+    (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (buf : BitVec 64) (n k : Nat)
     (hn : buf.toNat + n < 2 ^ 64) (hk_lt_n : k < n)
     (hro : A64BufRegion.mk buf n false ∈ pol.regions)
     (st : A64NRState)
@@ -1531,7 +2219,7 @@ private theorem w2_loop_iter
     (hx1 : st.regs regX1 = BitVec.ofNat 64 n)
     (hx20 : st.regs regX20 = BitVec.ofNat 64 k) :
     ∃ st7 : A64NRState,
-      execA64ExtSteps pol [] a64BoundedLoopRoBytes 7 st = some st7 ∧
+      execA64ExtSteps pol [] calleeHavoc a64BoundedLoopRoBytes 7 st = some st7 ∧
       st7.halted = false ∧
       st7.pc = 16#64 ∧
       st7.sp = st.sp ∧
@@ -1548,16 +2236,16 @@ private theorem w2_loop_iter
   let st1 : A64NRState :=
     { st with flags := subFlags64 (BitVec.ofNat 64 k) (BitVec.ofNat 64 n),
               pc := 20#64, steps := st.steps + 1 }
-  have hs1 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st = some st1 :=
-    w2_step_16 pol n k st hnh hpc hx1 hx20
+  have hs1 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st = some st1 :=
+    w2_step_16 pol calleeHavoc n k st hnh hpc hx1 hx20
   let st2 : A64NRState := { st1 with pc := 24#64, steps := st1.steps + 1 }
-  have hs2 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st1 = some st2 :=
-    w2_step_20_not_taken pol n k hk_lt_n hn_lt st1 hnh rfl rfl
+  have hs2 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st1 = some st2 :=
+    w2_step_20_not_taken pol calleeHavoc n k hk_lt_n hn_lt st1 hnh rfl rfl
   let st3 : A64NRState :=
     { st2 with regs := writeRegZ st2.regs ⟨9, by decide⟩ (buf + BitVec.ofNat 64 k),
                pc := 28#64, steps := st2.steps + 1 }
-  have hs3 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st2 = some st3 :=
-    w2_step_24 pol buf k st2 hnh rfl hx0 hx20
+  have hs3 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st2 = some st3 :=
+    w2_step_24 pol calleeHavoc buf k st2 hnh rfl hx0 hx20
   have hr3_9 : st3.regs regX9 = buf + BitVec.ofNat 64 k :=
     nr_writeRegZ_eq (regs := st2.regs) (n := 9) (by decide) _
   have hcanr := w2_canRead_ro pol buf n k hn hk_lt_n hro
@@ -1566,8 +2254,8 @@ private theorem w2_loop_iter
                          (BitVec.zeroExtend 64 (st3.mem (buf + BitVec.ofNat 64 k)).toBitVec),
                pc := 32#64, steps := st3.steps + 1,
                log := st3.log ++ [{ isWrite := false, addr := buf + BitVec.ofNat 64 k, width := 1 }] }
-  have hs4 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st3 = some st4 :=
-    w2_step_28 pol buf k st3 hnh rfl hr3_9 hcanr
+  have hs4 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st3 = some st4 :=
+    w2_step_28 pol calleeHavoc buf k st3 hnh rfl hr3_9 hcanr
   have hr4_10 : st4.regs regX10 = bval :=
     nr_writeRegZ_eq (regs := st3.regs) (n := 10) (by decide) _
   have hr4_19 : st4.regs regX19 = st.regs regX19 := by
@@ -1577,8 +2265,8 @@ private theorem w2_loop_iter
   let st5 : A64NRState :=
     { st4 with regs := writeRegZ st4.regs ⟨19, by decide⟩ (st4.regs regX19 + bval),
                pc := 36#64, steps := st4.steps + 1 }
-  have hs5 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st4 = some st5 :=
-    w2_step_32 pol bval st4 hnh rfl hr4_10
+  have hs5 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st4 = some st5 :=
+    w2_step_32 pol calleeHavoc bval st4 hnh rfl hr4_10
   have hr5_20 : st5.regs regX20 = BitVec.ofNat 64 k := by
     dsimp only [st5, st4, st3, st2, st1]
     rw [nr_writeRegZ_ne (by decide) _ regX20 (by decide),
@@ -1587,11 +2275,11 @@ private theorem w2_loop_iter
   let st6 : A64NRState :=
     { st5 with regs := writeRegZ st5.regs ⟨20, by decide⟩ (BitVec.ofNat 64 (k + 1)),
                pc := 40#64, steps := st5.steps + 1 }
-  have hs6 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st5 = some st6 :=
-    w2_step_36 pol k (by omega) st5 hnh rfl hr5_20
+  have hs6 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st5 = some st6 :=
+    w2_step_36 pol calleeHavoc k (by omega) st5 hnh rfl hr5_20
   let st7 : A64NRState := { st6 with pc := 16#64, steps := st6.steps + 1 }
-  have hs7 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes st6 = some st7 :=
-    w2_step_40 pol st6 hnh rfl
+  have hs7 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes st6 = some st7 :=
+    w2_step_40 pol calleeHavoc st6 hnh rfl
   have hr7_other : ∀ r : A64Reg, r ≠ regX9 → r ≠ regX10 → r ≠ regX19 → r ≠ regX20 →
       st7.regs r = st.regs r := by
     intro r h9 h10 h19 h20
@@ -1624,17 +2312,17 @@ private theorem w2_loop_iter
   rfl
 
 private theorem execA64ExtSteps_add {pol : A64MemPolicy} {callees : List A64LinkedCalleeSpec}
-    {bytes : List UInt8} :
+    {calleeHavoc : A64CalleeHavoc} {bytes : List UInt8} :
     ∀ (k1 k2 : Nat) (st mid post : A64NRState),
-      execA64ExtSteps pol callees bytes k1 st = some mid →
-      execA64ExtSteps pol callees bytes k2 mid = some post →
-      execA64ExtSteps pol callees bytes (k1 + k2) st = some post
+      execA64ExtSteps pol callees calleeHavoc bytes k1 st = some mid →
+      execA64ExtSteps pol callees calleeHavoc bytes k2 mid = some post →
+      execA64ExtSteps pol callees calleeHavoc bytes (k1 + k2) st = some post
   | 0, k2, st, mid, post, h1, h2 => by
       simp only [execA64ExtSteps] at h1
       injection h1 with h; subst h; simpa using h2
   | k1 + 1, k2, st, mid, post, h1, h2 => by
       simp only [execA64ExtSteps] at h1
-      cases hs : stepOneA64ExtLogged pol callees bytes st with
+      cases hs : stepOneA64ExtLogged pol callees calleeHavoc bytes st with
       | none => simp [hs] at h1
       | some st1 =>
           simp only [hs] at h1
@@ -1647,7 +2335,8 @@ private theorem execA64ExtSteps_add {pol : A64MemPolicy} {callees : List A64Link
     exactly `7 * (n - k) + 2` steps reach loop exit `pc = 44` with `x19 = acc + sum(buf[k..n))`,
     identical memory, unchanged `sp`, and unchanged `x0`, `x1`, `x21..x30`. -/
 private theorem w2_loop_invariant
-    (pol : A64MemPolicy) (buf : BitVec 64) (n : Nat) (hn : buf.toNat + n < 2 ^ 64)
+    (pol : A64MemPolicy) (calleeHavoc : A64CalleeHavoc) (buf : BitVec 64) (n : Nat)
+    (hn : buf.toNat + n < 2 ^ 64)
     (hro : A64BufRegion.mk buf n false ∈ pol.regions) :
     ∀ (rem k : Nat) (st : A64NRState),
       k + rem = n →
@@ -1657,7 +2346,7 @@ private theorem w2_loop_invariant
       st.regs regX1 = BitVec.ofNat 64 n →
       st.regs regX20 = BitVec.ofNat 64 k →
       ∃ stExit : A64NRState,
-        execA64ExtSteps pol [] a64BoundedLoopRoBytes (7 * rem + 2) st = some stExit ∧
+        execA64ExtSteps pol [] calleeHavoc a64BoundedLoopRoBytes (7 * rem + 2) st = some stExit ∧
         stExit.halted = false ∧
         stExit.pc = 44#64 ∧
         stExit.sp = st.sp ∧
@@ -1670,15 +2359,15 @@ private theorem w2_loop_invariant
       have hk_eq : k = n := by omega
       subst hk_eq
       obtain ⟨stExit, hex, hh, hpc', hsp, hmem, hret, hsteps, hregs⟩ :=
-        w2_loop_exit pol k st hnh hpc hx1 hx20
+        w2_loop_exit pol calleeHavoc k st hnh hpc hx1 hx20
       exact ⟨stExit, hex, hh, hpc', hsp, hmem, hret, hsteps, fun r _ _ _ _ => congrFun hregs r,
              by rw [hregs]⟩
   | rem + 1, k, st, hkn, hnh, hpc, hx0, hx1, hx20 => by
       have hk_lt_n : k < n := by omega
       obtain ⟨st7, hex7, hh7, hpc7, hsp7, hmem7, hret7, hsteps7, hx0_7, hx1_7, hx20_7, hx19_7, hoth7⟩ :=
-        w2_loop_iter pol buf n k hn hk_lt_n hro st hnh hpc hx0 hx1 hx20
+        w2_loop_iter pol calleeHavoc buf n k hn hk_lt_n hro st hnh hpc hx0 hx1 hx20
       obtain ⟨stExit, hex_rem, hh_e, hpc_e, hsp_e, hmem_e, hret_e, hsteps_e, hregs_e, hsum_e⟩ :=
-        w2_loop_invariant pol buf n hn hro rem (k + 1) st7 (by omega) hh7 hpc7 hx0_7 hx1_7 hx20_7
+        w2_loop_invariant pol calleeHavoc buf n hn hro rem (k + 1) st7 (by omega) hh7 hpc7 hx0_7 hx1_7 hx20_7
       refine ⟨stExit, ?_, hh_e, hpc_e, hsp_e.trans hsp7, hmem_e.trans hmem7, hret_e.trans hret7,
               by omega, fun r h9 h10 h19 h20 => (hregs_e r h9 h10 h19 h20).trans (hoth7 r h9 h10 h19 h20), ?_⟩
       · have hcount : 7 * (rem + 1) + 2 = 7 + (7 * rem + 2) := by omega
@@ -1711,7 +2400,7 @@ private theorem w2_loop_invariant
     4. Full AAPCS64 callee-saved & 16-byte `sp` preservation (`x19..x28`, `x29`, `x30`, `sp`).
     5. Strict Read-Only Buffer Immutability: every byte of `[buf, buf + n)` is untouched! -/
 theorem a64_bounded_loop_ro_sound
-    (init : A64NRInit) (buf : BitVec 64) (n : Nat)
+    (init : A64NRInit) (calleeHavoc : A64CalleeHavoc) (buf : BitVec 64) (n : Nat)
     (hsp16 : 16 ≤ init.sp.toNat)
     (hn : buf.toNat + n < 2 ^ 64)
     (hx0 : init.regs regX0 = buf)
@@ -1723,7 +2412,7 @@ theorem a64_bounded_loop_ro_sound
     let pol : A64MemPolicy := { stackLow := spLow, stackHigh := init.sp,
                                 regions := [⟨buf, n, false⟩] }
     ∃ post : A64NRState,
-      execA64ExtLogged pol [] a64BoundedLoopRoBytes (10 + 7 * n) (initA64NRState init) = some post ∧
+      execA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes (10 + 7 * n) (initA64NRState init) = some post ∧
       post.halted = true ∧
       post.steps = 10 + 7 * n ∧
       post.regs regX0 = roBufByteSum init.stackMem0 buf n ∧
@@ -1760,24 +2449,24 @@ theorem a64_bounded_loop_ro_sound
   let m1 := writeMem64Le init.stackMem0 spLow (init.regs regX19)
   let m2 := writeMem64Le m1 (spLow + 8#64) (init.regs regX20)
   let s1 := { s0 with sp := spLow, pc := 4#64, steps := 1 }
-  have hs0 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes s0 = some s1 := by
+  have hs0 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes s0 = some s1 := by
     simp [s1, s0, initA64NRState, stepOneA64ExtLogged, w2_dec_0, stepA64ExtLogged, stepInstrA64,
           nr_readRegSp_sp, nr_writeRegSp_sp, hz16, spLow]
   let log1 : List A64MemAccess :=
     [{ isWrite := true, addr := spLow, width := 8 },
      { isWrite := true, addr := spLow + 8#64, width := 8 }]
   let s2 := { s1 with mem := m2, pc := 8#64, steps := 2, log := log1 }
-  have hs1 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes s1 = some s2 := by
+  have hs1 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes s1 = some s2 := by
     simp [s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w2_dec_4, stepA64ExtLogged,
           nr_readRegSp_sp, nr_readRegZ_19, nr_readRegZ_20, hpo0, hw0, hw8, m2, m1, log1]
   let r3 := writeRegZ init.regs ⟨19, by decide⟩ 0#64
   let s3 := { s2 with regs := r3, pc := 12#64, steps := 3 }
-  have hs2 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes s2 = some s3 := by
+  have hs2 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes s2 = some s3 := by
     simp [s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w2_dec_8, stepA64ExtLogged,
           stepInstrA64, r3]
   let r4 := writeRegZ r3 ⟨20, by decide⟩ 0#64
   let s4 := { s3 with regs := r4, pc := 16#64, steps := 4 }
-  have hs3 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes s3 = some s4 := by
+  have hs3 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes s3 = some s4 := by
     simp [s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w2_dec_12, stepA64ExtLogged,
           stepInstrA64, r4]
   -- Loop body (`7 * n + 2` steps from `s4` to `stExit`)
@@ -1800,7 +2489,7 @@ theorem a64_bounded_loop_ro_sound
     rw [nr_writeRegZ_ne (by decide) _ regX19 (by decide)]
     exact nr_writeRegZ_eq (by decide) _
   obtain ⟨stExit, hloop_steps, hh_e, hpc_e, hsp_e, hmem_e, hret_e, hsteps_e, hregs_e, hsum_e⟩ :=
-    w2_loop_invariant pol buf n hn (by simp [pol]) n 0 s4 (by omega) rfl rfl hs4_x0 hs4_x1 hs4_x20
+    w2_loop_invariant pol calleeHavoc buf n hn (by simp [pol]) n 0 s4 (by omega) rfl rfl hs4_x0 hs4_x1 hs4_x20
   -- Note: `m2` agrees with `init.stackMem0` on every byte of `buf[0..n)` because `buf` is write-protected!
   have hm2_ro : ∀ k : Nat, k < n → m2 (buf + BitVec.ofNat 64 k) = init.stackMem0 (buf + BitVec.ofNat 64 k) := by
     intro k hk
@@ -1821,7 +2510,7 @@ theorem a64_bounded_loop_ro_sound
   -- Epilogue (4 steps: orr x0 xzr x19, ldp x19 x20, add sp 16, ret)
   let rE1 := writeRegZ stExit.regs ⟨0, by decide⟩ (roBufByteSum init.stackMem0 buf n)
   let sE1 := { stExit with regs := rE1, pc := 48#64, steps := stExit.steps + 1 }
-  have hsE0 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes stExit = some sE1 := by
+  have hsE0 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes stExit = some sE1 := by
     simp [sE1, stepOneA64ExtLogged, hh_e, hpc_e, w2_dec_44, stepA64ExtLogged, stepInstrA64,
           nr_readRegZ_31, nr_readRegZ_19, hexit_x19, rE1]
   have hpair := a64_stp_ldp_roundtrip_arbitrary_mem init.stackMem0 spLow (init.regs regX19) (init.regs regX20)
@@ -1833,11 +2522,11 @@ theorem a64_bounded_loop_ro_sound
   let logE := stExit.log ++ [{ isWrite := false, addr := spLow, width := 8 },
                              { isWrite := false, addr := spLow + 8#64, width := 8 }]
   let sE2 := { sE1 with regs := rE2, pc := 52#64, steps := stExit.steps + 2, log := logE }
-  have hsE1 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes sE1 = some sE2 := by
+  have hsE1 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes sE1 = some sE2 := by
     simp [sE2, sE1, s4, s3, s2, s1, stepOneA64ExtLogged, hh_e, w2_dec_48, stepA64ExtLogged,
           nr_readRegSp_sp, hsp_e, hpo0, hr0, hr8, hmem_19, hmem_20, rE2, logE]
   let sE3 := { sE2 with sp := init.sp, pc := 56#64, steps := stExit.steps + 3 }
-  have hsE2 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes sE2 = some sE3 := by
+  have hsE2 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes sE2 = some sE3 := by
     simp [sE3, sE2, sE1, s4, s3, s2, s1, stepOneA64ExtLogged, hh_e, w2_dec_52, stepA64ExtLogged,
           stepInstrA64, nr_readRegSp_sp, nr_writeRegSp_sp, hsp_e, hz16, hsp_restore]
   have hrE2_lr : rE2 regLr = init.retAddr := by
@@ -1855,21 +2544,21 @@ theorem a64_bounded_loop_ro_sound
           nr_writeRegZ_ne (by decide) _ regLr (by decide)]
     rw [h1, h2, h3, init.lrMatches]
   let sE4 := { sE3 with pc := init.retAddr, halted := true, steps := stExit.steps + 4 }
-  have hsE3 : stepOneA64ExtLogged pol [] a64BoundedLoopRoBytes sE3 = some sE4 := by
+  have hsE3 : stepOneA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes sE3 = some sE4 := by
     simp [sE4, sE3, sE2, sE1, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, hh_e,
           w2_dec_56, stepA64ExtLogged, stepInstrA64, nr_readRegZ_30, hrE2_lr, hret_e]
   have hh_e1 : sE1.halted = false := hh_e
   have hh_e2 : sE2.halted = false := hh_e
   have hh_e3 : sE3.halted = false := hh_e
-  have hsteps_total : execA64ExtLogged pol [] a64BoundedLoopRoBytes 4 stExit = some sE4 := by
+  have hsteps_total : execA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes 4 stExit = some sE4 := by
     rw [execA64ExtLogged_step hh_e hsE0,
         execA64ExtLogged_step hh_e1 hsE1,
         execA64ExtLogged_step hh_e2 hsE2,
         execA64ExtLogged_step hh_e3 hsE3,
         execA64ExtLogged_halted rfl]
-  have hfrom_s4 : execA64ExtLogged pol [] a64BoundedLoopRoBytes ((7 * n + 2) + 4) s4 = some sE4 :=
+  have hfrom_s4 : execA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes ((7 * n + 2) + 4) s4 = some sE4 :=
     execA64ExtLogged_of_steps (7 * n + 2) 4 s4 stExit sE4 hloop_steps hsteps_total
-  have hexec : execA64ExtLogged pol [] a64BoundedLoopRoBytes (10 + 7 * n) s0 = some sE4 := by
+  have hexec : execA64ExtLogged pol [] calleeHavoc a64BoundedLoopRoBytes (10 + 7 * n) s0 = some sE4 := by
     have hfuel : 10 + 7 * n = (((7 * n + 2) + 4) + 1 + 1 + 1 + 1) := by omega
     rw [hfuel,
         execA64ExtLogged_step rfl hs0,
@@ -1907,7 +2596,7 @@ theorem a64_bounded_loop_ro_sound
           nr_writeRegZ_ne (by decide) _ _ (by decide)]
   · -- Read-Only Buffer Immutability!
     intro k hk
-    exact execA64ExtLogged_ro_preserved pol [] a64BoundedLoopRoBytes
+    exact execA64ExtLogged_ro_preserved pol [] calleeHavoc a64BoundedLoopRoBytes
       (buf + BitVec.ofNat 64 k) (hdisj k hk) (10 + 7 * n) s0 sE4 hexec
 
 /-! ============================================================================
@@ -2006,8 +2695,34 @@ private theorem w3_pair_disjoint (base : BitVec 64) (a b : Nat)
     have h24 : (24 : Nat) % 2 ^ 64 = 24 := by decide
     rw [hk', hj', h8, h24] at h1; omega
 
+private theorem readMem64Le_havocA64CalleeStack_above
+    (havoc : A64CalleeHavoc) (stepIdx : Nat) (mem : Mem) (curSp : BitVec 64) (peak off : Nat)
+    (hnoWrap : curSp.toNat + off + 8 ≤ 2 ^ 64) :
+    readMem64Le (havocA64CalleeStack havoc stepIdx mem curSp peak) (curSp + BitVec.ofNat 64 off) =
+      readMem64Le mem (curSp + BitVec.ofNat 64 off) := by
+  have hbyte : ∀ k : Nat, k < 8 →
+      havocA64CalleeStack havoc stepIdx mem curSp peak ((curSp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k) =
+        mem ((curSp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k) := by
+    intro k hk
+    unfold havocA64CalleeStack
+    have hge : curSp.toNat ≤ ((curSp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k).toNat := by
+      rw [BitVec.toNat_add, BitVec.toNat_add, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega),
+          Nat.mod_eq_of_lt (by omega), Nat.mod_eq_of_lt (by omega)]
+      omega
+    have hnot : ¬ (peak ≤ curSp.toNat ∧
+        curSp.toNat - peak ≤ ((curSp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k).toNat ∧
+        ((curSp + BitVec.ofNat 64 off) + BitVec.ofNat 64 k).toNat < curSp.toNat) := by omega
+    simp only [decide_eq_false hnot, Bool.false_eq_true, ↓reduceIte]
+  unfold readMem64Le
+  dsimp only
+  rw [hbyte 0 (by omega), hbyte 1 (by omega), hbyte 2 (by omega), hbyte 3 (by omega),
+      hbyte 4 (by omega), hbyte 5 (by omega), hbyte 6 (by omega), hbyte 7 (by omega)]
+
 /-- **Witness 3 Master Theorem (`a64_linked_call_sw_sound`):**
-    For EVERY arbitrary initial `(stackMem0 : Mem)`, EVERY 16-byte aligned `sp` with
+    For EVERY arbitrary initial `(stackMem0 : Mem)`, EVERY arbitrary adversarial
+    `(calleeHavoc : A64CalleeHavoc)` (universally havocing `x1..x18`, `NZCV`, and
+    `[spInner - 16, spInner)` across `BL`), EVERY 16-byte aligned `sp` with
     headroom `≥ derivedA64PeakStack 32 a64LeafCalleeSpec init.argSize` (`= 48 B`), and ANY
     verified callee matching `a64LeafCalleeSpec`:
     1. Clean halt in exact closed-form `InclusiveNativeInstructions`:
@@ -2016,12 +2731,12 @@ private theorem w3_pair_disjoint (base : BitVec 64) (a b : Nat)
     3. Full AAPCS64 callee-saved & 16-byte `sp` preservation (including `fp = x29` & `lr = x30`!).
     4. Strict Read-Only Buffer Immutability! -/
 theorem a64_linked_call_sw_sound
-    (init : A64NRInit) (roRegions : List A64BufRegion)
+    (init : A64NRInit) (roRegions : List A64BufRegion) (calleeHavoc : A64CalleeHavoc)
     (hheadroom : derivedA64PeakStack 32 a64LeafCalleeSpec init.argSize ≤ init.sp.toNat) :
     let stackLow := init.sp - BitVec.ofNat 64 (derivedA64PeakStack 32 a64LeafCalleeSpec init.argSize)
     let pol : A64MemPolicy := { stackLow := stackLow, stackHigh := init.sp, regions := roRegions }
     ∃ post : A64NRState,
-      execA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes 10 (initA64NRState init) = some post ∧
+      execA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes 10 (initA64NRState init) = some post ∧
       post.halted = true ∧
       post.steps = derivedA64InclusiveSteps 9 a64LeafCalleeSpec init.argSize ∧
       post.regs regX0 = ((init.regs regX0 <<< 1) + 7#64) + init.regs regX0 ∧
@@ -2054,6 +2769,9 @@ theorem a64_linked_call_sw_sound
     have h16m : (16 : Nat) % 2 ^ 64 = 16 := by decide
     rw [h16m, Nat.mod_eq_of_lt (by omega)]
     omega
+  have hspInner_sub16 : spInner - BitVec.ofNat 64 16 = stackLow := by
+    rw [hspInner_eq]
+    exact BitVec.add_sub_cancel stackLow 16#64
   have hlo : pol.stackLow.toNat ≤ pol.stackHigh.toNat := by
     change stackLow.toNat ≤ init.sp.toNat; omega
   have hhi : pol.stackHigh.toNat ≤ 2 ^ 64 := by
@@ -2090,48 +2808,52 @@ theorem a64_linked_call_sw_sound
     rw [heq]; exact nr_canRead_stack pol 40 8 (by decide) hlo hhi (by omega)
   have hchk_headroom : checkA64LinkedStackHeadroom pol spInner a64LeafCalleeSpec init.argSize = true := by
     unfold checkA64LinkedStackHeadroom
-    change decide (stackLow.toNat ≤ spInner.toNat ∧ 16 ≤ spInner.toNat - stackLow.toNat) = true
+    change decide (stackLow.toNat ≤ spInner.toNat ∧ spInner.toNat ≤ init.sp.toNat ∧
+      16 ≤ spInner.toNat - stackLow.toNat) = true
     simp only [decide_eq_true_eq]
     omega
   have hpo0 : pairOffset7 0#7 = 0#64 := rfl
   have hpo2 : pairOffset7 2#7 = 16#64 := rfl
   have hz32 : BitVec.zeroExtend 64 32#12 = 32#64 := rfl
   have hsp_restore : spInner + 32#64 = init.sp := BitVec.sub_add_cancel init.sp 32#64
-  -- Execute 10 instructions (including BL charging `1 + 5 = 6` inclusive steps!)
+  -- Execute 10 instructions (including BL charging `1 + 5 = 6` inclusive steps and full `calleeHavoc`!)
   let s0 := initA64NRState init
   let m1 := writeMem64Le init.stackMem0 spInner (init.regs regX19)
   let m2 := writeMem64Le m1 (spInner + 8#64) (init.regs regX20)
   let m3 := writeMem64Le m2 (spInner + 16#64) (init.regs regFp)
   let m4 := writeMem64Le m3 ((spInner + 16#64) + 8#64) (init.regs regLr)
   let s1 := { s0 with sp := spInner, pc := 4#64, steps := 1 }
-  have hs0 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s0 = some s1 := by
+  have hs0 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s0 = some s1 := by
     simp [s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_0, stepA64ExtLogged, stepInstrA64,
           nr_readRegSp_sp, nr_writeRegSp_sp, hz32, spInner]
   let log1 : List A64MemAccess :=
     [{ isWrite := true, addr := spInner, width := 8 },
      { isWrite := true, addr := spInner + 8#64, width := 8 }]
   let s2 := { s1 with mem := m2, pc := 8#64, steps := 2, log := log1 }
-  have hs1 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s1 = some s2 := by
+  have hs1 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s1 = some s2 := by
     simp [s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_4, stepA64ExtLogged,
           nr_readRegSp_sp, nr_readRegZ_19, nr_readRegZ_20, hpo0, hw0, hw8, m2, m1, log1]
   let log2 := log1 ++ [{ isWrite := true, addr := spInner + 16#64, width := 8 },
                        { isWrite := true, addr := (spInner + 16#64) + 8#64, width := 8 }]
   let s3 := { s2 with mem := m4, pc := 12#64, steps := 3, log := log2 }
-  have hs2 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s2 = some s3 := by
+  have hs2 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s2 = some s3 := by
     simp [s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_8, stepA64ExtLogged,
           nr_readRegSp_sp, nr_readRegZ_29, nr_readRegZ_30, hpo2, hw16, hw24, m4, m3, log2]
   let r4 := writeRegZ init.regs ⟨19, by decide⟩ (init.regs regX0)
   let s4 := { s3 with regs := r4, pc := 16#64, steps := 4 }
-  have hs3 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s3 = some s4 := by
+  have hs3 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s3 = some s4 := by
     simp [s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_12, stepA64ExtLogged,
           stepInstrA64, nr_readRegZ_31, nr_readRegZ_0, r4]
-  -- Step 5 (pc=16): `BL +32` (-> 48, verified `a64LeafCalleeSpec`)
+  -- Step 5 (pc=16): `BL +32` (-> 48, verified `a64LeafCalleeSpec`) with FULL adversarial `calleeHavoc`!
   have hr4_x0 : r4 regX0 = init.regs regX0 := nr_writeRegZ_ne (by decide) _ regX0 (by decide)
   have hfind : findLinkedCallee [a64LeafCalleeSpec] 48 = some a64LeafCalleeSpec := rfl
   let cRet : BitVec 64 := (init.regs regX0 <<< 1) + 7#64
-  let r5 := writeRegZ (writeRegZ r4 ⟨30, by decide⟩ 20#64) ⟨0, by decide⟩ cRet
-  let s5 := { s4 with regs := r5, pc := 20#64, steps := 10 }
-  have hs4 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s4 = some s5 := by
+  let r5 := havocA64CallerSavedRegs calleeHavoc 4 r4 cRet 20#64
+  let m5 := havocA64CalleeStack calleeHavoc 4 m4 spInner 16
+  let log2b := log2 ++ [{ isWrite := true, addr := stackLow, width := 16 }]
+  let s5 := { s4 with regs := r5, flags := calleeHavoc.flags 4, mem := m5,
+                      pc := 20#64, steps := 10, log := log2b }
+  have hs4 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s4 = some s5 := by
     have hpc16 : (16#64 : BitVec 64).toNat = 16 := rfl
     have hpc20 : (16#64 : BitVec 64) + 4#64 = 20#64 := rfl
     have hs4_h : s4.halted = false := rfl
@@ -2139,39 +2861,48 @@ theorem a64_linked_call_sw_sound
     have hs4_sp : s4.sp = spInner := rfl
     have hs4_arg : s4.argSize = init.argSize := rfl
     have hs4_regs : s4.regs = r4 := rfl
+    have hs4_mem : s4.mem = m4 := rfl
     have hs4_steps : s4.steps = 4 := rfl
+    have hs4_log : s4.log = log2 := rfl
     have hne_false : (spInner.toNat % 16 != 0) = false := by
       simp [hspInner_al]
     simp only [stepOneA64ExtLogged, hs4_h, hs4_pc, hpc16, w3_dec_16, stepA64ExtLogged,
                hs4_sp, hne_false, w3_bl_target, hfind, hs4_arg, hchk_headroom, hs4_regs,
-               hs4_steps, hpc20, Bool.false_eq_true, Bool.not_true, ↓reduceIte]
+               hs4_mem, hs4_steps, hs4_log, hpc20, Bool.false_eq_true, Bool.not_true, ↓reduceIte]
     dsimp only [a64LeafCalleeSpec]
-    rw [hr4_x0]
+    rw [hr4_x0, hspInner_sub16]
     rfl
   -- Step 6 (pc=20): `add x0, x0, x19`
-  have hr5_0 : r5 regX0 = cRet := nr_writeRegZ_eq (by decide) _
+  have hr5_0 : r5 regX0 = cRet := rfl
   have hr5_19 : r5 regX19 = init.regs regX0 := by
-    dsimp only [r5, r4]
-    rw [nr_writeRegZ_ne (by decide) _ regX19 (by decide),
-        nr_writeRegZ_ne (by decide) _ regX19 (by decide)]
-    exact nr_writeRegZ_eq (by decide) _
+    change r4 regX19 = init.regs regX0
+    exact nr_writeRegZ_eq (n := 19) (by decide) _
   let r6 := writeRegZ r5 ⟨0, by decide⟩ (cRet + init.regs regX0)
   let s6 := { s5 with regs := r6, pc := 24#64, steps := 11 }
-  have hs5 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s5 = some s6 := by
+  have hs5 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s5 = some s6 := by
     simp [s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_20, stepA64ExtLogged,
           stepInstrA64, nr_readRegZ_0, nr_readRegZ_19, hr5_0, hr5_19, r6]
-  -- Step 7 (pc=24): `ldp x29, x30, [sp, #16]`
+  -- Step 7 (pc=24): `ldp x29, x30, [sp, #16]` (unaffected by `m5` callee-stack havoc below `spInner`!)
   have hpair_fplr := a64_stp_ldp_roundtrip_arbitrary_mem m2 (spInner + 16#64) (init.regs regFp) (init.regs regLr)
+  have hm5_16 : readMem64Le m5 (spInner + 16#64) = init.regs regFp := by
+    rw [readMem64Le_havocA64CalleeStack_above calleeHavoc 4 m4 spInner 16 16 (by omega)]
+    exact hpair_fplr.1
+  have hm5_24 : readMem64Le m5 ((spInner + 16#64) + 8#64) = init.regs regLr := by
+    have h24 : (spInner + 16#64) + 8#64 = spInner + 24#64 := by rw [BitVec.add_assoc]; rfl
+    rw [h24, readMem64Le_havocA64CalleeStack_above calleeHavoc 4 m4 spInner 16 24 (by omega), ← h24]
+    exact hpair_fplr.2
   let r7 := writeRegZ (writeRegZ r6 ⟨29, by decide⟩ (init.regs regFp)) ⟨30, by decide⟩ (init.regs regLr)
-  let log3 := log2 ++ [{ isWrite := false, addr := spInner + 16#64, width := 8 },
-                       { isWrite := false, addr := (spInner + 16#64) + 8#64, width := 8 }]
+  let log3 := log2b ++ [{ isWrite := false, addr := spInner + 16#64, width := 8 },
+                        { isWrite := false, addr := (spInner + 16#64) + 8#64, width := 8 }]
   let s7 := { s6 with regs := r7, pc := 28#64, steps := 12, log := log3 }
-  have hs6 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s6 = some s7 := by
+  have hs6 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s6 = some s7 := by
     simp [s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_24, stepA64ExtLogged,
-          nr_readRegSp_sp, hpo2, hr16, hr24, hpair_fplr.1, hpair_fplr.2, m4, m3, r7, log3]
-  -- Step 8 (pc=28): `ldp x19, x20, [sp, #0]`
+          nr_readRegSp_sp, hpo2, hr16, hr24, hm5_16, hm5_24, r7, log3]
+  -- Step 8 (pc=28): `ldp x19, x20, [sp, #0]` (unaffected by `m5` callee-stack havoc below `spInner`!)
   have hpair_1920 := a64_stp_ldp_roundtrip_arbitrary_mem init.stackMem0 spInner (init.regs regX19) (init.regs regX20)
-  have hm4_0 : readMem64Le m4 spInner = init.regs regX19 := by
+  have hm5_0 : readMem64Le m5 spInner = init.regs regX19 := by
+    have hhav : readMem64Le m5 spInner = readMem64Le m4 spInner := by
+      simpa [BitVec.add_zero] using readMem64Le_havocA64CalleeStack_above calleeHavoc 4 m4 spInner 16 0 (by omega)
     have h1 : readMem64Le m4 spInner = readMem64Le m3 spInner := by
       apply readMem64Le_writeMem64Le_disjoint
       intro k j hk hj
@@ -2182,8 +2913,10 @@ theorem a64_linked_call_sw_sound
       apply readMem64Le_writeMem64Le_disjoint
       intro k j hk hj
       simpa [BitVec.add_zero] using w3_pair_disjoint spInner 0 16 (Or.inl rfl) (Or.inl rfl) k j hk hj
-    rw [h1, h2]; exact hpair_1920.1
-  have hm4_8 : readMem64Le m4 (spInner + 8#64) = init.regs regX20 := by
+    rw [hhav, h1, h2]; exact hpair_1920.1
+  have hm5_8 : readMem64Le m5 (spInner + 8#64) = init.regs regX20 := by
+    have hhav : readMem64Le m5 (spInner + 8#64) = readMem64Le m4 (spInner + 8#64) :=
+      readMem64Le_havocA64CalleeStack_above calleeHavoc 4 m4 spInner 16 8 (by omega)
     have h1 : readMem64Le m4 (spInner + 8#64) = readMem64Le m3 (spInner + 8#64) := by
       apply readMem64Le_writeMem64Le_disjoint
       intro k j hk hj
@@ -2194,17 +2927,17 @@ theorem a64_linked_call_sw_sound
       apply readMem64Le_writeMem64Le_disjoint
       intro k j hk hj
       exact w3_pair_disjoint spInner 8 16 (Or.inr rfl) (Or.inl rfl) k j hk hj
-    rw [h1, h2]; exact hpair_1920.2
+    rw [hhav, h1, h2]; exact hpair_1920.2
   let r8 := writeRegZ (writeRegZ r7 ⟨19, by decide⟩ (init.regs regX19)) ⟨20, by decide⟩ (init.regs regX20)
   let log4 := log3 ++ [{ isWrite := false, addr := spInner, width := 8 },
                        { isWrite := false, addr := spInner + 8#64, width := 8 }]
   let s8 := { s7 with regs := r8, pc := 32#64, steps := 13, log := log4 }
-  have hs7 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s7 = some s8 := by
+  have hs7 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s7 = some s8 := by
     simp [s8, s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_28, stepA64ExtLogged,
-          nr_readRegSp_sp, hpo0, hr0, hr8, hm4_0, hm4_8, r8, log4]
+          nr_readRegSp_sp, hpo0, hr0, hr8, hm5_0, hm5_8, r8, log4]
   -- Step 9 (pc=32): `add sp, sp, #32`
   let s9 := { s8 with sp := init.sp, pc := 36#64, steps := 14 }
-  have hs8 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s8 = some s9 := by
+  have hs8 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s8 = some s9 := by
     simp [s9, s8, s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged, w3_dec_32, stepA64ExtLogged,
           stepInstrA64, nr_readRegSp_sp, nr_writeRegSp_sp, hz32, hsp_restore]
   -- Step 10 (pc=36): `ret`
@@ -2217,10 +2950,10 @@ theorem a64_linked_call_sw_sound
       nr_writeRegZ_eq (by decide) _
     rw [hlr, init.lrMatches]
   let s10 := { s9 with pc := init.retAddr, halted := true, steps := 15 }
-  have hs9 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes s9 = some s10 := by
+  have hs9 : stepOneA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes s9 = some s10 := by
     simp [s10, s9, s8, s7, s6, s5, s4, s3, s2, s1, s0, initA64NRState, stepOneA64ExtLogged,
           w3_dec_36, stepA64ExtLogged, stepInstrA64, nr_readRegZ_30, hr8_lr]
-  have hexec : execA64ExtLogged pol [a64LeafCalleeSpec] a64LinkedCallerBytes 10 s0 = some s10 := by
+  have hexec : execA64ExtLogged pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes 10 s0 = some s10 := by
     rw [execA64ExtLogged_step rfl hs0,
         execA64ExtLogged_step rfl hs1,
         execA64ExtLogged_step rfl hs2,
@@ -2241,7 +2974,7 @@ theorem a64_linked_call_sw_sound
         nr_writeRegZ_ne (by decide) _ regX0 (by decide),
         nr_writeRegZ_ne (by decide) _ regX0 (by decide)]
     exact nr_writeRegZ_eq (by decide) _
-  · -- ALL 12 AAPCS64 callee-saved regs (`x19..x28`, `x29`, `x30`) & `sp` preserved!
+  · -- ALL 12 AAPCS64 callee-saved regs (`x19..x28`, `x29`, `x30`) & `sp` preserved over arbitrary `calleeHavoc`!
     refine ⟨?_, rfl⟩
     intro r hr
     change r8 r = init.regs r
@@ -2254,73 +2987,57 @@ theorem a64_linked_call_sw_sound
           nr_writeRegZ_ne (by decide) _ regX21 (by decide),
           nr_writeRegZ_ne (by decide) _ regX21 (by decide),
           nr_writeRegZ_ne (by decide) _ regX21 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX21 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX21 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX21 (by decide),
           nr_writeRegZ_ne (by decide) _ regX21 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX21 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX22 (by decide),
           nr_writeRegZ_ne (by decide) _ regX22 (by decide),
           nr_writeRegZ_ne (by decide) _ regX22 (by decide),
           nr_writeRegZ_ne (by decide) _ regX22 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX22 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX22 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX22 (by decide),
           nr_writeRegZ_ne (by decide) _ regX22 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX22 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX23 (by decide),
           nr_writeRegZ_ne (by decide) _ regX23 (by decide),
           nr_writeRegZ_ne (by decide) _ regX23 (by decide),
           nr_writeRegZ_ne (by decide) _ regX23 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX23 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX23 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX23 (by decide),
           nr_writeRegZ_ne (by decide) _ regX23 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX23 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX24 (by decide),
           nr_writeRegZ_ne (by decide) _ regX24 (by decide),
           nr_writeRegZ_ne (by decide) _ regX24 (by decide),
           nr_writeRegZ_ne (by decide) _ regX24 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX24 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX24 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX24 (by decide),
           nr_writeRegZ_ne (by decide) _ regX24 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX24 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX25 (by decide),
           nr_writeRegZ_ne (by decide) _ regX25 (by decide),
           nr_writeRegZ_ne (by decide) _ regX25 (by decide),
           nr_writeRegZ_ne (by decide) _ regX25 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX25 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX25 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX25 (by decide),
           nr_writeRegZ_ne (by decide) _ regX25 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX25 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX26 (by decide),
           nr_writeRegZ_ne (by decide) _ regX26 (by decide),
           nr_writeRegZ_ne (by decide) _ regX26 (by decide),
           nr_writeRegZ_ne (by decide) _ regX26 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX26 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX26 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX26 (by decide),
           nr_writeRegZ_ne (by decide) _ regX26 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX26 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX27 (by decide),
           nr_writeRegZ_ne (by decide) _ regX27 (by decide),
           nr_writeRegZ_ne (by decide) _ regX27 (by decide),
           nr_writeRegZ_ne (by decide) _ regX27 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX27 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX27 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX27 (by decide),
           nr_writeRegZ_ne (by decide) _ regX27 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX27 (by decide)
     · dsimp only [r8, r7, r6, r5, r4]
       rw [nr_writeRegZ_ne (by decide) _ regX28 (by decide),
           nr_writeRegZ_ne (by decide) _ regX28 (by decide),
           nr_writeRegZ_ne (by decide) _ regX28 (by decide),
           nr_writeRegZ_ne (by decide) _ regX28 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX28 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX28 (by decide),
-          nr_writeRegZ_ne (by decide) _ regX28 (by decide),
           nr_writeRegZ_ne (by decide) _ regX28 (by decide)]
+      exact nr_writeRegZ_ne (n := 19) (by decide) (init.regs regX0) regX28 (by decide)
     · dsimp only [r8, r7]
       rw [nr_writeRegZ_ne (by decide) _ regX29 (by decide),
           nr_writeRegZ_ne (by decide) _ regX29 (by decide),
@@ -2332,7 +3049,7 @@ theorem a64_linked_call_sw_sound
       exact nr_writeRegZ_eq (by decide) _
   · -- Read-only byte immutability
     intro a hprot
-    exact execA64ExtLogged_ro_preserved pol [a64LeafCalleeSpec] a64LinkedCallerBytes a hprot 10 s0 s10 hexec
+    exact execA64ExtLogged_ro_preserved pol [a64LeafCalleeSpec] calleeHavoc a64LinkedCallerBytes a hprot 10 s0 s10 hexec
 
 /-! ============================================================================
     SECTION 9: Concrete Fail-Closed Negative Controls
@@ -2364,7 +3081,7 @@ theorem neg_misaligned_stack_frame_rejected :
 
 /-- **Negative Control 3 (Write to Read-Only Buffer):**
     Executing `str x1, [x0, #0]` against a buffer region marked `writable = false` traps
-    immediately (`= none := rfl`) under `execA64ExtLogged`. -/
+    immediately (`= none`) under `execA64ExtLogged` for ANY `calleeHavoc`. -/
 def negRoWriteWords : List UInt32 :=
   [ 0xf9000001, -- str x1, [x0, #0]
     0xd65f03c0  -- ret
@@ -2384,8 +3101,8 @@ def negRoInit : A64NRInit :=
     spAligned := by decide
     lrMatches := rfl }
 
-theorem neg_ro_buffer_write_rejected :
-    execA64ExtLogged negRoPolicy [] (wordsToLeBytes negRoWriteWords) 4 (initA64NRState negRoInit) = none := rfl
+theorem neg_ro_buffer_write_rejected (calleeHavoc : A64CalleeHavoc) :
+    execA64ExtLogged negRoPolicy [] calleeHavoc (wordsToLeBytes negRoWriteWords) 4 (initA64NRState negRoInit) = none := rfl
 
 /-- **Negative Control 4 (Linked `call_sw` Stack-Headroom Overflow):**
     When available stack headroom (`8 B`) is strictly smaller than the callee's concrete
@@ -2406,12 +3123,80 @@ theorem neg_tampered_opcode_word_rejected :
 theorem neg_bl_without_saved_lr_rejected :
     validateA64BodyWords a64SpillFrameSpec [0x94000008] = false := rfl
 
+/-- **Negative Control 7 (Duplicate Saved Register Across Pairs Rejected):**
+    A frame spec saving `x19` in two pairs fails `validateA64FrameSpec` (`= false := rfl`). -/
+def negDupSavedRegFrameSpec : A64FrameSpec :=
+  { frameBytes       := 32
+    savedCalleePairs := [(regX19, regX20, 0), (regX19, regX21, 16)]
+    usesFramePointer := false
+    peakStackFn      := fun _ => 32 }
+
+theorem neg_dup_saved_reg_rejected :
+    validateA64FrameSpec negDupSavedRegFrameSpec = false := rfl
+
+/-- **Negative Control 8 (Overlapping Save-Area Offsets Rejected):**
+    Two saved pairs at offsets `0` and `8` overlap at `[8, 16)` and fail `validateA64FrameSpec`. -/
+def negOverlapOffsetFrameSpec : A64FrameSpec :=
+  { frameBytes       := 32
+    savedCalleePairs := [(regX19, regX20, 0), (regX21, regX22, 8)]
+    usesFramePointer := false
+    peakStackFn      := fun _ => 32 }
+
+theorem neg_overlap_save_offset_rejected :
+    validateA64FrameSpec negOverlapOffsetFrameSpec = false := rfl
+
+/-- **Negative Control 9 (Body `strU64` Targeting Frame Save Area Rejected):**
+    Emitting `str x0, [sp, #16]` into `a64SpillFrameSpec`'s save slot `[16, 32)` is rejected. -/
+theorem neg_body_str_save_area_rejected :
+    validateA64BodyWords a64SpillFrameSpec [0xf9000be0] = false := rfl
+
+/-- **Negative Control 10 (Body `stpSigned` Targeting Frame Save Area Rejected):**
+    Emitting `stp x0, x1, [sp, #16]` into `a64SpillFrameSpec`'s save slot `[16, 32)` is rejected. -/
+theorem neg_body_stp_save_area_rejected :
+    validateA64BodyWords a64SpillFrameSpec [0xa90107e0] = false := rfl
+
+/-- **Negative Control 11 (`ret` Targeting Non-`x30` Register Rejected):**
+    Emitting `ret x0` (`0xd65f0000`) instead of `ret x30` (`0xd65f03c0`) is rejected. -/
+theorem neg_ret_non_x30_rejected :
+    validateA64BodyWords a64SpillFrameSpec [0xd65f0000] = false := rfl
+
+/-- **Negative Control 12 (`BL` Adversarially Havocs Caller-Saved `x1`, `NZCV`, and Callee Stack):**
+    Demonstrates constructively that `stepA64ExtLogged` on `.bl` does NOT silently preserve `x1`,
+    `NZCV`, or `[sp - peak, sp)` — adversarial `calleeHavoc` clobbers all three! -/
+def negAdversarialHavoc : A64CalleeHavoc :=
+  { callerSavedRegs  := fun _ _ => 0xdeadbeefcafebabe#64
+    flags            := fun _ => { n := true, z := true, c := true, v := true }
+    calleeStackBytes := fun _ _ => 0xee }
+
+theorem neg_bl_havoc_clobbers_caller_saved_and_stack :
+    let pol : A64MemPolicy := { stackLow := 0x2fd0#64, stackHigh := 0x3000#64, regions := [] }
+    let st0 : A64NRState :=
+      { regs    := fun r => if r == regX1 then 0x1111#64 else 0#64
+        sp      := 0x2fe0#64
+        pc      := 16#64
+        flags   := A64Flags.zero
+        mem     := fun _ => 0x00
+        retAddr := 0x9000#64
+        argSize := 0
+        steps   := 0
+        halted  := false
+        log     := [] }
+    ∃ st1,
+      stepA64ExtLogged pol [a64LeafCalleeSpec] negAdversarialHavoc st0 (.bl 8#26) = some st1 ∧
+      st1.regs regX1 ≠ st0.regs regX1 ∧
+      st1.flags ≠ st0.flags ∧
+      st1.mem 0x2fd0#64 ≠ st0.mem 0x2fd0#64 := by
+  refine ⟨_, rfl, ?_, ?_, ?_⟩ <;> decide
+
 #print axioms a64_stp_ldp_roundtrip_arbitrary_mem
 #print axioms readMem64Le_writeMem64Le_disjoint
 #print axioms stepA64ExtLogged_write_protected_preserved
 #print axioms execA64ExtLogged_ro_preserved
 #print axioms stepA64ExtLogged_mem_change_logged
 #print axioms a64_sp_16_aligned_preserved
+#print axioms stepA64ExtLogged_body_preserves_callee_saved
+#print axioms validateA64BodyWords_preserves_callee_saved
+#print axioms stepA64ExtLogged_body_sp_stores_preserve_save_area
 #print axioms a64SpillFrameSpec_valid
 #print axioms a64_spill_callee_save_sound
 #print axioms a64BoundedLoopFrameSpec_valid
@@ -2425,6 +3210,12 @@ theorem neg_bl_without_saved_lr_rejected :
 #print axioms neg_linked_stack_headroom_overflow_rejected
 #print axioms neg_tampered_opcode_word_rejected
 #print axioms neg_bl_without_saved_lr_rejected
+#print axioms neg_dup_saved_reg_rejected
+#print axioms neg_overlap_save_offset_rejected
+#print axioms neg_body_str_save_area_rejected
+#print axioms neg_body_stp_save_area_rejected
+#print axioms neg_ret_non_x30_rejected
+#print axioms neg_bl_havoc_clobbers_caller_saved_and_stack
 
 end Aarch64NativeRefine
 

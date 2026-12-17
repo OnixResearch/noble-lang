@@ -360,20 +360,21 @@ structure RewriteStep where
   rule   : RewriteRule
   deriving DecidableEq, Repr
 
-/-- Straight-line pure-register window predicate (no control flow, no flag reads, no faults). -/
+/-- Straight-line pure-register window predicate (no control flow, no flag reads, no faults,
+    and NO writes to the stack pointer `.rsp` so stack-frame depth is strictly invariant). -/
 def isStraightLinePure : CoreInsn → Bool
-  | .movRR _ _       => true
-  | .movImm _ _      => true
-  | .addRR _ _       => true
-  | .addImm _ _      => true
-  | .xorRR _ _       => true
-  | .orRR _ _        => true
-  | .andRR _ _       => true
-  | .shlImm _ _      => true
-  | .shrImm _ _      => true
-  | .shlOneCompact _ => true
-  | .rolImm _ _      => true
-  | _                => false
+  | .movRR dst _       => dst != .rsp
+  | .movImm dst _      => dst != .rsp
+  | .addRR dst _       => dst != .rsp
+  | .addImm dst _      => dst != .rsp
+  | .xorRR dst _       => dst != .rsp
+  | .orRR dst _        => dst != .rsp
+  | .andRR dst _       => dst != .rsp
+  | .shlImm dst _      => dst != .rsp
+  | .shrImm dst _      => dst != .rsp
+  | .shlOneCompact dst => dst != .rsp
+  | .rolImm dst _      => dst != .rsp
+  | _                  => false
 
 /-- Check whether every instruction in a window is straight-line pure. -/
 def isStraightLineWindow (ws : List CoreInsn) : Bool :=
@@ -383,6 +384,27 @@ def isStraightLineWindow (ws : List CoreInsn) : Bool :=
 def execWindow : List CoreInsn → RtState → RtState
   | [], s => s
   | ins :: rest, s => execWindow rest (stepOneInsn 0 ins s).1
+
+/-- Every straight-line pure instruction preserves `.rsp` and private `stack` identically. -/
+theorem straightLinePure_preserves_rsp {bpc : Nat} {ins : CoreInsn} {s : RtState}
+    (hpure : isStraightLinePure ins = true) :
+    (stepOneInsn bpc ins s).1.regs .rsp = s.regs .rsp ∧
+    (stepOneInsn bpc ins s).1.stack = s.stack := by
+  cases ins <;> simp [isStraightLinePure] at hpure
+  all_goals exact ⟨updateReg_ne s.regs _ (Ne.symm hpure), rfl⟩
+
+/-- Every straight-line pure window preserves `.rsp` and private `stack` identically. -/
+theorem straightLineWindow_preserves_rsp {ws : List CoreInsn} {s : RtState}
+    (hwin : isStraightLineWindow ws = true) :
+    (execWindow ws s).regs .rsp = s.regs .rsp ∧
+    (execWindow ws s).stack = s.stack := by
+  induction ws generalizing s with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons ins rest ih =>
+    simp only [isStraightLineWindow, List.all_cons, Bool.and_eq_true] at hwin
+    obtain ⟨hrsp1, hstk1⟩ := straightLinePure_preserves_rsp (bpc := 0) (s := s) hwin.1
+    obtain ⟨hrsp2, hstk2⟩ := ih (s := (stepOneInsn 0 ins s).1) hwin.2
+    exact ⟨hrsp2.trans hrsp1, hstk2.trans hstk1⟩
 
 /-- Relocate an instruction index `idx` after replacing `[off, off + patLen)` with `replLen` insns. -/
 def relocateIndex (off patLen replLen idx : Nat) : Nat :=
@@ -628,9 +650,14 @@ private theorem shiftOr_eq_rotateLeft (v : BitVec 64) (k : Nat) (hk0 : 0 < k) (h
 
 /-- One-time soundness proof for `ruleShiftOrToRol`. -/
 theorem ruleShiftOrToRol_sound (r tmp : Gpr) (k : UInt8)
-    (hne : r ≠ tmp) (hk0 : 0 < k.toNat) (hk64 : k.toNat < 64) :
+    (hne : r ≠ tmp) (hk0 : 0 < k.toNat) (hk64 : k.toNat < 64)
+    (hrRsp : r ≠ .rsp := by decide) (htmpRsp : tmp ≠ .rsp := by decide) :
     RuleLocalSound (ruleShiftOrToRol r tmp k) := by
-  refine ⟨rfl, rfl, ?_⟩
+  have hpatWin : isStraightLineWindow (ruleShiftOrToRol r tmp k).pattern = true := by
+    simp [ruleShiftOrToRol, isStraightLineWindow, isStraightLinePure, hrRsp, htmpRsp]
+  have hreplWin : isStraightLineWindow (ruleShiftOrToRol r tmp k).replacement = true := by
+    simp [ruleShiftOrToRol, isStraightLineWindow, isStraightLinePure, hrRsp]
+  refine ⟨hpatWin, hreplWin, ?_⟩
   intro s1 s2 hh1 hh2 hf1 hf2 hmem hstk hregs
   have hr : s1.regs r = s2.regs r := hregs r (fun h => hne (Option.some.inj h).symm)
   have hkMod : k.toNat % 64 = k.toNat := Nat.mod_eq_of_lt hk64
@@ -652,9 +679,13 @@ theorem ruleShiftOrToRol_sound (r tmp : Gpr) (k : UInt8)
     exact hregs g hg
 
 /-- One-time soundness proof for `ruleShiftByOneCompact`. -/
-theorem ruleShiftByOneCompact_sound (r : Gpr) :
+theorem ruleShiftByOneCompact_sound (r : Gpr) (hrRsp : r ≠ .rsp := by decide) :
     RuleLocalSound (ruleShiftByOneCompact r) := by
-  refine ⟨rfl, rfl, ?_⟩
+  have hpatWin : isStraightLineWindow (ruleShiftByOneCompact r).pattern = true := by
+    simp [ruleShiftByOneCompact, isStraightLineWindow, isStraightLinePure, hrRsp]
+  have hreplWin : isStraightLineWindow (ruleShiftByOneCompact r).replacement = true := by
+    simp [ruleShiftByOneCompact, isStraightLineWindow, isStraightLinePure, hrRsp]
+  refine ⟨hpatWin, hreplWin, ?_⟩
   intro s1 s2 hh1 hh2 hf1 hf2 hmem hstk hregs
   have hr : s1.regs r = s2.regs r := hregs r (by simp [ruleShiftByOneCompact])
   refine ⟨hh1, hh2, hf1, hf2, hmem, hstk, ?_, fun _ => rfl⟩
@@ -668,9 +699,11 @@ theorem ruleShiftByOneCompact_sound (r : Gpr) :
     exact hregs g hg
 
 /-- One-time soundness proof for `ruleAddZeroElim`. -/
-theorem ruleAddZeroElim_sound (r : Gpr) :
+theorem ruleAddZeroElim_sound (r : Gpr) (hrRsp : r ≠ .rsp := by decide) :
     RuleLocalSound (ruleAddZeroElim r) := by
-  refine ⟨rfl, rfl, ?_⟩
+  have hpatWin : isStraightLineWindow (ruleAddZeroElim r).pattern = true := by
+    simp [ruleAddZeroElim, isStraightLineWindow, isStraightLinePure, hrRsp]
+  refine ⟨hpatWin, rfl, ?_⟩
   intro s1 s2 hh1 hh2 hf1 hf2 hmem hstk hregs
   have hr : s1.regs r = s2.regs r := hregs r (by simp [ruleAddZeroElim])
   refine ⟨hh1, hh2, hf1, hf2, hmem, hstk, ?_, ?_⟩
@@ -2431,8 +2464,16 @@ def liveScratchProg : List CoreInsn :=
 theorem neg_live_scratch_reg_shift_or_rejected :
     applyRule liveScratchProg 0 (ruleShiftOrToRol .rax .r10 7) = none := rfl
 
+/-- Negative control: adjusting the stack pointer (`add rsp, -4096`) is rejected by
+    `isStraightLineWindow` (`= false`), so stack-allocating rewrites can never sneak into
+    straight-line pure windows. -/
+theorem neg_rsp_addImm_not_straightLineWindow :
+    isStraightLineWindow [.addImm .rsp (BitVec.ofInt 64 (-4096))] = false := rfl
+
 end NobleRewriteTrace
 
+#print axioms NobleRewriteTrace.straightLinePure_preserves_rsp
+#print axioms NobleRewriteTrace.straightLineWindow_preserves_rsp
 #print axioms NobleRewriteTrace.ruleShiftOrToRol_sound
 #print axioms NobleRewriteTrace.ruleShiftByOneCompact_sound
 #print axioms NobleRewriteTrace.ruleAddZeroElim_sound
@@ -2446,4 +2487,5 @@ end NobleRewriteTrace
 #print axioms NobleRewriteTrace.neg_interior_jump_target_rejected
 #print axioms NobleRewriteTrace.neg_live_flags_add_zero_rejected
 #print axioms NobleRewriteTrace.neg_live_scratch_reg_shift_or_rejected
+#print axioms NobleRewriteTrace.neg_rsp_addImm_not_straightLineWindow
 

@@ -10,13 +10,19 @@ lowering refinement for `crates/noble-lower/src/shared_ra/kits/riscv64.rs` over 
 RV64IM machine words:
 
 1. **Full-Stack LP64 RV64IM Machine Semantics (`Rv64StackState`)**:
-   - Explicitly parameterized by arbitrary caller-supplied `(stackMem0 : Mem)` (zero zero-fill
-     defaults), separate read-only memory `(roMem : Mem)`, 16-byte aligned `stackBase`, concrete
-     `stackLimit`, and instruction-derived `minSp`, `steps`, and `cycles`.
-   - Exact 64-bit little-endian stack load/store (`readStack64Le` / `writeStack64Le`) with pure
-     read-after-write and disjoint-slot non-interference theorems over arbitrary `stackMem0`.
-   - Universal RO immutability (`rv64_ro_mem_immutable`) and caller-stack preservation outside
-     the authorized frame (`rv64_caller_stack_preserved`).
+   - Explicitly parameterized by arbitrary caller-supplied `(stackMem0 : Mem)`, writable heap
+     `(rwMem0 : Mem)`, read-only memory `(roMem : Mem)`, explicit non-wrapping memory regions
+     (`roRegion`, `rwRegion : Rv64MemRegion`), 16-byte aligned `stackBase`, concrete `stackLimit`,
+     and instruction-derived `minSp`, `steps`, and `cycles`.
+   - Full operational semantics for ALL 33 non-trap `Rv64FullInstr` instructions including every
+     load/store width (`.lbu`, `.lhu`, `.lwu`, `.ld`, `.sb`, `.sh`, `.sw`, `.sd`) over the unified
+     memory view (`rv64EffectiveMem`), with fail-closed traps on out-of-bounds or RO writes.
+   - Exact little-endian read/write helpers (`readMem16Le`, `readMem32Le`, `readStack64Le`,
+     `writeMem8`, `writeMem16Le`, `writeMem32Le`, `writeStack64Le`) with pure read-after-write and
+     disjoint-slot non-interference theorems over arbitrary `Mem`.
+   - Non-tautological RO immutability (`rv64_ro_mem_immutable` & `stepRv64Full_store_in_ro_traps`)
+     derived from pairwise region disjointness (`rv64RegionsDisjoint`), plus universal caller-stack
+     preservation outside the authorized frame (`rv64_caller_stack_preserved`).
 2. **Concrete `peakStackFn` Contract & Honest Microarchitecture Disclosure**:
    - Concrete `Rv64LowerPeakContract` (`peakStackFn : Nat → Nat`, `frameBytes % 16 = 0`) — zero
      unconstrained existentials.
@@ -262,21 +268,213 @@ theorem readStack64Le_writeStack64Le_disjoint (mem : Mem) (a1 a2 v : BitVec 64)
       writeStack64Le_outside mem a1 (a2 + 6#64) v (fun k hk => hdisj k 6 hk (by omega)),
       writeStack64Le_outside mem a1 (a2 + 7#64) v (fun k hk => hdisj k 7 hk (by omega))]
 
+/-- Read 2 consecutive little-endian bytes from `mem` at `[addr, addr + 2)` (unsigned, zero-extended). -/
+def readMem16Le (mem : Mem) (addr : BitVec 64) : BitVec 64 :=
+  BitVec.zeroExtend 64 (mem addr).toBitVec |||
+  (BitVec.zeroExtend 64 (mem (addr + 1#64)).toBitVec <<< 8)
+
+/-- Read 4 consecutive little-endian bytes from `mem` at `[addr, addr + 4)` (unsigned, zero-extended). -/
+def readMem32Le (mem : Mem) (addr : BitVec 64) : BitVec 64 :=
+  BitVec.zeroExtend 64 (mem addr).toBitVec |||
+  (BitVec.zeroExtend 64 (mem (addr + 1#64)).toBitVec <<< 8) |||
+  (BitVec.zeroExtend 64 (mem (addr + 2#64)).toBitVec <<< 16) |||
+  (BitVec.zeroExtend 64 (mem (addr + 3#64)).toBitVec <<< 24)
+
+/-- Write the low byte of `v` into `mem` at `addr` (`sb`). -/
+def writeMem8 (mem : Mem) (addr v : BitVec 64) : Mem :=
+  writeStackByte mem addr (word64Byte v 0)
+
+/-- Write the low 2 little-endian bytes of `v` into `mem` at `[addr, addr + 2)` (`sh`). -/
+def writeMem16Le (mem : Mem) (addr v : BitVec 64) : Mem :=
+  let m0 := writeStackByte mem addr (word64Byte v 0)
+  writeStackByte m0 (addr + 1#64) (word64Byte v 1)
+
+/-- Write the low 4 little-endian bytes of `v` into `mem` at `[addr, addr + 4)` (`sw`). -/
+def writeMem32Le (mem : Mem) (addr v : BitVec 64) : Mem :=
+  let m0 := writeStackByte mem addr (word64Byte v 0)
+  let m1 := writeStackByte m0 (addr + 1#64) (word64Byte v 1)
+  let m2 := writeStackByte m1 (addr + 2#64) (word64Byte v 2)
+  writeStackByte m2 (addr + 3#64) (word64Byte v 3)
+
+theorem writeMem8_outside (mem : Mem) (a1 addr v : BitVec 64) (h : addr ≠ a1) :
+    writeMem8 mem a1 v addr = mem addr :=
+  writeStackByte_ne mem a1 addr (word64Byte v 0) h
+
+theorem writeMem16Le_outside (mem : Mem) (a1 addr v : BitVec 64)
+    (h : ∀ k : Nat, k < 2 → addr ≠ a1 + BitVec.ofNat 64 k) :
+    writeMem16Le mem a1 v addr = mem addr := by
+  unfold writeMem16Le
+  rw [writeStackByte_ne _ _ _ _ (h 1 (by omega)),
+      writeStackByte_ne _ _ _ _ (by simpa using h 0 (by omega))]
+
+theorem writeMem32Le_outside (mem : Mem) (a1 addr v : BitVec 64)
+    (h : ∀ k : Nat, k < 4 → addr ≠ a1 + BitVec.ofNat 64 k) :
+    writeMem32Le mem a1 v addr = mem addr := by
+  unfold writeMem32Le
+  rw [writeStackByte_ne _ _ _ _ (h 3 (by omega)),
+      writeStackByte_ne _ _ _ _ (h 2 (by omega)),
+      writeStackByte_ne _ _ _ _ (h 1 (by omega)),
+      writeStackByte_ne _ _ _ _ (by simpa using h 0 (by omega))]
+
+private theorem writeMem16Le_at_0 (mem : Mem) (addr v : BitVec 64) :
+    writeMem16Le mem addr v addr = word64Byte v 0 := by
+  have hne : addr ≠ addr + 1#64 := by
+    have h := bv64_add_ne_of_lt8 (addr := addr) (i := 0) (j := 1) (by omega) (by omega) (by omega)
+    rw [show BitVec.ofNat 64 0 = 0#64 from rfl, BitVec.add_zero] at h
+    exact h
+  unfold writeMem16Le
+  rw [writeStackByte_ne _ _ _ _ hne, writeStackByte_eq]
+
+private theorem writeMem16Le_at_1 (mem : Mem) (addr v : BitVec 64) :
+    writeMem16Le mem addr v (addr + 1#64) = word64Byte v 1 := by
+  unfold writeMem16Le; exact writeStackByte_eq _ _ _
+
+private theorem writeMem32Le_at_0 (mem : Mem) (addr v : BitVec 64) :
+    writeMem32Le mem addr v addr = word64Byte v 0 := by
+  have ne_of : ∀ j : Nat, 1 ≤ j → j < 4 → addr ≠ addr + BitVec.ofNat 64 j := fun j hj1 hj4 => by
+    simpa [BitVec.add_zero] using bv64_add_ne_of_lt8 (addr := addr) (i := 0) (j := j) (by omega) (by omega) (by omega)
+  unfold writeMem32Le
+  rw [writeStackByte_ne _ _ _ _ (ne_of 3 (by omega) (by omega)),
+      writeStackByte_ne _ _ _ _ (ne_of 2 (by omega) (by omega)),
+      writeStackByte_ne _ _ _ _ (ne_of 1 (by omega) (by omega)),
+      writeStackByte_eq]
+
+private theorem writeMem32Le_at_1 (mem : Mem) (addr v : BitVec 64) :
+    writeMem32Le mem addr v (addr + 1#64) = word64Byte v 1 := by
+  unfold writeMem32Le
+  rw [writeStackByte_ne _ _ _ _ (bv64_add_ne_of_lt8 (i := 1) (j := 3) (by omega) (by omega) (by omega)),
+      writeStackByte_ne _ _ _ _ (bv64_add_ne_of_lt8 (i := 1) (j := 2) (by omega) (by omega) (by omega)),
+      writeStackByte_eq]
+
+private theorem writeMem32Le_at_2 (mem : Mem) (addr v : BitVec 64) :
+    writeMem32Le mem addr v (addr + 2#64) = word64Byte v 2 := by
+  unfold writeMem32Le
+  rw [writeStackByte_ne _ _ _ _ (bv64_add_ne_of_lt8 (i := 2) (j := 3) (by omega) (by omega) (by omega)),
+      writeStackByte_eq]
+
+private theorem writeMem32Le_at_3 (mem : Mem) (addr v : BitVec 64) :
+    writeMem32Le mem addr v (addr + 3#64) = word64Byte v 3 := by
+  unfold writeMem32Le; exact writeStackByte_eq _ _ _
+
+/-- Exact 8-bit read-after-write roundtrip (`lbu` after `sb`) for any arbitrary `mem`, `addr`, `v`. -/
+theorem readU8Zext64_writeMem8_eq (mem : Mem) (addr v : BitVec 64) :
+    readU8Zext64 (writeMem8 mem addr v) addr = v &&& 0xff#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [readU8Zext64, writeMem8, writeStackByte_eq, BitVec.getLsbD_and]
+  have b0 := byte_lane_getLsbD v 0 i hi
+  simp only [Nat.mul_zero, BitVec.shiftLeft_zero, Nat.zero_le, decide_true, Bool.true_and, Nat.sub_zero] at b0
+  rw [b0]
+  have hmask : (0xff#64 : BitVec 64).getLsbD i = decide (i < 8) := by
+    rw [BitVec.getLsbD_ofNat]
+    by_cases h8 : i < 8
+    · have : i = 0 ∨ i = 1 ∨ i = 2 ∨ i = 3 ∨ i = 4 ∨ i = 5 ∨ i = 6 ∨ i = 7 := by omega
+      rcases this with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> rfl
+    · simp only [h8, decide_false]
+      have hdiv : (0xff : Nat) < 2 ^ i := Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by omega) (by omega : 8 ≤ i))
+      simp [Nat.testBit_lt_two_pow hdiv]
+  rw [hmask, Bool.and_comm]
+
+/-- Exact 16-bit LE read-after-write roundtrip (`lhu` after `sh`) for any arbitrary `mem`, `addr`, `v`. -/
+theorem readMem16Le_writeMem16Le_eq (mem : Mem) (addr v : BitVec 64) :
+    readMem16Le (writeMem16Le mem addr v) addr = v &&& 0xffff#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [readMem16Le, writeMem16Le_at_0, writeMem16Le_at_1, BitVec.getLsbD_or, BitVec.getLsbD_and]
+  have b0 := byte_lane_getLsbD v 0 i hi
+  have b1 := byte_lane_getLsbD v 1 i hi
+  simp only [Nat.mul_zero, Nat.mul_one, BitVec.shiftLeft_zero] at b0 b1
+  rw [b0, b1]
+  have hmask : (0xffff#64 : BitVec 64).getLsbD i = decide (i < 16) := by
+    rw [BitVec.getLsbD_ofNat]
+    by_cases h16 : i < 16
+    · have : (0xffff : Nat) = 2 ^ 16 - 1 := rfl
+      rw [this, Nat.testBit_two_pow_sub_one]; simp [h16, hi]
+    · simp only [h16, decide_false]
+      have hdiv : (0xffff : Nat) < 2 ^ i := Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by omega) (by omega : 16 ≤ i))
+      simp [Nat.testBit_lt_two_pow hdiv]
+  rw [hmask]
+  by_cases h8 : i < 8
+  · simp [h8, show ¬ (8 ≤ i) by omega, show i < 16 by omega]
+  · by_cases h16 : i < 16
+    · simp [h8, show 8 ≤ i by omega, show i - 8 < 8 by omega, h16]
+    · simp [h8, show ¬ (i - 8 < 8) by omega, h16]
+
+/-- Exact 32-bit LE read-after-write roundtrip (`lwu` after `sw`) for any arbitrary `mem`, `addr`, `v`. -/
+theorem readMem32Le_writeMem32Le_eq (mem : Mem) (addr v : BitVec 64) :
+    readMem32Le (writeMem32Le mem addr v) addr = v &&& 0xffffffff#64 := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [readMem32Le, writeMem32Le_at_0, writeMem32Le_at_1, writeMem32Le_at_2, writeMem32Le_at_3,
+    BitVec.getLsbD_or, BitVec.getLsbD_and]
+  have b0 := byte_lane_getLsbD v 0 i hi
+  have b1 := byte_lane_getLsbD v 1 i hi
+  have b2 := byte_lane_getLsbD v 2 i hi
+  have b3 := byte_lane_getLsbD v 3 i hi
+  simp only [Nat.mul_zero, Nat.mul_one, BitVec.shiftLeft_zero] at b0 b1
+  rw [b0, b1, b2, b3]
+  have hmask : (0xffffffff#64 : BitVec 64).getLsbD i = decide (i < 32) := by
+    rw [BitVec.getLsbD_ofNat]
+    by_cases h32 : i < 32
+    · have : (0xffffffff : Nat) = 2 ^ 32 - 1 := rfl
+      rw [this, Nat.testBit_two_pow_sub_one]; simp [h32, hi]
+    · simp only [h32, decide_false]
+      have hdiv : (0xffffffff : Nat) < 2 ^ i := Nat.lt_of_lt_of_le (by omega) (Nat.pow_le_pow_right (by omega) (by omega : 32 ≤ i))
+      simp [Nat.testBit_lt_two_pow hdiv]
+  rw [hmask]
+  by_cases h8 : i < 8
+  · simp [h8, show ¬ (8 ≤ i) by omega, show ¬ (16 ≤ i) by omega, show ¬ (24 ≤ i) by omega,
+      show i < 32 by omega]
+  · by_cases h16 : i < 16
+    · simp [h8, show 8 ≤ i by omega, show i - 8 < 8 by omega, show ¬ (16 ≤ i) by omega,
+        show ¬ (24 ≤ i) by omega, show i < 32 by omega]
+    · by_cases h24 : i < 24
+      · simp [h8, show ¬ (i - 8 < 8) by omega, show 16 ≤ i by omega, show i - 16 < 8 by omega,
+          show ¬ (24 ≤ i) by omega, show i < 32 by omega]
+      · by_cases h32 : i < 32
+        · simp [h8, show ¬ (i - 8 < 8) by omega, show ¬ (i - 16 < 8) by omega,
+            show 24 ≤ i by omega, show i - 24 < 8 by omega, h32]
+        · simp [h8, show ¬ (i - 8 < 8) by omega, show ¬ (i - 16 < 8) by omega,
+            show ¬ (i - 24 < 8) by omega, h32]
+
 /-! ## 2. Full-Stack LP64 RV64IM Machine Semantics & Concrete `peakStackFn` Contract -/
+
+/-- Explicit non-wrapping memory region `[base, base + len)` in the 64-bit address space. -/
+structure Rv64MemRegion where
+  base : BitVec 64
+  len  : Nat
+  deriving DecidableEq, Repr
+
+/-- Decidable non-wrapping region membership: `[addr, addr + width)` lies strictly inside
+    `[reg.base, reg.base + reg.len)` without 64-bit address wrap. -/
+@[simp] def inMemSpan (addr : BitVec 64) (width : Nat) (reg : Rv64MemRegion) : Bool :=
+  decide (reg.base.toNat + reg.len ≤ 2 ^ 64 ∧
+    reg.base.toNat ≤ addr.toNat ∧
+    addr.toNat + width ≤ reg.base.toNat + reg.len)
+
+/-- Decidable authorized-frame check for any access width (`1`, `2`, `4`, `8` bytes):
+    `[addr, addr + width)` lies strictly inside `[stackBase - stackLimit, stackBase)`
+    without underflow or wrap. -/
+@[simp] def inStackSpan (addr : BitVec 64) (width : Nat) (stackBase : BitVec 64) (stackLimit : Nat) : Bool :=
+  decide (stackLimit ≤ stackBase.toNat ∧
+    stackBase.toNat - stackLimit ≤ addr.toNat ∧
+    addr.toNat + width ≤ stackBase.toNat)
 
 /-- Decidable authorized-frame check: 8-byte slot `[addr, addr + 8)` lies strictly inside
     `[stackBase - stackLimit, stackBase)` without underflow or wrap. -/
 @[simp] def inStackFrame64 (addr stackBase : BitVec 64) (stackLimit : Nat) : Bool :=
-  decide (stackLimit ≤ stackBase.toNat ∧
-    stackBase.toNat - stackLimit ≤ addr.toNat ∧
-    addr.toNat + 8 ≤ stackBase.toNat)
+  inStackSpan addr 8 stackBase stackLimit
 
 /-- Full-stack RV64IM LP64 architectural state with explicit non-default `(stackMem : Mem)`,
-    separate read-only `(roMem : Mem)`, and instruction-derived `minSp`, `steps`, `cycles`. -/
+    writable heap `(rwMem : Mem)`, read-only `(roMem : Mem)`, explicit region descriptors
+    (`roRegion`, `rwRegion`), and instruction-derived `minSp`, `steps`, `cycles`. -/
 structure Rv64StackState where
   regs       : RvRegFile
   roMem      : Mem
+  rwMem      : Mem
   stackMem   : Mem
+  roRegion   : Rv64MemRegion
+  rwRegion   : Rv64MemRegion
   stackBase  : BitVec 64
   stackLimit : Nat
   pc         : BitVec 64
@@ -285,6 +483,39 @@ structure Rv64StackState where
   steps      : Nat
   cycles     : Nat
   halted     : Bool
+
+/-- Unified byte-addressed memory view combining the authorized stack frame, writable heap
+    region `rwRegion`, and read-only region `roRegion`. -/
+def rv64EffectiveMem (st : Rv64StackState) (a : BitVec 64) : UInt8 :=
+  if inStackSpan a 1 st.stackBase st.stackLimit then st.stackMem a
+  else if inMemSpan a 1 st.rwRegion then st.rwMem a
+  else st.roMem a
+
+/-- Pairwise disjointness and non-wrap invariant across the three mapped memory regions
+    (`roRegion`, `rwRegion`, and `[stackBase - stackLimit, stackBase)`). -/
+def rv64RegionsDisjoint (st : Rv64StackState) : Prop :=
+  st.roRegion.base.toNat + st.roRegion.len ≤ 2 ^ 64 ∧
+  st.rwRegion.base.toNat + st.rwRegion.len ≤ 2 ^ 64 ∧
+  st.stackLimit ≤ st.stackBase.toNat ∧
+  (st.roRegion.base.toNat + st.roRegion.len ≤ st.rwRegion.base.toNat ∨
+   st.rwRegion.base.toNat + st.rwRegion.len ≤ st.roRegion.base.toNat) ∧
+  (st.roRegion.base.toNat + st.roRegion.len ≤ st.stackBase.toNat - st.stackLimit ∨
+   st.stackBase.toNat ≤ st.roRegion.base.toNat) ∧
+  (st.rwRegion.base.toNat + st.rwRegion.len ≤ st.stackBase.toNat - st.stackLimit ∨
+   st.stackBase.toNat ≤ st.rwRegion.base.toNat)
+
+/-- Unified region-checked load across authorized stack, writable heap `rwRegion`, and `roRegion`.
+    Fails closed (`none`) on any out-of-bounds or region-crossing load. -/
+@[simp] def loadRv64Mem (st : Rv64StackState) (addr : BitVec 64) (width : Nat)
+    (reader : Mem → BitVec 64 → BitVec 64) : Option (BitVec 64) :=
+  if inStackSpan addr width st.stackBase st.stackLimit then
+    some (reader st.stackMem addr)
+  else if inMemSpan addr width st.rwRegion then
+    some (reader st.rwMem addr)
+  else if inMemSpan addr width st.roRegion then
+    some (reader st.roMem addr)
+  else
+    none
 
 /-- Concrete worst-case stack footprint contract (`peakStackFn` — zero existentials). -/
 structure Rv64LowerPeakContract where
@@ -330,8 +561,11 @@ private theorem trackMinSp_write_sp_ge (prev : BitVec 64) (regs : RvRegFile) (sp
   simp [trackMinSp, readReg_writeReg_eq regs regSp sp' (by decide), hge]
 
 /-- Execute one decoded `Rv64FullInstr` on `Rv64StackState`.
-    - `sd` writes ONLY to `stackMem` when `inStackFrame64` holds (NEVER mutates `roMem`!).
-    - `ld` reads ONLY from `stackMem` when `inStackFrame64` holds.
+    - All 4 load widths (`.lbu`, `.lhu`, `.lwu`, `.ld`) read via `loadRv64Mem` across authorized
+      stack, writable heap `rwRegion`, and `roRegion`, faulting fail-closed (`none`) if OOB.
+    - All 4 store widths (`.sb`, `.sh`, `.sw`, `.sd`) write ONLY when the full span lies inside
+      the authorized stack frame (`stackMem`) or writable heap (`rwMem`), faulting fail-closed
+      (`none`) on any RO or unmapped write.
     - `ebreak` traps fail-closed (`none`). -/
 def stepRv64Full (st : Rv64StackState) (instr : Rv64FullInstr) : Option Rv64StackState :=
   match instr with
@@ -416,21 +650,74 @@ def stepRv64Full (st : Rv64StackState) (instr : Rv64FullInstr) : Option Rv64Stac
                      steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
   | .lbu rd rs1 imm =>
       let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
-      let regs' := writeReg st.regs rd (readU8Zext64 st.roMem addr)
-      some { st with regs := regs', pc := st.pc + 4#64, minSp := trackMinSp st.minSp regs',
-                     steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      match loadRv64Mem st addr 1 readU8Zext64 with
+      | some v =>
+          let regs' := writeReg st.regs rd v
+          some { st with regs := regs', pc := st.pc + 4#64, minSp := trackMinSp st.minSp regs',
+                         steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      | none => none
+  | .lhu rd rs1 imm =>
+      let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
+      match loadRv64Mem st addr 2 readMem16Le with
+      | some v =>
+          let regs' := writeReg st.regs rd v
+          some { st with regs := regs', pc := st.pc + 4#64, minSp := trackMinSp st.minSp regs',
+                         steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      | none => none
+  | .lwu rd rs1 imm =>
+      let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
+      match loadRv64Mem st addr 4 readMem32Le with
+      | some v =>
+          let regs' := writeReg st.regs rd v
+          some { st with regs := regs', pc := st.pc + 4#64, minSp := trackMinSp st.minSp regs',
+                         steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      | none => none
   | .ld rd rs1 imm =>
       let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
-      if inStackFrame64 addr st.stackBase st.stackLimit then
-        let regs' := writeReg st.regs rd (readStack64Le st.stackMem addr)
-        some { st with regs := regs', pc := st.pc + 4#64, minSp := trackMinSp st.minSp regs',
+      match loadRv64Mem st addr 8 readStack64Le with
+      | some v =>
+          let regs' := writeReg st.regs rd v
+          some { st with regs := regs', pc := st.pc + 4#64, minSp := trackMinSp st.minSp regs',
+                         steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      | none => none
+  | .sb rs1 rs2 imm =>
+      let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
+      let val := readReg st.regs rs2
+      if inStackSpan addr 1 st.stackBase st.stackLimit then
+        some { st with stackMem := writeMem8 st.stackMem addr val, pc := st.pc + 4#64,
+                       steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      else if inMemSpan addr 1 st.rwRegion then
+        some { st with rwMem := writeMem8 st.rwMem addr val, pc := st.pc + 4#64,
+                       steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      else none
+  | .sh rs1 rs2 imm =>
+      let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
+      let val := readReg st.regs rs2
+      if inStackSpan addr 2 st.stackBase st.stackLimit then
+        some { st with stackMem := writeMem16Le st.stackMem addr val, pc := st.pc + 4#64,
+                       steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      else if inMemSpan addr 2 st.rwRegion then
+        some { st with rwMem := writeMem16Le st.rwMem addr val, pc := st.pc + 4#64,
+                       steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      else none
+  | .sw rs1 rs2 imm =>
+      let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
+      let val := readReg st.regs rs2
+      if inStackSpan addr 4 st.stackBase st.stackLimit then
+        some { st with stackMem := writeMem32Le st.stackMem addr val, pc := st.pc + 4#64,
+                       steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      else if inMemSpan addr 4 st.rwRegion then
+        some { st with rwMem := writeMem32Le st.rwMem addr val, pc := st.pc + 4#64,
                        steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
       else none
   | .sd rs1 rs2 imm =>
       let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
-      if inStackFrame64 addr st.stackBase st.stackLimit then
-        let sm' := writeStack64Le st.stackMem addr (readReg st.regs rs2)
-        some { st with stackMem := sm', pc := st.pc + 4#64,
+      let val := readReg st.regs rs2
+      if inStackSpan addr 8 st.stackBase st.stackLimit then
+        some { st with stackMem := writeStack64Le st.stackMem addr val, pc := st.pc + 4#64,
+                       steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
+      else if inMemSpan addr 8 st.rwRegion then
+        some { st with rwMem := writeStack64Le st.rwMem addr val, pc := st.pc + 4#64,
                        steps := st.steps + 1, cycles := st.cycles + rv64FullInstrCycles instr false }
       else none
   | .beq rs1 rs2 imm =>
@@ -465,7 +752,7 @@ def stepRv64Full (st : Rv64StackState) (instr : Rv64FullInstr) : Option Rv64Stac
       some { st with regs := regs', pc := target, minSp := trackMinSp st.minSp regs',
                      halted := halted', steps := st.steps + 1,
                      cycles := st.cycles + rv64FullInstrCycles instr true }
-  | .lhu .. | .lwu .. | .sb .. | .sh .. | .sw .. | .ebreak => none
+  | .ebreak => none
 
 /-- Single fetch-decode-execute step on `Rv64StackState`. -/
 def stepOneRv64Stack (bytes : List UInt8) (st : Rv64StackState) : Option Rv64StackState :=
@@ -546,36 +833,131 @@ private theorem execRv64Stack_of_stepN (bytes : List UInt8) (n fuel : Nat)
 
 private theorem stepRv64Full_roMem_eq {st st' : Rv64StackState} {instr : Rv64FullInstr}
     (h : stepRv64Full st instr = some st') :
-    st'.roMem = st.roMem ∧ st'.stackBase = st.stackBase ∧ st'.stackLimit = st.stackLimit := by
+    st'.roMem = st.roMem ∧ st'.roRegion = st.roRegion ∧ st'.rwRegion = st.rwRegion ∧
+    st'.stackBase = st.stackBase ∧ st'.stackLimit = st.stackLimit := by
   cases instr <;> simp only [stepRv64Full] at h
-  all_goals try (cases h; exact ⟨rfl, rfl, rfl⟩)
-  all_goals try (split at h <;> cases h <;> exact ⟨rfl, rfl, rfl⟩)
+  all_goals try (cases h; exact ⟨rfl, rfl, rfl, rfl, rfl⟩)
+  all_goals try (cases hm : loadRv64Mem st _ _ _ <;> rw [hm] at h <;> cases h <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩)
+  all_goals try (
+    split at h
+    · cases h; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    · split at h <;> cases h <;> exact ⟨rfl, rfl, rfl, rfl, rfl⟩)
   all_goals cases h
 
-/-- Universal RO Immutability Theorem: NO RV64IM execution can ever mutate `roMem` across any
-    number of steps `n`, any program `bytes`, and any arbitrary `(stackMem0 : Mem)`. -/
-theorem rv64_ro_mem_immutable (bytes : List UInt8) (n : Nat) (st post : Rv64StackState)
+/-- Under pairwise region disjointness, any byte inside `roRegion` is outside both the
+    stack frame and `rwRegion`, so `rv64EffectiveMem` reads directly from `roMem`. -/
+theorem rv64EffectiveMem_ro_eq (st : Rv64StackState) (hdisj : rv64RegionsDisjoint st)
+    (a : BitVec 64) (hro : inMemSpan a 1 st.roRegion = true) :
+    rv64EffectiveMem st a = st.roMem a := by
+  rcases hdisj with ⟨_, _, _, hro_rw, hro_st, _⟩
+  simp only [inMemSpan, decide_eq_true_eq] at hro
+  have hnot_st : inStackSpan a 1 st.stackBase st.stackLimit = false := by
+    simp only [inStackSpan, decide_eq_false_iff_not]
+    omega
+  have hnot_rw : inMemSpan a 1 st.rwRegion = false := by
+    simp only [inMemSpan, decide_eq_false_iff_not]
+    omega
+  simp only [rv64EffectiveMem, hnot_st, hnot_rw, Bool.false_eq_true, ↓reduceIte]
+
+/-- Under `rv64RegionsDisjoint st`, ANY non-empty span lying inside `roRegion` is disjoint from
+    both the stack frame and `rwRegion`. -/
+private theorem inMemSpan_ro_disjoint_writable (st : Rv64StackState) (hdisj : rv64RegionsDisjoint st)
+    (addr : BitVec 64) (w : Nat) (hw : 0 < w) (hro : inMemSpan addr w st.roRegion = true) :
+    inStackSpan addr w st.stackBase st.stackLimit = false ∧
+    inMemSpan addr w st.rwRegion = false := by
+  rcases hdisj with ⟨_, _, _, hro_rw, hro_st, _⟩
+  simp only [inMemSpan, decide_eq_true_eq] at hro
+  constructor
+  · simp only [inStackSpan, decide_eq_false_iff_not]; omega
+  · simp only [inMemSpan, decide_eq_false_iff_not]; omega
+
+/-- Non-tautological fail-closed store-to-RO trap theorem: under pairwise region disjointness,
+    ANY store instruction (`.sb`, `.sh`, `.sw`, `.sd`) whose effective span lies in `roRegion`
+    faults (`none`) rather than mutating memory. -/
+theorem stepRv64Full_store_in_ro_traps (st : Rv64StackState) (hdisj : rv64RegionsDisjoint st)
+    (rs1 rs2 : RvReg) (imm : BitVec 12) :
+    let addr := readReg st.regs rs1 + BitVec.signExtend 64 imm
+    (inMemSpan addr 1 st.roRegion = true → stepRv64Full st (.sb rs1 rs2 imm) = none) ∧
+    (inMemSpan addr 2 st.roRegion = true → stepRv64Full st (.sh rs1 rs2 imm) = none) ∧
+    (inMemSpan addr 4 st.roRegion = true → stepRv64Full st (.sw rs1 rs2 imm) = none) ∧
+    (inMemSpan addr 8 st.roRegion = true → stepRv64Full st (.sd rs1 rs2 imm) = none) := by
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · intro hro
+    obtain ⟨hst, hrw⟩ := inMemSpan_ro_disjoint_writable st hdisj _ 1 (by omega) hro
+    simp only [stepRv64Full, hst, hrw, Bool.false_eq_true, ↓reduceIte]
+  · intro hro
+    obtain ⟨hst, hrw⟩ := inMemSpan_ro_disjoint_writable st hdisj _ 2 (by omega) hro
+    simp only [stepRv64Full, hst, hrw, Bool.false_eq_true, ↓reduceIte]
+  · intro hro
+    obtain ⟨hst, hrw⟩ := inMemSpan_ro_disjoint_writable st hdisj _ 4 (by omega) hro
+    simp only [stepRv64Full, hst, hrw, Bool.false_eq_true, ↓reduceIte]
+  · intro hro
+    obtain ⟨hst, hrw⟩ := inMemSpan_ro_disjoint_writable st hdisj _ 8 (by omega) hro
+    simp only [stepRv64Full, hst, hrw, Bool.false_eq_true, ↓reduceIte]
+
+private theorem rv64_ro_meta_preserved (bytes : List UInt8) (n : Nat) (st post : Rv64StackState)
     (h : stepNRv64Stack bytes n st = some post) :
-    post.roMem = st.roMem := by
+    post.roMem = st.roMem ∧ post.roRegion = st.roRegion ∧ post.rwRegion = st.rwRegion ∧
+    post.stackBase = st.stackBase ∧ post.stackLimit = st.stackLimit := by
   induction n generalizing st with
-  | zero => simp only [stepNRv64Stack, Option.some.injEq] at h; rw [← h]
+  | zero => simp only [stepNRv64Stack, Option.some.injEq] at h; rw [← h]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
   | succ n ih =>
       simp only [stepNRv64Stack] at h
       cases hs : stepOneRv64Stack bytes st with
       | none => rw [hs] at h; cases h
       | some st1 =>
           rw [hs] at h
-          have hro : st1.roMem = st.roMem := by
+          have h1 : st1.roMem = st.roMem ∧ st1.roRegion = st.roRegion ∧ st1.rwRegion = st.rwRegion ∧
+                    st1.stackBase = st.stackBase ∧ st1.stackLimit = st.stackLimit := by
             unfold stepOneRv64Stack at hs
             by_cases hh : st.halted = true
-            · simp [hh] at hs; rw [← hs]
+            · simp [hh] at hs; rw [← hs]; exact ⟨rfl, rfl, rfl, rfl, rfl⟩
             · simp [hh] at hs
               cases hd : fetchDecodeRv64Full bytes st.pc.toNat with
               | none => rw [hd] at hs; cases hs
               | some instr =>
                   rw [hd] at hs
-                  exact (stepRv64Full_roMem_eq hs).1
-          rw [ih st1 h, hro]
+                  exact stepRv64Full_roMem_eq hs
+          obtain ⟨hro2, hror2, hrwr2, hsb2, hsl2⟩ := ih st1 h
+          exact ⟨hro2.trans h1.1, hror2.trans h1.2.1, hrwr2.trans h1.2.2.1,
+                 hsb2.trans h1.2.2.2.1, hsl2.trans h1.2.2.2.2⟩
+
+/-- Universal RO Immutability Theorem (Non-Tautological): under pairwise region disjointness
+    (`rv64RegionsDisjoint st`), NO RV64IM execution — even with live `.sb`/`.sh`/`.sw`/`.sd`
+    writes to `stackMem` and `rwMem` — can ever alter `roMem` or any byte of the unified
+    effective memory `rv64EffectiveMem` inside `roRegion`. -/
+theorem rv64_ro_mem_immutable (bytes : List UInt8) (n : Nat) (st post : Rv64StackState)
+    (hdisj : rv64RegionsDisjoint st)
+    (h : stepNRv64Stack bytes n st = some post) :
+    post.roMem = st.roMem ∧
+    (∀ a : BitVec 64, inMemSpan a 1 st.roRegion = true →
+      rv64EffectiveMem post a = rv64EffectiveMem st a) := by
+  obtain ⟨hro, hror, hrwr, hsb, hsl⟩ := rv64_ro_meta_preserved bytes n st post h
+  refine ⟨hro, ?_⟩
+  intro a ha
+  have hdisj_post : rv64RegionsDisjoint post := by
+    unfold rv64RegionsDisjoint at hdisj ⊢
+    rw [hror, hrwr, hsb, hsl]
+    exact hdisj
+  have ha_post : inMemSpan a 1 post.roRegion = true := by rw [hror]; exact ha
+  rw [rv64EffectiveMem_ro_eq post hdisj_post a ha_post,
+      rv64EffectiveMem_ro_eq st hdisj a ha, hro]
+
+private theorem addr_outside_stack_span_ne {addr slot stackBase : BitVec 64} {stackLimit w k : Nat}
+    (hout : addr.toNat < stackBase.toNat - stackLimit ∨ stackBase.toNat ≤ addr.toNat)
+    (hframe : inStackSpan slot w stackBase stackLimit = true)
+    (hk : k < w) :
+    addr ≠ slot + BitVec.ofNat 64 k := by
+  simp only [inStackSpan, decide_eq_true_eq] at hframe
+  intro heq
+  have hnat := congrArg BitVec.toNat heq
+  have hsb := stackBase.isLt
+  have hadd : (slot + BitVec.ofNat 64 k).toNat = slot.toNat + k := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat,
+        Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : slot.toNat + k < 2 ^ 64)]
+  rw [hadd] at hnat
+  omega
 
 private theorem stepRv64Full_caller_stack_eq {st st' : Rv64StackState} {instr : Rv64FullInstr}
     {addr : BitVec 64}
@@ -583,28 +965,48 @@ private theorem stepRv64Full_caller_stack_eq {st st' : Rv64StackState} {instr : 
     (h : stepRv64Full st instr = some st') :
     st'.stackMem addr = st.stackMem addr := by
   cases instr with
+  | sb rs1 rs2 imm =>
+      simp only [stepRv64Full] at h
+      split at h
+      · rename_i hframe
+        simp only [Option.some.injEq] at h
+        rw [← h]
+        apply writeMem8_outside
+        simpa [BitVec.add_zero] using addr_outside_stack_span_ne hout hframe (k := 0) (by omega)
+      · split at h <;> cases h <;> rfl
+  | sh rs1 rs2 imm =>
+      simp only [stepRv64Full] at h
+      split at h
+      · rename_i hframe
+        simp only [Option.some.injEq] at h
+        rw [← h]
+        apply writeMem16Le_outside
+        intro k hk
+        exact addr_outside_stack_span_ne hout hframe hk
+      · split at h <;> cases h <;> rfl
+  | sw rs1 rs2 imm =>
+      simp only [stepRv64Full] at h
+      split at h
+      · rename_i hframe
+        simp only [Option.some.injEq] at h
+        rw [← h]
+        apply writeMem32Le_outside
+        intro k hk
+        exact addr_outside_stack_span_ne hout hframe hk
+      · split at h <;> cases h <;> rfl
   | sd rs1 rs2 imm =>
       simp only [stepRv64Full] at h
       split at h
       · rename_i hframe
         simp only [Option.some.injEq] at h
         rw [← h]
-        simp only [inStackFrame64, decide_eq_true_eq] at hframe
         apply writeStack64Le_outside
-        intro k hk heq
-        have hnat := congrArg BitVec.toNat heq
-        have hslot := readReg st.regs rs1 + BitVec.signExtend 64 imm
-        have hadd : ((readReg st.regs rs1 + BitVec.signExtend 64 imm) + BitVec.ofNat 64 k).toNat =
-            (readReg st.regs rs1 + BitVec.signExtend 64 imm).toNat + k := by
-          rw [BitVec.toNat_add, BitVec.toNat_ofNat,
-              Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
-              Nat.mod_eq_of_lt (by have := st.stackBase.isLt; omega)]
-        rw [hadd] at hnat
-        omega
-      · cases h
-  | ld rd rs1 imm =>
+        intro k hk
+        exact addr_outside_stack_span_ne hout hframe hk
+      · split at h <;> cases h <;> rfl
+  | lbu rd rs1 imm | lhu rd rs1 imm | lwu rd rs1 imm | ld rd rs1 imm =>
       simp only [stepRv64Full] at h
-      split at h <;> cases h <;> rfl
+      cases hm : loadRv64Mem st _ _ _ <;> rw [hm] at h <;> cases h <;> rfl
   | _ =>
       simp only [stepRv64Full] at h
       all_goals try (cases h; rfl)
@@ -612,7 +1014,7 @@ private theorem stepRv64Full_caller_stack_eq {st st' : Rv64StackState} {instr : 
 
 /-- Universal Caller-Stack Preservation Theorem: for ANY arbitrary initial `(stackMem0 : Mem)`
     and ANY byte address `addr` outside the authorized frame `[stackBase - stackLimit, stackBase)`,
-    every step preserves `stackMem addr` bit-for-bit. -/
+    every step (including `.sb`, `.sh`, `.sw`, `.sd`) preserves `stackMem addr` bit-for-bit. -/
 theorem rv64_caller_stack_preserved (bytes : List UInt8) (n : Nat) (st post : Rv64StackState)
     (addr : BitVec 64)
     (hout : addr.toNat < st.stackBase.toNat - st.stackLimit ∨ st.stackBase.toNat ≤ addr.toNat)
@@ -637,7 +1039,7 @@ theorem rv64_caller_stack_preserved (bytes : List UInt8) (n : Nat) (st post : Rv
               | some instr =>
                   rw [hd] at hs
                   have hmeta := stepRv64Full_roMem_eq hs
-                  exact ⟨stepRv64Full_caller_stack_eq hout hs, hmeta.2.1, hmeta.2.2⟩
+                  exact ⟨stepRv64Full_caller_stack_eq hout hs, hmeta.2.2.2.1, hmeta.2.2.2.2⟩
           have hout1 : addr.toNat < st1.stackBase.toNat - st1.stackLimit ∨
                        st1.stackBase.toNat ≤ addr.toNat := by
             rw [h1.2.1, h1.2.2]; exact hout
@@ -653,20 +1055,27 @@ theorem rv64_honest_timing_disclosure :
 
 /-! ## 4. LP64 Stack Entry State & Reusable Frame Arithmetic Helpers -/
 
-/-- LP64 ABI entry configuration with explicit non-default `(stackMem0 : Mem)` and `(roMem : Mem)`. -/
+/-- LP64 ABI entry configuration with explicit non-default `(stackMem0 : Mem)`, `(rwMem0 : Mem)`,
+    `(roMem : Mem)`, and explicit region descriptors (`roRegion`, `rwRegion`). -/
 structure Rv64StackAbiInit where
   regs      : RvRegFile
   roMem     : Mem
+  rwMem0    : Mem
   stackMem0 : Mem
+  roRegion  : Rv64MemRegion
+  rwRegion  : Rv64MemRegion
   entryPc   : BitVec 64
   retAddr   : BitVec 64
   stackLim  : Nat
 
-/-- Construct initial `Rv64StackState` from arbitrary `stackMem0 : Mem`. -/
+/-- Construct initial `Rv64StackState` from arbitrary `stackMem0`, `rwMem0`, `roMem`. -/
 def initRv64StackState (init : Rv64StackAbiInit) : Rv64StackState :=
   { regs       := init.regs
     roMem      := init.roMem
+    rwMem      := init.rwMem0
     stackMem   := init.stackMem0
+    roRegion   := init.roRegion
+    rwRegion   := init.rwRegion
     stackBase  := readReg init.regs regSp
     stackLimit := init.stackLim
     pc         := init.entryPc
@@ -706,12 +1115,17 @@ private theorem sp_sub_add_toNat {sp0 : BitVec 64} {frame off : Nat}
       Nat.mod_eq_of_lt (by omega : off < 2 ^ 64),
       Nat.mod_eq_of_lt (by omega : sp0.toNat - frame + off < 2 ^ 64)]
 
-private theorem inStackFrame64_slot {sp0 : BitVec 64} {lim frame off : Nat}
+private theorem inStackSpan8_slot {sp0 : BitVec 64} {lim frame off : Nat}
     (hlim : lim ≤ sp0.toNat) (hfl : frame ≤ lim) (hoff : off + 8 ≤ frame) :
-    inStackFrame64 ((sp0 - BitVec.ofNat 64 frame) + BitVec.ofNat 64 off) sp0 lim = true := by
-  simp only [inStackFrame64, decide_eq_true_eq]
+    inStackSpan ((sp0 - BitVec.ofNat 64 frame) + BitVec.ofNat 64 off) 8 sp0 lim = true := by
+  simp only [inStackSpan, decide_eq_true_eq]
   rw [sp_sub_add_toNat (by omega) (by omega)]
   omega
+
+private theorem inStackFrame64_slot {sp0 : BitVec 64} {lim frame off : Nat}
+    (hlim : lim ≤ sp0.toNat) (hfl : frame ≤ lim) (hoff : off + 8 ≤ frame) :
+    inStackFrame64 ((sp0 - BitVec.ofNat 64 frame) + BitVec.ofNat 64 off) sp0 lim = true :=
+  inStackSpan8_slot hlim hfl hoff
 
 private theorem disjoint_slots_of_ge8 {base : BitVec 64} {o1 o2 frame : Nat}
     (hbase : base.toNat + frame < 2 ^ 64)
@@ -870,14 +1284,14 @@ theorem rv64_lp64_spill_callee_save_refines (init : Rv64StackAbiInit) (fuel : Na
   have hsp1_add_32 : sp1 + 32#64 = sp0 := sub_add_cancel_bv64 sp0 32#64
   have hsp1_head : sp1.toNat + 32 < 2 ^ 64 := by have := sp0.isLt; omega
   have hsp1_eq : sp0 + -(32#64 : BitVec 64) = sp1 := (BitVec.sub_eq_add_neg sp0 32#64).symm
-  have hf0  : inStackFrame64 (sp1 + 0#64)  sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
-  have hf8  : inStackFrame64 (sp1 + 8#64)  sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
-  have hf16 : inStackFrame64 (sp1 + 16#64) sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
-  have hf24 : inStackFrame64 (sp1 + 24#64) sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
+  have hf0  : inStackSpan (sp1 + 0#64)  8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
+  have hf8  : inStackSpan (sp1 + 8#64)  8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
+  have hf16 : inStackSpan (sp1 + 16#64) 8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
+  have hf24 : inStackSpan (sp1 + 24#64) 8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
   -- Execute 16 steps explicitly
   let st0 := initRv64StackState init
   -- Step 1: addi sp, sp, -32
@@ -960,12 +1374,14 @@ theorem rv64_lp64_spill_callee_save_refines (init : Rv64StackAbiInit) (fuel : Na
         hr1_ra]
   -- Define final post state
   let post : Rv64StackState :=
-    { regs := r11, roMem := init.roMem, stackMem := sm4, stackBase := sp0,
+    { regs := r11, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm4,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
       stackLimit := init.stackLim, pc := init.retAddr, retAddr := init.retAddr,
       minSp := sp1, steps := 16, cycles := 25, halted := true }
   -- Step-by-step compositional trace (flat 8 MiB `nanoda_bin` stack depth)
   let mkSt (rg : RvRegFile) (sm : Mem) (pcv msp : BitVec 64) (stps cycs : Nat) (hlt : Bool) : Rv64StackState :=
-    { regs := rg, roMem := init.roMem, stackMem := sm, stackBase := sp0,
+    { regs := rg, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
       stackLimit := init.stackLim, pc := pcv, retAddr := init.retAddr,
       minSp := msp, steps := stps, cycles := cycs, halted := hlt }
   have hst0_eq : initRv64StackState init = mkSt init.regs init.stackMem0 0#64 sp0 0 0 false := by
@@ -1015,13 +1431,13 @@ theorem rv64_lp64_spill_callee_save_refines (init : Rv64StackAbiInit) (fuel : Na
     have hs8 : stepOneRv64Stack rv64_lp64_spill_callee_save_bytes (mkSt r3 sm4 0x1c#64 sp1 7 11 false) =
         some (mkSt r4 sm4 0x20#64 sp1 8 13 false) := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_28, k1_dec_28,
-        stepRv64Full, signExt_0, hr3_sp, hf0, hread_0, pc_add_28,
+        stepRv64Full, loadRv64Mem, signExt_0, hr3_sp, hf0, hread_0, pc_add_28,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r3 regT0 a0 (by decide) hr3_sp, ↓reduceIte]; rfl
     apply stepNRv64Stack_cons hs8
     have hs9 : stepOneRv64Stack rv64_lp64_spill_callee_save_bytes (mkSt r4 sm4 0x20#64 sp1 8 13 false) =
         some (mkSt r5 sm4 0x24#64 sp1 9 15 false) := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_32, k1_dec_32,
-        stepRv64Full, signExt_8, hr4_sp, hf8, hread_8, pc_add_32,
+        stepRv64Full, loadRv64Mem, signExt_8, hr4_sp, hf8, hread_8, pc_add_32,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r4 regT1 a1 (by decide) hr4_sp, ↓reduceIte]; rfl
     apply stepNRv64Stack_cons hs9
     have hs10 : stepOneRv64Stack rv64_lp64_spill_callee_save_bytes (mkSt r5 sm4 0x24#64 sp1 9 15 false) =
@@ -1045,13 +1461,13 @@ theorem rv64_lp64_spill_callee_save_refines (init : Rv64StackAbiInit) (fuel : Na
     have hs13 : stepOneRv64Stack rv64_lp64_spill_callee_save_bytes (mkSt r8 sm4 0x30#64 sp1 12 18 false) =
         some (mkSt r9 sm4 0x34#64 sp1 13 20 false) := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_48, k1_dec_48,
-        stepRv64Full, signExt_16, hr8_sp, hf16, hread_16, pc_add_48,
+        stepRv64Full, loadRv64Mem, signExt_16, hr8_sp, hf16, hread_16, pc_add_48,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r8 regS0 s0 (by decide) hr8_sp, ↓reduceIte]; rfl
     apply stepNRv64Stack_cons hs13
     have hs14 : stepOneRv64Stack rv64_lp64_spill_callee_save_bytes (mkSt r9 sm4 0x34#64 sp1 13 20 false) =
         some (mkSt r10 sm4 0x38#64 sp1 14 22 false) := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_52, k1_dec_52,
-        stepRv64Full, signExt_24, hr9_sp, hf24, hread_24, pc_add_52,
+        stepRv64Full, loadRv64Mem, signExt_24, hr9_sp, hf24, hread_24, pc_add_52,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r9 regS1 s1 (by decide) hr9_sp, ↓reduceIte]; rfl
     apply stepNRv64Stack_cons hs14
     have hs15 : stepOneRv64Stack rv64_lp64_spill_callee_save_bytes (mkSt r10 sm4 0x38#64 sp1 14 22 false) =
@@ -1186,10 +1602,10 @@ theorem rv64_lp64_linked_call_sw_refines (init : Rv64StackAbiInit) (fuel : Nat)
   have hsp1_add_32 : sp1 + 32#64 = sp0 := sub_add_cancel_bv64 sp0 32#64
   have hsp1_head : sp1.toNat + 32 < 2 ^ 64 := by have := sp0.isLt; omega
   have hsp1_eq : sp0 + -(32#64 : BitVec 64) = sp1 := (BitVec.sub_eq_add_neg sp0 32#64).symm
-  have hf0  : inStackFrame64 (sp1 + 0#64)  sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
-  have hf24 : inStackFrame64 (sp1 + 24#64) sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
+  have hf0  : inStackSpan (sp1 + 0#64)  8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
+  have hf24 : inStackSpan (sp1 + 24#64) 8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
   let r1 := writeReg init.regs regSp sp1
   have hr1_sp : readReg r1 regSp = sp1 := readReg_writeReg_eq _ _ _ (by decide)
   have hr1_s0 : readReg r1 regS0 = s0  := readReg_writeReg_ne _ _ _ _ (by decide)
@@ -1237,11 +1653,13 @@ theorem rv64_lp64_linked_call_sw_refines (init : Rv64StackAbiInit) (fuel : Nat)
   have hne_ret : decide ((0x20#64 : BitVec 64) = init.retAddr) = false :=
     decide_eq_false (Ne.symm hret_ne)
   let post : Rv64StackState :=
-    { regs := r9, roMem := init.roMem, stackMem := sm2, stackBase := sp0,
+    { regs := r9, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm2,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
       stackLimit := init.stackLim, pc := init.retAddr, retAddr := init.retAddr,
       minSp := sp1, steps := 13, cycles := 20, halted := true }
   let mkSt (rg : RvRegFile) (sm : Mem) (pcv msp : BitVec 64) (stps cycs : Nat) (hlt : Bool) : Rv64StackState :=
-    { regs := rg, roMem := init.roMem, stackMem := sm, stackBase := sp0,
+    { regs := rg, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
       stackLimit := init.stackLim, pc := pcv, retAddr := init.retAddr,
       minSp := msp, steps := stps, cycles := cycs, halted := hlt }
   have hst0_eq : initRv64StackState init = mkSt init.regs init.stackMem0 0x0c#64 sp0 0 0 false := by
@@ -1305,13 +1723,13 @@ theorem rv64_lp64_linked_call_sw_refines (init : Rv64StackAbiInit) (fuel : Nat)
     have hs10 : stepOneRv64Stack rv64_lp64_linked_call_sw_bytes (mkSt r6 sm2 0x24#64 sp1 9 13 false) =
         some (mkSt r7 sm2 0x28#64 sp1 10 15 false) := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_36, k2_dec_36,
-        stepRv64Full, signExt_24, hr6_sp, hf24, hread_24, pc_add_36,
+        stepRv64Full, loadRv64Mem, signExt_24, hr6_sp, hf24, hread_24, pc_add_36,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r6 regRa init.retAddr (by decide) hr6_sp, ↓reduceIte]; rfl
     apply stepNRv64Stack_cons hs10
     have hs11 : stepOneRv64Stack rv64_lp64_linked_call_sw_bytes (mkSt r7 sm2 0x28#64 sp1 10 15 false) =
         some (mkSt r8 sm2 0x2c#64 sp1 11 17 false) := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_40, k2_dec_40,
-        stepRv64Full, signExt_0, hr7_sp, hf0, hread_0, pc_add_40,
+        stepRv64Full, loadRv64Mem, signExt_0, hr7_sp, hf0, hread_0, pc_add_40,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r7 regS0 s0 (by decide) hr7_sp, ↓reduceIte]; rfl
     apply stepNRv64Stack_cons hs11
     have hs12 : stepOneRv64Stack rv64_lp64_linked_call_sw_bytes (mkSt r8 sm2 0x2c#64 sp1 11 17 false) =
@@ -1410,7 +1828,8 @@ private theorem k3_jal_back : (0x1c#64 : BitVec 64) + BitVec.signExtend 64 (0x1f
 /-- Loop invariant induction lemma: `rem` iterations from index `idx` (`idx + rem = n < 2^62`)
     take exactly `4 * rem` steps and `5 * rem` in-order cycles and accumulate `loopSumSpec n`. -/
 private theorem k3_loop_inv (n : BitVec 64) (hn : n.toNat < 2 ^ 62)
-    (roMem stackMem : Mem) (sp0 sp1 retAddr : BitVec 64) (stackLim : Nat) :
+    (roMem rwMem stackMem : Mem) (roRegion rwRegion : Rv64MemRegion)
+    (sp0 sp1 retAddr : BitVec 64) (stackLim : Nat) :
     ∀ (rem idx steps0 cycles0 : Nat) (regs : RvRegFile),
       idx + rem = n.toNat →
       readReg regs regA0 = n →
@@ -1419,11 +1838,13 @@ private theorem k3_loop_inv (n : BitVec 64) (hn : n.toNat < 2 ^ 62)
       readReg regs regSp = sp1 →
       ∃ regs',
         stepNRv64Stack rv64_lp64_bounded_loop_sum_bytes (4 * rem)
-          { regs := regs, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+          { regs := regs, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+            roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
             stackLimit := stackLim, pc := 0x10#64, retAddr := retAddr, minSp := sp1,
             steps := steps0, cycles := cycles0, halted := false } =
         some
-          { regs := regs', roMem := roMem, stackMem := stackMem, stackBase := sp0,
+          { regs := regs', roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+            roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
             stackLimit := stackLim, pc := 0x10#64, retAddr := retAddr, minSp := sp1,
             steps := steps0 + 4 * rem, cycles := cycles0 + 5 * rem, halted := false } ∧
         readReg regs' regA0 = n ∧
@@ -1456,28 +1877,34 @@ private theorem k3_loop_inv (n : BitVec 64) (hn : n.toNat < 2 ^ 62)
         rw [show (1#64 : BitVec 64) = BitVec.ofNat 64 1 from rfl, ← BitVec.ofNat_add]
       have hstep4 :
           stepNRv64Stack rv64_lp64_bounded_loop_sum_bytes 4
-            { regs := regs, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            { regs := regs, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+              roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
               stackLimit := stackLim, pc := 0x10#64, retAddr := retAddr, minSp := sp1,
               steps := steps0, cycles := cycles0, halted := false } =
           some
-            { regs := regs2, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            { regs := regs2, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+              roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
               stackLimit := stackLim, pc := 0x10#64, retAddr := retAddr, minSp := sp1,
               steps := steps0 + 4, cycles := cycles0 + 5, halted := false } := by
         have hs1 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-            { regs := regs, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            { regs := regs, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+              roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
               stackLimit := stackLim, pc := 0x10#64, retAddr := retAddr, minSp := sp1,
               steps := steps0, cycles := cycles0, halted := false } =
-            some { regs := regs, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            some { regs := regs, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+                   roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
                    stackLimit := stackLim, pc := 0x14#64, retAddr := retAddr, minSp := sp1,
                    steps := steps0 + 1, cycles := cycles0 + 1, halted := false } := by
           simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_16, k3_dec_16,
             stepRv64Full, ha0, ht0, hidx_nat, hnotge, pc_add_16, rv64FullInstrCycles, ↓reduceIte]
         apply stepNRv64Stack_cons hs1
         have hs2 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-            { regs := regs, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            { regs := regs, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+              roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
               stackLimit := stackLim, pc := 0x14#64, retAddr := retAddr, minSp := sp1,
               steps := steps0 + 1, cycles := cycles0 + 1, halted := false } =
-            some { regs := regs1, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            some { regs := regs1, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+                   roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
                    stackLimit := stackLim, pc := 0x18#64, retAddr := retAddr, minSp := sp1,
                    steps := steps0 + 2, cycles := cycles0 + 2, halted := false } := by
           simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_20, k3_dec_20,
@@ -1485,10 +1912,12 @@ private theorem k3_loop_inv (n : BitVec 64) (hn : n.toNat < 2 ^ 62)
             trackMinSp_write_ne sp1 regs regS0 (loopSumSpec idx + BitVec.ofNat 64 idx) (by decide) hsp]; rfl
         apply stepNRv64Stack_cons hs2
         have hs3 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-            { regs := regs1, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            { regs := regs1, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+              roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
               stackLimit := stackLim, pc := 0x18#64, retAddr := retAddr, minSp := sp1,
               steps := steps0 + 2, cycles := cycles0 + 2, halted := false } =
-            some { regs := regs2, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            some { regs := regs2, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+                   roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
                    stackLimit := stackLim, pc := 0x1c#64, retAddr := retAddr, minSp := sp1,
                    steps := steps0 + 3, cycles := cycles0 + 3, halted := false } := by
           simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_24, k3_dec_24,
@@ -1496,10 +1925,12 @@ private theorem k3_loop_inv (n : BitVec 64) (hn : n.toNat < 2 ^ 62)
             trackMinSp_write_ne sp1 regs1 regT0 (BitVec.ofNat 64 (idx + 1)) (by decide) hregs1_sp]; rfl
         apply stepNRv64Stack_cons hs3
         have hs4 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-            { regs := regs2, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            { regs := regs2, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+              roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
               stackLimit := stackLim, pc := 0x1c#64, retAddr := retAddr, minSp := sp1,
               steps := steps0 + 3, cycles := cycles0 + 3, halted := false } =
-            some { regs := regs2, roMem := roMem, stackMem := stackMem, stackBase := sp0,
+            some { regs := regs2, roMem := roMem, rwMem := rwMem, stackMem := stackMem,
+                   roRegion := roRegion, rwRegion := rwRegion, stackBase := sp0,
                    stackLimit := stackLim, pc := 0x10#64, retAddr := retAddr, minSp := sp1,
                    steps := steps0 + 4, cycles := cycles0 + 5, halted := false } := by
           simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_28, k3_dec_28,
@@ -1550,8 +1981,8 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
   have hsp1_lt : sp1.toNat < sp0.toNat := by omega
   have hsp1_eq : sp0 + -(16#64 : BitVec 64) = sp1 := (BitVec.sub_eq_add_neg sp0 16#64).symm
   have hsp1_add_16 : sp1 + 16#64 = sp0 := sub_add_cancel_bv64 sp0 16#64
-  have hf0 : inStackFrame64 (sp1 + 0#64) sp0 init.stackLim = true :=
-    inStackFrame64_slot hlim' hfl (by omega)
+  have hf0 : inStackSpan (sp1 + 0#64) 8 sp0 init.stackLim = true :=
+    inStackSpan8_slot hlim' hfl (by omega)
   let r1 := writeReg init.regs regSp sp1
   let r2 := writeReg r1 regS0 0#64
   let r3 := writeReg r2 regT0 0#64
@@ -1567,7 +1998,8 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
   have hr3_s0 : readReg r3 regS0 = loopSumSpec 0 := by
     rw [readReg_writeReg_ne _ _ _ _ (by decide), readReg_writeReg_eq _ _ _ (by decide)]; rfl
   let mkSt (rg : RvRegFile) (sm : Mem) (pcv msp : BitVec 64) (stps cycs : Nat) (hlt : Bool) : Rv64StackState :=
-    { regs := rg, roMem := init.roMem, stackMem := sm, stackBase := sp0,
+    { regs := rg, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
       stackLimit := init.stackLim, pc := pcv, retAddr := init.retAddr,
       minSp := msp, steps := stps, cycles := cycs, halted := hlt }
   have hst0_eq : initRv64StackState init = mkSt init.regs init.stackMem0 0#64 sp0 0 0 false := by
@@ -1575,7 +2007,8 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
   -- 4-step prologue reaching loop header pc = 0x10
   have hpro :
       stepNRv64Stack rv64_lp64_bounded_loop_sum_bytes 4 (initRv64StackState init) =
-      some { regs := r3, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+      some { regs := r3, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+             roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
              stackLimit := init.stackLim, pc := 0x10#64, retAddr := init.retAddr,
              minSp := sp1, steps := 4, cycles := 5, halted := false } := by
     rw [hst0_eq]
@@ -1598,7 +2031,8 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
         rv64FullInstrCycles, trackMinSp_write_ne sp1 r1 regS0 0#64 (by decide) hr1_sp]; rfl
     apply stepNRv64Stack_cons hs3
     have hs4 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes (mkSt r2 sm1 0x0c#64 sp1 3 4 false) =
-        some { regs := r3, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        some { regs := r3, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+               roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
                stackLimit := init.stackLim, pc := 0x10#64, retAddr := init.retAddr,
                minSp := sp1, steps := 4, cycles := 5, halted := false } := by
       simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_12, k3_dec_12,
@@ -1608,7 +2042,7 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
     rfl
   -- Loop execution (4 * n.toNat steps)
   obtain ⟨rloop, hloop, hla0, hlt0, hls0, hlsp, hlpres⟩ :=
-    k3_loop_inv n hn' init.roMem sm1 sp0 sp1 init.retAddr init.stackLim
+    k3_loop_inv n hn' init.roMem init.rwMem0 sm1 init.roRegion init.rwRegion sp0 sp1 init.retAddr init.stackLim
       n.toNat 0 4 5 r3 (by omega) hr3_a0 hr3_t0 hr3_s0 hr3_sp
   -- 5-step exit + epilogue from pc = 0x10
   have hlt0_nat : (readReg rloop regT0).toNat = n.toNat := by rw [hlt0]; simp
@@ -1629,21 +2063,25 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
         readReg_writeReg_ne _ _ _ _ (by decide)]
     exact hra
   let post : Rv64StackState :=
-    { regs := re3, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+    { regs := re3, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
       stackLimit := init.stackLim, pc := init.retAddr, retAddr := init.retAddr,
       minSp := sp1, steps := 9 + 4 * n.toNat, cycles := 13 + 5 * n.toNat, halted := true }
   have hepi :
       stepNRv64Stack rv64_lp64_bounded_loop_sum_bytes 5
-        { regs := rloop, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        { regs := rloop, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+          roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
           stackLimit := init.stackLim, pc := 0x10#64, retAddr := init.retAddr,
           minSp := sp1, steps := 4 + 4 * n.toNat, cycles := 5 + 5 * n.toNat, halted := false } =
       some post := by
     have hsp0_nlt : ¬ (sp0.toNat < sp1.toNat) := by omega
     have hs1 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-        { regs := rloop, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        { regs := rloop, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+          roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
           stackLimit := init.stackLim, pc := 0x10#64, retAddr := init.retAddr,
           minSp := sp1, steps := 4 + 4 * n.toNat, cycles := 5 + 5 * n.toNat, halted := false } =
-        some { regs := rloop, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        some { regs := rloop, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+               roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
                stackLimit := init.stackLim, pc := 0x20#64, retAddr := init.retAddr,
                minSp := sp1, steps := 5 + 4 * n.toNat, cycles := 7 + 5 * n.toNat, halted := false } := by
       simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_16, k3_dec_16,
@@ -1653,10 +2091,12 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
       rw [h1, h2]
     apply stepNRv64Stack_cons hs1
     have hs2 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-        { regs := rloop, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        { regs := rloop, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+          roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
           stackLimit := init.stackLim, pc := 0x20#64, retAddr := init.retAddr,
           minSp := sp1, steps := 5 + 4 * n.toNat, cycles := 7 + 5 * n.toNat, halted := false } =
-        some { regs := re1, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        some { regs := re1, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+               roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
                stackLimit := init.stackLim, pc := 0x24#64, retAddr := init.retAddr,
                minSp := sp1, steps := 6 + 4 * n.toNat, cycles := 8 + 5 * n.toNat, halted := false } := by
       simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_32, k3_dec_32,
@@ -1667,24 +2107,28 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
       rw [h1, h2]
     apply stepNRv64Stack_cons hs2
     have hs3 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-        { regs := re1, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        { regs := re1, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+          roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
           stackLimit := init.stackLim, pc := 0x24#64, retAddr := init.retAddr,
           minSp := sp1, steps := 6 + 4 * n.toNat, cycles := 8 + 5 * n.toNat, halted := false } =
-        some { regs := re2, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        some { regs := re2, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+               roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
                stackLimit := init.stackLim, pc := 0x28#64, retAddr := init.retAddr,
                minSp := sp1, steps := 7 + 4 * n.toNat, cycles := 10 + 5 * n.toNat, halted := false } := by
       simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_36, k3_dec_36,
-        stepRv64Full, signExt_0, hre1_sp, hf0, hread_s0, pc_add_36,
+        stepRv64Full, loadRv64Mem, signExt_0, hre1_sp, hf0, hread_s0, pc_add_36,
         rv64FullInstrCycles, trackMinSp_write_ne sp1 re1 regS0 s0 (by decide) hre1_sp, ↓reduceIte]
       have h1 : 6 + 4 * n.toNat + 1 = 7 + 4 * n.toNat := by omega
       have h2 : 8 + 5 * n.toNat + 2 = 10 + 5 * n.toNat := by omega
       rw [h1, h2]
     apply stepNRv64Stack_cons hs3
     have hs4 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-        { regs := re2, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        { regs := re2, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+          roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
           stackLimit := init.stackLim, pc := 0x28#64, retAddr := init.retAddr,
           minSp := sp1, steps := 7 + 4 * n.toNat, cycles := 10 + 5 * n.toNat, halted := false } =
-        some { regs := re3, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        some { regs := re3, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+               roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
                stackLimit := init.stackLim, pc := 0x2c#64, retAddr := init.retAddr,
                minSp := sp1, steps := 8 + 4 * n.toNat, cycles := 11 + 5 * n.toNat, halted := false } := by
       simp only [stepOneRv64Stack, Bool.false_eq_true, ↓reduceIte, pc_toNat_40, k3_dec_40,
@@ -1695,7 +2139,8 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
       rw [h1, h2]
     apply stepNRv64Stack_cons hs4
     have hs5 : stepOneRv64Stack rv64_lp64_bounded_loop_sum_bytes
-        { regs := re3, roMem := init.roMem, stackMem := sm1, stackBase := sp0,
+        { regs := re3, roMem := init.roMem, rwMem := init.rwMem0, stackMem := sm1,
+          roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
           stackLimit := init.stackLim, pc := 0x2c#64, retAddr := init.retAddr,
           minSp := sp1, steps := 8 + 4 * n.toNat, cycles := 11 + 5 * n.toNat, halted := false } =
         some post := by
@@ -1731,16 +2176,259 @@ theorem rv64_lp64_bounded_loop_sum_refines (init : Rv64StackAbiInit) (fuel : Nat
     rw [sp_sub_toNat (sp0 := sp0) (n := 16) (by omega)]
     omega
 
-/-! ## 8. Five Fail-Closed Negative Counterexamples -/
+/-! ## 8. Kernel 4: Sub-Word Heap Read/Write (`.sb`/`.sh`/`.sw`/`.lbu`/`.lhu`/`.lwu`, 9 Words = 36 B) -/
+
+/-- Exact 9 RV64I machine words exercising every sub-word store and unsigned load
+    (`sb`, `sh`, `sw`, `lbu`, `lhu`, `lwu`) against writable heap `rwMem` at `[a0, a0 + 8)`. -/
+def rv64_subword_rw_heap_words : List UInt32 :=
+  [ 0x00b50023, -- 0x00: sb   a1, 0(a0)
+    0x00b51123, -- 0x04: sh   a1, 2(a0)
+    0x00b52223, -- 0x08: sw   a1, 4(a0)
+    0x00054283, -- 0x0c: lbu  t0, 0(a0)
+    0x00255303, -- 0x10: lhu  t1, 2(a0)
+    0x00456383, -- 0x14: lwu  t2, 4(a0)
+    0x006282b3, -- 0x18: add  t0, t0, t1
+    0x00728533, -- 0x1c: add  a0, t0, t2
+    0x00008067  -- 0x20: jalr zero, ra, 0
+  ]
+
+def rv64_subword_rw_heap_bytes : List UInt8 :=
+  wordsToLeBytes rv64_subword_rw_heap_words
+
+private theorem k4_dec_0  : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 0  = some (.sb regA0 regA1 0x000#12) := rfl
+private theorem k4_dec_4  : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 4  = some (.sh regA0 regA1 0x002#12) := rfl
+private theorem k4_dec_8  : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 8  = some (.sw regA0 regA1 0x004#12) := rfl
+private theorem k4_dec_12 : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 12 = some (.lbu regT0 regA0 0x000#12) := rfl
+private theorem k4_dec_16 : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 16 = some (.lhu regT1 regA0 0x002#12) := rfl
+private theorem k4_dec_20 : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 20 = some (.lwu regT2 regA0 0x004#12) := rfl
+private theorem k4_dec_24 : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 24 = some (.add regT0 regT0 regT1) := rfl
+private theorem k4_dec_28 : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 28 = some (.add regA0 regT0 regT2) := rfl
+private theorem k4_dec_32 : fetchDecodeRv64Full rv64_subword_rw_heap_bytes 32 = some (.jalr regZero regRa 0x000#12) := rfl
+
+private theorem signExt_2 : BitVec.signExtend 64 (0x002#12 : BitVec 12) = 2#64 := rfl
+private theorem signExt_4 : BitVec.signExtend 64 (0x004#12 : BitVec 12) = 4#64 := rfl
+
+/-- Constructive sub-word heap refinement theorem: exercises live `.sb`, `.sh`, `.sw`, `.lbu`,
+    `.lhu`, `.lwu` against arbitrary `(rwMem0 : Mem)` inside `rwRegion`, proves exact value
+    `((a1 &&& 0xff) + (a1 &&& 0xffff)) + (a1 &&& 0xffffffff)`, callee-saved preservation,
+    stack immutability, AND non-tautological unified RO immutability via `rv64_ro_mem_immutable`. -/
+theorem rv64_subword_rw_heap_refines (init : Rv64StackAbiInit) (fuel : Nat)
+    (hentry : init.entryPc = 0#64)
+    (hpre : rv64StackPrecond init 0)
+    (hdisj : rv64RegionsDisjoint (initRv64StackState init))
+    (hrw : inMemSpan (readReg init.regs regA0) 8 init.rwRegion = true)
+    (hfuel : 9 ≤ fuel) :
+    ∃ post,
+      execRv64Stack rv64_subword_rw_heap_bytes fuel (initRv64StackState init) = some post ∧
+      readReg post.regs regA0 =
+        ((readReg init.regs regA1 &&& 0xff#64) + (readReg init.regs regA1 &&& 0xffff#64)) +
+          (readReg init.regs regA1 &&& 0xffffffff#64) ∧
+      rv64StackCalleeSavedPreserved init post ∧
+      post.roMem = init.roMem ∧
+      (∀ a : BitVec 64, inMemSpan a 1 init.roRegion = true →
+        rv64EffectiveMem post a = rv64EffectiveMem (initRv64StackState init) a) ∧
+      post.stackMem = init.stackMem0 ∧
+      post.steps = 9 ∧
+      post.cycles = 16 := by
+  rcases hpre with ⟨_, _, hlim, _, hra, hralign⟩
+  let sp0 := readReg init.regs regSp
+  let p   := readReg init.regs regA0
+  let v   := readReg init.regs regA1
+  have hrw_nat : init.rwRegion.base.toNat + init.rwRegion.len ≤ 2 ^ 64 ∧
+      init.rwRegion.base.toNat ≤ p.toNat ∧ p.toNat + 8 ≤ init.rwRegion.base.toNat + init.rwRegion.len := by
+    simpa only [inMemSpan, decide_eq_true_eq] using hrw
+  have hp_lt : p.toNat + 8 ≤ 2 ^ 64 := by omega
+  have hp2_nat : (p + 2#64).toNat = p.toNat + 2 := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 2 < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : p.toNat + 2 < 2 ^ 64)]
+  have hp4_nat : (p + 4#64).toNat = p.toNat + 4 := by
+    rw [BitVec.toNat_add, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega : 4 < 2 ^ 64),
+        Nat.mod_eq_of_lt (by omega : p.toNat + 4 < 2 ^ 64)]
+  have hrw0 : inMemSpan (p + 0#64) 1 init.rwRegion = true := by
+    simp only [inMemSpan, BitVec.add_zero, decide_eq_true_eq]; omega
+  have hrw2 : inMemSpan (p + 2#64) 2 init.rwRegion = true := by
+    simp only [inMemSpan, decide_eq_true_eq, hp2_nat]; omega
+  have hrw4 : inMemSpan (p + 4#64) 4 init.rwRegion = true := by
+    simp only [inMemSpan, decide_eq_true_eq, hp4_nat]; omega
+  -- Disjointness from stack frame follows from rv64RegionsDisjoint
+  have hdisj' := hdisj
+  simp only [rv64RegionsDisjoint, initRv64StackState] at hdisj'
+  rcases hdisj' with ⟨_, _, _, _, _, hrw_st⟩
+  have hrw_st' : init.rwRegion.base.toNat + init.rwRegion.len ≤ sp0.toNat - init.stackLim ∨
+      sp0.toNat ≤ init.rwRegion.base.toNat := hrw_st
+  have hnst0 : inStackSpan (p + 0#64) 1 sp0 init.stackLim = false := by
+    simp only [inStackSpan, BitVec.add_zero, decide_eq_false_iff_not]; omega
+  have hnst2 : inStackSpan (p + 2#64) 2 sp0 init.stackLim = false := by
+    simp only [inStackSpan, decide_eq_false_iff_not, hp2_nat]; omega
+  have hnst4 : inStackSpan (p + 4#64) 4 sp0 init.stackLim = false := by
+    simp only [inStackSpan, decide_eq_false_iff_not, hp4_nat]; omega
+  -- Sequential writable heap updates
+  let rw1 := writeMem8    init.rwMem0 (p + 0#64) v
+  let rw2 := writeMem16Le rw1         (p + 2#64) v
+  let rw3 := writeMem32Le rw2         (p + 4#64) v
+  have hne_0_4 : ∀ k : Nat, k < 4 → p + 0#64 ≠ (p + 4#64) + BitVec.ofNat 64 k := by
+    intro k hk heq
+    have hnat := congrArg BitVec.toNat heq
+    have hadd : ((p + 4#64) + BitVec.ofNat 64 k).toNat = p.toNat + 4 + k := by
+      rw [BitVec.toNat_add, hp4_nat, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
+          Nat.mod_eq_of_lt (by omega : p.toNat + 4 + k < 2 ^ 64)]
+    rw [BitVec.add_zero, hadd] at hnat; omega
+  have hne_0_2 : ∀ k : Nat, k < 2 → p + 0#64 ≠ (p + 2#64) + BitVec.ofNat 64 k := by
+    intro k hk heq
+    have hnat := congrArg BitVec.toNat heq
+    have hadd : ((p + 2#64) + BitVec.ofNat 64 k).toNat = p.toNat + 2 + k := by
+      rw [BitVec.toNat_add, hp2_nat, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
+          Nat.mod_eq_of_lt (by omega : p.toNat + 2 + k < 2 ^ 64)]
+    rw [BitVec.add_zero, hadd] at hnat; omega
+  have hne_2_4 : ∀ j k : Nat, j < 2 → k < 4 → (p + 2#64) + BitVec.ofNat 64 j ≠ (p + 4#64) + BitVec.ofNat 64 k := by
+    intro j k hj hk heq
+    have hnat := congrArg BitVec.toNat heq
+    have hl : ((p + 2#64) + BitVec.ofNat 64 j).toNat = p.toNat + 2 + j := by
+      rw [BitVec.toNat_add, hp2_nat, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (by omega : j < 2 ^ 64),
+          Nat.mod_eq_of_lt (by omega : p.toNat + 2 + j < 2 ^ 64)]
+    have hr : ((p + 4#64) + BitVec.ofNat 64 k).toNat = p.toNat + 4 + k := by
+      rw [BitVec.toNat_add, hp4_nat, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (by omega : k < 2 ^ 64),
+          Nat.mod_eq_of_lt (by omega : p.toNat + 4 + k < 2 ^ 64)]
+    rw [hl, hr] at hnat; omega
+  have hread_b : readU8Zext64 rw3 (p + 0#64) = v &&& 0xff#64 := by
+    unfold readU8Zext64
+    dsimp only [rw3]
+    rw [writeMem32Le_outside rw2 (p + 4#64) (p + 0#64) v hne_0_4]
+    dsimp only [rw2]
+    rw [writeMem16Le_outside rw1 (p + 2#64) (p + 0#64) v hne_0_2]
+    exact readU8Zext64_writeMem8_eq init.rwMem0 (p + 0#64) v
+  have hread_h : readMem16Le rw3 (p + 2#64) = v &&& 0xffff#64 := by
+    unfold readMem16Le
+    dsimp only [rw3]
+    rw [writeMem32Le_outside rw2 (p + 4#64) (p + 2#64) v
+          (fun k hk => by simpa [BitVec.add_zero] using hne_2_4 0 k (by omega) hk),
+        writeMem32Le_outside rw2 (p + 4#64) ((p + 2#64) + 1#64) v
+          (fun k hk => hne_2_4 1 k (by omega) hk)]
+    exact readMem16Le_writeMem16Le_eq rw1 (p + 2#64) v
+  have hread_w : readMem32Le rw3 (p + 4#64) = v &&& 0xffffffff#64 :=
+    readMem32Le_writeMem32Le_eq rw2 (p + 4#64) v
+  let v8  := v &&& 0xff#64
+  let v16 := v &&& 0xffff#64
+  let v32 := v &&& 0xffffffff#64
+  let r1 := writeReg init.regs regT0 v8
+  let r2 := writeReg r1        regT1 v16
+  let r3 := writeReg r2        regT2 v32
+  let r4 := writeReg r3        regT0 (v8 + v16)
+  let r5 := writeReg r4        regA0 ((v8 + v16) + v32)
+  have hr0_sp : readReg init.regs regSp = sp0 := rfl
+  have hr0_a0 : readReg init.regs regA0 = p   := rfl
+  have hr0_a1 : readReg init.regs regA1 = v   := rfl
+  have hr1_sp : readReg r1 regSp = sp0 := by rw [readReg_writeReg_ne _ _ _ _ (by decide), hr0_sp]
+  have hr2_sp : readReg r2 regSp = sp0 := by rw [readReg_writeReg_ne _ _ _ _ (by decide), hr1_sp]
+  have hr3_sp : readReg r3 regSp = sp0 := by rw [readReg_writeReg_ne _ _ _ _ (by decide), hr2_sp]
+  have hr4_sp : readReg r4 regSp = sp0 := by rw [readReg_writeReg_ne _ _ _ _ (by decide), hr3_sp]
+  have hr5_sp : readReg r5 regSp = sp0 := by rw [readReg_writeReg_ne _ _ _ _ (by decide), hr4_sp]
+  have hr1_a0 : readReg r1 regA0 = p := by rw [readReg_writeReg_ne _ _ _ _ (by decide)]
+  have hr2_a0 : readReg r2 regA0 = p := by rw [readReg_writeReg_ne _ _ _ _ (by decide), hr1_a0]
+  have hr3_t0 : readReg r3 regT0 = v8 := by
+    rw [readReg_writeReg_ne _ _ _ _ (by decide), readReg_writeReg_ne _ _ _ _ (by decide),
+        readReg_writeReg_eq _ _ _ (by decide)]
+  have hr3_t1 : readReg r3 regT1 = v16 := by
+    rw [readReg_writeReg_ne _ _ _ _ (by decide), readReg_writeReg_eq _ _ _ (by decide)]
+  have hr4_t0 : readReg r4 regT0 = v8 + v16 := readReg_writeReg_eq _ _ _ (by decide)
+  have hr4_t2 : readReg r4 regT2 = v32 := by
+    rw [readReg_writeReg_ne _ _ _ _ (by decide), readReg_writeReg_eq _ _ _ (by decide)]
+  have hr5_ra : readReg r5 regRa = init.retAddr := by
+    rw [readReg_writeReg_ne _ _ _ _ (by decide), readReg_writeReg_ne _ _ _ _ (by decide),
+        readReg_writeReg_ne _ _ _ _ (by decide), readReg_writeReg_ne _ _ _ _ (by decide),
+        readReg_writeReg_ne _ _ _ _ (by decide)]
+    exact hra
+  let mkSt (rg : RvRegFile) (rwm : Mem) (pcv : BitVec 64) (stps cycs : Nat) (hlt : Bool) : Rv64StackState :=
+    { regs := rg, roMem := init.roMem, rwMem := rwm, stackMem := init.stackMem0,
+      roRegion := init.roRegion, rwRegion := init.rwRegion, stackBase := sp0,
+      stackLimit := init.stackLim, pc := pcv, retAddr := init.retAddr,
+      minSp := sp0, steps := stps, cycles := cycs, halted := hlt }
+  let post := mkSt r5 rw3 init.retAddr 9 16 true
+  have hst0_eq : initRv64StackState init = mkSt init.regs init.rwMem0 0#64 0 0 false := by
+    simp only [initRv64StackState, mkSt, hentry]; rfl
+  have h9 : stepNRv64Stack rv64_subword_rw_heap_bytes 9 (initRv64StackState init) = some post := by
+    rw [hst0_eq]
+    have hs1 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt init.regs init.rwMem0 0#64 0 0 false) =
+        some (mkSt init.regs rw1 0x04#64 1 2 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_0, k4_dec_0,
+        stepRv64Full, signExt_0, hr0_a0, hr0_a1, hnst0, hrw0, pc_add_0, rv64FullInstrCycles]; rfl
+    apply stepNRv64Stack_cons hs1
+    have hs2 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt init.regs rw1 0x04#64 1 2 false) =
+        some (mkSt init.regs rw2 0x08#64 2 4 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_4, k4_dec_4,
+        stepRv64Full, signExt_2, hr0_a0, hr0_a1, hnst2, hrw2, pc_add_4, rv64FullInstrCycles]; rfl
+    apply stepNRv64Stack_cons hs2
+    have hs3 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt init.regs rw2 0x08#64 2 4 false) =
+        some (mkSt init.regs rw3 0x0c#64 3 6 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_8, k4_dec_8,
+        stepRv64Full, signExt_4, hr0_a0, hr0_a1, hnst4, hrw4, pc_add_8, rv64FullInstrCycles]; rfl
+    apply stepNRv64Stack_cons hs3
+    have hs4 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt init.regs rw3 0x0c#64 3 6 false) =
+        some (mkSt r1 rw3 0x10#64 4 8 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_12, k4_dec_12,
+        stepRv64Full, loadRv64Mem, signExt_0, hr0_a0, hnst0, hrw0, hread_b, pc_add_12,
+        rv64FullInstrCycles, trackMinSp_write_ne sp0 init.regs regT0 (v &&& 0xff#64) (by decide) hr0_sp]; rfl
+    apply stepNRv64Stack_cons hs4
+    have hs5 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt r1 rw3 0x10#64 4 8 false) =
+        some (mkSt r2 rw3 0x14#64 5 10 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_16, k4_dec_16,
+        stepRv64Full, loadRv64Mem, signExt_2, hr1_a0, hnst2, hrw2, hread_h, pc_add_16,
+        rv64FullInstrCycles, trackMinSp_write_ne sp0 r1 regT1 (v &&& 0xffff#64) (by decide) hr1_sp]; rfl
+    apply stepNRv64Stack_cons hs5
+    have hs6 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt r2 rw3 0x14#64 5 10 false) =
+        some (mkSt r3 rw3 0x18#64 6 12 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_20, k4_dec_20,
+        stepRv64Full, loadRv64Mem, signExt_4, hr2_a0, hnst4, hrw4, hread_w, pc_add_20,
+        rv64FullInstrCycles, trackMinSp_write_ne sp0 r2 regT2 (v &&& 0xffffffff#64) (by decide) hr2_sp]; rfl
+    apply stepNRv64Stack_cons hs6
+    have hs7 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt r3 rw3 0x18#64 6 12 false) =
+        some (mkSt r4 rw3 0x1c#64 7 13 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_24, k4_dec_24,
+        stepRv64Full, hr3_t0, hr3_t1, pc_add_24, rv64FullInstrCycles,
+        trackMinSp_write_ne sp0 r3 regT0 (v8 + v16) (by decide) hr3_sp]; rfl
+    apply stepNRv64Stack_cons hs7
+    have hs8 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt r4 rw3 0x1c#64 7 13 false) =
+        some (mkSt r5 rw3 0x20#64 8 14 false) := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_28, k4_dec_28,
+        stepRv64Full, hr4_t0, hr4_t2, pc_add_28, rv64FullInstrCycles,
+        trackMinSp_write_ne sp0 r4 regA0 ((v8 + v16) + v32) (by decide) hr4_sp]; rfl
+    apply stepNRv64Stack_cons hs8
+    have hs9 : stepOneRv64Stack rv64_subword_rw_heap_bytes (mkSt r5 rw3 0x20#64 8 14 false) =
+        some post := by
+      simp only [stepOneRv64Stack, mkSt, Bool.false_eq_true, ↓reduceIte, pc_toNat_32, k4_dec_32,
+        stepRv64Full, signExt_0, hr5_ra, BitVec.add_zero, hralign, writeReg_zero,
+        trackMinSp_of_eq sp0 r5 hr5_sp, rv64FullInstrCycles, decide_true, post]
+    apply stepNRv64Stack_cons hs9
+    rfl
+  obtain ⟨hro_eq, heff_ro⟩ := rv64_ro_mem_immutable rv64_subword_rw_heap_bytes 9
+    (initRv64StackState init) post hdisj h9
+  refine ⟨post, execRv64Stack_of_stepN _ 9 fuel _ post h9 rfl hfuel, ?_, ?_, hro_eq, heff_ro, rfl, rfl, rfl⟩
+  · exact readReg_writeReg_eq _ _ _ (by decide)
+  · intro r hr
+    simp only [rvCalleeSavedRegs, List.mem_cons, List.not_mem_nil, or_false] at hr
+    rcases hr with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+    all_goals
+      (repeat (first | exact rfl | rw [readReg_writeReg_ne _ _ _ _ (by decide)]))
+
+/-! ## 9. Fail-Closed Negative Counterexamples (LP64 ABI, OOB Stack, RO Writes, Tampered Opcode) -/
 
 private def negInit : Rv64StackAbiInit :=
   { regs := fun r =>
       if r == regSp then 0x1000#64
       else if r == regRa then 0xdead0000#64
       else if r == regS0 then 0x5050#64
+      else if r == regA0 then 0x2000#64
+      else if r == regA1 then 0x1122334455667788#64
       else 0#64
     roMem := fun _ => 0
+    rwMem0 := fun _ => 0x5a
     stackMem0 := fun _ => 0xa5
+    roRegion := { base := 0x2000#64, len := 64 }
+    rwRegion := { base := 0x3000#64, len := 64 }
     entryPc := 0#64
     retAddr := 0xdead0000#64
     stackLim := 32 }
@@ -1755,7 +2443,9 @@ theorem rv64_neg_s0_clobber_refuted :
   rintro ⟨post, hexec, hpres⟩
   have hev : execRv64Stack negClobberS0Bytes 4 (initRv64StackState negInit) =
       some { regs := writeReg negInit.regs regS0 42#64, roMem := negInit.roMem,
-             stackMem := negInit.stackMem0, stackBase := 0x1000#64, stackLimit := 32,
+             rwMem := negInit.rwMem0, stackMem := negInit.stackMem0,
+             roRegion := negInit.roRegion, rwRegion := negInit.rwRegion,
+             stackBase := 0x1000#64, stackLimit := 32,
              pc := 0xdead0000#64, retAddr := 0xdead0000#64, minSp := 0x1000#64,
              steps := 2, cycles := 3, halted := true } := by
     rfl
@@ -1776,7 +2466,9 @@ theorem rv64_neg_sp_leak_refuted :
   rintro ⟨post, hexec, hpres⟩
   have hev : execRv64Stack negSpLeakBytes 4 (initRv64StackState negInit) =
       some { regs := writeReg negInit.regs regSp 0x0ff0#64, roMem := negInit.roMem,
-             stackMem := negInit.stackMem0, stackBase := 0x1000#64, stackLimit := 32,
+             rwMem := negInit.rwMem0, stackMem := negInit.stackMem0,
+             roRegion := negInit.roRegion, rwRegion := negInit.rwRegion,
+             stackBase := 0x1000#64, stackLimit := 32,
              pc := 0xdead0000#64, retAddr := 0xdead0000#64, minSp := 0x0ff0#64,
              steps := 2, cycles := 3, halted := true } := by
     rfl
@@ -1808,5 +2500,53 @@ def negTamperedOpcodeBytes : List UInt8 :=
 
 theorem rv64_neg_tampered_opcode_faults :
     execRv64Stack negTamperedOpcodeBytes 4 (initRv64StackState negInit) = none := rfl
+
+/-- Negative Control 6: Sub-word byte store (`sb a1, 0(a0)`) into `roRegion` (`0x2000`) traps (`none`). -/
+def negSbRoBytes : List UInt8 :=
+  wordsToLeBytes [ 0x00b50023, 0x00008067 ]
+
+theorem rv64_neg_sb_ro_faults :
+    execRv64Stack negSbRoBytes 4 (initRv64StackState negInit) = none := rfl
+
+/-- Negative Control 7: Sub-word halfword store (`sh a1, 0(a0)`) into `roRegion` (`0x2000`) traps (`none`). -/
+def negShRoBytes : List UInt8 :=
+  wordsToLeBytes [ 0x00b51023, 0x00008067 ]
+
+theorem rv64_neg_sh_ro_faults :
+    execRv64Stack negShRoBytes 4 (initRv64StackState negInit) = none := rfl
+
+/-- Negative Control 8: Sub-word word store (`sw a1, 0(a0)`) into `roRegion` (`0x2000`) traps (`none`). -/
+def negSwRoBytes : List UInt8 :=
+  wordsToLeBytes [ 0x00b52023, 0x00008067 ]
+
+theorem rv64_neg_sw_ro_faults :
+    execRv64Stack negSwRoBytes 4 (initRv64StackState negInit) = none := rfl
+
+/-- Negative Control 9: Doubleword store (`sd a1, 0(a0)`) into `roRegion` (`0x2000`) traps (`none`). -/
+def negSdRoBytes : List UInt8 :=
+  wordsToLeBytes [ 0x00b53023, 0x00008067 ]
+
+theorem rv64_neg_sd_ro_faults :
+    execRv64Stack negSdRoBytes 4 (initRv64StackState negInit) = none := rfl
+
+#print axioms readU8Zext64_writeMem8_eq
+#print axioms readMem16Le_writeMem16Le_eq
+#print axioms readMem32Le_writeMem32Le_eq
+#print axioms stepRv64Full_store_in_ro_traps
+#print axioms rv64_ro_mem_immutable
+#print axioms rv64_caller_stack_preserved
+#print axioms rv64_lp64_spill_callee_save_refines
+#print axioms rv64_lp64_linked_call_sw_refines
+#print axioms rv64_lp64_bounded_loop_sum_refines
+#print axioms rv64_subword_rw_heap_refines
+#print axioms rv64_neg_s0_clobber_refuted
+#print axioms rv64_neg_sp_leak_refuted
+#print axioms rv64_neg_misaligned_frame_refuted
+#print axioms rv64_neg_oob_stack_write_faults
+#print axioms rv64_neg_tampered_opcode_faults
+#print axioms rv64_neg_sb_ro_faults
+#print axioms rv64_neg_sh_ro_faults
+#print axioms rv64_neg_sw_ro_faults
+#print axioms rv64_neg_sd_ro_faults
 
 end Riscv64LowerRefinement

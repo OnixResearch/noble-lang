@@ -25,24 +25,30 @@ Noble's three native Lean ISA semantics (`r[ISACORR-SAIL-01]`):
    - Proves exact step-for-step bisimulation `AslToNobleA64_step_eq` across 100% of
      `Aarch64PureSem.A64Instr` (all 26 constructors) plus `STP`/`LDP` roundtrip and
      constructive fail-closed negative control (`neg_a64_inverted_borrow_flag_refutes_correspondence`).
-3. **Intel SDM / AMD64 APM Reference Semantics (`RefX86Ast`, `RefX86State`, `RefToNobleX86_step_eq`):**
-   - Mechanizes official Intel/AMD64 architectural rules including mandatory 32-bit GPR write
-     zero-extension (`0#32 ++ v32`), exact `SUB`/`CMP` RFLAGS (`ZF`/`CF`/`SF`/`OF`), 6-bit shift
-     count masking (`count &&& 0x3F`), 8-bit `AL` partial register preservation (`SETcc AL`),
-     `MOV`/`ADD`/`SUB`/`XOR`/`AND`/`OR`/`IMUL`/`SHL`/`SHR`/`CMP`/`TEST`/`INC`/`SETcc`/`MOVZX`/
-     `LEA`/`PUSH`/`POP`/`LOAD`/`STORE`/`Jcc`/`JMP`/`RET`, with honest RFLAGS-clobber tracking
-     for ALU/shift/inc ops.
+3. **Intel SDM / AMD64 APM Reference Semantics (`RefX86Ast`, `RefX86State`, `RefToNobleX86_step_eq`,
+   `refX86LinkedRetStep`, `RefToNobleX86Linked_ret_step_eq`):**
+   - Mechanizes official Intel/AMD64 architectural rules using 100% independent bit-level memory,
+     ALU, shift, relative-branch, and RFLAGS helpers (`refReadMem64Le`, `refWriteMem64Le`,
+     `refEvalAluOp`, `refApplyRel32`, `refUpdateReg` — ZERO circular calls into `X86_64RegAllocSem`
+     or `Aarch64PureSem`), proving explicit equivalence lemmas against Noble's helpers.
+   - Explicitly computes Intel SDM Vol. 2 RFLAGS on ALL ALU/IMUL/SHIFT/INC instructions (including
+     `INC` `CF` preservation and shift-by-0 flag preservation; ZERO vacuous `flagsClobbered` ghost field!).
+   - Explicitly documents and models the distinction between `X86_64RegAllocSem`'s flat-frame leaf
+     halting `ret64` and `X86_64RegAllocLinkedSem`'s real Intel SDM stack-popping `RET`
+     (`refX86LinkedRetStep`, proved equivalent via `RefToNobleX86Linked_ret_step_eq`).
    - Proves exact step-for-step bisimulation `RefToNobleX86_step_eq` across 100% of
      `X86_64RegAllocSem.X86Inst` (all 27 constructors) plus constructive fail-closed negative
      control (`neg_x86_missing_32bit_zext_refutes_correspondence`).
 4. **Unified Master Theorem (`isa_sail_asl_x86_all_correspondence_verified`):**
-   - Exports the complete conjunction of all three ISA step-correspondence theorems and all
-     four constructive fail-closed negative controls.
+   - Exports the complete conjunction of all three ISA step-correspondence theorems, linked x86-64
+     stack-popping `RET` correspondence, Intel SDM `INC`/`SHL 0` RFLAGS theorems, and all four
+     constructive fail-closed negative controls.
 -/
 
 import Riscv64InOrderSem
 import Aarch64PureSem
 import X86_64RegAllocSem
+import X86_64RegAllocLinkedSem
 
 set_option autoImplicit false
 
@@ -681,6 +687,36 @@ def aslWriteX (s : AslA64State) (n : BitVec 5) (v : BitVec 64) : BitVec 5 → Bi
 def aslWriteXOrSp (s : AslA64State) (n : BitVec 5) (v : BitVec 64) : (BitVec 5 → BitVec 64) × BitVec 64 :=
   if n == 31#5 then (s.r, v) else (fun k => if k == n then v else s.r k, s.sp)
 
+/-- Independent ARMv8-A ASL little-endian 64-bit memory read (`Mem[addr, 8, AccType_NORMAL]`),
+    implemented directly at the bit/byte level via explicit byte concatenation (`b7 ++ ... ++ b0`)
+    without calling `Aarch64PureSem.readMem64Le`. -/
+def aslReadMem64Le (mem : BitVec 64 → UInt8) (addr : BitVec 64) : BitVec 64 :=
+  let b0 : BitVec 8 := (mem addr).toBitVec
+  let b1 : BitVec 8 := (mem (addr + 1#64)).toBitVec
+  let b2 : BitVec 8 := (mem (addr + 2#64)).toBitVec
+  let b3 : BitVec 8 := (mem (addr + 3#64)).toBitVec
+  let b4 : BitVec 8 := (mem (addr + 4#64)).toBitVec
+  let b5 : BitVec 8 := (mem (addr + 5#64)).toBitVec
+  let b6 : BitVec 8 := (mem (addr + 6#64)).toBitVec
+  let b7 : BitVec 8 := (mem (addr + 7#64)).toBitVec
+  b7 ++ b6 ++ b5 ++ b4 ++ b3 ++ b2 ++ b1 ++ b0
+
+/-- Independent ARMv8-A ASL little-endian 64-bit memory write (`Mem[addr, 8, AccType_NORMAL] = val`),
+    implemented directly at the byte level via sequential byte updates without calling
+    `Aarch64PureSem.writeMem64Le`. -/
+def aslWriteByte (mem : BitVec 64 → UInt8) (addr : BitVec 64) (b : UInt8) : BitVec 64 → UInt8 :=
+  fun a => if a == addr then b else mem a
+
+def aslWriteMem64Le (mem : BitVec 64 → UInt8) (addr val : BitVec 64) : BitVec 64 → UInt8 :=
+  let m0 := aslWriteByte mem addr (UInt8.ofBitVec (val.extractLsb' 0 8))
+  let m1 := aslWriteByte m0 (addr + 1#64) (UInt8.ofBitVec (val.extractLsb' 8 8))
+  let m2 := aslWriteByte m1 (addr + 2#64) (UInt8.ofBitVec (val.extractLsb' 16 8))
+  let m3 := aslWriteByte m2 (addr + 3#64) (UInt8.ofBitVec (val.extractLsb' 24 8))
+  let m4 := aslWriteByte m3 (addr + 4#64) (UInt8.ofBitVec (val.extractLsb' 32 8))
+  let m5 := aslWriteByte m4 (addr + 5#64) (UInt8.ofBitVec (val.extractLsb' 40 8))
+  let m6 := aslWriteByte m5 (addr + 6#64) (UInt8.ofBitVec (val.extractLsb' 48 8))
+  aslWriteByte m6 (addr + 7#64) (UInt8.ofBitVec (val.extractLsb' 56 8))
+
 /-- Official ARMv8-A ASL single-instruction execution semantics. -/
 def aslA64Step (s : AslA64State) (ast : AslA64Ast) : AslA64State :=
   match ast with
@@ -766,21 +802,21 @@ def aslA64Step (s : AslA64State) (ast : AslA64Ast) : AslA64State :=
       { s with r := aslWriteX s rt res, pc := s.pc + 4#64 }
   | .ldrU64 rt rn uimm12 =>
       let addr := aslReadXOrSp s rn + (BitVec.zeroExtend 64 uimm12 <<< 3)
-      let res := Aarch64PureSem.readMem64Le s.mem addr
+      let res := aslReadMem64Le s.mem addr
       { s with r := aslWriteX s rt res, pc := s.pc + 4#64 }
   | .strU64 rt rn uimm12 =>
       let addr := aslReadXOrSp s rn + (BitVec.zeroExtend 64 uimm12 <<< 3)
       let v := aslReadX s rt
-      { s with mem := Aarch64PureSem.writeMem64Le s.mem addr v, pc := s.pc + 4#64 }
+      { s with mem := aslWriteMem64Le s.mem addr v, pc := s.pc + 4#64 }
   | .stp64 rt rt2 rn imm7 =>
       let addr := aslReadXOrSp s rn + BitVec.signExtend 64 (imm7 ++ 0#3)
-      let mem1 := Aarch64PureSem.writeMem64Le s.mem addr (aslReadX s rt)
-      let mem2 := Aarch64PureSem.writeMem64Le mem1 (addr + 8#64) (aslReadX s rt2)
+      let mem1 := aslWriteMem64Le s.mem addr (aslReadX s rt)
+      let mem2 := aslWriteMem64Le mem1 (addr + 8#64) (aslReadX s rt2)
       { s with mem := mem2, pc := s.pc + 4#64 }
   | .ldp64 rt rt2 rn imm7 =>
       let addr := aslReadXOrSp s rn + BitVec.signExtend 64 (imm7 ++ 0#3)
-      let v1 := Aarch64PureSem.readMem64Le s.mem addr
-      let v2 := Aarch64PureSem.readMem64Le s.mem (addr + 8#64)
+      let v1 := aslReadMem64Le s.mem addr
+      let v2 := aslReadMem64Le s.mem (addr + 8#64)
       let r1 := aslWriteX s rt v1
       let s1 := { s with r := r1 }
       { s with r := aslWriteX s1 rt2 v2, pc := s.pc + 4#64 }
@@ -1054,13 +1090,173 @@ private theorem aslConditionHolds_eq {f : AslA64Nzcv} {nf : Aarch64PureSem.A64Fl
   rcases hf with ⟨hn, hz, hc, hv⟩
   cases c <;> simp [aslConditionHolds, Aarch64PureSem.evalCond, hn, hz, hc, hv]
 
-/-- ARMv8-A ASL `STP`/`LDP` 64-bit pair load-after-store roundtrip (non-overlapping 8-byte lanes). -/
+private theorem concat8_eq_or_shift (b0 b1 b2 b3 b4 b5 b6 b7 : BitVec 8) :
+    (b7 ++ b6 ++ b5 ++ b4 ++ b3 ++ b2 ++ b1 ++ b0 : BitVec 64) =
+      (BitVec.zeroExtend 64 b0) |||
+      ((BitVec.zeroExtend 64 b1) <<< 8) |||
+      ((BitVec.zeroExtend 64 b2) <<< 16) |||
+      ((BitVec.zeroExtend 64 b3) <<< 24) |||
+      ((BitVec.zeroExtend 64 b4) <<< 32) |||
+      ((BitVec.zeroExtend 64 b5) <<< 40) |||
+      ((BitVec.zeroExtend 64 b6) <<< 48) |||
+      ((BitVec.zeroExtend 64 b7) <<< 56) := by
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  simp only [BitVec.getLsbD_append, BitVec.getLsbD_or, BitVec.getLsbD_shiftLeft,
+    BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+  have hge8 : ∀ (b : BitVec 8) (k : Nat), 8 ≤ k → b.getLsbD k = false := fun b k hk => by
+    have hlt : b.toNat < 2 ^ k := Nat.lt_of_lt_of_le b.isLt (Nat.pow_le_pow_right (by omega) hk)
+    exact Nat.testBit_lt_two_pow hlt
+  have hsplit : i < 8 ∨ (8 ≤ i ∧ i < 16) ∨ (16 ≤ i ∧ i < 24) ∨ (24 ≤ i ∧ i < 32) ∨
+                (32 ≤ i ∧ i < 40) ∨ (40 ≤ i ∧ i < 48) ∨ (48 ≤ i ∧ i < 56) ∨ (56 ≤ i ∧ i < 64) := by
+    omega
+  rcases hsplit with h | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩ | ⟨h1, h2⟩
+  · simp [h, show i < 16 by omega, show i < 24 by omega, show i < 32 by omega,
+          show i < 40 by omega, show i < 48 by omega, show i < 56 by omega]
+  · simp [show ¬ i < 8 by omega, h2, show i - 8 < 8 by omega, show i - 8 < 64 by omega,
+          show i < 24 by omega, show i < 32 by omega,
+          show i < 40 by omega, show i < 48 by omega, show i < 56 by omega,
+          hge8 b0 i (by omega)]
+  · have hs2 : i - 8 - 8 = i - 16 := by omega
+    simp [show ¬ i < 8 by omega, show ¬ i - 8 < 8 by omega, hs2,
+          show ¬ i < 16 by omega, h2, show i - 16 < 8 by omega, show i - 16 < 64 by omega,
+          show i - 8 < 64 by omega, show i < 32 by omega,
+          show i < 40 by omega, show i < 48 by omega, show i < 56 by omega,
+          hge8 b0 i (by omega), hge8 b1 (i - 8) (by omega)]
+  · have hs2 : i - 8 - 8 = i - 16 := by omega
+    have hs3 : i - 16 - 8 = i - 24 := by omega
+    simp [show ¬ i < 8 by omega, show ¬ i - 8 < 8 by omega, hs2, show ¬ i - 16 < 8 by omega, hs3,
+          show ¬ i < 16 by omega, show ¬ i < 24 by omega, h2, show i - 24 < 8 by omega,
+          show i - 8 < 64 by omega, show i - 16 < 64 by omega, show i - 24 < 64 by omega,
+          show i < 40 by omega, show i < 48 by omega, show i < 56 by omega,
+          hge8 b0 i (by omega), hge8 b1 (i - 8) (by omega), hge8 b2 (i - 16) (by omega)]
+  · have hs2 : i - 8 - 8 = i - 16 := by omega
+    have hs3 : i - 16 - 8 = i - 24 := by omega
+    have hs4 : i - 24 - 8 = i - 32 := by omega
+    simp [show ¬ i < 8 by omega, show ¬ i - 8 < 8 by omega, hs2, show ¬ i - 16 < 8 by omega, hs3,
+          show ¬ i - 24 < 8 by omega, hs4,
+          show ¬ i < 16 by omega, show ¬ i < 24 by omega, show ¬ i < 32 by omega, h2,
+          show i - 32 < 8 by omega,
+          show i - 8 < 64 by omega, show i - 16 < 64 by omega, show i - 24 < 64 by omega, show i - 32 < 64 by omega,
+          show i < 48 by omega, show i < 56 by omega,
+          hge8 b0 i (by omega), hge8 b1 (i - 8) (by omega), hge8 b2 (i - 16) (by omega), hge8 b3 (i - 24) (by omega)]
+  · have hs2 : i - 8 - 8 = i - 16 := by omega
+    have hs3 : i - 16 - 8 = i - 24 := by omega
+    have hs4 : i - 24 - 8 = i - 32 := by omega
+    have hs5 : i - 32 - 8 = i - 40 := by omega
+    simp [show ¬ i < 8 by omega, show ¬ i - 8 < 8 by omega, hs2, show ¬ i - 16 < 8 by omega, hs3,
+          show ¬ i - 24 < 8 by omega, hs4, show ¬ i - 32 < 8 by omega, hs5,
+          show ¬ i < 16 by omega, show ¬ i < 24 by omega, show ¬ i < 32 by omega, show ¬ i < 40 by omega, h2,
+          show i - 40 < 8 by omega, show i - 8 < 64 by omega, show i - 16 < 64 by omega,
+          show i - 24 < 64 by omega, show i - 32 < 64 by omega, show i - 40 < 64 by omega,
+          show i < 56 by omega,
+          hge8 b0 i (by omega), hge8 b1 (i - 8) (by omega), hge8 b2 (i - 16) (by omega),
+          hge8 b3 (i - 24) (by omega), hge8 b4 (i - 32) (by omega)]
+  · have hs2 : i - 8 - 8 = i - 16 := by omega
+    have hs3 : i - 16 - 8 = i - 24 := by omega
+    have hs4 : i - 24 - 8 = i - 32 := by omega
+    have hs5 : i - 32 - 8 = i - 40 := by omega
+    have hs6 : i - 40 - 8 = i - 48 := by omega
+    simp [show ¬ i < 8 by omega, show ¬ i - 8 < 8 by omega, hs2, show ¬ i - 16 < 8 by omega, hs3,
+          show ¬ i - 24 < 8 by omega, hs4, show ¬ i - 32 < 8 by omega, hs5, show ¬ i - 40 < 8 by omega, hs6,
+          show ¬ i < 16 by omega, show ¬ i < 24 by omega, show ¬ i < 32 by omega, show ¬ i < 40 by omega,
+          show ¬ i < 48 by omega, h2, show i - 48 < 8 by omega,
+          show i - 8 < 64 by omega, show i - 16 < 64 by omega, show i - 24 < 64 by omega,
+          show i - 32 < 64 by omega, show i - 40 < 64 by omega, show i - 48 < 64 by omega,
+          hge8 b0 i (by omega), hge8 b1 (i - 8) (by omega), hge8 b2 (i - 16) (by omega),
+          hge8 b3 (i - 24) (by omega), hge8 b4 (i - 32) (by omega), hge8 b5 (i - 40) (by omega)]
+  · have hs2 : i - 8 - 8 = i - 16 := by omega
+    have hs3 : i - 16 - 8 = i - 24 := by omega
+    have hs4 : i - 24 - 8 = i - 32 := by omega
+    have hs5 : i - 32 - 8 = i - 40 := by omega
+    have hs6 : i - 40 - 8 = i - 48 := by omega
+    have hs7 : i - 48 - 8 = i - 56 := by omega
+    simp [show ¬ i < 8 by omega, show ¬ i - 8 < 8 by omega, hs2, show ¬ i - 16 < 8 by omega, hs3,
+          show ¬ i - 24 < 8 by omega, hs4, show ¬ i - 32 < 8 by omega, hs5, show ¬ i - 40 < 8 by omega, hs6,
+          show ¬ i - 48 < 8 by omega, hs7,
+          show ¬ i < 16 by omega, show ¬ i < 24 by omega, show ¬ i < 32 by omega, show ¬ i < 40 by omega,
+          show ¬ i < 48 by omega, show ¬ i < 56 by omega,
+          show i - 8 < 64 by omega, show i - 16 < 64 by omega, show i - 24 < 64 by omega,
+          show i - 32 < 64 by omega, show i - 40 < 64 by omega, show i - 48 < 64 by omega, show i - 56 < 64 by omega,
+          hge8 b0 i (by omega), hge8 b1 (i - 8) (by omega), hge8 b2 (i - 16) (by omega),
+          hge8 b3 (i - 24) (by omega), hge8 b4 (i - 32) (by omega), hge8 b5 (i - 40) (by omega),
+          hge8 b6 (i - 48) (by omega)]
+
+private theorem bv64_lane_ne (addr : BitVec 64) {i j : Nat} (hi : i < 8) (hj : j < 8) (hne : i ≠ j) :
+    (addr + BitVec.ofNat 64 i == addr + BitVec.ofNat 64 j) = false := by
+  apply beq_false_of_ne
+  intro heq
+  have hnat := congrArg BitVec.toNat heq
+  simp only [BitVec.toNat_add, BitVec.toNat_ofNat] at hnat
+  have hlt := addr.isLt
+  rw [Nat.mod_eq_of_lt (by omega : i < 2 ^ 64), Nat.mod_eq_of_lt (by omega : j < 2 ^ 64)] at hnat
+  omega
+
+/-- Bit-level equivalence between independent `aslReadMem64Le` and `Aarch64PureSem.readMem64Le`. -/
+theorem aslReadMem64Le_eq_noble (mem : BitVec 64 → UInt8) (addr : BitVec 64) :
+    aslReadMem64Le mem addr = Aarch64PureSem.readMem64Le mem addr := by
+  unfold aslReadMem64Le Aarch64PureSem.readMem64Le
+  simp only [BitVec.add_zero]
+  exact concat8_eq_or_shift _ _ _ _ _ _ _ _
+
+/-- Bit-level equivalence between independent `aslWriteMem64Le` and `Aarch64PureSem.writeMem64Le`. -/
+theorem aslWriteMem64Le_eq_noble (mem : BitVec 64 → UInt8) (addr val : BitVec 64) :
+    aslWriteMem64Le mem addr val = Aarch64PureSem.writeMem64Le mem addr val := by
+  funext a
+  unfold aslWriteMem64Le aslWriteByte Aarch64PureSem.writeMem64Le
+  by_cases h7 : a = addr + 7#64
+  · subst h7
+    simp [bv64_lane_ne addr (i := 7) (j := 1) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 2) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 3) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 4) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 5) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 6) (by omega) (by omega) (by omega)]
+  · simp only [beq_false_of_ne h7, Bool.false_eq_true, ↓reduceIte]
+    by_cases h6 : a = addr + 6#64
+    · subst h6
+      simp [bv64_lane_ne addr (i := 6) (j := 1) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 2) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 3) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 4) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 5) (by omega) (by omega) (by omega)]
+    · simp only [beq_false_of_ne h6, Bool.false_eq_true, ↓reduceIte]
+      by_cases h5 : a = addr + 5#64
+      · subst h5
+        simp [bv64_lane_ne addr (i := 5) (j := 1) (by omega) (by omega) (by omega),
+              bv64_lane_ne addr (i := 5) (j := 2) (by omega) (by omega) (by omega),
+              bv64_lane_ne addr (i := 5) (j := 3) (by omega) (by omega) (by omega),
+              bv64_lane_ne addr (i := 5) (j := 4) (by omega) (by omega) (by omega)]
+      · simp only [beq_false_of_ne h5, Bool.false_eq_true, ↓reduceIte]
+        by_cases h4 : a = addr + 4#64
+        · subst h4
+          simp [bv64_lane_ne addr (i := 4) (j := 1) (by omega) (by omega) (by omega),
+                bv64_lane_ne addr (i := 4) (j := 2) (by omega) (by omega) (by omega),
+                bv64_lane_ne addr (i := 4) (j := 3) (by omega) (by omega) (by omega)]
+        · simp only [beq_false_of_ne h4, Bool.false_eq_true, ↓reduceIte]
+          by_cases h3 : a = addr + 3#64
+          · subst h3
+            simp [bv64_lane_ne addr (i := 3) (j := 1) (by omega) (by omega) (by omega),
+                  bv64_lane_ne addr (i := 3) (j := 2) (by omega) (by omega) (by omega)]
+          · simp only [beq_false_of_ne h3, Bool.false_eq_true, ↓reduceIte]
+            by_cases h2 : a = addr + 2#64
+            · subst h2
+              simp [bv64_lane_ne addr (i := 2) (j := 1) (by omega) (by omega) (by omega)]
+            · simp only [beq_false_of_ne h2, Bool.false_eq_true, ↓reduceIte]
+              by_cases h1 : a = addr + 1#64
+              · subst h1; simp
+              · simp [beq_false_of_ne h1]
+
+/-- ARMv8-A ASL `STP`/`LDP` 64-bit pair load-after-store roundtrip (non-overlapping 8-byte lanes)
+    stated directly over independent `aslReadMem64Le` and `aslWriteMem64Le`. -/
 theorem aslA64_stp_ldp_roundtrip (mem : BitVec 64 → UInt8) (addr v1 v2 : BitVec 64) :
-    let mem1 := Aarch64PureSem.writeMem64Le mem addr v1
-    let mem2 := Aarch64PureSem.writeMem64Le mem1 (addr + 8#64) v2
-    Aarch64PureSem.readMem64Le mem2 addr = v1 ∧
-    Aarch64PureSem.readMem64Le mem2 (addr + 8#64) = v2 := by
+    let mem1 := aslWriteMem64Le mem addr v1
+    let mem2 := aslWriteMem64Le mem1 (addr + 8#64) v2
+    aslReadMem64Le mem2 addr = v1 ∧
+    aslReadMem64Le mem2 (addr + 8#64) = v2 := by
   dsimp only
+  rw [aslReadMem64Le_eq_noble, aslReadMem64Le_eq_noble,
+      aslWriteMem64Le_eq_noble, aslWriteMem64Le_eq_noble]
   refine ⟨?_, Aarch64PureSem.readMem64Le_writeMem64Le_eq _ (addr + 8#64) v2⟩
   refine Eq.trans ?_ (Aarch64PureSem.readMem64Le_writeMem64Le_eq mem addr v1)
   unfold Aarch64PureSem.readMem64Le
@@ -1321,7 +1517,8 @@ theorem AslToNobleA64_step_eq
   | ldrU64 rt rn uimm12 =>
     simp only [Aarch64PureSem.stepInstrA64, Option.some.injEq] at hstep; subst hstep
     exact { regsEq := fun r => by
-              simp only [a64InstrToAsl, aslA64Step, asl_readXOrSp_rel hrel rn, hrel.memEq]
+              simp only [a64InstrToAsl, aslA64Step, asl_readXOrSp_rel hrel rn, hrel.memEq,
+                aslReadMem64Le_eq_noble]
               exact asl_writeX_rel hrel rt _ r
             spEq := hrel.spEq
             pcEq := by simp [a64InstrToAsl, aslA64Step, hrel.pcEq]
@@ -1333,7 +1530,8 @@ theorem AslToNobleA64_step_eq
             spEq := hrel.spEq
             pcEq := by simp [a64InstrToAsl, aslA64Step, hrel.pcEq]
             flagsEq := hrel.flagsEq
-            memEq := by simp [a64InstrToAsl, aslA64Step, asl_readXOrSp_rel hrel rn, hrel.regsEq rt, hrel.memEq] }
+            memEq := by simp [a64InstrToAsl, aslA64Step, asl_readXOrSp_rel hrel rn,
+              hrel.regsEq rt, hrel.memEq, aslWriteMem64Le_eq_noble] }
   | ret rn =>
     simp only [Aarch64PureSem.stepInstrA64, Option.some.injEq] at hstep; subst hstep
     exact { regsEq := hrel.regsEq
@@ -1373,6 +1571,65 @@ structure RefX86Rflags where
   of : Bool
   deriving DecidableEq, Repr
 
+/-- Independent x86-64 GPR file update (does NOT call `X86_64RegAllocSem.updateReg`). -/
+def refUpdateReg (regs : X86_64RegAllocSem.RegFile) (r : X86_64RegAllocSem.Gpr) (v : BitVec 64) :
+    X86_64RegAllocSem.RegFile :=
+  fun r' => if r' == r then v else regs r'
+
+/-- Independent Intel SDM little-endian 64-bit memory read via explicit byte concatenation
+    (`b7 ++ b6 ++ ... ++ b0`) without calling `X86_64RegAllocSem.readMem64Le`. -/
+def refReadMem64Le (mem : BitVec 64 → UInt8) (addr : BitVec 64) : BitVec 64 :=
+  let b0 : BitVec 8 := (mem addr).toBitVec
+  let b1 : BitVec 8 := (mem (addr + 1#64)).toBitVec
+  let b2 : BitVec 8 := (mem (addr + 2#64)).toBitVec
+  let b3 : BitVec 8 := (mem (addr + 3#64)).toBitVec
+  let b4 : BitVec 8 := (mem (addr + 4#64)).toBitVec
+  let b5 : BitVec 8 := (mem (addr + 5#64)).toBitVec
+  let b6 : BitVec 8 := (mem (addr + 6#64)).toBitVec
+  let b7 : BitVec 8 := (mem (addr + 7#64)).toBitVec
+  b7 ++ b6 ++ b5 ++ b4 ++ b3 ++ b2 ++ b1 ++ b0
+
+/-- Independent single-byte memory store helper for x86-64 reference semantics. -/
+def refWriteByte (mem : BitVec 64 → UInt8) (addr : BitVec 64) (b : UInt8) : BitVec 64 → UInt8 :=
+  fun a => if a == addr then b else mem a
+
+/-- Independent Intel SDM little-endian 64-bit memory write via sequential byte updates
+    without calling `X86_64RegAllocSem.writeMem64Le`. -/
+def refWriteMem64Le (mem : BitVec 64 → UInt8) (addr val : BitVec 64) : BitVec 64 → UInt8 :=
+  let m0 := refWriteByte mem addr (UInt8.ofBitVec (val.extractLsb' 0 8))
+  let m1 := refWriteByte m0 (addr + 1#64) (UInt8.ofBitVec (val.extractLsb' 8 8))
+  let m2 := refWriteByte m1 (addr + 2#64) (UInt8.ofBitVec (val.extractLsb' 16 8))
+  let m3 := refWriteByte m2 (addr + 3#64) (UInt8.ofBitVec (val.extractLsb' 24 8))
+  let m4 := refWriteByte m3 (addr + 4#64) (UInt8.ofBitVec (val.extractLsb' 32 8))
+  let m5 := refWriteByte m4 (addr + 5#64) (UInt8.ofBitVec (val.extractLsb' 40 8))
+  let m6 := refWriteByte m5 (addr + 6#64) (UInt8.ofBitVec (val.extractLsb' 48 8))
+  refWriteByte m6 (addr + 7#64) (UInt8.ofBitVec (val.extractLsb' 56 8))
+
+/-- Independent Intel SDM 64-bit binary ALU operation evaluation (does NOT call `X86_64RegAllocSem.evalAluOp`). -/
+def refEvalAluOp (op : X86_64RegAllocSem.AluOp) (a b : BitVec 64) : BitVec 64 :=
+  match op with
+  | .add  => BitVec.ofNat 64 (a.toNat + b.toNat)
+  | .sub  => a + (~~~b) + 1#64
+  | .band => a &&& b
+  | .bor  => a ||| b
+  | .bxor => a ^^^ b
+
+/-- Independent Intel SDM PC-relative `rel32` target calculation using explicit 32-bit
+    two's-complement sign decoding (does NOT call `X86_64RegAllocSem.applyRel32`). -/
+def refApplyRel32 (nextPc : Nat) (rel32 : BitVec 32) : Option Nat :=
+  let disp : Int :=
+    if rel32.msb then (rel32.toNat : Int) - (2 ^ 32 : Int) else (rel32.toNat : Int)
+  let target : Int := (nextPc : Int) + disp
+  if target < 0 then none else some target.toNat
+
+/-- Official Intel SDM `ADD` RFLAGS computation from exact unbounded integer carry & overflow. -/
+def refX86AddFlags (a b : BitVec 64) : RefX86Rflags :=
+  let res := a + b
+  { zf := res == 0#64
+    cf := decide (2 ^ 64 ≤ a.toNat + b.toNat)
+    sf := res.msb
+    of := decide (res.toInt ≠ a.toInt + b.toInt) }
+
 /-- Official Intel SDM `SUB`/`CMP` RFLAGS computation from exact integer overflow & borrow. -/
 def refX86SubFlags (a b : BitVec 64) : RefX86Rflags :=
   let res := a - b
@@ -1381,9 +1638,64 @@ def refX86SubFlags (a b : BitVec 64) : RefX86Rflags :=
     sf := res.msb
     of := decide (res.toInt ≠ a.toInt - b.toInt) }
 
-/-- Official Intel SDM `TEST`/`XOR` logical RFLAGS computation (`CF = 0`, `OF = 0`). -/
+/-- Official Intel SDM `TEST`/`AND`/`OR`/`XOR` logical RFLAGS computation (`CF = 0`, `OF = 0`). -/
 def refX86LogicFlags (res : BitVec 64) : RefX86Rflags :=
   { zf := res == 0#64, cf := false, sf := res.msb, of := false }
+
+/-- Official Intel SDM RFLAGS computation for all 64-bit binary ALU ops (`ADD`/`SUB`/`AND`/`OR`/`XOR`). -/
+def refX86AluFlags (op : X86_64RegAllocSem.AluOp) (a b : BitVec 64) : RefX86Rflags :=
+  match op with
+  | .add  => refX86AddFlags a b
+  | .sub  => refX86SubFlags a b
+  | .band => refX86LogicFlags (a &&& b)
+  | .bor  => refX86LogicFlags (a ||| b)
+  | .bxor => refX86LogicFlags (a ^^^ b)
+
+/-- Official Intel SDM Vol. 2A `INC r64` RFLAGS computation:
+    **`CF` is strictly NOT affected (`cf := prev.cf`)**; `ZF`, `SF`, and `OF` are updated from `a + 1`. -/
+def refX86IncFlags (prev : RefX86Rflags) (a : BitVec 64) : RefX86Rflags :=
+  let res := a + 1#64
+  { zf := res == 0#64
+    cf := prev.cf
+    sf := res.msb
+    of := decide (res.toInt ≠ a.toInt + 1) }
+
+/-- Intel SDM 6-bit shift count mask (`count &&& 0x3F`) for 64-bit REX.W shifts. -/
+def refX86Shift64 (op : X86_64RegAllocSem.ShiftOp) (v : BitVec 64) (cnt : Nat) : BitVec 64 :=
+  let masked := cnt &&& 0x3F
+  match op with
+  | .shl => v <<< masked
+  | .shr => v >>> masked
+
+/-- Official Intel SDM Vol. 2B `SHL`/`SHR` (64-bit REX.W) RFLAGS computation:
+    - If `(cnt &&& 0x3F) == 0`, **NO flags are affected** (returns `prev` unchanged!).
+    - If `1 ≤ masked ≤ 63`: `CF` is the last bit shifted out, `ZF`/`SF` reflect the shifted result,
+      and for `masked == 1`, `OF` is `res.msb != cf` (`SHL`) or `v.msb` (`SHR`). -/
+def refX86ShiftFlags (prev : RefX86Rflags) (op : X86_64RegAllocSem.ShiftOp)
+    (v : BitVec 64) (cnt : Nat) : RefX86Rflags :=
+  let masked := cnt &&& 0x3F
+  if masked == 0 then
+    prev
+  else
+    let res := refX86Shift64 op v cnt
+    let cf' := match op with
+      | .shl => v.getLsbD (64 - masked)
+      | .shr => v.getLsbD (masked - 1)
+    let of' :=
+      if masked == 1 then
+        match op with
+        | .shl => res.msb != cf'
+        | .shr => v.msb
+      else prev.of
+    { zf := res == 0#64, cf := cf', sf := res.msb, of := of' }
+
+/-- Official Intel SDM Vol. 2A `IMUL r64, r64` RFLAGS computation:
+    `CF = OF = 1` iff the exact 128-bit signed product `a.toInt * b.toInt` does not equal
+    the sign-extended 64-bit truncated result `res.toInt`. -/
+def refX86ImulFlags (prev : RefX86Rflags) (a b : BitVec 64) : RefX86Rflags :=
+  let res := a * b
+  let ov := decide (res.toInt ≠ a.toInt * b.toInt)
+  { prev with cf := ov, of := ov }
 
 /-- Official Intel SDM `Jcc`/`SETcc` condition-code evaluation on RFLAGS. -/
 def refX86EvalCc (cc : X86_64RegAllocSem.CondCode) (f : RefX86Rflags) : Bool :=
@@ -1403,16 +1715,22 @@ def refX86EvalCc (cc : X86_64RegAllocSem.CondCode) (f : RefX86Rflags) : Bool :=
     writing a 32-bit operand ALWAYS zero-extends bits `[63:32]` to zero (`0#32 ++ v32`). -/
 def refX86WriteGpr32 (regs : X86_64RegAllocSem.RegFile) (r : X86_64RegAllocSem.Gpr) (v32 : BitVec 32) :
     X86_64RegAllocSem.RegFile :=
-  X86_64RegAllocSem.updateReg regs r (0#32 ++ v32)
+  refUpdateReg regs r (0#32 ++ v32)
 
 /-- Intel SDM 8-bit `AL` partial register write: replaces bits `[7:0]` of `RAX`, preserving `[63:8]`. -/
 def refX86WriteAl (regs : X86_64RegAllocSem.RegFile) (v8 : BitVec 8) : X86_64RegAllocSem.RegFile :=
   let oldRax := regs .rax
   let newRax := (oldRax &&& 0xffffffffffffff00#64) ||| BitVec.zeroExtend 64 v8
-  X86_64RegAllocSem.updateReg regs .rax newRax
+  refUpdateReg regs .rax newRax
 
 /-- Official Intel/AMD64 reference AST covering 100% of Noble's `X86Inst` subset (27 ops)
-    plus `lea64` effective-address computation. -/
+    plus `lea64` effective-address computation.
+    Note on `ret64` vs linked stack-popping `RET`:
+    - In single-function `X86_64RegAllocSem`, `.ret` models flat-frame local function exit
+      (`halted := true, pc := nextPc`, without popping `[rsp]`), matched by `refX86Step .ret64`.
+    - In linked multi-function `X86_64RegAllocLinkedSem`, `.base .ret` models full Intel SDM
+      stack-popping `RET` (reading 8-byte return PC from `[rsp]` and advancing `rsp := rsp + 8`),
+      matched by `refX86LinkedRetStep` and `RefToNobleX86Linked_ret_step_eq` below! -/
 inductive RefX86Ast where
   | push64      (r : X86_64RegAllocSem.Gpr)
   | pop64       (r : X86_64RegAllocSem.Gpr)
@@ -1444,126 +1762,142 @@ inductive RefX86Ast where
   | ret64
   deriving DecidableEq, Repr
 
-/-- Pure architectural Intel/AMD64 reference state with explicit `flagsClobbered` bit
-    (honestly distinguishing Intel SDM RFLAGS-clobbering ALU/shift/inc ops from flag-producing
-    `cmp`/`test`/`xor32Self` and flag-preserving `mov`/`push`/`pop`/`load`/`store`/`lea`). -/
+/-- Pure architectural Intel/AMD64 reference state (ONLY architectural hardware state:
+    GPRs, exact Intel SDM RFLAGS, RIP offset, byte-addressed memory, halted bit —
+    ZERO ghost `flagsClobbered` field!). -/
 structure RefX86State where
-  regs           : X86_64RegAllocSem.RegFile
-  flags          : RefX86Rflags
-  flagsClobbered : Bool
-  pc             : Nat
-  mem            : X86_64RegAllocSem.Mem
-  halted         : Bool
+  regs   : X86_64RegAllocSem.RegFile
+  flags  : RefX86Rflags
+  pc     : Nat
+  mem    : BitVec 64 → UInt8
+  halted : Bool
 
-/-- Intel SDM 6-bit shift count mask (`count &&& 0x3F`) for 64-bit REX.W shifts. -/
-def refX86Shift64 (op : X86_64RegAllocSem.ShiftOp) (v : BitVec 64) (cnt : Nat) : BitVec 64 :=
-  let masked := cnt &&& 0x3F
-  match op with
-  | .shl => v <<< masked
-  | .shr => v >>> masked
-
-/-- Official Intel/AMD64 single-instruction reference semantics (`refX86Step`). -/
+/-- Official Intel/AMD64 single-instruction reference semantics (`refX86Step`) with 100%
+    independent bit-level memory/ALU/branch helpers and explicit Intel SDM RFLAGS updates
+    on every ALU, IMUL, SHIFT (with shift-by-0 preservation), INC (with CF preservation),
+    CMP, TEST, and XOR instruction. -/
 def refX86Step (ast : RefX86Ast) (nextPc : Nat) (s : RefX86State) : Option RefX86State :=
   match ast with
   | .push64 r =>
       let newRsp := s.regs .rsp - 8#64
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs .rsp newRsp
-                    mem := X86_64RegAllocSem.writeMem64Le s.mem newRsp (s.regs r)
+      some { s with regs := refUpdateReg s.regs .rsp newRsp
+                    mem := refWriteMem64Le s.mem newRsp (s.regs r)
                     pc := nextPc }
   | .pop64 r =>
       let oldRsp := s.regs .rsp
-      let v := X86_64RegAllocSem.readMem64Le s.mem oldRsp
-      let regs1 := X86_64RegAllocSem.updateReg s.regs .rsp (oldRsp + 8#64)
-      some { s with regs := X86_64RegAllocSem.updateReg regs1 r v, pc := nextPc }
+      let v := refReadMem64Le s.mem oldRsp
+      let regs1 := refUpdateReg s.regs .rsp (oldRsp + 8#64)
+      some { s with regs := refUpdateReg regs1 r v, pc := nextPc }
   | .mov64RR dst src =>
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst (s.regs src), pc := nextPc }
+      some { s with regs := refUpdateReg s.regs dst (s.regs src), pc := nextPc }
   | .mov64Imm64 dst imm =>
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst imm, pc := nextPc }
+      some { s with regs := refUpdateReg s.regs dst imm, pc := nextPc }
   | .mov32Imm32 dst imm =>
       some { s with regs := refX86WriteGpr32 s.regs dst imm, pc := nextPc }
   | .mov64Imm32S dst imm =>
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst (BitVec.signExtend 64 imm), pc := nextPc }
+      some { s with regs := refUpdateReg s.regs dst (BitVec.signExtend 64 imm), pc := nextPc }
   | .xor32Self dst =>
       let lo32 := (s.regs dst).extractLsb' 0 32
       let res32 := lo32 ^^^ lo32
       some { s with regs := refX86WriteGpr32 s.regs dst res32
                     flags := refX86LogicFlags (0#32 ++ res32)
-                    flagsClobbered := false
                     pc := nextPc }
   | .alu64RR op dst src =>
-      let res := X86_64RegAllocSem.evalAluOp op (s.regs dst) (s.regs src)
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst res
-                    flagsClobbered := true, pc := nextPc }
+      let a := s.regs dst
+      let b := s.regs src
+      let res := refEvalAluOp op a b
+      some { s with regs := refUpdateReg s.regs dst res
+                    flags := refX86AluFlags op a b
+                    pc := nextPc }
   | .alu64RI8 op dst imm8 =>
-      let res := X86_64RegAllocSem.evalAluOp op (s.regs dst) (BitVec.signExtend 64 imm8)
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst res
-                    flagsClobbered := true, pc := nextPc }
+      let a := s.regs dst
+      let b := BitVec.signExtend 64 imm8
+      let res := refEvalAluOp op a b
+      some { s with regs := refUpdateReg s.regs dst res
+                    flags := refX86AluFlags op a b
+                    pc := nextPc }
   | .alu64RI32 op dst imm32 =>
-      let res := X86_64RegAllocSem.evalAluOp op (s.regs dst) (BitVec.signExtend 64 imm32)
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst res
-                    flagsClobbered := true, pc := nextPc }
+      let a := s.regs dst
+      let b := BitVec.signExtend 64 imm32
+      let res := refEvalAluOp op a b
+      some { s with regs := refUpdateReg s.regs dst res
+                    flags := refX86AluFlags op a b
+                    pc := nextPc }
   | .imul64RR dst src =>
-      let res := s.regs dst * s.regs src
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst res
-                    flagsClobbered := true, pc := nextPc }
+      let a := s.regs dst
+      let b := s.regs src
+      let res := a * b
+      some { s with regs := refUpdateReg s.regs dst res
+                    flags := refX86ImulFlags s.flags a b
+                    pc := nextPc }
   | .shift64Cl op dst =>
-      let res := refX86Shift64 op (s.regs dst) (s.regs .rcx).toNat
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst res
-                    flagsClobbered := true, pc := nextPc }
+      let v := s.regs dst
+      let cnt := (s.regs .rcx).toNat
+      let res := refX86Shift64 op v cnt
+      some { s with regs := refUpdateReg s.regs dst res
+                    flags := refX86ShiftFlags s.flags op v cnt
+                    pc := nextPc }
   | .shift64Imm8 op dst shamt =>
-      let res := refX86Shift64 op (s.regs dst) shamt.toNat
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst res
-                    flagsClobbered := true, pc := nextPc }
+      let v := s.regs dst
+      let cnt := shamt.toNat
+      let res := refX86Shift64 op v cnt
+      some { s with regs := refUpdateReg s.regs dst res
+                    flags := refX86ShiftFlags s.flags op v cnt
+                    pc := nextPc }
   | .cmp64RR lhs rhs =>
       some { s with flags := refX86SubFlags (s.regs lhs) (s.regs rhs)
-                    flagsClobbered := false, pc := nextPc }
+                    pc := nextPc }
   | .cmp64RI8 lhs imm8 =>
       some { s with flags := refX86SubFlags (s.regs lhs) (BitVec.signExtend 64 imm8)
-                    flagsClobbered := false, pc := nextPc }
+                    pc := nextPc }
   | .cmp64RI32 lhs imm32 =>
       some { s with flags := refX86SubFlags (s.regs lhs) (BitVec.signExtend 64 imm32)
-                    flagsClobbered := false, pc := nextPc }
+                    pc := nextPc }
   | .test64Self r =>
       some { s with flags := refX86LogicFlags (s.regs r &&& s.regs r)
-                    flagsClobbered := false, pc := nextPc }
+                    pc := nextPc }
   | .inc64 r =>
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs r (s.regs r + 1#64)
-                    flagsClobbered := true, pc := nextPc }
+      let a := s.regs r
+      some { s with regs := refUpdateReg s.regs r (a + 1#64)
+                    flags := refX86IncFlags s.flags a
+                    pc := nextPc }
   | .setccAl cc =>
       let b : BitVec 8 := if refX86EvalCc cc s.flags then 1#8 else 0#8
       some { s with regs := refX86WriteAl s.regs b, pc := nextPc }
   | .movzx64Al dst =>
       let lo8 := BitVec.zeroExtend 64 ((s.regs .rax).extractLsb' 0 8)
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst lo8, pc := nextPc }
+      some { s with regs := refUpdateReg s.regs dst lo8, pc := nextPc }
   | .lea64 dst base idx scaleShift disp =>
       let ea := s.regs base + (s.regs idx <<< (scaleShift % 4)) + disp
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst ea, pc := nextPc }
+      some { s with regs := refUpdateReg s.regs dst ea, pc := nextPc }
   | .loadRbpNeg8 dst disp8 =>
       let addr := s.regs .rbp - BitVec.ofNat 64 disp8.toNat
-      let v := X86_64RegAllocSem.readMem64Le s.mem addr
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst v, pc := nextPc }
+      let v := refReadMem64Le s.mem addr
+      some { s with regs := refUpdateReg s.regs dst v, pc := nextPc }
   | .storeRbpNeg8 disp8 src =>
       let addr := s.regs .rbp - BitVec.ofNat 64 disp8.toNat
-      some { s with mem := X86_64RegAllocSem.writeMem64Le s.mem addr (s.regs src), pc := nextPc }
+      some { s with mem := refWriteMem64Le s.mem addr (s.regs src), pc := nextPc }
   | .loadBaseIdx dst base idx =>
       let addr := s.regs base + s.regs idx
-      let v := X86_64RegAllocSem.readMem64Le s.mem addr
-      some { s with regs := X86_64RegAllocSem.updateReg s.regs dst v, pc := nextPc }
+      let v := refReadMem64Le s.mem addr
+      some { s with regs := refUpdateReg s.regs dst v, pc := nextPc }
   | .storeBaseIdx base idx src =>
       let addr := s.regs base + s.regs idx
-      some { s with mem := X86_64RegAllocSem.writeMem64Le s.mem addr (s.regs src), pc := nextPc }
+      some { s with mem := refWriteMem64Le s.mem addr (s.regs src), pc := nextPc }
   | .jccRel32 cc rel32 =>
       if refX86EvalCc cc s.flags then
-        match X86_64RegAllocSem.applyRel32 nextPc rel32 with
+        match refApplyRel32 nextPc rel32 with
         | some tgt => some { s with pc := tgt }
         | none => none
       else
         some { s with pc := nextPc }
   | .jmpRel32 rel32 =>
-      match X86_64RegAllocSem.applyRel32 nextPc rel32 with
+      match refApplyRel32 nextPc rel32 with
       | some tgt => some { s with pc := tgt }
       | none => none
   | .ret64 =>
+      -- Flat-frame single-function leaf exit semantics (matches `X86_64RegAllocSem.stepInst .ret`);
+      -- see `refX86LinkedRetStep` below for real Intel SDM stack-popping `RET` in `X86_64RegAllocLinkedSem`!
       some { s with halted := true, pc := nextPc }
 
 /-- Exact translation of 100% of Noble's `X86_64RegAllocSem.X86Inst` (all 27 constructors)
@@ -1602,19 +1936,144 @@ def x86InstReadsFlags : X86_64RegAllocSem.X86Inst → Bool
   | .setccAl _ | .jccRel32 _ _ => true
   | _ => false
 
+/-- Post-step flag-liveness transition tracking whether `X86_64RegAllocSem`'s tracked `flags`
+    remain synchronized with Intel SDM's exact architectural `RefX86State.flags`:
+    - `cmp*` / `testSelf` / `xorSelf32`: synchronizes both identically (`true`);
+    - `shiftCl` / `shiftImm8`: preserves synchronization when `(count &&& 0x3F) == 0`
+      (Intel SDM shift-by-0 leaves ALL flags unchanged!), invalidates otherwise;
+    - `alu*` / `imulRR` / `incReg`: updates true Intel SDM flags while Noble's flat model leaves
+      `st.flags` unchanged (`false` — requiring a fresh `cmp`/`test`/`xorSelf32` before `jcc`/`setcc`);
+    - all non-flag-modifying instructions (`mov*`, `push`, `pop`, `load*`, `store*`, `jmp`, `jcc`, `setcc`, `ret`):
+      preserve `prevLive`. -/
+def x86NextFlagsLive (prevLive : Bool) (inst : X86_64RegAllocSem.X86Inst) (s : RefX86State) : Bool :=
+  match inst with
+  | .cmpRR _ _ | .cmpRI8 _ _ | .cmpRI32 _ _ | .testSelf _ | .xorSelf32 _ => true
+  | .aluRR _ _ _ | .aluRI8 _ _ _ | .aluRI32 _ _ _ | .imulRR _ _ | .incReg _ => false
+  | .shiftCl _ _ => if (s.regs .rcx).toNat &&& 0x3F == 0 then prevLive else false
+  | .shiftImm8 _ _ shamt => if shamt.toNat &&& 0x3F == 0 then prevLive else false
+  | _ => prevLive
+
 /-- Exact equality between Intel SDM `RefX86Rflags` and Noble `X86_64RegAllocSem.X86Flags`. -/
 def RefX86FlagsEq (f : RefX86Rflags) (nf : X86_64RegAllocSem.X86Flags) : Prop :=
   f.zf = nf.zf ∧ f.cf = nf.cf ∧ f.sf = nf.sf ∧ f.of = nf.of_
 
-/-- Architectural bisimulation relation between Intel SDM `RefX86State` and Noble `RegAllocState`.
-    Whenever RFLAGS have not been clobbered by an intervening ALU/shift/inc (`flagsClobbered = false`),
-    Intel SDM RFLAGS match `X86_64RegAllocSem.X86Flags` bit-for-bit. -/
-structure RefX86StateRel (s : RefX86State) (n : X86_64RegAllocSem.RegAllocState) : Prop where
+/-- Architectural bisimulation relation between Intel SDM `RefX86State` and Noble `RegAllocState`,
+    parameterized externally by flag-liveness `flagsLive : Bool` (ZERO ghost fields in `RefX86State`). -/
+structure RefX86StateRel (flagsLive : Bool) (s : RefX86State) (n : X86_64RegAllocSem.RegAllocState) : Prop where
   regsEq   : s.regs = n.regs
   memEq    : s.mem = n.mem
   pcEq     : s.pc = n.pc
   haltedEq : s.halted = n.halted
-  flagsEq  : s.flagsClobbered = false → RefX86FlagsEq s.flags n.flags
+  flagsEq  : flagsLive = true → RefX86FlagsEq s.flags n.flags
+
+/-! ### Independent x86-64 Helper Equivalence Lemmas Against `X86_64RegAllocSem` -/
+
+/-- Equivalence between independent `refUpdateReg` and `X86_64RegAllocSem.updateReg`. -/
+theorem refUpdateReg_eq_noble (regs : X86_64RegAllocSem.RegFile) (r : X86_64RegAllocSem.Gpr) (v : BitVec 64) :
+    refUpdateReg regs r v = X86_64RegAllocSem.updateReg regs r v := rfl
+
+/-- Bit-level equivalence between independent `refReadMem64Le` and `X86_64RegAllocSem.readMem64Le`. -/
+theorem refReadMem64Le_eq_noble (mem : BitVec 64 → UInt8) (addr : BitVec 64) :
+    refReadMem64Le mem addr = X86_64RegAllocSem.readMem64Le mem addr := by
+  unfold refReadMem64Le X86_64RegAllocSem.readMem64Le
+  simp only [BitVec.add_zero]
+  exact concat8_eq_or_shift _ _ _ _ _ _ _ _
+
+/-- Bit-level equivalence between independent `refWriteMem64Le` and `X86_64RegAllocSem.writeMem64Le`. -/
+theorem refWriteMem64Le_eq_noble (mem : BitVec 64 → UInt8) (addr val : BitVec 64) :
+    refWriteMem64Le mem addr val = X86_64RegAllocSem.writeMem64Le mem addr val := by
+  funext a
+  unfold refWriteMem64Le refWriteByte X86_64RegAllocSem.writeMem64Le
+  by_cases h7 : a = addr + 7#64
+  · subst h7
+    simp [bv64_lane_ne addr (i := 7) (j := 1) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 2) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 3) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 4) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 5) (by omega) (by omega) (by omega),
+          bv64_lane_ne addr (i := 7) (j := 6) (by omega) (by omega) (by omega)]
+  · simp only [beq_false_of_ne h7, Bool.false_eq_true, ↓reduceIte]
+    by_cases h6 : a = addr + 6#64
+    · subst h6
+      simp [bv64_lane_ne addr (i := 6) (j := 1) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 2) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 3) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 4) (by omega) (by omega) (by omega),
+            bv64_lane_ne addr (i := 6) (j := 5) (by omega) (by omega) (by omega)]
+    · simp only [beq_false_of_ne h6, Bool.false_eq_true, ↓reduceIte]
+      by_cases h5 : a = addr + 5#64
+      · subst h5
+        simp [bv64_lane_ne addr (i := 5) (j := 1) (by omega) (by omega) (by omega),
+              bv64_lane_ne addr (i := 5) (j := 2) (by omega) (by omega) (by omega),
+              bv64_lane_ne addr (i := 5) (j := 3) (by omega) (by omega) (by omega),
+              bv64_lane_ne addr (i := 5) (j := 4) (by omega) (by omega) (by omega)]
+      · simp only [beq_false_of_ne h5, Bool.false_eq_true, ↓reduceIte]
+        by_cases h4 : a = addr + 4#64
+        · subst h4
+          simp [bv64_lane_ne addr (i := 4) (j := 1) (by omega) (by omega) (by omega),
+                bv64_lane_ne addr (i := 4) (j := 2) (by omega) (by omega) (by omega),
+                bv64_lane_ne addr (i := 4) (j := 3) (by omega) (by omega) (by omega)]
+        · simp only [beq_false_of_ne h4, Bool.false_eq_true, ↓reduceIte]
+          by_cases h3 : a = addr + 3#64
+          · subst h3
+            simp [bv64_lane_ne addr (i := 3) (j := 1) (by omega) (by omega) (by omega),
+                  bv64_lane_ne addr (i := 3) (j := 2) (by omega) (by omega) (by omega)]
+          · simp only [beq_false_of_ne h3, Bool.false_eq_true, ↓reduceIte]
+            by_cases h2 : a = addr + 2#64
+            · subst h2
+              simp [bv64_lane_ne addr (i := 2) (j := 1) (by omega) (by omega) (by omega)]
+            · simp only [beq_false_of_ne h2, Bool.false_eq_true, ↓reduceIte]
+              by_cases h1 : a = addr + 1#64
+              · subst h1; simp
+              · simp [beq_false_of_ne h1]
+
+/-- Equivalence between independent `refEvalAluOp` and `X86_64RegAllocSem.evalAluOp`. -/
+theorem refEvalAluOp_eq_noble (op : X86_64RegAllocSem.AluOp) (a b : BitVec 64) :
+    refEvalAluOp op a b = X86_64RegAllocSem.evalAluOp op a b := by
+  cases op with
+  | add =>
+      unfold refEvalAluOp X86_64RegAllocSem.evalAluOp
+      apply BitVec.eq_of_toNat_eq
+      simp [BitVec.toNat_add]
+  | sub =>
+      unfold refEvalAluOp X86_64RegAllocSem.evalAluOp
+      rw [BitVec.add_assoc, ← BitVec.neg_eq_not_add, ← BitVec.sub_eq_add_neg]
+  | band => rfl
+  | bor  => rfl
+  | bxor => rfl
+
+/-- Equivalence between independent two's-complement `refApplyRel32` and `X86_64RegAllocSem.applyRel32`. -/
+theorem refApplyRel32_eq_noble (nextPc : Nat) (rel32 : BitVec 32) :
+    refApplyRel32 nextPc rel32 = X86_64RegAllocSem.applyRel32 nextPc rel32 := by
+  unfold refApplyRel32 X86_64RegAllocSem.applyRel32
+  have hdisp : (if rel32.msb then (rel32.toNat : Int) - (2 ^ 32 : Int) else (rel32.toNat : Int)) = rel32.toInt := by
+    have hlt := rel32.isLt
+    rw [BitVec.toInt_eq_toNat_cond, BitVec.msb_eq_decide]
+    by_cases h : 2 ^ 31 ≤ rel32.toNat
+    · have h2 : ¬ (2 * rel32.toNat < 2 ^ 32) := by omega
+      simp [h, h2]
+    · have h2 : 2 * rel32.toNat < 2 ^ 32 := by omega
+      simp [h, h2]
+  rw [hdisp]
+
+/-! ### Explicit Intel SDM RFLAGS Theorems (`INC` CF Preservation, Shift-by-0 Preservation, `SUB`) -/
+
+/-- Intel SDM Vol. 2A `INC r64` strictly preserves `CF` across ALL 64-bit values `a`
+    (including `0xffffffffffffffff#64 + 1 = 0`, where `ADD` would set `CF = true`!). -/
+theorem refX86_inc_preserves_cf (prev : RefX86Rflags) (a : BitVec 64) :
+    (refX86IncFlags prev a).cf = prev.cf := rfl
+
+/-- Intel SDM Vol. 2B `SHL`/`SHR` with masked shift count `0` (`cnt &&& 0x3F = 0`, including
+    `cnt = 0` and `cnt = 64`) preserves ALL RFLAGS (`ZF`, `CF`, `SF`, `OF`) untouched! -/
+theorem refX86_shift_zero_preserves_flags (prev : RefX86Rflags)
+    (op : X86_64RegAllocSem.ShiftOp) (v : BitVec 64) (cnt : Nat)
+    (hzero : cnt &&& 0x3F = 0) :
+    refX86ShiftFlags prev op v cnt = prev := by
+  simp [refX86ShiftFlags, hzero]
+
+/-- Intel SDM `SUB` ALU RFLAGS match `refX86SubFlags` identically. -/
+theorem refX86_alu_sub_flags_eq_subFlags (a b : BitVec 64) :
+    refX86AluFlags .sub a b = refX86SubFlags a b := rfl
 
 /-- Intel SDM 32-bit zero-extension (`0#32 ++ v32`) equals `BitVec.zeroExtend 64 v32`. -/
 theorem refX86_zeroExtend32_eq_concat (v32 : BitVec 32) :
@@ -1685,63 +2144,83 @@ private theorem refX86_setcc_byte_eq (b : Bool) :
 /-- **Intel/AMD64-to-Noble Step Correspondence Theorem (`RefToNobleX86_step_eq`)**:
     For EVERY decoded instruction `inst : X86_64RegAllocSem.X86Inst` (all 27 constructors) and
     EVERY related pair of Intel SDM & Noble states `(s, st)` satisfying flag-liveness discipline
-    (`x86InstReadsFlags inst = true → s.flagsClobbered = false`), whenever `X86_64RegAllocSem.stepInst inst nextPc st`
-    transitions to `some st'`, `refX86Step (x86InstToRef inst) nextPc s` transitions to `some s'`
-    with exact bisimulation `RefX86StateRel s' st'`. -/
+    (`x86InstReadsFlags inst = true → flagsLive = true`), whenever `X86_64RegAllocSem.stepInst inst nextPc st`
+    transitions to `some st'`, `refX86Step (x86InstToRef inst) nextPc s` (with 100% independent
+    bit-level helpers and real Intel SDM RFLAGS computation) transitions to `some s'` with exact
+    bisimulation `RefX86StateRel (x86NextFlagsLive flagsLive inst s) s' st'`. -/
 theorem RefToNobleX86_step_eq
-    (s : RefX86State) (st st' : X86_64RegAllocSem.RegAllocState)
+    (flagsLive : Bool) (s : RefX86State) (st st' : X86_64RegAllocSem.RegAllocState)
     (inst : X86_64RegAllocSem.X86Inst) (nextPc : Nat)
-    (hrel : RefX86StateRel s st)
-    (hflagLive : x86InstReadsFlags inst = true → s.flagsClobbered = false)
+    (hrel : RefX86StateRel flagsLive s st)
+    (hflagLive : x86InstReadsFlags inst = true → flagsLive = true)
     (hstep : X86_64RegAllocSem.stepInst inst nextPc st = some st') :
-    ∃ s', refX86Step (x86InstToRef inst) nextPc s = some s' ∧ RefX86StateRel s' st' := by
+    ∃ s', refX86Step (x86InstToRef inst) nextPc s = some s' ∧
+          RefX86StateRel (x86NextFlagsLive flagsLive inst s) s' st' := by
   cases inst with
   | pushReg r =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], by simp [hrel.regsEq, hrel.memEq], rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq],
+      by simp [refWriteMem64Le_eq_noble, hrel.regsEq, hrel.memEq], rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | popReg r =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq, hrel.memEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, refReadMem64Le_eq_noble, hrel.regsEq, hrel.memEq],
+      hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | movRR dst src =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | movImm64 dst imm =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | movImm32Z dst imm =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [refX86WriteGpr32, hrel.regsEq, refX86_zeroExtend32_eq_concat],
+    exact ⟨_, rfl, ⟨by simp [refX86WriteGpr32, refUpdateReg_eq_noble, hrel.regsEq, refX86_zeroExtend32_eq_concat],
       hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | movImm32S dst imm =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | xorSelf32 dst =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
     refine ⟨_, rfl, ⟨?_, hrel.memEq, rfl, hrel.haltedEq, ?_⟩⟩
-    · simp [refX86WriteGpr32, hrel.regsEq]
+    · simp [refX86WriteGpr32, refUpdateReg_eq_noble, hrel.regsEq]
     · intro _
       simp only [refX86_xor_self32_zero]
       exact refX86LogicFlags_eq_flagsOfTest 0#64
   | aluRR op dst src =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, refEvalAluOp_eq_noble, hrel.regsEq],
+      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
   | aluRI8 op dst imm8 =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, refEvalAluOp_eq_noble, hrel.regsEq],
+      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
   | aluRI32 op dst imm32 =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, refEvalAluOp_eq_noble, hrel.regsEq],
+      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
   | imulRR dst src =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq],
+      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
   | shiftCl op dst =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq, refX86Shift64_eq_evalShiftOp],
-      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    refine ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq, refX86Shift64_eq_evalShiftOp],
+      hrel.memEq, rfl, hrel.haltedEq, ?_⟩⟩
+    intro hlive'
+    by_cases hz : (s.regs .rcx).toNat &&& 0x3F = 0
+    · simp only [x86NextFlagsLive, hz, beq_self_eq_true, ↓reduceIte] at hlive'
+      rw [refX86_shift_zero_preserves_flags s.flags op (s.regs dst) (s.regs .rcx).toNat hz]
+      exact hrel.flagsEq hlive'
+    · simp only [x86NextFlagsLive, beq_false_of_ne hz, Bool.false_eq_true, ↓reduceIte] at hlive'
   | shiftImm8 op dst shamt =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq, refX86Shift64_eq_evalShiftOp],
-      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    refine ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq, refX86Shift64_eq_evalShiftOp],
+      hrel.memEq, rfl, hrel.haltedEq, ?_⟩⟩
+    intro hlive'
+    by_cases hz : shamt.toNat &&& 0x3F = 0
+    · simp only [x86NextFlagsLive, hz, beq_self_eq_true, ↓reduceIte] at hlive'
+      rw [refX86_shift_zero_preserves_flags s.flags op (s.regs dst) shamt.toNat hz]
+      exact hrel.flagsEq hlive'
+    · simp only [x86NextFlagsLive, beq_false_of_ne hz, Bool.false_eq_true, ↓reduceIte] at hlive'
   | cmpRR lhs rhs =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
     exact ⟨_, rfl, ⟨hrel.regsEq, hrel.memEq, rfl, hrel.haltedEq,
@@ -1760,31 +2239,37 @@ theorem RefToNobleX86_step_eq
       fun _ => by rw [hrel.regsEq, refX86_and_self64]; exact refX86LogicFlags_eq_flagsOfTest _⟩⟩
   | incReg r =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq],
+      hrel.memEq, rfl, hrel.haltedEq, fun h => Bool.noConfusion h⟩⟩
   | setccAl cc =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
     have hfeq := hrel.flagsEq (hflagLive rfl)
     refine ⟨_, rfl, ⟨?_, hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
-    simp only [refX86WriteAl, hrel.regsEq, refX86EvalCc_eq hfeq cc, refX86_clearLow8_eq_shift, refX86_setcc_byte_eq]
+    simp only [refX86WriteAl, refUpdateReg_eq_noble, hrel.regsEq, refX86EvalCc_eq hfeq cc,
+      refX86_clearLow8_eq_shift, refX86_setcc_byte_eq]
   | movzxAl dst =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, hrel.regsEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | loadSpill dst disp8 =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq, hrel.memEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, refReadMem64Le_eq_noble, hrel.regsEq, hrel.memEq],
+      hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | storeSpill disp8 src =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨hrel.regsEq, by simp [hrel.regsEq, hrel.memEq], rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨hrel.regsEq, by simp [refWriteMem64Le_eq_noble, hrel.regsEq, hrel.memEq],
+      rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | loadMemIdx dst base idx =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨by simp [hrel.regsEq, hrel.memEq], hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨by simp [refUpdateReg_eq_noble, refReadMem64Le_eq_noble, hrel.regsEq, hrel.memEq],
+      hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | storeMemIdx base idx src =>
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
-    exact ⟨_, rfl, ⟨hrel.regsEq, by simp [hrel.regsEq, hrel.memEq], rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
+    exact ⟨_, rfl, ⟨hrel.regsEq, by simp [refWriteMem64Le_eq_noble, hrel.regsEq, hrel.memEq],
+      rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | jccRel32 cc rel32 =>
     have hfeq := hrel.flagsEq (hflagLive rfl)
     simp only [X86_64RegAllocSem.stepInst] at hstep
-    simp only [x86InstToRef, refX86Step, refX86EvalCc_eq hfeq cc]
+    simp only [x86InstToRef, refX86Step, refX86EvalCc_eq hfeq cc, refApplyRel32_eq_noble]
     split at hstep
     · rename_i hcond
       simp only [hcond, ↓reduceIte]
@@ -1799,7 +2284,7 @@ theorem RefToNobleX86_step_eq
       exact ⟨_, rfl, ⟨hrel.regsEq, hrel.memEq, rfl, hrel.haltedEq, hrel.flagsEq⟩⟩
   | jmpRel32 rel32 =>
     simp only [X86_64RegAllocSem.stepInst] at hstep
-    simp only [x86InstToRef, refX86Step]
+    simp only [x86InstToRef, refX86Step, refApplyRel32_eq_noble]
     cases happ : X86_64RegAllocSem.applyRel32 nextPc rel32 with
     | none => rw [happ] at hstep; cases hstep
     | some tgt =>
@@ -1809,6 +2294,86 @@ theorem RefToNobleX86_step_eq
     simp only [X86_64RegAllocSem.stepInst, Option.some.injEq] at hstep; subst hstep
     exact ⟨_, rfl, ⟨hrel.regsEq, hrel.memEq, rfl, rfl, hrel.flagsEq⟩⟩
 
+/-! ### Linked x86-64 Stack-Popping `RET` Correspondence (`X86_64RegAllocLinkedSem`) -/
+
+/-- Intel SDM architectural machine state for linked x86-64 functions with explicit return
+    continuation `retPc` populated by stack-popping `RET` from `[rsp]`. -/
+structure RefX86LinkedState where
+  regs   : X86_64RegAllocSem.RegFile
+  flags  : RefX86Rflags
+  mem    : BitVec 64 → UInt8
+  pc     : Nat
+  halted : Bool
+  retPc  : BitVec 64
+
+/-- Official Intel SDM Vol. 2B near `RET` (64-bit mode) step semantics:
+    1. Pops the 8-byte little-endian return address `retAddr := refReadMem64Le s.mem (s.regs .rsp)`.
+    2. Advances `RSP := RSP + 8`.
+    3. Transfers control to `retAddr` (`retPc := retAddr`, `halted := true` at callee exit boundary).
+    4. Leaves RFLAGS and memory untouched. -/
+def refX86LinkedRetStep (nextPc : Nat) (s : RefX86LinkedState) : RefX86LinkedState :=
+  let oldRsp := s.regs .rsp
+  let retAddr := refReadMem64Le s.mem oldRsp
+  { s with
+    regs   := refUpdateReg s.regs .rsp (oldRsp + 8#64)
+    pc     := nextPc
+    halted := true
+    retPc  := retAddr }
+
+/-- Architectural bisimulation relation between Intel SDM `RefX86LinkedState` and
+    `X86_64RegAllocLinkedSem.RALinkedState`. -/
+structure RefX86LinkedStateRel (s : RefX86LinkedState) (n : X86_64RegAllocLinkedSem.RALinkedState) : Prop where
+  regsEq   : s.regs = n.regs
+  memEq    : s.mem = n.mem
+  pcEq     : s.pc = n.pc
+  haltedEq : s.halted = n.halted
+  retPcEq  : s.retPc = n.retPc
+  flagsEq  : RefX86FlagsEq s.flags n.flags
+
+/-- **Linked x86-64 Stack-Popping `RET` Correspondence Theorem (`RefToNobleX86Linked_ret_step_eq`)**:
+    Proves that `X86_64RegAllocLinkedSem.stepRANonCall readable writable (.base .ret)` matches
+    official Intel SDM stack-popping `refX86LinkedRetStep` bit-for-bit across all registers
+    (including `rsp := rsp + 8#64`), popped 8-byte return address `retPc = [rsp]`, memory,
+    `pc`, `halted = true`, and preserved RFLAGS! -/
+theorem RefToNobleX86Linked_ret_step_eq
+    (readable writable : List NobleMemSem.MemRange)
+    (s : RefX86LinkedState) (st st' : X86_64RegAllocLinkedSem.RALinkedState) (nextPc : Nat)
+    (hrel : RefX86LinkedStateRel s st)
+    (hstep : X86_64RegAllocLinkedSem.stepRANonCall readable writable (.base .ret) st nextPc = some st') :
+    RefX86LinkedStateRel (refX86LinkedRetStep nextPc s) st' := by
+  simp only [X86_64RegAllocLinkedSem.stepRANonCall, Option.some.injEq] at hstep
+  subst hstep
+  exact { regsEq   := by simp [refX86LinkedRetStep, refUpdateReg_eq_noble, hrel.regsEq]
+          memEq    := hrel.memEq
+          pcEq     := rfl
+          haltedEq := rfl
+          retPcEq  := by simp [refX86LinkedRetStep, refReadMem64Le_eq_noble, hrel.regsEq, hrel.memEq]
+          flagsEq  := hrel.flagsEq }
+
+/-- Push-then-RET roundtrip over ANY arbitrary initial memory `mem0`:
+    writing `retAddr` to `[rsp0 - 8]` (as `CALL` pushes the return address) and executing
+    `refX86LinkedRetStep` recovers `retPc = retAddr` and restores `rsp = rsp0`! -/
+theorem refX86Linked_push_ret_roundtrip
+    (regs0 : X86_64RegAllocSem.RegFile) (flags0 : RefX86Rflags)
+    (mem0 : BitVec 64 → UInt8) (retAddr : BitVec 64) (nextPc : Nat) :
+    let rspCall := regs0 .rsp - 8#64
+    let sCall : RefX86LinkedState :=
+      { regs   := refUpdateReg regs0 .rsp rspCall
+        flags  := flags0
+        mem    := refWriteMem64Le mem0 rspCall retAddr
+        pc     := 0
+        halted := false
+        retPc  := 0#64 }
+    let sRet := refX86LinkedRetStep nextPc sCall
+    sRet.retPc = retAddr ∧ sRet.regs .rsp = regs0 .rsp ∧ sRet.halted = true := by
+  dsimp only [refX86LinkedRetStep, refUpdateReg]
+  have hrsp : (if X86_64RegAllocSem.Gpr.rsp == X86_64RegAllocSem.Gpr.rsp then regs0 .rsp - 8#64 else regs0 .rsp) =
+      regs0 .rsp - 8#64 := rfl
+  refine ⟨?_, ?_, rfl⟩
+  · rw [hrsp, refReadMem64Le_eq_noble, refWriteMem64Le_eq_noble]
+    exact X86_64RegAllocSem.readMem64Le_writeMem64Le_eq mem0 (regs0 .rsp - 8#64) retAddr
+  · simp [BitVec.sub_add_cancel]
+
 /-- **Intel/AMD64 Negative Control (`neg_x86_missing_32bit_zext_refutes_correspondence`)**:
     A buggy x86-64 `mov r32, imm32` semantics that preserves the upper 32 bits of the 64-bit GPR
     instead of zero-extending bits `[63:32]` diverges from Intel SDM on `rax = 0xdeadbeef00000000`,
@@ -1816,7 +2381,7 @@ theorem RefToNobleX86_step_eq
 def buggyX86WriteGpr32PreserveHi (regs : X86_64RegAllocSem.RegFile) (r : X86_64RegAllocSem.Gpr)
     (v32 : BitVec 32) : X86_64RegAllocSem.RegFile :=
   let v := (regs r &&& 0xffffffff00000000#64) ||| BitVec.zeroExtend 64 v32
-  X86_64RegAllocSem.updateReg regs r v
+  refUpdateReg regs r v
 
 theorem neg_x86_missing_32bit_zext_refutes_correspondence :
     let initRegs : X86_64RegAllocSem.RegFile := fun r =>
@@ -1832,21 +2397,28 @@ theorem neg_x86_missing_32bit_zext_refutes_correspondence :
 /-- **Unified Tri-ISA Reference Semantics Correspondence Summary Theorem
     (`isa_sail_asl_x86_all_correspondence_verified`)**:
     Exports the complete mechanized step-correspondence proof bundle across all three
-    T1 native ISAs (RISC-V Sail RV64IM, ARMv8-A ASL AArch64, Intel SDM / AMD64 x86-64)
-    together with all four constructive fail-closed negative controls. -/
+    T1 native ISAs (RISC-V Sail RV64IM, ARMv8-A ASL AArch64, Intel SDM / AMD64 x86-64 —
+    including linked x86-64 stack-popping `RET`, `INC` CF preservation, and shift-by-0
+    RFLAGS preservation) together with all four constructive fail-closed negative controls. -/
 theorem isa_sail_asl_x86_all_correspondence_verified :
     (∀ s st st' instr, SailRvStateRel s st → Riscv64InOrderSem.stepInstr st instr = some st' →
       SailRvStateRel (sailRvStep s (rvInstrToSail instr)) st') ∧
     (∀ s st st' instr, AslA64StateRel s st → Aarch64PureSem.stepInstrA64 st instr = some st' →
       AslA64StateRel (aslA64Step s (a64InstrToAsl instr)) st') ∧
-    (∀ s st st' inst nextPc, RefX86StateRel s st →
-      (x86InstReadsFlags inst = true → s.flagsClobbered = false) →
+    (∀ flagsLive s st st' inst nextPc, RefX86StateRel flagsLive s st →
+      (x86InstReadsFlags inst = true → flagsLive = true) →
       X86_64RegAllocSem.stepInst inst nextPc st = some st' →
-      ∃ s', refX86Step (x86InstToRef inst) nextPc s = some s' ∧ RefX86StateRel s' st') ∧
+      ∃ s', refX86Step (x86InstToRef inst) nextPc s = some s' ∧
+            RefX86StateRel (x86NextFlagsLive flagsLive inst s) s' st') ∧
+    (∀ readable writable s st st' nextPc, RefX86LinkedStateRel s st →
+      X86_64RegAllocLinkedSem.stepRANonCall readable writable (.base .ret) st nextPc = some st' →
+      RefX86LinkedStateRel (refX86LinkedRetStep nextPc s) st') ∧
     (∀ a b : BitVec 64,
       AslA64FlagsEq (aslAddWithCarry64 a (~~~b) true).2 (Aarch64PureSem.subFlags64 a b)) ∧
     (∀ a b : BitVec 64,
       RefX86FlagsEq (refX86SubFlags a b) (X86_64RegAllocSem.flagsOfSub a b)) ∧
+    (∀ prev a, (refX86IncFlags prev a).cf = prev.cf) ∧
+    (∀ prev op v cnt, cnt &&& 0x3F = 0 → refX86ShiftFlags prev op v cnt = prev) ∧
     (∀ v32 : BitVec 32, (0#32 ++ v32 : BitVec 64) = BitVec.zeroExtend 64 v32) ∧
     (let s0 : SailRvState := { xs := fun _ => 0#64, pc := 0#64, mem := fun _ => 0 }
      let sailNext := sailRvStep s0 (rvInstrToSail (.addi Riscv64InOrderSem.regZero Riscv64InOrderSem.regZero 1#12))
@@ -1867,8 +2439,11 @@ theorem isa_sail_asl_x86_all_correspondence_verified :
   ⟨SailToNobleRiscv_step_eq,
    AslToNobleA64_step_eq,
    RefToNobleX86_step_eq,
+   RefToNobleX86Linked_ret_step_eq,
    aslAddWithCarry_sub_flags_eq,
    refX86SubFlags_eq_flagsOfSub,
+   refX86_inc_preserves_cf,
+   refX86_shift_zero_preserves_flags,
    refX86_zeroExtend32_eq_concat,
    neg_rv64_buggy_x0_write_refutes_correspondence,
    neg_rv64_buggy_shift_mask_refutes_correspondence,
@@ -1883,15 +2458,27 @@ end IsaSailAslCorrespondence
 #print axioms IsaSailAslCorrespondence.SailToNobleRiscv_step_eq
 #print axioms IsaSailAslCorrespondence.neg_rv64_buggy_x0_write_refutes_correspondence
 #print axioms IsaSailAslCorrespondence.neg_rv64_buggy_shift_mask_refutes_correspondence
+#print axioms IsaSailAslCorrespondence.aslReadMem64Le_eq_noble
+#print axioms IsaSailAslCorrespondence.aslWriteMem64Le_eq_noble
 #print axioms IsaSailAslCorrespondence.aslAddWithCarry_sub_flags_eq
 #print axioms IsaSailAslCorrespondence.aslA64_stp_ldp_roundtrip
 #print axioms IsaSailAslCorrespondence.AslToNobleA64_step_eq
 #print axioms IsaSailAslCorrespondence.neg_a64_inverted_borrow_flag_refutes_correspondence
+#print axioms IsaSailAslCorrespondence.refUpdateReg_eq_noble
+#print axioms IsaSailAslCorrespondence.refReadMem64Le_eq_noble
+#print axioms IsaSailAslCorrespondence.refWriteMem64Le_eq_noble
+#print axioms IsaSailAslCorrespondence.refEvalAluOp_eq_noble
+#print axioms IsaSailAslCorrespondence.refApplyRel32_eq_noble
+#print axioms IsaSailAslCorrespondence.refX86_inc_preserves_cf
+#print axioms IsaSailAslCorrespondence.refX86_shift_zero_preserves_flags
+#print axioms IsaSailAslCorrespondence.refX86_alu_sub_flags_eq_subFlags
 #print axioms IsaSailAslCorrespondence.refX86_zeroExtend32_eq_concat
 #print axioms IsaSailAslCorrespondence.refX86SubFlags_eq_flagsOfSub
 #print axioms IsaSailAslCorrespondence.refX86LogicFlags_eq_flagsOfTest
 #print axioms IsaSailAslCorrespondence.refX86_shiftMask_eq_mod64
 #print axioms IsaSailAslCorrespondence.refX86_clearLow8_eq_shift
 #print axioms IsaSailAslCorrespondence.RefToNobleX86_step_eq
+#print axioms IsaSailAslCorrespondence.RefToNobleX86Linked_ret_step_eq
+#print axioms IsaSailAslCorrespondence.refX86Linked_push_ret_roundtrip
 #print axioms IsaSailAslCorrespondence.neg_x86_missing_32bit_zext_refutes_correspondence
 #print axioms IsaSailAslCorrespondence.isa_sail_asl_x86_all_correspondence_verified

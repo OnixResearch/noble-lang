@@ -137,7 +137,9 @@ private theorem rctProgramStackGrowth_map_relocate (off patLen replLen : Nat) (w
 
 private theorem straightLineWindow_zero_stackGrowth (ws : List CoreInsn)
     (hWin : isStraightLineWindow ws = true) :
-    rctProgramStackGrowth ws = 0 := by
+    rctProgramStackGrowth ws = 0 ∧
+    (∀ s : RtState, (execWindow ws s).regs .rsp = s.regs .rsp ∧ (execWindow ws s).stack = s.stack) := by
+  refine ⟨?_, fun s => straightLineWindow_preserves_rsp hWin⟩
   induction ws with
   | nil => rfl
   | cons x xs ih =>
@@ -215,7 +217,7 @@ theorem applyRule_cost_monotone (prog opt : List CoreInsn) (off : Nat) (rule : R
           rctProgramStackGrowth prog := by
         conv => rhs; rw [hSplit]
         simp only [rctProgramStackGrowth_append, rctProgramStackGrowth_map_relocate]
-        rw [straightLineWindow_zero_stackGrowth rule.replacement hCost.2.2]
+        rw [(straightLineWindow_zero_stackGrowth rule.replacement hCost.2.2).1]
         omega
       refine ⟨hLen, hBytes, hStack, ?_⟩
       simp only [resourceNonRegression, Bool.and_eq_true, decide_eq_true_eq]
@@ -258,13 +260,19 @@ theorem replayTrace_cost_monotone (prog opt : List CoreInsn) (trace : List Rewri
           fun hPage => Nat.le_trans hCore.2.1 hPage⟩
 
 /-- Theorem 1.3: All three named length-changing peephole rules in `NobleRewriteTrace` satisfy
-    `RctCostMonotoneRule` (shrinking instructions and bytes with zero stack growth). -/
-theorem named_rewrite_rules_cost_monotone (r tmp : Gpr) (k : UInt8) :
+    `RctCostMonotoneRule` (shrinking instructions and bytes with zero stack growth) for every
+    non-`.rsp` destination register `r ≠ .rsp`. -/
+theorem named_rewrite_rules_cost_monotone (r tmp : Gpr) (k : UInt8)
+    (hr : r ≠ .rsp := by decide) :
     RctCostMonotoneRule (ruleShiftOrToRol r tmp k) ∧
     RctCostMonotoneRule (ruleShiftByOneCompact r) ∧
     RctCostMonotoneRule (ruleAddZeroElim r) := by
-  refine ⟨⟨by simp [ruleShiftOrToRol], ?_, rfl⟩,
-          ⟨by simp [ruleShiftByOneCompact], by simp [ruleShiftByOneCompact, programByteLen, insnByteLen], rfl⟩,
+  have hRolWin : isStraightLineWindow (ruleShiftOrToRol r tmp k).replacement = true := by
+    simp [ruleShiftOrToRol, isStraightLineWindow, isStraightLinePure, hr]
+  have hShlWin : isStraightLineWindow (ruleShiftByOneCompact r).replacement = true := by
+    simp [ruleShiftByOneCompact, isStraightLineWindow, isStraightLinePure, hr]
+  refine ⟨⟨by simp [ruleShiftOrToRol], ?_, hRolWin⟩,
+          ⟨by simp [ruleShiftByOneCompact], by simp [ruleShiftByOneCompact, programByteLen, insnByteLen], hShlWin⟩,
           ⟨by simp [ruleAddZeroElim], by simp [ruleAddZeroElim, programByteLen, insnByteLen], rfl⟩⟩
   simp only [ruleShiftOrToRol, programByteLen, List.foldl, insnByteLen]
   split <;> omega
@@ -719,5 +727,22 @@ theorem neg_callee_stack_regression_refuted :
   have h0 := hT.1 0
   dsimp only at h0
   omega
+
+/-- Negative control 4 (`r[MONOOPT-REWRITE-01]`): A direct stack-pointer adjustment
+    `[.addImm .rsp (BitVec.ofInt 64 (-4096))]` is rejected fail-closed by `isStraightLineWindow`
+    (`= false`) and therefore cannot satisfy `RctCostMonotoneRule`. -/
+theorem neg_rsp_stack_alloc_rejected_straightLineWindow :
+    let badRule : RewriteRule :=
+      { name := "badRspSub"
+        pattern := [.movImm .rax 0#64]
+        replacement := [.addImm .rsp (BitVec.ofInt 64 (-4096))]
+        sideCond := {} }
+    isStraightLineWindow [.addImm .rsp (BitVec.ofInt 64 (-4096))] = false ∧
+    ¬ RctCostMonotoneRule badRule := by
+  dsimp only
+  refine ⟨rfl, ?_⟩
+  intro hCost
+  have hWin : isStraightLineWindow [.addImm .rsp (BitVec.ofInt 64 (-4096))] = true := hCost.2.2
+  cases hWin
 
 end NobleRewriteCtMonotonicity

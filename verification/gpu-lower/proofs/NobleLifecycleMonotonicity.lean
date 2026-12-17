@@ -119,12 +119,18 @@ structure LcTlbEntry where
   executable : Bool
   deriving DecidableEq, Repr
 
-/-- Multi-core W^X + TLB shootdown + EBR epoch system state for a tracked code slot. -/
+/-- Multi-core W^X + TLB shootdown + x86-TSO store-buffer + EBR epoch system state for a
+    tracked code slot.
+    - `memPte` is the coherent main-memory leaf PTE currently visible to all hardware PT walkers.
+    - `tsoPteBuf` models a pending PTE write sitting in the writer core's x86-TSO store buffer
+      that has NOT yet drained to coherent memory (`memPte`). -/
 structure LcWxSystemState where
   vaddr       : UInt64
   paddr       : UInt64
   gen         : Nat
   state       : LcWxState
+  memPte      : UInt64
+  tsoPteBuf   : Option UInt64
   globalEpoch : Nat
   retireEpoch : Nat
   numCores    : Nat
@@ -136,68 +142,115 @@ structure LcWxSystemState where
 def LcAllCoresShotDown (s : LcWxSystemState) : Prop :=
   ∀ c, c < s.numCores → s.retireEpoch ≤ s.coreEpoch c
 
-/-- Hardware TLB/epoch coherence invariant:
-    1. When `state = .revoked` or `.reclaimed`, `retireEpoch ≤ globalEpoch`.
-    2. For every core `c < numCores`, if `s.state = .revoked` and `s.retireEpoch ≤ s.coreEpoch c`,
+/-- Hardware TLB / x86-TSO store-buffer / epoch coherence invariant:
+    1. Both coherent `memPte` and any pending `tsoPteBuf` PTE strictly satisfy hardware W^X.
+    2. When `tsoPteBuf = none`, coherent `memPte` matches `s.state.toHardwarePte s.paddr`;
+       when `tsoPteBuf = some p`, the buffered store `p` matches `s.state.toHardwarePte s.paddr`.
+    3. When `state = .revoked` or `.reclaimed`, `retireEpoch ≤ globalEpoch`.
+    4. While a revocation PTE clear is still buffered in `tsoPteBuf`, NO core can have
+       acknowledged `retireEpoch` yet (`coreEpoch c < retireEpoch`).
+    5. When `state = .reclaimed`, `tsoPteBuf = none` (guard PTE is drained to coherent memory).
+    6. For every core `c < numCores`, if `s.state = .revoked` and `s.retireEpoch ≤ s.coreEpoch c`,
        then core `c` holds NO stale executable TLB entry for `(s.vaddr, s.gen)`.
-    3. When `s.state = .reclaimed`, NO core `c < numCores` holds ANY executable TLB entry for
+    7. When `s.state = .reclaimed`, NO core `c < numCores` holds ANY executable TLB entry for
        `(s.vaddr, s.gen)`. -/
 structure LcWxSystemInv (s : LcWxSystemState) : Prop where
-  retireLeGlobal : (s.state = .revoked ∨ s.state = .reclaimed) → s.retireEpoch ≤ s.globalEpoch
-  coreLeGlobal   : ∀ c, c < s.numCores → s.coreEpoch c ≤ s.globalEpoch
-  shootdownClear : ∀ c, c < s.numCores →
+  memPteWx                  : validWxLeafPte s.memPte
+  bufPteWx                  : ∀ p, s.tsoPteBuf = some p → validWxLeafPte p
+  memMatchesState           : s.tsoPteBuf = none → s.memPte = s.state.toHardwarePte s.paddr
+  bufMatchesState           : ∀ p, s.tsoPteBuf = some p → p = s.state.toHardwarePte s.paddr
+  retireLeGlobal            : (s.state = .revoked ∨ s.state = .reclaimed) → s.retireEpoch ≤ s.globalEpoch
+  coreLeGlobal              : ∀ c, c < s.numCores → s.coreEpoch c ≤ s.globalEpoch
+  bufPendingBeforeShootdown : s.state = .revoked → s.tsoPteBuf ≠ none →
+    ∀ c, c < s.numCores → s.coreEpoch c < s.retireEpoch
+  reclaimedDrained          : s.state = .reclaimed → s.tsoPteBuf = none
+  shootdownClear            : ∀ c, c < s.numCores →
     s.state = .revoked → s.retireEpoch ≤ s.coreEpoch c →
     ∀ e, s.coreTlb c = some e → e.vaddr = s.vaddr → e.gen = s.gen → e.executable = false
-  reclaimedClear : s.state = .reclaimed →
+  reclaimedClear            : s.state = .reclaimed →
     ∀ c, c < s.numCores →
     ∀ e, s.coreTlb c = some e → e.vaddr = s.vaddr → e.gen = s.gen → e.executable = false
 
-/-- Valid atomic multi-core W^X / TLB lifecycle transition. -/
+/-- Valid atomic multi-core W^X / TLB / x86-TSO store-buffer lifecycle transition. -/
 inductive LcWxStep : LcWxSystemState → LcWxSystemState → Prop where
-  /-- Seal RW+NX loaded code page into R+X (unflushed). -/
+  /-- Issue R+X PTE write into the x86-TSO store buffer (`rwNx -> rxUnflushed`). -/
   | sealRx (s : LcWxSystemState) :
       s.state = .rwNx →
-      LcWxStep s { s with state := .rxUnflushed }
-  /-- Complete I-cache/TLB pre-activation flush (`rxUnflushed -> rxReady`). -/
+      s.tsoPteBuf = none →
+      LcWxStep s { s with
+        state := .rxUnflushed
+        tsoPteBuf := some (mkRxPte s.paddr) }
+  /-- Drain a pending PTE store from the x86-TSO store buffer into coherent memory (`memPte`),
+      making the new PTE globally visible to all cores' hardware page-table walkers. -/
+  | tsoDrainStoreBuf (s : LcWxSystemState) (p : UInt64) :
+      s.tsoPteBuf = some p →
+      LcWxStep s { s with
+        memPte := p
+        tsoPteBuf := none }
+  /-- Complete I-cache/TLB pre-activation flush (`rxUnflushed -> rxReady`) once `mkRxPte` has
+      drained to coherent memory. -/
   | flushReady (s : LcWxSystemState) :
       s.state = .rxUnflushed →
+      s.tsoPteBuf = none →
       LcWxStep s { s with state := .rxReady }
   /-- Activate the sealed code page (`rxReady -> active`). -/
   | activate (s : LcWxSystemState) :
       s.state = .rxReady →
+      s.tsoPteBuf = none →
       LcWxStep s { s with state := .active }
-  /-- Revoke active code page (`active -> revoked`), clearing PTE to guard and advancing
-      global EBR epoch (`retireEpoch' = globalEpoch + 1`). -/
+  /-- Hardware page-table walk / concurrent TLB refill on core `c` from coherent memory `s.memPte`:
+      whenever `s.memPte` is present (`P=1`), core `c` caches `(vaddr, gen, executable := !NX)`
+      in `coreTlb c` — including concurrently during an undrained TSO revocation! -/
+  | tlbFill (s : LcWxSystemState) (c : Nat) :
+      c < s.numCores →
+      ptePresent s.memPte = true →
+      LcWxStep s { s with
+        coreTlb := fun k =>
+          if k == c then
+            some { vaddr := s.vaddr, gen := s.gen, executable := !pteNX s.memPte }
+          else
+            s.coreTlb k }
+  /-- Revoke active code page (`active -> revoked`), enqueueing `mkGuardPte` into the x86-TSO
+      store buffer (while coherent `memPte` STILL holds `mkRxPte` until `tsoDrainStoreBuf`!)
+      and advancing global EBR epoch (`retireEpoch' = globalEpoch + 1`). -/
   | revoke (s : LcWxSystemState) :
       s.state = .active →
+      s.tsoPteBuf = none →
       LcWxStep s { s with
         state := .revoked
+        tsoPteBuf := some mkGuardPte
         globalEpoch := s.globalEpoch + 1
         retireEpoch := s.globalEpoch + 1 }
-  /-- Core `c` executes cross-core `invlpg`/CR3 shootdown barrier under x86-TSO / ARMv8
-      release-acquire, advancing `coreEpoch c` to `s.globalEpoch` and purging any stale
-      TLB entry for `(s.vaddr, s.gen)`. -/
+  /-- Core `c` executes cross-core `invlpg`/CR3 shootdown barrier AFTER the revoking core's
+      x86-TSO store buffer has drained (`s.tsoPteBuf = none`, enforced by `LOCK`/`MFENCE` before
+      IPI dispatch), advancing `coreEpoch c` to `s.globalEpoch` and purging any stale TLB entry. -/
   | coreShootdown (s : LcWxSystemState) (c : Nat) :
       s.state = .revoked →
+      s.tsoPteBuf = none →
       c < s.numCores →
       LcWxStep s { s with
         coreEpoch := fun k => if k == c then s.globalEpoch else s.coreEpoch k
         coreTlb := fun k => if k == c then none else s.coreTlb k }
-  /-- Reclaim physical frame (`revoked -> reclaimed`), strictly gated on `LcAllCoresShotDown`. -/
+  /-- Reclaim physical frame (`revoked -> reclaimed`), strictly gated on drained guard PTE
+      and `LcAllCoresShotDown`. -/
   | reclaim (s : LcWxSystemState) :
       s.state = .revoked →
+      s.tsoPteBuf = none →
       LcAllCoresShotDown s →
       LcWxStep s { s with
         state := .reclaimed
         globalEpoch := s.globalEpoch + 1 }
-  /-- Re-initialize a reclaimed physical frame for a strictly higher generation `gen' > gen`. -/
+  /-- Re-initialize a reclaimed physical frame for a strictly higher generation `gen' > gen`,
+      enqueueing `mkRwNxPte newPaddr` into the x86-TSO store buffer. -/
   | startNextGen (s : LcWxSystemState) (newPaddr : UInt64) (newGen : Nat) :
       s.state = .reclaimed →
+      s.tsoPteBuf = none →
       s.gen < newGen →
       LcWxStep s { s with
         paddr := newPaddr
         gen := newGen
         state := .rwNx
+        tsoPteBuf := some (mkRwNxPte newPaddr)
         globalEpoch := s.globalEpoch + 1 }
 
 /-- Reflexive-transitive closure of `LcWxStep`. -/
@@ -234,25 +287,31 @@ theorem wx_step_monotone {s0 s1 : LcWxSystemState} (h : LcWxStep s0 s1) :
     LcWxLexLe s0 s1 ∧
     (s0.gen = s1.gen → s0.state.ord ≤ s1.state.ord) := by
   cases h with
-  | sealRx hs =>
+  | sealRx hs _ =>
       refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
               fun _ => by rw [hs]; simp [LcWxState.ord]⟩
-  | flushReady hs =>
-      refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
-              fun _ => by rw [hs]; simp [LcWxState.ord]⟩
-  | activate hs =>
-      refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
-              fun _ => by rw [hs]; simp [LcWxState.ord]⟩
-  | revoke hs =>
-      refine ⟨Nat.le_refl _, Nat.le_succ _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
-              fun _ => by rw [hs]; simp [LcWxState.ord]⟩
-  | coreShootdown c _ _ =>
+  | tsoDrainStoreBuf _ _ =>
       refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, Nat.le_refl _⟩,
               fun _ => Nat.le_refl _⟩
-  | reclaim hs _ =>
+  | flushReady hs _ =>
+      refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
+              fun _ => by rw [hs]; simp [LcWxState.ord]⟩
+  | activate hs _ =>
+      refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
+              fun _ => by rw [hs]; simp [LcWxState.ord]⟩
+  | tlbFill _ _ _ =>
+      refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, Nat.le_refl _⟩,
+              fun _ => Nat.le_refl _⟩
+  | revoke hs _ =>
       refine ⟨Nat.le_refl _, Nat.le_succ _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
               fun _ => by rw [hs]; simp [LcWxState.ord]⟩
-  | startNextGen _ newGen _ hlt =>
+  | coreShootdown _ _ _ _ =>
+      refine ⟨Nat.le_refl _, Nat.le_refl _, Or.inr ⟨rfl, Nat.le_refl _⟩,
+              fun _ => Nat.le_refl _⟩
+  | reclaim hs _ _ =>
+      refine ⟨Nat.le_refl _, Nat.le_succ _, Or.inr ⟨rfl, by rw [hs]; simp [LcWxState.ord]⟩,
+              fun _ => by rw [hs]; simp [LcWxState.ord]⟩
+  | startNextGen _ newGen _ _ hlt =>
       refine ⟨Nat.le_of_lt hlt, Nat.le_succ _, Or.inl hlt,
               fun heq => absurd heq (Nat.ne_of_lt hlt)⟩
 
@@ -284,30 +343,148 @@ theorem wx_lifecycle_no_backward_transition {s0 sk : LcWxSystemState}
     · exact hLt
     · omega
 
-/-- Theorem 1.3 (`r[MONOLIFE-WXTLB-01]`): `LcWxSystemInv` is preserved across every `LcWxStep`. -/
+/-- Theorem 1.3 (`r[MONOLIFE-WXTLB-01]`): `LcWxSystemInv` is preserved across every `LcWxStep`,
+    including concurrent hardware `tlbFill` refills and x86-TSO store-buffer drains. -/
 theorem wx_step_preserves_inv {s0 s1 : LcWxSystemState}
     (hInv : LcWxSystemInv s0) (hStep : LcWxStep s0 s1) :
     LcWxSystemInv s1 := by
   cases hStep with
-  | sealRx _ =>
-      refine ⟨(fun h => by rcases h with h | h <;> cases h), hInv.coreLeGlobal,
-              (fun _ _ h => by cases h), (fun h => by cases h)⟩
-  | flushReady _ =>
-      refine ⟨(fun h => by rcases h with h | h <;> cases h), hInv.coreLeGlobal,
-              (fun _ _ h => by cases h), (fun h => by cases h)⟩
-  | activate _ =>
-      refine ⟨(fun h => by rcases h with h | h <;> cases h), hInv.coreLeGlobal,
-              (fun _ _ h => by cases h), (fun h => by cases h)⟩
-  | revoke _ =>
-      refine ⟨fun _ => Nat.le_refl _,
-              fun c hc => Nat.le_trans (hInv.coreLeGlobal c hc) (Nat.le_succ _),
-              ?_, (fun h => by cases h)⟩
+  | sealRx _ _ =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := fun p hp => by cases hp; exact validWxLeafPte_mkRxPte _
+        memMatchesState := fun h => by cases h
+        bufMatchesState := fun p hp => by cases hp; rfl
+        retireLeGlobal := fun h => by rcases h with h | h <;> cases h
+        coreLeGlobal := hInv.coreLeGlobal
+        bufPendingBeforeShootdown := fun h => by cases h
+        reclaimedDrained := fun h => by cases h
+        shootdownClear := fun _ _ h => by cases h
+        reclaimedClear := fun h => by cases h
+      }
+  | tsoDrainStoreBuf p hBuf =>
+      refine {
+        memPteWx := hInv.bufPteWx p hBuf
+        bufPteWx := fun _ h => by cases h
+        memMatchesState := fun _ => hInv.bufMatchesState p hBuf
+        bufMatchesState := fun _ h => by cases h
+        retireLeGlobal := hInv.retireLeGlobal
+        coreLeGlobal := hInv.coreLeGlobal
+        bufPendingBeforeShootdown := fun _ hne => absurd rfl hne
+        reclaimedDrained := fun _ => rfl
+        shootdownClear := hInv.shootdownClear
+        reclaimedClear := hInv.reclaimedClear
+      }
+  | flushReady hs hBuf =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := hInv.bufPteWx
+        memMatchesState := fun _ => by
+          have hm := hInv.memMatchesState hBuf
+          rw [hs] at hm
+          exact hm
+        bufMatchesState := fun p hp => by rw [hBuf] at hp; cases hp
+        retireLeGlobal := fun h => by rcases h with h | h <;> cases h
+        coreLeGlobal := hInv.coreLeGlobal
+        bufPendingBeforeShootdown := fun h => by cases h
+        reclaimedDrained := fun h => by cases h
+        shootdownClear := fun _ _ h => by cases h
+        reclaimedClear := fun h => by cases h
+      }
+  | activate hs hBuf =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := hInv.bufPteWx
+        memMatchesState := fun _ => by
+          have hm := hInv.memMatchesState hBuf
+          rw [hs] at hm
+          exact hm
+        bufMatchesState := fun p hp => by rw [hBuf] at hp; cases hp
+        retireLeGlobal := fun h => by rcases h with h | h <;> cases h
+        coreLeGlobal := hInv.coreLeGlobal
+        bufPendingBeforeShootdown := fun h => by cases h
+        reclaimedDrained := fun h => by cases h
+        shootdownClear := fun _ _ h => by cases h
+        reclaimedClear := fun h => by cases h
+      }
+  | tlbFill c hc hPres =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := hInv.bufPteWx
+        memMatchesState := hInv.memMatchesState
+        bufMatchesState := hInv.bufMatchesState
+        retireLeGlobal := hInv.retireLeGlobal
+        coreLeGlobal := hInv.coreLeGlobal
+        bufPendingBeforeShootdown := hInv.bufPendingBeforeShootdown
+        reclaimedDrained := hInv.reclaimedDrained
+        shootdownClear := ?_
+        reclaimedClear := ?_
+      }
+      · intro k hk hRev hGe e hTlb hv hg
+        dsimp only at hTlb
+        by_cases hkc : (k == c) = true
+        · have hEq : k = c := eq_of_beq hkc
+          subst hEq
+          dsimp only at hGe
+          have hDrained : s0.tsoPteBuf = none := by
+            cases hB : s0.tsoPteBuf with
+            | none => rfl
+            | some p =>
+                have hLt := hInv.bufPendingBeforeShootdown hRev (by simp [hB]) k hk
+                omega
+          have hMemGuard : s0.memPte = mkGuardPte := by
+            have hm := hInv.memMatchesState hDrained
+            rw [hRev] at hm
+            exact hm
+          rw [hMemGuard] at hPres
+          have hGuardNotPres : ptePresent mkGuardPte = false := by decide
+          rw [hGuardNotPres] at hPres
+          cases hPres
+        · simp only [hkc, Bool.false_eq_true, ↓reduceIte] at hTlb
+          exact hInv.shootdownClear k hk hRev hGe e hTlb hv hg
+      · intro hRec k hk e hTlb hv hg
+        have hDrained : s0.tsoPteBuf = none := hInv.reclaimedDrained hRec
+        have hMemGuard : s0.memPte = mkGuardPte := by
+          have hm := hInv.memMatchesState hDrained
+          rw [hRec] at hm
+          exact hm
+        rw [hMemGuard] at hPres
+        have hGuardNotPres : ptePresent mkGuardPte = false := by decide
+        rw [hGuardNotPres] at hPres
+        cases hPres
+  | revoke _ _ =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := fun p hp => by cases hp; exact validWxLeafPte_mkGuardPte
+        memMatchesState := fun h => by cases h
+        bufMatchesState := fun p hp => by cases hp; rfl
+        retireLeGlobal := fun _ => Nat.le_refl _
+        coreLeGlobal := fun c hc => Nat.le_trans (hInv.coreLeGlobal c hc) (Nat.le_succ _)
+        bufPendingBeforeShootdown := fun _ _ c hc => by
+          dsimp only
+          have hCoreLe := hInv.coreLeGlobal c hc
+          omega
+        reclaimedDrained := fun h => by cases h
+        shootdownClear := ?_
+        reclaimedClear := fun h => by cases h
+      }
       intro c hc _ hGe
       dsimp only at hGe
       have hCoreLe := hInv.coreLeGlobal c hc
       omega
-  | coreShootdown c hs _ =>
-      refine ⟨fun _ => hInv.retireLeGlobal (Or.inl hs), ?_, ?_, (fun h => by dsimp only at h; rw [hs] at h; cases h)⟩
+  | coreShootdown c hs hBuf _ =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := hInv.bufPteWx
+        memMatchesState := hInv.memMatchesState
+        bufMatchesState := hInv.bufMatchesState
+        retireLeGlobal := fun _ => hInv.retireLeGlobal (Or.inl hs)
+        coreLeGlobal := ?_
+        bufPendingBeforeShootdown := fun _ hne => absurd hBuf hne
+        reclaimedDrained := fun h => by dsimp only at h; rw [hs] at h; cases h
+        shootdownClear := ?_
+        reclaimedClear := fun h => by dsimp only at h; rw [hs] at h; cases h
+      }
       · intro k hk
         dsimp only
         split
@@ -319,20 +496,42 @@ theorem wx_step_preserves_inv {s0 s1 : LcWxSystemState}
         · simp [hkc] at hTlb
         · simp only [hkc, Bool.false_eq_true, ↓reduceIte] at hGe hTlb
           exact hInv.shootdownClear k hk hs hGe e hTlb hv hg
-  | reclaim hs hAll =>
-      refine ⟨fun _ => Nat.le_trans (hInv.retireLeGlobal (Or.inl hs)) (Nat.le_succ _),
-              fun c hc => Nat.le_trans (hInv.coreLeGlobal c hc) (Nat.le_succ _),
-              (fun _ _ h => by cases h), ?_⟩
+  | reclaim hs hBuf hAll =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := hInv.bufPteWx
+        memMatchesState := fun _ => by
+          have hm := hInv.memMatchesState hBuf
+          rw [hs] at hm
+          exact hm
+        bufMatchesState := fun p hp => by rw [hBuf] at hp; cases hp
+        retireLeGlobal := fun _ => Nat.le_trans (hInv.retireLeGlobal (Or.inl hs)) (Nat.le_succ _)
+        coreLeGlobal := fun c hc => Nat.le_trans (hInv.coreLeGlobal c hc) (Nat.le_succ _)
+        bufPendingBeforeShootdown := fun h => by cases h
+        reclaimedDrained := fun _ => hBuf
+        shootdownClear := fun _ _ h => by cases h
+        reclaimedClear := ?_
+      }
       intro _ c hc e hTlb hv hg
       exact hInv.shootdownClear c hc hs (hAll c hc) e hTlb hv hg
-  | startNextGen _ _ _ _ =>
-      refine ⟨(fun h => by rcases h with h | h <;> cases h),
-              fun c hc => Nat.le_trans (hInv.coreLeGlobal c hc) (Nat.le_succ _),
-              (fun _ _ h => by cases h), (fun h => by cases h)⟩
+  | startNextGen newPaddr _ _ _ _ =>
+      refine {
+        memPteWx := hInv.memPteWx
+        bufPteWx := fun p hp => by cases hp; exact validWxLeafPte_mkRwNxPte newPaddr
+        memMatchesState := fun h => by cases h
+        bufMatchesState := fun p hp => by cases hp; rfl
+        retireLeGlobal := fun h => by rcases h with h | h <;> cases h
+        coreLeGlobal := fun c hc => Nat.le_trans (hInv.coreLeGlobal c hc) (Nat.le_succ _)
+        bufPendingBeforeShootdown := fun h => by cases h
+        reclaimedDrained := fun h => by cases h
+        shootdownClear := fun _ _ h => by cases h
+        reclaimedClear := fun h => by cases h
+      }
 
 /-- Theorem 1.4 (`r[MONOLIFE-WXTLB-01]`): Cross-core shootdown eliminates all stale executable
-    TLB entries before reclamation, and `LcWxTrace` preserves `LcWxSystemInv` and strict hardware
-    W^X across arbitrary multi-core traces. -/
+    TLB entries before reclamation even under concurrent hardware `tlbFill` refills and x86-TSO
+    store-buffer delays, and `LcWxTrace` preserves `LcWxSystemInv` and strict hardware W^X
+    across arbitrary multi-core traces. -/
 theorem wx_shootdown_eliminates_stale_tlb_exec {s0 sk : LcWxSystemState}
     (hInv0 : LcWxSystemInv s0) (hTrace : LcWxTrace s0 sk) :
     LcWxSystemInv sk ∧
@@ -346,6 +545,95 @@ theorem wx_shootdown_eliminates_stale_tlb_exec {s0 sk : LcWxSystemState}
     | refl _ => exact hInv0
     | step hStep _ ih => exact ih (wx_step_preserves_inv hInv0 hStep)
   exact ⟨hInvK, wx_state_pte_always_strict_wx sk.paddr sk.state, hInvK.reclaimedClear⟩
+
+/-- Non-vacuity positive witness (`r[MONOLIFE-WXTLB-01]`): Complete 2-core lifecycle trace
+    exercising `sealRx` → `tsoDrainStoreBuf` → `flushReady` → `activate` → `tlbFill 0` →
+    `tlbFill 1` (populating LIVE executable TLB entries on both cores!) → `revoke` (buffering
+    `mkGuardPte` in x86-TSO store buffer) → concurrent `tlbFill 1` during TSO delay →
+    `tsoDrainStoreBuf` → `coreShootdown 0` → `coreShootdown 1` → `reclaim`. -/
+theorem wx_tso_tlbfill_shootdown_reclaim_witness :
+    ∃ s0 sActiveFilled sReclaimed : LcWxSystemState,
+      LcWxSystemInv s0 ∧
+      LcWxTrace s0 sActiveFilled ∧
+      sActiveFilled.state = .active ∧
+      sActiveFilled.coreTlb 0 = some { vaddr := 0x00200000, gen := 1, executable := true } ∧
+      sActiveFilled.coreTlb 1 = some { vaddr := 0x00200000, gen := 1, executable := true } ∧
+      LcWxTrace sActiveFilled sReclaimed ∧
+      sReclaimed.state = .reclaimed ∧
+      sReclaimed.memPte = mkGuardPte ∧
+      sReclaimed.tsoPteBuf = none ∧
+      LcWxSystemInv sReclaimed := by
+  let s0 : LcWxSystemState :=
+    { vaddr := 0x00200000, paddr := 0x00200000, gen := 1, state := .rwNx
+      memPte := mkRwNxPte 0x00200000, tsoPteBuf := none
+      globalEpoch := 0, retireEpoch := 0, numCores := 2
+      coreEpoch := fun _ => 0, coreTlb := fun _ => none }
+  let s1 := { s0 with state := .rxUnflushed, tsoPteBuf := some (mkRxPte 0x00200000) }
+  let s2 := { s1 with memPte := mkRxPte 0x00200000, tsoPteBuf := none }
+  let s3 := { s2 with state := .rxReady }
+  let s4 := { s3 with state := .active }
+  let s5 := { s4 with
+    coreTlb := fun k =>
+      if k == 0 then some { vaddr := s4.vaddr, gen := s4.gen, executable := !pteNX s4.memPte }
+      else s4.coreTlb k }
+  let s6 := { s5 with
+    coreTlb := fun k =>
+      if k == 1 then some { vaddr := s5.vaddr, gen := s5.gen, executable := !pteNX s5.memPte }
+      else s5.coreTlb k }
+  let s7 := { s6 with state := .revoked, tsoPteBuf := some mkGuardPte, globalEpoch := 1, retireEpoch := 1 }
+  let s8 := { s7 with
+    coreTlb := fun k =>
+      if k == 1 then some { vaddr := s7.vaddr, gen := s7.gen, executable := !pteNX s7.memPte }
+      else s7.coreTlb k }
+  let s9 := { s8 with memPte := mkGuardPte, tsoPteBuf := none }
+  let s10 := { s9 with
+    coreEpoch := fun k => if k == 0 then s9.globalEpoch else s9.coreEpoch k
+    coreTlb := fun k => if k == 0 then none else s9.coreTlb k }
+  let s11 := { s10 with
+    coreEpoch := fun k => if k == 1 then s10.globalEpoch else s10.coreEpoch k
+    coreTlb := fun k => if k == 1 then none else s10.coreTlb k }
+  let s12 := { s11 with state := .reclaimed, globalEpoch := 2 }
+  have hInv0 : LcWxSystemInv s0 :=
+    { memPteWx := validWxLeafPte_mkRwNxPte 0x00200000
+      bufPteWx := fun _ h => by cases h
+      memMatchesState := fun _ => rfl
+      bufMatchesState := fun _ h => by cases h
+      retireLeGlobal := fun h => by rcases h with h | h <;> cases h
+      coreLeGlobal := fun _ _ => Nat.le_refl 0
+      bufPendingBeforeShootdown := fun h => by cases h
+      reclaimedDrained := fun h => by cases h
+      shootdownClear := fun _ _ h => by cases h
+      reclaimedClear := fun h => by cases h }
+  have hPresRx : ptePresent (mkRxPte 0x00200000) = true := by decide
+  have hTraceA : LcWxTrace s0 s6 :=
+    .step (.sealRx s0 rfl rfl)
+    (.step (.tsoDrainStoreBuf s1 (mkRxPte 0x00200000) rfl)
+    (.step (.flushReady s2 rfl rfl)
+    (.step (.activate s3 rfl rfl)
+    (.step (.tlbFill s4 0 (by decide) hPresRx)
+    (.step (.tlbFill s5 1 (by decide) hPresRx)
+    (.refl s6))))))
+  have hAll11 : LcAllCoresShotDown s11 := by
+    intro c hc
+    match c with
+    | 0 => exact Nat.le_refl 1
+    | 1 => exact Nat.le_refl 1
+    | n + 2 =>
+        dsimp only [s11, s10, s9, s8, s7, s6, s5, s4, s3, s2, s1, s0] at hc
+        omega
+  have hTraceB : LcWxTrace s6 s12 :=
+    .step (.revoke s6 rfl rfl)
+    (.step (.tlbFill s7 1 (by decide) hPresRx)
+    (.step (.tsoDrainStoreBuf s8 mkGuardPte rfl)
+    (.step (.coreShootdown s9 0 rfl rfl (by decide))
+    (.step (.coreShootdown s10 1 rfl rfl (by decide))
+    (.step (.reclaim s11 rfl rfl hAll11)
+    (.refl s12))))))
+  have hInv6 : LcWxSystemInv s6 := (wx_shootdown_eliminates_stale_tlb_exec hInv0 hTraceA).1
+  have hInv12 : LcWxSystemInv s12 := (wx_shootdown_eliminates_stale_tlb_exec hInv6 hTraceB).1
+  refine ⟨s0, s6, s12, hInv0, hTraceA, rfl, ?_, ?_, hTraceB, rfl, rfl, rfl, hInv12⟩
+  · decide
+  · decide
 
 /-! ============================================================================
     SECTION 2: Replay-Log Prefix Monotonicity & Durable Nonce/Key-Epoch Laws
@@ -719,6 +1007,8 @@ theorem neg_wx_reclaim_without_shootdown_stale_exec :
         paddr := 0x00200000
         gen := 1
         state := .revoked
+        memPte := mkGuardPte
+        tsoPteBuf := none
         globalEpoch := 5
         retireEpoch := 5
         numCores := 2
@@ -736,6 +1026,59 @@ theorem neg_wx_reclaim_without_shootdown_stale_exec :
     have hClear := hInv.reclaimedClear rfl 1 (by decide)
       { vaddr := 0x00200000, gen := 1, executable := true } rfl rfl rfl
     cases hClear
+
+/-- Negative control 3b (`r[MONOLIFE-WXTLB-01]`): Constructive x86-TSO counterexample showing
+    WHY draining `tsoPteBuf` BEFORE `coreShootdown` is mandatory: if core 1 prematurely marks
+    `coreEpoch 1 := 5` and flushes its TLB while `mkGuardPte` is still buffered in `tsoPteBuf`
+    (so coherent `memPte` is still `mkRxPte`), a concurrent hardware `tlbFill 1` immediately
+    reloads a stale `executable = true` TLB entry, violating `LcWxSystemInv`! -/
+theorem neg_wx_shootdown_before_tso_drain_stale_refill :
+    let sPrematureShootdown : LcWxSystemState :=
+      { vaddr := 0x00200000
+        paddr := 0x00200000
+        gen := 1
+        state := .revoked
+        memPte := mkRxPte 0x00200000
+        tsoPteBuf := some mkGuardPte
+        globalEpoch := 5
+        retireEpoch := 5
+        numCores := 2
+        coreEpoch := fun _ => 5
+        coreTlb := fun _ => none }
+    ∃ sRefilled : LcWxSystemState,
+      LcWxStep sPrematureShootdown sRefilled ∧
+      sRefilled.coreTlb 1 = some { vaddr := 0x00200000, gen := 1, executable := true } ∧
+      ¬ LcWxSystemInv sRefilled := by
+  dsimp only
+  let sPrematureShootdown : LcWxSystemState :=
+    { vaddr := 0x00200000
+      paddr := 0x00200000
+      gen := 1
+      state := .revoked
+      memPte := mkRxPte 0x00200000
+      tsoPteBuf := some mkGuardPte
+      globalEpoch := 5
+      retireEpoch := 5
+      numCores := 2
+      coreEpoch := fun _ => 5
+      coreTlb := fun _ => none }
+  let sRefilled : LcWxSystemState :=
+    { sPrematureShootdown with
+      coreTlb := fun k =>
+        if k == 1 then
+          some { vaddr := sPrematureShootdown.vaddr
+                 gen := sPrematureShootdown.gen
+                 executable := !pteNX sPrematureShootdown.memPte }
+        else sPrematureShootdown.coreTlb k }
+  have hStep : LcWxStep sPrematureShootdown sRefilled :=
+    .tlbFill sPrematureShootdown 1 (by decide) (by decide)
+  have hTlb1 : sRefilled.coreTlb 1 = some { vaddr := 0x00200000, gen := 1, executable := true } := by
+    decide
+  refine ⟨sRefilled, hStep, hTlb1, ?_⟩
+  intro hInv
+  have hClear := hInv.shootdownClear 1 (by decide) rfl (Nat.le_refl 5)
+    { vaddr := 0x00200000, gen := 1, executable := true } hTlb1 rfl rfl
+  cases hClear
 
 /-- Negative control 4: Truncating a replay log breaks prefix monotonicity. -/
 theorem neg_replay_log_truncation_not_prefix :

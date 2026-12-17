@@ -2183,6 +2183,906 @@ theorem vcGenAuto_nested2D_writesOnly
       exact hInvIn e rfl rfl rfl
 
 /-! ============================================================================
+    SECTION 5B: Postcondition-Parameterized Multi-Pass & Memory-Accessing
+                Nested-2D VCGen Combinators (`vcGenAuto_twoPass_spec`,
+                `vcGenAuto_nested2D_spec`)
+    ============================================================================ -/
+
+/-- Conjunction distribution of `wpStmt` over any pure loop-free statement `s`. -/
+theorem vcGenLiftPureNoLoop_wp_conj {a : Call} {keep : List Nat} :
+    ∀ (s : SWBreakStmt) (Q1 Q2 B : StatePred) (e : SEnv) (mw : World) (g : Gh),
+      vcGenIsPureNoLoop keep s = true →
+      wpStmt a (vcGenLiftPureNoLoop s) Q1 B e mw g →
+      wpStmt a (vcGenLiftPureNoLoop s) Q2 B e mw g →
+      wpStmt a (vcGenLiftPureNoLoop s) (fun e1 m1 g1 => Q1 e1 m1 g1 ∧ Q2 e1 m1 g1) B e mw g
+  | .nop, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .setConst _ _, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .copy _ _, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .binOp _ _ _ _, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .ifNz _ t eBr, Q1, Q2, B, e, mw, g, h, h1, h2 => by
+    simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at h
+    exact ⟨fun hc => vcGenLiftPureNoLoop_wp_conj t Q1 Q2 B e mw g h.1 (h1.1 hc) (h2.1 hc),
+           fun hc => vcGenLiftPureNoLoop_wp_conj eBr Q1 Q2 B e mw g h.2 (h1.2 hc) (h2.2 hc)⟩
+  | .pair s1 s2, Q1, Q2, B, e, mw, g, h, h1, h2 => by
+    simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at h
+    have hComb := vcGenLiftPureNoLoop_wp_conj s1
+      (wpStmt a (vcGenLiftPureNoLoop s2) Q1 B)
+      (wpStmt a (vcGenLiftPureNoLoop s2) Q2 B)
+      B e mw g h.1 h1 h2
+    -- Apply mono on s1 to turn the conjoined continuation into wpStmt of s2 on the conjoined Q
+    have hMono : ∀ (s : SWBreakStmt) (P1 P2 B : StatePred),
+        vcGenIsPureNoLoop keep s = true →
+        (∀ e' m' g', P1 e' m' g' → P2 e' m' g') →
+        ∀ e' m' g', wpStmt a (vcGenLiftPureNoLoop s) P1 B e' m' g' →
+          wpStmt a (vcGenLiftPureNoLoop s) P2 B e' m' g' := by
+      intro s
+      induction s with
+      | nop => intro P1 P2 B _ hImp e' m' g' hp; exact hImp _ _ _ hp
+      | setConst d v => intro P1 P2 B _ hImp e' m' g' hp; exact hImp _ _ _ hp
+      | copy d src => intro P1 P2 B _ hImp e' m' g' hp; exact hImp _ _ _ hp
+      | binOp op d x y => intro P1 P2 B _ hImp e' m' g' hp; exact hImp _ _ _ hp
+      | ifNz c t eBr iht ihe =>
+        intro P1 P2 B hs hImp e' m' g' hp
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hs
+        exact ⟨fun hc => iht P1 P2 B hs.1 hImp e' m' g' (hp.1 hc),
+               fun hc => ihe P1 P2 B hs.2 hImp e' m' g' (hp.2 hc)⟩
+      | pair u1 u2 ih1 ih2 =>
+        intro P1 P2 B hs hImp e' m' g' hp
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hs
+        exact ih1 _ _ B hs.1 (fun e'' m'' g'' h' => ih2 P1 P2 B hs.2 hImp e'' m'' g'' h') e' m' g' hp
+      | load _ _ _ _ _ | loadBE _ _ _ _ _ | store _ _ _ _ _ | storeBE _ _ _ _ _
+      | call _ _ _ _ | callSW _ _ _ _ | forLoop _ _ _ | breakIf _ =>
+        intro _ _ _ hs; simp [vcGenIsPureNoLoop] at hs
+    exact hMono s1 _ _ B h.1
+      (fun e' m' g' ⟨ha, hb⟩ => vcGenLiftPureNoLoop_wp_conj s2 Q1 Q2 B e' m' g' h.2 ha hb)
+      e mw g hComb
+  | .load _ _ _ _ _, _, _, _, _, _, _, h, _, _ | .loadBE _ _ _ _ _, _, _, _, _, _, _, h, _, _
+  | .store _ _ _ _ _, _, _, _, _, _, _, h, _, _ | .storeBE _ _ _ _ _, _, _, _, _, _, _, h, _, _
+  | .call _ _ _ _, _, _, _, _, _, _, h, _, _ | .callSW _ _ _ _, _, _, _, _, _, _, h, _, _
+  | .forLoop _ _ _, _, _, _, _, _, _, h, _, _ | .breakIf _, _, _, _, _, _, _, h, _, _ => by
+    simp [vcGenIsPureNoLoop] at h
+
+/-- Monotonicity of `wpStmt` over a right-associated pure statement list. -/
+theorem vcGenFoldRightPure_wp_mono {a : Call} {keep : List Nat} :
+    ∀ (ss : List SWBreakStmt) (P1 P2 B : StatePred),
+      vcGenAllPureNoLoop keep ss = true →
+      (∀ e m g, P1 e m g → P2 e m g) →
+      ∀ e m g, wpStmt a (vcGenFoldRightPure ss .nop) P1 B e m g →
+        wpStmt a (vcGenFoldRightPure ss .nop) P2 B e m g
+  | [], _, _, _, _, hImp, e, m, g, h => hImp e m g h
+  | s :: ss, P1, P2, B, h, hImp, e, m, g, hp => by
+    simp only [vcGenAllPureNoLoop, Bool.and_eq_true] at h
+    simp only [vcGenFoldRightPure, wpStmt] at hp ⊢
+    have hMono : ∀ (u : SWBreakStmt) (Q1 Q2 : StatePred),
+        vcGenIsPureNoLoop keep u = true →
+        (∀ e' m' g', Q1 e' m' g' → Q2 e' m' g') →
+        ∀ e' m' g', wpStmt a (vcGenLiftPureNoLoop u) Q1 B e' m' g' →
+          wpStmt a (vcGenLiftPureNoLoop u) Q2 B e' m' g' := by
+      intro u
+      induction u with
+      | nop => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | setConst _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | copy _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | binOp _ _ _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | ifNz _ t eBr iht ihe =>
+        intro Q1 Q2 hu hI e' m' g' hp'
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ⟨fun hc => iht Q1 Q2 hu.1 hI e' m' g' (hp'.1 hc),
+               fun hc => ihe Q1 Q2 hu.2 hI e' m' g' (hp'.2 hc)⟩
+      | pair u1 u2 ih1 ih2 =>
+        intro Q1 Q2 hu hI e' m' g' hp'
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ih1 _ _ hu.1 (fun e'' m'' g'' h' => ih2 Q1 Q2 hu.2 hI e'' m'' g'' h') e' m' g' hp'
+      | load _ _ _ _ _ | loadBE _ _ _ _ _ | store _ _ _ _ _ | storeBE _ _ _ _ _
+      | call _ _ _ _ | callSW _ _ _ _ | forLoop _ _ _ | breakIf _ =>
+        intro _ _ hu; simp [vcGenIsPureNoLoop] at hu
+    exact hMono s _ _ h.1
+      (fun e' m' g' h' => vcGenFoldRightPure_wp_mono ss P1 P2 B h.2 hImp e' m' g' h')
+      e m g hp
+
+/-- Combine a pure-list `wpStmt` establishing `P` with any continuation `tail` whose `wpStmt`
+    needs both `P` and preserved `keep` slots. -/
+theorem vcGenFoldRightPure_wp_with_pred {a : Call} {keep : List Nat} :
+    ∀ (ss : List SWBreakStmt) (tail : AnnStmt) (P Q B : StatePred)
+      (e : SEnv) (mw : World) (g : Gh),
+      vcGenAllPureNoLoop keep ss = true →
+      wpStmt a (vcGenFoldRightPure ss .nop) P B e mw g →
+      (∀ e1, (∀ r, r ∈ keep → e1 r = e r) → P e1 mw g → wpStmt a tail Q B e1 mw g) →
+      wpStmt a (vcGenFoldRightPure ss tail) Q B e mw g
+  | [], _, _, _, _, e, _, _, _, hP, hTail => hTail e (fun _ _ => rfl) hP
+  | s :: ss, tail, P, Q, B, e, mw, g, h, hP, hTail => by
+    simp only [vcGenAllPureNoLoop, Bool.and_eq_true] at h
+    simp only [vcGenFoldRightPure, wpStmt] at hP ⊢
+    have hKeep : wpStmt a (vcGenLiftPureNoLoop s) (fun e1 m1 g1 =>
+        (∀ r, r ∈ keep → e1 r = e r) ∧ m1 = mw ∧ g1 = g) B e mw g :=
+      vcGenLiftPureNoLoop_wp s _ B e mw g h.1 (fun e1 he1 => ⟨he1, rfl, rfl⟩)
+    have hBoth := vcGenLiftPureNoLoop_wp_conj s _ _ B e mw g h.1 hKeep hP
+    have hStep : ∀ (u : SWBreakStmt) (Q1 Q2 : StatePred),
+        vcGenIsPureNoLoop keep u = true →
+        (∀ e' m' g', Q1 e' m' g' → Q2 e' m' g') →
+        ∀ e' m' g', wpStmt a (vcGenLiftPureNoLoop u) Q1 B e' m' g' →
+          wpStmt a (vcGenLiftPureNoLoop u) Q2 B e' m' g' := by
+      intro u
+      induction u with
+      | nop => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | setConst _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | copy _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | binOp _ _ _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | ifNz _ t eBr iht ihe =>
+        intro Q1 Q2 hu hI e' m' g' hp'
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ⟨fun hc => iht Q1 Q2 hu.1 hI e' m' g' (hp'.1 hc),
+               fun hc => ihe Q1 Q2 hu.2 hI e' m' g' (hp'.2 hc)⟩
+      | pair u1 u2 ih1 ih2 =>
+        intro Q1 Q2 hu hI e' m' g' hp'
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ih1 _ _ hu.1 (fun e'' m'' g'' h' => ih2 Q1 Q2 hu.2 hI e'' m'' g'' h') e' m' g' hp'
+      | load _ _ _ _ _ | loadBE _ _ _ _ _ | store _ _ _ _ _ | storeBE _ _ _ _ _
+      | call _ _ _ _ | callSW _ _ _ _ | forLoop _ _ _ | breakIf _ =>
+        intro _ _ hu; simp [vcGenIsPureNoLoop] at hu
+    exact hStep s _ _ h.1
+      (fun e1 m1 g1 ⟨⟨he1, hm1, hg1⟩, hP1⟩ => by
+        rcases hm1 with rfl
+        rcases hg1 with rfl
+        exact vcGenFoldRightPure_wp_with_pred ss tail P Q B e1 m1 g1 h.2 hP1
+          (fun e2 he2 hP2 => hTail e2 (fun r hr => (he2 r hr).trans (he1 r hr)) hP2))
+      e mw g hBoth
+
+/-- Nested-statement analogue of `vcGenLiftPureNoLoop_wp_conj`. -/
+theorem vcGenNestedLiftPure_wp_conj {a : Call} {keep : List Nat} :
+    ∀ (s : SWBreakStmt) (Q1 Q2 B : StatePred) (e : SEnv) (mw : World) (g : Gh),
+      vcGenIsPureNoLoop keep s = true →
+      vcGenNestedWp a (vcGenNestedLiftPure s) Q1 B e mw g →
+      vcGenNestedWp a (vcGenNestedLiftPure s) Q2 B e mw g →
+      vcGenNestedWp a (vcGenNestedLiftPure s) (fun e1 m1 g1 => Q1 e1 m1 g1 ∧ Q2 e1 m1 g1) B e mw g
+  | .nop, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .setConst _ _, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .copy _ _, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .binOp _ _ _ _, _, _, _, _, _, _, _, h1, h2 => ⟨h1, h2⟩
+  | .ifNz _ t eBr, Q1, Q2, B, e, mw, g, h, h1, h2 => by
+    simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at h
+    exact ⟨fun hc => vcGenNestedLiftPure_wp_conj t Q1 Q2 B e mw g h.1 (h1.1 hc) (h2.1 hc),
+           fun hc => vcGenNestedLiftPure_wp_conj eBr Q1 Q2 B e mw g h.2 (h1.2 hc) (h2.2 hc)⟩
+  | .pair s1 s2, Q1, Q2, B, e, mw, g, h, h1, h2 => by
+    simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at h
+    have hComb := vcGenNestedLiftPure_wp_conj s1
+      (vcGenNestedWp a (vcGenNestedLiftPure s2) Q1 B)
+      (vcGenNestedWp a (vcGenNestedLiftPure s2) Q2 B)
+      B e mw g h.1 h1 h2
+    have hMono : ∀ (u : SWBreakStmt) (P1 P2 : StatePred),
+        vcGenIsPureNoLoop keep u = true →
+        (∀ e' m' g', P1 e' m' g' → P2 e' m' g') →
+        ∀ e' m' g', vcGenNestedWp a (vcGenNestedLiftPure u) P1 B e' m' g' →
+          vcGenNestedWp a (vcGenNestedLiftPure u) P2 B e' m' g' := by
+      intro u
+      induction u with
+      | nop => intro P1 P2 _ hI e' m' g' hp; exact hI _ _ _ hp
+      | setConst _ _ => intro P1 P2 _ hI e' m' g' hp; exact hI _ _ _ hp
+      | copy _ _ => intro P1 P2 _ hI e' m' g' hp; exact hI _ _ _ hp
+      | binOp _ _ _ _ => intro P1 P2 _ hI e' m' g' hp; exact hI _ _ _ hp
+      | ifNz _ t eBr iht ihe =>
+        intro P1 P2 hu hI e' m' g' hp
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ⟨fun hc => iht P1 P2 hu.1 hI e' m' g' (hp.1 hc),
+               fun hc => ihe P1 P2 hu.2 hI e' m' g' (hp.2 hc)⟩
+      | pair u1 u2 ih1 ih2 =>
+        intro P1 P2 hu hI e' m' g' hp
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ih1 _ _ hu.1 (fun e'' m'' g'' h' => ih2 P1 P2 hu.2 hI e'' m'' g'' h') e' m' g' hp
+      | load _ _ _ _ _ | loadBE _ _ _ _ _ | store _ _ _ _ _ | storeBE _ _ _ _ _
+      | call _ _ _ _ | callSW _ _ _ _ | forLoop _ _ _ | breakIf _ =>
+        intro _ _ hu; simp [vcGenIsPureNoLoop] at hu
+    exact hMono s1 _ _ h.1
+      (fun e' m' g' ⟨ha, hb⟩ => vcGenNestedLiftPure_wp_conj s2 Q1 Q2 B e' m' g' h.2 ha hb)
+      e mw g hComb
+  | .load _ _ _ _ _, _, _, _, _, _, _, h, _, _ | .loadBE _ _ _ _ _, _, _, _, _, _, _, h, _, _
+  | .store _ _ _ _ _, _, _, _, _, _, _, h, _, _ | .storeBE _ _ _ _ _, _, _, _, _, _, _, h, _, _
+  | .call _ _ _ _, _, _, _, _, _, _, h, _, _ | .callSW _ _ _ _, _, _, _, _, _, _, h, _, _
+  | .forLoop _ _ _, _, _, _, _, _, _, h, _, _ | .breakIf _, _, _, _, _, _, _, h, _, _ => by
+    simp [vcGenIsPureNoLoop] at h
+
+/-- Nested-statement analogue of `vcGenFoldRightPure_wp_with_pred`. -/
+theorem vcGenNestedFoldRightPure_wp_with_pred {a : Call} {keep : List Nat} :
+    ∀ (ss : List SWBreakStmt) (tail : VcGenNestedAnnStmt) (P Q B : StatePred)
+      (e : SEnv) (mw : World) (g : Gh),
+      vcGenAllPureNoLoop keep ss = true →
+      vcGenNestedWp a (vcGenNestedFoldRightPure ss .nop) P B e mw g →
+      (∀ e1, (∀ r, r ∈ keep → e1 r = e r) → P e1 mw g → vcGenNestedWp a tail Q B e1 mw g) →
+      vcGenNestedWp a (vcGenNestedFoldRightPure ss tail) Q B e mw g
+  | [], _, _, _, _, e, _, _, _, hP, hTail => hTail e (fun _ _ => rfl) hP
+  | s :: ss, tail, P, Q, B, e, mw, g, h, hP, hTail => by
+    simp only [vcGenAllPureNoLoop, Bool.and_eq_true] at h
+    simp only [vcGenNestedFoldRightPure, vcGenNestedWp] at hP ⊢
+    have hKeep : vcGenNestedWp a (vcGenNestedLiftPure s) (fun e1 m1 g1 =>
+        (∀ r, r ∈ keep → e1 r = e r) ∧ m1 = mw ∧ g1 = g) B e mw g :=
+      vcGenNestedLiftPure_wp s _ B e mw g h.1 (fun e1 he1 => ⟨he1, rfl, rfl⟩)
+    have hBoth := vcGenNestedLiftPure_wp_conj s _ _ B e mw g h.1 hKeep hP
+    have hStep : ∀ (u : SWBreakStmt) (Q1 Q2 : StatePred),
+        vcGenIsPureNoLoop keep u = true →
+        (∀ e' m' g', Q1 e' m' g' → Q2 e' m' g') →
+        ∀ e' m' g', vcGenNestedWp a (vcGenNestedLiftPure u) Q1 B e' m' g' →
+          vcGenNestedWp a (vcGenNestedLiftPure u) Q2 B e' m' g' := by
+      intro u
+      induction u with
+      | nop => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | setConst _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | copy _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | binOp _ _ _ _ => intro Q1 Q2 _ hI e' m' g' hp'; exact hI _ _ _ hp'
+      | ifNz _ t eBr iht ihe =>
+        intro Q1 Q2 hu hI e' m' g' hp'
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ⟨fun hc => iht Q1 Q2 hu.1 hI e' m' g' (hp'.1 hc),
+               fun hc => ihe Q1 Q2 hu.2 hI e' m' g' (hp'.2 hc)⟩
+      | pair u1 u2 ih1 ih2 =>
+        intro Q1 Q2 hu hI e' m' g' hp'
+        simp only [vcGenIsPureNoLoop, Bool.and_eq_true] at hu
+        exact ih1 _ _ hu.1 (fun e'' m'' g'' h' => ih2 Q1 Q2 hu.2 hI e'' m'' g'' h') e' m' g' hp'
+      | load _ _ _ _ _ | loadBE _ _ _ _ _ | store _ _ _ _ _ | storeBE _ _ _ _ _
+      | call _ _ _ _ | callSW _ _ _ _ | forLoop _ _ _ | breakIf _ =>
+        intro _ _ hu; simp [vcGenIsPureNoLoop] at hu
+    exact hStep s _ _ h.1
+      (fun e1 m1 g1 ⟨⟨he1, hm1, hg1⟩, hP1⟩ => by
+        rcases hm1 with rfl
+        rcases hg1 with rfl
+        exact vcGenNestedFoldRightPure_wp_with_pred ss tail P Q B e1 m1 g1 h.2 hP1
+          (fun e2 he2 hP2 => hTail e2 (fun r hr => (he2 r hr).trans (he1 r hr)) hP2))
+      e mw g hBoth
+
+/-- Postcondition-parameterized annotated 2-pass program: augments the automatically
+discharged write/init safety invariants with caller-supplied functional memory-content
+invariants `memInv1`, `memInv2 : LoopInv` over `(k, e, mw, g)`. -/
+def vcGenAutoTwoPassSpecProg (numSlots frameBytes it1 val1 it2 ldDst val2 : Nat)
+    (prefixStmts p1Stmts p2Stmts : List SWBreakStmt)
+    (regs : RegFile) (roSize : Nat)
+    (memInv1 memInv2 : LoopInv) : AnnProg :=
+  ⟨numSlots, frameBytes, 2,
+    vcGenFoldRightPure prefixStmts
+      (.pair
+        (.forLoop 2 it1
+          (fun k e mw g => vcGenWritesOnlyLoopInv it1 regs roSize k e mw g ∧ memInv1 k e mw g)
+          (vcGenFoldRightPure p1Stmts (.store .ram .u8 1 it1 val1)))
+        (.forLoop 2 it2
+          (fun k e mw g => vcGenInitializedPassInv it2 regs roSize k e mw g ∧ memInv2 k e mw g)
+          (.pair (.load .ram .u8 ldDst 1 it2)
+            (vcGenFoldRightPure p2Stmts (.store .ram .u8 1 it2 val2)))))⟩
+
+theorem vcGenAutoTwoPassSpecProg_erase {numSlots frameBytes it1 val1 it2 ldDst val2 : Nat}
+    {prefixStmts p1Stmts p2Stmts : List SWBreakStmt}
+    (hPref : vcGenAllPureNoLoop [1, 2] prefixStmts = true)
+    (hP1 : vcGenAllPureNoLoop [1, 2, it1] p1Stmts = true)
+    (hP2 : vcGenAllPureNoLoop [1, 2, it2] p2Stmts = true)
+    (regs : RegFile) (roSize : Nat) (memInv1 memInv2 : LoopInv) :
+    (vcGenAutoTwoPassSpecProg numSlots frameBytes it1 val1 it2 ldDst val2
+      prefixStmts p1Stmts p2Stmts regs roSize memInv1 memInv2).erase =
+    ⟨numSlots, frameBytes, 2,
+      vcGenFoldRightPureSW prefixStmts
+        (.pair
+          (.forLoop 2 it1 (vcGenFoldRightPureSW p1Stmts (.store .ram .u8 1 it1 val1)))
+          (.forLoop 2 it2 (.pair (.load .ram .u8 ldDst 1 it2)
+            (vcGenFoldRightPureSW p2Stmts (.store .ram .u8 1 it2 val2)))))⟩ := by
+  simp only [vcGenAutoTwoPassSpecProg, AnnProg.erase,
+    vcGenFoldRightPure_erase prefixStmts _ hPref, eraseAnn,
+    vcGenFoldRightPure_erase p1Stmts _ hP1,
+    vcGenFoldRightPure_erase p2Stmts _ hP2]
+
+/-- **Postcondition-Parameterized 2-Pass VCGen Combinator (`vcGenAuto_twoPass_spec`):**
+Automatically discharges all memory-safety, bounds, initialization, and loop-plumbing VCs
+while certifying an explicit caller-supplied postcondition `postSpec : W → World → Gh → Prop`
+over `(retVal, mw, g)` (including full output memory contents `mw`, NOT writes-only!). -/
+theorem vcGenAuto_twoPass_spec
+    {numSlots frameBytes it1 val1 it2 ldDst val2 : Nat}
+    {prefixStmts p1Stmts p2Stmts : List SWBreakStmt}
+    (hNe1_2 : (2 != it1) = true) (hNe1_1 : (1 != it1) = true)
+    (hNe2_2 : (2 != it2) = true) (hNe2_1 : (1 != it2) = true)
+    (hNeLd1 : (1 != ldDst) = true) (hNeLd2 : (2 != ldDst) = true) (hNeLdIt : (it2 != ldDst) = true)
+    (hPref : vcGenAllPureNoLoop [1, 2] prefixStmts = true)
+    (hP1 : vcGenAllPureNoLoop [1, 2, it1] p1Stmts = true)
+    (hP2 : vcGenAllPureNoLoop [1, 2, it2] p2Stmts = true)
+    {L : Layout} {regs : RegFile} {stk : Mem} {ro : Array UInt8} {out0 : Buf}
+    (hv : valid L ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩ = true)
+    (hlen : (regs .rdx).toNat ≤ out0.size)
+    (memInv1 memInv2 : LoopInv)
+    (postSpec : W → World → Gh → Prop)
+    (hEntry :
+      let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+        ro.map some ++ out0⟩
+      wpStmt a (vcGenFoldRightPure prefixStmts .nop)
+        (fun e1 mw1 g1 => memInv1 0 (X86_64CallLinkSem.updateSlot e1 it1 0#64) mw1 g1)
+        (fun _ _ _ => False)
+        (X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx))
+        ⟨memOf a⟩ ⟨fun _ => false, true⟩)
+    (hPass1Mem :
+      let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+        ro.map some ++ out0⟩
+      ∀ k e mw g, k < (regs .rdx).toNat →
+        vcGenWritesOnlyLoopInv it1 regs ro.size k e mw g →
+        memInv1 k e mw g →
+        wpStmt a (vcGenFoldRightPure p1Stmts .nop)
+          (fun e1 mw1 g1 =>
+            memInv1 (k + 1)
+              (X86_64CallLinkSem.updateSlot e1 it1 (BitVec.ofNat 64 k + 1#64))
+              { mem := writeStoreWidth mw1.mem (e1 1 + e1 it1) .u8 (e1 val1) }
+              (g1.store a .ram (e1 1 + e1 it1) StoreWidth.u8.byteWidth))
+          (fun e' mw' g' =>
+            2 ≠ it2 ∧
+            vcGenInitializedPassInv it2 regs ro.size 0 (X86_64CallLinkSem.updateSlot e' it2 0#64) mw' g' ∧
+            memInv2 0 (X86_64CallLinkSem.updateSlot e' it2 0#64) mw' g')
+          e mw g)
+    (hBridge :
+      ∀ e mw g,
+        vcGenWritesOnlyLoopInv it1 regs ro.size (regs .rdx).toNat e mw g →
+        memInv1 (regs .rdx).toNat e mw g →
+        memInv2 0 (X86_64CallLinkSem.updateSlot e it2 0#64) mw g)
+    (hPass2Mem :
+      let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+        ro.map some ++ out0⟩
+      ∀ k e mw g, k < (regs .rdx).toNat →
+        vcGenInitializedPassInv it2 regs ro.size k e mw g →
+        memInv2 k e mw g →
+        let eLd := X86_64CallLinkSem.updateSlot e ldDst (readLoadWidth mw.mem (e 1 + e it2) .u8)
+        let gLd := g.load a .ram (e 1 + e it2) LoadWidth.u8.byteWidth
+        wpStmt a (vcGenFoldRightPure p2Stmts .nop)
+          (fun e1 mw1 g1 =>
+            memInv2 (k + 1)
+              (X86_64CallLinkSem.updateSlot e1 it2 (BitVec.ofNat 64 k + 1#64))
+              { mem := writeStoreWidth mw1.mem (e1 1 + e1 it2) .u8 (e1 val2) }
+              (g1.store a .ram (e1 1 + e1 it2) StoreWidth.u8.byteWidth))
+          (fun e' mw' g' => g'.ok = true ∧ postSpec (e' 2) mw' g')
+          eLd mw gLd)
+    (hExit :
+      ∀ e mw g,
+        vcGenInitializedPassInv it2 regs ro.size (regs .rdx).toNat e mw g →
+        memInv2 (regs .rdx).toNat e mw g →
+        postSpec (regs .rdx) mw g) :
+    let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩
+    AllVCs (vcGen a
+      (vcGenAutoTwoPassSpecProg numSlots frameBytes it1 val1 it2 ldDst val2
+        prefixStmts p1Stmts p2Stmts regs ro.size memInv1 memInv2)
+      (fun e mw g =>
+        e = X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx) ∧
+        mw = ⟨memOf a⟩ ∧ g = ⟨fun _ => false, true⟩)
+      (fun retVal _ mw g => postSpec retVal mw g)) := by
+  intro a
+  have hNoP1 : hasLoop (vcGenFoldRightPure p1Stmts (.store .ram .u8 1 it1 val1)) = false :=
+    vcGenFoldRightPure_hasLoop p1Stmts _ hP1
+  have hNoP2 : hasLoop (vcGenFoldRightPure p2Stmts (.store .ram .u8 1 it2 val2)) = false :=
+    vcGenFoldRightPure_hasLoop p2Stmts _ hP2
+  have h1Ne1 : (1 == it1) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNe1_1)
+  have h2Ne1 : (2 == it1) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNe1_2)
+  have h1Ne2 : (1 == it2) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNe2_1)
+  have h2Ne2 : (2 == it2) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNe2_2)
+  have h1NeLd : (1 == ldDst) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNeLd1)
+  have h2NeLd : (2 == ldDst) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNeLd2)
+  have hit2NeLd : (it2 == ldDst) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNeLdIt)
+  simp only [vcGen, vcGenAutoTwoPassSpecProg, vcGenFoldRightPure_vc prefixStmts _ _ _ hPref,
+    vcStmt, hasLoop, hNoP1, hNoP2, Bool.false_or, Bool.false_eq_true, ↓reduceIte,
+    List.cons_append, List.nil_append, AllVCs, and_true]
+  refine ⟨?_, ?_, ?_, ?_, ?_⟩
+  · -- Entry VC
+    intro e mw g ⟨he, hmw, hg⟩
+    subst he hmw hg
+    refine vcGenFoldRightPure_wp_with_pred prefixStmts _ _ _ _ _ _ _ hPref hEntry ?_
+    intro e1 he1 hMem0
+    have h1 : e1 1 = regs .rsi := by simpa [X86_64CallLinkSem.initSlotEnv] using he1 1 (by simp)
+    have h2 : e1 2 = regs .rdx := by simpa [X86_64CallLinkSem.initSlotEnv] using he1 2 (by simp)
+    simp only [wpStmt]
+    refine ⟨bne_iff_ne.mp hNe1_2,
+      ⟨by simp [h1Ne1, h1], by simp [h2Ne1, h2], by simp, rfl,
+       fun _ hi => absurd hi (Nat.not_lt_zero _), fun _ _ => rfl⟩,
+      hMem0⟩
+  · -- Pass 1 Preservation
+    intro k e mw g hk ⟨hWO, hMem⟩
+    obtain ⟨h1, h2e, hit, hok, hdone, htail⟩ := hWO
+    have hkLen : k < (regs .rdx).toNat := by rw [← h2e]; exact hk
+    have hsf : storeFits a (regs .rsi + w k) 1 = true ∧ heapOff a (regs .rsi + w k) 1 = ro.size + k :=
+      roOutCall_storeFits_out hv (i := k) (by omega)
+    have hwk : BitVec.ofNat 64 k = w k := rfl
+    have hP1Step := hPass1Mem k e mw g hkLen ⟨h1, h2e, hit, hok, hdone, htail⟩ hMem
+    refine vcGenFoldRightPure_wp_with_pred p1Stmts _ _ _ _ e mw g hP1 hP1Step ?_
+    intro e1 he1 hMemNext
+    have h1' : e1 1 = regs .rsi := (he1 1 (by simp)).trans h1
+    have h2' : e1 2 = regs .rdx := (he1 2 (by simp)).trans h2e
+    have hit' : e1 it1 = BitVec.ofNat 64 k := (he1 it1 (by simp)).trans hit
+    simp only [wpStmt]
+    refine ⟨h2'.trans h2e.symm, ⟨by simp [h1Ne1, h1'], by simp [h2Ne1, h2'], ?_, ?_, ?_, ?_⟩, hMemNext⟩
+    · simp only [upd_apply, beq_self_eq_true, ↓reduceIte]
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+      omega
+    · simp only [Gh.store, StoreWidth.byteWidth, h1', hit', hwk, hsf.1, hok, beq_self_eq_true, Bool.and_self]
+    · intro i hi
+      by_cases hik : i = k
+      · subst hik
+        simp only [h1', hit', hwk, Gh.store, StoreWidth.byteWidth, hsf.2, Nat.le_refl,
+          Nat.lt_add_one, decide_true, Bool.and_true, Bool.or_true]
+      · have hilt : i < k := by omega
+        simp only [h1', hit', hwk, Gh.store, StoreWidth.byteWidth, hsf.2, hdone i hilt, Bool.true_or]
+    · intro i hi
+      have hprev := htail i (by omega)
+      simp only [h1', hit', hwk, Gh.store, StoreWidth.byteWidth, hsf.2, hprev, Bool.false_or,
+        Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      omega
+  · -- Pass 1 Exit -> Pass 2 Entry
+    intro e mw g ⟨hWO, hMem⟩
+    obtain ⟨h1, h2e, hit, hok, hdone, htail⟩ := hWO
+    simp only [wpStmt]
+    have hWO' : vcGenWritesOnlyLoopInv it1 regs ro.size (regs .rdx).toNat e mw g := by
+      rw [← h2e]; exact ⟨h1, h2e, hit, hok, hdone, htail⟩
+    have hMem' : memInv1 (regs .rdx).toNat e mw g := by rw [← h2e]; exact hMem
+    refine ⟨bne_iff_ne.mp hNe2_2,
+      ⟨by simp [h1Ne2, h1], by simp [h2Ne2, h2e], by simp, hok,
+       by rw [← h2e]; exact hdone, by rw [← h2e]; exact htail⟩,
+      hBridge e mw g hWO' hMem'⟩
+  · -- Pass 2 Preservation
+    intro k e mw g hk ⟨hInit, hMem⟩
+    obtain ⟨h1, h2e, hit, hok, hdone, htail⟩ := hInit
+    have hkLen : k < (regs .rdx).toNat := by rw [← h2e]; exact hk
+    have hlf : loadFits a g.init (regs .rsi + w k) 1 = true :=
+      roOutCall_loadFits_out (init := g.init) hv (i := k) (by omega) (hdone k hkLen)
+    have hsf : storeFits a (regs .rsi + w k) 1 = true ∧ heapOff a (regs .rsi + w k) 1 = ro.size + k :=
+      roOutCall_storeFits_out hv (i := k) (by omega)
+    have hwk : BitVec.ofNat 64 k = w k := rfl
+    have hLoadOk : (g.load a .ram (e 1 + e it2) LoadWidth.u8.byteWidth).ok = true := by
+      simp only [Gh.load, LoadWidth.byteWidth, h1, hit, hwk, hlf, hok, beq_self_eq_true, Bool.and_self]
+    have hP2Step := hPass2Mem k e mw g hkLen ⟨h1, h2e, hit, hok, hdone, htail⟩ hMem
+    simp only [wpStmt]
+    refine vcGenFoldRightPure_wp_with_pred p2Stmts _ _ _ _ _ _ _ hP2 hP2Step ?_
+    intro e1 he1 hMemNext
+    have h1' : e1 1 = regs .rsi := by
+      have := he1 1 (by simp); simp only [upd_apply, h1NeLd, h1] at this; exact this
+    have h2' : e1 2 = regs .rdx := by
+      have := he1 2 (by simp); simp only [upd_apply, h2NeLd, h2e] at this; exact this
+    have hit' : e1 it2 = BitVec.ofNat 64 k := by
+      have := he1 it2 (by simp); simp only [upd_apply, hit2NeLd, hit] at this; exact this
+    simp only [wpStmt]
+    refine ⟨h2'.trans h2e.symm, ⟨by simp [h1Ne2, h1'], by simp [h2Ne2, h2'], ?_, ?_, ?_, ?_⟩, hMemNext⟩
+    · simp only [upd_apply, beq_self_eq_true, ↓reduceIte]
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+      omega
+    · simp only [Gh.store, StoreWidth.byteWidth, h1', hit', hwk, hsf.1, hLoadOk, beq_self_eq_true, Bool.and_self]
+    · intro i hi
+      simp only [Gh.store, Gh.load, StoreWidth.byteWidth, h1', hit', hwk, hsf.2, hdone i hi, Bool.true_or]
+    · intro i hi
+      have hprev := htail i hi
+      simp only [Gh.store, Gh.load, StoreWidth.byteWidth, h1', hit', hwk, hsf.2, hprev,
+        Bool.false_or, Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      omega
+  · -- Pass 2 Exit -> Postcondition over `(retVal, mw, g)`
+    intro e mw g ⟨hInit, hMem⟩
+    obtain ⟨h1, h2e, hit, hok, hdone, htail⟩ := hInit
+    have hInit' : vcGenInitializedPassInv it2 regs ro.size (regs .rdx).toNat e mw g := by
+      rw [← h2e]; exact ⟨h1, h2e, hit, hok, hdone, htail⟩
+    have hMem' : memInv2 (regs .rdx).toNat e mw g := by rw [← h2e]; exact hMem
+    refine ⟨hok, ?_⟩
+    rw [h2e]
+    exact hExit e mw g hInit' hMem'
+
+/-- Postcondition-parameterized 2D nested-loop annotated program supporting arbitrary
+memory-accessing inner bodies `innerBody : VcGenNestedAnnStmt` (including `.load`, `.store`,
+branches, and nested loops — NOT restricted to `vcGenIsPureNoLoop`) and explicit caller-supplied
+outer/inner invariants over `(e, mw, g)`. -/
+def vcGenAutoNested2DSpecProg (numSlots frameBytes itOut cntIn itIn valSlot : Nat)
+    (prefixStmts preInStmts postInStmts : List SWBreakStmt)
+    (innerBody : VcGenNestedAnnStmt)
+    (regs : RegFile) (roSize : Nat)
+    (outerMemInv : LoopInv) (innerInv : StatePred → LoopInv) : VcGenNestedAnnProg :=
+  ⟨numSlots, frameBytes, 2,
+    vcGenNestedFoldRightPure prefixStmts
+      (.forLoop 2 itOut
+        (fun _ k e mw g => vcGenWritesOnlyLoopInv itOut regs roSize k e mw g ∧ outerMemInv k e mw g)
+        (vcGenNestedFoldRightPure preInStmts
+          (.pair
+            (.forLoop cntIn itIn innerInv innerBody)
+            (vcGenNestedFoldRightPure postInStmts
+              (.store .ram .u8 1 itOut valSlot)))))⟩
+
+theorem vcGenAutoNested2DSpecProg_erase {numSlots frameBytes itOut cntIn itIn valSlot : Nat}
+    {prefixStmts preInStmts postInStmts : List SWBreakStmt} {innerBody : VcGenNestedAnnStmt}
+    (hPref : vcGenAllPureNoLoop [1, 2] prefixStmts = true)
+    (hPreIn : vcGenAllPureNoLoop [1, 2, itOut] preInStmts = true)
+    (hPostIn : vcGenAllPureNoLoop [1, 2, itOut] postInStmts = true)
+    (regs : RegFile) (roSize : Nat)
+    (outerMemInv : LoopInv) (innerInv : StatePred → LoopInv) :
+    (vcGenAutoNested2DSpecProg numSlots frameBytes itOut cntIn itIn valSlot
+      prefixStmts preInStmts postInStmts innerBody regs roSize outerMemInv innerInv).erase =
+    ⟨numSlots, frameBytes, 2,
+      vcGenFoldRightPureSW prefixStmts
+        (.forLoop 2 itOut
+          (vcGenFoldRightPureSW preInStmts
+            (.pair (.forLoop cntIn itIn (vcGenNestedErase innerBody))
+              (vcGenFoldRightPureSW postInStmts (.store .ram .u8 1 itOut valSlot)))))⟩ := by
+  simp only [vcGenAutoNested2DSpecProg, VcGenNestedAnnProg.erase,
+    vcGenNestedFoldRightPure_erase prefixStmts _ hPref, vcGenNestedErase,
+    vcGenNestedFoldRightPure_erase preInStmts _ hPreIn,
+    vcGenNestedFoldRightPure_erase postInStmts _ hPostIn]
+
+/-- **Postcondition-Parameterized 2D Nested-Loop VCGen Combinator (`vcGenAuto_nested2D_spec`):**
+Discharges `AllVCs (vcGenNested ...)` for ANY 2D nested loop with an arbitrary
+(memory-accessing!) `innerBody : VcGenNestedAnnStmt` and explicit caller-supplied
+postcondition `postSpec : W → World → Gh → Prop` over `(retVal, mw, g)`. -/
+theorem vcGenAuto_nested2D_spec
+    {numSlots frameBytes itOut cntIn itIn valSlot : Nat}
+    {prefixStmts preInStmts postInStmts : List SWBreakStmt}
+    {innerBody : VcGenNestedAnnStmt}
+    (hNeOut : (2 != itOut) = true) (hNeOut1 : (1 != itOut) = true)
+    (hNeIn : (cntIn != itIn) = true)
+    (hPref : vcGenAllPureNoLoop [1, 2] prefixStmts = true)
+    (hPreIn : vcGenAllPureNoLoop [1, 2, itOut] preInStmts = true)
+    (hPostIn : vcGenAllPureNoLoop [1, 2, itOut] postInStmts = true)
+    {L : Layout} {regs : RegFile} {stk : Mem} {ro : Array UInt8} {out0 : Buf}
+    (_hv : valid L ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩ = true)
+    (_hlen : (regs .rdx).toNat ≤ out0.size)
+    (outerMemInv : LoopInv)
+    (innerInv : StatePred → LoopInv)
+    (postSpec : W → World → Gh → Prop)
+    (hEntry :
+      let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+        ro.map some ++ out0⟩
+      vcGenNestedWp a (vcGenNestedFoldRightPure prefixStmts .nop)
+        (fun e1 mw1 g1 => outerMemInv 0 (X86_64CallLinkSem.updateSlot e1 itOut 0#64) mw1 g1)
+        (fun _ _ _ => False)
+        (X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx))
+        ⟨memOf a⟩ ⟨fun _ => false, true⟩)
+    (hInnerEntry :
+      let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+        ro.map some ++ out0⟩
+      let postQ : StatePred := fun e' mw' g' => g'.ok = true ∧ postSpec (e' 2) mw' g'
+      ∀ k e mw g, k < (regs .rdx).toNat →
+        vcGenWritesOnlyLoopInv itOut regs ro.size k e mw g →
+        outerMemInv k e mw g →
+        let afterInnerQ : StatePred :=
+          vcGenNestedWp a
+            (vcGenNestedFoldRightPure postInStmts (.store .ram .u8 1 itOut valSlot))
+            (fun e1 m1 g1 =>
+              e1 2 = e 2 ∧
+              vcGenWritesOnlyLoopInv itOut regs ro.size (k + 1)
+                (X86_64CallLinkSem.updateSlot e1 itOut (BitVec.ofNat 64 k + 1#64)) m1 g1 ∧
+              outerMemInv (k + 1)
+                (X86_64CallLinkSem.updateSlot e1 itOut (BitVec.ofNat 64 k + 1#64)) m1 g1)
+            postQ
+        vcGenNestedWp a (vcGenNestedFoldRightPure preInStmts .nop)
+          (fun e1 mw1 g1 =>
+            innerInv afterInnerQ 0 (X86_64CallLinkSem.updateSlot e1 itIn 0#64) mw1 g1)
+          postQ e mw g)
+    (hInnerVCs :
+      let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+        ro.map some ++ out0⟩
+      let postQ : StatePred := fun e' mw' g' => g'.ok = true ∧ postSpec (e' 2) mw' g'
+      ∀ kOut cntOutVal,
+        let outerBodyQ : StatePred := fun e1 m1 g1 =>
+          e1 2 = cntOutVal ∧
+          vcGenWritesOnlyLoopInv itOut regs ro.size (kOut + 1)
+            (X86_64CallLinkSem.updateSlot e1 itOut (BitVec.ofNat 64 kOut + 1#64)) m1 g1 ∧
+          outerMemInv (kOut + 1)
+            (X86_64CallLinkSem.updateSlot e1 itOut (BitVec.ofNat 64 kOut + 1#64)) m1 g1
+        let afterInnerQ : StatePred :=
+          vcGenNestedWp a
+            (vcGenNestedFoldRightPure postInStmts (.store .ram .u8 1 itOut valSlot))
+            outerBodyQ postQ
+        AllVCs (vcGenNestedVc a (.forLoop cntIn itIn innerInv innerBody) afterInnerQ postQ))
+    (hExit :
+      ∀ e mw g,
+        vcGenWritesOnlyLoopInv itOut regs ro.size (regs .rdx).toNat e mw g →
+        outerMemInv (regs .rdx).toNat e mw g →
+        postSpec (regs .rdx) mw g) :
+    let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩
+    AllVCs (vcGenNested a
+      (vcGenAutoNested2DSpecProg numSlots frameBytes itOut cntIn itIn valSlot
+        prefixStmts preInStmts postInStmts innerBody regs ro.size outerMemInv innerInv)
+      (fun e mw g =>
+        e = X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx) ∧
+        mw = ⟨memOf a⟩ ∧ g = ⟨fun _ => false, true⟩)
+      (fun retVal _ mw g => postSpec retVal mw g)) := by
+  intro a
+  have h1NeOut : (1 == itOut) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNeOut1)
+  have h2NeOut : (2 == itOut) = false := beq_eq_false_iff_ne.mpr (bne_iff_ne.mp hNeOut)
+  simp only [vcGenNested, vcGenAutoNested2DSpecProg,
+    vcGenNestedFoldRightPure_vc prefixStmts _ _ _ hPref, vcGenNestedVc, AllVCs, and_true]
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · -- Entry VC
+    intro e mw g ⟨he, hmw, hg⟩
+    subst he hmw hg
+    refine vcGenNestedFoldRightPure_wp_with_pred prefixStmts _ _ _ _ _ _ _ hPref hEntry ?_
+    intro e1 he1 hMem0
+    have h1 : e1 1 = regs .rsi := by simpa [X86_64CallLinkSem.initSlotEnv] using he1 1 (by simp)
+    have h2 : e1 2 = regs .rdx := by simpa [X86_64CallLinkSem.initSlotEnv] using he1 2 (by simp)
+    simp only [vcGenNestedWp]
+    refine ⟨bne_iff_ne.mp hNeOut,
+      ⟨by simp [h1NeOut, h1], by simp [h2NeOut, h2], by simp, rfl,
+       fun _ hi => absurd hi (Nat.not_lt_zero _), fun _ _ => rfl⟩,
+      hMem0⟩
+  · -- Outer Preservation -> preIn -> memory-accessing inner loop -> postIn -> store
+    intro k e mw g hk ⟨hWO, hMem⟩
+    have hkLen : k < (regs .rdx).toNat := by rw [← hWO.2.1]; exact hk
+    have hInEnt := hInnerEntry k e mw g hkLen hWO hMem
+    refine vcGenNestedFoldRightPure_wp_with_pred preInStmts _ _ _ _ e mw g hPreIn hInEnt ?_
+    intro e1 _ hInv0
+    simp only [vcGenNestedWp]
+    exact ⟨bne_iff_ne.mp hNeIn, hInv0⟩
+  · -- Outer Exit -> Postcondition over `(retVal, mw, g)`
+    intro e mw g ⟨hWO, hMem⟩
+    have h2e := hWO.2.1
+    have hok := hWO.2.2.2.1
+    have hWO' : vcGenWritesOnlyLoopInv itOut regs ro.size (regs .rdx).toNat e mw g := by
+      rw [← h2e]; exact hWO
+    have hMem' : outerMemInv (regs .rdx).toNat e mw g := by rw [← h2e]; exact hMem
+    refine ⟨hok, ?_⟩
+    rw [h2e]
+    exact hExit e mw g hWO' hMem'
+  · -- Inner Nested Loop VCs (supports arbitrary memory-accessing `innerBody`!)
+    intro kOut cntOutVal
+    simp only [vcGenNestedFoldRightPure_vc preInStmts _ _ _ hPreIn,
+      vcGenNestedVc, vcGenNestedFoldRightPure_vc postInStmts _ _ _ hPostIn,
+      List.append_nil]
+    exact hInnerVCs kOut cntOutVal
+
+/-- **Non-Vacuous Concrete Memory-Content Witness for `vcGenAuto_twoPass_spec`:**
+Pass 1 fills `out0[0..len)` with `0x5a`; Pass 2 loads each byte from `out0[k]`, XORs with
+`0xff`, and stores back — proving the EXACT output memory-content postcondition
+`∀ i < len, mw.mem (regs .rsi + w i) = 0xa5` (not writes-only!). -/
+theorem vcGenAuto_twoPass_spec_xor_content_witness
+    {L : Layout} {regs : RegFile} {stk : Mem} {ro : Array UInt8} {out0 : Buf}
+    (hv : valid L ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩ = true)
+    (hlen : (regs .rdx).toNat ≤ out0.size) :
+    let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩
+    let memInv1 : LoopInv := fun k _ mw _ =>
+      ∀ i, i < k → mw.mem (regs .rsi + w i) = 0x5a
+    let memInv2 : LoopInv := fun k _ mw _ =>
+      (∀ i, i < k → mw.mem (regs .rsi + w i) = 0xa5) ∧
+      (∀ i, k ≤ i → i < (regs .rdx).toNat → mw.mem (regs .rsi + w i) = 0x5a)
+    let postSpec : W → World → Gh → Prop := fun retVal mw g =>
+      retVal = regs .rdx ∧
+      (∀ i, i < (regs .rdx).toNat → mw.mem (regs .rsi + w i) = 0xa5) ∧
+      (∀ i, i < (regs .rdx).toNat → g.init (ro.size + i) = true)
+    AllVCs (vcGen a
+      (vcGenAutoTwoPassSpecProg 10 80 4 5 6 7 8
+        [] [.setConst 5 0x5a#64] [.setConst 9 0xff#64, .binOp .bxor 8 7 9]
+        regs ro.size memInv1 memInv2)
+      (fun e mw g =>
+        e = X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx) ∧
+        mw = ⟨memOf a⟩ ∧ g = ⟨fun _ => false, true⟩)
+      (fun retVal _ mw g => postSpec retVal mw g)) := by
+  intro a memInv1 memInv2 postSpec
+  have hBaseFit : (regs .rsi).toNat + out0.size ≤ 2 ^ 64 := (roOutCall_parts hv).2.1
+  refine vcGenAuto_twoPass_spec
+    (by decide) (by decide) (by decide) (by decide) (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide) hv hlen memInv1 memInv2 postSpec ?_ ?_ ?_ ?_ ?_
+  · -- Entry
+    dsimp only [vcGenFoldRightPure, wpStmt, memInv1]
+    intro i hi; exact absurd hi (Nat.not_lt_zero _)
+  · -- Pass 1 writes 0x5a at out0[k]
+    dsimp only
+    intro k e mw g hk hWO hMem
+    obtain ⟨h1, _, hit, _, _, _⟩ := hWO
+    simp only [vcGenFoldRightPure, vcGenLiftPureNoLoop, wpStmt, upd_apply, memInv1,
+      show (1 == 5) = false from rfl, show (4 == 5) = false from rfl, beq_self_eq_true,
+      Bool.false_eq_true, ↓reduceIte]
+    intro i hi
+    have hAddr : e 1 + e 4 = regs .rsi + w k := by rw [h1, hit]
+    rw [hAddr]
+    by_cases hik : i = k
+    · subst hik
+      rw [store_u8_byte_at]; rfl
+    · have hilt : i < k := by omega
+      have hne : regs .rsi + w i ≠ regs .rsi + w k :=
+        add_w_ne_of_ne hBaseFit (by omega) (by omega) hik
+      rw [store_u8_byte_other _ _ _ _ hne]
+      exact hMem i hilt
+  · -- Bridge Pass 1 -> Pass 2
+    intro e mw g _ hMem
+    exact ⟨fun _ hi => absurd hi (Nat.not_lt_zero _), fun i _ hi => hMem i hi⟩
+  · -- Pass 2 loads 0x5a from out0[k], XORs with 0xff, stores 0xa5 back
+    dsimp only
+    intro k e mw g hk hInit ⟨hDone, hRem⟩
+    obtain ⟨h1, _, hit, _, _, _⟩ := hInit
+    simp only [vcGenFoldRightPure, vcGenLiftPureNoLoop, wpStmt, upd_apply, memInv2,
+      show (1 == 8) = false from rfl, show (1 == 9) = false from rfl, show (1 == 7) = false from rfl,
+      show (6 == 8) = false from rfl, show (6 == 9) = false from rfl, show (6 == 7) = false from rfl,
+      show (7 == 9) = false from rfl, beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
+    have hAddr : e 1 + e 6 = regs .rsi + w k := by rw [h1, hit]
+    have hRead : readLoadWidth mw.mem (regs .rsi + w k) .u8 = 0x5a#64 := by
+      simp only [readLoadWidth, NobleMemSem.readU8Bv, hRem k (Nat.le_refl k) hk]
+      rfl
+    have hXor : evalScalarBinOp .bxor (readLoadWidth mw.mem (regs .rsi + w k) .u8) 0xff#64 = 0xa5#64 := by
+      rw [hRead]; rfl
+    rw [hAddr, hXor]
+    constructor
+    · intro i hi
+      by_cases hik : i = k
+      · subst hik; rw [store_u8_byte_at]; rfl
+      · have hilt : i < k := by omega
+        have hne : regs .rsi + w i ≠ regs .rsi + w k :=
+          add_w_ne_of_ne hBaseFit (by omega) (by omega) hik
+        rw [store_u8_byte_other _ _ _ _ hne]
+        exact hDone i hilt
+    · intro i hlo hhi
+      have hne : regs .rsi + w i ≠ regs .rsi + w k :=
+        add_w_ne_of_ne hBaseFit (by omega) (by omega) (by omega)
+      rw [store_u8_byte_other _ _ _ _ hne]
+      exact hRem i (by omega) hhi
+  · -- Exit
+    intro e mw g hInit ⟨hDone, _⟩
+    exact ⟨rfl, hDone, hInit.2.2.2.2.1⟩
+
+/-- **Non-Vacuous Memory-Accessing Inner-Loop Witness for `vcGenAuto_nested2D_spec`:**
+Demonstrates a 2D nested loop whose inner loop body executes a live `.load .ram .u8` from `ro`
+(impossible under `vcGenAutoNested2DProg`/`vcGenIsPureNoLoop`!) and proves an explicit
+memory-content postcondition over `(retVal, mw, g)`: every output byte equals `ro[0]`! -/
+theorem vcGenAuto_nested2D_spec_mem_inner_witness
+    {L : Layout} {regs : RegFile} {stk : Mem} {ro : Array UInt8} {out0 : Buf}
+    (hv : valid L ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩ = true)
+    (hlen : (regs .rdx).toNat ≤ out0.size)
+    (hroPos : 0 < ro.size) :
+    let a : Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩],
+      ro.map some ++ out0⟩
+    let innerBody : VcGenNestedAnnStmt :=
+      .pair (.load .ram .u8 8 0 7) (.binOp .bxor 5 5 8)
+    let innerInv : StatePred → LoopInv := fun Q kIn e mw g =>
+      e 0 = regs .rdi ∧ e 1 = regs .rsi ∧ e 2 = regs .rdx ∧
+      e 6 = 1#64 ∧ e 7 = BitVec.ofNat 64 kIn ∧ g.ok = true ∧
+      (kIn = 0 → e 5 = 0#64) ∧
+      (kIn = 1 → e 5 = readLoadWidth mw.mem (regs .rdi + 0#64) .u8) ∧
+      (∀ e1, e1 0 = e 0 → e1 1 = e 1 → e1 2 = e 2 → e1 4 = e 4 →
+        e1 5 = readLoadWidth mw.mem (regs .rdi + 0#64) .u8 → Q e1 mw g)
+    let outerMemInv : LoopInv := fun k e mw _ =>
+      e 0 = regs .rdi ∧
+      (∀ i, i < k → mw.mem (regs .rsi + w i) = mw.mem (regs .rdi + 0#64)) ∧
+      mw.mem (regs .rdi + 0#64) = memOf a (regs .rdi + 0#64)
+    let postSpec : W → World → Gh → Prop := fun retVal mw g =>
+      retVal = regs .rdx ∧
+      (∀ i, i < (regs .rdx).toNat → mw.mem (regs .rsi + w i) = memOf a (regs .rdi + 0#64)) ∧
+      (∀ i, i < (regs .rdx).toNat → g.init (ro.size + i) = true)
+    AllVCs (vcGenNested a
+      (vcGenAutoNested2DSpecProg 10 80 4 6 7 5
+        [] [.setConst 6 1#64, .setConst 5 0#64] [] innerBody
+        regs ro.size outerMemInv innerInv)
+      (fun e mw g =>
+        e = X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx) ∧
+        mw = ⟨memOf a⟩ ∧ g = ⟨fun _ => false, true⟩)
+      (fun retVal _ mw g => postSpec retVal mw g)) := by
+  intro a innerBody innerInv outerMemInv postSpec
+  have hBaseFit : (regs .rsi).toNat + out0.size ≤ 2 ^ 64 := (roOutCall_parts hv).2.1
+  have hRoLoad0 : ∀ (init : Nat → Bool), loadFits a init (regs .rdi + 0#64) 1 = true := by
+    intro init
+    have hloc := roOutCall_locate_ro hv (i := 0) hroPos
+    have h0 : w 0 = 0#64 := rfl
+    rw [h0] at hloc
+    have hSome : a.heap0[0]?.join.isSome = true := by
+      simp only [a]
+      rw [Array.getElem?_append_left (by simp; exact hroPos)]
+      simp [hroPos]
+    simp only [loadFits, List.range_succ, List.range_zero, List.nil_append,
+      List.all_cons, List.all_nil, Nat.add_zero, Bool.and_true]
+    change (match locate (NoblePilot.MemFill.memFillCall regs stk ro out0).regions 0
+      (regs .rdi + 0#64).toNat 1 with
+      | some (o, _) => init o || a.heap0[o]?.join.isSome
+      | none => false) = true
+    rw [hloc]
+    simp [hSome]
+  have hRoNeOut : ∀ i, i < out0.size → regs .rdi + 0#64 ≠ regs .rsi + w i := by
+    intro i hi heq
+    have hlocRo := roOutCall_locate_ro hv (i := 0) hroPos
+    have hlocOut := roOutCall_locate_out hv hi
+    have h0 : w 0 = 0#64 := rfl
+    rw [h0, heq] at hlocRo
+    rw [hlocOut] at hlocRo
+    simp at hlocRo
+  have hReadStoreByte : ∀ (m : SMem) (addr : W), (readLoadWidth m addr .u8).toNat.toUInt8 = m addr := by
+    intro m addr
+    simp only [readLoadWidth, NobleMemSem.readU8Bv, BitVec.zeroExtend, BitVec.toNat_setWidth]
+    have hlt : (m addr).toBitVec.toNat < 2 ^ 64 := Nat.lt_trans (m addr).toBitVec.isLt (by decide)
+    rw [Nat.mod_eq_of_lt hlt]
+    exact UInt8.ofNat_toNat
+  refine vcGenAuto_nested2D_spec
+    (by decide) (by decide) (by decide)
+    (by decide) (by decide) (by decide)
+    hv hlen outerMemInv innerInv postSpec ?_ ?_ ?_ ?_
+  · -- Entry
+    dsimp only [vcGenNestedFoldRightPure, vcGenNestedWp, outerMemInv]
+    simp only [upd_apply, X86_64CallLinkSem.initSlotEnv,
+      show (0 == 4) = false from rfl, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨trivial, fun _ hi => absurd hi (Nat.not_lt_zero _), rfl⟩
+  · -- Outer body -> preIn -> enter inner loop
+    dsimp only
+    intro k e mw g hk hWO ⟨he0, hPrev, hRoVal⟩
+    obtain ⟨h1, h2e, hit, hok, hdone, htail⟩ := hWO
+    have hsf : storeFits a (regs .rsi + w k) 1 = true ∧ heapOff a (regs .rsi + w k) 1 = ro.size + k :=
+      roOutCall_storeFits_out hv (i := k) (by omega)
+    dsimp only [a] at hsf
+    have hwk : BitVec.ofNat 64 k = w k := rfl
+    simp only [vcGenNestedFoldRightPure, vcGenNestedLiftPure, vcGenNestedWp, innerInv, upd_apply,
+      show (0 == 7) = false from rfl, show (0 == 5) = false from rfl, show (0 == 6) = false from rfl,
+      show (1 == 7) = false from rfl, show (1 == 5) = false from rfl, show (1 == 6) = false from rfl,
+      show (2 == 7) = false from rfl, show (2 == 5) = false from rfl, show (2 == 6) = false from rfl,
+      show (4 == 7) = false from rfl, show (4 == 5) = false from rfl, show (4 == 6) = false from rfl,
+      show (5 == 7) = false from rfl, show (6 == 7) = false from rfl, show (6 == 5) = false from rfl,
+      beq_self_eq_true, Bool.false_eq_true, ↓reduceIte]
+    refine ⟨he0, h1, h2e, trivial, trivial, hok, (fun _ => trivial), (fun h => by cases h), ?_⟩
+    intro e1 he1_0 he1_1 he1_2 he1_4 he1_5
+    have h1' : e1 1 = regs .rsi := he1_1.trans h1
+    have h2' : e1 2 = regs .rdx := he1_2.trans h2e
+    have hit' : e1 4 = BitVec.ofNat 64 k := he1_4.trans hit
+    have hAddr : e1 1 + e1 4 = regs .rsi + w k := by rw [h1', hit']
+    refine ⟨h2'.trans h2e.symm, ⟨by simp [h1'], by simp [h2'], ?_, ?_, ?_, ?_⟩,
+      by simp [he1_0.trans he0], ?_, ?_⟩
+    · simp only [upd_apply, beq_self_eq_true, ↓reduceIte]
+      apply BitVec.eq_of_toNat_eq
+      simp only [BitVec.toNat_add, BitVec.toNat_ofNat]
+      omega
+    · simp only [Gh.store, StoreWidth.byteWidth, h1', hit', hwk, hsf.1, hok, beq_self_eq_true, Bool.and_self]
+    · intro i hi
+      by_cases hik : i = k
+      · subst hik
+        simp only [h1', hit', hwk, Gh.store, StoreWidth.byteWidth, hsf.2, Nat.le_refl,
+          Nat.lt_add_one, decide_true, Bool.and_true, Bool.or_true]
+      · have hilt : i < k := by omega
+        simp only [h1', hit', hwk, Gh.store, StoreWidth.byteWidth, hsf.2, hdone i hilt, Bool.true_or]
+    · intro i hi
+      have hprev := htail i (by omega)
+      simp only [h1', hit', hwk, Gh.store, StoreWidth.byteWidth, hsf.2, hprev, Bool.false_or,
+        Bool.and_eq_false_iff, decide_eq_false_iff_not]
+      omega
+    · intro i hi
+      dsimp only
+      rw [hAddr]
+      have hRoDisj : regs .rdi + 0#64 ≠ regs .rsi + w k := hRoNeOut k (by omega)
+      rw [store_u8_byte_other _ _ _ _ hRoDisj]
+      by_cases hik : i = k
+      · subst hik
+        rw [store_u8_byte_at, he1_5, hReadStoreByte]
+      · have hilt : i < k := by omega
+        have hne : regs .rsi + w i ≠ regs .rsi + w k :=
+          add_w_ne_of_ne hBaseFit (by omega) (by omega) hik
+        rw [store_u8_byte_other _ _ _ _ hne]
+        exact hPrev i hilt
+    · dsimp only
+      rw [hAddr, store_u8_byte_other _ _ _ _ (hRoNeOut k (by omega))]
+      exact hRoVal
+  · -- Inner loop VCs (body performs real `.load .ram .u8` from `ro[0]`!)
+    dsimp only
+    intro kOut cntOutVal
+    simp only [vcGenNestedVc, innerBody, AllVCs, and_true]
+    refine ⟨?_, ?_, fun _ _ => trivial⟩
+    · intro kIn e mw g hkIn ⟨he0, he1, he2, he6, he7, hok, h5z, _, hCont⟩
+      have hk0 : kIn = 0 := by rw [he6] at hkIn; have : (1#64 : W).toNat = 1 := rfl; omega
+      subst hk0
+      have he5 : e 5 = 0#64 := h5z rfl
+      have hLoadEq : Gh.load a g .ram (e 0 + e 7) LoadWidth.u8.byteWidth = g := by
+        cases g
+        simp only [Gh.load, LoadWidth.byteWidth, he0, he7, hRoLoad0, beq_self_eq_true, Bool.and_true]
+      dsimp only [a] at hLoadEq
+      simp only [vcGenNestedWp, innerInv, upd_apply,
+        show (0 == 7) = false from rfl, show (0 == 5) = false from rfl, show (0 == 8) = false from rfl,
+        show (1 == 7) = false from rfl, show (1 == 5) = false from rfl, show (1 == 8) = false from rfl,
+        show (2 == 7) = false from rfl, show (2 == 5) = false from rfl, show (2 == 8) = false from rfl,
+        show (4 == 7) = false from rfl, show (4 == 5) = false from rfl, show (4 == 8) = false from rfl,
+        show (5 == 7) = false from rfl, show (5 == 8) = false from rfl,
+        show (6 == 7) = false from rfl, show (6 == 5) = false from rfl, show (6 == 8) = false from rfl,
+        beq_self_eq_true, Bool.false_eq_true, ↓reduceIte, hLoadEq]
+      refine ⟨trivial, he0, he1, he2, he6, rfl, hok, (fun h => by cases h), ?_, ?_⟩
+      · intro _
+        simp only [he5, he0, he7, evalScalarBinOp]
+        exact BitVec.zero_xor
+      · intro e1 h1_0 h1_1 h1_2 h1_4 h1_5
+        exact hCont e1 h1_0 h1_1 h1_2 h1_4 h1_5
+    · intro e mw g ⟨_, _, _, he6, _, _, _, h5one, hCont⟩
+      have hcnt1 : (e 6).toNat = 1 := by rw [he6]; rfl
+      exact hCont e rfl rfl rfl rfl (h5one hcnt1)
+  · -- Exit
+    intro e mw g hWO ⟨_, hPrev, hRoVal⟩
+    refine ⟨rfl, ?_, hWO.2.2.2.2.1⟩
+    intro i hi
+    rw [hPrev i hi, hRoVal]
+
+/-! ============================================================================
     SECTION 6: Bitwise & Modular Scalar Predicate Soundness (`r[VCGN2-NESTED-01]`)
     ============================================================================ -/
 
