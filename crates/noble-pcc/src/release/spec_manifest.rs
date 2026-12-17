@@ -879,20 +879,11 @@ fn validate_expr(expr: &ObligationExprSexp, depth: usize) -> Result<(), SexpErro
 
 fn validate_clause(clause: &ObligationClauseSexp) -> Result<(), SexpError> {
     match clause {
-        ObligationClauseSexp::ArtifactBytes {
-            digest: _,
-            byte_len: _,
-        }
+        ObligationClauseSexp::ArtifactBytes { digest: _, byte_len: _ }
         | ObligationClauseSexp::StackBound { max_bytes: _ }
         | ObligationClauseSexp::UnverifiedRxBound { max_bytes: _ }
-        | ObligationClauseSexp::ImportBinding {
-            sw_import_id: _,
-            callee_offset: _,
-        } => Ok(()),
-        ObligationClauseSexp::TheoremTarget {
-            ast_blake3: _,
-            expr,
-        } => validate_expr(expr, SEXP_EXPR_BASE_DEPTH),
+        | ObligationClauseSexp::ImportBinding { sw_import_id: _, callee_offset: _ } => Ok(()),
+        ObligationClauseSexp::TheoremTarget { ast_blake3: _, expr } => validate_expr(expr, SEXP_EXPR_BASE_DEPTH),
     }
 }
 
@@ -909,96 +900,45 @@ pub fn compute_obligation_expr_blake3(expr: &ObligationExprSexp) -> [u8; 32] {
 
 fn validate_obligation_consistency(ob: &BoundObligationSexp) -> Result<(), SexpError> {
     let BoundObligationSexp {
-        version: _,
-        manifest_blake3,
-        spec_id,
-        contract_id,
-        abi_id,
-        semantics_closure_blake3,
-        target_theorem_ast_blake3,
-        artifact_blake3,
-        ref allowed_sw_imports,
-        max_stack_bytes,
-        max_unverified_rx_bytes,
-        hardening_policy,
-        ref clauses,
+        version: _, manifest_blake3, spec_id, contract_id, abi_id, semantics_closure_blake3,
+        target_theorem_ast_blake3, artifact_blake3, ref allowed_sw_imports, max_stack_bytes,
+        max_unverified_rx_bytes, hardening_policy, ref clauses,
     } = *ob;
     let recomputed = compute_spec_profile_manifest_blake3(&SpecProfileIdentityInput {
-        spec_id,
-        contract_id,
-        abi_id,
-        semantics_closure_blake3,
-        target_theorem_ast_blake3,
-        allowed_sw_imports: allowed_sw_imports.clone(),
-        max_stack_bytes,
-        max_unverified_rx_bytes,
-        hardening_policy,
+        spec_id, contract_id, abi_id, semantics_closure_blake3, target_theorem_ast_blake3,
+        allowed_sw_imports: allowed_sw_imports.clone(), max_stack_bytes, max_unverified_rx_bytes, hardening_policy,
     });
     if recomputed != manifest_blake3 {
-        return Err(SexpError::new(
-            E_SEXP_MANIFEST_MISMATCH,
-            "S-expr `manifest` digest does not match recomputed SpecProfileManifest identity digest",
-        ));
+        return Err(SexpError::new(E_SEXP_MANIFEST_MISMATCH, "S-expr `manifest` digest does not match recomputed SpecProfileManifest identity digest"));
     }
     for clause in clauses {
         validate_clause(clause)?;
         match clause {
-            ObligationClauseSexp::ArtifactBytes { digest, byte_len: _ } => {
-                if digest != &artifact_blake3 {
-                    return Err(SexpError::new(
-                        E_SEXP_CLAUSE_MISMATCH,
-                        "`artifact-bytes` clause digest does not match obligation `artifact` digest",
-                    ));
-                }
+            ObligationClauseSexp::ArtifactBytes { digest, byte_len: _ } if digest != &artifact_blake3 => {
+                return Err(SexpError::new(E_SEXP_CLAUSE_MISMATCH, "`artifact-bytes` clause digest does not match obligation `artifact` digest"));
             }
-            ObligationClauseSexp::StackBound { max_bytes } => {
-                if *max_bytes > max_stack_bytes {
-                    return Err(SexpError::new(
-                        E_SEXP_CLAUSE_MISMATCH,
-                        format!("`stack-bound` ({max_bytes}) exceeds manifest `max-stack-bytes` ({max_stack_bytes})"),
-                    ));
-                }
+            ObligationClauseSexp::StackBound { max_bytes } if *max_bytes > max_stack_bytes => {
+                return Err(SexpError::new(E_SEXP_CLAUSE_MISMATCH, format!("`stack-bound` ({max_bytes}) exceeds manifest `max-stack-bytes` ({max_stack_bytes})")));
             }
-            ObligationClauseSexp::UnverifiedRxBound { max_bytes } => {
-                if *max_bytes > max_unverified_rx_bytes {
-                    return Err(SexpError::new(
-                        E_SEXP_CLAUSE_MISMATCH,
-                        format!(
-                            "`unverified-rx-bound` ({max_bytes}) exceeds manifest `max-unverified-rx-bytes` ({max_unverified_rx_bytes})"
-                        ),
-                    ));
-                }
+            ObligationClauseSexp::UnverifiedRxBound { max_bytes } if *max_bytes > max_unverified_rx_bytes => {
+                return Err(SexpError::new(E_SEXP_CLAUSE_MISMATCH, format!("`unverified-rx-bound` ({max_bytes}) exceeds manifest `max-unverified-rx-bytes` ({max_unverified_rx_bytes})")));
             }
-            ObligationClauseSexp::ImportBinding {
-                sw_import_id,
-                callee_offset: _,
-            } => {
-                if allowed_sw_imports.binary_search(sw_import_id).is_err() {
-                    return Err(SexpError::new(
-                        E_SEXP_CLAUSE_MISMATCH,
-                        "`import-binding` SwImportId is not in manifest `sw-imports`",
-                    ));
-                }
+            ObligationClauseSexp::ImportBinding { sw_import_id, callee_offset: _ } if allowed_sw_imports.binary_search(sw_import_id).is_err() => {
+                return Err(SexpError::new(E_SEXP_CLAUSE_MISMATCH, "`import-binding` SwImportId is not in manifest `sw-imports`"));
             }
             ObligationClauseSexp::TheoremTarget { ast_blake3, expr } => {
                 if ast_blake3 != &target_theorem_ast_blake3 {
-                    return Err(SexpError::new(
-                        E_SEXP_CLAUSE_MISMATCH,
-                        "`theorem-target` ast_blake3 does not match manifest `theorem-ast`",
-                    ));
+                    return Err(SexpError::new(E_SEXP_CLAUSE_MISMATCH, "`theorem-target` ast_blake3 does not match manifest `theorem-ast`"));
                 }
                 let actual_expr_blake3 = compute_obligation_expr_blake3(expr);
                 if &actual_expr_blake3 != ast_blake3 {
-                    return Err(SexpError::new(
-                        E_SEXP_CLAUSE_MISMATCH,
-                        format!(
-                            "`theorem-target` expr digest `{}` does not match ast_blake3 `{}`",
-                            encode_hex(&actual_expr_blake3),
-                            encode_hex(ast_blake3)
-                        ),
-                    ));
+                    return Err(SexpError::new(E_SEXP_CLAUSE_MISMATCH, format!("`theorem-target` expr digest `{}` does not match ast_blake3 `{}`", encode_hex(&actual_expr_blake3), encode_hex(ast_blake3))));
                 }
             }
+            ObligationClauseSexp::ArtifactBytes { digest: _, byte_len: _ }
+            | ObligationClauseSexp::StackBound { max_bytes: _ }
+            | ObligationClauseSexp::UnverifiedRxBound { max_bytes: _ }
+            | ObligationClauseSexp::ImportBinding { sw_import_id: _, callee_offset: _ } => {}
         }
     }
     Ok(())
@@ -1017,65 +957,27 @@ fn write_sexp_string(out: &mut String, s: &str) {
     out.push('"');
 }
 
-fn write_sexp_hex32(out: &mut String, bytes: &[u8; 32]) {
-    write_sexp_string(out, &encode_hex(bytes));
-}
-
-fn write_sexp_bool(out: &mut String, b: bool) {
-    out.push_str(if b { "true" } else { "false" });
-}
+fn write_sexp_hex32(out: &mut String, bytes: &[u8; 32]) { write_sexp_string(out, &encode_hex(bytes)); }
+fn write_sexp_bool(out: &mut String, b: bool) { out.push_str(if b { "true" } else { "false" }); }
 
 fn write_expr_sexp(out: &mut String, expr: &ObligationExprSexp) {
     match expr {
-        ObligationExprSexp::Hash(bytes) => {
-            out.push_str("(hash ");
-            write_sexp_hex32(out, bytes);
-            out.push(')');
-        }
-        ObligationExprSexp::Nat(n) => {
-            out.push_str("(nat ");
-            out.push_str(&n.to_string());
-            out.push(')');
-        }
-        ObligationExprSexp::Bool(b) => {
-            out.push_str("(bool ");
-            write_sexp_bool(out, *b);
-            out.push(')');
-        }
-        ObligationExprSexp::BVar(idx) => {
-            out.push_str("(bvar ");
-            out.push_str(&idx.to_string());
-            out.push(')');
-        }
+        ObligationExprSexp::Hash(bytes) => { out.push_str("(hash "); write_sexp_hex32(out, bytes); out.push(')'); }
+        ObligationExprSexp::Nat(n) => { out.push_str("(nat "); out.push_str(&n.to_string()); out.push(')'); }
+        ObligationExprSexp::Bool(b) => { out.push_str("(bool "); write_sexp_bool(out, *b); out.push(')'); }
+        ObligationExprSexp::BVar(idx) => { out.push_str("(bvar "); out.push_str(&idx.to_string()); out.push(')'); }
         ObligationExprSexp::App { head, args } => {
-            out.push_str("(app ");
-            out.push_str(head);
-            for arg in args {
-                out.push(' ');
-                write_expr_sexp(out, arg);
-            }
+            out.push_str("(app "); out.push_str(head);
+            for arg in args { out.push(' '); write_expr_sexp(out, arg); }
             out.push(')');
         }
-        ObligationExprSexp::Eq { lhs, rhs } => {
-            out.push_str("(eq ");
-            write_expr_sexp(out, lhs);
-            out.push(' ');
-            write_expr_sexp(out, rhs);
-            out.push(')');
-        }
-        ObligationExprSexp::Le { lhs, rhs } => {
-            out.push_str("(le ");
-            write_expr_sexp(out, lhs);
-            out.push(' ');
-            write_expr_sexp(out, rhs);
-            out.push(')');
+        ObligationExprSexp::Eq { lhs, rhs } | ObligationExprSexp::Le { lhs, rhs } => {
+            out.push_str(if matches!(expr, ObligationExprSexp::Eq { lhs: _, rhs: _ }) { "(eq " } else { "(le " });
+            write_expr_sexp(out, lhs); out.push(' '); write_expr_sexp(out, rhs); out.push(')');
         }
         ObligationExprSexp::And(items) => {
             out.push_str("(and");
-            for item in items {
-                out.push(' ');
-                write_expr_sexp(out, item);
-            }
+            for item in items { out.push(' '); write_expr_sexp(out, item); }
             out.push(')');
         }
     }
@@ -1083,40 +985,11 @@ fn write_expr_sexp(out: &mut String, expr: &ObligationExprSexp) {
 
 fn write_clause_sexp(out: &mut String, clause: &ObligationClauseSexp) {
     match clause {
-        ObligationClauseSexp::ArtifactBytes { digest, byte_len } => {
-            out.push_str("(artifact-bytes ");
-            write_sexp_hex32(out, digest);
-            out.push(' ');
-            out.push_str(&byte_len.to_string());
-            out.push(')');
-        }
-        ObligationClauseSexp::StackBound { max_bytes } => {
-            out.push_str("(stack-bound ");
-            out.push_str(&max_bytes.to_string());
-            out.push(')');
-        }
-        ObligationClauseSexp::UnverifiedRxBound { max_bytes } => {
-            out.push_str("(unverified-rx-bound ");
-            out.push_str(&max_bytes.to_string());
-            out.push(')');
-        }
-        ObligationClauseSexp::ImportBinding {
-            sw_import_id,
-            callee_offset,
-        } => {
-            out.push_str("(import-binding ");
-            write_sexp_hex32(out, sw_import_id);
-            out.push(' ');
-            out.push_str(&callee_offset.to_string());
-            out.push(')');
-        }
-        ObligationClauseSexp::TheoremTarget { ast_blake3, expr } => {
-            out.push_str("(theorem-target ");
-            write_sexp_hex32(out, ast_blake3);
-            out.push(' ');
-            write_expr_sexp(out, expr);
-            out.push(')');
-        }
+        ObligationClauseSexp::ArtifactBytes { digest, byte_len } => { out.push_str("(artifact-bytes "); write_sexp_hex32(out, digest); out.push(' '); out.push_str(&byte_len.to_string()); out.push(')'); }
+        ObligationClauseSexp::StackBound { max_bytes } => { out.push_str("(stack-bound "); out.push_str(&max_bytes.to_string()); out.push(')'); }
+        ObligationClauseSexp::UnverifiedRxBound { max_bytes } => { out.push_str("(unverified-rx-bound "); out.push_str(&max_bytes.to_string()); out.push(')'); }
+        ObligationClauseSexp::ImportBinding { sw_import_id, callee_offset } => { out.push_str("(import-binding "); write_sexp_hex32(out, sw_import_id); out.push(' '); out.push_str(&callee_offset.to_string()); out.push(')'); }
+        ObligationClauseSexp::TheoremTarget { ast_blake3, expr } => { out.push_str("(theorem-target "); write_sexp_hex32(out, ast_blake3); out.push(' '); write_expr_sexp(out, expr); out.push(')'); }
     }
 }
 
