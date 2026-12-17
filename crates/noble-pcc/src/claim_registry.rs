@@ -4,6 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use noble_pcc_elf_core::receipt_admit_core::{
+    validate_claim_registry_join_pair, ClaimJoinPairError, ClaimJoinPairInput, CoreClaimKind,
+    CoreClaimProvenance,
+};
+
 use crate::loader_image::ReplayedKernelClaim;
 
 pub const CLAIM_RECORD_DOMAIN: &str = "noble-claim-record/v2";
@@ -46,6 +51,13 @@ impl ClaimKind {
     pub fn all() -> [Self; 5] {
         [Self::ModelTheorem, Self::SourceProperty, Self::ByteRefinement, Self::ImageComposition, Self::ObservedRun]
     }
+    const fn to_core(self) -> CoreClaimKind {
+        match self {
+            Self::ModelTheorem => CoreClaimKind::ModelTheorem, Self::SourceProperty => CoreClaimKind::SourceProperty,
+            Self::ByteRefinement => CoreClaimKind::ByteRefinement, Self::ImageComposition => CoreClaimKind::ImageComposition,
+            Self::ObservedRun => CoreClaimKind::ObservedRun,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -54,6 +66,12 @@ pub enum ClaimProvenance { DeclarativeDisplayOnly, CheckerReplayed }
 impl ClaimProvenance {
     pub fn tag(self) -> &'static str {
         match self { Self::DeclarativeDisplayOnly => "declarative-display-only", Self::CheckerReplayed => "checker-replayed" }
+    }
+    const fn to_core(self) -> CoreClaimProvenance {
+        match self { Self::DeclarativeDisplayOnly => CoreClaimProvenance::DeclarativeDisplayOnly, Self::CheckerReplayed => CoreClaimProvenance::CheckerReplayed }
+    }
+    const fn from_core(p: CoreClaimProvenance) -> Self {
+        match p { CoreClaimProvenance::DeclarativeDisplayOnly => Self::DeclarativeDisplayOnly, CoreClaimProvenance::CheckerReplayed => Self::CheckerReplayed }
     }
 }
 
@@ -253,33 +271,34 @@ impl ClaimRegistry {
             let br = &br_entry.record;
             for sp_entry in &source_props {
                 let sp = &sp_entry.record;
-                if br.entry_symbol == sp.entry_symbol && br.abi_id == sp.abi_id
-                    && !sp.observation_model.trim().is_empty() && !br.observation_model.trim().is_empty()
-                {
-                    metadata_matched = true;
-                    let Some(composition_theorem) = br.composition_theorem.as_deref().map(str::trim).filter(|s| !s.is_empty()) else { continue; };
-                    theorem_matched = true;
-                    if br.assumptions == sp.assumptions {
-                        let provenance = if br_entry.provenance == ClaimProvenance::CheckerReplayed && sp_entry.provenance == ClaimProvenance::CheckerReplayed {
-                            ClaimProvenance::CheckerReplayed
-                        } else {
-                            ClaimProvenance::DeclarativeDisplayOnly
-                        };
+                let comp_thm = br.composition_theorem.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let pair_in = ClaimJoinPairInput {
+                    br_kind: br.kind.to_core(), sp_kind: sp.kind.to_core(),
+                    target_spec_id: spec_id, target_contract_id: contract_id,
+                    target_canonical_ssa_blake3: canonical_ssa_blake3, target_artifact_blake3: artifact_blake3,
+                    br_spec_id: br.spec_id, br_contract_id: br.contract_id, br_canonical_ssa_blake3: br.canonical_ssa_blake3, br_artifact_blake3: br.artifact_blake3,
+                    sp_spec_id: sp.spec_id, sp_contract_id: sp.contract_id, sp_canonical_ssa_blake3: sp.canonical_ssa_blake3,
+                    br_abi_id: br.abi_id, sp_abi_id: sp.abi_id, entry_symbol_matches: br.entry_symbol == sp.entry_symbol,
+                    sp_observation_model_nonempty: !sp.observation_model.trim().is_empty(), br_observation_model_nonempty: !br.observation_model.trim().is_empty(),
+                    has_nonempty_composition_theorem: comp_thm.is_some(), assumptions_match: br.assumptions == sp.assumptions,
+                    br_provenance: br_entry.provenance.to_core(), sp_provenance: sp_entry.provenance.to_core(),
+                };
+                match (validate_claim_registry_join_pair(&pair_in), comp_thm) {
+                    (Ok(core_prov), Some(composition_theorem)) => {
+                        metadata_matched = true; theorem_matched = true;
+                        let provenance = ClaimProvenance::from_core(core_prov);
                         let joined = JoinedKernelClaim {
                             source_property_claim_id: sp.claim_id, byte_refinement_claim_id: br.claim_id,
                             entry_symbol: br.entry_symbol.clone(), spec_id, contract_id, abi_id: br.abi_id,
-                            canonical_ssa_blake3, artifact_blake3,
-                            source_observation_model: sp.observation_model.clone(),
-                            target_observation_model: br.observation_model.clone(),
-                            composition_theorem: composition_theorem.to_string(), provenance,
+                            canonical_ssa_blake3, artifact_blake3, source_observation_model: sp.observation_model.clone(),
+                            target_observation_model: br.observation_model.clone(), composition_theorem: composition_theorem.to_string(), provenance,
                         };
-                        if provenance == ClaimProvenance::CheckerReplayed {
-                            return Ok(joined);
-                        }
-                        if fallback.is_none() {
-                            fallback = Some(joined);
-                        }
+                        if provenance == ClaimProvenance::CheckerReplayed { return Ok(joined); }
+                        if fallback.is_none() { fallback = Some(joined); }
                     }
+                    (Ok(_), None) | (Err(ClaimJoinPairError::MissingCompositionTheorem), _) => { metadata_matched = true; }
+                    (Err(ClaimJoinPairError::ClaimAssumptionMismatch), _) => { metadata_matched = true; theorem_matched = true; }
+                    (Err(ClaimJoinPairError::ClaimMetadataMismatch | ClaimJoinPairError::MissingByteRefinement | ClaimJoinPairError::MissingSourceProperty), _) => {}
                 }
             }
         }
