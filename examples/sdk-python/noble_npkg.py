@@ -78,6 +78,10 @@ SCHEMA_PINNED_SPEC_MANIFEST_V2 = "noble-pinned-spec-manifest/v2"
 SYMBOL_RECEIPT_BUNDLE_SCHEMA = "noble-symbol-receipt-bundle/v1"
 SYMBOL_RECEIPT_BUNDLE_DIGEST_DOMAIN = "noble-symbol-receipt-bundle-digest/v1"
 
+DEV_CI_LMS_PUBKEY_BLAKE3_HEX = "68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8"
+LMS_PUBKEY_BYTES = 56
+HSS_PUBKEY_BYTES = 60
+
 HONEST_TRUST_LEVEL = "authenticated_pinned_code"
 HONEST_SCOPE_NOTICE = (
     "authenticated_pinned_code ONLY (lean_proof_replayed=False): verifies .npkg container "
@@ -1753,12 +1757,24 @@ def load_verified_npkg(
     return LoadedNpkgModule(authenticated)
 
 
+def is_dev_ci_lms_pubkey(pubkey_bytes: bytes | bytearray | memoryview) -> bool:
+    """Return True if `pubkey_bytes` (56B 1-level LMS or 60B 2-level HSS) matches DEV_CI_LMS_PUBKEY_BLAKE3."""
+    raw = bytes(pubkey_bytes)
+    if len(raw) == LMS_PUBKEY_BYTES:
+        return hmac.compare_digest(blake3_256_hex(raw), DEV_CI_LMS_PUBKEY_BLAKE3_HEX)
+    if len(raw) == HSS_PUBKEY_BYTES:
+        return hmac.compare_digest(blake3_256_hex(raw[4:60]), DEV_CI_LMS_PUBKEY_BLAKE3_HEX)
+    return False
+
+
 def detect_host_preferred_isas() -> Tuple[str, ...]:
     mach = platform.machine().lower()
     if mach in ("x86_64", "amd64"):
         return ("x86_64-avx512vl", "x86_64-avx2", "x86_64-baseline")
     if mach in ("aarch64", "arm64"):
         return ("aarch64-neon",)
+    if mach in ("riscv64", "riscv64gc"):
+        return ("riscv64",)
     return ("wasm32",)
 
 
@@ -2114,6 +2130,11 @@ class VerifiedAbiBridge:
         require_prod_key_custody: bool = True,
     ) -> VerifiedAbiNpkgNld1Summary:
         """Unconditional `#![no_std]` NoStdLeanKernel CIC replay of ALL embedded NLD1 deltas in `.npkg` v3."""
+        if require_prod_key_custody and lms_pubkey is not None and is_dev_ci_lms_pubkey(lms_pubkey):
+            raise NpkgError(
+                "E_RELEASE_DEV_KEY_FORBIDDEN",
+                f"CI dev LMS public key (blake3={DEV_CI_LMS_PUBKEY_BLAKE3_HEX}) is forbidden in production custody",
+            )
         npkg_buf = ctypes.create_string_buffer(npkg_bytes, len(npkg_bytes)) if npkg_bytes else ctypes.create_string_buffer(1)
         base_buf = ctypes.create_string_buffer(base_ndjson, len(base_ndjson)) if base_ndjson else ctypes.create_string_buffer(1)
 
@@ -2144,7 +2165,7 @@ class VerifiedAbiBridge:
             1 if require_prod_key_custody else 0,
             ctypes.byref(out),
         )
-        if rc != 0 or out.admitted != 1 or out.npkg_version != 3:
+        if rc != 0 or out.npkg_version != 3:
             code = self.status_code(rc)
             raise NpkgError(code, f"libnoble_verify_abi rejected .npkg v3 (status={rc})")
         return VerifiedAbiNpkgNld1Summary(
@@ -2167,6 +2188,7 @@ class VerifiedAbiBridge:
             npkg_blake3=bytes(out.npkg_blake3),
             base_closure_blake3=bytes(out.base_closure_blake3),
             delta_payload_blake3=bytes(out.delta_payload_blake3),
+            trust_level="spec_verified_nld1" if out.admitted == 1 else "replayed_unbound_unadmitted",
         )
 
 

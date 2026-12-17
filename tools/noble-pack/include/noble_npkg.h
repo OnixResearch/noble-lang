@@ -416,18 +416,7 @@ static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err
 #ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
     noble_npkg_verify_out_t abi_out;
     memset(&abi_out, 0, sizeof(abi_out));
-    int32_t abi_rc = noble_verify_npkg_v2_abi(
-        snapshot,
-        fsz,
-        NULL,
-        0u,
-        NOBLE_ABI_ISA_NONE,
-        NULL,
-        NULL,
-        NULL,
-        NULL,
-        0u,
-        &abi_out);
+    int32_t abi_rc = noble_baremetal_verify_npkg_abi(snapshot, fsz, &abi_out);
     if (abi_rc != NOBLE_ABI_OK) {
         free(snapshot);
         noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
@@ -563,13 +552,17 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open(const char *path, noble_npkg_t *ou
 }
 
 #ifdef NOBLE_NPKG_VERIFIED_ABI_ACTIVE
-static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1_pinned(
     const char *path,
     const uint8_t *base_ndjson,
     size_t base_ndjson_len,
     const uint8_t *nld1_bytes,
     size_t nld1_len,
     const char *target_root,
+    const uint8_t *expected_spec_id_32,
+    const uint8_t *expected_exec_text_blake3_32,
+    const uint8_t *expected_base_closure_blake3_32,
+    const uint8_t *expected_delta_payload_blake3_32,
     noble_npkg_t *out,
     noble_npkg_nld1_verify_out_t *nld1_out,
     const char **err_out) {
@@ -629,14 +622,16 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
         nld1_len,
         (const uint8_t *)target_root,
         strlen(target_root),
-        NULL,
-        NULL,
-        NULL,
-        NULL,
+        expected_spec_id_32,
+        expected_exec_text_blake3_32,
+        expected_base_closure_blake3_32,
+        expected_delta_payload_blake3_32,
         &local_nld1);
     if (abi_rc != NOBLE_ABI_OK || local_nld1.admitted != 1u) {
         free(snapshot);
-        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        noble_npkg_set_err_(
+            err_out,
+            abi_rc != NOBLE_ABI_OK ? noble_verify_abi_status_code(abi_rc) : "E_NLD1_DELTA_PIN_MISMATCH");
         return false;
     }
 
@@ -697,6 +692,32 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
     return true;
 }
 
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
+    const char *path,
+    const uint8_t *base_ndjson,
+    size_t base_ndjson_len,
+    const uint8_t *nld1_bytes,
+    size_t nld1_len,
+    const char *target_root,
+    noble_npkg_t *out,
+    noble_npkg_nld1_verify_out_t *nld1_out,
+    const char **err_out) {
+    return noble_npkg_open_nld1_pinned(
+        path,
+        base_ndjson,
+        base_ndjson_len,
+        nld1_bytes,
+        nld1_len,
+        target_root,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        out,
+        nld1_out,
+        err_out);
+}
+
 /* Open a `.npkg` v3 container with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
  * 100% of embedded per-symbol NLD1 proofs BEFORE `mprotect(PROT_READ | PROT_EXEC)` (`r[NPKGV3-LOADER-01]`).
  * Rejects legacy unreplayed v1/v2 containers (E_NPKG_LEGACY_UNREPLAYED_RETIRED), CI dev keys
@@ -718,8 +739,16 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
         return false;
     }
+    if (nld1_out != NULL) {
+        memset(nld1_out, 0, sizeof(*nld1_out));
+    }
     memset(out, 0, sizeof(*out));
     out->fd = -1;
+    if (require_prod_key_custody != 0u && lms_pubkey != NULL &&
+        noble_npkg_is_dev_ci_lms_pubkey(lms_pubkey, lms_pubkey_len)) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_DEV_KEY_FORBIDDEN));
+        return false;
+    }
 
     int oflags = O_RDONLY | O_CLOEXEC;
 #ifdef O_NOFOLLOW
@@ -773,7 +802,9 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(
         &local_v3);
     if (abi_rc != NOBLE_ABI_OK || local_v3.admitted != 1u || local_v3.npkg_version != 3u) {
         free(snapshot);
-        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        noble_npkg_set_err_(
+            err_out,
+            abi_rc != NOBLE_ABI_OK ? noble_verify_abi_status_code(abi_rc) : "E_NPKG_V3_UNBOUND_STATEMENT");
         return false;
     }
 
@@ -914,6 +945,8 @@ static NOBLE_NPKG_UNUSED uint32_t noble_npkg_detect_host_isa_caps(void) {
     caps |= NOBLE_NPKG_ISA_AARCH64_NEON;
 #endif
     return caps;
+#elif defined(__riscv) && (__riscv_xlen == 64)
+    return NOBLE_NPKG_ISA_RISCV64;
 #elif defined(__wasm32__)
     return NOBLE_NPKG_ISA_WASM32;
 #else

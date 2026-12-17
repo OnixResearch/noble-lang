@@ -854,9 +854,10 @@ fn abi_verify_npkg_nld1_positive_and_fail_closed_negatives() {
         fs::read(suite_root.join("fixtures/v1_single_isa.npkg")).expect("read v1_single_isa.npkg");
     let (base_ndjson, nld1_wire, base_closure, target_root) = build_synthetic_nld1_fixture();
 
-    // 1. Positive admission: valid `.npkg` + valid `#![no_std]` CIC `NLD1` proof.
-    let mut out = NobleNpkgNld1VerifyOut::zeroed();
-    let rc = unsafe {
+    // 0. Negative control (P0-1): pairing an arbitrary `.npkg` with an unbound `NLD1`
+    //    (no witness commitment and no caller delta+package pins) MUST fail closed!
+    let mut unbound_out = NobleNpkgNld1VerifyOut::zeroed();
+    let rc_unbound = unsafe {
         noble_abi_verify_npkg_nld1(
             npkg_bytes.as_ptr(),
             npkg_bytes.len(),
@@ -870,6 +871,36 @@ fn abi_verify_npkg_nld1_positive_and_fail_closed_negatives() {
             core::ptr::null(),
             base_closure.as_ptr(),
             core::ptr::null(),
+            &mut unbound_out,
+        )
+    };
+    assert_eq!(rc_unbound, AbiStatus::Nld1DeltaPinMismatch.as_i32());
+    assert_eq!(unbound_out.admitted, 0);
+
+    // 1. Positive admission: valid `.npkg` + valid `#![no_std]` CIC `NLD1` proof cryptographically
+    //    pinned via caller `(expected_spec_id, expected_exec_text_blake3, expected_delta_payload_blake3)`.
+    let mut bm_npkg = NobleNpkgVerifyOut::zeroed();
+    let rc_bm = unsafe {
+        noble_baremetal_verify_npkg_abi(npkg_bytes.as_ptr(), npkg_bytes.len(), &mut bm_npkg)
+    };
+    assert_eq!(rc_bm, AbiStatus::Ok.as_i32());
+    let delta_payload_pin: [u8; 32] = nld1_wire[64..96].try_into().expect("nld1 payload hash");
+
+    let mut out = NobleNpkgNld1VerifyOut::zeroed();
+    let rc = unsafe {
+        noble_abi_verify_npkg_nld1(
+            npkg_bytes.as_ptr(),
+            npkg_bytes.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            nld1_wire.as_ptr(),
+            nld1_wire.len(),
+            target_root.as_ptr(),
+            target_root.len(),
+            bm_npkg.spec_id.as_ptr(),
+            bm_npkg.exec_text_blake3.as_ptr(),
+            base_closure.as_ptr(),
+            delta_payload_pin.as_ptr(),
             &mut out,
         )
     };
@@ -1215,6 +1246,10 @@ int main(int argc, char **argv) {
     assert(noble_npkg_open(argv[1], &pkg, &err));
     assert(pkg.full_verified);
     assert(pkg.sym_count == 2);
+    uint8_t pinned_spec_id[32];
+    uint8_t pinned_exec_b3[32];
+    memcpy(pinned_spec_id, pkg.header.spec_id, 32u);
+    memcpy(pinned_exec_b3, pkg.header.exec_text_blake3, 32u);
 #if defined(__x86_64__)
     add_u32_fn fn = (add_u32_fn)noble_npkg_lookup(&pkg, "noble_add_u32");
     assert(fn != NULL);
@@ -1233,11 +1268,23 @@ int main(int argc, char **argv) {
     uint8_t *base_buf = read_all(argv[3], &base_len);
     uint8_t *nld1_buf = read_all(argv[4], &nld1_len);
     uint8_t *bad_nld1_buf = read_all(argv[5], &bad_nld1_len);
+    assert(nld1_len >= 96u);
+
+    /* Unbound pairing (no witness hash & no caller pins) MUST fail closed BEFORE mprotect(RX). */
+    noble_npkg_t unbound_pkg;
+    noble_npkg_nld1_verify_out_t unbound_out;
+    err = NULL;
+    assert(!noble_npkg_open_nld1(argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6], &unbound_pkg, &unbound_out, &err));
+    assert(unbound_out.admitted == 0u);
+    assert(err != NULL && strcmp(err, "E_NLD1_DELTA_PIN_MISMATCH") == 0);
 
     noble_npkg_t nld1_pkg;
     noble_npkg_nld1_verify_out_t nld1_out;
     err = NULL;
-    assert(noble_npkg_open_nld1(argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6], &nld1_pkg, &nld1_out, &err));
+    assert(noble_npkg_open_nld1_pinned(
+        argv[1], base_buf, base_len, nld1_buf, nld1_len, argv[6],
+        pinned_spec_id, pinned_exec_b3, NULL, nld1_buf + 64u,
+        &nld1_pkg, &nld1_out, &err));
     assert(nld1_out.admitted == 1u);
     assert(nld1_out.delta_checked_theorems == 1u);
 #if defined(__x86_64__)
@@ -1251,7 +1298,10 @@ int main(int argc, char **argv) {
     noble_npkg_t bad_nld1_pkg;
     noble_npkg_nld1_verify_out_t bad_nld1_out;
     err = NULL;
-    assert(!noble_npkg_open_nld1(argv[1], base_buf, base_len, bad_nld1_buf, bad_nld1_len, argv[6], &bad_nld1_pkg, &bad_nld1_out, &err));
+    assert(!noble_npkg_open_nld1_pinned(
+        argv[1], base_buf, base_len, bad_nld1_buf, bad_nld1_len, argv[6],
+        pinned_spec_id, pinned_exec_b3, NULL, nld1_buf + 64u,
+        &bad_nld1_pkg, &bad_nld1_out, &err));
     assert(bad_nld1_out.admitted == 0u);
     assert(err != NULL && strcmp(err, "E_DELTA_PAYLOAD_HASH_MISMATCH") == 0);
     assert(noble_npkg_exec_mmap_count() == mmaps_before_nld1);
@@ -1345,8 +1395,9 @@ fn baremetal_nostd_npkg_verifier_and_c99_delegation_parity() {
             status_code_str(bm_rc)
         );
 
-        let mut hosted_out = NobleNpkgVerifyOut::zeroed();
-        let hosted_rc = unsafe {
+        // P0-5: all-NULL manifest + all-NULL pins MUST be rejected by `noble_verify_npkg_v2_abi`.
+        let mut null_out = NobleNpkgVerifyOut::zeroed();
+        let null_rc = unsafe {
             noble_verify_npkg_v2_abi(
                 bytes.as_ptr(),
                 bytes.len(),
@@ -1358,11 +1409,40 @@ fn baremetal_nostd_npkg_verifier_and_c99_delegation_parity() {
                 core::ptr::null(),
                 core::ptr::null(),
                 0,
+                &mut null_out,
+            )
+        };
+        assert_eq!(null_rc, AbiStatus::InvalidArg.as_i32(), "{label}: all-NULL v2 ABI must reject");
+        assert_eq!(null_out, NobleNpkgVerifyOut::zeroed());
+
+        let mut hosted_out = NobleNpkgVerifyOut::zeroed();
+        let hosted_rc = unsafe {
+            noble_verify_npkg_v2_abi(
+                bytes.as_ptr(),
+                bytes.len(),
+                core::ptr::null(),
+                0,
+                0,
+                bm_out.spec_id.as_ptr(),
+                bm_out.exec_text_blake3.as_ptr(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
                 &mut hosted_out,
             )
         };
         assert_eq!(hosted_rc, AbiStatus::Ok.as_i32());
         assert_eq!(bm_out, hosted_out, "{label}: baremetal vs hosted output drift");
+
+        // P0-4: unaligned output pointer (`+1` offset byte buffer) MUST NOT trigger UB.
+        let mut unaligned_buf = vec![0xAAu8; core::mem::size_of::<NobleNpkgVerifyOut>() + 1];
+        let unaligned_ptr = unaligned_buf[1..].as_mut_ptr() as *mut NobleNpkgVerifyOut;
+        let rc_unaligned = unsafe {
+            noble_baremetal_verify_npkg_abi(bytes.as_ptr(), bytes.len(), unaligned_ptr)
+        };
+        assert_eq!(rc_unaligned, AbiStatus::Ok.as_i32());
+        let decoded_unaligned = unsafe { unaligned_ptr.read_unaligned() };
+        assert_eq!(decoded_unaligned, bm_out);
 
         // 1-bit tamper controls across header, payload, and exec_text MUST fail closed & zero out.
         for flip_off in [16usize, 480usize, bm_out.payload_off as usize, bm_out.exec_text_off as usize] {
@@ -1537,7 +1617,7 @@ fn npkg_v3_abi_replay_tamper_forged_and_legacy_rejection() {
 
     let mut exec_text = vec![0u8; 64];
     exec_text[0] = 0xc3;
-    let payload = [0x7fu8, b'E', b'L', b'F', 2, 1, 1, 0];
+    let payload = [0u8; 64];
     let spec_id = [0x11u8; 32];
     let exec_b3 = *blake3::hash(&exec_text).as_bytes();
 
@@ -1566,6 +1646,27 @@ fn npkg_v3_abi_replay_tamper_forged_and_legacy_rejection() {
     })
     .expect("build v3");
 
+    // All-NULL auth+pins on v3 MUST fail closed (`InvalidArg`).
+    let mut null_v3_out = NobleNpkgNld1VerifyOut::zeroed();
+    let st_null_v3 = unsafe {
+        noble_abi_verify_npkg_v3(
+            valid_v3.as_ptr(),
+            valid_v3.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            core::ptr::null(),
+            core::ptr::null(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            1,
+            &mut null_v3_out,
+        )
+    };
+    assert_eq!(st_null_v3, AbiStatus::InvalidArg as i32);
+    assert_eq!(null_v3_out.admitted, 0);
+
     let mut out = NobleNpkgNld1VerifyOut::zeroed();
     let st_ok = unsafe {
         noble_abi_verify_npkg_v3(
@@ -1584,8 +1685,201 @@ fn npkg_v3_abi_replay_tamper_forged_and_legacy_rejection() {
         )
     };
     assert_eq!(st_ok, AbiStatus::Ok as i32, "valid v3 must verify & replay");
-    assert_eq!(out.admitted, 1);
+    // Unbound C ABI replay (`expected_statements: None`) MUST report `admitted == 0` (P0-1).
+    assert_eq!(out.admitted, 0);
     assert_eq!(out.sym_count, 1);
+    assert_eq!(out.npkg_version, 3);
+    assert_eq!(out.delta_checked_theorems, 1);
+
+    // P1-3: 2-level HSS (`PinnedHssSignatureV3`) positive + forged-sig negative!
+    fn build_h5_lms_tree(
+        tree_i: [u8; 16],
+        seed: [u8; 32],
+        active_leaf: u32,
+    ) -> (
+        noble_verify_core::pqc_lms::LmsPublicKey,
+        Vec<[u8; 32]>,
+    ) {
+        use noble_pcc_elf_core::pqc_lms_core::{
+            lmots_chain_step, lmots_derive_kc, lms_internal_hash, lms_leaf_hash, CoreLmsTreeHeight,
+        };
+        use noble_verify_core::pqc_lms::{
+            shake256_32, LmsPublicKey, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
+        };
+        let max_leaves = 32u32;
+        let mut nodes = vec![[0u8; 32]; (max_leaves as usize) * 2];
+        for q in 0..max_leaves {
+            let kc = if q == active_leaf {
+                let q_be = q.to_be_bytes();
+                let mut zs = [[0u8; 32]; LMOTS_P];
+                for (i, z_slot) in zs.iter_mut().enumerate() {
+                    let mut buf = [0u8; 55];
+                    buf[0..16].copy_from_slice(&tree_i);
+                    buf[16..20].copy_from_slice(&q_be);
+                    buf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+                    buf[22] = 0xff;
+                    buf[23..55].copy_from_slice(&seed);
+                    let mut tmp = shake256_32(&buf);
+                    for j in 0..255u8 {
+                        tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                    }
+                    *z_slot = tmp;
+                }
+                lmots_derive_kc(&tree_i, &q_be, &zs)
+            } else {
+                let mut tag = [0u8; 52];
+                tag[0..16].copy_from_slice(&tree_i);
+                tag[16..20].copy_from_slice(&q.to_be_bytes());
+                tag[20..52].copy_from_slice(&seed);
+                shake256_32(&tag)
+            };
+            nodes[(max_leaves + q) as usize] = lms_leaf_hash(&tree_i, CoreLmsTreeHeight::H5, q, &kc);
+        }
+        for r in (1..max_leaves as usize).rev() {
+            nodes[r] = lms_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
+        }
+        let mut pk_raw = [0u8; 56];
+        pk_raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        pk_raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        pk_raw[8..24].copy_from_slice(&tree_i);
+        pk_raw[24..56].copy_from_slice(&nodes[1]);
+        let pk = LmsPublicKey::from_bytes(&pk_raw).expect("parse h5 pk");
+        (pk, nodes)
+    }
+
+    fn sign_h5_lms(
+        tree_i: [u8; 16],
+        seed: [u8; 32],
+        nodes: &[[u8; 32]],
+        q: u32,
+        c: [u8; 32],
+        msg: &[u8],
+    ) -> noble_verify_core::pqc_lms::LmsSignature {
+        use noble_pcc_elf_core::pqc_lms_core::{lmots_chain_step, lmots_q_with_cksm};
+        use noble_verify_core::pqc_lms::{
+            shake256_32, LmsSignature, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
+        };
+        let q_be = q.to_be_bytes();
+        let mut q_in = Vec::with_capacity(54 + msg.len());
+        q_in.extend_from_slice(&tree_i);
+        q_in.extend_from_slice(&q_be);
+        q_in.extend_from_slice(&[0x81u8, 0x81u8]);
+        q_in.extend_from_slice(&c);
+        q_in.extend_from_slice(msg);
+        let q_hash = shake256_32(&q_in);
+        let q_cksm = lmots_q_with_cksm(&q_hash);
+        let mut sig_raw = Vec::with_capacity(4 + 4 + 32 + LMOTS_P * 32 + 4 + 5 * 32);
+        sig_raw.extend_from_slice(&q_be);
+        sig_raw.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+        sig_raw.extend_from_slice(&c);
+        for i in 0..LMOTS_P {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(&tree_i);
+            buf[16..20].copy_from_slice(&q_be);
+            buf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+            buf[22] = 0xff;
+            buf[23..55].copy_from_slice(&seed);
+            let mut tmp = shake256_32(&buf);
+            for j in 0..q_cksm[i] {
+                tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+            }
+            sig_raw.extend_from_slice(&tmp);
+        }
+        sig_raw.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+        let mut node_num = (32 + q) as usize;
+        for _ in 0..5 {
+            sig_raw.extend_from_slice(&nodes[node_num ^ 1]);
+            node_num >>= 1;
+        }
+        LmsSignature::from_bytes(&sig_raw).expect("parse h5 sig")
+    }
+
+    let (top_pk, top_nodes) = build_h5_lms_tree([0x41u8; 16], [0x42u8; 32], 0);
+    let (child_pk, child_nodes) = build_h5_lms_tree([0x43u8; 16], [0x44u8; 32], 0);
+    let hss_pk = noble_verify_core::pqc_lms::HssPublicKey::from_top_lms_pubkey(top_pk);
+    let hss_pk_bytes = hss_pk.to_bytes();
+    let msg_v3 = verify_npkg_v3_structural_bytes(&valid_v3)
+        .unwrap()
+        .canonical_lms_signing_message_v3();
+    let sig0 = sign_h5_lms([0x41u8; 16], [0x42u8; 32], &top_nodes, 0, [0x54u8; 32], &child_pk.to_bytes());
+    let sig1 = sign_h5_lms([0x43u8; 16], [0x44u8; 32], &child_nodes, 0, [0x55u8; 32], &msg_v3);
+    let hss_sig = noble_verify_core::pqc_lms::HssSignature::from_parts(sig0, child_pk, sig1)
+        .expect("build hss sig");
+    let hss_sig_bytes = hss_sig.to_bytes();
+    let mut hss_out = NobleNpkgNld1VerifyOut::zeroed();
+    let st_hss = unsafe {
+        noble_abi_verify_npkg_v3(
+            valid_v3.as_ptr(),
+            valid_v3.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            spec_id.as_ptr(),
+            exec_b3.as_ptr(),
+            hss_pk_bytes.as_ptr(),
+            hss_pk_bytes.len(),
+            hss_sig_bytes.as_ptr(),
+            hss_sig_bytes.len(),
+            1,
+            &mut hss_out,
+        )
+    };
+    assert_eq!(st_hss, AbiStatus::Ok as i32, "valid 2-level HSS v3 must verify");
+    assert_eq!(hss_out.sym_count, 1);
+    assert_eq!(hss_out.admitted, 0);
+
+    let mut bad_hss_sig = hss_sig_bytes.clone();
+    let last_hss = bad_hss_sig.len() - 1;
+    bad_hss_sig[last_hss] ^= 0x01;
+    let mut bad_hss_out = NobleNpkgNld1VerifyOut::zeroed();
+    let st_bad_hss = unsafe {
+        noble_abi_verify_npkg_v3(
+            valid_v3.as_ptr(),
+            valid_v3.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            spec_id.as_ptr(),
+            exec_b3.as_ptr(),
+            hss_pk_bytes.as_ptr(),
+            hss_pk_bytes.len(),
+            bad_hss_sig.as_ptr(),
+            bad_hss_sig.len(),
+            1,
+            &mut bad_hss_out,
+        )
+    };
+    assert_eq!(st_bad_hss, AbiStatus::NpkgLmsSignatureInvalid as i32);
+    assert_eq!(bad_hss_out.admitted, 0);
+
+    // P0-4: unaligned `NobleBaseTableSlotDesc` array (`+1` byte offset) MUST NOT trigger UB.
+    let slot = NobleBaseTableSlotDesc {
+        dep_idx: 0,
+        entry_count: 1,
+        isa_wire_id: 3, // NSTO_ISA_X86_64_BASELINE
+        reserved: 0,
+        base_addr: 0x10000,
+        code_len: 0x1000,
+        generation: 1,
+        artifact_blake3: [0x11u8; 32],
+        code_blake3: [0x22u8; 32],
+    };
+    let mut aligned_digest = [0u8; 32];
+    let rc_aligned_bt = unsafe {
+        noble_compute_base_table_blake3_abi(&slot as *const _, 1, aligned_digest.as_mut_ptr())
+    };
+    assert_eq!(rc_aligned_bt, AbiStatus::Ok.as_i32());
+    let mut unaligned_slot_buf = vec![0x55u8; core::mem::size_of::<NobleBaseTableSlotDesc>() + 1];
+    let unaligned_slot_ptr = unaligned_slot_buf[1..].as_mut_ptr() as *mut NobleBaseTableSlotDesc;
+    unsafe { unaligned_slot_ptr.write_unaligned(slot); }
+    let mut unaligned_digest = [0u8; 32];
+    let rc_unaligned_bt = unsafe {
+        noble_compute_base_table_blake3_abi(
+            unaligned_slot_ptr as *const NobleBaseTableSlotDesc,
+            1,
+            unaligned_digest.as_mut_ptr(),
+        )
+    };
+    assert_eq!(rc_unaligned_bt, AbiStatus::Ok.as_i32());
+    assert_eq!(unaligned_digest, aligned_digest);
 
     // 1-bit tamper on embedded proof table MUST fail closed!
     let mut tampered_v3 = valid_v3.clone();

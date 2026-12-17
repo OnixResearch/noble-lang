@@ -262,6 +262,7 @@ impl State {
                 "max_in_flight_bytes must be >= 1",
             ));
         }
+        crate::admit::reject_dev_ci_pubkey(pubkey)?;
         let canonical_roots = canonicalize_allowed_roots(allowed_npkg_roots)?;
         let cache = crate::cache::PayloadStore::open(
             cache_dir.clone(),
@@ -483,8 +484,16 @@ impl State {
             guard.verifications_total = guard.verifications_total.saturating_add(1);
         }
 
+        crate::admit::reject_dev_ci_pubkey(&self.pubkey)?;
         let (admission, payload_slice) =
-            crate::admit::verify_npkg_bytes(&read.bytes, &self.pubkey, replay_policy)?;
+            if noble_witness_check::npkg_v3::is_npkg_v3_bytes(&read.bytes) {
+                return Err(crate::error::Failure::new(
+                    noble_verify_core::npkg_v3_core::E_NPKG_V3_UNBOUND_STATEMENT,
+                    "live socket admission for .npkg v3 requires consumer-owned expected_statements and BaseEnvCheckpoint via State::admit_v3_bytes / verify_npkg_v3_bytes_for_daemon",
+                ));
+            } else {
+                crate::admit::verify_npkg_bytes(&read.bytes, &self.pubkey, replay_policy)?
+            };
         admission.ensure_executable_if_required(kind)?;
 
         let cached = self
@@ -492,6 +501,52 @@ impl State {
             .materialize_verified(admission.artifact_blake3_hex(), payload_slice)?;
         let wire = build_admit_wire(&admission, &cached, false);
 
+        {
+            let mut guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
+            guard.insert_bounded(npkg_b3, CachedEntry { admission, cached });
+            record_kind_stat(&mut guard, kind);
+        }
+        Ok(wire)
+    }
+
+    /// Admit a statement-bound `.npkg` v3 package directly into the daemon cache & index
+    /// using the daemon's pinned LMS root key under `ProductionRelease` custody.
+    pub fn admit_v3_bytes(
+        &self,
+        npkg_bytes: &[u8],
+        kind: crate::admit::AdmissionKind,
+        signature: &noble_verify_core::pqc_lms::LmsSignature,
+        replay_policy: &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy<'_>,
+    ) -> Result<crate::rpc::protocol::AdmitWirePayload, crate::error::Failure> {
+        crate::admit::reject_dev_ci_pubkey(&self.pubkey)?;
+        let npkg_b3 = *blake3::hash(npkg_bytes).as_bytes();
+        if let Some(hit) = self.try_warm_hit(npkg_b3, kind)? {
+            return Ok(hit);
+        }
+        let core_pk = noble_verify_core::pqc_lms::LmsPublicKey::from_bytes(&self.pubkey.to_bytes())
+            .map_err(|e| {
+                crate::error::Failure::new(
+                    "E_WITNESS_INVALID_PUBKEY",
+                    format!("failed converting daemon LMS pubkey: {e}"),
+                )
+            })?;
+        let auth = noble_verify_core::npkg_v3_core::NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &core_pk,
+            signature,
+            custody: noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        {
+            let mut guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
+            guard.cache_misses = guard.cache_misses.saturating_add(1);
+            guard.verifications_total = guard.verifications_total.saturating_add(1);
+        }
+        let (admission, payload_slice) =
+            crate::admit::verify_npkg_v3_bytes_for_daemon(npkg_bytes, &auth, replay_policy)?;
+        admission.ensure_executable_if_required(kind)?;
+        let cached = self
+            .cache
+            .materialize_verified(admission.artifact_blake3_hex(), payload_slice)?;
+        let wire = build_admit_wire(&admission, &cached, false);
         {
             let mut guard = self.index.lock().map_err(|_| lock_poisoned_err())?;
             guard.insert_bounded(npkg_b3, CachedEntry { admission, cached });

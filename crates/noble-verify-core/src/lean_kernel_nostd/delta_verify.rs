@@ -1236,15 +1236,19 @@ pub fn verify_binary_delta_export(
                 format!("target root `{root_str}` has no verified declaration"),
             )
         })?;
+        // Unconditionally require a monomorphic theorem for ANY policy targeting a root:
+        // never allow a Def, Axiom, Inductive, or universe-polymorphic root to pass.
+        if root_decl.kind != ExportDeclKind::Thm || !root_decl.level_params.is_empty() {
+            return Err(NoStdKernelError::new(
+                E_NOSTD_OPTB_STMT_MISMATCH,
+                format!(
+                    "target root `{root_str}` must be a monomorphic theorem (got kind={}, level_params={})",
+                    root_decl.kind.as_str(),
+                    root_decl.level_params.len(),
+                ),
+            ));
+        }
         if let Some(ref exp_ast) = *expected_statement {
-            if root_decl.kind != ExportDeclKind::Thm || !root_decl.level_params.is_empty() {
-                return Err(NoStdKernelError::new(
-                    E_NOSTD_OPTB_STMT_MISMATCH,
-                    format!(
-                        "target root `{root_str}` must be a monomorphic theorem for statement binding"
-                    ),
-                ));
-            }
             verify_env_exact_ast(env, root_decl.type_expr, exp_ast, 0)?;
             TargetRootPolicy::TargetWithStmt {
                 present_in_env: true,
@@ -1406,4 +1410,90 @@ pub fn verify_delta_against_base_checkpoint(
     policy: &DeltaVerifyPolicy,
 ) -> Result<BinaryDeltaKernelReport, NoStdKernelError> {
     verify_binary_delta_export(base_checkpoint, delta_bytes, policy)
+}
+
+#[cfg(test)]
+mod target_root_monomorphic_thm_tests {
+    use super::*;
+    use crate::binary_delta_export::encode_delta_from_text_export;
+    use crate::lean_kernel_nostd::{checkpoint_base_env, BaseCheckpointRoots};
+    use alloc::collections::BTreeSet;
+
+    #[test]
+    fn target_root_unconditionally_rejects_def_and_polymorphic_thm_even_without_expected_stmt() {
+        let base_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BasePropDef\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+            "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":0,\"value\":4}}\n"
+        );
+        let ckpt = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint base");
+        let base_names: BTreeSet<String> = ["BasePropDef".to_string()].into_iter().collect();
+
+        // 1. Delta adds a `Def` (`DeltaDefRoot`) — MUST fail closed when targeted with `expected_statement: None`.
+        let def_delta_ndjson = alloc::format!(
+            "{base_ndjson}\
+             {{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"DeltaDefRoot\"}}}}\n\
+             {{\"ie\":5,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+             {{\"def\":{{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":10,\"safety\":\"safe\",\"type\":0,\"value\":5}}}}\n"
+        );
+        let def_nld1 = encode_delta_from_text_export(
+            &def_delta_ndjson,
+            &base_names,
+            ckpt.closure_blake3(),
+        )
+        .expect("encode def delta");
+        let def_err = verify_binary_delta_export(
+            &ckpt,
+            &def_nld1,
+            &DeltaVerifyPolicy::for_target_root("DeltaDefRoot"),
+        )
+        .expect_err("Def target root must fail closed even when expected_statement is None");
+        assert_eq!(def_err.code, E_NOSTD_OPTB_STMT_MISMATCH);
+
+        // 2. Delta adds a universe-polymorphic `Thm` (`DeltaPolyThm`) — MUST fail closed when targeted.
+        let poly_delta_ndjson = alloc::format!(
+            "{base_ndjson}\
+             {{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"DeltaPolyThm\"}}}}\n\
+             {{\"in\":11,\"str\":{{\"pre\":0,\"str\":\"u\"}}}}\n\
+             {{\"ie\":5,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+             {{\"ie\":6,\"lam\":{{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}}}\n\
+             {{\"ie\":7,\"lam\":{{\"binderInfo\":\"default\",\"body\":6,\"name\":2,\"type\":0}}}}\n\
+             {{\"thm\":{{\"levelParams\":[11],\"name\":10,\"type\":5,\"value\":7}}}}\n"
+        );
+        let poly_nld1 = encode_delta_from_text_export(
+            &poly_delta_ndjson,
+            &base_names,
+            ckpt.closure_blake3(),
+        )
+        .expect("encode poly thm delta");
+        let poly_err = verify_binary_delta_export(
+            &ckpt,
+            &poly_nld1,
+            &DeltaVerifyPolicy::for_target_root("DeltaPolyThm"),
+        )
+        .expect_err("universe-polymorphic Thm target root must fail closed");
+        assert_eq!(poly_err.code, E_NOSTD_OPTB_STMT_MISMATCH);
+
+        // 3. Base `Def` targeted directly also fails closed.
+        let base_def_err = verify_binary_delta_export(
+            &ckpt,
+            &def_nld1,
+            &DeltaVerifyPolicy::for_target_root("BasePropDef"),
+        )
+        .expect_err("base Def target root must fail closed");
+        assert_eq!(base_def_err.code, E_NOSTD_OPTB_STMT_MISMATCH);
+    }
 }

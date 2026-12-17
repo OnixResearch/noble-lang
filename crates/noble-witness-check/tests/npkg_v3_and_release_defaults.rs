@@ -3,7 +3,7 @@
 //! (`r[NPKGV3-WIRE-01]`, `r[NPKGV3-LOADER-01]`, `r[NPKGV3-PACK-01]`, `r[RELDEF-BUNDLE-01]`,
 //! `r[RELDEF-DEFAULT-01]`, `r[RELDEF-KEYS-01]`, `r[RV64-NPKG-01]`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -24,10 +24,11 @@ use noble_verify_core::npkg_v3_core::{
 use noble_verify_core::{
     checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, BaseEnvCheckpoint,
     KernelCheckLimits, LmsPublicKey, LmsSignature, NpkgCoreIsaProfile, NpkgElfKind,
-    NpkgFatLayoutMode,
+    NpkgFatLayoutMode, OptionBNoStdExprAst,
 };
 use noble_witness_check::npkg_v3::{
-    check_pcc_lms_key_for_release, verify_npkg_v3_with_lms, verify_npkg_v3_with_nostd_replay,
+    check_pcc_lms_key_for_release, validate_safe_nld1_path_component, verify_npkg_v3_with_lms,
+    verify_npkg_v3_with_lms_bound, verify_npkg_v3_with_nostd_replay, NPKG_REPLAYED_UNBOUND_STATUS,
     NPKG_SPEC_VERIFIED_STATUS,
 };
 
@@ -290,7 +291,9 @@ fn build_base_and_symbol_deltas(
 }
 
 fn make_mock_elf64(e_machine: u16, entry: u64) -> Vec<u8> {
-    let mut buf = vec![0u8; 64];
+    // Minimal well-formed W^X ELF64 ET_DYN carrier: 1 PF_R|PF_X PT_LOAD covering [entry..entry+0x1000)
+    // and 1 non-executable PT_GNU_STACK.
+    let mut buf = vec![0u8; 0x2000];
     buf[0..4].copy_from_slice(&ELF_MAGIC);
     buf[4] = ELFCLASS64;
     buf[5] = ELFDATA2LSB;
@@ -299,9 +302,37 @@ fn make_mock_elf64(e_machine: u16, entry: u64) -> Vec<u8> {
     buf[18..20].copy_from_slice(&e_machine.to_le_bytes());
     buf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
     buf[24..32].copy_from_slice(&entry.to_le_bytes());
+    buf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes()); // e_phoff = 64
     buf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
     buf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+    buf[56..58].copy_from_slice(&2u16.to_le_bytes()); // e_phnum = 2
+
+    // phdr[0]: PT_LOAD (PF_R | PF_X = 5), p_offset = 0x1000, p_vaddr = entry, filesz = memsz = 0x1000
+    let p0 = ELF64_EHDR_SIZE;
+    buf[p0..p0 + 4].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+    buf[p0 + 4..p0 + 8].copy_from_slice(&5u32.to_le_bytes()); // PF_R | PF_X
+    buf[p0 + 8..p0 + 16].copy_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+    buf[p0 + 16..p0 + 24].copy_from_slice(&entry.to_le_bytes()); // p_vaddr
+    buf[p0 + 24..p0 + 32].copy_from_slice(&entry.to_le_bytes()); // p_paddr
+    buf[p0 + 32..p0 + 40].copy_from_slice(&0x1000u64.to_le_bytes()); // p_filesz
+    buf[p0 + 40..p0 + 48].copy_from_slice(&0x1000u64.to_le_bytes()); // p_memsz
+    buf[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes()); // p_align
+
+    // phdr[1]: PT_GNU_STACK (PF_R | PF_W = 6, non-executable)
+    let p1 = ELF64_EHDR_SIZE + usize::from(ELF64_PHENTSIZE);
+    buf[p1..p1 + 4].copy_from_slice(&0x6474_e551u32.to_le_bytes()); // PT_GNU_STACK
+    buf[p1 + 4..p1 + 8].copy_from_slice(&6u32.to_le_bytes()); // PF_R | PF_W
     buf
+}
+
+fn minimal_id_prop_stmt() -> OptionBNoStdExprAst {
+    OptionBNoStdExprAst::ForallE {
+        ty: Box::new(OptionBNoStdExprAst::Sort(0)),
+        body: Box::new(OptionBNoStdExprAst::ForallE {
+            ty: Box::new(OptionBNoStdExprAst::BVar(0)),
+            body: Box::new(OptionBNoStdExprAst::BVar(1)),
+        }),
+    }
 }
 
 fn temp_test_dir(tag: &str) -> PathBuf {
@@ -395,16 +426,44 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
     let sig_msg = structural.canonical_lms_signing_message_v3();
     let prod_sig = prod_signer.sign_core(0, [0x77; 32], &sig_msg);
 
-    // 1. Cold-load + full 14-symbol `#![no_std]` NoStdLeanKernel CIC replay latency benchmark
-    let started = Instant::now();
-    let witness = verify_npkg_v3_with_lms(
+    // 0. Unbound replay (`verify_npkg_v3_with_lms`, `expected_statements: None`) MUST NEVER
+    //    mint `admitted = true` or `spec_verified = true` (P0-1)!
+    let unbound_witness = verify_npkg_v3_with_lms(
         &npkg_v3,
         &prod_pk,
         &prod_sig,
         ReleaseKeyCustodyProfile::ProductionRelease,
         &checkpoint,
     )
-    .expect("14-symbol .npkg v3 must replay cleanly");
+    .expect("unbound replay completes structurally");
+    assert_eq!(unbound_witness.status(), NPKG_REPLAYED_UNBOUND_STATUS);
+    assert!(!unbound_witness.statement_bound());
+    assert!(!unbound_witness.admitted());
+    assert!(!unbound_witness.verified());
+    assert!(!unbound_witness.spec_verified());
+    assert!(!unbound_witness.independent_kernel_verified());
+    assert_eq!(unbound_witness.verified_symbol_count(), 0);
+    assert_eq!(unbound_witness.replayed_symbol_count(), 14);
+
+    // 1. Cold-load + full 14-symbol statement-bound `#![no_std]` NoStdLeanKernel CIC replay
+    let mut expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    let id_stmt = minimal_id_prop_stmt();
+    for &name in &sym_names {
+        expected_stmts.insert(
+            (NpkgCoreIsaProfile::X86_64Avx2.as_str().to_owned(), name.to_owned()),
+            id_stmt.clone(),
+        );
+    }
+    let started = Instant::now();
+    let witness = verify_npkg_v3_with_lms_bound(
+        &npkg_v3,
+        &prod_pk,
+        &prod_sig,
+        ReleaseKeyCustodyProfile::ProductionRelease,
+        &checkpoint,
+        &expected_stmts,
+    )
+    .expect("14-symbol statement-bound .npkg v3 must replay & admit cleanly");
     let total_ms = started.elapsed().as_secs_f64() * 1000.0;
     let per_sym_ms = total_ms / 14.0;
     println!(
@@ -412,11 +471,13 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
         npkg_v3.len()
     );
     assert_eq!(witness.status(), NPKG_SPEC_VERIFIED_STATUS);
+    assert!(witness.statement_bound());
     assert!(witness.admitted());
     assert!(witness.verified());
     assert!(witness.spec_verified());
     assert!(witness.live_replayed());
-    assert!(witness.independent_kernel_verified());
+    // Single-kernel NoStdLeanKernel replay is NOT triple-kernel verified (P1-4).
+    assert!(!witness.independent_kernel_verified());
     assert_eq!(witness.exported_symbol_count(), 14);
     assert_eq!(witness.replayed_symbol_count(), 14);
     assert_eq!(witness.verified_symbol_count(), 14);
@@ -645,6 +706,135 @@ fn npkg_v3_14_symbol_cold_load_benchmark_and_full_clean_room_negative_controls()
         combined_v3.contains(E_NPKG_LEGACY_UNREPLAYED_RETIRED),
         "expected {E_NPKG_LEGACY_UNREPLAYED_RETIRED}, got: {combined_v3}"
     );
+
+    // 8d. P0-2 CLI `.npkg` v3 auth enforcement: wrong LMS key, missing approval, wrong --target-isa,
+    //     and PinnedSpecPolicy mismatch MUST ALL fail closed!
+    let base_ndjson_file = tmp.join("base.ndjson");
+    fs::write(&base_ndjson_file, minimal_base_ndjson()).expect("write base.ndjson");
+    let v3_unsigned_path = tmp.join("unsigned.v3.npkg");
+    fs::write(&v3_unsigned_path, &npkg_v3).expect("write unsigned v3");
+
+    // Empty approval section with --pubkey-json MUST fail closed (never drop req.auth!)
+    let cli_v3_missing_sig = Command::new(bin)
+        .args([
+            "verify-npkg",
+            "--release",
+            "--npkg",
+            v3_unsigned_path.to_str().unwrap(),
+            "--pubkey-json",
+            prod_pk_json.to_str().unwrap(),
+            "--base-ndjson",
+            base_ndjson_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-npkg on unsigned v3");
+    assert!(!cli_v3_missing_sig.status.success());
+
+    // Build signed v3 with embedded LMS signature in `approval_slice`:
+    // Wait: approval_slice is NOT covered by canonical_lms_signing_message_v3? Let's verify:
+    // header_blake3 covers approval_blake3, so we sign the exact container whose approval_slice holds
+    // the signature? No: canonical_lms_signing_message_v3 binds spec/contract/abi/artifact/exec/proof_table
+    // (NOT approval_blake3!), so embedding `sig.to_bytes()` in `approval_bytes` preserves the exact
+    // canonical_lms_signing_message_v3!
+    let signed_v3 = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id,
+        abi_id,
+        metadata_bytes: meta,
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &prod_sig.to_bytes(),
+        symbols: &build_syms,
+    })
+    .expect("build signed v3 with embedded approval");
+    let v3_signed_path = tmp.join("signed.v3.npkg");
+    fs::write(&v3_signed_path, &signed_v3).expect("write signed v3");
+
+    // Wrong LMS key MUST fail closed on signed v3!
+    let other_signer = TestLmsH5::from_seed([0x91; 16], [0x92; 32]);
+    let other_pk_hex: String = other_signer
+        .public_key_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let other_pk_json = tmp.join("other-pubkey.json");
+    fs::write(
+        &other_pk_json,
+        format!("{{\"pubkey_hex\":\"{other_pk_hex}\",\"algorithm\":\"LMS_SHAKE_M32_H5\"}}"),
+    )
+    .expect("write other pk json");
+    let cli_v3_wrong_pk = Command::new(bin)
+        .args([
+            "verify-npkg",
+            "--release",
+            "--npkg",
+            v3_signed_path.to_str().unwrap(),
+            "--pubkey-json",
+            other_pk_json.to_str().unwrap(),
+            "--base-ndjson",
+            base_ndjson_file.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run verify-npkg with wrong key on v3");
+    assert!(!cli_v3_wrong_pk.status.success());
+
+    // Wrong --target-isa MUST fail closed on signed v3!
+    let cli_v3_wrong_isa = Command::new(bin)
+        .args([
+            "verify-npkg",
+            "--release",
+            "--npkg",
+            v3_signed_path.to_str().unwrap(),
+            "--pubkey-json",
+            prod_pk_json.to_str().unwrap(),
+            "--base-ndjson",
+            base_ndjson_file.to_str().unwrap(),
+            "--target-isa",
+            "aarch64-neon",
+        ])
+        .output()
+        .expect("run verify-npkg with wrong target-isa on v3");
+    assert!(!cli_v3_wrong_isa.status.success());
+
+    // Valid signed v3 with matching prod LMS key + --target-isa succeeds AND honestly reports
+    // `admitted: false` (since CLI does not supply consumer-owned `expected_statements`).
+    let cli_v3_ok = Command::new(bin)
+        .args([
+            "verify-npkg",
+            "--release",
+            "--npkg",
+            v3_signed_path.to_str().unwrap(),
+            "--pubkey-json",
+            prod_pk_json.to_str().unwrap(),
+            "--base-ndjson",
+            base_ndjson_file.to_str().unwrap(),
+            "--target-isa",
+            "x86_64-avx2",
+        ])
+        .output()
+        .expect("run verify-npkg on signed v3");
+    assert!(
+        cli_v3_ok.status.success(),
+        "valid signed v3 CLI failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&cli_v3_ok.stdout),
+        String::from_utf8_lossy(&cli_v3_ok.stderr)
+    );
+    let cli_v3_stdout = String::from_utf8_lossy(&cli_v3_ok.stdout);
+    assert!(cli_v3_stdout.contains("\"admitted\": false"));
+    assert!(cli_v3_stdout.contains("\"auth_mode\": \"lms_pubkey\""));
+
+    // P1-2 path-traversal component sanitizer MUST reject every traversal & control payload.
+    for bad in ["", ".", "..", "../evil", "a/b", "a\\b", "foo..bar", "sym\0x", "bad name"] {
+        let err = validate_safe_nld1_path_component(bad, "symbol name")
+            .expect_err("unsafe path component must be rejected");
+        assert_eq!(err.code, "E_WITNESS_INVALID_PATH_COMPONENT", "bad={bad:?}");
+    }
+    assert!(validate_safe_nld1_path_component("noble_add_u32", "symbol name").is_ok());
+    assert!(validate_safe_nld1_path_component("x86_64-avx2", "symbol isa").is_ok());
+
     let _ = fs::remove_dir_all(&tmp);
 }
 
@@ -695,6 +885,14 @@ fn riscv64_em_riscv_243_verus_alignment_and_npkg_v3_slice_controls() {
     })
     .expect("pack valid riscv64 .npkg v3");
 
+    let mut rv_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    rv_stmts.insert(
+        (
+            NpkgCoreIsaProfile::Riscv64.as_str().to_owned(),
+            "noble_rv64_add".to_owned(),
+        ),
+        minimal_id_prop_stmt(),
+    );
     let witness = verify_npkg_v3_with_nostd_replay(
         &rv_v3,
         &NpkgV3Auth::ProofReplayWithOptionalPins {
@@ -705,12 +903,13 @@ fn riscv64_em_riscv_243_verus_alignment_and_npkg_v3_slice_controls() {
         &NpkgV3ReplayPolicy {
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
-            expected_statements: None,
+            expected_statements: Some(&rv_stmts),
             limits: KernelCheckLimits::default_nostd(),
         },
     )
-    .expect("replay valid riscv64 .npkg v3");
+    .expect("replay valid statement-bound riscv64 .npkg v3");
     assert!(witness.admitted());
+    assert!(witness.statement_bound());
     assert_eq!(witness.symbol_proofs()[0].isa_profile(), "riscv64");
 
     // 3. Cross-ISA mismatch (`EM_X86_64` ELF inside `riscv64` `.npkg` v3) MUST fail closed!
@@ -838,16 +1037,26 @@ fn live_lean_435_export_to_nld1_npkg_v3_end_to_end_replay() {
         .unwrap()
         .canonical_lms_signing_message_v3();
     let sig = prod_signer.sign_core(0, [0xaa; 32], &sig_msg);
-    let witness = verify_npkg_v3_with_lms(
+    let mut live_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    live_stmts.insert(
+        (
+            NpkgCoreIsaProfile::X86_64Baseline.as_str().to_owned(),
+            "noble_live_lean_kernel".to_owned(),
+        ),
+        minimal_id_prop_stmt(),
+    );
+    let witness = verify_npkg_v3_with_lms_bound(
         &npkg_v3,
         &prod_signer.core_public_key(),
         &sig,
         ReleaseKeyCustodyProfile::ProductionRelease,
         &checkpoint,
+        &live_stmts,
     )
     .expect("live Lean 4.35 .npkg v3 must replay & admit");
     assert!(witness.admitted());
     assert!(witness.spec_verified());
+    assert!(witness.statement_bound());
     assert_eq!(witness.symbol_proofs()[0].target_root(), "nobleLiveV3Spec");
     assert!(witness.symbol_proofs()[0].axioms_used().is_empty());
 

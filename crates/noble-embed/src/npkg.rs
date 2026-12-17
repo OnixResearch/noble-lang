@@ -1514,6 +1514,31 @@ pub fn verify_npkg_bytes_with_port<'a, V: NpkgVerifierPort>(
     auth: &NpkgCoreAuth<'_>,
     verifier: &V,
 ) -> Result<NpkgContainerView<'a>, EmbedError> {
+    match auth {
+        NpkgCoreAuth::PinnedLmsSignature { pubkey, signature: _ }
+        | NpkgCoreAuth::PinnedLmsSignatureV2 { pubkey, signature: _ } => {
+            if noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey(pubkey) {
+                return Err(EmbedError::new(
+                    noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
+                    "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in noble-embed",
+                ));
+            }
+        }
+        NpkgCoreAuth::PinnedHssSignature { pubkey, signature: _ }
+        | NpkgCoreAuth::PinnedHssSignatureV2 { pubkey, signature: _ } => {
+            if noble_verify_core::npkg_v3_core::is_dev_ci_hss_pubkey(pubkey) {
+                return Err(EmbedError::new(
+                    noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
+                    "CI dev HSS root public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in noble-embed",
+                ));
+            }
+        }
+        NpkgCoreAuth::KeylessBlake3Pin {
+            expected_spec_id: _,
+            expected_exec_text_blake3: _,
+            expected_artifact_blake3: _,
+        } => {}
+    }
     verifier
         .verify_container(npkg_bytes, auth)
         .map_err(map_core_npkg_error)
@@ -2780,6 +2805,12 @@ fn verify_npkg_lms_approval(
     approval_slice: &[u8],
     pinned_pubkey: &LmsPublicKey,
 ) -> Result<(&'static str, String, u32), EmbedError> {
+    if noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey_bytes(&pinned_pubkey.to_bytes()) {
+        return Err(EmbedError::new(
+            noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
+            "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in noble-embed",
+        ));
+    }
     if approval_slice.is_empty() {
         return Err(EmbedError::new(
             "E_EMBED_LMS_MISSING_APPROVAL",

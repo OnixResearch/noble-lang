@@ -38,6 +38,7 @@ extern "C" {
 #define NOBLE_ABI_ISA_X86_64_BASELINE  3u
 #define NOBLE_ABI_ISA_AARCH64_NEON     4u
 #define NOBLE_ABI_ISA_WASM32           5u
+#define NOBLE_ABI_ISA_RISCV64          6u
 
 /* Canonical fail-closed status codes (0 = OK, < 0 = error) */
 typedef enum {
@@ -76,6 +77,14 @@ typedef enum {
     NOBLE_ABI_ERR_NPKG_SPEC_ID_MISMATCH          = -124,
     NOBLE_ABI_ERR_NPKG_EXEC_TEXT_HASH_MISMATCH   = -125,
     NOBLE_ABI_ERR_NPKG_LMS_SIGNATURE_INVALID     = -126,
+    NOBLE_ABI_ERR_NPKG_LEGACY_UNREPLAYED_RETIRED = -127,
+    NOBLE_ABI_ERR_NPKG_V3_MISSING_EMBEDDED_NLD1  = -128,
+    NOBLE_ABI_ERR_NPKG_V3_UNVERIFIED_FORBIDDEN   = -129,
+    NOBLE_ABI_ERR_RELEASE_DEV_KEY_FORBIDDEN      = -130,
+    NOBLE_ABI_ERR_RELEASE_UNREPLAYED_FORBIDDEN   = -131,
+    NOBLE_ABI_ERR_NPKG_V3_PROOF_TAMPERED         = -132,
+    NOBLE_ABI_ERR_NPKG_V3_ARTIFACT_BINDING       = -133,
+    NOBLE_ABI_ERR_NPKG_V3_UNBOUND_STATEMENT      = -134,
 
     /* `.npkg` hosted pinned-spec-manifest/v2, metadata, witness & ELF64 binding errors */
     NOBLE_ABI_ERR_NPKG_PINNED_SPEC_V1_REJECTED   = -150,

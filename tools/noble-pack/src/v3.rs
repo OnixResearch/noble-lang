@@ -6,6 +6,7 @@
 //! refusing to pack any symbol missing a non-empty `NLD1` proof delta or `target_root`
 //! (`E_NPKG_V3_MISSING_EMBEDDED_NLD1`). Supports `x86_64`, `aarch64`, and `riscv64` slices.
 
+use alloc::collections::BTreeSet;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec;
@@ -14,6 +15,9 @@ use alloc::vec::Vec;
 use noble_pcc_core::elf64_loader::{
     parse_elf64_header_for_isa, read_u32_le, read_u64_le, validate_isa_code_slice, TargetIsa,
     ELF_MAGIC,
+};
+use noble_pcc_core::nld1_nfat_core::{
+    parse_nld1_header_envelope, MAX_NLD1_WIRE_BYTES, NLD1_HEADER_BYTES, NLD1_HEADER_PREFIX_BYTES,
 };
 use noble_pcc_core::npkg_header_core::{
     parse_npkg_v3_proof_table_header, validate_npkg_v3_proof_bijection,
@@ -124,6 +128,38 @@ fn compute_v3_ext_hdr_b3(ext_hdr_64: &[u8; 64]) -> [u8; 32] {
     *h.finalize().as_bytes()
 }
 
+fn validate_embedded_nld1_header(sym_name: &str, nld1_bytes: &[u8]) -> Result<(), PackV3Error> {
+    let hdr = parse_nld1_header_envelope(nld1_bytes, MAX_NLD1_WIRE_BYTES).map_err(|e| {
+        PackV3Error::new(
+            E_NPKG_V3_INVALID,
+            format!("symbol `{sym_name}` embedded NLD1 wire header invalid: {e:?}"),
+        )
+    })?;
+    if hdr.delta_decl_count == 0 {
+        return Err(PackV3Error::new(
+            E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+            format!("symbol `{sym_name}` embedded NLD1 declares zero delta declarations"),
+        ));
+    }
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"noble-lean-delta-export/v1\0");
+    hasher.update(&nld1_bytes[0..NLD1_HEADER_PREFIX_BYTES]);
+    hasher.update(&nld1_bytes[NLD1_HEADER_BYTES..]);
+    let computed = *hasher.finalize().as_bytes();
+    let claimed = &nld1_bytes[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES];
+    let mut diff = 0u8;
+    for (a, b) in computed.iter().zip(claimed.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
+        return Err(PackV3Error::new(
+            E_NPKG_V3_INVALID,
+            format!("symbol `{sym_name}` embedded NLD1 payload BLAKE3 header digest mismatch"),
+        ));
+    }
+    Ok(())
+}
+
 /// Emits a canonical `.npkg` v3 container with mandatory 1-to-1 `(isa_slice, symbol) -> NLD1`
 /// proof table, rejecting any unproved symbol fail-closed with [`E_NPKG_V3_MISSING_EMBEDDED_NLD1`].
 pub fn pack_npkg_v3(inputs: &PackV3Inputs<'_>) -> Result<(Vec<u8>, PackedNpkgV3Summary), PackV3Error> {
@@ -139,17 +175,40 @@ pub fn pack_npkg_v3(inputs: &PackV3Inputs<'_>) -> Result<(Vec<u8>, PackedNpkgV3S
         return Err(PackV3Error::new(E_NPKG_V3_INVALID, "symbol count exceeds max"));
     }
 
-    // Validate RISC-V 64 ELF e_machine & 4-byte code alignment when packing riscv64 slices.
-    if !inputs.is_fat_multi_isa
-        && inputs.payload_bytes.starts_with(&ELF_MAGIC)
-        && inputs.symbols.iter().all(|s| s.isa_profile == IsaProfile::Riscv64)
-    {
-        parse_elf64_header_for_isa(inputs.payload_bytes, TargetIsa::Riscv64).map_err(|e| {
-            PackV3Error::new(
+    // Validate homogeneous ISA and ELF64 e_machine for ALL ELF-backed ISAs in single-ISA mode.
+    if !inputs.is_fat_multi_isa {
+        let first_isa = inputs.symbols[0].isa_profile;
+        if inputs.symbols.iter().any(|s| s.isa_profile != first_isa) {
+            return Err(PackV3Error::new(
                 E_NPKG_V3_INVALID,
-                format!("riscv64 ELF64 payload header/e_machine invalid: {e:?}"),
-            )
-        })?;
+                "single-ISA .npkg v3 requires all symbols to share one homogeneous ISA profile",
+            ));
+        }
+        if inputs.payload_bytes.starts_with(&ELF_MAGIC) {
+            let expected_isa = match first_isa {
+                IsaProfile::X86_64Avx512Vl | IsaProfile::X86_64Avx2 | IsaProfile::X86_64Baseline => {
+                    Some(TargetIsa::X86_64)
+                }
+                IsaProfile::Aarch64Neon => Some(TargetIsa::Aarch64),
+                IsaProfile::Riscv64 => Some(TargetIsa::Riscv64),
+                IsaProfile::Wasm32 => None,
+            };
+            let Some(target_isa) = expected_isa else {
+                return Err(PackV3Error::new(
+                    E_NPKG_V3_INVALID,
+                    "wasm32 .npkg v3 must not carry an ELF64 payload",
+                ));
+            };
+            parse_elf64_header_for_isa(inputs.payload_bytes, target_isa).map_err(|e| {
+                PackV3Error::new(
+                    E_NPKG_V3_INVALID,
+                    format!(
+                        "{} ELF64 payload header/e_machine invalid: {e:?}",
+                        first_isa.as_str()
+                    ),
+                )
+            })?;
+        }
     }
 
     let mut symtab = Vec::with_capacity(inputs.symbols.len().saturating_mul(NPKG_SYMTAB_ENTRY_SIZE));
@@ -163,6 +222,8 @@ pub fn pack_npkg_v3(inputs: &PackV3Inputs<'_>) -> Result<(Vec<u8>, PackedNpkgV3S
     let mut geoms = Vec::with_capacity(inputs.symbols.len());
     let mut sym_stacks = Vec::with_capacity(inputs.symbols.len());
     let mut sym_isas = Vec::with_capacity(inputs.symbols.len());
+    let mut seen_single: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_fat: BTreeSet<(&str, IsaProfile)> = BTreeSet::new();
 
     for (idx, sym) in inputs.symbols.iter().enumerate() {
         if sym.nld1_bytes.is_empty() || sym.target_root.trim().is_empty() {
@@ -174,19 +235,57 @@ pub fn pack_npkg_v3(inputs: &PackV3Inputs<'_>) -> Result<(Vec<u8>, PackedNpkgV3S
                 ),
             ));
         }
-        if sym.isa_profile == IsaProfile::Riscv64 {
-            validate_isa_code_slice(
-                TargetIsa::Riscv64,
-                u64::from(sym.exec_offset),
-                u64::from(sym.size_bytes),
-                inputs.exec_text_bytes.len() as u64,
-            )
-            .map_err(|e| {
-                PackV3Error::new(
+        if inputs.is_fat_multi_isa {
+            if !seen_fat.insert((sym.name, sym.isa_profile)) {
+                return Err(PackV3Error::new(
                     E_NPKG_V3_INVALID,
-                    format!("riscv64 symbol `{}` misaligned or OOB: {e:?}", sym.name),
+                    format!(
+                        "duplicate fat .npkg v3 symbol `{}@{}`",
+                        sym.name,
+                        sym.isa_profile.as_str()
+                    ),
+                ));
+            }
+        } else if !seen_single.insert(sym.name) {
+            return Err(PackV3Error::new(
+                E_NPKG_V3_INVALID,
+                format!("duplicate .npkg v3 symbol `{}`", sym.name),
+            ));
+        }
+        validate_embedded_nld1_header(sym.name, sym.nld1_bytes)?;
+        match sym.isa_profile {
+            IsaProfile::Riscv64 => {
+                validate_isa_code_slice(
+                    TargetIsa::Riscv64,
+                    u64::from(sym.exec_offset),
+                    u64::from(sym.size_bytes),
+                    inputs.exec_text_bytes.len() as u64,
                 )
-            })?;
+                .map_err(|e| {
+                    PackV3Error::new(
+                        E_NPKG_V3_INVALID,
+                        format!("riscv64 symbol `{}` misaligned or OOB: {e:?}", sym.name),
+                    )
+                })?;
+            }
+            IsaProfile::Aarch64Neon => {
+                validate_isa_code_slice(
+                    TargetIsa::Aarch64,
+                    u64::from(sym.exec_offset),
+                    u64::from(sym.size_bytes),
+                    inputs.exec_text_bytes.len() as u64,
+                )
+                .map_err(|e| {
+                    PackV3Error::new(
+                        E_NPKG_V3_INVALID,
+                        format!("aarch64 symbol `{}` misaligned or OOB: {e:?}", sym.name),
+                    )
+                })?;
+            }
+            IsaProfile::X86_64Avx512Vl
+            | IsaProfile::X86_64Avx2
+            | IsaProfile::X86_64Baseline
+            | IsaProfile::Wasm32 => {}
         }
         let s_start = sym.exec_offset as usize;
         let s_end = s_start
@@ -413,11 +512,28 @@ mod tests {
         elf
     }
 
+    fn minimal_valid_nld1_wire() -> Vec<u8> {
+        let mut wire = vec![0u8; NLD1_HEADER_BYTES + 4];
+        wire[0..4].copy_from_slice(b"NLD1");
+        wire[4..6].copy_from_slice(&1u16.to_le_bytes()); // version = 1
+        wire[6..8].copy_from_slice(&0u16.to_le_bytes()); // flags = 0
+        wire[8..40].copy_from_slice(&[0xab; 32]); // base_closure_blake3
+        wire[40..44].copy_from_slice(&1u32.to_le_bytes()); // base_decl_count
+        wire[44..48].copy_from_slice(&1u32.to_le_bytes()); // delta_decl_count = 1
+        wire[96..100].copy_from_slice(&[0x01, 0x02, 0x03, 0x04]);
+        let mut h = blake3::Hasher::new();
+        h.update(b"noble-lean-delta-export/v1\0");
+        h.update(&wire[0..NLD1_HEADER_PREFIX_BYTES]);
+        h.update(&wire[NLD1_HEADER_BYTES..]);
+        wire[NLD1_HEADER_PREFIX_BYTES..NLD1_HEADER_BYTES].copy_from_slice(h.finalize().as_bytes());
+        wire
+    }
+
     #[test]
     fn pack_npkg_v3_riscv64_roundtrip_and_negative_controls() {
         let rv_elf = minimal_riscv64_elf();
         let rv_exec = [0x13u8, 0x00, 0x00, 0x00, 0x67, 0x80, 0x00, 0x00]; // nop; ret
-        let fake_nld1 = b"NLD1\x01\x00\x00\x00dummy-delta";
+        let valid_nld1 = minimal_valid_nld1_wire();
         let syms = [PackV3SymbolInput {
             name: "noble_rv64_add",
             exec_offset: 0,
@@ -426,7 +542,7 @@ mod tests {
             isa_profile: IsaProfile::Riscv64,
             spec_id: [0x11; 32],
             target_root: "Noble.Rv64.add_spec",
-            nld1_bytes: fake_nld1,
+            nld1_bytes: &valid_nld1,
         }];
         let (bytes, summary) = pack_npkg_v3(&PackV3Inputs {
             is_fat_multi_isa: false,
@@ -445,6 +561,52 @@ mod tests {
         assert_eq!(&bytes[0..8], &NPKG_MAGIC_V3);
         assert_eq!(summary.symbol_count, 1);
         assert!(summary.proof_table_len > 0);
+
+        // Duplicate symbol name MUST fail closed.
+        let dup_syms = [
+            syms[0].clone(),
+            PackV3SymbolInput {
+                exec_offset: 4,
+                size_bytes: 4,
+                ..syms[0].clone()
+            },
+        ];
+        let dup_err = pack_npkg_v3(&PackV3Inputs {
+            is_fat_multi_isa: false,
+            elf_kind: ElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &rv_exec,
+            payload_bytes: &rv_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &dup_syms,
+        })
+        .expect_err("duplicate symbol name must be rejected");
+        assert_eq!(dup_err.code, E_NPKG_V3_INVALID);
+
+        // Truncated/invalid NLD1 wire header MUST fail closed before packing.
+        let bad_nld1_syms = [PackV3SymbolInput {
+            nld1_bytes: b"NLD1\x01\x00\x00\x00dummy-delta",
+            ..syms[0].clone()
+        }];
+        let bad_nld1_err = pack_npkg_v3(&PackV3Inputs {
+            is_fat_multi_isa: false,
+            elf_kind: ElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &rv_exec,
+            payload_bytes: &rv_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &bad_nld1_syms,
+        })
+        .expect_err("invalid NLD1 wire header must be rejected");
+        assert_eq!(bad_nld1_err.code, E_NPKG_V3_INVALID);
 
         // Missing NLD1 delta MUST fail closed with E_NPKG_V3_MISSING_EMBEDDED_NLD1.
         let missing_syms = [PackV3SymbolInput {

@@ -1159,14 +1159,15 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     use noble_verify_core::npkg_v3_core::{
         build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
         NpkgV3BuildSymbol, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
-        E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
+        E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
+        E_RELEASE_DEV_KEY_FORBIDDEN,
     };
     use noble_verify_core::{
         checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
         LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig, NpkgCoreIsaProfile, NpkgElfKind,
-        NpkgFatLayoutMode,
+        NpkgFatLayoutMode, OptionBNoStdExprAst,
     };
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
 
     let base_ndjson = concat!(
         "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
@@ -1202,7 +1203,9 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     )
     .expect("nld1");
 
-    let exec_text = [0xc3u8; 32];
+    // 16B verified symbol body + 16B x86_64 NOP (0x90) padding (zero unverified gap bytes).
+    let mut exec_text = [0x90u8; 32];
+    exec_text[..16].fill(0xc3u8);
     let payload = [0u8; 64];
     let syms = [NpkgV3BuildSymbol {
         name: "execd_v3_sym",
@@ -1236,10 +1239,44 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     let sig = CoreLmsSig::from_bytes(&prod_signer.sign(0, [0x11; 32], &msg).to_bytes())
         .expect("core sig");
 
-    let policy = NpkgV3ReplayPolicy {
+    // Unbound replay (`expected_statements: None`) MUST fail closed for daemon admission!
+    let unbound_policy = NpkgV3ReplayPolicy {
         base_checkpoint: &checkpoint,
         expected_symbol_spec_ids: None,
         expected_statements: None,
+        limits: KernelCheckLimits::default_nostd(),
+    };
+    let unbound_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &signed,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &prod_pk,
+            signature: &sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &unbound_policy,
+    )
+    .expect_err("unbound v3 replay MUST NOT be admitted by daemon");
+    assert_eq!(unbound_err.code(), E_NPKG_V3_UNBOUND_STATEMENT);
+
+    let expected_stmt = OptionBNoStdExprAst::ForallE {
+        ty: Box::new(OptionBNoStdExprAst::Sort(0)),
+        body: Box::new(OptionBNoStdExprAst::ForallE {
+            ty: Box::new(OptionBNoStdExprAst::BVar(0)),
+            body: Box::new(OptionBNoStdExprAst::BVar(1)),
+        }),
+    };
+    let mut expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+    expected_stmts.insert(
+        (
+            NpkgCoreIsaProfile::X86_64Avx2.as_str().to_owned(),
+            "execd_v3_sym".to_owned(),
+        ),
+        expected_stmt,
+    );
+    let policy = NpkgV3ReplayPolicy {
+        base_checkpoint: &checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: Some(&expected_stmts),
         limits: KernelCheckLimits::default_nostd(),
     };
     let (admitted, _) = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
@@ -1251,10 +1288,29 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
         },
         &policy,
     )
-    .expect("valid v3 daemon admission");
+    .expect("valid statement-bound v3 daemon admission");
     assert!(admitted.is_live_replayed());
-    assert!(admitted.is_independent_kernel_verified());
+    // Single-kernel in-process NoStdLeanKernel replay is NOT triple-kernel verified (P1-4).
+    assert!(!admitted.is_independent_kernel_verified());
     assert_eq!(admitted.symbols().len(), 1);
+
+    // Unverified executable gap bytes (`0xc3` outside symbol span) MUST fail closed!
+    let dirty_exec_text = [0xc3u8; 32];
+    let dirty_err = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x11; 32],
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &dirty_exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect_err("unverified 0xc3 gap bytes must fail closed");
+    assert_eq!(dirty_err.code, "E_NPKG_V3_PROOF_TAMPERED");
 
     // Compromised-key forgery must fail replay even with valid production LMS signature.
     let bad_syms = [NpkgV3BuildSymbol {
@@ -1292,7 +1348,7 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     .expect_err("compromised-key forgery must fail");
     assert_eq!(forged_err.code(), E_NPKG_V3_REPLAY_FAILED);
 
-    // Dev CI key must be rejected in release custody (`E_RELEASE_DEV_KEY_FORBIDDEN`).
+    // Dev CI key must be rejected in BOTH v3 admission AND live daemon State::new (`E_RELEASE_DEV_KEY_FORBIDDEN`).
     let dev_tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
     let dev_seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
     let dev_signer = TestLmsSigner::from_seed(dev_tree_i, dev_seed);
@@ -1310,6 +1366,50 @@ fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_lega
     )
     .expect_err("dev key must fail");
     assert_eq!(dev_err.code(), E_RELEASE_DEV_KEY_FORBIDDEN);
+
+    let dev_dir = std::env::temp_dir().join(format!("execd-dev-key-reject-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dev_dir);
+    std::fs::create_dir_all(&dev_dir).expect("mkdir dev_dir");
+    let dev_state_err = daemon::State::new(&daemon::Config {
+        socket_path: dev_dir.join("execd.sock"),
+        cache_dir: dev_dir.join("cache"),
+        pubkey: dev_signer.public_key(),
+        live_replay: None,
+        fsverity_mode: FsVerityMode::Off,
+        fsverity_bin: None,
+        cache_verify_mode: VerifyMode::Rehash,
+        socket_mode: 0o600,
+        allowed_npkg_roots: Vec::new(),
+        max_in_flight_bytes: daemon::DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
+    })
+    .err()
+    .expect("daemon State::new MUST reject DEV_CI_LMS_PUBKEY_BLAKE3");
+    assert_eq!(dev_state_err.code(), E_RELEASE_DEV_KEY_FORBIDDEN);
+    let _ = std::fs::remove_dir_all(&dev_dir);
+
+    // Live daemon `State::admit_v3_bytes` admits statement-bound v3 & caches payload.
+    let v3_dir = std::env::temp_dir().join(format!("execd-daemon-v3-admit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&v3_dir);
+    std::fs::create_dir_all(&v3_dir).expect("mkdir v3_dir");
+    let state = daemon::State::new(&daemon::Config {
+        socket_path: v3_dir.join("execd.sock"),
+        cache_dir: v3_dir.join("cache"),
+        pubkey: prod_signer.public_key(),
+        live_replay: None,
+        fsverity_mode: FsVerityMode::Off,
+        fsverity_bin: None,
+        cache_verify_mode: VerifyMode::Rehash,
+        socket_mode: 0o600,
+        allowed_npkg_roots: Vec::new(),
+        max_in_flight_bytes: daemon::DEFAULT_MAX_IN_FLIGHT_ADMISSION_BYTES,
+    })
+    .expect("prod daemon state");
+    let wire = state
+        .admit_v3_bytes(&signed, noble_execd::admit::AdmissionKind::Library, &sig, &policy)
+        .expect("State::admit_v3_bytes must admit statement-bound v3");
+    assert!(wire.is_live_replayed);
+    assert!(!wire.is_independent_kernel_verified);
+    let _ = std::fs::remove_dir_all(&v3_dir);
 
     // Legacy v1/v2 containers must be rejected (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`).
     let mut fake_v1 = [0u8; 64];
