@@ -32,7 +32,7 @@ use noble_pcc::release::option_b_sandbox::{
     OPTB_PREFLIGHT_DIGEST_DOMAIN,
 };
 use noble_pcc::release::receipt::{
-    ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_DIGEST_DOMAIN, RELEASE_RECEIPT_SCHEMA,
+    ReleasePolicy, UntrustedReceipt, RELEASE_RECEIPT_SCHEMA,
 };
 
 fn repo_root() -> PathBuf {
@@ -49,7 +49,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> UntrustedReceipt {
-    let policy = ReleasePolicy::pinned_435_legacy_compat();
+    let policy = ReleasePolicy::pinned_435();
     let artifact_hex = hex32(&artifact);
     let claim_hex = hex32(&claim);
     let source_hex = hex32(blake3::hash(b"anneal-int-src").as_bytes());
@@ -57,45 +57,36 @@ fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> Untruste
     let export_hex = hex32(blake3::hash(b"anneal-int-export").as_bytes());
     let axioms = vec!["propext".to_string(), "Quot.sound".to_string()];
 
-    let mut h = blake3::Hasher::new();
-    h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0u8]);
-    for field in [
-        RELEASE_RECEIPT_SCHEMA,
-        "option_b_verified_export",
-        policy.expected_trust_model.as_str(),
-        artifact_hex.as_str(),
-        claim_hex.as_str(),
-        source_hex.as_str(),
-        base_hex.as_str(),
-        export_hex.as_str(),
-        policy.expected_lean_binary_sha256.as_str(),
-        policy.expected_libleanshared_sha256.as_str(),
-        policy.expected_leanexport_sha256.as_str(),
-        policy.expected_nanoda_sha256.as_str(),
-        policy.expected_con_ron_sha256.as_str(),
-        policy.expected_leanchecker_paranoid_sha256.as_str(),
-    ] {
-        h.update(&(field.len() as u64).to_le_bytes());
-        h.update(field.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.update(&policy.required_nanoda_stack_size_bytes.to_le_bytes());
-    h.update(&(256u64).to_le_bytes());
-    h.update(&(axioms.len() as u64).to_le_bytes());
-    for ax in &axioms {
-        h.update(&(ax.len() as u64).to_le_bytes());
-        h.update(ax.as_bytes());
-        h.update(&[0u8]);
-    }
-    let receipt_blake3 = h.finalize().to_hex().to_string();
+    let receipt_blake3 = noble_pcc::release::compute_receipt_blake3_with_metadata(
+        noble_pcc::release::receipt::ReceiptDigestInput {
+            schema: RELEASE_RECEIPT_SCHEMA,
+            subject_kind: "option_b_verified_export",
+            trust_model: policy.expected_trust_model.as_str(),
+            artifact_blake3: artifact_hex.as_str(),
+            claim_id: claim_hex.as_str(),
+            source_closure_blake3: source_hex.as_str(),
+            base_closure_blake3: base_hex.as_str(),
+            export_blake3: export_hex.as_str(),
+            lean_binary_sha256: policy.expected_lean_binary_sha256.as_str(),
+            libleanshared_sha256: policy.expected_libleanshared_sha256.as_str(),
+            leanexport_sha256: policy.expected_leanexport_sha256.as_str(),
+            nanoda_sha256: policy.expected_nanoda_sha256.as_str(),
+            con_ron_sha256: policy.expected_con_ron_sha256.as_str(),
+            leanchecker_paranoid_sha256: policy.expected_leanchecker_paranoid_sha256.as_str(),
+            nanoda_stack_size_bytes: policy.required_nanoda_stack_size_bytes,
+            con_ron_declarations_checked: 256,
+            axioms: &axioms,
+        },
+        Some(noble_pcc::release::VerificationDepth::SpecVerified),
+        Some(noble_pcc::release::OptionBStatementAuthority::ConsumerGenerated),
+    );
 
     UntrustedReceipt {
         schema: RELEASE_RECEIPT_SCHEMA.to_string(),
         subject_kind: "option_b_verified_export".to_string(),
         trust_model: policy.expected_trust_model,
-        verification_depth: None,
-        statement_authority: None,
+        verification_depth: Some("spec_verified".to_string()),
+        statement_authority: Some("consumer_generated".to_string()),
         certified_bound_blake3: None,
         artifact_blake3: artifact_hex,
         claim_id: claim_hex,
@@ -701,6 +692,8 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
         "con_ron_declarations_checked": receipt.con_ron_declarations_checked,
         "leanchecker_paranoid_sha256": receipt.leanchecker_paranoid_sha256,
         "axioms": receipt.axioms,
+        "verification_depth": receipt.verification_depth,
+        "statement_authority": receipt.statement_authority,
         "receipt_blake3": receipt.receipt_blake3,
     });
     fs::write(&receipt_path, serde_json::to_string_pretty(&receipt_json).unwrap()).expect("write receipt");
