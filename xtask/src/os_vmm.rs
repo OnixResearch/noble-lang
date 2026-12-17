@@ -23,9 +23,13 @@ const DEFAULT_CLANG_BIN: &str =
 const DEFAULT_LLD_BIN: &str =
     "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/ld.lld";
 
+#[cfg(test)]
 const DEFAULT_NOBLE_OS_CHV_ELF: &str = "/tmp/noble-os-chv.elf";
+#[cfg(test)]
 const DEFAULT_NOBLE_OS_QEMU_ELF: &str = "/tmp/noble-os-qemu.elf";
+#[cfg(test)]
 const DEFAULT_PURE_NOBLE_OS_ELF: &str = "/tmp/noble-pure-os.elf";
+#[cfg(test)]
 const DEFAULT_DISK_PATH: &str = "/tmp/noble-os-disk.img";
 const DISK_SIZE_BYTES: u64 = 4 * 1024 * 1024;
 const NVME_DISPOSABLE_SIZE_BYTES: u64 = 2 * 1024 * 1024;
@@ -217,13 +221,18 @@ Usage: cargo xtask test-r5-composed-nvme-kvm \\
 "
 }
 
-fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleOsChvArgs, String> {
+fn parse_noble_os_chv_args_with_defaults(
+    args: &[String],
+    default_disk: &Path,
+    default_chv_out: &Path,
+    default_qemu_out: &Path,
+) -> Result<NobleOsChvArgs, String> {
     let mut vmm_raw = "cloud-hypervisor".to_string();
-    let mut out_elf = PathBuf::from(DEFAULT_NOBLE_OS_CHV_ELF);
+    let mut out_elf = default_chv_out.to_path_buf();
     let mut out_elf_explicit = false;
     let mut no_net = false;
     let mut rebuild = false;
-    let mut disk_path = default_disk.to_string();
+    let mut disk_path = default_disk.to_string_lossy().into_owned();
     let mut no_disk = false;
 
     let mut i = 0;
@@ -284,7 +293,7 @@ fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleO
 
     let vmm = VmmTarget::parse(&vmm_raw)?;
     if vmm == VmmTarget::Qemu && !out_elf_explicit {
-        out_elf = PathBuf::from(DEFAULT_NOBLE_OS_QEMU_ELF);
+        out_elf = default_qemu_out.to_path_buf();
     }
 
     Ok(NobleOsChvArgs {
@@ -298,9 +307,22 @@ fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleO
     })
 }
 
-fn parse_pure_noble_os_chv_args(args: &[String]) -> Result<PureNobleOsChvArgs, String> {
+#[cfg(test)]
+fn parse_noble_os_chv_args(args: &[String], default_disk: &str) -> Result<NobleOsChvArgs, String> {
+    parse_noble_os_chv_args_with_defaults(
+        args,
+        Path::new(default_disk),
+        Path::new(DEFAULT_NOBLE_OS_CHV_ELF),
+        Path::new(DEFAULT_NOBLE_OS_QEMU_ELF),
+    )
+}
+
+fn parse_pure_noble_os_chv_args_with_default(
+    args: &[String],
+    default_out: &Path,
+) -> Result<PureNobleOsChvArgs, String> {
     let mut vmm_raw = "cloud-hypervisor".to_string();
-    let mut out_elf = PathBuf::from(DEFAULT_PURE_NOBLE_OS_ELF);
+    let mut out_elf = default_out.to_path_buf();
     let mut rebuild = false;
 
     let mut i = 0;
@@ -346,6 +368,11 @@ fn parse_pure_noble_os_chv_args(args: &[String]) -> Result<PureNobleOsChvArgs, S
         out_elf,
         rebuild,
     })
+}
+
+#[cfg(test)]
+fn parse_pure_noble_os_chv_args(args: &[String]) -> Result<PureNobleOsChvArgs, String> {
+    parse_pure_noble_os_chv_args_with_default(args, Path::new(DEFAULT_PURE_NOBLE_OS_ELF))
 }
 
 fn take_opt_value(args: &[String], i: &mut usize, flag: &str) -> Result<String, String> {
@@ -698,7 +725,8 @@ fn ensure_sparse_disk_image(disk_path: &str) -> Result<(), String> {
         return Err("--disk path must not be empty (use --no-disk to disable storage)".to_string());
     }
     let path = Path::new(disk_path);
-    if !path.exists() {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -707,23 +735,60 @@ fn ensure_sparse_disk_image(disk_path: &str) -> Result<(), String> {
             }
         }
         let file = OpenOptions::new()
-            .create(true)
             .write(true)
-            .truncate(false)
+            .create_new(true)
             .open(path)
             .map_err(|e| format!("failed to create disk image {}: {e}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))
+                .map_err(|e| format!("failed to set disk image mode {}: {e}", path.display()))?;
+        }
         file.set_len(DISK_SIZE_BYTES)
             .map_err(|e| format!("failed to size disk image {}: {e}", path.display()))?;
         eprintln!("[noble-os] Created 4 MiB sparse raw disk image: {disk_path}");
-    } else if !path.is_file() {
-        return Err(format!("--disk path is not a regular file: {disk_path}"));
+        }
+        Err(e) => {
+            return Err(format!("failed to stat disk image {disk_path}: {e}"));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(format!(
+                    "--disk path must be a real regular non-symlink file: {disk_path}"
+                ));
+            }
+        }
     }
     Ok(())
 }
 
+fn reject_symlink_destination(path: &Path, label: &str) -> Result<(), String> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_file() => Err(format!(
+            "{label} must not be a symlink or non-regular path: {}",
+            path.display()
+        )),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("failed to stat {label} {}: {e}", path.display())),
+    }
+}
+
 pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
-    let default_disk = env_or("NOBLE_OS_DISK", DEFAULT_DISK_PATH);
-    let opts = parse_noble_os_chv_args(args, &default_disk)?;
+    let private_dir = util::TempDirGuard::new("noble-os-chv")?;
+    let default_disk = match env::var("NOBLE_OS_DISK") {
+        Ok(v) if !v.is_empty() => PathBuf::from(v),
+        _ => private_dir.path().join("disk.img"),
+    };
+    let default_chv_out = private_dir.path().join("noble-os-chv.elf");
+    let default_qemu_out = private_dir.path().join("noble-os-qemu.elf");
+    let opts = parse_noble_os_chv_args_with_defaults(
+        args,
+        &default_disk,
+        &default_chv_out,
+        &default_qemu_out,
+    )?;
     if opts.help {
         print!("{}", noble_os_chv_usage());
         return Ok(());
@@ -732,6 +797,7 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
     if !opts.no_disk {
         ensure_sparse_disk_image(&opts.disk_path)?;
     }
+    reject_symlink_destination(&opts.out_elf, "output ELF path")?;
 
     let repo_root = util::repo_root()?;
     let noble_lower_bin = ensure_noble_lower(&repo_root, opts.rebuild, "noble-os")?;
@@ -817,11 +883,14 @@ pub fn run_noble_os_chv(args: &[String]) -> Result<(), String> {
 }
 
 pub fn run_pure_noble_os_chv(args: &[String]) -> Result<(), String> {
-    let opts = parse_pure_noble_os_chv_args(args)?;
+    let private_dir = util::TempDirGuard::new("noble-pure-os")?;
+    let default_out = private_dir.path().join("noble-pure-os.elf");
+    let opts = parse_pure_noble_os_chv_args_with_default(args, &default_out)?;
     if opts.help {
         print!("{}", pure_noble_os_chv_usage());
         return Ok(());
     }
+    reject_symlink_destination(&opts.out_elf, "output ELF path")?;
 
     let repo_root = util::repo_root()?;
     let noble_lower_bin = ensure_noble_lower(&repo_root, opts.rebuild, "pure-noble-os")?;

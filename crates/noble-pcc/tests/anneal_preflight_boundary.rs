@@ -49,7 +49,7 @@ fn hex32(bytes: &[u8; 32]) -> String {
 }
 
 fn make_valid_untrusted_receipt(artifact: [u8; 32], claim: [u8; 32]) -> UntrustedReceipt {
-    let policy = ReleasePolicy::pinned_435();
+    let policy = ReleasePolicy::pinned_435_legacy_compat();
     let artifact_hex = hex32(&artifact);
     let claim_hex = hex32(&claim);
     let source_hex = hex32(blake3::hash(b"anneal-int-src").as_bytes());
@@ -550,7 +550,7 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
     // 1. Offline audit of valid UntrustedReceipt passes format/digest checks but NEVER mints admitted=true
     let offline = audit_untrusted_receipt_offline(
         &receipt,
-        &ReleasePolicy::pinned_435(),
+        &ReleasePolicy::pinned_435_legacy_compat(),
         Some(artifact),
         Some(claim),
         None,
@@ -567,7 +567,7 @@ fn boundary_audit_cli_and_offline_receipt_revalidation_fail_closed_and_stay_hone
     tampered_receipt.con_ron_declarations_checked = 999;
     let err_tamper = audit_untrusted_receipt_offline(
         &tampered_receipt,
-        &ReleasePolicy::pinned_435(),
+        &ReleasePolicy::pinned_435_legacy_compat(),
         Some(artifact),
         Some(claim),
         None,

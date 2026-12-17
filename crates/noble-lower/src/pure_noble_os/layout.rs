@@ -256,9 +256,9 @@ pub const EXPECTED_NOS4_VERIFIED_BYTES: usize =
     EXPECTED_PURE_OS_KERNEL_LEN + EXPECTED_OS_NET_FRAME_LEN + EXPECTED_OS_VIRTIO_BLK_RING_LEN;
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_blake3_auth_exec` (`NOS-5`).
-pub const EXPECTED_OS_BLAKE3_AUTH_LEN: usize = 4_060;
+pub const EXPECTED_OS_BLAKE3_AUTH_LEN: usize = 3_930;
 pub const EXPECTED_OS_BLAKE3_AUTH_RAW_TEXT_BLAKE3: &str =
-    "217e840ec04b6ab47ffb8df0fe87c5198f1dddca5115d8b160760fbc54ea07db";
+    "3040e3b8be9ef96f7299168f7e61cb96d43ff073db396ff3804a6b3f10803b91";
 
 /// Exact byte length and BLAKE3 digest of Lean-proved `os_cap_policy_exec` (`Noble Core` Track 4).
 pub const EXPECTED_OS_CAP_POLICY_LEN: usize = 3_833;

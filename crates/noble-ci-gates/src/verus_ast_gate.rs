@@ -1180,9 +1180,27 @@ struct CfgBypassVisitor<'a> {
     mod_depth: usize,
     findings: Vec<CfgBypassFinding>,
     path_findings: Vec<ForbiddenTokenFinding>,
+    cfg_aliases: BTreeSet<String>,
 }
 
 impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
+    fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        let mut aliases = BTreeSet::new();
+        let mut imports_cfg = false;
+        collect_cfg_use_aliases(&item.tree, false, &mut aliases, &mut imports_cfg);
+        if imports_cfg || !aliases.is_empty() {
+            let (line, column) = span_line_col(item.use_token.span);
+            self.findings.push(CfgBypassFinding {
+                file: self.file.to_string(),
+                line,
+                column,
+                detail: "forbidden import or alias of the `cfg!` macro".to_string(),
+            });
+            self.cfg_aliases.extend(aliases);
+        }
+        visit::visit_item_use(self, item);
+    }
+
     fn visit_item(&mut self, item: &'ast Item) {
         if let Some(attrs) = item_attrs(item) {
             if has_cfg_test(attrs) {
@@ -1251,7 +1269,15 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if mac.path.is_ident("cfg") {
+        let is_cfg_macro = mac
+            .path
+            .segments
+            .iter()
+            .any(|seg| {
+                let name = seg.ident.to_string();
+                name == "cfg" || self.cfg_aliases.contains(&name)
+            });
+        if is_cfg_macro {
             if let Some(sp) = cfg_tokens_can_bypass_verus(mac.tokens.clone()) {
                 let (line, column) = span_line_col(sp);
                 self.findings.push(CfgBypassFinding {
@@ -1270,6 +1296,41 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
             );
         }
         visit::visit_macro(self, mac);
+    }
+}
+
+fn collect_cfg_use_aliases(
+    tree: &UseTree,
+    path_has_cfg: bool,
+    aliases: &mut BTreeSet<String>,
+    imports_cfg: &mut bool,
+) {
+    match tree {
+        UseTree::Path(p) => {
+            let seg = p.ident.to_string();
+            collect_cfg_use_aliases(&p.tree, path_has_cfg || seg == "cfg", aliases, imports_cfg);
+        }
+        UseTree::Name(n) => {
+            if path_has_cfg || n.ident == "cfg" {
+                *imports_cfg = true;
+            }
+        }
+        UseTree::Rename(r) => {
+            if path_has_cfg || r.ident == "cfg" {
+                *imports_cfg = true;
+                aliases.insert(r.rename.to_string());
+            }
+        }
+        UseTree::Glob(_) => {
+            if path_has_cfg {
+                *imports_cfg = true;
+            }
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_cfg_use_aliases(item, path_has_cfg, aliases, imports_cfg);
+            }
+        }
     }
 }
 
@@ -1294,6 +1355,7 @@ pub fn audit_single_source_hygiene(
         mod_depth: 0,
         findings: Vec::new(),
         path_findings: Vec::new(),
+        cfg_aliases: BTreeSet::new(),
     };
     visitor.visit_file(&parsed_file);
     forbidden_token_findings.extend(visitor.path_findings);

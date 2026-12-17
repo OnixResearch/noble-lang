@@ -185,7 +185,7 @@ fn build_so(entries: &[(&str, &[u8])], pad_before: &[usize]) -> BuiltSo {
 
 /// A format-valid `noble-pcc-release-receipt/v2` built only from public constants; no proof ran.
 fn unproved_receipt(artifact: &str, claim: &str) -> serde_json::Value {
-    let p = ReleasePolicy::pinned_435();
+    let p = ReleasePolicy::pinned_435_legacy_compat();
     let mut r = serde_json::json!({
         "schema": RELEASE_RECEIPT_SCHEMA,
         "subject_kind": "store_world",
@@ -369,7 +369,12 @@ fn v2_pins(trusted: &Package) -> serde_json::Value {
     for (name, off, art) in &trusted.symbols {
         symbols.insert(
             name.clone(),
-            serde_json::json!({ "spec_id": pinned_spec(name), "artifact_blake3": art, "exec_offset": off }),
+            serde_json::json!({
+                "spec_id": pinned_spec(name),
+                "stmt_blake3": b3hex(b"no theorem was stated"),
+                "artifact_blake3": art,
+                "exec_offset": off,
+            }),
         );
     }
     serde_json::json!({
@@ -496,4 +501,24 @@ fn v2_manifest_parsing_fails_closed() {
     upper_hex["symbols"][OPEN]["artifact_blake3"] = serde_json::json!(art);
     let err = parse_pinned_spec_manifest_json(&upper_hex.to_string()).expect_err("uppercase hex");
     assert_eq!(err.code, "E_WITNESS_INVALID_HEX");
+}
+
+#[test]
+fn keyless_witness_requires_consumer_statement_pins() {
+    let rel = release();
+    let mut missing = v2_pins(&rel);
+    for entry in missing["symbols"].as_object_mut().expect("symbols").values_mut() {
+        entry.as_object_mut().expect("entry").remove("stmt_blake3");
+    }
+    let (code, v) = verify_cli(&rel.bytes, &[], Some(&missing));
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error_code"], "E_NPKG_PINNED_STMT_MISSING");
+
+    let mut wrong = v2_pins(&rel);
+    let old = wrong["symbols"][OPEN]["stmt_blake3"].as_str().expect("stmt").to_string();
+    wrong["symbols"][OPEN]["stmt_blake3"] = serde_json::json!(b3hex(b"different statement"));
+    assert_ne!(old, wrong["symbols"][OPEN]["stmt_blake3"].as_str().expect("stmt"));
+    let (code, v) = verify_cli(&rel.bytes, &[], Some(&wrong));
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error_code"], "E_NPKG_PINNED_STMT_MISMATCH");
 }

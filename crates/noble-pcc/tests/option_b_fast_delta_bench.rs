@@ -678,11 +678,11 @@ fn live_wave18_fast_delta_option_b_bench_and_negative_controls() {
         "fast delta checkpoint path and public certify_option_b MUST mint identical receipt_blake3"
     );
 
-    // Revalidate minted ReleaseReceipt via ReleasePolicy::pinned_435().
+    // Revalidate minted ReleaseReceipt via ReleasePolicy::pinned_435_legacy_compat().
     let rjson = serde_json::to_string(&receipt_public).expect("serialize receipt");
     let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("parse receipt");
     let reval = untrusted_r
-        .revalidate_against(&ReleasePolicy::pinned_435(), artifact_blake3, decode_hex32(receipt_public.claim_id()))
+        .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), artifact_blake3, decode_hex32(receipt_public.claim_id()))
         .expect("revalidate ReleaseReceipt");
     assert_eq!(reval.receipt_blake3(), receipt_public.receipt_blake3());
 

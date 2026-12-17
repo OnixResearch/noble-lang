@@ -1078,7 +1078,7 @@ mod tests {
             assert_eq!(classify_con_ron_outcome(&out, "Mod").unwrap_err().code, expected_err);
         }
 
-        let policy = ReleasePolicy::pinned_435();
+        let policy = ReleasePolicy::pinned_435_legacy_compat();
         let subject = Subject::OptionBVerifiedExport {
             spec_id: [0x11u8; 32],
             contract_id: [0x22u8; 32],
@@ -1263,7 +1263,7 @@ mod tests {
         // 2. H1: `UntrustedReceipt` binds `verification_depth` into `receipt_blake3` and fails
         //    closed on tampered depth (`E_RELEASE_RECEIPT_TAMPERED`) or unknown values
         //    (`E_RELEASE_RECEIPT_VERIFICATION_DEPTH`).
-        let policy = ReleasePolicy::pinned_435();
+        let policy = ReleasePolicy::pinned_435_legacy_compat();
         let art = [0x55u8; 32];
         let claim = [0x66u8; 32];
         let closure = [0x77u8; 32];

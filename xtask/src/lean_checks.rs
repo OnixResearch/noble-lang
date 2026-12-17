@@ -681,11 +681,38 @@ fn lean_diag_usage() -> &'static str {
 pub(crate) fn extract_top_level_theorems(src: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in src.lines() {
-        if let Some(rest) = line.strip_prefix("theorem ") {
-            let first_char = rest.chars().next();
-            if first_char.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
-                if let Some(tok) = rest.split_whitespace().next() {
-                    out.push(tok.to_string());
+        let mut cursor = line.trim_start();
+        loop {
+            if let Some(after_at) = cursor.strip_prefix("@[") {
+                if let Some(close) = after_at.find(']') {
+                    cursor = after_at[close + 1..].trim_start();
+                    continue;
+                }
+            }
+            break;
+        }
+        if let Some(after_priv) = cursor.strip_prefix("private") {
+            if after_priv.starts_with(char::is_whitespace) {
+                continue;
+            }
+        }
+        loop {
+            if let Some(after_prot) = cursor.strip_prefix("protected") {
+                if after_prot.starts_with(char::is_whitespace) {
+                    cursor = after_prot.trim_start();
+                    continue;
+                }
+            }
+            break;
+        }
+        for kw in ["theorem", "lemma"] {
+            if let Some(after_kw) = cursor.strip_prefix(kw) {
+                if after_kw.starts_with(char::is_whitespace) {
+                    match crate::verify_pqc::parse_lean_name_token(after_kw.trim_start()) {
+                        Ok(Some((tok, _))) => out.push(tok),
+                        _ => out.push("__UNPARSED_LEAN_THEOREM__".to_string()),
+                    }
+                    break;
                 }
             }
         }

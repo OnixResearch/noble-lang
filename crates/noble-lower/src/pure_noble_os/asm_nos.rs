@@ -919,28 +919,11 @@ pub(super) fn emit_nos7_net_poll_rx(
     a.inst(CmpAlImm8(0x13))?;
     let je_signed2 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
 
-    // Legacy unsigned PING(1), KV_GET(2), KV_SET(3)
-    a.inst(CmpAlImm8(1))?;
-    let jne_leg_kv = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
-    a.insts(&[
-        MovImm32Z { dst: Rdx, imm32: NOS7_NET_KERNEL_IO_VADDR as u32 },
-        StoreMemImm32 { mem: BridgeMem::BaseDisp { base: Rdx, disp: Disp8(8) }, imm32: 0x474e4f50 },
-        Lea { is_64: true, dst: Rsi, mem: BridgeMem::BaseDisp { base: Rdx, disp: Disp8(8) } },
-        PushImm8(4),
-        PopReg(Rdx),
-    ])?;
-    let jmp_tx_rep0 = a.emit_jmp_rel32_placeholder()?;
-
-    a.patch_rel8_here(jne_leg_kv)?;
-    a.insts(&[
-        AluAlImm8 { op: Sub, imm8: 2 },
-        CmpAlImm8(1),
-    ])?;
-    let jbe_leg_kv = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ule))?;
+    // Fail closed: legacy unsigned PING/KV_GET/KV_SET dispatch is forbidden. Every stateful
+    // NMSH operation must pass the signed AUTH path and Noble Core policy check.
     a.emit_jmp_rel32_to(recycle_pad)?;
 
-    // Shared KV execution block (legacy KV_GET/KV_SET + authenticated AUTH_KV_SET)
-    a.patch_rel8_here(jbe_leg_kv)?;
+    // Shared KV execution block (authenticated AUTH_KV_SET only)
     let run_kv_kernel = a.pos();
     a.insts(&[
         MovImm32Z { dst: Rdx, imm32: NOS7_NET_KERNEL_IO_VADDR as u32 },
@@ -1073,6 +1056,24 @@ pub(super) fn emit_nos7_net_poll_rx(
     let ja_badcap3 = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ugt))?;
 
     // Call Lean-proved `os_blake3_auth_exec(AUTH_CTX, AUTH_PKT, op=3 HASH_AND_CHECK_CAPSULE, arg=code_len)`
+    // Pin the trusted expected capsule digest from the RX-config page into AUTH_CTX + 96
+    // (never derive the expected digest from the untrusted capsule payload).
+    a.insts(&[
+        MovImm32Z { dst: Rsi, imm32: (NOS7_CONFIG_VADDR + NOS7_CFG_CAPSULE_OFF as u64) as u32 },
+        MovImm32Z { dst: Rdi, imm32: (NOS7_AUTH_CTX_VADDR + 96) as u32 },
+        PushImm8(4),
+        PopReg(Rcx),
+        StringInst { rep: true, op: Movs, width: U64 },
+    ])?;
+    // Also pin the capsule input argument to the trusted RX-config template (offset +40).
+    a.insts(&[
+        MovImm32Z { dst: Rdx, imm32: (NOS7_CONFIG_VADDR + (NOS7_CFG_CAPSULE_OFF + 40) as u64) as u32 },
+        LoadMem { width: U64, dst: Rcx, mem: BridgeMem::BaseDisp { base: Rdx, disp: Zero } },
+        MovImm32Z { dst: Rax, imm32: (NOS7_AUTH_PKT_VADDR + 40) as u32 },
+        LoadMem { width: U64, dst: Rdx, mem: BridgeMem::BaseDisp { base: Rax, disp: Zero } },
+        CmpRR { width: W64, lhs: Rcx, rhs: Rdx },
+    ])?;
+    let jne_badcap_arg = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Ne))?;
     a.insts(&[
         MovImm32Z { dst: Rdi, imm32: NOS7_AUTH_CTX_VADDR as u32 },
         MovImm32Z { dst: Rsi, imm32: NOS7_AUTH_PKT_VADDR as u32 },
@@ -1084,7 +1085,7 @@ pub(super) fn emit_nos7_net_poll_rx(
     let jz_cap_ok = a.emit_jcc_rel8_placeholder(BridgeCond::Cond(Eq))?;
 
     // Fail-closed capsule tamper rejection (-35) — staging page NEVER marked executable!
-    for p in [jb_badcap0, jz_badcap1, ja_badcap2, ja_badcap3] {
+    for p in [jb_badcap0, jz_badcap1, ja_badcap2, ja_badcap3, jne_badcap_arg] {
         a.patch_rel8_here(p)?;
     }
     a.inst(MovImm32Z { dst: Rsi, imm32: strs.err_capsule })?;
@@ -1160,7 +1161,6 @@ pub(super) fn emit_nos7_net_poll_rx(
     ])?;
 
     // Transmit reply `(op | 0x80, rsi=buf, rdx=len)` back to rx_src_ip / rx_src_mac / rx_seq
-    a.patch_call_rel32_here(jmp_tx_rep0)?;
     a.patch_call_rel32_here(jmp_tx_rep1)?;
     a.patch_rel8_here(jmp_tx_rep2)?;
     a.insts(&[

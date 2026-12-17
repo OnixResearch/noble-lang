@@ -97,7 +97,6 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
   let mut %msg_start = 0
   let mut %msg_len = 0
   let mut %tag_off = 0
-  let mut %use_ctx_exp = 0
 
   %is_op1 = i64.eq %op, %c1
   %is_op3 = i64.eq %op, %c3
@@ -113,8 +112,6 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
         %msg_start = copy %c64
         %msg_len = copy %arg
         %n_passes = copy %c1
-        %sel = buf.load.u64 %pkt, %c32
-        %use_ctx_exp = i64.eq %sel, %c0
       } else {
         %rc = const -1
       }
@@ -216,11 +213,7 @@ fn os_blake3_auth_exec(buf.u8 %ctx, buf.u8 %pkt, %op: i64, %arg: i64) -> i64 {
           if %is_sign {
             buf.store.u64 %pkt, %po, %hw
           } else {
-            if %use_ctx_exp {
-              %ew = buf.load.u64 %p_e, %wom
-            } else {
-              %ew = buf.load.u64 %pkt, %po
-            }
+            %ew = buf.load.u64 %p_e, %wom
             %xw = i64.xor %hw, %ew
             %diff = i64.or %diff, %xw
           }

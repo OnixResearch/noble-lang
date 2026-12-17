@@ -472,34 +472,7 @@ fn run_hosted(root: &Path, work_dir: &Path, noble_lower: &Path) -> Result<(), St
 
 /// Strip Lean `/- ... -/` block comments and `-- ...` line comments.
 pub(crate) fn strip_lean_comments(src: &str, preserve_newlines: bool) -> String {
-    let bytes = src.as_bytes();
-    let mut out = String::with_capacity(src.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < bytes.len() {
-                if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
-                    i += 2;
-                    break;
-                }
-                if preserve_newlines && bytes[i] == b'\n' {
-                    out.push('\n');
-                }
-                i += 1;
-            }
-        } else if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            i += 2;
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-        } else {
-            let ch = src[i..].chars().next().unwrap_or('\0');
-            out.push(ch);
-            i += ch.len_utf8();
-        }
-    }
-    out
+    crate::util::strip_lean_comments(src, preserve_newlines)
 }
 
 fn is_ident_char(b: u8) -> bool {
@@ -1020,7 +993,92 @@ fn required_theorems_for_module(module_file: &str) -> Option<(&'static str, &'st
                 "all_pairs",
             ],
         )),
+        "NoblePqcLmsSem.lean" => Some((
+            "NoblePqcLmsSem",
+            &[
+                "lmsCtRootEqProg_validated",
+                "lmsCtRootEqProg_safe",
+                "lmsCtRootEqProg_static_stack_bound",
+                "lmsCtRootEq_x86_bytes_sound",
+                "lmsCtRootEq_non_vacuous",
+                "lms_sign_then_verify_ok",
+            ],
+        )),
+        "NobleMlKem1024Sem.lean" => Some((
+            "NobleMlKem1024Sem",
+            &[
+                "mlkemCtSelectProg_validated",
+                "mlkemCtSelectProg_safe",
+                "mlkemCtSelectProg_static_stack_bound",
+                "mlkemCtSelect_x86_bytes_sound",
+                "mlkemCtSelect_non_vacuous",
+                "fo_decaps_tamper_returns_implicit_reject",
+            ],
+        )),
+        "NobleMlDsa87Sem.lean" => Some((
+            "NobleMlDsa87Sem",
+            &[
+                "mlDsa87VerifyGateProg_validated",
+                "mlDsa87VerifyGateProg_safe",
+                "mlDsa87VerifyGateProg_static_stack_bound",
+                "mlDsa87VerifyGate_x86_bytes_sound",
+                "mlDsa87VerifyGate_non_vacuous",
+                "verifyGate_accept_iff",
+                "verifyGate_rejects_norm_or_hint_or_ctilde_tamper",
+            ],
+        )),
         _ => None,
+    }
+}
+
+pub(crate) fn parse_lean_name_token(raw: &str) -> Result<Option<(String, &str)>, String> {
+    let mut rest = raw.trim_start();
+    let mut out = String::new();
+    loop {
+        if rest.starts_with('«') {
+            let Some(end) = rest.find('»') else {
+                return Err("unterminated guillemet identifier".to_string());
+            };
+            let token_end = end + '»'.len_utf8();
+            out.push_str(&rest[..token_end]);
+            rest = &rest[token_end..];
+        } else {
+            let Some(first) = rest.chars().next() else {
+                break;
+            };
+            if !(first.is_alphabetic() || first == '_') {
+                break;
+            }
+            let mut consumed = first.len_utf8();
+            out.push(first);
+            for ch in rest[consumed..].chars() {
+                if ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '!' | '?') {
+                    out.push(ch);
+                    consumed += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            rest = &rest[consumed..];
+        }
+        if let Some(after_dot) = rest.strip_prefix('.') {
+            let next_ok = after_dot.starts_with('«')
+                || after_dot
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_alphabetic() || c == '_');
+            if next_ok {
+                out.push('.');
+                rest = after_dot;
+                continue;
+            }
+        }
+        break;
+    }
+    if out.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some((out, rest)))
     }
 }
 
@@ -1037,29 +1095,19 @@ pub(crate) fn extract_exported_theorems(src: &str, lean_label: &str) -> Result<V
         }
         if let Some(rest) = line.strip_prefix("namespace") {
             if rest.starts_with(char::is_whitespace) {
-                let ns_tok: String = rest
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
-                    .collect();
-                if !ns_tok.is_empty() {
-                    for part in ns_tok.split('.') {
-                        if !part.is_empty() {
-                            ns_stack.push(part.to_string());
-                        }
+                let (ns_tok, _) = parse_lean_name_token(rest.trim_start())?
+                    .ok_or_else(|| format!("failed to parse namespace name in {lean_label}"))?;
+                for part in ns_tok.split('.') {
+                    if !part.is_empty() {
+                        ns_stack.push(part.to_string());
                     }
-                    continue;
                 }
+                continue;
             }
         }
         if let Some(rest) = line.strip_prefix("end") {
             if rest.starts_with(char::is_whitespace) {
-                let end_tok: String = rest
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
-                    .collect();
-                if !end_tok.is_empty() {
+                if let Some((end_tok, _)) = parse_lean_name_token(rest.trim_start())? {
                     let parts: Vec<&str> = end_tok.split('.').collect();
                     for part in parts.into_iter().rev() {
                         if ns_stack.last().map(String::as_str) == Some(part) {
@@ -1083,27 +1131,41 @@ pub(crate) fn extract_exported_theorems(src: &str, lean_label: &str) -> Result<V
             break;
         }
         cursor = cursor.trim_start();
-        if let Some(after_prot) = cursor.strip_prefix("protected") {
-            if after_prot.starts_with(char::is_whitespace) {
-                cursor = after_prot.trim_start();
+        let mut skip_private = false;
+        loop {
+            if let Some(after_priv) = cursor.strip_prefix("private") {
+                if after_priv.starts_with(char::is_whitespace) {
+                    skip_private = true;
+                    cursor = after_priv.trim_start();
+                    continue;
+                }
             }
+            if let Some(after_prot) = cursor.strip_prefix("protected") {
+                if after_prot.starts_with(char::is_whitespace) {
+                    cursor = after_prot.trim_start();
+                    continue;
+                }
+            }
+            break;
         }
-        if let Some(after_thm) = cursor.strip_prefix("theorem") {
-            if after_thm.starts_with(char::is_whitespace) {
-                let name: String = after_thm
-                    .trim_start()
-                    .chars()
-                    .take_while(|c| {
-                        c.is_ascii_alphanumeric() || *c == '_' || *c == '\'' || *c == '.'
-                    })
-                    .collect();
-                if !name.is_empty() {
+        if skip_private {
+            continue;
+        }
+        for kw in ["theorem", "lemma"] {
+            if let Some(after_kw) = cursor.strip_prefix(kw) {
+                if after_kw.starts_with(char::is_whitespace) {
+                    let (name, _) = parse_lean_name_token(after_kw.trim_start())?.ok_or_else(|| {
+                        format!(
+                            "E_LEAN_DECL_PARSE: failed to parse {kw} name in {lean_label}: `{line}`"
+                        )
+                    })?;
                     let fq = if ns_stack.is_empty() {
                         name
                     } else {
                         format!("{}.{name}", ns_stack.join("."))
                     };
                     thms.push(fq);
+                    break;
                 }
             }
         }

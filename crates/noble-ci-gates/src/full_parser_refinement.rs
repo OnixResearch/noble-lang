@@ -172,16 +172,339 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 /// Extract a Lean `def <def_name> : List UInt8 := [ 0x.., ... ]` literal byte array.
+fn mask_range(out: &mut Vec<u8>, bytes: &[u8]) {
+    for &b in bytes {
+        out.push(if b == b'\n' { b'\n' } else { b' ' });
+    }
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Replace Rust comments and string/char/raw-string literal bytes with spaces,
+/// preserving byte length and newlines so byte offsets stay aligned with the
+/// original source while marker searches cannot match inside non-code text.
+fn mask_rust_noncode(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'/' {
+            let start = i;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            mask_range(&mut out, &b[start..i]);
+            continue;
+        }
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+            let start = i;
+            i += 2;
+            let mut depth = 1usize;
+            while i < n && depth > 0 {
+                if b[i] == b'/' && i + 1 < n && b[i + 1] == b'*' {
+                    depth += 1;
+                    i += 2;
+                } else if b[i] == b'*' && i + 1 < n && b[i + 1] == b'/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            mask_range(&mut out, &b[start..i]);
+            continue;
+        }
+        let prev_ident = i > 0 && is_ascii_ident_byte(b[i - 1]);
+        if !prev_ident {
+            let mut quote_idx = None;
+            let mut hashes = 0usize;
+            let raw_prefix = if b[i] == b'r' {
+                Some(i + 1)
+            } else if b[i] == b'b' && i + 1 < n && b[i + 1] == b'r' {
+                Some(i + 2)
+            } else {
+                None
+            };
+            if let Some(mut k) = raw_prefix {
+                while k < n && b[k] == b'#' {
+                    hashes += 1;
+                    k += 1;
+                }
+                if k < n && b[k] == b'"' {
+                    quote_idx = Some(k);
+                }
+            }
+            if let Some(q) = quote_idx {
+                let start = i;
+                let mut k = q + 1;
+                while k < n {
+                    if b[k] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && k + 1 + matched < n
+                            && b[k + 1 + matched] == b'#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            k += 1 + matched;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                mask_range(&mut out, &b[start..k]);
+                i = k;
+                continue;
+            }
+        }
+        if b[i] == b'"' {
+            let start = i;
+            i += 1;
+            while i < n {
+                if b[i] == b'\\' {
+                    i = (i + 2).min(n);
+                } else if b[i] == b'"' {
+                    i += 1;
+                    break;
+                } else {
+                    i += 1;
+                }
+            }
+            mask_range(&mut out, &b[start..i]);
+            continue;
+        }
+        if b[i] == b'\'' && (i == 0 || !is_ascii_ident_byte(b[i - 1])) {
+            let start = i;
+            let mut k = i + 1;
+            let mut matched = false;
+            if k < n && b[k] == b'\\' {
+                k += 1;
+                let mut steps = 0usize;
+                while k < n && b[k] != b'\n' && b[k] != b'\'' && steps < 12 {
+                    k += 1;
+                    steps += 1;
+                }
+                if k < n && b[k] == b'\'' {
+                    k += 1;
+                    matched = true;
+                }
+            } else if k < n && b[k] != b'\n' && b[k] != b'\'' {
+                let len = src[k..].chars().next().map_or(0, char::len_utf8);
+                if len > 0 && k + len < n && b[k + len] == b'\'' {
+                    k += len + 1;
+                    matched = true;
+                }
+            }
+            if matched {
+                mask_range(&mut out, &b[start..k]);
+                i = k;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+fn skip_lean_block_comment(b: &[u8], mut i: usize) -> usize {
+    let n = b.len();
+    i += 2;
+    let mut depth = 1usize;
+    while i < n && depth > 0 {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'-' {
+            depth += 1;
+            i += 2;
+        } else if b[i] == b'-' && i + 1 < n && b[i + 1] == b'/' {
+            depth -= 1;
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    i
+}
+
+fn skip_lean_string(b: &[u8], mut i: usize, interpolated: bool) -> usize {
+    let n = b.len();
+    // i points at opening quote
+    i += 1;
+    while i < n {
+        if b[i] == b'\\' {
+            i = (i + 2).min(n);
+            continue;
+        }
+        if b[i] == b'"' {
+            return i + 1;
+        }
+        if interpolated && b[i] == b'{' {
+            i = skip_lean_expr(b, i + 1);
+            continue;
+        }
+        i += 1;
+    }
+    n
+}
+
+fn skip_lean_expr(b: &[u8], mut i: usize) -> usize {
+    let n = b.len();
+    let mut depth = 1usize;
+    while i < n && depth > 0 {
+        match b[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                i += 1;
+            }
+            b'/' if i + 1 < n && b[i + 1] == b'-' => {
+                i = skip_lean_block_comment(b, i);
+            }
+            b'-' if i + 1 < n && b[i + 1] == b'-' => {
+                while i < n && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let interpolated =
+                    i >= 2 && b[i - 1] == b'!' && is_ascii_ident_byte(b[i - 2]);
+                i = skip_lean_string(b, i, interpolated);
+            }
+            _ => i += 1,
+        }
+    }
+    i
+}
+
+/// Replace Lean comments, string/raw-string literals, character literals, and
+/// guillemet identifiers with spaces while preserving byte length.
+fn mask_lean_noncode(src: &str) -> String {
+    let b = src.as_bytes();
+    let n = b.len();
+    let mut out = Vec::with_capacity(n);
+    let mut i = 0usize;
+    while i < n {
+        if b[i] == b'/' && i + 1 < n && b[i + 1] == b'-' {
+            let end = skip_lean_block_comment(b, i);
+            mask_range(&mut out, &b[i..end]);
+            i = end;
+            continue;
+        }
+        if b[i] == b'-' && i + 1 < n && b[i + 1] == b'-' {
+            let start = i;
+            while i < n && b[i] != b'\n' {
+                i += 1;
+            }
+            mask_range(&mut out, &b[start..i]);
+            continue;
+        }
+        if b[i] == b'r' && (i == 0 || !is_ascii_ident_byte(b[i - 1])) {
+            let mut k = i + 1;
+            let mut hashes = 0usize;
+            while k < n && b[k] == b'#' {
+                hashes += 1;
+                k += 1;
+            }
+            if k < n && b[k] == b'"' {
+                let start = i;
+                k += 1;
+                while k < n {
+                    if b[k] == b'"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && k + 1 + matched < n
+                            && b[k + 1 + matched] == b'#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            k += 1 + matched;
+                            break;
+                        }
+                    }
+                    k += 1;
+                }
+                mask_range(&mut out, &b[start..k]);
+                i = k;
+                continue;
+            }
+        }
+        if b[i] == 0xC2 && i + 1 < n && b[i + 1] == 0xAB {
+            // Guillemet identifier `«...»`.
+            let start = i;
+            i += 2;
+            while i + 1 < n {
+                if b[i] == 0xC2 && b[i + 1] == 0xBB {
+                    i += 2;
+                    break;
+                }
+                i += 1;
+            }
+            mask_range(&mut out, &b[start..i]);
+            continue;
+        }
+        if b[i] == b'"' {
+            let interpolated =
+                i >= 2 && b[i - 1] == b'!' && is_ascii_ident_byte(b[i - 2]);
+            let end = skip_lean_string(b, i, interpolated);
+            mask_range(&mut out, &b[i..end]);
+            i = end;
+            continue;
+        }
+        if b[i] == b'\'' && (i == 0 || !is_ascii_ident_byte(b[i - 1])) {
+            let start = i;
+            let mut k = i + 1;
+            let mut matched = false;
+            if k < n && b[k] == b'\\' {
+                k += 1;
+                let mut steps = 0usize;
+                while k < n && b[k] != b'\n' && b[k] != b'\'' && steps < 12 {
+                    k += 1;
+                    steps += 1;
+                }
+                if k < n && b[k] == b'\'' {
+                    k += 1;
+                    matched = true;
+                }
+            } else if k < n && b[k] != b'\n' && b[k] != b'\'' {
+                let len = src[k..].chars().next().map_or(0, char::len_utf8);
+                if len > 0 && k + len < n && b[k + len] == b'\'' {
+                    k += len + 1;
+                    matched = true;
+                }
+            }
+            if matched {
+                mask_range(&mut out, &b[start..k]);
+                i = k;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 pub fn extract_uint8_list(source: &str, def_name: &str) -> Result<Vec<u8>, String> {
+    let masked = mask_lean_noncode(source);
     let marker = format!("def {def_name} : List UInt8 := [");
-    let start = source
+    let start = masked
         .find(&marker)
         .ok_or_else(|| format!("module is missing {marker}"))?;
+    if masked.match_indices(&marker).count() != 1 {
+        return Err(format!("module has duplicate {marker} declarations"));
+    }
     let body_start = start + marker.len();
-    let end_rel = source[body_start..]
+    let end_rel = masked[body_start..]
         .find(']')
         .ok_or_else(|| format!("unterminated {def_name} list"))?;
-    let body = &source[body_start..body_start + end_rel];
+    let body = &masked[body_start..body_start + end_rel];
     let mut out = Vec::new();
     let bytes = body.as_bytes();
     let mut i = 0usize;
@@ -210,11 +533,15 @@ pub fn extract_uint8_list(source: &str, def_name: &str) -> Result<Vec<u8>, Strin
 
 /// Extract `def <def_name> : ParserProofDepth := .<ident>`.
 pub fn extract_depth(source: &str, def_name: &str) -> Result<String, String> {
+    let masked = mask_lean_noncode(source);
     let marker = format!("def {def_name} : ParserProofDepth := .");
-    let start = source
+    let start = masked
         .find(&marker)
         .ok_or_else(|| format!("module is missing {def_name}"))?;
-    let rest = &source[start + marker.len()..];
+    if masked.match_indices(&marker).count() != 1 {
+        return Err(format!("module has duplicate {def_name} declarations"));
+    }
+    let rest = &masked[start + marker.len()..];
     let ident: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
@@ -1281,9 +1608,21 @@ fn run_corpus(
     Ok(rows)
 }
 
-fn extract_after_key_token(section: &str, key: &str) -> Option<String> {
-    let idx = section.find(key)?;
-    let rest = section[idx + key.len()..].trim_start();
+fn unique_masked_match(masked: &str, key: &str) -> Option<usize> {
+    if key.is_empty() {
+        return None;
+    }
+    let mut matches = masked.match_indices(key);
+    let (idx, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some(idx)
+}
+
+fn extract_after_key_token(masked: &str, original: &str, key: &str) -> Option<String> {
+    let idx = unique_masked_match(masked, key)?;
+    let rest = original.get(idx + key.len()..)?.trim_start();
     let tok: String = rest
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '"')
@@ -1295,30 +1634,12 @@ fn extract_after_key_token(section: &str, key: &str) -> Option<String> {
     }
 }
 
-fn extract_after_key_quoted(section: &str, key: &str) -> Option<String> {
-    let idx = section.find(key)?;
-    let rest = section[idx + key.len()..].trim_start();
+fn extract_after_key_quoted(masked: &str, original: &str, key: &str) -> Option<String> {
+    let idx = unique_masked_match(masked, key)?;
+    let rest = original.get(idx + key.len()..)?.trim_start();
     let after_q = rest.strip_prefix('"')?;
     let end_q = after_q.find('"')?;
     Some(after_q[..end_q].to_string())
-}
-
-fn has_semantic_admission_false(section: &str) -> bool {
-    let mut start = 0usize;
-    while let Some(pos) = section[start..].find("semantic_admission:") {
-        let rest = section[start + pos + "semantic_admission:".len()..].trim_start();
-        if let Some(after) = rest.strip_prefix("false") {
-            if after
-                .chars()
-                .next()
-                .is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_')
-            {
-                return true;
-            }
-        }
-        start += pos + 1;
-    }
-    false
 }
 
 fn check_release_claim(
@@ -1334,6 +1655,7 @@ fn check_release_claim(
     };
     let release_src = fs::read_to_string(&release_path)
         .map_err(|e| format!("failed reading {}: {e}", release_path.display()))?;
+    let release_masked = mask_rust_noncode(&release_src);
 
     let transport_path = match transport_script_override {
         Some(p) => p.to_path_buf(),
@@ -1345,10 +1667,16 @@ fn check_release_claim(
             transport_path.display()
         )
     })?;
+    let transport_masked = mask_rust_noncode(&transport_src);
     let authenticated_tier =
-        extract_after_key_quoted(&transport_src, "pub const AUTHENTICATED_BYTES_TIER: &str =")
+        extract_after_key_quoted(
+            &transport_masked,
+            &transport_src,
+            "pub const AUTHENTICATED_BYTES_TIER: &str =",
+        )
             .or_else(|| {
                 extract_after_key_quoted(
+                    &transport_masked,
                     &transport_src,
                     "export const AUTHENTICATED_BYTES_TIER =",
                 )
@@ -1373,45 +1701,88 @@ fn check_release_claim(
     };
 
     let (manifest_tier, semantic_admission_false, manifest_evidence_scope) =
-        if release_src.contains("PARSE_MANIFEST_VERIFICATION_TIER") {
+        if release_masked.contains("PARSE_MANIFEST_VERIFICATION_TIER") {
             let tier = resolve_tier(extract_after_key_token(
+                &release_masked,
                 &release_src,
                 "pub const PARSE_MANIFEST_VERIFICATION_TIER: &str =",
             ));
             let scope = extract_after_key_quoted(
+                &release_masked,
                 &release_src,
                 "pub const PARSE_MANIFEST_EVIDENCE_SCOPE: &str =",
             );
-            let sem_false = release_src
-                .contains("pub const PARSE_MANIFEST_SEMANTIC_ADMISSION: bool = false;");
+            let sem_false = extract_after_key_token(
+                &release_masked,
+                &release_src,
+                "pub const PARSE_MANIFEST_SEMANTIC_ADMISSION: bool =",
+            )
+            .is_some_and(|tok| tok.trim().trim_end_matches(';') == "false");
             (tier, sem_false, scope)
         } else {
-            let parse_section = match release_src.find("const parseManifest = {") {
-                Some(start) => match release_src[start..].find("const parseSoPath") {
-                    Some(rel_end) => &release_src[start..start + rel_end],
-                    None => "",
+            let (sec_m, sec_o) = match release_masked.find("const parseManifest = {") {
+                Some(start) => match release_masked[start..].find("const parseSoPath") {
+                    Some(rel_end) => (
+                        &release_masked[start..start + rel_end],
+                        &release_src[start..start + rel_end],
+                    ),
+                    None => ("", ""),
                 },
-                None => "",
+                None => ("", ""),
             };
-            let tier = resolve_tier(extract_after_key_token(parse_section, "verification_tier:"));
-            let sem_false = has_semantic_admission_false(parse_section);
-            let scope = extract_after_key_quoted(parse_section, "evidence_scope:");
+            let tier = resolve_tier(extract_after_key_token(
+                sec_m,
+                sec_o,
+                "verification_tier:",
+            ));
+            let sem_false = extract_after_key_token(sec_m, sec_o, "semantic_admission:")
+                .is_some_and(|tok| tok.trim() == "false");
+            let scope = extract_after_key_quoted(sec_m, sec_o, "evidence_scope:");
             (tier, sem_false, scope)
         };
 
     let parse_symbol = |symbol: &str| -> (bool, Option<String>, Option<String>) {
-        let needle = format!("symbol: \"{symbol}\"");
-        let Some(idx) = release_src.find(&needle) else {
+        let mut matched_idx = None;
+        let mut match_count = 0usize;
+        let mut from = 0usize;
+        while let Some(rel) = release_masked[from..].find("symbol:") {
+            let idx = from + rel;
+            from = idx + 1;
+            let rest = &release_src[idx + "symbol:".len()..];
+            let Some(after_q) = rest.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let Some(end_q) = after_q.find('"') else {
+                continue;
+            };
+            if &after_q[..end_q] == symbol {
+                matched_idx = Some(idx);
+                match_count += 1;
+            }
+        }
+        if match_count != 1 {
             return (false, None, None);
-        };
-        let end = (idx + 1600).min(release_src.len());
+        }
+        let idx = matched_idx.unwrap_or(0);
+        let mut end = (idx + 1600).min(release_src.len());
+        if let Some(rel) = release_masked[idx + "symbol:".len()..].find("symbol:") {
+            end = end.min(idx + "symbol:".len() + rel);
+        }
+        if let Some(rel) = release_masked[idx..].find("\n];") {
+            end = end.min(idx + rel);
+        }
         let mut safe_end = end;
         while safe_end < release_src.len() && !release_src.is_char_boundary(safe_end) {
             safe_end += 1;
         }
-        let sec = &release_src[idx..safe_end];
-        let tier = resolve_tier(extract_after_key_token(sec, "verification_tier:"));
-        let scope = extract_after_key_quoted(sec, "evidence_scope:");
+        let sec_m = &release_masked[idx..safe_end];
+        let sec_o = &release_src[idx..safe_end];
+        let tier = resolve_tier(extract_after_key_token(
+            sec_m,
+            sec_o,
+            "verification_tier:",
+        ));
+        let scope = extract_after_key_quoted(sec_m, sec_o, "evidence_scope:");
         (true, tier, scope)
     };
 

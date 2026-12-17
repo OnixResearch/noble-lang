@@ -8,10 +8,8 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 
 use crate::mneme_vault;
-use crate::util::{find_in_path, git_ls_files, repo_root, run_capture, run_status, walk_files};
-use crate::zero_posix::{
-    find_forbidden_posix_tree_lines, is_executable_file, resolve_freestanding_clang,
-};
+use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
+use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 const PCC_PROD_LOC_CEILING: usize = 16_463;
@@ -311,13 +309,21 @@ fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
     let crates_dir = root.join("crates");
     let mut out = Vec::new();
     if !crates_dir.is_dir() {
-        return Ok(out);
+        return Err(format!(
+            "required workspace crates directory missing: {}",
+            crates_dir.display()
+        ));
     }
-    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&crates_dir)
+    let mut crate_dirs: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(&crates_dir)
         .map_err(|e| format!("read_dir {} failed: {e}", crates_dir.display()))?
-        .filter_map(|r| r.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
-        .collect();
+    {
+        let entry =
+            entry.map_err(|e| format!("read_dir {} entry failed: {e}", crates_dir.display()))?;
+        if entry.path().is_dir() {
+            crate_dirs.push(entry.path());
+        }
+    }
     crate_dirs.sort();
     for cdir in crate_dirs {
         let src_dir = cdir.join("src");
@@ -327,6 +333,9 @@ fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
         }
     }
     out.sort();
+    if out.is_empty() {
+        return Err("no Rust source files matched under crates/*/src/".to_string());
+    }
     Ok(out)
 }
 
@@ -337,26 +346,37 @@ fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
 fn gate1_zero_allow(root: &Path) -> Result<String, String> {
     let forbidden_prefix = concat!("#[", "allow(");
     let mut hits = Vec::new();
+    let mut scanned = 0usize;
     for rel in GATE1_ALLOW_PATHS {
         let p = root.join(rel);
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| format!("gate1 required path `{rel}` missing/unreadable: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("gate1 required path `{rel}` must not be a symlink"));
+        }
         let mut files = Vec::new();
-        if p.is_dir() {
+        if meta.is_dir() {
             walk_files(&p, &mut files)?;
-        } else if p.is_file() {
+        } else if meta.is_file() {
             files.push(p);
         } else {
-            continue;
+            return Err(format!(
+                "gate1 required path `{rel}` is neither file nor directory"
+            ));
         }
         for f in files {
-            let Ok(text) = fs::read_to_string(&f) else {
-                continue;
-            };
+            let text = fs::read_to_string(&f)
+                .map_err(|e| format!("gate1 failed reading {}: {e}", f.display()))?;
+            scanned += 1;
             for (idx, line) in text.lines().enumerate() {
                 if line.trim_start().starts_with(forbidden_prefix) {
                     hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
                 }
             }
         }
+    }
+    if scanned == 0 {
+        return Err("gate1 scanned zero files".to_string());
     }
     if !hits.is_empty() {
         for h in &hits {
@@ -378,14 +398,20 @@ fn gate2_forbid_unsafe(root: &Path) -> Result<String, String> {
     let mut missing = Vec::new();
     for rel in GATE2_CRATE_ROOTS {
         let p = root.join(rel);
-        if p.is_file() {
-            let text = fs::read_to_string(&p)
-                .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
-            if !text.contains("#![forbid(unsafe_code)]") {
-                eprintln!("  missing #![forbid(unsafe_code)] in {rel}");
-                missing.push((*rel).to_string());
-            }
+        if !p.is_file() {
+            eprintln!("  missing required crate root {rel}");
+            missing.push((*rel).to_string());
+            continue;
         }
+        let text = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        if !text.contains("#![forbid(unsafe_code)]") {
+            eprintln!("  missing #![forbid(unsafe_code)] in {rel}");
+            missing.push((*rel).to_string());
+        }
+    }
+    if GATE2_CRATE_ROOTS.is_empty() {
+        return Err("gate2 crate root list is empty".to_string());
     }
     if !missing.is_empty() {
         return Err("Missing #![forbid(unsafe_code)] in workspace crate root".to_string());
@@ -595,11 +621,13 @@ fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
     let join_dir = root.join("tools/noble-wasm-unikernel/join");
     let mut files = Vec::new();
     walk_files(&join_dir, &mut files)?;
+    if files.is_empty() {
+        return Err("gate4 scanned zero files under tools/noble-wasm-unikernel/join/".to_string());
+    }
     let mut hits = Vec::new();
     for f in files {
-        let Ok(text) = fs::read_to_string(&f) else {
-            continue;
-        };
+        let text = fs::read_to_string(&f)
+            .map_err(|e| format!("gate4 failed reading {}: {e}", f.display()))?;
         for (idx, line) in text.lines().enumerate() {
             if line_has_forbidden_dom_html(line) {
                 hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
@@ -635,7 +663,8 @@ fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
         ));
     }
     let sandbox_rs = root.join("crates/noble-workflow-tools/src/sandbox.rs");
-    let sandbox_src = fs::read_to_string(&sandbox_rs).unwrap_or_default();
+    let sandbox_src = fs::read_to_string(&sandbox_rs)
+        .map_err(|e| format!("gate5 failed reading {}: {e}", sandbox_rs.display()))?;
     if !sandbox_src.contains("E_WAN_LOOPBACK_ONLY") {
         return Err(
             "Missing E_WAN_LOOPBACK_ONLY guard in crates/noble-workflow-tools/src/sandbox.rs"
@@ -650,35 +679,7 @@ fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
 // ============================================================================
 
 pub fn strip_lean_comments(src: &str) -> String {
-    // Pass 1: strip `/- ... -/` block comments (non-greedy, matching `re.sub(r'/-.*?-/', '', src, flags=re.S)`).
-    let mut no_block = String::with_capacity(src.len());
-    let mut rest = src;
-    while let Some(open) = rest.find("/-") {
-        no_block.push_str(&rest[..open]);
-        let after_open = &rest[open + 2..];
-        if let Some(close) = after_open.find("-/") {
-            rest = &after_open[close + 2..];
-        } else {
-            no_block.push_str(&rest[open..]);
-            rest = "";
-            break;
-        }
-    }
-    no_block.push_str(rest);
-
-    // Pass 2: strip `--[^\n]*` line comments.
-    let mut out = String::with_capacity(no_block.len());
-    for chunk in no_block.split_inclusive('\n') {
-        if let Some(pos) = chunk.find("--") {
-            out.push_str(&chunk[..pos]);
-            if chunk.ends_with('\n') {
-                out.push('\n');
-            }
-        } else {
-            out.push_str(chunk);
-        }
-    }
-    out
+    crate::util::strip_lean_comments(src, true)
 }
 
 pub fn scan_lean_forbidden_tokens(src: &str) -> Vec<String> {
@@ -886,14 +887,20 @@ fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
 
     let mut all_proof_files: BTreeSet<String> = required_set.clone();
     let proofs_dir = root.join("verification/gpu-lower/proofs");
-    if proofs_dir.is_dir() {
-        let entries = fs::read_dir(&proofs_dir)
-            .map_err(|e| format!("read_dir {} failed: {e}", proofs_dir.display()))?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("lean") {
-                all_proof_files.insert(rel_str(root, &p));
-            }
+    if !proofs_dir.is_dir() {
+        return Err(format!(
+            "required Lean proofs directory missing: {}",
+            proofs_dir.display()
+        ));
+    }
+    let entries = fs::read_dir(&proofs_dir)
+        .map_err(|e| format!("read_dir {} failed: {e}", proofs_dir.display()))?;
+    for entry in entries {
+        let entry =
+            entry.map_err(|e| format!("read_dir {} entry failed: {e}", proofs_dir.display()))?;
+        let p = entry.path();
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("lean") {
+            all_proof_files.insert(rel_str(root, &p));
         }
     }
 
@@ -946,18 +953,32 @@ fn gate7_mneme_vault(root: &Path) -> Result<String, String> {
 
 fn line_has_synthetic_verified(line: &str) -> bool {
     let needle = "independent_kernel_verified";
+    let code = line.split("//").next().unwrap_or(line);
     let mut from = 0usize;
-    while let Some(rel) = line[from..].find(needle) {
-        let after = line[from + rel + needle.len()..].trim_start();
-        if let Some(after_colon) = after.strip_prefix(':') {
-            let val = after_colon.trim_start();
-            if let Some(tail) = val.strip_prefix("true") {
-                let boundary_ok = tail
-                    .as_bytes()
-                    .first()
-                    .map_or(true, |b| !is_ascii_ident_byte(*b));
-                if boundary_ok {
-                    return true;
+    while let Some(rel) = code[from..].find(needle) {
+        let idx = from + rel;
+        let prev_ok = idx == 0 || !is_ascii_ident_byte(code.as_bytes()[idx - 1]);
+        let after = &code[idx + needle.len()..];
+        let next_ok = after
+            .as_bytes()
+            .first()
+            .map_or(true, |b| !is_ascii_ident_byte(*b));
+        if prev_ok && next_ok {
+            let trimmed = after.trim_start();
+            if !trimmed.starts_with("==")
+                && !trimmed.starts_with("=>")
+                && !trimmed.starts_with("!=")
+            {
+                if let Some(rest) = trimmed.strip_prefix(':').or_else(|| trimmed.strip_prefix('='))
+                {
+                    let val = rest.trim_start();
+                    let end = val
+                        .find(|c: char| matches!(c, ',' | ';' | '}' | '\n'))
+                        .unwrap_or(val.len());
+                    let expr = val[..end].trim();
+                    if expr != "false" && expr != "bool" {
+                        return true;
+                    }
                 }
             }
         }
@@ -971,10 +992,12 @@ fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
     for dir_rel in ["crates/noble-lower/src", "crates/noble-research/src"] {
         let mut files = Vec::new();
         walk_files(&root.join(dir_rel), &mut files)?;
+        if files.is_empty() {
+            return Err(format!("gate8 scanned zero files under {dir_rel}"));
+        }
         for f in files {
-            let Ok(text) = fs::read_to_string(&f) else {
-                continue;
-            };
+            let text = fs::read_to_string(&f)
+                .map_err(|e| format!("gate8 failed reading {}: {e}", f.display()))?;
             for (idx, line) in text.lines().enumerate() {
                 if line_has_synthetic_verified(line) {
                     hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
@@ -1373,13 +1396,18 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
     let mut errors = Vec::new();
     let mut rust_files = Vec::new();
     for d in ZERO_POSIX_RUST_DIRS {
-        rust_files.extend(collect_rs_under(&root.join(d))?);
+        let files = collect_rs_under(&root.join(d))?;
+        if files.is_empty() {
+            return Err(format!("gate11 zero-POSIX directory {d} contains zero .rs files"));
+        }
+        rust_files.extend(files);
     }
     for f in ZERO_POSIX_RUST_FILES {
         let p = root.join(f);
-        if p.is_file() {
-            rust_files.push(p);
+        if !p.is_file() {
+            return Err(format!("gate11 required zero-POSIX file missing: {f}"));
         }
+        rust_files.push(p);
     }
     for rf in rust_files {
         let src = fs::read_to_string(&rf)
@@ -1409,87 +1437,79 @@ fn gate11_zero_posix(root: &Path) -> Result<String, String> {
         return Err("Zero-POSIX core source/header scan failed".to_string());
     }
 
-    if find_in_path("cargo").is_some() {
+    let lock_closure = crate::zero_posix::check_cargo_lock_zero_posix(
+        &root.join("Cargo.lock"),
+        &[
+            "noble-pcc-elf-core",
+            "noble-pcc-core",
+            "noble-ssa-ast",
+            "noble-verify-core",
+            "noble-store-core",
+        ],
+    )?;
+    crate::zero_posix::check_zero_posix_manifests(
+        root,
+        &[
+            "crates/noble-pcc-elf-core",
+            "crates/noble-pcc-core",
+            "crates/noble-ssa-ast",
+            "crates/noble-verify-core",
+            "crates/noble-store-core",
+        ],
+    )?;
+
+    let fs_clang = resolve_freestanding_clang();
+    let test_c = root.join("examples/ff-consumer-demo/test_freestanding_npkg.c");
+    if !is_executable_file(&fs_clang) {
+        return Err(format!(
+            "gate11 freestanding clang is missing/not executable: {} (set NOBLE_FREESTANDING_CLANG)",
+            fs_clang.display()
+        ));
+    }
+    if !test_c.is_file() {
+        return Err(format!(
+            "gate11 freestanding C test source missing: {}",
+            test_c.display()
+        ));
+    }
+    let clang_prog = fs_clang.to_string_lossy().to_string();
+    for tgt in [
+        "x86_64-unknown-none",
+        "aarch64-unknown-none",
+        "wasm32-unknown-unknown",
+    ] {
         let out = run_capture(
-            "cargo",
+            &clang_prog,
             &[
-                "tree",
-                "--offline",
-                "--frozen",
-                "--no-default-features",
-                "-p",
-                "noble-pcc-elf-core",
-                "-p",
-                "noble-pcc-core",
-                "-p",
-                "noble-ssa-ast",
-                "-p",
-                "noble-verify-core",
-                "-p",
-                "noble-store-core",
+                "-ffreestanding",
+                "-nostdlib",
+                "-std=c99",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-DNOBLE_FREESTANDING_TEST",
+                "-Itools/noble-pack/include",
+                "-target",
+                tgt,
+                "-c",
+                "examples/ff-consumer-demo/test_freestanding_npkg.c",
+                "-o",
+                "/dev/null",
             ],
             Some(root),
             &BTreeMap::new(),
         )?;
-        let combined = format!(
-            "{}\n{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let forbidden = find_forbidden_posix_tree_lines(&combined);
-        if !forbidden.is_empty() {
-            for line in forbidden {
-                eprintln!("{line}");
-            }
-            return Err("Zero-POSIX cargo tree dependency ban violated".to_string());
+        if !out.status.success() {
+            eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+            return Err(
+                "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
+                    .to_string(),
+            );
         }
     }
-
-    let fs_clang = resolve_freestanding_clang();
-    let test_c = root.join("examples/ff-consumer-demo/test_freestanding_npkg.c");
-    if is_executable_file(&fs_clang) && test_c.is_file() {
-        let clang_prog = fs_clang.to_string_lossy().to_string();
-        for tgt in [
-            "x86_64-unknown-none",
-            "aarch64-unknown-none",
-            "wasm32-unknown-unknown",
-        ] {
-            let out = run_capture(
-                &clang_prog,
-                &[
-                    "-ffreestanding",
-                    "-nostdlib",
-                    "-std=c99",
-                    "-Wall",
-                    "-Wextra",
-                    "-Werror",
-                    "-DNOBLE_FREESTANDING_TEST",
-                    "-Itools/noble-pack/include",
-                    "-target",
-                    tgt,
-                    "-c",
-                    "examples/ff-consumer-demo/test_freestanding_npkg.c",
-                    "-o",
-                    "/dev/null",
-                ],
-                Some(root),
-                &BTreeMap::new(),
-            )?;
-            if !out.status.success() {
-                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
-                return Err(
-                    "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
-                        .to_string(),
-                );
-            }
-        }
-        Ok(
-            "11/14 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
-                .to_string(),
-        )
-    } else {
-        Ok("11/14 Zero-POSIX core source/header/tree ban clean".to_string())
-    }
+    Ok(format!(
+        "11/14 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean ({lock_closure} lock closure crates)"
+    ))
 }
 
 // ============================================================================

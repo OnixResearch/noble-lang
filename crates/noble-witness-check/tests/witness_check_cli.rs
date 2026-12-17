@@ -21,12 +21,14 @@ use noble_pcc::release::option_b_sandbox::{
     OptionBTargetBinding,
 };
 use noble_pcc::release::receipt::{
-    LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, RELEASE_RECEIPT_DIGEST_DOMAIN,
+    compute_receipt_blake3_with_bound, LMS_SIGNED_RECEIPT_ENVELOPE_SCHEMA, ReceiptDigestInput,
+    OptionBStatementAuthority, VerificationDepth,
 };
 use noble_pcc::release::spec_manifest::{
-    compute_spec_profile_manifest_blake3, verify_spec_profile_manifest, BoundObligationSexp,
-    HardeningPolicy, ObligationClauseSexp, ObligationExprSexp, SpecProfileIdentityInput,
-    UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
+    compute_obligation_expr_blake3, compute_spec_profile_manifest_blake3,
+    verify_spec_profile_manifest, BoundObligationSexp, HardeningPolicy, ObligationClauseSexp,
+    ObligationExprSexp, SpecProfileIdentityInput, UntrustedSpecProfileManifest,
+    SPEC_PROFILE_MANIFEST_SCHEMA,
 };
 use noble_pcc::release::{
     ReleasePolicy, LEGACY_DUAL_KERNEL_TRUST_MODEL, RELEASE_NANODA_STACK_BYTES,
@@ -272,41 +274,46 @@ fn sign_profile(signer: &TestLmsSigner, q: u32, id_in: SpecProfileIdentityInput)
 }
 
 fn compute_v2_receipt_digest(obj: &serde_json::Value) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0u8]);
-    for key in [
-        "schema",
-        "subject_kind",
-        "trust_model",
-        "artifact_blake3",
-        "claim_id",
-        "source_closure_blake3",
-        "base_closure_blake3",
-        "export_blake3",
-        "lean_binary_sha256",
-        "libleanshared_sha256",
-        "leanexport_sha256",
-        "nanoda_sha256",
-        "con_ron_sha256",
-        "leanchecker_paranoid_sha256",
-    ] {
-        let s = obj[key].as_str().expect("str field");
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.update(&obj["nanoda_stack_size_bytes"].as_u64().expect("u64").to_le_bytes());
-    h.update(&obj["con_ron_declarations_checked"].as_u64().expect("u64").to_le_bytes());
-    let axioms = obj["axioms"].as_array().expect("axioms array");
-    h.update(&(axioms.len() as u64).to_le_bytes());
-    for ax in axioms {
-        let s = ax.as_str().expect("ax str");
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-        h.update(&[0u8]);
-    }
-    h.finalize().to_hex().to_string()
+    let axioms: Vec<String> = obj["axioms"]
+        .as_array()
+        .expect("axioms array")
+        .iter()
+        .map(|ax| ax.as_str().expect("ax str").to_string())
+        .collect();
+    let input = ReceiptDigestInput {
+        schema: obj["schema"].as_str().expect("schema"),
+        subject_kind: obj["subject_kind"].as_str().expect("subject_kind"),
+        trust_model: obj["trust_model"].as_str().expect("trust_model"),
+        artifact_blake3: obj["artifact_blake3"].as_str().expect("artifact_blake3"),
+        claim_id: obj["claim_id"].as_str().expect("claim_id"),
+        source_closure_blake3: obj["source_closure_blake3"].as_str().expect("source_closure_blake3"),
+        base_closure_blake3: obj["base_closure_blake3"].as_str().expect("base_closure_blake3"),
+        export_blake3: obj["export_blake3"].as_str().expect("export_blake3"),
+        lean_binary_sha256: obj["lean_binary_sha256"].as_str().expect("lean_binary_sha256"),
+        libleanshared_sha256: obj["libleanshared_sha256"].as_str().expect("libleanshared_sha256"),
+        leanexport_sha256: obj["leanexport_sha256"].as_str().expect("leanexport_sha256"),
+        nanoda_sha256: obj["nanoda_sha256"].as_str().expect("nanoda_sha256"),
+        nanoda_stack_size_bytes: obj["nanoda_stack_size_bytes"].as_u64().expect("u64"),
+        con_ron_sha256: obj["con_ron_sha256"].as_str().expect("con_ron_sha256"),
+        con_ron_declarations_checked: usize::try_from(
+            obj["con_ron_declarations_checked"].as_u64().expect("u64"),
+        )
+        .expect("usize"),
+        leanchecker_paranoid_sha256: obj["leanchecker_paranoid_sha256"]
+            .as_str()
+            .expect("leanchecker_paranoid_sha256"),
+        axioms: &axioms,
+    };
+    compute_receipt_blake3_with_bound(
+        input,
+        obj.get("verification_depth")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| VerificationDepth::parse_strict(s).expect("depth")),
+        obj.get("statement_authority")
+            .and_then(serde_json::Value::as_str)
+            .map(|s| OptionBStatementAuthority::parse_strict(s).expect("authority")),
+        obj.get("certified_bound_blake3").and_then(serde_json::Value::as_str),
+    )
 }
 
 fn build_valid_v2_receipt_json(
@@ -316,7 +323,7 @@ fn build_valid_v2_receipt_json(
     source_closure: [u8; 32],
     base_closure: [u8; 32],
 ) -> serde_json::Value {
-    let policy = ReleasePolicy::pinned_435();
+    let policy = ReleasePolicy::pinned_435_legacy_compat();
     let export_hex = encode_hex(blake3::hash(b"witness-test-export").as_bytes());
     let mut obj = serde_json::json!({
         "schema": RELEASE_RECEIPT_SCHEMA,
@@ -338,6 +345,10 @@ fn build_valid_v2_receipt_json(
         "axioms": ["propext", "Quot.sound"],
         "receipt_blake3": ""
     });
+    if subject_kind == "option_b_verified_export" {
+        obj["verification_depth"] = serde_json::json!("compilation_verified");
+        obj["statement_authority"] = serde_json::json!("consumer_generated");
+    }
     let digest = compute_v2_receipt_digest(&obj);
     obj["receipt_blake3"] = serde_json::Value::String(digest);
     obj
@@ -590,7 +601,7 @@ fn verify_lms_manifest_positive_and_fail_closed_negatives() {
     let wrong_signer = TestLmsSigner::from_seed([0x22u8; 16], *blake3::hash(b"wrong-kp").as_bytes());
     let pubkey = signer.public_key();
     let sem_b3 = *blake3::hash(b"sem-closure").as_bytes();
-    let ast_b3 = *blake3::hash(b"thm-ast").as_bytes();
+    let ast_b3 = compute_obligation_expr_blake3(&ObligationExprSexp::Bool(true));
     let manifest = sign_spec_manifest(&signer, 1, sem_b3, ast_b3);
     let raw_json = serde_json::to_string_pretty(&manifest).expect("serialize manifest");
 
@@ -783,7 +794,7 @@ fn verify_receipt_positive_and_corrupted_negative_controls() {
 
     // 4. Wrapper receipt negative controls: missing con_ron_passed, leanchecker_paranoid_passed == false,
     //    arbitrary wrapper schema, and unknown field inside independent_kernel_recheck
-    let policy = ReleasePolicy::pinned_435();
+    let policy = ReleasePolicy::pinned_435_legacy_compat();
     let make_wrapper = |schema_str: &str, con_ron_val: serde_json::Value, paranoid: bool| {
         serde_json::json!({
             "schema": schema_str,
@@ -1431,7 +1442,7 @@ fn p0_1_option_b_decoy_a_spoofed_and_unpinned_cli_fail_closed() {
     let signer = TestLmsSigner::from_seed([0x69u8; 16], *blake3::hash(b"p0-1-kp").as_bytes());
     let pubkey = signer.public_key();
     let sw_closure = OptionBPinnedBaseClosure::compiled_in_store_world().closure_blake3();
-    let ast_b3 = *blake3::hash(b"p0-1-ast").as_bytes();
+    let ast_b3 = compute_obligation_expr_blake3(&ObligationExprSexp::Bool(true));
     let manifest = sign_spec_manifest(&signer, 9, sw_closure, ast_b3);
     let manifest_str = serde_json::to_string_pretty(&manifest).expect("json");
 
@@ -4318,7 +4329,37 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     assert_eq!(w_static.auth_mode(), "lms_pubkey");
     assert_eq!(js["auth_mode"], "lms_pubkey");
 
-    let pin = |spec: &str, art: &str, off: u32| serde_json::json!({ "spec_id": spec, "artifact_blake3": art, "exec_offset": off });
+    let mut keyless_bundle = bundle.clone();
+    keyless_bundle["signature_kind"] = serde_json::json!("none");
+    keyless_bundle["lms_signature_hex"] = serde_json::json!("");
+    let keyless_bundle_json = serde_json::to_string_pretty(&keyless_bundle).expect("keyless bundle json");
+    let (keyless_npkg_bytes, _) = build_test_npkg(
+        (&env.spec_id, &env.contract_id, &env.abi_id),
+        0x1000,
+        &text_bytes,
+        &so_bytes,
+        &syms,
+        Some(keyless_bundle_json.as_bytes()),
+        Some(env_json.as_bytes()),
+    );
+    let keyless_npkg_path = dir.write("self_contained_keyless.npkg", &keyless_npkg_bytes);
+    let npkg_path = keyless_npkg_path;
+
+    let pin = |spec: &str, art: &str, off: u32| {
+        let stmt = if spec == spec_alpha {
+            stmt_alpha.clone()
+        } else if spec == spec_beta {
+            stmt_beta.clone()
+        } else {
+            "00".repeat(32)
+        };
+        serde_json::json!({
+            "spec_id": spec,
+            "stmt_blake3": stmt,
+            "artifact_blake3": art,
+            "exec_offset": off,
+        })
+    };
     let spec_manifest_json = serde_json::json!({
         "schema": "noble-pinned-spec-manifest/v2",
         "abi_id": env.abi_id,
@@ -4390,7 +4431,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
         &text_bytes,
         &so_bytes,
         &syms,
-        Some(bundle_json.as_bytes()),
+        Some(keyless_bundle_json.as_bytes()),
         None,
     );
     let zero_approval_path = dir.write("keyless_only.npkg", &zero_approval_npkg);
@@ -4420,6 +4461,7 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
     bytes_only["symbol_receipts_blake3"] = serde_json::Value::Null;
     for entry in bytes_only["symbols"].as_object_mut().expect("symbol pins").values_mut() {
         entry["spec_id"] = serde_json::Value::Null;
+        entry["stmt_blake3"] = serde_json::Value::Null;
     }
     let bytes_path = dir.write("bytes-only.json", bytes_only.to_string().as_bytes());
     let stripped = run_cli(&[
@@ -4458,9 +4500,11 @@ fn verify_npkg_positive_static_and_live_triple_kernel_replay_plus_all_tamper_con
         "sym_beta", code_beta, &spec_beta, &stmt_beta, &ssa_beta,
         &ndjson_beta, "sym_beta.ndjson", "beta_bytes_sound", "betaChunks", true,
     );
-    let bad_witness_bundle = build_signed_symbol_receipt_bundle(
+    let mut bad_witness_bundle = build_signed_symbol_receipt_bundle(
         &signer, 9, &env, &so_bytes, vec![e_alpha_bad, e_beta_ok],
     );
+    bad_witness_bundle["signature_kind"] = serde_json::json!("none");
+    bad_witness_bundle["lms_signature_hex"] = serde_json::json!("");
     let bad_witness_json = serde_json::to_string(&bad_witness_bundle).expect("bad witness json");
     let (bad_witness_npkg, _) = build_test_npkg(
         (&env.spec_id, &env.contract_id, &env.abi_id),
@@ -5137,7 +5181,7 @@ fn p1_2_bound_committed_option_b_receipt_so_npkg_round_trip_and_tamper_kills() {
         &expr_56,
         "bound_sym_sound",
     ));
-    let tiny_policy = ReleasePolicy::pinned_435();
+    let tiny_policy = ReleasePolicy::pinned_435_legacy_compat();
     let tiny_axioms = vec!["propext".to_string()];
     let tiny_rcpt_digest = noble_pcc::release::receipt::compute_receipt_blake3_with_bound(
         noble_pcc::release::receipt::ReceiptDigestInput {

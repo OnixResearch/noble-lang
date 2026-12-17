@@ -1362,7 +1362,7 @@ fn slot_loc_to_linked_entry(
     Ok(RegallocLinkedSlotEntry { slot, location })
 }
 
-fn sw_slot_not_written(slot: usize, stmt: &StoreWorldStmt) -> bool {
+pub fn sw_slot_not_written(slot: usize, stmt: &StoreWorldStmt) -> bool {
     match stmt {
         StoreWorldStmt::Nop
         | StoreWorldStmt::Store {
@@ -3612,10 +3612,15 @@ impl<'a> RegallocEmitter<'a> {
                 iter_slot,
                 body,
             } => {
-                if iter_slot == count_slot {
+                if iter_slot == count_slot
+                    || !sw_slot_not_written(*count_slot, body)
+                    || !sw_slot_not_written(*iter_slot, body)
+                {
                     return Err(CallError::new(
                         "E_REGALLOC_LOOP_ALIAS",
-                        format!("forLoop iter_slot ({iter_slot}) must not equal count_slot"),
+                        format!(
+                            "forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
+                        ),
                     ));
                 }
 

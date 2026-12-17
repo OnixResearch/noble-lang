@@ -2266,13 +2266,12 @@ fn load_and_verify_dossier(dossier_path: &Path) -> Result<VerifiedDossier, (Stri
             )
         })?;
     let abi_raw_hash = blake3_domain(DOMAIN_ABI, abi_canon.as_bytes());
-    let abi_listed = abi_entries
-        .iter()
-        .any(|e| e.get("abi_id").and_then(Value::as_str) == Some(abi_raw_hash.as_str()));
-    if !abi_listed {
+    if declared_abi_id != abi_raw_hash {
         return Err((
             "E_SYNTH_DOSSIER_INTEGRITY".to_string(),
-            format!("abi_id mismatch: declared {declared_abi_id}, recomputed {abi_raw_hash}"),
+            format!(
+                "identity.abi_ids[0].abi_id mismatch: declared {declared_abi_id}, recomputed {abi_raw_hash}"
+            ),
             json!({ "layer": 3, "declared": declared_abi_id, "recomputed": abi_raw_hash }),
         ));
     }

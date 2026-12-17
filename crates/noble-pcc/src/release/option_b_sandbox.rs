@@ -83,9 +83,9 @@ pub const OPTB_PREFLIGHT_DIGEST_DOMAIN: &str = "noble-optb-preflight/v1";
 
 /// Compiled-in Lean 4.35 Merkle structural digests for the exact 3 permitted kernel axioms.
 pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = [
-    ("propext", "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"),
-    ("Classical.choice", "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"),
-    ("Quot.sound", "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"),
+    ("propext", "77115c3787d8c188655c50822fc428375203c68a7994b0518b4647d1bda5c3b9"),
+    ("Classical.choice", "f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e"),
+    ("Quot.sound", "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c"),
 ];
 
 /// Domain separation tag for Option B pinned base declaration structural digests.
@@ -1603,213 +1603,213 @@ fn decode_hex32_const(hex: &str) -> [u8; 32] {
 /// Populated from the pinned Lean 4.35 `X86_64StoreWorldSem` export closure (each inductive root
 /// cryptographically commits to all of its constructors and recursors).
 const PINNED_OPTB_STORE_WORLD_REQUIRED_DECLS: &[(&str, &str)] = &[
-    ("X86_64StoreWorldSem.StoreWorldProg", "7bfc03a6d4c550d13cb470e1fd99715e5c077a29bf2b5cc7ef3749bc46534fbd"),
-    ("X86_64StoreWorldSem.StoreWorldStmt", "5d3ffb430fdebae4e4730085bedec25a4a789e411cbe62c191aa146d9bc39dbe"),
-    ("X86_64StoreWorldSem.StoreWorldEntryPre", "272d10f8c36daf229ad9ffe70db5181f0ea23f87b7da5f489bcfe4a20a9a72e8"),
-    ("X86_64StoreWorldSem.SWEntryPreSat", "f47d5e8ff1a802520eb9acc78fce6dfb363c2d30b4b327dbe75f7f41f978755b"),
-    ("X86_64StoreWorldSem.evalStoreWorldProg", "ad7d5901fc56a15e87050f464eb961c77de159d8474323344470d9dc4ab22739"),
-    ("X86_64StoreWorldSem.swStepBound", "80177c64e6d6c2a679d073d0bf6dd94a7bbc47d0819fdc6c2bc0ac51b62bf5da"),
-    ("X86_64CallLinkSem.CallLinkState", "a041598f74ff3fc51877250730c3de43075c582f66f6b3d1f11dfb94a105a473"),
-    ("X86_64CallLinkSem.LinkedCallee", "c3ae6efda367adb099da8d4b3f4af1e25cf9d5db1d4d2c6ddabee2addbf836a2"),
-    ("X86_64CallLinkSem.initCallLinkState", "3b7597cf5bf4797f17d6e29d1413b3dff615ce172f8222831144becb3ae215fe"),
-    ("X86_64CallLinkSem.CallerSavedHavoc", "66b44d0df7da691188e549c36730675cb9d72b0e53fb13ee62e016258a2636cb"),
-    ("X86_64CallLinkSem.StackMemDisjoint", "25fbce9e2101f2f5a0dc33d0e33f2a49e8c121f0b771fbdd8366cea2f39099e3"),
-    ("X86_64MemSem.MemAbiInitState", "97fefffb83f8f329dbb06c56f48728fcca3bb616d11d9c769ac2e3e684188acb"),
-    ("NobleMemSem.memFramePreserved", "3dccbf5071e35c988b336eebac1e911d6f9737ad94768ca277b357740ce7491f"),
-    ("NobleMemSem.MemRange", "4facce435a2cf4c33f8ba6bb0cc21e57c268c4fb9dc046c47cb862e869078671"),
-    ("NobleMemSem.Mem", "274e7248c8fe09ce758c6878a88d820745536e69f269f58a373d00d0c2a66163"),
+    ("X86_64StoreWorldSem.StoreWorldProg", "9f6a74a8445db2806f353562d144ff2194856e0ff37a47fc0e087091489166de"),
+    ("X86_64StoreWorldSem.StoreWorldStmt", "9d5f7736e332cebca6d135d514116b317801b277848d492020f79ba859382974"),
+    ("X86_64StoreWorldSem.StoreWorldEntryPre", "708a5e1d958a99da4c3bb293f128e782388ea78ae55cff7619c0885ca1cb4842"),
+    ("X86_64StoreWorldSem.SWEntryPreSat", "a9751b443d845326b5d6bcc3e4eaaa02c6113cceb53e89df0d6bdd454c386db3"),
+    ("X86_64StoreWorldSem.evalStoreWorldProg", "430e492429fa817ea52485a745af4a9197ca53504dfedba2f821fb284809af4f"),
+    ("X86_64StoreWorldSem.swStepBound", "4ef6200b28bb3e0a92624f52ecbda504157df0aac1b38db29deb6f8577fef6b1"),
+    ("X86_64CallLinkSem.CallLinkState", "f9835426bb424a90a8c6927b0322ece9825c5060a7a00c0d560e1a4b627bfca7"),
+    ("X86_64CallLinkSem.LinkedCallee", "c25fc50772083b88445817361025a1890fe1c1fc4c8b850b927904d49df7063a"),
+    ("X86_64CallLinkSem.initCallLinkState", "b669c069b19a6e425eabae40192cd4e398e9847cad824330de6cac84a99d6e9d"),
+    ("X86_64CallLinkSem.CallerSavedHavoc", "0cec742a409f1bdf30f8532049ff540c3bfa2b6facb43732fe0ebadae9b88f7b"),
+    ("X86_64CallLinkSem.StackMemDisjoint", "8642c41cbc983f9345e2b5ab2afe611886a5f98924011ee54b762427abfceb2c"),
+    ("X86_64MemSem.MemAbiInitState", "6a2a72e9f3a420353ec616f43908abf12470d641b974188ec89f92de79cc5311"),
+    ("NobleMemSem.memFramePreserved", "1f5bb14864288ff3f8a53946c6ba6e1f78ae72e46868cdd646a6cbca47498eb3"),
+    ("NobleMemSem.MemRange", "68535563f3e2c2ae2637ac62ad6de599af151f156ebdde2e734c36b2d887ffde"),
+    ("NobleMemSem.Mem", "cbeefbe9e17c94895ef204c8e3f097b18af42330361e01191ea5af15c3a1d5e2"),
 ];
 
 /// Compiled-in StoreWorld + RFC 8439 + NonVacuous allowed transitive base declaration digests.
 const PINNED_OPTB_STORE_WORLD_ALLOWED_DECLS: &[(&str, &str)] = &[
-    ("X86_64StoreWorldSem.validateStoreWorldLinked", "5a0a5ea14b2ebe1bce2b5573a1f2c3b9fad2b6bcddf3e6ecafc0524c370511ed"),
-    ("X86_64StoreWorldSem.validateStoreWorldLinked_sound", "0c70bb14c193c95c10145b27da9108be364c237d0d4f336637490c932fc0ec4b"),
-    ("X86_64StoreWorldSem.ExecStoreWorldLinked", "378d179a10500ea044cd05165eb8fcfc9a408b90549bde3f243544c06a9425e5"),
-    ("X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes", "72efd401efce8751cafb4bdf7459fc8affb96d68ac346c2db3c09dfef7eb573e"),
-    ("X86_64StoreWorldSem.swInclusiveStepBound", "ecda4c85e0060413397360a1e015b4c03d6e7ab757b43d92811e99e682070948"),
-    ("X86_64StoreWorldSem.validateStoreWorldLinked_inclusive_sound", "16ab205a69cd36bcdaee63fcc79f2c6460679c31c2fb6d4299e27ec0ec554053"),
-    ("X86_64CallLinkSem.rfc1071_cksum_u8_callee_sound", "cf03da133841ecccd64805adf33b9e324e7a8a7a31e603b5ee701ca523f0ce91"),
-    ("X86_64CallLinkSem.rfc1071_cksum_u8_resource_sound", "e0f3c50471c7e1092e2a491d41474639ca53c248fe4e2a21a2085516b4d3a58d"),
-    ("X86_64CallLinkSem.rfc1071_frame_preserving", "b1b776054bb7032490455e8a64e4b8470539e8f33c963c897dced664fa339b1b"),
-    ("X86_64CallLinkSem.fnv1a_hash_u8_callee_sound", "e5eb2541bd4663f1837c8cc96ee5b5768567b48f61ace32da17020ee01e7c583"),
-    ("X86_64CallLinkSem.fnv1a_hash_u8_resource_sound", "bc415fcc42b95bcdad2e3b487c1a7e797ed693a88013b2b259a50581bc6676c5"),
-    ("X86_64CallLinkSem.fnv1a_frame_preserving", "9c1dce57c662062300f1c21f43b4609ad74fcf5f225d27443f5cb6018cc90bfa"),
-    ("X86_64CallLinkSem.bytes_eq_avx512_callee_sound", "7f0bb66aef4a1a4c8f3b7efd7d3416b591b700d31b7cfdf517a89addcf4106d4"),
-    ("X86_64CallLinkSem.bytes_eq_avx512_resource_sound", "0da40758977aaf89d6c5bee7a0c9078bba0dec7960839176caf6fc377cd622d2"),
-    ("X86_64CallLinkSem.bytesEq_frame_preserving", "5e1bcdb720ab7bbfea2048902449e9d8bd6e8f86289f7a3facccb5658ca4df05"),
-    ("X86_64CallLinkSem.resp_index_lf_avx512_callee_sound", "1c164dcb9896f874394407259f62670d47e6bfa9a2eced424a68a4ea7b940403"),
-    ("X86_64CallLinkSem.resp_index_lf_avx512_resource_sound", "56933b4bc9725735396340fc942d57ce65b5d3050392fa7e89a8c7669be83883"),
-    ("X86_64ContractSwapSem.byteClassScannerContract", "318a511a22eb0e0d0caa6e5941d35cb2278f6701f97279f38d91e3b234c88bbf"),
-    ("X86_64ContractSwapSem.byteClassScanner_frame_preserving", "43e3ebdda21bf7d19affe277cc6797cb9777f917523d6de729a08b1c1664cf00"),
-    ("X86_64ContractSwapSem.execK1Avx2Callee", "7de22f80041159279498982ec2649c378dea5b74522d9a73a0a6108ac40be0c1"),
-    ("X86_64ContractSwapSem.execK1Avx2PeakStack", "e152d682ab378d5bcd32b72786eb297728e33c63dbea95da85bc838e1832e645"),
-    ("X86_64ContractSwapSem.k1_avx2_callee_sound", "2816d7fc2ee929d624fb67223308eda9c7be8d3a6b1cab9d22543fecc3e153e6"),
-    ("X86_64ContractSwapSem.k1_avx2_resource_sound", "06cf70e925fe3473d590e646e0723308b3a62c43d40f7f3e3eeba81e0dd3845b"),
-    ("X86_64StoreWorldSem.checkStoreWorldSafe", "d98c957b8c51d04ffb013e61f5f58155e2a3fc92eef69c707c891c69451b8486"),
-    ("X86_64StoreWorldSem.checkStoreWorldSafe_sound", "79c617b3675ec02a12d828dbc92e6e843420083f9f1a0c61b8779aebe7a0557f"),
-    ("X86_64StoreWorldSem.checkStoreWorldSafeWithCallees", "f8821f753b5296ac73b87b04ee8bb0b15540f66e1f99f0f91caf52adf1b473aa"),
-    ("X86_64StoreWorldSem.checkStoreWorldSafeWithCallees_sound", "59f3f1c19b44b4d2adad598da527e309b817ceb2dac8f0d1a6fe802a2d61f80d"),
-    ("X86_64StoreWorldSem.swStaticStackBound", "2587b714fc88a95d4379767986e6c85987bbd1ea5a12e474809f72ef32eb89cc"),
-    ("X86_64StoreWorldSem.checkSWEntryPreSat", "d4f7078bb58ade784fc7f6faced4a194fbeb08940fd2f4041215e480e9bb6cea"),
-    ("X86_64StoreWorldSem.checkSWEntryPreSat_sound", "6c3d16e49dd8b1ecb3d32dbf9e1dc93d37c1b227f96045286e7a2c1e09b878fc"),
+    ("X86_64StoreWorldSem.validateStoreWorldLinked", "c8ddab38bce5373fe8989429944c15a653879d468bbc1eb1326cfbfc3419761c"),
+    ("X86_64StoreWorldSem.validateStoreWorldLinked_sound", "eecad168b888b5dd163e20daf0b19683a2b3ee51b5f2c44ca1176823e2af2b0c"),
+    ("X86_64StoreWorldSem.ExecStoreWorldLinked", "b60cd471555abe7f67f3154d47b4ce8c9f854ddb8a40364ebd7de1f81cb34b4d"),
+    ("X86_64StoreWorldSem.ExecStoreWorldLinkedWithRes", "e0247816eb4a48a2d7ae29c9545c2646cddfa5e4cc2e2ac0c29fc3aff2a30022"),
+    ("X86_64StoreWorldSem.swInclusiveStepBound", "f2bed6d8afb527a2324d026265a36818455feac1bacb4961d59b2380c3df29e0"),
+    ("X86_64StoreWorldSem.validateStoreWorldLinked_inclusive_sound", "98d5e1607e8883a2348cc01b79489184986c36d63059839e942b154ecc0b53e1"),
+    ("X86_64CallLinkSem.rfc1071_cksum_u8_callee_sound", "627278539d916553e45e110b4d001cb2766844973eca682a6ed87e6efe935bf2"),
+    ("X86_64CallLinkSem.rfc1071_cksum_u8_resource_sound", "c3a7e77a1577f52ccecb81b97a464803c96acfbaeafa197b888441f47f90bdda"),
+    ("X86_64CallLinkSem.rfc1071_frame_preserving", "0d425f203fb6e14862401f43f63cbe977ed13c57ab28660f015f1a3ea20b2667"),
+    ("X86_64CallLinkSem.fnv1a_hash_u8_callee_sound", "78d719c21642fa31a23bb6dd3b902677186f8736264c1050768999201fa21b0a"),
+    ("X86_64CallLinkSem.fnv1a_hash_u8_resource_sound", "d21960840c43f8fe822a4cc7330c184f4e28f57848e73291adc4df7a110fe398"),
+    ("X86_64CallLinkSem.fnv1a_frame_preserving", "2f0c6377a1b544f563d350f95b57024eea6678ab7f5b2195979a05632b71d15f"),
+    ("X86_64CallLinkSem.bytes_eq_avx512_callee_sound", "db53b2d4e3633d7fcaf14b58cff44f1b4ff8fe60ef665ed19fb75af4dee3e255"),
+    ("X86_64CallLinkSem.bytes_eq_avx512_resource_sound", "a96184188622df87f6c38357a647d7097af9b982216bc35689450ad8e5b1c1d1"),
+    ("X86_64CallLinkSem.bytesEq_frame_preserving", "0410674cf224779e720b05e8833b30b24d1340323fb7707f98f7aeb5ab3e307b"),
+    ("X86_64CallLinkSem.resp_index_lf_avx512_callee_sound", "a39b4e9365a80f67c411eb6de66f12f279307b1d296e0fd72e1b73557b436dbc"),
+    ("X86_64CallLinkSem.resp_index_lf_avx512_resource_sound", "f290b594d2b29f08e3e56555749bbda9af49476457c6be38afdd1f836080e22a"),
+    ("X86_64ContractSwapSem.byteClassScannerContract", "f37e4d5337cf26b5097912dd9a79a2c7091cf7cc4f2ad399cfb836d0af9da27e"),
+    ("X86_64ContractSwapSem.byteClassScanner_frame_preserving", "1d3c6a20e1b93a7aa542952e133afe78ce2abc1b5ed7dc07691df834c0872df4"),
+    ("X86_64ContractSwapSem.execK1Avx2Callee", "707a608d2d450111dd17d763d753800c86707b6bacb6b878c65f2c32587e5747"),
+    ("X86_64ContractSwapSem.execK1Avx2PeakStack", "e049ed000d812a561b35abdc84c49ae2c1f316817ba4a065cb5e3bbbf70575d6"),
+    ("X86_64ContractSwapSem.k1_avx2_callee_sound", "18dbb5a9ad5b0aeed77125e7114245e2a634fa7d0488943c0fffb350b953e90b"),
+    ("X86_64ContractSwapSem.k1_avx2_resource_sound", "c43ad5216cd244e2f9ff71947629d6485cbb31906e6943347926a1a51a29c09a"),
+    ("X86_64StoreWorldSem.checkStoreWorldSafe", "1db7b302111ef5acba95b8dcb543c263c56dc0addb9345a510645dd718c2dcf8"),
+    ("X86_64StoreWorldSem.checkStoreWorldSafe_sound", "a7ba6bcd1e20dc36fb6d6f037454e6c33637625ccd81d7952e222d97c4d25459"),
+    ("X86_64StoreWorldSem.checkStoreWorldSafeWithCallees", "a8f23e14474b58e0af1a8944213831026d662618dc847f277e67aec2e9077749"),
+    ("X86_64StoreWorldSem.checkStoreWorldSafeWithCallees_sound", "e147f00361bd4431d35413220167b6267f9b2839db2d8aac4687a7340189d1f0"),
+    ("X86_64StoreWorldSem.swStaticStackBound", "f976459137c4c07dfa222651cd13ac45e1aab9fc3aae97a6207c8d20550f3d99"),
+    ("X86_64StoreWorldSem.checkSWEntryPreSat", "ea8140f9824ddd6d34d7d902e87a38b7ba3470376b76e99cd844f269d1d062e5"),
+    ("X86_64StoreWorldSem.checkSWEntryPreSat_sound", "32bab1e1490ffbece785c060efd2aad1e8ecc9d1a6f6a367d360f073a12d8ad0"),
     // A stack-bound witness imports the full theorem directly, without the weaker wrapper.
-    ("X86_64StoreWorldSem.checkSWEntryPreSat_sound_full", "10b1332106f4ff999d32646ed31e8f1c3672e4fc2a817db529f42263d9f6d1cc"),
-    ("X86_64StoreWorldSem.SWProgSafe", "eb596aa09e5b07360ee00f3448cd18dd2335333c42c671fe3eb68003d1344ed5"),
-    ("X86_64StoreWorldSem.SWStmtSafe", "52b1f28316eb2db60dfcb31639f511b3aabcd8e9f45f90740cafbb302bda961d"),
-    ("X86_64StoreWorldSem.SWStmtSafe.eq_11", "fcf2564699dbe8870881d6c0840c14ad5bf8c296980a6fcf39c36905de31894e"),
-    ("X86_64StoreWorldSem.SWStmtSafe.eq_13", "9a7f3e56fcea5979e5b59bfd27317cc1b578bd47da37ae3ff1c94998000f34d1"),
-    ("X86_64StoreWorldSem.evalStoreWorldStmt.eq_11", "0c16eda2c4431a0f2f46baabb743894ae27bfe3b263a69add4c4e888b1f3a3c5"),
-    ("X86_64StoreWorldSem.evalStoreWorldStmt.eq_13", "d971a34fe093161ab7750d12ae0db2b97113d0dae557e03c0aa9a9dc4eea9ce6"),
-    ("X86_64StoreWorldSem.evalStoreWorldStmt_preserves_unwritten", "086c3d90f2e9e8d8d4021cdbf8b80e54a5964a6d02c5b42cd0d75d036cb04636"),
-    ("NobleRfc8439Sem.chacha20Block", "d880d10282d005a46500e896e034fcd25ea9e2198e14a750870808f6c228d48a"),
-    ("NobleRfc8439Sem.rfc232Key", "d03c45548bdf741e740bc5c38d31053006b019f0e67990b7c56321a9f47224d9"),
-    ("NobleRfc8439Sem.rfc232Nonce", "61aee90e7eabe57f45b3532286cc4a57044068daeecf4835328b374792bf1203"),
-    ("NobleRfc8439Sem.rfc232ExpectedBlock", "8d94d3e0d461d51748b4356cfc7e92d35a591d8adb936b72c7ff6c8853213764"),
-    ("NobleRfc8439Sem.rfc8439_2_3_2_chacha20_block_vector", "952fda0a14cd82482e059e314fdec6984f1159e59776424fb566f28d08d165e4"),
-    ("NobleOptionBTactics.NobleNonVacuous", "37aaaf0d8f3cb562cdee6f92b490a6c7b13f0d0295f628c99ac35ea4bd08a11b"),
-    ("NobleOptionBTactics.noble_nonvacuous_of_witness", "e2c2eb4bdf63f24858e07d532c0b4c08897263e279b131d5c14a546ede2831e9"),
-    ("X86_64MemSem.emptyMem", "61fb705e0c1430e805dbdf2f9abbd4fc982ddbbd697b31298bcd8f59181c2417"),
+    ("X86_64StoreWorldSem.checkSWEntryPreSat_sound_full", "6bbb92561bf5354a0cd59524aabe9027f2a95ea3c7e6e0248978e8175586c966"),
+    ("X86_64StoreWorldSem.SWProgSafe", "bd2845735358c9ea34c9c48d3be077fad4fccfa03e655b79859dfcec0eb69313"),
+    ("X86_64StoreWorldSem.SWStmtSafe", "e2868b7ed6d837031e6383877d3afd76a4a210bbec7f3ae891bb1b285095bb92"),
+    ("X86_64StoreWorldSem.SWStmtSafe.eq_11", "9ceefb6121e63e17c33b6c7813366e18111647c5af27d6d887071438f504160c"),
+    ("X86_64StoreWorldSem.SWStmtSafe.eq_13", "810532f991cc79a541417e9c5dec837cd86ebd68b1c5f54a509411531e84e840"),
+    ("X86_64StoreWorldSem.evalStoreWorldStmt.eq_11", "9cd68b062d02a6c7fd2c3b9e95d4ae35f7d9ae0d2db0d217a492053c2ca3ed94"),
+    ("X86_64StoreWorldSem.evalStoreWorldStmt.eq_13", "abe3c8bf55e80f8da2d97db66567b47f6d2452310b6b81e56676dd27c2933919"),
+    ("X86_64StoreWorldSem.evalStoreWorldStmt_preserves_unwritten", "a1d4d59fdb8d915b5cb6df013cc301e142c7a7fac375fcc84d92af974ce2c1bf"),
+    ("NobleRfc8439Sem.chacha20Block", "5be8855649eec9ec6ea321a79293da2467a2f22ee133ed8cdf141db91293cd5d"),
+    ("NobleRfc8439Sem.rfc232Key", "b451cb2f3a87ff1e68a0a8b64bfc244009483931c4625a7805ac44644ee99c68"),
+    ("NobleRfc8439Sem.rfc232Nonce", "d9e0ccc533ec7b5bd9e1c9c038eb97c6fdeda0342b1ef1f4b00402306e50daf7"),
+    ("NobleRfc8439Sem.rfc232ExpectedBlock", "20a74ed5d260f6d5b08d92d53d31ed09c6fb57c83868dd0a4eb54285000d7685"),
+    ("NobleRfc8439Sem.rfc8439_2_3_2_chacha20_block_vector", "82d842356d1d05b2f96fe966baf70eeef01fee36a3f4feb9e0f98cb7550fa87a"),
+    ("NobleOptionBTactics.NobleNonVacuous", "bd04892608699b35fd63bee93efae82af21661d68ff9ab12ebdb0ca3d6dc8341"),
+    ("NobleOptionBTactics.noble_nonvacuous_of_witness", "12b39de536079434f9285927176c462d68b6212cd84ac38ccae19456b1b153f3"),
+    ("X86_64MemSem.emptyMem", "2286df73d0de2e3c2fe113f35576880db1693e328b8a318246947dd6f35b847e"),
 ];
 
 /// Compiled-in Lean 4.35 core prelude allowed declaration structural digests (closes P0-2 prelude
 /// forgery: any `Eq`/`Nat`/`Bool`/`And`/`Exists`/`False`/`True`/`LE`/`BitVec`/`UInt8`/`List`/`Prod`/
 /// `String`/arithmetic/logic declaration appearing in an Option B export MUST match Lean 4.35).
 const PINNED_OPTB_LEAN435_CORE_PRELUDE_DECLS: &[(&str, &str)] = &[
-    ("Eq", "deb623c512e7634c9b19b33f6e3b037a9a4e624b15f997cc9c0ae489fb7ca3d2"),
-    ("Nat", "6d89b885a6ae3c9b7f6353f26ffa67f60bdba5a3cacd840d246ebfa42b61da57"),
-    ("Nat.add", "50892bd369446be7ebf69b0bfa4f8cbcaba53f2cf0c912f54584387d2d50c5bd"),
-    ("Bool", "a9f0859ca6d24eaac58c16eaa95e594127fa75eaa44a64ab24e66bf061da6630"),
-    ("And", "00d265a2f74ee472a25d850a39064ad05017dacc235ba094edd4e9005b47be3f"),
-    ("Exists", "c2b6e3d8989cbc36ba28c74c96984acae23efc29fb9bc2a9eb2003967040c145"),
-    ("False", "f49bd72db9490b726f644b369fad5b68b64e6547ee76a4cee134065e65abd743"),
-    ("True", "c0457dd353cd2cfe9f0927f304cecf6b18f0cbec620cf3a8f57ad51409ddf6af"),
-    ("LE", "1d36096b52e94dd72c2fdb8733686a41c7d9176a5552a40d56413147682feed6"),
-    ("LE.le", "84f096f590abcbe60e59a386885ef69d60b183fb2926cfae043e87b6cf8ac151"),
-    ("BitVec", "a03691d4099c4ae29bee85134f8843205a4490626e69d94c73e46d01db914b7e"),
-    ("UInt8", "d5161aac730a47748885b448695b49fcd903a4c25f9209aba8611cb0c5ef0c6b"),
-    ("List", "7e778d602d4bb1a5375460f43f4bd7f2c9ff08ad4069b6b11b3ad205ed1d83b8"),
-    ("Prod", "6b0af16f27cf4b7668aee7d737c770678d8369fd49fbbd77abe795667211256e"),
-    ("String", "ff939cd749f32c89e078bbc82d1a525f7556685763c8279a9ccfbf7406695ba6"),
-    ("List.flatten", "c3c4daea69ab1950829e3fc8ce1b815398a3799633d58ef38b75b22a87b726b7"),
-    ("OfNat.ofNat", "e2a5b12a21a130fdca9d68c8a0b7812fa38cdda61bec6a8d52a2365f2376b2ce"),
-    ("instOfNatNat", "63c0868c131166e1ac69b6cd3d9fc5b14e8fb139248fc5889fc92beb909c7a0d"),
-    ("UInt8.instOfNat", "bc241a23002026e04227ff42a95895a6a83aecb8f735b42a8f2f53ad6226477b"),
-    ("instLENat", "37dec026eec69241def7ee141ad5e6a04c2786985035352c7d0019e70516f701"),
-    ("HAdd.hAdd", "4b59aa24458e6020bf0c16cc67d8b433963d93d18313a4621446c8a84af98218"),
-    ("instHAdd", "c9ee39fdf348c74d92f482e5e1bcca73e9b80a8f7da46ef2f0a8eff3d47a6201"),
-    ("BitVec.instAdd", "d9a320331f061b3681ee3b55d75e78dc660ab5d83c43acdc8ca8702003c37d75"),
-    ("BitVec.ofNat", "a8e99e0e7ea9f718e17b804f31aea92dc8d84faf07aaaac25ff3d560445d988c"),
-    ("BitVec.toNat", "5a41abb3d7ecd0c694ce157660ecfca1d62b4099b4df933b419e3e51a920a9e3"),
-    ("HMod.hMod", "02dae1218900736770b898fb0d695032fd8c7eb960d408ab3538ed975ce1b354"),
-    ("instHMod", "490a0b5fb5d43d57b1cbab09ae96121f0ba9d57c3e682c24d90f48503b4bdaf0"),
-    ("Nat.instMod", "586476d9f707ec7b7d8795d1f90b3e36942cbd03d9cddd4c14d21f3f7510762a"),
-    ("HAppend.hAppend", "c1bc342659dd20d1bc142a93c536fba694e4ace4fdb45531d283417a9c3273b4"),
-    ("instHAppendOfAppend", "9544f6de11b6a116b5436ae62768c0055743ac5b198f52fbf9caeb11b1b812f7"),
-    ("List.instAppend", "e669f6e527d48c178d0c51a79dd0f4f207a8d04fd463123228de6b0463c01911"),
-    ("Not", "6fabe3827d4c64a130bf5de47d241eaae111b02b631bacf1412eb1814d53815f"),
-    ("Or", "71a1a85cd41b2ca883f956415eaccc51c68d4a043b25488f4ad8bebdcc150322"),
-    ("Ne", "004f199787baded18d6c5a94810f687e6b38549dfd1f16a32d518d1605c0a337"),
-    ("Iff", "94e08d71cefb3f4c62ee781a496ab97c8fdf512c139f52c048794456899e4063"),
-    ("LT", "5d4d53107da2ffafa521e65538085d517a7d5abde0e15772f27c318f1592047a"),
-    ("LT.lt", "f0291f094d3c29024cc526baa6137e5af83064a8f3054d1d83ea2d65e4187158"),
-    ("GT.gt", "ba9360d683ca090f1eff8305fefde28746482e1d2251555a4e1f4239f2581d8f"),
-    ("GE.ge", "946db6ecc39083c69f4d594de9e5f1b6825745970bf5ad0adbdc1b99f7282d61"),
-    ("Decidable", "dca9f9758b370757065bb126ab49e18fe9a16dcdb69c1f18f243d5323eea35b8"),
-    ("BEq", "d00ce127a4dcae07384064144e7702de288244db5c12d7fddf5061f097292d31"),
-    ("BEq.beq", "b19f36681860ded9e59eb5811c452504a209201da1346d42963da6ae2be7854b"),
-    ("Sub", "f6c8df5c844831b60fd5d92e957d4cc64d1e5b6fd8c132757819080a9bd8092d"),
-    ("Sub.sub", "7ba69c11bef07b627abd74e70a48db9a4415cd31f7bb094e75c423004352dc52"),
-    ("HSub", "b140f791f464eeb59943426eeb362c84de0c8b6594d7854b26d8b4d22c9d2fc9"),
-    ("HSub.hSub", "c8621174aa367db10e950e2c01669ac4de35dad20b766458a72f694140df7dd1"),
-    ("HMul", "109f8bff08db5e61bc94deb4a431a5855ba5931c45784ca01284eb99aa117717"),
-    ("HMul.hMul", "82642a84210217ed9fae00c23450a9c390a9e6021401a6b2c2caf5767d638b61"),
-    ("HDiv", "d2244ca79eba878ed812a3a519b2ca141d98af0f73043605b07e5c741533ece5"),
-    ("HDiv.hDiv", "f2d2f94be5d9b5d333f4fb3d5e36749696325ad37e9437374d6812d7b3b3aeb3"),
-    ("Subtype", "2eb7a8be1f2eb15ef4bfb2102f537012e585f386a8417fefb09f93f7b567e537"),
-    ("Membership", "a5f319f3d22a27e7faa8505e2d81025163d99fef21dc3985215e8c9a0d068dda"),
-    ("Unit", "7aee6b95dea6c3d709f356f79d83ce5d09812f669cfe49574579b744691901d8"),
-    ("PUnit", "d80270c8ef17088743599fea76efd2baa86c184be3aaf992ca8e30c45b2b72da"),
-    ("Empty", "3bd474209acc3aaf078cf396ec84bd37bc692a8ebe2df83501fc21cc2b01d71b"),
-    ("UInt16", "1587408856775d01791399ac107845f6c65e5022469b98a5d0349f4d9c2c698f"),
-    ("UInt32", "c0a06c403c62067d368001ce88fa95c5fb7796cd4482e2aeb3484dd823460b15"),
-    ("UInt64", "7f314c6cd1dc95035bc4c210f4dc3904449cf39d3d5a359f5dbd8092539e1898"),
-    ("Fin", "0c52dddb261078819358e826141273ee92c6081485ead0722c8fd239564fd78f"),
-    ("Array", "cda3b8f2c388b76d0e1e5ed8600a61fe078832599fed4aa2e74f171c61c1c343"),
-    ("Option", "687799076e40cc15e31fdd05c74968373c17d3e1d7445a0f585717e3c1cd7cfe"),
-    ("Char", "93ae69b2cf6c9b70880c1892674470ca689ffe9f58037bf2421f3cf81e7775d6"),
-    ("ByteArray", "2757369ab13cb381ef3bff5492e23b7e3e1169325479218a9a78f701cd1cdd37"),
-    ("Append", "f1fd47e3ebecce5e97054445037d66141f1cbb3b984d888deb61953be5f6dd28"),
-    ("Append.append", "f5a26cd7c874ebf165aec0e12c95a6f9f5ebd8cce844aaa633a599a1649f55ec"),
-    ("HAppend", "17d61f8e6f8eb23433bb65ae62dd38c64a54d0d69186598051e029138c1050fc"),
-    ("OfNat", "0f22a05ba7d690e61fbc091e2fdb49810a9b8c3182b7caf8a7f135e3f5d750b4"),
-    ("List.append", "7b930c46030fd9a1d5643668b93a9ac7481fdcb5a37b49446ef8352cfb5524c8"),
-    ("UInt8.ofNat", "af0074fb8a47133db35f30787998a29016315ad9ba04a1e9362da5015ab2b943"),
-    ("UInt16.ofNat", "09ba4e38476dd521b15f4987a1a06f6e0c6b28d5b8c6bf5ee7061690acb26012"),
-    ("UInt32.ofNat", "6b5bafa2c94ed66515016ecb2285f7a23f63f903f3b7026a0a510a02cd8cc403"),
-    ("UInt64.ofNat", "39a0a468b047618cdb0aade7a30f1cd0a6efb9edba5528eb2655ad8e113d1c0a"),
-    ("UInt16.instOfNat", "84212825d7732f67dcab76e134685bf3962b934b802746e5a7e8ecda2d57cc5b"),
-    ("UInt32.instOfNat", "6ed21f49d477a4331432c9d9ebbce8dad1e698feb1567882a52f39d21fd584c8"),
-    ("UInt64.instOfNat", "7528c214149329c90e110c4729d8fcdae957247dc2a561c3be7295909e20984f"),
-    ("Nat.sub", "1ffec86f3e94aba1f47d177bffe2e64ef47cc691fca32e58b59476b5cda41b66"),
-    ("Nat.mul", "ba41d31c814c167729d4a7fc06f90529afab7007462871e0b54ba0774e1dc07d"),
-    ("Nat.div", "b4a1d0fd5f38d4cc3d4c366b2ca1a2d51cdf679677e4919118308bf2bf231ad6"),
-    ("instLTNat", "6bc7e70e642df08501b027fd9d56db10960cc1db0e590a6819548b9ff3750ce2"),
-    ("instHSub", "0902cf7886e2779fd06b582337151fc69f21f76d107a2a32d8027092ef213ce7"),
-    ("instHMul", "2f2a0cbf5b0a19ec06109013e48e8ba21b6c72821233744ff8f0771bf2640925"),
-    ("instHDiv", "158818a1100ed3058eaa4808847d8b31300520596bcce69e262b5d6fcc6909c4"),
-    ("instSubNat", "4e92cfb19de60c5c110314f0d123946e11c155857b3deca738e79b1bc75eb025"),
-    ("instMulNat", "84812988f405b70d64ace314837732a2ea8d9c707c44e587138a36bf6cc5a933"),
-    ("Nat.instDiv", "de6ff2cea4cd983d085a5f84101bc9742e2f07f906a07f357388573b2006e03f"),
-    ("Add", "12069170a51c6ff0603054c2502d0d2f2f443ec3edd02eb8bfd47e8fe5cd9589"),
-    ("Mul", "5256bda05cf5cd1fe7ca0b1982005b3daaff0b56203cc7869c2bb4cd301e827b"),
-    ("Div", "fafd564e13f0399045405755db0c17d451571ddd913583f23dd8c94415ccee9b"),
-    ("Mod", "014defffe65122936d98a663fc0534c0faa9c2e2ee88c21ae21ca419f42f8401"),
-    ("instDecidableEqNat", "3f868293d84075bf5a4fcf1b5ebecf6b9c5c5cadcee44437942dc9455487ffdf"),
-    ("instDecidableEqBool", "c7a8abf0070c38ff20fc0b8180ff992b4d28a8817d7273e2336eff680275c769"),
-    ("instBEqOfDecidableEq", "edc3dc780258296e8f2c210e4a6a81457f9995916cd09104b1179b40df072eb3"),
+    ("Eq", "945d1607787fa271f4eeef336afabd16d742a15e07632252eaf1f8fa2de0da95"),
+    ("Nat", "bea733e6bc14982770a0dfb11462aa0b55009622b17e200c6582b0a886e208a8"),
+    ("Nat.add", "2ef23ffc0045c2c6afe85da5eab6d185bdaf8b4e89a52f7f4cc67c5e2c9b34a4"),
+    ("Bool", "50fe9bbc19e652adade4e56f1940d8d1b02c5013c4efb81a72e5a5ba7d539ac1"),
+    ("And", "1f1420e1f2b95e47a663dacfdfe1e3603ef47480bdf24fd9b65510be1ccb07a8"),
+    ("Exists", "07c5f5a3730a527ccc19c6b88e745ebebc926827e8ff526795a87df74344deeb"),
+    ("False", "3343e84e4cc611ddf3ecf4ab2d3738ac6e9b6e5c21bd94c6aed2b4f1468b131c"),
+    ("True", "8905b50c4783252bbc313160007d420e43debbdf6544005837fe94dc9be7c651"),
+    ("LE", "25e251b1929487d076ca78d84276f6559948805997d8d7da18a5cf20683872af"),
+    ("LE.le", "7cda5beb8784396ab2d81a60abdeddd4469d2788af10817fd3c7587991724a8c"),
+    ("BitVec", "c0d32588abb9a940fd060cb45e99cb0266afce05f303761bcdf2ee196057a80b"),
+    ("UInt8", "bb7a6bbdd5f7058c7eaa34cbda614f2fadf0172d749490f9bd220ee3aeba339b"),
+    ("List", "b8f11cf61425a84fcb6e78c8216758d579d9e359ac71d8dcce36e94a21cbd9e7"),
+    ("Prod", "54c90dc6558f560a214ba0362e95b044057fc9d6bb188c6e27c662d3f5eab85a"),
+    ("String", "14b9b78e8ed55206dcd9c74211ff941b7564eca32f4de2a7a9c8c8e95244e4cc"),
+    ("List.flatten", "e90914fa03b1be5762132c17754bc9b440a3c1689e75df322fe3881946dc41ee"),
+    ("OfNat.ofNat", "df93aaa019556a5672088fe3b5df9da8207ed062729db9aea03e95aba153c982"),
+    ("instOfNatNat", "5d9866ee98abdd0ad2d4ec2c6c4b59c13ad03b450dbe0139f70c403e66adde05"),
+    ("UInt8.instOfNat", "384d81563e6ea1177cb339ed75b639514388d2265eb0b9e02b2c209c61bc55ed"),
+    ("instLENat", "ca72dd605ad69bc6443319944b487450c217398618c5bd004c15e3a791809640"),
+    ("HAdd.hAdd", "01761e4bb0c4666eaba11ce2b8731ca1591103b4b6677df0b9060e28457b8ccb"),
+    ("instHAdd", "e4d1cdd1ecda4590c358cfb1be449467d74ccc9a8483fe88945b75958ff381b7"),
+    ("BitVec.instAdd", "65ebca1a5380ad21ce1c8b5cc5ee71592f02565e4dff004991f4c09cda0ffc3a"),
+    ("BitVec.ofNat", "418d4535fd218d44fb9dfaa983f4f5a49de976f970e5281e15259450e5208ba5"),
+    ("BitVec.toNat", "f877fb06b1d69053a79f127b1c6d8db5ffee7c91e2814b8402c3467a4ddabd00"),
+    ("HMod.hMod", "1b171c4b3843a944d07d74e44533364a8c97d841572963be15744a8f56b8a229"),
+    ("instHMod", "19a38b9f046cb9f51d2fb22ba2511e0a2da5f778e33f7cef3cca2bf4ad0ca581"),
+    ("Nat.instMod", "6f3e218b546a31049caf7f79c5e9aa8ea47a0dfd22ad7dd269fb77d45ad54186"),
+    ("HAppend.hAppend", "14a2518a0aee598723f3a3f253b95e4a1b913b904ce25c80e50341d817caf765"),
+    ("instHAppendOfAppend", "68dafb99c9f4b2f72cdaa42ebb52c0a911a417e42d5fc78881ac0e1b00ecbfe8"),
+    ("List.instAppend", "c73066b3e5c251e1174ce9322050f082d945f75eb73f92c7a6e837d246eac0d1"),
+    ("Not", "f5a07c875fd9a8cc8e6f9b6d29617315026a443404daf9ab7ed2c7f2b6e6edc8"),
+    ("Or", "446d9a1e86a29552af8ca33dbb8eabe6e6c4eeb97916e4a5e702077d5087e75c"),
+    ("Ne", "6ff154e02978310ea4cfb4b2ef654292303f83af09072b9330510463f98a5146"),
+    ("Iff", "eb3e220826910cac142da7630b8d0c7de19ce6860a41feb8cdf2d83ba2937713"),
+    ("LT", "4d2abb8fb519f9f469aa0eedee902df17776c2f3f03c511b9baad45b33c36e40"),
+    ("LT.lt", "b6ab61d1a739bfc820670b304f019b73eb71fc9b021227b0510384a1c23807df"),
+    ("GT.gt", "c2265cc6e30ab1458909af19ab11bf9435fbd309a839ba7b4b5ba7e9bc44ec68"),
+    ("GE.ge", "32a08614e6399f92dfdff46fb1282f7dc3c81fb8e774b5cb555f58067ece1b23"),
+    ("Decidable", "7f5dab14d59be41c38643432ac52dd678a197e78930a5e1abd9067d1cc937723"),
+    ("BEq", "4051191f65ae88d643ffaf2e917a796735dbb9e088d80f511b1d87c39b0ec4ff"),
+    ("BEq.beq", "7187571aa9cde1d2e779c3f4b58b311657dab0596798a3fc8ad0272f3544dee3"),
+    ("Sub", "b404bc786199177b16b37dd53d77e2181366769797180c6a4425ddf4ac451e95"),
+    ("Sub.sub", "0252c7bf85edc46c07c446357fa3f3a7b0833af99535d746b4d14230ecf4c1e4"),
+    ("HSub", "ff151c79c97713c40e263d08c2f0e2f1515e179a212cb274ee28e3b168a3aec2"),
+    ("HSub.hSub", "6c6b43655ec38b6c99f43cd060b894d6d74eb43947f0d5607911a64028f672ff"),
+    ("HMul", "35b05beacf3c5591c9ce8bd928ce5d37b230092048fb815b7b8889f02aed4dbf"),
+    ("HMul.hMul", "6e4f5ee4267e81713c8eb217b5125bd2911e32846d1ebdfcb255d0f167cd5ab2"),
+    ("HDiv", "a2eaaa2c09723d7e2afd3e8d16f1bea48fc370aa38a5ce380a37653c7b4b170b"),
+    ("HDiv.hDiv", "44a0365a8cf684086cf7ffa3e3bb8eee85f6673a7a1eb2704791ee43b8a4f4f4"),
+    ("Subtype", "0c95911f8ffa63f2c48bdb9268a1a8ead6ce98b83b1a59c75387f028d2072ef1"),
+    ("Membership", "cc5c9be1dc9574213c5a01e914d8baa48866a293fe40e70c3fb3a4df23f4e2a1"),
+    ("Unit", "5d8e7229f0bca92b3471e33a81a47a97700e4e6aaf044f93f6977043ac8458d5"),
+    ("PUnit", "3f59ba81f4936db933c34589724ac7c4e2eaefea1a527cadb537b7744f306e88"),
+    ("Empty", "bd1f9ac873d5f250f08c9bc811d0ff1d3d7bc25a5f9f59c4e7eb4fffae0e809b"),
+    ("UInt16", "b30b690ab02de35d9dcacaf4b0a5fa8c39521311f172f18df562261e64300a0d"),
+    ("UInt32", "09ed4aeb2f9252978f3e2513d574afe304183a7af4e004de09db49a243ac2084"),
+    ("UInt64", "9a4b6abf1e33047436ed382f75b7b3750eb6dbec65e7d5e811d39489304ab6c9"),
+    ("Fin", "ecbc24b8939eb4b7f4736b7e24cd1709802269d7b4ec56ef950811b08a688e05"),
+    ("Array", "8374e667f42c67545a813821bac539963a5c67dd8182be3a9421ba24211e3e6f"),
+    ("Option", "42dd580a95c6a7203648f8bc87e3d10f5520ba5380fd0ce6fb208144736a4663"),
+    ("Char", "eafb94f98bb9dbec460a3fb0be7d8349aa75b936eabfda346d74786e2fe46744"),
+    ("ByteArray", "1a16d8237d778329917bf9fa69cbedffd44383918cfa11ebd6b770e2c99fce2a"),
+    ("Append", "283df9c0494fe44da380f30a2d39c42d51ffbdd2db5ee1300a7b001c64be72fd"),
+    ("Append.append", "a399a143447f49ba4e3eba1109b44a51b38f7eb243e101d39a0c3c9f0b48a98f"),
+    ("HAppend", "a225b3e425203c704df67bbeb67e88a8053ff268dd0a3e12ca50638a2f040551"),
+    ("OfNat", "7f7f1e42ba61d0e98cfa30425467e7f8e3e5e678dfd3aeb79c82df74d8894127"),
+    ("List.append", "1d1ab23e083a71120bcd80306e5a04d0337ef736c0a303e57df93c691664aec1"),
+    ("UInt8.ofNat", "b0826dc8273a4ad30f908258a69529ef678a019a7338387b5e95e4878acb0763"),
+    ("UInt16.ofNat", "c740a4fe905ae98b6a264a60b89ba0960a5b3aa116c49c7c19a2de69a326e406"),
+    ("UInt32.ofNat", "aef557d6279e8ed0d55e02a94131411eacc7be1363cb291fac477bce9d0d4094"),
+    ("UInt64.ofNat", "68fedac755b2b7a2f16568c72dbf79b3b47571a4c4c40f54c57204be50cf8f37"),
+    ("UInt16.instOfNat", "9fb4a1309be9d9397a484496f016ecd35053d550b658ef38c12fc421b17c9bc1"),
+    ("UInt32.instOfNat", "2f04b19c2d3aece9277a0e94f08de42be91cecbf94d963d2d73c10b9a8ba9ca3"),
+    ("UInt64.instOfNat", "79cb1f0aee8d17ab993f08ef5d37d0426966a54f915f65aa82a75891d962d38d"),
+    ("Nat.sub", "f0b49ada8b62050817a861f880de3516ed3cbc48b116356393da9da915537a1c"),
+    ("Nat.mul", "bedeca87c295b2726147badf6544bee6240a45a0e39e30a034a17a304ed1afe3"),
+    ("Nat.div", "8408e42e69df226f2d4926dd6e4847516cfdd9383dd00672f90be034e0ab3a28"),
+    ("instLTNat", "ed0b483a8ebe77793c67be0a2f6fcd110e83726c7afd5fbd59979d2677f4a7bc"),
+    ("instHSub", "946975cad92b7c4fa39cf3608037bd52dc6cb3a50831c734286a504eab74acfb"),
+    ("instHMul", "e8adf5707d226a236f1aa00ff4385dc1a3e35028225009bf50fd01c4e270e50a"),
+    ("instHDiv", "2218282c9ffd618685e72658b50c730f9aaeb03ff13b02259365fa4375483c73"),
+    ("instSubNat", "00ea689b6ebd50371a92855e29204f434dfde04843148146247caeaf2b3d9c68"),
+    ("instMulNat", "24bd05c4c15e2e3d3104beb69aed68d7c5aef0319437ef72abffa776deaf87ea"),
+    ("Nat.instDiv", "f219fcdb04369f1395d20bdb4fb87ad52483830cf3de458dd119d3f71fc96e21"),
+    ("Add", "c80af0eaa58ed5625e3f9e7e9fb6f07a31a9f3d5b0ef6e5f7bce637538e9c863"),
+    ("Mul", "ec9f847d640986ba6b20372be83327ded7da92511a117278ba4b3b07ba9fd88d"),
+    ("Div", "273c99b15fd8eb4139932d3e707d4aa8fcc47124fee6e3885093eaf6f8f675b0"),
+    ("Mod", "6f4c3482a251b6bd8e0da57545e11ee45e8e248e556195658f5bc3df57a024e6"),
+    ("instDecidableEqNat", "81976310bf897b6ac1d47882a8c70c1e1f9d0f885b1eb3397ed511bad1a8c837"),
+    ("instDecidableEqBool", "46211e487c7645530c2766ac4261b1925eeeb18c0d1403bd4b760c9bc63e287c"),
+    ("instBEqOfDecidableEq", "5ed3f8eeb75fb36634a06e40340fc4c1630c76526523b10e3f9b176322133a74"),
     // Wave-3 P1-2: exact Lean 4.35 Merkle digests for the 3 permitted axioms & transitive types.
-    ("propext", "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"),
-    ("Classical.choice", "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"),
-    ("Nonempty", "a00e436f3e8dcdf02fc6a1a53f853321ce28cf134f03742596d1c867e604c109"),
-    ("Quot.sound", "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"),
-    ("Quot", "c25cde99d25e003bff9dab921b912f42f37641e9c25c8751aa6863846c66fa45"),
+    ("propext", "77115c3787d8c188655c50822fc428375203c68a7994b0518b4647d1bda5c3b9"),
+    ("Classical.choice", "f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e"),
+    ("Nonempty", "1cc5b621839bbacef01ad2a9bf787f3c7d3c0dfd769e9d5e3235604c25d39f29"),
+    ("Quot.sound", "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c"),
+    ("Quot", "adb7e745394fc0b3939052eeacc2da87b0c0859a325a4b460addb711727215d4"),
 ];
 
 /// Compiled-in `NobleBaseDefs` minimal-definition anchor declaration digests (`OPTB_BASE_DECL_DIGEST_DOMAIN`).
 const PINNED_OPTB_NOBLE_BASE_DEFS_REQUIRED_DECLS: &[(&str, &str)] = &[
-    ("NobleBaseDefs.Mem", "62f33c2127f173db747317e52a018abd8b7aa9c29643931b2e6e14c211f803d3"),
-    ("NobleBaseDefs.MemRange", "c43e9883f4931fdac64fc9e45816db102bff944d25df23841d5b33349a307fac"),
-    ("NobleBaseDefs.memFramePreserved", "d74c320b63d05fd94040d134450589e3a00612fe9f1e897f6afd235c5656c1b3"),
-    ("NobleBaseDefs.readU64", "04feb8473625e75c54fec405f8923eadcb630f26c5e5d63b83d319909a5b4b85"),
-    ("NobleBaseDefs.writeU64", "a2891e5cdf3aa7bfdf031d0d5255ac7957707d674336ef9986316ce58ce4b5b4"),
-    ("NobleBaseDefs.StoreWorldStmt", "4263a632fe607032c4ceed94bcfe5e0fd9fa925825cdbf66317f6dd2c9fd3389"),
-    ("NobleBaseDefs.StoreWorldProg", "bf9b4cc50f35b021070a4c2033b0c0a3f19f7e6f7c732ad77e7c7a5e98e75c90"),
-    ("NobleBaseDefs.evalStoreWorldProg", "d89c3bbf30d005451fae5fd0f69f766a3d0aaafe3d14d3f6b9e2fb7621558f85"),
-    ("NobleBaseDefs.StoreWorldEntryPre", "767b82690884f409d6023bb02c6d93cc01d5166cab3aebee23130561033622b2"),
-    ("NobleBaseDefs.SWEntryPreSat", "c8665af63f39465c3df7d88c9912012670646cd2e4f5a780af2130f4c2d8581f"),
-    ("NobleBaseDefs.MemAbiInitState", "8400c7327c0d47b9f4276ec71bd6a9d577c12de89afb04ec6ec8dcef9cfb2005"),
-    ("NobleBaseDefs.EntryPreSat", "747ebfc8e62a15bb667a0ee081f87d4908b6772c22a384377a1f2347e619882a"),
-    ("NobleBaseDefs.StackMemDisjoint", "d8e5e9de2a5a2b17b11d2dfd7613a59c98f6e896b1b15e2a3c31b2c0749feeb4"),
-    ("NobleBaseDefs.linkTableWellFormed", "6f5fc9b805ce03b65b820907cc2e411950c4c1ab78bbc5008267ff2d6c387126"),
-    ("NobleBaseDefs.mkLinkEnv", "fc649afc7631865aa1e2944836a72830ae8230190eb57d7c21c0b6408142f4fa"),
-    ("NobleBaseDefs.seqSWStmts", "d5d190a86902065aafcdf62bb3b7a6b660b0c7ab6e74ffbf2b0e08454b875388"),
-    ("NobleBaseDefs.condMem", "761f2a417ff069714e9a02cdddc4eb7e9484db58659926bfa50b5b5327c4c1cf"),
-    ("NobleBaseDefs.spanAuthorized", "c2f07861e3975c32da536dd427c0b6ca42abd67bad3703fe80408b197b303742"),
-    ("NobleBaseDefs.CtLeakEvent", "3399abffb230a91fcc21afcb741b9206775ac6f84f05fb378049141b29ecf4c7"),
-    ("NobleBaseDefs.CtTrace", "c726abbb88810ce44bb42e75d4b1b74622741392fb395ffd0312d8871f239ead"),
-    ("NobleBaseDefs.CtSecretIndependent", "a4e176d941ce485e3abed30e5e51029a057684dda748affd6986b764a8f0ed04"),
+    ("NobleBaseDefs.Mem", "327516c23f4ef64edc9efdf4f32ec41caf4a9f279d2d5d4859951a786c8ab814"),
+    ("NobleBaseDefs.MemRange", "1f058250a86deba671c5fd84ff86c4c78d5037968f151c2c4dbfd447606017da"),
+    ("NobleBaseDefs.memFramePreserved", "5c057a97110ce2b9167534f5d690c78a5562e7963e7a4928a9d03170e79a4694"),
+    ("NobleBaseDefs.readU64", "7107b8754c93fe96159a3a9131cfa6bab37cf4d3202b7e5852870fe3b4a5d997"),
+    ("NobleBaseDefs.writeU64", "7de0a0eb2b1f46a09f00e3eb376c14402d6c8493d29e12ee2f98529d00628e69"),
+    ("NobleBaseDefs.StoreWorldStmt", "dba9ea11acfa7f9f72cf2cea4fc8137774e706cb9dd5fe36d8af451328005879"),
+    ("NobleBaseDefs.StoreWorldProg", "b09cc01d383887a36a177f2a0497bfa7e904fd5a5df9937d14a3a3cab3e33478"),
+    ("NobleBaseDefs.evalStoreWorldProg", "7520945b302f41f6b92e1cece265ac215a67210c9448424e67fad087311f94e8"),
+    ("NobleBaseDefs.StoreWorldEntryPre", "621c664d226153ee0ed6ab1191f48b66a074ad034f4134e06dc03d5dbf9e7f4a"),
+    ("NobleBaseDefs.SWEntryPreSat", "0f240e3494d2bae22f23f46f0a224d5ee148281c88754755e8f42a0e47d0768b"),
+    ("NobleBaseDefs.MemAbiInitState", "5e82c389ff4fb9d0b478d771c07fc4e5bf037e2c5c0a98dd7d323094e03f3f3f"),
+    ("NobleBaseDefs.EntryPreSat", "1045a77b250e553338b57fcdd0e5f421f82acc089665ffb954c9d354b99f9f71"),
+    ("NobleBaseDefs.StackMemDisjoint", "7cb874cf644b839de8f1108012d2c573ea66bb8cc97538ecb9eff3b9a9efc61d"),
+    ("NobleBaseDefs.linkTableWellFormed", "07b3d25f50d27b43708aec278582bcb09e363501cc7c0f4edfd37b97c037792b"),
+    ("NobleBaseDefs.mkLinkEnv", "d871cc4bc427c782b3cda1132dad91f63267f1aab1f60eb4c5247a914e6588d1"),
+    ("NobleBaseDefs.seqSWStmts", "84cefe319d9504195ba80abc03e30a6dc2b04e483e82bf1bce16e7b9b4a3bb47"),
+    ("NobleBaseDefs.condMem", "4eb11af92ef427628544dc350ec9cf9b98eb03288fe5de603d0e83bc51b0bffd"),
+    ("NobleBaseDefs.spanAuthorized", "c074ab75b0a919314ae59a6044dd7d45e97c5e566d4efe2df2437fea53453ccf"),
+    ("NobleBaseDefs.CtLeakEvent", "7ef26bfbffceb1552abcb99be208afafa17d8eb2849d901ee27bd7f5d2d45729"),
+    ("NobleBaseDefs.CtTrace", "f0734cf587fc1c2a295b21d2be0f82a696d674d780c8f1361d589c22dbc1b7e8"),
+    ("NobleBaseDefs.CtSecretIndependent", "185d962a4455052c922b946df6513a67874847932136c3bc379429351c06dc1b"),
 ];
 
 const PINNED_OPTB_NOBLE_BASE_DEFS_ALLOWED_DECLS: &[(&str, &str)] = &[
     ("NobleBaseDefs.evalStoreWorldStmt.eq_13", "ded978538288b02e0c45861038dc82206b462c109861c31a29cf120ded78bfea"),
     // Optional to unrelated exports, required by the exact execution/trace roots.
     // Transitive declaration digests cover both proposition bodies and their dependencies.
-    ("NobleReflectiveParseByteProof.parseGate1ExecObligation", "ee3b8cc6784613c3206a7e49d993cf9480bbe3caab5a371ffde179f3f2c69eaa"),
-    ("NobleReflectiveParseByteProof.parseGate2ExecObligation", "0931035a826c28a1c4838183118d619b703659a7f93aeb881dd70af4bd6cc6ec"),
-    ("NobleReflectiveParseByteProof.parseGatesCtObligation", "8bca9e12e42912abe8ee04c2fa2a39ee78782e5d19d696689bc50edcf0f08d08"),
-    ("Aarch64Blake3ByteProof.aarch64Blake3Op1Obligation", "44c1b5cf44f0f8fd50fdaaf6250446a9fb857c0053b598cc543a01a79f6fe0dd"),
-    ("Aarch64Blake3ByteProof.aarch64Blake3Op2Obligation", "fb13892df6892cd9726c5d540fbb63f2627d16c9381c44b492736f308290d6a3"),
-    ("Aarch64Blake3ByteProof.aarch64Blake3CtObligation", "003d79cd6766ae84ac5aa8eafc97932a964e108e4d110fdbf51a2ab679a67f95"),
+    ("NobleReflectiveParseByteProof.parseGate1ExecObligation", "c58b18b4ca106c95d4e7f3721a52608e9efa518870e3adacbaf41fd77aa82ca5"),
+    ("NobleReflectiveParseByteProof.parseGate2ExecObligation", "ff9534246b07fdb23338b765b48a4d3557ff1795c5a3bfd599f4758c438dc76f"),
+    ("NobleReflectiveParseByteProof.parseGatesCtObligation", "3044820132380469356eafa6265cfeb61c4a4dfe3eb7dd1249e476e683d3884a"),
+    ("Aarch64Blake3ByteProof.aarch64Blake3Op1Obligation", "9c8ca92dca370dc4680ede42b646463ca751d260a00eb3519015f69cf280c8af"),
+    ("Aarch64Blake3ByteProof.aarch64Blake3Op2Obligation", "255938ebc9602567bcfd729dc1dd805c7628f0f7274812ef8fd1c5c05ba1b1c2"),
+    ("Aarch64Blake3ByteProof.aarch64Blake3CtObligation", "d194df854ce2756d3fb55c2af771676fab1816ca25d936e46a680e6f5e02ce07"),
 ];
 
 impl OptionBPinnedBaseClosure {
@@ -2628,8 +2628,57 @@ impl DeclKind {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CompactDecl { kind: DeclKind, lp_off: u32, lp_len: u16, type_expr: u64, value_expr: Option<u64> }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactHints { Opaque, Abbrev, Regular(u32) }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompactQuotKind { Type, Ctor, Lift, Ind }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CompactRecRule { ctor: u32, nfields: u64, rhs: u64 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CompactDeclDetail {
+    Axiom,
+    Thm,
+    Opaque,
+    Def { hints: CompactHints },
+    Quot { kind: CompactQuotKind },
+    Ind {
+        num_params: u64,
+        num_indices: u64,
+        all: Vec<u32>,
+        ctors: Vec<u32>,
+        is_rec: bool,
+        is_reflexive: bool,
+        num_nested: u64,
+    },
+    Ctor {
+        induct: u32,
+        cidx: u64,
+        num_params: u64,
+        num_fields: u64,
+    },
+    Rec {
+        all: Vec<u32>,
+        num_params: u64,
+        num_indices: u64,
+        num_motives: u64,
+        num_minors: u64,
+        rules: Vec<CompactRecRule>,
+        k: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct CompactDecl {
+    kind: DeclKind,
+    lp_off: u32,
+    lp_len: u16,
+    type_expr: u64,
+    value_expr: Option<u64>,
+    detail: CompactDeclDetail,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeclValuePolicy { Absent, Required, RequiredSafeDef }
@@ -2659,7 +2708,28 @@ pub(super) struct OptionBExportDag {
     format_version: Option<String>,
 }
 
-struct ParsedDeclFields { name_id: Option<u64>, type_expr: Option<u64>, value_expr: Option<u64>, lp_ids: Option<Vec<u64>> }
+struct ParsedDeclFields {
+    name_id: Option<u64>,
+    type_expr: Option<u64>,
+    value_expr: Option<u64>,
+    lp_ids: Option<Vec<u64>>,
+    hints: Option<CompactHints>,
+    quot_kind: Option<CompactQuotKind>,
+    num_params: u64,
+    num_indices: u64,
+    num_fields: u64,
+    num_motives: u64,
+    num_minors: u64,
+    num_nested: u64,
+    cidx: u64,
+    induct_id: Option<u64>,
+    all_ids: Option<Vec<u64>>,
+    ctor_ids: Option<Vec<u64>>,
+    is_rec: bool,
+    is_reflexive: bool,
+    k: bool,
+    rules_raw: Vec<(u64, u64, u64)>,
+}
 struct IndMemberMeta { all: Option<Vec<u64>>, ctors: Option<Vec<u64>>, induct: Option<u64> }
 
 fn finish_compact_decl(
@@ -2670,7 +2740,11 @@ fn finish_compact_decl(
     val_policy: DeclValuePolicy,
     line_no: usize,
 ) -> Result<(u32, CompactDecl), ReleaseDenial> {
-    let ParsedDeclFields { name_id, type_expr, value_expr, lp_ids } = fields;
+    let ParsedDeclFields {
+        name_id, type_expr, value_expr, lp_ids, hints, quot_kind,
+        num_params, num_indices, num_fields, num_motives, num_minors, num_nested,
+        cidx, induct_id, all_ids, ctor_ids, is_rec, is_reflexive, k, rules_raw,
+    } = fields;
     let inv = |m: String| ReleaseDenial::new("E_OPTB_EXPORT_INVALID", m);
     let kstr = kind.as_str();
     let nid = name_id.ok_or_else(|| inv(format!("{kstr} missing integer name at line {line_no}")))?;
@@ -2688,7 +2762,92 @@ fn finish_compact_decl(
         pool.push(names.get_by_export_id(lp_id).ok_or_else(|| inv(format!("{kstr} references unknown levelParam name id {lp_id} at line {line_no}")))?);
     }
     let nm = names.get_by_export_id(nid).ok_or_else(|| inv(format!("{kstr} references unknown name id {nid} at line {line_no}")))?;
-    Ok((nm, CompactDecl { kind, lp_off, lp_len, type_expr: ty, value_expr: val }))
+    let resolve_ids = |ids: &[u64], label: &str| -> Result<Vec<u32>, ReleaseDenial> {
+        ids.iter().map(|&id| {
+            names.get_by_export_id(id).ok_or_else(|| inv(format!(
+                "{kstr} references unknown {label} name id {id} at line {line_no}"
+            )))
+        }).collect()
+    };
+    let detail = match kind {
+        DeclKind::Axiom => CompactDeclDetail::Axiom,
+        DeclKind::Thm => CompactDeclDetail::Thm,
+        DeclKind::Opaque => CompactDeclDetail::Opaque,
+        DeclKind::Def => CompactDeclDetail::Def { hints: hints.unwrap_or(CompactHints::Regular(0)) },
+        DeclKind::Quot => CompactDeclDetail::Quot {
+            kind: quot_kind.ok_or_else(|| inv(format!(
+                "quot declaration at line {line_no} missing `kind`"
+            )))?,
+        },
+        DeclKind::Ind => CompactDeclDetail::Ind {
+            num_params,
+            num_indices,
+            all: resolve_ids(&all_ids.unwrap_or_default(), "all")?,
+            ctors: resolve_ids(&ctor_ids.unwrap_or_default(), "ctors")?,
+            is_rec,
+            is_reflexive,
+            num_nested,
+        },
+        DeclKind::Ctor => CompactDeclDetail::Ctor {
+            induct: names.get_by_export_id(induct_id.ok_or_else(|| inv(format!(
+                "ctor declaration at line {line_no} missing `induct`"
+            )))?).ok_or_else(|| inv(format!(
+                "ctor declaration references unknown induct name id at line {line_no}"
+            )))?,
+            cidx,
+            num_params,
+            num_fields,
+        },
+        DeclKind::Rec => {
+            let mut rules = Vec::with_capacity(rules_raw.len());
+            for (ctor_id, nfields, rhs) in rules_raw {
+                rules.push(CompactRecRule {
+                    ctor: names.get_by_export_id(ctor_id).ok_or_else(|| inv(format!(
+                        "rec rule references unknown ctor name id {ctor_id} at line {line_no}"
+                    )))?,
+                    nfields,
+                    rhs,
+                });
+            }
+            CompactDeclDetail::Rec {
+                all: resolve_ids(&all_ids.unwrap_or_default(), "all")?,
+                num_params,
+                num_indices,
+                num_motives,
+                num_minors,
+                rules,
+                k,
+            }
+        }
+    };
+    Ok((nm, CompactDecl { kind, lp_off, lp_len, type_expr: ty, value_expr: val, detail }))
+}
+
+fn parse_compact_hints(c: &mut JsonCursor<'_>, depth: usize) -> Result<CompactHints, ReleaseDenial> {
+    c.skip_ws();
+    match c.peek() {
+        Some(b'"') => {
+            let s = c.parse_string_cow()?;
+            match s.as_ref() {
+                "abbrev" => Ok(CompactHints::Abbrev),
+                "opaque" => Ok(CompactHints::Opaque),
+                other => Err(c.err(&format!("unrecognized def hints `{other}`"))),
+            }
+        }
+        Some(b'{') => {
+            let mut regular: Option<u32> = None;
+            c.parse_object(depth, |hc, key| match key {
+                "regular" => {
+                    let v = hc.parse_u64()?;
+                    regular = Some(u32::try_from(v).map_err(|_| hc.err("def hints.regular exceeds u32"))?);
+                    Ok(())
+                }
+                other => Err(hc.err(&format!("unknown def hints field `{other}`"))),
+            })?;
+            Ok(CompactHints::Regular(regular.ok_or_else(|| c.err("def hints object missing `regular`"))?))
+        }
+        _ => Err(c.err("malformed def `hints` field")),
+    }
 }
 
 fn parse_decl_record_streaming_with_ind(
@@ -2697,7 +2856,14 @@ fn parse_decl_record_streaming_with_ind(
 ) -> Result<(u32, CompactDecl, IndMemberMeta), ReleaseDenial> {
     let line_no = cur.line_no;
     let (mut is_unsafe, mut safety_ok, mut safety_seen) = (false, false, None::<String>);
-    let mut fields = ParsedDeclFields { name_id: None, type_expr: None, value_expr: None, lp_ids: None };
+    let mut fields = ParsedDeclFields {
+        name_id: None, type_expr: None, value_expr: None, lp_ids: None,
+        hints: None, quot_kind: None,
+        num_params: 0, num_indices: 0, num_fields: 0, num_motives: 0,
+        num_minors: 0, num_nested: 0, cidx: 0,
+        induct_id: None, all_ids: None, ctor_ids: None,
+        is_rec: false, is_reflexive: false, k: false, rules_raw: Vec::new(),
+    };
     let mut ind = IndMemberMeta { all: None, ctors: None, induct: None };
     cur.parse_object(depth, |c, key| match key {
         "isUnsafe" => { is_unsafe = c.parse_bool()?; Ok(()) }
@@ -2706,10 +2872,54 @@ fn parse_decl_record_streaming_with_ind(
         "type" => { fields.type_expr = Some(c.parse_u64()?); Ok(()) }
         "value" => { fields.value_expr = Some(c.parse_u64()?); Ok(()) }
         "levelParams" => { fields.lp_ids = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
-        "all" => { ind.all = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
-        "ctors" => { ind.ctors = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
-        "induct" => { ind.induct = Some(c.parse_u64()?); Ok(()) }
-        _ => c.skip_value(depth.saturating_add(1)),
+        "hints" => { fields.hints = Some(parse_compact_hints(c, depth.saturating_add(1))?); Ok(()) }
+        "kind" => {
+            let s = c.parse_string_cow()?;
+            fields.quot_kind = Some(match s.as_ref() {
+                "type" => CompactQuotKind::Type,
+                "ctor" => CompactQuotKind::Ctor,
+                "lift" => CompactQuotKind::Lift,
+                "ind" => CompactQuotKind::Ind,
+                other => return Err(c.err(&format!("unrecognized quot kind `{other}`"))),
+            });
+            Ok(())
+        }
+        "numParams" => { fields.num_params = c.parse_u64()?; Ok(()) }
+        "numIndices" => { fields.num_indices = c.parse_u64()?; Ok(()) }
+        "numFields" => { fields.num_fields = c.parse_u64()?; Ok(()) }
+        "numMotives" => { fields.num_motives = c.parse_u64()?; Ok(()) }
+        "numMinors" => { fields.num_minors = c.parse_u64()?; Ok(()) }
+        "numNested" => { fields.num_nested = c.parse_u64()?; Ok(()) }
+        "cidx" => { fields.cidx = c.parse_u64()?; Ok(()) }
+        "induct" => { fields.induct_id = Some(c.parse_u64()?); ind.induct = fields.induct_id; Ok(()) }
+        "all" => { let ids = c.parse_u64_vec(depth.saturating_add(1))?; ind.all = Some(ids.clone()); fields.all_ids = Some(ids); Ok(()) }
+        "ctors" => { let ids = c.parse_u64_vec(depth.saturating_add(1))?; ind.ctors = Some(ids.clone()); fields.ctor_ids = Some(ids); Ok(()) }
+        "isRec" => { fields.is_rec = c.parse_bool()?; Ok(()) }
+        "isReflexive" => { fields.is_reflexive = c.parse_bool()?; Ok(()) }
+        "k" => { fields.k = c.parse_bool()?; Ok(()) }
+        "rules" => {
+            let mut rules = Vec::new();
+            c.parse_array(depth.saturating_add(1), |rc, _| {
+                let mut ctor = None;
+                let mut nfields = None;
+                let mut rhs = None;
+                rc.parse_object(depth.saturating_add(2), |fc, fk| match fk {
+                    "ctor" => { ctor = Some(fc.parse_u64()?); Ok(()) }
+                    "nfields" => { nfields = Some(fc.parse_u64()?); Ok(()) }
+                    "rhs" => { rhs = Some(fc.parse_u64()?); Ok(()) }
+                    other => Err(fc.err(&format!("unknown rec rule field `{other}`"))),
+                })?;
+                rules.push((
+                    ctor.ok_or_else(|| rc.err("rec rule missing `ctor`"))?,
+                    nfields.ok_or_else(|| rc.err("rec rule missing `nfields`"))?,
+                    rhs.ok_or_else(|| rc.err("rec rule missing `rhs`"))?,
+                ));
+                Ok(())
+            })?;
+            fields.rules_raw = rules;
+            Ok(())
+        }
+        other => Err(c.err(&format!("unknown declaration field `{other}`"))),
     })?;
     if is_unsafe { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("unsafe `{}` declaration forbidden at line {line_no}", kind.as_str()))); }
     if val_policy == DeclValuePolicy::RequiredSafeDef && !safety_ok { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("def at line {line_no} has forbidden or missing safety `{safety_seen:?}` (required `safe`)"))); }
@@ -3016,7 +3226,7 @@ impl OptionBExportDag {
                         "name" => { single_name = Some(ic.parse_u64()?); Ok(()) }
                         "type" => { single_ty = Some(ic.parse_u64()?); Ok(()) }
                         "levelParams" => { single_lps = Some(ic.parse_u64_vec(2)?); Ok(()) }
-                        _ => ic.skip_value(2),
+                        other => Err(ic.err(&format!("unknown inductive field `{other}`"))),
                     })?;
                     if is_unsafe { return Err(inv(format!("unsafe `ind` declaration forbidden at line {line_no}"))); }
                     if is_block {
@@ -3025,7 +3235,35 @@ impl OptionBExportDag {
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
                         for ty_name in block_types { inductive_siblings.insert(ty_name, block_members.clone()); }
                     } else {
-                        let (nm, decl) = finish_compact_decl(DeclKind::Ind, names, level_params_pool, ParsedDeclFields { name_id: single_name, type_expr: single_ty, value_expr: None, lp_ids: single_lps }, DeclValuePolicy::Absent, line_no)?;
+                        let (nm, decl) = finish_compact_decl(
+                            DeclKind::Ind,
+                            names,
+                            level_params_pool,
+                            ParsedDeclFields {
+                                name_id: single_name,
+                                type_expr: single_ty,
+                                value_expr: None,
+                                lp_ids: single_lps,
+                                hints: None,
+                                quot_kind: None,
+                                num_params: 0,
+                                num_indices: 0,
+                                num_fields: 0,
+                                num_motives: 0,
+                                num_minors: 0,
+                                num_nested: 0,
+                                cidx: 0,
+                                induct_id: None,
+                                all_ids: None,
+                                ctor_ids: None,
+                                is_rec: false,
+                                is_reflexive: false,
+                                k: false,
+                                rules_raw: Vec::new(),
+                            },
+                            DeclValuePolicy::Absent,
+                            line_no,
+                        )?;
                         if all_decls.insert(nm, decl).is_some() { return Err(inv(format!("duplicate declaration `{}` in Option B export NDJSON", names.display_lossy(nm)))); }
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
                     }
@@ -3139,6 +3377,101 @@ impl OptionBExportDag {
         Ok(())
     }
 
+    fn hash_compact_detail_into(
+        &self,
+        detail: &CompactDeclDetail,
+        hasher: &mut blake3::Hasher,
+        deps: &mut BTreeSet<u32>,
+    ) -> Result<(), ReleaseDenial> {
+        let hash_names = |ids: &[u32], hasher: &mut blake3::Hasher| {
+            hasher.update(&(ids.len() as u64).to_le_bytes());
+            for &id in ids {
+                self.names.hash_into(id, hasher);
+            }
+        };
+        match detail {
+            CompactDeclDetail::Axiom
+            | CompactDeclDetail::Thm
+            | CompactDeclDetail::Opaque => {
+                hasher.update(b"detail:none\0");
+            }
+            CompactDeclDetail::Def { hints } => {
+                hasher.update(b"detail:def\0");
+                match hints {
+                    CompactHints::Opaque => { hasher.update(b"opaque\0"); }
+                    CompactHints::Abbrev => { hasher.update(b"abbrev\0"); }
+                    CompactHints::Regular(h) => {
+                        hasher.update(b"regular\0");
+                        hasher.update(&h.to_le_bytes());
+                    }
+                }
+            }
+            CompactDeclDetail::Quot { kind } => {
+                hasher.update(b"detail:quot\0");
+                hasher.update(match kind {
+                    CompactQuotKind::Type => b"type\0",
+                    CompactQuotKind::Ctor => b"ctor\0",
+                    CompactQuotKind::Lift => b"lift\0",
+                    CompactQuotKind::Ind => b"ind\0",
+                });
+            }
+            CompactDeclDetail::Ind {
+                num_params,
+                num_indices,
+                all,
+                ctors,
+                is_rec,
+                is_reflexive,
+                num_nested,
+            } => {
+                hasher.update(b"detail:ind\0");
+                hasher.update(&num_params.to_le_bytes());
+                hasher.update(&num_indices.to_le_bytes());
+                hasher.update(&[u8::from(*is_rec), u8::from(*is_reflexive)]);
+                hasher.update(&num_nested.to_le_bytes());
+                hash_names(all, hasher);
+                hash_names(ctors, hasher);
+            }
+            CompactDeclDetail::Ctor {
+                induct,
+                cidx,
+                num_params,
+                num_fields,
+            } => {
+                hasher.update(b"detail:ctor\0");
+                self.names.hash_into(*induct, hasher);
+                hasher.update(&cidx.to_le_bytes());
+                hasher.update(&num_params.to_le_bytes());
+                hasher.update(&num_fields.to_le_bytes());
+            }
+            CompactDeclDetail::Rec {
+                all,
+                num_params,
+                num_indices,
+                num_motives,
+                num_minors,
+                rules,
+                k,
+            } => {
+                hasher.update(b"detail:rec\0");
+                hasher.update(&num_params.to_le_bytes());
+                hasher.update(&num_indices.to_le_bytes());
+                hasher.update(&num_motives.to_le_bytes());
+                hasher.update(&num_minors.to_le_bytes());
+                hasher.update(&[u8::from(*k)]);
+                hash_names(all, hasher);
+                hasher.update(&(rules.len() as u64).to_le_bytes());
+                for rule in rules {
+                    self.names.hash_into(rule.ctor, hasher);
+                    hasher.update(&rule.nfields.to_le_bytes());
+                    hasher.update(&self.expr_merkle_digest(rule.rhs)?);
+                    self.collect_expr_deps(rule.rhs, deps)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn compute_transitive_decl_digest(
         &self,
         name: u32,
@@ -3161,13 +3494,15 @@ impl OptionBExportDag {
             ctx.authorized.insert(name);
             return Ok((cached, false));
         }
-        let decl = *self.all_decls.get(&name).ok_or_else(|| {
+        let decl = self.all_decls.get(&name).ok_or_else(|| {
             ReleaseDenial::new(
                 "E_OPTB_UNPINNED_BASE_DECL",
                 format!("declaration `{}` absent from Option B export DAG", self.names.display_lossy(name)),
             )
         })?;
-        let CompactDecl { kind, lp_off: _, lp_len: _, type_expr, value_expr } = decl;
+        let kind = decl.kind;
+        let type_expr = decl.type_expr;
+        let value_expr = decl.value_expr;
         ctx.visiting.insert(name);
         ctx.authorized.insert(name);
 
@@ -3177,7 +3512,7 @@ impl OptionBExportDag {
         hasher.update(kind.as_str().as_bytes());
         hasher.update(&[0u8]);
         self.names.hash_into(name, &mut hasher);
-        let lps = self.decl_level_params(&decl);
+        let lps = self.decl_level_params(decl);
         hasher.update(&(lps.len() as u64).to_le_bytes());
         for &lp in lps {
             self.names.hash_into(lp, &mut hasher);
@@ -3195,31 +3530,35 @@ impl OptionBExportDag {
             }
             None => { hasher.update(&[0u8]); }
         }
+        self.hash_compact_detail_into(&decl.detail, &mut hasher, &mut deps)?;
         if let Some(siblings) = self.inductive_siblings.get(&name) {
             for &sib in siblings {
                 ctx.authorized.insert(sib);
                 if sib == name {
                     continue;
                 }
-                if let Some(&sdecl) = self.all_decls.get(&sib) {
-                    let CompactDecl { kind: skind, lp_off: _, lp_len: _, type_expr: s_ty, value_expr: _ } = sdecl;
+                if let Some(sdecl) = self.all_decls.get(&sib) {
+                    let skind = sdecl.kind;
+                    let s_ty = sdecl.type_expr;
                     hasher.update(b"ind-sib:");
                     hasher.update(skind.as_str().as_bytes());
                     hasher.update(&[0u8]);
                     self.names.hash_into(sib, &mut hasher);
-                    let slps = self.decl_level_params(&sdecl);
+                    let slps = self.decl_level_params(sdecl);
                     hasher.update(&(slps.len() as u64).to_le_bytes());
                     for &lp in slps {
                         self.names.hash_into(lp, &mut hasher);
                     }
                     hasher.update(&self.expr_merkle_digest(s_ty)?);
                     self.collect_expr_deps(s_ty, &mut deps)?;
+                    self.hash_compact_detail_into(&sdecl.detail, &mut hasher, &mut deps)?;
                 }
             }
             for &sib in siblings {
                 deps.remove(&sib);
             }
         }
+        deps.remove(&name);
 
         let mut ordered_deps: Vec<u32> = deps.into_iter().collect();
         ordered_deps.sort_by(|&a, &b| self.names.cmp_names(a, b));
@@ -8363,4 +8702,5 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             "E_OPTB_EXPORT_INVALID"
         );
     }
+
 }

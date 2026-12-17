@@ -35,7 +35,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(verus_keep_ghost)'] }
 [workspace.dependencies]
 blake3 = "1.5"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
 
 [workspace.metadata.octet]
 default_scope = ["-p", "noble-pcc-elf-core", "-p", "noble-pcc-core", "-p", "noble-ssa-ast", "-p", "noble-verify-core", "-p", "noble-pcc", "-p", "noble-witness-check"]

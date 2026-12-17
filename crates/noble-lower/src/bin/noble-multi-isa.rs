@@ -714,6 +714,14 @@ fn rv_emit_sw_stmt(
             iter_slot,
             body,
         } => {
+            if iter_slot == count_slot
+                || !noble_lower::store_world_regalloc::sw_slot_not_written(*count_slot, body)
+                || !noble_lower::store_world_regalloc::sw_slot_not_written(*iter_slot, body)
+            {
+                return Err(format!(
+                    "E_MULTI_ISA_FOR_LOOP: count ({count_slot}) and iter ({iter_slot}) must be distinct and unwritten in loop body"
+                ));
+            }
             let id = *lbl_counter;
             *lbl_counter += 1;
             let head_lbl = format!("{prefix}_for_head_{id}");

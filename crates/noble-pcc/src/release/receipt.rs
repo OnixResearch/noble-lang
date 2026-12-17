@@ -434,15 +434,22 @@ impl ReleasePolicy {
                 .iter()
                 .map(|a| (*a).to_string())
                 .collect(),
-            statement_authority_policy: StatementAuthorityPolicy::AllowLegacyAndConsumer,
+            statement_authority_policy: StatementAuthorityPolicy::RequireConsumerGenerated,
         }
     }
 
     /// Strict Option B consumer-owned statement policy rejecting any receipt lacking
     /// `statement_authority == ConsumerGenerated` (closes Soundness Audit C2 / Gate P1-3).
     pub fn pinned_435_consumer_only() -> Self {
+        Self::pinned_435()
+    }
+
+    /// Legacy compatibility policy for tests/fixtures that intentionally replay old
+    /// caller-supplied Option B receipts. NEVER use in production verifiers.
+    #[doc(hidden)]
+    pub fn pinned_435_legacy_compat() -> Self {
         let mut policy = Self::pinned_435();
-        policy.statement_authority_policy = StatementAuthorityPolicy::RequireConsumerGenerated;
+        policy.statement_authority_policy = StatementAuthorityPolicy::AllowLegacyAndConsumer;
         policy
     }
 }
@@ -568,16 +575,36 @@ impl UntrustedReceipt {
             statement_authority_policy,
         } = *policy;
 
-        if statement_authority_policy == StatementAuthorityPolicy::RequireConsumerGenerated
-            && parsed_authority_opt != Some(OptionBStatementAuthority::ConsumerGenerated)
-        {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
-                format!(
-                    "ReleasePolicy requires statement_authority=consumer_generated (got {:?})",
-                    parsed_authority_opt
-                ),
-            ));
+        if statement_authority_policy == StatementAuthorityPolicy::RequireConsumerGenerated {
+            if parsed_authority_opt == Some(OptionBStatementAuthority::LegacyCallerSupplied) {
+                return Err(ReleaseDenial::new(
+                    "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
+                    "ReleasePolicy forbids legacy caller-supplied statement_authority",
+                ));
+            }
+            if subject_kind == "option_b_verified_export" {
+                if parsed_authority_opt != Some(OptionBStatementAuthority::ConsumerGenerated) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
+                        format!(
+                            "Option B receipt requires statement_authority=consumer_generated (got {:?})",
+                            parsed_authority_opt
+                        ),
+                    ));
+                }
+                if !matches!(
+                    parsed_depth_opt,
+                    Some(VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified)
+                ) {
+                    return Err(ReleaseDenial::new(
+                        "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+                        format!(
+                            "Option B receipt requires verified compilation/spec depth, not {:?}",
+                            parsed_depth_opt
+                        ),
+                    ));
+                }
+            }
         }
 
         if schema != RELEASE_RECEIPT_SCHEMA {
@@ -755,6 +782,8 @@ pub struct VerifiedLmsReceiptSignature {
     live_replayed: bool,
     subject_kind: String,
     trust_model: String,
+    verification_depth: VerificationDepth,
+    statement_authority: Option<OptionBStatementAuthority>,
     receipt_blake3: String,
     artifact_blake3: String,
     claim_id: String,
@@ -777,6 +806,14 @@ impl VerifiedLmsReceiptSignature {
 
     pub fn trust_model(&self) -> &str {
         &self.trust_model
+    }
+
+    pub const fn verification_depth(&self) -> VerificationDepth {
+        self.verification_depth
+    }
+
+    pub const fn statement_authority(&self) -> Option<OptionBStatementAuthority> {
+        self.statement_authority
     }
 
     pub fn receipt_blake3(&self) -> &str {
@@ -860,6 +897,8 @@ pub fn verify_lms_signed_release_receipt(
         live_replayed: receipt_state_is_admitted(offline_state),
         subject_kind: validated.subject_kind().to_string(),
         trust_model: validated.trust_model().to_string(),
+        verification_depth: validated.verification_depth(),
+        statement_authority: validated.statement_authority(),
         receipt_blake3: validated.receipt_blake3().to_string(),
         artifact_blake3: validated.artifact_blake3_hex(),
         claim_id: validated.claim_id_hex(),
@@ -1075,7 +1114,8 @@ mod lms_receipt_tests {
 
     #[test]
     fn gate_p1_3_statement_authority_bound_in_receipt_blake3_and_enforced_by_policy() {
-        let policy_any = ReleasePolicy::pinned_435();
+        let policy_strict_default = ReleasePolicy::pinned_435();
+        let policy_any = ReleasePolicy::pinned_435_legacy_compat();
         let policy_consumer = ReleasePolicy::pinned_435_consumer_only();
         let artifact = *blake3::hash(b"p1-3-artifact").as_bytes();
         let claim = *blake3::hash(b"p1-3-claim").as_bytes();
@@ -1127,10 +1167,14 @@ mod lms_receipt_tests {
             .revalidate_against(&policy_consumer, artifact, claim)
             .expect_err("LegacyCallerSupplied MUST fail strict consumer-only policy");
         assert_eq!(err_legacy.code, "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN");
+        let err_legacy_default = r_legacy
+            .revalidate_against(&policy_strict_default, artifact, claim)
+            .expect_err("LegacyCallerSupplied MUST fail default pinned_435()");
+        assert_eq!(err_legacy_default.code, "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN");
 
         let v_legacy_compat = r_legacy
             .revalidate_against(&policy_any, artifact, claim)
-            .expect("LegacyCallerSupplied still passes backward-compat pinned_435()");
+            .expect("LegacyCallerSupplied still passes explicit legacy-compat policy");
         assert_eq!(
             v_legacy_compat.statement_authority(),
             Some(OptionBStatementAuthority::LegacyCallerSupplied)

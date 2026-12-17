@@ -53,6 +53,9 @@ pub const NOBLE_OBLIGATION_SEXP_VERSION: u32 = 1;
 /// Domain separator for [`BoundObligationSexp::canonical_blake3`].
 pub const BOUND_OBLIGATION_SEXP_DIGEST_DOMAIN: &str = "noble-bound-obligation-sexp/v1";
 
+/// Domain separator for canonical [`ObligationExprSexp`] theorem expression digests.
+pub const OBLIGATION_EXPR_SEXP_DIGEST_DOMAIN: &str = "noble-obligation-expr-sexp/v1";
+
 /// Maximum S-expression nesting depth accepted by [`UntrustedObligationSexp::parse_canonical_sexp`].
 pub const MAX_SEXP_DEPTH: usize = 64;
 
@@ -893,6 +896,17 @@ fn validate_clause(clause: &ObligationClauseSexp) -> Result<(), SexpError> {
     }
 }
 
+/// Canonical digest over the exact typed theorem expression carried by an obligation clause.
+pub fn compute_obligation_expr_blake3(expr: &ObligationExprSexp) -> [u8; 32] {
+    let mut canonical = String::new();
+    write_expr_sexp(&mut canonical, expr);
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(OBLIGATION_EXPR_SEXP_DIGEST_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(canonical.as_bytes());
+    *hasher.finalize().as_bytes()
+}
+
 fn validate_obligation_consistency(ob: &BoundObligationSexp) -> Result<(), SexpError> {
     let BoundObligationSexp {
         version: _,
@@ -966,11 +980,22 @@ fn validate_obligation_consistency(ob: &BoundObligationSexp) -> Result<(), SexpE
                     ));
                 }
             }
-            ObligationClauseSexp::TheoremTarget { ast_blake3, expr: _ } => {
+            ObligationClauseSexp::TheoremTarget { ast_blake3, expr } => {
                 if ast_blake3 != &target_theorem_ast_blake3 {
                     return Err(SexpError::new(
                         E_SEXP_CLAUSE_MISMATCH,
                         "`theorem-target` ast_blake3 does not match manifest `theorem-ast`",
+                    ));
+                }
+                let actual_expr_blake3 = compute_obligation_expr_blake3(expr);
+                if &actual_expr_blake3 != ast_blake3 {
+                    return Err(SexpError::new(
+                        E_SEXP_CLAUSE_MISMATCH,
+                        format!(
+                            "`theorem-target` expr digest `{}` does not match ast_blake3 `{}`",
+                            encode_hex(&actual_expr_blake3),
+                            encode_hex(ast_blake3)
+                        ),
                     ));
                 }
             }
@@ -1978,6 +2003,14 @@ mod tests {
     }
 
     fn build_signed_fixture() -> SignedManifestFixture {
+        build_signed_fixture_with_target(compute_obligation_expr_blake3(
+            &ObligationExprSexp::Bool(true),
+        ))
+    }
+
+    fn build_signed_fixture_with_target(
+        target_theorem_ast_blake3: [u8; 32],
+    ) -> SignedManifestFixture {
         let imp_a = derive_test_sw_import_id(
             "fn child_a(buf.u8 %a, buf.u8 %b, %c: i64, %d: i64) -> i64 {\n  ret %c\n}\n",
         );
@@ -1990,7 +2023,6 @@ mod tests {
         let contract_id = hash_label(b"noble-contract/v1:test-contract");
         let abi_id = hash_label(b"noble-abi/v1:test-abi");
         let semantics_closure_blake3 = hash_label(b"noble-semantics-closure/v1:test");
-        let target_theorem_ast_blake3 = hash_label(b"noble-theorem-ast/v1:test");
         let max_stack_bytes = 1536u64;
         let max_unverified_rx_bytes = 0u64;
         let hardening_policy = HardeningPolicy::strict_all();
@@ -2282,7 +2314,26 @@ mod tests {
 
     #[test]
     fn bound_obligation_sexp_roundtrip_deterministic_digest_and_fail_closed_negatives() {
-        let fx = build_signed_fixture();
+        let expr_ast = ObligationExprSexp::And(vec![
+            ObligationExprSexp::Eq {
+                lhs: Box::new(ObligationExprSexp::App {
+                    head: "validateRALinked".to_string(),
+                    args: vec![
+                        ObligationExprSexp::Hash(hash_label(b"elf-text-artifact/v1")),
+                        ObligationExprSexp::BVar(0),
+                    ],
+                }),
+                rhs: Box::new(ObligationExprSexp::Bool(true)),
+            },
+            ObligationExprSexp::Le {
+                lhs: Box::new(ObligationExprSexp::App {
+                    head: "peakStackBytes".to_string(),
+                    args: vec![ObligationExprSexp::BVar(0)],
+                }),
+                rhs: Box::new(ObligationExprSexp::Nat(1536)),
+            },
+        ]);
+        let fx = build_signed_fixture_with_target(compute_obligation_expr_blake3(&expr_ast));
         let verified = verify_spec_profile_manifest(&fx.manifest, &fx.pubkey, &fx.resolved_imports)
             .expect("valid manifest");
         let artifact = hash_label(b"elf-text-artifact/v1");
@@ -2304,25 +2355,7 @@ mod tests {
                 },
                 ObligationClauseSexp::TheoremTarget {
                     ast_blake3: thm_ast,
-                    expr: ObligationExprSexp::And(vec![
-                        ObligationExprSexp::Eq {
-                            lhs: Box::new(ObligationExprSexp::App {
-                                head: "validateRALinked".to_string(),
-                                args: vec![
-                                    ObligationExprSexp::Hash(artifact),
-                                    ObligationExprSexp::BVar(0),
-                                ],
-                            }),
-                            rhs: Box::new(ObligationExprSexp::Bool(true)),
-                        },
-                        ObligationExprSexp::Le {
-                            lhs: Box::new(ObligationExprSexp::App {
-                                head: "peakStackBytes".to_string(),
-                                args: vec![ObligationExprSexp::BVar(0)],
-                            }),
-                            rhs: Box::new(ObligationExprSexp::Nat(1536)),
-                        },
-                    ]),
+                    expr: expr_ast.clone(),
                 },
             ],
         )
@@ -2598,24 +2631,45 @@ mod tests {
             .code,
             E_SEXP_CLAUSE_MISMATCH
         );
+        assert_eq!(
+            BoundObligationSexp::from_verified_manifest(
+                &verified,
+                artifact,
+                vec![ObligationClauseSexp::TheoremTarget {
+                    ast_blake3: thm_ast,
+                    expr: ObligationExprSexp::Bool(false),
+                }],
+            )
+            .unwrap_err()
+            .code,
+            E_SEXP_CLAUSE_MISMATCH
+        );
 
         // P2-2a: Exact max-depth expression round-trips cleanly; depth + 1 fails E_SEXP_DEPTH_EXCEEDED
         let mut expr_max = ObligationExprSexp::Nat(7);
         for _ in 0..(MAX_SEXP_DEPTH - SEXP_EXPR_BASE_DEPTH) {
             expr_max = ObligationExprSexp::And(vec![expr_max]);
         }
+        let fx_depth = build_signed_fixture_with_target(compute_obligation_expr_blake3(&expr_max));
+        let verified_depth = verify_spec_profile_manifest(
+            &fx_depth.manifest,
+            &fx_depth.pubkey,
+            &fx_depth.resolved_imports,
+        )
+        .expect("valid depth manifest");
+        let thm_ast_depth = *verified_depth.target_theorem_ast_blake3();
         let max_depth_ob = BoundObligationSexp::from_verified_manifest(
-            &verified,
+            &verified_depth,
             artifact,
             vec![ObligationClauseSexp::TheoremTarget {
-                ast_blake3: thm_ast,
+                ast_blake3: thm_ast_depth,
                 expr: expr_max.clone(),
             }],
         )
         .expect("exact max-depth expression MUST construct");
         let reparsed_max = BoundObligationSexp::parse_and_verify_against_manifest(
             &max_depth_ob.to_canonical_sexp(),
-            &verified,
+            &verified_depth,
         )
         .expect("exact max-depth expression MUST round-trip cleanly");
         assert_eq!(reparsed_max, max_depth_ob);
@@ -2623,10 +2677,10 @@ mod tests {
         let too_deep = ObligationExprSexp::And(vec![expr_max]);
         assert_eq!(
             BoundObligationSexp::from_verified_manifest(
-                &verified,
+                &verified_depth,
                 artifact,
                 vec![ObligationClauseSexp::TheoremTarget {
-                    ast_blake3: thm_ast,
+                    ast_blake3: thm_ast_depth,
                     expr: too_deep,
                 }],
             )
@@ -2656,10 +2710,10 @@ mod tests {
         };
         assert_eq!(
             BoundObligationSexp::from_verified_manifest(
-                &verified,
+                &verified_depth,
                 artifact,
                 vec![ObligationClauseSexp::TheoremTarget {
-                    ast_blake3: thm_ast,
+                    ast_blake3: thm_ast_depth,
                     expr: too_many_args,
                 }],
             )

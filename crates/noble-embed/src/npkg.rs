@@ -966,7 +966,7 @@ pub struct VerifiedNpkgSymbolBinding {
     name: String,
     exec_offset: u32,
     size_bytes: u32,
-    stack_bound_bytes: u32,
+    stack_bound_bytes: Option<u32>,
     isa: String,
     text_blake3: String,
     declared_verification_tier: Option<String>,
@@ -987,7 +987,7 @@ impl VerifiedNpkgSymbolBinding {
         self.size_bytes
     }
 
-    pub const fn stack_bound_bytes(&self) -> u32 {
+    pub const fn stack_bound_bytes(&self) -> Option<u32> {
         self.stack_bound_bytes
     }
 
@@ -1029,7 +1029,7 @@ pub struct VerifiedNpkgIsaSlice {
     exec_blake3: String,
     exec_offset: u64,
     size_bytes: u64,
-    stack_bound_bytes: u32,
+    stack_bound_bytes: Option<u32>,
     /// Producer-declared tier copied from package metadata. Self-declared, never evidence;
     /// absent metadata stays absent instead of defaulting to a proof tier.
     declared_verification_tier: Option<String>,
@@ -1076,7 +1076,7 @@ impl VerifiedNpkgIsaSlice {
         self.size_bytes
     }
 
-    pub const fn stack_bound_bytes(&self) -> u32 {
+    pub const fn stack_bound_bytes(&self) -> Option<u32> {
         self.stack_bound_bytes
     }
 
@@ -2330,7 +2330,7 @@ fn build_verified_symbol_bindings(
             name: s.name.clone(),
             exec_offset: s.offset,
             size_bytes: s.size,
-            stack_bound_bytes: s.stack_bound,
+            stack_bound_bytes: Some(s.stack_bound),
             isa: s.isa.clone(),
             text_blake3,
             declared_verification_tier: declared.and_then(|d| d.verification_tier.clone()),
@@ -2678,7 +2678,7 @@ fn verify_fat_slices_embed(
             exec_blake3: encode_hex(&expected_exec_arr),
             exec_offset: *exec_offset,
             size_bytes: *size_bytes,
-            stack_bound_bytes: *stack_bound_bytes,
+            stack_bound_bytes: Some(*stack_bound_bytes),
             declared_verification_tier: verification_tier.clone(),
             span_coverage: span_coverage,
             symbols: verified_syms,
@@ -2710,6 +2710,21 @@ fn verify_fat_slices_embed(
 
     verify_zero_gaps(exec_text, &mut exec_regions)?;
     verify_zero_gaps(payload, &mut pay_regions)?;
+    let max_slice_stack = out_slices
+        .iter()
+        .filter_map(|s| s.stack_bound_bytes)
+        .max()
+        .unwrap_or(0);
+    if let Some(declared_max) = metadata.max_stack_bound_bytes {
+        if declared_max < max_slice_stack {
+            return Err(EmbedError::new(
+                "E_EMBED_NPKG_SYMBOL_FORGED",
+                format!(
+                    "fat metadata.max_stack_bound_bytes {declared_max} is below slice stack bound {max_slice_stack}"
+                ),
+            ));
+        }
+    }
     Ok(out_slices)
 }
 
@@ -2974,11 +2989,17 @@ fn verify_boundary_envelope_approval(
         && inputs.contract_id == header.contract_id
         && inputs.abi_id == header.abi_id
         && inputs.so_blake3 == header.artifact_blake3;
-    let stack_bound_matches = inputs.static_stack_bound_bytes == u64::from(slice.stack_bound_bytes)
+    let Some(slice_stack) = slice.stack_bound_bytes else {
+        return Err(EmbedError::new(
+            "E_EMBED_LMS_BINDING_MISMATCH",
+            "LMS-authenticated slice is missing its stack bound",
+        ));
+    };
+    let stack_bound_matches = inputs.static_stack_bound_bytes == u64::from(slice_stack)
         && slice
             .symbols
             .iter()
-            .all(|sym| sym.stack_bound_bytes <= slice.stack_bound_bytes);
+            .all(|sym| sym.stack_bound_bytes.is_some_and(|sb| sb <= slice_stack));
     if !identities_match
         || !stack_bound_matches
         || !signed_text_matches(exec_text, slice, &inputs.symbol_text_blake3)?
@@ -3257,9 +3278,24 @@ pub fn load_verified_npkg(
         }
         let verified_syms =
             build_verified_symbol_bindings(exec_text_slice, &flat_syms, &metadata.symbols)?;
+        let max_flat_stack = flat_syms
+            .iter()
+            .map(|s| s.stack_bound)
+            .max()
+            .unwrap_or(0);
+        if let Some(declared_max) = metadata.max_stack_bound_bytes {
+            if declared_max < max_flat_stack {
+                return Err(EmbedError::new(
+                    "E_EMBED_NPKG_SYMBOL_FORGED",
+                    format!(
+                        "metadata.max_stack_bound_bytes {declared_max} is below max symbol stack bound {max_flat_stack}"
+                    ),
+                ));
+            }
+        }
         let max_stack = metadata
             .max_stack_bound_bytes
-            .unwrap_or_else(|| flat_syms.iter().map(|s| s.stack_bound).max().unwrap_or(0));
+            .unwrap_or(max_flat_stack);
         vec![VerifiedNpkgIsaSlice {
             isa_profile: profile,
             target_arch: profile.target_arch(),
@@ -3270,7 +3306,7 @@ pub fn load_verified_npkg(
             exec_blake3: encode_hex(&exec_text_blake3),
             exec_offset: 0,
             size_bytes: exec_text_len,
-            stack_bound_bytes: max_stack,
+            stack_bound_bytes: Some(max_stack),
             declared_verification_tier: metadata.verification_tier.clone(),
             span_coverage: Some(coverage),
             symbols: verified_syms,
@@ -3404,11 +3440,21 @@ pub fn load_verified_npkg(
 
     // Under KeylessPinnedSpec, ONLY the selected host slice's symbol bytes were authenticated;
     // never expose unpinned non-selected slices via `available_slices()` / `select_host_slice()`.
-    let (final_slices, final_selected_idx) = if keyless_policy_parts(auth).is_some() {
+    let (mut final_slices, final_selected_idx) = if keyless_policy_parts(auth).is_some() {
         (vec![available_slices[selected_slice_index].clone()], 0usize)
     } else {
         (available_slices, selected_slice_index)
     };
+    // Keyless pins authenticate symbol bytes and offsets only; stack bounds are
+    // package-declared metadata and are never exposed as verified properties.
+    if keyless_policy_parts(auth).is_some() {
+        for slice in &mut final_slices {
+            slice.stack_bound_bytes = None;
+            for sym in &mut slice.symbols {
+                sym.stack_bound_bytes = None;
+            }
+        }
+    }
     let unverified_text_bytes = final_slices
         .iter()
         .filter_map(|slice| slice.span_coverage.as_ref())

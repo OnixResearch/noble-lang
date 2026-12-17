@@ -35,7 +35,7 @@
 //!      equalities, non-empty callee-list companion proof, inner hash binding, and non-vacuity.
 //!    - Replays across all 3 independent kernels (`nanoda_bin` strict 8 MiB stack +
 //!      `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`) and revalidates the minted
-//!      `ReleaseReceipt` against `ReleasePolicy::pinned_435()`.
+//!      `ReleaseReceipt` against `ReleasePolicy::pinned_435_legacy_compat()`.
 //!    - Negative controls prove 1-byte tamper in the embedded callee bytes and 1-hex-char mismatch
 //!      in the callee BLAKE3 hash both fail closed!
 
@@ -2024,13 +2024,13 @@ fn live_option_b_non_empty_hash_bound_linked_callee_proof_and_negative_controls(
         receipt.con_ron_declarations_checked()
     );
 
-    // Revalidate minted ReleaseReceipt via UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435()).
+    // Revalidate minted ReleaseReceipt via UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat()).
     let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
     let untrusted: UntrustedReceipt =
         serde_json::from_str(&receipt_json).expect("deserialize UntrustedReceipt");
     let expected_claim_id = decode_hex32(receipt.claim_id());
     let revalidated = untrusted
-        .revalidate_against(&ReleasePolicy::pinned_435(), linked_blake3, expected_claim_id)
+        .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), linked_blake3, expected_claim_id)
         .expect("revalidating minted linked Option B ReleaseReceipt MUST succeed");
     assert_eq!(revalidated.receipt_blake3(), receipt.receipt_blake3());
 

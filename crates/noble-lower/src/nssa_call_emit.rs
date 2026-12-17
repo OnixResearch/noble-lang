@@ -32,6 +32,31 @@ use noble_ssa::nssa_call_ir::{
 };
 use noble_ssa::pcc_ssa::{bytes_to_hex, hash_pcc_text_bytes};
 
+fn scalar_call_slot_not_written(slot: usize, stmt: &ScalarCallStmt) -> bool {
+    match stmt {
+        ScalarCallStmt::Nop => true,
+        ScalarCallStmt::SetConst { dst, .. }
+        | ScalarCallStmt::Copy { dst, .. }
+        | ScalarCallStmt::BinOp { dst, .. }
+        | ScalarCallStmt::Load { dst, .. }
+        | ScalarCallStmt::Call { dst, .. } => *dst != slot,
+        ScalarCallStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => {
+            scalar_call_slot_not_written(slot, then_body)
+                && scalar_call_slot_not_written(slot, else_body)
+        }
+        ScalarCallStmt::ForLoop { iter_slot, body, .. } => {
+            *iter_slot != slot && scalar_call_slot_not_written(slot, body)
+        }
+        ScalarCallStmt::Pair(a, b) => {
+            scalar_call_slot_not_written(slot, a) && scalar_call_slot_not_written(slot, b)
+        }
+    }
+}
+
 /// Exact byte length of the canonical System V prologue (`push rbx; sub rsp, frame; store args 0..3`).
 pub const PROLOGUE_LEN: usize = 40;
 
@@ -374,10 +399,15 @@ fn emit_stmt(
             iter_slot,
             body,
         } => {
-            if iter_slot == count_slot {
+            if iter_slot == count_slot
+                || !scalar_call_slot_not_written(*count_slot, body)
+                || !scalar_call_slot_not_written(*iter_slot, body)
+            {
                 return Err(CallError::new(
                     "E_CALL_EMIT",
-                    format!("forLoop iterSlot ({iter_slot}) must not equal countSlot"),
+                    format!(
+                        "forLoop requires distinct unwritten countSlot ({count_slot}) and iterSlot ({iter_slot})"
+                    ),
                 ));
             }
             let loop_start = asm.new_label();

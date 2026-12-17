@@ -636,7 +636,7 @@ fn live_wave21_reflective_cert_option_b_bench_and_cache_reuse() {
             let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("parse receipt");
             let reval = untrusted_r
                 .revalidate_against(
-                    &ReleasePolicy::pinned_435(),
+                    &ReleasePolicy::pinned_435_legacy_compat(),
                     artifact_blake3,
                     decode_hex32(receipt_public.claim_id()),
                 )

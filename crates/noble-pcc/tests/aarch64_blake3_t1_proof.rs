@@ -26,7 +26,7 @@
 //!    `nanoda_bin` (strict 8 MiB stack), `con-ron --verified --jobs=1`, and
 //!    `leanchecker-paranoid --fresh --from-export`.
 //! 5. Mints and revalidates an SP 800-208 LMS-bound `ReleaseReceipt` under
-//!    `ReleasePolicy::pinned_435()`.
+//!    `ReleasePolicy::pinned_435_legacy_compat()`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -747,7 +747,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     .expect("live triple-kernel Option B replay of Aarch64Blake3ByteProof MUST pass");
     let replay_ms = t_replay.elapsed().as_millis();
 
-    // 5. Mint & revalidate SP 800-208 LMS-bound ReleaseReceipt under ReleasePolicy::pinned_435().
+    // 5. Mint & revalidate SP 800-208 LMS-bound ReleaseReceipt under ReleasePolicy::pinned_435_legacy_compat().
     let signer = TestLmsSigner::from_seed([0xA6u8; 16], [0x64u8; 32]);
     let pubkey = signer.public_key();
     let manifest_untrusted = sign_manifest(
@@ -782,7 +782,7 @@ fn live_aarch64_blake3_t1_native_bytes_triple_kernel_option_b_proof() {
     let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("deserialize receipt");
     let revalidated = untrusted_r
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             artifact_blake3,
             decode_hex32(receipt.claim_id()),
         )

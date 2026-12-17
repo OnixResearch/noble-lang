@@ -287,19 +287,30 @@ pub fn git_ls_files(root: &Path, pathspecs: &[&str]) -> Result<Vec<String>, Stri
 
 /// Recursively collect regular files under `dir` (does not follow symlinks).
 pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    if !dir.exists() {
-        return Ok(());
+    let meta = fs::symlink_metadata(dir)
+        .map_err(|e| format!("required directory {} is missing/unreadable: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!(
+            "required path {} must be a real non-symlink directory",
+            dir.display()
+        ));
     }
-    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+    let mut entries: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(dir)
         .map_err(|e| format!("read_dir {} failed: {e}", dir.display()))?
-        .filter_map(|res| res.ok().map(|e| e.path()))
-        .collect();
+    {
+        let entry = entry.map_err(|e| format!("read_dir {} entry failed: {e}", dir.display()))?;
+        entries.push(entry.path());
+    }
     entries.sort();
     for path in entries {
         let meta = fs::symlink_metadata(&path)
             .map_err(|e| format!("symlink_metadata {} failed: {e}", path.display()))?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(format!(
+                "symlink encountered under required scan directory: {}",
+                path.display()
+            ));
         }
         if meta.is_dir() {
             walk_files(&path, out)?;
@@ -308,6 +319,205 @@ pub fn walk_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_lean_ident_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '!')
+}
+
+/// Lexer-aware Lean 4 comment stripper.
+///
+/// Handles nested `/- ... -/` block comments, `-- ...` line comments, ordinary
+/// and raw (`r"..."`, `r#"..."#`) string literals, interpolated strings
+/// (`s!"...{expr}..."`) with recursive code scanning inside `{...}`, character
+/// literals, and `«...»` guillemet identifiers. String/char/identifier contents
+/// are preserved (never used to mask executable code); comments are removed
+/// (or replaced by newlines when `preserve_newlines` is true).
+pub fn strip_lean_comments(src: &str, preserve_newlines: bool) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let _ = scan_lean_code(&chars, 0, &mut out, preserve_newlines, false, 0);
+    out
+}
+
+fn scan_lean_code(
+    chars: &[char],
+    mut i: usize,
+    out: &mut String,
+    preserve_newlines: bool,
+    stop_at_rbrace: bool,
+    depth: usize,
+) -> usize {
+    if depth > 256 {
+        // Fail closed: stop stripping comments so hidden tokens remain visible.
+        while i < chars.len() {
+            out.push(chars[i]);
+            i += 1;
+        }
+        return i;
+    }
+    let mut brace_depth = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if stop_at_rbrace && c == '}' {
+            if brace_depth == 0 {
+                return i;
+            }
+            brace_depth -= 1;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if stop_at_rbrace && c == '{' {
+            brace_depth += 1;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        // Nested block comment.
+        if c == '/' && chars.get(i + 1) == Some(&'-') {
+            let mut level = 1usize;
+            i += 2;
+            while i < chars.len() && level > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'-') {
+                    level += 1;
+                    i += 2;
+                } else if chars[i] == '-' && chars.get(i + 1) == Some(&'/') {
+                    level -= 1;
+                    i += 2;
+                } else {
+                    if preserve_newlines && chars[i] == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Line comment.
+        if c == '-' && chars.get(i + 1) == Some(&'-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Raw string literal: r"..." or r#"..."# (not inside an identifier).
+        if c == 'r' && (i == 0 || !is_lean_ident_char(chars[i - 1])) {
+            let mut j = i + 1;
+            let mut hashes = 0usize;
+            while j < chars.len() && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < chars.len() && chars[j] == '"' {
+                for ch in &chars[i..=j] {
+                    out.push(*ch);
+                }
+                j += 1;
+                while j < chars.len() {
+                    let ch = chars[j];
+                    out.push(ch);
+                    if ch == '"' {
+                        let mut matched = 0usize;
+                        while matched < hashes
+                            && j + 1 + matched < chars.len()
+                            && chars[j + 1 + matched] == '#'
+                        {
+                            matched += 1;
+                        }
+                        if matched == hashes {
+                            for k in 1..=matched {
+                                out.push(chars[j + k]);
+                            }
+                            j += matched + 1;
+                            break;
+                        }
+                    }
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        // Guillemet identifier: preserve contents verbatim (no comment syntax inside).
+        if c == '«' {
+            out.push(c);
+            i += 1;
+            while i < chars.len() {
+                out.push(chars[i]);
+                if chars[i] == '»' {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // String literal (ordinary or interpolated `ident!"..."`).
+        if c == '"' {
+            let interpolated = i >= 2
+                && chars[i - 1] == '!'
+                && is_lean_ident_char(chars[i - 2]);
+            out.push('"');
+            i += 1;
+            while i < chars.len() {
+                let ch = chars[i];
+                if ch == '\\' {
+                    out.push(ch);
+                    i += 1;
+                    if i < chars.len() {
+                        out.push(chars[i]);
+                        i += 1;
+                    }
+                    continue;
+                }
+                if ch == '"' {
+                    out.push(ch);
+                    i += 1;
+                    break;
+                }
+                if interpolated && ch == '{' {
+                    out.push(ch);
+                    i += 1;
+                    i = scan_lean_code(chars, i, out, preserve_newlines, true, depth + 1);
+                    if i < chars.len() && chars[i] == '}' {
+                        out.push('}');
+                        i += 1;
+                    }
+                    continue;
+                }
+                out.push(ch);
+                i += 1;
+            }
+            continue;
+        }
+        // Character literal (avoid consuming identifier trailing apostrophes).
+        if c == '\'' && (i == 0 || !is_lean_ident_char(chars[i - 1])) {
+            let mut j = i + 1;
+            if j < chars.len() && chars[j] == '\\' {
+                j += 1;
+                let mut steps = 0usize;
+                while j < chars.len() && chars[j] != '\n' && chars[j] != '\'' && steps < 8 {
+                    j += 1;
+                    steps += 1;
+                }
+                if j < chars.len() && chars[j] == '\'' {
+                    j += 1;
+                    out.extend(&chars[i..j]);
+                    i = j;
+                    continue;
+                }
+            } else if j + 1 < chars.len() && chars[j] != '\n' && chars[j] != '\'' && chars[j + 1] == '\'' {
+                out.extend(&chars[i..=i + 2]);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    i
 }
 
 #[cfg(test)]
@@ -324,5 +534,44 @@ mod tests {
             sha256_hex(b"abc"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
+    }
+
+    #[test]
+    fn lean_comment_stripper_is_lexer_aware_and_fail_closed() {
+        // String-literal fake comment delimiters MUST NOT hide a real `sorry`.
+        let bypass = "def s1 : String := \"/-\"\ntheorem bad : False := by sorry\ndef s2 : String := \"-/\"\n";
+        let cleaned = strip_lean_comments(bypass, true);
+        assert!(cleaned.contains("sorry"), "hidden sorry exposed: {cleaned:?}");
+
+        // Real nested block comment is fully removed, preserving following code.
+        let nested = "/- outer /- inner -/ still -/ theorem ok : True := trivial\n";
+        let cleaned = strip_lean_comments(nested, true);
+        assert!(!cleaned.contains("outer"));
+        assert!(cleaned.contains("theorem ok"));
+
+        // Line comments and char-literal hyphens do not swallow following code.
+        let line_comment = "def c := '-' -- sorry\n theorem ok : True := trivial\n";
+        let cleaned = strip_lean_comments(line_comment, false);
+        assert!(!cleaned.contains("sorry"));
+        assert!(cleaned.contains("theorem ok"));
+
+        // Raw strings and interpolated strings are preserved verbatim; code inside
+        // interpolation still has its comments stripped.
+        let raw = "def r := r#\"/- not a comment -/\"#\ntheorem ok : True := trivial\n";
+        let cleaned = strip_lean_comments(raw, true);
+        assert!(cleaned.contains("/- not a comment -/"));
+        assert!(cleaned.contains("theorem ok"));
+
+        let interp = "def s := s!\"x /- not comment -/ { foo -- c\n bar }\"\n";
+        let cleaned = strip_lean_comments(interp, true);
+        assert!(cleaned.contains("/- not comment -/"));
+        assert!(cleaned.contains("bar"));
+        assert!(!cleaned.contains("-- c"));
+
+        // Guillemet identifier content is not comment syntax.
+        let guillemet = "def «a/-b» := 1\ntheorem ok : True := trivial\n";
+        let cleaned = strip_lean_comments(guillemet, true);
+        assert!(cleaned.contains("«a/-b»"));
+        assert!(cleaned.contains("theorem ok"));
     }
 }

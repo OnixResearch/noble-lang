@@ -812,7 +812,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     let untrusted_r: UntrustedReceipt = serde_json::from_str(&rjson).expect("parse receipt");
     let reval = untrusted_r
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             http1_b3,
             decode_hex32(receipt_public.claim_id()),
         )
@@ -851,7 +851,7 @@ fn live_wave23_reflective_parse_byte_proof_option_b_and_zen5_parity() {
     let dns_untrusted_r: UntrustedReceipt = serde_json::from_str(&dns_rjson).expect("parse DNS receipt");
     let dns_reval = dns_untrusted_r
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             dns_b3,
             decode_hex32(dns_receipt.claim_id()),
         )

@@ -23,6 +23,8 @@ import {
   RoomClusterPeer,
   TILE_RENDER_LIMITS,
   computeAlphaNormalizedBlake3,
+  generatePeerEndpointId,
+  signPeerEnvelope,
   validateTileRequestParams,
 } from './noble-wasm-unikernel/join/tab-mesh.mjs';
 
@@ -253,13 +255,31 @@ describe('noble-lang.org WASM Studio static site build', () => {
     });
     const sent = [];
     peer._sendAll = (body) => sent.push(body);
+    const senderIdentity = generatePeerEndpointId(new Uint8Array([7, 6, 5, 4]));
+    const signed = (body) => signPeerEnvelope(senderIdentity, { roomId: 'sec-test', ts: 1, ...body });
 
-    // 1. Self-consistent forged attacker source + attacker BLAKE3 MUST be rejected fail-closed
+    // 0. Unsigned / spoofed envelopes MUST be rejected before any dispatch.
     await peer._handleEnvelope(
       {
         type: 'TILE_REQ',
         roomId: 'sec-test',
         from: 'a'.repeat(64),
+        to: peer.identity.endpointId,
+        jobId: 'unsigned-1',
+        tileIdx: 0,
+        x0Q16: 0, y0Q16: 0, dxQ16: 1, dyQ16: 1,
+        tileW: 8, tileH: 8, maxIter: 10,
+        mandelbrotSource: mandelbrotSrc,
+        mandelbrotBlake3: pinnedHash,
+      },
+      'ws',
+    );
+    expect(sent.length).toBe(0);
+
+    // 1. Self-consistent forged attacker source + attacker BLAKE3 MUST be rejected fail-closed
+    await peer._handleEnvelope(
+      signed({
+        type: 'TILE_REQ',
         to: peer.identity.endpointId,
         jobId: 'forged-1',
         tileIdx: 0,
@@ -272,7 +292,7 @@ describe('noble-lang.org WASM Studio static site build', () => {
         maxIter: 40,
         mandelbrotSource: attackerSrc,
         mandelbrotBlake3: attackerHash,
-      },
+      }),
       'ws',
     );
     expect(sent.length).toBe(1);
@@ -281,10 +301,8 @@ describe('noble-lang.org WASM Studio static site build', () => {
 
     // 2. Oversized tileW / maxIter MUST be rejected fail-closed
     await peer._handleEnvelope(
-      {
+      signed({
         type: 'TILE_REQ',
-        roomId: 'sec-test',
-        from: 'a'.repeat(64),
         to: peer.identity.endpointId,
         jobId: 'oversize-1',
         tileIdx: 1,
@@ -297,17 +315,15 @@ describe('noble-lang.org WASM Studio static site build', () => {
         maxIter: 80,
         mandelbrotSource: mandelbrotSrc,
         mandelbrotBlake3: pinnedHash,
-      },
+      }),
       'ws',
     );
     expect(String(sent[1].error)).toContain('E_TILE_BOUNDS_EXCEEDED');
 
     // 3. Matching pinned hash with poisoned msg.mandelbrotSource MUST ignore remote source & run local pinned kernel
     await peer._handleEnvelope(
-      {
+      signed({
         type: 'TILE_REQ',
-        roomId: 'sec-test',
-        from: 'a'.repeat(64),
         to: peer.identity.endpointId,
         jobId: 'pinned-1',
         tileIdx: 2,
@@ -320,7 +336,7 @@ describe('noble-lang.org WASM Studio static site build', () => {
         maxIter: 20,
         mandelbrotSource: attackerSrc,
         mandelbrotBlake3: pinnedHash,
-      },
+      }),
       'ws',
     );
     expect(sent[2].error).toBeUndefined();
@@ -398,6 +414,29 @@ fn test_buf_wrap(buf %b, %idx: i64) -> i64 {
     const { instance: i4 } = await WebAssembly.instantiate(c4.wasmBytes, { env: { memory: mem4 } });
     expect(i4.exports.test_buf_wrap(0, 0n)).toBe(0x7777n);
     expect(() => i4.exports.test_buf_wrap(0, 0x20000000n)).toThrow();
+
+    // 5. Negative slice.view offset/length clamps to safe empty {off=0,len=0} (no trap,
+    //    non-negative len, all load/store no-ops) rather than returning -1 or trapping.
+    const negSliceSrc = `
+fn test_slice_neg(buf.u8 %b, %off: i64, %len: i64) -> i64 {
+  %s = slice.view.u8 %b, %off, %len
+  %n = slice.len.u8 %s
+  %v = slice.load.u8 %s, 0
+  slice.store.u8 %s, 0, 7
+  %m = buf.load.u8 %b, 0
+  %r = i64.add %n, %v
+  %q = i64.add %r, %m
+  ret %q
+}
+`;
+    const c5 = compileNssaToWasm(negSliceSrc);
+    expect(WebAssembly.validate(c5.wasmBytes)).toBe(true);
+    const mem5 = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem5.buffer)[0] = 9;
+    const { instance: i5 } = await WebAssembly.instantiate(c5.wasmBytes, { env: { memory: mem5 } });
+    expect(i5.exports.test_slice_neg(0, 0n, -1n)).toBe(9n);
+    expect(i5.exports.test_slice_neg(0, -1n, 4n)).toBe(9n);
+    expect(i5.exports.test_slice_neg(0, -1n, -4n)).toBe(9n);
   });
 
   test('[R2-P2-23] rejects multi-accumulator iterate and enforces 5th-byte ULEB128 + EOF guards', () => {

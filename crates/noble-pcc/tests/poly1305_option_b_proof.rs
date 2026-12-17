@@ -1806,7 +1806,7 @@ fn live_poly1305_certify_option_b_facade_boundary_ledger_and_negative_controls()
     let expected_claim_id = decode_hex32_exact(receipt.claim_id());
     let validated = untrusted_receipt
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             binding.artifact_blake3,
             expected_claim_id,
         )
@@ -1819,7 +1819,7 @@ fn live_poly1305_certify_option_b_facade_boundary_ledger_and_negative_controls()
     tampered_receipt.export_blake3 = encode_hex(&[0xEEu8; 32]);
     let tamper_err = tampered_receipt
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             binding.artifact_blake3,
             expected_claim_id,
         )

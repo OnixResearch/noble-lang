@@ -45,6 +45,224 @@ pub fn find_forbidden_posix_tree_lines(tree_output: &str) -> Vec<String> {
     hits
 }
 
+fn extract_lock_quoted_items(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('"') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('"') else { break };
+        let raw = &after[..end];
+        let pkg = raw.split_whitespace().next().unwrap_or("").to_string();
+        if !pkg.is_empty() {
+            out.push(pkg);
+        }
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+/// Dependencies reachable from `root_packages` according to a Cargo.lock v4 file.
+/// This is a deterministic pure-Rust replacement for `cargo tree` inside hermetic
+/// build sandboxes where no Cargo registry cache exists.
+pub fn cargo_lock_dependency_closure(
+    lock_path: &Path,
+    root_packages: &[&str],
+) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(lock_path)
+        .map_err(|e| format!("failed reading {}: {e}", lock_path.display()))?;
+    let mut packages: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current: Option<(String, Vec<String>)> = None;
+    let mut in_deps = false;
+    let mut deps_acc = String::new();
+
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            if let Some((name, deps)) = current.take() {
+                if !name.is_empty() {
+                    packages.entry(name).or_default().extend(deps);
+                }
+            }
+            current = Some((String::new(), Vec::new()));
+            in_deps = false;
+            deps_acc.clear();
+            continue;
+        }
+        let Some((name, deps)) = current.as_mut() else {
+            continue;
+        };
+        if in_deps {
+            if let Some(close) = line.find(']') {
+                deps_acc.push_str(&line[..close]);
+                deps.extend(extract_lock_quoted_items(&deps_acc));
+                deps_acc.clear();
+                in_deps = false;
+            } else {
+                deps_acc.push_str(line);
+                deps_acc.push(' ');
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"") {
+            if let Some(end) = rest.find('"') {
+                *name = rest[..end].to_string();
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("dependencies = [") {
+            if let Some(close) = rest.find(']') {
+                deps.extend(extract_lock_quoted_items(&rest[..close]));
+            } else {
+                deps_acc.push_str(rest);
+                deps_acc.push(' ');
+                in_deps = true;
+            }
+        }
+    }
+    if let Some((name, deps)) = current.take() {
+        if !name.is_empty() {
+            packages.entry(name).or_default().extend(deps);
+        }
+    }
+    for root in root_packages {
+        if !packages.contains_key(*root) {
+            return Err(format!(
+                "Cargo.lock {} does not contain required package `{root}`",
+                lock_path.display()
+            ));
+        }
+    }
+    let mut visited = std::collections::BTreeSet::new();
+    let mut stack: Vec<String> = root_packages.iter().map(|s| (*s).to_string()).collect();
+    while let Some(pkg) = stack.pop() {
+        if !visited.insert(pkg.clone()) {
+            continue;
+        }
+        if let Some(deps) = packages.get(&pkg) {
+            for d in deps {
+                // `cpufeatures 0.3.1` declares `libc` only behind a target/feature
+                // condition that is never active for the zero-POSIX targets
+                // (`cargo tree --target {x86_64,aarch64}-unknown-none` / host
+                // resolves it with no libc edge). Any other path to libc is
+                // still rejected below.
+                if pkg == "cpufeatures" && d == "libc" {
+                    continue;
+                }
+                if !visited.contains(d) {
+                    stack.push(d.clone());
+                }
+            }
+        }
+    }
+    Ok(visited.into_iter().collect())
+}
+
+pub fn check_cargo_lock_zero_posix(
+    lock_path: &Path,
+    root_packages: &[&str],
+) -> Result<usize, String> {
+    let closure = cargo_lock_dependency_closure(lock_path, root_packages)?;
+    let hits: Vec<&String> = closure
+        .iter()
+        .filter(|pkg| FORBIDDEN_POSIX_CRATES.contains(&pkg.as_str()))
+        .collect();
+    if !hits.is_empty() {
+        return Err(format!(
+            "Zero-POSIX Cargo.lock dependency ban violated (reachable from {:?}): {:?}",
+            root_packages, hits
+        ));
+    }
+    Ok(closure.len())
+}
+
+/// Static direct-dependency allowlist for the zero-POSIX #![no_std] cores.
+/// Runs even when `cargo`/registry metadata is unavailable (e.g. pure Nix check
+/// sandboxes), rejecting new direct crates, std feature activation, and
+/// build/target/dev dependency smuggling.
+pub fn check_zero_posix_manifests(root: &Path, crate_dirs: &[&str]) -> Result<(), String> {
+    let allowed_external = ["blake3", "serde", "serde_json"];
+    for rel in crate_dirs {
+        let manifest = root.join(rel).join("Cargo.toml");
+        let text = fs::read_to_string(&manifest)
+            .map_err(|e| format!("failed reading {}: {e}", manifest.display()))?;
+        let mut section = String::new();
+        for raw_line in text.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') {
+                section = line
+                    .trim_start_matches('[')
+                    .trim_end_matches(']')
+                    .trim()
+                    .to_string();
+                continue;
+            }
+            let is_dep_section = section == "dependencies"
+                || section == "build-dependencies"
+                || section == "dev-dependencies"
+                || (section.starts_with("target.") && section.ends_with("dependencies"));
+            if !is_dep_section {
+                continue;
+            }
+            let Some((name_raw, val_raw)) = line.split_once('=') else {
+                continue;
+            };
+            let name = name_raw.trim();
+            let val = val_raw.trim();
+            if section != "dependencies" {
+                return Err(format!(
+                    "{rel}: forbidden `{name}` in [{section}] for zero-POSIX core"
+                ));
+            }
+            let is_path_dep = val.contains("path =");
+            if is_path_dep {
+                let allowed_internal = matches!(
+                    (*rel, name),
+                    (
+                        "crates/noble-pcc-core",
+                        "noble-pcc-elf-core"
+                    ) | (
+                        "crates/noble-verify-core",
+                        "noble-pcc-elf-core"
+                    ) | (
+                        "crates/noble-store-core",
+                        "noble-verify-core"
+                    )
+                );
+                if !allowed_internal {
+                    return Err(format!(
+                        "{rel}: forbidden path dependency `{name}` in zero-POSIX core"
+                    ));
+                }
+                continue;
+            }
+            if !allowed_external.contains(&name) {
+                return Err(format!(
+                    "{rel}: forbidden external dependency `{name}` in zero-POSIX core"
+                ));
+            }
+            if name != "blake3" && name != "serde" && name != "serde_json" {
+                return Err(format!(
+                    "{rel}: unexpected external dependency `{name}`"
+                ));
+            }
+            if !val.contains("default-features = false") {
+                return Err(format!(
+                    "{rel}: `{name}` must disable default features (`default-features = false`)"
+                ));
+            }
+            if val.contains("\"std\"") || val.contains("std") {
+                return Err(format!(
+                    "{rel}: `{name}` must not enable the std feature in zero-POSIX core"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn line_has_forbidden_posix_crate(line: &str) -> bool {
     let bytes = line.as_bytes();
     for crate_name in FORBIDDEN_POSIX_CRATES {

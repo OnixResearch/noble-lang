@@ -2502,13 +2502,13 @@ fn gate4_live_sandboxed_certify_linked_option_b_rfc1071_and_tamper_controls() {
     assert_eq!(receipt.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
     assert!(receipt.con_ron_declarations_checked() > 1000);
 
-    // Revalidate minted ReleaseReceipt via UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435())
+    // Revalidate minted ReleaseReceipt via UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat())
     let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
     let untrusted: UntrustedReceipt =
         serde_json::from_str(&receipt_json).expect("deserialize UntrustedReceipt");
     let claim_id = decode_hex_32(receipt.claim_id());
     let revalidated = untrusted
-        .revalidate_against(&ReleasePolicy::pinned_435(), graph.linked_image_blake3(), claim_id)
+        .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), graph.linked_image_blake3(), claim_id)
         .expect("revalidating minted linked Option B ReleaseReceipt MUST pass");
     assert_eq!(revalidated.receipt_blake3(), receipt.receipt_blake3());
 

@@ -29,6 +29,7 @@ pub const NPKG_PINNED_SPEC_MANIFEST_SCHEMA_V1: &str = "noble-pinned-spec-manifes
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct PinnedSymbol {
     spec_id: Option<[u8; 32]>,
+    stmt_blake3: Option<[u8; 32]>,
     artifact_blake3: [u8; 32],
     exec_offset: u32,
 }
@@ -49,6 +50,10 @@ enum WitnessPin {
 }
 
 impl PinnedSpecPolicy {
+    pub(super) fn stmt_pin(&self, symbol: &str) -> Option<[u8; 32]> {
+        self.symbols.get(symbol).and_then(|s| s.stmt_blake3)
+    }
+
     pub(super) fn check_policy(
         &self, abi: &[u8; 32], contract: &[u8; 32], has_witness: bool,
     ) -> Result<(), WitnessCheckError> {
@@ -95,6 +100,7 @@ struct UntrustedPinnedSpecManifest {
 #[serde(deny_unknown_fields)]
 struct UntrustedPinnedSymbol {
     spec_id: Option<String>,
+    stmt_blake3: Option<String>,
     artifact_blake3: String,
     exec_offset: u32,
 }
@@ -169,12 +175,22 @@ pub fn parse_pinned_spec_manifest_json(raw_json: &str) -> Result<PinnedSpecPolic
         if sym.trim().is_empty() || sym != sym.trim() || sym.len() > NPKG_SYM_NAME_MAX {
             return Err(werr("E_NPKG_PINNED_SPEC_INVALID", format!("invalid symbol name `{sym}` in pinned spec manifest")));
         }
-        let UntrustedPinnedSymbol { spec_id, artifact_blake3, exec_offset } = entry;
+        let UntrustedPinnedSymbol { spec_id, stmt_blake3, artifact_blake3, exec_offset } = entry;
         if spec_id.is_some() != matches!(witness, WitnessPin::Receipts(_)) {
             return Err(werr("E_NPKG_PINNED_SPEC_INVALID", "spec_id presence disagrees with witness policy"));
         }
+        let stmt_blake3 = stmt_blake3
+            .map(|s| decode_strict_hex_32(&s, "pinned_spec_manifest.symbols.stmt_blake3"))
+            .transpose()?;
+        if stmt_blake3.is_some() && spec_id.is_none() {
+            return Err(werr(
+                "E_NPKG_PINNED_SPEC_INVALID",
+                "stmt_blake3 pin requires a spec_id witness pin",
+            ));
+        }
         let pin = PinnedSymbol {
             spec_id: spec_id.map(|s| decode_strict_hex_32(&s, "pinned_spec_manifest.symbols.spec_id")).transpose()?,
+            stmt_blake3,
             artifact_blake3: decode_strict_hex_32(
                 &artifact_blake3,
                 "pinned_spec_manifest.symbols.artifact_blake3",
@@ -222,6 +238,7 @@ pub(super) fn verify_pinned_artifacts(
         };
         let PinnedSymbol {
             spec_id: _,
+            stmt_blake3: _,
             ref artifact_blake3,
             exec_offset,
         } = *pin;

@@ -612,10 +612,15 @@ fn emit_sw_stmt(
             iter_slot,
             body,
         } => {
-            if iter_slot == count_slot {
+            if iter_slot == count_slot
+                || !crate::store_world_regalloc::sw_slot_not_written(*count_slot, body)
+                || !crate::store_world_regalloc::sw_slot_not_written(*iter_slot, body)
+            {
                 return Err(CallError::new(
                     "E_STORE_WORLD_EMIT",
-                    format!("forLoop iterSlot ({iter_slot}) must not equal countSlot"),
+                    format!(
+                        "forLoop requires distinct unwritten countSlot ({count_slot}) and iterSlot ({iter_slot})"
+                    ),
                 ));
             }
             let loop_start = asm.new_label();

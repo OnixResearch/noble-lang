@@ -2199,24 +2199,50 @@ pub fn run_check_cli(args: &CheckCliArgs) -> Result<(Value, bool), String> {
 /// Hard upper bound on LSP `Content-Length` (16 MiB) enforced before allocation to prevent OOM DoS.
 pub const MAX_LSP_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
 const MAX_LSP_HEADER_LINES: usize = 64;
+const MAX_LSP_HEADER_LINE_BYTES: usize = 16 * 1024;
 
 pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> Result<Option<Value>, String> {
     let mut content_length: Option<usize> = None;
     let mut saw_any_header = false;
     let mut header_lines = 0usize;
-    let mut line = String::new();
-
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("failed reading LSP header: {e}"))?;
-        if n == 0 {
+        let mut raw = Vec::new();
+        let mut hit_newline = false;
+        loop {
+            let buf = reader
+                .fill_buf()
+                .map_err(|e| format!("failed reading LSP header: {e}"))?;
+            if buf.is_empty() {
+                break;
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                if raw.len().saturating_add(pos).saturating_add(1) > MAX_LSP_HEADER_LINE_BYTES {
+                    return Err(format!(
+                        "E_LSP_HEADER_LINE_LIMIT: header line exceeds maximum {MAX_LSP_HEADER_LINE_BYTES} bytes"
+                    ));
+                }
+                raw.extend_from_slice(&buf[..=pos]);
+                reader.consume(pos + 1);
+                hit_newline = true;
+                break;
+            }
+            if raw.len().saturating_add(buf.len()) > MAX_LSP_HEADER_LINE_BYTES {
+                return Err(format!(
+                    "E_LSP_HEADER_LINE_LIMIT: header line exceeds maximum {MAX_LSP_HEADER_LINE_BYTES} bytes"
+                ));
+            }
+            let len = buf.len();
+            raw.extend_from_slice(buf);
+            reader.consume(len);
+        }
+        if raw.is_empty() && !hit_newline {
             if !saw_any_header {
                 return Ok(None);
             }
             return Err("unexpected EOF while reading LSP headers".to_string());
         }
+        let line = String::from_utf8(raw)
+            .map_err(|e| format!("invalid UTF-8 LSP header line: {e}"))?;
         let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
         if trimmed.is_empty() {
             if saw_any_header {

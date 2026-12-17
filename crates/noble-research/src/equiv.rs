@@ -161,9 +161,10 @@ fn verify_f64_matches_hex_bits(label: &str, val: f64, hex: &str) -> Result<(), S
     }
     let val_bits = canonical_f64_bits(val);
     let canon_exact_bits = canonical_f64_bits(exact_val);
-    // Allow <= 2 ULP for JSON decimal parser rounding while rejecting any material tamper.
+    // The hex field is part of the certificate digest; the JSON f64 must be bit-identical
+    // (after canonicalizing -0.0) so consumers cannot observe a value different from the hash.
     if (val.is_sign_negative() != exact_val.is_sign_negative() && val != 0.0)
-        || val_bits.abs_diff(canon_exact_bits) > 2
+        || val_bits != canon_exact_bits
     {
         return Err(format!(
             "{label} tampered: json={val:e} ({val_bits:016x}) vs hex={exact_val:e} ({hex})"
@@ -184,11 +185,17 @@ impl F32ErrorCertificate {
             self.max_output_magnitude,
             &self.max_output_magnitude_f64_hex,
         )?;
+        if self.max_output_magnitude < 0.0 {
+            return Err("E_NEGATIVE_CERT_BOUND: max_output_magnitude must be non-negative".to_string());
+        }
         verify_f64_matches_hex_bits(
             "max_abs_rounding_error",
             self.max_abs_rounding_error,
             &self.max_abs_rounding_error_f64_hex,
         )?;
+        if self.max_abs_rounding_error < 0.0 {
+            return Err("E_NEGATIVE_CERT_BOUND: max_abs_rounding_error must be non-negative".to_string());
+        }
         let canon_bounds = canonicalize_f32_input_bounds(&self.input_bounds)?;
         if canon_bounds != self.input_bounds {
             return Err("non-canonical input_bounds in f32 error certificate".to_string());

@@ -2428,6 +2428,7 @@ impl LiveStats {
                 let loop_start = self.pos;
                 self.pos += 1;
                 if let Some(plan) = ctx.simd_loops.get(&this_ord) {
+                    self.active_loop_touched.push(BTreeSet::new());
                     let static_safe = match *plan {
                         SimdLoopPlan::Xor32 {
                             dst_slot,
@@ -2522,26 +2523,26 @@ impl LiveStats {
                             )
                         }
                     };
+                    self.touch(*iter_slot, loop_start, w.saturating_mul(4));
+                    touch_use(self, *count_slot, loop_start);
                     if !static_safe {
-                        self.active_loop_touched.push(BTreeSet::new());
-                        self.touch(*iter_slot, loop_start, w);
-                        touch_use(self, *count_slot, loop_start);
                         self.scan(body, depth + 1, ctx, loop_ord);
-                        let loop_end = self.pos;
-                        self.pos += 1;
-                        let touched = self.active_loop_touched.pop().unwrap_or_default();
-                        let (upward_exposed, _, _) = compute_uevar_mustdef(body);
-                        self.loops.push(LoopLivenessRecord {
-                            loop_start,
-                            loop_end,
-                            iter_slot: *iter_slot,
-                            count_slot: *count_slot,
-                            touched,
-                            upward_exposed,
-                        });
-                    } else {
-                        self.pos += 1;
                     }
+                    let loop_end = self.pos;
+                    self.pos += 1;
+                    let (upward_exposed, _, _) = compute_uevar_mustdef(body);
+                    for slot in &upward_exposed {
+                        self.touch(*slot, loop_start, w);
+                    }
+                    let touched = self.active_loop_touched.pop().unwrap_or_default();
+                    self.loops.push(LoopLivenessRecord {
+                        loop_start,
+                        loop_end,
+                        iter_slot: *iter_slot,
+                        count_slot: *count_slot,
+                        touched,
+                        upward_exposed,
+                    });
                 } else {
                     self.active_loop_touched.push(BTreeSet::new());
                     self.touch(*iter_slot, loop_start, w.saturating_mul(4));
@@ -4701,10 +4702,15 @@ impl<'a> SuperoptEmitter<'a> {
                 iter_slot,
                 body,
             } => {
-                if iter_slot == count_slot {
+                if iter_slot == count_slot
+                    || !crate::store_world_regalloc::sw_slot_not_written(*count_slot, body)
+                    || !crate::store_world_regalloc::sw_slot_not_written(*iter_slot, body)
+                {
                     return Err(CallError::new(
                         "E_SUPEROPT_LOOP_ALIAS",
-                        format!("forLoop iter_slot ({iter_slot}) must not equal count_slot"),
+                        format!(
+                            "forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
+                        ),
                     ));
                 }
                 let ord = self.loop_ord;

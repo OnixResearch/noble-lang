@@ -166,7 +166,7 @@ fn builds_and_audits_nos7_crypto_cow_smp_pure_noble_os_pvh_elf() {
     let verified_total =
         img.verified_kernel_bytes.len() + nf.len() + br.len() + auth.len() + pol.len() + smp.len();
     assert_eq!(verified_total, EXPECTED_NOS7_VERIFIED_BYTES);
-    assert_eq!(verified_total, 62_988);
+    assert_eq!(verified_total, 62_858);
     assert_eq!(img.callees.len() + 1, 13);
     assert!(img.boot_rx_self_verify_enabled);
     assert!(img.crypto_mesh_auth_enabled);
@@ -264,7 +264,7 @@ fn builds_and_audits_nos10_16kernel_pure_noble_os_pvh_elf() {
         + merkle.len()
         + gossip.len();
     assert_eq!(verified_total, EXPECTED_NOS10_VERIFIED_BYTES);
-    assert_eq!(verified_total, 75_205);
+    assert_eq!(verified_total, 75_075);
     assert_eq!(img.callees.len() + 1, 16);
     assert!(img.boot_rx_self_verify_enabled);
     assert!(img.smp_sched_enabled);
@@ -381,7 +381,7 @@ fn builds_and_audits_r5_hw_live_nvme_gpu_irq_pvh_elf() {
     let verified_total =
         img.verified_kernel_bytes.len() + auth.len() + nvme.len() + gpu.len();
     assert_eq!(verified_total, EXPECTED_R5_HW_VERIFIED_BYTES);
-    assert_eq!(verified_total, 52_782);
+    assert_eq!(verified_total, 52_652);
     assert_eq!(img.callees.len() + 1, 11);
     assert!(img.boot_rx_self_verify_enabled);
     assert!(img.nvme_driver_enabled);
@@ -1762,20 +1762,20 @@ fn os_bridge_lap_roundtrips_all_8_trampolines_byte_identical() {
         (
             "nos7",
             &img_nos7.trampoline_bytes,
-            "28eb507e5b3859cda8bc6ae90038519a82d0b854db9ffa4ffd2d97500a304d3e",
-            "14e02cadba783023b55672a349bcb3535ffd90d25130d7b954e6c3768187d412",
+            "73dbcf216f8ea9ce048de07c4b1d4e3f2d408faaf5e4705a36b97f7ac4bc8d59",
+            "996e41721d1a59f9dbcd122557ac4b84f39877424e01428c25e4db6fb471197e",
         ),
         (
             "nos10",
             &img_nos10.trampoline_bytes,
             "0c32c897f80a0f03e22edd4c75e233e8ff710639b206d0f813b3a1a9a5f095c0",
-            "cee55fbed24e195b930ce7e48afdc419fd024e8a1a8509b886ff10063a252277",
+            "8f0f82df11725dcca9a473b199064fdaf942ecbed99b867aca250495819fd902",
         ),
         (
             "r5_hw",
             &img_r5hw.trampoline_bytes,
             "da7db8cfa04825ac8ed03ab790283826aa38ce8fa73282e0a9b9c9b3bf7ca8c4",
-            "a8af80cd6bb824f78cf5fabb7c1c031972db068698029b6a7d5bf37880000243",
+            "9b3116f4a116af742c5919cebed4e4941fed8c0fa6c3480376c4f4878008dd12",
         ),
         (
             "uefi",
@@ -1806,7 +1806,6 @@ fn os_bridge_lap_roundtrips_all_8_trampolines_byte_identical() {
         &img_comp.elf_blake3,
         &img_r5c.elf_blake3,
     ];
-
     let mut total_decoded = 0usize;
     for ((name, bytes, exp_tb3, exp_eb3), actual_eb3) in golden.iter().zip(elf_b3s.iter()) {
         assert_eq!(

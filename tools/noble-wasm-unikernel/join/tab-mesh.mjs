@@ -63,6 +63,363 @@ export const CONT_ERRORS = Object.freeze({
   TABLE_FULL: -65n,
 });
 
+// -----------------------------------------------------------------------------
+// Self-contained Ed25519 (RFC 8032) + SHA-512 for authenticated mesh envelopes.
+// Browsers/Bun/Node expose ancient synchronous JS only; every peer binds its
+// endpointId to BLAKE3(publicKey) and signs every wire envelope.
+// -----------------------------------------------------------------------------
+const ED_MASK64 = (1n << 64n) - 1n;
+const ED_P = (1n << 255n) - 19n;
+const ED_L = (1n << 252n) + 27742317777372353535851937790883648493n;
+const ED_D = 37095705934669439343138083508754565189542113879843219016388785533085940283555n;
+const ED_BX = 15112221349535400772501151409588531511454012693041857206046113283949847762202n;
+const ED_BY = 46316835694926478169428394003475163141307993866256225615783033603165251855960n;
+const ED_SQRT_M1 = (() => {
+  let result = 1n;
+  let base = 2n;
+  let exp = (ED_P - 1n) / 4n;
+  while (exp > 0n) {
+    if (exp & 1n) result = (result * base) % ED_P;
+    base = (base * base) % ED_P;
+    exp >>= 1n;
+  }
+  return result;
+})();
+
+function edMod(x, mod = ED_P) {
+  const r = x % mod;
+  return r < 0n ? r + mod : r;
+}
+
+function edPow(base, exp, mod = ED_P) {
+  let result = 1n;
+  let b = edMod(base, mod);
+  let e = exp;
+  while (e > 0n) {
+    if (e & 1n) result = (result * b) % mod;
+    b = (b * b) % mod;
+    e >>= 1n;
+  }
+  return result;
+}
+
+function edInv(a, mod = ED_P) {
+  return edPow(edMod(a, mod), mod - 2n, mod);
+}
+
+function edIroot(n, k) {
+  if (n < 2n) return n;
+  const bits = n.toString(2).length;
+  let x = 1n << BigInt(Math.ceil(bits / Number(k)) + 1);
+  while (true) {
+    const denom = x ** (k - 1n);
+    const y = ((k - 1n) * x + n / denom) / k;
+    if (y >= x) break;
+    x = y;
+  }
+  while ((x + 1n) ** k <= n) x += 1n;
+  while (x ** k > n) x -= 1n;
+  return x;
+}
+
+function edFirstPrimes(count) {
+  const primes = [];
+  for (let n = 2; primes.length < count; n++) {
+    let prime = true;
+    for (const p of primes) {
+      if (p * p > n) break;
+      if (n % p === 0) {
+        prime = false;
+        break;
+      }
+    }
+    if (prime) primes.push(n);
+  }
+  return primes;
+}
+
+let ED_SHA512_K = null;
+let ED_SHA512_H = null;
+
+function edSha512Constants() {
+  if (ED_SHA512_K && ED_SHA512_H) return;
+  const primes = edFirstPrimes(80);
+  ED_SHA512_K = primes.map((p) => {
+    const n = BigInt(p);
+    const scaled = edIroot(n << 192n, 3n);
+    const integerPart = edIroot(n, 3n);
+    return scaled - (integerPart << 64n);
+  });
+  ED_SHA512_H = primes.slice(0, 8).map((p) => {
+    const n = BigInt(p);
+    const scaled = edIroot(n << 128n, 2n);
+    const integerPart = edIroot(n, 2n);
+    return scaled - (integerPart << 64n);
+  });
+}
+
+function edRotr64(x, n) {
+  return ((x >> n) | (x << (64n - n))) & ED_MASK64;
+}
+
+function edSha512(input) {
+  edSha512Constants();
+  const msg = input instanceof Uint8Array ? input : new Uint8Array(input);
+  const bitLen = BigInt(msg.length) * 8n;
+  const totalLen = Math.ceil((msg.length + 17) / 128) * 128;
+  const buf = new Uint8Array(totalLen);
+  buf.set(msg);
+  buf[msg.length] = 0x80;
+  for (let i = 0; i < 16; i++) {
+    buf[totalLen - 16 + i] = Number((bitLen >> BigInt(8 * (15 - i))) & 0xffn);
+  }
+  const state = ED_SHA512_H.slice();
+  const W = new Array(80);
+  for (let off = 0; off < totalLen; off += 128) {
+    for (let i = 0; i < 16; i++) {
+      let v = 0n;
+      for (let j = 0; j < 8; j++) v = (v << 8n) | BigInt(buf[off + i * 8 + j]);
+      W[i] = v;
+    }
+    for (let i = 16; i < 80; i++) {
+      const w15 = W[i - 15];
+      const w2 = W[i - 2];
+      const s0 = edRotr64(w15, 1n) ^ edRotr64(w15, 8n) ^ (w15 >> 7n);
+      const s1 = edRotr64(w2, 19n) ^ edRotr64(w2, 61n) ^ (w2 >> 6n);
+      W[i] = (W[i - 16] + s0 + W[i - 7] + s1) & ED_MASK64;
+    }
+    let [a, b, c, d, e, f, g, h] = state;
+    for (let i = 0; i < 80; i++) {
+      const S1 = edRotr64(e, 14n) ^ edRotr64(e, 18n) ^ edRotr64(e, 41n);
+      const ch = (e & f) ^ ((e ^ ED_MASK64) & g);
+      const t1 = (h + S1 + ch + ED_SHA512_K[i] + W[i]) & ED_MASK64;
+      const S0 = edRotr64(a, 28n) ^ edRotr64(a, 34n) ^ edRotr64(a, 39n);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) & ED_MASK64;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + t1) & ED_MASK64;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) & ED_MASK64;
+    }
+    state[0] = (state[0] + a) & ED_MASK64;
+    state[1] = (state[1] + b) & ED_MASK64;
+    state[2] = (state[2] + c) & ED_MASK64;
+    state[3] = (state[3] + d) & ED_MASK64;
+    state[4] = (state[4] + e) & ED_MASK64;
+    state[5] = (state[5] + f) & ED_MASK64;
+    state[6] = (state[6] + g) & ED_MASK64;
+    state[7] = (state[7] + h) & ED_MASK64;
+  }
+  const out = new Uint8Array(64);
+  for (let i = 0; i < 8; i++) {
+    for (let j = 0; j < 8; j++) {
+      out[i * 8 + j] = Number((state[i] >> BigInt(8 * (7 - j))) & 0xffn);
+    }
+  }
+  return out;
+}
+
+function edLeBytes(value, length) {
+  const out = new Uint8Array(length);
+  let x = value;
+  for (let i = 0; i < length; i++) {
+    out[i] = Number(x & 0xffn);
+    x >>= 8n;
+  }
+  return out;
+}
+
+function edBytesToBigLE(bytes) {
+  let v = 0n;
+  for (let i = bytes.length - 1; i >= 0; i--) {
+    v = (v << 8n) | BigInt(bytes[i]);
+  }
+  return v;
+}
+
+function edConcat(...arrays) {
+  const total = arrays.reduce((sum, a) => sum + a.length, 0);
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const a of arrays) {
+    out.set(a, off);
+    off += a.length;
+  }
+  return out;
+}
+
+const ED_G = {
+  X: ED_BX,
+  Y: ED_BY,
+  Z: 1n,
+  T: edMod(ED_BX * ED_BY),
+};
+
+function edPointAdd(p, q) {
+  const A = edMod((p.Y - p.X) * (q.Y - q.X));
+  const B = edMod((p.Y + p.X) * (q.Y + q.X));
+  const C = edMod(p.T * 2n * ED_D * q.T);
+  const D = edMod(p.Z * 2n * q.Z);
+  const E = edMod(B - A);
+  const F = edMod(D - C);
+  const G = edMod(D + C);
+  const H = edMod(B + A);
+  return {
+    X: edMod(E * F),
+    Y: edMod(G * H),
+    T: edMod(E * H),
+    Z: edMod(F * G),
+  };
+}
+
+function edScalarMult(point, scalar) {
+  let result = { X: 0n, Y: 1n, Z: 1n, T: 0n };
+  let addend = point;
+  let e = scalar;
+  while (e > 0n) {
+    if (e & 1n) result = edPointAdd(result, addend);
+    addend = edPointAdd(addend, addend);
+    e >>= 1n;
+  }
+  return result;
+}
+
+function edEncodePoint(point) {
+  const zInv = edInv(point.Z);
+  const x = edMod(point.X * zInv);
+  const y = edMod(point.Y * zInv);
+  const out = edLeBytes(y, 32);
+  if (x & 1n) out[31] |= 0x80;
+  return out;
+}
+
+function edDecodePoint(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length !== 32) return null;
+  const copy = new Uint8Array(bytes);
+  const signBit = (copy[31] >> 7) & 1;
+  copy[31] &= 0x7f;
+  const y = edBytesToBigLE(copy);
+  if (y >= ED_P) return null;
+  const y2 = edMod(y * y);
+  const u = edMod(y2 - 1n);
+  const v = edMod(ED_D * y2 + 1n);
+  const v3 = edMod(edMod(v * v) * v);
+  const v7 = edMod(edMod(v3 * v3) * v);
+  let x = edMod(edMod(u * v3) * edPow(edMod(u * v7), (ED_P - 5n) / 8n));
+  let vx2 = edMod(v * x * x);
+  if (vx2 !== u) {
+    x = edMod(x * ED_SQRT_M1);
+    vx2 = edMod(v * x * x);
+    if (vx2 !== u) return null;
+  }
+  if (x === 0n && signBit === 1) return null;
+  if (Number(x & 1n) !== signBit) x = edMod(-x);
+  return { X: x, Y: y, Z: 1n, T: edMod(x * y) };
+}
+
+function edPointEqual(a, b) {
+  return (
+    edMod(a.X * b.Z - b.X * a.Z) === 0n &&
+    edMod(a.Y * b.Z - b.Y * a.Z) === 0n
+  );
+}
+
+function edExpandSeed(seed) {
+  if (!(seed instanceof Uint8Array) || seed.length !== 32) {
+    throw new Error('E_ED25519_BAD_SEED');
+  }
+  const h = edSha512(seed);
+  const scalarBytes = h.slice(0, 32);
+  scalarBytes[0] &= 248;
+  scalarBytes[31] &= 127;
+  scalarBytes[31] |= 64;
+  return {
+    scalar: edBytesToBigLE(scalarBytes),
+    prefix: h.slice(32),
+  };
+}
+
+function edPublicFromSeed(seed) {
+  const { scalar } = edExpandSeed(seed);
+  return edEncodePoint(edScalarMult(ED_G, scalar));
+}
+
+function edSign(seed, messageBytes) {
+  const { scalar, prefix } = edExpandSeed(seed);
+  const pub = edEncodePoint(edScalarMult(ED_G, scalar));
+  const r = edMod(edBytesToBigLE(edSha512(edConcat(prefix, messageBytes))), ED_L);
+  const R = edEncodePoint(edScalarMult(ED_G, r));
+  const k = edMod(edBytesToBigLE(edSha512(edConcat(R, pub, messageBytes))), ED_L);
+  const S = edMod(r + k * scalar, ED_L);
+  return edConcat(R, edLeBytes(S, 32));
+}
+
+function edVerify(pubBytes, messageBytes, sigBytes) {
+  if (pubBytes.length !== 32 || sigBytes.length !== 64) return false;
+  const R = sigBytes.slice(0, 32);
+  const S = edBytesToBigLE(sigBytes.slice(32, 64));
+  if (S >= ED_L) return false;
+  const A = edDecodePoint(pubBytes);
+  const RPoint = edDecodePoint(R);
+  if (!A || !RPoint) return false;
+  const k = edMod(edBytesToBigLE(edSha512(edConcat(R, pubBytes, messageBytes))), ED_L);
+  const lhs = edScalarMult(ED_G, S);
+  const rhs = edPointAdd(RPoint, edScalarMult(A, k));
+  return edPointEqual(lhs, rhs);
+}
+
+export function canonicalJson(value) {
+  if (value === null) return 'null';
+  const t = typeof value;
+  if (t === 'number' || t === 'boolean' || t === 'string') return JSON.stringify(value);
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => (v === undefined ? 'null' : canonicalJson(v))).join(',')}]`;
+  }
+  if (t === 'object') {
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined)
+      .sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  throw new Error(`E_CANONICAL_JSON_UNSUPPORTED: ${t}`);
+}
+
+export function signPeerEnvelope(identity, envelope) {
+  if (!identity || typeof identity.signHex !== 'function' || typeof identity.pubKeyHex !== 'string') {
+    throw new Error('E_PEER_IDENTITY_INVALID');
+  }
+  const unsigned = { ...envelope };
+  delete unsigned.sig;
+  unsigned.from = identity.endpointId;
+  unsigned.pubKey = identity.pubKeyHex;
+  const signature = identity.signHex(canonicalJson(unsigned));
+  return { ...unsigned, sig: signature };
+}
+
+export function verifyPeerEnvelope(envelope) {
+  if (!envelope || typeof envelope !== 'object') return false;
+  if (typeof envelope.from !== 'string' || !/^[0-9a-f]{64}$/.test(envelope.from)) return false;
+  if (typeof envelope.pubKey !== 'string' || !/^[0-9a-f]{64}$/.test(envelope.pubKey)) return false;
+  if (typeof envelope.sig !== 'string' || !/^[0-9a-f]{128}$/.test(envelope.sig)) return false;
+  let pubBytes;
+  let sigBytes;
+  try {
+    pubBytes = hexToBytes(envelope.pubKey);
+    sigBytes = hexToBytes(envelope.sig);
+  } catch {
+    return false;
+  }
+  if (blake3Hex(pubBytes) !== envelope.from) return false;
+  const unsigned = { ...envelope };
+  delete unsigned.sig;
+  const message = new TextEncoder().encode(canonicalJson(unsigned));
+  return edVerify(pubBytes, message, sigBytes);
+}
+
 export function hexToBytes(hex) {
   const clean = String(hex || '').trim().toLowerCase();
   if (!/^[0-9a-f]+$/.test(clean) || clean.length % 2 !== 0) {
@@ -89,13 +446,22 @@ export function generatePeerEndpointId(seedBytes = null) {
       }
     }
   }
-  const pubKeyHex = bytesToHex(raw);
-  const endpointId = blake3Hex(raw);
-  return {
+  const seed = raw.length === 32 ? raw.slice() : blake3Bytes(raw);
+  const pubRaw = edPublicFromSeed(seed);
+  const pubKeyHex = bytesToHex(pubRaw);
+  const endpointId = blake3Hex(pubRaw);
+  const identity = {
     endpointId,
     shortId: endpointId.slice(0, 12),
     pubKeyHex,
   };
+  Object.defineProperty(identity, 'seedBytes', { value: seed, enumerable: false });
+  Object.defineProperty(identity, 'signHex', {
+    value: (message) =>
+      bytesToHex(edSign(seed, new TextEncoder().encode(String(message)))),
+    enumerable: false,
+  });
+  return identity;
 }
 
 /**
@@ -448,22 +814,20 @@ export class TabMeshPeer {
 
   _broadcast(body) {
     if (!this.channel) return;
-    this.channel.postMessage({
+    this.channel.postMessage(signPeerEnvelope(this.identity, {
       ...body,
-      from: this.identity.endpointId,
       shortId: this.identity.shortId,
       ts: Date.now(),
-    });
+    }));
   }
 
   _sendRelay(body) {
     if (!this.ws || this.ws.readyState !== 1) return;
-    this.ws.send(JSON.stringify({
+    this.ws.send(JSON.stringify(signPeerEnvelope(this.identity, {
       ...body,
-      from: this.identity.endpointId,
       shortId: this.identity.shortId,
       ts: Date.now(),
-    }));
+    })));
   }
 
   _prunePeers() {
@@ -482,6 +846,10 @@ export class TabMeshPeer {
 
   _handleEnvelope(msg, transport) {
     if (!msg || typeof msg !== 'object') return;
+    if (!verifyPeerEnvelope(msg)) {
+      this.onEvent({ type: 'PEER_ENVELOPE_REJECTED', reason: 'E_PEER_AUTH_INVALID', transport });
+      return;
+    }
     if (msg.from === this.identity.endpointId) return;
 
     if (msg.from) {
@@ -1426,13 +1794,12 @@ export class RoomClusterPeer {
   }
 
   _wrap(body) {
-    return {
+    return signPeerEnvelope(this.identity, {
       ...body,
       roomId: this.roomId,
-      from: this.identity.endpointId,
       shortId: this.identity.shortId,
       ts: Date.now(),
-    };
+    });
   }
 
   _sendTab(body) {
@@ -1526,6 +1893,10 @@ export class RoomClusterPeer {
 
   async _handleEnvelope(msg, transport) {
     if (!msg || typeof msg !== 'object') return;
+    if (!verifyPeerEnvelope(msg)) {
+      this.onEvent({ type: 'PEER_ENVELOPE_REJECTED', reason: 'E_PEER_AUTH_INVALID', transport });
+      return;
+    }
     if (msg.from === this.identity.endpointId) return;
     if (msg.roomId && msg.roomId !== this.roomId) return;
 

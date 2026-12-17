@@ -301,6 +301,8 @@ pub fn run_verify_lms_envelope(args: &VerifyLmsEnvelopeArgs) -> Result<serde_jso
                 "status": "verified", "verified": true, "kind": kind.as_str(),
                 "live_replayed": verified.is_live_replayed(),
                 "offline_non_live_authentication": verified.is_offline_non_live_authentication(),
+                "verification_depth": verified.verification_depth().as_str(),
+                "statement_authority": verified.statement_authority().map(|a| a.as_str()),
                 "all_expected_pins_supplied": pinned_fields.len() == pins.len(),
                 "pinned_fields": pinned_fields, "receipt_signature": verified,
             }))

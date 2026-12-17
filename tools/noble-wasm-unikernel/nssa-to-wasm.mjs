@@ -541,14 +541,71 @@ class NssaParser {
           this.expect(',');
           const len = this.parseOperand(env);
 
+          // Match canonical nssa_module slice.view semantics: if either offset or length
+          // is negative, clamp the whole view to safe {offset=0, length=0} instead of
+          // trapping at view creation or returning a negative slice.len.
+          const zeroImm = { kind: 'imm', val: 0n };
+          const offKnownNonNeg = off.kind === 'imm' && off.val >= 0n;
+          const lenKnownNonNeg = len.kind === 'imm' && len.val >= 0n;
+          let safeOff = off;
+          let safeLen = len;
+          if (!offKnownNonNeg || !lenKnownNonNeg) {
+            const offNegId = this.allocTemp('i64', 'slice_off_neg');
+            const lenNegId = this.allocTemp('i64', 'slice_len_neg');
+            const badId = this.allocTemp('i64', 'slice_bad_view');
+            const safeOffId = this.allocTemp('i64', 'slice_safe_off');
+            const safeLenId = this.allocTemp('i64', 'slice_safe_len');
+            stmts.push({
+              kind: 'bin',
+              dst: offNegId,
+              op: 'i64.lt',
+              lhs: off,
+              rhs: zeroImm,
+            });
+            stmts.push({
+              kind: 'bin',
+              dst: lenNegId,
+              op: 'i64.lt',
+              lhs: len,
+              rhs: zeroImm,
+            });
+            stmts.push({
+              kind: 'bin',
+              dst: badId,
+              op: 'i64.or',
+              lhs: { kind: 'var', id: offNegId },
+              rhs: { kind: 'var', id: lenNegId },
+            });
+            stmts.push({
+              kind: 'ite',
+              dst: safeOffId,
+              cond: { kind: 'var', id: badId },
+              thenStmts: [],
+              thenYield: zeroImm,
+              elseStmts: [],
+              elseYield: off,
+            });
+            stmts.push({
+              kind: 'ite',
+              dst: safeLenId,
+              cond: { kind: 'var', id: badId },
+              thenStmts: [],
+              thenYield: zeroImm,
+              elseStmts: [],
+              elseYield: len,
+            });
+            safeOff = { kind: 'var', id: safeOffId };
+            safeLen = { kind: 'var', id: safeLenId };
+          }
+
           let baseOp = { kind: 'var', id: bufId, name: bufTok.text };
-          if (!(off.kind === 'imm' && off.val === 0n)) {
+          if (!(safeOff.kind === 'imm' && safeOff.val === 0n)) {
             const ptrId = this.allocTemp('i32', 'slice_ptr');
             stmts.push({
               kind: 'ptrOffset',
               dst: ptrId,
               base: baseOp,
-              off,
+              off: safeOff,
               shift: isU8 ? 0 : 3,
             });
             baseOp = { kind: 'var', id: ptrId, name: this.vars[ptrId].name };
@@ -558,7 +615,7 @@ class NssaParser {
             throw new SyntaxError(`Line ${dstTok.line}: slice binding \`${dstTok.text}\` defined more than once`);
           }
           this.defined.add(dstTok.text);
-          this.slices.set(dstTok.text, { baseOp, lenOp: len, isU8 });
+          this.slices.set(dstTok.text, { baseOp, lenOp: safeLen, isU8 });
           continue;
         }
 

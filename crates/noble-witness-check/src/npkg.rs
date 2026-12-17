@@ -962,8 +962,8 @@ fn verify_keyless_symbol_receipts(
         abi_id,
         so_blake3,
         bundle_blake3,
-        signature_kind: _,
-        lms_signature_hex: _,
+        signature_kind,
+        lms_signature_hex,
         symbols,
     } = bundle;
 
@@ -975,6 +975,12 @@ fn verify_keyless_symbol_receipts(
     }
     if symbols.is_empty() {
         return Err(werr("E_WITNESS_SYMBOL_RECEIPT_MISSING", "symbol receipt bundle has 0 entries"));
+    }
+    if signature_kind != "none" || !lms_signature_hex.is_empty() {
+        return Err(werr(
+            "E_WITNESS_SYMBOL_RECEIPT_SIGNATURE_UNSUPPORTED",
+            "keyless witness bundle must not carry ignored LMS signature fields (signature_kind must be `none` and lms_signature_hex empty)",
+        ));
     }
 
     let b_spec = decode_strict_hex_32(&spec_id, "spec_id")?;
@@ -1082,7 +1088,7 @@ fn verify_keyless_symbol_receipts(
             independent_kernel_verified,
             release_receipt_blake3,
             release_receipt,
-            lms_receipt_signature_hex: _,
+            lms_receipt_signature_hex,
             option_b_export_path,
             option_b_export,
         } = entry;
@@ -1117,6 +1123,29 @@ fn verify_keyless_symbol_receipts(
             ));
         }
         let sym_stmt_b3 = decode_strict_hex_32(&stmt_blake3, "symbol.stmt_blake3")?;
+        if lms_receipt_signature_hex.as_deref().is_some_and(|s| !s.is_empty()) {
+            return Err(werr(
+                "E_WITNESS_SYMBOL_RECEIPT_SIGNATURE_UNSUPPORTED",
+                format!("symbol `{symbol_name}` carries ignored per-symbol LMS signature in keyless mode"),
+            ));
+        }
+        let Some(pinned_stmt_b3) = pinned.stmt_pin(&symbol_name) else {
+            return Err(werr(
+                "E_NPKG_PINNED_STMT_MISSING",
+                format!(
+                    "consumer pinned-spec manifest must bind `stmt_blake3` for keyless witness symbol `{symbol_name}`"
+                ),
+            ));
+        };
+        if pinned_stmt_b3 != sym_stmt_b3 {
+            return Err(werr(
+                "E_NPKG_PINNED_STMT_MISMATCH",
+                format!(
+                    "symbol `{symbol_name}` stmt_blake3 `{stmt_blake3}` differs from consumer pin `{}`",
+                    encode_hex(&pinned_stmt_b3)
+                ),
+            ));
+        }
         let entry_art_b3 = decode_strict_hex_32(&artifact_blake3, "symbol.artifact_blake3")?;
         let claim_b3 = decode_strict_hex_32(&claim_id, "symbol.claim_id")?;
         let _ = decode_strict_hex_32(&release_receipt_blake3, "symbol.release_receipt_blake3")?;

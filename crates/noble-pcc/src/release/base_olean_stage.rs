@@ -133,8 +133,32 @@ pub struct VerifiedBaseOleanStage {
 fn deny(code: &'static str, msg: impl Into<String>) -> ReleaseDenial { ReleaseDenial::new(code, msg) }
 
 fn write_sealed_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
-    fs::write(path, bytes).map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("write `{}` failed: {e}", path.display())))?;
-    set_mode_optb(path, 0o400)
+    use std::io::Write;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("create `{}` failed: {e}", path.display())))?;
+    if let Err(e) = file.write_all(bytes) {
+        let _ = fs::remove_file(path);
+        return Err(deny("E_OPTB_BASE_STAGE_IO", format!("write `{}` failed: {e}", path.display())));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(0o400))
+            .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("seal `{}` failed: {e}", path.display())))?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        set_mode_optb(path, 0o400)
+    }
 }
 
 fn blake3_hex(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
@@ -248,9 +272,17 @@ fn try_upgrade_v1_manifest_in_place(
     };
     let Ok(json) = serde_json::to_vec_pretty(&manifest) else { return; };
     let Some(parent) = cache_dir.parent() else { return; };
-    let tmp = parent.join(format!(".manifest-v2-{}-{}.tmp", std::process::id(), PUBLISH_SEQ.fetch_add(1, Ordering::Relaxed)));
+    let Ok(meta) = fs::symlink_metadata(cache_dir) else { return; };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return;
+    }
+    let Ok(private_tmp_dir) = EphemeralPrivateDir::create_in(parent, "manifest-upgrade") else { return; };
+    let tmp = private_tmp_dir.path().join(BASE_OLEAN_MANIFEST_FILE);
     if write_sealed_file(&tmp, &json).is_err() {
-        if fs::remove_file(&tmp).is_err() {}
+        return;
+    }
+    let Ok(current) = fs::symlink_metadata(cache_dir) else { return; };
+    if current.file_type().is_symlink() || !current.is_dir() {
         return;
     }
     if set_mode_optb(cache_dir, 0o700).is_ok() {
@@ -783,6 +815,7 @@ mod tests {
         set_mode_optb(&olean_path, 0o600).expect("unlock olean");
         let mut bytes = fs::read(&olean_path).expect("read v2 olean");
         bytes[0] ^= 0x01;
+        fs::remove_file(&olean_path).expect("remove old tamper target");
         write_sealed_file(&olean_path, &bytes).expect("rewrite tampered v2 olean");
         set_mode_optb(&cache_dir, 0o500).expect("reseal dir");
         let err = VerifiedBaseOleanStage::load_verified_from_dir(

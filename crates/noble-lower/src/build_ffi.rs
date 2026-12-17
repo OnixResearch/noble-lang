@@ -1175,13 +1175,16 @@ pub fn render_python_wrapper(
     let mut out = format!(
         concat!(
             "\"\"\"Auto-generated zero-copy Python ctypes FFI wrapper by `noble-gpu-lower build-ffi`.\n\n",
-            "Schema: {schema} (tamper-evident integrity receipt)\n",
+            "Schema: {schema} (informational receipt metadata only; NOT fail-closed in Python)\n",
             "Library: lib{lib_name}.so\n",
             "Integrity Receipt BLAKE3: {cert_b3}\n",
             "ELF Exec-Sections BLAKE3: {exec_b3}\n",
             "Alpha-Normalized BLAKE3: {alpha_b3}\n",
             "Affine Disjointness Proof: {lean_thm}\n",
             "Alive2 v21.0 Self-Refinement: {alive2} (scope={alive2_scope})\n",
+            "WARNING: This Python wrapper calls ctypes.CDLL directly and does NOT verify the\n",
+            "library bytes or CERT_BLAKE3 before loading. For fail-closed loading, use the\n",
+            "generated C header's noble_dlopen_verified() gate or an external pinned verifier.\n",
             "\"\"\"\n",
             "from __future__ import annotations\n\n",
             "import ctypes\n",

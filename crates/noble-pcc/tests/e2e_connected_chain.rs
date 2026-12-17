@@ -1471,13 +1471,13 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
     assert_eq!(receipt.nanoda_stack_size_bytes(), RELEASE_NANODA_STACK_BYTES);
     assert!(receipt.con_ron_declarations_checked() > 1000);
 
-    // Revalidate receipt via ReleasePolicy::pinned_435()
+    // Revalidate receipt via ReleasePolicy::pinned_435_legacy_compat()
     let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
     let untrusted_rcpt: UntrustedReceipt =
         serde_json::from_str(&receipt_json).expect("deserialize UntrustedReceipt");
     let claim_id = decode_hex_32(receipt.claim_id());
     let revalidated = untrusted_rcpt
-        .revalidate_against(&ReleasePolicy::pinned_435(), graph.linked_image_blake3(), claim_id)
+        .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), graph.linked_image_blake3(), claim_id)
         .expect("revalidating minted ReleaseReceipt MUST succeed");
     assert_eq!(revalidated.receipt_blake3(), receipt.receipt_blake3());
 
@@ -1631,7 +1631,7 @@ fn e2e_connected_chain_nssa_to_zen5_to_option_b_to_slot_and_controls() {
     let tampered_b3 = *blake3::hash(&tampered_img).as_bytes();
     assert!(
         untrusted_rcpt
-            .revalidate_against(&ReleasePolicy::pinned_435(), tampered_b3, claim_id)
+            .revalidate_against(&ReleasePolicy::pinned_435_legacy_compat(), tampered_b3, claim_id)
             .is_err(),
         "1-bit tampered artifact must fail UntrustedReceipt::revalidate_against"
     );

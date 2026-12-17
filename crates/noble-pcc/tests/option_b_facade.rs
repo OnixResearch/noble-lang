@@ -23,7 +23,7 @@
 //!      + triple-kernel replay (`nanoda_bin` 8 MiB + `con-ron --verified --jobs=1` +
 //!        `leanchecker-paranoid --fresh`)
 //!    - genuine `ReleaseReceipt` minted via `ReleaseChecker::certify(Subject::OptionBVerifiedExport)`
-//!    - JSON round-trip through `UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435())`
+//!    - JSON round-trip through `UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat())`
 //!      (positive pass + 1-byte tamper negative control)
 //!    - live sandbox negative controls rejecting tampered `target_theorem_ast_blake3`
 //!      (`E_RELEASE_OPTB_MANIFEST_MISMATCH`) and unpinned `X86_64StoreWorldSem` injection
@@ -1543,7 +1543,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
         Some(OptionBStatementAuthority::ConsumerGenerated)
     );
 
-    // 3. Serialize ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435())
+    // 3. Serialize ReleaseReceipt -> JSON -> UntrustedReceipt::revalidate_against(&ReleasePolicy::pinned_435_legacy_compat())
     let receipt_json = serde_json::to_string(&receipt).expect("serialize ReleaseReceipt");
     let untrusted_receipt: UntrustedReceipt =
         serde_json::from_str(&receipt_json).expect("decode UntrustedReceipt JSON");
@@ -1558,7 +1558,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     assert_eq!(err_legacy_policy.code, "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN");
     let validated = untrusted_receipt
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             binding.artifact_blake3,
             expected_claim_id,
         )
@@ -1576,7 +1576,7 @@ fn live_option_b_facade_certifies_and_revalidates_receipt() {
     tampered_receipt.export_blake3 = encode_hex(&[0xFFu8; 32]);
     let tamper_err = tampered_receipt
         .revalidate_against(
-            &ReleasePolicy::pinned_435(),
+            &ReleasePolicy::pinned_435_legacy_compat(),
             binding.artifact_blake3,
             expected_claim_id,
         )

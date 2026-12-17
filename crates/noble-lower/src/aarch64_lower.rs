@@ -1893,6 +1893,17 @@ fn lower_stmt(
             iter_slot,
             body,
         } => {
+            if iter_slot == count_slot
+                || !crate::store_world_regalloc::sw_slot_not_written(*count_slot, body)
+                || !crate::store_world_regalloc::sw_slot_not_written(*iter_slot, body)
+            {
+                return Err(Aarch64LowerError::UnsupportedStmt {
+                    op: "for_loop",
+                    detail: format!(
+                        "forLoop requires distinct unwritten count ({count_slot}) and iter ({iter_slot})"
+                    ),
+                });
+            }
             metrics.has_branch = true;
             metrics.has_loop = true;
             let head_lbl = b.fresh_label("for_head");
