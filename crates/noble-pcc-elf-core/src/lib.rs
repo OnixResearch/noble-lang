@@ -7,7 +7,10 @@ pub mod dag_scc_core;
 pub mod elf64_loader;
 pub mod extent_math;
 pub mod interval_math;
+pub mod lean_kernel_arena_core;
+pub mod lean_kernel_ind_core;
 pub mod lean_kernel_level_core;
+pub mod lean_kernel_whnf_core;
 pub mod linked_window_core;
 pub mod nld1_nfat_core;
 pub mod npkg_header_core;
@@ -1344,6 +1347,565 @@ mod tests {
         assert_eq!(
             validate_delta_dag_acyclic_with_ranks(2, &[0], &[0], &[0, 1]),
             Err(LeanKernelLevelError::DeltaDagCycle)
+        );
+    }
+
+    #[test]
+    fn lean_kernel_arena_core_hashcons_debruijn_memo_and_capacity() {
+        use crate::lean_kernel_arena_core::{
+            can_skip_abstract_fvar, can_skip_instantiate, check_arena_alloc_capacity,
+            checked_next_binder_offset, classify_instantiate_rev_bvar, compute_expr_meta,
+            is_expr_closed_for_memo, lookup_hashcons_slot, memo_key_matches_query,
+            resolve_layered_expr_slot, shift_bvar_up_for_abstract, ArenaCoreError,
+            ArenaSlotLocation, ClosedTermCacheKey, ExprMeta, ExprNodeKind, ExprShapeKey,
+            MemoCacheKind, SubstBVarAction,
+        };
+
+        // Capacity & layered slot resolution
+        assert_eq!(check_arena_alloc_capacity(10, 5, 6), Ok(15));
+        assert_eq!(
+            check_arena_alloc_capacity(10, 6, 6),
+            Err(ArenaCoreError::ArenaCapacityExceeded)
+        );
+        assert_eq!(
+            check_arena_alloc_capacity(u32::MAX as usize, 1, 2),
+            Err(ArenaCoreError::ArenaIdOverflow)
+        );
+        assert_eq!(
+            resolve_layered_expr_slot(9, 10, 5),
+            Ok(ArenaSlotLocation::Base(9))
+        );
+        assert_eq!(
+            resolve_layered_expr_slot(10, 10, 5),
+            Ok(ArenaSlotLocation::Delta(0))
+        );
+        assert_eq!(
+            resolve_layered_expr_slot(14, 10, 5),
+            Ok(ArenaSlotLocation::Delta(4))
+        );
+        assert_eq!(
+            resolve_layered_expr_slot(15, 10, 5),
+            Err(ArenaCoreError::ExprIdOutOfBounds)
+        );
+
+        // Hash-consing injectivity lookup across (base, delta)
+        let k0 = ExprShapeKey {
+            kind: ExprNodeKind::Sort,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            aux_tag: 0,
+        };
+        let k1 = ExprShapeKey {
+            kind: ExprNodeKind::BVar,
+            a: 0,
+            b: 0,
+            c: 0,
+            d: 0,
+            aux_tag: 0,
+        };
+        let k2 = ExprShapeKey {
+            kind: ExprNodeKind::App,
+            a: 0,
+            b: 1,
+            c: 0,
+            d: 0,
+            aux_tag: 0,
+        };
+        assert_eq!(lookup_hashcons_slot(&[k0], &[k1], k0), Some(0));
+        assert_eq!(lookup_hashcons_slot(&[k0], &[k1], k1), Some(1));
+        assert_eq!(lookup_hashcons_slot(&[k0], &[k1], k2), None);
+
+        // ExprMeta computation & BVar overflow rejection
+        let zero_meta = ExprMeta {
+            loose_bvar_range: 0,
+            has_fvar: false,
+        };
+        let bvar0 = compute_expr_meta(ExprNodeKind::BVar, 0, zero_meta, zero_meta, zero_meta)
+            .expect("bvar0");
+        assert_eq!(bvar0, ExprMeta { loose_bvar_range: 1, has_fvar: false });
+        assert_eq!(
+            compute_expr_meta(ExprNodeKind::BVar, u32::MAX, zero_meta, zero_meta, zero_meta),
+            Err(ArenaCoreError::BVarIndexOverflow)
+        );
+        let lam_closed = compute_expr_meta(ExprNodeKind::Lam, 0, zero_meta, bvar0, zero_meta)
+            .expect("lam closes bvar0");
+        assert_eq!(lam_closed, ExprMeta { loose_bvar_range: 0, has_fvar: false });
+
+        // De Bruijn instantiate_rev & abstract_fvar round-trip + overflow controls
+        assert!(can_skip_instantiate(2, 2, 1));
+        assert!(!can_skip_instantiate(3, 2, 1));
+        assert!(can_skip_abstract_fvar(false, 1, 1));
+        assert!(!can_skip_abstract_fvar(true, 0, 1));
+        assert_eq!(checked_next_binder_offset(7), Ok(8));
+        assert_eq!(
+            checked_next_binder_offset(u32::MAX),
+            Err(ArenaCoreError::BinderOffsetOverflow)
+        );
+        assert_eq!(
+            classify_instantiate_rev_bvar(0, 1, 2),
+            Ok(SubstBVarAction::KeepBound)
+        );
+        assert_eq!(
+            classify_instantiate_rev_bvar(1, 1, 2),
+            Ok(SubstBVarAction::ReplaceWithSubst { subst_pos: 1 })
+        );
+        assert_eq!(
+            classify_instantiate_rev_bvar(2, 1, 2),
+            Ok(SubstBVarAction::ReplaceWithSubst { subst_pos: 0 })
+        );
+        assert_eq!(
+            classify_instantiate_rev_bvar(3, 1, 2),
+            Ok(SubstBVarAction::ShiftDown { new_idx: 1 })
+        );
+        assert_eq!(
+            classify_instantiate_rev_bvar(0, u32::MAX, 1),
+            Err(ArenaCoreError::SubstLenOverflow)
+        );
+        assert_eq!(shift_bvar_up_for_abstract(0, 1), Ok(0));
+        assert_eq!(shift_bvar_up_for_abstract(1, 1), Ok(2));
+        assert_eq!(
+            shift_bvar_up_for_abstract(u32::MAX, 0),
+            Err(ArenaCoreError::BVarIndexOverflow)
+        );
+
+        // Closed-term memoization key transparency
+        assert!(is_expr_closed_for_memo(0, false));
+        assert!(!is_expr_closed_for_memo(1, false));
+        assert!(!is_expr_closed_for_memo(0, true));
+        let base_entry = ClosedTermCacheKey {
+            env_epoch: 100,
+            univ_context_hash: 42,
+            expr_id: 7,
+            kind: MemoCacheKind::CheckedType,
+        };
+        let delta_query = ClosedTermCacheKey {
+            env_epoch: 200,
+            univ_context_hash: 42,
+            expr_id: 7,
+            kind: MemoCacheKind::CheckedType,
+        };
+        assert!(memo_key_matches_query(base_entry, delta_query, 0, false, true, 100));
+        assert!(!memo_key_matches_query(base_entry, delta_query, 0, false, false, 100));
+        assert!(!memo_key_matches_query(base_entry, delta_query, 1, false, true, 100));
+        assert!(!memo_key_matches_query(base_entry, delta_query, 0, true, true, 100));
+        let wrong_univ = ClosedTermCacheKey {
+            env_epoch: 200,
+            univ_context_hash: 43,
+            expr_id: 7,
+            kind: MemoCacheKind::CheckedType,
+        };
+        assert!(!memo_key_matches_query(base_entry, wrong_univ, 0, false, true, 100));
+        let wrong_kind = ClosedTermCacheKey {
+            env_epoch: 200,
+            univ_context_hash: 42,
+            expr_id: 7,
+            kind: MemoCacheKind::InferredType,
+        };
+        assert!(!memo_key_matches_query(base_entry, wrong_kind, 0, false, true, 100));
+    }
+
+    #[test]
+    fn lean_kernel_whnf_core_reduction_guards_and_def_eq_soundness() {
+        use crate::lean_kernel_level_core::{level_node_param, level_node_succ, level_node_zero};
+        use crate::lean_kernel_whnf_core::{
+            checked_pow_u128, choose_delta_unfold_side, compute_beta_batch_count,
+            compute_rec_reduction_layout, eval_pinned_nat_builtin, guard_delta_unfold,
+            guard_k_like_reduction, guard_nat_lit_expand, guard_proj_reduction,
+            guard_proof_irrelevance, guard_quot_reduction, guard_struct_eta_def_eq,
+            guard_struct_eta_expand, guard_zeta_fvar_step, step_def_eq_budget,
+            validate_iota_ctor_args, verify_def_eq_trace_fuel_bounded, CoreNatBuiltinOp,
+            CoreQuotKind, CoreReducibilityHint, DefEqStepEvidence, DeltaUnfoldSide,
+            NatBuiltinOutcome, ProofIrrelDecision, QuotReductionLayout, RecReductionLayout,
+            WhnfCoreError, WhnfRuleKind,
+        };
+
+        // Fuel & depth budget guard
+        assert_eq!(step_def_eq_budget(0, 10, 5, 5), Ok(1));
+        assert_eq!(
+            step_def_eq_budget(0, 10, 6, 5),
+            Err(WhnfCoreError::DepthExceeded)
+        );
+        assert_eq!(
+            step_def_eq_budget(10, 10, 5, 5),
+            Err(WhnfCoreError::FuelExhausted)
+        );
+
+        // Beta, Zeta, Delta guards
+        assert_eq!(compute_beta_batch_count(3, 5), 3);
+        assert_eq!(compute_beta_batch_count(5, 2), 2);
+        assert!(guard_zeta_fvar_step(true));
+        assert!(!guard_zeta_fvar_step(false));
+        assert_eq!(guard_delta_unfold(true, true, 2, 2), Ok(true));
+        assert_eq!(guard_delta_unfold(false, true, 2, 1), Ok(false));
+        assert_eq!(
+            guard_delta_unfold(true, true, 2, 1),
+            Err(WhnfCoreError::UniverseArityMismatch)
+        );
+        assert_eq!(
+            choose_delta_unfold_side(
+                Some(CoreReducibilityHint::Regular(10)),
+                Some(CoreReducibilityHint::Abbrev)
+            ),
+            DeltaUnfoldSide::UnfoldRight
+        );
+        assert_eq!(
+            choose_delta_unfold_side(
+                Some(CoreReducibilityHint::Regular(10)),
+                Some(CoreReducibilityHint::Regular(5))
+            ),
+            DeltaUnfoldSide::UnfoldLeft
+        );
+
+        // Iota recursor, K-like, structure-eta, Quot, Proj
+        assert_eq!(
+            compute_rec_reduction_layout(1, 1, 2, 1, 7, 1, 1),
+            Ok(Some(RecReductionLayout {
+                pm_end: 4,
+                major_idx: 5,
+                tail_start: 6,
+            }))
+        );
+        assert_eq!(
+            compute_rec_reduction_layout(1, 1, 2, 1, 5, 1, 1),
+            Ok(None)
+        );
+        assert_eq!(
+            compute_rec_reduction_layout(1, 1, 2, 1, 7, 1, 2),
+            Err(WhnfCoreError::UniverseArityMismatch)
+        );
+        assert!(guard_k_like_reduction(true, 1, 0, 1, true, true, true));
+        assert!(!guard_k_like_reduction(true, 1, 1, 1, true, true, true));
+        assert_eq!(validate_iota_ctor_args(2, 3, 5), Some((2, 5)));
+        assert_eq!(validate_iota_ctor_args(2, 3, 4), None);
+
+        // Structure eta NEVER expands a Prop structure
+        assert!(guard_struct_eta_expand(true, false, true, 2, 2));
+        assert!(!guard_struct_eta_expand(true, true, true, 2, 2));
+        assert_eq!(guard_struct_eta_def_eq(true, 4, 1, 3, true), Some(1));
+        assert_eq!(guard_struct_eta_def_eq(true, 4, 1, 3, false), None);
+
+        // Quot & Proj
+        assert_eq!(
+            guard_quot_reduction(CoreQuotKind::Lift, 6, true, 3),
+            Some(QuotReductionLayout {
+                f_idx: 3,
+                major_idx: 5,
+                tail_start: 6,
+            })
+        );
+        assert_eq!(guard_quot_reduction(CoreQuotKind::Lift, 5, true, 3), None);
+        assert_eq!(guard_proj_reduction(10, 10, 1, 2, 3, 5), Some(3));
+        assert_eq!(guard_proj_reduction(10, 11, 1, 2, 3, 5), None);
+
+        // Nat builtin fast-path requires pin; div/mod 0 semantics + checked pow
+        assert_eq!(
+            eval_pinned_nat_builtin(CoreNatBuiltinOp::Add, false, 2, 3),
+            NatBuiltinOutcome::FallbackToCic
+        );
+        assert_eq!(
+            eval_pinned_nat_builtin(CoreNatBuiltinOp::Add, true, 2, 3),
+            NatBuiltinOutcome::NatVal(5)
+        );
+        assert_eq!(
+            eval_pinned_nat_builtin(CoreNatBuiltinOp::Div, true, 9, 0),
+            NatBuiltinOutcome::NatVal(0)
+        );
+        assert_eq!(
+            eval_pinned_nat_builtin(CoreNatBuiltinOp::Mod, true, 9, 0),
+            NatBuiltinOutcome::NatVal(9)
+        );
+        assert_eq!(checked_pow_u128(3, 5), Some(243));
+        assert_eq!(checked_pow_u128(2, 128), None);
+        assert_eq!(guard_nat_lit_expand(false, true), Err(WhnfCoreError::InvalidNatLit));
+        assert_eq!(guard_nat_lit_expand(true, false), Ok(false));
+        assert_eq!(guard_nat_lit_expand(true, true), Ok(true));
+
+        // Sort 0-guarded proof irrelevance & fuel-bounded def_eq trace
+        let levels = [level_node_zero(), level_node_succ(0), level_node_param(9)];
+        assert_eq!(
+            guard_proof_irrelevance(&levels, &[], false, false, 0, 16),
+            Ok(ProofIrrelDecision::ApplyRequireTypesEq)
+        );
+        assert_eq!(
+            guard_proof_irrelevance(&levels, &[], false, false, 2, 16),
+            Ok(ProofIrrelDecision::NotApplicable)
+        );
+        assert_eq!(
+            guard_proof_irrelevance(&levels, &[], true, false, 0, 16),
+            Ok(ProofIrrelDecision::NotApplicable)
+        );
+
+        let steps = [
+            DefEqStepEvidence::WhnfLeft {
+                next_lhs: 11,
+                rule: WhnfRuleKind::Beta,
+            },
+            DefEqStepEvidence::ProofIrrel {
+                t_ty: 50,
+                s_ty: 50,
+                sort_level: 0,
+            },
+        ];
+        assert_eq!(
+            verify_def_eq_trace_fuel_bounded(&levels, &[], 10, 20, &steps, 0, 4),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_def_eq_trace_fuel_bounded(&levels, &[], 10, 20, &steps, 0, 0),
+            Err(WhnfCoreError::FuelExhausted)
+        );
+        let spoofed_param_irrel = [DefEqStepEvidence::ProofIrrel {
+            t_ty: 50,
+            s_ty: 50,
+            sort_level: 2,
+        }];
+        assert_eq!(
+            verify_def_eq_trace_fuel_bounded(&levels, &[], 10, 20, &spoofed_param_irrel, 0, 4),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn lean_kernel_ind_core_typing_positivity_nested_literals_and_axioms() {
+        use crate::lean_kernel_ind_core::{
+            check_app_typing, check_const_universe_arity, check_let_typing,
+            check_nat_literal_typing, check_pi_typing, check_proj_header_typing,
+            check_proj_prop_field_guard, check_strictly_positive_step, check_string_literal_typing,
+            check_theorem_typing, classify_permitted_axiom_name, is_canonical_decimal_nat_bytes,
+            validate_ctor_telescope_and_metadata, validate_ind_all_mutual_scc,
+            validate_rec_telescope_and_elim, verify_nested_inductive_admission,
+            verify_permitted_axiom_admission, verify_pinned_nat_digest,
+            verify_pinned_nat_op_digest, verify_pinned_nested_decl_digests,
+            verify_pinned_string_digest, IndCoreError, PermittedAxiomKind, PinnedNestedDeclKind,
+            ProjTypingInput, RecElimMode, RecTelescopeInput, StrictPosOccurrence,
+            PINNED_AXIOM_CLASSICAL_CHOICE_DIGEST, PINNED_AXIOM_PROPEXT_DIGEST,
+            PINNED_AXIOM_QUOT_SOUND_DIGEST, PINNED_LEAN435_NAT_ADD_DIGEST,
+            PINNED_LEAN435_NAT_DIGEST, PINNED_LEAN435_STRING_DIGEST, PINNED_NESTED_SYNTAX_DETAIL,
+            PINNED_NESTED_SYNTAX_MERKLE,
+        };
+
+        // Typing guards
+        assert_eq!(check_const_universe_arity(2, 2), Ok(()));
+        assert_eq!(
+            check_const_universe_arity(2, 1),
+            Err(IndCoreError::LevelArityMismatch)
+        );
+        assert_eq!(check_app_typing(true, true, true), Ok(()));
+        assert_eq!(
+            check_app_typing(false, true, true),
+            Err(IndCoreError::NotAFunction)
+        );
+        assert_eq!(
+            check_app_typing(true, true, false),
+            Err(IndCoreError::TypeMismatch)
+        );
+        assert_eq!(check_pi_typing(true, true), Ok(()));
+        assert_eq!(check_pi_typing(true, false), Err(IndCoreError::NotAType));
+        assert_eq!(check_let_typing(true, true, true), Ok(()));
+        assert_eq!(
+            check_let_typing(true, true, false),
+            Err(IndCoreError::TypeMismatch)
+        );
+        assert_eq!(check_theorem_typing(true, true, true), Ok(()));
+        assert_eq!(
+            check_theorem_typing(true, false, true),
+            Err(IndCoreError::TheoremNotProp)
+        );
+
+        // Literal canonical decimal & Nat/String pins
+        assert!(is_canonical_decimal_nat_bytes(b"0"));
+        assert!(is_canonical_decimal_nat_bytes(b"42"));
+        assert!(!is_canonical_decimal_nat_bytes(b""));
+        assert!(!is_canonical_decimal_nat_bytes(b"00"));
+        assert!(!is_canonical_decimal_nat_bytes(b"01"));
+        assert_eq!(check_nat_literal_typing(b"7", true, true), Ok(()));
+        assert_eq!(
+            check_nat_literal_typing(b"00", true, true),
+            Err(IndCoreError::InvalidNatLit)
+        );
+        assert_eq!(
+            check_nat_literal_typing(b"7", true, false),
+            Err(IndCoreError::UnpinnedLiteralType)
+        );
+        assert_eq!(check_string_literal_typing(true, true), Ok(()));
+        assert_eq!(
+            check_string_literal_typing(true, false),
+            Err(IndCoreError::UnpinnedLiteralType)
+        );
+        assert!(verify_pinned_nat_digest(true, &PINNED_LEAN435_NAT_DIGEST));
+        assert!(!verify_pinned_nat_digest(false, &PINNED_LEAN435_NAT_DIGEST));
+        assert!(verify_pinned_string_digest(true, &PINNED_LEAN435_STRING_DIGEST));
+        assert!(verify_pinned_nat_op_digest(0, true, &PINNED_LEAN435_NAT_ADD_DIGEST));
+        assert!(!verify_pinned_nat_op_digest(0, false, &PINNED_LEAN435_NAT_ADD_DIGEST));
+
+        // Proj header & Prop field elimination guard
+        let proj_ok = ProjTypingInput {
+            ind_matches_type_name: true,
+            is_rec: false,
+            num_indices: 0,
+            ctors_len: 1,
+            all_len: 1,
+            num_nested: 0,
+            ty_args_len: 2,
+            num_params: 2,
+            proj_idx: 0,
+            num_fields: 2,
+            ind_us_len: 1,
+            ctor_lps_len: 1,
+        };
+        assert_eq!(check_proj_header_typing(proj_ok), Ok(()));
+        assert_eq!(check_proj_prop_field_guard(true, true), Ok(()));
+        assert_eq!(
+            check_proj_prop_field_guard(true, false),
+            Err(IndCoreError::IllegalPropElim)
+        );
+
+        // Strict positivity, mutual Ind.all, nested admission, ctor & rec telescopes
+        assert_eq!(
+            check_strictly_positive_step(StrictPosOccurrence::NoIndMention),
+            Ok(false)
+        );
+        assert_eq!(
+            check_strictly_positive_step(StrictPosOccurrence::ForallArrow {
+                dom_mentions_ind: true
+            }),
+            Err(IndCoreError::NonStrictlyPositive)
+        );
+        assert_eq!(
+            check_strictly_positive_step(StrictPosOccurrence::AppliedHead {
+                head_is_const: true,
+                head_in_ind_all: true,
+                us_len: 1,
+                ind_lps_len: 1,
+                all_us_eq_params: true,
+                args_len: 2,
+                target_num_params: 1,
+                target_num_indices: 1,
+                param_fvs_len: 1,
+                all_params_def_eq: true,
+                any_index_mentions_ind: false,
+            }),
+            Ok(true)
+        );
+        assert_eq!(
+            validate_ind_all_mutual_scc(10, &[10, 20], false, 0, false, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            validate_ind_all_mutual_scc(10, &[10, 10], false, 0, false, false, false),
+            Err(IndCoreError::InvalidInd)
+        );
+        assert_eq!(
+            verify_nested_inductive_admission(2, true, false, true, true),
+            Ok(true)
+        );
+        assert_eq!(
+            verify_nested_inductive_admission(2, true, true, true, true),
+            Err(IndCoreError::UnpinnedNestedInductive)
+        );
+        assert!(verify_pinned_nested_decl_digests(
+            PinnedNestedDeclKind::LeanSyntax,
+            &PINNED_NESTED_SYNTAX_MERKLE,
+            &PINNED_NESTED_SYNTAX_DETAIL
+        ));
+        assert_eq!(
+            validate_ctor_telescope_and_metadata(
+                false,
+                100,
+                0,
+                1,
+                2,
+                &[7],
+                1,
+                &[100],
+                &[7],
+                false,
+                256,
+                0,
+                false,
+                false,
+                false
+            ),
+            Ok((2, false))
+        );
+        let rec_in = RecTelescopeInput {
+            has_value_expr: false,
+            all_len: 1,
+            num_params: 1,
+            ind_num_params: 1,
+            num_indices: 0,
+            ind_num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            total_minors: 2,
+            rules_len: 2,
+            target_ctors_len: 2,
+            ind_is_prop: false,
+            can_large_elim: true,
+            k_flag: false,
+            k_single_ctor_zero_fields: false,
+        };
+        assert_eq!(
+            validate_rec_telescope_and_elim(rec_in, &[99, 7], &[7]),
+            Ok(RecElimMode::LargeElimParam)
+        );
+        assert_eq!(
+            validate_rec_telescope_and_elim(
+                RecTelescopeInput {
+                    has_value_expr: false,
+                    all_len: 1,
+                    num_params: 1,
+                    ind_num_params: 1,
+                    num_indices: 0,
+                    ind_num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 2,
+                    total_minors: 2,
+                    rules_len: 2,
+                    target_ctors_len: 2,
+                    ind_is_prop: true,
+                    can_large_elim: false,
+                    k_flag: false,
+                    k_single_ctor_zero_fields: false,
+                },
+                &[99, 7],
+                &[7],
+            ),
+            Err(IndCoreError::IllegalPropElim)
+        );
+
+        // Permitted axiom subset (⊆ [propext, Classical.choice, Quot.sound])
+        assert_eq!(
+            classify_permitted_axiom_name(b"propext"),
+            Some(PermittedAxiomKind::Propext)
+        );
+        assert_eq!(classify_permitted_axiom_name(b"sorryAx"), None);
+        assert_eq!(
+            verify_permitted_axiom_admission(b"propext", &PINNED_AXIOM_PROPEXT_DIGEST),
+            Ok(PermittedAxiomKind::Propext)
+        );
+        assert_eq!(
+            verify_permitted_axiom_admission(
+                b"Classical.choice",
+                &PINNED_AXIOM_CLASSICAL_CHOICE_DIGEST
+            ),
+            Ok(PermittedAxiomKind::ClassicalChoice)
+        );
+        assert_eq!(
+            verify_permitted_axiom_admission(b"Quot.sound", &PINNED_AXIOM_QUOT_SOUND_DIGEST),
+            Ok(PermittedAxiomKind::QuotSound)
+        );
+        let mut forged = PINNED_AXIOM_PROPEXT_DIGEST;
+        forged[0] ^= 0xff;
+        assert_eq!(
+            verify_permitted_axiom_admission(b"propext", &forged),
+            Err(IndCoreError::ForgedAxiomDigest)
+        );
+        assert_eq!(
+            verify_permitted_axiom_admission(b"Lean.ofReduceBool", &PINNED_AXIOM_PROPEXT_DIGEST),
+            Err(IndCoreError::ForbiddenAxiom)
         );
     }
 }

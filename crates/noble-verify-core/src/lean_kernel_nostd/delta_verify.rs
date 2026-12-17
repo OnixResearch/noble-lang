@@ -13,6 +13,10 @@ use noble_pcc_elf_core::dag_scc_core::{
     is_valid_delta_str_segment, validate_ind_block_membership, IndBlockMemberDesc,
     IndBlockMemberKind,
 };
+use noble_pcc_elf_core::lean_kernel_ind_core::{
+    classify_permitted_axiom_name, verify_nested_inductive_admission,
+    verify_permitted_axiom_admission, IndCoreError,
+};
 use noble_pcc_elf_core::lean_kernel_level_core::{
     validate_delta_dag_acyclic_with_ranks, validate_delta_non_shadowing, LeanKernelLevelError,
 };
@@ -24,9 +28,9 @@ use crate::binary_delta_export::{
     E_DELTA_UNPINNED_NESTED_INDUCTIVE,
 };
 use crate::option_b_dag::{
-    decode_hex32_strict, BinderInfo, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr,
-    ExportLevel, ExportLit, ExportRecRule, OptionBNoStdExprAst, E_NOSTD_OPTB_STMT_MISMATCH,
-    MAX_NOSTD_EXPR_DEPTH, NOSTD_PERMITTED_AXIOMS, NOSTD_PINNED_PERMITTED_AXIOM_PINS,
+    BinderInfo, ExportDecl, ExportDeclDetail, ExportDeclKind, ExportExpr, ExportLevel, ExportLit,
+    ExportRecRule, OptionBNoStdExprAst, E_NOSTD_OPTB_STMT_MISMATCH, MAX_NOSTD_EXPR_DEPTH,
+    NOSTD_PERMITTED_AXIOMS,
 };
 
 use super::{
@@ -220,7 +224,8 @@ pub(super) fn build_delta_overlay(
             ));
         }
 
-        if kind == ExportDeclKind::Axiom && !NOSTD_PERMITTED_AXIOMS.iter().any(|&a| a == disp) {
+        if kind == ExportDeclKind::Axiom && classify_permitted_axiom_name(disp.as_bytes()).is_none()
+        {
             return Err(NoStdKernelError::new(
                 E_DELTA_FORBIDDEN_AXIOM,
                 format!("delta declares forbidden axiom `{disp}`"),
@@ -246,14 +251,16 @@ pub(super) fn build_delta_overlay(
                 is_reflexive,
                 num_nested,
             } => {
-                if num_nested != 0 {
-                    return Err(NoStdKernelError::new(
-                        E_DELTA_UNPINNED_NESTED_INDUCTIVE,
-                        format!(
-                            "delta inductive `{disp}` has forbidden unpinned num_nested={num_nested}"
-                        ),
-                    ));
-                }
+                verify_nested_inductive_admission(num_nested, is_rec, true, false, false).map_err(
+                    |_| {
+                        NoStdKernelError::new(
+                            E_DELTA_UNPINNED_NESTED_INDUCTIVE,
+                            format!(
+                                "delta inductive `{disp}` has forbidden unpinned num_nested={num_nested}"
+                            ),
+                        )
+                    },
+                )?;
                 let mapped_all: Vec<u32> = all.iter().map(|&a| name_map[a as usize]).collect();
                 let mapped_ctors: Vec<u32> = ctors.iter().map(|&c| name_map[c as usize]).collect();
                 for &sib in &mapped_all {
@@ -1160,33 +1167,24 @@ pub fn verify_binary_delta_export(
     };
     for (&nm, decl) in &overlay.decls {
         if decl.kind == ExportDeclKind::Axiom {
-            let mut pinned_hex: Option<&str> = None;
-            for &(allowed_name, digest_hex) in &NOSTD_PINNED_PERMITTED_AXIOM_PINS {
-                if pre_env.names().matches_dotted_str(nm, allowed_name) {
-                    pinned_hex = Some(digest_hex);
-                    break;
-                }
-            }
-            let Some(expected_hex) = pinned_hex else {
-                return Err(NoStdKernelError::new(
-                    E_DELTA_FORBIDDEN_AXIOM,
-                    format!("delta declares forbidden axiom `{}`", pre_env.names().display(nm)),
-                ));
-            };
-            let expected_digest = decode_hex32_strict(expected_hex)
-                .map_err(|e| NoStdKernelError::new(E_DELTA_FORBIDDEN_AXIOM, e.message))?;
+            let ax_name = pre_env.names().display(nm);
             let actual_digest = pre_env
                 .compute_transitive_decl_digest_by_id(nm)
                 .map_err(|e| NoStdKernelError::new(E_DELTA_FORBIDDEN_AXIOM, e.message))?;
-            if actual_digest != expected_digest {
-                return Err(NoStdKernelError::new(
-                    E_DELTA_FORBIDDEN_AXIOM,
-                    format!(
-                        "forged delta axiom `{}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom",
-                        pre_env.names().display(nm)
+            verify_permitted_axiom_admission(ax_name.as_bytes(), &actual_digest).map_err(
+                |err| match err {
+                    IndCoreError::ForgedAxiomDigest => NoStdKernelError::new(
+                        E_DELTA_FORBIDDEN_AXIOM,
+                        format!(
+                            "forged delta axiom `{ax_name}`: transitive Merkle digest disagrees with pinned Lean 4.35 axiom"
+                        ),
                     ),
-                ));
-            }
+                    _ => NoStdKernelError::new(
+                        E_DELTA_FORBIDDEN_AXIOM,
+                        format!("delta declares forbidden axiom `{ax_name}`"),
+                    ),
+                },
+            )?;
         }
     }
     let topo_blocks = build_delta_topo_order(base_checkpoint, &overlay, &limits)?;
