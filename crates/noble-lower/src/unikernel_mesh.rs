@@ -2560,7 +2560,15 @@ mod tests {
         std::fs::write(&harness, HOST_HARNESS_C).expect("write harness");
         let exe = dir.join("mesh_harness");
         let out = Command::new(&clang)
-            .args(["-std=c11", "-O1", "-DNOBLE_OS_MODE", "-Wall", "-Wextra", "-Werror", "-I"])
+            .args([
+                "-std=c11",
+                crate::unikernel::UNIKERNEL_C_OPT_FLAG,
+                "-DNOBLE_OS_MODE",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+            ])
             .arg(&dir)
             .arg(&harness)
             .arg(dir.join("unikernel_mesh.c"))

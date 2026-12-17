@@ -1468,7 +1468,6 @@ fn pvh_boot_attest_authority_receipt_refuses_self_measurement_fail_closed() {
         boot_attest_authority: BootAttestAuthority::InGuestSelfMeasuredNonAuthoritative {
             guest_rx_hash_matched: true,
         },
-        boot_attest_authoritative: false,
         mode: "resp".to_string(),
         diagnostic_mode: "none".to_string(),
         output_path: "unikernel.elf".to_string(),
@@ -1551,7 +1550,7 @@ fn pvh_boot_attest_authority_receipt_refuses_self_measurement_fail_closed() {
         },
     };
 
-    assert!(!base_receipt.boot_attest_authoritative);
+    assert!(!base_receipt.boot_attest_authoritative());
     let base_json = serde_json::to_string(&base_receipt).expect("serialize base receipt");
     assert!(base_json.contains("in_guest_self_measured_non_authoritative"));
 
@@ -1573,7 +1572,7 @@ fn pvh_boot_attest_authority_receipt_refuses_self_measurement_fail_closed() {
         },
     )
     .expect("host external verification promotes receipt");
-    assert!(host_promoted.boot_attest_authoritative);
+    assert!(host_promoted.boot_attest_authoritative());
     let host_json = serde_json::to_string(&host_promoted).expect("serialize host receipt");
     assert!(host_json.contains("host_vmm_verified_external"));
 
@@ -1585,7 +1584,97 @@ fn pvh_boot_attest_authority_receipt_refuses_self_measurement_fail_closed() {
         },
     )
     .expect("hardware TEE quote promotes receipt");
-    assert!(tee_promoted.boot_attest_authoritative);
+    assert!(tee_promoted.boot_attest_authoritative());
     let tee_json = serde_json::to_string(&tee_promoted).expect("serialize tee receipt");
     assert!(tee_json.contains("hardware_tee_quote"));
+}
+
+#[test]
+fn neg_p1_3_pddb_rotate_corrupt_zero_clobber_epoch_overflow_and_lane_separation() {
+    let nssa_src = include_str!("../../../kernels/os/os_pddb_nvme_journal.nssa");
+    let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let parsed = parse_store_world_ssa(nssa_src, &reg).expect("parse os_pddb_nvme_journal.nssa");
+
+    let snapshot_state = |mem: &BTreeMap<u64, u8>, st: u64| -> Vec<u8> {
+        (0..1024u64)
+            .map(|off| mem.get(&(st + off)).copied().unwrap_or(0))
+            .collect()
+    };
+
+    let mut mem: BTreeMap<u64, u8> = BTreeMap::new();
+    let st = 0x10000u64;
+    let io = 0x20000u64;
+
+    // 1. Initialize valid journal state: key=(K0, K1), max=16, reserve=5, seal once so next_nonce=1.
+    let k0 = 0x1234_5678_9ABC_DEF0u64;
+    let k1 = 0x0FED_CBA9_8765_4321u64;
+    write_u64_le_mem(&mut mem, io + 0, k0);
+    write_u64_le_mem(&mut mem, io + 8, k1);
+    assert_eq!(eval_store_world_ssa(&parsed, [st, io, 0, 16], &mut mem).unwrap(), 0);
+    assert_eq!(eval_store_world_ssa(&parsed, [st, io, 1, 5], &mut mem).unwrap(), 5);
+    write_u64_le_mem(&mut mem, io + 0, 0xAAAA_BBBB_CCCC_DDDD);
+    write_u64_le_mem(&mut mem, io + 8, 0x1111_2222_3333_4444);
+    write_u64_le_mem(&mut mem, io + 16, 0x77);
+    assert_eq!(eval_store_world_ssa(&parsed, [st, io, 2, 0], &mut mem).unwrap(), 0);
+    assert_eq!(read_u64_le_mem(&mem, st + 16), 5); // reserved_ceiling
+    assert_eq!(read_u64_le_mem(&mem, st + 56), 1); // next_nonce
+    assert_eq!(read_u64_le_mem(&mem, st + 64), k0);
+    assert_eq!(read_u64_le_mem(&mem, st + 72), k1);
+
+    // 2. Corrupt journal magic and attempt OP_ROTATE_KEY -> MUST return -85 with ZERO state clobber!
+    let saved_magic = read_u64_le_mem(&mem, st + 0);
+    write_u64_le_mem(&mut mem, st + 0, saved_magic ^ 1);
+    let state_before_corrupt_rot = snapshot_state(&mem, st);
+    write_u64_le_mem(&mut mem, io + 0, 0xDEAD_DEAD_DEAD_DEAD);
+    write_u64_le_mem(&mut mem, io + 8, 0xBEEF_BEEF_BEEF_BEEF);
+    assert_eq!(
+        eval_store_world_ssa(&parsed, [st, io, 5, 0], &mut mem).unwrap() as i64,
+        -85
+    );
+    assert_eq!(
+        snapshot_state(&mem, st),
+        state_before_corrupt_rot,
+        "OP_ROTATE_KEY on corrupt magic (-85) MUST NOT clobber ceiling, next_nonce, or master_key!"
+    );
+
+    // 3. Restore magic, set key_epoch to 0x7FFF_FFFF_FFFF_FFFF -> OP_ROTATE_KEY MUST fail closed (-85)
+    //    with ZERO state clobber (epoch overflow guard)!
+    write_u64_le_mem(&mut mem, st + 0, saved_magic);
+    write_u64_le_mem(&mut mem, st + 8, 0x7FFF_FFFF_FFFF_FFFF);
+    let state_before_ovf = snapshot_state(&mem, st);
+    assert_eq!(
+        eval_store_world_ssa(&parsed, [st, io, 5, 0], &mut mem).unwrap() as i64,
+        -85
+    );
+    assert_eq!(
+        snapshot_state(&mem, st),
+        state_before_ovf,
+        "OP_ROTATE_KEY epoch overflow (-85) MUST NOT mutate state!"
+    );
+
+    // 4. Separate (epoch, bank) lanes: (epoch=2, bank=0) vs (epoch=3, bank=1) with identical
+    //    key, nonce=0, plaintext, and AAD MUST NOT collide on ciphertext or MAC tag!
+    //    (Previously `c = c_epoch ^ bank` gave 2^0 == 3^1 == 2 -> identical keystream & tag!)
+    let seal_at = |epoch: u64, bank: u64| -> (u64, u64, u64) {
+        let mut m: BTreeMap<u64, u8> = BTreeMap::new();
+        write_u64_le_mem(&mut m, io + 0, k0);
+        write_u64_le_mem(&mut m, io + 8, k1);
+        assert_eq!(eval_store_world_ssa(&parsed, [st, io, 0, 8], &mut m).unwrap(), 0);
+        write_u64_le_mem(&mut m, st + 8, epoch);
+        assert_eq!(eval_store_world_ssa(&parsed, [st, io, 1, 4], &mut m).unwrap(), 4);
+        write_u64_le_mem(&mut m, io + 0, 0x1122_3344_5566_7788);
+        write_u64_le_mem(&mut m, io + 8, 0x99AA_BBCC_DDEE_FF00);
+        write_u64_le_mem(&mut m, io + 16, 0x5555);
+        assert_eq!(eval_store_world_ssa(&parsed, [st, io, 2, bank], &mut m).unwrap(), 0);
+        (
+            read_u64_le_mem(&m, io + 8),  // ct0
+            read_u64_le_mem(&m, io + 16), // ct1
+            read_u64_le_mem(&m, io + 24), // tag
+        )
+    };
+    let (ct0_e2b0, ct1_e2b0, tag_e2b0) = seal_at(2, 0);
+    let (ct0_e3b1, ct1_e3b1, tag_e3b1) = seal_at(3, 1);
+    assert_ne!(ct0_e2b0, ct0_e3b1, "(epoch=2,bank=0) and (epoch=3,bank=1) MUST NOT collide in ct0");
+    assert_ne!(ct1_e2b0, ct1_e3b1, "(epoch=2,bank=0) and (epoch=3,bank=1) MUST NOT collide in ct1");
+    assert_ne!(tag_e2b0, tag_e3b1, "(epoch=2,bank=0) and (epoch=3,bank=1) MUST NOT collide in tag");
 }

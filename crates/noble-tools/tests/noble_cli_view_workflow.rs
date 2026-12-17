@@ -160,6 +160,62 @@ const SYNTHETIC_BASE_NDJSON: &str = concat!(
     "{\"thm\":{\"levelParams\":[],\"name\":2,\"type\":7,\"value\":6}}\n"
 );
 
+const BOUND_SPEC_BASE_NDJSON: &str = concat!(
+    "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+    "{\"il\":1,\"succ\":0}\n",
+    "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleSpecTag\"}}\n",
+    "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"NobleSpecVerified\"}}\n",
+    "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"NobleSpecProof\"}}\n",
+    "{\"in\":4,\"str\":{\"pre\":0,\"str\":\"s\"}}\n",
+    "{\"in\":5,\"str\":{\"pre\":0,\"str\":\"e\"}}\n",
+    "{\"in\":6,\"str\":{\"pre\":0,\"str\":\"p\"}}\n",
+    "{\"in\":7,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+    "{\"in\":8,\"str\":{\"pre\":0,\"str\":\"NobleSpecId\"}}\n",
+    "{\"in\":9,\"str\":{\"pre\":0,\"str\":\"NobleExecText\"}}\n",
+    "{\"ie\":0,\"sort\":0}\n",
+    "{\"ie\":1,\"sort\":1}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":1,\"safety\":\"safe\",\"type\":1,\"value\":0}}\n",
+    "{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n",
+    "{\"ie\":3,\"bvar\":0}\n",
+    "{\"ie\":4,\"bvar\":1}\n",
+    "{\"ie\":5,\"forallE\":{\"binderInfo\":\"default\",\"body\":4,\"name\":7,\"type\":3}}\n",
+    "{\"ie\":6,\"forallE\":{\"binderInfo\":\"default\",\"body\":5,\"name\":6,\"type\":0}}\n",
+    "{\"ie\":7,\"forallE\":{\"binderInfo\":\"default\",\"body\":0,\"name\":5,\"type\":2}}\n",
+    "{\"ie\":8,\"forallE\":{\"binderInfo\":\"default\",\"body\":7,\"name\":4,\"type\":2}}\n",
+    "{\"ie\":9,\"lam\":{\"binderInfo\":\"default\",\"body\":6,\"name\":5,\"type\":2}}\n",
+    "{\"ie\":10,\"lam\":{\"binderInfo\":\"default\",\"body\":9,\"name\":4,\"type\":2}}\n",
+    "{\"def\":{\"hints\":\"abbrev\",\"levelParams\":[],\"name\":2,\"safety\":\"safe\",\"type\":8,\"value\":10}}\n",
+    "{\"ie\":11,\"lam\":{\"binderInfo\":\"default\",\"body\":3,\"name\":7,\"type\":3}}\n",
+    "{\"ie\":12,\"lam\":{\"binderInfo\":\"default\",\"body\":11,\"name\":6,\"type\":0}}\n",
+    "{\"ie\":13,\"const\":{\"name\":2,\"us\":[]}}\n",
+    "{\"ie\":14,\"app\":{\"arg\":4,\"fn\":13}}\n",
+    "{\"ie\":15,\"app\":{\"arg\":3,\"fn\":14}}\n",
+    "{\"ie\":16,\"forallE\":{\"binderInfo\":\"default\",\"body\":15,\"name\":5,\"type\":2}}\n",
+    "{\"ie\":17,\"forallE\":{\"binderInfo\":\"default\",\"body\":16,\"name\":4,\"type\":2}}\n",
+    "{\"ie\":18,\"lam\":{\"binderInfo\":\"default\",\"body\":12,\"name\":5,\"type\":2}}\n",
+    "{\"ie\":19,\"lam\":{\"binderInfo\":\"default\",\"body\":18,\"name\":4,\"type\":2}}\n",
+    "{\"thm\":{\"levelParams\":[],\"name\":3,\"type\":17,\"value\":19}}\n"
+);
+
+fn bound_spec_full_ndjson(spec_id_hex: &str, exec_text_blake3: &str) -> String {
+    format!(
+        "{BOUND_SPEC_BASE_NDJSON}\
+{{\"in\":10,\"str\":{{\"pre\":8,\"str\":\"{spec_id_hex}\"}}}}\n\
+{{\"in\":11,\"str\":{{\"pre\":9,\"str\":\"{exec_text_blake3}\"}}}}\n\
+{{\"in\":12,\"str\":{{\"pre\":0,\"str\":\"DeltaBoundSpecThm\"}}}}\n\
+{{\"def\":{{\"hints\":\"opaque\",\"levelParams\":[],\"name\":10,\"safety\":\"safe\",\"type\":2,\"value\":6}}}}\n\
+{{\"def\":{{\"hints\":\"opaque\",\"levelParams\":[],\"name\":11,\"safety\":\"safe\",\"type\":2,\"value\":6}}}}\n\
+{{\"ie\":20,\"const\":{{\"name\":10,\"us\":[]}}}}\n\
+{{\"ie\":21,\"const\":{{\"name\":11,\"us\":[]}}}}\n\
+{{\"ie\":22,\"app\":{{\"arg\":20,\"fn\":13}}}}\n\
+{{\"ie\":23,\"app\":{{\"arg\":21,\"fn\":22}}}}\n\
+{{\"ie\":24,\"const\":{{\"name\":3,\"us\":[]}}}}\n\
+{{\"ie\":25,\"app\":{{\"arg\":20,\"fn\":24}}}}\n\
+{{\"ie\":26,\"app\":{{\"arg\":21,\"fn\":25}}}}\n\
+{{\"thm\":{{\"levelParams\":[],\"name\":12,\"type\":23,\"value\":26}}}}\n"
+    )
+}
+
 fn synthetic_full_valid_ndjson() -> String {
     format!(
         "{SYNTHETIC_BASE_NDJSON}\
@@ -593,12 +649,24 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     let dir = TempDirGuard::create("spec-verified-and-tamper");
     let cache_dir = dir.path().join(".noble-cache");
 
-    // Generate a real NLD1 binary Merkle-delta export via `noble delta encode`.
+    let spec_id_bytes = *blake3::hash(b"spec-verified-kernel").as_bytes();
+    let spec_id_hex = encode_hex(&spec_id_bytes);
+    let exec_text = [0x48u8, 0x31, 0xc0, 0xc3];
+    let exec_text_hex = encode_hex(blake3::hash(&exec_text).as_bytes());
+    let meta = format!(
+        "{{\"verification_depth\":\"authenticated_unreplayed\",\"spec_id\":\"{spec_id_hex}\"}}"
+    );
+    let pkg_bytes = build_npkg_with_metadata(spec_id_bytes, meta.as_bytes(), &exec_text);
+    let pkg_path = dir.path().join("verified.npkg");
+    fs::write(&pkg_path, &pkg_bytes).expect("write verified.npkg");
+
+    // Generate a real statement-bound NLD1 proving `NobleSpecVerified <spec_id> <exec_text_blake3>`.
     let base_path = dir.path().join("base.ndjson");
     let full_path = dir.path().join("full.ndjson");
     let nld1_path = dir.path().join("proof.nld1");
-    fs::write(&base_path, SYNTHETIC_BASE_NDJSON).expect("write base");
-    fs::write(&full_path, synthetic_full_valid_ndjson()).expect("write full");
+    fs::write(&base_path, BOUND_SPEC_BASE_NDJSON).expect("write base");
+    fs::write(&full_path, bound_spec_full_ndjson(&spec_id_hex, &exec_text_hex))
+        .expect("write full");
     let enc = Command::new(noble_bin())
         .args(["delta", "encode", "--base"])
         .arg(&base_path)
@@ -608,34 +676,11 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         .arg(&nld1_path)
         .output()
         .expect("encode NLD1");
-    assert!(enc.status.success(), "delta encode failed");
-
-    let spec_id_bytes = *blake3::hash(b"spec-verified-kernel").as_bytes();
-    let spec_id_hex = encode_hex(&spec_id_bytes);
-    let meta = format!(
-        "{{\"verification_depth\":\"spec_verified\",\"spec_id\":\"{spec_id_hex}\"}}"
+    assert!(
+        enc.status.success(),
+        "delta encode failed: {}",
+        String::from_utf8_lossy(&enc.stderr)
     );
-    let pkg_bytes = build_npkg_with_metadata(
-        spec_id_bytes,
-        meta.as_bytes(),
-        &[0x48, 0x31, 0xc0, 0xc3],
-    );
-    let pkg_path = dir.path().join("verified.npkg");
-    fs::write(&pkg_path, &pkg_bytes).expect("write verified.npkg");
-    let art_hex = encode_hex(blake3::hash(&pkg_bytes).as_bytes());
-
-    let ev_path = dir.path().join("evidence.json");
-    fs::write(
-        &ev_path,
-        serde_json::to_string_pretty(&json!({
-            "verification_depth": "spec_verified",
-            "proof_replayed": true,
-            "spec_id": spec_id_hex,
-            "artifact_blake3": art_hex,
-        }))
-        .expect("encode evidence"),
-    )
-    .expect("write evidence");
 
     let nssa_path = dir.path().join("verified.nssa");
     fs::write(
@@ -644,7 +689,7 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     )
     .expect("write nssa");
 
-    // Populate `.noble-cache/` via `noble build`.
+    // Populate `.noble-cache/` via `noble build` (no `--evidence` needed!).
     let build = Command::new(noble_bin())
         .args(["build"])
         .arg(&nssa_path)
@@ -654,8 +699,6 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         .arg(&pkg_path)
         .args(["--nld1"])
         .arg(&nld1_path)
-        .args(["--evidence"])
-        .arg(&ev_path)
         .arg("--json")
         .output()
         .expect("build cached entry");
@@ -663,14 +706,13 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     let jb: Value = serde_json::from_slice(&build.stdout).expect("parse build json");
     let cache_key = jb["cache_key"].as_str().expect("cache_key").to_string();
 
-    // Positive: `noble verify` replays NLD1 via embedded `#![no_std]` CIC kernel and admits `spec_verified`.
+    // Positive: `noble verify` replays consumer-bound NLD1 via embedded `#![no_std]` CIC kernel
+    // and admits `spec_verified` strictly from statement-bound replay!
     let ver = Command::new(noble_bin())
         .args(["verify", "--cache-dir"])
         .arg(&cache_dir)
         .args(["--cache-key", &cache_key, "--base"])
         .arg(&base_path)
-        .args(["--evidence"])
-        .arg(&ev_path)
         .arg("--json")
         .output()
         .expect("verify cached spec_verified");
@@ -681,6 +723,7 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     );
     let jv: Value = serde_json::from_slice(&ver.stdout).expect("parse verify json");
     assert_eq!(jv["admitted"], true);
+    assert_eq!(jv["execution_admitted"], true);
     assert_eq!(jv["receipt_minted"], false);
     assert_eq!(jv["verification_depth"], "spec_verified");
     assert_eq!(jv["nld1_replayed_by_nostd_kernel"], true);
@@ -691,8 +734,6 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
         .arg(&cache_dir)
         .args(["--cache-key", &cache_key, "--base"])
         .arg(&base_path)
-        .args(["--evidence"])
-        .arg(&ev_path)
         .arg("--json")
         .output()
         .expect("run cached spec_verified");
@@ -703,6 +744,7 @@ fn noble_cli_spec_verified_replay_wx_run_and_1bit_cache_tamper_fail_closed() {
     );
     let jr: Value = serde_json::from_slice(&run.stdout).expect("parse run json");
     assert_eq!(jr["admitted"], true);
+    assert_eq!(jr["execution_admitted"], true);
     assert_eq!(jr["wx_rx_mapped"], true);
     assert_eq!(jr["wx_page_state"], "RxClean");
     assert_eq!(jr["sealed_rx_code_blake3"].as_str().map(str::len), Some(64));
@@ -899,4 +941,146 @@ fn negative_default_spec_verified_gate_refuses_compilation_verified_and_unreplay
         .expect("lookup verified")
         .expect("entry exists");
     assert_eq!(hit.record.verification_depth, VerificationDepth::CompilationVerified);
+}
+
+#[test]
+fn neg_p0_2_fake_evidence_json_and_trivial_nld1_rejected_fail_closed() {
+    let dir = TempDirGuard::create("p0-2-exploits");
+    let spec_id_bytes = *blake3::hash(b"p0-2-exploit-spec").as_bytes();
+    let spec_id_hex = encode_hex(&spec_id_bytes);
+
+    // Craft an `.npkg` claiming `"verification_depth":"spec_verified"` in unauthenticated metadata.
+    let meta = format!(
+        "{{\"verification_depth\":\"spec_verified\",\"spec_id\":\"{spec_id_hex}\"}}"
+    );
+    let pkg_bytes = build_npkg_with_metadata(
+        spec_id_bytes,
+        meta.as_bytes(),
+        &[0x90, 0x90, 0x48, 0x31, 0xc0, 0xc3],
+    );
+    let pkg_path = dir.path().join("claimed_spec_verified.npkg");
+    fs::write(&pkg_path, &pkg_bytes).expect("write claimed .npkg");
+    let art_hex = encode_hex(blake3::hash(&pkg_bytes).as_bytes());
+
+    // Exploit 1: Fake `--evidence` JSON with `{"verification_depth":"spec_verified","proof_replayed":true}`!
+    let fake_ev_path = dir.path().join("fake_evidence.json");
+    fs::write(
+        &fake_ev_path,
+        serde_json::to_string_pretty(&json!({
+            "verification_depth": "spec_verified",
+            "proof_replayed": true,
+            "spec_id": spec_id_hex,
+            "artifact_blake3": art_hex,
+        }))
+        .expect("encode fake evidence"),
+    )
+    .expect("write fake evidence");
+
+    for sub in ["verify", "run"] {
+        let out = Command::new(noble_bin())
+            .arg(sub)
+            .arg(&pkg_path)
+            .args(["--evidence"])
+            .arg(&fake_ev_path)
+            .arg("--json")
+            .output()
+            .expect("run P0-2 fake evidence exploit");
+        assert!(
+            !out.status.success(),
+            "P0-2: `{sub}` MUST reject fake `--evidence` JSON fail-closed! stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(E_NCLI_UNVERIFIED_EXEC_FORBIDDEN),
+            "expected {E_NCLI_UNVERIFIED_EXEC_FORBIDDEN}, got: {stderr}"
+        );
+    }
+
+    // Even under diagnostic `--allow-unreplayed-auth-only`, `execution_admitted` MUST be false!
+    let diag_out = Command::new(noble_bin())
+        .args(["verify"])
+        .arg(&pkg_path)
+        .args(["--evidence"])
+        .arg(&fake_ev_path)
+        .args(["--allow-unreplayed-auth-only", "--json"])
+        .output()
+        .expect("diag verify with fake evidence");
+    assert!(diag_out.status.success());
+    let jd: Value = serde_json::from_slice(&diag_out.stdout).expect("parse diag json");
+    assert_eq!(jd["admitted"], false);
+    assert_eq!(jd["execution_admitted"], false);
+    assert_eq!(jd["proof_replayed"], false);
+
+    // Exploit 2: Valid but trivial/unbound NLD1 (`DeltaSpecThm : ∀ p, p -> p`, analogous to `True.intro`)
+    // paired with the malicious `.npkg` MUST fail closed on consumer statement mismatch!
+    let triv_base = dir.path().join("triv_base.ndjson");
+    let triv_full = dir.path().join("triv_full.ndjson");
+    let triv_nld1 = dir.path().join("triv.nld1");
+    fs::write(&triv_base, SYNTHETIC_BASE_NDJSON).expect("write triv base");
+    fs::write(&triv_full, synthetic_full_valid_ndjson()).expect("write triv full");
+    let enc = Command::new(noble_bin())
+        .args(["delta", "encode", "--base"])
+        .arg(&triv_base)
+        .args(["--full"])
+        .arg(&triv_full)
+        .args(["--out"])
+        .arg(&triv_nld1)
+        .output()
+        .expect("encode trivial NLD1");
+    assert!(enc.status.success(), "encode trivial NLD1");
+
+    for sub in ["verify", "run"] {
+        let out = Command::new(noble_bin())
+            .arg(sub)
+            .arg(&pkg_path)
+            .args(["--nld1"])
+            .arg(&triv_nld1)
+            .args(["--base"])
+            .arg(&triv_base)
+            .arg("--json")
+            .output()
+            .expect("run P0-2 trivial NLD1 exploit");
+        assert!(
+            !out.status.success(),
+            "P0-2: `{sub}` MUST reject trivial/unbound NLD1 fail-closed! stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Exploit 3: NLD1 bound to DIFFERENT exec_text bytes MUST also be rejected fail-closed!
+    let wrong_exec_hex = encode_hex(blake3::hash(b"different-code").as_bytes());
+    let b_base = dir.path().join("b_base.ndjson");
+    let b_full = dir.path().join("b_full.ndjson");
+    let b_nld1 = dir.path().join("wrong_exec.nld1");
+    fs::write(&b_base, BOUND_SPEC_BASE_NDJSON).expect("write b base");
+    fs::write(&b_full, bound_spec_full_ndjson(&spec_id_hex, &wrong_exec_hex))
+        .expect("write wrong exec full");
+    let enc2 = Command::new(noble_bin())
+        .args(["delta", "encode", "--base"])
+        .arg(&b_base)
+        .args(["--full"])
+        .arg(&b_full)
+        .args(["--out"])
+        .arg(&b_nld1)
+        .output()
+        .expect("encode wrong-exec NLD1");
+    assert!(enc2.status.success());
+
+    let out_wrong_exec = Command::new(noble_bin())
+        .args(["run"])
+        .arg(&pkg_path)
+        .args(["--nld1"])
+        .arg(&b_nld1)
+        .args(["--base"])
+        .arg(&b_base)
+        .arg("--json")
+        .output()
+        .expect("run wrong exec_text NLD1 exploit");
+    assert!(
+        !out_wrong_exec.status.success(),
+        "P0-2: `run` MUST reject NLD1 bound to mismatched exec_text_blake3!"
+    );
 }
