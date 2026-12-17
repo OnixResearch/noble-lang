@@ -162,6 +162,12 @@ void noble_resp_register_reply_formatter(noble_resp_reply_fmt_fn fmt_fn);
 void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn);
 #endif
 
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+/* Registers verified `pvh_tcp_arp_tx` call-counter callback so INFO reports live
+ * `noble_verified_tcp_arp_tx_calls` when compiled with -DNOBLE_VERIFIED_TCP_ARP_TX. */
+void noble_resp_set_tcp_arp_tx_counter_fn(noble_u64_counter_fn fn);
+#endif
+
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
 void noble_resp_set_transport(const char *transport_name);
 
@@ -313,6 +319,9 @@ static noble_u64_counter_fn     g_cksum_counter_fn;
 #ifdef NOBLE_VERIFIED_VIRTIO_TX
 static noble_u64_counter_fn     g_tx_reclaim_counter_fn;
 static noble_u64_counter_fn     g_tx_submit_counter_fn;
+#endif
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+static noble_u64_counter_fn     g_tcp_arp_tx_counter_fn;
 #endif
 static noble_resp_cmd_router_fn g_cmd_router_fn;
 #ifdef NOBLE_VERIFIED_REPLY_FORMAT
@@ -1354,6 +1363,12 @@ static size_t build_info_payload(uint8_t *out, size_t cap) {
             (void)rw_write_u64(&w, g_tx_submit_counter_fn());
         }
 #endif
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+        if (g_tcp_arp_tx_counter_fn != (noble_u64_counter_fn)0) {
+            (void)rw_write_cstr(&w, "\r\nnoble_verified_tcp_arp_tx_calls:");
+            (void)rw_write_u64(&w, g_tcp_arp_tx_counter_fn());
+        }
+#endif
         if (g_k1_fn != (noble_k1_scan_fn)0) {
             (void)rw_write_cstr(&w, "\r\nk1_calls:");
             (void)rw_write_u64(&w, g_stats.k1_calls);
@@ -1898,6 +1913,9 @@ void noble_resp_engine_init(
     g_tx_reclaim_counter_fn = (noble_u64_counter_fn)0;
     g_tx_submit_counter_fn = (noble_u64_counter_fn)0;
 #endif
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+    g_tcp_arp_tx_counter_fn = (noble_u64_counter_fn)0;
+#endif
     g_cmd_router_fn = (noble_resp_cmd_router_fn)0;
 #ifdef NOBLE_VERIFIED_REPLY_FORMAT
     g_reply_fmt_fn = (noble_resp_reply_fmt_fn)0;
@@ -1960,6 +1978,12 @@ void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn) {
         g_stats.verified_kv_slab_calls++;
         kv_slab_sync_stats();
     }
+}
+#endif
+
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+void noble_resp_set_tcp_arp_tx_counter_fn(noble_u64_counter_fn fn) {
+    g_tcp_arp_tx_counter_fn = fn;
 }
 #endif
 

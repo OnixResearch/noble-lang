@@ -50,6 +50,7 @@ pub mod vcgen_synth;
 pub mod verify_elf;
 pub mod wasm_emit;
 pub mod x86_typed;
+pub mod zk_air_emit;
 
 pub use noble_isa_lap;
 pub use noble_pcc::pcc_elf;

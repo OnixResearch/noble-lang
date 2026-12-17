@@ -112,6 +112,22 @@ void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
 uint64_t noble_net_get_cksum_calls(void);
 uint64_t noble_net_get_cksum_precond_rejects(void);
 
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+/* Consumer-verified StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis,
+ * and TCP SYN-ACK/PSH-ACK reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`,
+ * <= 4 KiB single W^X RX page). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum
+ * folding, ARP reply/request framing, and TCP/IPv4 TX framing are compiled out completely
+ * (zero C fallback). */
+typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
+    uint8_t *pkt,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+void noble_net_register_tcp_arp_tx_fn(noble_pvh_tcp_arp_tx_fn fn);
+uint64_t noble_net_get_tcp_arp_tx_calls(void);
+uint64_t noble_net_get_tcp_arp_tx_rejects(void);
+#endif
+
 /* Optional nanoda-verified Noble VirtIO 1.0 split-ring RX kernels (X86_64VirtioDmaSem.lean):
  *   1. virtio_rx_consume_validate (119 B PIC, lfence acquire, zero double-fetch):
  *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = state_out (24 B), %rcx = max_pkt_len
@@ -356,6 +372,22 @@ void noble_net_register_cksum_fn(noble_rfc1071_cksum_fn fn);
 uint64_t noble_net_get_cksum_calls(void);
 uint64_t noble_net_get_cksum_precond_rejects(void);
 
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+/* Consumer-verified StoreWorld `.nssa` PVH RFC 1071 checksum, ARP reply/request synthesis,
+ * and TCP SYN-ACK/PSH-ACK reply header framing kernel (`kernels/nssa2/pvh_tcp_arp_tx.nssa`,
+ * <= 4 KiB single W^X RX page). When `-DNOBLE_VERIFIED_TCP_ARP_TX` is set, C checksum
+ * folding, ARP reply/request framing, and TCP/IPv4 TX framing are compiled out completely
+ * (zero C fallback). */
+typedef int64_t (*noble_pvh_tcp_arp_tx_fn)(
+    uint8_t *pkt,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+void noble_net_register_tcp_arp_tx_fn(noble_pvh_tcp_arp_tx_fn fn);
+uint64_t noble_net_get_tcp_arp_tx_calls(void);
+uint64_t noble_net_get_tcp_arp_tx_rejects(void);
+#endif
+
 /* Optional nanoda-verified Noble VirtIO 1.0 split-ring RX kernels (X86_64VirtioDmaSem.lean):
  *   1. virtio_rx_consume_validate (119 B PIC, lfence acquire, zero double-fetch):
  *      %rdi = used_ring (2052 B), %rsi = owner_table (256 B), %rdx = state_out (24 B), %rcx = max_pkt_len
@@ -559,12 +591,14 @@ static inline void wr_be16(uint8_t *p, uint16_t v) {
     p[1] = (uint8_t)(v & 0xFFu);
 }
 
+#ifndef NOBLE_VERIFIED_TCP_ARP_TX
 static inline void wr_be32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)((v >> 24) & 0xFFu);
     p[1] = (uint8_t)((v >> 16) & 0xFFu);
     p[2] = (uint8_t)((v >> 8) & 0xFFu);
     p[3] = (uint8_t)(v & 0xFFu);
 }
+#endif
 
 static inline int32_t tcp_seq_diff(uint32_t a, uint32_t b) {
     return (int32_t)(a - b);
@@ -590,7 +624,36 @@ uint64_t noble_net_get_cksum_precond_rejects(void) {
     return g_noble_cksum_precond_rejects;
 }
 
-#ifndef NOBLE_VERIFIED_CKSUM_ONLY
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+#define PVH_TX_OP_CKSUM_FOLD 1LL
+#define PVH_TX_OP_BUILD_ARP  2LL
+#define PVH_TX_OP_BUILD_TCP  3LL
+
+static noble_pvh_tcp_arp_tx_fn g_noble_tcp_arp_tx_fn = NULL;
+static uint64_t g_noble_tcp_arp_tx_calls = 0ULL;
+static uint64_t g_noble_tcp_arp_tx_rejects = 0ULL;
+static uint8_t  g_tcp_arp_cksum_buf[2048] __attribute__((aligned(64)));
+
+void noble_net_register_tcp_arp_tx_fn(noble_pvh_tcp_arp_tx_fn fn) {
+    g_noble_tcp_arp_tx_fn = fn;
+    g_noble_tcp_arp_tx_calls = 0ULL;
+    g_noble_tcp_arp_tx_rejects = 0ULL;
+}
+
+uint64_t noble_net_get_tcp_arp_tx_calls(void) {
+    return g_noble_tcp_arp_tx_calls;
+}
+
+uint64_t noble_net_get_tcp_arp_tx_rejects(void) {
+    return g_noble_tcp_arp_tx_rejects;
+}
+
+static uint64_t pack_mac48(const uint8_t m[6]) {
+    return ((uint64_t)rd_be32(m) << 16) | (uint64_t)rd_be16(m + 4u);
+}
+#endif
+
+#if !defined(NOBLE_VERIFIED_CKSUM_ONLY) && !defined(NOBLE_VERIFIED_TCP_ARP_TX)
 static uint32_t csum_add_bytes(uint32_t sum, const uint8_t *buf, size_t len) {
     size_t i = 0;
     while (i + 1u < len) {
@@ -612,8 +675,8 @@ static uint16_t csum_finish(uint32_t sum) {
 #endif
 
 /* Routes IPv4 header, ICMP echo, and TCP segment RFC 1071 checksums through Noble's
- * nanoda-proved rfc1071_cksum_u8 kernel whenever registered, enforcing call-contract
- * preconditions (0 <= n < 2^30, 0 <= init_sum < 2^32, non-wrapping span [buf, buf+n)). */
+ * nanoda-proved rfc1071_cksum_u8 kernel (or verified pvh_tcp_arp_tx kernel under
+ * -DNOBLE_VERIFIED_TCP_ARP_TX), enforcing call-contract preconditions. */
 __attribute__((noinline))
 static uint16_t noble_cksum16(const uint8_t *buf, size_t len, uint32_t init_sum) {
     if (g_noble_cksum_fn != NULL) {
@@ -627,7 +690,24 @@ static uint16_t noble_cksum16(const uint8_t *buf, size_t len, uint32_t init_sum)
         }
         g_noble_cksum_precond_rejects++;
     }
-#ifdef NOBLE_VERIFIED_CKSUM_ONLY
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+    if (g_noble_tcp_arp_tx_fn != NULL && len <= 2048u) {
+        uint64_t io[8];
+        noble_net_memset(io, 0u, sizeof(io));
+        io[0] = (uint64_t)init_sum;
+        if (len > 0u) {
+            noble_net_memcpy(g_tcp_arp_cksum_buf, buf, len);
+        }
+        int64_t res = g_noble_tcp_arp_tx_fn(
+            g_tcp_arp_cksum_buf, (uint8_t *)io, PVH_TX_OP_CKSUM_FOLD, (int64_t)len);
+        g_noble_tcp_arp_tx_calls++;
+        if (res >= 0 && res <= 0xFFFFLL) {
+            return (uint16_t)res;
+        }
+    }
+    g_noble_tcp_arp_tx_rejects++;
+    return 0xFFFFu;
+#elif defined(NOBLE_VERIFIED_CKSUM_ONLY)
     return 0xFFFFu;
 #else
     return csum_finish(csum_add_bytes(init_sum, buf, len));
@@ -661,11 +741,13 @@ static uint16_t tcp_ipv4_csum(
 #define NOBLE_ETH_FRAME_MAX   1536u
 
 static uint8_t g_tx_scratch[NOBLE_TX_SCRATCH_CAP];
-#ifdef NOBLE_OS_MODE
+#if defined(NOBLE_OS_MODE) || defined(NOBLE_VERIFIED_TCP_ARP_TX)
 static uint8_t g_eth_tx_frame[2048] __attribute__((aligned(64)));
-static uint8_t g_net_rx_cls_buf[2048] __attribute__((aligned(64)));
 #else
 static uint8_t g_eth_tx_frame[NOBLE_ETH_FRAME_MAX];
+#endif
+#ifdef NOBLE_OS_MODE
+static uint8_t g_net_rx_cls_buf[2048] __attribute__((aligned(64)));
 #endif
 static int g_rx_want_close = 0;
 static int g_rx_want_shutdown = 0;
@@ -872,6 +954,34 @@ static void emit_eth_wrapper(
     }
 }
 
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+static void emit_verified_arp(
+    noble_net_state_t *st,
+    int64_t oper,
+    const uint8_t peer_mac[6],
+    const uint8_t target_ip[4],
+    noble_emit_frame_fn emit_frame,
+    void *emit_ctx) {
+    if (g_noble_tcp_arp_tx_fn == NULL) {
+        g_noble_tcp_arp_tx_rejects++;
+        return;
+    }
+    uint64_t io[8];
+    noble_net_memset(io, 0u, sizeof(io));
+    io[0] = pack_mac48(st->mac);
+    io[1] = (uint64_t)rd_be32(st->guest_ip);
+    io[2] = (peer_mac != NULL) ? pack_mac48(peer_mac) : 0ULL;
+    io[3] = (uint64_t)rd_be32(target_ip);
+    int64_t rc = g_noble_tcp_arp_tx_fn(g_eth_tx_frame, (uint8_t *)io, PVH_TX_OP_BUILD_ARP, oper);
+    g_noble_tcp_arp_tx_calls++;
+    if (rc == 42LL) {
+        emit_eth_wrapper(st, emit_frame, emit_ctx, g_eth_tx_frame, 42u);
+    } else {
+        g_noble_tcp_arp_tx_rejects++;
+    }
+}
+#endif
+
 static void emit_tcp_segment(
     noble_net_state_t *st,
     const uint8_t dst_mac[6],
@@ -892,11 +1002,44 @@ static void emit_tcp_segment(
         payload_len = max_payload;
     }
 
+    uint8_t *f = g_eth_tx_frame;
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+    if (g_noble_tcp_arp_tx_fn == NULL) {
+        g_noble_tcp_arp_tx_rejects++;
+        return;
+    }
+    if (payload_len > 0u && payload != NULL) {
+        noble_net_memcpy(f + ETH_HDR_LEN + 20u + tcp_hdr_len, payload, payload_len);
+    }
+#ifdef NOBLE_OS_MODE
+    uint16_t src_port = (g_active_local_port != 0u) ? g_active_local_port : st->cfg.listen_port;
+#else
+    uint16_t src_port = st->cfg.listen_port;
+#endif
+    uint64_t io[8];
+    io[0] = pack_mac48(dst_mac);
+    io[1] = pack_mac48(st->mac);
+    io[2] = ((uint64_t)rd_be32(st->guest_ip) << 32) | (uint64_t)rd_be32(dst_ip);
+    io[3] = ((uint64_t)src_port << 16) | (uint64_t)dst_port;
+    io[4] = ((uint64_t)seq << 32) | (uint64_t)ack;
+    io[5] = ((uint64_t)(st->ip_id++) << 32) | ((uint64_t)flags << 16) | (uint64_t)win;
+    io[6] = ((uint64_t)(include_mss_opt ? 1u : 0u) << 16) | (uint64_t)NOBLE_TCP_ADV_MSS;
+    io[7] = 0ULL;
+    int64_t eth_tot = g_noble_tcp_arp_tx_fn(f, (uint8_t *)io, PVH_TX_OP_BUILD_TCP, (int64_t)payload_len);
+    g_noble_tcp_arp_tx_calls++;
+    if (eth_tot < 54LL || (size_t)eth_tot > NOBLE_ETH_FRAME_MAX) {
+        g_noble_tcp_arp_tx_rejects++;
+        return;
+    }
+    if (payload_len > 0u && payload != NULL) {
+        st->tcp_tx_bytes += payload_len;
+    }
+    emit_eth_wrapper(st, emit_frame, emit_ctx, f, (size_t)eth_tot);
+#else
     size_t tcp_total = tcp_hdr_len + payload_len;
     size_t ip_total = 20u + tcp_total;
     size_t eth_total = ETH_HDR_LEN + ip_total;
 
-    uint8_t *f = g_eth_tx_frame;
     /* Ethernet header */
     noble_net_memcpy(f + 0u, dst_mac, 6u);
     noble_net_memcpy(f + 6u, st->mac, 6u);
@@ -948,6 +1091,7 @@ static void emit_tcp_segment(
 
     wr_be16(tcp + 16u, tcp_ipv4_csum(st->guest_ip, dst_ip, tcp, tcp_total));
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, eth_total);
+#endif
 }
 
 static uint16_t parse_tcp_mss_option(const uint8_t *tcp, size_t data_off) {
@@ -1024,6 +1168,9 @@ static void handle_arp(
     const uint8_t *sha = arp + 8u;
     const uint8_t *spa = arp + 14u;
 
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+    emit_verified_arp(st, (int64_t)ARP_OPER_REPLY, sha, spa, emit_frame, emit_ctx);
+#else
     uint8_t *f = g_eth_tx_frame;
     noble_net_memcpy(f + 0u, sha, 6u);
     noble_net_memcpy(f + 6u, st->mac, 6u);
@@ -1041,6 +1188,7 @@ static void handle_arp(
     noble_net_memcpy(rep + 24u, spa, 4u);
 
     emit_eth_wrapper(st, emit_frame, emit_ctx, f, ETH_HDR_LEN + ARP_PKT_LEN);
+#endif
 }
 
 static void handle_icmp(
@@ -2912,6 +3060,9 @@ static int virtio_poll_rx_once(noble_net_state_t *st) {
 }
 
 static void send_gratuitous_arp(noble_net_state_t *st) {
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+    emit_verified_arp(st, (int64_t)ARP_OPER_REQ, NULL, st->guest_ip, virtio_emit_frame_cb, NULL);
+#else
     uint8_t *f = g_eth_tx_frame;
     noble_net_memset(f + 0u, 0xFFu, 6u);
     noble_net_memcpy(f + 6u, st->mac, 6u);
@@ -2929,6 +3080,7 @@ static void send_gratuitous_arp(noble_net_state_t *st) {
     noble_net_memcpy(arp + 24u, st->guest_ip, 4u);
 
     emit_eth_wrapper(st, virtio_emit_frame_cb, NULL, f, ETH_HDR_LEN + ARP_PKT_LEN);
+#endif
 }
 
 #ifdef NOBLE_OS_MODE
@@ -2970,6 +3122,9 @@ int noble_net_arp_request(const uint8_t ip[4]) {
         return -1;
     }
     noble_net_state_t *st = &g_serve_state;
+#ifdef NOBLE_VERIFIED_TCP_ARP_TX
+    emit_verified_arp(st, (int64_t)ARP_OPER_REQ, NULL, ip, virtio_emit_frame_cb, NULL);
+#else
     uint8_t *f = g_eth_tx_frame;
     noble_net_memset(f + 0u, 0xFFu, 6u);
     noble_net_memcpy(f + 6u, st->mac, 6u);
@@ -2985,6 +3140,7 @@ int noble_net_arp_request(const uint8_t ip[4]) {
     noble_net_memset(arp + 18u, 0u, 6u);
     noble_net_memcpy(arp + 24u, ip, 4u);
     emit_eth_wrapper(st, virtio_emit_frame_cb, NULL, f, ETH_HDR_LEN + ARP_PKT_LEN);
+#endif
     return 0;
 }
 
