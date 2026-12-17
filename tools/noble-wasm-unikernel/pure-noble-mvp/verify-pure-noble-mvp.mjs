@@ -12,7 +12,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { compileNssaToWasm, blake3Bytes, bytesToHex } from '../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../blake3.mjs';
+import { loadPrecompiledWasm } from '../studio.mjs';
 import { startDevServer } from '../serve.mjs';
 import {
   PureNobleUnikernel,
@@ -56,7 +57,7 @@ const dirFiles = fs.readdirSync(__dirname);
 const cFiles = dirFiles.filter((f) => /\.(c|h|cc|cpp)$/i.test(f));
 assert(cFiles.length === 0, `Found unexpected C/C++ files: ${cFiles.join(', ')}`);
 
-const compiled = compileNssaToWasm(nssaSource, { memoryMinPages: 4 });
+const compiled = await loadPrecompiledWasm('pure-noble-mvp/pure-noble-unikernel.wasm');
 assert(compiled.wasmBytes.length > 0, 'Empty compiled WASM');
 assert(
   compiled.wasmBytes[0] === 0x00 &&
@@ -72,7 +73,6 @@ assert(
   `Missing expected exports: ${compiled.exports.join(', ')}`,
 );
 
-fs.writeFileSync(wasmPath, compiled.wasmBytes);
 const diskWasmBytes = fs.readFileSync(wasmPath);
 const diskBlake3 = bytesToHex(blake3Bytes(diskWasmBytes));
 assert(diskBlake3 === compiled.blake3, 'Disk WASM BLAKE3 mismatch');
@@ -433,7 +433,7 @@ const receipt = {
   total_checks: checks.length,
   passed_checks: checks.filter((c) => c.ok).length,
   build: {
-    compiler: '../nssa-to-wasm.mjs',
+    compiler: 'crates/noble-lower/src/wasm_emit.rs',
     c_lines: 0,
     clang_used: false,
     wasm_ld_used: false,

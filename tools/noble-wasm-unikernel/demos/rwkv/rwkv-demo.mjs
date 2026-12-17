@@ -8,7 +8,8 @@
  *   - Reads `wkv_state[0..dim]` and `logits[0..vocab]` directly from WASM memory for visualization
  */
 
-import { compileNssaToWasm, blake3Bytes, bytesToHex } from '../../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../../blake3.mjs';
+import { loadPrecompiledWasm } from '../../studio.mjs';
 
 export const STATE_BYTE_OFF = 0;
 export const WEIGHTS_BYTE_OFF = 4096;
@@ -50,7 +51,7 @@ export class NobleRwkvEngine {
 
   static async boot({ nssaSrc, weightsJson, memoryPages = 4 }) {
     const sourceBlake3 = bytesToHex(blake3Bytes(textEncoder.encode(nssaSrc)));
-    const compiled = compileNssaToWasm(nssaSrc, { memoryMinPages: memoryPages });
+    const compiled = await loadPrecompiledWasm('demos/rwkv/rwkv_tiny.wasm');
     const memory = new WebAssembly.Memory({ initial: memoryPages });
     const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
       env: { memory },

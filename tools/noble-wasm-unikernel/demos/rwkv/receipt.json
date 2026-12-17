@@ -1,21 +1,21 @@
 {
   "schema": "noble-pure-ssa-rwkv-demo-receipt-v1",
-  "verifiedAtUtc": "2026-12-17T01:33:43.974Z",
+  "verifiedAtUtc": "2026-12-17T08:29:49.946Z",
   "status": "PASS",
   "zeroC": true,
   "zeroClangLlvm": true,
   "zeroJsModelMath": true,
   "zeroExternalDeps": true,
-  "compiler": "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+  "compiler": "crates/noble-lower/src/wasm_emit.rs",
   "source": {
     "file": "tools/noble-wasm-unikernel/demos/rwkv/rwkv_tiny.nssa",
     "bytes": 14268,
     "blake3": "414ded7fd55fbac1944b1fd5027a2f3d74cb74d296e3f7da6d4b2d3fcae8b021"
   },
   "wasm": {
-    "bytes": 4027,
-    "blake3": "cd67d8b4333df2b77d6350e91ff7185e951c9006bab42619c76c627cbd6aa6bd",
-    "compileMs": 6.038,
+    "bytes": 4840,
+    "blake3": "6705a0866296a62578cb9539d142290ba2e995cde51493eb5c7843ecc0d9e4dd",
+    "compileMs": 3.816,
     "exports": [
       "rwkv_reset",
       "rwkv_step"
@@ -41,9 +41,9 @@
   },
   "performance": {
     "benchSteps": 5000,
-    "benchMs": 59.386,
-    "tokensPerSec": 84196,
-    "usPerToken": 11.88
+    "benchMs": 75.502,
+    "tokensPerSec": 66224,
+    "usPerToken": 15.1
   },
   "presets": [
     {
@@ -176,13 +176,13 @@
       "endpoint": "/demos/rwkv/index.html",
       "status": 200,
       "contentType": "text/html; charset=utf-8",
-      "bytes": 24437
+      "bytes": 24449
     },
     {
       "endpoint": "/demos/rwkv/rwkv-demo.mjs",
       "status": 200,
       "contentType": "text/javascript; charset=utf-8",
-      "bytes": 24019
+      "bytes": 24045
     },
     {
       "endpoint": "/demos/rwkv/rwkv_tiny.nssa",
@@ -197,10 +197,10 @@
       "bytes": 36641
     },
     {
-      "endpoint": "/nssa-to-wasm.mjs",
+      "endpoint": "/demos/rwkv/rwkv_tiny.wasm",
       "status": 200,
-      "contentType": "text/javascript; charset=utf-8",
-      "bytes": 46199
+      "contentType": "application/wasm",
+      "bytes": 4840
     }
   ]
 }

@@ -13,7 +13,7 @@ use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
 const PCC_PROD_LOC_CEILING: usize = 16_463;
-const MJS_CEILING: usize = 29;
+const MJS_CEILING: usize = 28;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
     "crates/noble-pcc/src",

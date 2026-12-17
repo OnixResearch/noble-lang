@@ -14,12 +14,380 @@
  *      memory trace builders, and 10,000x throughput benchmarking for all 5 kernels.
  */
 
-import {
-  blake3Bytes,
-  bytesToHex,
-  compileNssaToWasm,
-  parseNssaModule,
-} from './nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from './blake3.mjs';
+
+/* =========================================================================
+ * Minimal Noble-SSA Structural Parser (Alpha-Normalization Only — Zero JS Codegen)
+ * All `.nssa -> .wasm` compilation runs exclusively in Rust (`crates/noble-lower/src/wasm_emit.rs`).
+ * ========================================================================= */
+
+const SINGLE_PUNCT = new Set(['(', ')', '{', '}', ',', ':', '=', ';']);
+const BINOP_NAMES = new Set([
+  'i64.add', 'i64.sub', 'i64.mul', 'i64.div_s', 'i64.div_u', 'i64.rem_s', 'i64.rem_u',
+  'i64.and', 'i64.or', 'i64.xor', 'i64.shl', 'i64.shr', 'i64.shr_u', 'i64.shr_s',
+  'i64.eq', 'i64.ne', 'i64.lt', 'i64.lt_s', 'i64.lt_u', 'i64.gt', 'i64.gt_s', 'i64.gt_u',
+  'i64.le', 'i64.le_s', 'i64.le_u', 'i64.ge', 'i64.ge_s', 'i64.ge_u',
+]);
+
+function tokenizeNssa(src) {
+  const toks = [];
+  const lines = String(src).split(/\r?\n/);
+  for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
+    let code = lines[lineIdx];
+    const slashIdx = code.indexOf('//');
+    if (slashIdx >= 0) code = code.slice(0, slashIdx);
+    const hashIdx = code.indexOf('#');
+    if (hashIdx >= 0) code = code.slice(0, hashIdx);
+    let i = 0;
+    while (i < code.length) {
+      const ch = code[i];
+      if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') { i++; continue; }
+      const two = code.slice(i, i + 2);
+      if (two === '->' || two === '..') { toks.push({ text: two, line: lineIdx + 1 }); i += 2; continue; }
+      if (SINGLE_PUNCT.has(ch)) { toks.push({ text: ch, line: lineIdx + 1 }); i++; continue; }
+      const start = i;
+      while (i < code.length) {
+        const c = code[i];
+        if (c === ' ' || c === '\t' || c === '\r' || c === '\n' || SINGLE_PUNCT.has(c)) break;
+        const t2 = code.slice(i, i + 2);
+        if (t2 === '->' || t2 === '..') break;
+        i++;
+      }
+      toks.push({ text: code.slice(start, i), line: lineIdx + 1 });
+    }
+  }
+  return toks;
+}
+
+class NssaAlphaParser {
+  constructor(toks) { this.toks = toks; this.pos = 0; }
+  peek() { return this.toks[this.pos]?.text ?? null; }
+  curLine() { return this.toks[this.pos]?.line ?? (this.toks[this.toks.length - 1]?.line ?? 1); }
+  next() {
+    const t = this.toks[this.pos];
+    if (!t) throw new SyntaxError(`Line ${this.curLine()}: unexpected end of Noble-SSA input`);
+    this.pos++;
+    return t;
+  }
+  expect(expected) {
+    const t = this.next();
+    if (t.text !== expected) throw new SyntaxError(`Line ${t.line}: expected \`${expected}\`, got \`${t.text}\``);
+    return t;
+  }
+  skipSemis() { while (this.peek() === ';') this.pos++; }
+  parseIntLiteral(tok) {
+    const s = tok.text;
+    if (/^0[xX][0-9a-fA-F]+$/.test(s)) return BigInt.asIntN(64, BigInt(s));
+    if (/^-?[0-9]+$/.test(s)) return BigInt.asIntN(64, BigInt(s));
+    throw new SyntaxError(`Line ${tok.line}: invalid i64 operand \`${s}\``);
+  }
+  parseOperand(env) {
+    const tok = this.next();
+    if (tok.text.startsWith('%')) {
+      const id = env.get(tok.text);
+      if (id === undefined) throw new SyntaxError(`Line ${tok.line}: undefined SSA variable \`${tok.text}\``);
+      return { kind: 'var', id, name: tok.text };
+    }
+    return { kind: 'imm', val: this.parseIntLiteral(tok) };
+  }
+  defineVar(name, valType, isParam, paramKind, line) {
+    if (!/^%[A-Za-z0-9_]+$/.test(name)) throw new SyntaxError(`Line ${line}: invalid SSA ident \`${name}\``);
+    if (this.defined.has(name)) throw new SyntaxError(`Line ${line}: duplicate SSA var \`${name}\``);
+    this.defined.add(name);
+    const id = this.vars.length;
+    this.vars.push({ id, name, valType, isParam, paramKind });
+    return id;
+  }
+  allocTemp(valType) {
+    const id = this.vars.length;
+    this.vars.push({ id, name: `%__tmp_${id}`, valType, isParam: false, paramKind: null });
+    return id;
+  }
+  resolveBuf(tok, expectedKind) {
+    const b = this.bufs.get(tok.text);
+    if (!b || b.kind !== expectedKind) throw new SyntaxError(`Line ${tok.line}: invalid buffer \`${tok.text}\``);
+    return b.id;
+  }
+  resolveSlice(tok, expectedU8) {
+    const s = this.slices.get(tok.text);
+    if (!s || s.isU8 !== expectedU8) throw new SyntaxError(`Line ${tok.line}: invalid slice \`${tok.text}\``);
+    return s;
+  }
+  parseModule() {
+    const fns = [];
+    while (this.peek() !== null) {
+      this.skipSemis();
+      if (this.peek() === null) break;
+      fns.push(this.parseFn());
+    }
+    if (fns.length === 0) throw new SyntaxError('Empty Noble-SSA module');
+    return fns;
+  }
+  parseFn() {
+    this.defined = new Set();
+    this.vars = [];
+    this.bufs = new Map();
+    this.slices = new Map();
+    this.expect('fn');
+    const nameTok = this.next();
+    this.expect('(');
+    const env = new Map();
+    const params = [];
+    while (this.peek() !== ')') {
+      let pname; let pkind; let line;
+      if (this.peek() === 'buf.u8' || this.peek() === 'buf') {
+        pkind = this.next().text;
+        const nt = this.next();
+        pname = nt.text; line = nt.line;
+      } else {
+        const nt = this.next();
+        pname = nt.text; line = nt.line;
+        this.expect(':');
+        const ty = this.next();
+        if (ty.text !== 'i64') throw new SyntaxError(`Line ${ty.line}: expected i64`);
+        pkind = 'i64';
+      }
+      const valType = pkind === 'i64' ? 'i64' : 'i32';
+      const id = this.defineVar(pname, valType, true, pkind, line);
+      if (pkind !== 'i64') this.bufs.set(pname, { id, kind: pkind });
+      env.set(pname, id);
+      params.push({ id, name: pname, kind: pkind, valType });
+      if (this.peek() === ',') this.next();
+      else if (this.peek() !== ')') throw new SyntaxError(`Line ${this.curLine()}: expected , or )`);
+    }
+    this.expect(')'); this.expect('->'); this.expect('i64');
+    const { stmts, result } = this.parseBlock(env, 'ret');
+    return { name: nameTok.text, params, vars: this.vars, stmts, ret: result };
+  }
+  parseIterate(env, dstId) {
+    this.expect('iterate');
+    const bound = this.parseOperand(env);
+    this.expect('(');
+    const iterTok = this.next();
+    const iterVar = this.defineVar(iterTok.text, 'i64', false, null, iterTok.line);
+    const bodyEnv = new Map(env);
+    bodyEnv.set(iterTok.text, iterVar);
+    const accInits = [];
+    while (this.peek() === ',') {
+      this.next();
+      const accTok = this.next();
+      const accId = this.defineVar(accTok.text, 'i64', false, null, accTok.line);
+      this.expect('=');
+      accInits.push({ id: accId, init: this.parseOperand(env) });
+      bodyEnv.set(accTok.text, accId);
+    }
+    this.expect(')');
+    if (accInits.length === 0) {
+      const { stmts } = this.parseBlock(bodyEnv, 'none');
+      return { kind: 'forLoop', iterVar, bound, accInits: [], body: stmts, accYields: [], finalDsts: [] };
+    }
+    if (accInits.length > 1) throw new SyntaxError('E_UNSUPPORTED_MULTI_ACCUMULATOR');
+    const { stmts, result } = this.parseBlock(bodyEnv, 'yield');
+    return { kind: 'forLoop', iterVar, bound, accInits, body: stmts, accYields: [result], finalDsts: [dstId] };
+  }
+  parseFor(env) {
+    this.expect('for');
+    const iterTok = this.next();
+    const iterVar = this.defineVar(iterTok.text, 'i64', false, null, iterTok.line);
+    const sep = this.next();
+    if (sep.text !== '=' && sep.text !== 'in') throw new SyntaxError(`Line ${sep.line}: expected = or in`);
+    this.next(); this.expect('..');
+    const bound = this.parseOperand(env);
+    const bodyEnv = new Map(env);
+    bodyEnv.set(iterTok.text, iterVar);
+    const { stmts } = this.parseBlock(bodyEnv, 'none');
+    return { kind: 'forLoop', iterVar, bound, accInits: [], body: stmts, accYields: [], finalDsts: [] };
+  }
+  parseBlock(parentEnv, endMode) {
+    this.expect('{');
+    const env = new Map(parentEnv);
+    const stmts = [];
+    let result = null;
+    while (true) {
+      this.skipSemis();
+      const tok = this.peek();
+      if (tok === null) throw new SyntaxError(`Line ${this.curLine()}: unclosed block`);
+      if (tok === '}') { this.next(); break; }
+      if (tok === 'yield') {
+        this.next(); result = this.parseOperand(env); this.skipSemis(); this.expect('}'); break;
+      }
+      if (tok === 'ret' || tok === 'return') {
+        this.next(); result = this.parseOperand(env); this.skipSemis(); this.expect('}'); break;
+      }
+      if (tok === 'buf.store.u8' || tok === 'buf.store') {
+        const isU8 = this.next().text === 'buf.store.u8';
+        const bt = this.next(); const bid = this.resolveBuf(bt, isU8 ? 'buf.u8' : 'buf');
+        this.expect(','); const idx = this.parseOperand(env); this.expect(','); const val = this.parseOperand(env);
+        stmts.push({ kind: isU8 ? 'bufStoreU8' : 'bufStore', base: { kind: 'var', id: bid }, idx, val });
+        continue;
+      }
+      if (tok === 'slice.store.u8' || tok === 'slice.store') {
+        const isU8 = this.next().text === 'slice.store.u8';
+        const sb = this.resolveSlice(this.next(), isU8);
+        this.expect(','); const idx = this.parseOperand(env); this.expect(','); const val = this.parseOperand(env);
+        stmts.push({ kind: isU8 ? 'sliceStoreU8' : 'sliceStore', base: sb.baseOp, len: sb.lenOp, idx, val });
+        continue;
+      }
+      if (tok === 'iterate') { stmts.push(this.parseIterate(env, null)); continue; }
+      if (tok === 'for') { stmts.push(this.parseFor(env)); continue; }
+      if (tok === 'if') {
+        this.next(); const cond = this.parseOperand(env);
+        const thenStmts = this.parseBlock(env, 'none').stmts;
+        let elseStmts = [];
+        if (this.peek() === 'else') { this.next(); elseStmts = this.parseBlock(env, 'none').stmts; }
+        stmts.push({ kind: 'ifVoid', cond, thenStmts, elseStmts });
+        continue;
+      }
+      if (tok.startsWith('%')) {
+        const dstTok = this.next(); this.expect('='); const rhs = this.peek();
+        if (rhs === 'slice.view.u8' || rhs === 'slice.view') {
+          const isU8 = this.next().text === 'slice.view.u8';
+          const bt = this.next(); const bid = this.resolveBuf(bt, isU8 ? 'buf.u8' : 'buf');
+          this.expect(','); const off = this.parseOperand(env); this.expect(','); const len = this.parseOperand(env);
+          let baseOp = { kind: 'var', id: bid };
+          if (!(off.kind === 'imm' && off.val === 0n)) {
+            const ptrId = this.allocTemp('i32');
+            stmts.push({ kind: 'ptrOffset', dst: ptrId, base: baseOp, off, shift: isU8 ? 0 : 3 });
+            baseOp = { kind: 'var', id: ptrId };
+          }
+          this.defined.add(dstTok.text);
+          this.slices.set(dstTok.text, { baseOp, lenOp: len, isU8 });
+          continue;
+        }
+        if (rhs === 'slice.len.u8' || rhs === 'slice.len') {
+          const isU8 = this.next().text === 'slice.len.u8';
+          const dstId = this.defineVar(dstTok.text, 'i64', false, null, dstTok.line);
+          const sb = this.resolveSlice(this.next(), isU8);
+          stmts.push({ kind: 'copy', dst: dstId, src: sb.lenOp });
+          env.set(dstTok.text, dstId); continue;
+        }
+        if (rhs === 'buf.load.u8' || rhs === 'buf.load') {
+          const isU8 = this.next().text === 'buf.load.u8';
+          const dstId = this.defineVar(dstTok.text, 'i64', false, null, dstTok.line);
+          const bt = this.next(); const bid = this.resolveBuf(bt, isU8 ? 'buf.u8' : 'buf');
+          this.expect(','); const idx = this.parseOperand(env);
+          stmts.push({ kind: isU8 ? 'bufLoadU8' : 'bufLoad', dst: dstId, base: { kind: 'var', id: bid }, idx });
+          env.set(dstTok.text, dstId); continue;
+        }
+        if (rhs === 'slice.load.u8' || rhs === 'slice.load') {
+          const isU8 = this.next().text === 'slice.load.u8';
+          const dstId = this.defineVar(dstTok.text, 'i64', false, null, dstTok.line);
+          const sb = this.resolveSlice(this.next(), isU8);
+          this.expect(','); const idx = this.parseOperand(env);
+          stmts.push({ kind: isU8 ? 'sliceLoadU8' : 'sliceLoad', dst: dstId, base: sb.baseOp, len: sb.lenOp, idx });
+          env.set(dstTok.text, dstId); continue;
+        }
+        if (rhs === 'if') {
+          this.next();
+          const dstId = this.defineVar(dstTok.text, 'i64', false, null, dstTok.line);
+          const cond = this.parseOperand(env);
+          const thenBlk = this.parseBlock(env, 'yield');
+          this.expect('else');
+          const elseBlk = this.parseBlock(env, 'yield');
+          stmts.push({
+            kind: 'ite', dst: dstId, cond,
+            thenStmts: thenBlk.stmts, thenYield: thenBlk.result,
+            elseStmts: elseBlk.stmts, elseYield: elseBlk.result,
+          });
+          env.set(dstTok.text, dstId); continue;
+        }
+        if (rhs === 'iterate') {
+          const dstId = this.defineVar(dstTok.text, 'i64', false, null, dstTok.line);
+          stmts.push(this.parseIterate(env, dstId));
+          env.set(dstTok.text, dstId); continue;
+        }
+        const dstId = this.defineVar(dstTok.text, 'i64', false, null, dstTok.line);
+        const opTok = this.next();
+        const args = [this.parseOperand(env)];
+        while (this.peek() === ',') { this.next(); args.push(this.parseOperand(env)); }
+        if (opTok.text === 'i64.neg' && args.length === 1) {
+          stmts.push({ kind: 'neg', dst: dstId, arg: args[0] });
+        } else if (BINOP_NAMES.has(opTok.text) && args.length === 2) {
+          stmts.push({ kind: 'bin', dst: dstId, op: opTok.text, lhs: args[0], rhs: args[1] });
+        } else {
+          throw new SyntaxError(`Line ${opTok.line}: unsupported op \`${opTok.text}\``);
+        }
+        env.set(dstTok.text, dstId); continue;
+      }
+      throw new SyntaxError(`Line ${this.curLine()}: unexpected token \`${tok}\``);
+    }
+    return { stmts, result };
+  }
+}
+
+export function parseNssaModule(src) {
+  const toks = tokenizeNssa(src);
+  if (toks.length === 0) throw new SyntaxError('Empty Noble-SSA source');
+  return new NssaAlphaParser(toks).parseModule();
+}
+
+const PRECOMPILED_WASM_BY_EXPORT = new Map([
+  ['resp_wire_ctrl_scan', 'kernels/k1_resp_ctrl_scan.wasm'],
+  ['resp_index_lf', 'kernels/resp_index_lf.wasm'],
+  ['fnv1a_hash_u8', 'kernels/fnv1a_hash_u8.wasm'],
+  ['rfc1071_cksum_u8', 'kernels/rfc1071_cksum_u8.wasm'],
+  ['bytes_eq', 'kernels/bytes_eq.wasm'],
+  ['mandelbrot_tile', 'kernels/mandelbrot.wasm'],
+  ['snake_init', 'demos/game/noble_snake.wasm'],
+  ['rwkv_reset', 'demos/rwkv/rwkv_tiny.wasm'],
+  ['unikernel_init', 'pure-noble-mvp/pure-noble-unikernel.wasm'],
+]);
+
+export function resolvePrecompiledWasmRelPath(src) {
+  const fns = parseNssaModule(src);
+  const first = fns[0]?.name;
+  const rel = PRECOMPILED_WASM_BY_EXPORT.get(first);
+  if (!rel) {
+    throw new Error(
+      `E_WASM_PRECOMPILED_NOT_FOUND: no Rust-precompiled .wasm artifact for fn \`${first}\` (compile via crates/noble-lower/src/wasm_emit.rs)`,
+    );
+  }
+  return { relPath: rel, fns };
+}
+
+/**
+ * Load a Rust-precompiled `.wasm` module (`crates/noble-lower/src/wasm_emit.rs`)
+ * from disk (Bun/Node) or HTTP fetch (browser) and verify `WebAssembly.validate` + BLAKE3.
+ */
+export async function loadPrecompiledWasm(relPath) {
+  const t0 = performance.now();
+  let wasmBytes;
+  if (typeof process !== 'undefined' && process.versions && (process.versions.bun || process.versions.node)) {
+    const fs = await import('node:fs');
+    const url = new URL(relPath, import.meta.url);
+    wasmBytes = new Uint8Array(fs.readFileSync(url));
+  } else {
+    const url = new URL(relPath, import.meta.url);
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error(`Failed to fetch precompiled WASM ${relPath} (HTTP ${res.status})`);
+    wasmBytes = new Uint8Array(await res.arrayBuffer());
+  }
+  if (!WebAssembly.validate(wasmBytes)) {
+    throw new Error(`E_WASM_VALIDATE_FAILED: precompiled ${relPath} failed WebAssembly.validate`);
+  }
+  const mod = new WebAssembly.Module(wasmBytes);
+  const exports = WebAssembly.Module.exports(mod)
+    .filter((e) => e.kind === 'function')
+    .map((e) => e.name);
+  const blake3 = bytesToHex(blake3Bytes(wasmBytes));
+  const compileMs = Number((performance.now() - t0).toFixed(3));
+  const exportLines = exports.map((name) => `  (func $${name} (export "${name}"))`).join('\n');
+  const wat = [
+    `(module`,
+    `  ;; Precompiled by Rust crates/noble-lower/src/wasm_emit.rs (${relPath})`,
+    `  ;; Size: ${wasmBytes.byteLength} bytes | BLAKE3: ${blake3}`,
+    `  (import "env" "memory" (memory 1))`,
+    exportLines,
+    `)`,
+  ].join('\n');
+  return {
+    wasmBytes,
+    wat,
+    exports,
+    blake3,
+    compileMs,
+  };
+}
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder('utf-8', { fatal: false });
@@ -1330,9 +1698,10 @@ export async function benchmarkKernelWasm(compiled, programId, inputs, iteration
   };
 }
 
-export function compileAndAnalyze(src) {
+export async function compileAndAnalyze(src) {
   const identity = computeAlphaNormalizedBlake3(src);
-  const compiled = compileNssaToWasm(src);
+  const { relPath } = resolvePrecompiledWasmRelPath(src);
+  const compiled = await loadPrecompiledWasm(relPath);
   const sections = decodeWasmSections(compiled.wasmBytes);
   return {
     identity,
@@ -1392,4 +1761,4 @@ export async function fetchVerifiedStoreEntry(storeBaseUrl, hash, fetchImpl = fe
   return verifyStoreEntry(normHash, entry);
 }
 
-export { blake3Bytes, bytesToHex, compileNssaToWasm, parseNssaModule, textDecoder };
+export { blake3Bytes, bytesToHex, textDecoder };

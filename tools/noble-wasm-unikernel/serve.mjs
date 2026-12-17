@@ -221,7 +221,6 @@ if (import.meta.main) {
         ['/studio.mjs', 'text/javascript'],
         ['/unikernel.html', 'text/html'],
         ['/noble-vm.mjs', 'text/javascript'],
-        ['/nssa-to-wasm.mjs', 'text/javascript'],
         ['/blake3.mjs', 'text/javascript'],
         ['/protocols/resp.mjs', 'text/javascript'],
         ['/noble-kernels.wasm', 'application/wasm'],
@@ -253,8 +252,7 @@ if (import.meta.main) {
     console.log(`  Content Store:     ${baseUrl}/store  (or ${baseUrl}/?hash=<blake3>)`);
     console.log(`  Unikernel Demo:    ${baseUrl}/unikernel.html`);
     console.log(`  Studio Module:     ${baseUrl}/studio.mjs`);
-    console.log(`  NSSA Compiler:     ${baseUrl}/nssa-to-wasm.mjs`);
-    console.log(`  Noble Kernels:     ${baseUrl}/noble-kernels.wasm (5 direct Noble-SSA kernels)`);
+    console.log(`  Noble Kernels:     ${baseUrl}/noble-kernels.wasm (5 Rust-emitted Noble-SSA kernels)`);
     console.log(`  SDK:               ${baseUrl}/noble-vm.mjs`);
     console.log(`  RESP2 Plugin:      ${baseUrl}/protocols/resp.mjs`);
     console.log(`  RESP Guest:        ${baseUrl}/noble-resp.wasm`);

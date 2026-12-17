@@ -12,7 +12,8 @@
  * the 256-slot KV table) executes inside pure Noble SSA WebAssembly!
  */
 
-import { compileNssaToWasm, blake3Bytes, bytesToHex } from '../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../blake3.mjs';
+import { loadPrecompiledWasm } from '../studio.mjs';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
@@ -563,7 +564,7 @@ export class PureNobleUnikernel {
    */
   static async boot(nssaSourceOrUrl = './pure_unikernel.nssa', opts = {}) {
     const nssaSource = await resolveNssaSource(nssaSourceOrUrl);
-    const compiled = compileNssaToWasm(nssaSource, { memoryMinPages: 4 });
+    const compiled = await loadPrecompiledWasm('pure-noble-mvp/pure-noble-unikernel.wasm');
 
     // Verify BLAKE3 digest integrity of compiled WASM bytes
     const recomputedBlake3 = bytesToHex(blake3Bytes(compiled.wasmBytes));

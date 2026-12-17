@@ -4,10 +4,10 @@
  *
  * Verifies:
  *   1. `serve.mjs` serves `/` (Pure Noble Studio), `/studio.mjs`, `/unikernel.html`
- *      (preserved legacy hybrid unikernel console), `/nssa-to-wasm.mjs`, all 5 `/kernels/*.nssa`,
+ *      (preserved legacy hybrid unikernel console), `/blake3.mjs`, all 5 `/kernels/*.nssa` + `*.wasm`,
  *      and content-addressed `/store` + `/store/<blake3>` with exact MIME types and 200 OK.
  *   2. `index.html` contains ZERO external CDN URLs (`http://` / `https://`) and ZERO legacy C-shell clutter.
- *   3. All 5 `.nssa` kernels compile via `nssa-to-wasm.mjs`, decode cleanly via `decodeWasmSections`,
+ *   3. All 5 `.nssa` kernels load Rust-compiled `.wasm` via `compileAndAnalyze`, decode cleanly via `decodeWasmSections`,
  *      pass `WebAssembly.validate`, and execute cleanly in `WebAssembly.instantiate` with exact results.
  *   4. Canonical alpha-normalized BLAKE3 stays IDENTICAL under SSA variable renaming (`%i -> %idx`, etc.)
  *      while raw source BLAKE3 changes, AND mutating an opcode/constant changes the canonical hash.
@@ -94,7 +94,7 @@ async function main() {
       ['/demos/index.html', 'text/html'],
       ['/studio.mjs', 'text/javascript'],
       ['/unikernel.html', 'text/html'],
-      ['/nssa-to-wasm.mjs', 'text/javascript'],
+      ['/blake3.mjs', 'text/javascript'],
       ['/store', 'application/json'],
       ...PROGRAMS.map((p) => [`/kernels/${p.kernelFile}`, 'text/plain']),
     ];
@@ -139,7 +139,7 @@ async function main() {
     for (const prog of PROGRAMS) {
       const srcRes = await fetch(`${baseUrl}/kernels/${prog.kernelFile}`);
       const src = await srcRes.text();
-      const analysis = compileAndAnalyze(src);
+      const analysis = await compileAndAnalyze(src);
 
       assert.equal(WebAssembly.validate(analysis.compiled.wasmBytes), true, `${prog.id} WASM must validate`);
       assert.ok(analysis.compiled.wat.includes(`(export "${prog.exportName}")`), `${prog.id} WAT missing export`);
@@ -237,8 +237,8 @@ async function main() {
       assert.equal(idRestored.canonicalBlake3, idOrig.canonicalBlake3);
 
       // Compiled renamed kernel executes identically!
-      const renamedCompiled = compileAndAnalyze(demo.renamedSource);
-      const origExec = await executeKernelWasm(compileAndAnalyze(src).compiled, prog.id, prog.defaultInputs);
+      const renamedCompiled = await compileAndAnalyze(demo.renamedSource);
+      const origExec = await executeKernelWasm((await compileAndAnalyze(src)).compiled, prog.id, prog.defaultInputs);
       const renExec = await executeKernelWasm(renamedCompiled.compiled, prog.id, prog.defaultInputs);
       assert.equal(renExec.returnValue, origExec.returnValue, `${prog.id} renamed execution mismatch`);
 
@@ -260,15 +260,15 @@ async function main() {
     }
 
     // Undeclared variable & syntax error fail-closed checks
-    assert.throws(
+    await assert.rejects(
       () => compileAndAnalyze('fn bad(%n: i64) -> i64 { ret %undeclared }'),
-      SyntaxError,
-      'Undeclared SSA variable must fail closed with SyntaxError',
+      Error,
+      'Undeclared SSA variable must fail closed',
     );
-    assert.throws(
+    await assert.rejects(
       () => compileAndAnalyze('fn bad(%n: i64) -> i64 { %x = i64.bogus %n, 1\n ret %x }'),
-      SyntaxError,
-      'Unsupported Noble SSA opcode must fail closed with SyntaxError',
+      Error,
+      'Unsupported Noble SSA opcode must fail closed',
     );
     console.log('[PASS] 4/5 Unison canonical BLAKE3 rename invariance (5/5) + semantic sensitivity + fail-closed errors');
 

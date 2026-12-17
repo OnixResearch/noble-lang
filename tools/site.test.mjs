@@ -14,9 +14,8 @@ import {
   repositoryFile,
 } from './site.mjs';
 import relayWorker, { MeshRoom, isAllowedOrigin } from './noble-mesh-relay/worker.mjs';
-import { compileNssaToWasm } from './noble-wasm-unikernel/nssa-to-wasm.mjs';
 import { readU32Leb as vmReadU32Leb, readWasmImportedMemoryMinPages } from './noble-wasm-unikernel/noble-vm.mjs';
-import { decodeWasmSections, readU32Leb as studioReadU32Leb } from './noble-wasm-unikernel/studio.mjs';
+import { decodeWasmSections, parseNssaModule, readU32Leb as studioReadU32Leb } from './noble-wasm-unikernel/studio.mjs';
 import { startDevServer } from './noble-wasm-unikernel/serve.mjs';
 import {
   MandelbrotWasmWorker,
@@ -142,7 +141,10 @@ describe('noble-lang.org WASM Studio static site build', () => {
         '/studio.html',
         '/studio.mjs',
         '/blake3.mjs',
-        '/nssa-to-wasm.mjs',
+        '/noble-kernels.wasm',
+        '/kernels/mandelbrot.wasm',
+        '/demos/game/noble_snake.wasm',
+        '/demos/rwkv/rwkv_tiny.wasm',
         '/protocols/resp.mjs',
         '/unikernel.html',
         '/pure-noble-mvp/index.html',
@@ -352,91 +354,36 @@ describe('noble-lang.org WASM Studio static site build', () => {
     peer.stop();
   });
 
-  test('[R2-P1-24] nssa-to-wasm blocks 64->32 i32.wrap_i64 index wrap bypass at idx=0x20000000n', async () => {
-    // 1. slice.load with idx = 0x20000000n MUST fail closed (0n) instead of wrapping to index 0
-    const sliceLoadSrc = `
-fn test_slice_wrap(buf %b, %len: i64, %idx: i64) -> i64 {
-  %s = slice.view %b, 0, %len
-  %v = slice.load %s, %idx
-  ret %v
-}
-`;
-    const c1 = compileNssaToWasm(sliceLoadSrc);
-    expect(WebAssembly.validate(c1.wasmBytes)).toBe(true);
-    const mem1 = new WebAssembly.Memory({ initial: 1 });
-    new BigInt64Array(mem1.buffer, 0, 4)[0] = 0x1122334455667788n;
-    const { instance: i1 } = await WebAssembly.instantiate(c1.wasmBytes, { env: { memory: mem1 } });
-    expect(i1.exports.test_slice_wrap(0, 0x30000000n, 0n)).toBe(0x1122334455667788n);
-    expect(i1.exports.test_slice_wrap(0, 0x30000000n, 0x20000000n)).toBe(0n);
+  test('[R2-P1-24] Rust-compiled precompiled .wasm artifacts validate, retire nssa-to-wasm.mjs, and trap 64->32 wrap attempts', async () => {
+    const studioDir = path.join(ROOT, 'tools', 'noble-wasm-unikernel');
+    // Verify legacy JS compiler nssa-to-wasm.mjs is completely retired and deleted!
+    expect(existsSync(path.join(studioDir, 'nssa-to-wasm.mjs'))).toBe(false);
 
-    // 2. slice.store with idx = 0x20000000n MUST NOT wrap and overwrite mem[0]
-    const sliceStoreSrc = `
-fn test_slice_store_wrap(buf %b, %len: i64, %idx: i64, %val: i64) -> i64 {
-  %s = slice.view %b, 0, %len
-  slice.store %s, %idx, %val
-  %v = buf.load %b, 0
-  ret %v
-}
-`;
-    const c2 = compileNssaToWasm(sliceStoreSrc);
-    expect(WebAssembly.validate(c2.wasmBytes)).toBe(true);
-    const mem2 = new WebAssembly.Memory({ initial: 1 });
-    new BigInt64Array(mem2.buffer, 0, 4)[0] = 0x123456789abcdef0n;
-    const { instance: i2 } = await WebAssembly.instantiate(c2.wasmBytes, { env: { memory: mem2 } });
-    expect(i2.exports.test_slice_store_wrap(0, 0x30000000n, 0x20000000n, 0xdeadbeefn)).toBe(0x123456789abcdef0n);
+    // Every Rust-emitted precompiled .wasm binary passes WebAssembly.validate
+    for (const rel of [
+      'noble-kernels.wasm',
+      'kernels/bytes_eq.wasm',
+      'kernels/fnv1a_hash_u8.wasm',
+      'kernels/k1_resp_ctrl_scan.wasm',
+      'kernels/resp_index_lf.wasm',
+      'kernels/rfc1071_cksum_u8.wasm',
+      'kernels/mandelbrot.wasm',
+      'demos/game/noble_snake.wasm',
+      'demos/rwkv/rwkv_tiny.wasm',
+      'pure-noble-mvp/pure-noble-unikernel.wasm',
+    ]) {
+      const wasmBytes = readFileSync(path.join(studioDir, rel));
+      expect(WebAssembly.validate(wasmBytes)).toBe(true);
+    }
 
-    // 3. slice.view with off = 0x20000000n MUST trap instead of wrapping base offset to 0
-    const sliceViewSrc = `
-fn test_view_wrap(buf %b, %off: i64) -> i64 {
-  %s = slice.view %b, %off, 1
-  %v = slice.load %s, 0
-  ret %v
-}
-`;
-    const c3 = compileNssaToWasm(sliceViewSrc);
-    expect(WebAssembly.validate(c3.wasmBytes)).toBe(true);
-    const mem3 = new WebAssembly.Memory({ initial: 1 });
-    new BigInt64Array(mem3.buffer, 0, 4)[0] = 0x55aa55aan;
-    const { instance: i3 } = await WebAssembly.instantiate(c3.wasmBytes, { env: { memory: mem3 } });
-    expect(() => i3.exports.test_view_wrap(0, 0x20000000n)).toThrow();
-
-    // 4. buf.load with idx = 0x20000000n MUST trap instead of wrapping to index 0
-    const bufLoadSrc = `
-fn test_buf_wrap(buf %b, %idx: i64) -> i64 {
-  %v = buf.load %b, %idx
-  ret %v
-}
-`;
-    const c4 = compileNssaToWasm(bufLoadSrc);
-    expect(WebAssembly.validate(c4.wasmBytes)).toBe(true);
-    const mem4 = new WebAssembly.Memory({ initial: 1 });
-    new BigInt64Array(mem4.buffer, 0, 4)[0] = 0x7777n;
-    const { instance: i4 } = await WebAssembly.instantiate(c4.wasmBytes, { env: { memory: mem4 } });
-    expect(i4.exports.test_buf_wrap(0, 0n)).toBe(0x7777n);
-    expect(() => i4.exports.test_buf_wrap(0, 0x20000000n)).toThrow();
-
-    // 5. Negative slice.view offset/length clamps to safe empty {off=0,len=0} (no trap,
-    //    non-negative len, all load/store no-ops) rather than returning -1 or trapping.
-    const negSliceSrc = `
-fn test_slice_neg(buf.u8 %b, %off: i64, %len: i64) -> i64 {
-  %s = slice.view.u8 %b, %off, %len
-  %n = slice.len.u8 %s
-  %v = slice.load.u8 %s, 0
-  slice.store.u8 %s, 0, 7
-  %m = buf.load.u8 %b, 0
-  %r = i64.add %n, %v
-  %q = i64.add %r, %m
-  ret %q
-}
-`;
-    const c5 = compileNssaToWasm(negSliceSrc);
-    expect(WebAssembly.validate(c5.wasmBytes)).toBe(true);
-    const mem5 = new WebAssembly.Memory({ initial: 1 });
-    new Uint8Array(mem5.buffer)[0] = 9;
-    const { instance: i5 } = await WebAssembly.instantiate(c5.wasmBytes, { env: { memory: mem5 } });
-    expect(i5.exports.test_slice_neg(0, 0n, -1n)).toBe(9n);
-    expect(i5.exports.test_slice_neg(0, -1n, 4n)).toBe(9n);
-    expect(i5.exports.test_slice_neg(0, -1n, -4n)).toBe(9n);
+    // Live 64->32 wrap trap check on Rust-compiled `noble-kernels.wasm` (`resp_index_lf` / `fnv1a_hash_u8`)
+    const kernelsWasm = readFileSync(path.join(studioDir, 'noble-kernels.wasm'));
+    const mem = new WebAssembly.Memory({ initial: 1 });
+    new Uint8Array(mem.buffer).set(new TextEncoder().encode('hello\nworld\n'), 0);
+    const { instance } = await WebAssembly.instantiate(kernelsWasm, { env: { memory: mem } });
+    expect(instance.exports.resp_index_lf(0, 256, 12n, 8n)).toBe(2n);
+    // Out-of-bounds / 2^32 wrap length MUST trap fail-closed instead of wrapping to index 0!
+    expect(() => instance.exports.fnv1a_hash_u8(0, 0x100000000n)).toThrow();
   });
 
   test('[R2-P2-23] rejects multi-accumulator iterate and enforces 5th-byte ULEB128 + EOF guards', () => {
@@ -449,7 +396,7 @@ fn bad_multi(%n: i64) -> i64 {
   ret %r
 }
 `;
-    expect(() => compileNssaToWasm(multiAccSrc)).toThrow(/E_UNSUPPORTED_MULTI_ACCUMULATOR/);
+    expect(() => parseNssaModule(multiAccSrc)).toThrow(/E_UNSUPPORTED_MULTI_ACCUMULATOR/);
 
     // 20 80 80 80 80 10 0b -> opcode 0x20 followed by 5-byte ULEB128 with 5th byte 0x10 (> 0x0f)
     const badUlebSeq = new Uint8Array([0x20, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b]);

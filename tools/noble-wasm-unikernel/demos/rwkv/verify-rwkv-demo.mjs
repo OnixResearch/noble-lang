@@ -16,7 +16,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { blake3Bytes, bytesToHex } from '../../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../../blake3.mjs';
 import { startDevServer } from '../../serve.mjs';
 import { NobleRwkvEngine, STATE_BYTE_OFF, WEIGHTS_BYTE_OFF } from './rwkv-demo.mjs';
 
@@ -190,7 +190,7 @@ async function main() {
       ['/demos/rwkv/rwkv-demo.mjs', 'text/javascript'],
       ['/demos/rwkv/rwkv_tiny.nssa', 'text/plain'],
       ['/demos/rwkv/rwkv-weights.json', 'application/json'],
-      ['/nssa-to-wasm.mjs', 'text/javascript'],
+      ['/demos/rwkv/rwkv_tiny.wasm', 'application/wasm'],
     ];
     for (const [ep, mime] of endpoints) {
       const res = await fetch(`${baseUrl}${ep}`);
@@ -211,7 +211,7 @@ async function main() {
     zeroClangLlvm: true,
     zeroJsModelMath: true,
     zeroExternalDeps: true,
-    compiler: 'tools/noble-wasm-unikernel/nssa-to-wasm.mjs',
+    compiler: 'crates/noble-lower/src/wasm_emit.rs',
     source: {
       file: 'tools/noble-wasm-unikernel/demos/rwkv/rwkv_tiny.nssa',
       bytes: Buffer.byteLength(nssaSrc, 'utf8'),

@@ -1063,7 +1063,7 @@
         renamesApplied = demo.renamesApplied;
       }
 
-      const analysis = compileAndAnalyze(displaySource);
+      const analysis = await compileAndAnalyze(displaySource);
       const exec = await executeKernelWasm(analysis.compiled, prog.id, prog.defaultInputs);
 
       elFile.textContent = prog.kernelFile;

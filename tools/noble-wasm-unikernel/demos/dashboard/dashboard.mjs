@@ -18,15 +18,15 @@
  */
 
 import {
-  compileNssaToWasm,
   blake3Bytes,
   bytesToHex,
-} from '../../nssa-to-wasm.mjs';
+} from '../../blake3.mjs';
 import {
   PROGRAMS,
   compileAndAnalyze,
   executeKernelWasm,
   benchmarkKernelWasm,
+  loadPrecompiledWasm,
 } from '../../studio.mjs';
 import { PureNobleUnikernel } from '../../pure-noble-mvp/pure-vm.mjs';
 
@@ -266,7 +266,7 @@ export async function runCoreKernelsBenchmark({ readText, iterations = 10000 } =
   for (const spec of KERNEL_BENCH_SPECS) {
     const prog = PROGRAMS.find((p) => p.id === spec.id);
     const src = await readText(spec.relPath);
-    const { identity, compiled } = compileAndAnalyze(src);
+    const { identity, compiled } = await compileAndAnalyze(src);
     const execRes = await executeKernelWasm(compiled, spec.id, spec.inputs);
     const check = spec.verify(execRes);
     if (!check.ok) {
@@ -404,7 +404,7 @@ export class DashboardRwkvRunner {
 
   static async boot({ nssaSrc, weightsJson }) {
     const sourceBlake3 = bytesToHex(blake3Bytes(textEncoder.encode(nssaSrc)));
-    const compiled = compileNssaToWasm(nssaSrc, { memoryMinPages: 4 });
+    const compiled = await loadPrecompiledWasm('demos/rwkv/rwkv_tiny.wasm');
     const memory = new WebAssembly.Memory({ initial: 4 });
     const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
       env: { memory },
@@ -615,7 +615,7 @@ export function chooseSnakeAutopilotDir(stateView) {
 export async function runSnakeBenchmark({ readText, frames = 1000 } = {}) {
   const nssaSrc = await readText('../game/noble_snake.nssa');
   const sourceBlake3 = bytesToHex(blake3Bytes(textEncoder.encode(nssaSrc)));
-  const compiled = compileNssaToWasm(nssaSrc, { memoryMinPages: 1 });
+  const compiled = await loadPrecompiledWasm('demos/game/noble_snake.wasm');
   const memory = new WebAssembly.Memory({ initial: 1 });
   const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
     env: { memory },

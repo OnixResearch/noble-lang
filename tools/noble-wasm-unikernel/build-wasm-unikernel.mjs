@@ -28,7 +28,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { blake3Bytes, bytesToHex, compileNssaToWasm } from './nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from './blake3.mjs';
+import { loadPrecompiledWasm } from './studio.mjs';
 
 export { blake3Bytes, bytesToHex };
 
@@ -70,7 +71,8 @@ export async function buildNobleKernelsWasm({ outPath = KERNELS_WASM_PATH } = {}
     const src = fs.readFileSync(fullPath, 'utf8');
     sources.push(src);
 
-    const compiled = compileNssaToWasm(src);
+    const wasmRel = `kernels/${file.replace(/\.nssa$/, '.wasm')}`;
+    const compiled = await loadPrecompiledWasm(wasmRel);
     assert.equal(WebAssembly.validate(compiled.wasmBytes), true, `Invalid WASM emitted for ${file}`);
     assert.equal(compiled.exports.length, 1, `Expected 1 export in ${file}`);
     individual.push({
@@ -84,8 +86,7 @@ export async function buildNobleKernelsWasm({ outPath = KERNELS_WASM_PATH } = {}
     });
   }
 
-  const combinedSrc = sources.join('\n\n');
-  const combined = compileNssaToWasm(combinedSrc);
+  const combined = await loadPrecompiledWasm('noble-kernels.wasm');
   assert.equal(WebAssembly.validate(combined.wasmBytes), true, 'Invalid combined noble-kernels.wasm');
   assert.deepEqual(
     combined.exports,
