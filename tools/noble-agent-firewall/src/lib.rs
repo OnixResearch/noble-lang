@@ -16,6 +16,7 @@ pub mod audit;
 pub mod egress;
 pub mod engine;
 pub mod error;
+pub mod fleet_policy_bridge;
 #[cfg(feature = "posix-host")]
 pub mod io;
 pub mod policy;
@@ -34,6 +35,11 @@ pub use engine::{
     ValidatedMcpRequest, VerifiedFirewallDecision,
 };
 pub use error::FirewallError;
+pub use fleet_policy_bridge::{
+    enforce_fleet_dev_key_firewall, FleetPolicyRules, FleetToolAction, FleetToolKind,
+    FleetToolPolicyGate, KilnAction, LatticeAction, MnemeAction, VeinAction,
+    VerifiedFleetToolDecision,
+};
 #[cfg(feature = "posix-host")]
 pub use policy::authenticate_policy_bundle_from_paths;
 pub use policy::{
