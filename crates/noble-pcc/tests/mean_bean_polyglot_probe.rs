@@ -1,8 +1,9 @@
 #![forbid(unsafe_code)]
 //! Polyglot 4th-Kernel (`paul-snively/mean-bean`) Wrapper & Hygiene Integration Tests.
 //!
-//! Validates fail-closed behavior of `scripts/verify-mean-bean-4th-kernel.sh` and enforces
-//! zero host-local paths across both the wrapper script and `docs/mean-bean-polyglot-4th-kernel.md`.
+//! Validates fail-closed behavior of `cargo xtask verify-mean-bean-4th-kernel`
+//! (`xtask/src/lean_checks.rs`) and enforces zero host-local paths across both
+//! `xtask/src/lean_checks.rs` and `docs/mean-bean-polyglot-4th-kernel.md`.
 
 use std::fs;
 #[cfg(unix)]
@@ -10,6 +11,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::OnceLock;
 
 const EXPECTED_SCHEMA: &str = "noble-mean-bean-4th-kernel/v1";
 const MINIMAL_VALID_NDJSON: &str = concat!(
@@ -56,12 +58,51 @@ fn repo_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn wrapper_script_path() -> PathBuf {
-    repo_root().join("scripts/verify-mean-bean-4th-kernel.sh")
+fn lean_checks_source_path() -> PathBuf {
+    repo_root().join("xtask/src/lean_checks.rs")
 }
 
 fn report_doc_path() -> PathBuf {
     repo_root().join("docs/mean-bean-polyglot-4th-kernel.md")
+}
+
+fn xtask_binary_path() -> &'static Path {
+    static XTASK_BIN: OnceLock<PathBuf> = OnceLock::new();
+    XTASK_BIN
+        .get_or_init(|| {
+            let current = std::env::current_exe().expect("locate current test executable");
+            let profile_dir = current
+                .parent()
+                .and_then(Path::parent)
+                .expect("target/<profile> directory");
+            let is_release = profile_dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n == "release");
+
+            let mut build = Command::new(env!("CARGO"));
+            build
+                .current_dir(repo_root())
+                .args(["build", "--offline", "--package", "xtask", "--bin", "xtask"]);
+            if is_release {
+                build.arg("--release");
+            }
+            let out = build.output().expect("build xtask binary for probe tests");
+            assert!(
+                out.status.success(),
+                "cargo build --offline -p xtask failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let bin = profile_dir.join(format!("xtask{}", std::env::consts::EXE_SUFFIX));
+            assert!(
+                bin.is_file(),
+                "compiled xtask binary not found at {}",
+                bin.display()
+            );
+            bin
+        })
+        .as_path()
 }
 
 fn write_executable_script(path: &Path, body: &str) {
@@ -88,8 +129,9 @@ fn compute_sha256_hex(path: &Path) -> String {
 }
 
 fn run_wrapper(args: &[&str], extra_env: &[(&str, &str)]) -> (Option<i32>, serde_json::Value) {
-    let mut cmd = Command::new(wrapper_script_path());
-    cmd.args(args)
+    let mut cmd = Command::new(xtask_binary_path());
+    cmd.arg("verify-mean-bean-4th-kernel")
+        .args(args)
         .env_remove("NOBLE_BEAN_BIN")
         .env_remove("NOBLE_MEAN_BIN");
     for &(k, v) in extra_env {
@@ -97,7 +139,7 @@ fn run_wrapper(args: &[&str], extra_env: &[(&str, &str)]) -> (Option<i32>, serde
     }
     let out = cmd
         .output()
-        .expect("execute scripts/verify-mean-bean-4th-kernel.sh");
+        .expect("execute xtask verify-mean-bean-4th-kernel");
     let stdout = String::from_utf8(out.stdout).expect("wrapper stdout must be UTF-8");
     let stderr = String::from_utf8(out.stderr).expect("wrapper stderr must be UTF-8");
     let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| {
@@ -334,15 +376,15 @@ fn wrapper_propagates_accept_reject_decline_and_mean_env_fallback() {
 
 #[test]
 fn docs_and_wrapper_have_zero_host_local_paths_and_required_contracts() {
-    let script_path = wrapper_script_path();
+    let source_path = lean_checks_source_path();
     let doc_path = report_doc_path();
 
-    let script_text = fs::read_to_string(&script_path).expect("read verify-mean-bean-4th-kernel.sh");
+    let source_text = fs::read_to_string(&source_path).expect("read xtask/src/lean_checks.rs");
     let doc_text = fs::read_to_string(&doc_path).expect("read mean-bean-polyglot-4th-kernel.md");
 
     let forbidden_prefixes = ["/home/", "/Users/", "/users/", "/tmp/"];
     for &(label, text) in &[
-        ("scripts/verify-mean-bean-4th-kernel.sh", script_text.as_str()),
+        ("xtask/src/lean_checks.rs", source_text.as_str()),
         ("docs/mean-bean-polyglot-4th-kernel.md", doc_text.as_str()),
     ] {
         for forbidden in forbidden_prefixes {
@@ -353,16 +395,14 @@ fn docs_and_wrapper_have_zero_host_local_paths_and_required_contracts() {
         }
     }
 
-    #[cfg(unix)]
-    {
-        let mode = fs::metadata(&script_path)
-            .expect("stat wrapper script")
-            .permissions()
-            .mode();
-        assert_ne!(
-            mode & 0o111,
-            0,
-            "scripts/verify-mean-bean-4th-kernel.sh must be executable"
+    for required_code in [
+        "#![forbid(unsafe_code)]",
+        "pub fn run_verify_mean_bean",
+        EXPECTED_SCHEMA,
+    ] {
+        assert!(
+            source_text.contains(required_code),
+            "xtask/src/lean_checks.rs missing required contract `{required_code}`"
         );
     }
 
