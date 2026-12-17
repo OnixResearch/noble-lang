@@ -142,7 +142,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "noble_tcb_hygiene",
-            "description": "Run ./scripts/check-tcb-hygiene.sh (static TCB & downward prod-LOC ratchet gates) and return structured pass/fail lines plus prod_loc.",
+            "description": "Run cargo xtask check-tcb-hygiene (static TCB & downward prod-LOC ratchet gates) and return structured pass/fail lines plus prod_loc.",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -151,7 +151,7 @@ pub fn mcp_tools_schema() -> Value {
         },
         {
             "name": "noble_vermilion_status",
-            "description": "Run ./scripts/verify-vermilion-core.sh (Vermilion -> Lean 4 #vrml_audit probe with solver provenance) and return the structured JSON probe report.",
+            "description": "Run cargo xtask verify-vermilion-core (Vermilion -> Lean 4 #vrml_audit probe with solver provenance) and return the structured JSON probe report.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -864,14 +864,23 @@ impl NobleMcpServer {
         Ok(Value::Object(out))
     }
 
+    fn run_xtask(&self, subcommand: &str, extra_args: &[String]) -> SubprocessOutput {
+        if let Some(xtask_bin) = locate_workspace_binary("xtask", &self.repo_root_real) {
+            let mut args = Vec::with_capacity(1 + extra_args.len());
+            args.push(subcommand.to_string());
+            args.extend(extra_args.iter().cloned());
+            return run_subprocess(&xtask_bin, &args, &self.repo_root_real);
+        }
+        let mut args = Vec::with_capacity(2 + extra_args.len());
+        args.push("xtask".to_string());
+        args.push(subcommand.to_string());
+        args.extend(extra_args.iter().cloned());
+        run_subprocess(Path::new("cargo"), &args, &self.repo_root_real)
+    }
+
     fn tool_tcb_hygiene(&self, args: &Value) -> Result<Value, McpRpcError> {
         assert_allowed_keys(args, &[], "noble_tcb_hygiene")?;
-        let script_path = self.repo_root_real.join("scripts/check-tcb-hygiene.sh");
-        let run = run_subprocess(
-            Path::new("bash"),
-            &[script_path.to_string_lossy().into_owned()],
-            &self.repo_root_real,
-        );
+        let run = self.run_xtask("check-tcb-hygiene", &[]);
         let combined = format!("{}\n{}", run.stdout, run.stderr);
         let mut passed = Vec::new();
         let mut failed = Vec::new();
@@ -937,8 +946,7 @@ impl NobleMcpServer {
             ));
         }
 
-        let script_path = self.repo_root_real.join("scripts/verify-vermilion-core.sh");
-        let mut cli_args = vec![script_path.to_string_lossy().into_owned()];
+        let mut cli_args = Vec::new();
         if all_modules {
             cli_args.push("--all-modules".to_string());
         } else if let Some(mods_val) = obj.get("modules") {
@@ -997,7 +1005,7 @@ impl NobleMcpServer {
             cli_args.push(deduped.join(","));
         }
 
-        let run = run_subprocess(Path::new("bash"), &cli_args, &self.repo_root_real);
+        let run = self.run_xtask("verify-vermilion-core", &cli_args);
         let parsed = try_parse_json(&run.stdout);
         let mut out = Map::new();
         out.insert("trust_role".to_string(), json!(TRUST_ROLE));

@@ -68,9 +68,9 @@ in
       "'W23-REFL-PARSE NEG-CONTROLS PASS' 'W23-AARCH64-T1 PASS'" "roots-ok"),
     run 3 ("test \"$(cat)\" = compiler-built; " ++ check "\"${CARGO_TARGET_DIR:-target}/debug/noble-ci-gates\" check-full-parser-refinement --check --strict-release-claim --strict-route-ledger --noble-lower \"${CARGO_TARGET_DIR:-target}/debug/noble-lower\""
       "'PASS (execution agreement)'" "parser-ok"),
-    run 4 (check "bash scripts/verify-verus.sh"
+    run 4 (check "cargo --locked --offline xtask verify-verus"
       "'PASS [PINNED-CLOSURE]'" "verus-ok"),
-    run 5 (check "bash scripts/verify-pqc-ci.sh --mode proof-boundaries"
+    run 5 (check "cargo --locked --offline xtask verify-pqc-ci --mode proof-boundaries"
       "'PASS: PQC-CI proof-boundaries mode' 'NobleByteLevenshtein verified' 'NoblePackedLevenshtein verified' 'NobleBlocksLevenshtein verified' 'NobleFullParserExecution verified' 'NobleProtocolExecution verified' 'NobleProtocolVectors verified' 'NobleProtocolComplete verified' 'NobleCtComposition verified'" "lean-ok"),
     (config 6 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["receipt", "facade", "roots", "parser", "verus", "lean"] },
     run 7 "result=$(cat); for tag in receipt-ok facade-ok roots-ok parser-ok verus-ok lean-ok; do case \"$result\" in *\"$tag\"*) ;; *) echo missing; exit 0;; esac; done; echo complete",

@@ -91,10 +91,10 @@ in
       "'authenticated_bytes_declarations_and_verdict_downgrades ... ok' 'test_fat_multi_isa_pack_dispatch_and_negative_controls ... ok'" "pack-ok"),
     run 9 (check "cargo test --locked --offline -p noble-tools --test tools_integration -- --format pretty"
       "'evidence_transport_positive_and_all_fail_closed_controls ... ok' 'crypto_so_build_coverage_and_parser_negative_controls ... ok'" "transport-ok"),
-    run 10 (check "bash scripts/check-tcb-hygiene.sh"
+    run 10 (check "cargo --locked --offline xtask check-tcb-hygiene"
       "ALL_TCB_HYGIENE_GATES_PASSED" "tcb-ok"),
-    run 11 (check "python3 -B -m unittest discover -v -s scripts/tests"
-      "test_failed_lowering_beside_successful_module_is_not_full_verification test_weakened_postcondition_fails_even_when_aggregate_passes OK" "reports-ok"),
+    run 11 (check "cargo test --locked --offline -p xtask -- --format pretty"
+      "'failed_lowering_beside_successful_module_is_not_full_verification ... ok' 'weakened_postcondition_fails_even_when_aggregate_passes ... ok' 'test result: ok.'" "reports-ok"),
     run 12 (check "cargo run --locked --offline -p noble-ci-gates --bin noble-ci-gates -- check-tcb-rule-ledger"
       "'\"tcb_lock_verified\":true'" "ruleledger-ok"),
     (config 13 "merge" "") & { merge_policy = "collect", merge_required_inputs = ["authority", "package", "leaf", "execd", "firewall", "relay", "route", "embed", "pack", "transport", "tcb", "reports", "ruleledger"] },

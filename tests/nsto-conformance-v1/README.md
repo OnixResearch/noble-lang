@@ -8,7 +8,7 @@ Deterministic cross-language conformance matrix for the Wave 54 `NSTO` v1 proof-
 - It does **not** replay Lean 4.35 proof exports.
 
 ## Suite Contents
-- `generate_nsto_fixtures.py`: Deterministic zero-dependency generator producing compact fixtures (`1,784 B < 16 KB`) and `conformance_vectors.json`.
+- `cargo xtask generate-nsto-fixtures`: Deterministic pure-Rust generator producing compact fixtures (`1,784 B < 16 KB`) and `conformance_vectors.json`.
 - `fixtures/`:
   - `x86_64_v1.nsto` (208 B): Valid `x86_64-baseline` artifact with 2 real executable functions (`add_u32_v1`, `xor_tag_v1`) and 3B `0xCC` inter-body gap.
   - `x86_64_v2_hotswap.nsto` (312 B): Valid `x86_64-baseline` hot-swap successor (`v2 <= v1`) with 3 entries, shifted `body_offset`s (`16->32`, `24->48`), tighter `cap_mask` & `stack_bound_bytes`, and a newly appended `mul_u32` slot.

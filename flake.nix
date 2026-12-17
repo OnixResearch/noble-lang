@@ -49,7 +49,7 @@
       #   byte-for-byte patched binary hashes (unpatched upstream hashes are also recorded in
       #   `verifierProvenance` for transparent ELF/Nix auditability).
       # - `brittonr/vermilion` is pinned to exact git commit `e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`
-      #   and enforced fail-closed by `scripts/verify-vermilion-core.sh` (unless `--allow-unpinned-vermilion`).
+      #   and enforced fail-closed by `cargo xtask verify-vermilion-core` (unless `--allow-unpinned-vermilion`).
       verifierPins = builtins.fromJSON (builtins.readFile ./pins/verifier-toolchain.json);
       verifiers = import ./nix/verifiers.nix {
         inherit pkgs lean nixpkgsRev;
@@ -584,6 +584,19 @@ PY
         };
       };
 
+      noble-xtask = rustPlatform.buildRustPackage {
+        pname = "xtask";
+        version = "0.1.0";
+        src = self;
+        cargoBuildFlags = [ "-p" "xtask" ];
+        cargoLock.lockFile = ./Cargo.lock;
+        doCheck = false;
+        meta = {
+          description = "Pure-Rust cargo xtask automation replacing repository bash and Python scripts";
+          mainProgram = "xtask";
+        };
+      };
+
       rust-tcb-lap-and-gates = rustPlatform.buildRustPackage {
         pname = "noble-rust-tcb-lap-and-gates";
         version = "0.1.0";
@@ -718,12 +731,10 @@ PY
         version = "0.1.0";
         src = self;
         nativeBuildInputs = [
-          pkgs.python3
+          noble-xtask
           pkgs.git
           pkgs.llvmPackages_21.clang-unwrapped
           pkgs.coreutils
-          pkgs.gnugrep
-          pkgs.findutils
         ];
         dontConfigure = true;
         dontFixup = true;
@@ -735,18 +746,17 @@ PY
           WORK="$TMPDIR/repo"
           cp -a "$src" "$WORK"
           chmod -R u+w "$WORK"
-          patchShebangs "$WORK/scripts"
           cd "$WORK"
 
-          # Create a clean git index over the flake source tree so `git ls-files '*.mjs'`
+          # Create a clean git index over the flake source tree so `git ls-files`
           # executes identically inside Nix's pure sandbox.
           git init -q
           git add -A
 
           export NOBLE_FREESTANDING_CLANG="${pkgs.llvmPackages_21.clang-unwrapped}/bin/clang"
 
-          echo "=== [1/2] ./scripts/check-tcb-hygiene.sh ==="
-          bash ./scripts/check-tcb-hygiene.sh | tee "$TMPDIR/tcb-hygiene.log"
+          echo "=== [1/2] xtask check-tcb-hygiene ==="
+          xtask check-tcb-hygiene | tee "$TMPDIR/tcb-hygiene.log"
 
           echo "=== [2/2] Multi-target freestanding C99 zero-POSIX compile check ==="
           for tgt in x86_64-unknown-none aarch64-unknown-none wasm32-unknown-unknown; do
@@ -767,7 +777,7 @@ PY
           runHook postInstall
         '';
         meta = {
-          description = "Static TCB hygiene gates (13/13) and 3-target freestanding C99 zero-POSIX compile check";
+          description = "Static TCB hygiene gates (14/14) and 3-target freestanding C99 zero-POSIX compile check";
         };
       };
 
@@ -777,9 +787,11 @@ PY
           sdkWorkflowSrc = lib.fileset.toSource {
             root = ./.;
             fileset = lib.fileset.unions [
+              ./.cargo
               ./Cargo.toml
               ./Cargo.lock
               ./crates
+              ./xtask
               ./pins
               ./examples/sdk-python
               ./examples/sdk-bun
@@ -800,6 +812,7 @@ PY
           nativeBuildInputs = [
             rust
             rustPlatform.cargoSetupHook
+            noble-xtask
             pkgs.python3
             pkgs.bun
             pkgs.go
@@ -836,7 +849,7 @@ PY
             (cd examples/sdk-go && go test -count=1 -v ./...) 2>&1 | tee -a "$LOG"
 
             echo "=== [4/5] 5-Verifier Cross-Language .npkg Differential Fuzzer (250 seeded cases: Python, Bun, Go, noble-witness-check, #![no_std] noble-verify-core) ===" | tee -a "$LOG"
-            python3 tests/npkg-conformance-v1/diff_fuzz_5_verifiers.py --seed 53 --cases 250 2>&1 | tee -a "$LOG"
+            xtask diff-fuzz-5-verifiers --seed 53 --cases 250 2>&1 | tee -a "$LOG"
 
             echo "=== [5/5] Nickel static typecheck + export validation (workflows/*.ncl) ===" | tee -a "$LOG"
             python3 - "$PWD/workflows" <<'PY' 2>&1 | tee -a "$LOG"
@@ -2707,6 +2720,7 @@ ${verifyModuleCalls}
           noble-agent-firewall
           noble-pack
           noble-witness-check
+          noble-xtask
           ;
         bun = pkgs.bun;
         b3sum = pkgs.b3sum;

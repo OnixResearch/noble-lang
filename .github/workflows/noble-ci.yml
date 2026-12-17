@@ -12,12 +12,12 @@
 #      1-bit NVMe/GPU tamper DENY, and closed `ClaimRegistry` verification).
 #   2. `bun-and-hygiene` (ubuntu-24.04):
 #      Runs all fast Bun verification suites (Spec Dossier, MCP server & 4-skill confinement
-#      101/101 gate, `./scripts/noble skill list` + zero host-local path check, D2 Linkset live
+#      101/101 gate, `cargo xtask noble skill list` + zero host-local path check, D2 Linkset live
 #      JS<->Rust interop, Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions,
 #      Mneme vault hygiene, static TCB hygiene `prod_loc <= 45,156`, zero `.olean` check, and
-#      Verus custody-script static audit). Never masks missing Verus with a silent `SKIP`.
+#      Verus custody-module static audit). Never masks missing Verus with a silent `SKIP`.
 #   3. `verus-pinned-proof-gate` (self-hosted Nix proof runner):
-#      Mandatory fail-closed Verus verification job executing `./scripts/verify-verus.sh` over
+#      Mandatory fail-closed Verus verification job executing `cargo xtask verify-verus` over
 #      the pinned immutable `/nix/store/` Verus + Rust 1.95.0 closure with ZERO `SKIP` fallback
 #      and ZERO `--allow-unpinned-verus` override.
 #   4. `release-bundle-embed` (ubuntu-24.04):
@@ -155,7 +155,7 @@ jobs:
           echo "PASS: standalone package controls; live certified export runs on the pinned proof host"
 
       - name: Check coverage and provenance refusals
-        run: bash scripts/test-gate-coverage-controls.sh
+        run: cargo xtask test-gate-coverage-controls
 
       - name: Enforce Wave 3-7 Anneal pre-flight, Option B facade, Kernel Arena & CNSA 2.0 machine-byte proof integration gates
         run: |
@@ -172,8 +172,8 @@ jobs:
             --test mldsa87_poly_option_b_proof \
             --test mlkem1024_poly_option_b_proof
 
-      - name: Build release verifiers, compiler, synth checker, CLI tools and CI gates
-        run: cargo build --locked --release -p noble-pcc -p noble-witness-check -p noble-lower -p noble-ci-gates -p noble-spec-dossier -p noble-tools --bins
+      - name: Build release verifiers, compiler, synth checker, CLI tools, xtask and CI gates
+        run: cargo build --locked --release -p noble-pcc -p noble-witness-check -p noble-lower -p noble-ci-gates -p noble-spec-dossier -p noble-tools -p xtask --bins
 
       - name: Enforce Step 3 noble-synth-check zero-embedded-source blindness, 10,000-case differential parity & generic --dossier gate
         run: |
@@ -197,7 +197,7 @@ jobs:
       - name: Compile all 9 CNSA 2.0 PQC .nssa kernels (store-world + regalloc) and assert exact byte-for-byte equality with Lean chunks
         env:
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
-        run: bash scripts/verify-pqc-ci.sh --mode hosted --noble-lower "$NOBLE_LOWER_BIN"
+        run: cargo xtask verify-pqc-ci --mode hosted --noble-lower "$NOBLE_LOWER_BIN"
 
       - name: Run required End-to-End Release Profile & Claim Registry Gate (verify-release-profile + check-claim-registry)
         env:
@@ -205,7 +205,7 @@ jobs:
           NOBLE_LOWER_BIN: ${{ github.workspace }}/target/release/noble-lower
         run: target/release/noble-ci-gates verify-release-claims --check-only
 
-      - name: Upload release verifiers, noble-lower, noble-ci-gates, noble-spec-dossier and noble-tools
+      - name: Upload release verifiers, noble-lower, noble-ci-gates, noble-spec-dossier, noble-tools and xtask
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: noble-pcc-release
@@ -216,6 +216,7 @@ jobs:
             target/release/noble-ci-gates
             target/release/noble-spec-dossier
             target/release/noble-tools
+            target/release/xtask
           if-no-files-found: error
           retention-days: 1
 
@@ -236,9 +237,9 @@ jobs:
           name: noble-pcc-release
           path: target/release
 
-      - name: Verify downloaded verifiers, noble-lower, noble-ci-gates, noble-spec-dossier and noble-tools are executable
+      - name: Verify downloaded verifiers, noble-lower, noble-ci-gates, noble-spec-dossier, noble-tools and xtask are executable
         run: |
-          for exe in target/release/noble-pcc target/release/noble-witness-check target/release/noble-lower target/release/noble-ci-gates target/release/noble-spec-dossier target/release/noble-tools; do
+          for exe in target/release/noble-pcc target/release/noble-witness-check target/release/noble-lower target/release/noble-ci-gates target/release/noble-spec-dossier target/release/noble-tools target/release/xtask; do
             chmod +x "$exe"
             test -x "$exe"
           done
@@ -264,10 +265,10 @@ jobs:
       - name: Enforce bundled AI skills CLI listing & zero host-local paths in skills/
         run: |
           set -euo pipefail
-          SKILL_LIST="$(./scripts/noble skill list | tee /dev/stderr)"
+          SKILL_LIST="$(target/release/xtask noble skill list | tee /dev/stderr)"
           for s in noble-spec-authoring noble-nssa-synth noble-proof-scaling noble-boundary-audit; do
             if ! printf '%s\n' "$SKILL_LIST" | grep -q "^${s}[[:space:]]"; then
-              echo "ERROR: bundled skill '${s}' missing from './scripts/noble skill list'" >&2
+              echo "ERROR: bundled skill '${s}' missing from 'target/release/xtask noble skill list'" >&2
               exit 1
             fi
           done
@@ -299,15 +300,15 @@ jobs:
         run: target/release/noble-ci-gates verify-release-claims --check-only
 
       - name: Enforce Mneme vault hygiene gate
-        run: ./scripts/sync-mneme-vault.sh --check-hygiene-only
+        run: target/release/xtask sync-mneme-vault --check-hygiene-only
 
       - name: Enforce Verus pinned-closure gate contract (fail-closed static custody check; full replay enforced by verus-pinned-proof-gate job)
         run: |
-          test -x ./scripts/verify-verus.sh
-          grep -q 'PINNED_CLOSURE_SHA256' ./scripts/verify-verus.sh
-          grep -q 'E_VERUS_UNPINNED_OVERRIDE_FORBIDDEN' ./scripts/verify-verus.sh
-          grep -q 'lib::pvh_pt_audit::audit_r5_boot_image' ./scripts/verify-verus.sh
-          echo "PASS: Verus custody script pins closure digests, forbids release overrides, and requires audit_r5_boot_image (live Verus execution enforced fail-closed by verus-pinned-proof-gate)"
+          test -f xtask/src/verify_verus.rs
+          grep -q 'PINNED_CLOSURE_SHA256' xtask/src/verify_verus.rs
+          grep -q 'E_VERUS_UNPINNED_OVERRIDE_FORBIDDEN' xtask/src/verify_verus.rs
+          grep -q 'lib::pvh_pt_audit::audit_r5_boot_image' xtask/src/verify_verus.rs
+          echo "PASS: Verus custody module (xtask/src/verify_verus.rs) pins closure digests, forbids release overrides, and requires audit_r5_boot_image (live Verus execution enforced fail-closed by verus-pinned-proof-gate)"
 
       - name: Enforce Machine-Verified TCB Rule Ledger, Bedrock LOC Firewall & tcb.lock Gate
         run: target/release/noble-ci-gates check-tcb-rule-ledger
@@ -319,7 +320,7 @@ jobs:
         run: target/release/noble-ci-gates verus-ast-audit
 
       - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 45,156)
-        run: ./scripts/check-tcb-hygiene.sh
+        run: target/release/xtask check-tcb-hygiene
 
       - name: Enforce zero stray .olean files in proof directories
         run: |
@@ -380,7 +381,7 @@ jobs:
 
       - name: Build the consumer release bundle (crypto, parse & LMS-signed 4-ISA fat .npkg)
         run: |
-          bash tools/noble-release/build-consumer-bundle.sh \
+          cargo xtask build-consumer-bundle \
             --out-dir "$RUNNER_TEMP/bundle-out" \
             --witness-bin target/release/noble-witness-check \
             --pack-bin target/noble-pack/release/noble-pack \
@@ -578,7 +579,7 @@ jobs:
       - name: Compile NobleLiteralFindAvx2ByteProof and audit every theorem's axioms
         run: |
           set -euo pipefail
-          bash scripts/lean-diagnostic-module-check.sh \
+          cargo xtask lean-diagnostic-module-check \
             --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
             --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
             --module NobleLiteralFindAvx2ByteProof \
@@ -587,7 +588,7 @@ jobs:
       - name: Compile X86_64FlagSafety (Pre-Step Check 1 stale-flag equivalence) and audit every theorem's axioms
         run: |
           set -euo pipefail
-          bash scripts/lean-diagnostic-module-check.sh \
+          cargo xtask lean-diagnostic-module-check \
             --lean-bin "$RUNNER_TEMP/lean/bin/lean" \
             --olean-dir "$RUNNER_TEMP/noble-routecov-oleans" \
             --module X86_64FlagSafety
@@ -608,7 +609,7 @@ jobs:
             NobleAeadStreamingUniversal \
             NobleFullParserRelocatable \
             NobleRoPtImmutabilitySem; do
-            bash scripts/lean-diagnostic-module-check.sh \
+            cargo xtask lean-diagnostic-module-check \
               --lean-bin "$LEAN_BIN" \
               --olean-dir "$OLEAN_DIR" \
               --module "$mod"
@@ -646,10 +647,10 @@ jobs:
           persist-credentials: false
 
       - name: Execute mandatory fail-closed pinned Verus proof closure (ZERO SKIP, ZERO override)
-        run: ./scripts/verify-verus.sh
+        run: cargo xtask verify-verus
 
       - name: Enforce static TCB hygiene & zero-.olean gate
-        run: ./scripts/check-tcb-hygiene.sh
+        run: cargo xtask check-tcb-hygiene
 
   connected-pcc-live-replay-gate:
     name: Mandatory Pinned Lean 4.35 + nanoda_bin + con-ron + leanchecker-paranoid Live PCC Gates
@@ -718,10 +719,10 @@ jobs:
           done
 
       - name: Execute reproducible 17,820-call CNSA 2.0 PQC PROT_NONE silicon parity suite across all 9 kernels (18 SW+RA binaries)
-        run: bash tools/pqc-silicon-harness/run-all.sh --noble-lower "${{ github.workspace }}/target/release/noble-lower"
+        run: cargo xtask pqc-silicon-run-all --noble-lower "${{ github.workspace }}/target/release/noble-lower"
 
       - name: Compile and triple-kernel verify all 3 CNSA 2.0 PQC Lean modules (NoblePqcLmsSem, NobleMlKem1024Sem, NobleMlDsa87Sem)
-        run: bash scripts/verify-pqc-ci.sh --mode lean-triple-kernel
+        run: cargo xtask verify-pqc-ci --mode lean-triple-kernel
 
       - name: Verify a real StoreWorld package and refuse missing proof inputs
         run: |
@@ -730,7 +731,7 @@ jobs:
           cargo test --locked -p noble-witness-check --test witness_check_cli -- --format pretty --ignored --exact "$name" | tee /dev/stderr | grep -F "$name ... ok"
 
       - name: Enforce static TCB hygiene & zero-.olean gate after replay
-        run: ./scripts/check-tcb-hygiene.sh
+        run: cargo xtask check-tcb-hygiene
 
   proof-boundary-replay:
     name: Replay parser, BLAKE3, linked crypto and leakage proof roots
@@ -740,7 +741,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           persist-credentials: false
-      - run: bash scripts/verify-pqc-ci.sh --mode proof-boundaries
+      - run: cargo xtask verify-pqc-ci --mode proof-boundaries
 
   lattice-workflow-dag-gate:
     name: Typed Nickel Lattice DAG Gates (anneal-certify-pipeline + generic-synth-spec-breaker + step3-build-admit-kvm)

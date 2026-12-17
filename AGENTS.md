@@ -23,7 +23,7 @@ Under PCC, **Lean is the type theory**; `.nssa` exists to make refinement proofs
 ## 3. Trusted Computing Base (TCB) & Crate Layout
 | Crate / Path | Trust Role | Responsibility |
 |---|---|---|
-| `crates/noble-pcc-core` | **Verus-Verified `#![no_std]` TCB Core** | Pure zero-I/O ELF64 loader, interval/extent math, static PVH 4-level page-table audit, capability arena (`scripts/verify-verus.sh`: `--no-cheating`, `0` errors). |
+| `crates/noble-pcc-core` | **Verus-Verified `#![no_std]` TCB Core** | Pure zero-I/O ELF64 loader, interval/extent math, static PVH 4-level page-table audit, capability arena (`cargo xtask verify-verus`: `--no-cheating`, `0` errors). |
 | `crates/noble-pcc` | **Trusted Rust (Option-B-only TCB)** | Loader-view ELF/PVH authority (`LoaderImage`), `ExportDag` exact AST verifier + value-binding closure (`C1`), consumer-owned Option B statement builder (`C2`, `certify_option_b_from_ssa`), live OS-sandboxed Option B certification (`bwrap`+`prlimit`+`cBPF seccomp`, SP 800-208 1/2-level HSS/LMS), parallel triple-kernel Lean 4.35 + `nanoda_bin` + `con-ron` + `leanchecker-paranoid` runner + `VerifiedBaseOleanStage` (`17,659` prod LOC; full receipt-dependency TCB audited via `noble-ci-gates tcb-footprint-report`). Zero dep on `noble-lower`/`noble-pcc-legacy`. |
 | `crates/noble-witness-check` | **Trusted Rust (Standalone Option B CLI)** | Zero-compiler-dep standalone verifier (`verify-option-b-export`, `verify-lms-manifest`, `verify-receipt`, `verify-package-so`). |
 | `crates/noble-pcc-legacy` | **Legacy Option A Reflective CLIs** | Outside the Option B admission path; retains legacy Option A reflective verifiers, linkset checker, and Alive2 refinement store. |
@@ -43,7 +43,7 @@ Under PCC, **Lean is the type theory**; `.nssa` exists to make refinement proofs
 
 ### Pinned Local Toolchain Paths
 - **Lean 4.35.0 + Independent Kernels:** `/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/{lean,leanexport,nanoda_bin,con-ron,leanchecker-paranoid}`
-- **Verus (`noble-pcc-core`):** `/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin` (`./scripts/verify-verus.sh`)
+- **Verus (`noble-pcc-core`):** `/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin` (`cargo xtask verify-verus`)
 - **LLVM / Clang / `wasm-ld` 21.1.8:** `/nix/store/344zmxispaqv91c7wlsfqyf7gvpv3wj2-llvm-21.1.8/bin`, `/nix/store/0skhb15j2szcq05929gs9m1dbpiydhb7-clang-21.1.8/bin/clang`, `/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang`, `/nix/store/3naz0qnnfax2pdvwlgmjd3j57axrass4-lld-21.1.8/bin/wasm-ld`
 - **Bun 1.3.10:** `/nix/store/ffgyf7g2n4gbhi1zgbcphssivfah1c4s-bun-1.3.10/bin/bun`
 - **VMMs:** `/run/current-system/sw/bin/cloud-hypervisor` (54.0), `/run/current-system/sw/bin/qemu-system-x86_64` (11.1.2 KVM)
@@ -55,22 +55,22 @@ Under PCC, **Lean is the type theory**; `.nssa` exists to make refinement proofs
 4. **Nix Compiler Pitfalls:** Set `NIX_ENFORCE_NO_NATIVE=0` for `-march=native` benchmarks; set `NIX_HARDENING_ENABLE=""` and `-fno-stack-protector` for freestanding `-nostdlib` C objects.
 5. **Host & Git Discipline:**
    - **NEVER** disturb running host VMs on `aspen3` (`molten-vm-a3-1`, `tap-mvm-a3-1`, `172.16.2.21`). Dev CHV networking uses `tap0` (`172.16.2.54/24` on `br-chv`, gw `172.16.2.1`).
-   - **NEVER** commit `.olean` files into proof directories (`./scripts/check-tcb-hygiene.sh` enforces zero stray `.olean`s).
+   - **NEVER** commit `.olean` files into proof directories (`cargo xtask check-tcb-hygiene` enforces zero stray `.olean`s).
    - **NEVER** `git push` unless explicitly requested by the user.
    - Always hold narrow Kiln claims before editing shared repo paths and release them upon completion.
 
 ## 5. Durable Engineering Memory (Source-First Mneme Vault)
-1. **Source-First Vault (`docs/vault/*.adoc` → `project:noble`):** After every milestone, audit round, or major decision, record verified receipts and postmortems in aggregate-only AsciiDoc under `docs/vault/` (`= <Title>`, `:scope: noble`, **zero** host-local paths `/home/`, `/Users/`, `/tmp/`), commit alongside code, and sync into Mneme via `scripts/sync-mneme-vault.sh` (or `mneme document import --from-file`).
+1. **Source-First Vault (`docs/vault/*.adoc` → `project:noble`):** After every milestone, audit round, or major decision, record verified receipts and postmortems in aggregate-only AsciiDoc under `docs/vault/` (`= <Title>`, `:scope: noble`, **zero** host-local paths `/home/`, `/Users/`, `/tmp/`), commit alongside code, and sync into Mneme via `cargo xtask sync-mneme-vault` (or `mneme document import --from-file`).
 2. **Mandatory Pre-Work & Pre-Swarm Recall:** Before modifying TCB code (`crates/noble-pcc-core`, `crates/noble-ssa`, `crates/noble-pcc`, `verification/gpu-lower/proofs/`) or spawning swarm workers, read `docs/vault/02-audit-postmortems-and-tcb-invariants.adoc §7` (or `mneme_recall`) and inject all 18 "Never-Regress" TCB invariants verbatim into worker briefs.
 3. **Adversarial Audit Continuity:** Attach the 18-point invariant checklist from `docs/vault/02-audit-postmortems-and-tcb-invariants.adoc §7` to every Fable/Astra audit prompt so audits hunt cross-module regressions rather than rehashing settled boundaries.
 4. **Direction & Proposal Discipline:** Track active direction and honest boundaries in `docs/vault/05-nssa2b-direction-and-open-boundaries.adoc`. Never call `mneme_accept` on unverified claims — require passing triple-kernel verification and hardware/fuzzing gates first.
 
 ## 6. Rust Code-Quality & Structural Invariants
 - **Compile-Time Bug Elimination:** Encode fixes for silent fallbacks, wildcard `_ =>` catch-alls, implicit placeholder defaults, ignored `#[must_use]`/`Result`, unbounded growth, stringly-typed dispatch, or swapped primitive args directly in types (exhaustive enums, `const` assertions, domain newtypes, explicit constructors, bounded capacities).
-- **Zero Safety-Lint Suppressions:** Never add `#[allow(...)]` for safety/bug-class lints (`catch_all_on_enum`, `sentinel_fallback`, `ignored_result`, `unbounded_collection_growth`, `explicit_defaults`, `no_unwrap`, `no_panic`, `unchecked_narrowing`, `raw_arithmetic_overflow`); burn down legacy suppressions and ban them in `./scripts/check-tcb-hygiene.sh`.
+- **Zero Safety-Lint Suppressions:** Never add `#[allow(...)]` for safety/bug-class lints (`catch_all_on_enum`, `sentinel_fallback`, `ignored_result`, `unbounded_collection_growth`, `explicit_defaults`, `no_unwrap`, `no_panic`, `unchecked_narrowing`, `raw_arithmetic_overflow`); burn down legacy suppressions and ban them in `cargo xtask check-tcb-hygiene`.
 - **Hexagonal / FCIS Pure Cores & Downward Ratchets:** Extract framework-free deterministic cores behind explicit hexagonal ports (no ambient wall-clock/RNG/env/I/O inside pure cores); treat concurrency, structural seam, and file-size ceilings as one-way downward ratchets.
 
 ## 7. Cross-Repo Rising-Tide, Lattice-First & Rule-Size Ratchet
 - **Fix Upstream — Zero Local Workarounds:** When an experiment or integration hits a bug or missing primitive in any owned repo (`OnixResearch/*`, `onixcomputer/*`, `brittonr/*`: `lattice`, `kiln`, `mneme`, `cairn`, `vein`, `octet`, `noble-lang`, `onix-core`, `OnixOS`, `*-lab`), fix it upstream under a narrow Kiln claim with regression tests and update the consumer end-to-end (if held by another agent's Kiln claim, log the exact blocker and fence ID instead of colliding).
 - **Lattice-First Orchestration:** Orchestrate multi-step (`>= 2` stages) and multi-lab pipelines as typed **Lattice Nickel DAGs (`workflows/*.ncl`)** via `lattice` (`--init`, `import`, `authority inspect`, `run --allow-local-effects`) with native `Condition` and `Merge` nodes — keep shell/Python helpers thin and single-stage only.
-- **Rule-Size Ratchet & Friction Audit:** Keep `AGENTS.md` strictly `<= 22,000` bytes (below Antigravity's `24,000`-byte truncation cliff), enforced by `./scripts/check-tcb-hygiene.sh`. Include a 1-line `Upstream Friction: none | <repo>: <gap> -> <commit/worker/Kiln blocker>` audit in every PR, Vault note, and milestone report.
+- **Rule-Size Ratchet & Friction Audit:** Keep `AGENTS.md` strictly `<= 22,000` bytes (below Antigravity's `24,000`-byte truncation cliff), enforced by `cargo xtask check-tcb-hygiene`. Include a 1-line `Upstream Friction: none | <repo>: <gap> -> <commit/worker/Kiln blocker>` audit in every PR, Vault note, and milestone report.

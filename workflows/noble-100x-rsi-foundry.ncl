@@ -190,7 +190,7 @@ in
 
 let verify_delta_nostd_and_preflight_cmd =
   prologue
-  ++ "./scripts/check-tcb-hygiene.sh > \"$OUT_ROOT/tcb-hygiene.log\"; "
+  ++ "\"$CARGO\" xtask check-tcb-hygiene > \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "grep -q '^ALL_TCB_HYGIENE_GATES_PASSED$' \"$OUT_ROOT/tcb-hygiene.log\"; "
   ++ "\"$CARGO\" test --offline --release -p noble-verify-core --test binary_delta_bench -- --nocapture > \"$OUT_ROOT/nostd-binary-delta-bench.log\" 2>&1; "
   ++ "grep -qE 'test result: ok\\. [1-9][0-9]* passed; 0 failed; 0 ignored;' \"$OUT_ROOT/nostd-binary-delta-bench.log\"; "

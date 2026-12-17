@@ -17,8 +17,8 @@
 #                                                emit_firewall_verdict (Node 7)   fail_closed_denied (Node 8)
 #
 # Soundness Invariant:
-#   - Orchestrates independent Verus (`verify-verus.sh`), Kernel-checked Vermilion Lean 4 + `#vrml_audit`
-#     (`verify-vermilion-core.sh`) with measured no-SMT-discharge provenance, `noble-pcc-core` unit tests, and `noble-agent-firewall`
+#   - Orchestrates independent Verus (`cargo xtask verify-verus`), Kernel-checked Vermilion Lean 4 + `#vrml_audit`
+#     (`cargo xtask verify-vermilion-core`) with measured no-SMT-discharge provenance, `noble-pcc-core` unit tests, and `noble-agent-firewall`
 #     16-test adversarial exploit suite + `cargo-octet` static check.
 #   - NEVER fabricates `ReleaseReceipt` / `VerifiedPolicyBundle` or bypasses `noble-witness-check`.
 #   - Zero host-local absolute paths; all inputs/outputs are repo-relative or env-configured.
@@ -140,7 +140,7 @@ in
 
 let verus_core_check_cmd =
   prologue
-  ++ "./scripts/verify-verus.sh > \"$OUT_ROOT/verus-core.log\" 2>&1; "
+  ++ "\"$CARGO\" xtask verify-verus > \"$OUT_ROOT/verus-core.log\" 2>&1; "
   ++ "grep -q \"errors=0\" \"$OUT_ROOT/verus-core.log\"; "
   ++ "echo \"verus_core_check:pass\""
 in
@@ -149,9 +149,9 @@ let vermilion_zero_z3_check_cmd =
   prologue
   ++ "VRML_ARGS=\"--modules extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,sip_loader\"; "
   ++ "if [ -n \"${VERMILION_ROOT:-}\" ]; then "
-  ++ "  ./scripts/verify-vermilion-core.sh --vermilion-root \"$VERMILION_ROOT\" $VRML_ARGS > \"$OUT_ROOT/vermilion-core.json\"; "
+  ++ "  \"$CARGO\" xtask verify-vermilion-core --vermilion-root \"$VERMILION_ROOT\" $VRML_ARGS > \"$OUT_ROOT/vermilion-core.json\"; "
   ++ "else "
-  ++ "  ./scripts/verify-vermilion-core.sh $VRML_ARGS > \"$OUT_ROOT/vermilion-core.json\"; "
+  ++ "  \"$CARGO\" xtask verify-vermilion-core $VRML_ARGS > \"$OUT_ROOT/vermilion-core.json\"; "
   ++ "fi; "
   ++ "\"$BUN\" -e 'const fs=require(\"node:fs\"); const r=JSON.parse(fs.readFileSync(process.argv[1],\"utf8\")); "
   ++ "const p=r.lean_verified_obligation_solver_provenance||{}; const s=r.target_summary||{}; "

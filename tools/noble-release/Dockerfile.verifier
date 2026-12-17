@@ -5,7 +5,7 @@
 #   - Pinned Lean 4.35.0 + triple independent proof kernels:
 #       nanoda_bin (strict 8 MiB stack), con-ron (--verified), leanchecker-paranoid (--fresh)
 #   - Rust workspace binaries: noble-witness-check, noble-pcc, noble-pack, noble-synth-check
-#   - Bun runtime + bundled AI agent skills (`./scripts/noble skill list`) + MCP server (`./scripts/noble mcp`)
+#   - Bun runtime + bundled AI agent skills (`cargo xtask noble skill list`) + MCP server (`cargo xtask noble mcp`)
 #
 # Build (zero private SSH keys required — uses public Nix inputs only):
 #   docker build -f tools/noble-release/Dockerfile.verifier -t noble-verifier:v0.1-alpha .
@@ -15,15 +15,15 @@
 #
 # Build & verify the clean-room consumer tarball (crypto + parse + 4-ISA fat .npkg):
 #   docker run --rm noble-verifier:v0.1-alpha \
-#     nix develop --offline --command ./tools/noble-release/test-cleanroom.sh
+#     nix develop --offline --command cargo xtask test-cleanroom
 #
 # Run 2.43s NobleBaseDefs fast delta Option B check:
 #   docker run --rm noble-verifier:v0.1-alpha \
 #     nix develop --command cargo test --offline -p noble-pcc --test option_b_fast_delta_bench -- --nocapture
 #
 # Run AI agent skills & MCP server over stdio:
-#   docker run --rm noble-verifier:v0.1-alpha ./scripts/noble skill list
-#   docker run --rm -i noble-verifier:v0.1-alpha ./scripts/noble mcp
+#   docker run --rm noble-verifier:v0.1-alpha nix develop --command cargo xtask noble skill list
+#   docker run --rm -i noble-verifier:v0.1-alpha nix develop --command cargo xtask noble mcp
 
 FROM nixos/nix:2.24.11
 
@@ -44,18 +44,18 @@ COPY . /workspace/noble
 # Pre-realize the pinned Lean 4.35 + Rust devShell and build trusted release CLIs
 RUN nix build --no-link .#lean && \
     nix develop --command bash -euo pipefail -c ' \
-      cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower -p noble-tools --bins && \
+      cargo build --locked --release -p noble-witness-check -p noble-pcc -p noble-lower -p noble-tools -p xtask --bins && \
       cargo build --locked --release --manifest-path tools/noble-pack/Cargo.toml --target-dir target/noble-pack && \
-      ./scripts/check-tcb-hygiene.sh && \
-      ./scripts/noble skill list \
+      cargo xtask check-tcb-hygiene && \
+      cargo xtask noble skill list \
     '
 
 # Default verifier command: authenticated-byte verification of the 14-symbol libnoble_crypto.npkg.
 # Static verdict is authenticated_unreplayed (admitted/verified=false); no witness is authored.
 CMD ["nix", "develop", "--command", "bash", "-euo", "pipefail", "-c", "\
   echo '=== [1/3] Bundled AI Agent Skills ===' && \
-  ./scripts/noble skill list && \
+  cargo xtask noble skill list && \
   echo '=== [2/3] Authenticated-Byte .npkg Verification + Negative Controls ===' && \
   target/release/noble-tools crypto-so verify-and-smoke && \
-  echo '=== [3/3] MCP Server Entrypoint Ready: ./scripts/noble mcp ===' \
+  echo '=== [3/3] MCP Server Entrypoint Ready: cargo xtask noble mcp ===' \
 "]
