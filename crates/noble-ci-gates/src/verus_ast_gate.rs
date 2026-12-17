@@ -932,7 +932,8 @@ fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
     if item_mod.content.is_some() || !matches!(item_mod.vis, Visibility::Public(_)) {
         return false;
     }
-    let expected_path = format!("../../noble-pcc-elf-core/src/{}.rs", item_mod.ident);
+    let expected_file = format!("../../noble-pcc-elf-core/src/{}.rs", item_mod.ident);
+    let expected_dir = format!("../../noble-pcc-elf-core/src/{}/mod.rs", item_mod.ident);
     let mut saw_cfg_ghost = false;
     let mut saw_exact_path = false;
     for attr in &item_mod.attrs {
@@ -954,7 +955,8 @@ fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
             if let Meta::NameValue(nv) = &attr.meta {
                 if let Expr::Lit(expr_lit) = &nv.value {
                     if let Lit::Str(lit_str) = &expr_lit.lit {
-                        if lit_str.value() == expected_path {
+                        let val = lit_str.value();
+                        if val == expected_file || val == expected_dir {
                             saw_exact_path = true;
                             continue;
                         }
@@ -966,6 +968,63 @@ fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
         return false;
     }
     saw_cfg_ghost && saw_exact_path
+}
+
+/// Strictly closed allowlist for unconditional child `#[path = "..."] pub mod <child>;`
+/// inside `crates/noble-pcc-elf-core/src/` (no `#[cfg]` permitted — Verus and `rustc`
+/// unconditionally resolve the exact same audited file).
+fn is_allowed_elf_child_path_mod(file: &str, item: &Item) -> bool {
+    let Item::Mod(item_mod) = item else {
+        return false;
+    };
+    if item_mod.content.is_some() || !matches!(item_mod.vis, Visibility::Public(_)) {
+        return false;
+    }
+    let allowed: &[(&str, &str, &str)] = &[
+        (
+            "crates/noble-pcc-elf-core/src/elf64_loader.rs",
+            "elf64_loader/riscv64.rs",
+            "riscv64",
+        ),
+        (
+            "crates/noble-pcc-elf-core/src/npkg_header_core.rs",
+            "npkg_header_core/v3.rs",
+            "v3",
+        ),
+        (
+            "crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs",
+            "lean_kernel_driver_core.rs",
+            "driver",
+        ),
+    ];
+    let mod_name = item_mod.ident.to_string();
+    let Some(&(_, expected_path, _)) = allowed
+        .iter()
+        .find(|&&(f, _, m)| f == file && m == mod_name)
+    else {
+        return false;
+    };
+    let mut saw_exact_path = false;
+    for attr in &item_mod.attrs {
+        if attr.path().is_ident("doc") {
+            continue;
+        }
+        if attr.path().is_ident("path") {
+            if let Meta::NameValue(nv) = &attr.meta {
+                if let Expr::Lit(expr_lit) = &nv.value {
+                    if let Lit::Str(lit_str) = &expr_lit.lit {
+                        if lit_str.value() == expected_path {
+                            saw_exact_path = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+    saw_exact_path
 }
 
 fn attr_tokens_contain_path_redirection(attr_stream: TokenStream) -> Option<Span> {
@@ -1212,6 +1271,9 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
                 return;
             }
         }
+        if self.mod_depth == 0 && is_allowed_elf_child_path_mod(self.file, item) {
+            return;
+        }
         if matches!(item, Item::Mod(_)) {
             self.mod_depth += 1;
             visit::visit_item(self, item);
@@ -1437,12 +1499,14 @@ fn check_module_parity(
             if item_mod.content.is_none() && matches!(item_mod.vis, Visibility::Public(_)) {
                 let name = item_mod.ident.to_string();
                 let target_file = elf_core_src_dir.join(format!("{name}.rs"));
-                if !target_file.is_file() {
+                let target_dir = elf_core_src_dir.join(&name).join("mod.rs");
+                if !target_file.is_file() && !target_dir.is_file() {
                     parity_findings.push(ModuleParityFinding {
                         module: name.clone(),
                         detail: format!(
-                            "E_VERUS_MODULE_PARITY: `pub mod {name};` in noble-pcc-elf-core/src/lib.rs has missing file {}",
-                            target_file.display()
+                            "E_VERUS_MODULE_PARITY: `pub mod {name};` in noble-pcc-elf-core/src/lib.rs has missing file {} (and {})",
+                            target_file.display(),
+                            target_dir.display()
                         ),
                     });
                 }
@@ -1516,9 +1580,16 @@ fn check_module_parity(
 
     // 3. Enforce exact parity: every elf-core module must be wired in noble-pcc-core under
     //    `#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/<m>.rs"] pub mod <m>;`
-    //    AND re-exported under `#[cfg(not(verus_keep_ghost))] pub use noble_pcc_elf_core::{...};`.
+    //    (or `<m>/mod.rs` for directory modules) AND re-exported under
+    //    `#[cfg(not(verus_keep_ghost))] pub use noble_pcc_elf_core::{...};`.
     for m in &elf_core_modules {
-        let expected_path = format!("../../noble-pcc-elf-core/src/{m}.rs");
+        let is_dir_mod = elf_core_src_dir.join(m).join("mod.rs").is_file()
+            && !elf_core_src_dir.join(format!("{m}.rs")).is_file();
+        let expected_path = if is_dir_mod {
+            format!("../../noble-pcc-elf-core/src/{m}/mod.rs")
+        } else {
+            format!("../../noble-pcc-elf-core/src/{m}.rs")
+        };
         match core_wired_elf_mods.get(m) {
             Some(actual) if actual == &expected_path => {}
             Some(actual) => {
@@ -1557,6 +1628,78 @@ fn check_module_parity(
                     "E_VERUS_MODULE_PARITY: noble-pcc-core/src/lib.rs wires `{m}` which is not declared `pub mod {m};` in noble-pcc-elf-core/src/lib.rs"
                 ),
             });
+        }
+    }
+
+    // 4b. Recursively discover nested external `pub mod <child>;` submodules (e.g.
+    //     `tcb_parsers::*`, `lean_kernel_ind_core::driver`, `elf64_loader::riscv64`,
+    //     `npkg_header_core::v3`) so they are audited, inventoried, and checked against orphans.
+    let mut sub_queue: Vec<(String, PathBuf)> = module_files
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut visited = 0usize;
+    while visited < sub_queue.len() && visited < 256 {
+        let (parent_mod, parent_path) = sub_queue[visited].clone();
+        visited += 1;
+        let Ok(raw) = fs::read_to_string(&parent_path) else {
+            continue;
+        };
+        let Ok(parsed) = syn::parse_file(&raw) else {
+            continue;
+        };
+        let parent_dir = parent_path.parent().unwrap_or(elf_core_src_dir);
+        let is_mod_rs = parent_path.file_name().and_then(|s| s.to_str()) == Some("mod.rs");
+        let parent_stem = parent_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        for item in &parsed.items {
+            if let Item::Mod(item_mod) = item {
+                if has_cfg_test(&item_mod.attrs) {
+                    continue;
+                }
+                if item_mod.content.is_none() && matches!(item_mod.vis, Visibility::Public(_)) {
+                    let child_name = item_mod.ident.to_string();
+                    let full_key = format!("{parent_mod}::{child_name}");
+                    let resolved = if let Some(path_str) = extract_path_attr_value(&item_mod.attrs)
+                    {
+                        normalize_rel_join(parent_dir, &path_str)
+                    } else {
+                        let cand_file = if is_mod_rs {
+                            parent_dir.join(format!("{child_name}.rs"))
+                        } else {
+                            parent_dir.join(parent_stem).join(format!("{child_name}.rs"))
+                        };
+                        let cand_dir = if is_mod_rs {
+                            parent_dir.join(&child_name).join("mod.rs")
+                        } else {
+                            parent_dir
+                                .join(parent_stem)
+                                .join(&child_name)
+                                .join("mod.rs")
+                        };
+                        if cand_file.is_file() {
+                            cand_file
+                        } else {
+                            cand_dir
+                        }
+                    };
+                    if !resolved.is_file() {
+                        parity_findings.push(ModuleParityFinding {
+                            module: full_key.clone(),
+                            detail: format!(
+                                "E_VERUS_MODULE_PARITY: nested `pub mod {child_name};` in {} has missing file {}",
+                                parent_path.display(),
+                                resolved.display()
+                            ),
+                        });
+                    } else if !module_files.contains_key(&full_key) {
+                        module_files.insert(full_key.clone(), resolved.clone());
+                        sub_queue.push((full_key, resolved));
+                    }
+                }
+            }
         }
     }
 

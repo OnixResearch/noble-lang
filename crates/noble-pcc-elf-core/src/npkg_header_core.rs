@@ -7,7 +7,7 @@
 //! `rustc` with zero code duplication, zero raw pointers, zero `unsafe`,
 //! zero proof bypasses, and zero lint suppressions.
 
-pub mod v3; pub use v3::*;
+#[path = "npkg_header_core/v3.rs"] pub mod v3; pub use v3::*;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

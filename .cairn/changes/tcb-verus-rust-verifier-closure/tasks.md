@@ -13,4 +13,4 @@
 
 - [x] [serial] Update `verus-reviewed-properties.json`, `cargo xtask verify-verus` (`VERIFIED_COUNT` ratchet `> 949`), `noble-ci-gates verus-ast-audit --strict-pin-tokens`, and `docs/tcb.lock` / `docs/tcb-rule-ledger.json` with zero `assume`/`admit`/`external_body`. r[TCBVER-GATE-01]
 - [x] [serial] Expand `cargo xtask verify-vermilion-core` to cover all new userland Verus TCB modules with exact per-module membership and measured solver provenance. r[TCBVER-GATE-01]
-- [ ] [serial] Verify `cargo xtask check-tcb-hygiene` (`14/14` PASS, `noble-pcc` `prod_loc <= 16,463`), `cargo xtask check-zero-posix` (`7/7` PASS), `cargo xtask verify-verus` (0 errors), `vein --find-semantic-drift` (`0` high-confidence findings), and full offline workspace tests. r[TCBVER-WIRE-01] r[TCBVER-GATE-01]
+- [x] [serial] Verify `cargo xtask check-tcb-hygiene` (`14/14` PASS, `noble-pcc` `prod_loc <= 16,463`), `cargo xtask check-zero-posix` (`7/7` PASS), `cargo xtask verify-verus` (0 errors), `vein --find-semantic-drift` (`0` high-confidence findings), and full offline workspace tests. r[TCBVER-WIRE-01] r[TCBVER-GATE-01]

@@ -28,19 +28,22 @@ use crate::verus_pins::is_ident_cont;
 pub const SCHEMA_V3: &str = "noble-vermilion-core-probe/v3";
 pub const EXPECTED_VERMILION_REV: &str = "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a";
 
-/// Complete 44-module userland Verus TCB roster across `crates/noble-pcc-elf-core`
-/// (including `tcb_parsers::*`, `meta_audit_core`, `vc_cert_checker_core`) and
+/// Complete 48-module userland Verus TCB roster across `crates/noble-pcc-elf-core`
+/// (including `tcb_parsers::*`, `meta_audit_core`, `vc_cert_checker_core`,
+/// `elf64_loader::riscv64`, `lean_kernel_driver_core`, `npkg_header_core::v3`) and
 /// `crates/noble-pcc-core` (including `boot_attest_core`, `daemon_shell_trace_core`).
 pub const DEFAULT_MODULES: &[&str] = &[
-    // crates/noble-pcc-elf-core (29 modules)
+    // crates/noble-pcc-elf-core (33 modules)
     "admission_core",
     "blake3_core",
     "bound_dominance_core",
     "dag_scc_core",
     "elf64_loader",
+    "elf64_loader::riscv64",
     "extent_math",
     "interval_math",
     "lean_kernel_arena_core",
+    "lean_kernel_driver_core",
     "lean_kernel_ind_core",
     "lean_kernel_level_core",
     "lean_kernel_whnf_core",
@@ -48,6 +51,7 @@ pub const DEFAULT_MODULES: &[&str] = &[
     "meta_audit_core",
     "nld1_nfat_core",
     "npkg_header_core",
+    "npkg_header_core::v3",
     "nssa_merkle_core",
     "optb_stmt_core",
     "pqc_lms_core",
@@ -59,6 +63,7 @@ pub const DEFAULT_MODULES: &[&str] = &[
     "tcb_parsers::release_checker_core",
     "tcb_parsers::seccomp_cbpf_core",
     "tcb_parsers::strict_json_core",
+    "tcb_parsers::wasm_interp_core",
     "text_early_cutoff",
     "vc_cert_checker_core",
     "wx_hotswap_core",
@@ -80,17 +85,19 @@ pub const DEFAULT_MODULES: &[&str] = &[
     "sip_loader",
 ];
 
-/// Complete 45-module Verus TCB roster (all 44 userland modules + `pvh_pt_audit`).
+/// Complete 49-module Verus TCB roster (all 48 userland modules + `pvh_pt_audit`).
 pub const ALL_CORE_MODULES: &[&str] = &[
-    // crates/noble-pcc-elf-core (29 modules)
+    // crates/noble-pcc-elf-core (33 modules)
     "admission_core",
     "blake3_core",
     "bound_dominance_core",
     "dag_scc_core",
     "elf64_loader",
+    "elf64_loader::riscv64",
     "extent_math",
     "interval_math",
     "lean_kernel_arena_core",
+    "lean_kernel_driver_core",
     "lean_kernel_ind_core",
     "lean_kernel_level_core",
     "lean_kernel_whnf_core",
@@ -98,6 +105,7 @@ pub const ALL_CORE_MODULES: &[&str] = &[
     "meta_audit_core",
     "nld1_nfat_core",
     "npkg_header_core",
+    "npkg_header_core::v3",
     "nssa_merkle_core",
     "optb_stmt_core",
     "pqc_lms_core",
@@ -109,6 +117,7 @@ pub const ALL_CORE_MODULES: &[&str] = &[
     "tcb_parsers::release_checker_core",
     "tcb_parsers::seccomp_cbpf_core",
     "tcb_parsers::strict_json_core",
+    "tcb_parsers::wasm_interp_core",
     "text_early_cutoff",
     "vc_cert_checker_core",
     "wx_hotswap_core",
@@ -132,26 +141,30 @@ pub const ALL_CORE_MODULES: &[&str] = &[
 ];
 
 pub const DEFAULT_MODULES_CSV: &str = "\
-admission_core,blake3_core,bound_dominance_core,dag_scc_core,elf64_loader,extent_math,interval_math,\
-lean_kernel_arena_core,lean_kernel_ind_core,lean_kernel_level_core,lean_kernel_whnf_core,\
-linked_window_core,meta_audit_core,nld1_nfat_core,npkg_header_core,nssa_merkle_core,optb_stmt_core,\
-pqc_lms_core,receipt_admit_core,store_link_core,tcb_parsers::base_olean_stage_core,\
+admission_core,blake3_core,bound_dominance_core,dag_scc_core,elf64_loader,elf64_loader::riscv64,\
+extent_math,interval_math,lean_kernel_arena_core,lean_kernel_driver_core,lean_kernel_ind_core,\
+lean_kernel_level_core,lean_kernel_whnf_core,linked_window_core,meta_audit_core,nld1_nfat_core,\
+npkg_header_core,npkg_header_core::v3,nssa_merkle_core,optb_stmt_core,pqc_lms_core,\
+receipt_admit_core,store_link_core,tcb_parsers::base_olean_stage_core,\
 tcb_parsers::export_dag_parse_core,tcb_parsers::nssa_parser_core,tcb_parsers::release_checker_core,\
-tcb_parsers::seccomp_cbpf_core,tcb_parsers::strict_json_core,text_early_cutoff,vc_cert_checker_core,\
-wx_hotswap_core,boot_attest_core,ca_fs,canonical_encode_core,cap_arena,ceremony_journal_core,\
-daemon_shell_trace_core,dossier_gate_core,egress_core,execd_slot_core,firewall_http_core,\
-gossip_peer_core,hss_state_core,linear_ring,mesh_proto,sip_loader";
+tcb_parsers::seccomp_cbpf_core,tcb_parsers::strict_json_core,tcb_parsers::wasm_interp_core,\
+text_early_cutoff,vc_cert_checker_core,wx_hotswap_core,boot_attest_core,ca_fs,\
+canonical_encode_core,cap_arena,ceremony_journal_core,daemon_shell_trace_core,dossier_gate_core,\
+egress_core,execd_slot_core,firewall_http_core,gossip_peer_core,hss_state_core,linear_ring,\
+mesh_proto,sip_loader";
 
 pub const ALL_CORE_MODULES_CSV: &str = "\
-admission_core,blake3_core,bound_dominance_core,dag_scc_core,elf64_loader,extent_math,interval_math,\
-lean_kernel_arena_core,lean_kernel_ind_core,lean_kernel_level_core,lean_kernel_whnf_core,\
-linked_window_core,meta_audit_core,nld1_nfat_core,npkg_header_core,nssa_merkle_core,optb_stmt_core,\
-pqc_lms_core,receipt_admit_core,store_link_core,tcb_parsers::base_olean_stage_core,\
+admission_core,blake3_core,bound_dominance_core,dag_scc_core,elf64_loader,elf64_loader::riscv64,\
+extent_math,interval_math,lean_kernel_arena_core,lean_kernel_driver_core,lean_kernel_ind_core,\
+lean_kernel_level_core,lean_kernel_whnf_core,linked_window_core,meta_audit_core,nld1_nfat_core,\
+npkg_header_core,npkg_header_core::v3,nssa_merkle_core,optb_stmt_core,pqc_lms_core,\
+receipt_admit_core,store_link_core,tcb_parsers::base_olean_stage_core,\
 tcb_parsers::export_dag_parse_core,tcb_parsers::nssa_parser_core,tcb_parsers::release_checker_core,\
-tcb_parsers::seccomp_cbpf_core,tcb_parsers::strict_json_core,text_early_cutoff,vc_cert_checker_core,\
-wx_hotswap_core,boot_attest_core,ca_fs,canonical_encode_core,cap_arena,ceremony_journal_core,\
-daemon_shell_trace_core,dossier_gate_core,egress_core,execd_slot_core,firewall_http_core,\
-gossip_peer_core,hss_state_core,linear_ring,mesh_proto,pvh_pt_audit,sip_loader";
+tcb_parsers::seccomp_cbpf_core,tcb_parsers::strict_json_core,tcb_parsers::wasm_interp_core,\
+text_early_cutoff,vc_cert_checker_core,wx_hotswap_core,boot_attest_core,ca_fs,\
+canonical_encode_core,cap_arena,ceremony_journal_core,daemon_shell_trace_core,dossier_gate_core,\
+egress_core,execd_slot_core,firewall_http_core,gossip_peer_core,hss_state_core,linear_ring,\
+mesh_proto,pvh_pt_audit,sip_loader";
 
 pub const PROVENANCE_KNOWN_STATUSES: &[&str] = &[
     "measured_no_smt_discharge",

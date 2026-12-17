@@ -215,12 +215,12 @@ pub fn exact_bytes_eq(a: &[u8], b: &[u8]) -> bool {
 /// (`propext`, `Classical.choice`, `Quot.sound`).
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
-        res <==> spec_is_permitted_axiom(axiom@),
+        res <==> spec_is_permitted_axiom(ax@),
 ))]
-pub fn is_permitted_axiom_bytes(axiom: &[u8]) -> bool {
-    exact_bytes_eq(axiom, &PERMITTED_AXIOM_PROPEXT)
-        || exact_bytes_eq(axiom, &PERMITTED_AXIOM_CLASSICAL_CHOICE)
-        || exact_bytes_eq(axiom, &PERMITTED_AXIOM_QUOT_SOUND)
+pub fn is_permitted_axiom_bytes(ax: &[u8]) -> bool {
+    exact_bytes_eq(ax, &PERMITTED_AXIOM_PROPEXT)
+        || exact_bytes_eq(ax, &PERMITTED_AXIOM_CLASSICAL_CHOICE)
+        || exact_bytes_eq(ax, &PERMITTED_AXIOM_QUOT_SOUND)
 }
 
 /// Enforce Option-B-only `ReleaseChecker` ban on `.olean` warm caches.

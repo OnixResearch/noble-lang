@@ -9,4 +9,4 @@
 
 ## Phase 3: Flake & Receipt Wiring
 
-- [ ] [serial] Bind `sail_asl_correspondence_blake3` into `ReleaseReceipt`, register all new Lean modules in `flake.nix` + `ACTIVE_CORE_PROOF_FILES` + `REQUIRED_LEAN_FILES`, and verify `lean-core-uniqueness` (`0` violations) + `check-tcb-hygiene` (`14/14`). r[ISACORR-RECEIPT-01]
+- [x] [serial] Bind `sail_asl_correspondence_blake3` into `ReleaseReceipt`, register all new Lean modules in `flake.nix` + `ACTIVE_CORE_PROOF_FILES` + `REQUIRED_LEAN_FILES`, and verify `lean-core-uniqueness` (`0` violations) + `check-tcb-hygiene` (`14/14`). r[ISACORR-RECEIPT-01]

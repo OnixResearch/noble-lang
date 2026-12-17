@@ -1,6 +1,6 @@
 //! Verus-verified `#![no_std]` ELF64 loader-view geometry, PHDR header validation,
 //! PVH physical placement, `O(log n)` single-segment containment, and SysV/GNU hashes.
-pub mod riscv64; pub use riscv64::*;
+#[path = "elf64_loader/riscv64.rs"] pub mod riscv64; pub use riscv64::*;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

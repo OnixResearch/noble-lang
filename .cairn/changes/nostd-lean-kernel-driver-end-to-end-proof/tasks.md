@@ -9,4 +9,4 @@
 
 ## Phase 3: Pins, Vermilion Expansion & Gates
 
-- [ ] [serial] Pin all new obligations in `cargo xtask verify-verus` + `verus-reviewed-properties.json`, expand `cargo xtask verify-vermilion-core` to 100% of userland Verus modules, and verify `check-tcb-hygiene` (`14/14`) and `check-tcb-rule-ledger` (`0` errors). r[KDRV-VERM-01]
+- [x] [serial] Pin all new obligations in `cargo xtask verify-verus` + `verus-reviewed-properties.json`, expand `cargo xtask verify-vermilion-core` to 100% of userland Verus modules, and verify `check-tcb-hygiene` (`14/14`) and `check-tcb-rule-ledger` (`0` errors). r[KDRV-VERM-01]

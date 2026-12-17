@@ -1011,13 +1011,26 @@ pub fn extract_function(
     qualified: &str,
 ) -> Result<Map<String, Value>, String> {
     let parts: Vec<&str> = qualified.split("::").collect();
-    if (parts.len() != 3 && parts.len() != 4) || parts[0] != "lib" {
+    if parts.len() < 3 || parts[0] != "lib" {
         return Err(format!("unsupported obligation key `{qualified}`"));
     }
-    let module = parts[1];
-    let Some(path) = module_files.get(module) else {
+    // Resolve longest matching module path: either free fn `lib::<mod...>::<fn>`
+    // or inherent impl method `lib::<mod...>::<Type>::<fn>`.
+    let free_mod = parts[1..parts.len() - 1].join("::");
+    let (path, impl_type, fn_name) = if let Some(p) = module_files.get(&free_mod) {
+        (p, None, parts[parts.len() - 1])
+    } else if parts.len() >= 4 {
+        let impl_mod = parts[1..parts.len() - 2].join("::");
+        if let Some(p) = module_files.get(&impl_mod) {
+            (p, Some(parts[parts.len() - 2]), parts[parts.len() - 1])
+        } else {
+            return Err(format!(
+                "module `{free_mod}` is not a resolvable noble-pcc-core module"
+            ));
+        }
+    } else {
         return Err(format!(
-            "module `{module}` is not a resolvable noble-pcc-core module"
+            "module `{free_mod}` is not a resolvable noble-pcc-core module"
         ));
     };
     let rel = relative_unix_path(path, repo_root);
@@ -1028,13 +1041,7 @@ pub fn extract_function(
     let stripped_chars: Vec<char> = stripped.chars().collect();
     let lines = split_lines_python(&source);
 
-    let matches = if parts.len() == 3 {
-        let name = parts[2];
-        let search_chars = blank_impl_bodies(&stripped_chars)?;
-        find_fn_decls_in_range(&search_chars, 0, search_chars.len(), false, Some(name))
-    } else {
-        let type_name = parts[2];
-        let name = parts[3];
+    let matches = if let Some(type_name) = impl_type {
         let impl_spans = find_impl_block_spans_for_type(&stripped_chars, type_name)?;
         if impl_spans.is_empty() {
             return Err(format!("impl `{type_name}` not found in {rel}"));
@@ -1046,10 +1053,13 @@ pub fn extract_function(
                 lo + 1,
                 hi,
                 false,
-                Some(name),
+                Some(fn_name),
             ));
         }
         collected
+    } else {
+        let search_chars = blank_impl_bodies(&stripped_chars)?;
+        find_fn_decls_in_range(&search_chars, 0, search_chars.len(), false, Some(fn_name))
     };
 
     if matches.is_empty() {
@@ -1385,6 +1395,170 @@ pub fn discover_modules(repo_root: &Path) -> Result<BTreeMap<String, PathBuf>, S
                                 let candidate = src_dir.join(format!("{name}.rs"));
                                 if candidate.is_file() && !modules.contains_key(name) {
                                     modules.insert(name.to_string(), candidate);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Recursively discover nested `pub mod` and `#[path = "..."] pub mod` children
+    //    (e.g., `tcb_parsers::*`, `lean_kernel_ind_core::driver`, `elf64_loader::riscv64`, `npkg_header_core::v3`).
+    let mut queue: Vec<(String, PathBuf)> = modules
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    let mut visited = 0usize;
+    while visited < queue.len() && visited < 256 {
+        let (parent_mod, parent_path) = queue[visited].clone();
+        visited += 1;
+        let Ok(raw_child) = fs::read_to_string(&parent_path) else {
+            continue;
+        };
+        let Ok((source_child, stripped_child)) = strip_test_modules(&raw_child, None) else {
+            continue;
+        };
+        let parent_dir = parent_path.parent().unwrap_or(&src_dir);
+        let is_mod_rs = parent_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("mod.rs");
+        let parent_stem = parent_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let child_no_comments = strip_comments(&source_child);
+        let child_chars: Vec<char> = child_no_comments.chars().collect();
+        let cn = child_chars.len();
+
+        // 3a. `#[path = "..."] ... pub mod <child>;`
+        let mut ci = 0usize;
+        while ci < cn {
+            if let Some(after_open) = match_literal_at(&child_chars, ci, "#[") {
+                let p = skip_ws(&child_chars, after_open);
+                if let Some(after_path) = match_word_at(&child_chars, p, "path") {
+                    let eq = skip_ws(&child_chars, after_path);
+                    if eq < cn && child_chars[eq] == '=' {
+                        let q = skip_ws(&child_chars, eq + 1);
+                        if q < cn && child_chars[q] == '"' {
+                            let start_str = q + 1;
+                            let mut end_str = start_str;
+                            while end_str < cn && child_chars[end_str] != '"' {
+                                end_str += 1;
+                            }
+                            if end_str < cn {
+                                let close_b = skip_ws(&child_chars, end_str + 1);
+                                if close_b < cn && child_chars[close_b] == ']' {
+                                    let path_str: String =
+                                        child_chars[start_str..end_str].iter().collect();
+                                    let mut cj = close_b + 1;
+                                    while cj < cn && child_chars[cj] != '{' {
+                                        if let Some(after_pub) =
+                                            match_word_at(&child_chars, cj, "pub")
+                                        {
+                                            let m_pos = skip_ws(&child_chars, after_pub);
+                                            if m_pos > after_pub {
+                                                if let Some(after_mod) =
+                                                    match_word_at(&child_chars, m_pos, "mod")
+                                                {
+                                                    let name_s = skip_ws(&child_chars, after_mod);
+                                                    if name_s > after_mod {
+                                                        let mut name_e = name_s;
+                                                        while name_e < cn
+                                                            && is_ident_cont(child_chars[name_e])
+                                                        {
+                                                            name_e += 1;
+                                                        }
+                                                        let semi = skip_ws(&child_chars, name_e);
+                                                        if name_e > name_s
+                                                            && semi < cn
+                                                            && child_chars[semi] == ';'
+                                                        {
+                                                            let child_name: String = child_chars
+                                                                [name_s..name_e]
+                                                                .iter()
+                                                                .collect();
+                                                            let full_key = format!(
+                                                                "{parent_mod}::{child_name}"
+                                                            );
+                                                            let resolved = normalize_path(
+                                                                &parent_dir.join(&path_str),
+                                                            );
+                                                            if resolved.is_file()
+                                                                && !modules.contains_key(&full_key)
+                                                            {
+                                                                modules.insert(
+                                                                    full_key.clone(),
+                                                                    resolved.clone(),
+                                                                );
+                                                                queue.push((full_key, resolved));
+                                                            }
+                                                            ci = semi + 1;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        cj += 1;
+                                    }
+                                    if ci > close_b {
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ci += 1;
+        }
+
+        // 3b. Plain `pub mod <child>;`
+        for line in stripped_child.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("pub") {
+                let after_ws = rest.trim_start();
+                if after_ws.len() < rest.len() {
+                    if let Some(rest2) = after_ws.strip_prefix("mod") {
+                        let after_ws2 = rest2.trim_start();
+                        if after_ws2.len() < rest2.len() {
+                            if let Some(name_part) = after_ws2.strip_suffix(';') {
+                                let child_name = name_part.trim();
+                                if !child_name.is_empty()
+                                    && child_name.chars().all(is_ident_cont)
+                                {
+                                    let full_key = format!("{parent_mod}::{child_name}");
+                                    if !modules.contains_key(&full_key) {
+                                        let candidate = if is_mod_rs {
+                                            parent_dir.join(format!("{child_name}.rs"))
+                                        } else {
+                                            parent_dir
+                                                .join(parent_stem)
+                                                .join(format!("{child_name}.rs"))
+                                        };
+                                        let candidate_mod = if is_mod_rs {
+                                            parent_dir.join(child_name).join("mod.rs")
+                                        } else {
+                                            parent_dir
+                                                .join(parent_stem)
+                                                .join(child_name)
+                                                .join("mod.rs")
+                                        };
+                                        let found = if candidate.is_file() {
+                                            Some(normalize_path(&candidate))
+                                        } else if candidate_mod.is_file() {
+                                            Some(normalize_path(&candidate_mod))
+                                        } else {
+                                            None
+                                        };
+                                        if let Some(resolved) = found {
+                                            modules.insert(full_key.clone(), resolved.clone());
+                                            queue.push((full_key, resolved));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2143,8 +2317,8 @@ EOF
         // 1. Check matches committed pins with exact counts.
         let m = verify_pins_match(&root).expect("live pins must match");
         assert_eq!(m.reviewed_functions, REQUIRED_FUNCS.len());
-        assert_eq!(m.reviewed_spec_fns, 525);
-        assert_eq!(m.reviewed_consts, 308);
+        assert_eq!(m.reviewed_spec_fns, 619);
+        assert_eq!(m.reviewed_consts, 389);
 
         // 2. Regenerated JSON must have bit-for-bit identical SHA-256 to committed file.
         let generated = build_pins_value(&root, &req).expect("build_pins_value");

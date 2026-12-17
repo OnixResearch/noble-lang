@@ -1,0 +1,24 @@
+= Wave 6 Megaswarm Receipts & Batch Verus 2,208 Closure (`2026-12-17`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave6, megaswarm, verus, npkg-v3, sail, asl, ct, vein, cairn-triage, receipts
+:updated: 2026-12-17
+
+== 1. Summary
+
+Wave 6 completed all 5 final roadmap tracks (`Q13`–`Q17`) plus the unified batch Verus closure ratchet spanning all 49 Verus TCB modules across `crates/noble-pcc-elf-core` (`33` modules, including `tcb_parsers::*`, `elf64_loader::riscv64`, `lean_kernel_driver_core`, `npkg_header_core::v3`) and `crates/noble-pcc-core` (`16` modules):
+
+* **`Q13` (`w6-spec-verified-npkg-v3`, `89980e31`):** Verus-verified `EM_RISCV = 243` ELF64 loader (`elf64_loader::riscv64`), `.npkg` v3 container header & `NPTB` 1-to-1 bijection (`npkg_header_core::v3`, `npkg_v3_core.rs`), unconditional embedded `NoStdLeanKernel` CIC replay before `mprotect(RX)` (**14-symbol `.npkg` v3 cold-load + CIC replay = `1.485 ms` total / `0.106 ms`/sym**), and fail-closed rejection of `DEV_CI_LMS_PUBKEY_BLAKE3` (`E_RELEASE_DEV_KEY_FORBIDDEN`), compromised signing keys, non-`spec_verified` defaults (`E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`), and legacy v1/v2 containers (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`) across all Rust loaders and C/Python/Bun/Go SDKs.
+* **`Q14` (`w6-isa-sail-asl-ct`, `521ed593`, wired at `d61fc318`):** Standalone triple-kernel Lean 4.35 ISA-specification correspondence (`IsaSailAslCorrespondence.lean`, `18` thms across `23/23` Sail RV64 + `26/26` ASL A64 + `27/27` x86-64, `nanoda_bin 3,489` / `con-ron 2,960` / `leanchecker-paranoid`) and microarchitectural `MicroArchObserver` DIT constant-time leakage contract (`NobleLeakageContract.lean`, `15` thms, `nanoda_bin 3,896` / `con-ron 3,443` / `leanchecker-paranoid`), wired into `flake.nix` (`45` exported checks).
+* **`Q15` (`w6-vein-gates-index`, `9f1b43a2`):** Repo-root `.vein.toml`, shared Nickel helpers (`workflows/shared.ncl`), typed Lattice DAGs `workflows/noble-vein-audit.ncl` (`9/9` live PASS) and `workflows/noble-vein-proof-index.ncl` (`8/8` live PASS), Vermilion roster expansion to all 49 live Verus TCB modules (`xtask/src/vermilion.rs`), and 5/5 synthetic audit negative controls (`vein_audit_controls`).
+* **`Q16` (`w6-vein-upstream`, upstream `OnixResearch/vein` `e3339036` + Noble `a96a93fe`):** Implemented `--verify-triple-kernel` and zero-I/O `lang/{nssa,c,go}.rs` frontends upstream in `OnixResearch/vein` (`617+8+153` tests, `37` integration binaries, `clippy -D warnings` clean), wired into `workflows/noble-vein-{audit,proof-index}.ncl` and verified live against `NobleMemSem.lean`, 5-SDK schema drift, and the `19,823`-fn fleet index.
+* **`Q17` (`w6-legacy-depth0-close`, `e929702e`):** Archived all `12/12` pre-NSSA v0 Depth-0 Cairns intact under `.cairn/archive/2026-12-17-<slug>/` with full triage matrix (`docs/cairn-depth0-legacy-triage.md`); `cairn 0.2.1 validate` reports `valid=true` across `42` active changes (`0` issues).
+
+== 2. Unified Batch Verus 2,208 & Integrated Gate Receipts
+
+* **Verus Pinned Closure (`cargo xtask verify-verus`):** **`2,208` verified, `0` errors** (`entire_crate=true`, `13` pinned closure artifacts, **`689/689`** named production obligations, **`689`** reviewed-property pins + **`619`** `spec_fns` + **`389`** `pub const`s, `verus-ast-audit --strict-pin-tokens` `0` forbidden tokens / `0` cfg bypasses / `0` module parity findings / `0` truncated pins). Eliminated the sole `#[cfg(not(verus_keep_ghost))]` escape in `boot_attest_core::boot_attest_authority_error_code` by proving it directly under Verus (`&'static str` consts) and renamed `axiom -> ax` in `tcb_parsers::release_checker_core`.
+* **5-Verifier Differential Fuzzing (`cargo xtask diff-fuzz-5-verifiers --seed 53 --cases 250`):** **`250/250` PASS** (`0` divergences, `0` panics, `0` false accepts, `0` false rejects; updated `NfatUnknownWireIdRehash` probe `6 -> 7` now that `wire_id=6` is valid `riscv64`).
+* **TCB Hygiene & Zero-POSIX:** `check-tcb-hygiene` **`14/14` PASS** (`noble-pcc` `prod_loc = 16,377 <= 16,463`, Gate 12 `28` `.mjs`, Gate 13 `0` unallowlisted store paths, Gate 14 `8` scripts), `check-zero-posix` **`7/7` PASS** (all 10 FCIS `#![no_std]` cores + 3 freestanding C99 targets).
+* **Structural & Proof Ledger Gates:** `check-tcb-rule-ledger` **`0` errors** (`31` rules, `80` symbols, `110` tests, `65` bedrock files, `tcb_lock_verified: true`), `lean-core-uniqueness` **`0` violations** (`232` `.lean` files, `326` active core types unique), `lap-constructor-audit` **`0` violations** (`x86 47/47`, `a64 58/58`), `xtask --lib` **`75/75` PASS**, `noble-ci-gates --lib` PASS.
+
+Upstream Friction: OnixResearch/vein: missing `--verify-triple-kernel` and `.nssa`/C/Go frontends -> fixed upstream in `OnixResearch/vein` commit `e3339036` (local main, Kiln fence `5324` released cleanly).

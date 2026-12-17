@@ -177,15 +177,18 @@ pub fn attestation_satisfies_release_gate(
 
 /// Stable fail-closed error code emitted when untrusted in-guest self-measurement
 /// attempts to satisfy an authoritative PVH release boot-attestation gate.
-pub const E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE: &str =
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE: &'static str =
     "E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE";
 
 /// Stable fail-closed error code when external host/VMM pre-boot verification is incomplete.
-pub const E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST: &str =
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST: &'static str =
     "E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST";
 
 /// Stable fail-closed error code when hardware TEE quote / PT audit verification is incomplete.
-pub const E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE: &str =
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+pub const E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE: &'static str =
     "E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE";
 
 /// Closed enum typing the authority backing a PVH boot-attestation claim (`r[PVHNET-ATTEST-01]`).
@@ -463,7 +466,20 @@ pub fn classify_pvh_boot_attestation(attestation: PvhBootAttestation) -> BootAtt
 }
 
 /// Maps a [`BootAttestAuthorityError`] to its canonical stable error code string.
-#[cfg(not(verus_keep_ghost))]
+#[cfg_attr(
+    verus_keep_ghost,
+    verus_spec(res =>
+        ensures
+            match err {
+                BootAttestAuthorityError::SelfMeasureNonAuthoritative =>
+                    res == E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE,
+                BootAttestAuthorityError::IncompleteExternalHostVerification =>
+                    res == E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST,
+                BootAttestAuthorityError::IncompleteHardwareTeeQuote =>
+                    res == E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE,
+            },
+    )
+)]
 pub const fn boot_attest_authority_error_code(err: BootAttestAuthorityError) -> &'static str {
     match err {
         BootAttestAuthorityError::SelfMeasureNonAuthoritative => {

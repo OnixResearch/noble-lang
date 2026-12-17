@@ -19,7 +19,7 @@ pub use noble_pcc_elf_core::{
     interval_math, lean_kernel_arena_core, lean_kernel_ind_core, lean_kernel_level_core,
     lean_kernel_whnf_core, linked_window_core, meta_audit_core, nld1_nfat_core, npkg_header_core,
     nssa_merkle_core, optb_stmt_core, pqc_lms_core, receipt_admit_core, store_link_core,
-    text_early_cutoff, vc_cert_checker_core, wx_hotswap_core,
+    tcb_parsers, text_early_cutoff, vc_cert_checker_core, wx_hotswap_core,
 };
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/admission_core.rs"] pub mod admission_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/blake3_core.rs"] pub mod blake3_core;
@@ -45,6 +45,7 @@ pub mod pvh_pt_audit;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/receipt_admit_core.rs"] pub mod receipt_admit_core;
 pub mod sip_loader;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/store_link_core.rs"] pub mod store_link_core;
+#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/tcb_parsers/mod.rs"] pub mod tcb_parsers;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/text_early_cutoff.rs"] pub mod text_early_cutoff;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/vc_cert_checker_core.rs"] pub mod vc_cert_checker_core;
 #[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/wx_hotswap_core.rs"] pub mod wx_hotswap_core;

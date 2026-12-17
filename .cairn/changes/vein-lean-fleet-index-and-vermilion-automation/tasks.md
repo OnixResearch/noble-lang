@@ -9,4 +9,4 @@
 
 ## Phase 3: FCIS Carving & Vermilion Harness Automation
 
-- [ ] [serial] Wire `vein --audit-arch`, `extract/vermilion_proof.rs`, and `verify-vermilion-core.ncl` onto `crates/noble-pcc-{elf-,}core/` and the 5 standalone tools, verifying `verify-verus` (`0` errors), `check-tcb-hygiene` (`14/14`), and `check-zero-posix` (`7/7`). r[VEINP-VERM-01] _(done: `xtask/src/vermilion.rs` expanded to all 44 userland / 45 total Verus TCB modules with 13/13 tests PASS + `workflows/noble-vein-audit.ncl` wires `--audit-arch` across TCB crates and all 5 tools + `check-tcb-hygiene` 14/14 PASS; remaining: post-merge `verify-verus`)_
+- [x] [serial] Wire `vein --audit-arch`, `extract/vermilion_proof.rs`, and `verify-vermilion-core.ncl` onto `crates/noble-pcc-{elf-,}core/` and the 5 standalone tools, verifying `verify-verus` (`0` errors), `check-tcb-hygiene` (`14/14`), and `check-zero-posix` (`7/7`). r[VEINP-VERM-01]

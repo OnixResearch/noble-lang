@@ -807,7 +807,7 @@ fn generate_case(idx: usize, rng: &mut DetRng, bases: &[BaseFixture]) -> Result<
             let mut buf = base.npkg_bytes.clone();
             let pay_off = read_u64_le(&buf, 176)? as usize;
             let rec_idx = *rng.choose(&[0usize, 1])?;
-            let bad_id = *rng.choose(&[0u32, 6, 42, 999])?;
+            let bad_id = *rng.choose(&[0u32, 7, 42, 999])?;
             write_u32_le(&mut buf, pay_off + 16 + rec_idx * 64, bad_id)?;
             rehash_payload_and_header(&mut buf)?;
             Ok(FuzzCase {

@@ -9,4 +9,4 @@
 
 ## Phase 3: End-to-End Regression & Hygiene Verification
 
-- [ ] [serial] Add synthetic weaker-validator and schema-drift negative control tests for `noble-vein-audit.ncl` and verify `cargo xtask verify-verus`, `check-tcb-hygiene` (`14/14`), `check-zero-posix` (`7/7`), and `check-tcb-rule-ledger` (`0` errors). r[VEING-DAG-01] r[VEING-CONSOL-01] _(done: `crates/noble-ci-gates/tests/vein_audit_controls.rs` 5/5 PASS + `check-tcb-hygiene` 14/14 PASS; remaining: post-merge `verify-verus` + `check-tcb-rule-ledger`)_
+- [x] [serial] Add synthetic weaker-validator and schema-drift negative control tests for `noble-vein-audit.ncl` and verify `cargo xtask verify-verus`, `check-tcb-hygiene` (`14/14`), `check-zero-posix` (`7/7`), and `check-tcb-rule-ledger` (`0` errors). r[VEING-DAG-01] r[VEING-CONSOL-01]

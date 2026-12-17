@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 1734;
+pub const MIN_VERIFIED_COUNT: u64 = 2208;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -86,7 +86,7 @@ pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
     ),
 ];
 
-/// Complete 517-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+/// Complete 689-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
 pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::elf64_loader::read_u16_le",
     "lib::elf64_loader::read_u32_le",
@@ -605,6 +605,178 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::vc_cert_checker_core::verify_cc_cert",
     "lib::vc_cert_checker_core::verify_farkas_lia_cert",
     "lib::vc_cert_checker_core::verify_vc_proof_cert",
+    "lib::boot_attest_core::boot_attest_authoritative",
+    "lib::boot_attest_core::boot_attest_authority_error_code",
+    "lib::boot_attest_core::classify_pvh_boot_attestation",
+    "lib::boot_attest_core::lemma_boot_attest_authoritative_requires_external_or_tee",
+    "lib::boot_attest_core::lemma_classify_preserves_release_gate",
+    "lib::boot_attest_core::lemma_self_measured_never_authoritative",
+    "lib::boot_attest_core::require_authoritative_boot_attest",
+    "lib::daemon_shell_trace_core::init_execd_slot_trace",
+    "lib::daemon_shell_trace_core::init_firewall_trace",
+    "lib::daemon_shell_trace_core::init_iroh_blob_trace",
+    "lib::daemon_shell_trace_core::init_pack_emit_trace",
+    "lib::daemon_shell_trace_core::init_signer_trace",
+    "lib::daemon_shell_trace_core::lemma_all_five_daemons_initial_invariants",
+    "lib::daemon_shell_trace_core::lemma_execd_crash_at_any_step_safe",
+    "lib::daemon_shell_trace_core::lemma_signer_crash_never_reuses_ots_leaf",
+    "lib::daemon_shell_trace_core::step_execd_slot_trace",
+    "lib::daemon_shell_trace_core::step_firewall_trace",
+    "lib::daemon_shell_trace_core::step_iroh_blob_trace",
+    "lib::daemon_shell_trace_core::step_pack_emit_trace",
+    "lib::daemon_shell_trace_core::step_signer_trace",
+    "lib::daemon_shell_trace_core::verify_execd_slot_trace",
+    "lib::daemon_shell_trace_core::verify_firewall_trace",
+    "lib::daemon_shell_trace_core::verify_iroh_blob_trace",
+    "lib::daemon_shell_trace_core::verify_pack_emit_trace",
+    "lib::daemon_shell_trace_core::verify_signer_trace",
+    "lib::elf64_loader::riscv64::lemma_riscv64_align_is_four",
+    "lib::elf64_loader::riscv64::parse_elf64_header_for_isa",
+    "lib::elf64_loader::riscv64::parse_elf64_header_riscv64",
+    "lib::elf64_loader::riscv64::target_isa_code_align",
+    "lib::elf64_loader::riscv64::target_isa_elf_machine",
+    "lib::elf64_loader::riscv64::validate_isa_code_slice",
+    "lib::elf64_loader::riscv64::validate_isa_entry_point",
+    "lib::lean_kernel_ind_core::driver::check_decl_driver",
+    "lib::lean_kernel_ind_core::driver::check_decl_fuel_driver",
+    "lib::lean_kernel_ind_core::driver::check_def_eq_fuel_driver",
+    "lib::lean_kernel_ind_core::driver::check_driver_depth_and_step",
+    "lib::lean_kernel_ind_core::driver::check_env_fuel_driver",
+    "lib::lean_kernel_ind_core::driver::check_theorem_fuel_driver",
+    "lib::lean_kernel_ind_core::driver::decide_memo_insert",
+    "lib::lean_kernel_ind_core::driver::decide_memo_lookup",
+    "lib::lean_kernel_ind_core::driver::env_lookup_exec",
+    "lib::lean_kernel_ind_core::driver::infer_type_closed_fuel_driver",
+    "lib::lean_kernel_ind_core::driver::infer_type_driver_step",
+    "lib::lean_kernel_ind_core::driver::is_def_eq_driver_step",
+    "lib::lean_kernel_ind_core::driver::lemma_axiom_mask_bit_equiv",
+    "lib::lean_kernel_ind_core::driver::lemma_cic_def_eq_in_mono",
+    "lib::lean_kernel_ind_core::driver::lemma_cic_has_type_env_weakening",
+    "lib::lean_kernel_ind_core::driver::lemma_cic_has_type_in_fuel_mono",
+    "lib::lean_kernel_ind_core::driver::lemma_def_eq_at_iff",
+    "lib::lean_kernel_ind_core::driver::lemma_delta_no_shadow_disjoint_lookup",
+    "lib::lean_kernel_ind_core::driver::lemma_delta_overlay_preserves_wf",
+    "lib::lean_kernel_ind_core::driver::lemma_driver_budget_fuel_mono",
+    "lib::lean_kernel_ind_core::driver::lemma_env_lookup_append_of_not_in_prefix",
+    "lib::lean_kernel_ind_core::driver::lemma_env_wf_implies_axioms_and_unique",
+    "lib::lean_kernel_ind_core::driver::lemma_level_is_strict_prop_iff",
+    "lib::lean_kernel_ind_core::driver::lemma_memo_insert_preserves_sound",
+    "lib::lean_kernel_ind_core::driver::lemma_refutation_delta_shadowing_rejected",
+    "lib::lean_kernel_ind_core::driver::lemma_refutation_oom_fuel_never_cached_as_false",
+    "lib::lean_kernel_ind_core::driver::lemma_refutation_param_sort_not_prop",
+    "lib::lean_kernel_ind_core::driver::validate_driver_limits",
+    "lib::lean_kernel_ind_core::driver::verify_decl_summary_wf",
+    "lib::lean_kernel_ind_core::driver::verify_export_delta_driver",
+    "lib::lean_kernel_ind_core::driver::whnf_driver_step",
+    "lib::lean_kernel_whnf_core::lemma_def_eq_trace_fuel_mono",
+    "lib::npkg_header_core::v3::lemma_v3_bijection_every_symbol_covered_and_disjoint",
+    "lib::npkg_header_core::v3::parse_npkg_v3_proof_table_header",
+    "lib::npkg_header_core::v3::validate_npkg_v3_proof_bijection",
+    "lib::npkg_header_core::v3::validate_npkg_v3_proof_table_zero_gaps",
+    "lib::npkg_header_core::v3::validate_npkg_v3_section_layout",
+    "lib::npkg_header_core::v3::validate_riscv64_npkg_slice_entry",
+    "lib::nssa_merkle_core::canon_cmp_canonical_tag",
+    "lib::nssa_merkle_core::canonicalize_refine_conjuncts",
+    "lib::nssa_merkle_core::compute_refine_type_id_nostd",
+    "lib::nssa_merkle_core::evaluate_refine_contract_early_cutoff",
+    "lib::nssa_merkle_core::fold_refine_type_ids_into_contract_id_nostd",
+    "lib::nssa_merkle_core::lemma_canonical_pair_commutes",
+    "lib::nssa_merkle_core::lemma_normalize_clause_orientation_and_symmetry",
+    "lib::nssa_merkle_core::normalize_refine_clause",
+    "lib::nssa_merkle_core::refine_prim_canonical_tag",
+    "lib::tcb_parsers::base_olean_stage_core::audit_stage_file_metadata",
+    "lib::tcb_parsers::base_olean_stage_core::compute_base_olean_stage_cache_key_nostd",
+    "lib::tcb_parsers::base_olean_stage_core::lemma_valid_sandbox_lean_path_forbids_raw",
+    "lib::tcb_parsers::base_olean_stage_core::lemma_valid_staged_lean_path_forbids_raw",
+    "lib::tcb_parsers::base_olean_stage_core::validate_base_olean_manifest_integrity",
+    "lib::tcb_parsers::base_olean_stage_core::validate_enumerated_stage_entries",
+    "lib::tcb_parsers::base_olean_stage_core::validate_sandbox_lean_path_order",
+    "lib::tcb_parsers::base_olean_stage_core::validate_staged_lean_path_order",
+    "lib::tcb_parsers::export_dag_parse_core::check_export_id_insert",
+    "lib::tcb_parsers::export_dag_parse_core::check_export_json_depth",
+    "lib::tcb_parsers::export_dag_parse_core::check_ndjson_record_eof",
+    "lib::tcb_parsers::export_dag_parse_core::check_parent_ref_strictly_prior",
+    "lib::tcb_parsers::export_dag_parse_core::decode_hex32_nostd",
+    "lib::tcb_parsers::export_dag_parse_core::is_canonical_nat_val_bytes",
+    "lib::tcb_parsers::export_dag_parse_core::lemma_export_seg_str_disjoint_from_seg_num",
+    "lib::tcb_parsers::export_dag_parse_core::lemma_nat_val_rejects_empty_and_leading_zero",
+    "lib::tcb_parsers::export_dag_parse_core::validate_export_id_table_order",
+    "lib::tcb_parsers::export_dag_parse_core::validate_export_str_segment",
+    "lib::tcb_parsers::export_dag_parse_core::validate_nat_val_bytes",
+    "lib::tcb_parsers::export_dag_parse_core::validate_ndjson_line_len",
+    "lib::tcb_parsers::export_dag_parse_core::validate_ndjson_record_envelope",
+    "lib::tcb_parsers::nssa_parser_core::classify_nssa_line",
+    "lib::tcb_parsers::nssa_parser_core::find_call_parens_and_hash",
+    "lib::tcb_parsers::nssa_parser_core::is_ascii_ws",
+    "lib::tcb_parsers::nssa_parser_core::lemma_ident_disjoint_from_var_name",
+    "lib::tcb_parsers::nssa_parser_core::parse_nssa_u64_imm",
+    "lib::tcb_parsers::nssa_parser_core::strip_comment_end",
+    "lib::tcb_parsers::nssa_parser_core::trim_ascii_bounds",
+    "lib::tcb_parsers::nssa_parser_core::validate_nssa_ident",
+    "lib::tcb_parsers::nssa_parser_core::validate_nssa_source_envelope",
+    "lib::tcb_parsers::nssa_parser_core::validate_nssa_source_structure",
+    "lib::tcb_parsers::nssa_parser_core::validate_nssa_var_name",
+    "lib::tcb_parsers::nssa_parser_core::validate_utf8_bytes",
+    "lib::tcb_parsers::release_checker_core::check_no_olean_cache_configured",
+    "lib::tcb_parsers::release_checker_core::classify_con_ron_exit_code",
+    "lib::tcb_parsers::release_checker_core::exact_bytes_eq",
+    "lib::tcb_parsers::release_checker_core::is_permitted_axiom_bytes",
+    "lib::tcb_parsers::release_checker_core::lemma_forbidden_axioms_never_permitted",
+    "lib::tcb_parsers::release_checker_core::validate_option_b_cutover_admission",
+    "lib::tcb_parsers::release_checker_core::validate_pinned_toolchain_custody",
+    "lib::tcb_parsers::release_checker_core::validate_triple_kernel_quorum",
+    "lib::tcb_parsers::release_checker_core::validate_verified_stack_bound_mint",
+    "lib::tcb_parsers::seccomp_cbpf_core::build_sandbox_denylist_seccomp_cbpf",
+    "lib::tcb_parsers::seccomp_cbpf_core::build_sandbox_denylist_seccomp_cbpf_bytes",
+    "lib::tcb_parsers::seccomp_cbpf_core::build_strict_allowlist_seccomp_cbpf",
+    "lib::tcb_parsers::seccomp_cbpf_core::build_strict_allowlist_seccomp_cbpf_bytes",
+    "lib::tcb_parsers::seccomp_cbpf_core::encode_sock_filter",
+    "lib::tcb_parsers::seccomp_cbpf_core::eval_cbpf_program",
+    "lib::tcb_parsers::seccomp_cbpf_core::lemma_strict_allowlist_exact_semantics",
+    "lib::tcb_parsers::seccomp_cbpf_core::lemma_strict_allowlist_kills_dangerous_syscalls",
+    "lib::tcb_parsers::seccomp_cbpf_core::lemma_strict_allowlist_prog_valid",
+    "lib::tcb_parsers::seccomp_cbpf_core::validate_cbpf_program_bounds",
+    "lib::tcb_parsers::strict_json_core::check_json_depth",
+    "lib::tcb_parsers::strict_json_core::check_json_eof",
+    "lib::tcb_parsers::strict_json_core::check_no_duplicate_key_spans",
+    "lib::tcb_parsers::strict_json_core::decode_hex_nibble",
+    "lib::tcb_parsers::strict_json_core::is_json_ws",
+    "lib::tcb_parsers::strict_json_core::json_spans_equal",
+    "lib::tcb_parsers::strict_json_core::lemma_json_ws_disjoint_from_delimiters",
+    "lib::tcb_parsers::strict_json_core::lemma_leading_zero_rejected",
+    "lib::tcb_parsers::strict_json_core::parse_hex4_at",
+    "lib::tcb_parsers::strict_json_core::parse_strict_u64_decimal",
+    "lib::tcb_parsers::strict_json_core::scan_json_int_token",
+    "lib::tcb_parsers::strict_json_core::scan_json_string_end",
+    "lib::tcb_parsers::strict_json_core::skip_json_ws",
+    "lib::tcb_parsers::strict_json_core::validate_json_escape_at",
+    "lib::tcb_parsers::strict_json_core::validate_strict_json_document",
+    "lib::tcb_parsers::strict_json_core::validate_utf8_char_at",
+    "lib::tcb_parsers::wasm_interp_core::check_guarded_i32_wrap_i64_ops",
+    "lib::tcb_parsers::wasm_interp_core::check_import_allowed_core",
+    "lib::tcb_parsers::wasm_interp_core::checked_linear_mem_ea",
+    "lib::tcb_parsers::wasm_interp_core::decode_sleb128_i32_core",
+    "lib::tcb_parsers::wasm_interp_core::decode_sleb128_i64_core",
+    "lib::tcb_parsers::wasm_interp_core::decode_uleb128_u32_core",
+    "lib::tcb_parsers::wasm_interp_core::decode_wasm_body_ops",
+    "lib::tcb_parsers::wasm_interp_core::exec_wasm_ops_bounded",
+    "lib::tcb_parsers::wasm_interp_core::find_exported_func_core",
+    "lib::tcb_parsers::wasm_interp_core::init_func_locals_from_body",
+    "lib::tcb_parsers::wasm_interp_core::lemma_deny_all_rejects_every_import",
+    "lib::tcb_parsers::wasm_interp_core::lemma_import_allowlist_forbids_all_host_funcs",
+    "lib::tcb_parsers::wasm_interp_core::lemma_mem_in_bounds_exact_no_wrap",
+    "lib::tcb_parsers::wasm_interp_core::lemma_mem_limits_4gib_ceiling",
+    "lib::tcb_parsers::wasm_interp_core::lookup_code_body_span_core",
+    "lib::tcb_parsers::wasm_interp_core::skip_code_body_locals_prefix",
+    "lib::tcb_parsers::wasm_interp_core::validate_wasm_module_core",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_load_u16",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_load_u32",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_load_u64",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_load_u8",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_store_u16",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_store_u32",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_store_u64",
+    "lib::tcb_parsers::wasm_interp_core::wasm_mem_store_u8",
 ];
 
 fn is_executable_file(path: &Path) -> bool {
@@ -1106,17 +1278,92 @@ fn match_verus_path_mod(chars: &[char], i: usize) -> Option<(String, String, usi
     Some((path_str, mod_name, semi + 1))
 }
 
-/// Blank exact `#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/<m>.rs"] pub mod <m>;` items.
+/// Blank exact `#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/<m>.rs"] pub mod <m>;`
+/// (or `../../noble-pcc-elf-core/src/<m>/mod.rs` for directory modules) items.
 fn blank_allowed_path_mods(chars: &mut [char]) {
     let n = chars.len();
     let mut i = 0usize;
     while i < n {
         if let Some((path_str, mod_name, end)) = match_verus_path_mod(chars, i) {
-            let expected = format!("../../noble-pcc-elf-core/src/{mod_name}.rs");
-            if path_str == expected {
+            let expected_file = format!("../../noble-pcc-elf-core/src/{mod_name}.rs");
+            let expected_dir = format!("../../noble-pcc-elf-core/src/{mod_name}/mod.rs");
+            if path_str == expected_file || path_str == expected_dir {
                 blank_span_preserving_newlines(chars, i, end);
                 i = end;
                 continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Blank exact unconditional `#[path = "<expected_path>"] pub mod <expected_mod>;` declarations
+/// inside `crates/noble-pcc-elf-core/src/` (used solely so Verus `#[path]` mirroring in
+/// `noble-pcc-core/src/lib.rs` resolves the exact same submodule files as `rustc`).
+fn blank_allowed_unconditional_child_path_mod(
+    chars: &mut [char],
+    expected_path: &str,
+    expected_mod: &str,
+) {
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(p) = match_literal(chars, i, "#[") {
+            let p = skip_ws(chars, p);
+            if let Some(p) = match_word(chars, p, "path") {
+                let p = skip_ws(chars, p);
+                if p < n && chars[p] == '=' {
+                    let p = skip_ws(chars, p + 1);
+                    if p < n && chars[p] == '"' {
+                        let path_start = p + 1;
+                        let mut path_end = path_start;
+                        while path_end < n && chars[path_end] != '"' {
+                            path_end += 1;
+                        }
+                        if path_end < n {
+                            let p = skip_ws(chars, path_end + 1);
+                            if p < n && chars[p] == ']' {
+                                let p = skip_ws(chars, p + 1);
+                                if let Some(p) = match_word(chars, p, "pub") {
+                                    let p_mod = skip_ws(chars, p);
+                                    if p_mod > p {
+                                        if let Some(p) = match_word(chars, p_mod, "mod") {
+                                            let name_start = skip_ws(chars, p);
+                                            if name_start > p {
+                                                let mut name_end = name_start;
+                                                while name_end < n && is_ident_cont(chars[name_end])
+                                                {
+                                                    name_end += 1;
+                                                }
+                                                let semi = skip_ws(chars, name_end);
+                                                if name_end > name_start
+                                                    && semi < n
+                                                    && chars[semi] == ';'
+                                                {
+                                                    let path_str: String =
+                                                        chars[path_start..path_end].iter().collect();
+                                                    let mod_name: String =
+                                                        chars[name_start..name_end].iter().collect();
+                                                    if path_str == expected_path
+                                                        && mod_name == expected_mod
+                                                    {
+                                                        blank_span_preserving_newlines(
+                                                            chars,
+                                                            i,
+                                                            semi + 1,
+                                                        );
+                                                        i = semi + 1;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         i += 1;
@@ -1291,9 +1538,22 @@ fn check_module_parity_and_cfg_audit(
             }
             i += 1;
         }
+        let elf_src_dir = repo_root
+            .join("crates")
+            .join("noble-pcc-elf-core")
+            .join("src");
         let missing_mods: Vec<String> = elf_mods
             .into_iter()
-            .filter(|m| wired.get(m).map(String::as_str) != Some(format!("../../noble-pcc-elf-core/src/{m}.rs").as_str()))
+            .filter(|m| {
+                let expected_file = format!("../../noble-pcc-elf-core/src/{m}.rs");
+                let expected_dir = format!("../../noble-pcc-elf-core/src/{m}/mod.rs");
+                let actual = wired.get(m).map(String::as_str);
+                let ok_file = actual == Some(expected_file.as_str())
+                    && elf_src_dir.join(format!("{m}.rs")).is_file();
+                let ok_dir = actual == Some(expected_dir.as_str())
+                    && elf_src_dir.join(m).join("mod.rs").is_file();
+                !(ok_file || ok_dir)
+            })
             .collect();
         if !missing_mods.is_empty() {
             return Err(format!(
@@ -1303,6 +1563,23 @@ fn check_module_parity_and_cfg_audit(
     }
 
     // 2. Recursive boolean `#[cfg(...)]` / `#[cfg_attr(...)]` / `cfg!(...)` audit and `#[path = "..."]` ban
+    let allowed_elf_child_paths = [
+        (
+            normalize_path(&repo_root.join("crates/noble-pcc-elf-core/src/elf64_loader.rs")),
+            "elf64_loader/riscv64.rs",
+            "riscv64",
+        ),
+        (
+            normalize_path(&repo_root.join("crates/noble-pcc-elf-core/src/npkg_header_core.rs")),
+            "npkg_header_core/v3.rs",
+            "v3",
+        ),
+        (
+            normalize_path(&repo_root.join("crates/noble-pcc-elf-core/src/lean_kernel_ind_core.rs")),
+            "lean_kernel_driver_core.rs",
+            "driver",
+        ),
+    ];
     for path in rs_files {
         let norm_path = normalize_path(path);
         let raw = fs::read_to_string(&norm_path)
@@ -1315,6 +1592,15 @@ fn check_module_parity_and_cfg_audit(
             blank_allowed_reexport(&mut stripped);
             blank_allowed_path_mods(&mut src_no_test);
             blank_allowed_path_mods(&mut stripped);
+        }
+        for (allowed_file, expected_path, expected_mod) in &allowed_elf_child_paths {
+            if norm_path == *allowed_file {
+                blank_allowed_unconditional_child_path_mod(
+                    &mut src_no_test,
+                    expected_path,
+                    expected_mod,
+                );
+            }
         }
 
         if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
@@ -1797,7 +2083,7 @@ Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/n
   2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
      and recursive boolean #[cfg(...)] Verus-bypass audit.
   3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
-     entire_crate=true, success=true, errors=0, verified>=1734, and all 517 named obligations.
+     entire_crate=true, success=true, errors=0, verified>=2208, and all 689 named obligations.
   4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
   5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
 "
@@ -1855,7 +2141,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 517);
+        assert_eq!(REQUIRED_FUNCS.len(), 689);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));
