@@ -2263,6 +2263,8 @@ impl AnnotatedNssaSpec {
 
 mod location_hints;
 pub use location_hints::UntrustedLocationHints;
+pub mod refinements;
+pub use refinements::*;
 
 /// Consumer-owned Lean 4.35 statement anchored directly to `NobleNssaVcGen` +
 /// `NobleNativeRefine` + `NobleRegionBridge`, carrying `stmt_blake3` and
