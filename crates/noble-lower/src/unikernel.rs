@@ -876,12 +876,139 @@ pub struct NobleOsPccEngineReceipt {
     pub text_blake3: String,
 }
 
+/// Stable fail-closed error code emitted when untrusted in-guest self-measurement
+/// attempts to satisfy an authoritative PVH release boot-attestation gate.
+/// Mirrors `noble_pcc_core::boot_attest_core::E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE`.
+pub const E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE: &str =
+    "E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE";
+
+/// Stable fail-closed error code when external host/VMM pre-boot verification is incomplete.
+pub const E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST: &str =
+    "E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST";
+
+/// Stable fail-closed error code when hardware TEE quote / PT audit verification is incomplete.
+pub const E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE: &str =
+    "E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE";
+
+/// Closed enum typing the boot-attestation authority attached to a PVH unikernel receipt
+/// (`r[PVHNET-ATTEST-01]`, mirroring Verus-verified `noble_pcc_core::boot_attest_core::BootAttestAuthority`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "authority_kind", rename_all = "snake_case")]
+pub enum BootAttestAuthority {
+    /// External host/VMM pre-boot ELF + static 4-level page-table audit + BLAKE3 pinning
+    /// performed outside the guest before vCPU entry.
+    HostVmmVerifiedExternal {
+        pvh_pt_audit_passed: bool,
+        boot_image_blake3_verified: bool,
+    },
+    /// Hardware TEE measured-boot quote (e.g., SEV-SNP / TDX / oreboot SPI RoT)
+    /// bound to the audited static PVH page-table layout.
+    HardwareTeeQuote {
+        tee_quote_verified: bool,
+        pvh_pt_audit_passed: bool,
+    },
+    /// In-guest RX self-measurement executed by unverified guest boot code.
+    /// Diagnostic only: NEVER authoritative for release boot attestation.
+    InGuestSelfMeasuredNonAuthoritative {
+        guest_rx_hash_matched: bool,
+    },
+}
+
+/// Fail-closed authority-check rejection reasons mirroring `noble_pcc_core::boot_attest_core`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootAttestAuthorityError {
+    SelfMeasureNonAuthoritative,
+    IncompleteExternalHostVerification,
+    IncompleteHardwareTeeQuote,
+}
+
+/// Returns `true` iff `authority` is authoritative for PVH release boot attestation.
+/// Always `false` for `InGuestSelfMeasuredNonAuthoritative`.
+pub fn boot_attest_authoritative(authority: BootAttestAuthority) -> bool {
+    match authority {
+        BootAttestAuthority::HostVmmVerifiedExternal {
+            pvh_pt_audit_passed,
+            boot_image_blake3_verified,
+        } => pvh_pt_audit_passed && boot_image_blake3_verified,
+        BootAttestAuthority::HardwareTeeQuote {
+            tee_quote_verified,
+            pvh_pt_audit_passed,
+        } => tee_quote_verified && pvh_pt_audit_passed,
+        BootAttestAuthority::InGuestSelfMeasuredNonAuthoritative {
+            guest_rx_hash_matched: _,
+        } => false,
+    }
+}
+
+/// Fail-closed gate refusing `InGuestSelfMeasuredNonAuthoritative` with
+/// `Err(BootAttestAuthorityError::SelfMeasureNonAuthoritative)`.
+pub fn require_authoritative_boot_attest(
+    authority: BootAttestAuthority,
+) -> Result<(), BootAttestAuthorityError> {
+    match authority {
+        BootAttestAuthority::HostVmmVerifiedExternal {
+            pvh_pt_audit_passed,
+            boot_image_blake3_verified,
+        } => {
+            if pvh_pt_audit_passed && boot_image_blake3_verified {
+                Ok(())
+            } else {
+                Err(BootAttestAuthorityError::IncompleteExternalHostVerification)
+            }
+        }
+        BootAttestAuthority::HardwareTeeQuote {
+            tee_quote_verified,
+            pvh_pt_audit_passed,
+        } => {
+            if tee_quote_verified && pvh_pt_audit_passed {
+                Ok(())
+            } else {
+                Err(BootAttestAuthorityError::IncompleteHardwareTeeQuote)
+            }
+        }
+        BootAttestAuthority::InGuestSelfMeasuredNonAuthoritative {
+            guest_rx_hash_matched: _,
+        } => Err(BootAttestAuthorityError::SelfMeasureNonAuthoritative),
+    }
+}
+
+/// Maps a [`BootAttestAuthorityError`] to its canonical stable error code string.
+pub const fn boot_attest_authority_error_code(err: BootAttestAuthorityError) -> &'static str {
+    match err {
+        BootAttestAuthorityError::SelfMeasureNonAuthoritative => {
+            E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE
+        }
+        BootAttestAuthorityError::IncompleteExternalHostVerification => {
+            E_BOOT_ATTEST_INCOMPLETE_EXTERNAL_HOST
+        }
+        BootAttestAuthorityError::IncompleteHardwareTeeQuote => {
+            E_BOOT_ATTEST_INCOMPLETE_TEE_QUOTE
+        }
+    }
+}
+
+/// Promotes a PVH build receipt's `boot_attest_authority` ONLY when backed by verified
+/// external host/VMM pre-boot checks or a verified hardware TEE quote. Refuses
+/// `InGuestSelfMeasuredNonAuthoritative` fail-closed (`E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE`).
+pub fn promote_receipt_boot_attest_authority(
+    receipt: &BuildUnikernelReceipt,
+    authority: BootAttestAuthority,
+) -> Result<BuildUnikernelReceipt, BootAttestAuthorityError> {
+    require_authoritative_boot_attest(authority)?;
+    let mut updated = receipt.clone();
+    updated.boot_attest_authority = authority;
+    updated.boot_attest_authoritative = boot_attest_authoritative(authority);
+    Ok(updated)
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BuildUnikernelReceipt {
     pub status: String,
     pub built: bool,
     pub schema: String,
     pub loader_verification_role: String,
+    pub boot_attest_authority: BootAttestAuthority,
+    pub boot_attest_authoritative: bool,
     pub mode: String,
     pub diagnostic_mode: String,
     pub output_path: String,
@@ -6996,6 +7123,10 @@ fn build_unikernel_from_payloads(
                     + k5.map_or(0, |p| p.text_bytes.len()),
             )
         };
+        let default_boot_attest = BootAttestAuthority::InGuestSelfMeasuredNonAuthoritative {
+            guest_rx_hash_matched: elf_audit.pt_note_found && elf_audit.wx_segments_count == 0,
+        };
+        let default_boot_attest_ok = boot_attest_authoritative(default_boot_attest);
         Ok(BuildUnikernelReceipt {
             status: "ok".to_string(),
             built: true,
@@ -7005,6 +7136,8 @@ fn build_unikernel_from_payloads(
                 "noble-pvh-unikernel/v1".to_string()
             },
             loader_verification_role: "byte_integrity_and_hash_checked".to_string(),
+            boot_attest_authority: default_boot_attest,
+            boot_attest_authoritative: default_boot_attest_ok,
             mode: mode.as_str().to_string(),
             diagnostic_mode: diagnostic_mode.as_str().to_string(),
             output_path: output_path.display().to_string(),

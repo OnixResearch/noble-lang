@@ -230,6 +230,73 @@ void noble_os_tcp_shell_on_close(uint32_t conn_id);
 void noble_os_exception_handler(uint64_t vector, uint64_t err_code, uint64_t rip, uint64_t cr2);
 void noble_os_irq_default_handler(void);
 
+/* Verified PVH Ethernet II / ARP / IPv4 / TCP framing ABI (`kernels/nssa2/pvh_net_frame.nssa`):
+ *   %rdi = pkt : writable 2048 B Ethernet II frame buffer
+ *   %rsi = io  : writable 64 B (8 x u64 LE) parameter/result block
+ *   %rdx = op  : 1=OP_PARSE_RX, 2=OP_BUILD_ARP_REPLY, 3=OP_BUILD_TCP_IPV4
+ *   %rcx = arg : frame_len (op 1) or payload_len (op 3)
+ */
+typedef int64_t (*noble_pvh_net_frame_fn)(
+    uint8_t *pkt,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+
+typedef struct {
+    uint64_t kind;         /* 1 = ARP, 2 = IPv4/TCP */
+    uint32_t src_ip;
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t tcp_seq;
+    uint32_t tcp_ack;
+    uint32_t payload_off;
+    uint32_t payload_len;
+    uint16_t flags_or_oper;
+    uint16_t tcp_win;
+    uint64_t sender_mac48;
+} noble_pvh_rx_frame_info_t;
+
+typedef struct {
+    uint64_t our_mac48;
+    uint32_t our_ip_be;
+    uint32_t peer_ip_be;
+    uint64_t peer_mac48;
+} noble_pvh_arp_reply_req_t;
+
+typedef struct {
+    uint64_t dst_mac48;
+    uint64_t src_mac48;
+    uint32_t src_ip_be;
+    uint32_t dst_ip_be;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t seq;
+    uint32_t ack;
+    uint16_t ip_id;
+    uint8_t  flags;
+    uint8_t  include_mss;
+    uint16_t win;
+    uint16_t adv_mss;
+} noble_pvh_tcp_hdr_req_t;
+
+#ifdef NOBLE_VERIFIED_PVH_NET_FRAME
+void     noble_os_register_pvh_net_frame(noble_pvh_net_frame_fn fn);
+uint64_t noble_os_get_pvh_net_frame_calls(void);
+#endif
+
+int64_t noble_os_pvh_parse_rx_frame(
+    uint8_t *pkt,
+    size_t frame_len,
+    noble_pvh_rx_frame_info_t *out);
+int64_t noble_os_pvh_build_arp_reply(
+    uint8_t *pkt,
+    const noble_pvh_arp_reply_req_t *req);
+int64_t noble_os_pvh_build_tcp_ipv4_hdr(
+    uint8_t *pkt,
+    const noble_pvh_tcp_hdr_req_t *req,
+    size_t payload_len);
+
 #ifdef __cplusplus
 }
 #endif
@@ -2352,6 +2419,257 @@ void noble_os_init(const noble_os_boot_info_t *info) {
     os_com1_write(banner, w.len);
     os_com1_flush();
 }
+
+/* ============================================================================
+ * PVH Ethernet II / ARP / IPv4 / TCP Frame Parser & TX Header Builder
+ * (Compiled out via `#ifdef NOBLE_VERIFIED_PVH_NET_FRAME` at equal `-O2`!)
+ * ============================================================================ */
+#ifdef NOBLE_VERIFIED_PVH_NET_FRAME
+#define PVH_NET_OP_PARSE_RX        1LL
+#define PVH_NET_OP_BUILD_ARP_REPLY 2LL
+#define PVH_NET_OP_BUILD_TCP_IPV4  3LL
+
+static noble_pvh_net_frame_fn g_pvh_net_frame_fn = NULL;
+static uint64_t               g_pvh_net_frame_calls = 0ULL;
+
+void noble_os_register_pvh_net_frame(noble_pvh_net_frame_fn fn) {
+    g_pvh_net_frame_fn = fn;
+    g_pvh_net_frame_calls = 0ULL;
+}
+
+uint64_t noble_os_get_pvh_net_frame_calls(void) {
+    return g_pvh_net_frame_calls;
+}
+
+int64_t noble_os_pvh_parse_rx_frame(
+    uint8_t *pkt,
+    size_t frame_len,
+    noble_pvh_rx_frame_info_t *out) {
+    if (g_pvh_net_frame_fn == NULL || pkt == NULL || out == NULL) {
+        return -1LL;
+    }
+    uint64_t io[8];
+    os_memset(io, 0u, sizeof(io));
+    int64_t rc = g_pvh_net_frame_fn(pkt, (uint8_t *)io, PVH_NET_OP_PARSE_RX, (int64_t)frame_len);
+    g_pvh_net_frame_calls++;
+    if (rc <= 0LL) {
+        return -1LL;
+    }
+    os_memset(out, 0u, sizeof(*out));
+    out->kind   = io[0];
+    out->src_ip = (uint32_t)io[1];
+    out->dst_ip = (uint32_t)io[2];
+    if (rc == 1LL) {
+        out->flags_or_oper = (uint16_t)io[3];
+        out->sender_mac48  = io[4];
+        out->payload_off   = (uint32_t)io[5];
+        out->payload_len   = (uint32_t)io[6];
+    } else {
+        out->src_port      = (uint16_t)(io[3] >> 16);
+        out->dst_port      = (uint16_t)(io[3] & 0xFFFFu);
+        out->tcp_seq       = (uint32_t)io[4];
+        out->tcp_ack       = (uint32_t)io[5];
+        out->payload_off   = (uint32_t)(io[6] >> 32);
+        out->payload_len   = (uint32_t)(io[6] & 0xFFFFFFFFu);
+        out->flags_or_oper = (uint16_t)((io[7] >> 16) & 0xFFu);
+        out->tcp_win       = (uint16_t)(io[7] & 0xFFFFu);
+    }
+    return rc;
+}
+
+int64_t noble_os_pvh_build_arp_reply(
+    uint8_t *pkt,
+    const noble_pvh_arp_reply_req_t *req) {
+    if (g_pvh_net_frame_fn == NULL || pkt == NULL || req == NULL) {
+        return -1LL;
+    }
+    uint64_t io[8];
+    os_memset(io, 0u, sizeof(io));
+    io[0] = req->our_mac48;
+    io[1] = (uint64_t)req->our_ip_be;
+    io[2] = req->peer_mac48;
+    io[3] = (uint64_t)req->peer_ip_be;
+    int64_t rc = g_pvh_net_frame_fn(pkt, (uint8_t *)io, PVH_NET_OP_BUILD_ARP_REPLY, 0LL);
+    g_pvh_net_frame_calls++;
+    return rc;
+}
+
+int64_t noble_os_pvh_build_tcp_ipv4_hdr(
+    uint8_t *pkt,
+    const noble_pvh_tcp_hdr_req_t *req,
+    size_t payload_len) {
+    if (g_pvh_net_frame_fn == NULL || pkt == NULL || req == NULL) {
+        return -1LL;
+    }
+    uint64_t io[8];
+    os_memset(io, 0u, sizeof(io));
+    io[0] = req->dst_mac48;
+    io[1] = req->src_mac48;
+    io[2] = ((uint64_t)req->src_ip_be << 32) | (uint64_t)req->dst_ip_be;
+    io[3] = ((uint64_t)req->src_port << 16) | (uint64_t)req->dst_port;
+    io[4] = ((uint64_t)req->seq << 32) | (uint64_t)req->ack;
+    io[5] = ((uint64_t)req->ip_id << 32) | ((uint64_t)req->flags << 16) | (uint64_t)req->win;
+    io[6] = ((uint64_t)(req->include_mss ? 1u : 0u) << 16) | (uint64_t)req->adv_mss;
+    int64_t rc = g_pvh_net_frame_fn(
+        pkt, (uint8_t *)io, PVH_NET_OP_BUILD_TCP_IPV4, (int64_t)payload_len);
+    g_pvh_net_frame_calls++;
+    return rc;
+}
+#else
+static uint16_t pvh_rd_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t pvh_rd_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24)
+         | ((uint32_t)p[1] << 16)
+         | ((uint32_t)p[2] << 8)
+         | (uint32_t)p[3];
+}
+
+static void pvh_wr_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)(v & 0xFFu);
+}
+
+static void pvh_wr_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)(v >> 24);
+    p[1] = (uint8_t)(v >> 16);
+    p[2] = (uint8_t)(v >> 8);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static void pvh_wr_mac48(uint8_t *p, uint64_t mac48) {
+    pvh_wr_be32(p, (uint32_t)(mac48 >> 16));
+    pvh_wr_be16(p + 4u, (uint16_t)(mac48 & 0xFFFFu));
+}
+
+int64_t noble_os_pvh_parse_rx_frame(
+    uint8_t *pkt,
+    size_t frame_len,
+    noble_pvh_rx_frame_info_t *out) {
+    if (pkt == NULL || out == NULL || frame_len < 14u || frame_len > 1518u) {
+        return -1LL;
+    }
+    uint16_t et = pvh_rd_be16(pkt + 12u);
+    if (et == 0x0806u) {
+        if (frame_len < 42u) {
+            return -1LL;
+        }
+        uint16_t htype = pvh_rd_be16(pkt + 14u);
+        uint16_t ptype = pvh_rd_be16(pkt + 16u);
+        uint8_t  hlen  = pkt[18];
+        uint8_t  plen  = pkt[19];
+        uint16_t oper  = pvh_rd_be16(pkt + 20u);
+        if (htype != 1u || ptype != 0x0800u || hlen != 6u || plen != 4u ||
+            (oper != 1u && oper != 2u)) {
+            return -1LL;
+        }
+        os_memset(out, 0u, sizeof(*out));
+        out->kind          = 1ULL;
+        out->src_ip        = pvh_rd_be32(pkt + 28u);
+        out->dst_ip        = pvh_rd_be32(pkt + 38u);
+        out->flags_or_oper = oper;
+        out->sender_mac48  = ((uint64_t)pvh_rd_be32(pkt + 22u) << 16)
+                           | (uint64_t)pvh_rd_be16(pkt + 26u);
+        out->payload_off   = 14u;
+        out->payload_len   = 28u;
+        return 1LL;
+    }
+    if (et == 0x0800u) {
+        if (frame_len < 34u || pkt[14] != 0x45u || pkt[23] != 6u) {
+            return -1LL;
+        }
+        uint16_t ip_tot = pvh_rd_be16(pkt + 16u);
+        if (ip_tot < 40u || (size_t)ip_tot + 14u > frame_len) {
+            return -1LL;
+        }
+        uint32_t l4_avail = (uint32_t)ip_tot - 20u;
+        uint32_t tcp_hl   = (uint32_t)(pkt[46] >> 4) * 4u;
+        if (tcp_hl < 20u || tcp_hl > l4_avail) {
+            return -1LL;
+        }
+        os_memset(out, 0u, sizeof(*out));
+        out->kind          = 2ULL;
+        out->src_ip        = pvh_rd_be32(pkt + 26u);
+        out->dst_ip        = pvh_rd_be32(pkt + 30u);
+        out->src_port      = pvh_rd_be16(pkt + 34u);
+        out->dst_port      = pvh_rd_be16(pkt + 36u);
+        out->tcp_seq       = pvh_rd_be32(pkt + 38u);
+        out->tcp_ack       = pvh_rd_be32(pkt + 42u);
+        out->payload_off   = 34u + tcp_hl;
+        out->payload_len   = l4_avail - tcp_hl;
+        out->flags_or_oper = (uint16_t)pkt[47];
+        out->tcp_win       = pvh_rd_be16(pkt + 48u);
+        return 2LL;
+    }
+    return -1LL;
+}
+
+int64_t noble_os_pvh_build_arp_reply(
+    uint8_t *pkt,
+    const noble_pvh_arp_reply_req_t *req) {
+    if (pkt == NULL || req == NULL) {
+        return -1LL;
+    }
+    pvh_wr_mac48(pkt + 0u, req->peer_mac48);
+    pvh_wr_mac48(pkt + 6u, req->our_mac48);
+    pvh_wr_be16(pkt + 12u, 0x0806u);
+    pvh_wr_be16(pkt + 14u, 1u);
+    pvh_wr_be16(pkt + 16u, 0x0800u);
+    pkt[18] = 6u;
+    pkt[19] = 4u;
+    pvh_wr_be16(pkt + 20u, 2u);
+    pvh_wr_mac48(pkt + 22u, req->our_mac48);
+    pvh_wr_be32(pkt + 28u, req->our_ip_be);
+    pvh_wr_mac48(pkt + 32u, req->peer_mac48);
+    pvh_wr_be32(pkt + 38u, req->peer_ip_be);
+    return 42LL;
+}
+
+int64_t noble_os_pvh_build_tcp_ipv4_hdr(
+    uint8_t *pkt,
+    const noble_pvh_tcp_hdr_req_t *req,
+    size_t payload_len) {
+    if (pkt == NULL || req == NULL) {
+        return -1LL;
+    }
+    size_t tcp_hl  = req->include_mss ? 24u : 20u;
+    size_t max_pay = req->include_mss ? 1456u : 1460u;
+    if (payload_len > max_pay) {
+        return -1LL;
+    }
+    size_t ip_tot = 20u + tcp_hl + payload_len;
+    pvh_wr_mac48(pkt + 0u, req->dst_mac48);
+    pvh_wr_mac48(pkt + 6u, req->src_mac48);
+    pvh_wr_be16(pkt + 12u, 0x0800u);
+    pkt[14] = 0x45u;
+    pkt[15] = 0x00u;
+    pvh_wr_be16(pkt + 16u, (uint16_t)ip_tot);
+    pvh_wr_be16(pkt + 18u, req->ip_id);
+    pvh_wr_be16(pkt + 20u, 0x4000u);
+    pkt[22] = 64u;
+    pkt[23] = 6u;
+    pvh_wr_be16(pkt + 24u, 0u);
+    pvh_wr_be32(pkt + 26u, req->src_ip_be);
+    pvh_wr_be32(pkt + 30u, req->dst_ip_be);
+    pvh_wr_be16(pkt + 34u, req->src_port);
+    pvh_wr_be16(pkt + 36u, req->dst_port);
+    pvh_wr_be32(pkt + 38u, req->seq);
+    pvh_wr_be32(pkt + 42u, req->ack);
+    pkt[46] = (uint8_t)((tcp_hl / 4u) << 4);
+    pkt[47] = req->flags;
+    pvh_wr_be16(pkt + 48u, req->win);
+    pvh_wr_be16(pkt + 50u, 0u);
+    pvh_wr_be16(pkt + 52u, 0u);
+    if (req->include_mss) {
+        pkt[54] = 2u;
+        pkt[55] = 4u;
+        pvh_wr_be16(pkt + 56u, req->adv_mss);
+    }
+    return (int64_t)(34u + tcp_hl);
+}
+#endif
 "##;
 
 #[cfg(test)]

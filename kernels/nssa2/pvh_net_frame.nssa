@@ -1,0 +1,294 @@
+// Wave-5 Track Q10: Verified PVH Ethernet II / ARP / IPv4 / TCP Frame Parser & TX Header Builder.
+//
+// Compiles directly to a single <= 4 KiB W^X RX x86-64 page via `noble-lower`
+// (`compile_store_world_regalloc` & `compile_store_world_ssa_to_linked_elf`, 0 Clang, 0 C11)
+// and replaces C ARP/IPv4/TCP framing in `crates/noble-lower/src/unikernel_os.rs` behind
+// `#ifdef NOBLE_VERIFIED_PVH_NET_FRAME` at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   %rdi = %pkt : buf.u8 (`@pre writable_const 0 2048`; raw Ethernet II frame bytes, big-endian)
+//   %rsi = %io  : buf.u8 (`@pre writable_const 1 64`; 8 x u64 LE parameter/result block)
+//   %rdx = %op  : i64
+//       1 = OP_PARSE_RX          (%arg = frame_len; parses Ethernet II + ARP or IPv4+TCP)
+//       2 = OP_BUILD_ARP_REPLY   (builds 42 B Ethernet + ARP reply into %pkt[0..42))
+//       3 = OP_BUILD_TCP_IPV4    (%arg = payload_len; builds 54 B or 58 B Eth+IPv4+TCP TX header)
+//   %rcx = %arg : i64
+//
+// Return (%rax):
+//   OP_PARSE_RX:
+//     1  = valid ARP (htype=1, ptype=0x0800, hlen=6, plen=4, oper in {1,2})
+//          io[0]=1, io[8]=sender_ip, io[16]=target_ip, io[24]=oper, io[32]=sender_mac48,
+//          io[40]=14, io[48]=28, io[56]=0
+//     2  = valid IPv4/TCP (ver=4/ihl=5, proto=6, 20<=tot<=frame-14, 20<=tcp_hl<=tot-20)
+//          io[0]=2, io[8]=src_ip, io[16]=dst_ip, io[24]=(src_port<<16)|dst_port,
+//          io[32]=seq, io[40]=ack, io[48]=((34+tcp_hl)<<32)|(tot-20-tcp_hl),
+//          io[56]=(flags<<16)|win
+//     -1 = malformed/unsupported frame (fail-closed; %io untouched)
+//   OP_BUILD_ARP_REPLY:
+//     in:  io[0]=our_mac48, io[8]=our_ip, io[16]=peer_mac48, io[24]=peer_ip
+//     ret: 42
+//   OP_BUILD_TCP_IPV4:
+//     in:  io[0]=dst_mac48, io[8]=src_mac48, io[16]=(src_ip<<32)|dst_ip,
+//          io[24]=(src_port<<16)|dst_port, io[32]=(seq<<32)|ack,
+//          io[40]=(ip_id<<32)|(flags<<16)|win, io[48]=(has_mss<<16)|adv_mss
+//     ret: 54 (no MSS) or 58 (with 4 B MSS option), or -1 if payload_len exceeds MTU
+//   other %op: -2 (ERR_BAD_OP)
+@pre writable_const 0 2048
+@pre writable_const 1 64
+fn pvh_net_frame_exec(buf.u8 %pkt, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c6 = const 6
+  %c8 = const 8
+  %c12 = const 12
+  %c14 = const 14
+  %c16 = const 16
+  %c20 = const 20
+  %c24 = const 24
+  %c26 = const 26
+  %c28 = const 28
+  %c30 = const 30
+  %c32 = const 32
+  %c34 = const 34
+  %c36 = const 36
+  %c38 = const 38
+  %c40 = const 40
+  %c42 = const 42
+  %c48 = const 48
+  %c56 = const 56
+  %et_ipv4 = const 0x0800
+  %et_arp = const 0x0806
+  %v4_ihl5 = const 0x45
+  %m16 = const 0xffff
+  %m32 = const 0xffffffff
+  %e_mal = const -1
+
+  let mut %rc = -2
+
+  %is_rx = i64.eq %op, %c1
+  if %is_rx {
+    %rc = copy %e_mal
+    %len_sub = i64.sub %arg, %c14
+    %len_ok = i64.ule %len_sub, 1504
+    if %len_ok {
+      %et = buf.load_be.u16 %pkt, %c12
+      %is_arp = i64.eq %et, %et_arp
+      if %is_arp {
+        %arp_fit = i64.ule %c42, %arg
+        if %arp_fit {
+          %htype = buf.load_be.u16 %pkt, %c14
+          %ptype = buf.load_be.u16 %pkt, %c16
+          %hlen = buf.load.u8 %pkt, 18
+          %plen = buf.load.u8 %pkt, 19
+          %oper = buf.load_be.u16 %pkt, %c20
+          %ht_ok = i64.eq %htype, %c1
+          %pt_ok = i64.eq %ptype, %et_ipv4
+          %hl_ok = i64.eq %hlen, %c6
+          %pl_ok = i64.eq %plen, %c4
+          %op_sub = i64.sub %oper, %c1
+          %op_ok = i64.ule %op_sub, %c1
+          %a0 = i64.and %ht_ok, %pt_ok
+          %a1 = i64.and %hl_ok, %pl_ok
+          %a2 = i64.and %a0, %a1
+          %arp_ok = i64.and %a2, %op_ok
+          if %arp_ok {
+            %sha_hi = buf.load_be.u32 %pkt, 22
+            %sha_lo = buf.load_be.u16 %pkt, %c26
+            %sha_sh = i64.shl %sha_hi, %c16
+            %sha = i64.or %sha_sh, %sha_lo
+            %sip = buf.load_be.u32 %pkt, %c28
+            %tip = buf.load_be.u32 %pkt, %c38
+            buf.store.u64 %io, %c0, %c1
+            buf.store.u64 %io, %c8, %sip
+            buf.store.u64 %io, %c16, %tip
+            buf.store.u64 %io, %c24, %oper
+            buf.store.u64 %io, %c32, %sha
+            buf.store.u64 %io, %c40, %c14
+            buf.store.u64 %io, %c48, %c28
+            buf.store.u64 %io, %c56, %c0
+            %rc = copy %c1
+          } else {
+          }
+        } else {
+        }
+      } else {
+        %is_ip = i64.eq %et, %et_ipv4
+        if %is_ip {
+          %ip_fit = i64.ule %c34, %arg
+          if %ip_fit {
+            %vi = buf.load.u8 %pkt, %c14
+            %tot = buf.load_be.u16 %pkt, %c16
+            %proto = buf.load.u8 %pkt, 23
+            %vi_ok = i64.eq %vi, %v4_ihl5
+            %pr_ok = i64.eq %proto, %c6
+            %tot_ge = i64.ule %c40, %tot
+            %end_off = i64.add %tot, %c14
+            %tot_fit = i64.ule %end_off, %arg
+            %i0 = i64.and %vi_ok, %pr_ok
+            %i1 = i64.and %tot_ge, %tot_fit
+            %ip_ok = i64.and %i0, %i1
+            if %ip_ok {
+              %l4_avail = i64.sub %tot, %c20
+              %doff_b = buf.load.u8 %pkt, 46
+              %doff_w = i64.shr %doff_b, %c4
+              %tcp_hl = i64.shl %doff_w, %c2
+              %hl_ge = i64.ule %c20, %tcp_hl
+              %hl_le = i64.ule %tcp_hl, %l4_avail
+              %tcp_ok = i64.and %hl_ge, %hl_le
+              if %tcp_ok {
+                %sip = buf.load_be.u32 %pkt, %c26
+                %dip = buf.load_be.u32 %pkt, %c30
+                %sp = buf.load_be.u16 %pkt, %c34
+                %dp = buf.load_be.u16 %pkt, %c36
+                %sp_sh = i64.shl %sp, %c16
+                %ports = i64.or %sp_sh, %dp
+                %seq = buf.load_be.u32 %pkt, %c38
+                %ack = buf.load_be.u32 %pkt, %c42
+                %flags = buf.load.u8 %pkt, 47
+                %win = buf.load_be.u16 %pkt, %c48
+                %fl_sh = i64.shl %flags, %c16
+                %fl_win = i64.or %fl_sh, %win
+                %pay_off = i64.add %c34, %tcp_hl
+                %pay_len = i64.sub %l4_avail, %tcp_hl
+                %po_sh = i64.shl %pay_off, %c32
+                %pay_meta = i64.or %po_sh, %pay_len
+                buf.store.u64 %io, %c0, %c2
+                buf.store.u64 %io, %c8, %sip
+                buf.store.u64 %io, %c16, %dip
+                buf.store.u64 %io, %c24, %ports
+                buf.store.u64 %io, %c32, %seq
+                buf.store.u64 %io, %c40, %ack
+                buf.store.u64 %io, %c48, %pay_meta
+                buf.store.u64 %io, %c56, %fl_win
+                %rc = copy %c2
+              } else {
+              }
+            } else {
+            }
+          } else {
+          }
+        } else {
+        }
+      }
+    } else {
+    }
+  } else {
+    %is_arp_tx = i64.eq %op, %c2
+    if %is_arp_tx {
+      %our_mac = buf.load.u64 %io, %c0
+      %our_ip = buf.load.u64 %io, %c8
+      %peer_mac = buf.load.u64 %io, %c16
+      %peer_ip = buf.load.u64 %io, %c24
+      %pm_hi = i64.shr %peer_mac, %c16
+      %om_hi = i64.shr %our_mac, %c16
+
+      // Ethernet header [0..14): dst=peer_mac, src=our_mac, ethertype=0x0806
+      buf.store_be.u32 %pkt, %c0, %pm_hi
+      buf.store_be.u16 %pkt, %c4, %peer_mac
+      buf.store_be.u32 %pkt, %c6, %om_hi
+      buf.store_be.u16 %pkt, 10, %our_mac
+      buf.store_be.u16 %pkt, %c12, %et_arp
+
+      // ARP reply payload [14..42)
+      buf.store_be.u16 %pkt, %c14, %c1
+      buf.store_be.u16 %pkt, %c16, %et_ipv4
+      buf.store.u8 %pkt, 18, %c6
+      buf.store.u8 %pkt, 19, %c4
+      buf.store_be.u16 %pkt, %c20, %c2
+      buf.store_be.u32 %pkt, 22, %om_hi
+      buf.store_be.u16 %pkt, %c26, %our_mac
+      buf.store_be.u32 %pkt, %c28, %our_ip
+      buf.store_be.u32 %pkt, %c32, %pm_hi
+      buf.store_be.u16 %pkt, %c36, %peer_mac
+      buf.store_be.u32 %pkt, %c38, %peer_ip
+      %rc = copy %c42
+    } else {
+      %is_tcp_tx = i64.eq %op, %c3
+      if %is_tcp_tx {
+        %rc = copy %e_mal
+        %mss_word = buf.load.u64 %io, %c48
+        %has_mss = i64.shr %mss_word, %c16
+        %adv_mss = i64.and %mss_word, %m16
+        let mut %tcp_hl = copy %c20
+        let mut %max_pay = const 1460
+        if %has_mss {
+          %tcp_hl = copy %c24
+          %max_pay = const 1456
+        } else {
+        }
+        %pay_ok = i64.ule %arg, %max_pay
+        if %pay_ok {
+          %dmac = buf.load.u64 %io, %c0
+          %smac = buf.load.u64 %io, %c8
+          %ips = buf.load.u64 %io, %c16
+          %ports = buf.load.u64 %io, %c24
+          %seq_ack = buf.load.u64 %io, %c32
+          %id_fw = buf.load.u64 %io, %c40
+
+          %dm_hi = i64.shr %dmac, %c16
+          %sm_hi = i64.shr %smac, %c16
+          %sip = i64.shr %ips, %c32
+          %dip = i64.and %ips, %m32
+          %sp = i64.shr %ports, %c16
+          %dp = i64.and %ports, %m16
+          %seq = i64.shr %seq_ack, %c32
+          %ack = i64.and %seq_ack, %m32
+          %ip_id = i64.shr %id_fw, %c32
+          %fl_w = i64.shr %id_fw, %c16
+          %flags = i64.and %fl_w, 255
+          %win = i64.and %id_fw, %m16
+
+          %tcp_tot = i64.add %tcp_hl, %arg
+          %ip_tot = i64.add %c20, %tcp_tot
+          %hdr_tot = i64.add %c34, %tcp_hl
+
+          // Ethernet header [0..14)
+          buf.store_be.u32 %pkt, %c0, %dm_hi
+          buf.store_be.u16 %pkt, %c4, %dmac
+          buf.store_be.u32 %pkt, %c6, %sm_hi
+          buf.store_be.u16 %pkt, 10, %smac
+          buf.store_be.u16 %pkt, %c12, %et_ipv4
+
+          // IPv4 header [14..34) (cksum zeroed at [24..26))
+          buf.store.u8 %pkt, %c14, %v4_ihl5
+          buf.store.u8 %pkt, 15, %c0
+          buf.store_be.u16 %pkt, %c16, %ip_tot
+          buf.store_be.u16 %pkt, 18, %ip_id
+          buf.store_be.u16 %pkt, %c20, 0x4000
+          buf.store.u8 %pkt, 22, 64
+          buf.store.u8 %pkt, 23, %c6
+          buf.store_be.u16 %pkt, %c24, %c0
+          buf.store_be.u32 %pkt, %c26, %sip
+          buf.store_be.u32 %pkt, %c30, %dip
+
+          // TCP header [34..54) (cksum zeroed at [50..52))
+          buf.store_be.u16 %pkt, %c34, %sp
+          buf.store_be.u16 %pkt, %c36, %dp
+          buf.store_be.u32 %pkt, %c38, %seq
+          buf.store_be.u32 %pkt, %c42, %ack
+          %doff_q = i64.shl %tcp_hl, %c2
+          buf.store.u8 %pkt, 46, %doff_q
+          buf.store.u8 %pkt, 47, %flags
+          buf.store_be.u16 %pkt, %c48, %win
+          buf.store_be.u16 %pkt, 50, %c0
+          buf.store_be.u16 %pkt, 52, %c0
+
+          if %has_mss {
+            buf.store.u8 %pkt, 54, %c2
+            buf.store.u8 %pkt, 55, %c4
+            buf.store_be.u16 %pkt, %c56, %adv_mss
+          } else {
+          }
+          %rc = copy %hdr_tot
+        } else {
+        }
+      } else {
+      }
+    }
+  }
+
+  ret %rc
+}

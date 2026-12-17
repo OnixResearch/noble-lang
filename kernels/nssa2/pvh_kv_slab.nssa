@@ -1,0 +1,418 @@
+// Wave-5 Track Q10: Verified PVH KV Semispace Slab Allocator & Open-Addressed Slot Table.
+//
+// Compiles directly to a single <= 4 KiB W^X RX x86-64 page via `noble-lower`
+// (`compile_store_world_regalloc` & `compile_store_world_ssa_to_linked_elf`, 0 Clang, 0 C11)
+// and replaces C KV slab allocation, semispace compaction accounting, linear-probing slot
+// lookup/upsert/delete, and tombstone tracking in `crates/noble-lower/src/unikernel_resp.rs`
+// behind `#ifdef NOBLE_VERIFIED_KV_SLAB` at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   %rdi = %st  : buf.u8 (`@pre writable_const 0 4096`; header [0..64) + 64 slots [64..2112))
+//   %rsi = %io  : buf.u8 (`@pre writable_const 1 64`; 8 x u64 LE parameter/result block)
+//   %rdx = %op  : i64
+//       0 = OP_INIT          (%arg = slab_cap_bytes; if 0 defaults to 1048576)
+//       1 = OP_SLAB_ALLOC    (%arg = need_bytes -> io[0]=off, io[8]=active_space)
+//       2 = OP_FIND          (io[0]=hash, io[8]=key_len, %arg=start_probe -> slot metadata)
+//       3 = OP_UPSERT        (io[0]=hash, io[8]=key_len, io[16]=val_len -> alloc + upsert)
+//       4 = OP_DEL           (io[0]=hash, io[8]=key_len -> mark tombstone, decrement live_keys)
+//       5 = OP_COMPACT_STEP  (%arg = slot_idx 0..63; step 0 flips active_space & resets slab_used)
+//   %rcx = %arg : i64
+//
+// `%st` layout (4096 B, all words u64 LE):
+//   Header [0..64):
+//     [0..8)   slab_used
+//     [8..16)  live_keys       (strictly <= 63 so linear probing always terminates)
+//     [16..24) tombstones
+//     [24..32) slab_cap
+//     [32..40) compactions
+//     [40..48) alloc_calls
+//     [48..56) lookup_calls
+//     [56..64) active_space    (0 or 1 semispace selector)
+//   Slot table [64..2112): 64 slots x 32 B (`slot_off = (idx & 63) << 5`):
+//     +0   hash
+//     +8   meta: state[1:0] (0=EMPTY,1=LIVE,2=TOMB) | (key_len<<8) | (val_len<<24) | (val_cap<<40)
+//     +16  key_off
+//     +24  val_off
+//
+// Return codes (fail-closed):
+//     0   OK (or OP_COMPACT_STEP: 0=skip empty/tombstone, 1=copy live slot)
+//     -1  ERR_OOM (need > slab_cap or overflow)
+//     -2  ERR_NEED_COMPACT (need > slab_cap - slab_used)
+//     -3  ERR_TABLE_FULL (live_keys >= 63)
+//     -4  ERR_NOT_FOUND
+//     -5  ERR_BAD_OP
+@pre writable_const 0 4096
+@pre writable_const 1 64
+fn pvh_kv_slab_exec(buf.u8 %st, buf.u8 %io, %op: i64, %arg: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c8 = const 8
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c48 = const 48
+  %c56 = const 56
+  %c63 = const 63
+  %c64 = const 64
+  %m16 = const 0xffff
+  %m2016 = const 2016
+
+  %p_hash = i64.add %st, 64
+  %p_meta = i64.add %st, 72
+  %p_koff = i64.add %st, 80
+  %p_voff = i64.add %st, 88
+
+  let mut %rc = -5
+
+  %is_init = i64.eq %op, %c0
+  if %is_init {
+    for %i in 0..8 {
+      %ho_s = i64.shl %i, %c3
+      %ho = i64.and %ho_s, 56
+      buf.store.u64 %st, %ho, %c0
+    }
+    for %s in 0..64 {
+      %so_s = i64.shl %s, %c5
+      %so = i64.and %so_s, %m2016
+      buf.store.u64 %p_hash, %so, %c0
+      buf.store.u64 %p_meta, %so, %c0
+      buf.store.u64 %p_koff, %so, %c0
+      buf.store.u64 %p_voff, %so, %c0
+    }
+    let mut %cap = copy %arg
+    %cap_z = i64.eq %cap, %c0
+    if %cap_z {
+      %cap = const 1048576
+    } else {
+    }
+    buf.store.u64 %st, %c24, %cap
+    %rc = copy %c0
+  } else {
+    %slab_used = buf.load.u64 %st, %c0
+    %live_keys = buf.load.u64 %st, %c8
+    %tombstones = buf.load.u64 %st, %c16
+    %slab_cap = buf.load.u64 %st, %c24
+    %active_sp = buf.load.u64 %st, %c56
+
+    %is_alloc = i64.eq %op, %c1
+    if %is_alloc {
+      %too_big = i64.ult %slab_cap, %arg
+      if %too_big {
+        %rc = const -1
+      } else {
+        %avail = i64.sub %slab_cap, %slab_used
+        %fits = i64.ule %arg, %avail
+        if %fits {
+          %new_used = i64.add %slab_used, %arg
+          buf.store.u64 %st, %c0, %new_used
+          %ac = buf.load.u64 %st, %c40
+          %ac1 = i64.add %ac, %c1
+          buf.store.u64 %st, %c40, %ac1
+          buf.store.u64 %io, %c0, %slab_used
+          buf.store.u64 %io, %c8, %active_sp
+          %rc = copy %c0
+        } else {
+          %rc = const -2
+        }
+      }
+    } else {
+      %is_find = i64.eq %op, %c2
+      %is_upsert = i64.eq %op, %c3
+      %is_del = i64.eq %op, %c4
+      %is_probe = i64.or %is_find, %is_upsert
+      %is_probe = i64.or %is_probe, %is_del
+
+      if %is_probe {
+        %q_hash = buf.load.u64 %io, %c0
+        %q_klen = buf.load.u64 %io, %c8
+        %q_vlen = buf.load.u64 %io, %c16
+
+        let mut %start_p = const 0
+        if %is_find {
+          %start_p = i64.and %arg, %c63
+        } else {
+        }
+
+        let mut %found = const 0
+        let mut %done = const 0
+        let mut %found_slot = const 64
+        let mut %found_probe = const 0
+        let mut %first_tomb = const 64
+        let mut %empty_slot = const 64
+
+        for %p in 0..64 {
+          %in_p = i64.uge %p, %start_p
+          %not_done = i64.eq %done, %c0
+          %step_ok = i64.and %in_p, %not_done
+          if %step_ok {
+            %idx_raw = i64.add %q_hash, %p
+            %idx = i64.and %idx_raw, %c63
+            %so_s = i64.shl %idx, %c5
+            %so = i64.and %so_s, %m2016
+            %meta = buf.load.u64 %p_meta, %so
+            %stt = i64.and %meta, %c3
+
+            %is_emp = i64.eq %stt, %c0
+            if %is_emp {
+              %empty_slot = copy %idx
+              %done = copy %c1
+            } else {
+              %is_tmb = i64.eq %stt, %c2
+              if %is_tmb {
+                %no_tmb = i64.eq %first_tomb, %c64
+                if %no_tmb {
+                  %first_tomb = copy %idx
+                } else {
+                }
+              } else {
+                %sh = buf.load.u64 %p_hash, %so
+                %sk_s = i64.shr %meta, %c8
+                %sk = i64.and %sk_s, %m16
+                %h_eq = i64.eq %sh, %q_hash
+                %k_eq = i64.eq %sk, %q_klen
+                %hit = i64.and %h_eq, %k_eq
+                if %hit {
+                  %found = copy %c1
+                  %found_slot = copy %idx
+                  %found_probe = copy %p
+                  %done = copy %c1
+                } else {
+                }
+              }
+            }
+          } else {
+          }
+        }
+
+        if %is_find {
+          %lc = buf.load.u64 %st, %c48
+          %lc1 = i64.add %lc, %c1
+          buf.store.u64 %st, %c48, %lc1
+          if %found {
+            %fso_s = i64.shl %found_slot, %c5
+            %fso = i64.and %fso_s, %m2016
+            %fmeta = buf.load.u64 %p_meta, %fso
+            %fkoff = buf.load.u64 %p_koff, %fso
+            %fvoff = buf.load.u64 %p_voff, %fso
+            %fvlen_s = i64.shr %fmeta, %c24
+            %fvlen = i64.and %fvlen_s, %m16
+            %fvcap_s = i64.shr %fmeta, %c40
+            %fvcap = i64.and %fvcap_s, %m16
+            buf.store.u64 %io, %c0, %found_slot
+            buf.store.u64 %io, %c8, %fkoff
+            buf.store.u64 %io, %c16, %fvoff
+            buf.store.u64 %io, %c24, %fvlen
+            buf.store.u64 %io, %c32, %fvcap
+            buf.store.u64 %io, %c40, %active_sp
+            buf.store.u64 %io, %c48, %found_probe
+            %rc = copy %c0
+          } else {
+            %rc = const -4
+          }
+        } else {
+          if %is_del {
+            if %found {
+              %dso_s = i64.shl %found_slot, %c5
+              %dso = i64.and %dso_s, %m2016
+              buf.store.u64 %p_meta, %dso, %c2
+              %live1 = i64.sub %live_keys, %c1
+              %tomb1 = i64.add %tombstones, %c1
+              buf.store.u64 %st, %c8, %live1
+              buf.store.u64 %st, %c16, %tomb1
+              buf.store.u64 %io, %c0, %found_slot
+              %rc = copy %c0
+            } else {
+              %rc = const -4
+            }
+          } else {
+            // OP_UPSERT (3): bounds-checked key/val lengths (<= 65535 and sum <= slab_cap)
+            %kl_ok = i64.ule %q_klen, %m16
+            %vl_ok = i64.ule %q_vlen, %m16
+            %total_need = i64.add %q_klen, %q_vlen
+            %cap_ok = i64.ule %total_need, %slab_cap
+            %args_ok0 = i64.and %kl_ok, %vl_ok
+            %args_ok = i64.and %args_ok0, %cap_ok
+            if %args_ok {
+              if %found {
+                %uso_s = i64.shl %found_slot, %c5
+                %uso = i64.and %uso_s, %m2016
+                %umeta = buf.load.u64 %p_meta, %uso
+                %ukoff = buf.load.u64 %p_koff, %uso
+                %uvoff = buf.load.u64 %p_voff, %uso
+                %uvcap_s = i64.shr %umeta, %c40
+                %uvcap = i64.and %uvcap_s, %m16
+                %in_place = i64.ule %q_vlen, %uvcap
+                if %in_place {
+                  %m_k = i64.shl %q_klen, %c8
+                  %m_v = i64.shl %q_vlen, %c24
+                  %m_c = i64.shl %uvcap, %c40
+                  %nm0 = i64.or %c1, %m_k
+                  %nm1 = i64.or %nm0, %m_v
+                  %nm = i64.or %nm1, %m_c
+                  buf.store.u64 %p_meta, %uso, %nm
+                  buf.store.u64 %io, %c0, %found_slot
+                  buf.store.u64 %io, %c8, %ukoff
+                  buf.store.u64 %io, %c16, %uvoff
+                  buf.store.u64 %io, %c24, %active_sp
+                  buf.store.u64 %io, %c32, %c1
+                  %rc = copy %c0
+                } else {
+                  %avail = i64.sub %slab_cap, %slab_used
+                  %fits_v = i64.ule %q_vlen, %avail
+                  if %fits_v {
+                    %new_used = i64.add %slab_used, %q_vlen
+                    buf.store.u64 %st, %c0, %new_used
+                    %ac = buf.load.u64 %st, %c40
+                    %ac1 = i64.add %ac, %c1
+                    buf.store.u64 %st, %c40, %ac1
+                    %m_k = i64.shl %q_klen, %c8
+                    %m_v = i64.shl %q_vlen, %c24
+                    %m_c = i64.shl %q_vlen, %c40
+                    %nm0 = i64.or %c1, %m_k
+                    %nm1 = i64.or %nm0, %m_v
+                    %nm = i64.or %nm1, %m_c
+                    buf.store.u64 %p_meta, %uso, %nm
+                    buf.store.u64 %p_voff, %uso, %slab_used
+                    buf.store.u64 %io, %c0, %found_slot
+                    buf.store.u64 %io, %c8, %ukoff
+                    buf.store.u64 %io, %c16, %slab_used
+                    buf.store.u64 %io, %c24, %active_sp
+                    buf.store.u64 %io, %c32, %c2
+                    %rc = copy %c0
+                  } else {
+                    %rc = const -2
+                  }
+                }
+              } else {
+                %has_room = i64.ult %live_keys, %c63
+                if %has_room {
+                  let mut %t_slot = copy %empty_slot
+                  let mut %used_tomb = const 0
+                  %has_tmb = i64.ult %first_tomb, %c64
+                  if %has_tmb {
+                    %t_slot = copy %first_tomb
+                    %used_tomb = copy %c1
+                  } else {
+                  }
+                  %t_ok = i64.ult %t_slot, %c64
+                  if %t_ok {
+                    %avail = i64.sub %slab_cap, %slab_used
+                    %fits_kv = i64.ule %total_need, %avail
+                    if %fits_kv {
+                      %koff_new = copy %slab_used
+                      %voff_new = i64.add %slab_used, %q_klen
+                      %new_used = i64.add %slab_used, %total_need
+                      buf.store.u64 %st, %c0, %new_used
+                      %ac = buf.load.u64 %st, %c40
+                      %ac1 = i64.add %ac, %c1
+                      buf.store.u64 %st, %c40, %ac1
+                      %live1 = i64.add %live_keys, %c1
+                      buf.store.u64 %st, %c8, %live1
+                      if %used_tomb {
+                        %tomb1 = i64.sub %tombstones, %c1
+                        buf.store.u64 %st, %c16, %tomb1
+                      } else {
+                      }
+                      %tso_s = i64.shl %t_slot, %c5
+                      %tso = i64.and %tso_s, %m2016
+                      %m_k = i64.shl %q_klen, %c8
+                      %m_v = i64.shl %q_vlen, %c24
+                      %m_c = i64.shl %q_vlen, %c40
+                      %nm0 = i64.or %c1, %m_k
+                      %nm1 = i64.or %nm0, %m_v
+                      %nm = i64.or %nm1, %m_c
+                      buf.store.u64 %p_hash, %tso, %q_hash
+                      buf.store.u64 %p_meta, %tso, %nm
+                      buf.store.u64 %p_koff, %tso, %koff_new
+                      buf.store.u64 %p_voff, %tso, %voff_new
+                      buf.store.u64 %io, %c0, %t_slot
+                      buf.store.u64 %io, %c8, %koff_new
+                      buf.store.u64 %io, %c16, %voff_new
+                      buf.store.u64 %io, %c24, %active_sp
+                      buf.store.u64 %io, %c32, %c0
+                      %rc = copy %c0
+                    } else {
+                      %rc = const -2
+                    }
+                  } else {
+                    %rc = const -3
+                  }
+                } else {
+                  %rc = const -3
+                }
+              }
+            } else {
+              %rc = const -1
+            }
+          }
+        }
+      } else {
+        %is_cmp = i64.eq %op, %c5
+        if %is_cmp {
+          %slot_ok = i64.ult %arg, %c64
+          if %slot_ok {
+            let mut %cur_used = copy %slab_used
+            let mut %cur_sp = copy %active_sp
+            %is_s0 = i64.eq %arg, %c0
+            if %is_s0 {
+              %cur_sp = i64.xor %active_sp, %c1
+              %cur_used = copy %c0
+              buf.store.u64 %st, %c56, %cur_sp
+              buf.store.u64 %st, %c0, %c0
+              %cc = buf.load.u64 %st, %c32
+              %cc1 = i64.add %cc, %c1
+              buf.store.u64 %st, %c32, %cc1
+            } else {
+            }
+            %cso_s = i64.shl %arg, %c5
+            %cso = i64.and %cso_s, %m2016
+            %cmeta = buf.load.u64 %p_meta, %cso
+            %cstt = i64.and %cmeta, %c3
+            %is_live = i64.eq %cstt, %c1
+            if %is_live {
+              %old_k = buf.load.u64 %p_koff, %cso
+              %old_v = buf.load.u64 %p_voff, %cso
+              %ck_s = i64.shr %cmeta, %c8
+              %ck = i64.and %ck_s, %m16
+              %cv_s = i64.shr %cmeta, %c24
+              %cv = i64.and %cv_s, %m16
+              %new_k = copy %cur_used
+              %new_v = i64.add %new_k, %ck
+              %next_u = i64.add %new_v, %cv
+              buf.store.u64 %st, %c0, %next_u
+              %m_k = i64.shl %ck, %c8
+              %m_v = i64.shl %cv, %c24
+              %m_c = i64.shl %cv, %c40
+              %nm0 = i64.or %c1, %m_k
+              %nm1 = i64.or %nm0, %m_v
+              %nm = i64.or %nm1, %m_c
+              buf.store.u64 %p_meta, %cso, %nm
+              buf.store.u64 %p_koff, %cso, %new_k
+              buf.store.u64 %p_voff, %cso, %new_v
+              buf.store.u64 %io, %c0, %old_k
+              buf.store.u64 %io, %c8, %new_k
+              buf.store.u64 %io, %c16, %ck
+              buf.store.u64 %io, %c24, %old_v
+              buf.store.u64 %io, %c32, %new_v
+              buf.store.u64 %io, %c40, %cv
+              buf.store.u64 %io, %c48, %cur_sp
+              %rc = copy %c1
+            } else {
+              %rc = copy %c0
+            }
+          } else {
+            %rc = const -5
+          }
+        } else {
+        }
+      }
+    }
+  }
+
+  ret %rc
+}

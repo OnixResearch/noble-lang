@@ -77,6 +77,20 @@ typedef int64_t (*noble_resp_reply_fmt_fn)(
     int64_t kind,
     uint64_t val);
 
+/* Load-bearing consumer-verified Noble SSA PVH KV slab allocator & slot table ABI
+ * (`kernels/nssa2/pvh_kv_slab.nssa`):
+ *   %rdi = state : writable 4096 B slab/slot state buffer
+ *   %rsi = io    : writable 64 B (8 x u64 LE) parameter/result block
+ *   %rdx = op    : 0=INIT, 1=SLAB_ALLOC, 2=FIND, 3=UPSERT, 4=DEL, 5=COMPACT_STEP
+ *   %rcx = arg   : op-specific argument (slab_cap, need_bytes, start_probe, or slot_idx)
+ * Returns %rax = 0 (or 1 on COMPACT_STEP copy) on success, negative error code on fail-closed.
+ */
+typedef int64_t (*noble_pvh_kv_slab_fn)(
+    uint8_t *state,
+    uint8_t *io,
+    int64_t op,
+    int64_t arg);
+
 typedef struct {
     uint64_t k1_calls;
     uint64_t k1_ctrl_bytes;
@@ -99,6 +113,9 @@ typedef struct {
     uint64_t cmd_router_precond_rejects;
 #ifdef NOBLE_VERIFIED_REPLY_FORMAT
     uint64_t verified_reply_fmt_calls;
+#endif
+#ifdef NOBLE_VERIFIED_KV_SLAB
+    uint64_t verified_kv_slab_calls;
 #endif
 } noble_resp_stats_t;
 
@@ -136,6 +153,13 @@ void noble_resp_register_cmd_router(noble_resp_cmd_router_fn router_fn, uint64_t
  * When compiled with -DNOBLE_VERIFIED_REPLY_FORMAT, C decimal/bulk/int/array/fixed formatters
  * are compiled out completely (zero C fallback). */
 void noble_resp_register_reply_formatter(noble_resp_reply_fmt_fn fmt_fn);
+#endif
+
+#ifdef NOBLE_VERIFIED_KV_SLAB
+/* Registers Noble's verified PVH KV slab allocator & slot table (`kernels/nssa2/pvh_kv_slab.nssa`).
+ * When compiled with -DNOBLE_VERIFIED_KV_SLAB, the C open-addressing KV table, slab allocator,
+ * compaction accounting, and tombstone rehash logic are compiled out completely (zero C fallback). */
+void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn);
 #endif
 
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
@@ -259,6 +283,11 @@ static uint8_t            g_os_kv_val_buf[16];
 static os_kv_long_slot_t  g_os_kv_long[OS_KV_LONG_SLOTS];
 static uint32_t           g_os_kv_long_live;
 static uint32_t           g_live_keys;
+#elif defined(NOBLE_VERIFIED_KV_SLAB)
+static uint8_t            g_kv_slab_state[4096] __attribute__((aligned(64)));
+static uint8_t            g_kv_slabs[2][NOBLE_KV_SEMISPACE_BYTES];
+static uint32_t           g_live_keys;
+static noble_pvh_kv_slab_fn g_kv_slab_fn;
 #else
 static noble_kv_slot_t    g_kv_table[NOBLE_KV_SLOTS];
 static noble_kv_slot_t    g_kv_rehash_tmp[NOBLE_KV_SLOTS];
@@ -789,6 +818,118 @@ static int kv_del(const uint8_t *key, size_t key_len) {
         }
     }
     return os_kv_long_del(key, key_len, hash);
+}
+#elif defined(NOBLE_VERIFIED_KV_SLAB)
+#define PVH_KV_OP_INIT         0LL
+#define PVH_KV_OP_SLAB_ALLOC   1LL
+#define PVH_KV_OP_FIND         2LL
+#define PVH_KV_OP_UPSERT       3LL
+#define PVH_KV_OP_DEL          4LL
+#define PVH_KV_OP_COMPACT_STEP 5LL
+
+static uint64_t kv_slab_rd_u64(const uint8_t *p) {
+    uint64_t v = 0ULL;
+    for (size_t i = 0u; i < 8u; i++) {
+        v |= (uint64_t)p[i] << (8u * i);
+    }
+    return v;
+}
+
+static void kv_slab_sync_stats(void) {
+    g_live_keys = (uint32_t)kv_slab_rd_u64(g_kv_slab_state + 8u);
+    g_stats.live_keys = (uint64_t)g_live_keys;
+    g_stats.slab_compactions = kv_slab_rd_u64(g_kv_slab_state + 32u);
+}
+
+static void kv_compact_semispace(void) {
+    if (g_kv_slab_fn == (noble_pvh_kv_slab_fn)0) {
+        return;
+    }
+    uint64_t io[8];
+    for (int64_t s = 0LL; s < 64LL; s++) {
+        resp_memset(io, 0u, sizeof(io));
+        int64_t rc = g_kv_slab_fn(g_kv_slab_state, (uint8_t *)io, PVH_KV_OP_COMPACT_STEP, s);
+        g_stats.verified_kv_slab_calls++;
+        if (rc == 1LL) {
+            uint32_t new_sp = (uint32_t)(io[6] & 1ULL);
+            uint32_t old_sp = new_sp ^ 1u;
+            resp_memcpy(g_kv_slabs[new_sp] + (size_t)io[1], g_kv_slabs[old_sp] + (size_t)io[0], (size_t)io[2]);
+            resp_memcpy(g_kv_slabs[new_sp] + (size_t)io[4], g_kv_slabs[old_sp] + (size_t)io[3], (size_t)io[5]);
+        }
+    }
+    kv_slab_sync_stats();
+}
+
+static int kv_set(const uint8_t *key, size_t key_len, const uint8_t *val, size_t val_len) {
+    if (g_kv_slab_fn == (noble_pvh_kv_slab_fn)0) {
+        return 0;
+    }
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    uint64_t io[8];
+    for (int attempt = 0; attempt < 2; attempt++) {
+        resp_memset(io, 0u, sizeof(io));
+        io[0] = hash;
+        io[1] = (uint64_t)key_len;
+        io[2] = (uint64_t)val_len;
+        int64_t rc = g_kv_slab_fn(g_kv_slab_state, (uint8_t *)io, PVH_KV_OP_UPSERT, 0LL);
+        g_stats.verified_kv_slab_calls++;
+        if (rc == 0LL) {
+            uint32_t sp = (uint32_t)(io[3] & 1ULL);
+            if (io[4] == 0ULL) {
+                resp_memcpy(g_kv_slabs[sp] + (size_t)io[1], key, key_len);
+            }
+            resp_memcpy(g_kv_slabs[sp] + (size_t)io[2], val, val_len);
+            kv_slab_sync_stats();
+            return 1;
+        }
+        if (rc == -2LL && attempt == 0) {
+            kv_compact_semispace();
+            continue;
+        }
+        return 0;
+    }
+    return 0;
+}
+
+static int kv_get(const uint8_t *key, size_t key_len, const uint8_t **out_val, size_t *out_len) {
+    if (g_kv_slab_fn == (noble_pvh_kv_slab_fn)0) {
+        return 0;
+    }
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    uint64_t io[8];
+    resp_memset(io, 0u, sizeof(io));
+    io[0] = hash;
+    io[1] = (uint64_t)key_len;
+    int64_t rc = g_kv_slab_fn(g_kv_slab_state, (uint8_t *)io, PVH_KV_OP_FIND, 0LL);
+    g_stats.verified_kv_slab_calls++;
+    if (rc != 0LL) {
+        return 0;
+    }
+    uint32_t sp = (uint32_t)(io[5] & 1ULL);
+    if (!kv_key_eq(g_kv_slabs[sp] + (size_t)io[1], key, key_len)) {
+        return 0;
+    }
+    *out_val = g_kv_slabs[sp] + (size_t)io[2];
+    *out_len = (size_t)io[3];
+    return 1;
+}
+
+static int kv_del(const uint8_t *key, size_t key_len) {
+    if (g_kv_slab_fn == (noble_pvh_kv_slab_fn)0) {
+        return 0;
+    }
+    uint64_t hash = kv_fnv1a_64(key, key_len);
+    uint64_t io[8];
+    resp_memset(io, 0u, sizeof(io));
+    io[0] = hash;
+    io[1] = (uint64_t)key_len;
+    int64_t rc = g_kv_slab_fn(g_kv_slab_state, (uint8_t *)io, PVH_KV_OP_DEL, 0LL);
+    g_stats.verified_kv_slab_calls++;
+    if (rc != 0LL) {
+        return 0;
+    }
+    kv_slab_sync_stats();
+    return 1;
 }
 #else
 static void kv_compact_semispace(void) {
@@ -1735,6 +1876,10 @@ void noble_resp_engine_init(
     resp_memset(g_os_kv_long, 0u, sizeof(g_os_kv_long));
     g_os_kv_long_live = 0u;
     g_live_keys = 0u;
+#elif defined(NOBLE_VERIFIED_KV_SLAB)
+    resp_memset(g_kv_slab_state, 0u, sizeof(g_kv_slab_state));
+    g_live_keys = 0u;
+    g_kv_slab_fn = (noble_pvh_kv_slab_fn)0;
 #else
     resp_memset(g_kv_table, 0u, sizeof(g_kv_table));
     g_active_space = 0u;
@@ -1798,6 +1943,23 @@ void noble_resp_register_cmd_router(noble_resp_cmd_router_fn router_fn, uint64_t
 #ifdef NOBLE_VERIFIED_REPLY_FORMAT
 void noble_resp_register_reply_formatter(noble_resp_reply_fmt_fn fmt_fn) {
     g_reply_fmt_fn = fmt_fn;
+}
+#endif
+
+#ifdef NOBLE_VERIFIED_KV_SLAB
+void noble_resp_register_kv_slab(noble_pvh_kv_slab_fn slab_fn) {
+    g_kv_slab_fn = slab_fn;
+    if (g_kv_slab_fn != (noble_pvh_kv_slab_fn)0) {
+        uint64_t io[8];
+        resp_memset(io, 0u, sizeof(io));
+        (void)g_kv_slab_fn(
+            g_kv_slab_state,
+            (uint8_t *)io,
+            PVH_KV_OP_INIT,
+            (int64_t)NOBLE_KV_SEMISPACE_BYTES);
+        g_stats.verified_kv_slab_calls++;
+        kv_slab_sync_stats();
+    }
 }
 #endif
 
