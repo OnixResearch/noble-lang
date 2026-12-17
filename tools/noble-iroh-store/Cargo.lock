@@ -1691,6 +1691,7 @@ dependencies = [
  "hex",
  "iroh",
  "noble-pcc",
+ "noble-pcc-core",
  "noble-ssa-ast",
  "noble-store-core",
  "noble-verify-core",
@@ -1709,6 +1710,13 @@ dependencies = [
  "noble-verify-core",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "noble-pcc-core"
+version = "0.1.0"
+dependencies = [
+ "noble-pcc-elf-core",
 ]
 
 [[package]]

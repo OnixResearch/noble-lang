@@ -19,7 +19,6 @@ default = ["posix-host"]
 posix-host = [
     "dep:noble-witness-check",
     "dep:noble-pcc",
-    "dep:noble-pcc-core",
     "blake3/std",
     "serde/std",
     "serde_json/std",
@@ -45,10 +44,10 @@ path = "tests/execd_e2e.rs"
 required-features = ["posix-host"]
 
 [dependencies]
+noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 noble-witness-check = { path = "../../crates/noble-witness-check", optional = true }
 noble-pcc = { path = "../../crates/noble-pcc", optional = true }
-noble-pcc-core = { path = "../../crates/noble-pcc-core", optional = true }
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }
 serde = { version = "1.0", default-features = false, features = ["derive", "alloc"] }
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }

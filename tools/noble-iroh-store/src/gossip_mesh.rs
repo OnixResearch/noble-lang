@@ -94,7 +94,7 @@ impl PeerQuotaPolicy {
         }
     }
 
-    /// Strictly validate every quota bound (exhaustive destructuring, zero `..` wildcards).
+    /// Strictly validate every quota bound via Verus-verified `gossip_peer_core`.
     pub fn validate(&self) -> Result<(), PeerQuotaRejection> {
         let Self {
             max_messages_per_window,
@@ -102,27 +102,29 @@ impl PeerQuotaPolicy {
             window_secs,
             max_tracked_peers,
         } = *self;
-        if max_messages_per_window == 0 {
-            return Err(PeerQuotaRejection::InvalidPolicy(
-                "max_messages_per_window must be >= 1",
-            ));
-        }
-        if max_bytes_per_window == 0 {
-            return Err(PeerQuotaRejection::InvalidPolicy(
-                "max_bytes_per_window must be >= 1",
-            ));
-        }
-        if window_secs == 0 {
-            return Err(PeerQuotaRejection::InvalidPolicy(
-                "window_secs must be >= 1",
-            ));
-        }
-        if max_tracked_peers == 0 {
-            return Err(PeerQuotaRejection::InvalidPolicy(
-                "max_tracked_peers must be >= 1",
-            ));
-        }
-        Ok(())
+        let cfg = noble_pcc_core::gossip_peer_core::PeerQuotaConfig {
+            max_messages_per_window,
+            max_bytes_per_window,
+            window_secs,
+            max_tracked_peers,
+        };
+        noble_pcc_core::gossip_peer_core::validate_peer_quota_config(cfg).map_err(|err| match err {
+            noble_pcc_core::gossip_peer_core::PeerQuotaError::InvalidMaxMessages => {
+                PeerQuotaRejection::InvalidPolicy("max_messages_per_window must be >= 1")
+            }
+            noble_pcc_core::gossip_peer_core::PeerQuotaError::InvalidMaxBytes => {
+                PeerQuotaRejection::InvalidPolicy("max_bytes_per_window must be >= 1")
+            }
+            noble_pcc_core::gossip_peer_core::PeerQuotaError::InvalidWindowSecs => {
+                PeerQuotaRejection::InvalidPolicy("window_secs must be >= 1")
+            }
+            noble_pcc_core::gossip_peer_core::PeerQuotaError::InvalidMaxTrackedPeers
+            | noble_pcc_core::gossip_peer_core::PeerQuotaError::MessageLimitExceeded
+            | noble_pcc_core::gossip_peer_core::PeerQuotaError::ByteLimitExceeded
+            | noble_pcc_core::gossip_peer_core::PeerQuotaError::TrackedPeerCapacityExceeded => {
+                PeerQuotaRejection::InvalidPolicy("max_tracked_peers must be >= 1")
+            }
+        })
     }
 }
 
@@ -246,89 +248,116 @@ impl PeerQuotaTracker {
             window_secs,
             max_tracked_peers,
         } = self.policy;
+        let core_cfg = noble_pcc_core::gossip_peer_core::PeerQuotaConfig {
+            max_messages_per_window,
+            max_bytes_per_window,
+            window_secs,
+            max_tracked_peers,
+        };
 
         if let Some(usage) = self.peers.get_mut(&peer_id) {
-            if now_secs.saturating_sub(usage.window_start_secs) >= window_secs {
-                usage.window_start_secs = now_secs;
-                usage.messages = 0;
-                usage.bytes = 0;
-            }
-            let Some(next_messages) = usage.messages.checked_add(1) else {
-                self.rejections_total = self.rejections_total.saturating_add(1);
-                return Err(PeerQuotaRejection::MessageLimitExceeded {
-                    peer_id,
-                    messages_in_window: usage.messages,
-                    max_messages_per_window,
-                });
+            let prev_state = noble_pcc_core::gossip_peer_core::PeerWindowState {
+                window_start_secs: usage.window_start_secs,
+                messages: usage.messages,
+                bytes: usage.bytes,
             };
-            if next_messages > max_messages_per_window {
-                self.rejections_total = self.rejections_total.saturating_add(1);
-                return Err(PeerQuotaRejection::MessageLimitExceeded {
-                    peer_id,
-                    messages_in_window: usage.messages,
-                    max_messages_per_window,
-                });
+            match noble_pcc_core::gossip_peer_core::evaluate_existing_peer_quota(
+                core_cfg,
+                prev_state,
+                message_bytes,
+                now_secs,
+            ) {
+                Ok(next) => {
+                    usage.window_start_secs = next.window_start_secs;
+                    usage.messages = next.messages;
+                    usage.bytes = next.bytes;
+                    return Ok(());
+                }
+                Err(noble_pcc_core::gossip_peer_core::PeerQuotaError::MessageLimitExceeded) => {
+                    let messages_in_window =
+                        if now_secs.saturating_sub(usage.window_start_secs) >= window_secs {
+                            0
+                        } else {
+                            usage.messages
+                        };
+                    self.rejections_total = self.rejections_total.saturating_add(1);
+                    return Err(PeerQuotaRejection::MessageLimitExceeded {
+                        peer_id,
+                        messages_in_window,
+                        max_messages_per_window,
+                    });
+                }
+                Err(noble_pcc_core::gossip_peer_core::PeerQuotaError::ByteLimitExceeded) => {
+                    let bytes_in_window =
+                        if now_secs.saturating_sub(usage.window_start_secs) >= window_secs {
+                            0
+                        } else {
+                            usage.bytes
+                        };
+                    self.rejections_total = self.rejections_total.saturating_add(1);
+                    return Err(PeerQuotaRejection::ByteLimitExceeded {
+                        peer_id,
+                        bytes_in_window,
+                        max_bytes_per_window,
+                    });
+                }
+                Err(_) => {
+                    self.rejections_total = self.rejections_total.saturating_add(1);
+                    return Err(PeerQuotaRejection::InvalidPolicy("invalid peer quota policy"));
+                }
             }
-            let Some(next_bytes) = usage.bytes.checked_add(message_bytes) else {
-                self.rejections_total = self.rejections_total.saturating_add(1);
-                return Err(PeerQuotaRejection::ByteLimitExceeded {
-                    peer_id,
-                    bytes_in_window: usage.bytes,
-                    max_bytes_per_window,
-                });
-            };
-            if next_bytes > max_bytes_per_window {
-                self.rejections_total = self.rejections_total.saturating_add(1);
-                return Err(PeerQuotaRejection::ByteLimitExceeded {
-                    peer_id,
-                    bytes_in_window: usage.bytes,
-                    max_bytes_per_window,
-                });
-            }
-            usage.messages = next_messages;
-            usage.bytes = next_bytes;
-            return Ok(());
         }
 
         // New peer: prune only expired windows first; NEVER evict active tracked peers.
         if self.peers.len() >= max_tracked_peers {
             self.peers
                 .retain(|_, st| now_secs.saturating_sub(st.window_start_secs) < window_secs);
-            if self.peers.len() >= max_tracked_peers {
+        }
+        match noble_pcc_core::gossip_peer_core::evaluate_new_peer_quota(
+            core_cfg,
+            self.peers.len(),
+            message_bytes,
+            now_secs,
+        ) {
+            Ok(next) => {
+                self.peers.insert(
+                    peer_id,
+                    PeerWindowUsage {
+                        window_start_secs: next.window_start_secs,
+                        messages: next.messages,
+                        bytes: next.bytes,
+                    },
+                );
+                Ok(())
+            }
+            Err(noble_pcc_core::gossip_peer_core::PeerQuotaError::TrackedPeerCapacityExceeded) => {
                 self.rejections_total = self.rejections_total.saturating_add(1);
-                return Err(PeerQuotaRejection::TrackedPeerCapacityExceeded {
+                Err(PeerQuotaRejection::TrackedPeerCapacityExceeded {
                     peer_id,
                     max_tracked_peers,
-                });
+                })
+            }
+            Err(noble_pcc_core::gossip_peer_core::PeerQuotaError::MessageLimitExceeded) => {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                Err(PeerQuotaRejection::MessageLimitExceeded {
+                    peer_id,
+                    messages_in_window: 0,
+                    max_messages_per_window,
+                })
+            }
+            Err(noble_pcc_core::gossip_peer_core::PeerQuotaError::ByteLimitExceeded) => {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                Err(PeerQuotaRejection::ByteLimitExceeded {
+                    peer_id,
+                    bytes_in_window: 0,
+                    max_bytes_per_window,
+                })
+            }
+            Err(_) => {
+                self.rejections_total = self.rejections_total.saturating_add(1);
+                Err(PeerQuotaRejection::InvalidPolicy("invalid peer quota policy"))
             }
         }
-
-        if 1 > max_messages_per_window {
-            self.rejections_total = self.rejections_total.saturating_add(1);
-            return Err(PeerQuotaRejection::MessageLimitExceeded {
-                peer_id,
-                messages_in_window: 0,
-                max_messages_per_window,
-            });
-        }
-        if message_bytes > max_bytes_per_window {
-            self.rejections_total = self.rejections_total.saturating_add(1);
-            return Err(PeerQuotaRejection::ByteLimitExceeded {
-                peer_id,
-                bytes_in_window: 0,
-                max_bytes_per_window,
-            });
-        }
-
-        self.peers.insert(
-            peer_id,
-            PeerWindowUsage {
-                window_start_secs: now_secs,
-                messages: 1,
-                bytes: message_bytes,
-            },
-        );
-        Ok(())
     }
 }
 

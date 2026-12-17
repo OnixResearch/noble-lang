@@ -62,11 +62,18 @@ pub(crate) struct PerPeerStreamGuard {
 impl Drop for PerPeerStreamGuard {
     fn drop(&mut self) {
         if let Ok(mut map) = self.active.lock() {
-            if let Some(count) = map.get_mut(&self.peer_id) {
-                if *count <= 1 {
-                    let _ = map.remove(&self.peer_id);
-                } else {
-                    *count = count.saturating_sub(1);
+            let tracked = map.len();
+            if let Some(&current) = map.get(&self.peer_id) {
+                match noble_pcc_core::gossip_peer_core::plan_peer_stream_release(current, tracked) {
+                    Ok((0, _)) => {
+                        let _ = map.remove(&self.peer_id);
+                    }
+                    Ok((next, _)) => {
+                        let _ = map.insert(self.peer_id, next);
+                    }
+                    Err(_) => {
+                        let _ = map.remove(&self.peer_id);
+                    }
                 }
             }
         }
@@ -84,17 +91,21 @@ impl PerPeerStreamLimiter {
 
     pub(crate) fn try_acquire(&self, peer_id: EndpointId) -> Option<PerPeerStreamGuard> {
         let mut map = self.active.lock().ok()?;
-        if let Some(count) = map.get_mut(&peer_id) {
-            if *count >= self.max_per_peer {
-                return None;
-            }
-            *count = count.saturating_add(1);
-        } else {
-            if map.len() >= self.max_tracked_peers {
-                return None;
-            }
-            map.insert(peer_id, 1);
-        }
+        let tracked = map.len();
+        let (current, already_tracked) = match map.get(&peer_id) {
+            Some(&c) => (c, true),
+            None => (0, false),
+        };
+        let (next_streams, _next_tracked) =
+            noble_pcc_core::gossip_peer_core::plan_peer_stream_acquire(
+                current,
+                tracked,
+                already_tracked,
+                self.max_per_peer,
+                self.max_tracked_peers,
+            )
+            .ok()?;
+        map.insert(peer_id, next_streams);
         Some(PerPeerStreamGuard {
             peer_id,
             active: Arc::clone(&self.active),
@@ -1229,5 +1240,44 @@ mod tests {
         client2.close().await;
         rogue_task.abort();
         rogue_ep.close().await;
+    }
+
+    #[test]
+    fn per_peer_stream_limiter_enforces_verus_bounds_and_conserves_on_drop() {
+        let limiter = PerPeerStreamLimiter::new(2, 2);
+        let peer_a = iroh::SecretKey::generate().public();
+        let peer_b = iroh::SecretKey::generate().public();
+        let peer_c = iroh::SecretKey::generate().public();
+
+        let g_a1 = limiter.try_acquire(peer_a).expect("peer A stream 1");
+        let g_a2 = limiter.try_acquire(peer_a).expect("peer A stream 2");
+        assert!(
+            limiter.try_acquire(peer_a).is_none(),
+            "peer A stream 3 MUST be rejected by Verus per-peer bound"
+        );
+
+        let g_b1 = limiter.try_acquire(peer_b).expect("peer B stream 1");
+        assert!(
+            limiter.try_acquire(peer_c).is_none(),
+            "peer C MUST be rejected when max_tracked_peers (2) is saturated"
+        );
+
+        // Dropping peer A's streams releases exact slots and removes peer A entry cleanly.
+        drop(g_a1);
+        let g_a2_again = limiter
+            .try_acquire(peer_a)
+            .expect("peer A regains 1 slot after drop");
+        drop(g_a2);
+        drop(g_a2_again);
+
+        // Now tracked peers == 1 (only peer B), so peer C MUST be admitted.
+        let g_c1 = limiter
+            .try_acquire(peer_c)
+            .expect("peer C admitted after peer A drained to 0");
+        drop(g_b1);
+        drop(g_c1);
+
+        let active_len = limiter.active.lock().expect("lock").len();
+        assert_eq!(active_len, 0, "all tracked entries must drain cleanly to 0");
     }
 }
