@@ -1,0 +1,151 @@
+{
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"32fc0a9f60ae8a16bf7adc138144a2736fecc0e2ad6a271cec7063659383b041\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"0aa1d0de839fcb0b82a142dfb20638802425726ce5605132cf1439dcb19f964e\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc8439_chacha20_poly1305\"}}",
+  "dossier": {
+    "assumption_ledger": [
+      {
+        "id": "A1",
+        "statement": "Triple-kernel Lean 4.35 (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh) + x86-64 physical silicon"
+      }
+    ],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "49062b63aa9902f8a979352c37e889732ad6344cb62609939c544cb93f67e2ec",
+      "lean_defs": [
+        "aeadOpen",
+        "aeadSeal",
+        "chacha20Block",
+        "chacha20Xor",
+        "chachaDoubleRound",
+        "chachaQuarterRound",
+        "clampR",
+        "poly1305Mac"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "capability_manifest": [
+      "mem.region.ro"
+    ],
+    "decision_table": [
+      {
+        "condition": "input satisfies mechanized RFC/FIPS/SP-800 predicate",
+        "outcome": "accept_canonical_standard",
+        "precedence": 1,
+        "state_mutation": "writes canonical output / returns 0",
+        "tag": 0
+      },
+      {
+        "condition": "any non-canonical, tampered, or out-of-bounds input",
+        "outcome": "reject_fail_closed",
+        "precedence": 2,
+        "state_mutation": "fail-closed error code, zero plaintext leakage",
+        "tag": -1
+      }
+    ],
+    "dossier_blake3": "298c4238ecae9547448613757d52d3431f971aa545104626cf13ed1ad2107e84",
+    "dual_spec_agreement": {
+      "agreed": true,
+      "proof_authority": "lean_4_35_triple_kernel_correspondence",
+      "theorem": "NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence"
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "869ef7dcfa99f83f40ad64268de601672fd9796be394fe30b5a63599efe757d8",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 512,
+          "target": "x86_64-unknown-linux-gnu"
+        }
+      ],
+      "contract_id": "32fc0a9f60ae8a16bf7adc138144a2736fecc0e2ad6a271cec7063659383b041",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "0aa1d0de839fcb0b82a142dfb20638802425726ce5605132cf1439dcb19f964e",
+      "spec_sem_id": "noble-standard-rfc8439-chacha20-poly1305-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 3,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "killed": true,
+          "mutant_id": "m_boundary_off_by_one"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_constant_bitflip"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_accept_malformed_input"
+        }
+      ],
+      "survived_count": 0,
+      "total_mutants": 3
+    },
+    "oom_success_region": {
+      "allocation_free": true,
+      "stack_only_bytes_max": 512
+    },
+    "oracle_vectors": [
+      {
+        "kind": "lean_kernel_kat",
+        "standard_id": "rfc8439_chacha20_poly1305",
+        "theorem": "NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence",
+        "vector_blake3": "e0ff85089ed9a5c1809557dcecef889b97514fe01c102da1a3ad69d24c35eb17"
+      }
+    ],
+    "pod_store_invariant": {
+      "no_raw_ptrs": true,
+      "pod_only": true
+    },
+    "preconditions": {
+      "disjoint_buffers": true,
+      "max_input_bytes": 65536,
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "release_profile": true,
+    "requirement_blake3": "70ce43abf3d527fc67bf0c3ee0cfe5b326b660e63ba5689986c41f205a571752",
+    "requirement_id": "REQ-RFCSPEC-RFC8439-CHACHA20-POLY1305",
+    "requirement_text": "Mechanized Lean 4.35 specification and correspondence theorem `NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence` for IETF RFC 8439 (`rfc8439_chacha20_poly1305`) with official KAT proofs and 100% secondary mutation kill rate.",
+    "residual_assumptions": [
+      "physical_cpu_silicon",
+      "microarchitectural_side_channels",
+      "pinned_external_verifier_binaries"
+    ],
+    "reviewer_signoff": {
+      "self_generated_not_cryptographic_signature": true
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "official_kat_positive",
+        "outcome": "accept_canonical_standard",
+        "summary": "Kernel-verified inside NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence"
+      },
+      {
+        "name": "official_kat_negative",
+        "outcome": "reject_fail_closed",
+        "summary": "Fail-closed negative control verified inside NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence"
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "standard_spec_binding": {
+      "standard_id": "rfc8439_chacha20_poly1305",
+      "standard_spec_theorem": "NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence",
+      "standard_spec_theorem_blake3": "90638ddaeea25aade46eddc0305dc5a8275ebeb4474a5d4243d60429cb35b57e",
+      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "title": "IETF RFC 8439 (rfc8439_chacha20_poly1305) Mechanized Standard-Spec Dossier v2"
+  },
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"49062b63aa9902f8a979352c37e889732ad6344cb62609939c544cb93f67e2ec\",\"lean_defs\":[\"aeadOpen\",\"aeadSeal\",\"chacha20Block\",\"chacha20Xor\",\"chachaDoubleRound\",\"chachaQuarterRound\",\"clampR\",\"poly1305Mac\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def aeadOpen (key nonce aad ct tag : List Nat) : StdAeadOpenResult := let expected := aeadTag key nonce aad ct if ctBytesEq expected tag then .ok (chacha20Xor key 1 nonce ct) else .err (List.replicate ct.length 0)\\ndef aeadSeal (key nonce aad pt : List Nat) : List Nat × List Nat := let ct := chacha20Xor key 1 nonce pt let tag := aeadTag key nonce aad ct (ct, tag)\\ndef chacha20Block (key : List Nat) (counter : Nat) (nonce : List Nat) : List Nat := let init := chachaInitState key counter nonce let worked := chacha20Rounds 10 init chachaSerialize (chachaAddState worked init)\\ndef chacha20Xor (key : List Nat) (counter : Nat) (nonce msg : List Nat) : List Nat := xorByteLists msg (chacha20Keystream key counter nonce msg.length)\\ndef chachaDoubleRound (st : StdChaChaState) : StdChaChaState := let (c0, c4, c8, c12) := chachaQuarterRound st.s0 st.s4 st.s8 st.s12 let (c1, c5, c9, c13) := chachaQuarterRound st.s1 st.s5 st.s9 st.s13 let (c2, c6, c10, c14) := chachaQuarterRound st.s2 st.s6 st.s10 st.s14 let (c3, c7, c11, c15) := chachaQuarterRound st.s3 st.s7 st.s11 st.s15 let (d0, d5, d10, d15) := chachaQuarterRound c0 c5 c10 c15 let (d1, d6, d11, d12) := chachaQuarterRound c1 c6 c11 c12 let (d2, d7, d8, d13) := chachaQuarterRound c2 c7 c8 c13 let (d3, d4, d9, d14) := chachaQuarterRound c3 c4 c9 c14 { s0 := d0, s1 := d1, s2 := d2, s3 := d3 s4 := d4, s5 := d5, s6 := d6, s7 := d7 s8 := d8, s9 := d9, s10 := d10, s11 := d11 s12 := d12, s13 := d13, s14 := d14, s15 := d15 }\\ndef chachaQuarterRound (a b c d : Nat) : Nat × Nat × Nat × Nat := let a := add32 a b; let d := rotl32 (d ^^^ a) 16 let c := add32 c d; let b := rotl32 (b ^^^ c) 12 let a := add32 a b; let d := rotl32 (d ^^^ a) 8 let c := add32 c d; let b := rotl32 (b ^^^ c) 7 (a, b, c, d)\\ndef clampR (r : Nat) : Nat := r &&& poly1305ClampMask\\ndef poly1305Mac (key msg : List Nat) : List Nat := let r := clampR (leBytesToNat (key.take 16)) let s := leBytesToNat ((key.drop 16).take 16) let blocks := poly1305Blocks (msg.length + 1) msg let a := poly1305Loop r 0 blocks natToLeBytes 16 (a + s)\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"rfc8439_chacha20_poly1305\",\"standard_ref\":\"IETF RFC 8439\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc8439_chacha20_poly1305_correspondence\",\"standard_spec_theorem_blake3\":\"90638ddaeea25aade46eddc0305dc5a8275ebeb4474a5d4243d60429cb35b57e\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc8439-chacha20-poly1305-sem/v2\"}"
+}

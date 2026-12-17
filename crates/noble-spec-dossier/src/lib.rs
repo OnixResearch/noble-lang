@@ -12,4 +12,5 @@ pub mod identity;
 pub mod lean_spec;
 pub mod residual;
 pub mod spec_breaker;
+pub mod standards;
 pub mod subsumption;

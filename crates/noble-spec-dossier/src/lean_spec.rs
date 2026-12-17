@@ -448,10 +448,13 @@ pub fn extract_lean_declarations_indexed(source: &str) -> ExtractedLeanDeclIndex
                 } else {
                     idx.qualified.insert(qual.clone(), canon.clone());
                 }
-                if idx.unqualified.contains_key(&short) {
-                    idx.ambiguous_unqualified.insert(short);
-                } else {
-                    idx.unqualified.insert(short, canon);
+                match idx.unqualified.entry(short) {
+                    std::collections::btree_map::Entry::Occupied(entry) => {
+                        idx.ambiguous_unqualified.insert(entry.key().clone());
+                    }
+                    std::collections::btree_map::Entry::Vacant(entry) => {
+                        entry.insert(canon);
+                    }
                 }
             }
         }
