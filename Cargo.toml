@@ -16,6 +16,7 @@ members = [
     "crates/noble-spec-dossier",
     "crates/noble-workflow-tools",
     "crates/noble-tools",
+    "xtask",
 ]
 resolver = "2"
 

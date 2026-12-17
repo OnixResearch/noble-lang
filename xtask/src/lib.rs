@@ -1,0 +1,30 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust `cargo xtask` automation replacing repository bash and Python scripts.
+
+pub mod util;
+
+// Worker 1 (xt-hygiene)
+pub mod hygiene;
+pub mod mneme_vault;
+pub mod noble_cli;
+pub mod zero_posix;
+
+// Worker 2 (xt-verus)
+pub mod verify_verus;
+pub mod vermilion;
+pub mod verus_pins;
+
+// Worker 3 (xt-pqc-lean)
+pub mod lean_checks;
+pub mod pqc_silicon;
+pub mod verify_pqc;
+
+// Worker 4 (xt-conformance)
+pub mod npkg_diff_fuzz;
+pub mod npkg_fixtures;
+pub mod nsto_fixtures;
+
+// Worker 5 (xt-os-release)
+pub mod bench_misc;
+pub mod os_vmm;
+pub mod release_bundle;
