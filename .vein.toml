@@ -1,0 +1,55 @@
+# Repo-root Vein configuration for OnixResearch/noble-lang.
+#
+# Scopes audited by `workflows/noble-vein-audit.ncl` and `workflows/noble-vein-proof-index.ncl`:
+#   - TCB Rust/Verus crates:
+#       crates/noble-pcc-elf-core, crates/noble-pcc-core, crates/noble-pcc,
+#       crates/noble-verify-core, crates/noble-witness-check, crates/noble-ssa-ast
+#   - Standalone tools / daemons:
+#       tools/noble-execd, tools/noble-agent-firewall, tools/noble-human-signer,
+#       tools/noble-iroh-store, tools/noble-pack
+#   - Lattice workflows:
+#       workflows/*.ncl (shared primitives in workflows/shared.ncl)
+#   - Canonical Lean 4.35 proof corpus (read-only for indexing; zero stray .olean files):
+#       verification/gpu-lower/proofs/
+#
+# Note: Only keys accepted by both the currently pinned `vein` binary and `OnixResearch/vein`
+# HEAD (`9841e63+`) are enabled below (`#[serde(deny_unknown_fields)]`). Once `flake.nix` pins
+# `vein` `9841e63+`, a `[consolidate]` section (`shared_crate_name = "noble-pcc-elf-core"`)
+# can be enabled directly here.
+
+exclude = [
+  "target/**",
+  ".git/**",
+  ".lake/**",
+  "node_modules/**",
+  "docs/vault/**",
+  "proofs/foundation/**",
+  "proofs/inets/**",
+  "proofs/m2/**",
+  "proofs/m3/**",
+  "proofs/m4/**",
+  "proofs/m5/**",
+  "proofs/mc1/**",
+  "proofs/mc2/**",
+  "verification/gpu-lower/proofs/**/*.olean",
+]
+
+min_fn_tokens = 30
+min_file_tokens = 80
+min_block_tokens = 24
+min_jaccard = 0.45
+min_containment = 0.70
+min_shared_shingles = 8
+max_matches = 250
+include_tests = false
+include_same_repo = true
+
+[allowlist]
+hashes = []
+symbols = []
+
+[ratchet]
+max_new_seams = 0
+max_new_clusters = 0
+fail_on_cluster_growth = true
+max_new_type_clusters = 0

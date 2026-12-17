@@ -1,0 +1,169 @@
+# Typed Lattice DAG: Noble Verified Lean 4.35 + Verus Fleet Proof Index
+#
+# Builds Noble's verified Verus + Lean 4.35 fleet index strictly in an isolated scratch
+# directory (`/tmp/vein-w6-index` by default, cleaned up via trap) so that
+# `verification/gpu-lower/proofs/` strictly retains `0` stray `.olean` files (Hygiene Gate 5).
+#
+# DAG topology (native `merge` + `condition` fail-closed gate):
+#   0: `rust-verus-index`   -> builds Verus leaf-crate index across `noble-pcc-{elf-,}core`
+#   1: `lean-elab-index`    -> emits & runs isolated Lean dumper (`--emit-lean-dumper` /
+#                              `--lean-elab-json` / `--lang rust,lean --build-fleet-index` on
+#                              `vein 9841e63+`, or read-only Lean corpus manifest on legacy pin)
+#   2: `verify-zero-oleans` -> enforces Gate 5 (`0` `.olean` files in `verification/gpu-lower/proofs/`)
+#   3: `collect-index`      -> native Lattice `merge`
+#   4: `evaluate-index-gate`-> fail-closed completeness + zero-`.olean` evaluator
+#   5: `index-gate`         -> native Lattice `condition` (`GATE_PASS` / `GATE_FAIL`)
+#   6: `index-pass` / 7: `index-fail`
+#
+# Validate:
+#   nickel typecheck workflows/noble-vein-proof-index.ncl
+#   lattice import workflows/noble-vein-proof-index.ncl
+# Run:
+#   lattice run noble-vein-proof-index --allow-local-effects --env VEIN_BIN="vein"
+let shared = import "./shared.ncl" in
+let Workflow = shared.Workflow in
+
+let index_env = [
+  { key = "VEIN_BIN", value = "vein" },
+  { key = "LEAN_BIN", value = "lean" },
+  { key = "NOBLE_REPO_ROOT", value = "." },
+  { key = "VEIN_CONFIG", value = ".vein.toml" },
+  { key = "VEIN_INDEX_OUT", value = "target/vein-proof-index" },
+  { key = "VEIN_INDEX_SCRATCH", value = "/tmp/vein-w6-index" },
+  { key = "VEIN_REQUIRE_HEAD", value = "0" },
+  { key = "VERUS_CORES", value = "crates/noble-pcc-elf-core crates/noble-pcc-core" },
+  { key = "LEAN_PROOFS_DIR", value = "verification/gpu-lower/proofs" },
+] in
+
+let run_stage = fun node_id timeout pipe_stdin script =>
+  shared.shell_config node_id index_env timeout pipe_stdin script
+in
+
+(
+  {
+    meta = {
+      name = "noble-vein-proof-index",
+      description = "Isolated Verus + Lean 4.35 fleet proof index builder enforcing zero stray .olean files in verification/gpu-lower/proofs/.",
+      created = "2026-12-17T00:00:00Z",
+      modified = "2026-12-17T00:00:00Z",
+    },
+    nodes = [
+      shared.shell_node 0 "rust-verus-index" 0 0 0,
+      shared.shell_node 1 "lean-elab-index" 0 1 4,
+      shared.shell_node 2 "verify-zero-oleans" 0 2 8,
+      shared.merge_node
+        3
+        "collect-index"
+        1
+        1
+        [
+          shared.port 20 "rust_index" "any",
+          shared.port 21 "lean_index" "any",
+          shared.port 22 "zero_oleans" "any",
+        ]
+        23,
+      shared.shell_node 4 "evaluate-index-gate" 2 1 30,
+      shared.condition_node 5 "index-gate" 3 1 40 41 42,
+      shared.shell_node 6 "index-pass" 4 0 50,
+      shared.shell_node 7 "index-fail" 4 2 54,
+    ],
+    edges = [
+      shared.edge 1 20,
+      shared.edge 5 21,
+      shared.edge 9 22,
+      shared.edge 23 30,
+      shared.edge 31 40,
+      shared.edge 41 50,
+      shared.edge 42 54,
+    ],
+    configs = [
+      # Stage 0: Build Verus leaf-crate fleet index across `noble-pcc-elf-core` and `noble-pcc-core`.
+      run_stage 0 600 false m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        mkdir -p "$VEIN_INDEX_OUT"
+        # shellcheck disable=SC2086
+        "$VEIN_BIN" --config "$VEIN_CONFIG" --build-fleet-index "$VEIN_INDEX_OUT/verus-fleet-index.json" $VERUS_CORES
+        test -s "$VEIN_INDEX_OUT/verus-fleet-index.json"
+        printf 'rust-index-ok\n'
+      "%,
+
+      # Stage 1: Isolated Lean 4.35 elaborated-Expr / Lean+Rust fleet indexing strictly under `$VEIN_INDEX_SCRATCH`.
+      run_stage 1 1200 false m%%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        mkdir -p "$VEIN_INDEX_OUT"
+        SCRATCH_DIR="${VEIN_INDEX_SCRATCH:-/tmp/vein-w6-index}"
+        rm -rf "$SCRATCH_DIR"
+        mkdir -p "$SCRATCH_DIR/oleans"
+        trap 'rm -rf "$SCRATCH_DIR"' EXIT
+        HELP="$("$VEIN_BIN" --help 2>&1 || true)"
+        if printf '%s\n' "$HELP" | grep -Fq -- "--emit-lean-dumper"; then
+          "$VEIN_BIN" --emit-lean-dumper "$SCRATCH_DIR/DumpElab.lean"
+          test -s "$SCRATCH_DIR/DumpElab.lean"
+          # Build unified Rust/Verus + Lean fleet index strictly reading `$LEAN_PROOFS_DIR` read-only.
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --lang rust,lean --build-fleet-index "$VEIN_INDEX_OUT/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR"
+          test -s "$VEIN_INDEX_OUT/verified-fleet-index.json"
+        else
+          if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks --emit-lean-dumper / --lang lean" >&2
+            exit 2
+          fi
+          LEAN_COUNT="$(find "$LEAN_PROOFS_DIR" -type f -name '*.lean' | wc -l | tr -d ' ')"
+          printf '{"lean_modules_discovered":%s,"lean_proofs_dir":"%s","status":"deferred_to_vein_head_9841e63"}\n' \
+            "$LEAN_COUNT" "$LEAN_PROOFS_DIR" > "$VEIN_INDEX_OUT/lean-corpus-manifest.json"
+          test -s "$VEIN_INDEX_OUT/lean-corpus-manifest.json"
+        fi
+        printf 'lean-index-ok\n'
+      "%%,
+
+      # Stage 2: Gate 5 invariant — strictly zero `.olean` files inside `verification/gpu-lower/proofs/`.
+      run_stage 2 120 false m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        OLEAN_COUNT="$(find "$LEAN_PROOFS_DIR" -type f -name '*.olean' | wc -l | tr -d ' ')"
+        if [ "$OLEAN_COUNT" -ne 0 ]; then
+          echo "ERROR: found $OLEAN_COUNT stray .olean file(s) in $LEAN_PROOFS_DIR" >&2
+          exit 1
+        fi
+        printf 'zero-oleans-ok\n'
+      "%,
+
+      # Stage 3: Native Lattice Merge collecting all three index/hygiene verdicts.
+      shared.merge_config 3 ["rust_index", "lean_index", "zero_oleans"],
+
+      # Stage 4: Fail-closed gate evaluator verifying all required tokens, artifacts, and zero `.olean`s.
+      run_stage 4 120 true m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        MERGED="$(cat)"
+        for tag in rust-index-ok lean-index-ok zero-oleans-ok; do
+          case "$MERGED" in
+            *"$tag"*) ;;
+            *) echo "GATE_FAIL:missing=$tag"; exit 0 ;;
+          esac
+        done
+        OLEAN_COUNT="$(find "$LEAN_PROOFS_DIR" -type f -name '*.olean' | wc -l | tr -d ' ')"
+        if [ "$OLEAN_COUNT" -ne 0 ]; then
+          echo "GATE_FAIL:stray_oleans=$OLEAN_COUNT"
+          exit 0
+        fi
+        if [ ! -s "$VEIN_INDEX_OUT/verus-fleet-index.json" ]; then
+          echo "GATE_FAIL:missing_verus_fleet_index"
+          exit 0
+        fi
+        echo "GATE_PASS"
+      "%,
+
+      # Stage 5: Native Lattice Condition branching on GATE_PASS vs GATE_FAIL.
+      shared.condition_config 5 shared.fail_closed_branches,
+
+      # Stage 6: Success terminal node.
+      run_stage 6 60 true "echo 'noble-vein-proof-index passed'",
+
+      # Stage 7: Fail-closed terminal node.
+      run_stage 7 60 true "echo 'noble-vein-proof-index failed: missing index artifact or stray .olean' >&2; exit 1",
+    ],
+  }
+) | Workflow

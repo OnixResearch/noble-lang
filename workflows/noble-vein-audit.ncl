@@ -1,0 +1,194 @@
+# Typed Lattice DAG: Noble Vein Proof-Carrying Drift & Architecture Audit
+#
+# Chains four parallel Vein audit stages into a native Lattice `merge` + `condition`
+# fail-closed gate:
+#   1. `semantic-drift`     : `--find-semantic-drift --fail-on-weaker-drift --sarif`
+#                             (+ `--respect-kiln-claims`, optional `--diff-base` & `--emit-mneme`
+#                             on `vein 9841e63+`; falls back to `--find-algo-equiv` on legacy pin
+#                             unless `VEIN_REQUIRE_HEAD=1`)
+#   2. `schema-drift`       : `--check-schema-drift --fail-on-schema-drift` across TCB crates + tools
+#   3. `rust-nickel-drift`  : `--check-rust-nickel-drift --fail-on-weaker-rust-nickel-drift
+#                             --emit-lean-certs` on `vein 9841e63+` (falls back to Nickel seam scan
+#                             on legacy pin unless `VEIN_REQUIRE_HEAD=1`)
+#   4. `arch-audit`         : `--audit-arch` FCIS pure-core carving & dependency coupling audit
+#
+# Validate:
+#   nickel typecheck workflows/noble-vein-audit.ncl
+#   lattice import workflows/noble-vein-audit.ncl
+# Run:
+#   lattice run noble-vein-audit --allow-local-effects --env VEIN_BIN="vein"
+let shared = import "./shared.ncl" in
+let Workflow = shared.Workflow in
+
+let audit_env = [
+  { key = "VEIN_BIN", value = "vein" },
+  { key = "NOBLE_REPO_ROOT", value = "." },
+  { key = "VEIN_CONFIG", value = ".vein.toml" },
+  { key = "VEIN_AUDIT_OUT", value = "target/vein-audit" },
+  { key = "VEIN_REQUIRE_HEAD", value = "0" },
+  { key = "VEIN_DIFF_BASE", value = "" },
+  { key = "VEIN_MNEME_OUT", value = "" },
+  {
+    key = "TCB_CRATES",
+    value = "crates/noble-pcc-elf-core crates/noble-pcc-core crates/noble-verify-core crates/noble-witness-check crates/noble-ssa-ast crates/noble-pcc",
+  },
+  {
+    key = "TOOL_CRATES",
+    value = "tools/noble-execd tools/noble-agent-firewall tools/noble-human-signer tools/noble-iroh-store tools/noble-pack",
+  },
+] in
+
+let run_stage = fun node_id timeout pipe_stdin script =>
+  shared.shell_config node_id audit_env timeout pipe_stdin script
+in
+
+(
+  {
+    meta = {
+      name = "noble-vein-audit",
+      description = "Fail-closed Vein semantic drift, cross-language schema drift, Rust<->Nickel contract drift, and FCIS architecture audit across Noble TCB crates and standalone tools.",
+      created = "2026-12-17T00:00:00Z",
+      modified = "2026-12-17T00:00:00Z",
+    },
+    nodes = [
+      shared.shell_node 0 "semantic-drift" 0 0 0,
+      shared.shell_node 1 "schema-drift" 0 1 4,
+      shared.shell_node 2 "rust-nickel-drift" 0 2 8,
+      shared.shell_node 3 "arch-audit" 0 3 12,
+      shared.merge_node
+        4
+        "collect-audits"
+        1
+        1
+        [
+          shared.port 20 "semantic_drift" "any",
+          shared.port 21 "schema_drift" "any",
+          shared.port 22 "rust_nickel_drift" "any",
+          shared.port 23 "arch_audit" "any",
+        ]
+        24,
+      shared.shell_node 5 "evaluate-audit-gate" 2 1 30,
+      shared.condition_node 6 "audit-gate" 3 1 40 41 42,
+      shared.shell_node 7 "audit-pass" 4 0 50,
+      shared.shell_node 8 "audit-fail" 4 2 54,
+    ],
+    edges = [
+      shared.edge 1 20,
+      shared.edge 5 21,
+      shared.edge 9 22,
+      shared.edge 13 23,
+      shared.edge 24 30,
+      shared.edge 31 40,
+      shared.edge 41 50,
+      shared.edge 42 54,
+    ],
+    configs = [
+      # Stage 0: Semantic drift (`vein 9841e63+`) or algorithmic equivalence probe.
+      run_stage 0 900 false m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        mkdir -p "$VEIN_AUDIT_OUT"
+        HELP="$("$VEIN_BIN" --help 2>&1 || true)"
+        if printf '%s\n' "$HELP" | grep -Fq -- "--find-semantic-drift"; then
+          EXTRA_ARGS=""
+          if printf '%s\n' "$HELP" | grep -Fq -- "--respect-kiln-claims"; then
+            EXTRA_ARGS="$EXTRA_ARGS --respect-kiln-claims"
+          fi
+          if [ -n "${VEIN_DIFF_BASE:-}" ] && printf '%s\n' "$HELP" | grep -Fq -- "--diff-base"; then
+            EXTRA_ARGS="$EXTRA_ARGS --diff-base $VEIN_DIFF_BASE"
+          fi
+          if [ -n "${VEIN_MNEME_OUT:-}" ] && printf '%s\n' "$HELP" | grep -Fq -- "--emit-mneme"; then
+            EXTRA_ARGS="$EXTRA_ARGS --emit-mneme $VEIN_MNEME_OUT"
+          fi
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --find-semantic-drift --fail-on-weaker-drift --sarif $EXTRA_ARGS $TCB_CRATES $TOOL_CRATES > "$VEIN_AUDIT_OUT/semantic-drift.sarif"
+        else
+          if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks --find-semantic-drift" >&2
+            exit 2
+          fi
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --json --find-algo-equiv $TCB_CRATES > "$VEIN_AUDIT_OUT/algo-equiv.json"
+        fi
+        printf 'semantic-drift-ok\n'
+      "%,
+
+      # Stage 1: Cross-language schema drift gate (fail-closed on any drifted schema group).
+      run_stage 1 600 false m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        mkdir -p "$VEIN_AUDIT_OUT"
+        # shellcheck disable=SC2086
+        "$VEIN_BIN" --config "$VEIN_CONFIG" --json --check-schema-drift --fail-on-schema-drift $TCB_CRATES $TOOL_CRATES > "$VEIN_AUDIT_OUT/schema-drift.json"
+        printf 'schema-drift-ok\n'
+      "%,
+
+      # Stage 2: Rust <-> Nickel contract drift (`vein 9841e63+`) or Nickel workflow seam audit.
+      run_stage 2 900 false m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        mkdir -p "$VEIN_AUDIT_OUT"
+        HELP="$("$VEIN_BIN" --help 2>&1 || true)"
+        if printf '%s\n' "$HELP" | grep -Fq -- "--check-rust-nickel-drift"; then
+          EXTRA_ARGS=""
+          if printf '%s\n' "$HELP" | grep -Fq -- "--respect-kiln-claims"; then
+            EXTRA_ARGS="$EXTRA_ARGS --respect-kiln-claims"
+          fi
+          if [ -n "${VEIN_DIFF_BASE:-}" ] && printf '%s\n' "$HELP" | grep -Fq -- "--diff-base"; then
+            EXTRA_ARGS="$EXTRA_ARGS --diff-base $VEIN_DIFF_BASE"
+          fi
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --check-rust-nickel-drift --fail-on-weaker-rust-nickel-drift --emit-lean-certs "$VEIN_AUDIT_OUT/RustNickelEquivCerts.lean" --json $EXTRA_ARGS $TCB_CRATES workflows > "$VEIN_AUDIT_OUT/rust-nickel-drift.json"
+        else
+          if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks --check-rust-nickel-drift" >&2
+            exit 2
+          fi
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --json --lang nickel --include-same-repo workflows > "$VEIN_AUDIT_OUT/nickel-seams.json"
+        fi
+        printf 'rust-nickel-drift-ok\n'
+      "%,
+
+      # Stage 3: FCIS pure-core carving & architectural coupling audit (`--audit-arch`).
+      run_stage 3 600 false m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        mkdir -p "$VEIN_AUDIT_OUT"
+        # shellcheck disable=SC2086
+        "$VEIN_BIN" --config "$VEIN_CONFIG" --json --audit-arch $TCB_CRATES $TOOL_CRATES > "$VEIN_AUDIT_OUT/arch-audit.json"
+        test -s "$VEIN_AUDIT_OUT/arch-audit.json"
+        printf 'arch-audit-ok\n'
+      "%,
+
+      # Stage 4: Native Lattice Merge collecting all four audit verdicts.
+      shared.merge_config 4 ["semantic_drift", "schema_drift", "rust_nickel_drift", "arch_audit"],
+
+      # Stage 5: Fail-closed gate evaluator verifying all required stage tokens and zero schema drift.
+      run_stage 5 120 true m%"
+        set -eu
+        cd "${NOBLE_REPO_ROOT:-.}"
+        MERGED="$(cat)"
+        for tag in semantic-drift-ok schema-drift-ok rust-nickel-drift-ok arch-audit-ok; do
+          case "$MERGED" in
+            *"$tag"*) ;;
+            *) echo "GATE_FAIL:missing=$tag"; exit 0 ;;
+          esac
+        done
+        if [ ! -s "$VEIN_AUDIT_OUT/schema-drift.json" ] || ! grep -Fq '"drifted_groups": 0' "$VEIN_AUDIT_OUT/schema-drift.json"; then
+          echo "GATE_FAIL:schema_drift_nonzero"
+          exit 0
+        fi
+        echo "GATE_PASS"
+      "%,
+
+      # Stage 6: Native Lattice Condition branching on GATE_PASS vs GATE_FAIL.
+      shared.condition_config 6 shared.fail_closed_branches,
+
+      # Stage 7: Success terminal node.
+      run_stage 7 60 true "echo 'noble-vein-audit passed'",
+
+      # Stage 8: Fail-closed terminal node.
+      run_stage 8 60 true "echo 'noble-vein-audit failed: drift or missing audit evidence' >&2; exit 1",
+    ],
+  }
+) | Workflow

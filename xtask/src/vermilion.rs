@@ -27,13 +27,228 @@ use crate::verus_pins::is_ident_cont;
 
 pub const SCHEMA_V3: &str = "noble-vermilion-core-probe/v3";
 pub const EXPECTED_VERMILION_REV: &str = "e73578c7cc307cfd333f506ac2b0ab063e3bdd3a";
-pub const DEFAULT_MODULES_CSV: &str = "wx_hotswap_core,admission_core,linked_window_core,npkg_header_core,extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,sip_loader";
-pub const ALL_CORE_MODULES_CSV: &str = "wx_hotswap_core,admission_core,linked_window_core,npkg_header_core,extent_math,interval_math,elf64_loader,ca_fs,cap_arena,linear_ring,mesh_proto,pvh_pt_audit,sip_loader";
+
+/// Complete 44-module userland Verus TCB roster across `crates/noble-pcc-elf-core`
+/// (including `tcb_parsers::*`, `meta_audit_core`, `vc_cert_checker_core`) and
+/// `crates/noble-pcc-core` (including `boot_attest_core`, `daemon_shell_trace_core`).
+pub const DEFAULT_MODULES: &[&str] = &[
+    // crates/noble-pcc-elf-core (29 modules)
+    "admission_core",
+    "blake3_core",
+    "bound_dominance_core",
+    "dag_scc_core",
+    "elf64_loader",
+    "extent_math",
+    "interval_math",
+    "lean_kernel_arena_core",
+    "lean_kernel_ind_core",
+    "lean_kernel_level_core",
+    "lean_kernel_whnf_core",
+    "linked_window_core",
+    "meta_audit_core",
+    "nld1_nfat_core",
+    "npkg_header_core",
+    "nssa_merkle_core",
+    "optb_stmt_core",
+    "pqc_lms_core",
+    "receipt_admit_core",
+    "store_link_core",
+    "tcb_parsers::base_olean_stage_core",
+    "tcb_parsers::export_dag_parse_core",
+    "tcb_parsers::nssa_parser_core",
+    "tcb_parsers::release_checker_core",
+    "tcb_parsers::seccomp_cbpf_core",
+    "tcb_parsers::strict_json_core",
+    "text_early_cutoff",
+    "vc_cert_checker_core",
+    "wx_hotswap_core",
+    // crates/noble-pcc-core userland (15 modules)
+    "boot_attest_core",
+    "ca_fs",
+    "canonical_encode_core",
+    "cap_arena",
+    "ceremony_journal_core",
+    "daemon_shell_trace_core",
+    "dossier_gate_core",
+    "egress_core",
+    "execd_slot_core",
+    "firewall_http_core",
+    "gossip_peer_core",
+    "hss_state_core",
+    "linear_ring",
+    "mesh_proto",
+    "sip_loader",
+];
+
+/// Complete 45-module Verus TCB roster (all 44 userland modules + `pvh_pt_audit`).
+pub const ALL_CORE_MODULES: &[&str] = &[
+    // crates/noble-pcc-elf-core (29 modules)
+    "admission_core",
+    "blake3_core",
+    "bound_dominance_core",
+    "dag_scc_core",
+    "elf64_loader",
+    "extent_math",
+    "interval_math",
+    "lean_kernel_arena_core",
+    "lean_kernel_ind_core",
+    "lean_kernel_level_core",
+    "lean_kernel_whnf_core",
+    "linked_window_core",
+    "meta_audit_core",
+    "nld1_nfat_core",
+    "npkg_header_core",
+    "nssa_merkle_core",
+    "optb_stmt_core",
+    "pqc_lms_core",
+    "receipt_admit_core",
+    "store_link_core",
+    "tcb_parsers::base_olean_stage_core",
+    "tcb_parsers::export_dag_parse_core",
+    "tcb_parsers::nssa_parser_core",
+    "tcb_parsers::release_checker_core",
+    "tcb_parsers::seccomp_cbpf_core",
+    "tcb_parsers::strict_json_core",
+    "text_early_cutoff",
+    "vc_cert_checker_core",
+    "wx_hotswap_core",
+    // crates/noble-pcc-core (16 modules, including pvh_pt_audit)
+    "boot_attest_core",
+    "ca_fs",
+    "canonical_encode_core",
+    "cap_arena",
+    "ceremony_journal_core",
+    "daemon_shell_trace_core",
+    "dossier_gate_core",
+    "egress_core",
+    "execd_slot_core",
+    "firewall_http_core",
+    "gossip_peer_core",
+    "hss_state_core",
+    "linear_ring",
+    "mesh_proto",
+    "pvh_pt_audit",
+    "sip_loader",
+];
+
+pub const DEFAULT_MODULES_CSV: &str = "\
+admission_core,blake3_core,bound_dominance_core,dag_scc_core,elf64_loader,extent_math,interval_math,\
+lean_kernel_arena_core,lean_kernel_ind_core,lean_kernel_level_core,lean_kernel_whnf_core,\
+linked_window_core,meta_audit_core,nld1_nfat_core,npkg_header_core,nssa_merkle_core,optb_stmt_core,\
+pqc_lms_core,receipt_admit_core,store_link_core,tcb_parsers::base_olean_stage_core,\
+tcb_parsers::export_dag_parse_core,tcb_parsers::nssa_parser_core,tcb_parsers::release_checker_core,\
+tcb_parsers::seccomp_cbpf_core,tcb_parsers::strict_json_core,text_early_cutoff,vc_cert_checker_core,\
+wx_hotswap_core,boot_attest_core,ca_fs,canonical_encode_core,cap_arena,ceremony_journal_core,\
+daemon_shell_trace_core,dossier_gate_core,egress_core,execd_slot_core,firewall_http_core,\
+gossip_peer_core,hss_state_core,linear_ring,mesh_proto,sip_loader";
+
+pub const ALL_CORE_MODULES_CSV: &str = "\
+admission_core,blake3_core,bound_dominance_core,dag_scc_core,elf64_loader,extent_math,interval_math,\
+lean_kernel_arena_core,lean_kernel_ind_core,lean_kernel_level_core,lean_kernel_whnf_core,\
+linked_window_core,meta_audit_core,nld1_nfat_core,npkg_header_core,nssa_merkle_core,optb_stmt_core,\
+pqc_lms_core,receipt_admit_core,store_link_core,tcb_parsers::base_olean_stage_core,\
+tcb_parsers::export_dag_parse_core,tcb_parsers::nssa_parser_core,tcb_parsers::release_checker_core,\
+tcb_parsers::seccomp_cbpf_core,tcb_parsers::strict_json_core,text_early_cutoff,vc_cert_checker_core,\
+wx_hotswap_core,boot_attest_core,ca_fs,canonical_encode_core,cap_arena,ceremony_journal_core,\
+daemon_shell_trace_core,dossier_gate_core,egress_core,execd_slot_core,firewall_http_core,\
+gossip_peer_core,hss_state_core,linear_ring,mesh_proto,pvh_pt_audit,sip_loader";
+
 pub const PROVENANCE_KNOWN_STATUSES: &[&str] = &[
     "measured_no_smt_discharge",
     "measured_smt_discharge",
     "unknown",
 ];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModuleCrateOwner {
+    ElfCore,
+    PccCore,
+}
+
+impl ModuleCrateOwner {
+    pub const fn crate_src_dir(self) -> &'static str {
+        match self {
+            Self::ElfCore => "crates/noble-pcc-elf-core/src",
+            Self::PccCore => "crates/noble-pcc-core/src",
+        }
+    }
+
+    pub const fn lib_rs_rel(self) -> &'static str {
+        match self {
+            Self::ElfCore => "crates/noble-pcc-elf-core/src/lib.rs",
+            Self::PccCore => "crates/noble-pcc-core/src/lib.rs",
+        }
+    }
+
+    pub const fn vir_filename(self) -> &'static str {
+        match self {
+            Self::ElfCore => "noble-pcc-elf-core.vir.bin",
+            Self::PccCore => "noble-pcc-core.vir.bin",
+        }
+    }
+}
+
+/// Canonicalize a Vermilion module selector (`foo`, `tcb_parsers::strict_json_core`, or
+/// `tcb_parsers/strict_json_core`) into `(canonical_mod_path, relative_rs_path)`.
+/// Fails closed on empty segments, path traversal, or non-identifier characters.
+pub fn canonicalize_module_name(raw: &str) -> Result<(String, String), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("ERROR: empty Vermilion module selector".to_string());
+    }
+    let normalized = trimmed.replace('/', "::");
+    let mut segments = Vec::new();
+    for seg in normalized.split("::") {
+        if seg.is_empty() {
+            return Err(format!(
+                "ERROR: invalid Vermilion module selector `{raw}` (empty segment)"
+            ));
+        }
+        let mut chars = seg.chars();
+        let Some(first) = chars.next() else {
+            return Err(format!(
+                "ERROR: invalid Vermilion module selector `{raw}` (empty segment)"
+            ));
+        };
+        if !(first.is_ascii_alphabetic() || first == '_')
+            || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Err(format!(
+                "ERROR: invalid Vermilion module segment `{seg}` in `{raw}`"
+            ));
+        }
+        segments.push(seg);
+    }
+    let canonical = segments.join("::");
+    let rel_rs = format!("{}.rs", segments.join("/"));
+    Ok((canonical, rel_rs))
+}
+
+/// Flatten a canonical module selector (`tcb_parsers::strict_json_core`) into a
+/// filename-safe artifact stem (`tcb_parsers__strict_json_core`). Single-segment
+/// names are returned unchanged.
+pub fn module_artifact_stem(module: &str) -> String {
+    module.replace("::", "__").replace('/', "__")
+}
+
+/// Resolve a Vermilion module selector to its owning crate and repo-relative `.rs` path.
+pub fn resolve_module_source(
+    repo_root: &Path,
+    raw_module: &str,
+) -> Result<(String, ModuleCrateOwner, String), String> {
+    let (canonical, rel_rs) = canonicalize_module_name(raw_module)?;
+    let elf_rel = format!("{}/{rel_rs}", ModuleCrateOwner::ElfCore.crate_src_dir());
+    if repo_root.join(&elf_rel).is_file() {
+        return Ok((canonical, ModuleCrateOwner::ElfCore, elf_rel));
+    }
+    let core_rel = format!("{}/{rel_rs}", ModuleCrateOwner::PccCore.crate_src_dir());
+    if repo_root.join(&core_rel).is_file() {
+        return Ok((canonical, ModuleCrateOwner::PccCore, core_rel));
+    }
+    Err(format!(
+        "ERROR: missing target source file in crates/noble-pcc-elf-core/src/ or crates/noble-pcc-core/src/: {rel_rs}"
+    ))
+}
 
 #[derive(Debug, Clone)]
 pub struct VermilionBudgets {
@@ -649,13 +864,17 @@ fn read_rung_hints(mod_dir: &Path, obligations: &[Value]) -> RungHintsMeasuremen
 // ---------------------------------------------------------------------------
 
 pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value {
-    let elf_rel = format!("crates/noble-pcc-elf-core/src/{module}.rs");
-    let core_rel = format!("crates/noble-pcc-core/src/{module}.rs");
-    let rel = if repo_root.join(&elf_rel).is_file() {
-        elf_rel
-    } else {
-        core_rel
+    let (canonical, rel) = match resolve_module_source(repo_root, module) {
+        Ok((canon, _owner, rel_path)) => (canon, rel_path),
+        Err(_) => match canonicalize_module_name(module) {
+            Ok((canon, rel_rs)) => (canon, format!("crates/noble-pcc-core/src/{rel_rs}")),
+            Err(_) => (
+                module.to_string(),
+                format!("crates/noble-pcc-core/src/{module}.rs"),
+            ),
+        },
     };
+    let stem = module_artifact_stem(&canonical);
     let src_path = repo_root.join(&rel);
     let src = if src_path.is_file() {
         fs::read_to_string(&src_path).unwrap_or_default()
@@ -667,7 +886,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
     let exec_fns_count = count_exec_fns(&src);
     let const_names = declared_const_names(&src);
 
-    let meta_path = results_dir.join(format!("{module}.meta.json"));
+    let meta_path = results_dir.join(format!("{stem}.meta.json"));
     let artifacts_present = meta_path.is_file();
 
     let mut lowering_exit_code: Option<i64> = None;
@@ -719,7 +938,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
                        unverified_functions: Vec<Value>,
                        refusals: Vec<Value>| {
         json!({
-            "module": module,
+            "module": canonical,
             "module_path": rel,
             "artifacts_present": artifacts_present,
             "source_counts": {
@@ -847,7 +1066,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
     };
     let mod_dir = PathBuf::from(mod_dir_str);
 
-    if meta_obj.get("module").and_then(Value::as_str) != Some(module) {
+    if meta_obj.get("module").and_then(Value::as_str) != Some(canonical.as_str()) {
         coverage_failures.push("module_identity_mismatch".to_string());
     }
     lowering_exit_code = opt_int(meta_obj.get("lowering_exit"));
@@ -855,7 +1074,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
     check_exit_code = opt_int(meta_obj.get("check_exit"));
     audit_exit_code = opt_int(meta_obj.get("audit_exit"));
 
-    let mod_ir = mod_dir.join(format!("{module}.ir.sexp"));
+    let mod_ir = mod_dir.join(format!("{stem}.ir.sexp"));
     if mod_ir.is_file() {
         if let Ok(ir_text) = read_text_lossy(&mod_ir) {
             lowered_functions = ir_text.matches("(function (id ").count();
@@ -869,7 +1088,7 @@ pub fn module_entry(repo_root: &Path, results_dir: &Path, module: &str) -> Value
         }
     }
 
-    let manifest_path = mod_dir.join("gen").join(format!("{module}.json"));
+    let manifest_path = mod_dir.join("gen").join(format!("{stem}.json"));
     let check_path = mod_dir.join("check.json");
     let mut obligations: Vec<Value> = Vec::new();
     if manifest_path.is_file() && check_path.is_file() {
@@ -1075,7 +1294,11 @@ pub fn build_report(
     let target_modules: Vec<String> = raw_target_modules
         .iter()
         .filter(|m| !m.is_empty())
-        .cloned()
+        .map(|m| {
+            canonicalize_module_name(m)
+                .map(|(canon, _)| canon)
+                .unwrap_or_else(|_| m.clone())
+        })
         .collect();
     let entries: Vec<Value> = target_modules
         .iter()
@@ -1093,13 +1316,22 @@ pub fn build_report(
         .cloned()
         .collect();
 
+    let expected_stems: BTreeSet<String> = target_modules
+        .iter()
+        .map(|m| module_artifact_stem(m))
+        .collect();
     let mut unexpected_set = BTreeSet::new();
     if let Ok(rd) = fs::read_dir(results_dir) {
         for dir_ent in rd.flatten() {
             if let Some(name) = dir_ent.file_name().to_str() {
                 if let Some(stem) = name.strip_suffix(".meta.json") {
-                    if !target_modules.iter().any(|m| m == stem) {
-                        unexpected_set.insert(stem.to_string());
+                    if !expected_stems.contains(stem) {
+                        let reported_mod = fs::read_to_string(dir_ent.path())
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .and_then(|v| v.get("module").and_then(Value::as_str).map(String::from))
+                            .unwrap_or_else(|| stem.to_string());
+                        unexpected_set.insert(reported_mod);
                     }
                 }
             }
@@ -1474,31 +1706,25 @@ fn exit_code_i64(status: std::process::ExitStatus) -> i64 {
 }
 
 pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> {
-    let mut all_in_elf_core = true;
-    for module in &opts.modules {
-        if opts
-            .repo_root
-            .join(format!("crates/noble-pcc-elf-core/src/{module}.rs"))
-            .is_file()
-        {
-            continue;
-        } else if opts
-            .repo_root
-            .join(format!("crates/noble-pcc-core/src/{module}.rs"))
-            .is_file()
-        {
-            all_in_elf_core = false;
-        } else {
-            return Err(format!(
-                "ERROR: missing target source file in crates/noble-pcc-elf-core/src/ or crates/noble-pcc-core/src/: {module}.rs"
-            ));
+    let mut resolved_modules: Vec<(String, ModuleCrateOwner)> =
+        Vec::with_capacity(opts.modules.len());
+    let mut has_elf_core = false;
+    let mut has_pcc_core = false;
+    for raw_module in &opts.modules {
+        let (canonical, owner, _rel) = resolve_module_source(&opts.repo_root, raw_module)?;
+        match owner {
+            ModuleCrateOwner::ElfCore => has_elf_core = true,
+            ModuleCrateOwner::PccCore => has_pcc_core = true,
         }
+        resolved_modules.push((canonical, owner));
     }
-    let target_crate_root = if all_in_elf_core {
-        opts.repo_root.join("crates/noble-pcc-elf-core/src/lib.rs")
-    } else {
-        opts.repo_root.join("crates/noble-pcc-core/src/lib.rs")
-    };
+    let mut required_crates: Vec<ModuleCrateOwner> = Vec::new();
+    if has_elf_core {
+        required_crates.push(ModuleCrateOwner::ElfCore);
+    }
+    if has_pcc_core || required_crates.is_empty() {
+        required_crates.push(ModuleCrateOwner::PccCore);
+    }
 
     let discovered = discover_vermilion(&opts.repo_root, opts.vermilion_root.as_deref());
     let mut observed_rev: Option<String> = None;
@@ -1554,35 +1780,57 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
         let bin_dir = disc.installed_home.join("bin");
         let existing_path = env::var("PATH").unwrap_or_default();
         let child_path = format!("{}:{existing_path}", bin_dir.display());
-        let vir_path = tmp_work.join("noble-pcc-core.vir.bin");
 
-        let mut fe_cmd = Command::new(bin_dir.join("rust_verify"));
-        fe_cmd
-            .arg(&target_crate_root)
-            .args(["--crate-type=lib", "--no-verify", "--cfg", "verus_keep_ghost"])
-            .env("PATH", &child_path)
-            .env("VERMILION_HOME", &disc.installed_home)
-            .env("VERUS_VIR_EXPORT", &vir_path);
-        for (k, v) in &opts.extra_env {
-            fe_cmd.env(k, v);
-        }
-        let fe_out = fe_cmd
-            .output()
-            .map_err(|e| format!("failed to spawn rust_verify: {e}"))?;
-        let _ = fs::write(
-            tmp_work.join("frontend.log"),
-            [&fe_out.stdout[..], &fe_out.stderr[..]].concat(),
-        );
-        let fe_code = exit_code_i64(fe_out.status);
-        frontend_exit = Some(fe_code);
+        let mut vir_by_owner: Vec<(ModuleCrateOwner, PathBuf)> = Vec::new();
+        let mut combined_whole_ir = String::new();
+        let mut all_frontends_ok = true;
+        let mut all_whole_ok = true;
 
-        let vir_nonempty = fs::metadata(&vir_path).map_or(false, |m| m.len() > 0);
-        if fe_code == 0 && vir_nonempty {
+        for owner in &required_crates {
+            let target_crate_root = opts.repo_root.join(owner.lib_rs_rel());
+            let vir_path = tmp_work.join(owner.vir_filename());
+            let owner_tag = match owner {
+                ModuleCrateOwner::ElfCore => "elf-core",
+                ModuleCrateOwner::PccCore => "pcc-core",
+            };
+
+            let mut fe_cmd = Command::new(bin_dir.join("rust_verify"));
+            fe_cmd
+                .arg(&target_crate_root)
+                .args(["--crate-type=lib", "--no-verify", "--cfg", "verus_keep_ghost"])
+                .env("PATH", &child_path)
+                .env("VERMILION_HOME", &disc.installed_home)
+                .env("VERUS_VIR_EXPORT", &vir_path);
+            for (k, v) in &opts.extra_env {
+                fe_cmd.env(k, v);
+            }
+            let fe_out = fe_cmd
+                .output()
+                .map_err(|e| format!("failed to spawn rust_verify ({owner_tag}): {e}"))?;
+            let _ = fs::write(
+                tmp_work.join(format!("frontend-{owner_tag}.log")),
+                [&fe_out.stdout[..], &fe_out.stderr[..]].concat(),
+            );
+            let fe_code = exit_code_i64(fe_out.status);
+            let vir_nonempty = fs::metadata(&vir_path).map_or(false, |m| m.len() > 0);
+            if fe_code != 0 || !vir_nonempty {
+                all_frontends_ok = false;
+                if frontend_exit.is_none() || frontend_exit == Some(0) {
+                    frontend_exit = Some(if fe_code != 0 { fe_code } else { 1 });
+                }
+                continue;
+            }
+            if frontend_exit.is_none() {
+                frontend_exit = Some(0);
+            }
+            vir_by_owner.push((*owner, vir_path.clone()));
+
+            let crate_whole_ir = tmp_work.join(format!("whole-{owner_tag}.ir.sexp"));
             let mut wl_cmd = Command::new(bin_dir.join("vermilion_direct"));
             wl_cmd
                 .arg(&vir_path)
                 .arg("--out")
-                .arg(&whole_ir_path)
+                .arg(&crate_whole_ir)
                 .env("PATH", &child_path)
                 .env("VERMILION_HOME", &disc.installed_home);
             for (k, v) in &opts.extra_env {
@@ -1590,27 +1838,53 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
             }
             let wl_out = wl_cmd
                 .output()
-                .map_err(|e| format!("failed to spawn vermilion_direct (whole): {e}"))?;
+                .map_err(|e| format!("failed to spawn vermilion_direct (whole {owner_tag}): {e}"))?;
             let _ = fs::write(
-                tmp_work.join("whole-lowering.log"),
+                tmp_work.join(format!("whole-lowering-{owner_tag}.log")),
                 [&wl_out.stdout[..], &wl_out.stderr[..]].concat(),
             );
-            whole_lowering_exit = Some(exit_code_i64(wl_out.status));
+            let wl_code = exit_code_i64(wl_out.status);
+            if wl_code != 0 {
+                all_whole_ok = false;
+                if whole_lowering_exit.is_none() || whole_lowering_exit == Some(0) {
+                    whole_lowering_exit = Some(wl_code);
+                }
+            } else if whole_lowering_exit.is_none() {
+                whole_lowering_exit = Some(0);
+            }
+            if let Ok(ir_chunk) = read_text_lossy(&crate_whole_ir) {
+                combined_whole_ir.push_str(&ir_chunk);
+                if !combined_whole_ir.ends_with('\n') {
+                    combined_whole_ir.push('\n');
+                }
+            }
+        }
 
-            for module in &opts.modules {
-                let mod_dir = tmp_work.join(format!("mod_{module}"));
+        if !combined_whole_ir.is_empty() {
+            fs::write(&whole_ir_path, &combined_whole_ir)
+                .map_err(|e| format!("write {} failed: {e}", whole_ir_path.display()))?;
+        }
+
+        if all_frontends_ok && !vir_by_owner.is_empty() {
+            let _ = all_whole_ok;
+            for (module, owner) in &resolved_modules {
+                let Some((_, vir_path)) = vir_by_owner.iter().find(|(o, _)| o == owner) else {
+                    continue;
+                };
+                let stem = module_artifact_stem(module);
+                let mod_dir = tmp_work.join(format!("mod_{stem}"));
                 fs::create_dir_all(mod_dir.join("gen"))
                     .map_err(|e| format!("mkdir gen failed: {e}"))?;
                 fs::create_dir_all(mod_dir.join("work").join("generated"))
                     .map_err(|e| format!("mkdir work/generated failed: {e}"))?;
 
-                let mod_ir = mod_dir.join(format!("{module}.ir.sexp"));
+                let mod_ir = mod_dir.join(format!("{stem}.ir.sexp"));
                 let mod_chk_json = mod_dir.join("check.json");
                 let mod_chk_human = mod_dir.join("check.human");
 
                 let mut ml_cmd = Command::new(bin_dir.join("vermilion_direct"));
                 ml_cmd
-                    .arg(&vir_path)
+                    .arg(vir_path)
                     .args(["--module", module, "--out"])
                     .arg(&mod_ir)
                     .env("PATH", &child_path)
@@ -1653,14 +1927,14 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
                     mod_gen_exit = Some(exit_code_i64(gen_out.status));
                 }
 
-                let mut manifest_rel = format!("work/generated/{module}.json");
+                let mut manifest_rel = format!("work/generated/{stem}.json");
                 let work_manifest = mod_dir.join(&manifest_rel);
-                let gen_manifest = mod_dir.join("gen").join(format!("{module}.json"));
+                let gen_manifest = mod_dir.join("gen").join(format!("{stem}.json"));
                 if work_manifest.is_file() {
                     fs::copy(&work_manifest, &gen_manifest)
                         .map_err(|e| format!("copy manifest failed: {e}"))?;
                 } else if gen_manifest.is_file() {
-                    manifest_rel = format!("gen/{module}.json");
+                    manifest_rel = format!("gen/{stem}.json");
                 }
                 let manifest_path = mod_dir.join(&manifest_rel);
 
@@ -1749,7 +2023,7 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
                     "check_exit": mod_chk_exit.map_or_else(String::new, |c| c.to_string()),
                     "audit_exit": mod_audit_exit.map_or_else(String::new, |c| c.to_string()),
                 });
-                let meta_path = results_dir.join(format!("{module}.meta.json"));
+                let meta_path = results_dir.join(format!("{stem}.meta.json"));
                 fs::write(
                     &meta_path,
                     serde_json::to_string_pretty(&meta_json)
@@ -1770,10 +2044,13 @@ pub fn run_vermilion_probe(opts: &RunVermilionOptions) -> Result<Value, String> 
         budgets: Some(opts.budgets.clone()),
     };
 
+    let canonical_target_modules: Vec<String> =
+        resolved_modules.into_iter().map(|(m, _)| m).collect();
+
     Ok(build_report(
         &opts.repo_root,
         &results_dir,
-        &opts.modules,
+        &canonical_target_modules,
         &toolchain,
         frontend_exit,
         whole_lowering_exit,
@@ -1789,8 +2066,8 @@ Options:
   --vermilion-root <dir> | --vermilion-home <dir>
                                  Path to Vermilion checkout or installed home
   --allow-unpinned-vermilion     Allow non-pinned Vermilion revision (dev only)
-  --modules <m1,m2,...>          Comma-separated target module list
-  --all-modules                  Verify all 13 core modules (including pvh_pt_audit)
+  --modules <m1,m2,...>          Comma-separated target module list (default: all 44 userland Verus TCB modules)
+  --all-modules                  Verify all 45 core modules (including pvh_pt_audit)
   --rung-budget <N>              Ladder rung budget (default: $VRML_RUNG_BUDGET or 5000)
   --saturate-budget <N>          Saturate budget (default: $VRML_SATURATE_BUDGET or 160000)
   --smt-budget <N>               SMT budget (default: $VRML_SMT_BUDGET or 2000)
@@ -1986,8 +2263,10 @@ while [ $# -gt 0 ]; do
     esac
 done
 
+MODULE_KEY="$(printf '%s' "$MODULE" | sed 's/::/__/g; s/\//__/g')"
+
 read_cfg() {
-    f="${CFG_DIR}/${MODULE}.$1"
+    f="${CFG_DIR}/${MODULE_KEY}.$1"
     if [ -f "$f" ]; then
         cat "$f"
     else
@@ -2011,8 +2290,8 @@ case "$TOOL" in
         fi
         if [ "$mode" = "empty" ]; then
             printf '(module empty)\n' > "$OUT"
-        elif [ -f "${CFG_DIR}/${MODULE}.ir_text" ]; then
-            cp "${CFG_DIR}/${MODULE}.ir_text" "$OUT"
+        elif [ -f "${CFG_DIR}/${MODULE_KEY}.ir_text" ]; then
+            cp "${CFG_DIR}/${MODULE_KEY}.ir_text" "$OUT"
         else
             printf '(function (id 0))\n(function (id 1))\n' > "$OUT"
         fi
@@ -2020,14 +2299,14 @@ case "$TOOL" in
         ;;
     vrml_gen)
         mkdir -p gen
-        if [ -f "${CFG_DIR}/${MODULE}.manifest" ]; then
-            cp "${CFG_DIR}/${MODULE}.manifest" "gen/${MODULE}.json"
+        if [ -f "${CFG_DIR}/${MODULE_KEY}.manifest" ]; then
+            cp "${CFG_DIR}/${MODULE_KEY}.manifest" "gen/${MODULE_KEY}.json"
         else
             mode="$(read_cfg lower ok)"
             if [ "$mode" = "empty" ]; then
-                printf '{"obligations":[],"refused":[]}\n' > "gen/${MODULE}.json"
+                printf '{"obligations":[],"refused":[]}\n' > "gen/${MODULE_KEY}.json"
             else
-                printf '{"obligations":[{"namespace":"fn_a","name":"o1","statement_hash":"h1"},{"namespace":"fn_b","name":"o2","statement_hash":"h2"}],"refused":[]}\n' > "gen/${MODULE}.json"
+                printf '{"obligations":[{"namespace":"fn_a","name":"o1","statement_hash":"h1"},{"namespace":"fn_b","name":"o2","statement_hash":"h2"}],"refused":[]}\n' > "gen/${MODULE_KEY}.json"
             fi
         fi
         exit 0
@@ -2045,10 +2324,10 @@ case "$TOOL" in
             fi
             exit 0
         fi
-        if [ ! -f "${CFG_DIR}/${MODULE}.no_hints" ]; then
+        if [ ! -f "${CFG_DIR}/${MODULE_KEY}.no_hints" ]; then
             mkdir -p .vermilion
-            if [ -f "${CFG_DIR}/${MODULE}.hints" ]; then
-                cp "${CFG_DIR}/${MODULE}.hints" .vermilion/rung-hints.json
+            if [ -f "${CFG_DIR}/${MODULE_KEY}.hints" ]; then
+                cp "${CFG_DIR}/${MODULE_KEY}.hints" .vermilion/rung-hints.json
             else
                 printf '{"h1":"grind","h2":"omega"}\n' > .vermilion/rung-hints.json
             fi
@@ -2603,5 +2882,193 @@ esac
         assert_eq!(report["all_target_modules_fully_verified"], false);
         assert!(failures_of(&report["modules"][0])
             .contains(&"incomplete_function_coverage".to_string()));
+    }
+
+    #[test]
+    fn test_default_and_all_core_rosters_cover_all_live_repo_verus_modules() {
+        let repo_root = util::repo_root().expect("repo root");
+
+        // CSV constants must match slice constants bit-for-bit with zero duplicates.
+        assert_eq!(DEFAULT_MODULES_CSV, DEFAULT_MODULES.join(","));
+        assert_eq!(ALL_CORE_MODULES_CSV, ALL_CORE_MODULES.join(","));
+
+        let default_set: BTreeSet<&str> = DEFAULT_MODULES.iter().copied().collect();
+        let all_set: BTreeSet<&str> = ALL_CORE_MODULES.iter().copied().collect();
+        assert_eq!(
+            default_set.len(),
+            DEFAULT_MODULES.len(),
+            "duplicate module in DEFAULT_MODULES"
+        );
+        assert_eq!(
+            all_set.len(),
+            ALL_CORE_MODULES.len(),
+            "duplicate module in ALL_CORE_MODULES"
+        );
+        assert!(
+            !default_set.contains("pvh_pt_audit"),
+            "pvh_pt_audit belongs in ALL_CORE_MODULES only"
+        );
+        assert!(all_set.contains("pvh_pt_audit"));
+        let mut expected_all_from_default = default_set.clone();
+        expected_all_from_default.insert("pvh_pt_audit");
+        assert_eq!(all_set, expected_all_from_default);
+
+        // Explicitly confirm every newly added Wave-5/6 TCB module is covered.
+        for required in [
+            "meta_audit_core",
+            "vc_cert_checker_core",
+            "tcb_parsers::base_olean_stage_core",
+            "tcb_parsers::export_dag_parse_core",
+            "tcb_parsers::nssa_parser_core",
+            "tcb_parsers::release_checker_core",
+            "tcb_parsers::seccomp_cbpf_core",
+            "tcb_parsers::strict_json_core",
+            "daemon_shell_trace_core",
+            "boot_attest_core",
+            "blake3_core",
+            "pqc_lms_core",
+            "nssa_merkle_core",
+            "optb_stmt_core",
+            "receipt_admit_core",
+        ] {
+            assert!(
+                default_set.contains(required),
+                "DEFAULT_MODULES missing required userland Verus TCB module `{required}`"
+            );
+        }
+
+        // Walk live `crates/noble-pcc-elf-core/src` and `crates/noble-pcc-core/src` to enforce
+        // exact 1-to-1 roster parity against every Verus TCB module in the repository.
+        fn collect_verus_modules(src_root: &Path, prefix: &str, out: &mut BTreeSet<String>) {
+            for ent in fs::read_dir(src_root)
+                .unwrap_or_else(|e| panic!("read_dir {}: {e}", src_root.display()))
+                .flatten()
+            {
+                let path = ent.path();
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    let sub_prefix = if prefix.is_empty() {
+                        name
+                    } else {
+                        format!("{prefix}::{name}")
+                    };
+                    collect_verus_modules(&path, &sub_prefix, out);
+                } else if path.is_file()
+                    && name.ends_with(".rs")
+                    && name != "lib.rs"
+                    && name != "mod.rs"
+                {
+                    let stem = name.strip_suffix(".rs").unwrap();
+                    let mod_name = if prefix.is_empty() {
+                        stem.to_string()
+                    } else {
+                        format!("{prefix}::{stem}")
+                    };
+                    out.insert(mod_name);
+                }
+            }
+        }
+
+        let mut live_modules = BTreeSet::new();
+        collect_verus_modules(
+            &repo_root.join("crates/noble-pcc-elf-core/src"),
+            "",
+            &mut live_modules,
+        );
+        collect_verus_modules(
+            &repo_root.join("crates/noble-pcc-core/src"),
+            "",
+            &mut live_modules,
+        );
+
+        let all_owned: BTreeSet<String> = ALL_CORE_MODULES.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            all_owned, live_modules,
+            "ALL_CORE_MODULES must match the exact live Verus TCB module set across noble-pcc-elf-core and noble-pcc-core"
+        );
+
+        for m in ALL_CORE_MODULES {
+            let (canon, _owner, rel) =
+                resolve_module_source(&repo_root, m).unwrap_or_else(|e| panic!("{m}: {e}"));
+            assert_eq!(canon, *m);
+            assert!(repo_root.join(&rel).is_file(), "missing resolved source {rel}");
+        }
+    }
+
+    #[test]
+    fn test_nested_tcb_parser_and_mixed_crate_modules_verify_with_exact_membership() {
+        let fixture = FixtureRepo::new(&["boot_attest_core", "daemon_shell_trace_core"]);
+        // Add `noble-pcc-elf-core` modules including nested `tcb_parsers/*`
+        let elf_src = fixture.root.join("crates/noble-pcc-elf-core/src");
+        let parsers_dir = elf_src.join("tcb_parsers");
+        fs::create_dir_all(&parsers_dir).expect("mkdir tcb_parsers");
+        fs::write(elf_src.join("lib.rs"), "pub mod meta_audit_core;\npub mod vc_cert_checker_core;\npub mod tcb_parsers;\n").expect("write elf lib.rs");
+        fs::write(elf_src.join("meta_audit_core.rs"), "pub fn fixture() {}\n").expect("write meta_audit_core");
+        fs::write(elf_src.join("vc_cert_checker_core.rs"), "pub fn fixture() {}\n").expect("write vc_cert_checker_core");
+        fs::write(parsers_dir.join("mod.rs"), "pub mod strict_json_core;\npub mod nssa_parser_core;\n").expect("write parsers mod.rs");
+        fs::write(parsers_dir.join("strict_json_core.rs"), "pub fn fixture() {}\n").expect("write strict_json_core");
+        fs::write(parsers_dir.join("nssa_parser_core.rs"), "pub fn fixture() {}\n").expect("write nssa_parser_core");
+
+        let report = fixture.run(&[
+            "meta_audit_core",
+            "vc_cert_checker_core",
+            "tcb_parsers::strict_json_core",
+            "tcb_parsers/nssa_parser_core",
+            "boot_attest_core",
+            "daemon_shell_trace_core",
+        ]);
+        assert_eq!(report["schema"], SCHEMA_V3);
+        assert_eq!(report["status"], "fully_verified_lean4_kernel_checked");
+        assert_eq!(report["all_target_modules_fully_verified"], true);
+        assert_eq!(report["module_roster"]["complete"], true);
+        assert_eq!(report["module_roster"]["missing"], json!([]));
+        assert_eq!(report["module_roster"]["unexpected"], json!([]));
+        assert_eq!(
+            report["module_roster"]["expected"],
+            json!([
+                "meta_audit_core",
+                "vc_cert_checker_core",
+                "tcb_parsers::strict_json_core",
+                "tcb_parsers::nssa_parser_core",
+                "boot_attest_core",
+                "daemon_shell_trace_core",
+            ])
+        );
+        assert_eq!(
+            report["lean_verified_obligation_solver_provenance"]["status"],
+            "measured_no_smt_discharge"
+        );
+        assert!(report["z3_used_for_lean_verified_obligations"].is_null());
+
+        let mods = report["modules"].as_array().expect("modules array");
+        assert_eq!(mods.len(), 6);
+        let strict_json = mods
+            .iter()
+            .find(|m| m["module"] == "tcb_parsers::strict_json_core")
+            .expect("strict_json_core entry");
+        assert_eq!(
+            strict_json["module_path"],
+            "crates/noble-pcc-elf-core/src/tcb_parsers/strict_json_core.rs"
+        );
+        assert_eq!(strict_json["coverage_ok"], true);
+        let boot_attest = mods
+            .iter()
+            .find(|m| m["module"] == "boot_attest_core")
+            .expect("boot_attest_core entry");
+        assert_eq!(
+            boot_attest["module_path"],
+            "crates/noble-pcc-core/src/boot_attest_core.rs"
+        );
+        assert_eq!(boot_attest["coverage_ok"], true);
+    }
+
+    #[test]
+    fn test_invalid_module_selector_fails_closed() {
+        for bad in ["", "../escape", "tcb_parsers::", "::leading", "a::b-c", "foo/.."] {
+            assert!(
+                canonicalize_module_name(bad).is_err(),
+                "expected invalid module selector `{bad}` to fail closed"
+            );
+        }
     }
 }
