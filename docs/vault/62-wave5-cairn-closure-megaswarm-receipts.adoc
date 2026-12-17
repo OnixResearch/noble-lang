@@ -1,0 +1,49 @@
+= Wave 5 Megaswarm Receipts: `#![no_std]` CIC Driver, AArch64/RV64 Backends, PVH Net/PDDB/Attest, `.nsto` DAG Hot-Swap & Daemon Trace Cores (`2026-12-17`)
+:scope: noble
+:repo: OnixResearch/noble-lang
+:tags: noble, wave5, megaswarm, verus, lean, aarch64, riscv64, pvh, nsto, hotswap, daemon-trace, nostd-kernel, receipts
+:updated: 2026-12-17
+
+== 1. Summary
+
+Wave 5 completed all 6 parallel megaswarm tracks (`Q7`–`Q12`), closing end-to-end `#![no_std]` CIC kernel driver verification, multi-ISA AArch64 and RISC-V 64 lowering + triple-kernel Lean proofs, PVH networking/KV-slab/PDDB/attestation hardening, `.nsto` multi-module DAG linking & live zero-downtime hot-swap with refinement subtyping edges, and 4-target bare-metal container ABI + crash-safe daemon trace refinement across all 5 tools:
+
+* **`Q7` (`w5-nostd-driver-e2e`, `1904a6cb`):** Verus-verified `#![no_std]` end-to-end CIC kernel driver (`lean_kernel_ind_core::driver`, `69` verified) + fuel-monotonicity postconditions (`lean_kernel_whnf_core`, `41` verified) with 1-to-1 correspondence to `LeanExportCicSpec` & `NobleKernelFuelMonotonicity`, wired into `crates/noble-verify-core/src/lean_kernel_nostd.rs` (`binary_delta_bench`: **`1.093 ms`** median vs `44.398 ms` full replay, `40.6x` speedup, `< 5 ms` budget).
+* **`Q8` (`w5-aarch64-general-ra`, `852800bc`):** General-purpose AAPCS64 regalloc (`shared_ra/kits/aarch64.rs`, `65/65` leaf corpus kernels, `101,898` `llvm-mc 21.1.8` verified words, `0` raw byte sites), `Aarch64NativeRefine.lean` (`19` triple-kernel theorems, `nanoda 3,447` / `con-ron 3,083` / `leanchecker-paranoid`), and live **`5,300/5,300` `qemu-aarch64` `PROT_NONE` + poisoned-stack parity gate** (`mismatches=0`, `provenance=qemu_aarch64_emulated`) + `workflows/noble-aarch64-parity.ncl`.
+* **`Q9` (`w5-riscv64-lower-npkg`, `bcb7514e`):** Full LP64 RV64IM lowering (`shared_ra/kits/riscv64.rs`, `34` zero-`Raw` typed `Rv64Inst` constructors, `llvm-mc 21.1.8` `0` mismatches, **`6,200` differential execution vectors** across leaf + linked `call_sw`, `68/68` corpus kernels) + triple-kernel `Riscv64EncodingDiff.lean` (`10` thms, `nanoda 2,916` / `con-ron 2,580`) and `Riscv64LowerRefinement.lean` (`14` thms, `nanoda 3,405` / `con-ron 3,064`).
+* **`Q10` (`w5-pvh-net-pddb-attest`, `8d16afea`):** Verified `.nssa` hot paths for PVH ARP/IPv4/TCP framing (`pvh_net_frame.nssa`, `-467 B` equal-`-O2`), KV slab (`pvh_kv_slab.nssa`, `-9,389 B` total / `-2,576 B` incremental equal-`-O2`), and durable AEAD + NVMe nonce-journal PDDB (`os_pddb_nvme_journal.nssa`, torn-write power-loss recovery + 1-bit tamper & epoch-replay rejection), **`15,600` live Zen 5 `PROT_NONE` parity checks**, plus Verus-verified closed `BootAttestAuthority` typing in `boot_attest_core.rs` (`E_BOOT_ATTEST_SELF_MEASURE_NON_AUTHORITATIVE`).
+* **`Q11` (`w5-nsto-dag-hotswap`, `2b4a19ce`):** `#![no_std]` multi-module `.nsto` DAG linker (`nsto_dag_linker.rs`, 4-module diamond DAG + cycle/overflow/self-eviction refusal), Verus `wx_hotswap_core` live hot-swap + atomic rollback in `noble-execd` and `noble-embed`, and content-addressed refinement subtyping edges (`nsto_subtype_edges.rs` + `DiskSubtypeEdgeStore` in `noble-iroh-store`, `E_NSTO_SUBTYPE_VARIANCE_VIOLATION`).
+* **`Q12` (`w5-daemon-shell-trace`, `203604d2`):** Four bare-metal `#![no_std]` `staticlib` targets (`x86_64-unknown-none`, `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, `wasm32v1-none`) for `libnoble_verify_abi.a` wired into `noble_npkg_core.h`, plus Verus crash-safe effect-trace refinement core (`daemon_shell_trace_core.rs`) and crash-injection replay tests across all 5 tools (`152/152` standalone tool tests PASS).
+
+== 2. Track Receipts
+
+[cols="2,2,4"]
+|===
+| Track | Commit | Verified Receipts
+
+| `w5-nostd-driver-e2e` (`Q7`)
+| `1904a6cb`
+| `lean_kernel_ind_core::driver` (`69` Verus) + `lean_kernel_whnf_core` (`41` Verus); `noble-verify-core` `89/89` unit + `binary_delta_bench` `1.093 ms` (`40.6x`) + `nostd_driver_e2e 3/3`.
+
+| `w5-aarch64-general-ra` (`Q8`)
+| `852800bc`
+| `Aarch64NativeRefine.lean` (`19` thms, `nanoda 3,447` / `con-ron 3,083`), `aarch64_general_ra_tests 5/5` (`5,300` live `qemu-aarch64` `PROT_NONE`, `101,898` `llvm-mc` words), wired into `flake.nix`.
+
+| `w5-riscv64-lower-npkg` (`Q9`)
+| `bcb7514e`
+| `Riscv64EncodingDiff.lean` (`10` thms, `nanoda 2,916`) + `Riscv64LowerRefinement.lean` (`14` thms, `nanoda 3,405`), `riscv64_lower_npkg_tests 6/6` (`6,200` vectors, `34` `Rv64Inst`), wired into `flake.nix`.
+
+| `w5-pvh-net-pddb-attest` (`Q10`)
+| `8d16afea`
+| `pvh_net_pddb_attest 4/4` (`15,600` live Zen 5 `PROT_NONE`, equal-`-O2` reduction, stub ablation, AEAD crash recovery), Verus `BootAttestAuthority` (`boot_attest_core.rs`).
+
+| `w5-nsto-dag-hotswap` (`Q11`)
+| `2b4a19ce`
+| `noble-store-core 54/54`, `noble-embed 40/40`, `noble-execd 21/21`, `noble-iroh-store 19/19`, `check-zero-posix 7/7`, `check-tcb-hygiene 14/14`.
+
+| `w5-daemon-shell-trace` (`Q12`)
+| `203604d2`
+| `4/4` bare-metal `staticlib` targets (`x86_64`/`aarch64`/`riscv64`/`wasm32`), Verus `daemon_shell_trace_core.rs`, `152/152` tests across all 6 standalone tools, `check-zero-posix 7/7`.
+|===
+
+Upstream Friction: none

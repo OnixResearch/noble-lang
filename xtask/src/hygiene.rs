@@ -215,6 +215,7 @@ const REQUIRED_LEAN_FILES: &[&str] = &[
     "verification/gpu-lower/proofs/Aarch64NativeRefine.lean",
     "verification/gpu-lower/proofs/Riscv64EncodingDiff.lean",
     "verification/gpu-lower/proofs/Riscv64LowerRefinement.lean",
+    "verification/gpu-lower/proofs/IsaSailAslCorrespondence.lean",
 ];
 
 const ZERO_POSIX_RUST_DIRS: &[&str] = &[

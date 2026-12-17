@@ -3256,6 +3256,40 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-isa-sail-asl-correspondence = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-isa-sail-asl-correspondence";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of IsaSailAslCorrespondence and NobleLeakageContract MicroArchObserver";
+        receiptName = "lean-tk-isa-sail-asl-correspondence.log";
+        passBanner = "TRIPLE_KERNEL_ISA_SAIL_ASL_CORRESPONDENCE_PASS";
+        modules = [
+          {
+            name = "IsaSailAslCorrespondence";
+            minDecls = 3000;
+            theorems = [
+              "IsaSailAslCorrespondence.SailToNobleRiscv_step_eq"
+              "IsaSailAslCorrespondence.AslToNobleA64_step_eq"
+              "IsaSailAslCorrespondence.aslAddWithCarry_sub_flags_eq"
+              "IsaSailAslCorrespondence.RefToNobleX86_step_eq"
+              "IsaSailAslCorrespondence.isa_sail_asl_x86_all_correspondence_verified"
+              "IsaSailAslCorrespondence.neg_rv64_buggy_x0_write_refutes_correspondence"
+              "IsaSailAslCorrespondence.neg_a64_inverted_borrow_flag_refutes_correspondence"
+              "IsaSailAslCorrespondence.neg_x86_missing_32bit_zext_refutes_correspondence"
+            ];
+          }
+          {
+            name = "NobleLeakageContract";
+            minDecls = 3500;
+            theorems = [
+              "NobleLeakageContract.dit_ct_program_microarch_noninterference"
+              "NobleLeakageContract.dit_ct_composed_env_microarch_noninterference"
+              "NobleLeakageContract.neg_secret_indexed_cacheline_leaks"
+              "NobleLeakageContract.neg_secret_branch_pc_leaks"
+              "NobleLeakageContract.neg_non_dit_div_leaks"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3352,6 +3386,7 @@ ${verifyModuleCalls}
           lean-tk-aarch64-native-refine
           lean-tk-riscv64-encoding-diff
           lean-tk-riscv64-lower-refinement
+          lean-tk-isa-sail-asl-correspondence
           ;
       };
 
