@@ -1,0 +1,13 @@
+{
+  "depends_on": [
+    "default-spec-verified-release-bundles",
+    "monotonic-kernel-fuel-weakening-and-dataflow",
+    "monotonic-replay-migration-and-wx-tlb-lifecycle",
+    "rtl-wasm-and-hardware-model-correspondence"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
