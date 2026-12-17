@@ -60,29 +60,33 @@ impl LinExpr {
         }
     }
 
-    pub fn add(&self, other: &Self) -> Self {
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
         let n = self.coeffs.len().max(other.coeffs.len());
         let mut coeffs = Vec::with_capacity(n);
         for i in 0..n {
             let a = self.coeffs.get(i).copied().unwrap_or(0);
             let b = other.coeffs.get(i).copied().unwrap_or(0);
-            coeffs.push(a.saturating_add(b));
+            coeffs.push(a.checked_add(b)?);
         }
-        Self {
+        Some(Self {
             coeffs,
-            constant: self.constant.saturating_add(other.constant),
-        }
+            constant: self.constant.checked_add(other.constant)?,
+        })
     }
 
-    pub fn scale(&self, k: i64) -> Self {
-        Self {
-            coeffs: self.coeffs.iter().map(|&c| c.saturating_mul(k)).collect(),
-            constant: self.constant.saturating_mul(k),
+    pub fn checked_scale(&self, k: i64) -> Option<Self> {
+        let mut coeffs = Vec::with_capacity(self.coeffs.len());
+        for &c in &self.coeffs {
+            coeffs.push(c.checked_mul(k)?);
         }
+        Some(Self {
+            coeffs,
+            constant: self.constant.checked_mul(k)?,
+        })
     }
 
-    pub fn sub(&self, other: &Self) -> Self {
-        self.add(&other.scale(-1))
+    pub fn checked_sub(&self, other: &Self) -> Option<Self> {
+        self.checked_add(&other.checked_scale(-1)?)
     }
 
     pub fn all_zero_coeffs(&self) -> bool {
@@ -125,19 +129,38 @@ pub enum IntCutCert {
     },
 }
 
-fn lin_comb(weights: &[u64], hyps: &[LinExpr]) -> LinExpr {
+fn lin_comb(weights: &[u64], hyps: &[LinExpr]) -> Option<LinExpr> {
     let mut acc = LinExpr::zero(0);
     for (&w, h) in weights.iter().zip(hyps.iter()) {
         if w != 0 {
-            let w_i64 = i64::try_from(w).unwrap_or(i64::MAX);
-            acc = acc.add(&h.scale(w_i64));
+            let w_i64 = i64::try_from(w).ok()?;
+            let scaled = h.checked_scale(w_i64)?;
+            acc = acc.checked_add(&scaled)?;
         }
     }
-    acc
+    Some(acc)
+}
+
+fn checked_div_cut(comb: &LinExpr, k: i64) -> Option<LinExpr> {
+    if k <= 0 {
+        return None;
+    }
+    let mut coeffs = Vec::with_capacity(comb.coeffs.len());
+    for &c in &comb.coeffs {
+        coeffs.push(c.div_euclid(k));
+    }
+    let neg_const = comb.constant.checked_neg()?;
+    let constant = neg_const.div_euclid(k).checked_neg()?;
+    Some(LinExpr { coeffs, constant })
 }
 
 pub fn check_pure_farkas(hyps: &[LinExpr], target: &LinExpr, weights: &[u64]) -> bool {
-    let diff = target.sub(&lin_comb(weights, hyps));
+    let Some(comb) = lin_comb(weights, hyps) else {
+        return false;
+    };
+    let Some(diff) = target.checked_sub(&comb) else {
+        return false;
+    };
     diff.all_zero_coeffs() && diff.constant <= 0
 }
 
@@ -145,20 +168,23 @@ pub fn check_int_cut_cert(hyps: &[LinExpr], target: &LinExpr, cert: &IntCutCert)
     match cert {
         IntCutCert::Farkas { weights } => check_pure_farkas(hyps, target, weights),
         IntCutCert::FarkasFalse { weights } => {
-            let comb = lin_comb(weights, hyps);
+            let Some(comb) = lin_comb(weights, hyps) else {
+                return false;
+            };
             comb.all_zero_coeffs() && comb.constant > 0
         }
         IntCutCert::DivCut { weights, k, next } => {
             if *k <= 0 {
                 return false;
             }
-            let comb = lin_comb(weights, hyps);
+            let Some(comb) = lin_comb(weights, hyps) else {
+                return false;
+            };
             if !comb.all_divisible_coeffs(*k) {
                 return false;
             }
-            let cut = LinExpr {
-                coeffs: comb.coeffs.iter().map(|&c| c.div_euclid(*k)).collect(),
-                constant: -((-comb.constant).div_euclid(*k)),
+            let Some(cut) = checked_div_cut(&comb, *k) else {
+                return false;
             };
             let mut ext = hyps.to_vec();
             ext.push(cut);
@@ -168,9 +194,15 @@ pub fn check_int_cut_cert(hyps: &[LinExpr], target: &LinExpr, cert: &IntCutCert)
             weights_lo,
             weights_hi,
         } => {
-            let c1 = lin_comb(weights_lo, hyps);
-            let c2 = lin_comb(weights_hi, hyps);
-            let sum = c1.add(&c2);
+            let Some(c1) = lin_comb(weights_lo, hyps) else {
+                return false;
+            };
+            let Some(c2) = lin_comb(weights_hi, hyps) else {
+                return false;
+            };
+            let Some(sum) = c1.checked_add(&c2) else {
+                return false;
+            };
             sum.all_zero_coeffs()
                 && sum.constant == 0
                 && c1.all_divisible_coeffs(2)
@@ -182,8 +214,16 @@ pub fn check_int_cut_cert(hyps: &[LinExpr], target: &LinExpr, cert: &IntCutCert)
             le_branch,
             ge_branch,
         } => {
-            let le_hyp = expr.sub(&LinExpr::constant(*k, expr.coeffs.len()));
-            let ge_hyp = LinExpr::constant(k.saturating_add(1), expr.coeffs.len()).sub(expr);
+            let Some(le_hyp) = expr.checked_sub(&LinExpr::constant(*k, expr.coeffs.len())) else {
+                return false;
+            };
+            let Some(k_plus_1) = k.checked_add(1) else {
+                return false;
+            };
+            let Some(ge_hyp) = LinExpr::constant(k_plus_1, expr.coeffs.len()).checked_sub(expr)
+            else {
+                return false;
+            };
             let mut ext_le = hyps.to_vec();
             ext_le.push(le_hyp);
             let mut ext_ge = hyps.to_vec();
@@ -301,9 +341,8 @@ pub fn synthesize_int_cut_cert(
     for (i, h) in hyps.iter().enumerate() {
         let g = h.coeffs.iter().copied().fold(0i64, gcd_i64);
         if g > 1 {
-            let cut = LinExpr {
-                coeffs: h.coeffs.iter().map(|&c| c.div_euclid(g)).collect(),
-                constant: -((-h.constant).div_euclid(g)),
+            let Some(cut) = checked_div_cut(h, g) else {
+                continue;
             };
             let mut ext = hyps.to_vec();
             ext.push(cut);

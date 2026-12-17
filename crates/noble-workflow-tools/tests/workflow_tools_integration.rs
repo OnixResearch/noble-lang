@@ -370,6 +370,92 @@ fn bad(pkt: xdp_md) -> xdp_verdict {
 }
 
 #[test]
+fn hints_check_int_cut_cert_rejects_overflow_counterexamples() {
+    // Saturating arithmetic previously turned target - 2*MAX into 0 and accepted this.
+    let hyps = vec![LinExpr {
+        coeffs: vec![i64::MAX],
+        constant: 0,
+    }];
+    let target = LinExpr {
+        coeffs: vec![i64::MAX],
+        constant: 0,
+    };
+    assert!(!check_int_cut_cert(
+        &hyps,
+        &target,
+        &IntCutCert::Farkas { weights: vec![2] }
+    ));
+
+    // Weights that do not fit i64 must be rejected, not clamped to i64::MAX.
+    let zero_hyps = vec![LinExpr {
+        coeffs: vec![1],
+        constant: 0,
+    }];
+    assert!(!check_int_cut_cert(
+        &zero_hyps,
+        &LinExpr {
+            coeffs: vec![0],
+            constant: -1,
+        },
+        &IntCutCert::FarkasFalse {
+            weights: vec![u64::MAX]
+        }
+    ));
+
+    // checked DivCut must reject i64::MIN constant negation rather than panic.
+    let min_hyps = vec![LinExpr {
+        coeffs: vec![2],
+        constant: i64::MIN,
+    }];
+    let false_target = LinExpr {
+        coeffs: vec![0],
+        constant: -1,
+    };
+    assert!(!check_int_cut_cert(
+        &min_hyps,
+        &false_target,
+        &IntCutCert::DivCut {
+            weights: vec![1],
+            k: 1,
+            next: Box::new(IntCutCert::Farkas { weights: vec![0, 0] }),
+        }
+    ));
+
+    // CaseSplit k = i64::MAX must reject k + 1 overflow rather than saturate.
+    assert!(!check_int_cut_cert(
+        &[LinExpr {
+            coeffs: vec![0],
+            constant: -1,
+        }],
+        &false_target,
+        &IntCutCert::CaseSplit {
+            expr: LinExpr {
+                coeffs: vec![1],
+                constant: 0,
+            },
+            k: i64::MAX,
+            le_branch: Box::new(IntCutCert::Farkas { weights: vec![0] }),
+            ge_branch: Box::new(IntCutCert::Farkas { weights: vec![0] }),
+        }
+    ));
+
+    // A valid non-overflowing certificate still passes.
+    let small_h = vec![LinExpr {
+        coeffs: vec![2],
+        constant: -1,
+    }];
+    let small_t = LinExpr {
+        coeffs: vec![4],
+        constant: -2,
+    };
+    assert!(check_int_cut_cert(
+        &small_h,
+        &small_t,
+        &IntCutCert::Farkas { weights: vec![2] }
+    ));
+}
+
+#[test]
 fn specialize_hints_and_ship_pq_lms_fail_closed() {
     // 1. Specialize
     let p1 = policy_v1();

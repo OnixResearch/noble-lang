@@ -327,17 +327,24 @@ pub fn parse_lean_diagnostics(output: &str, catalog: &[CombinatorEntry]) -> Vec<
     diags
 }
 
-fn list_files_with_ext(dir: &Path, ext: &str) -> Vec<PathBuf> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut files: Vec<PathBuf> = entries
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some(ext))
-        .collect();
+fn list_files_with_ext(dir: &Path, ext: &str) -> Result<Vec<PathBuf>, String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("proof-oracle: cannot read directory {}: {e}", dir.display()))?;
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "proof-oracle: failed iterating directory {}: {e}",
+                dir.display()
+            )
+        })?;
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some(ext) {
+            files.push(path);
+        }
+    }
     files.sort();
-    files
+    Ok(files)
 }
 
 pub fn run_scan(root: &Path, max_candidates: usize) -> Result<Value, String> {
@@ -349,7 +356,14 @@ pub fn run_scan(root: &Path, max_candidates: usize) -> Result<Value, String> {
 
     let mut verus_reports = Vec::new();
     for d in &verus_dirs {
-        for abs in list_files_with_ext(d, "rs") {
+        let files = list_files_with_ext(d, "rs")?;
+        if files.is_empty() {
+            return Err(format!(
+                "proof-oracle: expected Verus Rust sources in {}, found none",
+                d.display()
+            ));
+        }
+        for abs in files {
             let rel = abs
                 .strip_prefix(root)
                 .unwrap_or(&abs)
@@ -362,7 +376,14 @@ pub fn run_scan(root: &Path, max_candidates: usize) -> Result<Value, String> {
     }
 
     let mut lean_reports = Vec::new();
-    for abs in list_files_with_ext(&lean_dir, "lean") {
+    let lean_files = list_files_with_ext(&lean_dir, "lean")?;
+    if lean_files.is_empty() {
+        return Err(format!(
+            "proof-oracle: expected Lean proof sources in {}, found none",
+            lean_dir.display()
+        ));
+    }
+    for abs in lean_files {
         let rel = abs
             .strip_prefix(root)
             .unwrap_or(&abs)
@@ -564,7 +585,13 @@ pub fn run_proof_oracle_cli(args: &[String]) -> Result<(), String> {
             Ok(())
         }
         "mine" => {
-            let files = list_files_with_ext(&proof_dir, "lean");
+            let files = list_files_with_ext(&proof_dir, "lean")?;
+            if files.is_empty() {
+                return Err(format!(
+                    "proof-oracle mine: no Lean proof files in {}",
+                    proof_dir.display()
+                ));
+            }
             let mut total_lemmas = 0usize;
             let mut by_module: BTreeMap<String, usize> = BTreeMap::new();
             for f in &files {
@@ -572,7 +599,8 @@ pub fn run_proof_oracle_cli(args: &[String]) -> Result<(), String> {
                     .file_stem()
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let src = fs::read_to_string(f).unwrap_or_default();
+                let src = fs::read_to_string(f)
+                    .map_err(|e| format!("proof-oracle mine: cannot read {}: {e}", f.display()))?;
                 let entries = index_combinators_from_source(&src, &mod_name);
                 total_lemmas += entries.len();
                 by_module.insert(mod_name, entries.len());
