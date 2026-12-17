@@ -159,11 +159,17 @@ fn print_usage() {
            delta <encode|verify> [args...]\n\
                Encode Lean 4.35 exports into deterministic NLD1 binary Merkle-deltas or replay\n\
                them via the embedded #![no_std] CIC kernel (execution_admitted=false).\n\
+           view <FILE.nssa> [--style rust|c|nssa-annotated] [--json]\n\
+               Strictly read-only, untrusted human syntax projection over canonical .nssa.\n\
+           inspect <PATH(.nssa | .npkg | .nsto | dossier.json | .noble-cache)> [--json]\n\
+               Read-only 4-layer identity and container/cache inspection (admitted=false).\n\
+           run <ARTIFACT.npkg> [args...]\n\
+               Fail-closed spec_verified admission and zero-unsafe W^X RX sealing.\n\
          \n\
-         Sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
-           build [args...]          -> noble-lower [args...]\n\
-           verify [pcc] [args...]   -> noble-witness-check [args...] (or noble-pcc when prefixed with `pcc`)\n\
-           pack [args...]           -> noble-pack [args...]\n\
+         Unified workflow & sibling-binary dispatchers (strict Command::new forwarding, never sh -c):\n\
+           build [args...]          -> unified 4-layer cached build (or noble-lower passthrough)\n\
+           verify [pcc] [args...]   -> fail-closed spec_verified verifier (or noble-witness-check/noble-pcc)\n\
+           pack [args...]           -> unified .npkg/.nsto packager (or noble-pack passthrough)\n\
            store [args...]          -> noble-iroh-store [args...]\n\
            tcb-footprint [args...]  -> noble-ci-gates tcb-footprint-report [args...]\n\
          \n\
@@ -171,6 +177,70 @@ fn print_usage() {
            --bin-dir <DIR>          Explicit directory to resolve sibling binaries (fail-closed if absent).\n\
            -h, --help, help         Show this usage text."
     );
+}
+
+fn map_workflow_err(err: noble_tools::workflow_cli::WorkflowError) -> CliError {
+    CliError {
+        code: err.code,
+        message: err.message,
+        exit_code: err.exit_code,
+    }
+}
+
+fn map_view_err(err: noble_tools::view::ViewError) -> CliError {
+    let exit_code = if err.code == noble_tools::view::E_NVIEW_USAGE
+        || err.code == noble_tools::view::E_NVIEW_INVALID_STYLE
+    {
+        2
+    } else {
+        1
+    };
+    CliError {
+        code: err.code,
+        message: err.message,
+        exit_code,
+    }
+}
+
+fn should_passthrough_build(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
+    if explicit_bin_dir.is_some() && matches!(rest.first().map(String::as_str), Some("--help") | Some("-h")) {
+        return true;
+    }
+    matches!(
+        rest.first().map(String::as_str),
+        Some(
+            "compile-store-world"
+                | "compile-store-world-regalloc"
+                | "build-unikernel"
+                | "lower-nssa"
+                | "lower-store-world"
+        )
+    )
+}
+
+fn should_passthrough_verify(rest: &[String]) -> bool {
+    matches!(
+        rest.first().map(String::as_str),
+        Some(
+            "pcc"
+                | "--pcc"
+                | "verify-npkg"
+                | "verify-receipt"
+                | "verify-option-b-export"
+                | "verify-lms-manifest"
+                | "verify-package-so"
+        )
+    )
+}
+
+fn should_passthrough_pack(explicit_bin_dir: Option<&Path>, rest: &[String]) -> bool {
+    if explicit_bin_dir.is_some() && matches!(rest.first().map(String::as_str), Some("--help") | Some("-h")) {
+        return true;
+    }
+    matches!(
+        rest.first().map(String::as_str),
+        Some("pack-so" | "pack-fat" | "pack-elf" | "sign")
+    )
 }
 
 fn main() -> ExitCode {
@@ -250,9 +320,46 @@ fn run_main(raw_args: &[String]) -> Result<u8, CliError> {
             cmd_delta(rest)?;
             Ok(0)
         }
-        "build" => cmd_dispatch(SiblingBinary::NobleLower, &[], explicit_bin_dir.as_deref(), rest),
-        "verify" => cmd_dispatch_verify(explicit_bin_dir.as_deref(), rest),
-        "pack" => cmd_dispatch(SiblingBinary::NoblePack, &[], explicit_bin_dir.as_deref(), rest),
+        "view" => {
+            noble_tools::view::run_view_cli(rest).map_err(map_view_err)?;
+            Ok(0)
+        }
+        "inspect" => {
+            noble_tools::workflow_cli::cmd_workflow_inspect(rest).map_err(map_workflow_err)?;
+            Ok(0)
+        }
+        "run" => {
+            noble_tools::workflow_cli::cmd_workflow_run(rest, explicit_bin_dir.as_deref())
+                .map_err(map_workflow_err)?;
+            Ok(0)
+        }
+        "build" => {
+            if should_passthrough_build(explicit_bin_dir.as_deref(), rest) {
+                cmd_dispatch(SiblingBinary::NobleLower, &[], explicit_bin_dir.as_deref(), rest)
+            } else {
+                noble_tools::workflow_cli::cmd_workflow_build(rest, explicit_bin_dir.as_deref())
+                    .map_err(map_workflow_err)?;
+                Ok(0)
+            }
+        }
+        "verify" => {
+            if should_passthrough_verify(rest) {
+                cmd_dispatch_verify(explicit_bin_dir.as_deref(), rest)
+            } else {
+                noble_tools::workflow_cli::cmd_workflow_verify(rest, explicit_bin_dir.as_deref())
+                    .map_err(map_workflow_err)?;
+                Ok(0)
+            }
+        }
+        "pack" => {
+            if should_passthrough_pack(explicit_bin_dir.as_deref(), rest) {
+                cmd_dispatch(SiblingBinary::NoblePack, &[], explicit_bin_dir.as_deref(), rest)
+            } else {
+                noble_tools::workflow_cli::cmd_workflow_pack(rest, explicit_bin_dir.as_deref())
+                    .map_err(map_workflow_err)?;
+                Ok(0)
+            }
+        }
         "store" => cmd_dispatch(
             SiblingBinary::NobleIrohStore,
             &[],

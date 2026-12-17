@@ -17,4 +17,6 @@ pub mod linkset;
 pub mod lms_signer;
 pub mod mcp_server;
 pub mod release_bundle;
+pub mod view;
 pub mod wasm_uleb_check;
+pub mod workflow_cli;

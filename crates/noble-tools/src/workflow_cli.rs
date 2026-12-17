@@ -1,0 +1,2665 @@
+#![forbid(unsafe_code)]
+//! Unified `noble` CLI Verified Workflow Coordinator & 4-Layer Content-Addressed `.noble-cache/`.
+//!
+//! Requirements covered:
+//! - `r[NCLI-UX-01]`: Cohesive `build`, `verify`, `pack`, `run`, `inspect`, and `view` subcommands
+//!   with deterministic JSON/human output and zero-config workspace discovery.
+//! - `r[NCLI-CACHE-01]`: Content-addressed `.noble-cache/` keyed by 4-layer identity + verifier
+//!   closure `(spec_id, contract_id, abi_id, artifact_blake3, verifier_closure_sha256)`, wired to
+//!   Verus-verified `text_early_cutoff`, 4-layer semantic early cutoff, and monotone
+//!   `caller_admitted_under_tighter_callee`, with 1-bit disk tamper detection.
+//! - `r[NCLI-DEFAULT-01]`: Default fail-closed `spec_verified` admission in `verify` and `run`,
+//!   refusing `authenticated_unreplayed`, `compilation_verified`-only, or unverified artifacts with
+//!   `E_NCLI_UNVERIFIED_EXEC_FORBIDDEN` before any RX page mapping.
+//!
+//! Trust Boundary:
+//! - Untrusted UX coordinator ONLY: NEVER mints `ReleaseReceipt`s and NEVER synthesizes
+//!   `independent_kernel_verified: true`. All structural `.npkg`, `.nsto`, `NLD1`, and W^X checks
+//!   delegate strictly to `noble-verify-core` (`NoStdLeanKernel`, `verify_npkg_structural_bytes`,
+//!   `decode_binary_delta_export`, `evaluate_floating_npkg_cutoff_from_bytes`,
+//!   `SimulatedWxMemoryPort`) or consumer-owned sibling binaries (`noble-pcc` /
+//!   `noble-witness-check`).
+
+use std::fmt;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use noble_verify_core::binary_delta_export::{
+    decode_binary_delta_export, MAX_DELTA_WIRE_BYTES, NLD1_SCHEMA_ID,
+};
+use noble_verify_core::lean_kernel_nostd::{
+    BaseCheckpointRoots, DeltaVerifyPolicy, KernelCheckLimits,
+};
+use noble_verify_core::npkg_core::{
+    verify_npkg_structural_bytes, NpkgContainerFormat, NpkgElfKind, NPKG_MAX_FILE_BYTES,
+};
+use noble_verify_core::ports::{
+    ExecMemoryPort, NoStdLeanKernel, SimulatedWxMemoryPort, WxPageState, NOSTD_LEAN_KERNEL_ID,
+};
+use noble_verify_core::pqc_lms::encode_hex;
+use noble_verify_core::recipe::{
+    evaluate_semantic_early_cutoff, validate_blake3_hex64, verify_caller_import_compatibility,
+    RecipeLayerIdentity, SemanticCutoffDecision,
+};
+use noble_verify_core::store_linked::parse_and_verify_nsto;
+use noble_verify_core::{
+    evaluate_floating_npkg_cutoff_from_bytes, FloatingNpkgEarlyCutoff,
+};
+use serde_json::{json, Value};
+
+use crate::view::{parse_nssa_for_view, run_view_cli, ParsedNssaViewModel};
+
+/// Fail-closed denial code when an artifact lacks `spec_verified` admission in `verify` / `run`.
+pub const E_NCLI_UNVERIFIED_EXEC_FORBIDDEN: &str = "E_NCLI_UNVERIFIED_EXEC_FORBIDDEN";
+/// Fail-closed denial code when any cached `.noble-cache/` file fails digest or structural re-verification.
+pub const E_NCLI_CACHE_TAMPERED: &str = "E_NCLI_CACHE_TAMPERED";
+/// Fail-closed denial code when canonical `.nssa` input is malformed (e.g. rendered Rust/C view).
+pub const E_NCLI_INVALID_NSSA: &str = "E_NCLI_INVALID_NSSA";
+/// Fail-closed denial code when `.npkg` / `.nsto` / `.nld1` / evidence artifact is malformed.
+pub const E_NCLI_INVALID_ARTIFACT: &str = "E_NCLI_INVALID_ARTIFACT";
+/// Fail-closed denial code when a spec dossier JSON fails validation.
+pub const E_NCLI_INVALID_DOSSIER: &str = "E_NCLI_INVALID_DOSSIER";
+/// Fail-closed denial code for invalid CLI usage or missing required arguments.
+pub const E_NCLI_USAGE: &str = "E_NCLI_USAGE";
+/// Fail-closed denial code for filesystem or bounded-read I/O errors.
+pub const E_NCLI_IO: &str = "E_NCLI_IO";
+
+/// Domain separator for 5-tuple `.noble-cache/` keys.
+pub const CACHE_KEY_DOMAIN_V1: &str = "noble-cache-key/v1";
+/// Domain separator for canonical `.noble-cache/` entry self-digest.
+pub const CACHE_ENTRY_DIGEST_DOMAIN_V1: &str = "noble-cache-entry-digest/v1";
+/// Schema identifier for `.noble-cache/entries/<key>/entry.json`.
+pub const CACHE_ENTRY_SCHEMA_V1: &str = "noble-cache-entry/v1";
+/// Domain separator for default verifier closure pin over embedded `NoStdLeanKernel`.
+pub const VERIFIER_CLOSURE_PIN_DOMAIN_V1: &str = "noble-verifier-closure-pin/v1";
+
+const MAX_JSON_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_NSSA_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_NDJSON_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+const WORKFLOW_KERNEL_LIMITS: KernelCheckLimits = KernelCheckLimits {
+    max_steps: 20_000_000,
+    max_depth: 512,
+    max_expr_nodes: 1_000_000,
+    max_decls: 100_000,
+};
+
+/// Closed output format selector (replaces raw booleans).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkflowOutputFormat {
+    Text,
+    Json,
+}
+
+/// Closed verification depth classification for workflow admission checks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerificationDepth {
+    /// Behavioral `spec_id` equality + consumer proof replay verified.
+    SpecVerified,
+    /// Compiler lowering/refinement verified only (lacks behavioral `spec_id` proof).
+    CompilationVerified,
+    /// Signature/hash authenticated on disk only (proof not replayed).
+    AuthenticatedUnreplayed,
+    /// Unverified or missing evidence.
+    Unverified,
+}
+
+impl VerificationDepth {
+    pub fn parse_strict(raw: &str) -> Result<Self, WorkflowError> {
+        match raw {
+            "spec_verified" => Ok(Self::SpecVerified),
+            "compilation_verified" => Ok(Self::CompilationVerified),
+            "authenticated_unreplayed" => Ok(Self::AuthenticatedUnreplayed),
+            "unverified" => Ok(Self::Unverified),
+            other => Err(WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!("unrecognized verification_depth `{other}`"),
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SpecVerified => "spec_verified",
+            Self::CompilationVerified => "compilation_verified",
+            Self::AuthenticatedUnreplayed => "authenticated_unreplayed",
+            Self::Unverified => "unverified",
+        }
+    }
+}
+
+/// Closed diagnostic override policy for `noble verify` / `noble run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DiagnosticOverride {
+    /// Default strict policy: requires `spec_verified` + consumer proof replay.
+    StrictDefault,
+    /// Diagnostic inspection flag `--allow-unreplayed-auth-only` (emits `admitted: false`).
+    AllowUnreplayedAuthOnly,
+    /// Diagnostic inspection flag `--allow-compilation-verified-only` (emits `admitted: false`).
+    AllowCompilationVerifiedOnly,
+}
+
+impl DiagnosticOverride {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StrictDefault => "strict_default",
+            Self::AllowUnreplayedAuthOnly => "allow_unreplayed_auth_only",
+            Self::AllowCompilationVerifiedOnly => "allow_compilation_verified_only",
+        }
+    }
+}
+
+/// Closed execution override selector for `noble run`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecDiagnosticMode {
+    NormalVerifiedOnly,
+    UnsafeDiagnosticExec,
+}
+
+/// Closed early-cutoff outcome combining 4-layer semantic cutoff, Verus `text_early_cutoff`,
+/// and monotone `caller_admitted_under_tighter_callee`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EarlyCutoffVerdict {
+    ExactCacheHit {
+        cache_key: String,
+    },
+    TextEarlyCutoffReuse {
+        prior_cache_key: String,
+        text_manifest_digest: String,
+        reason: String,
+    },
+    CallerAdmittedTighterCallee {
+        prior_cache_key: String,
+        contract_id: String,
+        old_stack_bytes: u64,
+        new_stack_bytes: u64,
+        reason: String,
+    },
+    FullReverifyRequired {
+        reason: String,
+    },
+}
+
+impl EarlyCutoffVerdict {
+    pub const fn tag(&self) -> &'static str {
+        match self {
+            Self::ExactCacheHit { cache_key: _ } => "exact_cache_hit",
+            Self::TextEarlyCutoffReuse {
+                prior_cache_key: _,
+                text_manifest_digest: _,
+                reason: _,
+            } => "text_early_cutoff_reuse",
+            Self::CallerAdmittedTighterCallee {
+                prior_cache_key: _,
+                contract_id: _,
+                old_stack_bytes: _,
+                new_stack_bytes: _,
+                reason: _,
+            } => "caller_admitted_under_tighter_callee",
+            Self::FullReverifyRequired { reason: _ } => "full_reverify_required",
+        }
+    }
+}
+
+/// Structured fail-closed CLI workflow error.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkflowError {
+    pub code: &'static str,
+    pub message: String,
+    pub exit_code: u8,
+}
+
+impl WorkflowError {
+    pub fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: E_NCLI_USAGE,
+            message: message.into(),
+            exit_code: 2,
+        }
+    }
+
+    pub fn fail(code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+            exit_code: 1,
+        }
+    }
+}
+
+impl fmt::Display for WorkflowError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "[{}] {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for WorkflowError {}
+
+/// Validated 4-layer BLAKE3 identity + verifier closure pin used as the `.noble-cache/` key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FourLayerCacheIdentity {
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub artifact_blake3: String,
+    pub verifier_closure_sha256: String,
+}
+
+impl FourLayerCacheIdentity {
+    pub fn validate(&self) -> Result<(), WorkflowError> {
+        let Self {
+            spec_id,
+            contract_id,
+            abi_id,
+            artifact_blake3,
+            verifier_closure_sha256,
+        } = self;
+        validate_blake3_hex64(spec_id, "spec_id")
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+        validate_blake3_hex64(contract_id, "contract_id")
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+        validate_blake3_hex64(abi_id, "abi_id")
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+        validate_blake3_hex64(artifact_blake3, "artifact_blake3")
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+        validate_blake3_hex64(verifier_closure_sha256, "verifier_closure_sha256")
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+        Ok(())
+    }
+
+    /// Deterministically computes the content-addressed `.noble-cache/` key over all 5 layers.
+    pub fn compute_cache_key(&self) -> Result<CacheKey, WorkflowError> {
+        self.validate()?;
+        let Self {
+            spec_id,
+            contract_id,
+            abi_id,
+            artifact_blake3,
+            verifier_closure_sha256,
+        } = self;
+        let mut h = blake3::Hasher::new();
+        h.update(CACHE_KEY_DOMAIN_V1.as_bytes());
+        h.update(&[0u8]);
+        h.update(spec_id.as_bytes());
+        h.update(&[0u8]);
+        h.update(contract_id.as_bytes());
+        h.update(&[0u8]);
+        h.update(abi_id.as_bytes());
+        h.update(&[0u8]);
+        h.update(artifact_blake3.as_bytes());
+        h.update(&[0u8]);
+        h.update(verifier_closure_sha256.as_bytes());
+        Ok(CacheKey(encode_hex(h.finalize().as_bytes())))
+    }
+}
+
+/// Private-constructor validated 64-hex `.noble-cache/` key newtype.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CacheKey(String);
+
+impl CacheKey {
+    pub fn parse(raw: &str) -> Result<Self, WorkflowError> {
+        validate_blake3_hex64(raw, "cache_key")
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        Ok(Self(raw.to_string()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Stored metadata for one content-addressed `.noble-cache/` entry.
+///
+/// Intentionally derives ZERO `Deserialize` traits (strict manual JSON parsing + self-digest check).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CacheEntryRecord {
+    pub cache_key: CacheKey,
+    pub identity: FourLayerCacheIdentity,
+    pub ssa_blake3: String,
+    pub fn_name: String,
+    pub verification_depth: VerificationDepth,
+    pub proof_replayed: bool,
+    pub npkg_blake3: Option<String>,
+    pub nld1_blake3: Option<String>,
+    pub text_blake3: String,
+    pub manifest_spec_blake3: String,
+    pub stack_bound_bytes: u64,
+    pub entry_digest_blake3: String,
+}
+
+impl CacheEntryRecord {
+    fn compute_entry_digest(&self) -> String {
+        let Self {
+            cache_key,
+            identity:
+                FourLayerCacheIdentity {
+                    spec_id,
+                    contract_id,
+                    abi_id,
+                    artifact_blake3,
+                    verifier_closure_sha256,
+                },
+            ssa_blake3,
+            fn_name,
+            verification_depth,
+            proof_replayed,
+            npkg_blake3,
+            nld1_blake3,
+            text_blake3,
+            manifest_spec_blake3,
+            stack_bound_bytes,
+            entry_digest_blake3: _,
+        } = self;
+        let mut h = blake3::Hasher::new();
+        h.update(CACHE_ENTRY_DIGEST_DOMAIN_V1.as_bytes());
+        h.update(&[0u8]);
+        h.update(CACHE_ENTRY_SCHEMA_V1.as_bytes());
+        h.update(&[0u8]);
+        h.update(cache_key.as_str().as_bytes());
+        h.update(&[0u8]);
+        h.update(spec_id.as_bytes());
+        h.update(&[0u8]);
+        h.update(contract_id.as_bytes());
+        h.update(&[0u8]);
+        h.update(abi_id.as_bytes());
+        h.update(&[0u8]);
+        h.update(artifact_blake3.as_bytes());
+        h.update(&[0u8]);
+        h.update(verifier_closure_sha256.as_bytes());
+        h.update(&[0u8]);
+        h.update(ssa_blake3.as_bytes());
+        h.update(&[0u8]);
+        h.update(fn_name.as_bytes());
+        h.update(&[0u8]);
+        h.update(verification_depth.as_str().as_bytes());
+        h.update(&[0u8]);
+        h.update(if *proof_replayed { b"1" } else { b"0" });
+        h.update(&[0u8]);
+        h.update(npkg_blake3.as_deref().unwrap_or("none").as_bytes());
+        h.update(&[0u8]);
+        h.update(nld1_blake3.as_deref().unwrap_or("none").as_bytes());
+        h.update(&[0u8]);
+        h.update(text_blake3.as_bytes());
+        h.update(&[0u8]);
+        h.update(manifest_spec_blake3.as_bytes());
+        h.update(&[0u8]);
+        h.update(&stack_bound_bytes.to_le_bytes());
+        encode_hex(h.finalize().as_bytes())
+    }
+
+    pub fn to_json_value(&self) -> Value {
+        let Self {
+            cache_key,
+            identity:
+                FourLayerCacheIdentity {
+                    spec_id,
+                    contract_id,
+                    abi_id,
+                    artifact_blake3,
+                    verifier_closure_sha256,
+                },
+            ssa_blake3,
+            fn_name,
+            verification_depth,
+            proof_replayed,
+            npkg_blake3,
+            nld1_blake3,
+            text_blake3,
+            manifest_spec_blake3,
+            stack_bound_bytes,
+            entry_digest_blake3,
+        } = self;
+        json!({
+            "schema": CACHE_ENTRY_SCHEMA_V1,
+            "cache_key": cache_key.as_str(),
+            "spec_id": spec_id,
+            "contract_id": contract_id,
+            "abi_id": abi_id,
+            "artifact_blake3": artifact_blake3,
+            "verifier_closure_sha256": verifier_closure_sha256,
+            "ssa_blake3": ssa_blake3,
+            "fn_name": fn_name,
+            "verification_depth": verification_depth.as_str(),
+            "proof_replayed": proof_replayed,
+            "npkg_blake3": npkg_blake3,
+            "nld1_blake3": nld1_blake3,
+            "text_blake3": text_blake3,
+            "manifest_spec_blake3": manifest_spec_blake3,
+            "stack_bound_bytes": stack_bound_bytes,
+            "entry_digest_blake3": entry_digest_blake3,
+        })
+    }
+
+    fn from_strict_json_bytes(raw: &[u8]) -> Result<Self, WorkflowError> {
+        let val: Value = serde_json::from_slice(raw).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!("corrupt cache entry JSON: {e}"),
+            )
+        })?;
+        let obj = val.as_object().ok_or_else(|| {
+            WorkflowError::fail(E_NCLI_CACHE_TAMPERED, "cache entry must be a JSON object")
+        })?;
+        let schema = require_json_str(obj, "schema", E_NCLI_CACHE_TAMPERED)?;
+        if schema != CACHE_ENTRY_SCHEMA_V1 {
+            return Err(WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!("unsupported cache entry schema `{schema}`"),
+            ));
+        }
+        let cache_key = CacheKey::parse(require_json_str(obj, "cache_key", E_NCLI_CACHE_TAMPERED)?)?;
+        let identity = FourLayerCacheIdentity {
+            spec_id: require_json_str(obj, "spec_id", E_NCLI_CACHE_TAMPERED)?.to_string(),
+            contract_id: require_json_str(obj, "contract_id", E_NCLI_CACHE_TAMPERED)?.to_string(),
+            abi_id: require_json_str(obj, "abi_id", E_NCLI_CACHE_TAMPERED)?.to_string(),
+            artifact_blake3: require_json_str(obj, "artifact_blake3", E_NCLI_CACHE_TAMPERED)?
+                .to_string(),
+            verifier_closure_sha256: require_json_str(
+                obj,
+                "verifier_closure_sha256",
+                E_NCLI_CACHE_TAMPERED,
+            )?
+            .to_string(),
+        };
+        let recomputed_key = identity.compute_cache_key()?;
+        if recomputed_key != cache_key {
+            return Err(WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!(
+                    "cache_key `{}` disagrees with recomputed 4-layer identity key `{}`",
+                    cache_key.as_str(),
+                    recomputed_key.as_str()
+                ),
+            ));
+        }
+        let ssa_blake3 = require_json_str(obj, "ssa_blake3", E_NCLI_CACHE_TAMPERED)?.to_string();
+        validate_blake3_hex64(&ssa_blake3, "ssa_blake3")
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let fn_name = require_json_str(obj, "fn_name", E_NCLI_CACHE_TAMPERED)?.to_string();
+        let verification_depth = VerificationDepth::parse_strict(require_json_str(
+            obj,
+            "verification_depth",
+            E_NCLI_CACHE_TAMPERED,
+        )?)
+        .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let proof_replayed = obj
+            .get("proof_replayed")
+            .and_then(Value::as_bool)
+            .ok_or_else(|| {
+                WorkflowError::fail(E_NCLI_CACHE_TAMPERED, "missing boolean `proof_replayed`")
+            })?;
+        let npkg_blake3 = optional_json_hex64(obj, "npkg_blake3", E_NCLI_CACHE_TAMPERED)?;
+        let nld1_blake3 = optional_json_hex64(obj, "nld1_blake3", E_NCLI_CACHE_TAMPERED)?;
+        let text_blake3 = require_json_str(obj, "text_blake3", E_NCLI_CACHE_TAMPERED)?.to_string();
+        validate_blake3_hex64(&text_blake3, "text_blake3")
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let manifest_spec_blake3 =
+            require_json_str(obj, "manifest_spec_blake3", E_NCLI_CACHE_TAMPERED)?.to_string();
+        validate_blake3_hex64(&manifest_spec_blake3, "manifest_spec_blake3")
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let stack_bound_bytes = obj
+            .get("stack_bound_bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| {
+                WorkflowError::fail(E_NCLI_CACHE_TAMPERED, "missing integer `stack_bound_bytes`")
+            })?;
+        let entry_digest_blake3 =
+            require_json_str(obj, "entry_digest_blake3", E_NCLI_CACHE_TAMPERED)?.to_string();
+        validate_blake3_hex64(&entry_digest_blake3, "entry_digest_blake3")
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+
+        let record = Self {
+            cache_key,
+            identity,
+            ssa_blake3,
+            fn_name,
+            verification_depth,
+            proof_replayed,
+            npkg_blake3,
+            nld1_blake3,
+            text_blake3,
+            manifest_spec_blake3,
+            stack_bound_bytes,
+            entry_digest_blake3,
+        };
+        let expected = record.compute_entry_digest();
+        if expected != record.entry_digest_blake3 {
+            return Err(WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!(
+                    "cached entry self-digest mismatch (declared `{}`, recomputed `{expected}`)",
+                    record.entry_digest_blake3
+                ),
+            ));
+        }
+        Ok(record)
+    }
+}
+
+/// Verified payload returned only after full disk re-hashing + structural `.npkg` / `NLD1` checks.
+#[derive(Clone, Debug)]
+pub struct VerifiedCacheHit {
+    pub record: CacheEntryRecord,
+    pub npkg_bytes: Option<Vec<u8>>,
+    pub nld1_bytes: Option<Vec<u8>>,
+}
+
+/// Content-addressed `.noble-cache/` directory manager with fail-closed disk tamper detection.
+#[derive(Clone, Debug)]
+pub struct NobleCacheStore {
+    root: PathBuf,
+}
+
+impl NobleCacheStore {
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self { root: root.into() }
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn entry_dir(&self, key: &CacheKey) -> PathBuf {
+        self.root.join("entries").join(key.as_str())
+    }
+
+    fn semantic_index_path(&self, spec_id: &str, contract_id: &str) -> PathBuf {
+        self.root
+            .join("semantic")
+            .join(format!("{spec_id}_{contract_id}.json"))
+    }
+
+    /// Writes a content-addressed entry + optional `.npkg` / `.nld1` artifacts to `.noble-cache/`.
+    pub fn store_entry(
+        &self,
+        identity: FourLayerCacheIdentity,
+        ssa_blake3: &str,
+        fn_name: &str,
+        verification_depth: VerificationDepth,
+        proof_replayed: bool,
+        npkg_bytes: Option<&[u8]>,
+        nld1_bytes: Option<&[u8]>,
+        text_bytes: &[u8],
+        manifest_spec_bytes: &[u8],
+        stack_bound_bytes: u64,
+    ) -> Result<CacheEntryRecord, WorkflowError> {
+        let cache_key = identity.compute_cache_key()?;
+        validate_blake3_hex64(ssa_blake3, "ssa_blake3")
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+
+        let npkg_blake3 = if let Some(bytes) = npkg_bytes {
+            let _view = verify_npkg_structural_bytes(bytes).map_err(|e| {
+                WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!("refusing to cache structurally invalid .npkg: {e}"),
+                )
+            })?;
+            let hex = encode_hex(blake3::hash(bytes).as_bytes());
+            if hex != identity.artifact_blake3 {
+                return Err(WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!(
+                        ".npkg BLAKE3 `{hex}` disagrees with identity artifact_blake3 `{}`",
+                        identity.artifact_blake3
+                    ),
+                ));
+            }
+            Some(hex)
+        } else {
+            None
+        };
+
+        let nld1_blake3 = if let Some(bytes) = nld1_bytes {
+            let _decoded = decode_binary_delta_export(bytes).map_err(|e| {
+                WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!("refusing to cache invalid NLD1 delta: {e}"),
+                )
+            })?;
+            Some(encode_hex(blake3::hash(bytes).as_bytes()))
+        } else {
+            None
+        };
+
+        let text_blake3 = encode_hex(blake3::hash(text_bytes).as_bytes());
+        let manifest_spec_blake3 = encode_hex(blake3::hash(manifest_spec_bytes).as_bytes());
+
+        let mut record = CacheEntryRecord {
+            cache_key: cache_key.clone(),
+            identity: identity.clone(),
+            ssa_blake3: ssa_blake3.to_string(),
+            fn_name: fn_name.to_string(),
+            verification_depth,
+            proof_replayed,
+            npkg_blake3,
+            nld1_blake3,
+            text_blake3,
+            manifest_spec_blake3,
+            stack_bound_bytes,
+            entry_digest_blake3: String::new(),
+        };
+        record.entry_digest_blake3 = record.compute_entry_digest();
+
+        let dir = self.entry_dir(&cache_key);
+        fs::create_dir_all(&dir).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_IO,
+                format!("failed to create cache dir `{}`: {e}", dir.display()),
+            )
+        })?;
+
+        if let Some(bytes) = npkg_bytes {
+            fs::write(dir.join("artifact.npkg"), bytes).map_err(|e| {
+                WorkflowError::fail(E_NCLI_IO, format!("failed writing cached artifact.npkg: {e}"))
+            })?;
+        }
+        if let Some(bytes) = nld1_bytes {
+            fs::write(dir.join("proof.nld1"), bytes).map_err(|e| {
+                WorkflowError::fail(E_NCLI_IO, format!("failed writing cached proof.nld1: {e}"))
+            })?;
+        }
+        fs::write(dir.join("text.bin"), text_bytes).map_err(|e| {
+            WorkflowError::fail(E_NCLI_IO, format!("failed writing cached text.bin: {e}"))
+        })?;
+        fs::write(dir.join("manifest_spec.bin"), manifest_spec_bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_IO,
+                format!("failed writing cached manifest_spec.bin: {e}"),
+            )
+        })?;
+
+        let entry_json = serde_json::to_string_pretty(&record.to_json_value())
+            .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+        fs::write(dir.join("entry.json"), entry_json).map_err(|e| {
+            WorkflowError::fail(E_NCLI_IO, format!("failed writing cached entry.json: {e}"))
+        })?;
+
+        let sem_dir = self.root.join("semantic");
+        fs::create_dir_all(&sem_dir).map_err(|e| {
+            WorkflowError::fail(E_NCLI_IO, format!("failed creating semantic cache dir: {e}"))
+        })?;
+        let sem_ptr = json!({
+            "latest_cache_key": cache_key.as_str(),
+            "spec_id": identity.spec_id,
+            "contract_id": identity.contract_id,
+            "abi_id": identity.abi_id,
+            "ssa_blake3": ssa_blake3,
+            "stack_bound_bytes": stack_bound_bytes,
+        });
+        let sem_bytes = serde_json::to_string_pretty(&sem_ptr)
+            .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+        fs::write(
+            self.semantic_index_path(&identity.spec_id, &identity.contract_id),
+            sem_bytes,
+        )
+        .map_err(|e| {
+            WorkflowError::fail(E_NCLI_IO, format!("failed writing semantic cutoff index: {e}"))
+        })?;
+
+        Ok(record)
+    }
+
+    /// Loads and fail-closed re-verifies a cached entry by exact `CacheKey`.
+    ///
+    /// Returns `Ok(None)` ONLY on a true cache miss (directory absent).
+    /// Any 1-bit tamper in `entry.json`, `artifact.npkg`, or `proof.nld1` returns `Err(E_NCLI_CACHE_TAMPERED)`.
+    pub fn lookup_verified(&self, key: &CacheKey) -> Result<Option<VerifiedCacheHit>, WorkflowError> {
+        let dir = self.entry_dir(key);
+        if !dir.exists() {
+            return Ok(None);
+        }
+        let entry_path = dir.join("entry.json");
+        let entry_raw = read_regular_file_nofollow(&entry_path, MAX_JSON_FILE_BYTES)
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let record = CacheEntryRecord::from_strict_json_bytes(&entry_raw)?;
+        if &record.cache_key != key {
+            return Err(WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!(
+                    "cache directory key `{}` disagrees with entry key `{}`",
+                    key.as_str(),
+                    record.cache_key.as_str()
+                ),
+            ));
+        }
+
+        let npkg_bytes = match &record.npkg_blake3 {
+            Some(expected_hex) => {
+                let path = dir.join("artifact.npkg");
+                let bytes = read_regular_file_nofollow(&path, NPKG_MAX_FILE_BYTES as u64)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+                let actual_hex = encode_hex(blake3::hash(&bytes).as_bytes());
+                if &actual_hex != expected_hex || actual_hex != record.identity.artifact_blake3 {
+                    return Err(WorkflowError::fail(
+                        E_NCLI_CACHE_TAMPERED,
+                        format!(
+                            "1-bit tamper detected in cached `{}` (expected `{}`, actual `{actual_hex}`)",
+                            path.display(),
+                            expected_hex
+                        ),
+                    ));
+                }
+                let _view = verify_npkg_structural_bytes(&bytes).map_err(|e| {
+                    WorkflowError::fail(
+                        E_NCLI_CACHE_TAMPERED,
+                        format!("cached artifact.npkg failed structural verification: {e}"),
+                    )
+                })?;
+                Some(bytes)
+            }
+            None => None,
+        };
+
+        let nld1_bytes = match &record.nld1_blake3 {
+            Some(expected_hex) => {
+                let path = dir.join("proof.nld1");
+                let bytes = read_regular_file_nofollow(&path, MAX_DELTA_WIRE_BYTES as u64)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+                let actual_hex = encode_hex(blake3::hash(&bytes).as_bytes());
+                if &actual_hex != expected_hex {
+                    return Err(WorkflowError::fail(
+                        E_NCLI_CACHE_TAMPERED,
+                        format!(
+                            "1-bit tamper detected in cached `{}` (expected `{}`, actual `{actual_hex}`)",
+                            path.display(),
+                            expected_hex
+                        ),
+                    ));
+                }
+                let _decoded = decode_binary_delta_export(&bytes).map_err(|e| {
+                    WorkflowError::fail(
+                        E_NCLI_CACHE_TAMPERED,
+                        format!("cached proof.nld1 failed NLD1 decode/digest verification: {e}"),
+                    )
+                })?;
+                Some(bytes)
+            }
+            None => None,
+        };
+
+        Ok(Some(VerifiedCacheHit {
+            record,
+            npkg_bytes,
+            nld1_bytes,
+        }))
+    }
+
+    /// Evaluates exact cache hit, Verus-verified `text_early_cutoff`, 4-layer semantic early cutoff,
+    /// and monotone `caller_admitted_under_tighter_callee` against cached state.
+    pub fn evaluate_early_cutoff(
+        &self,
+        candidate_identity: &FourLayerCacheIdentity,
+        candidate_ssa_blake3: &str,
+        candidate_text_bytes: &[u8],
+        candidate_manifest_spec_bytes: &[u8],
+        candidate_stack_bound_bytes: u64,
+    ) -> Result<EarlyCutoffVerdict, WorkflowError> {
+        let candidate_key = candidate_identity.compute_cache_key()?;
+        if let Some(hit) = self.lookup_verified(&candidate_key)? {
+            return Ok(EarlyCutoffVerdict::ExactCacheHit {
+                cache_key: hit.record.cache_key.as_str().to_string(),
+            });
+        }
+
+        let sem_path = self.semantic_index_path(
+            &candidate_identity.spec_id,
+            &candidate_identity.contract_id,
+        );
+        if !sem_path.exists() {
+            return Ok(EarlyCutoffVerdict::FullReverifyRequired {
+                reason: "no prior semantic cache entry for (spec_id, contract_id)".to_string(),
+            });
+        }
+        let sem_raw = read_regular_file_nofollow(&sem_path, MAX_JSON_FILE_BYTES)
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let sem_val: Value = serde_json::from_slice(&sem_raw).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!("corrupt semantic index JSON: {e}"),
+            )
+        })?;
+        let sem_obj = sem_val.as_object().ok_or_else(|| {
+            WorkflowError::fail(E_NCLI_CACHE_TAMPERED, "semantic index must be JSON object")
+        })?;
+        let prior_key = CacheKey::parse(require_json_str(
+            sem_obj,
+            "latest_cache_key",
+            E_NCLI_CACHE_TAMPERED,
+        )?)?;
+        let Some(prior_hit) = self.lookup_verified(&prior_key)? else {
+            return Err(WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!(
+                    "semantic index references missing cache entry `{}`",
+                    prior_key.as_str()
+                ),
+            ));
+        };
+
+        let prior_dir = self.entry_dir(&prior_key);
+        let prior_text = read_regular_file_nofollow(&prior_dir.join("text.bin"), NPKG_MAX_FILE_BYTES as u64)
+            .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+        let prior_manifest =
+            read_regular_file_nofollow(&prior_dir.join("manifest_spec.bin"), MAX_JSON_FILE_BYTES)
+                .map_err(|e| WorkflowError::fail(E_NCLI_CACHE_TAMPERED, e.message))?;
+
+        let prior_text_hex = encode_hex(blake3::hash(&prior_text).as_bytes());
+        let prior_manifest_hex = encode_hex(blake3::hash(&prior_manifest).as_bytes());
+        if prior_text_hex != prior_hit.record.text_blake3
+            || prior_manifest_hex != prior_hit.record.manifest_spec_blake3
+        {
+            return Err(WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                "1-bit tamper detected in cached text.bin or manifest_spec.bin",
+            ));
+        }
+
+        // 1. Verus-verified `text_early_cutoff` over `.text` + `manifest_spec`.
+        let prior_signed_digest = *blake3::hash(prior_hit.record.identity.artifact_blake3.as_bytes()).as_bytes();
+        let prior_att_digest = *blake3::hash(prior_hit.record.ssa_blake3.as_bytes()).as_bytes();
+        let cand_att_digest = *blake3::hash(candidate_ssa_blake3.as_bytes()).as_bytes();
+        if let Ok(FloatingNpkgEarlyCutoff::ReuseSignedNpkgEarlyCutoff {
+            reused_npkg_digest: _,
+            cutoff_digest,
+            proof_only_refactor: _,
+        }) = evaluate_floating_npkg_cutoff_from_bytes(
+            &prior_text,
+            &prior_manifest,
+            prior_signed_digest,
+            prior_att_digest,
+            candidate_text_bytes,
+            candidate_manifest_spec_bytes,
+            cand_att_digest,
+        ) {
+            return Ok(EarlyCutoffVerdict::TextEarlyCutoffReuse {
+                prior_cache_key: prior_key.as_str().to_string(),
+                text_manifest_digest: encode_hex(&cutoff_digest),
+                reason: "Verus-verified text_early_cutoff matched identical .text + manifest_spec"
+                    .to_string(),
+            });
+        }
+
+        // 2. 4-layer semantic early cutoff + monotone `caller_admitted_under_tighter_callee`.
+        let old_layer = RecipeLayerIdentity {
+            canonical_ssa_blake3: prior_hit.record.ssa_blake3.clone(),
+            contract_id: prior_hit.record.identity.contract_id.clone(),
+            abi_id: prior_hit.record.identity.abi_id.clone(),
+        };
+        let new_layer = RecipeLayerIdentity {
+            canonical_ssa_blake3: candidate_ssa_blake3.to_string(),
+            contract_id: candidate_identity.contract_id.clone(),
+            abi_id: candidate_identity.abi_id.clone(),
+        };
+        let sem_decision = evaluate_semantic_early_cutoff(&old_layer, &new_layer)
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+
+        match sem_decision {
+            SemanticCutoffDecision::AstAlphaIdenticalSkipAll {
+                canonical_ssa_blake3: _,
+            } => Ok(EarlyCutoffVerdict::TextEarlyCutoffReuse {
+                prior_cache_key: prior_key.as_str().to_string(),
+                text_manifest_digest: prior_hit.record.text_blake3.clone(),
+                reason: "alpha-identical .nssa AST matched prior verified cache entry".to_string(),
+            }),
+            SemanticCutoffDecision::ContractPreservedReuseCallers {
+                contract_id,
+                abi_id: _,
+            } => {
+                verify_caller_import_compatibility(
+                    &prior_hit.record.identity.contract_id,
+                    &new_layer,
+                )
+                .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+                if candidate_stack_bound_bytes <= prior_hit.record.stack_bound_bytes {
+                    Ok(EarlyCutoffVerdict::CallerAdmittedTighterCallee {
+                        prior_cache_key: prior_key.as_str().to_string(),
+                        contract_id,
+                        old_stack_bytes: prior_hit.record.stack_bound_bytes,
+                        new_stack_bytes: candidate_stack_bound_bytes,
+                        reason: format!(
+                            "caller_admitted_under_tighter_callee: contract_id & abi_id preserved (stack {}B <= {}B)",
+                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
+                        ),
+                    })
+                } else {
+                    Ok(EarlyCutoffVerdict::FullReverifyRequired {
+                        reason: format!(
+                            "callee stack bound widened ({}B > {}B): caller admission requires re-verification",
+                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
+                        ),
+                    })
+                }
+            }
+            SemanticCutoffDecision::ContractPreservedNewAbi {
+                contract_id,
+                old_abi_id: _,
+                new_abi_id: _,
+            } => {
+                verify_caller_import_compatibility(
+                    &prior_hit.record.identity.contract_id,
+                    &new_layer,
+                )
+                .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.message))?;
+                if candidate_stack_bound_bytes <= prior_hit.record.stack_bound_bytes {
+                    Ok(EarlyCutoffVerdict::CallerAdmittedTighterCallee {
+                        prior_cache_key: prior_key.as_str().to_string(),
+                        contract_id,
+                        old_stack_bytes: prior_hit.record.stack_bound_bytes,
+                        new_stack_bytes: candidate_stack_bound_bytes,
+                        reason: format!(
+                            "caller_admitted_under_tighter_callee: portable contract_id preserved across tighter ABI (stack {}B <= {}B)",
+                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
+                        ),
+                    })
+                } else {
+                    Ok(EarlyCutoffVerdict::FullReverifyRequired {
+                        reason: format!(
+                            "callee stack bound widened across ABI change ({}B > {}B): re-verification required",
+                            candidate_stack_bound_bytes, prior_hit.record.stack_bound_bytes
+                        ),
+                    })
+                }
+            }
+            SemanticCutoffDecision::FullReverifyRequired { reason } => {
+                Ok(EarlyCutoffVerdict::FullReverifyRequired { reason })
+            }
+        }
+    }
+
+    /// Lists all cache keys currently stored under `.noble-cache/entries/`.
+    pub fn list_entries(&self) -> Result<Vec<CacheKey>, WorkflowError> {
+        let entries_dir = self.root.join("entries");
+        if !entries_dir.is_dir() {
+            return Ok(Vec::new());
+        }
+        let mut keys = Vec::new();
+        for entry in fs::read_dir(&entries_dir).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_IO,
+                format!("failed reading `{}`: {e}", entries_dir.display()),
+            )
+        })? {
+            let entry = entry.map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+            if entry.path().is_dir() {
+                let name = entry.file_name();
+                if let Some(s) = name.to_str() {
+                    if let Ok(k) = CacheKey::parse(s) {
+                        keys.push(k);
+                    }
+                }
+            }
+        }
+        keys.sort();
+        Ok(keys)
+    }
+}
+
+/// Deterministic compiled-in verifier closure pin digest for the embedded `NoStdLeanKernel`.
+pub fn default_verifier_closure_sha256() -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(VERIFIER_CLOSURE_PIN_DOMAIN_V1.as_bytes());
+    h.update(&[0u8]);
+    h.update(NOSTD_LEAN_KERNEL_ID.as_bytes());
+    h.update(&[0u8]);
+    h.update(NLD1_SCHEMA_ID.as_bytes());
+    encode_hex(h.finalize().as_bytes())
+}
+
+/// Computes deterministic 4-layer identity for a parsed canonical `.nssa` kernel + artifact bytes.
+pub fn derive_four_layer_identity(
+    model: &ParsedNssaViewModel,
+    dossier_spec_id: Option<&str>,
+    target_isa: &str,
+    stack_bound_bytes: u64,
+    artifact_bytes: &[u8],
+    verifier_closure_sha256: Option<&str>,
+) -> Result<FourLayerCacheIdentity, WorkflowError> {
+    let spec_id = match dossier_spec_id {
+        Some(raw) => {
+            validate_blake3_hex64(raw, "spec_id")
+                .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_DOSSIER, e.message))?;
+            raw.to_string()
+        }
+        None => {
+            let mut h = blake3::Hasher::new();
+            h.update(b"noble-spec/v1");
+            h.update(&[0u8]);
+            h.update(model.ssa_blake3.as_bytes());
+            encode_hex(h.finalize().as_bytes())
+        }
+    };
+
+    let mut ch = blake3::Hasher::new();
+    ch.update(b"noble-contract/v1");
+    ch.update(&[0u8]);
+    ch.update(spec_id.as_bytes());
+    ch.update(&[0u8]);
+    ch.update(model.fn_name.as_bytes());
+    ch.update(&[0u8]);
+    ch.update(model.ret_ty.as_bytes());
+    for p in &model.params {
+        ch.update(&[0u8]);
+        ch.update(p.kind.nssa_label().as_bytes());
+        ch.update(&[0u8]);
+        ch.update(p.permission.tag().as_bytes());
+    }
+    for pre in &model.pre_directives {
+        ch.update(&[0u8]);
+        ch.update(pre.as_bytes());
+    }
+    for post in &model.post_annotations {
+        ch.update(&[0u8]);
+        ch.update(post.as_bytes());
+    }
+    let contract_id = encode_hex(ch.finalize().as_bytes());
+
+    let mut ah = blake3::Hasher::new();
+    ah.update(b"noble-abi/v1");
+    ah.update(&[0u8]);
+    ah.update(contract_id.as_bytes());
+    ah.update(&[0u8]);
+    ah.update(target_isa.as_bytes());
+    ah.update(&[0u8]);
+    ah.update(b"sysv-amd64");
+    ah.update(&[0u8]);
+    ah.update(&stack_bound_bytes.to_le_bytes());
+    let abi_id = encode_hex(ah.finalize().as_bytes());
+
+    let artifact_blake3 = encode_hex(blake3::hash(artifact_bytes).as_bytes());
+    let closure = match verifier_closure_sha256 {
+        Some(c) => {
+            validate_blake3_hex64(c, "verifier_closure_sha256")
+                .map_err(|e| WorkflowError::fail(E_NCLI_USAGE, e.message))?;
+            c.to_string()
+        }
+        None => default_verifier_closure_sha256(),
+    };
+
+    let id = FourLayerCacheIdentity {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        verifier_closure_sha256: closure,
+    };
+    id.validate()?;
+    Ok(id)
+}
+
+/// Read-only inspection of an external evidence/receipt JSON file (CLI NEVER mints receipts!).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExternalEvidenceSummary {
+    verification_depth: VerificationDepth,
+    proof_replayed: bool,
+    spec_id: Option<String>,
+    artifact_blake3: Option<String>,
+}
+
+fn parse_external_evidence_file(path: &Path) -> Result<ExternalEvidenceSummary, WorkflowError> {
+    let raw = read_regular_file_nofollow(path, MAX_JSON_FILE_BYTES)?;
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_INVALID_ARTIFACT,
+            format!("invalid evidence JSON `{}`: {e}", path.display()),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, "evidence JSON must be an object")
+    })?;
+
+    let depth = if let Some(raw_depth) = obj.get("verification_depth").and_then(Value::as_str) {
+        VerificationDepth::parse_strict(raw_depth)?
+    } else if let Some(status) = obj.get("status").and_then(Value::as_str) {
+        match status {
+            "authenticated_unreplayed" => VerificationDepth::AuthenticatedUnreplayed,
+            "spec_verified" => VerificationDepth::SpecVerified,
+            "compilation_verified" => VerificationDepth::CompilationVerified,
+            _ => VerificationDepth::Unverified,
+        }
+    } else {
+        VerificationDepth::Unverified
+    };
+
+    let proof_replayed = obj
+        .get("proof_replayed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let spec_id = optional_json_hex64(obj, "spec_id", E_NCLI_INVALID_ARTIFACT)?;
+    let artifact_blake3 = optional_json_hex64(obj, "artifact_blake3", E_NCLI_INVALID_ARTIFACT)?;
+
+    Ok(ExternalEvidenceSummary {
+        verification_depth: depth,
+        proof_replayed,
+        spec_id,
+        artifact_blake3,
+    })
+}
+
+/// Extracts `spec_id` from a frozen spec dossier JSON (fail-closed if malformed).
+fn extract_dossier_spec_id(path: &Path) -> Result<String, WorkflowError> {
+    let raw = read_regular_file_nofollow(path, MAX_JSON_FILE_BYTES)?;
+    let val: Value = serde_json::from_slice(&raw).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_INVALID_DOSSIER,
+            format!("invalid spec dossier JSON `{}`: {e}", path.display()),
+        )
+    })?;
+    let obj = val.as_object().ok_or_else(|| {
+        WorkflowError::fail(E_NCLI_INVALID_DOSSIER, "dossier JSON must be an object")
+    })?;
+    let spec_id = obj
+        .get("spec_id")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            obj.get("identity")
+                .and_then(Value::as_object)
+                .and_then(|id| id.get("spec_id"))
+                .and_then(Value::as_str)
+        })
+        .ok_or_else(|| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_DOSSIER,
+                format!("dossier `{}` missing `spec_id` field", path.display()),
+            )
+        })?;
+    validate_blake3_hex64(spec_id, "spec_id")
+        .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_DOSSIER, e.message))?;
+    Ok(spec_id.to_string())
+}
+
+/// Deterministic zero-config discovery of `.nssa` kernel and optional frozen dossier in `project_dir`.
+fn discover_project_inputs(
+    project_dir: &Path,
+) -> Result<(PathBuf, Option<PathBuf>), WorkflowError> {
+    if !project_dir.is_dir() {
+        return Err(WorkflowError::fail(
+            E_NCLI_IO,
+            format!("project path `{}` is not a directory", project_dir.display()),
+        ));
+    }
+    let mut nssa_files: Vec<PathBuf> = Vec::new();
+    let mut dossier_files: Vec<PathBuf> = Vec::new();
+    for entry in fs::read_dir(project_dir).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_IO,
+            format!("failed reading project dir `{}`: {e}", project_dir.display()),
+        )
+    })? {
+        let entry = entry.map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let name = p
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        if name.ends_with(".nssa") {
+            nssa_files.push(p);
+        } else if name.ends_with(".json") && name.contains("dossier") {
+            dossier_files.push(p);
+        }
+    }
+    nssa_files.sort();
+    dossier_files.sort();
+
+    if nssa_files.is_empty() {
+        return Err(WorkflowError::fail(
+            E_NCLI_USAGE,
+            format!(
+                "no `.nssa` kernel found in `{}`; pass `<FILE.nssa>` explicitly",
+                project_dir.display()
+            ),
+        ));
+    }
+    if nssa_files.len() > 1 {
+        return Err(WorkflowError::fail(
+            E_NCLI_USAGE,
+            format!(
+                "multiple `.nssa` kernels found in `{}`; specify one explicitly",
+                project_dir.display()
+            ),
+        ));
+    }
+    let dossier = dossier_files.into_iter().next();
+    Ok((nssa_files[0].clone(), dossier))
+}
+
+/// Evaluates the fail-closed `spec_verified` admission gate (`r[NCLI-DEFAULT-01]`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdmissionEvaluation {
+    pub verification_depth: VerificationDepth,
+    pub proof_replayed: bool,
+    pub admitted: bool,
+    pub diagnostic_override: DiagnosticOverride,
+    pub reason: String,
+}
+
+pub fn evaluate_admission_gate(
+    depth: VerificationDepth,
+    proof_replayed: bool,
+    override_policy: DiagnosticOverride,
+) -> Result<AdmissionEvaluation, WorkflowError> {
+    if depth == VerificationDepth::SpecVerified && proof_replayed {
+        return Ok(AdmissionEvaluation {
+            verification_depth: depth,
+            proof_replayed: true,
+            admitted: true,
+            diagnostic_override: override_policy,
+            reason: "consumer-verified spec_verified proof replay admitted".to_string(),
+        });
+    }
+
+    match override_policy {
+        DiagnosticOverride::StrictDefault => Err(WorkflowError::fail(
+            E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+            format!(
+                "default policy requires `spec_verified` with consumer proof replay; artifact is `{}` (proof_replayed={proof_replayed})",
+                depth.as_str()
+            ),
+        )),
+        DiagnosticOverride::AllowUnreplayedAuthOnly => {
+            if matches!(
+                depth,
+                VerificationDepth::AuthenticatedUnreplayed | VerificationDepth::SpecVerified
+            ) {
+                Ok(AdmissionEvaluation {
+                    verification_depth: depth,
+                    proof_replayed,
+                    admitted: false,
+                    diagnostic_override: override_policy,
+                    reason: "diagnostic override `--allow-unreplayed-auth-only`: admitted=false; execution remains forbidden".to_string(),
+                })
+            } else {
+                Err(WorkflowError::fail(
+                    E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+                    format!(
+                        "`--allow-unreplayed-auth-only` does not admit `{}` artifacts",
+                        depth.as_str()
+                    ),
+                ))
+            }
+        }
+        DiagnosticOverride::AllowCompilationVerifiedOnly => {
+            if matches!(
+                depth,
+                VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified
+            ) {
+                Ok(AdmissionEvaluation {
+                    verification_depth: depth,
+                    proof_replayed,
+                    admitted: false,
+                    diagnostic_override: override_policy,
+                    reason: "diagnostic override `--allow-compilation-verified-only`: admitted=false; execution remains forbidden".to_string(),
+                })
+            } else {
+                Err(WorkflowError::fail(
+                    E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+                    format!(
+                        "`--allow-compilation-verified-only` does not admit `{}` artifacts",
+                        depth.as_str()
+                    ),
+                ))
+            }
+        }
+    }
+}
+
+/// Replays an `NLD1` binary delta export through the embedded `#![no_std]` CIC kernel (`NoStdLeanKernel`).
+struct Nld1ReplaySummary {
+    delta_blake3: String,
+    base_closure_blake3: String,
+    delta_checked_decls: usize,
+    axioms_used: Vec<String>,
+    replayed_by_nostd_kernel: bool,
+}
+
+fn verify_nld1_payload(
+    nld1_bytes: &[u8],
+    base_ndjson_path: Option<&Path>,
+    target_decl: Option<String>,
+) -> Result<Nld1ReplaySummary, WorkflowError> {
+    let delta_blake3 = encode_hex(blake3::hash(nld1_bytes).as_bytes());
+    let decoded = decode_binary_delta_export(nld1_bytes).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_INVALID_ARTIFACT,
+            format!("NLD1 delta decode failed ({}): {}", e.code, e.message),
+        )
+    })?;
+    let base_closure_blake3 = encode_hex(&decoded.base_closure_blake3());
+
+    if let Some(base_path) = base_ndjson_path {
+        let base_bytes = read_regular_file_nofollow(base_path, MAX_NDJSON_FILE_BYTES)?;
+        let kernel = NoStdLeanKernel::new();
+        let checkpoint = kernel
+            .checkpoint_base_env(
+                &base_bytes,
+                BaseCheckpointRoots::AllDeclsInDag,
+                MAX_NDJSON_FILE_BYTES as usize,
+                &WORKFLOW_KERNEL_LIMITS,
+            )
+            .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+        let policy = DeltaVerifyPolicy {
+            target_root: target_decl,
+            expected_statement: None,
+            max_wire_bytes: MAX_DELTA_WIRE_BYTES,
+            limits: WORKFLOW_KERNEL_LIMITS,
+        };
+        let report = kernel
+            .verify_binary_delta_export(&checkpoint, nld1_bytes, &policy)
+            .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+        Ok(Nld1ReplaySummary {
+            delta_blake3,
+            base_closure_blake3: encode_hex(&report.base_closure_blake3()),
+            delta_checked_decls: report.delta_checked_decls(),
+            axioms_used: report.axioms_used().to_vec(),
+            replayed_by_nostd_kernel: true,
+        })
+    } else {
+        Ok(Nld1ReplaySummary {
+            delta_blake3,
+            base_closure_blake3,
+            delta_checked_decls: usize::try_from(decoded.delta_decl_count()).unwrap_or(0),
+            axioms_used: Vec::new(),
+            replayed_by_nostd_kernel: false,
+        })
+    }
+}
+
+/// Inspects metadata embedded inside `.npkg` JSON trailer (if present) for `verification_depth`.
+fn inspect_npkg_embedded_depth(metadata_json: &[u8]) -> (VerificationDepth, Option<String>) {
+    if metadata_json.is_empty() {
+        return (VerificationDepth::AuthenticatedUnreplayed, None);
+    }
+    let Ok(val) = serde_json::from_slice::<Value>(metadata_json) else {
+        return (VerificationDepth::Unverified, None);
+    };
+    let Some(obj) = val.as_object() else {
+        return (VerificationDepth::Unverified, None);
+    };
+    let depth = obj
+        .get("verification_depth")
+        .and_then(Value::as_str)
+        .and_then(|s| VerificationDepth::parse_strict(s).ok())
+        .unwrap_or(VerificationDepth::AuthenticatedUnreplayed);
+    let spec_id = obj
+        .get("spec_id")
+        .and_then(Value::as_str)
+        .filter(|s| validate_blake3_hex64(s, "spec_id").is_ok())
+        .map(ToString::to_string);
+    (depth, spec_id)
+}
+
+/// Executes `noble build` unified workflow with 4-layer identity + `.noble-cache/` early cutoff.
+pub fn cmd_workflow_build(
+    args: &[String],
+    _explicit_bin_dir: Option<&Path>,
+) -> Result<(), WorkflowError> {
+    let started = Instant::now();
+    let mut nssa_path: Option<PathBuf> = None;
+    let mut project_dir: Option<PathBuf> = None;
+    let mut dossier_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut npkg_path: Option<PathBuf> = None;
+    let mut nld1_path: Option<PathBuf> = None;
+    let mut evidence_path: Option<PathBuf> = None;
+    let mut target_isa = "x86_64-baseline".to_string();
+    let mut stack_bound_bytes: u64 = 4096;
+    let mut verifier_closure: Option<String> = None;
+    let mut format = WorkflowOutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble build [<FILE.nssa>] [--project <DIR>] [--dossier <JSON>] [--cache-dir <DIR>] [--npkg <PATH>] [--nld1 <PATH>] [--evidence <JSON>] [--target-isa <ISA>] [--stack-bound <BYTES>] [--verifier-closure <HEX>] [--json]"
+                );
+                return Ok(());
+            }
+            "--json" => {
+                format = WorkflowOutputFormat::Json;
+                i += 1;
+            }
+            "--nssa" => {
+                nssa_path = Some(PathBuf::from(next_arg(args, &mut i, "--nssa")?));
+            }
+            "--project" => {
+                project_dir = Some(PathBuf::from(next_arg(args, &mut i, "--project")?));
+            }
+            "--dossier" => {
+                dossier_path = Some(PathBuf::from(next_arg(args, &mut i, "--dossier")?));
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
+            }
+            "--npkg" => {
+                npkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--npkg")?));
+            }
+            "--nld1" => {
+                nld1_path = Some(PathBuf::from(next_arg(args, &mut i, "--nld1")?));
+            }
+            "--evidence" => {
+                evidence_path = Some(PathBuf::from(next_arg(args, &mut i, "--evidence")?));
+            }
+            "--target-isa" => {
+                target_isa = next_arg(args, &mut i, "--target-isa")?;
+            }
+            "--stack-bound" => {
+                let raw = next_arg(args, &mut i, "--stack-bound")?;
+                stack_bound_bytes = raw.parse::<u64>().map_err(|_| {
+                    WorkflowError::usage(format!("invalid integer `--stack-bound {raw}`"))
+                })?;
+            }
+            "--verifier-closure" => {
+                verifier_closure = Some(next_arg(args, &mut i, "--verifier-closure")?);
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--cache-dir=") {
+                    cache_dir = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--dossier=") {
+                    dossier_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--npkg=") {
+                    npkg_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--nld1=") {
+                    nld1_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--evidence=") {
+                    evidence_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--project=") {
+                    project_dir = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--target-isa=") {
+                    target_isa = v.to_string();
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--stack-bound=") {
+                    stack_bound_bytes = v.parse::<u64>().map_err(|_| {
+                        WorkflowError::usage(format!("invalid integer `--stack-bound={v}`"))
+                    })?;
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(WorkflowError::usage(format!(
+                        "unknown argument `{other}` for `noble build`"
+                    )));
+                } else {
+                    if nssa_path.is_some() {
+                        return Err(WorkflowError::usage(
+                            "unexpected extra positional argument for `noble build`",
+                        ));
+                    }
+                    nssa_path = Some(PathBuf::from(other));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let (resolved_nssa, discovered_dossier) = match (nssa_path, project_dir.as_deref()) {
+        (Some(p), _) => (p, dossier_path),
+        (None, Some(dir)) => {
+            let (found_nssa, found_dossier) = discover_project_inputs(dir)?;
+            (found_nssa, dossier_path.or(found_dossier))
+        }
+        (None, None) => {
+            let cwd = std::env::current_dir()
+                .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?;
+            let (found_nssa, found_dossier) = discover_project_inputs(&cwd)?;
+            (found_nssa, dossier_path.or(found_dossier))
+        }
+    };
+
+    let nssa_bytes = read_regular_file_nofollow(&resolved_nssa, MAX_NSSA_FILE_BYTES)?;
+    let nssa_src = String::from_utf8(nssa_bytes).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_INVALID_NSSA,
+            format!("`.nssa` file is not valid UTF-8: {e}"),
+        )
+    })?;
+    // Strictly rejects non-.nssa inputs (including rendered Rust/C views from `noble view`).
+    let parsed = parse_nssa_for_view(&nssa_src)
+        .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.message))?;
+
+    let dossier_spec_id = match discovered_dossier.as_deref() {
+        Some(dp) => Some(extract_dossier_spec_id(dp)?),
+        None => None,
+    };
+
+    let npkg_bytes = match npkg_path.as_deref() {
+        Some(p) => {
+            let bytes = read_regular_file_nofollow(p, NPKG_MAX_FILE_BYTES as u64)?;
+            let _view = verify_npkg_structural_bytes(&bytes).map_err(|e| {
+                WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!("invalid .npkg `{}`: {e}", p.display()),
+                )
+            })?;
+            Some(bytes)
+        }
+        None => None,
+    };
+    let nld1_bytes = match nld1_path.as_deref() {
+        Some(p) => {
+            let bytes = read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?;
+            let _decoded = decode_binary_delta_export(&bytes).map_err(|e| {
+                WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!("invalid NLD1 `{}`: {}", p.display(), e.message),
+                )
+            })?;
+            Some(bytes)
+        }
+        None => None,
+    };
+
+    let (verification_depth, proof_replayed) = match evidence_path.as_deref() {
+        Some(ep) => {
+            let ev = parse_external_evidence_file(ep)?;
+            (ev.verification_depth, ev.proof_replayed)
+        }
+        None => (VerificationDepth::Unverified, false),
+    };
+
+    let artifact_slice: &[u8] = match npkg_bytes.as_deref() {
+        Some(b) => b,
+        None => nssa_src.as_bytes(),
+    };
+    let text_bytes: &[u8] = match npkg_bytes.as_deref() {
+        Some(b) => {
+            let view = verify_npkg_structural_bytes(b)
+                .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, e.to_string()))?;
+            if view.exec_text_slice().is_empty() {
+                view.payload_slice()
+            } else {
+                view.exec_text_slice()
+            }
+        }
+        None => parsed.ssa_blake3.as_bytes(),
+    };
+
+    let identity = derive_four_layer_identity(
+        &parsed,
+        dossier_spec_id.as_deref(),
+        &target_isa,
+        stack_bound_bytes,
+        artifact_slice,
+        verifier_closure.as_deref(),
+    )?;
+
+    let manifest_spec_bytes = format!(
+        "{{\"schema\":\"noble-pinned-spec-manifest/v2\",\"spec_id\":\"{}\",\"contract_id\":\"{}\"}}",
+        identity.spec_id, identity.contract_id
+    )
+    .into_bytes();
+
+    let resolved_cache_dir = cache_dir.unwrap_or_else(|| {
+        resolved_nssa
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join(".noble-cache")
+    });
+    let cache = NobleCacheStore::new(&resolved_cache_dir);
+    let cutoff = cache.evaluate_early_cutoff(
+        &identity,
+        &parsed.ssa_blake3,
+        text_bytes,
+        &manifest_spec_bytes,
+        stack_bound_bytes,
+    )?;
+
+    let (cache_status, stored_record) = match &cutoff {
+        EarlyCutoffVerdict::ExactCacheHit { cache_key } => {
+            let k = CacheKey::parse(cache_key)?;
+            let hit = cache.lookup_verified(&k)?.ok_or_else(|| {
+                WorkflowError::fail(E_NCLI_CACHE_TAMPERED, "cache entry vanished during read")
+            })?;
+            ("hit", hit.record)
+        }
+        EarlyCutoffVerdict::TextEarlyCutoffReuse {
+            prior_cache_key: _,
+            text_manifest_digest: _,
+            reason: _,
+        }
+        | EarlyCutoffVerdict::CallerAdmittedTighterCallee {
+            prior_cache_key: _,
+            contract_id: _,
+            old_stack_bytes: _,
+            new_stack_bytes: _,
+            reason: _,
+        } => {
+            let rec = cache.store_entry(
+                identity.clone(),
+                &parsed.ssa_blake3,
+                &parsed.fn_name,
+                verification_depth,
+                proof_replayed,
+                npkg_bytes.as_deref(),
+                nld1_bytes.as_deref(),
+                text_bytes,
+                &manifest_spec_bytes,
+                stack_bound_bytes,
+            )?;
+            ("early_cutoff_hit", rec)
+        }
+        EarlyCutoffVerdict::FullReverifyRequired { reason: _ } => {
+            let rec = cache.store_entry(
+                identity.clone(),
+                &parsed.ssa_blake3,
+                &parsed.fn_name,
+                verification_depth,
+                proof_replayed,
+                npkg_bytes.as_deref(),
+                nld1_bytes.as_deref(),
+                text_bytes,
+                &manifest_spec_bytes,
+                stack_bound_bytes,
+            )?;
+            ("miss_populated", rec)
+        }
+    };
+
+    let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+    match format {
+        WorkflowOutputFormat::Json => {
+            let out = json!({
+                "ok": true,
+                "command": "build",
+                "trust_role": "untrusted_cli_coordinator",
+                "receipt_minted": false,
+                "admitted": false,
+                "nssa_path": resolved_nssa.display().to_string(),
+                "dossier_path": discovered_dossier.as_ref().map(|p| p.display().to_string()),
+                "fn_name": parsed.fn_name,
+                "ssa_blake3": parsed.ssa_blake3,
+                "spec_id": stored_record.identity.spec_id,
+                "contract_id": stored_record.identity.contract_id,
+                "abi_id": stored_record.identity.abi_id,
+                "artifact_blake3": stored_record.identity.artifact_blake3,
+                "verifier_closure_sha256": stored_record.identity.verifier_closure_sha256,
+                "cache_dir": resolved_cache_dir.display().to_string(),
+                "cache_key": stored_record.cache_key.as_str(),
+                "cache_status": cache_status,
+                "early_cutoff": cutoff.tag(),
+                "verification_depth": stored_record.verification_depth.as_str(),
+                "stack_bound_bytes": stored_record.stack_bound_bytes,
+                "elapsed_ms": elapsed_ms,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
+            );
+        }
+        WorkflowOutputFormat::Text => {
+            println!("NOBLE BUILD OK: {} ({})", resolved_nssa.display(), parsed.fn_name);
+            println!("  trust_role          : untrusted_cli_coordinator (receipt_minted=false)");
+            println!("  spec_id             : {}", stored_record.identity.spec_id);
+            println!("  contract_id         : {}", stored_record.identity.contract_id);
+            println!("  abi_id              : {}", stored_record.identity.abi_id);
+            println!("  artifact_blake3     : {}", stored_record.identity.artifact_blake3);
+            println!("  cache_key           : {}", stored_record.cache_key.as_str());
+            println!("  cache_status        : {cache_status} (early_cutoff={})", cutoff.tag());
+            println!("  verification_depth  : {}", stored_record.verification_depth.as_str());
+            println!("  elapsed_ms          : {elapsed_ms:.3}");
+        }
+    }
+    Ok(())
+}
+
+/// Executes `noble verify` with fail-closed `spec_verified` default enforcement & cache tamper check.
+pub fn cmd_workflow_verify(
+    args: &[String],
+    _explicit_bin_dir: Option<&Path>,
+) -> Result<(), WorkflowError> {
+    let started = Instant::now();
+    let mut npkg_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_key_arg: Option<String> = None;
+    let mut nld1_path: Option<PathBuf> = None;
+    let mut base_ndjson_path: Option<PathBuf> = None;
+    let mut target_decl: Option<String> = None;
+    let mut evidence_path: Option<PathBuf> = None;
+    let mut override_policy = DiagnosticOverride::StrictDefault;
+    let mut format = WorkflowOutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble verify [<ARTIFACT.npkg>] [--npkg <PATH>] [--cache-dir <DIR> --cache-key <HEX>] [--nld1 <PATH> [--base <NDJSON>]] [--evidence <JSON>] [--allow-unreplayed-auth-only | --allow-compilation-verified-only] [--json]"
+                );
+                return Ok(());
+            }
+            "--json" => {
+                format = WorkflowOutputFormat::Json;
+                i += 1;
+            }
+            "--allow-unreplayed-auth-only" => {
+                override_policy = DiagnosticOverride::AllowUnreplayedAuthOnly;
+                i += 1;
+            }
+            "--allow-compilation-verified-only" => {
+                override_policy = DiagnosticOverride::AllowCompilationVerifiedOnly;
+                i += 1;
+            }
+            "--npkg" => {
+                npkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--npkg")?));
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
+            }
+            "--cache-key" => {
+                cache_key_arg = Some(next_arg(args, &mut i, "--cache-key")?);
+            }
+            "--nld1" => {
+                nld1_path = Some(PathBuf::from(next_arg(args, &mut i, "--nld1")?));
+            }
+            "--base" => {
+                base_ndjson_path = Some(PathBuf::from(next_arg(args, &mut i, "--base")?));
+            }
+            "--target-decl" => {
+                target_decl = Some(next_arg(args, &mut i, "--target-decl")?);
+            }
+            "--evidence" => {
+                evidence_path = Some(PathBuf::from(next_arg(args, &mut i, "--evidence")?));
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--npkg=") {
+                    npkg_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--cache-dir=") {
+                    cache_dir = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--cache-key=") {
+                    cache_key_arg = Some(v.to_string());
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--nld1=") {
+                    nld1_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--base=") {
+                    base_ndjson_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--evidence=") {
+                    evidence_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(WorkflowError::usage(format!(
+                        "unknown argument `{other}` for `noble verify`"
+                    )));
+                } else {
+                    if npkg_path.is_some() {
+                        return Err(WorkflowError::usage(
+                            "unexpected extra positional argument for `noble verify`",
+                        ));
+                    }
+                    npkg_path = Some(PathBuf::from(other));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let (npkg_bytes, cached_record, cached_nld1) =
+        load_target_artifact(npkg_path.as_deref(), cache_dir.as_deref(), cache_key_arg.as_deref())?;
+
+    let artifact_blake3 = encode_hex(blake3::hash(&npkg_bytes).as_bytes());
+    let view = verify_npkg_structural_bytes(&npkg_bytes).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_INVALID_ARTIFACT,
+            format!(".npkg structural verification failed: {e}"),
+        )
+    })?;
+    let (embedded_depth, embedded_spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
+
+    let effective_nld1 = match nld1_path.as_deref() {
+        Some(p) => Some(read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?),
+        None => cached_nld1,
+    };
+    let nld1_summary = match effective_nld1.as_deref() {
+        Some(bytes) => Some(verify_nld1_payload(
+            bytes,
+            base_ndjson_path.as_deref(),
+            target_decl,
+        )?),
+        None => None,
+    };
+
+    let (depth, proof_replayed, resolved_spec_id) = resolve_verification_posture(
+        embedded_depth,
+        embedded_spec_id,
+        evidence_path.as_deref(),
+        cached_record.as_ref(),
+        nld1_summary.as_ref(),
+        &artifact_blake3,
+    )?;
+
+    let eval = evaluate_admission_gate(depth, proof_replayed, override_policy)?;
+    let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+
+    match format {
+        WorkflowOutputFormat::Json => {
+            let out = json!({
+                "ok": true,
+                "command": "verify",
+                "trust_role": "consumer_workflow_verifier_handoff",
+                "receipt_minted": false,
+                "artifact_blake3": artifact_blake3,
+                "spec_id": resolved_spec_id,
+                "npkg_format": npkg_format_label(view.format()),
+                "symbol_count": view.symbols().len(),
+                "verification_depth": eval.verification_depth.as_str(),
+                "proof_replayed": eval.proof_replayed,
+                "admitted": eval.admitted,
+                "execution_admitted": eval.admitted,
+                "diagnostic_override": eval.diagnostic_override.as_str(),
+                "nld1_delta_blake3": nld1_summary.as_ref().map(|s| s.delta_blake3.as_str()),
+                "nld1_base_closure_blake3": nld1_summary.as_ref().map(|s| s.base_closure_blake3.as_str()),
+                "nld1_replayed_by_nostd_kernel": nld1_summary.as_ref().map(|s| s.replayed_by_nostd_kernel).unwrap_or(false),
+                "nld1_checked_decls": nld1_summary.as_ref().map(|s| s.delta_checked_decls).unwrap_or(0),
+                "nld1_axioms_used": nld1_summary.as_ref().map(|s| s.axioms_used.clone()).unwrap_or_default(),
+                "cache_key": cached_record.as_ref().map(|r| r.cache_key.as_str()),
+                "reason": eval.reason,
+                "elapsed_ms": elapsed_ms,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
+            );
+        }
+        WorkflowOutputFormat::Text => {
+            println!("NOBLE VERIFY: artifact_blake3={artifact_blake3}");
+            println!("  verification_depth : {}", eval.verification_depth.as_str());
+            println!("  proof_replayed     : {}", eval.proof_replayed);
+            println!("  admitted           : {}", eval.admitted);
+            println!("  diagnostic_override: {}", eval.diagnostic_override.as_str());
+            println!("  reason             : {}", eval.reason);
+            println!("  elapsed_ms         : {elapsed_ms:.3}");
+        }
+    }
+    Ok(())
+}
+
+/// Executes `noble pack` validating and staging `.npkg` / `.nsto` artifacts with 4-layer metadata.
+pub fn cmd_workflow_pack(
+    args: &[String],
+    _explicit_bin_dir: Option<&Path>,
+) -> Result<(), WorkflowError> {
+    let started = Instant::now();
+    let mut input_path: Option<PathBuf> = None;
+    let mut out_path: Option<PathBuf> = None;
+    let mut format = WorkflowOutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble pack --in <ARTIFACT.npkg|.nsto> [--out <PATH>] [--json]"
+                );
+                return Ok(());
+            }
+            "--json" => {
+                format = WorkflowOutputFormat::Json;
+                i += 1;
+            }
+            "--in" | "--npkg" | "--nsto" => {
+                input_path = Some(PathBuf::from(next_arg(args, &mut i, "--in")?));
+            }
+            "--out" => {
+                out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+            }
+            other => {
+                if let Some(v) = other
+                    .strip_prefix("--in=")
+                    .or_else(|| other.strip_prefix("--npkg="))
+                    .or_else(|| other.strip_prefix("--nsto="))
+                {
+                    input_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--out=") {
+                    out_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(WorkflowError::usage(format!(
+                        "unknown argument `{other}` for `noble pack`"
+                    )));
+                } else {
+                    if input_path.is_some() {
+                        return Err(WorkflowError::usage(
+                            "unexpected extra positional argument for `noble pack`",
+                        ));
+                    }
+                    input_path = Some(PathBuf::from(other));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let src_path = input_path.ok_or_else(|| {
+        WorkflowError::usage("usage: noble pack --in <ARTIFACT.npkg|.nsto> [--out <PATH>] [--json]")
+    })?;
+    let bytes = read_regular_file_nofollow(&src_path, NPKG_MAX_FILE_BYTES as u64)?;
+    let artifact_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
+
+    let (container_kind, entry_count) = if bytes.starts_with(b"NSTO") {
+        let nsto = parse_and_verify_nsto(&bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!("invalid .nsto container: {e}"),
+            )
+        })?;
+        ("nsto/v1", usize::try_from(nsto.entry_count()).unwrap_or(0))
+    } else {
+        let npkg = verify_npkg_structural_bytes(&bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!("invalid .npkg container: {e}"),
+            )
+        })?;
+        (npkg_format_label(npkg.format()), npkg.symbols().len())
+    };
+
+    if let Some(ref dest) = out_path {
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| {
+                    WorkflowError::fail(
+                        E_NCLI_IO,
+                        format!("failed creating output parent dir: {e}"),
+                    )
+                })?;
+            }
+        }
+        fs::write(dest, &bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_IO,
+                format!("failed writing `{}`: {e}", dest.display()),
+            )
+        })?;
+    }
+
+    let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+    match format {
+        WorkflowOutputFormat::Json => {
+            let out = json!({
+                "ok": true,
+                "command": "pack",
+                "trust_role": "untrusted_cli_packager",
+                "receipt_minted": false,
+                "admitted": false,
+                "container_kind": container_kind,
+                "entry_count": entry_count,
+                "byte_len": bytes.len(),
+                "artifact_blake3": artifact_blake3,
+                "source_path": src_path.display().to_string(),
+                "output_path": out_path.as_ref().map(|p| p.display().to_string()),
+                "elapsed_ms": elapsed_ms,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
+            );
+        }
+        WorkflowOutputFormat::Text => {
+            println!("NOBLE PACK OK: {} ({container_kind})", src_path.display());
+            println!("  artifact_blake3 : {artifact_blake3}");
+            println!("  entries         : {entry_count}");
+            println!("  bytes           : {}", bytes.len());
+            if let Some(ref dest) = out_path {
+                println!("  output          : {}", dest.display());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Executes `noble run` enforcing fail-closed `spec_verified` admission BEFORE any W^X RX mapping.
+pub fn cmd_workflow_run(
+    args: &[String],
+    _explicit_bin_dir: Option<&Path>,
+) -> Result<(), WorkflowError> {
+    let started = Instant::now();
+    let mut npkg_path: Option<PathBuf> = None;
+    let mut cache_dir: Option<PathBuf> = None;
+    let mut cache_key_arg: Option<String> = None;
+    let mut nld1_path: Option<PathBuf> = None;
+    let mut base_ndjson_path: Option<PathBuf> = None;
+    let mut target_decl: Option<String> = None;
+    let mut evidence_path: Option<PathBuf> = None;
+    let mut override_policy = DiagnosticOverride::StrictDefault;
+    let mut exec_diag = ExecDiagnosticMode::NormalVerifiedOnly;
+    let mut format = WorkflowOutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble run [<ARTIFACT.npkg>] [--npkg <PATH>] [--cache-dir <DIR> --cache-key <HEX>] [--nld1 <PATH> [--base <NDJSON>]] [--evidence <JSON>] [--allow-unreplayed-auth-only | --allow-compilation-verified-only] [--unsafe-diagnostic-exec] [--json]"
+                );
+                return Ok(());
+            }
+            "--json" => {
+                format = WorkflowOutputFormat::Json;
+                i += 1;
+            }
+            "--allow-unreplayed-auth-only" => {
+                override_policy = DiagnosticOverride::AllowUnreplayedAuthOnly;
+                i += 1;
+            }
+            "--allow-compilation-verified-only" => {
+                override_policy = DiagnosticOverride::AllowCompilationVerifiedOnly;
+                i += 1;
+            }
+            "--unsafe-diagnostic-exec" => {
+                exec_diag = ExecDiagnosticMode::UnsafeDiagnosticExec;
+                i += 1;
+            }
+            "--npkg" => {
+                npkg_path = Some(PathBuf::from(next_arg(args, &mut i, "--npkg")?));
+            }
+            "--cache-dir" => {
+                cache_dir = Some(PathBuf::from(next_arg(args, &mut i, "--cache-dir")?));
+            }
+            "--cache-key" => {
+                cache_key_arg = Some(next_arg(args, &mut i, "--cache-key")?);
+            }
+            "--nld1" => {
+                nld1_path = Some(PathBuf::from(next_arg(args, &mut i, "--nld1")?));
+            }
+            "--base" => {
+                base_ndjson_path = Some(PathBuf::from(next_arg(args, &mut i, "--base")?));
+            }
+            "--target-decl" => {
+                target_decl = Some(next_arg(args, &mut i, "--target-decl")?);
+            }
+            "--evidence" => {
+                evidence_path = Some(PathBuf::from(next_arg(args, &mut i, "--evidence")?));
+            }
+            other => {
+                if let Some(v) = other.strip_prefix("--npkg=") {
+                    npkg_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--cache-dir=") {
+                    cache_dir = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--cache-key=") {
+                    cache_key_arg = Some(v.to_string());
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--nld1=") {
+                    nld1_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--base=") {
+                    base_ndjson_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--evidence=") {
+                    evidence_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if other.starts_with('-') {
+                    return Err(WorkflowError::usage(format!(
+                        "unknown argument `{other}` for `noble run`"
+                    )));
+                } else {
+                    if npkg_path.is_some() {
+                        return Err(WorkflowError::usage(
+                            "unexpected extra positional argument for `noble run`",
+                        ));
+                    }
+                    npkg_path = Some(PathBuf::from(other));
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    let (npkg_bytes, cached_record, cached_nld1) =
+        load_target_artifact(npkg_path.as_deref(), cache_dir.as_deref(), cache_key_arg.as_deref())?;
+
+    let artifact_blake3 = encode_hex(blake3::hash(&npkg_bytes).as_bytes());
+    let view = verify_npkg_structural_bytes(&npkg_bytes).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_INVALID_ARTIFACT,
+            format!(".npkg structural verification failed: {e}"),
+        )
+    })?;
+    let (embedded_depth, embedded_spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
+
+    let effective_nld1 = match nld1_path.as_deref() {
+        Some(p) => Some(read_regular_file_nofollow(p, MAX_DELTA_WIRE_BYTES as u64)?),
+        None => cached_nld1,
+    };
+    let nld1_summary = match effective_nld1.as_deref() {
+        Some(bytes) => Some(verify_nld1_payload(
+            bytes,
+            base_ndjson_path.as_deref(),
+            target_decl,
+        )?),
+        None => None,
+    };
+
+    let (depth, proof_replayed, resolved_spec_id) = resolve_verification_posture(
+        embedded_depth,
+        embedded_spec_id,
+        evidence_path.as_deref(),
+        cached_record.as_ref(),
+        nld1_summary.as_ref(),
+        &artifact_blake3,
+    )?;
+
+    // Gate BEFORE any executable memory allocation or mprotect(RX) sealing!
+    let eval = evaluate_admission_gate(depth, proof_replayed, override_policy)?;
+    if !eval.admitted {
+        match exec_diag {
+            ExecDiagnosticMode::NormalVerifiedOnly => {
+                return Err(WorkflowError::fail(
+                    E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+                    format!(
+                        "execution refused fail-closed (`admitted=false`, depth=`{}`): pass `--unsafe-diagnostic-exec` for non-admitted diagnostic dry-run",
+                        eval.verification_depth.as_str()
+                    ),
+                ));
+            }
+            ExecDiagnosticMode::UnsafeDiagnosticExec => {
+                let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+                match format {
+                    WorkflowOutputFormat::Json => {
+                        let out = json!({
+                            "ok": true,
+                            "command": "run",
+                            "admitted": false,
+                            "execution_admitted": false,
+                            "unsafe_diagnostic_exec": true,
+                            "wx_rx_mapped": false,
+                            "artifact_blake3": artifact_blake3,
+                            "spec_id": resolved_spec_id,
+                            "verification_depth": eval.verification_depth.as_str(),
+                            "diagnostic_override": eval.diagnostic_override.as_str(),
+                            "reason": "non-admitted diagnostic execution requested via --unsafe-diagnostic-exec",
+                            "elapsed_ms": elapsed_ms,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&out)
+                                .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
+                        );
+                    }
+                    WorkflowOutputFormat::Text => {
+                        println!("NOBLE RUN DIAGNOSTIC (admitted=false, unsafe_diagnostic_exec=true)");
+                        println!("  artifact_blake3    : {artifact_blake3}");
+                        println!("  verification_depth : {}", eval.verification_depth.as_str());
+                    }
+                }
+                return Ok(());
+            }
+        }
+    }
+
+    // Verified `spec_verified` admission succeeded: seal code bytes through zero-unsafe W^X port.
+    let code_bytes = if !view.exec_text_slice().is_empty() {
+        view.exec_text_slice()
+    } else if !view.payload_slice().is_empty() {
+        view.payload_slice()
+    } else {
+        &npkg_bytes[..]
+    };
+    let mut wx_port = SimulatedWxMemoryPort::new(
+        code_bytes.len().saturating_add(SimulatedWxMemoryPort::DEFAULT_PAGE_SIZE),
+    );
+    let region_id = wx_port
+        .alloc_rw_pages(code_bytes.len())
+        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+    wx_port
+        .write_code(region_id, 0, code_bytes)
+        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+    let sealed = wx_port
+        .seal_rx_and_flush(region_id)
+        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+    let state = wx_port
+        .region_state(region_id)
+        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+    if state != WxPageState::RxClean {
+        return Err(WorkflowError::fail(
+            E_NCLI_UNVERIFIED_EXEC_FORBIDDEN,
+            "W^X region failed to transition to RxClean",
+        ));
+    }
+
+    let sealed_code_blake3 = encode_hex(&sealed.code_blake3());
+    let elapsed_ms = (started.elapsed().as_micros() as f64) / 1000.0;
+    match format {
+        WorkflowOutputFormat::Json => {
+            let out = json!({
+                "ok": true,
+                "command": "run",
+                "admitted": true,
+                "execution_admitted": true,
+                "wx_rx_mapped": true,
+                "wx_page_state": "RxClean",
+                "sealed_rx_bytes": sealed.byte_len(),
+                "sealed_rx_page_aligned_bytes": sealed.page_aligned_len(),
+                "sealed_rx_code_blake3": sealed_code_blake3,
+                "artifact_blake3": artifact_blake3,
+                "spec_id": resolved_spec_id,
+                "verification_depth": eval.verification_depth.as_str(),
+                "proof_replayed": eval.proof_replayed,
+                "symbol_count": view.symbols().len(),
+                "elapsed_ms": elapsed_ms,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
+            );
+        }
+        WorkflowOutputFormat::Text => {
+            println!("NOBLE RUN ADMITTED (spec_verified, W^X RxClean):");
+            println!("  artifact_blake3       : {artifact_blake3}");
+            println!("  sealed_rx_code_blake3 : {sealed_code_blake3}");
+            println!(
+                "  wx_pages              : {} B ({} B page-aligned)",
+                sealed.byte_len(),
+                sealed.page_aligned_len()
+            );
+            println!("  elapsed_ms            : {elapsed_ms:.3}");
+        }
+    }
+    Ok(())
+}
+
+/// Executes `noble inspect` (read-only 4-layer inspection of `.nssa`, `.npkg`, dossier, or `.noble-cache/`).
+pub fn cmd_workflow_inspect(args: &[String]) -> Result<(), WorkflowError> {
+    let mut target: Option<PathBuf> = None;
+    let mut format = WorkflowOutputFormat::Text;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "usage: noble inspect <PATH(.nssa | .npkg | .nsto | dossier.json | .noble-cache)> [--json]"
+                );
+                return Ok(());
+            }
+            "--json" => {
+                format = WorkflowOutputFormat::Json;
+                i += 1;
+            }
+            flag @ ("--npkg" | "--nssa" | "--cache-dir" | "--dossier") => {
+                target = Some(PathBuf::from(next_arg(args, &mut i, flag)?));
+            }
+            other => {
+                if other.starts_with('-') {
+                    return Err(WorkflowError::usage(format!(
+                        "unknown argument `{other}` for `noble inspect`"
+                    )));
+                }
+                if target.is_some() {
+                    return Err(WorkflowError::usage(
+                        "unexpected extra positional argument for `noble inspect`",
+                    ));
+                }
+                target = Some(PathBuf::from(other));
+                i += 1;
+            }
+        }
+    }
+
+    let path = target.ok_or_else(|| {
+        WorkflowError::usage(
+            "usage: noble inspect <PATH(.nssa | .npkg | .nsto | dossier.json | .noble-cache)> [--json]",
+        )
+    })?;
+
+    let payload = if path.is_dir() {
+        let cache = NobleCacheStore::new(&path);
+        let keys = cache.list_entries()?;
+        let mut verified_rows = Vec::new();
+        for key in &keys {
+            let hit = cache.lookup_verified(key)?.ok_or_else(|| {
+                WorkflowError::fail(E_NCLI_CACHE_TAMPERED, "listed cache entry missing")
+            })?;
+            verified_rows.push(hit.record.to_json_value());
+        }
+        json!({
+            "ok": true,
+            "command": "inspect",
+            "kind": "noble_cache_dir",
+            "admitted": false,
+            "execution_admitted": false,
+            "path": path.display().to_string(),
+            "entry_count": verified_rows.len(),
+            "entries": verified_rows,
+        })
+    } else if path.extension().and_then(|s| s.to_str()) == Some("nssa") {
+        let bytes = read_regular_file_nofollow(&path, MAX_NSSA_FILE_BYTES)?;
+        let src = String::from_utf8(bytes)
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.to_string()))?;
+        let parsed = parse_nssa_for_view(&src)
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_NSSA, e.message))?;
+        let id = derive_four_layer_identity(&parsed, None, "x86_64-baseline", 4096, src.as_bytes(), None)?;
+        json!({
+            "ok": true,
+            "command": "inspect",
+            "kind": "nssa_kernel",
+            "admitted": false,
+            "execution_admitted": false,
+            "path": path.display().to_string(),
+            "fn_name": parsed.fn_name,
+            "ssa_blake3": parsed.ssa_blake3,
+            "source_blake3": parsed.source_blake3,
+            "spec_id": id.spec_id,
+            "contract_id": id.contract_id,
+            "abi_id": id.abi_id,
+            "has_linear_world": parsed.has_linear_world,
+            "pre_count": parsed.pre_directives.len(),
+            "post_count": parsed.post_annotations.len(),
+            "loop_invariants_total": parsed.loop_invariants_total,
+        })
+    } else if path.extension().and_then(|s| s.to_str()) == Some("json") {
+        let spec_id = extract_dossier_spec_id(&path)?;
+        let bytes = read_regular_file_nofollow(&path, MAX_JSON_FILE_BYTES)?;
+        let file_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
+        json!({
+            "ok": true,
+            "command": "inspect",
+            "kind": "spec_dossier",
+            "admitted": false,
+            "execution_admitted": false,
+            "path": path.display().to_string(),
+            "spec_id": spec_id,
+            "dossier_blake3": file_blake3,
+        })
+    } else {
+        let bytes = read_regular_file_nofollow(&path, NPKG_MAX_FILE_BYTES as u64)?;
+        let artifact_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
+        if bytes.starts_with(b"NSTO") {
+            let nsto = parse_and_verify_nsto(&bytes).map_err(|e| {
+                WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid .nsto: {e}"))
+            })?;
+            json!({
+                "ok": true,
+                "command": "inspect",
+                "kind": "nsto_artifact",
+                "admitted": false,
+                "execution_admitted": false,
+                "path": path.display().to_string(),
+                "artifact_blake3": artifact_blake3,
+                "entry_count": nsto.entry_count(),
+            })
+        } else {
+            let view = verify_npkg_structural_bytes(&bytes).map_err(|e| {
+                WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid .npkg: {e}"))
+            })?;
+            let (depth, spec_id) = inspect_npkg_embedded_depth(view.metadata_slice());
+            let elf_kind = match view.elf_kind() {
+                NpkgElfKind::Exec => "et_exec",
+                NpkgElfKind::Dyn => "et_dyn",
+            };
+            json!({
+                "ok": true,
+                "command": "inspect",
+                "kind": "npkg_container",
+                "admitted": false,
+                "execution_admitted": false,
+                "path": path.display().to_string(),
+                "npkg_format": npkg_format_label(view.format()),
+                "elf_kind": elf_kind,
+                "artifact_blake3": artifact_blake3,
+                "header_spec_id": encode_hex(view.spec_id()),
+                "header_contract_id": encode_hex(view.contract_id()),
+                "header_abi_id": encode_hex(view.abi_id()),
+                "metadata_spec_id": spec_id,
+                "verification_depth": depth.as_str(),
+                "symbol_count": view.symbols().len(),
+                "payload_bytes": view.payload_slice().len(),
+            })
+        }
+    };
+
+    match format {
+        WorkflowOutputFormat::Json => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .map_err(|e| WorkflowError::fail(E_NCLI_IO, e.to_string()))?
+            );
+        }
+        WorkflowOutputFormat::Text => {
+            println!(
+                "NOBLE INSPECT ({}): {}",
+                payload["kind"].as_str().unwrap_or("unknown"),
+                path.display()
+            );
+            println!("  admitted : false (read-only inspection ONLY)");
+            if let Some(obj) = payload.as_object() {
+                for (k, v) in obj {
+                    if !matches!(k.as_str(), "ok" | "command" | "kind" | "admitted" | "execution_admitted" | "entries") {
+                        println!("  {k:<22}: {v}");
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Unified CLI dispatch helper for `noble-tools workflow <build|verify|pack|run|inspect|view> ...`.
+pub fn run_cli(args: &[String]) -> Result<(), String> {
+    let Some(sub) = args.first().map(String::as_str) else {
+        return Err(
+            "usage: noble-tools workflow <build|verify|pack|run|inspect|view> [args...]".to_string(),
+        );
+    };
+    let rest = &args[1..];
+    match sub {
+        "build" => cmd_workflow_build(rest, None).map_err(|e| e.to_string()),
+        "verify" => cmd_workflow_verify(rest, None).map_err(|e| e.to_string()),
+        "pack" => cmd_workflow_pack(rest, None).map_err(|e| e.to_string()),
+        "run" => cmd_workflow_run(rest, None).map_err(|e| e.to_string()),
+        "inspect" => cmd_workflow_inspect(rest).map_err(|e| e.to_string()),
+        "view" => run_view_cli(rest).map_err(|e| e.to_string()),
+        other => Err(format!("unknown workflow subcommand `{other}`")),
+    }
+}
+
+fn load_target_artifact(
+    npkg_path: Option<&Path>,
+    cache_dir: Option<&Path>,
+    cache_key_arg: Option<&str>,
+) -> Result<(Vec<u8>, Option<CacheEntryRecord>, Option<Vec<u8>>), WorkflowError> {
+    if let (Some(cdir), Some(ckey_raw)) = (cache_dir, cache_key_arg) {
+        let store = NobleCacheStore::new(cdir);
+        let key = CacheKey::parse(ckey_raw)?;
+        let hit = store.lookup_verified(&key)?.ok_or_else(|| {
+            WorkflowError::fail(
+                E_NCLI_CACHE_TAMPERED,
+                format!("cache entry `{ckey_raw}` not found in `{}`", cdir.display()),
+            )
+        })?;
+        let bytes = match npkg_path {
+            Some(p) => {
+                let b = read_regular_file_nofollow(p, NPKG_MAX_FILE_BYTES as u64)?;
+                let hex = encode_hex(blake3::hash(&b).as_bytes());
+                if hex != hit.record.identity.artifact_blake3 {
+                    return Err(WorkflowError::fail(
+                        E_NCLI_CACHE_TAMPERED,
+                        format!(
+                            "disk artifact `{}` digest `{hex}` disagrees with cached artifact_blake3 `{}`",
+                            p.display(),
+                            hit.record.identity.artifact_blake3
+                        ),
+                    ));
+                }
+                b
+            }
+            None => hit.npkg_bytes.ok_or_else(|| {
+                WorkflowError::fail(
+                    E_NCLI_CACHE_TAMPERED,
+                    "cached entry has no artifact.npkg bytes",
+                )
+            })?,
+        };
+        return Ok((bytes, Some(hit.record), hit.nld1_bytes));
+    }
+
+    let path = npkg_path.ok_or_else(|| {
+        WorkflowError::usage(
+            "expected `<ARTIFACT.npkg>` (or `--cache-dir <DIR> --cache-key <HEX>`)",
+        )
+    })?;
+    let bytes = read_regular_file_nofollow(path, NPKG_MAX_FILE_BYTES as u64)?;
+    Ok((bytes, None, None))
+}
+
+fn resolve_verification_posture(
+    embedded_depth: VerificationDepth,
+    embedded_spec_id: Option<String>,
+    evidence_path: Option<&Path>,
+    cached_record: Option<&CacheEntryRecord>,
+    nld1_summary: Option<&Nld1ReplaySummary>,
+    artifact_blake3: &str,
+) -> Result<(VerificationDepth, bool, Option<String>), WorkflowError> {
+    let mut depth = embedded_depth;
+    let mut proof_replayed = false;
+    let mut spec_id = embedded_spec_id;
+
+    if let Some(rec) = cached_record {
+        if rec.verification_depth != VerificationDepth::Unverified {
+            depth = rec.verification_depth;
+        }
+        proof_replayed = proof_replayed || rec.proof_replayed;
+        if spec_id.is_none() {
+            spec_id = Some(rec.identity.spec_id.clone());
+        }
+    }
+
+    if let Some(ep) = evidence_path {
+        let ev = parse_external_evidence_file(ep)?;
+        if let Some(ref ev_art) = ev.artifact_blake3 {
+            if ev_art != artifact_blake3 {
+                return Err(WorkflowError::fail(
+                    E_NCLI_INVALID_ARTIFACT,
+                    format!(
+                        "evidence artifact_blake3 `{ev_art}` disagrees with target artifact `{artifact_blake3}`"
+                    ),
+                ));
+            }
+        }
+        depth = ev.verification_depth;
+        proof_replayed = proof_replayed || ev.proof_replayed;
+        if ev.spec_id.is_some() {
+            spec_id = ev.spec_id;
+        }
+    }
+
+    if let Some(nld1) = nld1_summary {
+        if nld1.replayed_by_nostd_kernel {
+            proof_replayed = true;
+        }
+    }
+
+    Ok((depth, proof_replayed, spec_id))
+}
+
+fn npkg_format_label(fmt: NpkgContainerFormat) -> &'static str {
+    match fmt {
+        NpkgContainerFormat::SingleIsaV1 => "npkg/v1",
+        NpkgContainerFormat::FatMultiIsaV1 => "npkg/v1-fat",
+        NpkgContainerFormat::FatMultiIsaV2 => "npkg/v2",
+    }
+}
+
+fn next_arg(args: &[String], idx: &mut usize, flag: &str) -> Result<String, WorkflowError> {
+    let val = args
+        .get(*idx + 1)
+        .ok_or_else(|| WorkflowError::usage(format!("{flag} requires an argument")))?;
+    *idx += 2;
+    Ok(val.clone())
+}
+
+fn require_json_str<'a>(
+    obj: &'a serde_json::Map<String, Value>,
+    key: &str,
+    err_code: &'static str,
+) -> Result<&'a str, WorkflowError> {
+    obj.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| WorkflowError::fail(err_code, format!("missing string field `{key}`")))
+}
+
+fn optional_json_hex64(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+    err_code: &'static str,
+) -> Result<Option<String>, WorkflowError> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            validate_blake3_hex64(s, key).map_err(|e| WorkflowError::fail(err_code, e.message))?;
+            Ok(Some(s.clone()))
+        }
+        Some(_) => Err(WorkflowError::fail(
+            err_code,
+            format!("field `{key}` must be a 64-hex string or null"),
+        )),
+    }
+}
+
+/// Bounded, symlink-rejecting (`O_NOFOLLOW`) regular-file reader.
+fn read_regular_file_nofollow(path: &Path, max_bytes: u64) -> Result<Vec<u8>, WorkflowError> {
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(0x20000); // O_NOFOLLOW on Linux
+    }
+    let file = opts.open(path).map_err(|e| {
+        WorkflowError::fail(
+            E_NCLI_IO,
+            format!("failed to open `{}` (symlinks forbidden): {e}", path.display()),
+        )
+    })?;
+    let meta = file.metadata().map_err(|e| {
+        WorkflowError::fail(E_NCLI_IO, format!("failed to stat `{}`: {e}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(WorkflowError::fail(
+            E_NCLI_IO,
+            format!("`{}` is not a regular file", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(WorkflowError::fail(
+            E_NCLI_IO,
+            format!(
+                "`{}` exceeds {} byte cap ({} bytes)",
+                path.display(),
+                max_bytes,
+                meta.len()
+            ),
+        ));
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).map_err(|e| {
+        WorkflowError::fail(E_NCLI_IO, format!("failed to read `{}`: {e}", path.display()))
+    })?;
+    if buf.len() as u64 > max_bytes {
+        return Err(WorkflowError::fail(
+            E_NCLI_IO,
+            format!("`{}` grew past {} byte cap", path.display(), max_bytes),
+        ));
+    }
+    Ok(buf)
+}
