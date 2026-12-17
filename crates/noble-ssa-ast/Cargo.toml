@@ -18,3 +18,4 @@ experimental-vcgen-annotations = []
 
 [dependencies]
 blake3 = { version = "1.5", default-features = false, features = ["pure"] }
+noble-pcc-elf-core = { path = "../noble-pcc-elf-core" }

@@ -9,6 +9,8 @@
 use alloc::{boxed::Box, collections::{BTreeMap, BTreeSet}, format, string::{String, ToString}, vec::Vec};
 use core::fmt;
 
+use noble_pcc_elf_core::nssa_merkle_core::{self, NssaDefInitBitset, NSSA_MAX_SLOTS};
+
 use crate::ast::{
     AstError, Blake3Hex, ByteOrder, CalleeLookup, CheckedDefInit, EmptyCalleeResolver, LoadWidth,
     MemRegionClass, ResolvedBuiltinCallee, ResolvedSwCallee, ResolvedSwImport, ResolvedSwTarget,
@@ -153,7 +155,7 @@ struct SwParser<'a, R: CalleeLookup> {
     lines: Vec<(usize, String)>, pos: usize, resolver: &'a R, entry_pre: StoreWorldEntryPre,
     #[cfg(feature = "experimental-vcgen-annotations")]
     vcgen: crate::vcgen_annotations::VcGenParserState,
-    slots: BTreeMap<String, usize>, defined: BTreeSet<String>, nesting_depth: usize,
+    slots: BTreeMap<String, usize>, defined: BTreeSet<String>, def_init_bits: NssaDefInitBitset, nesting_depth: usize,
     loop_depth: usize, next_slot: usize, callees: Vec<ResolvedBuiltinCallee>,
     sw_callees: Vec<ResolvedSwCallee>, sw_imports: Vec<ResolvedSwImport>,
     callee_by_hash: BTreeMap<String, usize>, sw_callee_by_hash: BTreeMap<(String, String), usize>,
@@ -172,7 +174,7 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             lines, pos: 0, resolver, entry_pre: StoreWorldEntryPre::default(),
             #[cfg(feature = "experimental-vcgen-annotations")]
             vcgen: crate::vcgen_annotations::VcGenParserState::default(),
-            slots: BTreeMap::new(), defined: BTreeSet::new(), nesting_depth: 0, loop_depth: 0,
+            slots: BTreeMap::new(), defined: BTreeSet::new(), def_init_bits: nssa_merkle_core::def_init_empty(), nesting_depth: 0, loop_depth: 0,
             next_slot: 4, callees: Vec::new(), sw_callees: Vec::new(), sw_imports: Vec::new(),
             callee_by_hash: BTreeMap::new(), sw_callee_by_hash: BTreeMap::new(),
             sw_import_by_id: BTreeMap::new(),
@@ -198,6 +200,10 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             self.slots.insert(key.clone(), s);
             s
         };
+        if slot < NSSA_MAX_SLOTS {
+            self.def_init_bits = nssa_merkle_core::def_init_define_slot(self.def_init_bits, slot)
+                .map_err(|_| parse_err(line_no, format!("slot {slot} exceeds cap {NSSA_MAX_SLOTS}")))?;
+        }
         self.defined.insert(key);
         Ok(slot)
     }
@@ -207,8 +213,13 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         if !self.defined.contains(&key) {
             return Err(coded_err("E_SW_UNINIT_VAR", line_no, format!("read of unassigned SSA variable `{name}`")));
         }
-        self.slots.get(&key).copied()
-            .ok_or_else(|| coded_err("E_SW_UNINIT_VAR", line_no, format!("undefined SSA variable `{name}`")))
+        let slot = self.slots.get(&key).copied()
+            .ok_or_else(|| coded_err("E_SW_UNINIT_VAR", line_no, format!("undefined SSA variable `{name}`")))?;
+        if slot < NSSA_MAX_SLOTS {
+            nssa_merkle_core::def_init_check_read(self.def_init_bits, slot)
+                .map_err(|_| coded_err("E_SW_UNINIT_VAR", line_no, format!("read of unassigned SSA variable `{name}`")))?;
+        }
+        Ok(slot)
     }
 
     fn resolve_operand(&mut self, tok: &str, line_no: usize, stmts: &mut Vec<StoreWorldStmt>) -> Result<usize, AstError> {
@@ -404,6 +415,8 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
             }
             self.defined.insert(vname);
         }
+        self.def_init_bits = nssa_merkle_core::def_init_from_arity(arity)
+            .map_err(|_| parse_err(line_no, "function must declare 1..4 parameters"))?;
         Ok((fn_name, arity))
     }
 
@@ -429,9 +442,10 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         #[cfg(feature = "experimental-vcgen-annotations")]
         self.vcgen.finish_posts(&self.slots, &self.defined)?;
         let (stmts, ret_opt, _close) = self.parse_block(BlockMode::TopLevel)?;
-        if let Some((trail_line, trailing)) = self.lines.get(self.pos) {
+        if nssa_merkle_core::check_whole_input_exhausted(self.pos, self.lines.len()).is_err() {
+            let (trail_line, trailing) = self.lines.get(self.pos).map_or((0, ""), |(l, s)| (*l, s.as_str()));
             return Err(coded_err(
-                "E_SW_TRAILING_SOURCE", *trail_line,
+                "E_SW_TRAILING_SOURCE", trail_line,
                 format!("unexpected trailing source after top-level `}}`: `{trailing}`"),
             ));
         }
@@ -505,7 +519,7 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
                 let close = Self::parse_close_brace(mode, &line, after_brace.trim(), line_no)?;
                 return Ok((stmts, ret_slot, close));
             }
-            if is_top_level && ret_slot.is_some() {
+            if nssa_merkle_core::check_stmt_after_ret(is_top_level, ret_slot.is_some()).is_err() {
                 return Err(coded_err("E_SW_UNREACHABLE_AFTER_RET", line_no, format!("statement `{line}` after terminal `ret` is unreachable")));
             }
             #[cfg(feature = "experimental-vcgen-annotations")]
@@ -691,46 +705,56 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
     }
 
     fn parse_if_stmt(&mut self, rest: &str, line_no: usize, outer_stmts: &mut Vec<StoreWorldStmt>) -> Result<StoreWorldStmt, AstError> {
-        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
-            return Err(coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}")));
-        }
+        let next_depth = nssa_merkle_core::check_enter_nesting_depth(self.nesting_depth).map_err(|_| {
+            coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"))
+        })?;
         let cond_str = rest.strip_suffix('{')
             .ok_or_else(|| parse_err(line_no, "`if` header must end with `{`"))?
             .trim();
         let cond = self.resolve_operand(cond_str, line_no, outer_stmts)?;
 
         let pre_defined = self.defined.clone();
-        self.nesting_depth = self.nesting_depth.saturating_add(1);
+        let pre_bits = self.def_init_bits;
+        self.nesting_depth = next_depth;
         let (then_stmts, _, close) = match self.parse_block(BlockMode::IfThen) {
             Ok(v) => v,
-            Err(e) => { self.nesting_depth = self.nesting_depth.saturating_sub(1); return Err(e); }
+            Err(e) => { self.nesting_depth = nssa_merkle_core::exit_nesting_depth(self.nesting_depth); return Err(e); }
         };
         let then_defined = self.defined.clone();
+        let then_bits = self.def_init_bits;
 
         let else_body = match close {
-            BlockClose::Brace => { self.defined = pre_defined; StoreWorldStmt::Nop }
+            BlockClose::Brace => {
+                self.defined = pre_defined;
+                self.def_init_bits = nssa_merkle_core::def_init_merge_if_else(then_bits, pre_bits);
+                StoreWorldStmt::Nop
+            }
             BlockClose::ElseBrace => {
                 self.defined = pre_defined;
+                self.def_init_bits = pre_bits;
                 let (else_stmts, _, _) = match self.parse_block(BlockMode::ClosedOnly) {
                     Ok(v) => v,
-                    Err(e) => { self.nesting_depth = self.nesting_depth.saturating_sub(1); return Err(e); }
+                    Err(e) => { self.nesting_depth = nssa_merkle_core::exit_nesting_depth(self.nesting_depth); return Err(e); }
                 };
                 self.defined = then_defined.intersection(&self.defined).cloned().collect();
+                self.def_init_bits = nssa_merkle_core::def_init_merge_if_else(then_bits, self.def_init_bits);
                 seq_sw_stmts(else_stmts)
             }
             BlockClose::ElseIf { rest: else_if_rest, line_no: else_if_line } => {
                 self.defined = pre_defined;
+                self.def_init_bits = pre_bits;
                 let mut else_stmts = Vec::new();
                 let nested = match self.parse_if_stmt(&else_if_rest, else_if_line, &mut else_stmts) {
                     Ok(stmt) => stmt,
-                    Err(e) => { self.nesting_depth = self.nesting_depth.saturating_sub(1); return Err(e); }
+                    Err(e) => { self.nesting_depth = nssa_merkle_core::exit_nesting_depth(self.nesting_depth); return Err(e); }
                 };
                 else_stmts.push(nested);
                 self.defined = then_defined.intersection(&self.defined).cloned().collect();
+                self.def_init_bits = nssa_merkle_core::def_init_merge_if_else(then_bits, self.def_init_bits);
                 seq_sw_stmts(else_stmts)
             }
         };
-        self.nesting_depth = self.nesting_depth.saturating_sub(1);
+        self.nesting_depth = nssa_merkle_core::exit_nesting_depth(self.nesting_depth);
         Ok(StoreWorldStmt::IfNz { cond, then_body: Box::new(seq_sw_stmts(then_stmts)), else_body: Box::new(else_body) })
     }
 
@@ -738,28 +762,32 @@ impl<'a, R: CalleeLookup> SwParser<'a, R> {
         &mut self, rest: &str, line_no: usize, outer_stmts: &mut Vec<StoreWorldStmt>,
         #[cfg(feature = "experimental-vcgen-annotations")] pending_invs: Vec<(usize, String)>,
     ) -> Result<StoreWorldStmt, AstError> {
-        if self.nesting_depth >= MAX_SW_NESTING_DEPTH {
-            return Err(coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}")));
-        }
+        let next_depth = nssa_merkle_core::check_enter_nesting_depth(self.nesting_depth).map_err(|_| {
+            coded_err("E_SW_NESTING_TOO_DEEP", line_no, format!("control-flow nesting depth exceeds maximum {MAX_SW_NESTING_DEPTH}"))
+        })?;
         let header = rest.strip_suffix('{').ok_or_else(|| parse_err(line_no, "`for` header must end with `{`"))?.trim();
         let (iter_raw, range_raw) = header.split_once(" in ").ok_or_else(|| parse_err(line_no, "expected `for %i in 0..<count> {`"))?;
         let count_tok = range_raw.trim().strip_prefix("0..").ok_or_else(|| parse_err(line_no, format!("`for` range must start with `0..`, got `{range_raw}`")))?;
         let count_slot = self.resolve_operand(count_tok.trim(), line_no, outer_stmts)?;
         let pre_defined = self.defined.clone();
+        let pre_bits = self.def_init_bits;
         let iter_slot = self.define_var(iter_raw.trim(), line_no)?;
         if iter_slot == count_slot {
             self.defined = pre_defined;
+            self.def_init_bits = pre_bits;
             return Err(parse_err(line_no, "`for` iterator slot must differ from count slot"));
         }
         #[cfg(feature = "experimental-vcgen-annotations")]
         self.vcgen.finish_loop_invs(pending_invs, iter_slot, count_slot, &self.slots, &self.defined)?;
-        self.nesting_depth = self.nesting_depth.saturating_add(1);
+        self.nesting_depth = next_depth;
         self.loop_depth = self.loop_depth.saturating_add(1);
         let body_res = self.parse_block(BlockMode::ClosedOnly);
         self.loop_depth = self.loop_depth.saturating_sub(1);
-        self.nesting_depth = self.nesting_depth.saturating_sub(1);
+        self.nesting_depth = nssa_merkle_core::exit_nesting_depth(self.nesting_depth);
         let (body_stmts, _, _) = body_res?;
+        let body_out_bits = self.def_init_bits;
         self.defined = pre_defined;
+        self.def_init_bits = nssa_merkle_core::def_init_after_for_loop(pre_bits, body_out_bits);
         Ok(StoreWorldStmt::ForLoop { count_slot, iter_slot, body: Box::new(seq_sw_stmts(body_stmts)) })
     }
 }

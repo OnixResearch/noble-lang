@@ -13,8 +13,12 @@
 use std::collections::BTreeSet;
 
 use noble_pcc_elf_core::admission_core::{
-    validate_receipt_bound_authority_coupling, validate_stack_bound_against_evidence,
-    CoreStatementAuthority, CoreVerificationDepth, ReceiptBoundCoreError, StackBoundEvidenceInput,
+    validate_receipt_bound_authority_coupling, CoreStatementAuthority, CoreVerificationDepth,
+    ReceiptBoundCoreError,
+};
+use noble_pcc_elf_core::receipt_admit_core::{
+    classify_receipt_evidence, receipt_state_is_admitted, validate_proven_bound_non_forgery,
+    CoreReceiptEvidenceKind, ProvenBoundNonForgeryError, ProvenBoundNonForgeryInput,
 };
 use noble_verify_core::evidence::ExecutionModel;
 use noble_verify_core::release_receipt_wire as core_receipt_wire;
@@ -266,69 +270,68 @@ fn map_receipt_bound_err(err: ReceiptBoundCoreError, ctx: &str) -> ReleaseDenial
     ReleaseDenial::new(code, format!("{ctx}: {err:?}"))
 }
 
+fn map_proven_bound_nf_err(err: ProvenBoundNonForgeryError, ctx: &str) -> ReleaseDenial {
+    let code = match err {
+        ProvenBoundNonForgeryError::MissingLiveReplay => "E_RELEASE_RECEIPT_UNREPLAYED",
+        ProvenBoundNonForgeryError::EvidenceMismatch => "E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH",
+        ProvenBoundNonForgeryError::ZeroDigest => "E_RELEASE_RECEIPT_ZERO_BOUND_DIGEST",
+        ProvenBoundNonForgeryError::LegacyForbidden => "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
+        ProvenBoundNonForgeryError::InvalidDepth => "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
+        ProvenBoundNonForgeryError::TheoremMismatch => "E_RELEASE_RECEIPT_BOUND_THEOREM_MISMATCH",
+        ProvenBoundNonForgeryError::Unproved => "E_RELEASE_RECEIPT_BOUND_UNPROVED",
+    };
+    ReleaseDenial::new(code, format!("{ctx}: {err:?}"))
+}
+
 impl ReleaseReceipt {
     /// Mint a `ReleaseReceipt` SOLELY from live, checker-issued `ReleaseEvidence`.
-    pub fn from_evidence(evidence: &ReleaseEvidence) -> Self {
-        Self::build_from_evidence(evidence, None)
-    }
+    pub fn from_evidence(evidence: &ReleaseEvidence) -> Self { Self::build_from_evidence(evidence, None) }
 
-    /// Mint a `ReleaseReceipt` cryptographically committing to an evidence-derived [`VerifiedProvenBound`].
-    /// Rejects cross-evidence bound substitution fail-closed (`E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH`).
-    pub fn from_evidence_with_verified_bound(
-        evidence: &ReleaseEvidence,
-        verified_bound: &VerifiedProvenBound,
-    ) -> Result<Self, ReleaseDenial> {
-        if verified_bound.claim_id() != evidence.claim_id() || verified_bound.artifact_blake3() != evidence.artifact_blake3() {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_BOUND_EVIDENCE_MISMATCH",
-                "VerifiedProvenBound claim_id or artifact_blake3 does not match ReleaseEvidence",
-            ));
-        }
-        Self::from_evidence_with_bound(evidence, *verified_bound.commitment_blake3())
-    }
-
-    fn from_evidence_with_bound(
-        evidence: &ReleaseEvidence,
-        certified_bound_blake3: [u8; 32],
-    ) -> Result<Self, ReleaseDenial> {
-        validate_receipt_bound_authority_coupling(
-            true,
-            certified_bound_blake3 != [0u8; 32],
-            map_core_authority(evidence.statement_authority()),
-            map_core_depth(Some(evidence.verification_depth())),
-        )
-        .map_err(|e| map_receipt_bound_err(e, "bound-committed ReleaseReceipt rejected"))?;
-        Ok(Self::build_from_evidence(evidence, Some(hex32(&certified_bound_blake3))))
-    }
-
-    /// Mint a `ReleaseReceipt` cryptographically committing to a validated [`ProvenBound`] backed
-    /// by what `evidence` actually proved (consumer-proved `X86_64StoreWorld` `StaticPeakStackBytes`
-    /// constant bound `>= evidence.certified_max_stack_bytes()`).
-    pub fn from_evidence_with_proven_bound(
-        evidence: &ReleaseEvidence,
-        bound: &ProvenBound,
+    fn verify_bound_non_forgery(
+        evidence: &ReleaseEvidence, bound: &ProvenBound, bound_claim_id: [u8; 32],
+        bound_artifact_blake3: [u8; 32], commitment_blake3: [u8; 32], ctx: &str,
     ) -> Result<Self, ReleaseDenial> {
         let (is_const_bound, declared_bound_bytes) = match bound.expr() {
             BoundExpr::Const(v) => (true, *v),
-            _ => (false, 0u64),
+            BoundExpr::Var(_) | BoundExpr::Linear { coeff: _, var: _, offset: _ }
+            | BoundExpr::Affine2 { coeff_a: _, var_a: _, coeff_b: _, var_b: _, offset: _ }
+            | BoundExpr::Add(_, _) | BoundExpr::Sum(_) | BoundExpr::Mul(_, _) | BoundExpr::Max(_, _) => (false, 0u64),
         };
         let (has_proved_max_stack, proved_max_stack_bytes) = match evidence.certified_max_stack_bytes() {
-            Some(v) => (true, v),
-            None => (false, 0u64),
+            Some(v) => (true, v), None => (false, 0u64),
         };
-        validate_stack_bound_against_evidence(&StackBoundEvidenceInput {
+        validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput {
+            live_triple_kernel_replayed: true,
+            consumer_owned_statement: evidence.statement_authority() == Some(OptionBStatementAuthority::ConsumerGenerated),
+            is_compilation_or_spec_depth: matches!(evidence.verification_depth(), VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified),
+            bound_claim_id, evidence_claim_id: *evidence.claim_id(),
+            bound_artifact_blake3, evidence_artifact_blake3: *evidence.artifact_blake3(), commitment_blake3,
             theorem_verified: evidence.verified_theorems().iter().any(|t| t == bound.theorem_ref()),
-            has_proved_max_stack,
-            proved_max_stack_bytes,
+            has_proved_max_stack, proved_max_stack_bytes,
             is_stack_bytes_unit: bound.unit() == ResourceUnit::StackBytes,
             is_static_peak_stack_rule: bound.accounting_rule() == AccountingRule::StaticPeakStackBytes,
             is_store_world_model: *bound.execution_model() == ExecutionModel::X86_64StoreWorld,
-            input_domain_empty: bound.input_domain().params.is_empty(),
-            is_const_bound,
-            declared_bound_bytes,
-        })
-        .map_err(|e| map_receipt_bound_err(e, "ProvenBound rejected against ReleaseEvidence"))?;
-        Self::from_evidence_with_bound(evidence, compute_proven_bound_commitment(evidence.claim_id(), evidence.artifact_blake3(), bound))
+            input_domain_empty: bound.input_domain().params.is_empty(), is_const_bound, declared_bound_bytes,
+        }).map_err(|e| map_proven_bound_nf_err(e, ctx))?;
+        Ok(Self::build_from_evidence(evidence, Some(hex32(&commitment_blake3))))
+    }
+
+    /// Mint a `ReleaseReceipt` cryptographically committing to an evidence-derived [`VerifiedProvenBound`].
+    pub fn from_evidence_with_verified_bound(evidence: &ReleaseEvidence, verified_bound: &VerifiedProvenBound) -> Result<Self, ReleaseDenial> {
+        Self::verify_bound_non_forgery(
+            evidence, verified_bound.bound(), *verified_bound.claim_id(),
+            *verified_bound.artifact_blake3(), *verified_bound.commitment_blake3(),
+            "VerifiedProvenBound rejected against ReleaseEvidence",
+        )
+    }
+
+    /// Mint a `ReleaseReceipt` cryptographically committing to a validated [`ProvenBound`].
+    pub fn from_evidence_with_proven_bound(evidence: &ReleaseEvidence, bound: &ProvenBound) -> Result<Self, ReleaseDenial> {
+        let commitment = compute_proven_bound_commitment(evidence.claim_id(), evidence.artifact_blake3(), bound);
+        Self::verify_bound_non_forgery(
+            evidence, bound, *evidence.claim_id(), *evidence.artifact_blake3(), commitment,
+            "ProvenBound rejected against ReleaseEvidence",
+        )
     }
 
     fn build_from_evidence(evidence: &ReleaseEvidence, certified_bound_blake3: Option<String>) -> Self {
@@ -481,7 +484,9 @@ impl FormatValidatedUnreplayed {
     pub fn con_ron_declarations_checked(&self) -> usize { self.con_ron_declarations_checked }
     pub fn receipt_blake3(&self) -> &str { &self.receipt_blake3 }
     /// Always returns `false` — offline JSON revalidation is never live proof replay.
-    pub const fn is_live_replayed(&self) -> bool { false }
+    pub fn is_live_replayed(&self) -> bool {
+        receipt_state_is_admitted(classify_receipt_evidence(CoreReceiptEvidenceKind::OfflineFormatRevalidated, false))
+    }
 }
 
 /// Untrusted JSON wire representation for reading v2 receipts from disk.
@@ -849,9 +854,10 @@ pub fn verify_lms_signed_release_receipt(
     let verified_sig = verify_lms_signature(pubkey, &sig, &signing_msg)
         .map_err(|e| ReleaseDenial::new(e.code, e.message))?;
 
+    let offline_state = classify_receipt_evidence(CoreReceiptEvidenceKind::OfflineLmsAuthenticated, false);
     Ok(VerifiedLmsReceiptSignature {
-        offline_non_live_authentication: true,
-        live_replayed: false,
+        offline_non_live_authentication: !receipt_state_is_admitted(offline_state),
+        live_replayed: receipt_state_is_admitted(offline_state),
         subject_kind: validated.subject_kind().to_string(),
         trust_model: validated.trust_model().to_string(),
         receipt_blake3: validated.receipt_blake3().to_string(),

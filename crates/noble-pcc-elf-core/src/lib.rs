@@ -10,6 +10,9 @@ pub mod interval_math;
 pub mod linked_window_core;
 pub mod nld1_nfat_core;
 pub mod npkg_header_core;
+pub mod nssa_merkle_core;
+pub mod pqc_lms_core;
+pub mod receipt_admit_core;
 pub mod store_link_core;
 pub mod text_early_cutoff;
 pub mod wx_hotswap_core;
@@ -690,6 +693,526 @@ mod tests {
         assert_eq!(
             validate_nsto_dep_graph_acyclic(2, &[0], &[0], &mut ranks),
             Err(NstoDepCoreError::DepGraphCycle)
+        );
+    }
+
+    #[test]
+    fn pqc_lms_core_fips202_kats_lms_hss_roundtrip_and_negative_controls() {
+        use crate::pqc_lms_core::{
+            ct_root_eq, keccak_sponge_checked, lmots_chain_step, lmots_derive_kc,
+            lmots_q_with_cksm, lms_internal_hash, lms_leaf_hash, lms_max_leaves,
+            parse_lms_pubkey_wire, sha3_384, sha3_512, shake256, shake256_32,
+            validate_lms_signature_wire, verify_hss_l2_signature_wire, verify_lms_signature_wire,
+            CoreHssL2Verified, CoreLmsTreeHeight, PqcLmsCoreError, D_MESG, HSS_L2_LEVELS,
+            HSS_L2_NSP, LMOTS_P, LMOTS_SHAKE_N32_W8, LMS_MAX_MSG_BYTES, LMS_SHAKE_M32_H5,
+        };
+
+        // FIPS 202 KATs
+        assert_eq!(
+            sha3_384(b"abc"),
+            [
+                0xec, 0x01, 0x49, 0x82, 0x88, 0x51, 0x6f, 0xc9, 0x26, 0x45, 0x9f, 0x58,
+                0xe2, 0xc6, 0xad, 0x8d, 0xf9, 0xb4, 0x73, 0xcb, 0x0f, 0xc0, 0x8c, 0x25,
+                0x96, 0xda, 0x7c, 0xf0, 0xe4, 0x9b, 0xe4, 0xb2, 0x98, 0xd8, 0x8c, 0xea,
+                0x92, 0x7a, 0xc7, 0xf5, 0x39, 0xf1, 0xed, 0xf2, 0x28, 0x37, 0x6d, 0x25,
+            ]
+        );
+        assert_eq!(
+            sha3_512(b"abc")[..8],
+            [0xb7, 0x51, 0x85, 0x0b, 0x1a, 0x57, 0x16, 0x8a]
+        );
+        assert_eq!(
+            shake256_32(b""),
+            [
+                0x46, 0xb9, 0xdd, 0x2b, 0x0b, 0xa8, 0x8d, 0x13, 0x23, 0x3b, 0x3f, 0xeb,
+                0x74, 0x3e, 0xeb, 0x24, 0x3f, 0xcd, 0x52, 0xea, 0x62, 0xb8, 0x1b, 0x82,
+                0xb5, 0x0c, 0x27, 0x64, 0x6e, 0xd5, 0x76, 0x2f,
+            ]
+        );
+        let mut xof_out = [0u8; 200];
+        shake256(&[0x42u8; 300], &mut xof_out);
+        assert_ne!(xof_out, [0u8; 200]);
+        assert!(!keccak_sponge_checked(0, 0x1f, b"x", &mut [0u8; 32]));
+        assert!(!keccak_sponge_checked(200, 0x1f, b"x", &mut [0u8; 32]));
+
+        // Constant-time root comparison
+        let r_a = [0xabu8; 32];
+        let mut r_b = r_a;
+        assert!(ct_root_eq(&r_a, &r_b));
+        r_b[0] ^= 1;
+        assert!(!ct_root_eq(&r_a, &r_b));
+        let mut r_c = r_a;
+        r_c[31] ^= 0x80;
+        assert!(!ct_root_eq(&r_a, &r_c));
+
+        // Winternitz checksum bounds
+        let ck_zero = lmots_q_with_cksm(&[0u8; 32]);
+        assert_eq!([ck_zero[32], ck_zero[33]], (32u16 * 255u16).to_be_bytes());
+        let ck_ff = lmots_q_with_cksm(&[0xffu8; 32]);
+        assert_eq!([ck_ff[32], ck_ff[33]], 0u16.to_be_bytes());
+
+        // Helper to build a tiny deterministic H5 LMS tree + wire pk + wire sig
+        fn build_h5_tree(tree_i: [u8; 16], seed: [u8; 32], leaf_q: u32) -> (std::vec::Vec<[u8; 32]>, [u8; 56]) {
+            let max_leaves = lms_max_leaves(CoreLmsTreeHeight::H5);
+            let mut nodes = vec![[0u8; 32]; (max_leaves as usize) * 2];
+            for q in 0..max_leaves {
+                let kc = if q == leaf_q {
+                    let q_be = q.to_be_bytes();
+                    let mut zs = [[0u8; 32]; LMOTS_P];
+                    for (i, slot) in zs.iter_mut().enumerate() {
+                        let mut sbuf = [0u8; 55];
+                        sbuf[0..16].copy_from_slice(&tree_i);
+                        sbuf[16..20].copy_from_slice(&q_be);
+                        sbuf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+                        sbuf[22] = 0xff;
+                        sbuf[23..55].copy_from_slice(&seed);
+                        let mut tmp = shake256_32(&sbuf);
+                        for j in 0..255u8 {
+                            tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                        }
+                        *slot = tmp;
+                    }
+                    lmots_derive_kc(&tree_i, &q_be, &zs)
+                } else {
+                    let mut tag = [0u8; 52];
+                    tag[0..16].copy_from_slice(&tree_i);
+                    tag[16..20].copy_from_slice(&q.to_be_bytes());
+                    tag[20..52].copy_from_slice(&seed);
+                    shake256_32(&tag)
+                };
+                nodes[(max_leaves + q) as usize] = lms_leaf_hash(&tree_i, CoreLmsTreeHeight::H5, q, &kc);
+            }
+            for r in (1..max_leaves as usize).rev() {
+                nodes[r] = lms_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
+            }
+            let mut pk = [0u8; 56];
+            pk[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+            pk[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            pk[8..24].copy_from_slice(&tree_i);
+            pk[24..56].copy_from_slice(&nodes[1]);
+            (nodes, pk)
+        }
+        fn sign_h5(nodes: &[[u8; 32]], tree_i: [u8; 16], seed: [u8; 32], q: u32, c: [u8; 32], msg: &[u8]) -> std::vec::Vec<u8> {
+            let q_be = q.to_be_bytes();
+            let mut q_in = std::vec::Vec::new();
+            q_in.extend_from_slice(&tree_i);
+            q_in.extend_from_slice(&q_be);
+            q_in.extend_from_slice(&D_MESG);
+            q_in.extend_from_slice(&c);
+            q_in.extend_from_slice(msg);
+            let q_cksm = lmots_q_with_cksm(&shake256_32(&q_in));
+            let mut sig = std::vec::Vec::new();
+            sig.extend_from_slice(&q_be);
+            sig.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            sig.extend_from_slice(&c);
+            for i in 0..LMOTS_P {
+                let mut sbuf = [0u8; 55];
+                sbuf[0..16].copy_from_slice(&tree_i);
+                sbuf[16..20].copy_from_slice(&q_be);
+                sbuf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+                sbuf[22] = 0xff;
+                sbuf[23..55].copy_from_slice(&seed);
+                let mut tmp = shake256_32(&sbuf);
+                for j in 0..q_cksm[i] {
+                    tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                }
+                sig.extend_from_slice(&tmp);
+            }
+            sig.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+            let mut node_num = (32 + q) as usize;
+            for _ in 0..5 {
+                sig.extend_from_slice(&nodes[node_num ^ 1]);
+                node_num >>= 1;
+            }
+            sig
+        }
+
+        let (root_nodes, root_lms_pk) = build_h5_tree([0x11u8; 16], [0x22u8; 32], 3);
+        let (child_nodes, child_lms_pk) = build_h5_tree([0x33u8; 16], [0x44u8; 32], 9);
+        assert!(parse_lms_pubkey_wire(&root_lms_pk).is_ok());
+        assert_eq!(parse_lms_pubkey_wire(&root_lms_pk[..55]), Err(PqcLmsCoreError::BadPubkeyLen));
+
+        let msg = b"verus-verified-pqc-lms-core-message";
+        let sig0 = sign_h5(&root_nodes, [0x11u8; 16], [0x22u8; 32], 3, [0x55u8; 32], &child_lms_pk);
+        let sig1 = sign_h5(&child_nodes, [0x33u8; 16], [0x44u8; 32], 9, [0x66u8; 32], msg);
+        assert!(validate_lms_signature_wire(&sig1).is_ok());
+        assert!(verify_lms_signature_wire(&child_lms_pk, &sig1, msg).is_ok());
+
+        // Single-level negative controls
+        assert_eq!(
+            verify_lms_signature_wire(&child_lms_pk, &sig1, &vec![0u8; LMS_MAX_MSG_BYTES + 1]),
+            Err(PqcLmsCoreError::MsgTooLong)
+        );
+        let mut tampered_msg = msg.to_vec();
+        tampered_msg[0] ^= 1;
+        assert_eq!(
+            verify_lms_signature_wire(&child_lms_pk, &sig1, &tampered_msg),
+            Err(PqcLmsCoreError::RootMismatch)
+        );
+        let mut oob_sig = sig1.clone();
+        oob_sig[0..4].copy_from_slice(&32u32.to_be_bytes());
+        assert_eq!(
+            verify_lms_signature_wire(&child_lms_pk, &oob_sig, msg),
+            Err(PqcLmsCoreError::OobLeaf)
+        );
+
+        // 2-level HSS roundtrip & negative controls
+        let mut hss_pk = [0u8; 60];
+        hss_pk[0..4].copy_from_slice(&HSS_L2_LEVELS.to_be_bytes());
+        hss_pk[4..60].copy_from_slice(&root_lms_pk);
+        let mut hss_sig = std::vec::Vec::new();
+        hss_sig.extend_from_slice(&HSS_L2_NSP.to_be_bytes());
+        hss_sig.extend_from_slice(&sig0);
+        hss_sig.extend_from_slice(&child_lms_pk);
+        hss_sig.extend_from_slice(&sig1);
+
+        assert_eq!(
+            verify_hss_l2_signature_wire(&hss_pk, &hss_sig, msg),
+            Ok(CoreHssL2Verified {
+                height: CoreLmsTreeHeight::H5,
+                level0_q: 3,
+                level1_q: 9,
+            })
+        );
+        assert_eq!(
+            verify_hss_l2_signature_wire(&hss_pk, &hss_sig, &tampered_msg),
+            Err(PqcLmsCoreError::RootMismatch)
+        );
+        let mut bad_levels_pk = hss_pk;
+        bad_levels_pk[0..4].copy_from_slice(&3u32.to_be_bytes());
+        assert_eq!(
+            verify_hss_l2_signature_wire(&bad_levels_pk, &hss_sig, msg),
+            Err(PqcLmsCoreError::BadHssLevels)
+        );
+        let mut bad_nsp_sig = hss_sig;
+        bad_nsp_sig[0..4].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(
+            verify_hss_l2_signature_wire(&hss_pk, &bad_nsp_sig, msg),
+            Err(PqcLmsCoreError::BadHssNsp)
+        );
+    }
+
+    #[test]
+    fn nssa_merkle_core_nesting_def_init_and_injective_header_framing() {
+        use crate::nssa_merkle_core::{
+            blake3_domain_hash_nostd, check_enter_nesting_depth, check_stmt_after_ret,
+            check_whole_input_exhausted, checked_usize_to_u32, decode_merkle_v2_header,
+            def_init_after_for_loop, def_init_check_read, def_init_define_slot,
+            def_init_from_arity, def_init_merge_if_else, encode_merkle_edge_builtin,
+            encode_merkle_edge_sw, encode_merkle_v2_header, exit_nesting_depth,
+            verify_merkle_v2_header_prefix_and_body, NssaMerkleCoreError, NssaMerkleHeaderV2,
+            NSSA_MAX_NESTING_DEPTH, NSSA_MAX_SLOTS, NSSA_TAG_EDGE_BUILTIN,
+            NSSA_TAG_EDGE_SW_CALLEE, NSSA_TAG_EDGE_SW_IMPORT,
+        };
+        use crate::text_early_cutoff::Blake3HasherNoStd;
+
+        // Nesting depth cap <= 64
+        assert_eq!(check_enter_nesting_depth(0), Ok(1));
+        assert_eq!(check_enter_nesting_depth(63), Ok(64));
+        assert_eq!(
+            check_enter_nesting_depth(NSSA_MAX_NESTING_DEPTH),
+            Err(NssaMerkleCoreError::NestingDepthExceeded)
+        );
+        assert_eq!(exit_nesting_depth(64), 63);
+        assert_eq!(exit_nesting_depth(0), 0);
+
+        // Terminal ret & whole-input exhaustion
+        assert_eq!(check_stmt_after_ret(true, false), Ok(()));
+        assert_eq!(check_stmt_after_ret(false, true), Ok(()));
+        assert_eq!(check_stmt_after_ret(true, true), Err(NssaMerkleCoreError::UnreachableAfterRet));
+        assert_eq!(check_whole_input_exhausted(12, 12), Ok(()));
+        assert_eq!(
+            check_whole_input_exhausted(11, 12),
+            Err(NssaMerkleCoreError::TrailingSourceForbidden)
+        );
+        assert_eq!(checked_usize_to_u32(42), Ok(42));
+
+        // Definite assignment monotonicity: if/else intersection & 0-trip loop preservation
+        assert_eq!(def_init_from_arity(0), Err(NssaMerkleCoreError::InvalidArity));
+        assert_eq!(def_init_from_arity(5), Err(NssaMerkleCoreError::InvalidArity));
+        let pre = def_init_from_arity(2).expect("arity 2");
+        assert_eq!(def_init_check_read(pre, 0), Ok(()));
+        assert_eq!(def_init_check_read(pre, 1), Ok(()));
+        assert_eq!(def_init_check_read(pre, 2), Err(NssaMerkleCoreError::UnassignedSlotRead));
+        assert_eq!(def_init_check_read(pre, NSSA_MAX_SLOTS), Err(NssaMerkleCoreError::SlotOutOfRange));
+
+        let then_bs = def_init_define_slot(def_init_define_slot(pre, 4).unwrap(), 5).unwrap();
+        let else_bs = def_init_define_slot(def_init_define_slot(pre, 4).unwrap(), 6).unwrap();
+        let joined = def_init_merge_if_else(then_bs, else_bs);
+        assert_eq!(def_init_check_read(joined, 0), Ok(()));
+        assert_eq!(def_init_check_read(joined, 4), Ok(()));
+        assert_eq!(def_init_check_read(joined, 5), Err(NssaMerkleCoreError::UnassignedSlotRead));
+        assert_eq!(def_init_check_read(joined, 6), Err(NssaMerkleCoreError::UnassignedSlotRead));
+
+        // 0-trip for loop MUST NOT let loop-body-only definitions escape
+        let loop_body_bs = def_init_define_slot(joined, 7).unwrap();
+        let after_loop = def_init_after_for_loop(joined, loop_body_bs);
+        assert_eq!(def_init_check_read(after_loop, 4), Ok(()));
+        assert_eq!(def_init_check_read(after_loop, 7), Err(NssaMerkleCoreError::UnassignedSlotRead));
+
+        // Canonical Merkle v2 header roundtrip & corruption rejection
+        let hdr = NssaMerkleHeaderV2 {
+            arity: 3,
+            num_slots: 16,
+            ret_slot: 15,
+            entry_pre_blake3: [0x5au8; 32],
+            edge_count: 2,
+        };
+        let encoded = encode_merkle_v2_header(&hdr);
+        assert_eq!(decode_merkle_v2_header(&encoded), Ok(hdr));
+        assert_eq!(decode_merkle_v2_header(&encoded[..70]), Err(NssaMerkleCoreError::TruncatedHeader));
+        let mut bad_magic = encoded;
+        bad_magic[0] ^= 1;
+        assert_eq!(decode_merkle_v2_header(&bad_magic), Err(NssaMerkleCoreError::BadMagicHeader));
+        let mut bad_tag = encoded;
+        bad_tag[20] ^= 1;
+        assert_eq!(decode_merkle_v2_header(&bad_tag), Err(NssaMerkleCoreError::BadNodeTag));
+        let mut bad_ver = encoded;
+        bad_ver[21] = 3;
+        assert_eq!(decode_merkle_v2_header(&bad_ver), Err(NssaMerkleCoreError::BadFormatVersion));
+
+        // Edges & prefix/body split
+        let b_edge = encode_merkle_edge_builtin(1, 0x05, &[0x11u8; 32]);
+        assert_eq!(b_edge[0], NSSA_TAG_EDGE_BUILTIN);
+        assert!(encode_merkle_edge_sw(NSSA_TAG_EDGE_SW_IMPORT, 2, 1, 3, &[0x22u8; 32], &[0x33u8; 32]).is_ok());
+        assert!(encode_merkle_edge_sw(NSSA_TAG_EDGE_SW_CALLEE, 3, 2, 4, &[0x44u8; 32], &[0x55u8; 32]).is_ok());
+        assert_eq!(
+            encode_merkle_edge_sw(NSSA_TAG_EDGE_BUILTIN, 0, 0, 1, &[0u8; 32], &[0u8; 32]),
+            Err(NssaMerkleCoreError::BadEdgeTag)
+        );
+
+        let mut raw_full = encoded.to_vec();
+        raw_full.push(0x99);
+        assert_eq!(verify_merkle_v2_header_prefix_and_body(&raw_full, &encoded), Ok(encoded.len()));
+        assert_eq!(
+            verify_merkle_v2_header_prefix_and_body(&encoded, &encoded),
+            Err(NssaMerkleCoreError::EmptyBodySlice)
+        );
+        assert_eq!(
+            verify_merkle_v2_header_prefix_and_body(&bad_tag, &encoded),
+            Err(NssaMerkleCoreError::HeaderPrefixMismatch)
+        );
+
+        // Domain-separated BLAKE3 parity
+        let mut ref_h = Blake3HasherNoStd::new();
+        ref_h.update(b"test-domain");
+        ref_h.update(&[0u8]);
+        ref_h.update(b"payload");
+        assert_eq!(blake3_domain_hash_nostd(b"test-domain", b"payload"), ref_h.finalize());
+    }
+
+    #[test]
+    fn receipt_admit_core_non_promotion_spec_join_claim_join_and_bound_non_forgery() {
+        use crate::receipt_admit_core::{
+            classify_receipt_evidence, receipt_state_is_admitted, receipt_state_is_spec_verified,
+            transition_receipt_state_without_replay, validate_claim_registry_join_pair,
+            validate_proven_bound_non_forgery, validate_spec_verified_join, ClaimJoinPairError,
+            ClaimJoinPairInput, CoreClaimKind, CoreClaimProvenance, CoreReceiptAdmissionState,
+            CoreReceiptEvidenceKind, ProvenBoundNonForgeryError, ProvenBoundNonForgeryInput,
+            ReceiptAdmitCoreError, SpecVerifiedJoinInput,
+        };
+
+        // 1. authenticated_unreplayed and statement_checked_unadmitted can NEVER promote!
+        for kind in [
+            CoreReceiptEvidenceKind::OfflineFormatRevalidated,
+            CoreReceiptEvidenceKind::OfflineLmsAuthenticated,
+            CoreReceiptEvidenceKind::DiagnosticStatementReplay,
+        ] {
+            for spec_ok in [false, true] {
+                let st = classify_receipt_evidence(kind, spec_ok);
+                assert!(!receipt_state_is_admitted(st));
+                assert!(!receipt_state_is_spec_verified(st));
+            }
+        }
+        assert_eq!(
+            transition_receipt_state_without_replay(
+                CoreReceiptAdmissionState::AuthenticatedUnreplayed,
+                CoreReceiptAdmissionState::CompilationVerifiedAdmitted,
+            ),
+            Err(ReceiptAdmitCoreError::CannotPromoteUnreplayed)
+        );
+        assert_eq!(
+            transition_receipt_state_without_replay(
+                CoreReceiptAdmissionState::AuthenticatedUnreplayed,
+                CoreReceiptAdmissionState::SpecVerifiedAdmitted,
+            ),
+            Err(ReceiptAdmitCoreError::CannotPromoteUnreplayed)
+        );
+        assert_eq!(
+            transition_receipt_state_without_replay(
+                CoreReceiptAdmissionState::StatementCheckedUnadmitted,
+                CoreReceiptAdmissionState::CompilationVerifiedAdmitted,
+            ),
+            Err(ReceiptAdmitCoreError::CannotPromoteStatementChecked)
+        );
+        assert_eq!(
+            transition_receipt_state_without_replay(
+                CoreReceiptAdmissionState::StatementCheckedUnadmitted,
+                CoreReceiptAdmissionState::SpecVerifiedAdmitted,
+            ),
+            Err(ReceiptAdmitCoreError::CannotPromoteStatementChecked)
+        );
+        assert_eq!(
+            transition_receipt_state_without_replay(
+                CoreReceiptAdmissionState::AuthenticatedUnreplayed,
+                CoreReceiptAdmissionState::Rejected,
+            ),
+            Ok(CoreReceiptAdmissionState::Rejected)
+        );
+
+        // 2. spec_verified strictly requires joined (translation + non-vacuity at exact signed stack + pinned spec eq) on identical 4-tuple
+        let valid_spec_join = SpecVerifiedJoinInput {
+            live_triple_kernel_replayed: true,
+            consumer_owned_statement: true,
+            has_translation_proof: true,
+            has_non_vacuity_entry_witness: true,
+            entry_witness_stack_bound_bytes: 4096,
+            signed_stack_bound_bytes: 4096,
+            has_pinned_spec_equality: true,
+            translation_spec_id: [1u8; 32],
+            spec_eq_spec_id: [1u8; 32],
+            translation_contract_id: [2u8; 32],
+            spec_eq_contract_id: [2u8; 32],
+            translation_canonical_ssa_blake3: [3u8; 32],
+            spec_eq_canonical_ssa_blake3: [3u8; 32],
+            translation_artifact_blake3: [4u8; 32],
+            spec_eq_artifact_blake3: [4u8; 32],
+        };
+        assert_eq!(
+            validate_spec_verified_join(&valid_spec_join),
+            Ok(CoreReceiptAdmissionState::SpecVerifiedAdmitted)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { live_triple_kernel_replayed: false, ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::MissingLiveReplay)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { has_non_vacuity_entry_witness: false, ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::MissingNonVacuityEntryWitness)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { entry_witness_stack_bound_bytes: 2048, ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::StackBoundMismatch)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput {
+                entry_witness_stack_bound_bytes: u64::MAX,
+                signed_stack_bound_bytes: u64::MAX,
+                ..valid_spec_join
+            }),
+            Err(ReceiptAdmitCoreError::StackBoundMismatch)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { has_pinned_spec_equality: false, ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::MissingPinnedSpecEquality)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { spec_eq_spec_id: [9u8; 32], ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::SpecIdMismatch)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { spec_eq_contract_id: [9u8; 32], ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::ContractIdMismatch)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { spec_eq_canonical_ssa_blake3: [9u8; 32], ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::CanonicalSsaMismatch)
+        );
+        assert_eq!(
+            validate_spec_verified_join(&SpecVerifiedJoinInput { spec_eq_artifact_blake3: [9u8; 32], ..valid_spec_join }),
+            Err(ReceiptAdmitCoreError::ArtifactMismatch)
+        );
+
+        // 3. ClaimRegistry pairwise join & provenance monotonicity
+        let valid_pair = ClaimJoinPairInput {
+            br_kind: CoreClaimKind::ByteRefinement,
+            sp_kind: CoreClaimKind::SourceProperty,
+            target_spec_id: [1u8; 32],
+            target_contract_id: [2u8; 32],
+            target_canonical_ssa_blake3: [3u8; 32],
+            target_artifact_blake3: [4u8; 32],
+            br_spec_id: [1u8; 32],
+            br_contract_id: [2u8; 32],
+            br_canonical_ssa_blake3: [3u8; 32],
+            br_artifact_blake3: [4u8; 32],
+            sp_spec_id: [1u8; 32],
+            sp_contract_id: [2u8; 32],
+            sp_canonical_ssa_blake3: [3u8; 32],
+            br_abi_id: [5u8; 32],
+            sp_abi_id: [5u8; 32],
+            entry_symbol_matches: true,
+            sp_observation_model_nonempty: true,
+            br_observation_model_nonempty: true,
+            has_nonempty_composition_theorem: true,
+            assumptions_match: true,
+            br_provenance: CoreClaimProvenance::CheckerReplayed,
+            sp_provenance: CoreClaimProvenance::CheckerReplayed,
+        };
+        assert_eq!(validate_claim_registry_join_pair(&valid_pair), Ok(CoreClaimProvenance::CheckerReplayed));
+        assert_eq!(
+            validate_claim_registry_join_pair(&ClaimJoinPairInput {
+                sp_provenance: CoreClaimProvenance::DeclarativeDisplayOnly,
+                ..valid_pair
+            }),
+            Ok(CoreClaimProvenance::DeclarativeDisplayOnly)
+        );
+        assert_eq!(
+            validate_claim_registry_join_pair(&ClaimJoinPairInput { br_kind: CoreClaimKind::ObservedRun, ..valid_pair }),
+            Err(ClaimJoinPairError::MissingByteRefinement)
+        );
+        assert_eq!(
+            validate_claim_registry_join_pair(&ClaimJoinPairInput { sp_abi_id: [9u8; 32], ..valid_pair }),
+            Err(ClaimJoinPairError::ClaimMetadataMismatch)
+        );
+        assert_eq!(
+            validate_claim_registry_join_pair(&ClaimJoinPairInput { has_nonempty_composition_theorem: false, ..valid_pair }),
+            Err(ClaimJoinPairError::MissingCompositionTheorem)
+        );
+        assert_eq!(
+            validate_claim_registry_join_pair(&ClaimJoinPairInput { assumptions_match: false, ..valid_pair }),
+            Err(ClaimJoinPairError::ClaimAssumptionMismatch)
+        );
+
+        // 4. ProvenBound non-forgery & cross-evidence rejection
+        let valid_bound = ProvenBoundNonForgeryInput {
+            live_triple_kernel_replayed: true,
+            consumer_owned_statement: true,
+            is_compilation_or_spec_depth: true,
+            bound_claim_id: [7u8; 32],
+            evidence_claim_id: [7u8; 32],
+            bound_artifact_blake3: [8u8; 32],
+            evidence_artifact_blake3: [8u8; 32],
+            commitment_blake3: [9u8; 32],
+            theorem_verified: true,
+            has_proved_max_stack: true,
+            proved_max_stack_bytes: 4096,
+            is_stack_bytes_unit: true,
+            is_static_peak_stack_rule: true,
+            is_store_world_model: true,
+            input_domain_empty: true,
+            is_const_bound: true,
+            declared_bound_bytes: 4096,
+        };
+        assert_eq!(validate_proven_bound_non_forgery(&valid_bound), Ok(()));
+        assert_eq!(
+            validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput { bound_claim_id: [1u8; 32], ..valid_bound }),
+            Err(ProvenBoundNonForgeryError::EvidenceMismatch)
+        );
+        assert_eq!(
+            validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput { commitment_blake3: [0u8; 32], ..valid_bound }),
+            Err(ProvenBoundNonForgeryError::ZeroDigest)
+        );
+        assert_eq!(
+            validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput { declared_bound_bytes: 4095, ..valid_bound }),
+            Err(ProvenBoundNonForgeryError::Unproved)
+        );
+        assert_eq!(
+            validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput { declared_bound_bytes: u64::MAX, ..valid_bound }),
+            Err(ProvenBoundNonForgeryError::Unproved)
+        );
+        assert_eq!(
+            validate_proven_bound_non_forgery(&ProvenBoundNonForgeryInput { live_triple_kernel_replayed: false, ..valid_bound }),
+            Err(ProvenBoundNonForgeryError::MissingLiveReplay)
         );
     }
 }
