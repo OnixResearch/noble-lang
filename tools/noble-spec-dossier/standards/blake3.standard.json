@@ -1,0 +1,150 @@
+{
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"2f6d0a526f4a4b4a1e1bc29677406588e3610ae75b3a2f394ef5797e9331da76\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"eb88fd87cab7f14af39b5016b0431c3403b9791517b240d816bf195b56edc9c6\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"blake3\"}}",
+  "dossier": {
+    "assumption_ledger": [
+      {
+        "id": "A1",
+        "statement": "Triple-kernel Lean 4.35 (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh) + x86-64 physical silicon"
+      }
+    ],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "af4cf7cf84631fd4b488bc70382b1d9ccff189c3ff18553e944f51312a55fa2c",
+      "lean_defs": [
+        "blake3Compress",
+        "blake3CompressBytes",
+        "blake3G",
+        "blake3IV",
+        "blake3PermMsg",
+        "blake3Round",
+        "blake3Rounds"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "capability_manifest": [
+      "mem.region.ro"
+    ],
+    "decision_table": [
+      {
+        "condition": "input satisfies mechanized RFC/FIPS/SP-800 predicate",
+        "outcome": "accept_canonical_standard",
+        "precedence": 1,
+        "state_mutation": "writes canonical output / returns 0",
+        "tag": 0
+      },
+      {
+        "condition": "any non-canonical, tampered, or out-of-bounds input",
+        "outcome": "reject_fail_closed",
+        "precedence": 2,
+        "state_mutation": "fail-closed error code, zero plaintext leakage",
+        "tag": -1
+      }
+    ],
+    "dossier_blake3": "3b3fc741417d92fb314707b5d4d4e0998029bbde0be6b95ca575189e1aa8b181",
+    "dual_spec_agreement": {
+      "agreed": true,
+      "proof_authority": "lean_4_35_triple_kernel_correspondence",
+      "theorem": "NobleStandardsSpecLib.std_blake3_correspondence"
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "81ed774966482fa32b06f553639474ad6c298abf7c6847f1cf859dda6900505c",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 512,
+          "target": "x86_64-unknown-linux-gnu"
+        }
+      ],
+      "contract_id": "2f6d0a526f4a4b4a1e1bc29677406588e3610ae75b3a2f394ef5797e9331da76",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "eb88fd87cab7f14af39b5016b0431c3403b9791517b240d816bf195b56edc9c6",
+      "spec_sem_id": "noble-standard-blake3-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 3,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "killed": true,
+          "mutant_id": "m_boundary_off_by_one"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_constant_bitflip"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_accept_malformed_input"
+        }
+      ],
+      "survived_count": 0,
+      "total_mutants": 3
+    },
+    "oom_success_region": {
+      "allocation_free": true,
+      "stack_only_bytes_max": 512
+    },
+    "oracle_vectors": [
+      {
+        "kind": "lean_kernel_kat",
+        "standard_id": "blake3",
+        "theorem": "NobleStandardsSpecLib.std_blake3_correspondence",
+        "vector_blake3": "855a187120e945873c26c072036a7e34d16a4826602b25ff941fe3d4ccaac05f"
+      }
+    ],
+    "pod_store_invariant": {
+      "no_raw_ptrs": true,
+      "pod_only": true
+    },
+    "preconditions": {
+      "disjoint_buffers": true,
+      "max_input_bytes": 65536,
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "release_profile": true,
+    "requirement_blake3": "ef289c210d077fab3f314161b15bbf1a90ed7c4d45a99bca3bbf6f93f5bff081",
+    "requirement_id": "REQ-RFCSPEC-BLAKE3",
+    "requirement_text": "Mechanized Lean 4.35 specification and correspondence theorem `NobleStandardsSpecLib.std_blake3_correspondence` for BLAKE3 Specification v1 (`blake3`) with official KAT proofs and 100% secondary mutation kill rate.",
+    "residual_assumptions": [
+      "physical_cpu_silicon",
+      "microarchitectural_side_channels",
+      "pinned_external_verifier_binaries"
+    ],
+    "reviewer_signoff": {
+      "self_generated_not_cryptographic_signature": true
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "official_kat_positive",
+        "outcome": "accept_canonical_standard",
+        "summary": "Kernel-verified inside NobleStandardsSpecLib.std_blake3_correspondence"
+      },
+      {
+        "name": "official_kat_negative",
+        "outcome": "reject_fail_closed",
+        "summary": "Fail-closed negative control verified inside NobleStandardsSpecLib.std_blake3_correspondence"
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "standard_spec_binding": {
+      "standard_id": "blake3",
+      "standard_spec_theorem": "NobleStandardsSpecLib.std_blake3_correspondence",
+      "standard_spec_theorem_blake3": "3fd6ca5961350c79fc558a996d41009d3bbeffe47e9cdfdda5171668d9cf26e6",
+      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "title": "BLAKE3 Specification v1 (blake3) Mechanized Standard-Spec Dossier v2"
+  },
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"af4cf7cf84631fd4b488bc70382b1d9ccff189c3ff18553e944f51312a55fa2c\",\"lean_defs\":[\"blake3Compress\",\"blake3CompressBytes\",\"blake3G\",\"blake3IV\",\"blake3PermMsg\",\"blake3Round\",\"blake3Rounds\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def blake3Compress (cv : StdBlake3Cv) (block : StdBlake3Words16) (counter : BitVec 64) (blockLen flags : BitVec 32) : StdBlake3Words16 := let t0 : BitVec 32 := BitVec.extractLsb' 0 32 counter let t1 : BitVec 32 := BitVec.extractLsb' 32 32 counter let s0 : StdBlake3Words16 := { w0 := cv.c0, w1 := cv.c1, w2 := cv.c2, w3 := cv.c3 w4 := cv.c4, w5 := cv.c5, w6 := cv.c6, w7 := cv.c7 w8 := 0x6a09e667#32, w9 := 0xbb67ae85#32, w10 := 0x3c6ef372#32, w11 := 0xa54ff53a#32 w12 := t0, w13 := t1, w14 := blockLen, w15 := flags } let sf := blake3Rounds 7 s0 block { w0 := sf.w0 ^^^ sf.w8, w1 := sf.w1 ^^^ sf.w9 w2 := sf.w2 ^^^ sf.w10, w3 := sf.w3 ^^^ sf.w11 w4 := sf.w4 ^^^ sf.w12, w5 := sf.w5 ^^^ sf.w13 w6 := sf.w6 ^^^ sf.w14, w7 := sf.w7 ^^^ sf.w15 w8 := sf.w8 ^^^ cv.c0, w9 := sf.w9 ^^^ cv.c1 w10 := sf.w10 ^^^ cv.c2, w11 := sf.w11 ^^^ cv.c3 w12 := sf.w12 ^^^ cv.c4, w13 := sf.w13 ^^^ cv.c5 w14 := sf.w14 ^^^ cv.c6, w15 := sf.w15 ^^^ cv.c7 }\\ndef blake3CompressBytes (cv : StdBlake3Cv) (block : StdBlake3Words16) (counter : BitVec 64) (blockLen flags : BitVec 32) : List Nat := let s := blake3Compress cv block counter blockLen flags u32LeBytes s.w0 ++ u32LeBytes s.w1 ++ u32LeBytes s.w2 ++ u32LeBytes s.w3 ++ u32LeBytes s.w4 ++ u32LeBytes s.w5 ++ u32LeBytes s.w6 ++ u32LeBytes s.w7 ++ u32LeBytes s.w8 ++ u32LeBytes s.w9 ++ u32LeBytes s.w10 ++ u32LeBytes s.w11 ++ u32LeBytes s.w12 ++ u32LeBytes s.w13 ++ u32LeBytes s.w14 ++ u32LeBytes s.w15\\n@[inline] def blake3G (a b c d mx my : BitVec 32) : BitVec 32 × BitVec 32 × BitVec 32 × BitVec 32 := let a1 := a + b + mx let d1 := BitVec.rotateRight (d ^^^ a1) 16 let c1 := c + d1 let b1 := BitVec.rotateRight (b ^^^ c1) 12 let a2 := a1 + b1 + my let d2 := BitVec.rotateRight (d1 ^^^ a2) 8 let c2 := c1 + d2 let b2 := BitVec.rotateRight (b1 ^^^ c2) 7 (a2, b2, c2, d2)\\ndef blake3IV : StdBlake3Cv where c0 := 0x6a09e667#32 c1 := 0xbb67ae85#32 c2 := 0x3c6ef372#32 c3 := 0xa54ff53a#32 c4 := 0x510e527f#32 c5 := 0x9b05688c#32 c6 := 0x1f83d9ab#32 c7 := 0x5be0cd19#32\\ndef blake3PermMsg (m : StdBlake3Words16) : StdBlake3Words16 where w0 := m.w2; w1 := m.w6; w2 := m.w3; w3 := m.w10 w4 := m.w7; w5 := m.w0; w6 := m.w4; w7 := m.w13 w8 := m.w1; w9 := m.w11; w10 := m.w12; w11 := m.w5 w12 := m.w9; w13 := m.w14; w14 := m.w15; w15 := m.w8\\ndef blake3Round (s m : StdBlake3Words16) : StdBlake3Words16 := let (a0, b0, c0, d0) := blake3G s.w0 s.w4 s.w8 s.w12 m.w0 m.w1 let (a1, b1, c1, d1) := blake3G s.w1 s.w5 s.w9 s.w13 m.w2 m.w3 let (a2, b2, c2, d2) := blake3G s.w2 s.w6 s.w10 s.w14 m.w4 m.w5 let (a3, b3, c3, d3) := blake3G s.w3 s.w7 s.w11 s.w15 m.w6 m.w7 let (e0, f1, g2, h3) := blake3G a0 b1 c2 d3 m.w8 m.w9 let (e1, f2, g3, h0) := blake3G a1 b2 c3 d0 m.w10 m.w11 let (e2, f3, g0, h1) := blake3G a2 b3 c0 d1 m.w12 m.w13 let (e3, f0, g1, h2) := blake3G a3 b0 c1 d2 m.w14 m.w15 { w0 := e0, w1 := e1, w2 := e2, w3 := e3 w4 := f0, w5 := f1, w6 := f2, w7 := f3 w8 := g0, w9 := g1, w10 := g2, w11 := g3 w12 := h0, w13 := h1, w14 := h2, w15 := h3 }\\ndef blake3Rounds : Nat → StdBlake3Words16 → StdBlake3Words16 → StdBlake3Words16 | 0, s, _ => s | k + 1, s, m => blake3Rounds k (blake3Round s m) (blake3PermMsg m)\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"blake3\",\"standard_ref\":\"BLAKE3 Specification v1\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_blake3_correspondence\",\"standard_spec_theorem_blake3\":\"3fd6ca5961350c79fc558a996d41009d3bbeffe47e9cdfdda5171668d9cf26e6\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-blake3-sem/v2\"}"
+}

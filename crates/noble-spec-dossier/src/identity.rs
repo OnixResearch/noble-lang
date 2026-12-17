@@ -31,6 +31,7 @@ pub const E_IDENTITY_UNKNOWN_FIELD: &str = "E_IDENTITY_UNKNOWN_FIELD";
 pub const E_CERT_INVALID_STEP: &str = "E_CERT_INVALID_STEP";
 pub const E_SUBSUMPTION_VIOLATED: &str = "E_SUBSUMPTION_VIOLATED";
 pub const E_SPEC_MISSING_BEHAVIORAL_BINDING: &str = "E_SPEC_MISSING_BEHAVIORAL_BINDING";
+pub const E_DOSSIER_STANDARD_SPEC_UNPROVED: &str = "E_DOSSIER_STANDARD_SPEC_UNPROVED";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct IdentityError {
@@ -115,6 +116,8 @@ pub enum DiagnosticCode {
     ESubsumptionStrongerPrecondition,
     #[serde(rename = "E_SPEC_WRITE_FORBIDDEN")]
     ESpecWriteForbidden,
+    #[serde(rename = "E_DOSSIER_STANDARD_SPEC_UNPROVED")]
+    EDossierStandardSpecUnproved,
 }
 
 impl DiagnosticCode {
@@ -129,6 +132,7 @@ impl DiagnosticCode {
             Self::ESubsumptionMissingPrecondition => "E_SUBSUMPTION_MISSING_PRECONDITION",
             Self::ESubsumptionStrongerPrecondition => "E_SUBSUMPTION_STRONGER_PRECONDITION",
             Self::ESpecWriteForbidden => "E_SPEC_WRITE_FORBIDDEN",
+            Self::EDossierStandardSpecUnproved => "E_DOSSIER_STANDARD_SPEC_UNPROVED",
         }
     }
 
@@ -137,7 +141,9 @@ impl DiagnosticCode {
             Self::ERefuted => "refuted",
             Self::ENotInductive => "not_inductive",
             Self::ECertInvalidStep => "cert_invalid",
-            Self::ESpecMutantSurvived | Self::ESpecMissingBehavioralBinding => "spec_weak",
+            Self::ESpecMutantSurvived
+            | Self::ESpecMissingBehavioralBinding
+            | Self::EDossierStandardSpecUnproved => "spec_weak",
             Self::ESubsumptionViolated
             | Self::ESubsumptionMissingPrecondition
             | Self::ESubsumptionStrongerPrecondition => "subsumption_failed",
@@ -173,6 +179,9 @@ impl DiagnosticCode {
             }
             Self::ESpecWriteForbidden => {
                 "Spec/impl separation of duties violated; implementation agents cannot modify a frozen spec_id/dossier."
+            }
+            Self::EDossierStandardSpecUnproved => {
+                "Release crypto/parser dossiers MUST bind a verified Lean 4.35 correspondence theorem from verification/gpu-lower/proofs/NobleStandardsSpecLib.lean (mutation testing alone is insufficient)."
             }
         }
     }

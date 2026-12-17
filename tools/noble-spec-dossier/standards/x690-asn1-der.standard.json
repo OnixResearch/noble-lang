@@ -1,0 +1,146 @@
+{
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"ed3ea25dec8cba014d5cc34eca2744088e2e0770163265523b7fb7c576d4ef96\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"3cc16495898bd7a8f230c12a54545a76dc82e9344e485d48215c8f127e8fb6c3\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"x690_asn1_der\"}}",
+  "dossier": {
+    "assumption_ledger": [
+      {
+        "id": "A1",
+        "statement": "Triple-kernel Lean 4.35 (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh) + x86-64 physical silicon"
+      }
+    ],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "b931faff17eae749f978f81d56d93205633d2c95b09323df7a391074284a8fe3",
+      "lean_defs": [
+        "asn1DerGateSpec",
+        "derLengthFormCanonical",
+        "stdUlt64Msb"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "capability_manifest": [
+      "mem.region.ro"
+    ],
+    "decision_table": [
+      {
+        "condition": "input satisfies mechanized RFC/FIPS/SP-800 predicate",
+        "outcome": "accept_canonical_standard",
+        "precedence": 1,
+        "state_mutation": "writes canonical output / returns 0",
+        "tag": 0
+      },
+      {
+        "condition": "any non-canonical, tampered, or out-of-bounds input",
+        "outcome": "reject_fail_closed",
+        "precedence": 2,
+        "state_mutation": "fail-closed error code, zero plaintext leakage",
+        "tag": -1
+      }
+    ],
+    "dossier_blake3": "578f184422f62e82917c9d16e8e7c47f5a6be17b9431a6059729566a49858859",
+    "dual_spec_agreement": {
+      "agreed": true,
+      "proof_authority": "lean_4_35_triple_kernel_correspondence",
+      "theorem": "NobleStandardsSpecLib.std_x690_asn1_der_correspondence"
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "8d27860f1b65db3ed86300b583780543c9f51cdb1584544a602b6a83bdbb07f3",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 512,
+          "target": "x86_64-unknown-linux-gnu"
+        }
+      ],
+      "contract_id": "ed3ea25dec8cba014d5cc34eca2744088e2e0770163265523b7fb7c576d4ef96",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "3cc16495898bd7a8f230c12a54545a76dc82e9344e485d48215c8f127e8fb6c3",
+      "spec_sem_id": "noble-standard-x690-asn1-der-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 3,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "killed": true,
+          "mutant_id": "m_boundary_off_by_one"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_constant_bitflip"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_accept_malformed_input"
+        }
+      ],
+      "survived_count": 0,
+      "total_mutants": 3
+    },
+    "oom_success_region": {
+      "allocation_free": true,
+      "stack_only_bytes_max": 512
+    },
+    "oracle_vectors": [
+      {
+        "kind": "lean_kernel_kat",
+        "standard_id": "x690_asn1_der",
+        "theorem": "NobleStandardsSpecLib.std_x690_asn1_der_correspondence",
+        "vector_blake3": "efb4e49ace026c5eee6887336d776c7075be964c3fd18af1c17eb9ce9dc0f7a1"
+      }
+    ],
+    "pod_store_invariant": {
+      "no_raw_ptrs": true,
+      "pod_only": true
+    },
+    "preconditions": {
+      "disjoint_buffers": true,
+      "max_input_bytes": 65536,
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "release_profile": true,
+    "requirement_blake3": "491134238df78df0570e8093ce8eddcc9dea0ffdf99b2cac3aa1cbba16bdc775",
+    "requirement_id": "REQ-RFCSPEC-X690-ASN1-DER",
+    "requirement_text": "Mechanized Lean 4.35 specification and correspondence theorem `NobleStandardsSpecLib.std_x690_asn1_der_correspondence` for ITU-T X.690 DER (`x690_asn1_der`) with official KAT proofs and 100% secondary mutation kill rate.",
+    "residual_assumptions": [
+      "physical_cpu_silicon",
+      "microarchitectural_side_channels",
+      "pinned_external_verifier_binaries"
+    ],
+    "reviewer_signoff": {
+      "self_generated_not_cryptographic_signature": true
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "official_kat_positive",
+        "outcome": "accept_canonical_standard",
+        "summary": "Kernel-verified inside NobleStandardsSpecLib.std_x690_asn1_der_correspondence"
+      },
+      {
+        "name": "official_kat_negative",
+        "outcome": "reject_fail_closed",
+        "summary": "Fail-closed negative control verified inside NobleStandardsSpecLib.std_x690_asn1_der_correspondence"
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "standard_spec_binding": {
+      "standard_id": "x690_asn1_der",
+      "standard_spec_theorem": "NobleStandardsSpecLib.std_x690_asn1_der_correspondence",
+      "standard_spec_theorem_blake3": "056532c7953c03deecd18e19f016ad9ddbb427031da9c85d8fd543150b0b8af2",
+      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "title": "ITU-T X.690 DER (x690_asn1_der) Mechanized Standard-Spec Dossier v2"
+  },
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"b931faff17eae749f978f81d56d93205633d2c95b09323df7a391074284a8fe3\",\"lean_defs\":[\"asn1DerGateSpec\",\"derLengthFormCanonical\",\"stdUlt64Msb\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def asn1DerGateSpec (hdrFlags isLong contentLen hdrLen remBuf depth trailing : BitVec 64) : BitVec 64 := let nzLong := (((0#64 - isLong) ||| isLong) >>> 63) let c128 := contentLen >>> 7 let ge128 := (((0#64 - c128) ||| c128) >>> 63) let nonMin := nzLong &&& (ge128 ^^^ nzLong) let total := hdrLen + contentLen ((((hdrFlags ||| (depth >>> 5)) ||| trailing) ||| nonMin) ||| stdUlt64Msb total hdrLen) ||| stdUlt64Msb remBuf total\\ndef derLengthFormCanonical (isLong : Bool) (contentLen : Nat) : Bool := if isLong then contentLen ≥ 128 else contentLen < 128\\ndef stdUlt64Msb (x y : BitVec 64) : BitVec 64 := let d := x - y; (d ^^^ ((d ^^^ y) &&& (x ^^^ y))) >>> 63\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"x690_asn1_der\",\"standard_ref\":\"ITU-T X.690 DER\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_x690_asn1_der_correspondence\",\"standard_spec_theorem_blake3\":\"056532c7953c03deecd18e19f016ad9ddbb427031da9c85d8fd543150b0b8af2\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-x690-asn1-der-sem/v2\"}"
+}

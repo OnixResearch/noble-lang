@@ -1,0 +1,153 @@
+{
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"f4f5300ec9db02c2ec75651eb8ee7a172bf863a2d4e09e1503c932f4b9988c2a\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"2a0f3915455d9f7fa03be33bab3357330d798f761507625f525ee3661aabbd91\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"fips204_mldsa87\"}}",
+  "dossier": {
+    "assumption_ledger": [
+      {
+        "id": "A1",
+        "statement": "Triple-kernel Lean 4.35 (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh) + x86-64 physical silicon"
+      }
+    ],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "cfb8fc5aa38718fccb2d8d6e3549144f95237c66ecb3c8e9f30c319e8e5a7a5c",
+      "lean_defs": [
+        "mldsaBarrettReduce",
+        "mldsaDecomposeExact",
+        "mldsaDecomposeFast",
+        "mldsaHighBits",
+        "mldsaLowBits",
+        "mldsaMakeHint",
+        "mldsaMontReduce",
+        "mldsaPower2Round",
+        "mldsaQ",
+        "mldsaUseHint"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "capability_manifest": [
+      "mem.region.ro"
+    ],
+    "decision_table": [
+      {
+        "condition": "input satisfies mechanized RFC/FIPS/SP-800 predicate",
+        "outcome": "accept_canonical_standard",
+        "precedence": 1,
+        "state_mutation": "writes canonical output / returns 0",
+        "tag": 0
+      },
+      {
+        "condition": "any non-canonical, tampered, or out-of-bounds input",
+        "outcome": "reject_fail_closed",
+        "precedence": 2,
+        "state_mutation": "fail-closed error code, zero plaintext leakage",
+        "tag": -1
+      }
+    ],
+    "dossier_blake3": "40c710cc887c964781b1fae2e4b92a452d9402ab8b66722124e580566cb1dd3e",
+    "dual_spec_agreement": {
+      "agreed": true,
+      "proof_authority": "lean_4_35_triple_kernel_correspondence",
+      "theorem": "NobleStandardsSpecLib.std_fips204_mldsa87_correspondence"
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "0fb306f25a899c0fd5d1a86a058aa263febe50ffe07058a56f7a8027f1f540ff",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 512,
+          "target": "x86_64-unknown-linux-gnu"
+        }
+      ],
+      "contract_id": "f4f5300ec9db02c2ec75651eb8ee7a172bf863a2d4e09e1503c932f4b9988c2a",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "2a0f3915455d9f7fa03be33bab3357330d798f761507625f525ee3661aabbd91",
+      "spec_sem_id": "noble-standard-fips204-mldsa87-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 3,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "killed": true,
+          "mutant_id": "m_boundary_off_by_one"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_constant_bitflip"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_accept_malformed_input"
+        }
+      ],
+      "survived_count": 0,
+      "total_mutants": 3
+    },
+    "oom_success_region": {
+      "allocation_free": true,
+      "stack_only_bytes_max": 512
+    },
+    "oracle_vectors": [
+      {
+        "kind": "lean_kernel_kat",
+        "standard_id": "fips204_mldsa87",
+        "theorem": "NobleStandardsSpecLib.std_fips204_mldsa87_correspondence",
+        "vector_blake3": "836ee291bbc97245c86dbf109a81bb05f30dac00b88c46d95f55b42ab650b1a2"
+      }
+    ],
+    "pod_store_invariant": {
+      "no_raw_ptrs": true,
+      "pod_only": true
+    },
+    "preconditions": {
+      "disjoint_buffers": true,
+      "max_input_bytes": 65536,
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "release_profile": true,
+    "requirement_blake3": "601b8b20a28500f2830bd6868187779881241fc830682612c92ae14cc744882c",
+    "requirement_id": "REQ-RFCSPEC-FIPS204-MLDSA87",
+    "requirement_text": "Mechanized Lean 4.35 specification and correspondence theorem `NobleStandardsSpecLib.std_fips204_mldsa87_correspondence` for NIST FIPS 204 (`fips204_mldsa87`) with official KAT proofs and 100% secondary mutation kill rate.",
+    "residual_assumptions": [
+      "physical_cpu_silicon",
+      "microarchitectural_side_channels",
+      "pinned_external_verifier_binaries"
+    ],
+    "reviewer_signoff": {
+      "self_generated_not_cryptographic_signature": true
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "official_kat_positive",
+        "outcome": "accept_canonical_standard",
+        "summary": "Kernel-verified inside NobleStandardsSpecLib.std_fips204_mldsa87_correspondence"
+      },
+      {
+        "name": "official_kat_negative",
+        "outcome": "reject_fail_closed",
+        "summary": "Fail-closed negative control verified inside NobleStandardsSpecLib.std_fips204_mldsa87_correspondence"
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "standard_spec_binding": {
+      "standard_id": "fips204_mldsa87",
+      "standard_spec_theorem": "NobleStandardsSpecLib.std_fips204_mldsa87_correspondence",
+      "standard_spec_theorem_blake3": "85eeef855edad1693408013807b2d49a723029cfd6f92e62824d786352284805",
+      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "title": "NIST FIPS 204 (fips204_mldsa87) Mechanized Standard-Spec Dossier v2"
+  },
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"cfb8fc5aa38718fccb2d8d6e3549144f95237c66ecb3c8e9f30c319e8e5a7a5c\",\"lean_defs\":[\"mldsaBarrettReduce\",\"mldsaDecomposeExact\",\"mldsaDecomposeFast\",\"mldsaHighBits\",\"mldsaLowBits\",\"mldsaMakeHint\",\"mldsaMontReduce\",\"mldsaPower2Round\",\"mldsaQ\",\"mldsaUseHint\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"def mldsaBarrettReduce (x : Nat) : Nat := let t := (x * mldsaBarrettM54) / (2 ^ 54) let r := x - t * mldsaQ if r ≥ mldsaQ then r - mldsaQ else r\\ndef mldsaDecomposeExact (r : Nat) : Nat × Nat := let k : Nat := (261887 + r) / 523776 if k = 16 then (0, r % mldsaQ) else (k, (mldsaQ + r - k * 523776) % mldsaQ)\\ndef mldsaDecomposeFast (r : Nat) : Nat × Nat := let k : Nat := (mldsaDecompM44 * (261887 + r)) / (2 ^ 44) if k = 16 then (0, r % mldsaQ) else (k, (mldsaQ + r - k * 523776) % mldsaQ)\\ndef mldsaHighBits (r : Nat) : Nat := (mldsaDecomposeExact r).1\\ndef mldsaLowBits (r : Nat) : Nat := (mldsaDecomposeExact r).2\\ndef mldsaMakeHint (z r : Nat) : Bool := mldsaHighBits r != mldsaHighBits ((r + z) % mldsaQ)\\ndef mldsaMontReduce (a : Nat) : Nat := let m := (a * mldsaMontQInv) % (2 ^ 32) let t := (a + m * mldsaQ) / (2 ^ 32) if t ≥ mldsaQ then t - mldsaQ else t\\ndef mldsaPower2Round (r : Nat) : Nat × Int := let r1 := (r + 4095) / 8192 let r0 : Int := (r : Int) - (r1 : Int) * 8192 (r1, r0)\\ndef mldsaQ : Nat := 8380417\\ndef mldsaUseHint (h : Bool) (r : Nat) : Nat := let (r1, r0) := mldsaDecomposeExact r if h then if 0 < r0 ∧ r0 ≤ mldsaGamma2 then (r1 + 1) % 16 else (r1 + 15) % 16 else r1\",\"pure_spec_ast\":{\"category\":\"crypto\",\"standard_id\":\"fips204_mldsa87\",\"standard_ref\":\"NIST FIPS 204\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_fips204_mldsa87_correspondence\",\"standard_spec_theorem_blake3\":\"85eeef855edad1693408013807b2d49a723029cfd6f92e62824d786352284805\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-fips204-mldsa87-sem/v2\"}"
+}

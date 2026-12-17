@@ -1,0 +1,147 @@
+{
+  "abi_canonical_json": "{\"allowed_clobbers\":[\"r10\",\"r11\",\"r8\",\"r9\",\"rax\",\"rcx\",\"rdi\",\"rdx\",\"rsi\"],\"calling_conv\":\"sysv64\",\"contract_id\":\"c9a1f43408ba286d34511997df1e16cbf31572ebef18353c1adc2cb620d5f032\",\"max_stack_bytes\":512,\"target\":\"x86_64-unknown-linux-gnu\"}",
+  "contract_canonical_json": "{\"capabilities\":[\"mem.region.ro\"],\"oom_success_region\":{\"allocation_free\":true,\"stack_only_bytes_max\":512},\"ownership\":{\"input\":\"ro\",\"memory_effect\":\"pure_or_bounded_pod_arena\"},\"sparse_grades\":{\"bounded_loops\":true,\"max_stack_bytes\":512},\"spec_id\":\"0512a7eabc77485cbdc499a9b9c55df2ff4ff36a8bf77f9d18f8298bd4a9dfb7\",\"types\":{\"input\":\"slice<u8>\",\"output\":\"result_code_or_bytes\",\"standard_id\":\"rfc3629_utf8\"}}",
+  "dossier": {
+    "assumption_ledger": [
+      {
+        "id": "A1",
+        "statement": "Triple-kernel Lean 4.35 (nanoda_bin 8 MiB, con-ron --verified, leanchecker-paranoid --fresh) + x86-64 physical silicon"
+      }
+    ],
+    "behavioral_spec_binding": {
+      "canonical_behavioral_spec_blake3": "a2edb7b818d48b1bffea2d33f7f2d6d091d7bf4dd49ec52e0db69ceaa8f79e24",
+      "lean_defs": [
+        "inByteSpan",
+        "utf8StepAt",
+        "utf8ValidateFuel",
+        "utf8ValidateList"
+      ],
+      "lean_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "capability_manifest": [
+      "mem.region.ro"
+    ],
+    "decision_table": [
+      {
+        "condition": "input satisfies mechanized RFC/FIPS/SP-800 predicate",
+        "outcome": "accept_canonical_standard",
+        "precedence": 1,
+        "state_mutation": "writes canonical output / returns 0",
+        "tag": 0
+      },
+      {
+        "condition": "any non-canonical, tampered, or out-of-bounds input",
+        "outcome": "reject_fail_closed",
+        "precedence": 2,
+        "state_mutation": "fail-closed error code, zero plaintext leakage",
+        "tag": -1
+      }
+    ],
+    "dossier_blake3": "17f411e68cd4edfce2fd9644dde5ea548c9d4eb9f923dfac50f817d24b679604",
+    "dual_spec_agreement": {
+      "agreed": true,
+      "proof_authority": "lean_4_35_triple_kernel_correspondence",
+      "theorem": "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence"
+    },
+    "frozen": true,
+    "identity": {
+      "abi_ids": [
+        {
+          "abi_id": "de4d3d2266547d81d762d04fb173694493272fc2d31f1eba4bc3fb1cb75706fb",
+          "calling_conv": "sysv64",
+          "fabric": "ooo_cpu",
+          "max_stack_bytes": 512,
+          "target": "x86_64-unknown-linux-gnu"
+        }
+      ],
+      "contract_id": "c9a1f43408ba286d34511997df1e16cbf31572ebef18353c1adc2cb620d5f032",
+      "spec_binding_kind": "behavioral_lean_v2",
+      "spec_domain": "noble-spec/v2",
+      "spec_id": "0512a7eabc77485cbdc499a9b9c55df2ff4ff36a8bf77f9d18f8298bd4a9dfb7",
+      "spec_sem_id": "noble-standard-rfc3629-utf8-sem/v2"
+    },
+    "mutation_kill_summary": {
+      "corpus_mutation_kill_rate": 1,
+      "independent_human_review_required": true,
+      "kill_rate": 1,
+      "killed_count": 3,
+      "mutation_evidence_scope": "test_corpus_discriminating_power_only_not_human_intent",
+      "results": [
+        {
+          "killed": true,
+          "mutant_id": "m_boundary_off_by_one"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_constant_bitflip"
+        },
+        {
+          "killed": true,
+          "mutant_id": "m_accept_malformed_input"
+        }
+      ],
+      "survived_count": 0,
+      "total_mutants": 3
+    },
+    "oom_success_region": {
+      "allocation_free": true,
+      "stack_only_bytes_max": 512
+    },
+    "oracle_vectors": [
+      {
+        "kind": "lean_kernel_kat",
+        "standard_id": "rfc3629_utf8",
+        "theorem": "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence",
+        "vector_blake3": "9d9c16834355c0334a439ced65f14d34cad090985f0a8872917f54e68f3eeeb6"
+      }
+    ],
+    "pod_store_invariant": {
+      "no_raw_ptrs": true,
+      "pod_only": true
+    },
+    "preconditions": {
+      "disjoint_buffers": true,
+      "max_input_bytes": 65536,
+      "required_alignment_bytes": 1,
+      "required_isa": [
+        "x86_64"
+      ]
+    },
+    "release_profile": true,
+    "requirement_blake3": "b284a3d67afe4c0ba701a91ca96f12651eabdaf82d9a306c6d4f7cf6d53702a0",
+    "requirement_id": "REQ-RFCSPEC-RFC3629-UTF8",
+    "requirement_text": "Mechanized Lean 4.35 specification and correspondence theorem `NobleStandardsSpecLib.std_rfc3629_utf8_correspondence` for IETF RFC 3629 (`rfc3629_utf8`) with official KAT proofs and 100% secondary mutation kill rate.",
+    "residual_assumptions": [
+      "physical_cpu_silicon",
+      "microarchitectural_side_channels",
+      "pinned_external_verifier_binaries"
+    ],
+    "reviewer_signoff": {
+      "self_generated_not_cryptographic_signature": true
+    },
+    "satisfiability_witnesses": [
+      {
+        "name": "official_kat_positive",
+        "outcome": "accept_canonical_standard",
+        "summary": "Kernel-verified inside NobleStandardsSpecLib.std_rfc3629_utf8_correspondence"
+      },
+      {
+        "name": "official_kat_negative",
+        "outcome": "reject_fail_closed",
+        "summary": "Fail-closed negative control verified inside NobleStandardsSpecLib.std_rfc3629_utf8_correspondence"
+      }
+    ],
+    "schema": "noble-spec-dossier/v2",
+    "spec_binding_kind": "behavioral_lean_v2",
+    "standard_spec_binding": {
+      "standard_id": "rfc3629_utf8",
+      "standard_spec_theorem": "NobleStandardsSpecLib.std_rfc3629_utf8_correspondence",
+      "standard_spec_theorem_blake3": "e70fecdd5b62fcc8d86fd151674ee4c6af3b75d4c5dc4bf51bda04b9152deb85",
+      "standards_lib_blake3": "5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b",
+      "standards_lib_module": "verification/gpu-lower/proofs/NobleStandardsSpecLib.lean"
+    },
+    "title": "IETF RFC 3629 (rfc3629_utf8) Mechanized Standard-Spec Dossier v2"
+  },
+  "schema": "noble-frozen-spec-dossier-artifact/v2",
+  "spec_canonical_json": "{\"behavioral_spec_binding\":{\"canonical_behavioral_spec_blake3\":\"a2edb7b818d48b1bffea2d33f7f2d6d091d7bf4dd49ec52e0db69ceaa8f79e24\",\"lean_defs\":[\"inByteSpan\",\"utf8StepAt\",\"utf8ValidateFuel\",\"utf8ValidateList\"],\"lean_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"canonical_behavioral_spec_source\":\"@[inline] def inByteSpan (b lo span : Nat) : Bool := lo ≤ b && b < lo + span\\ndef utf8StepAt (rd : Nat → Nat) (len off : Nat) : Option Nat := let b0 := rd off if b0 < 0x80 then some (off + 1) else if b0 < 0xC2 then none else if b0 < 0xE0 then if off + 2 ≤ len then let b1 := rd (off + 1) if inByteSpan b1 0x80 0x40 then some (off + 2) else none else none else if b0 < 0xF0 then if off + 3 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) if !inByteSpan b2 0x80 0x40 then none else if b0 == 0xE0 then if inByteSpan b1 0xA0 0x20 then some (off + 3) else none else if b0 == 0xED then if inByteSpan b1 0x80 0x20 then some (off + 3) else none else if inByteSpan b1 0x80 0x40 then some (off + 3) else none else none else if b0 ≤ 0xF4 then if off + 4 ≤ len then let b1 := rd (off + 1) let b2 := rd (off + 2) let b3 := rd (off + 3) if !inByteSpan b2 0x80 0x40 then none else if !inByteSpan b3 0x80 0x40 then none else if b0 == 0xF0 then if inByteSpan b1 0x90 0x30 then some (off + 4) else none else if b0 == 0xF4 then if inByteSpan b1 0x80 0x10 then some (off + 4) else none else if inByteSpan b1 0x80 0x40 then some (off + 4) else none else none else none\\ndef utf8ValidateFuel (rd : Nat → Nat) (len : Nat) : Nat → Nat → Bool | 0, off => off ≥ len | fuel + 1, off => if off ≥ len then true else match utf8StepAt rd len off with | some nextOff => utf8ValidateFuel rd len fuel nextOff | none => false\\ndef utf8ValidateList (bs : List Nat) : Bool := let rd := fun i => bs.getD i 0 utf8ValidateFuel rd bs.length bs.length 0\",\"pure_spec_ast\":{\"category\":\"parser\",\"standard_id\":\"rfc3629_utf8\",\"standard_ref\":\"IETF RFC 3629\",\"standard_spec_theorem\":\"NobleStandardsSpecLib.std_rfc3629_utf8_correspondence\",\"standard_spec_theorem_blake3\":\"e70fecdd5b62fcc8d86fd151674ee4c6af3b75d4c5dc4bf51bda04b9152deb85\",\"standards_lib_blake3\":\"5c3ffe6af43a3bcba6c82aad8d97ea155471fbd0b3e321c7f624e7dc5723861b\",\"standards_lib_module\":\"verification/gpu-lower/proofs/NobleStandardsSpecLib.lean\"},\"spec_sem_id\":\"noble-standard-rfc3629-utf8-sem/v2\"}"
+}
