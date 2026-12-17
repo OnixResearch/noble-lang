@@ -47,14 +47,12 @@ fn parse_strict_obj(raw: &str, dup_code: &'static str, bad_code: &'static str, l
         StrictJsonError::Syntax(m) => bl_err(bad_code, format!("{label} JSON syntax error: {m}")),
     })
 }
-
 fn validate_lower_hex_32(hex: &str, field: &str) -> Result<[u8; 32], ReleaseDenial> {
     if hex.len() != 64 || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_HEX, format!("field `{field}` must be 64 lowercase hex chars")));
     }
     decode_hex_32(hex, field).map_err(|e| bl_err(E_BOUNDARY_LEDGER_INVALID_HEX, e.message))
 }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VerificationTier {
     #[serde(rename = "T1_NATIVE_BYTES")] T1NativeBytes,
@@ -62,57 +60,27 @@ pub enum VerificationTier {
     #[serde(rename = "T2_PORTABLE_BYTECODE")] T2PortableBytecode,
     #[serde(rename = "T3_ACCEL_IR")] T3AccelIr,
 }
-
 impl VerificationTier {
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::T1NativeBytes => "T1_NATIVE_BYTES",
-            Self::T1RtlHardware => "T1_RTL_HARDWARE",
-            Self::T2PortableBytecode => "T2_PORTABLE_BYTECODE",
-            Self::T3AccelIr => "T3_ACCEL_IR",
-        }
+        match self { Self::T1NativeBytes => "T1_NATIVE_BYTES", Self::T1RtlHardware => "T1_RTL_HARDWARE", Self::T2PortableBytecode => "T2_PORTABLE_BYTECODE", Self::T3AccelIr => "T3_ACCEL_IR" }
     }
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct FourLayerIdentity {
-    pub spec_id: String,
-    pub contract_id: String,
-    pub abi_id: String,
-    pub artifact_blake3: String,
-    pub ssa_blake3: String,
-}
-
+pub struct FourLayerIdentity { pub spec_id: String, pub contract_id: String, pub abi_id: String, pub artifact_blake3: String, pub ssa_blake3: String }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProvenObligation {
-    pub claim_id: String,
-    pub subject_kind: String,
-    pub target_theorem: String,
-    pub trust_model: String,
-    pub verification_depth: String,
-    pub statement_authority: Option<String>,
-    pub nanoda_stack_size_bytes: u64,
-    pub con_ron_passed: bool,
-    pub leanchecker_paranoid_passed: bool,
-    pub preflight_checked: bool,
-    pub receipt_blake3: String,
-    pub manifest_blake3: Option<String>,
+    pub claim_id: String, pub subject_kind: String, pub target_theorem: String, pub trust_model: String,
+    pub verification_depth: String, pub statement_authority: Option<String>,
+    pub nanoda_stack_size_bytes: u64, pub con_ron_passed: bool, pub leanchecker_paranoid_passed: bool,
+    pub preflight_checked: bool, pub receipt_blake3: String, pub manifest_blake3: Option<String>,
 }
-
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PinnedAxiomEntry {
-    pub axiom: String,
-    pub merkle_pin_blake3: String,
-}
-
+pub struct PinnedAxiomEntry { pub axiom: String, pub merkle_pin_blake3: String }
 pub fn compiled_in_permitted_axiom_entries() -> Vec<PinnedAxiomEntry> {
-    PINNED_PERMITTED_AXIOM_MERKLE_PINS
-        .iter()
-        .map(|&(axiom, pin)| PinnedAxiomEntry { axiom: axiom.to_string(), merkle_pin_blake3: pin.to_string() })
-        .collect()
+    PINNED_PERMITTED_AXIOM_MERKLE_PINS.iter().map(|&(a, p)| PinnedAxiomEntry { axiom: a.to_string(), merkle_pin_blake3: p.to_string() }).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

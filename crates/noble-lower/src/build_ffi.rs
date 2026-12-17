@@ -2056,8 +2056,10 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
         assert!(c_hdr.contains(LEAN_NOALIAS_THEOREM));
 
         // Verify the emitted TOCTOU-free C header compiles cleanly with -Wall -Wextra -Werror!
-        let clang = std::env::var("NOBLE_CLANG_BIN").unwrap_or_else(|_| "clang".to_string());
-        if Command::new(&clang).arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let cc_bin = std::env::var("NOBLE_CLANG_BIN")
+            .or_else(|_| std::env::var("CC"))
+            .unwrap_or_else(|_| "cc".to_string());
+        if Command::new(&cc_bin).arg("--version").output().is_ok_and(|o| o.status.success()) {
             let pid = std::process::id();
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -2080,7 +2082,7 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
                 "#include \"noble_wire.h\"\nvoid* check_fn(const char* v, const char* s) { return noble_dlopen_verified(v, s, RTLD_NOW); }\n",
             )
             .unwrap();
-            let out = Command::new(clang)
+            let out = Command::new(&cc_bin)
                 .args(["-Wall", "-Wextra", "-Werror", "-c"])
                 .arg(&c_p)
                 .arg("-o")
