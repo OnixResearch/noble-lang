@@ -709,6 +709,10 @@ fn parse_phdrs(bytes: &[u8], forbid_dynamic: bool) -> Result<Vec<PtLoadEntry>, L
             .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "program header offset overflow"))?;
         let p_type = read_u32_le(bytes, ph_off)
             .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_type in PHDR"))?;
+        if !forbid_dynamic && p_type == 0x6474_e551 {
+            let p_flags = read_u32_le(bytes, ph_off.saturating_add(4)).ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PT_GNU_STACK"))?;
+            if (p_flags & PF_X) != 0 { return Err(LoaderImageError::new(E_LOADER_PT_LOAD_GEOMETRY, "executable PT_GNU_STACK (PF_X) forbidden on DynamicCarrier")); }
+        }
         if p_type == PT_LOAD {
             let p_flags = read_u32_le(bytes, ph_off.saturating_add(4))
                 .ok_or_else(|| LoaderImageError::new(E_LOADER_PHDR_PARSE, "truncated p_flags in PHDR"))?;
@@ -1438,6 +1442,61 @@ mod tests {
             LoaderImage::<DynamicCarrier>::from_bytes(incongruent, 1).unwrap_err().code,
             E_LOADER_PT_LOAD_GEOMETRY
         );
+
+        // 7. [R2-P2-12] DynamicCarrier rejects executable PT_GNU_STACK (PF_X), accepts RW PT_GNU_STACK
+        let exec_stack = build_test_elf(
+            ET_DYN,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0x1000,
+                    p_vaddr: 0x1000,
+                    p_paddr: 0x1000,
+                    p_filesz: 0x40,
+                    p_memsz: 0x40,
+                },
+                TestPhdr {
+                    p_type: 0x6474_e551,
+                    p_flags: PF_R | PF_W | PF_X,
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ],
+            0x2000,
+        );
+        assert_eq!(
+            LoaderImage::<DynamicCarrier>::from_bytes(exec_stack, 1).unwrap_err().code,
+            E_LOADER_PT_LOAD_GEOMETRY
+        );
+        let nx_stack = build_test_elf(
+            ET_DYN,
+            &[
+                TestPhdr {
+                    p_type: PT_LOAD,
+                    p_flags: PF_R | PF_X,
+                    p_offset: 0x1000,
+                    p_vaddr: 0x1000,
+                    p_paddr: 0x1000,
+                    p_filesz: 0x40,
+                    p_memsz: 0x40,
+                },
+                TestPhdr {
+                    p_type: 0x6474_e551,
+                    p_flags: PF_R | PF_W,
+                    p_offset: 0,
+                    p_vaddr: 0,
+                    p_paddr: 0,
+                    p_filesz: 0,
+                    p_memsz: 0,
+                },
+            ],
+            0x2000,
+        );
+        assert!(LoaderImage::<DynamicCarrier>::from_bytes(nx_stack, 1).is_ok());
     }
 }
 

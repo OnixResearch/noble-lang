@@ -414,6 +414,8 @@ fn sha3_keccak_fast_pinned_toolchain_and_boundary_ledger_verify() {
         subject_kind: "store_world_regalloc".to_string(),
         target_theorem: "NobleSha3KeccakFastByteProof.keccakF1600_fast_op1_perm_eq".to_string(),
         trust_model: RELEASE_TRUST_MODEL.to_string(),
+        verification_depth: "spec_verified".to_string(),
+        statement_authority: Some("consumer_generated".to_string()),
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
         con_ron_passed: true,
         leanchecker_paranoid_passed: true,

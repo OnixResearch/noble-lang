@@ -495,7 +495,11 @@ impl AffineChecker {
                         "E_AFFINE_MOVE_IN_LOOP: `iterate` loop body must preserve stack LinearBuf handles (before={before_linear_slots:?}, after={after_linear_slots:?})"
                     ));
                 }
-                *stack = body_stack;
+                if body_stack != *stack {
+                    return Err(format!(
+                        "E_AFFINE_LOOP_STACK_MISMATCH: `iterate` loop body must preserve exact stack shape and types (before={stack:?}, after={body_stack:?})"
+                    ));
+                }
                 return Ok(());
             }
             "iter.idx" => {
@@ -981,5 +985,26 @@ mod tests {
         assert!(audit_lowered_llvm_provenance(aliased_call_ir, Some(&ok_cert))
             .unwrap_err()
             .contains("E_LLVM_CALL_ALIAS_VIOLATION"));
+    }
+
+    #[test]
+    fn negative_r2_p0_4_iterate_stack_invariance_blocks_dup_and_drop_bypass() {
+        // 1. Zero-iteration push bypass: body pushes Data so post-loop stack masks LinearBuf under `dup`
+        let dup_bypass = "buf0.handle 0 [ 42 ] iterate dup";
+        let err_dup = check_noble_buffer_linearity("dup_bypass", 1, 0, dup_bypass)
+            .expect_err("iterate body pushing onto stack MUST be rejected");
+        assert!(
+            err_dup.contains("E_AFFINE_LOOP_STACK_MISMATCH"),
+            "expected E_AFFINE_LOOP_STACK_MISMATCH, got: {err_dup}"
+        );
+
+        // 2. Multi-iteration drop bypass: iteration 1 drops Data, iteration 2 drops LinearBuf
+        let drop_bypass = "buf0.handle 0 2 [ drop ] iterate";
+        let err_drop = check_noble_buffer_linearity("drop_bypass", 1, 0, drop_bypass)
+            .expect_err("iterate body shrinking stack MUST be rejected");
+        assert!(
+            err_drop.contains("E_AFFINE_LOOP_STACK_MISMATCH"),
+            "expected E_AFFINE_LOOP_STACK_MISMATCH, got: {err_drop}"
+        );
     }
 }

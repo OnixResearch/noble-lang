@@ -20,6 +20,7 @@ posix-host = [
     "blake3/std",
     "serde/std",
     "serde_json/std",
+    "dep:noble-spec-dossier",
 ]
 
 [lib]
@@ -43,6 +44,7 @@ required-features = ["posix-host"]
 
 [dependencies]
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
+noble-spec-dossier = { path = "../../crates/noble-spec-dossier", optional = true }
 noble-verify-core = { path = "../../crates/noble-verify-core" }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 serde = { version = "1.0.228", default-features = false, features = ["derive", "alloc"] }

@@ -91,6 +91,8 @@ pub struct ProvenObligation {
     pub subject_kind: String,
     pub target_theorem: String,
     pub trust_model: String,
+    pub verification_depth: String,
+    pub statement_authority: Option<String>,
     pub nanoda_stack_size_bytes: u64,
     pub con_ron_passed: bool,
     pub leanchecker_paranoid_passed: bool,
@@ -138,6 +140,20 @@ pub struct ResidualTcbDisclosure {
     pub residual_assumptions: Vec<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifiedPreflightToken { _sealed: () }
+impl VerifiedPreflightToken { pub const fn from_verified_receipt(_r: &ReleaseReceipt) -> Self { Self { _sealed: () } } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PreflightEvidence { NotChecked, Checked(VerifiedPreflightToken) }
+impl PreflightEvidence { pub const fn is_checked(self) -> bool { matches!(self, Self::Checked(_)) } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LegacyStatementToken { _sealed: () }
+impl LegacyStatementToken {
+    pub fn from_legacy_receipt(r: &ReleaseReceipt) -> Result<Self, ReleaseDenial> {
+        if r.subject_kind() == "option_b_verified_export" && (r.verification_depth() == VerificationDepth::StatementChecked || r.statement_authority() == Some(OptionBStatementAuthority::LegacyCallerSupplied)) { Ok(Self { _sealed: () }) } else { Err(bl_err(E_BOUNDARY_LEDGER_RECEIPT_MISMATCH, "receipt is not a legacy option_b_verified_export statement")) }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BoundaryObligationContext {
     pub spec_id: [u8; 32],
@@ -146,7 +162,7 @@ pub struct BoundaryObligationContext {
     pub ssa_blake3: [u8; 32],
     pub target_theorem: String,
     pub verification_tier: VerificationTier,
-    pub preflight_checked: bool,
+    pub preflight: PreflightEvidence,
 }
 
 fn validate_vermilion_summary(v: &VermilionCoreBoundarySummary) -> Result<(), ReleaseDenial> {
@@ -196,6 +212,7 @@ pub fn compute_boundary_ledger_blake3(input: &BoundaryLedgerDigestInput<'_>) -> 
     let FourLayerIdentity { ref spec_id, ref contract_id, ref abi_id, ref artifact_blake3, ref ssa_blake3 } = *identity;
     let ProvenObligation {
         ref claim_id, ref subject_kind, ref target_theorem, ref trust_model,
+        ref verification_depth, ref statement_authority,
         nanoda_stack_size_bytes, con_ron_passed, leanchecker_paranoid_passed,
         preflight_checked, ref receipt_blake3, ref manifest_blake3,
     } = *proven;
@@ -213,9 +230,10 @@ pub fn compute_boundary_ledger_blake3(input: &BoundaryLedgerDigestInput<'_>) -> 
     h.update(BOUNDARY_LEDGER_DIGEST_DOMAIN.as_bytes());
     h.update(&[0u8]);
     for s in [schema, spec_id, contract_id, abi_id, artifact_blake3, ssa_blake3, verification_tier.as_str(),
-              claim_id, subject_kind, target_theorem, trust_model] {
+              claim_id, subject_kind, target_theorem, trust_model, verification_depth] {
         hash_str(&mut h, s);
     }
+    match statement_authority { Some(a) => { h.update(&[1u8]); hash_str(&mut h, a); } None => { h.update(&[0u8]); } }
     h.update(&nanoda_stack_size_bytes.to_le_bytes());
     h.update(&[u8::from(con_ron_passed), u8::from(leanchecker_paranoid_passed), u8::from(preflight_checked)]);
     hash_str(&mut h, receipt_blake3);
@@ -286,7 +304,7 @@ impl ClaimBoundLedgerContext {
     ) -> Result<Self, ReleaseDenial> {
         let BoundaryObligationContext {
             spec_id, contract_id, abi_id, ssa_blake3,
-            target_theorem, verification_tier, preflight_checked,
+            target_theorem, verification_tier, preflight,
         } = context;
         if target_theorem.trim().is_empty() {
             return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "target_theorem must be non-empty"));
@@ -366,9 +384,11 @@ impl ClaimBoundLedgerContext {
         let proven = ProvenObligation {
             claim_id: receipt.claim_id().to_string(), subject_kind: receipt.subject_kind().to_string(),
             target_theorem, trust_model: receipt.trust_model().to_string(),
+            verification_depth: receipt.verification_depth().as_str().to_string(),
+            statement_authority: receipt.statement_authority().map(|a| a.as_str().to_string()),
             nanoda_stack_size_bytes: receipt.nanoda_stack_size_bytes(),
             con_ron_passed: receipt.con_ron_declarations_checked() > 0,
-            leanchecker_paranoid_passed: true, preflight_checked,
+            leanchecker_paranoid_passed: true, preflight_checked: preflight.is_checked(),
             receipt_blake3: receipt.receipt_blake3().to_string(), manifest_blake3,
         };
         Ok(Self { identity, verification_tier, proven, declared_axioms })
@@ -431,6 +451,7 @@ impl BoundaryAuditLedger {
     #[doc(hidden)]
     pub fn from_authenticated_legacy_statement(
         receipt: &ReleaseReceipt,
+        _legacy_token: LegacyStatementToken,
         manifest: Option<&VerifiedSpecProfileManifest>,
         context: BoundaryObligationContext,
         vermilion_core: VermilionCoreBoundarySummary,
@@ -523,6 +544,8 @@ pub fn verify_boundary_ledger_json(raw_json: &str) -> Result<VerifiedBoundaryLed
     if !VALID_SUBJECT_KINDS.contains(&proven.subject_kind.as_str()) || proven.target_theorem.trim().is_empty() {
         return Err(bl_err(E_BOUNDARY_LEDGER_INVALID_INPUT, "invalid proven.subject_kind or empty target_theorem"));
     }
+    let _ = VerificationDepth::parse_strict(&proven.verification_depth).map_err(|e| bl_err(E_BOUNDARY_LEDGER_RECEIPT_MISMATCH, e.message))?;
+    if let Some(ref sa) = proven.statement_authority { let _ = OptionBStatementAuthority::parse_strict(sa).map_err(|e| bl_err(E_BOUNDARY_LEDGER_RECEIPT_MISMATCH, e.message))?; }
     if proven.trust_model != RELEASE_TRUST_MODEL
         || proven.nanoda_stack_size_bytes != RELEASE_NANODA_STACK_BYTES
         || !proven.con_ron_passed
@@ -805,7 +828,7 @@ mod tests {
             ssa_blake3: ssa_b3,
             target_theorem: "NobleKeccakF1600FullByteProof.keccakF1600_sw_pcc_sound".to_string(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight_checked: true,
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
         };
 
         let ledger1 = BoundaryAuditLedger::from_authenticated(
@@ -851,7 +874,7 @@ mod tests {
             ssa_blake3: ssa_b3,
             target_theorem: "thm".to_string(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight_checked: true,
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
         };
         let err = BoundaryAuditLedger::from_authenticated(
             &receipt,
@@ -879,7 +902,7 @@ mod tests {
             ssa_blake3: ssa_b3,
             target_theorem: target_theorem.clone(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight_checked: true,
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
         };
         let err_sem = BoundaryAuditLedger::from_authenticated(
             &mismatched_sem_receipt,
@@ -995,7 +1018,7 @@ mod tests {
             ssa_blake3: *blake3::hash(b"bl-ssa-kernel-b").as_bytes(),
             target_theorem: "KernelB.pcc_sound".to_string(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight_checked: true,
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
         };
         let empty_res = ResidualTcbDisclosure {
             unverified_text_bytes: 0,
@@ -1070,7 +1093,7 @@ mod tests {
             ssa_blake3: *blake3::hash(b"bl-ssa-kernel-b").as_bytes(),
             target_theorem: "KernelB.pcc_sound".to_string(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight_checked: true,
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
         };
         assert_eq!(
             ClaimBoundLedgerContext::bind(&receipt, &manifest_b, ctx_b_check)
@@ -1085,10 +1108,40 @@ mod tests {
             E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
         );
         assert_eq!(
-            ClaimBoundLedgerContext::bind(&rcpt_legacy, &manifest, good_ctx)
+            ClaimBoundLedgerContext::bind(&rcpt_legacy, &manifest, good_ctx.clone())
                 .unwrap_err()
                 .code,
             E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
+
+        // [R2-P1-11] LegacyStatementToken rejects non-legacy consumer receipt; binds depth & authority into ledger_blake3!
+        assert_eq!(
+            LegacyStatementToken::from_legacy_receipt(&receipt).unwrap_err().code,
+            E_BOUNDARY_LEDGER_RECEIPT_MISMATCH
+        );
+        let legacy_tok = LegacyStatementToken::from_legacy_receipt(&rcpt_legacy)
+            .expect("legacy receipt mints LegacyStatementToken");
+        let legacy_ledger = BoundaryAuditLedger::from_authenticated_legacy_statement(
+            &rcpt_legacy,
+            legacy_tok,
+            Some(&manifest),
+            good_ctx,
+            VermilionCoreBoundarySummary::none_reported(),
+            ResidualTcbDisclosure {
+                unverified_text_bytes: 0,
+                isa_required: vec![],
+                vermilion_core_zero_smt_discharge_modules: vec![],
+                residual_assumptions: vec![],
+            },
+        )
+        .expect("legacy ledger succeeds with LegacyStatementToken");
+        assert_eq!(legacy_ledger.proven().statement_authority.as_deref(), Some("legacy_caller_supplied"));
+        let legacy_json = serde_json::to_string_pretty(&legacy_ledger).unwrap();
+        assert!(verify_boundary_ledger_json(&legacy_json).is_ok());
+        let forged_auth = legacy_json.replace("\"legacy_caller_supplied\"", "\"consumer_generated\"");
+        assert_eq!(
+            verify_boundary_ledger_json(&forged_auth).unwrap_err().code,
+            E_BOUNDARY_LEDGER_DIGEST_MISMATCH
         );
     }
 }

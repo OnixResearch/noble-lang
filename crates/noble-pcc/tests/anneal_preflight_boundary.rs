@@ -128,6 +128,8 @@ fn make_canonical_ledger_json() -> (String, String) {
         subject_kind: "option_b_verified_export".to_string(),
         target_theorem: "NobleKeccakF1600FullByteProof.keccakF1600_sw_pcc_sound".to_string(),
         trust_model: RELEASE_TRUST_MODEL.to_string(),
+        verification_depth: "spec_verified".to_string(),
+        statement_authority: Some("consumer_generated".to_string()),
         nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
         con_ron_passed: true,
         leanchecker_paranoid_passed: true,

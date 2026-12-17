@@ -370,10 +370,10 @@ mod tests {
             "{\"ie\":15,\"app\":{\"fn\":11,\"arg\":14}}\n",
             "{\"ie\":16,\"app\":{\"fn\":15,\"arg\":9}}\n",
             "{\"def\":{\"name\":1,\"type\":0,\"value\":0,\"levelParams\":[],\"safety\":\"safe\"}}\n",
-            "{\"inductive\":{\"types\":[{\"name\":2,\"type\":1,\"levelParams\":[]}],\"ctors\":[{\"name\":3,\"type\":2,\"levelParams\":[]},{\"name\":4,\"type\":2,\"levelParams\":[]}],\"recs\":[]}}\n",
-            "{\"inductive\":{\"types\":[{\"name\":5,\"type\":1,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":2,\"type\":1,\"levelParams\":[],\"all\":[2],\"ctors\":[3,4]}],\"ctors\":[{\"name\":3,\"type\":2,\"levelParams\":[],\"induct\":2},{\"name\":4,\"type\":2,\"levelParams\":[],\"induct\":2}],\"recs\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":5,\"type\":1,\"levelParams\":[],\"all\":[5],\"ctors\":[]}],\"ctors\":[],\"recs\":[]}}\n",
             "{\"def\":{\"name\":6,\"type\":3,\"value\":3,\"levelParams\":[],\"safety\":\"safe\"}}\n",
-            "{\"inductive\":{\"types\":[{\"name\":8,\"type\":0,\"levelParams\":[]}],\"ctors\":[{\"name\":9,\"type\":6,\"levelParams\":[]}],\"recs\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":8,\"type\":0,\"levelParams\":[],\"all\":[8],\"ctors\":[9]}],\"ctors\":[{\"name\":9,\"type\":6,\"levelParams\":[],\"induct\":8}],\"recs\":[]}}\n",
         );
 
         let delta = format!(

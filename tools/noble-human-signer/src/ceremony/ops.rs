@@ -182,7 +182,7 @@ pub fn ceremony_init(req: &CeremonyInitRequest) -> Result<CeremonyInitReport, Si
         &root_pubkey_blake3,
         &initial_state_blake3,
         &created_at_utc,
-    );
+    )?;
     let root_pubkey = CeremonyRootPublicKey {
         schema: CEREMONY_ROOT_PUBKEY_SCHEMA.to_string(),
         ceremony_id: req.ceremony_id.clone(),

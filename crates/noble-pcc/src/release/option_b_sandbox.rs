@@ -2660,6 +2660,7 @@ pub(super) struct OptionBExportDag {
 }
 
 struct ParsedDeclFields { name_id: Option<u64>, type_expr: Option<u64>, value_expr: Option<u64>, lp_ids: Option<Vec<u64>> }
+struct IndMemberMeta { all: Option<Vec<u64>>, ctors: Option<Vec<u64>>, induct: Option<u64> }
 
 fn finish_compact_decl(
     kind: DeclKind,
@@ -2690,17 +2691,14 @@ fn finish_compact_decl(
     Ok((nm, CompactDecl { kind, lp_off, lp_len, type_expr: ty, value_expr: val }))
 }
 
-fn parse_decl_record_streaming(
-    cur: &mut JsonCursor<'_>,
-    kind: DeclKind,
-    names: &CompactNameArena,
-    pool: &mut Vec<u32>,
-    val_policy: DeclValuePolicy,
-    depth: usize,
-) -> Result<(u32, CompactDecl), ReleaseDenial> {
+fn parse_decl_record_streaming_with_ind(
+    cur: &mut JsonCursor<'_>, kind: DeclKind, names: &CompactNameArena, pool: &mut Vec<u32>,
+    val_policy: DeclValuePolicy, depth: usize,
+) -> Result<(u32, CompactDecl, IndMemberMeta), ReleaseDenial> {
     let line_no = cur.line_no;
     let (mut is_unsafe, mut safety_ok, mut safety_seen) = (false, false, None::<String>);
     let mut fields = ParsedDeclFields { name_id: None, type_expr: None, value_expr: None, lp_ids: None };
+    let mut ind = IndMemberMeta { all: None, ctors: None, induct: None };
     cur.parse_object(depth, |c, key| match key {
         "isUnsafe" => { is_unsafe = c.parse_bool()?; Ok(()) }
         "safety" => { let s = c.parse_string_cow()?; safety_ok = s.as_ref() == "safe"; safety_seen = Some(s.into_owned()); Ok(()) }
@@ -2708,13 +2706,14 @@ fn parse_decl_record_streaming(
         "type" => { fields.type_expr = Some(c.parse_u64()?); Ok(()) }
         "value" => { fields.value_expr = Some(c.parse_u64()?); Ok(()) }
         "levelParams" => { fields.lp_ids = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
+        "all" => { ind.all = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
+        "ctors" => { ind.ctors = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
+        "induct" => { ind.induct = Some(c.parse_u64()?); Ok(()) }
         _ => c.skip_value(depth.saturating_add(1)),
     })?;
     if is_unsafe { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("unsafe `{}` declaration forbidden at line {line_no}", kind.as_str()))); }
-    if val_policy == DeclValuePolicy::RequiredSafeDef && !safety_ok {
-        return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("def at line {line_no} has forbidden or missing safety `{safety_seen:?}` (required `safe`)")));
-    }
-    finish_compact_decl(kind, names, pool, fields, val_policy, line_no)
+    if val_policy == DeclValuePolicy::RequiredSafeDef && !safety_ok { return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("def at line {line_no} has forbidden or missing safety `{safety_seen:?}` (required `safe`)"))); }
+    finish_compact_decl(kind, names, pool, fields, val_policy, line_no).map(|(nm, decl)| (nm, decl, ind))
 }
 
 #[derive(Clone)]
@@ -2825,7 +2824,7 @@ impl OptionBExportDag {
                     let pid = pre_id.ok_or_else(|| inv(format!("name str record missing integer `pre` at line {line_no}")))?;
                     let parent = names.get_by_export_id(pid).ok_or_else(|| inv(format!("name str record references unknown prefix id {pid} at line {line_no}")))?;
                     let ts = tail.ok_or_else(|| inv(format!("name str record missing string `str` field at line {line_no}")))?;
-                    if ts.is_empty() || ts.contains('.') || ts.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                    if !noble_pcc_elf_core::dag_scc_core::is_valid_delta_str_segment(ts.as_bytes()) {
                         return Err(inv(format!("Option B export contains illegal name segment `{ts}` at line {line_no}")));
                     }
                     in_name = Some(names.intern(parent, SEG_STR, ts.as_bytes(), 0)?);
@@ -2971,19 +2970,44 @@ impl OptionBExportDag {
                     Ok(())
                 }
                 "inductive" => {
+                    use noble_pcc_elf_core::dag_scc_core::{validate_ind_block_membership, IndBlockMemberDesc, IndBlockMemberKind};
                     decl_matched = true;
                     let (mut is_block, mut is_unsafe) = (false, false);
-                    let (mut block_types, mut block_members) = (Vec::new(), Vec::new());
+                    let (mut block_types, mut block_members, mut all_pool, mut member_descs) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+                    let (mut parent_ctors, mut pending_ctors) = (BTreeMap::<u32, Vec<u32>>::new(), Vec::<(u32, u32)>::new());
                     let (mut single_name, mut single_ty, mut single_lps) = (None, None, None);
                     c.parse_object(1, |ic, ik| match ik {
                         "types" | "ctors" | "recs" => {
                             is_block = true;
                             let dkind = match ik { "types" => DeclKind::Ind, "ctors" => DeclKind::Ctor, _ => DeclKind::Rec };
                             ic.parse_array(2, |ac, _| {
-                                let (nm, decl) = parse_decl_record_streaming(ac, dkind, names, level_params_pool, DeclValuePolicy::Absent, 3)?;
+                                let (nm, decl, meta) = parse_decl_record_streaming_with_ind(ac, dkind, names, level_params_pool, DeclValuePolicy::Absent, 3)?;
                                 if all_decls.insert(nm, decl).is_some() { return Err(inv(format!("duplicate declaration `{}` in Option B export NDJSON", names.display_lossy(nm)))); }
-                                if ik == "types" { block_types.push(nm); }
                                 block_members.push(nm);
+                                let res_ids = |ids: Option<Vec<u64>>, f: &str| -> Result<Vec<u32>, ReleaseDenial> {
+                                    ids.ok_or_else(|| inv(format!("inductive member `{}` missing `{f}` at line {line_no}", names.display_lossy(nm))))?
+                                        .into_iter().map(|id| names.get_by_export_id(id).ok_or_else(|| inv(format!("unknown name id {id} at line {line_no}")))).collect()
+                                };
+                                match dkind {
+                                    DeclKind::Ind => {
+                                        block_types.push(nm);
+                                        let all_ids = res_ids(meta.all, "all")?;
+                                        parent_ctors.insert(nm, res_ids(meta.ctors, "ctors")?);
+                                        let all_start = all_pool.len();
+                                        all_pool.extend_from_slice(&all_ids);
+                                        member_descs.push(IndBlockMemberDesc { kind: IndBlockMemberKind::Ind, name: nm, induct: nm, all_start, all_len: all_ids.len(), listed_in_parent_ctors: false });
+                                    }
+                                    DeclKind::Ctor => {
+                                        let ind_id = meta.induct.and_then(|id| names.get_by_export_id(id)).ok_or_else(|| inv(format!("ctor `{}` missing valid `induct` at line {line_no}", names.display_lossy(nm))))?;
+                                        pending_ctors.push((nm, ind_id));
+                                    }
+                                    _ => {
+                                        let all_ids = res_ids(meta.all, "all")?;
+                                        let all_start = all_pool.len();
+                                        all_pool.extend_from_slice(&all_ids);
+                                        member_descs.push(IndBlockMemberDesc { kind: IndBlockMemberKind::Rec, name: nm, induct: 0, all_start, all_len: all_ids.len(), listed_in_parent_ctors: false });
+                                    }
+                                }
                                 Ok(())
                             })?;
                             Ok(())
@@ -2996,6 +3020,8 @@ impl OptionBExportDag {
                     })?;
                     if is_unsafe { return Err(inv(format!("unsafe `ind` declaration forbidden at line {line_no}"))); }
                     if is_block {
+                        for (cnm, ind_id) in pending_ctors { member_descs.push(IndBlockMemberDesc { kind: IndBlockMemberKind::Ctor, name: cnm, induct: ind_id, all_start: 0, all_len: 0, listed_in_parent_ctors: parent_ctors.get(&ind_id).is_some_and(|cs| cs.contains(&cnm)) }); }
+                        validate_ind_block_membership(&block_types, &member_descs, &all_pool).map_err(|err| inv(format!("inductive block membership check failed ({err:?}) at line {line_no}")))?;
                         *top_level_decl_count = (*top_level_decl_count).saturating_add(1);
                         for ty_name in block_types { inductive_siblings.insert(ty_name, block_members.clone()); }
                     } else {
@@ -3016,7 +3042,7 @@ impl OptionBExportDag {
                         "ctor" => (DeclKind::Ctor, DeclValuePolicy::Absent),
                         _ => (DeclKind::Rec, DeclValuePolicy::Absent),
                     };
-                    let (nm, decl) = parse_decl_record_streaming(c, dkind, names, level_params_pool, val_policy, 1)?;
+                    let (nm, decl, _) = parse_decl_record_streaming_with_ind(c, dkind, names, level_params_pool, val_policy, 1)?;
                     if dkind == DeclKind::Axiom { axioms.insert(nm); }
                     if all_decls.insert(nm, decl).is_some() {
                         return Err(inv(format!("duplicate declaration `{}` in Option B export NDJSON", names.display_lossy(nm))));
@@ -4829,10 +4855,10 @@ mod tests {
             self.lines.push(
                 serde_json::json!({
                     "inductive": {
-                        "types": [{"name": list_id, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "types": [{"name": list_id, "levelParams": [], "type": sort0, "all": [list_id], "ctors": [nil_id, cons_id], "isUnsafe": false}],
                         "ctors": [
-                            {"name": nil_id, "levelParams": [], "type": sort0, "isUnsafe": false},
-                            {"name": cons_id, "levelParams": [], "type": sort0, "isUnsafe": false}
+                            {"name": nil_id, "levelParams": [], "type": sort0, "induct": list_id, "isUnsafe": false},
+                            {"name": cons_id, "levelParams": [], "type": sort0, "induct": list_id, "isUnsafe": false}
                         ],
                         "recs": []
                     }
@@ -4844,8 +4870,8 @@ mod tests {
             self.lines.push(
                 serde_json::json!({
                     "inductive": {
-                        "types": [{"name": u8_id, "levelParams": [], "type": sort0, "isUnsafe": false}],
-                        "ctors": [{"name": u8_mk, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "types": [{"name": u8_id, "levelParams": [], "type": sort0, "all": [u8_id], "ctors": [u8_mk], "isUnsafe": false}],
+                        "ctors": [{"name": u8_mk, "levelParams": [], "type": sort0, "induct": u8_id, "isUnsafe": false}],
                         "recs": []
                     }
                 })
@@ -4857,10 +4883,10 @@ mod tests {
             self.lines.push(
                 serde_json::json!({
                     "inductive": {
-                        "types": [{"name": nat_id, "levelParams": [], "type": sort0, "isUnsafe": false}],
+                        "types": [{"name": nat_id, "levelParams": [], "type": sort0, "all": [nat_id], "ctors": [nat_zero, nat_succ], "isUnsafe": false}],
                         "ctors": [
-                            {"name": nat_zero, "levelParams": [], "type": sort0, "isUnsafe": false},
-                            {"name": nat_succ, "levelParams": [], "type": sort0, "isUnsafe": false}
+                            {"name": nat_zero, "levelParams": [], "type": sort0, "induct": nat_id, "isUnsafe": false},
+                            {"name": nat_succ, "levelParams": [], "type": sort0, "induct": nat_id, "isUnsafe": false}
                         ],
                         "recs": []
                     }
@@ -5942,7 +5968,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         injected.push_str(r#"{"ie":9003,"sort":0}"#);
         injected.push('\n');
         injected.push_str(
-            r#"{"inductive":{"types":[{"name":9002,"levelParams":[],"type":9003}],"ctors":[],"recs":[]}}"#,
+            r#"{"inductive":{"types":[{"name":9002,"levelParams":[],"type":9003,"all":[9002],"ctors":[]}],"ctors":[],"recs":[]}}"#,
         );
         injected.push('\n');
 
@@ -6673,6 +6699,8 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
                         "name": eq_nid,
                         "levelParams": [],
                         "type": prop_id,
+                        "all": [eq_nid],
+                        "ctors": [],
                         "isUnsafe": false
                     }],
                     "ctors": [],
@@ -8015,7 +8043,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"propext\"}}\n",
             "{\"ie\":0,\"sort\":0}\n",
             "{\"ie\":1,\"const\":{\"name\":1,\"us\":[]}}\n",
-            "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[],\"all\":[1],\"ctors\":[]}],\"ctors\":[],\"recs\":[]}}\n",
             "{\"axiom\":{\"name\":2,\"type\":1,\"levelParams\":[]}}\n",
         );
         let err_p = cache.analyze_delta_bytes(forged_propext.as_bytes()).expect_err("forged propext");
@@ -8301,7 +8329,7 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
             "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
             "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"EvilInd\"}}\n",
             "{\"ie\":0,\"sort\":0}\n",
-            "{\"inductive\":{\"isUnsafe\":true,\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[]}],\"ctors\":[],\"recs\":[]}}\n",
+            "{\"inductive\":{\"isUnsafe\":true,\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[],\"all\":[1],\"ctors\":[]}],\"ctors\":[],\"recs\":[]}}\n",
         );
         let err = OptionBExportDag::parse_reader(std::io::Cursor::new(unsafe_block_ndjson.as_bytes()))
             .err()
@@ -8313,5 +8341,26 @@ theorem optb_target_prop : Nat.add (Nat.succ Nat.zero) (Nat.succ Nat.zero) = Nat
         let ok = OptionBExportDag::parse_reader(std::io::Cursor::new(safe_block_ndjson.as_bytes()))
             .expect("block inductive with isUnsafe: false must parse cleanly");
         assert_eq!(ok.decl_count(), 1);
+
+        // [R2-P1-3] Verus validate_ind_block_membership + is_valid_delta_str_segment reject forged blocks & `#123` str segments!
+        let bad_ctor_block = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"T\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"rogue\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"inductive\":{\"types\":[{\"name\":1,\"type\":0,\"levelParams\":[],\"all\":[1],\"ctors\":[]}],\"ctors\":[{\"name\":2,\"type\":0,\"levelParams\":[],\"induct\":1}],\"recs\":[]}}\n",
+        );
+        assert_eq!(
+            OptionBExportDag::parse_reader(std::io::Cursor::new(bad_ctor_block.as_bytes())).err().unwrap().code,
+            "E_OPTB_EXPORT_INVALID"
+        );
+        let hash_digit_seg = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"#42\"}}\n",
+        );
+        assert_eq!(
+            OptionBExportDag::parse_reader(std::io::Cursor::new(hash_digit_seg.as_bytes())).err().unwrap().code,
+            "E_OPTB_EXPORT_INVALID"
+        );
     }
 }

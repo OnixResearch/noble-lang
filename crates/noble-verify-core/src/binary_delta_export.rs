@@ -793,12 +793,13 @@ impl<'a> DeltaEncoder<'a> {
             }
             let entry = if let Some(num_str) = seg.strip_prefix('#') {
                 if is_canonical_decimal_nat(num_str) {
-                    if let Ok(val) = num_str.parse::<u64>() {
-                        DeltaNameEntry::Num { parent, val }
-                    } else {
-                        let str_idx = self.intern_string(seg)?;
-                        DeltaNameEntry::Str { parent, str_idx }
-                    }
+                    let val = num_str.parse::<u64>().map_err(|_| {
+                        BinaryDeltaError::new(
+                            E_DELTA_INVALID_UTF8,
+                            format!("numeric name segment `{seg}` in `{disp}` overflows u64"),
+                        )
+                    })?;
+                    DeltaNameEntry::Num { parent, val }
                 } else {
                     if !is_valid_name_segment(seg) {
                         return Err(BinaryDeltaError::new(
