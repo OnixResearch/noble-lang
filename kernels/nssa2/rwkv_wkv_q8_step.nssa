@@ -1,0 +1,173 @@
+// Noble v3.0 Track 6 (Pillar #5): Verified Fixed-Point Q16.16 RWKV-WKV Recurrent State Stepper
+// (`kernels/nssa2/rwkv_wkv_q8_step.nssa`).
+//
+// Pure StoreWorld `.nssa` Q16.16 RWKV-WKV recurrent state update kernel compiling to a single
+// <= 4,096 B W^X RX page across x86-64, AArch64, and RV64 via `noble-lower` (`shared_ra` +
+// `store_world_regalloc`).
+//
+// Recurrence per channel `c in 0..channels` (all values fixed-point Q16.16, clamped to [-2^30, +2^30]):
+//   state'[c] = clamp(q16_asr16(decay_q16 * clamp(state[c])) + q16_asr16(clamp(k[c]) * clamp(v[c])))
+//   out[c]    = clamp(q16_asr16(clamp(r[c]) * state'[c]))
+//
+// ABI (4-arg StoreWorld):
+//   arg 0 (%state_out) : buf.u8 (`@pre writable_const 0 2048`)
+//                        [0..1024)    : state[0..128] (i64 LE, updated in-place to state'[c])
+//                        [1024..2048) : out[0..128]   (i64 LE, written per channel)
+//   arg 1 (%params)    : buf.u8 (`@pre readable_const 1 3072`)
+//                        [0..1024)    : k[0..128] (i64 LE, Q16.16 key)
+//                        [1024..2048) : v[0..128] (i64 LE, Q16.16 value)
+//                        [2048..3072) : r[0..128] (i64 LE, Q16.16 receptance)
+//   arg 2 (%channels)  : i64 (0 <= channels <= 128)
+//   arg 3 (%decay_q16) : i64 (0 <= decay_q16 <= 65536, representing decay in [0.0, 1.0])
+//
+// Return (%rax / x0 / a0):
+//   - `%channels` (0..=128) on success
+//   - `-1` on out-of-bounds `%channels > 128` or `%decay_q16 > 65536` (fail-closed, zero writes)
+@pre writable_const 0 2048
+@pre readable_const 1 3072
+fn rwkv_wkv_q8_step(buf.u8 %state_out, buf.u8 %params, %channels: i64, %decay_q16: i64) -> i64 {
+  %c0 = const 0
+  %c3 = const 3
+  %c16 = const 16
+  %c48 = const 48
+  %c128 = const 128
+  %c1024 = const 1024
+  %c2048 = const 2048
+  %max_decay = const 65536
+  %q16_max = const 1073741824
+  %q16_min = const -1073741824
+  %neg1 = const -1
+  %sign_mask16 = i64.shl %neg1, %c48
+
+  let mut %rc = copy %neg1
+
+  %ch_ok = i64.ule %channels, %c128
+  if %ch_ok {
+    %dec_ok = i64.ule %decay_q16, %max_decay
+    if %dec_ok {
+      for %c in 0..%channels {
+        %off0 = i64.shl %c, %c3
+        %off1 = i64.add %off0, %c1024
+        %off2 = i64.add %off0, %c2048
+
+        %s_raw = buf.load.u64 %state_out, %off0
+        %k_raw = buf.load.u64 %params, %off0
+        %v_raw = buf.load.u64 %params, %off1
+        %r_raw = buf.load.u64 %params, %off2
+
+        // Clamp state[c] to [-2^30, +2^30] so products never overflow i64.
+        let mut %s_c = copy %s_raw
+        %s_hi = i64.sgt %s_c, %q16_max
+        if %s_hi {
+          %s_c = copy %q16_max
+        } else {
+        }
+        %s_lo = i64.slt %s_c, %q16_min
+        if %s_lo {
+          %s_c = copy %q16_min
+        } else {
+        }
+
+        // Clamp k[c] to [-2^30, +2^30].
+        let mut %k_c = copy %k_raw
+        %k_hi = i64.sgt %k_c, %q16_max
+        if %k_hi {
+          %k_c = copy %q16_max
+        } else {
+        }
+        %k_lo = i64.slt %k_c, %q16_min
+        if %k_lo {
+          %k_c = copy %q16_min
+        } else {
+        }
+
+        // Clamp v[c] to [-2^30, +2^30].
+        let mut %v_c = copy %v_raw
+        %v_hi = i64.sgt %v_c, %q16_max
+        if %v_hi {
+          %v_c = copy %q16_max
+        } else {
+        }
+        %v_lo = i64.slt %v_c, %q16_min
+        if %v_lo {
+          %v_c = copy %q16_min
+        } else {
+        }
+
+        // Clamp r[c] to [-2^30, +2^30].
+        let mut %r_c = copy %r_raw
+        %r_hi = i64.sgt %r_c, %q16_max
+        if %r_hi {
+          %r_c = copy %q16_max
+        } else {
+        }
+        %r_lo = i64.slt %r_c, %q16_min
+        if %r_lo {
+          %r_c = copy %q16_min
+        } else {
+        }
+
+        // decayed = (decay_q16 * s_c) >>_arith 16
+        %dp = i64.mul %decay_q16, %s_c
+        %dp_lsr = i64.shr %dp, %c16
+        let mut %decayed = copy %dp_lsr
+        %dp_neg = i64.slt %dp, %c0
+        if %dp_neg {
+          %decayed = i64.or %dp_lsr, %sign_mask16
+        } else {
+        }
+
+        // kv_term = (k_c * v_c) >>_arith 16
+        %kvp = i64.mul %k_c, %v_c
+        %kv_lsr = i64.shr %kvp, %c16
+        let mut %kv_term = copy %kv_lsr
+        %kv_neg = i64.slt %kvp, %c0
+        if %kv_neg {
+          %kv_term = i64.or %kv_lsr, %sign_mask16
+        } else {
+        }
+
+        // next_s = clamp(decayed + kv_term, [-2^30, +2^30])
+        let mut %next_s = i64.add %decayed, %kv_term
+        %ns_hi = i64.sgt %next_s, %q16_max
+        if %ns_hi {
+          %next_s = copy %q16_max
+        } else {
+        }
+        %ns_lo = i64.slt %next_s, %q16_min
+        if %ns_lo {
+          %next_s = copy %q16_min
+        } else {
+        }
+
+        // out_c = clamp((r_c * next_s) >>_arith 16, [-2^30, +2^30])
+        %rp = i64.mul %r_c, %next_s
+        %rp_lsr = i64.shr %rp, %c16
+        let mut %out_c = copy %rp_lsr
+        %rp_neg = i64.slt %rp, %c0
+        if %rp_neg {
+          %out_c = i64.or %rp_lsr, %sign_mask16
+        } else {
+        }
+        %o_hi = i64.sgt %out_c, %q16_max
+        if %o_hi {
+          %out_c = copy %q16_max
+        } else {
+        }
+        %o_lo = i64.slt %out_c, %q16_min
+        if %o_lo {
+          %out_c = copy %q16_min
+        } else {
+        }
+
+        buf.store.u64 %state_out, %off0, %next_s
+        buf.store.u64 %state_out, %off1, %out_c
+      }
+      %rc = copy %channels
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}

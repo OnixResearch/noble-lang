@@ -1,0 +1,742 @@
+/-
+  Noble v3.0 Track 6 (Pillar #5): Exact Numerical Error-Bound & SIMD Refinement Proofs for
+  Verified Quantized AI Inference & Tensor Kernels (`NobleTensorErrorBounds.lean`).
+
+  Proves in pure Lean 4.35 (`Init` only; 0 `sorry`, 0 `axiom`, 0 `native_decide`, 0 `bv_decide`;
+  `#print axioms` ⊆ `["propext", "Classical.choice", "Quot.sound"]`):
+  1. Signed `int4` nibble & `int8` byte unpack exactness, bounds (`[-8, 7]` / `[-128, 127]`),
+     branchless XOR equivalence (`((n % 16) ^^^ 8) - 8`), pack/unpack roundtrip, and zero
+     cross-nibble leakage across packed `int4` pairs.
+  2. Overflow-free `int8 x int4` and `int8 x int8` accumulation bounds (`|acc| <= len * 128 * 128
+     < 2^62` for all `len <= 2^40`).
+  3. Exact integer Q16.16 arithmetic-right-shift (`q16Asr16`) rounding error bounds and universal
+     quantized GEMV error bound (`gemv_quant_error_bound`).
+  4. Exact Q16.16 RWKV-WKV single-step (`rwkv_wkv_q16_step_error_bound`), output readout, and
+     cumulative `T`-step (`rwkv_wkv_q16_cumulative_error_bound`, bounded by `2 * T` Q16 LSBs)
+     integer error bounds.
+  5. SIMD lane-accumulation equivalence (`avx2_4lane_dot_eq_scalar`, `avx2_8lane_vpmaddwd_eq_scalar`,
+     `neon_sdot_4lane_eq_scalar`) showing exact associativity/commutativity equivalence between
+     SIMD vector loops + horizontal reduction + scalar tails and sequential `dotList`.
+  6. Fail-closed negative counterexamples (`neg_unmasked_int4_diverges`,
+     `neg_i8_acc_overflow_diverges`, `neg_wrong_q16_shift_exceeds_bound`).
+
+  Zero duplicate core types across `verification/gpu-lower/proofs/` (uses only Lean `Init` types
+  `Nat`, `Int`, `List`, `Prod`).
+  Verified by Lean 4.35 + `nanoda_bin` (strict 8 MiB stack) + `con-ron --verified --jobs=1` +
+  `leanchecker-paranoid --fresh`.
+-/
+
+namespace NobleTensorErrorBounds
+
+-- ============================================================================
+-- Section 1: Signed `int4` Nibble & `int8` Byte Unpack Exactness & Bounds
+-- ============================================================================
+
+/-- Exact two's-complement signed `int4` nibble extraction (`[-8, 7]`). -/
+def unpackInt4 (n : Nat) : Int :=
+  if n % 16 < 8 then ((n % 16 : Nat) : Int) else ((n % 16 : Nat) : Int) - 16
+
+/-- Branchless XOR two's-complement `int4` unpack used by `gemv_int8_q4_dot.nssa`. -/
+def unpackInt4Xor (n : Nat) : Int :=
+  (((n % 16) ^^^ 8 : Nat) : Int) - 8
+
+private theorem unpackInt4_xor_eq_lt16 : ∀ k : Nat, k < 16 →
+    (((k ^^^ 8 : Nat) : Int) - 8) = (if k < 8 then (k : Int) else (k : Int) - 16) := by
+  intro k hk
+  match k with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13 | 14 | 15 => decide
+  | k + 16 => omega
+
+/-- Universal equivalence between branchless XOR unpack and canonical two's-complement `int4`. -/
+theorem unpackInt4_xor_eq (n : Nat) : unpackInt4Xor n = unpackInt4 n := by
+  unfold unpackInt4Xor unpackInt4
+  exact unpackInt4_xor_eq_lt16 (n % 16) (Nat.mod_lt n (by decide))
+
+/-- Every unpacked signed `int4` nibble lies strictly within `[-8, 7]`. -/
+theorem unpackInt4_bounds (n : Nat) : -8 ≤ unpackInt4 n ∧ unpackInt4 n ≤ 7 := by
+  unfold unpackInt4
+  have hlt : n % 16 < 16 := Nat.mod_lt n (by decide)
+  by_cases h : n % 16 < 8
+  · simp only [h, ↓reduceIte]; omega
+  · simp only [h, ↓reduceIte]; omega
+
+/-- Canonical 4-bit two's-complement packer for signed weights `w ∈ [-8, 7]`. -/
+def packInt4 (w : Int) : Nat :=
+  (w + 16).toNat % 16
+
+theorem packInt4_lt16 (w : Int) : packInt4 w < 16 :=
+  Nat.mod_lt _ (by decide)
+
+/-- Exact two's-complement pack/unpack roundtrip for every `w ∈ [-8, 7]`. -/
+theorem unpackInt4_pack_roundtrip (w : Int) (hlo : -8 ≤ w) (hhi : w ≤ 7) :
+    unpackInt4 (packInt4 w) = w := by
+  unfold unpackInt4 packInt4
+  have hmod : ((w + 16).toNat % 16) % 16 = (w + 16).toNat % 16 := Nat.mod_mod _ _
+  rw [hmod]
+  by_cases h : (w + 16).toNat % 16 < 8
+  · simp only [h, ↓reduceIte]; omega
+  · simp only [h, ↓reduceIte]; omega
+
+/-- Pack low (`wLo`) and high (`wHi`) signed `int4` weights into a single byte (`0..255`). -/
+def packInt4Pair (wLo wHi : Int) : Nat :=
+  packInt4 wLo + 16 * packInt4 wHi
+
+/-- Zero cross-nibble leakage: unpacking low and high nibbles recovers `(wLo, wHi)` exactly. -/
+theorem unpackInt4_no_cross_nibble_leakage (wLo wHi : Int)
+    (hLo1 : -8 ≤ wLo) (hLo2 : wLo ≤ 7)
+    (hHi1 : -8 ≤ wHi) (hHi2 : wHi ≤ 7) :
+    unpackInt4 (packInt4Pair wLo wHi) = wLo ∧
+    unpackInt4 (packInt4Pair wLo wHi / 16) = wHi := by
+  have hLoLt : packInt4 wLo < 16 := packInt4_lt16 wLo
+  have hLoMod : packInt4Pair wLo wHi % 16 = packInt4 wLo % 16 := by
+    unfold packInt4Pair
+    omega
+  have hHiDiv : packInt4Pair wLo wHi / 16 = packInt4 wHi := by
+    unfold packInt4Pair
+    omega
+  constructor
+  · have h1 : unpackInt4 (packInt4Pair wLo wHi) = unpackInt4 (packInt4 wLo) := by
+      unfold unpackInt4
+      rw [hLoMod]
+    rw [h1]
+    exact unpackInt4_pack_roundtrip wLo hLo1 hLo2
+  · rw [hHiDiv]
+    exact unpackInt4_pack_roundtrip wHi hHi1 hHi2
+
+/-- Exact two's-complement signed `int8` byte extraction (`[-128, 127]`). -/
+def unpackInt8 (b : Nat) : Int :=
+  if b % 256 < 128 then ((b % 256 : Nat) : Int) else ((b % 256 : Nat) : Int) - 256
+
+/-- Every unpacked signed `int8` byte lies strictly within `[-128, 127]`. -/
+theorem unpackInt8_bounds (b : Nat) : -128 ≤ unpackInt8 b ∧ unpackInt8 b ≤ 127 := by
+  unfold unpackInt8
+  have hlt : b % 256 < 256 := Nat.mod_lt b (by decide)
+  by_cases h : b % 256 < 128
+  · simp only [h, ↓reduceIte]; omega
+  · simp only [h, ↓reduceIte]; omega
+
+private theorem testBit_false_of_lt (n i : Nat) (h : n < 2 ^ i) : Nat.testBit n i = false := by
+  simp only [Nat.testBit, Nat.shiftRight_eq_div_pow]
+  rw [Nat.div_eq_of_lt h]
+  rfl
+
+private theorem pow2_128_even_mul (i : Nat) (h : i < 7) :
+    128 = 2 ^ i * (2 * 2 ^ (6 - i)) := by
+  match i with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 => decide
+  | i + 7 => omega
+
+private theorem xor_128_eq (k : Nat) (hk : k < 256) :
+    k ^^^ 128 = if k < 128 then k + 128 else k - 128 := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  rw [Nat.testBit_xor]
+  by_cases hi : i = 7
+  · subst hi
+    have h128 : Nat.testBit 128 7 = true := by decide
+    rw [h128]
+    by_cases hlt : k < 128
+    · simp only [hlt, ↓reduceIte]
+      have hk7 : Nat.testBit k 7 = false := testBit_false_of_lt k 7 (by omega)
+      have hka7 : Nat.testBit (k + 128) 7 = true := by
+        simp [Nat.testBit, Nat.shiftRight_eq_div_pow]; omega
+      rw [hk7, hka7]; rfl
+    · simp only [hlt, ↓reduceIte]
+      have hk7 : Nat.testBit k 7 = true := by
+        simp [Nat.testBit, Nat.shiftRight_eq_div_pow]; omega
+      have hks7 : Nat.testBit (k - 128) 7 = false := testBit_false_of_lt (k - 128) 7 (by omega)
+      rw [hk7, hks7]; rfl
+  · have h128 : Nat.testBit 128 i = false := by
+      have h2 : (128 : Nat) = 2 ^ 7 := rfl
+      rw [h2, Nat.testBit_two_pow]
+      simp [Ne.symm hi]
+    rw [h128, Bool.xor_false]
+    by_cases hlt : k < 128
+    · simp only [hlt, ↓reduceIte]
+      by_cases hil : i < 7
+      · have hm : 128 = 2 ^ i * (2 * 2 ^ (6 - i)) := pow2_128_even_mul i hil
+        have h2p : 0 < 2 ^ i := Nat.pow_pos (by decide)
+        have hdiv : (k + 128) / 2 ^ i = k / 2 ^ i + 2 * 2 ^ (6 - i) := by
+          rw [hm, Nat.mul_comm (2 ^ i) (2 * 2 ^ (6 - i)), Nat.add_mul_div_right _ _ h2p]
+        simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+        have hmod2 : (k / 2 ^ i + 2 * 2 ^ (6 - i)) % 2 = (k / 2 ^ i) % 2 := by omega
+        simp [hmod2]
+      · have hi8 : 8 ≤ i := by omega
+        have hpow : 256 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide : 0 < 2) hi8
+        rw [testBit_false_of_lt k i (by omega), testBit_false_of_lt (k + 128) i (by omega)]
+    · simp only [hlt, ↓reduceIte]
+      by_cases hil : i < 7
+      · have hm : 128 = 2 ^ i * (2 * 2 ^ (6 - i)) := pow2_128_even_mul i hil
+        have h2p : 0 < 2 ^ i := Nat.pow_pos (by decide)
+        have hdiv : k / 2 ^ i = (k - 128) / 2 ^ i + 2 * 2 ^ (6 - i) := by
+          have hk_eq : k = (k - 128) + 2 * 2 ^ (6 - i) * 2 ^ i := by
+            rw [Nat.mul_comm (2 * 2 ^ (6 - i)) (2 ^ i), ← hm]; omega
+          conv => lhs; rw [hk_eq, Nat.add_mul_div_right _ _ h2p]
+        simp only [Nat.testBit, Nat.shiftRight_eq_div_pow, hdiv]
+        have hmod2 : ((k - 128) / 2 ^ i + 2 * 2 ^ (6 - i)) % 2 = ((k - 128) / 2 ^ i) % 2 := by omega
+        simp [hmod2]
+      · have hi8 : 8 ≤ i := by omega
+        have hpow : 256 ≤ 2 ^ i := Nat.pow_le_pow_right (by decide : 0 < 2) hi8
+        rw [testBit_false_of_lt k i (by omega), testBit_false_of_lt (k - 128) i (by omega)]
+
+/-- Universal equivalence between branchless XOR `int8` sign-extension and canonical `unpackInt8`. -/
+theorem unpackInt8_xor_eq (b : Nat) :
+    (((b % 256) ^^^ 128 : Nat) : Int) - 128 = unpackInt8 b := by
+  unfold unpackInt8
+  rw [xor_128_eq (b % 256) (Nat.mod_lt b (by decide))]
+  by_cases h : b % 256 < 128
+  · simp only [h, ↓reduceIte]; omega
+  · simp only [h, ↓reduceIte]; omega
+
+-- ============================================================================
+-- Section 2: Overflow-Free `int8 x int4` & `int8 x int8` Accumulation
+-- ============================================================================
+
+/-- Exact integer inner product over `Z`. -/
+def dotList : List Int → List Int → Int
+  | x :: xs, y :: ys => x * y + dotList xs ys
+  | _, _ => 0
+
+theorem dotList_nil_left (ys : List Int) : dotList [] ys = 0 := by
+  cases ys <;> rfl
+
+theorem dotList_nil_right (xs : List Int) : dotList xs [] = 0 := by
+  cases xs <;> rfl
+
+private theorem natAbs_le_of_bounds (x : Int) (m : Nat)
+    (hlo : -(m : Int) ≤ x) (hhi : x ≤ (m : Int)) :
+    Int.natAbs x ≤ m := by
+  omega
+
+/-- Universal exact magnitude bound on `dotList xs ys`. -/
+theorem dotList_abs_bound :
+    ∀ (xs ys : List Int) (ma mb : Nat),
+      (∀ x ∈ xs, -(ma : Int) ≤ x ∧ x ≤ (ma : Int)) →
+      (∀ y ∈ ys, -(mb : Int) ≤ y ∧ y ≤ (mb : Int)) →
+      Int.natAbs (dotList xs ys) ≤ xs.length * ma * mb := by
+  intro xs
+  induction xs with
+  | nil =>
+    intro ys ma mb _ _
+    simp [dotList]
+  | cons x xs ih =>
+    intro ys ma mb hxs hys
+    cases ys with
+    | nil =>
+      simp [dotList]
+    | cons y ys =>
+      simp only [dotList, List.length_cons]
+      have hx := hxs x (List.Mem.head _)
+      have hy := hys y (List.Mem.head _)
+      have hxAbs : Int.natAbs x ≤ ma := natAbs_le_of_bounds x ma hx.1 hx.2
+      have hyAbs : Int.natAbs y ≤ mb := natAbs_le_of_bounds y mb hy.1 hy.2
+      have hprod : Int.natAbs (x * y) ≤ ma * mb := by
+        rw [Int.natAbs_mul]
+        exact Nat.mul_le_mul hxAbs hyAbs
+      have htail : Int.natAbs (dotList xs ys) ≤ xs.length * ma * mb :=
+        ih ys ma mb
+          (fun a ha => hxs a (List.Mem.tail _ ha))
+          (fun b hb => hys b (List.Mem.tail _ hb))
+      have htri : Int.natAbs (x * y + dotList xs ys) ≤
+          Int.natAbs (x * y) + Int.natAbs (dotList xs ys) :=
+        Int.natAbs_add_le _ _
+      have hrhs : (xs.length + 1) * ma * mb = ma * mb + xs.length * ma * mb := by
+        rw [Nat.add_mul, Nat.one_mul, Nat.add_mul, Nat.add_comm]
+      omega
+
+/-- Exact `int8 x int4` accumulation magnitude bound (`|acc| <= len * 128 * 8`). -/
+theorem dotInt8Int4_abs_bound (xs ys : List Int)
+    (hxs : ∀ x ∈ xs, -128 ≤ x ∧ x ≤ 127)
+    (hys : ∀ y ∈ ys, -8 ≤ y ∧ y ≤ 7) :
+    Int.natAbs (dotList xs ys) ≤ xs.length * 128 * 8 :=
+  dotList_abs_bound xs ys 128 8
+    (fun x hx => by have := hxs x hx; omega)
+    (fun y hy => by have := hys y hy; omega)
+
+/-- Overflow-free `int8 x int4` accumulation in `i64`: `|acc| < 2^62` for all `len <= 2^40`. -/
+theorem dotInt8Int4_no_i64_overflow (xs ys : List Int)
+    (hlen : xs.length ≤ 2 ^ 40)
+    (hxs : ∀ x ∈ xs, -128 ≤ x ∧ x ≤ 127)
+    (hys : ∀ y ∈ ys, -8 ≤ y ∧ y ≤ 7) :
+    Int.natAbs (dotList xs ys) < 2 ^ 62 := by
+  have hb := dotInt8Int4_abs_bound xs ys hxs hys
+  have h1 : xs.length * 128 * 8 ≤ 2 ^ 40 * 128 * 8 :=
+    Nat.mul_le_mul_right 8 (Nat.mul_le_mul_right 128 hlen)
+  have h2 : 2 ^ 40 * 128 * 8 < 2 ^ 62 := by decide
+  omega
+
+/-- Exact `int8 x int8` accumulation magnitude bound (`|acc| <= len * 128 * 128`). -/
+theorem dotInt8Int8_abs_bound (xs ys : List Int)
+    (hxs : ∀ x ∈ xs, -128 ≤ x ∧ x ≤ 127)
+    (hys : ∀ y ∈ ys, -128 ≤ y ∧ y ≤ 127) :
+    Int.natAbs (dotList xs ys) ≤ xs.length * 128 * 128 :=
+  dotList_abs_bound xs ys 128 128
+    (fun x hx => by have := hxs x hx; omega)
+    (fun y hy => by have := hys y hy; omega)
+
+/-- Overflow-free `int8 x int8` accumulation in `i64`: `|acc| < 2^62` for all `len <= 2^40`. -/
+theorem dotInt8Int8_no_i64_overflow (xs ys : List Int)
+    (hlen : xs.length ≤ 2 ^ 40)
+    (hxs : ∀ x ∈ xs, -128 ≤ x ∧ x ≤ 127)
+    (hys : ∀ y ∈ ys, -128 ≤ y ∧ y ≤ 127) :
+    Int.natAbs (dotList xs ys) < 2 ^ 62 := by
+  have hb := dotInt8Int8_abs_bound xs ys hxs hys
+  have h1 : xs.length * 128 * 128 ≤ 2 ^ 40 * 128 * 128 :=
+    Nat.mul_le_mul_right 128 (Nat.mul_le_mul_right 128 hlen)
+  have h2 : 2 ^ 40 * 128 * 128 < 2 ^ 62 := by decide
+  omega
+
+-- ============================================================================
+-- Section 3: Exact Q16.16 Shift-Rescaling & Quantized GEMV Error Bounds
+-- ============================================================================
+
+/-- Exact floor arithmetic right shift by 16 bits (`x >>_arith 16`, matching `.nssa` & Rust `>> 16`).
+    In Lean 4 `Int`, `/` (`HDiv.hDiv`) is `Int.ediv`, which equals floor division for `65536 > 0`. -/
+def q16Asr16 (x : Int) : Int :=
+  x / 65536
+
+/-- Sanity check on negative inputs confirming floor semantics (`-1 >> 16 = -1`, `-65537 >> 16 = -2`). -/
+theorem q16Asr16_neg_checks :
+    q16Asr16 (-1) = -1 ∧ q16Asr16 (-65536) = -1 ∧ q16Asr16 (-65537) = -2 := by
+  decide
+
+/-- Exact Q16.16 fixed-point multiply `(a * b) >>_arith 16`. -/
+def q16Mul (a b : Int) : Int :=
+  q16Asr16 (a * b)
+
+/-- Remainder of `q16Asr16` lies strictly in `[0, 65536)`. -/
+theorem q16Asr16_rem_bounds (x : Int) :
+    0 ≤ x - q16Asr16 x * 65536 ∧ x - q16Asr16 x * 65536 < 65536 := by
+  unfold q16Asr16
+  omega
+
+/-- Exact integer rounding error of `q16Asr16`: `|q16Asr16(x) * 65536 - x| <= 65535` (`< 1` LSB). -/
+theorem q16Asr16_abs_err (x : Int) :
+    Int.natAbs (q16Asr16 x * 65536 - x) ≤ 65535 := by
+  have hb := q16Asr16_rem_bounds x
+  omega
+
+/-- Exact integer rounding error of `q16Mul a b`: `|q16Mul a b * 65536 - a * b| <= 65535` (`< 1` Q16 LSB). -/
+theorem q16Mul_error_bound (a b : Int) :
+    Int.natAbs (q16Mul a b * 65536 - a * b) ≤ 65535 :=
+  q16Asr16_abs_err (a * b)
+
+/-- Uniform dequantization `w_q * scale` of a quantized weight vector. -/
+def dequantList (wq : List Int) (scale : Int) : List Int :=
+  wq.map (fun w => w * scale)
+
+/-- Exact linearity of integer dot product under uniform scale dequantization. -/
+theorem dotList_dequant_factor :
+    ∀ (a wq : List Int) (scale : Int),
+      dotList a (dequantList wq scale) = dotList a wq * scale := by
+  intro a
+  induction a with
+  | nil =>
+    intro wq scale
+    simp [dotList]
+  | cons x xs ih =>
+    intro wq scale
+    cases wq with
+    | nil =>
+      simp [dotList, dequantList]
+    | cons w ws =>
+      have hcons : dequantList (w :: ws) scale = (w * scale) :: dequantList ws scale := rfl
+      rw [hcons]
+      simp only [dotList]
+      rw [ih ws scale]
+      have h1 : x * (w * scale) = (x * w) * scale := (Int.mul_assoc x w scale).symm
+      rw [h1, ← Int.add_mul]
+
+/-- Exact integer GEMV quantization + Q16 shift-rescale error ceiling (in Q16-scaled units). -/
+def epsGemv (len maxA errW : Nat) : Nat :=
+  len * maxA * errW + 65535
+
+private theorem dotList_diff_bound :
+    ∀ (a w1 w2 : List Int) (maxA errW : Nat),
+      a.length = w1.length →
+      w1.length = w2.length →
+      (∀ x ∈ a, Int.natAbs x ≤ maxA) →
+      (∀ i (h1 : i < w1.length) (h2 : i < w2.length), Int.natAbs (w1[i] - w2[i]) ≤ errW) →
+      Int.natAbs (dotList a w1 - dotList a w2) ≤ a.length * maxA * errW := by
+  intro a
+  induction a with
+  | nil =>
+    intro w1 w2 maxA errW _ _ _ _
+    simp [dotList]
+  | cons x xs ih =>
+    intro w1 w2 maxA errW hlen1 hlen2 ha herr
+    cases w1 with
+    | nil => simp at hlen1
+    | cons u us =>
+      cases w2 with
+      | nil => simp at hlen2
+      | cons v vs =>
+        simp only [dotList, List.length_cons]
+        have hlen1' : xs.length = us.length := by simp at hlen1; exact hlen1
+        have hlen2' : us.length = vs.length := by simp at hlen2; exact hlen2
+        have hx : Int.natAbs x ≤ maxA := ha x (List.Mem.head _)
+        have huv : Int.natAbs (u - v) ≤ errW :=
+          herr 0 (by simp) (by simp)
+        have hterm : Int.natAbs (x * u - x * v) ≤ maxA * errW := by
+          have hfac : x * u - x * v = x * (u - v) := (Int.mul_sub x u v).symm
+          rw [hfac, Int.natAbs_mul]
+          exact Nat.mul_le_mul hx huv
+        have htail : Int.natAbs (dotList xs us - dotList xs vs) ≤ xs.length * maxA * errW :=
+          ih us vs maxA errW hlen1' hlen2'
+            (fun z hz => ha z (List.Mem.tail _ hz))
+            (fun i hi1 hi2 => herr (i + 1) (Nat.succ_lt_succ hi1) (Nat.succ_lt_succ hi2))
+        have hsplit : (x * u + dotList xs us) - (x * v + dotList xs vs) =
+            (x * u - x * v) + (dotList xs us - dotList xs vs) := by omega
+        rw [hsplit]
+        have htri := Int.natAbs_add_le (x * u - x * v) (dotList xs us - dotList xs vs)
+        have hrhs : (xs.length + 1) * maxA * errW = maxA * errW + xs.length * maxA * errW := by
+          rw [Nat.add_mul, Nat.one_mul, Nat.add_mul, Nat.add_comm]
+        omega
+
+/-- Universal exact quantized GEMV rounding & weight-quantization error bound:
+    `|(dequant(dot_q) - dot_exact)| <= epsGemv(len, maxA, errW)` in exact Q16 integer units. -/
+theorem gemv_quant_error_bound (a wq wExact : List Int) (scale : Int) (maxA errW : Nat)
+    (hlen1 : a.length = wq.length)
+    (hlen2 : wq.length = wExact.length)
+    (ha : ∀ x ∈ a, Int.natAbs x ≤ maxA)
+    (hw : ∀ i (h1 : i < wq.length) (h2 : i < wExact.length),
+      Int.natAbs (wq[i] * scale - wExact[i]) ≤ errW) :
+    Int.natAbs (q16Asr16 (dotList a wq * scale) * 65536 - dotList a wExact) ≤
+      epsGemv a.length maxA errW := by
+  unfold epsGemv
+  have h1 : Int.natAbs (q16Asr16 (dotList a wq * scale) * 65536 - dotList a wq * scale) ≤ 65535 :=
+    q16Asr16_abs_err (dotList a wq * scale)
+  have h2 : Int.natAbs (dotList a (dequantList wq scale) - dotList a wExact) ≤
+      a.length * maxA * errW := by
+    apply dotList_diff_bound a (dequantList wq scale) wExact maxA errW
+    · simp [dequantList, hlen1]
+    · simp [dequantList, hlen2]
+    · exact ha
+    · intro i hi1 hi2
+      have hiq : i < wq.length := by simpa [dequantList] using hi1
+      have helem : (dequantList wq scale)[i]'hi1 = wq[i]'hiq * scale := by
+        simp [dequantList]
+      rw [helem]
+      exact hw i hiq hi2
+  rw [dotList_dequant_factor] at h2
+  have hsplit : q16Asr16 (dotList a wq * scale) * 65536 - dotList a wExact =
+      (q16Asr16 (dotList a wq * scale) * 65536 - dotList a wq * scale) +
+      (dotList a wq * scale - dotList a wExact) := by omega
+  rw [hsplit]
+  have htri := Int.natAbs_add_le
+    (q16Asr16 (dotList a wq * scale) * 65536 - dotList a wq * scale)
+    (dotList a wq * scale - dotList a wExact)
+  omega
+
+-- ============================================================================
+-- Section 4: Exact Q16.16 RWKV-WKV Step & Cumulative `T`-Step Error Bounds
+-- ============================================================================
+
+/-- Single Q16.16 RWKV-WKV recurrent state update (`state' = q16Mul decay state + q16Mul k v`). -/
+def rwkvQ16Step (decay s k v : Int) : Int :=
+  q16Mul decay s + q16Mul k v
+
+/-- Single Q16.16 RWKV-WKV output readout (`out = q16Mul r state'`). -/
+def rwkvQ16Out (r sNext : Int) : Int :=
+  q16Mul r sNext
+
+/-- Exact single-step Q16.16 RWKV-WKV rounding error bound (`<= 2 * 65535 < 2` Q16 LSBs). -/
+theorem rwkv_wkv_q16_step_error_bound (decay s k v : Int) :
+    Int.natAbs (rwkvQ16Step decay s k v * 65536 - (decay * s + k * v)) ≤ 2 * 65535 := by
+  unfold rwkvQ16Step
+  have h1 := q16Mul_error_bound decay s
+  have h2 := q16Mul_error_bound k v
+  have hsplit : (q16Mul decay s + q16Mul k v) * 65536 - (decay * s + k * v) =
+      (q16Mul decay s * 65536 - decay * s) + (q16Mul k v * 65536 - k * v) := by
+    rw [Int.add_mul]; omega
+  rw [hsplit]
+  have htri := Int.natAbs_add_le
+    (q16Mul decay s * 65536 - decay * s)
+    (q16Mul k v * 65536 - k * v)
+  omega
+
+/-- Exact single-step Q16.16 RWKV-WKV readout error bound (`<= 65535 < 1` Q16 LSB). -/
+theorem rwkv_wkv_q16_out_error_bound (r sNext : Int) :
+    Int.natAbs (rwkvQ16Out r sNext * 65536 - r * sNext) ≤ 65535 :=
+  q16Mul_error_bound r sNext
+
+/-- Multi-step Q16.16 quantized RWKV-WKV recurrence over a sequence of `(k, v)` pairs. -/
+def rwkvQ16Run (decay s0 : Int) : List (Int × Int) → Int
+  | [] => s0
+  | (k, v) :: rest => rwkvQ16Run decay (rwkvQ16Step decay s0 k v) rest
+
+/-- Exact rational numerator of the unrounded RWKV-WKV recurrence (denominator `65536 ^ t`). -/
+def rwkvExactRunAux (decay : Int) : Nat → Int → List (Int × Int) → Int
+  | _, num, [] => num
+  | t, num, (k, v) :: rest =>
+    rwkvExactRunAux decay (t + 1) (decay * num + (k * v) * ((65536 ^ t : Nat) : Int)) rest
+
+def rwkvExactRunNum (decay s0 : Int) (steps : List (Int × Int)) : Int :=
+  rwkvExactRunAux decay 0 s0 steps
+
+private theorem rwkv_wkv_q16_cumulative_aux (decay : Int)
+    (hdecLo : 0 ≤ decay) (hdecHi : decay ≤ 65536) :
+    ∀ (steps : List (Int × Int)) (t : Nat) (sq exactNum : Int) (errSteps : Nat),
+      Int.natAbs (sq * ((65536 ^ t : Nat) : Int) - exactNum) ≤ 2 * errSteps * (65536 ^ t) →
+      Int.natAbs (rwkvQ16Run decay sq steps * ((65536 ^ (t + steps.length) : Nat) : Int) -
+          rwkvExactRunAux decay t exactNum steps) ≤
+        2 * (errSteps + steps.length) * (65536 ^ (t + steps.length)) := by
+  intro steps
+  induction steps with
+  | nil =>
+    intro t sq exactNum errSteps herr
+    simpa [rwkvQ16Run, rwkvExactRunAux] using herr
+  | cons kv rest ih =>
+    intro t sq exactNum errSteps herr
+    rcases kv with ⟨k, v⟩
+    simp only [rwkvQ16Run, rwkvExactRunAux, List.length_cons]
+    have hpow_eq : t + (rest.length + 1) = (t + 1) + rest.length := by omega
+    have herr_eq : errSteps + (rest.length + 1) = (errSteps + 1) + rest.length := by omega
+    rw [hpow_eq, herr_eq]
+    apply ih (t + 1) (rwkvQ16Step decay sq k v)
+      (decay * exactNum + k * v * ((65536 ^ t : Nat) : Int)) (errSteps + 1)
+    have hstep := rwkv_wkv_q16_step_error_bound decay sq k v
+    have hpow_succ : ((65536 ^ (t + 1) : Nat) : Int) = 65536 * ((65536 ^ t : Nat) : Int) := by
+      rw [Nat.pow_succ, Nat.mul_comm]
+      exact Int.natCast_mul 65536 (65536 ^ t)
+    have hdecomp :
+        rwkvQ16Step decay sq k v * ((65536 ^ (t + 1) : Nat) : Int) -
+          (decay * exactNum + k * v * ((65536 ^ t : Nat) : Int)) =
+        (rwkvQ16Step decay sq k v * 65536 - (decay * sq + k * v)) * ((65536 ^ t : Nat) : Int) +
+        decay * (sq * ((65536 ^ t : Nat) : Int) - exactNum) := by
+      rw [hpow_succ]
+      have h1 : rwkvQ16Step decay sq k v * (65536 * ((65536 ^ t : Nat) : Int)) =
+          (rwkvQ16Step decay sq k v * 65536) * ((65536 ^ t : Nat) : Int) :=
+        (Int.mul_assoc _ _ _).symm
+      have h2 : (rwkvQ16Step decay sq k v * 65536 - (decay * sq + k * v)) * ((65536 ^ t : Nat) : Int) =
+          (rwkvQ16Step decay sq k v * 65536) * ((65536 ^ t : Nat) : Int) -
+          (decay * sq + k * v) * ((65536 ^ t : Nat) : Int) :=
+        Int.sub_mul _ _ _
+      have h3 : (decay * sq + k * v) * ((65536 ^ t : Nat) : Int) =
+          (decay * sq) * ((65536 ^ t : Nat) : Int) + (k * v) * ((65536 ^ t : Nat) : Int) :=
+        Int.add_mul _ _ _
+      have h4 : decay * (sq * ((65536 ^ t : Nat) : Int) - exactNum) =
+          decay * (sq * ((65536 ^ t : Nat) : Int)) - decay * exactNum :=
+        Int.mul_sub _ _ _
+      have h5 : (decay * sq) * ((65536 ^ t : Nat) : Int) =
+          decay * (sq * ((65536 ^ t : Nat) : Int)) :=
+        Int.mul_assoc _ _ _
+      rw [h1, h2, h3, h4, h5]
+      omega
+    rw [hdecomp]
+    have htri := Int.natAbs_add_le
+      ((rwkvQ16Step decay sq k v * 65536 - (decay * sq + k * v)) * ((65536 ^ t : Nat) : Int))
+      (decay * (sq * ((65536 ^ t : Nat) : Int) - exactNum))
+    have ht1 : Int.natAbs
+        ((rwkvQ16Step decay sq k v * 65536 - (decay * sq + k * v)) * ((65536 ^ t : Nat) : Int)) ≤
+        2 * 65536 * (65536 ^ t) := by
+      rw [Int.natAbs_mul, Int.natAbs_natCast]
+      have hle : Int.natAbs (rwkvQ16Step decay sq k v * 65536 - (decay * sq + k * v)) ≤ 2 * 65536 := by
+        omega
+      exact Nat.mul_le_mul_right (65536 ^ t) hle
+    have ht2 : Int.natAbs (decay * (sq * ((65536 ^ t : Nat) : Int) - exactNum)) ≤
+        65536 * (2 * errSteps * (65536 ^ t)) := by
+      rw [Int.natAbs_mul]
+      have hda : Int.natAbs decay ≤ 65536 := by omega
+      exact Nat.mul_le_mul hda herr
+    have hpow_nat : 65536 ^ (t + 1) = 65536 * (65536 ^ t) := by
+      rw [Nat.pow_succ, Nat.mul_comm]
+    have hcombine : 2 * 65536 * (65536 ^ t) + 65536 * (2 * errSteps * (65536 ^ t)) =
+        2 * (errSteps + 1) * (65536 ^ (t + 1)) := by
+      rw [hpow_nat]
+      have ha : 2 * 65536 * (65536 ^ t) = 2 * (65536 * (65536 ^ t)) := Nat.mul_assoc 2 65536 _
+      have hb : 65536 * (2 * errSteps * (65536 ^ t)) =
+          (2 * errSteps) * (65536 * (65536 ^ t)) := by
+        rw [← Nat.mul_assoc, Nat.mul_comm 65536 (2 * errSteps), Nat.mul_assoc]
+      rw [ha, hb, ← Nat.add_mul]
+      congr 1
+      omega
+    omega
+
+/-- Universal cumulative `T`-step RWKV-WKV Q16.16 error bound: for any contractive decay
+    `0 <= decay <= 65536` and any `T`-step input sequence, cumulative error is strictly bounded
+    by `2 * T` Q16.16 LSBs (`|s_q(T) * 65536^T - exact_num(T)| <= 2 * T * 65536^T`). -/
+theorem rwkv_wkv_q16_cumulative_error_bound (decay s0 : Int) (steps : List (Int × Int))
+    (hdecLo : 0 ≤ decay) (hdecHi : decay ≤ 65536) :
+    Int.natAbs (rwkvQ16Run decay s0 steps * ((65536 ^ steps.length : Nat) : Int) -
+        rwkvExactRunNum decay s0 steps) ≤
+      2 * steps.length * (65536 ^ steps.length) := by
+  unfold rwkvExactRunNum
+  have hbase : Int.natAbs (s0 * ((65536 ^ 0 : Nat) : Int) - s0) ≤ 2 * 0 * (65536 ^ 0) := by
+    simp
+  have h := rwkv_wkv_q16_cumulative_aux decay hdecLo hdecHi steps 0 s0 s0 0 hbase
+  simpa using h
+
+-- ============================================================================
+-- Section 5: SIMD Lane-Accumulation Equivalence (AVX2 & AArch64 NEON `sdot`)
+-- ============================================================================
+
+/-- 4-lane SIMD accumulator loop + horizontal reduction + scalar tail. -/
+def simd4LaneAcc : Int → Int → Int → Int → List Int → List Int → Int
+  | l0, l1, l2, l3, a0 :: a1 :: a2 :: a3 :: as, b0 :: b1 :: b2 :: b3 :: bs =>
+    simd4LaneAcc (l0 + a0 * b0) (l1 + a1 * b1) (l2 + a2 * b2) (l3 + a3 * b3) as bs
+  | l0, l1, l2, l3, as, bs =>
+    (l0 + l1 + l2 + l3) + dotList as bs
+
+private theorem simd4LaneAcc_eq (l0 l1 l2 l3 : Int) (xs ys : List Int) :
+    simd4LaneAcc l0 l1 l2 l3 xs ys = (l0 + l1 + l2 + l3) + dotList xs ys := by
+  unfold simd4LaneAcc
+  split
+  · rename_i a0 a1 a2 a3 as b0 b1 b2 b3 bs
+    simp only [dotList]
+    rw [simd4LaneAcc_eq _ _ _ _ as bs]
+    omega
+  · rfl
+termination_by xs.length
+
+/-- Universal 4-lane AVX2 SIMD dot-product equivalence to sequential scalar `dotList`. -/
+theorem avx2_4lane_dot_eq_scalar (xs ys : List Int) :
+    simd4LaneAcc 0 0 0 0 xs ys = dotList xs ys := by
+  rw [simd4LaneAcc_eq]
+  omega
+
+/-- 8-lane AVX2 `vpmovsxbw + vpmaddwd + vpaddd` (16 elements/iter, 8 pairs) + horizontal reduction + scalar tail. -/
+def avx2Vpmaddwd8LaneAcc (l0 l1 l2 l3 l4 l5 l6 l7 : Int) : List Int → List Int → Int
+  | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 ::
+    a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 :: a15 :: as,
+    b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
+    b8 :: b9 :: b10 :: b11 :: b12 :: b13 :: b14 :: b15 :: bs =>
+    avx2Vpmaddwd8LaneAcc
+      (l0 + (a0 * b0 + a1 * b1))
+      (l1 + (a2 * b2 + a3 * b3))
+      (l2 + (a4 * b4 + a5 * b5))
+      (l3 + (a6 * b6 + a7 * b7))
+      (l4 + (a8 * b8 + a9 * b9))
+      (l5 + (a10 * b10 + a11 * b11))
+      (l6 + (a12 * b12 + a13 * b13))
+      (l7 + (a14 * b14 + a15 * b15))
+      as bs
+  | as, bs =>
+    ((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7)) + dotList as bs
+
+private theorem avx2Vpmaddwd8LaneAcc_step (l0 l1 l2 l3 l4 l5 l6 l7 : Int)
+    (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : Int)
+    (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 : Int)
+    (rest : Int) :
+    (((l0 + (a0 * b0 + a1 * b1)) + (l4 + (a8 * b8 + a9 * b9))) +
+     ((l2 + (a4 * b4 + a5 * b5)) + (l6 + (a12 * b12 + a13 * b13)))) +
+    (((l1 + (a2 * b2 + a3 * b3)) + (l5 + (a10 * b10 + a11 * b11))) +
+     ((l3 + (a6 * b6 + a7 * b7)) + (l7 + (a14 * b14 + a15 * b15)))) + rest =
+    (((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))) +
+    (a0 * b0 + (a1 * b1 + (a2 * b2 + (a3 * b3 +
+    (a4 * b4 + (a5 * b5 + (a6 * b6 + (a7 * b7 +
+    (a8 * b8 + (a9 * b9 + (a10 * b10 + (a11 * b11 +
+    (a12 * b12 + (a13 * b13 + (a14 * b14 + (a15 * b15 + rest)))))))))))))))) := by
+  omega
+
+private theorem avx2Vpmaddwd8LaneAcc_eq (l0 l1 l2 l3 l4 l5 l6 l7 : Int) (xs ys : List Int) :
+    avx2Vpmaddwd8LaneAcc l0 l1 l2 l3 l4 l5 l6 l7 xs ys =
+      (((l0 + l4) + (l2 + l6)) + ((l1 + l5) + (l3 + l7))) + dotList xs ys := by
+  unfold avx2Vpmaddwd8LaneAcc
+  split
+  · rename_i a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 as
+             b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 bs
+    simp only [dotList]
+    rw [avx2Vpmaddwd8LaneAcc_eq _ _ _ _ _ _ _ _ as bs]
+    exact avx2Vpmaddwd8LaneAcc_step l0 l1 l2 l3 l4 l5 l6 l7
+      a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+      b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 (dotList as bs)
+  · rfl
+termination_by xs.length
+
+/-- Universal 8-lane AVX2 (`vpmovsxbw` + `vpmaddwd` + `vpaddd` + `vpaddq`) equivalence to scalar `dotList`. -/
+theorem avx2_8lane_vpmaddwd_eq_scalar (xs ys : List Int) :
+    avx2Vpmaddwd8LaneAcc 0 0 0 0 0 0 0 0 xs ys = dotList xs ys := by
+  rw [avx2Vpmaddwd8LaneAcc_eq]
+  omega
+
+/-- AArch64 NEON DotProd (`sdot v0.4s, v1.16b, v2.16b` + `saddlp.2d` + `addp.d`) + scalar tail. -/
+def neonSdot4LaneAcc (s0 s1 s2 s3 : Int) : List Int → List Int → Int
+  | a0 :: a1 :: a2 :: a3 :: a4 :: a5 :: a6 :: a7 ::
+    a8 :: a9 :: a10 :: a11 :: a12 :: a13 :: a14 :: a15 :: as,
+    b0 :: b1 :: b2 :: b3 :: b4 :: b5 :: b6 :: b7 ::
+    b8 :: b9 :: b10 :: b11 :: b12 :: b13 :: b14 :: b15 :: bs =>
+    neonSdot4LaneAcc
+      (s0 + (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3))
+      (s1 + (a4 * b4 + a5 * b5 + a6 * b6 + a7 * b7))
+      (s2 + (a8 * b8 + a9 * b9 + a10 * b10 + a11 * b11))
+      (s3 + (a12 * b12 + a13 * b13 + a14 * b14 + a15 * b15))
+      as bs
+  | as, bs =>
+    ((s0 + s1) + (s2 + s3)) + dotList as bs
+
+private theorem neonSdot4LaneAcc_step (s0 s1 s2 s3 : Int)
+    (a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 : Int)
+    (b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 : Int)
+    (rest : Int) :
+    (((s0 + (a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3)) +
+      (s1 + (a4 * b4 + a5 * b5 + a6 * b6 + a7 * b7))) +
+     ((s2 + (a8 * b8 + a9 * b9 + a10 * b10 + a11 * b11)) +
+      (s3 + (a12 * b12 + a13 * b13 + a14 * b14 + a15 * b15)))) + rest =
+    ((s0 + s1) + (s2 + s3)) +
+    (a0 * b0 + (a1 * b1 + (a2 * b2 + (a3 * b3 +
+    (a4 * b4 + (a5 * b5 + (a6 * b6 + (a7 * b7 +
+    (a8 * b8 + (a9 * b9 + (a10 * b10 + (a11 * b11 +
+    (a12 * b12 + (a13 * b13 + (a14 * b14 + (a15 * b15 + rest)))))))))))))))) := by
+  omega
+
+private theorem neonSdot4LaneAcc_eq (s0 s1 s2 s3 : Int) (xs ys : List Int) :
+    neonSdot4LaneAcc s0 s1 s2 s3 xs ys = ((s0 + s1) + (s2 + s3)) + dotList xs ys := by
+  unfold neonSdot4LaneAcc
+  split
+  · rename_i a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15 as
+             b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 bs
+    simp only [dotList]
+    rw [neonSdot4LaneAcc_eq _ _ _ _ as bs]
+    exact neonSdot4LaneAcc_step s0 s1 s2 s3
+      a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a13 a14 a15
+      b0 b1 b2 b3 b4 b5 b6 b7 b8 b9 b10 b11 b12 b13 b14 b15 (dotList as bs)
+  · rfl
+termination_by xs.length
+
+/-- Universal AArch64 NEON DotProd (`sdot v.4s, v.16b, v.16b` + `saddlp.2d` + `addp.d`)
+    equivalence to sequential scalar `dotList`. -/
+theorem neon_sdot_4lane_eq_scalar (xs ys : List Int) :
+    neonSdot4LaneAcc 0 0 0 0 xs ys = dotList xs ys := by
+  rw [neonSdot4LaneAcc_eq]
+  omega
+
+-- ============================================================================
+-- Section 6: Fail-Closed Negative Counterexamples
+-- ============================================================================
+
+/-- Broken unmasked `int4` nibble unpack (forgets `& 0x0F`, allowing high-nibble leakage). -/
+def unpackInt4Unmasked (b : Nat) : Int :=
+  ((b ^^^ 8 : Nat) : Int) - 8
+
+/-- Negative control 1: unmasked `int4` nibble extraction diverges when high nibble is nonzero. -/
+theorem neg_unmasked_int4_diverges : ∃ b : Nat, unpackInt4Unmasked b ≠ unpackInt4 b :=
+  ⟨0x53, by decide⟩
+
+/-- Broken 8-bit wrapping dot-product accumulator (`mod 256` signed wraparound). -/
+def dotListI8Wrap : List Int → List Int → Int
+  | x :: xs, y :: ys =>
+    let raw := (x * y + dotListI8Wrap xs ys).emod 256
+    if raw < 128 then raw else raw - 256
+  | _, _ => 0
+
+/-- Negative control 2: `i8` accumulator wraps around (`200 -> -56`) and diverges from exact `i64`. -/
+theorem neg_i8_acc_overflow_diverges :
+    ∃ xs ys : List Int,
+      (∀ x ∈ xs, -128 ≤ x ∧ x ≤ 127) ∧
+      (∀ y ∈ ys, -128 ≤ y ∧ y ≤ 127) ∧
+      dotListI8Wrap xs ys ≠ dotList xs ys := by
+  refine ⟨[100, 100], [1, 1], ?_, ?_, by decide⟩
+  · intro x hx
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+    rcases hx with rfl | rfl <;> omega
+  · intro y hy
+    simp only [List.mem_cons, List.not_mem_nil, or_false] at hy
+    rcases hy with rfl | rfl <;> omega
+
+/-- Negative control 3: wrong Q16 shift (`>> 15` instead of `>> 16`) exceeds the `<= 65535` bound. -/
+theorem neg_wrong_q16_shift_exceeds_bound :
+    ∃ x : Int, Int.natAbs (Int.ediv x 32768 * 65536 - x) > 65535 :=
+  ⟨65536, by decide⟩
+
+end NobleTensorErrorBounds

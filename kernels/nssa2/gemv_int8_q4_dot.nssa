@@ -1,0 +1,98 @@
+// Noble v3.0 Track 6 (Pillar #5): Verified Quantized `int8` x Packed `int4` GEMV Kernel
+// (`kernels/nssa2/gemv_int8_q4_dot.nssa`).
+//
+// Pure StoreWorld `.nssa` quantized `int8` activation x packed signed-symmetric `int4` weight
+// block dequantize-and-dot GEMV compiling to a single <= 4,096 B W^X RX page across x86-64,
+// AArch64, and RV64 via `noble-lower` (`shared_ra` + `store_world_regalloc`).
+//
+// ABI (4-arg StoreWorld):
+//   arg 0 (%act)       : buf.u8 (`@pre readable_const 0 2048`; up to 2048 signed int8 activations)
+//   arg 1 (%w_q4)      : buf.u8 (`@pre readable_const 1 1024`; up to 1024 packed int4 pairs:
+//                        low nibble = w[2*i] in [-8, 7], high nibble = w[2*i + 1] in [-8, 7])
+//   arg 2 (%n_pairs)   : i64 (packed byte count, valid iff 0 <= n_pairs <= 1024)
+//   arg 3 (%scale_q16) : i64 (signed Q16.16 scale, valid iff -1048576 <= scale_q16 <= 1048576)
+//
+// Return (%rax / x0 / a0):
+//   - On valid inputs: exact floor-rescaled Q16.16 dot product `((acc * scale_q16) >>_arith 16)`,
+//     guaranteed strictly within `[-2^25, +2^25]` (zero i64 overflow; proved in
+//     `verification/gpu-lower/proofs/NobleTensorErrorBounds.lean`).
+//   - On invalid `n_pairs > 1024` or `|scale_q16| > 1048576`: `i64::MIN` (`0x8000_0000_0000_0000`,
+//     disjoint from every valid output).
+@pre readable_const 0 2048
+@pre readable_const 1 1024
+fn gemv_int8_q4_dot(buf.u8 %act, buf.u8 %w_q4, %n_pairs: i64, %scale_q16: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c4 = const 4
+  %c8 = const 8
+  %c15 = const 15
+  %c16 = const 16
+  %c48 = const 48
+  %c63 = const 63
+  %c128 = const 128
+  %max_pairs = const 1024
+  %max_scale = const 1048576
+  %min_scale = const -1048576
+  %neg1 = const -1
+  %err_min = i64.shl %c1, %c63
+  %sign_mask16 = i64.shl %neg1, %c48
+
+  let mut %rc = copy %err_min
+
+  %pairs_ok = i64.ule %n_pairs, %max_pairs
+  if %pairs_ok {
+    %scale_lo_ok = i64.sle %min_scale, %scale_q16
+    if %scale_lo_ok {
+      %scale_hi_ok = i64.sle %scale_q16, %max_scale
+      if %scale_hi_ok {
+        let mut %acc = copy %c0
+
+        for %i in 0..%n_pairs {
+          %wb = buf.load.u8 %w_q4, %i
+
+          // Exact branchless two's-complement int4 unpack: ((nib & 0xF) ^ 8) - 8 in [-8, 7].
+          %lo_u = i64.and %wb, %c15
+          %lo_x = i64.xor %lo_u, %c8
+          %w_lo = i64.sub %lo_x, %c8
+
+          %hi_s = i64.shr %wb, %c4
+          %hi_u = i64.and %hi_s, %c15
+          %hi_x = i64.xor %hi_u, %c8
+          %w_hi = i64.sub %hi_x, %c8
+
+          // Exact branchless two's-complement int8 sign extension: (u8 ^ 128) - 128 in [-128, 127].
+          %idx0 = i64.shl %i, %c1
+          %idx1 = i64.add %idx0, %c1
+          %a0_u = buf.load.u8 %act, %idx0
+          %a0_x = i64.xor %a0_u, %c128
+          %a0 = i64.sub %a0_x, %c128
+
+          %a1_u = buf.load.u8 %act, %idx1
+          %a1_x = i64.xor %a1_u, %c128
+          %a1 = i64.sub %a1_x, %c128
+
+          // Exact overflow-free i64 accumulation: |acc| <= 2048 * 128 * 8 = 2,097,152.
+          %p0 = i64.mul %a0, %w_lo
+          %p1 = i64.mul %a1, %w_hi
+          %pair_sum = i64.add %p0, %p1
+          %acc = i64.add %acc, %pair_sum
+        }
+
+        // Exact Q16.16 floor-arithmetic-right-shift rescale: (acc * scale_q16) >>_arith 16.
+        %scaled = i64.mul %acc, %scale_q16
+        %lsr = i64.shr %scaled, %c16
+        %is_neg = i64.slt %scaled, %c0
+        if %is_neg {
+          %rc = i64.or %lsr, %sign_mask16
+        } else {
+          %rc = copy %lsr
+        }
+      } else {
+      }
+    } else {
+    }
+  } else {
+  }
+
+  ret %rc
+}

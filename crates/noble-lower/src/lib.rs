@@ -39,6 +39,7 @@ pub mod store_world_emit;
 pub mod store_world_locations;
 pub mod store_world_regalloc;
 pub mod store_world_superopt;
+pub mod tensor_kernels;
 pub mod unikernel;
 pub mod unikernel_blk;
 pub mod unikernel_mesh;
