@@ -48,7 +48,8 @@ use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 use crate::nssa_call_emit::{package_linked_pic_elf64_so, ExportedTextSymbol};
 use crate::store_world_emit::CompiledStoreWorldArtifact;
 use crate::store_world_locations::{
-    live_before, location_report, no_fold, EmittedLoop, ImageFacts, LocationReport, SlotLocation,
+    live_before, location_report, no_fold, ConstFold, EmittedLoop, ImageFacts, LocationReport,
+    LoopHeadReport, SlotLocation, SlotLocationEntry, LOCATIONS_SCHEMA,
 };
 use crate::x86_typed::{
     assemble_linked_text, AluOp, AsmProgram, BranchRelaxPolicy, CallSiteId, CondCode, DispKind,
@@ -4492,6 +4493,250 @@ pub fn compile_store_world_regalloc_linked(
     compile_store_world_regalloc_linked_with_mode(prog, callees, RegallocEmitMode::OptimizedLeaf)
 }
 
+fn prog_ref_emitted_loops(stmt: &StoreWorldStmt, fold: ConstFold<'_>) -> usize {
+    match stmt {
+        StoreWorldStmt::ForLoop { body, .. } => prog_ref_emitted_loops(body, fold).saturating_add(1),
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => match fold(*cond) {
+            Some(v) if v != 0 => prog_ref_emitted_loops(then_body, fold),
+            Some(_) => prog_ref_emitted_loops(else_body, fold),
+            None => prog_ref_emitted_loops(then_body, fold)
+                .saturating_add(prog_ref_emitted_loops(else_body, fold)),
+        },
+        StoreWorldStmt::Pair(a, b) => prog_ref_emitted_loops(a, fold)
+            .saturating_add(prog_ref_emitted_loops(b, fold)),
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { .. }
+        | StoreWorldStmt::Copy { .. }
+        | StoreWorldStmt::BinOp { .. }
+        | StoreWorldStmt::Load { .. }
+        | StoreWorldStmt::LoadBE { .. }
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::Call { .. }
+        | StoreWorldStmt::CallSW { .. }
+        | StoreWorldStmt::BreakIf { .. } => 0,
+    }
+}
+
+fn prog_ref_written_slots(stmt: &StoreWorldStmt, fold: ConstFold<'_>, out: &mut BTreeSet<usize>) {
+    match stmt {
+        StoreWorldStmt::SetConst { dst, .. }
+        | StoreWorldStmt::Copy { dst, .. }
+        | StoreWorldStmt::BinOp { dst, .. }
+        | StoreWorldStmt::Load { dst, .. }
+        | StoreWorldStmt::LoadBE { dst, .. }
+        | StoreWorldStmt::Call { dst, .. }
+        | StoreWorldStmt::CallSW { dst, .. } => {
+            out.insert(*dst);
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => match fold(*cond) {
+            Some(v) if v != 0 => prog_ref_written_slots(then_body, fold, out),
+            Some(_) => prog_ref_written_slots(else_body, fold, out),
+            None => {
+                prog_ref_written_slots(then_body, fold, out);
+                prog_ref_written_slots(else_body, fold, out);
+            }
+        },
+        StoreWorldStmt::ForLoop { iter_slot, body, .. } => {
+            out.insert(*iter_slot);
+            prog_ref_written_slots(body, fold, out);
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            prog_ref_written_slots(a, fold, out);
+            prog_ref_written_slots(b, fold, out);
+        }
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { .. } => {}
+    }
+}
+
+fn prog_ref_loop_head_live(
+    body: &StoreWorldStmt,
+    count_slot: usize,
+    iter_slot: usize,
+    live_after: &BTreeSet<usize>,
+    fold: ConstFold<'_>,
+) -> BTreeSet<usize> {
+    let mut head = live_after.clone();
+    head.insert(count_slot);
+    head.insert(iter_slot);
+    loop {
+        let mut next = live_before(body, &head, Some(live_after), fold);
+        next.extend(live_after.iter().copied());
+        next.insert(count_slot);
+        next.insert(iter_slot);
+        if next == head {
+            return head;
+        }
+        head = next;
+    }
+}
+
+fn prog_ref_record_heads(
+    stmt: &StoreWorldStmt,
+    live_after: &BTreeSet<usize>,
+    loop_exit_live: Option<&BTreeSet<usize>>,
+    fold: ConstFold<'_>,
+    ordinal: usize,
+    heads: &mut BTreeMap<usize, (usize, usize, BTreeSet<usize>, BTreeSet<usize>, BTreeSet<usize>)>,
+) -> BTreeSet<usize> {
+    match stmt {
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => match fold(*cond) {
+            Some(v) if v != 0 => {
+                prog_ref_record_heads(then_body, live_after, loop_exit_live, fold, ordinal, heads)
+            }
+            Some(_) => {
+                prog_ref_record_heads(else_body, live_after, loop_exit_live, fold, ordinal, heads)
+            }
+            None => {
+                let else_ordinal = ordinal.saturating_add(prog_ref_emitted_loops(then_body, fold));
+                let mut out = prog_ref_record_heads(
+                    then_body,
+                    live_after,
+                    loop_exit_live,
+                    fold,
+                    ordinal,
+                    heads,
+                );
+                out.extend(prog_ref_record_heads(
+                    else_body,
+                    live_after,
+                    loop_exit_live,
+                    fold,
+                    else_ordinal,
+                    heads,
+                ));
+                out.insert(*cond);
+                out
+            }
+        },
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let head = prog_ref_loop_head_live(body, *count_slot, *iter_slot, live_after, fold);
+            let _ = prog_ref_record_heads(
+                body,
+                &head,
+                Some(live_after),
+                fold,
+                ordinal.saturating_add(1),
+                heads,
+            );
+            let mut written = BTreeSet::new();
+            written.insert(*iter_slot);
+            prog_ref_written_slots(body, fold, &mut written);
+            heads.insert(
+                ordinal,
+                (*iter_slot, *count_slot, head.clone(), live_after.clone(), written),
+            );
+            let mut out = head;
+            out.remove(iter_slot);
+            out.insert(*count_slot);
+            out
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let b_ordinal = ordinal.saturating_add(prog_ref_emitted_loops(a, fold));
+            let mid = prog_ref_record_heads(b, live_after, loop_exit_live, fold, b_ordinal, heads);
+            prog_ref_record_heads(a, &mid, loop_exit_live, fold, ordinal, heads)
+        }
+        StoreWorldStmt::Nop
+        | StoreWorldStmt::SetConst { .. }
+        | StoreWorldStmt::Copy { .. }
+        | StoreWorldStmt::BinOp { .. }
+        | StoreWorldStmt::Load { .. }
+        | StoreWorldStmt::LoadBE { .. }
+        | StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::Call { .. }
+        | StoreWorldStmt::CallSW { .. }
+        | StoreWorldStmt::BreakIf { .. } => live_before(stmt, live_after, loop_exit_live, fold),
+    }
+}
+
+fn build_prog_ref_location_report(
+    prog: &RegallocProgRef<'_>,
+    image: ImageFacts,
+    slots: Vec<SlotLocation>,
+    loops: &[EmittedLoop],
+    fold: ConstFold<'_>,
+) -> Result<LocationReport, CallError> {
+    let mut exit_live = BTreeSet::new();
+    exit_live.insert(prog.ret_slot);
+    let mut heads = BTreeMap::new();
+    let _ = prog_ref_record_heads(prog.body, &exit_live, None, fold, 0, &mut heads);
+    let mut reported = Vec::with_capacity(loops.len());
+    for lp in loops {
+        let Some((iter_slot, count_slot, live, exit_lv, written)) = heads.get(&lp.ordinal) else {
+            return Err(CallError::new(
+                "E_LOCATIONS_LOOP_ORDER",
+                format!(
+                    "emitted loop {} (iter {}, count {}) missing from linked statement tree",
+                    lp.ordinal, lp.iter_slot, lp.count_slot
+                ),
+            ));
+        };
+        if *iter_slot != lp.iter_slot || *count_slot != lp.count_slot {
+            return Err(CallError::new(
+                "E_LOCATIONS_LOOP_ORDER",
+                format!(
+                    "emitted loop {} (iter {}, count {}) disagrees with statement tree ({}, {})",
+                    lp.ordinal, lp.iter_slot, lp.count_slot, iter_slot, count_slot
+                ),
+            ));
+        }
+        reported.push(LoopHeadReport {
+            ordinal: lp.ordinal,
+            head_offset: lp.head_offset,
+            exit_offset: lp.exit_offset,
+            iter_slot: lp.iter_slot,
+            count_slot: lp.count_slot,
+            live_slots: live.iter().copied().collect(),
+            exit_live_slots: exit_lv.iter().copied().collect(),
+            written_slots: written.iter().copied().collect(),
+        });
+    }
+    reported.sort_by_key(|l| l.ordinal);
+    Ok(LocationReport {
+        schema: LOCATIONS_SCHEMA.to_string(),
+        trust_role: "untrusted_compiler_zero_lean_emission".to_string(),
+        lowering: image.lowering.to_string(),
+        fn_name: prog.fn_name.to_string(),
+        ssa_blake3: prog.ssa_blake3.to_string(),
+        raw_text_blake3: image.raw_text_blake3,
+        text_bytes: image.text_bytes,
+        saved_callee_regs: image.saved_callee_regs,
+        frame_pointer: image.frame_bytes > 0,
+        frame_bytes: image.frame_bytes,
+        arity: prog.arity,
+        num_slots: prog.num_slots,
+        ret_slot: prog.ret_slot,
+        epilogue_offset: image.epilogue_offset,
+        slots: slots
+            .into_iter()
+            .enumerate()
+            .map(|(slot, location)| SlotLocationEntry { slot, location })
+            .collect(),
+        loops: reported,
+        body: prog.body.clone(),
+    })
+}
+
 fn compile_store_world_regalloc_linked_core(
     prog: &RegallocProgRef<'_>,
     source_prog: Option<&StoreWorldSsaProgram>,
@@ -4825,40 +5070,47 @@ fn compile_store_world_regalloc_linked_core(
         None
     };
 
-    let locations = match source_prog {
-        Some(sp) => {
-            let lowering_name = match emit_mode {
-                RegallocEmitMode::OptimizedLeaf => "regalloc_linked_opt",
-                RegallocEmitMode::CanonicalLinkedPcc => "regalloc_linked_canonical",
-            };
-            let image = ImageFacts {
-                lowering: lowering_name,
-                raw_text_blake3: raw_caller_blake3.clone(),
-                text_bytes: caller_bytes.len(),
-                saved_callee_regs: saved_callee_regs.clone(),
-                frame_bytes: plan.frame_bytes,
-                epilogue_offset,
-            };
-            let report_slots: Vec<SlotLocation> = plan
-                .slot_locs
-                .iter()
-                .map(|&loc| loc.report_location())
-                .collect();
-            let rep = match emit_mode {
-                RegallocEmitMode::OptimizedLeaf => location_report(
-                    sp,
-                    image,
-                    report_slots,
-                    &emitted_loops,
-                    &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
-                )?,
-                RegallocEmitMode::CanonicalLinkedPcc => {
-                    location_report(sp, image, report_slots, &emitted_loops, &no_fold)?
-                }
-            };
-            Some(rep)
-        }
-        None => None,
+    let locations = {
+        let lowering_name = match emit_mode {
+            RegallocEmitMode::OptimizedLeaf => "regalloc_linked_opt",
+            RegallocEmitMode::CanonicalLinkedPcc => "regalloc_linked_canonical",
+        };
+        let image = ImageFacts {
+            lowering: lowering_name,
+            raw_text_blake3: raw_caller_blake3.clone(),
+            text_bytes: caller_bytes.len(),
+            saved_callee_regs: saved_callee_regs.clone(),
+            frame_bytes: plan.frame_bytes,
+            epilogue_offset,
+        };
+        let report_slots: Vec<SlotLocation> = plan
+            .slot_locs
+            .iter()
+            .map(|&loc| loc.report_location())
+            .collect();
+        let rep = match (source_prog, emit_mode) {
+            (Some(sp), RegallocEmitMode::OptimizedLeaf) => location_report(
+                sp,
+                image,
+                report_slots,
+                &emitted_loops,
+                &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
+            )?,
+            (Some(sp), RegallocEmitMode::CanonicalLinkedPcc) => {
+                location_report(sp, image, report_slots, &emitted_loops, &no_fold)?
+            }
+            (None, RegallocEmitMode::OptimizedLeaf) => build_prog_ref_location_report(
+                prog,
+                image,
+                report_slots,
+                &emitted_loops,
+                &|slot| plan.slot_locs.get(slot).and_then(|&loc| loc.const_value()),
+            )?,
+            (None, RegallocEmitMode::CanonicalLinkedPcc) => {
+                build_prog_ref_location_report(prog, image, report_slots, &emitted_loops, &no_fold)?
+            }
+        };
+        Some(rep)
     };
 
     Ok(RegallocLinkedArtifact {
@@ -6803,6 +7055,9 @@ pub fn compile_store_world_regalloc_ssa_with_store(
             art.alloc_map.fn_name = custom.to_string();
             if let Some(ref mut lm) = art.linked_alloc_map {
                 lm.fn_name = custom.to_string();
+            }
+            if let Some(ref mut locs) = art.locations {
+                locs.fn_name = custom.to_string();
             }
             art.elf_bytes =
                 package_linked_pic_elf64_so(custom, &art.linked_text_bytes, &extra_syms)?;
@@ -9917,5 +10172,87 @@ int main(int argc, char **argv) {
             (analysis.first_pos[5], analysis.last_pos[5]),
             (analysis.first_pos[7], analysis.last_pos[7])
         ));
+    }
+
+    #[test]
+    fn link_table_linked_regalloc_emits_valid_locations_v2_and_honors_fn_name_override() {
+        use noble_ssa::nssa_store_world_ir::{CodeBodySubrange, UntrustedSwLinkSpec};
+        let slot_commit_src = include_str!("../../../kernels/nssa2/kv_slot_commit.nssa");
+        let slot_commit_art = compile_store_world_regalloc_ssa_with_store(
+            slot_commit_src,
+            None,
+            None,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile kv_slot_commit");
+        let parsed_slot = parse_store_world_ssa(
+            slot_commit_src,
+            &CalleeRegistry::with_builtin_proved_kernels(),
+        )
+        .expect("parse kv_slot_commit");
+        let sw_input = SwLinkCalleeInput::from_untrusted_compiled(UntrustedSwLinkSpec {
+            parsed_prog: &parsed_slot,
+            text_bytes: slot_commit_art.caller_bytes.clone(),
+            body_subranges: vec![CodeBodySubrange {
+                start_offset: 0,
+                end_offset: slot_commit_art.caller_bytes.len() as u64,
+            }],
+            callee_target_offsets: Vec::new(),
+            import_id_hex: None,
+        })
+        .expect("build SwLinkCalleeInput for kv_slot_commit");
+        let raw_hash = sw_input.raw_text_blake3.as_str().to_string();
+        let mut table = SwLinkInputTable::new();
+        table.register(sw_input).expect("register kv_slot_commit");
+
+        let looped_caller = format!(
+            "@pre writable_const 0 64\n\
+             @pre readable_const 1 16\n\
+             fn kv_batch_looped(buf.u8 %slot, buf.u8 %wire, %iters: i64) -> i64 {{\n\
+               %c0 = const 0\n\
+               %c1 = const 1\n\
+               %c8 = const 8\n\
+               let mut %acc = 0\n\
+               %delta = buf.load_be.u64 %wire, %c8\n\
+               for %i in 0..%iters {{\n\
+                 %acc = call_sw @kv_slot_commit#{raw_hash}(%slot, %c1, %acc, %delta)\n\
+               }}\n\
+               ret %acc\n\
+             }}\n"
+        );
+        let art = compile_store_world_regalloc_ssa_with_link_table(
+            &looped_caller,
+            None,
+            &table,
+            RegallocCalleeAbiKind::RegallocStoreWorld,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile looped call_sw caller via link table");
+        let locs = art
+            .locations
+            .as_ref()
+            .expect("link-table linked regalloc MUST emit locations/v2 report");
+        assert_eq!(locs.schema, LOCATIONS_SCHEMA);
+        assert_eq!(locs.fn_name, "kv_batch_looped");
+        assert_eq!(locs.raw_text_blake3, art.raw_caller_blake3);
+        assert_eq!(locs.text_bytes, art.caller_bytes.len());
+        assert_eq!(locs.slots.len(), art.num_slots);
+        assert_eq!(locs.loops.len(), 1);
+        assert_eq!(locs.loops[0].ordinal, 0);
+        assert!(locs.loops[0].head_offset < locs.loops[0].exit_offset);
+
+        // Verify fn_name_override keeps locations.fn_name synchronized with art.fn_name
+        let renamed = compile_store_world_regalloc_ssa_with_store(
+            slot_commit_src,
+            Some("kv_slot_commit_custom_sym"),
+            None,
+            RegallocEmitMode::CanonicalLinkedPcc,
+        )
+        .expect("compile kv_slot_commit with fn_name_override");
+        assert_eq!(renamed.fn_name, "kv_slot_commit_custom_sym");
+        assert_eq!(
+            renamed.locations.as_ref().expect("locations present").fn_name,
+            "kv_slot_commit_custom_sym"
+        );
     }
 }
