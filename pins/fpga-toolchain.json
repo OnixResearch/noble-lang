@@ -27,6 +27,14 @@
       "blake3": "5bd5c1e70ff74c0f6c1efbff545f39fcfb443654eea4deffc3b62ab83b1e16ab",
       "sha256": "fa4e14728344e1197512e0fd0102b95773ca1c59e8e83c42954a78fc4507f146"
     },
+    "ecpunpack": {
+      "version": "1.4-12-ge821bcb (trellis-unstable-2025-01-30)",
+      "nix_store_prefix": "/nix/store/rbbwr5hig13nwdcvh0km0zjg7lxkf1mf-trellis-unstable-2025-01-30/",
+      "rel_path": "bin/ecpunpack",
+      "path": "/nix/store/rbbwr5hig13nwdcvh0km0zjg7lxkf1mf-trellis-unstable-2025-01-30/bin/ecpunpack",
+      "blake3": "f0649bcdeb639eea2325bb9f10a945db4a4f7277a9a4414b32fb458a1bd98b73",
+      "sha256": "358863fa8982e6ea6a69e95d91208f11d598229f84af8dd605ed35df204fc2bb"
+    },
     "openfpgaloader": {
       "version": "1.2.0",
       "nix_store_prefix": "/nix/store/dz38mx4rcna0f1prdh051kk27xz0zn95-openfpgaloader-1.2.0/",
@@ -59,6 +67,48 @@
       "path": "/nix/store/93yzpp3lp62y4ack5m7cqnmdwcrlyxiz-libftdi-1.5-unstable-2023-12-21/lib/libftdi1.so.2",
       "blake3": "cbcdb9ef0580239b6c1af36ba804db313a7d8d8a4bab5f64d2c02d4f2cfa29cd",
       "sha256": "1dcb5e53c26a88a4d25eb68037e1a4f44cdb27b5e6145b98d1459ae306aabda0"
+    }
+  },
+  "flake_equiv_profile": {
+    "description": "Flake-pinned nixpkgs ECP5 formal equivalence & bitstream decompilation toolchain (workflows/noble-rtl-equiv.ncl)",
+    "yosys": {
+      "version": "0.62",
+      "nix_store_prefix": "/nix/store/d4pgxk2wa2q2fgs3jhfmga55gl1dsk9z-yosys-0.62/",
+      "rel_path": "bin/yosys",
+      "blake3": "adfb4fbae6d21ca1a23b5c802c259ff5846926b9341503200d82af961ca23582",
+      "sha256": "9f13fc397355323f903fdf7af15d6befd9f400fecd9fa5ae00e9e3731b1498b7"
+    },
+    "nextpnr_ecp5": {
+      "version": "0.9-unstable-2026-02-08 (nextpnr-35f1433)",
+      "nix_store_prefix": "/nix/store/snl3n7n30gfpb7zmsf4lpbfwq4pr6ihc-nextpnr-0.9-unstable-2026-02-08/",
+      "rel_path": "bin/nextpnr-ecp5",
+      "blake3": "8b8a85eb371e3d67d19545697dd14510acb8b05658069db6d460ca6411b734b4",
+      "sha256": "0b65291843eb064b170dd6cbefb5c70b2132c253422023e2574ba7718685779e"
+    },
+    "ecppack": {
+      "version": "1.4-12-ge821bcb (trellis-unstable-2025-01-30)",
+      "nix_store_prefix": "/nix/store/rbbwr5hig13nwdcvh0km0zjg7lxkf1mf-trellis-unstable-2025-01-30/",
+      "rel_path": "bin/ecppack",
+      "blake3": "8d9485a2699a04fb6d311be53471680349baf97fc307230fe247b17ffcbe1b55",
+      "sha256": "eb6dc7554181e45be884f14443ac397f912a2df82e7ba736cea68e722eae54f5"
+    },
+    "ecpunpack": {
+      "version": "1.4-12-ge821bcb (trellis-unstable-2025-01-30)",
+      "nix_store_prefix": "/nix/store/rbbwr5hig13nwdcvh0km0zjg7lxkf1mf-trellis-unstable-2025-01-30/",
+      "rel_path": "bin/ecpunpack",
+      "blake3": "f0649bcdeb639eea2325bb9f10a945db4a4f7277a9a4414b32fb458a1bd98b73",
+      "sha256": "358863fa8982e6ea6a69e95d91208f11d598229f84af8dd605ed35df204fc2bb"
+    },
+    "pytrellis": {
+      "version": "1.4-12-ge821bcb (trellis-unstable-2025-01-30)",
+      "nix_store_prefix": "/nix/store/rbbwr5hig13nwdcvh0km0zjg7lxkf1mf-trellis-unstable-2025-01-30/",
+      "rel_path": "lib/trellis/pytrellis.so",
+      "blake3": "0c91c404130373aebde9263cfca22b4498f781c302a1dd5b9fc13ae7cbf01b5e",
+      "sha256": "0eef539608c83629a5c6e760407551241917ff100da79c07b6a860e78b1bb713"
+    },
+    "trellis_database": {
+      "version": "trellis-database (ECP5 LFE5U-85F)",
+      "nix_store_prefix": "/nix/store/lgnv5k4789pidnpsw9pwsf9vv84k3066-trellis-database/"
     }
   }
 }
