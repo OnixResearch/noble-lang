@@ -27,6 +27,7 @@ pub mod mantle_compat;
 pub mod nsto_dag_linker;
 pub mod nsto_subtype_edges;
 pub mod proof_commit_store;
+pub mod spec_market;
 pub mod storage_port;
 
 pub use proof_commit_store::{

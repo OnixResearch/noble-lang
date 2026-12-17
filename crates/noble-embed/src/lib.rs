@@ -57,6 +57,12 @@ pub use pvh_nsto_hotswap::{
     PvhNstoInstallRequest, PvhNstoSubtypeHotSwapRequest, PvhWxTransitionPort,
     PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE, PVH_MAX_NSTO_SLOTS,
 };
+pub mod spec_hotswap;
+pub use spec_hotswap::{
+    encode_spec_bao_stream, verify_bao_stream_4k_incremental, ActiveSpecExecView, FrozenSpecId,
+    SpecBaoChunkPacket, SpecBaoStream, SpecHandle, SpecHotSwapError, SpecHotSwapErrorKind,
+    SpecHotSwapReceipt, SpecRollbackReceipt,
+};
 
 #[cfg(feature = "std")]
 use loader_view::{has_dynsym_section, sole_export_text};

@@ -12,6 +12,9 @@ use std::process;
 use std::sync::Arc;
 use std::time::Duration;
 
+use noble_iroh_store::bao_stream_verify::{
+    encode_bao_stream, BaoEncodedStream, BaoStreamVerifier,
+};
 use noble_iroh_store::core::{
     AbiId, AdmissionVerdict, AdmissionVerifierPort, AuthorId, ContractId, ImplBundle,
     ImplBundleParams, IsaTarget, PreferenceDecision, SelectionBasis, SlotTablePort, SpecId,
@@ -57,7 +60,9 @@ fn print_usage() {
            mantle-get-chunked Reassemble and BLAKE3-verify a chunked castore blob from a Mantle store state dir\n\
            mantle-admit       Verify an ImplBundle via noble-witness-check and install into a Mantle store slot + retention-interests\n\
            mantle-export-bridge Export a canonically hashed Mantle crunch-store bridge manifest (re-verifying every envelope on disk)\n\
-           mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\n\
+           mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\
+           bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
+           bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -1220,6 +1225,60 @@ fn cmd_mantle_verify_bridge(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_bao_encode(args: &[String]) -> Result<(), String> {
+    let in_path = PathBuf::from(req_flag(args, "--in")?);
+    let out_path = PathBuf::from(req_flag(args, "--out")?);
+    let raw = fs::read(&in_path).map_err(|e| format!("read `{}`: {e}", in_path.display()))?;
+    let stream = encode_bao_stream(&raw).map_err(|e| e.to_string())?;
+    let json = serde_json::to_vec(&stream).map_err(|e| format!("serialize bao stream: {e}"))?;
+    write_file_atomic_nofollow(&out_path, &json).map_err(|e| e.to_string())?;
+    let summary = serde_json::json!({
+        "status": "bao_stream_encoded",
+        "bao_root": hex::encode(stream.root_hash),
+        "total_len": stream.total_len,
+        "chunk_count": stream.chunk_count,
+        "out": out_path.display().to_string()
+    });
+    println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+    Ok(())
+}
+
+fn cmd_bao_verify(args: &[String]) -> Result<(), String> {
+    let in_path = PathBuf::from(req_flag(args, "--in")?);
+    let expected_root_hex = req_flag(args, "--expected-root")?;
+    let expected_vec =
+        hex::decode(&expected_root_hex).map_err(|e| format!("invalid --expected-root hex: {e}"))?;
+    if expected_vec.len() != 32 {
+        return Err(format!(
+            "expected 32-byte --expected-root, got {} bytes",
+            expected_vec.len()
+        ));
+    }
+    let mut expected_root = [0u8; 32];
+    expected_root.copy_from_slice(&expected_vec);
+
+    let raw = fs::read(&in_path).map_err(|e| format!("read `{}`: {e}", in_path.display()))?;
+    let stream: BaoEncodedStream =
+        serde_json::from_slice(&raw).map_err(|e| format!("parse bao stream JSON: {e}"))?;
+    let mut verifier =
+        BaoStreamVerifier::new(expected_root, stream.total_len).map_err(|e| e.to_string())?;
+    for packet in &stream.packets {
+        verifier.verify_chunk(packet).map_err(|e| e.to_string())?;
+    }
+    let verified = verifier.finish().map_err(|e| e.to_string())?;
+    if let Some(out_path) = opt_flag(args, "--out") {
+        write_file_atomic_nofollow(Path::new(&out_path), &verified).map_err(|e| e.to_string())?;
+    }
+    let summary = serde_json::json!({
+        "status": "bao_stream_verified",
+        "bao_root": expected_root_hex,
+        "verified_bytes": verified.len(),
+        "chunk_count": stream.chunk_count
+    });
+    println!("{}", serde_json::to_string_pretty(&summary).unwrap_or_default());
+    Ok(())
+}
+
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
 async fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -1245,6 +1304,8 @@ async fn main() {
         "mantle-admit" => cmd_mantle_admit(rest),
         "mantle-export-bridge" => cmd_mantle_export_bridge(rest),
         "mantle-verify-bridge" => cmd_mantle_verify_bridge(rest),
+        "bao-encode" => cmd_bao_encode(rest),
+        "bao-verify" => cmd_bao_verify(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())

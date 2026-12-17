@@ -13,10 +13,13 @@ pub use noble_store_core::mantle_adapter;
 pub use noble_store_core::mantle_compat;
 pub use noble_store_core::nsto_dag_linker;
 pub use noble_store_core::nsto_subtype_edges;
+pub use noble_store_core::spec_market;
 pub use noble_store_core::storage_port;
 
+pub mod bao_stream_verify;
 pub mod disk_store;
 pub mod gossip_mesh;
 pub mod iroh_transport;
 pub mod subtype_edge_store;
+pub mod superopt_market;
 pub mod witness_adapter;
