@@ -11,9 +11,9 @@
     }
   ],
   "summary": {
-    "total_mjs_files": 29,
+    "total_mjs_files": 28,
     "build_and_test_files": 2,
-    "browser_runtime_files": 13,
+    "browser_runtime_files": 12,
     "cloudflare_worker_files": 1,
     "dev_server_and_builder_files": 4,
     "verifier_files": 9
@@ -43,15 +43,6 @@
       "imports": []
     },
     {
-      "path": "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
-      "role": "browser_runtime",
-      "published": true,
-      "published_as": "nssa-to-wasm.mjs",
-      "imports": [
-        "tools/noble-wasm-unikernel/blake3.mjs"
-      ]
-    },
-    {
       "path": "tools/noble-wasm-unikernel/pure-os-wasm-peer.mjs",
       "role": "browser_runtime",
       "published": true,
@@ -66,7 +57,7 @@
       "published": true,
       "published_as": "noble-vm.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs"
       ]
     },
     {
@@ -75,7 +66,7 @@
       "published": true,
       "published_as": "studio.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs"
       ]
     },
     {
@@ -100,7 +91,7 @@
       "published": true,
       "published_as": "join/wasm-job-worker.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/studio.mjs"
       ]
     },
     {
@@ -109,7 +100,7 @@
       "published": true,
       "published_as": "join/tab-mesh.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+        "tools/noble-wasm-unikernel/blake3.mjs",
         "tools/noble-wasm-unikernel/studio.mjs",
         "tools/noble-wasm-unikernel/join/wasm-job-worker.mjs"
       ]
@@ -120,7 +111,8 @@
       "published": true,
       "published_as": "pure-noble-mvp/pure-vm.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs",
+        "tools/noble-wasm-unikernel/studio.mjs"
       ]
     },
     {
@@ -138,7 +130,8 @@
       "published": true,
       "published_as": "demos/game/game-demo.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs",
+        "tools/noble-wasm-unikernel/studio.mjs"
       ]
     },
     {
@@ -147,7 +140,8 @@
       "published": true,
       "published_as": "demos/rwkv/rwkv-demo.mjs",
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs",
+        "tools/noble-wasm-unikernel/studio.mjs"
       ]
     },
     {
@@ -155,7 +149,8 @@
       "role": "dev_server_and_builder",
       "published": false,
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs",
+        "tools/noble-wasm-unikernel/studio.mjs"
       ]
     },
     {
@@ -163,7 +158,7 @@
       "role": "dev_server_and_builder",
       "published": false,
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs"
+        "tools/noble-wasm-unikernel/blake3.mjs"
       ]
     },
     {
@@ -205,7 +200,6 @@
       "imports": [
         "tools/noble-wasm-unikernel/join/qr.mjs",
         "tools/noble-wasm-unikernel/join/tab-mesh.mjs",
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
         "tools/noble-wasm-unikernel/serve.mjs",
         "tools/noble-wasm-unikernel/studio.mjs",
         "tools/noble-wasm-unikernel/demos/rwkv/rwkv-demo.mjs"
@@ -216,9 +210,9 @@
       "role": "verifier",
       "published": false,
       "imports": [
+        "tools/noble-wasm-unikernel/blake3.mjs",
         "tools/noble-wasm-unikernel/build-wasm-unikernel.mjs",
         "tools/noble-wasm-unikernel/noble-vm.mjs",
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
         "tools/noble-wasm-unikernel/protocols/resp.mjs",
         "tools/noble-wasm-unikernel/serve.mjs"
       ]
@@ -245,7 +239,8 @@
       "role": "verifier",
       "published": false,
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+        "tools/noble-wasm-unikernel/blake3.mjs",
+        "tools/noble-wasm-unikernel/studio.mjs",
         "tools/noble-wasm-unikernel/serve.mjs",
         "tools/noble-wasm-unikernel/pure-noble-mvp/pure-vm.mjs"
       ]
@@ -255,7 +250,7 @@
       "role": "verifier",
       "published": false,
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+        "tools/noble-wasm-unikernel/blake3.mjs",
         "tools/noble-wasm-unikernel/serve.mjs",
         "tools/noble-wasm-unikernel/demos/dashboard/dashboard.mjs"
       ]
@@ -265,7 +260,8 @@
       "role": "verifier",
       "published": false,
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+        "tools/noble-wasm-unikernel/blake3.mjs",
+        "tools/noble-wasm-unikernel/studio.mjs",
         "tools/noble-wasm-unikernel/serve.mjs"
       ]
     },
@@ -274,7 +270,7 @@
       "role": "verifier",
       "published": false,
       "imports": [
-        "tools/noble-wasm-unikernel/nssa-to-wasm.mjs",
+        "tools/noble-wasm-unikernel/blake3.mjs",
         "tools/noble-wasm-unikernel/serve.mjs",
         "tools/noble-wasm-unikernel/demos/rwkv/rwkv-demo.mjs"
       ]

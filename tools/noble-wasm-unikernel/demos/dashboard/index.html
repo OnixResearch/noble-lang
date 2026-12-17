@@ -1033,7 +1033,7 @@
         <div class="trust-meta">Direct browser WebAssembly · Host JIT outside Lean TCB</div>
         <p class="trust-desc">
           Pure Noble SSA (<code>.nssa</code>) &amp; <code>Noble Core</code> lowered directly to WebAssembly 1.0 by
-          <code>nssa-to-wasm.mjs</code> / <code>noble-core.mjs</code> (with <code>T2_PORTABLE_BYTECODE</code> Lean
+          <code>noble-lower/wasm_emit.rs</code> (with <code>T2_PORTABLE_BYTECODE</code> Lean
           bytecode validation on <code>NobleCoreWasmT2Sem</code>) and live in-tab differential execution. Clearly distinct
           from <code>T1_NATIVE_BYTES</code>: the browser/Bun JS/WASM JIT runtime stays explicitly outside the Lean TCB.
         </p>
@@ -1171,7 +1171,7 @@
             <tbody id="kernel-bench-tbody">
               <tr>
                 <td colspan="5" class="mono muted" style="padding:18px;text-align:center;">
-                  Compiling &amp; executing 5 Noble SSA kernels via nssa-to-wasm.mjs…
+                  Loading &amp; executing 5 Rust-compiled Noble SSA WASM kernels…
                 </td>
               </tr>
             </tbody>

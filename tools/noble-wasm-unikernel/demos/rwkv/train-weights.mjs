@@ -13,7 +13,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileNssaToWasm, blake3Bytes, bytesToHex } from '../../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../../blake3.mjs';
+import { loadPrecompiledWasm } from '../../studio.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -596,9 +597,7 @@ function train() {
 }
 
 async function verifyInWasm(qWeights, layout) {
-  const nssaPath = path.join(__dirname, 'rwkv_tiny.nssa');
-  const nssaSrc = fs.readFileSync(nssaPath, 'utf8');
-  const compiled = compileNssaToWasm(nssaSrc, { memoryMinPages: 4 });
+  const compiled = await loadPrecompiledWasm('demos/rwkv/rwkv_tiny.wasm');
   const memory = new WebAssembly.Memory({ initial: 4 });
   const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, { env: { memory } });
   const { rwkv_reset, rwkv_step } = instance.exports;

@@ -15,7 +15,7 @@
  *      devices via copy-pasteable 128-hex tokens.
  */
 
-import { compileNssaToWasm } from '../nssa-to-wasm.mjs';
+import { loadPrecompiledWasm, resolvePrecompiledWasmRelPath } from '../studio.mjs';
 import {
   blake3Bytes,
   blake3Hex,
@@ -517,7 +517,8 @@ export async function fetchAndCompileVerifiedStoreKernel(baseUrl, expectedBlake3
   if (!check.ok) {
     throw new Error(check.error);
   }
-  const compiled = compileNssaToWasm(entry.source);
+  const { relPath } = resolvePrecompiledWasmRelPath(entry.source);
+  const compiled = await loadPrecompiledWasm(relPath);
   if (!WebAssembly.validate(compiled.wasmBytes)) {
     throw new Error('E_WASM_VALIDATE_FAILED: compiled kernel failed WebAssembly.validate');
   }
@@ -1034,7 +1035,8 @@ export class MandelbrotWasmWorker {
     if (!check.ok) {
       throw new Error(check.error);
     }
-    const compiled = compileNssaToWasm(source, { memoryMinPages: 2 });
+    const { relPath } = resolvePrecompiledWasmRelPath(source);
+    const compiled = await loadPrecompiledWasm(relPath);
     if (!WebAssembly.validate(compiled.wasmBytes)) {
       throw new Error('E_WASM_VALIDATE_FAILED: mandelbrot.nssa failed WebAssembly.validate');
     }

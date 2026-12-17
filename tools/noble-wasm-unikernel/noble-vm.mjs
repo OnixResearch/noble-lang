@@ -14,7 +14,7 @@
  *   - `vm.getStats()` / `vm.reset()` / live L2/L3/L4 packet trace & COM1 serial log
  */
 
-import { blake3Bytes, bytesToHex } from './nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from './blake3.mjs';
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();

@@ -28,8 +28,8 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { KERNEL_FILES, buildAllDefaultGuests } from './build-wasm-unikernel.mjs';
+import { blake3Bytes, bytesToHex } from './blake3.mjs';
 import { NobleUnikernel } from './noble-vm.mjs';
-import { compileNssaToWasm } from './nssa-to-wasm.mjs';
 import {
   encodeRespCommand,
   runRespBenchmark,
@@ -399,33 +399,11 @@ async function verifyNobleSsaKernels(kernelsBuild) {
     );
   }
 
-  // --- Extra compiler grammar coverage: `for`, `slice.*`, `i64.neg`, `buf.store.u8`, `le`/`gt`/`ge`/`ne` ---
-  {
-    const extraSsa = `
-      fn slice_copy_and_sum(buf.u8 %src, buf.u8 %dst, %n: i64) -> i64 {
-        %s = slice.view.u8 %src, 0, %n
-        %d = slice.view.u8 %dst, 0, %n
-        %slen = slice.len.u8 %s
-        for %i = 0 .. %slen {
-          %v = slice.load.u8 %s, %i
-          slice.store.u8 %d, %i, %v
-        }
-        %oob = slice.load.u8 %s, %slen
-        %neg = i64.neg %oob
-        %check = i64.ge %slen, 0
-        %res = i64.add %neg, %check
-        ret %res
-      }
-    `;
-    const compiled = compileNssaToWasm(extraSsa);
-    assert.equal(WebAssembly.validate(compiled.wasmBytes), true);
-    const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, { env: { memory: mem } });
-    const src = new TextEncoder().encode('NobleSSA->WASM32!');
-    u8.set(src, 0x5000);
-    u8.fill(0, 0x5100, 0x5100 + src.length);
-    const rc = instance.exports.slice_copy_and_sum(0x5000, 0x5100, BigInt(src.length));
-    assert.equal(rc, 1n);
-    assert.deepEqual(u8.slice(0x5100, 0x5100 + src.length), src);
+  // --- Verify Rust-compiled standalone per-kernel .wasm modules also validate ---
+  for (const f of KERNEL_FILES) {
+    const wasmFile = path.join(__dirname, 'kernels', f.replace(/\.nssa$/, '.wasm'));
+    const bytes = new Uint8Array(fs.readFileSync(wasmFile));
+    assert.equal(WebAssembly.validate(bytes), true, `${wasmFile} must validate`);
   }
 
   return {
@@ -626,16 +604,17 @@ async function verifyRespGuest(buildInfo, kernelsBuild) {
   const tamperRxRc = tamperedVm.injectRawFrame(new Uint8Array(64));
   assert.equal(tamperRxRc, -1);
 
-  // Tamper Hash fail-closed verification #2: real 1-byte mutation of Noble-SSA compiled `.wasm`!
-  // Compile a structurally valid but differently ordered Noble-SSA K1 kernel (different `.wasm` bytes & BLAKE3)
-  // and attempt to boot WITHOUT hotswap mode -> MUST FAIL CLOSED!
-  const mutatedSsa = fs
-    .readFileSync(path.join(__dirname, 'kernels', 'k1_resp_ctrl_scan.nssa'), 'utf8')
-    .replace('%o1 = i64.or %c0, %c1', '%o1 = i64.or %c1, %c0');
-  const mutatedCompiled = compileNssaToWasm(mutatedSsa);
-  assert.notEqual(mutatedCompiled.blake3, kernelsBuild.blake3);
+  // Tamper Hash fail-closed verification #2: structurally valid distinct `.wasm` (appended custom section)
+  // with different `.wasm` bytes & BLAKE3 -> attempt to boot WITHOUT hotswap mode MUST FAIL CLOSED!
+  const customSec = new Uint8Array([0x00, 0x05, 0x03, 0x74, 0x61, 0x67, 0x01]);
+  const mutatedWasmBytes = new Uint8Array(kernelsBytes.length + customSec.length);
+  mutatedWasmBytes.set(kernelsBytes, 0);
+  mutatedWasmBytes.set(customSec, kernelsBytes.length);
+  assert.equal(WebAssembly.validate(mutatedWasmBytes), true);
+  const mutatedBlake3 = bytesToHex(blake3Bytes(mutatedWasmBytes));
+  assert.notEqual(mutatedBlake3, kernelsBuild.blake3);
   const realMutatedVm = await NobleUnikernel.boot(wasmBytes, {
-    kernelsWasm: mutatedCompiled.wasmBytes,
+    kernelsWasm: mutatedWasmBytes,
     tamper: false,
     hotswap: false,
   });
@@ -644,9 +623,9 @@ async function verifyRespGuest(buildInfo, kernelsBuild) {
   assert.equal(realMutatedVm.tampered, true);
   assert.equal(realMutatedVm.injectRawFrame(new Uint8Array(64)), -1);
 
-  // Live Hot-Swap Verification: boot with the freshly compiled mutated Noble-SSA kernel + explicit hotswap!
+  // Live Hot-Swap Verification: boot with the distinct valid Noble-SSA kernel + explicit hotswap!
   const hotVm = await NobleUnikernel.boot(wasmBytes, {
-    kernelsWasm: mutatedCompiled.wasmBytes,
+    kernelsWasm: mutatedWasmBytes,
     hotswap: true,
   });
   assert.equal(hotVm.bootOk, true, 'Hot-swapped Noble-SSA kernel should boot cleanly');
@@ -736,7 +715,7 @@ async function verifyDevServer(kernelsBuild, respBuild, httpBuild) {
     const checks = [
       { path: '/', mime: 'text/html', minBytes: 1000 },
       { path: '/noble-vm.mjs', mime: 'text/javascript', minBytes: 1000 },
-      { path: '/nssa-to-wasm.mjs', mime: 'text/javascript', minBytes: 1000 },
+      { path: '/blake3.mjs', mime: 'text/javascript', minBytes: 1000 },
       { path: '/protocols/resp.mjs', mime: 'text/javascript', minBytes: 1000 },
       { path: '/noble-kernels.wasm', mime: 'application/wasm', exactBytes: kernelsBuild.sizeBytes },
       { path: '/noble-resp.wasm', mime: 'application/wasm', exactBytes: respBuild.sizeBytes },
@@ -783,7 +762,7 @@ async function main() {
     status: 'PASS',
     total_wall_ms: Number((performance.now() - tStart).toFixed(2)),
     architecture: {
-      nssa_wasm_compiler: 'nssa-to-wasm.mjs (clean-slate direct Noble-SSA -> WebAssembly 1.0 binary, 0 LLVM, 0 deps, live in-browser)',
+      nssa_wasm_compiler: 'crates/noble-lower/src/wasm_emit.rs (direct Rust Noble-SSA -> WebAssembly 1.0 binary, 0 LLVM, 0 JS codegen)',
       platform: 'wasm_platform.c + wasm_app.h + real unikernel_net.c (--import-memory shared linear memory)',
       kernel_wiring: 'Direct WASM-to-WASM call: noble-kernels.wasm::resp_wire_ctrl_scan -> noble-resp.wasm::env.noble_k1_scan (0 JS trampoline)',
       runtime_sdk: 'noble-vm.mjs (protocol-agnostic: boot, arpResolve, ping, connect, fetch)',

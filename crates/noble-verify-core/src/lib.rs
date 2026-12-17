@@ -27,7 +27,7 @@ pub mod release_receipt_wire;
 pub mod resource_bound;
 pub mod store_linked;
 pub mod vcgen_refine_pipeline;
-pub mod witness_envelope;
+pub mod wasm_t2; pub mod witness_envelope;
 pub use store_linked::{
     build_nsto_bytes, compute_nsto_artifact_blake3, compute_nsto_code_blake3, parse_and_verify_nsto,
     parse_and_verify_nsto_pinned, ArtifactBaseTableCore, BaseTableSlot, NstoArtifact, NstoDepRecord,

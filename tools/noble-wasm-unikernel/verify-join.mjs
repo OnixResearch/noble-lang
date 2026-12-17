@@ -32,7 +32,7 @@ import {
   verifyKernelStoreEntry,
 } from './join/tab-mesh.mjs';
 import { encodeQrMatrix, renderQrSvg } from './join/qr.mjs';
-import { compileNssaToWasm } from './nssa-to-wasm.mjs';
+import { loadPrecompiledWasm } from './studio.mjs';
 import { buildContentStore, startDevServer } from './serve.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -225,9 +225,8 @@ async function main() {
     assert.ok(qrLong.version >= 13 && qrLong.version <= 15, `Expected long QR V13..V15, got V${qrLong.version}`);
 
     // 5b. 3-Node RWKV chaos-kill migration parity across all 8 presets
-    const rwkvSrc = fs.readFileSync(path.join(__dirname, 'demos', 'rwkv', 'rwkv_tiny.nssa'), 'utf8');
     const weightsJson = JSON.parse(fs.readFileSync(path.join(__dirname, 'demos', 'rwkv', 'rwkv-weights.json'), 'utf8'));
-    const compiledRwkv = compileNssaToWasm(rwkvSrc, { memoryMinPages: 4 });
+    const compiledRwkv = await loadPrecompiledWasm('demos/rwkv/rwkv_tiny.wasm');
 
     const STATE_BYTE_OFF = 0;
     const WEIGHTS_BYTE_OFF = 4096;
@@ -494,11 +493,11 @@ async function main() {
       assert.equal(frameRes.remoteTiles, 20, 'Peer B must render 20 tiles remotely over WebSocket');
 
       // 6b. Non-opted-in remote custom .nssa MUST be rejected with E_REMOTE_CODE_NOT_OPTED_IN by default
-      const customSrc = `fn custom_poly(%x: i64) -> i64 {\n  %a = i64.mul %x, %x\n  %b = i64.add %a, 17\n  ret %b\n}\n`;
+      const customSrc = fs.readFileSync(path.join(__dirname, 'kernels', 'fnv1a_hash_u8.nssa'), 'utf8');
       const customHash = computeAlphaNormalizedBlake3(customSrc).canonicalBlake3;
       const execDenied = await peerA.runCustomNssaAcrossCluster({
         source: customSrc,
-        inputText: '12',
+        inputText: 'foobar',
         tamper: false,
       });
       assert.equal(execDenied.results.length, 2, 'Both Peer A (local) and Peer B (denied) must respond');
@@ -569,17 +568,18 @@ async function main() {
       assert.equal(concRes.ok, false, 'Exceeding per-peer concurrency limit must fail closed');
       assert.ok(String(concRes.error).includes('E_REMOTE_JOB_CONCURRENCY_LIMIT'), 'Must fail with E_REMOTE_JOB_CONCURRENCY_LIMIT');
 
-      // Valid locally granted custom job succeeds and returns exact verified result (161)
+      // Valid locally granted custom job succeeds and returns exact verified FNV-1a result for "foobar"
       const execOk = await peerA.runCustomNssaAcrossCluster({
         source: customSrc,
-        inputText: '12',
+        inputText: 'foobar',
         tamper: false,
       });
       assert.equal(execOk.results.length, 2, 'Both Peer A and Peer B must execute custom .nssa with valid local JobGrant');
+      const expectedFnv1aFoobar = String(BigInt.asIntN(64, 0x85944171f73967e8n));
       for (const r of execOk.results) {
         assert.equal(r.ok, true);
         assert.equal(r.verified, true);
-        assert.equal(r.result, '161'); // 12*12 + 17 = 161
+        assert.equal(r.result, expectedFnv1aFoobar);
       }
 
       // 6c. 1-bit wire tamper must fail closed on BOTH peers BEFORE WebAssembly compilation

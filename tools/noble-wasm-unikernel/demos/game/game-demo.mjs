@@ -8,7 +8,8 @@
  * live in the browser to WebAssembly 1.0 by `../../nssa-to-wasm.mjs`.
  */
 
-import { compileNssaToWasm, blake3Bytes, bytesToHex } from '../../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../../blake3.mjs';
+import { loadPrecompiledWasm } from '../../studio.mjs';
 
 const STATE_PTR = 0;
 const FB_PTR = 8192;
@@ -85,7 +86,7 @@ async function bootNobleSnake() {
   const nssaBlake3 = bytesToHex(blake3Bytes(nssaBytes));
 
   // 2. Compile Noble SSA -> WebAssembly 1.0 live in-browser (0 C, 0 Clang!)
-  const compiled = compileNssaToWasm(nssaSrc, { memoryMinPages: 1 });
+  const compiled = await loadPrecompiledWasm('demos/game/noble_snake.wasm');
   const memory = new WebAssembly.Memory({ initial: 1 });
   const { instance } = await WebAssembly.instantiate(compiled.wasmBytes, {
     env: { memory },

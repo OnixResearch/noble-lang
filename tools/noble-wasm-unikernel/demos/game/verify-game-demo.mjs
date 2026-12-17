@@ -11,7 +11,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { compileNssaToWasm, blake3Bytes, bytesToHex } from '../../nssa-to-wasm.mjs';
+import { blake3Bytes, bytesToHex } from '../../blake3.mjs';
+import { loadPrecompiledWasm } from '../../studio.mjs';
 import { startDevServer } from '../../serve.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -134,9 +135,9 @@ async function main() {
   const nssaBytes = new TextEncoder().encode(nssaSrc);
   const nssaBlake3 = bytesToHex(blake3Bytes(nssaBytes));
 
-  // Compile pure Noble SSA -> WebAssembly 1.0 (0 Clang, 0 C)
-  const compiled = compileNssaToWasm(nssaSrc, { memoryMinPages: 1 });
-  const compiledWarm = compileNssaToWasm(nssaSrc, { memoryMinPages: 1 });
+  // Load Rust-compiled pure Noble SSA -> WebAssembly 1.0 artifact (0 Clang, 0 C)
+  const compiled = await loadPrecompiledWasm('demos/game/noble_snake.wasm');
+  const compiledWarm = await loadPrecompiledWasm('demos/game/noble_snake.wasm');
   assert(
     compiled.exports.includes('snake_init') && compiled.exports.includes('snake_tick'),
     `Missing required exports: ${compiled.exports.join(', ')}`,
@@ -407,7 +408,7 @@ async function main() {
       ['/demos/game/index.html', 'text/html'],
       ['/demos/game/game-demo.mjs', 'text/javascript'],
       ['/demos/game/noble_snake.nssa', 'text/plain'],
-      ['/nssa-to-wasm.mjs', 'text/javascript'],
+      ['/demos/game/noble_snake.wasm', 'application/wasm'],
     ];
     for (const [ep, mime] of endpoints) {
       const r = await fetch(`${base}${ep}`);
@@ -459,7 +460,7 @@ async function main() {
     demo: 'noble-snake-pure-nssa',
     timestamp_utc: new Date().toISOString(),
     runtime: `Bun ${Bun.version}`,
-    compiler: 'tools/noble-wasm-unikernel/nssa-to-wasm.mjs (0 C, 0 Clang/LLVM, 0 JS game logic)',
+    compiler: 'crates/noble-lower/src/wasm_emit.rs (0 C, 0 Clang/LLVM, 0 JS game logic)',
     source_file: 'tools/noble-wasm-unikernel/demos/game/noble_snake.nssa',
     source_bytes: nssaBytes.byteLength,
     source_blake3: nssaBlake3,

@@ -1388,7 +1388,7 @@
         <div class="tab-pane active" id="tab-wat">
           <pre class="code-view" id="watView"></pre>
           <div class="wasm-footer">
-            <span>Emitter: <b>nssa-to-wasm.mjs</b></span>
+            <span>Emitter: <b>noble-lower (Rust wasm_emit)</b></span>
             <span id="watExportSummary">--</span>
           </div>
         </div>
@@ -2056,7 +2056,7 @@
       updateLineGutter();
 
       try {
-        const analysis = compileAndAnalyze(src);
+        const analysis = await compileAndAnalyze(src);
         state.lastAnalysis = analysis;
         clearCompileFailure();
 
@@ -2134,7 +2134,7 @@
         state.originals.set(prog.id, overrideSource);
         state.sources.set(prog.id, overrideSource);
         try {
-          const base = compileAndAnalyze(overrideSource);
+          const base = await compileAndAnalyze(overrideSource);
           state.baselineCanonHash.set(prog.id, base.identity.canonicalBlake3);
         } catch {
           // handled by compileAndRunCurrent
@@ -2146,7 +2146,7 @@
         state.originals.set(prog.id, text);
         state.sources.set(prog.id, text);
         try {
-          const base = compileAndAnalyze(text);
+          const base = await compileAndAnalyze(text);
           state.baselineCanonHash.set(prog.id, base.identity.canonicalBlake3);
         } catch {
           // ignore

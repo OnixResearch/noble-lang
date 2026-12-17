@@ -30,6 +30,7 @@ pub mod option_b_stmt_builder;
 pub mod receipt;
 mod runner;
 pub mod spec_manifest;
+pub mod wasm_t2;
 
 pub use base_olean_stage::{
     compute_base_olean_stage_cache_key, BaseOleanCachePolicy, BaseOleanClosure,

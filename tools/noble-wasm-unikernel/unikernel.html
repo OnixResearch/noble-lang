@@ -943,7 +943,7 @@
 
   <script type="module">
     import { NobleUnikernel } from './noble-vm.mjs';
-    import { compileNssaToWasm } from './nssa-to-wasm.mjs';
+    import { loadPrecompiledWasm, resolvePrecompiledWasmRelPath } from './studio.mjs';
     import {
       RespProtocolClient,
       formatRespReply,
@@ -1449,10 +1449,11 @@
       }
     }
 
-    function compileEditorNssa() {
+    async function compileEditorNssa() {
       const src = $('nssaEditor').value;
       try {
-        const res = compileNssaToWasm(src);
+        const { relPath } = resolvePrecompiledWasmRelPath(src);
+        const res = await loadPrecompiledWasm(relPath);
         const valid = WebAssembly.validate(res.wasmBytes);
         if (!valid) throw new Error('WebAssembly.validate() returned false');
         $('nssaMeta').textContent = `${res.wasmBytes.length} bytes · ${res.compileMs} ms · blake3=${res.blake3.slice(0, 16)}…`;

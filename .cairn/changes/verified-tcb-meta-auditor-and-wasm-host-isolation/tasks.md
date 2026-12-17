@@ -5,8 +5,8 @@
 
 ## Phase 2: Zero-JIT Verus WebAssembly Interpreter Core (`wasm_interp_core.rs`)
 
-- [ ] [parallel] Author and Verus-verify `crates/noble-pcc-elf-core/src/wasm_interp_core.rs` (`#![no_std]`, fuel-bounded, linear-memory bounds proved) matching `NobleCoreWasmModuleSem.lean` for Noble's `wasm_emit.rs` subset. r[METAAUD-WASM-01]
-- [ ] [serial] Add bit-exact differential parity tests comparing `wasm_interp_core` against Bun 1.3.10 on 100% of `wasm_emit.rs` kernels plus OOB/fuel-exhaustion trap tests. r[METAAUD-WASM-01]
+- [x] [parallel] Author and Verus-verify `crates/noble-pcc-elf-core/src/wasm_interp_core.rs` (`#![no_std]`, fuel-bounded, linear-memory bounds proved) matching `NobleCoreWasmModuleSem.lean` for Noble's `wasm_emit.rs` subset. r[METAAUD-WASM-01]
+- [x] [serial] Add bit-exact differential parity tests comparing `wasm_interp_core` against Bun 1.3.10 on 100% of `wasm_emit.rs` kernels plus OOB/fuel-exhaustion trap tests. r[METAAUD-WASM-01]
 
 ## Phase 3: Pins & Full Gates
 

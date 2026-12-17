@@ -8,7 +8,7 @@
  * and posts `{ ok, fnName, result, wasmBytes, elapsedMs, elapsedNs }`.
  */
 
-import { compileNssaToWasm } from '../nssa-to-wasm.mjs';
+import { loadPrecompiledWasm, resolvePrecompiledWasmRelPath } from '../studio.mjs';
 
 export const DEFAULT_MAX_INPUT_BYTES = 4096;
 export const DEFAULT_MAX_OUTPUT_BYTES = 4096;
@@ -76,7 +76,8 @@ export async function runSandboxedMandelbrotTile({
   try {
     let cached = _tileWorkerCache.get(source);
     if (!cached) {
-      const compiled = compileNssaToWasm(source, { memoryMinPages: 2 });
+      const { relPath } = resolvePrecompiledWasmRelPath(source);
+      const compiled = await loadPrecompiledWasm(relPath);
       if (!WebAssembly.validate(compiled.wasmBytes)) {
         return { ok: false, error: 'E_WASM_VALIDATE_FAILED: mandelbrot.nssa failed WebAssembly.validate' };
       }
@@ -147,7 +148,8 @@ export async function runSandboxedWasmJob({
   }
 
   try {
-    const compiled = compileNssaToWasm(source);
+    const { relPath } = resolvePrecompiledWasmRelPath(source);
+    const compiled = await loadPrecompiledWasm(relPath);
     if (!WebAssembly.validate(compiled.wasmBytes)) {
       return {
         ok: false,
