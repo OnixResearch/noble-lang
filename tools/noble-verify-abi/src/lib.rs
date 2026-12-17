@@ -120,6 +120,7 @@ pub enum AbiStatus {
     ReleaseUnreplayedForbiddenByDefault = -131,
     NpkgV3ProofTampered = -132,
     NpkgV3ArtifactBindingMismatch = -133,
+    NpkgV3UnboundStatement = -134,
 
     // `.npkg` hosted manifest, metadata, witness & ELF64 binding errors
     NpkgPinnedSpecV1Rejected = -150,
@@ -431,6 +432,7 @@ impl AbiStatus {
             -131 => b"E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT\0",
             -132 => b"E_NPKG_V3_PROOF_TAMPERED\0",
             -133 => b"E_NPKG_V3_ARTIFACT_BINDING_MISMATCH\0",
+            -134 => b"E_NPKG_V3_UNBOUND_STATEMENT\0",
             -150 => b"E_NPKG_PINNED_SPEC_V1_REJECTED\0",
             -151 => b"E_NPKG_PINNED_SPEC_INVALID\0",
             -152 => b"E_NPKG_PINNED_SPEC_MISSING\0",
@@ -848,7 +850,9 @@ unsafe fn write_optional_out<T: Copy>(ptr: *mut T, value: T) -> Result<(), AbiSt
     }
     check_ptr_range(ptr as usize, size_of::<T>())?;
     unsafe {
-        ptr.write(value);
+        // Use unaligned write so FFI callers passing byte-backed buffers (e.g., JS Uint8Array)
+        // never trigger alignment UB.
+        ptr.write_unaligned(value);
     }
     Ok(())
 }
@@ -959,6 +963,16 @@ fn verify_npkg_v2_inner(
     } else {
         Some(NpkgCoreIsaProfile::from_wire_id(target_isa_wire_id).ok_or(AbiStatus::NpkgUnknownIsa)?)
     };
+
+    // Fail closed when neither a pinned manifest nor any cryptographic content pin is supplied
+    // (use `noble_baremetal_verify_npkg_abi` explicitly for structural-only container inspection).
+    if manifest_bytes.is_none()
+        && expected_spec_id.is_none()
+        && expected_exec_text_blake3.is_none()
+        && expected_artifact_blake3.is_none()
+    {
+        return Err(AbiStatus::InvalidArg);
+    }
 
     let view = verify_npkg_structural_bytes(npkg_bytes)
         .map_err(|e| AbiStatus::from_npkg_core_kind(e.kind))?;
@@ -1115,6 +1129,100 @@ fn cached_base_checkpoint(base_ndjson: &[u8]) -> Result<Arc<BaseEnvCheckpoint>, 
 }
 
 #[cfg(feature = "std")]
+enum WitnessNld1Commitment {
+    None,
+    Nld1WireBlake3([u8; 32]),
+    DeltaPayloadBlake3([u8; 32]),
+    Invalid,
+}
+
+#[cfg(feature = "std")]
+fn decode_hex_32(raw: &str) -> Option<[u8; 32]> {
+    if raw.len() != 64 {
+        return None;
+    }
+    let bytes = raw.as_bytes();
+    let mut out = [0u8; 32];
+    for idx in 0..32 {
+        let hi = match bytes[idx * 2] {
+            b'0'..=b'9' => bytes[idx * 2] - b'0',
+            b'a'..=b'f' => bytes[idx * 2] - b'a' + 10,
+            b'A'..=b'F' => bytes[idx * 2] - b'A' + 10,
+            _ => return None,
+        };
+        let lo = match bytes[idx * 2 + 1] {
+            b'0'..=b'9' => bytes[idx * 2 + 1] - b'0',
+            b'a'..=b'f' => bytes[idx * 2 + 1] - b'a' + 10,
+            b'A'..=b'F' => bytes[idx * 2 + 1] - b'A' + 10,
+            _ => return None,
+        };
+        out[idx] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+#[cfg(feature = "std")]
+fn find_json_string_field<'a>(bytes: &'a [u8], quoted_key: &[u8]) -> Option<Option<&'a str>> {
+    let mut pos = 0usize;
+    while pos + quoted_key.len() <= bytes.len() {
+        if &bytes[pos..pos + quoted_key.len()] == quoted_key {
+            let mut cur = pos + quoted_key.len();
+            while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                cur += 1;
+            }
+            if cur < bytes.len() && bytes[cur] == b':' {
+                cur += 1;
+                while cur < bytes.len() && bytes[cur].is_ascii_whitespace() {
+                    cur += 1;
+                }
+                if cur >= bytes.len() || bytes[cur] != b'"' {
+                    return Some(None);
+                }
+                cur += 1;
+                let start = cur;
+                while cur < bytes.len() && bytes[cur] != b'"' {
+                    if bytes[cur] == b'\\' {
+                        return Some(None);
+                    }
+                    cur += 1;
+                }
+                if cur >= bytes.len() {
+                    return Some(None);
+                }
+                return Some(core::str::from_utf8(&bytes[start..cur]).ok());
+            }
+        }
+        pos += 1;
+    }
+    None
+}
+
+#[cfg(feature = "std")]
+fn extract_witness_nld1_commitment(witness_slice: &[u8]) -> WitnessNld1Commitment {
+    if witness_slice.is_empty() {
+        return WitnessNld1Commitment::None;
+    }
+    if witness_slice.len() == 32 {
+        let mut digest = [0u8; 32];
+        digest.copy_from_slice(witness_slice);
+        return WitnessNld1Commitment::Nld1WireBlake3(digest);
+    }
+    if let Some(opt_str) = find_json_string_field(witness_slice, b"\"nld1_blake3\"") {
+        let Some(digest) = opt_str.and_then(decode_hex_32) else {
+            return WitnessNld1Commitment::Invalid;
+        };
+        return WitnessNld1Commitment::Nld1WireBlake3(digest);
+    }
+    if let Some(opt_str) = find_json_string_field(witness_slice, b"\"delta_payload_blake3\"") {
+        let Some(digest) = opt_str.and_then(decode_hex_32) else {
+            return WitnessNld1Commitment::Invalid;
+        };
+        return WitnessNld1Commitment::DeltaPayloadBlake3(digest);
+    }
+    WitnessNld1Commitment::None
+}
+
+#[cfg(feature = "std")]
 fn verify_npkg_nld1_inner(
     npkg_bytes: &[u8],
     base_ndjson: &[u8],
@@ -1174,6 +1282,33 @@ fn verify_npkg_nld1_inner(
         if !ct_root_eq(&report.delta_payload_blake3(), &exp_delta) {
             return Err(AbiStatus::Nld1DeltaPinMismatch);
         }
+    }
+
+    // 4. Cryptographically bind `nld1_bytes` to `npkg_bytes` so an unrelated trivial `NLD1`
+    //    can NEVER pair with an arbitrary `.npkg`: require EITHER an authenticated `.npkg`
+    //    witness-section commitment (`nld1_blake3` / `delta_payload_blake3`) matching this
+    //    exact `NLD1` OR caller-supplied pins binding BOTH the `.npkg` AND `NLD1` delta!
+    let nld1_wire_blake3 = *blake3::hash(nld1_bytes).as_bytes();
+    let witness_bound = match extract_witness_nld1_commitment(view.witness_slice()) {
+        WitnessNld1Commitment::Nld1WireBlake3(expected) => {
+            if !ct_root_eq(&nld1_wire_blake3, &expected) {
+                return Err(AbiStatus::Nld1DeltaPinMismatch);
+            }
+            true
+        }
+        WitnessNld1Commitment::DeltaPayloadBlake3(expected) => {
+            if !ct_root_eq(&report.delta_payload_blake3(), &expected) {
+                return Err(AbiStatus::Nld1DeltaPinMismatch);
+            }
+            true
+        }
+        WitnessNld1Commitment::Invalid => return Err(AbiStatus::Nld1DeltaPinMismatch),
+        WitnessNld1Commitment::None => false,
+    };
+    let caller_pinned_both = expected_delta_payload_blake3.is_some()
+        && (expected_spec_id.is_some() || expected_exec_text_blake3.is_some());
+    if !witness_bound && !caller_pinned_both {
+        return Err(AbiStatus::Nld1DeltaPinMismatch);
     }
 
     let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
@@ -1271,6 +1406,7 @@ fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind
         NpkgV3ErrorKind::UnverifiedForbidden => AbiStatus::NpkgV3UnverifiedForbidden,
         NpkgV3ErrorKind::ProofTampered => AbiStatus::NpkgV3ProofTampered,
         NpkgV3ErrorKind::ArtifactBindingMismatch => AbiStatus::NpkgV3ArtifactBindingMismatch,
+        NpkgV3ErrorKind::UnboundStatement => AbiStatus::NpkgV3UnboundStatement,
         NpkgV3ErrorKind::SpecIdMismatch => AbiStatus::NpkgSpecIdMismatch,
         NpkgV3ErrorKind::ReplayFailed => AbiStatus::Nld1KernelRejected,
         NpkgV3ErrorKind::LmsSignatureInvalid => AbiStatus::NpkgLmsSignatureInvalid,
@@ -1282,8 +1418,18 @@ fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind
     }
 }
 
+#[cfg(feature = "std")]
+enum ParsedV3PqcAuth {
+    Lms(noble_verify_core::LmsPublicKey, noble_verify_core::LmsSignature),
+    Hss(
+        noble_verify_core::pqc_lms::HssPublicKey,
+        noble_verify_core::pqc_lms::HssSignature,
+    ),
+}
+
 /// Production `.npkg` v3 C-ABI verifier with UNCONDITIONAL `#![no_std]` `NoStdLeanKernel`
 /// CIC replay of 100% of embedded `NLD1` proof deltas before `mprotect(RX)` (`r[NPKGV3-LOADER-01]`).
+/// Supports both 1-level LMS (56B pubkey) and 2-level HSS (60B pubkey).
 #[cfg(feature = "std")]
 #[no_mangle]
 pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
@@ -1322,38 +1468,65 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
                 AbiStatus::Nld1TooLarge,
             )
         }?;
+        // Reject legacy v1/v2 containers first so callers consistently receive
+        // `E_NPKG_LEGACY_UNREPLAYED_RETIRED`.
+        noble_verify_core::npkg_v3_core::reject_legacy_v1_v2_container(npkg_bytes)
+            .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
+
         let exp_spec = unsafe { borrow_optional_pin32(expected_spec_id_32) }?;
         let exp_exec = unsafe { borrow_optional_pin32(expected_exec_text_blake3_32) }?;
 
-        let checkpoint = cached_base_checkpoint(base_ndjson)?;
         let custody = if require_prod_key_custody != 0 {
             noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease
         } else {
             noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::DevTestOnly
         };
 
-        let parsed_lms = if !lms_pubkey_ptr.is_null() || !lms_sig_ptr.is_null() {
+        let parsed_pqc = if !lms_pubkey_ptr.is_null() || !lms_sig_ptr.is_null() {
             let pk_bytes = unsafe {
                 borrow_required_bytes(lms_pubkey_ptr, lms_pubkey_len, 256, AbiStatus::InvalidArg)
             }?;
             let sig_bytes = unsafe {
-                borrow_required_bytes(lms_sig_ptr, lms_sig_len, 8192, AbiStatus::InvalidArg)
+                borrow_required_bytes(lms_sig_ptr, lms_sig_len, 16_384, AbiStatus::InvalidArg)
             }?;
-            let pk = noble_verify_core::LmsPublicKey::from_bytes(pk_bytes)
-                .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-            let sig = noble_verify_core::LmsSignature::from_bytes(sig_bytes)
-                .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
-            Some((pk, sig))
+            if pk_bytes.len() == noble_verify_core::pqc_lms::HSS_PUBKEY_BYTES {
+                let pk = noble_verify_core::pqc_lms::HssPublicKey::from_bytes(pk_bytes)
+                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                let sig = noble_verify_core::pqc_lms::HssSignature::from_bytes(sig_bytes)
+                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                Some(ParsedV3PqcAuth::Hss(pk, sig))
+            } else {
+                let pk = noble_verify_core::LmsPublicKey::from_bytes(pk_bytes)
+                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                let sig = noble_verify_core::LmsSignature::from_bytes(sig_bytes)
+                    .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+                Some(ParsedV3PqcAuth::Lms(pk, sig))
+            }
         } else {
             None
         };
 
-        let auth = match parsed_lms.as_ref() {
-            Some((pk, sig)) => noble_verify_core::npkg_v3_core::NpkgV3Auth::PinnedLmsSignatureV3 {
-                pubkey: pk,
-                signature: sig,
-                custody,
-            },
+        if parsed_pqc.is_none() && exp_spec.is_none() && exp_exec.is_none() {
+            return Err(AbiStatus::InvalidArg);
+        }
+
+        let checkpoint = cached_base_checkpoint(base_ndjson)?;
+
+        let auth = match parsed_pqc.as_ref() {
+            Some(ParsedV3PqcAuth::Lms(pk, sig)) => {
+                noble_verify_core::npkg_v3_core::NpkgV3Auth::PinnedLmsSignatureV3 {
+                    pubkey: pk,
+                    signature: sig,
+                    custody,
+                }
+            }
+            Some(ParsedV3PqcAuth::Hss(pk, sig)) => {
+                noble_verify_core::npkg_v3_core::NpkgV3Auth::PinnedHssSignatureV3 {
+                    pubkey: pk,
+                    signature: sig,
+                    custody,
+                }
+            }
             None => noble_verify_core::npkg_v3_core::NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: exp_spec,
                 expected_exec_text_blake3: exp_exec,
@@ -1401,7 +1574,8 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
             total_steps = total_steps.saturating_add(rep.steps_used());
         }
         let summary = NobleNpkgNld1VerifyOut {
-            admitted: 1u32,
+            // Strictly tied to `view.admitted()` (0 when `expected_statements` is None).
+            admitted: u32::from(view.admitted()),
             npkg_version: s.version(),
             npkg_flags: s.flags(),
             sym_count: u32::try_from(view.replayed_symbol_count())
@@ -1595,9 +1769,20 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
         if slot_count > NSTO_MAX_BASE_SLOTS {
             return Err(AbiStatus::NstoBaseTableFull);
         }
-        let slots: &[NobleBaseTableSlotDesc] = if slot_count == 0 {
-            &[]
-        } else {
+        // Copy slots into a properly aligned stack buffer via `read_unaligned` so callers
+        // passing byte-aligned buffers never trigger alignment UB.
+        let mut slot_buf = [NobleBaseTableSlotDesc {
+            dep_idx: 0,
+            entry_count: 0,
+            isa_wire_id: 0,
+            reserved: 0,
+            base_addr: 0,
+            code_len: 0,
+            generation: 0,
+            artifact_blake3: [0u8; 32],
+            code_blake3: [0u8; 32],
+        }; NSTO_MAX_BASE_SLOTS];
+        if slot_count > 0 {
             if slots_ptr.is_null() {
                 return Err(AbiStatus::NullArg);
             }
@@ -1605,8 +1790,11 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
                 .checked_mul(size_of::<NobleBaseTableSlotDesc>())
                 .ok_or(AbiStatus::LenOverflow)?;
             check_ptr_range(slots_ptr as usize, total_bytes)?;
-            unsafe { slice::from_raw_parts(slots_ptr, slot_count) }
-        };
+            for (idx, dst) in slot_buf.iter_mut().take(slot_count).enumerate() {
+                *dst = unsafe { slots_ptr.add(idx).read_unaligned() };
+            }
+        }
+        let slots = &slot_buf[..slot_count];
 
         // Fixed stack-only array (zero heap allocation!) for Verus `validate_base_table_disjoint_wx`.
         let mut regions = [NstoBaseRegion {

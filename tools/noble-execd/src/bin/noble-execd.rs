@@ -2,7 +2,7 @@
 //! `noble-execd` — Persistent Unix-socket `.npkg` verification & content-addressed cache daemon.
 
 const MAX_PUBKEY_JSON_BYTES: u64 = 64 * 1024;
-const DEFAULT_SOCKET_MODE: u32 = 0o660;
+const DEFAULT_SOCKET_MODE: u32 = 0o600;
 
 struct CliOptions {
     socket_path: std::path::PathBuf,
@@ -129,7 +129,7 @@ fn parse_cli(args: &[String]) -> Result<CliOptions, noble_execd::error::Failure>
 }
 
 fn load_pubkey(opts: &CliOptions) -> Result<noble_pcc::pqc_lms::LmsPublicKey, noble_execd::error::Failure> {
-    match (&opts.pubkey_json, &opts.pubkey_hex) {
+    let pk = match (&opts.pubkey_json, &opts.pubkey_hex) {
         (Some(_), Some(_)) => Err(noble_execd::error::Failure::new(
             noble_execd::error::E_USAGE,
             "provide exactly one of --pubkey-json or --pubkey-hex, not both",
@@ -150,7 +150,9 @@ fn load_pubkey(opts: &CliOptions) -> Result<noble_pcc::pqc_lms::LmsPublicKey, no
         }
         (None, Some(hex)) => noble_witness_check::parse_lms_pubkey_hex(hex)
             .map_err(|e| noble_execd::error::Failure::from_witness(&e)),
-    }
+    }?;
+    noble_execd::admit::reject_dev_ci_pubkey(&pk)?;
+    Ok(pk)
 }
 
 fn print_usage() {

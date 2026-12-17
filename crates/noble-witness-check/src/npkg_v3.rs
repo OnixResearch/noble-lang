@@ -20,31 +20,34 @@ use noble_verify_core::lean_kernel_nostd::{
     checkpoint_base_env, BaseCheckpointRoots, BaseEnvCheckpoint, DeltaVerifyPolicy,
     KernelCheckLimits,
 };
-use noble_verify_core::npkg_core::{NpkgCoreIsaProfile, NPKG_MAX_FILE_BYTES};
+use noble_verify_core::npkg_core::{
+    NpkgAuthVerdict, NpkgCoreIsaProfile, NpkgFatLayoutMode, NPKG_MAX_FILE_BYTES,
+};
 use noble_verify_core::npkg_v3_core::{
     enforce_default_spec_verified_mode, is_dev_ci_lms_pubkey_bytes, reject_legacy_v1_v2_container,
-    verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3Error, NpkgV3ReplayPolicy,
-    NpkgV3SpecVerifiedView, ReleaseAdmissionMode, ReleaseKeyCustodyProfile,
+    verify_npkg_v3_and_replay_nld1, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3Error,
+    NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView, ReleaseAdmissionMode, ReleaseKeyCustodyProfile,
     DEV_CI_LMS_PUBKEY_BLAKE3, DEV_CI_LMS_PUBKEY_BLAKE3_HEX, E_NPKG_LEGACY_UNREPLAYED_RETIRED,
-    E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
-    E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
+    E_NPKG_V3_MISSING_EMBEDDED_NLD1, E_NPKG_V3_REPLAY_FAILED, E_NPKG_V3_UNBOUND_STATEMENT,
+    E_RELEASE_DEV_KEY_FORBIDDEN, E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::NoStdLeanKernel;
 use noble_verify_core::pqc_lms::{HssPublicKey, HssSignature, LmsPublicKey, LmsSignature};
-use noble_verify_core::MAX_DELTA_WIRE_BYTES;
+use noble_verify_core::{OptionBNoStdExprAst, MAX_DELTA_WIRE_BYTES};
 use noble_pcc_elf_core::npkg_header_core::NPKG_MAGIC_V3;
 use serde::Serialize;
 
 use crate::npkg::{
-    mint_v3_spec_verified_witness, verify_npkg_bytes_with_policy_for_isa, NpkgAuthPolicy,
-    NpkgReplayPolicy, NpkgVerifyPolicyRequest, VerifiedNpkgSymbol, VerifiedNpkgWitness,
-    NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC, NPKG_AUTH_MODE_LMS_PUBKEY,
-    NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
+    mint_v3_replayed_witness, verify_npkg_bytes_with_policy_for_isa, verify_v3_pinned_spec_policy,
+    NpkgAuthPolicy, NpkgReplayPolicy, NpkgVerifyPolicyRequest, V3ReplayedWitnessArgs,
+    VerifiedNpkgSymbol, VerifiedNpkgWitness, NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC,
+    NPKG_AUTH_MODE_LMS_PUBKEY, NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
 };
-use crate::{werr, WitnessCheckError};
+use crate::{parse_strict_json, werr, WitnessCheckError};
 
 pub const NPKG_V3_WITNESS_SCHEMA: &str = "noble-witness-check-npkg-v3/v1";
 pub const NPKG_SPEC_VERIFIED_STATUS: &str = "spec_verified";
+pub const NPKG_REPLAYED_UNBOUND_STATUS: &str = "replayed_unbound_unadmitted";
 pub const MAX_BASE_NDJSON_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Sealed per-symbol `spec_verified` replay summary inside [`VerifiedNpkgV3Witness`]
@@ -82,6 +85,7 @@ impl VerifiedNpkgV3SymbolProof {
 pub struct VerifiedNpkgV3Witness {
     schema: &'static str,
     status: &'static str,
+    statement_bound: bool,
     admitted: bool,
     verified: bool,
     spec_verified: bool,
@@ -105,6 +109,7 @@ pub struct VerifiedNpkgV3Witness {
 impl VerifiedNpkgV3Witness {
     pub const fn schema(&self) -> &'static str { self.schema }
     pub const fn status(&self) -> &'static str { self.status }
+    pub const fn statement_bound(&self) -> bool { self.statement_bound }
     pub const fn admitted(&self) -> bool { self.admitted }
     pub const fn verified(&self) -> bool { self.verified }
     pub const fn spec_verified(&self) -> bool { self.spec_verified }
@@ -193,14 +198,24 @@ pub fn verify_npkg_v3_with_nostd_replay(
         });
     }
 
+    let statement_bound = view.statement_bound();
+    let admitted = view.admitted();
+    let spec_verified = view.spec_verified();
+    let status = if statement_bound {
+        NPKG_SPEC_VERIFIED_STATUS
+    } else {
+        NPKG_REPLAYED_UNBOUND_STATUS
+    };
+
     Ok(VerifiedNpkgV3Witness {
         schema: NPKG_V3_WITNESS_SCHEMA,
-        status: NPKG_SPEC_VERIFIED_STATUS,
-        admitted: true,
-        verified: true,
-        spec_verified: true,
+        status,
+        statement_bound,
+        admitted,
+        verified: admitted,
+        spec_verified,
         live_replayed: true,
-        independent_kernel_verified: true,
+        independent_kernel_verified: view.independent_kernel_verified(),
         npkg_blake3,
         header_blake3: encode_hex(s.header_blake3()),
         proof_table_blake3: encode_hex(s.proof_table_blake3()),
@@ -211,7 +226,7 @@ pub fn verify_npkg_v3_with_nostd_replay(
         exec_text_blake3: encode_hex(s.exec_text_blake3()),
         exported_symbol_count: s.symbols().len(),
         replayed_symbol_count: symbol_proofs.len(),
-        verified_symbol_count: symbol_proofs.len(),
+        verified_symbol_count: if statement_bound { symbol_proofs.len() } else { 0 },
         base_closure_blake3: encode_hex(&replay_policy.base_checkpoint.closure_blake3()),
         symbol_proofs,
     })
@@ -221,6 +236,56 @@ pub fn verify_npkg_v3_with_nostd_replay(
 pub fn convert_pcc_pubkey_to_core(pk: &PccLmsPublicKey) -> Result<LmsPublicKey, WitnessCheckError> {
     LmsPublicKey::from_bytes(&pk.to_bytes())
         .map_err(|e| werr("E_WITNESS_INVALID_PUBKEY", format!("LMS pubkey conversion failed: {e}")))
+}
+
+/// Verifies a `.npkg` v3 container with a 2-level HSS key + statement-bound `NoStdLeanKernel` replay.
+pub fn verify_npkg_v3_with_hss_bound(
+    npkg_bytes: &[u8],
+    pubkey: &HssPublicKey,
+    signature: &HssSignature,
+    custody: ReleaseKeyCustodyProfile,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
+    verify_npkg_v3_with_nostd_replay(
+        npkg_bytes,
+        &NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        },
+        &NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(expected_statements),
+            limits: KernelCheckLimits::default_nostd(),
+        },
+    )
+}
+
+/// Verifies a `.npkg` v3 container with a 1-level LMS key + statement-bound `NoStdLeanKernel` replay.
+pub fn verify_npkg_v3_with_lms_bound(
+    npkg_bytes: &[u8],
+    pubkey: &LmsPublicKey,
+    signature: &LmsSignature,
+    custody: ReleaseKeyCustodyProfile,
+    base_checkpoint: &BaseEnvCheckpoint,
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+) -> Result<VerifiedNpkgV3Witness, WitnessCheckError> {
+    verify_npkg_v3_with_nostd_replay(
+        npkg_bytes,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        },
+        &NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(expected_statements),
+            limits: KernelCheckLimits::default_nostd(),
+        },
+    )
 }
 
 /// Verifies a `.npkg` v3 container with an LMS or HSS key + unconditional `NoStdLeanKernel` replay.
@@ -298,6 +363,33 @@ fn load_base_checkpoint(path: &str) -> Result<BaseEnvCheckpoint, WitnessCheckErr
     .map_err(|e| werr(E_NPKG_V3_REPLAY_FAILED, format!("invalid base-ndjson checkpoint: {e}")))
 }
 
+/// Strictly validates a single filesystem path component derived from untrusted container
+/// metadata (`sym.name()` or `sym.isa()`): rejects empty, `.`, `..`, `/`, `\`, NUL, `..`
+/// substrings, or any byte outside `[A-Za-z0-9._-]` BEFORE joining onto `nld1_dir`.
+pub fn validate_safe_nld1_path_component(
+    component: &str,
+    label: &str,
+) -> Result<(), WitnessCheckError> {
+    if component.is_empty()
+        || component == "."
+        || component == ".."
+        || component.contains("..")
+        || component.contains('/')
+        || component.contains('\\')
+        || component.bytes().any(|b| {
+            !(b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+        })
+    {
+        return Err(werr(
+            "E_WITNESS_INVALID_PATH_COMPONENT",
+            format!(
+                "unsafe {label} `{component}` rejected before filesystem join (must match [A-Za-z0-9._-]+ with no `..`)"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Replays sidecar `<nld1_dir>/<symbol>.nld1` (or `<nld1_dir>/<isa>/<symbol>.nld1`) deltas
 /// for 100% of symbols in a verified `.npkg` witness using `#![no_std]` `NoStdLeanKernel`.
 fn replay_sidecar_nld1_dir(
@@ -315,6 +407,8 @@ fn replay_sidecar_nld1_dir(
     let limits = KernelCheckLimits::default_nostd();
     let mut replayed = 0usize;
     for sym in witness.symbols() {
+        validate_safe_nld1_path_component(sym.isa(), "symbol isa")?;
+        validate_safe_nld1_path_component(sym.name(), "symbol name")?;
         let isa_path = nld1_dir.join(sym.isa()).join(format!("{}.nld1", sym.name()));
         let flat_path = nld1_dir.join(format!("{}.nld1", sym.name()));
         let delta_path = if isa_path.is_file() {
@@ -362,6 +456,48 @@ fn replay_sidecar_nld1_dir(
     Ok(replayed)
 }
 
+fn extract_v3_lms_signature_from_approval(
+    approval_slice: &[u8],
+) -> Result<LmsSignature, WitnessCheckError> {
+    if approval_slice.is_empty() {
+        return Err(werr(
+            "E_NPKG_APPROVAL_MISSING",
+            ".npkg v3 approval section is empty; LMS signature required for --pubkey-json/--pubkey-hex auth",
+        ));
+    }
+    if let Ok(sig) = LmsSignature::from_bytes(approval_slice) {
+        return Ok(sig);
+    }
+    let raw_str = core::str::from_utf8(approval_slice).map_err(|_| {
+        werr(
+            "E_NPKG_APPROVAL_INVALID",
+            ".npkg v3 approval section is neither raw LMS signature bytes nor valid UTF-8 JSON",
+        )
+    })?;
+    let val = parse_strict_json(
+        raw_str,
+        "E_WITNESS_DUPLICATE_JSON_KEY",
+        "E_NPKG_APPROVAL_INVALID",
+        ".npkg v3 approval JSON",
+    )?;
+    let sig_hex = val
+        .get("signature_hex")
+        .or_else(|| val.get("lms_signature_hex"))
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            werr(
+                "E_NPKG_APPROVAL_INVALID",
+                ".npkg v3 approval JSON missing `signature_hex` string",
+            )
+        })?;
+    LmsSignature::from_hex(sig_hex).map_err(|e| {
+        werr(
+            "E_NPKG_APPROVAL_INVALID",
+            format!("invalid LMS signature hex in .npkg v3 approval section: {e}"),
+        )
+    })
+}
+
 /// CLI bridge called by `crates/noble-witness-check/src/npkg/cli.rs` to enforce:
 /// - `.npkg` v3 unconditional embedded `NLD1` replay (`r[NPKGV3-LOADER-01]`)
 /// - `--strict-v3` rejection of legacy v1/v2 containers (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`)
@@ -388,7 +524,8 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
         reject_legacy_v1_v2_container(req.npkg_bytes).map_err(map_v3_err)?;
     }
 
-    // Native `.npkg` v3 container: ALWAYS replay 100% of embedded NLD1 deltas unconditionally!
+    // Native `.npkg` v3 container: ALWAYS verify auth (`req.auth`) + `target_isa` +
+    // replay 100% of embedded NLD1 deltas unconditionally!
     if is_npkg_v3_bytes(req.npkg_bytes) {
         let base_path = opts.base_ndjson_path.as_deref().ok_or_else(|| {
             werr(
@@ -397,34 +534,77 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
             )
         })?;
         let base_checkpoint = load_base_checkpoint(base_path)?;
-        let v3_witness = verify_npkg_v3_with_nostd_replay(
-            req.npkg_bytes,
-            &NpkgV3Auth::ProofReplayWithOptionalPins {
+        let s = verify_npkg_v3_structural_bytes(req.npkg_bytes).map_err(map_v3_err)?;
+        let custody = if opts.release_mode {
+            ReleaseKeyCustodyProfile::ProductionRelease
+        } else {
+            ReleaseKeyCustodyProfile::DevTestOnly
+        };
+
+        // Exhaustively dispatch `req.auth` — NEVER drop LMS pubkey or PinnedSpecPolicy!
+        let (core_pk_and_sig, opt_pinned) = match req.auth {
+            NpkgAuthPolicy::LmsPubkey(pcc_pk) => {
+                let core_pk = convert_pcc_pubkey_to_core(pcc_pk)?;
+                let sig = extract_v3_lms_signature_from_approval(s.approval_slice())?;
+                (Some((core_pk, sig)), None)
+            }
+            NpkgAuthPolicy::PinnedSpecZeroKey(pinned) => (None, Some(pinned)),
+            NpkgAuthPolicy::LmsPubkeyAndPinnedSpec {
+                pubkey: pcc_pk,
+                pinned_specs,
+            } => {
+                let core_pk = convert_pcc_pubkey_to_core(pcc_pk)?;
+                let sig = extract_v3_lms_signature_from_approval(s.approval_slice())?;
+                (Some((core_pk, sig)), Some(pinned_specs))
+            }
+        };
+
+        let v3_auth = match core_pk_and_sig.as_ref() {
+            Some((pk, sig)) => NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+                pubkey: pk,
+                signature: sig,
+                custody,
+            },
+            None => NpkgV3Auth::ProofReplayWithOptionalPins {
                 expected_spec_id: None,
                 expected_exec_text_blake3: None,
                 expected_artifact_blake3: None,
             },
-            &NpkgV3ReplayPolicy {
-                base_checkpoint: &base_checkpoint,
-                expected_symbol_spec_ids: None,
-                expected_statements: None,
-                limits: KernelCheckLimits::default_nostd(),
-            },
-        )?;
-        let auth_mode = match req.auth {
-            NpkgAuthPolicy::LmsPubkey(_) => NPKG_AUTH_MODE_LMS_PUBKEY,
-            NpkgAuthPolicy::PinnedSpecZeroKey(_) => NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
-            NpkgAuthPolicy::LmsPubkeyAndPinnedSpec { pubkey: _, pinned_specs: _ } => {
-                NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
-            }
         };
-        let s = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(req.npkg_bytes)
+        let replay_policy = NpkgV3ReplayPolicy {
+            base_checkpoint: &base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: None,
+            limits: KernelCheckLimits::default_nostd(),
+        };
+        let view = verify_npkg_v3_and_replay_nld1(req.npkg_bytes, &v3_auth, &replay_policy)
             .map_err(map_v3_err)?;
+
+        // Enforce `target_isa` filtering & fat-container pin disambiguation.
+        if let Some(req_isa) = target_isa {
+            if NpkgCoreIsaProfile::parse_strict(req_isa).is_none() {
+                return Err(werr(
+                    "E_NPKG_UNKNOWN_ISA",
+                    format!("unknown --target-isa `{req_isa}`"),
+                ));
+            }
+        } else if opt_pinned.is_some() && s.layout() == NpkgFatLayoutMode::FatMultiIsa {
+            return Err(werr(
+                "E_NPKG_TARGET_ISA_REQUIRED",
+                "fat multi-ISA .npkg v3 with --pinned-spec-manifest requires --target-isa",
+            ));
+        }
+
         let mut syms: Vec<VerifiedNpkgSymbol> = Vec::with_capacity(s.symbols().len());
-        let mut pinned_specs_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut sym_specs_bytes: BTreeMap<String, [u8; 32]> = BTreeMap::new();
         for (sym, entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
+            if let Some(req_isa) = target_isa {
+                if sym.isa() != req_isa {
+                    continue;
+                }
+            }
             let slice_hex = encode_hex(entry.artifact_blake3());
-            pinned_specs_map.insert(sym.name().to_owned(), encode_hex(entry.spec_id()));
+            sym_specs_bytes.insert(sym.name().to_owned(), *entry.spec_id());
             syms.push(crate::npkg::mint_v3_symbol_entry(
                 sym.name().to_owned(),
                 sym.exec_offset(),
@@ -435,21 +615,65 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                 slice_hex,
             ));
         }
-        return Ok(mint_v3_spec_verified_witness(
+        if syms.is_empty() {
+            return Err(werr(
+                "E_NPKG_ISA_SLICE_NOT_FOUND",
+                format!(
+                    ".npkg v3 contains no symbols matching --target-isa `{}`",
+                    target_isa.unwrap_or("<none>")
+                ),
+            ));
+        }
+
+        let proof_table_hex = encode_hex(s.proof_table_blake3());
+        let verified_pinned_map = match opt_pinned {
+            Some(pinned) => verify_v3_pinned_spec_policy(
+                pinned,
+                s.abi_id(),
+                s.contract_id(),
+                !s.witness_slice().is_empty(),
+                &proof_table_hex,
+                &syms,
+                &sym_specs_bytes,
+            )?,
+            None => None,
+        };
+
+        // Tie `auth_mode` strictly to the cryptographically verified `view.auth_verdict()`.
+        let auth_mode = match (view.auth_verdict(), opt_pinned.is_some()) {
+            (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), false) => {
+                NPKG_AUTH_MODE_LMS_PUBKEY
+            }
+            (NpkgAuthVerdict::LmsVerified(_) | NpkgAuthVerdict::HssVerified(_), true) => {
+                NPKG_AUTH_MODE_LMS_AND_PINNED_SPEC
+            }
+            (NpkgAuthVerdict::KeylessBlake3Pin, true) => NPKG_AUTH_MODE_PINNED_SPEC_ZERO_KEY,
+            (NpkgAuthVerdict::KeylessBlake3Pin, false) => {
+                return Err(werr(
+                    "E_NPKG_AUTH_REQUIRED",
+                    ".npkg v3 CLI verification requires verified LMS/HSS signature or PinnedSpecPolicy",
+                ));
+            }
+        };
+
+        let npkg_blake3 = blake3::hash(req.npkg_bytes).to_hex().to_string();
+        return Ok(mint_v3_replayed_witness(V3ReplayedWitnessArgs {
             auth_mode,
-            v3_witness.npkg_blake3().to_owned(),
-            v3_witness.header_blake3().to_owned(),
-            v3_witness.spec_id().to_owned(),
-            v3_witness.contract_id().to_owned(),
-            v3_witness.abi_id().to_owned(),
-            v3_witness.artifact_blake3().to_owned(),
-            v3_witness.exec_text_blake3().to_owned(),
-            s.exec_text_off(),
-            s.exec_text_len(),
-            syms,
-            Some(pinned_specs_map),
-            target_isa.map(ToOwned::to_owned),
-        ));
+            statement_bound: view.statement_bound(),
+            independent_kernel_verified: view.independent_kernel_verified(),
+            npkg_blake3,
+            header_blake3: encode_hex(s.header_blake3()),
+            spec_id: encode_hex(s.spec_id()),
+            contract_id: encode_hex(s.contract_id()),
+            abi_id: encode_hex(s.abi_id()),
+            artifact_blake3: encode_hex(s.artifact_blake3()),
+            exec_text_blake3: encode_hex(s.exec_text_blake3()),
+            exec_text_off: s.exec_text_off(),
+            exec_text_len: s.exec_text_len(),
+            symbols: syms,
+            pinned_spec_ids: verified_pinned_map,
+            target_isa: target_isa.map(ToOwned::to_owned),
+        }));
     }
 
     // Legacy v1/v2 path: in --release mode, default requires live spec_verified replay!
@@ -480,21 +704,25 @@ pub(crate) fn run_verify_npkg_cli_dispatch(
                     "sidecar NLD1 replay coverage incomplete",
                 ));
             }
-            return Ok(mint_v3_spec_verified_witness(
-                base_witness.auth_mode(),
-                base_witness.npkg_blake3().to_owned(),
-                base_witness.header_blake3().to_owned(),
-                base_witness.spec_id().to_owned(),
-                base_witness.contract_id().to_owned(),
-                base_witness.abi_id().to_owned(),
-                base_witness.artifact_blake3().to_owned(),
-                base_witness.exec_text_blake3().to_owned(),
-                base_witness.exec_text_off(),
-                base_witness.exec_text_len(),
-                base_witness.symbols().to_vec(),
-                base_witness.pinned_spec_ids().cloned(),
-                base_witness.target_isa().map(ToOwned::to_owned),
-            ));
+            // Sidecar NLD1 replay without consumer-owned `expected_statements` is NOT
+            // statement-bound and NOT triple-kernel verified — never mint `admitted = true`!
+            return Ok(mint_v3_replayed_witness(V3ReplayedWitnessArgs {
+                auth_mode: base_witness.auth_mode(),
+                statement_bound: false,
+                independent_kernel_verified: false,
+                npkg_blake3: base_witness.npkg_blake3().to_owned(),
+                header_blake3: base_witness.header_blake3().to_owned(),
+                spec_id: base_witness.spec_id().to_owned(),
+                contract_id: base_witness.contract_id().to_owned(),
+                abi_id: base_witness.abi_id().to_owned(),
+                artifact_blake3: base_witness.artifact_blake3().to_owned(),
+                exec_text_blake3: base_witness.exec_text_blake3().to_owned(),
+                exec_text_off: base_witness.exec_text_off(),
+                exec_text_len: base_witness.exec_text_len(),
+                symbols: base_witness.symbols().to_vec(),
+                pinned_spec_ids: base_witness.pinned_spec_ids().cloned(),
+                target_isa: base_witness.target_isa().map(ToOwned::to_owned),
+            }));
         }
     }
 
@@ -608,5 +836,6 @@ pub const RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT_CODE: &str =
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT;
 pub const RELEASE_DEV_KEY_FORBIDDEN_CODE: &str = E_RELEASE_DEV_KEY_FORBIDDEN;
 pub const RELEASE_MISSING_NLD1_CODE: &str = E_NPKG_V3_MISSING_EMBEDDED_NLD1;
+pub const RELEASE_UNBOUND_STATEMENT_CODE: &str = E_NPKG_V3_UNBOUND_STATEMENT;
 pub const RELEASE_MAX_NPKG_BYTES: u64 = NPKG_MAX_FILE_BYTES;
 pub type ReleaseIsaProfile = NpkgCoreIsaProfile;

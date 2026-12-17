@@ -38,6 +38,7 @@ pub const MAX_BAREMETAL_CODE_BYTES: usize = 16 * 1024 * 1024;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BareMetalHotswapErrorKind {
     NpkgVerificationFailed,
+    DevKeyForbidden,
     AdmissionBindingFailed,
     ArtifactDigestMismatch,
     SpecIdMismatch,
@@ -55,6 +56,7 @@ impl BareMetalHotswapErrorKind {
     pub const fn code(self) -> &'static str {
         match self {
             Self::NpkgVerificationFailed => "E_BM_WX_NPKG_VERIFY_FAILED",
+            Self::DevKeyForbidden => noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
             Self::AdmissionBindingFailed => "E_BM_WX_ADMISSION_BINDING_FAILED",
             Self::ArtifactDigestMismatch => "E_BM_WX_ARTIFACT_DIGEST_MISMATCH",
             Self::SpecIdMismatch => "E_BM_WX_SPEC_ID_MISMATCH",
@@ -266,6 +268,31 @@ impl BareMetalAdmissionLoader {
         auth: &NpkgCoreAuth<'_>,
         capability: &AdmissionCapability,
     ) -> Result<VerifiedBareMetalCodeImage, BareMetalHotswapError> {
+        match auth {
+            NpkgCoreAuth::PinnedLmsSignature { pubkey, signature: _ }
+            | NpkgCoreAuth::PinnedLmsSignatureV2 { pubkey, signature: _ } => {
+                if noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey(pubkey) {
+                    return Err(BareMetalHotswapError::new(
+                        BareMetalHotswapErrorKind::DevKeyForbidden,
+                        "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in bare-metal loader",
+                    ));
+                }
+            }
+            NpkgCoreAuth::PinnedHssSignature { pubkey, signature: _ }
+            | NpkgCoreAuth::PinnedHssSignatureV2 { pubkey, signature: _ } => {
+                if noble_verify_core::npkg_v3_core::is_dev_ci_hss_pubkey(pubkey) {
+                    return Err(BareMetalHotswapError::new(
+                        BareMetalHotswapErrorKind::DevKeyForbidden,
+                        "CI dev HSS root public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden in bare-metal loader",
+                    ));
+                }
+            }
+            NpkgCoreAuth::KeylessBlake3Pin {
+                expected_spec_id: _,
+                expected_exec_text_blake3: _,
+                expected_artifact_blake3: _,
+            } => {}
+        }
         let view = verify_npkg_container_bytes(npkg_bytes, auth).map_err(|e| {
             BareMetalHotswapError::new(
                 BareMetalHotswapErrorKind::NpkgVerificationFailed,

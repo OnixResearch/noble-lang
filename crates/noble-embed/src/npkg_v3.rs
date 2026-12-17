@@ -18,7 +18,8 @@ use noble_verify_core::npkg_v3_core::{
     enforce_default_spec_verified_mode, verify_npkg_v3_and_replay_nld1, NpkgV3Auth, NpkgV3Error,
     NpkgV3ReplayPolicy, NpkgV3SpecVerifiedView, ReleaseAdmissionMode, ReleaseKeyCustodyProfile,
     DEV_CI_LMS_PUBKEY_BLAKE3, E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_MISSING_EMBEDDED_NLD1,
-    E_RELEASE_DEV_KEY_FORBIDDEN, E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
+    E_NPKG_V3_UNBOUND_STATEMENT, E_RELEASE_DEV_KEY_FORBIDDEN,
+    E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
 };
 use noble_verify_core::ports::{ExecMemoryPort, SealedExecRegion};
 use noble_verify_core::pqc_lms::encode_hex;
@@ -28,6 +29,7 @@ use crate::EmbedError;
 pub const EMBED_DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = DEV_CI_LMS_PUBKEY_BLAKE3;
 pub const EMBED_E_NPKG_LEGACY_UNREPLAYED_RETIRED: &str = E_NPKG_LEGACY_UNREPLAYED_RETIRED;
 pub const EMBED_E_NPKG_V3_MISSING_EMBEDDED_NLD1: &str = E_NPKG_V3_MISSING_EMBEDDED_NLD1;
+pub const EMBED_E_NPKG_V3_UNBOUND_STATEMENT: &str = E_NPKG_V3_UNBOUND_STATEMENT;
 pub const EMBED_E_RELEASE_DEV_KEY_FORBIDDEN: &str = E_RELEASE_DEV_KEY_FORBIDDEN;
 pub const EMBED_E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: &str =
     E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT;
@@ -53,13 +55,15 @@ impl EmbedReleaseAdmissionPolicy {
     }
 }
 
-/// Sealed, private-constructor `noble-embed` `.npkg` v3 `spec_verified` binding.
+/// Sealed, private-constructor `noble-embed` `.npkg` v3 replay binding.
 ///
 /// Minted SOLELY by [`verify_npkg_v3_embed_nostd`] after 100% of embedded `NLD1` proofs
-/// have been replayed by `#![no_std]` `NoStdLeanKernel`. Intentionally implements ZERO
-/// `Deserialize` and ZERO `Default`.
+/// have been replayed by `#![no_std]` `NoStdLeanKernel`. `admitted()` and `spec_verified()`
+/// are `true` ONLY when consumer-owned `expected_statements` bound 100% of exported symbols.
+/// Intentionally implements ZERO `Deserialize` and ZERO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedNpkgV3EmbedBinding {
+    statement_bound: bool,
     npkg_blake3: [u8; 32],
     spec_id: [u8; 32],
     contract_id: [u8; 32],
@@ -74,8 +78,10 @@ pub struct VerifiedNpkgV3EmbedBinding {
 }
 
 impl VerifiedNpkgV3EmbedBinding {
-    pub const fn admitted(&self) -> bool { true }
-    pub const fn spec_verified(&self) -> bool { true }
+    pub const fn statement_bound(&self) -> bool { self.statement_bound }
+    pub const fn admitted(&self) -> bool { self.statement_bound }
+    pub const fn spec_verified(&self) -> bool { self.statement_bound }
+    pub const fn independent_kernel_verified(&self) -> bool { false }
     pub const fn npkg_blake3(&self) -> &[u8; 32] { &self.npkg_blake3 }
     pub const fn spec_id(&self) -> &[u8; 32] { &self.spec_id }
     pub const fn contract_id(&self) -> &[u8; 32] { &self.contract_id }
@@ -113,6 +119,7 @@ pub fn verify_npkg_v3_embed_nostd<'a>(
         .map_err(map_v3_embed_err)?;
     let s = view.structure();
     let binding = VerifiedNpkgV3EmbedBinding {
+        statement_bound: view.statement_bound(),
         npkg_blake3: *blake3::hash(npkg_bytes).as_bytes(),
         spec_id: *s.spec_id(),
         contract_id: *s.contract_id(),
@@ -132,9 +139,10 @@ pub fn verify_npkg_v3_embed_nostd<'a>(
     Ok((binding, view))
 }
 
-/// Verifies `.npkg` v3 via UNCONDITIONAL embedded `NLD1` `NoStdLeanKernel` CIC replay FIRST,
-/// and ONLY THEN stages and seals `exec_text` RX (`mprotect(PROT_READ | PROT_EXEC)`) via
-/// `ExecMemoryPort` — guaranteeing `mprotect(RX)` is NEVER invoked on forged, tampered,
+/// Verifies `.npkg` v3 via UNCONDITIONAL embedded `NLD1` `NoStdLeanKernel` CIC replay AND
+/// consumer-owned statement binding (`expected_statements: Some(...)` covering 100% of symbols)
+/// FIRST, and ONLY THEN stages and seals `exec_text` RX (`mprotect(PROT_READ | PROT_EXEC)`) via
+/// `ExecMemoryPort` — guaranteeing `mprotect(RX)` is NEVER invoked on unbound, forged, tampered,
 /// compromised-key, dev-key, or legacy unreplayed inputs!
 pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
     mem: &mut M,
@@ -142,7 +150,19 @@ pub fn verify_npkg_v3_and_seal_rx<M: ExecMemoryPort>(
     auth: &NpkgV3Auth<'_>,
     replay_policy: &NpkgV3ReplayPolicy<'_>,
 ) -> Result<(VerifiedNpkgV3EmbedBinding, SealedExecRegion), EmbedError> {
+    if replay_policy.expected_statements.is_none() {
+        return Err(EmbedError::new(
+            E_NPKG_V3_UNBOUND_STATEMENT,
+            "refusing to seal .npkg v3 RX pages without consumer-owned expected_statements binding 100% of symbols",
+        ));
+    }
     let (binding, view) = verify_npkg_v3_embed_nostd(npkg_bytes, auth, replay_policy)?;
+    if !binding.admitted() || !view.statement_bound() {
+        return Err(EmbedError::new(
+            E_NPKG_V3_UNBOUND_STATEMENT,
+            "refusing to seal .npkg v3 RX pages: statement binding not established",
+        ));
+    }
     let exec_bytes = view.structure().exec_text_slice();
     let region = mem
         .alloc_rw_pages(exec_bytes.len())
@@ -241,10 +261,38 @@ mod tests {
         })
         .expect("valid v3");
 
-        let policy = NpkgV3ReplayPolicy {
+        let expected_stmt_ast = noble_verify_core::option_b_dag::OptionBNoStdExprAst::ForallE {
+            ty: alloc::boxed::Box::new(noble_verify_core::option_b_dag::OptionBNoStdExprAst::Sort(0)),
+            body: alloc::boxed::Box::new(
+                noble_verify_core::option_b_dag::OptionBNoStdExprAst::ForallE {
+                    ty: alloc::boxed::Box::new(
+                        noble_verify_core::option_b_dag::OptionBNoStdExprAst::BVar(0),
+                    ),
+                    body: alloc::boxed::Box::new(
+                        noble_verify_core::option_b_dag::OptionBNoStdExprAst::BVar(1),
+                    ),
+                },
+            ),
+        };
+        let mut expected_stmts = alloc::collections::BTreeMap::new();
+        expected_stmts.insert(
+            (
+                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
+                "noble_embed_v3_fn".to_string(),
+            ),
+            expected_stmt_ast,
+        );
+
+        let unbound_policy = NpkgV3ReplayPolicy {
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,
+            limits: KernelCheckLimits::default_nostd(),
+        };
+        let policy = NpkgV3ReplayPolicy {
+            base_checkpoint: &checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(&expected_stmts),
             limits: KernelCheckLimits::default_nostd(),
         };
         let auth = NpkgV3Auth::ProofReplayWithOptionalPins {
@@ -253,11 +301,29 @@ mod tests {
             expected_artifact_blake3: None,
         };
 
-        // Positive: seals RX cleanly AFTER replay passes.
+        // Negative (P0-1): unbound replay (`expected_statements: None`) MUST NEVER seal RX or mark admitted!
+        let (unbound_binding, unbound_view) =
+            verify_npkg_v3_embed_nostd(&valid_v3, &auth, &unbound_policy)
+                .expect("unbound inspection returns unadmitted binding");
+        assert!(!unbound_binding.statement_bound());
+        assert!(!unbound_binding.admitted());
+        assert!(!unbound_binding.spec_verified());
+        assert!(!unbound_view.admitted());
+        let mut unbound_port = SimulatedWxMemoryPort::new(64 * 1024);
+        let unbound_err =
+            verify_npkg_v3_and_seal_rx(&mut unbound_port, &valid_v3, &auth, &unbound_policy)
+                .expect_err("unbound replay must NEVER seal RX pages");
+        assert_eq!(unbound_err.code, EMBED_E_NPKG_V3_UNBOUND_STATEMENT);
+        assert_eq!(unbound_port.allocated_bytes(), 0);
+
+        // Positive: seals RX cleanly AFTER statement-bound replay passes.
         let mut port = SimulatedWxMemoryPort::new(64 * 1024);
         let (binding, sealed) =
             verify_npkg_v3_and_seal_rx(&mut port, &valid_v3, &auth, &policy).expect("seal RX");
+        assert!(binding.statement_bound());
         assert!(binding.admitted());
+        assert!(binding.spec_verified());
+        assert!(!binding.independent_kernel_verified());
         assert_eq!(binding.replayed_symbol_count(), 1);
         assert!(port.allocated_bytes() > 0);
         assert_eq!(port.region_state(sealed.region_id()).unwrap(), WxPageState::RxClean);

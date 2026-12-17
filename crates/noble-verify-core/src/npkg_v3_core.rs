@@ -28,8 +28,10 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::elf64_loader::{
-    parse_elf64_header_for_isa, read_u32_le, read_u64_le, validate_isa_code_slice, TargetIsa,
-    ELF_MAGIC,
+    parse_elf64_header_for_isa, read_u32_le, read_u64_le, validate_dynamic_carrier_header_and_pt_loads,
+    validate_isa_code_slice, validate_isa_entry_point, validate_pt_load_geometry, PtLoadEntry,
+    TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, ET_DYN, ET_EXEC, PF_W, PF_X, PT_GNU_STACK, PT_INTERP,
+    PT_LOAD, PT_TLS,
 };
 use noble_pcc_elf_core::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
@@ -89,6 +91,7 @@ pub const E_NPKG_V3_PROOF_TAMPERED: &str = "E_NPKG_V3_PROOF_TAMPERED";
 pub const E_NPKG_V3_ARTIFACT_BINDING_MISMATCH: &str = "E_NPKG_V3_ARTIFACT_BINDING_MISMATCH";
 pub const E_NPKG_V3_SPEC_ID_MISMATCH: &str = "E_NPKG_V3_SPEC_ID_MISMATCH";
 pub const E_NPKG_V3_REPLAY_FAILED: &str = "E_NPKG_V3_REPLAY_FAILED";
+pub const E_NPKG_V3_UNBOUND_STATEMENT: &str = "E_NPKG_V3_UNBOUND_STATEMENT";
 pub const E_NPKG_V3_LMS_SIGNATURE_INVALID: &str = "E_NPKG_V3_LMS_SIGNATURE_INVALID";
 pub const E_NPKG_V3_STRUCTURAL_INVALID: &str = "E_NPKG_V3_STRUCTURAL_INVALID";
 pub const E_RELEASE_DEV_KEY_FORBIDDEN: &str = "E_RELEASE_DEV_KEY_FORBIDDEN";
@@ -105,6 +108,7 @@ pub enum NpkgV3ErrorKind {
     ArtifactBindingMismatch,
     SpecIdMismatch,
     ReplayFailed,
+    UnboundStatement,
     LmsSignatureInvalid,
     DevKeyForbidden,
     UnreplayedForbiddenByDefault,
@@ -121,6 +125,7 @@ impl NpkgV3ErrorKind {
             Self::ArtifactBindingMismatch => E_NPKG_V3_ARTIFACT_BINDING_MISMATCH,
             Self::SpecIdMismatch => E_NPKG_V3_SPEC_ID_MISMATCH,
             Self::ReplayFailed => E_NPKG_V3_REPLAY_FAILED,
+            Self::UnboundStatement => E_NPKG_V3_UNBOUND_STATEMENT,
             Self::LmsSignatureInvalid => E_NPKG_V3_LMS_SIGNATURE_INVALID,
             Self::DevKeyForbidden => E_RELEASE_DEV_KEY_FORBIDDEN,
             Self::UnreplayedForbiddenByDefault => E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT,
@@ -344,6 +349,14 @@ pub enum NpkgV3Auth<'a> {
         signature: &'a LmsSignature,
         custody: ReleaseKeyCustodyProfile,
     },
+    /// Publisher identity via SP 800-208 1-level LMS signature embedded inside the container's
+    /// `approval` section (`approval_blake3 = blake3("")` to avoid circular hashing) + dev-key
+    /// custody firewall + UNCONDITIONAL embedded `NLD1` CIC replay.
+    PinnedEmbeddedLmsSignatureV3 {
+        pubkey: &'a LmsPublicKey,
+        signature: &'a LmsSignature,
+        custody: ReleaseKeyCustodyProfile,
+    },
     /// Publisher identity via SP 800-208 2-level HSS (`"noble-lms-npkg/v3"`) + dev-key custody
     /// firewall + UNCONDITIONAL embedded `NLD1` CIC replay.
     PinnedHssSignatureV3 {
@@ -483,6 +496,14 @@ impl<'a> NpkgV3StructuralView<'a> {
     pub fn canonical_lms_signing_message_v3(&self) -> Vec<u8> {
         canonical_npkg_lms_signing_message_v3(&self.lms_signing_inputs_v3())
     }
+
+    /// Canonical v3 signing message for signatures embedded inside the container's `approval`
+    /// section (sets `approval_blake3 = blake3(b"")`, matching the unsigned container message).
+    pub fn canonical_embedded_lms_signing_message_v3(&self) -> Vec<u8> {
+        let mut inputs = self.lms_signing_inputs_v3();
+        inputs.approval_blake3 = *blake3::hash(b"").as_bytes();
+        canonical_npkg_lms_signing_message_v3(&inputs)
+    }
 }
 
 /// Consumer-supplied policy for unconditional `#![no_std]` `NoStdLeanKernel` replay of `.npkg` v3.
@@ -520,11 +541,17 @@ impl NpkgV3ReplayedSymbolReceipt {
     pub const fn kernel_report(&self) -> &BinaryDeltaKernelReport { &self.kernel_report }
 }
 
-/// Sealed, private-constructor `.npkg` v3 `spec_verified` admission witness minted SOLELY by
+/// Sealed, private-constructor `.npkg` v3 replay witness minted SOLELY by
 /// [`verify_npkg_v3_and_replay_nld1`] AFTER:
-/// 1. Verus-verified `.npkg` v3 header, section disjointness, zero gaps, and 1-to-1 proof bijection;
+/// 1. Verus-verified `.npkg` v3 header, section disjointness, zero gaps, RX padding-only gap
+///    coverage, ELF64 W^X/`e_machine` validation, and 1-to-1 proof bijection;
 /// 2. Publisher authentication (keyless pin or LMS/HSS with production dev-key firewall); AND
 /// 3. UNCONDITIONAL `#![no_std]` `NoStdLeanKernel` CIC replay of 100% of embedded `NLD1` proof deltas.
+///
+/// Statement Binding Invariant (`P0-1`): `admitted()` and `spec_verified()` are `true` ONLY when
+/// `statement_bound == true` (consumer supplied `expected_statements: Some(...)` covering 100% of
+/// exported symbols and every replayed `NLD1` monomorphic theorem matched the consumer-owned AST).
+/// Single-kernel in-process `NoStdLeanKernel` replay NEVER sets `independent_kernel_verified() == true`.
 ///
 /// Intentionally has ZERO `Deserialize` and ZERO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -532,14 +559,18 @@ pub struct NpkgV3SpecVerifiedView<'a> {
     structure: NpkgV3StructuralView<'a>,
     auth_verdict: NpkgAuthVerdict,
     replayed_symbols: Vec<NpkgV3ReplayedSymbolReceipt>,
+    statement_bound: bool,
 }
 
 impl<'a> NpkgV3SpecVerifiedView<'a> {
     pub const fn structure(&self) -> &NpkgV3StructuralView<'a> { &self.structure }
     pub const fn auth_verdict(&self) -> &NpkgAuthVerdict { &self.auth_verdict }
     pub fn replayed_symbols(&self) -> &[NpkgV3ReplayedSymbolReceipt] { &self.replayed_symbols }
-    pub const fn admitted(&self) -> bool { true }
-    pub const fn spec_verified(&self) -> bool { true }
+    pub const fn statement_bound(&self) -> bool { self.statement_bound }
+    pub const fn admitted(&self) -> bool { self.statement_bound }
+    pub const fn spec_verified(&self) -> bool { self.statement_bound }
+    pub const fn live_replayed(&self) -> bool { true }
+    pub const fn independent_kernel_verified(&self) -> bool { false }
     pub fn replayed_symbol_count(&self) -> usize { self.replayed_symbols.len() }
 }
 
@@ -1023,19 +1054,39 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
         })?;
         let isa_raw = decode_nul_padded(&entry[80..80 + NPKG_SYM_ISA_MAX], "sym.isa")?;
         let profile = resolve_symbol_isa_profile(&isa_raw)?;
-        if profile == NpkgCoreIsaProfile::Riscv64 {
-            validate_isa_code_slice(
-                TargetIsa::Riscv64,
-                u64::from(offset),
-                u64::from(size),
-                exec_text_len,
-            )
-            .map_err(|_| {
-                NpkgV3Error::new(
-                    NpkgV3ErrorKind::StructuralInvalid,
-                    format!("riscv64 symbol `{name}` not 4-byte aligned"),
+        match profile {
+            NpkgCoreIsaProfile::Riscv64 => {
+                validate_isa_code_slice(
+                    TargetIsa::Riscv64,
+                    u64::from(offset),
+                    u64::from(size),
+                    exec_text_len,
                 )
-            })?;
+                .map_err(|_| {
+                    NpkgV3Error::new(
+                        NpkgV3ErrorKind::StructuralInvalid,
+                        format!("riscv64 symbol `{name}` not 4-byte aligned"),
+                    )
+                })?;
+            }
+            NpkgCoreIsaProfile::Aarch64Neon => {
+                validate_isa_code_slice(
+                    TargetIsa::Aarch64,
+                    u64::from(offset),
+                    u64::from(size),
+                    exec_text_len,
+                )
+                .map_err(|_| {
+                    NpkgV3Error::new(
+                        NpkgV3ErrorKind::StructuralInvalid,
+                        format!("aarch64 symbol `{name}` not 4-byte aligned"),
+                    )
+                })?;
+            }
+            NpkgCoreIsaProfile::X86_64Baseline
+            | NpkgCoreIsaProfile::X86_64Avx2
+            | NpkgCoreIsaProfile::X86_64Avx512Vl
+            | NpkgCoreIsaProfile::Wasm32 => {}
         }
         match layout {
             NpkgFatLayoutMode::FatMultiIsa => {
@@ -1053,6 +1104,18 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
                 }
             }
             NpkgFatLayoutMode::SingleIsa => {
+                if let Some(&first_profile) = sym_profiles.first() {
+                    if profile != first_profile {
+                        return Err(NpkgV3Error::new(
+                            NpkgV3ErrorKind::StructuralInvalid,
+                            format!(
+                                "single-ISA .npkg v3 requires homogeneous ISA profile (expected `{}`, got `{}` for `{name}`)",
+                                first_profile.as_str(),
+                                profile.as_str()
+                            ),
+                        ));
+                    }
+                }
                 if !seen_single.insert(name.clone()) {
                     return Err(NpkgV3Error::new(
                         NpkgV3ErrorKind::StructuralInvalid,
@@ -1068,22 +1131,22 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
         symbols.push(make_flat_sym_entry(name, offset, size, stack_bound, isa_raw));
     }
 
-    // Decode NFAT directory if fat multi-ISA, checking RISC-V 64 ELF64 e_machine where ELF-backed.
+    // Enforce non-overlapping symbol intervals + padding-only gap check over `exec_text_slice`
+    // (zero unverified executable gap bytes!).
+    verify_v3_exec_text_coverage_and_padding(exec_text_slice, &symbols, &sym_profiles)?;
+
+    // Decode NFAT directory if fat multi-ISA, running full ELF64 header/W^X/PF_X verification
+    // for ALL ELF-backed ISAs (`X86_64`, `Aarch64`, `Riscv64`) in SingleIsa and FatMultiIsa.
     let fat_slices = match layout {
         NpkgFatLayoutMode::SingleIsa => {
-            if payload_slice.starts_with(&ELF_MAGIC)
-                && sym_profiles.iter().all(|&p| p == NpkgCoreIsaProfile::Riscv64)
-            {
-                parse_elf64_header_for_isa(payload_slice, TargetIsa::Riscv64).map_err(|e| {
-                    NpkgV3Error::new(
-                        NpkgV3ErrorKind::StructuralInvalid,
-                        format!("riscv64 ELF64 payload e_machine invalid: {e:?}"),
-                    )
-                })?;
+            if let Some(&single_profile) = sym_profiles.first() {
+                if payload_slice.starts_with(&ELF_MAGIC) {
+                    verify_v3_elf64_payload_for_isa(payload_slice, elf_kind, single_profile)?;
+                }
             }
             Vec::new()
         }
-        NpkgFatLayoutMode::FatMultiIsa => decode_v3_nfat_directory(payload_slice)?,
+        NpkgFatLayoutMode::FatMultiIsa => decode_v3_nfat_directory(payload_slice, elf_kind)?,
     };
 
     // Parse & Verus-verify the mandatory 1-to-1 `NPTB` embedded `NLD1` proof table!
@@ -1264,8 +1327,330 @@ pub fn verify_npkg_v3_structural_bytes<'a>(
     })
 }
 
+const AARCH64_NOP_LE: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+const RISCV64_NOP_LE: [u8; 4] = [0x13, 0x00, 0x00, 0x00];
+
+fn verify_v3_gap_padding_for_isa(
+    gap: &[u8],
+    gap_offset: usize,
+    isa: NpkgCoreIsaProfile,
+) -> Result<(), NpkgV3Error> {
+    if gap.is_empty() {
+        return Ok(());
+    }
+    match isa {
+        NpkgCoreIsaProfile::X86_64Baseline
+        | NpkgCoreIsaProfile::X86_64Avx2
+        | NpkgCoreIsaProfile::X86_64Avx512Vl => {
+            for (rel, &b) in gap.iter().enumerate() {
+                if b != 0x00 && b != 0x90 && b != 0xcc {
+                    return Err(NpkgV3Error::new(
+                        NpkgV3ErrorKind::ProofTampered,
+                        format!(
+                            "unverified executable gap byte 0x{b:02x} at exec_text+{} (expected 0x00/0x90/0xCC padding)",
+                            gap_offset.saturating_add(rel)
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        NpkgCoreIsaProfile::Aarch64Neon => {
+            if gap.iter().all(|&b| b == 0x00) {
+                return Ok(());
+            }
+            if gap_offset % 4 != 0 || gap.len() % 4 != 0 {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::ProofTampered,
+                    format!(
+                        "unaligned non-zero AArch64 gap at exec_text+{gap_offset} (len={})",
+                        gap.len()
+                    ),
+                ));
+            }
+            for (idx, chunk) in gap.chunks_exact(4).enumerate() {
+                if chunk != [0, 0, 0, 0] && chunk != AARCH64_NOP_LE {
+                    return Err(NpkgV3Error::new(
+                        NpkgV3ErrorKind::ProofTampered,
+                        format!(
+                            "unverified executable AArch64 gap word at exec_text+{} (expected 0x00000000 or NOP 0x1f2003d5)",
+                            gap_offset.saturating_add(idx.saturating_mul(4))
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        NpkgCoreIsaProfile::Riscv64 => {
+            if gap.iter().all(|&b| b == 0x00) {
+                return Ok(());
+            }
+            if gap_offset % 4 != 0 || gap.len() % 4 != 0 {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::ProofTampered,
+                    format!(
+                        "unaligned non-zero RISC-V 64 gap at exec_text+{gap_offset} (len={})",
+                        gap.len()
+                    ),
+                ));
+            }
+            for (idx, chunk) in gap.chunks_exact(4).enumerate() {
+                if chunk != [0, 0, 0, 0] && chunk != RISCV64_NOP_LE {
+                    return Err(NpkgV3Error::new(
+                        NpkgV3ErrorKind::ProofTampered,
+                        format!(
+                            "unverified executable RISC-V 64 gap word at exec_text+{} (expected 0x00000000 or NOP 0x00000013)",
+                            gap_offset.saturating_add(idx.saturating_mul(4))
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        NpkgCoreIsaProfile::Wasm32 => {
+            for (rel, &b) in gap.iter().enumerate() {
+                if b != 0x00 {
+                    return Err(NpkgV3Error::new(
+                        NpkgV3ErrorKind::ProofTampered,
+                        format!(
+                            "unverified non-zero wasm32 gap byte 0x{b:02x} at exec_text+{}",
+                            gap_offset.saturating_add(rel)
+                        ),
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+}
+
+fn verify_v3_exec_text_coverage_and_padding(
+    exec_text_slice: &[u8],
+    symbols: &[NpkgFlatSymbolEntry],
+    sym_profiles: &[NpkgCoreIsaProfile],
+) -> Result<(), NpkgV3Error> {
+    if symbols.is_empty() || symbols.len() != sym_profiles.len() {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            "missing symbols for exec_text coverage verification",
+        ));
+    }
+    let mut intervals: Vec<(usize, usize, NpkgCoreIsaProfile, &str)> =
+        Vec::with_capacity(symbols.len());
+    for (sym, &profile) in symbols.iter().zip(sym_profiles.iter()) {
+        let start = usize::try_from(sym.exec_offset()).map_err(|_| {
+            NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym offset overflow")
+        })?;
+        let size = usize::try_from(sym.size_bytes()).map_err(|_| {
+            NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym size overflow")
+        })?;
+        let end = start.checked_add(size).ok_or_else(|| {
+            NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "sym end overflow")
+        })?;
+        if end > exec_text_slice.len() {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!("symbol `{}` exceeds exec_text bounds", sym.name()),
+            ));
+        }
+        intervals.push((start, end, profile, sym.name()));
+    }
+    intervals.sort_by_key(|&(start, end, _, _)| (start, end));
+
+    let mut cursor: usize = 0;
+    let mut prev_profile: Option<NpkgCoreIsaProfile> = None;
+    let mut prev_name: &str = "exec_text_start";
+    for &(start, end, profile, name) in &intervals {
+        if start < cursor {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!(
+                    "overlapping executable symbol spans `{prev_name}` (end={cursor}) and `{name}` (start={start})"
+                ),
+            ));
+        }
+        let gap = &exec_text_slice[cursor..start];
+        let gap_isa = match prev_profile {
+            None => profile,
+            Some(pp) if pp == profile => profile,
+            // Cross-ISA boundary in a fat container: only zero padding is universally inert.
+            Some(_) => NpkgCoreIsaProfile::Wasm32,
+        };
+        verify_v3_gap_padding_for_isa(gap, cursor, gap_isa)?;
+        cursor = end;
+        prev_profile = Some(profile);
+        prev_name = name;
+    }
+    if let Some(last_profile) = prev_profile {
+        verify_v3_gap_padding_for_isa(&exec_text_slice[cursor..], cursor, last_profile)?;
+    }
+    Ok(())
+}
+
+fn verify_v3_elf64_payload_for_isa(
+    elf_bytes: &[u8],
+    elf_kind: NpkgElfKind,
+    isa_profile: NpkgCoreIsaProfile,
+) -> Result<(), NpkgV3Error> {
+    let target_isa = match isa_profile {
+        NpkgCoreIsaProfile::X86_64Avx512Vl
+        | NpkgCoreIsaProfile::X86_64Avx2
+        | NpkgCoreIsaProfile::X86_64Baseline => TargetIsa::X86_64,
+        NpkgCoreIsaProfile::Aarch64Neon => TargetIsa::Aarch64,
+        NpkgCoreIsaProfile::Riscv64 => TargetIsa::Riscv64,
+        NpkgCoreIsaProfile::Wasm32 => {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                "wasm32 slice must not contain an ELF64 payload",
+            ));
+        }
+    };
+    let hdr = parse_elf64_header_for_isa(elf_bytes, target_isa).map_err(|e| {
+        NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            format!(
+                "ELF64 payload header/e_machine invalid for `{}`: {e:?}",
+                isa_profile.as_str()
+            ),
+        )
+    })?;
+    let expected_e_type = match elf_kind {
+        NpkgElfKind::Exec => ET_EXEC,
+        NpkgElfKind::Dyn => ET_DYN,
+    };
+    if hdr.e_type != expected_e_type {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            format!(
+                "ELF64 e_type {} disagrees with .npkg v3 header elf_kind {:?}",
+                hdr.e_type, elf_kind
+            ),
+        ));
+    }
+    validate_isa_entry_point(target_isa, hdr.e_entry).map_err(|e| {
+        NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            format!(
+                "ELF64 e_entry 0x{:x} misaligned for `{}`: {e:?}",
+                hdr.e_entry,
+                isa_profile.as_str()
+            ),
+        )
+    })?;
+
+    if hdr.e_phnum == 0 {
+        return Ok(());
+    }
+
+    let phoff = usize::try_from(hdr.e_phoff).map_err(|_| {
+        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 e_phoff overflow")
+    })?;
+    let phent = usize::from(ELF64_PHENTSIZE);
+    let mut pt_loads: Vec<PtLoadEntry> = Vec::new();
+    let mut entry_in_pf_x = false;
+
+    for idx in 0..usize::from(hdr.e_phnum) {
+        let base = idx
+            .checked_mul(phent)
+            .and_then(|o| phoff.checked_add(o))
+            .ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 phdr offset overflow")
+            })?;
+        let p_type = read_u32_le(elf_bytes, base).ok_or_else(|| {
+            NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 phdr p_type truncated")
+        })?;
+        let p_flags = read_u32_le(elf_bytes, base.saturating_add(4)).ok_or_else(|| {
+            NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 phdr p_flags truncated")
+        })?;
+        if p_type == PT_INTERP || p_type == PT_TLS {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!("forbidden ELF64 phdr type 0x{p_type:x}"),
+            ));
+        }
+        if p_type == PT_GNU_STACK && (p_flags & PF_X) != 0 {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                "ELF64 executable PT_GNU_STACK violates W^X",
+            ));
+        }
+        if p_type == PT_LOAD {
+            if (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::StructuralInvalid,
+                    format!("ELF64 PT_LOAD[{idx}] violates W^X (PF_W | PF_X)"),
+                ));
+            }
+            let p_offset = read_u64_le(elf_bytes, base.saturating_add(8)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 p_offset truncated")
+            })?;
+            let p_vaddr = read_u64_le(elf_bytes, base.saturating_add(16)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 p_vaddr truncated")
+            })?;
+            let p_paddr = read_u64_le(elf_bytes, base.saturating_add(24)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 p_paddr truncated")
+            })?;
+            let p_filesz = read_u64_le(elf_bytes, base.saturating_add(32)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 p_filesz truncated")
+            })?;
+            let p_memsz = read_u64_le(elf_bytes, base.saturating_add(40)).ok_or_else(|| {
+                NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 p_memsz truncated")
+            })?;
+            if hdr.e_entry != 0 && (p_flags & PF_X) != 0 {
+                let seg_end = p_vaddr.checked_add(p_filesz).ok_or_else(|| {
+                    NpkgV3Error::new(
+                        NpkgV3ErrorKind::StructuralInvalid,
+                        "ELF64 PF_X segment vaddr overflow",
+                    )
+                })?;
+                if hdr.e_entry >= p_vaddr && hdr.e_entry < seg_end {
+                    entry_in_pf_x = true;
+                }
+            }
+            pt_loads.push(PtLoadEntry {
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_paddr,
+                p_filesz,
+                p_memsz,
+            });
+        }
+    }
+
+    pt_loads.sort_by_key(|s| s.p_vaddr);
+    let elf_len_u64 = u64::try_from(elf_bytes.len()).map_err(|_| {
+        NpkgV3Error::new(NpkgV3ErrorKind::StructuralInvalid, "ELF64 size overflows u64")
+    })?;
+    validate_pt_load_geometry(&pt_loads, elf_len_u64).map_err(|e| {
+        NpkgV3Error::new(
+            NpkgV3ErrorKind::StructuralInvalid,
+            format!("verus validate_pt_load_geometry failed: {e:?}"),
+        )
+    })?;
+    if !pt_loads.is_empty() {
+        validate_dynamic_carrier_header_and_pt_loads(&hdr, &pt_loads).map_err(|e| {
+            NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!("verus ELF64 page congruence failed: {e:?}"),
+            )
+        })?;
+        if hdr.e_entry != 0 && !entry_in_pf_x {
+            return Err(NpkgV3Error::new(
+                NpkgV3ErrorKind::StructuralInvalid,
+                format!(
+                    "ELF64 e_entry 0x{:x} does not fall inside any PF_X PT_LOAD",
+                    hdr.e_entry
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn decode_v3_nfat_directory<'a>(
     payload: &'a [u8],
+    elf_kind: NpkgElfKind,
 ) -> Result<Vec<NpkgFatSliceRecord<'a>>, NpkgV3Error> {
     let nfat_hdr = parse_nfat_header(payload).map_err(|e| {
         NpkgV3Error::new(
@@ -1325,25 +1710,7 @@ fn decode_v3_nfat_directory<'a>(
             ));
         }
         if slice_bytes.starts_with(&ELF_MAGIC) {
-            let expected_target = match isa_profile {
-                NpkgCoreIsaProfile::X86_64Avx512Vl
-                | NpkgCoreIsaProfile::X86_64Avx2
-                | NpkgCoreIsaProfile::X86_64Baseline => Some(TargetIsa::X86_64),
-                NpkgCoreIsaProfile::Aarch64Neon => Some(TargetIsa::Aarch64),
-                NpkgCoreIsaProfile::Riscv64 => Some(TargetIsa::Riscv64),
-                NpkgCoreIsaProfile::Wasm32 => None,
-            };
-            if let Some(target_isa) = expected_target {
-                parse_elf64_header_for_isa(slice_bytes, target_isa).map_err(|e| {
-                    NpkgV3Error::new(
-                        NpkgV3ErrorKind::StructuralInvalid,
-                        format!(
-                            "fat slice `{}` ELF64 e_machine mismatch/invalid: {e:?}",
-                            isa_profile.as_str()
-                        ),
-                    )
-                })?;
-            }
+            verify_v3_elf64_payload_for_isa(slice_bytes, elf_kind, isa_profile)?;
         }
         records.push(make_fat_slice_record(
             isa_profile,
@@ -1415,6 +1782,27 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
                 NpkgV3Error::new(
                     NpkgV3ErrorKind::LmsSignatureInvalid,
                     format!("SP 800-208 LMS v3 verification failed: {e}"),
+                )
+            })?;
+            NpkgAuthVerdict::LmsVerified(verified)
+        }
+        NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature,
+            custody,
+        } => {
+            enforce_release_lms_key_custody(pubkey, *custody)?;
+            if structure.approval_slice().is_empty() {
+                return Err(NpkgV3Error::new(
+                    NpkgV3ErrorKind::LmsSignatureInvalid,
+                    "embedded LMS v3 verification requires non-empty approval section",
+                ));
+            }
+            let msg = structure.canonical_embedded_lms_signing_message_v3();
+            let verified = verify_lms_signature(pubkey, signature, &msg).map_err(|e| {
+                NpkgV3Error::new(
+                    NpkgV3ErrorKind::LmsSignatureInvalid,
+                    format!("SP 800-208 embedded LMS v3 verification failed: {e}"),
                 )
             })?;
             NpkgAuthVerdict::LmsVerified(verified)
@@ -1547,11 +1935,61 @@ pub fn verify_npkg_v3_and_replay_nld1<'a>(
         ));
     }
 
+    // Statement binding is `true` ONLY when consumer supplied `expected_statements: Some(...)`
+    // covering 100% of exported symbols and every replayed theorem matched its expected AST.
+    let statement_bound = replay_policy.expected_statements.is_some();
+
     Ok(NpkgV3SpecVerifiedView {
         structure,
         auth_verdict,
         replayed_symbols,
+        statement_bound,
     })
+}
+
+/// Fail-closed `.npkg` v3 execution admission gate: requires consumer-owned statement binding
+/// (`expected_statements: Some(...)` covering 100% of exported symbols) in addition to structural
+/// integrity, authentication, and unconditional `NoStdLeanKernel` CIC replay.
+///
+/// Rejects unbound replay (`expected_statements == None`) fail-closed with
+/// [`E_NPKG_V3_UNBOUND_STATEMENT`].
+pub fn verify_npkg_v3_and_admit<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    replay_policy: &NpkgV3ReplayPolicy<'_>,
+) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
+    if replay_policy.expected_statements.is_none() {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::UnboundStatement,
+            "refusing .npkg v3 admission without consumer-owned expected_statements binding 100% of symbols",
+        ));
+    }
+    let view = verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, replay_policy)?;
+    if !view.admitted() || !view.statement_bound() {
+        return Err(NpkgV3Error::new(
+            NpkgV3ErrorKind::UnboundStatement,
+            ".npkg v3 replay completed without full consumer statement binding",
+        ));
+    }
+    Ok(view)
+}
+
+/// Explicit structural + CIC replay inspection helper WITHOUT consumer statement binding.
+/// Always mints an explicitly UNADMITTED view (`statement_bound() == false`,
+/// `admitted() == false`, `spec_verified() == false`) — suitable only for diagnostics/tests.
+pub fn verify_npkg_v3_structural_only_unadmitted<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &NpkgV3Auth<'_>,
+    base_checkpoint: &BaseEnvCheckpoint,
+    limits: KernelCheckLimits,
+) -> Result<NpkgV3SpecVerifiedView<'a>, NpkgV3Error> {
+    let policy = NpkgV3ReplayPolicy {
+        base_checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: None,
+        limits,
+    };
+    verify_npkg_v3_and_replay_nld1(npkg_bytes, auth, &policy)
 }
 
 /// Producer input describing one exported `(isa_slice, symbol)` and its mandatory embedded `NLD1` delta.
@@ -2018,33 +2456,84 @@ mod tests {
         let msg = structural.canonical_lms_signing_message_v3();
         let sig = prod_tree.sign(0, [0x77u8; 32], &msg);
 
-        let replay_policy = NpkgV3ReplayPolicy {
+        let expected_prop_ast = OptionBNoStdExprAst::ForallE {
+            ty: alloc::boxed::Box::new(OptionBNoStdExprAst::Sort(0)),
+            body: alloc::boxed::Box::new(OptionBNoStdExprAst::ForallE {
+                ty: alloc::boxed::Box::new(OptionBNoStdExprAst::BVar(0)),
+                body: alloc::boxed::Box::new(OptionBNoStdExprAst::BVar(1)),
+            }),
+        };
+        let mut expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+        for &name in &sym_names {
+            expected_stmts.insert(
+                (NpkgCoreIsaProfile::X86_64Baseline.as_str().to_owned(), name.to_owned()),
+                expected_prop_ast.clone(),
+            );
+        }
+
+        let unbound_policy = NpkgV3ReplayPolicy {
             base_checkpoint: &checkpoint,
             expected_symbol_spec_ids: None,
             expected_statements: None,
             limits: KernelCheckLimits::default_nostd(),
         };
+        let bound_policy = NpkgV3ReplayPolicy {
+            base_checkpoint: &checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(&expected_stmts),
+            limits: KernelCheckLimits::default_nostd(),
+        };
 
-        // 1. Positive control + 14-symbol cold-load latency benchmark (< 25 ms total!)
-        let started = std::time::Instant::now();
-        let admitted = verify_npkg_v3_and_replay_nld1(
+        // 0. Unbound replay (`expected_statements: None`) MUST NEVER set admitted=true or spec_verified=true!
+        let unbound_view = verify_npkg_v3_and_replay_nld1(
             &npkg_v3,
             &NpkgV3Auth::PinnedLmsSignatureV3 {
                 pubkey: &prod_pk,
                 signature: &sig,
                 custody: ReleaseKeyCustodyProfile::ProductionRelease,
             },
-            &replay_policy,
+            &unbound_policy,
         )
-        .expect("valid 14-symbol .npkg v3 must pass unconditional NLD1 replay");
+        .expect("unbound replay returns unadmitted view");
+        assert!(!unbound_view.statement_bound());
+        assert!(!unbound_view.admitted());
+        assert!(!unbound_view.spec_verified());
+        assert!(!unbound_view.independent_kernel_verified());
+        let unbound_err = verify_npkg_v3_and_admit(
+            &npkg_v3,
+            &NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: &prod_pk,
+                signature: &sig,
+                custody: ReleaseKeyCustodyProfile::ProductionRelease,
+            },
+            &unbound_policy,
+        )
+        .expect_err("verify_npkg_v3_and_admit must reject unbound statements");
+        assert_eq!(unbound_err.code, E_NPKG_V3_UNBOUND_STATEMENT);
+
+        // 1. Positive control (statement-bound) + 14-symbol cold-load latency benchmark (< 25 ms total!)
+        let started = std::time::Instant::now();
+        let admitted = verify_npkg_v3_and_admit(
+            &npkg_v3,
+            &NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: &prod_pk,
+                signature: &sig,
+                custody: ReleaseKeyCustodyProfile::ProductionRelease,
+            },
+            &bound_policy,
+        )
+        .expect("valid statement-bound 14-symbol .npkg v3 must pass unconditional NLD1 replay");
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+        assert!(admitted.statement_bound());
         assert!(admitted.admitted());
         assert!(admitted.spec_verified());
+        assert!(!admitted.independent_kernel_verified());
         assert_eq!(admitted.replayed_symbol_count(), 14);
         assert!(
             elapsed_ms < 250.0,
             "14-symbol cold-load replay unexpectedly slow: {elapsed_ms:.3} ms"
         );
+        let replay_policy = bound_policy;
 
         // 2. Compromised-key forgery negative test (NPKGV3-CASE-02):
         //    Attacker possesses the REAL production LMS signing key, creates a forged .npkg v3
@@ -2235,6 +2724,179 @@ mod tests {
             witness_bytes: &[],
             approval_bytes: &[],
             symbols: &[misaligned],
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn npkg_v3_rejects_overlapping_symbols_unverified_gaps_heterogeneous_isa_and_elf_wx_violations() {
+        use noble_pcc_elf_core::elf64_loader::{EM_AARCH64, PF_R};
+        let (_checkpoint, deltas) =
+            build_minimal_prop_base_and_delta(&["NobleSpec.s0", "NobleSpec.s1"]);
+        let x86_elf = make_mock_elf64(EM_X86_64);
+        let a64_elf = make_mock_elf64(EM_AARCH64);
+
+        // 1. Overlapping symbol spans MUST fail closed.
+        let exec_8 = [0x90u8, 0x90, 0x90, 0xc3, 0x90, 0x90, 0x90, 0xc3];
+        let overlap_syms = [
+            NpkgV3BuildSymbol {
+                name: "sym_a",
+                exec_offset: 0,
+                size_bytes: 6,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+                spec_id: [0x11; 32],
+                target_root: deltas[0].0.as_str(),
+                nld1_bytes: deltas[0].1.as_slice(),
+            },
+            NpkgV3BuildSymbol {
+                name: "sym_b",
+                exec_offset: 4,
+                size_bytes: 4,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+                spec_id: [0x12; 32],
+                target_root: deltas[1].0.as_str(),
+                nld1_bytes: deltas[1].1.as_slice(),
+            },
+        ];
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &exec_8,
+            payload_bytes: &x86_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &overlap_syms,
+        })
+        .is_err());
+
+        // 2. Unverified executable gap byte (0xc3 RET) in x86_64 gap MUST fail closed!
+        let dirty_gap_exec = [0x90u8, 0xc3, 0xc3, 0x90, 0x90, 0xc3];
+        let gap_syms = [
+            NpkgV3BuildSymbol {
+                name: "sym_a",
+                exec_offset: 0,
+                size_bytes: 2,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+                spec_id: [0x11; 32],
+                target_root: deltas[0].0.as_str(),
+                nld1_bytes: deltas[0].1.as_slice(),
+            },
+            NpkgV3BuildSymbol {
+                name: "sym_b",
+                exec_offset: 4,
+                size_bytes: 2,
+                stack_bound_bytes: 0,
+                isa_profile: NpkgCoreIsaProfile::X86_64Baseline,
+                spec_id: [0x12; 32],
+                target_root: deltas[1].0.as_str(),
+                nld1_bytes: deltas[1].1.as_slice(),
+            },
+        ];
+        let dirty_err = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &dirty_gap_exec,
+            payload_bytes: &x86_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gap_syms,
+        })
+        .expect_err("unverified 0xc3 byte in gap must fail closed");
+        assert_eq!(dirty_err.code, E_NPKG_V3_PROOF_TAMPERED);
+
+        // Clean 0x90/0xCC/0x00 gap on x86_64 passes!
+        let clean_gap_exec = [0x90u8, 0xc3, 0xcc, 0x90, 0x90, 0xc3, 0x00, 0xcc];
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &clean_gap_exec,
+            payload_bytes: &x86_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gap_syms,
+        })
+        .is_ok());
+
+        // 3. Heterogeneous ISA profiles inside SingleIsa MUST fail closed!
+        let hetero_syms = [
+            gap_syms[0].clone(),
+            NpkgV3BuildSymbol {
+                isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+                ..gap_syms[1].clone()
+            },
+        ];
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &clean_gap_exec,
+            payload_bytes: &x86_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &hetero_syms,
+        })
+        .is_err());
+
+        // 4. Cross-ISA AArch64 ELF64 inside x86_64 SingleIsa MUST fail closed!
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &clean_gap_exec,
+            payload_bytes: &a64_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gap_syms,
+        })
+        .is_err());
+
+        // 5. ELF64 payload with PF_W | PF_X PT_LOAD MUST fail closed (W^X violation)!
+        let mut wx_elf = make_mock_elf64(EM_X86_64);
+        wx_elf.resize(64 + 56, 0);
+        wx_elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff = 64
+        wx_elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum = 1
+        // PT_LOAD with PF_R | PF_W | PF_X
+        wx_elf[64..68].copy_from_slice(&PT_LOAD.to_le_bytes());
+        wx_elf[68..72].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes());
+        wx_elf[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        wx_elf[80..88].copy_from_slice(&0x1000u64.to_le_bytes()); // p_vaddr
+        wx_elf[88..96].copy_from_slice(&0x1000u64.to_le_bytes()); // p_paddr
+        wx_elf[96..104].copy_from_slice(&64u64.to_le_bytes()); // p_filesz
+        wx_elf[104..112].copy_from_slice(&64u64.to_le_bytes()); // p_memsz
+        wx_elf[112..120].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+        assert!(build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &clean_gap_exec,
+            payload_bytes: &wx_elf,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &gap_syms,
         })
         .is_err());
     }

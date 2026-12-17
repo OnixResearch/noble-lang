@@ -2174,7 +2174,7 @@ export interface VerifiedAbiNpkgNld1Summary {
   readonly npkgBlake3: Uint8Array;
   readonly baseClosureBlake3: Uint8Array;
   readonly deltaPayloadBlake3: Uint8Array;
-  readonly trustLevel: "spec_verified_nld1";
+  readonly trustLevel: "spec_verified_nld1" | "replayed_unbound_unadmitted";
   readonly leanProofReplayed: true;
 }
 
@@ -2465,6 +2465,23 @@ export function verifyNpkgNld1ViaVerifiedAbi(
   };
 }
 
+export const DEV_CI_LMS_PUBKEY_BLAKE3_HEX =
+  "68b037bd70adb2f75b65676800f5b6b3623852fc8398415276368cce70f54ad8";
+export const LMS_PUBKEY_BYTES = 56;
+export const HSS_PUBKEY_BYTES = 60;
+
+export function isDevCiLmsPubkey(pubkeyBytes: Uint8Array): boolean {
+  let target: Uint8Array | null = null;
+  if (pubkeyBytes.length === LMS_PUBKEY_BYTES) {
+    target = pubkeyBytes;
+  } else if (pubkeyBytes.length === HSS_PUBKEY_BYTES) {
+    target = pubkeyBytes.subarray(4, 60);
+  }
+  if (!target) return false;
+  const enc = new TextEncoder();
+  return ctEqual(enc.encode(blake3_256Hex(target)), enc.encode(DEV_CI_LMS_PUBKEY_BLAKE3_HEX));
+}
+
 export function verifyNpkgV3ViaVerifiedAbi(
   npkgBytes: Uint8Array,
   baseNdjson: Uint8Array,
@@ -2477,6 +2494,13 @@ export function verifyNpkgV3ViaVerifiedAbi(
     libPath?: string;
   } = {}
 ): VerifiedAbiNpkgNld1Summary {
+  const prodCustody = opts.requireProdKeyCustody === false ? 0 : 1;
+  if (prodCustody !== 0 && opts.lmsPubkey && isDevCiLmsPubkey(opts.lmsPubkey)) {
+    throw new NpkgError(
+      "E_RELEASE_DEV_KEY_FORBIDDEN",
+      `CI dev LMS public key (blake3=${DEV_CI_LMS_PUBKEY_BLAKE3_HEX}) is forbidden in production custody`
+    );
+  }
   const lib = getVerifiedAbiLib(opts.libPath);
   const npkgBuf = npkgBytes.length > 0 ? npkgBytes : new Uint8Array(1);
   const baseBuf = baseNdjson.length > 0 ? baseNdjson : new Uint8Array(1);
@@ -2487,7 +2511,6 @@ export function verifyNpkgV3ViaVerifiedAbi(
   };
   const pkPtr = opts.lmsPubkey && opts.lmsPubkey.length > 0 ? ptr(opts.lmsPubkey) : null;
   const sigPtr = opts.lmsSignature && opts.lmsSignature.length > 0 ? ptr(opts.lmsSignature) : null;
-  const prodCustody = opts.requireProdKeyCustody === false ? 0 : 1;
 
   const outBuf = new Uint8Array(NOBLE_NPKG_NLD1_VERIFY_OUT_SIZE);
   const rc = lib.symbols.noble_abi_verify_npkg_v3(
@@ -2508,12 +2531,12 @@ export function verifyNpkgV3ViaVerifiedAbi(
   const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
   const admitted = dv.getUint32(0, true);
   const ver = dv.getUint32(4, true);
-  if (rc !== 0 || admitted !== 1 || ver !== 3) {
+  if (rc !== 0 || ver !== 3) {
     const code = abiStatusCodeString(lib, rc);
     throw new NpkgError(code, `libnoble_verify_abi rejected .npkg v3 (status=${rc})`);
   }
   return {
-    admitted: true,
+    admitted: admitted === 1,
     npkgVersion: ver,
     npkgFlags: dv.getUint32(8, true),
     symCount: dv.getUint32(12, true),
@@ -2532,7 +2555,7 @@ export function verifyNpkgV3ViaVerifiedAbi(
     npkgBlake3: outBuf.slice(192, 224),
     baseClosureBlake3: outBuf.slice(224, 256),
     deltaPayloadBlake3: outBuf.slice(256, 288),
-    trustLevel: "spec_verified_nld1",
+    trustLevel: admitted === 1 ? "spec_verified_nld1" : "replayed_unbound_unadmitted",
     leanProofReplayed: true,
   };
 }

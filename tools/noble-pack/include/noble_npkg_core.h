@@ -64,6 +64,7 @@ extern "C" {
  * ========================================================================= */
 
 #define NOBLE_NPKG_VERSION_V1           1u
+#define NOBLE_NPKG_VERSION_V2           2u
 #define NOBLE_NPKG_HEADER_SIZE          512u
 #define NOBLE_NPKG_HEADER_HASH_COVERED  480u
 #define NOBLE_NPKG_PAGE_SIZE            4096u
@@ -97,6 +98,7 @@ extern "C" {
 #define NOBLE_NPKG_ISA_X86_64_BMI2      (1u << 8)
 #define NOBLE_NPKG_ISA_X86_64_AVX512BW  (1u << 9)
 #define NOBLE_NPKG_ISA_X86_64_AVX512DQ  (1u << 10)
+#define NOBLE_NPKG_ISA_RISCV64          (1u << 11)
 
 /* Open mode flags for POSIX adapter noble_npkg_open_ex() */
 #define NOBLE_NPKG_OPEN_FULL            0u
@@ -139,7 +141,12 @@ typedef enum {
     NOBLE_NPKG_ERR_MAP_RX_FAILED = 33,
     NOBLE_NPKG_ERR_ARENA_CAPACITY = 34,
     NOBLE_NPKG_ERR_ARENA_UNALIGNED = 35,
-    NOBLE_NPKG_ERR_MARK_RX_FAILED = 36
+    NOBLE_NPKG_ERR_MARK_RX_FAILED = 36,
+    NOBLE_NPKG_ERR_INVALID_FAT = 37,
+    NOBLE_NPKG_ERR_UNKNOWN_ISA = 38,
+    NOBLE_NPKG_ERR_DUPLICATE_ISA = 39,
+    NOBLE_NPKG_ERR_SLICE_HASH_MISMATCH = 40,
+    NOBLE_NPKG_ERR_DEV_KEY_FORBIDDEN = 41
 } noble_npkg_err_t;
 
 static NOBLE_NPKG_UNUSED const char *noble_npkg_err_str(noble_npkg_err_t err) {
@@ -181,6 +188,11 @@ static NOBLE_NPKG_UNUSED const char *noble_npkg_err_str(noble_npkg_err_t err) {
         case NOBLE_NPKG_ERR_ARENA_CAPACITY:           return "E_NPKG_ARENA_CAPACITY";
         case NOBLE_NPKG_ERR_ARENA_UNALIGNED:          return "E_NPKG_ARENA_UNALIGNED";
         case NOBLE_NPKG_ERR_MARK_RX_FAILED:           return "E_NPKG_MARK_RX_FAILED";
+        case NOBLE_NPKG_ERR_INVALID_FAT:              return "E_NPKG_INVALID_FAT";
+        case NOBLE_NPKG_ERR_UNKNOWN_ISA:              return "E_NPKG_UNKNOWN_ISA";
+        case NOBLE_NPKG_ERR_DUPLICATE_ISA:            return "E_NPKG_DUPLICATE_ISA";
+        case NOBLE_NPKG_ERR_SLICE_HASH_MISMATCH:      return "E_NPKG_SLICE_HASH_MISMATCH";
+        case NOBLE_NPKG_ERR_DEV_KEY_FORBIDDEN:        return "E_RELEASE_DEV_KEY_FORBIDDEN";
     }
     return "E_NPKG_UNKNOWN";
 }
@@ -599,6 +611,36 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_blake3_core_self_test(void) {
  * ========================================================================= */
 
 static const uint8_t noble_npkg_magic_[8] = { 'N', 'P', 'K', 'G', 1, 0, 0, 0 };
+static const uint8_t noble_npkg_magic_v2_[8] = { 'N', 'P', 'K', 'G', 2, 0, 0, 0 };
+static const uint8_t noble_npkg_nfat_magic_[8] = { 'N', 'F', 'A', 'T', 1, 0, 0, 0 };
+
+/* Exact BLAKE3-256 of the forbidden CI dev LMS public key (`DEV_CI_LMS_PUBKEY_BLAKE3`). */
+static const uint8_t noble_npkg_dev_ci_lms_pubkey_blake3_[32] = {
+    0x68u, 0xb0u, 0x37u, 0xbdu, 0x70u, 0xadu, 0xb2u, 0xf7u,
+    0x5bu, 0x65u, 0x67u, 0x68u, 0x00u, 0xf5u, 0xb6u, 0xb3u,
+    0x62u, 0x38u, 0x52u, 0xfcu, 0x83u, 0x98u, 0x41u, 0x52u,
+    0x76u, 0x36u, 0x8cu, 0xceu, 0x70u, 0xf5u, 0x4au, 0xd8u
+};
+
+static NOBLE_NPKG_UNUSED bool noble_npkg_is_dev_ci_lms_pubkey(
+    const uint8_t *pubkey_bytes,
+    size_t pubkey_len) {
+    if (pubkey_bytes == NULL) {
+        return false;
+    }
+    const uint8_t *top_pk = NULL;
+    if (pubkey_len == 56u) {
+        top_pk = pubkey_bytes;
+    } else if (pubkey_len == 60u) {
+        /* 2-level HSS public key: u32be(L) || pub_0[56] */
+        top_pk = pubkey_bytes + 4u;
+    } else {
+        return false;
+    }
+    uint8_t digest[32];
+    noble_npkg_blake3(top_pk, 56u, digest);
+    return noble_npkg_memcmp_ct(digest, noble_npkg_dev_ci_lms_pubkey_blake3_, 32u) == 0;
+}
 
 typedef struct {
     uint64_t start;
@@ -675,16 +717,29 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_core_parse_header(
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_TOO_LARGE));
         return false;
     }
-    if (noble_npkg_memcmp_ct(buf, noble_npkg_magic_, 8) != 0) {
+    bool is_magic_v1 = (noble_npkg_memcmp_ct(buf, noble_npkg_magic_, 8) == 0);
+    bool is_magic_v2 = (noble_npkg_memcmp_ct(buf, noble_npkg_magic_v2_, 8) == 0);
+    if (!is_magic_v1 && !is_magic_v2) {
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_BAD_MAGIC));
         return false;
     }
 
     out->version = noble_npkg_load_u32_le_(buf + 8);
     out->flags = noble_npkg_load_u32_le_(buf + 12);
-    if (out->version != NOBLE_NPKG_VERSION_V1) {
-        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_BAD_VERSION));
-        return false;
+    if (is_magic_v1) {
+        if (out->version != NOBLE_NPKG_VERSION_V1) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_BAD_VERSION));
+            return false;
+        }
+    } else {
+        if (out->version != NOBLE_NPKG_VERSION_V2) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_BAD_VERSION));
+            return false;
+        }
+        if ((out->flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) == 0u) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_FLAG_MISMATCH));
+            return false;
+        }
     }
     if ((out->flags & ~NOBLE_NPKG_KNOWN_FLAGS_MASK) != 0u) {
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_UNKNOWN_FLAGS));
@@ -810,6 +865,20 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_core_validate_symtab(
             (uint64_t)offset + (uint64_t)size > exec_text_len) {
             noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_BAD_SYMBOL_BOUNDS));
             return false;
+        }
+        if (is_fat) {
+            const char *isa_s = (const char *)(e + 80);
+            bool canonical_isa =
+                noble_npkg_streq(isa_s, "x86_64-avx512vl") ||
+                noble_npkg_streq(isa_s, "x86_64-avx2") ||
+                noble_npkg_streq(isa_s, "x86_64-baseline") ||
+                noble_npkg_streq(isa_s, "aarch64-neon") ||
+                noble_npkg_streq(isa_s, "wasm32") ||
+                noble_npkg_streq(isa_s, "riscv64");
+            if (!canonical_isa) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_UNKNOWN_ISA));
+                return false;
+            }
         }
         for (uint32_t j = 0; j < i; ++j) {
             const uint8_t *prev = buf + (size_t)j * NOBLE_NPKG_SYMTAB_ENTRY_SIZE;
@@ -1004,6 +1073,85 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_core_parse_and_verify(
         return false;
     }
 
+    if ((hdr.flags & NOBLE_NPKG_FLAG_FAT_MULTI_ISA) != 0u) {
+        const uint8_t *payload = buf + (size_t)hdr.payload_off;
+        uint64_t plen = hdr.payload_len;
+        if (plen < NOBLE_NPKG_NFAT_HEADER_SIZE ||
+            noble_npkg_memcmp_ct(payload, noble_npkg_nfat_magic_, 8) != 0) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_INVALID_FAT));
+            return false;
+        }
+        uint32_t scount = noble_npkg_load_u32_le_(payload + 8);
+        uint32_t srsv = noble_npkg_load_u32_le_(payload + 12);
+        if (srsv != 0u || scount == 0u || scount > NOBLE_NPKG_MAX_ISA_SLICES) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_INVALID_FAT));
+            return false;
+        }
+        uint64_t dir_end = (uint64_t)NOBLE_NPKG_NFAT_HEADER_SIZE +
+            (uint64_t)scount * (uint64_t)NOBLE_NPKG_NFAT_SLICE_REC_SIZE;
+        if (dir_end > plen) {
+            noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_INVALID_FAT));
+            return false;
+        }
+        uint32_t seen_isa_mask = 0u;
+        uint64_t prev_end = dir_end;
+        for (uint32_t s = 0; s < scount; ++s) {
+            const uint8_t *rec = payload + (size_t)NOBLE_NPKG_NFAT_HEADER_SIZE +
+                (size_t)s * (size_t)NOBLE_NPKG_NFAT_SLICE_REC_SIZE;
+            uint32_t wire_id = noble_npkg_load_u32_le_(rec);
+            uint32_t rsv0 = noble_npkg_load_u32_le_(rec + 4);
+            uint64_t sl_off = noble_npkg_load_u64_le_(rec + 8);
+            uint64_t sl_len = noble_npkg_load_u64_le_(rec + 16);
+            uint64_t rsv1 = noble_npkg_load_u64_le_(rec + 24);
+            const uint8_t *sl_b3 = rec + 32;
+            if (rsv0 != 0u || rsv1 != 0ULL) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_INVALID_FAT));
+                return false;
+            }
+            if (wire_id < 1u || wire_id > 6u) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_UNKNOWN_ISA));
+                return false;
+            }
+            uint32_t bit = 1u << wire_id;
+            if ((seen_isa_mask & bit) != 0u) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_DUPLICATE_ISA));
+                return false;
+            }
+            seen_isa_mask |= bit;
+            if (sl_len == 0u || sl_off < dir_end || sl_off > plen || sl_len > plen - sl_off) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_SECTION_OOB));
+                return false;
+            }
+            if ((sl_off & 7ULL) != 0ULL) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_UNALIGNED_PAYLOAD));
+                return false;
+            }
+            if (sl_off < prev_end) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_OVERLAP));
+                return false;
+            }
+            for (uint64_t p = prev_end; p < sl_off; ++p) {
+                if (payload[(size_t)p] != 0u) {
+                    noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_PADDING_TAMPER));
+                    return false;
+                }
+            }
+            uint8_t sl_digest[32];
+            noble_npkg_blake3(payload + (size_t)sl_off, (size_t)sl_len, sl_digest);
+            if (noble_npkg_memcmp_ct(sl_digest, sl_b3, 32u) != 0) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_SLICE_HASH_MISMATCH));
+                return false;
+            }
+            prev_end = sl_off + sl_len;
+        }
+        for (uint64_t p = prev_end; p < plen; ++p) {
+            if (payload[(size_t)p] != 0u) {
+                noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_PADDING_TAMPER));
+                return false;
+            }
+        }
+    }
+
     noble_npkg_blake3(buf, len, out->npkg_blake3);
     out->header = hdr;
     out->buf = buf;
@@ -1040,6 +1188,35 @@ static NOBLE_NPKG_UNUSED uint32_t noble_npkg_isa_required_caps(const char *isa_s
     }
     if (noble_npkg_streq(isa_str, "wasm32")) {
         return NOBLE_NPKG_ISA_WASM32;
+    }
+    if (noble_npkg_streq(isa_str, "riscv64")) {
+        return NOBLE_NPKG_ISA_RISCV64;
+    }
+    if (noble_npkg_starts_with_(isa_str, "riscv64+", 8u)) {
+        const char *p = isa_str + 8;
+        while (*p != '\0') {
+            const char *sep = noble_npkg_strchr_(p, '+');
+            size_t tok_len = (sep != NULL) ? (size_t)(sep - p) : noble_npkg_strlen_(p);
+            if (tok_len == 0) {
+                return 0u;
+            }
+            if (!(noble_npkg_tok_eq_(p, tok_len, "im", 2u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "ima", 3u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "imafdc", 6u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "gc", 2u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "m", 1u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "a", 1u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "f", 1u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "d", 1u) ||
+                  noble_npkg_tok_eq_(p, tok_len, "c", 1u))) {
+                return 0u;
+            }
+            if (sep == NULL) {
+                break;
+            }
+            p = sep + 1;
+        }
+        return NOBLE_NPKG_ISA_RISCV64;
     }
     /* Legacy v1 x86_64+feat1+feat2 feature string compatibility (strict token allowlist). */
     if (noble_npkg_starts_with_(isa_str, "x86_64+", 7u)) {
@@ -1093,6 +1270,7 @@ static NOBLE_NPKG_UNUSED int noble_npkg_isa_priority(uint32_t req_caps) {
     if ((req_caps & NOBLE_NPKG_ISA_X86_64_AVX2) != 0u) return 200;
     if ((req_caps & NOBLE_NPKG_ISA_AARCH64_NEON) != 0u) return 200;
     if ((req_caps & NOBLE_NPKG_ISA_X86_64_BASELINE) != 0u) return 100;
+    if ((req_caps & NOBLE_NPKG_ISA_RISCV64) != 0u) return 100;
     if ((req_caps & NOBLE_NPKG_ISA_WASM32) != 0u) return 50;
     return -1;
 }

@@ -125,13 +125,19 @@ pub fn extract_verified_payload_slice<'a>(
     Ok(slice)
 }
 
-fn inspect_executable_entry(payload: &[u8]) -> Result<Option<u64>, crate::error::Failure> {
-    let ehdr = noble_pcc_core::elf64_loader::parse_elf64_header(payload).map_err(|e| {
-        crate::error::Failure::new(
-            crate::error::E_PAYLOAD_SLICE,
-            format!("invalid ELF64 payload header: {e:?}"),
-        )
-    })?;
+fn inspect_executable_entry_for_isa(
+    payload: &[u8],
+    expected_isa: noble_pcc_core::elf64_loader::TargetIsa,
+) -> Result<Option<u64>, crate::error::Failure> {
+    let ehdr =
+        noble_pcc_core::elf64_loader::parse_elf64_header_for_isa(payload, expected_isa).map_err(
+            |e| {
+                crate::error::Failure::new(
+                    crate::error::E_PAYLOAD_SLICE,
+                    format!("invalid ELF64 payload header: {e:?}"),
+                )
+            },
+        )?;
     if ehdr.e_entry == 0 {
         return Ok(None);
     }
@@ -183,6 +189,26 @@ fn inspect_executable_entry(payload: &[u8]) -> Result<Option<u64>, crate::error:
     ))
 }
 
+fn inspect_executable_entry(payload: &[u8]) -> Result<Option<u64>, crate::error::Failure> {
+    inspect_executable_entry_for_isa(payload, noble_pcc_core::elf64_loader::TargetIsa::X86_64)
+}
+
+/// Fail-closed production dev-key firewall rejecting the compiled-in CI dev LMS key.
+pub fn reject_dev_ci_pubkey(
+    pubkey: &noble_pcc::pqc_lms::LmsPublicKey,
+) -> Result<(), crate::error::Failure> {
+    if noble_verify_core::npkg_v3_core::is_dev_ci_lms_pubkey_bytes(&pubkey.to_bytes()) {
+        return Err(crate::error::Failure::new(
+            noble_verify_core::npkg_v3_core::E_RELEASE_DEV_KEY_FORBIDDEN,
+            format!(
+                "CI dev LMS public key (blake3={}) is forbidden in noble-execd daemon admission",
+                noble_verify_core::npkg_v3_core::DEV_CI_LMS_PUBKEY_BLAKE3_HEX
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn convert_verified_symbols(
     syms: &[noble_witness_check::VerifiedNpkgSymbol],
 ) -> Result<(Vec<crate::rpc::protocol::SymbolWireEntry>, String), crate::error::Failure> {
@@ -213,6 +239,7 @@ pub fn verify_npkg_bytes<'a>(
     pubkey: &noble_pcc::pqc_lms::LmsPublicKey,
     replay_policy: noble_witness_check::NpkgReplayPolicy<'_>,
 ) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
+    reject_dev_ci_pubkey(pubkey)?;
     let require_proof = matches!(replay_policy, noble_witness_check::NpkgReplayPolicy::RequireLiveReplay(_));
     let witness = noble_witness_check::verify_npkg_bytes(&noble_witness_check::NpkgVerifyRequest {
         npkg_bytes,
@@ -284,7 +311,7 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>,
     replay_policy: &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy<'_>,
 ) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
-    let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+    let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_admit(
         npkg_bytes,
         auth,
         replay_policy,
@@ -293,7 +320,30 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
     let s = view.structure();
     let payload = s.payload_slice();
     let executable_entry_vaddr = if payload.starts_with(&noble_pcc_core::elf64_loader::ELF_MAGIC) {
-        inspect_executable_entry(payload).unwrap_or(None)
+        let target_isa = match s
+            .symbols()
+            .first()
+            .and_then(|sym| noble_verify_core::npkg_core::NpkgCoreIsaProfile::parse_strict(sym.isa()))
+        {
+            Some(
+                noble_verify_core::npkg_core::NpkgCoreIsaProfile::X86_64Baseline
+                | noble_verify_core::npkg_core::NpkgCoreIsaProfile::X86_64Avx2
+                | noble_verify_core::npkg_core::NpkgCoreIsaProfile::X86_64Avx512Vl,
+            ) => noble_pcc_core::elf64_loader::TargetIsa::X86_64,
+            Some(noble_verify_core::npkg_core::NpkgCoreIsaProfile::Aarch64Neon) => {
+                noble_pcc_core::elf64_loader::TargetIsa::Aarch64
+            }
+            Some(noble_verify_core::npkg_core::NpkgCoreIsaProfile::Riscv64) => {
+                noble_pcc_core::elf64_loader::TargetIsa::Riscv64
+            }
+            Some(noble_verify_core::npkg_core::NpkgCoreIsaProfile::Wasm32) | None => {
+                return Err(crate::error::Failure::new(
+                    crate::error::E_PAYLOAD_SLICE,
+                    "ELF64 payload is invalid for non-ELF ISA profile",
+                ));
+            }
+        };
+        inspect_executable_entry_for_isa(payload, target_isa)?
     } else {
         None
     };
@@ -331,7 +381,8 @@ pub fn verify_npkg_v3_bytes_for_daemon<'a>(
         exec_text_blake3_hex: noble_verify_core::encode_hex(s.exec_text_blake3()),
         executable_entry_vaddr,
         is_live_replayed: true,
-        is_independent_kernel_verified: true,
+        // Single-kernel in-process NoStdLeanKernel replay is NOT triple-kernel verified.
+        is_independent_kernel_verified: view.independent_kernel_verified(),
         symbols,
         symtab_json,
     };

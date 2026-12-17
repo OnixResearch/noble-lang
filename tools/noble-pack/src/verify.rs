@@ -11,6 +11,38 @@ use crate::format::{
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+const DEV_CI_LMS_PUBKEY_BLAKE3: [u8; 32] = [
+    0x68, 0xb0, 0x37, 0xbd, 0x70, 0xad, 0xb2, 0xf7,
+    0x5b, 0x65, 0x67, 0x68, 0x00, 0xf5, 0xb6, 0xb3,
+    0x62, 0x38, 0x52, 0xfc, 0x83, 0x98, 0x41, 0x52,
+    0x76, 0x36, 0x8c, 0xce, 0x70, 0xf5, 0x4a, 0xd8,
+];
+
+fn is_dev_ci_lms_pubkey_hex(hex: &str) -> bool {
+    let trimmed = hex.trim();
+    if trimmed.len() != 112 && trimmed.len() != 120 {
+        return false;
+    }
+    let mut raw = Vec::with_capacity(trimmed.len() / 2);
+    let bytes = trimmed.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let Ok(s) = std::str::from_utf8(pair) else {
+            return false;
+        };
+        let Ok(v) = u8::from_str_radix(s, 16) else {
+            return false;
+        };
+        raw.push(v);
+    }
+    let top_pk = if raw.len() == 60 { &raw[4..60] } else { raw.as_slice() };
+    let digest = *blake3::hash(top_pk).as_bytes();
+    let mut diff = 0u8;
+    for (a, b) in digest.iter().zip(DEV_CI_LMS_PUBKEY_BLAKE3.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
 #[derive(Debug, Clone)]
 pub struct VerifyOptions {
     pub witness_bin: Option<PathBuf>,
@@ -236,6 +268,12 @@ pub fn verify_npkg_bytes(bytes: &[u8], opts: &VerifyOptions) -> Result<VerifyRep
     let pubkey = opts.lms_pubkey_hex.as_deref().ok_or_else(|| {
         "E_NPKG_VERIFY_USAGE: --lms-pubkey-hex required for witness check".to_string()
     })?;
+    if is_dev_ci_lms_pubkey_hex(pubkey) {
+        return Err(
+            "E_RELEASE_DEV_KEY_FORBIDDEN: CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden"
+                .to_string(),
+        );
+    }
 
     let witness_bin = opts.witness_bin.clone().ok_or_else(|| {
         "E_NPKG_VERIFY_USAGE: --witness-bin <ABS_PATH> is required for witness check (PATH lookup refused)"
