@@ -18,6 +18,7 @@ pub use noble_store_core::storage_port;
 
 pub mod bao_stream_verify;
 pub mod disk_store;
+pub mod foundry_daemon;
 pub mod gossip_mesh;
 pub mod iroh_transport;
 pub mod subtype_edge_store;

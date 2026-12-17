@@ -7,6 +7,7 @@
 
 pub mod canon;
 pub mod dossier;
+pub mod foundry_bridge;
 pub mod harness;
 pub mod identity;
 pub mod lean_spec;

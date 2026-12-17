@@ -24,6 +24,9 @@ use noble_iroh_store::core::{
 use noble_iroh_store::disk_store::{
     gc_unreferenced_blobs, write_file_atomic_nofollow, DataDirLayout, DiskBlobStore, DiskDocIndex,
 };
+use noble_iroh_store::foundry_daemon::{
+    run_live_autonomous_foundry_cycle, ALL_CANONICAL_STANDARD_IDS, MAX_FOUNDRY_ROUNDS,
+};
 use noble_iroh_store::fs_slot::{run_watch_sync_bounded, AtomicFsSlotTable};
 use noble_iroh_store::gossip_mesh::{GossipMeshConfig, GossipMeshNode, PeerExchangePolicy};
 use noble_iroh_store::iroh_transport::{IrohPeerNode, IrohRemoteClient};
@@ -63,7 +66,8 @@ fn print_usage() {
            mantle-export-bridge Export a canonically hashed Mantle crunch-store bridge manifest (re-verifying every envelope on disk)\n\
            mantle-verify-bridge Verify a Mantle crunch-store bridge manifest against a live Mantle store state dir\n\
            bao-encode           Encode a local artifact into a 4 KiB chunk-group BLAKE3 Bao stream JSON\n\
-           bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\n\
+           bao-verify           Fail-closed incremental 4 KiB Bao stream verification against --expected-root\n\
+           foundry-run          Run live zero-trust autonomous foundry closed loop (--standard <id|all>, --rounds <N>, --repo-root <dir>, --out <json>)\n\n\
          Verification Modes (--verify-mode):\n\
            npkg         (DEFAULT) `noble-witness-check verify-npkg --require-replayed`\n\
            package-so   `noble-witness-check verify-package-so --require-replayed`\n\
@@ -1344,6 +1348,58 @@ fn cmd_bao_verify(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn cmd_foundry_run(args: &[String]) -> Result<(), String> {
+    let standard_arg = opt_flag(args, "--standard").unwrap_or_else(|| "blake3".to_string());
+    let repo_root = PathBuf::from(opt_flag(args, "--repo-root").unwrap_or_else(|| ".".to_string()));
+    let rounds: usize = opt_flag(args, "--rounds")
+        .unwrap_or_else(|| "2".to_string())
+        .parse()
+        .map_err(|e| format!("invalid --rounds: {e}"))?;
+    if rounds == 0 || rounds > MAX_FOUNDRY_ROUNDS {
+        return Err(format!("--rounds ({rounds}) must be in 1..={MAX_FOUNDRY_ROUNDS}"));
+    }
+    let git_commit = opt_flag(args, "--git-commit").unwrap_or_else(|| "unpinned-local".to_string());
+
+    let standards: Vec<&str> = if standard_arg == "all" {
+        ALL_CANONICAL_STANDARD_IDS.to_vec()
+    } else {
+        vec![standard_arg.as_str()]
+    };
+
+    let mut logs = Vec::with_capacity(standards.len());
+    let mut total_admitted = 0u64;
+    let mut total_swapped = 0u64;
+    let mut total_rejected = 0u64;
+    for std_id in &standards {
+        let log = run_live_autonomous_foundry_cycle(&repo_root, std_id, rounds, git_commit.clone())
+            .map_err(|e| e.to_string())?;
+        log.verify_hash_chain().map_err(|e| e.to_string())?;
+        total_admitted = total_admitted.saturating_add(log.admitted_count);
+        total_swapped = total_swapped.saturating_add(log.swapped_count);
+        total_rejected = total_rejected.saturating_add(log.rejected_count);
+        logs.push(log);
+    }
+
+    let summary = serde_json::json!({
+        "status": "foundry_cycle_verified",
+        "standards_run": standards.len(),
+        "rounds_per_standard": rounds,
+        "total_admitted": total_admitted,
+        "total_swapped": total_swapped,
+        "total_rejected": total_rejected,
+        "all_hash_chains_verified": true,
+        "logs": logs,
+    });
+    let pretty =
+        serde_json::to_string_pretty(&summary).map_err(|e| format!("serialize foundry log: {e}"))?;
+    if let Some(out_path) = opt_flag(args, "--out") {
+        write_file_atomic_nofollow(Path::new(&out_path), pretty.as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    println!("{pretty}");
+    Ok(())
+}
+
 #[cfg(test)]
 mod bao_cli_tests {
     use super::*;
@@ -1458,6 +1514,7 @@ async fn main() {
         "mantle-verify-bridge" => cmd_mantle_verify_bridge(rest),
         "bao-encode" => cmd_bao_encode(rest),
         "bao-verify" => cmd_bao_verify(rest),
+        "foundry-run" => cmd_foundry_run(rest),
         "-h" | "--help" | "help" => {
             print_usage();
             Ok(())
