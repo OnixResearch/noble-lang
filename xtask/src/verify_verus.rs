@@ -1,2 +1,1659 @@
 #![forbid(unsafe_code)]
-pub fn run(_args: &[String]) -> Result<(), String> { Err("not yet implemented".into()) }
+//! Pinned Verus verification closure + static hygiene + in-process reviewed-property pins +
+//! strict `noble-ci-gates verus-ast-audit` gate.
+//!
+//! Pure-Rust port of `scripts/verify-verus.sh` (zero Python/jq/bash dependencies).
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::Value;
+
+use crate::util;
+use crate::verus_pins::{
+    self, find_matching_delim, is_ident_cont, is_ident_start, normalize_path,
+    DEFAULT_PINS_REL_PATH,
+};
+
+pub const PINNED_VERUS_ROOT: &str =
+    "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce";
+pub const PINNED_RUST_SYSROOT: &str =
+    "/nix/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0";
+pub const PINNED_VERUS_BIN: &str =
+    "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin/verus";
+pub const PINNED_VERUS_LIBEXEC: &str =
+    "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
+
+pub const MIN_VERIFIED_COUNT: u64 = 949;
+
+/// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
+/// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
+pub const PINNED_CLOSURE_SHA256: &[(&str, &str)] = &[
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/bin/verus",
+        "e97fca26f0e211aa1680f867f07c25e1650c6fc97a05facc1288e57867918a4a",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/verus",
+        "2de519fd8ea7324907f9648ae854bffc645bcaa99ca38c16dd6abb1a15353d30",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/rust_verify",
+        "57997c535f322ab3d82c557986c92ffe0f2589f03f706aee21a64bdb09a01e5c",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/z3",
+        "5748c782fcd0225c6e5f2145359204b5ac4c3c572fdb6841b312de2e8d47ad12",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/rustup",
+        "205eab09fad051a7828556aea586e7e0ad1b4c75eb898e5dc0fc1783784f8520",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libvstd.rlib",
+        "dccbec88914b1805769454cf52e90eef7f0620dcaa795adce61f0ff6b7216835",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/vstd.vir",
+        "49cedee5b952c796a9291967b5a0e23544456e8efd2edb1b4d1af08a28b1cc68",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_builtin.rlib",
+        "e2d25264f811e6cc72d874480844b86b69f69bc69d5918fb90feaee4e08ec2e0",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_builtin_macros.so",
+        "0ef472e6d3e923fdd89a7ab4c75fda473f10503439e65ccc69b52c4895b47aef",
+    ),
+    (
+        "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus/libverus_state_machines_macros.so",
+        "2718d812b9dfdb34b6da37a5fd8572badf452e0350c4222ad2dfb5263db62558",
+    ),
+    (
+        "/nix/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/bin/rustc",
+        "e87db02f49d7483be0af7f5aae9cc9a32147b769f8cd65410ff8c301e80a3184",
+    ),
+    (
+        "/nix/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/lib/librustc_driver-6108105cd7e839cf.so",
+        "8d428cc4d88fc5976688e78e3c56e497c1abec1ea6b637c07cddba6202ebc0da",
+    ),
+    (
+        "/nix/store/ksynhkxwbvcw2mq1sshj3q6h0zylwnb3-rust-default-1.95.0/lib/libLLVM.so.22.1-rust-1.95.0-stable",
+        "55fbaa8304cf3ad5c4c1b7cc62af92d2215c6558c97cb577211c0941f2dbb10b",
+    ),
+];
+
+/// Complete 288-item named production obligation roster for `noble-pcc-core` & `noble-pcc-elf-core`.
+pub const REQUIRED_FUNCS: &[&str] = &[
+    "lib::elf64_loader::read_u16_le",
+    "lib::elf64_loader::read_u32_le",
+    "lib::elf64_loader::read_u64_le",
+    "lib::elf64_loader::parse_elf64_header",
+    "lib::elf64_loader::validate_pt_load_geometry",
+    "lib::elf64_loader::validate_pvh_physical_placement",
+    "lib::elf64_loader::find_containing_pt_load",
+    "lib::elf64_loader::elf_sysv_hash",
+    "lib::elf64_loader::elf_gnu_hash",
+    "lib::elf64_loader::validate_static_pvh_phdr_and_shdr",
+    "lib::elf64_loader::validate_dynamic_carrier_header_and_pt_loads",
+    "lib::dag_scc_core::validate_ind_block_membership",
+    "lib::dag_scc_core::validate_quot_eq_single_ctor",
+    "lib::dag_scc_core::is_valid_delta_str_segment",
+    "lib::dag_scc_core::is_valid_struct_proj_target",
+    "lib::dag_scc_core::lemma_valid_str_seg_never_hash_digits",
+    "lib::bound_dominance_core::prove_affine_dominates_domain",
+    "lib::bound_dominance_core::prove_affine_no_u64_overflow",
+    "lib::bound_dominance_core::prove_nested_siblings_non_overlapping",
+    "lib::interval_math::range_end_checked",
+    "lib::interval_math::ranges_disjoint_checked",
+    "lib::interval_math::ensure_ranges_disjoint",
+    "lib::interval_math::merge_sorted_intervals_in_place",
+    "lib::interval_math::validate_canonical_intervals",
+    "lib::interval_math::point_in_canonical",
+    "lib::interval_math::interval_contained_in_canonical",
+    "lib::interval_math::compute_unverified_exec_bytes",
+    "lib::interval_math::check_monotonic_unverified_gate",
+    "lib::interval_math::lemma_canonical_pairwise_separated_pair",
+    "lib::interval_math::lemma_canonical_pairwise_separated",
+    "lib::interval_math::lemma_canonical_sum_bounded",
+    "lib::interval_math::lemma_sorted_lo_monotonic",
+    "lib::interval_math::lemma_canonical_interval_containment_equiv",
+    "lib::interval_math::lemma_unverified_monotonic",
+    "lib::extent_math::is_valid_pow2_align",
+    "lib::extent_math::checked_nonnegative_i64",
+    "lib::extent_math::half_open_ranges_disjoint",
+    "lib::extent_math::check_ptr_nonnull_aligned_nowrap",
+    "lib::extent_math::checked_const_access_end_bytes",
+    "lib::extent_math::checked_loop_iter_extent_bytes",
+    "lib::extent_math::checked_monotone_loop_acc_extent_bytes",
+    "lib::extent_math::checked_stack_arena_range",
+    "lib::extent_math::check_three_region_call_geometry",
+    "lib::extent_math::lemma_half_open_disjoint_iff",
+    "lib::extent_math::lemma_u128_stride_mul_no_overflow",
+    "lib::extent_math::lemma_unbounded_constants_exact",
+    "lib::extent_math::lemma_standard_pow2_aligns_valid",
+    "lib::extent_math::lemma_loop_iter_exact_bound",
+    "lib::extent_math::lemma_monotone_acc_le_step",
+    "lib::extent_math::lemma_monotone_loop_acc_exact_bound",
+    "lib::extent_math::lemma_three_region_valid_implies_pointwise_safety",
+    "lib::linear_ring::init_linear_ring",
+    "lib::linear_ring::ring_in_flight",
+    "lib::linear_ring::ring_try_produce",
+    "lib::linear_ring::ring_try_consume",
+    "lib::linear_ring::validate_ring_ownership",
+    "lib::linear_ring::lemma_owner_conservation",
+    "lib::linear_ring::lemma_mask_in_bounds",
+    "lib::linear_ring::lemma_wrapping_in_flight_produce",
+    "lib::linear_ring::lemma_wrapping_in_flight_consume",
+    "lib::linear_ring::lemma_full_cycle_preserves_conservation",
+    "lib::cap_arena::attenuate_rights",
+    "lib::cap_arena::validate_arena_table_disjoint",
+    "lib::cap_arena::transfer_arena_ownership",
+    "lib::cap_arena::lookup_cap_handle",
+    "lib::cap_arena::delegate_cap_handle",
+    "lib::cap_arena::revoke_cap_handle",
+    "lib::cap_arena::scheme_kind_eq",
+    "lib::cap_arena::validate_scheme_registry",
+    "lib::cap_arena::lookup_scheme_provider",
+    "lib::cap_arena::validate_cap_and_scheme_consistency",
+    "lib::cap_arena::lemma_cap_right_constants_exact",
+    "lib::cap_arena::lemma_attenuate_rights_monotone",
+    "lib::cap_arena::lemma_delegate_rights_subset",
+    "lib::cap_arena::lemma_valid_arena_table_unique_owner",
+    "lib::cap_arena::lemma_transfer_preserves_arena_count",
+    "lib::ca_fs::blocks_for_bytes",
+    "lib::ca_fs::validate_superblock",
+    "lib::ca_fs::validate_cafs_extents",
+    "lib::ca_fs::plan_append_extent",
+    "lib::ca_fs::lemma_append_disjoint_from_committed",
+    "lib::mesh_proto::mesh_op_from_u8",
+    "lib::mesh_proto::mesh_op_to_u8",
+    "lib::mesh_proto::encode_mesh_header",
+    "lib::mesh_proto::decode_mesh_header",
+    "lib::mesh_proto::delegate_mesh_capability",
+    "lib::mesh_proto::check_mesh_delegation_attenuated",
+    "lib::mesh_proto::lemma_mesh_op_roundtrip",
+    "lib::mesh_proto::lemma_mesh_header_roundtrip",
+    "lib::mesh_proto::lemma_mesh_decode_canonical",
+    "lib::mesh_proto::lemma_mesh_delegate_attenuates",
+    "lib::mesh_proto::lemma_mesh_delegate_chain_subset",
+    "lib::sip_loader::validate_sip_contract",
+    "lib::sip_loader::validate_sip_admission",
+    "lib::sip_loader::check_hotswap_subsumption",
+    "lib::sip_loader::transition_migration_state",
+    "lib::sip_loader::lemma_sip_arena_flags_exact",
+    "lib::sip_loader::lemma_admitted_arenas_extend_valid_table",
+    "lib::sip_loader::lemma_hotswap_subsumption_reflexive",
+    "lib::sip_loader::lemma_hotswap_subsumption_transitive",
+    "lib::sip_loader::lemma_no_skip_freeze",
+    "lib::sip_loader::lemma_post_transfer_step_closed",
+    "lib::sip_loader::lemma_no_split_brain_after_transfer",
+    "lib::pvh_pt_audit::audit_r5_boot_image",
+    "lib::pvh_pt_audit::audit_r5_embedded_page_tables",
+    "lib::pvh_pt_audit::collect_and_validate_pt_loads",
+    "lib::pvh_pt_audit::check_static_sections",
+    "lib::pvh_pt_audit::scan_pt_note_stream",
+    "lib::pvh_pt_audit::find_unique_xen_phys32_note",
+    "lib::pvh_pt_audit::resolve_file_backed_table_page",
+    "lib::pvh_pt_audit::require_file_backed_rx_range",
+    "lib::pvh_pt_audit::walk_pt_level",
+    "lib::pvh_pt_audit::walk_pd_level",
+    "lib::pvh_pt_audit::walk_pdpt_level",
+    "lib::pvh_pt_audit::walk_pml4_root",
+    "lib::pvh_pt_audit::check_no_writable_exec_aliases",
+    "lib::pvh_pt_audit::translate_4k_page",
+    "lib::pvh_pt_audit::check_r5_required_exec_translations",
+    "lib::pvh_pt_audit::lemma_va_indices_bounds",
+    "lib::pvh_pt_audit::lemma_pte_addr_4k_bounds",
+    "lib::pvh_pt_audit::lemma_pte_addr_2m_bounds",
+    "lib::pvh_pt_audit::lemma_same_4k_page_indices",
+    "lib::pvh_pt_audit::lemma_r5_rx_page_aligned_canonical",
+    "lib::pvh_pt_audit::lemma_elf_static_pvh_loads_from_bound",
+    "lib::pvh_pt_audit::lemma_unique_pt_load_file_backing_rec",
+    "lib::pvh_pt_audit::lemma_global_wx_and_zero_writable_alias",
+    "lib::pvh_pt_audit::is_valid_static_pvh_boot_layout",
+    "lib::pvh_pt_audit::check_layout_exec_file_backing",
+    "lib::pvh_pt_audit::check_interval_exec_translations",
+    "lib::pvh_pt_audit::check_layout_exec_translations",
+    "lib::pvh_pt_audit::audit_static_pvh_embedded_page_tables",
+    "lib::pvh_pt_audit::audit_static_pvh_boot_image",
+    "lib::pvh_pt_audit::audit_static_pvh_boot_image_strict_ro_pt",
+    "lib::pvh_pt_audit::lemma_low_ram_page_aligned_canonical",
+    "lib::pvh_pt_audit::lemma_exec_byte_in_exec_pages",
+    "lib::pvh_pt_audit::lemma_valid_layout_exec_pages_disjoint_from_guard",
+    "lib::pvh_pt_audit::lemma_r5_boot_layout_valid",
+    "lib::pvh_pt_audit::lemma_r5_composed_boot_layout_valid",
+    "lib::pvh_pt_audit::lemma_r5_boot_layout_equiv_r5_exec",
+    "lib::pvh_pt_audit::lemma_va_from_indices_2m",
+    "lib::pvh_pt_audit::lemma_va_from_indices_4k",
+    "lib::pvh_pt_audit::check_exec_leaves_covered_by_layout",
+    "lib::pvh_pt_audit::lemma_exact_exec_page_closure",
+    "lib::admission_core::required_props_for_profile",
+    "lib::admission_core::admit_policy_decision",
+    "lib::admission_core::check_nested_leakage_monotonicity",
+    "lib::admission_core::check_witness_leakage_coherence",
+    "lib::admission_core::check_witness_leakage_coherence_full",
+    "lib::admission_core::checked_bound_add_u64",
+    "lib::admission_core::checked_bound_mul_u64",
+    "lib::admission_core::checked_bound_eval_affine",
+    "lib::admission_core::validate_stack_bound_against_evidence",
+    "lib::admission_core::validate_receipt_bound_authority_coupling",
+    "lib::admission_core::validate_proof_commit_offline_gate",
+    "lib::admission_core::lemma_required_props_monotone",
+    "lib::admission_core::lemma_release_rejects_bounded_domain",
+    "lib::admission_core::lemma_nested_leakage_monotone_transitive",
+    "lib::admission_core::lemma_witness_leakage_coherent_full_implies_basic",
+    "lib::linked_window_core::validate_callee_placement_window",
+    "lib::linked_window_core::check_composed_stack_budget",
+    "lib::linked_window_core::check_inclusive_step_sum",
+    "lib::linked_window_core::lemma_placement_window_pointwise_subset",
+    "lib::npkg_header_core::validate_npkg_header_geometry",
+    "lib::npkg_header_core::validate_npkg_v2_slice_entry",
+    "lib::npkg_header_core::validate_npkg_file_sections_disjoint",
+    "lib::npkg_header_core::lemma_npkg_header_geometry_contained",
+    "lib::npkg_header_core::lemma_npkg_v2_slice_entry_contained",
+    "lib::wx_hotswap_core::WxPageSlot::base_vaddr",
+    "lib::wx_hotswap_core::WxPageSlot::num_pages",
+    "lib::wx_hotswap_core::WxPageSlot::code_len",
+    "lib::wx_hotswap_core::WxPageSlot::generation",
+    "lib::wx_hotswap_core::WxPageSlot::perm",
+    "lib::wx_hotswap_core::WxPageSlot::admission_verified",
+    "lib::wx_hotswap_core::WxPageSlot::bytes_hash_matched",
+    "lib::wx_hotswap_core::WxPageSlot::tlb_flushed",
+    "lib::wx_hotswap_core::wx_begin_stage",
+    "lib::wx_hotswap_core::wx_seal_rx_after_verify",
+    "lib::wx_hotswap_core::wx_mark_tlb_flushed",
+    "lib::wx_hotswap_core::wx_commit_hotswap",
+    "lib::wx_hotswap_core::wx_can_execute",
+    "lib::wx_hotswap_core::lemma_wx_hotswap_monotone_generation",
+    "lib::wx_hotswap_core::lemma_wx_never_writable_and_executable",
+    "lib::wx_hotswap_core::lemma_wx_revoked_cannot_execute",
+    "lib::nld1_nfat_core::nld1_effective_wire_cap",
+    "lib::nld1_nfat_core::parse_nld1_header_envelope",
+    "lib::nld1_nfat_core::validate_nld1_table_bounds",
+    "lib::nld1_nfat_core::validate_nld1_base_decl_count",
+    "lib::nld1_nfat_core::parse_and_validate_nld1_header",
+    "lib::nld1_nfat_core::validate_nld1_section_layout",
+    "lib::nld1_nfat_core::validate_nld1_cursor_advance",
+    "lib::nld1_nfat_core::validate_nld1_stream_exhaustion",
+    "lib::nld1_nfat_core::validate_nld1_contiguous_sections",
+    "lib::nld1_nfat_core::parse_nfat_header",
+    "lib::nld1_nfat_core::parse_nfat_slice_record",
+    "lib::nld1_nfat_core::validate_nfat_slice_table",
+    "lib::nld1_nfat_core::validate_nfat_directory_strict_16",
+    "lib::nld1_nfat_core::check_zero_byte_span",
+    "lib::nld1_nfat_core::verify_nfat_slice_table_and_zero_gaps",
+    "lib::nld1_nfat_core::lemma_nld1_envelope_partition_disjoint",
+    "lib::nld1_nfat_core::lemma_nld1_section_layout_disjoint_and_exhaustive",
+    "lib::nld1_nfat_core::lemma_nld1_contiguous_ends_monotone_pair",
+    "lib::nld1_nfat_core::lemma_nld1_contiguous_sections_pairwise_disjoint",
+    "lib::nld1_nfat_core::lemma_nfat_dir_end_aligned16",
+    "lib::nld1_nfat_core::lemma_nfat_increasing_pair_disjoint",
+    "lib::nld1_nfat_core::lemma_nfat_slices_pairwise_disjoint",
+    "lib::nld1_nfat_core::lemma_nfat_slice_sum_bounded",
+    "lib::nld1_nfat_core::lemma_nfat_outside_slices_in_some_gap",
+    "lib::nld1_nfat_core::lemma_nfat_strict16_implies_align8",
+    "lib::store_link_core::align_up_16_u64",
+    "lib::store_link_core::parse_contract_id256",
+    "lib::store_link_core::contract_id256_eq",
+    "lib::store_link_core::validate_nsto_layout_bounds",
+    "lib::store_link_core::parse_nsto_header",
+    "lib::store_link_core::parse_nsto_entry_record",
+    "lib::store_link_core::validate_nsto_entry_record",
+    "lib::store_link_core::validate_nsto_entry_table",
+    "lib::store_link_core::validate_nsto_contract_ids_unique",
+    "lib::store_link_core::validate_x86_trampoline_jmp_rel32",
+    "lib::store_link_core::validate_a64_trampoline_b_imm26",
+    "lib::store_link_core::validate_nsto_trampolines",
+    "lib::store_link_core::validate_nsto_zero_padding_gap",
+    "lib::store_link_core::validate_x86_code_gap",
+    "lib::store_link_core::validate_a64_code_gap",
+    "lib::store_link_core::validate_nsto_code_gaps",
+    "lib::store_link_core::validate_base_region",
+    "lib::store_link_core::validate_base_table_disjoint_wx",
+    "lib::store_link_core::resolve_base_table_slot_addr",
+    "lib::store_link_core::check_entry_hotswap_subsumption",
+    "lib::store_link_core::check_nsto_hotswap_subsumption",
+    "lib::store_link_core::parse_nsto_dep_record",
+    "lib::store_link_core::check_hotswap_dep_not_evicted",
+    "lib::store_link_core::validate_nsto_dep_graph_acyclic",
+    "lib::store_link_core::lemma_topological_rank_implies_no_directed_cycle",
+    "lib::store_link_core::lemma_a64_b_encoding_roundtrip",
+    "lib::store_link_core::lemma_nsto_table_end_aligned16",
+    "lib::store_link_core::lemma_nsto_layout_partition_disjoint",
+    "lib::store_link_core::lemma_nsto_entries_increasing_pair_disjoint",
+    "lib::store_link_core::lemma_nsto_trampolines_and_bodies_disjoint",
+    "lib::store_link_core::lemma_x86_trampoline_direct_target_and_no_indirect_gadget",
+    "lib::store_link_core::lemma_a64_trampoline_direct_target_and_brk_guard",
+    "lib::store_link_core::lemma_base_table_4k_page_disjoint",
+    "lib::store_link_core::lemma_base_slot_addr_in_region",
+    "lib::store_link_core::lemma_hotswap_subsumption_reflexive",
+    "lib::store_link_core::lemma_hotswap_subsumption_transitive",
+    "lib::text_early_cutoff::Blake3HasherNoStd::default",
+    "lib::text_early_cutoff::Blake3HasherNoStd::new",
+    "lib::text_early_cutoff::Blake3HasherNoStd::update",
+    "lib::text_early_cutoff::Blake3HasherNoStd::finalize",
+    "lib::text_early_cutoff::TextManifestDigestV1::compute",
+    "lib::text_early_cutoff::TextManifestDigestV1::from_text_and_manifest_digest",
+    "lib::text_early_cutoff::TextManifestDigestV1::from_digests",
+    "lib::text_early_cutoff::TextManifestDigestV1::verify_integrity",
+    "lib::text_early_cutoff::blake3_hash_nostd",
+    "lib::text_early_cutoff::compute_text_manifest_digest",
+    "lib::text_early_cutoff::text_manifest_digest_from_text_and_manifest_digest",
+    "lib::text_early_cutoff::text_manifest_digest_from_digests",
+    "lib::text_early_cutoff::verify_text_manifest_digest_integrity",
+    "lib::text_early_cutoff::evaluate_floating_npkg_cutoff",
+    "lib::text_early_cutoff::evaluate_floating_npkg_cutoff_from_bytes",
+    "lib::hss_state_core::validate_hss_leaf_cursor",
+    "lib::hss_state_core::advance_hss_leaf_cursor",
+    "lib::hss_state_core::verify_journal_matches_cursor",
+    "lib::hss_state_core::verify_child_cache_matches_l0",
+    "lib::hss_state_core::lemma_hss_cursor_bijection",
+    "lib::hss_state_core::lemma_hss_lex_strict_order",
+    "lib::hss_state_core::lemma_hss_sequence_strictly_increasing",
+    "lib::egress_core::normalize_posix_path_segments",
+    "lib::egress_core::classify_sensitive_normalized_path",
+    "lib::egress_core::is_sensitive_normalized_path",
+    "lib::egress_core::has_url_authority_at_sign",
+    "lib::egress_core::invisible_utf8_confusable_len_at",
+    "lib::egress_core::strip_invisible_utf8_confusables",
+    "lib::egress_core::lemma_normalized_has_no_dot_segments",
+    "lib::egress_core::lemma_url_authority_at_sign_catches_userinfo",
+    "lib::egress_core::lemma_strip_invisible_utf8_skips_soft_hyphen",
+    "lib::dossier_gate_core::check_mutation_kill_gate",
+    "lib::dossier_gate_core::check_upper_bound_grade_subsumption",
+    "lib::dossier_gate_core::check_float_mode_subsumption",
+    "lib::dossier_gate_core::check_sparse_grade_subsumption",
+    "lib::dossier_gate_core::lemma_sparse_grade_subsumption_reflexive",
+    "lib::dossier_gate_core::lemma_sparse_grade_subsumption_transitive",
+    "lib::canonical_encode_core::encode_lp_frame",
+    "lib::canonical_encode_core::decode_lp_frame",
+    "lib::canonical_encode_core::encode_lp_pair",
+    "lib::canonical_encode_core::lemma_lp_frame_roundtrip_with_suffix",
+    "lib::canonical_encode_core::lemma_lp_frame_roundtrip",
+    "lib::canonical_encode_core::lemma_lp_frame_injective",
+    "lib::canonical_encode_core::lemma_lp_pair_injective",
+];
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn verify_pinned_closure() -> Result<(), String> {
+    if env::var_os("VERUS_BIN").is_some() {
+        return Err(
+            "ERROR [E_VERUS_UNPINNED_OVERRIDE_FORBIDDEN]: VERUS_BIN env override is forbidden in \
+             release mode; pass --allow-unpinned-verus for unpinned diagnostics only"
+                .to_string(),
+        );
+    }
+    if env::var_os("VERUS_Z3_PATH").is_some() {
+        return Err(
+            "ERROR [E_VERUS_UNPINNED_OVERRIDE_FORBIDDEN]: VERUS_Z3_PATH env override is forbidden \
+             in release mode; pass --allow-unpinned-verus for unpinned diagnostics only"
+                .to_string(),
+        );
+    }
+
+    for &(artifact, expected_sha) in PINNED_CLOSURE_SHA256 {
+        let p = Path::new(artifact);
+        if fs::File::open(p).is_err() {
+            return Err(format!(
+                "ERROR [E_VERUS_CLOSURE_MISSING]: missing pinned closure artifact: {artifact}"
+            ));
+        }
+        let resolved = fs::canonicalize(p).map_err(|e| {
+            format!(
+                "ERROR [E_VERUS_CLOSURE_UNANCHORED]: failed to resolve '{artifact}': {e}"
+            )
+        })?;
+        let resolved_str = resolved.to_string_lossy();
+        if !resolved_str.starts_with("/nix/store/") || !resolved.is_file() {
+            return Err(format!(
+                "ERROR [E_VERUS_CLOSURE_UNANCHORED]: closure artifact '{artifact}' resolved outside /nix/store/ ('{resolved_str}')"
+            ));
+        }
+        let actual_sha = util::sha256_file_hex(&resolved)?;
+        if actual_sha != expected_sha {
+            return Err(format!(
+                "ERROR [E_VERUS_CLOSURE_SHA256_MISMATCH]: {artifact}: expected {expected_sha}, got {actual_sha}"
+            ));
+        }
+    }
+
+    let exec_bins = [
+        PathBuf::from(PINNED_VERUS_BIN),
+        Path::new(PINNED_VERUS_LIBEXEC).join("verus"),
+        Path::new(PINNED_VERUS_LIBEXEC).join("rust_verify"),
+        Path::new(PINNED_VERUS_LIBEXEC).join("z3"),
+    ];
+    if !exec_bins.iter().all(|b| is_executable_file(b)) {
+        return Err(
+            "ERROR [E_VERUS_CLOSURE_NOT_EXECUTABLE]: pinned Verus closure binaries are not executable"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Static Anti-Cheat Token Scanner (zero grep/Python)
+// ---------------------------------------------------------------------------
+
+const FORBIDDEN_WORDS: &[&str] = &[
+    "assume",
+    "admit",
+    "external_body",
+    "assume_specification",
+    "external_fn_specification",
+    "external_type_specification",
+    "external",
+    "unsafe",
+    "macro_rules",
+    "include",
+];
+
+fn match_literal(chars: &[char], pos: usize, lit: &str) -> Option<usize> {
+    let mut i = pos;
+    for expected in lit.chars() {
+        if i >= chars.len() || chars[i] != expected {
+            return None;
+        }
+        i += 1;
+    }
+    Some(i)
+}
+
+fn match_word(chars: &[char], pos: usize, word: &str) -> Option<usize> {
+    if pos > 0 && is_ident_cont(chars[pos - 1]) {
+        return None;
+    }
+    let end = match_literal(chars, pos, word)?;
+    if end < chars.len() && is_ident_cont(chars[end]) {
+        return None;
+    }
+    Some(end)
+}
+
+fn skip_ws(chars: &[char], mut pos: usize) -> usize {
+    while pos < chars.len() && chars[pos].is_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn line_has_forbidden_token(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        // 1. Standalone forbidden identifier words
+        if is_ident_start(chars[i]) && (i == 0 || !is_ident_cont(chars[i - 1])) {
+            let mut end = i + 1;
+            while end < n && is_ident_cont(chars[end]) {
+                end += 1;
+            }
+            let word: String = chars[i..end].iter().collect();
+            if FORBIDDEN_WORDS.contains(&word.as_str()) {
+                return Some(word);
+            }
+            // `verifier::axiom\b`
+            if word == "verifier" && match_literal(&chars, end, "::").is_some() {
+                if match_word(&chars, end + 2, "axiom").is_some() {
+                    return Some("verifier::axiom".to_string());
+                }
+            }
+            // `\baxiom\s+(?:(?:proof|broadcast)\s+)?fn\b`
+            if word == "axiom" {
+                let p1 = skip_ws(&chars, end);
+                if p1 > end {
+                    if match_word(&chars, p1, "fn").is_some() {
+                        return Some("axiom fn".to_string());
+                    }
+                    if let Some(after_mod) =
+                        match_word(&chars, p1, "proof").or_else(|| match_word(&chars, p1, "broadcast"))
+                    {
+                        let p2 = skip_ws(&chars, after_mod);
+                        if p2 > after_mod && match_word(&chars, p2, "fn").is_some() {
+                            return Some("axiom proof/broadcast fn".to_string());
+                        }
+                    }
+                }
+            }
+            i = end;
+            continue;
+        }
+        // 2. `#!?\[\s*(allow|expect)\b`
+        if chars[i] == '#' {
+            let mut p = i + 1;
+            if p < n && chars[p] == '!' {
+                p += 1;
+            }
+            if p < n && chars[p] == '[' {
+                let p2 = skip_ws(&chars, p + 1);
+                if match_word(&chars, p2, "allow").is_some() {
+                    return Some("#[allow]".to_string());
+                }
+                if match_word(&chars, p2, "expect").is_some() {
+                    return Some("#[expect]".to_string());
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn check_forbidden_tokens(rs_files: &[PathBuf]) -> Result<(), String> {
+    for path in rs_files {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let stripped = verus_pins::strip_comments_and_strings(&raw);
+        for (idx, line) in stripped.lines().enumerate() {
+            if let Some(tok) = line_has_forbidden_token(line) {
+                return Err(format!(
+                    "{}:{}:{}\nERROR [E_VERUS_FORBIDDEN_TOKEN]: forbidden Verus bypass / axiom / unsafe / macro_rules / include / #[allow] / #[expect] token `{tok}` found in {}",
+                    path.display(),
+                    idx + 1,
+                    line,
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Module-List Parity & Recursive Boolean `#[cfg(...)]` Audit
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+enum CfgExpr {
+    Ghost,
+    Test,
+    Atom(String),
+    Not(Box<CfgExpr>),
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+}
+
+fn tokenize_cfg(expr: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = expr.chars().collect();
+    let n = chars.len();
+    let mut tokens = Vec::new();
+    let mut pos = 0usize;
+    while pos < n {
+        if chars[pos].is_whitespace() {
+            pos += 1;
+            continue;
+        }
+        match chars[pos] {
+            '(' | ')' | ',' | '=' => {
+                tokens.push(chars[pos].to_string());
+                pos += 1;
+            }
+            '"' => {
+                let start = pos;
+                pos += 1;
+                while pos < n && chars[pos] != '"' {
+                    pos += 1;
+                }
+                if pos >= n {
+                    return None;
+                }
+                pos += 1;
+                tokens.push(chars[start..pos].iter().collect());
+            }
+            c if is_ident_start(c) => {
+                let start = pos;
+                pos += 1;
+                while pos < n && (is_ident_cont(chars[pos]) || chars[pos] == ':') {
+                    pos += 1;
+                }
+                tokens.push(chars[start..pos].iter().collect());
+            }
+            _ => return None,
+        }
+    }
+    Some(tokens)
+}
+
+fn parse_cfg_expr(tokens: &[String], mut idx: usize) -> Option<(CfgExpr, usize)> {
+    if idx >= tokens.len() {
+        return None;
+    }
+    let name = tokens[idx].as_str();
+    if matches!(name, "(" | ")" | "," | "=") {
+        return None;
+    }
+    idx += 1;
+    if idx < tokens.len() && tokens[idx] == "(" {
+        idx += 1;
+        let mut args = Vec::new();
+        while idx < tokens.len() && tokens[idx] != ")" {
+            let (sub, next_idx) = parse_cfg_expr(tokens, idx)?;
+            args.push(sub);
+            idx = next_idx;
+            if idx < tokens.len() && tokens[idx] == "," {
+                idx += 1;
+            }
+        }
+        if idx >= tokens.len() || tokens[idx] != ")" {
+            return None;
+        }
+        idx += 1;
+        return match name {
+            "not" => {
+                if args.len() != 1 {
+                    None
+                } else {
+                    Some((CfgExpr::Not(Box::new(args.remove(0))), idx))
+                }
+            }
+            "all" => Some((CfgExpr::All(args), idx)),
+            "any" => Some((CfgExpr::Any(args), idx)),
+            _ => Some((CfgExpr::Atom(format!("{name}(...)")), idx)),
+        };
+    }
+    if idx + 1 < tokens.len() && tokens[idx] == "=" {
+        let val = &tokens[idx + 1];
+        idx += 2;
+        return Some((CfgExpr::Atom(format!("{name}={val}")), idx));
+    }
+    match name {
+        "verus_keep_ghost" => Some((CfgExpr::Ghost, idx)),
+        "test" => Some((CfgExpr::Test, idx)),
+        _ => Some((CfgExpr::Atom(name.to_string()), idx)),
+    }
+}
+
+fn collect_cfg_atoms(node: &CfgExpr, atoms: &mut BTreeSet<String>) {
+    match node {
+        CfgExpr::Atom(name) => {
+            atoms.insert(name.clone());
+        }
+        CfgExpr::Not(inner) => collect_cfg_atoms(inner, atoms),
+        CfgExpr::All(children) | CfgExpr::Any(children) => {
+            for ch in children {
+                collect_cfg_atoms(ch, atoms);
+            }
+        }
+        CfgExpr::Ghost | CfgExpr::Test => {}
+    }
+}
+
+fn eval_cfg(node: &CfgExpr, ghost: bool, is_test: bool, env_map: &BTreeMap<&str, bool>) -> bool {
+    match node {
+        CfgExpr::Ghost => ghost,
+        CfgExpr::Test => is_test,
+        CfgExpr::Atom(name) => *env_map.get(name.as_str()).unwrap_or(&false),
+        CfgExpr::Not(inner) => !eval_cfg(inner, ghost, is_test, env_map),
+        CfgExpr::All(children) => children.iter().all(|ch| eval_cfg(ch, ghost, is_test, env_map)),
+        CfgExpr::Any(children) => children.iter().any(|ch| eval_cfg(ch, ghost, is_test, env_map)),
+    }
+}
+
+pub fn cfg_predicate_bypasses_verus(pred_str: &str) -> bool {
+    if !pred_str.contains("verus_keep_ghost") {
+        return false;
+    }
+    let Some(tokens) = tokenize_cfg(pred_str) else {
+        return true; // fail closed
+    };
+    if tokens.is_empty() {
+        return true;
+    }
+    let Some((node, end_idx)) = parse_cfg_expr(&tokens, 0) else {
+        return true; // fail closed on unparseable cfg mentioning verus_keep_ghost
+    };
+    if end_idx != tokens.len() {
+        return true;
+    }
+    let mut atoms = BTreeSet::new();
+    collect_cfg_atoms(&node, &mut atoms);
+    if atoms.len() > 12 {
+        return true;
+    }
+    let atom_list: Vec<String> = atoms.into_iter().collect();
+    let combinations = 1usize << atom_list.len();
+    for mask in 0..combinations {
+        let mut env_map = BTreeMap::new();
+        for (bit, name) in atom_list.iter().enumerate() {
+            env_map.insert(name.as_str(), ((mask >> bit) & 1) != 0);
+        }
+        if eval_cfg(&node, false, false, &env_map) && !eval_cfg(&node, true, false, &env_map) {
+            return true;
+        }
+    }
+    false
+}
+
+fn blank_span_preserving_newlines(chars: &mut [char], start: usize, end: usize) {
+    let hi = end.min(chars.len());
+    for c in &mut chars[start..hi] {
+        if *c != '\n' {
+            *c = ' ';
+        }
+    }
+}
+
+/// Blank `#[cfg(not(verus_keep_ghost))] pub use noble_pcc_elf_core::{...};` in `chars`.
+fn blank_allowed_reexport(chars: &mut [char]) {
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if let Some(p) = match_literal(chars, i, "#[cfg(") {
+            let p = skip_ws(chars, p);
+            if let Some(p) = match_word(chars, p, "not") {
+                let p = skip_ws(chars, p);
+                if p < n && chars[p] == '(' {
+                    let p = skip_ws(chars, p + 1);
+                    if let Some(p) = match_word(chars, p, "verus_keep_ghost") {
+                        let p = skip_ws(chars, p);
+                        if p < n && chars[p] == ')' {
+                            let p = skip_ws(chars, p + 1);
+                            if p < n && chars[p] == ')' {
+                                let p = skip_ws(chars, p + 1);
+                                if p < n && chars[p] == ']' {
+                                    let p = skip_ws(chars, p + 1);
+                                    if let Some(p) = match_word(chars, p, "pub") {
+                                        let p = skip_ws(chars, p);
+                                        if let Some(p) = match_word(chars, p, "use") {
+                                            let p = skip_ws(chars, p);
+                                            if let Some(p) =
+                                                match_literal(chars, p, "noble_pcc_elf_core::{")
+                                            {
+                                                let mut q = p;
+                                                while q < n && chars[q] != '}' {
+                                                    q += 1;
+                                                }
+                                                if q < n && chars[q] == '}' {
+                                                    let s = skip_ws(chars, q + 1);
+                                                    if s < n && chars[s] == ';' {
+                                                        blank_span_preserving_newlines(
+                                                            chars,
+                                                            i,
+                                                            s + 1,
+                                                        );
+                                                        i = s + 1;
+                                                        continue;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Match `#[cfg(verus_keep_ghost)] #[path = "..."] pub mod <name>;` starting at `i`.
+/// Returns `Some((path_str, mod_name, end_exclusive))`.
+fn match_verus_path_mod(chars: &[char], i: usize) -> Option<(String, String, usize)> {
+    let n = chars.len();
+    let p = match_literal(chars, i, "#[cfg(")?;
+    let p = skip_ws(chars, p);
+    let p = match_word(chars, p, "verus_keep_ghost")?;
+    let p = skip_ws(chars, p);
+    if p >= n || chars[p] != ')' {
+        return None;
+    }
+    let p = skip_ws(chars, p + 1);
+    if p >= n || chars[p] != ']' {
+        return None;
+    }
+    let p = skip_ws(chars, p + 1);
+    let p = match_literal(chars, p, "#[")?;
+    let p = skip_ws(chars, p);
+    let p = match_word(chars, p, "path")?;
+    let p = skip_ws(chars, p);
+    if p >= n || chars[p] != '=' {
+        return None;
+    }
+    let p = skip_ws(chars, p + 1);
+    if p >= n || chars[p] != '"' {
+        return None;
+    }
+    let path_start = p + 1;
+    let mut path_end = path_start;
+    while path_end < n && chars[path_end] != '"' {
+        path_end += 1;
+    }
+    if path_end >= n {
+        return None;
+    }
+    let p = skip_ws(chars, path_end + 1);
+    if p >= n || chars[p] != ']' {
+        return None;
+    }
+    let p = skip_ws(chars, p + 1);
+    let p = match_word(chars, p, "pub")?;
+    let p_mod = skip_ws(chars, p);
+    if p_mod == p {
+        return None;
+    }
+    let p = match_word(chars, p_mod, "mod")?;
+    let name_start = skip_ws(chars, p);
+    if name_start == p {
+        return None;
+    }
+    let mut name_end = name_start;
+    while name_end < n && is_ident_cont(chars[name_end]) {
+        name_end += 1;
+    }
+    if name_end == name_start {
+        return None;
+    }
+    let semi = skip_ws(chars, name_end);
+    if semi >= n || chars[semi] != ';' {
+        return None;
+    }
+    let path_str: String = chars[path_start..path_end].iter().collect();
+    let mod_name: String = chars[name_start..name_end].iter().collect();
+    Some((path_str, mod_name, semi + 1))
+}
+
+/// Blank exact `#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/<m>.rs"] pub mod <m>;` items.
+fn blank_allowed_path_mods(chars: &mut [char]) {
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if let Some((path_str, mod_name, end)) = match_verus_path_mod(chars, i) {
+            let expected = format!("../../noble-pcc-elf-core/src/{mod_name}.rs");
+            if path_str == expected {
+                blank_span_preserving_newlines(chars, i, end);
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Find `#!?\[\s*path\s*=` or `\bcfg_attr\s*\([^)]*,\s*path\s*=` in `chars`.
+fn find_forbidden_path_redirect(chars: &[char]) -> Option<usize> {
+    let n = chars.len();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '#' {
+            let mut p = i + 1;
+            if p < n && chars[p] == '!' {
+                p += 1;
+            }
+            if p < n && chars[p] == '[' {
+                let p = skip_ws(chars, p + 1);
+                if let Some(after_path) = match_word(chars, p, "path") {
+                    let eq = skip_ws(chars, after_path);
+                    if eq < n && chars[eq] == '=' {
+                        return Some(i);
+                    }
+                }
+            }
+        }
+        if let Some(after_ca) = match_word(chars, i, "cfg_attr") {
+            let open = skip_ws(chars, after_ca);
+            if open < n && chars[open] == '(' {
+                let mut q = open + 1;
+                while q < n && chars[q] != ')' {
+                    if chars[q] == ',' {
+                        let p = skip_ws(chars, q + 1);
+                        if let Some(after_path) = match_word(chars, p, "path") {
+                            let eq = skip_ws(chars, after_path);
+                            if eq < n && chars[eq] == '=' {
+                                return Some(i);
+                            }
+                        }
+                    }
+                    q += 1;
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+enum CfgOpenKind {
+    Cfg,
+    CfgAttr,
+    CfgMacro,
+}
+
+/// Find all `#!?\[\s*(cfg_attr|cfg)\s*\(` and `\bcfg\s*!\s*\(` occurrences.
+/// Returns `(start_pos, open_paren_pos, kind)`.
+fn find_cfg_openings(chars: &[char]) -> Vec<(usize, usize, CfgOpenKind)> {
+    let n = chars.len();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < n {
+        if chars[i] == '#' {
+            let mut p = i + 1;
+            if p < n && chars[p] == '!' {
+                p += 1;
+            }
+            if p < n && chars[p] == '[' {
+                let p = skip_ws(chars, p + 1);
+                if let Some(after) = match_word(chars, p, "cfg_attr") {
+                    let open = skip_ws(chars, after);
+                    if open < n && chars[open] == '(' {
+                        out.push((i, open, CfgOpenKind::CfgAttr));
+                        i = open + 1;
+                        continue;
+                    }
+                } else if let Some(after) = match_word(chars, p, "cfg") {
+                    let open = skip_ws(chars, after);
+                    if open < n && chars[open] == '(' {
+                        out.push((i, open, CfgOpenKind::Cfg));
+                        i = open + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        if let Some(after) = match_word(chars, i, "cfg") {
+            let bang = skip_ws(chars, after);
+            if bang < n && chars[bang] == '!' {
+                let open = skip_ws(chars, bang + 1);
+                if open < n && chars[open] == '(' {
+                    out.push((i, open, CfgOpenKind::CfgMacro));
+                    i = open + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+fn check_module_parity_and_cfg_audit(
+    repo_root: &Path,
+    allow_unpinned: bool,
+    rs_files: &[PathBuf],
+) -> Result<(), String> {
+    let core_lib = normalize_path(
+        &repo_root
+            .join("crates")
+            .join("noble-pcc-core")
+            .join("src")
+            .join("lib.rs"),
+    );
+    let elf_core_lib = normalize_path(
+        &repo_root
+            .join("crates")
+            .join("noble-pcc-elf-core")
+            .join("src")
+            .join("lib.rs"),
+    );
+
+    // 1. Module-list parity check
+    if !allow_unpinned && !elf_core_lib.is_file() {
+        return Err(format!(
+            "ERROR [E_VERUS_MODULE_PARITY]: missing {}",
+            elf_core_lib.display()
+        ));
+    }
+    if elf_core_lib.is_file() {
+        let elf_raw = fs::read_to_string(&elf_core_lib)
+            .map_err(|e| format!("failed to read {}: {e}", elf_core_lib.display()))?;
+        let elf_src = verus_pins::strip_comments(&elf_raw);
+        let mut elf_mods = BTreeSet::new();
+        for line in elf_src.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("pub") {
+                let r = rest.trim_start();
+                if r.len() < rest.len() {
+                    if let Some(rest2) = r.strip_prefix("mod") {
+                        let r2 = rest2.trim_start();
+                        if r2.len() < rest2.len() {
+                            if let Some(name_part) = r2.strip_suffix(';') {
+                                let name = name_part.trim();
+                                if !name.is_empty() && name.chars().all(is_ident_cont) {
+                                    elf_mods.insert(name.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if elf_mods.is_empty() {
+            return Err(format!(
+                "ERROR [E_VERUS_MODULE_PARITY]: no pub mod declarations found in {}",
+                elf_core_lib.display()
+            ));
+        }
+
+        let core_raw = fs::read_to_string(&core_lib)
+            .map_err(|e| format!("failed to read {}: {e}", core_lib.display()))?;
+        let core_src = verus_pins::strip_comments(&core_raw);
+        let core_chars: Vec<char> = core_src.chars().collect();
+        let mut wired: BTreeMap<String, String> = BTreeMap::new();
+        let mut i = 0usize;
+        while i < core_chars.len() {
+            if let Some((path_m, mod_name, end)) = match_verus_path_mod(&core_chars, i) {
+                wired.insert(mod_name, path_m);
+                i = end;
+                continue;
+            }
+            i += 1;
+        }
+        let missing_mods: Vec<String> = elf_mods
+            .into_iter()
+            .filter(|m| wired.get(m).map(String::as_str) != Some(format!("../../noble-pcc-elf-core/src/{m}.rs").as_str()))
+            .collect();
+        if !missing_mods.is_empty() {
+            return Err(format!(
+                "ERROR [E_VERUS_MODULE_PARITY]: noble-pcc-elf-core modules missing Verus wiring in noble-pcc-core/src/lib.rs: {missing_mods:?}"
+            ));
+        }
+    }
+
+    // 2. Recursive boolean `#[cfg(...)]` / `#[cfg_attr(...)]` / `cfg!(...)` audit and `#[path = "..."]` ban
+    for path in rs_files {
+        let norm_path = normalize_path(path);
+        let raw = fs::read_to_string(&norm_path)
+            .map_err(|e| format!("failed to read {}: {e}", norm_path.display()))?;
+        let (src_no_test_s, stripped_s) = verus_pins::strip_test_modules(&raw, None)?;
+        let mut src_no_test: Vec<char> = src_no_test_s.chars().collect();
+        let mut stripped: Vec<char> = stripped_s.chars().collect();
+
+        if norm_path == core_lib {
+            blank_allowed_reexport(&mut stripped);
+            blank_allowed_path_mods(&mut src_no_test);
+            blank_allowed_path_mods(&mut stripped);
+        }
+
+        if let Some(pos) = find_forbidden_path_redirect(&src_no_test) {
+            let line_no = src_no_test[..pos].iter().filter(|&&c| c == '\n').count() + 1;
+            return Err(format!(
+                "ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection at {}:{line_no}",
+                norm_path.display()
+            ));
+        }
+
+        for (start, open_paren, kind) in find_cfg_openings(&stripped) {
+            let close_paren = find_matching_delim(&stripped, open_paren, '(', ')')
+                .unwrap_or_else(|_| stripped.len().saturating_sub(1));
+            let inner: String = stripped[open_paren + 1..close_paren].iter().collect();
+            let pred = match kind {
+                CfgOpenKind::CfgAttr => {
+                    let mut depth = 0isize;
+                    let mut pred_end = inner.len();
+                    for (byte_idx, ch) in inner.char_indices() {
+                        match ch {
+                            '(' | '[' | '{' => depth += 1,
+                            ')' | ']' | '}' => depth -= 1,
+                            ',' if depth == 0 => {
+                                pred_end = byte_idx;
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    &inner[..pred_end]
+                }
+                CfgOpenKind::Cfg | CfgOpenKind::CfgMacro => &inner,
+            };
+            if cfg_predicate_bypasses_verus(pred) {
+                let line_no = stripped[..start].iter().filter(|&&c| c == '\n').count() + 1;
+                return Err(format!(
+                    "ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: forbidden Verus-bypassing cfg predicate `{}` outside test module or noble_pcc_elf_core re-export at {}:{line_no}",
+                    pred.trim(),
+                    norm_path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Assert 100% of top-level production `pub fn`s across all verified modules are listed in `required_funcs`.
+fn check_pub_fn_completeness(repo_root: &Path, required_funcs: &[String]) -> Result<(), String> {
+    let modules = verus_pins::discover_modules(repo_root)?;
+    let required_set: BTreeSet<&str> = required_funcs.iter().map(String::as_str).collect();
+    let mut missing = Vec::new();
+
+    for (module, path) in &modules {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        let (_, stripped) = verus_pins::strip_test_modules(&raw, None)?;
+        for line in stripped.lines() {
+            // Match `^pub(?:\([^)]*\))?\s+(?:const\s+)?fn\s+(\w+)\b` (zero leading whitespace)
+            if let Some(name) = match_top_level_pub_fn(line) {
+                let key = format!("lib::{module}::{name}");
+                if !required_set.contains(key.as_str()) {
+                    missing.push(key);
+                }
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err(format!(
+            "ERROR [E_VERUS_PUB_FN_OMITTED]: production pub fn(s) missing from REQUIRED_FUNCS: {missing:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn match_top_level_pub_fn(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let mut after_pub = match_word(&chars, 0, "pub")?;
+    if after_pub < n && chars[after_pub] == '(' {
+        after_pub += 1;
+        while after_pub < n && chars[after_pub] != ')' {
+            after_pub += 1;
+        }
+        if after_pub >= n {
+            return None;
+        }
+        after_pub += 1;
+    }
+    let mut pos = skip_ws(&chars, after_pub);
+    if pos == after_pub {
+        return None;
+    }
+    if let Some(after_const) = match_word(&chars, pos, "const") {
+        let next = skip_ws(&chars, after_const);
+        if next > after_const {
+            pos = next;
+        }
+    }
+    let after_fn = match_word(&chars, pos, "fn")?;
+    let name_start = skip_ws(&chars, after_fn);
+    if name_start == after_fn {
+        return None;
+    }
+    let mut name_end = name_start;
+    while name_end < n && is_ident_cont(chars[name_end]) {
+        name_end += 1;
+    }
+    if name_end == name_start {
+        return None;
+    }
+    Some(chars[name_start..name_end].iter().collect())
+}
+
+fn run_verus_ast_audit(repo_root: &Path, pins_path: &Path) -> Result<(), String> {
+    let repo_str = repo_root.to_string_lossy().to_string();
+    let pins_str = pins_path.to_string_lossy().to_string();
+    let manifest_str = repo_root.join("Cargo.toml").to_string_lossy().to_string();
+
+    let output = if let Some(bin) = env::var_os("NOBLE_CI_GATES_BIN") {
+        let p = PathBuf::from(&bin);
+        if is_executable_file(&p) {
+            Command::new(&p)
+                .args([
+                    "verus-ast-audit",
+                    "--repo-root",
+                    &repo_str,
+                    "--pins",
+                    &pins_str,
+                    "--strict-pin-tokens",
+                ])
+                .output()
+                .map_err(|e| format!("failed to spawn {}: {e}", p.display()))?
+        } else {
+            return Err(format!(
+                "ERROR [E_VERUS_AST_AUDIT_MISSING]: NOBLE_CI_GATES_BIN is not executable: {}",
+                p.display()
+            ));
+        }
+    } else if util::find_in_path("cargo").is_some() {
+        Command::new("cargo")
+            .args([
+                "run",
+                "--quiet",
+                "--offline",
+                "--manifest-path",
+                &manifest_str,
+                "-p",
+                "noble-ci-gates",
+                "--",
+                "verus-ast-audit",
+                "--repo-root",
+                &repo_str,
+                "--pins",
+                &pins_str,
+                "--strict-pin-tokens",
+            ])
+            .output()
+            .map_err(|e| format!("failed to spawn cargo for noble-ci-gates: {e}"))?
+    } else {
+        let rel_bin = repo_root.join("target/release/noble-ci-gates");
+        let dbg_bin = repo_root.join("target/debug/noble-ci-gates");
+        let chosen = if is_executable_file(&rel_bin) {
+            rel_bin
+        } else if is_executable_file(&dbg_bin) {
+            dbg_bin
+        } else {
+            return Err(
+                "ERROR [E_VERUS_AST_AUDIT_MISSING]: neither NOBLE_CI_GATES_BIN nor cargo nor target/*/noble-ci-gates is available"
+                    .to_string(),
+            );
+        };
+        Command::new(&chosen)
+            .args([
+                "verus-ast-audit",
+                "--repo-root",
+                &repo_str,
+                "--pins",
+                &pins_str,
+                "--strict-pin-tokens",
+            ])
+            .output()
+            .map_err(|e| format!("failed to spawn {}: {e}", chosen.display()))?
+    };
+
+    let stdout_str = String::from_utf8_lossy(&output.stdout).to_string();
+    let stderr_str = String::from_utf8_lossy(&output.stderr).to_string();
+    if !output.status.success() {
+        return Err(format!(
+            "{stdout_str}{stderr_str}\nERROR [E_VERUS_AST_AUDIT_FAILED]: noble-ci-gates verus-ast-audit (strict mode) exited {}",
+            output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+
+    let audit_val: Value = serde_json::from_str(&stdout_str).map_err(|e| {
+        format!(
+            "ERROR [E_VERUS_AST_AUDIT_FAILED]: failed to parse verus-ast-audit JSON: {e}\n{stdout_str}"
+        )
+    })?;
+    let status = audit_val
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("<missing>");
+    let truncated_len = audit_val
+        .get("legacy_python_truncated_pins")
+        .and_then(Value::as_array)
+        .map_or(usize::MAX, Vec::len);
+    if status != "pass" || truncated_len != 0 {
+        return Err(format!(
+            "{stdout_str}\nERROR [E_VERUS_AST_AUDIT_FAILED]: verus-ast-audit status={status}, legacy_python_truncated_pins={truncated_len}"
+        ));
+    }
+    Ok(())
+}
+
+struct VerifyVerusOptions {
+    repo_root: PathBuf,
+    allow_unpinned: bool,
+    verus_bin_override: Option<PathBuf>,
+    required_funcs: Vec<String>,
+    min_verified: u64,
+    run_ast_audit: bool,
+}
+
+fn execute_verify_verus(opts: &VerifyVerusOptions) -> Result<String, String> {
+    let core_src_dir = opts.repo_root.join("crates").join("noble-pcc-core").join("src");
+    let core_lib_rs = core_src_dir.join("lib.rs");
+    let elf_core_src_dir = opts
+        .repo_root
+        .join("crates")
+        .join("noble-pcc-elf-core")
+        .join("src");
+
+    if !core_lib_rs.is_file() {
+        return Err(format!(
+            "ERROR: missing noble-pcc-core crate root: {}",
+            core_lib_rs.display()
+        ));
+    }
+
+    let active_verus_bin: PathBuf = if !opts.allow_unpinned {
+        verify_pinned_closure()?;
+        PathBuf::from(PINNED_VERUS_BIN)
+    } else {
+        let bin = match &opts.verus_bin_override {
+            Some(p) => p.clone(),
+            None => env::var("VERUS_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| PathBuf::from(PINNED_VERUS_BIN)),
+        };
+        eprintln!(
+            "[UNPINNED-DIAGNOSTIC] Running with --allow-unpinned-verus ({}) — NOT RELEASE ELIGIBLE",
+            bin.display()
+        );
+        if !is_executable_file(&bin) {
+            return Err(format!(
+                "ERROR: unpinned Verus binary not executable: {}",
+                bin.display()
+            ));
+        }
+        bin
+    };
+
+    // Collect all *.rs files under crates/noble-pcc-core/src and crates/noble-pcc-elf-core/src
+    let mut all_files = Vec::new();
+    util::walk_files(&core_src_dir, &mut all_files)?;
+    if elf_core_src_dir.is_dir() {
+        util::walk_files(&elf_core_src_dir, &mut all_files)?;
+    }
+    let rs_files: Vec<PathBuf> = all_files
+        .into_iter()
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("rs"))
+        .collect();
+    if rs_files.is_empty() {
+        return Err(format!(
+            "ERROR: no Rust source files found in {}",
+            core_src_dir.display()
+        ));
+    }
+
+    // Static hygiene audits
+    check_forbidden_tokens(&rs_files)?;
+    check_module_parity_and_cfg_audit(&opts.repo_root, opts.allow_unpinned, &rs_files)?;
+
+    // Run Verus into a private temp directory
+    let out_guard = util::TempDirGuard::new("noble-verus-out")?;
+    let out_dir = out_guard.path();
+
+    let mut cmd = Command::new(&active_verus_bin);
+    if !opts.allow_unpinned {
+        // Scrubbed environment: strips ambient PATH, LD_PRELOAD, LD_LIBRARY_PATH, RUSTFLAGS, VERUS_*.
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{PINNED_VERUS_LIBEXEC}:{PINNED_RUST_SYSROOT}/bin"),
+            )
+            .env("LD_LIBRARY_PATH", format!("{PINNED_RUST_SYSROOT}/lib"))
+            .env("VERUS_Z3_PATH", format!("{PINNED_VERUS_LIBEXEC}/z3"))
+            .env("HOME", out_dir)
+            .env("TMPDIR", out_dir);
+    }
+    let verus_output = cmd
+        .args([
+            "--no-cheating",
+            "--output-json",
+            "--time-expanded",
+            "--crate-type=lib",
+            "--out-dir",
+        ])
+        .arg(out_dir)
+        .arg(&core_lib_rs)
+        .output()
+        .map_err(|e| format!("failed to spawn Verus `{}`: {e}", active_verus_bin.display()))?;
+
+    let verus_stdout = String::from_utf8_lossy(&verus_output.stdout).to_string();
+    let verus_stderr = String::from_utf8_lossy(&verus_output.stderr).to_string();
+    if !verus_output.status.success() {
+        if !verus_stdout.is_empty() {
+            eprintln!("{verus_stdout}");
+        }
+        if !verus_stderr.is_empty() {
+            eprintln!("{verus_stderr}");
+        }
+        return Err(format!(
+            "ERROR: Verus verification exited with status {}",
+            verus_output
+                .status
+                .code()
+                .map_or_else(|| "signal".to_string(), |c| c.to_string())
+        ));
+    }
+
+    let report: Value = serde_json::from_str(&verus_stdout).map_err(|e| {
+        format!("ERROR: failed to parse Verus JSON output: {e}\n{verus_stdout}")
+    })?;
+    let vr = report
+        .get("verification-results")
+        .ok_or_else(|| "ERROR: Verus JSON missing `verification-results`".to_string())?;
+    let entire_crate = vr.get("is-verifying-entire-crate").and_then(Value::as_bool);
+    let success = vr.get("success").and_then(Value::as_bool);
+    let encountered_err = vr.get("encountered-error").and_then(Value::as_bool);
+    let encountered_vir_err = vr.get("encountered-vir-error").and_then(Value::as_bool);
+    let error_count = vr.get("errors").and_then(Value::as_u64);
+    let verified_count = vr.get("verified").and_then(Value::as_u64);
+
+    println!(
+        "Verus JSON summary: entire_crate={} success={} verified={} errors={} encountered_error={} encountered_vir_error={}",
+        entire_crate.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        success.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        verified_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        error_count.map_or_else(|| "null".to_string(), |n| n.to_string()),
+        encountered_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+        encountered_vir_err.map_or_else(|| "null".to_string(), |b| b.to_string()),
+    );
+
+    if entire_crate != Some(true) {
+        return Err(format!(
+            "ERROR: Verus did not verify entire crate (is-verifying-entire-crate={entire_crate:?})"
+        ));
+    }
+    if success != Some(true) || encountered_err != Some(false) || encountered_vir_err != Some(false)
+    {
+        return Err(format!(
+            "ERROR: Verus verification did not cleanly succeed (success={success:?}, encountered_error={encountered_err:?}, encountered_vir_error={encountered_vir_err:?})"
+        ));
+    }
+    if error_count != Some(0) {
+        return Err(format!(
+            "ERROR: Verus reported {error_count:?} errors (must be 0)"
+        ));
+    }
+    let verified = verified_count.unwrap_or(0);
+    if verified < opts.min_verified {
+        return Err(format!(
+            "ERROR: Verus verified {verified} items (expected >= {})",
+            opts.min_verified
+        ));
+    }
+
+    // 100% production pub fn completeness check
+    check_pub_fn_completeness(&opts.repo_root, &opts.required_funcs)?;
+
+    // Check every named production obligation in `func-details`
+    let func_details = report
+        .get("func-details")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "ERROR: Verus JSON missing `func-details` object".to_string())?;
+    for fn_name in &opts.required_funcs {
+        match func_details.get(fn_name) {
+            None => {
+                return Err(format!(
+                    "ERROR: required Verus obligation '{fn_name}' check failed (missing)"
+                ));
+            }
+            Some(detail) => {
+                let failed_notes = detail
+                    .get("failed_proof_notes")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                if failed_notes != 0 {
+                    return Err(format!(
+                        "ERROR: required Verus obligation '{fn_name}' check failed (failed_notes)"
+                    ));
+                }
+            }
+        }
+    }
+
+    // Independent reviewed-property pins (direct in-process Rust call, ZERO Python!)
+    let pins_path = opts.repo_root.join(DEFAULT_PINS_REL_PATH);
+    let pin_match = if opts.required_funcs.len() == REQUIRED_FUNCS.len()
+        && opts
+            .required_funcs
+            .iter()
+            .zip(REQUIRED_FUNCS.iter())
+            .all(|(a, b)| a == b)
+    {
+        verus_pins::verify_pins_match(&opts.repo_root)?
+    } else {
+        verus_pins::verify_pins_match_with(&opts.repo_root, &pins_path, &opts.required_funcs)?
+    };
+
+    // Strict `syn` + `proc_macro2` AST-based Verus hygiene, module-parity, and pin gate
+    if opts.run_ast_audit {
+        run_verus_ast_audit(&opts.repo_root, &pins_path)?;
+    }
+
+    let banner = if opts.allow_unpinned {
+        format!(
+            "PASS [UNPINNED-DIAGNOSTIC]: Verus verified {verified} items (0 errors), all {} named obligations, {} reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins) (UNPINNED — NOT RELEASE ELIGIBLE).",
+            opts.required_funcs.len(),
+            opts.required_funcs.len(),
+            pin_match.reviewed_spec_fns,
+            pin_match.reviewed_consts,
+        )
+    } else {
+        format!(
+            "PASS [PINNED-CLOSURE]: Verus verified {verified} items (0 errors), {} pinned closure artifacts, all {} named production obligations, {} independent reviewed-property pins + {} spec_fns + {} consts, and strict verus-ast-audit (0 truncated pins).",
+            PINNED_CLOSURE_SHA256.len(),
+            opts.required_funcs.len(),
+            opts.required_funcs.len(),
+            pin_match.reviewed_spec_fns,
+            pin_match.reviewed_consts,
+        )
+    };
+    println!("{banner}");
+    Ok(banner)
+}
+
+#[cfg(test)]
+pub(crate) struct VerifyVerusTestConfig {
+    pub repo_root: PathBuf,
+    pub verus_bin: PathBuf,
+    pub required_funcs: Vec<String>,
+    pub min_verified: u64,
+    pub run_ast_audit: bool,
+}
+
+#[cfg(test)]
+pub(crate) fn run_verify_verus_for_test(cfg: VerifyVerusTestConfig) -> Result<String, String> {
+    execute_verify_verus(&VerifyVerusOptions {
+        repo_root: cfg.repo_root,
+        allow_unpinned: true,
+        verus_bin_override: Some(cfg.verus_bin),
+        required_funcs: cfg.required_funcs,
+        min_verified: cfg.min_verified,
+        run_ast_audit: cfg.run_ast_audit,
+    })
+}
+
+fn usage() -> &'static str {
+    "\
+Usage: cargo xtask verify-verus [--allow-unpinned-verus] [--repo-root <dir>] [-h|--help]
+
+Runs the pinned Verus verification closure on crates/noble-pcc-core and crates/noble-pcc-elf-core:
+  1. Verifies all 13 immutable /nix/store/ Verus + Rust 1.95.0 closure SHA-256 digests
+     (fails closed on VERUS_BIN / VERUS_Z3_PATH env overrides unless --allow-unpinned-verus).
+  2. Runs static Verus anti-cheat token scan, module-list parity check, #[path] redirect ban,
+     and recursive boolean #[cfg(...)] Verus-bypass audit.
+  3. Runs Verus with --no-cheating --output-json in a scrubbed environment and verifies
+     entire_crate=true, success=true, errors=0, verified>=949, and all 288 named obligations.
+  4. Calls verus_pins::verify_pins_match in-process against scripts/verus-reviewed-properties.json.
+  5. Runs `noble-ci-gates verus-ast-audit --strict-pin-tokens` (fail closed).
+"
+}
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut allow_unpinned = false;
+    let mut repo_root_arg: Option<PathBuf> = None;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print!("{}", usage());
+                return Ok(());
+            }
+            "--allow-unpinned-verus" => {
+                allow_unpinned = true;
+                i += 1;
+            }
+            "--repo-root" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--repo-root requires a path argument".to_string())?;
+                repo_root_arg = Some(PathBuf::from(val));
+                i += 2;
+            }
+            other => {
+                return Err(format!(
+                    "ERROR: unknown argument '{other}' (supported: --allow-unpinned-verus, --repo-root <dir>, --help)"
+                ));
+            }
+        }
+    }
+
+    let repo_root = match repo_root_arg {
+        Some(p) => p,
+        None => util::repo_root()?,
+    };
+    let required_funcs: Vec<String> = REQUIRED_FUNCS.iter().map(|s| (*s).to_string()).collect();
+    execute_verify_verus(&VerifyVerusOptions {
+        repo_root,
+        allow_unpinned,
+        verus_bin_override: None,
+        required_funcs,
+        min_verified: MIN_VERIFIED_COUNT,
+        run_ast_audit: true,
+    })?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_funcs_roster_count_and_uniqueness() {
+        assert_eq!(REQUIRED_FUNCS.len(), 288);
+        let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
+        assert_eq!(unique.len(), REQUIRED_FUNCS.len());
+        assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));
+        assert_eq!(PINNED_CLOSURE_SHA256.len(), 13);
+    }
+
+    #[test]
+    fn cfg_bypass_truth_table_catches_evasions() {
+        assert!(!cfg_predicate_bypasses_verus("verus_keep_ghost"));
+        assert!(!cfg_predicate_bypasses_verus("all(test, not(verus_keep_ghost))"));
+        assert!(!cfg_predicate_bypasses_verus("feature = \"foo\""));
+        assert!(cfg_predicate_bypasses_verus("not(verus_keep_ghost)"));
+        assert!(cfg_predicate_bypasses_verus("any(not(verus_keep_ghost), feature = \"x\")"));
+        assert!(cfg_predicate_bypasses_verus("all(feature = \"x\", not(verus_keep_ghost))"));
+        // Fail closed on unparseable cfg mentioning verus_keep_ghost
+        assert!(cfg_predicate_bypasses_verus("not(verus_keep_ghost"));
+    }
+
+    #[test]
+    fn forbidden_token_scanner_catches_all_bypass_forms() {
+        assert!(line_has_forbidden_token("    assume(x > 0);").is_some());
+        assert!(line_has_forbidden_token("    #[verifier::external_body]").is_some());
+        assert!(line_has_forbidden_token("    #[allow(dead_code)]").is_some());
+        assert!(line_has_forbidden_token("    #[expect(clippy::all)]").is_some());
+        assert!(line_has_forbidden_token("    axiom proof fn foo() {}").is_some());
+        assert!(line_has_forbidden_token("    #[verifier::axiom]").is_some());
+        assert!(line_has_forbidden_token("    unsafe { }").is_some());
+        assert!(line_has_forbidden_token("    pub fn safe_check(x: u64) -> u64 { x }").is_none());
+    }
+}
