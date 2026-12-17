@@ -150,6 +150,7 @@ let prologue =
   ++ "NEXTPNR=\"${NEXTPNR_ECP5_BIN:-nextpnr-ecp5}\"; "
   ++ "ECPPACK=\"${ECPPACK_BIN:-ecppack}\"; "
   ++ "ECPUNPACK=\"${ECPUNPACK_BIN:-ecpunpack}\"; "
+  ++ "B3SUM=\"${B3SUM_BIN:-b3sum}\"; "
   ++ "PYTHON=\"${PYTHON3_BIN:-python3}\"; "
   ++ "GOLD=\"tools/noble-rtl/golden_netlists.v\"; "
   ++ "GATE=\"tools/noble-rtl/noble_kernels_rtl.v\"; "
@@ -240,11 +241,36 @@ let post_pnr_nextpnr_equiv_cmd =
   prologue
   ++ m%"WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT;
 printf 'strash\n&get -n\n&fraig\n&put\nmap\n' > "$WORK/fraig.abc";
-"$PYTHON" - "$YOSYS" "$NEXTPNR" "$GOLD" "$GATE" "$SIMLIB" "$WORK" "$TARGET_FMAX_MHZ" <<'PY'
-import json, os, subprocess, sys
+"$PYTHON" - "$YOSYS" "$NEXTPNR" "$B3SUM" "$GOLD" "$GATE" "$SIMLIB" "$WORK" "$TARGET_FMAX_MHZ" <<'PY'
+import json, os, shutil, subprocess, sys
 
-yosys_bin, nextpnr_bin, gold_v, gate_v, simlib_v, work, target_fmax_s = sys.argv[1:8]
+yosys_bin, nextpnr_bin, b3sum_arg, gold_v, gate_v, simlib_v, work, target_fmax_s = sys.argv[1:9]
 target_fmax = float(target_fmax_s)
+
+b3sum_bin = shutil.which(b3sum_arg) or (b3sum_arg if os.path.isfile(b3sum_arg) else None)
+if not b3sum_bin:
+    print("RTL_EQUIV_DENIED E_FPGA_B3SUM_MISSING real b3sum binary is required")
+    sys.exit(0)
+
+def file_blake3(path):
+    return subprocess.check_output([b3sum_bin, "--no-names", path], text=True).strip()
+
+if not os.path.isfile("pins/fpga-toolchain.json"):
+    print("RTL_EQUIV_DENIED E_FPGA_TOOL_PINS_MISSING pins/fpga-toolchain.json not found")
+    sys.exit(0)
+with open("pins/fpga-toolchain.json", "r", encoding="utf-8") as f:
+    pins_doc = json.load(f)
+profile = pins_doc.get("flake_equiv_profile", {})
+for tool_key, tool_bin in [("yosys", yosys_bin), ("nextpnr_ecp5", nextpnr_bin)]:
+    resolved = shutil.which(tool_bin) or tool_bin
+    expected_b3 = profile.get(tool_key, {}).get("blake3", "")
+    if not expected_b3 or not os.path.isfile(resolved):
+        print(f"RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISSING tool={tool_key}")
+        sys.exit(0)
+    actual_b3 = file_blake3(resolved)
+    if actual_b3 != expected_b3:
+        print(f"RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISMATCH tool={tool_key} expected={expected_b3} actual={actual_b3}")
+        sys.exit(0)
 
 KERNELS = [
     ("noble_fnv1a_hash_u8",
@@ -346,7 +372,8 @@ for kernel, keeps, mode in KERNELS:
     if res.returncode != 0:
         print(f"RTL_EQUIV_DENIED E_FPGA_POST_PNR_EQUIV_FAILED kernel={kernel}")
         sys.exit(0)
-    print(f"POST_PNR_EQUIV_PASS kernel={kernel} fmax_mhz={achieved:.2f} target_fmax_mhz={target_fmax:.2f}")
+    pnr_b3 = file_blake3(pnr_json)
+    print(f"POST_PNR_EQUIV_PASS kernel={kernel} fmax_mhz={achieved:.2f} target_fmax_mhz={target_fmax:.2f} post_pnr_blake3={pnr_b3}")
 
 # Negative control A: 1-wire routing swap mutant in post_pnr.json (noble_k1_axi_stream)
 mut_wire_json = os.path.join(work, "k1_mut_wire.json")
@@ -432,17 +459,65 @@ let bitstream_decompile_equiv_cmd =
   prologue
   ++ m%"WORK="$(mktemp -d)"; trap 'rm -rf "$WORK"' EXIT;
 printf 'strash\n&get -n\n&fraig\n&put\nmap\n' > "$WORK/fraig.abc";
-"$PYTHON" - "$YOSYS" "$NEXTPNR" "$ECPPACK" "$ECPUNPACK" "$GOLD" "$GATE" "$SIMLIB" "$WORK" "$TARGET_FMAX_MHZ" <<'PY'
+"$PYTHON" - "$YOSYS" "$NEXTPNR" "$ECPPACK" "$ECPUNPACK" "$B3SUM" "$GOLD" "$GATE" "$SIMLIB" "$WORK" "$TARGET_FMAX_MHZ" <<'PY'
 import datetime, hashlib, json, os, re, shutil, subprocess, sys, time
 
-yosys_bin, nextpnr_bin, ecppack_bin, ecpunpack_bin, gold_v, gate_v, simlib_v, work, target_fmax_s = sys.argv[1:10]
+yosys_bin, nextpnr_bin, ecppack_bin, ecpunpack_bin, b3sum_arg, gold_v, gate_v, simlib_v, work, target_fmax_s = sys.argv[1:11]
 target_fmax = float(target_fmax_s)
 
-# Resolve pytrellis + trellis-database from env or pins/fpga-toolchain.json (zero hardcoded store paths).
-pins = {}
-if os.path.isfile("pins/fpga-toolchain.json"):
-    with open("pins/fpga-toolchain.json", "r", encoding="utf-8") as f:
-        pins = json.load(f)
+b3sum_bin = shutil.which(b3sum_arg) or (b3sum_arg if os.path.isfile(b3sum_arg) else None)
+if not b3sum_bin:
+    print("RTL_EQUIV_DENIED E_FPGA_B3SUM_MISSING real b3sum binary is required (no blake2b fallback)")
+    sys.exit(0)
+
+def file_blake3(path):
+    return subprocess.check_output([b3sum_bin, "--no-names", path], text=True).strip()
+
+def file_sha256(path):
+    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+
+def dir_merkle_blake3(dir_path):
+    entries = []
+    for root, dirs, files in os.walk(dir_path):
+        dirs.sort()
+        files.sort()
+        for fn in files:
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, dir_path).replace(os.sep, "/")
+            entries.append((rel, full))
+    entries.sort(key=lambda x: x[0])
+    paths = [p for _, p in entries]
+    hashes = subprocess.check_output([b3sum_bin, "--no-names", *paths], text=True).splitlines()
+    if len(hashes) != len(entries):
+        raise RuntimeError("b3sum output line count mismatch during trellis_database Merkle hash")
+    manifest = "".join(f"{rel}\0{h}\n" for (rel, _), h in zip(entries, hashes))
+    p = subprocess.run([b3sum_bin, "--no-names"], input=manifest.encode("utf-8"), capture_output=True, check=True)
+    return len(entries), p.stdout.decode("utf-8").strip()
+
+# Resolve & verify ALL tool binaries, pytrellis.so, and trellis-database Merkle digest against
+# pins/fpga-toolchain.json (`flake_equiv_profile`), failing closed on any mismatch.
+if not os.path.isfile("pins/fpga-toolchain.json"):
+    print("RTL_EQUIV_DENIED E_FPGA_TOOL_PINS_MISSING pins/fpga-toolchain.json not found")
+    sys.exit(0)
+with open("pins/fpga-toolchain.json", "r", encoding="utf-8") as f:
+    pins = json.load(f)
+profile = pins.get("flake_equiv_profile", {})
+
+for tool_key, tool_bin in [
+    ("yosys", yosys_bin),
+    ("nextpnr_ecp5", nextpnr_bin),
+    ("ecppack", ecppack_bin),
+    ("ecpunpack", ecpunpack_bin),
+]:
+    resolved = shutil.which(tool_bin) or tool_bin
+    expected_b3 = profile.get(tool_key, {}).get("blake3", "")
+    if not expected_b3 or not os.path.isfile(resolved):
+        print(f"RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISSING tool={tool_key}")
+        sys.exit(0)
+    actual_b3 = file_blake3(resolved)
+    if actual_b3 != expected_b3:
+        print(f"RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISMATCH tool={tool_key} expected={expected_b3} actual={actual_b3}")
+        sys.exit(0)
 
 pytrellis_dir = os.environ.get("PYTRELLIS_LIB_DIR", "")
 if not pytrellis_dir:
@@ -450,31 +525,40 @@ if not pytrellis_dir:
     cand = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(ep))), "lib", "trellis")
     if os.path.isdir(cand):
         pytrellis_dir = cand
-if pytrellis_dir and pytrellis_dir not in sys.path:
+pytrellis_so = os.path.join(pytrellis_dir, "pytrellis.so") if pytrellis_dir else ""
+expected_pytrellis_b3 = profile.get("pytrellis", {}).get("blake3", "")
+if not expected_pytrellis_b3 or not os.path.isfile(pytrellis_so):
+    print("RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISSING tool=pytrellis")
+    sys.exit(0)
+actual_pytrellis_b3 = file_blake3(pytrellis_so)
+if actual_pytrellis_b3 != expected_pytrellis_b3:
+    print(f"RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISMATCH tool=pytrellis expected={expected_pytrellis_b3} actual={actual_pytrellis_b3}")
+    sys.exit(0)
+if pytrellis_dir not in sys.path:
     sys.path.insert(0, pytrellis_dir)
 
 db_dir = os.environ.get("TRELLIS_DB_DIR", "")
 if not db_dir:
-    prof_db = pins.get("flake_equiv_profile", {}).get("trellis_database", {}).get("nix_store_prefix", "").rstrip("/")
+    prof_db = profile.get("trellis_database", {}).get("nix_store_prefix", "").rstrip("/")
     if prof_db and os.path.isdir(prof_db):
         db_dir = prof_db
 
 import pytrellis
-if db_dir:
-    pytrellis.load_database(db_dir)
-else:
-    pytrellis.load_database(pytrellis.get_database_path())
-
-b3sum_bin = os.environ.get("B3SUM_BIN", "") or shutil.which("b3sum")
-
-def file_blake3(path):
-    if b3sum_bin:
-        out = subprocess.check_output([b3sum_bin, "--no-names", path], text=True).strip()
-        return out
-    return hashlib.blake2b(open(path, "rb").read(), digest_size=32).hexdigest()
-
-def file_sha256(path):
-    return hashlib.sha256(open(path, "rb").read()).hexdigest()
+if not db_dir:
+    db_dir = pytrellis.get_database_path()
+expected_db_merkle = profile.get("trellis_database", {}).get("merkle_blake3", "")
+expected_db_count = int(profile.get("trellis_database", {}).get("file_count", 0))
+if not expected_db_merkle or not os.path.isdir(db_dir):
+    print("RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISSING tool=trellis_database")
+    sys.exit(0)
+actual_db_count, actual_db_merkle = dir_merkle_blake3(db_dir)
+if actual_db_merkle != expected_db_merkle or (expected_db_count and actual_db_count != expected_db_count):
+    print(
+        f"RTL_EQUIV_DENIED E_FPGA_TOOL_PIN_MISMATCH tool=trellis_database "
+        f"expected={expected_db_merkle}({expected_db_count}) actual={actual_db_merkle}({actual_db_count})"
+    )
+    sys.exit(0)
+pytrellis.load_database(db_dir)
 
 def run(cmd, check=True):
     return subprocess.run(cmd, check=check, capture_output=True, text=True)
@@ -897,15 +981,15 @@ for kernel, keeps, mode in KERNELS:
         print(f"RTL_EQUIV_DENIED E_FPGA_BITSTREAM_EQUIV_FAILED kernel={kernel}")
         sys.exit(0)
 
+    pnr_b3 = file_blake3(pnr_json)
     print(
         f"BITSTREAM_DECOMPILE_EQUIV_PASS kernel={kernel} "
         f"comb={stats['comb_cells']} ff={stats['ff_cells']} arcs={stats['routing_arcs']} "
-        f"fmax_mhz={achieved:.2f}"
+        f"fmax_mhz={achieved:.2f} post_pnr_blake3={pnr_b3}"
     )
 
     receipt_kernels[kernel] = {
         "target_device": "LFE5U-85F-6CABGA756",
-        "post_pnr_equiv_passed": True,
         "bitstream_decompile_equiv_passed": True,
         "timing_closure_passed": achieved >= target_fmax,
         "achieved_fmax_mhz": round(achieved, 2),
@@ -916,7 +1000,7 @@ for kernel, keeps, mode in KERNELS:
         "decompiled_routing_arcs": stats["routing_arcs"],
         "decompiled_nets": stats["nets"],
         "bitstream_bytes": os.path.getsize(bit_path),
-        "post_pnr_blake3": file_blake3(pnr_json),
+        "post_pnr_blake3": pnr_b3,
         "bitstream_blake3": file_blake3(bit_path),
         "bitstream_sha256": file_sha256(bit_path),
         "unpacked_config_blake3": file_blake3(unpacked_cfg),
@@ -981,97 +1065,52 @@ print(
     f"bitstream_diff_bytes={diff_bytes}"
 )
 
-if os.environ.get("NOBLE_RTL_EMIT_RECEIPT", "") == "1":
-    yosys_ver = run([yosys_bin, "-V"]).stdout.strip()
-    nextpnr_ver = run([nextpnr_bin, "--version"], check=False).stderr.strip() or run([nextpnr_bin, "--version"], check=False).stdout.strip()
-    ecppack_ver = run([ecppack_bin, "--version"], check=False).stdout.strip() or run([ecppack_bin, "--version"], check=False).stderr.strip()
-    receipt = {
-        "schema": "noble-fpga-pnr-bitstream-equiv-receipt/v1",
-        "change_id": "formal-fpga-pnr-and-bitstream-equivalence-proof",
-        "requirements": ["FPGAPNR-PNR-01", "FPGAPNR-BIT-01", "FPGAPNR-TIMING-01"],
-        "verification_tier": "T1_RTL_HARDWARE",
-        "status": "PASS",
-        "residual_assumptions": ["FpgaSilicon"],
-        "residual_assumption_notes": "Physical FPGA silicon fabrication, power/thermal/EM side-channels, and SRAM SEU radiation faults remain outside the formal EDA equivalence proof boundary.",
-        "equivalence_chain": [
-            "Lean 4.35 NobleRtlNetlistExtract.lean == tools/noble-rtl/golden_netlists.v",
-            "golden_netlists.v == tools/noble-rtl/noble_kernels_rtl.v (4/4 pre-synth)",
-            "golden_netlists.v == synth_ecp5(noble_kernels_rtl.v) (4/4 post-synth_ecp5)",
-            "golden_netlists.v == nextpnr-ecp5 --write post_pnr.json (4/4 post-P&R)",
-            "post_pnr.json == decompile(ecpunpack(ecppack(out.config))) (4/4 bitstream decompilation)",
-        ],
-        "workflow": "workflows/noble-rtl-equiv.ncl",
-        "sources": {
-            "lean_golden_netlists_path": gold_v,
-            "lean_netlist_blake3": file_blake3(gold_v),
-            "rtl_kernels_path": gate_v,
-            "rtl_source_blake3": file_blake3(gate_v),
-            "ecp5_cell_simlib_path": simlib_v,
-            "ecp5_cell_simlib_blake3": file_blake3(simlib_v),
-            "fpga_toolchain_pins_path": "pins/fpga-toolchain.json",
-            "fpga_toolchain_pins_blake3": file_blake3("pins/fpga-toolchain.json"),
-        },
-        "toolchain_live_execution": {
-            "yosys_version": yosys_ver,
-            "yosys_blake3": file_blake3(shutil.which(yosys_bin) or yosys_bin),
-            "nextpnr_ecp5_version": nextpnr_ver.splitlines()[0] if nextpnr_ver else "",
-            "nextpnr_ecp5_blake3": file_blake3(shutil.which(nextpnr_bin) or nextpnr_bin),
-            "ecppack_version": ecppack_ver.splitlines()[0] if ecppack_ver else "",
-            "ecppack_blake3": file_blake3(shutil.which(ecppack_bin) or ecppack_bin),
-            "ecpunpack_blake3": file_blake3(shutil.which(ecpunpack_bin) or ecpunpack_bin),
-            "timing_allow_fail": False,
-            "nextpnr_seed": 1,
-        },
-        "summary": {
-            "kernels_total": 4,
-            "pre_synth_equiv_passed": 4,
-            "post_synth_ecp5_equiv_passed": 4,
-            "post_pnr_equiv_passed": 4,
-            "bitstream_decompile_equiv_passed": 4,
-            "timing_closure_passed": 4,
-            "min_achieved_fmax_mhz": min(v["achieved_fmax_mhz"] for v in receipt_kernels.values()),
-            "target_fmax_mhz": target_fmax,
-            "mutants_rejected": "5/5",
-            "elapsed_ms": round((time.time() - t_start) * 1000.0, 2),
-        },
-        "kernels": receipt_kernels,
-        "negative_controls": {
-            "pre_synth_1bit_mutant": {
-                "kernel": "mutant_noble_fnv1a_hash_u8_1bit",
-                "rejected": True,
-                "error_code": "E_FPGA_PRE_SYNTH_EQUIV_FAILED",
-            },
-            "post_synth_ecp5_1bit_mutant": {
-                "kernel": "mutant_noble_fnv1a_hash_u8_1bit",
-                "rejected": True,
-                "error_code": "E_FPGA_POST_SYNTH_EQUIV_FAILED",
-            },
-            "post_pnr_1wire_routing_swap": {
-                "kernel": "noble_k1_axi_stream",
-                "rejected": True,
-                "error_code": "E_FPGA_POST_PNR_EQUIV_FAILED",
-            },
-            "post_pnr_1lut_bit_flip": {
-                "kernel": "noble_fnv1a_hash_u8",
-                "rejected": True,
-                "error_code": "E_FPGA_POST_PNR_EQUIV_FAILED",
-            },
-            "bitstream_1bit_cram_lut_flip": {
-                "kernel": "noble_k1_axi_stream",
-                "rejected": True,
-                "error_code": "E_FPGA_BITSTREAM_EQUIV_FAILED",
-                "mutation": flipped_info,
-                "bitstream_differing_bytes": diff_bytes,
-                "mutated_bitstream_blake3": file_blake3(mut_bit),
-            },
-        },
-    }
-    out_receipt = "tools/noble-rtl/receipts/fpga-pnr-bitstream-equiv-receipt.json"
-    with open(out_receipt, "w", encoding="utf-8") as f:
-        json.dump(receipt, f, indent=2, sort_keys=True)
-        f.write("\n")
-    print(f"RECEIPT_WRITTEN path={out_receipt}")
-
+# NEVER emit a PASS receipt or hardcoded verdicts for other stages inside parallel Node 3!
+# Emit ONLY Node 3's own verified stage evidence JSON to stdout; Node 6 merges & verifies all
+# 5 stages (including Node 2 <-> Node 3 post_pnr_blake3 coupling), and Node 8 emits the
+# T1_RTL_HARDWARE receipt STRICTLY AFTER Node 7 `passed` condition.
+yosys_ver = run([yosys_bin, "-V"]).stdout.strip()
+nextpnr_ver = run([nextpnr_bin, "--version"], check=False).stderr.strip() or run([nextpnr_bin, "--version"], check=False).stdout.strip()
+ecppack_ver = run([ecppack_bin, "--version"], check=False).stdout.strip() or run([ecppack_bin, "--version"], check=False).stderr.strip()
+stage3_evidence = {
+    "target_fmax_mhz": target_fmax,
+    "elapsed_ms": round((time.time() - t_start) * 1000.0, 2),
+    "sources": {
+        "lean_golden_netlists_path": gold_v,
+        "lean_netlist_blake3": file_blake3(gold_v),
+        "rtl_kernels_path": gate_v,
+        "rtl_source_blake3": file_blake3(gate_v),
+        "ecp5_cell_simlib_path": simlib_v,
+        "ecp5_cell_simlib_blake3": file_blake3(simlib_v),
+        "fpga_toolchain_pins_path": "pins/fpga-toolchain.json",
+        "fpga_toolchain_pins_blake3": file_blake3("pins/fpga-toolchain.json"),
+    },
+    "toolchain_live_execution": {
+        "yosys_version": yosys_ver,
+        "yosys_blake3": file_blake3(shutil.which(yosys_bin) or yosys_bin),
+        "nextpnr_ecp5_version": nextpnr_ver.splitlines()[0] if nextpnr_ver else "",
+        "nextpnr_ecp5_blake3": file_blake3(shutil.which(nextpnr_bin) or nextpnr_bin),
+        "ecppack_version": ecppack_ver.splitlines()[0] if ecppack_ver else "",
+        "ecppack_blake3": file_blake3(shutil.which(ecppack_bin) or ecppack_bin),
+        "ecpunpack_blake3": file_blake3(shutil.which(ecpunpack_bin) or ecpunpack_bin),
+        "pytrellis_blake3": actual_pytrellis_b3,
+        "trellis_database_merkle_blake3": actual_db_merkle,
+        "trellis_database_file_count": actual_db_count,
+        "all_tool_pins_verified": True,
+        "timing_allow_fail": False,
+        "nextpnr_seed": 1,
+    },
+    "kernels": receipt_kernels,
+    "bitstream_1bit_cram_lut_flip": {
+        "kernel": "noble_k1_axi_stream",
+        "rejected": True,
+        "error_code": "E_FPGA_BITSTREAM_EQUIV_FAILED",
+        "mutation": flipped_info,
+        "bitstream_differing_bytes": diff_bytes,
+        "mutated_bitstream_blake3": file_blake3(mut_bit),
+    },
+}
+print("BITSTREAM_STAGE_EVIDENCE_JSON=" + json.dumps(stage3_evidence, sort_keys=True, separators=(",", ":")))
 print("RTL_EQUIV_STAGE_BITSTREAM_DECOMPILE_OK")
 PY"%
 in
@@ -1114,17 +1153,222 @@ in
 
 let summarize_verdict_cmd =
   prologue
-  ++ "merged=$(cat); "
-  ++ "for tag in RTL_EQUIV_STAGE_PRE_SYNTH_OK RTL_EQUIV_STAGE_POST_SYNTH_OK RTL_EQUIV_STAGE_POST_PNR_OK RTL_EQUIV_STAGE_BITSTREAM_DECOMPILE_OK RTL_EQUIV_STAGE_MUTANT_OK; do "
-  ++ "  case \"$merged\" in *\"$tag\"*) ;; *) echo \"RTL_EQUIV_DENIED missing $tag\"; exit 0;; esac; "
-  ++ "done; "
-  ++ "echo \"$merged\"; "
-  ++ "echo \"RTL_EQUIV_ALL_VERDICTS status=PASS kernels=4/4 post_pnr=4/4 bitstream_decompile=4/4 timing=4/4 mutants_rejected=5/5\""
+  ++ m%"PY_SCRIPT="$(mktemp)"; trap 'rm -f "$PY_SCRIPT"' EXIT;
+cat <<'PY' > "$PY_SCRIPT"
+import json, re, sys
+
+merged = sys.stdin.read()
+EXPECTED_KERNELS = {
+    "noble_fnv1a_hash_u8",
+    "noble_rfc1071_cksum_u8",
+    "noble_k1_axi_stream",
+    "noble_chacha20_qr_rtl",
+}
+
+def deny(reason):
+    print(f"RTL_EQUIV_DENIED {reason}")
+    sys.exit(0)
+
+if "RTL_EQUIV_DENIED" in merged:
+    deny("upstream_stage_emitted_RTL_EQUIV_DENIED")
+
+required_stage_tags = [
+    "RTL_EQUIV_STAGE_PRE_SYNTH_OK",
+    "RTL_EQUIV_STAGE_POST_SYNTH_OK",
+    "RTL_EQUIV_STAGE_POST_PNR_OK",
+    "RTL_EQUIV_STAGE_BITSTREAM_DECOMPILE_OK",
+    "RTL_EQUIV_STAGE_MUTANT_OK",
+]
+for tag in required_stage_tags:
+    if tag not in merged:
+        deny(f"missing_stage_tag={tag}")
+
+pre_synth_kernels = set(re.findall(r"PRE_SYNTH_EQUIV_PASS\s+kernel=([A-Za-z0-9_]+)", merged))
+post_synth_kernels = set(re.findall(r"POST_SYNTH_ECP5_EQUIV_PASS\s+kernel=([A-Za-z0-9_]+)", merged))
+post_pnr_matches = re.findall(
+    r"POST_PNR_EQUIV_PASS\s+kernel=([A-Za-z0-9_]+)\s+fmax_mhz=([0-9.]+)\s+target_fmax_mhz=([0-9.]+)\s+post_pnr_blake3=([0-9a-f]{64})",
+    merged,
+)
+bitstream_matches = re.findall(
+    r"BITSTREAM_DECOMPILE_EQUIV_PASS\s+kernel=([A-Za-z0-9_]+)\s+comb=\d+\s+ff=\d+\s+arcs=\d+\s+fmax_mhz=([0-9.]+)\s+post_pnr_blake3=([0-9a-f]{64})",
+    merged,
+)
+
+post_pnr_b3 = {k: h for (k, _, _, h) in post_pnr_matches}
+bitstream_b3 = {k: h for (k, _, h) in bitstream_matches}
+timing_ok_kernels = {k for (k, f, t, _) in post_pnr_matches if float(f) >= float(t)}
+
+if pre_synth_kernels != EXPECTED_KERNELS:
+    deny(f"pre_synth_kernels_incomplete={sorted(pre_synth_kernels)}")
+if post_synth_kernels != EXPECTED_KERNELS:
+    deny(f"post_synth_kernels_incomplete={sorted(post_synth_kernels)}")
+if set(post_pnr_b3.keys()) != EXPECTED_KERNELS:
+    deny(f"post_pnr_kernels_incomplete={sorted(post_pnr_b3.keys())}")
+if set(bitstream_b3.keys()) != EXPECTED_KERNELS:
+    deny(f"bitstream_kernels_incomplete={sorted(bitstream_b3.keys())}")
+if timing_ok_kernels != EXPECTED_KERNELS:
+    deny(f"timing_closure_incomplete={sorted(timing_ok_kernels)}")
+
+# Cryptographic coupling: Node 2's verified post_pnr.json BLAKE3 MUST match Node 3's
+# decompiled post_pnr.json BLAKE3 bit-for-bit for all 4 kernels!
+for k in sorted(EXPECTED_KERNELS):
+    if post_pnr_b3[k] != bitstream_b3[k]:
+        deny(f"E_FPGA_PNR_BITSTREAM_CHAIN_MISMATCH kernel={k} node2={post_pnr_b3[k]} node3={bitstream_b3[k]}")
+
+mutant_checks = {
+    "pre_synth_1bit_mutant": "MUTANT_PRE_SYNTH_REJECTED_OK" in merged,
+    "post_synth_ecp5_1bit_mutant": "MUTANT_POST_SYNTH_REJECTED_OK" in merged,
+    "post_pnr_1wire_routing_swap": "MUTANT_POST_PNR_1WIRE_REJECTED_OK" in merged,
+    "post_pnr_1lut_bit_flip": "MUTANT_POST_PNR_1LUT_REJECTED_OK" in merged,
+    "bitstream_1bit_cram_lut_flip": "MUTANT_BITSTREAM_1BIT_LUT_REJECTED_OK" in merged,
+}
+mutants_rejected_count = sum(1 for v in mutant_checks.values() if v)
+if mutants_rejected_count != 5:
+    missing_m = [k for k, v in mutant_checks.items() if not v]
+    deny(f"mutants_rejected={mutants_rejected_count}/5 missing={missing_m}")
+
+ev_matches = re.findall(r"BITSTREAM_STAGE_EVIDENCE_JSON=(\{[^\n]+\})", merged)
+if len(ev_matches) != 1:
+    deny(f"missing_or_duplicate_bitstream_stage_evidence count={len(ev_matches)}")
+stage3_ev = json.loads(ev_matches[0])
+for k in sorted(EXPECTED_KERNELS):
+    k_ev = stage3_ev.get("kernels", {}).get(k)
+    if not k_ev or k_ev.get("post_pnr_blake3") != post_pnr_b3[k]:
+        deny(f"stage3_evidence_post_pnr_mismatch kernel={k}")
+
+verified_summary = {
+    "pre_synth_equiv_passed": len(pre_synth_kernels),
+    "post_synth_ecp5_equiv_passed": len(post_synth_kernels),
+    "post_pnr_equiv_passed": len(post_pnr_b3),
+    "bitstream_decompile_equiv_passed": len(bitstream_b3),
+    "timing_closure_passed": len(timing_ok_kernels),
+    "post_pnr_chain_verified": True,
+    "mutants_rejected_count": mutants_rejected_count,
+    "mutants_total": 5,
+    "mutant_verdicts": mutant_checks,
+    "stage3_evidence": stage3_ev,
+}
+print("VERIFIED_STAGE_SUMMARY_JSON=" + json.dumps(verified_summary, sort_keys=True, separators=(",", ":")))
+print(
+    f"RTL_EQUIV_ALL_VERDICTS status=PASS "
+    f"kernels={len(pre_synth_kernels)}/4 "
+    f"post_synth={len(post_synth_kernels)}/4 "
+    f"post_pnr={len(post_pnr_b3)}/4 "
+    f"bitstream_decompile={len(bitstream_b3)}/4 "
+    f"timing={len(timing_ok_kernels)}/4 "
+    f"mutants_rejected={mutants_rejected_count}/5"
+)
+PY
+"$PYTHON" "$PY_SCRIPT"
+"%
 in
 
+# Node 8: Executed STRICTLY AFTER Node 7 (`passed` condition). Emits T1_RTL_HARDWARE
+# receipt ONLY from parsed live verdicts of all 5 verified stages (never hardcoded in Node 3).
 let emit_pass_cmd =
   prologue
-  ++ "cat; printf '\\nNOBLE_RTL_EQUIV_WORKFLOW_PASS\\n'"
+  ++ m%"PY_SCRIPT="$(mktemp)"; trap 'rm -f "$PY_SCRIPT"' EXIT;
+cat <<'PY' > "$PY_SCRIPT"
+import json, os, re, sys
+
+inp = sys.stdin.read()
+if "RTL_EQUIV_ALL_VERDICTS status=PASS" not in inp or "RTL_EQUIV_DENIED" in inp:
+    sys.stderr.write("NOBLE_RTL_EQUIV_WORKFLOW_DENIED missing_verified_pass_token\n")
+    sys.exit(1)
+
+if os.environ.get("NOBLE_RTL_EMIT_RECEIPT", "") == "1":
+    m = re.search(r"VERIFIED_STAGE_SUMMARY_JSON=(\{[^\n]+\})", inp)
+    if not m:
+        sys.stderr.write("NOBLE_RTL_EQUIV_WORKFLOW_DENIED missing_verified_stage_summary\n")
+        sys.exit(1)
+    vs = json.loads(m.group(1))
+    assert vs["pre_synth_equiv_passed"] == 4
+    assert vs["post_synth_ecp5_equiv_passed"] == 4
+    assert vs["post_pnr_equiv_passed"] == 4
+    assert vs["bitstream_decompile_equiv_passed"] == 4
+    assert vs["timing_closure_passed"] == 4
+    assert vs["post_pnr_chain_verified"] is True
+    assert vs["mutants_rejected_count"] == 5
+
+    s3 = vs["stage3_evidence"]
+    mv = vs["mutant_verdicts"]
+    kernels_out = {}
+    for k, kv in sorted(s3["kernels"].items()):
+        entry = dict(kv)
+        entry["post_pnr_equiv_passed"] = True
+        entry["post_pnr_chain_blake3_matched"] = True
+        kernels_out[k] = entry
+
+    receipt = {
+        "schema": "noble-fpga-pnr-bitstream-equiv-receipt/v1",
+        "change_id": "formal-fpga-pnr-and-bitstream-equivalence-proof",
+        "requirements": ["FPGAPNR-PNR-01", "FPGAPNR-BIT-01", "FPGAPNR-TIMING-01"],
+        "verification_tier": "T1_RTL_HARDWARE",
+        "status": "PASS",
+        "residual_assumptions": [
+            "fpga_place_route_bitstream_tooling",
+            "microarchitectural_side_channels",
+            "pinned_external_verifier_binaries",
+        ],
+        "residual_assumption_notes": "Physical FPGA silicon fabrication, power/thermal/EM side-channels, SRAM SEU radiation faults, and pinned external EDA/verifier binaries remain outside the formal equivalence proof boundary.",
+        "equivalence_chain": [
+            "Lean 4.35 NobleRtlNetlistExtract.lean == tools/noble-rtl/golden_netlists.v",
+            f"golden_netlists.v == tools/noble-rtl/noble_kernels_rtl.v ({vs['pre_synth_equiv_passed']}/4 pre-synth)",
+            f"golden_netlists.v == synth_ecp5(noble_kernels_rtl.v) ({vs['post_synth_ecp5_equiv_passed']}/4 post-synth_ecp5)",
+            f"golden_netlists.v == nextpnr-ecp5 --write post_pnr.json ({vs['post_pnr_equiv_passed']}/4 post-P&R)",
+            f"Node2.post_pnr.json (BLAKE3-matched) == decompile(ecpunpack(ecppack(out.config))) ({vs['bitstream_decompile_equiv_passed']}/4 bitstream decompilation)",
+        ],
+        "workflow": "workflows/noble-rtl-equiv.ncl",
+        "sources": s3["sources"],
+        "toolchain_live_execution": s3["toolchain_live_execution"],
+        "summary": {
+            "kernels_total": len(kernels_out),
+            "pre_synth_equiv_passed": vs["pre_synth_equiv_passed"],
+            "post_synth_ecp5_equiv_passed": vs["post_synth_ecp5_equiv_passed"],
+            "post_pnr_equiv_passed": vs["post_pnr_equiv_passed"],
+            "bitstream_decompile_equiv_passed": vs["bitstream_decompile_equiv_passed"],
+            "post_pnr_chain_verified": vs["post_pnr_chain_verified"],
+            "timing_closure_passed": vs["timing_closure_passed"],
+            "min_achieved_fmax_mhz": min(v["achieved_fmax_mhz"] for v in kernels_out.values()),
+            "target_fmax_mhz": s3["target_fmax_mhz"],
+            "mutants_rejected": f"{vs['mutants_rejected_count']}/{vs['mutants_total']}",
+            "elapsed_ms": s3["elapsed_ms"],
+        },
+        "kernels": kernels_out,
+        "negative_controls": {
+            "pre_synth_1bit_mutant": {
+                "kernel": "mutant_noble_fnv1a_hash_u8_1bit",
+                "rejected": bool(mv["pre_synth_1bit_mutant"]),
+                "error_code": "E_FPGA_PRE_SYNTH_EQUIV_FAILED",
+            },
+            "post_synth_ecp5_1bit_mutant": {
+                "kernel": "mutant_noble_fnv1a_hash_u8_1bit",
+                "rejected": bool(mv["post_synth_ecp5_1bit_mutant"]),
+                "error_code": "E_FPGA_POST_SYNTH_EQUIV_FAILED",
+            },
+            "post_pnr_1wire_routing_swap": {
+                "kernel": "noble_k1_axi_stream",
+                "rejected": bool(mv["post_pnr_1wire_routing_swap"]),
+                "error_code": "E_FPGA_POST_PNR_EQUIV_FAILED",
+            },
+            "post_pnr_1lut_bit_flip": {
+                "kernel": "noble_fnv1a_hash_u8",
+                "rejected": bool(mv["post_pnr_1lut_bit_flip"]),
+                "error_code": "E_FPGA_POST_PNR_EQUIV_FAILED",
+            },
+            "bitstream_1bit_cram_lut_flip": s3["bitstream_1bit_cram_lut_flip"],
+        },
+    }
+    out_receipt = "tools/noble-rtl/receipts/fpga-pnr-bitstream-equiv-receipt.json"
+    with open(out_receipt, "w", encoding="utf-8") as f:
+        json.dump(receipt, f, indent=2, sort_keys=True)
+        f.write("\n")
+    print(f"RECEIPT_WRITTEN path={out_receipt}")
+
+print("NOBLE_RTL_EQUIV_WORKFLOW_PASS")
+PY
+"$PYTHON" "$PY_SCRIPT"
+"%
 in
 
 let fail_closed_cmd =

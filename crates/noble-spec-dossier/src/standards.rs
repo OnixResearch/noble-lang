@@ -35,13 +35,21 @@ pub const STANDARDS_SPEC_LIB_MODULE: &str = "NobleStandardsSpecLib";
 const ALL_ZERO_HEX64: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 const FORBIDDEN_THEOREM_TOKENS: &[&str] = &[
+    "axiom",
     "sorry",
     "admit",
     "native_decide",
     "bv_decide",
     "sorryAx",
     "Lean.ofReduceBool",
+    "Lean.ofReduceNat",
     "Lean.trustCompiler",
+    "ofReduceBool",
+    "ofReduceNat",
+    "trustCompiler",
+    "unsafe",
+    "implemented_by",
+    "extern",
 ];
 
 /// Closed category classification for mechanized standard specifications.
@@ -494,7 +502,29 @@ pub fn extract_standard_spec_binding_from_source(
     standard_id: StandardSpecId,
     source: &str,
 ) -> Result<ValidatedStandardSpecBinding, IdentityError> {
-    let standards_lib_blake3 = compute_standards_lib_blake3_from_source(source)?;
+    let canon_full = canonicalize_lean_source(source);
+    if canon_full.is_empty() {
+        return Err(IdentityError::new(
+            E_DOSSIER_STANDARD_SPEC_UNPROVED,
+            "NobleStandardsSpecLib.lean is empty after canonicalization",
+        ));
+    }
+    // Scan the ENTIRE canonicalized `NobleStandardsSpecLib.lean` file (not just the single
+    // theorem body) so helper `axiom` / `sorry` / `unsafe` / `implemented_by` / `extern` /
+    // `Lean.ofReduceNat` declarations anywhere in the file fail closed!
+    if let Some(bad_tok) = contains_forbidden_proof_token(&canon_full) {
+        return Err(IdentityError::new(
+            E_DOSSIER_STANDARD_SPEC_UNPROVED,
+            format!("{STANDARDS_SPEC_LIB_REL_PATH} contains forbidden token `{bad_tok}`"),
+        ));
+    }
+    let standards_lib_blake3 =
+        blake3_domain(DOMAIN_STANDARDS_SPEC_LIB, canon_full.as_bytes()).map_err(|e| {
+            IdentityError::new(
+                E_DOSSIER_STANDARD_SPEC_UNPROVED,
+                format!("failed to hash NobleStandardsSpecLib.lean: {e}"),
+            )
+        })?;
     let theorem_name = standard_id.canonical_theorem_name();
     let decl_index = extract_lean_declarations_indexed(source);
 
@@ -829,6 +859,23 @@ pub fn classify_dossier_standard(dossier_or_artifact: &Value) -> Option<Standard
     None
 }
 
+fn contains_alpha_bounded_token(haystack: &str, tok: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let tbytes = tok.as_bytes();
+    let mut start = 0usize;
+    while let Some(pos) = haystack[start..].find(tok) {
+        let abs = start + pos;
+        let left_ok = abs == 0 || !bytes[abs - 1].is_ascii_alphabetic();
+        let right_idx = abs + tbytes.len();
+        let right_ok = right_idx == bytes.len() || !bytes[right_idx].is_ascii_alphabetic();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 /// Returns `true` if the dossier belongs to Noble's crypto or parser surface and therefore
 /// requires a verified `standard_spec_binding` in release profile (`r[RFCSPEC-GATE-01]`).
 pub fn is_crypto_or_parser_dossier(dossier_or_artifact: &Value) -> bool {
@@ -856,6 +903,7 @@ pub fn is_crypto_or_parser_dossier(dossier_or_artifact: &Value) -> bool {
             .and_then(Value::as_str),
         inner.get("title").and_then(Value::as_str),
         inner.get("entry_symbol").and_then(Value::as_str),
+        inner.get("requirement_id").and_then(Value::as_str),
     ]
     .into_iter()
     .flatten()
@@ -864,12 +912,48 @@ pub fn is_crypto_or_parser_dossier(dossier_or_artifact: &Value) -> bool {
         haystack.push_str(&s.to_ascii_lowercase());
     }
 
-    haystack.contains("crypto")
-        || haystack.contains("aead")
-        || haystack.contains("cipher")
-        || haystack.contains("parser")
-        || haystack.contains("parse-sem")
-        || haystack.contains("pqc")
+    const SUBSTR_MARKERS: &[&str] = &[
+        "crypto",
+        "aead",
+        "cipher",
+        "parser",
+        "parse-sem",
+        "pqc",
+        "sha256",
+        "sha-256",
+        "sha512",
+        "sha-512",
+        "ed25519",
+        "json",
+        "hmac",
+        "x25519",
+        "ecdsa",
+        "eddsa",
+        "chacha",
+        "poly1305",
+        "blake",
+        "keccak",
+        "utf8",
+        "utf-8",
+        "http",
+        "cbor",
+        "asn1",
+        "asn.1",
+        "x509",
+        "x.509",
+        "mlkem",
+        "mldsa",
+    ];
+    if SUBSTR_MARKERS.iter().any(|m| haystack.contains(m)) {
+        return true;
+    }
+
+    const BOUNDED_MARKERS: &[&str] = &[
+        "aes", "tls", "rsa", "dns", "der", "kem", "dsa", "lms", "hss",
+    ];
+    BOUNDED_MARKERS
+        .iter()
+        .any(|m| contains_alpha_bounded_token(&haystack, m))
 }
 
 /// Verifies that all 11 shipped standards exist as valid, axiom-clean correspondence theorems
@@ -883,4 +967,102 @@ pub fn verify_all_standards_in_library(
         bindings.push(extract_standard_spec_binding_from_source(std_id, &source)?);
     }
     Ok(bindings)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn full_file_forbidden_token_scan_rejects_helper_axiom_and_of_reduce_nat() {
+        let base_src = r#"
+namespace NobleStandardsSpecLib
+def blake3Helper : Nat := 1
+theorem std_blake3_correspondence : blake3Helper = 1 := rfl
+end NobleStandardsSpecLib
+"#;
+        // Baseline without forbidden tokens passes extraction cleanly.
+        assert!(extract_standard_spec_binding_from_source(StandardSpecId::Blake3, base_src).is_ok());
+
+        // Helper axiom OUTSIDE the correspondence theorem body MUST fail closed.
+        let with_helper_axiom = format!(
+            "namespace NobleStandardsSpecLib\naxiom sneaky_helper : True\n{base_src}\nend NobleStandardsSpecLib\n"
+        );
+        let err_ax =
+            extract_standard_spec_binding_from_source(StandardSpecId::Blake3, &with_helper_axiom)
+                .unwrap_err();
+        assert_eq!(err_ax.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
+        assert!(err_ax.message.contains("axiom"));
+
+        // Lean.ofReduceNat, unsafe, implemented_by, extern anywhere in file MUST fail closed.
+        for (label, snippet) in [
+            ("Lean.ofReduceNat", "def evil := Lean.ofReduceNat\n"),
+            ("unsafe", "unsafe def evil : Nat := 0\n"),
+            ("implemented_by", "@[implemented_by foo] def evil : Nat := 0\n"),
+            ("extern", "@[extern \"c_evil\"] opaque evil : Nat\n"),
+        ] {
+            let poisoned = format!("{snippet}\n{base_src}");
+            let err =
+                extract_standard_spec_binding_from_source(StandardSpecId::Blake3, &poisoned)
+                    .unwrap_err();
+            assert_eq!(
+                err.code, E_DOSSIER_STANDARD_SPEC_UNPROVED,
+                "expected rejection for {label}"
+            );
+        }
+    }
+
+    #[test]
+    fn neutral_crypto_and_parser_names_are_caught_without_false_positives() {
+        for name in [
+            "sha256_block",
+            "sha512_digest",
+            "aes256_gcm",
+            "ed25519_verify",
+            "tls13_record",
+            "json_scanner",
+            "hmac_tag",
+            "x25519_dh",
+            "rsa_pss_verify",
+            "ecdsa_p256",
+            "chacha_core",
+            "poly1305_mac",
+            "blake_compress",
+            "keccak_f1600",
+            "utf8_check",
+            "http_req_line",
+            "dns_label",
+            "cbor_item",
+            "asn1_seq",
+            "der_length",
+            "kem_encaps",
+            "dsa_sign",
+            "lms_leaf",
+            "hss_root",
+            "x509_cert",
+        ] {
+            let doc = json!({
+                "title": format!("Module {name}"),
+                "identity": { "spec_sem_id": format!("noble-sem/{name}") }
+            });
+            assert!(
+                is_crypto_or_parser_dossier(&doc),
+                "expected `{name}` to be classified as crypto/parser dossier"
+            );
+        }
+
+        // Non-crypto/non-parser neutral names (including words containing `der` like `header`/`order`)
+        // must NOT trigger false positives.
+        for benign in ["ring_buffer_order", "packet_header_layout", "fnv1a_hash_u8"] {
+            let doc = json!({
+                "title": format!("Module {benign}"),
+                "identity": { "spec_sem_id": format!("noble-sem/{benign}") }
+            });
+            assert!(
+                !is_crypto_or_parser_dossier(&doc),
+                "did not expect benign `{benign}` to be classified as crypto/parser dossier"
+            );
+        }
+    }
 }

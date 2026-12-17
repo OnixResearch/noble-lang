@@ -1215,6 +1215,16 @@ fn verify_standalone_parser_dossier(
         false,
         Some(&human_approval),
     )?;
+    if standard_spec_binding.is_some() {
+        return Err(verify_failure(
+            DiagnosticCode::EDossierStandardSpecUnproved,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(human_approval),
+            "legacy v1 standalone dossier cannot carry standard_spec_binding without behavioral_spec_binding",
+            json!({ "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED }),
+        ));
+    }
 
     Ok(VerifiedDossier {
         dossier_blake3: declared_b3,
@@ -1867,6 +1877,16 @@ pub fn verify_dossier_value_with_pubkey(
                 false,
                 Some(&human_approval),
             )?;
+            if standard_spec_binding.is_some() {
+                return Err(verify_failure(
+                    DiagnosticCode::EDossierStandardSpecUnproved,
+                    Some(SpecBindingKind::LegacyV1ConfigOnly),
+                    false,
+                    Some(human_approval),
+                    "legacy v1 dossier cannot carry standard_spec_binding without behavioral_spec_binding",
+                    json!({ "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED }),
+                ));
+            }
             return Ok(VerifiedDossier {
                 dossier_blake3: declared_dossier_hash,
                 spec_id: declared_spec_id,
@@ -2158,31 +2178,122 @@ pub fn verify_dossier_value_with_pubkey(
         Some(&human_approval),
     )?;
 
-    // Also verify spec_canonical_json.pure_spec_ast.standard_spec_theorem_blake3 consistency
-    // whenever both outer spec_canonical_json and standard_spec_binding are present.
-    if let (Some(outer_map), Some(ref std_binding)) = (outer, &standard_spec_binding) {
-        if let Some(spec_raw) = outer_map.get("spec_canonical_json").and_then(Value::as_str) {
-            if let Ok(parsed_spec) = parse_canon_json(spec_raw).map(|c| c.to_serde_value()) {
-                if let Some(ast_thm_b3) = parsed_spec
-                    .get("pure_spec_ast")
-                    .and_then(|a| a.get("standard_spec_theorem_blake3"))
-                    .and_then(Value::as_str)
-                {
-                    if ast_thm_b3 != std_binding.standard_spec_theorem_blake3().as_str() {
-                        return Err(verify_failure(
-                            DiagnosticCode::EDossierStandardSpecUnproved,
-                            Some(SpecBindingKind::BehavioralLeanV2),
-                            true,
-                            Some(human_approval),
-                            "spec_canonical_json pure_spec_ast.standard_spec_theorem_blake3 diverges from verified standard_spec_binding",
-                            json!({
-                                "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED,
-                                "spec_ast_blake3": ast_thm_b3,
-                                "binding_blake3": std_binding.standard_spec_theorem_blake3().as_str(),
-                            }),
-                        ));
-                    }
-                }
+    // Fail-closed binding consistency whenever `standard_spec_binding` is present:
+    // 1. `behavioral_spec_binding.lean_module` MUST equal `NobleStandardsSpecLib.lean`.
+    // 2. `behavioral_spec_binding.lean_defs` MUST be non-empty and every def MUST belong to
+    //    `standard_id.canonical_lean_defs()` (preventing stapling onto unrelated/trivial defs),
+    //    and for wrapped frozen artifacts (`outer.is_some()`) MUST match `canonical_lean_defs()`
+    //    exactly as a set.
+    // 3. For wrapped frozen artifacts (`outer.is_some()`), `spec_canonical_json`'s
+    //    `pure_spec_ast.standard_spec_theorem_blake3` MUST be present AND equal to the
+    //    verified `standard_spec_binding.standard_spec_theorem_blake3`.
+    if let Some(ref std_binding) = standard_spec_binding {
+        if extracted.lean_module != STANDARDS_SPEC_LIB_REL_PATH {
+            return Err(verify_failure(
+                DiagnosticCode::EDossierStandardSpecUnproved,
+                Some(SpecBindingKind::BehavioralLeanV2),
+                true,
+                Some(human_approval),
+                format!(
+                    "standard_spec_binding requires behavioral_spec_binding.lean_module `{STANDARDS_SPEC_LIB_REL_PATH}`, got `{}`",
+                    extracted.lean_module
+                ),
+                json!({
+                    "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED,
+                    "expected_lean_module": STANDARDS_SPEC_LIB_REL_PATH,
+                    "actual_lean_module": extracted.lean_module,
+                }),
+            ));
+        }
+
+        let canonical_defs: BTreeSet<&str> = std_binding
+            .standard_id()
+            .canonical_lean_defs()
+            .iter()
+            .copied()
+            .collect();
+        let extracted_defs: BTreeSet<&str> =
+            extracted.lean_defs.iter().map(String::as_str).collect();
+        let has_foreign_def = extracted_defs.iter().any(|d| !canonical_defs.contains(d));
+        let exact_match_required = outer.is_some();
+        let defs_ok = !extracted_defs.is_empty()
+            && !has_foreign_def
+            && (!exact_match_required || extracted_defs == canonical_defs);
+        if !defs_ok {
+            return Err(verify_failure(
+                DiagnosticCode::EDossierStandardSpecUnproved,
+                Some(SpecBindingKind::BehavioralLeanV2),
+                true,
+                Some(human_approval),
+                format!(
+                    "behavioral_spec_binding.lean_defs does not match canonical_lean_defs() for standard `{}`",
+                    std_binding.standard_id().as_str()
+                ),
+                json!({
+                    "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED,
+                    "standard_id": std_binding.standard_id().as_str(),
+                    "expected_lean_defs": std_binding.standard_id().canonical_lean_defs(),
+                    "actual_lean_defs": extracted.lean_defs,
+                }),
+            ));
+        }
+
+        if let Some(outer_map) = outer {
+            let spec_raw = outer_map
+                .get("spec_canonical_json")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    verify_failure(
+                        DiagnosticCode::EDossierStandardSpecUnproved,
+                        Some(SpecBindingKind::BehavioralLeanV2),
+                        true,
+                        Some(human_approval.clone()),
+                        "wrapped artifact with standard_spec_binding missing spec_canonical_json",
+                        json!({ "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED }),
+                    )
+                })?;
+            let parsed_spec = parse_canon_json(spec_raw)
+                .map(|c| c.to_serde_value())
+                .map_err(|_| {
+                    verify_failure(
+                        DiagnosticCode::EDossierStandardSpecUnproved,
+                        Some(SpecBindingKind::BehavioralLeanV2),
+                        true,
+                        Some(human_approval.clone()),
+                        "wrapped artifact spec_canonical_json is not valid canonical JSON",
+                        json!({ "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED }),
+                    )
+                })?;
+            let ast_thm_b3 = parsed_spec
+                .get("pure_spec_ast")
+                .and_then(|a| a.get("standard_spec_theorem_blake3"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    verify_failure(
+                        DiagnosticCode::EDossierStandardSpecUnproved,
+                        Some(SpecBindingKind::BehavioralLeanV2),
+                        true,
+                        Some(human_approval.clone()),
+                        "spec_canonical_json pure_spec_ast MUST declare standard_spec_theorem_blake3 whenever standard_spec_binding is present",
+                        json!({
+                            "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED,
+                            "binding_blake3": std_binding.standard_spec_theorem_blake3().as_str(),
+                        }),
+                    )
+                })?;
+            if ast_thm_b3 != std_binding.standard_spec_theorem_blake3().as_str() {
+                return Err(verify_failure(
+                    DiagnosticCode::EDossierStandardSpecUnproved,
+                    Some(SpecBindingKind::BehavioralLeanV2),
+                    true,
+                    Some(human_approval),
+                    "spec_canonical_json pure_spec_ast.standard_spec_theorem_blake3 diverges from verified standard_spec_binding",
+                    json!({
+                        "reason": E_DOSSIER_STANDARD_SPEC_UNPROVED,
+                        "spec_ast_blake3": ast_thm_b3,
+                        "binding_blake3": std_binding.standard_spec_theorem_blake3().as_str(),
+                    }),
+                ));
             }
         }
     }
@@ -3112,4 +3223,196 @@ pub fn render_spec_dossier_markdown(dossier_or_artifact: &Value) -> String {
     lines.push(String::new());
 
     lines.join("\n")
+}
+
+#[cfg(test)]
+mod p0_3_stapling_tests {
+    use super::*;
+    use crate::identity::{
+        compute_abi_id, compute_contract_id, compute_spec_id_v2_module, AbiInput, ContractInput,
+        SpecV2ModuleInput,
+    };
+
+    fn repo_root() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+    }
+
+    fn build_wrapped_artifact_with_custom_spec(
+        spec_in: SpecV2ModuleInput,
+        std_binding: &ValidatedStandardSpecBinding,
+        title: &str,
+    ) -> Value {
+        let root = repo_root();
+        let spec_obj = compute_spec_id_v2_module(&spec_in, root).expect("spec_id");
+        let contract_obj = compute_contract_id(&ContractInput {
+            spec_id: spec_obj.spec_id.as_str().to_string(),
+            types: json!({ "input": "slice<u8>" }),
+            ownership: json!({ "input": "ro" }),
+            capabilities: vec!["mem.region.ro".to_string()],
+            sparse_grades: json!({ "max_stack_bytes": 512 }),
+            oom_success_region: json!({ "allocation_free": true }),
+        })
+        .expect("contract_id");
+        let abi_obj = compute_abi_id(&AbiInput {
+            contract_id: contract_obj.contract_id.as_str().to_string(),
+            target: "x86_64-unknown-linux-gnu".to_string(),
+            calling_conv: "sysv64".to_string(),
+            max_stack_bytes: 512,
+            allowed_clobbers: vec!["rax".to_string()],
+        })
+        .expect("abi_id");
+
+        let mut residuals = BTreeSet::new();
+        residuals.insert(ResidualAssumption::PhysicalCpuSilicon);
+        residuals.insert(ResidualAssumption::MicroarchitecturalSideChannels);
+        residuals.insert(ResidualAssumption::PinnedExternalVerifierBinaries);
+
+        let dossier = build_release_standard_spec_dossier(
+            BuildDossierInput {
+                title: title.to_string(),
+                requirement_id: "REQ-STAPLING-NEG".to_string(),
+                requirement_text: "Stapling negative exploit test".to_string(),
+                spec_id: spec_obj.spec_id,
+                spec_sem_id: spec_in.spec_sem_id,
+                contract_id: contract_obj.contract_id,
+                abi_entries: vec![json!({
+                    "abi_id": abi_obj.abi_id.as_str(),
+                    "target": "x86_64-unknown-linux-gnu",
+                    "calling_conv": "sysv64",
+                    "max_stack_bytes": 512
+                })],
+                assumption_ledger: vec![json!({ "id": "A1", "statement": "silicon" })],
+                decision_table: vec![json!({ "case": "ok", "rc": 0 })],
+                satisfiability_witnesses: vec![json!({ "case": "ok" })],
+                dual_spec_agreement: json!({ "agreed": true }),
+                mutation_kill_summary: json!({
+                    "corpus_mutation_kill_rate": 1,
+                    "kill_rate": 1,
+                    "killed_count": 1,
+                    "total_mutants": 1,
+                    "mutation_evidence_scope": MUTATION_EVIDENCE_SCOPE,
+                    "independent_human_review_required": true,
+                    "results": [{ "mutant_id": "m1", "killed": true }]
+                }),
+                oracle_vectors: vec![json!({ "case": "v1" })],
+                capability_manifest: vec!["mem.region.ro".to_string()],
+                oom_success_region: json!({ "allocation_free": true }),
+                pod_store_invariant: json!({ "no_raw_ptrs": true }),
+                preconditions: Some(json!({ "required_alignment_bytes": 1 })),
+                behavioral_spec_binding: spec_obj.behavioral_spec_binding,
+                frozen: true,
+                reviewer_signoff: json!({ "self_generated_not_cryptographic_signature": true }),
+            },
+            residuals,
+            std_binding.to_input(),
+            None,
+            root,
+        )
+        .expect("build dossier");
+
+        json!({
+            "schema": "noble-frozen-spec-dossier-artifact/v2",
+            "dossier": dossier,
+            "spec_canonical_json": spec_obj.canonical_json,
+            "contract_canonical_json": contract_obj.canonical_json,
+            "abi_canonical_json": abi_obj.canonical_json,
+        })
+    }
+
+    #[test]
+    fn stapled_standard_spec_binding_without_ast_blake3_or_mismatched_defs_rejected() {
+        let root = repo_root();
+        let opts = VerifyDossierOptions {
+            repo_root: root,
+            allow_legacy_v1: false,
+            approval_record: None,
+        };
+        let blake3_binding =
+            extract_standard_spec_binding(StandardSpecId::Blake3, root).expect("blake3 binding");
+        let canonical_defs: Vec<String> = StandardSpecId::Blake3
+            .canonical_lean_defs()
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+
+        // Exploit 1: Stapled valid `standard_spec_binding` onto wrapped artifact that OMITS
+        // `pure_spec_ast.standard_spec_theorem_blake3`.
+        let omitted_ast_b3 = build_wrapped_artifact_with_custom_spec(
+            SpecV2ModuleInput {
+                pure_spec_ast: json!({
+                    "standard_id": "blake3"
+                }),
+                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
+                lean_module: STANDARDS_SPEC_LIB_REL_PATH.to_string(),
+                lean_defs: canonical_defs.clone(),
+                expected_behavioral_blake3: None,
+            },
+            &blake3_binding,
+            "BLAKE3 Omitted AST Theorem Hash Exploit",
+        );
+        let err1 = verify_release_dossier_value(&omitted_ast_b3, &opts)
+            .expect_err("omitted pure_spec_ast.standard_spec_theorem_blake3 must fail closed");
+        assert_eq!(err1.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
+
+        // Exploit 2: Stapled valid `standard_spec_binding` onto unrelated Lean defs (from another standard).
+        let wrong_defs = build_wrapped_artifact_with_custom_spec(
+            SpecV2ModuleInput {
+                pure_spec_ast: json!({
+                    "standard_id": "blake3",
+                    "standard_spec_theorem_blake3": blake3_binding.standard_spec_theorem_blake3().as_str()
+                }),
+                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
+                lean_module: STANDARDS_SPEC_LIB_REL_PATH.to_string(),
+                lean_defs: vec!["utf8StepAt".to_string()],
+                expected_behavioral_blake3: None,
+            },
+            &blake3_binding,
+            "BLAKE3 Unrelated Behavioral Defs Exploit",
+        );
+        let err2 = verify_release_dossier_value(&wrong_defs, &opts)
+            .expect_err("unrelated behavioral_spec_binding.lean_defs must fail closed");
+        assert_eq!(err2.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
+
+        // Exploit 3: Wrapped artifact dropping defs from `canonical_lean_defs()` (partial subset).
+        let partial_defs = build_wrapped_artifact_with_custom_spec(
+            SpecV2ModuleInput {
+                pure_spec_ast: json!({
+                    "standard_id": "blake3",
+                    "standard_spec_theorem_blake3": blake3_binding.standard_spec_theorem_blake3().as_str()
+                }),
+                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
+                lean_module: STANDARDS_SPEC_LIB_REL_PATH.to_string(),
+                lean_defs: vec!["blake3IV".to_string()],
+                expected_behavioral_blake3: None,
+            },
+            &blake3_binding,
+            "BLAKE3 Partial Behavioral Defs Exploit",
+        );
+        let err3 = verify_release_dossier_value(&partial_defs, &opts)
+            .expect_err("wrapped artifact with partial canonical_lean_defs must fail closed");
+        assert_eq!(err3.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
+
+        // Exploit 4: Stapled valid `standard_spec_binding` onto a DIFFERENT Lean module.
+        let wrong_module = build_wrapped_artifact_with_custom_spec(
+            SpecV2ModuleInput {
+                pure_spec_ast: json!({
+                    "standard_id": "blake3",
+                    "standard_spec_theorem_blake3": blake3_binding.standard_spec_theorem_blake3().as_str()
+                }),
+                spec_sem_id: "noble-standard-blake3-sem/v2".to_string(),
+                lean_module: "verification/gpu-lower/proofs/NobleRtlRecurrenceEquivSem.lean"
+                    .to_string(),
+                lean_defs: vec!["fnv1aSpec".to_string()],
+                expected_behavioral_blake3: None,
+            },
+            &blake3_binding,
+            "BLAKE3 Foreign Module Exploit",
+        );
+        let err4 = verify_release_dossier_value(&wrong_module, &opts)
+            .expect_err("foreign behavioral_spec_binding.lean_module must fail closed");
+        assert_eq!(err4.code, E_DOSSIER_STANDARD_SPEC_UNPROVED);
+    }
 }

@@ -1,18 +1,18 @@
 # Typed Lattice DAG: Noble Verified Lean 4.35 + Verus Fleet Proof Index
 #
-# Builds Noble's verified Verus + Lean 4.35 fleet index strictly in an isolated scratch
-# directory (`/tmp/vein-w6-index` by default, cleaned up via trap) so that
+# Builds Noble's verified Verus + Lean 4.35 fleet index strictly in an isolated
+# `mktemp -d` scratch directory (cleaned up via trap) so that
 # `verification/gpu-lower/proofs/` strictly retains `0` stray `.olean` files (Hygiene Gate 5).
 #
 # DAG topology (native `merge` + `condition` fail-closed gate):
 #   0: `rust-verus-index`   -> builds Verus leaf-crate index across `noble-pcc-{elf-,}core`
-#   1: `lean-elab-index`    -> emits & runs isolated Lean dumper (`--emit-lean-dumper` /
-#                              `--lang all --build-fleet-index` including `rust,lean,nssa,c,go`
-#                              across Verus cores, Lean proofs, `.nssa` kernels + `@inv` templates,
-#                              C headers, and Go SDK, or `--lang rust,lean` on `vein 9841e63`)
+#   1: `lean-elab-index`    -> builds unified Verus + Lean (+ NSSA `@inv`, C headers, Go SDK)
+#                              fleet index (`verified-fleet-index.json`) strictly read-only
+#                              against `$LEAN_PROOFS_DIR` (`0` stray `.olean`s)
 #   2: `verify-zero-oleans` -> enforces Gate 5 (`0` `.olean` files in `verification/gpu-lower/proofs/`)
 #   3: `collect-index`      -> native Lattice `merge`
-#   4: `evaluate-index-gate`-> fail-closed completeness + zero-`.olean` evaluator
+#   4: `evaluate-index-gate`-> fail-closed completeness (`verus-fleet-index.json` +
+#                              `verified-fleet-index.json` JSON validity) + zero-`.olean` evaluator
 #   5: `index-gate`         -> native Lattice `condition` (`GATE_PASS` / `GATE_FAIL`)
 #   6: `index-pass` / 7: `index-fail`
 #
@@ -26,12 +26,10 @@ let Workflow = shared.Workflow in
 
 let index_env = [
   { key = "VEIN_BIN", value = "vein" },
-  { key = "LEAN_BIN", value = "lean" },
   { key = "NOBLE_REPO_ROOT", value = "." },
   { key = "VEIN_CONFIG", value = ".vein.toml" },
   { key = "VEIN_INDEX_OUT", value = "target/vein-proof-index" },
-  { key = "VEIN_INDEX_SCRATCH", value = "/tmp/vein-w6-index" },
-  { key = "VEIN_REQUIRE_HEAD", value = "0" },
+  { key = "VEIN_REQUIRE_HEAD", value = "1" },
   { key = "VERUS_CORES", value = "crates/noble-pcc-elf-core crates/noble-pcc-core" },
   { key = "LEAN_PROOFS_DIR", value = "verification/gpu-lower/proofs" },
   { key = "NSSA_KERNELS_DIR", value = "kernels" },
@@ -92,43 +90,38 @@ in
         printf 'rust-index-ok\n'
       "%,
 
-      # Stage 1: Isolated Lean 4.35 elaborated-Expr / Lean+Rust fleet indexing strictly under `$VEIN_INDEX_SCRATCH`.
+      # Stage 1: Isolated Lean 4.35 + Verus fleet indexing strictly under a fresh `mktemp -d` scratch dir.
       run_stage 1 1200 false m%%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         mkdir -p "$VEIN_INDEX_OUT"
-        SCRATCH_DIR="${VEIN_INDEX_SCRATCH:-/tmp/vein-w6-index}"
-        rm -rf "$SCRATCH_DIR"
-        mkdir -p "$SCRATCH_DIR/oleans"
+        SCRATCH_DIR="$(mktemp -d)"
         trap 'rm -rf "$SCRATCH_DIR"' EXIT
+        rm -f "$VEIN_INDEX_OUT/verified-fleet-index.json"
         HELP="$("$VEIN_BIN" --help 2>&1 || true)"
-        if printf '%s\n' "$HELP" | grep -Fq -- "--emit-lean-dumper"; then
-          "$VEIN_BIN" --emit-lean-dumper "$SCRATCH_DIR/DumpElab.lean"
-          test -s "$SCRATCH_DIR/DumpElab.lean"
+        if printf '%s\n' "$HELP" | grep -Fq -- "nssa, c, go"; then
           # Build unified Verus + Lean + NSSA (`@inv` templates) + C + Go fleet index strictly
           # reading `$LEAN_PROOFS_DIR` read-only (`0` stray `.olean`s).
-          if printf '%s\n' "$HELP" | grep -Fq -- "nssa, c, go"; then
-            # shellcheck disable=SC2086
-            "$VEIN_BIN" --config "$VEIN_CONFIG" --lang all --blocks --build-fleet-index "$VEIN_INDEX_OUT/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR" "$NSSA_KERNELS_DIR" "$C_HEADERS_DIR" "$GO_SDK_DIR"
-          else
-            if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
-              echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks nssa, c, go frontends" >&2
-              exit 2
-            fi
-            # shellcheck disable=SC2086
-            "$VEIN_BIN" --config "$VEIN_CONFIG" --lang rust,lean --build-fleet-index "$VEIN_INDEX_OUT/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR"
-          fi
-          test -s "$VEIN_INDEX_OUT/verified-fleet-index.json"
-        else
-          if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
-            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks --emit-lean-dumper / --lang lean" >&2
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --lang all --blocks --build-fleet-index "$SCRATCH_DIR/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR" "$NSSA_KERNELS_DIR" "$C_HEADERS_DIR" "$GO_SDK_DIR"
+          mv "$SCRATCH_DIR/verified-fleet-index.json" "$VEIN_INDEX_OUT/verified-fleet-index.json"
+        elif printf '%s\n' "$HELP" | grep -Fq -- "--lang" && printf '%s\n' "$HELP" | grep -Fq -- "lean"; then
+          if [ "${VEIN_REQUIRE_HEAD:-1}" = "1" ]; then
+            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks nssa, c, go frontends" >&2
             exit 2
           fi
-          LEAN_COUNT="$(find "$LEAN_PROOFS_DIR" -type f -name '*.lean' | wc -l | tr -d ' ')"
-          printf '{"lean_modules_discovered":%s,"lean_proofs_dir":"%s","status":"deferred_to_vein_head_9841e63"}\n' \
-            "$LEAN_COUNT" "$LEAN_PROOFS_DIR" > "$VEIN_INDEX_OUT/lean-corpus-manifest.json"
-          test -s "$VEIN_INDEX_OUT/lean-corpus-manifest.json"
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --lang rust,lean --build-fleet-index "$SCRATCH_DIR/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR"
+          mv "$SCRATCH_DIR/verified-fleet-index.json" "$VEIN_INDEX_OUT/verified-fleet-index.json"
+        else
+          if [ "${VEIN_REQUIRE_HEAD:-1}" = "1" ]; then
+            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks Lean fleet-index support" >&2
+            exit 2
+          fi
+          echo "ERROR: $VEIN_BIN lacks Lean fleet-index support; cannot produce verified-fleet-index.json" >&2
+          exit 2
         fi
+        test -s "$VEIN_INDEX_OUT/verified-fleet-index.json"
         printf 'lean-index-ok\n'
       "%%,
 
@@ -147,7 +140,8 @@ in
       # Stage 3: Native Lattice Merge collecting all three index/hygiene verdicts.
       shared.merge_config 3 ["rust_index", "lean_index", "zero_oleans"],
 
-      # Stage 4: Fail-closed gate evaluator verifying all required tokens, artifacts, and zero `.olean`s.
+      # Stage 4: Fail-closed gate evaluator verifying all required tokens, non-empty valid JSON
+      # artifacts (`verus-fleet-index.json` AND `verified-fleet-index.json`), and zero `.olean`s.
       run_stage 4 120 true m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
@@ -163,8 +157,25 @@ in
           echo "GATE_FAIL:stray_oleans=$OLEAN_COUNT"
           exit 0
         fi
-        if [ ! -s "$VEIN_INDEX_OUT/verus-fleet-index.json" ]; then
-          echo "GATE_FAIL:missing_verus_fleet_index"
+        validate_json() {
+          f="$1"
+          if [ ! -s "$f" ]; then
+            return 1
+          fi
+          if command -v jq >/dev/null 2>&1; then
+            jq -e 'type == "object" or type == "array"' "$f" >/dev/null 2>&1
+          elif command -v python3 >/dev/null 2>&1; then
+            python3 -c 'import json, sys; v = json.load(open(sys.argv[1], encoding="utf-8")); assert isinstance(v, (dict, list))' "$f" >/dev/null 2>&1
+          else
+            return 1
+          fi
+        }
+        if ! validate_json "$VEIN_INDEX_OUT/verus-fleet-index.json"; then
+          echo "GATE_FAIL:missing_or_invalid_verus_fleet_index"
+          exit 0
+        fi
+        if ! validate_json "$VEIN_INDEX_OUT/verified-fleet-index.json"; then
+          echo "GATE_FAIL:missing_or_invalid_verified_fleet_index"
           exit 0
         fi
         echo "GATE_PASS"
