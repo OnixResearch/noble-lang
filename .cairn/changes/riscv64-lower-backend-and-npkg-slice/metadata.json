@@ -1,6 +1,7 @@
 {
   "depends_on": [
     "native-refine-validator-and-corpus-closure",
+    "noble-lower-shared-regalloc-and-isa-kits",
     "rtl-wasm-and-hardware-model-correspondence"
   ],
   "workflow_profile": {
