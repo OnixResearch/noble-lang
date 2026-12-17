@@ -4,10 +4,16 @@
   Canonical Mechanized Standards Specification Library (`r[RFCSPEC-LIB-01]`) for
   100% of Noble's 11 shipped cryptographic and hostile-input parser standards.
 
-  Pure standalone Lean 4.35 (ZERO compiler, x86-64, AArch64, regalloc, or ISA
-  dependencies) authored directly from the published RFC / FIPS / SP-800 / ITU-T
-  mathematical specifications, with kernel-checked official KAT theorems and
-  universal correspondence theorems bound by `crates/noble-spec-dossier/`:
+  HONEST SCOPE & TRUST BOUNDARY:
+    This module provides `Init`-only (ZERO local imports) KAT-and-property-verified
+    canonical standard reference specifications authored directly from the published
+    RFC / FIPS / SP-800 / ITU-T mathematical specifications. Every `std_*_correspondence`
+    theorem in this file verifies official KAT vectors together with universal (`∀`-quantified)
+    structural, bounds, canonicality, and algebraic properties of the reference specification
+    itself (bound by `crates/noble-spec-dossier/src/standards.rs`). End-to-end refinement
+    connecting compiled NSSA / x86-64 / AArch64 / RISC-V64 machine bytes to these specifications
+    is proved separately in the ISA-specific refinement modules (`NobleAeadUniversalE2E`,
+    `NobleProtocolUniversal`, `Aarch64CryptoParseUniversal`, `NobleCorpusModularBridge`, etc.).
 
     Crypto Standards (6):
       1. RFC 8439      — ChaCha20-Poly1305 AEAD (§2.1–§2.8, official §2.3.2/§2.5.2/§2.8.2 KATs)
@@ -722,13 +728,51 @@ theorem blake3_kat_multichunk_vector :
     blake3CompressBytes blake3KatMultichunkCv blake3KatMultichunkBlock 0x0102030405060708#64 64#32 5#32 =
       blake3KatMultichunkExpected := rfl
 
-/-- Canonical dossier correspondence theorem for Standard 2 (`blake3`). -/
+theorem blake3_u32LeBytes_length (w : BitVec 32) :
+    (u32LeBytes w).length = 4 := rfl
+
+theorem blake3_u32LeBytes_lt_256 (w : BitVec 32) :
+    ∀ b ∈ u32LeBytes w, b < 256 := by
+  intro b hb
+  simp only [u32LeBytes, List.mem_cons, List.not_mem_nil, or_false] at hb
+  rcases hb with rfl | rfl | rfl | rfl <;> exact BitVec.isLt _
+
+theorem blake3_compressBytes_length (cv : StdBlake3Cv) (block : StdBlake3Words16)
+    (counter : BitVec 64) (blockLen flags : BitVec 32) :
+    (blake3CompressBytes cv block counter blockLen flags).length = 64 := by
+  simp [blake3CompressBytes, u32LeBytes]
+
+theorem blake3_compressBytes_lt_256 (cv : StdBlake3Cv) (block : StdBlake3Words16)
+    (counter : BitVec 64) (blockLen flags : BitVec 32) :
+    ∀ b ∈ blake3CompressBytes cv block counter blockLen flags, b < 256 := by
+  intro b hb
+  simp only [blake3CompressBytes, List.mem_append] at hb
+  rcases hb with (((((((((((((((h | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) | h) <;>
+    exact blake3_u32LeBytes_lt_256 _ b h
+
+/-- The BLAKE3 16-word message permutation has exact order 8 (two disjoint 8-cycles),
+    hence is a bijection on `StdBlake3Words16`. -/
+theorem blake3_permMsg_order8 (m : StdBlake3Words16) :
+    blake3PermMsg (blake3PermMsg (blake3PermMsg (blake3PermMsg
+      (blake3PermMsg (blake3PermMsg (blake3PermMsg (blake3PermMsg m))))))) = m := by
+  cases m; rfl
+
+/-- Canonical dossier specification theorem for Standard 2 (`blake3`):
+    official KAT vectors + universal 64-byte output length, byte-range, and permutation bijection. -/
 theorem std_blake3_correspondence :
     blake3CompressBytes blake3IV blake3KatEmptyBlock 0#64 0#32 11#32 = blake3KatEmptyExpected ∧
     blake3CompressBytes blake3IV blake3Kat64bBlock 0#64 64#32 11#32 = blake3Kat64bExpected ∧
     blake3CompressBytes blake3KatMultichunkCv blake3KatMultichunkBlock 0x0102030405060708#64 64#32 5#32 =
-      blake3KatMultichunkExpected :=
-  ⟨blake3_kat_empty_vector, blake3_kat_64b_vector, blake3_kat_multichunk_vector⟩
+      blake3KatMultichunkExpected ∧
+    (∀ cv block counter blockLen flags,
+      (blake3CompressBytes cv block counter blockLen flags).length = 64) ∧
+    (∀ cv block counter blockLen flags,
+      ∀ b ∈ blake3CompressBytes cv block counter blockLen flags, b < 256) ∧
+    (∀ m : StdBlake3Words16,
+      blake3PermMsg (blake3PermMsg (blake3PermMsg (blake3PermMsg
+        (blake3PermMsg (blake3PermMsg (blake3PermMsg (blake3PermMsg m))))))) = m) :=
+  ⟨blake3_kat_empty_vector, blake3_kat_64b_vector, blake3_kat_multichunk_vector,
+   blake3_compressBytes_length, blake3_compressBytes_lt_256, blake3_permMsg_order8⟩
 
 /-! ============================================================================
     STANDARD 3: NIST FIPS 202 Keccak-f[1600], SHA3-384, SHA3-512, SHAKE256
@@ -940,14 +984,84 @@ theorem fips202_kat_sha3_512_empty : sha3_512 [] = expectedSha3_512Empty := rfl
 theorem fips202_kat_sha3_512_abc   : sha3_512 [0x61, 0x62, 0x63] = expectedSha3_512Abc := rfl
 theorem fips202_kat_shake256_empty : shake256_32 [] = expectedShake256Empty32 := rfl
 
-/-- Canonical dossier correspondence theorem for Standard 3 (`fips202_sha3_shake256`). -/
+theorem fips202_keccakReadBlockAux_length (st : StdKeccakState) (pos k : Nat) :
+    (keccakReadBlockAux st pos k).length = k := by
+  induction k generalizing pos with
+  | zero => rfl
+  | succ k ih => simp [keccakReadBlockAux, ih]
+
+theorem fips202_keccakReadBlockAux_lt_256 (st : StdKeccakState) (pos k : Nat) :
+    ∀ b ∈ keccakReadBlockAux st pos k, b < 256 := by
+  induction k generalizing pos with
+  | zero => intro b hb; cases hb
+  | succ k ih =>
+    intro b hb
+    simp only [keccakReadBlockAux, List.mem_cons] at hb
+    rcases hb with rfl | hb
+    · exact Nat.mod_lt _ (by decide)
+    · exact ih (pos + 1) b hb
+
+theorem fips202_keccakSqueeze_length (rate : Nat) (hr : 0 < rate) :
+    ∀ (fuel : Nat) (st : StdKeccakState) (rem : Nat), rem < fuel →
+      (keccakSqueeze rate fuel st rem).length = rem
+  | 0, _, _, h => by omega
+  | fuel + 1, st, rem, h => by
+    unfold keccakSqueeze
+    by_cases h0 : rem = 0
+    · subst h0; simp
+    · have h0b : (rem == 0) = false := beq_false_of_ne h0
+      simp only [h0b, Bool.false_eq_true, ↓reduceIte]
+      by_cases hle : rem ≤ rate
+      · simp [hle, fips202_keccakReadBlockAux_length]
+      · simp only [hle, ↓reduceIte, List.length_append, fips202_keccakReadBlockAux_length]
+        have hrem : rem - rate < fuel := by omega
+        rw [fips202_keccakSqueeze_length rate hr fuel (keccakF1600 st) (rem - rate) hrem]
+        omega
+
+theorem fips202_keccakSqueeze_lt_256 (rate : Nat) :
+    ∀ (fuel : Nat) (st : StdKeccakState) (rem : Nat),
+      ∀ b ∈ keccakSqueeze rate fuel st rem, b < 256
+  | 0, _, _, b, hb => by cases hb
+  | fuel + 1, st, rem, b, hb => by
+    unfold keccakSqueeze at hb
+    split at hb
+    · cases hb
+    · split at hb
+      · exact fips202_keccakReadBlockAux_lt_256 st 0 rem b hb
+      · rw [List.mem_append] at hb
+        rcases hb with h1 | h2
+        · exact fips202_keccakReadBlockAux_lt_256 st 0 rate b h1
+        · exact fips202_keccakSqueeze_lt_256 rate fuel (keccakF1600 st) (rem - rate) b h2
+
+theorem fips202_sha3_384_length (msg : List Nat) : (sha3_384 msg).length = 48 :=
+  fips202_keccakSqueeze_length 104 (by decide) 49 _ 48 (by omega)
+
+theorem fips202_sha3_512_length (msg : List Nat) : (sha3_512 msg).length = 64 :=
+  fips202_keccakSqueeze_length 72 (by decide) 65 _ 64 (by omega)
+
+theorem fips202_shake256_length (outLen : Nat) (msg : List Nat) :
+    (shake256 outLen msg).length = outLen :=
+  fips202_keccakSqueeze_length 136 (by decide) (outLen + 1) _ outLen (by omega)
+
+theorem fips202_shake256_bytes_lt_256 (outLen : Nat) (msg : List Nat) :
+    ∀ b ∈ shake256 outLen msg, b < 256 :=
+  fips202_keccakSqueeze_lt_256 136 (outLen + 1) _ outLen
+
+/-- Canonical dossier specification theorem for Standard 3 (`fips202_sha3_shake256`):
+    official CAVP KATs + universal output-length and byte-range theorems for all inputs. -/
 theorem std_fips202_sha3_shake256_correspondence :
     sha3_384 [] = expectedSha3_384Empty ∧
     sha3_512 [] = expectedSha3_512Empty ∧
     sha3_512 [0x61, 0x62, 0x63] = expectedSha3_512Abc ∧
-    shake256_32 [] = expectedShake256Empty32 :=
+    shake256_32 [] = expectedShake256Empty32 ∧
+    (∀ msg, (sha3_384 msg).length = 48) ∧
+    (∀ msg, (sha3_512 msg).length = 64) ∧
+    (∀ outLen msg, (shake256 outLen msg).length = outLen) ∧
+    (∀ outLen msg, ∀ b ∈ shake256 outLen msg, b < 256) :=
   ⟨fips202_kat_sha3_384_empty, fips202_kat_sha3_512_empty,
-   fips202_kat_sha3_512_abc, fips202_kat_shake256_empty⟩
+   fips202_kat_sha3_512_abc, fips202_kat_shake256_empty,
+   fips202_sha3_384_length, fips202_sha3_512_length,
+   fips202_shake256_length, fips202_shake256_bytes_lt_256⟩
 
 /-! ============================================================================
     STANDARD 4: NIST FIPS 203 ML-KEM-1024 (Category 5, q = 3329)
@@ -1295,8 +1409,7 @@ def lmsWellFormed (pub : StdLmsPubKey) (sig : StdLmsSig) : Bool :=
   sig.path.all (·.length == 32)
 
 def lmsVerify (pub : StdLmsPubKey) (sig : StdLmsSig) (msg : List Nat) : StdLmsVerifyResult :=
-  if msg.length > 1024 then .err (-1)
-  else if pub.lmsType != lmsShakeM32H5 || pub.otsType != lmotsShakeN32W8 then .err (-2)
+  if pub.lmsType != lmsShakeM32H5 || pub.otsType != lmotsShakeN32W8 then .err (-2)
   else if sig.otsType != lmotsShakeN32W8 || sig.lmsType != lmsShakeM32H5 then .err (-3)
   else if sig.q ≥ 32 then .err (-4)
   else if !lmsWellFormed pub sig then .err (-5)
@@ -1326,14 +1439,12 @@ theorem sp800208_lmotsChain_add (I : List Nat) (q i j a b : Nat) (x : List Nat) 
     exact ih (j + 1) (lmotsChainStep I q i j x)
 
 theorem sp800208_lms_oob_leaf_rejected (pub : StdLmsPubKey) (sig : StdLmsSig) (msg : List Nat)
-    (hlen : msg.length ≤ 1024)
     (hpubLms : pub.lmsType = lmsShakeM32H5) (hpubOts : pub.otsType = lmotsShakeN32W8)
     (hsigOts : sig.otsType = lmotsShakeN32W8) (hsigLms : sig.lmsType = lmsShakeM32H5)
     (hoob : sig.q ≥ 32) :
     lmsVerify pub sig msg = .err (-4) := by
   unfold lmsVerify
-  have h1 : ¬(msg.length > 1024) := by omega
-  simp [h1, hpubLms, hpubOts, hsigOts, hsigLms, hoob]
+  simp [hpubLms, hpubOts, hsigOts, hsigLms, hoob]
 
 theorem sp800208_lms_short_path_rejected (pub : StdLmsPubKey) (sig : StdLmsSig) (msg : List Nat)
     (hpathLen : sig.path.length ≠ 5) :
@@ -1347,25 +1458,21 @@ theorem sp800208_lms_short_path_rejected (pub : StdLmsPubKey) (sig : StdLmsSig) 
     · intro h; cases h
     · split
       · intro h; cases h
-      · split
-        · intro h; cases h
-        · simp
+      · simp
 
 theorem sp800208_lms_wrong_root_rejected (pub : StdLmsPubKey) (sig : StdLmsSig) (msg : List Nat)
-    (hlen : msg.length ≤ 1024)
     (hpubLms : pub.lmsType = lmsShakeM32H5) (hpubOts : pub.otsType = lmotsShakeN32W8)
     (hsigOts : sig.otsType = lmotsShakeN32W8) (hsigLms : sig.lmsType = lmsShakeM32H5)
     (hq : sig.q < 32) (hwf : lmsWellFormed pub sig = true)
     (hne : lmsComputeRoot pub.treeI sig msg ≠ pub.root) :
     lmsVerify pub sig msg = .err (-33) := by
   unfold lmsVerify
-  have h1 : ¬(msg.length > 1024) := by omega
   have h2 : ¬(sig.q ≥ 32) := by omega
   have hct : ctBytesEq (lmsComputeRoot pub.treeI sig msg) pub.root = false := by
     cases h : ctBytesEq (lmsComputeRoot pub.treeI sig msg) pub.root
     · rfl
     · exact absurd ((ctBytesEq_iff_eq _ _).mp h) hne
-  simp [h1, h2, hpubLms, hpubOts, hsigOts, hsigLms, hwf, hct]
+  simp [h2, hpubLms, hpubOts, hsigOts, hsigLms, hwf, hct]
 
 theorem sp800208_kat_params_and_cksm :
     lmsShakeM32H5 = 15 ∧
@@ -1468,7 +1575,138 @@ theorem rfc3629_kat_rejects_malformed :
     utf8ValidateList [0x80] = false :=
   ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-/-- Canonical dossier correspondence theorem for Standard 7 (`rfc3629_utf8`). -/
+theorem rfc3629_stepAt_bounds (rd : Nat → Nat) (len off nextOff : Nat)
+    (hoff : off < len) (hstep : utf8StepAt rd len off = some nextOff) :
+    off < nextOff ∧ nextOff ≤ off + 4 ∧ nextOff ≤ len := by
+  dsimp only [utf8StepAt] at hstep
+  by_cases h1 : rd off < 0x80
+  · simp only [h1, ↓reduceIte] at hstep; cases hstep; omega
+  · simp only [h1, ↓reduceIte] at hstep
+    by_cases h2 : rd off < 0xC2
+    · simp only [h2, ↓reduceIte] at hstep; cases hstep
+    · simp only [h2, ↓reduceIte] at hstep
+      by_cases h3 : rd off < 0xE0
+      · simp only [h3, ↓reduceIte] at hstep
+        by_cases hl : off + 2 ≤ len
+        · simp only [hl, ↓reduceIte] at hstep
+          by_cases hb : inByteSpan (rd (off + 1)) 0x80 0x40 = true
+          · simp only [hb, ↓reduceIte] at hstep; cases hstep; omega
+          · simp only [hb, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+        · simp only [hl, ↓reduceIte] at hstep; cases hstep
+      · simp only [h3, ↓reduceIte] at hstep
+        by_cases h4 : rd off < 0xF0
+        · simp only [h4, ↓reduceIte] at hstep
+          by_cases hl : off + 3 ≤ len
+          · simp only [hl, ↓reduceIte] at hstep
+            by_cases hb2 : (!inByteSpan (rd (off + 2)) 0x80 0x40) = true
+            · simp only [hb2, ↓reduceIte] at hstep; cases hstep
+            · simp only [hb2, Bool.false_eq_true, ↓reduceIte] at hstep
+              by_cases he0 : (rd off == 0xE0) = true
+              · simp only [he0, ↓reduceIte] at hstep
+                by_cases hb1 : inByteSpan (rd (off + 1)) 0xA0 0x20 = true
+                · simp only [hb1, ↓reduceIte] at hstep; cases hstep; omega
+                · simp only [hb1, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+              · simp only [he0, Bool.false_eq_true, ↓reduceIte] at hstep
+                by_cases hed : (rd off == 0xED) = true
+                · simp only [hed, ↓reduceIte] at hstep
+                  by_cases hb1 : inByteSpan (rd (off + 1)) 0x80 0x20 = true
+                  · simp only [hb1, ↓reduceIte] at hstep; cases hstep; omega
+                  · simp only [hb1, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+                · simp only [hed, Bool.false_eq_true, ↓reduceIte] at hstep
+                  by_cases hb1 : inByteSpan (rd (off + 1)) 0x80 0x40 = true
+                  · simp only [hb1, ↓reduceIte] at hstep; cases hstep; omega
+                  · simp only [hb1, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+          · simp only [hl, ↓reduceIte] at hstep; cases hstep
+        · simp only [h4, ↓reduceIte] at hstep
+          by_cases h5 : rd off ≤ 0xF4
+          · simp only [h5, ↓reduceIte] at hstep
+            by_cases hl : off + 4 ≤ len
+            · simp only [hl, ↓reduceIte] at hstep
+              by_cases hb2 : (!inByteSpan (rd (off + 2)) 0x80 0x40) = true
+              · simp only [hb2, ↓reduceIte] at hstep; cases hstep
+              · simp only [hb2, Bool.false_eq_true, ↓reduceIte] at hstep
+                by_cases hb3 : (!inByteSpan (rd (off + 3)) 0x80 0x40) = true
+                · simp only [hb3, ↓reduceIte] at hstep; cases hstep
+                · simp only [hb3, Bool.false_eq_true, ↓reduceIte] at hstep
+                  by_cases hf0 : (rd off == 0xF0) = true
+                  · simp only [hf0, ↓reduceIte] at hstep
+                    by_cases hb1 : inByteSpan (rd (off + 1)) 0x90 0x30 = true
+                    · simp only [hb1, ↓reduceIte] at hstep; cases hstep; omega
+                    · simp only [hb1, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+                  · simp only [hf0, Bool.false_eq_true, ↓reduceIte] at hstep
+                    by_cases hf4 : (rd off == 0xF4) = true
+                    · simp only [hf4, ↓reduceIte] at hstep
+                      by_cases hb1 : inByteSpan (rd (off + 1)) 0x80 0x10 = true
+                      · simp only [hb1, ↓reduceIte] at hstep; cases hstep; omega
+                      · simp only [hb1, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+                    · simp only [hf4, Bool.false_eq_true, ↓reduceIte] at hstep
+                      by_cases hb1 : inByteSpan (rd (off + 1)) 0x80 0x40 = true
+                      · simp only [hb1, ↓reduceIte] at hstep; cases hstep; omega
+                      · simp only [hb1, Bool.false_eq_true, ↓reduceIte] at hstep; cases hstep
+            · simp only [hl, ↓reduceIte] at hstep; cases hstep
+          · simp only [h5, ↓reduceIte] at hstep; cases hstep
+
+theorem rfc3629_rejects_overlong_c0_c1 (rd : Nat → Nat) (len off : Nat)
+    (hlo : 0x80 ≤ rd off) (hhi : rd off < 0xC2) :
+    utf8StepAt rd len off = none := by
+  unfold utf8StepAt
+  have h1 : ¬(rd off < 0x80) := by omega
+  simp [h1, hhi]
+
+theorem rfc3629_rejects_surrogate_lead (rd : Nat → Nat) (len off : Nat)
+    (hb0 : rd off = 0xED) (hb1 : 0xA0 ≤ rd (off + 1)) :
+    utf8StepAt rd len off = none := by
+  unfold utf8StepAt
+  simp only [hb0]
+  have hspan : inByteSpan (rd (off + 1)) 0x80 0x20 = false := by
+    unfold inByteSpan
+    simp only [Bool.and_eq_false_iff, decide_eq_false_iff_not]
+    right; omega
+  by_cases hlen : off + 3 ≤ len
+  · simp [hlen, hspan]
+  · simp [hlen]
+
+theorem rfc3629_rejects_above_10ffff (rd : Nat → Nat) (len off : Nat)
+    (hgt : 0xF4 < rd off) :
+    utf8StepAt rd len off = none := by
+  unfold utf8StepAt
+  have h1 : ¬(rd off < 0x80) := by omega
+  have h2 : ¬(rd off < 0xC2) := by omega
+  have h3 : ¬(rd off < 0xE0) := by omega
+  have h4 : ¬(rd off < 0xF0) := by omega
+  have h5 : ¬(rd off ≤ 0xF4) := by omega
+  simp [h1, h2, h3, h4, h5]
+
+theorem rfc3629_ascii_fuel_valid (rd : Nat → Nat) (len : Nat)
+    (hascii : ∀ i, i < len → rd i < 0x80) :
+    ∀ fuel off, len - off ≤ fuel → utf8ValidateFuel rd len fuel off = true
+  | 0, off, h => by
+    unfold utf8ValidateFuel
+    exact decide_eq_true (by omega)
+  | fuel + 1, off, h => by
+    unfold utf8ValidateFuel
+    by_cases hge : off ≥ len
+    · simp [hge]
+    · have hlt : off < len := by omega
+      have hb : rd off < 0x80 := hascii off hlt
+      have hstep : utf8StepAt rd len off = some (off + 1) := by
+        unfold utf8StepAt; simp [hb]
+      simp only [hge, ↓reduceIte, hstep]
+      exact rfc3629_ascii_fuel_valid rd len hascii fuel (off + 1) (by omega)
+
+theorem rfc3629_ascii_always_valid (bs : List Nat) (hascii : ∀ b ∈ bs, b < 0x80) :
+    utf8ValidateList bs = true := by
+  unfold utf8ValidateList
+  apply rfc3629_ascii_fuel_valid
+  · intro i hi
+    have hget : bs.getD i 0 = bs[i]'hi := by
+      simp [List.getD, List.getElem?_eq_getElem hi]
+    rw [hget]
+    exact hascii _ (List.getElem_mem hi)
+  · omega
+
+/-- Canonical dossier specification theorem for Standard 7 (`rfc3629_utf8`):
+    official KATs + universal step-progress, ASCII-validity, overlong/surrogate/>U+10FFFF rejection. -/
 theorem std_rfc3629_utf8_correspondence :
     (utf8ValidateList [] = true ∧
      utf8ValidateList [0x48, 0x65, 0x6C, 0x6C, 0x6F] = true ∧
@@ -1476,8 +1714,17 @@ theorem std_rfc3629_utf8_correspondence :
     (utf8ValidateList [0xC0, 0x80] = false ∧
      utf8ValidateList [0xED, 0xA0, 0x80] = false ∧
      utf8ValidateList [0xF4, 0x90, 0x80, 0x80] = false ∧
-     utf8ValidateList [0x80] = false) :=
-  ⟨⟨rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl, rfl⟩⟩
+     utf8ValidateList [0x80] = false) ∧
+    (∀ bs, (∀ b ∈ bs, b < 0x80) → utf8ValidateList bs = true) ∧
+    (∀ rd len off nextOff, off < len → utf8StepAt rd len off = some nextOff →
+      off < nextOff ∧ nextOff ≤ off + 4 ∧ nextOff ≤ len) ∧
+    (∀ rd len off, 0x80 ≤ rd off → rd off < 0xC2 → utf8StepAt rd len off = none) ∧
+    (∀ rd len off, rd off = 0xED → 0xA0 ≤ rd (off + 1) → utf8StepAt rd len off = none) ∧
+    (∀ rd len off, 0xF4 < rd off → utf8StepAt rd len off = none) :=
+  ⟨⟨rfl, rfl, rfl⟩, ⟨rfl, rfl, rfl, rfl⟩,
+   rfc3629_ascii_always_valid, rfc3629_stepAt_bounds,
+   rfc3629_rejects_overlong_c0_c1, rfc3629_rejects_surrogate_lead,
+   rfc3629_rejects_above_10ffff⟩
 
 /-! ============================================================================
     STANDARD 8: IETF RFC 9112 Strict HTTP/1.1 Anti-Smuggling Request Parser
@@ -1855,14 +2102,183 @@ theorem rfc8949_kat_valid_and_rejections :
     cborCanonGateSpec 0#64 0#64 0#64 1#64 0#64 1#64 32#64 ≠ 0#64 :=
   ⟨rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-- Canonical dossier correspondence theorem for Standard 10 (`rfc8949_cbor`). -/
+/-- Big-endian unsigned integer decoder over `count` bytes starting at `off`. -/
+def stdReadBeNat (bs : List Nat) (off : Nat) : Nat → Nat
+  | 0 => 0
+  | k + 1 => stdReadBeNat bs off k * 256 + (bs.getD (off + k) 0 % 256)
+
+/-- Decoded RFC 8949 §4.2 canonical CBOR data-item header. -/
+structure StdCborDecodedHead where
+  major  : Nat
+  ai     : Nat
+  hdrLen : Nat
+  argVal : Nat
+  deriving DecidableEq, Repr
+
+/-- Real byte-level RFC 8949 §4.2.1 canonical CBOR header decoder.
+    Rejects truncated inputs, indefinite-length (`ai = 31`), reserved (`ai = 28..30`),
+    and non-minimal encodings (`ai = 24` with `< 24`, `ai = 25` with `< 256`,
+    `ai = 26` with `< 65536`, `ai = 27` with `< 2^32`). -/
+def cborDecodeByteHead (bs : List Nat) (off : Nat) : Option StdCborDecodedHead :=
+  if off ≥ bs.length then none
+  else
+    let b0 := bs.getD off 0
+    if b0 ≥ 256 then none
+    else
+      let major := b0 / 32
+      let ai := b0 % 32
+      if ai < 24 then
+        some { major, ai, hdrLen := 1, argVal := ai }
+      else if ai == 24 then
+        if off + 2 ≤ bs.length then
+          let v := stdReadBeNat bs (off + 1) 1
+          if v ≥ 24 then some { major, ai, hdrLen := 2, argVal := v } else none
+        else none
+      else if ai == 25 then
+        if off + 3 ≤ bs.length then
+          let v := stdReadBeNat bs (off + 1) 2
+          if v ≥ 256 then some { major, ai, hdrLen := 3, argVal := v } else none
+        else none
+      else if ai == 26 then
+        if off + 5 ≤ bs.length then
+          let v := stdReadBeNat bs (off + 1) 4
+          if v ≥ 65536 then some { major, ai, hdrLen := 5, argVal := v } else none
+        else none
+      else if ai == 27 then
+        if off + 9 ≤ bs.length then
+          let v := stdReadBeNat bs (off + 1) 8
+          if v ≥ 4294967296 then some { major, ai, hdrLen := 9, argVal := v } else none
+        else none
+      else none
+
+theorem cborDecodeByteHead_rejects_truncated (bs : List Nat) (off : Nat)
+    (hoob : off ≥ bs.length) :
+    cborDecodeByteHead bs off = none := by
+  unfold cborDecodeByteHead; simp [hoob]
+
+theorem cborDecodeByteHead_rejects_indefinite_and_reserved (bs : List Nat) (off : Nat)
+    (hai : (bs.getD off 0) % 32 ≥ 28) :
+    cborDecodeByteHead bs off = none := by
+  dsimp only [cborDecodeByteHead]
+  by_cases hlen : off ≥ bs.length
+  · simp only [hlen, ↓reduceIte]
+  · simp only [hlen, ↓reduceIte]
+    by_cases hb0 : bs.getD off 0 ≥ 256
+    · simp only [hb0, ↓reduceIte]
+    · have hlt24 : ¬((bs.getD off 0) % 32 < 24) := by omega
+      have h24 : ((bs.getD off 0) % 32 == 24) = false := beq_false_of_ne (by omega)
+      have h25 : ((bs.getD off 0) % 32 == 25) = false := beq_false_of_ne (by omega)
+      have h26 : ((bs.getD off 0) % 32 == 26) = false := beq_false_of_ne (by omega)
+      have h27 : ((bs.getD off 0) % 32 == 27) = false := beq_false_of_ne (by omega)
+      simp only [hb0, ↓reduceIte, hlt24, h24, h25, h26, h27, Bool.false_eq_true]
+
+theorem cborDecodeByteHead_rejects_nonminimal_ai24 (bs : List Nat) (off : Nat)
+    (hai : (bs.getD off 0) % 32 = 24) (hsmall : bs.getD (off + 1) 0 % 256 < 24) :
+    cborDecodeByteHead bs off = none := by
+  dsimp only [cborDecodeByteHead]
+  by_cases hlen : off ≥ bs.length
+  · simp only [hlen, ↓reduceIte]
+  · simp only [hlen, ↓reduceIte]
+    by_cases hb0 : bs.getD off 0 ≥ 256
+    · simp only [hb0, ↓reduceIte]
+    · simp only [hb0, ↓reduceIte, hai]
+      have hlt24 : ¬(24 < 24) := by omega
+      simp only [hlt24, ↓reduceIte, beq_self_eq_true]
+      by_cases hl2 : off + 2 ≤ bs.length
+      · have hv : ¬(stdReadBeNat bs (off + 1) 1 ≥ 24) := by
+          simp only [stdReadBeNat, Nat.zero_mul, Nat.zero_add, Nat.add_zero]
+          omega
+        simp only [hl2, ↓reduceIte, hv]
+      · simp only [hl2, ↓reduceIte]
+
+theorem cborDecodeByteHead_canon_bounds (bs : List Nat) (off : Nat) (h : StdCborDecodedHead)
+    (hdec : cborDecodeByteHead bs off = some h) :
+    h.major < 8 ∧ h.ai < 28 ∧ off + h.hdrLen ≤ bs.length ∧
+    (match cborMinCanonVal h.ai with
+     | some minVal => minVal ≤ h.argVal
+     | none => False) := by
+  dsimp only [cborDecodeByteHead] at hdec
+  by_cases hlen : off ≥ bs.length
+  · simp only [hlen, ↓reduceIte] at hdec; cases hdec
+  · simp only [hlen, ↓reduceIte] at hdec
+    by_cases hb0 : bs.getD off 0 ≥ 256
+    · simp only [hb0, ↓reduceIte] at hdec; cases hdec
+    · simp only [hb0, ↓reduceIte] at hdec
+      by_cases hai24 : bs.getD off 0 % 32 < 24
+      · simp only [hai24, ↓reduceIte] at hdec
+        cases hdec; dsimp only
+        refine ⟨by omega, by omega, by omega, ?_⟩
+        unfold cborMinCanonVal; simp only [hai24, ↓reduceIte]; exact Nat.zero_le _
+      · simp only [hai24, ↓reduceIte] at hdec
+        by_cases h24 : (bs.getD off 0 % 32 == 24) = true
+        · have hai : bs.getD off 0 % 32 = 24 := eq_of_beq h24
+          simp only [h24, ↓reduceIte] at hdec
+          by_cases hl2 : off + 2 ≤ bs.length
+          · simp only [hl2, ↓reduceIte] at hdec
+            by_cases hv : stdReadBeNat bs (off + 1) 1 ≥ 24
+            · simp only [hv, ↓reduceIte] at hdec; cases hdec; dsimp only
+              refine ⟨by omega, by omega, hl2, ?_⟩
+              unfold cborMinCanonVal; simp only [hai]; exact hv
+            · simp only [hv, ↓reduceIte] at hdec; cases hdec
+          · simp only [hl2, ↓reduceIte] at hdec; cases hdec
+        · simp only [h24, Bool.false_eq_true, ↓reduceIte] at hdec
+          by_cases h25 : (bs.getD off 0 % 32 == 25) = true
+          · have hai : bs.getD off 0 % 32 = 25 := eq_of_beq h25
+            simp only [h25, ↓reduceIte] at hdec
+            by_cases hl3 : off + 3 ≤ bs.length
+            · simp only [hl3, ↓reduceIte] at hdec
+              by_cases hv : stdReadBeNat bs (off + 1) 2 ≥ 256
+              · simp only [hv, ↓reduceIte] at hdec; cases hdec; dsimp only
+                refine ⟨by omega, by omega, hl3, ?_⟩
+                unfold cborMinCanonVal; simp only [hai]; exact hv
+              · simp only [hv, ↓reduceIte] at hdec; cases hdec
+            · simp only [hl3, ↓reduceIte] at hdec; cases hdec
+          · simp only [h25, Bool.false_eq_true, ↓reduceIte] at hdec
+            by_cases h26 : (bs.getD off 0 % 32 == 26) = true
+            · have hai : bs.getD off 0 % 32 = 26 := eq_of_beq h26
+              simp only [h26, ↓reduceIte] at hdec
+              by_cases hl5 : off + 5 ≤ bs.length
+              · simp only [hl5, ↓reduceIte] at hdec
+                by_cases hv : stdReadBeNat bs (off + 1) 4 ≥ 65536
+                · simp only [hv, ↓reduceIte] at hdec; cases hdec; dsimp only
+                  refine ⟨by omega, by omega, hl5, ?_⟩
+                  unfold cborMinCanonVal; simp only [hai]; exact hv
+                · simp only [hv, ↓reduceIte] at hdec; cases hdec
+              · simp only [hl5, ↓reduceIte] at hdec; cases hdec
+            · simp only [h26, Bool.false_eq_true, ↓reduceIte] at hdec
+              by_cases h27 : (bs.getD off 0 % 32 == 27) = true
+              · have hai : bs.getD off 0 % 32 = 27 := eq_of_beq h27
+                simp only [h27, ↓reduceIte] at hdec
+                by_cases hl9 : off + 9 ≤ bs.length
+                · simp only [hl9, ↓reduceIte] at hdec
+                  by_cases hv : stdReadBeNat bs (off + 1) 8 ≥ 4294967296
+                  · simp only [hv, ↓reduceIte] at hdec; cases hdec; dsimp only
+                    refine ⟨by omega, by omega, hl9, ?_⟩
+                    unfold cborMinCanonVal; simp only [hai]; exact hv
+                  · simp only [hv, ↓reduceIte] at hdec; cases hdec
+                · simp only [hl9, ↓reduceIte] at hdec; cases hdec
+              · simp only [h27, Bool.false_eq_true, ↓reduceIte] at hdec; cases hdec
+
+/-- Canonical dossier specification theorem for Standard 10 (`rfc8949_cbor`):
+    KATs + universal byte-level `cborDecodeByteHead` canonicality, bounds, and rejection theorems. -/
 theorem std_rfc8949_cbor_correspondence :
     cborCanonGateSpec 0#64 24#64 24#64 2#64 0#64 2#64 0#64 = 0#64 ∧
     cborCanonGateSpec 0#64 4294967296#64 4294967296#64 9#64 0#64 9#64 31#64 = 0#64 ∧
     cborCanonGateSpec 1#64 0#64 0#64 1#64 0#64 1#64 0#64 ≠ 0#64 ∧
     cborCanonGateSpec 0#64 23#64 24#64 2#64 0#64 2#64 0#64 ≠ 0#64 ∧
-    cborMinCanonVal 31 = none :=
-  ⟨rfl, rfl, by decide, by decide, rfl⟩
+    cborMinCanonVal 31 = none ∧
+    (∀ bs off, off ≥ bs.length → cborDecodeByteHead bs off = none) ∧
+    (∀ bs off, (bs.getD off 0) % 32 ≥ 28 → cborDecodeByteHead bs off = none) ∧
+    (∀ bs off, (bs.getD off 0) % 32 = 24 → bs.getD (off + 1) 0 % 256 < 24 →
+      cborDecodeByteHead bs off = none) ∧
+    (∀ bs off h, cborDecodeByteHead bs off = some h →
+      h.major < 8 ∧ h.ai < 28 ∧ off + h.hdrLen ≤ bs.length ∧
+      (match cborMinCanonVal h.ai with | some m => m ≤ h.argVal | none => False)) :=
+  ⟨rfl, rfl, by decide, by decide, rfl,
+   cborDecodeByteHead_rejects_truncated,
+   cborDecodeByteHead_rejects_indefinite_and_reserved,
+   cborDecodeByteHead_rejects_nonminimal_ai24,
+   cborDecodeByteHead_canon_bounds⟩
 
 /-! ============================================================================
     STANDARD 11: ITU-T X.690 ASN.1 DER Canonical TLV Structural Gate
@@ -1882,6 +2298,150 @@ def asn1DerGateSpec (hdrFlags isLong contentLen hdrLen remBuf depth trailing : B
 def derLengthFormCanonical (isLong : Bool) (contentLen : Nat) : Bool :=
   if isLong then contentLen ≥ 128 else contentLen < 128
 
+/-- Decoded ITU-T X.690 §10.1 ASN.1 DER TLV header. -/
+structure StdDerDecodedTlv where
+  tag        : Nat
+  isLong     : Bool
+  hdrLen     : Nat
+  contentLen : Nat
+  deriving DecidableEq, Repr
+
+/-- Real byte-level ITU-T X.690 §8.1.3 & §10.1 ASN.1 DER TLV decoder.
+    Rejects truncated headers/payloads, indefinite length (`0x80`), reserved `0xFF`,
+    non-minimal long-form length (`< 128`), and zero leading length octets. -/
+def derDecodeByteTlv (bs : List Nat) (off : Nat) : Option StdDerDecodedTlv :=
+  if off + 2 > bs.length then none
+  else
+    let tag := bs.getD off 0
+    let lenByte := bs.getD (off + 1) 0
+    if tag ≥ 256 || lenByte ≥ 256 then none
+    else if tag % 32 == 31 then none
+    else if lenByte < 0x80 then
+      if off + 2 + lenByte ≤ bs.length then
+        some { tag, isLong := false, hdrLen := 2, contentLen := lenByte }
+      else none
+    else if lenByte == 0x80 || lenByte == 0xFF then none
+    else
+      let numOctets := lenByte - 0x80
+      if numOctets == 0 || numOctets > 8 then none
+      else if off + 2 + numOctets > bs.length then none
+      else if bs.getD (off + 2) 0 % 256 == 0 then none
+      else
+        let contentLen := stdReadBeNat bs (off + 2) numOctets
+        if contentLen < 128 then none
+        else if off + 2 + numOctets + contentLen ≤ bs.length then
+          some { tag, isLong := true, hdrLen := 2 + numOctets, contentLen }
+        else none
+
+theorem derDecodeByteTlv_rejects_indefinite (bs : List Nat) (off : Nat)
+    (hlen : bs.getD (off + 1) 0 = 0x80) :
+    derDecodeByteTlv bs off = none := by
+  dsimp only [derDecodeByteTlv]
+  by_cases h1 : off + 2 > bs.length
+  · simp only [h1, ↓reduceIte]
+  · simp only [h1, ↓reduceIte, hlen]
+    by_cases h2 : (decide (bs.getD off 0 ≥ 256) || decide (0x80 ≥ 256)) = true
+    · simp only [h2, ↓reduceIte]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : (bs.getD off 0 % 32 == 31) = true
+      · simp only [h3, ↓reduceIte]
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        have hlt : ¬(0x80 < 0x80) := by omega
+        simp only [hlt, ↓reduceIte, beq_self_eq_true, Bool.true_or]
+
+theorem derDecodeByteTlv_rejects_reserved_ff (bs : List Nat) (off : Nat)
+    (hlen : bs.getD (off + 1) 0 = 0xFF) :
+    derDecodeByteTlv bs off = none := by
+  dsimp only [derDecodeByteTlv]
+  by_cases h1 : off + 2 > bs.length
+  · simp only [h1, ↓reduceIte]
+  · simp only [h1, ↓reduceIte, hlen]
+    by_cases h2 : (decide (bs.getD off 0 ≥ 256) || decide (0xFF ≥ 256)) = true
+    · simp only [h2, ↓reduceIte]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : (bs.getD off 0 % 32 == 31) = true
+      · simp only [h3, ↓reduceIte]
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        have hlt : ¬(0xFF < 0x80) := by omega
+        simp only [hlt, ↓reduceIte, beq_self_eq_true, Bool.or_true]
+
+theorem derDecodeByteTlv_rejects_leading_zero_long (bs : List Nat) (off : Nat)
+    (hlo : 0x81 ≤ bs.getD (off + 1) 0) (hhi : bs.getD (off + 1) 0 ≤ 0x88)
+    (hzero : bs.getD (off + 2) 0 % 256 = 0) :
+    derDecodeByteTlv bs off = none := by
+  dsimp only [derDecodeByteTlv]
+  by_cases h1 : off + 2 > bs.length
+  · simp only [h1, ↓reduceIte]
+  · simp only [h1, ↓reduceIte]
+    by_cases h2 : (decide (bs.getD off 0 ≥ 256) || decide (bs.getD (off + 1) 0 ≥ 256)) = true
+    · simp only [h2, ↓reduceIte]
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte]
+      by_cases h3 : (bs.getD off 0 % 32 == 31) = true
+      · simp only [h3, ↓reduceIte]
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte]
+        have hlt80 : ¬(bs.getD (off + 1) 0 < 0x80) := by omega
+        have hne80 : (bs.getD (off + 1) 0 == 0x80) = false := beq_false_of_ne (by omega)
+        have hneff : (bs.getD (off + 1) 0 == 0xFF) = false := beq_false_of_ne (by omega)
+        simp only [hlt80, ↓reduceIte, hne80, hneff, Bool.or_self, Bool.false_eq_true]
+        by_cases h4 : ((bs.getD (off + 1) 0 - 0x80 == 0) || decide (bs.getD (off + 1) 0 - 0x80 > 8)) = true
+        · simp only [h4, ↓reduceIte]
+        · simp only [h4, Bool.false_eq_true, ↓reduceIte]
+          by_cases h5 : off + 2 + (bs.getD (off + 1) 0 - 0x80) > bs.length
+          · simp only [h5, ↓reduceIte]
+          · simp only [h5, ↓reduceIte, hzero, beq_self_eq_true]
+
+theorem derDecodeByteTlv_canonical_and_inbounds (bs : List Nat) (off : Nat) (tlv : StdDerDecodedTlv)
+    (hdec : derDecodeByteTlv bs off = some tlv) :
+    derLengthFormCanonical tlv.isLong tlv.contentLen = true ∧
+    off + tlv.hdrLen + tlv.contentLen ≤ bs.length ∧
+    tlv.tag < 256 := by
+  dsimp only [derDecodeByteTlv] at hdec
+  by_cases h1 : off + 2 > bs.length
+  · simp only [h1, ↓reduceIte] at hdec; cases hdec
+  · simp only [h1, ↓reduceIte] at hdec
+    by_cases h2 : (decide (bs.getD off 0 ≥ 256) || decide (bs.getD (off + 1) 0 ≥ 256)) = true
+    · simp only [h2, ↓reduceIte] at hdec; cases hdec
+    · simp only [h2, Bool.false_eq_true, ↓reduceIte] at hdec
+      have htagLt : bs.getD off 0 < 256 := by
+        simp only [Bool.or_eq_true, decide_eq_true_eq, not_or] at h2
+        omega
+      by_cases h3 : (bs.getD off 0 % 32 == 31) = true
+      · simp only [h3, ↓reduceIte] at hdec; cases hdec
+      · simp only [h3, Bool.false_eq_true, ↓reduceIte] at hdec
+        by_cases hshort : bs.getD (off + 1) 0 < 0x80
+        · simp only [hshort, ↓reduceIte] at hdec
+          by_cases hbound : off + 2 + bs.getD (off + 1) 0 ≤ bs.length
+          · simp only [hbound, ↓reduceIte] at hdec; cases hdec
+            dsimp only
+            refine ⟨?_, hbound, htagLt⟩
+            unfold derLengthFormCanonical
+            exact decide_eq_true hshort
+          · simp only [hbound, ↓reduceIte] at hdec; cases hdec
+        · simp only [hshort, ↓reduceIte] at hdec
+          by_cases hres : (bs.getD (off + 1) 0 == 0x80 || bs.getD (off + 1) 0 == 0xFF) = true
+          · simp only [hres, ↓reduceIte] at hdec; cases hdec
+          · simp only [hres, Bool.false_eq_true, ↓reduceIte] at hdec
+            by_cases hnum : ((bs.getD (off + 1) 0 - 0x80 == 0) || decide (bs.getD (off + 1) 0 - 0x80 > 8)) = true
+            · simp only [hnum, ↓reduceIte] at hdec; cases hdec
+            · simp only [hnum, Bool.false_eq_true, ↓reduceIte] at hdec
+              by_cases hhdr : off + 2 + (bs.getD (off + 1) 0 - 0x80) > bs.length
+              · simp only [hhdr, ↓reduceIte] at hdec; cases hdec
+              · simp only [hhdr, ↓reduceIte] at hdec
+                by_cases hlz : (bs.getD (off + 2) 0 % 256 == 0) = true
+                · simp only [hlz, ↓reduceIte] at hdec; cases hdec
+                · simp only [hlz, Bool.false_eq_true, ↓reduceIte] at hdec
+                  by_cases hlt128 : stdReadBeNat bs (off + 2) (bs.getD (off + 1) 0 - 0x80) < 128
+                  · simp only [hlt128, ↓reduceIte] at hdec; cases hdec
+                  · simp only [hlt128, ↓reduceIte] at hdec
+                    by_cases hbound : off + 2 + (bs.getD (off + 1) 0 - 0x80) +
+                        stdReadBeNat bs (off + 2) (bs.getD (off + 1) 0 - 0x80) ≤ bs.length
+                    · simp only [hbound, ↓reduceIte] at hdec; cases hdec
+                      dsimp only
+                      refine ⟨?_, by omega, htagLt⟩
+                      unfold derLengthFormCanonical
+                      exact decide_eq_true (by omega)
+                    · simp only [hbound, ↓reduceIte] at hdec; cases hdec
+
 theorem x690_kat_valid_and_rejections :
     asn1DerGateSpec 0#64 0#64 32#64 2#64 34#64 3#64 0#64 = 0#64 ∧
     asn1DerGateSpec 0#64 1#64 128#64 3#64 131#64 31#64 0#64 = 0#64 ∧
@@ -1894,15 +2454,28 @@ theorem x690_kat_valid_and_rejections :
     asn1DerGateSpec 0#64 0#64 2#64 2#64 5#64 0#64 1#64 ≠ 0#64 :=
   ⟨rfl, rfl, by decide, by decide, by decide, by decide, by decide, by decide, by decide⟩
 
-/-- Canonical dossier correspondence theorem for Standard 11 (`x690_asn1_der`). -/
+/-- Canonical dossier specification theorem for Standard 11 (`x690_asn1_der`):
+    KATs + universal byte-level `derDecodeByteTlv` canonicality, bounds, and rejection theorems. -/
 theorem std_x690_asn1_der_correspondence :
     asn1DerGateSpec 0#64 0#64 32#64 2#64 34#64 3#64 0#64 = 0#64 ∧
     asn1DerGateSpec 0#64 1#64 128#64 3#64 131#64 31#64 0#64 = 0#64 ∧
     asn1DerGateSpec 1#64 0#64 0#64 2#64 4#64 0#64 0#64 ≠ 0#64 ∧
     asn1DerGateSpec 0#64 1#64 127#64 3#64 130#64 0#64 0#64 ≠ 0#64 ∧
     derLengthFormCanonical true 127 = false ∧
-    derLengthFormCanonical true 128 = true :=
-  ⟨rfl, rfl, by decide, by decide, rfl, rfl⟩
+    derLengthFormCanonical true 128 = true ∧
+    (∀ bs off, bs.getD (off + 1) 0 = 0x80 → derDecodeByteTlv bs off = none) ∧
+    (∀ bs off, bs.getD (off + 1) 0 = 0xFF → derDecodeByteTlv bs off = none) ∧
+    (∀ bs off, 0x81 ≤ bs.getD (off + 1) 0 → bs.getD (off + 1) 0 ≤ 0x88 →
+      bs.getD (off + 2) 0 % 256 = 0 → derDecodeByteTlv bs off = none) ∧
+    (∀ bs off tlv, derDecodeByteTlv bs off = some tlv →
+      derLengthFormCanonical tlv.isLong tlv.contentLen = true ∧
+      off + tlv.hdrLen + tlv.contentLen ≤ bs.length ∧
+      tlv.tag < 256) :=
+  ⟨rfl, rfl, by decide, by decide, rfl, rfl,
+   derDecodeByteTlv_rejects_indefinite,
+   derDecodeByteTlv_rejects_reserved_ff,
+   derDecodeByteTlv_rejects_leading_zero_long,
+   derDecodeByteTlv_canonical_and_inbounds⟩
 
 /-! ============================================================================
     SECTION 12: Master Completeness & 11-Standard KAT Verification Theorem

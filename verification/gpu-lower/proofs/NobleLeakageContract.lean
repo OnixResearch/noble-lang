@@ -768,6 +768,116 @@ def MicroArchObserver.observeOpcodeStep (obs : MicroArchObserver) (pc : Nat)
   let base := if obs.observePc then [.pcFetch pc] else []
   if obs.ditAllowlist op then base else base ++ [.varLatTiming pc op operandVal]
 
+/-- Extract the concrete 64-bit operand value consumed by a microarchitectural execution unit
+    for `inst` at architectural state `st` (exhaustive over `LinkedX86Inst` & `X86Inst`). -/
+def instOperandVal (inst : LinkedX86Inst) (st : RALinkedState) : BitVec 64 :=
+  match inst with
+  | .callRel32 _           => st.regs .rsp
+  | .loadMemSub _ _ b _    => st.regs b
+  | .storeMemSub _ _ _ v   => st.regs v
+  | .bswap16Reg r          => st.regs r
+  | .bswap32Reg r          => st.regs r
+  | .bswap64Reg r          => st.regs r
+  | .loadSpillNeg128 dst   => st.regs dst
+  | .storeSpillNeg128 src  => st.regs src
+  | .loadSpill32 dst _     => st.regs dst
+  | .storeSpill32 _ src    => st.regs src
+  | .base b =>
+    match b with
+    | .pushReg r           => st.regs r
+    | .popReg r            => st.regs r
+    | .movRR _ src         => st.regs src
+    | .movImm64 _ imm      => imm
+    | .movImm32Z _ imm     => BitVec.zeroExtend 64 imm
+    | .movImm32S _ imm     => BitVec.signExtend 64 imm
+    | .xorSelf32 r         => st.regs r
+    | .aluRR _ _ src       => st.regs src
+    | .aluRI8 _ dst _      => st.regs dst
+    | .aluRI32 _ dst _     => st.regs dst
+    | .imulRR _ src        => st.regs src
+    | .shiftCl _ dst       => st.regs dst
+    | .shiftImm8 _ dst _   => st.regs dst
+    | .cmpRR _ rhs         => st.regs rhs
+    | .cmpRI8 lhs _        => st.regs lhs
+    | .cmpRI32 lhs _       => st.regs lhs
+    | .testSelf r          => st.regs r
+    | .incReg r            => st.regs r
+    | .setccAl _           => st.regs .rax
+    | .movzxAl dst         => st.regs dst
+    | .loadSpill dst _     => st.regs dst
+    | .storeSpill _ src    => st.regs src
+    | .loadMemIdx _ b _    => st.regs b
+    | .storeMemIdx _ _ v   => st.regs v
+    | .jccRel32 _ _        => st.regs .rax
+    | .jmpRel32 _          => st.regs .rax
+    | .ret                 => st.regs .rsp
+
+/-- Observe a single decoded `LinkedX86Inst` step under `MicroArchObserver`, directly threading
+    `observeOpcodeStep` (hardware DIT allowlist + variable-latency operand check) alongside
+    the instruction's branch-direction and 64-byte cache-line events. -/
+def MicroArchObserver.observeInstStep (obs : MicroArchObserver)
+    (inst : LinkedX86Inst) (st : RALinkedState) : List MicroArchEvent :=
+  obs.observeOpcodeStep st.pc (linkedInstOpcodeClass inst) (instOperandVal inst st) ++
+  (instLeakEvents inst st).tail.filterMap obs.observeEvent
+
+/-- Single-step microarchitectural logged execution directly threading `mobs.observeInstStep`
+    (hence `mobs.observeOpcodeStep`) at every decoded instruction and `mobs.calleeTrace` at
+    every `.callRel32` call site. -/
+inductive StepMicroArchLogged (c : CtSite) (mobs : MicroArchObserver) (h : RAHavoc) :
+    RALinkedState → RALinkedState → List MicroArchEvent → Prop where
+  | nonCall (st st' : RALinkedState) (inst : LinkedX86Inst) (nextPc : Nat)
+      (hrun : st.halted = false)
+      (hdec : decodeLinkedAt c.image st.pc = some (inst, nextPc))
+      (hstep : X86_64RegAllocLinkedSem.stepRANonCall c.rr c.wr inst st nextPc = some st') :
+      StepMicroArchLogged c mobs h st st' (mobs.observeInstStep inst st)
+  | callRel32 (st : RALinkedState) (rel32 : BitVec 32) (nextPc targetOff : Nat)
+      (lc : RALinkedCallee) (fuel childPeak : Nat) (cPost : MemAbiPostState)
+      (hrun : st.halted = false)
+      (hdec : decodeLinkedAt c.image st.pc = some (.callRel32 rel32, nextPc))
+      (halign : (st.regs .rsp).toNat % 16 = 0)
+      (htgt : applyRel32 nextPc rel32 = some targetOff)
+      (hmemLc : lc ∈ c.children)
+      (hoff : lc.targetOff = targetOff)
+      (hbytes : X86_64CallLinkSem.hasBytesAt c.image targetOff lc.calleeBytes)
+      (hchildDisj : StackMemDisjoint (st.regs .rsp - 8#64) lc.contract.calleeStackBytes c.rr c.wr)
+      (hchildPre :
+        let childRsp0 := st.regs .rsp - 8#64
+        let memPushed := X86_64RegAllocSem.writeMem64Le st.mem childRsp0 (BitVec.ofNat 64 nextPc)
+        lc.contract.precond (st.regs .rdi) (st.regs .rsi) (st.regs .rdx) (st.regs .rcx)
+          memPushed c.rr c.wr)
+      (hcallExec :
+        let cInit := mkCallChildInit st nextPc c.rr
+        lc.execFn lc.calleeBytes c.wr fuel cInit = some cPost ∧
+        lc.peakStackFn lc.calleeBytes c.wr fuel cInit = some childPeak ∧
+        cPost.retPc = BitVec.ofNat 64 nextPc ∧
+        cPost.rsp = st.regs .rsp) :
+      StepMicroArchLogged c mobs h st
+        { regs := X86_64RegAllocLinkedSem.applyCallPostRegs cPost (h.callerSaved st.callCount)
+          flags := h.flags st.callCount
+          mem := fun a =>
+            if X86_64RegAllocLinkedSem.inStackRegionB (st.regs .rsp - 8#64) lc.contract.calleeStackBytes a
+            then h.childStack st.callCount a
+            else cPost.mem a
+          pc := nextPc
+          halted := false
+          retPc := st.retPc
+          stackDepth := st.stackDepth
+          peakStack := Nat.max st.peakStack (st.stackDepth + 8 + childPeak)
+          callCount := st.callCount + 1 }
+        (mobs.observeInstStep (.callRel32 rel32) st ++
+          mobs.observeTrace (mobs.calleeTrace lc (mkCallChildInit st nextPc c.rr)))
+
+/-- Multi-step microarchitectural logged execution accumulating exact `MicroArchEvent` traces
+    generated directly by `mobs.observeOpcodeStep` + `mobs.observeEvent` + `mobs.calleeTrace`. -/
+inductive ExecMicroArchLogged (c : CtSite) (mobs : MicroArchObserver) (h : RAHavoc) :
+    Nat → RALinkedState → RALinkedState → List MicroArchEvent → Prop where
+  | refl (st : RALinkedState) :
+      ExecMicroArchLogged c mobs h 0 st st []
+  | step {n : Nat} {s0 s1 s2 : RALinkedState} {evs rest : List MicroArchEvent}
+      (h1 : StepMicroArchLogged c mobs h s0 s1 evs)
+      (hrest : ExecMicroArchLogged c mobs h n s1 s2 rest) :
+      ExecMicroArchLogged c mobs h (n + 1) s0 s2 (evs ++ rest)
+
 /-- Hardware DIT observer well-formedness predicate: 64-byte cache-line granularity (`shift = 6`),
     canonical hardware DIT allowlist, and every instruction in Noble's `LinkedX86Inst` backend
     permitted by `obs.ditAllowlist`. -/
@@ -781,6 +891,121 @@ theorem mkHardwareDitObserver_dit_discipline (isa : MicroArchDitIsa)
     MicroArchDitDiscipline (mkHardwareDitObserver isa ct) :=
   ⟨rfl, rfl, linkedInst_all_dit_allowed⟩
 
+private theorem instLeakEvents_head_fetchPc (inst : LinkedX86Inst) (st : RALinkedState) :
+    instLeakEvents inst st = .fetchPc st.pc :: (instLeakEvents inst st).tail := by
+  cases inst with
+  | base b => cases b <;> rfl
+  | callRel32 _ => rfl
+  | loadMemSub _ _ _ _ => rfl
+  | storeMemSub _ _ _ _ => rfl
+  | bswap16Reg _ => rfl
+  | bswap32Reg _ => rfl
+  | bswap64Reg _ => rfl
+  | loadSpillNeg128 _ => rfl
+  | storeSpillNeg128 _ => rfl
+  | loadSpill32 _ _ => rfl
+  | storeSpill32 _ _ => rfl
+
+/-- Key step-level bridge: whenever `inst`'s opcode class is permitted by `mobs.ditAllowlist`,
+    `mobs.observeInstStep` (which runs `mobs.observeOpcodeStep` on `instOperandVal inst st`)
+    emits zero `.varLatTiming` leakage and equals `mobs.observeTrace (instLeakEvents inst st)`. -/
+theorem observeInstStep_eq_observeTrace_of_dit (mobs : MicroArchObserver)
+    (inst : LinkedX86Inst) (st : RALinkedState)
+    (hallow : mobs.ditAllowlist (linkedInstOpcodeClass inst) = true) :
+    mobs.observeInstStep inst st = mobs.observeTrace (instLeakEvents inst st) := by
+  unfold MicroArchObserver.observeInstStep MicroArchObserver.observeOpcodeStep
+    MicroArchObserver.observeTrace
+  rw [hallow, instLeakEvents_head_fetchPc inst st]
+  cases hpc : mobs.observePc with
+  | true =>
+    simp [MicroArchObserver.observeEvent, hpc]
+  | false =>
+    simp [MicroArchObserver.observeEvent, hpc]
+
+private theorem microArch_observeTrace_append (mobs : MicroArchObserver)
+    (xs ys : List CtLeakEvent) :
+    mobs.observeTrace (xs ++ ys) = mobs.observeTrace xs ++ mobs.observeTrace ys := by
+  unfold MicroArchObserver.observeTrace
+  exact List.filterMap_append
+
+private theorem stepMicroArchLogged_to_ctStep
+    {c : CtSite} {mobs : MicroArchObserver} {h : RAHavoc}
+    (hdit : MicroArchDitDiscipline mobs)
+    (hcallee : mobs.calleeTrace = c.childTrace) :
+    ∀ {s0 s1 : RALinkedState} {mEvs : List MicroArchEvent},
+      StepMicroArchLogged c mobs h s0 s1 mEvs →
+      ∃ evs, c.Step h s0 s1 evs ∧ mEvs = mobs.observeTrace evs
+  | _, _, _, .nonCall st st' inst nextPc hrun hdec hstep =>
+    ⟨instLeakEvents inst st,
+      .nonCall st st' inst nextPc hrun hdec hstep,
+      observeInstStep_eq_observeTrace_of_dit mobs inst st (hdit.2.2 inst)⟩
+  | _, _, _, .callRel32 st rel32 nextPc targetOff lc fuel childPeak cPost
+      hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec =>
+    ⟨instLeakEvents (.callRel32 rel32) st ++ c.childTrace lc (mkCallChildInit st nextPc c.rr),
+      .callRel32 st rel32 nextPc targetOff lc fuel childPeak cPost
+        hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec,
+      by
+        rw [microArch_observeTrace_append,
+            observeInstStep_eq_observeTrace_of_dit mobs (.callRel32 rel32) st
+              (hdit.2.2 (.callRel32 rel32)),
+            hcallee]⟩
+
+private theorem ctStep_to_stepMicroArchLogged
+    {c : CtSite} {mobs : MicroArchObserver} {h : RAHavoc}
+    (hdit : MicroArchDitDiscipline mobs)
+    (hcallee : mobs.calleeTrace = c.childTrace) :
+    ∀ {s0 s1 : RALinkedState} {evs : List CtLeakEvent},
+      c.Step h s0 s1 evs →
+      StepMicroArchLogged c mobs h s0 s1 (mobs.observeTrace evs)
+  | _, _, _, .nonCall st st' inst nextPc hrun hdec hstep => by
+    rw [← observeInstStep_eq_observeTrace_of_dit mobs inst st (hdit.2.2 inst)]
+    exact .nonCall st st' inst nextPc hrun hdec hstep
+  | _, _, _, .callRel32 st rel32 nextPc targetOff lc fuel childPeak cPost
+      hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec => by
+    rw [microArch_observeTrace_append,
+        ← observeInstStep_eq_observeTrace_of_dit mobs (.callRel32 rel32) st
+          (hdit.2.2 (.callRel32 rel32)),
+        ← hcallee]
+    exact .callRel32 st rel32 nextPc targetOff lc fuel childPeak cPost
+      hrun hdec halign htgt hmemLc hoff hbytes hchildDisj hchildPre hcallExec
+
+/-- Sound bridge from `ExecMicroArchLogged` to `c.Run` (`ExecRALinkedCtLogged`):
+    under `MicroArchDitDiscipline mobs` and `mobs.calleeTrace = c.childTrace`, every
+    microarchitectural execution trace `mTr` (built directly from `mobs.observeOpcodeStep` and
+    `mobs.calleeTrace`) corresponds to an exact `c.Run` architectural trace `tr` with
+    `mTr = mobs.observeTrace tr`. -/
+theorem execMicroArchLogged_to_ctRun_and_trace
+    {c : CtSite} {mobs : MicroArchObserver} {h : RAHavoc}
+    {n : Nat} {a x : RALinkedState} {mTr : List MicroArchEvent}
+    (hdit : MicroArchDitDiscipline mobs)
+    (hcallee : mobs.calleeTrace = c.childTrace)
+    (ma : ExecMicroArchLogged c mobs h n a x mTr) :
+    ∃ tr, c.Run h n a x tr ∧ mTr = mobs.observeTrace tr := by
+  induction ma with
+  | refl st =>
+    exact ⟨[], .refl st, rfl⟩
+  | step h1 _ ih =>
+    obtain ⟨evs, hStep, hEvsEq⟩ := stepMicroArchLogged_to_ctStep hdit hcallee h1
+    obtain ⟨trRest, hRunRest, hmRest⟩ := ih
+    exact ⟨evs ++ trRest, .step hStep hRunRest,
+      by rw [microArch_observeTrace_append, hEvsEq, hmRest]⟩
+
+/-- Lifting lemma from `c.Run` to `ExecMicroArchLogged` under `MicroArchDitDiscipline mobs`
+    and `mobs.calleeTrace = c.childTrace`. -/
+theorem ctRun_to_execMicroArchLogged
+    {c : CtSite} {mobs : MicroArchObserver} {h : RAHavoc}
+    {n : Nat} {a x : RALinkedState} {tr : List CtLeakEvent}
+    (hdit : MicroArchDitDiscipline mobs)
+    (hcallee : mobs.calleeTrace = c.childTrace)
+    (ra : c.Run h n a x tr) :
+    ExecMicroArchLogged c mobs h n a x (mobs.observeTrace tr) := by
+  induction ra with
+  | refl st =>
+    exact .refl st
+  | step h1 _ ih =>
+    rw [microArch_observeTrace_append]
+    exact .step (ctStep_to_stepMicroArchLogged hdit hcallee h1) ih
+
 /-- General microarchitectural noninterference predicate for any secret-parameterized trace
     producer `run : BitVec 64 → List MicroArchEvent`. -/
 def MicroArchTraceNonInterference (run : BitVec 64 → List MicroArchEvent) : Prop :=
@@ -790,53 +1015,68 @@ def MicroArchTraceNonInterference (run : BitVec 64 → List MicroArchEvent) : Pr
     (`dit_ct_program_microarch_noninterference`)**:
     ANY program `c : CtSite` passing Noble's CT discipline (`c.Checked` + `c.Contracts`,
     discharged constructively for all shipped crypto callers by `NobleCtCompositionClosed.lean`!)
-    over hardware-DIT-allowed opcodes (`MicroArchDitDiscipline mobs`) produces:
+    executed directly under `ExecMicroArchLogged c mobs` (which threads `mobs.observeOpcodeStep`
+    on every decoded instruction's concrete operand and `mobs.calleeTrace` at every call site,
+    explicitly bound via `hcallee : mobs.calleeTrace = c.childTrace`) over hardware-DIT-allowed
+    opcodes (`MicroArchDitDiscipline mobs`) produces:
     1. Exact equal step counts (`n = m`),
-    2. Exact equal architectural leakage traces (`tr = ur`),
-    3. IDENTICAL `MicroArchObserver` traces (`mobs.observeTrace tr = mobs.observeTrace ur`,
-       covering 64-byte cache-line accesses, PC fetches, and branch directions), AND
+    2. IDENTICAL directly-observed `ExecMicroArchLogged` traces (`mTr = mUr`, covering
+       `observeOpcodeStep` DIT timing, 64-byte cache-line accesses, PC fetches, branch
+       directions, and `mobs.calleeTrace` sub-traces),
+    3. A shared architectural leakage trace `tr` witnessed by both `c.Run` executions with
+       `mTr = mobs.observeTrace tr` and `mUr = mobs.observeTrace tr`, AND
     4. 100% hardware DIT allowlist compliance across every `LinkedX86Inst` opcode! -/
 theorem dit_ct_program_microarch_noninterference
     {c : CtSite} {mobs : MicroArchObserver}
     {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
-    {tr ur : List CtLeakEvent} {n m : Nat}
+    {mTr mUr : List MicroArchEvent} {n m : Nat}
     (checked : c.Checked)
     (contracts : c.Contracts)
     (hdit : MicroArchDitDiscipline mobs)
+    (hcallee : mobs.calleeTrace = c.childTrace)
     (sa : c.Safe bit h a) (sb : c.Safe bit g b)
     (aa : a.pc = c.base) (bb : b.pc = c.base)
     (la : a.halted = false) (lb : b.halted = false)
     (ag : CtTaintAgree c.entry a b)
-    (ra : c.Run h n a x tr) (rb : c.Run g m b y ur)
+    (ma : ExecMicroArchLogged c mobs h n a x mTr)
+    (mb : ExecMicroArchLogged c mobs g m b y mUr)
     (hx : x.halted = true) (hy : y.halted = true) :
     n = m ∧
-    tr = ur ∧
-    mobs.observeTrace tr = mobs.observeTrace ur ∧
+    mTr = mUr ∧
+    (∃ tr, c.Run h n a x tr ∧ c.Run g m b y tr ∧
+      mTr = mobs.observeTrace tr ∧ mUr = mobs.observeTrace tr) ∧
     (∀ inst : LinkedX86Inst, mobs.ditAllowlist (linkedInstOpcodeClass inst) = true) := by
+  obtain ⟨tr, ra, hmTr⟩ := execMicroArchLogged_to_ctRun_and_trace hdit hcallee ma
+  obtain ⟨ur, rb, hmUr⟩ := execMicroArchLogged_to_ctRun_and_trace hdit hcallee mb
   obtain ⟨hnm, htr⟩ := checkCtCfg_sound checked contracts sa sb aa bb la lb ag ra rb hx hy
-  exact ⟨hnm, htr, congrArg mobs.observeTrace htr, hdit.2.2⟩
+  subst htr
+  exact ⟨hnm, hmTr.trans hmUr.symm, ⟨tr, ra, rb, hmTr, hmUr⟩, hdit.2.2⟩
 
-/-- Compositional corollary lifting `ComposedLeakageEnv c obs` directly to `MicroArchObserver`
-    noninterference (`dit_ct_composed_env_microarch_noninterference`). -/
+/-- Compositional corollary lifting `ComposedLeakageEnv c obs` directly to `ExecMicroArchLogged`
+    noninterference (`dit_ct_composed_env_microarch_noninterference`), explicitly binding
+    `mobs.calleeTrace = obs.calleeTrace` (and hence `c.childTrace` via `env.obs_matches`). -/
 theorem dit_ct_composed_env_microarch_noninterference
     {c : CtSite} {obs : ObserverModel} {mobs : MicroArchObserver}
     {bit : Bool} {h g : RAHavoc} {a b x y : RALinkedState}
-    {tr ur : List CtLeakEvent} {n m : Nat}
+    {mTr mUr : List MicroArchEvent} {n m : Nat}
     (checked : c.Checked)
     (env : ComposedLeakageEnv c obs)
     (hdit : MicroArchDitDiscipline mobs)
+    (hcallee : mobs.calleeTrace = obs.calleeTrace)
     (sa : c.Safe bit h a) (sb : c.Safe bit g b)
     (aa : a.pc = c.base) (bb : b.pc = c.base)
     (la : a.halted = false) (lb : b.halted = false)
     (ag : CtTaintAgree c.entry a b)
-    (ra : c.Run h n a x tr) (rb : c.Run g m b y ur)
+    (ma : ExecMicroArchLogged c mobs h n a x mTr)
+    (mb : ExecMicroArchLogged c mobs g m b y mUr)
     (hx : x.halted = true) (hy : y.halted = true) :
     n = m ∧
-    tr = ur ∧
-    mobs.observeTrace tr = mobs.observeTrace ur ∧
+    mTr = mUr ∧
+    (∃ tr, c.Run h n a x tr ∧ c.Run g m b y tr ∧
+      mTr = mobs.observeTrace tr ∧ mUr = mobs.observeTrace tr) ∧
     (∀ inst : LinkedX86Inst, mobs.ditAllowlist (linkedInstOpcodeClass inst) = true) :=
   dit_ct_program_microarch_noninterference checked (composedLeakageEnv_to_ctContracts checked env)
-    hdit sa sb aa bb la lb ag ra rb hx hy
+    hdit (hcallee.trans env.obs_matches.symm) sa sb aa bb la lb ag ma mb hx hy
 
 /-! ============================================================================
     SECTION 6: Concrete Microarchitectural Negative Controls (`r[ISACORR-CT-01]`)
@@ -913,6 +1153,37 @@ theorem neg_non_dit_div_leaks (isa : MicroArchDitIsa)
     cases heq
   exact ⟨rfl, rfl, rfl, hne, fun hni => hne (hni 1#64 0x7fffffffffffffff#64)⟩
 
+/-- **MicroArch Negative Control 4 (`neg_non_dit_allowlist_leaks_in_observeInstStep`)**:
+    Demonstrates non-vacuity of `observeOpcodeStep` threading into `observeInstStep`:
+    on a hypothetical non-DIT CPU where `.fixedMul` (`imulRR`) has data-dependent latency
+    (`ditAllowlist .fixedMul = false`), executing `.base (.imulRR .rax .rdi)` on two states
+    with identical PCs and identical architectural `instLeakEvents` (`[.fetchPc 0]`) STILL
+    produces strictly diverging `observeInstStep` traces leaking secret `rdi` (`1#64` vs `2#64`)! -/
+theorem neg_non_dit_allowlist_leaks_in_observeInstStep
+    (isa : MicroArchDitIsa)
+    (ct : RALinkedCallee → MemAbiInitState → List CtLeakEvent) :
+    let mobsNoMulDit : MicroArchObserver :=
+      { mkHardwareDitObserver isa ct with
+        ditAllowlist := fun op => match op with | .fixedMul => false | _ => isHardwareDitAllowed op }
+    let mkSt (secret : BitVec 64) : RALinkedState :=
+      { regs := fun g => if g == .rdi then secret else 0#64
+        flags := X86_64RegAllocSem.X86Flags.zero
+        mem := fun _ => 0
+        pc := 0, halted := false, retPc := 0#64, stackDepth := 0, peakStack := 0, callCount := 0 }
+    instLeakEvents (.base (.imulRR .rax .rdi)) (mkSt 1#64) =
+      instLeakEvents (.base (.imulRR .rax .rdi)) (mkSt 2#64) ∧
+    mobsNoMulDit.observeInstStep (.base (.imulRR .rax .rdi)) (mkSt 1#64) ≠
+      mobsNoMulDit.observeInstStep (.base (.imulRR .rax .rdi)) (mkSt 2#64) := by
+  intro mobsNoMulDit mkSt
+  refine ⟨rfl, ?_⟩
+  have h1 : mobsNoMulDit.observeInstStep (.base (.imulRR .rax .rdi)) (mkSt 1#64) =
+      [.pcFetch 0, .varLatTiming 0 .fixedMul 1#64] := rfl
+  have h2 : mobsNoMulDit.observeInstStep (.base (.imulRR .rax .rdi)) (mkSt 2#64) =
+      [.pcFetch 0, .varLatTiming 0 .fixedMul 2#64] := rfl
+  rw [h1, h2]
+  intro heq
+  cases heq
+
 end NobleLeakageContract
 
 #print axioms NobleLeakageContract.observeTrace_full_eq_id
@@ -925,8 +1196,12 @@ end NobleLeakageContract
 #print axioms NobleLeakageContract.neg_leaky_callee_witness_fails_contract
 #print axioms NobleLeakageContract.linkedInst_all_dit_allowed
 #print axioms NobleLeakageContract.mkHardwareDitObserver_dit_discipline
+#print axioms NobleLeakageContract.observeInstStep_eq_observeTrace_of_dit
+#print axioms NobleLeakageContract.execMicroArchLogged_to_ctRun_and_trace
+#print axioms NobleLeakageContract.ctRun_to_execMicroArchLogged
 #print axioms NobleLeakageContract.dit_ct_program_microarch_noninterference
 #print axioms NobleLeakageContract.dit_ct_composed_env_microarch_noninterference
 #print axioms NobleLeakageContract.neg_secret_indexed_cacheline_leaks
 #print axioms NobleLeakageContract.neg_secret_branch_pc_leaks
 #print axioms NobleLeakageContract.neg_non_dit_div_leaks
+#print axioms NobleLeakageContract.neg_non_dit_allowlist_leaks_in_observeInstStep

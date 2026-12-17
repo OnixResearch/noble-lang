@@ -162,10 +162,12 @@ theorem EvidAssumptions.subset_union_right (a b : EvidAssumptions) :
     EvidAssumptions.Subset b (EvidAssumptions.union a b) := by
   refine ⟨?_, ?_, ?_, ?_, ?_⟩ <;> intro h <;> simp [EvidAssumptions.union, h]
 
-/-- 4-layer identity + verification tier + joined proof witnesses + residual assumptions. -/
+/-- 4-layer content-addressed identity (`specId`, `contractId`, `abiId`, `artifactDigest` +
+    `ssaDigest`) + verification tier + joined proof witnesses + residual assumptions. -/
 structure EvidClaimBundle where
   specId                    : Nat
   contractId                : Nat
+  abiId                     : Nat
   ssaDigest                 : Nat
   artifactDigest            : Nat
   tier                      : EvidTier
@@ -184,7 +186,7 @@ def evidSpecVerifiedAdmissible (b : EvidClaimBundle) : Bool :=
   | _ => true
 
 /-- Single evidence repackaging / wrapping / transport step (`src -> dst`):
-    - preserves 4-layer identity (`specId`, `contractId`, `ssaDigest`, `artifactDigest`),
+    - preserves full 4-layer identity (`specId`, `contractId`, `abiId`, `ssaDigest`, `artifactDigest`),
     - antitone on authority tier (`dst.tier ≤_auth src.tier`),
     - antitone on individual proof witness flags (cannot synthesize missing proofs),
     - monotone on residual assumptions (`src.assumptions ⊆ dst.assumptions`),
@@ -192,6 +194,7 @@ def evidSpecVerifiedAdmissible (b : EvidClaimBundle) : Bool :=
 def evidRepackageStep (src dst : EvidClaimBundle) : Bool :=
   (dst.specId == src.specId) &&
   (dst.contractId == src.contractId) &&
+  (dst.abiId == src.abiId) &&
   (dst.ssaDigest == src.ssaDigest) &&
   (dst.artifactDigest == src.artifactDigest) &&
   EvidTier.leBool dst.tier src.tier &&
@@ -220,19 +223,21 @@ inductive EvidRepackageChain : EvidClaimBundle → EvidClaimBundle → Prop wher
       EvidRepackageChain e0 e2
 
 /-- Theorem 1.1 (`r[MONOEVID-REPACK-01]`): Single repackaging step is antitone on authority,
-    monotone on residual assumptions, and preserves 4-layer content-addressed identity. -/
+    monotone on residual assumptions, and preserves 4-layer content-addressed identity
+    (`specId`, `contractId`, `abiId`, `ssaDigest`, `artifactDigest`). -/
 theorem evid_repackage_antitone_authority (src dst : EvidClaimBundle)
     (hStep : evidRepackageStep src dst = true) :
     EvidTier.Le dst.tier src.tier ∧
     EvidAssumptions.Subset src.assumptions dst.assumptions ∧
     dst.specId = src.specId ∧
     dst.contractId = src.contractId ∧
+    dst.abiId = src.abiId ∧
     dst.ssaDigest = src.ssaDigest ∧
     dst.artifactDigest = src.artifactDigest := by
   simp only [evidRepackageStep, Bool.and_eq_true, beq_iff_eq,
     EvidTier.leBool_iff, EvidAssumptions.subsetBool_iff] at hStep
-  rcases hStep with ⟨⟨⟨⟨⟨⟨⟨⟨⟨hSpec, hCont⟩, hSsa⟩, hArt⟩, hTier⟩, _⟩, _⟩, _⟩, hAssump⟩, _⟩
-  exact ⟨hTier, hAssump, hSpec, hCont, hSsa, hArt⟩
+  rcases hStep with ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hSpec, hCont⟩, hAbi⟩, hSsa⟩, hArt⟩, hTier⟩, _⟩, _⟩, _⟩, hAssump⟩, _⟩
+  exact ⟨hTier, hAssump, hSpec, hCont, hAbi, hSsa, hArt⟩
 
 /-- Theorem 1.2 (`r[MONOEVID-REPACK-01]`): Evidence-lattice non-upgrade law.
     (a) No repackaging step can upgrade `authenticatedUnreplayed`, `statementChecked`, or
@@ -274,12 +279,13 @@ theorem evid_repackage_chain_monotone {e0 ek : EvidClaimBundle}
     EvidAssumptions.Subset e0.assumptions ek.assumptions ∧
     ek.specId = e0.specId ∧
     ek.contractId = e0.contractId ∧
+    ek.abiId = e0.abiId ∧
     ek.ssaDigest = e0.ssaDigest ∧
     ek.artifactDigest = e0.artifactDigest := by
   induction hChain with
   | refl e =>
       exact ⟨EvidTier.le_refl e.tier, EvidAssumptions.subset_refl e.assumptions,
-             rfl, rfl, rfl, rfl⟩
+             rfl, rfl, rfl, rfl, rfl⟩
   | step hStep _ ih =>
       have h1 := evid_repackage_antitone_authority _ _ hStep
       exact ⟨EvidTier.le_trans ih.1 h1.1,
@@ -287,7 +293,8 @@ theorem evid_repackage_chain_monotone {e0 ek : EvidClaimBundle}
              ih.2.2.1.trans h1.2.2.1,
              ih.2.2.2.1.trans h1.2.2.2.1,
              ih.2.2.2.2.1.trans h1.2.2.2.2.1,
-             ih.2.2.2.2.2.trans h1.2.2.2.2.2⟩
+             ih.2.2.2.2.2.1.trans h1.2.2.2.2.2.1,
+             ih.2.2.2.2.2.2.trans h1.2.2.2.2.2.2⟩
 
 /-- Theorem 1.4 (`r[MONOEVID-REPACK-01]`): Evidence composition is antitone on authority
     and monotone on the union of residual assumptions. -/
@@ -440,20 +447,29 @@ private theorem evidRetiredBelowCurrent_step {u u' : EvidUpgradeState}
   · exact Nat.lt_trans (hInv g hgOld) hGen
 
 /-- Theorem 2.2 (`r[MONOEVID-CHAIN-01]`): Permanent anti-rollback across arbitrary chains.
-    Every previously active or retired generation remains strictly `< uk.gen` and can NEVER
-    be re-admitted by any subsequent upgrade step. -/
+    Using the inductively maintained invariant `EvidRetiredBelowCurrent uk` (`∀ g ∈ uk.retiredGens,
+    g < uk.gen`) together with multi-step generation monotonicity (`evid_upgrade_chain_monotone`),
+    every retired generation stays strictly below `uk.gen` and can NEVER be reached by ANY
+    single-step upgrade OR ANY multi-step future upgrade chain `EvidUpgradeChain uk uBad`! -/
 theorem evid_upgrade_chain_anti_rollback {u0 uk : EvidUpgradeState}
     (hInit : EvidRetiredBelowCurrent u0)
     (hChain : EvidUpgradeChain u0 uk) :
     EvidRetiredBelowCurrent uk ∧
-    (∀ uBad : EvidUpgradeState, uBad.gen ∈ uk.retiredGens → ¬ evidValidUpgradeStep uk uBad) := by
+    (∀ uBad : EvidUpgradeState, uBad.gen ∈ uk.retiredGens → ¬ evidValidUpgradeStep uk uBad) ∧
+    (∀ uBad : EvidUpgradeState, uBad.gen ∈ uk.retiredGens → ¬ EvidUpgradeChain uk uBad) := by
   have hInvK : EvidRetiredBelowCurrent uk := by
     induction hChain with
     | refl _ => exact hInit
     | step hStep _ ih => exact ih (evidRetiredBelowCurrent_step hInit hStep)
-  refine ⟨hInvK, ?_⟩
-  intro uBad hInRet hStepBad
-  exact hStepBad.2.2.1 hInRet
+  refine ⟨hInvK, ?_, ?_⟩
+  · intro uBad hInRet hStepBad
+    have hLt : uBad.gen < uk.gen := hInvK uBad.gen hInRet
+    have hGt : uk.gen < uBad.gen := hStepBad.2.1
+    omega
+  · intro uBad hInRet hBackChain
+    have hLt : uBad.gen < uk.gen := hInvK uBad.gen hInRet
+    have hLe : uk.gen ≤ uBad.gen := (evid_upgrade_chain_monotone hBackChain).2.1
+    omega
 
 /-! ============================================================================
     SECTION 3: Append-Only Proof/Callee Store & Retention-vs-GC Monotonicity
@@ -472,15 +488,19 @@ def evidStoreLookup : List EvidStoreEntry → Nat → Option EvidStoreEntry
   | e :: es, k => if e.key == k then some e else evidStoreLookup es k
 
 /-- Fail-closed append-only store insertion:
+    - REQUIRES `e.admitted == true` (unadmitted entries can never enter the store),
     - if `e.key` is absent, appends `e` at the tail (preserving all existing lookups),
     - if `e.key` is already present with the exact same `EvidStoreEntry`, succeeds idempotently,
     - if `e.key` is already present with a different digest or admission status, rejects (`none`). -/
 def evidStoreAppend (store : List EvidStoreEntry) (e : EvidStoreEntry) :
     Option (List EvidStoreEntry) :=
-  match evidStoreLookup store e.key with
-  | none => some (store ++ [e])
-  | some existing =>
-      if existing == e then some store else none
+  if e.admitted == true then
+    match evidStoreLookup store e.key with
+    | none => some (store ++ [e])
+    | some existing =>
+        if existing == e then some store else none
+  else
+    none
 
 private theorem evidStoreLookup_append_left (s1 s2 : List EvidStoreEntry) (k : Nat)
     (e : EvidStoreEntry) (h : evidStoreLookup s1 k = some e) :
@@ -494,25 +514,30 @@ private theorem evidStoreLookup_append_left (s1 s2 : List EvidStoreEntry) (k : N
       · next hx => simp [hx, h]
       · next hx => simp [hx]; exact ih h
 
-/-- Theorem 3.1 (`r[MONOEVID-STORE-01]`): Single append-only store insertion preserves every
-    previously recorded lookup and admission verdict identically. -/
+/-- Theorem 3.1 (`r[MONOEVID-STORE-01]`): Single append-only store insertion requires
+    `newEntry.admitted = true` and preserves every previously recorded lookup and admission
+    verdict identically. -/
 theorem evid_store_append_preserves_admitted
     (store store' : List EvidStoreEntry) (newEntry existing : EvidStoreEntry) (k : Nat)
     (hAppend : evidStoreAppend store newEntry = some store')
     (hOld : evidStoreLookup store k = some existing) :
-    evidStoreLookup store' k = some existing := by
+    evidStoreLookup store' k = some existing ∧ newEntry.admitted = true := by
   unfold evidStoreAppend at hAppend
-  cases hLook : evidStoreLookup store newEntry.key with
-  | none =>
-      simp only [hLook, Option.some.injEq] at hAppend
-      rw [← hAppend]
-      exact evidStoreLookup_append_left store [newEntry] k existing hOld
-  | some cur =>
-      simp only [hLook] at hAppend
-      split at hAppend
-      · cases hAppend
-        exact hOld
-      · cases hAppend
+  split at hAppend
+  · next hAdm =>
+      have hAdmEq : newEntry.admitted = true := by simpa using hAdm
+      cases hLook : evidStoreLookup store newEntry.key with
+      | none =>
+          simp only [hLook, Option.some.injEq] at hAppend
+          rw [← hAppend]
+          exact ⟨evidStoreLookup_append_left store [newEntry] k existing hOld, hAdmEq⟩
+      | some cur =>
+          simp only [hLook] at hAppend
+          split at hAppend
+          · cases hAppend
+            exact ⟨hOld, hAdmEq⟩
+          · cases hAppend
+  · cases hAppend
 
 /-- Multi-step append-only store extension. -/
 def evidStoreAppendAll : List EvidStoreEntry → List EvidStoreEntry → Option (List EvidStoreEntry)
@@ -541,7 +566,7 @@ theorem evid_store_append_chain_preserves_admitted
       | none => simp [hOne] at hAll
       | some sMid =>
           simp only [hOne] at hAll
-          exact ih sMid hAll (evid_store_append_preserves_admitted store sMid e existing k hOne hOld)
+          exact ih sMid hAll (evid_store_append_preserves_admitted store sMid e existing k hOne hOld).1
 
 /-- Bounded transitive reachability in a content-addressed DAG `edges : List (Nat × Nat)`
     starting from an active retention root set `roots : List Nat`. -/
@@ -665,7 +690,7 @@ theorem neg_repackage_upgrade_to_spec_verified_rejected :
         browserWasmJit := false
         gpuDriver := false }
     let src : EvidClaimBundle :=
-      { specId := 1, contractId := 2, ssaDigest := 3, artifactDigest := 4
+      { specId := 1, contractId := 2, abiId := 25, ssaDigest := 3, artifactDigest := 4
         tier := .compilationVerified
         hasTranslationProof := true
         hasNonVacuityEntryWitness := true
@@ -687,7 +712,7 @@ theorem neg_repackage_drop_assumption_rejected :
     let dstAssump : EvidAssumptions :=
       { srcAssump with physicalCpuSilicon := false }
     let src : EvidClaimBundle :=
-      { specId := 1, contractId := 2, ssaDigest := 3, artifactDigest := 4
+      { specId := 1, contractId := 2, abiId := 25, ssaDigest := 3, artifactDigest := 4
         tier := .compilationVerified
         hasTranslationProof := true
         hasNonVacuityEntryWitness := true
@@ -697,10 +722,23 @@ theorem neg_repackage_drop_assumption_rejected :
     evidRepackageStep src dst = false := by
   decide
 
+/-- Negative control 2b: Mutating `abiId` during repackaging fails closed. -/
+theorem neg_repackage_mutate_abi_id_rejected :
+    let src : EvidClaimBundle :=
+      { specId := 1, contractId := 2, abiId := 25, ssaDigest := 3, artifactDigest := 4
+        tier := .compilationVerified
+        hasTranslationProof := true
+        hasNonVacuityEntryWitness := true
+        hasBehavioralSpecEq := true
+        assumptions := ⟨true, true, false, false, false⟩ }
+    let dst : EvidClaimBundle := { src with abiId := 99 }
+    evidRepackageStep src dst = false := by
+  decide
+
 /-- Negative control 3: Claiming `specVerified` without a non-vacuity entry witness fails closed. -/
 theorem neg_spec_verified_without_nonvacuity_rejected :
     let b : EvidClaimBundle :=
-      { specId := 10, contractId := 20, ssaDigest := 30, artifactDigest := 40
+      { specId := 10, contractId := 20, abiId := 25, ssaDigest := 30, artifactDigest := 40
         tier := .specVerified
         hasTranslationProof := true
         hasNonVacuityEntryWitness := false
@@ -738,6 +776,13 @@ theorem neg_store_overwrite_existing_digest_rejected :
     let e1 : EvidStoreEntry := { key := 42, semanticDigest := 0xAAAA, admitted := true }
     let eEvil : EvidStoreEntry := { key := 42, semanticDigest := 0xBBBB, admitted := true }
     evidStoreAppend [e1] eEvil = none := by
+  decide
+
+/-- Negative control 6b: Inserting an unadmitted entry (`admitted := false`) into the store
+    fails closed even when its key is fresh. -/
+theorem neg_store_unadmitted_entry_rejected :
+    let eUnadmitted : EvidStoreEntry := { key := 99, semanticDigest := 0xCCCC, admitted := false }
+    evidStoreAppend [] eUnadmitted = none := by
   decide
 
 /-- Negative control 7: Narrowing input precondition (non-contravariant) or widening output
