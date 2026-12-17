@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "shipped-crypto-parser-universal-native-proofs",
+    "tcb-verus-rust-verifier-closure"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
