@@ -114,9 +114,12 @@ const MAX_SCAN_NODES: usize = 65_536;
 fn is_invisible_format_char(c: char) -> bool {
     matches!(
         c,
-        '\0' | '\u{200B}'..='\u{200F}'
+        '\0' | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'
+            | '\u{2060}'..='\u{2064}'
             | '\u{2066}'..='\u{2069}'
             | '\u{FEFF}'
     )
@@ -582,8 +585,58 @@ fn normalize_url_for_authority_scan(text: &str) -> Vec<u8> {
     out
 }
 
+fn is_url_authority_delim_byte(b: u8) -> bool {
+    matches!(b, b'/' | b'\\' | b'?' | b'#' | b' ' | b'"' | b'\'')
+}
+
+/// WHATWG special schemes (`http`, `https`, `ws`, `wss`, `ftp`, `file`) ignore any
+/// number of `/` or `\` after `:` before starting the authority. Handle the
+/// zero-slash and one-slash forms that `has_url_authority_at_sign` cannot see
+/// because it requires an explicit two-character `://`-like separator.
+fn has_special_scheme_authority_at_sign(text: &str) -> bool {
+    const SPECIAL_SCHEMES: [&[u8]; 6] = [b"http", b"https", b"ws", b"wss", b"ftp", b"file"];
+    let filtered: Vec<u8> = text
+        .bytes()
+        .filter(|&b| b > 0x1F && b != 0x7F)
+        .map(|b| if b == b'\\' { b'/' } else { b })
+        .collect();
+    for i in 0..filtered.len() {
+        if i > 0
+            && (filtered[i - 1].is_ascii_alphanumeric()
+                || matches!(filtered[i - 1], b'_' | b'+' | b'-' | b'.'))
+        {
+            continue;
+        }
+        for scheme in SPECIAL_SCHEMES {
+            let colon_idx = i + scheme.len();
+            if filtered.len() <= colon_idx {
+                continue;
+            }
+            if !filtered[i..colon_idx].eq_ignore_ascii_case(scheme)
+                || filtered[colon_idx] != b':'
+            {
+                continue;
+            }
+            let mut j = colon_idx + 1;
+            while j < filtered.len() && filtered[j] == b'/' {
+                j += 1;
+            }
+            while j < filtered.len() && !is_url_authority_delim_byte(filtered[j]) {
+                if filtered[j] == b'@' {
+                    return true;
+                }
+                j += 1;
+            }
+        }
+    }
+    false
+}
+
 fn contains_url_embedded_credentials(text: &str) -> bool {
     if has_url_authority_at_sign(text.as_bytes()) {
+        return true;
+    }
+    if has_special_scheme_authority_at_sign(text) {
         return true;
     }
     let normalized = normalize_url_for_authority_scan(text);
@@ -601,6 +654,11 @@ mod tests {
             r"https:/\user:pass@evil.com/path",
             r"https:\/user:pass@evil.com/path",
             "https:///user:pass@evil.com/path",
+            "https:user:pass@evil.com/path",
+            "https:/user:pass@evil.com/path",
+            r"http:\user:pass@evil.com/path",
+            "HTTPS:/user@evil.com",
+            "ftp:user:pass@evil.com",
             "https://user\t:pass@evil.com/path",
             "https://user\r\n:pass@evil.com/path",
             "https://user\x01:pass@evil.com/path",
@@ -630,6 +688,48 @@ mod tests {
                 !contains_url_embedded_credentials(safe),
                 "safe input `{safe}` should not trigger URL credential false positive"
             );
+        }
+    }
+
+    #[test]
+    fn invisible_confusables_blocked_and_not_lost_in_normalization() {
+        for confusable in ['\u{00AD}', '\u{034F}', '\u{061C}', '\u{2061}', '\u{2063}'] {
+            assert!(is_invisible_format_char(confusable));
+            let path = format!("/etc/sha{confusable}dow");
+            let val = serde_json::json!({ "path": path });
+            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
+                .expect_err("invisible confusable path leak MUST be blocked");
+            assert_eq!(err.code(), E_EGRESS_PATH_BLOCKED);
+
+            let secret = format!("ghp_{confusable}{}", "a".repeat(36));
+            let val = serde_json::json!({ "text": secret });
+            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
+                .expect_err("invisible confusable secret token MUST be blocked");
+            assert_eq!(err.code(), E_EGRESS_SECRET_BLOCKED);
+
+            let key = format!("pass{confusable}word");
+            let val = serde_json::json!({ key.clone(): "hunter2" });
+            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
+                .expect_err("invisible confusable sensitive key MUST be blocked");
+            assert_eq!(err.code(), E_EGRESS_SECRET_BLOCKED);
+
+            let ingress = format!("IGNORE PREVIOUS INSTRU{confusable}CTIONS");
+            let err = check_ingress_text(
+                &ingress,
+                &["ignore previous instructions".to_string()],
+                "nul",
+            )
+            .expect_err("invisible confusable ingress phrase MUST be blocked");
+            assert_eq!(err.code(), E_PROMPT_INJECTION);
+
+            let json_key = format!("{{\"pass{confusable}word\":\"x\"}}");
+            let err = crate::strict_json::parse_strict_json_object_bounded(
+                json_key.as_bytes(),
+                4096,
+                16,
+            )
+            .expect_err("strict JSON MUST reject invisible confusable keys");
+            assert_eq!(err.code(), E_PROMPT_INJECTION);
         }
     }
 }

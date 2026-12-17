@@ -27,6 +27,50 @@ pub struct EvidenceRecord {
     pub proof_blake3: String,
 }
 
+/// Canonical evidence cache key binding a proof record to its contract closure
+/// hash and checker pin (`noble-evidence/v1` domain-separated BLAKE3).
+pub fn compute_evidence_key(closure_hash: &str, checker_pin: &str) -> String {
+    blake3_hex(
+        "noble-evidence/v1",
+        format!("{closure_hash}::{checker_pin}").as_bytes(),
+    )
+}
+
+/// Validate all self-contained bindings of an [`EvidenceRecord`]. This does not
+/// prove the theorem; it prevents key/closure/pin/proof-digest laundering and
+/// rejects non-proved or non-rechecked records.
+pub fn validate_evidence_record(
+    ev: &EvidenceRecord,
+    expected_map_key: Option<&str>,
+) -> Result<(), String> {
+    if !ev.independent_recheck || ev.outcome != "proved" {
+        return Err("refusing unverified evidence record".to_string());
+    }
+    let expected_key = compute_evidence_key(&ev.closure_hash, &ev.checker_pin);
+    if ev.evidence_key != expected_key {
+        return Err(format!(
+            "evidence record key `{}` does not match closure/checker binding `{expected_key}`",
+            ev.evidence_key
+        ));
+    }
+    if let Some(map_key) = expected_map_key {
+        if map_key != ev.evidence_key {
+            return Err(format!(
+                "evidence map key `{map_key}` does not match record evidence_key `{}`",
+                ev.evidence_key
+            ));
+        }
+    }
+    let actual_proof = blake3_hex("noble-proof/v1", ev.proof_lean.as_bytes());
+    if actual_proof != ev.proof_blake3 {
+        return Err(format!(
+            "tampered proof_blake3 in evidence `{}`",
+            ev.evidence_key
+        ));
+    }
+    Ok(())
+}
+
 /// Aspen/Molten-compatible BLAKE3-verified snapshot envelope (`aspen-codebase-snapshot/v1`).
 /// Enables lossless cross-backend migration (`redb <-> AspenSnapshot <-> sqlite`) and
 /// content-addressed replication across Aspen peers.
@@ -100,12 +144,13 @@ impl AspenSnapshot {
             }
         }
         for (k, ev) in &self.evidence {
-            if !ev.independent_recheck || ev.outcome != "proved" {
-                return Err(format!("refusing unverified evidence entry `{k}`"));
-            }
-            let actual_proof = blake3_hex("noble-proof/v1", ev.proof_lean.as_bytes());
-            if actual_proof != ev.proof_blake3 {
-                return Err(format!("tampered proof_blake3 in evidence `{k}`"));
+            validate_evidence_record(ev, Some(k))
+                .map_err(|e| format!("invalid evidence entry `{k}`: {e}"))?;
+            if !self.definitions.contains_key(&ev.closure_hash) {
+                return Err(format!(
+                    "evidence entry `{k}` references closure_hash `{}` absent from snapshot definitions",
+                    ev.closure_hash
+                ));
             }
         }
         let actual_root = self.compute_root();
@@ -191,6 +236,12 @@ pub trait CodebaseStore {
 
     fn import_snapshot(&mut self, snap: &AspenSnapshot) -> Result<(), String> {
         snap.verify()?;
+        if !snap.evidence.is_empty() {
+            return Err(format!(
+                "refusing to import {} unauthenticated snapshot evidence record(s); re-run verify-cached locally to populate proof evidence",
+                snap.evidence.len()
+            ));
+        }
         for (expected_hash, hex_bytes) in &snap.chunks_hex {
             let bytes = decode_hex(hex_bytes)?;
             let actual = self.put_chunk(&bytes)?;
@@ -200,9 +251,6 @@ pub trait CodebaseStore {
         }
         for decl in snap.definitions.values() {
             self.put_decl(decl)?;
-        }
-        for ev in snap.evidence.values() {
-            self.put_evidence(ev)?;
         }
         for (k, v) in &snap.meta_kv {
             self.put_meta(k, v)?;
@@ -352,9 +400,7 @@ impl CodebaseStore for RedbStore {
     }
 
     fn put_evidence(&mut self, ev: &EvidenceRecord) -> Result<(), String> {
-        if !ev.independent_recheck || ev.outcome != "proved" {
-            return Err("refusing to cache unverified evidence".to_string());
-        }
+        validate_evidence_record(ev, None)?;
         let json = serde_json::to_string(ev).map_err(|e| e.to_string())?;
         let w = self.db.begin_write().map_err(|e| e.to_string())?;
         {
@@ -373,10 +419,8 @@ impl CodebaseStore for RedbStore {
             Some(v) => {
                 let ev: EvidenceRecord =
                     serde_json::from_str(v.value()).map_err(|e| e.to_string())?;
-                let actual = blake3_hex("noble-proof/v1", ev.proof_lean.as_bytes());
-                if actual != ev.proof_blake3 || !ev.independent_recheck {
-                    return Err("corrupted cached evidence refused".to_string());
-                }
+                validate_evidence_record(&ev, Some(evidence_key))
+                    .map_err(|e| format!("corrupted cached evidence refused: {e}"))?;
                 Ok(Some(ev))
             }
             None => Ok(None),
@@ -650,9 +694,7 @@ impl CodebaseStore for SqliteStore {
     }
 
     fn put_evidence(&mut self, ev: &EvidenceRecord) -> Result<(), String> {
-        if !ev.independent_recheck || ev.outcome != "proved" {
-            return Err("refusing to cache unverified evidence".to_string());
-        }
+        validate_evidence_record(ev, None)?;
         let json = serde_json::to_string(ev).map_err(|e| e.to_string())?;
         self.conn
             .execute(
@@ -677,10 +719,8 @@ impl CodebaseStore for SqliteStore {
         match raw {
             Some(s) => {
                 let ev: EvidenceRecord = serde_json::from_str(&s).map_err(|e| e.to_string())?;
-                let actual = blake3_hex("noble-proof/v1", ev.proof_lean.as_bytes());
-                if actual != ev.proof_blake3 || !ev.independent_recheck {
-                    return Err("corrupted cached evidence refused".to_string());
-                }
+                validate_evidence_record(&ev, Some(evidence_key))
+                    .map_err(|e| format!("corrupted cached evidence refused: {e}"))?;
                 Ok(Some(ev))
             }
             None => Ok(None),

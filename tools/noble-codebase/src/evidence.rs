@@ -4,7 +4,7 @@ use std::process::Command;
 use serde::{Deserialize, Serialize};
 
 use crate::identity::{blake3_hex, parse_contract_file};
-use crate::store::{CodebaseStore, EvidenceRecord};
+use crate::store::{compute_evidence_key, CodebaseStore, EvidenceRecord};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CachedVerifyOutcome {
@@ -20,10 +20,7 @@ pub struct CachedVerifyOutcome {
 }
 
 pub fn evidence_key(closure_hash: &str, checker_pin: &str) -> String {
-    blake3_hex(
-        "noble-evidence/v1",
-        format!("{closure_hash}::{checker_pin}").as_bytes(),
-    )
+    compute_evidence_key(closure_hash, checker_pin)
 }
 
 /// Runs content-addressed proof verification against `store` (`UCB-CACHE-01`).
@@ -47,6 +44,15 @@ pub fn verify_cached(
 
     let key = evidence_key(&decl.closure_hash, checker_pin);
     if let Some(ev) = store.get_evidence(&key)? {
+        if ev.evidence_key != key
+            || ev.closure_hash != decl.closure_hash
+            || ev.checker_pin != checker_pin
+        {
+            return Err(format!(
+                "cached evidence binding mismatch for contract `{}` (key `{key}`)",
+                decl.fq_name()
+            ));
+        }
         return Ok(CachedVerifyOutcome {
             backend: store.backend_name().to_string(),
             contract: decl.fq_name(),

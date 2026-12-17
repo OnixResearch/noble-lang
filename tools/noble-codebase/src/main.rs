@@ -592,6 +592,68 @@ module domain@1 [
     }
 
     #[test]
+    fn ucb_snapshot_import_rejects_unauthenticated_evidence_and_bad_bindings() {
+        use crate::store::EvidenceRecord;
+        let tmp = std::env::temp_dir().join(format!("ucb-test-ev-snap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut redb = RedbStore::open(&tmp.join("code.redb")).unwrap();
+        let decls = parse_module_file(
+            Path::new("math.noble"),
+            "module math@1 [ def double [ dup + ] ]",
+        );
+        for d in &decls {
+            redb.put_decl(d).unwrap();
+        }
+        let decl = decls.first().unwrap();
+        let pin = "lean4.35.0-noble-mc1-v1";
+        let key = crate::store::compute_evidence_key(&decl.closure_hash, pin);
+        let proof_lean = "theorem forged : True := trivial\n".to_string();
+        let ev = EvidenceRecord {
+            evidence_key: key.clone(),
+            closure_hash: decl.closure_hash.clone(),
+            checker_pin: pin.to_string(),
+            outcome: "proved".to_string(),
+            independent_recheck: true,
+            producer: "manual".to_string(),
+            proof_blake3: crate::identity::blake3_hex(
+                "noble-proof/v1",
+                proof_lean.as_bytes(),
+            ),
+            proof_lean,
+        };
+        redb.put_evidence(&ev).unwrap();
+        let snap = redb.export_snapshot().unwrap();
+        assert!(snap.verify().is_ok(), "locally exported snapshot self-consistent");
+
+        // Snapshot import MUST refuse unauthenticated self-asserted evidence.
+        let mut sqlite = SqliteStore::open(&tmp.join("code.sqlite")).unwrap();
+        let err = sqlite.import_snapshot(&snap).unwrap_err();
+        assert!(err.contains("unauthenticated snapshot evidence"), "{err}");
+        assert!(sqlite.get_evidence(&key).unwrap().is_none());
+
+        // Key must bind closure_hash + checker_pin.
+        let mut bad_key = snap.clone();
+        bad_key.evidence.get_mut(&key).unwrap().evidence_key = "0".repeat(64);
+        bad_key.root_blake3 = bad_key.compute_root();
+        assert!(bad_key.verify().is_err());
+
+        // Closure hash must be backed by a definition in the snapshot.
+        let mut bad_defs = snap.clone();
+        bad_defs.definitions.clear();
+        bad_defs.root_blake3 = bad_defs.compute_root();
+        assert!(bad_defs.verify().is_err());
+
+        // put_evidence rejects record whose key does not match its binding.
+        let mut wrong = ev.clone();
+        wrong.closure_hash = "f".repeat(64);
+        assert!(redb.put_evidence(&wrong).is_err());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn ucb_case_06_and_07_mobility_and_one_shot_effects() {
         let tmp = std::env::temp_dir().join(format!("ucb-test-mob-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
