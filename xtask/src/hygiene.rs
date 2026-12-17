@@ -12,7 +12,7 @@ use crate::util::{git_ls_files, repo_root, run_capture, run_status, walk_files};
 use crate::zero_posix::{is_executable_file, resolve_freestanding_clang};
 
 const AGENTS_MD_MAX_BYTES: u64 = 22_000;
-const PCC_PROD_LOC_CEILING: usize = 16_463;
+const PCC_PROD_LOC_CEILING: usize = 16_396;
 const MJS_CEILING: usize = 28;
 
 const GATE1_ALLOW_PATHS: &[&str] = &[
@@ -78,11 +78,15 @@ const GATE1_ALLOW_PATHS: &[&str] = &[
 
 const GATE2_CRATE_ROOTS: &[&str] = &[
     "crates/noble-pcc/src/lib.rs",
+    "crates/noble-pcc/src/main.rs",
     "crates/noble-witness-check/src/lib.rs",
     "crates/noble-witness-check/src/main.rs",
     "crates/noble-ssa-ast/src/lib.rs",
     "crates/noble-ssa/src/lib.rs",
     "crates/noble-lower/src/lib.rs",
+    "crates/noble-lower/src/main.rs",
+    "crates/noble-isa-lap/src/lib.rs",
+    "crates/noble-verify-core/src/lib.rs",
     "crates/noble-pcc-elf-core/src/lib.rs",
     "crates/noble-pcc-core/src/lib.rs",
     "crates/noble-embed/src/lib.rs",
@@ -485,6 +489,13 @@ const EXACT_WITNESS_PREFIXES: &[&str] = &[
     "BoundaryAuditLedger",
     "OfflineBoundaryAuditReport",
     "PreflightReport",
+    "CertifiedNativeRefineReceipt",
+    "DesugaredRefinementSpec",
+    "RefinementUpgradeCertificate",
+    "RefinementSubtypeEdge",
+    "LocalVcCheckReceipt",
+    "AdmissionCapability",
+    "ConsumerAuthorityToken",
 ];
 
 fn is_forbidden_witness_type(ident: &str) -> bool {

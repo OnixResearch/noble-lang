@@ -1055,6 +1055,75 @@ fn attr_tokens_contain_path_redirection(attr_stream: TokenStream) -> Option<Span
     None
 }
 
+fn is_allowed_cfg_attr_payload(is_crate_root_inner: bool, seg: &[TokenTree]) -> bool {
+    let Some(first) = seg.first() else {
+        return false;
+    };
+    if seg.len() == 1 && is_ident_named(first, "verus_verify") {
+        return true;
+    }
+    if seg.len() == 2
+        && is_ident_named(first, "verus_spec")
+        && is_group_delim(&seg[1], Delimiter::Parenthesis)
+    {
+        return true;
+    }
+    if is_crate_root_inner && seg.len() == 2 && is_ident_named(first, "feature") {
+        if let TokenTree::Group(g) = &seg[1] {
+            if g.delimiter() == Delimiter::Parenthesis {
+                let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                if inner.len() == 1 && is_ident_named(&inner[0], "proc_macro_hygiene") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Strictly allowlist `#[cfg_attr(...)]` inside verified TCB crates:
+/// ONLY `verus_spec(...)` and `verus_verify` under exact `verus_keep_ghost`, plus
+/// `#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]` on crate roots.
+/// Rejects `cfg`, `cfg_attr`, `path`, `allow`, `expect`, and any other payload or predicate.
+fn validate_cfg_attr_args(
+    is_crate_root_inner: bool,
+    args_stream: TokenStream,
+    fallback_span: Span,
+) -> Result<(), (Span, String)> {
+    let segs = split_top_level_commas(args_stream);
+    if segs.len() < 2 {
+        return Err((
+            fallback_span,
+            "forbidden malformed `#[cfg_attr(...)]` without predicate and payload".to_string(),
+        ));
+    }
+    let pred_seg = &segs[0];
+    let pred_span = pred_seg
+        .first()
+        .map_or(fallback_span, TokenTree::span);
+    if !(pred_seg.len() == 1 && is_ident_named(&pred_seg[0], "verus_keep_ghost")) {
+        return Err((
+            pred_span,
+            "forbidden `#[cfg_attr(...)]` predicate outside `#[cfg(test)]`: only exact `verus_keep_ghost` is allowlisted".to_string(),
+        ));
+    }
+    for payload in &segs[1..] {
+        if !is_allowed_cfg_attr_payload(is_crate_root_inner, payload) {
+            let pay_span = payload.first().map_or(fallback_span, TokenTree::span);
+            let head = payload
+                .first()
+                .map_or_else(|| "<empty>".to_string(), ToString::to_string);
+            return Err((
+                pay_span,
+                format!(
+                    "forbidden `#[cfg_attr(verus_keep_ghost, {head}...)]` payload: only `verus_spec(...)` and `verus_verify` (plus `#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]` on crate roots) are allowlisted"
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn scan_macro_tokens_for_cfg_and_path(
     file: &str,
     stream: TokenStream,
@@ -1105,24 +1174,33 @@ fn scan_macro_tokens_for_cfg_and_path(
                                         }
                                     }
                                 } else if is_ident_named(&inner[0], "cfg_attr") {
-                                    if let Some(TokenTree::Group(args_g)) = inner.get(1) {
-                                        if args_g.delimiter() == Delimiter::Parenthesis {
-                                            let segs = split_top_level_commas(args_g.stream());
-                                            if let Some(pred_seg) = segs.first() {
-                                                let mut pred_ts = TokenStream::new();
-                                                pred_ts.extend(pred_seg.iter().cloned());
-                                                if let Some(sp) =
-                                                    cfg_tokens_can_bypass_verus(pred_ts)
-                                                {
-                                                    let (line, column) = span_line_col(sp);
-                                                    cfg_findings.push(CfgBypassFinding {
-                                                        file: file.to_string(),
-                                                        line,
-                                                        column,
-                                                        detail: "forbidden Verus-bypassing `#[cfg_attr(...)]` predicate inside macro outside `#[cfg(test)]`".to_string(),
-                                                    });
-                                                }
+                                    let attr_span = inner[0].span();
+                                    match inner.get(1) {
+                                        Some(TokenTree::Group(args_g))
+                                            if args_g.delimiter() == Delimiter::Parenthesis =>
+                                        {
+                                            if let Err((sp, detail)) = validate_cfg_attr_args(
+                                                false,
+                                                args_g.stream(),
+                                                attr_span,
+                                            ) {
+                                                let (line, column) = span_line_col(sp);
+                                                cfg_findings.push(CfgBypassFinding {
+                                                    file: file.to_string(),
+                                                    line,
+                                                    column,
+                                                    detail,
+                                                });
                                             }
+                                        }
+                                        _ => {
+                                            let (line, column) = span_line_col(attr_span);
+                                            cfg_findings.push(CfgBypassFinding {
+                                                file: file.to_string(),
+                                                line,
+                                                column,
+                                                detail: "forbidden malformed `#[cfg_attr]` inside macro".to_string(),
+                                            });
                                         }
                                     }
                                 }
@@ -1310,20 +1388,37 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
                 }
             }
         } else if attr.path().is_ident("cfg_attr") {
-            if let Meta::List(list) = &attr.meta {
-                let segs = split_top_level_commas(list.tokens.clone());
-                if let Some(pred_seg) = segs.first() {
-                    let mut pred_ts = TokenStream::new();
-                    pred_ts.extend(pred_seg.iter().cloned());
-                    if let Some(sp) = cfg_tokens_can_bypass_verus(pred_ts) {
+            let is_crate_root_inner = self.mod_depth == 0
+                && matches!(attr.style, syn::AttrStyle::Inner(_))
+                && (self.is_core_lib_rs
+                    || self.file == "crates/noble-pcc-core/src/lib.rs"
+                    || self.file == "crates/noble-pcc-elf-core/src/lib.rs");
+            let attr_span = attr.pound_token.span;
+            match &attr.meta {
+                Meta::List(list) => {
+                    if let Err((sp, detail)) = validate_cfg_attr_args(
+                        is_crate_root_inner,
+                        list.tokens.clone(),
+                        attr_span,
+                    ) {
                         let (line, column) = span_line_col(sp);
                         self.findings.push(CfgBypassFinding {
                             file: self.file.to_string(),
                             line,
                             column,
-                            detail: "forbidden Verus-bypassing `#[cfg_attr(...)]` predicate outside `#[cfg(test)]`".to_string(),
+                            detail,
                         });
                     }
+                }
+                Meta::Path(_) | Meta::NameValue(_) => {
+                    let (line, column) = span_line_col(attr_span);
+                    self.findings.push(CfgBypassFinding {
+                        file: self.file.to_string(),
+                        line,
+                        column,
+                        detail: "forbidden malformed `#[cfg_attr]` attribute outside `#[cfg(test)]`"
+                            .to_string(),
+                    });
                 }
             }
         }
@@ -4138,5 +4233,110 @@ mod tests {
             "strict_pin_tokens=true must fail closed on unparseable/truncated pin: {:?}",
             findings
         );
+    }
+
+    #[test]
+    fn pass3_p0_rejects_cfg_attr_verus_bypass_payloads_fail_closed() {
+        let evil_all_cfg = r#"
+            #[cfg_attr(all(), cfg(not(verus_keep_ghost)))]
+            pub fn backdoor_all_cfg() -> u32 { 1 }
+        "#;
+        let rep1 = audit_single_source_hygiene(
+            "crates/noble-pcc-elf-core/src/evil1.rs",
+            evil_all_cfg,
+            false,
+        )
+        .expect("parses");
+        assert!(
+            !rep1.cfg_bypass_findings.is_empty(),
+            "MUST reject #[cfg_attr(all(), cfg(not(verus_keep_ghost)))] fail-closed"
+        );
+
+        let evil_ghost_cfg_any = r#"
+            #[cfg_attr(verus_keep_ghost, cfg(any()))]
+            pub fn backdoor_ghost_cfg_any() -> u32 { 2 }
+        "#;
+        let rep2 = audit_single_source_hygiene(
+            "crates/noble-pcc-elf-core/src/evil2.rs",
+            evil_ghost_cfg_any,
+            false,
+        )
+        .expect("parses");
+        assert!(
+            !rep2.cfg_bypass_findings.is_empty(),
+            "MUST reject #[cfg_attr(verus_keep_ghost, cfg(any()))] fail-closed"
+        );
+
+        let evil_multi_and_nested = format!(
+            "{}\n{}\n{}\n{}\n{}\n",
+            "#[cfg_attr(verus_keep_ghost, verus_verify, cfg(any()))] pub fn a() {}",
+            "#[cfg_attr(verus_keep_ghost, cfg_attr(all(), verus_verify))] pub fn b() {}",
+            "#[cfg_attr(verus_keep_ghost, path = \"evil.rs\")] mod c;",
+            concat!("#", "[cfg_attr(verus_keep_ghost, allow(dead_code))] pub fn d() {}"),
+            concat!("#", "[cfg_attr(verus_keep_ghost, expect(unused))] pub fn e() {}"),
+        );
+        let rep3 = audit_single_source_hygiene(
+            "crates/noble-pcc-elf-core/src/evil3.rs",
+            &evil_multi_and_nested,
+            false,
+        )
+        .expect("parses");
+        assert_eq!(
+            rep3.cfg_bypass_findings.len(),
+            5,
+            "every forbidden cfg_attr payload must be rejected: {:?}",
+            rep3.cfg_bypass_findings
+        );
+
+        let evil_macro_cfg_attr = r#"
+            #[cfg(verus_keep_ghost)]
+            verus! {
+                #[cfg_attr(all(), cfg(not(verus_keep_ghost)))]
+                pub fn hidden_in_macro() -> u32 { 9 }
+                #[cfg_attr(verus_keep_ghost, cfg(any()))]
+                pub fn hidden_in_macro2() -> u32 { 10 }
+            }
+        "#;
+        let rep4 = audit_single_source_hygiene(
+            "crates/noble-pcc-elf-core/src/evil4.rs",
+            evil_macro_cfg_attr,
+            false,
+        )
+        .expect("parses");
+        assert_eq!(
+            rep4.cfg_bypass_findings.len(),
+            2,
+            "macro-nested cfg_attr bypasses must be rejected: {:?}",
+            rep4.cfg_bypass_findings
+        );
+
+        // Positive controls: allowlisted verus_verify, verus_spec, and crate-root inner feature(proc_macro_hygiene).
+        let ok_root = r#"
+            #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
+            #[cfg_attr(verus_keep_ghost, verus_verify)]
+            pub const X: u32 = 1;
+            #[cfg_attr(verus_keep_ghost, verus_spec(res => ensures res == X))]
+            pub fn get_x() -> u32 { X }
+        "#;
+        let rep_ok = audit_single_source_hygiene(
+            "crates/noble-pcc-elf-core/src/lib.rs",
+            ok_root,
+            false,
+        )
+        .expect("parses");
+        assert!(
+            rep_ok.cfg_bypass_findings.is_empty(),
+            "allowlisted crate-root cfg_attr must pass: {:?}",
+            rep_ok.cfg_bypass_findings
+        );
+
+        // Non-crate-root `#![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]` MUST be rejected.
+        let rep_non_root = audit_single_source_hygiene(
+            "crates/noble-pcc-elf-core/src/other.rs",
+            ok_root,
+            false,
+        )
+        .expect("parses");
+        assert_eq!(rep_non_root.cfg_bypass_findings.len(), 1);
     }
 }

@@ -167,6 +167,57 @@ proof fn lemma_count_true_prefix_eq(a: Seq<bool>, b: Seq<bool>, n: int)
     }
 }
 
+/// Pure spec sum of `arr[0..n]` for tracking cumulative `else if` chain depth.
+pub open spec fn spec_sum_usize(arr: Seq<usize>, n: int) -> nat
+    decreases (if n > 0 { n as nat } else { 0nat }),
+{
+    if n <= 0 {
+        0nat
+    } else {
+        spec_sum_usize(arr, n - 1) + (arr[n - 1] as nat)
+    }
+}
+
+proof fn lemma_sum_usize_prefix_eq(a: Seq<usize>, b: Seq<usize>, n: int)
+    requires
+        0 <= n <= a.len(),
+        n <= b.len(),
+        forall|k: int| 0 <= k < n ==> a[k] == b[k],
+    ensures
+        spec_sum_usize(a, n) == spec_sum_usize(b, n),
+    decreases n,
+{
+    if n > 0 {
+        lemma_sum_usize_prefix_eq(a, b, n - 1);
+    }
+}
+
+proof fn lemma_sum_usize_update_at(arr: Seq<usize>, idx: int, n: int, val: usize)
+    requires
+        0 <= idx < n,
+        n <= arr.len(),
+    ensures
+        spec_sum_usize(arr.update(idx, val), n) + (arr[idx] as nat)
+            == spec_sum_usize(arr, n) + (val as nat),
+    decreases n - idx,
+{
+    if idx == n - 1 {
+        lemma_sum_usize_prefix_eq(arr.update(idx, val), arr, idx);
+    } else {
+        lemma_sum_usize_update_at(arr, idx, n - 1, val);
+    }
+}
+
+proof fn lemma_sum_usize_push(arr: Seq<usize>, n: int, val: usize)
+    requires
+        0 <= n < arr.len(),
+    ensures
+        spec_sum_usize(arr.update(n, val), n) == spec_sum_usize(arr, n),
+        spec_sum_usize(arr.update(n, val), n + 1) == spec_sum_usize(arr, n) + (val as nat),
+{
+    lemma_sum_usize_prefix_eq(arr.update(n, val), arr, n);
+}
+
 } // verus!
 
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
@@ -660,9 +711,13 @@ fn slice_starts_with(bytes: &[u8], lo: usize, hi: usize, pat: &[u8]) -> bool {
 }
 
 /// Classify a trimmed non-empty `.nssa` line slice `bytes[lo..hi]` into a structural [`NssaLineKind`].
-#[cfg_attr(verus_keep_ghost, verus_spec(
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
     requires
         lo < hi && hi <= bytes@.len(),
+    ensures
+        bytes@[lo as int] == 0x40u8 ==> res == NssaLineKind::Directive,
+        (bytes@[lo as int] == 0x7du8 && lo + 1 == hi) ==> res == NssaLineKind::CloseBrace,
+        (res == NssaLineKind::ElseOpen || res == NssaLineKind::ElseIfOpen) ==> bytes@[lo as int] == 0x7du8,
 ))]
 pub fn classify_nssa_line(bytes: &[u8], lo: usize, hi: usize) -> NssaLineKind {
     if bytes[lo] == 0x40u8 {
@@ -677,11 +732,16 @@ pub fn classify_nssa_line(bytes: &[u8], lo: usize, hi: usize) -> NssaLineKind {
             return NssaLineKind::CloseBrace;
         }
         if slice_starts_with(bytes, after_lo, after_hi, &[0x65u8, 0x6cu8, 0x73u8, 0x65u8]) {
+            let has_ws_after_else = after_lo + 4 < after_hi && is_ascii_ws(bytes[after_lo + 4]);
             let (rest_lo, rest_hi) = trim_ascii_bounds(bytes, after_lo + 4, after_hi);
             if rest_lo < rest_hi && bytes[rest_lo] == 0x7bu8 && rest_lo + 1 == rest_hi {
                 return NssaLineKind::ElseOpen;
             }
-            if slice_starts_with(bytes, rest_lo, rest_hi, &[0x69u8, 0x66u8, 0x20u8]) {
+            if has_ws_after_else
+                && slice_starts_with(bytes, rest_lo, rest_hi, &[0x69u8, 0x66u8, 0x20u8])
+                && rest_hi > rest_lo
+                && bytes[rest_hi - 1] == 0x7bu8
+            {
                 return NssaLineKind::ElseIfOpen;
             }
         }
@@ -706,28 +766,43 @@ pub fn classify_nssa_line(bytes: &[u8], lo: usize, hi: usize) -> NssaLineKind {
 ///
 /// Proves:
 /// 1. Size cap `<= NSSA_PARSER_MAX_SOURCE_BYTES` and full RFC 3629 UTF-8 validity,
-/// 2. Control-flow nesting depth strictly `<= NSSA_PARSER_MAX_NESTING` (`64`),
-/// 3. Whole-input exhaustion (`TrailingSource` on any non-comment line after top-level `}`),
+/// 2. Cumulative control-flow nesting depth (including `else if` chains) strictly
+///    `<= NSSA_PARSER_MAX_NESTING` (`64`),
+/// 3. Whole-input exhaustion (`TrailingSource` on any trailing tokens after `}` at top-level
+///    OR nested depth, and any non-comment line after top-level `}`),
 /// 4. Terminal top-level `ret` (`RetNotAtTopLevel`, `UnreachableAfterRet`, `MissingTopLevelRet`),
 /// 5. `break_if` loop containment (`BreakOutsideLoop`).
 ///
-/// Returns the exact count of non-empty code lines verified.
+/// Returns the exact count of non-empty code lines verified (`>= 3`: header, `ret`, `}`).
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
+        bytes@.len() > NSSA_PARSER_MAX_SOURCE_BYTES
+            ==> res == Err::<usize, NssaParserCoreError>(NssaParserCoreError::SourceTooLarge),
+        bytes@.len() == 0
+            ==> res == Err::<usize, NssaParserCoreError>(NssaParserCoreError::UnclosedBlock),
         match res {
-            Ok(line_count) => bytes@.len() <= NSSA_PARSER_MAX_SOURCE_BYTES && line_count >= 2,
+            Ok(line_count) => bytes@.len() > 0
+                && bytes@.len() <= NSSA_PARSER_MAX_SOURCE_BYTES
+                && line_count >= 3,
             Err(_) => true,
         }
 ))]
 pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserCoreError> {
+    if bytes.len() == 0 {
+        return Err(NssaParserCoreError::UnclosedBlock);
+    }
     validate_nssa_source_envelope(bytes, NSSA_PARSER_MAX_SOURCE_BYTES)?;
 
-    // Track whether each open block at depth d (0..nesting) is a `for` loop (1) or `if`/`else` (0).
+    // Track whether each open block at depth d (0..nesting) is a `for` loop, whether an `if`
+    // block has already entered its terminal `else` arm, and extra depth from `else if` chains.
     let mut block_is_loop = [false; NSSA_PARSER_MAX_NESTING];
+    let mut block_has_else = [false; NSSA_PARSER_MAX_NESTING];
+    let mut chain_extra = [0usize; NSSA_PARSER_MAX_NESTING];
     let mut in_fn: bool = false;
     let mut fn_closed: bool = false;
     let mut top_has_ret: bool = false;
     let mut nesting: usize = 0;
+    let mut total_depth: usize = 0;
     let mut loop_depth: usize = 0;
     let mut code_lines: usize = 0;
 
@@ -736,12 +811,15 @@ pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserC
         invariant
             bytes@.len() <= NSSA_PARSER_MAX_SOURCE_BYTES,
             0 <= pos <= bytes@.len(),
-            nesting <= NSSA_PARSER_MAX_NESTING,
+            code_lines <= pos,
+            nesting <= total_depth,
+            total_depth <= NSSA_PARSER_MAX_NESTING,
+            total_depth as nat == (nesting as nat) + spec_sum_usize(chain_extra@, nesting as int),
             loop_depth as nat == spec_count_true(block_is_loop@, nesting as int),
             loop_depth <= nesting,
             in_fn ==> code_lines >= 1,
             top_has_ret ==> (in_fn && code_lines >= 2),
-            fn_closed ==> (in_fn && top_has_ret && code_lines >= 2),
+            fn_closed ==> (in_fn && top_has_ret && code_lines >= 3),
         decreases bytes@.len() - pos,
     ))]
     while pos < bytes.len() {
@@ -769,9 +847,7 @@ pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserC
         if fn_closed {
             return Err(NssaParserCoreError::TrailingSource);
         }
-        if code_lines < usize::MAX {
-            code_lines = code_lines + 1;
-        }
+        code_lines = code_lines + 1;
         let kind = classify_nssa_line(bytes, lo, hi);
         if !in_fn {
             match kind {
@@ -784,18 +860,20 @@ pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserC
         } else {
             match kind {
                 NssaLineKind::CloseBrace => {
+                    // Reject trailing tokens after `}` at BOTH top-level AND nested depths!
+                    let (after_lo, after_hi) = trim_ascii_bounds(bytes, lo + 1, hi);
+                    if after_lo < after_hi {
+                        return Err(NssaParserCoreError::TrailingSource);
+                    }
                     if nesting == 0 {
-                        // Top-level `}` MUST NOT have trailing tokens on the same line.
-                        let (after_lo, after_hi) = trim_ascii_bounds(bytes, lo + 1, hi);
-                        if after_lo < after_hi {
-                            return Err(NssaParserCoreError::TrailingSource);
-                        }
                         if !top_has_ret {
                             return Err(NssaParserCoreError::MissingTopLevelRet);
                         }
                         fn_closed = true;
                     } else {
                         nesting = nesting - 1;
+                        let extra = chain_extra[nesting];
+                        total_depth = total_depth - 1 - extra;
                         if block_is_loop[nesting] {
                             loop_depth = loop_depth - 1;
                         }
@@ -806,48 +884,64 @@ pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserC
                     }
                 }
                 NssaLineKind::ElseOpen => {
-                    if nesting == 0 || block_is_loop[nesting - 1] {
+                    if nesting == 0 || block_is_loop[nesting - 1] || block_has_else[nesting - 1] {
                         return Err(NssaParserCoreError::UnmatchedCloseBrace);
                     }
+                    block_has_else[nesting - 1] = true;
                 }
                 NssaLineKind::ElseIfOpen => {
-                    if nesting == 0 || block_is_loop[nesting - 1] {
+                    if nesting == 0 || block_is_loop[nesting - 1] || block_has_else[nesting - 1] {
                         return Err(NssaParserCoreError::UnmatchedCloseBrace);
                     }
-                    // `else if` nests one additional `if` level in the recursive parser,
-                    // bounded by the same cap.
-                    if nesting >= NSSA_PARSER_MAX_NESTING {
+                    // Each `else if` adds one recursive `parse_if_stmt` frame; enforce cumulative cap!
+                    if total_depth >= NSSA_PARSER_MAX_NESTING {
                         return Err(NssaParserCoreError::NestingDepthExceeded);
                     }
+                    let top = nesting - 1;
+                    let next_extra = chain_extra[top] + 1;
+                    #[cfg(verus_keep_ghost)]
+                    proof! {
+                        lemma_sum_usize_update_at(chain_extra@, top as int, nesting as int, next_extra);
+                    }
+                    chain_extra[top] = next_extra;
+                    total_depth = total_depth + 1;
                 }
                 NssaLineKind::IfOpen => {
                     if nesting == 0 && top_has_ret {
                         return Err(NssaParserCoreError::UnreachableAfterRet);
                     }
-                    if nesting >= NSSA_PARSER_MAX_NESTING {
+                    if total_depth >= NSSA_PARSER_MAX_NESTING {
                         return Err(NssaParserCoreError::NestingDepthExceeded);
                     }
                     #[cfg(verus_keep_ghost)]
                     proof! {
                         lemma_count_true_update_at_end(block_is_loop@, nesting as int, false);
+                        lemma_sum_usize_push(chain_extra@, nesting as int, 0usize);
                     }
                     block_is_loop[nesting] = false;
+                    block_has_else[nesting] = false;
+                    chain_extra[nesting] = 0;
                     nesting = nesting + 1;
+                    total_depth = total_depth + 1;
                 }
                 NssaLineKind::ForOpen => {
                     if nesting == 0 && top_has_ret {
                         return Err(NssaParserCoreError::UnreachableAfterRet);
                     }
-                    if nesting >= NSSA_PARSER_MAX_NESTING {
+                    if total_depth >= NSSA_PARSER_MAX_NESTING {
                         return Err(NssaParserCoreError::NestingDepthExceeded);
                     }
                     #[cfg(verus_keep_ghost)]
                     proof! {
                         lemma_count_true_update_at_end(block_is_loop@, nesting as int, true);
+                        lemma_sum_usize_push(chain_extra@, nesting as int, 0usize);
                     }
                     block_is_loop[nesting] = true;
+                    block_has_else[nesting] = false;
+                    chain_extra[nesting] = 0;
                     nesting = nesting + 1;
                     loop_depth = loop_depth + 1;
+                    total_depth = total_depth + 1;
                 }
                 NssaLineKind::RetStmt => {
                     if nesting != 0 {
@@ -879,4 +973,60 @@ pub fn validate_nssa_source_structure(bytes: &[u8]) -> Result<usize, NssaParserC
         return Err(NssaParserCoreError::UnclosedBlock);
     }
     Ok(code_lines)
+}
+
+#[cfg(all(test, not(verus_keep_ghost)))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass3_p1_nssa_rejects_deep_else_if_chain_and_nested_trailing_tokens() {
+        // 1. 65-branch else-if chain (1 `if` + 64 `else if`s => depth 65 > 64) MUST FAIL with NestingDepthExceeded.
+        let mut buf = [0u8; 4096];
+        let mut p = 0usize;
+        let push_slice = |buf: &mut [u8], p: &mut usize, s: &[u8]| {
+            let mut i = 0;
+            while i < s.len() {
+                buf[*p] = s[i];
+                *p += 1;
+                i += 1;
+            }
+        };
+        push_slice(&mut buf, &mut p, b"fn chain(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n");
+        let mut k = 0usize;
+        while k < 64 {
+            push_slice(&mut buf, &mut p, b"  } else if %a {\n    %x = const 2\n");
+            k += 1;
+        }
+        push_slice(&mut buf, &mut p, b"  }\n  ret %a\n}\n");
+        assert_eq!(
+            validate_nssa_source_structure(&buf[..p]),
+            Err(NssaParserCoreError::NestingDepthExceeded)
+        );
+
+        // 2. 64-branch else-if chain (1 `if` + 63 `else if`s => depth 64 <= 64) MUST PASS.
+        let mut p64 = 0usize;
+        push_slice(&mut buf, &mut p64, b"fn chain64(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n");
+        let mut j = 0usize;
+        while j < 63 {
+            push_slice(&mut buf, &mut p64, b"  } else if %a {\n    %x = const 2\n");
+            j += 1;
+        }
+        push_slice(&mut buf, &mut p64, b"  }\n  ret %a\n}\n");
+        assert!(validate_nssa_source_structure(&buf[..p64]).is_ok());
+
+        // 3. Nested trailing tokens after `}` MUST FAIL with TrailingSource!
+        let nested_trailing = b"fn f(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n  } trailing_junk\n  ret %a\n}\n";
+        assert_eq!(
+            validate_nssa_source_structure(nested_trailing),
+            Err(NssaParserCoreError::TrailingSource)
+        );
+
+        // 4. Duplicate `} else {` after `} else {` MUST FAIL!
+        let dup_else = b"fn f(%a: i64) -> i64 {\n  if %a {\n    %x = const 1\n  } else {\n    %x = const 2\n  } else {\n    %x = const 3\n  }\n  ret %a\n}\n";
+        assert_eq!(
+            validate_nssa_source_structure(dup_else),
+            Err(NssaParserCoreError::UnmatchedCloseBrace)
+        );
+    }
 }
