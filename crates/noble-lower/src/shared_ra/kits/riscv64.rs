@@ -1538,6 +1538,10 @@ fn emit_rv64_inst(
                 AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
             }
         }
+        MirInst::UnaryOp { op, dst: _, src: _ } => Err(SharedRaError::UnsupportedOp {
+            op: "UnaryOp",
+            detail: format!("RV64 leaf kit does not lower unary op {op:?}"),
+        }),
         MirInst::BinOp { op, dst, lhs, rhs } => {
             let dloc = loc_of(*dst);
             if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
@@ -1669,6 +1673,12 @@ fn emit_rv64_inst(
                     rs1: SCRATCH_A,
                     rs2: SCRATCH_B,
                 }),
+                MirBinOp::Udiv | MirBinOp::Urem | MirBinOp::Rol => {
+                    return Err(SharedRaError::UnsupportedOp {
+                        op: "BinOp(Udiv/Urem/Rol)",
+                        detail: format!("RV64 leaf kit requires superopt/x86 SIMD kit for {op:?}"),
+                    });
+                }
                 MirBinOp::Eq => {
                     asm.push(Rv64Inst::Xor {
                         rd: SCRATCH_A,

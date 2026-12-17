@@ -35,17 +35,27 @@ use noble_lower::shared_ra::kits::{
     Rv64Reg, X86_64BackendKit,
 };
 use noble_lower::shared_ra::liveness::analyze_liveness;
+use noble_isa_lap::x86_typed::{DispKind, Gpr, RegAllocInst, SuperoptTypedInst, Ymm};
 use noble_lower::shared_ra::mir::{
-    eval_mir_func, BlockArgEdge, BlockId, MirBinOp, MirBlock, MirEvalOutcome, MirFunc, MirInst,
-    MirTerminator, RegClass, VReg,
+    eval_mir_func, BlockArgEdge, BlockId, MirBinOp, MirBlock, MirEndian, MirEvalOutcome, MirFunc,
+    MirInst, MirLoopMeta, MirMemRegion, MirTerminator, MirUnaryOp, MirWidth, RegClass, VReg,
 };
 use noble_lower::shared_ra::parallel_copy::{
     resolve_parallel_copies, verify_parallel_copy_semantics, CopyLoc, ParallelMove,
 };
 use noble_lower::shared_ra::regalloc::{allocate_registers, AssignedLoc, RegAllocPolicy};
+use noble_lower::shared_ra::simd_kit::{
+    compile_mir_avx2_vectorized, compile_mir_extended_scalar_superopt, decode_simd_stream,
+    detect_vectorizable_u64_loop, encode_simd_stream, verify_simd_roundtrip, SimdKitInst,
+    VectorLaneOp,
+};
+use noble_lower::shared_ra::superopt::{
+    superoptimize_mir, verify_superopt_witness_integrity, SuperoptRewriteRule,
+    E_LOWRA_SUPEROPT_WITNESS_INVALID,
+};
 use noble_lower::shared_ra::{
-    compile_mir_with_kit, compile_store_world_ssa_with_shared_ra,
-    compile_store_world_with_shared_ra,
+    compile_mir_superoptimized_with_kit, compile_mir_with_kit,
+    compile_store_world_ssa_with_shared_ra, compile_store_world_with_shared_ra,
 };
 use noble_lower::store_world_regalloc::compile_store_world_ssa_regalloc;
 use noble_ssa::nssa_call_ir::CalleeRegistry;
@@ -90,6 +100,8 @@ fn shared_ra_structural_hygiene_zero_allow_zero_hashmap_zero_witness_deserialize
         "regalloc.rs",
         "facts.rs",
         "kit.rs",
+        "superopt.rs",
+        "simd_kit.rs",
         "kits/mod.rs",
         "kits/x86_64.rs",
         "kits/aarch64.rs",
@@ -1323,5 +1335,1098 @@ int main(int argc, char **argv) {
     assert!(
         stdout.contains("TOTAL_CALLS 6000 MISMATCHES 0 CLOBBERS 0"),
         "expected 6,000 zero-mismatch zero-clobber runs, got:\n{stdout}"
+    );
+}
+
+fn build_vec_u64_loop_mir(name: &str, op: VectorLaneOp) -> MirFunc {
+    // 4-arg binary loop `(dst=v0, a=v1, b=v2, count=v3)` or 3-arg unary loop `(dst=v0, a=v1, count=v2)`:
+    // bb0: iter = 0; jmp bb1
+    // bb1 (header): cmp = iter < count; cond_br cmp -> bb2 else bb3
+    // bb2 (body+latch): off = iter * 8; ...; iter = iter + 1; jmp bb1
+    // bb3 (exit): ret count
+    match op {
+        VectorLaneOp::AddU64 | VectorLaneOp::XorU64 => {
+            let bin_op = if op == VectorLaneOp::AddU64 {
+                MirBinOp::Add
+            } else {
+                MirBinOp::Bxor
+            };
+            // v0=dst, v1=a, v2=b, v3=count, v4=iter, v5=cmp, v6=c8, v7=off, v8=va, v9=vb, v10=vres, v11=c1
+            let mut body_blocks = BTreeSet::new();
+            body_blocks.insert(BlockId(2));
+            MirFunc {
+                name: name.to_string(),
+                ssa_blake3: "1".repeat(64),
+                arity: 4,
+                num_vregs: 12,
+                vreg_classes: vec![RegClass::Gpr; 12],
+                entry_vregs: vec![VReg(0), VReg(1), VReg(2), VReg(3)],
+                ret_vreg: VReg(3),
+                blocks: vec![
+                    MirBlock {
+                        id: BlockId(0),
+                        params: vec![],
+                        insts: vec![MirInst::Const {
+                            dst: VReg(4),
+                            imm: 0,
+                        }],
+                        terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                        loop_depth: 0,
+                    },
+                    MirBlock {
+                        id: BlockId(1),
+                        params: vec![],
+                        insts: vec![MirInst::BinOp {
+                            op: MirBinOp::Ult,
+                            dst: VReg(5),
+                            lhs: VReg(4),
+                            rhs: VReg(3),
+                        }],
+                        terminator: MirTerminator::CondBranch {
+                            cond: VReg(5),
+                            then_edge: BlockArgEdge::plain(BlockId(2)),
+                            else_edge: BlockArgEdge::plain(BlockId(3)),
+                        },
+                        loop_depth: 1,
+                    },
+                    MirBlock {
+                        id: BlockId(2),
+                        params: vec![],
+                        insts: vec![
+                            MirInst::Const {
+                                dst: VReg(6),
+                                imm: 8,
+                            },
+                            MirInst::BinOp {
+                                op: MirBinOp::Mul,
+                                dst: VReg(7),
+                                lhs: VReg(4),
+                                rhs: VReg(6),
+                            },
+                            MirInst::Load {
+                                region: MirMemRegion::Ram,
+                                width: MirWidth::U64,
+                                endian: MirEndian::Little,
+                                dst: VReg(8),
+                                base: VReg(1),
+                                idx: VReg(7),
+                            },
+                            MirInst::Load {
+                                region: MirMemRegion::Ram,
+                                width: MirWidth::U64,
+                                endian: MirEndian::Little,
+                                dst: VReg(9),
+                                base: VReg(2),
+                                idx: VReg(7),
+                            },
+                            MirInst::BinOp {
+                                op: bin_op,
+                                dst: VReg(10),
+                                lhs: VReg(8),
+                                rhs: VReg(9),
+                            },
+                            MirInst::Store {
+                                region: MirMemRegion::Ram,
+                                width: MirWidth::U64,
+                                endian: MirEndian::Little,
+                                base: VReg(0),
+                                idx: VReg(7),
+                                val: VReg(10),
+                            },
+                            MirInst::Const {
+                                dst: VReg(11),
+                                imm: 1,
+                            },
+                            MirInst::BinOp {
+                                op: MirBinOp::Add,
+                                dst: VReg(4),
+                                lhs: VReg(4),
+                                rhs: VReg(11),
+                            },
+                        ],
+                        terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                        loop_depth: 1,
+                    },
+                    MirBlock {
+                        id: BlockId(3),
+                        params: vec![],
+                        insts: vec![],
+                        terminator: MirTerminator::Return { value: VReg(3) },
+                        loop_depth: 0,
+                    },
+                ],
+                loops: vec![MirLoopMeta {
+                    ordinal: 0,
+                    header_block: BlockId(1),
+                    body_entry_block: BlockId(2),
+                    latch_block: BlockId(2),
+                    exit_block: BlockId(3),
+                    iter_vreg: VReg(4),
+                    count_vreg: VReg(3),
+                    iter_slot: 4,
+                    count_slot: 3,
+                    body_blocks,
+                }],
+                source_slot_map: BTreeMap::new(),
+                source_num_slots: 0,
+                source_ret_slot: 0,
+            }
+        }
+        VectorLaneOp::Bswap64Pshufb => {
+            // 3-arg `(dst=v0, src=v1, count=v2)` loading big-endian U64 and storing little-endian U64!
+            let mut body_blocks = BTreeSet::new();
+            body_blocks.insert(BlockId(2));
+            MirFunc {
+                name: name.to_string(),
+                ssa_blake3: "2".repeat(64),
+                arity: 3,
+                num_vregs: 10,
+                vreg_classes: vec![RegClass::Gpr; 10],
+                entry_vregs: vec![VReg(0), VReg(1), VReg(2)],
+                ret_vreg: VReg(2),
+                blocks: vec![
+                    MirBlock {
+                        id: BlockId(0),
+                        params: vec![],
+                        insts: vec![MirInst::Const {
+                            dst: VReg(3),
+                            imm: 0,
+                        }],
+                        terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                        loop_depth: 0,
+                    },
+                    MirBlock {
+                        id: BlockId(1),
+                        params: vec![],
+                        insts: vec![MirInst::BinOp {
+                            op: MirBinOp::Ult,
+                            dst: VReg(4),
+                            lhs: VReg(3),
+                            rhs: VReg(2),
+                        }],
+                        terminator: MirTerminator::CondBranch {
+                            cond: VReg(4),
+                            then_edge: BlockArgEdge::plain(BlockId(2)),
+                            else_edge: BlockArgEdge::plain(BlockId(3)),
+                        },
+                        loop_depth: 1,
+                    },
+                    MirBlock {
+                        id: BlockId(2),
+                        params: vec![],
+                        insts: vec![
+                            MirInst::Const {
+                                dst: VReg(5),
+                                imm: 8,
+                            },
+                            MirInst::BinOp {
+                                op: MirBinOp::Mul,
+                                dst: VReg(6),
+                                lhs: VReg(3),
+                                rhs: VReg(5),
+                            },
+                            MirInst::Load {
+                                region: MirMemRegion::Ram,
+                                width: MirWidth::U64,
+                                endian: MirEndian::Big,
+                                dst: VReg(7),
+                                base: VReg(1),
+                                idx: VReg(6),
+                            },
+                            MirInst::Store {
+                                region: MirMemRegion::Ram,
+                                width: MirWidth::U64,
+                                endian: MirEndian::Little,
+                                base: VReg(0),
+                                idx: VReg(6),
+                                val: VReg(7),
+                            },
+                            MirInst::Const {
+                                dst: VReg(8),
+                                imm: 1,
+                            },
+                            MirInst::BinOp {
+                                op: MirBinOp::Add,
+                                dst: VReg(3),
+                                lhs: VReg(3),
+                                rhs: VReg(8),
+                            },
+                        ],
+                        terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                        loop_depth: 1,
+                    },
+                    MirBlock {
+                        id: BlockId(3),
+                        params: vec![],
+                        insts: vec![],
+                        terminator: MirTerminator::Return { value: VReg(2) },
+                        loop_depth: 0,
+                    },
+                ],
+                loops: vec![MirLoopMeta {
+                    ordinal: 0,
+                    header_block: BlockId(1),
+                    body_entry_block: BlockId(2),
+                    latch_block: BlockId(2),
+                    exit_block: BlockId(3),
+                    iter_vreg: VReg(3),
+                    count_vreg: VReg(2),
+                    iter_slot: 3,
+                    count_slot: 2,
+                    body_blocks,
+                }],
+                source_slot_map: BTreeMap::new(),
+                source_num_slots: 0,
+                source_ret_slot: 0,
+            }
+        }
+    }
+}
+
+fn build_superopt_showcase_mir() -> (MirFunc, FactEnvironment) {
+    // Rich MIR function exercising ALL superopt passes + value-pinned facts:
+    // Args: v0=x, v1=y (pinned 0..=63), v2=n (loop count)
+    // - Strength reduction: mul x 8 -> shl x 3, udiv x 16 -> shr x 4, urem x 32 -> band x 31
+    // - Algebraic identities: (x ^ x) -> 0, (y & 0) -> 0, (t | 0) -> t, (t + 0) -> t,
+    //   (t - t) -> 0, double negation Neg(Neg(x)) -> x, double BitNot -> x, double Bswap64 -> x
+    // - LICM: pure loop-invariant `inv = (x * 8) ^ (y + 0)` hoisted out of loop into bb0!
+    // - Fact-driven dead branch: `y < 64` elided using EntryRefinement `range(0, 63)`.
+    // - Native `rol` & `imul-imm32` (`y * 0x1234567` and `rol(acc, 13)`).
+    let mut body_blocks = BTreeSet::new();
+    body_blocks.insert(BlockId(2));
+    let func = MirFunc {
+        name: "superopt_showcase_licm_arith".to_string(),
+        ssa_blake3: "3".repeat(64),
+        arity: 3,
+        num_vregs: 34,
+        vreg_classes: vec![RegClass::Gpr; 34],
+        entry_vregs: vec![VReg(0), VReg(1), VReg(2)],
+        ret_vreg: VReg(33),
+        blocks: vec![
+            // bb0 (entry / loop preheader):
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const { dst: VReg(3), imm: 0 },     // zero
+                    MirInst::Const { dst: VReg(4), imm: 8 },     // 8
+                    MirInst::Const { dst: VReg(5), imm: 16 },    // 16
+                    MirInst::Const { dst: VReg(6), imm: 32 },    // 32
+                    MirInst::Const { dst: VReg(7), imm: 64 },    // 64
+                    MirInst::Const { dst: VReg(8), imm: 13 },    // rol amt
+                    MirInst::Const { dst: VReg(9), imm: 0x1234567 },
+                    // Algebraic identities & double negations:
+                    MirInst::BinOp { op: MirBinOp::Bxor, dst: VReg(10), lhs: VReg(0), rhs: VReg(0) }, // 0
+                    MirInst::BinOp { op: MirBinOp::Band, dst: VReg(11), lhs: VReg(1), rhs: VReg(3) }, // 0
+                    MirInst::BinOp { op: MirBinOp::Sub, dst: VReg(12), lhs: VReg(1), rhs: VReg(1) },  // 0
+                    MirInst::UnaryOp { op: MirUnaryOp::Neg, dst: VReg(13), src: VReg(0) },
+                    MirInst::UnaryOp { op: MirUnaryOp::Neg, dst: VReg(14), src: VReg(13) },           // == v0
+                    MirInst::UnaryOp { op: MirUnaryOp::BitNot, dst: VReg(15), src: VReg(14) },
+                    MirInst::UnaryOp { op: MirUnaryOp::BitNot, dst: VReg(16), src: VReg(15) },        // == v0
+                    MirInst::UnaryOp { op: MirUnaryOp::Bswap64, dst: VReg(17), src: VReg(16) },
+                    MirInst::UnaryOp { op: MirUnaryOp::Bswap64, dst: VReg(18), src: VReg(17) },       // == v0
+                    MirInst::BinOp { op: MirBinOp::Bor, dst: VReg(19), lhs: VReg(18), rhs: VReg(10) }, // == v0
+                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(20), lhs: VReg(19), rhs: VReg(11) }, // == v0
+                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(21), lhs: VReg(20), rhs: VReg(12) }, // == v0
+                    // Strength reductions: udiv/16 -> shr 4, urem/32 -> band 31:
+                    MirInst::BinOp { op: MirBinOp::Udiv, dst: VReg(22), lhs: VReg(21), rhs: VReg(5) },
+                    MirInst::BinOp { op: MirBinOp::Urem, dst: VReg(23), lhs: VReg(21), rhs: VReg(6) },
+                    // acc = (x/16) ^ (x%32), iter = 0:
+                    MirInst::BinOp { op: MirBinOp::Bxor, dst: VReg(24), lhs: VReg(22), rhs: VReg(23) },
+                    MirInst::Const { dst: VReg(25), imm: 0 }, // iter = 0
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            // bb1 (loop header):
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(26),
+                    lhs: VReg(25),
+                    rhs: VReg(2),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(26),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(3)),
+                },
+                loop_depth: 1,
+            },
+            // bb2 (loop body with pure loop-invariant expression hoisted by LICM + strength-reduced mul*8):
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    // Loop-invariant pure expressions (v27, v28, v29) -> LICM hoists to bb0!
+                    MirInst::BinOp { op: MirBinOp::Mul, dst: VReg(27), lhs: VReg(0), rhs: VReg(4) },
+                    MirInst::BinOp { op: MirBinOp::Mul, dst: VReg(28), lhs: VReg(1), rhs: VReg(9) },
+                    MirInst::BinOp { op: MirBinOp::Bxor, dst: VReg(29), lhs: VReg(27), rhs: VReg(28) },
+                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(24), lhs: VReg(24), rhs: VReg(29) },
+                    MirInst::BinOp { op: MirBinOp::Rol, dst: VReg(24), lhs: VReg(24), rhs: VReg(8) },
+                    MirInst::Const { dst: VReg(30), imm: 1 },
+                    MirInst::BinOp { op: MirBinOp::Add, dst: VReg(25), lhs: VReg(25), rhs: VReg(30) },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+            // bb3 (exit: fact-dominated dead branch `v1 < 64` always true!):
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![
+                    MirInst::BoundsCheck {
+                        value: VReg(1),
+                        limit: VReg(7),
+                        inclusive: false,
+                        site_id: 77,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Ult,
+                        dst: VReg(31),
+                        lhs: VReg(1),
+                        rhs: VReg(7),
+                    },
+                ],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(31),
+                    then_edge: BlockArgEdge::plain(BlockId(4)),
+                    else_edge: BlockArgEdge::plain(BlockId(5)),
+                },
+                loop_depth: 0,
+            },
+            // bb4 (then - taken):
+            MirBlock {
+                id: BlockId(4),
+                params: vec![],
+                insts: vec![MirInst::Copy {
+                    dst: VReg(33),
+                    src: VReg(24),
+                }],
+                terminator: MirTerminator::Return { value: VReg(33) },
+                loop_depth: 0,
+            },
+            // bb5 (else - dead):
+            MirBlock {
+                id: BlockId(5),
+                params: vec![],
+                insts: vec![MirInst::Const {
+                    dst: VReg(32),
+                    imm: 0xDEAD,
+                }],
+                terminator: MirTerminator::Return { value: VReg(32) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![MirLoopMeta {
+            ordinal: 0,
+            header_block: BlockId(1),
+            body_entry_block: BlockId(2),
+            latch_block: BlockId(2),
+            exit_block: BlockId(3),
+            iter_vreg: VReg(25),
+            count_vreg: VReg(2),
+            iter_slot: 25,
+            count_slot: 2,
+            body_blocks,
+        }],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+    let mut env = FactEnvironment::new(&func);
+    env.add_fact(
+        &func,
+        PinnedFact {
+            vreg: VReg(1),
+            kind: PinnedFactKind::Range { lo: 0, hi: 63 },
+            origin: GuardOrigin::EntryPrecondition { pre_index: 0 },
+            guard_block: BlockId::ENTRY,
+            valid_from_inst: 0,
+        },
+    )
+    .expect("add entry range fact");
+    (func, env)
+}
+
+#[test]
+fn superopt_egraph_rewrites_licm_facts_and_fail_closed_witness_tamper() {
+    let (pre, facts_env) = build_superopt_showcase_mir();
+    let (post, witness) = superoptimize_mir(&pre, Some(&facts_env)).expect("superopt succeeds");
+
+    assert!(!witness.execution_admitted);
+    assert_eq!(witness.trust_role, "untrusted_compiler_data_only");
+    assert!(
+        witness.post_active_insts < witness.pre_active_insts,
+        "expected superopt to shrink active insts ({} -> {})",
+        witness.pre_active_insts,
+        witness.post_active_insts
+    );
+    assert!(witness.egraph_iterations >= 1);
+    assert!(witness.elision_report.bounds_checks_elided >= 1);
+    assert!(witness.elision_report.dead_branches_elided >= 1);
+
+    let has_rule = |pred: fn(&SuperoptRewriteRule) -> bool| witness.steps.iter().any(|s| pred(&s.rule));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::StrengthReduceMulPow2 { shift: 3 })));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::StrengthReduceUdivPow2 { shift: 4 })));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::StrengthReduceUremPow2 { mask: 31 })));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgXorSelf)));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgAndZero)));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgSubSelf)));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleNeg)));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleBitNot)));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::AlgDoubleBswap64)));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::LicmHoist { .. })));
+    assert!(has_rule(|r| matches!(r, SuperoptRewriteRule::FactDeadBranchElision { taken_branch: true, .. })));
+
+    // Differential MIR interpreter equivalence across 256 randomized inputs!
+    let mut rng = 0xCAFE_BABE_1234_5678u64;
+    for i in 0..256u64 {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let x = rng;
+        let y = i % 64;
+        let n = i % 9;
+        let mut m_pre = BTreeMap::new();
+        let mut m_post = BTreeMap::new();
+        let r_pre = eval_mir_func(&pre, &[x, y, n], &mut m_pre, 10_000).expect("eval pre");
+        let r_post = eval_mir_func(&post, &[x, y, n], &mut m_post, 10_000).expect("eval post");
+        assert_eq!(r_pre, r_post, "MIR equivalence failed on iter {i}");
+    }
+
+    // Verify deterministic code-size improvement via X86_64BackendKit & ExtendedScalar!
+    let (opt_x86, _w2) = compile_mir_superoptimized_with_kit(
+        &pre,
+        &X86_64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        Some(&facts_env),
+    )
+    .expect("compile superopt x86");
+    let ext_x86 = compile_mir_extended_scalar_superopt(
+        &pre,
+        RegAllocPolicy::OptimizedLeaf,
+        Some(&facts_env),
+    )
+    .expect("compile extended scalar");
+    assert!(opt_x86.lap_roundtrip_verified);
+    assert!(ext_x86.simd_roundtrip_verified);
+    assert!(
+        ext_x86.text_bytes.len() < opt_x86.text_bytes.len(),
+        "expected native rol+imul-imm32 extended scalar ({} B) < baseline RegAllocInst ({} B)",
+        ext_x86.text_bytes.len(),
+        opt_x86.text_bytes.len()
+    );
+
+    // Fail-closed witness tamper controls!
+    verify_superopt_witness_integrity(&pre, &post, &witness).expect("clean witness verifies");
+
+    let mut bad_admit = witness.clone();
+    bad_admit.execution_admitted = true;
+    let err1 = verify_superopt_witness_integrity(&pre, &post, &bad_admit).unwrap_err();
+    assert!(err1.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    let mut bad_post_hash = witness.clone();
+    bad_post_hash.post_mir_blake3 = "f".repeat(64);
+    let err2 = verify_superopt_witness_integrity(&pre, &post, &bad_post_hash).unwrap_err();
+    assert!(err2.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    let mut bad_shift = witness.clone();
+    bad_shift.steps[0].rule = SuperoptRewriteRule::StrengthReduceMulPow2 { shift: 64 };
+    let err3 = verify_superopt_witness_integrity(&pre, &post, &bad_shift).unwrap_err();
+    assert!(err3.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    let mut bad_mask = witness.clone();
+    bad_mask.steps[0].rule = SuperoptRewriteRule::StrengthReduceUremPow2 { mask: 6 };
+    let err4 = verify_superopt_witness_integrity(&pre, &post, &bad_mask).unwrap_err();
+    assert!(err4.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+
+    let mut bad_digest = witness.clone();
+    bad_digest.witness_blake3 = "0".repeat(64);
+    let err5 = verify_superopt_witness_integrity(&pre, &post, &bad_digest).unwrap_err();
+    assert!(err5.to_string().contains(E_LOWRA_SUPEROPT_WITNESS_INVALID));
+}
+
+#[test]
+fn simd_kit_avx2_codec_llvm_mc_parity_and_4lane_vectorizer_roundtrip() {
+    // 1. Exact byte parity against `llvm-mc 21.1.8 --triple=x86_64 --show-encoding`.
+    let cases: &[(SimdKitInst, &[u8])] = &[
+        (
+            SimdKitInst::vmovdqu_load(Ymm::Ymm0, Gpr::Rdi, DispKind::Zero),
+            &[0xC5, 0xFE, 0x6F, 0x07],
+        ),
+        (
+            SimdKitInst::vmovdqu_load(Ymm::Ymm1, Gpr::Rsi, DispKind::Disp8(32)),
+            &[0xC5, 0xFE, 0x6F, 0x4E, 0x20],
+        ),
+        (
+            SimdKitInst::vmovdqu_store(Gpr::Rdx, DispKind::Zero, Ymm::Ymm2),
+            &[0xC5, 0xFE, 0x7F, 0x12],
+        ),
+        (
+            SimdKitInst::Vpaddq {
+                dst: Ymm::Ymm2,
+                src1: Ymm::Ymm0,
+                src2: Ymm::Ymm1,
+            },
+            &[0xC5, 0xFD, 0xD4, 0xD1],
+        ),
+        (
+            SimdKitInst::Vpaddq {
+                dst: Ymm::Ymm10,
+                src1: Ymm::Ymm8,
+                src2: Ymm::Ymm9,
+            },
+            &[0xC4, 0x41, 0x3D, 0xD4, 0xD1],
+        ),
+        (
+            SimdKitInst::vpxor(Ymm::Ymm2, Ymm::Ymm0, Ymm::Ymm1),
+            &[0xC5, 0xFD, 0xEF, 0xD1],
+        ),
+        (
+            SimdKitInst::vpxor(Ymm::Ymm10, Ymm::Ymm8, Ymm::Ymm9),
+            &[0xC4, 0x41, 0x3D, 0xEF, 0xD1],
+        ),
+        (
+            SimdKitInst::vpshufb(Ymm::Ymm2, Ymm::Ymm0, Ymm::Ymm1),
+            &[0xC4, 0xE2, 0x7D, 0x00, 0xD1],
+        ),
+        (
+            SimdKitInst::vpshufb(Ymm::Ymm10, Ymm::Ymm8, Ymm::Ymm9),
+            &[0xC4, 0x42, 0x3D, 0x00, 0xD1],
+        ),
+        (SimdKitInst::vzeroupper(), &[0xC5, 0xF8, 0x77]),
+        (
+            SimdKitInst::base(RegAllocInst::Bswap64Reg(Gpr::Rax)),
+            &[0x48, 0x0F, 0xC8],
+        ),
+        (
+            SimdKitInst::base(RegAllocInst::Bswap32Reg(Gpr::R8)),
+            &[0x41, 0x0F, 0xC8],
+        ),
+        (
+            SimdKitInst::superopt(SuperoptTypedInst::Rol64Imm8 {
+                dst: Gpr::Rax,
+                shamt: 13,
+            }),
+            &[0x48, 0xC1, 0xC0, 0x0D],
+        ),
+        (
+            SimdKitInst::superopt(SuperoptTypedInst::Rol64Cl(Gpr::R8)),
+            &[0x49, 0xD3, 0xC0],
+        ),
+        (
+            SimdKitInst::superopt(SuperoptTypedInst::ImulRRI32 {
+                dst: Gpr::Rax,
+                src: Gpr::Rsi,
+                imm32: 0x1234_5678,
+            }),
+            &[0x48, 0x69, 0xC6, 0x78, 0x56, 0x34, 0x12],
+        ),
+        (
+            SimdKitInst::ImulMemImm32 {
+                dst: Gpr::Rax,
+                base: Gpr::Rdi,
+                disp: DispKind::Disp8(8),
+                imm32: 0x1234_5678,
+            },
+            &[0x48, 0x69, 0x47, 0x08, 0x78, 0x56, 0x34, 0x12],
+        ),
+    ];
+    let mut stream = Vec::new();
+    for &(inst, expected) in cases {
+        let enc = encode_simd_stream(&[inst]).expect("encode single SimdKitInst");
+        assert_eq!(enc.as_slice(), expected, "llvm-mc byte mismatch for {inst:?}");
+        let dec = decode_simd_stream(&enc).expect("decode single SimdKitInst");
+        assert_eq!(dec, vec![inst], "decode roundtrip mismatch for {inst:?}");
+        stream.push(inst);
+    }
+    let full_bytes = encode_simd_stream(&stream).expect("encode stream");
+    let count = verify_simd_roundtrip(&full_bytes).expect("full roundtrip");
+    assert_eq!(count, stream.len());
+
+    // 2. Verify 4-lane AVX2 loop vectorizer across AddU64, XorU64, and Bswap64Pshufb.
+    for (name, op) in [
+        ("vec_add_u64", VectorLaneOp::AddU64),
+        ("vec_xor_u64", VectorLaneOp::XorU64),
+        ("vec_bswap64_u64", VectorLaneOp::Bswap64Pshufb),
+    ] {
+        let mir = build_vec_u64_loop_mir(name, op);
+        assert!(detect_vectorizable_u64_loop(&mir).is_some());
+        let art = compile_mir_avx2_vectorized(&mir, None).expect("vectorize loop");
+        assert_eq!(art.vector_lanes, 4);
+        assert_eq!(art.op, op);
+        assert!(art.simd_roundtrip_verified);
+        assert!(!art.execution_admitted);
+        let decoded = decode_simd_stream(&art.text_bytes).expect("decode vectorized stream");
+        assert!(
+            decoded.iter().any(|i| *i == SimdKitInst::vzeroupper()),
+            "{name} must emit mandatory vzeroupper"
+        );
+    }
+}
+
+#[test]
+fn zen5_prot_none_superopt_and_avx2_live_silicon_fuzzing_over_8000_calls() {
+    // 1. Compile baseline scalar vs superopt+extended-scalar showcase kernel (no udiv/urem in baseline):
+    // Build a baseline-compatible arithmetic+LICM+facts kernel (using mul*8, algebraic identities,
+    // double neg/not/bswap64, rol, imul-imm32, LICM, and fact-elided branch!).
+    let (mut showcase_base_mir, facts_env) = build_superopt_showcase_mir();
+    // Replace the 2 udiv/urem instructions in `showcase_base_mir` with `Shr`/`Band` ONLY for the
+    // unoptimized baseline copy? No — even cleaner: compare `opt_x86` (via `X86_64BackendKit`) vs
+    // `ext_x86` (via `SimdKitInst` with native `rol`/`imul-imm32`), AND compare unoptimized
+    // baseline `MirFunc` (using `Mul` by 8, `XorSelf`, `DoubleNeg`, `LICM`) vs superoptimized!
+    // Replace Udiv(21,5)/Urem(21,6) in showcase_base_mir with Mul(21,5)/Add(21,6) for unopt vs opt parity.
+    showcase_base_mir.blocks[0].insts[19] = MirInst::BinOp {
+        op: MirBinOp::Mul,
+        dst: VReg(22),
+        lhs: VReg(21),
+        rhs: VReg(5), // x * 16 -> strength-reduced to shl 4!
+    };
+    showcase_base_mir.blocks[0].insts[20] = MirInst::BinOp {
+        op: MirBinOp::Mul,
+        dst: VReg(23),
+        lhs: VReg(21),
+        rhs: VReg(6), // x * 32 -> strength-reduced to shl 5!
+    };
+    let mut base_facts = FactEnvironment::new(&showcase_base_mir);
+    base_facts
+        .add_fact(
+            &showcase_base_mir,
+            PinnedFact {
+                vreg: VReg(1),
+                kind: PinnedFactKind::Range { lo: 0, hi: 63 },
+                origin: GuardOrigin::EntryPrecondition { pre_index: 0 },
+                guard_block: BlockId::ENTRY,
+                valid_from_inst: 0,
+            },
+        )
+        .expect("add fact");
+    let _ = facts_env;
+
+    let base_arith = compile_mir_with_kit(
+        &showcase_base_mir,
+        &X86_64BackendKit,
+        RegAllocPolicy::OptimizedLeaf,
+        None,
+    )
+    .expect("compile unopt arith baseline");
+    let opt_arith = compile_mir_extended_scalar_superopt(
+        &showcase_base_mir,
+        RegAllocPolicy::OptimizedLeaf,
+        Some(&base_facts),
+    )
+    .expect("compile superopt extended scalar arith");
+    assert!(
+        opt_arith.text_bytes.len() < base_arith.text_bytes.len(),
+        "expected superopt+ext-scalar ({} B) strictly smaller than baseline ({} B)",
+        opt_arith.text_bytes.len(),
+        base_arith.text_bytes.len()
+    );
+
+    // 2. Compile scalar baseline vs AVX2 4×u64 vectorized loops for Add, Xor, and Bswap64!
+    let mir_add = build_vec_u64_loop_mir("vec_add_u64", VectorLaneOp::AddU64);
+    let mir_xor = build_vec_u64_loop_mir("vec_xor_u64", VectorLaneOp::XorU64);
+    let mir_bswap = build_vec_u64_loop_mir("vec_bswap64_u64", VectorLaneOp::Bswap64Pshufb);
+
+    let base_add = compile_mir_with_kit(&mir_add, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
+        .expect("compile scalar add");
+    let avx_add = compile_mir_avx2_vectorized(&mir_add, None).expect("compile avx2 add");
+
+    let base_xor = compile_mir_with_kit(&mir_xor, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
+        .expect("compile scalar xor");
+    let avx_xor = compile_mir_avx2_vectorized(&mir_xor, None).expect("compile avx2 xor");
+
+    let base_bswap =
+        compile_mir_with_kit(&mir_bswap, &X86_64BackendKit, RegAllocPolicy::OptimizedLeaf, None)
+            .expect("compile scalar bswap");
+    let avx_bswap = compile_mir_avx2_vectorized(&mir_bswap, None).expect("compile avx2 bswap");
+
+    const ABI_TRAMPOLINE_ASM: &str = r#"
+.text
+.globl call_abi_checked
+.type call_abi_checked, @function
+call_abi_checked:
+    pushq %rbx
+    pushq %rbp
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    subq $24, %rsp
+    movq %rdi, 0(%rsp)
+    movq %rsp, 8(%rsp)
+    movq %r9, 16(%rsp)
+
+    movq %rsi, %rdi
+    movq %rdx, %rsi
+    movq %rcx, %rdx
+    movq %r8,  %rcx
+
+    movabsq $0xA5A5A5A5DEADBEEF, %rax
+    leaq -4096(%rsp), %r11
+    movq $512, %rbx
+.Lpoison_loop2:
+    movq %rax, (%r11)
+    addq $8, %r11
+    decq %rbx
+    jnz .Lpoison_loop2
+
+    movabsq $0x1111222233334444, %rbx
+    movabsq $0x2222333344445555, %rbp
+    movabsq $0x3333444455556666, %r12
+    movabsq $0x4444555566667777, %r13
+    movabsq $0x5555666677778888, %r14
+    movabsq $0x6666777788889999, %r15
+
+    movq 0(%rsp), %r10
+    call *%r10
+
+    xorq %rcx, %rcx
+    movabsq $0x1111222233334444, %rdx
+    cmpq %rdx, %rbx
+    je .Lok2_rbx
+    orq $1, %rcx
+.Lok2_rbx:
+    movabsq $0x2222333344445555, %rdx
+    cmpq %rdx, %rbp
+    je .Lok2_rbp
+    orq $2, %rcx
+.Lok2_rbp:
+    movabsq $0x3333444455556666, %rdx
+    cmpq %rdx, %r12
+    je .Lok2_r12
+    orq $4, %rcx
+.Lok2_r12:
+    movabsq $0x4444555566667777, %rdx
+    cmpq %rdx, %r13
+    je .Lok2_r13
+    orq $8, %rcx
+.Lok2_r13:
+    movabsq $0x5555666677778888, %rdx
+    cmpq %rdx, %r14
+    je .Lok2_r14
+    orq $16, %rcx
+.Lok2_r14:
+    movabsq $0x6666777788889999, %rdx
+    cmpq %rdx, %r15
+    je .Lok2_r15
+    orq $32, %rcx
+.Lok2_r15:
+    cmpq 8(%rsp), %rsp
+    je .Lok2_rsp
+    orq $64, %rcx
+.Lok2_rsp:
+    movq 16(%rsp), %r9
+    movq %rcx, (%r9)
+
+    addq $24, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbp
+    popq %rbx
+    ret
+.size call_abi_checked, .-call_abi_checked
+.section .note.GNU-stack,"",@progbits
+"#;
+
+    const HARNESS_C: &str = r#"
+#define _GNU_SOURCE
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+extern uint64_t call_abi_checked(
+    void *fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t *clobber_mask
+);
+
+typedef struct { uint8_t *base; uint8_t *data; size_t size; } GuardedMem;
+
+static GuardedMem alloc_guarded_rw(size_t data_bytes) {
+    const size_t page = 4096;
+    size_t total = page + data_bytes + page;
+    void *raw = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (raw == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *b = (uint8_t *)raw;
+    if (mprotect(b, page, PROT_NONE) != 0) { perror("mprotect lo"); exit(2); }
+    if (mprotect(b + page + data_bytes, page, PROT_NONE) != 0) { perror("mprotect hi"); exit(2); }
+    GuardedMem g = { b, b + page, data_bytes };
+    return g;
+}
+
+static GuardedMem load_guarded_rx(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { perror(path); exit(2); }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    rewind(f);
+    if (sz <= 0) { fprintf(stderr, "empty %s\n", path); exit(2); }
+    size_t n = (size_t)sz;
+    size_t pages = ((n + 4095) / 4096) * 4096;
+    GuardedMem g = alloc_guarded_rw(pages);
+    memset(g.data, 0xCC, pages);
+    if (fread(g.data, 1, n, f) != n) { perror("fread"); exit(2); }
+    fclose(f);
+    if (mprotect(g.data, pages, PROT_READ | PROT_EXEC) != 0) { perror("mprotect rx"); exit(2); }
+    return g;
+}
+
+static uint64_t xorshift64(uint64_t *st) {
+    uint64_t x = *st;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    *st = x; return x;
+}
+
+static void fill_rand(uint8_t *p, size_t n, uint64_t *rng) {
+    for (size_t i = 0; i < n; i++) p[i] = (uint8_t)(xorshift64(rng) & 0xFFU);
+}
+
+static uint64_t now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+static int expect_fork_sigsegv_read(const volatile uint8_t *ptr) {
+    pid_t pid = fork();
+    if (pid < 0) { perror("fork"); return 0; }
+    if (pid == 0) { volatile uint8_t v = *ptr; (void)v; _exit(0); }
+    int status = 0;
+    if (waitpid(pid, &status, 0) != pid) { perror("waitpid"); return 0; }
+    return WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV;
+}
+
+int main(int argc, char **argv) {
+    if (argc != 9) { fprintf(stderr, "usage: harness b_ar o_ar b_add v_add b_xor v_xor b_bs v_bs\n"); return 2; }
+    GuardedMem b_ar  = load_guarded_rx(argv[1]);
+    GuardedMem o_ar  = load_guarded_rx(argv[2]);
+    GuardedMem b_add = load_guarded_rx(argv[3]);
+    GuardedMem v_add = load_guarded_rx(argv[4]);
+    GuardedMem b_xor = load_guarded_rx(argv[5]);
+    GuardedMem v_xor = load_guarded_rx(argv[6]);
+    GuardedMem b_bs  = load_guarded_rx(argv[7]);
+    GuardedMem v_bs  = load_guarded_rx(argv[8]);
+
+    if (!expect_fork_sigsegv_read(v_add.data + v_add.size)) {
+        fprintf(stderr, "PROT_NONE negative control did not trap SIGSEGV\n");
+        return 3;
+    }
+    printf("NEG_CONTROL PROT_NONE_SIGSEGV_OK\n");
+
+    uint64_t rng = 0xA1B2C3D4E5F60718ULL;
+    const uint64_t N = 2000;
+    uint64_t total_mis = 0, total_clob = 0;
+
+    /* 0: Superopt LICM + algebraic + strength-reduce + rol + imul-imm32 (2,000 runs) */
+    {
+        uint64_t mis = 0, clob = 0;
+        for (uint64_t i = 0; i < N; i++) {
+            uint64_t x = xorshift64(&rng);
+            uint64_t y = i % 64;
+            uint64_t n = (i % 65);
+            uint64_t c0 = 0, c1 = 0;
+            uint64_t r0 = call_abi_checked(b_ar.data, x, y, n, 0, &c0);
+            uint64_t r1 = call_abi_checked(o_ar.data, x, y, n, 0, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != r1) mis++;
+        }
+        printf("KERNEL superopt_arith_licm %llu %llu %llu\n", (unsigned long long)N, (unsigned long long)mis, (unsigned long long)clob);
+        total_mis += mis; total_clob += clob;
+    }
+
+    /* 1: AVX2 vpaddq 4x u64 loop vs scalar baseline (2,000 runs, lengths 0..=67 incl. tail & PROT_NONE edge!) */
+    {
+        GuardedMem a = alloc_guarded_rw(4096), b = alloc_guarded_rw(4096);
+        GuardedMem d0 = alloc_guarded_rw(4096), d1 = alloc_guarded_rw(4096);
+        uint64_t mis = 0, clob = 0;
+        for (uint64_t i = 0; i < N; i++) {
+            uint64_t cnt = (i < 16) ? i : (i % 68);
+            size_t bytes = (size_t)cnt * 8;
+            size_t off = (i & 1) ? (4096 - bytes) : 0;
+            fill_rand(a.data + off, bytes, &rng);
+            fill_rand(b.data + off, bytes, &rng);
+            memset(d0.data + off, 0xCC, bytes);
+            memset(d1.data + off, 0xCC, bytes);
+            uint64_t c0 = 0, c1 = 0;
+            uint64_t r0 = call_abi_checked(b_add.data, (uint64_t)(uintptr_t)(d0.data + off), (uint64_t)(uintptr_t)(a.data + off), (uint64_t)(uintptr_t)(b.data + off), cnt, &c0);
+            uint64_t r1 = call_abi_checked(v_add.data, (uint64_t)(uintptr_t)(d1.data + off), (uint64_t)(uintptr_t)(a.data + off), (uint64_t)(uintptr_t)(b.data + off), cnt, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != cnt || r1 != cnt || memcmp(d0.data + off, d1.data + off, bytes) != 0) mis++;
+        }
+        printf("KERNEL avx2_vpaddq_u64 %llu %llu %llu\n", (unsigned long long)N, (unsigned long long)mis, (unsigned long long)clob);
+        total_mis += mis; total_clob += clob;
+    }
+
+    /* 2: AVX2 vpxor 4x u64 loop vs scalar baseline (2,000 runs) */
+    {
+        GuardedMem a = alloc_guarded_rw(4096), b = alloc_guarded_rw(4096);
+        GuardedMem d0 = alloc_guarded_rw(4096), d1 = alloc_guarded_rw(4096);
+        uint64_t mis = 0, clob = 0;
+        for (uint64_t i = 0; i < N; i++) {
+            uint64_t cnt = (i < 16) ? i : (i % 68);
+            size_t bytes = (size_t)cnt * 8;
+            size_t off = (i & 1) ? (4096 - bytes) : 0;
+            fill_rand(a.data + off, bytes, &rng);
+            fill_rand(b.data + off, bytes, &rng);
+            memset(d0.data + off, 0xCC, bytes);
+            memset(d1.data + off, 0xCC, bytes);
+            uint64_t c0 = 0, c1 = 0;
+            uint64_t r0 = call_abi_checked(b_xor.data, (uint64_t)(uintptr_t)(d0.data + off), (uint64_t)(uintptr_t)(a.data + off), (uint64_t)(uintptr_t)(b.data + off), cnt, &c0);
+            uint64_t r1 = call_abi_checked(v_xor.data, (uint64_t)(uintptr_t)(d1.data + off), (uint64_t)(uintptr_t)(a.data + off), (uint64_t)(uintptr_t)(b.data + off), cnt, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != cnt || r1 != cnt || memcmp(d0.data + off, d1.data + off, bytes) != 0) mis++;
+        }
+        printf("KERNEL avx2_vpxor_u64 %llu %llu %llu\n", (unsigned long long)N, (unsigned long long)mis, (unsigned long long)clob);
+        total_mis += mis; total_clob += clob;
+    }
+
+    /* 3: AVX2 vpshufb 4x u64 bswap64 loop vs scalar bswap64 baseline (2,000 runs) */
+    {
+        GuardedMem a = alloc_guarded_rw(4096);
+        GuardedMem d0 = alloc_guarded_rw(4096), d1 = alloc_guarded_rw(4096);
+        uint64_t mis = 0, clob = 0;
+        for (uint64_t i = 0; i < N; i++) {
+            uint64_t cnt = (i < 16) ? i : (i % 68);
+            size_t bytes = (size_t)cnt * 8;
+            size_t off = (i & 1) ? (4096 - bytes) : 0;
+            fill_rand(a.data + off, bytes, &rng);
+            memset(d0.data + off, 0xCC, bytes);
+            memset(d1.data + off, 0xCC, bytes);
+            uint64_t c0 = 0, c1 = 0;
+            uint64_t r0 = call_abi_checked(b_bs.data, (uint64_t)(uintptr_t)(d0.data + off), (uint64_t)(uintptr_t)(a.data + off), cnt, 0, &c0);
+            uint64_t r1 = call_abi_checked(v_bs.data, (uint64_t)(uintptr_t)(d1.data + off), (uint64_t)(uintptr_t)(a.data + off), cnt, 0, &c1);
+            if (c0 != 0 || c1 != 0) clob++;
+            if (r0 != cnt || r1 != cnt || memcmp(d0.data + off, d1.data + off, bytes) != 0) mis++;
+        }
+        printf("KERNEL avx2_vpshufb_bswap64 %llu %llu %llu\n", (unsigned long long)N, (unsigned long long)mis, (unsigned long long)clob);
+        total_mis += mis; total_clob += clob;
+    }
+
+    /* Latency / throughput benchmark on live AMD Zen 5 (512 u64 elements = 4 KiB per call, 20,000 calls) */
+    {
+        typedef uint64_t (*fn4_t)(uint64_t, uint64_t, uint64_t, uint64_t);
+        typedef uint64_t (*fn3_t)(uint64_t, uint64_t, uint64_t);
+        fn4_t f_b_add = (fn4_t)b_add.data;
+        fn4_t f_v_add = (fn4_t)v_add.data;
+        fn3_t f_b_ar  = (fn3_t)b_ar.data;
+        fn3_t f_o_ar  = (fn3_t)o_ar.data;
+        GuardedMem a = alloc_guarded_rw(4096), b = alloc_guarded_rw(4096), d = alloc_guarded_rw(4096);
+        fill_rand(a.data, 4096, &rng); fill_rand(b.data, 4096, &rng);
+        const uint64_t ITERS = 20000;
+        volatile uint64_t sink = 0;
+
+        uint64_t t0 = now_ns();
+        for (uint64_t i = 0; i < ITERS; i++) sink ^= f_b_add((uint64_t)(uintptr_t)d.data, (uint64_t)(uintptr_t)a.data, (uint64_t)(uintptr_t)b.data, 512);
+        uint64_t t1 = now_ns();
+        for (uint64_t i = 0; i < ITERS; i++) sink ^= f_v_add((uint64_t)(uintptr_t)d.data, (uint64_t)(uintptr_t)a.data, (uint64_t)(uintptr_t)b.data, 512);
+        uint64_t t2 = now_ns();
+        for (uint64_t i = 0; i < ITERS; i++) sink ^= f_b_ar(i + 7, i & 63, 64);
+        uint64_t t3 = now_ns();
+        for (uint64_t i = 0; i < ITERS; i++) sink ^= f_o_ar(i + 7, i & 63, 64);
+        uint64_t t4 = now_ns();
+        (void)sink;
+
+        double add_base_ns = (double)(t1 - t0) / (double)ITERS;
+        double add_avx_ns  = (double)(t2 - t1) / (double)ITERS;
+        double ar_base_ns  = (double)(t3 - t2) / (double)ITERS;
+        double ar_opt_ns   = (double)(t4 - t3) / (double)ITERS;
+        printf("BENCH avx2_vpaddq_512u64 base_ns=%.2f avx2_ns=%.2f speedup=%.2fx\n",
+               add_base_ns, add_avx_ns, add_base_ns / (add_avx_ns > 0.01 ? add_avx_ns : 0.01));
+        printf("BENCH superopt_arith_licm64 base_ns=%.2f opt_ns=%.2f speedup=%.2fx\n",
+               ar_base_ns, ar_opt_ns, ar_base_ns / (ar_opt_ns > 0.01 ? ar_opt_ns : 0.01));
+    }
+
+    printf("TOTAL_CALLS %llu MISMATCHES %llu CLOBBERS %llu\n",
+           (unsigned long long)(4 * N), (unsigned long long)total_mis, (unsigned long long)total_clob);
+    return (total_mis == 0 && total_clob == 0) ? 0 : 1;
+}
+"#;
+
+    let clang_bin = std::env::var("NOBLE_CLANG")
+        .or_else(|_| std::env::var("CC"))
+        .unwrap_or_else(|_| "clang".to_string());
+
+    let work_dir =
+        std::env::temp_dir().join(format!("noble-zen5-superopt-avx2-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&work_dir);
+    fs::create_dir_all(&work_dir).expect("create temp dir");
+
+    let paths = [
+        ("b_ar.bin", &base_arith.text_bytes),
+        ("o_ar.bin", &opt_arith.text_bytes),
+        ("b_add.bin", &base_add.text_bytes),
+        ("v_add.bin", &avx_add.text_bytes),
+        ("b_xor.bin", &base_xor.text_bytes),
+        ("v_xor.bin", &avx_xor.text_bytes),
+        ("b_bs.bin", &base_bswap.text_bytes),
+        ("v_bs.bin", &avx_bswap.text_bytes),
+    ];
+    let mut bin_args = Vec::with_capacity(paths.len());
+    for (fname, bytes) in paths {
+        let p = work_dir.join(fname);
+        fs::write(&p, bytes).expect("write bin");
+        bin_args.push(p);
+    }
+
+    let asm_p = work_dir.join("trampoline.S");
+    let c_p = work_dir.join("harness.c");
+    let bin_p = work_dir.join("harness");
+    fs::write(&asm_p, ABI_TRAMPOLINE_ASM).expect("write trampoline.S");
+    fs::write(&c_p, HARNESS_C).expect("write harness.c");
+
+    let build = Command::new(&clang_bin)
+        .env("NIX_ENFORCE_NO_NATIVE", "0")
+        .args(["-O2", "-Wall", "-Wextra"])
+        .arg(&c_p)
+        .arg(&asm_p)
+        .arg("-o")
+        .arg(&bin_p)
+        .output()
+        .unwrap_or_else(|e| panic!("failed spawning `{clang_bin}`: {e}"));
+    assert!(
+        build.status.success(),
+        "clang harness build failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let run = Command::new(&bin_p)
+        .args(&bin_args)
+        .output()
+        .expect("run zen5 superopt+avx2 harness");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let _ = fs::remove_dir_all(&work_dir);
+
+    println!(
+        "CODE_SIZE superopt_arith: base={}B -> opt={}B (-{:.1}%)\n{}",
+        base_arith.text_bytes.len(),
+        opt_arith.text_bytes.len(),
+        100.0
+            * (1.0 - (opt_arith.text_bytes.len() as f64) / (base_arith.text_bytes.len() as f64)),
+        stdout
+    );
+
+    assert!(
+        run.status.success(),
+        "Zen 5 superopt+AVX2 PROT_NONE harness failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        stdout.contains("NEG_CONTROL PROT_NONE_SIGSEGV_OK"),
+        "stdout:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("TOTAL_CALLS 8000 MISMATCHES 0 CLOBBERS 0"),
+        "expected 8,000 zero-mismatch zero-clobber runs, got:\n{stdout}"
     );
 }

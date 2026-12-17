@@ -21,7 +21,7 @@ use crate::shared_ra::kit::{
 };
 use crate::shared_ra::mir::{
     BlockArgEdge, BlockId, MirBinOp, MirEndian, MirFunc, MirInst, MirMemRegion, MirTerminator,
-    MirWidth, VReg,
+    MirUnaryOp, MirWidth, VReg,
 };
 use crate::shared_ra::parallel_copy::{
     resolve_parallel_copies, CopyLoc, ParallelMove, ResolvedMove,
@@ -617,6 +617,44 @@ impl X86_64BackendKit {
                     AssignedLoc::Const(_) | AssignedLoc::Dead => Ok(()),
                 }
             }
+            MirInst::UnaryOp { op, dst, src } => {
+                let dloc = loc_of(*dst);
+                if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
+                    return Ok(());
+                }
+                let sloc = loc_of(*src);
+                match op {
+                    MirUnaryOp::Neg => {
+                        emit_load_loc(asm, SCRATCH_B, sloc)?;
+                        asm.push(RegAllocInst::XorSelf32 { dst: SCRATCH_A });
+                        asm.push(RegAllocInst::AluRR {
+                            op: AluOp::Sub,
+                            dst: SCRATCH_A,
+                            src: SCRATCH_B,
+                        });
+                        emit_store_loc(asm, SCRATCH_A, dloc)
+                    }
+                    MirUnaryOp::BitNot => {
+                        emit_load_loc(asm, SCRATCH_A, sloc)?;
+                        asm.push(RegAllocInst::AluRI8 {
+                            op: AluOp::Bxor,
+                            dst: SCRATCH_A,
+                            imm8: -1,
+                        });
+                        emit_store_loc(asm, SCRATCH_A, dloc)
+                    }
+                    MirUnaryOp::Bswap32 => {
+                        emit_load_loc(asm, SCRATCH_A, sloc)?;
+                        asm.push(RegAllocInst::Bswap32Reg(SCRATCH_A));
+                        emit_store_loc(asm, SCRATCH_A, dloc)
+                    }
+                    MirUnaryOp::Bswap64 => {
+                        emit_load_loc(asm, SCRATCH_A, sloc)?;
+                        asm.push(RegAllocInst::Bswap64Reg(SCRATCH_A));
+                        emit_store_loc(asm, SCRATCH_A, dloc)
+                    }
+                }
+            }
             MirInst::BinOp { op, dst, lhs, rhs } => {
                 let dloc = loc_of(*dst);
                 if matches!(dloc, AssignedLoc::Dead | AssignedLoc::Const(_)) {
@@ -734,6 +772,79 @@ impl X86_64BackendKit {
                         }
                         emit_store_loc(asm, SCRATCH_A, dloc)
                     }
+                    MirBinOp::Rol => {
+                        // Portable RegAllocInst lowering: `(x << (k & 63)) | (x >> ((-k) & 63))`.
+                        emit_load_loc(asm, SCRATCH_A, lloc)?;
+                        match rloc {
+                            AssignedLoc::Const(c) => {
+                                let k = (c & 63) as u8;
+                                if k != 0 {
+                                    asm.push(RegAllocInst::MovRR {
+                                        dst: SCRATCH_C,
+                                        src: SCRATCH_A,
+                                    });
+                                    asm.push(RegAllocInst::ShiftImm8 {
+                                        op: ShiftOp::Shl,
+                                        dst: SCRATCH_A,
+                                        shamt: k,
+                                    });
+                                    asm.push(RegAllocInst::ShiftImm8 {
+                                        op: ShiftOp::Shr,
+                                        dst: SCRATCH_C,
+                                        shamt: 64 - k,
+                                    });
+                                    asm.push(RegAllocInst::AluRR {
+                                        op: AluOp::Bor,
+                                        dst: SCRATCH_A,
+                                        src: SCRATCH_C,
+                                    });
+                                }
+                                emit_store_loc(asm, SCRATCH_A, dloc)
+                            }
+                            other => {
+                                emit_load_loc(asm, Gpr::Rcx, other)?;
+                                asm.push(RegAllocInst::MovRR {
+                                    dst: SCRATCH_C,
+                                    src: SCRATCH_A,
+                                });
+                                asm.push(RegAllocInst::ShiftCl {
+                                    op: ShiftOp::Shl,
+                                    dst: SCRATCH_A,
+                                });
+                                // Compute `64 - (rcx & 63)`: negate rcx; note for `rcx & 63 == 0`,
+                                // x86 `shr` by `0` gives `x`, and `x | x == x`, which is exact!
+                                asm.push(RegAllocInst::AluRI8 {
+                                    op: AluOp::Band,
+                                    dst: Gpr::Rcx,
+                                    imm8: 63,
+                                });
+                                asm.push(RegAllocInst::AluRI8 {
+                                    op: AluOp::Bxor,
+                                    dst: Gpr::Rcx,
+                                    imm8: -1,
+                                });
+                                asm.push(RegAllocInst::AluRI8 {
+                                    op: AluOp::Add,
+                                    dst: Gpr::Rcx,
+                                    imm8: 1,
+                                });
+                                asm.push(RegAllocInst::ShiftCl {
+                                    op: ShiftOp::Shr,
+                                    dst: SCRATCH_C,
+                                });
+                                asm.push(RegAllocInst::AluRR {
+                                    op: AluOp::Bor,
+                                    dst: SCRATCH_A,
+                                    src: SCRATCH_C,
+                                });
+                                emit_store_loc(asm, SCRATCH_A, dloc)
+                            }
+                        }
+                    }
+                    MirBinOp::Udiv | MirBinOp::Urem => Err(SharedRaError::UnsupportedOp {
+                        op: if *op == MirBinOp::Udiv { "Udiv" } else { "Urem" },
+                        detail: "non-power-of-two Udiv/Urem requires superopt strength reduction or div lowering".to_string(),
+                    }),
                     MirBinOp::Eq
                     | MirBinOp::Ne
                     | MirBinOp::Ult

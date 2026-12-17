@@ -129,18 +129,21 @@ pub enum MirEndian {
     Big,
 }
 
-/// Closed enum of scalar binary operations (1-to-1 with `ScalarBinOp`).
+/// Closed enum of scalar binary operations (superset of `ScalarBinOp`, adding `Udiv`, `Urem`, `Rol`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MirBinOp {
     Add,
     Sub,
     Mul,
+    Udiv,
+    Urem,
     Band,
     Bor,
     Bxor,
     Shl,
     Shr,
+    Rol,
     Eq,
     Ne,
     Ult,
@@ -169,22 +172,23 @@ impl MirBinOp {
         }
     }
 
-    pub const fn to_scalar(self) -> ScalarBinOp {
+    pub const fn to_scalar(self) -> Option<ScalarBinOp> {
         match self {
-            Self::Add => ScalarBinOp::Add,
-            Self::Sub => ScalarBinOp::Sub,
-            Self::Mul => ScalarBinOp::Mul,
-            Self::Band => ScalarBinOp::Band,
-            Self::Bor => ScalarBinOp::Bor,
-            Self::Bxor => ScalarBinOp::Bxor,
-            Self::Shl => ScalarBinOp::Shl,
-            Self::Shr => ScalarBinOp::Shr,
-            Self::Eq => ScalarBinOp::Eq,
-            Self::Ne => ScalarBinOp::Ne,
-            Self::Ult => ScalarBinOp::Ult,
-            Self::Ule => ScalarBinOp::Ule,
-            Self::Slt => ScalarBinOp::Slt,
-            Self::Sle => ScalarBinOp::Sle,
+            Self::Add => Some(ScalarBinOp::Add),
+            Self::Sub => Some(ScalarBinOp::Sub),
+            Self::Mul => Some(ScalarBinOp::Mul),
+            Self::Band => Some(ScalarBinOp::Band),
+            Self::Bor => Some(ScalarBinOp::Bor),
+            Self::Bxor => Some(ScalarBinOp::Bxor),
+            Self::Shl => Some(ScalarBinOp::Shl),
+            Self::Shr => Some(ScalarBinOp::Shr),
+            Self::Eq => Some(ScalarBinOp::Eq),
+            Self::Ne => Some(ScalarBinOp::Ne),
+            Self::Ult => Some(ScalarBinOp::Ult),
+            Self::Ule => Some(ScalarBinOp::Ule),
+            Self::Slt => Some(ScalarBinOp::Slt),
+            Self::Sle => Some(ScalarBinOp::Sle),
+            Self::Udiv | Self::Urem | Self::Rol => None,
         }
     }
 
@@ -195,8 +199,65 @@ impl MirBinOp {
         )
     }
 
+    pub const fn is_commutative(self) -> bool {
+        matches!(
+            self,
+            Self::Add | Self::Mul | Self::Band | Self::Bor | Self::Bxor | Self::Eq | Self::Ne
+        )
+    }
+
+    /// True when the operation can never trap for any 64-bit operands.
+    pub const fn is_total_pure(self) -> bool {
+        !matches!(self, Self::Udiv | Self::Urem)
+    }
+
     pub fn eval(self, lhs: u64, rhs: u64) -> u64 {
-        self.to_scalar().eval(lhs, rhs)
+        match self {
+            Self::Udiv => {
+                if rhs == 0 {
+                    0
+                } else {
+                    lhs / rhs
+                }
+            }
+            Self::Urem => {
+                if rhs == 0 {
+                    0
+                } else {
+                    lhs % rhs
+                }
+            }
+            Self::Rol => lhs.rotate_left((rhs & 63) as u32),
+            other => match other.to_scalar() {
+                Some(s) => s.eval(lhs, rhs),
+                None => 0,
+            },
+        }
+    }
+}
+
+/// Closed enum of pure scalar unary operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MirUnaryOp {
+    /// Two's-complement 64-bit negation (`0u64.wrapping_sub(x)`).
+    Neg,
+    /// Bitwise 64-bit complement (`!x`).
+    BitNot,
+    /// 32-bit byte-swap zero-extended to 64 bits (`u64::from((x as u32).swap_bytes())`).
+    Bswap32,
+    /// 64-bit byte-swap (`x.swap_bytes()`).
+    Bswap64,
+}
+
+impl MirUnaryOp {
+    pub const fn eval(self, x: u64) -> u64 {
+        match self {
+            Self::Neg => x.wrapping_neg(),
+            Self::BitNot => !x,
+            Self::Bswap32 => (x as u32).swap_bytes() as u64,
+            Self::Bswap64 => x.swap_bytes(),
+        }
     }
 }
 
@@ -209,6 +270,11 @@ pub enum MirInst {
         imm: u64,
     },
     Copy {
+        dst: VReg,
+        src: VReg,
+    },
+    UnaryOp {
+        op: MirUnaryOp,
         dst: VReg,
         src: VReg,
     },
@@ -257,7 +323,7 @@ impl MirInst {
     pub fn uses(&self, out: &mut Vec<VReg>) {
         match self {
             Self::Nop | Self::Const { dst: _, imm: _ } => {}
-            Self::Copy { dst: _, src } => out.push(*src),
+            Self::Copy { dst: _, src } | Self::UnaryOp { op: _, dst: _, src } => out.push(*src),
             Self::BinOp {
                 op: _,
                 dst: _,
@@ -316,6 +382,7 @@ impl MirInst {
         match self {
             Self::Const { dst, .. }
             | Self::Copy { dst, .. }
+            | Self::UnaryOp { dst, .. }
             | Self::BinOp { dst, .. }
             | Self::Load { dst, .. }
             | Self::Call { dst, .. } => Some(*dst),
@@ -1122,8 +1189,16 @@ pub fn eval_mir_func(
                 MirInst::Copy { dst, src } => {
                     regs[dst.index()] = regs[src.index()];
                 }
+                MirInst::UnaryOp { op, dst, src } => {
+                    regs[dst.index()] = op.eval(regs[src.index()]);
+                }
                 MirInst::BinOp { op, dst, lhs, rhs } => {
-                    regs[dst.index()] = op.eval(regs[lhs.index()], regs[rhs.index()]);
+                    let lv = regs[lhs.index()];
+                    let rv = regs[rhs.index()];
+                    if matches!(op, MirBinOp::Udiv | MirBinOp::Urem) && rv == 0 {
+                        return Ok(MirEvalOutcome::Trapped { code: 0xDEAD_D100 });
+                    }
+                    regs[dst.index()] = op.eval(lv, rv);
                 }
                 MirInst::Load {
                     region: _,

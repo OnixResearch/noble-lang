@@ -22,7 +22,9 @@ pub mod liveness;
 pub mod mir;
 pub mod parallel_copy;
 pub mod regalloc;
+pub mod simd_kit;
 pub mod spill;
+pub mod superopt;
 
 use facts::{apply_fact_elisions, ElisionReport, FactEnvironment};
 use kit::{LoweredMachineCode, TargetBackendKit, TargetIsa};
@@ -30,6 +32,7 @@ use kits::X86_64BackendKit;
 use liveness::analyze_liveness;
 use mir::MirFunc;
 use regalloc::{allocate_registers, build_locations_v2_report, RegAllocPolicy};
+use superopt::{superoptimize_mir, SuperoptRewriteWitness};
 
 /// Structured fail-closed error type for the `shared_ra` pipeline.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -183,6 +186,23 @@ pub fn compile_store_world_with_shared_ra(
         &lowered.loop_offsets,
     )?;
     Ok(SharedRaStoreWorldArtifact { lowered, locations })
+}
+
+/// Run the full `shared_ra` + bounded e-graph MIR superoptimizer pipeline over a `MirFunc`
+/// for any [`TargetBackendKit`], returning both lowered bytes and the data-only
+/// [`SuperoptRewriteWitness`].
+pub fn compile_mir_superoptimized_with_kit<K: TargetBackendKit>(
+    func: &MirFunc,
+    kit: &K,
+    policy: RegAllocPolicy,
+    facts_env: Option<&FactEnvironment>,
+) -> Result<(LoweredMachineCode, SuperoptRewriteWitness), SharedRaError> {
+    let (opt_mir, witness) = superoptimize_mir(func, facts_env)?;
+    let liveness = analyze_liveness(&opt_mir);
+    let reg_file = kit.reg_file();
+    let alloc = allocate_registers(&opt_mir, &liveness, &reg_file, policy)?;
+    let lowered = kit.emit_lowered(&opt_mir, &alloc, witness.elision_report.clone())?;
+    Ok((lowered, witness))
 }
 
 /// Parse and compile a `.nssa` `StoreWorld` source string via `shared_ra` + `X86_64BackendKit`.
