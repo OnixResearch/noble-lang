@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "shipped-crypto-parser-universal-native-proofs",
+    "verified-loader-shell-and-pvh-tcb-reduction"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "native-refine-validator-and-corpus-closure",
+    "shipped-crypto-parser-universal-native-proofs"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}
