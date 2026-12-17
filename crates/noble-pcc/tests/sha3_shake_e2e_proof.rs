@@ -18,7 +18,7 @@ use noble_pcc::pqc_lms::{
     LMS_SHAKE_M32_H5,
 };
 use noble_pcc::release::boundary_ledger::{
-    verify_boundary_ledger_json, BoundaryAuditLedger, BoundaryObligationContext,
+    verify_boundary_ledger_json, BoundaryAuditLedger, BoundaryObligationContext, LegacyStatementToken, PreflightEvidence, VerifiedPreflightToken,
     ResidualTcbDisclosure, VerificationTier, VermilionCoreBoundarySummary, BOUNDARY_LEDGER_SCHEMA,
     E_BOUNDARY_LEDGER_DIGEST_MISMATCH,
 };
@@ -1886,6 +1886,7 @@ fn live_sha3_shake_certify_option_b_boundary_ledger_and_tamper_controls() {
     // 4. Unified BoundaryAuditLedger::from_authenticated + verify_boundary_ledger_json
     let ledger = BoundaryAuditLedger::from_authenticated_legacy_statement(
         &receipt,
+        LegacyStatementToken::from_legacy_receipt(&receipt).expect("legacy statement token"),
         Some(&verified_manifest),
         BoundaryObligationContext {
             spec_id: binding.spec_id,
@@ -1894,7 +1895,7 @@ fn live_sha3_shake_certify_option_b_boundary_ledger_and_tamper_controls() {
             ssa_blake3: binding.candidate_ssa_blake3,
             target_theorem: binding.theorem_name.clone(),
             verification_tier: VerificationTier::T1NativeBytes,
-            preflight_checked: true,
+            preflight: PreflightEvidence::Checked(VerifiedPreflightToken::from_verified_receipt(&receipt)),
         },
         VermilionCoreBoundarySummary::none_reported(),
         ResidualTcbDisclosure {

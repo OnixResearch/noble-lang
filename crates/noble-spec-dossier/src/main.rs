@@ -252,11 +252,11 @@ fn cmd_verify_all(args: &[String]) -> ExitCode {
                 entries.push(json!({
                     "dossier": rel,
                     "ok": true,
-                    "spec_id": v.spec_id,
-                    "contract_id": v.contract_id,
-                    "dossier_blake3": v.dossier_blake3,
-                    "spec_binding_kind": v.spec_binding_kind,
-                    "human_approved": v.human_approved,
+                    "spec_id": v.spec_id(),
+                    "contract_id": v.contract_id(),
+                    "dossier_blake3": v.dossier_blake3(),
+                    "spec_binding_kind": v.spec_binding_kind(),
+                    "human_approved": v.human_approved(),
                 }));
             }
             Err(f) => {

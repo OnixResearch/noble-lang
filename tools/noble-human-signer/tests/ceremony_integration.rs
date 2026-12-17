@@ -104,7 +104,8 @@ fn h10_by_h10_and_h10_by_h5_ceremony_init_delegate_sign_and_verify() {
         &init_report.transcript.root_pubkey_blake3,
         &init_report.transcript.initial_state_blake3,
         &init_report.transcript.created_at_utc,
-    );
+    )
+    .expect("canonical transcript blake3");
     assert_eq!(init_report.transcript.transcript_blake3, expected_tx_b3);
 
     // Check strict 0o700 / 0o600 permissions on secret root files

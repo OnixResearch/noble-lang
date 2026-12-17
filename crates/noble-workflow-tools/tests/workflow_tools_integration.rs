@@ -40,7 +40,7 @@ use noble_workflow_tools::sandbox::{
 };
 use noble_workflow_tools::ship::{
     sign_ship_impl_cert, verify_signed_ship_impl_cert, E_SHIP_BAD_SIGNATURE,
-    E_SHIP_CLASSICAL_SIG_FORBIDDEN,
+    E_SHIP_CLASSICAL_SIG_FORBIDDEN, E_SHIP_UNTRUSTED_PUBKEY,
 };
 use noble_workflow_tools::specialize::{
     compute_policy_blake3, eval_policy_oracle, policy_v1, policy_v2, specialize_policy_to_nssa,
@@ -404,13 +404,33 @@ fn specialize_hints_and_ship_pq_lms_fail_closed() {
 
     // 3. Ship PQ LMS_SHAKE_M32_H5
     let mut signer = LmsH5Signer::deterministic_factory_signer();
+    let trusted_pk = signer.public_key_hex();
     let signed = sign_ship_impl_cert(
         &mut signer,
         0,
         json!({ "abi_id": "a".repeat(64), "tier": "T1_NATIVE_BYTES" }),
     )
     .expect("sign impl_cert");
-    verify_signed_ship_impl_cert(&signed).expect("verify real PQ LMS sig");
+    verify_signed_ship_impl_cert(&signed, &[trusted_pk.as_str()]).expect("verify real PQ LMS sig");
+
+    // R2-P1-20: Reject empty trusted pubkeys list fail-closed.
+    assert!(verify_signed_ship_impl_cert(&signed, &[])
+        .expect_err("must reject empty trusted_pubkeys")
+        .contains(E_SHIP_UNTRUSTED_PUBKEY));
+
+    // R2-P1-20: Reject a validly self-signed cert from an untrusted attacker keypair!
+    let mut attacker = LmsH5Signer::from_seed([0x99; 16], [0x77; 32]);
+    let self_signed_untrusted = sign_ship_impl_cert(
+        &mut attacker,
+        0,
+        json!({ "abi_id": "a".repeat(64), "tier": "T1_NATIVE_BYTES" }),
+    )
+    .expect("attacker self-signs cert");
+    assert!(
+        verify_signed_ship_impl_cert(&self_signed_untrusted, &[trusted_pk.as_str()])
+            .expect_err("must reject validly self-signed cert with untrusted pubkey")
+            .contains(E_SHIP_UNTRUSTED_PUBKEY)
+    );
 
     // Reject leaf reuse fail-closed.
     assert!(signer.sign(0, b"reuse").is_err());
@@ -418,16 +438,39 @@ fn specialize_hints_and_ship_pq_lms_fail_closed() {
     // Reject classical algorithm fail-closed.
     let mut classical = signed.clone();
     classical.signature_algorithm = "ed25519".to_string();
-    assert!(verify_signed_ship_impl_cert(&classical)
+    assert!(verify_signed_ship_impl_cert(&classical, &[trusted_pk.as_str()])
         .expect_err("must reject ed25519")
         .contains(E_SHIP_CLASSICAL_SIG_FORBIDDEN));
 
     // Reject tampered payload fail-closed.
     let mut tampered = signed.clone();
     tampered.payload = json!({ "abi_id": "b".repeat(64), "tier": "T1_NATIVE_BYTES" });
-    assert!(verify_signed_ship_impl_cert(&tampered)
+    assert!(verify_signed_ship_impl_cert(&tampered, &[trusted_pk.as_str()])
         .expect_err("must reject tampered")
         .contains(E_SHIP_BAD_SIGNATURE));
+
+    // R2-P2-19: Yosys equiv pair rejects module/path injection before spawning yosys.
+    let inj_err = noble_workflow_tools::rtl_lap::run_yosys_equiv_pair(
+        "yosys-never-spawned",
+        std::path::Path::new("/tmp"),
+        "inj",
+        std::path::Path::new("/tmp/gold.v"),
+        "gold; !id",
+        std::path::Path::new("/tmp/gate.v"),
+        "gate_ok",
+        "combinational",
+        None,
+    )
+    .expect_err("must reject injected gold_module");
+    assert!(inj_err.contains("E_YOSYS_INVALID_IDENT"), "got: {inj_err}");
+
+    assert!(noble_workflow_tools::common::validate_yosys_ident("chacha20_qr_step", "m").is_ok());
+    assert!(noble_workflow_tools::common::validate_yosys_ident("bad; !sh", "m").is_err());
+    assert!(noble_workflow_tools::common::validate_yosys_path(std::path::Path::new("/tmp/ok_1.v"), "p").is_ok());
+    assert!(noble_workflow_tools::common::validate_yosys_path(std::path::Path::new("/tmp/bad;id.v"), "p").is_err());
+    assert!(noble_workflow_tools::common::validate_yosys_path(std::path::Path::new("/tmp/bad$(id).v"), "p").is_err());
+    assert!(noble_workflow_tools::common::validate_yosys_path(std::path::Path::new("/tmp/bad`id`.v"), "p").is_err());
+    assert!(noble_workflow_tools::common::validate_yosys_path(std::path::Path::new("/tmp/bad\nid.v"), "p").is_err());
 }
 
 #[test]

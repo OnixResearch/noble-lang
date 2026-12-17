@@ -794,6 +794,115 @@ fn flatten_pairs<'a>(stmt: &'a StoreWorldStmt, out: &mut Vec<&'a StoreWorldStmt>
     }
 }
 
+struct RegallocLoopRecord {
+    loop_start: usize,
+    loop_end: usize,
+    iter_slot: usize,
+    count_slot: usize,
+    touched: Vec<usize>,
+    upward_exposed: BTreeSet<usize>,
+}
+
+/// Computes `(uevar, must_def, may_break)` via exact structured dataflow over `StoreWorldStmt`:
+/// - `uevar`: slots for which there exists an execution path from entry of `stmt` to a read
+///   of the slot without an intervening unconditional write (upward-exposed uses).
+/// - `must_def`: slots unconditionally written along every non-breaking path through `stmt`.
+/// - `may_break`: whether `stmt` may execute `BreakIf` targeting the enclosing loop.
+fn compute_uevar_mustdef_regalloc(stmt: &StoreWorldStmt) -> (BTreeSet<usize>, BTreeSet<usize>, bool) {
+    let mut ue = BTreeSet::new();
+    let mut md = BTreeSet::new();
+    match stmt {
+        StoreWorldStmt::Nop => (ue, md, false),
+        StoreWorldStmt::SetConst { dst, .. } => {
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            ue.insert(*src);
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
+            ue.insert(*lhs);
+            ue.insert(*rhs);
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Load { dst, base, idx, .. }
+        | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
+            ue.insert(*base);
+            ue.insert(*idx);
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Store { base, idx, val, .. }
+        | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+            ue.insert(*base);
+            ue.insert(*idx);
+            ue.insert(*val);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Call { dst, args, .. } | StoreWorldStmt::CallSW { dst, args, .. } => {
+            for &a in args {
+                ue.insert(a);
+            }
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            ue.insert(*cond_slot);
+            (ue, md, true)
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let (mut ue_a, mut md_a, brk_a) = compute_uevar_mustdef_regalloc(a);
+            let (ue_b, md_b, brk_b) = compute_uevar_mustdef_regalloc(b);
+            for r in ue_b {
+                if !md_a.contains(&r) {
+                    ue_a.insert(r);
+                }
+            }
+            if !brk_a {
+                md_a.extend(md_b);
+            }
+            (ue_a, md_a, brk_a || brk_b)
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let (ue_t, md_t, brk_t) = compute_uevar_mustdef_regalloc(then_body);
+            let (ue_e, md_e, brk_e) = compute_uevar_mustdef_regalloc(else_body);
+            ue.insert(*cond);
+            ue.extend(ue_t);
+            ue.extend(ue_e);
+            if !brk_t && !brk_e {
+                for d in md_t {
+                    if md_e.contains(&d) {
+                        md.insert(d);
+                    }
+                }
+            }
+            (ue, md, brk_t || brk_e)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let (ue_b, _md_b, _brk_b) = compute_uevar_mustdef_regalloc(body);
+            ue.insert(*count_slot);
+            for r in ue_b {
+                if r != *iter_slot {
+                    ue.insert(r);
+                }
+            }
+            // Inner loop may run 0 times (must_def is empty) and inner BreakIf targets inner loop.
+            (ue, md, false)
+        }
+    }
+}
+
 struct SlotAnalysis {
     reads: Vec<usize>,
     writes: Vec<usize>,
@@ -803,6 +912,7 @@ struct SlotAnalysis {
     last_pos: Vec<usize>,
     write_positions: Vec<Vec<usize>>,
     for_loops: Vec<(usize, usize, bool)>,
+    loop_records: Vec<RegallocLoopRecord>,
     pos: usize,
 }
 
@@ -827,7 +937,41 @@ impl SlotAnalysis {
             last_pos,
             write_positions,
             for_loops: Vec::new(),
+            loop_records: Vec::new(),
             pos: 1,
+        }
+    }
+
+    fn finalize_loop_liveness(&mut self, ret_slot: usize) {
+        loop {
+            let mut changed = false;
+            for rec in &self.loop_records {
+                for &s in &rec.touched {
+                    if s >= self.first_pos.len() || self.first_pos[s] == usize::MAX {
+                        continue;
+                    }
+                    let f = self.first_pos[s];
+                    let l = self.last_pos[s];
+                    let live_across_backedge = s == rec.iter_slot
+                        || s == rec.count_slot
+                        || s == ret_slot
+                        || f < rec.loop_start
+                        || l > rec.loop_end
+                        || rec.upward_exposed.contains(&s);
+                    if live_across_backedge {
+                        let new_f = f.min(rec.loop_start);
+                        let new_l = l.max(rec.loop_end);
+                        if new_f != f || new_l != l {
+                            self.first_pos[s] = new_f;
+                            self.last_pos[s] = new_l;
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
         }
     }
 
@@ -950,17 +1094,24 @@ impl SlotAnalysis {
                 self.touch_pos(*count_slot, loop_end);
                 self.touch_pos(*iter_slot, loop_end);
 
-                // Soundness across loop back-edge: any slot live-in (defined before loop_start)
-                // or mutated inside the loop that is referenced inside the loop must remain live
-                // across the entire `[loop_start, loop_end]` span.
+                // Record loop-touched slots and must-def-before-use set so `finalize_loop_liveness`
+                // can close live intervals across loop back-edges (including `writes[s] == 1`
+                // loop-carried reads, conditional writes, and live-out slots after the loop).
+                let mut touched = Vec::new();
                 for s in 0..self.first_pos.len() {
-                    let touched_in_loop =
-                        self.reads[s] > pre_reads[s] || self.writes[s] > pre_writes[s];
-                    if touched_in_loop && (self.first_pos[s] < loop_start || self.writes[s] > 1) {
-                        self.touch_pos(s, loop_start);
-                        self.touch_pos(s, loop_end);
+                    if self.reads[s] > pre_reads[s] || self.writes[s] > pre_writes[s] {
+                        touched.push(s);
                     }
                 }
+                let (upward_exposed, _, _) = compute_uevar_mustdef_regalloc(body);
+                self.loop_records.push(RegallocLoopRecord {
+                    loop_start,
+                    loop_end,
+                    iter_slot: *iter_slot,
+                    count_slot: *count_slot,
+                    touched,
+                    upward_exposed,
+                });
             }
             StoreWorldStmt::BreakIf { cond_slot } => {
                 let p = self.pos;
@@ -1858,6 +2009,7 @@ fn plan_allocation_inner(
     analysis.walk(prog.body, 0, false);
     let exit_pos = analysis.pos;
     analysis.note_read(ret_slot, 1, exit_pos);
+    analysis.finalize_loop_liveness(ret_slot);
 
     let mut seen_read = vec![false; num_slots];
     let mut consts = vec![None; num_slots];
@@ -6549,6 +6701,9 @@ pub fn validate_regalloc_linked_alloc_map_invariants(
     }
     let mut analysis = SlotAnalysis::new(prog.num_slots(), prog.arity());
     analysis.walk(prog.body(), 0, false);
+    let exit_pos = analysis.pos;
+    analysis.note_read(prog.ret_slot(), 1, exit_pos);
+    analysis.finalize_loop_liveness(prog.ret_slot());
     let mut seen_read = vec![false; prog.num_slots()];
     let mut top_consts = vec![None; prog.num_slots()];
     collect_top_level_consts(prog.body(), &analysis, &mut seen_read, &mut top_consts);
@@ -9670,5 +9825,92 @@ int main(int argc, char **argv) {
         assert_eq!(report.canonical_linked_bytes_len, 14_312);
         assert_ne!(report.canonical_linked_bytes_len, 13_891);
         eprintln!("[COMPOSED-NVME-SILICON-AI-B] {}", report.stdout_summary);
+    }
+
+    #[test]
+    fn r2_p1_21_regalloc_loop_backedge_liveness_covers_loop_carried_and_cond_writes() {
+        // Loop body:
+        //   slot 5 (temp) = load(buf0, iter)
+        //   store(buf0, iter, slot 5)
+        //   if slot 5 != 0 { slot 6 = iter }     -- conditional write, writes[6] == 1, live-out!
+        //   slot 7 = slot 7 + iter               -- loop-carried read-before-write, writes[7] == 1!
+        // After loop: slot 8 = slot 6 + slot 7, ret slot 8.
+        let loop_body = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::Load {
+                rc: MemRegionClass::Ram,
+                width: LoadWidth::U8,
+                dst: 5,
+                base: 0,
+                idx: 4,
+            }),
+            Box::new(StoreWorldStmt::Pair(
+                Box::new(StoreWorldStmt::Store {
+                    rc: MemRegionClass::Ram,
+                    width: StoreWidth::U8,
+                    base: 0,
+                    idx: 4,
+                    val: 5,
+                }),
+                Box::new(StoreWorldStmt::Pair(
+                    Box::new(StoreWorldStmt::IfNz {
+                        cond: 5,
+                        then_body: Box::new(StoreWorldStmt::Copy { dst: 6, src: 4 }),
+                        else_body: Box::new(StoreWorldStmt::Nop),
+                    }),
+                    Box::new(StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Add,
+                        dst: 7,
+                        lhs: 7,
+                        rhs: 4,
+                    }),
+                )),
+            )),
+        );
+        let full_body = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::ForLoop {
+                count_slot: 1,
+                iter_slot: 4,
+                body: Box::new(loop_body),
+            }),
+            Box::new(StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 8,
+                lhs: 6,
+                rhs: 7,
+            }),
+        );
+
+        let mut analysis = SlotAnalysis::new(9, 2);
+        analysis.walk(&full_body, 0, false);
+        let exit_pos = analysis.pos;
+        analysis.note_read(8, 1, exit_pos);
+        analysis.finalize_loop_liveness(8);
+
+        let ls = analysis.loop_records[0].loop_start;
+        let le = analysis.loop_records[0].loop_end;
+
+        // cond_out slot 6 MUST have first_pos <= loop_start AND last_pos >= loop_end.
+        assert!(
+            analysis.first_pos[6] <= ls && analysis.last_pos[6] >= le,
+            "cond_out slot 6 must span [{ls}, {le}], got ({}, {})",
+            analysis.first_pos[6],
+            analysis.last_pos[6]
+        );
+        // loop-carried acc slot 7 (writes == 1) MUST span [loop_start, loop_end].
+        assert!(
+            analysis.first_pos[7] <= ls && analysis.last_pos[7] >= le,
+            "loop-carried acc slot 7 must span [{ls}, {le}], got ({}, {})",
+            analysis.first_pos[7],
+            analysis.last_pos[7]
+        );
+        // Both MUST overlap temp slot 5 so regalloc never assigns them the same register!
+        assert!(intervals_overlap(
+            (analysis.first_pos[5], analysis.last_pos[5]),
+            (analysis.first_pos[6], analysis.last_pos[6])
+        ));
+        assert!(intervals_overlap(
+            (analysis.first_pos[5], analysis.last_pos[5]),
+            (analysis.first_pos[7], analysis.last_pos[7])
+        ));
     }
 }

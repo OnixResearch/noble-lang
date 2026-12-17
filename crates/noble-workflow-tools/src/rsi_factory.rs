@@ -587,7 +587,7 @@ pub fn run_stage2_verify_and_subsume(
             approval_record: None,
         },
     ) {
-        Ok(ok) if ok.behavioral_spec_verified => ok,
+        Ok(ok) if ok.behavioral_spec_verified() => ok,
         Ok(ok) => {
             return Ok(json!({
                 "schema": "noble-rsi-stage2-verify-subsume/v1",
@@ -618,7 +618,7 @@ pub fn run_stage2_verify_and_subsume(
         }
     };
 
-    let frozen_spec_id = verified_dossier.spec_id.as_str().to_string();
+    let frozen_spec_id = verified_dossier.spec_id().as_str().to_string();
 
     let allowed_clobbers = json!([
         "rax", "rcx", "rdx", "rsi", "rdi", "r8", "r9", "r10", "r11", "rflags"

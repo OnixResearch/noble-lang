@@ -22,9 +22,9 @@ use noble_verify_core::pqc_lms::ct_root_eq;
 use noble_verify_core::store_linked::{
     check_hotswap_deps_survive, compute_nsto_artifact_blake3 as core_compute_artifact_blake3,
     compute_nsto_code_blake3 as core_compute_code_blake3, parse_and_verify_nsto,
-    parse_and_verify_nsto_with_pins, ArtifactBaseTableCore, BaseTableSlot, NstoArtifact,
-    NstoDepCoreError, NstoError, NstoErrorKind, NstoIsa as CoreNstoIsa,
-    NSTO_CODE_DIGEST_DOMAIN as CORE_CODE_DIGEST_DOMAIN,
+    parse_and_verify_nsto_with_pins, validate_nsto_dep_graph_acyclic, ArtifactBaseTableCore,
+    BaseTableSlot, NstoArtifact, NstoDepCoreError, NstoError, NstoErrorKind,
+    NstoIsa as CoreNstoIsa, NSTO_CODE_DIGEST_DOMAIN as CORE_CODE_DIGEST_DOMAIN,
     NSTO_MAX_FILE_BYTES as CORE_MAX_FILE_BYTES,
     NSTO_TABLE_DIGEST_DOMAIN as CORE_TABLE_DIGEST_DOMAIN,
 };
@@ -109,58 +109,33 @@ impl NstoIsa {
     }
 }
 
-/// Exhaustive deterministic mapping from Verus-backed `NstoErrorKind` to canonical `E_NSTO_*` code.
-const fn map_nsto_error_kind(kind: NstoErrorKind) -> &'static str {
-    match kind {
-        NstoErrorKind::TruncatedHeader => "E_NSTO_TRUNCATED_HEADER",
-        NstoErrorKind::BadMagic => "E_NSTO_BAD_MAGIC",
-        NstoErrorKind::UnsupportedVersion => "E_NSTO_UNSUPPORTED_VERSION",
-        NstoErrorKind::NonZeroFlags => "E_NSTO_NONZERO_FLAGS",
-        NstoErrorKind::UnsupportedIsa => "E_NSTO_UNSUPPORTED_ISA",
-        NstoErrorKind::ZeroEntries => "E_NSTO_ZERO_ENTRIES",
-        NstoErrorKind::EntryCountExceedsMax => "E_NSTO_ENTRY_COUNT_EXCEEDS_MAX",
-        NstoErrorKind::DepCountExceedsMax => "E_NSTO_DEP_COUNT_EXCEEDS_MAX",
-        NstoErrorKind::BadTrampolineStride => "E_NSTO_BAD_TRAMPOLINE_STRIDE",
-        NstoErrorKind::LayoutOverflow => "E_NSTO_LAYOUT_OVERFLOW",
-        NstoErrorKind::CodeOffsetMismatch => "E_NSTO_CODE_OFFSET_MISMATCH",
-        NstoErrorKind::CodeTooShortForTrampolines => "E_NSTO_CODE_TOO_SHORT",
-        NstoErrorKind::TotalLenMismatch => "E_NSTO_TOTAL_LEN_MISMATCH",
-        NstoErrorKind::FileTooLarge => "E_NSTO_FILE_TOO_LARGE",
-        NstoErrorKind::BadCodeAlignment => "E_NSTO_BAD_CODE_ALIGNMENT",
-        NstoErrorKind::NonZeroPaddingByte => "E_NSTO_NONZERO_PADDING",
-        NstoErrorKind::EntryOutOfBounds => "E_NSTO_ENTRY_OOB",
-        NstoErrorKind::SlotIndexMismatch => "E_NSTO_SLOT_INDEX_MISMATCH",
-        NstoErrorKind::BodyBeforeTrampolines => "E_NSTO_BODY_BEFORE_TRAMPOLINES",
-        NstoErrorKind::EmptyBody => "E_NSTO_EMPTY_BODY",
-        NstoErrorKind::BodyOutOfBounds => "E_NSTO_BODY_OOB",
-        NstoErrorKind::BodyOrderOrOverlap => "E_NSTO_BODY_OVERLAP",
-        NstoErrorKind::BodyGapExceedsMax => "E_NSTO_GAP_EXCEEDS_MAX",
-        NstoErrorKind::NonZeroEntryReserved => "E_NSTO_NONZERO_ENTRY_RESERVED",
-        NstoErrorKind::BadBodyAlignment => "E_NSTO_BAD_BODY_ALIGNMENT",
-        NstoErrorKind::DuplicateContractId => "E_NSTO_DUPLICATE_CONTRACT_ID",
-        NstoErrorKind::TrampolineOutOfBounds => "E_NSTO_TRAMPOLINE_OOB",
-        NstoErrorKind::BadTrampolineOpcode => "E_NSTO_BAD_TRAMPOLINE_OPCODE",
-        NstoErrorKind::TrampolineTargetMismatch => "E_NSTO_TRAMPOLINE_TARGET_MISMATCH",
-        NstoErrorKind::BadTrampolinePadding => "E_NSTO_BAD_TRAMPOLINE_PADDING",
-        NstoErrorKind::TrampolineDisplacementOverflow => "E_NSTO_TRAMPOLINE_DISP_OVERFLOW",
-        NstoErrorKind::UnverifiedGapByte => "E_NSTO_UNVERIFIED_GAP_BYTE",
-        NstoErrorKind::BaseTableExceedsMax => "E_NSTO_BASE_TABLE_FULL",
-        NstoErrorKind::NullOrEmptyBaseRegion => "E_NSTO_NULL_OR_EMPTY_BASE",
-        NstoErrorKind::UnalignedBaseAddress => "E_NSTO_UNALIGNED_BASE",
-        NstoErrorKind::BaseRegionOverflow => "E_NSTO_BASE_OVERFLOW",
-        NstoErrorKind::BaseRegionsOverlap => "E_NSTO_BASE_OVERLAP",
-        NstoErrorKind::InvalidBaseSlotIndex => "E_NSTO_INVALID_BASE_SLOT",
-        NstoErrorKind::InvalidEntrySlotIndex => "E_NSTO_INVALID_ENTRY_SLOT",
-        NstoErrorKind::SlotAddressOverflow => "E_NSTO_SLOT_ADDR_OVERFLOW",
-        NstoErrorKind::HotswapEntryCountShrank => "E_NSTO_HOTSWAP_ENTRY_COUNT_SHRANK",
-        NstoErrorKind::HotswapContractMismatch => "E_NSTO_HOTSWAP_CONTRACT_MISMATCH",
-        NstoErrorKind::HotswapCapEscalation => "E_NSTO_HOTSWAP_CAP_ESCALATION",
-        NstoErrorKind::HotswapStackWidened => "E_NSTO_HOTSWAP_STACK_WIDENED",
-        NstoErrorKind::HotswapIsaMismatch => "E_NSTO_HOTSWAP_ISA_MISMATCH",
-        NstoErrorKind::ArtifactPinMismatch => "E_NSTO_ARTIFACT_PIN_MISMATCH",
-        NstoErrorKind::CodePinMismatch => "E_NSTO_CODE_PIN_MISMATCH",
-        NstoErrorKind::IsaPinMismatch => "E_NSTO_ISA_PIN_MISMATCH",
-        NstoErrorKind::BuildInvalid => "E_NSTO_BUILD_INVALID",
+/// Closed typed enum for port-level `NSTO` admission, arena, and dependency-graph error codes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoreLinkedPortError {
+    BadArenaSize,
+    ArenaOverflow,
+    ArenaExhausted,
+    InvalidHex,
+    BadTableCapacity,
+    DepNotAdmitted,
+    DepGraphCycle,
+    HotswapOldPinMismatch,
+    HotswapDuplicateArtifact,
+}
+
+impl StoreLinkedPortError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::BadArenaSize => "E_NSTO_BAD_ARENA_SIZE",
+            Self::ArenaOverflow => "E_NSTO_ARENA_OVERFLOW",
+            Self::ArenaExhausted => "E_NSTO_ARENA_EXHAUSTED",
+            Self::InvalidHex => "E_NSTO_INVALID_HEX",
+            Self::BadTableCapacity => "E_NSTO_BAD_TABLE_CAPACITY",
+            Self::DepNotAdmitted => "E_NSTO_DEP_NOT_ADMITTED",
+            Self::DepGraphCycle => "E_NSTO_DEP_GRAPH_CYCLE",
+            Self::HotswapOldPinMismatch => "E_NSTO_HOTSWAP_OLD_PIN_MISMATCH",
+            Self::HotswapDuplicateArtifact => "E_NSTO_HOTSWAP_DUPLICATE_ARTIFACT",
+        }
     }
 }
 
@@ -170,7 +145,7 @@ fn map_nsto_error(err: NstoError) -> Failure {
         code: _,
         message,
     } = err;
-    Failure::new(map_nsto_error_kind(kind), message)
+    Failure::new(kind.code(), message)
 }
 
 /// Closed policy controlling whether declared `NSTO` dependencies must already be admitted in the
@@ -529,12 +504,15 @@ impl DeterministicArenaRxMapper {
         let base = BaseAddr::new(base_start)?;
         if arena_bytes == 0 || !arena_bytes.is_multiple_of(NSTO_PAGE_SIZE) {
             return Err(Failure::new(
-                "E_NSTO_BAD_ARENA_SIZE",
+                StoreLinkedPortError::BadArenaSize.code(),
                 "RX arena size must be non-zero and 4 KiB page aligned",
             ));
         }
         let limit_addr = base.as_u64().checked_add(arena_bytes).ok_or_else(|| {
-            Failure::new("E_NSTO_ARENA_OVERFLOW", "RX arena base + size overflow")
+            Failure::new(
+                StoreLinkedPortError::ArenaOverflow.code(),
+                "RX arena base + size overflow",
+            )
         })?;
         Ok(Self {
             next_addr: base.as_u64(),
@@ -567,12 +545,15 @@ impl StoreLinkedRxMapperPort for DeterministicArenaRxMapper {
             .map(|v| v & !(NSTO_PAGE_SIZE - 1))
             .ok_or_else(|| Failure::new(NstoErrorKind::LayoutOverflow.code(), "page align overflow"))?;
         let assigned = self.next_addr;
-        let next = assigned
-            .checked_add(aligned_span)
-            .ok_or_else(|| Failure::new("E_NSTO_ARENA_EXHAUSTED", "RX arena address overflow"))?;
+        let next = assigned.checked_add(aligned_span).ok_or_else(|| {
+            Failure::new(
+                StoreLinkedPortError::ArenaExhausted.code(),
+                "RX arena address overflow",
+            )
+        })?;
         if next > self.limit_addr {
             return Err(Failure::new(
-                "E_NSTO_ARENA_EXHAUSTED",
+                StoreLinkedPortError::ArenaExhausted.code(),
                 "RX arena has insufficient space for artifact mapping",
             ));
         }
@@ -633,7 +614,7 @@ pub fn decode_hex_32(raw: &str, field: &str) -> Result<[u8; 32], Failure> {
     let bytes = raw.as_bytes();
     if bytes.len() != 64 {
         return Err(Failure::new(
-            "E_NSTO_INVALID_HEX",
+            StoreLinkedPortError::InvalidHex.code(),
             format!("field `{field}` must be 64 lowercase hex chars, got {}", bytes.len()),
         ));
     }
@@ -651,7 +632,7 @@ fn decode_nibble(b: u8, field: &str) -> Result<u8, Failure> {
         b'0'..=b'9' => Ok(b - b'0'),
         b'a'..=b'f' => Ok(b - b'a' + 10),
         _ => Err(Failure::new(
-            "E_NSTO_INVALID_HEX",
+            StoreLinkedPortError::InvalidHex.code(),
             format!("field `{field}` contains non-lowercase-hex byte 0x{b:02x}"),
         )),
     }
@@ -739,6 +720,9 @@ pub struct StoreLinkedBaseTableEngine<M: StoreLinkedRxMapperPort, C: MonotonicCl
     core_table: ArtifactBaseTableCore,
     admitted_at: Vec<MonotonicNanos>,
     digest_to_slot: BTreeMap<[u8; 32], u32>,
+    /// Fixed-size per-slot dependency adjacency bitmask (`MAX_BASE_SLOTS == 64`):
+    /// bit `v` in `slot_dep_masks[u]` is set iff slot `u` depends on slot `v`.
+    slot_dep_masks: [u64; MAX_BASE_SLOTS],
     stats: StoreLinkedTableStats,
 }
 
@@ -752,6 +736,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             core_table: ArtifactBaseTableCore::new(),
             admitted_at: Vec::new(),
             digest_to_slot: BTreeMap::new(),
+            slot_dep_masks: [0u64; MAX_BASE_SLOTS],
             stats: StoreLinkedTableStats {
                 cold_admissions: 0,
                 warm_hits: 0,
@@ -769,7 +754,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
     ) -> Result<Self, Failure> {
         if max_slots == 0 || max_slots > MAX_BASE_SLOTS {
             return Err(Failure::new(
-                "E_NSTO_BAD_TABLE_CAPACITY",
+                StoreLinkedPortError::BadTableCapacity.code(),
                 format!("max_slots {max_slots} outside [1..={MAX_BASE_SLOTS}]"),
             ));
         }
@@ -952,7 +937,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                 for (idx, dep) in artifact.deps().iter().enumerate() {
                     if !self.digest_to_slot.contains_key(&dep.dep_artifact_blake3) {
                         return Err(Failure::new(
-                            "E_NSTO_DEP_NOT_ADMITTED",
+                            StoreLinkedPortError::DepNotAdmitted.code(),
                             format!(
                                 "dependency slot {idx} ({}) is not admitted in ArtifactBaseTable",
                                 encode_hex_32(&dep.dep_artifact_blake3)
@@ -975,6 +960,10 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         }
 
         let artifact_key = artifact.artifact_blake3();
+        let next_slot_idx = self.core_table.len();
+        let candidate_masks = self.compute_candidate_dep_masks_for_admit(next_slot_idx, &artifact);
+        Self::validate_dep_graph_acyclic_masks(next_slot_idx.saturating_add(1), &candidate_masks)?;
+
         let base_addr = self
             .mapper
             .map_immutable_rx(&artifact_key, artifact.code_bytes())?;
@@ -988,12 +977,132 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         let admitted_at = self.clock.now_nanos();
         self.admitted_at.push(admitted_at);
         self.digest_to_slot.insert(artifact_key, dep_slot_index);
+        self.slot_dep_masks = candidate_masks;
         self.stats.cold_admissions = self.stats.cold_admissions.saturating_add(1);
 
         let slot = self.core_table.slot(dep_idx).ok_or_else(|| {
             Failure::new(NstoErrorKind::InvalidBaseSlotIndex.code(), "inserted slot missing")
         })?;
         self.build_admit_response(slot, admitted_at, false, false)
+    }
+
+    fn compute_candidate_dep_masks_for_admit(
+        &self,
+        new_slot_idx: usize,
+        artifact: &NstoArtifact,
+    ) -> [u64; MAX_BASE_SLOTS] {
+        let mut masks = self.slot_dep_masks;
+        let new_key = artifact.artifact_blake3();
+        let mut new_mask = 0u64;
+        for dep in artifact.deps() {
+            if ct_root_eq(&dep.dep_artifact_blake3, &new_key) && new_slot_idx < MAX_BASE_SLOTS {
+                new_mask |= 1u64 << new_slot_idx;
+            } else if let Some(&target_slot) = self.digest_to_slot.get(&dep.dep_artifact_blake3) {
+                let target_usize = target_slot as usize;
+                if target_usize < MAX_BASE_SLOTS {
+                    new_mask |= 1u64 << target_usize;
+                }
+            }
+        }
+        if new_slot_idx < MAX_BASE_SLOTS {
+            masks[new_slot_idx] = new_mask;
+            // Under AllowUnresolvedDeps, an existing slot may have declared a forward dep on `new_key`.
+            for existing_idx in 0..self.core_table.len() {
+                if let Some(existing_slot) = self.core_table.slot(existing_idx) {
+                    if existing_slot
+                        .artifact()
+                        .deps()
+                        .iter()
+                        .any(|d| ct_root_eq(&d.dep_artifact_blake3, &new_key))
+                    {
+                        masks[existing_idx] |= 1u64 << new_slot_idx;
+                    }
+                }
+            }
+        }
+        masks
+    }
+
+    fn compute_candidate_dep_masks_for_hotswap(
+        &self,
+        slot_usize: usize,
+        old_key: [u8; 32],
+        new_artifact: &NstoArtifact,
+    ) -> [u64; MAX_BASE_SLOTS] {
+        let mut masks = self.slot_dep_masks;
+        let new_key = new_artifact.artifact_blake3();
+        let mut new_mask = 0u64;
+        for dep in new_artifact.deps() {
+            if (ct_root_eq(&dep.dep_artifact_blake3, &new_key)
+                || ct_root_eq(&dep.dep_artifact_blake3, &old_key))
+                && slot_usize < MAX_BASE_SLOTS
+            {
+                new_mask |= 1u64 << slot_usize;
+            } else if let Some(&target_slot) = self.digest_to_slot.get(&dep.dep_artifact_blake3) {
+                let target_usize = target_slot as usize;
+                if target_usize < MAX_BASE_SLOTS {
+                    new_mask |= 1u64 << target_usize;
+                }
+            }
+        }
+        if slot_usize < MAX_BASE_SLOTS {
+            masks[slot_usize] = new_mask;
+            // Existing slots that depended on `old_key` (or any prior generation of `slot_usize`)
+            // retain their bit `slot_usize` in `masks[existing_idx]`; also link any existing slot
+            // that had declared an unresolved forward dep on `new_key`.
+            for existing_idx in 0..self.core_table.len() {
+                if existing_idx == slot_usize {
+                    continue;
+                }
+                if let Some(existing_slot) = self.core_table.slot(existing_idx) {
+                    if existing_slot
+                        .artifact()
+                        .deps()
+                        .iter()
+                        .any(|d| ct_root_eq(&d.dep_artifact_blake3, &new_key))
+                    {
+                        masks[existing_idx] |= 1u64 << slot_usize;
+                    }
+                }
+            }
+        }
+        masks
+    }
+
+    fn validate_dep_graph_acyclic_masks(
+        num_nodes: usize,
+        masks: &[u64; MAX_BASE_SLOTS],
+    ) -> Result<(), Failure> {
+        let mut edge_from: Vec<usize> = Vec::new();
+        let mut edge_to: Vec<usize> = Vec::new();
+        for (u, &mask) in masks.iter().enumerate().take(num_nodes) {
+            for v in 0..num_nodes {
+                if (mask & (1u64 << v)) != 0 {
+                    edge_from.push(u);
+                    edge_to.push(v);
+                }
+            }
+        }
+        let mut rank_buf = alloc::vec![0usize; num_nodes];
+        validate_nsto_dep_graph_acyclic(num_nodes, &edge_from, &edge_to, &mut rank_buf).map_err(
+            |err| match err {
+                NstoDepCoreError::DepGraphCycle => Failure::new(
+                    StoreLinkedPortError::DepGraphCycle.code(),
+                    "ArtifactBaseTable dependency graph contains a cycle (rejected fail-closed)",
+                ),
+                NstoDepCoreError::DepGraphEdgeSliceMismatch
+                | NstoDepCoreError::DepGraphRankBufTooShort
+                | NstoDepCoreError::DepGraphNodeOutOfBounds
+                | NstoDepCoreError::DepRecordOutOfBounds
+                | NstoDepCoreError::InvalidHotswapSlot
+                | NstoDepCoreError::HotswapOldKeyMismatch
+                | NstoDepCoreError::HotswapDepEvicted
+                | NstoDepCoreError::HotswapDepNotAdmitted => Failure::new(
+                    StoreLinkedPortError::DepGraphCycle.code(),
+                    "ArtifactBaseTable dependency graph validation failed",
+                ),
+            },
+        )
     }
 
     fn hot_swap_artifact_inner(
@@ -1023,7 +1132,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         let old_key = old_slot.artifact().artifact_blake3();
         if !ct_root_eq(&old_key, &expected_old) {
             return Err(Failure::new(
-                "E_NSTO_HOTSWAP_OLD_PIN_MISMATCH",
+                StoreLinkedPortError::HotswapOldPinMismatch.code(),
                 format!(
                     "slot {dep_slot_index} holds {} != expected old {}",
                     encode_hex_32(&old_key),
@@ -1044,7 +1153,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
         if let Some(&existing_slot) = self.digest_to_slot.get(&new_key) {
             if existing_slot != *dep_slot_index {
                 return Err(Failure::new(
-                    "E_NSTO_HOTSWAP_DUPLICATE_ARTIFACT",
+                    StoreLinkedPortError::HotswapDuplicateArtifact.code(),
                     format!(
                         "hot-swap target artifact is already admitted at distinct slot {existing_slot}"
                     ),
@@ -1084,10 +1193,15 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
                             "hot-swap dependency is not admitted in ArtifactBaseTable"
                         }
                     };
-                    Failure::new("E_NSTO_DEP_NOT_ADMITTED", detail)
+                    Failure::new(StoreLinkedPortError::DepNotAdmitted.code(), detail)
                 })?;
             }
         }
+
+        // Enforce Verus-verified global DAG acyclicity across ALL slots BEFORE mapping RX pages.
+        let candidate_masks =
+            self.compute_candidate_dep_masks_for_hotswap(slot_usize, old_key, &new_artifact);
+        Self::validate_dep_graph_acyclic_masks(self.core_table.len(), &candidate_masks)?;
 
         let new_base = self
             .mapper
@@ -1107,6 +1221,7 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTableEngi
             let _ = self.digest_to_slot.remove(&old_key);
         }
         self.digest_to_slot.insert(new_key, *dep_slot_index);
+        self.slot_dep_masks = candidate_masks;
         self.stats.hot_swaps = self.stats.hot_swaps.saturating_add(1);
 
         let updated = self.core_table.slot(slot_usize).ok_or_else(|| {
@@ -1176,5 +1291,141 @@ impl<M: StoreLinkedRxMapperPort, C: MonotonicClockPort> StoreLinkedBaseTablePort
 
     fn stats(&self) -> StoreLinkedTableStats {
         self.stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ports::FixedMonotonicClock;
+    use noble_verify_core::store_linked::{build_nsto_bytes, NstoDepRecord, NstoEntrySpec};
+
+    fn make_x86_nsto(contract_tag: u8, body_byte: u8, deps: &[([u8; 32], u8)]) -> Vec<u8> {
+        let dep_recs: Vec<NstoDepRecord> = deps
+            .iter()
+            .map(|&(art_b3, abi_tag)| NstoDepRecord {
+                dep_artifact_blake3: art_b3,
+                dep_abi_id: [abi_tag; 32],
+            })
+            .collect();
+        let entry = NstoEntrySpec {
+            contract_id: [contract_tag; 32],
+            body: alloc::vec![0xB8, body_byte, 0x00, 0x00, 0x00, 0xC3],
+            stack_bound_bytes: 64,
+            cap_mask: 0x01,
+        };
+        build_nsto_bytes(CoreNstoIsa::X86_64Baseline, &dep_recs, &[entry]).expect("build NSTO")
+    }
+
+    #[test]
+    fn hotswap_rejects_two_slot_mutual_cycle_fail_closed() {
+        let mapper = DeterministicArenaRxMapper::new(0x4000_0000, 64 * 4096).expect("arena");
+        let clock = FixedMonotonicClock::new(MonotonicNanos::new(100));
+        let mut engine =
+            StoreLinkedBaseTableEngine::new(mapper, clock, DepAdmissionPolicy::RequireDepsAdmitted);
+
+        // Slot 0: artifact A0 (no deps)
+        let a0_bytes = make_x86_nsto(0x11, 0x01, &[]);
+        let a0_b3 = compute_nsto_artifact_blake3(&a0_bytes);
+        let r0 = engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&a0_b3),
+                nsto_bytes: a0_bytes,
+            })
+            .expect("admit slot 0");
+        assert_eq!(r0.dep_slot_index, 0);
+
+        // Slot 1: artifact B depending on slot 0 (A0) -> DAG: 1 -> 0 (acyclic)
+        let b_bytes = make_x86_nsto(0x22, 0x02, &[(a0_b3, 0xA0)]);
+        let b_b3 = compute_nsto_artifact_blake3(&b_bytes);
+        let r1 = engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&b_b3),
+                nsto_bytes: b_bytes,
+            })
+            .expect("admit slot 1");
+        assert_eq!(r1.dep_slot_index, 1);
+
+        let table_before = engine.table_blake3();
+        let maps_before = engine.mapper().map_invocations();
+
+        // Attempt to hot-swap slot 0 (A0 -> A1) where A1 depends on slot 1 (B):
+        // forms mutual cycle slot 0 <-> slot 1!
+        let a1_cycle_bytes = make_x86_nsto(0x11, 0x03, &[(b_b3, 0xB0)]);
+        let a1_cycle_b3 = compute_nsto_artifact_blake3(&a1_cycle_bytes);
+        let err = engine
+            .hot_swap_artifact(&StoreLinkedHotSwapRequest {
+                dep_slot_index: 0,
+                expected_old_artifact_blake3: encode_hex_32(&a0_b3),
+                expected_new_artifact_blake3: encode_hex_32(&a1_cycle_b3),
+                new_nsto_bytes: a1_cycle_bytes,
+            })
+            .expect_err("2-slot mutual cycle MUST be rejected fail-closed");
+
+        assert_eq!(err.code(), StoreLinkedPortError::DepGraphCycle.code());
+        assert_eq!(
+            engine.table_blake3(),
+            table_before,
+            "rejected cyclic hot-swap must not mutate ArtifactBaseTable"
+        );
+        assert_eq!(
+            engine.mapper().map_invocations(),
+            maps_before,
+            "rejected cyclic hot-swap must not allocate RX pages"
+        );
+        assert_eq!(engine.stats().denials, 1);
+        assert_eq!(engine.stats().hot_swaps, 0);
+
+        // Positive control: acyclic hot-swap of slot 0 (A0 -> A1_ok with no deps) succeeds!
+        let a1_ok_bytes = make_x86_nsto(0x11, 0x04, &[]);
+        let a1_ok_b3 = compute_nsto_artifact_blake3(&a1_ok_bytes);
+        let swapped = engine
+            .hot_swap_artifact(&StoreLinkedHotSwapRequest {
+                dep_slot_index: 0,
+                expected_old_artifact_blake3: encode_hex_32(&a0_b3),
+                expected_new_artifact_blake3: encode_hex_32(&a1_ok_b3),
+                new_nsto_bytes: a1_ok_bytes,
+            })
+            .expect("acyclic hot-swap must succeed");
+        assert_eq!(swapped.dep_slot_index, 0);
+        assert!(swapped.hot_swapped);
+    }
+
+    #[test]
+    fn hotswap_rejects_two_slot_cycle_under_allow_unresolved_deps() {
+        let mapper = DeterministicArenaRxMapper::new(0x5000_0000, 64 * 4096).expect("arena");
+        let clock = FixedMonotonicClock::new(MonotonicNanos::new(200));
+        let mut engine =
+            StoreLinkedBaseTableEngine::new(mapper, clock, DepAdmissionPolicy::AllowUnresolvedDeps);
+
+        let a0_bytes = make_x86_nsto(0x31, 0x01, &[]);
+        let a0_b3 = compute_nsto_artifact_blake3(&a0_bytes);
+        engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&a0_b3),
+                nsto_bytes: a0_bytes,
+            })
+            .expect("admit slot 0");
+
+        let b_bytes = make_x86_nsto(0x32, 0x02, &[(a0_b3, 0xC0)]);
+        let b_b3 = compute_nsto_artifact_blake3(&b_bytes);
+        engine
+            .admit_artifact(&StoreLinkedAdmitRequest {
+                expected_artifact_blake3: encode_hex_32(&b_b3),
+                nsto_bytes: b_bytes,
+            })
+            .expect("admit slot 1");
+
+        let a1_cycle_bytes = make_x86_nsto(0x31, 0x03, &[(b_b3, 0xD0)]);
+        let a1_cycle_b3 = compute_nsto_artifact_blake3(&a1_cycle_bytes);
+        let err = engine
+            .hot_swap_artifact(&StoreLinkedHotSwapRequest {
+                dep_slot_index: 0,
+                expected_old_artifact_blake3: encode_hex_32(&a0_b3),
+                expected_new_artifact_blake3: encode_hex_32(&a1_cycle_b3),
+                new_nsto_bytes: a1_cycle_bytes,
+            })
+            .expect_err("2-slot mutual cycle MUST be rejected even under AllowUnresolvedDeps");
+        assert_eq!(err.code(), StoreLinkedPortError::DepGraphCycle.code());
     }
 }

@@ -129,8 +129,8 @@ static bool test_tamper_rejected(const uint8_t *orig, size_t len, size_t flip_of
         fprintf(stderr, "FAIL: tamper %s was unexpectedly admitted!\n", label);
         return false;
     }
-    if (pkg.exec_map != NULL || mmaps_after != mmaps_before) {
-        fprintf(stderr, "FAIL: tamper %s triggered PROT_EXEC mmap (%llu -> %llu)!\n",
+    if (pkg.exec_map != NULL || pkg.fd != -1 || pkg.header.total_file_len != 0 || mmaps_after != mmaps_before) {
+        fprintf(stderr, "FAIL: tamper %s left uncleared out or triggered PROT_EXEC mmap (%llu -> %llu)!\n",
                 label, (unsigned long long)mmaps_before, (unsigned long long)mmaps_after);
         return false;
     }
@@ -214,15 +214,29 @@ int main(int argc, char **argv) {
     all_tamper_ok &= test_tamper_rejected(
         raw, raw_len, (size_t)(hdr_copy.metadata_off + hdr_copy.metadata_len), tmp_dir, "padding_full",
         NOBLE_NPKG_OPEN_FULL, "E_NPKG_PADDING_TAMPER");
+    all_tamper_ok &= test_tamper_rejected(
+        raw, raw_len, (size_t)(hdr_copy.metadata_off + hdr_copy.metadata_len), tmp_dir, "padding_fast",
+        NOBLE_NPKG_OPEN_FAST_PIC, "E_NPKG_PADDING_TAMPER");
+    if (hdr_copy.metadata_len > 0) {
+        all_tamper_ok &= test_tamper_rejected(
+            raw, raw_len, (size_t)hdr_copy.metadata_off, tmp_dir, "metadata_fast",
+            NOBLE_NPKG_OPEN_FAST_PIC, "E_NPKG_METADATA_HASH_MISMATCH");
+    }
     if (hdr_copy.witness_len > 0) {
         all_tamper_ok &= test_tamper_rejected(
             raw, raw_len, (size_t)hdr_copy.witness_off, tmp_dir, "witness_full",
             NOBLE_NPKG_OPEN_FULL, "E_NPKG_WITNESS_HASH_MISMATCH");
+        all_tamper_ok &= test_tamper_rejected(
+            raw, raw_len, (size_t)hdr_copy.witness_off, tmp_dir, "witness_fast",
+            NOBLE_NPKG_OPEN_FAST_PIC, "E_NPKG_WITNESS_HASH_MISMATCH");
     }
     if (hdr_copy.approval_len > 0) {
         all_tamper_ok &= test_tamper_rejected(
             raw, raw_len, (size_t)hdr_copy.approval_off, tmp_dir, "approval_full",
             NOBLE_NPKG_OPEN_FULL, "E_NPKG_APPROVAL_HASH_MISMATCH");
+        all_tamper_ok &= test_tamper_rejected(
+            raw, raw_len, (size_t)hdr_copy.approval_off, tmp_dir, "approval_fast",
+            NOBLE_NPKG_OPEN_FAST_PIC, "E_NPKG_APPROVAL_HASH_MISMATCH");
     }
 
     free(raw);
@@ -290,6 +304,38 @@ int main(int argc, char **argv) {
         bm_port.unmap_rx(bm_port.ctx, rx1, sizeof(dummy_code));
         if (bm_arena.used != 4096u) {
             fprintf(stderr, "FAIL: bm arena rewound used=%zu despite mark_rw==NULL\n", bm_arena.used);
+            return 1;
+        }
+        /* Unaligned rx_base MUST be ignored fail-closed by unmap_rx_ */
+        uint64_t unmaps_before = bm_arena.unmap_rx_calls;
+        bm_port.unmap_rx(bm_port.ctx, (uint8_t *)rx1 + 16, sizeof(dummy_code));
+        if (bm_arena.unmap_rx_calls != unmaps_before) {
+            fprintf(stderr, "FAIL: bm unmap_rx accepted unaligned rx_base\n");
+            return 1;
+        }
+
+        /* Non-fat .npkg lookup MUST enforce host ISA eligibility */
+        noble_npkg_sym_t foreign_sym;
+        memset(&foreign_sym, 0, sizeof(foreign_sym));
+        memcpy(foreign_sym.name, "foreign_kernel", 14);
+#if defined(__x86_64__)
+        memcpy(foreign_sym.isa, "aarch64+neon", 12);
+#else
+        memcpy(foreign_sym.isa, "x86_64+avx512vl", 15);
+#endif
+        foreign_sym.offset = 0u;
+        foreign_sym.size = 16u;
+        noble_npkg_t nonfat_pkg;
+        memset(&nonfat_pkg, 0, sizeof(nonfat_pkg));
+        nonfat_pkg.fd = -1;
+        nonfat_pkg.header.flags = NOBLE_NPKG_FLAG_HAS_EXEC_TEXT; /* non-fat */
+        nonfat_pkg.syms = &foreign_sym;
+        nonfat_pkg.sym_count = 1u;
+        nonfat_pkg.exec_map = dummy_code;
+        nonfat_pkg.exec_map_len = sizeof(dummy_code);
+        if (noble_npkg_lookup_sym(&nonfat_pkg, "foreign_kernel") != NULL ||
+            noble_npkg_lookup(&nonfat_pkg, "foreign_kernel") != NULL) {
+            fprintf(stderr, "FAIL: non-fat noble_npkg_lookup_sym admitted incompatible host ISA\n");
             return 1;
         }
     }

@@ -743,6 +743,70 @@ pub fn check_subsumption(
     }
 
     let mut grade_violation_recorded = false;
+    for (role, map) in [("Old", &g_old_map), ("New", &g_new_map)] {
+        for (k, v) in map {
+            if UPPER_BOUND_GRADES.contains(&k.as_str()) {
+                if !matches!(v, CanonValue::Int(_)) {
+                    grade_violation_recorded = true;
+                    violations.push(Violation {
+                        dimension: format!("sparse_grades.{k}"),
+                        code: None,
+                        reason: format!(
+                            "{role} contract sparse_grades.{k} must be an integer (fail-closed)"
+                        ),
+                        new_val: g_new_map
+                            .get(k)
+                            .map(CanonValue::to_serde_value)
+                            .unwrap_or(Value::Null),
+                        old_val: g_old_map
+                            .get(k)
+                            .map(CanonValue::to_serde_value)
+                            .unwrap_or(Value::Null),
+                    });
+                }
+            } else if k == "float_mode" {
+                let valid_mode = matches!(
+                    v,
+                    CanonValue::Str(s) if parse_float_precision_mode(s).is_some()
+                );
+                if !valid_mode {
+                    grade_violation_recorded = true;
+                    violations.push(Violation {
+                        dimension: "sparse_grades.float_mode".to_string(),
+                        code: None,
+                        reason: format!(
+                            "{role} contract sparse_grades.float_mode has unrecognized or non-string precision mode (fail-closed)"
+                        ),
+                        new_val: g_new_map
+                            .get("float_mode")
+                            .map(CanonValue::to_serde_value)
+                            .unwrap_or(Value::Null),
+                        old_val: g_old_map
+                            .get("float_mode")
+                            .map(CanonValue::to_serde_value)
+                            .unwrap_or(Value::Null),
+                    });
+                }
+            } else {
+                grade_violation_recorded = true;
+                violations.push(Violation {
+                    dimension: format!("sparse_grades.{k}"),
+                    code: None,
+                    reason: format!(
+                        "{role} contract sparse_grades contains unrecognized key \"{k}\" (fail-closed)"
+                    ),
+                    new_val: g_new_map
+                        .get(k)
+                        .map(CanonValue::to_serde_value)
+                        .unwrap_or(Value::Null),
+                    old_val: g_old_map
+                        .get(k)
+                        .map(CanonValue::to_serde_value)
+                        .unwrap_or(Value::Null),
+                });
+            }
+        }
+    }
     for &grade_key in UPPER_BOUND_GRADES {
         if let Some(CanonValue::Int(old_bound)) = g_old_map.get(grade_key) {
             match g_new_map.get(grade_key) {

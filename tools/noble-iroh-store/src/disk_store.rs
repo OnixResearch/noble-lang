@@ -286,6 +286,10 @@ impl DiskPeerBook {
     }
 
     pub fn upsert_learned_peer(&mut self, addr: EndpointAddr) -> bool {
+        // Configured/pinned seed peers are immutable against untrusted gossip overwrites.
+        if self.seed_peers.contains(&addr.id) {
+            return false;
+        }
         if let std::collections::btree_map::Entry::Occupied(mut e) = self.peers.entry(addr.id) {
             e.insert(addr);
             return true;
@@ -639,6 +643,41 @@ mod tests {
         assert!(book.is_seed(&seed_a.id));
         assert!(!book.evict_non_seed_peer(&seed_a.id), "seed peers must never be evicted");
         assert!(book.len() <= MAX_PERSISTED_PEERS);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gossip_learned_peer_cannot_overwrite_pinned_seed_peer_addr() {
+        let dir = temp_data_dir("seed-peer-immutable");
+        let layout = DataDirLayout::open(dir.clone()).unwrap();
+        let mut book = DiskPeerBook::open(layout.peers_path().to_path_buf()).unwrap();
+
+        let seed_id = SecretKey::generate().public();
+        let legit_sock: std::net::SocketAddr = "127.0.0.1:41001".parse().unwrap();
+        let spoof_sock: std::net::SocketAddr = "198.51.100.77:9999".parse().unwrap();
+        let pinned_seed = EndpointAddr::from_parts(seed_id, [iroh::TransportAddr::Ip(legit_sock)]);
+        let spoofed_gossip =
+            EndpointAddr::from_parts(seed_id, [iroh::TransportAddr::Ip(spoof_sock)]);
+
+        assert!(book.register_seed_peer(pinned_seed.clone()));
+        assert!(
+            !book.upsert_learned_peer(spoofed_gossip),
+            "untrusted gossip MUST NOT overwrite a pinned seed peer EndpointAddr"
+        );
+        assert_eq!(
+            book.get(&seed_id),
+            Some(pinned_seed.clone()),
+            "pinned seed EndpointAddr must remain unchanged in memory"
+        );
+
+        book.save().unwrap();
+        let reloaded = DiskPeerBook::open(layout.peers_path().to_path_buf()).unwrap();
+        assert_eq!(
+            reloaded.get(&seed_id),
+            Some(pinned_seed),
+            "pinned seed EndpointAddr must remain unchanged on disk"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

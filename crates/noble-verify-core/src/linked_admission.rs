@@ -2471,8 +2471,24 @@ fn prove_expr_dominates(
             try_extract_affine_over_domain(&poly_r, domain),
         ) {
             let (mins, maxs, has_max) = domain_box_slices(domain);
-            if prove_affine_dominates_domain(dc, &dcoeffs, rc, &rcoeffs, &mins, &maxs, &has_max).is_ok() {
-                return Ok(true);
+            match prove_affine_dominates_domain(dc, &dcoeffs, rc, &rcoeffs, &mins, &maxs, &has_max) {
+                Ok(()) => return Ok(true),
+                Err(BoundDominanceError::InvalidDomainBounds) => {
+                    return Err(LinkedAdmissionError::new(
+                        E_LINKED_TRANSITIVE_INCOMPATIBLE,
+                        "invalid InputDomain bounds (min > max) rejected by Verus bound_dominance_core",
+                    ));
+                }
+                Err(
+                    BoundDominanceError::DimensionMismatch
+                    | BoundDominanceError::UnboundedDeficit
+                    | BoundDominanceError::UnboundedVariable
+                    | BoundDominanceError::ArithmeticOverflow
+                    | BoundDominanceError::NotDominated
+                    | BoundDominanceError::U64Overflow
+                    | BoundDominanceError::SiblingRangeOverflow
+                    | BoundDominanceError::SiblingRangesOverlap,
+                ) => {}
             }
         } else {
             let all_monos: BTreeSet<&Monomial> = poly_d.keys().chain(poly_r.keys()).collect();

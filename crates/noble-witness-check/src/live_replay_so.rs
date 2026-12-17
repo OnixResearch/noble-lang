@@ -1027,6 +1027,47 @@ impl ParsedExportDag {
         }
     }
 
+    fn verify_bitvec_width_8(&self, term: &ByteEvalTerm) -> Result<(), WitnessCheckError> {
+        let (head, args) = self.collect_app_spine(term.0, term.1.clone())?;
+        if args.is_empty() {
+            if let Some(DagExpr {
+                digest: _,
+                kind: DagExprKind::NatVal(s),
+            }) = self.exprs.get(&head)
+            {
+                if s == "8" {
+                    return Ok(());
+                }
+            }
+            return Err(werr(
+                "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+                format!("BitVec.ofNat width must be exact literal 8 (expr {head})"),
+            ));
+        }
+        if args.len() == 3 && self.const_name(head) == Some("OfNat.ofNat") {
+            let ty_nm = self.resolve_zero_arg_const(&args[0])?;
+            if ty_nm != "Nat" {
+                return Err(werr(
+                    "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+                    format!("BitVec.ofNat width OfNat target must be `Nat`, found `{ty_nm}`"),
+                ));
+            }
+            let lit_str = self.decode_exact_nat_lit(&args[1])?;
+            let (inst_head, inst_args) = self.collect_app_spine(args[2].0, args[2].1.clone())?;
+            if self.const_name(inst_head) == Some("instOfNatNat")
+                && inst_args.len() == 1
+                && lit_str == "8"
+                && self.decode_exact_nat_lit(&inst_args[0])? == "8"
+            {
+                return Ok(());
+            }
+        }
+        Err(werr(
+            "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH",
+            "BitVec.ofNat width argument must be exact 8",
+        ))
+    }
+
     fn decode_u8_expr(&self, term: ByteEvalTerm) -> Result<u8, WitnessCheckError> {
         let mut cur = term;
         for _ in 0..64 {
@@ -1068,11 +1109,12 @@ impl ParsedExportDag {
                 cur = args[1].clone();
                 continue;
             }
-            if (nm == "UInt8.ofNat" || nm == "UInt8.mk") && args.len() == 1 {
+            if (nm == "UInt8.ofNat" || nm == "UInt8.ofBitVec") && args.len() == 1 {
                 cur = args[0].clone();
                 continue;
             }
             if nm == "BitVec.ofNat" && args.len() == 2 {
+                self.verify_bitvec_width_8(&args[0])?;
                 cur = args[1].clone();
                 continue;
             }
@@ -1590,6 +1632,19 @@ const STANDALONE_PINNED_LEAN435_PRELUDE_DECLS: &[(&str, &str)] = &[
     ("instOfNatNat", "63c0868c131166e1ac69b6cd3d9fc5b14e8fb139248fc5889fc92beb909c7a0d"),
     ("UInt8.instOfNat", "bc241a23002026e04227ff42a95895a6a83aecb8f735b42a8f2f53ad6226477b"),
     ("UInt8.ofNat", "af0074fb8a47133db35f30787998a29016315ad9ba04a1e9362da5015ab2b943"),
+    ("UInt8.ofBitVec", "4f2b7edd78c7a966ea65528873b5777c6db173ff08d5ef3e8f161128f339b558"),
+    ("Nat.zero", "028c938e9241221c517c9028317f5f51b21b8019573431ef7666a11431726bb5"),
+    ("List.nil", "0a087ac32a07f858d36eab8c6444f6c343e2f3f1650cf2f9ba897b617efd7915"),
+    ("List.cons", "e584e10dc2933054a696125708ada9569cfae7cf6b56de2be8ae873851e965c6"),
+    ("List.append", "7b930c46030fd9a1d5643668b93a9ac7481fdcb5a37b49446ef8352cfb5524c8"),
+    ("List.flatten", "c3c4daea69ab1950829e3fc8ce1b815398a3799633d58ef38b75b22a87b726b7"),
+    ("Append", "f1fd47e3ebecce5e97054445037d66141f1cbb3b984d888deb61953be5f6dd28"),
+    ("Append.append", "f5a26cd7c874ebf165aec0e12c95a6f9f5ebd8cce844aaa633a599a1649f55ec"),
+    ("HAppend", "17d61f8e6f8eb23433bb65ae62dd38c64a54d0d69186598051e029138c1050fc"),
+    ("HAppend.hAppend", "c1bc342659dd20d1bc142a93c536fba694e4ace4fdb45531d283417a9c3273b4"),
+    ("instHAppendOfAppend", "9544f6de11b6a116b5436ae62768c0055743ac5b198f52fbf9caeb11b1b812f7"),
+    ("List.instAppend", "e669f6e527d48c178d0c51a79dd0f4f207a8d04fd463123228de6b0463c01911"),
+    ("BitVec.ofNat", "a8e99e0e7ea9f718e17b804f31aea92dc8d84faf07aaaac25ff3d560445d988c"),
     ("Fin", "0c52dddb261078819358e826141273ee92c6081485ead0722c8fd239564fd78f"),
     ("Char", "93ae69b2cf6c9b70880c1892674470ca689ffe9f58037bf2421f3cf81e7775d6"),
 ];
@@ -2049,5 +2104,84 @@ mod tests {
             };
             assert_eq!(err_nat.code, "E_WITNESS_LIVE_REPLAY_FAILED");
         }
+    }
+
+    #[test]
+    fn r2_p0_5_standalone_rejects_forged_list_append_and_non_u8_bitvec_width() {
+        // 1. Forged `def List.append := List.nil` in standalone export MUST be rejected by prelude pin.
+        let forged_list_append = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"List\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"append\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"def\":{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\"}}\n"
+        );
+        let err = super::verify_standalone_export_axiom_and_prelude_pins(
+            forged_list_append.as_bytes(),
+            "sym_forged_list_append",
+        )
+        .expect_err("forged `def List.append` MUST fail closed in standalone replay");
+        assert_eq!(err.code, "E_WITNESS_LIVE_REPLAY_FAILED");
+        assert!(
+            err.message.contains("forged Lean 4.35 prelude decl `List.append`"),
+            "unexpected err: {}",
+            err.message
+        );
+
+        // 2. Also verify all 5 other newly pinned prelude operators reject forged defs.
+        for (parent, leaf, full) in [
+            ("List", "flatten", "List.flatten"),
+            ("HAppend", "hAppend", "HAppend.hAppend"),
+            ("", "instHAppendOfAppend", "instHAppendOfAppend"),
+            ("List", "instAppend", "List.instAppend"),
+            ("BitVec", "ofNat", "BitVec.ofNat"),
+        ] {
+            let ndjson = if parent.is_empty() {
+                format!(
+                    "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n\
+                     {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{leaf}\"}}}}\n\
+                     {{\"ie\":0,\"sort\":0}}\n\
+                     {{\"def\":{{\"name\":1,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\"}}}}\n"
+                )
+            } else {
+                format!(
+                    "{{\"meta\":{{\"format\":{{\"version\":\"3.1.0\"}}}}}}\n\
+                     {{\"in\":1,\"str\":{{\"pre\":0,\"str\":\"{parent}\"}}}}\n\
+                     {{\"in\":2,\"str\":{{\"pre\":1,\"str\":\"{leaf}\"}}}}\n\
+                     {{\"ie\":0,\"sort\":0}}\n\
+                     {{\"def\":{{\"name\":2,\"levelParams\":[],\"type\":0,\"value\":0,\"hints\":\"opaque\",\"safety\":\"safe\"}}}}\n"
+                )
+            };
+            let e = super::verify_standalone_export_axiom_and_prelude_pins(ndjson.as_bytes(), "sym_forged")
+                .expect_err(&format!("forged `{full}` MUST fail closed"));
+            assert_eq!(e.code, "E_WITNESS_LIVE_REPLAY_FAILED");
+            assert!(
+                e.message.contains(&format!("forged Lean 4.35 prelude decl `{full}`")),
+                "unexpected err for {full}: {}",
+                e.message
+            );
+        }
+
+        // 3. `BitVec.ofNat` with bitwidth != 8 (e.g., 16) MUST fail closed in `decode_u8_expr`,
+        //    while exact bitwidth 8 succeeds.
+        let bv_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BitVec\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":1,\"str\":\"ofNat\"}}\n",
+            "{\"ie\":0,\"const\":{\"name\":2,\"us\":[]}}\n",
+            "{\"ie\":1,\"natVal\":\"8\"}\n",
+            "{\"ie\":2,\"natVal\":\"16\"}\n",
+            "{\"ie\":3,\"natVal\":\"42\"}\n",
+            "{\"ie\":4,\"app\":{\"fn\":0,\"arg\":1}}\n",
+            "{\"ie\":5,\"app\":{\"fn\":4,\"arg\":3}}\n",
+            "{\"ie\":6,\"app\":{\"fn\":0,\"arg\":2}}\n",
+            "{\"ie\":7,\"app\":{\"fn\":6,\"arg\":3}}\n"
+        );
+        let dag = super::ParsedExportDag::parse(bv_ndjson.as_bytes()).expect("valid synthetic bv dag");
+        assert_eq!(dag.decode_u8_expr((5, None)).expect("BitVec.ofNat 8 42 must decode"), 42u8);
+        let bad_w = dag
+            .decode_u8_expr((7, None))
+            .expect_err("BitVec.ofNat 16 42 MUST fail closed");
+        assert_eq!(bad_w.code, "E_WITNESS_LIVE_REPLAY_BINDING_MISMATCH");
     }
 }

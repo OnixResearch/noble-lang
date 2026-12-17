@@ -179,10 +179,10 @@ fn monotonic_leaf_increment_child_tree_rollover_and_noble_pcc_verification() {
         // Verify boundary leaves (0,0), (0,31), and post-rollover (1,0) end-to-end with noble-pcc!
         if idx == 0 || idx == 31 || idx == 32 {
             let msg = canonical_approval_signing_message(
-                &ident.dossier_blake3,
-                &ident.spec_id,
-                &ident.contract_id,
-                &ident.abi_id,
+                ident.dossier_blake3(),
+                ident.spec_id(),
+                ident.contract_id(),
+                ident.abi_id(),
                 &approval.approved_by,
                 &approval.approved_at_utc,
             )
@@ -560,10 +560,10 @@ fn verified_dossier_newtype_enforces_hash_recomputation_and_4layer_bindings() {
     let verified = VerifiedDossier::load_and_verify(&dossier_path)
         .expect("committed ML-KEM dossier must mint VerifiedDossier");
     assert_eq!(verified.dossier_schema(), "noble-spec-dossier/v1");
-    assert_eq!(verified.dossier_blake3(), &verified.identity().dossier_blake3);
-    assert_eq!(verified.spec_id(), &verified.identity().spec_id);
-    assert_eq!(verified.contract_id(), &verified.identity().contract_id);
-    assert_eq!(verified.abi_id(), &verified.identity().abi_id);
+    assert_eq!(verified.dossier_blake3(), verified.identity().dossier_blake3());
+    assert_eq!(verified.spec_id(), verified.identity().spec_id());
+    assert_eq!(verified.contract_id(), verified.identity().contract_id());
+    assert_eq!(verified.abi_id(), verified.identity().abi_id());
 
     // Tampering any body field without recomputing dossier_blake3 MUST fail closed!
     let mut val: serde_json::Value =
@@ -572,4 +572,117 @@ fn verified_dossier_newtype_enforces_hash_recomputation_and_4layer_bindings() {
     let err = VerifiedDossier::verify_json_str(&serde_json::to_string(&val).unwrap())
         .expect_err("tampered dossier MUST NOT mint VerifiedDossier");
     assert_eq!(err.code, E_SIGNER_DOSSIER_INVALID);
+
+    // [R2-P1-19] Duplicate keys, UTF-8 BOM, `__proto__`, and unverified mutations MUST fail closed!
+    let raw_good = fs::read_to_string(&dossier_path).unwrap();
+    let with_bom = format!("\u{FEFF}{raw_good}");
+    assert_eq!(
+        VerifiedDossier::verify_json_str(&with_bom)
+            .expect_err("BOM-prefixed dossier MUST fail closed")
+            .code,
+        E_SIGNER_DOSSIER_INVALID
+    );
+    let dup_json = format!("{{\"a\":1,\"a\":2,\"dossier\":{}}}", val["dossier"]);
+    assert_eq!(
+        VerifiedDossier::verify_json_str(&dup_json)
+            .expect_err("duplicate JSON key MUST fail closed")
+            .code,
+        E_SIGNER_DOSSIER_INVALID
+    );
+    let proto_json = format!("{{\"__proto__\":{{}},\"dossier\":{}}}", val["dossier"]);
+    assert_eq!(
+        VerifiedDossier::verify_json_str(&proto_json)
+            .expect_err("__proto__ key MUST fail closed")
+            .code,
+        E_SIGNER_DOSSIER_INVALID
+    );
+}
+
+#[test]
+fn r2_p1_19_hss_signer_forward_burn_crash_recovery_and_gt1_gap_rejection() {
+    use noble_human_signer::hss_signer::{recover_hss_state_forward_burn, HssCrashRecoveryOutcome};
+
+    let tmp = TempDirGuard::new_outside_git("hss-crash-recovery");
+    let key_dir = tmp.path().join("hss-key");
+    let pub_out = tmp.path().join("root-pub.json");
+    let dossier_path = repo_dossier("pqc-mlkem1024-cnsa2.v1.json");
+
+    init_hss_key(
+        &key_dir,
+        LmsTreeHeight::H5,
+        "Britton",
+        &pub_out,
+        GitRepoKeyGuard::EnforceOutsideGit,
+    )
+    .expect("init H5 HSS key");
+
+    let st_path = state_file_path(&key_dir);
+    let state_at_0 = fs::read(&st_path).unwrap();
+
+    // Sign leaf (0, 0) cleanly -> journal & state advance to (0, 1).
+    let app0 = sign_dossier(
+        &key_dir,
+        &dossier_path,
+        &tmp.path().join("app0.json"),
+        None,
+        Some("2026-12-16T01:00:00Z"),
+        GitRepoKeyGuard::EnforceOutsideGit,
+    )
+    .expect("sign leaf (0,0)");
+    assert_eq!((app0.level0_leaf_q, app0.level1_leaf_q), (0, 0));
+
+    // Simulate crash between journal fsync and state.json rename (state at (0,0), journal at (0,1)).
+    fs::write(&st_path, &state_at_0).unwrap();
+    fs::set_permissions(&st_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Unaudited sign_dossier MUST still refuse rollback/mismatch!
+    let err = sign_dossier(
+        &key_dir,
+        &dossier_path,
+        &tmp.path().join("app-blocked.json"),
+        None,
+        Some("2026-12-16T01:00:01Z"),
+        GitRepoKeyGuard::EnforceOutsideGit,
+    )
+    .expect_err("unaudited mismatch must fail closed");
+    assert_eq!(err.code, E_SIGNER_LEAF_REUSE);
+
+    // Audited 1-step forward-burn recovery burns (0,0) and advances state.json to (0,1).
+    let rec = recover_hss_state_forward_burn(&key_dir, GitRepoKeyGuard::EnforceOutsideGit)
+        .expect("1-step forward-burn recovery must succeed");
+    match rec {
+        HssCrashRecoveryOutcome::ForwardBurnedUncommittedLeaf {
+            burned_level0_q,
+            burned_level1_q,
+            recovered_next_level0_q,
+            recovered_next_level1_q,
+            total_signatures_issued,
+            burned_dossier_blake3: _,
+            journal_chain_blake3: _,
+        } => {
+            assert_eq!((burned_level0_q, burned_level1_q), (0, 0));
+            assert_eq!((recovered_next_level0_q, recovered_next_level1_q), (0, 1));
+            assert_eq!(total_signatures_issued, 1);
+        }
+        other => panic!("expected ForwardBurnedUncommittedLeaf, got {other:?}"),
+    }
+
+    // Subsequent signature uses fresh leaf (0, 1) — leaf (0, 0) is NEVER reused!
+    let app1 = sign_dossier(
+        &key_dir,
+        &dossier_path,
+        &tmp.path().join("app1.json"),
+        None,
+        Some("2026-12-16T01:00:02Z"),
+        GitRepoKeyGuard::EnforceOutsideGit,
+    )
+    .expect("sign leaf (0,1) after recovery");
+    assert_eq!((app1.level0_leaf_q, app1.level1_leaf_q), (0, 1));
+
+    // Gap > 1 (state at (0,0), journal at (0,2)) MUST fail closed even in recovery!
+    fs::write(&st_path, &state_at_0).unwrap();
+    fs::set_permissions(&st_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let gap2_err = recover_hss_state_forward_burn(&key_dir, GitRepoKeyGuard::EnforceOutsideGit)
+        .expect_err("gap > 1 MUST fail closed");
+    assert_eq!(gap2_err.code, E_SIGNER_LEAF_REUSE);
 }

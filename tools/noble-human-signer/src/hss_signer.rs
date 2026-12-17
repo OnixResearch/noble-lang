@@ -278,11 +278,11 @@ fn hss_step_chain_digest(
     blake3::hash(payload.as_bytes()).to_hex().to_string()
 }
 
-fn replay_hss_leaf_journal(
+fn replay_hss_leaf_journal_with_tail(
     journal_path: &Path,
     root_pubkey_blake3: &str,
     height: LmsTreeHeight,
-) -> Result<(u32, u32, u64, String), SignerError> {
+) -> Result<(u32, u32, u64, String, Option<HssLeafJournalEntry>), SignerError> {
     let raw = read_secret_file(journal_path)?;
     let max_leaves = height.max_leaves();
     let mut expected = HssLeafCursor {
@@ -291,6 +291,7 @@ fn replay_hss_leaf_journal(
         total_signatures_issued: 0,
     };
     let mut chain = hss_initial_chain_digest(root_pubkey_blake3, height);
+    let mut last_entry: Option<HssLeafJournalEntry> = None;
     for (line_no, line) in raw.lines().enumerate() {
         if line.trim().is_empty() {
             continue;
@@ -302,16 +303,16 @@ fn replay_hss_leaf_journal(
             )
         })?;
         let HssLeafJournalEntry {
-            schema,
-            root_pubkey_blake3: entry_pk_b3,
+            ref schema,
+            root_pubkey_blake3: ref entry_pk_b3,
             reserved_level0_q,
             reserved_level1_q,
             next_level0_q,
             next_level1_q,
             total_signatures_issued,
-            dossier_blake3,
-            prev_chain_blake3,
-            chain_blake3,
+            ref dossier_blake3,
+            ref prev_chain_blake3,
+            ref chain_blake3,
             recorded_at_utc: _,
         } = entry;
         if schema != HSS_JOURNAL_SCHEMA || entry_pk_b3 != root_pubkey_blake3 {
@@ -340,7 +341,7 @@ fn replay_hss_leaf_journal(
             || next_level0_q != exp_next.level0_q
             || next_level1_q != exp_next.level1_q
             || total_signatures_issued != exp_next.total_signatures_issued
-            || prev_chain_blake3 != chain
+            || prev_chain_blake3 != &chain
         {
             return Err(SignerError::new(
                 E_SIGNER_LEAF_REUSE,
@@ -351,13 +352,13 @@ fn replay_hss_leaf_journal(
             ));
         }
         let recomputed = hss_step_chain_digest(
-            &prev_chain_blake3,
+            prev_chain_blake3,
             reserved_level0_q,
             reserved_level1_q,
             total_signatures_issued,
-            &dossier_blake3,
+            dossier_blake3,
         );
-        if recomputed != chain_blake3 {
+        if &recomputed != chain_blake3 {
             return Err(SignerError::new(
                 E_SIGNER_STATE_CORRUPT,
                 format!(
@@ -366,14 +367,26 @@ fn replay_hss_leaf_journal(
             ));
         }
         expected = exp_next;
-        chain = chain_blake3;
+        chain = chain_blake3.clone();
+        last_entry = Some(entry);
     }
     Ok((
         expected.level0_q,
         expected.level1_q,
         expected.total_signatures_issued,
         chain,
+        last_entry,
     ))
+}
+
+fn replay_hss_leaf_journal(
+    journal_path: &Path,
+    root_pubkey_blake3: &str,
+    height: LmsTreeHeight,
+) -> Result<(u32, u32, u64, String), SignerError> {
+    let (l0, l1, total, chain, _tail) =
+        replay_hss_leaf_journal_with_tail(journal_path, root_pubkey_blake3, height)?;
+    Ok((l0, l1, total, chain))
 }
 
 fn append_hss_journal_entry(
@@ -424,23 +437,86 @@ fn append_hss_journal_entry(
 }
 
 /// Parsed & verified 4-layer identity fields extracted from a frozen Noble spec dossier JSON.
-/// Private `_sealed` field prevents unverified external struct-literal construction.
+/// All fields are private with read-only getters (ZERO `Deserialize`, ZERO `Default`) so
+/// external crates cannot construct or `&mut`-tamper verified identity fields post-verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DossierIdentity {
-    pub dossier_blake3: [u8; 32],
-    pub spec_id: [u8; 32],
-    pub contract_id: [u8; 32],
-    pub abi_id: [u8; 32],
-    pub dossier_blake3_hex: String,
-    pub spec_id_hex: String,
-    pub contract_id_hex: String,
-    pub abi_id_hex: String,
+    dossier_blake3: [u8; 32],
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    dossier_blake3_hex: String,
+    spec_id_hex: String,
+    contract_id_hex: String,
+    abi_id_hex: String,
     _sealed: (),
 }
 
-/// Private-constructor verified spec dossier newtype minted strictly AFTER recomputing
-/// canonical `dossier_blake3` and verifying 4-layer identity bindings (`spec_id`, `contract_id`,
-/// `abi_id`). ZERO `Deserialize`, ZERO `Default`.
+impl DossierIdentity {
+    pub fn dossier_blake3(&self) -> &[u8; 32] {
+        &self.dossier_blake3
+    }
+
+    pub fn spec_id(&self) -> &[u8; 32] {
+        &self.spec_id
+    }
+
+    pub fn contract_id(&self) -> &[u8; 32] {
+        &self.contract_id
+    }
+
+    pub fn abi_id(&self) -> &[u8; 32] {
+        &self.abi_id
+    }
+
+    pub fn dossier_blake3_hex(&self) -> &str {
+        &self.dossier_blake3_hex
+    }
+
+    pub fn spec_id_hex(&self) -> &str {
+        &self.spec_id_hex
+    }
+
+    pub fn contract_id_hex(&self) -> &str {
+        &self.contract_id_hex
+    }
+
+    pub fn abi_id_hex(&self) -> &str {
+        &self.abi_id_hex
+    }
+}
+
+fn infer_repo_root_for_dossier(hint: Option<&Path>) -> PathBuf {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = hint {
+        if let Ok(canon) = fs::canonicalize(p) {
+            candidates.push(canon);
+        }
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    for start in candidates {
+        let mut cur = if start.is_file() {
+            start.parent().map(Path::to_path_buf)
+        } else {
+            Some(start)
+        };
+        while let Some(dir) = cur {
+            if dir.join("verification").join("gpu-lower").join("proofs").is_dir() {
+                return dir;
+            }
+            cur = dir.parent().map(Path::to_path_buf);
+        }
+    }
+    PathBuf::from(".")
+}
+
+/// Private-constructor verified spec dossier newtype minted strictly AFTER strict canonical
+/// parsing (`noble_spec_dossier::canon::parse_canon_json`) and full 4-layer identity +
+/// mutation-kill verification via `noble_spec_dossier::dossier::verify_dossier_str`.
+/// ZERO `Deserialize`, ZERO `Default`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedDossier {
     dossier_schema: String,
@@ -448,8 +524,8 @@ pub struct VerifiedDossier {
 }
 
 impl VerifiedDossier {
-    /// Load a dossier JSON file from disk, recompute canonical `dossier_blake3`, and verify
-    /// all 4-layer identity bindings before minting a [`VerifiedDossier`].
+    /// Load a dossier JSON file from disk, parse strictly via `noble_spec_dossier`, and verify
+    /// all 4-layer identity bindings & mutation-kill evidence before minting a [`VerifiedDossier`].
     pub fn load_and_verify(dossier_path: &Path) -> Result<Self, SignerError> {
         let raw = fs::read_to_string(dossier_path).map_err(|e| {
             SignerError::new(
@@ -457,115 +533,88 @@ impl VerifiedDossier {
                 format!("failed reading dossier `{}`: {e}", dossier_path.display()),
             )
         })?;
-        Self::verify_json_str(&raw)
+        let repo_root = infer_repo_root_for_dossier(Some(dossier_path));
+        Self::verify_json_str_with_repo_root(&raw, &repo_root)
     }
 
-    /// Parse raw dossier JSON, recompute canonical `dossier_blake3`, and verify 4-layer identity
-    /// bindings before minting a [`VerifiedDossier`].
+    /// Parse raw dossier JSON strictly via `noble_spec_dossier::canon::parse_canon_json` and
+    /// delegate full 4-layer identity + mutation-kill verification to `noble_spec_dossier`
+    /// (rejecting duplicate keys, UTF-8 BOM, `__proto__`, and unverified mutations).
     pub fn verify_json_str(raw: &str) -> Result<Self, SignerError> {
-        let val: serde_json::Value = serde_json::from_str(raw).map_err(|e| {
-            SignerError::new(
-                E_SIGNER_DOSSIER_INVALID,
-                format!("invalid dossier JSON: {e}"),
-            )
-        })?;
-        let dossier_obj = val
-            .get("dossier")
-            .and_then(|v| v.as_object())
-            .ok_or_else(|| {
-                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing top-level `dossier` object")
-            })?;
-        let dossier_schema = dossier_obj
-            .get("schema")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.schema` string")
-            })?;
-        if dossier_schema != "noble-spec-dossier/v1" && dossier_schema != "noble-spec-dossier/v2" {
-            return Err(SignerError::new(
-                E_SIGNER_DOSSIER_INVALID,
-                format!("unsupported dossier schema `{dossier_schema}`"),
-            ));
-        }
-        let dossier_blake3_hex = dossier_obj
-            .get("dossier_blake3")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                SignerError::new(
-                    E_SIGNER_DOSSIER_INVALID,
-                    "missing `dossier.dossier_blake3` string",
-                )
-            })?
-            .to_string();
+        let repo_root = infer_repo_root_for_dossier(None);
+        Self::verify_json_str_with_repo_root(raw, &repo_root)
+    }
 
-        // Recompute canonical domain-separated dossier_blake3 over the dossier body so tampered
-        // bodies are rejected fail-closed in BOTH `sign_dossier` and `verify_dossier_approval`.
-        let mut core_map = dossier_obj.clone();
-        core_map.remove("dossier_blake3");
-        let canon_val = canonicalize_dossier_value(&serde_json::Value::Object(core_map))?;
-        let canon_json = serde_json::to_string(&canon_val).map_err(|e| {
+    /// Verify raw dossier JSON with an explicit `repo_root` for on-disk v2 Lean behavioral spec
+    /// binding checks.
+    pub fn verify_json_str_with_repo_root(raw: &str, repo_root: &Path) -> Result<Self, SignerError> {
+        // 1. Strict canonical JSON parse (rejects duplicate keys, BOM, __proto__, floats, trailing bytes).
+        let parsed = noble_spec_dossier::canon::parse_canon_json(raw).map_err(|e| {
             SignerError::new(
                 E_SIGNER_DOSSIER_INVALID,
-                format!("failed canonicalizing dossier body: {e}"),
+                format!("strict canonical dossier JSON parse failed ({}): {e}", e.code.as_str()),
             )
         })?;
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(dossier_schema.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(canon_json.as_bytes());
-        let recomputed_b3 = hasher.finalize().to_hex().to_string();
-        if recomputed_b3 != dossier_blake3_hex {
-            return Err(SignerError::new(
+        let val = parsed.to_serde_value();
+
+        // 2. Delegate full 4-layer identity, cross-layer linkage, dual-spec, and Verus mutation-kill
+        //    verification directly to `noble-spec-dossier`.
+        let verified = noble_spec_dossier::dossier::verify_dossier_str(
+            raw,
+            &noble_spec_dossier::dossier::VerifyDossierOptions {
+                repo_root,
+                allow_legacy_v1: true,
+                approval_record: None,
+            },
+        )
+        .map_err(|fail| {
+            SignerError::new(
                 E_SIGNER_DOSSIER_INVALID,
                 format!(
-                    "dossier body tampered: declared dossier_blake3 `{dossier_blake3_hex}` != recomputed `{recomputed_b3}`"
+                    "noble-spec-dossier verification failed [{}]: {}",
+                    fail.code, fail.diagnostic.message
                 ),
-            ));
-        }
-        let ident = dossier_obj.get("identity").ok_or_else(|| {
-            SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity` object")
+            )
         })?;
-        let spec_id_hex = ident
-            .get("spec_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity.spec_id` string")
-            })?
-            .to_string();
-        let contract_id_hex = ident
-            .get("contract_id")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| {
-                SignerError::new(
-                    E_SIGNER_DOSSIER_INVALID,
-                    "missing `dossier.identity.contract_id` string",
-                )
-            })?
-            .to_string();
-        let abi_ids = ident
-            .get("abi_ids")
-            .and_then(|v| v.as_array())
-            .ok_or_else(|| {
-                SignerError::new(E_SIGNER_DOSSIER_INVALID, "missing `dossier.identity.abi_ids` array")
-            })?;
-        if abi_ids.len() != 1 {
+
+        if !verified.corpus_mutation_kill_rate_100() {
             return Err(SignerError::new(
                 E_SIGNER_DOSSIER_INVALID,
-                format!(
-                    "expected exactly 1 entry in `dossier.identity.abi_ids`, found {}",
-                    abi_ids.len()
-                ),
+                "dossier failed 100% corpus mutation kill-rate gate",
             ));
         }
-        let abi_id_hex = abi_ids[0]
-            .get("abi_id")
-            .and_then(|v| v.as_str())
+
+        // Enforce unambiguous single-ABI binding for detached human approval signing.
+        if let Some(abi_ids) = val
+            .get("dossier")
+            .and_then(|d| d.get("identity"))
+            .and_then(|i| i.get("abi_ids"))
+            .and_then(|a| a.as_array())
+        {
+            if abi_ids.len() != 1 {
+                return Err(SignerError::new(
+                    E_SIGNER_DOSSIER_INVALID,
+                    format!(
+                        "expected exactly 1 entry in `dossier.identity.abi_ids`, found {}",
+                        abi_ids.len()
+                    ),
+                ));
+            }
+        }
+
+        let dossier_schema = verified.dossier_schema().to_string();
+        let dossier_blake3_hex = verified.dossier_blake3().as_str().to_string();
+        let spec_id_hex = verified.spec_id().as_str().to_string();
+        let contract_id_hex = verified.contract_id().as_str().to_string();
+        let abi_id_hex = verified
+            .abi_id()
             .ok_or_else(|| {
                 SignerError::new(
                     E_SIGNER_DOSSIER_INVALID,
-                    "missing `dossier.identity.abi_ids[0].abi_id` string",
+                    "verified dossier missing required `abi_id`",
                 )
             })?
+            .as_str()
             .to_string();
 
         let dossier_blake3 = decode_fixed_hex_32("dossier_blake3", &dossier_blake3_hex)?;
@@ -574,7 +623,7 @@ impl VerifiedDossier {
         let abi_id = decode_fixed_hex_32("abi_id", &abi_id_hex)?;
 
         Ok(Self {
-            dossier_schema: dossier_schema.to_string(),
+            dossier_schema,
             identity: DossierIdentity {
                 dossier_blake3,
                 spec_id,
@@ -1307,42 +1356,170 @@ pub(crate) fn decode_fixed_hex_16(label: &str, hex: &str) -> Result<[u8; 16], Si
 // SECTION 3: Dossier Identity Parsing & High-Level Signer Operations
 // ============================================================================
 
-fn canonicalize_dossier_value(val: &serde_json::Value) -> Result<serde_json::Value, SignerError> {
-    match val {
-        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::String(_) => {
-            Ok(val.clone())
-        }
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Ok(serde_json::Value::from(i))
-            } else if let Some(u) = n.as_u64() {
-                Ok(serde_json::Value::from(u))
-            } else {
-                Err(SignerError::new(
-                    E_SIGNER_DOSSIER_INVALID,
-                    format!("non-integer number `{n}` forbidden in canonical dossier JSON"),
-                ))
-            }
-        }
-        serde_json::Value::Array(arr) => {
-            let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
-                out.push(canonicalize_dossier_value(item)?);
-            }
-            Ok(serde_json::Value::Array(out))
-        }
-        serde_json::Value::Object(map) => {
-            let mut sorted = std::collections::BTreeMap::new();
-            for (k, v) in map {
-                sorted.insert(k.clone(), canonicalize_dossier_value(v)?);
-            }
-            let mut out = serde_json::Map::with_capacity(sorted.len());
-            for (k, v) in sorted {
-                out.insert(k, v);
-            }
-            Ok(serde_json::Value::Object(out))
-        }
+/// Audited outcome of 1-step forward-burn crash recovery on an HSS signing key directory.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum HssCrashRecoveryOutcome {
+    AlreadyConsistent {
+        next_level0_q: u32,
+        next_level1_q: u32,
+        total_signatures_issued: u64,
+        journal_chain_blake3: String,
+    },
+    ForwardBurnedUncommittedLeaf {
+        burned_level0_q: u32,
+        burned_level1_q: u32,
+        recovered_next_level0_q: u32,
+        recovered_next_level1_q: u32,
+        total_signatures_issued: u64,
+        burned_dossier_blake3: String,
+        journal_chain_blake3: String,
+    },
+}
+
+/// Audited 1-step forward-burn crash recovery for `hss_signer`:
+///
+/// If a crash occurred strictly between fsyncing `leaf_journal.ndjson` and atomically replacing
+/// `state.json`, `leaf_journal.ndjson` is verified intact and strictly **1 leaf** ahead of
+/// `state.json`. This function NEVER reuses the committed leaf: it permanently burns that leaf
+/// by atomically advancing `state.json` forward to match `leaf_journal.ndjson`.
+/// Any gap `> 1`, rollback, state-ahead-of-journal inconsistency, or journal hash-chain tamper
+/// STILL fails closed!
+pub fn recover_hss_state_forward_burn(
+    key_dir: &Path,
+    git_guard: GitRepoKeyGuard,
+) -> Result<HssCrashRecoveryOutcome, SignerError> {
+    enforce_not_in_git_repo(key_dir, git_guard)?;
+    ensure_private_key_dir(key_dir)?;
+    let _lock = acquire_key_dir_lock(key_dir)?;
+
+    let root_raw = read_secret_file(&key_dir.join(ROOT_KEY_FILE))?;
+    let mut root_file: StoredRootKey = serde_json::from_str(&root_raw)
+        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("parse root_key.json: {e}")))?;
+    zeroize_string(&mut root_file.root_seed_hex);
+    zeroize_string(&mut root_file.child_master_seed_hex);
+    let StoredRootKey {
+        schema: root_schema,
+        owner: _,
+        height,
+        root_tree_i_hex: _,
+        root_seed_hex: _,
+        child_master_seed_hex: _,
+        root_tree_nodes_hex: _,
+        hss_pubkey_hex,
+        root_pubkey_blake3,
+        created_at_utc: _,
+    } = root_file;
+    if root_schema != ROOT_KEY_SCHEMA {
+        return Err(SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            "unexpected root_key.json schema",
+        ));
     }
+    let root_pk = HssPublicKey::from_hex(&hss_pubkey_hex)
+        .map_err(|e| SignerError::new(E_SIGNER_STATE_CORRUPT, format!("invalid root_key hss_pubkey_hex: {}", e.message)))?;
+    let recomputed_root_b3 = blake3::Hash::from_bytes(root_pk.pubkey_blake3())
+        .to_hex()
+        .to_string();
+    if root_pk.tree_height() != height || recomputed_root_b3 != root_pubkey_blake3 {
+        return Err(SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            "stored root_key metadata disagrees with hss_pubkey_hex",
+        ));
+    }
+
+    let state_path = key_dir.join(STATE_FILE);
+    let journal_path = key_dir.join(LEAF_JOURNAL_FILE);
+    let state_raw = read_secret_file(&state_path)?;
+    let state: SignerLeafState = serde_json::from_str(&state_raw)
+        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("parse state.json: {e}")))?;
+    let SignerLeafState {
+        schema: state_schema,
+        root_pubkey_blake3: state_root_b3,
+        height: state_height,
+        next_level0_q,
+        next_level1_q,
+        total_signatures_issued,
+        last_updated_utc: _,
+    } = state;
+    if state_schema != STATE_SCHEMA || state_root_b3 != root_pubkey_blake3 || state_height != height {
+        return Err(SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            "state.json metadata disagrees with root_key.json",
+        ));
+    }
+
+    let max_leaves = height.max_leaves();
+    let state_cursor = HssLeafCursor {
+        level0_q: next_level0_q,
+        level1_q: next_level1_q,
+        total_signatures_issued,
+    };
+    validate_hss_leaf_cursor(state_cursor, max_leaves).map_err(|_| {
+        SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            "state.json failed Verus HSS cursor validation",
+        )
+    })?;
+
+    let (journal_l0, journal_l1, journal_total, journal_chain, tail_entry) =
+        replay_hss_leaf_journal_with_tail(&journal_path, &root_pubkey_blake3, height)?;
+    let journal_cursor = HssLeafCursor {
+        level0_q: journal_l0,
+        level1_q: journal_l1,
+        total_signatures_issued: journal_total,
+    };
+
+    if verify_journal_matches_cursor(state_cursor, journal_cursor, max_leaves).is_ok() {
+        return Ok(HssCrashRecoveryOutcome::AlreadyConsistent {
+            next_level0_q,
+            next_level1_q,
+            total_signatures_issued,
+            journal_chain_blake3: journal_chain,
+        });
+    }
+
+    let expected_after_one = advance_hss_leaf_cursor(state_cursor, max_leaves).ok();
+    let Some(last_entry) = tail_entry else {
+        return Err(SignerError::new(
+            E_SIGNER_STATE_CORRUPT,
+            "state.json disagrees with empty leaf_journal.ndjson",
+        ));
+    };
+    if expected_after_one != Some(journal_cursor)
+        || last_entry.reserved_level0_q != state_cursor.level0_q
+        || last_entry.reserved_level1_q != state_cursor.level1_q
+    {
+        return Err(SignerError::new(
+            E_SIGNER_LEAF_REUSE,
+            format!(
+                "refusing crash recovery: state ({next_level0_q},{next_level1_q}) total={total_signatures_issued} is not strictly 1 leaf behind journal ({journal_l0},{journal_l1}) total={journal_total}"
+            ),
+        ));
+    }
+
+    let recovered_state = SignerLeafState {
+        schema: STATE_SCHEMA.to_string(),
+        root_pubkey_blake3,
+        height,
+        next_level0_q: journal_l0,
+        next_level1_q: journal_l1,
+        total_signatures_issued: journal_total,
+        last_updated_utc: current_utc_rfc3339(),
+    };
+    let recovered_bytes = serde_json::to_vec_pretty(&recovered_state)
+        .map_err(|e| SignerError::new(E_SIGNER_BAD_JSON, format!("serialize recovered state: {e}")))?;
+    atomic_write_file(&state_path, &recovered_bytes, 0o600)?;
+
+    Ok(HssCrashRecoveryOutcome::ForwardBurnedUncommittedLeaf {
+        burned_level0_q: state_cursor.level0_q,
+        burned_level1_q: state_cursor.level1_q,
+        recovered_next_level0_q: journal_l0,
+        recovered_next_level1_q: journal_l1,
+        total_signatures_issued: journal_total,
+        burned_dossier_blake3: last_entry.dossier_blake3,
+        journal_chain_blake3: journal_chain,
+    })
 }
 
 /// Extract and cryptographically verify `(dossier_blake3, spec_id, contract_id, abi_id)` from

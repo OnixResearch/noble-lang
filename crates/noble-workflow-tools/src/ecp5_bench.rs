@@ -15,7 +15,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::common::resolve_fpga_tool;
+use crate::common::{
+    create_private_temp_dir, resolve_fpga_tool, validate_yosys_ident, validate_yosys_path,
+    PrivateYosysScript,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
 
@@ -425,30 +428,27 @@ fn run_yosys_module_stat(
     out_stat_json: &Path,
     out_netlist_json: Option<&Path>,
 ) -> Result<(Value, f64), String> {
+    let top_module = validate_yosys_ident(top_module, "top_module")?;
     let read_list = verilog_files
         .iter()
-        .map(|p| {
-            p.to_str()
-                .ok_or_else(|| "E_YOSYS_PATH: non-UTF8 verilog path".to_string())
-        })
+        .map(|p| validate_yosys_path(p, "verilog"))
         .collect::<Result<Vec<_>, _>>()?
         .join(" ");
     let synth_cmd = match out_netlist_json {
         Some(nl) => {
-            let nl_s = nl
-                .to_str()
-                .ok_or_else(|| "E_YOSYS_PATH: non-UTF8 netlist path".to_string())?;
+            let nl_s = validate_yosys_path(nl, "netlist")?;
             format!("synth_ecp5 -top {top_module} -json {nl_s}")
         }
         None => format!("synth_ecp5 -top {top_module}"),
     };
-    let stat_s = out_stat_json
-        .to_str()
-        .ok_or_else(|| "E_YOSYS_PATH: non-UTF8 stat path".to_string())?;
-    let script = format!("read_verilog {read_list}; {synth_cmd}; tee -q -o {stat_s} stat -json");
+    let stat_s = validate_yosys_path(out_stat_json, "stat")?;
+    let script = format!("read_verilog {read_list}\n{synth_cmd}\ntee -q -o {stat_s} stat -json\n");
+    let ys_guard = PrivateYosysScript::write("noble-yosys-stat", &script)?;
     let t0 = Instant::now();
     let out = Command::new(yosys)
-        .args(["-q", "-p", &script])
+        .arg("-q")
+        .arg("-s")
+        .arg(&ys_guard.script_path)
         .output()
         .map_err(|e| format!("E_YOSYS_EXEC: failed to run {yosys}: {e}"))?;
     let elapsed_ms = round2(t0.elapsed().as_secs_f64() * 1000.0);
@@ -1368,9 +1368,10 @@ pub fn run_cli(args: &[String]) -> Result<(), String> {
     }
 
     let repo_root = resolve_repo_root();
-    let out_dir = out_dir_opt.unwrap_or_else(|| {
-        env::temp_dir().join(format!("noble-ecp5-bench-{}", std::process::id()))
-    });
+    let out_dir = match out_dir_opt {
+        Some(d) => d,
+        None => create_private_temp_dir("noble-ecp5-bench")?,
+    };
     let receipt_path = receipt_opt.unwrap_or_else(|| {
         repo_root.join("tools/noble-rtl/receipts/ecp5-100x-benchmark-receipt.json")
     });
@@ -1471,5 +1472,57 @@ mod tests {
         let ok = sram_only_loader_args(Path::new("top.bit")).expect("valid bitstream path");
         assert_eq!(ok, vec!["-b", "ulx3s", "top.bit"]);
         assert!(sram_only_loader_args(Path::new("-f")).is_err());
+    }
+
+    #[test]
+    fn r2_p2_19_yosys_module_stat_rejects_script_injection() {
+        // Malicious module name injection (semicolon, newline, space, backtick, $)
+        for bad_mod in [
+            "top; !id",
+            "top\n!id",
+            "top \"evil\"",
+            "123invalid",
+            "",
+            "top`id`",
+            "top$(id)",
+        ] {
+            let err = run_yosys_module_stat(
+                "yosys-never-spawned",
+                &[PathBuf::from("/tmp/good.v")],
+                bad_mod,
+                Path::new("/tmp/stat.json"),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("E_YOSYS_INVALID_IDENT"),
+                "expected E_YOSYS_INVALID_IDENT for `{bad_mod}`, got: {err}"
+            );
+        }
+
+        // Malicious verilog/stat/netlist path injection
+        for bad_path in [
+            "/tmp/a; !id.v",
+            "/tmp/a\n!id.v",
+            "/tmp/a\"b.v",
+            "/tmp/a'b.v",
+            "/tmp/a`id`.v",
+            "/tmp/a$(id).v",
+            "/tmp/a b.v",
+            "-evil.v",
+        ] {
+            let err = run_yosys_module_stat(
+                "yosys-never-spawned",
+                &[PathBuf::from(bad_path)],
+                "valid_top_0",
+                Path::new("/tmp/stat.json"),
+                None,
+            )
+            .unwrap_err();
+            assert!(
+                err.contains("E_YOSYS_INVALID_PATH"),
+                "expected E_YOSYS_INVALID_PATH for `{bad_path}`, got: {err}"
+            );
+        }
     }
 }

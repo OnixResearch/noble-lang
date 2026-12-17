@@ -636,12 +636,22 @@ fn provably_no_forward_overlap(
     span: i64,
     origins: &BTreeMap<usize, PtrOrigin>,
 ) -> bool {
+    if span <= 0 {
+        return false;
+    }
     if dst_slot == src_slot && dst_disp == 0 {
         return true;
     }
     if let (Some(d), Some(s)) = (origins.get(&dst_slot), origins.get(&src_slot)) {
         if d.root == s.root {
-            let diff = (d.offset + dst_disp) - s.offset;
+            // Checked i64 arithmetic prevents both Rust overflow panics and 64-bit pointer
+            // wraparound aliasing (fail closed on any overflow).
+            let Some(dst_off) = d.offset.checked_add(dst_disp) else {
+                return false;
+            };
+            let Some(diff) = dst_off.checked_sub(s.offset) else {
+                return false;
+            };
             // Forward RAW overlap occurs iff 1 <= diff < span.
             return diff <= 0 || diff >= span;
         }
@@ -1135,9 +1145,47 @@ fn find_fused_conds(
     }
 }
 
-/// Detect single-assignment, single-use `%addr_idx = i64.add %base_idx, const` slots
-/// consumed solely as the `idx` operand of RAM `Load`/`Store`/`LoadBE`/`StoreBE`, where
-/// `%base_idx` is single-assignment (so its value cannot change between definition and use!).
+fn collect_written_slot_set(stmt: &StoreWorldStmt, out: &mut BTreeSet<usize>) {
+    match stmt {
+        StoreWorldStmt::Pair(a, b) => {
+            collect_written_slot_set(a, out);
+            collect_written_slot_set(b, out);
+        }
+        StoreWorldStmt::SetConst { dst, .. }
+        | StoreWorldStmt::Copy { dst, .. }
+        | StoreWorldStmt::BinOp { dst, .. }
+        | StoreWorldStmt::Load { dst, .. }
+        | StoreWorldStmt::LoadBE { dst, .. }
+        | StoreWorldStmt::Call { dst, .. }
+        | StoreWorldStmt::CallSW { dst, .. } => {
+            out.insert(*dst);
+        }
+        StoreWorldStmt::IfNz {
+            then_body,
+            else_body,
+            ..
+        } => {
+            collect_written_slot_set(then_body, out);
+            collect_written_slot_set(else_body, out);
+        }
+        StoreWorldStmt::ForLoop {
+            iter_slot, body, ..
+        } => {
+            out.insert(*iter_slot);
+            collect_written_slot_set(body, out);
+        }
+        StoreWorldStmt::Store { .. }
+        | StoreWorldStmt::StoreBE { .. }
+        | StoreWorldStmt::BreakIf { .. }
+        | StoreWorldStmt::Nop => {}
+    }
+}
+
+/// Detect single-assignment `%addr_idx = i64.add %base_idx, const` slots consumed solely as the
+/// `idx` operand of RAM `Load`/`Store`/`LoadBE`/`StoreBE`, where EVERY use of `%addr_idx` is
+/// dominated by its definition and `%base_idx` is provably never mutated between definition and
+/// any use (invalidating on any write to `base_idx`, across `IfNz` branches, and across `ForLoop`
+/// iterations).
 fn find_foldable_addr_indices(
     stmt: &StoreWorldStmt,
     writes: &BTreeMap<usize, usize>,
@@ -1156,13 +1204,23 @@ fn find_foldable_addr_indices(
         candidates: BTreeMap<usize, (usize, i32)>,
         non_mem_idx_uses: BTreeSet<usize>,
         mem_idx_uses: BTreeSet<usize>,
+        poisoned: BTreeSet<usize>,
     }
 
-    fn walk(stmt: &StoreWorldStmt, ctx: &mut Ctx<'_>) {
+    fn invalidate_slot(slot: usize, active: &mut BTreeMap<usize, (usize, i32)>) {
+        active.remove(&slot);
+        active.retain(|_, (base_idx, _)| *base_idx != slot);
+    }
+
+    fn walk(
+        stmt: &StoreWorldStmt,
+        active: &mut BTreeMap<usize, (usize, i32)>,
+        ctx: &mut Ctx<'_>,
+    ) {
         match stmt {
             StoreWorldStmt::Pair(a, b) => {
-                walk(a, ctx);
-                walk(b, ctx);
+                walk(a, active, ctx);
+                walk(b, active, ctx);
             }
             StoreWorldStmt::BinOp {
                 op: ScalarBinOp::Add,
@@ -1172,6 +1230,7 @@ fn find_foldable_addr_indices(
             } => {
                 ctx.non_mem_idx_uses.insert(*lhs);
                 ctx.non_mem_idx_uses.insert(*rhs);
+                invalidate_slot(*dst, active);
                 if *dst >= ctx.arity
                     && *dst != ctx.ret_slot
                     && ctx.writes.get(dst).copied().unwrap_or(0) == 1
@@ -1185,30 +1244,55 @@ fn find_foldable_addr_indices(
                         None
                     };
                     if let Some((base_idx, disp)) = candidate {
-                        if !ctx.consts.contains_key(&base_idx)
-                            && ctx.writes.get(&base_idx).copied().unwrap_or(0) <= 1
+                        if base_idx != *dst
+                            && !ctx.consts.contains_key(&base_idx)
+                            && !ctx.poisoned.contains(dst)
                         {
                             ctx.candidates.insert(*dst, (base_idx, disp));
+                            active.insert(*dst, (base_idx, disp));
                         }
                     }
                 }
             }
-            StoreWorldStmt::BinOp { lhs, rhs, .. } => {
+            StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
                 ctx.non_mem_idx_uses.insert(*lhs);
                 ctx.non_mem_idx_uses.insert(*rhs);
+                invalidate_slot(*dst, active);
             }
-            StoreWorldStmt::Copy { src, .. } => {
+            StoreWorldStmt::SetConst { dst, .. } => {
+                invalidate_slot(*dst, active);
+            }
+            StoreWorldStmt::Copy { dst, src } => {
                 ctx.non_mem_idx_uses.insert(*src);
+                invalidate_slot(*dst, active);
             }
-            StoreWorldStmt::Load { base, idx, .. } | StoreWorldStmt::LoadBE { base, idx, .. } => {
+            StoreWorldStmt::Load {
+                dst, base, idx, ..
+            }
+            | StoreWorldStmt::LoadBE {
+                dst, base, idx, ..
+            } => {
                 ctx.non_mem_idx_uses.insert(*base);
-                ctx.mem_idx_uses.insert(*idx);
+                if active.contains_key(idx) {
+                    ctx.mem_idx_uses.insert(*idx);
+                } else {
+                    ctx.poisoned.insert(*idx);
+                }
+                invalidate_slot(*dst, active);
             }
-            StoreWorldStmt::Store { base, idx, val, .. }
-            | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+            StoreWorldStmt::Store {
+                base, idx, val, ..
+            }
+            | StoreWorldStmt::StoreBE {
+                base, idx, val, ..
+            } => {
                 ctx.non_mem_idx_uses.insert(*base);
                 ctx.non_mem_idx_uses.insert(*val);
-                ctx.mem_idx_uses.insert(*idx);
+                if active.contains_key(idx) {
+                    ctx.mem_idx_uses.insert(*idx);
+                } else {
+                    ctx.poisoned.insert(*idx);
+                }
             }
             StoreWorldStmt::IfNz {
                 cond,
@@ -1216,24 +1300,50 @@ fn find_foldable_addr_indices(
                 else_body,
             } => {
                 ctx.non_mem_idx_uses.insert(*cond);
-                walk(then_body, ctx);
-                walk(else_body, ctx);
+                let mut then_active = active.clone();
+                let mut else_active = active.clone();
+                walk(then_body, &mut then_active, ctx);
+                walk(else_body, &mut else_active, ctx);
+                // Only bindings still valid and identical on BOTH branches survive after `IfNz`.
+                // Any `dst` defined only in one branch or whose `base_idx` was mutated in either
+                // branch is dropped so downstream uses cannot fold unsoundly.
+                *active = then_active
+                    .into_iter()
+                    .filter(|(k, v)| else_active.get(k) == Some(v))
+                    .collect();
             }
             StoreWorldStmt::ForLoop {
-                count_slot, body, ..
+                count_slot,
+                iter_slot,
+                body,
             } => {
                 ctx.non_mem_idx_uses.insert(*count_slot);
-                walk(body, ctx);
+                ctx.non_mem_idx_uses.insert(*iter_slot);
+                let mut loop_written = BTreeSet::new();
+                loop_written.insert(*iter_slot);
+                collect_written_slot_set(body, &mut loop_written);
+                // Any pre-loop binding written (or whose base_idx is written) anywhere inside the
+                // loop is invalidated before entering the loop body across all iterations.
+                for &s in &loop_written {
+                    invalidate_slot(s, active);
+                }
+                let entry_active = active.clone();
+                let mut body_active = entry_active.clone();
+                walk(body, &mut body_active, ctx);
+                // Because the loop may execute 0 times, bindings introduced inside `body` cannot
+                // be assumed valid after the loop.
+                *active = entry_active;
             }
-            StoreWorldStmt::Call { args, .. } | StoreWorldStmt::CallSW { args, .. } => {
+            StoreWorldStmt::Call { dst, args, .. } | StoreWorldStmt::CallSW { dst, args, .. } => {
                 for &a in args {
                     ctx.non_mem_idx_uses.insert(a);
                 }
+                invalidate_slot(*dst, active);
             }
             StoreWorldStmt::BreakIf { cond_slot } => {
                 ctx.non_mem_idx_uses.insert(*cond_slot);
             }
-            StoreWorldStmt::Nop | StoreWorldStmt::SetConst { .. } => {}
+            StoreWorldStmt::Nop => {}
         }
     }
 
@@ -1246,11 +1356,16 @@ fn find_foldable_addr_indices(
         candidates: BTreeMap::new(),
         non_mem_idx_uses: BTreeSet::new(),
         mem_idx_uses: BTreeSet::new(),
+        poisoned: BTreeSet::new(),
     };
-    walk(stmt, &mut ctx);
+    let mut active = BTreeMap::new();
+    walk(stmt, &mut active, &mut ctx);
 
     for (dst, (base_idx, disp)) in ctx.candidates {
-        if ctx.mem_idx_uses.contains(&dst) && !ctx.non_mem_idx_uses.contains(&dst) {
+        if ctx.mem_idx_uses.contains(&dst)
+            && !ctx.non_mem_idx_uses.contains(&dst)
+            && !ctx.poisoned.contains(&dst)
+        {
             out.insert(dst, (base_idx, disp));
         }
     }
@@ -1959,16 +2074,121 @@ fn resolve_fused_peephole_temps(
     }
 }
 
+struct LoopLivenessRecord {
+    loop_start: usize,
+    loop_end: usize,
+    iter_slot: usize,
+    count_slot: usize,
+    touched: BTreeSet<usize>,
+    upward_exposed: BTreeSet<usize>,
+}
+
+/// Computes `(uevar, must_def, may_break)` via exact structured dataflow over `StoreWorldStmt`.
+fn compute_uevar_mustdef(stmt: &StoreWorldStmt) -> (BTreeSet<usize>, BTreeSet<usize>, bool) {
+    let mut ue = BTreeSet::new();
+    let mut md = BTreeSet::new();
+    match stmt {
+        StoreWorldStmt::Nop => (ue, md, false),
+        StoreWorldStmt::SetConst { dst, .. } => {
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Copy { dst, src } => {
+            ue.insert(*src);
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::BinOp { dst, lhs, rhs, .. } => {
+            ue.insert(*lhs);
+            ue.insert(*rhs);
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Load { dst, base, idx, .. }
+        | StoreWorldStmt::LoadBE { dst, base, idx, .. } => {
+            ue.insert(*base);
+            ue.insert(*idx);
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Store { base, idx, val, .. }
+        | StoreWorldStmt::StoreBE { base, idx, val, .. } => {
+            ue.insert(*base);
+            ue.insert(*idx);
+            ue.insert(*val);
+            (ue, md, false)
+        }
+        StoreWorldStmt::Call { dst, args, .. } | StoreWorldStmt::CallSW { dst, args, .. } => {
+            for &a in args {
+                ue.insert(a);
+            }
+            md.insert(*dst);
+            (ue, md, false)
+        }
+        StoreWorldStmt::BreakIf { cond_slot } => {
+            ue.insert(*cond_slot);
+            (ue, md, true)
+        }
+        StoreWorldStmt::Pair(a, b) => {
+            let (mut ue_a, mut md_a, brk_a) = compute_uevar_mustdef(a);
+            let (ue_b, md_b, brk_b) = compute_uevar_mustdef(b);
+            for r in ue_b {
+                if !md_a.contains(&r) {
+                    ue_a.insert(r);
+                }
+            }
+            if !brk_a {
+                md_a.extend(md_b);
+            }
+            (ue_a, md_a, brk_a || brk_b)
+        }
+        StoreWorldStmt::IfNz {
+            cond,
+            then_body,
+            else_body,
+        } => {
+            let (ue_t, md_t, brk_t) = compute_uevar_mustdef(then_body);
+            let (ue_e, md_e, brk_e) = compute_uevar_mustdef(else_body);
+            ue.insert(*cond);
+            ue.extend(ue_t);
+            ue.extend(ue_e);
+            if !brk_t && !brk_e {
+                for d in md_t {
+                    if md_e.contains(&d) {
+                        md.insert(d);
+                    }
+                }
+            }
+            (ue, md, brk_t || brk_e)
+        }
+        StoreWorldStmt::ForLoop {
+            count_slot,
+            iter_slot,
+            body,
+        } => {
+            let (ue_b, _md_b, _brk_b) = compute_uevar_mustdef(body);
+            ue.insert(*count_slot);
+            for r in ue_b {
+                if r != *iter_slot {
+                    ue.insert(r);
+                }
+            }
+            (ue, md, false)
+        }
+    }
+}
+
 struct LiveStats {
     first: Vec<Option<usize>>,
     last: Vec<Option<usize>>,
     weight: Vec<u64>,
     pos: usize,
+    active_loop_touched: Vec<BTreeSet<usize>>,
+    loops: Vec<LoopLivenessRecord>,
 }
 
 struct LiveScanCtx<'a> {
     consts: &'a BTreeMap<usize, u64>,
-    writes: &'a BTreeMap<usize, usize>,
     known_u32: &'a BTreeSet<usize>,
     fused_temps: &'a BTreeSet<usize>,
     origins: &'a BTreeMap<usize, PtrOrigin>,
@@ -1983,6 +2203,8 @@ impl LiveStats {
             last: vec![None; num_slots],
             weight: vec![0; num_slots],
             pos: 1,
+            active_loop_touched: Vec::new(),
+            loops: Vec::new(),
         }
     }
 
@@ -1995,6 +2217,43 @@ impl LiveStats {
         }
         self.last[slot] = Some(self.last[slot].map_or(pos, |cur| cur.max(pos)));
         self.weight[slot] = self.weight[slot].saturating_add(w);
+        for active in &mut self.active_loop_touched {
+            active.insert(slot);
+        }
+    }
+
+    /// Sound fixed-point back-edge liveness closure over all scanned `ForLoop`s using exact
+    /// upward-exposed-use dataflow (`UEVar`). Lowers `first[s]` to `loop_start` AND raises
+    /// `last[s]` to `loop_end` for every slot that is live-in, live-out, `ret_slot`, `iter_slot`,
+    /// `count_slot`, or upward-exposed across the loop back-edge.
+    fn finalize_loop_liveness(&mut self, ret_slot: usize) {
+        loop {
+            let mut changed = false;
+            for rec in &self.loops {
+                for &s in &rec.touched {
+                    if let (Some(f), Some(l)) = (self.first[s], self.last[s]) {
+                        let live_across_backedge = s == rec.iter_slot
+                            || s == rec.count_slot
+                            || s == ret_slot
+                            || f < rec.loop_start
+                            || l > rec.loop_end
+                            || rec.upward_exposed.contains(&s);
+                        if live_across_backedge {
+                            let new_f = f.min(rec.loop_start);
+                            let new_l = l.max(rec.loop_end);
+                            if new_f != f || new_l != l {
+                                self.first[s] = Some(new_f);
+                                self.last[s] = Some(new_l);
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     fn scan(
@@ -2264,28 +2523,42 @@ impl LiveStats {
                         }
                     };
                     if !static_safe {
+                        self.active_loop_touched.push(BTreeSet::new());
                         self.touch(*iter_slot, loop_start, w);
                         touch_use(self, *count_slot, loop_start);
                         self.scan(body, depth + 1, ctx, loop_ord);
+                        let loop_end = self.pos;
+                        self.pos += 1;
+                        let touched = self.active_loop_touched.pop().unwrap_or_default();
+                        let (upward_exposed, _, _) = compute_uevar_mustdef(body);
+                        self.loops.push(LoopLivenessRecord {
+                            loop_start,
+                            loop_end,
+                            iter_slot: *iter_slot,
+                            count_slot: *count_slot,
+                            touched,
+                            upward_exposed,
+                        });
+                    } else {
+                        self.pos += 1;
                     }
                 } else {
+                    self.active_loop_touched.push(BTreeSet::new());
                     self.touch(*iter_slot, loop_start, w.saturating_mul(4));
                     touch_use(self, *count_slot, loop_start);
                     self.scan(body, depth + 1, ctx, loop_ord);
-                }
-                let loop_end = self.pos;
-                self.pos += 1;
-                for s in 0..self.first.len() {
-                    if let (Some(f), Some(l)) = (self.first[s], self.last[s]) {
-                        if (f < loop_start && l >= loop_start)
-                            || s == *iter_slot
-                            || (f >= loop_start
-                                && l <= loop_end
-                                && ctx.writes.get(&s).copied().unwrap_or(0) > 1)
-                        {
-                            self.last[s] = Some(l.max(loop_end));
-                        }
-                    }
+                    let loop_end = self.pos;
+                    self.pos += 1;
+                    let touched = self.active_loop_touched.pop().unwrap_or_default();
+                    let (upward_exposed, _, _) = compute_uevar_mustdef(body);
+                    self.loops.push(LoopLivenessRecord {
+                        loop_start,
+                        loop_end,
+                        iter_slot: *iter_slot,
+                        count_slot: *count_slot,
+                        touched,
+                        upward_exposed,
+                    });
                 }
             }
         }
@@ -2404,7 +2677,6 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
     let mut scan_ord = 0usize;
     let scan_ctx = LiveScanCtx {
         consts: &consts,
-        writes: &writes,
         known_u32: &known_u32,
         fused_temps: &fused_temps,
         origins: &origins,
@@ -2416,6 +2688,7 @@ fn build_superopt_plan(prog: &StoreWorldSsaProgram) -> Result<SuperoptPlan, Call
     if !consts.contains_key(&prog.ret_slot()) {
         live.touch(prog.ret_slot(), end_pos, 8);
     }
+    live.finalize_loop_liveness(prog.ret_slot());
 
     let mut slot_locs = vec![SlotLoc::Dead; num_slots];
     for (&s, &v) in &consts {
@@ -4741,6 +5014,43 @@ fn find_clang_binary() -> String {
     "clang".to_string()
 }
 
+fn create_private_superopt_temp_dir(prefix: &str) -> Result<std::path::PathBuf, CallError> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let seq = PARITY_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let mut h = blake3::Hasher::new();
+        h.update(&pid.to_le_bytes());
+        h.update(&seq.to_le_bytes());
+        h.update(&nanos.to_le_bytes());
+        let nonce = &h.finalize().to_hex()[..16];
+        let dir = std::env::temp_dir().join(format!("{prefix}-{pid}-{seq}-{nonce}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(CallError::new(
+                    "E_SUPEROPT_IO",
+                    format!("mkdir private tmp {}: {e}", dir.display()),
+                ));
+            }
+        }
+    }
+    Err(CallError::new(
+        "E_SUPEROPT_IO",
+        "exhausted retries creating private temp dir",
+    ))
+}
+
 /// Run `>= 5,000` live AMD Zen 5 `PROT_NONE` guard-page + 4 KiB stack-poisoned (`0xA5A5A5A5DEADBEEF`)
 /// differential parity calls comparing `compile_store_world_superopt` against baseline
 /// `compile_store_world_regalloc` across 4 real kernels:
@@ -4775,14 +5085,7 @@ pub fn run_superopt_guarded_silicon_parity(
     let simd_base = compile_store_world_regalloc(&simd_prog)?;
     let simd_opt = compile_store_world_superopt(&simd_prog)?;
 
-    let run_id = PARITY_RUN_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "noble-superopt-zen5-parity-{}-{run_id}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir)
-        .map_err(|e| CallError::new("E_SUPEROPT_IO", format!("mkdir tmp: {e}")))?;
+    let tmp_dir = create_private_superopt_temp_dir("noble-superopt-zen5-parity")?;
 
     let write_bin = |name: &str, bytes: &[u8]| -> Result<std::path::PathBuf, CallError> {
         let p = tmp_dir.join(name);
@@ -5566,8 +5869,7 @@ fn nested_break(buf.u8 %dst, buf.u8 %src, %stop: i64, %last: i64) -> i64 {
         let error = compile_store_world_ssa_superopt(bad, None).expect_err("out-of-loop break");
         assert_eq!(error.code, "E_SW_BREAK_OUTSIDE_LOOP");
 
-        let dir = std::env::temp_dir().join(format!("noble-break-{}", std::process::id()));
-        std::fs::create_dir(&dir).expect("create test directory");
+        let dir = create_private_superopt_temp_dir("noble-break").expect("create private test dir");
         std::fs::write(dir.join("nested.so"), artifact.elf_bytes).expect("write ELF");
         let harness = r#"
 #include "zen5_guard.c"
@@ -5787,12 +6089,8 @@ fn superopt_spilled_src2_mirror_add(buf.u8 %dst, buf.u8 %src1, buf.u8 %src2, buf
         // Live AMD Zen 5 PROT_NONE + poisoned-stack parity harness sweeping ALL forward-overlap
         // deltas `mirror_dst - src2 ∈ 0..=32` (specifically catching 1..=31 where missing guard
         // miscompiles!).
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "noble-p1-4-spilled-src2-guard-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp_dir);
-        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let tmp_dir = create_private_superopt_temp_dir("noble-p1-4-spilled-src2-guard")
+            .expect("create private test dir");
 
         let base_bin = tmp_dir.join("base.bin");
         let opt_bin = tmp_dir.join("opt.bin");
@@ -6454,5 +6752,282 @@ fn neg_ctrl_var_rot_mut(buf.u8 %unused0, buf.u8 %unused1, %x: i64, %rot_in: i64)
             neg_var_mut.witness.stats.rol64_fusions, 0,
             "mutated rot between rsub and shift MUST NOT fuse into rol r64, cl"
         );
+    }
+
+    #[test]
+    fn r2_p2_20_provably_no_forward_overlap_handles_i64_extremes_without_overflow() {
+        let mut origins = BTreeMap::new();
+        origins.insert(0, PtrOrigin { root: 0, offset: i64::MAX });
+        origins.insert(1, PtrOrigin { root: 0, offset: i64::MIN });
+        origins.insert(2, PtrOrigin { root: 0, offset: 0 });
+        origins.insert(3, PtrOrigin { root: 0, offset: 32 });
+
+        // Overflowing dst_off or diff MUST fail closed (false) and NEVER panic!
+        assert!(!provably_no_forward_overlap(0, 16, 1, 32, &origins));
+        assert!(!provably_no_forward_overlap(0, 0, 1, 32, &origins));
+        assert!(!provably_no_forward_overlap(1, -1, 2, 32, &origins));
+        assert!(!provably_no_forward_overlap(3, 0, 2, 0, &origins));
+        assert!(!provably_no_forward_overlap(3, 0, 2, -32, &origins));
+
+        // Normal non-overlapping case still returns true.
+        assert!(provably_no_forward_overlap(3, 0, 2, 32, &origins));
+        // Forward RAW overlap (diff = 16 in 1..32) returns false.
+        assert!(!provably_no_forward_overlap(2, 16, 2, 32, &origins));
+    }
+
+    #[test]
+    fn r2_p1_22_folded_addr_invalidates_on_base_mutation_and_ifnz_branches() {
+        // Case 1: base_idx (slot 1, an arg with writes == 1) is mutated AFTER `dst = base_idx + 8`
+        // and BEFORE `load(buf, dst)`. Folding dst -> (slot 1, +8) would read the mutated slot 1!
+        let c8 = StoreWorldStmt::SetConst { dst: 2, imm: 8 };
+        let add = StoreWorldStmt::BinOp {
+            op: ScalarBinOp::Add,
+            dst: 3,
+            lhs: 1,
+            rhs: 2,
+        };
+        let mutate_base = StoreWorldStmt::SetConst { dst: 1, imm: 100 };
+        let load = StoreWorldStmt::Load {
+            rc: MemRegionClass::Ram,
+            width: LoadWidth::U8,
+            dst: 4,
+            base: 0,
+            idx: 3,
+        };
+        let body_mut = StoreWorldStmt::Pair(
+            Box::new(c8),
+            Box::new(StoreWorldStmt::Pair(
+                Box::new(add),
+                Box::new(StoreWorldStmt::Pair(Box::new(mutate_base), Box::new(load))),
+            )),
+        );
+        let mut writes = BTreeMap::new();
+        let mut reads = BTreeMap::new();
+        let mut consts = BTreeMap::new();
+        writes.insert(1, 1);
+        writes.insert(2, 1);
+        writes.insert(3, 1);
+        writes.insert(4, 1);
+        reads.insert(0, 1);
+        reads.insert(1, 1);
+        reads.insert(2, 1);
+        reads.insert(3, 1);
+        consts.insert(2, 8);
+        let mut folded = BTreeMap::new();
+        find_foldable_addr_indices(&body_mut, &writes, &reads, &consts, 2, 4, &mut folded);
+        assert!(
+            !folded.contains_key(&3),
+            "slot 3 MUST NOT fold when base_idx slot 1 is mutated before load: {folded:?}"
+        );
+
+        // Case 2: `dst = base_idx + 8` defined ONLY inside `IfNz` then-branch, used after `IfNz`.
+        // When cond == 0, dst must stay 0, NOT base_idx + 8!
+        let body_ifnz = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::SetConst { dst: 2, imm: 8 }),
+            Box::new(StoreWorldStmt::Pair(
+                Box::new(StoreWorldStmt::IfNz {
+                    cond: 1,
+                    then_body: Box::new(StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Add,
+                        dst: 3,
+                        lhs: 1,
+                        rhs: 2,
+                    }),
+                    else_body: Box::new(StoreWorldStmt::Nop),
+                }),
+                Box::new(StoreWorldStmt::Load {
+                    rc: MemRegionClass::Ram,
+                    width: LoadWidth::U8,
+                    dst: 4,
+                    base: 0,
+                    idx: 3,
+                }),
+            )),
+        );
+        let mut folded_ifnz = BTreeMap::new();
+        find_foldable_addr_indices(&body_ifnz, &writes, &reads, &consts, 2, 4, &mut folded_ifnz);
+        assert!(
+            !folded_ifnz.contains_key(&3),
+            "slot 3 defined inside IfNz branch MUST NOT fold for downstream use: {folded_ifnz:?}"
+        );
+
+        // Case 3: `base_idx` mutated inside `IfNz` else-branch between def and use.
+        let body_ifnz_mut = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::SetConst { dst: 2, imm: 8 }),
+            Box::new(StoreWorldStmt::Pair(
+                Box::new(StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Add,
+                    dst: 3,
+                    lhs: 1,
+                    rhs: 2,
+                }),
+                Box::new(StoreWorldStmt::Pair(
+                    Box::new(StoreWorldStmt::IfNz {
+                        cond: 1,
+                        then_body: Box::new(StoreWorldStmt::Nop),
+                        else_body: Box::new(StoreWorldStmt::SetConst { dst: 1, imm: 99 }),
+                    }),
+                    Box::new(StoreWorldStmt::Load {
+                        rc: MemRegionClass::Ram,
+                        width: LoadWidth::U8,
+                        dst: 4,
+                        base: 0,
+                        idx: 3,
+                    }),
+                )),
+            )),
+        );
+        let mut folded_ifnz_mut = BTreeMap::new();
+        find_foldable_addr_indices(
+            &body_ifnz_mut,
+            &writes,
+            &reads,
+            &consts,
+            2,
+            4,
+            &mut folded_ifnz_mut,
+        );
+        assert!(
+            !folded_ifnz_mut.contains_key(&3),
+            "slot 3 MUST NOT fold when base_idx is mutated in an IfNz branch: {folded_ifnz_mut:?}"
+        );
+
+        // Case 4: Valid straight-line fold (base_idx never mutated) STILL folds!
+        let body_valid = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::SetConst { dst: 2, imm: 8 }),
+            Box::new(StoreWorldStmt::Pair(
+                Box::new(StoreWorldStmt::BinOp {
+                    op: ScalarBinOp::Add,
+                    dst: 3,
+                    lhs: 1,
+                    rhs: 2,
+                }),
+                Box::new(StoreWorldStmt::Load {
+                    rc: MemRegionClass::Ram,
+                    width: LoadWidth::U8,
+                    dst: 4,
+                    base: 0,
+                    idx: 3,
+                }),
+            )),
+        );
+        let mut writes_valid = writes.clone();
+        writes_valid.insert(1, 0);
+        let mut folded_valid = BTreeMap::new();
+        find_foldable_addr_indices(
+            &body_valid,
+            &writes_valid,
+            &reads,
+            &consts,
+            2,
+            4,
+            &mut folded_valid,
+        );
+        assert_eq!(folded_valid.get(&3), Some(&(1, 8)));
+    }
+
+    #[test]
+    fn r2_p1_21_superopt_loop_backedge_liveness_covers_loop_carried_and_cond_writes() {
+        // Loop body:
+        //   t (slot 5) = load(buf0, iter)        -- iteration-local temp before cond write
+        //   store(buf0, iter, t)
+        //   if t != 0 {
+        //     cond_out (slot 6) = iter           -- conditional write, writes[6] == 1, live-out!
+        //   }
+        //   acc (slot 7) = acc + iter            -- loop-carried read-before-write, writes[7] == 1!
+        // Return cond_out + acc.
+        let loop_body = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::Load {
+                rc: MemRegionClass::Ram,
+                width: LoadWidth::U8,
+                dst: 5,
+                base: 0,
+                idx: 4,
+            }),
+            Box::new(StoreWorldStmt::Pair(
+                Box::new(StoreWorldStmt::Store {
+                    rc: MemRegionClass::Ram,
+                    width: StoreWidth::U8,
+                    base: 0,
+                    idx: 4,
+                    val: 5,
+                }),
+                Box::new(StoreWorldStmt::Pair(
+                    Box::new(StoreWorldStmt::IfNz {
+                        cond: 5,
+                        then_body: Box::new(StoreWorldStmt::Copy { dst: 6, src: 4 }),
+                        else_body: Box::new(StoreWorldStmt::Nop),
+                    }),
+                    Box::new(StoreWorldStmt::BinOp {
+                        op: ScalarBinOp::Add,
+                        dst: 7,
+                        lhs: 7,
+                        rhs: 4,
+                    }),
+                )),
+            )),
+        );
+        let full_body = StoreWorldStmt::Pair(
+            Box::new(StoreWorldStmt::ForLoop {
+                count_slot: 1,
+                iter_slot: 4,
+                body: Box::new(loop_body),
+            }),
+            Box::new(StoreWorldStmt::BinOp {
+                op: ScalarBinOp::Add,
+                dst: 8,
+                lhs: 6,
+                rhs: 7,
+            }),
+        );
+
+        let consts = BTreeMap::new();
+        let known_u32 = BTreeSet::new();
+        let fused_temps = BTreeSet::new();
+        let origins = BTreeMap::new();
+        let folded_addr = BTreeMap::new();
+        let simd_loops = BTreeMap::new();
+
+        let mut live = LiveStats::new(9);
+        live.touch(0, 0, 1);
+        live.touch(1, 0, 1);
+        let ctx = LiveScanCtx {
+            consts: &consts,
+            known_u32: &known_u32,
+            fused_temps: &fused_temps,
+            origins: &origins,
+            folded_addr: &folded_addr,
+            simd_loops: &simd_loops,
+        };
+        let mut ord = 0;
+        live.scan(&full_body, 0, &ctx, &mut ord);
+        let end_pos = live.pos;
+        live.touch(8, end_pos, 8);
+        live.finalize_loop_liveness(8);
+
+        let loop_rec = &live.loops[0];
+        let ls = loop_rec.loop_start;
+        let le = loop_rec.loop_end;
+
+        // cond_out (slot 6) MUST have first[6] <= loop_start so temp slot 5 cannot clobber it!
+        assert!(
+            live.first[6].unwrap() <= ls && live.last[6].unwrap() >= le,
+            "cond_out slot 6 must span [{ls}, {le}], got ({:?}, {:?})",
+            live.first[6],
+            live.last[6]
+        );
+        // loop-carried acc (slot 7, writes == 1) MUST span [loop_start, loop_end]!
+        assert!(
+            live.first[7].unwrap() <= ls && live.last[7].unwrap() >= le,
+            "loop-carried acc slot 7 must span [{ls}, {le}], got ({:?}, {:?})",
+            live.first[7],
+            live.last[7]
+        );
+        // Temp slot 5 overlaps BOTH slot 6 and slot 7!
+        let i5 = (live.first[5].unwrap(), live.last[5].unwrap());
+        let i6 = (live.first[6].unwrap(), live.last[6].unwrap());
+        let i7 = (live.first[7].unwrap(), live.last[7].unwrap());
+        assert!(intervals_overlap(i5, i6), "temp 5 {i5:?} must overlap cond_out 6 {i6:?}");
+        assert!(intervals_overlap(i5, i7), "temp 5 {i5:?} must overlap acc 7 {i7:?}");
     }
 }

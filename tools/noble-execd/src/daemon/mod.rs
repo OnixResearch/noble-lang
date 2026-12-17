@@ -123,6 +123,10 @@ impl<'a> InFlightByteGuard<'a> {
             }
         }
     }
+
+    const fn reserved_bytes(&self) -> u64 {
+        self.reserved
+    }
 }
 
 impl Drop for InFlightByteGuard<'_> {
@@ -345,6 +349,9 @@ impl State {
                 format!("npkg_path `{npkg_path}` has no file name"),
             ));
         };
+        // Walk every ancestor component of `parent` to reject intermediate directory symlinks
+        // fail-closed before canonicalization or open.
+        crate::io::verify_no_symlink_components(parent, "npkg parent dir")?;
         let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
             crate::error::Failure::new(
                 crate::error::E_PATH_NOT_ALLOWED,
@@ -379,27 +386,35 @@ impl State {
         let validated_path = self.validate_npkg_path(npkg_path)?;
         let file = crate::io::open_regular_nofollow(&validated_path, "npkg")?;
         let stat = crate::io::snapshot_file_stat(&file, "npkg")?;
+        // Post-open kernel fd-path verification closes intermediate-directory symlink TOCTOU
+        // between `validate_npkg_path` and `open_regular_nofollow` with zero `unsafe`.
+        let confirmed_path =
+            crate::io::verify_open_fd_confined(&file, &stat, &self.allowed_npkg_roots, "npkg")?;
         if stat.len > noble_witness_check::npkg::NPKG_MAX_FILE_BYTES {
             return Err(crate::error::Failure::new(
                 "E_NPKG_TOO_LARGE",
                 format!(
                     "npkg `{}` size {} B exceeds {}-byte cap",
-                    validated_path.display(),
+                    confirmed_path.display(),
                     stat.len,
                     noble_witness_check::npkg::NPKG_MAX_FILE_BYTES
                 ),
             ));
         }
-        let _byte_budget_guard = InFlightByteGuard::try_acquire(
+        let byte_budget_guard = InFlightByteGuard::try_acquire(
             &self.in_flight_bytes,
             self.max_in_flight_bytes,
             stat.len,
         )?;
+        let bounded_budget = stat
+            .len
+            .min(byte_budget_guard.reserved_bytes())
+            .min(noble_witness_check::npkg::NPKG_MAX_FILE_BYTES);
         let read = crate::io::read_open_regular_file_bounded(
             file,
             stat,
-            &validated_path,
-            noble_witness_check::npkg::NPKG_MAX_FILE_BYTES,
+            &confirmed_path,
+            bounded_budget,
             "npkg",
             "E_NPKG_TOO_LARGE",
         )?;

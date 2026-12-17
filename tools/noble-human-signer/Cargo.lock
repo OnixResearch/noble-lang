@@ -85,6 +85,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "noble-pcc-core",
+ "noble-spec-dossier",
  "noble-verify-core",
  "serde",
  "serde_json",
@@ -100,6 +101,17 @@ dependencies = [
 [[package]]
 name = "noble-pcc-elf-core"
 version = "0.1.0"
+
+[[package]]
+name = "noble-spec-dossier"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "noble-pcc-core",
+ "noble-verify-core",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "noble-verify-core"

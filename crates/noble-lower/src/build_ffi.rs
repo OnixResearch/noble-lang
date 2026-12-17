@@ -752,15 +752,23 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
     out.push_str(&format!(
         "\n#if defined(__linux__) && !defined(__STRICT_ANSI__)\n\
          #include <dlfcn.h>\n\
+         #include <errno.h>\n\
          #include <fcntl.h>\n\
+         #include <stdio.h>\n\
+         #include <stdlib.h>\n\
+         #include <string.h>\n\
+         #include <sys/stat.h>\n\
          #include <sys/types.h>\n\
          #include <sys/wait.h>\n\
          #include <unistd.h>\n\n\
          /*\n\
-          * Fail-closed externally pinned dlopen gate (`GPU-HW-36` / `GPU-HW-42B`):\n\
-          * Runs `<verifier_bin> verify-elf <so_path> --expected-cert <expected_cert_blake3>` BEFORE `dlopen()`.\n\
-          * Returns NULL and NEVER maps `<so_path>` if `.note.noble.cert`, `.text`, any execution-relevant\n\
-          * section, or the expected integrity receipt commitment fails verification.\n\
+          * Fail-closed, TOCTOU-free externally pinned dlopen gate (`GPU-HW-36` / `GPU-HW-42B` / `R2-P2-21`):\n\
+          * 1. Copies `<so_path>` into a private `0700` directory owned by `geteuid()` as a `0500` immutable file.\n\
+          * 2. Runs `<verifier_bin> verify-elf <staged_so> --expected-cert <expected_cert_blake3>` on that\n\
+          *    private copy BEFORE `dlopen()`.\n\
+          * 3. Calls `dlopen(<staged_so>, dlopen_flags)` strictly on the verified private copy so an external\n\
+          *    writer cannot swap `<so_path>` between BLAKE3 hash verification and `dlopen()`.\n\
+          * Returns NULL and NEVER maps the object if staging, verification, or integrity receipt checks fail.\n\
           */\n\
          static inline void* noble_dlopen_verified_expected(\n\
              const char* verifier_bin,\n\
@@ -771,8 +779,94 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
              if (!verifier_bin || !so_path || !expected_cert_blake3) {{\n\
                  return (void*)0;\n\
              }}\n\
+             uid_t self_uid = geteuid();\n\
+             char dir_tmpl[] = \"/tmp/noble-dlopen-XXXXXX\";\n\
+             if (!mkdtemp(dir_tmpl)) {{\n\
+                 return (void*)0;\n\
+             }}\n\
+             struct stat dir_st;\n\
+             if (lstat(dir_tmpl, &dir_st) != 0 || !S_ISDIR(dir_st.st_mode)\n\
+                 || dir_st.st_uid != self_uid || (dir_st.st_mode & 0777) != 0700) {{\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             char staged_path[128];\n\
+             int pn = snprintf(staged_path, sizeof(staged_path), \"%s/verified.so\", dir_tmpl);\n\
+             if (pn <= 0 || (size_t)pn >= sizeof(staged_path)) {{\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             int src_fd = open(so_path, O_RDONLY | O_CLOEXEC);\n\
+             if (src_fd < 0) {{\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             struct stat src_st;\n\
+             if (fstat(src_fd, &src_st) != 0 || !S_ISREG(src_st.st_mode) || src_st.st_size <= 0) {{\n\
+                 (void)close(src_fd);\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             int dst_fd = open(staged_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);\n\
+             if (dst_fd < 0) {{\n\
+                 (void)close(src_fd);\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             unsigned char copy_buf[16384];\n\
+             int copy_ok = 1;\n\
+             for (;;) {{\n\
+                 ssize_t nread = read(src_fd, copy_buf, sizeof(copy_buf));\n\
+                 if (nread == 0) {{\n\
+                     break;\n\
+                 }}\n\
+                 if (nread < 0) {{\n\
+                     if (errno == EINTR) {{\n\
+                         continue;\n\
+                     }}\n\
+                     copy_ok = 0;\n\
+                     break;\n\
+                 }}\n\
+                 ssize_t written = 0;\n\
+                 while (written < nread) {{\n\
+                     ssize_t nw = write(dst_fd, copy_buf + written, (size_t)(nread - written));\n\
+                     if (nw < 0) {{\n\
+                         if (errno == EINTR) {{\n\
+                             continue;\n\
+                         }}\n\
+                         copy_ok = 0;\n\
+                         break;\n\
+                     }}\n\
+                     written += nw;\n\
+                 }}\n\
+                 if (!copy_ok) {{\n\
+                     break;\n\
+                 }}\n\
+             }}\n\
+             (void)close(src_fd);\n\
+             if (!copy_ok || fchmod(dst_fd, 0500) != 0) {{\n\
+                 (void)close(dst_fd);\n\
+                 (void)unlink(staged_path);\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             if (close(dst_fd) != 0) {{\n\
+                 (void)unlink(staged_path);\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
+             struct stat staged_st;\n\
+             if (lstat(staged_path, &staged_st) != 0 || !S_ISREG(staged_st.st_mode)\n\
+                 || staged_st.st_uid != self_uid || (staged_st.st_mode & 0777) != 0500\n\
+                 || staged_st.st_nlink != 1) {{\n\
+                 (void)unlink(staged_path);\n\
+                 (void)rmdir(dir_tmpl);\n\
+                 return (void*)0;\n\
+             }}\n\
              pid_t pid = fork();\n\
              if (pid < 0) {{\n\
+                 (void)unlink(staged_path);\n\
+                 (void)rmdir(dir_tmpl);\n\
                  return (void*)0;\n\
              }}\n\
              if (pid == 0) {{\n\
@@ -787,7 +881,7 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
                  char* const argv[6] = {{\n\
                      (char*)verifier_bin,\n\
                      (char*)\"verify-elf\",\n\
-                     (char*)so_path,\n\
+                     (char*)staged_path,\n\
                      (char*)\"--expected-cert\",\n\
                      (char*)expected_cert_blake3,\n\
                      (char*)0\n\
@@ -796,13 +890,22 @@ pub fn render_c_header(lib_name: &str, sigs: &[FfiFnSignature], cert: &NobleFfiC
                  _exit(127);\n\
              }}\n\
              int status = 0;\n\
-             if (waitpid(pid, &status, 0) < 0) {{\n\
-                 return (void*)0;\n\
+             while (waitpid(pid, &status, 0) < 0) {{\n\
+                 if (errno != EINTR) {{\n\
+                     (void)unlink(staged_path);\n\
+                     (void)rmdir(dir_tmpl);\n\
+                     return (void*)0;\n\
+                 }}\n\
              }}\n\
              if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {{\n\
+                 (void)unlink(staged_path);\n\
+                 (void)rmdir(dir_tmpl);\n\
                  return (void*)0;\n\
              }}\n\
-             return dlopen(so_path, dlopen_flags);\n\
+             void* handle = dlopen(staged_path, dlopen_flags);\n\
+             (void)unlink(staged_path);\n\
+             (void)rmdir(dir_tmpl);\n\
+             return handle;\n\
          }}\n\n\
          /*\n\
           * Fail-closed header-pinned dlopen gate:\n\
@@ -1946,7 +2049,51 @@ fn wire_frame_validate_batch(buf %frames, buf %out_tags, %n: i64) -> i64 {
         assert!(c_hdr.contains("NOBLE_WIRE_EXEC_SECTIONS_BLAKE3 \"exec456\""));
         assert!(c_hdr.contains("noble_dlopen_verified"));
         assert!(c_hdr.contains("--expected-cert"));
+        assert!(c_hdr.contains("mkdtemp"));
+        assert!(c_hdr.contains("fchmod(dst_fd, 0500)"));
+        assert!(c_hdr.contains("dlopen(staged_path, dlopen_flags)"));
+        assert!(!c_hdr.contains("dlopen(so_path, dlopen_flags)"));
         assert!(c_hdr.contains(LEAN_NOALIAS_THEOREM));
+
+        // Verify the emitted TOCTOU-free C header compiles cleanly with -Wall -Wextra -Werror!
+        let clang = std::env::var("NOBLE_CLANG_BIN").unwrap_or_else(|_| "clang".to_string());
+        if Command::new(&clang).arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let pid = std::process::id();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let test_dir = std::env::temp_dir().join(format!("noble-ffi-hdr-check-{pid}-{nanos}"));
+            let mut b = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                b.mode(0o700);
+            }
+            b.create(&test_dir).expect("create private hdr test dir");
+            let hdr_p = test_dir.join("noble_wire.h");
+            let c_p = test_dir.join("check.c");
+            let o_p = test_dir.join("check.o");
+            std::fs::write(&hdr_p, &c_hdr).unwrap();
+            std::fs::write(
+                &c_p,
+                "#include \"noble_wire.h\"\nvoid* check_fn(const char* v, const char* s) { return noble_dlopen_verified(v, s, RTLD_NOW); }\n",
+            )
+            .unwrap();
+            let out = Command::new(clang)
+                .args(["-Wall", "-Wextra", "-Werror", "-c"])
+                .arg(&c_p)
+                .arg("-o")
+                .arg(&o_p)
+                .output()
+                .expect("run clang on generated header");
+            let _ = std::fs::remove_dir_all(&test_dir);
+            assert!(
+                out.status.success(),
+                "generated C header failed clang -Wall -Wextra -Werror:\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
 
         let rs = render_rust_wrapper("noble_wire", &[sig0.clone(), sig1.clone()], &cert);
         assert!(rs.contains(

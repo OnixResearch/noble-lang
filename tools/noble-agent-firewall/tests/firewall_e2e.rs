@@ -1099,13 +1099,22 @@ fn test_16_noble_execd_library_admit_rpc_integration() {
         .to_string()
         .as_bytes(),
     );
-    let npkg_path = dir.write("gatekeeper.npkg", b"placeholder-npkg-checked-by-execd");
+    let signer = TestLmsSigner::from_seed([0x77u8; 16], *blake3::hash(b"execd-e2e-lms").as_bytes());
+    let built_npkg = build_gatekeeper_npkg(Some(&signer), true, "execd-e2e-16", "mcp_gatekeeper");
+    let npkg_path = dir.write("gatekeeper.npkg", &built_npkg.npkg_bytes);
     let sock_path = dir.join("execd.sock");
-    let fake_npkg_b3 = "a".repeat(64);
+    let real_npkg_b3 = blake3::hash(&built_npkg.npkg_bytes).to_hex().to_string();
+    let core_view = noble_verify_core::npkg_core::verify_npkg_structural_bytes(&built_npkg.npkg_bytes)
+        .expect("structural npkg");
+    let hdr_hex = noble_verify_core::pqc_lms::encode_hex(core_view.header_blake3());
+    let spec_hex = noble_verify_core::pqc_lms::encode_hex(core_view.spec_id());
+    let contract_hex = noble_verify_core::pqc_lms::encode_hex(core_view.contract_id());
+    let abi_hex = noble_verify_core::pqc_lms::encode_hex(core_view.abi_id());
+    let art_hex = noble_verify_core::pqc_lms::encode_hex(core_view.artifact_blake3());
 
     // 16a: Positive `LibraryAdmit` response from `noble-execd` wire protocol.
     let sock_srv = sock_path.clone();
-    let expected_b3 = fake_npkg_b3.clone();
+    let expected_b3 = real_npkg_b3.clone();
     let srv = std::thread::spawn(move || {
         let listener = UnixListener::bind(&sock_srv).expect("bind mock execd");
         for i in 0..2 {
@@ -1129,11 +1138,11 @@ fn test_16_noble_execd_library_admit_rpc_integration() {
                     "cache_hit": true,
                     "fsverity_enabled": false,
                     "npkg_blake3": expected_b3,
-                    "header_blake3": "b".repeat(64),
-                    "spec_id": "c".repeat(64),
-                    "contract_id": "d".repeat(64),
-                    "abi_id": "e".repeat(64),
-                    "artifact_blake3": "f".repeat(64),
+                    "header_blake3": hdr_hex,
+                    "spec_id": spec_hex,
+                    "contract_id": contract_hex,
+                    "abi_id": abi_hex,
+                    "artifact_blake3": art_hex,
                     "exec_text_off": 4096,
                     "exec_text_len": 4,
                     "exec_text_blake3": "1".repeat(64),
@@ -1178,7 +1187,7 @@ fn test_16_noble_execd_library_admit_rpc_integration() {
         &policy_path,
         &PolicyAuthMode::ExecdLibraryAdmit {
             socket_path: sock_path.clone(),
-            expected_npkg_blake3_hex: Some(fake_npkg_b3),
+            expected_npkg_blake3_hex: Some(real_npkg_b3),
         },
     )
     .expect("execd LibraryAdmit must succeed");

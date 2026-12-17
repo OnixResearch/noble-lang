@@ -896,6 +896,52 @@ spec fn spec_leaf_disjoint_from_table_frame(leaf: PhysLeaf, frame_paddr: u64) ->
         || (frame_paddr as int) + (PAGE_SIZE as int) <= (leaf.pa_base as int)
 }
 
+/// True iff `frames[0..count]` contains a recorded page-table frame at physical base `frame_paddr`.
+spec fn spec_table_frames_contains_paddr(frames: Seq<TableFrameRecord>, count: int, frame_paddr: int) -> bool {
+    exists|t: int| 0 <= t < count && (#[trigger] frames[t]).paddr as int == frame_paddr
+}
+
+/// True iff entry `i2` of the 4 KiB PD at `pd_paddr` points to a present non-leaf PT frame at `frame_paddr`.
+pub open spec fn spec_pd_table_frame_at(elf: Seq<u8>, pd_paddr: int, i2: int, frame_paddr: int) -> bool {
+    0 <= i2 < PT_ENTRIES as int && match spec_elf_pte_at(elf, pd_paddr, i2) {
+        Some(e2) => spec_pte_present(e2) && !spec_pte_ps(e2) && spec_valid_pde_nonleaf(e2) && spec_pte_addr_4k(e2) as int == frame_paddr,
+        None => false,
+    }
+}
+
+/// True iff `frame_paddr` is a PD or PT frame reachable through entry `i3` of the PDPT at `pdpt_paddr`.
+pub open spec fn spec_pdpt_table_frame_at(elf: Seq<u8>, pdpt_paddr: int, i3: int, frame_paddr: int) -> bool {
+    0 <= i3 < PT_ENTRIES as int && match spec_elf_pte_at(elf, pdpt_paddr, i3) {
+        Some(e3) => spec_pte_present(e3) && spec_valid_pdpte_nonleaf(e3) && (
+            spec_pte_addr_4k(e3) as int == frame_paddr
+            || (exists|i2: int| #[trigger] spec_pd_table_frame_at(elf, spec_pte_addr_4k(e3) as int, i2, frame_paddr))
+        ),
+        None => false,
+    }
+}
+
+/// True iff `frame_paddr` is a PDPT, PD, or PT frame reachable through entry `i4` of the PML4 at `root_paddr`.
+pub open spec fn spec_pml4_table_frame_at(elf: Seq<u8>, root_paddr: int, i4: int, frame_paddr: int) -> bool {
+    0 <= i4 < PT_ENTRIES as int && match spec_elf_pte_at(elf, root_paddr, i4) {
+        Some(e4) => spec_pte_present(e4) && spec_valid_pml4e(e4) && (
+            spec_pte_addr_4k(e4) as int == frame_paddr
+            || (exists|i3: int| #[trigger] spec_pdpt_table_frame_at(elf, spec_pte_addr_4k(e4) as int, i3, frame_paddr))
+        ),
+        None => false,
+    }
+}
+
+/// True iff `frame_paddr` is any reachable 4 KiB paging-structure frame (`PML4`/`PDPT`/`PD`/`PT`) from `root_paddr`.
+pub open spec fn spec_is_reachable_pt_frame(elf: Seq<u8>, root_paddr: int, frame_paddr: int) -> bool {
+    frame_paddr == root_paddr || (exists|i4: int| #[trigger] spec_pml4_table_frame_at(elf, root_paddr, i4, frame_paddr))
+}
+
+/// True iff physical byte address `paddr` lies inside any reachable 4 KiB page-table frame from `root_paddr`.
+pub open spec fn spec_paddr_in_pt_frame(elf: Seq<u8>, root_paddr: int, paddr: int) -> bool {
+    exists|frame_paddr: int| #[trigger] spec_is_reachable_pt_frame(elf, root_paddr, frame_paddr)
+        && frame_paddr <= paddr && paddr < frame_paddr + (PAGE_SIZE as int)
+}
+
 pub open spec fn spec_pt_walk_va(
     elf: Seq<u8>,
     pt_paddr: int,
@@ -1665,6 +1711,55 @@ proof fn lemma_global_wx_and_zero_writable_alias(
                 }
             },
             _ => {},
+        }
+    };
+}
+
+/// Monotonicity of recorded page-table frames across table-frame slice extensions.
+proof fn lemma_table_frames_contains_monotone(
+    old_frames: Seq<TableFrameRecord>, old_count: int, new_frames: Seq<TableFrameRecord>, new_count: int, frame_paddr: int,
+)
+    requires
+        0 <= old_count <= new_count <= new_frames.len(), old_count <= old_frames.len(),
+        forall|k: int| 0 <= k < old_count ==> new_frames[k] == old_frames[k],
+        spec_table_frames_contains_paddr(old_frames, old_count, frame_paddr),
+    ensures spec_table_frames_contains_paddr(new_frames, new_count, frame_paddr),
+{
+    let t = choose|t: int| 0 <= t < old_count && (#[trigger] old_frames[t]).paddr as int == frame_paddr;
+    assert(0 <= t < new_count && new_frames[t] == old_frames[t]);
+}
+
+/// Global read-only page-table (`RO-PT`) theorem directly over `elf: Seq<u8>`:
+/// every mapped VA whose translation lands in any reachable 4 KiB PT frame has `eff_rw == false`.
+proof fn lemma_global_ro_page_table_frames(
+    elf: Seq<u8>, root_paddr: int, leaves: Seq<PhysLeaf>, leaf_count: int,
+    table_frames: Seq<TableFrameRecord>, frame_count: int,
+)
+    requires
+        0 <= leaf_count <= leaves.len(), 0 <= frame_count <= table_frames.len(),
+        forall|k: int| 0 <= k < leaf_count ==> #[trigger] spec_leaf_valid(leaves[k]),
+        forall|va: u64| spec_outcome_safe_and_covered(#[trigger] spec_x86_64_walk_va(elf, root_paddr, va), va, leaves, leaf_count),
+        forall|fp: int| #[trigger] spec_is_reachable_pt_frame(elf, root_paddr, fp) ==> spec_table_frames_contains_paddr(table_frames, frame_count, fp),
+        forall|l: int, t: int| 0 <= l < leaf_count && 0 <= t < frame_count && leaves[l].eff_rw ==> #[trigger] spec_leaf_disjoint_from_table_frame(leaves[l], table_frames[t].paddr),
+    ensures
+        forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf, root_paddr, va) {
+            SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf, root_paddr, tr.paddr) ==> !tr.eff_rw,
+            _ => true,
+        },
+{
+    assert forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf, root_paddr, va) {
+        SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf, root_paddr, tr.paddr) ==> !tr.eff_rw,
+        _ => true,
+    } by {
+        let out = spec_x86_64_walk_va(elf, root_paddr, va);
+        assert(spec_outcome_safe_and_covered(out, va, leaves, leaf_count));
+        if let SpecWalkOutcome::Mapped(tr) = out {
+            if spec_paddr_in_pt_frame(elf, root_paddr, tr.paddr) && tr.eff_rw {
+                let fp = choose|fp: int| #[trigger] spec_is_reachable_pt_frame(elf, root_paddr, fp) && fp <= tr.paddr && tr.paddr < fp + (PAGE_SIZE as int);
+                let t = choose|t: int| 0 <= t < frame_count && (#[trigger] table_frames[t]).paddr as int == fp;
+                let l = choose|l: int| 0 <= l < leaf_count && #[trigger] spec_leaf_covers_translation(leaves[l], va, tr);
+                assert(leaves[l].eff_rw && spec_leaf_disjoint_from_table_frame(leaves[l], table_frames[t].paddr));
+            }
         }
     };
 }
@@ -2828,6 +2923,8 @@ fn walk_pt_level(
                         final(leaves)@,
                         final(counters).leaf_count as int,
                     ))
+            && (forall|j: int, fp: int| #[trigger] spec_pd_table_frame_at(elf@, pd_paddr as int, j, fp) ==>
+                spec_table_frames_contains_paddr(final(table_frames)@, final(counters).table_pages_visited as int, fp))
         ),
 ))]
 fn walk_pd_level(
@@ -2910,6 +3007,8 @@ fn walk_pd_level(
                         leaves@,
                         counters.leaf_count as int,
                     ),
+            forall|j: int, fp: int| 0 <= j < i2 as int && #[trigger] spec_pd_table_frame_at(elf@, pd_paddr as int, j, fp) ==>
+                spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp),
         decreases PT_ENTRIES - i2,
     ))]
     while i2 < PT_ENTRIES {
@@ -3010,6 +3109,11 @@ fn walk_pd_level(
                 proof! {
                     lemma_pte_addr_4k_bounds(e2);
                 }
+                #[cfg(verus_keep_ghost)]
+                proof_decl! {
+                    let ghost prev_tables: int = counters.table_pages_visited as int;
+                    let ghost prev_frames: Seq<TableFrameRecord> = table_frames@;
+                }
                 let next_tables = record_table_frame(
                     table_frames,
                     counters.table_pages_visited,
@@ -3040,6 +3144,14 @@ fn walk_pd_level(
 
                 #[cfg(verus_keep_ghost)]
                 proof! {
+                    assert forall|j: int, fp: int| 0 <= j < (i2 + 1) as int && #[trigger] spec_pd_table_frame_at(elf@, pd_paddr as int, j, fp)
+                    implies spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp) by {
+                        if j < i2 as int {
+                            lemma_table_frames_contains_monotone(prev_frames, prev_tables, table_frames@, counters.table_pages_visited as int, fp);
+                        } else {
+                            assert(spec_elf_pte_at(elf@, pd_paddr as int, i2 as int) == Some(e2) && table_frames@[prev_tables].paddr == pt_paddr);
+                        }
+                    };
                     assert forall|va: u64|
                         spec_is_canonical_vaddr(va)
                             && spec_va_pml4_idx(va) == i4 as int
@@ -3162,6 +3274,8 @@ fn walk_pd_level(
                         final(leaves)@,
                         final(counters).leaf_count as int,
                     ))
+            && (forall|j: int, fp: int| #[trigger] spec_pdpt_table_frame_at(elf@, pdpt_paddr as int, j, fp) ==>
+                spec_table_frames_contains_paddr(final(table_frames)@, final(counters).table_pages_visited as int, fp))
         ),
 ))]
 fn walk_pdpt_level(
@@ -3234,6 +3348,8 @@ fn walk_pdpt_level(
                         leaves@,
                         counters.leaf_count as int,
                     ),
+            forall|j: int, fp: int| 0 <= j < i3 as int && #[trigger] spec_pdpt_table_frame_at(elf@, pdpt_paddr as int, j, fp) ==>
+                spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp),
         decreases PT_ENTRIES - i3,
     ))]
     while i3 < PT_ENTRIES {
@@ -3256,6 +3372,11 @@ fn walk_pdpt_level(
             proof! {
                 lemma_pte_addr_4k_bounds(e3);
             }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost prev_tables: int = counters.table_pages_visited as int;
+                let ghost prev_frames: Seq<TableFrameRecord> = table_frames@;
+            }
             let next_tables = record_table_frame(
                 table_frames,
                 counters.table_pages_visited,
@@ -3263,6 +3384,11 @@ fn walk_pdpt_level(
                 2u8,
             )?;
             counters.table_pages_visited = next_tables;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost after_rec_tables: int = counters.table_pages_visited as int;
+                let ghost after_rec_frames: Seq<TableFrameRecord> = table_frames@;
+            }
             let eff_rw = parent_rw && ((e3 & PTE_WRITABLE) != 0);
             let eff_nx = parent_nx || ((e3 & PTE_NX) != 0);
             #[cfg(verus_keep_ghost)]
@@ -3289,6 +3415,21 @@ fn walk_pdpt_level(
 
             #[cfg(verus_keep_ghost)]
             proof! {
+                assert forall|j: int, fp: int| 0 <= j < (i3 + 1) as int && #[trigger] spec_pdpt_table_frame_at(elf@, pdpt_paddr as int, j, fp)
+                implies spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp) by {
+                    if j < i3 as int {
+                        lemma_table_frames_contains_monotone(prev_frames, prev_tables, after_rec_frames, after_rec_tables, fp);
+                        lemma_table_frames_contains_monotone(after_rec_frames, after_rec_tables, table_frames@, counters.table_pages_visited as int, fp);
+                    } else {
+                        assert(spec_elf_pte_at(elf@, pdpt_paddr as int, i3 as int) == Some(e3));
+                        if fp == pd_paddr as int {
+                            assert(table_frames@[prev_tables] == after_rec_frames[prev_tables] && after_rec_frames[prev_tables].paddr == pd_paddr);
+                        } else {
+                            let i2 = choose|i2: int| #[trigger] spec_pd_table_frame_at(elf@, pd_paddr as int, i2, fp);
+                            assert(spec_pd_table_frame_at(elf@, pd_paddr as int, i2, fp));
+                        }
+                    }
+                };
                 assert forall|va: u64|
                     spec_is_canonical_vaddr(va)
                         && spec_va_pml4_idx(va) == i4 as int
@@ -3386,7 +3527,9 @@ fn walk_pdpt_level(
                         va,
                         final(leaves)@,
                         counters.leaf_count as int,
-                    )),
+                    ))
+                && (forall|fp: int| #[trigger] spec_is_reachable_pt_frame(elf@, root_paddr as int, fp) ==>
+                    spec_table_frames_contains_paddr(final(table_frames)@, counters.table_pages_visited as int, fp)),
             Err(_) => true,
         },
 ))]
@@ -3450,6 +3593,9 @@ fn walk_pml4_root(
                         leaves@,
                         counters.leaf_count as int,
                     ),
+            table_frames@[0].paddr == root_paddr,
+            forall|j: int, fp: int| 0 <= j < i4 as int && #[trigger] spec_pml4_table_frame_at(elf@, root_paddr as int, j, fp) ==>
+                spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp),
         decreases PT_ENTRIES - i4,
     ))]
     while i4 < PT_ENTRIES {
@@ -3469,6 +3615,11 @@ fn walk_pml4_root(
             proof! {
                 lemma_pte_addr_4k_bounds(e4);
             }
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost prev_tables: int = counters.table_pages_visited as int;
+                let ghost prev_frames: Seq<TableFrameRecord> = table_frames@;
+            }
             let next_tables = record_table_frame(
                 table_frames,
                 counters.table_pages_visited,
@@ -3476,6 +3627,11 @@ fn walk_pml4_root(
                 3u8,
             )?;
             counters.table_pages_visited = next_tables;
+            #[cfg(verus_keep_ghost)]
+            proof_decl! {
+                let ghost after_rec_tables: int = counters.table_pages_visited as int;
+                let ghost after_rec_frames: Seq<TableFrameRecord> = table_frames@;
+            }
             let eff_rw = (e4 & PTE_WRITABLE) != 0;
             let eff_nx = (e4 & PTE_NX) != 0;
             #[cfg(verus_keep_ghost)]
@@ -3502,6 +3658,21 @@ fn walk_pml4_root(
 
             #[cfg(verus_keep_ghost)]
             proof! {
+                assert forall|j: int, fp: int| 0 <= j < (i4 + 1) as int && #[trigger] spec_pml4_table_frame_at(elf@, root_paddr as int, j, fp)
+                implies spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp) by {
+                    if j < i4 as int {
+                        lemma_table_frames_contains_monotone(prev_frames, prev_tables, after_rec_frames, after_rec_tables, fp);
+                        lemma_table_frames_contains_monotone(after_rec_frames, after_rec_tables, table_frames@, counters.table_pages_visited as int, fp);
+                    } else {
+                        assert(spec_elf_pte_at(elf@, root_paddr as int, i4 as int) == Some(e4));
+                        if fp == pdpt_paddr as int {
+                            assert(table_frames@[prev_tables] == after_rec_frames[prev_tables] && after_rec_frames[prev_tables].paddr == pdpt_paddr);
+                        } else {
+                            let i3 = choose|i3: int| #[trigger] spec_pdpt_table_frame_at(elf@, pdpt_paddr as int, i3, fp);
+                            assert(spec_pdpt_table_frame_at(elf@, pdpt_paddr as int, i3, fp));
+                        }
+                    }
+                };
                 assert forall|va: u64|
                     spec_is_canonical_vaddr(va) && spec_va_pml4_idx(va) < (i4 + 1) as int
                 implies spec_outcome_safe_and_covered(
@@ -3559,6 +3730,13 @@ fn walk_pml4_root(
             ) by {
             if spec_is_canonical_vaddr(va) {
                 lemma_va_indices_bounds(va);
+            }
+        };
+        assert forall|fp: int| #[trigger] spec_is_reachable_pt_frame(elf@, root_paddr as int, fp)
+        implies spec_table_frames_contains_paddr(table_frames@, counters.table_pages_visited as int, fp) by {
+            if fp == root_paddr as int { assert(table_frames@[0].paddr == root_paddr); } else {
+                let i4 = choose|i4: int| #[trigger] spec_pml4_table_frame_at(elf@, root_paddr as int, i4, fp);
+                assert(0 <= i4 < PT_ENTRIES as int && spec_pml4_table_frame_at(elf@, root_paddr as int, i4, fp));
             }
         };
     }
@@ -5118,7 +5296,16 @@ fn check_layout_exec_translations(
                         (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) =>
                             (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr,
                         _ => true,
-                    }),
+                    })
+                && (forbid_writable_pt_frames ==> (
+                    forall|va: u64|
+                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                            SpecWalkOutcome::Mapped(tr) =>
+                                spec_paddr_in_pt_frame(elf@, layout.pml4_vaddr as int, tr.paddr)
+                                    ==> !tr.eff_rw,
+                            _ => true,
+                        }
+                )),
             Err(_) => true,
         },
 ))]
@@ -5143,12 +5330,9 @@ fn audit_static_pvh_embedded_page_tables(
 
     check_no_writable_exec_aliases(&leaves_buf, counters.leaf_count)?;
     if forbid_writable_pt_frames {
-        check_no_writable_page_table_frames(
-            &leaves_buf,
-            counters.leaf_count,
-            &table_frames,
-            counters.table_pages_visited as usize,
-        )?;
+        check_no_writable_page_table_frames(&leaves_buf, counters.leaf_count, &table_frames, counters.table_pages_visited as usize)?;
+        #[cfg(verus_keep_ghost)]
+        proof! { lemma_global_ro_page_table_frames(elf@, layout.pml4_vaddr as int, leaves_buf@, counters.leaf_count as int, table_frames@, counters.table_pages_visited as int); }
     }
 
     #[cfg(verus_keep_ghost)]
@@ -5189,11 +5373,6 @@ fn audit_static_pvh_embedded_page_tables(
     Ok(counters)
 }
 
-/// Audits a complete static bare-metal PVH ELF64 image against a caller-supplied
-/// fixed-capacity [`StaticPvhBootLayout`] descriptor, failing closed on any
-/// invalid descriptor, malformed ELF/note, non-file-backed exec interval,
-/// mapped guard page, non-identity/non-RX exec page, stray executable mapping
-/// outside `layout`, or writable exec alias.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
@@ -5203,118 +5382,57 @@ fn audit_static_pvh_embedded_page_tables(
                 && spec_unique_xen_phys32_entry(elf@, layout.entry_vaddr as u32)
                 && spec_e_entry(elf@) == layout.entry_vaddr as int
                 && spec_layout_exec_file_backed_rx(elf@, *layout)
-                && (forall|va: u64|
-                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
-                        != SpecWalkOutcome::Fault)
-                && (forall|va: u64|
-                    layout.guard_vaddr <= va
-                        && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
-                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
-                            == SpecWalkOutcome::Unmapped)
-                && (forall|va: u64|
-                    spec_va_in_layout_exec_pages(*layout, va) ==>
-                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                            SpecWalkOutcome::Mapped(tr) =>
-                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
-                            _ => false,
-                        })
-                && (forall|va: u64|
-                    spec_va_in_layout_exec(*layout, va) ==>
-                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                            SpecWalkOutcome::Mapped(tr) =>
-                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
-                            _ => false,
-                        })
-                && (forall|va: u64|
+                && (forall|va: u64| #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) != SpecWalkOutcome::Fault)
+                && (forall|va: u64| layout.guard_vaddr <= va && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) == SpecWalkOutcome::Unmapped)
+                && (forall|va: u64| spec_va_in_layout_exec_pages(*layout, va) ==>
                     match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                        SpecWalkOutcome::Mapped(tr) =>
-                            !tr.eff_nx ==> (
-                                !tr.is_2m
-                                && spec_va_in_layout_exec_pages(*layout, va)
-                                && tr.paddr == va as int
-                                && !tr.eff_rw
-                            ),
-                        _ => true,
+                        SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
-                && (forall|va: u64|
+                && (forall|va: u64| spec_va_in_layout_exec(*layout, va) ==>
                     match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                        SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
-                        _ => true,
+                        SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
-                && (forall|va_exec: u64, va_write: u64|
-                    match (
-                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
-                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
-                    ) {
-                        (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) =>
-                            (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr,
-                        _ => true,
-                    })
-                && facts.boot_entry_vaddr == layout.entry_vaddr
-                && facts.xen_phys32_entry == layout.entry_vaddr as u32
-                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr
-                && facts.pml4_vaddr == layout.pml4_vaddr
-                && facts.guard_vaddr == layout.guard_vaddr
-                && facts.table_pages_visited >= 1u16
-                && facts.initial_embedded_mappings_only,
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
+                    _ => true,
+                })
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx), _ => true,
+                })
+                && (forall|va_exec: u64, va_write: u64| match (
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
+                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr, _ => true })
+                && (forbid_writable_pt_frames ==> (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf@, layout.pml4_vaddr as int, tr.paddr) ==> !tr.eff_rw, _ => true,
+                }))
+                && facts.boot_entry_vaddr == layout.entry_vaddr && facts.xen_phys32_entry == layout.entry_vaddr as u32
+                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr && facts.pml4_vaddr == layout.pml4_vaddr
+                && facts.guard_vaddr == layout.guard_vaddr && facts.table_pages_visited >= 1u16 && facts.initial_embedded_mappings_only,
             Err(_) => true,
         },
 ))]
-pub fn audit_static_pvh_boot_image(
+fn audit_static_pvh_boot_image_impl(
     elf: &[u8],
     layout: &StaticPvhBootLayout,
+    forbid_writable_pt_frames: bool,
 ) -> Result<R5BootFacts, BootError> {
-    // 0. Validate boot layout descriptor fail-closed before touching ELF bytes.
-    if !is_valid_static_pvh_boot_layout(layout) {
-        return Err(BootError::InvalidBootLayout);
-    }
-
-    // 1. Parse and validate ELF64 header (`ET_EXEC` required for static PVH).
-    let hdr = match parse_elf64_header(elf) {
-        Ok(h) => h,
-        Err(e) => return Err(BootError::ElfHeaderInvalid(e)),
-    };
-    if hdr.e_type != ET_EXEC {
-        return Err(BootError::NotStaticExecutable);
-    }
-
-    // 2. Validate section headers (zero dynamic/relocation sections if present).
+    if !is_valid_static_pvh_boot_layout(layout) { return Err(BootError::InvalidBootLayout); }
+    let hdr = match parse_elf64_header(elf) { Ok(h) => h, Err(e) => return Err(BootError::ElfHeaderInvalid(e)) };
+    if hdr.e_type != ET_EXEC { return Err(BootError::NotStaticExecutable); }
     check_static_sections(elf, &hdr)?;
-
-    // 3-4. Collect all `PT_LOAD` PHDRs, forbid `PT_DYNAMIC`/`PT_INTERP`, and validate geometry + PVH placement.
-    let empty_seg = PtLoadEntry {
-        p_flags: 0,
-        p_offset: 0,
-        p_vaddr: 0,
-        p_paddr: 0,
-        p_filesz: 0,
-        p_memsz: 0,
-    };
+    let empty_seg = PtLoadEntry { p_flags: 0, p_offset: 0, p_vaddr: 0, p_paddr: 0, p_filesz: 0, p_memsz: 0 };
     let mut pt_loads_buf: [PtLoadEntry; MAX_PT_LOADS] = [empty_seg; MAX_PT_LOADS];
     let pt_load_count = collect_and_validate_pt_loads(elf, &hdr, &mut pt_loads_buf)?;
     let (pt_loads, _) = pt_loads_buf.split_at(pt_load_count);
     #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(pt_loads@ =~= pt_loads_buf@.subrange(0, pt_load_count as int));
-    }
-
-    // 5. Require exactly one Xen `XEN_ELFNOTE_PHYS32_ENTRY` note agreeing with `e_entry` and `layout.entry_vaddr`.
+    proof! { assert(pt_loads@ =~= pt_loads_buf@.subrange(0, pt_load_count as int)); }
     let xen_phys32_entry = find_unique_xen_phys32_note(elf, &hdr)?;
-    if (xen_phys32_entry as u64) != hdr.e_entry {
-        return Err(BootError::BootEntryNoteMismatch);
-    }
-    if hdr.e_entry != layout.entry_vaddr {
-        return Err(BootError::UnexpectedBootEntry);
-    }
-
-    // 6. Verify every active executable interval is wholly file-backed in `PF_R | PF_X` (`!PF_W`) `PT_LOAD`.
+    if (xen_phys32_entry as u64) != hdr.e_entry { return Err(BootError::BootEntryNoteMismatch); }
+    if hdr.e_entry != layout.entry_vaddr { return Err(BootError::UnexpectedBootEntry); }
     check_layout_exec_file_backing(elf, pt_loads, layout)?;
-
-    // 7-10. Walk initial embedded 4-level page tables from `layout.pml4_vaddr`,
-    //       prove global zero-alias W^X, unmapped `layout.guard_vaddr`, and
-    //       identity R+X on every covered 4 KiB page and active exec byte.
-    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout, false)?;
-
+    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout, forbid_writable_pt_frames)?;
     Ok(R5BootFacts {
         boot_entry_vaddr: layout.entry_vaddr,
         xen_phys32_entry,
@@ -5330,10 +5448,11 @@ pub fn audit_static_pvh_boot_image(
     })
 }
 
-/// Strict immutable-page-table static PVH boot image auditor: enforces EVERY
-/// invariant of [`audit_static_pvh_boot_image`] AND rejects any ELF whose
-/// initial page tables map ANY visited page-table frame (`PML4`/`PDPT`/`PD`/`PT`)
-/// as writable (`BootError::WritablePageTableFrame`).
+/// Audits a complete static bare-metal PVH ELF64 image against a caller-supplied
+/// fixed-capacity [`StaticPvhBootLayout`] descriptor, failing closed on any
+/// invalid descriptor, malformed ELF/note, non-file-backed exec interval,
+/// mapped guard page, non-identity/non-RX exec page, stray executable mapping
+/// outside `layout`, or writable exec alias.
 #[cfg_attr(verus_keep_ghost, verus_spec(res =>
     ensures
         match res {
@@ -5343,60 +5462,83 @@ pub fn audit_static_pvh_boot_image(
                 && spec_unique_xen_phys32_entry(elf@, layout.entry_vaddr as u32)
                 && spec_e_entry(elf@) == layout.entry_vaddr as int
                 && spec_layout_exec_file_backed_rx(elf@, *layout)
-                && (forall|va: u64|
-                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
-                        != SpecWalkOutcome::Fault)
-                && (forall|va: u64|
-                    layout.guard_vaddr <= va
-                        && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
-                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va)
-                            == SpecWalkOutcome::Unmapped)
-                && (forall|va: u64|
-                    spec_va_in_layout_exec_pages(*layout, va) ==>
-                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                            SpecWalkOutcome::Mapped(tr) =>
-                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
-                            _ => false,
-                        })
-                && (forall|va: u64|
-                    spec_va_in_layout_exec(*layout, va) ==>
-                        match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                            SpecWalkOutcome::Mapped(tr) =>
-                                tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx,
-                            _ => false,
-                        })
-                && (forall|va: u64|
+                && (forall|va: u64| #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) != SpecWalkOutcome::Fault)
+                && (forall|va: u64| layout.guard_vaddr <= va && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) == SpecWalkOutcome::Unmapped)
+                && (forall|va: u64| spec_va_in_layout_exec_pages(*layout, va) ==>
                     match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                        SpecWalkOutcome::Mapped(tr) =>
-                            !tr.eff_nx ==> (
-                                !tr.is_2m
-                                && spec_va_in_layout_exec_pages(*layout, va)
-                                && tr.paddr == va as int
-                                && !tr.eff_rw
-                            ),
-                        _ => true,
+                        SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
-                && (forall|va: u64|
+                && (forall|va: u64| spec_va_in_layout_exec(*layout, va) ==>
                     match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
-                        SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx),
-                        _ => true,
+                        SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
-                && (forall|va_exec: u64, va_write: u64|
-                    match (
-                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
-                        #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
-                    ) {
-                        (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) =>
-                            (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr,
-                        _ => true,
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
+                    _ => true,
+                })
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx), _ => true,
+                })
+                && (forall|va_exec: u64, va_write: u64| match (
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
+                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr, _ => true })
+                && facts.boot_entry_vaddr == layout.entry_vaddr && facts.xen_phys32_entry == layout.entry_vaddr as u32
+                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr && facts.pml4_vaddr == layout.pml4_vaddr
+                && facts.guard_vaddr == layout.guard_vaddr && facts.table_pages_visited >= 1u16 && facts.initial_embedded_mappings_only,
+            Err(_) => true,
+        },
+))]
+pub fn audit_static_pvh_boot_image(
+    elf: &[u8],
+    layout: &StaticPvhBootLayout,
+) -> Result<R5BootFacts, BootError> {
+    audit_static_pvh_boot_image_impl(elf, layout, false)
+}
+
+/// Strict immutable-page-table static PVH boot image auditor: enforces EVERY
+/// invariant of [`audit_static_pvh_boot_image`] AND rejects any ELF whose
+/// initial page tables map ANY visited page-table frame (`PML4`/`PDPT`/`PD`/`PT`)
+/// as writable (`BootError::WritablePageTableFrame`), proving `eff_rw == false`
+/// for every mapped VA translating to a reachable page-table frame.
+#[cfg_attr(verus_keep_ghost, verus_spec(res =>
+    ensures
+        match res {
+            Ok(facts) =>
+                spec_valid_static_pvh_boot_layout(*layout)
+                && spec_elf64_static_pvh_valid(elf@)
+                && spec_unique_xen_phys32_entry(elf@, layout.entry_vaddr as u32)
+                && spec_e_entry(elf@) == layout.entry_vaddr as int
+                && spec_layout_exec_file_backed_rx(elf@, *layout)
+                && (forall|va: u64| #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) != SpecWalkOutcome::Fault)
+                && (forall|va: u64| layout.guard_vaddr <= va && (va as int) < (layout.guard_vaddr as int) + (PAGE_SIZE as int) ==>
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) == SpecWalkOutcome::Unmapped)
+                && (forall|va: u64| spec_va_in_layout_exec_pages(*layout, va) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
                     })
-                && facts.boot_entry_vaddr == layout.entry_vaddr
-                && facts.xen_phys32_entry == layout.entry_vaddr as u32
-                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr
-                && facts.pml4_vaddr == layout.pml4_vaddr
-                && facts.guard_vaddr == layout.guard_vaddr
-                && facts.table_pages_visited >= 1u16
-                && facts.initial_embedded_mappings_only,
+                && (forall|va: u64| spec_va_in_layout_exec(*layout, va) ==>
+                    match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                        SpecWalkOutcome::Mapped(tr) => tr.paddr == va as int && !tr.eff_rw && !tr.eff_nx, _ => false,
+                    })
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => !tr.eff_nx ==> (!tr.is_2m && spec_va_in_layout_exec_pages(*layout, va) && tr.paddr == va as int && !tr.eff_rw),
+                    _ => true,
+                })
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => !(tr.eff_rw && !tr.eff_nx), _ => true,
+                })
+                && (forall|va_exec: u64, va_write: u64| match (
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_exec),
+                    #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va_write),
+                ) { (SpecWalkOutcome::Mapped(t_exec), SpecWalkOutcome::Mapped(t_write)) => (!t_exec.eff_nx && t_write.eff_rw) ==> t_exec.paddr != t_write.paddr, _ => true })
+                && (forall|va: u64| match #[trigger] spec_x86_64_walk_va(elf@, layout.pml4_vaddr as int, va) {
+                    SpecWalkOutcome::Mapped(tr) => spec_paddr_in_pt_frame(elf@, layout.pml4_vaddr as int, tr.paddr) ==> !tr.eff_rw, _ => true,
+                })
+                && facts.boot_entry_vaddr == layout.entry_vaddr && facts.xen_phys32_entry == layout.entry_vaddr as u32
+                && (facts.xen_phys32_entry as u64) == layout.entry_vaddr && facts.pml4_vaddr == layout.pml4_vaddr
+                && facts.guard_vaddr == layout.guard_vaddr && facts.table_pages_visited >= 1u16 && facts.initial_embedded_mappings_only,
             Err(_) => true,
         },
 ))]
@@ -5404,55 +5546,7 @@ pub fn audit_static_pvh_boot_image_strict_ro_pt(
     elf: &[u8],
     layout: &StaticPvhBootLayout,
 ) -> Result<R5BootFacts, BootError> {
-    if !is_valid_static_pvh_boot_layout(layout) {
-        return Err(BootError::InvalidBootLayout);
-    }
-    let hdr = match parse_elf64_header(elf) {
-        Ok(h) => h,
-        Err(e) => return Err(BootError::ElfHeaderInvalid(e)),
-    };
-    if hdr.e_type != ET_EXEC {
-        return Err(BootError::NotStaticExecutable);
-    }
-    check_static_sections(elf, &hdr)?;
-    let empty_seg = PtLoadEntry {
-        p_flags: 0,
-        p_offset: 0,
-        p_vaddr: 0,
-        p_paddr: 0,
-        p_filesz: 0,
-        p_memsz: 0,
-    };
-    let mut pt_loads_buf: [PtLoadEntry; MAX_PT_LOADS] = [empty_seg; MAX_PT_LOADS];
-    let pt_load_count = collect_and_validate_pt_loads(elf, &hdr, &mut pt_loads_buf)?;
-    let (pt_loads, _) = pt_loads_buf.split_at(pt_load_count);
-    #[cfg(verus_keep_ghost)]
-    proof! {
-        assert(pt_loads@ =~= pt_loads_buf@.subrange(0, pt_load_count as int));
-    }
-    let xen_phys32_entry = find_unique_xen_phys32_note(elf, &hdr)?;
-    if (xen_phys32_entry as u64) != hdr.e_entry {
-        return Err(BootError::BootEntryNoteMismatch);
-    }
-    if hdr.e_entry != layout.entry_vaddr {
-        return Err(BootError::UnexpectedBootEntry);
-    }
-    check_layout_exec_file_backing(elf, pt_loads, layout)?;
-    let counters = audit_static_pvh_embedded_page_tables(elf, pt_loads, layout, true)?;
-
-    Ok(R5BootFacts {
-        boot_entry_vaddr: layout.entry_vaddr,
-        xen_phys32_entry,
-        pml4_vaddr: layout.pml4_vaddr,
-        guard_vaddr: layout.guard_vaddr,
-        pt_load_count: if pt_load_count <= u16::MAX as usize { pt_load_count as u16 } else { return Err(BootError::TooManyPtLoadSegments); },
-        table_pages_visited: counters.table_pages_visited,
-        present_2m_leaves: counters.present_2m_leaves,
-        present_4k_leaves: counters.present_4k_leaves,
-        exec_leaf_count: counters.exec_leaf_count,
-        writable_leaf_count: counters.writable_leaf_count,
-        initial_embedded_mappings_only: true,
-    })
+    audit_static_pvh_boot_image_impl(elf, layout, true)
 }
 
 // ============================================================================
@@ -6312,47 +6406,29 @@ mod tests {
 
         // 4. Empty, inverted, wrapping, null-page, above-RAM, unsorted, and overlapping intervals
         let mut empty_iv = R5_BOOT_LAYOUT;
-        empty_iv.exec_intervals[1] = ExecInterval {
-            start_vaddr: R5_PURE_KERNEL_VADDR,
-            end_vaddr: R5_PURE_KERNEL_VADDR,
-        };
+        empty_iv.exec_intervals[1] = ExecInterval { start_vaddr: R5_PURE_KERNEL_VADDR, end_vaddr: R5_PURE_KERNEL_VADDR };
         assert_invalid(empty_iv);
 
         let mut inverted_iv = R5_BOOT_LAYOUT;
-        inverted_iv.exec_intervals[1] = ExecInterval {
-            start_vaddr: R5_PURE_KERNEL_VADDR + 0x1000,
-            end_vaddr: R5_PURE_KERNEL_VADDR,
-        };
+        inverted_iv.exec_intervals[1] = ExecInterval { start_vaddr: R5_PURE_KERNEL_VADDR + 0x1000, end_vaddr: R5_PURE_KERNEL_VADDR };
         assert_invalid(inverted_iv);
 
         let mut wrapping_iv = R5_BOOT_LAYOUT;
-        wrapping_iv.exec_intervals[4] = ExecInterval {
-            start_vaddr: u64::MAX - 16,
-            end_vaddr: 16,
-        };
+        wrapping_iv.exec_intervals[4] = ExecInterval { start_vaddr: u64::MAX - 16, end_vaddr: 16 };
         assert_invalid(wrapping_iv);
 
         let mut above_ram_iv = R5_BOOT_LAYOUT;
-        above_ram_iv.exec_intervals[4] = ExecInterval {
-            start_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE,
-            end_vaddr: STATIC_PVH_LOW_RAM_LIMIT + PAGE_SIZE,
-        };
+        above_ram_iv.exec_intervals[4] = ExecInterval { start_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE, end_vaddr: STATIC_PVH_LOW_RAM_LIMIT + PAGE_SIZE };
         assert_invalid(above_ram_iv);
 
         let mut near_u64_max_iv = R5_BOOT_LAYOUT;
-        near_u64_max_iv.exec_intervals[4] = ExecInterval {
-            start_vaddr: u64::MAX - PAGE_SIZE,
-            end_vaddr: u64::MAX,
-        };
+        near_u64_max_iv.exec_intervals[4] = ExecInterval { start_vaddr: u64::MAX - PAGE_SIZE, end_vaddr: u64::MAX };
         assert_invalid(near_u64_max_iv);
 
         let mut null_page_iv = R5_BOOT_LAYOUT;
         null_page_iv.active_exec_count = 1;
         null_page_iv.entry_vaddr = 0x100;
-        null_page_iv.exec_intervals[0] = ExecInterval {
-            start_vaddr: 0,
-            end_vaddr: PAGE_SIZE,
-        };
+        null_page_iv.exec_intervals[0] = ExecInterval { start_vaddr: 0, end_vaddr: PAGE_SIZE };
         assert_invalid(null_page_iv);
 
         let mut unsorted_iv = R5_BOOT_LAYOUT;
@@ -6360,86 +6436,38 @@ mod tests {
         assert_invalid(unsorted_iv);
 
         let mut overlapping_iv = R5_BOOT_LAYOUT;
-        overlapping_iv.exec_intervals[1] = ExecInterval {
-            start_vaddr: R5_BOOT_ENTRY + PAGE_SIZE - 1,
-            end_vaddr: R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN,
-        };
+        overlapping_iv.exec_intervals[1] = ExecInterval { start_vaddr: R5_BOOT_ENTRY + PAGE_SIZE - 1, end_vaddr: R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN };
         assert_invalid(overlapping_iv);
 
         // 5. Uncovered entry_vaddr (before intervals, at exclusive end, in gap, in inactive tail)
-        let mut entry_before = R5_BOOT_LAYOUT;
-        entry_before.entry_vaddr = R5_BOOT_ENTRY - 1;
-        assert_invalid(entry_before);
-
-        let mut entry_at_end = R5_BOOT_LAYOUT;
-        entry_at_end.entry_vaddr = R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN;
-        assert_invalid(entry_at_end);
-
-        let mut entry_in_gap = R5_BOOT_LAYOUT;
-        entry_in_gap.entry_vaddr = R5_BLAKE3_AUTH_VADDR - 1;
-        assert_invalid(entry_in_gap);
-
-        let mut entry_in_inactive_tail = R5_BOOT_LAYOUT;
-        entry_in_inactive_tail.active_exec_count = 1;
-        entry_in_inactive_tail.entry_vaddr = R5_PURE_KERNEL_VADDR;
-        assert_invalid(entry_in_inactive_tail);
+        let mut entry_before = R5_BOOT_LAYOUT; entry_before.entry_vaddr = R5_BOOT_ENTRY - 1; assert_invalid(entry_before);
+        let mut entry_at_end = R5_BOOT_LAYOUT; entry_at_end.entry_vaddr = R5_PURE_KERNEL_VADDR + R5_PURE_KERNEL_LEN; assert_invalid(entry_at_end);
+        let mut entry_in_gap = R5_BOOT_LAYOUT; entry_in_gap.entry_vaddr = R5_BLAKE3_AUTH_VADDR - 1; assert_invalid(entry_in_gap);
+        let mut entry_in_inactive_tail = R5_BOOT_LAYOUT; entry_in_inactive_tail.active_exec_count = 1; entry_in_inactive_tail.entry_vaddr = R5_PURE_KERNEL_VADDR; assert_invalid(entry_in_inactive_tail);
 
         // 6. Active interval overlapping the 4 KiB guard page [guard_vaddr, guard_vaddr + 4096)
-        let mut guard_exact = R5_BOOT_LAYOUT;
-        guard_exact.active_exec_count = 6;
-        guard_exact.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR,
-            end_vaddr: R5_GUARD_VADDR + PAGE_SIZE,
-        };
-        assert_invalid(guard_exact);
-
-        let mut guard_low_edge = R5_BOOT_LAYOUT;
-        guard_low_edge.active_exec_count = 6;
-        guard_low_edge.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR - 0x100,
-            end_vaddr: R5_GUARD_VADDR + 1,
-        };
-        assert_invalid(guard_low_edge);
-
-        let mut guard_high_edge = R5_BOOT_LAYOUT;
-        guard_high_edge.active_exec_count = 6;
-        guard_high_edge.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR + PAGE_SIZE - 1,
-            end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE,
-        };
-        assert_invalid(guard_high_edge);
-
-        let mut guard_contained = R5_BOOT_LAYOUT;
-        guard_contained.active_exec_count = 6;
-        guard_contained.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR - PAGE_SIZE,
-            end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE,
-        };
-        assert_invalid(guard_contained);
-
-        let mut guard_inside = R5_BOOT_LAYOUT;
-        guard_inside.active_exec_count = 6;
-        guard_inside.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR + 0x100,
-            end_vaddr: R5_GUARD_VADDR + 0x200,
-        };
-        assert_invalid(guard_inside);
+        for (start_vaddr, end_vaddr) in [
+            (R5_GUARD_VADDR, R5_GUARD_VADDR + PAGE_SIZE),
+            (R5_GUARD_VADDR - 0x100, R5_GUARD_VADDR + 1),
+            (R5_GUARD_VADDR + PAGE_SIZE - 1, R5_GUARD_VADDR + 2 * PAGE_SIZE),
+            (R5_GUARD_VADDR - PAGE_SIZE, R5_GUARD_VADDR + 2 * PAGE_SIZE),
+            (R5_GUARD_VADDR + 0x100, R5_GUARD_VADDR + 0x200),
+        ] {
+            let mut g = R5_BOOT_LAYOUT;
+            g.active_exec_count = 6;
+            g.exec_intervals[5] = ExecInterval { start_vaddr, end_vaddr };
+            assert_invalid(g);
+        }
 
         // 7. Boundary-adjacent descriptors (disjoint from guard page) MUST be valid
         let mut adj_before_guard = R5_BOOT_LAYOUT;
         adj_before_guard.active_exec_count = 6;
-        adj_before_guard.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR - PAGE_SIZE,
-            end_vaddr: R5_GUARD_VADDR,
-        };
+        adj_before_guard.exec_intervals[5] = ExecInterval { start_vaddr: R5_GUARD_VADDR - PAGE_SIZE, end_vaddr: R5_GUARD_VADDR };
         assert!(is_valid_static_pvh_boot_layout(&adj_before_guard));
 
         let mut adj_after_guard = R5_BOOT_LAYOUT;
         adj_after_guard.active_exec_count = 6;
-        adj_after_guard.exec_intervals[5] = ExecInterval {
-            start_vaddr: R5_GUARD_VADDR + PAGE_SIZE,
-            end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE,
-        };
+        adj_after_guard.exec_intervals[5] = ExecInterval { start_vaddr: R5_GUARD_VADDR + PAGE_SIZE, end_vaddr: R5_GUARD_VADDR + 2 * PAGE_SIZE };
         assert!(is_valid_static_pvh_boot_layout(&adj_after_guard));
 
         let mut single_active = R5_BOOT_LAYOUT;
@@ -6452,17 +6480,9 @@ mod tests {
             guard_vaddr: STATIC_PVH_LOW_RAM_LIMIT - 2 * PAGE_SIZE,
             active_exec_count: 1,
             exec_intervals: [
-                ExecInterval {
-                    start_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE,
-                    end_vaddr: STATIC_PVH_LOW_RAM_LIMIT,
-                },
-                EMPTY_EXEC_INTERVAL,
-                EMPTY_EXEC_INTERVAL,
-                EMPTY_EXEC_INTERVAL,
-                EMPTY_EXEC_INTERVAL,
-                EMPTY_EXEC_INTERVAL,
-                EMPTY_EXEC_INTERVAL,
-                EMPTY_EXEC_INTERVAL,
+                ExecInterval { start_vaddr: STATIC_PVH_LOW_RAM_LIMIT - PAGE_SIZE, end_vaddr: STATIC_PVH_LOW_RAM_LIMIT },
+                EMPTY_EXEC_INTERVAL, EMPTY_EXEC_INTERVAL, EMPTY_EXEC_INTERVAL,
+                EMPTY_EXEC_INTERVAL, EMPTY_EXEC_INTERVAL, EMPTY_EXEC_INTERVAL, EMPTY_EXEC_INTERVAL,
             ],
         };
         assert!(is_valid_static_pvh_boot_layout(&max_ram_layout));
@@ -6674,80 +6694,30 @@ mod tests {
 
         // [P1-7] Self-referential recursive PML4 entry (PML4[10] -> PML4) rejected unconditionally.
         let mut rec_pml4 = build_valid_r5_fixture();
-        w64(
-            &mut rec_pml4,
-            pml4_foff + 10 * 8,
-            R5_PML4_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-        assert_eq!(
-            audit_static_pvh_boot_image(&rec_pml4, &layout),
-            Err(BootError::RecursivePageTableAlias)
-        );
+        w64(&mut rec_pml4, pml4_foff + 10 * 8, R5_PML4_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX);
+        assert_eq!(audit_static_pvh_boot_image(&rec_pml4, &layout), Err(BootError::RecursivePageTableAlias));
 
         // [P1-7] Cross-level table frame reuse (PD[2] -> PDPT) rejected unconditionally.
         let mut cross_lvl = build_valid_r5_fixture();
-        w64(
-            &mut cross_lvl,
-            pd_foff + 2 * 8,
-            PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX,
-        );
-        assert_eq!(
-            audit_static_pvh_boot_image(&cross_lvl, &layout),
-            Err(BootError::RecursivePageTableAlias)
-        );
+        w64(&mut cross_lvl, pd_foff + 2 * 8, PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_NX);
+        assert_eq!(audit_static_pvh_boot_image(&cross_lvl, &layout), Err(BootError::RecursivePageTableAlias));
 
         // [P2-10] PTE_USER rejected at every level (PML4, PDPT, PD, PT).
-        let mut user_pml4 = build_valid_r5_fixture();
-        w64(
-            &mut user_pml4,
-            pml4_foff,
-            PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
-        );
-        assert_eq!(
-            audit_static_pvh_boot_image(&user_pml4, &layout),
-            Err(BootError::UserPteForbidden)
-        );
-
-        let mut user_pdpt = build_valid_r5_fixture();
-        w64(
-            &mut user_pdpt,
-            pdpt_foff,
-            PD_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER,
-        );
-        assert_eq!(
-            audit_static_pvh_boot_image(&user_pdpt, &layout),
-            Err(BootError::UserPteForbidden)
-        );
-
-        let mut user_pd = build_valid_r5_fixture();
-        w64(
-            &mut user_pd,
-            pd_foff,
-            PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_NX | PTE_USER,
-        );
-        assert_eq!(
-            audit_static_pvh_boot_image(&user_pd, &layout),
-            Err(BootError::UserPteForbidden)
-        );
-
-        let mut user_pt = build_valid_r5_fixture();
-        w64(
-            &mut user_pt,
-            pt_foff,
-            0x0020_0000u64 | PTE_PRESENT | PTE_USER,
-        );
-        assert_eq!(
-            audit_static_pvh_boot_image(&user_pt, &layout),
-            Err(BootError::UserPteForbidden)
-        );
+        for (off, val) in [
+            (pml4_foff, PDPT_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER),
+            (pdpt_foff, PD_VADDR | PTE_PRESENT | PTE_WRITABLE | PTE_USER),
+            (pd_foff, PTE_PRESENT | PTE_WRITABLE | PTE_PS | PTE_NX | PTE_USER),
+            (pt_foff, 0x0020_0000u64 | PTE_PRESENT | PTE_USER),
+        ] {
+            let mut u = build_valid_r5_fixture();
+            w64(&mut u, off, val);
+            assert_eq!(audit_static_pvh_boot_image(&u, &layout), Err(BootError::UserPteForbidden));
+        }
 
         // [P2-10] Malformed "Xen" note with namesz != 4 (namesz=3 "Xen" and namesz=5 "Xen\0\0") fails closed.
         let mut xen_namesz3 = build_valid_r5_fixture();
         w32(&mut xen_namesz3, NOTE_FILE_OFF, 3);
-        assert_eq!(
-            audit_static_pvh_boot_image(&xen_namesz3, &layout),
-            Err(BootError::InvalidXenNoteDescriptor)
-        );
+        assert_eq!(audit_static_pvh_boot_image(&xen_namesz3, &layout), Err(BootError::InvalidXenNoteDescriptor));
 
         let mut xen_namesz5 = build_valid_r5_fixture();
         w32(&mut xen_namesz5, NOTE_FILE_OFF, 5);
@@ -6756,37 +6726,21 @@ mod tests {
         xen_namesz5[NOTE_FILE_OFF + 12..NOTE_FILE_OFF + 17].copy_from_slice(b"Xen\0\0");
         xen_namesz5[NOTE_FILE_OFF + 17..NOTE_FILE_OFF + 20].copy_from_slice(&[0u8; 3]);
         w32(&mut xen_namesz5, NOTE_FILE_OFF + 20, R5_BOOT_ENTRY as u32);
-        // Expand PT_NOTE p_filesz/p_memsz from 20 to 24 (phdr[2] starts at 64 + 2*56 = 176).
         w64(&mut xen_namesz5, 176 + 32, 24);
         w64(&mut xen_namesz5, 176 + 40, 24);
-        assert_eq!(
-            audit_static_pvh_boot_image(&xen_namesz5, &layout),
-            Err(BootError::InvalidXenNoteDescriptor)
-        );
+        assert_eq!(audit_static_pvh_boot_image(&xen_namesz5, &layout), Err(BootError::InvalidXenNoteDescriptor));
 
         // [P2-10] Mid-page p_filesz exec slack (p_filesz ends mid-page inside an exec page) rejected.
         let mut mid_page_slack = build_valid_r5_fixture();
-        // Required exec covers [0x20_0000, 0x20_f000); shrink PT_LOAD[0] p_filesz by 1 byte -> 0xefff.
-        // Wait: test a layout whose last exec interval ends at 0x20_e800, while PT_LOAD[0].p_filesz is 0x20_e800 (mid-page!).
         let mut half_page_layout = layout;
-        half_page_layout.exec_intervals[0] = ExecInterval {
-            start_vaddr: 0x0020_0000,
-            end_vaddr: 0x0020_e800,
-        };
+        half_page_layout.exec_intervals[0] = ExecInterval { start_vaddr: 0x0020_0000, end_vaddr: 0x0020_e800 };
         half_page_layout.active_exec_count = 1;
-        // Shrink PT_LOAD[0].p_filesz to 0x0000_e800 (leaves [0x20_e800, 0x20_f000) as zero-filled BSS on an RX page!).
         w64(&mut mid_page_slack, 64 + 32, 0x0000_e800);
-        assert_eq!(
-            audit_static_pvh_boot_image(&mid_page_slack, &half_page_layout),
-            Err(BootError::RequiredExecNotFileBackedRx)
-        );
+        assert_eq!(audit_static_pvh_boot_image(&mid_page_slack, &half_page_layout), Err(BootError::RequiredExecNotFileBackedRx));
 
         // [P1-7] Strict immutable-PT audit rejects RW page-table frames and passes when PT[15..19] are RO+NX.
         let standard_r5 = build_valid_r5_fixture();
-        assert_eq!(
-            audit_static_pvh_boot_image_strict_ro_pt(&standard_r5, &layout),
-            Err(BootError::WritablePageTableFrame)
-        );
+        assert_eq!(audit_static_pvh_boot_image_strict_ro_pt(&standard_r5, &layout), Err(BootError::WritablePageTableFrame));
         let mut ro_pt_r5 = build_valid_r5_fixture();
         for idx in 15..19usize {
             let paddr = 0x0020_0000u64 + (idx as u64) * PAGE_SIZE;

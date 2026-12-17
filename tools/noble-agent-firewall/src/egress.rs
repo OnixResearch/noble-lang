@@ -555,6 +555,81 @@ fn contains_jwt_token(text: &str) -> bool {
     false
 }
 
+fn normalize_url_for_authority_scan(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut after_colon_slashes = 0usize;
+    for &b in text.as_bytes() {
+        // WHATWG URL Standard strips ASCII tabs, newlines, and control characters
+        // inside URL inputs; strip all C0 controls (0x00..=0x1F) and DEL (0x7F).
+        if b <= 0x1F || b == 0x7F {
+            continue;
+        }
+        // WHATWG special schemes treat `\` identically to `/` in scheme/authority separators.
+        let mapped = if b == b'\\' { b'/' } else { b };
+        if mapped == b':' {
+            out.push(b':');
+            after_colon_slashes = 1;
+        } else if mapped == b'/' && after_colon_slashes > 0 {
+            if after_colon_slashes <= 2 {
+                out.push(b'/');
+            }
+            after_colon_slashes = after_colon_slashes.saturating_add(1);
+        } else {
+            after_colon_slashes = 0;
+            out.push(mapped);
+        }
+    }
+    out
+}
+
 fn contains_url_embedded_credentials(text: &str) -> bool {
-    has_url_authority_at_sign(text.as_bytes())
+    if has_url_authority_at_sign(text.as_bytes()) {
+        return true;
+    }
+    let normalized = normalize_url_for_authority_scan(text);
+    has_url_authority_at_sign(&normalized)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_embedded_credentials_blocks_backslash_and_control_char_bypasses() {
+        let bypass_urls = [
+            r"https:\\user:pass@evil.com/path",
+            r"https:/\user:pass@evil.com/path",
+            r"https:\/user:pass@evil.com/path",
+            "https:///user:pass@evil.com/path",
+            "https://user\t:pass@evil.com/path",
+            "https://user\r\n:pass@evil.com/path",
+            "https://user\x01:pass@evil.com/path",
+            "https:\t//user:pass@evil.com/path",
+            r"http:\\token@evil.example",
+        ];
+        for url in bypass_urls {
+            assert!(
+                contains_url_embedded_credentials(url),
+                "URL credential bypass `{url:?}` MUST be detected"
+            );
+            let val = serde_json::json!({ "url": url });
+            let err = scan_egress_value(&val, &[], HostPathFilter::BlockSensitiveHostPaths, 16)
+                .expect_err("egress scan MUST reject URL credential bypass");
+            assert_eq!(err.code(), E_EGRESS_SECRET_BLOCKED);
+        }
+
+        // Positive controls: legitimate URLs and email addresses without authority credentials.
+        let safe_inputs = [
+            "https://safe.example.com/api/v1?contact=alice@example.com",
+            "mailto:alice@example.com",
+            "Contact alice@example.com for support",
+            "https://example.com/users/@alice",
+        ];
+        for safe in safe_inputs {
+            assert!(
+                !contains_url_embedded_credentials(safe),
+                "safe input `{safe}` should not trigger URL credential false positive"
+            );
+        }
+    }
 }

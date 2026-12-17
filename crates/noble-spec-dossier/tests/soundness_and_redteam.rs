@@ -280,9 +280,9 @@ fn c3_3_on_disk_lean_divergence_and_missing_binding_fail_closed() {
         },
     )
     .expect("clean v2 dossier verifies");
-    assert_eq!(ok.spec_binding_kind, SpecBindingKind::BehavioralLeanV2);
-    assert!(ok.behavioral_spec_verified);
-    assert!(!ok.human_approved);
+    assert_eq!(ok.spec_binding_kind(), SpecBindingKind::BehavioralLeanV2);
+    assert!(ok.behavioral_spec_verified());
+    assert!(!ok.human_approved());
 
     // 2. Comment/whitespace-only edit on disk -> STILL PASSES
     fs::write(
@@ -299,7 +299,7 @@ fn c3_3_on_disk_lean_divergence_and_missing_binding_fail_closed() {
         },
     )
     .expect("comment/whitespace edit remains hash-invariant");
-    assert!(comment_ok.behavioral_spec_verified);
+    assert!(comment_ok.behavioral_spec_verified());
 
     // 3. Semantic mutation on disk (3329 -> 3328) -> FAIL CLOSED
     fs::write(
@@ -387,10 +387,10 @@ fn c3_3_on_disk_lean_divergence_and_missing_binding_fail_closed() {
     )
     .expect("legacy v1 allowed explicitly");
     assert_eq!(
-        legacy_ok.spec_binding_kind,
+        legacy_ok.spec_binding_kind(),
         SpecBindingKind::LegacyV1ConfigOnly
     );
-    assert!(!legacy_ok.behavioral_spec_verified);
+    assert!(!legacy_ok.behavioral_spec_verified());
 
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -435,19 +435,19 @@ fn c3_4_all_four_frozen_v2_crypto_dossiers_verify_against_on_disk_lean() {
         )
         .unwrap_or_else(|e| panic!("{file} failed verify: {e:?}"));
 
-        assert_eq!(verified.spec_binding_kind, SpecBindingKind::BehavioralLeanV2);
-        assert!(verified.behavioral_spec_verified);
-        let binding = verified.behavioral_spec_binding.as_ref().unwrap();
+        assert_eq!(verified.spec_binding_kind(), SpecBindingKind::BehavioralLeanV2);
+        assert!(verified.behavioral_spec_verified());
+        let binding = verified.behavioral_spec_binding().unwrap();
         assert_eq!(binding.lean_module.as_deref(), Some(expected_mod));
         assert!(binding.lean_defs.len() >= 20);
-        assert!(!verified.human_approved);
-        assert!(verified.corpus_mutation_kill_rate_100);
-        assert_eq!(verified.mutation_evidence_scope, MUTATION_EVIDENCE_SCOPE);
+        assert!(!verified.human_approved());
+        assert!(verified.corpus_mutation_kill_rate_100());
+        assert_eq!(verified.mutation_evidence_scope(), MUTATION_EVIDENCE_SCOPE);
 
         let legacy_raw = fs::read_to_string(dossiers_dir.join(legacy_file)).unwrap();
         let legacy_art: Value = serde_json::from_str(&legacy_raw).unwrap();
         assert_ne!(
-            verified.spec_id.as_str(),
+            verified.spec_id().as_str(),
             legacy_art["dossier"]["identity"]["spec_id"].as_str().unwrap()
         );
 
@@ -622,9 +622,9 @@ fn m2_honest_human_approval_and_markdown_rendering() {
         },
     )
     .unwrap();
-    assert!(!v2_res.human_approved);
+    assert!(!v2_res.human_approved());
     assert_eq!(
-        v2_res.human_approval.reason.as_deref(),
+        v2_res.human_approval().reason(),
         Some("self_generated_not_cryptographic_signature")
     );
 
@@ -645,7 +645,7 @@ fn m2_honest_human_approval_and_markdown_rendering() {
         },
     )
     .unwrap();
-    assert!(!fake_res.human_approved);
+    assert!(!fake_res.human_approved());
 
     // 3. Unsigned detached approval bound to r5-composed-auth-nvme.v1 MUST NOT mint human_approved=true
     let composed_v1: Value = serde_json::from_str(
@@ -665,13 +665,13 @@ fn m2_honest_human_approval_and_markdown_rendering() {
         },
     )
     .unwrap();
-    assert!(!ok_ap.human_approved);
-    assert!(!ok_ap.human_approval.cryptographic_signature_verified);
+    assert!(!ok_ap.human_approved());
+    assert!(!ok_ap.human_approval().cryptographic_signature_verified());
     assert_eq!(
-        ok_ap.human_approval.reason.as_deref(),
+        ok_ap.human_approval().reason(),
         Some("unsigned_human_approval_not_cryptographically_verified")
     );
-    assert_eq!(ok_ap.human_approval.approved_by.as_deref(), Some("Britton"));
+    assert_eq!(ok_ap.human_approval().approved_by(), Some("Britton"));
 
     // 4. Mismatched dossier_blake3 or bot reviewer -> human_approved: false
     let mut bad_hash_ap = composed_ap.clone();
@@ -685,7 +685,7 @@ fn m2_honest_human_approval_and_markdown_rendering() {
         },
     )
     .unwrap();
-    assert!(!bad_ap_res.human_approved);
+    assert!(!bad_ap_res.human_approved());
 
     let mut bot_ap = composed_ap.clone();
     bot_ap["approved_by"] = Value::String("ci-agent-bot".to_string());
@@ -698,7 +698,7 @@ fn m2_honest_human_approval_and_markdown_rendering() {
         },
     )
     .unwrap();
-    assert!(!bot_res.human_approved);
+    assert!(!bot_res.human_approved());
 
     // 5. Markdown rendering includes honest M2 scope disclosure
     let md = render_spec_dossier_markdown(&keccak_v2);
@@ -1686,11 +1686,11 @@ fn audit_w3_dossier_approval_recompute_subsumption_and_lean_spec_regressions() {
         "hss_signature_hex": "aa".repeat(64),
     });
     let st = evaluate_human_approval(&keccak_v2["dossier"], Some(&hss_rec));
-    assert!(!st.human_approved);
-    assert!(!st.cryptographic_signature_verified);
-    assert_eq!(st.approval_schema.as_deref(), Some(APPROVAL_SCHEMA_HSS_V1));
+    assert!(!st.human_approved());
+    assert!(!st.cryptographic_signature_verified());
+    assert_eq!(st.approval_schema(), Some(APPROVAL_SCHEMA_HSS_V1));
     assert_eq!(
-        st.reason.as_deref(),
+        st.reason(),
         Some("cryptographic_pubkey_required_for_approval_verification")
     );
 
@@ -1906,4 +1906,109 @@ fn approval_verdict_closed_enum_distinguishes_unverified_and_rejected() {
     });
     let v_bot = verify_human_approval_verdict_with_pubkey(&dossier, Some(&bot_rec), None);
     assert!(matches!(v_bot, ApprovalVerdict::Rejected { reason: _ }));
+}
+
+#[test]
+fn r2_p1_2_and_p2_2_mutation_gate_and_sparse_grades_fail_closed() {
+    let root = repo_root();
+    let keccak_v2: Value = serde_json::from_str(
+        &fs::read_to_string(root.join("tools/noble-spec-dossier/dossiers/keccak-sha3-fips202.v2.json"))
+            .unwrap(),
+    )
+    .unwrap();
+
+    let resign_v2 = |mut d: Value| -> Value {
+        let mut inner = d["dossier"].as_object().unwrap().clone();
+        inner.remove("dossier_blake3");
+        let canon =
+            noble_spec_dossier::canon::canonicalize_serde_value(&Value::Object(inner.clone()))
+                .unwrap();
+        let new_b3 =
+            noble_spec_dossier::canon::blake3_domain("noble-spec-dossier/v2", canon.as_bytes())
+                .unwrap();
+        inner.insert("dossier_blake3".to_string(), Value::String(new_b3.into_inner()));
+        d["dossier"] = Value::Object(inner);
+        d
+    };
+
+    // 1. Omitted `mutation_kill_summary.results` MUST fail closed (`E_SPEC_MUTANT_SURVIVED`)!
+    let mut no_results = keccak_v2.clone();
+    no_results["dossier"]["mutation_kill_summary"]
+        .as_object_mut()
+        .unwrap()
+        .remove("results");
+    let no_results = resign_v2(no_results);
+    let err_no_results = verify_dossier_value(
+        &no_results,
+        &VerifyDossierOptions {
+            repo_root: &root,
+            allow_legacy_v1: false,
+            approval_record: None,
+        },
+    )
+    .expect_err("omitted mutation_kill_summary.results MUST fail closed");
+    assert_eq!(err_no_results.code, "E_SPEC_MUTANT_SURVIVED");
+
+    // 2. Negative `survived_count` (-1) MUST fail closed (`E_SPEC_MUTANT_SURVIVED`)!
+    let mut neg_survived = keccak_v2.clone();
+    neg_survived["dossier"]["mutation_kill_summary"]["survived_count"] = json!(-1);
+    let neg_survived = resign_v2(neg_survived);
+    let err_neg = verify_dossier_value(
+        &neg_survived,
+        &VerifyDossierOptions {
+            repo_root: &root,
+            allow_legacy_v1: false,
+            approval_record: None,
+        },
+    )
+    .expect_err("negative survived_count MUST fail closed");
+    assert_eq!(err_neg.code, "E_SPEC_MUTANT_SURVIVED");
+
+    // 3. Non-integer `survived_count` ("0") MUST fail closed!
+    let mut str_survived = keccak_v2.clone();
+    str_survived["dossier"]["mutation_kill_summary"]["survived_count"] = json!("0");
+    let str_survived = resign_v2(str_survived);
+    let err_str = verify_dossier_value(
+        &str_survived,
+        &VerifyDossierOptions {
+            repo_root: &root,
+            allow_legacy_v1: false,
+            approval_record: None,
+        },
+    )
+    .expect_err("string survived_count MUST fail closed");
+    assert_eq!(err_str.code, "E_SPEC_MUTANT_SURVIVED");
+
+    // 4. [R2-P2-2] Unknown `sparse_grades` key MUST fail closed in `check_subsumption`!
+    let base_ok = json!({
+        "spec_id": "aa".repeat(32),
+        "preconditions": { "required_alignment_bytes": 1 },
+        "capabilities": ["cap.a"],
+        "allowed_clobbers": ["rax"],
+        "sparse_grades": { "max_steps": 100 }
+    });
+    let cand_unknown_key = json!({
+        "spec_id": "aa".repeat(32),
+        "preconditions": { "required_alignment_bytes": 1 },
+        "capabilities": ["cap.a"],
+        "allowed_clobbers": ["rax"],
+        "sparse_grades": { "max_steps": 50, "secret_extra_grade": 999 }
+    });
+    assert!(
+        check_subsumption(&cand_unknown_key, &base_ok).is_err(),
+        "unknown sparse_grades key MUST fail closed"
+    );
+
+    // 5. [R2-P2-2] Non-integer upper-bound `sparse_grades` value MUST fail closed!
+    let cand_non_int = json!({
+        "spec_id": "aa".repeat(32),
+        "preconditions": { "required_alignment_bytes": 1 },
+        "capabilities": ["cap.a"],
+        "allowed_clobbers": ["rax"],
+        "sparse_grades": { "max_steps": 50, "lut_budget": "unlimited" }
+    });
+    assert!(
+        check_subsumption(&cand_non_int, &base_ok).is_err(),
+        "non-integer sparse_grades value MUST fail closed"
+    );
 }

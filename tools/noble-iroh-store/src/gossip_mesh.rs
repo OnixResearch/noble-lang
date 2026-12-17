@@ -547,6 +547,9 @@ impl MeshInnerState {
     }
 
     fn try_learn_transitive_peer(&mut self, sender_id: EndpointId, candidate: EndpointAddr) -> bool {
+        if self.peer_book.is_seed(&candidate.id) {
+            return false;
+        }
         if self.peer_book.contains(&candidate.id) {
             return self.peer_book.upsert_learned_peer(candidate);
         }
@@ -1225,11 +1228,12 @@ impl GossipMeshNode {
             let err_msg = format!("peer quota exceeded: {rej}");
             return write_frame(send, GOSSIP_STATUS_ERR, err_msg.as_bytes()).await;
         }
-        let mut req_buf = vec![0u8; req_len];
-        tokio::time::timeout(GOSSIP_RPC_TIMEOUT, recv.read_exact(&mut req_buf))
-            .await
-            .map_err(|_| CoreError::Transport("read gossip req body timed out".to_string()))?
-            .map_err(|e| CoreError::Transport(format!("read gossip req body failed: {e}")))?;
+        let req_buf = tokio::time::timeout(
+            GOSSIP_RPC_TIMEOUT,
+            crate::iroh_transport::read_exact_chunked(recv, req_len),
+        )
+        .await
+        .map_err(|_| CoreError::Transport("read gossip req body timed out".to_string()))??;
 
         if let Err(e) = reject_duplicate_json_keys(&req_buf) {
             self.record_strike_only(remote_id);
@@ -1286,6 +1290,7 @@ impl GossipMeshNode {
                         .map_err(|_| CoreError::Transport("mesh state lock poisoned".to_string()))?;
                     let mut changed = false;
                     if sender_addr.id != self_addr.id
+                        && !guard.peer_book.is_seed(&sender_addr.id)
                         && guard.peer_book.upsert_learned_peer(sender_addr)
                     {
                         changed = true;

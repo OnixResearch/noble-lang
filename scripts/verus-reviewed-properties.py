@@ -320,11 +320,126 @@ def collect_inline_contract(lines, param_line, param_col_after_close):
     raise ExtractionError("no function body opener found")
 
 
+def _blank_impl_bodies(stripped):
+    """Return a copy of `stripped` with `impl ... { ... }` bodies blanked out
+    (preserving exact offsets) so top-level free-fn search never collides with
+    inherent or trait `impl` methods of the same name."""
+    impl_re = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b", re.MULTILINE)
+    chars = list(stripped)
+    n = len(stripped)
+    pos = 0
+    while True:
+        m = impl_re.search(stripped, pos)
+        if m is None:
+            break
+        # Scan to top-level `{` opening the impl block
+        i = m.end()
+        paren = 0
+        bracket = 0
+        angle = 0
+        brace_open = None
+        while i < n:
+            ch = stripped[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket -= 1
+            elif ch == "<":
+                angle += 1
+            elif ch == ">":
+                if i > 0 and stripped[i - 1] == "-":
+                    i += 1
+                    continue
+                if angle > 0:
+                    angle -= 1
+            elif ch == "{" and paren == 0 and bracket == 0 and angle == 0:
+                brace_open = i
+                break
+            elif ch == ";" and paren == 0 and bracket == 0 and angle == 0:
+                break
+            i += 1
+        if brace_open is None:
+            pos = m.end()
+            continue
+        brace_close = _find_matching_delim(stripped, brace_open, "{", "}")
+        for idx in range(brace_open, min(brace_close + 1, n)):
+            if chars[idx] != "\n":
+                chars[idx] = " "
+        pos = brace_close + 1
+    return "".join(chars)
+
+
+def _find_impl_block_spans_for_type(stripped, type_name):
+    """Return list of `(brace_open, brace_close)` spans for all inherent or trait
+    `impl` blocks whose self type is `type_name`."""
+    impl_re = re.compile(r"^[ \t]*(?:unsafe\s+)?impl\b", re.MULTILINE)
+    spans = []
+    n = len(stripped)
+    pos = 0
+    while True:
+        m = impl_re.search(stripped, pos)
+        if m is None:
+            break
+        i = m.end()
+        paren = 0
+        bracket = 0
+        angle = 0
+        brace_open = None
+        while i < n:
+            ch = stripped[i]
+            if ch == "(":
+                paren += 1
+            elif ch == ")":
+                paren -= 1
+            elif ch == "[":
+                bracket += 1
+            elif ch == "]":
+                bracket -= 1
+            elif ch == "<":
+                angle += 1
+            elif ch == ">":
+                if i > 0 and stripped[i - 1] == "-":
+                    i += 1
+                    continue
+                if angle > 0:
+                    angle -= 1
+            elif ch == "{" and paren == 0 and bracket == 0 and angle == 0:
+                brace_open = i
+                break
+            elif ch == ";" and paren == 0 and bracket == 0 and angle == 0:
+                break
+            i += 1
+        if brace_open is None:
+            pos = m.end()
+            continue
+        brace_close = _find_matching_delim(stripped, brace_open, "{", "}")
+        header = stripped[m.end() : brace_open]
+        # Drop `where ...` clause before identifying self type
+        header_no_where = re.split(r"\bwhere\b", header, maxsplit=1)[0]
+        # For `impl Trait for Type`, self type follows `for`; otherwise it's the target type.
+        if re.search(r"\bfor\b", header_no_where):
+            self_ty_part = re.split(r"\bfor\b", header_no_where, maxsplit=1)[1]
+        else:
+            self_ty_part = header_no_where
+        # Strip leading generics `<...>` and trailing generics `<...>`
+        self_ty_clean = re.sub(r"<[^>]*>", " ", self_ty_part).strip()
+        # Take the final path segment identifier
+        ident_matches = re.findall(r"\b(\w+)\b", self_ty_clean)
+        if ident_matches and ident_matches[-1] == type_name:
+            spans.append((brace_open, brace_close))
+        pos = brace_close + 1
+    return spans
+
+
 def extract_function(repo_root, module_files, qualified):
     parts = qualified.split("::")
-    if len(parts) != 3 or parts[0] != "lib":
+    if len(parts) not in (3, 4) or parts[0] != "lib":
         raise ExtractionError(f"unsupported obligation key `{qualified}`")
-    module, name = parts[1], parts[2]
+    module = parts[1]
     if module not in module_files:
         raise ExtractionError(
             f"module `{module}` is not a resolvable noble-pcc-core module"
@@ -336,16 +451,34 @@ def extract_function(repo_root, module_files, qualified):
     source, stripped = strip_test_modules(raw_source)
     lines = source.splitlines()
 
-    pattern = re.compile(
-        rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:open\s+|closed\s+)?"
-        rf"(?:proof\s+|spec\s+|const\s+)?fn\s+{re.escape(name)}\b",
-        re.MULTILINE,
-    )
-    matches = list(pattern.finditer(stripped))
+    if len(parts) == 3:
+        name = parts[2]
+        search_text = _blank_impl_bodies(stripped)
+        pattern = re.compile(
+            rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:open\s+|closed\s+)?"
+            rf"(?:broadcast\s+)?(?:proof\s+|spec\s+|const\s+)?fn\s+{re.escape(name)}\b",
+            re.MULTILINE,
+        )
+        matches = list(pattern.finditer(search_text))
+    else:
+        type_name, name = parts[2], parts[3]
+        impl_spans = _find_impl_block_spans_for_type(stripped, type_name)
+        if not impl_spans:
+            raise ExtractionError(f"impl `{type_name}` not found in {rel}")
+        pattern = re.compile(
+            rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?(?:open\s+|closed\s+)?"
+            rf"(?:broadcast\s+)?(?:proof\s+|spec\s+|const\s+)?fn\s+{re.escape(name)}\b",
+            re.MULTILINE,
+        )
+        matches = []
+        for lo, hi in impl_spans:
+            for m in pattern.finditer(stripped, lo + 1, hi):
+                matches.append(m)
+
     if not matches:
-        raise ExtractionError(f"fn `{name}` not found in {rel}")
+        raise ExtractionError(f"fn `{qualified}` not found in {rel}")
     if len(matches) != 1:
-        raise ExtractionError(f"fn `{name}` is not unique in {rel}")
+        raise ExtractionError(f"fn `{qualified}` is not unique in {rel}")
 
     match = matches[0]
     fn_line = source.count("\n", 0, match.start())
@@ -401,25 +534,43 @@ def extract_spec_fns(repo_root, module_files):
             fn_line = source.count("\n", 0, match.start())
             fn_start = stripped.index("fn", match.start())
             param_close = find_param_close(stripped, fn_start)
-            # Find opening `{` of body or `;` for uninterpreted spec fn
+            # Find opening `{` of body or `;` for uninterpreted spec fn,
+            # tracking `()` and `[]` nesting depth so `{ ... }` inside
+            # `decreases (...)` / `recommends (...)` clauses never truncates the body.
             i = param_close + 1
             n = len(stripped)
+            paren_depth = 0
+            bracket_depth = 0
             brace_open = None
             semi_pos = None
+            end_pos = None
             while i < n:
                 ch = stripped[i]
-                if ch == "{":
-                    brace_open = i
-                    break
-                if ch == ";":
-                    semi_pos = i
-                    break
+                if ch == "(":
+                    paren_depth += 1
+                elif ch == ")":
+                    paren_depth -= 1
+                elif ch == "[":
+                    bracket_depth += 1
+                elif ch == "]":
+                    bracket_depth -= 1
+                elif paren_depth == 0 and bracket_depth == 0:
+                    if ch == "{":
+                        candidate_end = _find_matching_delim(stripped, i, "{", "}")
+                        # Also skip unparenthesized `if ... { ... } else { ... }` in `decreases`/`recommends`
+                        tail = stripped[candidate_end + 1 :].lstrip()
+                        if re.match(r"^(?:else\b|,)", tail):
+                            i = candidate_end + 1
+                            continue
+                        brace_open = i
+                        end_pos = candidate_end
+                        break
+                    if ch == ";":
+                        semi_pos = i
+                        end_pos = i
+                        break
                 i += 1
-            if brace_open is not None:
-                end_pos = _find_matching_delim(stripped, brace_open, "{", "}")
-            elif semi_pos is not None:
-                end_pos = semi_pos
-            else:
+            if end_pos is None:
                 raise ExtractionError(f"spec fn `{name}` in {rel} has no body or terminator")
             attributes = collect_preceding_attributes(lines, fn_line)
             definition = canon(source[match.start() : end_pos + 1])
@@ -748,7 +899,27 @@ def check(repo_root, pins_path, required):
     return 0
 
 
+def load_required_funcs_from_verify_script(repo_root):
+    """Extract the `REQUIRED_FUNCS=(...)` array from `scripts/verify-verus.sh`."""
+    script_path = os.path.join(repo_root, "scripts", "verify-verus.sh")
+    if not os.path.isfile(script_path):
+        raise SystemExit(f"ERROR: missing {script_path}")
+    text = open(script_path, encoding="utf-8").read()
+    m = re.search(r"REQUIRED_FUNCS=\((.*?)\n\)", text, re.S)
+    if m is None:
+        raise SystemExit(f"ERROR: could not parse REQUIRED_FUNCS from {script_path}")
+    funcs = re.findall(r'"(lib::[^"]+)"', m.group(1))
+    if not funcs:
+        raise SystemExit(f"ERROR: empty REQUIRED_FUNCS in {script_path}")
+    return funcs
+
+
 def main(argv=None):
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    # Support convenience shorthand `verus-reviewed-properties.py --check [...]`
+    # alongside the explicit `check` / `print-pins` / `strip-comments` subcommands.
+    if raw_argv and raw_argv[0] == "--check":
+        raw_argv = ["check"] + raw_argv[1:]
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
     for name in ("check", "print-pins"):
@@ -759,7 +930,7 @@ def main(argv=None):
     strip_cmd = sub.add_parser("strip-comments")
     strip_cmd.add_argument("path")
     strip_cmd.add_argument("--blank-strings", action="store_true")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
     if args.command == "strip-comments":
         with open(args.path, encoding="utf-8") as handle:
             src = handle.read()
@@ -768,8 +939,7 @@ def main(argv=None):
         return 0
     required = args.require
     if not required:
-        print("ERROR: at least one --require obligation is needed", file=sys.stderr)
-        return 2
+        required = load_required_funcs_from_verify_script(args.repo_root)
     if args.command == "print-pins":
         return write_pins(args.repo_root, required)
     return check(args.repo_root, args.pins, required)

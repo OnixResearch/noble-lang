@@ -48,8 +48,9 @@ pub use boundary_ledger::{
     audit_untrusted_receipt_offline, compiled_in_permitted_axiom_entries,
     compute_boundary_ledger_blake3, verify_boundary_ledger_json, BoundaryAuditLedger,
     BoundaryLedgerDigestInput, BoundaryObligationContext, ClaimBoundLedgerContext,
-    FourLayerIdentity, OfflineBoundaryAuditReport, PinnedAxiomEntry, ProvenObligation,
-    ResidualTcbDisclosure, VerificationTier, VerifiedBoundaryLedger, VermilionCoreBoundarySummary,
+    FourLayerIdentity, LegacyStatementToken, OfflineBoundaryAuditReport, PinnedAxiomEntry,
+    PreflightEvidence, ProvenObligation, ResidualTcbDisclosure, VerificationTier,
+    VerifiedBoundaryLedger, VerifiedPreflightToken, VermilionCoreBoundarySummary,
     BOUNDARY_LEDGER_DIGEST_DOMAIN, BOUNDARY_LEDGER_SCHEMA, OFFLINE_BOUNDARY_AUDIT_SCHEMA,
 };
 pub use check::{

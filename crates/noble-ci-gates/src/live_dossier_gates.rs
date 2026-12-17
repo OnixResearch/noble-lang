@@ -114,7 +114,7 @@ fn load_oracle_vectors(
             f.code, f.diagnostic.message
         )
     })?;
-    if !verified.corpus_mutation_kill_rate_100 {
+    if !verified.corpus_mutation_kill_rate_100() {
         return Err(format!(
             "E_SPEC_MUTANT_SURVIVED: {relpath} does not report 100% corpus mutation kill rate"
         ));

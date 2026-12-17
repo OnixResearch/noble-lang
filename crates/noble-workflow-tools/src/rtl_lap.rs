@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::Command;
 use std::time::Instant;
 
+use crate::common::{validate_yosys_ident, validate_yosys_path, PrivateYosysScript};
 use serde::Serialize;
 
 pub const DEFAULT_YOSYS_BIN: &str = "yosys";
@@ -1868,45 +1869,76 @@ pub fn run_yosys_equiv_pair(
     proof_mode: &str,
     seq_depth: Option<u32>,
 ) -> Result<YosysEquivReceipt, String> {
+    let gold_module = validate_yosys_ident(gold_module, "gold_module")?;
+    let gate_module = validate_yosys_ident(gate_module, "gate_module")?;
     let gold_canon = fs::canonicalize(gold_path)
         .map_err(|e| format!("E_YOSYS_CANON_GOLD: {e}"))?;
     let gate_canon = fs::canonicalize(gate_path)
         .map_err(|e| format!("E_YOSYS_CANON_GATE: {e}"))?;
-    let gold_s = gold_canon
-        .to_str()
-        .ok_or_else(|| "E_YOSYS_PATH: non-UTF8 gold path".to_string())?;
-    let gate_s = gate_canon
-        .to_str()
-        .ok_or_else(|| "E_YOSYS_PATH: non-UTF8 gate path".to_string())?;
+    let gold_s = validate_yosys_path(&gold_canon, "gold")?;
+    let gate_s = validate_yosys_path(&gate_canon, "gate")?;
     let gold_src = fs::read_to_string(gold_path)
         .map_err(|e| format!("E_YOSYS_READ_GOLD: {e}"))?;
     let gate_src = fs::read_to_string(gate_path)
         .map_err(|e| format!("E_YOSYS_READ_GATE: {e}"))?;
 
-    let equiv_cmd = match seq_depth {
+    let equiv_script = match seq_depth {
         Some(depth) => format!(
-            "read_verilog {gold_s}; prep -top {gold_module}; flatten; opt; wreduce; async2sync; design -stash gold; \
-             read_verilog {gate_s}; prep -top {gate_module}; flatten; opt; wreduce; async2sync; design -stash gate; \
-             design -copy-from gold -as gold {gold_module}; \
-             design -copy-from gate -as gate {gate_module}; \
-             equiv_make gold gate equiv; prep -top equiv; \
-             simplemap t:$dff; opt_merge -share_all; opt_clean; \
-             equiv_struct; equiv_simple -seq {depth}; equiv_induct -seq {depth}; equiv_status -assert"
+            "read_verilog {gold_s}\n\
+             prep -top {gold_module}\n\
+             flatten\n\
+             opt\n\
+             wreduce\n\
+             async2sync\n\
+             design -stash gold\n\
+             read_verilog {gate_s}\n\
+             prep -top {gate_module}\n\
+             flatten\n\
+             opt\n\
+             wreduce\n\
+             async2sync\n\
+             design -stash gate\n\
+             design -copy-from gold -as gold {gold_module}\n\
+             design -copy-from gate -as gate {gate_module}\n\
+             equiv_make gold gate equiv\n\
+             prep -top equiv\n\
+             simplemap t:$dff\n\
+             opt_merge -share_all\n\
+             opt_clean\n\
+             equiv_struct\n\
+             equiv_simple -seq {depth}\n\
+             equiv_induct -seq {depth}\n\
+             equiv_status -assert\n"
         ),
         None => format!(
-            "read_verilog {gold_s}; prep -top {gold_module}; flatten; opt; wreduce; design -stash gold; \
-             read_verilog {gate_s}; prep -top {gate_module}; flatten; opt; wreduce; design -stash gate; \
-             design -copy-from gold -as gold {gold_module}; \
-             design -copy-from gate -as gate {gate_module}; \
-             equiv_make gold gate equiv; prep -top equiv; \
-             equiv_struct; equiv_simple -undef; equiv_status -assert"
+            "read_verilog {gold_s}\n\
+             prep -top {gold_module}\n\
+             flatten\n\
+             opt\n\
+             wreduce\n\
+             design -stash gold\n\
+             read_verilog {gate_s}\n\
+             prep -top {gate_module}\n\
+             flatten\n\
+             opt\n\
+             wreduce\n\
+             design -stash gate\n\
+             design -copy-from gold -as gold {gold_module}\n\
+             design -copy-from gate -as gate {gate_module}\n\
+             equiv_make gold gate equiv\n\
+             prep -top equiv\n\
+             equiv_struct\n\
+             equiv_simple -undef\n\
+             equiv_status -assert\n"
         ),
     };
+    let ys_guard = PrivateYosysScript::write("noble-yosys-equiv", &equiv_script)?;
 
     let t0 = Instant::now();
     let out = Command::new(yosys_bin)
         .current_dir(work_dir)
-        .args(["-p", &equiv_cmd])
+        .arg("-s")
+        .arg(&ys_guard.script_path)
         .output()
         .map_err(|e| format!("E_YOSYS_EQUIV_EXEC ({kernel_label}): {e}"))?;
     let elapsed_ms = (t0.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;

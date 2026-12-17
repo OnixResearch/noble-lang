@@ -35,7 +35,8 @@ fn print_usage() {
          \x20 verify-release-claims [--check-only] [--live-replay] [--olean-dir <DIR>]\n\
          \x20                       [--out-admitted-composed-elf <PATH>] [--out-admitted-composed-json <PATH>]\n\
          \x20 lean-core-uniqueness [--proof-dir <DIR>] [--json]\n\
-         \x20 verus-ast-audit [--repo-root <DIR>] [--pins <PATH>] [--include-inventory]\n"
+         \x20 verus-ast-audit [--repo-root <DIR>] [--pins <PATH>] [--ast-pins <PATH>]\n\
+         \x20                 [--write-ast-pins <PATH>] [--strict-pin-tokens] [--allow-legacy-truncated-pins] [--include-inventory]\n"
     );
 }
 

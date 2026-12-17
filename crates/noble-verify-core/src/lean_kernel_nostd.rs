@@ -30,14 +30,15 @@ use alloc::{
 use core::fmt;
 
 use noble_pcc_elf_core::dag_scc_core::{
-    is_valid_struct_proj_target, validate_quot_eq_single_ctor,
+    is_valid_delta_str_segment, is_valid_struct_proj_target, validate_ind_block_membership,
+    validate_quot_eq_single_ctor, IndBlockMemberDesc, IndBlockMemberKind,
 };
 
 use crate::binary_delta_export::{
     compute_base_closure_blake3, decode_binary_delta_export_with_limit, BinaryDeltaExport,
-    DeltaDecl, DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaRecRule, E_DELTA_BASE_CLOSURE_MISMATCH,
-    E_DELTA_DUPLICATE_DECL, E_DELTA_FORBIDDEN_AXIOM, E_DELTA_SHADOWS_BASE_DECL,
-    E_DELTA_UNPINNED_NESTED_INDUCTIVE, MAX_DELTA_WIRE_BYTES,
+    DeltaDecl, DeltaDeclDetail, DeltaExpr, DeltaLevel, DeltaNameEntry, DeltaRecRule,
+    E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL, E_DELTA_FORBIDDEN_AXIOM,
+    E_DELTA_SHADOWS_BASE_DECL, E_DELTA_UNPINNED_NESTED_INDUCTIVE, MAX_DELTA_WIRE_BYTES,
 };
 use crate::option_b_dag::{
     decode_hex32_strict, is_canonical_decimal_nat, BinderInfo, ExportDag, ExportDecl,
@@ -4221,6 +4222,97 @@ impl<'a> KernelChecker<'a> {
         }
     }
 
+    fn expr_mentions_any_or_block_rec(
+        &self,
+        e: KExprId,
+        targets: &BTreeSet<u32>,
+        ind_all: &[u32],
+        depth: usize,
+    ) -> Result<bool, NoStdKernelError> {
+        self.check_depth(depth)?;
+        match self.exprs.get(e) {
+            KExpr::BVar(_) | KExpr::FVar(_) | KExpr::Sort(_) | KExpr::Lit(_) => Ok(false),
+            KExpr::Const { name, us: _ } => {
+                if targets.contains(name) {
+                    return Ok(true);
+                }
+                if let Some(d) = self.dag.get_decl(*name) {
+                    if let ExportDeclDetail::Rec {
+                        all: ref r_all,
+                        num_params: _,
+                        num_indices: _,
+                        num_motives: _,
+                        num_minors: _,
+                        rules: _,
+                        k: _,
+                    } = d.detail
+                    {
+                        if r_all.iter().any(|r| ind_all.contains(r)) {
+                            return Ok(true);
+                        }
+                    }
+                }
+                Ok(false)
+            }
+            KExpr::App(f, a) => Ok(self.expr_mentions_any_or_block_rec(
+                *f,
+                targets,
+                ind_all,
+                depth.saturating_add(1),
+            )? || self.expr_mentions_any_or_block_rec(
+                *a,
+                targets,
+                ind_all,
+                depth.saturating_add(1),
+            )?),
+            KExpr::Lam { name: _, ty, body } | KExpr::ForallE { name: _, ty, body } => {
+                Ok(self.expr_mentions_any_or_block_rec(
+                    *ty,
+                    targets,
+                    ind_all,
+                    depth.saturating_add(1),
+                )? || self.expr_mentions_any_or_block_rec(
+                    *body,
+                    targets,
+                    ind_all,
+                    depth.saturating_add(1),
+                )?)
+            }
+            KExpr::LetE {
+                name: _,
+                ty,
+                val,
+                body,
+            } => Ok(self.expr_mentions_any_or_block_rec(
+                *ty,
+                targets,
+                ind_all,
+                depth.saturating_add(1),
+            )? || self.expr_mentions_any_or_block_rec(
+                *val,
+                targets,
+                ind_all,
+                depth.saturating_add(1),
+            )? || self.expr_mentions_any_or_block_rec(
+                *body,
+                targets,
+                ind_all,
+                depth.saturating_add(1),
+            )?),
+            KExpr::Proj {
+                type_name,
+                idx: _,
+                struct_expr,
+            } => Ok(targets.contains(type_name)
+                || self.expr_mentions_any_or_block_rec(
+                    *struct_expr,
+                    targets,
+                    ind_all,
+                    depth.saturating_add(1),
+                )?),
+        }
+    }
+
     fn mk_forall_binders(
         &mut self,
         binders: &[(u32, KExprId, KExprId)],
@@ -4754,11 +4846,16 @@ impl<'a> KernelChecker<'a> {
             for &sc in s_ctors {
                 block_names.insert(sc);
             }
+            if let Some(sib_members) = self.dag.inductive_siblings(sib) {
+                for &m in sib_members {
+                    block_names.insert(m);
+                }
+            }
         }
-        // Inductive type's own formation signature MUST NOT reference any type or ctor of its own block.
-        if self.expr_mentions_any(ty_k, &block_names, 0)? {
+        // Inductive type's own formation signature MUST NOT reference any type, ctor, or recursor of its own block.
+        if self.expr_mentions_any_or_block_rec(ty_k, &block_names, all, 0)? {
             return Err(inv(format!(
-                "inductive `{}` type illegally references its own inductive block",
+                "inductive `{}` type illegally references its own inductive block (Ind/Ctor/Rec)",
                 self.dag.names().display(decl.name)
             )));
         }
@@ -5094,9 +5191,45 @@ impl<'a> KernelChecker<'a> {
             return Err(inv("ctor num_fields exceeds depth limit".to_string()));
         }
 
+        // Constructor types MUST NOT reference any sibling/own Ctor or any Rec of their own
+        // inductive SCC (only Ind types from `ind_all` are in scope when checking constructors).
+        let ind_block: BTreeSet<u32> = ind_all.iter().copied().collect();
+        let mut forbidden_ctor_rec: BTreeSet<u32> = BTreeSet::new();
+        forbidden_ctor_rec.insert(decl.name);
+        for &sib in ind_all {
+            if let Some(sdecl) = self.dag.get_decl(sib) {
+                if let ExportDeclDetail::Ind {
+                    num_params: _,
+                    num_indices: _,
+                    all: _,
+                    ctors: ref s_ctors,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } = sdecl.detail
+                {
+                    for &sc in s_ctors {
+                        forbidden_ctor_rec.insert(sc);
+                    }
+                }
+            }
+            if let Some(sib_members) = self.dag.inductive_siblings(sib) {
+                for &m in sib_members {
+                    if !ind_block.contains(&m) {
+                        forbidden_ctor_rec.insert(m);
+                    }
+                }
+            }
+        }
+        if self.expr_mentions_any_or_block_rec(ty_k, &forbidden_ctor_rec, ind_all, 0)? {
+            return Err(inv(format!(
+                "ctor `{}` type illegally references unverified sibling ctor or recursor of its own inductive block",
+                self.dag.names().display(decl.name)
+            )));
+        }
+
         let _ = self.ensure_sort(ty_k, 0)?;
 
-        let ind_block: BTreeSet<u32> = ind_all.iter().copied().collect();
         self.with_saved_lctx(|checker| {
             let (ind_params, ind_level) =
                 checker.open_ind_params_and_level(ind_decl, E_KERNEL_INVALID_CTOR)?;
@@ -7368,6 +7501,23 @@ fn build_delta_overlay(
 
     // 1. Resolve every delta name index (1..=N) into either an existing base u32 ID (reusing
     //    exact base IDs so KExprArena hash-consing hits base nodes!) or a fresh DELTA_NAME_BIT ID.
+    let strings_ref = delta.strings();
+    for entry in delta.names() {
+        if let DeltaNameEntry::Str { parent: _, str_idx } = *entry {
+            let seg = strings_ref.get(str_idx as usize).ok_or_else(|| {
+                NoStdKernelError::new(
+                    E_KERNEL_UNKNOWN_CONST,
+                    format!("delta name string index {str_idx} out of bounds"),
+                )
+            })?;
+            if !is_valid_delta_str_segment(seg.as_bytes()) {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_UNKNOWN_CONST,
+                    format!("illegal delta string name segment `{seg}` rejected by Verus dag_scc_core"),
+                ));
+            }
+        }
+    }
     let name_count = delta.names().len();
     let mut name_map: Vec<u32> = Vec::with_capacity(name_count.saturating_add(1));
     name_map.push(0); // index 0 = Name.anonymous
@@ -7647,34 +7797,52 @@ fn build_delta_overlay(
         decl_order.push(mapped_name);
     }
 
-    // 5. Reconstruct delta inductive-block SCC siblings strictly from Ind/Ctor/Rec metadata
-    //    (impossible for Def/Thm/Opaque/Axiom/Quot to enter an inductive SCC).
+    // 5. Reconstruct and Verus-validate delta inductive-block SCC siblings strictly from Ind/Ctor/Rec
+    //    metadata via `noble_pcc_elf_core::dag_scc_core::validate_ind_block_membership`.
+    let mut primary_by_ind: BTreeMap<u32, u32> = BTreeMap::new();
     let mut block_by_primary: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for (&nm, decl) in &decls {
-        match &decl.detail {
-            ExportDeclDetail::Ind {
-                num_params: _,
-                num_indices: _,
-                all,
-                ctors,
-                is_rec: _,
-                is_reflexive: _,
-                num_nested: _,
-            } => {
-                let primary = all.first().copied().unwrap_or(nm);
-                let entry = block_by_primary.entry(primary).or_default();
-                for &a in all {
-                    if !entry.contains(&a) {
-                        entry.push(a);
-                    }
+        if let ExportDeclDetail::Ind {
+            num_params: _,
+            num_indices: _,
+            all,
+            ctors,
+            is_rec: _,
+            is_reflexive: _,
+            num_nested: _,
+        } = &decl.detail
+        {
+            let primary = all.first().copied().unwrap_or(nm);
+            let entry = block_by_primary.entry(primary).or_default();
+            for &a in all {
+                primary_by_ind.insert(a, primary);
+                if !entry.contains(&a) {
+                    entry.push(a);
                 }
+            }
+            primary_by_ind.insert(nm, primary);
+            if !entry.contains(&nm) {
+                entry.push(nm);
+            }
+            for &c in ctors {
+                if !entry.contains(&c) {
+                    entry.push(c);
+                }
+            }
+        }
+    }
+    for (&nm, decl) in &decls {
+        match &decl.detail {
+            ExportDeclDetail::Ctor {
+                induct,
+                cidx: _,
+                num_params: _,
+                num_fields: _,
+            } => {
+                let primary = primary_by_ind.get(induct).copied().unwrap_or(*induct);
+                let entry = block_by_primary.entry(primary).or_default();
                 if !entry.contains(&nm) {
                     entry.push(nm);
-                }
-                for &c in ctors {
-                    if !entry.contains(&c) {
-                        entry.push(c);
-                    }
                 }
             }
             ExportDeclDetail::Rec {
@@ -7686,11 +7854,13 @@ fn build_delta_overlay(
                 rules: _,
                 k: _,
             } => {
-                if let Some(&primary) = all.first() {
-                    let entry = block_by_primary.entry(primary).or_default();
-                    if !entry.contains(&nm) {
-                        entry.push(nm);
-                    }
+                let primary = all
+                    .first()
+                    .and_then(|a| primary_by_ind.get(a).copied().or(Some(*a)))
+                    .unwrap_or(nm);
+                let entry = block_by_primary.entry(primary).or_default();
+                if !entry.contains(&nm) {
+                    entry.push(nm);
                 }
             }
             ExportDeclDetail::Axiom
@@ -7698,23 +7868,135 @@ fn build_delta_overlay(
             | ExportDeclDetail::Thm
             | ExportDeclDetail::Opaque
             | ExportDeclDetail::Quot { quot_kind: _ }
-            | ExportDeclDetail::Ctor {
-                induct: _,
-                cidx: _,
+            | ExportDeclDetail::Ind {
                 num_params: _,
-                num_fields: _,
+                num_indices: _,
+                all: _,
+                ctors: _,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested: _,
             } => {}
         }
     }
     let mut inductive_siblings: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
-    for members in block_by_primary.values() {
-        for &m in members {
-            if decls
-                .get(&m)
-                .is_some_and(|d| d.kind == ExportDeclKind::Ind)
+    for (&primary, members) in &block_by_primary {
+        let mut block_types: Vec<u32> = Vec::new();
+        if let Some(pdecl) = decls.get(&primary) {
+            if let ExportDeclDetail::Ind {
+                num_params: _,
+                num_indices: _,
+                all,
+                ctors: _,
+                is_rec: _,
+                is_reflexive: _,
+                num_nested: _,
+            } = &pdecl.detail
             {
-                inductive_siblings.insert(m, members.clone());
+                block_types.extend_from_slice(all);
             }
+        }
+        let mut all_pool: Vec<u32> = Vec::new();
+        let mut member_descs: Vec<IndBlockMemberDesc> = Vec::with_capacity(members.len());
+        for &m in members {
+            let Some(mdecl) = decls.get(&m) else {
+                return Err(NoStdKernelError::new(
+                    E_KERNEL_INVALID_IND,
+                    format!("delta inductive block member id 0x{m:x} missing from delta declarations"),
+                ));
+            };
+            match &mdecl.detail {
+                ExportDeclDetail::Ind {
+                    num_params: _,
+                    num_indices: _,
+                    all,
+                    ctors: _,
+                    is_rec: _,
+                    is_reflexive: _,
+                    num_nested: _,
+                } => {
+                    let all_start = all_pool.len();
+                    all_pool.extend_from_slice(all);
+                    member_descs.push(IndBlockMemberDesc {
+                        kind: IndBlockMemberKind::Ind,
+                        name: m,
+                        induct: m,
+                        all_start,
+                        all_len: all.len(),
+                        listed_in_parent_ctors: false,
+                    });
+                }
+                ExportDeclDetail::Ctor {
+                    induct,
+                    cidx: _,
+                    num_params: _,
+                    num_fields: _,
+                } => {
+                    let listed = decls.get(induct).is_some_and(|p| match &p.detail {
+                        ExportDeclDetail::Ind {
+                            num_params: _,
+                            num_indices: _,
+                            all: _,
+                            ctors,
+                            is_rec: _,
+                            is_reflexive: _,
+                            num_nested: _,
+                        } => ctors.contains(&m),
+                        _ => false,
+                    });
+                    member_descs.push(IndBlockMemberDesc {
+                        kind: IndBlockMemberKind::Ctor,
+                        name: m,
+                        induct: *induct,
+                        all_start: 0,
+                        all_len: 0,
+                        listed_in_parent_ctors: listed,
+                    });
+                }
+                ExportDeclDetail::Rec {
+                    all,
+                    num_params: _,
+                    num_indices: _,
+                    num_motives: _,
+                    num_minors: _,
+                    rules: _,
+                    k: _,
+                } => {
+                    let all_start = all_pool.len();
+                    all_pool.extend_from_slice(all);
+                    member_descs.push(IndBlockMemberDesc {
+                        kind: IndBlockMemberKind::Rec,
+                        name: m,
+                        induct: 0,
+                        all_start,
+                        all_len: all.len(),
+                        listed_in_parent_ctors: false,
+                    });
+                }
+                ExportDeclDetail::Axiom
+                | ExportDeclDetail::Def { hints: _ }
+                | ExportDeclDetail::Thm
+                | ExportDeclDetail::Opaque
+                | ExportDeclDetail::Quot { quot_kind: _ } => {
+                    member_descs.push(IndBlockMemberDesc {
+                        kind: IndBlockMemberKind::NonInductive,
+                        name: m,
+                        induct: 0,
+                        all_start: 0,
+                        all_len: 0,
+                        listed_in_parent_ctors: false,
+                    });
+                }
+            }
+        }
+        validate_ind_block_membership(&block_types, &member_descs, &all_pool).map_err(|err| {
+            NoStdKernelError::new(
+                E_KERNEL_INVALID_IND,
+                format!("delta inductive block failed Verus validate_ind_block_membership: {err:?}"),
+            )
+        })?;
+        for &m in &block_types {
+            inductive_siblings.insert(m, members.clone());
         }
     }
 
@@ -7916,14 +8198,15 @@ fn build_delta_topo_order(
 
     let collect_block_deps = |rep: u32| -> Result<Vec<u32>, NoStdKernelError> {
         let members = block_members.get(&rep).cloned().unwrap_or_else(|| vec![rep]);
-        let is_ind_block = members.iter().any(|&m| {
-            overlay.decls.get(&m).is_some_and(|d| {
-                matches!(
-                    d.kind,
-                    ExportDeclKind::Ind | ExportDeclKind::Ctor | ExportDeclKind::Rec
-                )
-            })
-        });
+        let is_ind_block = !members.is_empty()
+            && members.iter().all(|&m| {
+                overlay.decls.get(&m).is_some_and(|d| {
+                    matches!(
+                        d.kind,
+                        ExportDeclKind::Ind | ExportDeclKind::Ctor | ExportDeclKind::Rec
+                    )
+                })
+            });
         let mut raw_deps: BTreeSet<u32> = BTreeSet::new();
         for &m in &members {
             let decl = overlay.decls.get(&m).ok_or_else(|| {
@@ -9494,5 +9777,68 @@ theorem ex_base (h : Exists (fun n : Nat => n = 0)) : True := trivial
         let err = check_export_dag_kernel(&dag, "FakeNat.succ", &KernelCheckLimits::default_nostd())
             .expect_err("P2-5: recursive inductive claiming isRec=false MUST fail closed");
         assert_eq!(err.code, E_KERNEL_INVALID_CTOR);
+    }
+
+    #[test]
+    fn r2_p1_12_ind_cannot_reference_rec_and_ctor_cannot_reference_sibling_ctor_or_rec() {
+        // 1. Ind type referencing its own unverified Rec MUST fail closed (`E_KERNEL_INVALID_IND`).
+        //    `BadInd : (BadInd.rec -> Type)` where `BadInd.rec : Prop` (bogus unverified Rec).
+        let ind_refs_rec = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BadInd\"}}\n\
+{\"in\":2,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n\
+{\"in\":3,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":0,\"sort\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":2,\"us\":[]}}\n\
+{\"ie\":3,\"forallE\":{\"name\":3,\"type\":2,\"body\":1,\"binderInfo\":\"default\"}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":3,\"numParams\":1,\"numIndices\":0,\"all\":[1],\"ctors\":[],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[],\"recs\":[{\"name\":2,\"levelParams\":[],\"type\":0,\"all\":[1],\"numParams\":1,\"numIndices\":0,\"numMotives\":1,\"numMinors\":0,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n";
+        let dag1 = ExportDag::parse_ndjson(ind_refs_rec.as_bytes(), 1024 * 1024)
+            .expect("parse ind-refs-rec DAG");
+        let err1 = check_export_dag_kernel(&dag1, "BadInd", &KernelCheckLimits::default_nostd())
+            .expect_err("R2-P1-12: Ind type referencing own Rec MUST fail closed");
+        assert_eq!(err1.code, E_KERNEL_INVALID_IND);
+
+        // 2. Ctor type referencing unverified sibling Ctor MUST fail closed (`E_KERNEL_INVALID_CTOR`).
+        //    `BadCtorInd : Type`, `c0 : Prop` (bogus), `c1 : BadCtorInd.c0 -> BadCtorInd`.
+        let ctor_refs_sibling = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BadCtorInd\"}}\n\
+{\"in\":2,\"str\":{\"pre\":1,\"str\":\"c0\"}}\n\
+{\"in\":3,\"str\":{\"pre\":1,\"str\":\"c1\"}}\n\
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":0,\"sort\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n\
+{\"ie\":3,\"const\":{\"name\":2,\"us\":[]}}\n\
+{\"ie\":4,\"forallE\":{\"name\":4,\"type\":3,\"body\":2,\"binderInfo\":\"default\"}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2,3],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":2,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":0,\"isUnsafe\":false},{\"name\":3,\"levelParams\":[],\"type\":4,\"induct\":1,\"cidx\":1,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[]}}\n";
+        let dag2 = ExportDag::parse_ndjson(ctor_refs_sibling.as_bytes(), 1024 * 1024)
+            .expect("parse ctor-refs-sibling DAG");
+        let err2 = check_export_dag_kernel(&dag2, "BadCtorInd.c1", &KernelCheckLimits::default_nostd())
+            .expect_err("R2-P1-12: Ctor type referencing sibling Ctor MUST fail closed");
+        assert_eq!(err2.code, E_KERNEL_INVALID_CTOR);
+
+        // 3. Ctor type referencing unverified Rec of its own block MUST fail closed (`E_KERNEL_INVALID_CTOR`).
+        let ctor_refs_rec = "\
+{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n\
+{\"in\":1,\"str\":{\"pre\":0,\"str\":\"BadRecInd\"}}\n\
+{\"in\":2,\"str\":{\"pre\":1,\"str\":\"c0\"}}\n\
+{\"in\":3,\"str\":{\"pre\":1,\"str\":\"rec\"}}\n\
+{\"in\":4,\"str\":{\"pre\":0,\"str\":\"x\"}}\n\
+{\"il\":1,\"succ\":0}\n\
+{\"ie\":0,\"sort\":0}\n\
+{\"ie\":1,\"sort\":1}\n\
+{\"ie\":2,\"const\":{\"name\":1,\"us\":[]}}\n\
+{\"ie\":3,\"const\":{\"name\":3,\"us\":[]}}\n\
+{\"ie\":4,\"forallE\":{\"name\":4,\"type\":3,\"body\":2,\"binderInfo\":\"default\"}}\n\
+{\"inductive\":{\"types\":[{\"name\":1,\"levelParams\":[],\"type\":1,\"numParams\":0,\"numIndices\":0,\"all\":[1],\"ctors\":[2],\"numNested\":0,\"isRec\":false,\"isUnsafe\":false,\"isReflexive\":false}],\"ctors\":[{\"name\":2,\"levelParams\":[],\"type\":4,\"induct\":1,\"cidx\":0,\"numParams\":0,\"numFields\":1,\"isUnsafe\":false}],\"recs\":[{\"name\":3,\"levelParams\":[],\"type\":0,\"all\":[1],\"numParams\":0,\"numIndices\":0,\"numMotives\":1,\"numMinors\":1,\"rules\":[],\"k\":false,\"isUnsafe\":false}]}}\n";
+        let dag3 = ExportDag::parse_ndjson(ctor_refs_rec.as_bytes(), 1024 * 1024)
+            .expect("parse ctor-refs-rec DAG");
+        let err3 = check_export_dag_kernel(&dag3, "BadRecInd.c0", &KernelCheckLimits::default_nostd())
+            .expect_err("R2-P1-12: Ctor type referencing own Rec MUST fail closed");
+        assert_eq!(err3.code, E_KERNEL_INVALID_CTOR);
     }
 }

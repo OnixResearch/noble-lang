@@ -101,22 +101,39 @@ fn is_hex_sig_at_least_64(s: &str) -> bool {
         && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+/// Private-constructor cryptographic approval token proving an SP 800-208 HSS or LMS
+/// human approval signature was verified against the canonical dossier signing message.
+///
+/// Intentionally does NOT derive `Deserialize` or `Default` and has private fields so external
+/// crates CANNOT forge `ApprovalVerdict::VerifiedHss` or `ApprovalVerdict::VerifiedLms` or
+/// mutate verified metadata via `&mut`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct VerifiedApprovalToken {
+    approved_by: String,
+    approved_at_utc: String,
+}
+
+impl VerifiedApprovalToken {
+    pub fn approved_by(&self) -> &str {
+        &self.approved_by
+    }
+
+    pub fn approved_at_utc(&self) -> &str {
+        &self.approved_at_utc
+    }
+}
+
 /// Closed compile-time approval verdict replacing raw boolean checks on human approvals.
 ///
 /// Intentionally does NOT derive `Deserialize` or `Default` — callers MUST match
 /// exhaustively on cryptographic SP 800-208 HSS/LMS verification vs unverified
-/// declarative signoffs vs rejected records.
+/// declarative signoffs vs rejected records. `VerifiedHss` and `VerifiedLms` wrap a
+/// private-constructor [`VerifiedApprovalToken`] so external crates cannot forge them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "verdict", rename_all = "snake_case")]
 pub enum ApprovalVerdict {
-    VerifiedHss {
-        approved_by: String,
-        approved_at_utc: String,
-    },
-    VerifiedLms {
-        approved_by: String,
-        approved_at_utc: String,
-    },
+    VerifiedHss(VerifiedApprovalToken),
+    VerifiedLms(VerifiedApprovalToken),
     UnverifiedDeclarative {
         approved_by: Option<String>,
         approved_at_utc: Option<String>,
@@ -132,14 +149,7 @@ impl ApprovalVerdict {
     /// Returns `true` ONLY for cryptographically verified SP 800-208 HSS or LMS approvals.
     pub const fn is_cryptographically_verified(&self) -> bool {
         match self {
-            Self::VerifiedHss {
-                approved_by: _,
-                approved_at_utc: _,
-            }
-            | Self::VerifiedLms {
-                approved_by: _,
-                approved_at_utc: _,
-            } => true,
+            Self::VerifiedHss(_) | Self::VerifiedLms(_) => true,
             Self::UnverifiedDeclarative {
                 approved_by: _,
                 approved_at_utc: _,
@@ -151,19 +161,54 @@ impl ApprovalVerdict {
     }
 }
 
+/// Private-constructor human-approval evaluation status (ZERO `Deserialize`, ZERO `Default`).
+/// All fields are private with read-only getters so external callers cannot forge
+/// `cryptographic_signature_verified: true` and mint a verified [`ApprovalVerdict`].
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HumanApprovalStatus {
-    pub human_approved: bool,
-    pub cryptographic_signature_verified: bool,
-    pub approved_by: Option<String>,
-    pub approved_at_utc: Option<String>,
-    pub approval_schema: Option<String>,
-    pub signature_kind: Option<String>,
-    pub crypto_verification_note: Option<&'static str>,
-    pub reason: Option<String>,
+    human_approved: bool,
+    cryptographic_signature_verified: bool,
+    approved_by: Option<String>,
+    approved_at_utc: Option<String>,
+    approval_schema: Option<String>,
+    signature_kind: Option<String>,
+    crypto_verification_note: Option<&'static str>,
+    reason: Option<String>,
 }
 
 impl HumanApprovalStatus {
+    pub const fn human_approved(&self) -> bool {
+        self.human_approved
+    }
+
+    pub const fn cryptographic_signature_verified(&self) -> bool {
+        self.cryptographic_signature_verified
+    }
+
+    pub fn approved_by(&self) -> Option<&str> {
+        self.approved_by.as_deref()
+    }
+
+    pub fn approved_at_utc(&self) -> Option<&str> {
+        self.approved_at_utc.as_deref()
+    }
+
+    pub fn approval_schema(&self) -> Option<&str> {
+        self.approval_schema.as_deref()
+    }
+
+    pub fn signature_kind(&self) -> Option<&str> {
+        self.signature_kind.as_deref()
+    }
+
+    pub const fn crypto_verification_note(&self) -> Option<&'static str> {
+        self.crypto_verification_note
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
     /// Classify this approval evaluation into a closed compile-time [`ApprovalVerdict`]
     /// so callers match exhaustively instead of inspecting raw `bool` fields.
     pub fn verdict(&self) -> ApprovalVerdict {
@@ -179,15 +224,13 @@ impl HumanApprovalStatus {
                     reason: "verified_approval_empty_reviewer_or_timestamp".to_string(),
                 };
             }
+            let token = VerifiedApprovalToken {
+                approved_by: by.to_string(),
+                approved_at_utc: at.to_string(),
+            };
             return match self.approval_schema.as_deref() {
-                Some(APPROVAL_SCHEMA_HSS_V1) => ApprovalVerdict::VerifiedHss {
-                    approved_by: by.to_string(),
-                    approved_at_utc: at.to_string(),
-                },
-                Some(APPROVAL_SCHEMA_LMS_V1) => ApprovalVerdict::VerifiedLms {
-                    approved_by: by.to_string(),
-                    approved_at_utc: at.to_string(),
-                },
+                Some(APPROVAL_SCHEMA_HSS_V1) => ApprovalVerdict::VerifiedHss(token),
+                Some(APPROVAL_SCHEMA_LMS_V1) => ApprovalVerdict::VerifiedLms(token),
                 _ => ApprovalVerdict::Rejected {
                     reason: "unrecognized_verified_approval_schema".to_string(),
                 },
@@ -581,22 +624,23 @@ pub struct VerifyDossierOptions<'a> {
 }
 
 /// Private-constructor verified dossier witness — intentionally does NOT derive `Deserialize` or
-/// `Default`, and cannot be constructed outside `dossier.rs` (enforced by private `_sealed` field).
+/// `Default`, and all fields are private with read-only getters so external callers cannot forge
+/// or `&mut`-tamper verified fields post-verification.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct VerifiedDossier {
-    pub dossier_blake3: Hex64,
-    pub spec_id: Hex64,
-    pub contract_id: Hex64,
-    pub abi_id: Option<Hex64>,
-    pub dossier_schema: String,
-    pub spec_binding_kind: SpecBindingKind,
-    pub behavioral_spec_verified: bool,
-    pub behavioral_spec_binding: Option<BehavioralSpecBinding>,
-    pub human_approved: bool,
-    pub human_approval: HumanApprovalStatus,
-    pub corpus_mutation_kill_rate_100: bool,
-    pub mutation_evidence_scope: &'static str,
-    pub independent_human_review_required: bool,
+    dossier_blake3: Hex64,
+    spec_id: Hex64,
+    contract_id: Hex64,
+    abi_id: Option<Hex64>,
+    dossier_schema: String,
+    spec_binding_kind: SpecBindingKind,
+    behavioral_spec_verified: bool,
+    behavioral_spec_binding: Option<BehavioralSpecBinding>,
+    human_approved: bool,
+    human_approval: HumanApprovalStatus,
+    corpus_mutation_kill_rate_100: bool,
+    mutation_evidence_scope: &'static str,
+    independent_human_review_required: bool,
     #[serde(skip)]
     _sealed: (),
 }
@@ -616,6 +660,42 @@ impl VerifiedDossier {
 
     pub fn abi_id(&self) -> Option<&Hex64> {
         self.abi_id.as_ref()
+    }
+
+    pub fn dossier_schema(&self) -> &str {
+        &self.dossier_schema
+    }
+
+    pub const fn spec_binding_kind(&self) -> SpecBindingKind {
+        self.spec_binding_kind
+    }
+
+    pub const fn behavioral_spec_verified(&self) -> bool {
+        self.behavioral_spec_verified
+    }
+
+    pub fn behavioral_spec_binding(&self) -> Option<&BehavioralSpecBinding> {
+        self.behavioral_spec_binding.as_ref()
+    }
+
+    pub const fn human_approved(&self) -> bool {
+        self.human_approved
+    }
+
+    pub fn human_approval(&self) -> &HumanApprovalStatus {
+        &self.human_approval
+    }
+
+    pub const fn corpus_mutation_kill_rate_100(&self) -> bool {
+        self.corpus_mutation_kill_rate_100
+    }
+
+    pub const fn mutation_evidence_scope(&self) -> &'static str {
+        self.mutation_evidence_scope
+    }
+
+    pub const fn independent_human_review_required(&self) -> bool {
+        self.independent_human_review_required
     }
 
     pub fn approval_verdict(&self) -> ApprovalVerdict {
@@ -710,66 +790,69 @@ fn verify_mutation_kill_summary_strict(
     mut_summary: Option<&Map<String, Value>>,
 ) -> Result<bool, String> {
     let Some(m) = mut_summary else {
-        return Ok(false);
+        return Err("dossier missing required mutation_kill_summary object".to_string());
     };
     let rate_val = m
         .get("corpus_mutation_kill_rate")
         .or_else(|| m.get("kill_rate"));
     let rate_ok = rate_val.and_then(Value::as_i64) == Some(1)
         || rate_val.and_then(Value::as_f64) == Some(1.0);
-    let declared_total = m.get("total_mutants").and_then(Value::as_u64).unwrap_or(0);
-    let declared_killed = m.get("killed_count").and_then(Value::as_u64).unwrap_or(0);
-    let declared_survived = m.get("survived_count").and_then(Value::as_u64);
-
-    if let Some(results_val) = m.get("results") {
-        let Some(results) = results_val.as_array() else {
-            return Err("mutation_kill_summary.results must be a JSON array".to_string());
-        };
-        let mut killed_flags = Vec::with_capacity(results.len());
-        for (idx, item) in results.iter().enumerate() {
-            match item.get("killed").and_then(Value::as_bool) {
-                Some(flag) => killed_flags.push(flag),
-                None => {
-                    return Err(format!(
-                        "mutation_kill_summary.results[{idx}] missing boolean `killed` field"
-                    ));
-                }
+    let declared_total = m.get("total_mutants").and_then(Value::as_u64).ok_or_else(|| {
+        "mutation_kill_summary.total_mutants must be a non-negative integer".to_string()
+    })?;
+    let declared_killed = m.get("killed_count").and_then(Value::as_u64).ok_or_else(|| {
+        "mutation_kill_summary.killed_count must be a non-negative integer".to_string()
+    })?;
+    let survived_u64 = match m.get("survived_count") {
+        None => 0u64,
+        Some(v) => v.as_u64().ok_or_else(|| {
+            "mutation_kill_summary.survived_count must be a non-negative integer".to_string()
+        })?,
+    };
+    let results = m
+        .get("results")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            "mutation_kill_summary.results is required and must be a JSON array".to_string()
+        })?;
+    let mut killed_flags = Vec::with_capacity(results.len());
+    for (idx, item) in results.iter().enumerate() {
+        match item.get("killed").and_then(Value::as_bool) {
+            Some(flag) => killed_flags.push(flag),
+            None => {
+                return Err(format!(
+                    "mutation_kill_summary.results[{idx}] missing boolean `killed` field"
+                ));
             }
         }
-        let survived_u64 = match m.get("survived_count") {
-            None => 0u64,
-            Some(v) => v.as_u64().ok_or_else(|| {
-                "mutation_kill_summary.survived_count must be a non-negative integer".to_string()
-            })?,
-        };
-        check_mutation_kill_gate(declared_total, declared_killed, survived_u64, &killed_flags)
-            .map_err(|err| match err {
-                DossierGateError::EmptyMutationResults => {
-                    "mutation_kill_summary.results must be non-empty".to_string()
-                }
-                DossierGateError::NonZeroSurvivedCount => {
-                    "mutation_kill_summary reports non-zero survived_count".to_string()
-                }
-                DossierGateError::MutantSurvived => {
-                    "mutation_kill_summary.results reports survived mutant (killed=false)".to_string()
-                }
-                DossierGateError::DeclaredTotalMismatch
-                | DossierGateError::DeclaredKilledMismatch => format!(
-                    "mutation_kill_summary count mismatch: recomputed {}/{} vs declared {declared_killed}/{declared_total}",
-                    killed_flags.len(),
-                    killed_flags.len()
-                ),
-                DossierGateError::MissingRequiredGrade
-                | DossierGateError::GradeBoundExceeded
-                | DossierGateError::FloatPrecisionWeakened => {
-                    "mutation_kill_summary failed Verus gate".to_string()
-                }
-            })?;
-    } else if declared_survived.is_some_and(|s| s != 0) {
-        return Err("mutation_kill_summary reports non-zero survived_count".to_string());
     }
-
-    Ok(rate_ok && declared_total > 0 && declared_killed == declared_total)
+    check_mutation_kill_gate(declared_total, declared_killed, survived_u64, &killed_flags)
+        .map_err(|err| match err {
+            DossierGateError::EmptyMutationResults => {
+                "mutation_kill_summary.results must be non-empty".to_string()
+            }
+            DossierGateError::NonZeroSurvivedCount => {
+                "mutation_kill_summary reports non-zero survived_count".to_string()
+            }
+            DossierGateError::MutantSurvived => {
+                "mutation_kill_summary.results reports survived mutant (killed=false)".to_string()
+            }
+            DossierGateError::DeclaredTotalMismatch
+            | DossierGateError::DeclaredKilledMismatch => format!(
+                "mutation_kill_summary count mismatch: recomputed {}/{} vs declared {declared_killed}/{declared_total}",
+                killed_flags.len(),
+                killed_flags.len()
+            ),
+            DossierGateError::MissingRequiredGrade
+            | DossierGateError::GradeBoundExceeded
+            | DossierGateError::FloatPrecisionWeakened => {
+                "mutation_kill_summary failed Verus gate".to_string()
+            }
+        })?;
+    if !rate_ok {
+        return Err("mutation_kill_summary kill_rate must equal 1 (100%)".to_string());
+    }
+    Ok(true)
 }
 
 fn verify_cross_layer_linkage(

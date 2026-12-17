@@ -127,6 +127,7 @@ pub fn parse_vaddr_dec_or_hex(raw: &str) -> Result<u64, PccElfError> {
 }
 
 pub fn parse_verify_static_pvh_entry_args(rest: &[String]) -> Result<VerifyStaticPvhEntryArgs, PccElfError> {
+    check_flag_allowlist(rest, "verify-static-pvh-entry", &["--elf", "--vaddr", "--len", "--expected-blake3", "--generation"], &[], E_CLI_UNKNOWN_FLAG)?;
     let elf_path = PathBuf::from(req_cli_arg(
         rest, "--elf",
         "verify-static-pvh-entry requires --elf <PATH> --vaddr <HEX_OR_DEC> --len <U64> [--expected-blake3 <64-HEX>] [--generation <U64>]",
@@ -148,6 +149,7 @@ pub fn parse_verify_static_pvh_entry_args(rest: &[String]) -> Result<VerifyStati
 }
 
 pub fn parse_check_claim_registry_args(rest: &[String]) -> Result<CheckClaimRegistryArgs, PccElfError> {
+    check_flag_allowlist(rest, "check-claim-registry", &["--registry", "--require-kernel", "--out-adoc"], &[], E_CLI_UNKNOWN_FLAG)?;
     let registry_path = PathBuf::from(req_cli_arg(
         rest, "--registry",
         "check-claim-registry requires --registry <JSON_PATH> [--require-kernel <spec_id:contract_id:ssa_b3:artifact_b3>]... [--out-adoc <PATH>]",
@@ -1033,5 +1035,20 @@ mod tests {
         std::fs::write(&dup_path, r#"["00","00"]"#).unwrap();
         assert_eq!(run_verify_lms_envelope(&args).unwrap_err().code, "E_LMS_JSON_PARSE");
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn r2_p2_17_cli_subcommands_enforce_flag_allowlist() {
+        let err_pvh = parse_verify_static_pvh_entry_args(&to_args(&[
+            "--elf", "x.elf", "--vaddr", "0x1000", "--len", "16", "--bogus-flag", "1",
+        ]))
+        .expect_err("unknown flag on verify-static-pvh-entry MUST fail closed");
+        assert_eq!(err_pvh.code, E_CLI_UNKNOWN_FLAG);
+
+        let err_reg = parse_check_claim_registry_args(&to_args(&[
+            "--registry", "reg.json", "--unknown-flag", "1",
+        ]))
+        .expect_err("unknown flag on check-claim-registry MUST fail closed");
+        assert_eq!(err_reg.code, E_CLI_UNKNOWN_FLAG);
     }
 }

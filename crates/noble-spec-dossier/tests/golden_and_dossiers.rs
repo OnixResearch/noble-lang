@@ -254,20 +254,20 @@ fn golden_committed_dossier_vectors_10_of_10() {
         )
         .unwrap_or_else(|e| panic!("verify_dossier_file failed on {rel}: {e:?}"));
 
-        assert_eq!(verified.dossier_schema, expected_schema, "schema on {rel}");
-        assert_eq!(verified.spec_id.as_str(), expected_spec_id, "spec_id on {rel}");
+        assert_eq!(verified.dossier_schema(), expected_schema, "schema on {rel}");
+        assert_eq!(verified.spec_id().as_str(), expected_spec_id, "spec_id on {rel}");
         assert_eq!(
-            verified.contract_id.as_str(),
+            verified.contract_id().as_str(),
             expected_contract_id,
             "contract_id on {rel}"
         );
         assert_eq!(
-            verified.abi_id.as_ref().map(|h| h.as_str()),
+            verified.abi_id().map(|h| h.as_str()),
             Some(expected_abi_id),
             "first_abi_id on {rel}"
         );
         assert_eq!(
-            verified.dossier_blake3.as_str(),
+            verified.dossier_blake3().as_str(),
             expected_dossier_b3,
             "dossier_blake3 on {rel}"
         );
@@ -375,15 +375,15 @@ fn all_23_committed_dossier_files_verify_with_unchanged_frozen_identities() {
             // Unsigned or pubkey-unverified detached approval MUST NOT mint human_approved=true
             // (P1-13: human_approved=true requires cryptographic_signature_verified=true).
             assert!(
-                !verified.human_approved,
+                !verified.human_approved(),
                 "unverified detached approval `{name}` MUST NOT mark human_approved=true without pubkey"
             );
-            assert!(!verified.human_approval.cryptographic_signature_verified);
+            assert!(!verified.human_approval().cryptographic_signature_verified());
             assert_eq!(
-                verified.human_approval.approved_by.as_deref(),
+                verified.human_approval().approved_by(),
                 Some("Britton")
             );
-            assert!(verified.human_approval.reason.is_some());
+            assert!(verified.human_approval().reason().is_some());
             approval_count += 1;
             continue;
         }
@@ -409,19 +409,19 @@ fn all_23_committed_dossier_files_verify_with_unchanged_frozen_identities() {
             .expect("verify erratum target dossier");
             assert_eq!(
                 err_val["target_dossier_blake3"].as_str(),
-                Some(target_verified.dossier_blake3.as_str())
+                Some(target_verified.dossier_blake3().as_str())
             );
             assert_eq!(
                 err_val["target_spec_id"].as_str(),
-                Some(target_verified.spec_id.as_str())
+                Some(target_verified.spec_id().as_str())
             );
             assert_eq!(
                 err_val["target_contract_id"].as_str(),
-                Some(target_verified.contract_id.as_str())
+                Some(target_verified.contract_id().as_str())
             );
             assert_eq!(
                 err_val["target_abi_id"].as_str(),
-                target_verified.abi_id.as_ref().map(|h| h.as_str())
+                target_verified.abi_id().map(|h| h.as_str())
             );
             erratum_count += 1;
             continue;
@@ -438,10 +438,10 @@ fn all_23_committed_dossier_files_verify_with_unchanged_frozen_identities() {
         );
         match strict_res {
             Ok(v) => {
-                assert_eq!(v.spec_binding_kind, SpecBindingKind::BehavioralLeanV2);
-                assert!(v.behavioral_spec_verified);
-                assert!(v.corpus_mutation_kill_rate_100);
-                assert!(!v.human_approved);
+                assert_eq!(v.spec_binding_kind(), SpecBindingKind::BehavioralLeanV2);
+                assert!(v.behavioral_spec_verified());
+                assert!(v.corpus_mutation_kill_rate_100());
+                assert!(!v.human_approved());
                 v2_count += 1;
             }
             Err(fail) => {
@@ -466,11 +466,11 @@ fn all_23_committed_dossier_files_verify_with_unchanged_frozen_identities() {
                     )
                 });
                 assert_eq!(
-                    legacy_ok.spec_binding_kind,
+                    legacy_ok.spec_binding_kind(),
                     SpecBindingKind::LegacyV1ConfigOnly
                 );
-                assert!(!legacy_ok.behavioral_spec_verified);
-                if legacy_ok.dossier_schema == "standalone-parser-dossier/v2" {
+                assert!(!legacy_ok.behavioral_spec_verified());
+                if legacy_ok.dossier_schema() == "standalone-parser-dossier/v2" {
                     standalone_count += 1;
                 } else {
                     v1_count += 1;
