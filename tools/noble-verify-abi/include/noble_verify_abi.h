@@ -1,0 +1,246 @@
+/*
+ * noble_verify_abi.h — Single Verus-Verified Loader C-ABI Bridge (C99)
+ *
+ * Minimal, bounded buffer-in / status-out C ABI backed 100% by the Verus-verified
+ * `#![no_std]` cores in `noble-pcc-elf-core` and `noble-verify-core`:
+ *   - `noble_verify_npkg_v2_abi`: `.npkg` v1/v2 container + `NFAT` multi-ISA + optional
+ *     keyless BLAKE3 pins + optional `noble-pinned-spec-manifest/v2` + ELF64 `PF_X` binding.
+ *   - `noble_verify_nsto_v1_abi`: `NSTO` v1 header, dep/entry tables, 8-byte W^X trampolines,
+ *     zero unverified gaps, and constant-time BLAKE3/ISA pins.
+ *   - `noble_verify_hotswap_subsumption_abi`: Verus-verified monotone hot-swap subsumption
+ *     (`c_new <= c_old`) between retiring and staged `NSTO` v1 artifacts.
+ *   - `noble_compute_base_table_blake3_abi`: Zero-heap Verus W^X disjointness check +
+ *     canonical `noble-nsto-base-table/v1\0` BLAKE3-256 digest.
+ *
+ * Strictly freestanding C99 header: includes ONLY <stddef.h> and <stdint.h>.
+ * Zero heap pointers cross the ABI boundary; callers own all input/output buffers.
+ */
+
+#ifndef NOBLE_VERIFY_ABI_H
+#define NOBLE_VERIFY_ABI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define NOBLE_VERIFY_ABI_VERSION 1u
+
+/* ISA wire IDs matching `noble-verify-core` / `store_link_core` */
+#define NOBLE_ABI_ISA_NONE             0u
+#define NOBLE_ABI_ISA_X86_64_AVX512VL  1u
+#define NOBLE_ABI_ISA_X86_64_AVX2      2u
+#define NOBLE_ABI_ISA_X86_64_BASELINE  3u
+#define NOBLE_ABI_ISA_AARCH64_NEON     4u
+#define NOBLE_ABI_ISA_WASM32           5u
+
+/* Canonical fail-closed status codes (0 = OK, < 0 = error) */
+typedef enum {
+    NOBLE_ABI_OK                                 = 0,
+
+    /* Boundary / argument validation errors */
+    NOBLE_ABI_ERR_NULL_ARG                       = -1,
+    NOBLE_ABI_ERR_LEN_OVERFLOW                   = -2,
+    NOBLE_ABI_ERR_INVALID_ARG                    = -3,
+    NOBLE_ABI_ERR_INTERNAL_PANIC                 = -4,
+
+    /* `.npkg` v1/v2 core structural & NFAT errors */
+    NOBLE_ABI_ERR_NPKG_TOO_SHORT                 = -101,
+    NOBLE_ABI_ERR_NPKG_TOO_LARGE                 = -102,
+    NOBLE_ABI_ERR_NPKG_BAD_MAGIC                 = -103,
+    NOBLE_ABI_ERR_NPKG_BAD_VERSION               = -104,
+    NOBLE_ABI_ERR_NPKG_UNKNOWN_FLAGS             = -105,
+    NOBLE_ABI_ERR_NPKG_NONZERO_RESERVED          = -106,
+    NOBLE_ABI_ERR_NPKG_FLAG_MISMATCH             = -107,
+    NOBLE_ABI_ERR_NPKG_LENGTH_MISMATCH           = -108,
+    NOBLE_ABI_ERR_NPKG_HEADER_HASH_MISMATCH      = -109,
+    NOBLE_ABI_ERR_NPKG_BAD_SYMTAB                = -110,
+    NOBLE_ABI_ERR_NPKG_SECTION_OOB               = -111,
+    NOBLE_ABI_ERR_NPKG_UNALIGNED                 = -112,
+    NOBLE_ABI_ERR_NPKG_OVERLAP                   = -113,
+    NOBLE_ABI_ERR_NPKG_PADDING_TAMPER            = -114,
+    NOBLE_ABI_ERR_NPKG_SECTION_HASH_MISMATCH     = -115,
+    NOBLE_ABI_ERR_NPKG_ARTIFACT_HASH_MISMATCH    = -116,
+    NOBLE_ABI_ERR_NPKG_BAD_SYMBOL                = -117,
+    NOBLE_ABI_ERR_NPKG_SYMBOL_FORGED             = -118,
+    NOBLE_ABI_ERR_NPKG_DUPLICATE_SYMBOL          = -119,
+    NOBLE_ABI_ERR_NPKG_UNKNOWN_ISA               = -120,
+    NOBLE_ABI_ERR_NPKG_INVALID_FAT               = -121,
+    NOBLE_ABI_ERR_NPKG_DUPLICATE_ISA             = -122,
+    NOBLE_ABI_ERR_NPKG_SLICE_HASH_MISMATCH       = -123,
+    NOBLE_ABI_ERR_NPKG_SPEC_ID_MISMATCH          = -124,
+    NOBLE_ABI_ERR_NPKG_EXEC_TEXT_HASH_MISMATCH   = -125,
+    NOBLE_ABI_ERR_NPKG_LMS_SIGNATURE_INVALID     = -126,
+
+    /* `.npkg` hosted pinned-spec-manifest/v2, metadata, witness & ELF64 binding errors */
+    NOBLE_ABI_ERR_NPKG_PINNED_SPEC_V1_REJECTED   = -150,
+    NOBLE_ABI_ERR_NPKG_PINNED_SPEC_INVALID       = -151,
+    NOBLE_ABI_ERR_NPKG_PINNED_SPEC_MISSING       = -152,
+    NOBLE_ABI_ERR_NPKG_PIN_OFFSET_MISMATCH       = -153,
+    NOBLE_ABI_ERR_NPKG_PIN_MISMATCH              = -154,
+    NOBLE_ABI_ERR_NPKG_TARGET_ISA_REQUIRED       = -155,
+    NOBLE_ABI_ERR_NPKG_ISA_SLICE_NOT_FOUND       = -156,
+    NOBLE_ABI_ERR_NPKG_UNPINNED_SYMBOL           = -157,
+    NOBLE_ABI_ERR_NPKG_WITNESS_MISSING           = -158,
+    NOBLE_ABI_ERR_NPKG_UNEXPECTED_WITNESS        = -159,
+    NOBLE_ABI_ERR_NPKG_WITNESS_HASH_MISMATCH     = -160,
+    NOBLE_ABI_ERR_NPKG_WITNESS_INVALID           = -161,
+    NOBLE_ABI_ERR_NPKG_MANIFEST_DUPLICATE_KEY    = -162,
+    NOBLE_ABI_ERR_NPKG_METADATA_DUPLICATE_KEY    = -163,
+    NOBLE_ABI_ERR_NPKG_WITNESS_DUPLICATE_KEY     = -164,
+    NOBLE_ABI_ERR_NPKG_METADATA_ID_MISMATCH      = -165,
+    NOBLE_ABI_ERR_NPKG_INVALID_METADATA          = -166,
+    NOBLE_ABI_ERR_NPKG_ELF_HEADER                = -167,
+    NOBLE_ABI_ERR_NPKG_ELF_INVALID               = -168,
+    NOBLE_ABI_ERR_NPKG_EXEC_TEXT_MISMATCH        = -169,
+    NOBLE_ABI_ERR_NPKG_SYMTAB_MISMATCH           = -170,
+    NOBLE_ABI_ERR_NPKG_UNSUPPORTED_ELF_KIND      = -171,
+
+    /* `NSTO` v1 container, trampoline, base-table & hot-swap subsumption errors */
+    NOBLE_ABI_ERR_NSTO_TRUNCATED                 = -201,
+    NOBLE_ABI_ERR_NSTO_BAD_MAGIC                 = -202,
+    NOBLE_ABI_ERR_NSTO_BAD_VERSION               = -203,
+    NOBLE_ABI_ERR_NSTO_BAD_FLAGS                 = -204,
+    NOBLE_ABI_ERR_NSTO_UNSUPPORTED_ISA           = -205,
+    NOBLE_ABI_ERR_NSTO_BAD_ENTRY_COUNT           = -206,
+    NOBLE_ABI_ERR_NSTO_BAD_DEP_COUNT             = -207,
+    NOBLE_ABI_ERR_NSTO_BAD_TRAMPOLINE_STRIDE     = -208,
+    NOBLE_ABI_ERR_NSTO_LAYOUT_OVERFLOW           = -209,
+    NOBLE_ABI_ERR_NSTO_BAD_CODE_OFFSET           = -210,
+    NOBLE_ABI_ERR_NSTO_CODE_TOO_SHORT            = -211,
+    NOBLE_ABI_ERR_NSTO_TRAILING_BYTES            = -212,
+    NOBLE_ABI_ERR_NSTO_FILE_TOO_LARGE            = -213,
+    NOBLE_ABI_ERR_NSTO_A64_UNALIGNED             = -214,
+    NOBLE_ABI_ERR_NSTO_DIRTY_HEADER_GAP          = -215,
+    NOBLE_ABI_ERR_NSTO_ENTRY_OOB                 = -216,
+    NOBLE_ABI_ERR_NSTO_BAD_SLOT_INDEX            = -217,
+    NOBLE_ABI_ERR_NSTO_BODY_IN_TRAMPOLINES       = -218,
+    NOBLE_ABI_ERR_NSTO_EMPTY_BODY                = -219,
+    NOBLE_ABI_ERR_NSTO_BODY_OOB                  = -220,
+    NOBLE_ABI_ERR_NSTO_BODY_OVERLAP_OR_UNSORTED  = -221,
+    NOBLE_ABI_ERR_NSTO_GAP_TOO_LARGE             = -222,
+    NOBLE_ABI_ERR_NSTO_BAD_RESERVED              = -223,
+    NOBLE_ABI_ERR_NSTO_DUPLICATE_CONTRACT_ID     = -224,
+    NOBLE_ABI_ERR_NSTO_TRAMPOLINE_OOB            = -225,
+    NOBLE_ABI_ERR_NSTO_INDIRECT_GADGET_FORBIDDEN = -226,
+    NOBLE_ABI_ERR_NSTO_BAD_TRAMPOLINE_TARGET     = -227,
+    NOBLE_ABI_ERR_NSTO_BAD_TRAMPOLINE_PAD        = -228,
+    NOBLE_ABI_ERR_NSTO_TRAMPOLINE_DISP_OVERFLOW  = -229,
+    NOBLE_ABI_ERR_NSTO_UNVERIFIED_GAP_BYTES      = -230,
+    NOBLE_ABI_ERR_NSTO_BASE_TABLE_FULL           = -231,
+    NOBLE_ABI_ERR_NSTO_NULL_OR_EMPTY_BASE        = -232,
+    NOBLE_ABI_ERR_NSTO_UNALIGNED_BASE            = -233,
+    NOBLE_ABI_ERR_NSTO_BASE_OVERFLOW             = -234,
+    NOBLE_ABI_ERR_NSTO_BASE_OVERLAP              = -235,
+    NOBLE_ABI_ERR_NSTO_HOTSWAP_ENTRY_SHRINK      = -236,
+    NOBLE_ABI_ERR_NSTO_HOTSWAP_CONTRACT_MISMATCH = -237,
+    NOBLE_ABI_ERR_NSTO_HOTSWAP_CAP_ESCALATION    = -238,
+    NOBLE_ABI_ERR_NSTO_HOTSWAP_STACK_WIDENED     = -239,
+    NOBLE_ABI_ERR_NSTO_HOTSWAP_ISA_MISMATCH      = -240,
+    NOBLE_ABI_ERR_NSTO_ARTIFACT_PIN_MISMATCH     = -241,
+    NOBLE_ABI_ERR_NSTO_CODE_PIN_MISMATCH         = -242,
+    NOBLE_ABI_ERR_NSTO_ISA_MISMATCH              = -243
+} noble_verify_abi_status_t;
+
+/* Output summary written by `noble_verify_npkg_v2_abi` (caller-owned, zeroed on failure). */
+typedef struct {
+    uint32_t version;
+    uint32_t flags;
+    uint32_t elf_kind;              /* 0 = ET_EXEC, 1 = ET_DYN */
+    uint32_t is_fat_multi_isa;      /* 0 = single-ISA, 1 = NFAT multi-ISA */
+    uint32_t sym_count;
+    uint32_t fat_slice_count;
+    uint32_t selected_isa_wire_id;  /* 0 if single-ISA / unselected */
+    uint32_t reserved;
+    uint64_t symtab_off;
+    uint64_t metadata_off;
+    uint64_t metadata_len;
+    uint64_t payload_off;
+    uint64_t payload_len;
+    uint64_t exec_text_off;
+    uint64_t exec_text_len;
+    uint64_t witness_off;
+    uint64_t witness_len;
+    uint64_t approval_off;
+    uint64_t approval_len;
+    uint64_t total_file_len;
+    uint8_t  spec_id[32];
+    uint8_t  contract_id[32];
+    uint8_t  abi_id[32];
+    uint8_t  artifact_blake3[32];
+    uint8_t  exec_text_blake3[32];
+    uint8_t  npkg_blake3[32];
+} noble_npkg_verify_out_t;
+
+/* Output summary written by `noble_verify_nsto_v1_abi` and `noble_verify_hotswap_subsumption_abi`. */
+typedef struct {
+    uint32_t version;
+    uint32_t isa_wire_id;
+    uint32_t entry_count;
+    uint32_t dep_count;
+    uint32_t trampoline_stride;
+    uint32_t reserved;
+    uint64_t code_offset;
+    uint64_t code_len;
+    uint64_t trampoline_end;
+    uint8_t  artifact_blake3[32];
+    uint8_t  code_blake3[32];
+} noble_nsto_verify_out_t;
+
+/* Input slot descriptor for `noble_compute_base_table_blake3_abi` (<= 64 slots). */
+typedef struct {
+    uint32_t dep_idx;
+    uint32_t entry_count;
+    uint32_t isa_wire_id;
+    uint32_t reserved;              /* MUST be 0 */
+    uint64_t base_addr;             /* MUST be non-zero, 4 KiB-aligned */
+    uint64_t code_len;              /* MUST be > 0, no u64 overflow */
+    uint64_t generation;
+    uint8_t  artifact_blake3[32];
+    uint8_t  code_blake3[32];
+} noble_base_table_slot_desc_t;
+
+uint32_t noble_verify_abi_version(void);
+
+const char *noble_verify_abi_status_code(int32_t status);
+
+int32_t noble_verify_npkg_v2_abi(
+    const uint8_t *npkg_ptr,
+    size_t npkg_len,
+    const uint8_t *manifest_ptr,
+    size_t manifest_len,
+    uint32_t target_isa_wire_id,
+    const uint8_t *expected_spec_id_32,
+    const uint8_t *expected_exec_text_blake3_32,
+    const uint8_t *expected_artifact_blake3_32,
+    const uint8_t *lookup_sym_ptr,
+    size_t lookup_sym_len,
+    noble_npkg_verify_out_t *out);
+
+int32_t noble_verify_nsto_v1_abi(
+    const uint8_t *nsto_ptr,
+    size_t nsto_len,
+    const uint8_t *expected_artifact_blake3_32,
+    const uint8_t *expected_code_blake3_32,
+    uint32_t expected_isa_wire_id,
+    noble_nsto_verify_out_t *out);
+
+int32_t noble_verify_hotswap_subsumption_abi(
+    const uint8_t *old_nsto_ptr,
+    size_t old_nsto_len,
+    const uint8_t *new_nsto_ptr,
+    size_t new_nsto_len,
+    noble_nsto_verify_out_t *new_out);
+
+int32_t noble_compute_base_table_blake3_abi(
+    const noble_base_table_slot_desc_t *slots_ptr,
+    size_t slot_count,
+    uint8_t out_digest_32[32]);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* NOBLE_VERIFY_ABI_H */

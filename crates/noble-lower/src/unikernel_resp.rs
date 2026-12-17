@@ -64,6 +64,19 @@ typedef int64_t (*noble_resp_cmd_router_fn)(
     uint8_t *out_meta,
     uint64_t unused);
 
+/* Load-bearing consumer-verified Noble SSA RESP2 reply-formatter ABI (`kernels/nssa2/resp_reply_format.nssa`):
+ *   %rdi = out  : writable 64 B buffer ([0..32) wire output, [32..64) scratch)
+ *   %rsi = cap  : caller available byte capacity (<= 32)
+ *   %rdx = kind : 0=RAW_U64, 1=BULK_HDR, 2=INT_REPLY, 3=ARRAY_HDR, 4=OK, 5=PONG, 6=NIL
+ *   %rcx = val  : u64 integer/length value for kinds 0..3
+ * Returns %rax = wire length written (>= 0, <= cap) or -1 on error/overflow.
+ */
+typedef int64_t (*noble_resp_reply_fmt_fn)(
+    uint8_t *out,
+    int64_t cap,
+    int64_t kind,
+    uint64_t val);
+
 typedef struct {
     uint64_t k1_calls;
     uint64_t k1_ctrl_bytes;
@@ -84,6 +97,9 @@ typedef struct {
     uint64_t verified_cmd_router_calls;
     uint64_t verified_cmd_router_hits;
     uint64_t cmd_router_precond_rejects;
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+    uint64_t verified_reply_fmt_calls;
+#endif
 } noble_resp_stats_t;
 
 /* Initializes static zero-alloc KV store & binds Noble's load-bearing resp_index_lf_avx512
@@ -114,6 +130,13 @@ void noble_resp_set_verified_kernels_count(uint32_t count);
  * total number of proved bytes in the hardware-RX `.text.noble_verified` pages (INFO telemetry).
  * Only effective when compiled with -DNOBLE_VERIFIED_CMD_ROUTER. */
 void noble_resp_register_cmd_router(noble_resp_cmd_router_fn router_fn, uint64_t verified_rx_bytes);
+
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+/* Registers Noble's verified RESP2 reply formatter (`kernels/nssa2/resp_reply_format.nssa`).
+ * When compiled with -DNOBLE_VERIFIED_REPLY_FORMAT, C decimal/bulk/int/array/fixed formatters
+ * are compiled out completely (zero C fallback). */
+void noble_resp_register_reply_formatter(noble_resp_reply_fmt_fn fmt_fn);
+#endif
 
 /* Sets the active VirtIO transport label reported in INFO telemetry. */
 void noble_resp_set_transport(const char *transport_name);
@@ -263,6 +286,10 @@ static noble_u64_counter_fn     g_tx_reclaim_counter_fn;
 static noble_u64_counter_fn     g_tx_submit_counter_fn;
 #endif
 static noble_resp_cmd_router_fn g_cmd_router_fn;
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+static noble_resp_reply_fmt_fn  g_reply_fmt_fn;
+static uint8_t                  g_reply_fmt_scratch[64] __attribute__((aligned(64)));
+#endif
 static uint64_t                 g_verified_rx_bytes;
 static uint32_t                 g_verified_kernels_count;
 static int                      g_is_verified_indexer;
@@ -349,6 +376,7 @@ static int resp_cmd_eq(const noble_resp_arg_t *arg, const char *upper_lit) {
     return 1;
 }
 
+#ifndef NOBLE_VERIFIED_REPLY_FORMAT
 static size_t resp_u64_digits(uint64_t v) {
     size_t d = 1u;
     while (v >= 10ULL) {
@@ -374,6 +402,7 @@ static size_t resp_fmt_u64(uint8_t *dst, uint64_t v) {
     }
     return n;
 }
+#endif
 
 /* ============================================================================
  * Verified K1 Call-Contract Precondition Gate (All 5 Noble Preconditions)
@@ -1009,6 +1038,66 @@ static int rw_write_cstr(resp_writer_t *w, const char *s) {
     return rw_write_raw(w, s, resp_cstr_len(s));
 }
 
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+#define RESP_FMT_KIND_RAW_U64    0LL
+#define RESP_FMT_KIND_BULK_HDR   1LL
+#define RESP_FMT_KIND_INT_REPLY  2LL
+#define RESP_FMT_KIND_ARRAY_HDR  3LL
+#define RESP_FMT_KIND_FIXED_OK   4LL
+#define RESP_FMT_KIND_FIXED_PONG 5LL
+#define RESP_FMT_KIND_FIXED_NIL  6LL
+
+__attribute__((noinline))
+static int rw_write_verified_fmt(resp_writer_t *w, int64_t kind, uint64_t val) {
+    if (g_reply_fmt_fn == (noble_resp_reply_fmt_fn)0) {
+        return 0;
+    }
+    size_t avail = w->cap - w->len;
+    int64_t cap_arg = (avail > 32u) ? 32LL : (int64_t)avail;
+    int64_t n = g_reply_fmt_fn(g_reply_fmt_scratch, cap_arg, kind, val);
+    g_stats.verified_reply_fmt_calls++;
+    if (n <= 0 || n > cap_arg) {
+        return 0;
+    }
+    return rw_write_raw(w, g_reply_fmt_scratch, (size_t)n);
+}
+
+static int rw_write_u64(resp_writer_t *w, uint64_t v) {
+    return rw_write_verified_fmt(w, RESP_FMT_KIND_RAW_U64, v);
+}
+
+__attribute__((noinline))
+static int rw_write_bulk(resp_writer_t *w, const uint8_t *data, size_t len) {
+    size_t saved = w->len;
+    if (!rw_write_verified_fmt(w, RESP_FMT_KIND_BULK_HDR, (uint64_t)len) ||
+        (len > 0u && !rw_write_raw(w, data, len)) ||
+        !rw_write_raw(w, "\r\n", 2u)) {
+        w->len = saved;
+        return 0;
+    }
+    return 1;
+}
+
+static int rw_write_nil(resp_writer_t *w) {
+    return rw_write_verified_fmt(w, RESP_FMT_KIND_FIXED_NIL, 0ULL);
+}
+
+static int rw_write_int(resp_writer_t *w, uint64_t v) {
+    return rw_write_verified_fmt(w, RESP_FMT_KIND_INT_REPLY, v);
+}
+
+static int rw_write_array_hdr(resp_writer_t *w, uint64_t nkeys) {
+    return rw_write_verified_fmt(w, RESP_FMT_KIND_ARRAY_HDR, nkeys);
+}
+
+static int rw_write_ok(resp_writer_t *w) {
+    return rw_write_verified_fmt(w, RESP_FMT_KIND_FIXED_OK, 0ULL);
+}
+
+static int rw_write_pong(resp_writer_t *w) {
+    return rw_write_verified_fmt(w, RESP_FMT_KIND_FIXED_PONG, 0ULL);
+}
+#else
 static int rw_write_u64(resp_writer_t *w, uint64_t v) {
     uint8_t tmp[24];
     size_t n = resp_fmt_u64(tmp, v);
@@ -1052,6 +1141,7 @@ static int rw_write_int(resp_writer_t *w, uint64_t v) {
     w->buf[w->len++] = (uint8_t)'\n';
     return 1;
 }
+#endif
 
 __attribute__((cold))
 static size_t build_info_payload(uint8_t *out, size_t cap) {
@@ -1400,7 +1490,11 @@ static int resp_dispatch_cmd(
 #endif
         int ok = 0;
         if (argc == 1u) {
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+            ok = rw_write_pong(w);
+#else
             ok = rw_write_raw(w, "+PONG\r\n", 7u);
+#endif
         } else {
             ok = rw_write_bulk(w, g_parsed_args[1].ptr, g_parsed_args[1].len);
         }
@@ -1446,7 +1540,14 @@ static int resp_dispatch_cmd(
         }
         if (kv_set(g_parsed_args[1].ptr, g_parsed_args[1].len,
                    g_parsed_args[2].ptr, g_parsed_args[2].len)) {
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+            if (!rw_write_ok(w)) {
+                w->len = saved_tx_len;
+                return 0;
+            }
+#else
             (void)rw_write_raw(w, "+OK\r\n", 5u);
+#endif
         } else {
             (void)rw_write_cstr(w, "-ERR OOM kv slab full\r\n");
         }
@@ -1520,6 +1621,11 @@ static int resp_dispatch_cmd(
             return 1;
         }
         uint64_t nkeys = (uint64_t)(argc - 1u);
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+        if (!rw_write_array_hdr(w, nkeys)) {
+            return 0;
+        }
+#else
         size_t hdr_need = 1u + resp_u64_digits(nkeys) + 2u;
         if (hdr_need > w->cap - w->len) {
             return 0;
@@ -1528,6 +1634,7 @@ static int resp_dispatch_cmd(
         w->len += resp_fmt_u64(w->buf + w->len, nkeys);
         w->buf[w->len++] = (uint8_t)'\r';
         w->buf[w->len++] = (uint8_t)'\n';
+#endif
 
         for (uint32_t i = 1u; i < argc; i++) {
             const uint8_t *val = (const uint8_t *)0;
@@ -1572,7 +1679,11 @@ static int resp_dispatch_cmd(
     }
 
     if (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "QUIT")) {
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+        if (!rw_write_ok(w)) {
+#else
         if (!rw_write_raw(w, "+OK\r\n", 5u)) {
+#endif
             w->len = saved_tx_len;
             return 0;
         }
@@ -1588,7 +1699,11 @@ static int resp_dispatch_cmd(
 #else
     if (routed_cmd_tag == 6u || (routed_cmd_tag == 0u && resp_cmd_eq(cmd, "SHUTDOWN"))) {
 #endif
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+        if (!rw_write_ok(w)) {
+#else
         if (!rw_write_raw(w, "+OK\r\n", 5u)) {
+#endif
             w->len = saved_tx_len;
             return 0;
         }
@@ -1639,6 +1754,9 @@ void noble_resp_engine_init(
     g_tx_submit_counter_fn = (noble_u64_counter_fn)0;
 #endif
     g_cmd_router_fn = (noble_resp_cmd_router_fn)0;
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+    g_reply_fmt_fn = (noble_resp_reply_fmt_fn)0;
+#endif
     g_verified_rx_bytes = 0ULL;
     g_verified_kernels_count = 0u;
     g_is_verified_indexer = is_verified_indexer ? 1 : 0;
@@ -1676,6 +1794,12 @@ void noble_resp_register_cmd_router(noble_resp_cmd_router_fn router_fn, uint64_t
     g_cmd_router_fn = router_fn;
     g_verified_rx_bytes = verified_rx_bytes;
 }
+
+#ifdef NOBLE_VERIFIED_REPLY_FORMAT
+void noble_resp_register_reply_formatter(noble_resp_reply_fmt_fn fmt_fn) {
+    g_reply_fmt_fn = fmt_fn;
+}
+#endif
 
 void noble_resp_set_transport(const char *transport_name) {
     g_transport_name = (transport_name != (const char *)0) ? transport_name : "unknown";
@@ -2372,6 +2496,348 @@ int main(void) {
             stdout.contains("ALL_RESP_ENGINE_TESTS_PASSED"),
             "unexpected stdout: {stdout}"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn elf64_section_size_by_name(elf: &[u8], want_name: &str) -> u64 {
+        assert!(elf.len() >= 64 && &elf[0..4] == b"\x7fELF");
+        let e_shoff = u64::from_le_bytes(elf[40..48].try_into().unwrap()) as usize;
+        let e_shentsize = u16::from_le_bytes(elf[58..60].try_into().unwrap()) as usize;
+        let e_shnum = u16::from_le_bytes(elf[60..62].try_into().unwrap()) as usize;
+        let e_shstrndx = u16::from_le_bytes(elf[62..64].try_into().unwrap()) as usize;
+        assert!(e_shentsize >= 64 && e_shstrndx < e_shnum);
+        let shstr_hdr = e_shoff + e_shstrndx * e_shentsize;
+        let shstr_off = u64::from_le_bytes(elf[shstr_hdr + 24..shstr_hdr + 32].try_into().unwrap()) as usize;
+        let shstr_sz = u64::from_le_bytes(elf[shstr_hdr + 32..shstr_hdr + 40].try_into().unwrap()) as usize;
+        let shstr = &elf[shstr_off..shstr_off + shstr_sz];
+
+        let mut total = 0u64;
+        for i in 0..e_shnum {
+            let off = e_shoff + i * e_shentsize;
+            let sh_name = u32::from_le_bytes(elf[off..off + 4].try_into().unwrap()) as usize;
+            let sh_size = u64::from_le_bytes(elf[off + 32..off + 40].try_into().unwrap());
+            if sh_name < shstr.len() {
+                let end = shstr[sh_name..].iter().position(|&b| b == 0).unwrap_or(0);
+                if let Ok(name) = std::str::from_utf8(&shstr[sh_name..sh_name + end]) {
+                    if name == want_name || name.starts_with(&format!("{want_name}.")) {
+                        total += sh_size;
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    #[test]
+    fn resp_reply_format_nssa_equal_o2_reduction_and_zen5_parity() {
+        use crate::store_world_emit::compile_store_world_ssa_to_linked_elf;
+        use crate::store_world_regalloc::compile_store_world_regalloc;
+        use crate::unikernel::UNIKERNEL_C_OPT_FLAG;
+        use noble_ssa::nssa_call_ir::CalleeRegistry;
+        use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
+        use std::collections::BTreeMap;
+
+        // 1. Parse & compile `kernels/nssa2/resp_reply_format.nssa` via StoreWorld regalloc & base emitters.
+        let nssa_src = include_str!("../../../kernels/nssa2/resp_reply_format.nssa");
+        let reg = CalleeRegistry::with_builtin_proved_kernels();
+        let parsed = parse_store_world_ssa(nssa_src, &reg).expect("parse resp_reply_format");
+        let regalloc_art = compile_store_world_regalloc(&parsed)
+            .expect("compile resp_reply_format.nssa (regalloc)");
+        assert_eq!(regalloc_art.fn_name, "resp_reply_format");
+        assert!(
+            regalloc_art.text_bytes.len() <= 4096,
+            "regalloc resp_reply_format.nssa ({} B) must fit in a single 4 KiB W^X RX page",
+            regalloc_art.text_bytes.len()
+        );
+        let base_art = compile_store_world_ssa_to_linked_elf(nssa_src, None)
+            .expect("compile resp_reply_format.nssa (base)");
+        assert_eq!(base_art.fn_name, "resp_reply_format");
+
+        // 2. Semantic evaluation across all 7 reply kinds + edge u64 values + fail-closed checks.
+        let sem_cases: &[(u64, u64, u64, Option<&[u8]>)] = &[
+            (32, 0, 0, Some(b"0")),
+            (32, 0, 42, Some(b"42")),
+            (32, 0, u64::MAX, Some(b"18446744073709551615")),
+            (32, 1, 0, Some(b"$0\r\n")),
+            (32, 1, 4096, Some(b"$4096\r\n")),
+            (32, 2, 0, Some(b":0\r\n")),
+            (32, 2, 123456789, Some(b":123456789\r\n")),
+            (32, 3, 3, Some(b"*3\r\n")),
+            (32, 4, 0, Some(b"+OK\r\n")),
+            (32, 5, 0, Some(b"+PONG\r\n")),
+            (32, 6, 0, Some(b"$-1\r\n")),
+            (4, 4, 0, None),   // cap=4 < 5 for +OK\r\n
+            (6, 5, 0, None),   // cap=6 < 7 for +PONG\r\n
+            (3, 1, 9, None),   // cap=3 < 4 for $9\r\n
+            (32, 7, 0, None),  // unsupported kind=7
+        ];
+        for &(cap, kind, val, expected) in sem_cases {
+            let mut mem = BTreeMap::new();
+            let out_addr = 0x20000u64;
+            let got = eval_store_world_ssa(&parsed, [out_addr, cap, kind, val], &mut mem)
+                .expect("eval resp_reply_format");
+            match expected {
+                Some(exp_bytes) => {
+                    assert_eq!(got, exp_bytes.len() as u64, "kind={kind} val={val} len mismatch");
+                    let actual: Vec<u8> = (0..exp_bytes.len())
+                        .map(|i| mem.get(&(out_addr + i as u64)).copied().unwrap_or(0))
+                        .collect();
+                    assert_eq!(actual.as_slice(), exp_bytes, "kind={kind} val={val} bytes mismatch");
+                }
+                None => {
+                    assert_eq!(got as i64, -1, "kind={kind} cap={cap} must fail closed (-1)");
+                }
+            }
+        }
+
+        // 3. Equal-`-O2` C `.text` byte comparison: baseline vs `-DNOBLE_VERIFIED_REPLY_FORMAT`.
+        let dir = temp_test_dir("verified-reply-fmt-o2");
+        let h_path = dir.join("unikernel_resp.h");
+        let c_path = dir.join("unikernel_resp.c");
+        let o_base = dir.join("unikernel_resp_base.o");
+        let o_ver = dir.join("unikernel_resp_ver.o");
+        fs::write(&h_path, UNIKERNEL_RESP_H).expect("write header");
+        fs::write(&c_path, UNIKERNEL_RESP_C).expect("write source");
+
+        let clang = find_clang();
+        assert_eq!(UNIKERNEL_C_OPT_FLAG, "-O2", "equal-flag invariant requires -O2");
+
+        let compile_obj = |out_o: &PathBuf, extra_defines: &[&str]| {
+            let mut args: Vec<&str> = vec![
+                "-std=c11",
+                "-ffreestanding",
+                "-nostdlib",
+                "-fno-stack-protector",
+                "-mno-red-zone",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                UNIKERNEL_C_OPT_FLAG,
+            ];
+            args.extend_from_slice(extra_defines);
+            args.extend_from_slice(&["-c", c_path.to_str().unwrap(), "-o", out_o.to_str().unwrap()]);
+            let out = Command::new(&clang)
+                .env("NIX_HARDENING_ENABLE", "")
+                .args(&args)
+                .output()
+                .expect("spawn clang");
+            assert!(
+                out.status.success(),
+                "clang freestanding compile {:?} failed:\n{}",
+                extra_defines,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                out.stderr.is_empty(),
+                "expected zero warnings for {:?}, got:\n{}",
+                extra_defines,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+
+        compile_obj(&o_base, &[]);
+        compile_obj(&o_ver, &["-DNOBLE_VERIFIED_REPLY_FORMAT"]);
+
+        let base_text = elf64_section_size_by_name(&fs::read(&o_base).expect("read base o"), ".text");
+        let ver_text = elf64_section_size_by_name(&fs::read(&o_ver).expect("read ver o"), ".text");
+        assert!(
+            ver_text < base_text,
+            "equal-O2 C .text MUST shrink with -DNOBLE_VERIFIED_REPLY_FORMAT: base={base_text} B, verified={ver_text} B"
+        );
+        eprintln!(
+            "PVH_RESP_EQUAL_O2_TEXT_DELTA: baseline={base_text} B -> verified_reply_fmt={ver_text} B (delta=-{} B, nssa_rx={} B)",
+            base_text - ver_text,
+            regalloc_art.text_bytes.len()
+        );
+
+        // 4. Live Zen 5 PROT_NONE silicon parity (5,000+ calls) + zero-fallback stub ablation
+        //    + end-to-end RESP2 engine driven by the real compiled `resp_reply_format.nssa` bytes!
+        #[cfg(target_arch = "x86_64")]
+        {
+            let mut hex_bytes = String::new();
+            for (i, b) in regalloc_art.text_bytes.iter().enumerate() {
+                if i > 0 {
+                    hex_bytes.push_str(", ");
+                }
+                hex_bytes.push_str(&format!("0x{b:02x}"));
+            }
+            let zen5_c = dir.join("test_zen5_reply_fmt.c");
+            let zen5_bin = dir.join("test_zen5_reply_fmt");
+            let harness = format!(
+                r#"#define _GNU_SOURCE
+#include "unikernel_resp.h"
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+
+static const uint8_t NOBLE_REPLY_FMT_CODE[] = {{ {hex_bytes} }};
+
+static int64_t mock_resp_index_lf(const uint8_t *in, uint64_t *out, int64_t n, int64_t max_o) {{
+    int64_t c = 0;
+    for (int64_t i = 0; i < n; i++) {{
+        if (in[i] == (uint8_t)'\n' && c < max_o) out[c++] = (uint64_t)i;
+    }}
+    return c;
+}}
+static uint64_t mock_fnv1a(const uint8_t *in, int64_t n) {{
+    uint64_t h = 14695981039346656037ULL;
+    for (int64_t i = 0; i < n; i++) {{ h ^= (uint64_t)in[i]; h *= 1099511628211ULL; }}
+    return h;
+}}
+static int64_t mock_eq(const uint8_t *a, const uint8_t *b, int64_t n) {{
+    return memcmp(a, b, (size_t)n) == 0 ? 1 : 0;
+}}
+static int64_t stub_reply_fail(uint8_t *out, int64_t cap, int64_t kind, uint64_t val) {{
+    (void)out; (void)cap; (void)kind; (void)val;
+    return -1;
+}}
+
+static uint8_t g_tx[65536];
+
+static size_t send_cmd(uint32_t cid, const char *s, int *cl, int *sh) {{
+    return noble_resp_on_rx(cid, (const uint8_t *)s, strlen(s), g_tx, sizeof(g_tx), cl, sh);
+}}
+
+int main(void) {{
+    /* Map compiled `resp_reply_format.nssa` x86_64 code into W^X RX page flanked by PROT_NONE guards. */
+    const size_t pg = 4096;
+    uint8_t *code_region = (uint8_t *)mmap(NULL, pg * 3, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(code_region != MAP_FAILED);
+    uint8_t *code_pg = code_region + pg;
+    assert(mprotect(code_pg, pg, PROT_READ | PROT_WRITE) == 0);
+    memcpy(code_pg, NOBLE_REPLY_FMT_CODE, sizeof(NOBLE_REPLY_FMT_CODE));
+    assert(mprotect(code_pg, pg, PROT_READ | PROT_EXEC) == 0);
+    noble_resp_reply_fmt_fn live_fmt = (noble_resp_reply_fmt_fn)(void *)code_pg;
+
+    /* Map 64-byte output buffer right before a PROT_NONE guard page to catch any 1-byte OOB store! */
+    uint8_t *buf_region = (uint8_t *)mmap(NULL, pg * 2, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    assert(buf_region != MAP_FAILED);
+    assert(mprotect(buf_region, pg, PROT_READ | PROT_WRITE) == 0);
+    uint8_t *out64 = buf_region + pg - 64;
+
+    /* 1. 5,200 live AMD Zen 5 PROT_NONE parity checks across all 7 reply kinds + boundary u64s */
+    uint64_t rng = 0x9e3779b97f4a7c15ULL;
+    const uint64_t special_vals[] = {{
+        0ULL, 1ULL, 9ULL, 10ULL, 99ULL, 100ULL, 999ULL, 1000ULL, 4096ULL,
+        65535ULL, 4294967295ULL, 4294967296ULL, 9999999999999999999ULL,
+        0x7fffffffffffffffULL, 0x8000000000000000ULL, 0xffffffffffffffffULL
+    }};
+    for (int iter = 0; iter < 5200; iter++) {{
+        int64_t kind = iter % 8; /* includes invalid kind 7 as negative control */
+        uint64_t val;
+        if (iter < 128) {{
+            val = special_vals[(iter / 8) % (int)(sizeof(special_vals) / sizeof(special_vals[0]))];
+        }} else {{
+            rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+            val = rng * 2685821657736338717ULL;
+        }}
+        int64_t cap = (iter % 19 == 0) ? (int64_t)(iter % 7) : 32LL;
+        memset(out64, 0xA5, 64);
+
+        char ref[64];
+        int ref_len = -1;
+        if (kind == 0) ref_len = snprintf(ref, sizeof(ref), "%llu", (unsigned long long)val);
+        else if (kind == 1) ref_len = snprintf(ref, sizeof(ref), "$%llu\r\n", (unsigned long long)val);
+        else if (kind == 2) ref_len = snprintf(ref, sizeof(ref), ":%llu\r\n", (unsigned long long)val);
+        else if (kind == 3) ref_len = snprintf(ref, sizeof(ref), "*%llu\r\n", (unsigned long long)val);
+        else if (kind == 4) {{ memcpy(ref, "+OK\r\n", 5); ref_len = 5; }}
+        else if (kind == 5) {{ memcpy(ref, "+PONG\r\n", 7); ref_len = 7; }}
+        else if (kind == 6) {{ memcpy(ref, "$-1\r\n", 5); ref_len = 5; }}
+        int64_t want_rc = (ref_len >= 0 && (int64_t)ref_len <= cap) ? (int64_t)ref_len : -1LL;
+
+        int64_t got_rc = live_fmt(out64, cap, kind, val);
+        assert(got_rc == want_rc);
+        if (want_rc > 0) {{
+            assert(memcmp(out64, ref, (size_t)want_rc) == 0);
+        }}
+    }}
+
+    /* 2. Zero-fallback live stub ablation: stub returning -1 MUST break PING/SET/GET replies! */
+    int cl = 0, sh = 0;
+    noble_resp_engine_init(mock_resp_index_lf, NULL, 1);
+    noble_resp_register_kv_kernels(mock_fnv1a, mock_eq);
+    noble_resp_register_reply_formatter(stub_reply_fail);
+    size_t n_stub = send_cmd(0, "*1\r\n$4\r\nPING\r\n", &cl, &sh);
+    /* tx_buf reply failed -> single reply too large error + close_req=1 (zero +PONG fallback!) */
+    assert(cl == 1);
+    assert(n_stub == 22 && memcmp(g_tx, "-ERR reply too large\r\n", 22) == 0);
+
+    /* 3. Live RESP2 engine E2E backed by compiled `resp_reply_format.nssa` x86_64 code! */
+    noble_resp_engine_init(mock_resp_index_lf, NULL, 1);
+    noble_resp_register_kv_kernels(mock_fnv1a, mock_eq);
+    noble_resp_register_reply_formatter(live_fmt);
+    noble_resp_set_transport("virtio_pci_modern_mmio");
+
+    size_t n = send_cmd(0, "*1\r\n$4\r\nPING\r\n", &cl, &sh);
+    assert(n == 7 && memcmp(g_tx, "+PONG\r\n", 7) == 0 && cl == 0 && sh == 0);
+    n = send_cmd(0, "*3\r\n$3\r\nSET\r\n$5\r\nalpha\r\n$4\r\nbeta\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0);
+    n = send_cmd(0, "*2\r\n$3\r\nGET\r\n$5\r\nalpha\r\n", &cl, &sh);
+    assert(n == 10 && memcmp(g_tx, "$4\r\nbeta\r\n", 10) == 0);
+    n = send_cmd(0, "*2\r\n$3\r\nGET\r\n$4\r\nmiss\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "$-1\r\n", 5) == 0);
+    n = send_cmd(0, "*3\r\n$4\r\nMGET\r\n$5\r\nalpha\r\n$4\r\nmiss\r\n", &cl, &sh);
+    assert(n == 19 && memcmp(g_tx, "*2\r\n$4\r\nbeta\r\n$-1\r\n", 19) == 0);
+    n = send_cmd(0, "*1\r\n$6\r\nDBSIZE\r\n", &cl, &sh);
+    assert(n == 4 && memcmp(g_tx, ":1\r\n", 4) == 0);
+    n = send_cmd(0, "*2\r\n$3\r\nDEL\r\n$5\r\nalpha\r\n", &cl, &sh);
+    assert(n == 4 && memcmp(g_tx, ":1\r\n", 4) == 0);
+    n = send_cmd(0, "*1\r\n$4\r\nINFO\r\n", &cl, &sh);
+    assert(n > 32 && g_tx[0] == '$');
+    n = send_cmd(0, "*1\r\n$8\r\nSHUTDOWN\r\n", &cl, &sh);
+    assert(n == 5 && memcmp(g_tx, "+OK\r\n", 5) == 0 && sh == 1);
+
+    noble_resp_stats_t st;
+    noble_resp_get_stats(&st);
+    assert(st.verified_reply_fmt_calls >= 15);
+
+    munmap(buf_region, pg * 2);
+    munmap(code_region, pg * 3);
+    printf("ZEN5_VERIFIED_REPLY_FMT_OK calls=5200 engine_fmt_calls=%llu\n",
+           (unsigned long long)st.verified_reply_fmt_calls);
+    return 0;
+}}
+"#
+            );
+            fs::write(&zen5_c, harness).expect("write zen5 harness");
+            let link = Command::new(&clang)
+                .args([
+                    "-std=c11",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    UNIKERNEL_C_OPT_FLAG,
+                    "-DNOBLE_VERIFIED_REPLY_FORMAT",
+                    "-I",
+                    dir.to_str().unwrap(),
+                    zen5_c.to_str().unwrap(),
+                    o_ver.to_str().unwrap(),
+                    "-o",
+                    zen5_bin.to_str().unwrap(),
+                ])
+                .output()
+                .expect("link zen5 harness");
+            assert!(
+                link.status.success(),
+                "zen5 harness link failed:\n{}",
+                String::from_utf8_lossy(&link.stderr)
+            );
+            let run = Command::new(&zen5_bin).output().expect("run zen5 harness");
+            let stdout = String::from_utf8_lossy(&run.stdout);
+            let stderr = String::from_utf8_lossy(&run.stderr);
+            assert!(
+                run.status.success(),
+                "zen5 harness failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+            assert!(
+                stdout.contains("ZEN5_VERIFIED_REPLY_FMT_OK"),
+                "unexpected stdout: {stdout}"
+            );
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

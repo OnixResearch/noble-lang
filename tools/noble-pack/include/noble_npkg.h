@@ -71,6 +71,14 @@
 
 #include "noble_npkg_core.h"
 
+#ifdef NOBLE_NPKG_USE_VERIFIED_ABI
+/* Optional single-core Verus-verified C-ABI delegation (`tools/noble-verify-abi/`).
+ * When enabled, all `.npkg` v1/v2 container geometry, zero-padding gap, NFAT directory,
+ * and section BLAKE3 verification delegates directly to `noble_verify_npkg_v2_abi`
+ * (backed by Verus `noble-pcc-elf-core` + `noble-verify-core`) BEFORE any W^X mapping. */
+#include "noble_verify_abi.h"
+#endif
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -401,10 +409,51 @@ static bool noble_npkg_open_full_fd_(int fd, noble_npkg_t *out, const char **err
     close(fd);
 
     noble_npkg_core_view_t view;
+#ifdef NOBLE_NPKG_USE_VERIFIED_ABI
+    noble_npkg_verify_out_t abi_out;
+    memset(&abi_out, 0, sizeof(abi_out));
+    int32_t abi_rc = noble_verify_npkg_v2_abi(
+        snapshot,
+        fsz,
+        NULL,
+        0u,
+        NOBLE_ABI_ISA_NONE,
+        NULL,
+        NULL,
+        NULL,
+        NULL,
+        0u,
+        &abi_out);
+    if (abi_rc != NOBLE_ABI_OK) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        return false;
+    }
+    memset(&view, 0, sizeof(view));
+    if (!noble_npkg_core_parse_header(snapshot, fsz, &view.header, err_out)) {
+        free(snapshot);
+        return false;
+    }
+    if (abi_out.exec_text_len == 0u ||
+        abi_out.exec_text_off > (uint64_t)fsz ||
+        abi_out.exec_text_len > (uint64_t)fsz - abi_out.exec_text_off ||
+        abi_out.symtab_off > (uint64_t)fsz ||
+        (uint64_t)abi_out.sym_count * NOBLE_NPKG_SYMTAB_ENTRY_SIZE > (uint64_t)fsz - abi_out.symtab_off) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));
+        return false;
+    }
+    view.symtab_bytes = (abi_out.sym_count > 0u) ? (snapshot + (size_t)abi_out.symtab_off) : NULL;
+    view.sym_count = abi_out.sym_count;
+    view.exec_text_bytes = snapshot + (size_t)abi_out.exec_text_off;
+    view.exec_text_len = (size_t)abi_out.exec_text_len;
+    memcpy(view.npkg_blake3, abi_out.npkg_blake3, 32u);
+#else
     if (!noble_npkg_core_parse_and_verify(snapshot, fsz, &view, err_out)) {
         free(snapshot);
         return false;
     }
+#endif
     if (view.exec_text_bytes == NULL || view.exec_text_len == 0) {
         free(snapshot);
         noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));

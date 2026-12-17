@@ -1,4 +1,14 @@
-// Round 5 Track 2, Kernel 1: Lean-Proved Plausibly Deniable Multi-Basis Encrypted Dict-KV Store (PDDB).
+// Round 5 Track 2, Kernel 1: Plausibly Deniable Multi-Basis Encrypted Dict-KV Store (PDDB).
+//
+// ============================================================================
+// NON_RELEASE_LOCAL_FIXTURE DISCLOSURE (Honest Scope Boundary):
+//   This kernel (`kernels/os/os_pddb_basis.nssa`) is a fixed-size local-fixture
+//   overlay-basis state machine prototype and is EXCLUDED from release storage
+//   claims. For the crash-safe AEAD + durable nonce-reservation PDDB model and
+//   implementation, see:
+//     - Production-oriented AEAD kernel: `kernels/os/os_pddb_aead.nssa`
+//     - Formal Lean 4.35 specification:  `verification/gpu-lower/proofs/NoblePddbAeadSpec.lean`
+// ============================================================================
 //
 // Compiles directly to a single 4 KiB W^X RX x86-64 page via `noble-lower compile-store-world`
 // (0 Clang/LLVM, 0 C11, 0 .ncore) and independently proved down to exact loader-view machine bytes

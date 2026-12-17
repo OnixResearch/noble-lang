@@ -8,7 +8,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { FFIType } from "bun:ffi";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   blake3_256,
@@ -17,6 +17,7 @@ import {
   NPKG_HEADER_HASH_COVERED,
   NpkgError,
   SCHEMA_PINNED_SPEC_MANIFEST_V2,
+  verifyNpkgViaVerifiedAbi,
   verifyNpkgWithPinnedManifest,
 } from "./noble_npkg";
 
@@ -262,5 +263,43 @@ describe("Canonical .npkg Conformance Suite v1 (Bun TypeScript SDK)", () => {
     }
 
     expect(applicableRan).toBe(suite.vectors.length);
+  });
+
+  test("executes all 46 .npkg vectors via Verus-backed libnoble_verify_abi when NOBLE_VERIFY_ABI_LIB is set", () => {
+    const libPath = process.env.NOBLE_VERIFY_ABI_LIB;
+    if (!libPath || !existsSync(libPath)) {
+      return;
+    }
+    const suite = JSON.parse(
+      readFileSync(resolve(SUITE_ROOT, "conformance_vectors.json"), "utf8")
+    ) as ConformanceSuite;
+    expect(suite.vectors.length).toBe(46);
+
+    for (const vec of suite.vectors) {
+      const baseBytes = new Uint8Array(readFileSync(resolve(SUITE_ROOT, vec.npkg_file)));
+      const npkgBytes = applyMutation(baseBytes, vec.mutation, vec.id);
+      const manifestJson = readFileSync(resolve(SUITE_ROOT, vec.manifest_file), "utf8");
+      const targetIsa = vec.target_isa ?? undefined;
+      const lookupSym = vec.post_auth_lookup_symbol ?? undefined;
+
+      if (vec.expected_accept) {
+        const res = verifyNpkgViaVerifiedAbi(npkgBytes, manifestJson, targetIsa, lookupSym, libPath);
+        expect(res.trustLevel).toBe(HONEST_TRUST_LEVEL);
+        expect(res.leanProofReplayed).toBe(false);
+        expect(Buffer.from(res.npkgBlake3).toString("hex")).toBe(
+          Buffer.from(blake3_256(npkgBytes)).toString("hex")
+        );
+      } else {
+        const wantCodes = ERROR_CLASS_TO_CODES[vec.expected_error_class!];
+        let caught: unknown = null;
+        try {
+          verifyNpkgViaVerifiedAbi(npkgBytes, manifestJson, targetIsa, lookupSym, libPath);
+        } catch (err) {
+          caught = err;
+        }
+        expect(caught).toBeInstanceOf(NpkgError);
+        expect(wantCodes).toContain((caught as NpkgError).code);
+      }
+    }
   });
 });

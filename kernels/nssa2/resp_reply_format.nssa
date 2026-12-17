@@ -1,0 +1,201 @@
+// Wave-2 Track 5: Verified RESP2 Reply Formatter & Decimal Wire Framer (`resp_reply_format`).
+//
+// Compiles directly to a single <= 4 KiB W^X RX x86-64 page via `noble-lower`
+// (`compile_store_world_ssa_to_linked_elf` / `compile-store-world-regalloc`, 0 Clang, 0 C11)
+// and replaces C decimal-u64, bulk-header, integer-reply, array-header, and fixed-reply
+// formatting in `crates/noble-lower/src/unikernel_resp.rs` behind `#ifdef NOBLE_VERIFIED_REPLY_FORMAT`
+// at unconditional equal `UNIKERNEL_C_OPT_FLAG = "-O2"`.
+//
+// ABI (System V AMD64, StoreWorld 4-arg):
+//   %rdi = %out  : buf.u8 (`@pre writable_const 0 64`; [0..32) = output wire bytes, [32..64) = scratch)
+//   %rsi = %cap  : i64    (available caller capacity in bytes; fails closed with -1 if needed > cap)
+//   %rdx = %kind : i64    (reply format kind):
+//       0 = RAW_U64    -> "<dec(val)>"          (1..20 B)
+//       1 = BULK_HDR   -> "$<dec(val)>\r\n"     (4..23 B)
+//       2 = INT_REPLY  -> ":<dec(val)>\r\n"     (4..23 B)
+//       3 = ARRAY_HDR  -> "*<dec(val)>\r\n"     (4..23 B)
+//       4 = FIXED_OK   -> "+OK\r\n"             (5 B)
+//       5 = FIXED_PONG -> "+PONG\r\n"           (7 B)
+//       6 = FIXED_NIL  -> "$-1\r\n"             (5 B)
+//   %rcx = %val  : i64    (unsigned 64-bit value for kinds 0..3; ignored for kinds 4..6)
+//
+// Return (%rax):
+//   >= 0 : exact wire byte length written to `%out[0..len)` (guaranteed <= %cap and <= 32)
+//   -1   : insufficient `%cap` or unsupported `%kind` (fail-closed)
+@pre writable_const 0 64
+fn resp_reply_format(buf.u8 %out, %cap: i64, %kind: i64, %val: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c10 = const 10
+  %c16 = const 16
+  %c32 = const 32
+  %ch_0 = const 0x30
+  %ch_cr = const 0x0d
+  %ch_lf = const 0x0a
+  %ch_plus = const 0x2b
+  %ch_dollar = const 0x24
+  %ch_colon = const 0x3a
+  %ch_star = const 0x2a
+  %ch_minus = const 0x2d
+  %ch_1 = const 0x31
+  %ch_O = const 0x4f
+  %ch_K = const 0x4b
+  %ch_P = const 0x50
+  %ch_N = const 0x4e
+  %ch_G = const 0x47
+
+  let mut %rc = -1
+
+  %is_dec_kind = i64.ule %kind, %c3
+  if %is_dec_kind {
+    // Division-free exact u64 base-10 extraction (Hacker's Delight `divu10`, exact for all 0..=2^64-1).
+    // Stores reversed ASCII digits into scratch `%out[32..52)`.
+    let mut %cur = copy %val
+    let mut %ndig = const 0
+    for %step in 0..20 {
+      %more = i64.ne %cur, %c0
+      %first = i64.eq %step, %c0
+      %emit = i64.or %more, %first
+      if %emit {
+        %s1 = i64.shr %cur, %c1
+        %s2 = i64.shr %cur, %c2
+        %q0 = i64.add %s1, %s2
+        %q0s = i64.shr %q0, %c4
+        %q1 = i64.add %q0, %q0s
+        %q1s = i64.shr %q1, %c8
+        %q2 = i64.add %q1, %q1s
+        %q2s = i64.shr %q2, %c16
+        %q3 = i64.add %q2, %q2s
+        %q3s = i64.shr %q3, %c32
+        %q4 = i64.add %q3, %q3s
+        %q5 = i64.shr %q4, %c3
+        %q10 = i64.mul %q5, %c10
+        %r0 = i64.sub %cur, %q10
+        %fix = i64.uge %r0, %c10
+        let mut %qf = copy %q5
+        let mut %rf = copy %r0
+        if %fix {
+          %qf = i64.add %q5, %c1
+          %rf = i64.sub %r0, %c10
+        } else {
+        }
+        %dig = i64.add %rf, %ch_0
+        %off_raw = i64.add %c32, %ndig
+        %off = i64.and %off_raw, 63
+        buf.store.u8 %out, %off, %dig
+        %ndig = i64.add %ndig, %c1
+        %cur = copy %qf
+      } else {
+      }
+    }
+
+    %has_wrap = i64.ne %kind, %c0
+    let mut %needed = copy %ndig
+    let mut %pos = const 0
+    if %has_wrap {
+      %needed = i64.add %ndig, %c3
+    } else {
+    }
+
+    %cap_ok = i64.ule %needed, %cap
+    if %cap_ok {
+      if %has_wrap {
+        let mut %pfx = copy %ch_dollar
+        %is_int = i64.eq %kind, %c2
+        if %is_int {
+          %pfx = copy %ch_colon
+        } else {
+          %is_arr = i64.eq %kind, %c3
+          if %is_arr {
+            %pfx = copy %ch_star
+          } else {
+          }
+        }
+        buf.store.u8 %out, %c0, %pfx
+        %pos = const 1
+      } else {
+      }
+
+      for %j in 0..20 {
+        %in_d = i64.ult %j, %ndig
+        if %in_d {
+          %rev_idx0 = i64.sub %ndig, %c1
+          %rev_idx = i64.sub %rev_idx0, %j
+          %src_raw = i64.add %c32, %rev_idx
+          %src_off = i64.and %src_raw, 63
+          %ch = buf.load.u8 %out, %src_off
+          %dst_off = i64.and %pos, 31
+          buf.store.u8 %out, %dst_off, %ch
+          %pos = i64.add %pos, %c1
+        } else {
+        }
+      }
+
+      if %has_wrap {
+        %cr_off = i64.and %pos, 31
+        buf.store.u8 %out, %cr_off, %ch_cr
+        %pos1 = i64.add %pos, %c1
+        %lf_off = i64.and %pos1, 31
+        buf.store.u8 %out, %lf_off, %ch_lf
+        %pos = i64.add %pos1, %c1
+      } else {
+      }
+      %rc = copy %pos
+    } else {
+    }
+  } else {
+    %is_ok = i64.eq %kind, %c4
+    if %is_ok {
+      %ok5 = i64.ule %c5, %cap
+      if %ok5 {
+        buf.store.u8 %out, %c0, %ch_plus
+        buf.store.u8 %out, %c1, %ch_O
+        buf.store.u8 %out, %c2, %ch_K
+        buf.store.u8 %out, %c3, %ch_cr
+        buf.store.u8 %out, %c4, %ch_lf
+        %rc = copy %c5
+      } else {
+      }
+    } else {
+      %is_pong = i64.eq %kind, %c5
+      if %is_pong {
+        %ok7 = i64.ule %c7, %cap
+        if %ok7 {
+          buf.store.u8 %out, %c0, %ch_plus
+          buf.store.u8 %out, %c1, %ch_P
+          buf.store.u8 %out, %c2, %ch_O
+          buf.store.u8 %out, %c3, %ch_N
+          buf.store.u8 %out, %c4, %ch_G
+          buf.store.u8 %out, %c5, %ch_cr
+          buf.store.u8 %out, %c6, %ch_lf
+          %rc = copy %c7
+        } else {
+        }
+      } else {
+        %is_nil = i64.eq %kind, %c6
+        if %is_nil {
+          %ok5b = i64.ule %c5, %cap
+          if %ok5b {
+            buf.store.u8 %out, %c0, %ch_dollar
+            buf.store.u8 %out, %c1, %ch_minus
+            buf.store.u8 %out, %c2, %ch_1
+            buf.store.u8 %out, %c3, %ch_cr
+            buf.store.u8 %out, %c4, %ch_lf
+            %rc = copy %c5
+          } else {
+          }
+        } else {
+        }
+      }
+    }
+  }
+
+  ret %rc
+}

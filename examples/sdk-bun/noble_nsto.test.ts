@@ -12,7 +12,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { CFunction, FFIType, ptr } from "bun:ffi";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   ArtifactBaseTable,
@@ -20,9 +20,12 @@ import {
   NSTO_ISA_X86_64_BASELINE,
   NSTO_MAX_BASE_SLOTS,
   NstoError,
+  computeBaseTableBlake3ViaVerifiedAbi,
   isMmapFailedAddress,
   parseAndVerifyNsto,
+  verifyHotswapSubsumptionViaVerifiedAbi,
   verifyNstoPinned,
+  verifyNstoViaVerifiedAbi,
 } from "./noble_nsto";
 
 const VERIFIER_ID = "sdk-bun";
@@ -445,5 +448,81 @@ describe("noble_nsto zero-dlopen Bun SDK", () => {
     expect(isMmapFailedAddress(0n)).toBe(true);
     expect(isMmapFailedAddress(0xffffffffffffffffn)).toBe(true);
     expect(isMmapFailedAddress(0x7f0000001000n)).toBe(false);
+  });
+
+  test("executes all 40 NSTO vectors + golden base-table BLAKE3 via Verus-backed libnoble_verify_abi", () => {
+    const libPath = process.env.NOBLE_VERIFY_ABI_LIB;
+    if (!libPath || !existsSync(libPath)) {
+      return;
+    }
+    const suite = JSON.parse(readFileSync(resolve(SUITE_ROOT, "conformance_vectors.json"), "utf8"));
+    expect(suite.vectors.length).toBe(40);
+    for (const vec of suite.vectors) {
+      const baseBytes = new Uint8Array(readFileSync(resolve(SUITE_ROOT, vec.nsto_file)));
+      const nstoBytes = applyMutation(baseBytes, vec.mutation);
+      if (vec.expected_accept) {
+        const res =
+          vec.operation === "verify"
+            ? verifyNstoViaVerifiedAbi(
+                nstoBytes,
+                {
+                  expectedArtifactBlake3: vec.expected_artifact_blake3,
+                  expectedCodeBlake3: vec.expected_code_blake3,
+                  expectedIsaWireId: vec.expected_isa_wire_id,
+                },
+                libPath
+              )
+            : verifyHotswapSubsumptionViaVerifiedAbi(
+                new Uint8Array(readFileSync(resolve(SUITE_ROOT, vec.base_nsto_file))),
+                nstoBytes,
+                libPath
+              );
+        expect(Buffer.from(res.artifactBlake3).toString("hex")).toBe(vec.expected_artifact_blake3);
+        expect(Buffer.from(res.codeBlake3).toString("hex")).toBe(vec.expected_code_blake3);
+        expect(res.entryCount).toBe(vec.expected_entry_count);
+      } else {
+        expectNstoError(
+          () => {
+            if (vec.operation === "verify") {
+              verifyNstoViaVerifiedAbi(
+                nstoBytes,
+                {
+                  expectedArtifactBlake3: vec.expected_artifact_blake3,
+                  expectedCodeBlake3: vec.expected_code_blake3,
+                  expectedIsaWireId: vec.expected_isa_wire_id,
+                },
+                libPath
+              );
+            } else {
+              verifyHotswapSubsumptionViaVerifiedAbi(
+                new Uint8Array(readFileSync(resolve(SUITE_ROOT, vec.base_nsto_file))),
+                nstoBytes,
+                libPath
+              );
+            }
+          },
+          vec.expected_error_code,
+          vec.id
+        );
+      }
+    }
+
+    const x86V1 = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/x86_64_v1.nsto")));
+    const x86V2 = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/x86_64_v2_hotswap.nsto")));
+    const a64V1 = new Uint8Array(readFileSync(resolve(SUITE_ROOT, "fixtures/aarch64_v1.nsto")));
+    const tbl = new ArtifactBaseTable({ liveMmap: false });
+    try {
+      tbl.registerArtifact(x86V1, { syntheticBaseAddr: 0x10000000 });
+      tbl.registerArtifact(a64V1, { syntheticBaseAddr: 0x11000000 });
+      expect(
+        Buffer.from(computeBaseTableBlake3ViaVerifiedAbi(tbl, libPath)).toString("hex")
+      ).toBe(Buffer.from(tbl.tableBlake3()).toString("hex"));
+      tbl.hotSwapArtifact(0, x86V2, { syntheticBaseAddr: 0x12000000 });
+      expect(
+        Buffer.from(computeBaseTableBlake3ViaVerifiedAbi(tbl, libPath)).toString("hex")
+      ).toBe(Buffer.from(tbl.tableBlake3()).toString("hex"));
+    } finally {
+      tbl.close();
+    }
   });
 });

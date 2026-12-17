@@ -14,7 +14,7 @@
  */
 
 import { CFunction, dlopen, FFIType, ptr, toArrayBuffer } from "bun:ffi";
-import { blake3_256 } from "./noble_npkg";
+import { abiStatusCodeString, blake3_256, getVerifiedAbiLib } from "./noble_npkg";
 
 // ---------------------------------------------------------------------------
 // Canonical `NSTO` v1 Wire Constants (shared byte-for-byte across Wave 54)
@@ -1041,4 +1041,165 @@ export class ArtifactBaseTable {
       this.closed = true;
     }
   }
+
+  /** Export verified slot descriptors for `computeBaseTableBlake3ViaVerifiedAbi`. */
+  slotDescriptors(): readonly {
+    depIdx: number;
+    entryCount: number;
+    isaWireId: number;
+    baseAddr: bigint;
+    codeLen: bigint;
+    generation: bigint;
+    artifactBlake3: Uint8Array;
+    codeBlake3: Uint8Array;
+  }[] {
+    this.assertOpen();
+    return this.slots.map((slot, depIdx) => ({
+      depIdx,
+      entryCount: slot.artifact.entryCount,
+      isaWireId: slot.artifact.isaWireId,
+      baseAddr: BigInt(slot.baseAddr),
+      codeLen: BigInt(slot.artifact.codeLen),
+      generation: slot.generation,
+      artifactBlake3: slot.artifact.artifactBlake3,
+      codeBlake3: slot.artifact.codeBlake3,
+    }));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Single Verus-Verified C-ABI Bridge Delegation (`libnoble_verify_abi.so`)
+// ---------------------------------------------------------------------------
+
+export interface VerifiedAbiNstoSummary {
+  readonly version: number;
+  readonly isaWireId: number;
+  readonly isaName: string;
+  readonly entryCount: number;
+  readonly depCount: number;
+  readonly trampolineStride: number;
+  readonly codeOffset: number;
+  readonly codeLen: number;
+  readonly trampolineEnd: number;
+  readonly artifactBlake3: Uint8Array;
+  readonly codeBlake3: Uint8Array;
+  readonly trustLevel: typeof NSTO_HONEST_TRUST_LEVEL;
+  readonly leanProofReplayed: false;
+}
+
+const NOBLE_NSTO_VERIFY_OUT_SIZE = 112;
+const NOBLE_BASE_TABLE_SLOT_DESC_SIZE = 104;
+
+function decodeNstoAbiOut(outBuf: Uint8Array): VerifiedAbiNstoSummary {
+  const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+  const isaWireId = dv.getUint32(4, true);
+  return {
+    version: dv.getUint32(0, true),
+    isaWireId,
+    isaName: NSTO_ISA_WIRE_ID_TO_NAME[isaWireId] ?? "unknown",
+    entryCount: dv.getUint32(8, true),
+    depCount: dv.getUint32(12, true),
+    trampolineStride: dv.getUint32(16, true),
+    codeOffset: Number(dv.getBigUint64(24, true)),
+    codeLen: Number(dv.getBigUint64(32, true)),
+    trampolineEnd: Number(dv.getBigUint64(40, true)),
+    artifactBlake3: outBuf.slice(48, 80),
+    codeBlake3: outBuf.slice(80, 112),
+    trustLevel: NSTO_HONEST_TRUST_LEVEL,
+    leanProofReplayed: false,
+  };
+}
+
+export function verifyNstoViaVerifiedAbi(
+  input: Uint8Array,
+  opts: NstoPinOptions = {},
+  libPath?: string
+): VerifiedAbiNstoSummary {
+  const lib = getVerifiedAbiLib(libPath);
+  const rawBuf = input.length > 0 ? input : new Uint8Array(1);
+  const artPin =
+    opts.expectedArtifactBlake3 != null
+      ? normalizePin32(opts.expectedArtifactBlake3, "expectedArtifactBlake3")
+      : null;
+  const codePin =
+    opts.expectedCodeBlake3 != null
+      ? normalizePin32(opts.expectedCodeBlake3, "expectedCodeBlake3")
+      : null;
+  const outBuf = new Uint8Array(NOBLE_NSTO_VERIFY_OUT_SIZE);
+  const rc = lib.symbols.noble_verify_nsto_v1_abi(
+    ptr(rawBuf),
+    BigInt(input.length),
+    artPin ? ptr(artPin) : null,
+    codePin ? ptr(codePin) : null,
+    opts.expectedIsaWireId ?? 0,
+    ptr(outBuf)
+  ) as number;
+  if (rc !== 0) {
+    throw new NstoError(
+      abiStatusCodeString(lib, rc),
+      `libnoble_verify_abi rejected NSTO (status=${rc})`
+    );
+  }
+  return decodeNstoAbiOut(outBuf);
+}
+
+export function verifyHotswapSubsumptionViaVerifiedAbi(
+  oldNstoBytes: Uint8Array,
+  newNstoBytes: Uint8Array,
+  libPath?: string
+): VerifiedAbiNstoSummary {
+  const lib = getVerifiedAbiLib(libPath);
+  const oldBuf = oldNstoBytes.length > 0 ? oldNstoBytes : new Uint8Array(1);
+  const newBuf = newNstoBytes.length > 0 ? newNstoBytes : new Uint8Array(1);
+  const outBuf = new Uint8Array(NOBLE_NSTO_VERIFY_OUT_SIZE);
+  const rc = lib.symbols.noble_verify_hotswap_subsumption_abi(
+    ptr(oldBuf),
+    BigInt(oldNstoBytes.length),
+    ptr(newBuf),
+    BigInt(newNstoBytes.length),
+    ptr(outBuf)
+  ) as number;
+  if (rc !== 0) {
+    throw new NstoError(
+      abiStatusCodeString(lib, rc),
+      `libnoble_verify_abi rejected hotswap (status=${rc})`
+    );
+  }
+  return decodeNstoAbiOut(outBuf);
+}
+
+export function computeBaseTableBlake3ViaVerifiedAbi(
+  table: ArtifactBaseTable,
+  libPath?: string
+): Uint8Array {
+  const lib = getVerifiedAbiLib(libPath);
+  const descs = table.slotDescriptors();
+  const buf = new Uint8Array(Math.max(1, descs.length * NOBLE_BASE_TABLE_SLOT_DESC_SIZE));
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  for (let i = 0; i < descs.length; i++) {
+    const base = i * NOBLE_BASE_TABLE_SLOT_DESC_SIZE;
+    const d = descs[i];
+    dv.setUint32(base, d.depIdx, true);
+    dv.setUint32(base + 4, d.entryCount, true);
+    dv.setUint32(base + 8, d.isaWireId, true);
+    dv.setUint32(base + 12, 0, true);
+    dv.setBigUint64(base + 16, d.baseAddr, true);
+    dv.setBigUint64(base + 24, d.codeLen, true);
+    dv.setBigUint64(base + 32, d.generation, true);
+    buf.set(d.artifactBlake3, base + 40);
+    buf.set(d.codeBlake3, base + 72);
+  }
+  const digestOut = new Uint8Array(32);
+  const rc = lib.symbols.noble_compute_base_table_blake3_abi(
+    descs.length > 0 ? ptr(buf) : null,
+    BigInt(descs.length),
+    ptr(digestOut)
+  ) as number;
+  if (rc !== 0) {
+    throw new NstoError(
+      abiStatusCodeString(lib, rc),
+      `libnoble_verify_abi rejected base table digest (status=${rc})`
+    );
+  }
+  return digestOut;
 }

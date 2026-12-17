@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ctypes
 import json
+import os
 import platform
 import struct
 import sys
@@ -328,6 +329,68 @@ class TestNstoConformanceAndLiveNoDlopen(unittest.TestCase):
             self.assertEqual(tbl.get_generation(0), 2)
             self.assertEqual(tbl.get_generation(1), 1)
             self.assertEqual(tbl.table_blake3().hex(), expected_golden_v2)
+
+    def test_verified_abi_bridge_parity_all_40_vectors_and_golden_table(self) -> None:
+        lib_path = os.environ.get("NOBLE_VERIFY_ABI_LIB")
+        if not lib_path or not Path(lib_path).is_file():
+            self.skipTest("NOBLE_VERIFY_ABI_LIB not set")
+        doc = json.loads((SUITE_ROOT / "conformance_vectors.json").read_text(encoding="utf-8"))
+        vectors = doc["vectors"]
+        self.assertEqual(len(vectors), 40)
+        for vec in vectors:
+            vec_id = vec["id"]
+            base_bytes = (SUITE_ROOT / vec["nsto_file"]).read_bytes()
+            nsto_bytes = apply_mutation(base_bytes, vec["mutation"])
+            op = vec["operation"]
+            if vec["expected_accept"]:
+                if op == "verify":
+                    res = nsto.verify_nsto_via_verified_abi(
+                        nsto_bytes,
+                        expected_artifact_blake3=vec["expected_artifact_blake3"],
+                        expected_code_blake3=vec["expected_code_blake3"],
+                        expected_isa_wire_id=vec["expected_isa_wire_id"],
+                        lib_path=lib_path,
+                    )
+                else:
+                    old_bytes = (SUITE_ROOT / vec["base_nsto_file"]).read_bytes()
+                    res = nsto.verify_hotswap_subsumption_via_verified_abi(
+                        old_bytes, nsto_bytes, lib_path=lib_path
+                    )
+                self.assertEqual(res.artifact_blake3.hex(), vec["expected_artifact_blake3"], vec_id)
+                self.assertEqual(res.code_blake3.hex(), vec["expected_code_blake3"], vec_id)
+                self.assertEqual(res.entry_count, vec["expected_entry_count"], vec_id)
+            else:
+                with self.assertRaises(nsto.NstoError, msg=f"{vec_id} ABI must reject") as ctx:
+                    if op == "verify":
+                        nsto.verify_nsto_via_verified_abi(
+                            nsto_bytes,
+                            expected_artifact_blake3=vec["expected_artifact_blake3"],
+                            expected_code_blake3=vec["expected_code_blake3"],
+                            expected_isa_wire_id=vec["expected_isa_wire_id"],
+                            lib_path=lib_path,
+                        )
+                    else:
+                        old_bytes = (SUITE_ROOT / vec["base_nsto_file"]).read_bytes()
+                        nsto.verify_hotswap_subsumption_via_verified_abi(
+                            old_bytes, nsto_bytes, lib_path=lib_path
+                        )
+                self.assertEqual(ctx.exception.code, vec["expected_error_code"], vec_id)
+
+        x86_v1 = (SUITE_ROOT / "fixtures" / "x86_64_v1.nsto").read_bytes()
+        x86_v2 = (SUITE_ROOT / "fixtures" / "x86_64_v2_hotswap.nsto").read_bytes()
+        a64_v1 = (SUITE_ROOT / "fixtures" / "aarch64_v1.nsto").read_bytes()
+        with nsto.ArtifactBaseTable(live_mmap=False) as tbl:
+            tbl.register_artifact(x86_v1, synthetic_base_addr=0x1000_0000)
+            tbl.register_artifact(a64_v1, synthetic_base_addr=0x1100_0000)
+            self.assertEqual(
+                nsto.compute_base_table_blake3_via_verified_abi(tbl, lib_path=lib_path),
+                tbl.table_blake3(),
+            )
+            tbl.hot_swap_artifact(0, x86_v2, synthetic_base_addr=0x1200_0000)
+            self.assertEqual(
+                nsto.compute_base_table_blake3_via_verified_abi(tbl, lib_path=lib_path),
+                tbl.table_blake3(),
+            )
 
 
 if __name__ == "__main__":
