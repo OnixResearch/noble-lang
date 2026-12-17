@@ -27,7 +27,7 @@ pub const PINNED_VERUS_BIN: &str =
 pub const PINNED_VERUS_LIBEXEC: &str =
     "/nix/store/01xldjq2qkr0xamww5id6w6mmmyjgj53-octet-production-verus-0.2026.05.17.e479cce/libexec/verus";
 
-pub const MIN_VERIFIED_COUNT: u64 = 2242;
+pub const MIN_VERIFIED_COUNT: u64 = 2356;
 
 /// Exact SHA-256 digests of the wrapper, real driver, verifier, solver, rustup shim,
 /// vstd/builtin libraries, macro shared objects, and pinned Rust 1.95.0 compiler closure.
@@ -602,8 +602,12 @@ pub const REQUIRED_FUNCS: &[&str] = &[
     "lib::meta_audit_core::scan_rust_forbidden_tokens",
     "lib::vc_cert_checker_core::local_vc_receipt_permits_spec_verified",
     "lib::vc_cert_checker_core::verify_bitmask_interval_cert",
+    "lib::vc_cert_checker_core::verify_bv_congruence_cert",
     "lib::vc_cert_checker_core::verify_cc_cert",
     "lib::vc_cert_checker_core::verify_farkas_lia_cert",
+    "lib::vc_cert_checker_core::verify_lia_farkas_cert",
+    "lib::vc_cert_checker_core::verify_loop_inv_induct_cert",
+    "lib::vc_cert_checker_core::verify_slice_disjoint_frame_cert",
     "lib::vc_cert_checker_core::verify_vc_proof_cert",
     "lib::boot_attest_core::boot_attest_authoritative",
     "lib::boot_attest_core::boot_attest_authority_error_code",
@@ -2232,7 +2236,7 @@ mod tests {
 
     #[test]
     fn required_funcs_roster_count_and_uniqueness() {
-        assert_eq!(REQUIRED_FUNCS.len(), 690);
+        assert_eq!(REQUIRED_FUNCS.len(), 694);
         let unique: BTreeSet<&str> = REQUIRED_FUNCS.iter().copied().collect();
         assert_eq!(unique.len(), REQUIRED_FUNCS.len());
         assert!(unique.contains("lib::pvh_pt_audit::audit_r5_boot_image"));

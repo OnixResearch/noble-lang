@@ -12179,6 +12179,19 @@
       "signature": "pub fn verify_bitmask_interval_cert( cert: &IntervalBitmaskCert<'_>, ) -> Result<LocalVcCheckReceipt, VcCertError>",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
+    "lib::vc_cert_checker_core::verify_bv_congruence_cert": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => { receipt.status == LocalVcEvidenceStatus::LocalVcCheckedUnreplayed && !receipt.admitted_for_release && !receipt.spec_verified && receipt.kind == VcProofCertKind::BvCongruence && spec_bv_exprs_wf(cert.num_vars as int, cert.exprs@) && (cert.goal_expr_id as usize) < cert.exprs@.len() && forall|env: Seq<u64>| #![trigger spec_bv_hyps_hold(cert.num_vars as int, cert.hyps@, env)] spec_bv_hyps_hold(cert.num_vars as int, cert.hyps@, env) ==> spec_bv_satisfies_mask( spec_eval_bv_expr(cert.exprs@, env, cert.goal_expr_id as int), cert.goal_fact, ) }, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "e81dc82ecfa1b31e988d563c30c9299ab8e8ba3465f520a7ed5d64b7b6c4056f",
+      "signature": "pub fn verify_bv_congruence_cert( cert: &BvCongruenceCert<'_>, ) -> Result<LocalVcCheckReceipt, VcCertError>",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
     "lib::vc_cert_checker_core::verify_cc_cert": {
       "attributes": [
         "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => { receipt.status == LocalVcEvidenceStatus::LocalVcCheckedUnreplayed && !receipt.admitted_for_release && !receipt.spec_verified && receipt.kind == VcProofCertKind::CongruenceClosure && spec_cc_terms_wf(cert.num_vars as int, cert.terms@) && (cert.goal_lhs as usize) < cert.terms@.len() && (cert.goal_rhs as usize) < cert.terms@.len() && forall|env: Seq<u64>, ufu: spec_fn(u16, u64) -> u64, ufb: spec_fn(u16, u64, u64) -> u64| #![trigger spec_cc_hyps_hold(cert.num_vars as int, cert.terms@, cert.hyp_eqs@, env, ufu, ufb)] spec_cc_hyps_hold(cert.num_vars as int, cert.terms@, cert.hyp_eqs@, env, ufu, ufb) ==> spec_eval_cc_term(cert.terms@, env, ufu, ufb, cert.goal_lhs as int) == spec_eval_cc_term(cert.terms@, env, ufu, ufb, cert.goal_rhs as int) }, Err(_) => true, }, ))]"
@@ -12203,6 +12216,45 @@
       "requires": [],
       "sha256": "c0768f350ceeb96dd02c371cf57798c372d72ff6efd1e3d37121d599a281a4cb",
       "signature": "pub fn verify_farkas_lia_cert(cert: &FarkasLiaCert<'_>) -> Result<LocalVcCheckReceipt, VcCertError>",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::verify_lia_farkas_cert": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => { receipt.status == LocalVcEvidenceStatus::LocalVcCheckedUnreplayed && !receipt.admitted_for_release && !receipt.spec_verified && receipt.kind == VcProofCertKind::LiaFarkas && cert.num_vars == cert.goal_coeffs@.len() && cert.hyp_coeffs@.len() == cert.hyp_rhs@.len() * cert.num_vars && cert.multipliers@.len() == cert.hyp_rhs@.len() && forall|env: Seq<int>| #![trigger spec_lia_sys_holds(cert.num_vars as int, cert.hyp_coeffs@, cert.hyp_rhs@, env)] env.len() == cert.num_vars && spec_lia_domain_ok(cert.domain, env) && spec_lia_sys_holds(cert.num_vars as int, cert.hyp_coeffs@, cert.hyp_rhs@, env) ==> spec_lia_goal_holds(cert.goal_coeffs@, cert.goal_rhs, env) }, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "27e9bae1149fe4ea8a938b361c9a37c49694206960950fb7e702efcfdbbf3b65",
+      "signature": "pub fn verify_lia_farkas_cert(cert: &LiaFarkasCert<'_>) -> Result<LocalVcCheckReceipt, VcCertError>",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::verify_loop_inv_induct_cert": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => { receipt.status == LocalVcEvidenceStatus::LocalVcCheckedUnreplayed && !receipt.admitted_for_release && !receipt.spec_verified && receipt.kind == VcProofCertKind::LoopInvInduct && cert.num_vars > 0 && cert.variant_coeffs@.len() == cert.num_vars && cert.post_coeffs@.len() == cert.num_vars && forall|s0: Seq<int>, s_final: Seq<int>, steps: nat| s0.len() == cert.num_vars && spec_lia_domain_ok(cert.domain, s0) && spec_lia_sys_holds(cert.num_vars as int, cert.pre_coeffs@, cert.pre_rhs@, s0) && spec_loop_reaches_exit( cert.num_vars as int, cert.domain, cert.guard_coeffs@, cert.guard_rhs@, cert.not_guard_coeffs@, cert.not_guard_rhs@, cert.step_coeffs@, cert.step_rhs@, s0, s_final, steps, ) ==> ( spec_lia_sys_holds(cert.num_vars as int, cert.inv_coeffs@, cert.inv_rhs@, s_final) && spec_lia_goal_holds(cert.post_coeffs@, cert.post_rhs, s_final) && (steps > 0 ==> (steps as int) <= spec_loop_variant_val(cert.variant_coeffs@, cert.variant_const, s0) + 1) ) }, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "ff1cc81ef729b0319015a653a02411847340180cd650f8d7967ff4cb12f6d1ec",
+      "signature": "pub fn verify_loop_inv_induct_cert( cert: &LoopInvInductCert<'_>, ) -> Result<LocalVcCheckReceipt, VcCertError>",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::verify_slice_disjoint_frame_cert": {
+      "attributes": [
+        "#[cfg_attr(verus_keep_ghost, verus_spec(res => ensures match res { Ok(receipt) => { receipt.status == LocalVcEvidenceStatus::LocalVcCheckedUnreplayed && !receipt.admitted_for_release && !receipt.spec_verified && receipt.kind == VcProofCertKind::SliceDisjointFrame && spec_slice_no_overflow(cert.write_slice) && spec_slice_no_overflow(cert.frame_slice) && (forall|addr: u64| !(spec_addr_in_slice(addr, cert.write_slice) && spec_addr_in_slice(addr, cert.frame_slice))) && (forall|mem0: spec_fn(u64) -> u8, mem1: spec_fn(u64) -> u8| spec_writes_only_in_slice(mem0, mem1, cert.write_slice) ==> spec_slice_preserved(mem0, mem1, cert.frame_slice)) && (forall|i: int| #![trigger cert.sub_writes@[i]] 0 <= i < cert.sub_writes@.len() ==> spec_slice_no_overflow(cert.sub_writes@[i]) && (forall|addr: u64| spec_addr_in_slice(addr, cert.sub_writes@[i]) ==> spec_addr_in_slice(addr, cert.write_slice) && !spec_addr_in_slice(addr, cert.frame_slice))) }, Err(_) => true, }, ))]"
+      ],
+      "decreases": [],
+      "ensures": [],
+      "invariant": [],
+      "recommends": [],
+      "requires": [],
+      "sha256": "fa690baa22ef0d83fab18e9921a8d58d951bf6835f3930868febd845354e93c7",
+      "signature": "pub fn verify_slice_disjoint_frame_cert( cert: &SliceDisjointFrameCert<'_>, ) -> Result<LocalVcCheckReceipt, VcCertError>",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
     "lib::vc_cert_checker_core::verify_vc_proof_cert": {
@@ -15956,10 +16008,52 @@
       "sha256": "c39c4e1e87681d936aeb8dbb4da526c780789d38dd8080f5587d89bc5e898d91",
       "source": "crates/noble-pcc-elf-core/src/text_early_cutoff.rs"
     },
+    "lib::vc_cert_checker_core::spec_addr_in_slice": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_addr_in_slice(addr: u64, w: SliceWindow) -> bool { (w.base as int) <= (addr as int) && (addr as int) < (w.base as int) + (w.len as int) }",
+      "sha256": "b92daf75b2dd9cd0dfd5e48af4991ae6830f595e0e5f0522219c73b96844614d",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
     "lib::vc_cert_checker_core::spec_align_mask": {
       "attributes": [],
       "definition": "pub open spec fn spec_align_mask(bits: u8) -> u64 { if bits == 0u8 || bits >= 64u8 { 0u64 } else { (1u64 << (bits as u64)).wrapping_sub(1u64) } }",
       "sha256": "d6b45901e195c105d23a739997a018480ed2764761e42d49e116741c46726f1f",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_bv_exprs_wf": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bv_exprs_wf(num_vars: int, exprs: Seq<BvCongExpr>) -> bool { forall|i: int| #![trigger exprs[i]] 0 <= i < exprs.len() ==> match exprs[i] { BvCongExpr::Var { var_idx } => (var_idx as int) < num_vars, BvCongExpr::Const { value: _ } => true, BvCongExpr::BitNot { arg } => (arg as int) < i, BvCongExpr::BitAnd { lhs, rhs } | BvCongExpr::BitOr { lhs, rhs } | BvCongExpr::BitXor { lhs, rhs } | BvCongExpr::AddWrap { lhs, rhs } => (lhs as int) < i && (rhs as int) < i, BvCongExpr::ShlConst { arg, shift } | BvCongExpr::ShrConst { arg, shift } => (arg as int) < i && shift < 64u8, } }",
+      "sha256": "4d564c2039da137f2d471bf84c696699032d06a3add5b5184f4caa7c098798ac",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_bv_hyps_hold": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bv_hyps_hold(num_vars: int, hyps: Seq<BvCongHyp>, env: Seq<u64>) -> bool { env.len() == num_vars && forall|h: int| #![trigger hyps[h]] 0 <= h < hyps.len() ==> (hyps[h].var_idx as int) < env.len() && spec_bv_satisfies_mask(env[hyps[h].var_idx as int], hyps[h].fact) }",
+      "sha256": "7db145def1a1899bf694425626f8bf9641c02faed0137ba01313fe371291b22d",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_bv_low_bits_mask": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bv_low_bits_mask(bits: u8) -> u64 { if bits == 0u8 { 0u64 } else if bits >= 64u8 { u64::MAX } else { (1u64 << (bits as u64)).wrapping_sub(1u64) } }",
+      "sha256": "f3f4108a5d30ec589ed5d7c6595745cefcf66ca3e3d0a9a9b0773f0bd54f60d8",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_bv_mask_fact_wf": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bv_mask_fact_wf(f: BvMaskFact) -> bool { (f.val & !f.mask) == 0u64 }",
+      "sha256": "f5cc6c6bd376511a1a518a6ec3be198ee0b4a1c0081579ca80fa2526b87342a8",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_bv_mask_implies": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bv_mask_implies(strong: BvMaskFact, weak: BvMaskFact) -> bool { (weak.mask & strong.mask) == weak.mask && (strong.val & weak.mask) == weak.val }",
+      "sha256": "6c8f358af140aad034b5f12a274e1e6763722d43473d262190fc0ca8a9d15a3e",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_bv_satisfies_mask": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_bv_satisfies_mask(v: u64, f: BvMaskFact) -> bool { (v & f.mask) == f.val }",
+      "sha256": "7da504b1b15836bace8ca2bfb362c602964ed902ac3c4ca1a936590ab4c75692",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
     "lib::vc_cert_checker_core::spec_cc_bin_is_comm": {
@@ -15978,6 +16072,12 @@
       "attributes": [],
       "definition": "pub open spec fn spec_cc_terms_wf(num_vars: int, terms: Seq<CcTerm>) -> bool { forall|i: int| #![trigger terms[i]] 0 <= i < terms.len() ==> match terms[i] { CcTerm::Var { var_idx } => (var_idx as int) < num_vars, CcTerm::Const { value: _ } => true, CcTerm::Unary { op: _, arg } => (arg as int) < i, CcTerm::Binary { op: _, lhs, rhs } => (lhs as int) < i && (rhs as int) < i, } }",
       "sha256": "717b81997b0df13f964aa147c83b642a331eb673095db0f64e9f4be33224bf74",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_eval_bv_expr": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_eval_bv_expr(exprs: Seq<BvCongExpr>, env: Seq<u64>, eid: int) -> u64 decreases eid, { if eid < 0 || eid >= exprs.len() { 0u64 } else { match exprs[eid] { BvCongExpr::Var { var_idx } => { if (var_idx as int) < env.len() { env[var_idx as int] } else { 0u64 } }, BvCongExpr::Const { value } => value, BvCongExpr::BitNot { arg } => { if (arg as int) < eid { !spec_eval_bv_expr(exprs, env, arg as int) } else { 0u64 } }, BvCongExpr::BitAnd { lhs, rhs } => { if (lhs as int) < eid && (rhs as int) < eid { spec_eval_bv_expr(exprs, env, lhs as int) & spec_eval_bv_expr(exprs, env, rhs as int) } else { 0u64 } }, BvCongExpr::BitOr { lhs, rhs } => { if (lhs as int) < eid && (rhs as int) < eid { spec_eval_bv_expr(exprs, env, lhs as int) | spec_eval_bv_expr(exprs, env, rhs as int) } else { 0u64 } }, BvCongExpr::BitXor { lhs, rhs } => { if (lhs as int) < eid && (rhs as int) < eid { spec_eval_bv_expr(exprs, env, lhs as int) ^ spec_eval_bv_expr(exprs, env, rhs as int) } else { 0u64 } }, BvCongExpr::ShlConst { arg, shift } => { if (arg as int) < eid && shift < 64u8 { spec_eval_bv_expr(exprs, env, arg as int) << (shift as u64) } else { 0u64 } }, BvCongExpr::ShrConst { arg, shift } => { if (arg as int) < eid && shift < 64u8 { spec_eval_bv_expr(exprs, env, arg as int) >> (shift as u64) } else { 0u64 } }, BvCongExpr::AddWrap { lhs, rhs } => { if (lhs as int) < eid && (rhs as int) < eid { spec_eval_bv_expr(exprs, env, lhs as int) .wrapping_add(spec_eval_bv_expr(exprs, env, rhs as int)) } else { 0u64 } }, } } }",
+      "sha256": "02414abaae434e65af9a3befecea6c1d6334c7eeea973cb469f7818da4647784",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
     "lib::vc_cert_checker_core::spec_eval_cc_binary": {
@@ -16002,6 +16102,18 @@
       "attributes": [],
       "definition": "pub open spec fn spec_eval_hyp_row( hyp_coeffs: Seq<i64>, row: int, num_vars: int, env: Seq<u64>, ) -> int { spec_eval_lin_prefix(hyp_coeffs, row * num_vars, env, num_vars) }",
       "sha256": "d29b13bbaed6e918fcc63f1b8a5e55077c950c423704ed71865cfa9ba6a97d20",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_eval_int_prefix": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_eval_int_prefix( coeffs: Seq<i64>, offset: int, env: Seq<int>, len: int, ) -> int decreases len, { if len <= 0 { 0 } else { spec_eval_int_prefix(coeffs, offset, env, len - 1) + (coeffs[offset + len - 1] as int) * env[len - 1] } }",
+      "sha256": "5f5a6e0635347b100e4ea99c0fdcf728fe4922df4e4cfb6ebce49de8b7f6eb44",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_eval_int_row": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_eval_int_row( coeffs: Seq<i64>, row: int, num_vars: int, env: Seq<int>, ) -> int { spec_eval_int_prefix(coeffs, row * num_vars, env, num_vars) }",
+      "sha256": "c1b49efedbc45ac534ecfff96cdf085131a1ea144f216dcaaab2e1df5dfcb8e1",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
     "lib::vc_cert_checker_core::spec_eval_lin_prefix": {
@@ -16052,6 +16164,60 @@
       "sha256": "c542abaa6ac9f162df3f73a57fa6206b10fb48419a51f665b33be76cd125d3d3",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
+    "lib::vc_cert_checker_core::spec_lia_col_first": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_col_first( hyp_coeffs: Seq<i64>, mult: Seq<i64>, num_vars: int, env: Seq<int>, k_len: int, j_len: int, ) -> int decreases j_len, { if j_len <= 0 { 0 } else { spec_lia_col_first(hyp_coeffs, mult, num_vars, env, k_len, j_len - 1) + spec_lia_col_sum(hyp_coeffs, mult, num_vars, j_len - 1, k_len) * env[j_len - 1] } }",
+      "sha256": "68a540bf1f5233adea3ca85896a84a043f0d5926fb9dc2b7adb5d51c7af4af96",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_lia_col_sum": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_col_sum( hyp_coeffs: Seq<i64>, mult: Seq<i64>, num_vars: int, col: int, k_len: int, ) -> int decreases k_len, { if k_len <= 0 { 0 } else { spec_lia_col_sum(hyp_coeffs, mult, num_vars, col, k_len - 1) + (mult[k_len - 1] as int) * (hyp_coeffs[(k_len - 1) * num_vars + col] as int) } }",
+      "sha256": "e6ea9a396a56031e0b02bc7d9f99ac5f6200b0395b6000e01ccf83f13bc65991",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_lia_domain_ok": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_domain_ok(domain: LiaVarDomain, env: Seq<int>) -> bool { match domain { LiaVarDomain::NonNegativeU64 => forall|j: int| #![trigger env[j]] 0 <= j < env.len() ==> env[j] >= 0, LiaVarDomain::SignedI64 => true, } }",
+      "sha256": "8e876dcc1b385a4cda5e2862482da67f8f644061f396b2b3f7c43a6a2890f631",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_lia_goal_holds": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_goal_holds( goal_coeffs: Seq<i64>, goal_rhs: i128, env: Seq<int>, ) -> bool { env.len() == goal_coeffs.len() && spec_eval_int_prefix(goal_coeffs, 0, env, goal_coeffs.len() as int) <= (goal_rhs as int) }",
+      "sha256": "fd59516b258e06dcc92606da3661b891482855ca9c229ecc5ca3920a0ee058a3",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_lia_rhs_sum": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_rhs_sum( hyp_rhs: Seq<i128>, mult: Seq<i64>, k_len: int, ) -> int decreases k_len, { if k_len <= 0 { 0 } else { spec_lia_rhs_sum(hyp_rhs, mult, k_len - 1) + (mult[k_len - 1] as int) * (hyp_rhs[k_len - 1] as int) } }",
+      "sha256": "a63353bde7ea099d013385700d38c441d1810807bf3f71130d5ad008787547a0",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_lia_row_first": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_row_first( hyp_coeffs: Seq<i64>, mult: Seq<i64>, num_vars: int, env: Seq<int>, k_len: int, j_len: int, ) -> int decreases k_len, { if k_len <= 0 { 0 } else { spec_lia_row_first(hyp_coeffs, mult, num_vars, env, k_len - 1, j_len) + (mult[k_len - 1] as int) * spec_eval_int_prefix(hyp_coeffs, (k_len - 1) * num_vars, env, j_len) } }",
+      "sha256": "69638d8020478ee95872c466a52e9ceae1aad1b03c9859b40130ceb9e8504339",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_lia_sys_holds": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_lia_sys_holds( num_vars: int, coeffs: Seq<i64>, rhs: Seq<i128>, env: Seq<int>, ) -> bool { env.len() == num_vars && coeffs.len() == rhs.len() * num_vars && forall|k: int| #![trigger rhs[k]] 0 <= k < rhs.len() ==> spec_eval_int_row(coeffs, k, num_vars, env) <= (rhs[k] as int) }",
+      "sha256": "5c63ad572e741236b292d56cd220dce713f48f97219b51d3fc4eedb3968d68f3",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_loop_reaches_exit": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_loop_reaches_exit( num_vars: int, domain: LiaVarDomain, guard_coeffs: Seq<i64>, guard_rhs: Seq<i128>, not_guard_coeffs: Seq<i64>, not_guard_rhs: Seq<i128>, step_coeffs: Seq<i64>, step_rhs: Seq<i128>, s0: Seq<int>, s_final: Seq<int>, steps: nat, ) -> bool decreases steps, { if steps == 0 { s_final == s0 && spec_lia_sys_holds(num_vars, not_guard_coeffs, not_guard_rhs, s0) } else { exists|s1: Seq<int>| s1.len() == num_vars && spec_lia_domain_ok(domain, s1) && spec_lia_sys_holds(num_vars, guard_coeffs, guard_rhs, s0) && spec_lia_sys_holds(2 * num_vars, step_coeffs, step_rhs, s0 + s1) && spec_loop_reaches_exit( num_vars, domain, guard_coeffs, guard_rhs, not_guard_coeffs, not_guard_rhs, step_coeffs, step_rhs, s1, s_final, (steps - 1) as nat, ) } }",
+      "sha256": "8702b500e017cf40cbf27d61930ac15d423864f5dd77d46fb80df77be40c484a",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_loop_variant_val": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_loop_variant_val( variant_coeffs: Seq<i64>, variant_const: i128, env: Seq<int>, ) -> int { spec_eval_int_prefix(variant_coeffs, 0, env, variant_coeffs.len() as int) + (variant_const as int) }",
+      "sha256": "b3838e4f562fa813cf70cd5fe7f591989da21b5ad8f3badebd9c13fa5396ed99",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
     "lib::vc_cert_checker_core::spec_range_exprs_wf": {
       "attributes": [],
       "definition": "pub open spec fn spec_range_exprs_wf(num_vars: int, exprs: Seq<RangeExpr>) -> bool { forall|i: int| #![trigger exprs[i]] 0 <= i < exprs.len() ==> match exprs[i] { RangeExpr::Var { var_idx } => (var_idx as int) < num_vars, RangeExpr::Const { value: _ } => true, RangeExpr::Add { lhs, rhs } | RangeExpr::Sub { lhs, rhs } | RangeExpr::BitAnd { lhs, rhs } | RangeExpr::BitOr { lhs, rhs } | RangeExpr::BitXor { lhs, rhs } => (lhs as int) < i && (rhs as int) < i, RangeExpr::ShrConst { arg, shift } | RangeExpr::ShlConst { arg, shift } => (arg as int) < i && shift < 64u8, } }",
@@ -16088,10 +16254,28 @@
       "sha256": "146d8ff9c118049b305e4f47899b3c657ba5a69d5090f13080d666567dbe33cf",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
+    "lib::vc_cert_checker_core::spec_slice_no_overflow": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_slice_no_overflow(w: SliceWindow) -> bool { (w.base as int) + (w.len as int) <= (u64::MAX as int) }",
+      "sha256": "b22e62eacf0390a9a82fe892f74ad4fb14ad08ce5e94c14f0bdaf732f6cd6373",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_slice_preserved": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_slice_preserved( mem0: spec_fn(u64) -> u8, mem1: spec_fn(u64) -> u8, f: SliceWindow, ) -> bool { forall|addr: u64| spec_addr_in_slice(addr, f) ==> mem1(addr) == mem0(addr) }",
+      "sha256": "2056b6aaa54577ec86bd0ed3568905280fe89cd55d669ba9b5e8a86feaaaaa28",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
     "lib::vc_cert_checker_core::spec_val_satisfies_range": {
       "attributes": [],
       "definition": "pub open spec fn spec_val_satisfies_range(v: u64, f: RangeFact) -> bool { f.lo <= v && v <= f.hi && (v & f.must_zero) == 0u64 && (v & f.must_one) == f.must_one }",
       "sha256": "7d985b8d5b71ab358cb84e982285bfd15b874c2b6a1a536a48879ebb038a1e07",
+      "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
+    },
+    "lib::vc_cert_checker_core::spec_writes_only_in_slice": {
+      "attributes": [],
+      "definition": "pub open spec fn spec_writes_only_in_slice( mem0: spec_fn(u64) -> u8, mem1: spec_fn(u64) -> u8, w: SliceWindow, ) -> bool { forall|addr: u64| !spec_addr_in_slice(addr, w) ==> mem1(addr) == mem0(addr) }",
+      "sha256": "6786ab102a150e71e1bd9240016fc5eec2830cf0460c2d00a5841361665e7743",
       "source": "crates/noble-pcc-elf-core/src/vc_cert_checker_core.rs"
     },
     "lib::wx_hotswap_core::spec_in_wx_slot_range": {

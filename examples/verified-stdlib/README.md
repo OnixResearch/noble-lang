@@ -27,6 +27,22 @@ clang -std=c11 -Wall -Wextra -Werror examples/verified-stdlib/test_stdlib.c \
   -Wl,-rpath,"$CARGO_TARGET_DIR/debug" -o "$CARGO_TARGET_DIR/test_stdlib"
 "$CARGO_TARGET_DIR/test_stdlib"
 
-# Python ctypes suite
-python3 examples/verified-stdlib/demo.py "$CARGO_TARGET_DIR/debug/libnoble_verify_abi.so"
+# Rust FFI example
+rustc --edition 2021 examples/verified-stdlib/rust_ffi_example.rs \
+  -L "$CARGO_TARGET_DIR/debug" -l noble_verify_abi \
+  -C link-arg="-Wl,-rpath,$CARGO_TARGET_DIR/debug" -o "$CARGO_TARGET_DIR/rust_ffi_example"
+"$CARGO_TARGET_DIR/rust_ffi_example"
+```
+
+## Python `ctypes` Drop-In Snippet
+
+```python
+import ctypes
+
+lib = ctypes.CDLL("./target/debug/libnoble_verify_abi.so")
+out = (ctypes.c_uint8 * 32)()
+rc = lib.noble_stdlib_blake3_256(b"noble", 5, out)
+assert rc == 0
+rc_json = lib.noble_stdlib_strict_json_validate(b'{"a":1,"a":2}', 13)
+assert rc_json != 0  # duplicate key rejected fail-closed by Verus strict_json_core
 ```

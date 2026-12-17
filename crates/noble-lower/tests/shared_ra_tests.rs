@@ -837,8 +837,8 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
         compiled_rv64
     );
     assert_eq!(
-        compiled_x86, 68,
-        "expected 68/68 leaf corpus kernels compiled by shared_ra x86-64 (100% parity with store_world_regalloc), got {compiled_x86}"
+        compiled_x86, 69,
+        "expected 69/69 leaf corpus kernels compiled by shared_ra x86-64 (100% parity with store_world_regalloc), got {compiled_x86}"
     );
     assert_eq!(locations_v2_valid, compiled_x86);
     assert!(

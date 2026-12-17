@@ -31,18 +31,12 @@ use noble_lower::zk_air_emit::{
 use noble_ssa::nssa_call_ir::CalleeRegistry;
 use noble_ssa::nssa_store_world_ir::{eval_store_world_ssa, parse_store_world_ssa};
 
-const PINNED_CLANG: &str =
-    "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
-
 fn resolve_clang_bin() -> String {
     if let Ok(p) = std::env::var("NOBLE_CLANG_BIN") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
-    }
-    if Path::new(PINNED_CLANG).exists() {
-        return PINNED_CLANG.to_string();
     }
     "clang".to_string()
 }
@@ -417,6 +411,7 @@ __attribute__((noinline))
 static void poison_stack(void) {{
     volatile uint64_t buf[64];
     for (size_t i = 0; i < 64; i++) buf[i] = 0xA5A5A5A5DEADBEEFULL;
+    (void)buf[0];
 }}
 
 static uint64_t rng = 0x517CC1B727220A95ULL;

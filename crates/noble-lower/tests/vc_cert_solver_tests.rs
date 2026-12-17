@@ -32,9 +32,6 @@ use noble_pcc_elf_core::vc_cert_checker_core::{
     VcProofCertKind,
 };
 
-const PINNED_LEAN_435_BIN: &str =
-    "/nix/store/kwvw84h9r7w0q40d3cm5xgfz0rpv7yzc-noble-lean-release-4.35.0/bin/lean";
-
 fn resolve_lean_bin() -> Option<std::path::PathBuf> {
     if let Ok(bin) = std::env::var("LEAN_BIN") {
         let p = std::path::PathBuf::from(bin);
@@ -47,10 +44,6 @@ fn resolve_lean_bin() -> Option<std::path::PathBuf> {
         if p.is_file() {
             return Some(p);
         }
-    }
-    let pinned = std::path::PathBuf::from(PINNED_LEAN_435_BIN);
-    if pinned.is_file() {
-        return Some(pinned);
     }
     if let Ok(path_var) = std::env::var("PATH") {
         for entry in std::env::split_paths(&path_var) {
