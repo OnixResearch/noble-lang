@@ -426,7 +426,7 @@ pub fn expected_lms_height_u32(height: LmsTreeHeight) -> Result<u32, SignerError
 /// tampering, and invalid SP 800-208 LMS/HSS signatures fail-closed.
 pub fn verify_ceremony_chain_core(
     root_pub: &CeremonyRootPublicKey,
-    expected_root_blake3: Option<&str>,
+    expected_root_blake3: &str,
     cert: &CeremonyDelegationCert,
     artifact_sig_and_bytes: Option<(&CeremonyArtifactSignature, &[u8])>,
 ) -> Result<VerifiedCeremonyChainCore, SignerError> {
@@ -472,16 +472,12 @@ pub fn verify_ceremony_chain_core(
             "root_pubkey JSON fields disagree with SP 800-208 wire bytes",
         ));
     }
-    if let Some(pin) = expected_root_blake3 {
-        if pin.trim() != computed_root_b3 {
-            return Err(SignerError::new(
-                E_CEREMONY_PIN_MISMATCH,
-                format!(
-                    "pinned root BLAKE3 `{}` disagrees with key `{computed_root_b3}`",
-                    pin.trim()
-                ),
-            ));
-        }
+    let pin = expected_root_blake3.trim();
+    if pin != computed_root_b3 {
+        return Err(SignerError::new(
+            E_CEREMONY_PIN_MISMATCH,
+            format!("pinned root BLAKE3 `{pin}` disagrees with key `{computed_root_b3}`"),
+        ));
     }
 
     let CeremonyDelegationCert {
@@ -907,7 +903,7 @@ mod tests {
         // 1. Valid H5xH5 chain verifies cleanly via noble_verify_core::pqc_lms
         let verified = verify_ceremony_chain_core(
             &root_pub,
-            Some(&root_b3),
+            &root_b3,
             &cert,
             Some((&art_sig, artifact)),
         )
@@ -918,14 +914,14 @@ mod tests {
         assert_eq!(verified.delegate_leaf_q(), Some(0));
 
         // 2. Wrong root pin MUST fail with E_CEREMONY_PIN_MISMATCH
-        let pin_err = verify_ceremony_chain_core(&root_pub, Some("deadbeef"), &cert, None)
+        let pin_err = verify_ceremony_chain_core(&root_pub, "deadbeef", &cert, None)
             .expect_err("wrong root pin MUST fail");
         assert_eq!(pin_err.code, E_CEREMONY_PIN_MISMATCH);
 
         // 3. Tampered artifact bytes MUST fail with E_CEREMONY_VERIFY_FAILED
         let art_err = verify_ceremony_chain_core(
             &root_pub,
-            Some(&root_b3),
+            &root_b3,
             &cert,
             Some((&art_sig, b"tampered-bytes")),
         )
@@ -935,7 +931,7 @@ mod tests {
         // 4. Classical algorithm label injection MUST fail with E_CEREMONY_CLASSICAL_KEY_FORBIDDEN
         let mut classical_root = root_pub;
         classical_root.algorithm = String::from("ed25519");
-        let classical_err = verify_ceremony_chain_core(&classical_root, None, &cert, None)
+        let classical_err = verify_ceremony_chain_core(&classical_root, &root_b3, &cert, None)
             .expect_err("classical root algorithm MUST fail");
         assert_eq!(classical_err.code, E_CEREMONY_CLASSICAL_KEY_FORBIDDEN);
     }

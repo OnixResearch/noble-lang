@@ -57,7 +57,7 @@ const LOCK_FILE: &str = "signer.lock";
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 const O_NOFOLLOW: i32 = 0x20000;
 #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const O_NOFOLLOW: i32 = 0x10000;
+const O_NOFOLLOW: i32 = 0o100_000;
 #[cfg(target_os = "macos")]
 const O_NOFOLLOW: i32 = 0x0100;
 

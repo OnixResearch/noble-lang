@@ -156,7 +156,7 @@ fn h10_by_h10_and_h10_by_h5_ceremony_init_delegate_sign_and_verify() {
     // 4. Verify full H10xH10 root -> delegate -> artifact chain via noble_pcc::pqc_lms
     let verified = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: root_pub_path.clone(),
-        expected_root_blake3: Some(init_report.root_pubkey.root_pubkey_blake3.clone()),
+        expected_root_blake3: init_report.root_pubkey.root_pubkey_blake3.clone(),
         delegation_path: del0_cert_path.clone(),
         artifact_sig_path: Some(art_sig_path.clone()),
         artifact_path: Some(artifact_path.clone()),
@@ -202,7 +202,7 @@ fn h10_by_h10_and_h10_by_h5_ceremony_init_delegate_sign_and_verify() {
 
     let verified_h5 = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: root_pub_path,
-        expected_root_blake3: Some(init_report.root_pubkey.root_pubkey_blake3),
+        expected_root_blake3: init_report.root_pubkey.root_pubkey_blake3,
         delegation_path: del1_cert_path,
         artifact_sig_path: Some(art1_sig_path),
         artifact_path: Some(artifact_path),
@@ -327,7 +327,7 @@ fn leaf_monotonicity_rollback_rejection_exhaustion_and_tamper_kills() {
     // 4a. Wrong pinned root BLAKE3 -> E_CEREMONY_PIN_MISMATCH
     let pin_err = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: root_pub_path.clone(),
-        expected_root_blake3: Some("ff".repeat(32)),
+        expected_root_blake3: "ff".repeat(32),
         delegation_path: del0_cert_path.clone(),
         artifact_sig_path: Some(art_sig_path.clone()),
         artifact_path: Some(artifact_path.clone()),
@@ -349,7 +349,7 @@ fn leaf_monotonicity_rollback_rejection_exhaustion_and_tamper_kills() {
     fs::write(&bad_root_path, serde_json::to_vec_pretty(&bad_root).unwrap()).unwrap();
     let root_tamper_err = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: bad_root_path,
-        expected_root_blake3: None,
+        expected_root_blake3: bad_root.root_pubkey_blake3.clone(),
         delegation_path: del0_cert_path.clone(),
         artifact_sig_path: Some(art_sig_path.clone()),
         artifact_path: Some(artifact_path.clone()),
@@ -367,7 +367,7 @@ fn leaf_monotonicity_rollback_rejection_exhaustion_and_tamper_kills() {
     fs::write(&bad_del_path, serde_json::to_vec_pretty(&bad_del).unwrap()).unwrap();
     let del_tamper_err = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: root_pub_path.clone(),
-        expected_root_blake3: Some(init.root_pubkey.root_pubkey_blake3.clone()),
+        expected_root_blake3: init.root_pubkey.root_pubkey_blake3.clone(),
         delegation_path: bad_del_path,
         artifact_sig_path: Some(art_sig_path.clone()),
         artifact_path: Some(artifact_path.clone()),
@@ -384,7 +384,7 @@ fn leaf_monotonicity_rollback_rejection_exhaustion_and_tamper_kills() {
     fs::write(&bad_sig_path, serde_json::to_vec_pretty(&bad_sig).unwrap()).unwrap();
     let sig_tamper_err = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: root_pub_path.clone(),
-        expected_root_blake3: Some(init.root_pubkey.root_pubkey_blake3.clone()),
+        expected_root_blake3: init.root_pubkey.root_pubkey_blake3.clone(),
         delegation_path: del0_cert_path.clone(),
         artifact_sig_path: Some(bad_sig_path),
         artifact_path: Some(artifact_path.clone()),
@@ -397,7 +397,7 @@ fn leaf_monotonicity_rollback_rejection_exhaustion_and_tamper_kills() {
     fs::write(&bad_art_path, b"noble release payload byte!").unwrap();
     let art_tamper_err = ceremony_verify(&CeremonyVerifyRequest {
         root_pubkey_path: root_pub_path,
-        expected_root_blake3: Some(init.root_pubkey.root_pubkey_blake3),
+        expected_root_blake3: init.root_pubkey.root_pubkey_blake3,
         delegation_path: del0_cert_path,
         artifact_sig_path: Some(art_sig_path),
         artifact_path: Some(bad_art_path),

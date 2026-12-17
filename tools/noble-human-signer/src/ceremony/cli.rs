@@ -205,7 +205,7 @@ pub fn parse_ceremony_verify(args: &[String]) -> Result<CeremonyVerifyRequest, S
 
     Ok(CeremonyVerifyRequest {
         root_pubkey_path: req_flag(root_pubkey_path, "--root-pubkey")?,
-        expected_root_blake3,
+        expected_root_blake3: req_flag(expected_root_blake3, "--expected-root-blake3")?,
         delegation_path: req_flag(delegation_path, "--delegation")?,
         artifact_sig_path,
         artifact_path,

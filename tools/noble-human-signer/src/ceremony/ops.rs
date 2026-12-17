@@ -87,7 +87,8 @@ pub struct CeremonySignArtifactRequest {
 #[derive(Clone, Debug)]
 pub struct CeremonyVerifyRequest {
     pub root_pubkey_path: PathBuf,
-    pub expected_root_blake3: Option<String>,
+    /// Required pinned root BLAKE3 (never optional; no self-signed chain can claim verified without it).
+    pub expected_root_blake3: String,
     pub delegation_path: PathBuf,
     pub artifact_sig_path: Option<PathBuf>,
     pub artifact_path: Option<PathBuf>,
@@ -493,13 +494,12 @@ pub fn ceremony_verify(req: &CeremonyVerifyRequest) -> Result<VerifiedCeremonyCh
             "root_pubkey JSON fields disagree with SP 800-208 wire bytes",
         ));
     }
-    if let Some(pin) = &req.expected_root_blake3 {
-        if pin.trim() != computed_root_b3 {
-            return Err(SignerError::new(
-                E_CEREMONY_PIN_MISMATCH,
-                format!("pinned root BLAKE3 `{}` disagrees with key `{computed_root_b3}`", pin.trim()),
-            ));
-        }
+    let pin = req.expected_root_blake3.trim();
+    if pin != computed_root_b3 {
+        return Err(SignerError::new(
+            E_CEREMONY_PIN_MISMATCH,
+            format!("pinned root BLAKE3 `{pin}` disagrees with key `{computed_root_b3}`"),
+        ));
     }
 
     let del_raw = fs::read_to_string(&req.delegation_path).map_err(|e| {
