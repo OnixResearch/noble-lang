@@ -46,6 +46,7 @@ pub mod unikernel_net;
 pub mod unikernel_os;
 pub mod unikernel_resp;
 pub mod vc_cert_solver;
+pub mod vcgen_synth;
 pub mod verify_elf;
 pub mod wasm_emit;
 pub mod x86_typed;
