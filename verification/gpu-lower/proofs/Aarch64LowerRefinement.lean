@@ -1519,46 +1519,86 @@ theorem a64_chacha20_quarter_round_sound_auth (auth : MemAuth) (init : A64AbiIni
   rw [hEq]
   exact hBase
 
-/-- Unified 5-kernel guard-page-safe `MemAuth` coverage theorem (`[P1-27a]`):
+/-- Unified 5-kernel guard-page-safe `MemAuth` coverage theorem (`[P1-27a]`, `[R2-P2-9]`):
     proves ALL 5 AArch64 lowered kernels execute cleanly under strict `PROT_NONE`-adjacent
     `MemAuth` bounds (0R/0W under `a64MemAuthDenyAll` for `a64_cap_attenuate`,
     `a64_mesh_delegate`, `a64_sip_subsumption`, and `a64_chacha20_quarter_round`;
     and strictly 1R/0W at `x1` for `a64_fnv1a_step_u64`), with exact `checkBytesNoMemB`
-    distinguishing memory-free vs 1-byte-load kernels. -/
+    distinguishing memory-free vs 1-byte-load kernels, preserving EVERY postcondition from
+    each per-function refinement theorem (halting, full register outputs `x0`..`x3`,
+    attenuation/delegation/subsumption invariants, exact step bounds, `post.mem = init.mem`,
+    and `a64CalleeSavedPreserved init post`). -/
 theorem a64_all_5_kernels_guard_page_safe_auth (init : A64AbiInit) (fuel : Nat)
     (hpre : a64AbiPrecond init) (hfuel : 33 ≤ fuel) :
     let auth1 : MemAuth := { canRead := fun a => a == init.regs regX1, canWrite := fun _ => false }
+    let a0 := BitVec.truncate 32 (init.regs regX0)
+    let b0 := BitVec.truncate 32 (init.regs regX1)
+    let c0 := BitVec.truncate 32 (init.regs regX2)
+    let d0 := BitVec.truncate 32 (init.regs regX3)
+    let (a', b', c', d') := chacha20QuarterRoundSpec a0 b0 c0 d0
     MemReadableRange auth1 (init.regs regX1) 1 ∧
     MemWritableRange auth1 (init.regs regX1) 0 ∧
     checkBytesNoMemB a64_fnv1a_step_u64_bytes = false ∧
-    (∃ post, execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_cap_attenuate_words) fuel init = some post ∧
-      post.halted = true ∧ post.regs regX0 = capAttenuateSpec (init.regs regX0) (init.regs regX1)) ∧
-    (∃ post, execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_mesh_delegate_words) fuel init = some post ∧
-      post.halted = true ∧ post.regs regX0 = meshDelegateSpec (init.regs regX0) (init.regs regX1) (init.regs regX2)) ∧
-    (∃ post, execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_sip_subsumption_words) fuel init = some post ∧
-      post.halted = true ∧ post.regs regX0 = sipSubsumptionSpec (init.regs regX0) (init.regs regX1)
-        (init.regs regX2) (init.regs regX3) (init.regs regX4) (init.regs regX5)) ∧
-    (∃ post, execA64AbiAuth auth1 a64_fnv1a_step_u64_bytes fuel init = some post ∧
-      post.halted = true ∧ post.regs regX0 = fnv1aStep64Spec (init.regs regX0) (init.mem (init.regs regX1))) ∧
-    (∃ post, execA64AbiAuth a64MemAuthDenyAll a64_chacha20_quarter_round_bytes fuel init = some post ∧
+    (∃ post,
+      execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_cap_attenuate_words) fuel init = some post ∧
       post.halted = true ∧
-      post.regs regX0 = BitVec.zeroExtend 64
-        (chacha20QuarterRoundSpec (BitVec.truncate 32 (init.regs regX0)) (BitVec.truncate 32 (init.regs regX1))
-          (BitVec.truncate 32 (init.regs regX2)) (BitVec.truncate 32 (init.regs regX3))).1) := by
-  intro auth1
+      post.regs regX0 = capAttenuateSpec (init.regs regX0) (init.regs regX1) ∧
+      (post.regs regX0 &&& ~~~(init.regs regX0)) = 0#64 ∧
+      (post.regs regX0 &&& ~~~0x1f#64) = 0#64 ∧
+      post.steps = 3 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post) ∧
+    (∃ post,
+      execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_mesh_delegate_words) fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = meshDelegateSpec (init.regs regX0) (init.regs regX1) (init.regs regX2) ∧
+      (((init.regs regX0 &&& meshCapDelegateBit) ≠ 0#64 ∧ (init.regs regX2).toNat < 8) →
+        (post.regs regX0 &&& ~~~(init.regs regX0)) = 0#64 ∧
+        (post.regs regX0 &&& ~~~(init.regs regX1)) = 0#64 ∧
+        (init.regs regX2).toNat + 1 ≤ 8) ∧
+      post.steps ≤ 6 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post) ∧
+    (∃ post,
+      execA64AbiAuth a64MemAuthDenyAll (wordsToLeBytes a64_lowered_sip_subsumption_words) fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = sipSubsumptionSpec (init.regs regX0) (init.regs regX1)
+        (init.regs regX2) (init.regs regX3) (init.regs regX4) (init.regs regX5) ∧
+      (post.regs regX0 = 0#64 ↔
+        sipSubsumes (init.regs regX0) (init.regs regX1) (init.regs regX2)
+          (init.regs regX3) (init.regs regX4) (init.regs regX5)) ∧
+      post.steps ≤ 9 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post) ∧
+    (∃ post,
+      execA64AbiAuth auth1 a64_fnv1a_step_u64_bytes fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = fnv1aStep64Spec (init.regs regX0) (init.mem (init.regs regX1)) ∧
+      post.steps = 14 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post) ∧
+    (∃ post,
+      execA64AbiAuth a64MemAuthDenyAll a64_chacha20_quarter_round_bytes fuel init = some post ∧
+      post.halted = true ∧
+      post.regs regX0 = BitVec.zeroExtend 64 a' ∧
+      post.regs regX1 = BitVec.zeroExtend 64 b' ∧
+      post.regs regX2 = BitVec.zeroExtend 64 c' ∧
+      post.regs regX3 = BitVec.zeroExtend 64 d' ∧
+      post.steps = 33 ∧
+      post.mem = init.mem ∧
+      a64CalleeSavedPreserved init post) := by
+  intro auth1 a0 b0 c0 d0
   have hread1 : MemReadableRange auth1 (init.regs regX1) 1 := by
     intro k hk
     have hk0 : k = 0 := by omega
     subst hk0
     simp [auth1, BitVec.add_zero]
-  obtain ⟨_, _, p1, h1e, h1h, h1r, _⟩ := a64_cap_attenuate_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
-  obtain ⟨_, _, p2, h2e, h2h, h2r, _⟩ := a64_mesh_delegate_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
-  obtain ⟨_, _, p3, h3e, h3h, h3r, _⟩ := a64_sip_subsumption_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
-  obtain ⟨p4, h4e, h4h, h4r, _⟩ := a64_fnv1a_step_u64_sound_auth auth1 init fuel hpre hread1 (by omega)
-  obtain ⟨_, _, p5, h5e, h5h, h5r, _⟩ := a64_chacha20_quarter_round_sound_auth a64MemAuthDenyAll init fuel hpre hfuel
-  exact ⟨hread1, memWritableRange_zero auth1 _, rfl,
-    ⟨p1, h1e, h1h, h1r⟩, ⟨p2, h2e, h2h, h2r⟩, ⟨p3, h3e, h3h, h3r⟩,
-    ⟨p4, h4e, h4h, h4r⟩, ⟨p5, h5e, h5h, h5r⟩⟩
+  have ⟨_, _, h1⟩ := a64_cap_attenuate_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
+  have ⟨_, _, h2⟩ := a64_mesh_delegate_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
+  have ⟨_, _, h3⟩ := a64_sip_subsumption_sound_auth a64MemAuthDenyAll init fuel hpre (by omega)
+  have h4 := a64_fnv1a_step_u64_sound_auth auth1 init fuel hpre hread1 (by omega)
+  have ⟨_, _, h5⟩ := a64_chacha20_quarter_round_sound_auth a64MemAuthDenyAll init fuel hpre hfuel
+  exact ⟨hread1, memWritableRange_zero auth1 _, rfl, h1, h2, h3, h4, h5⟩
 
 end Aarch64LowerRefinement
 

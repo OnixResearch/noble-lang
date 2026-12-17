@@ -2151,55 +2151,90 @@ def decodeNstoX86ProgAux : Nat → List UInt8 → Option (List NstoX86Inst)
 def decodeNstoX86Prog (bs : List UInt8) : Option (List NstoX86Inst) :=
   decodeNstoX86ProgAux bs.length bs
 
+/-- Explicit System V AMD64 register state for decoded `NSTO` v1 x86-64 body execution
+    (arbitrary non-default `rax0` and callee-saved registers — NEVER a `rax := 0` stub!). -/
+structure NstoX86State where
+  rdi : UInt64
+  rsi : UInt64
+  rax : UInt64
+  rbx : UInt64
+  rbp : UInt64
+  r12 : UInt64
+  r13 : UInt64
+  r14 : UInt64
+  r15 : UInt64
+  rsp : UInt64
+  deriving DecidableEq, Repr
+
+/-- System V AMD64 callee-saved register + stack-pointer preservation predicate. -/
+def x86CalleeSavedPreserved (init post : NstoX86State) : Prop :=
+  post.rbx = init.rbx ∧
+  post.rbp = init.rbp ∧
+  post.r12 = init.r12 ∧
+  post.r13 = init.r13 ∧
+  post.r14 = init.r14 ∧
+  post.r15 = init.r15 ∧
+  post.rsp = init.rsp
+
 /-- Concrete register-level execution of a decoded x86-64 `NstoX86Inst` body under System V AMD64
-    (`rdi = a0`, `rsi = a1`, return value in `rax`). Returns `none` if execution falls off the
-    end without executing `ret`. -/
-def execNstoX86ProgAux : List NstoX86Inst → UInt64 → UInt64 → UInt64 → Option UInt64
-  | [], _, _, _ => none
-  | .ret :: _, _, _, rax => some rax
-  | .nop :: rest, rdi, rsi, rax => execNstoX86ProgAux rest rdi rsi rax
-  | .movRaxRdi :: rest, rdi, rsi, _ => execNstoX86ProgAux rest rdi rsi rdi
-  | .movRaxRsi :: rest, rdi, rsi, _ => execNstoX86ProgAux rest rdi rsi rsi
-  | .addRaxRsi :: rest, rdi, rsi, rax => execNstoX86ProgAux rest rdi rsi (rax + rsi)
-  | .xorRaxRsi :: rest, rdi, rsi, rax => execNstoX86ProgAux rest rdi rsi (rax ^^^ rsi)
-  | .xorRaxRdi :: rest, rdi, rsi, rax => execNstoX86ProgAux rest rdi rsi (rax ^^^ rdi)
-  | .leaRaxRdiRsi :: rest, rdi, rsi, _ => execNstoX86ProgAux rest rdi rsi (rdi + rsi)
+    starting from arbitrary `st : NstoX86State` (arbitrary `st.rax` and callee-saved registers!).
+    Returns `none` if execution falls off the end without executing `ret`. -/
+def execNstoX86Prog : List NstoX86Inst → NstoX86State → Option NstoX86State
+  | [], _ => none
+  | .ret :: _, st => some st
+  | .nop :: rest, st => execNstoX86Prog rest st
+  | .movRaxRdi :: rest, st => execNstoX86Prog rest { st with rax := st.rdi }
+  | .movRaxRsi :: rest, st => execNstoX86Prog rest { st with rax := st.rsi }
+  | .addRaxRsi :: rest, st => execNstoX86Prog rest { st with rax := st.rax + st.rsi }
+  | .xorRaxRsi :: rest, st => execNstoX86Prog rest { st with rax := st.rax ^^^ st.rsi }
+  | .xorRaxRdi :: rest, st => execNstoX86Prog rest { st with rax := st.rax ^^^ st.rdi }
+  | .leaRaxRdiRsi :: rest, st => execNstoX86Prog rest { st with rax := st.rdi + st.rsi }
 
-def execNstoX86Prog (prog : List NstoX86Inst) (a0 a1 : UInt64) : Option UInt64 :=
-  execNstoX86ProgAux prog a0 a1 0
-
-/-- **Concrete Decoded-Body Validity Predicate (`NstoDecodedBodyValid`, `[P2-26b]`):**
+/-- **Concrete Decoded-Body Validity Predicate (`NstoDecodedBodyValid`, `[P2-26b]`, `[R2-P1-9]`):**
     Bridges an `NSTO` v1 entry's abstract `bodyExec` directly to real byte-level decoded
     instruction execution of `nstoBodySlice dep.codeBytes entry.bodyOffset entry.bodyLen`:
     - On `.x86_64`: `bodyBytes` decodes via `decodeNstoX86Prog` to real x86-64 instructions
-      (NEVER `0xCC` traps!) whose execution `execNstoX86Prog` matches `entry.bodyExec.run` on
-      ALL `(a0, a1, heapMem, stackMem0)`.
-    - On `.aarch64`: `bodyBytes` executes via `Aarch64PureSem.execA64Abi` (decoding every 32-bit
-      ARM64 word via `fetchDecodeA64`, rejecting `BRK #0` traps!) to a halted `A64State` whose
-      `x0` return register and memory match `entry.bodyExec.run` on ALL `(a0, a1, heapMem, stackMem0)`! -/
+      (NEVER `0xCC` traps!) whose execution `execNstoX86Prog` from **ANY arbitrary initial
+      `NstoX86State`** (arbitrary `rax0`, arbitrary callee-saved regs `rbx..r15`, `rsp`)
+      matches `entry.bodyExec.run` on ALL `(a0, a1, heapMem, stackMem0)` AND preserves all
+      System V callee-saved registers (`x86CalleeSavedPreserved init post`)!
+    - On `.aarch64`: `bodyBytes` executes via permission-checked **`Aarch64PureSem.execA64AbiAuth`**
+      (enforcing `MemAuth` authority isolation on every memory access!) to a halted `A64State`
+      whose `x0` return register and memory match `entry.bodyExec.run` on ALL
+      `(a0, a1, heapMem, stackMem0)` AND preserves ALL AAPCS64 callee-saved registers
+      (`Aarch64PureSem.a64CalleeSavedPreserved init post`)! -/
 def NstoDecodedBodyValid (dep : NstoArtifact) (entry : NstoEntry) : Prop :=
   let bodyBytes := nstoBodySlice dep.codeBytes entry.bodyOffset entry.bodyLen
   match dep.isa with
   | .x86_64 =>
     ∃ prog : List NstoX86Inst,
       decodeNstoX86Prog bodyBytes = some prog ∧
-      ∀ (a0 a1 : UInt64) (heapMem stackMem0 : NstoMem),
+      ∀ (a0 a1 : UInt64) (heapMem stackMem0 : NstoMem) (init : NstoX86State),
+        init.rdi = a0 →
+        init.rsi = a1 →
         let r := entry.bodyExec.run a0 a1 heapMem stackMem0
-        execNstoX86Prog prog a0 a1 = some r.1 ∧ r.2.1 = heapMem
+        ∃ post : NstoX86State,
+          execNstoX86Prog prog init = some post ∧
+          post.rax = r.1 ∧
+          x86CalleeSavedPreserved init post ∧
+          r.2.1 = heapMem
   | .aarch64 =>
     0 < bodyBytes.length ∧ bodyBytes.length % 4 = 0 ∧
     ∃ fuel : Nat,
-      ∀ (a0 a1 : UInt64) (heapMem stackMem0 : NstoMem)
+      ∀ (auth : Aarch64PureSem.MemAuth)
+        (a0 a1 : UInt64) (heapMem stackMem0 : NstoMem)
         (init : Aarch64PureSem.A64AbiInit),
         Aarch64PureSem.a64AbiPrecond init →
+        Aarch64PureSem.MemReadableRange auth (init.regs Aarch64PureSem.regX1) 1 →
         init.regs Aarch64PureSem.regX0 = a0.toBitVec →
         init.regs Aarch64PureSem.regX1 = a1.toBitVec →
         (∀ addr : BitVec 64, init.mem addr = heapMem addr.toNat) →
         ∃ post : Aarch64PureSem.A64State,
-          Aarch64PureSem.execA64Abi bodyBytes fuel init = some post ∧
+          Aarch64PureSem.execA64AbiAuth auth bodyBytes fuel init = some post ∧
           post.halted = true ∧
           post.regs Aarch64PureSem.regX0 = (entry.bodyExec.run a0 a1 heapMem stackMem0).1.toBitVec ∧
-          post.mem = init.mem
+          post.mem = init.mem ∧
+          Aarch64PureSem.a64CalleeSavedPreserved init post
 
 /-- Concrete observable result of trampoline dispatch + real byte-decoded body execution. -/
 structure StoreLinkedDecodedCallResult where
@@ -2209,14 +2244,16 @@ structure StoreLinkedDecodedCallResult where
   retVal          : UInt64
   deriving DecidableEq, Repr
 
-/-- **Real Byte-Decoded x86-64 Store-Linked Call (`execStoreLinkedDecodedX86Call`, `[P2-26b]`):**
+/-- **Real Byte-Decoded x86-64 Store-Linked Call (`execStoreLinkedDecodedX86Call`, `[P2-26b]`, `[R2-P1-9]`):**
     Dispatches through the 8-byte `0xE9 rel32` W^X trampoline at `slotIdx * 8`, extracts the
     resolved body bytes `[targetOff, targetOff + bodyLen)`, decodes them with `decodeNstoX86Prog`,
-    and executes the decoded x86-64 instructions directly (NEVER consulting `entry.bodyExec`!). -/
+    and executes the decoded x86-64 instructions directly from arbitrary `init : NstoX86State`
+    (with `rdi/rsi` bound to `caller.prepArgs in0 in1`, NEVER hardcoding `rax := 0`!). -/
 def execStoreLinkedDecodedX86Call
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
-    (in0 in1 : UInt64) : Option StoreLinkedDecodedCallResult :=
+    (in0 in1 : UInt64)
+    (init : NstoX86State) : Option (StoreLinkedDecodedCallResult × NstoX86State) :=
   match tbl.deps[caller.callSite.depIdx]? with
   | none => none
   | some dep =>
@@ -2236,24 +2273,26 @@ def execStoreLinkedDecodedX86Call
             | none => none
             | some prog =>
               let args := caller.prepArgs in0 in1
-              match execNstoX86Prog prog args.1 args.2 with
+              let st0 : NstoX86State := { init with rdi := args.1, rsi := args.2 }
+              match execNstoX86Prog prog st0 with
               | none => none
-              | some rawRet =>
-                some {
+              | some post =>
+                some ({
                   trampolineVa    := trampVa
                   resolvedBodyOff := targetOff
                   resolvedBodyVa  := dep.baseAddr + targetOff
-                  retVal          := caller.postRet rawRet
-                }
+                  retVal          := caller.postRet post.rax
+                }, post)
           else none
     else none
 
-/-- **Real Byte-Decoded AArch64 Store-Linked Call (`execStoreLinkedDecodedA64Call`, `[P2-26b]`):**
+/-- **Real Byte-Decoded AArch64 Store-Linked Call (`execStoreLinkedDecodedA64Call`, `[P2-26b]`, `[R2-P1-9]`):**
     Dispatches through the 8-byte `B imm26; BRK #0` W^X trampoline at `slotIdx * 8`, extracts
     the resolved body bytes `[targetOff, targetOff + bodyLen)`, and executes them directly via
-    `Aarch64PureSem.execA64Abi` (decoding every 32-bit ARM64 instruction word via `fetchDecodeA64`,
-    NEVER consulting `entry.bodyExec`!). -/
+    permission-checked **`Aarch64PureSem.execA64AbiAuth auth`** (enforcing `MemAuth` memory
+    authority isolation on every load/store, NEVER consulting `entry.bodyExec`!). -/
 def execStoreLinkedDecodedA64Call
+    (auth : Aarch64PureSem.MemAuth)
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
     (fuel : Nat)
@@ -2273,7 +2312,7 @@ def execStoreLinkedDecodedA64Call
         | some entry =>
           if targetOff == entry.bodyOffset && targetOff + entry.bodyLen ≤ dep.codeLen then
             let bodyBytes := nstoBodySlice dep.codeBytes targetOff entry.bodyLen
-            match Aarch64PureSem.execA64Abi bodyBytes fuel init with
+            match Aarch64PureSem.execA64AbiAuth auth bodyBytes fuel init with
             | none => none
             | some post =>
               if post.halted then
@@ -2288,10 +2327,12 @@ def execStoreLinkedDecodedA64Call
           else none
     else none
 
-/-- **Bridge Theorem 9a (`storeld_decoded_x86_call_agrees`, `[P2-26b]`):**
+/-- **Bridge Theorem 9a (`storeld_decoded_x86_call_agrees`, `[P2-26b]`, `[R2-P1-9]`):**
     When the target x86-64 entry satisfies `NstoDecodedBodyValid`, real byte-decoded execution
-    `execStoreLinkedDecodedX86Call` agrees IDENTICALLY with `execStoreLinkedCall` on
-    `trampolineVa`, `resolvedBodyOff`, `resolvedBodyVa`, and `retVal`! -/
+    `execStoreLinkedDecodedX86Call` from ANY arbitrary `init : NstoX86State` (arbitrary `rax0`
+    and callee-saved regs) agrees IDENTICALLY with `execStoreLinkedCall` on `trampolineVa`,
+    `resolvedBodyOff`, `resolvedBodyVa`, and `retVal`, AND preserves all System V callee-saved
+    registers (`x86CalleeSavedPreserved init post`)! -/
 theorem storeld_decoded_x86_call_agrees
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
@@ -2302,10 +2343,11 @@ theorem storeld_decoded_x86_call_agrees
       let dep := tbl.deps[caller.callSite.depIdx]'hCompat.depInBounds
       let entry := dep.entries[caller.callSite.slotIdx]'hCompat.slotInBounds
       NstoDecodedBodyValid dep entry)
-    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
-    ∃ (res : StoreLinkedCallResult) (dres : StoreLinkedDecodedCallResult),
+    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) (init : NstoX86State) :
+    ∃ (res : StoreLinkedCallResult) (dres : StoreLinkedDecodedCallResult) (post : NstoX86State),
       execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 = some res ∧
-      execStoreLinkedDecodedX86Call caller tbl in0 in1 = some dres ∧
+      execStoreLinkedDecodedX86Call caller tbl in0 in1 init = some (dres, post) ∧
+      x86CalleeSavedPreserved init post ∧
       dres.trampolineVa = res.trampolineVa ∧
       dres.resolvedBodyOff = res.resolvedBodyOff ∧
       dres.resolvedBodyVa = res.resolvedBodyVa ∧
@@ -2336,7 +2378,9 @@ theorem storeld_decoded_x86_call_agrees
   rcases hDecBody with ⟨prog, hProgDec, hProgExec⟩
   obtain ⟨res, hExec, hTrampVa, hBodyOff, hBodyVa, _, _, hRetSpec, _, _, _, _, _⟩ :=
     storeld_base_offset_call_sound caller tbl hTbl hCompat in0 in1 heapMem stackMem0
-  have hArgs := hProgExec (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0
+  let st0 : NstoX86State := { init with rdi := (caller.prepArgs in0 in1).1, rsi := (caller.prepArgs in0 in1).2 }
+  obtain ⟨post, hExecPost, hPostRax, hCsPres, _⟩ :=
+    hProgExec (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0 st0 rfl rfl
   have hSpecRun := (hEntrySound (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0).1
   have hRetRunEq :
       (entry.bodyExec.run (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0).1 =
@@ -2356,21 +2400,25 @@ theorem storeld_decoded_x86_call_agrees
       trampolineVa    := dep.baseAddr + caller.callSite.slotIdx * nstoTrampolineStride
       resolvedBodyOff := entry.bodyOffset
       resolvedBodyVa  := dep.baseAddr + entry.bodyOffset
-      retVal          := caller.postRet (entry.bodyExec.run (caller.prepArgs in0 in1).1
-                            (caller.prepArgs in0 in1).2 heapMem stackMem0).1
-    }, hExec, ?_, hTrampVa.symm, hBodyOff.symm, hBodyVa.symm, ?_⟩
+      retVal          := caller.postRet post.rax
+    }, post, hExec, ?_, hCsPres, hTrampVa.symm, hBodyOff.symm, hBodyVa.symm, ?_⟩
   · unfold execStoreLinkedDecodedX86Call
     rw [hDepGet]
     simp only [hDepIsa, hIsa, beq_self_eq_true, Bool.and_self, ↓reduceIte,
-      hTrampX86, hEntryGet, hBodyEnd, decide_true, hProgDec, hArgs.1]
+      hTrampX86, hEntryGet, hBodyEnd, decide_true, hProgDec]
+    dsimp only [st0] at hExecPost
+    rw [hExecPost]
   · dsimp only
-    rw [hRetRunEq, hRetSpec]
+    rw [hPostRax, hRetRunEq, hRetSpec]
 
-/-- **Bridge Theorem 9b (`storeld_decoded_a64_call_agrees`, `[P2-26b]`):**
+/-- **Bridge Theorem 9b (`storeld_decoded_a64_call_agrees`, `[P2-26b]`, `[R2-P1-9]`):**
     When the target AArch64 entry satisfies `NstoDecodedBodyValid`, real byte-decoded execution
-    `execStoreLinkedDecodedA64Call` (via `Aarch64PureSem.execA64Abi`) agrees IDENTICALLY with
-    `execStoreLinkedCall` on `trampolineVa`, `resolvedBodyOff`, `resolvedBodyVa`, and `retVal`! -/
+    `execStoreLinkedDecodedA64Call auth` (via permission-checked `Aarch64PureSem.execA64AbiAuth`)
+    agrees IDENTICALLY with `execStoreLinkedCall` on `trampolineVa`, `resolvedBodyOff`,
+    `resolvedBodyVa`, and `retVal`, preserves `post.mem = init.mem`, AND preserves ALL AAPCS64
+    callee-saved registers (`Aarch64PureSem.a64CalleeSavedPreserved init post`)! -/
 theorem storeld_decoded_a64_call_agrees
+    (auth : Aarch64PureSem.MemAuth)
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
     (hTbl : ArtifactBaseTableValid tbl)
@@ -2383,15 +2431,17 @@ theorem storeld_decoded_a64_call_agrees
     (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem)
     (init : Aarch64PureSem.A64AbiInit)
     (hPre : Aarch64PureSem.a64AbiPrecond init)
+    (hRead : Aarch64PureSem.MemReadableRange auth (init.regs Aarch64PureSem.regX1) 1)
     (hX0 : init.regs Aarch64PureSem.regX0 = (caller.prepArgs in0 in1).1.toBitVec)
     (hX1 : init.regs Aarch64PureSem.regX1 = (caller.prepArgs in0 in1).2.toBitVec)
     (hMem : ∀ addr : BitVec 64, init.mem addr = heapMem addr.toNat) :
     ∃ (fuel : Nat) (res : StoreLinkedCallResult) (dres : StoreLinkedDecodedCallResult)
       (post : Aarch64PureSem.A64State),
       execStoreLinkedCall caller tbl in0 in1 heapMem stackMem0 = some res ∧
-      execStoreLinkedDecodedA64Call caller tbl fuel init = some (dres, post) ∧
+      execStoreLinkedDecodedA64Call auth caller tbl fuel init = some (dres, post) ∧
       post.halted = true ∧
       post.mem = init.mem ∧
+      Aarch64PureSem.a64CalleeSavedPreserved init post ∧
       dres.trampolineVa = res.trampolineVa ∧
       dres.resolvedBodyOff = res.resolvedBodyOff ∧
       dres.resolvedBodyVa = res.resolvedBodyVa ∧
@@ -2420,8 +2470,8 @@ theorem storeld_decoded_a64_call_agrees
   rw [hDepIsa] at hDecBody
   dsimp only at hDecBody
   rcases hDecBody with ⟨_, _, fuel, hA64Exec⟩
-  obtain ⟨post, hExecA64, hHalted, hPostX0, hPostMem⟩ :=
-    hA64Exec (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0 init hPre hX0 hX1 hMem
+  obtain ⟨post, hExecA64, hHalted, hPostX0, hPostMem, hCsPres⟩ :=
+    hA64Exec auth (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0 init hPre hRead hX0 hX1 hMem
   obtain ⟨res, hExec, hTrampVa, hBodyOff, hBodyVa, _, _, hRetSpec, _, _, _, _, _⟩ :=
     storeld_base_offset_call_sound caller tbl hTbl hCompat in0 in1 heapMem stackMem0
   have hSpecRun := (hEntrySound (caller.prepArgs in0 in1).1 (caller.prepArgs in0 in1).2 heapMem stackMem0).1
@@ -2448,7 +2498,7 @@ theorem storeld_decoded_a64_call_agrees
       resolvedBodyOff := entry.bodyOffset
       resolvedBodyVa  := dep.baseAddr + entry.bodyOffset
       retVal          := caller.postRet (UInt64.ofBitVec (post.regs Aarch64PureSem.regX0))
-    }, post, hExec, ?_, hHalted, hPostMem, hTrampVa.symm, hBodyOff.symm, hBodyVa.symm, ?_⟩
+    }, post, hExec, ?_, hHalted, hPostMem, hCsPres, hTrampVa.symm, hBodyOff.symm, hBodyVa.symm, ?_⟩
   · unfold execStoreLinkedDecodedA64Call
     rw [hDepGet]
     simp only [hDepIsa, hIsa, beq_self_eq_true, Bool.and_self, ↓reduceIte,
@@ -2456,11 +2506,11 @@ theorem storeld_decoded_a64_call_agrees
   · dsimp only
     rw [hU64Eq, hRetRunEq, hRetSpec]
 
-/-- **Hot-Swap Decoded-Body Preservation Theorem (`storeld_hotswap_preserves_decoded_x86_call`, `[P2-26b]`):**
+/-- **Hot-Swap Decoded-Body Preservation Theorem (`storeld_hotswap_preserves_decoded_x86_call`, `[P2-26b]`, `[R2-P1-9]`):**
     Atomically hot-swapping `base[depIdx]` from `depOld` to `depNew` (both satisfying
     `NstoDecodedBodyValid` on real x86-64 machine bytes, even with DIFFERENT machine bytes,
     shifted `bodyOffset`, and new `baseAddr`!) preserves `execStoreLinkedDecodedX86Call`
-    return values identically with ZERO caller rebuild! -/
+    return values identically AND preserves callee-saved registers from ANY arbitrary `init : NstoX86State`! -/
 theorem storeld_hotswap_preserves_decoded_x86_call
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
@@ -2487,31 +2537,34 @@ theorem storeld_hotswap_preserves_decoded_x86_call
         let dep' := tbl'.deps[caller.callSite.depIdx]'hCompat'.depInBounds
         let entry' := dep'.entries[caller.callSite.slotIdx]'hCompat'.slotInBounds
         NstoDecodedBodyValid dep' entry')
-    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
+    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) (init : NstoX86State) :
     let tbl' := hotSwapBaseTable tbl depIdx depNew
-    ∃ (dOld dNew : StoreLinkedDecodedCallResult),
-      execStoreLinkedDecodedX86Call caller tbl in0 in1 = some dOld ∧
-      execStoreLinkedDecodedX86Call caller tbl' in0 in1 = some dNew ∧
+    ∃ (dOld dNew : StoreLinkedDecodedCallResult) (pOld pNew : NstoX86State),
+      execStoreLinkedDecodedX86Call caller tbl in0 in1 init = some (dOld, pOld) ∧
+      execStoreLinkedDecodedX86Call caller tbl' in0 in1 init = some (dNew, pNew) ∧
+      x86CalleeSavedPreserved init pOld ∧
+      x86CalleeSavedPreserved init pNew ∧
       dNew.retVal = dOld.retVal := by
   intro tbl'
   have hSwap := storeld_hotswap_preserves_caller_soundness caller tbl depIdx depNew
     hTbl hCompat hk hNewValid hRetiringDisjoint hNewDisjoint hSubsume
   rcases hSwap with ⟨hTbl', hCompat', _, hExecSwap⟩
-  obtain ⟨resOld, dOld, hEO1, hDO, _, _, _, hRetDO⟩ :=
-    storeld_decoded_x86_call_agrees caller tbl hTbl hCompat hIsa hDecOld in0 in1 heapMem stackMem0
-  obtain ⟨resNew, dNew, hEN1, hDN, _, _, _, hRetDN⟩ :=
-    storeld_decoded_x86_call_agrees caller tbl' hTbl' hCompat' hIsa (hDecNew hCompat') in0 in1 heapMem stackMem0
+  obtain ⟨resOld, dOld, pOld, hEO1, hDO, hCsO, _, _, _, hRetDO⟩ :=
+    storeld_decoded_x86_call_agrees caller tbl hTbl hCompat hIsa hDecOld in0 in1 heapMem stackMem0 init
+  obtain ⟨resNew, dNew, pNew, hEN1, hDN, hCsN, _, _, _, hRetDN⟩ :=
+    storeld_decoded_x86_call_agrees caller tbl' hTbl' hCompat' hIsa (hDecNew hCompat') in0 in1 heapMem stackMem0 init
   obtain ⟨resOld2, resNew2, hEO2, hEN2, hRetSwap, _, _, _⟩ := hExecSwap in0 in1 heapMem stackMem0
   have hEqO : resOld = resOld2 := Option.some.inj (hEO1.symm.trans hEO2)
   have hEqN : resNew = resNew2 := Option.some.inj (hEN1.symm.trans hEN2)
-  refine ⟨dOld, dNew, hDO, hDN, ?_⟩
+  refine ⟨dOld, dNew, pOld, pNew, hDO, hDN, hCsO, hCsN, ?_⟩
   rw [hRetDN, hRetDO, hEqO, hEqN, hRetSwap]
 
-/-- **Hot-Swap Decoded-Body Preservation Theorem (`storeld_hotswap_preserves_decoded_a64_call`, `[P2-26b]`):**
+/-- **Hot-Swap Decoded-Body Preservation Theorem (`storeld_hotswap_preserves_decoded_a64_call`, `[P2-26b]`, `[R2-P1-9]`):**
     Atomically hot-swapping `base[depIdx]` from `depOld` to `depNew` (both satisfying
-    `NstoDecodedBodyValid` on real AArch64 machine bytes) preserves `execStoreLinkedDecodedA64Call`
-    return values identically with ZERO caller rebuild! -/
+    `NstoDecodedBodyValid` on real AArch64 machine bytes under `execA64AbiAuth auth`) preserves
+    return values identically AND preserves ALL AAPCS64 callee-saved registers & memory authority! -/
 theorem storeld_hotswap_preserves_decoded_a64_call
+    (auth : Aarch64PureSem.MemAuth)
     (caller : StoreLinkedCaller)
     (tbl : ArtifactBaseTable)
     (depIdx : Nat)
@@ -2540,29 +2593,32 @@ theorem storeld_hotswap_preserves_decoded_a64_call
     (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem)
     (init : Aarch64PureSem.A64AbiInit)
     (hPre : Aarch64PureSem.a64AbiPrecond init)
+    (hRead : Aarch64PureSem.MemReadableRange auth (init.regs Aarch64PureSem.regX1) 1)
     (hX0 : init.regs Aarch64PureSem.regX0 = (caller.prepArgs in0 in1).1.toBitVec)
     (hX1 : init.regs Aarch64PureSem.regX1 = (caller.prepArgs in0 in1).2.toBitVec)
     (hMem : ∀ addr : BitVec 64, init.mem addr = heapMem addr.toNat) :
     let tbl' := hotSwapBaseTable tbl depIdx depNew
     ∃ (fOld fNew : Nat) (dOld dNew : StoreLinkedDecodedCallResult)
       (pOld pNew : Aarch64PureSem.A64State),
-      execStoreLinkedDecodedA64Call caller tbl fOld init = some (dOld, pOld) ∧
-      execStoreLinkedDecodedA64Call caller tbl' fNew init = some (dNew, pNew) ∧
+      execStoreLinkedDecodedA64Call auth caller tbl fOld init = some (dOld, pOld) ∧
+      execStoreLinkedDecodedA64Call auth caller tbl' fNew init = some (dNew, pNew) ∧
+      Aarch64PureSem.a64CalleeSavedPreserved init pOld ∧
+      Aarch64PureSem.a64CalleeSavedPreserved init pNew ∧
       dNew.retVal = dOld.retVal := by
   intro tbl'
   have hSwap := storeld_hotswap_preserves_caller_soundness caller tbl depIdx depNew
     hTbl hCompat hk hNewValid hRetiringDisjoint hNewDisjoint hSubsume
   rcases hSwap with ⟨hTbl', hCompat', _, hExecSwap⟩
-  obtain ⟨fOld, resOld, dOld, pOld, hEO1, hDO, _, _, _, _, _, hRetDO⟩ :=
-    storeld_decoded_a64_call_agrees caller tbl hTbl hCompat hIsa hDecOld in0 in1 heapMem stackMem0
-      init hPre hX0 hX1 hMem
-  obtain ⟨fNew, resNew, dNew, pNew, hEN1, hDN, _, _, _, _, _, hRetDN⟩ :=
-    storeld_decoded_a64_call_agrees caller tbl' hTbl' hCompat' hIsa (hDecNew hCompat') in0 in1 heapMem stackMem0
-      init hPre hX0 hX1 hMem
+  obtain ⟨fOld, resOld, dOld, pOld, hEO1, hDO, _, _, hCsO, _, _, _, hRetDO⟩ :=
+    storeld_decoded_a64_call_agrees auth caller tbl hTbl hCompat hIsa hDecOld in0 in1 heapMem stackMem0
+      init hPre hRead hX0 hX1 hMem
+  obtain ⟨fNew, resNew, dNew, pNew, hEN1, hDN, _, _, hCsN, _, _, _, hRetDN⟩ :=
+    storeld_decoded_a64_call_agrees auth caller tbl' hTbl' hCompat' hIsa (hDecNew hCompat') in0 in1 heapMem stackMem0
+      init hPre hRead hX0 hX1 hMem
   obtain ⟨resOld2, resNew2, hEO2, hEN2, hRetSwap, _, _, _⟩ := hExecSwap in0 in1 heapMem stackMem0
   have hEqO : resOld = resOld2 := Option.some.inj (hEO1.symm.trans hEO2)
   have hEqN : resNew = resNew2 := Option.some.inj (hEN1.symm.trans hEN2)
-  refine ⟨fOld, fNew, dOld, dNew, pOld, pNew, hDO, hDN, ?_⟩
+  refine ⟨fOld, fNew, dOld, dNew, pOld, pNew, hDO, hDN, hCsO, hCsN, ?_⟩
   rw [hRetDN, hRetDO, hEqO, hEqN, hRetSwap]
 
 /-! ### Concrete Non-Vacuous Real-Machine-Byte Witnesses (x86-64 & AArch64 FNV-1a) + Trap Negative Control -/
@@ -2769,7 +2825,9 @@ private theorem decodedDepX86V2_valid : NstoArtifactValid decodedDepX86V2 := by
 
 private theorem decodedDepX86V1_xor_body_valid :
     NstoDecodedBodyValid decodedDepX86V1 (decodedDepX86V1.entries[1]'(by decide)) := by
-  refine ⟨[.movRaxRdi, .xorRaxRsi, .ret], rfl, fun a0 a1 h s => ⟨rfl, rfl⟩⟩
+  refine ⟨[.movRaxRdi, .xorRaxRsi, .ret], rfl, fun a0 a1 h s init hrdi hrsi => ?_⟩
+  refine ⟨{ init with rax := init.rdi ^^^ init.rsi }, rfl, by rw [hrdi, hrsi]; rfl,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
 
 private theorem uint64_xor_comm (a b : UInt64) : (b ^^^ a) = (a ^^^ b) := by
   apply UInt64.eq_of_toBitVec_eq
@@ -2777,31 +2835,41 @@ private theorem uint64_xor_comm (a b : UInt64) : (b ^^^ a) = (a ^^^ b) := by
 
 private theorem decodedDepX86V2_xor_body_valid :
     NstoDecodedBodyValid decodedDepX86V2 (decodedDepX86V2.entries[1]'(by decide)) := by
-  refine ⟨[.movRaxRsi, .xorRaxRdi, .ret], rfl, fun a0 a1 h s => ?_⟩
-  exact ⟨congrArg some (uint64_xor_comm a0 a1), rfl⟩
+  refine ⟨[.movRaxRsi, .xorRaxRdi, .ret], rfl, fun a0 a1 h s init hrdi hrsi => ?_⟩
+  refine ⟨{ init with rax := init.rsi ^^^ init.rdi }, rfl, by rw [hrdi, hrsi]; exact uint64_xor_comm a0 a1,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
 
 private theorem decodedDepX86V1_add_body_valid :
     NstoDecodedBodyValid decodedDepX86V1 (decodedDepX86V1.entries[0]'(by decide)) := by
-  refine ⟨[.movRaxRdi, .addRaxRsi, .ret], rfl, fun a0 a1 h s => ⟨rfl, rfl⟩⟩
+  refine ⟨[.movRaxRdi, .addRaxRsi, .ret], rfl, fun a0 a1 h s init hrdi hrsi => ?_⟩
+  refine ⟨{ init with rax := init.rdi + init.rsi }, rfl, by rw [hrdi, hrsi]; rfl,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
 
 private theorem decodedDepX86V2_add_body_valid :
     NstoDecodedBodyValid decodedDepX86V2 (decodedDepX86V2.entries[0]'(by decide)) := by
-  refine ⟨[.leaRaxRdiRsi, .ret], rfl, fun a0 a1 h s => ⟨rfl, rfl⟩⟩
+  refine ⟨[.leaRaxRdiRsi, .ret], rfl, fun a0 a1 h s init hrdi hrsi => ?_⟩
+  refine ⟨{ init with rax := init.rdi + init.rsi }, rfl, by rw [hrdi, hrsi]; rfl,
+    ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩, rfl⟩
 
-/-- **Concrete End-to-End x86-64 Decoded-Body + Hot-Swap Witness (`witness_decoded_x86_hotswap_e2e`, `[P2-26b]`):**
+/-- **Concrete End-to-End x86-64 Decoded-Body + Hot-Swap Witness (`witness_decoded_x86_hotswap_e2e`, `[P2-26b]`, `[R2-P1-9]`):**
     Instantiates BOTH `storeld_decoded_x86_call_agrees` and `storeld_hotswap_preserves_decoded_x86_call`
     on REAL x86-64 machine bytes (`48 89 F8 48 31 F0 C3` -> hot-swapped to DIFFERENT bytes
-    `48 89 F0 48 31 F8 C3` at shifted offset `24 -> 28` and new base `0x110000 -> 0x310000`)! -/
+    `48 89 F0 48 31 F8 C3` at shifted offset `24 -> 28` and new base `0x110000 -> 0x310000`)
+    from **ARBITRARY `init : NstoX86State`** (arbitrary `rax0` and callee-saved registers!),
+    proving exact agreement AND System V callee-saved preservation! -/
 theorem witness_decoded_x86_hotswap_e2e
-    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) :
+    (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem) (init : NstoX86State) :
     let tbl' := hotSwapBaseTable decodedTableX86V1 0 decodedDepX86V2
     x86XorBodyV1 ≠ x86XorBodyV2 ∧
     NstoDecodedBodyValid decodedDepX86V1 (decodedDepX86V1.entries[0]'(by decide)) ∧
     NstoDecodedBodyValid decodedDepX86V2 (decodedDepX86V2.entries[0]'(by decide)) ∧
-    ∃ (resOld : StoreLinkedCallResult) (dOld dNew : StoreLinkedDecodedCallResult),
+    ∃ (resOld : StoreLinkedCallResult) (dOld dNew : StoreLinkedDecodedCallResult)
+      (pOld pNew : NstoX86State),
       execStoreLinkedCall witnessCaller decodedTableX86V1 in0 in1 heapMem stackMem0 = some resOld ∧
-      execStoreLinkedDecodedX86Call witnessCaller decodedTableX86V1 in0 in1 = some dOld ∧
-      execStoreLinkedDecodedX86Call witnessCaller tbl' in0 in1 = some dNew ∧
+      execStoreLinkedDecodedX86Call witnessCaller decodedTableX86V1 in0 in1 init = some (dOld, pOld) ∧
+      execStoreLinkedDecodedX86Call witnessCaller tbl' in0 in1 init = some (dNew, pNew) ∧
+      x86CalleeSavedPreserved init pOld ∧
+      x86CalleeSavedPreserved init pNew ∧
       dOld.resolvedBodyVa = 0x110018 ∧
       dNew.resolvedBodyVa = 0x31001C ∧
       dOld.retVal = (in0 ^^^ in1) ∧
@@ -2837,14 +2905,14 @@ theorem witness_decoded_x86_hotswap_e2e
     match j with
     | 0 => exact absurd rfl hne
     | _ + 1 => dsimp [decodedTableX86V1] at hj; omega
-  obtain ⟨resOld, dOld, hEO, hDO, _, _, hVaO, hRetO⟩ :=
+  obtain ⟨resOld, dOld, pOld, hEO, hDO, hCsO, _, _, hVaO, hRetO⟩ :=
     storeld_decoded_x86_call_agrees witnessCaller decodedTableX86V1 hTbl1 hCompat1 rfl
-      decodedDepX86V1_xor_body_valid in0 in1 heapMem stackMem0
-  obtain ⟨dOld2, dNew, hDO2, hDN, hSwapRet⟩ :=
+      decodedDepX86V1_xor_body_valid in0 in1 heapMem stackMem0 init
+  obtain ⟨dOld2, dNew, pOld2, pNew, hDO2, hDN, _, hCsN, hSwapRet⟩ :=
     storeld_hotswap_preserves_decoded_x86_call witnessCaller decodedTableX86V1 0 decodedDepX86V2
       hTbl1 hCompat1 rfl (by decide) decodedDepX86V2_valid hRetDisj hNewDisj hSub
-      decodedDepX86V1_xor_body_valid (fun _ => decodedDepX86V2_xor_body_valid) in0 in1 heapMem stackMem0
-  have hOldEq : dOld2 = dOld := Option.some.inj (hDO2.symm.trans hDO)
+      decodedDepX86V1_xor_body_valid (fun _ => decodedDepX86V2_xor_body_valid) in0 in1 heapMem stackMem0 init
+  have hOldEq : dOld2 = dOld := congrArg Prod.fst (Option.some.inj (hDO2.symm.trans hDO))
   rw [hOldEq] at hSwapRet
   have hSound := storeld_base_offset_call_sound witnessCaller decodedTableX86V1 hTbl1 hCompat1
     in0 in1 heapMem stackMem0
@@ -2854,10 +2922,10 @@ theorem witness_decoded_x86_hotswap_e2e
     hTbl1 (by decide) decodedDepX86V2_valid hNewDisj
   have hCompat2 := hotswap_preserves_caller_compat witnessCaller decodedTableX86V1 0 decodedDepX86V2
     hCompat1 (by decide) hSub
-  obtain ⟨resN, dNew2, hEN2, hDN2, _, _, hVaN, _⟩ :=
+  obtain ⟨resN, dNew2, pNew2, hEN2, hDN2, _, _, _, hVaN, _⟩ :=
     storeld_decoded_x86_call_agrees witnessCaller (hotSwapBaseTable decodedTableX86V1 0 decodedDepX86V2)
-      hTbl2 hCompat2 rfl decodedDepX86V2_xor_body_valid in0 in1 heapMem stackMem0
-  have hNewEq : dNew = dNew2 := Option.some.inj (hDN.symm.trans hDN2)
+      hTbl2 hCompat2 rfl decodedDepX86V2_xor_body_valid in0 in1 heapMem stackMem0 init
+  have hNewEq : dNew = dNew2 := congrArg Prod.fst (Option.some.inj (hDN.symm.trans hDN2))
   have hSoundN := storeld_base_offset_call_sound witnessCaller
     (hotSwapBaseTable decodedTableX86V1 0 decodedDepX86V2) hTbl2 hCompat2 in0 in1 heapMem stackMem0
   rcases hSoundN with ⟨resNS, hENS, _, _, hBodyNS, _, _, _, _, _, _, _, _⟩
@@ -2867,7 +2935,7 @@ theorem witness_decoded_x86_hotswap_e2e
   have hVaNVal : dNew.resolvedBodyVa = 0x31001C := by
     rw [hNewEq, hVaN, hResNEq, hBodyNS]; rfl
   refine ⟨by decide, decodedDepX86V1_add_body_valid, decodedDepX86V2_add_body_valid,
-    resOld, dOld, dNew, hEO, hDO, hDN, hVaOVal, hVaNVal, ?_, hSwapRet, hRetO⟩
+    resOld, dOld, dNew, pOld, pNew, hEO, hDO, hDN, hCsO, hCsN, hVaOVal, hVaNVal, ?_, hSwapRet, hRetO⟩
   rw [hRetO, hResEq, hRetS]; rfl
 
 /-- Real AArch64 FNV-1a specification wrapper matching `Aarch64LowerRefinement.fnv1aStep64Spec`. -/
@@ -3064,10 +3132,10 @@ private theorem decodedDepA64Fnv1aV1_body_valid :
     (nstoBodySlice decodedDepA64Fnv1aV1.codeBytes 8 56).length % 4 = 0 ∧ _
   rw [decodedDepA64Fnv1aV1_bodySlice, a64_fnv1a_bytes_len]
   refine ⟨by decide, by decide, 14, ?_⟩
-  intro a0 a1 h s init hPre hX0 hX1 hMem
-  obtain ⟨post, hExec, hHalt, hRetX0, _, hPostMem, _⟩ :=
-    Aarch64LowerRefinement.a64_fnv1a_step_u64_sound init 14 hPre (Nat.le_refl 14)
-  refine ⟨post, hExec, hHalt, ?_, hPostMem⟩
+  intro auth a0 a1 h s init hPre hRead hX0 hX1 hMem
+  obtain ⟨post, hExec, hHalt, hRetX0, _, hPostMem, hCsPres⟩ :=
+    Aarch64LowerRefinement.a64_fnv1a_step_u64_sound_auth auth init 14 hPre hRead (Nat.le_refl 14)
+  refine ⟨post, hExec, hHalt, ?_, hPostMem, hCsPres⟩
   rw [hRetX0, hX0, hX1, hMem a1.toBitVec]
   rfl
 
@@ -3078,20 +3146,22 @@ private theorem decodedDepA64Fnv1aV2_body_valid :
     (nstoBodySlice decodedDepA64Fnv1aV2.codeBytes 12 56).length % 4 = 0 ∧ _
   rw [decodedDepA64Fnv1aV2_bodySlice, a64_fnv1a_bytes_len]
   refine ⟨by decide, by decide, 14, ?_⟩
-  intro a0 a1 h s init hPre hX0 hX1 hMem
-  obtain ⟨post, hExec, hHalt, hRetX0, _, hPostMem, _⟩ :=
-    Aarch64LowerRefinement.a64_fnv1a_step_u64_sound init 14 hPre (Nat.le_refl 14)
-  refine ⟨post, hExec, hHalt, ?_, hPostMem⟩
+  intro auth a0 a1 h s init hPre hRead hX0 hX1 hMem
+  obtain ⟨post, hExec, hHalt, hRetX0, _, hPostMem, hCsPres⟩ :=
+    Aarch64LowerRefinement.a64_fnv1a_step_u64_sound_auth auth init 14 hPre hRead (Nat.le_refl 14)
+  refine ⟨post, hExec, hHalt, ?_, hPostMem, hCsPres⟩
   rw [hRetX0, hX0, hX1, hMem a1.toBitVec]
   rfl
 
 /-- **Concrete End-to-End AArch64 Real-FNV1a Decoded-Body + Hot-Swap Witness
-    (`witness_decoded_a64_fnv1a_hotswap_e2e`, `[P2-26b]`):**
+    (`witness_decoded_a64_fnv1a_hotswap_e2e`, `[P2-26b]`, `[R2-P1-9]`):**
     Dispatches through real AArch64 `B imm26; BRK #0` trampolines to the REAL 56-byte
-    `Aarch64LowerRefinement.a64_fnv1a_step_u64_bytes` kernel, executes it via
-    `Aarch64PureSem.execA64Abi`, proves exact agreement with `execStoreLinkedCall`, and
-    proves atomic hot-swap (`base 0x500000, bodyOff 8 -> base 0x600000, bodyOff 12`) preserves
-    decoded AArch64 execution identically! -/
+    `Aarch64LowerRefinement.a64_fnv1a_step_u64_bytes` kernel, executes it via permission-checked
+    **`Aarch64PureSem.execA64AbiAuth auth1`** (strict 1R/0W authority at `in1`, `PROT_NONE`
+    everywhere else!), proves exact agreement with `execStoreLinkedCall`, proves ALL AAPCS64
+    callee-saved registers are preserved (`a64CalleeSavedPreserved`), and proves atomic hot-swap
+    (`base 0x500000, bodyOff 8 -> base 0x600000, bodyOff 12`) preserves decoded AArch64 execution
+    identically! -/
 theorem witness_decoded_a64_fnv1a_hotswap_e2e
     (in0 in1 : UInt64) (heapMem stackMem0 : NstoMem)
     (init : Aarch64PureSem.A64AbiInit)
@@ -3099,14 +3169,27 @@ theorem witness_decoded_a64_fnv1a_hotswap_e2e
     (hX0 : init.regs Aarch64PureSem.regX0 = in0.toBitVec)
     (hX1 : init.regs Aarch64PureSem.regX1 = in1.toBitVec)
     (hMem : ∀ addr : BitVec 64, init.mem addr = heapMem addr.toNat) :
+    let auth1 : Aarch64PureSem.MemAuth := { canRead := fun a => a == in1.toBitVec, canWrite := fun _ => false }
     let tbl' := hotSwapBaseTable decodedTableA64V1 0 decodedDepA64Fnv1aV2
+    Aarch64PureSem.MemReadableRange auth1 (init.regs Aarch64PureSem.regX1) 1 ∧
+    Aarch64PureSem.MemWritableRange auth1 (init.regs Aarch64PureSem.regX1) 0 ∧
     ∃ (fOld fNew : Nat) (resOld : StoreLinkedCallResult)
       (dOld dNew : StoreLinkedDecodedCallResult) (pOld pNew : Aarch64PureSem.A64State),
       execStoreLinkedCall witnessA64Fnv1aCaller decodedTableA64V1 in0 in1 heapMem stackMem0 = some resOld ∧
-      execStoreLinkedDecodedA64Call witnessA64Fnv1aCaller decodedTableA64V1 fOld init = some (dOld, pOld) ∧
-      execStoreLinkedDecodedA64Call witnessA64Fnv1aCaller tbl' fNew init = some (dNew, pNew) ∧
+      execStoreLinkedDecodedA64Call auth1 witnessA64Fnv1aCaller decodedTableA64V1 fOld init = some (dOld, pOld) ∧
+      execStoreLinkedDecodedA64Call auth1 witnessA64Fnv1aCaller tbl' fNew init = some (dNew, pNew) ∧
+      Aarch64PureSem.a64CalleeSavedPreserved init pOld ∧
+      Aarch64PureSem.a64CalleeSavedPreserved init pNew ∧
       dOld.retVal = resOld.retVal ∧
       dNew.retVal = dOld.retVal := by
+  intro auth1 tbl'
+  have hRead1 : Aarch64PureSem.MemReadableRange auth1 (init.regs Aarch64PureSem.regX1) 1 := by
+    intro k hk
+    have hk0 : k = 0 := by omega
+    subst hk0
+    simp [auth1, hX1, BitVec.add_zero]
+  have hWrite0 : Aarch64PureSem.MemWritableRange auth1 (init.regs Aarch64PureSem.regX1) 0 :=
+    fun _ hk => nomatch hk
   have hTbl1 : ArtifactBaseTableValid decodedTableA64V1 := by
     refine ⟨by decide, ?_, ?_⟩
     · intro k hk
@@ -3139,27 +3222,35 @@ theorem witness_decoded_a64_fnv1a_hotswap_e2e
   have hSwap := storeld_hotswap_preserves_caller_soundness witnessA64Fnv1aCaller decodedTableA64V1 0
     decodedDepA64Fnv1aV2 hTbl1 hCompat1 (by decide) decodedDepA64Fnv1aV2_valid hRetDisj hNewDisj hSub
   rcases hSwap with ⟨hTbl2, hCompat2, _, hExecSwap⟩
-  obtain ⟨fOld, resOld, dOld, pOld, hEO, hDO, _, _, _, _, _, hRetO⟩ :=
-    storeld_decoded_a64_call_agrees witnessA64Fnv1aCaller decodedTableA64V1 hTbl1 hCompat1 rfl
-      decodedDepA64Fnv1aV1_body_valid in0 in1 heapMem stackMem0 init hPre hX0 hX1 hMem
-  obtain ⟨fNew, resNew, dNew, pNew, hEN, hDN, _, _, _, _, _, hRetN⟩ :=
-    storeld_decoded_a64_call_agrees witnessA64Fnv1aCaller
+  obtain ⟨fOld, resOld, dOld, pOld, hEO, hDO, _, _, hCsO, _, _, _, hRetO⟩ :=
+    storeld_decoded_a64_call_agrees auth1 witnessA64Fnv1aCaller decodedTableA64V1 hTbl1 hCompat1 rfl
+      decodedDepA64Fnv1aV1_body_valid in0 in1 heapMem stackMem0 init hPre hRead1 hX0 hX1 hMem
+  obtain ⟨fNew, resNew, dNew, pNew, hEN, hDN, _, _, hCsN, _, _, _, hRetN⟩ :=
+    storeld_decoded_a64_call_agrees auth1 witnessA64Fnv1aCaller
       (hotSwapBaseTable decodedTableA64V1 0 decodedDepA64Fnv1aV2) hTbl2 hCompat2 rfl
-      decodedDepA64Fnv1aV2_body_valid in0 in1 heapMem stackMem0 init hPre hX0 hX1 hMem
+      decodedDepA64Fnv1aV2_body_valid in0 in1 heapMem stackMem0 init hPre hRead1 hX0 hX1 hMem
   obtain ⟨resOld2, resNew2, hEO2, hEN2, hRetSwap, _, _, _⟩ := hExecSwap in0 in1 heapMem stackMem0
   have hEqO : resOld = resOld2 := Option.some.inj (hEO.symm.trans hEO2)
   have hEqN : resNew = resNew2 := Option.some.inj (hEN.symm.trans hEN2)
-  refine ⟨fOld, fNew, resOld, dOld, dNew, pOld, pNew, hEO, hDO, hDN, hRetO, ?_⟩
+  refine ⟨hRead1, hWrite0, fOld, fNew, resOld, dOld, dNew, pOld, pNew, hEO, hDO, hDN, hCsO, hCsN, hRetO, ?_⟩
   rw [hRetN, hRetO, hEqO, hEqN, hRetSwap]
 
-/-- **Fail-Closed Negative Control (`neg_trap_body_fails_decoded_bridge`, `[P2-26b]`):**
-    Proves that `witnessDepX86V1`'s legacy `0xCC` (`INT3`) trap-padded body FAILS
-    `decodeNstoX86Prog` (`= none`) and FAILS `execStoreLinkedDecodedX86Call` (`= none`) for ALL
-    inputs `(in0, in1)`, contrasting cleanly with `decodedDepX86V1`! -/
-theorem neg_trap_body_fails_decoded_bridge (in0 in1 : UInt64) :
+/-- **Fail-Closed Negative Control (`neg_trap_body_fails_decoded_bridge`, `[P2-26b]`, `[R2-P1-9]`):**
+    Proves that:
+    1. `witnessDepX86V1`'s legacy `0xCC` (`INT3`) trap-padded body FAILS `decodeNstoX86Prog` (`= none`)
+       and FAILS `execStoreLinkedDecodedX86Call` (`= none`) for ALL `(in0, in1, init)`, AND
+    2. An uninitialized-`rax0` x86-64 body (`add rax, rsi; ret`) produces DIFFERENT results for
+       `rax0 = 0` vs `rax0 = 0xDEADBEEF` (proving `execNstoX86Prog` is NOT a vacuous `rax := 0` stub!). -/
+theorem neg_trap_body_fails_decoded_bridge (in0 in1 : UInt64) (init : NstoX86State) :
     decodeNstoX86Prog (nstoBodySlice witnessDepX86V1.codeBytes 32 24) = none ∧
-    execStoreLinkedDecodedX86Call witnessCaller witnessTableV1 in0 in1 = none :=
-  ⟨rfl, rfl⟩
+    execStoreLinkedDecodedX86Call witnessCaller witnessTableV1 in0 in1 init = none ∧
+    (execNstoX86Prog [.addRaxRsi, .ret] { init with rdi := 1, rsi := 2, rax := 0 } ≠
+     execNstoX86Prog [.addRaxRsi, .ret] { init with rdi := 1, rsi := 2, rax := 0xDEADBEEF }) := by
+  refine ⟨rfl, rfl, ?_⟩
+  intro h
+  have hrax := congrArg (fun o => match o with | some s => s.rax | none => 0) h
+  dsimp only [execNstoX86Prog] at hrax
+  exact absurd hrax (by decide)
 
 end StoreLinkedBaseSem
 

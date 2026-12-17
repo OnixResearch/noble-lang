@@ -32,6 +32,18 @@
      in the resulting memory `0x201000` is simultaneously writable AND executable
      (`res.effWrite = true ∧ res.effExec = true`), breaking W^X!
 
+  Architectural Assumptions & Trust Boundary (`[R2-P1-5]`, `[R2-P2-11]`):
+  - Hardware enforces `CR0.WP = 1` (Ring-0 writes respect `PTE_WRITABLE = 0`) and
+    `EFER.NXE = 1` (instruction fetches respect `PTE_NX = 1`), matching PVH boot setup.
+  - `CR3` is 4 KiB-aligned (`cr3.toNat % 4096 = 0`) and remains fixed (no privileged
+    `MOV CR3`, `MOV CR0`, `WRMSR EFER`, DMA/IOMMU bypass, or SMM/hypervisor remapping).
+  - Page-table frames are static and TLB-coherent across Ring-0 stores modeled by
+    `execRing0Stores`.
+  - Positive Non-Vacuity Witness **`pos_valid_pvh_ro_pt_nonvacuous`**: constructs a concrete
+    4-level PVH page-table hierarchy (`validPvhInitPhysMem`, `posCr3 % 4096 = 0`), proves ALL
+    fields of `StrictRoPtAuditInv` are jointly inhabited, executes a concrete permitted Ring-0
+    data write, and proves PT-frame immutability + invariant preservation!
+
   Verification Discipline:
   - Imports ONLY `NoblePtBootInitBridge` (zero modifications to pinned files).
   - Pure Lean 4.35, ZERO `sorry`, ZERO `admit`, ZERO `axiom`, ZERO `native_decide`,
@@ -138,7 +150,8 @@ def WxHolds (pm : PhysMem) (cr3 : UInt64) : Prop :=
 
 /-- **Strict RO-PT Audit Invariant (`StrictRoPtAuditInv`)**:
 Exact formalization of the postcondition established by `audit_static_pvh_boot_image_strict_ro_pt`:
-1. Every visited PT frame is 4 KiB-aligned and non-wrapping in 64-bit physical address space.
+1. `cr3` and every visited PT frame are 4 KiB-aligned (`f.toNat % 4096 = 0`) and non-wrapping
+   in 64-bit physical address space (`f.toNat + 4096 ≤ 2^64`).
 2. Every mapped 2 MiB huge leaf has a 2 MiB-aligned physical base (`base % 2^21 = 0`).
 3. Zero recursive / self-referential PT entries (`NoRecursivePtEntries`).
 4. **Zero writable leaves overlap ANY visited PT frame** (neither 4 KiB nor 2 MiB writable leaf
@@ -146,8 +159,10 @@ Exact formalization of the postcondition established by `audit_static_pvh_boot_i
 5. Strict W^X holds across all virtual addresses (`WxHolds`).
 6. The stack guard virtual address `guardVa` is unmapped (`translate pm cr3 guardVa = none`). -/
 structure StrictRoPtAuditInv (pm : PhysMem) (cr3 guardVa : UInt64) : Prop where
+  cr3Aligned :
+    cr3.toNat % 4096 = 0
   ptFramesAligned :
-    ∀ f : UInt64, IsVisitedPtFrame pm cr3 f → f.toNat + 4096 ≤ 2 ^ 64
+    ∀ f : UInt64, IsVisitedPtFrame pm cr3 f → f.toNat % 4096 = 0 ∧ f.toNat + 4096 ≤ 2 ^ 64
   hugeLeavesAligned :
     ∀ (va : UInt64) (res : WalkResult),
       translate pm cr3 va = some res → res.isHuge2M = true → res.physAddr.toNat % 2097152 = 0
@@ -538,9 +553,10 @@ theorem ro_pt_frames_immutable_single_store
         unfold writeU8Phys
         simp only [beq_eq_false_iff_ne.mpr hne, Bool.false_eq_true, ↓reduceIte]
       have ⟨hPdpt, hPd, hPt, hVis, hTrans⟩ :=
-        visited_and_translate_eq_of_pt_frames_eq pm0 _ cr3 hInv.ptFramesAligned hFrameEq
+        visited_and_translate_eq_of_pt_frames_eq pm0 _ cr3 (fun f hf => (hInv.ptFramesAligned f hf).2) hFrameEq
       refine ⟨hFrameEq, hTrans, ?_⟩
       refine {
+        cr3Aligned := hInv.cr3Aligned
         ptFramesAligned := fun f hf => hInv.ptFramesAligned f ((hVis f).mp hf)
         hugeLeavesAligned := fun va r hr => hInv.hugeLeavesAligned va r (by rw [← hTrans va]; exact hr)
         noRecursive := ⟨
@@ -589,7 +605,7 @@ theorem ro_pt_frames_immutable_under_ring0_writes
       have ⟨hFrame1, hTrans1, hInvMid⟩ :=
         ro_pt_frames_immutable_single_store pm0 pmMid cr3 guardVa st hInv hStep
       have ⟨_, _, _, hVis1, _⟩ :=
-        visited_and_translate_eq_of_pt_frames_eq pm0 pmMid cr3 hInv.ptFramesAligned hFrame1
+        visited_and_translate_eq_of_pt_frames_eq pm0 pmMid cr3 (fun f hf => (hInv.ptFramesAligned f hf).2) hFrame1
       have ⟨hFrame2, hTrans2, hInvFinal⟩ := ih pmMid pm1 hInvMid hExec
       refine ⟨fun f hf p hp => ?_, fun va => (hTrans2 va).trans (hTrans1 va), hInvFinal⟩
       exact (hFrame2 f ((hVis1 f).mpr hf) p hp).trans (hFrame1 f hf p hp)
@@ -701,5 +717,677 @@ theorem neg_writable_pt_frame_breaks_wx :
                effWrite := true, effUser := false, effExec := true, isHuge2M := false } := by
       decide
     refine ⟨pmAfter, hExec, ⟨_, hTrAfter, rfl, rfl⟩, fun hWx => hWx negDataVa _ hTrAfter ⟨rfl, rfl⟩⟩
+
+/-! ============================================================================
+    SECTION 7: Positive Non-Vacuity Witness (`pos_valid_pvh_ro_pt_nonvacuous`, `[R2-P1-5]`)
+    ============================================================================ -/
+
+/-- Concrete valid PVH physical addresses (4 KiB-aligned, strictly disjoint PT & data frames). -/
+def posCr3     : UInt64 := 0x0020f000
+def posPdpt    : UInt64 := 0x00210000
+def posPd      : UInt64 := 0x00211000
+def posPt      : UInt64 := 0x00212000
+def posCodeVa  : UInt64 := 0x00200000 -- PT[0]: R+X code page
+def posDataVa  : UInt64 := 0x00201000 -- PT[1]: RW+NX data page (disjoint from all 4 PT frames)
+def posGuardVa : UInt64 := 0x00202000 -- PT[2]: P=0 unmapped stack guard page
+
+/-- Valid 4-level PVH page table hierarchy:
+- `PML4[0] = mkTablePtrPte posPdpt`
+- `PDPT[0] = mkTablePtrPte posPd`
+- `PD[1]   = mkTablePtrPte posPt` (covers VA `0x200000 .. 0x3fffff`)
+- `PT[0]   = mkRxPte   posCodeVa` (`0x200000`: R+X)
+- `PT[1]   = mkRwNxPte posDataVa` (`0x201000`: RW+NX)
+- ALL other entries `= 0` (`P = 0`), including `PT[2]` (`posGuardVa`) and all PT-frame aliases! -/
+def validPvhInitPhysMem : PhysMem :=
+  let pm0 : PhysMem := fun _ => 0
+  let pm1 := writeU64Phys pm0 posCr3       (mkTablePtrPte posPdpt)
+  let pm2 := writeU64Phys pm1 posPdpt      (mkTablePtrPte posPd)
+  let pm3 := writeU64Phys pm2 (posPd + 8)  (mkTablePtrPte posPt)
+  let pm4 := writeU64Phys pm3 posPt        (mkRxPte posCodeVa)
+  writeU64Phys pm4 (posPt + 8) (mkRwNxPte posDataVa)
+
+private theorem writeU8Phys_eq (pm : PhysMem) (a : UInt64) (v : UInt8) :
+    writeU8Phys pm a v a = v := by
+  unfold writeU8Phys
+  simp
+
+private theorem writeU8Phys_ne (pm : PhysMem) (a p : UInt64) (v : UInt8) (hne : p ≠ a) :
+    writeU8Phys pm a v p = pm p := by
+  unfold writeU8Phys
+  simp only [beq_eq_false_iff_ne.mpr hne, Bool.false_eq_true, ↓reduceIte]
+
+private theorem u64_add_small_ne (base k1 k2 : UInt64)
+    (hNoWrap : base.toNat + 8 ≤ 2 ^ 64)
+    (hk1 : k1.toNat < 8) (hk2 : k2.toNat < 8) (hne : k1.toNat ≠ k2.toNat) :
+    base + k1 ≠ base + k2 := by
+  intro heq
+  have h := congrArg UInt64.toNat heq
+  have h1 : (base + k1).toNat = base.toNat + k1.toNat := by
+    change (base.toNat + k1.toNat) % 2 ^ 64 = base.toNat + k1.toNat
+    exact Nat.mod_eq_of_lt (by omega)
+  have h2 : (base + k2).toNat = base.toNat + k2.toNat := by
+    change (base.toNat + k2.toNat) % 2 ^ 64 = base.toNat + k2.toNat
+    exact Nat.mod_eq_of_lt (by omega)
+  omega
+
+private theorem u64_add_zero (base : UInt64) : base + 0 = base := by
+  apply UInt64.eq_of_toBitVec_eq; exact BitVec.add_zero _
+
+private theorem u64_byte_slice_getLsbD (v : UInt64) (s : UInt64) (hs : s.toNat ≤ 56)
+    (i : Nat) (hi : i < 64) :
+    (((v >>> s).toUInt8.toUInt64 <<< s).toBitVec).getLsbD i =
+      if s.toNat ≤ i ∧ i < s.toNat + 8 then v.toBitVec.getLsbD i else false := by
+  have hmod : s.toNat % 64 = s.toNat := Nat.mod_eq_of_lt (by omega)
+  have h1 : (((v >>> s).toUInt8.toUInt64 <<< s).toBitVec) =
+      (((v.toBitVec >>> (s.toNat % 64)).setWidth 8).setWidth 64) <<< (s.toNat % 64) := rfl
+  rw [h1, hmod]
+  simp only [BitVec.getLsbD_shiftLeft, BitVec.getLsbD_setWidth, BitVec.getLsbD_ushiftRight, hi,
+    decide_true, Bool.true_and]
+  by_cases hlo : s.toNat ≤ i
+  · by_cases hhi : i < s.toNat + 8
+    · have hsub : i - s.toNat < 8 := by omega
+      have hsub64 : i - s.toNat < 64 := by omega
+      have hadd : s.toNat + (i - s.toNat) = i := by omega
+      have hnot : ¬ (i < s.toNat) := by omega
+      simp [hlo, hhi, hnot, hsub, hsub64, hadd]
+    · have hnsub : ¬ (i - s.toNat < 8) := by omega
+      simp [hlo, hhi, hnsub]
+  · have hlt : i < s.toNat := by omega
+    simp [hlo, hlt]
+
+private theorem u64_reassemble_le (v : UInt64) :
+    v.toUInt8.toUInt64 |||
+    ((v >>> 8).toUInt8.toUInt64 <<< 8) |||
+    ((v >>> 16).toUInt8.toUInt64 <<< 16) |||
+    ((v >>> 24).toUInt8.toUInt64 <<< 24) |||
+    ((v >>> 32).toUInt8.toUInt64 <<< 32) |||
+    ((v >>> 40).toUInt8.toUInt64 <<< 40) |||
+    ((v >>> 48).toUInt8.toUInt64 <<< 48) |||
+    ((v >>> 56).toUInt8.toUInt64 <<< 56) = v := by
+  apply UInt64.eq_of_toBitVec_eq
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  have h0 : v.toUInt8.toUInt64.toBitVec.getLsbD i = if i < 8 then v.toBitVec.getLsbD i else false := by
+    change ((v.toBitVec.setWidth 8).setWidth 64).getLsbD i = _
+    simp only [BitVec.getLsbD_setWidth, hi, decide_true, Bool.true_and]
+    by_cases h : i < 8 <;> simp [h]
+  simp only [UInt64.toBitVec_or, BitVec.getLsbD_or, h0,
+    u64_byte_slice_getLsbD v 8 (by decide) i hi,
+    u64_byte_slice_getLsbD v 16 (by decide) i hi,
+    u64_byte_slice_getLsbD v 24 (by decide) i hi,
+    u64_byte_slice_getLsbD v 32 (by decide) i hi,
+    u64_byte_slice_getLsbD v 40 (by decide) i hi,
+    u64_byte_slice_getLsbD v 48 (by decide) i hi,
+    u64_byte_slice_getLsbD v 56 (by decide) i hi]
+  have hs8 : (8 : UInt64).toNat = 8 := rfl
+  have hs16 : (16 : UInt64).toNat = 16 := rfl
+  have hs24 : (24 : UInt64).toNat = 24 := rfl
+  have hs32 : (32 : UInt64).toNat = 32 := rfl
+  have hs40 : (40 : UInt64).toNat = 40 := rfl
+  have hs48 : (48 : UInt64).toNat = 48 := rfl
+  have hs56 : (56 : UInt64).toNat = 56 := rfl
+  rw [hs8, hs16, hs24, hs32, hs40, hs48, hs56]
+  by_cases h1 : i < 8
+  · simp [show ¬(8 ≤ i) by omega, show ¬(16 ≤ i) by omega, show ¬(24 ≤ i) by omega,
+          show ¬(32 ≤ i) by omega, show ¬(40 ≤ i) by omega, show ¬(48 ≤ i) by omega,
+          show ¬(56 ≤ i) by omega, h1]
+  by_cases h2 : i < 16
+  · simp [h1, h2, show 8 ≤ i by omega, show ¬(16 ≤ i) by omega, show ¬(24 ≤ i) by omega,
+          show ¬(32 ≤ i) by omega, show ¬(40 ≤ i) by omega, show ¬(48 ≤ i) by omega,
+          show ¬(56 ≤ i) by omega]
+  by_cases h3 : i < 24
+  · simp [h1, h2, h3, show 16 ≤ i by omega, show ¬(24 ≤ i) by omega, show ¬(32 ≤ i) by omega,
+          show ¬(40 ≤ i) by omega, show ¬(48 ≤ i) by omega, show ¬(56 ≤ i) by omega]
+  by_cases h4 : i < 32
+  · simp [h1, h2, h3, h4, show 24 ≤ i by omega, show ¬(32 ≤ i) by omega, show ¬(40 ≤ i) by omega,
+          show ¬(48 ≤ i) by omega, show ¬(56 ≤ i) by omega]
+  by_cases h5 : i < 40
+  · simp [h1, h2, h3, h4, h5, show 32 ≤ i by omega, show ¬(40 ≤ i) by omega, show ¬(48 ≤ i) by omega,
+          show ¬(56 ≤ i) by omega]
+  by_cases h6 : i < 48
+  · simp [h1, h2, h3, h4, h5, h6, show 40 ≤ i by omega, show ¬(48 ≤ i) by omega,
+          show ¬(56 ≤ i) by omega]
+  by_cases h7 : i < 56
+  · simp [h1, h2, h3, h4, h5, h6, h7, show 48 ≤ i by omega, show ¬(56 ≤ i) by omega]
+  · simp [h1, h2, h3, h4, h5, h6, h7, show 56 ≤ i by omega, hi]
+
+private theorem readU64Phys_writeU64Phys_eq (pm : PhysMem) (base v : UInt64)
+    (hNoWrap : base.toNat + 8 ≤ 2 ^ 64) :
+    readU64Phys (writeU64Phys pm base v) base = v := by
+  have hne : ∀ k1 k2 : UInt64, k1.toNat < 8 → k2.toNat < 8 → k1.toNat ≠ k2.toNat →
+      base + k1 ≠ base + k2 :=
+    fun k1 k2 h1 h2 h => u64_add_small_ne base k1 k2 hNoWrap h1 h2 h
+  have h0ne : ∀ k : UInt64, 0 < k.toNat → k.toNat < 8 → base ≠ base + k := by
+    intro k hk1 hk2
+    have hz : (0 : UInt64).toNat = 0 := rfl
+    have h := hne 0 k (by decide) hk2 (by rw [hz]; omega)
+    rwa [u64_add_zero] at h
+  unfold readU64Phys writeU64Phys
+  dsimp only
+  rw [writeU8Phys_ne _ _ _ _ (h0ne 7 (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (h0ne 6 (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (h0ne 5 (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (h0ne 4 (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (h0ne 3 (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (h0ne 2 (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (h0ne 1 (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_ne _ _ _ _ (hne 1 7 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 1 6 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 1 5 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 1 4 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 1 3 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 1 2 (by decide) (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_ne _ _ _ _ (hne 2 7 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 2 6 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 2 5 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 2 4 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 2 3 (by decide) (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_ne _ _ _ _ (hne 3 7 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 3 6 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 3 5 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 3 4 (by decide) (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_ne _ _ _ _ (hne 4 7 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 4 6 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 4 5 (by decide) (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_ne _ _ _ _ (hne 5 7 (by decide) (by decide) (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 5 6 (by decide) (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_ne _ _ _ _ (hne 6 7 (by decide) (by decide) (by decide)),
+      writeU8Phys_eq]
+  rw [writeU8Phys_eq]
+  exact u64_reassemble_le v
+
+private theorem writeU64Phys_outside (pm : PhysMem) (base v p : UInt64)
+    (hNoWrap : base.toNat + 8 ≤ 2 ^ 64)
+    (hout : p.toNat < base.toNat ∨ base.toNat + 8 ≤ p.toNat) :
+    writeU64Phys pm base v p = pm p := by
+  have hne : ∀ k : UInt64, k.toNat < 8 → p ≠ base + k := by
+    intro k hk heq
+    have hto := congrArg UInt64.toNat heq
+    have hadd : (base + k).toNat = base.toNat + k.toNat := by
+      change (base.toNat + k.toNat) % 2 ^ 64 = base.toNat + k.toNat
+      exact Nat.mod_eq_of_lt (by omega)
+    rw [hadd] at hto
+    omega
+  have h0 : p ≠ base := by
+    have h := hne 0 (by decide)
+    have hadd0 : base + 0 = base := by
+      apply UInt64.eq_of_toBitVec_eq; exact BitVec.add_zero _
+    rw [hadd0] at h
+    exact h
+  unfold writeU64Phys
+  rw [writeU8Phys_ne _ _ _ _ (hne 7 (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 6 (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 5 (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 4 (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 3 (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 2 (by decide)),
+      writeU8Phys_ne _ _ _ _ (hne 1 (by decide)),
+      writeU8Phys_ne _ _ _ _ h0]
+
+private theorem readU64Phys_zero_of_all_zero (pm : PhysMem) (base : UInt64)
+    (hNoWrap : base.toNat + 8 ≤ 2 ^ 64)
+    (hz : ∀ p : UInt64, base.toNat ≤ p.toNat → p.toNat < base.toNat + 8 → pm p = 0) :
+    readU64Phys pm base = 0 := by
+  have hb : ∀ k : UInt64, k.toNat < 8 → pm (base + k) = 0 := by
+    intro k hk
+    have hadd : (base + k).toNat = base.toNat + k.toNat := by
+      change (base.toNat + k.toNat) % 2 ^ 64 = base.toNat + k.toNat
+      exact Nat.mod_eq_of_lt (by omega)
+    exact hz _ (by omega) (by omega)
+  have h0 : pm base = 0 := by
+    have h := hb 0 (by decide)
+    have hadd0 : base + 0 = base := by
+      apply UInt64.eq_of_toBitVec_eq; exact BitVec.add_zero _
+    rw [hadd0] at h
+    exact h
+  unfold readU64Phys
+  rw [h0, hb 1 (by decide), hb 2 (by decide), hb 3 (by decide),
+      hb 4 (by decide), hb 5 (by decide), hb 6 (by decide), hb 7 (by decide)]
+  rfl
+
+private theorem validPvh_outside_writes (p : UInt64)
+    (h1 : p.toNat < posCr3.toNat ∨ posCr3.toNat + 8 ≤ p.toNat)
+    (h2 : p.toNat < posPdpt.toNat ∨ posPdpt.toNat + 8 ≤ p.toNat)
+    (h3 : p.toNat < (posPd + 8).toNat ∨ (posPd + 8).toNat + 8 ≤ p.toNat)
+    (h4 : p.toNat < posPt.toNat ∨ posPt.toNat + 8 ≤ p.toNat)
+    (h5 : p.toNat < (posPt + 8).toNat ∨ (posPt + 8).toNat + 8 ≤ p.toNat) :
+    validPvhInitPhysMem p = 0 := by
+  unfold validPvhInitPhysMem
+  rw [writeU64Phys_outside _ (posPt + 8) _ p (by decide) h5,
+      writeU64Phys_outside _ posPt _ p (by decide) h4,
+      writeU64Phys_outside _ (posPd + 8) _ p (by decide) h3,
+      writeU64Phys_outside _ posPdpt _ p (by decide) h2,
+      writeU64Phys_outside _ posCr3 _ p (by decide) h1]
+
+private theorem ptEntryAddr_toNat (base : UInt64) (idx : Nat)
+    (hbase : base.toNat + 4096 ≤ 2 ^ 64) (hidx : idx < 512) :
+    (base + UInt64.ofNat (idx * 8)).toNat = base.toNat + idx * 8 := by
+  have h1 : idx * 8 < 4096 := by omega
+  have hof : (UInt64.ofNat (idx * 8)).toNat = idx * 8 := Nat.mod_eq_of_lt (by omega)
+  change (base.toNat + (UInt64.ofNat (idx * 8)).toNat) % 2 ^ 64 = base.toNat + idx * 8
+  rw [hof, Nat.mod_eq_of_lt (by omega)]
+
+private theorem validPvh_pml4_eq_zero (i : Nat) (hi : i < 512) (hne : i ≠ 0) :
+    ptMemOfPhys validPvhInitPhysMem posCr3 i = 0 := by
+  unfold ptMemOfPhys
+  have haddr := ptEntryAddr_toNat posCr3 i (by decide) hi
+  apply readU64Phys_zero_of_all_zero
+  · rw [haddr]; have : posCr3.toNat = 0x0020f000 := rfl; omega
+  · intro p hlo hhi
+    rw [haddr] at hlo hhi
+    have hcr3 : posCr3.toNat = 0x0020f000 := rfl
+    have hpdpt : posPdpt.toNat = 0x00210000 := rfl
+    have hpd8 : (posPd + 8).toNat = 0x00211008 := rfl
+    have hpt : posPt.toNat = 0x00212000 := rfl
+    have hpt8 : (posPt + 8).toNat = 0x00212008 := rfl
+    exact validPvh_outside_writes p (by omega) (by omega) (by omega) (by omega) (by omega)
+
+private theorem validPvh_pdpt_eq_zero (i : Nat) (hi : i < 512) (hne : i ≠ 0) :
+    ptMemOfPhys validPvhInitPhysMem posPdpt i = 0 := by
+  unfold ptMemOfPhys
+  have haddr := ptEntryAddr_toNat posPdpt i (by decide) hi
+  apply readU64Phys_zero_of_all_zero
+  · rw [haddr]; have : posPdpt.toNat = 0x00210000 := rfl; omega
+  · intro p hlo hhi
+    rw [haddr] at hlo hhi
+    have hcr3 : posCr3.toNat = 0x0020f000 := rfl
+    have hpdpt : posPdpt.toNat = 0x00210000 := rfl
+    have hpd8 : (posPd + 8).toNat = 0x00211008 := rfl
+    have hpt : posPt.toNat = 0x00212000 := rfl
+    have hpt8 : (posPt + 8).toNat = 0x00212008 := rfl
+    exact validPvh_outside_writes p (by omega) (by omega) (by omega) (by omega) (by omega)
+
+private theorem validPvh_pd_eq_zero (i : Nat) (hi : i < 512) (hne : i ≠ 1) :
+    ptMemOfPhys validPvhInitPhysMem posPd i = 0 := by
+  unfold ptMemOfPhys
+  have haddr := ptEntryAddr_toNat posPd i (by decide) hi
+  apply readU64Phys_zero_of_all_zero
+  · rw [haddr]; have : posPd.toNat = 0x00211000 := rfl; omega
+  · intro p hlo hhi
+    rw [haddr] at hlo hhi
+    have hcr3 : posCr3.toNat = 0x0020f000 := rfl
+    have hpdpt : posPdpt.toNat = 0x00210000 := rfl
+    have hpd : posPd.toNat = 0x00211000 := rfl
+    have hpd8 : (posPd + 8).toNat = 0x00211008 := rfl
+    have hpt : posPt.toNat = 0x00212000 := rfl
+    have hpt8 : (posPt + 8).toNat = 0x00212008 := rfl
+    exact validPvh_outside_writes p (by omega) (by omega) (by omega) (by omega) (by omega)
+
+private theorem validPvh_pt_eq_zero (i : Nat) (hi : i < 512) (hne0 : i ≠ 0) (hne1 : i ≠ 1) :
+    ptMemOfPhys validPvhInitPhysMem posPt i = 0 := by
+  unfold ptMemOfPhys
+  have haddr := ptEntryAddr_toNat posPt i (by decide) hi
+  apply readU64Phys_zero_of_all_zero
+  · rw [haddr]; have : posPt.toNat = 0x00212000 := rfl; omega
+  · intro p hlo hhi
+    rw [haddr] at hlo hhi
+    have hcr3 : posCr3.toNat = 0x0020f000 := rfl
+    have hpdpt : posPdpt.toNat = 0x00210000 := rfl
+    have hpd8 : (posPd + 8).toNat = 0x00211008 := rfl
+    have hpt : posPt.toNat = 0x00212000 := rfl
+    have hpt8 : (posPt + 8).toNat = 0x00212008 := rfl
+    exact validPvh_outside_writes p (by omega) (by omega) (by omega) (by omega) (by omega)
+
+private theorem readU64Phys_writeU64Phys_outside (pm : PhysMem) (wBase rBase v : UInt64)
+    (hwNoWrap : wBase.toNat + 8 ≤ 2 ^ 64)
+    (hrNoWrap : rBase.toNat + 8 ≤ 2 ^ 64)
+    (hDisj : rBase.toNat + 8 ≤ wBase.toNat ∨ wBase.toNat + 8 ≤ rBase.toNat) :
+    readU64Phys (writeU64Phys pm wBase v) rBase = readU64Phys pm rBase := by
+  have hb : ∀ k : UInt64, k.toNat < 8 →
+      writeU64Phys pm wBase v (rBase + k) = pm (rBase + k) := by
+    intro k hk
+    have hadd : (rBase + k).toNat = rBase.toNat + k.toNat := by
+      change (rBase.toNat + k.toNat) % 2 ^ 64 = rBase.toNat + k.toNat
+      exact Nat.mod_eq_of_lt (by omega)
+    exact writeU64Phys_outside pm wBase v (rBase + k) hwNoWrap (by omega)
+  have h0 : writeU64Phys pm wBase v rBase = pm rBase := by
+    have h := hb 0 (by decide)
+    rwa [u64_add_zero] at h
+  unfold readU64Phys
+  rw [h0, hb 1 (by decide), hb 2 (by decide), hb 3 (by decide),
+      hb 4 (by decide), hb 5 (by decide), hb 6 (by decide), hb 7 (by decide)]
+
+-- Factored per-entry concrete PTE reads (using algebraic `writeU64Phys` lemmas — ZERO
+-- monolithic `by decide` over `validPvhInitPhysMem`, strictly < 8 MiB `nanoda_bin` stack!).
+private theorem validPvh_pml4_0 :
+    ptMemOfPhys validPvhInitPhysMem posCr3 0 = mkTablePtrPte posPdpt := by
+  unfold ptMemOfPhys validPvhInitPhysMem
+  rw [show posCr3 + UInt64.ofNat (0 * 8) = posCr3 from by decide]
+  rw [readU64Phys_writeU64Phys_outside _ (posPt + 8) posCr3 _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_outside _ posPt posCr3 _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_outside _ (posPd + 8) posCr3 _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_outside _ posPdpt posCr3 _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_eq _ posCr3 _ (by decide)]
+
+private theorem validPvh_pdpt_0 :
+    ptMemOfPhys validPvhInitPhysMem posPdpt 0 = mkTablePtrPte posPd := by
+  unfold ptMemOfPhys validPvhInitPhysMem
+  rw [show posPdpt + UInt64.ofNat (0 * 8) = posPdpt from by decide]
+  rw [readU64Phys_writeU64Phys_outside _ (posPt + 8) posPdpt _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_outside _ posPt posPdpt _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_outside _ (posPd + 8) posPdpt _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_eq _ posPdpt _ (by decide)]
+
+private theorem validPvh_pd_1 :
+    ptMemOfPhys validPvhInitPhysMem posPd 1 = mkTablePtrPte posPt := by
+  unfold ptMemOfPhys validPvhInitPhysMem
+  rw [show posPd + UInt64.ofNat (1 * 8) = posPd + 8 from by decide]
+  rw [readU64Phys_writeU64Phys_outside _ (posPt + 8) (posPd + 8) _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_outside _ posPt (posPd + 8) _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_eq _ (posPd + 8) _ (by decide)]
+
+private theorem validPvh_pt_0 :
+    ptMemOfPhys validPvhInitPhysMem posPt 0 = mkRxPte posCodeVa := by
+  unfold ptMemOfPhys validPvhInitPhysMem
+  rw [show posPt + UInt64.ofNat (0 * 8) = posPt from by decide]
+  rw [readU64Phys_writeU64Phys_outside _ (posPt + 8) posPt _ (by decide) (by decide) (by decide),
+      readU64Phys_writeU64Phys_eq _ posPt _ (by decide)]
+
+private theorem validPvh_pt_1 :
+    ptMemOfPhys validPvhInitPhysMem posPt 1 = mkRwNxPte posDataVa := by
+  unfold ptMemOfPhys validPvhInitPhysMem
+  rw [show posPt + UInt64.ofNat (1 * 8) = posPt + 8 from by decide]
+  exact readU64Phys_writeU64Phys_eq _ (posPt + 8) _ (by decide)
+
+private theorem validPvh_pt_2 :
+    ptMemOfPhys validPvhInitPhysMem posPt 2 = 0 :=
+  validPvh_pt_eq_zero 2 (by decide) (by decide) (by decide)
+
+private theorem validPvh_visited_pdpt_eq (f : UInt64) :
+    IsVisitedPdpt validPvhInitPhysMem posCr3 f → f = posPdpt := by
+  rintro ⟨i4, hi4, hp, hf⟩
+  by_cases h0 : i4 = 0
+  · subst h0
+    rw [validPvh_pml4_0] at hf
+    exact hf.trans (by decide)
+  · rw [validPvh_pml4_eq_zero i4 hi4 h0] at hp
+    exact absurd hp (by decide)
+
+private theorem validPvh_visited_pd_eq (f : UInt64) :
+    IsVisitedPd validPvhInitPhysMem posCr3 f → f = posPd := by
+  rintro ⟨pdpt, hpdpt, i3, hi3, hp, hf⟩
+  have hpdptEq := validPvh_visited_pdpt_eq pdpt hpdpt
+  subst hpdptEq
+  by_cases h0 : i3 = 0
+  · subst h0
+    rw [validPvh_pdpt_0] at hf
+    exact hf.trans (by decide)
+  · rw [validPvh_pdpt_eq_zero i3 hi3 h0] at hp
+    exact absurd hp (by decide)
+
+private theorem validPvh_visited_pt_eq (f : UInt64) :
+    IsVisitedPt validPvhInitPhysMem posCr3 f → f = posPt := by
+  rintro ⟨pd, hpd, i2, hi2, hp, _, hf⟩
+  have hpdEq := validPvh_visited_pd_eq pd hpd
+  subst hpdEq
+  by_cases h1 : i2 = 1
+  · subst h1
+    rw [validPvh_pd_1] at hf
+    exact hf.trans (by decide)
+  · rw [validPvh_pd_eq_zero i2 hi2 h1] at hp
+    exact absurd hp (by decide)
+
+-- Factored per-level `walk4Level` reductions (keeps every proof term tiny for strict 8 MiB `nanoda_bin`!)
+private theorem validPvh_walk_l4_none (va : UInt64) (h4 : vaPml4Idx va ≠ 0) :
+    translate validPvhInitPhysMem posCr3 va = none := by
+  unfold translate walk4Level
+  dsimp only
+  rw [validPvh_pml4_eq_zero (vaPml4Idx va) (vaPml4Idx_lt va) h4]
+  rfl
+
+private theorem validPvh_walk_step4 (va : UInt64) (h4 : vaPml4Idx va = 0) :
+    translate validPvhInitPhysMem posCr3 va =
+      let e3 := ptMemOfPhys validPvhInitPhysMem posPdpt (vaPdptIdx va)
+      if !ptePresent e3 then none
+      else
+        let e2 := ptMemOfPhys validPvhInitPhysMem (pteFrameAddr e3) (vaPdIdx va)
+        if !ptePresent e2 then none
+        else if pteHuge2M e2 then
+          some { physAddr := pteFrameAddr e2,
+                 physByte := pteFrameAddr e2 ||| vaHuge2MOff va,
+                 effWrite := pteWritable e3 && pteWritable e2,
+                 effUser := false,
+                 effExec := !pteNX e3 && !pteNX e2,
+                 isHuge2M := true }
+        else
+          let e1 := ptMemOfPhys validPvhInitPhysMem (pteFrameAddr e2) (vaPtIdx va)
+          if !ptePresent e1 then none
+          else
+            some { physAddr := pteFrameAddr e1,
+                   physByte := pteFrameAddr e1 ||| vaPageOff va,
+                   effWrite := pteWritable e3 && pteWritable e2 && pteWritable e1,
+                   effUser := false,
+                   effExec := !pteNX e3 && !pteNX e2 && !pteNX e1,
+                   isHuge2M := false } := by
+  unfold translate walk4Level
+  dsimp only
+  rw [h4, validPvh_pml4_0]
+  have hp4 : ptePresent (mkTablePtrPte posPdpt) = true := by decide
+  have hw4 : pteWritable (mkTablePtrPte posPdpt) = true := by decide
+  have hu4 : pteUser (mkTablePtrPte posPdpt) = false := by decide
+  have hnx4 : pteNX (mkTablePtrPte posPdpt) = false := by decide
+  have hf4 : pteFrameAddr (mkTablePtrPte posPdpt) = posPdpt := by decide
+  simp only [hp4, hw4, hu4, hnx4, hf4, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+    ↓reduceIte, Bool.true_and, Bool.false_and]
+
+private theorem validPvh_walk_l3_none (va : UInt64) (h4 : vaPml4Idx va = 0) (h3 : vaPdptIdx va ≠ 0) :
+    translate validPvhInitPhysMem posCr3 va = none := by
+  rw [validPvh_walk_step4 va h4]
+  dsimp only
+  rw [validPvh_pdpt_eq_zero (vaPdptIdx va) (vaPdptIdx_lt va) h3]
+  rfl
+
+private theorem validPvh_walk_step3 (va : UInt64) (h4 : vaPml4Idx va = 0) (h3 : vaPdptIdx va = 0) :
+    translate validPvhInitPhysMem posCr3 va =
+      let e2 := ptMemOfPhys validPvhInitPhysMem posPd (vaPdIdx va)
+      if !ptePresent e2 then none
+      else if pteHuge2M e2 then
+        some { physAddr := pteFrameAddr e2,
+               physByte := pteFrameAddr e2 ||| vaHuge2MOff va,
+               effWrite := pteWritable e2,
+               effUser := false,
+               effExec := !pteNX e2,
+               isHuge2M := true }
+      else
+        let e1 := ptMemOfPhys validPvhInitPhysMem (pteFrameAddr e2) (vaPtIdx va)
+        if !ptePresent e1 then none
+        else
+          some { physAddr := pteFrameAddr e1,
+                 physByte := pteFrameAddr e1 ||| vaPageOff va,
+                 effWrite := pteWritable e2 && pteWritable e1,
+                 effUser := false,
+                 effExec := !pteNX e2 && !pteNX e1,
+                 isHuge2M := false } := by
+  rw [validPvh_walk_step4 va h4]
+  dsimp only
+  rw [h3, validPvh_pdpt_0]
+  have hp3 : ptePresent (mkTablePtrPte posPd) = true := by decide
+  have hw3 : pteWritable (mkTablePtrPte posPd) = true := by decide
+  have hnx3 : pteNX (mkTablePtrPte posPd) = false := by decide
+  have hf3 : pteFrameAddr (mkTablePtrPte posPd) = posPd := by decide
+  simp only [hp3, hw3, hnx3, hf3, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+    ↓reduceIte, Bool.true_and]
+
+private theorem validPvh_walk_l2_none (va : UInt64)
+    (h4 : vaPml4Idx va = 0) (h3 : vaPdptIdx va = 0) (h2 : vaPdIdx va ≠ 1) :
+    translate validPvhInitPhysMem posCr3 va = none := by
+  rw [validPvh_walk_step3 va h4 h3]
+  dsimp only
+  rw [validPvh_pd_eq_zero (vaPdIdx va) (vaPdIdx_lt va) h2]
+  rfl
+
+private theorem validPvh_walk_step2 (va : UInt64)
+    (h4 : vaPml4Idx va = 0) (h3 : vaPdptIdx va = 0) (h2 : vaPdIdx va = 1) :
+    translate validPvhInitPhysMem posCr3 va =
+      let e1 := ptMemOfPhys validPvhInitPhysMem posPt (vaPtIdx va)
+      if !ptePresent e1 then none
+      else
+        some { physAddr := pteFrameAddr e1,
+               physByte := pteFrameAddr e1 ||| vaPageOff va,
+               effWrite := pteWritable e1,
+               effUser := false,
+               effExec := !pteNX e1,
+               isHuge2M := false } := by
+  rw [validPvh_walk_step3 va h4 h3]
+  dsimp only
+  rw [h2, validPvh_pd_1]
+  have hp2 : ptePresent (mkTablePtrPte posPt) = true := by decide
+  have hh2 : pteHuge2M (mkTablePtrPte posPt) = false := by decide
+  have hw2 : pteWritable (mkTablePtrPte posPt) = true := by decide
+  have hnx2 : pteNX (mkTablePtrPte posPt) = false := by decide
+  have hf2 : pteFrameAddr (mkTablePtrPte posPt) = posPt := by decide
+  simp only [hp2, hh2, hw2, hnx2, hf2, Bool.not_true, Bool.not_false, Bool.false_eq_true,
+    ↓reduceIte, Bool.true_and]
+
+private theorem validPvh_translate_cases (va : UInt64) (res : WalkResult)
+    (hw : translate validPvhInitPhysMem posCr3 va = some res) :
+    (res.physAddr = posCodeVa ∧ res.effWrite = false ∧ res.effExec = true ∧ res.isHuge2M = false) ∨
+    (res.physAddr = posDataVa ∧ res.effWrite = true ∧ res.effExec = false ∧ res.isHuge2M = false) := by
+  by_cases h4 : vaPml4Idx va = 0
+  · by_cases h3 : vaPdptIdx va = 0
+    · by_cases h2 : vaPdIdx va = 1
+      · rw [validPvh_walk_step2 va h4 h3 h2] at hw
+        dsimp only at hw
+        by_cases h10 : vaPtIdx va = 0
+        · rw [h10, validPvh_pt_0] at hw
+          have hp1 : ptePresent (mkRxPte posCodeVa) = true := by decide
+          rw [hp1] at hw
+          simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hw
+          subst hw
+          left; dsimp only
+          exact ⟨by decide, by decide, by decide, rfl⟩
+        · by_cases h11 : vaPtIdx va = 1
+          · rw [h11, validPvh_pt_1] at hw
+            have hp1 : ptePresent (mkRwNxPte posDataVa) = true := by decide
+            rw [hp1] at hw
+            simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte, Option.some.injEq] at hw
+            subst hw
+            right; dsimp only
+            exact ⟨by decide, by decide, by decide, rfl⟩
+          · rw [validPvh_pt_eq_zero (vaPtIdx va) (vaPtIdx_lt va) h10 h11] at hw
+            simp only [show ptePresent 0 = false from rfl, Bool.not_false, ↓reduceIte] at hw
+            cases hw
+      · rw [validPvh_walk_l2_none va h4 h3 h2] at hw; cases hw
+    · rw [validPvh_walk_l3_none va h4 h3] at hw; cases hw
+  · rw [validPvh_walk_l4_none va h4] at hw; cases hw
+
+private theorem validPvh_guard_unmapped :
+    translate validPvhInitPhysMem posCr3 posGuardVa = none := by
+  rw [validPvh_walk_step2 posGuardVa (by decide) (by decide) (by decide)]
+  dsimp only
+  rw [show vaPtIdx posGuardVa = 2 from by decide, validPvh_pt_2]
+  rfl
+
+private theorem validPvh_translate_data :
+    translate validPvhInitPhysMem posCr3 posDataVa =
+      some { physAddr := posDataVa, physByte := posDataVa,
+             effWrite := true, effUser := false, effExec := false, isHuge2M := false } := by
+  rw [validPvh_walk_step2 posDataVa (by decide) (by decide) (by decide)]
+  dsimp only
+  rw [show vaPtIdx posDataVa = 1 from by decide, validPvh_pt_1]
+  decide
+
+private theorem validPvh_inv : StrictRoPtAuditInv validPvhInitPhysMem posCr3 posGuardVa := by
+  refine {
+    cr3Aligned := by decide
+    ptFramesAligned := ?_
+    hugeLeavesAligned := ?_
+    noRecursive := ?_
+    zeroWritablePtOverlap := ?_
+    wx := ?_
+    guardUnmapped := validPvh_guard_unmapped
+  }
+  · intro f hf
+    rcases hf with rfl | hpdpt | hpd | hpt
+    · exact ⟨by decide, by decide⟩
+    · rw [validPvh_visited_pdpt_eq f hpdpt]; exact ⟨by decide, by decide⟩
+    · rw [validPvh_visited_pd_eq f hpd]; exact ⟨by decide, by decide⟩
+    · rw [validPvh_visited_pt_eq f hpt]; exact ⟨by decide, by decide⟩
+  · intro va res hw hhuge
+    rcases validPvh_translate_cases va res hw with ⟨_, _, _, hnh⟩ | ⟨_, _, _, hnh⟩
+    · rw [hnh] at hhuge; cases hhuge
+    · rw [hnh] at hhuge; cases hhuge
+  · refine ⟨?_, ?_, ?_⟩
+    · intro f hf; rw [validPvh_visited_pdpt_eq f hf]; decide
+    · intro f hf
+      rw [validPvh_visited_pd_eq f hf]
+      refine ⟨by decide, fun hpdpt => ?_⟩
+      have h := validPvh_visited_pdpt_eq posPd hpdpt
+      exact absurd h (by decide)
+    · intro f hf
+      rw [validPvh_visited_pt_eq f hf]
+      refine ⟨by decide, fun hpdpt => ?_, fun hpd => ?_⟩
+      · exact absurd (validPvh_visited_pdpt_eq posPt hpdpt) (by decide)
+      · exact absurd (validPvh_visited_pd_eq posPt hpd) (by decide)
+  · intro va res hw hwr f p hf hinPhys hinFrame
+    rcases validPvh_translate_cases va res hw with ⟨_, hnw, _, _⟩ | ⟨hpa, _, _, hnh⟩
+    · rw [hnw] at hwr; cases hwr
+    · unfold inPhysRange coveredPhysRange pageSizeOf at hinPhys
+      rw [hnh, hpa] at hinPhys
+      simp only [Bool.false_eq_true, ↓reduceIte] at hinPhys
+      unfold inFrame4k at hinFrame
+      have hdata : posDataVa.toNat = 0x00201000 := rfl
+      rw [hdata] at hinPhys
+      rcases hf with rfl | hpdpt | hpd | hpt
+      · have : posCr3.toNat = 0x0020f000 := rfl; omega
+      · rw [validPvh_visited_pdpt_eq f hpdpt] at hinFrame
+        have : posPdpt.toNat = 0x00210000 := rfl; omega
+      · rw [validPvh_visited_pd_eq f hpd] at hinFrame
+        have : posPd.toNat = 0x00211000 := rfl; omega
+      · rw [validPvh_visited_pt_eq f hpt] at hinFrame
+        have : posPt.toNat = 0x00212000 := rfl; omega
+  · intro va res hw ⟨hwr, hex⟩
+    rcases validPvh_translate_cases va res hw with ⟨_, hnw, _, _⟩ | ⟨_, _, hne, _⟩
+    · rw [hnw] at hwr; cases hwr
+    · rw [hne] at hex; cases hex
+
+def validPvhAfterDataStore : PhysMem :=
+  writeU8Phys validPvhInitPhysMem posDataVa 0x42
+
+private theorem execRing0Stores_single_of_translate (cr3 va : UInt64) (val : UInt8) (pm : PhysMem)
+    (res : WalkResult) (htr : translate pm cr3 va = some res) (hwr : res.effWrite = true) :
+    execRing0Stores cr3 [⟨va, val⟩] pm = some (writeU8Phys pm res.physByte val) := by
+  unfold execRing0Stores execRing0Store
+  rw [htr]
+  simp only [hwr, ↓reduceIte]
+  rfl
+
+private theorem validPvh_exec_data :
+    execRing0Stores posCr3 [⟨posDataVa, 0x42⟩] validPvhInitPhysMem = some validPvhAfterDataStore :=
+  execRing0Stores_single_of_translate posCr3 posDataVa 0x42 validPvhInitPhysMem _
+    validPvh_translate_data rfl
+
+/-- **Positive Non-Vacuity Witness (`pos_valid_pvh_ro_pt_nonvacuous`, `[R2-P1-5]`)**:
+Constructively proves that `StrictRoPtAuditInv` is NON-VACUOUSLY inhabited by a real 4-level
+PVH page-table hierarchy (`validPvhInitPhysMem`, `posCr3 % 4096 = 0`) with:
+- an R+X code page (`0x200000`),
+- an RW+NX data page (`0x201000`, disjoint from all 4 visited PT frames `0x20f000..0x212000`),
+- an unmapped `P = 0` stack guard page (`0x202000`),
+AND demonstrates a permitted Ring-0 store `[⟨posDataVa, 0x42⟩]` executing cleanly to `pm1`
+with `pm1 posDataVa = 0x42`, leaving every visited PT frame byte-for-byte unchanged,
+preserving `translate pm1 posCr3 va = translate validPvhInitPhysMem posCr3 va` for ALL `va`,
+and preserving `StrictRoPtAuditInv pm1 posCr3 posGuardVa`! -/
+theorem pos_valid_pvh_ro_pt_nonvacuous :
+    posCr3.toNat % 4096 = 0 ∧
+    StrictRoPtAuditInv validPvhInitPhysMem posCr3 posGuardVa ∧
+    ∃ pm1 : PhysMem,
+      execRing0Stores posCr3 [⟨posDataVa, 0x42⟩] validPvhInitPhysMem = some pm1 ∧
+      pm1 posDataVa = 0x42 ∧
+      (∀ f : UInt64, IsVisitedPtFrame validPvhInitPhysMem posCr3 f →
+        ∀ p : UInt64, inFrame4k p f → pm1 p = validPvhInitPhysMem p) ∧
+      (∀ va : UInt64, translate pm1 posCr3 va = translate validPvhInitPhysMem posCr3 va) ∧
+      StrictRoPtAuditInv pm1 posCr3 posGuardVa := by
+  have ⟨hFrame, hTrans, hInv1⟩ :=
+    ro_pt_frames_immutable_under_ring0_writes posCr3 posGuardVa [⟨posDataVa, 0x42⟩]
+      validPvhInitPhysMem validPvhAfterDataStore validPvh_inv validPvh_exec_data
+  have hVal : validPvhAfterDataStore posDataVa = 0x42 :=
+    writeU8Phys_eq validPvhInitPhysMem posDataVa 0x42
+  exact ⟨by decide, validPvh_inv, validPvhAfterDataStore, validPvh_exec_data, hVal, hFrame, hTrans, hInv1⟩
 
 end NobleRoPtImmutabilitySem

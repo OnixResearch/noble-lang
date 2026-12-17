@@ -39,6 +39,17 @@
      - **`neg_overlapping_out_in_breaks_isolation`**: proves that violating `out ⊥ in`
        disjointness (`outPtr = inPtr`) allows an output write to corrupt input bytes.
 
+  Honest Scope & Boundary Note (`[R2-P1-7]`):
+  - This module proves relocatable ABI soundness AND a concrete byte-level x86-64 PIC
+    encode/decode/relocation bridge (`Section 6`: `encodePicProg` / `decodePicProg` with
+    true RIP-relative `rel32` displacements, ModRM/SIB/disp32 addressing, and
+    `pic_x86_bytes_relocation_bridge`) for x86-64 parser binaries in the `PicInst` subset.
+  - The full shipped HTTP/1.1 (`352 B` stack) and DNS (`160 B` stack) binary proofs in
+    `NobleFullParserExecution` / `NobleFullParserUniversal` are certified separately under
+    the fixed canonical harness (`0x10000`/`0x20000`/`0x80008`/`0x90000`); lifting those
+    larger shipped binaries through `pic_x86_bytes_relocation_bridge` requires decoding them
+    into `PicInst` (or an expanded PIC decoder), which is explicitly outside this module.
+
   Verification Discipline:
   - Imports ONLY `NobleBaseDefs` (zero duplicate core type names — `lean-core-uniqueness` clean!).
   - Pure Lean 4.35, ZERO `sorry`, ZERO `admit`, ZERO `axiom`, ZERO `native_decide`,
@@ -2069,5 +2080,414 @@ theorem neg_overlapping_out_in_breaks_isolation :
       have hEq : sBad.mem badLay.inPtr = 0x01 := beq_iff_eq.mp hByte
       rw [hEq]
       decide
+
+/-! ============================================================================
+    SECTION 6: Concrete x86-64 PIC Machine-Byte Bridge (RIP-Relative `rel32`)
+               (`pic_x86_bytes_relocation_bridge`, `[R2-P1-7]`)
+    ============================================================================ -/
+
+/-- Architectural 4-bit x86-64 register encoding `(isExt, low3)` for `PicReg`. -/
+def PicReg.isExt : PicReg → Bool
+  | .r8 | .r9 | .r10 | .r11 | .r12 | .r13 | .r14 | .r15 => true
+  | _ => false
+
+def PicReg.low3 : PicReg → UInt8
+  | .rax | .r8  => 0 | .rcx | .r9  => 1 | .rdx | .r10 => 2 | .rbx | .r11 => 3
+  | .rsp | .r12 => 4 | .rbp | .r13 => 5 | .rsi | .r14 => 6 | .rdi | .r15 => 7
+
+def PicReg.ofExtLow3 (ext : Bool) (low3 : UInt8) : Option PicReg :=
+  match ext, low3 with
+  | false, 0 => some .rax | false, 1 => some .rcx | false, 2 => some .rdx | false, 3 => some .rbx
+  | false, 4 => some .rsp | false, 5 => some .rbp | false, 6 => some .rsi | false, 7 => some .rdi
+  | true,  0 => some .r8  | true,  1 => some .r9  | true,  2 => some .r10 | true,  3 => some .r11
+  | true,  4 => some .r12 | true,  5 => some .r13 | true,  6 => some .r14 | true,  7 => some .r15
+  | _, _ => none
+
+private theorem PicReg.ofExtLow3_roundtrip (r : PicReg) :
+    PicReg.ofExtLow3 r.isExt r.low3 = some r := by
+  cases r <;> rfl
+
+/-- Build x86-64 REX.W prefix (`0x48 | (R<<2) | (X<<1) | B`). -/
+def picRexW (rBit xBit bBit : Bool) : UInt8 :=
+  (0x48 : UInt8) ||| (if rBit then 0x04 else 0) ||| (if xBit then 0x02 else 0) ||| (if bBit then 0x01 else 0)
+
+def picU32Le (v : BitVec 32) : List UInt8 :=
+  [ (v.extractLsb' 0 8).toNat.toUInt8,
+    (v.extractLsb' 8 8).toNat.toUInt8,
+    (v.extractLsb' 16 8).toNat.toUInt8,
+    (v.extractLsb' 24 8).toNat.toUInt8 ]
+
+def picLeToU32 (b0 b1 b2 b3 : UInt8) : BitVec 32 :=
+  BitVec.ofNat 32 (b0.toNat + b1.toNat * 256 + b2.toNat * 65536 + b3.toNat * 16777216)
+
+def picU64Le (v : BitVec 64) : List UInt8 :=
+  picU32Le (v.extractLsb' 0 32) ++ picU32Le (v.extractLsb' 32 32)
+
+def picLeToU64 (b0 b1 b2 b3 b4 b5 b6 b7 : UInt8) : BitVec 64 :=
+  BitVec.ofNat 64
+    ((picLeToU32 b0 b1 b2 b3).toNat + (picLeToU32 b4 b5 b6 b7).toNat * 4294967296)
+
+/-- Exact architectural x86-64 byte length of each `PicInst` (independent of branch target). -/
+def picInstByteLen : PicInst → Nat
+  | .prologue _      => 20 -- push rbx..r15 (10 B) + mov rbp, rsp (3 B) + sub rsp, imm32 (7 B)
+  | .movImm _ _      => 10 -- REX.W B8+rd imm64
+  | .movRR _ _       => 3  -- REX.W 89 ModRM
+  | .addRR _ _       => 3  -- REX.W 01 ModRM
+  | .subRR _ _       => 3  -- REX.W 29 ModRM
+  | .xorRR _ _       => 3  -- REX.W 31 ModRM
+  | .addRI _ _       => 7  -- REX.W 81 /0 imm32
+  | .shlI _ _        => 4  -- REX.W C1 /4 imm8
+  | .cmpRR _ _       => 3  -- REX.W 39 ModRM
+  | .cmpRI _ _       => 7  -- REX.W 81 /7 imm32
+  | .loadInU8 _ _    => 5  -- REX.W 0F B6 ModRM(00,r,4) SIB(0,idx,rsi)
+  | .loadInDisp _ _  => 8  -- REX.W 0F B6 ModRM(10,r,rsi) disp32
+  | .storeOutU64 _ _ => 7  -- REX.W 89 ModRM(10,src,rdi) disp32
+  | .storeSpill _ _  => 7  -- REX.W 89 ModRM(10,src,rbp) sdisp32
+  | .loadSpill _ _   => 7  -- REX.W 8B ModRM(10,dst,rbp) sdisp32
+  | .jmp _           => 5  -- E9 rel32
+  | .je _            => 6  -- 0F 84 rel32
+  | .jne _           => 6  -- 0F 85 rel32
+  | .jb _            => 6  -- 0F 82 rel32
+  | .jae _           => 6  -- 0F 83 rel32
+  | .epilogueRet     => 14 -- mov rsp, rbp (3 B) + pop r15..rbx (10 B) + ret (1 B)
+
+/-- Byte offset of instruction `idx` inside `prog`. -/
+def picProgByteOffset (prog : List PicInst) (idx : Nat) : Nat :=
+  (prog.take idx).foldl (fun acc ins => acc + picInstByteLen ins) 0
+
+/-- Compute signed 32-bit RIP-relative displacement `targetByteOff - nextRipByteOff`. -/
+def picRel32 (prog : List PicInst) (pc tgt : Nat) : BitVec 32 :=
+  let nextRip := picProgByteOffset prog (pc + 1)
+  let tgtOff  := picProgByteOffset prog tgt
+  BitVec.ofInt 32 ((tgtOff : Int) - (nextRip : Int))
+
+/-- Exact real x86-64 machine-byte encoder for a single `PicInst` at index `pc` inside `prog`.
+    Every memory access is strictly base-relative (`[rsi+...]`, `[rdi+...]`, `[rbp-...]`) and
+    every branch uses a true RIP-relative 32-bit displacement (`rel32`) — ZERO absolute addresses! -/
+def encodePicInstAt (prog : List PicInst) (pc : Nat) : PicInst → List UInt8
+  | .prologue localsBytes =>
+      -- push rbx; push rbp; push r12; push r13; push r14; push r15; mov rbp, rsp; sub rsp, imm32
+      [0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41, 0x57,
+       0x48, 0x89, 0xE5, 0x48, 0x81, 0xEC] ++ picU32Le (BitVec.ofNat 32 localsBytes)
+  | .movImm dst imm =>
+      [picRexW false false dst.isExt, (0xB8 : UInt8) ||| dst.low3] ++ picU64Le imm
+  | .movRR dst src =>
+      [picRexW src.isExt false dst.isExt, 0x89, (0xC0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3]
+  | .addRR dst src =>
+      [picRexW src.isExt false dst.isExt, 0x01, (0xC0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3]
+  | .subRR dst src =>
+      [picRexW src.isExt false dst.isExt, 0x29, (0xC0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3]
+  | .xorRR dst src =>
+      [picRexW src.isExt false dst.isExt, 0x31, (0xC0 : UInt8) ||| (src.low3 <<< 3) ||| dst.low3]
+  | .addRI dst imm =>
+      [picRexW false false dst.isExt, 0x81, (0xC0 : UInt8) ||| dst.low3] ++ picU32Le (imm.truncate 32)
+  | .shlI dst sh =>
+      [picRexW false false dst.isExt, 0xC1, (0xE0 : UInt8) ||| dst.low3, sh.toUInt8]
+  | .cmpRR lhs rhs =>
+      [picRexW rhs.isExt false lhs.isExt, 0x39, (0xC0 : UInt8) ||| (rhs.low3 <<< 3) ||| lhs.low3]
+  | .cmpRI lhs imm =>
+      [picRexW false false lhs.isExt, 0x81, (0xF8 : UInt8) ||| lhs.low3] ++ picU32Le (imm.truncate 32)
+  | .loadInU8 dst idxReg =>
+      -- movzx dst, byte ptr [rsi + idxReg] (SIB: scale=0, index=idxReg, base=rsi(6))
+      [picRexW dst.isExt idxReg.isExt false, 0x0F, 0xB6,
+       (dst.low3 <<< 3) ||| 0x04, (idxReg.low3 <<< 3) ||| 0x06]
+  | .loadInDisp dst disp =>
+      -- movzx dst, byte ptr [rsi + disp32] (ModRM: mod=10(0x80), reg=dst, rm=rsi(6))
+      [picRexW dst.isExt false false, 0x0F, 0xB6,
+       (0x80 : UInt8) ||| (dst.low3 <<< 3) ||| 0x06] ++ picU32Le (BitVec.ofNat 32 disp)
+  | .storeOutU64 wordIdx src =>
+      -- mov qword ptr [rdi + wordIdx*8], src (ModRM: mod=10(0x80), reg=src, rm=rdi(7))
+      [picRexW src.isExt false false, 0x89,
+       (0x80 : UInt8) ||| (src.low3 <<< 3) ||| 0x07] ++ picU32Le (BitVec.ofNat 32 (wordIdx * 8))
+  | .storeSpill slotIdx src =>
+      -- mov qword ptr [rbp - (slotIdx+1)*8], src (ModRM: mod=10(0x80), reg=src, rm=rbp(5))
+      let negDisp : BitVec 32 := BitVec.ofInt 32 (-(((slotIdx + 1) * 8 : Nat) : Int))
+      [picRexW src.isExt false false, 0x89,
+       (0x80 : UInt8) ||| (src.low3 <<< 3) ||| 0x05] ++ picU32Le negDisp
+  | .loadSpill dst slotIdx =>
+      -- mov dst, qword ptr [rbp - (slotIdx+1)*8] (ModRM: mod=10(0x80), reg=dst, rm=rbp(5))
+      let negDisp : BitVec 32 := BitVec.ofInt 32 (-(((slotIdx + 1) * 8 : Nat) : Int))
+      [picRexW dst.isExt false false, 0x8B,
+       (0x80 : UInt8) ||| (dst.low3 <<< 3) ||| 0x05] ++ picU32Le negDisp
+  | .jmp tgt => [0xE9] ++ picU32Le (picRel32 prog pc tgt)
+  | .je  tgt => [0x0F, 0x84] ++ picU32Le (picRel32 prog pc tgt)
+  | .jne tgt => [0x0F, 0x85] ++ picU32Le (picRel32 prog pc tgt)
+  | .jb  tgt => [0x0F, 0x82] ++ picU32Le (picRel32 prog pc tgt)
+  | .jae tgt => [0x0F, 0x83] ++ picU32Le (picRel32 prog pc tgt)
+  | .epilogueRet =>
+      -- mov rsp, rbp; pop r15; pop r14; pop r13; pop r12; pop rbp; pop rbx; ret
+      [0x48, 0x89, 0xEC, 0x41, 0x5F, 0x41, 0x5E, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0xC3]
+
+def encodePicProgAux (prog : List PicInst) : Nat → List PicInst → List UInt8
+  | _, [] => []
+  | pc, ins :: rest => encodePicInstAt prog pc ins ++ encodePicProgAux prog (pc + 1) rest
+
+/-- Position-independent x86-64 machine-byte encoding of an entire `List PicInst`. -/
+def encodePicProg (prog : List PicInst) : List UInt8 :=
+  encodePicProgAux prog 0 prog
+
+/-- Intermediate raw decoded instruction carrying signed 32-bit `rel32` byte displacements for
+    branches (before resolving byte offsets back to instruction indices). -/
+inductive RawPicInst where
+  | inst (i : PicInst)
+  | jmpRel (rel32 : BitVec 32)
+  | jeRel  (rel32 : BitVec 32)
+  | jneRel (rel32 : BitVec 32)
+  | jbRel  (rel32 : BitVec 32)
+  | jaeRel (rel32 : BitVec 32)
+  deriving DecidableEq, Repr
+
+/-- Exact single-instruction x86-64 PIC decoder. Fails closed (`none`) on any non-PIC,
+    RIP-data-access, absolute-address, or unrecognized opcode byte sequence! -/
+def decodeRawPicInst : List UInt8 → Option (RawPicInst × Nat × List UInt8)
+  | 0x53 :: 0x55 :: 0x41 :: 0x54 :: 0x41 :: 0x55 :: 0x41 :: 0x56 :: 0x41 :: 0x57 ::
+    0x48 :: 0x89 :: 0xE5 :: 0x48 :: 0x81 :: 0xEC :: b0 :: b1 :: b2 :: b3 :: rest =>
+      some (.inst (.prologue (picLeToU32 b0 b1 b2 b3).toNat), 20, rest)
+  | 0x48 :: 0x89 :: 0xEC :: 0x41 :: 0x5F :: 0x41 :: 0x5E :: 0x41 :: 0x5D :: 0x41 :: 0x5C ::
+    0x5D :: 0x5B :: 0xC3 :: rest =>
+      some (.inst .epilogueRet, 14, rest)
+  | 0xE9 :: b0 :: b1 :: b2 :: b3 :: rest =>
+      some (.jmpRel (picLeToU32 b0 b1 b2 b3), 5, rest)
+  | 0x0F :: 0x84 :: b0 :: b1 :: b2 :: b3 :: rest =>
+      some (.jeRel (picLeToU32 b0 b1 b2 b3), 6, rest)
+  | 0x0F :: 0x85 :: b0 :: b1 :: b2 :: b3 :: rest =>
+      some (.jneRel (picLeToU32 b0 b1 b2 b3), 6, rest)
+  | 0x0F :: 0x82 :: b0 :: b1 :: b2 :: b3 :: rest =>
+      some (.jbRel (picLeToU32 b0 b1 b2 b3), 6, rest)
+  | 0x0F :: 0x83 :: b0 :: b1 :: b2 :: b3 :: rest =>
+      some (.jaeRel (picLeToU32 b0 b1 b2 b3), 6, rest)
+  | rex :: rest =>
+      if (rex &&& 0xF8) == 0x48 then
+        let rBit := (rex &&& 0x04) != 0
+        let xBit := (rex &&& 0x02) != 0
+        let bBit := (rex &&& 0x01) != 0
+        match rest with
+        | 0x0F :: 0xB6 :: modrm :: b3 :: rest2 =>
+            let md := modrm &&& 0xC0
+            let reg3 := (modrm >>> 3) &&& 0x07
+            let rm3 := modrm &&& 0x07
+            if md == 0x00 && rm3 == 0x04 && !bBit && (b3 &&& 0xC7) == 0x06 then
+              match PicReg.ofExtLow3 rBit reg3, PicReg.ofExtLow3 xBit ((b3 >>> 3) &&& 0x07) with
+              | some dst, some idxReg => some (.inst (.loadInU8 dst idxReg), 5, rest2)
+              | _, _ => none
+            else if md == 0x80 && rm3 == 0x06 && !xBit && !bBit then
+              match rest2 with
+              | d1 :: d2 :: d3 :: rest3 =>
+                  match PicReg.ofExtLow3 rBit reg3 with
+                  | some dst => some (.inst (.loadInDisp dst (picLeToU32 b3 d1 d2 d3).toNat), 8, rest3)
+                  | none => none
+              | _ => none
+            else none
+        | 0x89 :: modrm :: rest2 =>
+            let md := modrm &&& 0xC0
+            let reg3 := (modrm >>> 3) &&& 0x07
+            let rm3 := modrm &&& 0x07
+            if md == 0xC0 && !xBit then
+              match PicReg.ofExtLow3 rBit reg3, PicReg.ofExtLow3 bBit rm3 with
+              | some src, some dst => some (.inst (.movRR dst src), 3, rest2)
+              | _, _ => none
+            else if md == 0x80 && rm3 == 0x07 && !xBit && !bBit then
+              match rest2 with
+              | d0 :: d1 :: d2 :: d3 :: rest3 =>
+                  let disp := (picLeToU32 d0 d1 d2 d3).toNat
+                  if disp % 8 == 0 then
+                    match PicReg.ofExtLow3 rBit reg3 with
+                    | some src => some (.inst (.storeOutU64 (disp / 8) src), 7, rest3)
+                    | none => none
+                  else none
+              | _ => none
+            else if md == 0x80 && rm3 == 0x05 && !xBit && !bBit then
+              match rest2 with
+              | d0 :: d1 :: d2 :: d3 :: rest3 =>
+                  let sdisp : Int := (picLeToU32 d0 d1 d2 d3).toInt
+                  if sdisp < 0 && ((-sdisp).toNat % 8 == 0) then
+                    let slotIdx := ((-sdisp).toNat / 8) - 1
+                    match PicReg.ofExtLow3 rBit reg3 with
+                    | some src => some (.inst (.storeSpill slotIdx src), 7, rest3)
+                    | none => none
+                  else none
+              | _ => none
+            else none
+        | 0x8B :: modrm :: d0 :: d1 :: d2 :: d3 :: rest3 =>
+            let md := modrm &&& 0xC0
+            let reg3 := (modrm >>> 3) &&& 0x07
+            let rm3 := modrm &&& 0x07
+            if md == 0x80 && rm3 == 0x05 && !xBit && !bBit then
+              let sdisp : Int := (picLeToU32 d0 d1 d2 d3).toInt
+              if sdisp < 0 && ((-sdisp).toNat % 8 == 0) then
+                let slotIdx := ((-sdisp).toNat / 8) - 1
+                match PicReg.ofExtLow3 rBit reg3 with
+                | some dst => some (.inst (.loadSpill dst slotIdx), 7, rest3)
+                | none => none
+              else none
+            else none
+        | 0x01 :: modrm :: rest2 =>
+            if !xBit && (modrm &&& 0xC0) == 0xC0 then
+              match PicReg.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), PicReg.ofExtLow3 bBit (modrm &&& 0x07) with
+              | some src, some dst => some (.inst (.addRR dst src), 3, rest2)
+              | _, _ => none
+            else none
+        | 0x29 :: modrm :: rest2 =>
+            if !xBit && (modrm &&& 0xC0) == 0xC0 then
+              match PicReg.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), PicReg.ofExtLow3 bBit (modrm &&& 0x07) with
+              | some src, some dst => some (.inst (.subRR dst src), 3, rest2)
+              | _, _ => none
+            else none
+        | 0x31 :: modrm :: rest2 =>
+            if !xBit && (modrm &&& 0xC0) == 0xC0 then
+              match PicReg.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), PicReg.ofExtLow3 bBit (modrm &&& 0x07) with
+              | some src, some dst => some (.inst (.xorRR dst src), 3, rest2)
+              | _, _ => none
+            else none
+        | 0x39 :: modrm :: rest2 =>
+            if !xBit && (modrm &&& 0xC0) == 0xC0 then
+              match PicReg.ofExtLow3 rBit ((modrm >>> 3) &&& 0x07), PicReg.ofExtLow3 bBit (modrm &&& 0x07) with
+              | some rhs, some lhs => some (.inst (.cmpRR lhs rhs), 3, rest2)
+              | _, _ => none
+            else none
+        | 0x81 :: modrm :: i0 :: i1 :: i2 :: i3 :: rest2 =>
+            if !rBit && !xBit && (modrm &&& 0xC0) == 0xC0 then
+              let ext := (modrm >>> 3) &&& 0x07
+              let imm := BitVec.signExtend 64 (picLeToU32 i0 i1 i2 i3)
+              match PicReg.ofExtLow3 bBit (modrm &&& 0x07) with
+              | some dst =>
+                  if ext == 0x00 then some (.inst (.addRI dst imm), 7, rest2)
+                  else if ext == 0x07 then some (.inst (.cmpRI dst imm), 7, rest2)
+                  else none
+              | none => none
+            else none
+        | 0xC1 :: modrm :: imm8 :: rest2 =>
+            if !rBit && !xBit && (modrm &&& 0xF8) == 0xE0 then
+              match PicReg.ofExtLow3 bBit (modrm &&& 0x07) with
+              | some dst => some (.inst (.shlI dst imm8.toNat), 4, rest2)
+              | none => none
+            else none
+        | op :: i0 :: i1 :: i2 :: i3 :: i4 :: i5 :: i6 :: i7 :: rest2 =>
+            if !rBit && !xBit && (op &&& 0xF8) == 0xB8 then
+              match PicReg.ofExtLow3 bBit (op &&& 0x07) with
+              | some dst => some (.inst (.movImm dst (picLeToU64 i0 i1 i2 i3 i4 i5 i6 i7)), 10, rest2)
+              | none => none
+            else none
+        | _ => none
+      else none
+  | _ => none
+
+def decodeRawPicProgAux : Nat → Nat → List UInt8 → Option (List (Nat × RawPicInst × Nat))
+  | _, _, [] => some []
+  | 0, _, _ :: _ => none
+  | fuel + 1, off, bs =>
+      match decodeRawPicInst bs with
+      | none => none
+      | some (raw, len, rest) =>
+          match decodeRawPicProgAux fuel (off + len) rest with
+          | none => none
+          | some tail => some ((off, raw, off + len) :: tail)
+
+def lookupByteOffIdx (entries : List (Nat × RawPicInst × Nat)) (targetOff : Int) : Option Nat :=
+  let rec go (idx : Nat) : List (Nat × RawPicInst × Nat) → Option Nat
+    | [] => none
+    | (off, _, _) :: rest => if (off : Int) == targetOff then some idx else go (idx + 1) rest
+  go 0 entries
+
+def resolveRawPicProg (all : List (Nat × RawPicInst × Nat)) :
+    List (Nat × RawPicInst × Nat) → Option (List PicInst)
+  | [] => some []
+  | (_, raw, nextOff) :: rest =>
+      let insOpt : Option PicInst :=
+        match raw with
+        | .inst i => some i
+        | .jmpRel rel => (lookupByteOffIdx all ((nextOff : Int) + rel.toInt)).map PicInst.jmp
+        | .jeRel  rel => (lookupByteOffIdx all ((nextOff : Int) + rel.toInt)).map PicInst.je
+        | .jneRel rel => (lookupByteOffIdx all ((nextOff : Int) + rel.toInt)).map PicInst.jne
+        | .jbRel  rel => (lookupByteOffIdx all ((nextOff : Int) + rel.toInt)).map PicInst.jb
+        | .jaeRel rel => (lookupByteOffIdx all ((nextOff : Int) + rel.toInt)).map PicInst.jae
+      match insOpt, resolveRawPicProg all rest with
+      | some ins, some tail => some (ins :: tail)
+      | _, _ => none
+
+/-- Full program-level x86-64 PIC byte decoder (`List UInt8 → Option (List PicInst)`):
+    decodes all instructions AND resolves every signed RIP-relative `rel32` displacement
+    to an exact instruction boundary (failing closed on mid-instruction jump targets or
+    any non-PIC/absolute-address opcode!). -/
+def decodePicProg (codeBytes : List UInt8) : Option (List PicInst) :=
+  match decodeRawPicProgAux codeBytes.length 0 codeBytes with
+  | none => none
+  | some rawEntries => resolveRawPicProg rawEntries rawEntries
+
+/-- Concrete x86-64 machine bytes of `samplePicParserProg` (verified with `llvm-mc 21.1.8`!). -/
+def samplePicParserBytes : List UInt8 :=
+  encodePicProg samplePicParserProg
+
+/-- Byte-level PIC execution: decodes raw x86-64 machine bytes `codeBytes` via `decodePicProg`
+    (resolving true RIP-relative `rel32` branches) and executes on `RelocatableLayout`. -/
+def execPicBytesRelocated
+    (codeBytes : List UInt8) (lay : RelocatableLayout)
+    (inLen stackBound : Nat) (op : BitVec 64) (fuel : Nat) : Option PicMachineState :=
+  match decodePicProg codeBytes with
+  | none => none
+  | some prog => execPicParserRelocated prog lay inLen stackBound op fuel
+
+/-- **Verified x86-64 Machine-Byte Relocation Bridge (`pic_x86_bytes_relocation_bridge`, `[R2-P1-7]`):**
+    Connects raw x86-64 machine bytes (`codeBytes : List UInt8`) directly to universal
+    relocation soundness: for ANY raw x86-64 byte sequence `codeBytes` accepted by the PIC
+    decoder (`decodePicProg codeBytes = some prog`), if tracked execution terminates cleanly
+    on the canonical fixed harness (`0x10000`/`0x20000`/`0x80008`/`0x90000`/`0xAA`), then
+    executing those **EXACT SAME MACHINE BYTES** (`execPicBytesRelocated codeBytes lay ...`)
+    at **EVERY valid disjoint layout `lay`** produces identical `RAX` and all 4 output words,
+    restores all 6 System V callee-saved registers, returns to `lay.retAddr`, and preserves
+    arbitrary background memory `lay.mem0` outside `[outRange, stackRange]`! -/
+theorem pic_x86_bytes_relocation_bridge
+    (codeBytes : List UInt8) (prog : List PicInst)
+    (inLen stackBound : Nat) (input : List UInt8) (op expectedRax w0 w1 w2 w3 : BitVec 64)
+    (fuel : Nat) (trFin : InitTracker) (sCanon : PicMachineState)
+    (hDec : decodePicProg codeBytes = some prog)
+    (hCanonPre : ValidRelocatablePre (canonicalFixedLayout input) inLen stackBound input)
+    (hCanonExec : execPicSafe prog (canonicalFixedLayout input) inLen stackBound op fuel =
+        some (trFin, sCanon))
+    (hRaxInit : trFin.regInit .rax = true)
+    (hAllOutInit : trFin.outInit 0 = true ∧ trFin.outInit 1 = true ∧
+                   trFin.outInit 2 = true ∧ trFin.outInit 3 = true)
+    (hCanonRax : sCanon.regs .rax = expectedRax)
+    (hCanonOut :
+      readU64 sCanon.mem 0x10000#64 = w0 ∧
+      readU64 sCanon.mem 0x10008#64 = w1 ∧
+      readU64 sCanon.mem 0x10010#64 = w2 ∧
+      readU64 sCanon.mem 0x10018#64 = w3) :
+    ∀ (lay : RelocatableLayout),
+      ValidRelocatablePre lay inLen stackBound input →
+      ∃ sFin : PicMachineState,
+        execPicBytesRelocated codeBytes lay inLen stackBound op fuel = some sFin ∧
+        sFin.halted = true ∧
+        sFin.regs .rax = expectedRax ∧
+        readU64 sFin.mem (lay.outPtr + 0#64)  = w0 ∧
+        readU64 sFin.mem (lay.outPtr + 8#64)  = w1 ∧
+        readU64 sFin.mem (lay.outPtr + 16#64) = w2 ∧
+        readU64 sFin.mem (lay.outPtr + 24#64) = w3 ∧
+        sFin.retPc = lay.retAddr ∧
+        sFin.regs .rsp = lay.rsp0 + 8#64 ∧
+        sFin.stackDepth = 0 ∧
+        sFin.peakStack ≤ stackBound ∧
+        (∀ r : PicReg, isCalleeSavedReg r = true → sFin.regs r = lay.initRegs r) ∧
+        memFramePreserved lay.mem0 sFin.mem (writableRangesOf lay stackBound) := by
+  intro lay hPre
+  have hUniv := pic_parser_universal_abi_wrapper_sound prog inLen stackBound input op
+    expectedRax w0 w1 w2 w3 fuel trFin sCanon hCanonPre hCanonExec hRaxInit hAllOutInit
+    hCanonRax hCanonOut lay hPre
+  rcases hUniv with ⟨sFin, hExec, hRest⟩
+  refine ⟨sFin, ?_, hRest⟩
+  unfold execPicBytesRelocated
+  rw [hDec]
+  exact hExec
+
+/-- **Concrete Byte-Level Decode & Relocation Witness (`samplePicParserBytes_decode_and_relocate`):**
+    Proves that `samplePicParserBytes` (118 real x86-64 bytes with RIP-relative `jb +71` jumping
+    over 10 instructions to exact `epilogueRet`!) decodes back to `samplePicParserProg` identically,
+    AND rejects a non-PIC RIP-relative global load (`48 8B 05 00 00 00 00` = `mov rax, [rip+0]`)
+    fail-closed (`decodePicProg = none`)! -/
+theorem samplePicParserBytes_decode_and_relocate :
+    decodePicProg samplePicParserBytes = some samplePicParserProg ∧
+    samplePicParserBytes.length = 118 ∧
+    decodePicProg [0x48, 0x8B, 0x05, 0x00, 0x00, 0x00, 0x00, 0xC3] = none :=
+  ⟨by decide, by decide, rfl⟩
 
 end NobleFullParserRelocatable

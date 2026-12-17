@@ -49,10 +49,43 @@ namespace NobleAffineConservationSem
     SECTION 1: Static Types (`TyVal`, `RootState`) & Program AST (`AfStmt`)
     ============================================================================ -/
 
-/-- Static stack value type matching `TyVal` in `crates/noble-ssa/src/affine_check.rs`. -/
+/-- Structured AST for Noble's affine stack language (`affine_check.rs`),
+including first-class quotations (`pushQuote`) and the `dip` combinator (`[R2-P2-10]`). -/
+inductive AfStmt where
+  | nop
+  | seq              (s1 s2 : AfStmt)
+  | pushData         (val : Nat)
+  | pushQuote        (q : AfStmt)
+  | bufLoad          (id : Nat)
+  | bufStore         (id : Nat)
+  | bufHandle        (id : Nat)
+  | bufFreeRoot      (id : Nat)
+  | stackBufLoad
+  | stackBufFree
+  | stackBufPairCall
+  | dup
+  | over
+  | drop
+  | swap
+  | rot
+  | dip              (body : AfStmt)
+  | pair
+  | unpair
+  | inl
+  | inr
+  | unaryArith
+  | binaryArith
+  | ifBranch         (thenBody elseBody : AfStmt)
+  | caseBranch       (leftBody rightBody : AfStmt)
+  | iterateLoop      (body : AfStmt)
+  deriving DecidableEq, Repr
+
+/-- Static stack value type matching `TyVal` in `crates/noble-ssa/src/affine_check.rs`
+(`Data`, move-only `LinearBuf`, and copyable first-class `Quote`). -/
 inductive TyVal where
   | data
   | linearBuf (rootId : Nat)
+  | quote     (q : AfStmt)
   deriving DecidableEq, Repr
 
 /-- Buffer parameter root lifecycle state matching `RootState` in `affine_check.rs`. -/
@@ -93,35 +126,8 @@ matching `before_linear_slots` / `after_linear_slots` in `affine_check.rs`. -/
 def linearBufPositions : TyStack → List (Nat × Nat)
   | [] => []
   | .data :: rest => linearBufPositions rest
+  | .quote _ :: rest => linearBufPositions rest
   | .linearBuf id :: rest => (rest.length, id) :: linearBufPositions rest
-
-/-- Structured AST for Noble's affine stack language (`affine_check.rs`). -/
-inductive AfStmt where
-  | nop
-  | seq              (s1 s2 : AfStmt)
-  | pushData         (val : Nat)
-  | bufLoad          (id : Nat)
-  | bufStore         (id : Nat)
-  | bufHandle        (id : Nat)
-  | bufFreeRoot      (id : Nat)
-  | stackBufLoad
-  | stackBufFree
-  | stackBufPairCall
-  | dup
-  | over
-  | drop
-  | swap
-  | rot
-  | pair
-  | unpair
-  | inl
-  | inr
-  | unaryArith
-  | binaryArith
-  | ifBranch         (thenBody elseBody : AfStmt)
-  | caseBranch       (leftBody rightBody : AfStmt)
-  | iterateLoop      (body : AfStmt)
-  deriving DecidableEq, Repr
 
 /-! ============================================================================
     SECTION 2: Hardened Static Checker (`checkAfStmt`)
@@ -142,6 +148,7 @@ def checkAfStmt (s : AfStmt) (rs : RootTable) (st : TyStack) : Option (RootTable
     | none => none
     | some (rs1, st1) => checkAfStmt s2 rs1 st1
   | .pushData _ => some (rs, .data :: st)
+  | .pushQuote q => some (rs, .quote q :: st)
   | .bufLoad id =>
     if !isLiveRoot rs id then none
     else
@@ -176,10 +183,12 @@ def checkAfStmt (s : AfStmt) (rs : RootTable) (st : TyStack) : Option (RootTable
   | .dup =>
     match st with
     | .data :: rest => some (rs, .data :: .data :: rest)
+    | .quote q :: rest => some (rs, .quote q :: .quote q :: rest)
     | _ => none
   | .over =>
     match st with
     | top :: .data :: rest => some (rs, .data :: top :: .data :: rest)
+    | top :: .quote q :: rest => some (rs, .quote q :: top :: .quote q :: rest)
     | _ => none
   | .drop =>
     match st with
@@ -193,6 +202,13 @@ def checkAfStmt (s : AfStmt) (rs : RootTable) (st : TyStack) : Option (RootTable
     match st with
     | c :: b :: a :: rest => some (rs, a :: c :: b :: rest)
     | _ => none
+  | .dip body =>
+    match st with
+    | saved :: rest =>
+      match checkAfStmt body rs rest with
+      | none => none
+      | some (rs1, st1) => some (rs1, saved :: st1)
+    | [] => none
   | .pair =>
     match st with
     | .data :: .data :: rest => some (rs, .data :: rest)
@@ -278,25 +294,28 @@ def setAlloc : AllocTable → Nat → AllocStatus → AllocTable
 /-- Runtime operand values, including sum/pair constructors so `neg_inl_laundering`
 can construct an authentic runtime value holding a laundered buffer handle. -/
 inductive ConcVal where
-  | data    (v : Nat)
-  | buf     (id : Nat)
-  | inlVal  (inner : ConcVal)
-  | inrVal  (inner : ConcVal)
-  | pairVal (a b : ConcVal)
+  | data     (v : Nat)
+  | buf      (id : Nat)
+  | quoteVal (q : AfStmt)
+  | inlVal   (inner : ConcVal)
+  | inrVal   (inner : ConcVal)
+  | pairVal  (a b : ConcVal)
   deriving DecidableEq, Repr
 
-/-- Extract a non-buffer scalar tag (`none` iff the value is a raw `.buf`). -/
+/-- Extract a non-buffer scalar tag (`none` iff the value is a raw `.buf` or `.quoteVal`). -/
 def ConcVal.scalarTag : ConcVal → Option Nat
   | .data v => some v
   | .inlVal _ => some 0
   | .inrVal _ => some 1
   | .pairVal _ _ => some 2
   | .buf _ => none
+  | .quoteVal _ => none
 
 /-- Extract all buffer IDs occurring anywhere inside a runtime `ConcVal`. -/
 def valBufIds : ConcVal → List Nat
   | .data _ => []
   | .buf id => [id]
+  | .quoteVal _ => []
   | .inlVal x => valBufIds x
   | .inrVal x => valBufIds x
   | .pairVal a b => valBufIds a ++ valBufIds b
@@ -344,11 +363,22 @@ def LinearConservation (m : ConcMachine) : Prop :=
   m.roots.length = m.heap.length
 
 /-- Concrete value matches its static `TyVal`:
-- `.data` contains ZERO buffer handles (`valBufIds v = []`),
-- `.linearBuf id` is literally `.buf id`. -/
+- `.data` contains ZERO buffer handles (`valBufIds v = []`) and is a pure non-quote data value
+  (so `unpair` / `caseBranch` / `scalarTag` never encounter `.quoteVal`),
+- `.linearBuf id` is literally `.buf id`,
+- `.quote q` is literally `.quoteVal q`. -/
+def ConcVal.isPureData : ConcVal → Prop
+  | .data _ => True
+  | .buf _ => False
+  | .quoteVal _ => False
+  | .inlVal x => x.isPureData
+  | .inrVal x => x.isPureData
+  | .pairVal a b => a.isPureData ∧ b.isPureData
+
 def ValMatches : TyVal → ConcVal → Prop
-  | .data, v => valBufIds v = []
+  | .data, v => v.isPureData
   | .linearBuf id, v => v = .buf id
+  | .quote q, v => v = .quoteVal q
 
 /-- Concrete operand stack matches static `TyStack` element-by-element. -/
 inductive StackMatches : TyStack → List ConcVal → Prop where
@@ -398,6 +428,7 @@ def evalAfStmt (s : AfStmt) (m : ConcMachine) : ExecResult :=
     | .fault f => .fault f
     | .ok m1 => evalAfStmt s2 m1
   | .pushData v => .ok { m with stack := .data v :: m.stack }
+  | .pushQuote q => .ok { m with stack := .quoteVal q :: m.stack }
   | .bufLoad id =>
     match getRoot m.roots id with
     | .moved => .fault (.useAfterFree id)
@@ -497,6 +528,13 @@ def evalAfStmt (s : AfStmt) (m : ConcMachine) : ExecResult :=
     match m.stack with
     | c :: b :: a :: rest => .ok { m with stack := a :: c :: b :: rest }
     | _ => .fault .stackUnderflow
+  | .dip body =>
+    match m.stack with
+    | saved :: rest =>
+      match evalAfStmt body { m with stack := rest } with
+      | .fault f => .fault f
+      | .ok m1 => .ok { m1 with stack := saved :: m1.stack }
+    | [] => .fault .stackUnderflow
   | .pair =>
     match m.stack with
     | b :: a :: rest => .ok { m with stack := .pairVal a b :: rest }
@@ -509,6 +547,7 @@ def evalAfStmt (s : AfStmt) (m : ConcMachine) : ExecResult :=
     | .inrVal x :: rest => .ok { m with stack := x :: x :: rest }
     | [] => .fault .stackUnderflow
     | .buf _ :: _ => .fault .typeError
+    | .quoteVal _ :: _ => .fault .typeError
   | .inl =>
     match m.stack with
     | v :: rest => .ok { m with stack := .inlVal v :: rest }
@@ -550,6 +589,7 @@ def evalAfStmt (s : AfStmt) (m : ConcMachine) : ExecResult :=
     | .pairVal a _ :: rest => evalAfStmt leftBody { m with stack := a :: rest }
     | [] => .fault .stackUnderflow
     | .buf _ :: _ => .fault .typeError
+    | .quoteVal _ :: _ => .fault .typeError
   | .iterateLoop body =>
     match m.stack with
     | v :: rest =>
@@ -888,7 +928,17 @@ private theorem rootsConserv_setMoved {tyRs concRs : RootTable} {id : Nat}
       rw [getRoot_set_ne concRs id j .moved hji]
       exact hc.2 j hj
 
-private theorem scalarTag_of_empty_bufs {v : ConcVal} (h : valBufIds v = []) :
+private theorem isPureData_valBufIds {v : ConcVal} (h : v.isPureData) : valBufIds v = [] := by
+  induction v with
+  | data _ => rfl
+  | buf _ => cases h
+  | quoteVal _ => cases h
+  | inlVal x ih => exact ih h
+  | inrVal x ih => exact ih h
+  | pairVal a b iha ihb =>
+      simp only [valBufIds, iha h.1, ihb h.2, List.append_nil]
+
+private theorem scalarTag_of_empty_bufs {v : ConcVal} (h : v.isPureData) :
     ∃ n : Nat, v.scalarTag = some n := by
   cases v with
   | data n => exact ⟨n, rfl⟩
@@ -896,6 +946,508 @@ private theorem scalarTag_of_empty_bufs {v : ConcVal} (h : valBufIds v = []) :
   | inrVal _ => exact ⟨1, rfl⟩
   | pairVal _ _ => exact ⟨2, rfl⟩
   | buf _ => cases h
+  | quoteVal _ => cases h
+
+private theorem evalIterate_frame (evalFn : ConcMachine → ExecResult)
+    (hstep : ∀ m m', evalFn m = .ok m' →
+      (∀ id, id ∈ allOwnedIds m' → id ∈ allOwnedIds m) ∧
+      (∀ id, id ∉ allOwnedIds m → getAlloc m'.heap id = getAlloc m.heap id)) :
+    ∀ (n : Nat) (m m' : ConcMachine),
+      evalIterate evalFn n m = .ok m' →
+      (∀ id, id ∈ allOwnedIds m' → id ∈ allOwnedIds m) ∧
+      (∀ id, id ∉ allOwnedIds m → getAlloc m'.heap id = getAlloc m.heap id) := by
+  intro n
+  induction n with
+  | zero => intro m m' h; cases h; exact ⟨fun _ hx => hx, fun _ _ => rfl⟩
+  | succ k ih =>
+      intro m m' h
+      unfold evalIterate at h
+      cases h1 : evalFn m with
+      | fault _ => rw [h1] at h; cases h
+      | ok m1 =>
+          rw [h1] at h
+          have ⟨hsub1, hheap1⟩ := hstep m m1 h1
+          have ⟨hsub2, hheap2⟩ := ih m1 m' h
+          refine ⟨fun id hid => hsub1 id (hsub2 id hid), fun id hnot => ?_⟩
+          have hnot1 : id ∉ allOwnedIds m1 := fun hm1 => hnot (hsub1 id hm1)
+          exact (hheap2 id hnot1).trans (hheap1 id hnot)
+
+/-- **Standalone Ownership & Heap Frame Lemma (`evalAfStmt_frame`, `[R2-P2-10]`)**:
+Every successful `evalAfStmt` execution:
+1. NEVER invents new owned buffer IDs (`allOwnedIds m' ⊆ allOwnedIds m`), AND
+2. NEVER modifies `m.heap` at any buffer ID outside `allOwnedIds m`!
+This makes `dip` over a stack-resident `LinearBuf id` sound without needing to expose
+the dipped handle to the `dip` body. -/
+private theorem evalAfStmt_frame (prog : AfStmt) :
+    ∀ (m m' : ConcMachine),
+      evalAfStmt prog m = .ok m' →
+      (∀ id, id ∈ allOwnedIds m' → id ∈ allOwnedIds m) ∧
+      (∀ id, id ∉ allOwnedIds m → getAlloc m'.heap id = getAlloc m.heap id) := by
+  induction prog with
+  | nop => intro m m' h; cases h; exact ⟨fun _ hx => hx, fun _ _ => rfl⟩
+  | seq s1 s2 ih1 ih2 =>
+      intro m m' h
+      unfold evalAfStmt at h
+      cases h1 : evalAfStmt s1 m with
+      | fault _ => rw [h1] at h; cases h
+      | ok m1 =>
+          rw [h1] at h
+          have ⟨hs1, hh1⟩ := ih1 m m1 h1
+          have ⟨hs2, hh2⟩ := ih2 m1 m' h
+          exact ⟨fun id hid => hs1 id (hs2 id hid),
+                 fun id hnot => (hh2 id (fun hm1 => hnot (hs1 id hm1))).trans (hh1 id hnot)⟩
+  | pushData v =>
+      intro m m' h; cases h
+      exact ⟨fun id hid => by simpa [allOwnedIds, stackBufIds, valBufIds] using hid, fun _ _ => rfl⟩
+  | pushQuote q =>
+      intro m m' h; cases h
+      exact ⟨fun id hid => by simpa [allOwnedIds, stackBufIds, valBufIds] using hid, fun _ _ => rfl⟩
+  | bufLoad id =>
+      intro m m' h; unfold evalAfStmt at h
+      cases h1 : getRoot m.roots id with
+      | moved => rw [h1] at h; cases h
+      | live =>
+          cases h2 : getAlloc m.heap id with
+          | freed => simp only [h1, h2] at h; cases h
+          | live =>
+              cases hst : m.stack with
+              | nil => simp only [h1, h2, hst] at h; cases h
+              | cons v vs =>
+                  cases ht : v.scalarTag with
+                  | none => simp only [h1, h2, hst, ht] at h; cases h
+                  | some idx =>
+                      simp only [h1, h2, hst, ht] at h; cases h
+                      refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+                      unfold allOwnedIds at hx ⊢; rw [hst]
+                      simp only [stackBufIds, valBufIds, List.nil_append] at hx ⊢
+                      rcases List.mem_append.mp hx with hs | hr
+                      · exact List.mem_append_left _ (List.mem_append_right _ hs)
+                      · exact List.mem_append_right _ hr
+  | bufStore id =>
+      intro m m' h; unfold evalAfStmt at h
+      cases h1 : getRoot m.roots id with
+      | moved => rw [h1] at h; cases h
+      | live =>
+          cases h2 : getAlloc m.heap id with
+          | freed => simp only [h1, h2] at h; cases h
+          | live =>
+              cases hst : m.stack with
+              | nil => simp only [h1, h2, hst] at h; cases h
+              | cons v1 rest1 =>
+                  cases rest1 with
+                  | nil => simp only [h1, h2, hst] at h; cases h
+                  | cons v2 vs =>
+                      cases ht1 : v1.scalarTag <;> cases ht2 : v2.scalarTag <;>
+                        simp only [h1, h2, hst, ht1, ht2] at h <;> try (cases h; done)
+                      cases h
+                      refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+                      unfold allOwnedIds at hx ⊢; rw [hst]
+                      simp only [stackBufIds]
+                      rcases List.mem_append.mp hx with hs | hr
+                      · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ hs))
+                      · exact List.mem_append_right _ hr
+  | bufHandle id =>
+      intro m m' h; unfold evalAfStmt at h
+      cases h1 : getRoot m.roots id with
+      | moved => rw [h1] at h; cases h
+      | live =>
+          cases h2 : getAlloc m.heap id with
+          | freed => simp only [h1, h2] at h; cases h
+          | live =>
+              simp only [h1, h2] at h; cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢
+              simp only [stackBufIds, valBufIds, List.cons_append, List.nil_append] at hx
+              rcases List.mem_cons.mp hx with rfl | hrest
+              · exact List.mem_append_right _ ((mem_liveRootIds_iff m.roots x).mpr h1)
+              · rcases List.mem_append.mp hrest with hs | hr
+                · exact List.mem_append_left _ hs
+                · exact List.mem_append_right _ ((liveRootIds_setMoved_mem m.roots id x).mp hr).2
+  | bufFreeRoot id =>
+      intro m m' h; unfold evalAfStmt at h
+      cases h1 : getRoot m.roots id with
+      | moved => rw [h1] at h; cases h
+      | live =>
+          cases h2 : getAlloc m.heap id with
+          | freed => simp only [h1, h2] at h; cases h
+          | live =>
+              simp only [h1, h2] at h; cases h
+              have hidMem : id ∈ allOwnedIds m :=
+                List.mem_append_right _ ((mem_liveRootIds_iff m.roots id).mpr h1)
+              refine ⟨fun x hx => ?_, fun x hnot => ?_⟩
+              · rcases List.mem_append.mp hx with hs | hr
+                · exact List.mem_append_left _ hs
+                · exact List.mem_append_right _ ((liveRootIds_setMoved_mem m.roots id x).mp hr).2
+              · have hne : x ≠ id := fun heq => hnot (heq ▸ hidMem)
+                exact getAlloc_set_ne m.heap id x .freed hne
+  | stackBufLoad =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v1 rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons v2 vs =>
+              cases v2 with
+              | data _ | quoteVal _ | inlVal _ | inrVal _ | pairVal _ _ => simp only [hst] at h; cases h
+              | buf id =>
+                  cases ht : v1.scalarTag with
+                  | none => simp only [hst, ht] at h; cases h
+                  | some idx =>
+                      cases ha : getAlloc m.heap id with
+                      | freed => simp only [hst, ht, ha] at h; cases h
+                      | live =>
+                          simp only [hst, ht, ha] at h; cases h
+                          refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+                          unfold allOwnedIds at hx ⊢; rw [hst]
+                          simp only [stackBufIds, valBufIds, List.nil_append] at hx ⊢
+                          rcases List.mem_append.mp hx with hs | hr
+                          · exact List.mem_append_left _ (List.mem_append_right _ hs)
+                          · exact List.mem_append_right _ hr
+  | stackBufFree =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          cases v with
+          | data _ | quoteVal _ | inlVal _ | inrVal _ | pairVal _ _ => simp only [hst] at h; cases h
+          | buf id =>
+              cases ha : getAlloc m.heap id with
+              | freed => simp only [hst, ha] at h; cases h
+              | live =>
+                  simp only [hst, ha] at h; cases h
+                  have hidMem : id ∈ allOwnedIds m := by
+                    unfold allOwnedIds; rw [hst]
+                    exact List.mem_append_left _ (by simp [stackBufIds, valBufIds])
+                  refine ⟨fun x hx => ?_, fun x hnot => ?_⟩
+                  · unfold allOwnedIds at hx ⊢; rw [hst]
+                    rcases List.mem_append.mp hx with hs | hr
+                    · exact List.mem_append_left _ (List.mem_append_right _ hs)
+                    · exact List.mem_append_right _ hr
+                  · exact getAlloc_set_ne m.heap id x .freed (fun heq => hnot (heq ▸ hidMem))
+  | stackBufPairCall =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v2 rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons v1 vs =>
+              cases v2 <;> try (simp only [hst] at h; cases h; done)
+              cases v1 <;> try (simp only [hst] at h; cases h; done)
+              rename_i r2 r1
+              simp only [hst] at h
+              split at h
+              · cases h
+              · cases ha1 : getAlloc m.heap r1 <;> cases ha2 : getAlloc m.heap r2 <;>
+                  simp only [ha1, ha2] at h <;> try (cases h; done)
+                cases h
+                have hr2Mem : r2 ∈ allOwnedIds m := by
+                  unfold allOwnedIds; rw [hst]; simp [stackBufIds, valBufIds]
+                have hr1Mem : r1 ∈ allOwnedIds m := by
+                  unfold allOwnedIds; rw [hst]; simp [stackBufIds, valBufIds]
+                refine ⟨fun x hx => ?_, fun x hnot => ?_⟩
+                · unfold allOwnedIds at hx ⊢; rw [hst]
+                  simp only [stackBufIds, valBufIds, List.nil_append] at hx ⊢
+                  rcases List.mem_append.mp hx with hs | hr
+                  · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ hs))
+                  · exact List.mem_append_right _ hr
+                · have hne2 : x ≠ r2 := fun heq => hnot (heq ▸ hr2Mem)
+                  have hne1 : x ≠ r1 := fun heq => hnot (heq ▸ hr1Mem)
+                  rw [getAlloc_set_ne _ r2 x .freed hne2, getAlloc_set_ne _ r1 x .freed hne1]
+  | dup =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          simp only [hst] at h; cases h
+          refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+          unfold allOwnedIds at hx ⊢; rw [hst]
+          simp only [stackBufIds] at hx ⊢
+          rcases List.mem_append.mp hx with hs | hr
+          · rcases List.mem_append.mp hs with h1 | h2
+            · exact List.mem_append_left _ (List.mem_append_left _ h1)
+            · exact List.mem_append_left _ h2
+          · exact List.mem_append_right _ hr
+  | over =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v1 rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons v2 vs =>
+              simp only [hst] at h; cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · rcases List.mem_append.mp hs with h1 | h2
+                · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_left _ h1))
+                · exact List.mem_append_left _ h2
+              · exact List.mem_append_right _ hr
+  | drop =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          simp only [hst] at h; cases h
+          refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+          unfold allOwnedIds at hx ⊢; rw [hst]
+          rcases List.mem_append.mp hx with hs | hr
+          · exact List.mem_append_left _ (List.mem_append_right _ hs)
+          · exact List.mem_append_right _ hr
+  | swap =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons vb rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons va vs =>
+              simp only [hst] at h; cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · rcases List.mem_append.mp hs with ha | hbs
+                · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_left _ ha))
+                · rcases List.mem_append.mp hbs with hb | hvs
+                  · exact List.mem_append_left _ (List.mem_append_left _ hb)
+                  · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ hvs))
+              · exact List.mem_append_right _ hr
+  | rot =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons vc rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons vb rest2 =>
+              cases rest2 with
+              | nil => simp only [hst] at h; cases h
+              | cons va vs =>
+                  simp only [hst] at h; cases h
+                  refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+                  unfold allOwnedIds at hx ⊢; rw [hst]
+                  simp only [stackBufIds] at hx ⊢
+                  rcases List.mem_append.mp hx with hs | hr
+                  · rcases List.mem_append.mp hs with ha | hcbvs
+                    · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_left _ ha)))
+                    · rcases List.mem_append.mp hcbvs with hc | hbvs
+                      · exact List.mem_append_left _ (List.mem_append_left _ hc)
+                      · rcases List.mem_append.mp hbvs with hb | hvs
+                        · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_left _ hb))
+                        · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ (List.mem_append_right _ hvs)))
+                  · exact List.mem_append_right _ hr
+  | dip body ihB =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons saved rest =>
+          simp only [hst] at h
+          cases hb : evalAfStmt body { m with stack := rest } with
+          | fault _ => rw [hb] at h; cases h
+          | ok m1 =>
+              rw [hb] at h; cases h
+              have ⟨hsub1, hheap1⟩ := ihB { m with stack := rest } m1 hb
+              have hAllM : allOwnedIds m = valBufIds saved ++ allOwnedIds { m with stack := rest } := by
+                unfold allOwnedIds; rw [hst]; simp only [stackBufIds, List.append_assoc]
+              refine ⟨fun x hx => ?_, fun x hnot => ?_⟩
+              · have hAllM' : allOwnedIds { m1 with stack := saved :: m1.stack } =
+                    valBufIds saved ++ allOwnedIds m1 := by
+                  unfold allOwnedIds; simp only [stackBufIds, List.append_assoc]
+                rw [hAllM'] at hx
+                rw [hAllM]
+                rcases List.mem_append.mp hx with hs | hm1
+                · exact List.mem_append_left _ hs
+                · exact List.mem_append_right _ (hsub1 x hm1)
+              · rw [hAllM] at hnot
+                have hnot0 : x ∉ allOwnedIds { m with stack := rest } :=
+                  fun h0 => hnot (List.mem_append_right _ h0)
+                exact hheap1 x hnot0
+  | pair =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons vb rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons va vs =>
+              simp only [hst] at h; cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds, valBufIds] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · rcases List.mem_append.mp hs with hab | hvs
+                · rcases List.mem_append.mp hab with ha | hb
+                  · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_left _ ha))
+                  · exact List.mem_append_left _ (List.mem_append_left _ hb)
+                · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ hvs))
+              · exact List.mem_append_right _ hr
+  | unpair =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          simp only [hst] at h
+          cases v with
+          | buf _ | quoteVal _ => cases h
+          | data n =>
+              cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]; simpa [stackBufIds, valBufIds] using hx
+          | inlVal y =>
+              cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds, valBufIds] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · rcases List.mem_append.mp hs with h1 | h2
+                · exact List.mem_append_left _ (List.mem_append_left _ h1)
+                · exact List.mem_append_left _ h2
+              · exact List.mem_append_right _ hr
+          | inrVal y =>
+              cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds, valBufIds] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · rcases List.mem_append.mp hs with h1 | h2
+                · exact List.mem_append_left _ (List.mem_append_left _ h1)
+                · exact List.mem_append_left _ h2
+              · exact List.mem_append_right _ hr
+          | pairVal a b =>
+              cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds, valBufIds] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · rcases List.mem_append.mp hs with hb | havs
+                · exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_right _ hb))
+                · rcases List.mem_append.mp havs with ha | hvs
+                  · exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ ha))
+                  · exact List.mem_append_left _ (List.mem_append_right _ hvs)
+              · exact List.mem_append_right _ hr
+  | inl =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          simp only [hst] at h; cases h
+          exact ⟨fun x hx => by unfold allOwnedIds at hx ⊢; rw [hst]; simpa [stackBufIds, valBufIds] using hx,
+                 fun _ _ => rfl⟩
+  | inr =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          simp only [hst] at h; cases h
+          exact ⟨fun x hx => by unfold allOwnedIds at hx ⊢; rw [hst]; simpa [stackBufIds, valBufIds] using hx,
+                 fun _ _ => rfl⟩
+  | unaryArith =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          cases ht : v.scalarTag with
+          | none => simp only [hst, ht] at h; cases h
+          | some n =>
+              simp only [hst, ht] at h; cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds, valBufIds, List.nil_append] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · exact List.mem_append_left _ (List.mem_append_right _ hs)
+              · exact List.mem_append_right _ hr
+  | binaryArith =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v2 rest1 =>
+          cases rest1 with
+          | nil => simp only [hst] at h; cases h
+          | cons v1 vs =>
+              cases ht1 : v1.scalarTag <;> cases ht2 : v2.scalarTag <;>
+                simp only [hst, ht1, ht2] at h <;> try (cases h; done)
+              cases h
+              refine ⟨fun x hx => ?_, fun _ _ => rfl⟩
+              unfold allOwnedIds at hx ⊢; rw [hst]
+              simp only [stackBufIds, valBufIds, List.nil_append] at hx ⊢
+              rcases List.mem_append.mp hx with hs | hr
+              · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_right _ hs))
+              · exact List.mem_append_right _ hr
+  | ifBranch tB eB ihT ihE =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          cases ht : v.scalarTag with
+          | none => simp only [hst, ht] at h; cases h
+          | some c =>
+              simp only [hst, ht] at h
+              have hAllM : allOwnedIds m = valBufIds v ++ allOwnedIds { m with stack := vs } := by
+                unfold allOwnedIds; rw [hst]; simp only [stackBufIds, List.append_assoc]
+              split at h
+              · have ⟨hs, hh⟩ := ihT { m with stack := vs } m' h
+                exact ⟨fun x hx => by rw [hAllM]; exact List.mem_append_right _ (hs x hx),
+                       fun x hnot => hh x (fun h0 => hnot (by rw [hAllM]; exact List.mem_append_right _ h0))⟩
+              · have ⟨hs, hh⟩ := ihE { m with stack := vs } m' h
+                exact ⟨fun x hx => by rw [hAllM]; exact List.mem_append_right _ (hs x hx),
+                       fun x hnot => hh x (fun h0 => hnot (by rw [hAllM]; exact List.mem_append_right _ h0))⟩
+  | caseBranch lB rB ihL ihR =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          simp only [hst] at h
+          cases v with
+          | buf _ | quoteVal _ => cases h
+          | inlVal x =>
+              have ⟨hs, hh⟩ := ihL { m with stack := x :: vs } m' h
+              have hEq : allOwnedIds { m with stack := x :: vs } = allOwnedIds m := by
+                unfold allOwnedIds; rw [hst]; simp [stackBufIds, valBufIds]
+              exact ⟨fun z hz => hEq ▸ hs z hz, fun z hnot => hh z (hEq ▸ hnot)⟩
+          | inrVal x =>
+              have ⟨hs, hh⟩ := ihR { m with stack := x :: vs } m' h
+              have hEq : allOwnedIds { m with stack := x :: vs } = allOwnedIds m := by
+                unfold allOwnedIds; rw [hst]; simp [stackBufIds, valBufIds]
+              exact ⟨fun z hz => hEq ▸ hs z hz, fun z hnot => hh z (hEq ▸ hnot)⟩
+          | data n =>
+              have hEq : allOwnedIds { m with stack := .data n :: vs } = allOwnedIds m := by
+                unfold allOwnedIds; rw [hst]
+              by_cases hn : n = 0
+              · simp only [hn, beq_self_eq_true, ↓reduceIte] at h
+                have ⟨hs, hh⟩ := ihL { m with stack := .data 0 :: vs } m' h
+                rw [hn] at hEq
+                exact ⟨fun z hz => hEq ▸ hs z hz, fun z hnot => hh z (hEq ▸ hnot)⟩
+              · simp only [beq_eq_false_iff_ne.mpr hn, Bool.false_eq_true, ↓reduceIte] at h
+                have ⟨hs, hh⟩ := ihR { m with stack := .data n :: vs } m' h
+                exact ⟨fun z hz => hEq ▸ hs z hz, fun z hnot => hh z (hEq ▸ hnot)⟩
+          | pairVal a b =>
+              have ⟨hs, hh⟩ := ihL { m with stack := a :: vs } m' h
+              have hSub : ∀ z, z ∈ allOwnedIds { m with stack := a :: vs } → z ∈ allOwnedIds m := by
+                intro z hz; unfold allOwnedIds at hz ⊢; rw [hst]; simp only [stackBufIds, valBufIds] at hz ⊢
+                rcases List.mem_append.mp hz with h1 | h2
+                · rcases List.mem_append.mp h1 with ha | hvs
+                  · exact List.mem_append_left _ (List.mem_append_left _ (List.mem_append_left _ ha))
+                  · exact List.mem_append_left _ (List.mem_append_right _ hvs)
+                · exact List.mem_append_right _ h2
+              exact ⟨fun z hz => hSub z (hs z hz), fun z hnot => hh z (fun h0 => hnot (hSub z h0))⟩
+  | iterateLoop body ihB =>
+      intro m m' h; unfold evalAfStmt at h
+      cases hst : m.stack with
+      | nil => simp only [hst] at h; cases h
+      | cons v vs =>
+          cases ht : v.scalarTag with
+          | none => simp only [hst, ht] at h; cases h
+          | some count =>
+              simp only [hst, ht] at h
+              have hAllM : allOwnedIds m = valBufIds v ++ allOwnedIds { m with stack := vs } := by
+                unfold allOwnedIds; rw [hst]; simp only [stackBufIds, List.append_assoc]
+              have ⟨hs, hh⟩ := evalIterate_frame (evalAfStmt body) ihB count { m with stack := vs } m' h
+              exact ⟨fun x hx => by rw [hAllM]; exact List.mem_append_right _ (hs x hx),
+                     fun x hnot => hh x (fun h0 => hnot (by rw [hAllM]; exact List.mem_append_right _ h0))⟩
 
 private theorem append_eq_nil_iff {a b : List Nat} (h : a ++ b = []) : a = [] ∧ b = [] := by
   cases a with
@@ -916,6 +1468,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
       rw [h1] at h
       exact (ih2 rs1 st1 rs' st' h).trans (ih1 rs st rs1 st1 h1)
   | pushData _ => intro _ _ _ _ h; cases h; rfl
+  | pushQuote _ => intro _ _ _ _ h; cases h; rfl
   | bufLoad id =>
     intro rs st rs' st' h
     unfold checkAfStmt at h
@@ -933,7 +1486,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
       | nil => cases h
       | cons t1 rest1 =>
         cases t1 with
-        | linearBuf _ => cases h
+        | linearBuf _ | quote _ => cases h
         | data =>
           cases rest1 with
           | nil => cases h
@@ -957,7 +1510,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t1 rest1 =>
       cases t1 with
-      | linearBuf _ => cases h
+      | linearBuf _ | quote _ => cases h
       | data =>
         cases rest1 with
         | nil => cases h
@@ -975,13 +1528,13 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t1 rest1 =>
       cases t1 with
-      | data => cases h
+      | data | quote _ => cases h
       | linearBuf r2 =>
         cases rest1 with
         | nil => cases h
         | cons t2 rest2 =>
           cases t2 with
-          | data => cases h
+          | data | quote _ => cases h
           | linearBuf r1 =>
             dsimp only at h
             split at h
@@ -1021,6 +1574,19 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
       cases rest1 with
       | nil => cases h
       | cons b rest2 => cases rest2 <;> cases h <;> rfl
+  | dip body ihB =>
+    intro rs st rs' st' h
+    unfold checkAfStmt at h
+    cases st with
+    | nil => cases h
+    | cons saved rest =>
+      dsimp only at h
+      cases hB : checkAfStmt body rs rest with
+      | none => rw [hB] at h; cases h
+      | some p =>
+        rcases p with ⟨rs1, st1⟩
+        rw [hB] at h; cases h
+        exact ihB rs rest rs' st1 hB
   | pair =>
     intro rs st rs' st' h
     unfold checkAfStmt at h
@@ -1028,7 +1594,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t1 rest1 =>
       cases t1 with
-      | linearBuf _ => cases h
+      | linearBuf _ | quote _ => cases h
       | data =>
         cases rest1 with
         | nil => cases h
@@ -1064,7 +1630,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t1 rest1 =>
       cases t1 with
-      | linearBuf _ => cases h
+      | linearBuf _ | quote _ => cases h
       | data =>
         cases rest1 with
         | nil => cases h
@@ -1076,7 +1642,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases h
+      | linearBuf _ | quote _ => cases h
       | data =>
         dsimp only at h
         cases hT : checkAfStmt tB rs rest with
@@ -1105,7 +1671,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases h
+      | linearBuf _ | quote _ => cases h
       | data =>
         dsimp only at h
         cases hL : checkAfStmt lB rs (.data :: rest) with
@@ -1134,7 +1700,7 @@ private theorem checkAfStmt_preserves_rootsLen (s : AfStmt) :
     | nil => cases h
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases h
+      | linearBuf _ | quote _ => cases h
       | data =>
         dsimp only at h
         cases hB : checkAfStmt body rs rest with
@@ -1257,6 +1823,11 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
     cases hchk
     exact ⟨{ m with stack := .data v :: m.stack }, rfl,
+      lc_push_empty rfl hlc, ⟨hsm.1, .cons trivial hsm.2⟩⟩
+  | pushQuote q =>
+    intro tyRs tyRs' tySt tySt' m hchk hlc hsm
+    cases hchk
+    exact ⟨{ m with stack := .quoteVal q :: m.stack }, rfl,
       lc_push_empty rfl hlc, ⟨hsm.1, .cons rfl hsm.2⟩⟩
   | bufLoad id =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1273,13 +1844,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
       | nil => cases hchk
       | cons t rest =>
         cases t with
-        | linearBuf _ => cases hchk
+        | linearBuf _ | quote _ => cases hchk
         | data =>
           cases hchk
           rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
           rcases scalarTag_of_empty_bufs hv with ⟨idx, htag⟩
           refine ⟨{ m with stack := .data (idx + id) :: vs }, ?_,
-            lc_replace_empty_top hst hv rfl hlc, ⟨hsm.1, .cons rfl hrest⟩⟩
+            lc_replace_empty_top hst (isPureData_valBufIds hv) rfl hlc, ⟨hsm.1, .cons trivial hrest⟩⟩
           simp only [evalAfStmt, hConcLive, hHeapLive, hst, htag]
   | bufStore id =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1296,13 +1867,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
       | nil => cases hchk
       | cons t1 rest1 =>
         cases t1 with
-        | linearBuf _ => cases hchk
+        | linearBuf _ | quote _ => cases hchk
         | data =>
           cases rest1 with
           | nil => cases hchk
           | cons t2 rest2 =>
             cases t2 with
-            | linearBuf _ => cases hchk
+            | linearBuf _ | quote _ => cases hchk
             | data =>
               cases hchk
               rcases stackMatches_cons_inv hsm.2 with ⟨v1, vs1, hst1, hv1, hrest1⟩
@@ -1310,8 +1881,8 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
               subst hst2
               rcases scalarTag_of_empty_bufs hv1 with ⟨_, htag1⟩
               rcases scalarTag_of_empty_bufs hv2 with ⟨_, htag2⟩
-              have hlc1 := lc_pop_empty_top hst1 hv1 hlc
-              have hlc2 := lc_pop_empty_top (m := { m with stack := v2 :: vs2 }) rfl hv2 hlc1
+              have hlc1 := lc_pop_empty_top hst1 (isPureData_valBufIds hv1) hlc
+              have hlc2 := lc_pop_empty_top (m := { m with stack := v2 :: vs2 }) rfl (isPureData_valBufIds hv2) hlc1
               refine ⟨{ m with stack := vs2 }, ?_, hlc2, ⟨hsm.1, hrest2⟩⟩
               simp only [evalAfStmt, hConcLive, hHeapLive, hst1, htag1, htag2]
   | bufHandle id =>
@@ -1390,13 +1961,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t1 rest1 =>
       cases t1 with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases rest1 with
         | nil => cases hchk
         | cons t2 rest2 =>
           cases t2 with
-          | data => cases hchk
+          | data | quote _ => cases hchk
           | linearBuf id =>
             cases hchk
             rcases stackMatches_cons_inv hsm.2 with ⟨v1, vs1, hst1, hv1, hrest1⟩
@@ -1406,13 +1977,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
             rcases scalarTag_of_empty_bufs hv1 with ⟨idx, htag⟩
             have hIdMem : id ∈ allOwnedIds m := by
               unfold allOwnedIds; rw [hst1]
-              have hv1' : valBufIds v1 = [] := hv1
+              have hv1' : valBufIds v1 = [] := isPureData_valBufIds hv1
               simp only [stackBufIds, hv1', valBufIds, List.nil_append, List.cons_append]
               exact List.mem_cons_self ..
             have hHeapLive := hlc.2.1 id hIdMem
             refine ⟨{ m with stack := .data (idx + id) :: .buf id :: vs2 }, ?_,
-              lc_replace_empty_top hst1 hv1 rfl hlc,
-              ⟨hsm.1, .cons rfl (.cons rfl hrest2)⟩⟩
+              lc_replace_empty_top hst1 (isPureData_valBufIds hv1) rfl hlc,
+              ⟨hsm.1, .cons trivial (.cons rfl hrest2)⟩⟩
             simp only [evalAfStmt, hst1, htag, hHeapLive]
   | stackBufFree =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1421,7 +1992,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | data => cases hchk
+      | data | quote _ => cases hchk
       | linearBuf id =>
         cases hchk
         rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
@@ -1450,13 +2021,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t1 rest1 =>
       cases t1 with
-      | data => cases hchk
+      | data | quote _ => cases hchk
       | linearBuf r2 =>
         cases rest1 with
         | nil => cases hchk
         | cons t2 rest2 =>
           cases t2 with
-          | data => cases hchk
+          | data | quote _ => cases hchk
           | linearBuf r1 =>
             dsimp only at hchk
             by_cases heq : r1 = r2
@@ -1481,7 +2052,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
                   let m' : ConcMachine := { m with
                     stack := .data 0 :: vs2,
                     heap := setAlloc (setAlloc m.heap r1 .freed) r2 .freed }
-                  refine ⟨m', ?_, ?_, ⟨hsm.1, .cons rfl hrest2⟩⟩
+                  refine ⟨m', ?_, ?_, ⟨hsm.1, .cons trivial hrest2⟩⟩
                   · simp only [evalAfStmt, hst1, beq_eq_false_iff_ne.mpr heq,
                       Bool.false_eq_true, ↓reduceIte, hLive1, hLive2]; rfl
                   · refine ⟨hndRest, ?_, ?_⟩
@@ -1508,7 +2079,16 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
         rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
         refine ⟨{ m with stack := v :: v :: vs }, ?_, ?_, ⟨hsm.1, .cons hv (.cons hv hrest)⟩⟩
         · unfold evalAfStmt; rw [hst]
-        · have hlc' := lc_push_empty hv hlc
+        · have hlc' := lc_push_empty (isPureData_valBufIds hv) hlc
+          rw [hst] at hlc'
+          exact hlc'
+      | quote q =>
+        cases hchk
+        rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
+        subst hv
+        refine ⟨{ m with stack := .quoteVal q :: .quoteVal q :: vs }, ?_, ?_, ⟨hsm.1, .cons rfl (.cons rfl hrest)⟩⟩
+        · unfold evalAfStmt; rw [hst]
+        · have hlc' := lc_push_empty (v := .quoteVal q) rfl hlc
           rw [hst] at hlc'
           exact hlc'
   | over =>
@@ -1530,7 +2110,18 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
           refine ⟨{ m with stack := v2 :: v1 :: v2 :: vs2 }, ?_, ?_,
             ⟨hsm.1, .cons hv2 (.cons hv1 (.cons hv2 hrest2))⟩⟩
           · unfold evalAfStmt; rw [hst1]
-          · have hlc' := lc_push_empty hv2 hlc
+          · have hlc' := lc_push_empty (isPureData_valBufIds hv2) hlc
+            rw [hst1] at hlc'
+            exact hlc'
+        | quote q =>
+          cases hchk
+          rcases stackMatches_cons_inv hsm.2 with ⟨v1, vs1, hst1, hv1, hrest1⟩
+          rcases stackMatches_cons_inv hrest1 with ⟨v2, vs2, hst2, hv2, hrest2⟩
+          subst hst2; subst hv2
+          refine ⟨{ m with stack := .quoteVal q :: v1 :: .quoteVal q :: vs2 }, ?_, ?_,
+            ⟨hsm.1, .cons rfl (.cons hv1 (.cons rfl hrest2))⟩⟩
+          · unfold evalAfStmt; rw [hst1]
+          · have hlc' := lc_push_empty (v := .quoteVal q) rfl hlc
             rw [hst1] at hlc'
             exact hlc'
   | drop =>
@@ -1618,6 +2209,48 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
                   · exact List.mem_append_left _ (List.mem_append_left _ hC)
                   · exact List.mem_append_left _ (List.mem_append_right _ (List.mem_append_left _ hB))
               · exact List.mem_append_right _ hR
+  | dip body ihB =>
+    intro tyRs tyRs' tySt tySt' m hchk hlc hsm
+    unfold checkAfStmt at hchk
+    cases tySt with
+    | nil => cases hchk
+    | cons savedTy restTy =>
+      dsimp only at hchk
+      cases hB : checkAfStmt body tyRs restTy with
+      | none => rw [hB] at hchk; cases hchk
+      | some pB =>
+        rcases pB with ⟨rs1, st1⟩
+        rw [hB] at hchk; cases hchk
+        rcases stackMatches_cons_inv hsm.2 with ⟨savedV, restV, hst, hsavedM, hrestM⟩
+        let m0 : ConcMachine := { m with stack := restV }
+        have hAllM : allOwnedIds m = valBufIds savedV ++ allOwnedIds m0 := by
+          unfold allOwnedIds; rw [hst]; simp only [stackBufIds, List.append_assoc, m0]
+        have hndSplit := hlc.1
+        rw [hAllM] at hndSplit
+        have hndSaved : Nodup (valBufIds savedV) := nodup_of_append_left hndSplit
+        have hndM0 : Nodup (allOwnedIds m0) := nodup_of_append_right hndSplit
+        have hdisj0 : ∀ x, x ∈ valBufIds savedV → x ∉ allOwnedIds m0 := nodup_append_disjoint hndSplit
+        have hlc0 : LinearConservation m0 := by
+          refine ⟨hndM0, fun x hx => hlc.2.1 x (by rw [hAllM]; exact List.mem_append_right _ hx), hlc.2.2⟩
+        rcases ihB tyRs tyRs' restTy st1 m0 hB hlc0 ⟨hsm.1, hrestM⟩ with ⟨m1, hev1, hlc1, hsm1⟩
+        have ⟨hsub1, hheap1⟩ := evalAfStmt_frame body m0 m1 hev1
+        let m' : ConcMachine := { m1 with stack := savedV :: m1.stack }
+        have hAllM' : allOwnedIds m' = valBufIds savedV ++ allOwnedIds m1 := by
+          unfold allOwnedIds; simp only [stackBufIds, List.append_assoc, m']
+        refine ⟨m', ?_, ?_, ⟨hsm1.1, .cons hsavedM hsm1.2⟩⟩
+        · unfold evalAfStmt; rw [hst]; dsimp only; rw [hev1]
+        · refine ⟨?_, ?_, hlc1.2.2⟩
+          · rw [hAllM']
+            exact nodup_append_intro hndSaved hlc1.1 (fun x hxS hx1 => hdisj0 x hxS (hsub1 x hx1))
+          · intro x hx
+            rw [hAllM'] at hx
+            rcases List.mem_append.mp hx with hxS | hx1
+            · have hnot0 : x ∉ allOwnedIds m0 := hdisj0 x hxS
+              have hheapEq : getAlloc m1.heap x = getAlloc m0.heap x := hheap1 x hnot0
+              change getAlloc m1.heap x = .live
+              rw [hheapEq]
+              exact hlc.2.1 x (by rw [hAllM]; exact List.mem_append_left _ hxS)
+            · exact hlc1.2.1 x hx1
   | pair =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
     unfold checkAfStmt at hchk
@@ -1625,26 +2258,26 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t1 rest1 =>
       cases t1 with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases rest1 with
         | nil => cases hchk
         | cons t2 rest2 =>
           cases t2 with
-          | linearBuf _ => cases hchk
+          | linearBuf _ | quote _ => cases hchk
           | data =>
             cases hchk
             rcases stackMatches_cons_inv hsm.2 with ⟨vb, vs1, hst1, hvb, hrest1⟩
             rcases stackMatches_cons_inv hrest1 with ⟨va, vs2, hst2, hva, hrest2⟩
             subst hst2
             have hp : valBufIds (.pairVal va vb) = [] := by
-              have ha' : valBufIds va = [] := hva
-              have hb' : valBufIds vb = [] := hvb
+              have ha' : valBufIds va = [] := isPureData_valBufIds hva
+              have hb' : valBufIds vb = [] := isPureData_valBufIds hvb
               simp only [valBufIds, ha', hb', List.append_nil]
-            have hlc1 := lc_pop_empty_top hst1 hvb hlc
-            have hlc2 := lc_replace_empty_top (m := { m with stack := va :: vs2 }) rfl hva hp hlc1
+            have hlc1 := lc_pop_empty_top hst1 (isPureData_valBufIds hvb) hlc
+            have hlc2 := lc_replace_empty_top (m := { m with stack := va :: vs2 }) rfl (isPureData_valBufIds hva) hp hlc1
             refine ⟨{ m with stack := .pairVal va vb :: vs2 }, ?_, hlc2,
-              ⟨hsm.1, .cons hp hrest2⟩⟩
+              ⟨hsm.1, .cons ⟨hva, hvb⟩ hrest2⟩⟩
             unfold evalAfStmt; rw [hst1]
   | unpair =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1653,38 +2286,40 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases hchk
         rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
         cases v with
         | buf _ => cases hv
+        | quoteVal _ => cases hv
         | data n =>
           have hlc1 := lc_push_empty (m := m) (v := .data n) rfl hlc
           rw [hst] at hlc1
           refine ⟨{ m with stack := .data n :: .data n :: vs }, ?_, hlc1,
-            ⟨hsm.1, .cons rfl (.cons rfl hrest)⟩⟩
+            ⟨hsm.1, .cons trivial (.cons trivial hrest)⟩⟩
           unfold evalAfStmt; rw [hst]
         | inlVal x =>
-          have hx : valBufIds x = [] := hv
-          have hlc1 := lc_replace_empty_top hst hv hx hlc
+          have hx : valBufIds x = [] := isPureData_valBufIds hv
+          have hlc1 := lc_replace_empty_top hst (isPureData_valBufIds hv) hx hlc
           have hlc2 := lc_push_empty (m := { m with stack := x :: vs }) hx hlc1
           refine ⟨{ m with stack := x :: x :: vs }, ?_, hlc2,
-            ⟨hsm.1, .cons hx (.cons hx hrest)⟩⟩
+            ⟨hsm.1, .cons hv (.cons hv hrest)⟩⟩
           unfold evalAfStmt; rw [hst]
         | inrVal x =>
-          have hx : valBufIds x = [] := hv
-          have hlc1 := lc_replace_empty_top hst hv hx hlc
+          have hx : valBufIds x = [] := isPureData_valBufIds hv
+          have hlc1 := lc_replace_empty_top hst (isPureData_valBufIds hv) hx hlc
           have hlc2 := lc_push_empty (m := { m with stack := x :: vs }) hx hlc1
           refine ⟨{ m with stack := x :: x :: vs }, ?_, hlc2,
-            ⟨hsm.1, .cons hx (.cons hx hrest)⟩⟩
+            ⟨hsm.1, .cons hv (.cons hv hrest)⟩⟩
           unfold evalAfStmt; rw [hst]
         | pairVal a b =>
-          have ⟨ha, hb⟩ := append_eq_nil_iff hv
-          have hlc1 := lc_replace_empty_top hst hv ha hlc
+          have ha : valBufIds a = [] := isPureData_valBufIds hv.1
+          have hb : valBufIds b = [] := isPureData_valBufIds hv.2
+          have hlc1 := lc_replace_empty_top hst (isPureData_valBufIds hv) ha hlc
           have hlc2 := lc_push_empty (m := { m with stack := a :: vs }) hb hlc1
           refine ⟨{ m with stack := b :: a :: vs }, ?_, hlc2,
-            ⟨hsm.1, .cons hb (.cons ha hrest)⟩⟩
+            ⟨hsm.1, .cons hv.2 (.cons hv.1 hrest)⟩⟩
           unfold evalAfStmt; rw [hst]
   | inl =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1693,12 +2328,12 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases hchk
         rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
         refine ⟨{ m with stack := .inlVal v :: vs }, ?_,
-          lc_replace_empty_top hst hv hv hlc, ⟨hsm.1, .cons hv hrest⟩⟩
+          lc_replace_empty_top hst (isPureData_valBufIds hv) (isPureData_valBufIds hv) hlc, ⟨hsm.1, .cons hv hrest⟩⟩
         unfold evalAfStmt; rw [hst]
   | inr =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1707,12 +2342,12 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases hchk
         rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
         refine ⟨{ m with stack := .inrVal v :: vs }, ?_,
-          lc_replace_empty_top hst hv hv hlc, ⟨hsm.1, .cons hv hrest⟩⟩
+          lc_replace_empty_top hst (isPureData_valBufIds hv) (isPureData_valBufIds hv) hlc, ⟨hsm.1, .cons hv hrest⟩⟩
         unfold evalAfStmt; rw [hst]
   | unaryArith =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1721,13 +2356,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases hchk
         rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
         rcases scalarTag_of_empty_bufs hv with ⟨n, htag⟩
         refine ⟨{ m with stack := .data (n + 1) :: vs }, ?_,
-          lc_replace_empty_top hst hv rfl hlc, ⟨hsm.1, .cons rfl hrest⟩⟩
+          lc_replace_empty_top hst (isPureData_valBufIds hv) rfl hlc, ⟨hsm.1, .cons trivial hrest⟩⟩
         simp only [evalAfStmt, hst, htag]
   | binaryArith =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1736,13 +2371,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t1 rest1 =>
       cases t1 with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         cases rest1 with
         | nil => cases hchk
         | cons t2 rest2 =>
           cases t2 with
-          | linearBuf _ => cases hchk
+          | linearBuf _ | quote _ => cases hchk
           | data =>
             cases hchk
             rcases stackMatches_cons_inv hsm.2 with ⟨v2, vs1, hst1, hv2, hrest1⟩
@@ -1750,11 +2385,11 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
             subst hst2
             rcases scalarTag_of_empty_bufs hv1 with ⟨a, htag1⟩
             rcases scalarTag_of_empty_bufs hv2 with ⟨b, htag2⟩
-            have hlc1 := lc_pop_empty_top hst1 hv2 hlc
+            have hlc1 := lc_pop_empty_top hst1 (isPureData_valBufIds hv2) hlc
             have hlc2 := lc_replace_empty_top (m := { m with stack := v1 :: vs2 })
-              (v' := .data (a * b + a + b)) rfl hv1 rfl hlc1
+              (v' := .data (a * b + a + b)) rfl (isPureData_valBufIds hv1) rfl hlc1
             refine ⟨{ m with stack := .data (a * b + a + b) :: vs2 }, ?_, hlc2,
-              ⟨hsm.1, .cons rfl hrest2⟩⟩
+              ⟨hsm.1, .cons trivial hrest2⟩⟩
             simp only [evalAfStmt, hst1, htag1, htag2]
   | ifBranch tB eB ihT ihE =>
     intro tyRs tyRs' tySt tySt' m hchk hlc hsm
@@ -1763,7 +2398,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         dsimp only at hchk
         cases hT : checkAfStmt tB tyRs rest with
@@ -1786,7 +2421,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
                 joinRoots_length tRs eRs (hlT.trans hlE.symm)
               rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
               rcases scalarTag_of_empty_bufs hv with ⟨c, htag⟩
-              have hlcPop := lc_pop_empty_top hst hv hlc
+              have hlcPop := lc_pop_empty_top hst (isPureData_valBufIds hv) hlc
               by_cases hc : c = 0
               · rcases ihE tyRs eRs rest eSt { m with stack := vs } hE hlcPop ⟨hsm.1, hrest⟩ with
                   ⟨m', hev', hlc', hsm'⟩
@@ -1812,7 +2447,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         dsimp only at hchk
         cases hL : checkAfStmt lB tyRs (.data :: rest) with
@@ -1836,28 +2471,29 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
               rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
               cases v with
               | buf _ => cases hv
+              | quoteVal _ => cases hv
               | inlVal x =>
-                have hx : valBufIds x = [] := hv
-                have hlcX := lc_replace_empty_top hst hv hx hlc
+                have hx : valBufIds x = [] := isPureData_valBufIds hv
+                have hlcX := lc_replace_empty_top hst (isPureData_valBufIds hv) hx hlc
                 rcases ihL tyRs lRs (.data :: rest) lSt { m with stack := x :: vs } hL hlcX
-                    ⟨hsm.1, .cons hx hrest⟩ with ⟨m', hev', hlc', hsm'⟩
+                    ⟨hsm.1, .cons hv hrest⟩ with ⟨m', hev', hlc', hsm'⟩
                 refine ⟨m', ?_, hlc', ⟨⟨hlJoin.trans hsm'.1.1,
                   fun j hj => hsm'.1.2 j (getRoot_join_live_left lRs rRs j hj)⟩, hsm'.2⟩⟩
                 unfold evalAfStmt; rw [hst]; exact hev'
               | inrVal x =>
-                have hx : valBufIds x = [] := hv
-                have hlcX := lc_replace_empty_top hst hv hx hlc
+                have hx : valBufIds x = [] := isPureData_valBufIds hv
+                have hlcX := lc_replace_empty_top hst (isPureData_valBufIds hv) hx hlc
                 rcases ihR tyRs rRs (.data :: rest) rSt { m with stack := x :: vs } hR hlcX
-                    ⟨hsm.1, .cons hx hrest⟩ with ⟨m', hev', hlc', hsm'⟩
+                    ⟨hsm.1, .cons hv hrest⟩ with ⟨m', hev', hlc', hsm'⟩
                 refine ⟨m', ?_, hlc', ⟨⟨hlJoin.trans (hlL.trans (hlR.symm.trans hsm'.1.1)),
                   fun j hj => hsm'.1.2 j (getRoot_join_live_right lRs rRs j hj)⟩,
                   hStEq.symm ▸ hsm'.2⟩⟩
                 unfold evalAfStmt; rw [hst]; exact hev'
               | pairVal a b =>
-                have ⟨ha, _⟩ := append_eq_nil_iff hv
-                have hlcA := lc_replace_empty_top hst hv ha hlc
+                have ha : valBufIds a = [] := isPureData_valBufIds hv.1
+                have hlcA := lc_replace_empty_top hst (isPureData_valBufIds hv) ha hlc
                 rcases ihL tyRs lRs (.data :: rest) lSt { m with stack := a :: vs } hL hlcA
-                    ⟨hsm.1, .cons ha hrest⟩ with ⟨m', hev', hlc', hsm'⟩
+                    ⟨hsm.1, .cons hv.1 hrest⟩ with ⟨m', hev', hlc', hsm'⟩
                 refine ⟨m', ?_, hlc', ⟨⟨hlJoin.trans hsm'.1.1,
                   fun j hj => hsm'.1.2 j (getRoot_join_live_left lRs rRs j hj)⟩, hsm'.2⟩⟩
                 unfold evalAfStmt; rw [hst]; exact hev'
@@ -1868,13 +2504,13 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
                   rw [hmEq]; exact hlc
                 by_cases hd : d = 0
                 · rcases ihL tyRs lRs (.data :: rest) lSt { m with stack := .data d :: vs } hL
-                      hlcD ⟨hsm.1, .cons rfl hrest⟩ with ⟨m', hev', hlc', hsm'⟩
+                      hlcD ⟨hsm.1, .cons trivial hrest⟩ with ⟨m', hev', hlc', hsm'⟩
                   refine ⟨m', ?_, hlc', ⟨⟨hlJoin.trans hsm'.1.1,
                     fun j hj => hsm'.1.2 j (getRoot_join_live_left lRs rRs j hj)⟩, hsm'.2⟩⟩
                   simp only [evalAfStmt, hst, hd, beq_self_eq_true, ↓reduceIte]; exact hd ▸ hev'
                 · have hne : (d == 0) = false := beq_eq_false_iff_ne.mpr hd
                   rcases ihR tyRs rRs (.data :: rest) rSt { m with stack := .data d :: vs } hR
-                      hlcD ⟨hsm.1, .cons rfl hrest⟩ with ⟨m', hev', hlc', hsm'⟩
+                      hlcD ⟨hsm.1, .cons trivial hrest⟩ with ⟨m', hev', hlc', hsm'⟩
                   refine ⟨m', ?_, hlc', ⟨⟨hlJoin.trans (hlL.trans (hlR.symm.trans hsm'.1.1)),
                     fun j hj => hsm'.1.2 j (getRoot_join_live_right lRs rRs j hj)⟩,
                     hStEq.symm ▸ hsm'.2⟩⟩
@@ -1888,7 +2524,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
     | nil => cases hchk
     | cons t rest =>
       cases t with
-      | linearBuf _ => cases hchk
+      | linearBuf _ | quote _ => cases hchk
       | data =>
         dsimp only at hchk
         cases hB : checkAfStmt body tyRs rest with
@@ -1909,7 +2545,7 @@ theorem affine_check_preserves_linear_conservation (prog : AfStmt) :
             rw [hRsEq, hStEq] at hB
             rcases stackMatches_cons_inv hsm.2 with ⟨v, vs, hst, hv, hrest⟩
             rcases scalarTag_of_empty_bufs hv with ⟨count, htag⟩
-            have hlcPop := lc_pop_empty_top hst hv hlc
+            have hlcPop := lc_pop_empty_top hst (isPureData_valBufIds hv) hlc
             have hstep := ihB tyRs tyRs rest rest
             rcases evalIterate_preserves body tyRs rest (fun m0 h0 hs0 => hstep m0 hB h0 hs0)
                 count { m with stack := vs } hlcPop ⟨hsm.1, hrest⟩ with
@@ -1934,7 +2570,7 @@ private theorem stackMatches_map_data (xs : List Nat) :
     StackMatches (List.replicate xs.length TyVal.data) (xs.map ConcVal.data) := by
   induction xs with
   | nil => exact .nil
-  | cons _ _ ih => exact .cons rfl ih
+  | cons _ _ ih => exact .cons trivial ih
 
 private theorem getAlloc_replicate_live (n id : Nat) :
     id < n → getAlloc (List.replicate n AllocStatus.live) id = .live := by
@@ -2134,5 +2770,128 @@ theorem neg_inl_laundering_duplicates_handle :
   have hnd : Nodup [0, 0] := hlc.1
   cases hnd with
   | cons hnot _ => exact hnot (List.mem_cons_self ..)
+
+/-! ============================================================================
+    SECTION 7: Stack-Popped `Quote` + `dip` Combinator & Witnesses (`[R2-P2-10]`)
+    ============================================================================ -/
+
+/-- Exact stack-popped `dip` rule matching `affine_check.rs` (L341-348):
+pops `TyVal.quote q` then `saved` from the stack, checks `q` against `rest`,
+and restores `saved` on top. -/
+def checkDipQuote (rs : RootTable) (st : TyStack) : Option (RootTable × TyStack) :=
+  match st with
+  | .quote q :: saved :: rest =>
+    match checkAfStmt q rs rest with
+    | none => none
+    | some (rs1, st1) => some (rs1, saved :: st1)
+  | _ => none
+
+/-- Concrete stack-popped `dip` execution matching `checkDipQuote`. -/
+def evalDipQuote (m : ConcMachine) : ExecResult :=
+  match m.stack with
+  | .quoteVal q :: saved :: rest =>
+    match evalAfStmt q { m with stack := rest } with
+    | .fault f => .fault f
+    | .ok m1 => .ok { m1 with stack := saved :: m1.stack }
+  | [] | [_] => .fault .stackUnderflow
+  | _ => .fault .typeError
+
+/-- **Stack-Popped `Quote`/`dip` Conservation Theorem (`dipQuote_preserves_linear_conservation`)**:
+Popping a first-class `Quote` and arbitrary `saved` value (including a move-only `LinearBuf`!)
+from the stack and executing `dip` preserves `LinearConservation` and `StateMatches`! -/
+theorem dipQuote_preserves_linear_conservation
+    (tyRs tyRs' : RootTable) (tySt tySt' : TyStack) (m : ConcMachine)
+    (hchk : checkDipQuote tyRs tySt = some (tyRs', tySt'))
+    (hlc : LinearConservation m)
+    (hsm : StateMatches tyRs tySt m) :
+    ∃ m' : ConcMachine,
+      evalDipQuote m = .ok m' ∧
+      LinearConservation m' ∧
+      StateMatches tyRs' tySt' m' := by
+  unfold checkDipQuote at hchk
+  cases tySt with
+  | nil => cases hchk
+  | cons tq rest1 =>
+    cases tq with
+    | data | linearBuf _ => cases hchk
+    | quote q =>
+      cases rest1 with
+      | nil => cases hchk
+      | cons savedTy restTy =>
+        dsimp only at hchk
+        cases hB : checkAfStmt q tyRs restTy with
+        | none => rw [hB] at hchk; cases hchk
+        | some pB =>
+          rcases pB with ⟨rs1, st1⟩
+          rw [hB] at hchk; cases hchk
+          rcases stackMatches_cons_inv hsm.2 with ⟨vq, vs1, hst1, hvq, hrest1⟩
+          subst hvq
+          rcases stackMatches_cons_inv hrest1 with ⟨savedV, restV, hst2, hsavedM, hrestM⟩
+          subst hst2
+          have hlcPopQ := lc_pop_empty_top hst1 (v := .quoteVal q) rfl hlc
+          have hDipChk : checkAfStmt (.dip q) tyRs (savedTy :: restTy) = some (tyRs', savedTy :: st1) := by
+            simp only [checkAfStmt, hB]
+          have ⟨m', hev, hlc', hsm'⟩ :=
+            affine_check_preserves_linear_conservation (.dip q) tyRs tyRs' (savedTy :: restTy) (savedTy :: st1)
+              { m with stack := savedV :: restV } hDipChk hlcPopQ ⟨hsm.1, .cons hsavedM hrestM⟩
+          refine ⟨m', ?_, hlc', hsm'⟩
+          unfold evalDipQuote; rw [hst1]
+          simpa [evalAfStmt] using hev
+
+/-- **Positive Witness (`pos_dip_preserves_linear_buf`, `[R2-P2-10]`)**:
+Moving `buf0.handle` onto the stack, executing `dip [pushData 42]` while `LinearBuf 0` is
+saved above the stack, then loading and freeing `buf0` passes `checkAfStmt` and preserves
+`LinearConservation` with zero faults! -/
+theorem pos_dip_preserves_linear_buf :
+    let prog : AfStmt :=
+      .seq (.bufHandle 0)
+        (.seq (.dip (.pushData 42))
+          (.seq .swap
+            (.seq .stackBufLoad
+              (.seq .drop .stackBufFree))))
+    checkAfStmt prog [.live] [] = some ([.moved], []) ∧
+    ∃ m' : ConcMachine,
+      evalAfStmt prog (mkInitMachine 1 []) = .ok m' ∧
+      LinearConservation m' ∧
+      StateMatches [.moved] [] m' := by
+  refine ⟨by decide, ?_⟩
+  exact affine_check_init_linear_conservation 1 []
+    (.seq (.bufHandle 0) (.seq (.dip (.pushData 42)) (.seq .swap (.seq .stackBufLoad (.seq .drop .stackBufFree)))))
+    [.moved] [] (by decide)
+
+/-- **Positive Witness (`pos_quote_dup_and_dip_sound`, `[R2-P2-10]`)**:
+First-class `Quote` values can be duplicated via `dup` and executed via `dipQuote` over a
+live `LinearBuf 0` without violating linear conservation! -/
+theorem pos_quote_dup_and_dip_sound :
+    let q : AfStmt := .pushData 7
+    let prep : AfStmt := .seq (.bufHandle 0) (.seq (.pushQuote q) .dup)
+    checkAfStmt prep [.live] [] = some ([.moved], [.quote q, .quote q, .linearBuf 0]) ∧
+    checkDipQuote [.moved] [.quote q, .linearBuf 0] = some ([.moved], [.linearBuf 0, .data]) ∧
+    ∃ m1 m2 : ConcMachine,
+      evalAfStmt (.seq (.bufHandle 0) (.pushQuote q)) (mkInitMachine 1 []) = .ok m1 ∧
+      evalDipQuote m1 = .ok m2 ∧
+      LinearConservation m2 ∧
+      StateMatches [.moved] [.linearBuf 0, .data] m2 := by
+  refine ⟨by decide, by decide, ?_⟩
+  have ⟨m1, hev1, hlc1, hsm1⟩ :=
+    affine_check_init_linear_conservation 1 [] (.seq (.bufHandle 0) (.pushQuote (.pushData 7)))
+      [.moved] [.quote (.pushData 7), .linearBuf 0] (by decide)
+  have ⟨m2, hev2, hlc2, hsm2⟩ :=
+    dipQuote_preserves_linear_conservation [.moved] [.moved]
+      [.quote (.pushData 7), .linearBuf 0] [.linearBuf 0, .data] m1 (by decide) hlc1 hsm1
+  exact ⟨m1, m2, hev1, hev2, hlc2, hsm2⟩
+
+/-- **Negative Control 4 (`neg_dip_cannot_free_dipped_root`, `[R2-P2-10]`)**:
+While `LinearBuf 0` is saved by `dip`, root `0` is `.moved` so `dip [bufFreeRoot 0]` is
+REJECTED by `checkAfStmt` (`= none`)! -/
+theorem neg_dip_cannot_free_dipped_root :
+    checkAfStmt (.seq (.bufHandle 0) (.dip (.bufFreeRoot 0))) [.live] [] = none := rfl
+
+/-- **Negative Control 5 (`neg_iterate_quote_stack_mismatch_rejected`, `[R2-P2-10]`)**:
+Matching `affine_check.rs`'s exact `body_stack == stack` rule for `iterate`: a loop body
+that pushes a `Quote` (leaving `linearBufPositions` unchanged but changing the stack!) is
+REJECTED by `checkAfStmt` (`= none`)! -/
+theorem neg_iterate_quote_stack_mismatch_rejected :
+    checkAfStmt (.iterateLoop (.pushQuote .nop)) [.live] [.data] = none := rfl
 
 end NobleAffineConservationSem
