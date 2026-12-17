@@ -40,11 +40,13 @@ use noble_verify_core::vcgen_refine_pipeline::{
     verify_native_refine_export_nostd, AnnotatedNssaSpec, AnnotatedSpecConfig,
     ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
     CALLEE_SAVED_VALID_MASK, E_VCGEN_BOUND_MISMATCH, E_VCGEN_HINT_DISPLACED,
-    E_VCGEN_POST_UNPROVED, E_VCGEN_SPEC_MISMATCH, E_VCGEN_TAMPERED_BYTES, VCGEN_DEF_ABI_ID,
-    VCGEN_DEF_ARTIFACT_BYTES, VCGEN_DEF_BOUND_A, VCGEN_DEF_BOUND_B,
-    VCGEN_DEF_CERTIFIED_BOUND_BLAKE3, VCGEN_DEF_CONTRACT_ID, VCGEN_DEF_POST_BLAKE3,
-    VCGEN_DEF_POST_SPEC, VCGEN_DEF_SOURCE_PROG, VCGEN_DEF_SPEC_ID, VCGEN_OBLIGATION_CONST,
-    VCGEN_OBLIGATION_PREAMBLE_LEAN, VCGEN_REFINE_KERNEL_LIMITS,
+    E_VCGEN_INV_PRESERVATION_FAILED, E_VCGEN_MEASURE_NON_DECREASING, E_VCGEN_POST_UNPROVED,
+    E_VCGEN_SPEC_MISMATCH, E_VCGEN_TAMPERED_BYTES, VCGEN_DEF_ABI_ID, VCGEN_DEF_ARTIFACT_BYTES,
+    VCGEN_DEF_BOUND_A, VCGEN_DEF_BOUND_B, VCGEN_DEF_CERTIFIED_BOUND_BLAKE3,
+    VCGEN_DEF_CONTRACT_ID, VCGEN_DEF_INV_BLAKE3, VCGEN_DEF_LOOP_MEASURE_BLAKE3,
+    VCGEN_DEF_POST_BLAKE3, VCGEN_DEF_POST_SPEC, VCGEN_DEF_SOURCE_PROG, VCGEN_DEF_SPEC_ID,
+    VCGEN_OBLIGATION_CONST, VCGEN_OBLIGATION_PREAMBLE_LEAN, VCGEN_REFINE_KERNEL_LIMITS,
+    VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE, VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
 };
 use noble_witness_check::native_refine_cli::E_CLI_UNKNOWN_ARG;
 use noble_witness_check::{
@@ -459,6 +461,8 @@ fn positive_mem_fill_ndjson() -> &'static [u8] {
                 VCGEN_DEF_CONTRACT_ID,
                 VCGEN_DEF_ABI_ID,
                 VCGEN_DEF_POST_BLAKE3,
+                VCGEN_DEF_INV_BLAKE3,
+                VCGEN_DEF_LOOP_MEASURE_BLAKE3,
                 VCGEN_DEF_BOUND_A,
                 VCGEN_DEF_BOUND_B,
                 VCGEN_DEF_CERTIFIED_BOUND_BLAKE3,
@@ -568,8 +572,15 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
     assert_eq!(parsed_stdout, parsed_file);
     assert_eq!(parsed_stdout["schema"], NATIVE_REFINE_CLI_RECEIPT_SCHEMA);
     assert_eq!(parsed_stdout["status"], NATIVE_REFINE_CERTIFIED_STATUS);
+    assert_eq!(
+        parsed_stdout["verification_stage"],
+        VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE
+    );
     assert_eq!(parsed_stdout["admitted"], true);
+    assert_eq!(parsed_stdout["execution_admitted"], true);
     assert_eq!(parsed_stdout["nostd_kernel_verified"], true);
+    assert_eq!(parsed_stdout["bounded_loop_count"], 1);
+    assert_eq!(parsed_stdout["generated_vc_count"], 4);
     assert_eq!(parsed_stdout["bound_a"], 30);
     assert_eq!(parsed_stdout["bound_b"], 6);
     assert!(
@@ -585,7 +596,7 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
         encode_hex(&receipt.receipt_blake3())
     );
 
-    // 3. Statement-only mode (without --export-ndjson) MUST NOT claim admitted=true!
+    // 3. Statement-only mode (without --export-ndjson) MUST enforce static_preflight_only (execution_admitted=false)!
     let stmt_only = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
         nssa_source: MEM_FILL_ANNOTATED_NSSA,
         bytes_hex: &bytes_hex,
@@ -599,8 +610,16 @@ fn live_lean435_vcgen_native_refine_positive_and_cli_roundtrip() {
     })
     .expect("statement-only mode succeeds honestly");
     assert_eq!(stmt_only.status(), NATIVE_REFINE_STATEMENT_ONLY_STATUS);
+    assert_eq!(
+        stmt_only.verification_stage(),
+        VCGEN_STAGE_STATIC_PREFLIGHT_ONLY
+    );
     assert!(!stmt_only.admitted());
+    assert!(!stmt_only.execution_admitted());
     assert!(!stmt_only.nostd_kernel_verified());
+    assert_eq!(stmt_only.bounded_loop_count(), 1);
+    assert_eq!(stmt_only.generated_vc_count(), 4);
+    assert_eq!(stmt_only.termination_measures(), &["%len - %i".to_string()]);
 }
 
 #[test]
@@ -978,4 +997,368 @@ fn neg_control_p0_pinned_base_json_cli_flag_rejected() {
     let err_json: serde_json::Value =
         serde_json::from_slice(&out.stdout).expect("parse CLI JSON error");
     assert_eq!(err_json["error_code"], E_CLI_UNKNOWN_ARG);
+}
+
+/// Unseen annotated bounded-loop `.nssa` kernel (`noble_mem_zero`, NEVER in `NobleNssaVcGen.lean`!)
+/// carrying `@pre`, `@post`, `@inv`, and explicit decreasing termination measure `@decreases %len - %i`.
+const UNSEEN_MEM_ZERO_ANNOTATED_NSSA: &str = "\
+@pre readable_const 0 8\n\
+@post ret == %len\n\
+@post forall %j in 0..%len: mem.u8[%out + %j] == 0\n\
+@post writes_only %out[0..%len)\n\
+fn noble_mem_zero(buf.u8 %ro, buf.u8 %out, %len: i64, %unused: i64) -> i64 {\n\
+  %zero = const 0\n\
+  @inv %i <= %len\n\
+  @inv forall %j in 0..%i: mem.u8[%out + %j] == %zero\n\
+  @inv writes_only %out[0..%i)\n\
+  @decreases %len - %i\n\
+  for %i in 0..%len {\n\
+    buf.store.u8 %out, %i, %zero\n\
+  }\n\
+  ret %len\n\
+}\n";
+
+/// Real 37-byte x86-64 machine code for `noble_mem_zero` (5 fragments, verified with `llvm-mc 21.1.8`).
+const UNSEEN_MEM_ZERO_MACHINE_BYTES: [u8; 37] = [
+    0x49, 0x89, 0xf3, 0x49, 0x89, 0xd1, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0,
+    0x4d, 0x39, 0xc8, 0x0f, 0x83, 0x0c, 0x00, 0x00, 0x00,
+    0x47, 0x88, 0x14, 0x03,
+    0x49, 0xff, 0xc0, 0xe9, 0xeb, 0xff, 0xff, 0xff,
+    0x4c, 0x89, 0xc8, 0xc3,
+];
+
+fn mem_zero_hints_json(bytes: &[u8]) -> String {
+    let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(UNSEEN_MEM_ZERO_ANNOTATED_NSSA);
+    let parsed = parse_store_world_ssa(&exec_nssa).expect("parse mem_zero nssa");
+    let text_b3 = encode_hex(blake3::hash(bytes).as_bytes());
+    serde_json::json!({
+        "schema": "noble-store-world-locations/v2",
+        "trust_role": "untrusted_compiler_zero_lean_emission",
+        "fn_name": "noble_mem_zero",
+        "ssa_blake3": parsed.ssa_blake3(),
+        "raw_text_blake3": text_b3,
+        "text_bytes": bytes.len(),
+        "epilogue_offset": 33,
+        "spill_frame_bytes": 0,
+        "saved_callee_regs": [],
+        "fragment_offsets": [
+            { "offset": 0,  "len": 12, "bytes_hex": encode_hex(&bytes[0..12]),  "jump_targets": [] },
+            { "offset": 12, "len": 9,  "bytes_hex": encode_hex(&bytes[12..21]), "jump_targets": [33] },
+            { "offset": 21, "len": 4,  "bytes_hex": encode_hex(&bytes[21..25]), "jump_targets": [] },
+            { "offset": 25, "len": 8,  "bytes_hex": encode_hex(&bytes[25..33]), "jump_targets": [12] },
+            { "offset": 33, "len": 4,  "bytes_hex": encode_hex(&bytes[33..37]), "jump_targets": [] }
+        ]
+    })
+    .to_string()
+}
+
+fn build_mem_zero_statement(
+    nssa: &str,
+    bytes: &[u8],
+    bound_a: u64,
+    bound_b: u64,
+) -> ConsumerNativeRefineStatement {
+    let exec_nssa = AnnotatedNssaSpec::extract_executable_nssa(nssa);
+    let parsed = parse_store_world_ssa(&exec_nssa).expect("parse mem_zero nssa");
+    let auth_ssa = decode_hex32_strict(parsed.ssa_blake3()).expect("decode ssa_blake3");
+    let bound = LinearInsnBound::new(bound_a, bound_b, DEFAULT_BOUND_MAX_S).expect("valid bound");
+    let spec = AnnotatedNssaSpec::parse_with_config(
+        nssa,
+        &AnnotatedSpecConfig {
+            linear_bound: bound,
+            target_abi: "x86_64-sysv",
+            max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
+            callee_saved_mask: CALLEE_SAVED_VALID_MASK,
+            authoritative_ssa_blake3: Some(auth_ssa),
+        },
+    )
+    .expect("parse mem_zero AnnotatedNssaSpec");
+    let hints = UntrustedLocationHints::parse_strict_json(&mem_zero_hints_json(bytes))
+        .expect("parse mem_zero hints");
+    ConsumerNativeRefineStatement::build(spec, &hints, bytes).expect("build mem_zero statement")
+}
+
+fn unseen_mem_zero_proof_body(thm_name: &str) -> String {
+    format!(
+        "private def mzImage : List X86_64ScalarSuperoptSem.Fragment := [\n\
+         \x20 ⟨0x00, [0x49, 0x89, 0xf3, 0x49, 0x89, 0xd1, 0x45, 0x31, 0xd2, 0x45, 0x31, 0xc0]⟩,\n\
+         \x20 ⟨0x0c, [0x4d, 0x39, 0xc8, 0x0f, 0x83, 0x0c, 0x00, 0x00, 0x00]⟩,\n\
+         \x20 ⟨0x15, [0x47, 0x88, 0x14, 0x03]⟩,\n\
+         \x20 ⟨0x19, [0x49, 0xff, 0xc0, 0xe9, 0xeb, 0xff, 0xff, 0xff]⟩,\n\
+         \x20 ⟨0x21, [0x4c, 0x89, 0xc8, 0xc3]⟩]\n\
+         private def mzLayout : NobleNative.Layout := ⟨mzImage, [], 0⟩\n\
+         private def mzHints : NobleNative.Refine.Hints := ⟨[\n\
+         \x20 .dead, .reg .r11, .reg .r9, .dead, .reg .r10, .reg .r8],\n\
+         \x20 [⟨0x0c, 0x21, [1, 2, 4, 5], [2]⟩], 0x21⟩\n\
+         private def mzInv (regs : X86_64RegAllocSem.RegFile) (roSize : Nat) : NobleNssaVcGen.LoopInv := fun k e mw g =>\n\
+         \x20 e 1 = regs .rsi ∧ e 2 = regs .rdx ∧ e 4 = 0#64 ∧ e 5 = BitVec.ofNat 64 k ∧ g.ok = true ∧\n\
+         \x20 (∀ i, i < k → mw.mem (regs .rsi + NobleNative.w i) = 0 ∧ g.init (roSize + i) = true) ∧\n\
+         \x20 (∀ i, k ≤ i → g.init (roSize + i) = false)\n\
+         private def mzAnnProg (regs : X86_64RegAllocSem.RegFile) (roSize : Nat) : NobleNssaVcGen.AnnProg :=\n\
+         \x20 ⟨6, 0, 2, .pair (.setConst 4 0#64) (.forLoop 2 5 (mzInv regs roSize) (.store .ram .u8 1 5 4))⟩\n\
+         private theorem mzValidated : NobleNative.Refine.validateBound mzLayout {VCGEN_DEF_ARTIFACT_BYTES} mzHints {VCGEN_DEF_SOURCE_PROG} 64 = true := by\n\
+         \x20 decide +kernel\n\
+         private theorem mzBridge : NobleRegionBridge.BridgeProgramClass mzLayout {VCGEN_DEF_ARTIFACT_BYTES} (fun _ => 0) := by\n\
+         \x20 unfold NobleRegionBridge.BridgeProgramClass; decide +kernel\n\
+         private theorem mzInsnPerSeg : (NobleNative.layoutConstants mzLayout).insnPerSeg = 20 := by\n\
+         \x20 decide +kernel\n\
+         private theorem mzInsnOverhead : (NobleNative.layoutConstants mzLayout).insnOverhead = 4 := by\n\
+         \x20 decide +kernel\n\
+         private theorem mzVcsHold (regs : X86_64RegAllocSem.RegFile) (stk : NobleMemSem.Mem)\n\
+         \x20   (ro : Array UInt8) (out0 : NobleNative.Buf)\n\
+         \x20   (hv : NobleNative.valid mzLayout ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩], ro.map some ++ out0⟩ = true)\n\
+         \x20   (hlen : (regs .rdx).toNat ≤ out0.size) :\n\
+         \x20   let a : NobleNative.Call := ⟨regs, stk, [⟨regs .rdi, ro.size, false⟩, ⟨regs .rsi, out0.size, true⟩], ro.map some ++ out0⟩\n\
+         \x20   NobleNssaVcGen.AllVCs (NobleNssaVcGen.vcGen a (mzAnnProg regs ro.size)\n\
+         \x20     (fun e mw g => e = X86_64CallLinkSem.initSlotEnv (regs .rdi) (regs .rsi) (regs .rdx) (regs .rcx) ∧\n\
+         \x20       mw = ⟨NobleNative.Refine.memOf a⟩ ∧ g = ⟨fun _ => false, true⟩)\n\
+         \x20     ({VCGEN_DEF_POST_SPEC} regs ro.size)) := by\n\
+         \x20 intro a\n\
+         \x20 obtain ⟨-, h2, -⟩ := NobleNssaVcGen.roOutCall_parts (L := mzLayout) hv\n\
+         \x20 simp only [NobleNssaVcGen.vcGen, mzAnnProg, NobleNssaVcGen.hasLoop,\n\
+         \x20   Bool.false_eq_true, ↓reduceIte, NobleNssaVcGen.wpStmt, NobleNssaVcGen.vcStmt,\n\
+         \x20   List.nil_append, NobleNssaVcGen.AllVCs, and_true]\n\
+         \x20 refine ⟨?_, ?_, ?_⟩\n\
+         \x20 · intro e mw g ⟨he, hmw, hg⟩\n\
+         \x20   subst he hmw hg\n\
+         \x20   refine ⟨by decide, by simp [X86_64CallLinkSem.initSlotEnv],\n\
+         \x20     by simp [X86_64CallLinkSem.initSlotEnv], rfl, by simp, rfl,\n\
+         \x20     fun _ hi => absurd hi (Nat.not_lt_zero _), fun _ _ => rfl⟩\n\
+         \x20 · intro k e mw g hk ⟨h1, h2e, h4, h5, hok, hdone, htail⟩\n\
+         \x20   have hkLen : k < (regs .rdx).toNat := by rw [← h2e]; exact hk\n\
+         \x20   have hsf : NobleNative.Refine.storeFits a (regs .rsi + NobleNative.w k) 1 = true ∧\n\
+         \x20     NobleNative.Refine.heapOff a (regs .rsi + NobleNative.w k) 1 = ro.size + k :=\n\
+         \x20     NobleNssaVcGen.roOutCall_storeFits_out (L := mzLayout) hv (i := k) (by omega)\n\
+         \x20   have hwk : BitVec.ofNat 64 k = NobleNative.w k := rfl\n\
+         \x20   refine ⟨trivial, by simp [h1], by simp [h2e], by simp [h4], ?_, ?_, ?_, ?_⟩\n\
+         \x20   · simp only [NobleNative.Refine.upd_apply, beq_self_eq_true, ↓reduceIte]\n\
+         \x20     apply BitVec.eq_of_toNat_eq\n\
+         \x20     simp only [BitVec.toNat_add, BitVec.toNat_ofNat]\n\
+         \x20     omega\n\
+         \x20   · simp only [NobleNative.Refine.Gh.store, X86_64StoreWorldSem.StoreWidth.byteWidth,\n\
+         \x20       h1, h5, hwk, hsf.1, hok, beq_self_eq_true, Bool.and_self]\n\
+         \x20   · intro i hi\n\
+         \x20     by_cases hik : i = k\n\
+         \x20     · subst hik\n\
+         \x20       simp only [h1, h4, h5, hwk, NobleNative.Refine.Gh.store,\n\
+         \x20         X86_64StoreWorldSem.StoreWidth.byteWidth, hsf.2,\n\
+         \x20         NobleNssaVcGen.store_u8_byte_at, Nat.le_refl, Nat.lt_add_one,\n\
+         \x20         decide_true, Bool.and_true, Bool.or_true]\n\
+         \x20       exact ⟨rfl, trivial⟩\n\
+         \x20     · have hilt : i < k := by omega\n\
+         \x20       have hne := NobleNssaVcGen.add_w_ne_of_ne h2 (i := i) (k := k) (by omega) (by omega) hik\n\
+         \x20       simp only [h1, h4, h5, hwk, NobleNative.Refine.Gh.store,\n\
+         \x20         X86_64StoreWorldSem.StoreWidth.byteWidth,\n\
+         \x20         NobleNssaVcGen.store_u8_byte_other _ _ _ _ hne, (hdone i hilt).1, (hdone i hilt).2,\n\
+         \x20         Bool.true_or, and_self]\n\
+         \x20   · intro i hi\n\
+         \x20     have hprev := htail i (by omega)\n\
+         \x20     simp only [h1, h5, hwk, NobleNative.Refine.Gh.store,\n\
+         \x20       X86_64StoreWorldSem.StoreWidth.byteWidth, hsf.2, hprev, Bool.false_or,\n\
+         \x20       Bool.and_eq_false_iff, decide_eq_false_iff_not]\n\
+         \x20     omega\n\
+         \x20 · intro e mw g ⟨_, h2e, _, _, hok, hdone, htail⟩\n\
+         \x20   refine ⟨hok, h2e, ?_, ?_, ?_⟩\n\
+         \x20   · intro i hi; exact (hdone i (by rw [h2e]; exact hi)).1\n\
+         \x20   · intro i hi; exact (hdone i (by rw [h2e]; exact hi)).2\n\
+         \x20   · intro i hi; exact htail i (by rw [h2e]; exact hi)\n\
+         private theorem mzProbeValid :\n\
+         \x20 NobleNative.valid mzLayout\n\
+         \x20   ⟨NoblePilot.MemFill.probeRegs 4#64, fun _ => 0x55,\n\
+         \x20     [⟨(NoblePilot.MemFill.probeRegs 4#64) .rdi, NoblePilot.MemFill.probeRo.size, false⟩,\n\
+         \x20      ⟨(NoblePilot.MemFill.probeRegs 4#64) .rsi, NoblePilot.MemFill.probeOut.size, true⟩],\n\
+         \x20     NoblePilot.MemFill.probeRo.map some ++ NoblePilot.MemFill.probeOut⟩ = true := by\n\
+         \x20 have h := NoblePilot.MemFill.probeCall_valid\n\
+         \x20 simp only [NobleNative.valid, NoblePilot.MemFill.memFillCall, NoblePilot.MemFill.layout,\n\
+         \x20   mzLayout, NobleNative.Layout.frame, NobleNative.Layout.top, NobleNative.Layout.pushes] at h ⊢\n\
+         \x20 exact h\n\
+         theorem {thm_name} :\n\
+         \x20 {VCGEN_OBLIGATION_CONST}\n\
+         \x20   {VCGEN_DEF_SOURCE_PROG} {VCGEN_DEF_POST_SPEC}\n\
+         \x20   {VCGEN_DEF_BOUND_A} {VCGEN_DEF_BOUND_B} {VCGEN_DEF_ARTIFACT_BYTES} := by\n\
+         \x20 refine ⟨mzLayout, mzHints, mzAnnProg, 64, fun _ => 0,\n\
+         \x20   rfl, fun _ _ => rfl, mzValidated, mzInsnPerSeg, mzInsnOverhead,\n\
+         \x20   mzBridge, fun regs stk ro out0 hv hlen => mzVcsHold regs stk ro out0 hv hlen, ?_⟩\n\
+         \x20 exact ⟨NoblePilot.MemFill.probeRegs 4#64, fun _ => 0x55,\n\
+         \x20   NoblePilot.MemFill.probeRo, NoblePilot.MemFill.probeOut,\n\
+         \x20   mzProbeValid, by decide, by decide⟩\n"
+    )
+}
+
+#[test]
+fn live_lean435_unseen_bounded_loop_mem_zero_certified_end_to_end() {
+    let bytes_hex = encode_hex(&UNSEEN_MEM_ZERO_MACHINE_BYTES);
+    let hints_json = mem_zero_hints_json(&UNSEEN_MEM_ZERO_MACHINE_BYTES);
+
+    // 1. Static preflight mode (without --export-ndjson) MUST enforce static_preflight_only (execution_admitted: false)
+    let preflight = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
+        nssa_source: UNSEEN_MEM_ZERO_ANNOTATED_NSSA,
+        bytes_hex: &bytes_hex,
+        hints_json: &hints_json,
+        export_ndjson: None,
+        bound_a: Some(20),
+        bound_b: Some(4),
+        bound_max_s: DEFAULT_BOUND_MAX_S,
+        max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
+        expected_certified_bound_blake3_hex: None,
+    })
+    .expect("unseen noble_mem_zero static preflight succeeds");
+    assert_eq!(preflight.status(), NATIVE_REFINE_STATEMENT_ONLY_STATUS);
+    assert_eq!(
+        preflight.verification_stage(),
+        VCGEN_STAGE_STATIC_PREFLIGHT_ONLY
+    );
+    assert!(!preflight.admitted());
+    assert!(!preflight.execution_admitted());
+    assert!(!preflight.nostd_kernel_verified());
+    assert_eq!(preflight.bounded_loop_count(), 1);
+    assert_eq!(preflight.generated_vc_count(), 4);
+    assert_eq!(preflight.termination_measures(), &["%len - %i".to_string()]);
+
+    // 2. Live Lean 4.35 elaboration + leanexport + #![no_std] NoStdLeanKernel discharge for unseen noble_mem_zero!
+    let olean_dir = ensure_vcgen_olean_dir();
+    let stmt = build_mem_zero_statement(
+        UNSEEN_MEM_ZERO_ANNOTATED_NSSA,
+        &UNSEEN_MEM_ZERO_MACHINE_BYTES,
+        20,
+        4,
+    );
+    let thm_name = stmt.theorem_name();
+    let full_src = format!(
+        "{VCGEN_OBLIGATION_PREAMBLE_LEAN}\n{}\n{}",
+        stmt.lean_statement_source(),
+        unseen_mem_zero_proof_body(thm_name)
+    );
+    let ndjson = compile_and_export_lean_module(
+        "positive-unseen-mem-zero",
+        &full_src,
+        &[olean_dir.as_path()],
+        &[
+            thm_name,
+            VCGEN_OBLIGATION_CONST,
+            VCGEN_DEF_SOURCE_PROG,
+            VCGEN_DEF_POST_SPEC,
+            VCGEN_DEF_SPEC_ID,
+            VCGEN_DEF_CONTRACT_ID,
+            VCGEN_DEF_ABI_ID,
+            VCGEN_DEF_POST_BLAKE3,
+            VCGEN_DEF_INV_BLAKE3,
+            VCGEN_DEF_LOOP_MEASURE_BLAKE3,
+            VCGEN_DEF_BOUND_A,
+            VCGEN_DEF_BOUND_B,
+            VCGEN_DEF_CERTIFIED_BOUND_BLAKE3,
+            VCGEN_DEF_ARTIFACT_BYTES,
+        ],
+    );
+
+    let verdict = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
+        nssa_source: UNSEEN_MEM_ZERO_ANNOTATED_NSSA,
+        bytes_hex: &bytes_hex,
+        hints_json: &hints_json,
+        export_ndjson: Some(&ndjson),
+        bound_a: Some(20),
+        bound_b: Some(4),
+        bound_max_s: DEFAULT_BOUND_MAX_S,
+        max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
+        expected_certified_bound_blake3_hex: None,
+    })
+    .expect("unseen annotated bounded-loop noble_mem_zero MUST certify via #![no_std] NoStdLeanKernel");
+
+    assert_eq!(verdict.fn_name(), "noble_mem_zero");
+    assert_eq!(verdict.status(), NATIVE_REFINE_CERTIFIED_STATUS);
+    assert_eq!(
+        verdict.verification_stage(),
+        VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE
+    );
+    assert!(verdict.admitted());
+    assert!(verdict.execution_admitted());
+    assert!(verdict.nostd_kernel_verified());
+    assert!(
+        verdict.checked_decls().unwrap_or(0) >= 3500,
+        "expected >=3500 real transitive decls checked, got {:?}",
+        verdict.checked_decls()
+    );
+    assert!(verdict.admission_capability_blake3().is_some());
+    assert!(verdict.receipt_blake3().is_some());
+}
+
+#[test]
+fn neg_control_mutated_inv_violating_loop_preservation_rejected() {
+    let bytes_hex = encode_hex(&UNSEEN_MEM_ZERO_MACHINE_BYTES);
+    let hints_json = mem_zero_hints_json(&UNSEEN_MEM_ZERO_MACHINE_BYTES);
+
+    // 1. Mutate `@inv` to claim `mem.u8[%out + %j] == 1` while the loop stores `%zero = 0`!
+    //    Consumer VCGen MUST reject fail-closed with E_VCGEN_INV_PRESERVATION_FAILED!
+    let mutated_inv = UNSEEN_MEM_ZERO_ANNOTATED_NSSA.replace(
+        "@inv forall %j in 0..%i: mem.u8[%out + %j] == %zero",
+        "@inv forall %j in 0..%i: mem.u8[%out + %j] == 1",
+    );
+    let err_inv = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
+        nssa_source: &mutated_inv,
+        bytes_hex: &bytes_hex,
+        hints_json: &hints_json,
+        export_ndjson: None,
+        bound_a: Some(20),
+        bound_b: Some(4),
+        bound_max_s: DEFAULT_BOUND_MAX_S,
+        max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
+        expected_certified_bound_blake3_hex: None,
+    })
+    .expect_err("mutated @inv violating loop preservation MUST fail closed");
+    assert_eq!(err_inv.code, E_VCGEN_INV_PRESERVATION_FAILED);
+
+    // 2. Mutate `@decreases %len - %i` to non-decreasing `@decreases %i`!
+    let bad_measure = UNSEEN_MEM_ZERO_ANNOTATED_NSSA.replace(
+        "@decreases %len - %i",
+        "@decreases %i",
+    );
+    let err_dec = certify_native_refine_from_inputs(&NativeRefineCertifyRequest {
+        nssa_source: &bad_measure,
+        bytes_hex: &bytes_hex,
+        hints_json: &hints_json,
+        export_ndjson: None,
+        bound_a: Some(20),
+        bound_b: Some(4),
+        bound_max_s: DEFAULT_BOUND_MAX_S,
+        max_stack_bytes: DEFAULT_MAX_STACK_BYTES,
+        expected_certified_bound_blake3_hex: None,
+    })
+    .expect_err("non-decreasing @decreases MUST fail closed");
+    assert_eq!(err_dec.code, E_VCGEN_MEASURE_NON_DECREASING);
+
+    // 3. Live Lean 4.35 kernel check: prove that mutating `mzInv` to claim `mw.mem ... = 1`
+    //    makes the generated `NobleNssaVcGen.vcGen` preservation VC unprovable (Lean rejects)!
+    let olean_dir = ensure_vcgen_olean_dir();
+    let stmt = build_mem_zero_statement(
+        UNSEEN_MEM_ZERO_ANNOTATED_NSSA,
+        &UNSEEN_MEM_ZERO_MACHINE_BYTES,
+        20,
+        4,
+    );
+    let bad_lean_src = format!(
+        "{VCGEN_OBLIGATION_PREAMBLE_LEAN}\n{}\n{}",
+        stmt.lean_statement_source(),
+        unseen_mem_zero_proof_body(stmt.theorem_name())
+            .replace("mw.mem (regs .rsi + NobleNative.w i) = 0", "mw.mem (regs .rsi + NobleNative.w i) = 1")
+    );
+    let (lean_bin, _) = resolve_lean_and_leanexport();
+    let bin_dir = lean_bin.parent().expect("lean bin dir");
+    let tmp = TempDirGuard::create("neg-inv-pres-lean");
+    let lean_path = tmp.path().join("BadInvPreservation.lean");
+    fs::write(&lean_path, &bad_lean_src).expect("write bad inv lean");
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let merged_path = format!("{}:{existing_path}", bin_dir.display());
+    let joined_lean_path = std::env::join_paths([tmp.path(), olean_dir.as_path()]).expect("LEAN_PATH");
+    let out = Command::new(&lean_bin)
+        .env("PATH", &merged_path)
+        .env("LEAN_PATH", &joined_lean_path)
+        .arg("-R")
+        .arg(tmp.path())
+        .arg(&lean_path)
+        .output()
+        .expect("run lean on mutated loop invariant");
+    assert!(
+        !out.status.success(),
+        "Lean 4.35 MUST reject mutated @inv violating loop preservation"
+    );
 }

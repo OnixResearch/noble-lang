@@ -21,7 +21,8 @@ use noble_verify_core::vcgen_refine_pipeline::{
     compiled_in_vcgen_pinned_base_decls, verify_native_refine_export_nostd, AnnotatedNssaSpec,
     AnnotatedSpecConfig, ConsumerNativeRefineStatement, LinearInsnBound, UntrustedLocationHints,
     VcGenRefineError, CALLEE_SAVED_VALID_MASK, E_VCGEN_BOUND_MISMATCH, E_VCGEN_SPEC_MISMATCH,
-    E_VCGEN_TAMPERED_BYTES, VCGEN_REFINE_KERNEL_LIMITS,
+    E_VCGEN_TAMPERED_BYTES, VCGEN_REFINE_KERNEL_LIMITS, VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE,
+    VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
 };
 use serde::Serialize;
 
@@ -76,7 +77,9 @@ fn read_file_bounded(path: &str, max_bytes: usize, flag_label: &str) -> Result<V
 pub struct VerifiedNativeRefineCliVerdict {
     schema: &'static str,
     status: &'static str,
+    verification_stage: &'static str,
     admitted: bool,
+    execution_admitted: bool,
     nostd_kernel_verified: bool,
     fn_name: String,
     theorem_name: String,
@@ -86,6 +89,11 @@ pub struct VerifiedNativeRefineCliVerdict {
     claim_id: String,
     artifact_blake3: String,
     stmt_blake3: String,
+    inv_blake3: String,
+    loop_measure_blake3: String,
+    bounded_loop_count: usize,
+    generated_vc_count: usize,
+    termination_measures: Vec<String>,
     certified_bound_blake3: String,
     bound_a: u64,
     bound_b: u64,
@@ -122,11 +130,32 @@ impl VerifiedNativeRefineCliVerdict {
     pub const fn status(&self) -> &'static str {
         self.status
     }
+    pub const fn verification_stage(&self) -> &'static str {
+        self.verification_stage
+    }
     pub const fn admitted(&self) -> bool {
         self.admitted
     }
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
     pub const fn nostd_kernel_verified(&self) -> bool {
         self.nostd_kernel_verified
+    }
+    pub fn inv_blake3(&self) -> &str {
+        &self.inv_blake3
+    }
+    pub fn loop_measure_blake3(&self) -> &str {
+        &self.loop_measure_blake3
+    }
+    pub const fn bounded_loop_count(&self) -> usize {
+        self.bounded_loop_count
+    }
+    pub const fn generated_vc_count(&self) -> usize {
+        self.generated_vc_count
+    }
+    pub fn termination_measures(&self) -> &[String] {
+        &self.termination_measures
     }
     pub fn fn_name(&self) -> &str {
         &self.fn_name
@@ -344,6 +373,17 @@ pub fn certify_native_refine_from_inputs(
     };
 
     let pb = statement.spec().proven_bound();
+    let preflight = statement.spec().preflight_summary();
+    let inv_blake3_hex = encode_hex(&statement.spec().inv_blake3());
+    let loop_measure_blake3_hex = encode_hex(&statement.spec().loop_measure_blake3());
+    let bounded_loop_count = preflight.bounded_loop_count();
+    let generated_vc_count = preflight.generated_vc_count();
+    let termination_measures: Vec<String> = statement
+        .spec()
+        .loop_vc_plans()
+        .iter()
+        .map(|p| p.termination_measure().canonical_expr().to_string())
+        .collect();
 
     // 6. If `--export-ndjson` is supplied, execute `#![no_std]` C1 + CIC kernel verification
     //    strictly against compiled-in Merkle-pinned Lean 4.35 `NobleNssaVcGen` + `NobleNativeRefine`
@@ -364,7 +404,9 @@ pub fn certify_native_refine_from_inputs(
         return Ok(VerifiedNativeRefineCliVerdict {
             schema: NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
             status: NATIVE_REFINE_CERTIFIED_STATUS,
+            verification_stage: VCGEN_STAGE_KERNEL_CHECKED_VC_DISCHARGE,
             admitted: true,
+            execution_admitted: true,
             nostd_kernel_verified: true,
             fn_name: receipt.fn_name().to_string(),
             theorem_name: statement.theorem_name().to_string(),
@@ -374,6 +416,11 @@ pub fn certify_native_refine_from_inputs(
             claim_id: encode_hex(&receipt.claim_id()),
             artifact_blake3: encode_hex(&receipt.artifact_blake3()),
             stmt_blake3: encode_hex(&receipt.stmt_blake3()),
+            inv_blake3: inv_blake3_hex,
+            loop_measure_blake3: loop_measure_blake3_hex,
+            bounded_loop_count,
+            generated_vc_count,
+            termination_measures,
             certified_bound_blake3: encode_hex(&receipt.certified_bound_blake3()),
             bound_a: statement.spec().linear_bound().a(),
             bound_b: statement.spec().linear_bound().b(),
@@ -397,11 +444,13 @@ pub fn certify_native_refine_from_inputs(
         });
     }
 
-    // Without `--export-ndjson`: honestly return consumer statement metadata ONLY (`admitted: false`).
+    // Without `--export-ndjson`: honestly enforce `static_preflight_only` (`execution_admitted: false`)!
     Ok(VerifiedNativeRefineCliVerdict {
         schema: NATIVE_REFINE_CLI_RECEIPT_SCHEMA,
         status: NATIVE_REFINE_STATEMENT_ONLY_STATUS,
+        verification_stage: VCGEN_STAGE_STATIC_PREFLIGHT_ONLY,
         admitted: false,
+        execution_admitted: false,
         nostd_kernel_verified: false,
         fn_name: statement.spec().fn_name().to_string(),
         theorem_name: statement.theorem_name().to_string(),
@@ -411,6 +460,11 @@ pub fn certify_native_refine_from_inputs(
         claim_id: encode_hex(&statement.claim_id()),
         artifact_blake3: encode_hex(&statement.artifact_blake3()),
         stmt_blake3: encode_hex(&statement.stmt_blake3()),
+        inv_blake3: inv_blake3_hex,
+        loop_measure_blake3: loop_measure_blake3_hex,
+        bounded_loop_count,
+        generated_vc_count,
+        termination_measures,
         certified_bound_blake3: encode_hex(&statement.certified_bound_blake3()),
         bound_a: statement.spec().linear_bound().a(),
         bound_b: statement.spec().linear_bound().b(),
