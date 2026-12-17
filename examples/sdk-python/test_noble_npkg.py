@@ -554,6 +554,31 @@ class TestNobleNpkgPythonSdk(unittest.TestCase):
             sdk.verify_npkg_with_pinned_manifest(npkg_bytes, manifest_ok, target_isa="wasm32")
         self.assertEqual(ctx_bad_isa.exception.code, "E_NPKG_ISA_SLICE_NOT_FOUND")
 
+    def test_riscv64_wire_id_and_v3_abi_rejects_legacy_v2_fail_closed(self) -> None:
+        self.assertEqual(sdk.ISA_WIRE_ID_TO_NAME[6], "riscv64")
+        self.assertEqual(sdk.ISA_NAME_TO_WIRE_ID["riscv64"], 6)
+        lib_path = sdk.discover_verified_abi_lib()
+        if not lib_path:
+            self.skipTest("libnoble_verify_abi not built")
+        npkg_v2_bytes, _, _ = _build_demo_npkg_v2()
+        base_ndjson = (
+            b'{"meta":{"format":{"version":"3.1.0"}}}\n'
+            b'{"in":1,"str":{"pre":0,"str":"NobleBaseId"}}\n'
+            b'{"in":2,"str":{"pre":0,"str":"P"}}\n'
+            b'{"in":3,"str":{"pre":0,"str":"h"}}\n'
+            b'{"ie":0,"sort":0}\n'
+            b'{"ie":1,"bvar":0}\n'
+            b'{"ie":2,"bvar":1}\n'
+            b'{"ie":3,"forallE":{"binderInfo":"default","body":2,"name":3,"type":1}}\n'
+            b'{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":2,"type":0}}\n'
+            b'{"ie":5,"lam":{"binderInfo":"default","body":1,"name":3,"type":1}}\n'
+            b'{"ie":6,"lam":{"binderInfo":"default","body":5,"name":2,"type":0}}\n'
+            b'{"thm":{"levelParams":[],"name":1,"type":4,"value":6}}\n'
+        )
+        with self.assertRaises(sdk.NpkgError) as ctx_leg:
+            sdk.verify_npkg_v3(npkg_v2_bytes, base_ndjson, lib_path=lib_path)
+        self.assertEqual(ctx_leg.exception.code, "E_NPKG_LEGACY_UNREPLAYED_RETIRED")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

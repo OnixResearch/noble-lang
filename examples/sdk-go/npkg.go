@@ -26,6 +26,11 @@ typedef int32_t (*noble_abi_verify_npkg_nld1_fn)(
     const uint8_t *, size_t, const uint8_t *, size_t,
     const uint8_t *, const uint8_t *, const uint8_t *, const uint8_t *,
     noble_npkg_nld1_verify_out_t *);
+typedef int32_t (*noble_abi_verify_npkg_v3_fn)(
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    const uint8_t *, const uint8_t *,
+    const uint8_t *, size_t, const uint8_t *, size_t,
+    uint32_t, noble_npkg_nld1_verify_out_t *);
 typedef int32_t (*noble_abi_verify_nsto_v1_fn)(
     const uint8_t *, size_t, const uint8_t *, const uint8_t *,
     uint32_t, noble_nsto_verify_out_t *);
@@ -40,6 +45,7 @@ typedef struct {
     noble_abi_status_code_fn status_fn;
     noble_abi_verify_npkg_v2_fn verify_npkg_v2_fn;
     noble_abi_verify_npkg_nld1_fn verify_npkg_nld1_fn;
+    noble_abi_verify_npkg_v3_fn verify_npkg_v3_fn;
     noble_abi_verify_nsto_v1_fn verify_nsto_v1_fn;
     noble_abi_verify_hotswap_fn verify_hotswap_fn;
     noble_abi_compute_base_table_fn compute_base_table_fn;
@@ -53,11 +59,12 @@ static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
     out->status_fn = (noble_abi_status_code_fn)dlsym(h, "noble_verify_abi_status_code");
     out->verify_npkg_v2_fn = (noble_abi_verify_npkg_v2_fn)dlsym(h, "noble_verify_npkg_v2_abi");
     out->verify_npkg_nld1_fn = (noble_abi_verify_npkg_nld1_fn)dlsym(h, "noble_abi_verify_npkg_nld1");
+    out->verify_npkg_v3_fn = (noble_abi_verify_npkg_v3_fn)dlsym(h, "noble_abi_verify_npkg_v3");
     out->verify_nsto_v1_fn = (noble_abi_verify_nsto_v1_fn)dlsym(h, "noble_verify_nsto_v1_abi");
     out->verify_hotswap_fn = (noble_abi_verify_hotswap_fn)dlsym(h, "noble_verify_hotswap_subsumption_abi");
     out->compute_base_table_fn = (noble_abi_compute_base_table_fn)dlsym(h, "noble_compute_base_table_blake3_abi");
     if (!out->version_fn || !out->status_fn || !out->verify_npkg_v2_fn ||
-        !out->verify_npkg_nld1_fn || !out->verify_nsto_v1_fn ||
+        !out->verify_npkg_nld1_fn || !out->verify_npkg_v3_fn || !out->verify_nsto_v1_fn ||
         !out->verify_hotswap_fn || !out->compute_base_table_fn) {
         dlclose(h);
         out->handle = NULL;
@@ -69,6 +76,20 @@ static int noble_go_abi_open(const char *path, noble_go_abi_handle_t *out) {
         return -3;
     }
     return 0;
+}
+
+static int32_t noble_go_abi_call_npkg_v3(
+    const noble_go_abi_handle_t *h,
+    const uint8_t *npkg_ptr, size_t npkg_len,
+    const uint8_t *base_ptr, size_t base_len,
+    const uint8_t *exp_spec, const uint8_t *exp_exec,
+    const uint8_t *pk_ptr, size_t pk_len,
+    const uint8_t *sig_ptr, size_t sig_len,
+    uint32_t require_prod_custody,
+    noble_npkg_nld1_verify_out_t *out) {
+    return h->verify_npkg_v3_fn(
+        npkg_ptr, npkg_len, base_ptr, base_len, exp_spec, exp_exec,
+        pk_ptr, pk_len, sig_ptr, sig_len, require_prod_custody, out);
 }
 
 static const char *noble_go_abi_status(const noble_go_abi_handle_t *h, int32_t rc) {
@@ -179,6 +200,7 @@ const (
 var (
 	NpkgMagicV1      = [8]byte{'N', 'P', 'K', 'G', 0x01, 0x00, 0x00, 0x00}
 	NpkgMagicV2      = [8]byte{'N', 'P', 'K', 'G', 0x02, 0x00, 0x00, 0x00}
+	NpkgMagicV3      = [8]byte{'N', 'P', 'K', 'G', 0x03, 0x00, 0x00, 0x00}
 	NfatPayloadMagic = [8]byte{'N', 'F', 'A', 'T', 0x01, 0x00, 0x00, 0x00}
 
 	isaWireIDToName = map[uint32]string{
@@ -187,6 +209,7 @@ var (
 		3: "x86_64-baseline",
 		4: "aarch64-neon",
 		5: "wasm32",
+		6: "riscv64",
 	}
 	isaNameToWireID = map[string]uint32{
 		"x86_64-avx512vl": 1,
@@ -194,6 +217,7 @@ var (
 		"x86_64-baseline": 3,
 		"aarch64-neon":    4,
 		"wasm32":          5,
+		"riscv64":         6,
 	}
 )
 
@@ -2581,4 +2605,70 @@ func ComputeBaseTableBlake3ViaVerifiedAbi(t *ArtifactBaseTable, libPath string) 
 		return [32]byte{}, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected base table digest (status=%d)", int(rc)))
 	}
 	return digest, nil
+}
+
+// VerifyNpkgV3Options configures `.npkg` v3 verification with unconditional `#![no_std]` NLD1 replay.
+type VerifyNpkgV3Options struct {
+	ExpectedSpecID         *[32]byte
+	ExpectedExecTextBlake3 *[32]byte
+	LmsPubkey              []byte
+	LmsSignature           []byte
+	AllowDevKeyTestOnly    bool
+	LibPath                string
+}
+
+// VerifyNpkgV3ViaVerifiedAbi delegates `.npkg` v3 verification + unconditional embedded NLD1 replay
+// to Verus-backed `libnoble_verify_abi` (`noble_abi_verify_npkg_v3`).
+func VerifyNpkgV3ViaVerifiedAbi(npkgBytes, baseNdjson []byte, opts VerifyNpkgV3Options) (*VerifiedAbiNpkgNld1Summary, error) {
+	h, err := loadVerifiedAbiHandle(opts.LibPath)
+	if err != nil {
+		return nil, err
+	}
+	var dummyNpkg, dummyBase byte
+	var out C.noble_npkg_nld1_verify_out_t
+	prodCustody := C.uint32_t(1)
+	if opts.AllowDevKeyTestOnly {
+		prodCustody = 0
+	}
+	rc := C.noble_go_abi_call_npkg_v3(
+		h,
+		cBytesPtr(npkgBytes, &dummyNpkg),
+		C.size_t(len(npkgBytes)),
+		cBytesPtr(baseNdjson, &dummyBase),
+		C.size_t(len(baseNdjson)),
+		cOptPin32Ptr(opts.ExpectedSpecID),
+		cOptPin32Ptr(opts.ExpectedExecTextBlake3),
+		cOptBytesPtr(opts.LmsPubkey),
+		C.size_t(len(opts.LmsPubkey)),
+		cOptBytesPtr(opts.LmsSignature),
+		C.size_t(len(opts.LmsSignature)),
+		prodCustody,
+		&out,
+	)
+	if rc != 0 || out.admitted != 1 || out.npkg_version != 3 {
+		return nil, newErr(abiStatusCode(h, rc), fmt.Sprintf("libnoble_verify_abi rejected .npkg v3 (status=%d)", int(rc)))
+	}
+	return &VerifiedAbiNpkgNld1Summary{
+		Admitted:             true,
+		NpkgVersion:          uint32(out.npkg_version),
+		NpkgFlags:            uint32(out.npkg_flags),
+		SymCount:             uint32(out.sym_count),
+		BaseDeclCount:        uint32(out.base_decl_count),
+		DeltaCheckedDecls:    uint32(out.delta_checked_decls),
+		DeltaCheckedTheorems: uint32(out.delta_checked_theorems),
+		DeltaCheckedDefs:     uint32(out.delta_checked_defs),
+		ExecTextOff:          uint64(out.exec_text_off),
+		ExecTextLen:          uint64(out.exec_text_len),
+		StepsUsed:            uint64(out.steps_used),
+		DeltaWireBytes:       uint64(out.delta_wire_bytes),
+		SpecID:               copyCBytes32(out.spec_id),
+		ContractID:           copyCBytes32(out.contract_id),
+		AbiID:                copyCBytes32(out.abi_id),
+		ExecTextBlake3:       copyCBytes32(out.exec_text_blake3),
+		NpkgBlake3:           copyCBytes32(out.npkg_blake3),
+		BaseClosureBlake3:    copyCBytes32(out.base_closure_blake3),
+		DeltaPayloadBlake3:   copyCBytes32(out.delta_payload_blake3),
+		TrustLevel:           "spec_verified_nld1",
+		LeanProofReplayed:    true,
+	}, nil
 }

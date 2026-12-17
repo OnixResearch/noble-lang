@@ -5,19 +5,53 @@
 #   - ZERO Nix, ZERO Lean, ZERO Rust, ZERO Python, ZERO dlopen
 #   - Requires only standard POSIX tools + any stock C99 compiler (cc/gcc/clang)
 #
+# Default Mode (`spec_verified`, r[RELDEF-DEFAULT-01], r[RELDEF-KEYS-01], r[NPKGV3-LOADER-01]):
+#   - Replays embedded `.npkg` v3 / bundled `NLD1` CIC proofs via `#![no_std]` NoStdLeanKernel
+#     by default (`noble-witness-check verify-npkg --release`), requiring `status=spec_verified`
+#     and `admitted=true`.
+#   - Refuses unreplayed auth by default (`E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`) unless
+#     explicit `--allow-unreplayed-auth-only` is passed (which stamps `admitted=false`).
+#   - Refuses CI dev LMS keys (`DEV_CI_LMS_PUBKEY_BLAKE3`) fail-closed (`E_RELEASE_DEV_KEY_FORBIDDEN`)
+#     in release profiles.
+#
 # Steps:
 #   [1/6] Verify lib/libnoble_crypto.npkg via bin/noble-witness-check verify-npkg
-#         (Post-Quantum SP 800-208 LMS + Keyless BLAKE3 --pinned-spec-manifest)
 #   [2/6] Verify lib/libnoble_parse.npkg via bin/noble-witness-check verify-npkg
-#         (Post-Quantum SP 800-208 LMS + Keyless BLAKE3 pins/parse-spec-pins.json)
-#   [3/6] Verify 4-ISA fat lib/libnoble_crypto_fat.npkg via bin/noble-pack inspect-isa
-#         (x86_64-avx512vl, x86_64-avx2, aarch64-neon, wasm32 under one spec_id)
+#   [3/6] Verify multi-ISA fat lib/libnoble_crypto_fat.npkg via bin/noble-pack inspect-isa
 #   [4/6] Compile examples/ff-consumer-demo/demo.c with stock cc (zero -ldl)
 #   [5/6] Execute zero-copy mmap demo across ALL 3 shipped .npkg bundles
-#         (with fail-closed CPUID guards before every SIMD call)
-#   [6/6] Prove live 1-bit tamper rejection fail-closed on BOTH libnoble_crypto.npkg
-#         AND libnoble_parse.npkg (LMS + keyless + C loader) AND libnoble_crypto_fat.npkg
+#   [6/6] Prove live fail-closed rejections: 1-bit .npkg tamper + 1-bit .nld1/proof_table tamper
+#         + dev-key refusal (`E_RELEASE_DEV_KEY_FORBIDDEN`) + default unreplayed refusal
 set -euo pipefail
+
+ALLOW_UNREPLAYED_AUTH_ONLY=0
+CUSTOM_PUBKEY_JSON=""
+CUSTOM_BASE_NDJSON=""
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --allow-unreplayed-auth-only)
+      ALLOW_UNREPLAYED_AUTH_ONLY=1
+      shift
+      ;;
+    --pubkey-json)
+      CUSTOM_PUBKEY_JSON="${2:-}"
+      shift 2
+      ;;
+    --base-ndjson)
+      CUSTOM_BASE_NDJSON="${2:-}"
+      shift 2
+      ;;
+    -h|--help)
+      echo "Usage: $0 [--allow-unreplayed-auth-only] [--pubkey-json <path>] [--base-ndjson <path>]"
+      exit 0
+      ;;
+    *)
+      echo "[FAIL] Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 BUNDLE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WITNESS_BIN="$BUNDLE_DIR/bin/noble-witness-check"
@@ -25,10 +59,30 @@ PACK_BIN="$BUNDLE_DIR/bin/noble-pack"
 CRYPTO_NPKG="$BUNDLE_DIR/lib/libnoble_crypto.npkg"
 PARSE_NPKG="$BUNDLE_DIR/lib/libnoble_parse.npkg"
 FAT_NPKG="$BUNDLE_DIR/lib/libnoble_crypto_fat.npkg"
-PUBKEY_JSON="$BUNDLE_DIR/pins/dev-ci-lms-pubkey.json"
+ROOT_PUBKEY_JSON="$BUNDLE_DIR/pins/root-h10x10-pubkey.json"
+DEV_PUBKEY_JSON="$BUNDLE_DIR/pins/dev-ci-lms-pubkey.json"
 SPEC_PINS="$BUNDLE_DIR/pins/spec-pins.json"
 PARSE_SPEC_PINS="$BUNDLE_DIR/pins/parse-spec-pins.json"
 DEMO_SRC="$BUNDLE_DIR/examples/ff-consumer-demo/demo.c"
+PROOFS_DIR="$BUNDLE_DIR/proofs"
+
+if [ -n "$CUSTOM_PUBKEY_JSON" ]; then
+  PUBKEY_JSON="$CUSTOM_PUBKEY_JSON"
+elif [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ] && [ -e "$ROOT_PUBKEY_JSON" ]; then
+  PUBKEY_JSON="$ROOT_PUBKEY_JSON"
+else
+  PUBKEY_JSON="$DEV_PUBKEY_JSON"
+fi
+
+if [ -n "$CUSTOM_BASE_NDJSON" ]; then
+  BASE_NDJSON="$CUSTOM_BASE_NDJSON"
+elif [ -e "$PROOFS_DIR/base-checkpoint.ndjson" ]; then
+  BASE_NDJSON="$PROOFS_DIR/base-checkpoint.ndjson"
+elif [ -e "$PROOFS_DIR/base-checkpoint.nld1" ]; then
+  BASE_NDJSON="$PROOFS_DIR/base-checkpoint.nld1"
+else
+  BASE_NDJSON=""
+fi
 
 for req in "$WITNESS_BIN" "$PACK_BIN" "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG" \
            "$PUBKEY_JSON" "$SPEC_PINS" "$PARSE_SPEC_PINS" "$DEMO_SRC" \
@@ -41,6 +95,11 @@ for req in "$WITNESS_BIN" "$PACK_BIN" "$CRYPTO_NPKG" "$PARSE_NPKG" "$FAT_NPKG" \
   fi
 done
 
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ] && [ -z "$BASE_NDJSON" ]; then
+  echo "[FAIL] E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT: missing proofs/base-checkpoint.ndjson for mandatory live spec_verified NLD1 replay (pass --allow-unreplayed-auth-only to explicitly run non-replayed auth with admitted=false)" >&2
+  exit 1
+fi
+
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -48,6 +107,11 @@ START_SEC="$(date +%s)"
 
 echo "=== Noble Consumer 60-Second Turnkey Verification ==="
 echo "Bundle: $BUNDLE_DIR"
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  echo "Mode:   spec_verified (DEFAULT: mandatory #![no_std] NLD1 CIC replay + prod key custody)"
+else
+  echo "Mode:   authenticated_unreplayed (EXPLICIT --allow-unreplayed-auth-only; admitted=false)"
+fi
 
 flip_bit_at() {
   local file="$1"
@@ -70,18 +134,36 @@ flip_bit_at() {
 echo ""
 echo "[1/6] Verifying lib/libnoble_crypto.npkg (14 symbols) via bin/noble-witness-check verify-npkg..."
 CRYPTO_VERDICT="$WORK_DIR/crypto_verdict.json"
-"$WITNESS_BIN" verify-npkg --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" > "$CRYPTO_VERDICT"
-
-if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_VERDICT" || \
-   ! grep -q '"authenticated":[[:space:]]*true' "$CRYPTO_VERDICT" || \
-   ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_VERDICT" || \
-   ! grep -q '"verified":[[:space:]]*false' "$CRYPTO_VERDICT" || \
-   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_VERDICT"; then
-  echo "[FAIL] Unexpected libnoble_crypto.npkg LMS verdict:" >&2
-  cat "$CRYPTO_VERDICT" >&2
-  exit 1
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  CRYPTO_NLD1_ARGS=()
+  if [ -d "$PROOFS_DIR/libnoble_crypto" ]; then
+    CRYPTO_NLD1_ARGS=(--nld1-dir "$PROOFS_DIR/libnoble_crypto")
+  fi
+  "$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" \
+    --base-ndjson "$BASE_NDJSON" "${CRYPTO_NLD1_ARGS[@]}" > "$CRYPTO_VERDICT"
+  if ! grep -q '"status":[[:space:]]*"spec_verified"' "$CRYPTO_VERDICT" || \
+     ! grep -q '"admitted":[[:space:]]*true' "$CRYPTO_VERDICT" || \
+     ! grep -q '"verified":[[:space:]]*true' "$CRYPTO_VERDICT" || \
+     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
+     ! grep -q '"verified_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT"; then
+    echo "[FAIL] Unexpected libnoble_crypto.npkg spec_verified verdict:" >&2
+    cat "$CRYPTO_VERDICT" >&2
+    exit 1
+  fi
+else
+  "$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" > "$CRYPTO_VERDICT"
+  if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_VERDICT" || \
+     ! grep -q '"authenticated":[[:space:]]*true' "$CRYPTO_VERDICT" || \
+     ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_VERDICT" || \
+     ! grep -q '"verified":[[:space:]]*false' "$CRYPTO_VERDICT" || \
+     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$CRYPTO_VERDICT" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*14' "$CRYPTO_VERDICT" || \
+     ! grep -q '"verified_symbol_count":[[:space:]]*0' "$CRYPTO_VERDICT"; then
+    echo "[FAIL] Unexpected libnoble_crypto.npkg LMS verdict:" >&2
+    cat "$CRYPTO_VERDICT" >&2
+    exit 1
+  fi
 fi
 
 CRYPTO_B3="$(grep -m1 '"npkg_blake3"' "$CRYPTO_VERDICT" | sed -E 's/.*"npkg_blake3":[[:space:]]*"([^"]+)".*/\1/')"
@@ -89,12 +171,16 @@ CRYPTO_ABI_ID="$(grep -m1 '"abi_id"' "$CRYPTO_VERDICT" | sed -E 's/.*"abi_id":[[
 CRYPTO_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 CRYPTO_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$CRYPTO_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 
-echo "[PASS] libnoble_crypto.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 14/14 authenticated, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  echo "[PASS] libnoble_crypto.npkg live NLD1 replay: status=spec_verified, admitted=true, 14/14 symbols replayed, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
+else
+  echo "[PASS] libnoble_crypto.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 14/14 authenticated, .text=${CRYPTO_EXEC_LEN} B, unverified_text_bytes=0"
+fi
 echo "       npkg_blake3=${CRYPTO_B3}"
 echo "       abi_id=${CRYPTO_ABI_ID}"
 
 CRYPTO_KEYLESS="$WORK_DIR/crypto_keyless.json"
-"$WITNESS_BIN" verify-npkg --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$CRYPTO_KEYLESS"
+"$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$CRYPTO_NPKG" --pinned-spec-manifest "$SPEC_PINS" > "$CRYPTO_KEYLESS"
 if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$CRYPTO_KEYLESS" || \
    ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$CRYPTO_KEYLESS" || \
    ! grep -q '"admitted":[[:space:]]*false' "$CRYPTO_KEYLESS" || \
@@ -114,28 +200,50 @@ echo "[PASS] libnoble_crypto.npkg keyless BLAKE3 pin check (--pinned-spec-manife
 echo ""
 echo "[2/6] Verifying lib/libnoble_parse.npkg (3 zero-CVE parsers) via bin/noble-witness-check verify-npkg..."
 PARSE_VERDICT="$WORK_DIR/parse_verdict.json"
-"$WITNESS_BIN" verify-npkg --npkg "$PARSE_NPKG" --pubkey-json "$PUBKEY_JSON" > "$PARSE_VERDICT"
-
-if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_VERDICT" || \
-   ! grep -q '"authenticated":[[:space:]]*true' "$PARSE_VERDICT" || \
-   ! grep -q '"admitted":[[:space:]]*false' "$PARSE_VERDICT" || \
-   ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
-   ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
-   ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_VERDICT"; then
-  echo "[FAIL] Unexpected libnoble_parse.npkg LMS verdict:" >&2
-  cat "$PARSE_VERDICT" >&2
-  exit 1
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  PARSE_NLD1_ARGS=()
+  if [ -d "$PROOFS_DIR/libnoble_parse" ]; then
+    PARSE_NLD1_ARGS=(--nld1-dir "$PROOFS_DIR/libnoble_parse")
+  fi
+  "$WITNESS_BIN" verify-npkg --release --npkg "$PARSE_NPKG" --pubkey-json "$PUBKEY_JSON" \
+    --base-ndjson "$BASE_NDJSON" "${PARSE_NLD1_ARGS[@]}" > "$PARSE_VERDICT"
+  if ! grep -q '"status":[[:space:]]*"spec_verified"' "$PARSE_VERDICT" || \
+     ! grep -q '"admitted":[[:space:]]*true' "$PARSE_VERDICT" || \
+     ! grep -q '"verified":[[:space:]]*true' "$PARSE_VERDICT" || \
+     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
+     ! grep -q '"verified_symbol_count":[[:space:]]*3' "$PARSE_VERDICT"; then
+    echo "[FAIL] Unexpected libnoble_parse.npkg spec_verified verdict:" >&2
+    cat "$PARSE_VERDICT" >&2
+    exit 1
+  fi
+else
+  "$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$PARSE_NPKG" --pubkey-json "$PUBKEY_JSON" > "$PARSE_VERDICT"
+  if ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_VERDICT" || \
+     ! grep -q '"authenticated":[[:space:]]*true' "$PARSE_VERDICT" || \
+     ! grep -q '"admitted":[[:space:]]*false' "$PARSE_VERDICT" || \
+     ! grep -q '"unverified_text_bytes":[[:space:]]*0' "$PARSE_VERDICT" || \
+     ! grep -q '"exported_symbol_count":[[:space:]]*3' "$PARSE_VERDICT" || \
+     ! grep -q '"verified_symbol_count":[[:space:]]*0' "$PARSE_VERDICT"; then
+    echo "[FAIL] Unexpected libnoble_parse.npkg LMS verdict:" >&2
+    cat "$PARSE_VERDICT" >&2
+    exit 1
+  fi
 fi
 
 PARSE_B3="$(grep -m1 '"npkg_blake3"' "$PARSE_VERDICT" | sed -E 's/.*"npkg_blake3":[[:space:]]*"([^"]+)".*/\1/')"
 PARSE_EXEC_OFF="$(grep -m1 '"exec_text_off"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 PARSE_EXEC_LEN="$(grep -m1 '"exec_text_len"' "$PARSE_VERDICT" | sed -E 's/[^0-9]*([0-9]+).*/\1/')"
 
-echo "[PASS] libnoble_parse.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 3/3 authenticated, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  echo "[PASS] libnoble_parse.npkg live NLD1 replay: status=spec_verified, admitted=true, 3/3 symbols replayed, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
+else
+  echo "[PASS] libnoble_parse.npkg LMS authentication: status=authenticated_unreplayed, admitted=false, bytes 3/3 authenticated, .text=${PARSE_EXEC_LEN} B, unverified_text_bytes=0"
+fi
 echo "       npkg_blake3=${PARSE_B3}"
 
 PARSE_KEYLESS="$WORK_DIR/parse_keyless.json"
-"$WITNESS_BIN" verify-npkg --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS"
+"$WITNESS_BIN" verify-npkg --allow-unreplayed-auth-only --npkg "$PARSE_NPKG" --pinned-spec-manifest "$PARSE_SPEC_PINS" > "$PARSE_KEYLESS"
 if ! grep -q '"auth_mode":[[:space:]]*"pinned_spec_id_zero_key"' "$PARSE_KEYLESS" || \
    ! grep -q '"status":[[:space:]]*"authenticated_unreplayed"' "$PARSE_KEYLESS" || \
    ! grep -q '"admitted":[[:space:]]*false' "$PARSE_KEYLESS" || \
@@ -317,6 +425,53 @@ if [ "$FAT_INSP_TAMPER_RC" -eq 0 ] || [ "$FAT_DEMO_TAMPER_RC" -eq 0 ]; then
   exit 1
 fi
 echo "[PASS] libnoble_crypto_fat.npkg 1-bit tamper rejected fail-closed by BOTH noble-pack inspect-isa AND noble_npkg_open()"
+
+# 6d. Default unreplayed refusal (`E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT`)
+UNREPLAYED_REFUSE_OUT="$WORK_DIR/unreplayed_refuse.json"
+set +e
+"$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" --pubkey-json "$PUBKEY_JSON" > "$UNREPLAYED_REFUSE_OUT" 2>&1
+UNREPLAYED_RC=$?
+set -e
+if [ "$UNREPLAYED_RC" -eq 0 ]; then
+  echo "[FAIL] SECURITY FAILURE: --release without base-ndjson/proof replay was admitted!" >&2
+  exit 1
+fi
+echo "[PASS] --release without proof replay rejected fail-closed (E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT)"
+
+# 6e. Dev CI LMS key refusal in release profile (`E_RELEASE_DEV_KEY_FORBIDDEN`)
+if [ -e "$DEV_PUBKEY_JSON" ] && [ -n "$BASE_NDJSON" ]; then
+  DEVKEY_REFUSE_OUT="$WORK_DIR/devkey_refuse.json"
+  set +e
+  "$WITNESS_BIN" verify-npkg --release --npkg "$CRYPTO_NPKG" --pubkey-json "$DEV_PUBKEY_JSON" \
+    --base-ndjson "$BASE_NDJSON" > "$DEVKEY_REFUSE_OUT" 2>&1
+  DEVKEY_RC=$?
+  set -e
+  if [ "$DEVKEY_RC" -eq 0 ] || ! grep -q "E_RELEASE_DEV_KEY_FORBIDDEN" "$DEVKEY_REFUSE_OUT"; then
+    echo "[FAIL] SECURITY FAILURE: --release did not reject DEV_CI_LMS_PUBKEY_BLAKE3 with E_RELEASE_DEV_KEY_FORBIDDEN!" >&2
+    cat "$DEVKEY_REFUSE_OUT" >&2
+    exit 1
+  fi
+  echo "[PASS] --release rejected dev CI LMS key fail-closed (E_RELEASE_DEV_KEY_FORBIDDEN)"
+fi
+
+# 6f. 1-bit .nld1 / embedded proof_table tamper refusal in spec_verified mode
+if [ "$ALLOW_UNREPLAYED_AUTH_ONLY" -eq 0 ]; then
+  TAMPERED_PROOF="$WORK_DIR/libnoble_crypto_proof_tampered.npkg"
+  cp "$CRYPTO_NPKG" "$TAMPERED_PROOF"
+  FILE_SZ="$(wc -c < "$TAMPERED_PROOF" | tr -d '[:space:]')"
+  flip_bit_at "$TAMPERED_PROOF" $(( FILE_SZ - 1 ))
+  PROOF_TAMPER_OUT="$WORK_DIR/proof_tamper.json"
+  set +e
+  "$WITNESS_BIN" verify-npkg --release --npkg "$TAMPERED_PROOF" --pubkey-json "$PUBKEY_JSON" \
+    --base-ndjson "$BASE_NDJSON" > "$PROOF_TAMPER_OUT" 2>&1
+  PROOF_TAMPER_RC=$?
+  set -e
+  if [ "$PROOF_TAMPER_RC" -eq 0 ]; then
+    echo "[FAIL] SECURITY FAILURE: 1-bit tampered embedded proof_table/.nld1 was admitted!" >&2
+    exit 1
+  fi
+  echo "[PASS] 1-bit tampered embedded proof_table/.nld1 rejected fail-closed"
+fi
 
 END_SEC="$(date +%s)"
 ELAPSED=$(( END_SEC - START_SEC ))

@@ -122,6 +122,7 @@ pub const NPKG_AUTHENTICATED_BYTES_TIER: &str = "AUTHENTICATED_BYTES";
 
 pub const ELF_MACHINE_X86_64: u16 = 62;
 pub const ELF_MACHINE_AARCH64: u16 = 183;
+pub const ELF_MACHINE_RISCV: u16 = 243;
 pub const WASM_BINARY_MAGIC: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
 
 #[cfg(feature = "std")]
@@ -198,6 +199,8 @@ const MAX_EXEC_GAP_PADDING_BYTES: usize = 63;
 const MAX_DYNSYM_TEXT_BYTES: usize = 262_144;
 #[cfg(feature = "std")]
 const ARM64_NOP_BYTES: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+#[cfg(feature = "std")]
+const RV64_NOP_BYTES: [u8; 4] = [0x13, 0x00, 0x00, 0x00];
 
 /// Closed target architecture enum for `.npkg` ISA slices (zero catch-all wildcards).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -208,6 +211,8 @@ pub enum TargetArch {
     Aarch64,
     #[serde(rename = "wasm32")]
     Wasm32,
+    #[serde(rename = "riscv64")]
+    Riscv64,
 }
 
 impl TargetArch {
@@ -216,6 +221,7 @@ impl TargetArch {
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
             Self::Wasm32 => "wasm32",
+            Self::Riscv64 => "riscv64",
         }
     }
 
@@ -224,6 +230,7 @@ impl TargetArch {
             Self::X86_64 => Some(ELF_MACHINE_X86_64),
             Self::Aarch64 => Some(ELF_MACHINE_AARCH64),
             Self::Wasm32 => None,
+            Self::Riscv64 => Some(ELF_MACHINE_RISCV),
         }
     }
 }
@@ -247,6 +254,8 @@ pub enum IsaProfile {
     Aarch64Neon,
     #[serde(rename = "wasm32")]
     Wasm32,
+    #[serde(rename = "riscv64")]
+    Riscv64,
 }
 
 impl IsaProfile {
@@ -257,6 +266,7 @@ impl IsaProfile {
             Self::X86_64Baseline => "x86_64-baseline",
             Self::Aarch64Neon => "aarch64-neon",
             Self::Wasm32 => "wasm32",
+            Self::Riscv64 => "riscv64",
         }
     }
 
@@ -267,6 +277,7 @@ impl IsaProfile {
             Self::X86_64Baseline => 3,
             Self::Aarch64Neon => 4,
             Self::Wasm32 => 5,
+            Self::Riscv64 => 6,
         }
     }
 
@@ -277,6 +288,7 @@ impl IsaProfile {
             3 => Some(Self::X86_64Baseline),
             4 => Some(Self::Aarch64Neon),
             5 => Some(Self::Wasm32),
+            6 => Some(Self::Riscv64),
             _ => None,
         }
     }
@@ -286,6 +298,7 @@ impl IsaProfile {
             Self::X86_64Avx512Vl | Self::X86_64Avx2 | Self::X86_64Baseline => TargetArch::X86_64,
             Self::Aarch64Neon => TargetArch::Aarch64,
             Self::Wasm32 => TargetArch::Wasm32,
+            Self::Riscv64 => TargetArch::Riscv64,
         }
     }
 
@@ -296,6 +309,7 @@ impl IsaProfile {
             Self::X86_64Baseline => 100,
             Self::Aarch64Neon => 200,
             Self::Wasm32 => 100,
+            Self::Riscv64 => 100,
         }
     }
 
@@ -306,6 +320,7 @@ impl IsaProfile {
             "x86_64-baseline" => Some(Self::X86_64Baseline),
             "aarch64-neon" => Some(Self::Aarch64Neon),
             "wasm32" => Some(Self::Wasm32),
+            "riscv64" => Some(Self::Riscv64),
             _ => None,
         }
     }
@@ -358,6 +373,15 @@ impl IsaProfile {
                     }
                 }
                 Some(Self::Wasm32)
+            }
+            "riscv64" => {
+                for feat in parts {
+                    match feat {
+                        "im" | "ima" | "imafdc" | "gc" | "m" | "a" | "f" | "d" | "c" => {}
+                        _ => return None,
+                    }
+                }
+                Some(Self::Riscv64)
             }
             _ => None,
         }
@@ -435,6 +459,15 @@ impl HostIsaCaps {
         }
     }
 
+    pub const fn riscv64() -> Self {
+        Self {
+            arch: TargetArch::Riscv64,
+            x86_64_avx2: false,
+            x86_64_avx512vl: false,
+            aarch64_neon: false,
+        }
+    }
+
     /// Safe runtime host capability detection (`#![forbid(unsafe_code)]`, `std`) or
     /// compile-time target capability detection (`#![no_std]`).
     pub fn detect_current_host() -> Self {
@@ -488,10 +521,15 @@ impl HostIsaCaps {
         {
             Self::wasm32()
         }
+        #[cfg(target_arch = "riscv64")]
+        {
+            Self::riscv64()
+        }
         #[cfg(not(any(
             target_arch = "x86_64",
             target_arch = "aarch64",
-            target_arch = "wasm32"
+            target_arch = "wasm32",
+            target_arch = "riscv64"
         )))]
         {
             Self::wasm32()
@@ -510,6 +548,7 @@ impl HostIsaCaps {
                 matches!(self.arch, TargetArch::Aarch64) && self.aarch64_neon
             }
             IsaProfile::Wasm32 => matches!(self.arch, TargetArch::Wasm32),
+            IsaProfile::Riscv64 => matches!(self.arch, TargetArch::Riscv64),
         }
     }
 }
@@ -1775,6 +1814,9 @@ fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
         TargetArch::Aarch64 => {
             gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == ARM64_NOP_BYTES)
         }
+        TargetArch::Riscv64 => {
+            gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == RV64_NOP_BYTES)
+        }
         TargetArch::Wasm32 => true,
     }
 }
@@ -2070,7 +2112,7 @@ fn audit_native_elf64_slice_zero_unverified(
                     verify_dynamic_exports(elf_bytes, &expected, MAX_DYNSYM_TEXT_BYTES)?;
                 }
             }
-            TargetArch::Aarch64 => {
+            TargetArch::Aarch64 | TargetArch::Riscv64 => {
                 let expected = expected_dynamic_exports(text_vaddr, slice_exec_base, slice_syms)?;
                 verify_dynamic_exports(elf_bytes, &expected, MAX_DYNSYM_TEXT_BYTES)?;
             }
@@ -2614,7 +2656,7 @@ fn verify_fat_slices_embed(
             ELF_ET_DYN
         };
         let span_coverage = match *target_arch {
-            TargetArch::X86_64 | TargetArch::Aarch64 => {
+            TargetArch::X86_64 | TargetArch::Aarch64 | TargetArch::Riscv64 => {
                 let (coverage, text_vaddr) = audit_native_elf64_slice_zero_unverified(
                     *target_arch,
                     expected_e_type,

@@ -271,3 +271,69 @@ pub fn verify_npkg_bytes<'a>(
     };
     Ok((admission, payload))
 }
+
+/// Production `.npkg` v3 daemon admission with UNCONDITIONAL `#![no_std]` `NoStdLeanKernel`
+/// CIC replay of 100% of embedded per-symbol `NLD1` proof deltas before any RX mapping
+/// (`r[NPKGV3-LOADER-01]`, `r[RELDEF-KEYS-01]`).
+///
+/// Rejects legacy unreplayed v1/v2 containers (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`),
+/// dev CI keys in production custody (`E_RELEASE_DEV_KEY_FORBIDDEN`), and compromised-key
+/// forgeries fail-closed before minting [`VerifiedAdmission`].
+pub fn verify_npkg_v3_bytes_for_daemon<'a>(
+    npkg_bytes: &'a [u8],
+    auth: &noble_verify_core::npkg_v3_core::NpkgV3Auth<'_>,
+    replay_policy: &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy<'_>,
+) -> Result<(VerifiedAdmission, &'a [u8]), crate::error::Failure> {
+    let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+        npkg_bytes,
+        auth,
+        replay_policy,
+    )
+    .map_err(|e| crate::error::Failure::new(e.code, e.message))?;
+    let s = view.structure();
+    let payload = s.payload_slice();
+    let executable_entry_vaddr = if payload.starts_with(&noble_pcc_core::elf64_loader::ELF_MAGIC) {
+        inspect_executable_entry(payload).unwrap_or(None)
+    } else {
+        None
+    };
+
+    let mut symbols = Vec::with_capacity(s.symbols().len());
+    for (sym, entry) in s.symbols().iter().zip(s.proof_entries().iter()) {
+        symbols.push(crate::rpc::protocol::SymbolWireEntry {
+            name: sym.name().to_string(),
+            offset: sym.exec_offset(),
+            size: sym.size_bytes(),
+            stack_bound: sym.stack_bound_bytes(),
+            isa: sym.isa().to_string(),
+            vaddr: u64::from(sym.exec_offset()),
+            slice_blake3: noble_verify_core::encode_hex(entry.artifact_blake3()),
+        });
+    }
+    let symtab_json = serde_json::to_string(&symbols).map_err(|e| {
+        crate::error::Failure::new(
+            crate::error::E_PROTOCOL,
+            format!("failed serializing v3 symtab: {e}"),
+        )
+    })?;
+    let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
+    let npkg_blake3_hex = blake3::Hash::from_bytes(npkg_blake3).to_hex().to_string();
+    let admission = VerifiedAdmission {
+        npkg_blake3,
+        npkg_blake3_hex,
+        header_blake3_hex: noble_verify_core::encode_hex(s.header_blake3()),
+        spec_id_hex: noble_verify_core::encode_hex(s.spec_id()),
+        contract_id_hex: noble_verify_core::encode_hex(s.contract_id()),
+        abi_id_hex: noble_verify_core::encode_hex(s.abi_id()),
+        artifact_blake3_hex: noble_verify_core::encode_hex(s.artifact_blake3()),
+        exec_text_off: s.exec_text_off(),
+        exec_text_len: s.exec_text_len(),
+        exec_text_blake3_hex: noble_verify_core::encode_hex(s.exec_text_blake3()),
+        executable_entry_vaddr,
+        is_live_replayed: true,
+        is_independent_kernel_verified: true,
+        symbols,
+        symtab_json,
+    };
+    Ok((admission, payload))
+}

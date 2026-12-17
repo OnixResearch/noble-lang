@@ -63,6 +63,7 @@ export const ISA_WIRE_ID_TO_NAME: Record<number, string> = {
   3: "x86_64-baseline",
   4: "aarch64-neon",
   5: "wasm32",
+  6: "riscv64",
 };
 
 export const ISA_NAME_TO_WIRE_ID: Record<string, number> = {
@@ -71,6 +72,7 @@ export const ISA_NAME_TO_WIRE_ID: Record<string, number> = {
   "x86_64-baseline": 3,
   "aarch64-neon": 4,
   wasm32: 5,
+  riscv64: 6,
 };
 
 export class NpkgError extends Error {
@@ -2248,6 +2250,23 @@ function openVerifiedAbiLib(libPath: string) {
       ],
       returns: FFIType.i32,
     },
+    noble_abi_verify_npkg_v3: {
+      args: [
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.ptr,
+        FFIType.u64,
+        FFIType.u32,
+        FFIType.ptr,
+      ],
+      returns: FFIType.i32,
+    },
     noble_verify_nsto_v1_abi: {
       args: [
         FFIType.ptr,
@@ -2424,6 +2443,78 @@ export function verifyNpkgNld1ViaVerifiedAbi(
   return {
     admitted: true,
     npkgVersion: dv.getUint32(4, true),
+    npkgFlags: dv.getUint32(8, true),
+    symCount: dv.getUint32(12, true),
+    baseDeclCount: dv.getUint32(16, true),
+    deltaCheckedDecls: dv.getUint32(20, true),
+    deltaCheckedTheorems: dv.getUint32(24, true),
+    deltaCheckedDefs: dv.getUint32(28, true),
+    execTextOff: Number(dv.getBigUint64(32, true)),
+    execTextLen: Number(dv.getBigUint64(40, true)),
+    stepsUsed: Number(dv.getBigUint64(48, true)),
+    deltaWireBytes: Number(dv.getBigUint64(56, true)),
+    specId: outBuf.slice(64, 96),
+    contractId: outBuf.slice(96, 128),
+    abiId: outBuf.slice(128, 160),
+    execTextBlake3: outBuf.slice(160, 192),
+    npkgBlake3: outBuf.slice(192, 224),
+    baseClosureBlake3: outBuf.slice(224, 256),
+    deltaPayloadBlake3: outBuf.slice(256, 288),
+    trustLevel: "spec_verified_nld1",
+    leanProofReplayed: true,
+  };
+}
+
+export function verifyNpkgV3ViaVerifiedAbi(
+  npkgBytes: Uint8Array,
+  baseNdjson: Uint8Array,
+  opts: {
+    expectedSpecId?: Uint8Array;
+    expectedExecTextBlake3?: Uint8Array;
+    lmsPubkey?: Uint8Array;
+    lmsSignature?: Uint8Array;
+    requireProdKeyCustody?: boolean;
+    libPath?: string;
+  } = {}
+): VerifiedAbiNpkgNld1Summary {
+  const lib = getVerifiedAbiLib(opts.libPath);
+  const npkgBuf = npkgBytes.length > 0 ? npkgBytes : new Uint8Array(1);
+  const baseBuf = baseNdjson.length > 0 ? baseNdjson : new Uint8Array(1);
+  const checkPin32 = (p?: Uint8Array) => {
+    if (!p) return null;
+    if (p.length !== 32) throw new NpkgError("E_ABI_INVALID_ARG", "32-byte pin required");
+    return ptr(p);
+  };
+  const pkPtr = opts.lmsPubkey && opts.lmsPubkey.length > 0 ? ptr(opts.lmsPubkey) : null;
+  const sigPtr = opts.lmsSignature && opts.lmsSignature.length > 0 ? ptr(opts.lmsSignature) : null;
+  const prodCustody = opts.requireProdKeyCustody === false ? 0 : 1;
+
+  const outBuf = new Uint8Array(NOBLE_NPKG_NLD1_VERIFY_OUT_SIZE);
+  const rc = lib.symbols.noble_abi_verify_npkg_v3(
+    ptr(npkgBuf),
+    BigInt(npkgBytes.length),
+    ptr(baseBuf),
+    BigInt(baseNdjson.length),
+    checkPin32(opts.expectedSpecId),
+    checkPin32(opts.expectedExecTextBlake3),
+    pkPtr,
+    BigInt(opts.lmsPubkey ? opts.lmsPubkey.length : 0),
+    sigPtr,
+    BigInt(opts.lmsSignature ? opts.lmsSignature.length : 0),
+    prodCustody,
+    ptr(outBuf)
+  ) as number;
+
+  const dv = new DataView(outBuf.buffer, outBuf.byteOffset, outBuf.byteLength);
+  const admitted = dv.getUint32(0, true);
+  const ver = dv.getUint32(4, true);
+  if (rc !== 0 || admitted !== 1 || ver !== 3) {
+    const code = abiStatusCodeString(lib, rc);
+    throw new NpkgError(code, `libnoble_verify_abi rejected .npkg v3 (status=${rc})`);
+  }
+  return {
+    admitted: true,
+    npkgVersion: ver,
     npkgFlags: dv.getUint32(8, true),
     symCount: dv.getUint32(12, true),
     baseDeclCount: dv.getUint32(16, true),

@@ -469,10 +469,22 @@ fn signed_fields_must_describe_this_package() {
         assert_eq!(load(&package, &signer), Err("E_EMBED_LMS_BINDING_MISMATCH"), "{field}");
     }
 
-    // Metadata that understates the signed stack bound.
+    // Metadata that understates a symbol's flat stack bound is caught immediately as forged.
     let approval = envelope(&signer, &release, &release).to_string();
     let lowered = npkg(&elf, &text, &listed, 32, approval.as_bytes());
-    assert_eq!(load(&lowered, &signer), Err("E_EMBED_LMS_BINDING_MISMATCH"));
+    assert_eq!(load(&lowered, &signer), Err("E_EMBED_NPKG_SYMBOL_FORGED"));
+
+    // Consistently lowered symtab+metadata stack bound that understates the signed envelope
+    // is caught by the LMS binding check.
+    let lowered_listed: Listed = listed
+        .iter()
+        .map(|(n, o, s, st)| (n.clone(), *o, *s, (*st).min(32)))
+        .collect();
+    let lowered_consistent = npkg(&elf, &text, &lowered_listed, 32, approval.as_bytes());
+    assert_eq!(
+        load(&lowered_consistent, &signer),
+        Err("E_EMBED_LMS_BINDING_MISMATCH")
+    );
 }
 
 #[test]

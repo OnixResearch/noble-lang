@@ -954,6 +954,7 @@ const MAX_EXEC_GAP_PADDING_BYTES: usize = 63;
 const X86_64_INT3: u8 = 0xCC;
 const X86_64_NOP: u8 = 0x90;
 const ARM64_NOP_BYTES: [u8; 4] = [0x1f, 0x20, 0x03, 0xd5];
+const RV64_NOP_BYTES: [u8; 4] = [0x13, 0x00, 0x00, 0x00];
 
 fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
     if gap.is_empty() {
@@ -966,6 +967,9 @@ fn is_valid_alignment_padding(arch: TargetArch, gap: &[u8]) -> bool {
         TargetArch::X86_64 => gap.iter().all(|&b| b == X86_64_INT3 || b == X86_64_NOP),
         TargetArch::Aarch64 => {
             gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == ARM64_NOP_BYTES)
+        }
+        TargetArch::Riscv64 => {
+            gap.len() % 4 == 0 && gap.chunks_exact(4).all(|c| c == RV64_NOP_BYTES)
         }
         TargetArch::Wasm32 => true,
     }
@@ -1465,7 +1469,7 @@ fn validate_slice_artifact(
     artifact_bytes: &[u8],
 ) -> Result<(Vec<u8>, Option<ElfKind>, Option<u64>), NpkgError> {
     match isa_profile.target_arch() {
-        TargetArch::X86_64 | TargetArch::Aarch64 => {
+        TargetArch::X86_64 | TargetArch::Aarch64 | TargetArch::Riscv64 => {
             let extracted = extract_elf64_exec(artifact_bytes)?;
             let expected_machine = isa_profile
                 .target_arch()

@@ -9,7 +9,7 @@ pub mod bound;
 pub mod live_replay_so;
 pub mod multisym_so;
 pub mod native_refine_cli;
-pub mod npkg;
+pub mod npkg; pub mod npkg_v3;
 pub mod option_b;
 pub mod package_so;
 

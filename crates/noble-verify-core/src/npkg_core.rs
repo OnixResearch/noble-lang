@@ -22,7 +22,10 @@ use alloc::{
 };
 use core::fmt;
 
-use noble_pcc_elf_core::elf64_loader::{read_u32_le, read_u64_le};
+use noble_pcc_elf_core::elf64_loader::{
+    parse_elf64_header_for_isa, read_u32_le, read_u64_le, validate_isa_code_slice, TargetIsa,
+    ELF_MAGIC,
+};
 use noble_pcc_elf_core::nld1_nfat_core::{
     parse_nfat_header, parse_nfat_slice_record, verify_nfat_slice_table_and_zero_gaps,
     NfatCoreError, NfatSliceEntry, MAX_NFAT_SLICES, NFAT_HEADER_BYTES, NFAT_MAGIC,
@@ -233,55 +236,19 @@ impl NpkgElfKind {
 
 /// Closed ISA profile wire enum for `NFAT` multi-ISA directory records.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum NpkgCoreIsaProfile {
-    X86_64Avx512Vl,
-    X86_64Avx2,
-    X86_64Baseline,
-    Aarch64Neon,
-    Wasm32,
-}
-
+pub enum NpkgCoreIsaProfile { X86_64Avx512Vl, X86_64Avx2, X86_64Baseline, Aarch64Neon, Wasm32, Riscv64 }
 impl NpkgCoreIsaProfile {
     pub const fn wire_id(self) -> u32 {
-        match self {
-            Self::X86_64Avx512Vl => 1,
-            Self::X86_64Avx2 => 2,
-            Self::X86_64Baseline => 3,
-            Self::Aarch64Neon => 4,
-            Self::Wasm32 => 5,
-        }
+        match self { Self::X86_64Avx512Vl => 1, Self::X86_64Avx2 => 2, Self::X86_64Baseline => 3, Self::Aarch64Neon => 4, Self::Wasm32 => 5, Self::Riscv64 => 6 }
     }
-
     pub const fn from_wire_id(id: u32) -> Option<Self> {
-        match id {
-            1 => Some(Self::X86_64Avx512Vl),
-            2 => Some(Self::X86_64Avx2),
-            3 => Some(Self::X86_64Baseline),
-            4 => Some(Self::Aarch64Neon),
-            5 => Some(Self::Wasm32),
-            _ => None,
-        }
+        match id { 1 => Some(Self::X86_64Avx512Vl), 2 => Some(Self::X86_64Avx2), 3 => Some(Self::X86_64Baseline), 4 => Some(Self::Aarch64Neon), 5 => Some(Self::Wasm32), 6 => Some(Self::Riscv64), _ => None }
     }
-
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::X86_64Avx512Vl => "x86_64-avx512vl",
-            Self::X86_64Avx2 => "x86_64-avx2",
-            Self::X86_64Baseline => "x86_64-baseline",
-            Self::Aarch64Neon => "aarch64-neon",
-            Self::Wasm32 => "wasm32",
-        }
+        match self { Self::X86_64Avx512Vl => "x86_64-avx512vl", Self::X86_64Avx2 => "x86_64-avx2", Self::X86_64Baseline => "x86_64-baseline", Self::Aarch64Neon => "aarch64-neon", Self::Wasm32 => "wasm32", Self::Riscv64 => "riscv64" }
     }
-
     pub fn parse_strict(raw: &str) -> Option<Self> {
-        match raw {
-            "x86_64-avx512vl" => Some(Self::X86_64Avx512Vl),
-            "x86_64-avx2" => Some(Self::X86_64Avx2),
-            "x86_64-baseline" => Some(Self::X86_64Baseline),
-            "aarch64-neon" => Some(Self::Aarch64Neon),
-            "wasm32" => Some(Self::Wasm32),
-            _ => None,
-        }
+        match raw { "x86_64-avx512vl" => Some(Self::X86_64Avx512Vl), "x86_64-avx2" => Some(Self::X86_64Avx2), "x86_64-baseline" => Some(Self::X86_64Baseline), "aarch64-neon" => Some(Self::Aarch64Neon), "wasm32" => Some(Self::Wasm32), "riscv64" => Some(Self::Riscv64), _ => None }
     }
 }
 
@@ -488,6 +455,12 @@ impl NpkgFlatSymbolEntry {
     }
 }
 
+pub(crate) fn new_flat_symbol_entry_internal(
+    name: String, exec_offset: u32, size_bytes: u32, stack_bound_bytes: u32, isa: String,
+) -> NpkgFlatSymbolEntry {
+    NpkgFlatSymbolEntry { name, exec_offset, size_bytes, stack_bound_bytes, isa }
+}
+
 /// Validated `NFAT` multi-ISA slice directory record & verified payload slice.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NpkgFatSliceRecord<'a> {
@@ -518,6 +491,13 @@ impl<'a> NpkgFatSliceRecord<'a> {
     pub const fn payload_slice(&self) -> &'a [u8] {
         self.payload_slice
     }
+}
+
+pub(crate) fn new_fat_slice_record_internal<'a>(
+    isa_profile: NpkgCoreIsaProfile, payload_offset: u64, payload_size_bytes: u64,
+    artifact_blake3: [u8; 32], payload_slice: &'a [u8],
+) -> NpkgFatSliceRecord<'a> {
+    NpkgFatSliceRecord { isa_profile, payload_offset, payload_size_bytes, artifact_blake3, payload_slice }
 }
 
 /// Structurally verified (NOT yet caller-authenticated) `.npkg` binary view.
@@ -1168,6 +1148,10 @@ fn decode_flat_symtab(
             )
         })?;
         let isa = decode_nul_padded_str(&entry[80..128], "sym.isa")?;
+        if isa == "riscv64" || isa.starts_with("riscv64+") || isa.starts_with("riscv64-") {
+            validate_isa_code_slice(TargetIsa::Riscv64, u64::from(offset), u64::from(size), exec_text_len)
+                .map_err(|_| NpkgCoreError::new(NpkgCoreErrorKind::Unaligned, format!("riscv64 symbol `{name}` [{offset}..+{size}) not 4-byte aligned")))?;
+        }
         match layout {
             NpkgFatLayoutMode::FatMultiIsa => {
                 if NpkgCoreIsaProfile::parse_strict(&isa).is_none() {
@@ -1267,10 +1251,11 @@ fn decode_nfat_directory<'a>(payload: &'a [u8]) -> Result<Vec<NpkgFatSliceRecord
     for (entry, (isa_profile, rec_b3)) in entries.into_iter().zip(meta.into_iter()) {
         let slice_bytes = checked_slice(payload, entry.offset, entry.len, "fat_payload_slice")?;
         if *blake3::hash(slice_bytes).as_bytes() != rec_b3 {
-            return Err(NpkgCoreError::new(
-                NpkgCoreErrorKind::SliceHashMismatch,
-                format!("fat slice `{}` artifact BLAKE3 mismatch", isa_profile.as_str()),
-            ));
+            return Err(NpkgCoreError::new(NpkgCoreErrorKind::SliceHashMismatch, format!("fat slice `{}` artifact BLAKE3 mismatch", isa_profile.as_str())));
+        }
+        if isa_profile == NpkgCoreIsaProfile::Riscv64 && slice_bytes.starts_with(&ELF_MAGIC) {
+            parse_elf64_header_for_isa(slice_bytes, TargetIsa::Riscv64)
+                .map_err(|e| NpkgCoreError::new(NpkgCoreErrorKind::UnknownIsa, format!("riscv64 fat slice ELF64 e_machine/header invalid: {e:?}")))?;
         }
         records.push(NpkgFatSliceRecord {
             isa_profile,

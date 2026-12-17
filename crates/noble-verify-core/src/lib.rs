@@ -15,7 +15,7 @@ pub mod binary_delta_export;
 pub mod evidence;
 pub mod lean_kernel_nostd;
 pub mod linked_admission;
-pub mod npkg_core;
+pub mod npkg_core; pub mod npkg_v3_core;
 pub mod npkg_recipe;
 pub mod option_b_dag;
 pub mod pilot_binding;

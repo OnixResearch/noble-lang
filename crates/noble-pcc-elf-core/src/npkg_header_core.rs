@@ -1,11 +1,13 @@
-//! Verus-verified `#![no_std]` `.npkg` v1/v2 Header & Fat Multi-ISA Slice
-//! Geometry Core.
+//! Verus-verified `#![no_std]` `.npkg` v1/v2/v3 Header, Mandatory Embedded NLD1
+//! Proof-Table, and Fat Multi-ISA Slice Geometry Core.
 //!
 //! Single-source design: every executable function has exactly one body,
 //! annotated with `#[cfg_attr(verus_keep_ghost, verus_spec(...))]` so the
 //! exact same safe POD-only Rust code is verified by Verus and compiled by
 //! `rustc` with zero code duplication, zero raw pointers, zero `unsafe`,
 //! zero proof bypasses, and zero lint suppressions.
+
+pub mod v3; pub use v3::*;
 
 #[cfg(verus_keep_ghost)]
 use vstd::prelude::*;

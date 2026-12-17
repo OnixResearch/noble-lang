@@ -696,6 +696,147 @@ static NOBLE_NPKG_UNUSED bool noble_npkg_open_nld1(
     }
     return true;
 }
+
+/* Open a `.npkg` v3 container with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
+ * 100% of embedded per-symbol NLD1 proofs BEFORE `mprotect(PROT_READ | PROT_EXEC)` (`r[NPKGV3-LOADER-01]`).
+ * Rejects legacy unreplayed v1/v2 containers (E_NPKG_LEGACY_UNREPLAYED_RETIRED), CI dev keys
+ * when `require_prod_key_custody != 0` (E_RELEASE_DEV_KEY_FORBIDDEN), and compromised-key forgeries. */
+static NOBLE_NPKG_UNUSED bool noble_npkg_open_v3(
+    const char *path,
+    const uint8_t *base_ndjson,
+    size_t base_ndjson_len,
+    const uint8_t *lms_pubkey,
+    size_t lms_pubkey_len,
+    const uint8_t *lms_sig,
+    size_t lms_sig_len,
+    uint32_t require_prod_key_custody,
+    noble_npkg_t *out,
+    noble_npkg_nld1_verify_out_t *nld1_out,
+    const char **err_out
+) {
+    if (!path || !base_ndjson || base_ndjson_len == 0u || !out) {
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NULL_ARG));
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    out->fd = -1;
+
+    int oflags = O_RDONLY | O_CLOEXEC;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_NONBLOCK
+    oflags |= O_NONBLOCK;
+#endif
+    int fd = open(path, oflags);
+    if (fd < 0) {
+        noble_npkg_set_err_(err_out, "E_OPEN");
+        return false;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < (off_t)NOBLE_NPKG_HEADER_SIZE ||
+        (uint64_t)st.st_size > NOBLE_NPKG_MAX_FILE_BYTES) {
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_NPKG_BAD_FILE_SIZE");
+        return false;
+    }
+    size_t fsz = (size_t)st.st_size;
+    uint8_t *snapshot = (uint8_t *)malloc(fsz);
+    if (!snapshot) {
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_OOM");
+        return false;
+    }
+    if (!noble_npkg_pread_exact_(fd, snapshot, fsz, 0)) {
+        free(snapshot);
+        close(fd);
+        noble_npkg_set_err_(err_out, "E_PREAD");
+        return false;
+    }
+    close(fd);
+
+    noble_npkg_nld1_verify_out_t local_v3;
+    memset(&local_v3, 0, sizeof(local_v3));
+    int32_t abi_rc = noble_abi_verify_npkg_v3(
+        snapshot,
+        fsz,
+        base_ndjson,
+        base_ndjson_len,
+        NULL,
+        NULL,
+        lms_pubkey,
+        lms_pubkey_len,
+        lms_sig,
+        lms_sig_len,
+        require_prod_key_custody,
+        &local_v3);
+    if (abi_rc != NOBLE_ABI_OK || local_v3.admitted != 1u || local_v3.npkg_version != 3u) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_verify_abi_status_code(abi_rc));
+        return false;
+    }
+
+    uint64_t symtab_off = noble_npkg_load_u64_le_(snapshot + 144u);
+    uint32_t symtab_count = noble_npkg_load_u32_le_(snapshot + 152u);
+    if (local_v3.exec_text_len == 0u ||
+        local_v3.exec_text_off > (uint64_t)fsz ||
+        local_v3.exec_text_len > (uint64_t)fsz - local_v3.exec_text_off ||
+        symtab_off > (uint64_t)fsz ||
+        (uint64_t)symtab_count * NOBLE_NPKG_SYMTAB_ENTRY_SIZE > (uint64_t)fsz - symtab_off) {
+        free(snapshot);
+        noble_npkg_set_err_(err_out, noble_npkg_err_str(NOBLE_NPKG_ERR_NO_EXEC_TEXT));
+        return false;
+    }
+    const uint8_t *sym_buf = (symtab_count > 0u) ? (snapshot + (size_t)symtab_off) : NULL;
+    noble_npkg_sym_t *syms = NULL;
+    if (!noble_npkg_alloc_syms_from_buf_(sym_buf, symtab_count, &syms, err_out)) {
+        free(snapshot);
+        return false;
+    }
+
+    size_t exec_len = (size_t)local_v3.exec_text_len;
+    void *anon_rx = mmap(NULL, exec_len, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (anon_rx == MAP_FAILED) {
+        free(syms);
+        free(snapshot);
+        noble_npkg_set_err_(err_out, "E_MMAP_RW");
+        return false;
+    }
+    memcpy(anon_rx, snapshot + (size_t)local_v3.exec_text_off, exec_len);
+    free(snapshot);
+
+    noble_npkg_clear_icache_(anon_rx, exec_len);
+    noble_npkg_exec_mmap_inc_();
+    if (mprotect(anon_rx, exec_len, PROT_READ | PROT_EXEC) != 0) {
+        munmap(anon_rx, exec_len);
+        free(syms);
+        noble_npkg_set_err_(err_out, "E_MPROTECT_RX");
+        return false;
+    }
+
+    out->fd = -1;
+    out->header.version = local_v3.npkg_version;
+    out->header.flags = local_v3.npkg_flags;
+    out->header.symtab_off = symtab_off;
+    out->header.symtab_count = symtab_count;
+    out->header.exec_text_off = local_v3.exec_text_off;
+    out->header.exec_text_len = local_v3.exec_text_len;
+    memcpy(out->header.spec_id, local_v3.spec_id, 32u);
+    memcpy(out->header.contract_id, local_v3.contract_id, 32u);
+    memcpy(out->header.abi_id, local_v3.abi_id, 32u);
+    out->syms = syms;
+    out->sym_count = symtab_count;
+    out->exec_map = anon_rx;
+    out->exec_map_len = exec_len;
+    memcpy(out->npkg_blake3, local_v3.npkg_blake3, 32u);
+    out->full_verified = true;
+    if (nld1_out != NULL) {
+        *nld1_out = local_v3;
+    }
+    return true;
+}
 #endif
 
 /* =========================================================================

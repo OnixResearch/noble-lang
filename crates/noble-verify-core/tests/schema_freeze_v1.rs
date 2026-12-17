@@ -182,13 +182,14 @@ fn freeze_npkg_v1_and_v2_layout_constants_and_fail_closed_controls() {
     assert_eq!(NPKG_LMS_SIGNING_DOMAIN, "noble-lms-npkg/v1");
     assert_eq!(NPKG_KNOWN_FLAGS_MASK, 0b0011_1111);
 
-    // Frozen NFAT ISA profile wire IDs (1..=5).
+    // Frozen NFAT ISA profile wire IDs (1..=6).
     let profiles = [
         (NpkgCoreIsaProfile::X86_64Avx512Vl, 1u32, "x86_64-avx512vl"),
         (NpkgCoreIsaProfile::X86_64Avx2, 2u32, "x86_64-avx2"),
         (NpkgCoreIsaProfile::X86_64Baseline, 3u32, "x86_64-baseline"),
         (NpkgCoreIsaProfile::Aarch64Neon, 4u32, "aarch64-neon"),
         (NpkgCoreIsaProfile::Wasm32, 5u32, "wasm32"),
+        (NpkgCoreIsaProfile::Riscv64, 6u32, "riscv64"),
     ];
     for (profile, wire_id, label) in profiles {
         assert_eq!(profile.wire_id(), wire_id);
@@ -197,7 +198,7 @@ fn freeze_npkg_v1_and_v2_layout_constants_and_fail_closed_controls() {
         assert_eq!(NpkgCoreIsaProfile::parse_strict(label), Some(profile));
     }
     assert_eq!(NpkgCoreIsaProfile::from_wire_id(0), None);
-    assert_eq!(NpkgCoreIsaProfile::from_wire_id(6), None);
+    assert_eq!(NpkgCoreIsaProfile::from_wire_id(7), None);
 
     // Golden deterministic v1 single-ISA container
     let spec_v1 = [0x11u8; 32];

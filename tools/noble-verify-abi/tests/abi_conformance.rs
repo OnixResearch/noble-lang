@@ -7,11 +7,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use noble_verify_abi::{
-    noble_abi_verify_npkg_nld1, noble_baremetal_blake3_abi, noble_baremetal_verify_npkg_abi,
-    noble_compute_base_table_blake3_abi, noble_verify_abi_status_code, noble_verify_abi_version,
-    noble_verify_hotswap_subsumption_abi, noble_verify_npkg_v2_abi, noble_verify_nsto_v1_abi,
-    AbiStatus, NobleBaseTableSlotDesc, NobleNpkgNld1VerifyOut, NobleNpkgVerifyOut,
-    NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
+    noble_abi_verify_npkg_nld1, noble_abi_verify_npkg_v3, noble_baremetal_blake3_abi,
+    noble_baremetal_verify_npkg_abi, noble_compute_base_table_blake3_abi,
+    noble_verify_abi_status_code, noble_verify_abi_version, noble_verify_hotswap_subsumption_abi,
+    noble_verify_npkg_v2_abi, noble_verify_nsto_v1_abi, AbiStatus, NobleBaseTableSlotDesc,
+    NobleNpkgNld1VerifyOut, NobleNpkgVerifyOut, NobleNstoVerifyOut, NOBLE_VERIFY_ABI_VERSION,
 };
 use noble_verify_core::{
     compute_base_closure_blake3, decode_hex32_strict, encode_delta_from_text_export,
@@ -1486,5 +1486,195 @@ int main(int argc, char **argv) {
             assert!(String::from_utf8_lossy(&run.stdout).contains("BAREMETAL_C99_DELEGATION_OK"));
             let _ = fs::remove_dir_all(&tmp);
         }
+    }
+}
+
+#[test]
+fn npkg_v3_abi_replay_tamper_forged_and_legacy_rejection() {
+    use noble_verify_core::npkg_v3_core::{
+        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs,
+        NpkgV3BuildSymbol,
+    };
+    use noble_verify_core::{
+        checkpoint_base_env, BaseCheckpointRoots, KernelCheckLimits, NpkgElfKind,
+        NpkgFatLayoutMode,
+    };
+    use std::collections::BTreeSet;
+
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+    );
+    let checkpoint = checkpoint_base_env(
+        base_ndjson.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        1024 * 1024,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .expect("checkpoint");
+    let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+    let full_ndjson = format!(
+        "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"NobleV3AbiThm\"}}}}\n\
+         {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+         {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
+    );
+    let valid_nld1 = encode_delta_from_text_export(
+        &full_ndjson,
+        &base_decls,
+        checkpoint.closure_blake3(),
+    )
+    .expect("encode NLD1");
+
+    let mut exec_text = vec![0u8; 64];
+    exec_text[0] = 0xc3;
+    let payload = [0x7fu8, b'E', b'L', b'F', 2, 1, 1, 0];
+    let spec_id = [0x11u8; 32];
+    let exec_b3 = *blake3::hash(&exec_text).as_bytes();
+
+    let syms = [NpkgV3BuildSymbol {
+        name: "noble_abi_v3_sym",
+        exec_offset: 0,
+        size_bytes: 16,
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id,
+        target_root: "NobleV3AbiThm",
+        nld1_bytes: &valid_nld1,
+    }];
+    let valid_v3 = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("build v3");
+
+    let mut out = NobleNpkgNld1VerifyOut::zeroed();
+    let st_ok = unsafe {
+        noble_abi_verify_npkg_v3(
+            valid_v3.as_ptr(),
+            valid_v3.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            spec_id.as_ptr(),
+            exec_b3.as_ptr(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            1,
+            &mut out,
+        )
+    };
+    assert_eq!(st_ok, AbiStatus::Ok as i32, "valid v3 must verify & replay");
+    assert_eq!(out.admitted, 1);
+    assert_eq!(out.sym_count, 1);
+
+    // 1-bit tamper on embedded proof table MUST fail closed!
+    let mut tampered_v3 = valid_v3.clone();
+    let pt_off = verify_npkg_v3_structural_bytes(&valid_v3)
+        .unwrap()
+        .proof_table_off() as usize;
+    tampered_v3[pt_off + 20] ^= 0x01;
+    let mut tamp_out = NobleNpkgNld1VerifyOut::zeroed();
+    let st_tamp = unsafe {
+        noble_abi_verify_npkg_v3(
+            tampered_v3.as_ptr(),
+            tampered_v3.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            spec_id.as_ptr(),
+            exec_b3.as_ptr(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            1,
+            &mut tamp_out,
+        )
+    };
+    assert_eq!(st_tamp, AbiStatus::NpkgV3ProofTampered as i32);
+    assert_eq!(tamp_out.admitted, 0);
+
+    // Forged target_root (structurally valid container, bad theorem root) MUST fail CIC replay!
+    let forged_syms = [NpkgV3BuildSymbol {
+        target_root: "NobleV3AbiForgedMissingThm",
+        ..syms[0]
+    }];
+    let forged_v3 = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id,
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &forged_syms,
+    })
+    .expect("build forged v3");
+    let mut forged_out = NobleNpkgNld1VerifyOut::zeroed();
+    let st_forged = unsafe {
+        noble_abi_verify_npkg_v3(
+            forged_v3.as_ptr(),
+            forged_v3.len(),
+            base_ndjson.as_ptr(),
+            base_ndjson.len(),
+            spec_id.as_ptr(),
+            exec_b3.as_ptr(),
+            core::ptr::null(),
+            0,
+            core::ptr::null(),
+            0,
+            1,
+            &mut forged_out,
+        )
+    };
+    assert_eq!(st_forged, AbiStatus::Nld1KernelRejected as i32);
+    assert_eq!(forged_out.admitted, 0);
+
+    // Legacy v1 & v2 containers MUST be rejected with `E_NPKG_LEGACY_UNREPLAYED_RETIRED`.
+    for fixture in ["v1_single_isa.npkg", "v2_fat_multi_isa.npkg"] {
+        let leg_bytes = fs::read(repo_root().join("tests/npkg-conformance-v1/fixtures").join(fixture))
+            .expect("read legacy fixture");
+        let mut leg_out = NobleNpkgNld1VerifyOut::zeroed();
+        let st_leg = unsafe {
+            noble_abi_verify_npkg_v3(
+                leg_bytes.as_ptr(),
+                leg_bytes.len(),
+                base_ndjson.as_ptr(),
+                base_ndjson.len(),
+                core::ptr::null(),
+                core::ptr::null(),
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                1,
+                &mut leg_out,
+            )
+        };
+        assert_eq!(st_leg, AbiStatus::NpkgLegacyUnreplayedRetired as i32, "{fixture}");
+        assert_eq!(status_code_str(st_leg), "E_NPKG_LEGACY_UNREPLAYED_RETIRED");
+        assert_eq!(leg_out.admitted, 0);
     }
 }

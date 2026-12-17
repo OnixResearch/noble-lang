@@ -69,6 +69,7 @@ ISA_WIRE_ID_TO_NAME: Dict[int, str] = {
     3: "x86_64-baseline",
     4: "aarch64-neon",
     5: "wasm32",
+    6: "riscv64",
 }
 ISA_NAME_TO_WIRE_ID: Dict[str, int] = {v: k for k, v in ISA_WIRE_ID_TO_NAME.items()}
 
@@ -1936,6 +1937,21 @@ class VerifiedAbiBridge:
             ctypes.POINTER(_CNpkgNld1VerifyOut),
         ]
         lib.noble_abi_verify_npkg_nld1.restype = ctypes.c_int32
+        lib.noble_abi_verify_npkg_v3.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_void_p,
+            ctypes.c_size_t,
+            ctypes.c_uint32,
+            ctypes.POINTER(_CNpkgNld1VerifyOut),
+        ]
+        lib.noble_abi_verify_npkg_v3.restype = ctypes.c_int32
         ver = lib.noble_verify_abi_version()
         if ver != 1:
             raise NpkgError("E_ABI_VERSION_MISMATCH", f"unsupported noble_verify_abi version {ver}")
@@ -2085,6 +2101,95 @@ class VerifiedAbiBridge:
             base_closure_blake3=bytes(out.base_closure_blake3),
             delta_payload_blake3=bytes(out.delta_payload_blake3),
         )
+
+    def verify_npkg_v3(
+        self,
+        npkg_bytes: bytes,
+        base_ndjson: bytes,
+        *,
+        expected_spec_id: Optional[bytes] = None,
+        expected_exec_text_blake3: Optional[bytes] = None,
+        lms_pubkey: Optional[bytes] = None,
+        lms_signature: Optional[bytes] = None,
+        require_prod_key_custody: bool = True,
+    ) -> VerifiedAbiNpkgNld1Summary:
+        """Unconditional `#![no_std]` NoStdLeanKernel CIC replay of ALL embedded NLD1 deltas in `.npkg` v3."""
+        npkg_buf = ctypes.create_string_buffer(npkg_bytes, len(npkg_bytes)) if npkg_bytes else ctypes.create_string_buffer(1)
+        base_buf = ctypes.create_string_buffer(base_ndjson, len(base_ndjson)) if base_ndjson else ctypes.create_string_buffer(1)
+
+        def _pin_buf(val: Optional[bytes]) -> Optional[ctypes.Array[ctypes.c_char]]:
+            if val is None:
+                return None
+            if len(val) != 32:
+                raise NpkgError("E_ABI_INVALID_ARG", "32-byte pin required")
+            return ctypes.create_string_buffer(val, 32)
+
+        spec_buf = _pin_buf(expected_spec_id)
+        exec_buf = _pin_buf(expected_exec_text_blake3)
+        pk_buf = ctypes.create_string_buffer(lms_pubkey, len(lms_pubkey)) if lms_pubkey else None
+        sig_buf = ctypes.create_string_buffer(lms_signature, len(lms_signature)) if lms_signature else None
+
+        out = _CNpkgNld1VerifyOut()
+        rc = self.lib.noble_abi_verify_npkg_v3(
+            ctypes.addressof(npkg_buf),
+            len(npkg_bytes),
+            ctypes.addressof(base_buf),
+            len(base_ndjson),
+            ctypes.addressof(spec_buf) if spec_buf is not None else None,
+            ctypes.addressof(exec_buf) if exec_buf is not None else None,
+            ctypes.addressof(pk_buf) if pk_buf is not None else None,
+            len(lms_pubkey) if lms_pubkey is not None else 0,
+            ctypes.addressof(sig_buf) if sig_buf is not None else None,
+            len(lms_signature) if lms_signature is not None else 0,
+            1 if require_prod_key_custody else 0,
+            ctypes.byref(out),
+        )
+        if rc != 0 or out.admitted != 1 or out.npkg_version != 3:
+            code = self.status_code(rc)
+            raise NpkgError(code, f"libnoble_verify_abi rejected .npkg v3 (status={rc})")
+        return VerifiedAbiNpkgNld1Summary(
+            admitted=bool(out.admitted),
+            npkg_version=out.npkg_version,
+            npkg_flags=out.npkg_flags,
+            sym_count=out.sym_count,
+            base_decl_count=out.base_decl_count,
+            delta_checked_decls=out.delta_checked_decls,
+            delta_checked_theorems=out.delta_checked_theorems,
+            delta_checked_defs=out.delta_checked_defs,
+            exec_text_off=out.exec_text_off,
+            exec_text_len=out.exec_text_len,
+            steps_used=out.steps_used,
+            delta_wire_bytes=out.delta_wire_bytes,
+            spec_id=bytes(out.spec_id),
+            contract_id=bytes(out.contract_id),
+            abi_id=bytes(out.abi_id),
+            exec_text_blake3=bytes(out.exec_text_blake3),
+            npkg_blake3=bytes(out.npkg_blake3),
+            base_closure_blake3=bytes(out.base_closure_blake3),
+            delta_payload_blake3=bytes(out.delta_payload_blake3),
+        )
+
+
+def verify_npkg_v3(
+    npkg_bytes: bytes,
+    base_ndjson: bytes,
+    *,
+    expected_spec_id: Optional[bytes] = None,
+    expected_exec_text_blake3: Optional[bytes] = None,
+    lms_pubkey: Optional[bytes] = None,
+    lms_signature: Optional[bytes] = None,
+    require_prod_key_custody: bool = True,
+    lib_path: Optional[str] = None,
+) -> VerifiedAbiNpkgNld1Summary:
+    return load_verified_abi_bridge(lib_path).verify_npkg_v3(
+        npkg_bytes,
+        base_ndjson,
+        expected_spec_id=expected_spec_id,
+        expected_exec_text_blake3=expected_exec_text_blake3,
+        lms_pubkey=lms_pubkey,
+        lms_signature=lms_signature,
+        require_prod_key_custody=require_prod_key_custody,
+    )
 
 
 def load_verified_abi_bridge(lib_path: Optional[str] = None) -> VerifiedAbiBridge:
