@@ -47,6 +47,10 @@ required-features = ["posix-host"]
 name = "zero_posix_ports"
 path = "tests/zero_posix_ports.rs"
 
+[[test]]
+name = "daemon_shell_trace_replay"
+path = "tests/daemon_shell_trace_replay.rs"
+
 [dependencies]
 noble-pcc-core = { path = "../../crates/noble-pcc-core" }
 noble-verify-core = { path = "../../crates/noble-verify-core" }

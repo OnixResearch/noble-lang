@@ -280,7 +280,7 @@ fn build_keyless_engine(max_payload_bytes: usize, audit_path: Option<std::path::
         "abi_id": abi_hex,
         "so_blake3": so_hex,
         "bundle_blake3": bundle_b3,
-        "signature_kind": "keyless_pinned_spec_id",
+        "signature_kind": "none",
         "lms_signature_hex": "",
         "symbols": [{
             "symbol_name": sym_name,

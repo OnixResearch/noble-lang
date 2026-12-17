@@ -254,6 +254,20 @@ uint32_t noble_verify_abi_version(void);
 
 const char *noble_verify_abi_status_code(int32_t status);
 
+/* Bare-metal `#![no_std]` zero-alloc `.npkg` v1/v2 container verifier backed directly
+ * by Verus-verified `noble_pcc_elf_core::npkg_header_core` + pure BLAKE3 (`r[DSHELL-C99-01]`).
+ * Available in both hosted and bare-metal `staticlib` builds (`x86_64/aarch64/riscv64/wasm32-unknown-none`). */
+int32_t noble_baremetal_verify_npkg_abi(
+    const uint8_t *npkg_ptr,
+    size_t npkg_len,
+    noble_npkg_verify_out_t *out);
+
+/* Bare-metal `#![no_std]` zero-alloc pure BLAKE3-256 digest helper. */
+int32_t noble_baremetal_blake3_abi(
+    const uint8_t *data_ptr,
+    size_t data_len,
+    uint8_t out_digest_32[32]);
+
 int32_t noble_verify_npkg_v2_abi(
     const uint8_t *npkg_ptr,
     size_t npkg_len,

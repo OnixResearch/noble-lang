@@ -53,7 +53,10 @@ use noble_pcc::release::option_b_sandbox::{
     OptionBSandboxPolicy, OPTB_BINDING_DEF_ABI_ID, OPTB_BINDING_DEF_ARTIFACT,
     OPTB_BINDING_DEF_CANDIDATE_SSA, OPTB_BINDING_DEF_CONTRACT_ID, OPTB_BINDING_DEF_SPEC_ID,
 };
-use noble_pcc::release::receipt::RELEASE_RECEIPT_DIGEST_DOMAIN;
+use noble_pcc::release::receipt::{
+    compute_receipt_blake3_with_metadata, OptionBStatementAuthority, ReceiptDigestInput,
+    VerificationDepth,
+};
 use noble_pcc::release::spec_manifest::{
     compute_spec_profile_manifest_blake3, HardeningPolicy, SpecProfileIdentityInput,
     UntrustedSpecProfileManifest, SPEC_PROFILE_MANIFEST_SCHEMA,
@@ -732,46 +735,42 @@ fn build_pinned_v2_receipt_json(
     let export_hex = encode_hex(&export_b3);
     let subject_kind = "option_b_verified_export";
     let con_ron_decls: usize = 3;
-    let axioms = ["Classical.choice", "Quot.sound", "propext"];
+    let axioms: Vec<String> = vec![
+        "Classical.choice".to_string(),
+        "Quot.sound".to_string(),
+        "propext".to_string(),
+    ];
 
-    let mut h = blake3::Hasher::new();
-    h.update(RELEASE_RECEIPT_DIGEST_DOMAIN.as_bytes());
-    h.update(&[0u8]);
-    fn feed(h: &mut blake3::Hasher, s: &str) {
-        h.update(&(s.len() as u64).to_le_bytes());
-        h.update(s.as_bytes());
-        h.update(&[0u8]);
-    }
-    for field in [
-        RELEASE_RECEIPT_SCHEMA,
-        subject_kind,
-        RELEASE_TRUST_MODEL,
-        &art_hex,
-        &claim_hex,
-        &closure_hex,
-        &closure_hex,
-        &export_hex,
-        toolchain.lean_binary_sha256(),
-        toolchain.libleanshared_sha256(),
-        toolchain.leanexport_sha256(),
-        toolchain.nanoda_sha256(),
-        toolchain.con_ron_sha256(),
-        toolchain.leanchecker_paranoid_sha256(),
-    ] {
-        feed(&mut h, field);
-    }
-    h.update(&RELEASE_NANODA_STACK_BYTES.to_le_bytes());
-    h.update(&(con_ron_decls as u64).to_le_bytes());
-    h.update(&(axioms.len() as u64).to_le_bytes());
-    for ax in axioms {
-        feed(&mut h, ax);
-    }
-    let receipt_blake3 = h.finalize().to_hex().to_string();
+    let receipt_blake3 = compute_receipt_blake3_with_metadata(
+        ReceiptDigestInput {
+            schema: RELEASE_RECEIPT_SCHEMA,
+            subject_kind,
+            trust_model: RELEASE_TRUST_MODEL,
+            artifact_blake3: &art_hex,
+            claim_id: &claim_hex,
+            source_closure_blake3: &closure_hex,
+            base_closure_blake3: &closure_hex,
+            export_blake3: &export_hex,
+            lean_binary_sha256: toolchain.lean_binary_sha256(),
+            libleanshared_sha256: toolchain.libleanshared_sha256(),
+            leanexport_sha256: toolchain.leanexport_sha256(),
+            nanoda_sha256: toolchain.nanoda_sha256(),
+            nanoda_stack_size_bytes: RELEASE_NANODA_STACK_BYTES,
+            con_ron_sha256: toolchain.con_ron_sha256(),
+            con_ron_declarations_checked: con_ron_decls,
+            leanchecker_paranoid_sha256: toolchain.leanchecker_paranoid_sha256(),
+            axioms: &axioms,
+        },
+        Some(VerificationDepth::CompilationVerified),
+        Some(OptionBStatementAuthority::ConsumerGenerated),
+    );
 
     serde_json::json!({
         "schema": RELEASE_RECEIPT_SCHEMA,
         "subject_kind": subject_kind,
         "trust_model": RELEASE_TRUST_MODEL,
+        "verification_depth": VerificationDepth::CompilationVerified.as_str(),
+        "statement_authority": OptionBStatementAuthority::ConsumerGenerated.as_str(),
         "artifact_blake3": art_hex,
         "claim_id": claim_hex,
         "source_closure_blake3": closure_hex,

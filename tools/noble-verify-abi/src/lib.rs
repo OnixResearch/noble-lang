@@ -1,3 +1,4 @@
+#![cfg_attr(not(feature = "std"), no_std)]
 //! Single Verus-Verified Loader C-ABI Bridge (`noble-verify-abi`).
 //!
 //! Standalone crate outside the root workspace so root `#![forbid(unsafe_code)]` remains
@@ -5,39 +6,73 @@
 //! caller-owned output writes at the `extern "C"` FFI boundary; all container, NFAT, ELF64,
 //! NSTO trampoline, W^X base-table, and hot-swap subsumption logic is backed directly by
 //! Verus-verified `noble-pcc-elf-core` and `noble-verify-core`.
+//!
+//! Bare-metal `#![no_std]` zero-alloc `staticlib` mode (`--no-default-features`, optional
+//! `--features baremetal-panic-handler`) builds cleanly for `x86_64-unknown-none`,
+//! `aarch64-unknown-none`, `riscv64gc-unknown-none-elf`, and `wasm32-unknown-none` backed
+//! directly by Verus-verified `noble-pcc-elf-core` + pure `#![no_std]` BLAKE3.
 
+pub mod baremetal_npkg;
+#[cfg(feature = "std")]
 mod manifest_elf;
 
 use core::ffi::c_char;
 use core::mem::size_of;
+#[cfg(feature = "std")]
 use core::panic::AssertUnwindSafe;
 use core::slice;
+#[cfg(feature = "std")]
 use std::collections::BTreeMap;
+#[cfg(feature = "std")]
 use std::sync::{Arc, Mutex, OnceLock};
 
+#[cfg(feature = "std")]
 use noble_pcc_elf_core::elf64_loader::{read_u32_le, read_u64_le};
+#[cfg(feature = "std")]
 use noble_pcc_elf_core::store_link_core::{
-    check_nsto_hotswap_subsumption, validate_base_table_disjoint_wx,
-    validate_nsto_zero_padding_gap, NstoBaseRegion, NstoCoreError, NstoEntryRecord,
+    check_nsto_hotswap_subsumption, validate_nsto_zero_padding_gap, NstoEntryRecord,
     NSTO_CODE_ALIGN, NSTO_DEP_RECORD_BYTES, NSTO_ENTRY_RECORD_BYTES, NSTO_HEADER_BYTES,
-    NSTO_MAX_BASE_SLOTS,
 };
+use noble_pcc_elf_core::store_link_core::{
+    validate_base_table_disjoint_wx, NstoBaseRegion, NstoCoreError, NSTO_MAX_BASE_SLOTS,
+};
+#[cfg(feature = "std")]
 use noble_verify_core::store_linked::{parse_and_verify_nsto_with_pins, NSTO_MAX_FILE_BYTES};
+#[cfg(feature = "std")]
 use noble_verify_core::{
     ct_root_eq, parse_and_verify_nsto, verify_npkg_structural_bytes, BaseCheckpointRoots,
     BaseEnvCheckpoint, BinaryDeltaKernelReport, DeltaVerifyPolicy, KernelCheckLimits,
     NoStdLeanKernel, NpkgCoreErrorKind, NpkgCoreIsaProfile, NpkgElfKind, NpkgStructuralView,
-    NstoArtifact, NstoErrorKind, NstoIsa, E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL,
+    NstoArtifact, NstoErrorKind, E_DELTA_BASE_CLOSURE_MISMATCH, E_DELTA_DUPLICATE_DECL,
     E_DELTA_FORBIDDEN_AXIOM, E_DELTA_INVALID_FLAGS, E_DELTA_INVALID_INDEX, E_DELTA_INVALID_MAGIC,
     E_DELTA_PAYLOAD_HASH_MISMATCH, E_DELTA_SHADOWS_BASE_DECL, E_DELTA_TRAILING_BYTES,
     E_DELTA_TRUNCATED, E_DELTA_UNSUPPORTED_VERSION, E_KERNEL_TYPE_MISMATCH, E_KERNEL_UNKNOWN_CONST,
     MAX_DELTA_WIRE_BYTES, NPKG_MAX_FILE_BYTES, NPKG_MAX_METADATA_BYTES, NSTO_TABLE_DIGEST_DOMAIN,
 };
 
+#[cfg(not(feature = "std"))]
+const NPKG_MAX_FILE_BYTES: u64 = baremetal_npkg::BAREMETAL_NPKG_MAX_FILE_BYTES;
+#[cfg(not(feature = "std"))]
+const NPKG_MAX_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+#[cfg(not(feature = "std"))]
+const NSTO_TABLE_DIGEST_DOMAIN: &[u8] = b"noble-nsto-base-table/v1\0";
+
+#[cfg(all(not(feature = "std"), not(test), feature = "baremetal-panic-handler"))]
+#[panic_handler]
+fn baremetal_panic(_info: &core::panic::PanicInfo<'_>) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 pub const NOBLE_VERIFY_ABI_VERSION: u32 = 1;
+#[cfg(feature = "std")]
 const MAX_MANIFEST_JSON_BYTES: usize = 1024 * 1024;
+#[cfg(feature = "std")]
 const MAX_LOOKUP_SYM_BYTES: usize = 256;
+#[cfg(feature = "std")]
 const MAX_NLD1_BASE_NDJSON_BYTES: usize = 64 * 1024 * 1024;
+#[cfg(feature = "std")]
 const MAX_CACHED_BASE_CHECKPOINTS: usize = 16;
 
 #[repr(i32)]
@@ -176,6 +211,7 @@ impl AbiStatus {
         self as i32
     }
 
+    #[cfg(feature = "std")]
     pub const fn from_npkg_core_kind(kind: NpkgCoreErrorKind) -> Self {
         match kind {
             NpkgCoreErrorKind::TooShort => Self::NpkgTooShort,
@@ -207,6 +243,7 @@ impl AbiStatus {
         }
     }
 
+    #[cfg(feature = "std")]
     pub const fn from_nsto_kind(kind: NstoErrorKind) -> Self {
         match kind {
             NstoErrorKind::TruncatedHeader => Self::NstoTruncated,
@@ -264,9 +301,57 @@ impl AbiStatus {
     }
 
     pub const fn from_nsto_core(err: NstoCoreError) -> Self {
-        Self::from_nsto_kind(NstoErrorKind::from_core(err))
+        match err {
+            NstoCoreError::TruncatedHeader => Self::NstoTruncated,
+            NstoCoreError::BadMagic => Self::NstoBadMagic,
+            NstoCoreError::UnsupportedVersion => Self::NstoBadVersion,
+            NstoCoreError::NonZeroFlags => Self::NstoBadFlags,
+            NstoCoreError::UnsupportedIsa => Self::NstoUnsupportedIsa,
+            NstoCoreError::ZeroEntries | NstoCoreError::EntryCountExceedsMax => {
+                Self::NstoBadEntryCount
+            }
+            NstoCoreError::DepCountExceedsMax => Self::NstoBadDepCount,
+            NstoCoreError::BadTrampolineStride => Self::NstoBadTrampolineStride,
+            NstoCoreError::LayoutOverflow => Self::NstoLayoutOverflow,
+            NstoCoreError::CodeOffsetMismatch => Self::NstoBadCodeOffset,
+            NstoCoreError::CodeTooShortForTrampolines => Self::NstoCodeTooShort,
+            NstoCoreError::TotalLenMismatch => Self::NstoTrailingBytes,
+            NstoCoreError::FileTooLarge => Self::NstoFileTooLarge,
+            NstoCoreError::BadCodeAlignment | NstoCoreError::BadBodyAlignment => {
+                Self::NstoA64Unaligned
+            }
+            NstoCoreError::NonZeroPaddingByte => Self::NstoDirtyHeaderGap,
+            NstoCoreError::EntryOutOfBounds => Self::NstoEntryOob,
+            NstoCoreError::SlotIndexMismatch => Self::NstoBadSlotIndex,
+            NstoCoreError::BodyBeforeTrampolines => Self::NstoBodyInTrampolines,
+            NstoCoreError::EmptyBody => Self::NstoEmptyBody,
+            NstoCoreError::BodyOutOfBounds => Self::NstoBodyOob,
+            NstoCoreError::BodyOrderOrOverlap => Self::NstoBodyOverlapOrUnsorted,
+            NstoCoreError::BodyGapExceedsMax => Self::NstoGapTooLarge,
+            NstoCoreError::NonZeroEntryReserved => Self::NstoBadReserved,
+            NstoCoreError::DuplicateContractId => Self::NstoDuplicateContractId,
+            NstoCoreError::TrampolineOutOfBounds => Self::NstoTrampolineOob,
+            NstoCoreError::BadTrampolineOpcode => Self::NstoIndirectGadgetForbidden,
+            NstoCoreError::TrampolineTargetMismatch => Self::NstoBadTrampolineTarget,
+            NstoCoreError::BadTrampolinePadding => Self::NstoBadTrampolinePad,
+            NstoCoreError::TrampolineDisplacementOverflow => Self::NstoTrampolineDispOverflow,
+            NstoCoreError::UnverifiedGapByte => Self::NstoUnverifiedGapBytes,
+            NstoCoreError::BaseTableExceedsMax => Self::NstoBaseTableFull,
+            NstoCoreError::NullOrEmptyBaseRegion => Self::NstoNullOrEmptyBase,
+            NstoCoreError::UnalignedBaseAddress => Self::NstoUnalignedBase,
+            NstoCoreError::BaseRegionOverflow => Self::NstoBaseOverflow,
+            NstoCoreError::BaseRegionsOverlap => Self::NstoBaseOverlap,
+            NstoCoreError::InvalidBaseSlotIndex
+            | NstoCoreError::InvalidEntrySlotIndex
+            | NstoCoreError::SlotAddressOverflow => Self::InvalidArg,
+            NstoCoreError::HotswapEntryCountShrank => Self::NstoHotswapEntryShrink,
+            NstoCoreError::HotswapContractMismatch => Self::NstoHotswapContractMismatch,
+            NstoCoreError::HotswapCapEscalation => Self::NstoHotswapCapEscalation,
+            NstoCoreError::HotswapStackWidened => Self::NstoHotswapStackWidened,
+        }
     }
 
+    #[cfg(feature = "std")]
     pub fn from_nld1_error_code(code: &str) -> Self {
         if code == E_DELTA_INVALID_MAGIC {
             Self::Nld1InvalidMagic
@@ -485,6 +570,7 @@ impl NobleNpkgVerifyOut {
         }
     }
 
+    #[cfg(feature = "std")]
     fn from_view(
         view: &NpkgStructuralView<'_>,
         selected_isa_wire_id: u32,
@@ -574,6 +660,7 @@ impl NobleNpkgNld1VerifyOut {
         }
     }
 
+    #[cfg(feature = "std")]
     fn from_verified(
         view: &NpkgStructuralView<'_>,
         npkg_blake3: [u8; 32],
@@ -641,6 +728,7 @@ impl NobleNstoVerifyOut {
         }
     }
 
+    #[cfg(feature = "std")]
     fn from_artifact(art: &NstoArtifact) -> Self {
         Self {
             version: art.version(),
@@ -706,6 +794,7 @@ unsafe fn borrow_required_bytes<'a>(
     Ok(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
+#[cfg(feature = "std")]
 unsafe fn borrow_optional_bytes<'a>(
     ptr: *const u8,
     len: usize,
@@ -727,6 +816,7 @@ unsafe fn borrow_optional_bytes<'a>(
     Ok(Some(unsafe { slice::from_raw_parts(ptr, len) }))
 }
 
+#[cfg(feature = "std")]
 unsafe fn borrow_optional_pin32(ptr: *const u8) -> Result<Option<[u8; 32]>, AbiStatus> {
     if ptr.is_null() {
         return Ok(None);
@@ -749,6 +839,27 @@ unsafe fn write_optional_out<T: Copy>(ptr: *mut T, value: T) -> Result<(), AbiSt
     Ok(())
 }
 
+fn run_abi_boundary<F>(f: F) -> i32
+where
+    F: FnOnce() -> Result<(), AbiStatus>,
+{
+    #[cfg(feature = "std")]
+    {
+        match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+            Ok(Ok(())) => AbiStatus::Ok.as_i32(),
+            Ok(Err(code)) => code.as_i32(),
+            Err(_) => AbiStatus::InternalPanic.as_i32(),
+        }
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        match f() {
+            Ok(()) => AbiStatus::Ok.as_i32(),
+            Err(code) => code.as_i32(),
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn noble_verify_abi_version() -> u32 {
     NOBLE_VERIFY_ABI_VERSION
@@ -759,6 +870,67 @@ pub extern "C" fn noble_verify_abi_status_code(status: i32) -> *const c_char {
     AbiStatus::status_cstr_bytes(status).as_ptr() as *const c_char
 }
 
+/// Zero-alloc `#![no_std]` bare-metal `.npkg` v1/v2 verifier backed directly by
+/// Verus-verified `noble_pcc_elf_core::npkg_header_core` + pure BLAKE3 (`r[DSHELL-C99-01]`).
+#[no_mangle]
+pub unsafe extern "C" fn noble_baremetal_verify_npkg_abi(
+    npkg_ptr: *const u8,
+    npkg_len: usize,
+    out: *mut NobleNpkgVerifyOut,
+) -> i32 {
+    run_abi_boundary(|| {
+        if !out.is_null() {
+            unsafe {
+                let _ = write_optional_out(out, NobleNpkgVerifyOut::zeroed());
+            }
+        }
+        let npkg_bytes = unsafe {
+            borrow_required_bytes(
+                npkg_ptr,
+                npkg_len,
+                NPKG_MAX_FILE_BYTES as usize,
+                AbiStatus::NpkgTooLarge,
+            )
+        }?;
+        let summary = baremetal_npkg::verify_npkg_baremetal(npkg_bytes)?;
+        unsafe { write_optional_out(out, summary) }?;
+        Ok(())
+    })
+}
+
+/// Zero-alloc `#![no_std]` pure BLAKE3-256 helper for freestanding bare-metal targets.
+#[no_mangle]
+pub unsafe extern "C" fn noble_baremetal_blake3_abi(
+    data_ptr: *const u8,
+    data_len: usize,
+    out_digest_32: *mut u8,
+) -> i32 {
+    run_abi_boundary(|| {
+        if out_digest_32.is_null() {
+            return Err(AbiStatus::NullArg);
+        }
+        check_ptr_range(out_digest_32 as usize, 32)?;
+        let out_slice = unsafe { slice::from_raw_parts_mut(out_digest_32, 32) };
+        out_slice.fill(0u8);
+        let input: &[u8] = if data_len == 0 {
+            &[]
+        } else {
+            unsafe {
+                borrow_required_bytes(
+                    data_ptr,
+                    data_len,
+                    NPKG_MAX_FILE_BYTES as usize,
+                    AbiStatus::LenOverflow,
+                )
+            }?
+        };
+        let digest = blake3::hash(input);
+        out_slice.copy_from_slice(digest.as_bytes());
+        Ok(())
+    })
+}
+
+#[cfg(feature = "std")]
 fn verify_npkg_v2_inner(
     npkg_bytes: &[u8],
     manifest_bytes: Option<&[u8]>,
@@ -832,6 +1004,7 @@ fn verify_npkg_v2_inner(
     ))
 }
 
+#[cfg(feature = "std")]
 #[no_mangle]
 pub unsafe extern "C" fn noble_verify_npkg_v2_abi(
     npkg_ptr: *const u8,
@@ -892,6 +1065,7 @@ pub unsafe extern "C" fn noble_verify_npkg_v2_abi(
     }
 }
 
+#[cfg(feature = "std")]
 fn cached_base_checkpoint(base_ndjson: &[u8]) -> Result<Arc<BaseEnvCheckpoint>, AbiStatus> {
     if base_ndjson.is_empty() {
         return Err(AbiStatus::Nld1BaseInvalid);
@@ -926,6 +1100,7 @@ fn cached_base_checkpoint(base_ndjson: &[u8]) -> Result<Arc<BaseEnvCheckpoint>, 
     Ok(arc)
 }
 
+#[cfg(feature = "std")]
 fn verify_npkg_nld1_inner(
     npkg_bytes: &[u8],
     base_ndjson: &[u8],
@@ -991,6 +1166,7 @@ fn verify_npkg_nld1_inner(
     NobleNpkgNld1VerifyOut::from_verified(&view, npkg_blake3, &report)
 }
 
+#[cfg(feature = "std")]
 #[no_mangle]
 pub unsafe extern "C" fn noble_abi_verify_npkg_nld1(
     npkg_ptr: *const u8,
@@ -1072,6 +1248,7 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_nld1(
     }
 }
 
+#[cfg(feature = "std")]
 fn classify_nsto_reject_status(bytes: &[u8], kind: NstoErrorKind) -> AbiStatus {
     // Runs strictly AFTER Verus `parse_and_verify_nsto` already rejected fail-closed.
     // Preserves canonical `E_NSTO_DIRTY_HEADER_GAP` error-code parity when a 16B-aligned
@@ -1102,6 +1279,7 @@ fn classify_nsto_reject_status(bytes: &[u8], kind: NstoErrorKind) -> AbiStatus {
     AbiStatus::from_nsto_kind(kind)
 }
 
+#[cfg(feature = "std")]
 #[no_mangle]
 pub unsafe extern "C" fn noble_verify_nsto_v1_abi(
     nsto_ptr: *const u8,
@@ -1152,6 +1330,7 @@ pub unsafe extern "C" fn noble_verify_nsto_v1_abi(
     }
 }
 
+#[cfg(feature = "std")]
 #[no_mangle]
 pub unsafe extern "C" fn noble_verify_hotswap_subsumption_abi(
     old_nsto_ptr: *const u8,
@@ -1212,13 +1391,14 @@ pub unsafe extern "C" fn noble_verify_hotswap_subsumption_abi(
 }
 
 /// Zero-heap Verus W^X disjointness validation + canonical `ArtifactBaseTableCore` BLAKE3 digest.
+/// Compiles cleanly in both hosted (`std`) and bare-metal `#![no_std]` modes.
 #[no_mangle]
 pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
     slots_ptr: *const NobleBaseTableSlotDesc,
     slot_count: usize,
     out_digest_32: *mut u8,
 ) -> i32 {
-    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+    run_abi_boundary(|| {
         if out_digest_32.is_null() {
             return Err(AbiStatus::NullArg);
         }
@@ -1268,7 +1448,9 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
             if dep_idx as usize != idx {
                 return Err(AbiStatus::InvalidArg);
             }
-            if NstoIsa::from_wire_id(isa_wire_id).is_none() {
+            if isa_wire_id != noble_pcc_elf_core::store_link_core::NSTO_ISA_X86_64_BASELINE
+                && isa_wire_id != noble_pcc_elf_core::store_link_core::NSTO_ISA_AARCH64_NEON
+            {
                 return Err(AbiStatus::NstoUnsupportedIsa);
             }
             regions[idx] = NstoBaseRegion {
@@ -1308,12 +1490,6 @@ pub unsafe extern "C" fn noble_compute_base_table_blake3_abi(
             hasher.update(&code_blake3);
         }
         out_slice.copy_from_slice(hasher.finalize().as_bytes());
-        Ok::<(), AbiStatus>(())
-    }));
-
-    match res {
-        Ok(Ok(())) => AbiStatus::Ok.as_i32(),
-        Ok(Err(code)) => code.as_i32(),
-        Err(_) => AbiStatus::InternalPanic.as_i32(),
-    }
+        Ok(())
+    })
 }
