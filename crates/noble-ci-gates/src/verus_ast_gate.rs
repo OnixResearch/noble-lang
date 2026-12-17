@@ -55,6 +55,10 @@ pub enum ForbiddenTokenKind {
     AxiomFn,
     UnsafeKeyword,
     AllowAttribute,
+    ExpectAttribute,
+    MacroRules,
+    IncludeMacro,
+    PathRedirection,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -422,22 +426,54 @@ fn scan_tokens_for_forbidden(
                                 .to_string(),
                         });
                     }
-                    "assume" if is_call_or_macro_invocation(&tts, i + 1) => {
+                    "assume" => {
                         findings.push(ForbiddenTokenFinding {
                             file: file.to_string(),
                             line,
                             column,
                             kind: ForbiddenTokenKind::AssumeCall,
-                            detail: "forbidden Verus `assume(...)` call".to_string(),
+                            detail: "forbidden Verus `assume` verification-escape identifier"
+                                .to_string(),
                         });
                     }
-                    "admit" if is_call_or_macro_invocation(&tts, i + 1) => {
+                    "admit" => {
                         findings.push(ForbiddenTokenFinding {
                             file: file.to_string(),
                             line,
                             column,
                             kind: ForbiddenTokenKind::AdmitCall,
-                            detail: "forbidden Verus `admit(...)` call".to_string(),
+                            detail: "forbidden Verus `admit` verification-escape identifier"
+                                .to_string(),
+                        });
+                    }
+                    "external" => {
+                        findings.push(ForbiddenTokenFinding {
+                            file: file.to_string(),
+                            line,
+                            column,
+                            kind: ForbiddenTokenKind::VerifierExternal,
+                            detail: "forbidden Verus `external` verification-escape identifier"
+                                .to_string(),
+                        });
+                    }
+                    "macro_rules" => {
+                        findings.push(ForbiddenTokenFinding {
+                            file: file.to_string(),
+                            line,
+                            column,
+                            kind: ForbiddenTokenKind::MacroRules,
+                            detail: "forbidden `macro_rules!` definition inside verified crate"
+                                .to_string(),
+                        });
+                    }
+                    "include" => {
+                        findings.push(ForbiddenTokenFinding {
+                            file: file.to_string(),
+                            line,
+                            column,
+                            kind: ForbiddenTokenKind::IncludeMacro,
+                            detail: "forbidden `include!` source redirection inside verified crate"
+                                .to_string(),
                         });
                     }
                     "verifier" => {
@@ -455,6 +491,8 @@ fn scan_tokens_for_forbidden(
                                         kind: ForbiddenTokenKind::VerifierExternal,
                                         detail: "forbidden `verifier::external` bypass".to_string(),
                                     });
+                                    i += 4;
+                                    continue;
                                 } else if rhs_name == "axiom" {
                                     findings.push(ForbiddenTokenFinding {
                                         file: file.to_string(),
@@ -463,12 +501,8 @@ fn scan_tokens_for_forbidden(
                                         kind: ForbiddenTokenKind::VerifierAxiom,
                                         detail: "forbidden `verifier::axiom` bypass".to_string(),
                                     });
-                                }
-                            }
-                        } else if i + 1 < len {
-                            if let TokenTree::Group(g) = &tts[i + 1] {
-                                if g.delimiter() == Delimiter::Parenthesis {
-                                    scan_verifier_attr_args(file, g.stream(), findings);
+                                    i += 4;
+                                    continue;
                                 }
                             }
                         }
@@ -487,14 +521,23 @@ fn scan_tokens_for_forbidden(
                                 kind: ForbiddenTokenKind::AxiomFn,
                                 detail: "forbidden Verus `axiom fn` declaration".to_string(),
                             });
+                        } else {
+                            findings.push(ForbiddenTokenFinding {
+                                file: file.to_string(),
+                                line,
+                                column,
+                                kind: ForbiddenTokenKind::VerifierAxiom,
+                                detail: "forbidden Verus `axiom` verification-escape identifier"
+                                    .to_string(),
+                            });
                         }
                     }
                     _ => {}
                 }
             }
             TokenTree::Punct(p) if p.as_char() == '#' => {
-                // Detect outer `#[...]` or inner `#![...]` attributes for `allow(...)`
-                // and `cfg_attr(..., allow(...))`.
+                // Detect outer `#[...]` or inner `#![...]` attributes for `allow(...)`,
+                // `expect(...)`, and `cfg_attr(..., allow(...)|expect(...))`.
                 let bracket_idx = if i + 1 < len && is_punct_char(&tts[i + 1], '!') {
                     i + 2
                 } else {
@@ -503,7 +546,7 @@ fn scan_tokens_for_forbidden(
                 if bracket_idx < len {
                     if let TokenTree::Group(g) = &tts[bracket_idx] {
                         if g.delimiter() == Delimiter::Bracket {
-                            scan_attribute_for_allow(file, g.stream(), findings);
+                            scan_attribute_for_allow_or_expect(file, g.stream(), findings);
                         }
                     }
                 }
@@ -517,62 +560,7 @@ fn scan_tokens_for_forbidden(
     }
 }
 
-fn is_call_or_macro_invocation(tts: &[TokenTree], next_idx: usize) -> bool {
-    if next_idx >= tts.len() {
-        return false;
-    }
-    if is_group_delim(&tts[next_idx], Delimiter::Parenthesis) {
-        return true;
-    }
-    // `assume!(...)` / `admit!(...)`
-    if next_idx + 1 < tts.len()
-        && is_punct_char(&tts[next_idx], '!')
-        && matches!(&tts[next_idx + 1], TokenTree::Group(_))
-    {
-        return true;
-    }
-    // Turbofish `assume::<...>(...)`
-    if next_idx + 2 < tts.len()
-        && is_punct_char(&tts[next_idx], ':')
-        && is_punct_char(&tts[next_idx + 1], ':')
-        && is_punct_char(&tts[next_idx + 2], '<')
-    {
-        return true;
-    }
-    false
-}
-
-fn scan_verifier_attr_args(
-    file: &str,
-    stream: TokenStream,
-    findings: &mut Vec<ForbiddenTokenFinding>,
-) {
-    for tt in stream {
-        if let TokenTree::Ident(id) = tt {
-            let name = ident_base_name(&id);
-            let (line, column) = span_line_col(id.span());
-            if name == "external" {
-                findings.push(ForbiddenTokenFinding {
-                    file: file.to_string(),
-                    line,
-                    column,
-                    kind: ForbiddenTokenKind::VerifierExternal,
-                    detail: "forbidden `verifier(external)` attribute".to_string(),
-                });
-            } else if name == "axiom" {
-                findings.push(ForbiddenTokenFinding {
-                    file: file.to_string(),
-                    line,
-                    column,
-                    kind: ForbiddenTokenKind::VerifierAxiom,
-                    detail: "forbidden `verifier(axiom)` attribute".to_string(),
-                });
-            }
-        }
-    }
-}
-
-fn scan_attribute_for_allow(
+fn scan_attribute_for_allow_or_expect(
     file: &str,
     attr_stream: TokenStream,
     findings: &mut Vec<ForbiddenTokenFinding>,
@@ -598,17 +586,28 @@ fn scan_attribute_for_allow(
             });
             return;
         }
+        if name == "expect" {
+            findings.push(ForbiddenTokenFinding {
+                file: file.to_string(),
+                line,
+                column,
+                kind: ForbiddenTokenKind::ExpectAttribute,
+                detail: "forbidden `#[expect(...)]` / `#![expect(...)]` lint-suppression attribute"
+                    .to_string(),
+            });
+            return;
+        }
         if name == "cfg_attr" {
             if let Some(TokenTree::Group(g)) = tts.get(1) {
                 if g.delimiter() == Delimiter::Parenthesis {
-                    scan_cfg_attr_args_for_allow(file, g.stream(), findings);
+                    scan_cfg_attr_args_for_allow_or_expect(file, g.stream(), findings);
                 }
             }
         }
     }
 }
 
-fn scan_cfg_attr_args_for_allow(
+fn scan_cfg_attr_args_for_allow_or_expect(
     file: &str,
     args_stream: TokenStream,
     findings: &mut Vec<ForbiddenTokenFinding>,
@@ -618,7 +617,7 @@ fn scan_cfg_attr_args_for_allow(
     for attr_seg in segments.into_iter().skip(1) {
         let mut ts = TokenStream::new();
         ts.extend(attr_seg);
-        scan_attribute_for_allow(file, ts, findings);
+        scan_attribute_for_allow_or_expect(file, ts, findings);
     }
 }
 
@@ -640,38 +639,202 @@ fn split_top_level_commas(stream: TokenStream) -> Vec<Vec<TokenTree>> {
 }
 
 // ============================================================================
-// Pillar 2: Real AST `#[cfg(not(verus_keep_ghost))]` Enforcement
+// Pillar 2: Exact Recursive Boolean `#[cfg(...)]` & `#[path = "..."]` Enforcement
 // ============================================================================
 
-fn cfg_meta_requires_test(meta: &Meta) -> bool {
-    match meta {
-        Meta::Path(p) => p.is_ident("test"),
-        Meta::List(list) => {
-            if list.path.is_ident("all") {
-                let mut found_test = false;
-                let parse_res = list.parse_nested_meta(|nested| {
-                    if cfg_meta_requires_test(&nested_to_meta(&nested)?) {
-                        found_test = true;
-                    }
-                    Ok(())
-                });
-                parse_res.is_ok() && found_test
-            } else if list.path.is_ident("any") {
-                let mut all_require_test = true;
-                let mut count = 0usize;
-                let parse_res = list.parse_nested_meta(|nested| {
-                    count += 1;
-                    if !cfg_meta_requires_test(&nested_to_meta(&nested)?) {
-                        all_require_test = false;
-                    }
-                    Ok(())
-                });
-                parse_res.is_ok() && count > 0 && all_require_test
-            } else {
-                false
+#[derive(Clone, Debug)]
+enum CfgExpr {
+    VerusKeepGhost,
+    Test,
+    Atom(String),
+    Not(Box<CfgExpr>),
+    All(Vec<CfgExpr>),
+    Any(Vec<CfgExpr>),
+}
+
+impl CfgExpr {
+    fn contains_verus_keep_ghost(&self) -> bool {
+        match self {
+            Self::VerusKeepGhost => true,
+            Self::Test | Self::Atom(_) => false,
+            Self::Not(inner) => inner.contains_verus_keep_ghost(),
+            Self::All(items) | Self::Any(items) => {
+                items.iter().any(Self::contains_verus_keep_ghost)
             }
         }
-        Meta::NameValue(_) => false,
+    }
+
+    fn collect_atoms(&self, atoms: &mut BTreeSet<String>) {
+        match self {
+            Self::VerusKeepGhost | Self::Test => {}
+            Self::Atom(name) => {
+                atoms.insert(name.clone());
+            }
+            Self::Not(inner) => inner.collect_atoms(atoms),
+            Self::All(items) | Self::Any(items) => {
+                for item in items {
+                    item.collect_atoms(atoms);
+                }
+            }
+        }
+    }
+
+    fn eval(&self, verus_keep_ghost: bool, is_test: bool, atom_vals: &BTreeMap<String, bool>) -> bool {
+        match self {
+            Self::VerusKeepGhost => verus_keep_ghost,
+            Self::Test => is_test,
+            Self::Atom(name) => atom_vals.get(name).copied().unwrap_or(false),
+            Self::Not(inner) => !inner.eval(verus_keep_ghost, is_test, atom_vals),
+            Self::All(items) => items
+                .iter()
+                .all(|e| e.eval(verus_keep_ghost, is_test, atom_vals)),
+            Self::Any(items) => items
+                .iter()
+                .any(|e| e.eval(verus_keep_ghost, is_test, atom_vals)),
+        }
+    }
+}
+
+fn parse_cfg_meta(meta: &Meta) -> Result<CfgExpr, String> {
+    match meta {
+        Meta::Path(p) => {
+            if p.is_ident("verus_keep_ghost") {
+                Ok(CfgExpr::VerusKeepGhost)
+            } else if p.is_ident("test") {
+                Ok(CfgExpr::Test)
+            } else {
+                Ok(CfgExpr::Atom(p.to_token_stream().to_string()))
+            }
+        }
+        Meta::NameValue(nv) => Ok(CfgExpr::Atom(nv.to_token_stream().to_string())),
+        Meta::List(list) => {
+            if list.path.is_ident("not") {
+                let mut inner_items = Vec::new();
+                list.parse_nested_meta(|nested| {
+                    inner_items.push(parse_cfg_meta(&nested_to_meta(&nested)?)
+                        .map_err(|e| nested.error(e))?);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                if inner_items.len() != 1 {
+                    return Err("`not(...)` expects exactly one predicate".to_string());
+                }
+                let Some(only) = inner_items.pop() else {
+                    return Err("empty `not(...)` predicate".to_string());
+                };
+                Ok(CfgExpr::Not(Box::new(only)))
+            } else if list.path.is_ident("all") {
+                let mut inner_items = Vec::new();
+                list.parse_nested_meta(|nested| {
+                    inner_items.push(parse_cfg_meta(&nested_to_meta(&nested)?)
+                        .map_err(|e| nested.error(e))?);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(CfgExpr::All(inner_items))
+            } else if list.path.is_ident("any") {
+                let mut inner_items = Vec::new();
+                list.parse_nested_meta(|nested| {
+                    inner_items.push(parse_cfg_meta(&nested_to_meta(&nested)?)
+                        .map_err(|e| nested.error(e))?);
+                    Ok(())
+                })
+                .map_err(|e| e.to_string())?;
+                Ok(CfgExpr::Any(inner_items))
+            } else {
+                Ok(CfgExpr::Atom(list.to_token_stream().to_string()))
+            }
+        }
+    }
+}
+
+fn parse_cfg_tokens(stream: TokenStream) -> Result<CfgExpr, String> {
+    let meta: Meta = syn::parse2(stream).map_err(|e| e.to_string())?;
+    parse_cfg_meta(&meta)
+}
+
+/// True iff `expr` is unconditionally `false` whenever `test == false` (for every
+/// assignment to `verus_keep_ghost` and all other cfg atoms).
+fn cfg_expr_requires_test(expr: &CfgExpr) -> bool {
+    let mut atom_set = BTreeSet::new();
+    expr.collect_atoms(&mut atom_set);
+    let atoms: Vec<String> = atom_set.into_iter().collect();
+    if atoms.len() > 12 {
+        return false;
+    }
+    let combinations = 1usize << atoms.len();
+    let mut vals = BTreeMap::new();
+    for mask in 0..combinations {
+        for (bit, name) in atoms.iter().enumerate() {
+            vals.insert(name.clone(), ((mask >> bit) & 1) != 0);
+        }
+        if expr.eval(false, false, &vals) || expr.eval(true, false, &vals) {
+            return false;
+        }
+    }
+    true
+}
+
+/// True iff there exists an assignment to unknown cfg atoms under production builds
+/// (`test == false`) where `expr` evaluates to `true` under `rustc` (`verus_keep_ghost == false`)
+/// and `false` under Verus (`verus_keep_ghost == true`).
+///
+/// Catches `not(verus_keep_ghost)`, `not(all(verus_keep_ghost))`, `not(any(verus_keep_ghost))`,
+/// `all(not(verus_keep_ghost), ...)`, `any(test, not(all(verus_keep_ghost)))`, triple negations,
+/// and De Morgan equivalents. Fails closed (`true`) if a predicate mentions `verus_keep_ghost`
+/// with > 12 distinct unknown atoms.
+fn cfg_expr_can_bypass_verus(expr: &CfgExpr) -> bool {
+    if !expr.contains_verus_keep_ghost() {
+        return false;
+    }
+    let mut atom_set = BTreeSet::new();
+    expr.collect_atoms(&mut atom_set);
+    let atoms: Vec<String> = atom_set.into_iter().collect();
+    if atoms.len() > 12 {
+        return true;
+    }
+    let combinations = 1usize << atoms.len();
+    let mut vals = BTreeMap::new();
+    for mask in 0..combinations {
+        for (bit, name) in atoms.iter().enumerate() {
+            vals.insert(name.clone(), ((mask >> bit) & 1) != 0);
+        }
+        let rustc_active = expr.eval(false, false, &vals);
+        let verus_active = expr.eval(true, false, &vals);
+        if rustc_active && !verus_active {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_ident_span(stream: TokenStream, target: &str) -> Option<Span> {
+    for tt in stream {
+        match tt {
+            TokenTree::Ident(id) if ident_base_name(&id) == target => return Some(id.span()),
+            TokenTree::Group(g) => {
+                if let Some(sp) = find_ident_span(g.stream(), target) {
+                    return Some(sp);
+                }
+            }
+            TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+        }
+    }
+    None
+}
+
+fn cfg_tokens_can_bypass_verus(stream: TokenStream) -> Option<Span> {
+    let ghost_span = find_ident_span(stream.clone(), "verus_keep_ghost")?;
+    match parse_cfg_tokens(stream) {
+        Ok(expr) => {
+            if cfg_expr_can_bypass_verus(&expr) {
+                Some(ghost_span)
+            } else {
+                None
+            }
+        }
+        // Fail closed: unparseable cfg predicate referencing `verus_keep_ghost`.
+        Err(_) => Some(ghost_span),
     }
 }
 
@@ -704,8 +867,21 @@ fn has_cfg_test(attrs: &[Attribute]) -> bool {
             continue;
         }
         if let Meta::List(list) = &attr.meta {
-            if let Ok(inner_meta) = syn::parse2::<Meta>(list.tokens.clone()) {
-                if cfg_meta_requires_test(&inner_meta) {
+            if let Ok(expr) = parse_cfg_tokens(list.tokens.clone()) {
+                if cfg_expr_requires_test(&expr) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn raw_attr_strings_have_cfg_test(attrs: &[String]) -> bool {
+    for attr_str in attrs {
+        if let Ok(parsed) = syn::parse_str::<syn::File>(&format!("{attr_str} fn _x() {{}}")) {
+            if let Some(Item::Fn(f)) = parsed.items.first() {
+                if has_cfg_test(&f.attrs) {
                     return true;
                 }
             }
@@ -749,30 +925,182 @@ fn is_exact_cfg_not_verus_keep_ghost(attr: &Attribute) -> bool {
     )
 }
 
-fn tokens_contain_not_verus_keep_ghost(stream: TokenStream) -> Option<Span> {
+fn is_allowed_elf_core_path_mod(item: &Item) -> bool {
+    let Item::Mod(item_mod) = item else {
+        return false;
+    };
+    if item_mod.content.is_some() || !matches!(item_mod.vis, Visibility::Public(_)) {
+        return false;
+    }
+    let expected_path = format!("../../noble-pcc-elf-core/src/{}.rs", item_mod.ident);
+    let mut saw_cfg_ghost = false;
+    let mut saw_exact_path = false;
+    for attr in &item_mod.attrs {
+        if attr.path().is_ident("doc") {
+            continue;
+        }
+        if attr.path().is_ident("cfg") {
+            if let Meta::List(list) = &attr.meta {
+                if let Ok(Meta::Path(p)) = syn::parse2::<Meta>(list.tokens.clone()) {
+                    if p.is_ident("verus_keep_ghost") {
+                        saw_cfg_ghost = true;
+                        continue;
+                    }
+                }
+            }
+            return false;
+        }
+        if attr.path().is_ident("path") {
+            if let Meta::NameValue(nv) = &attr.meta {
+                if let Expr::Lit(expr_lit) = &nv.value {
+                    if let Lit::Str(lit_str) = &expr_lit.lit {
+                        if lit_str.value() == expected_path {
+                            saw_exact_path = true;
+                            continue;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+        return false;
+    }
+    saw_cfg_ghost && saw_exact_path
+}
+
+fn attr_tokens_contain_path_redirection(attr_stream: TokenStream) -> Option<Span> {
+    let tts: Vec<TokenTree> = attr_stream.into_iter().collect();
+    if tts.is_empty() || is_ident_named(&tts[0], "doc") {
+        return None;
+    }
+    if let TokenTree::Ident(id) = &tts[0] {
+        let name = ident_base_name(id);
+        if name == "path" {
+            return Some(id.span());
+        }
+        if name == "cfg_attr" {
+            if let Some(TokenTree::Group(g)) = tts.get(1) {
+                if g.delimiter() == Delimiter::Parenthesis {
+                    let segments = split_top_level_commas(g.stream());
+                    for attr_seg in segments.into_iter().skip(1) {
+                        let mut ts = TokenStream::new();
+                        ts.extend(attr_seg);
+                        if let Some(sp) = attr_tokens_contain_path_redirection(ts) {
+                            return Some(sp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_macro_tokens_for_cfg_and_path(
+    file: &str,
+    stream: TokenStream,
+    cfg_findings: &mut Vec<CfgBypassFinding>,
+    forbidden_findings: &mut Vec<ForbiddenTokenFinding>,
+) {
     let tts: Vec<TokenTree> = stream.into_iter().collect();
     let len = tts.len();
-    for i in 0..len {
+    let mut i = 0usize;
+    while i < len {
         match &tts[i] {
-            TokenTree::Ident(id) if ident_base_name(id) == "not" => {
-                if let Some(TokenTree::Group(g)) = tts.get(i + 1) {
-                    if g.delimiter() == Delimiter::Parenthesis {
-                        let inner: Vec<TokenTree> = g.stream().into_iter().collect();
-                        if inner.len() == 1 && is_ident_named(&inner[0], "verus_keep_ghost") {
-                            return Some(id.span());
+            TokenTree::Punct(p) if p.as_char() == '#' => {
+                let bracket_idx = if i + 1 < len && is_punct_char(&tts[i + 1], '!') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+                if bracket_idx < len {
+                    if let TokenTree::Group(g) = &tts[bracket_idx] {
+                        if g.delimiter() == Delimiter::Bracket {
+                            let inner: Vec<TokenTree> = g.stream().into_iter().collect();
+                            if !inner.is_empty() && !is_ident_named(&inner[0], "doc") {
+                                if let Some(sp) = attr_tokens_contain_path_redirection(g.stream()) {
+                                    let (line, column) = span_line_col(sp);
+                                    forbidden_findings.push(ForbiddenTokenFinding {
+                                        file: file.to_string(),
+                                        line,
+                                        column,
+                                        kind: ForbiddenTokenKind::PathRedirection,
+                                        detail: "forbidden `#[path = ...]` redirection inside macro"
+                                            .to_string(),
+                                    });
+                                }
+                                if is_ident_named(&inner[0], "cfg") {
+                                    if let Some(TokenTree::Group(pred_g)) = inner.get(1) {
+                                        if pred_g.delimiter() == Delimiter::Parenthesis {
+                                            if let Some(sp) =
+                                                cfg_tokens_can_bypass_verus(pred_g.stream())
+                                            {
+                                                let (line, column) = span_line_col(sp);
+                                                cfg_findings.push(CfgBypassFinding {
+                                                    file: file.to_string(),
+                                                    line,
+                                                    column,
+                                                    detail: "forbidden Verus-bypassing `#[cfg(...)]` predicate inside macro outside `#[cfg(test)]`".to_string(),
+                                                });
+                                            }
+                                        }
+                                    }
+                                } else if is_ident_named(&inner[0], "cfg_attr") {
+                                    if let Some(TokenTree::Group(args_g)) = inner.get(1) {
+                                        if args_g.delimiter() == Delimiter::Parenthesis {
+                                            let segs = split_top_level_commas(args_g.stream());
+                                            if let Some(pred_seg) = segs.first() {
+                                                let mut pred_ts = TokenStream::new();
+                                                pred_ts.extend(pred_seg.iter().cloned());
+                                                if let Some(sp) =
+                                                    cfg_tokens_can_bypass_verus(pred_ts)
+                                                {
+                                                    let (line, column) = span_line_col(sp);
+                                                    cfg_findings.push(CfgBypassFinding {
+                                                        file: file.to_string(),
+                                                        line,
+                                                        column,
+                                                        detail: "forbidden Verus-bypassing `#[cfg_attr(...)]` predicate inside macro outside `#[cfg(test)]`".to_string(),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            i = bracket_idx + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            TokenTree::Ident(id) if ident_base_name(id) == "cfg" => {
+                if i + 2 < len && is_punct_char(&tts[i + 1], '!') {
+                    if let TokenTree::Group(g) = &tts[i + 2] {
+                        if let Some(sp) = cfg_tokens_can_bypass_verus(g.stream()) {
+                            let (line, column) = span_line_col(sp);
+                            cfg_findings.push(CfgBypassFinding {
+                                file: file.to_string(),
+                                line,
+                                column,
+                                detail: "forbidden Verus-bypassing `cfg!(...)` predicate inside macro outside `#[cfg(test)]`".to_string(),
+                            });
                         }
                     }
                 }
             }
             TokenTree::Group(g) => {
-                if let Some(sp) = tokens_contain_not_verus_keep_ghost(g.stream()) {
-                    return Some(sp);
-                }
+                scan_macro_tokens_for_cfg_and_path(
+                    file,
+                    g.stream(),
+                    cfg_findings,
+                    forbidden_findings,
+                );
             }
             TokenTree::Ident(_) | TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
+        i += 1;
     }
-    None
 }
 
 fn is_allowed_elf_core_reexport(item: &Item) -> bool {
@@ -849,7 +1177,9 @@ fn item_attrs(item: &Item) -> Option<&[Attribute]> {
 struct CfgBypassVisitor<'a> {
     file: &'a str,
     is_core_lib_rs: bool,
+    mod_depth: usize,
     findings: Vec<CfgBypassFinding>,
+    path_findings: Vec<ForbiddenTokenFinding>,
 }
 
 impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
@@ -859,23 +1189,61 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
                 return;
             }
         }
-        if self.is_core_lib_rs && is_allowed_elf_core_reexport(item) {
-            return;
+        if self.is_core_lib_rs && self.mod_depth == 0 {
+            if is_allowed_elf_core_reexport(item) || is_allowed_elf_core_path_mod(item) {
+                return;
+            }
         }
-        visit::visit_item(self, item);
+        if matches!(item, Item::Mod(_)) {
+            self.mod_depth += 1;
+            visit::visit_item(self, item);
+            self.mod_depth -= 1;
+        } else {
+            visit::visit_item(self, item);
+        }
     }
 
     fn visit_attribute(&mut self, attr: &'ast Attribute) {
-        if attr.path().is_ident("cfg") || attr.path().is_ident("cfg_attr") {
+        if attr.path().is_ident("doc") {
+            return;
+        }
+        if let Some(sp) = attr_tokens_contain_path_redirection(attr.meta.to_token_stream()) {
+            let (line, column) = span_line_col(sp);
+            self.path_findings.push(ForbiddenTokenFinding {
+                file: self.file.to_string(),
+                line,
+                column,
+                kind: ForbiddenTokenKind::PathRedirection,
+                detail: "forbidden `#[path = ...]` module redirection outside `noble-pcc-core/src/lib.rs` elf-core wiring".to_string(),
+            });
+        }
+        if attr.path().is_ident("cfg") {
             if let Meta::List(list) = &attr.meta {
-                if let Some(sp) = tokens_contain_not_verus_keep_ghost(list.tokens.clone()) {
+                if let Some(sp) = cfg_tokens_can_bypass_verus(list.tokens.clone()) {
                     let (line, column) = span_line_col(sp);
                     self.findings.push(CfgBypassFinding {
                         file: self.file.to_string(),
                         line,
                         column,
-                        detail: "forbidden `not(verus_keep_ghost)` outside `#[cfg(test)]` item or `noble-pcc-core/src/lib.rs` `pub use noble_pcc_elf_core::{...}` re-export".to_string(),
+                        detail: "forbidden Verus-bypassing `#[cfg(...)]` predicate outside `#[cfg(test)]` item or `noble-pcc-core/src/lib.rs` `pub use noble_pcc_elf_core::{...}` re-export".to_string(),
                     });
+                }
+            }
+        } else if attr.path().is_ident("cfg_attr") {
+            if let Meta::List(list) = &attr.meta {
+                let segs = split_top_level_commas(list.tokens.clone());
+                if let Some(pred_seg) = segs.first() {
+                    let mut pred_ts = TokenStream::new();
+                    pred_ts.extend(pred_seg.iter().cloned());
+                    if let Some(sp) = cfg_tokens_can_bypass_verus(pred_ts) {
+                        let (line, column) = span_line_col(sp);
+                        self.findings.push(CfgBypassFinding {
+                            file: self.file.to_string(),
+                            line,
+                            column,
+                            detail: "forbidden Verus-bypassing `#[cfg_attr(...)]` predicate outside `#[cfg(test)]`".to_string(),
+                        });
+                    }
                 }
             }
         }
@@ -883,21 +1251,30 @@ impl<'ast> Visit<'ast> for CfgBypassVisitor<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        if let Some(sp) = tokens_contain_not_verus_keep_ghost(mac.tokens.clone()) {
-            let (line, column) = span_line_col(sp);
-            self.findings.push(CfgBypassFinding {
-                file: self.file.to_string(),
-                line,
-                column,
-                detail: "forbidden `not(verus_keep_ghost)` inside macro invocation outside `#[cfg(test)]`".to_string(),
-            });
+        if mac.path.is_ident("cfg") {
+            if let Some(sp) = cfg_tokens_can_bypass_verus(mac.tokens.clone()) {
+                let (line, column) = span_line_col(sp);
+                self.findings.push(CfgBypassFinding {
+                    file: self.file.to_string(),
+                    line,
+                    column,
+                    detail: "forbidden Verus-bypassing `cfg!(...)` macro predicate outside `#[cfg(test)]`".to_string(),
+                });
+            }
+        } else {
+            scan_macro_tokens_for_cfg_and_path(
+                self.file,
+                mac.tokens.clone(),
+                &mut self.findings,
+                &mut self.path_findings,
+            );
         }
         visit::visit_macro(self, mac);
     }
 }
 
 /// Audit a single Rust source file for forbidden Verus bypass tokens and
-/// non-test `#[cfg(not(verus_keep_ghost))]` using real `syn` + `proc_macro2` parsing.
+/// non-test Verus-bypassing `#[cfg(...)]` / `#[path = "..."]` using real `syn` + `proc_macro2` parsing.
 pub fn audit_single_source_hygiene(
     rel_path: &str,
     source: &str,
@@ -914,9 +1291,12 @@ pub fn audit_single_source_hygiene(
     let mut visitor = CfgBypassVisitor {
         file: rel_path,
         is_core_lib_rs,
+        mod_depth: 0,
         findings: Vec::new(),
+        path_findings: Vec::new(),
     };
     visitor.visit_file(&parsed_file);
+    forbidden_token_findings.extend(visitor.path_findings);
 
     Ok(SingleFileHygieneReport {
         file: rel_path.to_string(),
@@ -1355,12 +1735,13 @@ fn is_attr_doc(bracket_group: &Group) -> bool {
     matches!(iter.next(), Some(TokenTree::Ident(id)) if ident_base_name(&id) == "doc")
 }
 
-/// Extract all top-level `spec fn`, `proof fn`, `pub fn`, `fn`, and `pub const` items
-/// from a `verus! { ... }` macro body using real `proc_macro2::TokenTree` parsing.
+/// Extract all `spec fn`, `proof fn`, `pub fn`, `fn`, `pub const`, nested `mod`, and `impl`
+/// items from a `verus! { ... }` or `verus_! { ... }` macro body using real `proc_macro2::TokenTree` parsing.
 fn parse_verus_block_items(
     module_name: &str,
     rel_path: &str,
     stream: TokenStream,
+    trait_impl_default_pub: bool,
     functions: &mut BTreeMap<String, AstFnRecord>,
     spec_fns: &mut BTreeMap<String, AstSpecFnRecord>,
     pub_consts: &mut BTreeMap<String, AstPubConstRecord>,
@@ -1410,6 +1791,7 @@ fn parse_verus_block_items(
             break;
         }
 
+        let item_is_cfg_test = raw_attr_strings_have_cfg_test(&raw_attr_strings);
         let item_start = i;
 
         // Parse optional visibility: `pub` or `pub(...)`
@@ -1527,62 +1909,65 @@ fn parse_verus_block_items(
                 ));
             };
 
-            let qualified = format!("lib::{module_name}::{fn_name}");
-            if is_spec {
-                let definition_tokens = tokens_to_string(&tokens[item_start..=end_idx]);
-                let token_blake3 =
-                    compute_spec_fn_blake3(&qualified, &raw_attr_strings, &definition_tokens)?;
-                if spec_fns.contains_key(&qualified) {
-                    return Err(format!(
-                        "E_VERUS_AST_DUPLICATE: duplicate spec fn `{qualified}` in {rel_path}"
-                    ));
+            if !item_is_cfg_test {
+                let qualified = format!("lib::{module_name}::{fn_name}");
+                if is_spec {
+                    let definition_tokens = tokens_to_string(&tokens[item_start..=end_idx]);
+                    let token_blake3 =
+                        compute_spec_fn_blake3(&qualified, &raw_attr_strings, &definition_tokens)?;
+                    if spec_fns.contains_key(&qualified) {
+                        return Err(format!(
+                            "E_VERUS_AST_DUPLICATE: duplicate spec fn `{qualified}` in {rel_path}"
+                        ));
+                    }
+                    spec_fns.insert(
+                        qualified.clone(),
+                        AstSpecFnRecord {
+                            qualified_name: qualified,
+                            source: rel_path.to_string(),
+                            attributes: raw_attr_strings,
+                            definition_tokens,
+                            token_blake3,
+                        },
+                    );
+                } else {
+                    let sig_end = first_clause_idx.unwrap_or(end_idx);
+                    let signature_tokens = tokens_to_string(&tokens[item_start..sig_end]);
+                    let inline_clauses = extract_inline_clauses(&tokens[sig_end..end_idx]);
+                    let eff_pub = is_pub || trait_impl_default_pub;
+                    let kind = match (eff_pub, is_proof) {
+                        (true, true) => AstFnKind::PubProofFn,
+                        (false, true) => AstFnKind::PrivateProofFn,
+                        (true, false) => AstFnKind::PubExecFn,
+                        (false, false) => AstFnKind::PrivateExecFn,
+                    };
+                    let is_public_exec = matches!(kind, AstFnKind::PubExecFn);
+                    let token_blake3 = compute_fn_blake3(
+                        &qualified,
+                        &raw_attr_strings,
+                        &signature_tokens,
+                        &inline_clauses,
+                    )?;
+                    if functions.contains_key(&qualified) {
+                        return Err(format!(
+                            "E_VERUS_AST_DUPLICATE: duplicate fn `{qualified}` in {rel_path}"
+                        ));
+                    }
+                    functions.insert(
+                        qualified.clone(),
+                        AstFnRecord {
+                            qualified_name: qualified,
+                            source: rel_path.to_string(),
+                            kind,
+                            is_public_exec,
+                            attributes: raw_attr_strings,
+                            verus_spec_payloads: attr_parsed_verus_spec,
+                            signature_tokens,
+                            inline_clauses,
+                            token_blake3,
+                        },
+                    );
                 }
-                spec_fns.insert(
-                    qualified.clone(),
-                    AstSpecFnRecord {
-                        qualified_name: qualified,
-                        source: rel_path.to_string(),
-                        attributes: raw_attr_strings,
-                        definition_tokens,
-                        token_blake3,
-                    },
-                );
-            } else {
-                let sig_end = first_clause_idx.unwrap_or(end_idx);
-                let signature_tokens = tokens_to_string(&tokens[item_start..sig_end]);
-                let inline_clauses = extract_inline_clauses(&tokens[sig_end..end_idx]);
-                let kind = match (is_pub, is_proof) {
-                    (true, true) => AstFnKind::PubProofFn,
-                    (false, true) => AstFnKind::PrivateProofFn,
-                    (true, false) => AstFnKind::PubExecFn,
-                    (false, false) => AstFnKind::PrivateExecFn,
-                };
-                let is_public_exec = matches!(kind, AstFnKind::PubExecFn);
-                let token_blake3 = compute_fn_blake3(
-                    &qualified,
-                    &raw_attr_strings,
-                    &signature_tokens,
-                    &inline_clauses,
-                )?;
-                if functions.contains_key(&qualified) {
-                    return Err(format!(
-                        "E_VERUS_AST_DUPLICATE: duplicate fn `{qualified}` in {rel_path}"
-                    ));
-                }
-                functions.insert(
-                    qualified.clone(),
-                    AstFnRecord {
-                        qualified_name: qualified,
-                        source: rel_path.to_string(),
-                        kind,
-                        is_public_exec,
-                        attributes: raw_attr_strings,
-                        verus_spec_payloads: attr_parsed_verus_spec,
-                        signature_tokens,
-                        inline_clauses,
-                        token_blake3,
-                    },
-                );
             }
             i = end_idx + 1;
         } else if is_ident_named(&tokens[i], "const") {
@@ -1601,7 +1986,7 @@ fn parse_verus_block_items(
                     "E_VERUS_AST_PARSE: unterminated const `{const_name}` inside verus! in {rel_path}"
                 ));
             }
-            if is_pub {
+            if !item_is_cfg_test && (is_pub || trait_impl_default_pub) {
                 let qualified = format!("lib::{module_name}::{const_name}");
                 let declaration_tokens = tokens_to_string(&tokens[item_start..=cursor]);
                 let token_blake3 =
@@ -1623,14 +2008,114 @@ fn parse_verus_block_items(
                 );
             }
             i = cursor + 1;
+        } else if is_ident_named(&tokens[i], "mod") {
+            let Some(TokenTree::Ident(mod_id)) = tokens.get(i + 1) else {
+                i = skip_other_verus_item(&tokens, i);
+                continue;
+            };
+            let sub_name = mod_id.to_string();
+            if let Some(TokenTree::Group(g)) = tokens.get(i + 2) {
+                if g.delimiter() == Delimiter::Brace {
+                    if !item_is_cfg_test {
+                        let sub_mod_path = format!("{module_name}::{sub_name}");
+                        parse_verus_block_items(
+                            &sub_mod_path,
+                            rel_path,
+                            g.stream(),
+                            false,
+                            functions,
+                            spec_fns,
+                            pub_consts,
+                        )?;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+            i = skip_other_verus_item(&tokens, i);
+        } else if is_ident_named(&tokens[i], "impl") {
+            // Scan to the `{ ... }` body of the `impl` block inside `verus!` / `verus_!`
+            let mut cursor = i + 1;
+            let mut brace_idx: Option<usize> = None;
+            while cursor < len {
+                if is_group_delim(&tokens[cursor], Delimiter::Brace) {
+                    brace_idx = Some(cursor);
+                    break;
+                }
+                if is_punct_char(&tokens[cursor], ';') {
+                    break;
+                }
+                cursor += 1;
+            }
+            if let Some(b_idx) = brace_idx {
+                if !item_is_cfg_test {
+                    let header_slice = &tokens[i + 1..b_idx];
+                    let (type_name, is_trait_impl) = extract_verus_impl_target_type(header_slice);
+                    if let TokenTree::Group(g) = &tokens[b_idx] {
+                        let impl_mod_path = format!("{module_name}::{type_name}");
+                        parse_verus_block_items(
+                            &impl_mod_path,
+                            rel_path,
+                            g.stream(),
+                            is_trait_impl,
+                            functions,
+                            spec_fns,
+                            pub_consts,
+                        )?;
+                    }
+                }
+                i = b_idx + 1;
+            } else {
+                i = skip_other_verus_item(&tokens, i);
+            }
         } else {
             // Skip any other non-fn / non-const Verus item (`use`, `broadcast use`, `broadcast group`,
-            // `struct`, `enum`, `impl`, `trait`, `type`, `static`, `mod`, `global`, macro invocation).
+            // `struct`, `enum`, `trait`, `type`, `static`, `global`, macro invocation).
             i = skip_other_verus_item(&tokens, i);
         }
     }
 
     Ok(())
+}
+
+fn extract_verus_impl_target_type(header: &[TokenTree]) -> (String, bool) {
+    // Drop `where ...` suffix
+    let end = header
+        .iter()
+        .position(|tt| is_ident_named(tt, "where"))
+        .unwrap_or(header.len());
+    let head = &header[..end];
+    // Find top-level `for` indicating a trait impl (`impl Trait for Type`)
+    let for_pos = head.iter().position(|tt| is_ident_named(tt, "for"));
+    let (target_slice, is_trait_impl) = match for_pos {
+        Some(pos) => (&head[pos + 1..], true),
+        None => (head, false),
+    };
+    // Skip any leading `<...>` generic params when inherent `impl<T> Type<T>`
+    let mut idx = 0usize;
+    if !is_trait_impl && idx < target_slice.len() && is_punct_char(&target_slice[idx], '<') {
+        if let Ok(after_angles) = skip_balanced_angles(target_slice, idx) {
+            idx = after_angles;
+        }
+    }
+    // Extract the path's final identifier before any trailing `<...>`
+    let mut last_ident: Option<String> = None;
+    let mut angle_depth = 0usize;
+    for tt in &target_slice[idx..] {
+        if is_punct_char(tt, '<') {
+            angle_depth += 1;
+        } else if is_punct_char(tt, '>') {
+            angle_depth = angle_depth.saturating_sub(1);
+        } else if angle_depth == 0 {
+            if let TokenTree::Ident(id) = tt {
+                last_ident = Some(id.to_string());
+            }
+        }
+    }
+    (
+        last_ident.unwrap_or_else(|| tokens_to_string(target_slice)),
+        is_trait_impl,
+    )
 }
 
 fn skip_balanced_angles(tokens: &[TokenTree], start: usize) -> Result<usize, String> {
@@ -1708,25 +2193,33 @@ fn skip_other_verus_item(tokens: &[TokenTree], start: usize) -> usize {
 fn is_verus_macro_path(path: &syn::Path) -> bool {
     path.segments
         .last()
-        .is_some_and(|seg| seg.ident == "verus")
+        .is_some_and(|seg| seg.ident == "verus" || seg.ident == "verus_")
 }
 
-/// Extract the full production `pub fn` / `fn` / `proof fn` / `spec fn` / `pub const`
-/// AST inventory for a single module source file using real `syn::parse_file` +
-/// `proc_macro2::TokenStream` parsing.
-pub fn extract_module_inventory(
-    module_name: &str,
+fn extract_impl_self_type_name(ty: &syn::Type) -> String {
+    match ty {
+        syn::Type::Path(tp) => tp
+            .path
+            .segments
+            .last()
+            .map(|seg| seg.ident.to_string())
+            .unwrap_or_else(|| tp.to_token_stream().to_string()),
+        syn::Type::Reference(tr) => extract_impl_self_type_name(&tr.elem),
+        syn::Type::Group(tg) => extract_impl_self_type_name(&tg.elem),
+        syn::Type::Paren(tp) => extract_impl_self_type_name(&tp.elem),
+        other => other.to_token_stream().to_string(),
+    }
+}
+
+fn extract_items_from_slice(
+    module_path: &str,
     rel_path: &str,
-    source: &str,
-) -> Result<ModuleAstInventory, String> {
-    let parsed: File = syn::parse_file(source)
-        .map_err(|e| format!("E_VERUS_RUST_PARSE_ERROR: failed parsing {rel_path}: {e}"))?;
-
-    let mut functions: BTreeMap<String, AstFnRecord> = BTreeMap::new();
-    let mut spec_fns: BTreeMap<String, AstSpecFnRecord> = BTreeMap::new();
-    let mut pub_consts: BTreeMap<String, AstPubConstRecord> = BTreeMap::new();
-
-    for item in &parsed.items {
+    items: &[Item],
+    functions: &mut BTreeMap<String, AstFnRecord>,
+    spec_fns: &mut BTreeMap<String, AstSpecFnRecord>,
+    pub_consts: &mut BTreeMap<String, AstPubConstRecord>,
+) -> Result<(), String> {
+    for item in items {
         if let Some(attrs) = item_attrs(item) {
             if has_cfg_test(attrs) {
                 continue;
@@ -1735,7 +2228,7 @@ pub fn extract_module_inventory(
         match item {
             Item::Fn(item_fn) => {
                 let fn_name = item_fn.sig.ident.to_string();
-                let qualified = format!("lib::{module_name}::{fn_name}");
+                let qualified = format!("lib::{module_path}::{fn_name}");
                 let attributes = non_doc_attr_strings(&item_fn.attrs);
                 let verus_spec_payloads = extract_verus_spec_payloads(&item_fn.attrs);
 
@@ -1788,7 +2281,7 @@ pub fn extract_module_inventory(
                     continue;
                 }
                 let const_name = item_const.ident.to_string();
-                let qualified = format!("lib::{module_name}::{const_name}");
+                let qualified = format!("lib::{module_path}::{const_name}");
                 let attributes = non_doc_attr_strings(&item_const.attrs);
 
                 let mut stripped_const = item_const.clone();
@@ -1812,19 +2305,173 @@ pub fn extract_module_inventory(
                     },
                 );
             }
+            Item::Mod(item_mod) => {
+                if let Some((_, sub_items)) = &item_mod.content {
+                    let sub_path = format!("{module_path}::{}", item_mod.ident);
+                    extract_items_from_slice(
+                        &sub_path,
+                        rel_path,
+                        sub_items,
+                        functions,
+                        spec_fns,
+                        pub_consts,
+                    )?;
+                }
+            }
+            Item::Impl(item_impl) => {
+                let type_name = extract_impl_self_type_name(&item_impl.self_ty);
+                let impl_path = format!("{module_path}::{type_name}");
+                let is_trait_impl = item_impl.trait_.is_some();
+                for impl_item in &item_impl.items {
+                    match impl_item {
+                        syn::ImplItem::Fn(method) => {
+                            if has_cfg_test(&method.attrs) {
+                                continue;
+                            }
+                            let fn_name = method.sig.ident.to_string();
+                            let qualified = format!("lib::{impl_path}::{fn_name}");
+                            let attributes = non_doc_attr_strings(&method.attrs);
+                            let verus_spec_payloads = extract_verus_spec_payloads(&method.attrs);
+
+                            let mut sig_stream = TokenStream::new();
+                            method.vis.to_tokens(&mut sig_stream);
+                            method.sig.to_tokens(&mut sig_stream);
+                            let signature_tokens = sig_stream.to_string();
+
+                            let is_public_exec = is_trait_impl
+                                || matches!(
+                                    method.vis,
+                                    Visibility::Public(_) | Visibility::Restricted(_)
+                                );
+                            let kind = if is_public_exec {
+                                AstFnKind::PubExecFn
+                            } else {
+                                AstFnKind::PrivateExecFn
+                            };
+                            let inline_clauses = BTreeMap::new();
+                            let token_blake3 = compute_fn_blake3(
+                                &qualified,
+                                &attributes,
+                                &signature_tokens,
+                                &inline_clauses,
+                            )?;
+                            if functions.contains_key(&qualified) {
+                                return Err(format!(
+                                    "E_VERUS_AST_DUPLICATE: duplicate impl method `{qualified}` in {rel_path}"
+                                ));
+                            }
+                            functions.insert(
+                                qualified.clone(),
+                                AstFnRecord {
+                                    qualified_name: qualified,
+                                    source: rel_path.to_string(),
+                                    kind,
+                                    is_public_exec,
+                                    attributes,
+                                    verus_spec_payloads,
+                                    signature_tokens,
+                                    inline_clauses,
+                                    token_blake3,
+                                },
+                            );
+                        }
+                        syn::ImplItem::Const(c) => {
+                            if has_cfg_test(&c.attrs) {
+                                continue;
+                            }
+                            if !is_trait_impl
+                                && !matches!(
+                                    c.vis,
+                                    Visibility::Public(_) | Visibility::Restricted(_)
+                                )
+                            {
+                                continue;
+                            }
+                            let const_name = c.ident.to_string();
+                            let qualified = format!("lib::{impl_path}::{const_name}");
+                            let attributes = non_doc_attr_strings(&c.attrs);
+                            let mut stripped = c.clone();
+                            stripped.attrs.clear();
+                            let declaration_tokens = stripped.to_token_stream().to_string();
+                            let token_blake3 = compute_pub_const_blake3(
+                                &qualified,
+                                &attributes,
+                                &declaration_tokens,
+                            )?;
+                            if pub_consts.contains_key(&qualified) {
+                                return Err(format!(
+                                    "E_VERUS_AST_DUPLICATE: duplicate impl pub const `{qualified}` in {rel_path}"
+                                ));
+                            }
+                            pub_consts.insert(
+                                qualified.clone(),
+                                AstPubConstRecord {
+                                    qualified_name: qualified,
+                                    source: rel_path.to_string(),
+                                    attributes,
+                                    declaration_tokens,
+                                    token_blake3,
+                                },
+                            );
+                        }
+                        syn::ImplItem::Macro(m) if is_verus_macro_path(&m.mac.path) => {
+                            if has_cfg_test(&m.attrs) {
+                                continue;
+                            }
+                            parse_verus_block_items(
+                                &impl_path,
+                                rel_path,
+                                m.mac.tokens.clone(),
+                                is_trait_impl,
+                                functions,
+                                spec_fns,
+                                pub_consts,
+                            )?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
             Item::Macro(item_mac) if is_verus_macro_path(&item_mac.mac.path) => {
                 parse_verus_block_items(
-                    module_name,
+                    module_path,
                     rel_path,
                     item_mac.mac.tokens.clone(),
-                    &mut functions,
-                    &mut spec_fns,
-                    &mut pub_consts,
+                    false,
+                    functions,
+                    spec_fns,
+                    pub_consts,
                 )?;
             }
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// Extract the full production `pub fn` / `fn` / `proof fn` / `spec fn` / `pub const` /
+/// nested `mod` / inherent & trait `impl` method AST inventory for a single module source file
+/// using real `syn::parse_file` + `proc_macro2::TokenStream` parsing.
+pub fn extract_module_inventory(
+    module_name: &str,
+    rel_path: &str,
+    source: &str,
+) -> Result<ModuleAstInventory, String> {
+    let parsed: File = syn::parse_file(source)
+        .map_err(|e| format!("E_VERUS_RUST_PARSE_ERROR: failed parsing {rel_path}: {e}"))?;
+
+    let mut functions: BTreeMap<String, AstFnRecord> = BTreeMap::new();
+    let mut spec_fns: BTreeMap<String, AstSpecFnRecord> = BTreeMap::new();
+    let mut pub_consts: BTreeMap<String, AstPubConstRecord> = BTreeMap::new();
+
+    extract_items_from_slice(
+        module_name,
+        rel_path,
+        &parsed.items,
+        &mut functions,
+        &mut spec_fns,
+        &mut pub_consts,
+    )?;
 
     Ok(ModuleAstInventory {
         module: module_name.to_string(),
@@ -1900,14 +2547,21 @@ fn cross_check_pins(
     let mut findings = Vec::new();
     let mut legacy_truncated = Vec::new();
 
-    // 1. Every top-level production `pub fn` MUST appear in `pins.functions`
+    // 1. Every production `pub fn`, public `impl`/trait method, and `pub proof fn` MUST appear in `pins.functions`
     for (key, rec) in all_fns {
-        if rec.is_public_exec && !pins.functions.contains_key(key) {
+        if (rec.is_public_exec || rec.kind == AstFnKind::PubProofFn)
+            && !pins.functions.contains_key(key)
+        {
+            let label = if rec.kind == AstFnKind::PubProofFn {
+                "pub proof fn"
+            } else {
+                "pub fn / impl method"
+            };
             findings.push(RosterDriftFinding {
                 kind: RosterDriftKind::PubFnUnpinned,
                 item: key.clone(),
                 detail: format!(
-                    "E_VERUS_PUB_FN_UNPINNED: top-level production `pub fn` `{key}` ({}) is missing from scripts/verus-reviewed-properties.json",
+                    "E_VERUS_PUB_FN_UNPINNED: production `{label}` `{key}` ({}) is missing from scripts/verus-reviewed-properties.json",
                     rec.source
                 ),
             });
@@ -2278,13 +2932,14 @@ fn compute_corpus_ast_blake3(
 }
 
 /// Audit the full repository's Verus crates (`crates/noble-pcc-core/src` and
-/// `crates/noble-pcc-elf-core/src`) against `scripts/verus-reviewed-properties.json`.
+/// `crates/noble-pcc-elf-core/src`) against `scripts/verus-reviewed-properties.json`
+/// in strict pin-token mode (fail-closed on any unparseable or truncated pin).
 pub fn audit_repo_verus_ast(
     repo_root: &Path,
     pins_path: &Path,
     include_inventory: bool,
 ) -> Result<VerusAstAuditReport, String> {
-    audit_repo_verus_ast_with_options(repo_root, pins_path, include_inventory, false, None)
+    audit_repo_verus_ast_with_options(repo_root, pins_path, include_inventory, true, None)
 }
 
 /// Audit the repository with explicit strictness and optional native AST pin verification.
@@ -2474,7 +3129,11 @@ pub fn run_verus_ast_audit_cli(repo_root: &Path, args: &[String]) -> Result<(), 
     if cli_has_flag(args, "--help") || cli_has_flag(args, "-h") {
         println!(
             "Usage: noble-ci-gates verus-ast-audit [--repo-root <DIR>] [--pins <PATH>] \
-             [--ast-pins <PATH>] [--write-ast-pins <PATH>] [--strict-pin-tokens] [--include-inventory]"
+             [--ast-pins <PATH>] [--write-ast-pins <PATH>] [--strict-pin-tokens] \
+             [--allow-legacy-truncated-pins] [--include-inventory]\n\
+             \n\
+             Note: strict pin token parsing is enabled by default and fails closed on any\n\
+             unparseable or truncated pin in `scripts/verus-reviewed-properties.json`."
         );
         return Ok(());
     }
@@ -2486,7 +3145,9 @@ pub fn run_verus_ast_audit_cli(repo_root: &Path, args: &[String]) -> Result<(), 
         .unwrap_or_else(|| root.join(DEFAULT_PINS_REL_PATH));
     let ast_pins = cli_arg_val(args, "--ast-pins").map(PathBuf::from);
     let write_ast_pins = cli_arg_val(args, "--write-ast-pins").map(PathBuf::from);
-    let strict_pin_tokens = cli_has_flag(args, "--strict-pin-tokens");
+    let allow_legacy = cli_has_flag(args, "--allow-legacy-truncated-pins");
+    let explicit_strict = cli_has_flag(args, "--strict-pin-tokens");
+    let strict_pin_tokens = explicit_strict || !allow_legacy;
     let include_inventory = cli_has_flag(args, "--include-inventory") || write_ast_pins.is_some();
 
     let report = audit_repo_verus_ast_with_options(
@@ -2954,16 +3615,36 @@ mod tests {
         );
         assert!(report.is_clean());
         assert_eq!(report.status, "pass");
+        assert!(
+            report.legacy_python_truncated_pins.is_empty(),
+            "strict pin tokens mode must have ZERO legacy truncated pins, got: {:?}",
+            report.legacy_python_truncated_pins
+        );
         assert!(report.files_audited >= 24);
-        assert!(report.pub_fn_count >= 150);
-        assert!(report.pinned_function_count >= 233);
-        assert!(report.spec_fn_count >= 317);
-        assert!(report.pub_const_count >= 183);
+        assert!(report.pub_fn_count >= 165);
+        assert!(report.pinned_function_count >= 280);
+        assert!(report.spec_fn_count >= 330);
+        assert!(report.pub_const_count >= 184);
         assert!(report.verus_spec_attr_fn_count >= 220);
 
         // Verify native AST BLAKE3 pins roundtrip 100% cleanly (including the full untruncated
-        // body of `lib::pvh_pt_audit::spec_parse_pt_note_stream`!)
+        // body of `lib::pvh_pt_audit::spec_parse_pt_note_stream`, inherent & trait impl methods,
+        // and all `pub proof fn` lemmas!)
         let inv = report.inventory.as_ref().expect("inventory included");
+        assert!(
+            inv.functions
+                .contains_key("lib::text_early_cutoff::Blake3HasherNoStd::new")
+                && inv
+                    .functions
+                    .contains_key("lib::text_early_cutoff::Blake3HasherNoStd::default")
+                && inv
+                    .functions
+                    .contains_key("lib::text_early_cutoff::TextManifestDigestV1::verify_integrity")
+                && inv
+                    .functions
+                    .contains_key("lib::wx_hotswap_core::WxPageSlot::base_vaddr"),
+            "inherent & trait impl methods for Blake3HasherNoStd, TextManifestDigestV1, and WxPageSlot must be inventoried"
+        );
         let note_spec = inv
             .spec_fns
             .get("lib::pvh_pt_audit::spec_parse_pt_note_stream")
@@ -2977,5 +3658,280 @@ mod tests {
         let native_findings =
             verify_ast_pins_file(&native_pins, &inv.functions, &inv.spec_fns, &inv.pub_consts);
         assert!(native_findings.is_empty(), "native AST pins roundtrip cleanly");
+    }
+
+    #[test]
+    fn r2_p0_8a_catches_recursive_boolean_cfg_bypass_predicates() {
+        let src = r#"
+            #[cfg(not(all(verus_keep_ghost)))]
+            pub fn bypass_not_all() -> u32 { 1 }
+
+            #[cfg(not(any(verus_keep_ghost)))]
+            pub fn bypass_not_any() -> u32 { 2 }
+
+            #[cfg(all(not(verus_keep_ghost), not(test)))]
+            pub fn bypass_all_not() -> u32 { 3 }
+
+            #[cfg(any(test, not(all(verus_keep_ghost))))]
+            pub fn bypass_any_test_not_all() -> u32 { 4 }
+
+            #[cfg(not(not(not(verus_keep_ghost))))]
+            pub fn bypass_triple_not() -> u32 { 5 }
+
+            #[cfg_attr(not(all(verus_keep_ghost)), inline(never))]
+            pub fn bypass_cfg_attr() -> u32 { 6 }
+
+            pub fn bypass_cfg_macro() -> u32 {
+                if cfg!(not(any(verus_keep_ghost))) { 7 } else { 0 }
+            }
+
+            #[cfg(verus_keep_ghost)]
+            verus! {
+                #[cfg(not(all(verus_keep_ghost)))]
+                pub fn bypass_inside_verus_macro() -> u32 { 8 }
+            }
+
+            // Allowed: requires `test == true` unconditionally
+            #[cfg(all(test, not(all(verus_keep_ghost))))]
+            mod allowed_tests {
+                #[test]
+                fn ok() {}
+            }
+
+            // Allowed: double negation is equivalent to `verus_keep_ghost`
+            #[cfg(not(not(verus_keep_ghost)))]
+            pub fn allowed_double_not_ghost() {}
+        "#;
+        let report =
+            audit_single_source_hygiene("crates/noble-pcc-core/src/cfg_bool.rs", src, false)
+                .expect("valid Rust syntax");
+        assert_eq!(
+            report.cfg_bypass_findings.len(),
+            8,
+            "every recursive boolean Verus cfg bypass must be caught (and allowed_tests/double-not accepted): {:?}",
+            report.cfg_bypass_findings
+        );
+    }
+
+    #[test]
+    fn r2_p0_8b_forbids_include_macro_and_path_module_redirection() {
+        let src = r#"
+            include!("evil_unverified.rs");
+
+            #[path = "evil_redirect.rs"]
+            mod redirected;
+
+            #[cfg_attr(all(), path = "evil_cfg_attr.rs")]
+            mod redirected_cfg_attr;
+
+            #[cfg(verus_keep_ghost)]
+            verus! {
+                #[path = "evil_in_verus.rs"]
+                mod in_verus;
+            }
+        "#;
+        let report =
+            audit_single_source_hygiene("crates/noble-pcc-core/src/redir.rs", src, false)
+                .expect("valid Rust syntax");
+        let kinds: BTreeSet<ForbiddenTokenKind> = report
+            .forbidden_token_findings
+            .iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(kinds.contains(&ForbiddenTokenKind::IncludeMacro));
+        assert!(kinds.contains(&ForbiddenTokenKind::PathRedirection));
+        let path_count = report
+            .forbidden_token_findings
+            .iter()
+            .filter(|f| f.kind == ForbiddenTokenKind::PathRedirection)
+            .count();
+        assert_eq!(
+            path_count, 3,
+            "must catch direct #[path], cfg_attr #[path], and macro-nested #[path]: {:?}",
+            report.forbidden_token_findings
+        );
+
+        // Even inside `noble-pcc-core/src/lib.rs`, a non-elf-core `#[path = "..."]` is forbidden,
+        // while the exact elf-core wiring `#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/foo.rs"] pub mod foo;` is allowed.
+        let core_lib_ok = r#"
+            #[cfg(verus_keep_ghost)]
+            #[path = "../../noble-pcc-elf-core/src/foo.rs"]
+            pub mod foo;
+        "#;
+        let ok_rep =
+            audit_single_source_hygiene("crates/noble-pcc-core/src/lib.rs", core_lib_ok, true)
+                .expect("parses");
+        assert!(ok_rep.forbidden_token_findings.is_empty());
+
+        let core_lib_bad = r#"
+            #[cfg(verus_keep_ghost)]
+            #[path = "../sneaky.rs"]
+            pub mod foo;
+        "#;
+        let bad_rep =
+            audit_single_source_hygiene("crates/noble-pcc-core/src/lib.rs", core_lib_bad, true)
+                .expect("parses");
+        assert!(bad_rep
+            .forbidden_token_findings
+            .iter()
+            .any(|f| f.kind == ForbiddenTokenKind::PathRedirection));
+    }
+
+    #[test]
+    fn r2_p0_8c_forbids_macro_rules_expect_and_parenthesized_escape_idents() {
+        let expect_outer = concat!("#", "[expect(dead_code)]");
+        let expect_cfg = concat!("#", "[cfg_attr(all(), expect(unused_variables))]");
+        let src = format!(
+            r#"
+            {expect_outer}
+            pub fn a() {{}}
+
+            {expect_cfg}
+            pub fn b() {{}}
+
+            macro_rules! hide_escape {{
+                () => {{ 1 }};
+            }}
+
+            #[cfg(verus_keep_ghost)]
+            verus! {{
+                pub proof fn sneaky_parens() {{
+                    (assume)(false);
+                    (admit)();
+                    let _ = external;
+                }}
+            }}
+            "#
+        );
+        let report =
+            audit_single_source_hygiene("crates/noble-pcc-core/src/escapes.rs", &src, false)
+                .expect("valid Rust syntax");
+        let kinds: BTreeSet<ForbiddenTokenKind> = report
+            .forbidden_token_findings
+            .iter()
+            .map(|f| f.kind)
+            .collect();
+        assert!(kinds.contains(&ForbiddenTokenKind::ExpectAttribute));
+        assert!(kinds.contains(&ForbiddenTokenKind::MacroRules));
+        assert!(kinds.contains(&ForbiddenTokenKind::AssumeCall));
+        assert!(kinds.contains(&ForbiddenTokenKind::AdmitCall));
+        assert!(kinds.contains(&ForbiddenTokenKind::VerifierExternal));
+        let expect_count = report
+            .forbidden_token_findings
+            .iter()
+            .filter(|f| f.kind == ForbiddenTokenKind::ExpectAttribute)
+            .count();
+        assert_eq!(expect_count, 2);
+    }
+
+    #[test]
+    fn r2_p0_8d_inventories_verus_underscore_nested_mod_impl_methods_and_requires_pub_proof_fn_pins() {
+        let src = r#"
+            pub struct Widget(pub u64);
+
+            impl Default for Widget {
+                fn default() -> Self {
+                    Widget(0)
+                }
+            }
+
+            impl Widget {
+                pub const fn value(&self) -> u64 {
+                    self.0
+                }
+            }
+
+            pub mod nested {
+                pub fn inner_fn() -> u64 { 42 }
+            }
+
+            #[cfg(verus_keep_ghost)]
+            verus_! {
+                pub open spec fn spec_widget_val(w: Widget) -> u64 {
+                    w.0
+                }
+
+                pub proof fn lemma_widget_unpinned(w: Widget)
+                    ensures spec_widget_val(w) == w.0,
+                {}
+            }
+        "#;
+        let inv = extract_module_inventory("wmod", "crates/noble-pcc-core/src/wmod.rs", src)
+            .expect("extracts verus_!, nested mod, impl methods, pub proof fn");
+        assert!(inv.functions.contains_key("lib::wmod::Widget::default"));
+        assert!(inv.functions.contains_key("lib::wmod::Widget::value"));
+        assert!(inv.functions.contains_key("lib::wmod::nested::inner_fn"));
+        assert!(inv.functions.contains_key("lib::wmod::lemma_widget_unpinned"));
+        assert!(inv.spec_fns.contains_key("lib::wmod::spec_widget_val"));
+
+        // Cross-check against empty pins: ALL of Widget::default, Widget::value,
+        // nested::inner_fn, AND pub proof fn lemma_widget_unpinned MUST fail as unpinned!
+        let empty_pins = ReviewedPinsFile {
+            schema: REVIEWED_PINS_SCHEMA.to_string(),
+            functions: BTreeMap::new(),
+            spec_fns: BTreeMap::new(),
+            consts: BTreeMap::new(),
+        };
+        let (findings, _) = cross_check_pins(
+            &empty_pins,
+            &inv.functions,
+            &inv.spec_fns,
+            &inv.pub_consts,
+            true,
+        )
+        .expect("cross check runs");
+        let unpinned_items: BTreeSet<String> = findings
+            .iter()
+            .filter(|f| f.kind == RosterDriftKind::PubFnUnpinned)
+            .map(|f| f.item.clone())
+            .collect();
+        assert!(unpinned_items.contains("lib::wmod::Widget::default"));
+        assert!(unpinned_items.contains("lib::wmod::Widget::value"));
+        assert!(unpinned_items.contains("lib::wmod::nested::inner_fn"));
+        assert!(unpinned_items.contains("lib::wmod::lemma_widget_unpinned"));
+    }
+
+    #[test]
+    fn r2_p0_7_strict_pin_tokens_fails_closed_on_truncated_spec_fn_pin() {
+        let src = r#"
+            #[cfg(verus_keep_ghost)]
+            verus! {
+                pub open spec fn spec_stream(pos: int, end: int) -> int
+                    decreases (if end >= pos { end - pos } else { 0 }),
+                {
+                    if pos >= end { 0 } else { 1 + spec_stream(pos + 1, end) }
+                }
+            }
+        "#;
+        let inv = extract_module_inventory("note", "crates/noble-pcc-core/src/note.rs", src)
+            .expect("extracts full spec");
+        let mut truncated_specs = BTreeMap::new();
+        truncated_specs.insert(
+            "lib::note::spec_stream".to_string(),
+            PinnedSpecFnEntry {
+                source: "crates/noble-pcc-core/src/note.rs".to_string(),
+                attributes: Vec::new(),
+                // Unbalanced / truncated legacy pin from old Python bug
+                definition: "pub open spec fn spec_stream(pos: int, end: int) -> int decreases (if end >= pos { end - pos }".to_string(),
+            },
+        );
+        let pins = ReviewedPinsFile {
+            schema: REVIEWED_PINS_SCHEMA.to_string(),
+            functions: BTreeMap::new(),
+            spec_fns: truncated_specs,
+            consts: BTreeMap::new(),
+        };
+        let (findings, legacy) =
+            cross_check_pins(&pins, &inv.functions, &inv.spec_fns, &inv.pub_consts, true)
+                .expect("cross check runs");
+        assert!(legacy.is_empty());
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.kind == RosterDriftKind::TokenStreamDrift
+                    && f.item == "lib::note::spec_stream"),
+            "strict_pin_tokens=true must fail closed on unparseable/truncated pin: {:?}",
+            findings
+        );
     }
 }

@@ -11,7 +11,6 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use noble_pcc_core::pvh_pt_audit::{
     audit_static_pvh_boot_image, ExecInterval, StaticPvhBootLayout, MAX_STATIC_PVH_EXEC_INTERVALS,
@@ -1112,9 +1111,25 @@ struct VerifyReleaseClaimsOpts {
     check_only: bool,
     live_replay: bool,
     out_admitted_composed_elf: Option<PathBuf>,
+    out_admitted_composed_json: Option<PathBuf>,
     noble_pcc: Option<PathBuf>,
     noble_lower: Option<PathBuf>,
     repo_root_override: Option<PathBuf>,
+}
+
+fn write_admitted_composed_json(path: &Path, report: &Value) -> Result<(), String> {
+    let rendered = serde_json::to_string_pretty(report).map_err(|e| {
+        format!(
+            "failed serializing --out-admitted-composed-json payload for {}: {e}",
+            path.display()
+        )
+    })?;
+    fs::write(path, format!("{rendered}\n")).map_err(|e| {
+        format!(
+            "failed writing --out-admitted-composed-json to {}: {e}",
+            path.display()
+        )
+    })
 }
 
 /// Execute `noble-ci-gates verify-release-claims`.
@@ -1123,6 +1138,7 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
         check_only: false,
         live_replay: false,
         out_admitted_composed_elf: None,
+        out_admitted_composed_json: None,
         noble_pcc: None,
         noble_lower: None,
         repo_root_override: None,
@@ -1139,10 +1155,17 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
                 opts.live_replay = true;
                 i += 1;
             }
-            "--olean-dir" | "--out-admitted-composed-json" => {
+            "--olean-dir" => {
                 let _ = args
                     .get(i + 1)
                     .ok_or_else(|| format!("{} requires a path", args[i]))?;
+                i += 2;
+            }
+            "--out-admitted-composed-json" => {
+                let val = args
+                    .get(i + 1)
+                    .ok_or_else(|| "--out-admitted-composed-json requires a path".to_string())?;
+                opts.out_admitted_composed_json = Some(PathBuf::from(val));
                 i += 2;
             }
             "--out-admitted-composed-elf" => {
@@ -1203,16 +1226,7 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
 
     let stage0 = verify_stage0_behavioral_identities(root, &nx_nvme, &p2b_gpu)?;
 
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "noble-release-claims-{}-{nonce}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&tmp_dir)
-        .map_err(|e| format!("failed creating temp dir {}: {e}", tmp_dir.display()))?;
+    let tmp_dir = crate::create_private_temp_dir("noble-release-claims")?;
 
     let ctx = ReleaseRunContext {
         root,
@@ -1226,8 +1240,8 @@ pub fn run_verify_release_claims_cli(repo_root: &Path, args: &[String]) -> Resul
     };
     let result = run_stages_1_and_2(&ctx);
 
-    let _ = fs::remove_dir_all(&tmp_dir);
-    result
+    let cleanup = crate::remove_dir_all_checked(&tmp_dir);
+    result.and(cleanup)
 }
 
 struct ReleaseRunContext<'a> {
@@ -1521,6 +1535,9 @@ fn run_stages_1_and_2(ctx: &ReleaseRunContext<'_>) -> Result<(), String> {
     let composed_entry = parse_stdout_json(&composed_entry_res, "composed root entry")?;
     assert_eq_bool("1G.entry.verified", composed_entry.get("verified").and_then(Value::as_bool), true)?;
     assert_eq_str("1G.entry.range_blake3", composed_entry.get("range_blake3").and_then(Value::as_str), COMPOSED_ROOT_ARTIFACT_BLAKE3)?;
+    if let Some(ref out_json_path) = ctx.opts.out_admitted_composed_json {
+        write_admitted_composed_json(out_json_path, &composed_static)?;
+    }
 
     // 1-bit tamper inside linked composed root
     let composed_tamper_path = tmp_dir.join("pure-noble-os-r5-hw-composed-tampered.elf");
@@ -2230,5 +2247,43 @@ mod tests {
         let mut bad = rec;
         bad.spec_id = "not-hex".to_string();
         assert!(compute_claim_id(&bad).is_err());
+    }
+
+    #[test]
+    fn out_admitted_composed_json_fails_closed_and_tempdir_is_private_0700() {
+        let tmp_dir = crate::create_private_temp_dir("verify-release-claims-test")
+            .expect("private temp dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = fs::metadata(&tmp_dir)
+                .expect("metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700, "temp dir must be private 0o700");
+        }
+
+        let sample = json!({
+            "passed": true,
+            "profile": "r5-hw-composed-authorized-nvme",
+            "status": "verified_static_unreplayed",
+            "admitted": false
+        });
+        let valid_out = tmp_dir.join("composed-report.json");
+        write_admitted_composed_json(&valid_out, &sample).expect("valid json write");
+        let parsed = read_json_file(&valid_out).expect("roundtrip json");
+        assert_eq!(parsed, sample);
+
+        // Missing parent directory MUST fail closed (never silently ignored).
+        let unwritable = tmp_dir.join("nonexistent-dir").join("composed-report.json");
+        let err = write_admitted_composed_json(&unwritable, &sample)
+            .expect_err("unwritable --out-admitted-composed-json must fail closed");
+        assert!(
+            err.contains("failed writing --out-admitted-composed-json"),
+            "unexpected error: {err}"
+        );
+
+        crate::remove_dir_all_checked(&tmp_dir).expect("cleanup temp dir");
     }
 }

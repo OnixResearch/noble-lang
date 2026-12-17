@@ -135,13 +135,14 @@ fi
 
 for f in "${rs_files[@]}"; do
     stripped="$(python3 "${SCRIPT_DIR}/verus-reviewed-properties.py" strip-comments --blank-strings "${f}")"
-    if grep -nE '(\bassume[[:space:]]*\(|\badmit[[:space:]]*\(|\bexternal_body\b|\bassume_specification\b|\bexternal_fn_specification\b|\bexternal_type_specification\b|verifier::external\b|verifier::axiom\b|\baxiom[[:space:]]+fn\b|\bunsafe\b|#!?\[[[:space:]]*allow\b)' <<<"${stripped}"; then
-        echo "ERROR [E_VERUS_FORBIDDEN_TOKEN]: forbidden Verus bypass / axiom / unsafe / #[allow] token found in ${f}" >&2
+    if grep -nE '(\bassume\b|\badmit\b|\bexternal_body\b|\bassume_specification\b|\bexternal_fn_specification\b|\bexternal_type_specification\b|\bexternal\b|verifier::axiom\b|\baxiom[[:space:]]+((proof|broadcast)[[:space:]]+)?fn\b|\bunsafe\b|\bmacro_rules\b|\binclude\b|#!?\[[[:space:]]*(allow|expect)\b)' <<<"${stripped}"; then
+        echo "ERROR [E_VERUS_FORBIDDEN_TOKEN]: forbidden Verus bypass / axiom / unsafe / macro_rules / include / #[allow] / #[expect] token found in ${f}" >&2
         exit 1
     fi
 done
 
-# Module-list parity check & `not(verus_keep_ghost)` structural audit.
+# Module-list parity check, recursive boolean `#[cfg(...)]` Verus-bypass audit,
+# and `#[path = "..."]` module-redirection ban.
 python3 - "${SCRIPT_DIR}" "${REPO_ROOT}" "${ALLOW_UNPINNED}" "${rs_files[@]}" <<'PY'
 import importlib.util
 import os
@@ -191,32 +192,184 @@ if os.path.isfile(elf_core_lib):
         )
         sys.exit(1)
 
-# 2. Forbid `not(verus_keep_ghost)` outside `#[cfg(test)]` / `#[cfg(all(test, not(verus_keep_ghost)))]`
-#    test modules and the `pub use noble_pcc_elf_core::{...};` re-export in noble-pcc-core/src/lib.rs.
-not_ghost_re = re.compile(r"\bnot\s*\(\s*verus_keep_ghost\s*\)")
+# 2. Exact recursive boolean `#[cfg(...)]` / `#[cfg_attr(...)]` / `cfg!(...)` Verus-bypass audit
+#    and `#[path = "..."]` module-redirection ban.
+_CFG_TOK_RE = re.compile(r"\s*(?:([(),=])|\"[^\"]*\"|([A-Za-z_][A-Za-z0-9_:]*))")
+
+
+def _tokenize_cfg(expr_str):
+    tokens = []
+    pos = 0
+    n = len(expr_str)
+    while pos < n:
+        if expr_str[pos].isspace():
+            pos += 1
+            continue
+        m = _CFG_TOK_RE.match(expr_str, pos)
+        if m is None:
+            return None
+        tok = m.group(1) or m.group(2) or m.group(0).strip()
+        tokens.append(tok)
+        pos = m.end()
+    return tokens
+
+
+def _parse_cfg_expr(tokens, idx):
+    if idx >= len(tokens):
+        return None, idx
+    name = tokens[idx]
+    if name in ("(", ")", ",", "="):
+        return None, idx
+    idx += 1
+    if idx < len(tokens) and tokens[idx] == "(":
+        idx += 1
+        args = []
+        while idx < len(tokens) and tokens[idx] != ")":
+            sub, idx = _parse_cfg_expr(tokens, idx)
+            if sub is None:
+                return None, idx
+            args.append(sub)
+            if idx < len(tokens) and tokens[idx] == ",":
+                idx += 1
+        if idx >= len(tokens) or tokens[idx] != ")":
+            return None, idx
+        idx += 1
+        if name == "not":
+            if len(args) != 1:
+                return None, idx
+            return ("not", args[0]), idx
+        if name in ("all", "any"):
+            return (name, args), idx
+        return ("atom", f"{name}(...)"), idx
+    if idx + 1 < len(tokens) and tokens[idx] == "=":
+        val = tokens[idx + 1]
+        idx += 2
+        return ("atom", f"{name}={val}"), idx
+    if name == "verus_keep_ghost":
+        return ("ghost",), idx
+    if name == "test":
+        return ("test",), idx
+    return ("atom", name), idx
+
+
+def _collect_atoms(node, atoms):
+    kind = node[0]
+    if kind == "atom":
+        atoms.add(node[1])
+    elif kind == "not":
+        _collect_atoms(node[1], atoms)
+    elif kind in ("all", "any"):
+        for ch in node[1]:
+            _collect_atoms(ch, atoms)
+
+
+def _eval_cfg(node, ghost, is_test, env):
+    kind = node[0]
+    if kind == "ghost":
+        return ghost
+    if kind == "test":
+        return is_test
+    if kind == "atom":
+        return env.get(node[1], False)
+    if kind == "not":
+        return not _eval_cfg(node[1], ghost, is_test, env)
+    if kind == "all":
+        return all(_eval_cfg(ch, ghost, is_test, env) for ch in node[1])
+    if kind == "any":
+        return any(_eval_cfg(ch, ghost, is_test, env) for ch in node[1])
+    return False
+
+
+def _cfg_predicate_bypasses_verus(pred_str):
+    if "verus_keep_ghost" not in pred_str:
+        return False
+    tokens = _tokenize_cfg(pred_str)
+    if not tokens:
+        return True
+    node, end_idx = _parse_cfg_expr(tokens, 0)
+    if node is None or end_idx != len(tokens):
+        return True  # fail closed on unparseable cfg mentioning verus_keep_ghost
+    atoms = set()
+    _collect_atoms(node, atoms)
+    if len(atoms) > 12:
+        return True
+    atom_list = sorted(atoms)
+    for mask in range(1 << len(atom_list)):
+        env = {name: bool((mask >> bit) & 1) for bit, name in enumerate(atom_list)}
+        if _eval_cfg(node, False, False, env) and not _eval_cfg(node, True, False, env):
+            return True
+    return False
+
+
 allowed_reexport_re = re.compile(
     r"#\[cfg\(\s*not\s*\(\s*verus_keep_ghost\s*\)\s*\)\]\s*pub\s+use\s+noble_pcc_elf_core::\{[^}]*\}\s*;",
     re.S,
 )
+allowed_path_mod_re = re.compile(
+    r'#\[cfg\(\s*verus_keep_ghost\s*\)\]\s*#\[path\s*=\s*"\.\./\.\./noble-pcc-elf-core/src/(\w+)\.rs"\]\s*pub\s+mod\s+\1\s*;',
+    re.S,
+)
+cfg_open_re = re.compile(r"#!?\[\s*(cfg_attr|cfg)\s*\(|\bcfg\s*!\s*\(")
+path_attr_re = re.compile(r"#!?\[\s*path\s*=|\bcfg_attr\s*\([^)]*,\s*path\s*=")
+
 for path in rs_files:
     norm_path = os.path.normpath(path)
     raw = open(norm_path, encoding="utf-8").read()
     # Blank out test modules first (covers `#[cfg(all(test, not(verus_keep_ghost)))] mod tests { ... }`)
-    _, stripped = vrp.strip_test_modules(raw)
-    # In noble-pcc-core/src/lib.rs only, also allow the single `pub use noble_pcc_elf_core::{...};` re-export.
+    src_no_test, stripped = vrp.strip_test_modules(raw)
+    # In noble-pcc-core/src/lib.rs only, allow the single `pub use noble_pcc_elf_core::{...};` re-export
+    # and the exact elf-core `#[cfg(verus_keep_ghost)] #[path = "../../noble-pcc-elf-core/src/<m>.rs"] pub mod <m>;` items.
     if norm_path == core_lib:
         stripped = allowed_reexport_re.sub(
             lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)),
             stripped,
         )
-    for m in not_ghost_re.finditer(stripped):
-        line_no = stripped.count("\n", 0, m.start()) + 1
+        src_no_test = allowed_path_mod_re.sub(
+            lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)),
+            src_no_test,
+        )
+        stripped = allowed_path_mod_re.sub(
+            lambda m: "".join("\n" if c == "\n" else " " for c in m.group(0)),
+            stripped,
+        )
+    for m in path_attr_re.finditer(src_no_test):
+        line_no = src_no_test.count("\n", 0, m.start()) + 1
         print(
-            f"ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: forbidden `not(verus_keep_ghost)` outside "
-            f"test module or noble_pcc_elf_core re-export at {norm_path}:{line_no}",
+            f"ERROR [E_VERUS_PATH_REDIRECT_FORBIDDEN]: forbidden `#[path = ...]` module redirection "
+            f"at {norm_path}:{line_no}",
             file=sys.stderr,
         )
         sys.exit(1)
+    for m in cfg_open_re.finditer(stripped):
+        open_paren = m.end() - 1
+        try:
+            close_paren = vrp._find_matching_delim(stripped, open_paren, "(", ")")
+        except Exception:
+            close_paren = len(stripped) - 1
+        inner = stripped[open_paren + 1 : close_paren]
+        if m.group(1) == "cfg_attr":
+            # Predicate is the first top-level comma-separated argument
+            depth = 0
+            pred_end = len(inner)
+            for idx, ch in enumerate(inner):
+                if ch in "([{":
+                    depth += 1
+                elif ch in ")]}":
+                    depth -= 1
+                elif ch == "," and depth == 0:
+                    pred_end = idx
+                    break
+            pred = inner[:pred_end]
+        else:
+            pred = inner
+        if _cfg_predicate_bypasses_verus(pred):
+            line_no = stripped.count("\n", 0, m.start()) + 1
+            print(
+                f"ERROR [E_VERUS_CFG_BYPASS_FORBIDDEN]: forbidden Verus-bypassing cfg predicate "
+                f"`{pred.strip()}` outside test module or noble_pcc_elf_core re-export at {norm_path}:{line_no}",
+                file=sys.stderr,
+            )
+            sys.exit(1)
 PY
 
 OUT_DIR="$(mktemp -d "${TMPDIR:-/tmp}/noble-verus-out.XXXXXX")"
@@ -269,8 +422,8 @@ if [[ "${ERROR_COUNT}" != "0" ]]; then
     exit 1
 fi
 
-if [[ "${VERIFIED_COUNT}" -lt 500 ]]; then
-    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 500)" >&2
+if [[ "${VERIFIED_COUNT}" -lt 949 ]]; then
+    echo "ERROR: Verus verified ${VERIFIED_COUNT} items (expected >= 949)" >&2
     exit 1
 fi
 
@@ -303,6 +456,12 @@ REQUIRED_FUNCS=(
     "lib::interval_math::interval_contained_in_canonical"
     "lib::interval_math::compute_unverified_exec_bytes"
     "lib::interval_math::check_monotonic_unverified_gate"
+    "lib::interval_math::lemma_canonical_pairwise_separated_pair"
+    "lib::interval_math::lemma_canonical_pairwise_separated"
+    "lib::interval_math::lemma_canonical_sum_bounded"
+    "lib::interval_math::lemma_sorted_lo_monotonic"
+    "lib::interval_math::lemma_canonical_interval_containment_equiv"
+    "lib::interval_math::lemma_unverified_monotonic"
     "lib::extent_math::is_valid_pow2_align"
     "lib::extent_math::checked_nonnegative_i64"
     "lib::extent_math::half_open_ranges_disjoint"
@@ -314,11 +473,22 @@ REQUIRED_FUNCS=(
     "lib::extent_math::check_three_region_call_geometry"
     "lib::extent_math::lemma_half_open_disjoint_iff"
     "lib::extent_math::lemma_u128_stride_mul_no_overflow"
+    "lib::extent_math::lemma_unbounded_constants_exact"
+    "lib::extent_math::lemma_standard_pow2_aligns_valid"
+    "lib::extent_math::lemma_loop_iter_exact_bound"
+    "lib::extent_math::lemma_monotone_acc_le_step"
+    "lib::extent_math::lemma_monotone_loop_acc_exact_bound"
+    "lib::extent_math::lemma_three_region_valid_implies_pointwise_safety"
     "lib::linear_ring::init_linear_ring"
     "lib::linear_ring::ring_in_flight"
     "lib::linear_ring::ring_try_produce"
     "lib::linear_ring::ring_try_consume"
     "lib::linear_ring::validate_ring_ownership"
+    "lib::linear_ring::lemma_owner_conservation"
+    "lib::linear_ring::lemma_mask_in_bounds"
+    "lib::linear_ring::lemma_wrapping_in_flight_produce"
+    "lib::linear_ring::lemma_wrapping_in_flight_consume"
+    "lib::linear_ring::lemma_full_cycle_preserves_conservation"
     "lib::cap_arena::attenuate_rights"
     "lib::cap_arena::validate_arena_table_disjoint"
     "lib::cap_arena::transfer_arena_ownership"
@@ -329,20 +499,38 @@ REQUIRED_FUNCS=(
     "lib::cap_arena::validate_scheme_registry"
     "lib::cap_arena::lookup_scheme_provider"
     "lib::cap_arena::validate_cap_and_scheme_consistency"
+    "lib::cap_arena::lemma_cap_right_constants_exact"
+    "lib::cap_arena::lemma_attenuate_rights_monotone"
+    "lib::cap_arena::lemma_delegate_rights_subset"
+    "lib::cap_arena::lemma_valid_arena_table_unique_owner"
+    "lib::cap_arena::lemma_transfer_preserves_arena_count"
     "lib::ca_fs::blocks_for_bytes"
     "lib::ca_fs::validate_superblock"
     "lib::ca_fs::validate_cafs_extents"
     "lib::ca_fs::plan_append_extent"
+    "lib::ca_fs::lemma_append_disjoint_from_committed"
     "lib::mesh_proto::mesh_op_from_u8"
     "lib::mesh_proto::mesh_op_to_u8"
     "lib::mesh_proto::encode_mesh_header"
     "lib::mesh_proto::decode_mesh_header"
     "lib::mesh_proto::delegate_mesh_capability"
     "lib::mesh_proto::check_mesh_delegation_attenuated"
+    "lib::mesh_proto::lemma_mesh_op_roundtrip"
+    "lib::mesh_proto::lemma_mesh_header_roundtrip"
+    "lib::mesh_proto::lemma_mesh_decode_canonical"
+    "lib::mesh_proto::lemma_mesh_delegate_attenuates"
+    "lib::mesh_proto::lemma_mesh_delegate_chain_subset"
     "lib::sip_loader::validate_sip_contract"
     "lib::sip_loader::validate_sip_admission"
     "lib::sip_loader::check_hotswap_subsumption"
     "lib::sip_loader::transition_migration_state"
+    "lib::sip_loader::lemma_sip_arena_flags_exact"
+    "lib::sip_loader::lemma_admitted_arenas_extend_valid_table"
+    "lib::sip_loader::lemma_hotswap_subsumption_reflexive"
+    "lib::sip_loader::lemma_hotswap_subsumption_transitive"
+    "lib::sip_loader::lemma_no_skip_freeze"
+    "lib::sip_loader::lemma_post_transfer_step_closed"
+    "lib::sip_loader::lemma_no_split_brain_after_transfer"
     "lib::pvh_pt_audit::audit_r5_boot_image"
     "lib::pvh_pt_audit::audit_r5_embedded_page_tables"
     "lib::pvh_pt_audit::collect_and_validate_pt_loads"
@@ -397,6 +585,7 @@ REQUIRED_FUNCS=(
     "lib::admission_core::lemma_required_props_monotone"
     "lib::admission_core::lemma_release_rejects_bounded_domain"
     "lib::admission_core::lemma_nested_leakage_monotone_transitive"
+    "lib::admission_core::lemma_witness_leakage_coherent_full_implies_basic"
     "lib::linked_window_core::validate_callee_placement_window"
     "lib::linked_window_core::check_composed_stack_budget"
     "lib::linked_window_core::check_inclusive_step_sum"
@@ -406,6 +595,14 @@ REQUIRED_FUNCS=(
     "lib::npkg_header_core::validate_npkg_file_sections_disjoint"
     "lib::npkg_header_core::lemma_npkg_header_geometry_contained"
     "lib::npkg_header_core::lemma_npkg_v2_slice_entry_contained"
+    "lib::wx_hotswap_core::WxPageSlot::base_vaddr"
+    "lib::wx_hotswap_core::WxPageSlot::num_pages"
+    "lib::wx_hotswap_core::WxPageSlot::code_len"
+    "lib::wx_hotswap_core::WxPageSlot::generation"
+    "lib::wx_hotswap_core::WxPageSlot::perm"
+    "lib::wx_hotswap_core::WxPageSlot::admission_verified"
+    "lib::wx_hotswap_core::WxPageSlot::bytes_hash_matched"
+    "lib::wx_hotswap_core::WxPageSlot::tlb_flushed"
     "lib::wx_hotswap_core::wx_begin_stage"
     "lib::wx_hotswap_core::wx_seal_rx_after_verify"
     "lib::wx_hotswap_core::wx_mark_tlb_flushed"
@@ -475,6 +672,14 @@ REQUIRED_FUNCS=(
     "lib::store_link_core::lemma_base_slot_addr_in_region"
     "lib::store_link_core::lemma_hotswap_subsumption_reflexive"
     "lib::store_link_core::lemma_hotswap_subsumption_transitive"
+    "lib::text_early_cutoff::Blake3HasherNoStd::default"
+    "lib::text_early_cutoff::Blake3HasherNoStd::new"
+    "lib::text_early_cutoff::Blake3HasherNoStd::update"
+    "lib::text_early_cutoff::Blake3HasherNoStd::finalize"
+    "lib::text_early_cutoff::TextManifestDigestV1::compute"
+    "lib::text_early_cutoff::TextManifestDigestV1::from_text_and_manifest_digest"
+    "lib::text_early_cutoff::TextManifestDigestV1::from_digests"
+    "lib::text_early_cutoff::TextManifestDigestV1::verify_integrity"
     "lib::text_early_cutoff::blake3_hash_nostd"
     "lib::text_early_cutoff::compute_text_manifest_digest"
     "lib::text_early_cutoff::text_manifest_digest_from_text_and_manifest_digest"
@@ -493,8 +698,11 @@ REQUIRED_FUNCS=(
     "lib::egress_core::classify_sensitive_normalized_path"
     "lib::egress_core::is_sensitive_normalized_path"
     "lib::egress_core::has_url_authority_at_sign"
+    "lib::egress_core::invisible_utf8_confusable_len_at"
+    "lib::egress_core::strip_invisible_utf8_confusables"
     "lib::egress_core::lemma_normalized_has_no_dot_segments"
     "lib::egress_core::lemma_url_authority_at_sign_catches_userinfo"
+    "lib::egress_core::lemma_strip_invisible_utf8_skips_soft_hyphen"
     "lib::dossier_gate_core::check_mutation_kill_gate"
     "lib::dossier_gate_core::check_upper_bound_grade_subsumption"
     "lib::dossier_gate_core::check_float_mode_subsumption"
@@ -599,8 +807,54 @@ fi
 SPEC_COUNT="$(jq -r '.reviewed_spec_fns' "${REVIEWED_JSON}")"
 CONST_COUNT="$(jq -r '.reviewed_consts' "${REVIEWED_JSON}")"
 
-if [[ "${ALLOW_UNPINNED}" -eq 1 ]]; then
-    echo "PASS [UNPINNED-DIAGNOSTIC]: Verus verified ${VERIFIED_COUNT} items (0 errors), all ${#REQUIRED_FUNCS[@]} named obligations, and ${#REQUIRED_FUNCS[@]} reviewed-property pins + ${SPEC_COUNT} spec_fns + ${CONST_COUNT} consts (UNPINNED — NOT RELEASE ELIGIBLE)."
+# Strict `syn` + `proc_macro2` AST-based Verus hygiene, module-parity, and pin gate.
+AST_AUDIT_JSON="${OUT_DIR}/verus-ast-audit.json"
+set +e
+if [[ -n "${NOBLE_CI_GATES_BIN:-}" && -x "${NOBLE_CI_GATES_BIN}" ]]; then
+    "${NOBLE_CI_GATES_BIN}" verus-ast-audit \
+        --repo-root "${REPO_ROOT}" \
+        --pins "${REVIEWED_PINS}" \
+        --strict-pin-tokens > "${AST_AUDIT_JSON}"
+    AST_EXIT=$?
+elif command -v cargo >/dev/null 2>&1; then
+    cargo run --quiet --offline --manifest-path "${REPO_ROOT}/Cargo.toml" -p noble-ci-gates -- \
+        verus-ast-audit \
+        --repo-root "${REPO_ROOT}" \
+        --pins "${REVIEWED_PINS}" \
+        --strict-pin-tokens > "${AST_AUDIT_JSON}"
+    AST_EXIT=$?
+elif [[ -x "${REPO_ROOT}/target/release/noble-ci-gates" ]]; then
+    "${REPO_ROOT}/target/release/noble-ci-gates" verus-ast-audit \
+        --repo-root "${REPO_ROOT}" \
+        --pins "${REVIEWED_PINS}" \
+        --strict-pin-tokens > "${AST_AUDIT_JSON}"
+    AST_EXIT=$?
+elif [[ -x "${REPO_ROOT}/target/debug/noble-ci-gates" ]]; then
+    "${REPO_ROOT}/target/debug/noble-ci-gates" verus-ast-audit \
+        --repo-root "${REPO_ROOT}" \
+        --pins "${REVIEWED_PINS}" \
+        --strict-pin-tokens > "${AST_AUDIT_JSON}"
+    AST_EXIT=$?
 else
-    echo "PASS [PINNED-CLOSURE]: Verus verified ${VERIFIED_COUNT} items (0 errors), ${#PINNED_CLOSURE_SHA256[@]} pinned closure artifacts, all ${#REQUIRED_FUNCS[@]} named production obligations, and ${#REQUIRED_FUNCS[@]} independent reviewed-property pins + ${SPEC_COUNT} spec_fns + ${CONST_COUNT} consts."
+    echo "ERROR [E_VERUS_AST_AUDIT_MISSING]: neither NOBLE_CI_GATES_BIN nor cargo nor target/*/noble-ci-gates is available" >&2
+    exit 1
+fi
+set -e
+if [[ ${AST_EXIT} -ne 0 ]]; then
+    cat "${AST_AUDIT_JSON}" >&2
+    echo "ERROR [E_VERUS_AST_AUDIT_FAILED]: noble-ci-gates verus-ast-audit (strict mode) exited ${AST_EXIT}" >&2
+    exit 1
+fi
+AST_STATUS="$(jq -r '.status' "${AST_AUDIT_JSON}")"
+AST_TRUNCATED="$(jq -r '.legacy_python_truncated_pins | length' "${AST_AUDIT_JSON}")"
+if [[ "${AST_STATUS}" != "pass" || "${AST_TRUNCATED}" != "0" ]]; then
+    cat "${AST_AUDIT_JSON}" >&2
+    echo "ERROR [E_VERUS_AST_AUDIT_FAILED]: verus-ast-audit status=${AST_STATUS}, legacy_python_truncated_pins=${AST_TRUNCATED}" >&2
+    exit 1
+fi
+
+if [[ "${ALLOW_UNPINNED}" -eq 1 ]]; then
+    echo "PASS [UNPINNED-DIAGNOSTIC]: Verus verified ${VERIFIED_COUNT} items (0 errors), all ${#REQUIRED_FUNCS[@]} named obligations, ${#REQUIRED_FUNCS[@]} reviewed-property pins + ${SPEC_COUNT} spec_fns + ${CONST_COUNT} consts, and strict verus-ast-audit (0 truncated pins) (UNPINNED — NOT RELEASE ELIGIBLE)."
+else
+    echo "PASS [PINNED-CLOSURE]: Verus verified ${VERIFIED_COUNT} items (0 errors), ${#PINNED_CLOSURE_SHA256[@]} pinned closure artifacts, all ${#REQUIRED_FUNCS[@]} named production obligations, ${#REQUIRED_FUNCS[@]} independent reviewed-property pins + ${SPEC_COUNT} spec_fns + ${CONST_COUNT} consts, and strict verus-ast-audit (0 truncated pins)."
 fi

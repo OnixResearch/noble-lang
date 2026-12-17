@@ -2304,6 +2304,83 @@ mod tests {
         assert!(!has_url_authority_at_sign(b"https://example.com/user@host"));
         assert!(!has_url_authority_at_sign(b"https://example.com/?email=alice@example.com"));
         assert!(!has_url_authority_at_sign(b"alice@example.com"));
+
+        // [R2-P2-4] Trailing-slash-optional directory rules, /proc/<pid>/task/<tid>/,
+        // backslash & tab/control URL credentials, and U+00AD / invisible confusables.
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/root"),
+            Some(SensitivePathRule::RootDir)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"ls /.ssh"),
+            Some(SensitivePathRule::SshDir)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/.aws"),
+            Some(SensitivePathRule::AwsDir)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/.gnupg"),
+            Some(SensitivePathRule::GnupgDir)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/home"),
+            Some(SensitivePathRule::HomeDir)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/users"),
+            Some(SensitivePathRule::UsersDir)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/var/run/secrets"),
+            Some(SensitivePathRule::VarRunSecrets)
+        );
+        assert!(!is_sensitive_normalized_path(b"/rootkit"));
+        assert!(!is_sensitive_normalized_path(b"/homepage"));
+        assert!(!is_sensitive_normalized_path(b"/userspace"));
+
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/proc/42/task/43/environ"),
+            Some(SensitivePathRule::ProcPidEnviron)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/proc/self/task/1/cmdline"),
+            Some(SensitivePathRule::ProcPidCmdline)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/proc/1/task/99/maps"),
+            Some(SensitivePathRule::ProcPidMaps)
+        );
+        assert_eq!(
+            classify_sensitive_normalized_path(b"/proc/thread-self/task/7/mem"),
+            Some(SensitivePathRule::ProcPidMem)
+        );
+        assert!(!is_sensitive_normalized_path(b"/proc/42/task/43/environment"));
+
+        assert!(has_url_authority_at_sign(b"https:\\\\user:pass@host/path"));
+        assert!(has_url_authority_at_sign(b"https:\\/user:pass@host"));
+        assert!(has_url_authority_at_sign(b"https:/\\user:pass@host"));
+        assert!(has_url_authority_at_sign(b"https://user\t:pass@host/api"));
+        assert!(has_url_authority_at_sign(b"https://user\r\n:pass@host/api"));
+        assert!(has_url_authority_at_sign(b"https://user\x01:pass@host/api"));
+        assert!(!has_url_authority_at_sign(b"https://example.com\\user@host"));
+
+        use crate::egress_core::{
+            invisible_utf8_confusable_len_at, strip_invisible_utf8_confusables,
+        };
+        let shy_path = "/etc/sh\u{00AD}adow";
+        assert_eq!(invisible_utf8_confusable_len_at(shy_path.as_bytes(), 7), 2);
+        let mut clean_buf = [0u8; 128];
+        let clean_len = strip_invisible_utf8_confusables(shy_path.as_bytes(), &mut clean_buf)
+            .expect("strip soft hyphen");
+        assert_eq!(&clean_buf[..clean_len], b"/etc/shadow");
+        assert!(is_sensitive_normalized_path(&clean_buf[..clean_len]));
+
+        let invis_url = "https://us\u{200B}er\u{202E}\u{2060}\u{FEFF}:pass@host";
+        let url_len = strip_invisible_utf8_confusables(invis_url.as_bytes(), &mut clean_buf)
+            .expect("strip invisible confusables");
+        assert_eq!(&clean_buf[..url_len], b"https://user:pass@host");
+        assert!(has_url_authority_at_sign(&clean_buf[..url_len]));
     }
 
     #[test]

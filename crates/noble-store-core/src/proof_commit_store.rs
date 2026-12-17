@@ -5,9 +5,11 @@
 //!
 //! Structural Guarantees:
 //! - **Unrepresentable broken commits**: [`ProofCommitStore::publish_commit`] runs
-//!   [`noble_verify_core::proof_commit::verify_proof_commit_derivation`] BEFORE any
-//!   `tree_id`, `drv_id`, or `leanexport` chunk enters store state. Any broken / `sorry` /
-//!   failing-kernel / 2-of-3-kernel / non-offline / TCB-tainted / tampered commit is
+//!   [`noble_verify_core::proof_commit::verify_proof_commit_derivation_pinned`] (backed by
+//!   Verus-verified `noble_pcc_elf_core::admission_core::validate_proof_commit_offline_gate`)
+//!   against explicit non-zero [`PinnedKernelBinaries`] BEFORE any `tree_id`, `drv_id`, or
+//!   `leanexport` chunk enters store state. Any broken / `sorry` / failing-kernel /
+//!   2-of-3-kernel / unpinned-kernel / non-offline / TCB-tainted / tampered commit is
 //!   rejected fail-closed with [`ProofCommitStoreError::UnrepresentableBrokenCommit`].
 //! - **Exact `drv_id`-linked `leanexport` chunk deduplication**:
 //!   [`split_newline_aligned_leanexport_chunks`] splits `leanexport` NDJSON blobs on
@@ -28,9 +30,9 @@ use alloc::{
 use core::fmt;
 
 use noble_verify_core::{
-    evaluate_floating_npkg_cutoff, verify_proof_commit_derivation, CutoffChangeReason,
-    FloatingNpkgEarlyCutoff, ProofCommitDerivationV1, ProofCommitVerdict, TextEarlyCutoffError,
-    TextManifestDigestV1,
+    evaluate_floating_npkg_cutoff, verify_proof_commit_derivation_pinned, CutoffChangeReason,
+    FloatingNpkgEarlyCutoff, PinnedKernelBinaries, ProofCommitDerivationV1, ProofCommitVerdict,
+    TextEarlyCutoffError, TextManifestDigestV1,
 };
 use serde::{Deserialize, Serialize};
 
@@ -492,8 +494,9 @@ impl PublishedProofCommit {
 /// 2. Content-addressed newline-aligned `leanexport` chunk deduplication with full `drv_id`
 ///    provenance tracking and verified byte reconstruction.
 /// 3. Floating `.npkg` `.text` + `noble-pinned-spec-manifest/v2` early-cutoff tracking.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ProofCommitStore {
+    pinned_kernels: PinnedKernelBinaries,
     published_by_tree_id: BTreeMap<String, PublishedProofCommit>,
     tree_id_by_drv_id: BTreeMap<String, String>,
     chunks_by_digest: BTreeMap<String, DedupChunkEntry>,
@@ -501,10 +504,24 @@ pub struct ProofCommitStore {
 }
 
 impl ProofCommitStore {
-    /// Construct an empty fail-closed [`ProofCommitStore`].
+    /// Construct an empty fail-closed [`ProofCommitStore`] bound to explicit non-zero
+    /// kernel binary pins (`PinnedKernelBinaries`) verified through the Verus-verified
+    /// `noble_pcc_elf_core::admission_core::validate_proof_commit_offline_gate`.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub fn new(pinned_kernels: PinnedKernelBinaries) -> Self {
+        Self {
+            pinned_kernels,
+            published_by_tree_id: BTreeMap::new(),
+            tree_id_by_drv_id: BTreeMap::new(),
+            chunks_by_digest: BTreeMap::new(),
+            floating_tip: None,
+        }
+    }
+
+    /// Return the pinned Lean 4.35 independent kernel binary digests enforced by this store.
+    #[must_use]
+    pub fn pinned_kernels(&self) -> &PinnedKernelBinaries {
+        &self.pinned_kernels
     }
 
     /// Publish a verified `mantle.vcs.proof-commit.v1` derivation and its `leanexport` bytes
@@ -647,12 +664,11 @@ impl ProofCommitStore {
         leanexport_bytes: &[u8],
         chunk_target_bytes: usize,
     ) -> Result<PreparedProofCommit, ProofCommitStoreError> {
-        let verdict = verify_proof_commit_derivation(derivation).map_err(|err| {
-            ProofCommitStoreError::UnrepresentableBrokenCommit {
+        let verdict = verify_proof_commit_derivation_pinned(derivation, &self.pinned_kernels)
+            .map_err(|err| ProofCommitStoreError::UnrepresentableBrokenCommit {
                 code: err.code,
                 detail: err.message,
-            }
-        })?;
+            })?;
 
         let actual_export_hex = Blake3Hex32::of_bytes(leanexport_bytes).to_hex();
         if actual_export_hex != verdict.leanexport_blake3() {
@@ -871,11 +887,11 @@ mod tests {
 
     use noble_verify_core::{
         CutoffChangeReason, FloatingNpkgEarlyCutoff, KernelReplayReceipt, KernelReplayStatus,
-        OfflineKernelName, PackageLmsAuthDigest, ProofCommitBuildInputs, ProofCommitDerivationV1,
-        TextManifestDigestV1, TripleKernelBundle, UntrustedAutomationKind,
-        UntrustedAutomationProvenance, E_PROOF_COMMIT_KERNEL_FAILED,
-        E_PROOF_COMMIT_MISSING_KERNEL, E_PROOF_COMMIT_NON_OFFLINE_SANDBOX,
-        E_PROOF_COMMIT_SORRY_FORBIDDEN,
+        OfflineKernelName, PackageLmsAuthDigest, PinnedKernelBinaries, ProofCommitBuildInputs,
+        ProofCommitDerivationV1, TextManifestDigestV1, TripleKernelBundle,
+        UntrustedAutomationKind, UntrustedAutomationProvenance, E_PROOF_COMMIT_KERNEL_FAILED,
+        E_PROOF_COMMIT_KERNEL_PIN_MISMATCH, E_PROOF_COMMIT_MISSING_KERNEL,
+        E_PROOF_COMMIT_NON_OFFLINE_SANDBOX, E_PROOF_COMMIT_SORRY_FORBIDDEN,
     };
 
     use crate::core::Blake3Hex32;
@@ -891,6 +907,14 @@ mod tests {
             s.push_str(&format!("{byte:02x}"));
         }
         s
+    }
+
+    fn test_pinned_kernels() -> PinnedKernelBinaries {
+        PinnedKernelBinaries {
+            nanoda_bin_blake3: hex64(0x61),
+            con_ron_blake3: hex64(0x62),
+            leanchecker_paranoid_blake3: hex64(0x63),
+        }
     }
 
     fn build_clean_commit_with_tree(
@@ -963,10 +987,11 @@ mod tests {
         let export = b"{\"decl\":\"Nat.add_comm\"}\n{\"decl\":\"Noble.refine_ok\"}\n";
         let drv = build_clean_commit(hex64(0x01), 0x11, 0x21, 0x91, export);
 
-        let mut store = ProofCommitStore::new();
+        let mut store = ProofCommitStore::new(test_pinned_kernels());
         let published = store
             .publish_commit(&drv, export, 64)
             .expect("clean triple-kernel publication");
+        assert!(published.verdict().kernel_binaries_pinned());
         assert_eq!(published.tree_id(), drv.verified_tree_id);
         assert_eq!(published.drv_id(), drv.derivation_id);
         assert_eq!(published.verdict().verified_kernels(), OfflineKernelName::ALL);
@@ -988,7 +1013,7 @@ mod tests {
     fn fail_closed_rejects_broken_sorry_and_two_of_three_before_tree_id_publication() {
         let export = b"{\"decl\":\"Noble.broken\"}\n";
         let valid = build_clean_commit(hex64(0x01), 0x12, 0x22, 0x92, export);
-        let mut store = ProofCommitStore::new();
+        let mut store = ProofCommitStore::new(test_pinned_kernels());
 
         // 1. sorry_count > 0 rejected BEFORE tree_id publication
         let mut sorry_drv = valid.clone();
@@ -1053,6 +1078,25 @@ mod tests {
         ));
         assert_eq!(store.published_commit_count(), 0);
         assert_eq!(store.unique_chunk_count(), 0);
+
+        // 5. Unpinned / mismatched kernel binary digest rejected fail-closed via Verus gate
+        let mut wrong_pin_store = ProofCommitStore::new(PinnedKernelBinaries {
+            nanoda_bin_blake3: hex64(0xfe),
+            con_ron_blake3: hex64(0x62),
+            leanchecker_paranoid_blake3: hex64(0x63),
+        });
+        let err = wrong_pin_store
+            .publish_commit(&valid, export, 64)
+            .expect_err("mismatched kernel binary pin must fail closed");
+        assert!(matches!(
+            err,
+            ProofCommitStoreError::UnrepresentableBrokenCommit {
+                code: E_PROOF_COMMIT_KERNEL_PIN_MISMATCH,
+                ..
+            }
+        ));
+        assert_eq!(wrong_pin_store.published_commit_count(), 0);
+        assert_eq!(wrong_pin_store.unique_chunk_count(), 0);
     }
 
     #[test]
@@ -1079,7 +1123,7 @@ mod tests {
         );
 
         let chunk_target = 160usize;
-        let mut store = ProofCommitStore::new();
+        let mut store = ProofCommitStore::new(test_pinned_kernels());
 
         let (a_chunks_total, first_chunk_digest, a_last_chunk_digest) = {
             let pub_a = store
@@ -1197,7 +1241,7 @@ mod tests {
             export_v1,
         );
 
-        let mut store = ProofCommitStore::new();
+        let mut store = ProofCommitStore::new(test_pinned_kernels());
         let (_, init_cutoff) = store
             .publish_commit_with_floating_npkg(
                 &drv_v1,
