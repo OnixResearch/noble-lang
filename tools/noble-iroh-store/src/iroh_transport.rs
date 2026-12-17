@@ -42,6 +42,7 @@ pub const WORLD_STORE_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_TRACKED_STREAM_PEERS: usize = 512;
 const MAX_REQUEST_BYTES: usize = 64 * 1024;
 const MAX_INDEX_RESPONSE_BYTES: usize = 512 * 1024;
+const READ_CHUNK_BYTES: usize = 16 * 1024;
 const RESP_STATUS_OK: u8 = 0x00;
 const RESP_STATUS_ERR: u8 = 0x01;
 
@@ -285,6 +286,38 @@ pub(crate) async fn write_frame(
     Ok(())
 }
 
+/// Incrementally read exactly `len` bytes in bounded chunks (`<= READ_CHUNK_BYTES`)
+/// so a hostile peer advertising a large length prefix cannot force upfront `vec![0u8; len]`
+/// memory allocation before delivering actual bytes.
+pub(crate) async fn read_exact_chunked(
+    recv: &mut iroh::endpoint::RecvStream,
+    len: usize,
+) -> Result<Vec<u8>, CoreError> {
+    let mut out = Vec::with_capacity(len.min(READ_CHUNK_BYTES));
+    let mut chunk = [0u8; READ_CHUNK_BYTES];
+    let mut remaining = len;
+    while remaining > 0 {
+        let to_read = remaining.min(READ_CHUNK_BYTES);
+        let maybe_n = recv
+            .read(&mut chunk[..to_read])
+            .await
+            .map_err(|e| CoreError::Transport(format!("QUIC chunked read failed: {e}")))?;
+        match maybe_n {
+            Some(0) | None => {
+                return Err(CoreError::Transport(format!(
+                    "QUIC stream truncated after {} of {len} advertised bytes",
+                    out.len()
+                )));
+            }
+            Some(n) => {
+                out.extend_from_slice(&chunk[..n]);
+                remaining = remaining.saturating_sub(n);
+            }
+        }
+    }
+    Ok(out)
+}
+
 pub(crate) async fn read_bounded_payload(
     recv: &mut iroh::endpoint::RecvStream,
     max_bytes: usize,
@@ -301,10 +334,7 @@ pub(crate) async fn read_bounded_payload(
             max: max_bytes,
         });
     }
-    let mut buf = vec![0u8; len];
-    recv.read_exact(&mut buf)
-        .await
-        .map_err(|e| CoreError::Transport(format!("QUIC read body failed: {e}")))?;
+    let buf = read_exact_chunked(recv, len).await?;
     Ok((status, buf))
 }
 
@@ -334,10 +364,7 @@ where
     if req_len > MAX_REQUEST_BYTES {
         return write_err_frame(send, b"request too large").await;
     }
-    let mut req_buf = vec![0u8; req_len];
-    recv.read_exact(&mut req_buf)
-        .await
-        .map_err(|e| CoreError::Transport(format!("read req body failed: {e}")))?;
+    let req_buf = read_exact_chunked(recv, req_len).await?;
     if let Err(e) = reject_duplicate_json_keys(&req_buf) {
         return write_err_frame(send, e.to_string().as_bytes()).await;
     }
@@ -451,10 +478,7 @@ async fn handle_bi_stream(
     if req_len > MAX_REQUEST_BYTES {
         return write_err_frame(send, b"request too large").await;
     }
-    let mut req_buf = vec![0u8; req_len];
-    recv.read_exact(&mut req_buf)
-        .await
-        .map_err(|e| CoreError::Transport(format!("read req body failed: {e}")))?;
+    let req_buf = read_exact_chunked(recv, req_len).await?;
     if let Err(e) = reject_duplicate_json_keys(&req_buf) {
         return write_err_frame(send, e.to_string().as_bytes()).await;
     }
@@ -531,6 +555,7 @@ pub struct IrohRemoteClient {
     endpoint: Endpoint,
     peers: RwLock<Vec<EndpointAddr>>,
     handle: Handle,
+    rpc_timeout: Duration,
 }
 
 impl IrohRemoteClient {
@@ -544,7 +569,14 @@ impl IrohRemoteClient {
             endpoint,
             peers: RwLock::new(initial_peers),
             handle: Handle::current(),
+            rpc_timeout: WORLD_STORE_STREAM_TIMEOUT,
         })
+    }
+
+    /// Override per-peer RPC timeout (bounded to at least 1 ms).
+    pub fn with_rpc_timeout(mut self, timeout: Duration) -> Self {
+        self.rpc_timeout = timeout.max(Duration::from_millis(1));
+        self
     }
 
     /// Add another remote peer address to query during sync.
@@ -642,7 +674,18 @@ impl DocIndexPort for IrohRemoteClient {
                     if combined.len() >= max_entries {
                         break;
                     }
-                    let raw = self.rpc_peer(addr, &req, MAX_INDEX_RESPONSE_BYTES).await?;
+                    let peer_id = addr.id;
+                    let raw = tokio::time::timeout(
+                        self.rpc_timeout,
+                        self.rpc_peer(addr, &req, MAX_INDEX_RESPONSE_BYTES),
+                    )
+                    .await
+                    .map_err(|_| {
+                        CoreError::Transport(format!(
+                            "peer {peer_id} timed out listing impls for ABI {}",
+                            abi_id.to_hex()
+                        ))
+                    })??;
                     reject_duplicate_json_keys(&raw)?;
                     let resp: WireIndexResponse = serde_json::from_slice(&raw)
                         .map_err(|e| CoreError::MalformedJson(format!("index response: {e}")))?;
@@ -687,7 +730,7 @@ impl BlobStorePort for IrohRemoteClient {
                 for addr in peers {
                     let peer_id = addr.id;
                     match tokio::time::timeout(
-                        WORLD_STORE_STREAM_TIMEOUT,
+                        self.rpc_timeout,
                         self.rpc_peer(addr, &req, capped),
                     )
                     .await
@@ -1109,5 +1152,82 @@ mod tests {
         client_ep.close().await;
         peer_task.abort();
         peer.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn list_impls_enforces_rpc_timeout_and_chunked_read_rejects_inflated_len() {
+        // 1. Stalled peer: accept bi-stream and never reply -> list_impls_for_abi MUST time out.
+        let stalled_ep = Endpoint::builder(presets::Minimal)
+            .alpns(vec![NOBLE_WORLD_STORE_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let stalled_addr = stalled_ep.addr();
+        let stalled_ep_task = stalled_ep.clone();
+        let stalled_task = tokio::spawn(async move {
+            if let Some(incoming) = stalled_ep_task.accept().await {
+                if let Ok(conn) = incoming.await {
+                    if let Ok((_send, _recv)) = conn.accept_bi().await {
+                        tokio::time::sleep(Duration::from_secs(30)).await;
+                    }
+                }
+            }
+        });
+
+        let client = IrohRemoteClient::bind_loopback(vec![stalled_addr])
+            .await
+            .unwrap()
+            .with_rpc_timeout(Duration::from_millis(150));
+        let abi_id = AbiId::from_digest(Blake3Hex32::from_bytes([0x55; 32]));
+        let err = client
+            .list_impls_for_abi(&abi_id, 16)
+            .expect_err("stalled peer MUST trigger explicit RPC timeout in list_impls_for_abi");
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        client.close().await;
+        stalled_task.abort();
+        stalled_ep.close().await;
+
+        // 2. Inflated length prefix with immediate EOF -> chunked reader rejects fail-closed.
+        let rogue_ep = Endpoint::builder(presets::Minimal)
+            .alpns(vec![NOBLE_WORLD_STORE_ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let rogue_addr = rogue_ep.addr();
+        let rogue_ep_task = rogue_ep.clone();
+        let rogue_task = tokio::spawn(async move {
+            if let Some(incoming) = rogue_ep_task.accept().await {
+                if let Ok(conn) = incoming.await {
+                    if let Ok((mut send, mut recv)) = conn.accept_bi().await {
+                        let _ = recv.read_to_end(MAX_REQUEST_BYTES).await;
+                        // Advertise MAX_INDEX_RESPONSE_BYTES (512 KiB) but send only 4 bytes and finish!
+                        let fake_len = u32::try_from(MAX_INDEX_RESPONSE_BYTES).unwrap();
+                        let _ = send.write_all(&[RESP_STATUS_OK]).await;
+                        let _ = send.write_all(&fake_len.to_be_bytes()).await;
+                        let _ = send.write_all(b"tiny").await;
+                        let _ = send.finish();
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                    }
+                }
+            }
+        });
+
+        let client2 = IrohRemoteClient::bind_loopback(vec![rogue_addr])
+            .await
+            .unwrap()
+            .with_rpc_timeout(Duration::from_secs(2));
+        let trunc_err = client2
+            .list_impls_for_abi(&abi_id, 16)
+            .expect_err("inflated length prefix with truncated body MUST fail closed");
+        assert!(
+            trunc_err.to_string().contains("truncated"),
+            "expected truncated chunked read error, got: {trunc_err}"
+        );
+        client2.close().await;
+        rogue_task.abort();
+        rogue_ep.close().await;
     }
 }

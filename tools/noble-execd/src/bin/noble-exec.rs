@@ -8,6 +8,7 @@
 //! fail-closed on any denial, tamper, or untrusted socket/path).
 
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::io::AsRawFd as _;
 use std::os::unix::process::CommandExt as _;
 
 const EXIT_DENIED: i32 = 126;
@@ -19,10 +20,16 @@ struct ExecInvocation {
     forwarded_args: Vec<std::ffi::OsString>,
 }
 
+#[derive(Debug)]
 struct ValidatedSocket {
     canonical_path: std::path::PathBuf,
     canonical_dir: std::path::PathBuf,
     owner_uid: u32,
+}
+
+struct VerifiedExecFile {
+    file: std::fs::File,
+    canonical_path: std::path::PathBuf,
 }
 
 fn resolve_default_socket() -> std::path::PathBuf {
@@ -115,41 +122,53 @@ fn validate_trusted_dir(
     label: &str,
 ) -> Result<std::path::PathBuf, noble_execd::error::Failure> {
     reject_relative_or_traversal(dir, label, noble_execd::error::E_CACHE_PERMS)?;
-    let meta = std::fs::symlink_metadata(dir).map_err(|e| {
-        noble_execd::error::Failure::new(
-            noble_execd::error::E_CACHE_PERMS,
-            format!("failed stat {label} `{}`: {e}", dir.display()),
-        )
-    })?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::error::E_SYMLINK_REJECTED,
-            format!("{label} `{}` must be a non-symlink directory", dir.display()),
-        ));
+
+    let components: Vec<std::path::Component<'_>> = dir.components().collect();
+    let mut prefix = std::path::PathBuf::new();
+    for (idx, comp) in components.iter().enumerate() {
+        prefix.push(comp);
+        let is_leaf = idx.saturating_add(1) == components.len();
+        let meta = std::fs::symlink_metadata(&prefix).map_err(|e| {
+            noble_execd::error::Failure::new(
+                noble_execd::error::E_CACHE_PERMS,
+                format!("failed stat {label} component `{}`: {e}", prefix.display()),
+            )
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(noble_execd::error::Failure::new(
+                noble_execd::error::E_SYMLINK_REJECTED,
+                format!(
+                    "{label} component `{}` must be a non-symlink directory",
+                    prefix.display()
+                ),
+            ));
+        }
+        let owner = meta.uid();
+        let owner_ok =
+            owner == 0 || owner == current_uid || extra_allowed_uid.is_some_and(|u| owner == u);
+        if !owner_ok {
+            return Err(noble_execd::error::Failure::new(
+                noble_execd::error::E_CACHE_PERMS,
+                format!(
+                    "{label} component `{}` owned by untrusted uid {owner} (expected root or current/daemon uid)",
+                    prefix.display()
+                ),
+            ));
+        }
+        let mode = meta.mode() & 0o7777;
+        let is_root_sticky_ancestor = !is_leaf && owner == 0 && (mode & 0o1000) != 0;
+        if (mode & 0o022) != 0 && !is_root_sticky_ancestor {
+            return Err(noble_execd::error::Failure::new(
+                noble_execd::error::E_CACHE_PERMS,
+                format!(
+                    "{label} component `{}` is group- or world-writable (mode 0o{:04o})",
+                    prefix.display(),
+                    mode
+                ),
+            ));
+        }
     }
-    let owner = meta.uid();
-    let owner_ok =
-        owner == 0 || owner == current_uid || extra_allowed_uid.is_some_and(|u| owner == u);
-    if !owner_ok {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::error::E_CACHE_PERMS,
-            format!(
-                "{label} `{}` owned by untrusted uid {owner} (expected root or current/daemon uid)",
-                dir.display()
-            ),
-        ));
-    }
-    let mode = meta.mode() & 0o7777;
-    if (mode & 0o002) != 0 {
-        return Err(noble_execd::error::Failure::new(
-            noble_execd::error::E_CACHE_PERMS,
-            format!(
-                "{label} `{}` is world-writable (mode 0o{:04o})",
-                dir.display(),
-                mode
-            ),
-        ));
-    }
+
     std::fs::canonicalize(dir).map_err(|e| {
         noble_execd::error::Failure::new(
             noble_execd::error::E_IO,
@@ -211,11 +230,11 @@ fn validate_daemon_socket(
         ));
     }
     let sock_mode = sock_meta.mode() & 0o7777;
-    if (sock_mode & 0o002) != 0 {
+    if (sock_mode & 0o022) != 0 {
         return Err(noble_execd::error::Failure::new(
             noble_execd::error::E_CACHE_PERMS,
             format!(
-                "daemon socket `{}` is world-writable (mode 0o{:04o})",
+                "daemon socket `{}` is group- or world-writable (mode 0o{:04o})",
                 socket_path.display(),
                 sock_mode
             ),
@@ -311,7 +330,7 @@ fn validate_admitted_payload(
     explicit_cache_dir: Option<&std::path::Path>,
     admitted: &noble_execd::protocol::AdmitWirePayload,
     current_uid: u32,
-) -> Result<std::path::PathBuf, noble_execd::error::Failure> {
+) -> Result<VerifiedExecFile, noble_execd::error::Failure> {
     if !is_valid_blake3_hex(&admitted.artifact_blake3) {
         return Err(noble_execd::error::Failure::new(
             noble_execd::error::E_PROTOCOL,
@@ -415,7 +434,27 @@ fn validate_admitted_payload(
         "payload cache parent dir",
     )?;
 
-    let read = noble_execd::io::read_regular_file_bounded(
+    let file = noble_execd::io::open_regular_nofollow(&canonical_payload, "cached elf")?;
+    let stat = noble_execd::io::snapshot_file_stat(&file, "cached elf")?;
+    let confirmed_path = noble_execd::io::verify_open_fd_confined(
+        &file,
+        &stat,
+        &trusted_roots,
+        "cached elf",
+    )?;
+    if confirmed_path != canonical_payload {
+        return Err(noble_execd::error::Failure::new(
+            noble_execd::error::E_PATH_NOT_ALLOWED,
+            format!(
+                "cached ELF open fd resolved to `{}` != expected `{}`",
+                confirmed_path.display(),
+                canonical_payload.display()
+            ),
+        ));
+    }
+    let read = noble_execd::io::read_open_regular_file_bounded_keeping_fd(
+        &file,
+        stat,
         &canonical_payload,
         noble_witness_check::npkg::NPKG_MAX_FILE_BYTES,
         "cached elf",
@@ -458,7 +497,10 @@ fn validate_admitted_payload(
             ),
         ));
     }
-    Ok(canonical_payload)
+    Ok(VerifiedExecFile {
+        file,
+        canonical_path: canonical_payload,
+    })
 }
 
 fn run() -> Result<(), noble_execd::error::Failure> {
@@ -468,22 +510,28 @@ fn run() -> Result<(), noble_execd::error::Failure> {
     let validated_sock = validate_daemon_socket(&inv.socket_path, current_uid)?;
     let admitted =
         noble_execd::client::request_exec_admit(&validated_sock.canonical_path, &inv.npkg_path)?;
-    let verified_exec_path = validate_admitted_payload(
+    let verified_exec = validate_admitted_payload(
         &validated_sock,
         inv.cache_dir.as_deref(),
         &admitted,
         current_uid,
     )?;
 
-    let mut cmd = std::process::Command::new(&verified_exec_path);
+    // Execute directly via the already-verified read-only file descriptor (`/proc/self/fd/<fd>`)
+    // so there is ZERO TOCTOU window between BLAKE3 digest verification and `execve` (zero `unsafe`).
+    let fd_exec_path = std::path::PathBuf::from(format!(
+        "/proc/self/fd/{}",
+        verified_exec.file.as_raw_fd()
+    ));
+    let mut cmd = std::process::Command::new(&fd_exec_path);
+    cmd.arg0(&verified_exec.canonical_path);
     cmd.args(&inv.forwarded_args);
     let exec_err = cmd.exec();
+    let canonical_display = verified_exec.canonical_path.display().to_string();
+    drop(verified_exec);
     Err(noble_execd::error::Failure::new(
         noble_execd::error::E_EXEC_FAILED,
-        format!(
-            "execve failed for verified cached ELF `{}`: {exec_err}",
-            verified_exec_path.display()
-        ),
+        format!("execve failed for verified cached ELF `{canonical_display}`: {exec_err}"),
     ))
 }
 
@@ -491,5 +539,87 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("{err}");
         std::process::exit(EXIT_DENIED);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn validate_trusted_dir_rejects_group_writable_and_ancestor_symlink() {
+        let uid = noble_execd::io::current_process_uid().expect("uid");
+        let base = std::env::temp_dir().join(format!(
+            "noble-exec-trust-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("chmod base");
+
+        // Group-writable leaf dir (0o770) MUST be rejected.
+        let gw_dir = base.join("group_writable");
+        std::fs::create_dir(&gw_dir).expect("mkdir gw");
+        std::fs::set_permissions(&gw_dir, std::fs::Permissions::from_mode(0o770))
+            .expect("chmod 0o770");
+        let err = validate_trusted_dir(&gw_dir, uid, None, "cache dir")
+            .expect_err("group-writable leaf dir MUST be rejected");
+        assert_eq!(err.code(), noble_execd::error::E_CACHE_PERMS);
+
+        // Group-writable non-sticky ancestor dir MUST be rejected even if leaf is 0o700.
+        let nested_leaf = gw_dir.join("leaf");
+        std::fs::create_dir(&nested_leaf).expect("mkdir nested_leaf");
+        std::fs::set_permissions(&nested_leaf, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod leaf 0o700");
+        let anc_err = validate_trusted_dir(&nested_leaf, uid, None, "cache dir")
+            .expect_err("group-writable ancestor dir MUST be rejected");
+        assert_eq!(anc_err.code(), noble_execd::error::E_CACHE_PERMS);
+
+        // Symlink ancestor component MUST be rejected.
+        let real_sub = base.join("real_sub");
+        let real_leaf = real_sub.join("leaf");
+        std::fs::create_dir_all(&real_leaf).expect("mkdir real");
+        std::fs::set_permissions(&real_sub, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod real_sub");
+        std::fs::set_permissions(&real_leaf, std::fs::Permissions::from_mode(0o700))
+            .expect("chmod real_leaf");
+        let sym_sub = base.join("sym_sub");
+        std::os::unix::fs::symlink(&real_sub, &sym_sub).expect("symlink");
+        let sym_err = validate_trusted_dir(&sym_sub.join("leaf"), uid, None, "cache dir")
+            .expect_err("symlink ancestor component MUST be rejected");
+        assert_eq!(sym_err.code(), noble_execd::error::E_SYMLINK_REJECTED);
+
+        // Clean 0o700 dir passes.
+        let ok = validate_trusted_dir(&real_leaf, uid, None, "cache dir")
+            .expect("clean 0o700 dir must pass");
+        assert_eq!(ok, std::fs::canonicalize(&real_leaf).expect("canon"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn validate_daemon_socket_rejects_group_writable_socket() {
+        let uid = noble_execd::io::current_process_uid().expect("uid");
+        let base = std::env::temp_dir().join(format!(
+            "noble-exec-sock-perm-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).expect("mkdir base");
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).expect("chmod base");
+        let sock_path = base.join("execd.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).expect("bind sock");
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o660))
+            .expect("chmod 0o660");
+        let err = validate_daemon_socket(&sock_path, uid)
+            .expect_err("group-writable 0o660 socket MUST be rejected");
+        assert_eq!(err.code(), noble_execd::error::E_CACHE_PERMS);
+
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 0o600");
+        let _ok = validate_daemon_socket(&sock_path, uid).expect("0o600 socket must pass");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

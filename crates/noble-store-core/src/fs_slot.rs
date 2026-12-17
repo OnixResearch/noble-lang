@@ -14,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::core::{
     reject_duplicate_json_keys, AbiId, AdmissionVerifierPort, Blake3Hex32, BlobStorePort,
@@ -27,6 +27,8 @@ static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_SLOT_RECEIPT_BYTES: usize = 256 * 1024;
 const MAX_SLOT_DIR_ENTRIES: usize = 4096;
+const LAYOUT_BINDING_DOMAIN_SEP: &[u8] = b"noble-linked-layout-binding/v1\0";
+const SLOT_RECEIPT_DOMAIN_SEP: &[u8] = b"noble-installed-slot-receipt/v2\0";
 
 /// Canonical schema tag for persisted atomic slot commit receipts (`<abi_id>.slot.json`).
 pub const SLOT_RECEIPT_SCHEMA_V2: &str = "noble-store-slot-receipt/v2";
@@ -410,6 +412,141 @@ pub fn read_regular_file_nofollow(
     Ok(bytes)
 }
 
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TransitiveDepDiskWire {
+    contract_id: String,
+    abi_id: String,
+    isa_required: IsaTarget,
+    execution_model_blake3: String,
+    exec_fn: String,
+    peak_stack_bytes: u64,
+    contract_compatible: bool,
+}
+
+struct ParsedTransitiveDep {
+    contract_id: ContractId,
+    abi_id: AbiId,
+    isa_required: IsaTarget,
+    execution_model_blake3: Blake3Hex32,
+    exec_fn: String,
+    peak_stack_bytes: u64,
+    contract_compatible: bool,
+}
+
+struct LayoutBindingDigestInput<'a> {
+    abi_id: &'a AbiId,
+    contract_id: &'a ContractId,
+    artifact_blake3: &'a Blake3Hex32,
+    artifact_len: u64,
+    target_offset: u64,
+    capability_blake3: &'a Blake3Hex32,
+    entry_precondition: &'a str,
+    callee_bytes_blake3: &'a Blake3Hex32,
+    exec_fn: &'a str,
+    peak_stack_fn: &'a str,
+    peak_stack_bytes: u64,
+    transitive_deps: &'a [ParsedTransitiveDep],
+}
+
+fn recompute_no_frag_layout_binding_blake3(input: &LayoutBindingDigestInput<'_>) -> Blake3Hex32 {
+    let LayoutBindingDigestInput {
+        abi_id,
+        contract_id,
+        artifact_blake3,
+        artifact_len,
+        target_offset,
+        capability_blake3,
+        entry_precondition,
+        callee_bytes_blake3,
+        exec_fn,
+        peak_stack_fn,
+        peak_stack_bytes,
+        transitive_deps,
+    } = input;
+    let mut lh = blake3::Hasher::new();
+    lh.update(LAYOUT_BINDING_DOMAIN_SEP);
+    lh.update(abi_id.as_digest().as_bytes());
+    lh.update(contract_id.as_digest().as_bytes());
+    lh.update(artifact_blake3.as_bytes());
+    lh.update(&artifact_len.to_le_bytes());
+    lh.update(&target_offset.to_le_bytes());
+    lh.update(capability_blake3.as_bytes());
+    lh.update(&(entry_precondition.len() as u64).to_le_bytes());
+    lh.update(entry_precondition.as_bytes());
+    lh.update(&target_offset.to_le_bytes());
+    lh.update(callee_bytes_blake3.as_bytes());
+    lh.update(contract_id.as_digest().as_bytes());
+    lh.update(&(exec_fn.len() as u64).to_le_bytes());
+    lh.update(exec_fn.as_bytes());
+    lh.update(&(peak_stack_fn.len() as u64).to_le_bytes());
+    lh.update(peak_stack_fn.as_bytes());
+    lh.update(&peak_stack_bytes.to_le_bytes());
+    lh.update(&(transitive_deps.len() as u64).to_le_bytes());
+    for dep in *transitive_deps {
+        let ParsedTransitiveDep {
+            contract_id: dep_cid,
+            abi_id: dep_abi,
+            isa_required: dep_isa,
+            execution_model_blake3: dep_model_b3,
+            exec_fn: dep_exec,
+            peak_stack_bytes: dep_stack,
+            contract_compatible: dep_ok,
+        } = dep;
+        lh.update(dep_cid.as_digest().as_bytes());
+        lh.update(dep_abi.as_digest().as_bytes());
+        lh.update(dep_isa.as_str().as_bytes());
+        lh.update(dep_model_b3.as_bytes());
+        lh.update(&(dep_exec.len() as u64).to_le_bytes());
+        lh.update(dep_exec.as_bytes());
+        lh.update(&dep_stack.to_le_bytes());
+        lh.update(&[u8::from(*dep_ok)]);
+    }
+    lh.update(&[0u8]);
+    Blake3Hex32::from_bytes(*lh.finalize().as_bytes())
+}
+
+struct SlotReceiptDigestInput<'a> {
+    spec_id: &'a SpecId,
+    contract_id: &'a ContractId,
+    abi_id: &'a AbiId,
+    artifact_blake3: &'a Blake3Hex32,
+    artifact_len: u64,
+    target_offset: u64,
+    capability_blake3: &'a Blake3Hex32,
+    layout_binding_blake3: &'a Blake3Hex32,
+    step_bound_blake3: &'a Blake3Hex32,
+    stack_bound_blake3: &'a Blake3Hex32,
+}
+
+fn recompute_slot_receipt_blake3(input: &SlotReceiptDigestInput<'_>) -> Blake3Hex32 {
+    let SlotReceiptDigestInput {
+        spec_id,
+        contract_id,
+        abi_id,
+        artifact_blake3,
+        artifact_len,
+        target_offset,
+        capability_blake3,
+        layout_binding_blake3,
+        step_bound_blake3,
+        stack_bound_blake3,
+    } = input;
+    let mut rh = blake3::Hasher::new();
+    rh.update(SLOT_RECEIPT_DOMAIN_SEP);
+    rh.update(spec_id.as_digest().as_bytes());
+    rh.update(contract_id.as_digest().as_bytes());
+    rh.update(abi_id.as_digest().as_bytes());
+    rh.update(artifact_blake3.as_bytes());
+    rh.update(&artifact_len.to_le_bytes());
+    rh.update(&target_offset.to_le_bytes());
+    rh.update(capability_blake3.as_bytes());
+    rh.update(layout_binding_blake3.as_bytes());
+    rh.update(step_bound_blake3.as_bytes());
+    rh.update(stack_bound_blake3.as_bytes());
+    Blake3Hex32::from_bytes(*rh.finalize().as_bytes())
+}
+
 /// Private wire struct for validating committed `<abi_id>.slot.json` files during
 /// crash recovery. Discarded immediately; NEVER constructs a `VerifiedImplSlot`.
 #[derive(Debug, Deserialize)]
@@ -430,11 +567,17 @@ struct SlotReceiptDiskWire {
     step_bound: u64,
     step_bound_unit: String,
     step_bound_expr_json: String,
+    step_bound_blake3: String,
     stack_bytes: u64,
+    stack_bound_blake3: String,
     artifact_len: usize,
     target_offset: u64,
+    entry_precondition: String,
+    callee_bytes_blake3: String,
     exec_fn: String,
     peak_stack_fn: String,
+    transitive_deps: Vec<TransitiveDepDiskWire>,
+    layout_has_fragment_binding: bool,
     layout_binding_blake3: String,
     slot_receipt_blake3: String,
     checker_summary: String,
@@ -506,11 +649,17 @@ fn validate_committed_slot_file(
         step_bound,
         step_bound_unit,
         step_bound_expr_json,
+        step_bound_blake3: wire_step_b3_hex,
         stack_bytes,
+        stack_bound_blake3: wire_stack_b3_hex,
         artifact_len,
         target_offset,
+        entry_precondition,
+        callee_bytes_blake3: wire_callee_bytes_hex,
         exec_fn,
         peak_stack_fn,
+        transitive_deps: wire_transitive_deps,
+        layout_has_fragment_binding,
         layout_binding_blake3: wire_layout_hex,
         slot_receipt_blake3: wire_rcpt_hex,
         checker_summary,
@@ -551,10 +700,42 @@ fn validate_committed_slot_file(
         Blake3Hex32::parse_hex(&wire_checker_hex).map_err(|_| ValidateSlotError::Torn)?;
     let capability_blake3 =
         Blake3Hex32::parse_hex(&wire_cap_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let step_bound_blake3 =
+        Blake3Hex32::parse_hex(&wire_step_b3_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let stack_bound_blake3 =
+        Blake3Hex32::parse_hex(&wire_stack_b3_hex).map_err(|_| ValidateSlotError::Torn)?;
+    let callee_bytes_blake3 =
+        Blake3Hex32::parse_hex(&wire_callee_bytes_hex).map_err(|_| ValidateSlotError::Torn)?;
     let layout_binding_blake3 =
         Blake3Hex32::parse_hex(&wire_layout_hex).map_err(|_| ValidateSlotError::Torn)?;
     let slot_receipt_blake3 =
         Blake3Hex32::parse_hex(&wire_rcpt_hex).map_err(|_| ValidateSlotError::Torn)?;
+
+    let mut parsed_deps = Vec::with_capacity(wire_transitive_deps.len());
+    for dep in wire_transitive_deps {
+        let TransitiveDepDiskWire {
+            contract_id: dep_cid_hex,
+            abi_id: dep_abi_hex,
+            isa_required: dep_isa,
+            execution_model_blake3: dep_model_hex,
+            exec_fn: dep_exec,
+            peak_stack_bytes: dep_stack,
+            contract_compatible: dep_ok,
+        } = dep;
+        if dep_exec.is_empty() || dep_stack == 0 || dep_stack == u64::MAX {
+            return Err(ValidateSlotError::Torn);
+        }
+        parsed_deps.push(ParsedTransitiveDep {
+            contract_id: ContractId::parse_hex(&dep_cid_hex).map_err(|_| ValidateSlotError::Torn)?,
+            abi_id: AbiId::parse_hex(&dep_abi_hex).map_err(|_| ValidateSlotError::Torn)?,
+            isa_required: dep_isa,
+            execution_model_blake3: Blake3Hex32::parse_hex(&dep_model_hex)
+                .map_err(|_| ValidateSlotError::Torn)?,
+            exec_fn: dep_exec,
+            peak_stack_bytes: dep_stack,
+            contract_compatible: dep_ok,
+        });
+    }
 
     let expected_filename = format!("{}.{}.artifact.bin", abi_id.to_hex(), artifact_blake3.to_hex());
     if artifact_filename != expected_filename {
@@ -571,6 +752,49 @@ fn validate_committed_slot_file(
     }
     let actual_blake3 = Blake3Hex32::of_bytes(&art_bytes);
     if actual_blake3 != artifact_blake3 {
+        return Err(ValidateSlotError::Torn);
+    }
+
+    // Recompute layout_binding_blake3 & slot_receipt_blake3 directly from the verified
+    // on-disk artifact bytes and slot fields; reject any tampered receipt fail-closed.
+    let actual_len_u64 = u64::try_from(art_bytes.len()).map_err(|_| ValidateSlotError::Torn)?;
+    let recomputed_no_frag_layout = recompute_no_frag_layout_binding_blake3(
+        &LayoutBindingDigestInput {
+            abi_id: &abi_id,
+            contract_id: &contract_id,
+            artifact_blake3: &actual_blake3,
+            artifact_len: actual_len_u64,
+            target_offset,
+            capability_blake3: &capability_blake3,
+            entry_precondition: &entry_precondition,
+            callee_bytes_blake3: &callee_bytes_blake3,
+            exec_fn: &exec_fn,
+            peak_stack_fn: &peak_stack_fn,
+            peak_stack_bytes: stack_bytes,
+            transitive_deps: &parsed_deps,
+        },
+    );
+    if layout_has_fragment_binding {
+        if recomputed_no_frag_layout == layout_binding_blake3 {
+            return Err(ValidateSlotError::Torn);
+        }
+    } else if recomputed_no_frag_layout != layout_binding_blake3 {
+        return Err(ValidateSlotError::Torn);
+    }
+
+    let recomputed_slot_receipt = recompute_slot_receipt_blake3(&SlotReceiptDigestInput {
+        spec_id: &spec_id,
+        contract_id: &contract_id,
+        abi_id: &abi_id,
+        artifact_blake3: &actual_blake3,
+        artifact_len: actual_len_u64,
+        target_offset,
+        capability_blake3: &capability_blake3,
+        layout_binding_blake3: &layout_binding_blake3,
+        step_bound_blake3: &step_bound_blake3,
+        stack_bound_blake3: &stack_bound_blake3,
+    });
+    if recomputed_slot_receipt != slot_receipt_blake3 {
         return Err(ValidateSlotError::Torn);
     }
 
@@ -820,6 +1044,52 @@ fn persist_verified_slot_to_dir_with_seq(
     // Step 2: Re-verify out_dir and atomically commit `<abi_id>.slot.json` as sole commit point.
     let commit_res = (|| -> Result<(), String> {
         verify_existing_dir_no_symlinks(out_dir).map_err(|e| e.to_string())?;
+        let cb = slot.callee_binding();
+        let parsed_deps: Vec<ParsedTransitiveDep> = cb
+            .transitive_deps()
+            .iter()
+            .map(|dep| ParsedTransitiveDep {
+                contract_id: dep.contract_id.clone(),
+                abi_id: dep.abi_id.clone(),
+                isa_required: dep.isa_required,
+                execution_model_blake3: Blake3Hex32::from_bytes(dep.execution_model.digest_blake3()),
+                exec_fn: dep.exec_fn.clone(),
+                peak_stack_bytes: dep.peak_stack_bytes,
+                contract_compatible: dep.contract_compatible,
+            })
+            .collect();
+        let wire_deps: Vec<TransitiveDepDiskWire> = parsed_deps
+            .iter()
+            .map(|dep| TransitiveDepDiskWire {
+                contract_id: dep.contract_id.to_hex(),
+                abi_id: dep.abi_id.to_hex(),
+                isa_required: dep.isa_required,
+                execution_model_blake3: dep.execution_model_blake3.to_hex(),
+                exec_fn: dep.exec_fn.clone(),
+                peak_stack_bytes: dep.peak_stack_bytes,
+                contract_compatible: dep.contract_compatible,
+            })
+            .collect();
+        let no_frag_layout = recompute_no_frag_layout_binding_blake3(&LayoutBindingDigestInput {
+            abi_id: slot.abi_id(),
+            contract_id: slot.contract_id(),
+            artifact_blake3: slot.artifact_blake3(),
+            artifact_len: slot.artifact_bytes().len() as u64,
+            target_offset: installed_receipt.target_offset(),
+            capability_blake3: installed_receipt.capability_blake3(),
+            entry_precondition: cb.entry_precondition(),
+            callee_bytes_blake3: cb.callee_bytes_blake3(),
+            exec_fn: cb.exec_fn(),
+            peak_stack_fn: cb.peak_stack_fn().fn_name(),
+            peak_stack_bytes: cb.peak_stack_fn().peak_stack_bytes(),
+            transitive_deps: &parsed_deps,
+        });
+        let layout_has_fragment_binding =
+            no_frag_layout != *installed_receipt.layout_binding_blake3();
+        let step_bound_blake3 =
+            Blake3Hex32::from_bytes(slot.proven_step_bound().digest_blake3()).to_hex();
+        let stack_bound_blake3 =
+            Blake3Hex32::from_bytes(slot.proven_stack_bound().digest_blake3()).to_hex();
         let receipt_json = serde_json::json!({
             "schema": SLOT_RECEIPT_SCHEMA_V2,
             "status": "admitted_live_replayed",
@@ -836,11 +1106,17 @@ fn persist_verified_slot_to_dir_with_seq(
             "step_bound": slot.proven_step_bound_at_min(),
             "step_bound_unit": slot.proven_step_bound().unit().as_str(),
             "step_bound_expr_json": slot.proven_step_bound().expr().to_canonical_json(),
+            "step_bound_blake3": step_bound_blake3,
             "stack_bytes": slot.proven_stack_bytes(),
+            "stack_bound_blake3": stack_bound_blake3,
             "artifact_len": slot.artifact_bytes().len(),
             "target_offset": installed_receipt.target_offset(),
-            "exec_fn": slot.callee_binding().exec_fn(),
-            "peak_stack_fn": slot.callee_binding().peak_stack_fn().fn_name(),
+            "entry_precondition": cb.entry_precondition(),
+            "callee_bytes_blake3": cb.callee_bytes_blake3().to_hex(),
+            "exec_fn": cb.exec_fn(),
+            "peak_stack_fn": cb.peak_stack_fn().fn_name(),
+            "transitive_deps": wire_deps,
+            "layout_has_fragment_binding": layout_has_fragment_binding,
             "layout_binding_blake3": installed_receipt.layout_binding_blake3().to_hex(),
             "slot_receipt_blake3": installed_receipt.slot_receipt_blake3().to_hex(),
             "checker_summary": slot.checker_summary(),
@@ -964,4 +1240,208 @@ where
     }
 
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::{
+        AdmissionReceipt, CalleeBindingParams, CalleeBindingRecord, CertifiedCheckerMetadata,
+        ImplBundle, ImplBundleParams, PeakStackBinding,
+    };
+    use noble_verify_core::evidence::{
+        AdapterSoundnessMeta, CallerVisibleMemoryObligations, ConsumerAdmissionPolicy,
+        EntryPreconditionWitness, EstablishedProperties, EvidenceIdentities, ExecutionModel,
+        ProofScope, PropertyStatus, ReleaseProfile, ResearchEvidence, ResourceObserverKind,
+        SpecAgreementEvidence, StackInitialStateAssumption, TheoremRef,
+    };
+    use noble_verify_core::resource_bound::{
+        AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceEvidence, ResourceUnit,
+    };
+    use std::collections::BTreeMap;
+
+    fn mint_test_slot(tag: u8) -> VerifiedImplSlot {
+        let spec_id = SpecId::from_digest(Blake3Hex32::from_bytes([tag; 32]));
+        let contract_id = ContractId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(1); 32]));
+        let abi_id = AbiId::from_digest(Blake3Hex32::from_bytes([tag.wrapping_add(2); 32]));
+        let artifact_bytes = vec![0x90u8; 32];
+        let bundle = ImplBundle::build(ImplBundleParams {
+            spec_id,
+            contract_id,
+            abi_id,
+            isa_required: IsaTarget::X86_64Baseline,
+            claimed_step_bound: 24,
+            claimed_stack_bytes: 64,
+            artifact_bytes,
+            witness_payload: "fs-slot-recovery-test".to_string(),
+        })
+        .expect("build bundle");
+        let checker = *blake3::hash(b"fs-slot-test-checker").as_bytes();
+        let policy = ConsumerAdmissionPolicy::strict(checker).expect("policy");
+        let dom = InputDomain::new("unit", BTreeMap::new()).expect("dom");
+        let step_b = ProvenBound::new(
+            ResourceUnit::InclusiveNativeInstructions,
+            dom.clone(),
+            BoundExpr::Const(bundle.claimed_step_bound()),
+            ExecutionModel::X86_64StoreWorld,
+            AccountingRule::InclusiveNativeInsnCount,
+            "FsSlotTest.step",
+        )
+        .expect("step");
+        let stack_b = ProvenBound::new(
+            ResourceUnit::StackBytes,
+            dom,
+            BoundExpr::Const(bundle.claimed_stack_bytes()),
+            ExecutionModel::X86_64StoreWorld,
+            AccountingRule::StaticPeakStackBytes,
+            "FsSlotTest.stack",
+        )
+        .expect("stack");
+        let thm = |n: &str| {
+            TheoremRef::new("FsSlotTest", n, *blake3::hash(n.as_bytes()).as_bytes()).expect("thm")
+        };
+        let spec_bytes = *bundle.spec_id().as_digest().as_bytes();
+        let auth = policy
+            .mint_verified_authority(*blake3::hash(bundle.artifact_bytes()).as_bytes())
+            .expect("auth");
+        let ev = ResearchEvidence::new(
+            EvidenceIdentities {
+                kernel_name: "fs_slot_test".to_string(),
+                artifact_blake3: *bundle.artifact_blake3().as_bytes(),
+                source_ssa_blake3: *blake3::hash(b"fs_slot_ssa").as_bytes(),
+                spec_id: Some(spec_bytes),
+                checker_digest: checker,
+                statement_authority: auth,
+            },
+            ExecutionModel::X86_64StoreWorld,
+            ProofScope::UnboundedSymbolic,
+            AdapterSoundnessMeta {
+                stack_mem_initial: StackInitialStateAssumption::ArbitraryStackMem0,
+                entry_precondition: EntryPreconditionWitness::Inhabited(thm("entry")),
+                resource_observer: ResourceObserverKind::ConcreteComputable,
+            },
+            EstablishedProperties {
+                return_value: PropertyStatus::Established(thm("ret")),
+                final_memory: CallerVisibleMemoryObligations {
+                    output_bytes_match_source: PropertyStatus::Established(thm("out")),
+                    preservation_outside_write_footprint: PropertyStatus::Established(thm("pres")),
+                    private_frame_extent: PropertyStatus::Established(thm("frame")),
+                    stack_safety: PropertyStatus::Established(thm("ss")),
+                    return_slot_integrity: PropertyStatus::Established(thm("rs")),
+                    region_frame_disjointness: PropertyStatus::Established(thm("rd")),
+                    stack_bound: PropertyStatus::Established(stack_b.clone()),
+                },
+                spec_agreement: PropertyStatus::Established(SpecAgreementEvidence {
+                    spec_id: spec_bytes,
+                    behavioral_spec_ref: thm("spec"),
+                }),
+                termination: PropertyStatus::Established(thm("term")),
+                execution_bound: ResourceEvidence::proven(step_b),
+                access_safety: PropertyStatus::Established(thm("acc")),
+                abi_restoration: PropertyStatus::Established(thm("abi")),
+                leakage: None,
+            },
+        )
+        .expect("evidence");
+        let cap = policy
+            .authorize(&ev, ReleaseProfile::CallableCallee)
+            .expect("cap");
+        let callee_binding = CalleeBindingRecord::new(CalleeBindingParams {
+            entry_precondition: "SWEntryPreSat".to_string(),
+            target_offset: 0,
+            callee_bytes_blake3: bundle.artifact_blake3().clone(),
+            contract_id: bundle.contract_id().clone(),
+            exec_fn: "ExecStoreWorldLinked".to_string(),
+            peak_stack_fn: PeakStackBinding::new("slot_peak_stack", 64).expect("peak"),
+            transitive_deps: Vec::new(),
+        })
+        .expect("callee_binding");
+        let receipt = AdmissionReceipt::from_capability(
+            &cap,
+            CertifiedCheckerMetadata {
+                spec_id: bundle.spec_id().clone(),
+                contract_id: bundle.contract_id().clone(),
+                abi_id: bundle.abi_id().clone(),
+                bundle_blake3: bundle.bundle_blake3().clone(),
+                required_isa: bundle.isa_required(),
+                proven_stack_bound: stack_b,
+                callee_binding,
+                checker_summary: "fs-slot-unit-ok".to_string(),
+            },
+        )
+        .expect("receipt");
+        VerifiedImplSlot::admit(bundle, receipt, None).expect("admit slot")
+    }
+
+    #[test]
+    fn recover_slot_dir_rejects_tampered_layout_and_slot_receipt_digests() {
+        let dir = std::env::temp_dir().join(format!(
+            "noble-fs-slot-tamper-recovery-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut table = AtomicFsSlotTable::new(dir.clone()).expect("create table");
+        let slot = mint_test_slot(0x41);
+        let abi_id = slot.abi_id().clone();
+        let _ = table.install_or_swap(slot).expect("install slot");
+
+        // 1. Untampered committed slot recovers cleanly.
+        let ok_rec = table.recover_slot_dir().expect("recover clean");
+        assert_eq!(ok_rec.valid_committed_slots.len(), 1);
+        assert!(ok_rec.torn_slot_files.is_empty());
+
+        let receipt_path = table.receipt_path(&abi_id);
+        let orig_bytes = fs::read(&receipt_path).expect("read original receipt");
+        let orig_val: serde_json::Value = serde_json::from_slice(&orig_bytes).expect("parse json");
+
+        // 2. Tamper slot_receipt_blake3 -> MUST be rejected as torn.
+        let mut tampered_rcpt = orig_val.clone();
+        tampered_rcpt["slot_receipt_blake3"] = serde_json::json!("0".repeat(64));
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&tampered_rcpt).expect("encode"),
+        )
+        .expect("write tampered slot_receipt_blake3");
+        let r_bad_rcpt = table.recover_slot_dir().expect("recover bad rcpt");
+        assert!(r_bad_rcpt.valid_committed_slots.is_empty());
+        assert_eq!(r_bad_rcpt.torn_slot_files.len(), 1);
+
+        // 3. Tamper layout_binding_blake3 -> MUST be rejected as torn.
+        let mut tampered_layout = orig_val.clone();
+        tampered_layout["layout_binding_blake3"] = serde_json::json!("f".repeat(64));
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&tampered_layout).expect("encode"),
+        )
+        .expect("write tampered layout_binding_blake3");
+        let r_bad_layout = table.recover_slot_dir().expect("recover bad layout");
+        assert!(r_bad_layout.valid_committed_slots.is_empty());
+        assert_eq!(r_bad_layout.torn_slot_files.len(), 1);
+
+        // 4. Tamper semantic field (target_offset) without touching digests -> MUST be rejected as torn.
+        let mut tampered_off = orig_val.clone();
+        tampered_off["target_offset"] = serde_json::json!(4096u64);
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&tampered_off).expect("encode"),
+        )
+        .expect("write tampered target_offset");
+        let r_bad_off = table.recover_slot_dir().expect("recover bad offset");
+        assert!(r_bad_off.valid_committed_slots.is_empty());
+        assert_eq!(r_bad_off.torn_slot_files.len(), 1);
+
+        // 5. Tamper exec_fn -> layout_binding_blake3 recomputation catches it as torn.
+        let mut tampered_fn = orig_val;
+        tampered_fn["exec_fn"] = serde_json::json!("evil_entry");
+        fs::write(
+            &receipt_path,
+            serde_json::to_vec_pretty(&tampered_fn).expect("encode"),
+        )
+        .expect("write tampered exec_fn");
+        let r_bad_fn = table.recover_slot_dir().expect("recover bad exec_fn");
+        assert!(r_bad_fn.valid_committed_slots.is_empty());
+        assert_eq!(r_bad_fn.torn_slot_files.len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -679,12 +679,40 @@ where
             }
             host_header = Some(val.to_string());
         } else if name.eq_ignore_ascii_case("origin") {
+            if origin_header.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"duplicate Origin header forbidden"}"#,
+                );
+            }
             origin_header = Some(val.to_string());
         } else if name.eq_ignore_ascii_case("sec-fetch-site") {
+            if sec_fetch_site.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"duplicate Sec-Fetch-Site header forbidden"}"#,
+                );
+            }
             sec_fetch_site = Some(val.to_string());
         } else if name.eq_ignore_ascii_case("content-type") {
+            if content_type.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"duplicate Content-Type header forbidden"}"#,
+                );
+            }
             content_type = Some(val.to_string());
         } else if name.eq_ignore_ascii_case("authorization") {
+            if auth_header.is_some() {
+                return write_http_response(
+                    &mut stream,
+                    "400 Bad Request",
+                    br#"{"error":"duplicate Authorization header forbidden"}"#,
+                );
+            }
             auth_header = Some(val.to_string());
         }
     }
@@ -761,9 +789,7 @@ where
     }
 
     if let Some(expected_token) = bearer_token {
-        let provided = auth_header
-            .as_deref()
-            .and_then(|h| h.strip_prefix("Bearer ").or_else(|| h.strip_prefix("bearer ")));
+        let provided = auth_header.as_deref().and_then(extract_bearer_token);
         if !provided.is_some_and(|tok| ct_bytes_eq(tok.as_bytes(), expected_token.as_bytes())) {
             return write_http_response(
                 &mut stream,
@@ -792,6 +818,20 @@ where
     let turn = engine.proxy_single_request(&body, |req| upstream(req))?;
     write_http_response(&mut stream, "200 OK", &turn.response_json_bytes)?;
     Ok(())
+}
+
+fn extract_bearer_token(header: &str) -> Option<&str> {
+    let bytes = header.as_bytes();
+    if bytes.len() < 7 {
+        return None;
+    }
+    if !header.get(..6)?.eq_ignore_ascii_case("bearer") {
+        return None;
+    }
+    if bytes[6] != b' ' {
+        return None;
+    }
+    header.get(7..)
 }
 
 fn write_http_response(
@@ -1022,5 +1062,137 @@ pub(crate) fn request_execd_library_admit(
                 verified_symbols,
             })
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    #[test]
+    fn extract_bearer_token_is_ascii_case_insensitive_per_rfc9110() {
+        assert_eq!(extract_bearer_token("Bearer secret-123"), Some("secret-123"));
+        assert_eq!(extract_bearer_token("bearer secret-123"), Some("secret-123"));
+        assert_eq!(extract_bearer_token("BEARER secret-123"), Some("secret-123"));
+        assert_eq!(extract_bearer_token("BeArEr secret-123"), Some("secret-123"));
+        assert_eq!(extract_bearer_token("Basic secret-123"), None);
+        assert_eq!(extract_bearer_token("Bearer\tsecret-123"), None);
+        assert_eq!(extract_bearer_token("Bearer"), None);
+    }
+
+    fn send_raw_http_to_server(
+        raw_req: &str,
+        bearer_token: Option<&str>,
+    ) -> String {
+        use crate::engine::FirewallEngine;
+        use crate::policy::{
+            authenticate_policy_bundle_bytes, parse_firewall_policy_json, PolicyAuthMode,
+        };
+
+        let policy_json = serde_json::json!({
+            "schema": "noble-agent-firewall-policy/v1",
+            "policy_name": "transport-unit",
+            "max_payload_bytes": 4096,
+            "max_json_depth": 8,
+            "allowed_methods": ["ping"],
+            "allowed_tools": [],
+            "blocked_ingress_patterns": [],
+            "extra_blocked_egress_substrings": [],
+            "block_host_paths": true,
+            "require_expected_symbol": "mcp_gatekeeper"
+        });
+        let policy = parse_firewall_policy_json(
+            serde_json::to_vec(&policy_json).expect("json").as_slice(),
+        )
+        .expect("policy");
+
+        let (npkg, _hdr_b3, spec_id, _cid, _aid, artifact_b3, exec_b3) =
+            crate::policy::build_test_minimal_npkg(br#"{"schema":"npkg-metadata/v1"}"#);
+
+        let bundle = authenticate_policy_bundle_bytes(
+            &npkg,
+            policy,
+            &PolicyAuthMode::KeylessBlake3Pin {
+                expected_spec_id: spec_id,
+                expected_exec_text_blake3: exec_b3,
+                expected_artifact_blake3: Some(artifact_b3),
+            },
+        )
+        .expect("auth bundle");
+        let mut engine = FirewallEngine::new(bundle, None, 64);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let addr = listener.local_addr().expect("addr");
+        let req_owned = raw_req.to_string();
+        let client_thr = std::thread::spawn(move || {
+            let mut s = TcpStream::connect(addr).expect("connect");
+            s.write_all(req_owned.as_bytes()).expect("write req");
+            s.flush().expect("flush");
+            let mut resp = String::new();
+            let _ = s.read_to_string(&mut resp);
+            resp
+        });
+
+        let (stream, _) = listener.accept().expect("accept");
+        handle_http_connection(&mut engine, stream, bearer_token, &mut |_req| {
+            Ok(br#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#.to_vec())
+        })
+        .expect("handle http");
+        client_thr.join().expect("join client")
+    }
+
+    #[test]
+    fn duplicate_security_headers_return_http_400_and_case_insensitive_bearer_succeeds() {
+        // 1. Dual-Origin CSRF smuggling attempt -> 400 Bad Request
+        let dup_origin = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nOrigin: https://evil.example\r\nOrigin: http://127.0.0.1\r\n\r\n";
+        let resp = send_raw_http_to_server(dup_origin, None);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "duplicate Origin header MUST return 400, got: {resp}"
+        );
+
+        // 2. Dual Sec-Fetch-Site CSRF smuggling attempt -> 400 Bad Request
+        let dup_sfs = "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Site: same-origin\r\n\r\n";
+        let resp = send_raw_http_to_server(dup_sfs, None);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "duplicate Sec-Fetch-Site header MUST return 400, got: {resp}"
+        );
+
+        // 3. Dual Content-Type -> 400 Bad Request
+        let body = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+        let dup_ct = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw_http_to_server(&dup_ct, None);
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "duplicate Content-Type header MUST return 400, got: {resp}"
+        );
+
+        // 4. Dual Authorization -> 400 Bad Request
+        let dup_auth = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: Bearer wrong\r\nAuthorization: Bearer tok123\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw_http_to_server(&dup_auth, Some("tok123"));
+        assert!(
+            resp.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "duplicate Authorization header MUST return 400, got: {resp}"
+        );
+
+        // 5. RFC 9110 case-insensitive `BEARER` auth scheme -> 200 OK
+        let upper_bearer = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nAuthorization: BEARER tok123\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = send_raw_http_to_server(&upper_bearer, Some("tok123"));
+        assert!(
+            resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "case-insensitive BEARER auth scheme MUST succeed, got: {resp}"
+        );
     }
 }

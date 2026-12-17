@@ -158,12 +158,22 @@ static void noble_npkg_baremetal_unmap_rx_(void *ctx, void *rx_base, size_t rx_l
     if (arena == NULL || arena->base == NULL || rx_base == NULL || rx_len == 0u) {
         return;
     }
+    if (!noble_npkg_bm_is_valid_align_(arena->alignment)) {
+        return;
+    }
+    uintptr_t align_mask = (uintptr_t)(arena->alignment - 1u);
     uintptr_t base_addr = (uintptr_t)arena->base;
     uintptr_t rx_addr = (uintptr_t)rx_base;
+    if ((base_addr & align_mask) != 0u || (rx_addr & align_mask) != 0u) {
+        return;
+    }
     if (rx_addr < base_addr) {
         return;
     }
     size_t rel_off = (size_t)(rx_addr - base_addr);
+    if ((rel_off & (arena->alignment - 1u)) != 0u) {
+        return;
+    }
     size_t alloc_len = 0u;
     if (!noble_npkg_bm_align_up_(rx_len, arena->alignment, &alloc_len)) {
         return;
