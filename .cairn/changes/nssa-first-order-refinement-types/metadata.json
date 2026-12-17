@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "native-refine-validator-and-corpus-closure",
+    "vcgen-nested-loops-and-invariant-synthesis"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

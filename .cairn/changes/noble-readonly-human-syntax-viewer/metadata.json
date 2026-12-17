@@ -1,0 +1,11 @@
+{
+  "depends_on": [
+    "nssa-first-order-refinement-types",
+    "unified-noble-cli-verified-workflow"
+  ],
+  "workflow_profile": {
+    "id": "spec-driven",
+    "source": "change_create",
+    "version": 1
+  }
+}

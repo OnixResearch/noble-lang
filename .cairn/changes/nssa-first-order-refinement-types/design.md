@@ -1,0 +1,5 @@
+## Architecture & Trust Boundaries
+
+1. **Zero New Runtime or Waist Semantics:** Refinement types are strictly a **compile-time specification layer** that desugars deterministically into `NobleNssaVcGen` `@pre`/`@post` obligations (and folds into `contract_id` / `spec_id` canonical BLAKE3 hashing in `nssa_merkle_core`). Emitted machine bytes carry zero hidden runtime assertions.
+2. **Strict First-Order Discipline (`AGENTS.md §2`):** Predicates permit only pure first-order arithmetic, bitwise masks/shifts, comparisons, boolean connectives, parameter/field references, and `self`/`result` binders. Higher-order functions, closures, heap allocation, and recursive type aliases are rejected fail-closed (`E_REFINE_UNSUPPORTED_PRED`, `E_REFINE_ALIAS_CYCLE`).
+3. **Consumer-Owned Desugaring:** `crates/noble-verify-core/src/vcgen_refine_pipeline/` performs refinement desugaring independently on the consumer side (never trusting compiler-desugared contracts), binding the desugared obligations into `spec_id`/`contract_id` and `NobleNssaVcGen.lean`.
