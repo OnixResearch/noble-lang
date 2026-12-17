@@ -430,6 +430,16 @@ const char *s0_err_str(int err) {
         case S0_ERR_ELF_WX_VIOLATION: return "E_ELF64_WX_VIOLATION";
         case S0_ERR_ELF_OOB: return "E_ELF64_OOB";
         case S0_ERR_ELF_OVERLAP: return "E_ELF64_OVERLAP";
+        case S0_ERR_ELF_FORBIDDEN_PHDR: return "E_ELF64_FORBIDDEN_PHDR";
+        case S0_ERR_ELF_MISSING_GNU_STACK: return "E_ELF64_MISSING_GNU_STACK";
+        case S0_ERR_ELF_FORBIDDEN_DYNAMIC: return "E_ELF64_FORBIDDEN_DYNAMIC";
+        case S0_ERR_ELF_PADDR_MISMATCH: return "E_ELF64_PADDR_MISMATCH";
+        case S0_ERR_ELF_BAD_MACHINE: return "E_ELF64_BAD_MACHINE";
+        case S0_ERR_NPKG_V3_UNVERIFIED_DEPTH: return "E_NPKG_V3_UNVERIFIED_FORBIDDEN";
+        case S0_ERR_NPKG_V3_BAD_PROOF_TABLE: return "E_NPKG_V3_STRUCTURAL_INVALID";
+        case S0_ERR_NPKG_V3_PROOF_TAMPERED: return "E_NPKG_V3_PROOF_TAMPERED";
+        case S0_ERR_NPKG_V3_ARTIFACT_MISMATCH: return "E_NPKG_V3_ARTIFACT_BINDING_MISMATCH";
+        case S0_ERR_NPKG_V3_MISSING_PROOF: return "E_NPKG_V3_MISSING_EMBEDDED_NLD1";
         case S0_ERR_LMS_BAD_PUBKEY_LEN: return "E_LMS_BAD_PUBKEY_LEN";
         case S0_ERR_LMS_BAD_PUBKEY_TYPE: return "E_LMS_BAD_PUBKEY_TYPE";
         case S0_ERR_LMS_BAD_SIG_LEN: return "E_LMS_BAD_SIG_LEN";
@@ -442,6 +452,8 @@ const char *s0_err_str(int err) {
         case S0_ERR_HSS_BAD_PUBKEY_LEN: return "E_HSS_BAD_PUBKEY_LEN";
         case S0_ERR_HSS_BAD_SIG_LEN: return "E_HSS_BAD_SIG_LEN";
         case S0_ERR_HSS_HEIGHT_MISMATCH: return "E_HSS_HEIGHT_MISMATCH";
+        case S0_ERR_DEV_KEY_FORBIDDEN: return "E_RELEASE_DEV_KEY_FORBIDDEN";
+        case S0_ERR_NPKG_AUTH_REQUIRED: return "E_NPKG_AUTH_REQUIRED";
         case S0_ERR_NLD1_WIRE_TOO_LARGE: return "E_DELTA_LIMIT_EXCEEDED";
         case S0_ERR_NLD1_TRUNCATED: return "E_DELTA_TRUNCATED";
         case S0_ERR_NLD1_BAD_MAGIC: return "E_DELTA_INVALID_MAGIC";
@@ -1351,12 +1363,47 @@ int s0_verify_hss_l2_wire(
     return S0_OK;
 }
 
+/* Exact BLAKE3-256 of TestLmsSigner::dev_ci_default() 56-byte public key
+ * (matching DEV_CI_LMS_PUBKEY_BLAKE3 in crates/noble-verify-core/src/npkg_v3_core.rs). */
+static const s0_u8 S0_DEV_CI_LMS_PUBKEY_BLAKE3[32] = {
+    0x68u, 0xb0u, 0x37u, 0xbdu, 0x70u, 0xadu, 0xb2u, 0xf7u,
+    0x5bu, 0x65u, 0x67u, 0x68u, 0x00u, 0xf5u, 0xb6u, 0xb3u,
+    0x62u, 0x38u, 0x52u, 0xfcu, 0x83u, 0x98u, 0x41u, 0x52u,
+    0x76u, 0x36u, 0x8cu, 0xceu, 0x70u, 0xf5u, 0x4au, 0xd8u
+};
+
+int s0_is_dev_ci_lms_pubkey(const s0_u8 *pk_bytes, s0_usize pk_len) {
+    s0_u8 digest[32];
+    if (pk_bytes == 0) {
+        return 0;
+    }
+    if (pk_len == S0_LMS_PUBKEY_BYTES) {
+        s0_blake3_256(pk_bytes, S0_LMS_PUBKEY_BYTES, digest);
+        return s0_ct_eq_32(digest, S0_DEV_CI_LMS_PUBKEY_BLAKE3);
+    }
+    if (pk_len == S0_HSS_PUBKEY_BYTES) {
+        s0_blake3_256(pk_bytes + 4u, S0_LMS_PUBKEY_BYTES, digest);
+        return s0_ct_eq_32(digest, S0_DEV_CI_LMS_PUBKEY_BLAKE3);
+    }
+    return 0;
+}
+
+/* Forward declaration for .npkg v3 embedded NLD1 header integrity check. */
+static void s0_nld1_compute_payload_digest(
+    const s0_u8 header_prefix_64[64],
+    const s0_u8 *payload,
+    s0_usize payload_len,
+    s0_u8 out[32]
+);
+
 /* =========================================================================
- * 4. Strict ELF64 PT_LOAD W^X & .npkg v1/v2 + NFAT Verifier
+ * 4. Strict ELF64 PT_LOAD W^X & .npkg v1/v2/v3 + NFAT + NPTB Verifier
  * ========================================================================= */
 
-int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
+int s0_verify_elf64_wx_for_isa(const s0_u8 *bytes, s0_usize len, s0_u16 expected_e_machine) {
     s0_u16 e_type;
+    s0_u16 e_machine;
+    s0_u64 e_entry;
     s0_u16 e_ehsize;
     s0_u16 e_phentsize;
     s0_u16 e_phnum;
@@ -1367,6 +1414,7 @@ int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
     s0_usize phoff_sz;
     s0_u64 prev_page_end;
     int has_prev_load = 0;
+    unsigned int gnu_stack_count = 0u;
     unsigned int idx;
 
     if (bytes == 0) {
@@ -1385,6 +1433,20 @@ int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
     e_type = s0_read_u16_le(bytes, 16u);
     if (e_type != 2u && e_type != 3u) {
         /* ET_EXEC or ET_DYN */
+        return S0_ERR_ELF_BAD_HEADER;
+    }
+    e_machine = s0_read_u16_le(bytes, 18u);
+    if (e_machine != S0_ELF_EM_X86_64
+        && e_machine != S0_ELF_EM_AARCH64
+        && e_machine != S0_ELF_EM_RISCV) {
+        return S0_ERR_ELF_BAD_MACHINE;
+    }
+    if (expected_e_machine != 0u && e_machine != expected_e_machine) {
+        return S0_ERR_ELF_BAD_MACHINE;
+    }
+    e_entry = s0_read_u64_le(bytes, 24u);
+    if ((e_machine == S0_ELF_EM_AARCH64 || e_machine == S0_ELF_EM_RISCV)
+        && (e_entry.lo & 3u) != 0u) {
         return S0_ERR_ELF_BAD_HEADER;
     }
     e_phoff = s0_read_u64_le(bytes, 32u);
@@ -1410,18 +1472,52 @@ int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
         s0_u32 p_flags = s0_read_u32_le(bytes, off + 4u);
         s0_u64 p_offset = s0_read_u64_le(bytes, off + 8u);
         s0_u64 p_vaddr = s0_read_u64_le(bytes, off + 16u);
+        s0_u64 p_paddr = s0_read_u64_le(bytes, off + 24u);
         s0_u64 p_filesz = s0_read_u64_le(bytes, off + 32u);
         s0_u64 p_memsz = s0_read_u64_le(bytes, off + 40u);
 
-        if (p_type == 0x6474e551u) {
-            /* PT_GNU_STACK must never be executable (PF_X = 1) */
+        if (p_type == 3u || p_type == 7u) {
+            /* Forbid PT_INTERP (3) and PT_TLS (7) */
+            return S0_ERR_ELF_FORBIDDEN_PHDR;
+        } else if (p_type == 0x6474e551u) {
+            /* PT_GNU_STACK must be present and non-executable (PF_X = 1) */
             if ((p_flags & 1u) != 0u) {
                 return S0_ERR_ELF_WX_VIOLATION;
+            }
+            gnu_stack_count++;
+        } else if (p_type == 2u) {
+            /* PT_DYNAMIC: reject DT_TEXTREL (22) and DT_FLAGS(30) & DF_TEXTREL(4) */
+            s0_u64 d_end;
+            s0_usize dyn_off;
+            s0_usize dyn_sz;
+            s0_usize pos;
+            if (s0_u64_gt(p_filesz, p_memsz) || (p_filesz.lo & 15u) != 0u) {
+                return S0_ERR_ELF_OOB;
+            }
+            if (!s0_u64_add_checked(p_offset, p_filesz, &d_end)
+                || s0_u64_gt(d_end, file_len_u64)
+                || !s0_u64_to_usize_checked(p_offset, &dyn_off)
+                || !s0_u64_to_usize_checked(p_filesz, &dyn_sz)) {
+                return S0_ERR_ELF_OOB;
+            }
+            for (pos = 0u; pos + 16u <= dyn_sz; pos += 16u) {
+                s0_u64 d_tag = s0_read_u64_le(bytes, dyn_off + pos);
+                s0_u64 d_val = s0_read_u64_le(bytes, dyn_off + pos + 8u);
+                if (s0_u64_is_zero(d_tag)) {
+                    break; /* DT_NULL */
+                }
+                if (d_tag.hi == 0u && d_tag.lo == 22u) {
+                    return S0_ERR_ELF_FORBIDDEN_DYNAMIC; /* DT_TEXTREL */
+                }
+                if (d_tag.hi == 0u && d_tag.lo == 30u && (d_val.lo & 4u) != 0u) {
+                    return S0_ERR_ELF_FORBIDDEN_DYNAMIC; /* DT_FLAGS DF_TEXTREL */
+                }
             }
         } else if (p_type == 1u) {
             /* PT_LOAD: strict W^X (forbid PF_W | PF_X == 3) */
             s0_u64 f_end;
             s0_u64 v_end;
+            s0_u64 p_end;
             s0_u64 page_lo;
             s0_u64 page_hi_raw;
             s0_u64 page_hi;
@@ -1439,7 +1535,15 @@ int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
             if (!s0_u64_add_checked(p_vaddr, p_memsz, &v_end)) {
                 return S0_ERR_ELF_OOB;
             }
+            if (!s0_u64_add_checked(p_paddr, p_memsz, &p_end)) {
+                return S0_ERR_ELF_OOB;
+            }
+            if (e_type == 2u && !s0_u64_eq(p_paddr, p_vaddr)) {
+                /* ET_EXEC requires identity physical mapping p_paddr == p_vaddr */
+                return S0_ERR_ELF_PADDR_MISMATCH;
+            }
             if (!s0_u64_is_zero(p_memsz)) {
+                unsigned int prev;
                 page_lo = s0_u64_make(p_vaddr.lo & ~0xfffu, p_vaddr.hi);
                 if (!s0_u64_add_checked(v_end, s0_u64_from_u32(4095u), &page_hi_raw)) {
                     return S0_ERR_ELF_OOB;
@@ -1448,12 +1552,41 @@ int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
                 if (has_prev_load && s0_u64_lt(page_lo, prev_page_end)) {
                     return S0_ERR_ELF_OVERLAP;
                 }
+                /* Pairwise physical non-overlap across all earlier non-empty PT_LOAD segments */
+                for (prev = 0u; prev < idx; prev++) {
+                    s0_usize poff = phoff_sz + (s0_usize)prev * 56u;
+                    s0_u32 prev_type = s0_read_u32_le(bytes, poff);
+                    if (prev_type == 1u) {
+                        s0_u64 prev_paddr = s0_read_u64_le(bytes, poff + 24u);
+                        s0_u64 prev_memsz = s0_read_u64_le(bytes, poff + 40u);
+                        if (!s0_u64_is_zero(prev_memsz)) {
+                            s0_u64 prev_pend;
+                            if (!s0_u64_add_checked(prev_paddr, prev_memsz, &prev_pend)) {
+                                return S0_ERR_ELF_OOB;
+                            }
+                            if (s0_u64_gt(prev_pend, p_paddr) && s0_u64_gt(p_end, prev_paddr)) {
+                                return S0_ERR_ELF_OVERLAP;
+                            }
+                        }
+                    }
+                }
                 prev_page_end = page_hi;
                 has_prev_load = 1;
             }
         }
     }
+
+    if (gnu_stack_count == 0u) {
+        return S0_ERR_ELF_MISSING_GNU_STACK;
+    }
+    if (gnu_stack_count > 1u) {
+        return S0_ERR_ELF_FORBIDDEN_PHDR;
+    }
     return S0_OK;
+}
+
+int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len) {
+    return s0_verify_elf64_wx_for_isa(bytes, len, 0u);
 }
 
 /* Verus npkg_header_core::validate_npkg_header_geometry parity */
@@ -1620,13 +1753,62 @@ static int s0_validate_nul_padded_str(const s0_u8 *slice, s0_usize max_len, s0_u
     return S0_OK;
 }
 
-static int s0_is_valid_isa_str(const s0_u8 *s, s0_usize len) {
-    if (len == 15u && s0_memeq(s, (const s0_u8 *)"x86_64-avx512vl", 15u)) { return 1; }
-    if (len == 11u && s0_memeq(s, (const s0_u8 *)"x86_64-avx2", 11u)) { return 1; }
-    if (len == 15u && s0_memeq(s, (const s0_u8 *)"x86_64-baseline", 15u)) { return 1; }
-    if (len == 12u && s0_memeq(s, (const s0_u8 *)"aarch64-neon", 12u)) { return 1; }
-    if (len == 6u && s0_memeq(s, (const s0_u8 *)"wasm32", 6u)) { return 1; }
+static int s0_bytes_contains(const s0_u8 *hay, s0_usize hay_len, const char *needle, s0_usize nlen) {
+    s0_usize i;
+    if (nlen == 0u || nlen > hay_len) {
+        return 0;
+    }
+    for (i = 0u; i + nlen <= hay_len; i++) {
+        if (s0_memeq(hay + i, (const s0_u8 *)needle, nlen)) {
+            return 1;
+        }
+    }
     return 0;
+}
+
+static s0_u32 s0_isa_wire_id_strict(const s0_u8 *s, s0_usize len) {
+    if (len == 15u && s0_memeq(s, (const s0_u8 *)"x86_64-avx512vl", 15u)) { return S0_ISA_WIRE_X86_64_AVX512VL; }
+    if (len == 11u && s0_memeq(s, (const s0_u8 *)"x86_64-avx2", 11u)) { return S0_ISA_WIRE_X86_64_AVX2; }
+    if (len == 15u && s0_memeq(s, (const s0_u8 *)"x86_64-baseline", 15u)) { return S0_ISA_WIRE_X86_64_BASELINE; }
+    if (len == 12u && s0_memeq(s, (const s0_u8 *)"aarch64-neon", 12u)) { return S0_ISA_WIRE_AARCH64_NEON; }
+    if (len == 6u && s0_memeq(s, (const s0_u8 *)"wasm32", 6u)) { return S0_ISA_WIRE_WASM32; }
+    if (len == 7u && s0_memeq(s, (const s0_u8 *)"riscv64", 7u)) { return S0_ISA_WIRE_RISCV64; }
+    return 0u;
+}
+
+static s0_u32 s0_resolve_sym_isa_wire_id(const s0_u8 *s, s0_usize len) {
+    s0_u32 exact = s0_isa_wire_id_strict(s, len);
+    if (exact != 0u) {
+        return exact;
+    }
+    if (len >= 6u && s0_memeq(s, (const s0_u8 *)"x86_64", 6u) && (len == 6u || s[6] == '+')) {
+        if (s0_bytes_contains(s, len, "avx512", 6u)) { return S0_ISA_WIRE_X86_64_AVX512VL; }
+        if (s0_bytes_contains(s, len, "avx2", 4u)) { return S0_ISA_WIRE_X86_64_AVX2; }
+        return S0_ISA_WIRE_X86_64_BASELINE;
+    }
+    if (len >= 7u && s0_memeq(s, (const s0_u8 *)"aarch64", 7u) && (len == 7u || s[7] == '+')) {
+        return S0_ISA_WIRE_AARCH64_NEON;
+    }
+    if (len >= 7u && s0_memeq(s, (const s0_u8 *)"riscv64", 7u)
+        && (len == 7u || s[7] == '+' || s[7] == '-')) {
+        return S0_ISA_WIRE_RISCV64;
+    }
+    return 0u;
+}
+
+static s0_u16 s0_isa_expected_elf_machine(s0_u32 isa_wire_id) {
+    if (isa_wire_id == S0_ISA_WIRE_X86_64_AVX512VL
+        || isa_wire_id == S0_ISA_WIRE_X86_64_AVX2
+        || isa_wire_id == S0_ISA_WIRE_X86_64_BASELINE) {
+        return S0_ELF_EM_X86_64;
+    }
+    if (isa_wire_id == S0_ISA_WIRE_AARCH64_NEON) {
+        return S0_ELF_EM_AARCH64;
+    }
+    if (isa_wire_id == S0_ISA_WIRE_RISCV64) {
+        return S0_ELF_EM_RISCV;
+    }
+    return 0u;
 }
 
 static int s0_validate_flat_symtab(
@@ -1634,12 +1816,16 @@ static int s0_validate_flat_symtab(
     s0_usize symtab_len,
     s0_u32 count,
     s0_u64 total_file_len,
+    s0_u64 header_size,
     s0_u64 exec_text_off,
     s0_u64 exec_text_len,
-    int is_fat
+    int is_fat,
+    int is_v3,
+    int *out_all_riscv64
 ) {
     s0_u32 idx;
     s0_u32 prev;
+    int all_rv64 = (count > 0u) ? 1 : 0;
     if (count > S0_NPKG_MAX_SYMBOLS) {
         return S0_ERR_NPKG_BAD_SYMTAB;
     }
@@ -1653,6 +1839,7 @@ static int s0_validate_flat_symtab(
         s0_u32 offset;
         s0_u32 size;
         s0_u32 reserved;
+        s0_u32 isa_id;
         int rc;
 
         rc = s0_validate_nul_padded_str(entry, S0_NPKG_SYM_NAME_MAX, &name_len);
@@ -1667,7 +1854,7 @@ static int s0_validate_flat_symtab(
         }
         rc = s0_validate_npkg_header_geom(
             total_file_len,
-            s0_u64_from_u32(S0_NPKG_HEADER_SIZE),
+            header_size,
             exec_text_off,
             exec_text_len,
             s0_u64_from_u32(offset),
@@ -1680,8 +1867,23 @@ static int s0_validate_flat_symtab(
         if (rc != S0_OK) {
             return rc;
         }
-        if (is_fat && !s0_is_valid_isa_str(entry + 80u, isa_len)) {
-            return S0_ERR_NPKG_UNKNOWN_ISA;
+        if (is_fat) {
+            isa_id = s0_isa_wire_id_strict(entry + 80u, isa_len);
+            if (isa_id == 0u) {
+                return S0_ERR_NPKG_UNKNOWN_ISA;
+            }
+        } else {
+            isa_id = s0_resolve_sym_isa_wire_id(entry + 80u, isa_len);
+            if (is_v3 && isa_id == 0u) {
+                return S0_ERR_NPKG_UNKNOWN_ISA;
+            }
+        }
+        if (isa_id == S0_ISA_WIRE_RISCV64) {
+            if ((offset & 3u) != 0u || (size & 3u) != 0u) {
+                return S0_ERR_NPKG_UNALIGNED;
+            }
+        } else {
+            all_rv64 = 0;
         }
         for (prev = 0u; prev < idx; prev++) {
             const s0_u8 *pe = symtab + (s0_usize)prev * (s0_usize)S0_NPKG_SYMTAB_ENTRY_SIZE;
@@ -1691,6 +1893,9 @@ static int s0_validate_flat_symtab(
                 }
             }
         }
+    }
+    if (out_all_riscv64 != 0) {
+        *out_all_riscv64 = all_rv64;
     }
     return S0_OK;
 }
@@ -1743,7 +1948,7 @@ static int s0_decode_nfat_directory(
         if (rsv0 != 0u || !s0_u64_is_zero(rsv1)) {
             return S0_ERR_NPKG_INVALID_FAT;
         }
-        if (isa_id < 1u || isa_id > 5u) {
+        if (isa_id < S0_ISA_WIRE_X86_64_AVX512VL || isa_id > S0_ISA_WIRE_RISCV64) {
             return S0_ERR_NPKG_UNKNOWN_ISA;
         }
         if (s0_u64_is_zero(sl_len)) {
@@ -1797,11 +2002,12 @@ static int s0_decode_nfat_directory(
         cursor++;
     }
 
-    /* Verify per-slice BLAKE3 digests and optional ELF64 W^X. */
+    /* Verify per-slice BLAKE3 digests and ISA-matched ELF64 W^X. */
     for (idx = 0u; idx < slice_count; idx++) {
         const s0_u8 *sl_ptr;
         s0_usize sl_len_sz;
         s0_u8 digest[32];
+        s0_u16 expected_em;
         int rc = s0_checked_slice(payload, payload_len, view->fat_slices[idx].offset,
                                   view->fat_slices[idx].len, &sl_ptr, &sl_len_sz);
         if (rc != S0_OK) {
@@ -1811,17 +2017,35 @@ static int s0_decode_nfat_directory(
         if (!s0_ct_eq_32(digest, view->fat_slices[idx].artifact_blake3)) {
             return S0_ERR_NPKG_SLICE_HASH_MISMATCH;
         }
-        if (check_elf_wx && sl_len_sz >= 4u && sl_ptr[0] == 0x7fu
+        expected_em = s0_isa_expected_elf_machine(view->fat_slices[idx].isa_wire_id);
+        if (sl_len_sz >= 4u && sl_ptr[0] == 0x7fu
             && sl_ptr[1] == 'E' && sl_ptr[2] == 'L' && sl_ptr[3] == 'F') {
-            rc = s0_verify_elf64_wx(sl_ptr, sl_len_sz);
-            if (rc != S0_OK) {
-                return rc;
+            if (check_elf_wx) {
+                rc = s0_verify_elf64_wx_for_isa(sl_ptr, sl_len_sz, expected_em);
+                if (rc != S0_OK) {
+                    return rc;
+                }
+            } else if (expected_em != 0u) {
+                if (sl_len_sz < 64u || s0_read_u16_le(sl_ptr, 18u) != expected_em) {
+                    return S0_ERR_ELF_BAD_MACHINE;
+                }
             }
         }
     }
 
     view->fat_slice_count = slice_count;
     return S0_OK;
+}
+
+void s0_npkg_v3_ext_header_blake3(const s0_u8 ext_hdr_64[64], s0_u8 out[32]) {
+    static const s0_u8 dom[25] = "noble-npkg-v3-ext-hdr/v1";
+    s0_blake3_ctx ctx;
+    s0_u8 nul = 0u;
+    s0_blake3_init(&ctx);
+    s0_blake3_update(&ctx, dom, 24u);
+    s0_blake3_update(&ctx, &nul, 1u);
+    s0_blake3_update(&ctx, ext_hdr_64, 64u);
+    s0_blake3_final(&ctx, out);
 }
 
 void s0_npkg_lms_signing_msg_v1(const s0_npkg_view *v, s0_u8 out[S0_NPKG_LMS_MSG_V1_LEN]) {
@@ -1859,6 +2083,192 @@ void s0_npkg_lms_signing_msg_v2(const s0_npkg_view *v, s0_u8 out[S0_NPKG_LMS_MSG
     s0_write_u32_le(out + p, v->version);
 }
 
+void s0_npkg_lms_signing_msg_v3(const s0_npkg_view *v, s0_u8 out[S0_NPKG_LMS_MSG_V3_LEN]) {
+    static const s0_u8 dom[18] = "noble-lms-npkg/v3";
+    s0_usize p = 0u;
+    s0_memcpy(out + p, dom, 17u); p += 17u;
+    out[p++] = 0u;
+    s0_memcpy(out + p, v->spec_id, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->contract_id, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->abi_id, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->artifact_blake3, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->exec_text_blake3, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->metadata_blake3, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->symtab_blake3, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->witness_blake3, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->approval_blake3, 32u); p += 32u; out[p++] = 0u;
+    s0_memcpy(out + p, v->proof_table_blake3, 32u); p += 32u; out[p++] = 0u;
+    out[p++] = (s0_u8)(v->is_fat ? 1u : 0u);
+    out[p++] = (s0_u8)(v->elf_kind == S0_NPKG_ELF_DYN ? 1u : 0u);
+    s0_write_u32_le(out + p, v->version); p += 4u;
+    s0_write_u32_le(out + p, v->verification_depth);
+}
+
+/* Verus npkg_header_core::v3 NPTB proof-table + 1-to-1 symbol bijection parity. */
+static int s0_validate_v3_nptb_table(
+    const s0_u8 *pt_ptr,
+    s0_usize pt_len_sz,
+    const s0_u8 *symtab_ptr,
+    const s0_u8 *exec_ptr,
+    s0_usize exec_len_sz,
+    const s0_npkg_view *v
+) {
+    static const s0_u8 nptb_magic[8] = { 'N', 'P', 'T', 'B', 1u, 0u, 0u, 0u };
+    s0_u32 entry_count;
+    s0_u32 pt_reserved;
+    s0_usize dir_end;
+    s0_u64 dir_end_u64;
+    s0_u64 pt_len_u64;
+    s0_u64 prev_end;
+    s0_usize cursor;
+    s0_u32 idx;
+
+    if (pt_len_sz < S0_NPTB_HEADER_BYTES) {
+        return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+    }
+    if (!s0_memeq(pt_ptr, nptb_magic, 8u)) {
+        return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+    }
+    entry_count = s0_read_u32_le(pt_ptr, 8u);
+    pt_reserved = s0_read_u32_le(pt_ptr, 12u);
+    if (pt_reserved != 0u) {
+        return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+    }
+    if (entry_count == 0u || entry_count > S0_NPKG_MAX_SYMBOLS) {
+        return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+    }
+    if (entry_count != v->symtab_count) {
+        return S0_ERR_NPKG_V3_MISSING_PROOF;
+    }
+    dir_end = S0_NPTB_HEADER_BYTES + (s0_usize)entry_count * S0_NPTB_ENTRY_BYTES;
+    if (dir_end > pt_len_sz) {
+        return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+    }
+
+    dir_end_u64 = s0_u64_from_usize(dir_end);
+    pt_len_u64 = s0_u64_from_usize(pt_len_sz);
+    prev_end = dir_end_u64;
+    cursor = dir_end;
+
+    for (idx = 0u; idx < entry_count; idx++) {
+        const s0_u8 *e = pt_ptr + S0_NPTB_HEADER_BYTES + (s0_usize)idx * S0_NPTB_ENTRY_BYTES;
+        const s0_u8 *sym = symtab_ptr + (s0_usize)idx * S0_NPKG_SYMTAB_ENTRY_SIZE;
+        s0_u64 nld1_off = s0_read_u64_le(e, 160u);
+        s0_u64 nld1_len = s0_read_u64_le(e, 168u);
+        s0_u32 stack_bound = s0_read_u32_le(e, 176u);
+        s0_u32 isa_wire_id = s0_read_u32_le(e, 180u);
+        s0_u32 entry_depth = s0_read_u32_le(e, 184u);
+        s0_u32 entry_reserved = s0_read_u32_le(e, 188u);
+        s0_u32 sym_off = s0_read_u32_le(sym, 64u);
+        s0_u32 sym_size = s0_read_u32_le(sym, 68u);
+        s0_u32 sym_stack = s0_read_u32_le(sym, 72u);
+        s0_usize sym_isa_len = 0u;
+        s0_u32 sym_isa_id;
+        s0_usize root_len = 0u;
+        s0_u64 nld1_end;
+        s0_usize nld1_start_sz;
+        s0_usize nld1_len_sz;
+        const s0_u8 *nld1_ptr;
+        s0_u8 actual_sym_b3[32];
+        s0_u8 actual_nld1_b3[32];
+        s0_u8 nld1_payload_b3[32];
+        s0_usize k;
+        int rc;
+
+        if (entry_reserved != 0u) {
+            return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+        }
+        if (entry_depth != S0_NPKG_V3_DEPTH_SPEC_VERIFIED) {
+            return S0_ERR_NPKG_V3_UNVERIFIED_DEPTH;
+        }
+        if (s0_validate_nul_padded_str(e + 192u, S0_NPTB_TARGET_ROOT_MAX, &root_len) != S0_OK) {
+            return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+        }
+        if (s0_u64_is_zero(nld1_len)) {
+            return S0_ERR_NPKG_V3_MISSING_PROOF;
+        }
+        if ((nld1_off.lo & (S0_NPTB_ALIGN_8 - 1u)) != 0u) {
+            return S0_ERR_NPKG_UNALIGNED;
+        }
+        if (s0_u64_lt(nld1_off, dir_end_u64)) {
+            return S0_ERR_NPKG_OVERLAP;
+        }
+        if (idx > 0u && s0_u64_lt(nld1_off, prev_end)) {
+            return S0_ERR_NPKG_OVERLAP;
+        }
+        if (!s0_u64_add_checked(nld1_off, nld1_len, &nld1_end) || s0_u64_gt(nld1_end, pt_len_u64)) {
+            return S0_ERR_NPKG_SECTION_OOB;
+        }
+
+        /* Exact 1-to-1 stack_bound & isa_wire_id bijection with symtab[idx]. */
+        rc = s0_validate_nul_padded_str(sym + 80u, S0_NPKG_SYM_ISA_MAX, &sym_isa_len);
+        if (rc != S0_OK) {
+            return rc;
+        }
+        sym_isa_id = s0_resolve_sym_isa_wire_id(sym + 80u, sym_isa_len);
+        if (stack_bound != sym_stack || isa_wire_id != sym_isa_id) {
+            return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+        }
+
+        /* Contract/ABI binding parity with outer container header. */
+        if (!s0_ct_eq_32(e + 32u, v->contract_id) || !s0_ct_eq_32(e + 64u, v->abi_id)) {
+            return S0_ERR_NPKG_V3_ARTIFACT_MISMATCH;
+        }
+
+        /* Exact per-symbol RX slice BLAKE3 parity. */
+        if ((s0_usize)sym_off > exec_len_sz || (s0_usize)sym_size > exec_len_sz - (s0_usize)sym_off) {
+            return S0_ERR_NPKG_SECTION_OOB;
+        }
+        s0_blake3_256(exec_ptr + (s0_usize)sym_off, (s0_usize)sym_size, actual_sym_b3);
+        if (!s0_ct_eq_32(actual_sym_b3, e + 96u)) {
+            return S0_ERR_NPKG_V3_ARTIFACT_MISMATCH;
+        }
+
+        /* Inter-blob zero-padding check. */
+        if (!s0_u64_to_usize_checked(nld1_off, &nld1_start_sz)
+            || !s0_u64_to_usize_checked(nld1_len, &nld1_len_sz)) {
+            return S0_ERR_NPKG_SECTION_OOB;
+        }
+        for (k = cursor; k < nld1_start_sz; k++) {
+            if (pt_ptr[k] != 0u) {
+                return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+            }
+        }
+        cursor = nld1_start_sz + nld1_len_sz;
+        prev_end = nld1_end;
+
+        /* Embedded NLD1 BLAKE3 + header digest sanity check. */
+        nld1_ptr = pt_ptr + nld1_start_sz;
+        s0_blake3_256(nld1_ptr, nld1_len_sz, actual_nld1_b3);
+        if (!s0_ct_eq_32(actual_nld1_b3, e + 128u)) {
+            return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+        }
+        if (nld1_len_sz < S0_NLD1_HEADER_BYTES || nld1_len_sz > S0_NLD1_MAX_WIRE_BYTES) {
+            return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+        }
+        if (nld1_ptr[0] != 'N' || nld1_ptr[1] != 'L' || nld1_ptr[2] != 'D' || nld1_ptr[3] != '1') {
+            return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+        }
+        if (s0_read_u16_le(nld1_ptr, 4u) != S0_NLD1_VERSION || s0_read_u16_le(nld1_ptr, 6u) != 0u) {
+            return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+        }
+        s0_nld1_compute_payload_digest(nld1_ptr, nld1_ptr + S0_NLD1_HEADER_BYTES,
+                                       nld1_len_sz - S0_NLD1_HEADER_BYTES, nld1_payload_b3);
+        if (!s0_ct_eq_32(nld1_payload_b3, nld1_ptr + 64u)) {
+            return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+        }
+    }
+
+    /* Trailing zero-padding check inside proof_table. */
+    while (cursor < pt_len_sz) {
+        if (pt_ptr[cursor] != 0u) {
+            return S0_ERR_NPKG_V3_PROOF_TAMPERED;
+        }
+        cursor++;
+    }
+    return S0_OK;
+}
+
 int s0_verify_npkg_structural(
     const s0_u8 *bytes,
     s0_usize len,
@@ -1867,12 +2277,16 @@ int s0_verify_npkg_structural(
 ) {
     static const s0_u8 magic_v1[8] = { 'N', 'P', 'K', 'G', 1u, 0u, 0u, 0u };
     static const s0_u8 magic_v2[8] = { 'N', 'P', 'K', 'G', 2u, 0u, 0u, 0u };
+    static const s0_u8 magic_v3[8] = { 'N', 'P', 'K', 'G', 3u, 0u, 0u, 0u };
     s0_npkg_view v;
     s0_u64 file_len_u64;
     s0_u32 symtab_entry_size;
     s0_u64 reserved_zero;
     s0_u64 symtab_len;
+    s0_u64 header_size_u64;
+    s0_usize header_size_sz;
     s0_u8 hdr_digest[32];
+    s0_u8 ext_digest[32];
     s0_u8 sec_digest[32];
     const s0_u8 *symtab_ptr;
     s0_usize symtab_len_sz;
@@ -1886,12 +2300,19 @@ int s0_verify_npkg_structural(
     s0_usize wit_len_sz;
     const s0_u8 *app_ptr;
     s0_usize app_len_sz;
-    s0_region regions[7];
+    const s0_u8 *pt_ptr = 0;
+    s0_usize pt_len_sz = 0u;
+    s0_region regions[8];
     unsigned int reg_count = 0u;
     int has_exec_flag;
     int has_dyn_flag;
     int is_m1;
     int is_m2;
+    int is_m3;
+    int is_v3 = 0;
+    int all_riscv64 = 0;
+    s0_u32 pt_entry_size = 0u;
+    s0_u32 v3_reserved = 0u;
     unsigned int i;
     int rc;
 
@@ -1939,6 +2360,7 @@ int s0_verify_npkg_structural(
 
     is_m1 = s0_memeq(bytes, magic_v1, 8u);
     is_m2 = s0_memeq(bytes, magic_v2, 8u);
+    is_m3 = s0_memeq(bytes, magic_v3, 8u);
     if (is_m1 && v.version == S0_NPKG_VERSION_V1) {
         if ((v.flags & S0_NPKG_FLAG_FAT_MULTI_ISA) != 0u) {
             v.format = S0_NPKG_FMT_FAT_V1;
@@ -1953,22 +2375,54 @@ int s0_verify_npkg_structural(
         }
         v.format = S0_NPKG_FMT_FAT_V2;
         v.is_fat = 1u;
-    } else if (is_m1 || is_m2) {
+    } else if (is_m3 && v.version == S0_NPKG_VERSION_V3) {
+        if (len < S0_NPKG_V3_HEADER_SIZE) {
+            return S0_ERR_NPKG_TOO_SHORT;
+        }
+        is_v3 = 1;
+        if ((v.flags & S0_NPKG_FLAG_FAT_MULTI_ISA) != 0u) {
+            v.format = S0_NPKG_FMT_FAT_V3;
+            v.is_fat = 1u;
+        } else {
+            v.format = S0_NPKG_FMT_SINGLE_V3;
+            v.is_fat = 0u;
+        }
+    } else if (is_m1 || is_m2 || is_m3) {
         return S0_ERR_NPKG_BAD_VERSION;
     } else {
         return S0_ERR_NPKG_BAD_MAGIC;
     }
 
-    if ((v.flags & ~S0_NPKG_KNOWN_FLAGS_MASK) != 0u) {
-        return S0_ERR_NPKG_UNKNOWN_FLAGS;
-    }
-    if (!s0_u64_is_zero(reserved_zero)) {
-        return S0_ERR_NPKG_NONZERO_RESERVED;
-    }
-    for (i = 0u; i < 32u; i++) {
-        if (bytes[448u + i] != 0u) {
+    if (is_v3) {
+        if ((v.flags & ~S0_NPKG_V3_KNOWN_FLAGS_MASK) != 0u) {
+            return S0_ERR_NPKG_UNKNOWN_FLAGS;
+        }
+        v.proof_table_off = s0_read_u64_le(bytes, 512u);
+        v.proof_table_len = s0_read_u64_le(bytes, 520u);
+        v.proof_table_count = s0_read_u32_le(bytes, 528u);
+        pt_entry_size = s0_read_u32_le(bytes, 532u);
+        v.verification_depth = s0_read_u32_le(bytes, 536u);
+        v3_reserved = s0_read_u32_le(bytes, 540u);
+        s0_memcpy(v.proof_table_blake3, bytes + 544u, 32u);
+        if (!s0_u64_is_zero(reserved_zero) || v3_reserved != 0u) {
             return S0_ERR_NPKG_NONZERO_RESERVED;
         }
+        header_size_sz = S0_NPKG_V3_HEADER_SIZE;
+        header_size_u64 = s0_u64_from_u32(S0_NPKG_V3_HEADER_SIZE);
+    } else {
+        if ((v.flags & ~S0_NPKG_KNOWN_FLAGS_MASK) != 0u) {
+            return S0_ERR_NPKG_UNKNOWN_FLAGS;
+        }
+        if (!s0_u64_is_zero(reserved_zero)) {
+            return S0_ERR_NPKG_NONZERO_RESERVED;
+        }
+        for (i = 0u; i < 32u; i++) {
+            if (bytes[448u + i] != 0u) {
+                return S0_ERR_NPKG_NONZERO_RESERVED;
+            }
+        }
+        header_size_sz = S0_NPKG_HEADER_SIZE;
+        header_size_u64 = s0_u64_from_u32(S0_NPKG_HEADER_SIZE);
     }
 
     has_exec_flag = ((v.flags & S0_NPKG_FLAG_ELF_EXEC) != 0u) ? 1 : 0;
@@ -1982,12 +2436,19 @@ int s0_verify_npkg_structural(
         return S0_ERR_NPKG_LENGTH_MISMATCH;
     }
 
+    if (is_v3) {
+        s0_npkg_v3_ext_header_blake3(bytes + S0_NPKG_HEADER_SIZE, ext_digest);
+        if (!s0_ct_eq_32(ext_digest, bytes + 448u)) {
+            return S0_ERR_NPKG_HEADER_HASH_MISMATCH;
+        }
+    }
     s0_blake3_256(bytes, S0_NPKG_HEADER_HASH_COVERED, hdr_digest);
     if (!s0_ct_eq_32(hdr_digest, v.header_blake3)) {
         return S0_ERR_NPKG_HEADER_HASH_MISMATCH;
     }
 
-    if (symtab_entry_size != S0_NPKG_SYMTAB_ENTRY_SIZE || v.symtab_count > S0_NPKG_MAX_SYMBOLS) {
+    if (symtab_entry_size != S0_NPKG_SYMTAB_ENTRY_SIZE || v.symtab_count > S0_NPKG_MAX_SYMBOLS
+        || (is_v3 && v.symtab_count == 0u)) {
         return S0_ERR_NPKG_BAD_SYMTAB;
     }
     if (s0_u64_is_zero(v.metadata_len)
@@ -2006,9 +2467,33 @@ int s0_verify_npkg_structural(
         return S0_ERR_NPKG_UNALIGNED;
     }
 
+    if (is_v3) {
+        if ((v.flags & S0_NPKG_FLAG_HAS_PROOF_TABLE) == 0u) {
+            return S0_ERR_NPKG_V3_MISSING_PROOF;
+        }
+        if (v.verification_depth != S0_NPKG_V3_DEPTH_SPEC_VERIFIED) {
+            return S0_ERR_NPKG_V3_UNVERIFIED_DEPTH;
+        }
+        if (v.proof_table_count != v.symtab_count) {
+            return S0_ERR_NPKG_V3_MISSING_PROOF;
+        }
+        if (pt_entry_size != S0_NPTB_ENTRY_BYTES) {
+            return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+        }
+        if (s0_u64_is_zero(v.proof_table_len)) {
+            return S0_ERR_NPKG_V3_MISSING_PROOF;
+        }
+        if ((v.proof_table_off.lo & (S0_NPTB_ALIGN_8 - 1u)) != 0u) {
+            return S0_ERR_NPKG_UNALIGNED;
+        }
+        if (s0_u64_lt(v.proof_table_off, header_size_u64)) {
+            return S0_ERR_NPKG_OVERLAP;
+        }
+    }
+
     rc = s0_validate_npkg_sections_disjoint(
         file_len_u64,
-        s0_u64_from_u32(S0_NPKG_HEADER_SIZE),
+        header_size_u64,
         v.payload_off,
         v.payload_len,
         v.exec_text_off,
@@ -2031,9 +2516,13 @@ int s0_verify_npkg_structural(
     if (rc != S0_OK) { return rc; }
     rc = s0_checked_slice(bytes, len, v.approval_off, v.approval_len, &app_ptr, &app_len_sz);
     if (rc != S0_OK) { return rc; }
+    if (is_v3) {
+        rc = s0_checked_slice(bytes, len, v.proof_table_off, v.proof_table_len, &pt_ptr, &pt_len_sz);
+        if (rc != S0_OK) { return rc; }
+    }
 
     regions[reg_count].start = 0u;
-    regions[reg_count].end = S0_NPKG_HEADER_SIZE;
+    regions[reg_count].end = header_size_sz;
     reg_count++;
     if (symtab_len_sz > 0u) {
         regions[reg_count].start = (s0_usize)(symtab_ptr - bytes);
@@ -2065,6 +2554,11 @@ int s0_verify_npkg_structural(
         regions[reg_count].end = regions[reg_count].start + app_len_sz;
         reg_count++;
     }
+    if (is_v3 && pt_len_sz > 0u) {
+        regions[reg_count].start = (s0_usize)(pt_ptr - bytes);
+        regions[reg_count].end = regions[reg_count].start + pt_len_sz;
+        reg_count++;
+    }
 
     rc = s0_verify_zero_gaps(bytes, len, regions, reg_count);
     if (rc != S0_OK) {
@@ -2084,11 +2578,15 @@ int s0_verify_npkg_structural(
     if (!s0_ct_eq_32(sec_digest, v.witness_blake3)) { return S0_ERR_NPKG_SECTION_HASH_MISMATCH; }
     s0_blake3_256(app_ptr, app_len_sz, sec_digest);
     if (!s0_ct_eq_32(sec_digest, v.approval_blake3)) { return S0_ERR_NPKG_SECTION_HASH_MISMATCH; }
+    if (is_v3) {
+        s0_blake3_256(pt_ptr, pt_len_sz, sec_digest);
+        if (!s0_ct_eq_32(sec_digest, v.proof_table_blake3)) { return S0_ERR_NPKG_SECTION_HASH_MISMATCH; }
+    }
 
     rc = s0_validate_flat_symtab(
         symtab_ptr, symtab_len_sz, v.symtab_count,
-        v.total_file_len, v.exec_text_off, v.exec_text_len,
-        v.is_fat ? 1 : 0
+        v.total_file_len, header_size_u64, v.exec_text_off, v.exec_text_len,
+        v.is_fat ? 1 : 0, is_v3, &all_riscv64
     );
     if (rc != S0_OK) {
         return rc;
@@ -2099,9 +2597,23 @@ int s0_verify_npkg_structural(
         if (rc != S0_OK) {
             return rc;
         }
-    } else if (check_elf_wx && pay_len_sz >= 4u && pay_ptr[0] == 0x7fu
+    } else if (pay_len_sz >= 4u && pay_ptr[0] == 0x7fu
                && pay_ptr[1] == 'E' && pay_ptr[2] == 'L' && pay_ptr[3] == 'F') {
-        rc = s0_verify_elf64_wx(pay_ptr, pay_len_sz);
+        s0_u16 expected_em = all_riscv64 ? S0_ELF_EM_RISCV : 0u;
+        if (check_elf_wx) {
+            rc = s0_verify_elf64_wx_for_isa(pay_ptr, pay_len_sz, expected_em);
+            if (rc != S0_OK) {
+                return rc;
+            }
+        } else if (expected_em != 0u) {
+            if (pay_len_sz < 64u || s0_read_u16_le(pay_ptr, 18u) != expected_em) {
+                return S0_ERR_ELF_BAD_MACHINE;
+            }
+        }
+    }
+
+    if (is_v3) {
+        rc = s0_validate_v3_nptb_table(pt_ptr, pt_len_sz, symtab_ptr, exec_ptr, exec_len_sz, &v);
         if (rc != S0_OK) {
             return rc;
         }
@@ -2109,6 +2621,75 @@ int s0_verify_npkg_structural(
 
     if (out_view != 0) {
         s0_memcpy((s0_u8 *)out_view, (const s0_u8 *)&v, sizeof(v));
+    }
+    return S0_OK;
+}
+
+int s0_verify_npkg_v3_embedded_nld1(
+    const s0_u8 *bytes,
+    s0_usize len,
+    const s0_npkg_view *view,
+    const s0_nld1_policy *policy,
+    s0_nld1_arena *arena,
+    s0_u32 *out_replayed
+) {
+    const s0_u8 *pt_ptr;
+    s0_usize pt_len_sz;
+    s0_u32 idx;
+    int rc;
+
+    if (bytes == 0 || view == 0 || arena == 0) {
+        return S0_ERR_NULL_ARG;
+    }
+    if (view->version != S0_NPKG_VERSION_V3 || view->proof_table_count == 0u) {
+        return S0_ERR_NPKG_V3_MISSING_PROOF;
+    }
+    rc = s0_checked_slice(bytes, len, view->proof_table_off, view->proof_table_len,
+                          &pt_ptr, &pt_len_sz);
+    if (rc != S0_OK) {
+        return rc;
+    }
+    for (idx = 0u; idx < view->proof_table_count; idx++) {
+        const s0_u8 *e = pt_ptr + S0_NPTB_HEADER_BYTES + (s0_usize)idx * S0_NPTB_ENTRY_BYTES;
+        s0_u64 nld1_off = s0_read_u64_le(e, 160u);
+        s0_u64 nld1_len = s0_read_u64_le(e, 168u);
+        const s0_u8 *nld1_ptr;
+        s0_usize nld1_len_sz;
+        s0_usize root_len = 0u;
+        s0_u8 root_hash[32];
+        s0_nld1_summary nld1_sum;
+        s0_u32 d;
+        int found_root_thm = 0;
+
+        rc = s0_checked_slice(pt_ptr, pt_len_sz, nld1_off, nld1_len, &nld1_ptr, &nld1_len_sz);
+        if (rc != S0_OK) {
+            return rc;
+        }
+        rc = s0_validate_nul_padded_str(e + 192u, S0_NPTB_TARGET_ROOT_MAX, &root_len);
+        if (rc != S0_OK) {
+            return S0_ERR_NPKG_V3_BAD_PROOF_TABLE;
+        }
+        rc = s0_verify_nld1(nld1_ptr, nld1_len_sz, policy, arena, &nld1_sum);
+        if (rc != S0_OK) {
+            return rc;
+        }
+        if (nld1_sum.delta_decl_count == 0u || nld1_sum.thm_count == 0u) {
+            return S0_ERR_NPKG_V3_MISSING_PROOF;
+        }
+        s0_blake3_256(e + 192u, root_len, root_hash);
+        for (d = 0u; d < nld1_sum.delta_decl_count; d++) {
+            if (arena->decls[d].kind == S0_NLD1_DECL_THM
+                && s0_ct_eq_32(arena->decls[d].name_hash, root_hash)) {
+                found_root_thm = 1;
+                break;
+            }
+        }
+        if (!found_root_thm) {
+            return S0_ERR_NPKG_V3_MISSING_PROOF;
+        }
+    }
+    if (out_replayed != 0) {
+        *out_replayed = view->proof_table_count;
     }
     return S0_OK;
 }
@@ -2143,8 +2724,26 @@ int s0_verify_npkg_container(
             && !s0_ct_eq_32(v.artifact_blake3, auth->expected_artifact_blake3)) {
             return S0_ERR_NPKG_ARTIFACT_HASH_MISMATCH;
         }
+    } else if (auth->mode == S0_NPKG_AUTH_V3_PROOF_REPLAY) {
+        if (v.version != S0_NPKG_VERSION_V3) {
+            return S0_ERR_NPKG_BAD_VERSION;
+        }
+        if (auth->check_spec_id && !s0_ct_eq_32(v.spec_id, auth->expected_spec_id)) {
+            return S0_ERR_NPKG_SPEC_ID_MISMATCH;
+        }
+        if (auth->check_exec_text_blake3
+            && !s0_ct_eq_32(v.exec_text_blake3, auth->expected_exec_text_blake3)) {
+            return S0_ERR_NPKG_EXEC_TEXT_HASH_MISMATCH;
+        }
+        if (auth->check_artifact_blake3
+            && !s0_ct_eq_32(v.artifact_blake3, auth->expected_artifact_blake3)) {
+            return S0_ERR_NPKG_ARTIFACT_HASH_MISMATCH;
+        }
     } else if (auth->mode == S0_NPKG_AUTH_LMS_V1) {
         s0_u8 msg[S0_NPKG_LMS_MSG_V1_LEN];
+        if (!auth->allow_dev_ci_key && s0_is_dev_ci_lms_pubkey(auth->pk_bytes, auth->pk_len)) {
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
         s0_npkg_lms_signing_msg_v1(&v, msg);
         rc = s0_verify_lms_wire(auth->pk_bytes, auth->pk_len, auth->sig_bytes, auth->sig_len,
                                 msg, S0_NPKG_LMS_MSG_V1_LEN, 0);
@@ -2153,6 +2752,9 @@ int s0_verify_npkg_container(
         }
     } else if (auth->mode == S0_NPKG_AUTH_HSS_V1) {
         s0_u8 msg[S0_NPKG_LMS_MSG_V1_LEN];
+        if (!auth->allow_dev_ci_key && s0_is_dev_ci_lms_pubkey(auth->pk_bytes, auth->pk_len)) {
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
         s0_npkg_lms_signing_msg_v1(&v, msg);
         rc = s0_verify_hss_l2_wire(auth->pk_bytes, auth->pk_len, auth->sig_bytes, auth->sig_len,
                                    msg, S0_NPKG_LMS_MSG_V1_LEN, 0);
@@ -2161,6 +2763,9 @@ int s0_verify_npkg_container(
         }
     } else if (auth->mode == S0_NPKG_AUTH_LMS_V2) {
         s0_u8 msg[S0_NPKG_LMS_MSG_V2_LEN];
+        if (!auth->allow_dev_ci_key && s0_is_dev_ci_lms_pubkey(auth->pk_bytes, auth->pk_len)) {
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
         s0_npkg_lms_signing_msg_v2(&v, msg);
         rc = s0_verify_lms_wire(auth->pk_bytes, auth->pk_len, auth->sig_bytes, auth->sig_len,
                                 msg, S0_NPKG_LMS_MSG_V2_LEN, 0);
@@ -2169,14 +2774,57 @@ int s0_verify_npkg_container(
         }
     } else if (auth->mode == S0_NPKG_AUTH_HSS_V2) {
         s0_u8 msg[S0_NPKG_LMS_MSG_V2_LEN];
+        if (!auth->allow_dev_ci_key && s0_is_dev_ci_lms_pubkey(auth->pk_bytes, auth->pk_len)) {
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
         s0_npkg_lms_signing_msg_v2(&v, msg);
         rc = s0_verify_hss_l2_wire(auth->pk_bytes, auth->pk_len, auth->sig_bytes, auth->sig_len,
                                    msg, S0_NPKG_LMS_MSG_V2_LEN, 0);
         if (rc != S0_OK) {
             return S0_ERR_NPKG_LMS_SIGNATURE_INVALID;
         }
+    } else if (auth->mode == S0_NPKG_AUTH_LMS_V3) {
+        s0_u8 msg[S0_NPKG_LMS_MSG_V3_LEN];
+        if (v.version != S0_NPKG_VERSION_V3) {
+            return S0_ERR_NPKG_BAD_VERSION;
+        }
+        if (!auth->allow_dev_ci_key && s0_is_dev_ci_lms_pubkey(auth->pk_bytes, auth->pk_len)) {
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
+        s0_npkg_lms_signing_msg_v3(&v, msg);
+        rc = s0_verify_lms_wire(auth->pk_bytes, auth->pk_len, auth->sig_bytes, auth->sig_len,
+                                msg, S0_NPKG_LMS_MSG_V3_LEN, 0);
+        if (rc != S0_OK) {
+            return S0_ERR_NPKG_LMS_SIGNATURE_INVALID;
+        }
+    } else if (auth->mode == S0_NPKG_AUTH_HSS_V3) {
+        s0_u8 msg[S0_NPKG_LMS_MSG_V3_LEN];
+        if (v.version != S0_NPKG_VERSION_V3) {
+            return S0_ERR_NPKG_BAD_VERSION;
+        }
+        if (!auth->allow_dev_ci_key && s0_is_dev_ci_lms_pubkey(auth->pk_bytes, auth->pk_len)) {
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
+        s0_npkg_lms_signing_msg_v3(&v, msg);
+        rc = s0_verify_hss_l2_wire(auth->pk_bytes, auth->pk_len, auth->sig_bytes, auth->sig_len,
+                                   msg, S0_NPKG_LMS_MSG_V3_LEN, 0);
+        if (rc != S0_OK) {
+            return S0_ERR_NPKG_LMS_SIGNATURE_INVALID;
+        }
     } else {
         return S0_ERR_CLI_USAGE;
+    }
+
+    /* Unconditional embedded NLD1 replay for authenticated .npkg v3 containers. */
+    if (v.version == S0_NPKG_VERSION_V3 && auth->mode != S0_NPKG_AUTH_STRUCTURAL_ONLY) {
+        if (auth->nld1_arena == 0) {
+            return S0_ERR_NULL_ARG;
+        }
+        rc = s0_verify_npkg_v3_embedded_nld1(bytes, len, &v, auth->nld1_policy,
+                                             auth->nld1_arena, &v.replayed_nld1_count);
+        if (rc != S0_OK) {
+            return rc;
+        }
     }
 
     if (out_view != 0) {
@@ -2478,15 +3126,319 @@ static void s0_nld1_hash_and_render_name(
     }
 }
 
-static int s0_is_permitted_axiom_name(const char *name, s0_usize full_len) {
+static int s0_nld1_name_eq(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 name_idx,
+    const char *expected,
+    s0_usize expected_len
+) {
+    char buf[64];
+    s0_usize full_len = 0u;
+    if (name_idx == 0u) {
+        return 0;
+    }
+    s0_nld1_hash_and_render_name(arena, wire, name_idx, 0, buf, sizeof(buf), &full_len);
+    return (full_len == expected_len && s0_cstreq(buf, expected)) ? 1 : 0;
+}
+
+static int s0_nld1_level_is_succ_zero(const s0_nld1_arena *arena, s0_u32 lid) {
+    if (lid == 0u) {
+        return 0;
+    }
+    return (arena->level_tags[lid - 1u] == S0_NLD1_LVL_SUCC
+            && arena->level_c0[lid - 1u] == 0u) ? 1 : 0;
+}
+
+static int s0_nld1_level_is_param_eq(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 lid,
+    const s0_u8 expected_lp_hash[32]
+) {
+    s0_u8 param_hash[32];
+    if (lid == 0u || arena->level_tags[lid - 1u] != S0_NLD1_LVL_PARAM) {
+        return 0;
+    }
+    s0_nld1_hash_and_render_name(arena, wire, arena->level_c0[lid - 1u], param_hash, 0, 0u, 0);
+    return s0_ct_eq_32(param_hash, expected_lp_hash);
+}
+
+static int s0_nld1_expr_is_bvar(const s0_nld1_arena *arena, s0_u32 e, s0_u32 idx) {
+    return (arena->expr_tags[e] == S0_NLD1_EXPR_BVAR
+            && arena->expr_c0[e] == idx
+            && arena->expr_c1[e] == 0u) ? 1 : 0;
+}
+
+static int s0_nld1_expr_is_sort_zero(const s0_nld1_arena *arena, s0_u32 e) {
+    return (arena->expr_tags[e] == S0_NLD1_EXPR_SORT && arena->expr_c0[e] == 0u) ? 1 : 0;
+}
+
+static int s0_nld1_expr_is_sort_param(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 e,
+    const s0_u8 lp_hash[32]
+) {
+    return (arena->expr_tags[e] == S0_NLD1_EXPR_SORT
+            && s0_nld1_level_is_param_eq(arena, wire, arena->expr_c0[e], lp_hash)) ? 1 : 0;
+}
+
+static int s0_nld1_expr_is_const_0(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 e,
+    const char *name_str,
+    s0_usize name_len
+) {
+    return (arena->expr_tags[e] == S0_NLD1_EXPR_CONST
+            && arena->expr_c1[e] == 0u
+            && s0_nld1_name_eq(arena, wire, arena->expr_c0[e], name_str, name_len)) ? 1 : 0;
+}
+
+static int s0_nld1_expr_is_const_1_succ0(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 e,
+    const char *name_str,
+    s0_usize name_len
+) {
+    return (arena->expr_tags[e] == S0_NLD1_EXPR_CONST
+            && arena->expr_c1[e] == 1u
+            && s0_nld1_level_is_succ_zero(arena, arena->expr_c2[e])
+            && s0_nld1_name_eq(arena, wire, arena->expr_c0[e], name_str, name_len)) ? 1 : 0;
+}
+
+static int s0_nld1_expr_is_const_1_param(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 e,
+    const char *name_str,
+    s0_usize name_len,
+    const s0_u8 lp_hash[32]
+) {
+    return (arena->expr_tags[e] == S0_NLD1_EXPR_CONST
+            && arena->expr_c1[e] == 1u
+            && s0_nld1_level_is_param_eq(arena, wire, arena->expr_c2[e], lp_hash)
+            && s0_nld1_name_eq(arena, wire, arena->expr_c0[e], name_str, name_len)) ? 1 : 0;
+}
+
+static int s0_nld1_match_app(const s0_nld1_arena *arena, s0_u32 e, s0_u32 *fn_out, s0_u32 *arg_out) {
+    if (arena->expr_tags[e] != S0_NLD1_EXPR_APP) {
+        return 0;
+    }
+    *fn_out = arena->expr_c0[e];
+    *arg_out = arena->expr_c1[e];
+    return 1;
+}
+
+static int s0_nld1_match_forall(
+    const s0_nld1_arena *arena,
+    s0_u32 e,
+    s0_u32 expected_binfo,
+    s0_u32 *ty_out,
+    s0_u32 *body_out
+) {
+    if (arena->expr_tags[e] != S0_NLD1_EXPR_FORALL || arena->expr_c2[e] != expected_binfo) {
+        return 0;
+    }
+    *ty_out = arena->expr_c0[e];
+    *body_out = arena->expr_c1[e];
+    return 1;
+}
+
+/* Pin exact Lean 4.35 propext:
+ *   levelParams = []
+ *   ∀ {a : Sort 0} {b : Sort 0}, Iff a b -> Eq.{Succ 0} (Sort 0) a b */
+static int s0_nld1_verify_axiom_propext(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 lp_len,
+    s0_u32 type_expr
+) {
+    s0_u32 ty0, b0, ty1, b1, ty2, b2;
+    s0_u32 fn0, arg0, fn1, arg1, fn2, arg2;
+
+    if (lp_len != 0u) {
+        return 0;
+    }
+    if (!s0_nld1_match_forall(arena, type_expr, 1u, &ty0, &b0)
+        || !s0_nld1_expr_is_sort_zero(arena, ty0)) {
+        return 0;
+    }
+    if (!s0_nld1_match_forall(arena, b0, 1u, &ty1, &b1)
+        || !s0_nld1_expr_is_sort_zero(arena, ty1)) {
+        return 0;
+    }
+    if (!s0_nld1_match_forall(arena, b1, 0u, &ty2, &b2)) {
+        return 0;
+    }
+    /* ty2 = App(App(Const("Iff", []), BVar(1)), BVar(0)) */
+    if (!s0_nld1_match_app(arena, ty2, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 0u)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &arg1)
+        || !s0_nld1_expr_is_bvar(arena, arg1, 1u)
+        || !s0_nld1_expr_is_const_0(arena, wire, fn1, "Iff", 3u)) {
+        return 0;
+    }
+    /* b2 = App(App(App(Const("Eq", [Succ 0]), Sort 0), BVar(2)), BVar(1)) */
+    if (!s0_nld1_match_app(arena, b2, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 1u)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &arg1)
+        || !s0_nld1_expr_is_bvar(arena, arg1, 2u)
+        || !s0_nld1_match_app(arena, fn1, &fn2, &arg2)
+        || !s0_nld1_expr_is_sort_zero(arena, arg2)
+        || !s0_nld1_expr_is_const_1_succ0(arena, wire, fn2, "Eq", 2u)) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Pin exact Lean 4.35 Classical.choice:
+ *   levelParams = [u]
+ *   ∀ {α : Sort u}, Nonempty.{u} α -> α */
+static int s0_nld1_verify_axiom_classical_choice(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 lp_len,
+    s0_u32 lp0,
+    s0_u32 type_expr
+) {
+    s0_u8 lp_hash[32];
+    s0_u32 ty0, b0, ty1, b1;
+    s0_u32 fn0, arg0;
+
+    if (lp_len != 1u || lp0 == 0u) {
+        return 0;
+    }
+    s0_nld1_hash_and_render_name(arena, wire, lp0, lp_hash, 0, 0u, 0);
+    if (!s0_nld1_match_forall(arena, type_expr, 1u, &ty0, &b0)
+        || !s0_nld1_expr_is_sort_param(arena, wire, ty0, lp_hash)) {
+        return 0;
+    }
+    if (!s0_nld1_match_forall(arena, b0, 0u, &ty1, &b1)
+        || !s0_nld1_expr_is_bvar(arena, b1, 1u)) {
+        return 0;
+    }
+    if (!s0_nld1_match_app(arena, ty1, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 0u)
+        || !s0_nld1_expr_is_const_1_param(arena, wire, fn0, "Nonempty", 8u, lp_hash)) {
+        return 0;
+    }
+    return 1;
+}
+
+/* Pin exact Lean 4.35 Quot.sound:
+ *   levelParams = [u]
+ *   ∀ {α : Sort u} {r : α -> α -> Sort 0} {a : α} {b : α},
+ *     r a b -> Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b) */
+static int s0_nld1_verify_axiom_quot_sound(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 lp_len,
+    s0_u32 lp0,
+    s0_u32 type_expr
+) {
+    s0_u8 lp_hash[32];
+    s0_u32 ty_alpha, b_alpha;
+    s0_u32 ty_r, b_r, ty_r0, b_r0, ty_r1, b_r1;
+    s0_u32 ty_a, b_a, ty_b, b_b;
+    s0_u32 ty_rab, body_eq;
+    s0_u32 fn0, arg0, fn1, arg1, fn2, arg2;
+    s0_u32 eq_ty, eq_lhs, eq_rhs;
+
+    if (lp_len != 1u || lp0 == 0u) {
+        return 0;
+    }
+    s0_nld1_hash_and_render_name(arena, wire, lp0, lp_hash, 0, 0u, 0);
+
+    /* {α : Sort u} */
+    if (!s0_nld1_match_forall(arena, type_expr, 1u, &ty_alpha, &b_alpha)
+        || !s0_nld1_expr_is_sort_param(arena, wire, ty_alpha, lp_hash)) {
+        return 0;
+    }
+    /* {r : α -> α -> Sort 0} */
+    if (!s0_nld1_match_forall(arena, b_alpha, 1u, &ty_r, &b_r)
+        || !s0_nld1_match_forall(arena, ty_r, 0u, &ty_r0, &b_r0)
+        || !s0_nld1_expr_is_bvar(arena, ty_r0, 0u)
+        || !s0_nld1_match_forall(arena, b_r0, 0u, &ty_r1, &b_r1)
+        || !s0_nld1_expr_is_bvar(arena, ty_r1, 1u)
+        || !s0_nld1_expr_is_sort_zero(arena, b_r1)) {
+        return 0;
+    }
+    /* {a : α} {b : α} */
+    if (!s0_nld1_match_forall(arena, b_r, 1u, &ty_a, &b_a)
+        || !s0_nld1_expr_is_bvar(arena, ty_a, 1u)
+        || !s0_nld1_match_forall(arena, b_a, 1u, &ty_b, &b_b)
+        || !s0_nld1_expr_is_bvar(arena, ty_b, 2u)) {
+        return 0;
+    }
+    /* r a b -> Eq.{u} (Quot.{u} α r) (Quot.mk.{u} α r a) (Quot.mk.{u} α r b) */
+    if (!s0_nld1_match_forall(arena, b_b, 0u, &ty_rab, &body_eq)) {
+        return 0;
+    }
+    if (!s0_nld1_match_app(arena, ty_rab, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 0u)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &arg1)
+        || !s0_nld1_expr_is_bvar(arena, arg1, 1u)
+        || !s0_nld1_expr_is_bvar(arena, fn1, 2u)) {
+        return 0;
+    }
+    /* body_eq = App(App(App(Const("Eq", [u]), eq_ty), eq_lhs), eq_rhs) */
+    if (!s0_nld1_match_app(arena, body_eq, &fn0, &eq_rhs)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &eq_lhs)
+        || !s0_nld1_match_app(arena, fn1, &fn2, &eq_ty)
+        || !s0_nld1_expr_is_const_1_param(arena, wire, fn2, "Eq", 2u, lp_hash)) {
+        return 0;
+    }
+    /* eq_ty = App(App(Const("Quot", [u]), BVar(4)), BVar(3)) */
+    if (!s0_nld1_match_app(arena, eq_ty, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 3u)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &arg1)
+        || !s0_nld1_expr_is_bvar(arena, arg1, 4u)
+        || !s0_nld1_expr_is_const_1_param(arena, wire, fn1, "Quot", 4u, lp_hash)) {
+        return 0;
+    }
+    /* eq_lhs = App(App(App(Const("Quot.mk", [u]), BVar(4)), BVar(3)), BVar(2)) */
+    if (!s0_nld1_match_app(arena, eq_lhs, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 2u)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &arg1)
+        || !s0_nld1_expr_is_bvar(arena, arg1, 3u)
+        || !s0_nld1_match_app(arena, fn1, &fn2, &arg2)
+        || !s0_nld1_expr_is_bvar(arena, arg2, 4u)
+        || !s0_nld1_expr_is_const_1_param(arena, wire, fn2, "Quot.mk", 7u, lp_hash)) {
+        return 0;
+    }
+    /* eq_rhs = App(App(App(Const("Quot.mk", [u]), BVar(4)), BVar(3)), BVar(1)) */
+    if (!s0_nld1_match_app(arena, eq_rhs, &fn0, &arg0)
+        || !s0_nld1_expr_is_bvar(arena, arg0, 1u)
+        || !s0_nld1_match_app(arena, fn0, &fn1, &arg1)
+        || !s0_nld1_expr_is_bvar(arena, arg1, 3u)
+        || !s0_nld1_match_app(arena, fn1, &fn2, &arg2)
+        || !s0_nld1_expr_is_bvar(arena, arg2, 4u)
+        || !s0_nld1_expr_is_const_1_param(arena, wire, fn2, "Quot.mk", 7u, lp_hash)) {
+        return 0;
+    }
+    return 1;
+}
+
+static int s0_verify_permitted_axiom_decl(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    const char *name,
+    s0_usize full_len,
+    s0_u32 lp_len,
+    s0_u32 lp0,
+    s0_u32 type_expr
+) {
     if (full_len == 7u && s0_cstreq(name, "propext")) {
-        return 1;
+        return s0_nld1_verify_axiom_propext(arena, wire, lp_len, type_expr);
     }
     if (full_len == 16u && s0_cstreq(name, "Classical.choice")) {
-        return 1;
+        return s0_nld1_verify_axiom_classical_choice(arena, wire, lp_len, lp0, type_expr);
     }
     if (full_len == 10u && s0_cstreq(name, "Quot.sound")) {
-        return 1;
+        return s0_nld1_verify_axiom_quot_sound(arena, wire, lp_len, lp0, type_expr);
     }
     return 0;
 }
@@ -2507,7 +3459,12 @@ static int s0_is_forbidden_native_const(const char *name, s0_usize full_len) {
     return 0;
 }
 
-static int s0_nld1_check_decl_cycles(s0_nld1_arena *arena, s0_u32 decl_count, s0_u32 expr_count) {
+static int s0_nld1_check_decl_cycles(
+    s0_nld1_arena *arena,
+    const s0_u8 *wire,
+    s0_u32 decl_count,
+    s0_u32 expr_count
+) {
     s0_u32 d;
     s0_u32 i;
 
@@ -2522,7 +3479,8 @@ static int s0_nld1_check_decl_cycles(s0_nld1_arena *arena, s0_u32 decl_count, s0
     arena->expr_mark_gen = 0u;
 
     /* For each delta Def/Thm/Opaque, iteratively traverse its type & value exprs
-     * to record edges to any delta Def/Thm/Opaque declaration referenced by Const. */
+     * to record edges to any delta Def/Thm/Opaque declaration referenced by Const,
+     * matching by canonical dotted-name BLAKE3 hash (prevents name_table alias bypass). */
     for (d = 0u; d < decl_count; d++) {
         s0_u8 kind = arena->decls[d].kind;
         s0_u32 sp = 0u;
@@ -2544,9 +3502,12 @@ static int s0_nld1_check_decl_cycles(s0_nld1_arena *arena, s0_u32 decl_count, s0
             etag = arena->expr_tags[e];
             if (etag == S0_NLD1_EXPR_CONST) {
                 s0_u32 cname = arena->expr_c0[e];
+                s0_u8 cname_hash[32];
                 s0_u32 tgt;
+                s0_nld1_hash_and_render_name(arena, wire, cname, cname_hash, 0, 0u, 0);
                 for (tgt = 0u; tgt < decl_count; tgt++) {
-                    if (arena->decls[tgt].name_idx == cname) {
+                    if (arena->decls[tgt].name_idx == cname
+                        || s0_ct_eq_32(arena->decls[tgt].name_hash, cname_hash)) {
                         s0_u8 tkind = arena->decls[tgt].kind;
                         if (tkind == S0_NLD1_DECL_DEF || tkind == S0_NLD1_DECL_THM
                             || tkind == S0_NLD1_DECL_OPAQUE) {
@@ -2770,6 +3731,9 @@ int s0_verify_nld1(
         s0_u32 depth;
         rc = s0_cur_u8(&cur, &tag);
         if (rc != S0_OK) { return rc; }
+        arena->level_tags[i - 1u] = tag;
+        arena->level_c0[i - 1u] = 0u;
+        arena->level_c1[i - 1u] = 0u;
         if (tag == S0_NLD1_LVL_SUCC) {
             s0_u32 a;
             s0_u32 da;
@@ -2778,6 +3742,7 @@ int s0_verify_nld1(
             if (a >= i) { return S0_ERR_NLD1_INVALID_INDEX; }
             da = (a == 0u) ? 0u : (s0_u32)arena->level_depths[a - 1u];
             depth = da + 1u;
+            arena->level_c0[i - 1u] = a;
         } else if (tag == S0_NLD1_LVL_MAX || tag == S0_NLD1_LVL_IMAX) {
             s0_u32 a;
             s0_u32 b;
@@ -2791,12 +3756,15 @@ int s0_verify_nld1(
             da = (a == 0u) ? 0u : (s0_u32)arena->level_depths[a - 1u];
             db = (b == 0u) ? 0u : (s0_u32)arena->level_depths[b - 1u];
             depth = ((da > db) ? da : db) + 1u;
+            arena->level_c0[i - 1u] = a;
+            arena->level_c1[i - 1u] = b;
         } else if (tag == S0_NLD1_LVL_PARAM) {
             s0_u32 nm;
             rc = s0_cur_var_u32(&cur, &nm);
             if (rc != S0_OK) { return rc; }
             if (nm == 0u || nm > sum.name_table_len) { return S0_ERR_NLD1_INVALID_INDEX; }
             depth = 1u;
+            arena->level_c0[i - 1u] = nm;
         } else {
             return S0_ERR_NLD1_INVALID_TAG;
         }
@@ -2821,14 +3789,18 @@ int s0_verify_nld1(
             s0_u64 bv;
             rc = s0_cur_var_u64(&cur, &bv);
             if (rc != S0_OK) { return rc; }
+            arena->expr_c0[i] = bv.lo;
+            arena->expr_c1[i] = bv.hi;
         } else if (tag == S0_NLD1_EXPR_SORT) {
             s0_u32 lid;
             rc = s0_cur_var_u32(&cur, &lid);
             if (rc != S0_OK) { return rc; }
             if (lid > sum.level_table_len) { return S0_ERR_NLD1_INVALID_INDEX; }
+            arena->expr_c0[i] = lid;
         } else if (tag == S0_NLD1_EXPR_CONST) {
             s0_u32 nm;
             s0_u32 us_len;
+            s0_u32 first_uid = 0u;
             s0_u32 k;
             char name_buf[64];
             s0_usize full_len = 0u;
@@ -2843,12 +3815,17 @@ int s0_verify_nld1(
                 rc = s0_cur_var_u32(&cur, &uid);
                 if (rc != S0_OK) { return rc; }
                 if (uid > sum.level_table_len) { return S0_ERR_NLD1_INVALID_INDEX; }
+                if (k == 0u) {
+                    first_uid = uid;
+                }
             }
             s0_nld1_hash_and_render_name(arena, wire, nm, 0, name_buf, sizeof(name_buf), &full_len);
             if (s0_is_forbidden_native_const(name_buf, full_len)) {
                 return S0_ERR_NLD1_FORBIDDEN_AXIOM;
             }
             arena->expr_c0[i] = nm;
+            arena->expr_c1[i] = us_len;
+            arena->expr_c2[i] = first_uid;
         } else if (tag == S0_NLD1_EXPR_APP) {
             s0_u32 fn_e;
             s0_u32 arg_e;
@@ -2887,6 +3864,7 @@ int s0_verify_nld1(
             depth = ((dt > db) ? dt : db) + 1u;
             arena->expr_c0[i] = ty;
             arena->expr_c1[i] = body;
+            arena->expr_c2[i] = (s0_u32)binfo;
         } else if (tag == S0_NLD1_EXPR_LET) {
             s0_u32 dname;
             int nondep;
@@ -2956,6 +3934,7 @@ int s0_verify_nld1(
         s0_u8 ktag;
         s0_u32 nm;
         s0_u32 lp_len;
+        s0_u32 lp0 = 0u;
         s0_u32 type_expr;
         s0_u32 k;
         s0_u32 prev;
@@ -2978,6 +3957,9 @@ int s0_verify_nld1(
             rc = s0_cur_var_u32(&cur, &lp);
             if (rc != S0_OK) { return rc; }
             if (lp == 0u || lp > sum.name_table_len) { return S0_ERR_NLD1_INVALID_INDEX; }
+            if (k == 0u) {
+                lp0 = lp;
+            }
         }
 
         rc = s0_cur_var_u32(&cur, &type_expr);
@@ -3002,7 +3984,8 @@ int s0_verify_nld1(
         }
 
         if (ktag == S0_NLD1_DECL_AXIOM) {
-            if (!s0_is_permitted_axiom_name(name_buf, full_len)) {
+            if (!s0_verify_permitted_axiom_decl(arena, wire, name_buf, full_len,
+                                                lp_len, lp0, type_expr)) {
                 return S0_ERR_NLD1_FORBIDDEN_AXIOM;
             }
             sum.axiom_count++;
@@ -3128,7 +4111,7 @@ int s0_verify_nld1(
     }
 
     /* Check delta Def/Thm/Opaque declaration dependency graph acyclicity. */
-    rc = s0_nld1_check_decl_cycles(arena, sum.delta_decl_count, sum.expr_table_len);
+    rc = s0_nld1_check_decl_cycles(arena, wire, sum.delta_decl_count, sum.expr_table_len);
     if (rc != S0_OK) {
         return rc;
     }
@@ -3157,6 +4140,7 @@ static int s0_cli_read_file(const char *path, s0_u8 *buf, s0_usize cap, s0_usize
     FILE *fp;
     s0_usize total = 0u;
     s0_usize n;
+    s0_u8 probe;
     fp = fopen(path, "rb");
     if (fp == 0) {
         return S0_ERR_IO;
@@ -3165,10 +4149,21 @@ static int s0_cli_read_file(const char *path, s0_u8 *buf, s0_usize cap, s0_usize
         n = (s0_usize)fread(buf + total, 1u, cap - total, fp);
         total += n;
         if (n == 0u) {
+            if (ferror(fp)) {
+                fclose(fp);
+                return S0_ERR_IO;
+            }
             break;
         }
     }
-    if (!feof(fp)) {
+    if (total == cap) {
+        /* Read up to cap + 1 bytes: accept exact length == cap iff EOF reached. */
+        n = (s0_usize)fread(&probe, 1u, 1u, fp);
+        if (n != 0u || ferror(fp) || !feof(fp)) {
+            fclose(fp);
+            return S0_ERR_IO;
+        }
+    } else if (!feof(fp)) {
         fclose(fp);
         return S0_ERR_IO;
     }
@@ -3200,16 +4195,22 @@ static int s0_parse_u32_dec(const char *s, s0_u32 *out) {
 }
 
 static void s0_cli_usage(void) {
+    fprintf(stderr, "Usage:\n");
     fprintf(stderr,
-        "Usage:\n"
         "  nld1_stage0_check npkg <file> [--pin-spec <hex64> --pin-exec <hex64> [--pin-artifact <hex64>]]\n"
-        "                                [--lms-pk <file> --lms-sig <file> [--v2]]\n"
-        "                                [--hss-pk <file> --hss-sig <file> [--v2]]\n"
+        "                                [--lms-pk <file> --lms-sig <file> [--v2|--v3] [--allow-dev-ci-key]]\n"
+        "                                [--hss-pk <file> --hss-sig <file> [--v2|--v3] [--allow-dev-ci-key]]\n"
+    );
+    fprintf(stderr,
+        "                                [--pin-base <hex64>] [--pin-base-decls <u32>]\n"
+        "                                [--insecure-structural-only]\n"
         "  nld1_stage0_check nld1 <file> [--pin-base <hex64>] [--pin-base-decls <u32>]\n"
+    );
+    fprintf(stderr,
         "  nld1_stage0_check blake3 <file>\n"
         "  nld1_stage0_check shake256 <file>\n"
-        "  nld1_stage0_check lms-verify <pk> <sig> <msg>\n"
-        "  nld1_stage0_check hss-verify <pk> <sig> <msg>\n"
+        "  nld1_stage0_check lms-verify <pk> <sig> <msg> [--allow-dev-ci-key]\n"
+        "  nld1_stage0_check hss-verify <pk> <sig> <msg> [--allow-dev-ci-key]\n"
     );
 }
 
@@ -3253,7 +4254,10 @@ int main(int argc, char **argv) {
     if (s0_cstreq(argv[1], "lms-verify") || s0_cstreq(argv[1], "hss-verify")) {
         s0_usize pk_len = 0u;
         s0_usize sig_len = 0u;
-        if (argc != 5) {
+        int allow_dev_key = 0;
+        if (argc == 6 && s0_cstreq(argv[5], "--allow-dev-ci-key")) {
+            allow_dev_key = 1;
+        } else if (argc != 5) {
             s0_cli_usage();
             return S0_ERR_CLI_USAGE;
         }
@@ -3263,6 +4267,10 @@ int main(int argc, char **argv) {
         if (rc != S0_OK) { return rc; }
         rc = s0_cli_read_file(argv[4], g_cli_buf, S0_CLI_MAX_FILE, &file_len);
         if (rc != S0_OK) { return rc; }
+        if (!allow_dev_key && s0_is_dev_ci_lms_pubkey(g_cli_pk, pk_len)) {
+            fprintf(stderr, "FAIL %s\n", s0_err_str(S0_ERR_DEV_KEY_FORBIDDEN));
+            return S0_ERR_DEV_KEY_FORBIDDEN;
+        }
         if (s0_cstreq(argv[1], "lms-verify")) {
             s0_lms_sig_hdr hdr;
             rc = s0_verify_lms_wire(g_cli_pk, pk_len, g_cli_sig, sig_len, g_cli_buf, file_len, &hdr);
@@ -3288,34 +4296,52 @@ int main(int argc, char **argv) {
     if (s0_cstreq(argv[1], "npkg")) {
         s0_npkg_auth auth;
         s0_npkg_view view;
+        s0_nld1_policy nld1_pol;
         int i;
         int has_spec = 0;
         int has_exec = 0;
         int use_lms = 0;
         int use_hss = 0;
         int use_v2 = 0;
+        int use_v3 = 0;
+        int insecure_structural_only = 0;
+        int is_v3_file = 0;
         const char *pk_path = 0;
         const char *sig_path = 0;
         s0_usize pk_len = 0u;
         s0_usize sig_len = 0u;
 
         s0_memset((s0_u8 *)&auth, 0u, sizeof(auth));
-        auth.mode = S0_NPKG_AUTH_STRUCTURAL_ONLY;
+        s0_memset((s0_u8 *)&nld1_pol, 0u, sizeof(nld1_pol));
+        nld1_pol.reject_unpinned_nested = 1;
         auth.check_elf_wx = 1;
+        auth.nld1_policy = &nld1_pol;
+        auth.nld1_arena = &g_cli_arena;
 
         for (i = 3; i < argc; i++) {
             if (s0_cstreq(argv[i], "--pin-spec") && i + 1 < argc) {
                 rc = s0_hex_decode_32(argv[++i], auth.expected_spec_id);
                 if (rc != S0_OK) { return rc; }
                 has_spec = 1;
+                auth.check_spec_id = 1;
             } else if (s0_cstreq(argv[i], "--pin-exec") && i + 1 < argc) {
                 rc = s0_hex_decode_32(argv[++i], auth.expected_exec_text_blake3);
                 if (rc != S0_OK) { return rc; }
                 has_exec = 1;
+                auth.check_exec_text_blake3 = 1;
             } else if (s0_cstreq(argv[i], "--pin-artifact") && i + 1 < argc) {
                 rc = s0_hex_decode_32(argv[++i], auth.expected_artifact_blake3);
                 if (rc != S0_OK) { return rc; }
                 auth.check_artifact_blake3 = 1;
+            } else if (s0_cstreq(argv[i], "--pin-base") && i + 1 < argc) {
+                rc = s0_hex_decode_32(argv[++i], nld1_pol.expected_base_closure_blake3);
+                if (rc != S0_OK) { return rc; }
+                nld1_pol.pin_base_closure = 1;
+            } else if (s0_cstreq(argv[i], "--pin-base-decls") && i + 1 < argc) {
+                if (!s0_parse_u32_dec(argv[++i], &nld1_pol.expected_base_decl_count)) {
+                    return S0_ERR_CLI_USAGE;
+                }
+                nld1_pol.pin_base_decl_count = 1;
             } else if (s0_cstreq(argv[i], "--lms-pk") && i + 1 < argc) {
                 pk_path = argv[++i];
                 use_lms = 1;
@@ -3330,10 +4356,36 @@ int main(int argc, char **argv) {
                 use_hss = 1;
             } else if (s0_cstreq(argv[i], "--v2")) {
                 use_v2 = 1;
+            } else if (s0_cstreq(argv[i], "--v3")) {
+                use_v3 = 1;
+            } else if (s0_cstreq(argv[i], "--allow-dev-ci-key")) {
+                auth.allow_dev_ci_key = 1;
+            } else if (s0_cstreq(argv[i], "--insecure-structural-only")) {
+                insecure_structural_only = 1;
             } else {
                 s0_cli_usage();
                 return S0_ERR_CLI_USAGE;
             }
+        }
+
+        if (use_v2 && use_v3) {
+            s0_cli_usage();
+            return S0_ERR_CLI_USAGE;
+        }
+
+        rc = s0_cli_read_file(argv[2], g_cli_buf, S0_CLI_MAX_FILE, &file_len);
+        if (rc != S0_OK) {
+            fprintf(stderr, "FAIL %s: cannot read %s\n", s0_err_str(rc), argv[2]);
+            return rc;
+        }
+
+        if (file_len >= 12u
+            && g_cli_buf[0] == 'N' && g_cli_buf[1] == 'P'
+            && g_cli_buf[2] == 'K' && g_cli_buf[3] == 'G'
+            && g_cli_buf[4] == 3u && g_cli_buf[5] == 0u
+            && g_cli_buf[6] == 0u && g_cli_buf[7] == 0u
+            && s0_read_u32_le(g_cli_buf, 8u) == S0_NPKG_VERSION_V3) {
+            is_v3_file = 1;
         }
 
         if (has_spec || has_exec) {
@@ -3356,25 +4408,37 @@ int main(int argc, char **argv) {
             auth.sig_bytes = g_cli_sig;
             auth.sig_len = sig_len;
             if (use_lms) {
-                auth.mode = use_v2 ? S0_NPKG_AUTH_LMS_V2 : S0_NPKG_AUTH_LMS_V1;
+                if (use_v3 || (is_v3_file && !use_v2)) {
+                    auth.mode = S0_NPKG_AUTH_LMS_V3;
+                } else {
+                    auth.mode = use_v2 ? S0_NPKG_AUTH_LMS_V2 : S0_NPKG_AUTH_LMS_V1;
+                }
             } else {
-                auth.mode = use_v2 ? S0_NPKG_AUTH_HSS_V2 : S0_NPKG_AUTH_HSS_V1;
+                if (use_v3 || (is_v3_file && !use_v2)) {
+                    auth.mode = S0_NPKG_AUTH_HSS_V3;
+                } else {
+                    auth.mode = use_v2 ? S0_NPKG_AUTH_HSS_V2 : S0_NPKG_AUTH_HSS_V1;
+                }
             }
+        } else if (is_v3_file && !insecure_structural_only) {
+            auth.mode = S0_NPKG_AUTH_V3_PROOF_REPLAY;
+        } else if (insecure_structural_only) {
+            auth.mode = S0_NPKG_AUTH_STRUCTURAL_ONLY;
+        } else {
+            fprintf(stderr, "FAIL %s: supply --pin-spec/--pin-exec, --lms-pk/--hss-pk, .npkg v3 proofs, or explicit --insecure-structural-only\n",
+                    s0_err_str(S0_ERR_NPKG_AUTH_REQUIRED));
+            return S0_ERR_NPKG_AUTH_REQUIRED;
         }
 
-        rc = s0_cli_read_file(argv[2], g_cli_buf, S0_CLI_MAX_FILE, &file_len);
-        if (rc != S0_OK) {
-            fprintf(stderr, "FAIL %s: cannot read %s\n", s0_err_str(rc), argv[2]);
-            return rc;
-        }
         rc = s0_verify_npkg_container(g_cli_buf, file_len, &auth, &view);
         if (rc != S0_OK) {
             fprintf(stderr, "FAIL %s\n", s0_err_str(rc));
             return rc;
         }
-        printf("OK npkg version=%u fat=%u symbols=%u fat_slices=%u\n",
+        printf("OK npkg version=%u fat=%u symbols=%u fat_slices=%u replayed_nld1=%u\n",
                (unsigned int)view.version, (unsigned int)view.is_fat,
-               (unsigned int)view.symtab_count, (unsigned int)view.fat_slice_count);
+               (unsigned int)view.symtab_count, (unsigned int)view.fat_slice_count,
+               (unsigned int)view.replayed_nld1_count);
         return S0_OK;
     }
 

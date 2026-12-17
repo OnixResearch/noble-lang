@@ -268,6 +268,16 @@ static void test_write_u32_le(s0_u8 out[4], s0_u32 v) {
     out[3] = (s0_u8)((v >> 24) & 0xffu);
 }
 
+static void test_write_u16_le(s0_u8 out[2], s0_u16 v) {
+    out[0] = (s0_u8)(v & 0xffu);
+    out[1] = (s0_u8)((v >> 8) & 0xffu);
+}
+
+static void test_write_u64_le_u32(s0_u8 out[8], s0_u32 lo, s0_u32 hi) {
+    test_write_u32_le(out, lo);
+    test_write_u32_le(out + 4u, hi);
+}
+
 static s0_u32 test_read_u32_le(const s0_u8 *b, s0_usize off) {
     return ((s0_u32)b[off])
          | ((s0_u32)b[off + 1u] << 8)
@@ -335,6 +345,44 @@ static void test_build_lms_tree(
     }
 
     test_write_u32_be(out_pk, lms_type);
+    test_write_u32_be(out_pk + 4u, S0_LMOTS_SHAKE_N32_W8);
+    memcpy(out_pk + 8u, tree_i, 16u);
+    memcpy(out_pk + 24u, g_tree_nodes[1], 32u);
+}
+
+/* Full height-5 LMS tree builder matching TestLmsH5::from_seed (all 32 leaves). */
+static void test_build_full_lms_h5_tree(
+    const s0_u8 tree_i[16],
+    const s0_u8 seed[32],
+    s0_u8 out_pk[S0_LMS_PUBKEY_BYTES]
+) {
+    s0_u32 q;
+    s0_u32 r;
+    for (q = 0u; q < S0_LMS_H5_MAX_LEAVES; q++) {
+        s0_u8 q_be[4];
+        s0_u8 zs[S0_LMOTS_P][32];
+        s0_u8 kc[32];
+        unsigned int i;
+        test_write_u32_be(q_be, q);
+        for (i = 0u; i < S0_LMOTS_P; i++) {
+            s0_u8 tmp[32];
+            s0_u8 next[32];
+            unsigned int j;
+            test_lmots_secret_x(tree_i, q, (s0_u16)i, seed, tmp);
+            for (j = 0u; j < 255u; j++) {
+                s0_lmots_chain_step(tree_i, q_be, (s0_u16)i, (s0_u8)j, tmp, next);
+                memcpy(tmp, next, 32u);
+            }
+            memcpy(zs[i], tmp, 32u);
+        }
+        s0_lmots_derive_kc(tree_i, q_be, zs, kc);
+        s0_lms_leaf_hash(tree_i, S0_LMS_H5_MAX_LEAVES, q, kc, g_tree_nodes[S0_LMS_H5_MAX_LEAVES + q]);
+    }
+    for (r = S0_LMS_H5_MAX_LEAVES - 1u; r >= 1u; r--) {
+        s0_lms_internal_hash(tree_i, r, g_tree_nodes[2u * r], g_tree_nodes[2u * r + 1u],
+                             g_tree_nodes[r]);
+    }
+    test_write_u32_be(out_pk, S0_LMS_SHAKE_M32_H5);
     test_write_u32_be(out_pk + 4u, S0_LMOTS_SHAKE_N32_W8);
     memcpy(out_pk + 8u, tree_i, 16u);
     memcpy(out_pk + 24u, g_tree_nodes[1], 32u);
@@ -1067,73 +1115,113 @@ static void nb_finish(
     (void)s0_nld1_seal_digest(b->buf, b->len, 0);
 }
 
-/* Build a rich valid NLD1 delta containing all 3 permitted axioms + Def + Thm + Ind. */
+/* Build a rich valid NLD1 delta containing all 3 canonical Lean 4.35 permitted axioms
+ * (propext, Classical.choice, Quot.sound with exact type shapes) + Def + Thm + Ind. */
 static void build_valid_nld1(nld1_builder *b, const s0_u8 base_hash[32]) {
     nb_init(b);
-    /* Strings (0..9):
-     * 0:"propext", 1:"Classical", 2:"choice", 3:"Quot", 4:"sound",
-     * 5:"MyDef", 6:"MyThm", 7:"x", 8:"42", 9:"MyInd" */
-    nb_str(b, "propext");
-    nb_str(b, "Classical");
-    nb_str(b, "choice");
-    nb_str(b, "Quot");
-    nb_str(b, "sound");
-    nb_str(b, "MyDef");
-    nb_str(b, "MyThm");
-    nb_str(b, "x");
-    nb_str(b, "42");
-    nb_str(b, "MyInd");
+    /* Strings (0..14 = 15 strings) */
+    nb_str(b, "propext");    /* 0 */
+    nb_str(b, "Classical");  /* 1 */
+    nb_str(b, "choice");     /* 2 */
+    nb_str(b, "Quot");       /* 3 */
+    nb_str(b, "sound");      /* 4 */
+    nb_str(b, "MyDef");      /* 5 */
+    nb_str(b, "MyThm");      /* 6 */
+    nb_str(b, "x");          /* 7 */
+    nb_str(b, "42");         /* 8 */
+    nb_str(b, "MyInd");      /* 9 */
+    nb_str(b, "Iff");        /* 10 */
+    nb_str(b, "Eq");         /* 11 */
+    nb_str(b, "Nonempty");   /* 12 */
+    nb_str(b, "mk");         /* 13 */
+    nb_str(b, "u");          /* 14 */
 
-    /* Names (1..9):
-     * 1: propext
-     * 2: Classical
-     * 3: Classical.choice
-     * 4: Quot
-     * 5: Quot.sound
-     * 6: MyDef
-     * 7: MyThm
-     * 8: x
-     * 9: MyInd.#0 (Str + Num segment) */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 0u); /* 1 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 1u); /* 2 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 2u); nb_var_u32(b, 2u); /* 3 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 3u); /* 4 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 4u); nb_var_u32(b, 4u); /* 5 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 5u); /* 6 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 6u); /* 7 */
-    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 7u); /* 8 */
-    nb_u8(b, S0_NLD1_NAME_NUM); nb_var_u32(b, 6u); nb_var_u32(b, 0u); /* 9: MyDef.#0 */
+    /* Names (1..14 = 14 names) */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 0u);  /* 1: propext */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 1u);  /* 2: Classical */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 2u); nb_var_u32(b, 2u);  /* 3: Classical.choice */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 3u);  /* 4: Quot */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 4u); nb_var_u32(b, 4u);  /* 5: Quot.sound */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 5u);  /* 6: MyDef */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 6u);  /* 7: MyThm */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 7u);  /* 8: x */
+    nb_u8(b, S0_NLD1_NAME_NUM); nb_var_u32(b, 6u); nb_var_u32(b, 0u);  /* 9: MyDef.#0 */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 10u); /* 10: Iff */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 11u); /* 11: Eq */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 12u); /* 12: Nonempty */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 4u); nb_var_u32(b, 13u); /* 13: Quot.mk */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 14u); /* 14: u */
 
-    /* Levels (1..2): 1: Succ(0), 2: Max(1, 0) */
+    /* Levels (1..2): 1: Succ(0), 2: Param(u=14) */
     nb_u8(b, S0_NLD1_LVL_SUCC); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_LVL_MAX); nb_var_u32(b, 1u); nb_var_u32(b, 0u);
+    nb_u8(b, S0_NLD1_LVL_PARAM); nb_var_u32(b, 14u);
 
-    /* Exprs (0..5):
-     * 0: Sort(0)
-     * 1: BVar(0)
-     * 2: ForallE(x, default, 0, 1)
-     * 3: Lam(x, default, 0, 1)
-     * 4: Const(MyDef, [])
-     * 5: NatLit("42") */
-    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
-    nb_u8(b, S0_NLD1_EXPR_LAM); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);
-    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 6u); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_EXPR_NAT_LIT); nb_var_u32(b, 8u);
+    /* Exprs (0..45 = 46 exprs) */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 0u);                                                 /* 0: Sort 0 */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 2u);                                                 /* 1: Sort u */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 0u);                                                 /* 2: BVar 0 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 1u);                                                 /* 3: BVar 1 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 2u);                                                 /* 4: BVar 2 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 3u);                                                 /* 5: BVar 3 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 4u);                                                 /* 6: BVar 4 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 2u); /* 7 */
+    nb_u8(b, S0_NLD1_EXPR_LAM); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 2u);    /* 8 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 6u); nb_var_u32(b, 0u);                             /* 9: Const MyDef */
+    nb_u8(b, S0_NLD1_EXPR_NAT_LIT); nb_var_u32(b, 8u);                                              /* 10: NatLit 42 */
+
+    /* propext type (11..20) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 10u); nb_var_u32(b, 0u);                            /* 11: Const Iff [] */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 11u); nb_var_u32(b, 3u);                              /* 12: Iff #1 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 12u); nb_var_u32(b, 2u);                              /* 13: Iff #1 #0 */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 11u); nb_var_u32(b, 1u); nb_var_u32(b, 1u);         /* 14: Const Eq [1] */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 14u); nb_var_u32(b, 0u);                              /* 15: Eq Prop */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 15u); nb_var_u32(b, 4u);                              /* 16: Eq Prop #2 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 16u); nb_var_u32(b, 3u);                              /* 17: Eq Prop #2 #1 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 13u); nb_var_u32(b, 17u); /* 18 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 18u);  /* 19 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 19u);  /* 20: propext */
+
+    /* Classical.choice type (21..24) */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 12u); nb_var_u32(b, 1u); nb_var_u32(b, 2u);         /* 21: Nonempty.{u} */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 21u); nb_var_u32(b, 2u);                              /* 22: Nonempty #0 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 22u); nb_var_u32(b, 3u); /* 23 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 23u); /* 24: choice */
+
+    /* Quot.sound type (25..45) */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 3u); nb_var_u32(b, 0u);  /* 25 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 2u); nb_var_u32(b, 25u); /* 26 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 4u); nb_var_u32(b, 3u);                               /* 27: r a */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 27u); nb_var_u32(b, 2u);                              /* 28: r a b */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 4u); nb_var_u32(b, 1u); nb_var_u32(b, 2u);          /* 29: Quot.{u} */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 29u); nb_var_u32(b, 6u);                              /* 30: Quot α */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 30u); nb_var_u32(b, 5u);                              /* 31: Quot α r */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 13u); nb_var_u32(b, 1u); nb_var_u32(b, 2u);         /* 32: Quot.mk.{u} */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 32u); nb_var_u32(b, 6u);                              /* 33: Quot.mk α */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 33u); nb_var_u32(b, 5u);                              /* 34: Quot.mk α r */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 34u); nb_var_u32(b, 4u);                              /* 35: Quot.mk α r a */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 34u); nb_var_u32(b, 3u);                              /* 36: Quot.mk α r b */
+    nb_u8(b, S0_NLD1_EXPR_CONST); nb_var_u32(b, 11u); nb_var_u32(b, 1u); nb_var_u32(b, 2u);         /* 37: Eq.{u} */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 37u); nb_var_u32(b, 31u);                             /* 38: Eq (Quot α r) */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 38u); nb_var_u32(b, 35u);                             /* 39 */
+    nb_u8(b, S0_NLD1_EXPR_APP); nb_var_u32(b, 39u); nb_var_u32(b, 36u);                             /* 40 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 0u); nb_var_u32(b, 28u); nb_var_u32(b, 40u); /* 41 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 4u); nb_var_u32(b, 41u);  /* 42 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 3u); nb_var_u32(b, 42u);  /* 43 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 26u); nb_var_u32(b, 43u); /* 44 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 8u); nb_u8(b, 1u); nb_var_u32(b, 1u); nb_var_u32(b, 44u);  /* 45: Quot.sound */
 
     /* Decls (6):
-     * 0: Axiom propext
-     * 1: Axiom Classical.choice
-     * 2: Axiom Quot.sound
+     * 0: Axiom propext (canonical Lean 4.35 type = 20)
+     * 1: Axiom Classical.choice (canonical Lean 4.35 type = 24, lp=[u])
+     * 2: Axiom Quot.sound (canonical Lean 4.35 type = 45, lp=[u])
      * 3: Def MyDef
      * 4: Thm MyThm (references MyDef)
      * 5: Ind MyDef.#0 (num_nested = 0) */
-    nb_u8(b, S0_NLD1_DECL_AXIOM); nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_DECL_AXIOM); nb_var_u32(b, 3u); nb_var_u32(b, 0u); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_DECL_AXIOM); nb_var_u32(b, 5u); nb_var_u32(b, 0u); nb_var_u32(b, 0u);
-    nb_u8(b, S0_NLD1_DECL_DEF); nb_var_u32(b, 6u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 2u); nb_u8(b, 1u);
-    nb_u8(b, S0_NLD1_DECL_THM); nb_var_u32(b, 7u); nb_var_u32(b, 0u); nb_var_u32(b, 4u); nb_var_u32(b, 3u);
+    nb_u8(b, S0_NLD1_DECL_AXIOM); nb_var_u32(b, 1u); nb_var_u32(b, 0u); nb_var_u32(b, 20u);
+    nb_u8(b, S0_NLD1_DECL_AXIOM); nb_var_u32(b, 3u); nb_var_u32(b, 1u); nb_var_u32(b, 14u); nb_var_u32(b, 24u);
+    nb_u8(b, S0_NLD1_DECL_AXIOM); nb_var_u32(b, 5u); nb_var_u32(b, 1u); nb_var_u32(b, 14u); nb_var_u32(b, 45u);
+    nb_u8(b, S0_NLD1_DECL_DEF); nb_var_u32(b, 6u); nb_var_u32(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 7u); nb_u8(b, 1u);
+    nb_u8(b, S0_NLD1_DECL_THM); nb_var_u32(b, 7u); nb_var_u32(b, 0u); nb_var_u32(b, 9u); nb_var_u32(b, 8u);
     nb_u8(b, S0_NLD1_DECL_IND); nb_var_u32(b, 9u); nb_var_u32(b, 0u); nb_var_u32(b, 0u);
     nb_var_u32(b, 0u); nb_var_u32(b, 0u); /* num_params, num_indices */
     nb_var_u32(b, 1u); nb_var_u32(b, 9u); /* all = [9] */
@@ -1141,7 +1229,7 @@ static void build_valid_nld1(nld1_builder *b, const s0_u8 base_hash[32]) {
     nb_u8(b, 0u); /* ind_flags */
     nb_var_u32(b, 0u); /* num_nested = 0 */
 
-    nb_finish(b, base_hash, 42u, 6u, 10u, 9u, 2u, 6u);
+    nb_finish(b, base_hash, 42u, 6u, 15u, 14u, 2u, 46u);
 }
 
 static void build_single_axiom_nld1(nld1_builder *b, const s0_u8 base_hash[32],
@@ -1368,6 +1456,585 @@ static void test_nld1_suite(void) {
     b.buf[6] = 1u;
     check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
                  S0_ERR_NLD1_INVALID_FLAGS, "nld1_neg_nonzero_flags");
+
+    /* Neg 23 (P1-1): forged `axiom propext : False` MUST be rejected! */
+    nb_init(&b);
+    nb_str(&b, "False");
+    nb_str(&b, "propext");
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 1: False */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); /* 2: propext */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); /* 0: Const False */
+    nb_u8(&b, S0_NLD1_DECL_AXIOM); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u);
+    nb_finish(&b, base_hash, 1u, 1u, 2u, 2u, 0u, 1u);
+    check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
+                 S0_ERR_NLD1_FORBIDDEN_AXIOM, "nld1_neg_forged_propext_false");
+
+    /* Neg 24 (P1-1): forged `axiom propext : Sort 0` / `Classical.choice : False` / `Quot.sound : False` */
+    build_single_axiom_nld1(&b, base_hash, "propext", 0);
+    check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
+                 S0_ERR_NLD1_FORBIDDEN_AXIOM, "nld1_neg_forged_propext_sort0");
+    build_single_axiom_nld1(&b, base_hash, "Classical", "choice");
+    check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
+                 S0_ERR_NLD1_FORBIDDEN_AXIOM, "nld1_neg_forged_classical_choice");
+    build_single_axiom_nld1(&b, base_hash, "Quot", "sound");
+    check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
+                 S0_ERR_NLD1_FORBIDDEN_AXIOM, "nld1_neg_forged_quot_sound");
+
+    /* Neg 25 (P1-1): DAG cycle-check alias bypass — self-cycle via aliased name_table entry! */
+    nb_init(&b);
+    nb_str(&b, "AliasSelf");
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 1: AliasSelf */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 2: AliasSelf (alias) */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 0u);                     /* 0: Sort 0 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u); /* 1: Const(alias 2) */
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 1u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_u8(&b, 0u);
+    nb_finish(&b, base_hash, 0u, 1u, 1u, 2u, 0u, 2u);
+    check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
+                 S0_ERR_NLD1_DECL_CYCLE, "nld1_neg_alias_self_def_cycle");
+
+    /* Neg 26 (P1-1): DAG cycle-check alias bypass — mutual Def/Thm cycle via aliased dotted name_table entries! */
+    nb_init(&b);
+    nb_str(&b, "Mod");
+    nb_str(&b, "DefA");
+    nb_str(&b, "ThmB");
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 1: Mod */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 1u); nb_var_u32(&b, 1u); /* 2: Mod.DefA */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 1u); nb_var_u32(&b, 2u); /* 3: Mod.ThmB */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); /* 4: Mod (alias) */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 4u); nb_var_u32(&b, 1u); /* 5: Mod.DefA (alias) */
+    nb_u8(&b, S0_NLD1_NAME_STR); nb_var_u32(&b, 4u); nb_var_u32(&b, 2u); /* 6: Mod.ThmB (alias) */
+    nb_u8(&b, S0_NLD1_EXPR_SORT); nb_var_u32(&b, 0u);                     /* 0: Sort 0 */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 6u); nb_var_u32(&b, 0u); /* 1: Const(alias Mod.ThmB) */
+    nb_u8(&b, S0_NLD1_EXPR_CONST); nb_var_u32(&b, 5u); nb_var_u32(&b, 0u); /* 2: Const(alias Mod.DefA) */
+    nb_u8(&b, S0_NLD1_DECL_DEF); nb_var_u32(&b, 2u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 1u); nb_u8(&b, 0u);
+    nb_u8(&b, S0_NLD1_DECL_THM); nb_var_u32(&b, 3u); nb_var_u32(&b, 0u); nb_var_u32(&b, 0u); nb_var_u32(&b, 2u);
+    nb_finish(&b, base_hash, 0u, 2u, 3u, 6u, 0u, 3u);
+    check_eq_int(s0_verify_nld1(b.buf, b.len, &pol, &g_test_arena, 0),
+                 S0_ERR_NLD1_DECL_CYCLE, "nld1_neg_alias_mutual_def_thm_cycle");
+}
+
+/* =========================================================================
+ * Suite 6: Hardened ELF64 W^X, DEV_CI_LMS_PUBKEY_BLAKE3, riscv64 & .npkg v3
+ * ========================================================================= */
+
+static void build_min_elf64(
+    s0_u8 *buf,
+    s0_usize total_len,
+    s0_u16 e_type,
+    s0_u16 e_machine,
+    s0_u32 e_entry_lo,
+    int include_gnu_stack,
+    s0_u32 gnu_stack_flags,
+    int extra_phdr_type,
+    int inject_dt_textrel,
+    int inject_df_textrel,
+    s0_u32 load1_paddr
+) {
+    s0_u16 phnum = 2u; /* PT_LOAD(RX) + PT_DYNAMIC */
+    s0_usize ph_idx = 0u;
+    s0_usize dyn_off = 384u;
+    memset(buf, 0, (size_t)total_len);
+    if (include_gnu_stack) { phnum++; }
+    if (extra_phdr_type != 0) { phnum++; }
+
+    buf[0] = 0x7fu; buf[1] = 'E'; buf[2] = 'L'; buf[3] = 'F';
+    buf[4] = 2u; /* ELFCLASS64 */
+    buf[5] = 1u; /* ELFDATA2LSB */
+    buf[6] = 1u; /* EV_CURRENT */
+    test_write_u16_le(buf + 16u, e_type);
+    test_write_u16_le(buf + 18u, e_machine);
+    test_write_u32_le(buf + 20u, 1u);
+    test_write_u64_le_u32(buf + 24u, e_entry_lo, 0u);
+    test_write_u64_le_u32(buf + 32u, 64u, 0u); /* e_phoff */
+    test_write_u16_le(buf + 52u, 64u); /* e_ehsize */
+    test_write_u16_le(buf + 54u, 56u); /* e_phentsize */
+    test_write_u16_le(buf + 56u, phnum);
+
+    /* PHDR 0: PT_LOAD (PF_R, vaddr=0x0, paddr=0x0, filesz=0x1b0, memsz=0x1b0) */
+    {
+        s0_usize o = 64u + ph_idx * 56u;
+        test_write_u32_le(buf + o, 1u);
+        test_write_u32_le(buf + o + 4u, 4u); /* PF_R */
+        test_write_u64_le_u32(buf + o + 8u, 0u, 0u);
+        test_write_u64_le_u32(buf + o + 16u, 0u, 0u);
+        test_write_u64_le_u32(buf + o + 24u, 0u, 0u);
+        test_write_u64_le_u32(buf + o + 32u, 0x1b0u, 0u);
+        test_write_u64_le_u32(buf + o + 40u, 0x1b0u, 0u);
+        test_write_u64_le_u32(buf + o + 48u, 0x1000u, 0u);
+        ph_idx++;
+    }
+    /* PHDR 1: PT_LOAD (PF_R|PF_X, vaddr=0x1000, paddr=load1_paddr, filesz=16, memsz=16) */
+    {
+        s0_usize o = 64u + ph_idx * 56u;
+        test_write_u32_le(buf + o, 1u);
+        test_write_u32_le(buf + o + 4u, 5u); /* PF_R | PF_X */
+        test_write_u64_le_u32(buf + o + 8u, 0x1c0u, 0u);
+        test_write_u64_le_u32(buf + o + 16u, 0x1000u, 0u);
+        test_write_u64_le_u32(buf + o + 24u, load1_paddr, 0u);
+        test_write_u64_le_u32(buf + o + 32u, 16u, 0u);
+        test_write_u64_le_u32(buf + o + 40u, 16u, 0u);
+        test_write_u64_le_u32(buf + o + 48u, 0x1000u, 0u);
+        ph_idx++;
+    }
+    /* Optional PT_GNU_STACK */
+    if (include_gnu_stack) {
+        s0_usize o = 64u + ph_idx * 56u;
+        test_write_u32_le(buf + o, 0x6474e551u);
+        test_write_u32_le(buf + o + 4u, gnu_stack_flags);
+        ph_idx++;
+    }
+    /* Optional extra PHDR: PT_DYNAMIC (2), PT_INTERP (3), or PT_TLS (7) */
+    if (extra_phdr_type != 0) {
+        s0_usize o = 64u + ph_idx * 56u;
+        test_write_u32_le(buf + o, (s0_u32)extra_phdr_type);
+        test_write_u32_le(buf + o + 4u, 4u);
+        if (extra_phdr_type == 2) {
+            test_write_u64_le_u32(buf + o + 8u, (s0_u32)dyn_off, 0u);
+            test_write_u64_le_u32(buf + o + 16u, (s0_u32)dyn_off, 0u);
+            test_write_u64_le_u32(buf + o + 24u, (s0_u32)dyn_off, 0u);
+            test_write_u64_le_u32(buf + o + 32u, 32u, 0u);
+            test_write_u64_le_u32(buf + o + 40u, 32u, 0u);
+            if (inject_dt_textrel) {
+                test_write_u64_le_u32(buf + dyn_off, 22u, 0u); /* DT_TEXTREL */
+                test_write_u64_le_u32(buf + dyn_off + 8u, 0u, 0u);
+            } else if (inject_df_textrel) {
+                test_write_u64_le_u32(buf + dyn_off, 30u, 0u); /* DT_FLAGS */
+                test_write_u64_le_u32(buf + dyn_off + 8u, 4u, 0u); /* DF_TEXTREL */
+            } else {
+                test_write_u64_le_u32(buf + dyn_off, 11u, 0u); /* DT_SYMENT */
+                test_write_u64_le_u32(buf + dyn_off + 8u, 24u, 0u);
+            }
+            /* DT_NULL at dyn_off + 16 */
+        }
+        ph_idx++;
+    }
+}
+
+static void build_simple_thm_nld1(
+    nld1_builder *b,
+    const s0_u8 base_hash[32],
+    const char *mod_seg,
+    const char *thm_seg
+) {
+    nb_init(b);
+    nb_str(b, mod_seg);
+    nb_str(b, thm_seg);
+    nb_str(b, "x");
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 0u); /* 1: mod_seg */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 1u); nb_var_u32(b, 1u); /* 2: mod_seg.thm_seg */
+    nb_u8(b, S0_NLD1_NAME_STR); nb_var_u32(b, 0u); nb_var_u32(b, 2u); /* 3: x */
+    nb_u8(b, S0_NLD1_EXPR_SORT); nb_var_u32(b, 0u);                     /* 0: Sort 0 */
+    nb_u8(b, S0_NLD1_EXPR_BVAR); nb_var_u32(b, 0u);                     /* 1: BVar 0 */
+    nb_u8(b, S0_NLD1_EXPR_FORALL); nb_var_u32(b, 3u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u); /* 2 */
+    nb_u8(b, S0_NLD1_EXPR_LAM); nb_var_u32(b, 3u); nb_u8(b, 0u); nb_var_u32(b, 0u); nb_var_u32(b, 1u);    /* 3 */
+    nb_u8(b, S0_NLD1_DECL_THM); nb_var_u32(b, 2u); nb_var_u32(b, 0u); nb_var_u32(b, 2u); nb_var_u32(b, 3u);
+    nb_finish(b, base_hash, 10u, 1u, 3u, 3u, 0u, 4u);
+}
+
+static void reseal_npkg_v3(s0_u8 *buf) {
+    s0_u8 ext_b3[32];
+    s0_u8 hdr_b3[32];
+    s0_npkg_v3_ext_header_blake3(buf + S0_NPKG_HEADER_SIZE, ext_b3);
+    memcpy(buf + 448u, ext_b3, 32u);
+    s0_blake3_256(buf, S0_NPKG_HEADER_HASH_COVERED, hdr_b3);
+    memcpy(buf + 480u, hdr_b3, 32u);
+}
+
+static s0_usize build_fat_v3_x86_and_rv64(
+    s0_u8 *out,
+    const s0_u8 base_hash[32],
+    const nld1_builder *nld_x86,
+    const nld1_builder *nld_rv64,
+    s0_u16 rv_elf_machine,
+    s0_u32 rv_sym_size,
+    const char *root_rv_override
+) {
+    static const s0_u8 magic_v3[8] = { 'N', 'P', 'K', 'G', 3u, 0u, 0u, 0u };
+    static const s0_u8 nfat_magic[8] = { 'N', 'F', 'A', 'T', 1u, 0u, 0u, 0u };
+    static const s0_u8 nptb_magic[8] = { 'N', 'P', 'T', 'B', 1u, 0u, 0u, 0u };
+    s0_u8 elf_x86[512];
+    s0_u8 elf_rv64[512];
+    s0_usize symtab_off = 576u;
+    s0_usize symtab_len = 2u * S0_NPKG_SYMTAB_ENTRY_SIZE; /* 256 */
+    s0_usize meta_off = 832u;
+    const char *meta_str = "{\"schema\":\"npkg-metadata/v3\"}";
+    s0_usize meta_len = (s0_usize)strlen(meta_str);
+    s0_usize exec_off = 4096u;
+    s0_usize exec_len = 16u; /* 8B x86 + 8B rv64 */
+    s0_usize pay_off = 8192u;
+    s0_usize nfat_dir_end = S0_NFAT_HEADER_BYTES + 2u * S0_NFAT_RECORD_BYTES; /* 144 */
+    s0_usize sl0_off = nfat_dir_end;
+    s0_usize sl1_off = sl0_off + 512u;
+    s0_usize pay_len = sl1_off + 512u;
+    s0_usize pt_off = 12288u;
+    s0_usize nptb_dir_end = S0_NPTB_HEADER_BYTES + 2u * S0_NPTB_ENTRY_BYTES; /* 528 */
+    s0_usize nld0_off = nptb_dir_end;
+    s0_usize nld1_off = (nld0_off + nld_x86->len + 7u) & ~(s0_usize)7u;
+    s0_usize pt_len = (nld1_off + nld_rv64->len + 7u) & ~(s0_usize)7u;
+    s0_usize total_len = pt_off + pt_len;
+    s0_u8 spec_id[32], contract_id[32], abi_id[32];
+    s0_u8 digest[32];
+    const char *rv_root = (root_rv_override != 0) ? root_rv_override : "Noble.rv_thm";
+
+    memset(out, 0, (size_t)total_len);
+    s0_blake3_256((const s0_u8 *)"v3-spec-id", 10u, spec_id);
+    s0_blake3_256((const s0_u8 *)"v3-contract-id", 14u, contract_id);
+    s0_blake3_256((const s0_u8 *)"v3-abi-id", 9u, abi_id);
+    (void)base_hash;
+
+    /* Header [0..576) */
+    memcpy(out, magic_v3, 8u);
+    test_write_u32_le(out + 8u, S0_NPKG_VERSION_V3);
+    test_write_u32_le(out + 12u,
+                      S0_NPKG_FLAG_HAS_EXEC_TEXT | S0_NPKG_FLAG_ELF_DYN
+                      | S0_NPKG_FLAG_FAT_MULTI_ISA | S0_NPKG_FLAG_HAS_PROOF_TABLE);
+    memcpy(out + 16u, spec_id, 32u);
+    memcpy(out + 48u, contract_id, 32u);
+    memcpy(out + 80u, abi_id, 32u);
+    test_write_u64_le_u32(out + 144u, (s0_u32)symtab_off, 0u);
+    test_write_u32_le(out + 152u, 2u);
+    test_write_u32_le(out + 156u, S0_NPKG_SYMTAB_ENTRY_SIZE);
+    test_write_u64_le_u32(out + 160u, (s0_u32)meta_off, 0u);
+    test_write_u64_le_u32(out + 168u, (s0_u32)meta_len, 0u);
+    test_write_u64_le_u32(out + 176u, (s0_u32)pay_off, 0u);
+    test_write_u64_le_u32(out + 184u, (s0_u32)pay_len, 0u);
+    test_write_u64_le_u32(out + 192u, (s0_u32)exec_off, 0u);
+    test_write_u64_le_u32(out + 200u, (s0_u32)exec_len, 0u);
+    test_write_u64_le_u32(out + 240u, (s0_u32)total_len, 0u);
+
+    /* Extension header [512..576) */
+    test_write_u64_le_u32(out + 512u, (s0_u32)pt_off, 0u);
+    test_write_u64_le_u32(out + 520u, (s0_u32)pt_len, 0u);
+    test_write_u32_le(out + 528u, 2u);
+    test_write_u32_le(out + 532u, S0_NPTB_ENTRY_BYTES);
+    test_write_u32_le(out + 536u, S0_NPKG_V3_DEPTH_SPEC_VERIFIED);
+    test_write_u32_le(out + 540u, 0u);
+
+    /* Symtab[0]: noble_add @ x86_64-baseline (off=0, sz=8, stack=64) */
+    memcpy(out + symtab_off, "noble_add", 9u);
+    test_write_u32_le(out + symtab_off + 64u, 0u);
+    test_write_u32_le(out + symtab_off + 68u, 8u);
+    test_write_u32_le(out + symtab_off + 72u, 64u);
+    memcpy(out + symtab_off + 80u, "x86_64-baseline", 15u);
+
+    /* Symtab[1]: noble_add @ riscv64 (off=8, sz=rv_sym_size, stack=128) */
+    memcpy(out + symtab_off + 128u, "noble_add", 9u);
+    test_write_u32_le(out + symtab_off + 128u + 64u, 8u);
+    test_write_u32_le(out + symtab_off + 128u + 68u, rv_sym_size);
+    test_write_u32_le(out + symtab_off + 128u + 72u, 128u);
+    memcpy(out + symtab_off + 128u + 80u, "riscv64", 7u);
+
+    /* Metadata */
+    memcpy(out + meta_off, meta_str, (size_t)meta_len);
+
+    /* Exec text: 8B x86 + 8B rv64 (ret = 0x00008067) */
+    out[exec_off + 0u] = 0x89u; out[exec_off + 1u] = 0xf8u;
+    out[exec_off + 2u] = 0x01u; out[exec_off + 3u] = 0xf0u;
+    out[exec_off + 4u] = 0xc3u; out[exec_off + 5u] = 0x90u;
+    out[exec_off + 6u] = 0x90u; out[exec_off + 7u] = 0x90u;
+    out[exec_off + 8u] = 0x33u; out[exec_off + 9u] = 0x05u;
+    out[exec_off + 10u] = 0xb5u; out[exec_off + 11u] = 0x00u;
+    out[exec_off + 12u] = 0x67u; out[exec_off + 13u] = 0x80u;
+    out[exec_off + 14u] = 0x00u; out[exec_off + 15u] = 0x00u;
+
+    /* NFAT payload: x86_64-baseline (isa=3) + riscv64 (isa=6) */
+    build_min_elf64(elf_x86, sizeof(elf_x86), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 2, 0, 0, 0x1000u);
+    build_min_elf64(elf_rv64, sizeof(elf_rv64), 3u, rv_elf_machine, 0x1000u, 1, 6u, 2, 0, 0, 0x1000u);
+    memcpy(out + pay_off, nfat_magic, 8u);
+    test_write_u32_le(out + pay_off + 8u, 2u);
+    test_write_u32_le(out + pay_off + 12u, 0u);
+    /* Slice 0: x86_64-baseline */
+    test_write_u32_le(out + pay_off + 16u, S0_ISA_WIRE_X86_64_BASELINE);
+    test_write_u64_le_u32(out + pay_off + 16u + 8u, (s0_u32)sl0_off, 0u);
+    test_write_u64_le_u32(out + pay_off + 16u + 16u, 512u, 0u);
+    s0_blake3_256(elf_x86, sizeof(elf_x86), out + pay_off + 16u + 32u);
+    memcpy(out + pay_off + sl0_off, elf_x86, sizeof(elf_x86));
+    /* Slice 1: riscv64 */
+    test_write_u32_le(out + pay_off + 80u, S0_ISA_WIRE_RISCV64);
+    test_write_u64_le_u32(out + pay_off + 80u + 8u, (s0_u32)sl1_off, 0u);
+    test_write_u64_le_u32(out + pay_off + 80u + 16u, 512u, 0u);
+    s0_blake3_256(elf_rv64, sizeof(elf_rv64), out + pay_off + 80u + 32u);
+    memcpy(out + pay_off + sl1_off, elf_rv64, sizeof(elf_rv64));
+
+    /* NPTB proof table */
+    memcpy(out + pt_off, nptb_magic, 8u);
+    test_write_u32_le(out + pt_off + 8u, 2u);
+    test_write_u32_le(out + pt_off + 12u, 0u);
+    /* Entry 0: x86_64-baseline */
+    {
+        s0_u8 *e = out + pt_off + S0_NPTB_HEADER_BYTES;
+        memcpy(e + 0u, spec_id, 32u);
+        memcpy(e + 32u, contract_id, 32u);
+        memcpy(e + 64u, abi_id, 32u);
+        s0_blake3_256(out + exec_off, 8u, e + 96u);
+        s0_blake3_256(nld_x86->buf, nld_x86->len, e + 128u);
+        test_write_u64_le_u32(e + 160u, (s0_u32)nld0_off, 0u);
+        test_write_u64_le_u32(e + 168u, (s0_u32)nld_x86->len, 0u);
+        test_write_u32_le(e + 176u, 64u);
+        test_write_u32_le(e + 180u, S0_ISA_WIRE_X86_64_BASELINE);
+        test_write_u32_le(e + 184u, S0_NPKG_V3_DEPTH_SPEC_VERIFIED);
+        test_write_u32_le(e + 188u, 0u);
+        memcpy(e + 192u, "Noble.x86_thm", 13u);
+        memcpy(out + pt_off + nld0_off, nld_x86->buf, (size_t)nld_x86->len);
+    }
+    /* Entry 1: riscv64 */
+    {
+        s0_u8 *e = out + pt_off + S0_NPTB_HEADER_BYTES + S0_NPTB_ENTRY_BYTES;
+        memcpy(e + 0u, spec_id, 32u);
+        memcpy(e + 32u, contract_id, 32u);
+        memcpy(e + 64u, abi_id, 32u);
+        s0_blake3_256(out + exec_off + 8u, (s0_usize)rv_sym_size, e + 96u);
+        s0_blake3_256(nld_rv64->buf, nld_rv64->len, e + 128u);
+        test_write_u64_le_u32(e + 160u, (s0_u32)nld1_off, 0u);
+        test_write_u64_le_u32(e + 168u, (s0_u32)nld_rv64->len, 0u);
+        test_write_u32_le(e + 176u, 128u);
+        test_write_u32_le(e + 180u, S0_ISA_WIRE_RISCV64);
+        test_write_u32_le(e + 184u, S0_NPKG_V3_DEPTH_SPEC_VERIFIED);
+        test_write_u32_le(e + 188u, 0u);
+        memcpy(e + 192u, rv_root, strlen(rv_root));
+        memcpy(out + pt_off + nld1_off, nld_rv64->buf, (size_t)nld_rv64->len);
+    }
+
+    /* Section digests */
+    s0_blake3_256(out + symtab_off, symtab_len, out + 256u);
+    s0_blake3_256(out + meta_off, meta_len, out + 288u);
+    s0_blake3_256(out + pay_off, pay_len, digest);
+    memcpy(out + 112u, digest, 32u);
+    memcpy(out + 320u, digest, 32u);
+    s0_blake3_256(out + exec_off, exec_len, out + 352u);
+    s0_blake3_256((const s0_u8 *)"", 0u, out + 384u);
+    s0_blake3_256((const s0_u8 *)"", 0u, out + 416u);
+    s0_blake3_256(out + pt_off, pt_len, out + 544u);
+
+    reseal_npkg_v3(out);
+    return total_len;
+}
+
+static void test_hardened_elf64_v3_and_devkey(const char *suite_dir) {
+    s0_u8 elf[512];
+    s0_u8 base_hash[32];
+    nld1_builder nld_x86;
+    nld1_builder nld_rv64;
+    nld1_builder nld_forged_propext;
+    s0_usize v3_len;
+    s0_npkg_view view;
+    s0_npkg_auth auth;
+    s0_nld1_policy nld_pol;
+    s0_u8 dev_tree_i[16];
+    s0_u8 dev_seed[32];
+    s0_u8 dev_pk[S0_LMS_PUBKEY_BYTES];
+    s0_u8 dev_sig_v3[S0_LMS_H5_SIG_BYTES];
+    s0_u8 prod_tree_i[16];
+    s0_u8 prod_seed[32];
+    s0_u8 prod_pk[S0_LMS_PUBKEY_BYTES];
+    s0_u8 prod_sig_v3[S0_LMS_H5_SIG_BYTES];
+    s0_u8 nonce[32];
+    s0_u8 msg_v3[S0_NPKG_LMS_MSG_V3_LEN];
+    unsigned int i;
+
+    (void)suite_dir;
+
+    /* ---- Part A: Hardened ELF64 W^X / PT_GNU_STACK / PT_INTERP / PT_TLS / DT_TEXTREL / ET_EXEC / RISCV ---- */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 2, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_OK, "elf64_valid_et_dyn_x86_64");
+
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_RISCV, 0x1000u, 1, 6u, 2, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx_for_isa(elf, sizeof(elf), S0_ELF_EM_RISCV), S0_OK, "elf64_valid_et_dyn_riscv64");
+    check_eq_int(s0_verify_elf64_wx_for_isa(elf, sizeof(elf), S0_ELF_EM_X86_64), S0_ERR_ELF_BAD_MACHINE,
+                 "elf64_riscv64_rejected_for_x86_64");
+
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_RISCV, 0x1002u, 1, 6u, 2, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx_for_isa(elf, sizeof(elf), S0_ELF_EM_RISCV), S0_ERR_ELF_BAD_HEADER,
+                 "elf64_riscv64_misaligned_entry_rejected");
+
+    build_min_elf64(elf, sizeof(elf), 2u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 0, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_OK, "elf64_valid_et_exec_identity_paddr");
+
+    build_min_elf64(elf, sizeof(elf), 2u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 0, 0, 0, 0x2000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_PADDR_MISMATCH,
+                 "elf64_neg_et_exec_paddr_neq_vaddr");
+
+    /* Pairwise physical overlap on ET_DYN (vaddr 0x1000 disjoint from 0x0..0x1b0, but paddr=0x100 overlaps!) */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 0, 0, 0, 0x100u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_OVERLAP,
+                 "elf64_neg_physical_paddr_overlap");
+
+    /* Missing PT_GNU_STACK -> S0_ERR_ELF_MISSING_GNU_STACK */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 0, 0u, 2, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_MISSING_GNU_STACK,
+                 "elf64_neg_missing_pt_gnu_stack");
+
+    /* Executable PT_GNU_STACK -> S0_ERR_ELF_WX_VIOLATION */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 7u, 2, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_WX_VIOLATION,
+                 "elf64_neg_exec_pt_gnu_stack");
+
+    /* Forbidden PT_INTERP -> S0_ERR_ELF_FORBIDDEN_PHDR */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 3, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_FORBIDDEN_PHDR,
+                 "elf64_neg_pt_interp_forbidden");
+
+    /* Forbidden PT_TLS -> S0_ERR_ELF_FORBIDDEN_PHDR */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 7, 0, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_FORBIDDEN_PHDR,
+                 "elf64_neg_pt_tls_forbidden");
+
+    /* Forbidden DT_TEXTREL -> S0_ERR_ELF_FORBIDDEN_DYNAMIC */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 2, 1, 0, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_FORBIDDEN_DYNAMIC,
+                 "elf64_neg_dt_textrel_forbidden");
+
+    /* Forbidden DT_FLAGS with DF_TEXTREL -> S0_ERR_ELF_FORBIDDEN_DYNAMIC */
+    build_min_elf64(elf, sizeof(elf), 3u, S0_ELF_EM_X86_64, 0x1000u, 1, 6u, 2, 0, 1, 0x1000u);
+    check_eq_int(s0_verify_elf64_wx(elf, sizeof(elf)), S0_ERR_ELF_FORBIDDEN_DYNAMIC,
+                 "elf64_neg_df_textrel_forbidden");
+
+    /* ---- Part B: .npkg v3 + NPTB + riscv64 + Embedded NLD1 Replay + DEV_CI_LMS_PUBKEY_BLAKE3 ---- */
+    s0_blake3_256((const s0_u8 *)"stage0-v3-base-closure", 22u, base_hash);
+    build_simple_thm_nld1(&nld_x86, base_hash, "Noble", "x86_thm");
+    build_simple_thm_nld1(&nld_rv64, base_hash, "Noble", "rv_thm");
+
+    /* Forged NLD1 containing `axiom propext : False` + target theorem Noble.rv_thm */
+    nb_init(&nld_forged_propext);
+    nb_str(&nld_forged_propext, "False");
+    nb_str(&nld_forged_propext, "propext");
+    nb_str(&nld_forged_propext, "Noble");
+    nb_str(&nld_forged_propext, "rv_thm");
+    nb_u8(&nld_forged_propext, S0_NLD1_NAME_STR); nb_var_u32(&nld_forged_propext, 0u); nb_var_u32(&nld_forged_propext, 0u); /* 1: False */
+    nb_u8(&nld_forged_propext, S0_NLD1_NAME_STR); nb_var_u32(&nld_forged_propext, 0u); nb_var_u32(&nld_forged_propext, 1u); /* 2: propext */
+    nb_u8(&nld_forged_propext, S0_NLD1_NAME_STR); nb_var_u32(&nld_forged_propext, 0u); nb_var_u32(&nld_forged_propext, 2u); /* 3: Noble */
+    nb_u8(&nld_forged_propext, S0_NLD1_NAME_STR); nb_var_u32(&nld_forged_propext, 3u); nb_var_u32(&nld_forged_propext, 3u); /* 4: Noble.rv_thm */
+    nb_u8(&nld_forged_propext, S0_NLD1_EXPR_CONST); nb_var_u32(&nld_forged_propext, 1u); nb_var_u32(&nld_forged_propext, 0u); /* 0: False */
+    nb_u8(&nld_forged_propext, S0_NLD1_EXPR_CONST); nb_var_u32(&nld_forged_propext, 2u); nb_var_u32(&nld_forged_propext, 0u); /* 1: propext */
+    nb_u8(&nld_forged_propext, S0_NLD1_DECL_AXIOM); nb_var_u32(&nld_forged_propext, 2u); nb_var_u32(&nld_forged_propext, 0u); nb_var_u32(&nld_forged_propext, 0u);
+    nb_u8(&nld_forged_propext, S0_NLD1_DECL_THM); nb_var_u32(&nld_forged_propext, 4u); nb_var_u32(&nld_forged_propext, 0u); nb_var_u32(&nld_forged_propext, 0u); nb_var_u32(&nld_forged_propext, 1u);
+    nb_finish(&nld_forged_propext, base_hash, 10u, 2u, 4u, 4u, 0u, 2u);
+
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 8u, 0);
+    memset(&nld_pol, 0, sizeof(nld_pol));
+    nld_pol.pin_base_closure = 1;
+    memcpy(nld_pol.expected_base_closure_blake3, base_hash, 32u);
+    nld_pol.reject_unpinned_nested = 1;
+
+    memset(&auth, 0, sizeof(auth));
+    auth.mode = S0_NPKG_AUTH_V3_PROOF_REPLAY;
+    auth.check_elf_wx = 1;
+    auth.nld1_policy = &nld_pol;
+    auth.nld1_arena = &g_test_arena;
+    check_eq_int(s0_verify_npkg_container(g_npkg_buf, v3_len, &auth, &view), S0_OK,
+                 "npkg_v3_fat_x86_riscv64_proof_replay_valid");
+    check_cond(view.version == S0_NPKG_VERSION_V3 && view.fat_slice_count == 2u
+               && view.replayed_nld1_count == 2u, "npkg_v3_view_fields");
+
+    /* Exact DEV_CI_LMS_PUBKEY_BLAKE3 match & fail-closed rejection */
+    for (i = 0u; i < 16u; i++) { dev_tree_i[i] = (s0_u8)((i * 11u + 3u) & 0xffu); }
+    for (i = 0u; i < 32u; i++) { dev_seed[i] = (s0_u8)((i * 17u + 5u) & 0xffu); }
+    memset(nonce, 0x99, 32u);
+    test_build_full_lms_h5_tree(dev_tree_i, dev_seed, dev_pk);
+    check_cond(s0_is_dev_ci_lms_pubkey(dev_pk, S0_LMS_PUBKEY_BYTES) == 1,
+               "dev_ci_lms_pubkey_blake3_exact_match");
+
+    s0_npkg_lms_signing_msg_v3(&view, msg_v3);
+    test_lms_sign(5u, dev_tree_i, dev_seed, 0u, nonce, msg_v3, S0_NPKG_LMS_MSG_V3_LEN, dev_sig_v3);
+
+    auth.mode = S0_NPKG_AUTH_LMS_V3;
+    auth.pk_bytes = dev_pk;
+    auth.pk_len = S0_LMS_PUBKEY_BYTES;
+    auth.sig_bytes = dev_sig_v3;
+    auth.sig_len = S0_LMS_H5_SIG_BYTES;
+    auth.allow_dev_ci_key = 0;
+    check_eq_int(s0_verify_npkg_container(g_npkg_buf, v3_len, &auth, 0),
+                 S0_ERR_DEV_KEY_FORBIDDEN, "npkg_v3_dev_ci_key_rejected_by_default");
+
+    auth.allow_dev_ci_key = 1;
+    check_eq_int(s0_verify_npkg_container(g_npkg_buf, v3_len, &auth, 0),
+                 S0_OK, "npkg_v3_dev_ci_key_allowed_with_explicit_opt_in");
+
+    /* Non-dev production key succeeds with allow_dev_ci_key = 0 */
+    memset(prod_tree_i, 0x51, 16u);
+    memset(prod_seed, 0x73, 32u);
+    test_build_lms_tree(5u, prod_tree_i, prod_seed, 2u, prod_pk);
+    check_cond(s0_is_dev_ci_lms_pubkey(prod_pk, S0_LMS_PUBKEY_BYTES) == 0, "prod_lms_key_not_dev");
+    test_lms_sign(5u, prod_tree_i, prod_seed, 2u, nonce, msg_v3, S0_NPKG_LMS_MSG_V3_LEN, prod_sig_v3);
+    auth.pk_bytes = prod_pk;
+    auth.sig_bytes = prod_sig_v3;
+    auth.allow_dev_ci_key = 0;
+    check_eq_int(s0_verify_npkg_container(g_npkg_buf, v3_len, &auth, 0),
+                 S0_OK, "npkg_v3_prod_lms_v3_valid");
+
+    /* Neg v3-1: compromised key signing embedded forged `axiom propext : False` MUST STILL FAIL! */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_forged_propext,
+                                       S0_ELF_EM_RISCV, 8u, 0);
+    check_eq_int(s0_verify_npkg_structural(g_npkg_buf, v3_len, 1, &view), S0_OK,
+                 "npkg_v3_forged_propext_structural_only");
+    s0_npkg_lms_signing_msg_v3(&view, msg_v3);
+    test_build_lms_tree(5u, prod_tree_i, prod_seed, 2u, prod_pk);
+    test_lms_sign(5u, prod_tree_i, prod_seed, 2u, nonce, msg_v3, S0_NPKG_LMS_MSG_V3_LEN, prod_sig_v3);
+    auth.mode = S0_NPKG_AUTH_LMS_V3;
+    auth.pk_bytes = prod_pk;
+    auth.sig_bytes = prod_sig_v3;
+    check_eq_int(s0_verify_npkg_container(g_npkg_buf, v3_len, &auth, 0),
+                 S0_ERR_NLD1_FORBIDDEN_AXIOM, "npkg_v3_unconditional_replay_catches_forged_propext");
+
+    /* Neg v3-2: unverified verification_depth != 3 -> S0_ERR_NPKG_V3_UNVERIFIED_DEPTH */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 8u, 0);
+    test_write_u32_le(g_npkg_buf + 536u, 2u);
+    reseal_npkg_v3(g_npkg_buf);
+    check_eq_int(s0_verify_npkg_structural(g_npkg_buf, v3_len, 1, 0),
+                 S0_ERR_NPKG_V3_UNVERIFIED_DEPTH, "npkg_v3_neg_unverified_depth");
+
+    /* Neg v3-3: NPTB stack_bound mismatch vs symtab -> S0_ERR_NPKG_V3_BAD_PROOF_TABLE */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 8u, 0);
+    test_write_u32_le(g_npkg_buf + 12288u + S0_NPTB_HEADER_BYTES + 176u, 999u);
+    s0_blake3_256(g_npkg_buf + 12288u, v3_len - 12288u, g_npkg_buf + 544u);
+    reseal_npkg_v3(g_npkg_buf);
+    check_eq_int(s0_verify_npkg_structural(g_npkg_buf, v3_len, 1, 0),
+                 S0_ERR_NPKG_V3_BAD_PROOF_TABLE, "npkg_v3_neg_nptb_stack_mismatch");
+
+    /* Neg v3-4: tampered RX symbol bytes (artifact binding mismatch) -> S0_ERR_NPKG_V3_ARTIFACT_MISMATCH */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 8u, 0);
+    g_npkg_buf[4096u] ^= 0xffu;
+    s0_blake3_256(g_npkg_buf + 4096u, 16u, g_npkg_buf + 352u);
+    reseal_npkg_v3(g_npkg_buf);
+    check_eq_int(s0_verify_npkg_structural(g_npkg_buf, v3_len, 1, 0),
+                 S0_ERR_NPKG_V3_ARTIFACT_MISMATCH, "npkg_v3_neg_rx_artifact_binding_mismatch");
+
+    /* Neg v3-5: non-zero byte in NPTB trailing gap -> S0_ERR_NPKG_V3_PROOF_TAMPERED */
+    {
+        s0_usize pt_len_cur;
+        s0_usize new_pt_len;
+        s0_usize new_total;
+        v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 8u, 0);
+        pt_len_cur = v3_len - 12288u;
+        new_pt_len = pt_len_cur + 8u;
+        new_total = 12288u + new_pt_len;
+        memset(g_npkg_buf + v3_len, 0, 8u);
+        g_npkg_buf[v3_len + 3u] = 0x5au; /* non-zero trailing gap byte */
+        test_write_u64_le_u32(g_npkg_buf + 240u, (s0_u32)new_total, 0u);
+        test_write_u64_le_u32(g_npkg_buf + 520u, (s0_u32)new_pt_len, 0u);
+        s0_blake3_256(g_npkg_buf + 12288u, new_pt_len, g_npkg_buf + 544u);
+        reseal_npkg_v3(g_npkg_buf);
+        check_eq_int(s0_verify_npkg_structural(g_npkg_buf, new_total, 1, 0),
+                     S0_ERR_NPKG_V3_PROOF_TAMPERED, "npkg_v3_neg_nptb_padding_tamper");
+    }
+
+    /* Neg v3-6: riscv64 symbol size misaligned (6 bytes != multiple of 4) -> S0_ERR_NPKG_UNALIGNED */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 6u, 0);
+    check_eq_int(s0_verify_npkg_structural(g_npkg_buf, v3_len, 1, 0),
+                 S0_ERR_NPKG_UNALIGNED, "npkg_v3_neg_riscv64_misaligned_symbol");
+
+    /* Neg v3-7: riscv64 NFAT slice masquerading with EM_X86_64 -> S0_ERR_ELF_BAD_MACHINE */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_X86_64, 8u, 0);
+    check_eq_int(s0_verify_npkg_structural(g_npkg_buf, v3_len, 1, 0),
+                 S0_ERR_ELF_BAD_MACHINE, "npkg_v3_neg_riscv64_wrong_e_machine");
+
+    /* Neg v3-8: NPTB target_root does not match any Thm in embedded NLD1 -> S0_ERR_NPKG_V3_MISSING_PROOF */
+    v3_len = build_fat_v3_x86_and_rv64(g_npkg_buf, base_hash, &nld_x86, &nld_rv64, S0_ELF_EM_RISCV, 8u, "Noble.wrong_root");
+    auth.mode = S0_NPKG_AUTH_V3_PROOF_REPLAY;
+    auth.nld1_policy = &nld_pol;
+    auth.nld1_arena = &g_test_arena;
+    check_eq_int(s0_verify_npkg_container(g_npkg_buf, v3_len, &auth, 0),
+                 S0_ERR_NPKG_V3_MISSING_PROOF, "npkg_v3_neg_missing_target_root_thm");
 }
 
 int main(int argc, char **argv) {
@@ -1381,13 +2048,14 @@ int main(int argc, char **argv) {
     test_lms_and_hss();
     test_npkg_conformance_suite(suite_dir);
     test_nld1_suite();
+    test_hardened_elf64_v3_and_devkey(suite_dir);
 
     if (g_checks_failed != 0) {
         fprintf(stderr, "STAGE0_PARITY_FAILED: passed=%d failed=%d\n",
                 g_checks_passed, g_checks_failed);
         return 1;
     }
-    printf("STAGE0_PARITY_PASSED: passed=%d failed=0 (BLAKE3+FIPS202+LMS/HSS+24/24_NPKG+WX+22_NLD1)\n",
+    printf("STAGE0_PARITY_PASSED: passed=%d failed=0 (BLAKE3+FIPS202+LMS/HSS+DEVKEY+24/24_NPKG+V3+RISCV64+ELF64+26_NLD1)\n",
            g_checks_passed);
     return 0;
 }

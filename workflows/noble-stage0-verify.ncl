@@ -69,10 +69,12 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
   ],
   configs = [
     run 0 (
-      "cc=\"${NOBLE_CC:-clang}\"; tmpdir=$(mktemp -d); trap 'rm -rf \"$tmpdir\"' EXIT; "
+      "cc=\"${NOBLE_CC:-clang}\"; nm_bin=\"${NOBLE_NM:-nm}\"; tmpdir=$(mktemp -d); trap 'rm -rf \"$tmpdir\"' EXIT; "
       ++ "NIX_HARDENING_ENABLE=\"\" \"$cc\" -ffreestanding -nostdlib -fno-stack-protector -fno-builtin "
       ++ "-c -std=c89 -Wall -Wextra -Werror -pedantic -DSTAGE0_FREESTANDING "
       ++ "tools/noble-stage0-check/nld1_stage0_check.c -o \"$tmpdir/core.o\" >&2; "
+      ++ "undef=$(\"$nm_bin\" -u \"$tmpdir/core.o\"); "
+      ++ "if [ -n \"$undef\" ]; then echo \"freestanding core.o has undefined symbols: $undef\" >&2; exit 1; fi; "
       ++ "echo freestanding-ok"
     ),
     run 1 (
@@ -83,7 +85,14 @@ let run = fun n cmd => config n "shell" ("set -eu; cd \"${NOBLE_REPO_ROOT:-$PWD}
       ++ "--pin-spec d864021e229aedd71714f7861ac8e5cc1b1a146af5d3e97d06eff2d17b4486f6 "
       ++ "--pin-exec f8dc9be8f5771559ca1637c88d08a86a7fc03f65f022216b77dcaba9340e5e76 "
       ++ "--pin-artifact 7600696c41a2cde078607b7934f6fffd086a924d2f1e71f4c93e5a6811be8c87 >&2; "
-      ++ "\"$tmpdir/nld1_stage0_check\" npkg tests/npkg-conformance-v1/fixtures/v2_fat_multi_isa.npkg >&2; "
+      ++ "if \"$tmpdir/nld1_stage0_check\" npkg tests/npkg-conformance-v1/fixtures/v2_fat_multi_isa.npkg >/dev/null 2>&1; then "
+      ++ "echo 'unauthenticated npkg CLI must fail closed by default' >&2; exit 1; fi; "
+      ++ "\"$tmpdir/nld1_stage0_check\" npkg tests/npkg-conformance-v1/fixtures/v2_fat_multi_isa.npkg "
+      ++ "--pin-spec 97043c7cc965c00f3d50aaea9751616bce1dace8c657a687dc4143e7c10ecd26 "
+      ++ "--pin-exec e18b1a27c79c75d05271b5d264ea8690a06411ee20117696e6d7ae4019cb73ee "
+      ++ "--pin-artifact ccd4eecc61c60150871f3578986d8bf79baa7dd566820e9a17ee1e9ad1e8f9cf >&2; "
+      ++ "\"$tmpdir/nld1_stage0_check\" npkg tests/npkg-conformance-v1/fixtures/v2_fat_multi_isa.npkg "
+      ++ "--insecure-structural-only >&2; "
       ++ "echo cli-ok"
     ),
     run 2 (

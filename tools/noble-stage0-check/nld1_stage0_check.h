@@ -9,11 +9,14 @@
  *   2. Standalone NIST FIPS 202 Keccak-f[1600], SHA3-384, SHA3-512, SHAKE256
  *   3. Standalone NIST SP 800-208 LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5 / H10,
  *      and 2-level HSS verification with constant-time 256-bit root comparison
- *   4. Strict .npkg v1/v2 + NFAT multi-ISA container header, zero-padding gap,
- *      symtab, ELF64 PT_LOAD W^X, keyless BLAKE3 pin, and LMS/HSS verifier
+ *      and compiled-in DEV_CI_LMS_PUBKEY_BLAKE3 production key firewall
+ *   4. Strict .npkg v1/v2/v3 + NFAT multi-ISA (incl. riscv64 EM_RISCV=243) +
+ *      NPTB 1-to-1 proof-table bijection, zero-padding gap, symtab, hardened
+ *      ELF64 PT_LOAD W^X / NX PT_GNU_STACK / DT_TEXTREL / ET_EXEC physical
+ *      placement, keyless BLAKE3 pin, and LMS/HSS v1/v2/v3 verifier
  *   5. Strict NLD1 binary Merkle-delta wire parser, pinned base closure check,
- *      permitted axiom subset check (propext / Classical.choice / Quot.sound),
- *      and structural DAG acyclicity validator
+ *      Lean 4.35 axiom type-shape pinning (propext / Classical.choice / Quot.sound),
+ *      and canonical name-hash DAG acyclicity validator
  */
 
 #ifndef NLD1_STAGE0_CHECK_H
@@ -78,6 +81,16 @@ typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_ERR_ELF_WX_VIOLATION                37
 #define S0_ERR_ELF_OOB                         38
 #define S0_ERR_ELF_OVERLAP                     39
+#define S0_ERR_ELF_FORBIDDEN_PHDR              40
+#define S0_ERR_ELF_MISSING_GNU_STACK           41
+#define S0_ERR_ELF_FORBIDDEN_DYNAMIC           42
+#define S0_ERR_ELF_PADDR_MISMATCH              43
+#define S0_ERR_ELF_BAD_MACHINE                 44
+#define S0_ERR_NPKG_V3_UNVERIFIED_DEPTH        45
+#define S0_ERR_NPKG_V3_BAD_PROOF_TABLE         46
+#define S0_ERR_NPKG_V3_PROOF_TAMPERED          47
+#define S0_ERR_NPKG_V3_ARTIFACT_MISMATCH       48
+#define S0_ERR_NPKG_V3_MISSING_PROOF           49
 
 /* SP 800-208 LMS / HSS errors (50..69) */
 #define S0_ERR_LMS_BAD_PUBKEY_LEN              50
@@ -92,6 +105,8 @@ typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_ERR_HSS_BAD_PUBKEY_LEN              59
 #define S0_ERR_HSS_BAD_SIG_LEN                 60
 #define S0_ERR_HSS_HEIGHT_MISMATCH             61
+#define S0_ERR_DEV_KEY_FORBIDDEN               62
+#define S0_ERR_NPKG_AUTH_REQUIRED              63
 
 /* NLD1 binary Merkle-delta errors (70..99) */
 #define S0_ERR_NLD1_WIRE_TOO_LARGE             70
@@ -155,10 +170,12 @@ typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_HSS_L2_H10_SIG_BYTES                2964u
 #define S0_LMS_MAX_MSG_BYTES                   1024u
 
-/* .npkg v1/v2 & NFAT */
+/* .npkg v1/v2/v3 & NFAT & NPTB */
 #define S0_NPKG_VERSION_V1                     1u
 #define S0_NPKG_VERSION_V2                     2u
+#define S0_NPKG_VERSION_V3                     3u
 #define S0_NPKG_HEADER_SIZE                    512u
+#define S0_NPKG_V3_HEADER_SIZE                 576u
 #define S0_NPKG_HEADER_HASH_COVERED            480u
 #define S0_NPKG_PAGE_SIZE                      4096u
 #define S0_NPKG_SYMTAB_ENTRY_SIZE              128u
@@ -171,6 +188,22 @@ typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_NFAT_HEADER_BYTES                   16u
 #define S0_NFAT_RECORD_BYTES                   64u
 #define S0_NFAT_SLICE_ALIGN_8                  8u
+#define S0_NPTB_HEADER_BYTES                   16u
+#define S0_NPTB_ENTRY_BYTES                    256u
+#define S0_NPTB_ALIGN_8                        8u
+#define S0_NPTB_TARGET_ROOT_MAX                64u
+#define S0_NPKG_V3_DEPTH_SPEC_VERIFIED         3u
+
+#define S0_ELF_EM_X86_64                       62u
+#define S0_ELF_EM_AARCH64                      183u
+#define S0_ELF_EM_RISCV                        243u
+
+#define S0_ISA_WIRE_X86_64_AVX512VL            1u
+#define S0_ISA_WIRE_X86_64_AVX2                2u
+#define S0_ISA_WIRE_X86_64_BASELINE            3u
+#define S0_ISA_WIRE_AARCH64_NEON               4u
+#define S0_ISA_WIRE_WASM32                     5u
+#define S0_ISA_WIRE_RISCV64                    6u
 
 #define S0_NPKG_FLAG_HAS_EXEC_TEXT             (1u << 0)
 #define S0_NPKG_FLAG_HAS_WITNESS               (1u << 1)
@@ -178,11 +211,15 @@ typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_NPKG_FLAG_ELF_EXEC                  (1u << 3)
 #define S0_NPKG_FLAG_ELF_DYN                   (1u << 4)
 #define S0_NPKG_FLAG_FAT_MULTI_ISA             (1u << 5)
+#define S0_NPKG_FLAG_HAS_PROOF_TABLE           (1u << 6)
 #define S0_NPKG_KNOWN_FLAGS_MASK               0x3fu
+#define S0_NPKG_V3_KNOWN_FLAGS_MASK            0x7fu
 
 #define S0_NPKG_FMT_SINGLE_V1                  1u
 #define S0_NPKG_FMT_FAT_V1                     2u
 #define S0_NPKG_FMT_FAT_V2                     3u
+#define S0_NPKG_FMT_SINGLE_V3                  4u
+#define S0_NPKG_FMT_FAT_V3                     5u
 
 #define S0_NPKG_ELF_EXEC                       0u
 #define S0_NPKG_ELF_DYN                        1u
@@ -193,9 +230,13 @@ typedef char s0_assert_u32_size[sizeof(s0_u32) == 4 ? 1 : -1];
 #define S0_NPKG_AUTH_HSS_V1                    3u
 #define S0_NPKG_AUTH_LMS_V2                    4u
 #define S0_NPKG_AUTH_HSS_V2                    5u
+#define S0_NPKG_AUTH_LMS_V3                    6u
+#define S0_NPKG_AUTH_HSS_V3                    7u
+#define S0_NPKG_AUTH_V3_PROOF_REPLAY           8u
 
 #define S0_NPKG_LMS_MSG_V1_LEN                 283u
 #define S0_NPKG_LMS_MSG_V2_LEN                 321u
+#define S0_NPKG_LMS_MSG_V3_LEN                 358u
 
 /* NLD1 */
 #define S0_NLD1_VERSION                        1u
@@ -323,22 +364,17 @@ typedef struct {
     s0_u64 approval_off;
     s0_u64 approval_len;
     s0_u64 total_file_len;
+    s0_u32 verification_depth;
+    s0_u64 proof_table_off;
+    s0_u64 proof_table_len;
+    s0_u32 proof_table_count;
+    s0_u8  proof_table_blake3[32];
+    s0_u32 replayed_nld1_count;
     s0_u32 fat_slice_count;
     s0_nfat_slice fat_slices[S0_NPKG_MAX_ISA_SLICES];
 } s0_npkg_view;
 
-typedef struct {
-    s0_u32 mode; /* S0_NPKG_AUTH_* */
-    s0_u8  expected_spec_id[32];
-    s0_u8  expected_exec_text_blake3[32];
-    int    check_artifact_blake3;
-    s0_u8  expected_artifact_blake3[32];
-    const s0_u8 *pk_bytes;
-    s0_usize     pk_len;
-    const s0_u8 *sig_bytes;
-    s0_usize     sig_len;
-    int          check_elf_wx; /* non-zero to enforce ELF64 PT_LOAD W^X on \x7fELF payloads */
-} s0_npkg_auth;
+typedef struct s0_nld1_arena_s s0_nld1_arena;
 
 typedef struct {
     int    pin_base_closure;
@@ -347,6 +383,24 @@ typedef struct {
     s0_u32 expected_base_decl_count;
     int    reject_unpinned_nested; /* non-zero: reject num_nested != 0 */
 } s0_nld1_policy;
+
+typedef struct {
+    s0_u32 mode; /* S0_NPKG_AUTH_* */
+    int    check_spec_id;
+    s0_u8  expected_spec_id[32];
+    int    check_exec_text_blake3;
+    s0_u8  expected_exec_text_blake3[32];
+    int    check_artifact_blake3;
+    s0_u8  expected_artifact_blake3[32];
+    const s0_u8 *pk_bytes;
+    s0_usize     pk_len;
+    const s0_u8 *sig_bytes;
+    s0_usize     sig_len;
+    int          check_elf_wx;     /* non-zero to enforce ELF64 PT_LOAD W^X on \x7fELF payloads */
+    int          allow_dev_ci_key; /* 0 = reject DEV_CI_LMS_PUBKEY_BLAKE3 fail-closed */
+    const s0_nld1_policy *nld1_policy; /* optional NLD1 policy for .npkg v3 embedded replay */
+    s0_nld1_arena        *nld1_arena;  /* required for .npkg v3 unconditional NLD1 replay */
+} s0_npkg_auth;
 
 typedef struct {
     s0_u16 version;
@@ -387,10 +441,13 @@ typedef struct {
 } s0_nld1_decl_entry;
 
 /* Caller-owned / static arena for zero-malloc NLD1 parsing and cycle checking. */
-typedef struct {
+struct s0_nld1_arena_s {
     s0_nld1_str_ref    strings[S0_NLD1_ARENA_STRINGS];
     s0_nld1_name_entry names[S0_NLD1_ARENA_NAMES];
     s0_u16             level_depths[S0_NLD1_ARENA_LEVELS];
+    s0_u8              level_tags[S0_NLD1_ARENA_LEVELS];
+    s0_u32             level_c0[S0_NLD1_ARENA_LEVELS];
+    s0_u32             level_c1[S0_NLD1_ARENA_LEVELS];
     s0_u16             expr_depths[S0_NLD1_ARENA_EXPRS];
     s0_u8              expr_tags[S0_NLD1_ARENA_EXPRS];
     s0_u32             expr_c0[S0_NLD1_ARENA_EXPRS];
@@ -409,7 +466,7 @@ typedef struct {
     s0_u32             expr_mark[S0_NLD1_ARENA_EXPRS];
     s0_u32             expr_mark_gen;
     s0_u32             name_chain[S0_NLD1_MAX_DEPTH];
-} s0_nld1_arena;
+};
 
 /* =========================================================================
  * 4. Public API Prototypes
@@ -511,15 +568,28 @@ int s0_verify_hss_l2_wire(
     s0_hss_l2_verified *out_verified
 );
 
-/* .npkg v1/v2 + NFAT + ELF64 W^X */
+int s0_is_dev_ci_lms_pubkey(const s0_u8 *pk_bytes, s0_usize pk_len);
+
+/* .npkg v1/v2/v3 + NFAT + NPTB + ELF64 W^X */
 int s0_verify_elf64_wx(const s0_u8 *bytes, s0_usize len);
+int s0_verify_elf64_wx_for_isa(const s0_u8 *bytes, s0_usize len, s0_u16 expected_e_machine);
+void s0_npkg_v3_ext_header_blake3(const s0_u8 ext_hdr_64[64], s0_u8 out[32]);
 void s0_npkg_lms_signing_msg_v1(const s0_npkg_view *v, s0_u8 out[S0_NPKG_LMS_MSG_V1_LEN]);
 void s0_npkg_lms_signing_msg_v2(const s0_npkg_view *v, s0_u8 out[S0_NPKG_LMS_MSG_V2_LEN]);
+void s0_npkg_lms_signing_msg_v3(const s0_npkg_view *v, s0_u8 out[S0_NPKG_LMS_MSG_V3_LEN]);
 int s0_verify_npkg_structural(
     const s0_u8 *bytes,
     s0_usize len,
     int check_elf_wx,
     s0_npkg_view *out_view
+);
+int s0_verify_npkg_v3_embedded_nld1(
+    const s0_u8 *bytes,
+    s0_usize len,
+    const s0_npkg_view *view,
+    const s0_nld1_policy *policy,
+    s0_nld1_arena *arena,
+    s0_u32 *out_replayed
 );
 int s0_verify_npkg_container(
     const s0_u8 *bytes,
