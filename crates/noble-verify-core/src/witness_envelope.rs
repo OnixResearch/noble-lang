@@ -72,6 +72,11 @@ pub(crate) mod mini_json {
         vec::Vec,
     };
 
+    use noble_pcc_elf_core::tcb_parsers::strict_json_core::{
+        check_json_depth, check_json_eof, parse_strict_u64_decimal, scan_json_int_token,
+        skip_json_ws, validate_strict_json_document, StrictJsonCoreError,
+    };
+
     use super::MAX_STRICT_JSON_DEPTH;
 
     #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,26 +141,20 @@ pub(crate) mod mini_json {
     }
 
     pub(crate) fn parse_u64_decimal_strict(raw: &str) -> Result<u64, MiniJsonError> {
-        if raw.is_empty() {
-            return Err(MiniJsonError::Syntax("empty integer literal".to_string()));
-        }
-        if raw.starts_with('-') {
-            return Err(MiniJsonError::IntegerOverflow(format!(
+        parse_strict_u64_decimal(raw.as_bytes()).map_err(|err| match err {
+            StrictJsonCoreError::EmptyNumber => {
+                MiniJsonError::Syntax("empty integer literal".to_string())
+            }
+            StrictJsonCoreError::NegativeInteger => MiniJsonError::IntegerOverflow(format!(
                 "negative integer `{raw}` is outside unsigned u64 range"
-            )));
-        }
-        if !raw.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(MiniJsonError::Syntax(format!(
-                "invalid unsigned decimal integer `{raw}`"
-            )));
-        }
-        if raw.len() > 1 && raw.starts_with('0') {
-            return Err(MiniJsonError::Syntax(format!(
+            )),
+            StrictJsonCoreError::LeadingZeroNumber => MiniJsonError::Syntax(format!(
                 "non-canonical leading-zero integer `{raw}` forbidden in strict RFC 8259 JSON"
-            )));
-        }
-        raw.parse::<u64>().map_err(|_| {
-            MiniJsonError::IntegerOverflow(format!("integer `{raw}` overflows u64::MAX"))
+            )),
+            StrictJsonCoreError::IntegerOverflow => {
+                MiniJsonError::IntegerOverflow(format!("integer `{raw}` overflows u64::MAX"))
+            }
+            _ => MiniJsonError::Syntax(format!("invalid unsigned decimal integer `{raw}`")),
         })
     }
 
@@ -193,13 +192,7 @@ pub(crate) mod mini_json {
         }
 
         fn skip_ws(&mut self) {
-            while let Some(&b) = self.bytes.get(self.pos) {
-                if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
+            self.pos = skip_json_ws(self.bytes, self.pos);
         }
 
         fn peek(&self) -> Option<u8> {
@@ -230,16 +223,21 @@ pub(crate) mod mini_json {
         }
 
         fn parse_value(&mut self, depth: usize) -> Result<JsonValue, MiniJsonError> {
-            if depth > MAX_STRICT_JSON_DEPTH {
-                return Err(MiniJsonError::DepthExceeded);
-            }
             self.skip_ws();
             let b = self
                 .peek()
                 .ok_or_else(|| MiniJsonError::Syntax("unexpected EOF".to_string()))?;
             match b {
-                b'{' => self.parse_object(depth + 1),
-                b'[' => self.parse_array(depth + 1),
+                b'{' => {
+                    let next_depth = check_json_depth(depth, MAX_STRICT_JSON_DEPTH)
+                        .map_err(|_| MiniJsonError::DepthExceeded)?;
+                    self.parse_object(next_depth)
+                }
+                b'[' => {
+                    let next_depth = check_json_depth(depth, MAX_STRICT_JSON_DEPTH)
+                        .map_err(|_| MiniJsonError::DepthExceeded)?;
+                    self.parse_array(next_depth)
+                }
                 b'"' => self.parse_string().map(JsonValue::Str),
                 b't' => {
                     self.expect_bytes(b"true")?;
@@ -408,31 +406,17 @@ pub(crate) mod mini_json {
 
         fn parse_int_raw(&mut self) -> Result<JsonValue, MiniJsonError> {
             let start = self.pos;
-            if self.peek() == Some(b'-') {
-                self.pos += 1;
-            }
-            let digits_start = self.pos;
-            while let Some(b) = self.peek() {
-                if b.is_ascii_digit() {
-                    self.pos += 1;
-                } else {
-                    break;
-                }
-            }
-            if self.pos == digits_start {
-                return Err(MiniJsonError::Syntax("expected digits in number".to_string()));
-            }
-            if self.pos.saturating_sub(digits_start) > 1 && self.bytes[digits_start] == b'0' {
-                return Err(MiniJsonError::Syntax(
+            let (end, _is_neg) = scan_json_int_token(self.bytes, start).map_err(|err| match err {
+                StrictJsonCoreError::LeadingZeroNumber => MiniJsonError::Syntax(
                     "non-canonical leading-zero integer forbidden in strict RFC 8259 JSON"
                         .to_string(),
-                ));
-            }
-            if matches!(self.peek(), Some(b'.' | b'e' | b'E')) {
-                return Err(MiniJsonError::Syntax(
+                ),
+                StrictJsonCoreError::FloatForbidden => MiniJsonError::Syntax(
                     "floating-point numbers are forbidden in exact TCB JSON".to_string(),
-                ));
-            }
+                ),
+                _ => MiniJsonError::Syntax("expected digits in number".to_string()),
+            })?;
+            self.pos = end;
             let raw = core::str::from_utf8(&self.bytes[start..self.pos])
                 .map_err(|_| MiniJsonError::Syntax("invalid UTF-8 in number".to_string()))?;
             Ok(JsonValue::IntRaw(raw.to_string()))
@@ -440,14 +424,30 @@ pub(crate) mod mini_json {
     }
 
     pub(crate) fn parse_strict_json(input: &str) -> Result<JsonValue, MiniJsonError> {
+        let verus_gate = validate_strict_json_document(input.as_bytes(), MAX_STRICT_JSON_DEPTH);
+        let mut saw_verus_dup = false;
+        match verus_gate {
+            Ok(()) => {}
+            Err(StrictJsonCoreError::DepthExceeded) => return Err(MiniJsonError::DepthExceeded),
+            Err(StrictJsonCoreError::DuplicateKey) => {
+                saw_verus_dup = true;
+            }
+            Err(err) => {
+                return Err(MiniJsonError::Syntax(format!(
+                    "strict JSON verification failed: {err:?}"
+                )));
+            }
+        }
         let mut parser = Parser::new(input);
         let value = parser.parse_value(0)?;
-        parser.skip_ws();
-        if parser.pos != parser.bytes.len() {
+        if check_json_eof(parser.bytes, parser.pos).is_err() {
             return Err(MiniJsonError::Syntax(format!(
                 "trailing characters after JSON root at offset {}",
                 parser.pos
             )));
+        }
+        if saw_verus_dup {
+            return Err(MiniJsonError::DuplicateKey(String::new()));
         }
         Ok(value)
     }

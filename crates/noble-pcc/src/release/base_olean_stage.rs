@@ -19,6 +19,10 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
+use noble_pcc_elf_core::tcb_parsers::base_olean_stage_core::{
+    self as stage_core, BaseOleanManifestAuditInput, BaseOleanManifestVersion,
+    BaseOleanStageCoreError, LeanPathEntryKind,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::pcc_elf::{apply_scrubbed_lean_env_with_paths, sha256_hex};
@@ -175,33 +179,26 @@ fn stream_blake3_bounded(path: &Path, max_bytes: u64) -> Result<String, ReleaseD
 }
 
 #[cfg(unix)]
-fn is_readonly_0400_regular(meta: &fs::Metadata) -> bool {
-    !meta.file_type().is_symlink() && meta.file_type().is_file() && (meta.mode() & 0o777) == 0o400
-}
-
+fn meta_mode_bits(meta: &fs::Metadata) -> u32 { meta.mode() }
 #[cfg(not(unix))]
-fn is_readonly_0400_regular(_meta: &fs::Metadata) -> bool { false }
+fn meta_mode_bits(_meta: &fs::Metadata) -> u32 { 0 }
 
 fn verify_and_stage_one_file(
-    src_path: &Path,
-    dst_path: &Path,
-    expected_sha256: &str,
-    expected_blake3: Option<&str>,
+    src_path: &Path, dst_path: &Path, expected_sha256: &str, expected_blake3: Option<&str>,
 ) -> Result<(BaseOleanStageMode, String), ReleaseDenial> {
     let src_meta = fs::symlink_metadata(src_path)
         .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("lstat `{}`: {e}", src_path.display())))?;
-    if src_meta.file_type().is_symlink() {
-        return Err(deny("E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN", format!("symlink forbidden at `{}`", src_path.display())));
-    }
-    if !src_meta.file_type().is_file() || src_meta.len() > MAX_SINGLE_OLEAN_BYTES {
-        return Err(deny("E_OPTB_BASE_STAGE_IO", format!("invalid or oversized file `{}`", src_path.display())));
-    }
-    // Zero-copy fast path: hardlink immutable `0o400` file into private staging dir first, then
-    // verify the staged inode in a single streaming read (zero full-file RAM copy, zero disk copy).
-    if is_readonly_0400_regular(&src_meta) && fs::hard_link(src_path, dst_path).is_ok() {
+    let hardlink_eligible = stage_core::audit_stage_file_metadata(
+        src_meta.file_type().is_symlink(), src_meta.file_type().is_file(),
+        meta_mode_bits(&src_meta), src_meta.len(), MAX_SINGLE_OLEAN_BYTES,
+    ).map_err(|e| match e {
+        BaseOleanStageCoreError::SymlinkForbidden => deny("E_OPTB_BASE_STAGE_SYMLINK_FORBIDDEN", format!("symlink forbidden at `{}`", src_path.display())),
+        _ => deny("E_OPTB_BASE_STAGE_IO", format!("invalid or oversized file `{}`", src_path.display())),
+    })?;
+    if hardlink_eligible && fs::hard_link(src_path, dst_path).is_ok() {
         let dst_meta = fs::symlink_metadata(dst_path)
             .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("lstat staged `{}`: {e}", dst_path.display())))?;
-        if !is_readonly_0400_regular(&dst_meta) || dst_meta.len() > MAX_SINGLE_OLEAN_BYTES {
+        if !stage_core::audit_stage_file_metadata(dst_meta.file_type().is_symlink(), dst_meta.file_type().is_file(), meta_mode_bits(&dst_meta), dst_meta.len(), MAX_SINGLE_OLEAN_BYTES).unwrap_or(false) {
             return Err(deny("E_OPTB_BASE_STAGE_IO", format!("staged `{}` failed post-link audit", dst_path.display())));
         }
         if let Some(exp_b3) = expected_blake3 {
@@ -320,33 +317,28 @@ impl VerifiedBaseOleanStage {
             actual_files.push(name);
         }
         let actual_set: BTreeSet<String> = actual_files.into_iter().collect();
-        for req in &expected_files {
-            if !actual_set.contains(req) { return Err(deny("E_OPTB_BASE_STAGE_MISSING_FILE", format!("missing required file `{req}`"))); }
-        }
+        stage_core::validate_enumerated_stage_entries(expected_files.len(), actual_set.len(), false, false, false)
+            .map_err(|_| deny("E_OPTB_BASE_STAGE_MISSING_FILE", "missing required staged base .olean or manifest file"))?;
         let manifest_bytes = read_regular_bounded(&cache_dir.join(BASE_OLEAN_MANIFEST_FILE), MAX_MANIFEST_BYTES, "E_OPTB_BASE_STAGE_MANIFEST_INVALID")?;
-        let manifest_str = std::str::from_utf8(&manifest_bytes)
-            .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("manifest is not UTF-8: {e}")))?;
-        let manifest_val = crate::strict_json::parse_strict_json_object(manifest_str)
-            .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
-        let RawBaseOleanManifest {
-            schema, cache_key, lean_binary_sha256, libleanshared_sha256,
-            base_closure_blake3, olean_sha256, olean_blake3, manifest_blake3,
-        } = serde_json::from_value::<RawBaseOleanManifest>(manifest_val)
-            .map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
-        let is_v2 = match (schema.as_str(), &olean_blake3) {
-            (BASE_OLEAN_MANIFEST_SCHEMA_V2, Some(b3)) if b3.len() == closure.modules().len() => true,
-            (BASE_OLEAN_MANIFEST_SCHEMA, None) => false,
-            _ => return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", "invalid manifest schema or digest map")),
-        };
-        if olean_sha256.len() != closure.modules().len() { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", "invalid manifest module count")); }
-        if lean_binary_sha256 != toolchain.lean_binary_sha256() || libleanshared_sha256 != toolchain.libleanshared_sha256() { return Err(deny("E_OPTB_BASE_STAGE_TOOLCHAIN_MISMATCH", "manifest toolchain SHA-256 mismatch")); }
-        if base_closure_blake3 != closure.pinned_source_closure_blake3() { return Err(deny("E_OPTB_BASE_STAGE_CLOSURE_MISMATCH", "manifest source closure BLAKE3 mismatch")); }
-        if cache_key != expected_key { return Err(deny("E_OPTB_BASE_STAGE_KEY_MISMATCH", format!("manifest cache_key `{cache_key}` != `{expected_key}`"))); }
-        let recomputed = compute_manifest_blake3(
-            &schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256,
-            &base_closure_blake3, &olean_sha256, olean_blake3.as_ref(),
-        );
-        if manifest_blake3 != recomputed { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_MISMATCH", format!("manifest_blake3 `{manifest_blake3}` != `{recomputed}`"))); }
+        let manifest_str = std::str::from_utf8(&manifest_bytes).map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("manifest is not UTF-8: {e}")))?;
+        let manifest_val = crate::strict_json::parse_strict_json_object(manifest_str).map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
+        let RawBaseOleanManifest { schema, cache_key, lean_binary_sha256, libleanshared_sha256, base_closure_blake3, olean_sha256, olean_blake3, manifest_blake3 } =
+            serde_json::from_value::<RawBaseOleanManifest>(manifest_val).map_err(|e| deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest JSON: {e}")))?;
+        let recomputed = compute_manifest_blake3(&schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256, &base_closure_blake3, &olean_sha256, olean_blake3.as_ref());
+        let manifest_ver = stage_core::validate_base_olean_manifest_integrity(&BaseOleanManifestAuditInput {
+            is_schema_v1: schema == BASE_OLEAN_MANIFEST_SCHEMA, is_schema_v2: schema == BASE_OLEAN_MANIFEST_SCHEMA_V2,
+            has_blake3_map: olean_blake3.is_some(), expected_module_count: closure.modules().len(),
+            sha256_map_len: olean_sha256.len(), blake3_map_len: olean_blake3.as_ref().map_or(0, BTreeMap::len),
+            lean_sha256_matches: lean_binary_sha256 == toolchain.lean_binary_sha256(), libleanshared_sha256_matches: libleanshared_sha256 == toolchain.libleanshared_sha256(),
+            base_closure_matches: base_closure_blake3 == closure.pinned_source_closure_blake3(), cache_key_matches: cache_key == expected_key, manifest_blake3_matches: manifest_blake3 == recomputed,
+        }).map_err(|e| match e {
+            BaseOleanStageCoreError::InvalidManifestSchema | BaseOleanStageCoreError::ModuleCountMismatch => deny("E_OPTB_BASE_STAGE_MANIFEST_INVALID", format!("invalid manifest schema or module count: {e:?}")),
+            BaseOleanStageCoreError::ToolchainMismatch => deny("E_OPTB_BASE_STAGE_TOOLCHAIN_MISMATCH", "manifest toolchain SHA-256 mismatch"),
+            BaseOleanStageCoreError::ClosureMismatch => deny("E_OPTB_BASE_STAGE_CLOSURE_MISMATCH", "manifest source closure BLAKE3 mismatch"),
+            BaseOleanStageCoreError::CacheKeyMismatch => deny("E_OPTB_BASE_STAGE_KEY_MISMATCH", format!("manifest cache_key `{cache_key}` != `{expected_key}`")),
+            _ => deny("E_OPTB_BASE_STAGE_MANIFEST_MISMATCH", format!("manifest_blake3 `{manifest_blake3}` != `{recomputed}`")),
+        })?;
+        let is_v2 = manifest_ver == BaseOleanManifestVersion::V2WithBlake3;
 
         let staged_dir = create_stage_dir_near(cache_dir)?;
         let staged_root = staged_dir.path();
@@ -432,12 +424,7 @@ impl VerifiedBaseOleanStage {
 }
 
 pub fn compute_base_olean_stage_cache_key(lean_sha: &str, liblean_sha: &str, closure_b3: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    for (i, p) in [BASE_OLEAN_STAGE_KEY_DOMAIN, lean_sha, liblean_sha, closure_b3].iter().enumerate() {
-        if i > 0 { h.update(&[0u8]); }
-        h.update(p.as_bytes());
-    }
-    h.finalize().to_hex().to_string()
+    blake3::Hash::from_bytes(stage_core::compute_base_olean_stage_cache_key_nostd(lean_sha.as_bytes(), liblean_sha.as_bytes(), closure_b3.as_bytes())).to_hex().to_string()
 }
 
 fn compute_manifest_blake3(
@@ -558,6 +545,7 @@ fn cold_build_from_verified_snapshot(
                     let (cwd, home, tmp) = (create_private_subdir(&s, "cwd", 0o700)?, create_private_subdir(&s, "home", 0o700)?, create_private_subdir(&s, "tmp", 0o700)?);
                     let mut cmd = Command::new(toolchain.lean_bin());
                     cmd.arg("-R").arg(src_ref).arg("-o").arg(out_ref.join(format!("{module}.olean"))).arg(src_ref.join(format!("{module}.lean")));
+                    stage_core::validate_staged_lean_path_order(&[LeanPathEntryKind::OutOleanDir]).map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("invalid LEAN_PATH order: {e:?}")))?;
                     apply_scrubbed_lean_env_with_paths(&mut cmd, toolchain.lean_bin(), &cwd, &home, &tmp, &[out_ref.as_path()]);
                     let out = run_pinned_cmd_bounded(cmd, BASE_OLEAN_COMPILE_TIMEOUT_MS, &format!("optb base lean {module}"), MAX_RELEASE_DIAG_OUTPUT_BYTES, MAX_RELEASE_DIAG_OUTPUT_BYTES)?;
                     if !out.success || out.exit_code != Some(0) {

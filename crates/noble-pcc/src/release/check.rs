@@ -13,6 +13,10 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use noble_pcc_elf_core::tcb_parsers::release_checker_core::{
+    check_no_olean_cache_configured, is_permitted_axiom_bytes, validate_option_b_cutover_admission,
+    validate_verified_stack_bound_mint, OptionBCutoverAdmissionInput, ReleaseCheckerCoreError,
+};
 use noble_ssa_ast::SwImportId;
 use noble_verify_core::evidence::ExecutionModel;
 use noble_verify_core::resource_bound::{AccountingRule, BoundExpr, InputDomain, ProvenBound, ResourceUnit};
@@ -492,12 +496,17 @@ impl ReleaseEvidence {
     /// Enforces `statement_authority == ConsumerGenerated`, `verification_depth != StatementChecked`,
     /// and presence of a consumer-proved `StaticPeakStackBytes` bound & verified theorem.
     pub fn derive_verified_stack_bound(&self) -> Result<VerifiedProvenBound, ReleaseDenial> {
-        if self.statement_authority != Some(OptionBStatementAuthority::ConsumerGenerated) {
-            return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", "VerifiedProvenBound requires statement_authority=consumer_generated"));
-        }
-        if self.verification_depth == VerificationDepth::StatementChecked {
-            return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_VERIFICATION_DEPTH", "VerifiedProvenBound cannot be minted from diagnostic statement_checked depth"));
-        }
+        validate_verified_stack_bound_mint(
+            self.statement_authority == Some(OptionBStatementAuthority::ConsumerGenerated),
+            self.verification_depth == VerificationDepth::StatementChecked,
+            self.certified_max_stack_bytes.is_some(),
+            !self.verified_theorems.is_empty(),
+        )
+        .map_err(|e| match e {
+            ReleaseCheckerCoreError::LegacyStatementForbidden => ReleaseDenial::new("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", "VerifiedProvenBound requires statement_authority=consumer_generated"),
+            ReleaseCheckerCoreError::InvalidVerificationDepth => ReleaseDenial::new("E_RELEASE_RECEIPT_VERIFICATION_DEPTH", "VerifiedProvenBound cannot be minted from diagnostic statement_checked depth"),
+            _ => ReleaseDenial::new("E_RELEASE_RECEIPT_BOUND_UNPROVED", "ReleaseEvidence does not carry a consumer-proved StaticPeakStackBytes bound"),
+        })?;
         let (Some(max_stack), Some(theorem_ref)) = (self.certified_max_stack_bytes, self.verified_theorems.first()) else {
             return Err(ReleaseDenial::new("E_RELEASE_RECEIPT_BOUND_UNPROVED", "ReleaseEvidence does not carry a consumer-proved StaticPeakStackBytes bound"));
         };
@@ -690,16 +699,12 @@ impl ReleaseChecker {
     }
 
     fn ensure_no_olean_cache_configured(&self) -> Result<(), ReleaseDenial> {
-        if let Some(dir) = &self.rejected_warm_cache_dir {
-            return Err(ReleaseDenial::new(
+        check_no_olean_cache_configured(self.rejected_warm_cache_dir.is_some()).map_err(|_| {
+            ReleaseDenial::new(
                 "E_RELEASE_OPTB_OLEAN_CACHE_FORBIDDEN",
-                format!(
-                    "Option-B-only ReleaseChecker forbids .olean warm_cache_dir `{}`",
-                    dir.display()
-                ),
-            ));
-        }
-        Ok(())
+                "Option-B-only ReleaseChecker forbids .olean warm_cache_dir",
+            )
+        })
     }
 
     /// Public fail-closed Option B end-to-end certification façade.
@@ -893,78 +898,55 @@ impl ReleaseChecker {
     }
 }
 
+fn validate_option_b_cutover_invariants_with_stack(
+    verified_export: &VerifiedOptionBExport,
+    replay_verdict: &OptionBReplayVerdict,
+    manifest: &VerifiedSpecProfileManifest,
+    toolchain_nanoda_stack_bytes: u64,
+) -> Result<(), ReleaseDenial> {
+    let binding = verified_export.binding();
+    let all_axioms_permitted = verified_export.axioms().iter().all(|a| {
+        is_permitted_axiom_bytes(a.as_bytes()) && RELEASE_PERMITTED_AXIOMS.contains(&a.as_str())
+    });
+    validate_option_b_cutover_admission(&OptionBCutoverAdmissionInput {
+        export_blake3_matches: replay_verdict.export_blake3() == verified_export.export_blake3(),
+        binding_matches: replay_verdict.binding() == binding,
+        verification_depth_matches: replay_verdict.verification_depth() == verified_export.verification_depth(),
+        statement_authority_matches: replay_verdict.statement_authority() == verified_export.statement_authority(),
+        trust_model_matches: replay_verdict.trust_model() == RELEASE_TRUST_MODEL,
+        replay_nanoda_stack_bytes: replay_verdict.nanoda_stack_size_bytes(),
+        toolchain_nanoda_stack_bytes,
+        paranoid_passed: replay_verdict.leanchecker_paranoid_passed(),
+        nanoda_decls_checked: replay_verdict.nanoda_declarations_checked(),
+        dag_decl_count: verified_export.dag_decl_count(),
+        con_ron_decls_checked: replay_verdict.con_ron_declarations_checked(),
+        dag_top_level_decl_count: verified_export.dag_top_level_decl_count(),
+        axioms_match_export: replay_verdict.axioms() == verified_export.axioms(),
+        all_axioms_permitted,
+        manifest_spec_id_matches: manifest.spec_id() == &binding.spec_id,
+        manifest_contract_id_matches: manifest.contract_id() == &binding.contract_id,
+        manifest_abi_id_matches: manifest.abi_id() == &binding.abi_id,
+        manifest_closure_matches: manifest.semantics_closure_blake3() == &verified_export.base_closure_blake3(),
+        manifest_theorem_ast_matches: manifest.target_theorem_ast_blake3() == &verified_export.target_theorem_ast_blake3(),
+    })
+    .map(|_| ())
+    .map_err(|e| match e {
+        ReleaseCheckerCoreError::ReplayExportHashMismatch => ReleaseDenial::new("E_RELEASE_OPTB_REPLAY_MISMATCH", "OptionBReplayVerdict export_blake3 disagrees with VerifiedOptionBExport"),
+        ReleaseCheckerCoreError::ReplayBindingMismatch => ReleaseDenial::new("E_RELEASE_OPTB_BINDING_MISMATCH", "OptionBReplayVerdict binding, verification_depth, or statement_authority disagrees with VerifiedOptionBExport"),
+        ReleaseCheckerCoreError::TrustModelMismatch => ReleaseDenial::new("E_RELEASE_TRUST_MODEL", format!("OptionBReplayVerdict trust_model `{}` != `{RELEASE_TRUST_MODEL}`", replay_verdict.trust_model())),
+        ReleaseCheckerCoreError::NanodaStackLimitInvalid => ReleaseDenial::new("E_RELEASE_STACK_LIMIT_INVALID", "nanoda stack size must equal 8 MiB"),
+        ReleaseCheckerCoreError::ReplayIncomplete => ReleaseDenial::new("E_RELEASE_OPTB_REPLAY_INCOMPLETE", "OptionBReplayVerdict triple-kernel declaration coverage or paranoid check incomplete"),
+        ReleaseCheckerCoreError::ForbiddenAxiom => ReleaseDenial::new("E_RELEASE_FORBIDDEN_AXIOM", "Option B export/verdict axioms disagree or include forbidden axioms"),
+        _ => ReleaseDenial::new("E_RELEASE_OPTB_MANIFEST_MISMATCH", "VerifiedSpecProfileManifest 4-layer/closure/theorem-AST hashes disagree with VerifiedOptionBExport"),
+    })
+}
+
 fn validate_option_b_cutover_invariants(
     verified_export: &VerifiedOptionBExport,
     replay_verdict: &OptionBReplayVerdict,
     manifest: &VerifiedSpecProfileManifest,
 ) -> Result<(), ReleaseDenial> {
-    if replay_verdict.export_blake3() != verified_export.export_blake3() {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_OPTB_REPLAY_MISMATCH",
-            "OptionBReplayVerdict export_blake3 disagrees with VerifiedOptionBExport",
-        ));
-    }
-    if replay_verdict.binding() != verified_export.binding()
-        || replay_verdict.verification_depth() != verified_export.verification_depth()
-        || replay_verdict.statement_authority() != verified_export.statement_authority()
-    {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_OPTB_BINDING_MISMATCH",
-            "OptionBReplayVerdict binding, verification_depth, or statement_authority disagrees with VerifiedOptionBExport",
-        ));
-    }
-    if replay_verdict.trust_model() != RELEASE_TRUST_MODEL {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_TRUST_MODEL",
-            format!(
-                "OptionBReplayVerdict trust_model `{}` != `{RELEASE_TRUST_MODEL}`",
-                replay_verdict.trust_model()
-            ),
-        ));
-    }
-    if replay_verdict.nanoda_stack_size_bytes() != RELEASE_NANODA_STACK_BYTES {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_STACK_LIMIT_INVALID",
-            format!(
-                "OptionBReplayVerdict nanoda stack ({}) != {RELEASE_NANODA_STACK_BYTES}",
-                replay_verdict.nanoda_stack_size_bytes()
-            ),
-        ));
-    }
-    if !replay_verdict.leanchecker_paranoid_passed()
-        || replay_verdict.nanoda_declarations_checked() != verified_export.dag_decl_count()
-        || replay_verdict.con_ron_declarations_checked() != verified_export.dag_top_level_decl_count()
-        || replay_verdict.nanoda_declarations_checked() == 0
-    {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_OPTB_REPLAY_INCOMPLETE",
-            "OptionBReplayVerdict triple-kernel declaration coverage or paranoid check incomplete",
-        ));
-    }
-    if replay_verdict.axioms() != verified_export.axioms()
-        || verified_export
-            .axioms()
-            .iter()
-            .any(|a| !RELEASE_PERMITTED_AXIOMS.contains(&a.as_str()))
-    {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_FORBIDDEN_AXIOM",
-            "Option B export/verdict axioms disagree or include forbidden axioms",
-        ));
-    }
-    let binding = verified_export.binding();
-    if manifest.spec_id() != &binding.spec_id
-        || manifest.contract_id() != &binding.contract_id
-        || manifest.abi_id() != &binding.abi_id
-        || manifest.semantics_closure_blake3() != &verified_export.base_closure_blake3()
-        || manifest.target_theorem_ast_blake3() != &verified_export.target_theorem_ast_blake3()
-    {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_OPTB_MANIFEST_MISMATCH",
-            "VerifiedSpecProfileManifest 4-layer/closure/theorem-AST hashes disagree with VerifiedOptionBExport",
-        ));
-    }
-    Ok(())
+    validate_option_b_cutover_invariants_with_stack(verified_export, replay_verdict, manifest, RELEASE_NANODA_STACK_BYTES)
 }
 
 /// Strictly private zero-`.olean` Option B `ReleaseEvidence` minter.
@@ -977,13 +959,7 @@ fn mint_option_b_release_evidence(
     replay_verdict: &OptionBReplayVerdict,
     manifest: &VerifiedSpecProfileManifest,
 ) -> Result<ReleaseEvidence, ReleaseDenial> {
-    validate_option_b_cutover_invariants(verified_export, replay_verdict, manifest)?;
-    if toolchain.nanoda_stack_bytes() != RELEASE_NANODA_STACK_BYTES {
-        return Err(ReleaseDenial::new(
-            "E_RELEASE_STACK_LIMIT_INVALID",
-            "PinnedToolchain nanoda stack bytes must equal 8 MiB",
-        ));
-    }
+    validate_option_b_cutover_invariants_with_stack(verified_export, replay_verdict, manifest, toolchain.nanoda_stack_bytes())?;
     let closure_b3 = verified_export.base_closure_blake3();
     let artifact_blake3 = subject.artifact_blake3();
     let claim_id = subject.claim_id(&closure_b3);
