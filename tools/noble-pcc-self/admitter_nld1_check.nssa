@@ -1,0 +1,1541 @@
+// Self-Hosted Pure Noble SSA (.nssa) Minimal `NLD1` Binary Merkle-Delta Structural,
+// DAG-Acyclicity, Axiom-Whitelist, and Monomorphic `Thm`-Root Verifier
+//
+// System V AMD64 C ABI:
+//   int64_t noble_admit_nld1_check(const uint8_t *wire, uint8_t *out,
+//                                  uint64_t wire_len, uint64_t base_decls_pin);
+//
+// Inputs:
+//   %wire           : readable [0, %wire_len), <= 65536 B
+//   %out            : writable 4096 B
+//                     [0..32)    = output telemetry (delta_decls, mono_thm_count, axiom_count, expr_len)
+//                     [32..4096) = scratch table storing per-string/per-name flags (up to 512 entries)
+//   %wire_len       : exact byte length of NLD1 wire buffer
+//   %base_decls_pin : optional expected base_decl_count (0 = skip pin check)
+//
+// Return codes (0 = ACCEPT, negative = fail-closed denial matching Stage0 C89 codes):
+//    0  : ACCEPT (valid NLD1 header + strictly acyclic tables + axiom whitelist + >=1 mono Thm + exact EOF)
+//   -49 : E_MISSING_MONO_THM_ROOT (zero monomorphic Thm declarations)
+//   -70 : E_NLD1_WIRE_TOO_LARGE
+//   -71 : E_NLD1_TRUNCATED
+//   -72 : E_NLD1_BAD_MAGIC
+//   -73 : E_NLD1_UNSUPPORTED_VERSION
+//   -74 : E_NLD1_INVALID_FLAGS
+//   -76 : E_NLD1_LIMIT_EXCEEDED
+//   -77 : E_NLD1_INVALID_TAG (or non-canonical varint)
+//   -79 : E_NLD1_INVALID_INDEX (or forward/cyclic parent/child DAG reference)
+//   -82 : E_NLD1_BASE_CLOSURE_MISMATCH
+//   -83 : E_NLD1_FORBIDDEN_AXIOM
+//   -84 : E_NLD1_UNPINNED_NESTED
+//   -86 : E_NLD1_TRAILING_BYTES
+@pre readable_slice 0 2 65536
+@pre writable_const 1 4096
+fn noble_admit_nld1_check(buf.u8 %wire, buf.u8 %out, %wire_len: i64, %base_decls_pin: i64) -> i64 {
+  %c0 = const 0
+  %c1 = const 1
+  %c2 = const 2
+  %c3 = const 3
+  %c4 = const 4
+  %c5 = const 5
+  %c6 = const 6
+  %c7 = const 7
+  %c8 = const 8
+  %c9 = const 9
+  %c10 = const 10
+  %c16 = const 16
+  %c24 = const 24
+  %c32 = const 32
+  %c40 = const 40
+  %c44 = const 44
+  %c48 = const 48
+  %c52 = const 52
+  %c56 = const 56
+  %c60 = const 60
+  %c96 = const 96
+  %c512 = const 512
+  %c1024 = const 1024
+  %c4096 = const 4096
+  %c8192 = const 8192
+  %c65536 = const 65536
+  %max_base = const 500000
+  %magic_nld1 = const 0x31444c4e
+  %c0x7f = const 0x7f
+  %c0x80 = const 0x80
+  // ASCII little-endian signatures for "sorryAx" (7 B) and "propext" (7 B)
+  %s_sorry_lo = const 0x7972726f73
+  %s_prop_lo = const 0x7865706f7270
+  %ch_A = const 0x41
+  %ch_x = const 0x78
+  %ch_t = const 0x74
+  %ch_p = const 0x70
+  %ch_r = const 0x72
+  %ch_o = const 0x6f
+  %ch_e = const 0x65
+  %ch_s = const 0x73
+  %ch_y = const 0x79
+
+  let mut %rc = 0
+  let mut %pos = 96
+  let mut %mono_thms = 0
+  let mut %axioms = 0
+  let mut %delta_cnt = 0
+  let mut %expr_cnt = 0
+
+  // 1. Wire size & 96-byte NLD1 header checks
+  %too_large = i64.ugt %wire_len, %c65536
+  if %too_large {
+    %e70 = const -70
+    %rc = copy %e70
+  } else {
+    %too_short = i64.ult %wire_len, %c96
+    if %too_short {
+      %e71 = const -71
+      %rc = copy %e71
+    }
+  }
+
+  %ok0 = i64.eq %rc, %c0
+  if %ok0 {
+    %mg = buf.load.u32 %wire, %c0
+    %ver = buf.load.u16 %wire, %c4
+    %fl = buf.load.u16 %wire, %c6
+    %base_cnt = buf.load.u32 %wire, %c40
+    %d_cnt = buf.load.u32 %wire, %c44
+    %s_cnt = buf.load.u32 %wire, %c48
+    %n_cnt = buf.load.u32 %wire, %c52
+    %l_cnt = buf.load.u32 %wire, %c56
+    %e_cnt = buf.load.u32 %wire, %c60
+    %delta_cnt = copy %d_cnt
+    %expr_cnt = copy %e_cnt
+
+    %bad_mg = i64.ne %mg, %magic_nld1
+    %bad_ver = i64.ne %ver, %c1
+    %bad_fl = i64.ne %fl, %c0
+    if %bad_mg {
+      %e72 = const -72
+      %rc = copy %e72
+    } else {
+      if %bad_ver {
+        %e73 = const -73
+        %rc = copy %e73
+      } else {
+        if %bad_fl {
+          %e74 = const -74
+          %rc = copy %e74
+        } else {
+          %has_pin = i64.ne %base_decls_pin, %c0
+          if %has_pin {
+            %pin_bad = i64.ne %base_cnt, %base_decls_pin
+            if %pin_bad {
+              %e82 = const -82
+              %rc = copy %e82
+            }
+          }
+          %ok_lim = i64.eq %rc, %c0
+          if %ok_lim {
+            %lb = i64.ugt %base_cnt, %max_base
+            %ld = i64.ugt %d_cnt, %c512
+            %ls = i64.ugt %s_cnt, %c512
+            %ln = i64.ugt %n_cnt, %c512
+            %ll = i64.ugt %l_cnt, %c512
+            %le = i64.ugt %e_cnt, %c4096
+            %la = i64.or %lb, %ld
+            %lb2 = i64.or %ls, %ln
+            %lc = i64.or %ll, %le
+            %lab = i64.or %la, %lb2
+            %any_lim = i64.or %lab, %lc
+            if %any_lim {
+              %e76 = const -76
+              %rc = copy %e76
+            }
+          }
+        }
+      }
+    }
+
+    // 2. Parse string_table (canonical LEB128 length + tag forbidden strings in out[32..544))
+    //    out[32 + idx]: 0 = normal, 1 = "sorryAx", 2 = "propext"
+    %ok1 = i64.eq %rc, %c0
+    if %ok1 {
+      for %si in 0..%s_cnt {
+        %st_stop = i64.ne %rc, %c0
+        break_if %st_stop
+
+        // Decode canonical var_u32 slen
+        let mut %slen = 0
+        let mut %shift = 0
+        let mut %done_v = 0
+        for %vs in 0..%c5 {
+          break_if %done_v
+          %eof_v = i64.uge %pos, %wire_len
+          if %eof_v {
+            %e71a = const -71
+            %rc = copy %e71a
+            %done_v = copy %c1
+          } else {
+            %vb = buf.load.u8 %wire, %pos
+            %pos = i64.add %pos, %c1
+            %vlo = i64.and %vb, %c0x7f
+            %vhi = i64.and %vb, %c0x80
+            %last_b = i64.eq %vhi, %c0
+            %gt0 = i64.ugt %vs, %c0
+            %lo0 = i64.eq %vlo, %c0
+            %nc1 = i64.and %gt0, %last_b
+            %non_canon = i64.and %nc1, %lo0
+            if %non_canon {
+              %e77a = const -77
+              %rc = copy %e77a
+              %done_v = copy %c1
+            } else {
+              %part = i64.shl %vlo, %shift
+              %slen = i64.or %slen, %part
+              %shift = i64.add %shift, %c7
+              if %last_b {
+                %done_v = copy %c1
+              }
+            }
+          }
+        }
+        %ok_sl = i64.eq %rc, %c0
+        if %ok_sl {
+          %rem = i64.sub %wire_len, %pos
+          %s_oob = i64.ugt %slen, %rem
+          if %s_oob {
+            %e71b = const -71
+            %rc = copy %e71b
+          } else {
+            let mut %stag = 0
+            %is_len7 = i64.eq %slen, %c7
+            if %is_len7 {
+              %b0 = buf.load.u8 %wire, %pos
+              %p1 = i64.add %pos, %c1
+              %b1 = buf.load.u8 %wire, %p1
+              %p2 = i64.add %pos, %c2
+              %b2 = buf.load.u8 %wire, %p2
+              %p3 = i64.add %pos, %c3
+              %b3 = buf.load.u8 %wire, %p3
+              %p4 = i64.add %pos, %c4
+              %b4 = buf.load.u8 %wire, %p4
+              %p5 = i64.add %pos, %c5
+              %b5 = buf.load.u8 %wire, %p5
+              %p6 = i64.add %pos, %c6
+              %b6 = buf.load.u8 %wire, %p6
+              // Check "sorryAx"
+              %ks0 = i64.eq %b0, %ch_s
+              %ks1 = i64.eq %b1, %ch_o
+              %ks2 = i64.eq %b2, %ch_r
+              %ks3 = i64.eq %b3, %ch_r
+              %ks4 = i64.eq %b4, %ch_y
+              %ks5 = i64.eq %b5, %ch_A
+              %ks6 = i64.eq %b6, %ch_x
+              %ksa = i64.and %ks0, %ks1
+              %ksb = i64.and %ks2, %ks3
+              %ksc = i64.and %ks4, %ks5
+              %ksab = i64.and %ksa, %ksb
+              %ksc6 = i64.and %ksc, %ks6
+              %is_sorry = i64.and %ksab, %ksc6
+              if %is_sorry {
+                %stag = copy %c1
+              } else {
+                // Check "propext"
+                %kp0 = i64.eq %b0, %ch_p
+                %kp1 = i64.eq %b1, %ch_r
+                %kp2 = i64.eq %b2, %ch_o
+                %kp3 = i64.eq %b3, %ch_p
+                %kp4 = i64.eq %b4, %ch_e
+                %kp5 = i64.eq %b5, %ch_x
+                %kp6 = i64.eq %b6, %ch_t
+                %kpa = i64.and %kp0, %kp1
+                %kpb = i64.and %kp2, %kp3
+                %kpc = i64.and %kp4, %kp5
+                %kpab = i64.and %kpa, %kpb
+                %kpc6 = i64.and %kpc, %kp6
+                %is_prop = i64.and %kpab, %kpc6
+                if %is_prop {
+                  %stag = copy %c2
+                }
+              }
+            }
+            %st_slot = i64.add %c32, %si
+            buf.store.u8 %out, %st_slot, %stag
+            %pos = i64.add %pos, %slen
+          }
+        }
+      }
+    }
+
+    // 3. Parse name_table (1-based; strict DAG acyclicity: parent < i)
+    //    Store name tag in out[544 + (i - 1)]: 1 = forbidden ("sorryAx"), 2 = "propext"
+    %c544 = const 544
+    %ok2 = i64.eq %rc, %c0
+    if %ok2 {
+      for %ni0 in 0..%n_cnt {
+        %n_stop = i64.ne %rc, %c0
+        break_if %n_stop
+        %ni = i64.add %ni0, %c1
+        %eof_n = i64.uge %pos, %wire_len
+        if %eof_n {
+          %e71c = const -71
+          %rc = copy %e71c
+        } else {
+          %ntag = buf.load.u8 %wire, %pos
+          %pos = i64.add %pos, %c1
+
+          // Read parent var_u32
+          let mut %parent = 0
+          let mut %psh = 0
+          let mut %pdone = 0
+          for %ps in 0..%c5 {
+            break_if %pdone
+            %eof_p = i64.uge %pos, %wire_len
+            if %eof_p {
+              %e71d = const -71
+              %rc = copy %e71d
+              %pdone = copy %c1
+            } else {
+              %pb = buf.load.u8 %wire, %pos
+              %pos = i64.add %pos, %c1
+              %plo = i64.and %pb, %c0x7f
+              %phi = i64.and %pb, %c0x80
+              %plast = i64.eq %phi, %c0
+              %ppart = i64.shl %plo, %psh
+              %parent = i64.or %parent, %ppart
+              %psh = i64.add %psh, %c7
+              if %plast {
+                %pdone = copy %c1
+              }
+            }
+          }
+
+          %ok_np = i64.eq %rc, %c0
+          if %ok_np {
+            %bad_par = i64.uge %parent, %ni
+            if %bad_par {
+              %e79a = const -79
+              %rc = copy %e79a
+            } else {
+              %is_nstr = i64.eq %ntag, %c1
+              %is_nnum = i64.eq %ntag, %c2
+              if %is_nstr {
+                let mut %sidx = 0
+                let mut %ssh = 0
+                let mut %sdone = 0
+                for %ss in 0..%c5 {
+                  break_if %sdone
+                  %eof_s = i64.uge %pos, %wire_len
+                  if %eof_s {
+                    %e71e = const -71
+                    %rc = copy %e71e
+                    %sdone = copy %c1
+                  } else {
+                    %sb = buf.load.u8 %wire, %pos
+                    %pos = i64.add %pos, %c1
+                    %slo = i64.and %sb, %c0x7f
+                    %shi = i64.and %sb, %c0x80
+                    %slast = i64.eq %shi, %c0
+                    %spart = i64.shl %slo, %ssh
+                    %sidx = i64.or %sidx, %spart
+                    %ssh = i64.add %ssh, %c7
+                    if %slast {
+                      %sdone = copy %c1
+                    }
+                  }
+                }
+                %ok_si = i64.eq %rc, %c0
+                if %ok_si {
+                  %bad_si = i64.uge %sidx, %s_cnt
+                  if %bad_si {
+                    %e79b = const -79
+                    %rc = copy %e79b
+                  } else {
+                    %st_off = i64.add %c32, %sidx
+                    %st_val = buf.load.u8 %out, %st_off
+                    %nm_slot = i64.add %c544, %ni0
+                    %par_is_0 = i64.eq %parent, %c0
+                    if %par_is_0 {
+                      buf.store.u8 %out, %nm_slot, %st_val
+                    } else {
+                      buf.store.u8 %out, %nm_slot, %c0
+                    }
+                  }
+                }
+              } else {
+                if %is_nnum {
+                  let mut %ndone = 0
+                  for %ns in 0..%c10 {
+                    break_if %ndone
+                    %eof_nu = i64.uge %pos, %wire_len
+                    if %eof_nu {
+                      %e71f = const -71
+                      %rc = copy %e71f
+                      %ndone = copy %c1
+                    } else {
+                      %nb = buf.load.u8 %wire, %pos
+                      %pos = i64.add %pos, %c1
+                      %nhi = i64.and %nb, %c0x80
+                      %nlast = i64.eq %nhi, %c0
+                      if %nlast {
+                        %ndone = copy %c1
+                      }
+                    }
+                  }
+                  %nm_slot2 = i64.add %c544, %ni0
+                  buf.store.u8 %out, %nm_slot2, %c0
+                } else {
+                  %e77b = const -77
+                  %rc = copy %e77b
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Parse level_table (1-based; strict DAG acyclicity: child < i)
+    %ok3 = i64.eq %rc, %c0
+    if %ok3 {
+      for %li0 in 0..%l_cnt {
+        %l_stop = i64.ne %rc, %c0
+        break_if %l_stop
+        %li = i64.add %li0, %c1
+        %eof_l = i64.uge %pos, %wire_len
+        if %eof_l {
+          %e71g = const -71
+          %rc = copy %e71g
+        } else {
+          %ltag = buf.load.u8 %wire, %pos
+          %pos = i64.add %pos, %c1
+          %is_l1 = i64.eq %ltag, %c1
+          %is_l2 = i64.eq %ltag, %c2
+          %is_l3 = i64.eq %ltag, %c3
+          %is_l4 = i64.eq %ltag, %c4
+          %is_l23 = i64.or %is_l2, %is_l3
+          %is_lvalid1 = i64.or %is_l1, %is_l23
+          %is_lvalid = i64.or %is_lvalid1, %is_l4
+          if %is_lvalid {
+            // Read first operand a
+            let mut %la_v = 0
+            let mut %lash = 0
+            let mut %lad = 0
+            for %ls1 in 0..%c5 {
+              break_if %lad
+              %eof_la = i64.uge %pos, %wire_len
+              if %eof_la {
+                %e71h = const -71
+                %rc = copy %e71h
+                %lad = copy %c1
+              } else {
+                %lb1 = buf.load.u8 %wire, %pos
+                %pos = i64.add %pos, %c1
+                %llo = i64.and %lb1, %c0x7f
+                %lhi = i64.and %lb1, %c0x80
+                %llast = i64.eq %lhi, %c0
+                %lpt = i64.shl %llo, %lash
+                %la_v = i64.or %la_v, %lpt
+                %lash = i64.add %lash, %c7
+                if %llast {
+                  %lad = copy %c1
+                }
+              }
+            }
+            %ok_la = i64.eq %rc, %c0
+            if %ok_la {
+              if %is_l4 {
+                %l4_z = i64.eq %la_v, %c0
+                %l4_oob = i64.ugt %la_v, %n_cnt
+                %l4_bad = i64.or %l4_z, %l4_oob
+                if %l4_bad {
+                  %e79c = const -79
+                  %rc = copy %e79c
+                }
+              } else {
+                %la_bad = i64.uge %la_v, %li
+                if %la_bad {
+                  %e79d = const -79
+                  %rc = copy %e79d
+                } else {
+                  if %is_l23 {
+                    let mut %lb_v = 0
+                    let mut %lbsh = 0
+                    let mut %lbd = 0
+                    for %ls2 in 0..%c5 {
+                      break_if %lbd
+                      %eof_lb = i64.uge %pos, %wire_len
+                      if %eof_lb {
+                        %e71i = const -71
+                        %rc = copy %e71i
+                        %lbd = copy %c1
+                      } else {
+                        %lb2 = buf.load.u8 %wire, %pos
+                        %pos = i64.add %pos, %c1
+                        %l2lo = i64.and %lb2, %c0x7f
+                        %l2hi = i64.and %lb2, %c0x80
+                        %l2last = i64.eq %l2hi, %c0
+                        %l2pt = i64.shl %l2lo, %lbsh
+                        %lb_v = i64.or %lb_v, %l2pt
+                        %lbsh = i64.add %lbsh, %c7
+                        if %l2last {
+                          %lbd = copy %c1
+                        }
+                      }
+                    }
+                    %ok_lb = i64.eq %rc, %c0
+                    if %ok_lb {
+                      %lb_bad = i64.uge %lb_v, %li
+                      if %lb_bad {
+                        %e79e = const -79
+                        %rc = copy %e79e
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          } else {
+            %e77c = const -77
+            %rc = copy %e77c
+          }
+        }
+      }
+    }
+
+    // 5. Parse expr_table (0-based; strict DAG acyclicity: child < i, rejects Const("sorryAx"))
+    %ok4 = i64.eq %rc, %c0
+    if %ok4 {
+      for %ei in 0..%e_cnt {
+        %e_stop = i64.ne %rc, %c0
+        break_if %e_stop
+        %eof_e = i64.uge %pos, %wire_len
+        if %eof_e {
+          %e71j = const -71
+          %rc = copy %e71j
+        } else {
+          %etag = buf.load.u8 %wire, %pos
+          %pos = i64.add %pos, %c1
+          %bad_et = i64.ugt %etag, %c9
+          if %bad_et {
+            %e77d = const -77
+            %rc = copy %e77d
+          } else {
+            // Tag 0: BVar(var_u64)
+            %is_e0 = i64.eq %etag, %c0
+            if %is_e0 {
+              let mut %d0 = 0
+              for %s0 in 0..%c10 {
+                break_if %d0
+                %eof0 = i64.uge %pos, %wire_len
+                if %eof0 {
+%e710 = const -71
+                  %rc = copy %e710
+                  %d0 = copy %c1
+                } else {
+                  %b0v = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %h0 = i64.and %b0v, %c0x80
+                  %l0 = i64.eq %h0, %c0
+                  if %l0 {
+%d0 = copy %c1
+}
+                }
+              }
+            }
+            // Tag 1: Sort(level_idx <= l_cnt)
+            %is_e1 = i64.eq %etag, %c1
+            if %is_e1 {
+              let mut %lv = 0
+              let mut %lsh = 0
+              let mut %d1 = 0
+              for %s1 in 0..%c5 {
+                break_if %d1
+                %eof1 = i64.uge %pos, %wire_len
+                if %eof1 {
+%e711 = const -71
+                  %rc = copy %e711
+                  %d1 = copy %c1
+                } else {
+                  %b1v = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %lo1 = i64.and %b1v, %c0x7f
+                  %hi1 = i64.and %b1v, %c0x80
+                  %pt1 = i64.shl %lo1, %lsh
+                  %lv = i64.or %lv, %pt1
+                  %lsh = i64.add %lsh, %c7
+                  %lt1 = i64.eq %hi1, %c0
+                  if %lt1 {
+%d1 = copy %c1
+}
+                }
+              }
+              %ok_e1 = i64.eq %rc, %c0
+              if %ok_e1 {
+                %bad_l1 = i64.ugt %lv, %l_cnt
+                if %bad_l1 {
+%e791 = const -79
+                  %rc = copy %e791
+                }
+              }
+            }
+            // Tag 2: Const(name_idx, us_len, us...)
+            %is_e2 = i64.eq %etag, %c2
+            if %is_e2 {
+              let mut %cn = 0
+              let mut %csh = 0
+              let mut %d2a = 0
+              for %s2a in 0..%c5 {
+                break_if %d2a
+                %eof2a = i64.uge %pos, %wire_len
+                if %eof2a {
+%e712a = const -71
+                  %rc = copy %e712a
+                  %d2a = copy %c1
+                } else {
+                  %b2a = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %lo2a = i64.and %b2a, %c0x7f
+                  %hi2a = i64.and %b2a, %c0x80
+                  %pt2a = i64.shl %lo2a, %csh
+                  %cn = i64.or %cn, %pt2a
+                  %csh = i64.add %csh, %c7
+                  %lt2a = i64.eq %hi2a, %c0
+                  if %lt2a {
+%d2a = copy %c1
+}
+                }
+              }
+              %ok_e2a = i64.eq %rc, %c0
+              if %ok_e2a {
+                %cn_z = i64.eq %cn, %c0
+                %cn_oob = i64.ugt %cn, %n_cnt
+                %cn_bad = i64.or %cn_z, %cn_oob
+                if %cn_bad {
+                  %e792a = const -79
+                  %rc = copy %e792a
+                } else {
+                  // Reject sorryAx reference!
+                  %cn_m1 = i64.sub %cn, %c1
+                  %cn_slot = i64.add %c544, %cn_m1
+                  %cn_tag = buf.load.u8 %out, %cn_slot
+                  %is_forb_c = i64.eq %cn_tag, %c1
+                  if %is_forb_c {
+                    %e83c = const -83
+                    %rc = copy %e83c
+                  } else {
+                    let mut %ulen = 0
+                    let mut %ush = 0
+                    let mut %d2b = 0
+                    for %s2b in 0..%c5 {
+                      break_if %d2b
+                      %eof2b = i64.uge %pos, %wire_len
+                      if %eof2b {
+%e712b = const -71
+                        %rc = copy %e712b
+                        %d2b = copy %c1
+                      } else {
+                        %b2b = buf.load.u8 %wire, %pos
+                        %pos = i64.add %pos, %c1
+                        %lo2b = i64.and %b2b, %c0x7f
+                        %hi2b = i64.and %b2b, %c0x80
+                        %pt2b = i64.shl %lo2b, %ush
+                        %ulen = i64.or %ulen, %pt2b
+                        %ush = i64.add %ush, %c7
+                        %lt2b = i64.eq %hi2b, %c0
+                        if %lt2b {
+%d2b = copy %c1
+}
+                      }
+                    }
+                    %ok_e2b = i64.eq %rc, %c0
+                    if %ok_e2b {
+                      %u_big = i64.ugt %ulen, %c512
+                      if %u_big {
+%e76u = const -76
+                        %rc = copy %e76u
+                      } else {
+                        for %ui in 0..%ulen {
+                          %u_st = i64.ne %rc, %c0
+                          break_if %u_st
+                          let mut %uv = 0
+                          let mut %uvsh = 0
+                          let mut %d2c = 0
+                          for %s2c in 0..%c5 {
+                            break_if %d2c
+                            %eof2c = i64.uge %pos, %wire_len
+                            if %eof2c {
+%e712c = const -71
+                              %rc = copy %e712c
+                              %d2c = copy %c1
+                            } else {
+                              %b2c = buf.load.u8 %wire, %pos
+                              %pos = i64.add %pos, %c1
+                              %lo2c = i64.and %b2c, %c0x7f
+                              %hi2c = i64.and %b2c, %c0x80
+                              %pt2c = i64.shl %lo2c, %uvsh
+                              %uv = i64.or %uv, %pt2c
+                              %uvsh = i64.add %uvsh, %c7
+                              %lt2c = i64.eq %hi2c, %c0
+                              if %lt2c {
+%d2c = copy %c1
+}
+                            }
+                          }
+                          %ok_uv = i64.eq %rc, %c0
+                          if %ok_uv {
+                            %uv_bad = i64.ugt %uv, %l_cnt
+                            if %uv_bad {
+%e792b = const -79
+                              %rc = copy %e792b
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            // Tag 3: App(f < ei, a < ei)
+            %is_e3 = i64.eq %etag, %c3
+            if %is_e3 {
+              for %op3 in 0..%c2 {
+                %st3 = i64.ne %rc, %c0
+                break_if %st3
+                let mut %ch3 = 0
+                let mut %sh3 = 0
+                let mut %d3 = 0
+                for %s3 in 0..%c5 {
+                  break_if %d3
+                  %eof3 = i64.uge %pos, %wire_len
+                  if %eof3 {
+%e713 = const -71
+                    %rc = copy %e713
+                    %d3 = copy %c1
+                  } else {
+                    %b3 = buf.load.u8 %wire, %pos
+                    %pos = i64.add %pos, %c1
+                    %lo3 = i64.and %b3, %c0x7f
+                    %hi3 = i64.and %b3, %c0x80
+                    %pt3 = i64.shl %lo3, %sh3
+                    %ch3 = i64.or %ch3, %pt3
+                    %sh3 = i64.add %sh3, %c7
+                    %lt3 = i64.eq %hi3, %c0
+                    if %lt3 {
+%d3 = copy %c1
+}
+                  }
+                }
+                %ok_3 = i64.eq %rc, %c0
+                if %ok_3 {
+                  %bad_ch3 = i64.uge %ch3, %ei
+                  if %bad_ch3 {
+%e793 = const -79
+                    %rc = copy %e793
+                  }
+                }
+              }
+            }
+            // Tag 4/5: Lam/Forall(bname <= n_cnt, bi <= 3, ty < ei, body < ei)
+            %is_e4 = i64.eq %etag, %c4
+            %is_e5 = i64.eq %etag, %c5
+            %is_e45 = i64.or %is_e4, %is_e5
+            if %is_e45 {
+              let mut %bn = 0
+              let mut %bnsh = 0
+              let mut %d4a = 0
+              for %s4a in 0..%c5 {
+                break_if %d4a
+                %eof4a = i64.uge %pos, %wire_len
+                if %eof4a {
+%e714a = const -71
+                  %rc = copy %e714a
+                  %d4a = copy %c1
+                } else {
+                  %b4a = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %lo4a = i64.and %b4a, %c0x7f
+                  %hi4a = i64.and %b4a, %c0x80
+                  %pt4a = i64.shl %lo4a, %bnsh
+                  %bn = i64.or %bn, %pt4a
+                  %bnsh = i64.add %bnsh, %c7
+                  %lt4a = i64.eq %hi4a, %c0
+                  if %lt4a {
+%d4a = copy %c1
+}
+                }
+              }
+              %ok_4a = i64.eq %rc, %c0
+              if %ok_4a {
+                %bn_bad = i64.ugt %bn, %n_cnt
+                %eof4b = i64.uge %pos, %wire_len
+                if %bn_bad {
+%e794a = const -79
+                  %rc = copy %e794a
+                } else {
+                  if %eof4b {
+%e714b = const -71
+                    %rc = copy %e714b
+                  } else {
+                    %bi = buf.load.u8 %wire, %pos
+                    %pos = i64.add %pos, %c1
+                    %bi_bad = i64.ugt %bi, %c3
+                    if %bi_bad {
+%e774 = const -77
+                      %rc = copy %e774
+                    } else {
+                      for %op4 in 0..%c2 {
+                        %st4 = i64.ne %rc, %c0
+                        break_if %st4
+                        let mut %ch4 = 0
+                        let mut %sh4 = 0
+                        let mut %d4b = 0
+                        for %s4b in 0..%c5 {
+                          break_if %d4b
+                          %eof4c = i64.uge %pos, %wire_len
+                          if %eof4c {
+%e714c = const -71
+                            %rc = copy %e714c
+                            %d4b = copy %c1
+                          } else {
+                            %b4b = buf.load.u8 %wire, %pos
+                            %pos = i64.add %pos, %c1
+                            %lo4b = i64.and %b4b, %c0x7f
+                            %hi4b = i64.and %b4b, %c0x80
+                            %pt4b = i64.shl %lo4b, %sh4
+                            %ch4 = i64.or %ch4, %pt4b
+                            %sh4 = i64.add %sh4, %c7
+                            %lt4b = i64.eq %hi4b, %c0
+                            if %lt4b {
+%d4b = copy %c1
+}
+                          }
+                        }
+                        %ok_4b = i64.eq %rc, %c0
+                        if %ok_4b {
+                          %bad_ch4 = i64.uge %ch4, %ei
+                          if %bad_ch4 {
+%e794b = const -79
+                            %rc = copy %e794b
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            // Tag 6: LetE(dname <= n_cnt, nondep <= 1, ty < ei, val < ei, body < ei)
+            %is_e6 = i64.eq %etag, %c6
+            if %is_e6 {
+              let mut %dn6 = 0
+              let mut %sh6a = 0
+              let mut %d6a = 0
+              for %s6a in 0..%c5 {
+                break_if %d6a
+                %eof6a = i64.uge %pos, %wire_len
+                if %eof6a {
+%e716a = const -71
+                  %rc = copy %e716a
+                  %d6a = copy %c1
+                } else {
+                  %b6a = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %lo6a = i64.and %b6a, %c0x7f
+                  %hi6a = i64.and %b6a, %c0x80
+                  %pt6a = i64.shl %lo6a, %sh6a
+                  %dn6 = i64.or %dn6, %pt6a
+                  %sh6a = i64.add %sh6a, %c7
+                  %lt6a = i64.eq %hi6a, %c0
+                  if %lt6a {
+%d6a = copy %c1
+}
+                }
+              }
+              %ok_6a = i64.eq %rc, %c0
+              if %ok_6a {
+                %dn6_bad = i64.ugt %dn6, %n_cnt
+                %eof6b = i64.uge %pos, %wire_len
+                if %dn6_bad {
+%e796a = const -79
+                  %rc = copy %e796a
+                } else {
+                  if %eof6b {
+%e716b = const -71
+                    %rc = copy %e716b
+                  } else {
+                    %nd = buf.load.u8 %wire, %pos
+                    %pos = i64.add %pos, %c1
+                    %nd_bad = i64.ugt %nd, %c1
+                    if %nd_bad {
+%e776 = const -77
+                      %rc = copy %e776
+                    } else {
+                      for %op6 in 0..%c3 {
+                        %st6 = i64.ne %rc, %c0
+                        break_if %st6
+                        let mut %ch6 = 0
+                        let mut %sh6 = 0
+                        let mut %d6b = 0
+                        for %s6b in 0..%c5 {
+                          break_if %d6b
+                          %eof6c = i64.uge %pos, %wire_len
+                          if %eof6c {
+%e716c = const -71
+                            %rc = copy %e716c
+                            %d6b = copy %c1
+                          } else {
+                            %b6b = buf.load.u8 %wire, %pos
+                            %pos = i64.add %pos, %c1
+                            %lo6b = i64.and %b6b, %c0x7f
+                            %hi6b = i64.and %b6b, %c0x80
+                            %pt6b = i64.shl %lo6b, %sh6
+                            %ch6 = i64.or %ch6, %pt6b
+                            %sh6 = i64.add %sh6, %c7
+                            %lt6b = i64.eq %hi6b, %c0
+                            if %lt6b {
+%d6b = copy %c1
+}
+                          }
+                        }
+                        %ok_6b = i64.eq %rc, %c0
+                        if %ok_6b {
+                          %bad_ch6 = i64.uge %ch6, %ei
+                          if %bad_ch6 {
+%e796b = const -79
+                            %rc = copy %e796b
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            // Tag 7/8: NatLit/StrLit(str_idx < s_cnt)
+            %is_e7 = i64.eq %etag, %c7
+            %is_e8 = i64.eq %etag, %c8
+            %is_e78 = i64.or %is_e7, %is_e8
+            if %is_e78 {
+              let mut %lsi = 0
+              let mut %lssh = 0
+              let mut %d78 = 0
+              for %s78 in 0..%c5 {
+                break_if %d78
+                %eof78 = i64.uge %pos, %wire_len
+                if %eof78 {
+%e7178 = const -71
+                  %rc = copy %e7178
+                  %d78 = copy %c1
+                } else {
+                  %b78 = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %lo78 = i64.and %b78, %c0x7f
+                  %hi78 = i64.and %b78, %c0x80
+                  %pt78 = i64.shl %lo78, %lssh
+                  %lsi = i64.or %lsi, %pt78
+                  %lssh = i64.add %lssh, %c7
+                  %lt78 = i64.eq %hi78, %c0
+                  if %lt78 {
+%d78 = copy %c1
+}
+                }
+              }
+              %ok_78 = i64.eq %rc, %c0
+              if %ok_78 {
+                %bad_lsi = i64.uge %lsi, %s_cnt
+                if %bad_lsi {
+%e7978 = const -79
+                  %rc = copy %e7978
+                }
+              }
+            }
+            // Tag 9: Proj(type_name in 1..=n_cnt, idx, struct_expr < ei)
+            %is_e9 = i64.eq %etag, %c9
+            if %is_e9 {
+              let mut %tn9 = 0
+              let mut %sh9a = 0
+              let mut %d9a = 0
+              for %s9a in 0..%c5 {
+                break_if %d9a
+                %eof9a = i64.uge %pos, %wire_len
+                if %eof9a {
+%e719a = const -71
+                  %rc = copy %e719a
+                  %d9a = copy %c1
+                } else {
+                  %b9a = buf.load.u8 %wire, %pos
+                  %pos = i64.add %pos, %c1
+                  %lo9a = i64.and %b9a, %c0x7f
+                  %hi9a = i64.and %b9a, %c0x80
+                  %pt9a = i64.shl %lo9a, %sh9a
+                  %tn9 = i64.or %tn9, %pt9a
+                  %sh9a = i64.add %sh9a, %c7
+                  %lt9a = i64.eq %hi9a, %c0
+                  if %lt9a {
+%d9a = copy %c1
+}
+                }
+              }
+              %ok_9a = i64.eq %rc, %c0
+              if %ok_9a {
+                %tn9_z = i64.eq %tn9, %c0
+                %tn9_oob = i64.ugt %tn9, %n_cnt
+                %tn9_bad = i64.or %tn9_z, %tn9_oob
+                if %tn9_bad {
+%e799a = const -79
+                  %rc = copy %e799a
+                } else {
+                  let mut %d9b = 0
+                  for %s9b in 0..%c10 {
+                    break_if %d9b
+                    %eof9b = i64.uge %pos, %wire_len
+                    if %eof9b {
+%e719b = const -71
+                      %rc = copy %e719b
+                      %d9b = copy %c1
+                    } else {
+                      %b9b = buf.load.u8 %wire, %pos
+                      %pos = i64.add %pos, %c1
+                      %hi9b = i64.and %b9b, %c0x80
+                      %lt9b = i64.eq %hi9b, %c0
+                      if %lt9b {
+%d9b = copy %c1
+}
+                    }
+                  }
+                  %ok_9b = i64.eq %rc, %c0
+                  if %ok_9b {
+                    let mut %st9 = 0
+                    let mut %sh9c = 0
+                    let mut %d9c = 0
+                    for %s9c in 0..%c5 {
+                      break_if %d9c
+                      %eof9c = i64.uge %pos, %wire_len
+                      if %eof9c {
+%e719c = const -71
+                        %rc = copy %e719c
+                        %d9c = copy %c1
+                      } else {
+                        %b9c = buf.load.u8 %wire, %pos
+                        %pos = i64.add %pos, %c1
+                        %lo9c = i64.and %b9c, %c0x7f
+                        %hi9c = i64.and %b9c, %c0x80
+                        %pt9c = i64.shl %lo9c, %sh9c
+                        %st9 = i64.or %st9, %pt9c
+                        %sh9c = i64.add %sh9c, %c7
+                        %lt9c = i64.eq %hi9c, %c0
+                        if %lt9c {
+%d9c = copy %c1
+}
+                      }
+                    }
+                    %ok_9c = i64.eq %rc, %c0
+                    if %ok_9c {
+                      %st9_bad = i64.uge %st9, %ei
+                      if %st9_bad {
+%e799b = const -79
+                        %rc = copy %e799b
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 6. Parse delta_decls (enforce axiom whitelist, mono Thm root, num_nested == 0, EOF)
+    %ok5 = i64.eq %rc, %c0
+    if %ok5 {
+      for %di in 0..%d_cnt {
+        %d_stop = i64.ne %rc, %c0
+        break_if %d_stop
+        %eof_d = i64.uge %pos, %wire_len
+        if %eof_d {
+          %e71k = const -71
+          %rc = copy %e71k
+        } else {
+          %ktag = buf.load.u8 %wire, %pos
+          %pos = i64.add %pos, %c1
+          %bad_k = i64.ugt %ktag, %c7
+          if %bad_k {
+            %e77k = const -77
+            %rc = copy %e77k
+          } else {
+            // Read decl name_idx, lp_len, level_params, type_expr
+            let mut %dname = 0
+            let mut %dnsh = 0
+            let mut %dd1 = 0
+            for %ds1 in 0..%c5 {
+              break_if %dd1
+              %eofd1 = i64.uge %pos, %wire_len
+              if %eofd1 {
+%e71d1 = const -71
+                %rc = copy %e71d1
+                %dd1 = copy %c1
+              } else {
+                %bd1 = buf.load.u8 %wire, %pos
+                %pos = i64.add %pos, %c1
+                %lod1 = i64.and %bd1, %c0x7f
+                %hid1 = i64.and %bd1, %c0x80
+                %ptd1 = i64.shl %lod1, %dnsh
+                %dname = i64.or %dname, %ptd1
+                %dnsh = i64.add %dnsh, %c7
+                %ltd1 = i64.eq %hid1, %c0
+                if %ltd1 {
+%dd1 = copy %c1
+}
+              }
+            }
+            %ok_d1 = i64.eq %rc, %c0
+            if %ok_d1 {
+              %dn_z = i64.eq %dname, %c0
+              %dn_oob = i64.ugt %dname, %n_cnt
+              %dn_bad = i64.or %dn_z, %dn_oob
+              if %dn_bad {
+                %e79d1 = const -79
+                %rc = copy %e79d1
+              } else {
+                let mut %lplen = 0
+                let mut %lpsh = 0
+                let mut %dd2 = 0
+                for %ds2 in 0..%c5 {
+                  break_if %dd2
+                  %eofd2 = i64.uge %pos, %wire_len
+                  if %eofd2 {
+%e71d2 = const -71
+                    %rc = copy %e71d2
+                    %dd2 = copy %c1
+                  } else {
+                    %bd2 = buf.load.u8 %wire, %pos
+                    %pos = i64.add %pos, %c1
+                    %lod2 = i64.and %bd2, %c0x7f
+                    %hid2 = i64.and %bd2, %c0x80
+                    %ptd2 = i64.shl %lod2, %lpsh
+                    %lplen = i64.or %lplen, %ptd2
+                    %lpsh = i64.add %lpsh, %c7
+                    %ltd2 = i64.eq %hid2, %c0
+                    if %ltd2 {
+%dd2 = copy %c1
+}
+                  }
+                }
+                %ok_d2 = i64.eq %rc, %c0
+                if %ok_d2 {
+                  %lp_big = i64.ugt %lplen, %c512
+                  if %lp_big {
+%e76lp = const -76
+                    %rc = copy %e76lp
+                  } else {
+                    for %lpi in 0..%lplen {
+                      %lp_st = i64.ne %rc, %c0
+                      break_if %lp_st
+                      let mut %lpv = 0
+                      let mut %lvsh = 0
+                      let mut %dd3 = 0
+                      for %ds3 in 0..%c5 {
+                        break_if %dd3
+                        %eofd3 = i64.uge %pos, %wire_len
+                        if %eofd3 {
+%e71d3 = const -71
+                          %rc = copy %e71d3
+                          %dd3 = copy %c1
+                        } else {
+                          %bd3 = buf.load.u8 %wire, %pos
+                          %pos = i64.add %pos, %c1
+                          %lod3 = i64.and %bd3, %c0x7f
+                          %hid3 = i64.and %bd3, %c0x80
+                          %ptd3 = i64.shl %lod3, %lvsh
+                          %lpv = i64.or %lpv, %ptd3
+                          %lvsh = i64.add %lvsh, %c7
+                          %ltd3 = i64.eq %hid3, %c0
+                          if %ltd3 {
+%dd3 = copy %c1
+}
+                        }
+                      }
+                      %ok_lpv = i64.eq %rc, %c0
+                      if %ok_lpv {
+                        %lp_z = i64.eq %lpv, %c0
+                        %lp_oob = i64.ugt %lpv, %n_cnt
+                        %lp_bad = i64.or %lp_z, %lp_oob
+                        if %lp_bad {
+%e79lp = const -79
+                          %rc = copy %e79lp
+                        }
+                      }
+                    }
+                  }
+                }
+                // Read type_expr < e_cnt
+                %ok_d3 = i64.eq %rc, %c0
+                if %ok_d3 {
+                  let mut %tye = 0
+                  let mut %tysh = 0
+                  let mut %dd4 = 0
+                  for %ds4 in 0..%c5 {
+                    break_if %dd4
+                    %eofd4 = i64.uge %pos, %wire_len
+                    if %eofd4 {
+%e71d4 = const -71
+                      %rc = copy %e71d4
+                      %dd4 = copy %c1
+                    } else {
+                      %bd4 = buf.load.u8 %wire, %pos
+                      %pos = i64.add %pos, %c1
+                      %lod4 = i64.and %bd4, %c0x7f
+                      %hid4 = i64.and %bd4, %c0x80
+                      %ptd4 = i64.shl %lod4, %tysh
+                      %tye = i64.or %tye, %ptd4
+                      %tysh = i64.add %tysh, %c7
+                      %ltd4 = i64.eq %hid4, %c0
+                      if %ltd4 {
+%dd4 = copy %c1
+}
+                    }
+                  }
+                  %ok_ty = i64.eq %rc, %c0
+                  if %ok_ty {
+                    %ty_bad = i64.uge %tye, %e_cnt
+                    if %ty_bad {
+                      %e79ty = const -79
+                      %rc = copy %e79ty
+                    } else {
+                      // Kind 0: Axiom — reject all unwhitelisted axioms fail-closed!
+                      %is_ax = i64.eq %ktag, %c0
+                      if %is_ax {
+                        %axioms = i64.add %axioms, %c1
+                        %dn_m1 = i64.sub %dname, %c1
+                        %dn_slot = i64.add %c544, %dn_m1
+                        %dn_tag = buf.load.u8 %out, %dn_slot
+                        %is_prop_ax = i64.eq %dn_tag, %c2
+                        %lp_zero = i64.eq %lplen, %c0
+                        %ax_ok = i64.and %is_prop_ax, %lp_zero
+                        if %ax_ok {
+                        } else {
+                          %e83a = const -83
+                          %rc = copy %e83a
+                        }
+                      }
+                      // Kind 1: Def (value_expr < e_cnt, hint)
+                      %is_def = i64.eq %ktag, %c1
+                      if %is_def {
+                        let mut %ve1 = 0
+                        let mut %vsh1 = 0
+                        let mut %dv1 = 0
+                        for %sv1 in 0..%c5 {
+                          break_if %dv1
+                          %eofv1 = i64.uge %pos, %wire_len
+                          if %eofv1 {
+%e71v1 = const -71
+                            %rc = copy %e71v1
+                            %dv1 = copy %c1
+                          } else {
+                            %bv1 = buf.load.u8 %wire, %pos
+                            %pos = i64.add %pos, %c1
+                            %lov1 = i64.and %bv1, %c0x7f
+                            %hiv1 = i64.and %bv1, %c0x80
+                            %ptv1 = i64.shl %lov1, %vsh1
+                            %ve1 = i64.or %ve1, %ptv1
+                            %vsh1 = i64.add %vsh1, %c7
+                            %ltv1 = i64.eq %hiv1, %c0
+                            if %ltv1 {
+%dv1 = copy %c1
+}
+                          }
+                        }
+                        %ok_v1 = i64.eq %rc, %c0
+                        if %ok_v1 {
+                          %v1_bad = i64.uge %ve1, %e_cnt
+                          %eof_h = i64.uge %pos, %wire_len
+                          if %v1_bad {
+%e79v1 = const -79
+                            %rc = copy %e79v1
+                          } else {
+                            if %eof_h {
+%e71h2 = const -71
+                              %rc = copy %e71h2
+                            } else {
+                              %ht = buf.load.u8 %wire, %pos
+                              %pos = i64.add %pos, %c1
+                              %ht_bad = i64.ugt %ht, %c2
+                              if %ht_bad {
+%e77h = const -77
+                                %rc = copy %e77h
+                              } else {
+                                %is_hreg = i64.eq %ht, %c2
+                                if %is_hreg {
+                                  let mut %dh = 0
+                                  for %sh in 0..%c5 {
+                                    break_if %dh
+                                    %eofh3 = i64.uge %pos, %wire_len
+                                    if %eofh3 {
+%e71h3 = const -71
+                                      %rc = copy %e71h3
+                                      %dh = copy %c1
+                                    } else {
+                                      %bh3 = buf.load.u8 %wire, %pos
+                                      %pos = i64.add %pos, %c1
+                                      %hih3 = i64.and %bh3, %c0x80
+                                      %lth3 = i64.eq %hih3, %c0
+                                      if %lth3 {
+%dh = copy %c1
+}
+                                    }
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                      // Kind 2/3: Thm/Opaque (value_expr < e_cnt)
+                      %is_thm = i64.eq %ktag, %c2
+                      %is_opq = i64.eq %ktag, %c3
+                      %is_to = i64.or %is_thm, %is_opq
+                      if %is_to {
+                        let mut %ve2 = 0
+                        let mut %vsh2 = 0
+                        let mut %dv2 = 0
+                        for %sv2 in 0..%c5 {
+                          break_if %dv2
+                          %eofv2 = i64.uge %pos, %wire_len
+                          if %eofv2 {
+%e71v2 = const -71
+                            %rc = copy %e71v2
+                            %dv2 = copy %c1
+                          } else {
+                            %bv2 = buf.load.u8 %wire, %pos
+                            %pos = i64.add %pos, %c1
+                            %lov2 = i64.and %bv2, %c0x7f
+                            %hiv2 = i64.and %bv2, %c0x80
+                            %ptv2 = i64.shl %lov2, %vsh2
+                            %ve2 = i64.or %ve2, %ptv2
+                            %vsh2 = i64.add %vsh2, %c7
+                            %ltv2 = i64.eq %hiv2, %c0
+                            if %ltv2 {
+%dv2 = copy %c1
+}
+                          }
+                        }
+                        %ok_v2 = i64.eq %rc, %c0
+                        if %ok_v2 {
+                          %v2_bad = i64.uge %ve2, %e_cnt
+                          if %v2_bad {
+                            %e79v2 = const -79
+                            %rc = copy %e79v2
+                          } else {
+                            %is_mono = i64.eq %lplen, %c0
+                            %is_mono_thm = i64.and %is_thm, %is_mono
+                            if %is_mono_thm {
+                              %mono_thms = i64.add %mono_thms, %c1
+                            }
+                          }
+                        }
+                      }
+                      // Kind 4: Quot(quot_kind <= 3)
+                      %is_q = i64.eq %ktag, %c4
+                      if %is_q {
+                        %eofq = i64.uge %pos, %wire_len
+                        if %eofq {
+%e71q = const -71
+                          %rc = copy %e71q
+                        } else {
+                          %qk = buf.load.u8 %wire, %pos
+                          %pos = i64.add %pos, %c1
+                          %qk_bad = i64.ugt %qk, %c3
+                          if %qk_bad {
+%e77q = const -77
+                            %rc = copy %e77q
+                          }
+                        }
+                      }
+                      // Kind 5: Ind (reject num_nested != 0 fail-closed!)
+                      %is_ind = i64.eq %ktag, %c5
+                      if %is_ind {
+                        for %fi5 in 0..%c2 {
+                          %st5 = i64.ne %rc, %c0
+                          break_if %st5
+                          let mut %d5 = 0
+                          for %s5 in 0..%c10 {
+                            break_if %d5
+                            %eof5 = i64.uge %pos, %wire_len
+                            if %eof5 {
+%e715 = const -71
+                              %rc = copy %e715
+                              %d5 = copy %c1
+                            } else {
+                              %b5 = buf.load.u8 %wire, %pos
+                              %pos = i64.add %pos, %c1
+                              %hi5 = i64.and %b5, %c0x80
+                              %lt5 = i64.eq %hi5, %c0
+                              if %lt5 {
+%d5 = copy %c1
+}
+                            }
+                          }
+                        }
+                        // Skip all[] and ctors[]
+                        for %li5 in 0..%c2 {
+                          %stl5 = i64.ne %rc, %c0
+                          break_if %stl5
+                          let mut %llen5 = 0
+                          let mut %lsh5 = 0
+                          let mut %dl5 = 0
+                          for %sl5 in 0..%c5 {
+                            break_if %dl5
+                            %eofl5 = i64.uge %pos, %wire_len
+                            if %eofl5 {
+%e71l5 = const -71
+                              %rc = copy %e71l5
+                              %dl5 = copy %c1
+                            } else {
+                              %bl5 = buf.load.u8 %wire, %pos
+                              %pos = i64.add %pos, %c1
+                              %lol5 = i64.and %bl5, %c0x7f
+                              %hil5 = i64.and %bl5, %c0x80
+                              %ptl5 = i64.shl %lol5, %lsh5
+                              %llen5 = i64.or %llen5, %ptl5
+                              %lsh5 = i64.add %lsh5, %c7
+                              %ltl5 = i64.eq %hil5, %c0
+                              if %ltl5 {
+%dl5 = copy %c1
+}
+                            }
+                          }
+                          %ok_l5 = i64.eq %rc, %c0
+                          if %ok_l5 {
+                            for %ii5 in 0..%llen5 {
+                              %sti5 = i64.ne %rc, %c0
+                              break_if %sti5
+                              let mut %di5 = 0
+                              for %si5 in 0..%c5 {
+                                break_if %di5
+                                %eofi5 = i64.uge %pos, %wire_len
+                                if %eofi5 {
+%e71i5 = const -71
+                                  %rc = copy %e71i5
+                                  %di5 = copy %c1
+                                } else {
+                                  %bi5 = buf.load.u8 %wire, %pos
+                                  %pos = i64.add %pos, %c1
+                                  %hii5 = i64.and %bi5, %c0x80
+                                  %lti5 = i64.eq %hii5, %c0
+                                  if %lti5 {
+%di5 = copy %c1
+}
+                                }
+                              }
+                            }
+                          }
+                        }
+                        // Read is_rec, is_refl, num_nested
+                        %ok_n5 = i64.eq %rc, %c0
+                        if %ok_n5 {
+                          %rem5 = i64.sub %wire_len, %pos
+                          %short5 = i64.ult %rem5, %c3
+                          if %short5 {
+%e71n5 = const -71
+                            %rc = copy %e71n5
+                          } else {
+                            %pos = i64.add %pos, %c2
+                            let mut %nnest = 0
+                            let mut %nsh = 0
+                            let mut %dn5 = 0
+                            for %sn5 in 0..%c10 {
+                              break_if %dn5
+                              %eofn5 = i64.uge %pos, %wire_len
+                              if %eofn5 {
+%e71nn = const -71
+                                %rc = copy %e71nn
+                                %dn5 = copy %c1
+                              } else {
+                                %bn5 = buf.load.u8 %wire, %pos
+                                %pos = i64.add %pos, %c1
+                                %lon5 = i64.and %bn5, %c0x7f
+                                %hin5 = i64.and %bn5, %c0x80
+                                %ptn5 = i64.shl %lon5, %nsh
+                                %nnest = i64.or %nnest, %ptn5
+                                %nsh = i64.add %nsh, %c7
+                                %ltn5 = i64.eq %hin5, %c0
+                                if %ltn5 {
+%dn5 = copy %c1
+}
+                              }
+                            }
+                            %ok_nn = i64.eq %rc, %c0
+                            if %ok_nn {
+                              %nest_nz = i64.ne %nnest, %c0
+                              if %nest_nz {
+                                %e84 = const -84
+                                %rc = copy %e84
+                              }
+                            }
+                          }
+                        }
+                      }
+                      // Kind 6/7: Ctor / Rec rejected unless properly framed; parse Ctor (4 varints)
+                      %is_ctor = i64.eq %ktag, %c6
+                      if %is_ctor {
+                        for %fc in 0..%c4 {
+                          %stc = i64.ne %rc, %c0
+                          break_if %stc
+                          let mut %dc = 0
+                          for %sc in 0..%c10 {
+                            break_if %dc
+                            %eofc = i64.uge %pos, %wire_len
+                            if %eofc {
+%e71c6 = const -71
+                              %rc = copy %e71c6
+                              %dc = copy %c1
+                            } else {
+                              %bc = buf.load.u8 %wire, %pos
+                              %pos = i64.add %pos, %c1
+                              %hic = i64.and %bc, %c0x80
+                              %ltc = i64.eq %hic, %c0
+                              if %ltc {
+%dc = copy %c1
+}
+                            }
+                          }
+                        }
+                      }
+                      %is_rec = i64.eq %ktag, %c7
+                      if %is_rec {
+                        %e77r = const -77
+                        %rc = copy %e77r
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // 7. Exact trailing-bytes exhaustion + mandatory >=1 monomorphic Thm root
+    %ok_eof = i64.eq %rc, %c0
+    if %ok_eof {
+      %has_trail = i64.ne %pos, %wire_len
+      if %has_trail {
+        %e86 = const -86
+        %rc = copy %e86
+      } else {
+        %no_thm = i64.eq %mono_thms, %c0
+        if %no_thm {
+          %e49 = const -49
+          %rc = copy %e49
+        }
+      }
+    }
+  }
+
+  buf.store.u64 %out, %c0, %delta_cnt
+  buf.store.u64 %out, %c8, %mono_thms
+  buf.store.u64 %out, %c16, %axioms
+  buf.store.u64 %out, %c24, %expr_cnt
+  ret %rc
+}

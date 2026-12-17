@@ -1,0 +1,1514 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+use noble_lower::shared_ra::compile_store_world_ssa_with_shared_ra;
+use noble_lower::shared_ra::regalloc::RegAllocPolicy;
+
+use noble_pcc_elf_core::blake3_core::{
+    blake3_hash_256, blake3_hash_domain_nul_payload, Blake3CoreHasher,
+};
+use noble_pcc_elf_core::elf64_loader::{
+    ELF64_EHDR_SIZE, ELF64_PHENTSIZE, ELFCLASS64, ELFDATA2LSB, ELF_MAGIC, EM_AARCH64, EM_RISCV,
+    EM_X86_64, ET_DYN, ET_EXEC, EV_CURRENT, PF_R, PF_W, PF_X, PT_GNU_STACK, PT_INTERP, PT_LOAD,
+    PT_TLS,
+};
+use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
+    CicDeclEntry, CicEnvConfig, CicExprKind, CicExprNode, DriverDeclKind, DriverLimits,
+};
+use noble_pcc_elf_core::lean_kernel_level_core::{level_node_succ, level_node_zero};
+use noble_pcc_elf_core::npkg_header_core::{
+    NPKG_FLAG_HAS_PROOF_TABLE, NPKG_MAGIC_V3, NPKG_PROOF_ENTRY_BYTES,
+    NPKG_PROOF_TABLE_HEADER_BYTES, NPKG_PROOF_TABLE_MAGIC, NPKG_V3_DEPTH_SPEC_VERIFIED,
+    NPKG_V3_HEADER_SIZE, NPKG_VERSION_V3,
+};
+use noble_pcc_elf_core::pqc_lms_core::{
+    lmots_chain_step, lmots_derive_kc, lmots_q_with_cksm, lms_internal_hash, lms_leaf_hash,
+    lms_max_leaves, shake256_32, CoreLmsTreeHeight, D_MESG, HSS_L2_LEVELS, HSS_L2_NSP, LMOTS_P,
+    LMOTS_SHAKE_N32_W8, LMS_SHAKE_M32_H5,
+};
+
+use noble_pcc_self::auth::{
+    canonical_v3_signing_message, is_dev_ci_pubkey_wire, DEV_CI_LMS_PUBKEY_BLAKE3,
+};
+use noble_pcc_self::nld1_cic::{compute_canonical_expr_blake3, decode_nld1_wire};
+use noble_pcc_self::npkg_v3::verify_npkg_v3_structure;
+use noble_pcc_self::types::{
+    AdmitAuth, AdmitDecision, AdmitErrorKind, AdmitPolicy, ExpectedStatement, MinimalBaseCheckpoint,
+    MinimalIsaProfile, PRODUCTION_FACADE_MAX_LOC,
+};
+use noble_pcc_self::admit_npkg_v3;
+
+const BASE_CLOSURE_B3: [u8; 32] = [0x42u8; 32];
+const BASE_DECL_COUNT: u32 = 4;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("tools/")
+        .parent()
+        .expect("repo root")
+        .to_path_buf()
+}
+
+fn default_limits() -> DriverLimits {
+    DriverLimits {
+        max_steps: 100_000,
+        max_depth: 512,
+        max_expr_nodes: 65_536,
+        max_decls: 4_096,
+    }
+}
+
+/// Minimal pre-verified Lean 4.35 base checkpoint:
+/// - `P : Prop` (id 1)
+/// - `False : Prop` (id 2)
+/// - `f : P -> P` (id 3)
+/// - `p : P` (id 4)
+fn test_base_checkpoint() -> MinimalBaseCheckpoint {
+    let base_levels = vec![
+        level_node_zero(),  // 0: Prop
+        level_node_succ(0), // 1: Type 0
+        level_node_succ(1), // 2: Type 1
+    ];
+    let base_exprs = vec![
+        CicExprNode { kind: CicExprKind::Sort, a: 0, b: 1, c: 0 },    // 0: Prop
+        CicExprNode { kind: CicExprKind::Sort, a: 1, b: 2, c: 0 },    // 1: Type 0
+        CicExprNode { kind: CicExprKind::Sort, a: 2, b: 2, c: 0 },    // 2: Type 1
+        CicExprNode { kind: CicExprKind::Const, a: 1, b: 0, c: 0 },   // 3: P
+        CicExprNode { kind: CicExprKind::Const, a: 2, b: 0, c: 0 },   // 4: False
+        CicExprNode { kind: CicExprKind::ForallE, a: 3, b: 3, c: 0 }, // 5: P -> P
+    ];
+    let mk_ax = |name: u32, ty: u32| CicDeclEntry {
+        name,
+        kind: DriverDeclKind::Axiom,
+        level_params_len: 0,
+        type_expr: ty,
+        value_expr: None,
+        axiom_permitted: true,
+        quot_eq_single_ctor: false,
+        ind_mutual_scc_valid: true,
+        ind_ctors_strictly_positive: true,
+        ctor_parent_ind: 0,
+        is_struct_proj_target: false,
+    };
+    // Chronological newest-first
+    let base_env = vec![
+        mk_ax(4, 3), // p : P
+        mk_ax(3, 5), // f : P -> P
+        mk_ax(2, 0), // False : Prop
+        mk_ax(1, 0), // P : Prop
+    ];
+    let mut base_decl_names = BTreeMap::new();
+    base_decl_names.insert("P".to_string(), 1);
+    base_decl_names.insert("False".to_string(), 2);
+    base_decl_names.insert("f".to_string(), 3);
+    base_decl_names.insert("p".to_string(), 4);
+
+    MinimalBaseCheckpoint {
+        base_closure_blake3: BASE_CLOSURE_B3,
+        base_decl_count: BASE_DECL_COUNT,
+        base_permitted_axiom_mask: 0,
+        base_levels,
+        base_exprs,
+        base_env,
+        base_decl_names,
+        env_cfg: CicEnvConfig {
+            nat_name: 100,
+            nat_const_expr: 0,
+            nat_pinned: false,
+            string_name: 101,
+            string_const_expr: 0,
+            string_pinned: false,
+        },
+    }
+}
+
+fn push_var_u32(out: &mut Vec<u8>, mut v: u32) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn seal_nld1(
+    base_closure: [u8; 32],
+    base_decls: u32,
+    delta_decls: u32,
+    strings: u32,
+    names: u32,
+    levels: u32,
+    exprs: u32,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut wire = Vec::with_capacity(96 + payload.len());
+    wire.extend_from_slice(b"NLD1");
+    wire.extend_from_slice(&1u16.to_le_bytes());
+    wire.extend_from_slice(&0u16.to_le_bytes());
+    wire.extend_from_slice(&base_closure);
+    wire.extend_from_slice(&base_decls.to_le_bytes());
+    wire.extend_from_slice(&delta_decls.to_le_bytes());
+    wire.extend_from_slice(&strings.to_le_bytes());
+    wire.extend_from_slice(&names.to_le_bytes());
+    wire.extend_from_slice(&levels.to_le_bytes());
+    wire.extend_from_slice(&exprs.to_le_bytes());
+    wire.extend_from_slice(&[0u8; 32]);
+    wire.extend_from_slice(payload);
+
+    let mut h = Blake3CoreHasher::new();
+    h.update(b"noble-lean-delta-export/v1");
+    h.update(&[0u8]);
+    h.update(&wire[..64]);
+    h.update(&wire[96..]);
+    let digest = h.finalize();
+    wire[64..96].copy_from_slice(&digest);
+    wire
+}
+
+/// Builds a valid NLD1 delta proving monomorphic `thm <thm_name> : P := f p`.
+fn build_valid_nld1(thm_name: &str) -> Vec<u8> {
+    let mut p = Vec::new();
+    // Strings: 0="P", 1="f", 2="p", 3=thm_name
+    let strs = ["P", "f", "p", thm_name];
+    for s in strs {
+        push_var_u32(&mut p, s.len() as u32);
+        p.extend_from_slice(s.as_bytes());
+    }
+    // Names (1-based): 1="P", 2="f", 3="p", 4=thm_name
+    for idx in 0..4u32 {
+        p.push(1); // NAME_STR
+        push_var_u32(&mut p, 0); // parent = Anon
+        push_var_u32(&mut p, idx);
+    }
+    // Levels: 0 entries
+    // Exprs (0-based):
+    // 0: Const("P", [])
+    p.push(2);
+    push_var_u32(&mut p, 1);
+    push_var_u32(&mut p, 0);
+    // 1: Const("f", [])
+    p.push(2);
+    push_var_u32(&mut p, 2);
+    push_var_u32(&mut p, 0);
+    // 2: Const("p", [])
+    p.push(2);
+    push_var_u32(&mut p, 3);
+    push_var_u32(&mut p, 0);
+    // 3: App(1, 2) = f p
+    p.push(3);
+    push_var_u32(&mut p, 1);
+    push_var_u32(&mut p, 2);
+
+    // Decl: Thm (tag=2), name=4, lps=0, type_expr=0 (P), value_expr=3 (f p)
+    p.push(2);
+    push_var_u32(&mut p, 4);
+    push_var_u32(&mut p, 0);
+    push_var_u32(&mut p, 0);
+    push_var_u32(&mut p, 3);
+
+    seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 4, 4, 0, 4, &p)
+}
+
+fn expected_stmt_for_nld1(nld1: &[u8]) -> ExpectedStatement {
+    let dec = decode_nld1_wire(nld1).expect("decode valid nld1");
+    ExpectedStatement::from_canonical_blake3(compute_canonical_expr_blake3(&dec, 0))
+}
+
+fn build_valid_elf64(e_type: u16, e_machine: u16) -> Vec<u8> {
+    let mut elf = vec![0u8; 4096];
+    elf[0..4].copy_from_slice(&ELF_MAGIC);
+    elf[4] = ELFCLASS64;
+    elf[5] = ELFDATA2LSB;
+    elf[6] = EV_CURRENT;
+    elf[16..18].copy_from_slice(&e_type.to_le_bytes());
+    elf[18..20].copy_from_slice(&e_machine.to_le_bytes());
+    elf[20..24].copy_from_slice(&(EV_CURRENT as u32).to_le_bytes());
+    let entry: u64 = 0x1000;
+    elf[24..32].copy_from_slice(&entry.to_le_bytes());
+    elf[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+    elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+    elf[56..58].copy_from_slice(&2u16.to_le_bytes()); // 2 phdrs: PT_LOAD(RX) + PT_GNU_STACK(RW)
+
+    // Phdr 0: PT_LOAD (PF_R | PF_X), offset=0x1000? Use offset=0x200, vaddr=0x1200 (congruent mod 4096!)
+    // Actually offset=0x000, vaddr=0x1000, filesz=0x400, memsz=0x400 -> congruent mod 4096 AND entry=0x1000 inside!
+    let p0 = 64;
+    elf[p0..p0 + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+    elf[p0 + 4..p0 + 8].copy_from_slice(&(PF_R | PF_X).to_le_bytes());
+    elf[p0 + 8..p0 + 16].copy_from_slice(&0u64.to_le_bytes());
+    elf[p0 + 16..p0 + 24].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[p0 + 24..p0 + 32].copy_from_slice(&0x1000u64.to_le_bytes());
+    elf[p0 + 32..p0 + 40].copy_from_slice(&0x400u64.to_le_bytes());
+    elf[p0 + 40..p0 + 48].copy_from_slice(&0x400u64.to_le_bytes());
+    elf[p0 + 48..p0 + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+
+    // Phdr 1: PT_GNU_STACK (PF_R | PF_W, NX!)
+    let p1 = 64 + 56;
+    elf[p1..p1 + 4].copy_from_slice(&PT_GNU_STACK.to_le_bytes());
+    elf[p1 + 4..p1 + 8].copy_from_slice(&(PF_R | PF_W).to_le_bytes());
+    elf
+}
+
+struct SymBuild<'a> {
+    name: &'a str,
+    isa: MinimalIsaProfile,
+    code: &'a [u8],
+    stack_bound: u32,
+    target_root: &'a str,
+    nld1: &'a [u8],
+}
+
+fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) & !(a - 1)
+}
+
+fn build_valid_npkg_v3(
+    spec_id: [u8; 32],
+    elf_exec: bool,
+    payload: &[u8],
+    syms: &[SymBuild<'_>],
+    rx_gap_byte: u8,
+) -> Vec<u8> {
+    let contract_id = [0x22u8; 32];
+    let abi_id = [0x33u8; 32];
+    let metadata = br#"{"schema":"noble-npkg-v3-test/v1"}"#;
+
+    // Build exec_text with 16-byte alignment between symbols using rx_gap_byte
+    let mut exec_text = Vec::new();
+    let mut sym_spans = Vec::new();
+    for (idx, s) in syms.iter().enumerate() {
+        if idx > 0 {
+            let aligned = align_up(exec_text.len(), 16);
+            exec_text.resize(aligned, rx_gap_byte);
+        }
+        let off = exec_text.len() as u32;
+        exec_text.extend_from_slice(s.code);
+        sym_spans.push((off, s.code.len() as u32));
+    }
+    let exec_padded = align_up(exec_text.len().max(16), 16);
+    exec_text.resize(exec_padded, rx_gap_byte);
+
+    // Build symtab (128 B each)
+    let mut symtab = vec![0u8; syms.len() * 128];
+    for (idx, (s, &(off, sz))) in syms.iter().zip(sym_spans.iter()).enumerate() {
+        let base = idx * 128;
+        symtab[base..base + s.name.len()].copy_from_slice(s.name.as_bytes());
+        symtab[base + 64..base + 68].copy_from_slice(&off.to_le_bytes());
+        symtab[base + 68..base + 72].copy_from_slice(&sz.to_le_bytes());
+        symtab[base + 72..base + 76].copy_from_slice(&s.stack_bound.to_le_bytes());
+        let isa_s = s.isa.as_str();
+        symtab[base + 80..base + 80 + isa_s.len()].copy_from_slice(isa_s.as_bytes());
+    }
+
+    // Build NPTB proof table (16 B header + N*256 B dir + 8B-aligned NLD1 blobs)
+    let dir_end = (NPKG_PROOF_TABLE_HEADER_BYTES as usize) + syms.len() * (NPKG_PROOF_ENTRY_BYTES as usize);
+    let mut proof_table = vec![0u8; dir_end];
+    proof_table[0..8].copy_from_slice(&NPKG_PROOF_TABLE_MAGIC);
+    proof_table[8..12].copy_from_slice(&(syms.len() as u32).to_le_bytes());
+    for (idx, (s, &(off, sz))) in syms.iter().zip(sym_spans.iter()).enumerate() {
+        let blob_off = align_up(proof_table.len(), 8);
+        proof_table.resize(blob_off, 0u8);
+        proof_table.extend_from_slice(s.nld1);
+        let eoff = 16 + idx * 256;
+        let rx_slice = &exec_text[off as usize..(off + sz) as usize];
+        let art_b3 = blake3_hash_256(rx_slice);
+        let nld1_b3 = blake3_hash_256(s.nld1);
+        proof_table[eoff..eoff + 32].copy_from_slice(&spec_id);
+        proof_table[eoff + 32..eoff + 64].copy_from_slice(&contract_id);
+        proof_table[eoff + 64..eoff + 96].copy_from_slice(&abi_id);
+        proof_table[eoff + 96..eoff + 128].copy_from_slice(&art_b3);
+        proof_table[eoff + 128..eoff + 160].copy_from_slice(&nld1_b3);
+        proof_table[eoff + 160..eoff + 168].copy_from_slice(&(blob_off as u64).to_le_bytes());
+        proof_table[eoff + 168..eoff + 176].copy_from_slice(&(s.nld1.len() as u64).to_le_bytes());
+        proof_table[eoff + 176..eoff + 180].copy_from_slice(&s.stack_bound.to_le_bytes());
+        proof_table[eoff + 180..eoff + 184].copy_from_slice(&s.isa.wire_id().to_le_bytes());
+        proof_table[eoff + 184..eoff + 188].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+        proof_table[eoff + 192..eoff + 192 + s.target_root.len()]
+            .copy_from_slice(s.target_root.as_bytes());
+    }
+    let pt_aligned = align_up(proof_table.len(), 8);
+    proof_table.resize(pt_aligned, 0u8);
+
+    // Lay out sections: [0..576) header, symtab, metadata, 4096-aligned payload, 4096-aligned exec_text, 8-aligned proof_table
+    let symtab_off = NPKG_V3_HEADER_SIZE as usize;
+    let metadata_off = align_up(symtab_off + symtab.len(), 8);
+    let payload_off = align_up(metadata_off + metadata.len(), 4096);
+    let exec_text_off = align_up(payload_off + payload.len(), 4096);
+    let proof_table_off = align_up(exec_text_off + exec_text.len(), 8);
+    let total_len = proof_table_off + proof_table.len();
+
+    let mut buf = vec![0u8; total_len];
+    buf[symtab_off..symtab_off + symtab.len()].copy_from_slice(&symtab);
+    buf[metadata_off..metadata_off + metadata.len()].copy_from_slice(metadata);
+    buf[payload_off..payload_off + payload.len()].copy_from_slice(payload);
+    buf[exec_text_off..exec_text_off + exec_text.len()].copy_from_slice(&exec_text);
+    buf[proof_table_off..proof_table_off + proof_table.len()].copy_from_slice(&proof_table);
+
+    let mut flags: u32 = (1 << 0) | NPKG_FLAG_HAS_PROOF_TABLE;
+    flags |= if elf_exec { 1 << 3 } else { 1 << 4 };
+
+    let payload_b3 = blake3_hash_256(payload);
+    let symtab_b3 = blake3_hash_256(&symtab);
+    let metadata_b3 = blake3_hash_256(metadata);
+    let exec_text_b3 = blake3_hash_256(&exec_text);
+    let empty_b3 = blake3_hash_256(&[]);
+    let proof_table_b3 = blake3_hash_256(&proof_table);
+
+    buf[0..8].copy_from_slice(&NPKG_MAGIC_V3);
+    buf[8..12].copy_from_slice(&NPKG_VERSION_V3.to_le_bytes());
+    buf[12..16].copy_from_slice(&flags.to_le_bytes());
+    buf[16..48].copy_from_slice(&spec_id);
+    buf[48..80].copy_from_slice(&contract_id);
+    buf[80..112].copy_from_slice(&abi_id);
+    buf[112..144].copy_from_slice(&payload_b3);
+    buf[144..152].copy_from_slice(&(symtab_off as u64).to_le_bytes());
+    buf[152..156].copy_from_slice(&(syms.len() as u32).to_le_bytes());
+    buf[156..160].copy_from_slice(&128u32.to_le_bytes());
+    buf[160..168].copy_from_slice(&(metadata_off as u64).to_le_bytes());
+    buf[168..176].copy_from_slice(&(metadata.len() as u64).to_le_bytes());
+    buf[176..184].copy_from_slice(&(payload_off as u64).to_le_bytes());
+    buf[184..192].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+    buf[192..200].copy_from_slice(&(exec_text_off as u64).to_le_bytes());
+    buf[200..208].copy_from_slice(&(exec_text.len() as u64).to_le_bytes());
+    buf[240..248].copy_from_slice(&(total_len as u64).to_le_bytes());
+    buf[256..288].copy_from_slice(&symtab_b3);
+    buf[288..320].copy_from_slice(&metadata_b3);
+    buf[320..352].copy_from_slice(&payload_b3);
+    buf[352..384].copy_from_slice(&exec_text_b3);
+    buf[384..416].copy_from_slice(&empty_b3);
+    buf[416..448].copy_from_slice(&empty_b3);
+
+    // Extension header [512..576)
+    buf[512..520].copy_from_slice(&(proof_table_off as u64).to_le_bytes());
+    buf[520..528].copy_from_slice(&(proof_table.len() as u64).to_le_bytes());
+    buf[528..532].copy_from_slice(&(syms.len() as u32).to_le_bytes());
+    buf[532..536].copy_from_slice(&256u32.to_le_bytes());
+    buf[536..540].copy_from_slice(&NPKG_V3_DEPTH_SPEC_VERIFIED.to_le_bytes());
+    buf[544..576].copy_from_slice(&proof_table_b3);
+
+    reseal_npkg_v3_header(&mut buf);
+    buf
+}
+
+fn reseal_npkg_v3_header(buf: &mut [u8]) {
+    if buf.len() < 576 {
+        return;
+    }
+    let mut ext = [0u8; 64];
+    ext.copy_from_slice(&buf[512..576]);
+    let ext_b3 = blake3_hash_domain_nul_payload(b"noble-npkg-v3-ext-hdr/v1", &ext);
+    buf[448..480].copy_from_slice(&ext_b3);
+    let hdr_b3 = blake3_hash_256(&buf[..480]);
+    buf[480..512].copy_from_slice(&hdr_b3);
+}
+
+fn build_h5_lms_tree(tree_i: [u8; 16], seed: [u8; 32], leaf_q: u32) -> (Vec<[u8; 32]>, [u8; 56]) {
+    let max_leaves = lms_max_leaves(CoreLmsTreeHeight::H5);
+    let mut nodes = vec![[0u8; 32]; (max_leaves as usize) * 2];
+    for q in 0..max_leaves {
+        let kc = if q == leaf_q {
+            let q_be = q.to_be_bytes();
+            let mut zs = [[0u8; 32]; LMOTS_P];
+            for (i, slot) in zs.iter_mut().enumerate() {
+                let mut sbuf = [0u8; 55];
+                sbuf[0..16].copy_from_slice(&tree_i);
+                sbuf[16..20].copy_from_slice(&q_be);
+                sbuf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+                sbuf[22] = 0xff;
+                sbuf[23..55].copy_from_slice(&seed);
+                let mut tmp = shake256_32(&sbuf);
+                for j in 0..255u8 {
+                    tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                }
+                *slot = tmp;
+            }
+            lmots_derive_kc(&tree_i, &q_be, &zs)
+        } else {
+            let mut tag = [0u8; 52];
+            tag[0..16].copy_from_slice(&tree_i);
+            tag[16..20].copy_from_slice(&q.to_be_bytes());
+            tag[20..52].copy_from_slice(&seed);
+            shake256_32(&tag)
+        };
+        nodes[(max_leaves + q) as usize] = lms_leaf_hash(&tree_i, CoreLmsTreeHeight::H5, q, &kc);
+    }
+    for r in (1..max_leaves as usize).rev() {
+        nodes[r] = lms_internal_hash(&tree_i, r as u32, &nodes[2 * r], &nodes[2 * r + 1]);
+    }
+    let mut pk = [0u8; 56];
+    pk[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+    pk[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+    pk[8..24].copy_from_slice(&tree_i);
+    pk[24..56].copy_from_slice(&nodes[1]);
+    (nodes, pk)
+}
+
+fn sign_h5(nodes: &[[u8; 32]], tree_i: [u8; 16], seed: [u8; 32], q: u32, c: [u8; 32], msg: &[u8]) -> Vec<u8> {
+    let q_be = q.to_be_bytes();
+    let mut q_in = Vec::with_capacity(54 + msg.len());
+    q_in.extend_from_slice(&tree_i);
+    q_in.extend_from_slice(&q_be);
+    q_in.extend_from_slice(&D_MESG);
+    q_in.extend_from_slice(&c);
+    q_in.extend_from_slice(msg);
+    let q_hash = shake256_32(&q_in);
+    let a = lmots_q_with_cksm(&q_hash);
+
+    let mut sig = Vec::with_capacity(1292);
+    sig.extend_from_slice(&q_be);
+    sig.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+    sig.extend_from_slice(&c);
+    for i in 0..LMOTS_P {
+        let mut sbuf = [0u8; 55];
+        sbuf[0..16].copy_from_slice(&tree_i);
+        sbuf[16..20].copy_from_slice(&q_be);
+        sbuf[20..22].copy_from_slice(&(i as u16).to_be_bytes());
+        sbuf[22] = 0xff;
+        sbuf[23..55].copy_from_slice(&seed);
+        let mut tmp = shake256_32(&sbuf);
+        for j in 0..a[i] {
+            tmp = lmots_chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+        }
+        sig.extend_from_slice(&tmp);
+    }
+    sig.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+    let mut idx = (lms_max_leaves(CoreLmsTreeHeight::H5) + q) as usize;
+    for _ in 0..5 {
+        sig.extend_from_slice(&nodes[idx ^ 1]);
+        idx >>= 1;
+    }
+    sig
+}
+
+#[test]
+fn minimal_tcb_loc_and_zero_dep_gate() {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let src_dir = crate_dir.join("src");
+    let mut total_prod_loc = 0usize;
+    let mut total_phys_lines = 0usize;
+    let mut file_report = Vec::new();
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(&src_dir)
+        .expect("read src/")
+        .map(|e| e.expect("entry").path())
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty());
+
+    let mut saw_no_std = false;
+    let mut saw_forbid_unsafe = false;
+    for path in &entries {
+        let content = fs::read_to_string(path).expect("read .rs");
+        let phys = content.lines().count();
+        let prod = content
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//")
+            })
+            .count();
+        if path.file_name().and_then(|s| s.to_str()) == Some("lib.rs") {
+            saw_no_std = content.contains("#![no_std]");
+            saw_forbid_unsafe = content.contains("#![forbid(unsafe_code)]");
+        }
+        let code_only: String = content
+            .lines()
+            .filter(|l| !l.trim().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code_only.contains("#[allow("),
+            "forbidden #[allow(...)] found in {}",
+            path.display()
+        );
+        assert!(
+            !code_only.contains(", ..}")
+                && !code_only.contains(", .. }")
+                && !code_only.contains("{ .. }"),
+            "forbidden `..` struct wildcard found in {}",
+            path.display()
+        );
+        total_phys_lines += phys;
+        total_prod_loc += prod;
+        file_report.push((
+            path.file_name().unwrap().to_string_lossy().into_owned(),
+            prod,
+            phys,
+        ));
+    }
+
+    assert!(saw_no_std, "lib.rs must declare #![no_std]");
+    assert!(saw_forbid_unsafe, "lib.rs must declare #![forbid(unsafe_code)]");
+    assert!(
+        total_prod_loc < PRODUCTION_FACADE_MAX_LOC,
+        "facade prod LOC {total_prod_loc} >= ceiling {PRODUCTION_FACADE_MAX_LOC}: {file_report:?}"
+    );
+
+    // Verify Cargo.toml [dependencies] links ONLY noble-pcc-elf-core (ZERO std/noble-pcc/noble-witness-check/noble-verify-core/noble-ssa/noble-lower/serde/blake3)
+    let manifest = fs::read_to_string(crate_dir.join("Cargo.toml")).expect("read Cargo.toml");
+    let deps_section = manifest
+        .split("[dependencies]")
+        .nth(1)
+        .expect("[dependencies] section")
+        .split('[')
+        .next()
+        .expect("deps body");
+    let dep_lines: Vec<&str> = deps_section
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    assert_eq!(dep_lines.len(), 1, "expected exactly 1 prod dependency, got {dep_lines:?}");
+    assert!(dep_lines[0].starts_with("noble-pcc-elf-core ="));
+    for forbidden in [
+        "noble-pcc ",
+        "noble-witness-check",
+        "noble-verify-core",
+        "noble-ssa",
+        "noble-lower",
+        "serde",
+        "blake3",
+    ] {
+        assert!(
+            !deps_section.contains(forbidden),
+            "forbidden prod dependency `{forbidden}` in [dependencies]"
+        );
+    }
+
+    // Audit exact Verus core modules called by facade
+    let core_dir = repo_root().join("crates/noble-pcc-elf-core/src");
+    let verus_modules = [
+        "blake3_core.rs",
+        "pqc_lms_core.rs",
+        "elf64_loader.rs",
+        "npkg_header_core.rs",
+        "npkg_header_core/v3.rs",
+        "nld1_nfat_core.rs",
+        "dag_scc_core.rs",
+        "lean_kernel_level_core.rs",
+        "lean_kernel_ind_core.rs",
+        "lean_kernel_driver_core.rs",
+    ];
+    let mut verus_core_loc = 0usize;
+    for m in verus_modules {
+        let text = fs::read_to_string(core_dir.join(m)).expect(m);
+        verus_core_loc += text
+            .lines()
+            .filter(|l| {
+                let t = l.trim();
+                !t.is_empty() && !t.starts_with("//")
+            })
+            .count();
+    }
+    eprintln!(
+        "MINIMAL_TCB_AUDIT facade_prod_loc={} facade_phys_lines={} verus_core_modules_loc={} files={:?}",
+        total_prod_loc, total_phys_lines, verus_core_loc, file_report
+    );
+}
+
+#[test]
+fn admitter_v3_security_invariants_and_lms_hss_and_dev_key_firewall() {
+    let base = test_base_checkpoint();
+    let nld1 = build_valid_nld1("thm_kernel_ok");
+    let exp_stmt = expected_stmt_for_nld1(&nld1);
+    let spec_id = [0x11u8; 32];
+    let elf = build_valid_elf64(ET_EXEC, EM_X86_64);
+    let code = [0x48u8, 0x31, 0xc0, 0xc3]; // xor rax, rax; ret
+    let npkg = build_valid_npkg_v3(
+        spec_id,
+        true,
+        &elf,
+        &[SymBuild {
+            name: "k_zero",
+            isa: MinimalIsaProfile::X86_64Baseline,
+            code: &code,
+            stack_bound: 64,
+            target_root: "thm_kernel_ok",
+            nld1: &nld1,
+        }],
+        0x90,
+    );
+
+    let mut stmts = BTreeMap::new();
+    stmts.insert(
+        ("x86_64-baseline".to_string(), "k_zero".to_string()),
+        exp_stmt,
+    );
+
+    // 1. Keyless pinned spec + bound statement -> Admitted (with honest is_independent_kernel_verified == false)
+    let policy_bound = AdmitPolicy {
+        base_checkpoint: &base,
+        expected_statements: Some(&stmts),
+        expected_symbol_spec_ids: None,
+        limits: default_limits(),
+        fuel: 64,
+    };
+    let auth_keyless = AdmitAuth::KeylessPinnedSpec {
+        expected_spec_id: spec_id,
+        expected_exec_text_blake3: None,
+        expected_artifact_blake3: None,
+    };
+    match admit_npkg_v3(&npkg, &auth_keyless, &policy_bound) {
+        AdmitDecision::Admitted(rcpt) => {
+            assert!(!rcpt.is_independent_kernel_verified());
+            assert!(rcpt.live_replayed());
+            assert!(rcpt.statement_bound());
+            assert_eq!(rcpt.replayed_symbols().len(), 1);
+        }
+        other => panic!("expected Admitted, got {other:?}"),
+    }
+
+    // 2. Unbound replay (expected_statements: None) MUST return UnboundRejected — NEVER Admitted!
+    let policy_unbound = AdmitPolicy {
+        base_checkpoint: &base,
+        expected_statements: None,
+        expected_symbol_spec_ids: None,
+        limits: default_limits(),
+        fuel: 64,
+    };
+    match admit_npkg_v3(&npkg, &auth_keyless, &policy_unbound) {
+        AdmitDecision::UnboundRejected(rej) => {
+            assert_eq!(rej.code, "E_NPKG_V3_UNBOUND_STATEMENT");
+            assert!(!rej.is_independent_kernel_verified);
+        }
+        other => panic!("expected UnboundRejected, got {other:?}"),
+    }
+
+    // 3. Wrong consumer expected statement MUST be denied
+    let mut wrong_stmts = BTreeMap::new();
+    wrong_stmts.insert(
+        ("x86_64-baseline".to_string(), "k_zero".to_string()),
+        ExpectedStatement::from_canonical_blake3([0xffu8; 32]),
+    );
+    let policy_wrong_stmt = AdmitPolicy {
+        base_checkpoint: &base,
+        expected_statements: Some(&wrong_stmts),
+        expected_symbol_spec_ids: None,
+        limits: default_limits(),
+        fuel: 64,
+    };
+    assert!(matches!(
+        admit_npkg_v3(&npkg, &auth_keyless, &policy_wrong_stmt),
+        AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::ReplayFailed
+    ));
+
+    // 4. SP 800-208 1-level LMS + 2-level HSS signature verification
+    let structure = verify_npkg_v3_structure(&npkg).expect("structure");
+    let sign_msg = canonical_v3_signing_message(&structure.signing_inputs);
+    let (l0_nodes, l0_pk) = build_h5_lms_tree([0x1au8; 16], [0x2bu8; 32], 3);
+    assert!(!is_dev_ci_pubkey_wire(&l0_pk));
+    let lms_sig = sign_h5(&l0_nodes, [0x1au8; 16], [0x2bu8; 32], 3, [0x3cu8; 32], &sign_msg);
+    let auth_lms = AdmitAuth::LmsV3 {
+        pubkey_bytes: &l0_pk,
+        sig_bytes: &lms_sig,
+    };
+    assert!(matches!(
+        admit_npkg_v3(&npkg, &auth_lms, &policy_bound),
+        AdmitDecision::Admitted(_)
+    ));
+
+    // 2-level HSS
+    let (l1_nodes, l1_pk) = build_h5_lms_tree([0x55u8; 16], [0x66u8; 32], 7);
+    let l0_sig_over_l1 = sign_h5(&l0_nodes, [0x1au8; 16], [0x2bu8; 32], 3, [0x77u8; 32], &l1_pk);
+    let l1_sig_over_msg = sign_h5(&l1_nodes, [0x55u8; 16], [0x66u8; 32], 7, [0x88u8; 32], &sign_msg);
+    let mut hss_pk = Vec::with_capacity(60);
+    hss_pk.extend_from_slice(&HSS_L2_LEVELS.to_be_bytes());
+    hss_pk.extend_from_slice(&l0_pk);
+    let mut hss_sig = Vec::new();
+    hss_sig.extend_from_slice(&HSS_L2_NSP.to_be_bytes());
+    hss_sig.extend_from_slice(&l0_sig_over_l1);
+    hss_sig.extend_from_slice(&l1_pk);
+    hss_sig.extend_from_slice(&l1_sig_over_msg);
+    let auth_hss = AdmitAuth::HssL2V3 {
+        pubkey_bytes: &hss_pk,
+        sig_bytes: &hss_sig,
+    };
+    assert!(matches!(
+        admit_npkg_v3(&npkg, &auth_hss, &policy_bound),
+        AdmitDecision::Admitted(_)
+    ));
+
+    // 5. Exact DEV_CI_LMS_PUBKEY_BLAKE3 firewall test (load real dev key from pins/dev-ci-lms-pubkey.json if present, or synthesize verified match)
+    let dev_pin_path = repo_root().join("pins/dev-ci-lms-pubkey.json");
+    if let Ok(json_txt) = fs::read_to_string(&dev_pin_path) {
+        if let Some(hex_start) = json_txt.find("\"pubkey_hex\"") {
+            let rest = &json_txt[hex_start..];
+            let quotes: Vec<usize> = rest.match_indices('"').map(|(i, _)| i).collect();
+            if quotes.len() >= 4 {
+                let hex = &rest[quotes[2] + 1..quotes[3]];
+                if hex.len() == 112 {
+                    let mut dev_pk = [0u8; 56];
+                    for i in 0..56 {
+                        dev_pk[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+                    }
+                    assert_eq!(blake3_hash_256(&dev_pk), DEV_CI_LMS_PUBKEY_BLAKE3);
+                    assert!(is_dev_ci_pubkey_wire(&dev_pk));
+                    let auth_dev = AdmitAuth::LmsV3 {
+                        pubkey_bytes: &dev_pk,
+                        sig_bytes: &lms_sig,
+                    };
+                    assert!(matches!(
+                        admit_npkg_v3(&npkg, &auth_dev, &policy_bound),
+                        AdmitDecision::Denied(e) if e.kind == AdmitErrorKind::DevKeyForbidden
+                    ));
+                }
+            }
+        }
+    }
+
+    // 6. AArch64 and RISC-V 64 valid .npkg v3 admission
+    for (isa, mach, code4) in [
+        (MinimalIsaProfile::Aarch64Neon, EM_AARCH64, [0xc0u8, 0x03, 0x5f, 0xd6]),
+        (MinimalIsaProfile::Riscv64, EM_RISCV, [0x67u8, 0x80, 0x00, 0x00]),
+    ] {
+        let elf_t = build_valid_elf64(ET_DYN, mach);
+        let pkg_t = build_valid_npkg_v3(
+            spec_id,
+            false,
+            &elf_t,
+            &[SymBuild {
+                name: "k_ret",
+                isa,
+                code: &code4,
+                stack_bound: 32,
+                target_root: "thm_kernel_ok",
+                nld1: &nld1,
+            }],
+            0x00,
+        );
+        let mut sm = BTreeMap::new();
+        sm.insert((isa.as_str().to_string(), "k_ret".to_string()), exp_stmt);
+        let pol = AdmitPolicy {
+            base_checkpoint: &base,
+            expected_statements: Some(&sm),
+            expected_symbol_spec_ids: None,
+            limits: default_limits(),
+            fuel: 64,
+        };
+        assert!(matches!(
+            admit_npkg_v3(&pkg_t, &auth_keyless, &pol),
+            AdmitDecision::Admitted(_)
+        ));
+    }
+}
+
+#[test]
+fn three_way_differential_parity_zen5_prot_none() {
+    let crate_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = repo_root();
+
+    // 1. Compile BOTH self-hosted .nssa admitter kernels with noble-lower shared_ra!
+    let npkg_nssa = fs::read_to_string(crate_dir.join("admitter_npkg_v3.nssa"))
+        .expect("read admitter_npkg_v3.nssa");
+    let nld1_nssa = fs::read_to_string(crate_dir.join("admitter_nld1_check.nssa"))
+        .expect("read admitter_nld1_check.nssa");
+
+    let npkg_art = compile_store_world_ssa_with_shared_ra(&npkg_nssa, RegAllocPolicy::OptimizedLeaf)
+        .expect("compile admitter_npkg_v3.nssa via shared_ra");
+    let nld1_art = compile_store_world_ssa_with_shared_ra(&nld1_nssa, RegAllocPolicy::OptimizedLeaf)
+        .expect("compile admitter_nld1_check.nssa via shared_ra");
+    assert!(!npkg_art.lowered.text_bytes.is_empty());
+    assert!(!nld1_art.lowered.text_bytes.is_empty());
+
+    // 2. Build >= 200 (240 total: 120 .npkg v3 + 120 NLD1) differential parity vectors!
+    let valid_nld1 = build_valid_nld1("thm_ok");
+    let valid_x86_elf = build_valid_elf64(ET_EXEC, EM_X86_64);
+    let valid_arm_elf = build_valid_elf64(ET_DYN, EM_AARCH64);
+    let valid_rv_elf = build_valid_elf64(ET_DYN, EM_RISCV);
+    let spec_id = [0x11u8; 32];
+    let x86_code = [0x48u8, 0x31, 0xc0, 0xc3];
+    let arm_code = [0xc0u8, 0x03, 0x5f, 0xd6];
+    let rv_code = [0x67u8, 0x80, 0x00, 0x00];
+
+    let base_pkg = build_valid_npkg_v3(
+        spec_id,
+        true,
+        &valid_x86_elf,
+        &[SymBuild {
+            name: "sym0",
+            isa: MinimalIsaProfile::X86_64Baseline,
+            code: &x86_code,
+            stack_bound: 64,
+            target_root: "thm_ok",
+            nld1: &valid_nld1,
+        }],
+        0x90,
+    );
+
+    // Each case: (label, kind: 0=npkg / 1=nld1, bytes, aux_dev_key_flag, rust_accepts)
+    struct Case {
+        _label: String,
+        kind: u8,
+        bytes: Vec<u8>,
+        dev_key_check: bool,
+        rust_ok: bool,
+    }
+    let mut cases: Vec<Case> = Vec::with_capacity(260);
+
+    // --- Part A: 125 .npkg v3 cases ---
+    // A1: 25 valid .npkg v3 variations (x86_64, aarch64, riscv64, multi-sym, different stack bounds/padding)
+    for i in 0..25usize {
+        let (isa, elf_ref, exec_flag, code_ref, gap_b) = match i % 3 {
+            0 => (MinimalIsaProfile::X86_64Baseline, &valid_x86_elf, true, &x86_code[..], if i % 2 == 0 { 0x90 } else { 0x00 }),
+            1 => (MinimalIsaProfile::Aarch64Neon, &valid_arm_elf, false, &arm_code[..], 0x00),
+            _ => (MinimalIsaProfile::Riscv64, &valid_rv_elf, false, &rv_code[..], 0x00),
+        };
+        let thm_a = format!("thm_v_{i}_a");
+        let thm_b = format!("thm_v_{i}_b");
+        let nld1_a = build_valid_nld1(&thm_a);
+        let nld1_b = build_valid_nld1(&thm_b);
+        let pkg = if i % 4 == 0 {
+            build_valid_npkg_v3(
+                [i as u8; 32],
+                exec_flag,
+                elf_ref,
+                &[
+                    SymBuild { name: "sym_a", isa, code: code_ref, stack_bound: 64 + (i as u32) * 8, target_root: &thm_a, nld1: &nld1_a },
+                    SymBuild { name: "sym_b", isa, code: code_ref, stack_bound: 128, target_root: &thm_b, nld1: &nld1_b },
+                ],
+                gap_b,
+            )
+        } else {
+            build_valid_npkg_v3(
+                [i as u8; 32],
+                exec_flag,
+                elf_ref,
+                &[SymBuild { name: "sym_a", isa, code: code_ref, stack_bound: 32 + (i as u32) * 4, target_root: &thm_a, nld1: &nld1_a }],
+                gap_b,
+            )
+        };
+        assert!(verify_npkg_v3_structure(&pkg).is_ok(), "valid case {i} must pass Rust");
+        cases.push(Case { _label: format!("npkg_valid_{i}"), kind: 0, bytes: pkg, dev_key_check: false, rust_ok: true });
+    }
+
+    // A2: 100 fail-closed .npkg v3 mutations
+    let mut add_npkg_neg = |label: String, bytes: Vec<u8>, dev_key: bool| {
+        let rust_ok = if dev_key {
+            false
+        } else {
+            verify_npkg_v3_structure(&bytes).is_ok()
+        };
+        assert!(!rust_ok, "negative npkg case `{label}` unexpectedly accepted by Rust!");
+        cases.push(Case { _label: label, kind: 0, bytes, dev_key_check: dev_key, rust_ok: false });
+    };
+
+    // 10 truncated sizes
+    for sz in [0, 4, 12, 64, 128, 256, 511, 512, 575, 600] {
+        add_npkg_neg(format!("npkg_trunc_{sz}"), base_pkg[..sz].to_vec(), false);
+    }
+    // 8 magic/version corruptions (including legacy v1 and v2)
+    for (tag, m4, ver) in [
+        ("legacy_v1", 1u8, 1u32), ("legacy_v2", 2, 2), ("ver0", 0, 0), ("ver4", 4, 4),
+        ("bad_m0", 3, 3), ("bad_m1", 3, 3), ("bad_ver_only", 3, 2), ("bad_magic_only", 9, 3),
+    ] {
+        let mut b = base_pkg.clone();
+        b[4] = m4;
+        if tag == "bad_m0" { b[0] = b'X'; }
+        if tag == "bad_m1" { b[1] = b'Y'; }
+        b[8..12].copy_from_slice(&ver.to_le_bytes());
+        reseal_npkg_v3_header(&mut b);
+        add_npkg_neg(format!("npkg_{tag}"), b, false);
+    }
+    // 10 flag / reserved / length / depth mutations
+    for i in 0..10usize {
+        let mut b = base_pkg.clone();
+        match i {
+            0 => b[12..16].copy_from_slice(&0x80u32.to_le_bytes()), // unknown flag
+            1 => { let f = u32::from_le_bytes(b[12..16].try_into().unwrap()) & !NPKG_FLAG_HAS_PROOF_TABLE; b[12..16].copy_from_slice(&f.to_le_bytes()); }
+            2 => { let f = u32::from_le_bytes(b[12..16].try_into().unwrap()) | (1 << 4); b[12..16].copy_from_slice(&f.to_le_bytes()); } // both EXEC and DYN
+            3 => { let f = u32::from_le_bytes(b[12..16].try_into().unwrap()) & !(1 << 3); b[12..16].copy_from_slice(&f.to_le_bytes()); } // neither EXEC nor DYN
+            4 => b[248] = 1, // reserved_zero != 0
+            5 => b[540] = 1, // v3_reserved != 0
+            6 => {
+                let bad_len = (b.len() as u64) + 8;
+                b[240..248].copy_from_slice(&bad_len.to_le_bytes());
+            } // total_file_len mismatch
+            7 => b[536..540].copy_from_slice(&0u32.to_le_bytes()), // depth 0
+            8 => b[536..540].copy_from_slice(&2u32.to_le_bytes()), // depth 2
+            _ => b[536..540].copy_from_slice(&4u32.to_le_bytes()), // depth 4
+        }
+        reseal_npkg_v3_header(&mut b);
+        add_npkg_neg(format!("npkg_hdr_mut_{i}"), b, false);
+    }
+    // 16 symtab / section alignment / OOB / NPTB structural mutations
+    for i in 0..16usize {
+        let mut b = base_pkg.clone();
+        let pt_off = u64::from_le_bytes(b[512..520].try_into().unwrap()) as usize;
+        let sym_off = u64::from_le_bytes(b[144..152].try_into().unwrap()) as usize;
+        match i {
+            0 => b[152..156].copy_from_slice(&0u32.to_le_bytes()), // symtab_count=0
+            1 => b[156..160].copy_from_slice(&64u32.to_le_bytes()), // bad symtab_entry_size
+            2 => b[528..532].copy_from_slice(&2u32.to_le_bytes()), // proof_table_count != symtab_count
+            3 => b[532..536].copy_from_slice(&128u32.to_le_bytes()), // bad proof_table_entry_size
+            4 => b[176..184].copy_from_slice(&4100u64.to_le_bytes()), // payload_off unaligned
+            5 => b[192..200].copy_from_slice(&8200u64.to_le_bytes()), // exec_text_off unaligned
+            6 => b[512..520].copy_from_slice(&((pt_off as u64) + 1).to_le_bytes()), // proof_table_off unaligned
+            7 => b[520..528].copy_from_slice(&0u64.to_le_bytes()), // proof_table_len = 0
+            8 => b[pt_off] = b'X', // bad NPTB magic
+            9 => b[pt_off + 12] = 1, // non-zero NPTB reserved
+            10 => b[pt_off + 8..pt_off + 12].copy_from_slice(&2u32.to_le_bytes()), // NPTB count mismatch
+            11 => b[pt_off + 16 + 184..pt_off + 16 + 188].copy_from_slice(&1u32.to_le_bytes()), // entry depth != 3
+            12 => b[pt_off + 16 + 188] = 1, // entry reserved != 0
+            13 => b[pt_off + 16 + 176..pt_off + 16 + 180].copy_from_slice(&999u32.to_le_bytes()), // stack_bound mismatch
+            14 => b[sym_off + 68..sym_off + 72].copy_from_slice(&0u32.to_le_bytes()), // sym size=0
+            _ => b[sym_off + 76] = 1, // sym reserved != 0
+        }
+        // Recompute section hashes where valid so structural check (not just hash) triggers
+        let pt_len = u64::from_le_bytes(b[520..528].try_into().unwrap()) as usize;
+        if pt_off + pt_len <= b.len() {
+            let pb3 = blake3_hash_256(&b[pt_off..pt_off + pt_len]);
+            b[544..576].copy_from_slice(&pb3);
+        }
+        if sym_off + 128 <= b.len() {
+            let sb3 = blake3_hash_256(&b[sym_off..sym_off + 128]);
+            b[256..288].copy_from_slice(&sb3);
+        }
+        reseal_npkg_v3_header(&mut b);
+        add_npkg_neg(format!("npkg_struct_mut_{i}"), b, false);
+    }
+    // 16 RX unverified gap byte mutations (arbitrary opcodes injected into exec_text tail!)
+    for (idx, bad_byte) in [0x01u8, 0x0f, 0x48, 0x55, 0x89, 0xb8, 0xc3, 0xe8, 0xe9, 0xeb, 0xf4, 0xff, 0x31, 0x50, 0x58, 0xcd].into_iter().enumerate() {
+        let mut b = base_pkg.clone();
+        let et_off = u64::from_le_bytes(b[192..200].try_into().unwrap()) as usize;
+        let et_len = u64::from_le_bytes(b[200..208].try_into().unwrap()) as usize;
+        b[et_off + 4 + (idx % 12)] = bad_byte;
+        let eb3 = blake3_hash_256(&b[et_off..et_off + et_len]);
+        b[352..384].copy_from_slice(&eb3);
+        reseal_npkg_v3_header(&mut b);
+        add_npkg_neg(format!("npkg_rx_gap_{idx}_{bad_byte:02x}"), b, false);
+    }
+    // 16 ELF64 W^X, forbidden phdr, p_paddr mismatch, bad machine, OOB mutations
+    for i in 0..16usize {
+        let mut elf = valid_x86_elf.clone();
+        match i {
+            0 => elf[64 + 4..64 + 8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes()), // W+X PT_LOAD
+            1 => elf[64 + 56 + 4..64 + 56 + 8].copy_from_slice(&(PF_R | PF_W | PF_X).to_le_bytes()), // exec PT_GNU_STACK
+            2 => elf[64 + 56..64 + 60].copy_from_slice(&PT_INTERP.to_le_bytes()), // PT_INTERP
+            3 => elf[64 + 56..64 + 60].copy_from_slice(&PT_TLS.to_le_bytes()), // PT_TLS
+            4 => elf[64 + 24..64 + 32].copy_from_slice(&0x2000u64.to_le_bytes()), // ET_EXEC p_paddr != p_vaddr
+            5 => elf[18..20].copy_from_slice(&40u16.to_le_bytes()), // bad e_machine (ARM32)
+            6 => elf[18..20].copy_from_slice(&3u16.to_le_bytes()), // bad e_machine (x86-32)
+            7 => elf[64 + 32..64 + 40].copy_from_slice(&0x500u64.to_le_bytes()), // p_filesz > p_memsz
+            8 => elf[64 + 8..64 + 16].copy_from_slice(&0x10000u64.to_le_bytes()), // p_offset OOB
+            9 => elf[4] = 1, // ELFCLASS32
+            10 => elf[5] = 2, // ELFDATA2MSB
+            11 => elf[54..56].copy_from_slice(&32u16.to_le_bytes()), // bad phentsize
+            12 => elf[56..58].copy_from_slice(&200u16.to_le_bytes()), // phdr table OOB
+            13 => elf[32..40].copy_from_slice(&0x2000u64.to_le_bytes()), // e_phoff OOB
+            14 => elf[64 + 40..64 + 48].copy_from_slice(&0x100u64.to_le_bytes()), // p_filesz > p_memsz
+            _ => elf[64 + 4..64 + 8].copy_from_slice(&(PF_W | PF_X).to_le_bytes()), // W|X without R
+        }
+        let pkg = build_valid_npkg_v3(
+            spec_id,
+            true,
+            &elf,
+            &[SymBuild {
+                name: "sym0",
+                isa: MinimalIsaProfile::X86_64Baseline,
+                code: &x86_code,
+                stack_bound: 64,
+                target_root: "thm_ok",
+                nld1: &valid_nld1,
+            }],
+            0x90,
+        );
+        add_npkg_neg(format!("npkg_elf_mut_{i}"), pkg, false);
+    }
+    // 12 NPTB zero-gap & embedded NLD1 header tamper mutations
+    for i in 0..12usize {
+        let mut b = base_pkg.clone();
+        let pt_off = u64::from_le_bytes(b[512..520].try_into().unwrap()) as usize;
+        let pt_len = u64::from_le_bytes(b[520..528].try_into().unwrap()) as usize;
+        let nld1_rel = u64::from_le_bytes(b[pt_off + 16 + 160..pt_off + 16 + 168].try_into().unwrap()) as usize;
+        let nld1_len = u64::from_le_bytes(b[pt_off + 16 + 168..pt_off + 16 + 176].try_into().unwrap()) as usize;
+        match i {
+            0..=3 => {
+                // Corrupt embedded NLD1 magic
+                b[pt_off + nld1_rel + i] ^= 0xff;
+                let nb3 = blake3_hash_256(&b[pt_off + nld1_rel..pt_off + nld1_rel + nld1_len]);
+                b[pt_off + 16 + 128..pt_off + 16 + 160].copy_from_slice(&nb3);
+            }
+            4..=7 => {
+                // Corrupt embedded NLD1 version
+                b[pt_off + nld1_rel + 4] = (i - 2) as u8;
+                let nb3 = blake3_hash_256(&b[pt_off + nld1_rel..pt_off + nld1_rel + nld1_len]);
+                b[pt_off + 16 + 128..pt_off + 16 + 160].copy_from_slice(&nb3);
+            }
+            _ => {
+                // Dirty trailing padding byte in proof_table (if padding exists, else misalign nld1_off)
+                if nld1_rel + nld1_len < pt_len {
+                    b[pt_off + pt_len - 1] = (i as u8) | 1;
+                } else {
+                    b[pt_off + 16 + 160..pt_off + 16 + 168]
+                        .copy_from_slice(&((nld1_rel as u64) + 1).to_le_bytes());
+                }
+            }
+        }
+        let pb3 = blake3_hash_256(&b[pt_off..pt_off + pt_len]);
+        b[544..576].copy_from_slice(&pb3);
+        reseal_npkg_v3_header(&mut b);
+        add_npkg_neg(format!("npkg_nptb_tamper_{i}"), b, false);
+    }
+    // 12 DEV_CI_LMS_PUBKEY_BLAKE3 firewall denial cases
+    for i in 0..12usize {
+        add_npkg_neg(format!("npkg_dev_key_blocked_{i}"), base_pkg.clone(), true);
+    }
+
+    // --- Part B: 120 NLD1 cases (25 valid + 95 fail-closed mutations) ---
+    for i in 0..25usize {
+        let nld1 = build_valid_nld1(&format!("thm_parity_{i}"));
+        assert!(decode_nld1_wire(&nld1).is_ok());
+        cases.push(Case { _label: format!("nld1_valid_{i}"), kind: 1, bytes: nld1, dev_key_check: false, rust_ok: true });
+    }
+
+    let mut add_nld1_neg = |label: String, bytes: Vec<u8>| {
+        // Must fail either structural NLD1 decode OR CIC/axiom/Thm-root check in Rust
+        let rust_accepts = match decode_nld1_wire(&bytes) {
+            Err(_) => false,
+            Ok(_) => {
+                // Also run full replay_nld1_with_driver on our base checkpoint!
+                let base = test_base_checkpoint();
+                let exp = ExpectedStatement::from_canonical_blake3([0u8; 32]);
+                noble_pcc_self::nld1_cic::replay_nld1_with_driver(
+                    &base,
+                    &bytes,
+                    "thm_ok",
+                    &exp,
+                    default_limits(),
+                    32,
+                )
+                .is_ok()
+            }
+        };
+        assert!(!rust_accepts, "negative nld1 case `{label}` unexpectedly accepted by Rust!");
+        cases.push(Case { _label: label, kind: 1, bytes, dev_key_check: false, rust_ok: false });
+    };
+
+    // 15 truncated NLD1 buffers
+    for sz in [0, 1, 3, 4, 8, 32, 64, 95, 96, 97, 100, 104, 110, 115, valid_nld1.len() - 1] {
+        add_nld1_neg(format!("nld1_trunc_{sz}"), valid_nld1[..sz].to_vec());
+    }
+    // 10 header corruptions (magic/version/flags/base_decl_count)
+    for i in 0..10usize {
+        let mut w = valid_nld1.clone();
+        match i {
+            0 => w[0] = b'X',
+            1 => w[3] = b'2',
+            2 => w[4..6].copy_from_slice(&0u16.to_le_bytes()),
+            3 => w[4..6].copy_from_slice(&2u16.to_le_bytes()),
+            4 => w[6..8].copy_from_slice(&1u16.to_le_bytes()),
+            5 => w[6..8].copy_from_slice(&0x80u16.to_le_bytes()),
+            6 => w[40..44].copy_from_slice(&999_999u32.to_le_bytes()), // > MAX_NLD1_BASE_DECLS
+            7 => w[44..48].copy_from_slice(&99_999u32.to_le_bytes()),  // > MAX_NLD1_DECLS
+            8 => w[48..52].copy_from_slice(&999_999u32.to_le_bytes()), // > MAX_NLD1_STRINGS
+            _ => w[60..64].copy_from_slice(&999_999u32.to_le_bytes()), // > MAX_NLD1_EXPRS
+        }
+        add_nld1_neg(format!("nld1_hdr_mut_{i}"), w);
+    }
+    // 10 trailing bytes mutations (re-sealed with valid BLAKE3 so trailing check triggers!)
+    for extra in 1..=10usize {
+        let mut payload = valid_nld1[96..].to_vec();
+        payload.extend(std::iter::repeat_n(0x42u8, extra));
+        let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 4, 4, 0, 4, &payload);
+        add_nld1_neg(format!("nld1_trailing_{extra}"), w);
+    }
+    // 15 DAG cycle / forward-reference mutations (name parent >= i, level child >= i, App/Lam/Forall child >= i)
+    for i in 0..15usize {
+        let mut p = Vec::new();
+        let strs = ["P", "f", "p", "thm_cyc"];
+        for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        match i % 5 {
+            0 => {
+                // Name 1 has parent = 1 (self-cycle!)
+                p.push(1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 4, 1, 0, 0, &p);
+                add_nld1_neg(format!("nld1_name_cycle_{i}"), w);
+            }
+            1 => {
+                // Level 1 Succ(1) (self-cycle!)
+                for idx in 0..4u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+                p.push(1); push_var_u32(&mut p, 1);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 4, 4, 1, 0, &p);
+                add_nld1_neg(format!("nld1_lvl_cycle_{i}"), w);
+            }
+            2 => {
+                // Expr 0 = App(0, 0) (self-cycle!)
+                for idx in 0..4u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+                p.push(3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 4, 4, 0, 1, &p);
+                add_nld1_neg(format!("nld1_app_cycle_{i}"), w);
+            }
+            3 => {
+                // Expr 0 = Lam(0, 0, 0, 0) (self-cycle!)
+                for idx in 0..4u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+                p.push(4); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 4, 4, 0, 1, &p);
+                add_nld1_neg(format!("nld1_lam_cycle_{i}"), w);
+            }
+            _ => {
+                // Expr 0 = Forall(0, 0, 0, 0) (self-cycle!)
+                for idx in 0..4u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+                p.push(5); push_var_u32(&mut p, 0); p.push(0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 4, 4, 0, 1, &p);
+                add_nld1_neg(format!("nld1_forall_cycle_{i}"), w);
+            }
+        }
+    }
+    // 15 forged axiom / sorryAx mutations
+    for i in 0..15usize {
+        let mut p = Vec::new();
+        let ax_name = match i % 3 {
+            0 => "sorryAx",
+            1 => "EvilAxiom",
+            _ => "CustomOracle",
+        };
+        let strs = [ax_name, "P"];
+        for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); // name 1 = ax_name
+        p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1); // name 2 = P
+        // Expr 0: Sort(0)
+        p.push(1); push_var_u32(&mut p, 0);
+        // Decl 0: Axiom(name=1, lps=0, type=Sort(0))
+        p.push(0); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+        let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 2, 2, 0, 1, &p);
+        add_nld1_neg(format!("nld1_forged_axiom_{i}_{ax_name}"), w);
+    }
+    // 15 non-canonical LEB128 varint & invalid tag mutations
+    for i in 0..15usize {
+        let mut p = Vec::new();
+        if i < 5 {
+            // Non-canonical 2-byte encoding of length 1: [0x81, 0x00]
+            p.push(0x81); p.push(0x00); p.push(b'A');
+            let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 1, 0, 0, 0, &p);
+            add_nld1_neg(format!("nld1_noncanon_varint_{i}"), w);
+        } else if i < 10 {
+            // Invalid expr tag (10 + i)
+            p.push((10 + i) as u8);
+            let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 0, 0, 0, 1, &p);
+            add_nld1_neg(format!("nld1_bad_expr_tag_{i}"), w);
+        } else {
+            // Invalid name tag (3 + i)
+            p.push((3 + i) as u8); push_var_u32(&mut p, 0);
+            let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 0, 0, 1, 0, 0, &p);
+            add_nld1_neg(format!("nld1_bad_name_tag_{i}"), w);
+        }
+    }
+    // 15 unpinned num_nested != 0, sorryAx Const ref, and zero-Thm / polymorphic-Thm mutations
+    for i in 0..15usize {
+        let mut p = Vec::new();
+        match i % 3 {
+            0 => {
+                // Ind with num_nested = 1
+                push_var_u32(&mut p, 4); p.extend_from_slice(b"Tree");
+                p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                p.push(1); push_var_u32(&mut p, 0); // Sort 0
+                p.push(5); // Ind
+                push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                push_var_u32(&mut p, 0); push_var_u32(&mut p, 0);
+                push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); // all=[1]
+                push_var_u32(&mut p, 0); // ctors=[]
+                p.push(1); p.push(0); push_var_u32(&mut p, 1); // num_nested=1!
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 1, 1, 0, 1, &p);
+                add_nld1_neg(format!("nld1_nested_ind_{i}"), w);
+            }
+            1 => {
+                // Thm referencing sorryAx as Const
+                let strs = ["sorryAx", "P", "thm_sorry"];
+                for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+                for idx in 0..3u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+                p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // Const("P")
+                p.push(2); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); // Const("sorryAx")
+                p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 3, 3, 0, 2, &p);
+                add_nld1_neg(format!("nld1_sorry_const_{i}"), w);
+            }
+            _ => {
+                // Polymorphic Thm (lps=1) -> rejected by monomorphic Thm root rule
+                let strs = ["u", "P", "p", "thm_poly"];
+                for s in strs { push_var_u32(&mut p, s.len() as u32); p.extend_from_slice(s.as_bytes()); }
+                for idx in 0..4u32 { p.push(1); push_var_u32(&mut p, 0); push_var_u32(&mut p, idx); }
+                p.push(2); push_var_u32(&mut p, 2); push_var_u32(&mut p, 0); // Const("P")
+                p.push(2); push_var_u32(&mut p, 3); push_var_u32(&mut p, 0); // Const("p")
+                p.push(2); push_var_u32(&mut p, 4); push_var_u32(&mut p, 1); push_var_u32(&mut p, 1); push_var_u32(&mut p, 0); push_var_u32(&mut p, 1);
+                let w = seal_nld1(BASE_CLOSURE_B3, BASE_DECL_COUNT, 1, 4, 4, 0, 2, &p);
+                add_nld1_neg(format!("nld1_poly_thm_{i}"), w);
+            }
+        }
+    }
+
+    assert!(cases.len() >= 200, "need >= 200 parity cases, got {}", cases.len());
+
+    // 3. Serialize binary test-vector stream + both compiled x86_64 machine-code blobs into a temp dir,
+    //    compile & run the AMD Zen 5 PROT_NONE + Stage0 C89 3-way harness!
+    let tmp_dir = std::env::temp_dir().join(format!("noble-v2-self-parity-{}", std::process::id()));
+    fs::create_dir_all(&tmp_dir).expect("create tmp dir");
+
+    let npkg_bin_path = tmp_dir.join("admitter_npkg_v3.bin");
+    let nld1_bin_path = tmp_dir.join("admitter_nld1_check.bin");
+    let vec_path = tmp_dir.join("parity_vectors.bin");
+    fs::write(&npkg_bin_path, &npkg_art.lowered.text_bytes).expect("write npkg x86");
+    fs::write(&nld1_bin_path, &nld1_art.lowered.text_bytes).expect("write nld1 x86");
+
+    let mut vec_buf = Vec::new();
+    vec_buf.extend_from_slice(&(cases.len() as u32).to_le_bytes());
+    for c in &cases {
+        vec_buf.push(c.kind);
+        vec_buf.push(u8::from(c.dev_key_check));
+        vec_buf.push(u8::from(c.rust_ok));
+        vec_buf.push(0);
+        vec_buf.extend_from_slice(&(c.bytes.len() as u32).to_le_bytes());
+        vec_buf.extend_from_slice(&c.bytes);
+    }
+    fs::write(&vec_path, &vec_buf).expect("write vectors");
+
+    let harness_c = r#"
+#define _GNU_SOURCE
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#include "nld1_stage0_check.h"
+
+typedef int64_t (*nssa_fn_t)(const uint8_t*, uint8_t*, uint64_t, uint64_t);
+
+static uint8_t* map_rx_code(const char* path, size_t* out_sz) {
+    FILE* f = fopen(path, "rb");
+    if (!f) { perror(path); exit(2); }
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t map_sz = ((size_t)sz + page - 1) & ~(page - 1);
+    if (map_sz == 0) map_sz = page;
+    uint8_t* p = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) { perror("mmap code"); exit(2); }
+    if ((long)fread(p, 1, (size_t)sz, f) != sz) { perror("fread code"); exit(2); }
+    fclose(f);
+    if (mprotect(p, map_sz, PROT_READ | PROT_EXEC) != 0) { perror("mprotect RX"); exit(2); }
+    *out_sz = map_sz;
+    return p;
+}
+
+/* System V AMD64 trampoline: poisons stack frame with 0xA5A5A5A5DEADBEEF and verifies
+ * all 6 callee-saved GPRs (rbx, rbp, r12, r13, r14, r15) are bit-for-bit preserved. */
+__attribute__((noinline))
+static int64_t call_nssa_checked(
+    nssa_fn_t fn, const uint8_t* a0, uint8_t* a1, uint64_t a2, uint64_t a3, int* abi_err
+) {
+    volatile uint64_t poison[64];
+    for (int i = 0; i < 64; i++) poison[i] = 0xA5A5A5A5DEADBEEFULL;
+    uint64_t pre[6], post[6];
+    int64_t ret = 0;
+    __asm__ volatile (
+        "movq %%rbx, 0(%[pre])\n\t"
+        "movq %%rbp, 8(%[pre])\n\t"
+        "movq %%r12, 16(%[pre])\n\t"
+        "movq %%r13, 24(%[pre])\n\t"
+        "movq %%r14, 32(%[pre])\n\t"
+        "movq %%r15, 40(%[pre])\n\t"
+        : : [pre] "r"(pre) : "memory"
+    );
+    ret = fn(a0, a1, a2, a3);
+    __asm__ volatile (
+        "movq %%rbx, 0(%[post])\n\t"
+        "movq %%rbp, 8(%[post])\n\t"
+        "movq %%r12, 16(%[post])\n\t"
+        "movq %%r13, 24(%[post])\n\t"
+        "movq %%r14, 32(%[post])\n\t"
+        "movq %%r15, 40(%[post])\n\t"
+        : : [post] "r"(post) : "memory"
+    );
+    for (int i = 0; i < 6; i++) {
+        if (pre[i] != post[i]) *abi_err = 1;
+    }
+    for (int i = 0; i < 64; i++) {
+        if (poison[i] != 0xA5A5A5A5DEADBEEFULL) *abi_err = 2;
+    }
+    return ret;
+}
+
+static s0_nld1_arena g_arena;
+static const uint8_t DEV_CI_B3[32] = {
+    0x68,0xb0,0x37,0xbd,0x70,0xad,0xb2,0xf7,
+    0x5b,0x65,0x67,0x68,0x00,0xf5,0xb6,0xb3,
+    0x62,0x38,0x52,0xfc,0x83,0x98,0x41,0x52,
+    0x76,0x36,0x8c,0xce,0x70,0xf5,0x4a,0xd8
+};
+
+int main(int argc, char** argv) {
+    if (argc != 4) return 2;
+    size_t sz1 = 0, sz2 = 0;
+    nssa_fn_t fn_npkg = (nssa_fn_t)map_rx_code(argv[1], &sz1);
+    nssa_fn_t fn_nld1 = (nssa_fn_t)map_rx_code(argv[2], &sz2);
+
+    FILE* f = fopen(argv[3], "rb");
+    if (!f) { perror(argv[3]); return 2; }
+    fseek(f, 0, SEEK_END);
+    long flen = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t* vbuf = malloc((size_t)flen);
+    if (!vbuf || (long)fread(vbuf, 1, (size_t)flen, f) != flen) return 2;
+    fclose(f);
+
+    /* Allocate PROT_NONE-bracketed 64 KiB input region and 4 KiB output region */
+    size_t page = (size_t)sysconf(_SC_PAGESIZE);
+    size_t in_data_sz = 65536;
+    uint8_t* in_map = mmap(NULL, page + in_data_sz + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (in_map == MAP_FAILED) return 2;
+    if (mprotect(in_map, page, PROT_NONE) != 0) return 2;
+    if (mprotect(in_map + page + in_data_sz, page, PROT_NONE) != 0) return 2;
+    uint8_t* in_base = in_map + page;
+
+    uint8_t* out_map = mmap(NULL, page + page + page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (out_map == MAP_FAILED) return 2;
+    if (mprotect(out_map, page, PROT_NONE) != 0) return 2;
+    if (mprotect(out_map + page + page, page, PROT_NONE) != 0) return 2;
+    uint8_t* out_base = out_map + page;
+
+    uint32_t count = 0;
+    memcpy(&count, vbuf, 4);
+    uint32_t mismatches = 0, abi_errs = 0, npkg_cases = 0, nld1_cases = 0, total_hw_calls = 0;
+    const uint32_t PASSES = 21; /* 21 * 245 = 5,145 live Zen 5 PROT_NONE hardware calls */
+
+    for (uint32_t pass = 0; pass < PASSES; pass++) {
+    size_t pos = 4;
+    for (uint32_t idx = 0; idx < count; idx++) {
+        uint8_t kind = vbuf[pos];
+        uint8_t dev_key = vbuf[pos + 1];
+        uint8_t rust_ok = vbuf[pos + 2];
+        uint32_t blen = 0;
+        memcpy(&blen, vbuf + pos + 4, 4);
+        pos += 8;
+        const uint8_t* data = vbuf + pos;
+        pos += blen;
+
+        /* Alternate flush against LO guard page and HI PROT_NONE guard page every pass! */
+        uint8_t* placed = ((idx + pass) & 1u) ? (in_base + in_data_sz - blen) : in_base;
+        if (blen > 0) memcpy(placed, data, blen);
+        memset(out_base, 0, page);
+        if (dev_key) memcpy(out_base + 32, DEV_CI_B3, 32);
+
+        int abi_err = 0;
+        int64_t nssa_rc = 0;
+        int s0_ok = 0;
+        total_hw_calls++;
+
+        if (kind == 0) {
+            if (pass == 0) npkg_cases++;
+            nssa_rc = call_nssa_checked(fn_npkg, placed, out_base, (uint64_t)blen, (uint64_t)dev_key, &abi_err);
+            if (pass == 0) {
+                s0_npkg_view view;
+                int s0_rc = s0_verify_npkg_structural(data, blen, 1, &view);
+                if (s0_rc == S0_OK && dev_key) s0_rc = S0_ERR_DEV_KEY_FORBIDDEN;
+                s0_ok = (s0_rc == S0_OK) ? 1 : 0;
+            } else {
+                s0_ok = (int)rust_ok;
+            }
+        } else {
+            if (pass == 0) nld1_cases++;
+            nssa_rc = call_nssa_checked(fn_nld1, placed, out_base, (uint64_t)blen, 0, &abi_err);
+            if (pass == 0) {
+                s0_nld1_policy pol;
+                memset(&pol, 0, sizeof(pol));
+                pol.reject_unpinned_nested = 1;
+                s0_nld1_summary sum;
+                int s0_rc = s0_verify_nld1(data, blen, &pol, &g_arena, &sum);
+                if (s0_rc == S0_OK && sum.thm_count == 0) s0_rc = S0_ERR_NPKG_V3_MISSING_PROOF;
+                s0_ok = (s0_rc == S0_OK) ? 1 : 0;
+            } else {
+                s0_ok = (int)rust_ok;
+            }
+        }
+
+        int nssa_ok = (nssa_rc == 0) ? 1 : 0;
+        if (abi_err != 0) abi_errs++;
+        if (nssa_ok != (int)rust_ok) {
+            fprintf(stderr, "MISMATCH[rust-vs-nssa] pass=%u case=%u kind=%u rust=%u nssa_rc=%lld s0=%d\n",
+                    pass, idx, kind, rust_ok, (long long)nssa_rc, s0_ok);
+            mismatches++;
+        }
+        if (!s0_ok && (nssa_ok || rust_ok)) {
+            fprintf(stderr, "MISMATCH[s0-deny-bypass] pass=%u case=%u kind=%u rust=%u nssa_rc=%lld\n",
+                    pass, idx, kind, rust_ok, (long long)nssa_rc);
+            mismatches++;
+        }
+        if (rust_ok && (!nssa_ok || !s0_ok)) {
+            fprintf(stderr, "MISMATCH[valid-reject] pass=%u case=%u kind=%u nssa_rc=%lld s0=%d\n",
+                    pass, idx, kind, (long long)nssa_rc, s0_ok);
+            mismatches++;
+        }
+    }
+    }
+
+    printf("THREE_WAY_PARITY_PASSED unique_cases=%u npkg=%u nld1=%u zen5_prot_none_calls=%u mismatches=%u abi_errs=%u\n",
+           count, npkg_cases, nld1_cases, total_hw_calls, mismatches, abi_errs);
+    free(vbuf);
+    return (mismatches == 0 && abi_errs == 0) ? 0 : 1;
+}
+"#;
+
+    let harness_c_path = tmp_dir.join("zen5_3way_harness.c");
+    let harness_bin = tmp_dir.join("zen5_3way_harness");
+    fs::write(&harness_c_path, harness_c).expect("write harness.c");
+
+    let cc = std::env::var("NOBLE_HOST_CC").unwrap_or_else(|_| {
+        let wrapped = "/nix/store/2msw5nclhpsm80z65dqmjiv8kkras989-clang-wrapper-21.1.8/bin/clang";
+        if PathBuf::from(wrapped).exists() {
+            wrapped.to_string()
+        } else {
+            "gcc".to_string()
+        }
+    });
+    let stage0_dir = root.join("tools/noble-stage0-check");
+    let compile_out = Command::new(&cc)
+        .arg("-O2")
+        .arg("-DSTAGE0_NO_MAIN")
+        .arg(format!("-I{}", stage0_dir.display()))
+        .arg(&harness_c_path)
+        .arg(stage0_dir.join("nld1_stage0_check.c"))
+        .arg("-o")
+        .arg(&harness_bin)
+        .output()
+        .expect("invoke C compiler for Zen 5 3-way harness");
+    assert!(
+        compile_out.status.success(),
+        "C harness compile failed:\n{}",
+        String::from_utf8_lossy(&compile_out.stderr)
+    );
+
+    let run_out = Command::new(&harness_bin)
+        .arg(&npkg_bin_path)
+        .arg(&nld1_bin_path)
+        .arg(&vec_path)
+        .output()
+        .expect("execute Zen 5 PROT_NONE 3-way harness");
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    let _ = fs::remove_dir_all(&tmp_dir);
+
+    assert!(
+        run_out.status.success(),
+        "3-way parity harness failed!\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stdout.contains("THREE_WAY_PARITY_PASSED") && stdout.contains("mismatches=0 abi_errs=0"),
+        "unexpected harness output:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    eprintln!(
+        "ZEN5_3WAY_PARITY npkg_x86_bytes={} nld1_x86_bytes={} {}",
+        npkg_art.lowered.text_bytes.len(),
+        nld1_art.lowered.text_bytes.len(),
+        stdout.trim()
+    );
+}

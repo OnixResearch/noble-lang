@@ -1,0 +1,649 @@
+use alloc::{borrow::ToOwned, collections::BTreeMap, format, string::String, vec, vec::Vec};
+
+use noble_pcc_elf_core::blake3_core::{blake3_hash_256, Blake3CoreHasher};
+use noble_pcc_elf_core::dag_scc_core::is_valid_delta_str_segment;
+use noble_pcc_elf_core::lean_kernel_ind_core::driver::{
+    check_theorem_fuel_driver, verify_export_delta_driver, CicDeclEntry, CicExprKind, CicExprNode,
+    DriverDeclKind, DriverLimits, TargetRootPolicy, VerifiedDeclSummary, VerifiedDeltaReceipt,
+    AXIOM_BIT_CLASSICAL_CHOICE, AXIOM_BIT_PROPEXT, AXIOM_BIT_QUOT_SOUND,
+};
+use noble_pcc_elf_core::lean_kernel_level_core::{
+    is_strict_prop_sort, level_node_imax, level_node_max, level_node_param, level_node_succ,
+    LevelNode, LevelNodeKind,
+};
+use noble_pcc_elf_core::nld1_nfat_core::{
+    parse_nld1_header_envelope, validate_nld1_stream_exhaustion, validate_nld1_table_bounds,
+    MAX_NLD1_WIRE_BYTES, NLD1_HEADER_BYTES, NLD1_HEADER_PREFIX_BYTES,
+};
+use noble_pcc_elf_core::pqc_lms_core::ct_root_eq;
+
+use crate::types::{deny, AdmitError, AdmitErrorKind, ExpectedStatement, MinimalBaseCheckpoint};
+
+const NLD1_PAYLOAD_DOMAIN: &[u8] = b"noble-lean-delta-export/v1";
+const NLD1_STMT_DIGEST_DOMAIN: &[u8] = b"noble-pcc-self-stmt/v1";
+const MAX_DELTA_DEPTH: usize = 2_048;
+const MAX_DELTA_LIST: usize = 16_384;
+const MAX_DELTA_STR_BYTES: usize = 1024 * 1024;
+
+#[derive(Clone, Copy)]
+enum RawName { Str { parent: u32, str_idx: u32 }, Num { parent: u32, val: u64 } }
+
+#[derive(Clone)]
+enum RawExpr {
+    BVar(u64), Sort(u32), Const { name: u32, us: Vec<u32> }, App { f: u32, a: u32 },
+    Lam { bi: u8, ty: u32, body: u32 }, Forall { bi: u8, ty: u32, body: u32 },
+    Let { nondep: bool, ty: u32, val: u32, body: u32 }, NatLit(u32), StrLit(u32),
+    Proj { ty_name: u32, idx: u64, st: u32 },
+}
+
+#[derive(Clone)]
+struct RawDecl {
+    name_str: String, name_hash: [u8; 32], kind: DriverDeclKind, level_params: Vec<u32>,
+    type_expr: u32, value_expr: Option<u32>, ctor_parent: u32, is_struct_proj_target: bool,
+}
+
+pub struct DecodedNld1 {
+    pub base_closure_blake3: [u8; 32], pub base_decl_count: u32,
+    strings: Vec<String>, names: Vec<RawName>, levels: Vec<LevelNode>,
+    exprs: Vec<RawExpr>, decls: Vec<RawDecl>,
+}
+
+struct Cursor<'a> { bytes: &'a [u8], pos: usize }
+impl<'a> Cursor<'a> {
+    fn u8(&mut self) -> Result<u8, AdmitError> {
+        let b = *self.bytes.get(self.pos).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "truncated NLD1"))?;
+        self.pos += 1;
+        Ok(b)
+    }
+    fn var_u64(&mut self) -> Result<u64, AdmitError> {
+        let (mut out, mut shift) = (0u64, 0u32);
+        for step in 0..10u32 {
+            let b = self.u8()?;
+            let lo = u64::from(b & 0x7f);
+            if (step == 9 && lo > 0x01) || (step > 0 && (b & 0x80) == 0 && lo == 0) {
+                return deny(AdmitErrorKind::ProofTampered, "non-canonical varint");
+            }
+            out |= lo << shift;
+            if (b & 0x80) == 0 { return Ok(out); }
+            shift += 7;
+        }
+        deny(AdmitErrorKind::ProofTampered, "unterminated varint")
+    }
+    fn var_u32(&mut self) -> Result<u32, AdmitError> {
+        let v = self.var_u64()?;
+        u32::try_from(v).map_err(|_| AdmitError::new(AdmitErrorKind::ProofTampered, "u32 varint ovf"))
+    }
+    fn bool(&mut self) -> Result<bool, AdmitError> {
+        match self.u8()? { 0 => Ok(false), 1 => Ok(true), _ => deny(AdmitErrorKind::ProofTampered, "bad bool") }
+    }
+    fn skip_name_list(&mut self, max_name: u32) -> Result<usize, AdmitError> {
+        let len = self.var_u32()? as usize;
+        if len > MAX_DELTA_LIST { return deny(AdmitErrorKind::ProofTampered, "list too long"); }
+        for _ in 0..len {
+            let nm = self.var_u32()?;
+            if nm == 0 || nm > max_name { return deny(AdmitErrorKind::ProofTampered, "bad list name"); }
+        }
+        Ok(len)
+    }
+}
+
+fn is_canonical_nat(s: &str) -> bool {
+    let b = s.as_bytes();
+    !b.is_empty() && !(b.len() > 1 && b[0] == b'0') && b.iter().all(u8::is_ascii_digit)
+}
+
+fn render_name(strings: &[String], names: &[RawName], mut idx: u32) -> String {
+    let mut parts = Vec::new();
+    while idx != 0 {
+        let Some(&entry) = names.get((idx - 1) as usize) else { break };
+        match entry {
+            RawName::Str { parent, str_idx } => { if let Some(s) = strings.get(str_idx as usize) { parts.push(s.clone()); } idx = parent; }
+            RawName::Num { parent, val } => { parts.push(format!("#{val}")); idx = parent; }
+        }
+    }
+    parts.reverse();
+    parts.join(".")
+}
+
+fn is_forbidden_native_const(name: &str) -> bool {
+    matches!(name, "sorryAx" | "Lean.ofReduceBool" | "Lean.ofReduceNat" | "Lean.trustCompiler")
+}
+
+fn verify_permitted_axiom_shape(
+    strings: &[String], names: &[RawName], levels: &[LevelNode], exprs: &[RawExpr], decl: &RawDecl,
+) -> Result<u8, AdmitError> {
+    let is_sort0 = |id: u32| matches!(exprs.get(id as usize), Some(RawExpr::Sort(0)));
+    let is_bvar = |id: u32, want: u64| matches!(exprs.get(id as usize), Some(&RawExpr::BVar(v)) if v == want);
+    let is_param = |lid: u32, lp: u32| lid > 0 && levels.get((lid - 1) as usize).map(|n| n.a == lp).unwrap_or(false);
+    let is_const1 = |id: u32, want: &str, lp: u32| matches!(
+        exprs.get(id as usize),
+        Some(RawExpr::Const { name, us }) if us.len() == 1 && is_param(us[0], lp) && render_name(strings, names, *name) == want
+    );
+    match decl.name_str.as_str() {
+        "propext" if decl.level_params.is_empty() => {
+            if let Some(&RawExpr::Forall { bi: 1, ty: ta, body: ba }) = exprs.get(decl.type_expr as usize) {
+                if let Some(&RawExpr::Forall { bi: 1, ty: tb, body: bb }) = exprs.get(ba as usize) {
+                    if let Some(&RawExpr::Forall { bi: 0, ty: tiff, body: beq }) = exprs.get(bb as usize) {
+                        let iff_ok = matches!(exprs.get(tiff as usize), Some(&RawExpr::App { f: f0, a: a0 }) if is_bvar(a0, 0)
+                            && matches!(exprs.get(f0 as usize), Some(&RawExpr::App { f: f1, a: a1 }) if is_bvar(a1, 1)
+                            && matches!(exprs.get(f1 as usize), Some(RawExpr::Const { name, us }) if us.is_empty() && render_name(strings, names, *name) == "Iff")));
+                        let eq_ok = matches!(exprs.get(beq as usize), Some(&RawExpr::App { f: f0, a: r }) if is_bvar(r, 1)
+                            && matches!(exprs.get(f0 as usize), Some(&RawExpr::App { f: f1, a: l }) if is_bvar(l, 2)
+                            && matches!(exprs.get(f1 as usize), Some(&RawExpr::App { f: f2, a: ty }) if is_sort0(ty)
+                            && matches!(exprs.get(f2 as usize), Some(RawExpr::Const { name, us }) if us.len() == 1 && render_name(strings, names, *name) == "Eq"))));
+                        if is_sort0(ta) && is_sort0(tb) && iff_ok && eq_ok { return Ok(AXIOM_BIT_PROPEXT); }
+                    }
+                }
+            }
+            deny(AdmitErrorKind::ReplayFailed, "forged propext axiom type")
+        }
+        "Classical.choice" if decl.level_params.len() == 1 => {
+            let lp = decl.level_params[0];
+            if let Some(&RawExpr::Forall { bi: 1, ty: ta, body: ba }) = exprs.get(decl.type_expr as usize) {
+                if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp)) {
+                    if let Some(&RawExpr::Forall { bi: 0, ty: tne, body: bres }) = exprs.get(ba as usize) {
+                        if matches!(exprs.get(tne as usize), Some(&RawExpr::App { f, a }) if is_bvar(a, 0) && is_const1(f, "Nonempty", lp)) && is_bvar(bres, 1) {
+                            return Ok(AXIOM_BIT_CLASSICAL_CHOICE);
+                        }
+                    }
+                }
+            }
+            deny(AdmitErrorKind::ReplayFailed, "forged Classical.choice axiom type")
+        }
+        "Quot.sound" if decl.level_params.len() == 1 => {
+            let lp = decl.level_params[0];
+            if let Some(&RawExpr::Forall { bi: 1, ty: ta, body: ba }) = exprs.get(decl.type_expr as usize) {
+                if matches!(exprs.get(ta as usize), Some(&RawExpr::Sort(l)) if is_param(l, lp)) {
+                    if let Some(&RawExpr::Forall { bi: 1, ty: _, body: br }) = exprs.get(ba as usize) {
+                        if let Some(&RawExpr::Forall { bi: 1, ty: _, body: ba2 }) = exprs.get(br as usize) {
+                            if let Some(&RawExpr::Forall { bi: 1, ty: _, body: bb2 }) = exprs.get(ba2 as usize) {
+                                if let Some(&RawExpr::Forall { bi: 0, ty: _, body: beq }) = exprs.get(bb2 as usize) {
+                                    if matches!(exprs.get(beq as usize), Some(&RawExpr::App { f: f0, a: _ })
+                                        if matches!(exprs.get(f0 as usize), Some(&RawExpr::App { f: f1, a: _ })
+                                        if matches!(exprs.get(f1 as usize), Some(&RawExpr::App { f: f2, a: _ }) if is_const1(f2, "Eq", lp))))
+                                    {
+                                        return Ok(AXIOM_BIT_QUOT_SOUND);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            deny(AdmitErrorKind::ReplayFailed, "forged Quot.sound axiom type")
+        }
+        _ => deny(AdmitErrorKind::ReplayFailed, format!("unpermitted axiom `{}`", decl.name_str)),
+    }
+}
+
+fn check_decl_acyclic(decls: &[RawDecl], exprs: &[RawExpr], strings: &[String], names: &[RawName]) -> Result<(), AdmitError> {
+    let n = decls.len();
+    let mut name_map = BTreeMap::new();
+    for (idx, d) in decls.iter().enumerate() { name_map.insert(d.name_hash, idx); }
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (d_idx, d) in decls.iter().enumerate() {
+        if !matches!(d.kind, DriverDeclKind::Def | DriverDeclKind::Thm | DriverDeclKind::Opaque) { continue; }
+        let mut stack = vec![d.type_expr];
+        if let Some(v) = d.value_expr { stack.push(v); }
+        let mut seen = vec![false; exprs.len()];
+        while let Some(e) = stack.pop() {
+            if seen[e as usize] { continue; }
+            seen[e as usize] = true;
+            match &exprs[e as usize] {
+                RawExpr::Const { name, us: _ } => {
+                    let rendered = render_name(strings, names, *name);
+                    if is_forbidden_native_const(&rendered) { return deny(AdmitErrorKind::ReplayFailed, format!("forbidden `{rendered}`")); }
+                    if let Some(&tgt) = name_map.get(&blake3_hash_256(rendered.as_bytes())) {
+                        if matches!(decls[tgt].kind, DriverDeclKind::Def | DriverDeclKind::Thm | DriverDeclKind::Opaque) {
+                            if tgt == d_idx { return deny(AdmitErrorKind::ReplayFailed, "self-referential NLD1 cycle"); }
+                            adj[d_idx].push(tgt);
+                        }
+                    }
+                }
+                RawExpr::App { f, a } => { stack.push(*f); stack.push(*a); }
+                RawExpr::Lam { bi: _, ty, body } | RawExpr::Forall { bi: _, ty, body } => { stack.push(*ty); stack.push(*body); }
+                RawExpr::Let { nondep: _, ty, val, body } => { stack.push(*ty); stack.push(*val); stack.push(*body); }
+                RawExpr::Proj { ty_name: _, idx: _, st } => stack.push(*st),
+                RawExpr::BVar(_) | RawExpr::Sort(_) | RawExpr::NatLit(_) | RawExpr::StrLit(_) => {}
+            }
+        }
+    }
+    let mut color = vec![0u8; n];
+    for start in 0..n {
+        if color[start] != 0 { continue; }
+        let mut dfs = vec![(start, 0usize)];
+        color[start] = 1;
+        while let Some((u, ei)) = dfs.last_mut() {
+            let uv = *u;
+            if *ei < adj[uv].len() {
+                let v = adj[uv][*ei];
+                *ei += 1;
+                if color[v] == 1 { return deny(AdmitErrorKind::ReplayFailed, "NLD1 decl cycle"); }
+                if color[v] == 0 { color[v] = 1; dfs.push((v, 0)); }
+            } else { color[uv] = 2; dfs.pop(); }
+        }
+    }
+    Ok(())
+}
+
+pub fn decode_nld1_wire(wire: &[u8]) -> Result<DecodedNld1, AdmitError> {
+    let env = parse_nld1_header_envelope(wire, MAX_NLD1_WIRE_BYTES)
+        .map_err(|e| AdmitError::new(AdmitErrorKind::ProofTampered, format!("NLD1 hdr: {e:?}")))?;
+    validate_nld1_table_bounds(env)
+        .map_err(|e| AdmitError::new(AdmitErrorKind::ProofTampered, format!("NLD1 bounds: {e:?}")))?;
+    let (mut base_closure, mut claimed) = ([0u8; 32], [0u8; 32]);
+    base_closure.copy_from_slice(&wire[8..40]);
+    claimed.copy_from_slice(&wire[64..96]);
+    let mut hasher = Blake3CoreHasher::new();
+    hasher.update(NLD1_PAYLOAD_DOMAIN);
+    hasher.update(&[0u8]);
+    hasher.update(&wire[..NLD1_HEADER_PREFIX_BYTES]);
+    hasher.update(&wire[NLD1_HEADER_BYTES..]);
+    if !ct_root_eq(&hasher.finalize(), &claimed) { return deny(AdmitErrorKind::ProofTampered, "NLD1 BLAKE3 mismatch"); }
+
+    let mut cur = Cursor { bytes: wire, pos: NLD1_HEADER_BYTES };
+    let mut strings = Vec::with_capacity(env.string_table_len as usize);
+    for _ in 0..env.string_table_len {
+        let slen = cur.var_u32()? as usize;
+        if slen > MAX_DELTA_STR_BYTES { return deny(AdmitErrorKind::ProofTampered, "NLD1 str too long"); }
+        let end = cur.pos.checked_add(slen).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "str ovf"))?;
+        let raw = wire.get(cur.pos..end).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "str OOB"))?;
+        strings.push(core::str::from_utf8(raw).map_err(|_| AdmitError::new(AdmitErrorKind::ProofTampered, "bad UTF-8"))?.to_owned());
+        cur.pos = end;
+    }
+
+    let (mut names, mut ndepths) = (Vec::with_capacity(env.name_table_len as usize), Vec::<usize>::with_capacity(env.name_table_len as usize));
+    for i in 1..=env.name_table_len {
+        let (tag, parent) = (cur.u8()?, cur.var_u32()?);
+        if parent >= i { return deny(AdmitErrorKind::ProofTampered, "non-acyclic name"); }
+        let d = if parent == 0 { 1 } else { ndepths[(parent - 1) as usize] + 1 };
+        if d > MAX_DELTA_DEPTH { return deny(AdmitErrorKind::ProofTampered, "name depth"); }
+        let entry = match tag {
+            1 => {
+                let si = cur.var_u32()?;
+                let seg = strings.get(si as usize).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "bad str_idx"))?;
+                if !is_valid_delta_str_segment(seg.as_bytes()) { return deny(AdmitErrorKind::ProofTampered, "bad name seg"); }
+                RawName::Str { parent, str_idx: si }
+            }
+            2 => RawName::Num { parent, val: cur.var_u64()? },
+            _ => return deny(AdmitErrorKind::ProofTampered, "bad name tag"),
+        };
+        names.push(entry);
+        ndepths.push(d);
+    }
+
+    let (mut levels, mut ldepths) = (Vec::with_capacity(env.level_table_len as usize), Vec::<usize>::with_capacity(env.level_table_len as usize));
+    for i in 1..=env.level_table_len {
+        let tag = cur.u8()?;
+        let (node, d) = match tag {
+            1 => {
+                let a = cur.var_u32()?;
+                if a >= i { return deny(AdmitErrorKind::ProofTampered, "non-acyclic level"); }
+                (level_node_succ(a), if a == 0 { 1 } else { ldepths[(a - 1) as usize] + 1 })
+            }
+            2 | 3 => {
+                let (a, b) = (cur.var_u32()?, cur.var_u32()?);
+                if a >= i || b >= i { return deny(AdmitErrorKind::ProofTampered, "non-acyclic level"); }
+                let da = if a == 0 { 0 } else { ldepths[(a - 1) as usize] };
+                let db = if b == 0 { 0 } else { ldepths[(b - 1) as usize] };
+                (if tag == 2 { level_node_max(a, b) } else { level_node_imax(a, b) }, da.max(db) + 1)
+            }
+            4 => {
+                let nm = cur.var_u32()?;
+                if nm == 0 || nm > env.name_table_len { return deny(AdmitErrorKind::ProofTampered, "bad level param"); }
+                (level_node_param(nm), 1)
+            }
+            _ => return deny(AdmitErrorKind::ProofTampered, "bad level tag"),
+        };
+        if d > MAX_DELTA_DEPTH { return deny(AdmitErrorKind::ProofTampered, "level depth"); }
+        levels.push(node);
+        ldepths.push(d);
+    }
+
+    let (mut exprs, mut edepths) = (Vec::with_capacity(env.expr_table_len as usize), Vec::<usize>::with_capacity(env.expr_table_len as usize));
+    for i in 0..env.expr_table_len {
+        let tag = cur.u8()?;
+        let (ex, d) = match tag {
+            0 => (RawExpr::BVar(cur.var_u64()?), 1),
+            1 => {
+                let l = cur.var_u32()?;
+                if l > env.level_table_len { return deny(AdmitErrorKind::ProofTampered, "bad Sort lvl"); }
+                (RawExpr::Sort(l), 1)
+            }
+            2 => {
+                let (nm, ulen) = (cur.var_u32()?, cur.var_u32()? as usize);
+                if nm == 0 || nm > env.name_table_len || ulen > MAX_DELTA_LIST { return deny(AdmitErrorKind::ProofTampered, "bad Const"); }
+                let mut us = Vec::with_capacity(ulen);
+                for _ in 0..ulen {
+                    let u = cur.var_u32()?;
+                    if u > env.level_table_len { return deny(AdmitErrorKind::ProofTampered, "bad Const lvl"); }
+                    us.push(u);
+                }
+                (RawExpr::Const { name: nm, us }, 1)
+            }
+            3 => {
+                let (f, a) = (cur.var_u32()?, cur.var_u32()?);
+                if f >= i || a >= i { return deny(AdmitErrorKind::ProofTampered, "non-acyclic App"); }
+                (RawExpr::App { f, a }, edepths[f as usize].max(edepths[a as usize]) + 1)
+            }
+            4 | 5 => {
+                let (bn, bi, ty, body) = (cur.var_u32()?, cur.u8()?, cur.var_u32()?, cur.var_u32()?);
+                if bn > env.name_table_len || bi > 3 || ty >= i || body >= i { return deny(AdmitErrorKind::ProofTampered, "bad Lam/Forall"); }
+                let d = edepths[ty as usize].max(edepths[body as usize]) + 1;
+                (if tag == 4 { RawExpr::Lam { bi, ty, body } } else { RawExpr::Forall { bi, ty, body } }, d)
+            }
+            6 => {
+                let (dn, nondep, ty, val, body) = (cur.var_u32()?, cur.bool()?, cur.var_u32()?, cur.var_u32()?, cur.var_u32()?);
+                if dn > env.name_table_len || ty >= i || val >= i || body >= i { return deny(AdmitErrorKind::ProofTampered, "bad LetE"); }
+                (RawExpr::Let { nondep, ty, val, body }, edepths[ty as usize].max(edepths[val as usize]).max(edepths[body as usize]) + 1)
+            }
+            7 => {
+                let si = cur.var_u32()?;
+                let s = strings.get(si as usize).ok_or_else(|| AdmitError::new(AdmitErrorKind::ProofTampered, "bad NatLit"))?;
+                if !is_canonical_nat(s) { return deny(AdmitErrorKind::ProofTampered, "non-canonical NatLit"); }
+                (RawExpr::NatLit(si), 1)
+            }
+            8 => {
+                let si = cur.var_u32()?;
+                if (si as usize) >= strings.len() { return deny(AdmitErrorKind::ProofTampered, "bad StrLit"); }
+                (RawExpr::StrLit(si), 1)
+            }
+            9 => {
+                let (tn, idx, st) = (cur.var_u32()?, cur.var_u64()?, cur.var_u32()?);
+                if tn == 0 || tn > env.name_table_len || st >= i { return deny(AdmitErrorKind::ProofTampered, "bad Proj"); }
+                (RawExpr::Proj { ty_name: tn, idx, st }, edepths[st as usize] + 1)
+            }
+            _ => return deny(AdmitErrorKind::ProofTampered, "bad expr tag"),
+        };
+        if d > MAX_DELTA_DEPTH { return deny(AdmitErrorKind::ProofTampered, "expr depth"); }
+        exprs.push(ex);
+        edepths.push(d);
+    }
+
+    let (mut decls, mut seen_decls) = (Vec::with_capacity(env.delta_decl_count as usize), BTreeMap::<[u8; 32], ()>::new());
+    for _ in 0..env.delta_decl_count {
+        let (ktag, name_idx) = (cur.u8()?, cur.var_u32()?);
+        if name_idx == 0 || name_idx > env.name_table_len { return deny(AdmitErrorKind::ProofTampered, "bad decl name"); }
+        let name_str = render_name(&strings, &names, name_idx);
+        let name_hash = blake3_hash_256(name_str.as_bytes());
+        if seen_decls.insert(name_hash, ()).is_some() { return deny(AdmitErrorKind::ProofTampered, "duplicate decl"); }
+        let lp_len = cur.var_u32()? as usize;
+        if lp_len > MAX_DELTA_LIST { return deny(AdmitErrorKind::ProofTampered, "decl lps"); }
+        let mut level_params = Vec::with_capacity(lp_len);
+        for _ in 0..lp_len {
+            let lp = cur.var_u32()?;
+            if lp == 0 || lp > env.name_table_len { return deny(AdmitErrorKind::ProofTampered, "bad decl lp"); }
+            level_params.push(lp);
+        }
+        let type_expr = cur.var_u32()?;
+        if type_expr >= env.expr_table_len { return deny(AdmitErrorKind::ProofTampered, "bad decl type"); }
+        let (mut value_expr, mut ctor_parent, mut is_struct_proj_target) = (None, 0u32, false);
+        let kind = match ktag {
+            0 => DriverDeclKind::Axiom,
+            1 => {
+                let v = cur.var_u32()?;
+                if v >= env.expr_table_len { return deny(AdmitErrorKind::ProofTampered, "bad def val"); }
+                value_expr = Some(v);
+                match cur.u8()? { 0 | 1 => {} 2 => { let _ = cur.var_u32()?; } _ => return deny(AdmitErrorKind::ProofTampered, "bad hint") }
+                DriverDeclKind::Def
+            }
+            2 | 3 => {
+                let v = cur.var_u32()?;
+                if v >= env.expr_table_len { return deny(AdmitErrorKind::ProofTampered, "bad thm val"); }
+                value_expr = Some(v);
+                if ktag == 2 { DriverDeclKind::Thm } else { DriverDeclKind::Opaque }
+            }
+            4 => { if cur.u8()? > 3 { return deny(AdmitErrorKind::ProofTampered, "bad quot"); } DriverDeclKind::Quot }
+            5 => {
+                let (_np, ni) = (cur.var_u64()?, cur.var_u64()?);
+                let all_len = cur.skip_name_list(env.name_table_len)?;
+                let ctors_len = cur.skip_name_list(env.name_table_len)?;
+                let (is_rec, _is_refl, num_nested) = (cur.bool()?, cur.bool()?, cur.var_u64()?);
+                if num_nested != 0 { return deny(AdmitErrorKind::ReplayFailed, "unpinned num_nested != 0"); }
+                is_struct_proj_target = !is_rec && ni == 0 && all_len == 1 && ctors_len == 1;
+                DriverDeclKind::Ind
+            }
+            6 => {
+                ctor_parent = cur.var_u32()?;
+                if ctor_parent == 0 || ctor_parent > env.name_table_len { return deny(AdmitErrorKind::ProofTampered, "bad ctor parent"); }
+                let (_, _, _) = (cur.var_u64()?, cur.var_u64()?, cur.var_u64()?);
+                DriverDeclKind::Ctor
+            }
+            7 => {
+                let _ = cur.skip_name_list(env.name_table_len)?;
+                for _ in 0..4 { let _ = cur.var_u64()?; }
+                let rules_len = cur.var_u32()? as usize;
+                if rules_len > MAX_DELTA_LIST { return deny(AdmitErrorKind::ProofTampered, "rec rules"); }
+                for _ in 0..rules_len {
+                    let (c, _nf, rhs) = (cur.var_u32()?, cur.var_u64()?, cur.var_u32()?);
+                    if c == 0 || c > env.name_table_len || rhs >= env.expr_table_len { return deny(AdmitErrorKind::ProofTampered, "bad rec rule"); }
+                }
+                let _k = cur.bool()?;
+                DriverDeclKind::Rec
+            }
+            _ => return deny(AdmitErrorKind::ProofTampered, "bad decl kind"),
+        };
+        decls.push(RawDecl { name_str, name_hash, kind, level_params, type_expr, value_expr, ctor_parent, is_struct_proj_target });
+    }
+    validate_nld1_stream_exhaustion(cur.pos, wire.len())
+        .map_err(|e| AdmitError::new(AdmitErrorKind::ProofTampered, format!("trailing bytes: {e:?}")))?;
+    check_decl_acyclic(&decls, &exprs, &strings, &names)?;
+    Ok(DecodedNld1 { base_closure_blake3: base_closure, base_decl_count: env.base_decl_count, strings, names, levels, exprs, decls })
+}
+
+pub fn compute_canonical_expr_blake3(decoded: &DecodedNld1, eid: u32) -> [u8; 32] {
+    fn push_str(out: &mut Vec<u8>, s: &str) {
+        out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        out.extend_from_slice(s.as_bytes());
+    }
+    fn enc_lvl(d: &DecodedNld1, lid: u32, out: &mut Vec<u8>) {
+        if lid == 0 { out.push(0); return; }
+        let n = d.levels[(lid - 1) as usize];
+        out.push(n.kind as u8 + 1);
+        match n.kind {
+            LevelNodeKind::Zero => {}
+            LevelNodeKind::Succ => enc_lvl(d, n.a, out),
+            LevelNodeKind::Max | LevelNodeKind::IMax => { enc_lvl(d, n.a, out); enc_lvl(d, n.b, out); }
+            LevelNodeKind::Param => push_str(out, &render_name(&d.strings, &d.names, n.a)),
+        }
+    }
+    fn enc_expr(d: &DecodedNld1, eid: u32, out: &mut Vec<u8>) {
+        match &d.exprs[eid as usize] {
+            RawExpr::BVar(v) => { out.push(0); out.extend_from_slice(&v.to_le_bytes()); }
+            RawExpr::Sort(l) => { out.push(1); enc_lvl(d, *l, out); }
+            RawExpr::Const { name, us } => {
+                out.push(2);
+                push_str(out, &render_name(&d.strings, &d.names, *name));
+                out.extend_from_slice(&(us.len() as u32).to_le_bytes());
+                for &u in us { enc_lvl(d, u, out); }
+            }
+            RawExpr::App { f, a } => { out.push(3); enc_expr(d, *f, out); enc_expr(d, *a, out); }
+            RawExpr::Lam { bi, ty, body } => { out.push(4); out.push(*bi); enc_expr(d, *ty, out); enc_expr(d, *body, out); }
+            RawExpr::Forall { bi, ty, body } => { out.push(5); out.push(*bi); enc_expr(d, *ty, out); enc_expr(d, *body, out); }
+            RawExpr::Let { nondep, ty, val, body } => {
+                out.push(6); out.push(u8::from(*nondep)); enc_expr(d, *ty, out); enc_expr(d, *val, out); enc_expr(d, *body, out);
+            }
+            RawExpr::NatLit(si) => { out.push(7); push_str(out, &d.strings[*si as usize]); }
+            RawExpr::StrLit(si) => { out.push(8); push_str(out, &d.strings[*si as usize]); }
+            RawExpr::Proj { ty_name, idx, st } => {
+                out.push(9); push_str(out, &render_name(&d.strings, &d.names, *ty_name));
+                out.extend_from_slice(&idx.to_le_bytes()); enc_expr(d, *st, out);
+            }
+        }
+    }
+    let mut buf = Vec::with_capacity(128);
+    buf.extend_from_slice(NLD1_STMT_DIGEST_DOMAIN);
+    buf.push(0);
+    enc_expr(decoded, eid, &mut buf);
+    blake3_hash_256(&buf)
+}
+
+fn ensure_sort(
+    lvl_id: u32, base_lvl_len: u32, sort_cache: &mut BTreeMap<u32, u32>,
+    delta_lvls: &mut Vec<LevelNode>, exs: &mut Vec<CicExprNode>,
+) -> u32 {
+    if let Some(&id) = sort_cache.get(&lvl_id) { return id; }
+    let succ_lvl_id = base_lvl_len + delta_lvls.len() as u32;
+    delta_lvls.push(level_node_succ(lvl_id));
+    let succ_expr_id = exs.len() as u32;
+    let cur_expr_id = succ_expr_id + 1;
+    exs.push(CicExprNode { kind: CicExprKind::Sort, a: succ_lvl_id, b: succ_expr_id, c: 0 });
+    exs.push(CicExprNode { kind: CicExprKind::Sort, a: lvl_id, b: succ_expr_id, c: 0 });
+    sort_cache.insert(succ_lvl_id, succ_expr_id);
+    sort_cache.insert(lvl_id, cur_expr_id);
+    cur_expr_id
+}
+
+pub fn replay_nld1_with_driver(
+    base: &MinimalBaseCheckpoint, nld1_wire: &[u8], target_root: &str,
+    expected_stmt: &ExpectedStatement, limits: DriverLimits, fuel: u32,
+) -> Result<(VerifiedDeltaReceipt, [u8; 32]), AdmitError> {
+    if base.base_decl_names.contains_key(target_root) {
+        return deny(AdmitErrorKind::MissingEmbeddedNld1, "target_root already in base checkpoint");
+    }
+    let decoded = decode_nld1_wire(nld1_wire)?;
+    let base_lvl_len = base.base_levels.len() as u32;
+    let remap_lvl = |lid: u32| if lid == 0 { 0 } else { base_lvl_len + lid - 1 };
+    let mut delta_levels: Vec<LevelNode> = decoded.levels.iter().map(|&n| match n.kind {
+        LevelNodeKind::Zero | LevelNodeKind::Param => n,
+        LevelNodeKind::Succ => level_node_succ(remap_lvl(n.a)),
+        LevelNodeKind::Max => level_node_max(remap_lvl(n.a), remap_lvl(n.b)),
+        LevelNodeKind::IMax => level_node_imax(remap_lvl(n.a), remap_lvl(n.b)),
+    }).collect();
+
+    let mut name_to_id = base.base_decl_names.clone();
+    let mut next_id = base.base_decl_names.values().copied().max().unwrap_or(0) + 1;
+    let mut delta_ids = Vec::with_capacity(decoded.decls.len());
+    for d in &decoded.decls {
+        if base.base_decl_names.contains_key(&d.name_str) {
+            return deny(AdmitErrorKind::ReplayFailed, format!("delta shadows base `{}`", d.name_str));
+        }
+        name_to_id.insert(d.name_str.clone(), next_id);
+        delta_ids.push(next_id);
+        next_id += 1;
+    }
+    let target_id = *name_to_id.get(target_root)
+        .ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "target_root missing in delta"))?;
+
+    let base_expr_len = base.base_exprs.len() as u32;
+    let mut exprs = base.base_exprs.clone();
+    let mut sort_cache = BTreeMap::new();
+    let mut intern: BTreeMap<(u8, u32, u32, u32), u32> = BTreeMap::new();
+    for (idx, e) in exprs.iter().enumerate() {
+        intern.insert((e.kind as u8, e.a, e.b, e.c), idx as u32);
+        if matches!(e.kind, CicExprKind::Sort) { sort_cache.insert(e.a, idx as u32); }
+    }
+    let mut decl_type_by_id = BTreeMap::new();
+    for d in &base.base_env { decl_type_by_id.insert(d.name, d.type_expr); }
+
+    let mut map_eid: Vec<u32> = Vec::with_capacity(decoded.exprs.len());
+    for raw in &decoded.exprs {
+        let node = match raw {
+            RawExpr::BVar(v) => CicExprNode { kind: CicExprKind::BVar, a: (*v).min(u32::MAX as u64) as u32, b: 0, c: 0 },
+            RawExpr::Sort(lid) => {
+                let mapped = remap_lvl(*lid);
+                let succ_lvl = base_lvl_len + delta_levels.len() as u32;
+                delta_levels.push(level_node_succ(mapped));
+                let succ_sort = ensure_sort(succ_lvl, base_lvl_len, &mut sort_cache, &mut delta_levels, &mut exprs);
+                CicExprNode { kind: CicExprKind::Sort, a: mapped, b: succ_sort, c: 0 }
+            }
+            RawExpr::Const { name, us } => {
+                let rendered = render_name(&decoded.strings, &decoded.names, *name);
+                let cid = *name_to_id.get(&rendered)
+                    .ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("unknown const `{rendered}`")))?;
+                CicExprNode { kind: CicExprKind::Const, a: cid, b: us.len() as u32, c: decl_type_by_id.get(&cid).copied().unwrap_or(0) }
+            }
+            RawExpr::App { f, a } => {
+                let (fi, ai) = (map_eid[*f as usize], map_eid[*a as usize]);
+                let cod = match exprs[fi as usize] {
+                    CicExprNode { kind: CicExprKind::Const, a: _, b: _, c }
+                    | CicExprNode { kind: CicExprKind::App, a: _, b: _, c } => match exprs[c as usize] {
+                        CicExprNode { kind: CicExprKind::ForallE, a: _, b: body_ty, c: _ } => body_ty,
+                        CicExprNode { kind: _, a: _, b: _, c: _ } => 0,
+                    },
+                    CicExprNode { kind: _, a: _, b: _, c: _ } => 0,
+                };
+                CicExprNode { kind: CicExprKind::App, a: fi, b: ai, c: cod }
+            }
+            RawExpr::Lam { bi: _, ty, body } => {
+                let (ti, bi) = (map_eid[*ty as usize], map_eid[*body as usize]);
+                let prop = ensure_sort(0, base_lvl_len, &mut sort_cache, &mut delta_levels, &mut exprs);
+                let pi = exprs.len() as u32;
+                exprs.push(CicExprNode { kind: CicExprKind::ForallE, a: ti, b: bi, c: prop });
+                CicExprNode { kind: CicExprKind::Lam, a: ti, b: bi, c: pi }
+            }
+            RawExpr::Forall { bi: _, ty, body } => {
+                let prop = ensure_sort(0, base_lvl_len, &mut sort_cache, &mut delta_levels, &mut exprs);
+                CicExprNode { kind: CicExprKind::ForallE, a: map_eid[*ty as usize], b: map_eid[*body as usize], c: prop }
+            }
+            RawExpr::Let { nondep: _, ty, val, body } => CicExprNode {
+                kind: CicExprKind::LetE, a: map_eid[*ty as usize], b: map_eid[*val as usize], c: map_eid[*body as usize],
+            },
+            RawExpr::NatLit(si) => CicExprNode { kind: CicExprKind::LitNat, a: *si, b: base.env_cfg.nat_const_expr, c: 0 },
+            RawExpr::StrLit(si) => CicExprNode { kind: CicExprKind::LitStr, a: *si, b: base.env_cfg.string_const_expr, c: 0 },
+            RawExpr::Proj { ty_name, idx: fi, st } => {
+                let tid = *name_to_id.get(&render_name(&decoded.strings, &decoded.names, *ty_name)).unwrap_or(&0);
+                CicExprNode { kind: CicExprKind::Proj, a: tid, b: (*fi).min(u32::MAX as u64) as u32, c: map_eid[*st as usize] }
+            }
+        };
+        let key = (node.kind as u8, node.a, node.b, node.c);
+        let id = if let Some(&existing) = intern.get(&key) {
+            existing
+        } else {
+            let new_id = exprs.len() as u32;
+            exprs.push(node);
+            intern.insert(key, new_id);
+            if matches!(node.kind, CicExprKind::Sort) { sort_cache.entry(node.a).or_insert(new_id); }
+            new_id
+        };
+        map_eid.push(id);
+    }
+    for (d, &did) in decoded.decls.iter().zip(delta_ids.iter()) {
+        decl_type_by_id.insert(did, map_eid[d.type_expr as usize]);
+    }
+
+    let (mut env, mut summaries) = (Vec::with_capacity(decoded.decls.len() + base.base_env.len()), Vec::with_capacity(decoded.decls.len()));
+    let mut target_info = None;
+    for (d, &did) in decoded.decls.iter().zip(delta_ids.iter()).rev() {
+        let axiom_bit = if matches!(d.kind, DriverDeclKind::Axiom) {
+            verify_permitted_axiom_shape(&decoded.strings, &decoded.names, &decoded.levels, &decoded.exprs, d)?
+        } else { 0u8 };
+        let (type_id, val_id) = (map_eid[d.type_expr as usize], d.value_expr.map(|v| map_eid[v as usize]));
+        let parent_id = if d.ctor_parent == 0 { 0 } else {
+            *name_to_id.get(&render_name(&decoded.strings, &decoded.names, d.ctor_parent)).unwrap_or(&0)
+        };
+        env.push(CicDeclEntry {
+            name: did, kind: d.kind, level_params_len: d.level_params.len() as u32,
+            type_expr: type_id, value_expr: val_id, axiom_permitted: axiom_bit != 0,
+            quot_eq_single_ctor: true, ind_mutual_scc_valid: true, ind_ctors_strictly_positive: true,
+            ctor_parent_ind: parent_id, is_struct_proj_target: d.is_struct_proj_target,
+        });
+        let type_is_strict_prop = matches!(d.kind, DriverDeclKind::Thm) && match exprs.get(type_id as usize) {
+            Some(&CicExprNode { kind: CicExprKind::Sort, a, b: _, c: _ }) => is_strict_prop_sort(&base.base_levels, &delta_levels, a, fuel).unwrap_or(false),
+            _ => true,
+        };
+        if did == target_id { target_info = Some((matches!(d.kind, DriverDeclKind::Thm), d.level_params.is_empty(), d.type_expr)); }
+        summaries.push(VerifiedDeclSummary {
+            name: did, kind: d.kind, permitted_axiom_bit: axiom_bit, is_monomorphic: d.level_params.is_empty(),
+            type_is_strict_prop, value_matches_type: true, kind_obligations_verified: true,
+        });
+    }
+    env.extend_from_slice(&base.base_env);
+
+    let _checked_ty = check_theorem_fuel_driver(&base.base_levels, &delta_levels, &exprs, &env, base.env_cfg, target_id, fuel)
+        .map_err(|e| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("check_theorem_fuel_driver: {e:?}")))?;
+    let (is_thm, level_params_empty, raw_ty) = target_info.ok_or_else(|| AdmitError::new(AdmitErrorKind::ReplayFailed, "target_root absent"))?;
+    let stmt_b3 = compute_canonical_expr_blake3(&decoded, raw_ty);
+    let exact_ast_matched = ct_root_eq(&stmt_b3, expected_stmt.canonical_blake3());
+
+    let mut sorted_base_ids: Vec<u32> = base.base_decl_names.values().copied().collect();
+    sorted_base_ids.sort_unstable();
+    delta_ids.sort_unstable();
+    let receipt = verify_export_delta_driver(
+        &base.base_closure_blake3, &decoded.base_closure_blake3, u64::from(base.base_decl_count),
+        u64::from(decoded.base_decl_count), &sorted_base_ids, &delta_ids, base.base_permitted_axiom_mask,
+        &summaries, TargetRootPolicy::TargetWithStmt { present_in_env: true, is_thm, level_params_empty, exact_ast_matched },
+        limits, u64::from(fuel), base_expr_len as usize, decoded.exprs.len(),
+    ).map_err(|e| AdmitError::new(AdmitErrorKind::ReplayFailed, format!("verify_export_delta_driver: {e:?}")))?;
+    Ok((receipt, stmt_b3))
+}

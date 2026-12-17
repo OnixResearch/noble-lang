@@ -1,0 +1,33 @@
+[workspace]
+
+[workspace.metadata.octet]
+default_scope = ["-p", "noble-pcc-self"]
+cargo_check_args = ["--lib"]
+
+[package]
+name = "noble-pcc-self"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Minimal zero-glue #![no_std] .npkg v3 admitter facade backed exclusively by Verus-verified noble-pcc-elf-core plus self-hosted .nssa admitter kernels."
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lib]
+name = "noble_pcc_self"
+path = "src/lib.rs"
+
+[dependencies]
+noble-pcc-elf-core = { path = "../../crates/noble-pcc-elf-core" }
+
+[dev-dependencies]
+noble-lower = { path = "../../crates/noble-lower" }
+
+[profile.dev]
+panic = "unwind"
+overflow-checks = true
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true
