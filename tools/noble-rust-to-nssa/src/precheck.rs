@@ -801,6 +801,22 @@ impl<'a> Interp<'a> {
                     ty: res_ty,
                 })
             }
+            BinOp::Rotl32 => Ok(Val {
+                bits: u64::from((l.bits as u32).rotate_left((r.bits & 31) as u32)),
+                ty: RustType::U32,
+            }),
+            BinOp::Rotr32 => Ok(Val {
+                bits: u64::from((l.bits as u32).rotate_right((r.bits & 31) as u32)),
+                ty: RustType::U32,
+            }),
+            BinOp::Rotl64 => Ok(Val {
+                bits: l.bits.rotate_left((r.bits & 63) as u32),
+                ty: RustType::U64,
+            }),
+            BinOp::Rotr64 => Ok(Val {
+                bits: l.bits.rotate_right((r.bits & 63) as u32),
+                ty: RustType::U64,
+            }),
             BinOp::Eq => Ok(Val {
                 bits: u64::from(l.bits == r.bits),
                 ty: RustType::Bool,
@@ -896,6 +912,10 @@ impl<'a> Interp<'a> {
                     UnaryOp::Not => Ok(Val {
                         bits: u64::from(v.bits == 0),
                         ty: RustType::Bool,
+                    }),
+                    UnaryOp::BitNot => Ok(Val {
+                        bits: !v.bits,
+                        ty: RustType::U64,
                     }),
                 }
             }

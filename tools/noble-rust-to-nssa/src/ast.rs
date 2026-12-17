@@ -178,6 +178,7 @@ pub struct CtPolicyAnnotation {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ContractAnnotations {
     pub pre: Vec<RustPreDirective>,
+    pub requires: Vec<ContractClause>,
     pub post: Vec<ContractClause>,
     pub inv: Vec<ContractClause>,
     pub ct: Option<CtPolicyAnnotation>,
@@ -185,8 +186,14 @@ pub struct ContractAnnotations {
 
 impl ContractAnnotations {
     pub fn is_empty(&self) -> bool {
-        let Self { pre, post, inv, ct } = self;
-        pre.is_empty() && post.is_empty() && inv.is_empty() && ct.is_none()
+        let Self {
+            pre,
+            requires,
+            post,
+            inv,
+            ct,
+        } = self;
+        pre.is_empty() && requires.is_empty() && post.is_empty() && inv.is_empty() && ct.is_none()
     }
 }
 
@@ -241,6 +248,10 @@ pub enum BinOp {
     BitXor,
     Shl,
     Shr,
+    Rotl32,
+    Rotr32,
+    Rotl64,
+    Rotr64,
     Eq,
     Ne,
     Lt,
@@ -255,6 +266,7 @@ pub enum BinOp {
 pub enum UnaryOp {
     Neg,
     Not,
+    BitNot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

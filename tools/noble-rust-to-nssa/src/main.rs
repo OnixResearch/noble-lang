@@ -162,13 +162,38 @@ fn cmd_transpile(src_path: &Path, out_path: Option<&Path>) -> Result<(), String>
     Ok(())
 }
 
+fn cmd_lift(src_path: &Path, out_path: Option<&Path>) -> Result<(), String> {
+    let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+    let (out, lang) = noble_rust_to_nssa::lift_source_to_nssa(&src)
+        .map_err(|e| format!("lift failed: {e}"))?;
+    if let Some(p) = out_path {
+        write_file_checked(p, &out.nssa_source)?;
+    } else {
+        print!("{}", out.nssa_source);
+    }
+    eprintln!(
+        "[noble-rust-to-nssa LIFT OK] lang={lang} fn={} arity={} slots={} frame={}B requires={} ensures={} inv={} ssa_blake3={}",
+        out.fn_name,
+        out.arity,
+        out.num_slots,
+        out.frame_bytes,
+        out.contracts.requires.len(),
+        out.contracts.post.len(),
+        out.contracts.inv.len(),
+        out.ssa_blake3
+    );
+    Ok(())
+}
+
 fn cmd_check(src_path: &Path) -> Result<(), String> {
     let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
-    let out = transpile_rust_to_nssa(&src).map_err(|e| format!("check failed: {e}"))?;
+    let (out, lang) = noble_rust_to_nssa::lift_source_to_nssa(&src)
+        .map_err(|e| format!("check failed: {e}"))?;
     println!(
-        "[noble-rust-to-nssa CHECK OK] fn={} pre={} post={} inv={} ct={} vectors={} ssa_blake3={} (trust_role=untrusted_authoring_preflight, execution_admitted=false)",
+        "[noble-rust-to-nssa CHECK OK] lang={lang} fn={} pre={} requires={} post={} inv={} ct={} vectors={} ssa_blake3={} (trust_role=untrusted_authoring_preflight, execution_admitted=false)",
         out.fn_name,
         out.contracts.pre.len(),
+        out.contracts.requires.len(),
         out.contracts.post.len(),
         out.contracts.inv.len(),
         out.contracts.ct.is_some(),
@@ -199,15 +224,22 @@ fn main() {
             };
             cmd_transpile(Path::new(src), args.get(3).map(Path::new))
         }
+        Some("lift") => {
+            let Some(src) = args.get(2) else {
+                eprintln!("usage: noble-rust-to-nssa lift <in.rs|in.c> [out.nssa]");
+                process::exit(2);
+            };
+            cmd_lift(Path::new(src), args.get(3).map(Path::new))
+        }
         Some("check") => {
             let Some(src) = args.get(2) else {
-                eprintln!("usage: noble-rust-to-nssa check <in.rs>");
+                eprintln!("usage: noble-rust-to-nssa check <in.rs|in.c>");
                 process::exit(2);
             };
             cmd_check(Path::new(src))
         }
         _ => {
-            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa] | check <in.rs>>");
+            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa] | lift <in.rs|in.c> [out.nssa] | check <in.rs|in.c>>");
             process::exit(2);
         }
     };

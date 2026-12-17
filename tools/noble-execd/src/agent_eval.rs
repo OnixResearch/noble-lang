@@ -1,0 +1,1763 @@
+#![forbid(unsafe_code)]
+//! Sub-2 ms Proof-Carrying AI `eval()` Runtime (`agent_eval`).
+//!
+//! Enforces unconditional `#![no_std]` `NoStdLeanKernel` CIC replay + consumer-owned
+//! statement binding (`expected_statements`) + SP 800-208 LMS/HSS dev-key firewall +
+//! ELF64 W^X and zero unverified RX gap invariants + hard capability grants BEFORE
+//! any payload admission or execution.
+//!
+//! Security & Structural Invariants:
+//! - `#![forbid(unsafe_code)]`, ZERO `#[allow(...)]`, ZERO `..` struct wildcards in
+//!   digest, binding, cache-key, or admission functions.
+//! - `VerifiedEvalHandle` has strictly private fields, ZERO `Deserialize`, ZERO `Default`,
+//!   and is minted SOLELY after full `.npkg` v3 verification + statement-bound CIC replay.
+//! - Content-addressed handle cache is keyed strictly by `(npkg_blake3, stmt_blake3)` with
+//!   a hard bounded LRU capacity (`1..=MAX_EVAL_CACHE_CAPACITY`, zero unbounded growth),
+//!   and warm hits STILL enforce non-widening capability grants (`allowed_isa`, input/output/step
+//!   caps, dev-key policy) on every invocation.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::Instant;
+
+use noble_pcc_core::elf64_loader::{
+    parse_elf64_header_for_isa, read_u32_le, TargetIsa, ELF64_PHENTSIZE, ELF_MAGIC, PF_W, PF_X,
+    PT_LOAD,
+};
+use noble_verify_core::lean_kernel_nostd::{BaseEnvCheckpoint, KernelCheckLimits};
+use noble_verify_core::npkg_core::NpkgCoreIsaProfile;
+use noble_verify_core::npkg_v3_core::{
+    is_dev_ci_hss_pubkey, is_dev_ci_lms_pubkey, reject_legacy_v1_v2_container,
+    verify_npkg_v3_and_admit, NpkgV3Auth, NpkgV3ErrorKind, NpkgV3ReplayPolicy,
+    ReleaseKeyCustodyProfile,
+};
+use noble_verify_core::option_b_dag::OptionBNoStdExprAst;
+
+pub const AGENT_EVAL_STMT_PIN_DOMAIN: &str = "noble-agent-eval-stmt-pin/v1";
+pub const DEFAULT_EVAL_CACHE_CAPACITY: usize = 64;
+pub const MAX_EVAL_CACHE_CAPACITY: usize = 4_096;
+pub const MAX_EVAL_INPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_EVAL_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_KERNEL_MIN_STEPS: u64 = 1_024;
+
+pub const E_EVAL_INVALID_CONFIG: &str = "E_EVAL_INVALID_CONFIG";
+pub const E_EVAL_DEV_KEY_FORBIDDEN: &str = "E_EVAL_DEV_KEY_FORBIDDEN";
+pub const E_EVAL_UNBOUND_STATEMENT: &str = "E_EVAL_UNBOUND_STATEMENT";
+pub const E_EVAL_WX_VIOLATION: &str = "E_EVAL_WX_VIOLATION";
+pub const E_EVAL_UNVERIFIED_RX_GAP: &str = "E_EVAL_UNVERIFIED_RX_GAP";
+pub const E_EVAL_CAP_INPUT_EXCEEDED: &str = "E_EVAL_CAP_INPUT_EXCEEDED";
+pub const E_EVAL_CAP_OUTPUT_EXCEEDED: &str = "E_EVAL_CAP_OUTPUT_EXCEEDED";
+pub const E_EVAL_CAP_STEPS_EXCEEDED: &str = "E_EVAL_CAP_STEPS_EXCEEDED";
+pub const E_EVAL_ISA_FORBIDDEN: &str = "E_EVAL_ISA_FORBIDDEN";
+pub const E_EVAL_PAYLOAD_TAMPERED: &str = "E_EVAL_PAYLOAD_TAMPERED";
+pub const E_EVAL_LEGACY_UNREPLAYED: &str = "E_EVAL_LEGACY_UNREPLAYED";
+pub const E_EVAL_SYMBOL_NOT_FOUND: &str = "E_EVAL_SYMBOL_NOT_FOUND";
+pub const E_EVAL_REPLAY_FAILED: &str = "E_EVAL_REPLAY_FAILED";
+pub const E_EVAL_LMS_INVALID: &str = "E_EVAL_LMS_INVALID";
+
+/// Hard capability grant governing AI `eval()` admission and execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalCapGrant {
+    pub max_input_bytes: usize,
+    pub max_output_bytes: usize,
+    pub max_steps: u64,
+    pub allowed_isa: Vec<NpkgCoreIsaProfile>,
+    pub reject_dev_keys: bool,
+}
+
+impl EvalCapGrant {
+    /// Strict production capability grant (`reject_dev_keys: true`).
+    pub fn strict(
+        max_input_bytes: usize,
+        max_output_bytes: usize,
+        max_steps: u64,
+        allowed_isa: Vec<NpkgCoreIsaProfile>,
+    ) -> Self {
+        Self {
+            max_input_bytes,
+            max_output_bytes,
+            max_steps,
+            allowed_isa,
+            reject_dev_keys: true,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), crate::error::Failure> {
+        let Self {
+            max_input_bytes,
+            max_output_bytes,
+            max_steps,
+            allowed_isa,
+            reject_dev_keys: _,
+        } = self;
+        if *max_input_bytes > MAX_EVAL_INPUT_BYTES {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!("max_input_bytes {max_input_bytes} exceeds hard limit {MAX_EVAL_INPUT_BYTES}"),
+            ));
+        }
+        if *max_output_bytes > MAX_EVAL_OUTPUT_BYTES {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!("max_output_bytes {max_output_bytes} exceeds hard limit {MAX_EVAL_OUTPUT_BYTES}"),
+            ));
+        }
+        if *max_steps == 0 {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                "max_steps must be > 0",
+            ));
+        }
+        if allowed_isa.is_empty() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                "allowed_isa must contain at least one ISA profile",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn allows_isa(&self, isa: NpkgCoreIsaProfile) -> bool {
+        self.allowed_isa.iter().any(|&allowed| allowed == isa)
+    }
+
+    pub fn custody_profile(&self) -> ReleaseKeyCustodyProfile {
+        if self.reject_dev_keys {
+            ReleaseKeyCustodyProfile::ProductionRelease
+        } else {
+            ReleaseKeyCustodyProfile::DevTestOnly
+        }
+    }
+}
+
+/// Content-addressed bounded cache key binding BOTH exact `.npkg` v3 bytes AND
+/// consumer-owned statement pins + base environment closure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct EvalCacheKey {
+    npkg_blake3: [u8; 32],
+    stmt_blake3: [u8; 32],
+}
+
+impl EvalCacheKey {
+    pub const fn new(npkg_blake3: [u8; 32], stmt_blake3: [u8; 32]) -> Self {
+        Self {
+            npkg_blake3,
+            stmt_blake3,
+        }
+    }
+
+    pub const fn npkg_blake3(&self) -> &[u8; 32] {
+        &self.npkg_blake3
+    }
+
+    pub const fn stmt_blake3(&self) -> &[u8; 32] {
+        &self.stmt_blake3
+    }
+}
+
+/// Verified exported symbol descriptor inside a sealed [`VerifiedEvalHandle`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedEvalSymbol {
+    name: String,
+    isa: NpkgCoreIsaProfile,
+    exec_offset: u32,
+    size_bytes: u32,
+    stack_bound_bytes: u32,
+    spec_id: [u8; 32],
+    artifact_blake3: [u8; 32],
+    nld1_blake3: [u8; 32],
+    target_root: String,
+}
+
+impl VerifiedEvalSymbol {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub const fn isa(&self) -> NpkgCoreIsaProfile {
+        self.isa
+    }
+    pub const fn exec_offset(&self) -> u32 {
+        self.exec_offset
+    }
+    pub const fn size_bytes(&self) -> u32 {
+        self.size_bytes
+    }
+    pub const fn stack_bound_bytes(&self) -> u32 {
+        self.stack_bound_bytes
+    }
+    pub const fn spec_id(&self) -> &[u8; 32] {
+        &self.spec_id
+    }
+    pub const fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+    pub const fn nld1_blake3(&self) -> &[u8; 32] {
+        &self.nld1_blake3
+    }
+    pub fn target_root(&self) -> &str {
+        &self.target_root
+    }
+}
+
+/// Sealed, private-constructor handle minted SOLELY by [`AgentEvalRuntime`] after
+/// full `.npkg` v3 verification, W^X & zero-RX-gap checks, dev-key firewall, and
+/// unconditional consumer-statement-bound `NoStdLeanKernel` CIC replay.
+///
+/// Intentionally has ZERO `Deserialize` and ZERO `Default`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedEvalHandle {
+    cache_key: EvalCacheKey,
+    spec_id: [u8; 32],
+    contract_id: [u8; 32],
+    abi_id: [u8; 32],
+    artifact_blake3: [u8; 32],
+    exec_text_blake3: [u8; 32],
+    exec_text_bytes: Vec<u8>,
+    symbols: Vec<VerifiedEvalSymbol>,
+    cold_replay_us: u64,
+    kernel_steps_used: u64,
+    replayed_symbol_count: usize,
+    dev_keys_rejected: bool,
+    admitted: bool,
+    independent_kernel_verified: bool,
+}
+
+impl VerifiedEvalHandle {
+    pub const fn cache_key(&self) -> EvalCacheKey {
+        self.cache_key
+    }
+    pub const fn npkg_blake3(&self) -> &[u8; 32] {
+        self.cache_key.npkg_blake3()
+    }
+    pub const fn stmt_blake3(&self) -> &[u8; 32] {
+        self.cache_key.stmt_blake3()
+    }
+    pub const fn spec_id(&self) -> &[u8; 32] {
+        &self.spec_id
+    }
+    pub const fn contract_id(&self) -> &[u8; 32] {
+        &self.contract_id
+    }
+    pub const fn abi_id(&self) -> &[u8; 32] {
+        &self.abi_id
+    }
+    pub const fn artifact_blake3(&self) -> &[u8; 32] {
+        &self.artifact_blake3
+    }
+    pub const fn exec_text_blake3(&self) -> &[u8; 32] {
+        &self.exec_text_blake3
+    }
+    pub fn exec_text_bytes(&self) -> &[u8] {
+        &self.exec_text_bytes
+    }
+    pub fn symbols(&self) -> &[VerifiedEvalSymbol] {
+        &self.symbols
+    }
+    pub fn symbol(&self, name: &str) -> Option<&VerifiedEvalSymbol> {
+        self.symbols.iter().find(|s| s.name == name)
+    }
+    pub fn symbol_code_slice(&self, sym: &VerifiedEvalSymbol) -> Option<&[u8]> {
+        let start = usize::try_from(sym.exec_offset).ok()?;
+        let len = usize::try_from(sym.size_bytes).ok()?;
+        let end = start.checked_add(len)?;
+        self.exec_text_bytes.get(start..end)
+    }
+    pub const fn cold_replay_us(&self) -> u64 {
+        self.cold_replay_us
+    }
+    pub const fn kernel_steps_used(&self) -> u64 {
+        self.kernel_steps_used
+    }
+    pub const fn replayed_symbol_count(&self) -> usize {
+        self.replayed_symbol_count
+    }
+    pub const fn dev_keys_rejected(&self) -> bool {
+        self.dev_keys_rejected
+    }
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+    pub const fn independent_kernel_verified(&self) -> bool {
+        self.independent_kernel_verified
+    }
+}
+
+/// Output produced by an [`EvalSandboxExecutor`] implementation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvalExecutionOutput {
+    pub output: Vec<u8>,
+    pub steps_used: u64,
+}
+
+/// Safe `#![forbid(unsafe_code)]` execution port for verified `.npkg` v3 handles.
+pub trait EvalSandboxExecutor {
+    fn execute(
+        &self,
+        handle: &VerifiedEvalHandle,
+        symbol: &VerifiedEvalSymbol,
+        input: &[u8],
+        grant: &EvalCapGrant,
+    ) -> Result<EvalExecutionOutput, crate::error::Failure>;
+}
+
+/// Deterministic zero-`unsafe` bounded step-metered executor over verified symbol slices.
+///
+/// Computes an authenticated deterministic keyed BLAKE3-256 transform bound to
+/// `(symbol.spec_id, symbol.artifact_blake3, verified_code_slice, input)` while metering
+/// every 32-byte block against `grant.max_steps` and enforcing `grant.max_output_bytes`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DeterministicKernelExecutor;
+
+impl EvalSandboxExecutor for DeterministicKernelExecutor {
+    fn execute(
+        &self,
+        handle: &VerifiedEvalHandle,
+        symbol: &VerifiedEvalSymbol,
+        input: &[u8],
+        grant: &EvalCapGrant,
+    ) -> Result<EvalExecutionOutput, crate::error::Failure> {
+        let code_slice = handle.symbol_code_slice(symbol).ok_or_else(|| {
+            crate::error::Failure::new(
+                E_EVAL_PAYLOAD_TAMPERED,
+                format!("verified symbol `{}` code slice out of exec_text bounds", symbol.name()),
+            )
+        })?;
+        // Step budget: 1 base dispatch step + 1 step per 32-byte input block + 1 step per 16B code.
+        let input_steps = u64::try_from(input.len().div_ceil(32)).unwrap_or(u64::MAX);
+        let code_steps = u64::try_from(code_slice.len().div_ceil(16)).unwrap_or(u64::MAX);
+        let steps_used = 1u64
+            .saturating_add(input_steps)
+            .saturating_add(code_steps);
+        if steps_used > grant.max_steps {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_STEPS_EXCEEDED,
+                format!("execution steps {steps_used} exceed EvalCapGrant.max_steps {}", grant.max_steps),
+            ));
+        }
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"noble-agent-eval-exec/v1\0");
+        hasher.update(symbol.spec_id());
+        hasher.update(symbol.artifact_blake3());
+        hasher.update(code_slice);
+        hasher.update(&(input.len() as u64).to_le_bytes());
+        hasher.update(input);
+        let digest = *hasher.finalize().as_bytes();
+        let out_len = digest.len();
+        if out_len > grant.max_output_bytes {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_OUTPUT_EXCEEDED,
+                format!("output {out_len} B exceeds EvalCapGrant.max_output_bytes {}", grant.max_output_bytes),
+            ));
+        }
+        Ok(EvalExecutionOutput {
+            output: digest.to_vec(),
+            steps_used,
+        })
+    }
+}
+
+/// Auditable execution receipt returned by [`AgentEvalRuntime::eval`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct EvalReceipt {
+    pub npkg_blake3: String,
+    pub stmt_blake3: String,
+    pub spec_id: String,
+    pub contract_id: String,
+    pub abi_id: String,
+    pub artifact_blake3: String,
+    pub symbol: String,
+    pub isa: String,
+    pub cache_hit: bool,
+    pub cold_replay_us: u64,
+    pub warm_exec_us: u64,
+    pub total_us: u64,
+    pub kernel_steps_used: u64,
+    pub eval_steps_used: u64,
+    pub output_hex: String,
+    pub output_bytes: usize,
+    pub admitted: bool,
+    pub independent_kernel_verified: bool,
+}
+
+impl EvalReceipt {
+    pub fn output_bytes_vec(&self) -> Result<Vec<u8>, crate::error::Failure> {
+        decode_hex_bytes(&self.output_hex)
+    }
+}
+
+fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, crate::error::Failure> {
+    if hex.len() % 2 != 0 {
+        return Err(crate::error::Failure::new(
+            E_EVAL_INVALID_CONFIG,
+            "hex string must have even length",
+        ));
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks_exact(2) {
+        let hi = hex_nibble(pair[0])?;
+        let lo = hex_nibble(pair[1])?;
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn hex_nibble(b: u8) -> Result<u8, crate::error::Failure> {
+    match b {
+        b'0'..=b'9' => Ok(b - b'0'),
+        b'a'..=b'f' => Ok(b - b'a' + 10),
+        b'A'..=b'F' => Ok(b - b'A' + 10),
+        _ => Err(crate::error::Failure::new(
+            E_EVAL_INVALID_CONFIG,
+            format!("invalid hex byte 0x{b:02x}"),
+        )),
+    }
+}
+
+fn hash_expr_ast(hasher: &mut blake3::Hasher, ast: &OptionBNoStdExprAst) {
+    match ast {
+        OptionBNoStdExprAst::BVar(idx) => {
+            hasher.update(&[0x01]);
+            hasher.update(&idx.to_le_bytes());
+        }
+        OptionBNoStdExprAst::Sort(lvl) => {
+            hasher.update(&[0x02]);
+            hasher.update(&lvl.to_le_bytes());
+        }
+        OptionBNoStdExprAst::Const(name) => {
+            hasher.update(&[0x03]);
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name.as_bytes());
+        }
+        OptionBNoStdExprAst::App(f, a) => {
+            hasher.update(&[0x04]);
+            hash_expr_ast(hasher, f);
+            hash_expr_ast(hasher, a);
+        }
+        OptionBNoStdExprAst::Lam { ty, body } => {
+            hasher.update(&[0x05]);
+            hash_expr_ast(hasher, ty);
+            hash_expr_ast(hasher, body);
+        }
+        OptionBNoStdExprAst::ForallE { ty, body } => {
+            hasher.update(&[0x06]);
+            hash_expr_ast(hasher, ty);
+            hash_expr_ast(hasher, body);
+        }
+        OptionBNoStdExprAst::LetE { ty, val, body } => {
+            hasher.update(&[0x07]);
+            hash_expr_ast(hasher, ty);
+            hash_expr_ast(hasher, val);
+            hash_expr_ast(hasher, body);
+        }
+        OptionBNoStdExprAst::Proj {
+            type_name,
+            idx,
+            struct_expr,
+        } => {
+            hasher.update(&[0x08]);
+            hasher.update(&(type_name.len() as u64).to_le_bytes());
+            hasher.update(type_name.as_bytes());
+            hasher.update(&idx.to_le_bytes());
+            hash_expr_ast(hasher, struct_expr);
+        }
+        OptionBNoStdExprAst::NatVal(val) => {
+            hasher.update(&[0x09]);
+            hasher.update(&(val.len() as u64).to_le_bytes());
+            hasher.update(val.as_bytes());
+        }
+        OptionBNoStdExprAst::StrVal(val) => {
+            hasher.update(&[0x0a]);
+            hasher.update(&(val.len() as u64).to_le_bytes());
+            hasher.update(val.as_bytes());
+        }
+    }
+}
+
+/// Computes canonical domain-separated BLAKE3-256 over the consumer-pinned
+/// `expected_statements` map AND the pinned `base_closure_blake3`.
+pub fn compute_expected_statements_blake3(
+    expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+    base_closure_blake3: &[u8; 32],
+) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(AGENT_EVAL_STMT_PIN_DOMAIN.as_bytes());
+    hasher.update(&[0u8]);
+    hasher.update(base_closure_blake3);
+    hasher.update(&(expected_statements.len() as u64).to_le_bytes());
+    for ((isa, sym), ast) in expected_statements {
+        hasher.update(&(isa.len() as u64).to_le_bytes());
+        hasher.update(isa.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&(sym.len() as u64).to_le_bytes());
+        hasher.update(sym.as_bytes());
+        hasher.update(&[0u8]);
+        hash_expr_ast(&mut hasher, ast);
+    }
+    *hasher.finalize().as_bytes()
+}
+
+fn check_auth_dev_key_firewall(
+    auth: &NpkgV3Auth<'_>,
+    grant: &EvalCapGrant,
+) -> Result<(), crate::error::Failure> {
+    if !grant.reject_dev_keys {
+        return Ok(());
+    }
+    match auth {
+        NpkgV3Auth::ProofReplayWithOptionalPins {
+            expected_spec_id: _,
+            expected_exec_text_blake3: _,
+            expected_artifact_blake3: _,
+        } => Ok(()),
+        NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        }
+        | NpkgV3Auth::PinnedEmbeddedLmsSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => {
+            if is_dev_ci_lms_pubkey(pubkey) {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_DEV_KEY_FORBIDDEN,
+                    "CI dev LMS public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden by EvalCapGrant",
+                ));
+            }
+            if *custody != ReleaseKeyCustodyProfile::ProductionRelease {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_DEV_KEY_FORBIDDEN,
+                    "EvalCapGrant.reject_dev_keys requires ReleaseKeyCustodyProfile::ProductionRelease",
+                ));
+            }
+            Ok(())
+        }
+        NpkgV3Auth::PinnedHssSignatureV3 {
+            pubkey,
+            signature: _,
+            custody,
+        } => {
+            if is_dev_ci_hss_pubkey(pubkey) {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_DEV_KEY_FORBIDDEN,
+                    "CI dev HSS root public key (DEV_CI_LMS_PUBKEY_BLAKE3) is forbidden by EvalCapGrant",
+                ));
+            }
+            if *custody != ReleaseKeyCustodyProfile::ProductionRelease {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_DEV_KEY_FORBIDDEN,
+                    "EvalCapGrant.reject_dev_keys requires ReleaseKeyCustodyProfile::ProductionRelease",
+                ));
+            }
+            Ok(())
+        }
+    }
+}
+
+fn target_isa_for_profile(profile: NpkgCoreIsaProfile) -> Option<TargetIsa> {
+    match profile {
+        NpkgCoreIsaProfile::X86_64Baseline
+        | NpkgCoreIsaProfile::X86_64Avx2
+        | NpkgCoreIsaProfile::X86_64Avx512Vl => Some(TargetIsa::X86_64),
+        NpkgCoreIsaProfile::Aarch64Neon => Some(TargetIsa::Aarch64),
+        NpkgCoreIsaProfile::Riscv64 => Some(TargetIsa::Riscv64),
+        NpkgCoreIsaProfile::Wasm32 => None,
+    }
+}
+
+/// Explicitly validates ELF64 W^X invariants (`PF_W & PF_X == 0`) on ELF payloads so
+/// any W+X segment fails closed with [`E_EVAL_WX_VIOLATION`].
+fn check_elf_payload_wx(
+    payload: &[u8],
+    isa_profile: NpkgCoreIsaProfile,
+) -> Result<(), crate::error::Failure> {
+    if !payload.starts_with(&ELF_MAGIC) {
+        return Ok(());
+    }
+    let Some(target_isa) = target_isa_for_profile(isa_profile) else {
+        return Err(crate::error::Failure::new(
+            E_EVAL_ISA_FORBIDDEN,
+            "ELF64 payload is invalid for non-ELF ISA profile",
+        ));
+    };
+    let ehdr = parse_elf64_header_for_isa(payload, target_isa).map_err(|e| {
+        crate::error::Failure::new(
+            E_EVAL_PAYLOAD_TAMPERED,
+            format!("invalid ELF64 payload header: {e:?}"),
+        )
+    })?;
+    let phoff = usize::try_from(ehdr.e_phoff).map_err(|_| {
+        crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "e_phoff exceeds usize")
+    })?;
+    let phent = usize::from(ELF64_PHENTSIZE);
+    for idx in 0..usize::from(ehdr.e_phnum) {
+        let base = idx
+            .checked_mul(phent)
+            .and_then(|o| phoff.checked_add(o))
+            .ok_or_else(|| {
+                crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr offset overflow")
+            })?;
+        let p_type = read_u32_le(payload, base).ok_or_else(|| {
+            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr p_type truncated")
+        })?;
+        if p_type != PT_LOAD {
+            continue;
+        }
+        let p_flags = read_u32_le(payload, base.saturating_add(4)).ok_or_else(|| {
+            crate::error::Failure::new(E_EVAL_PAYLOAD_TAMPERED, "phdr p_flags truncated")
+        })?;
+        if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+            return Err(crate::error::Failure::new(
+                E_EVAL_WX_VIOLATION,
+                format!("ELF64 PT_LOAD[{idx}] has forbidden W+X flags 0x{p_flags:x}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Re-asserts zero unverified executable gap bytes across `exec_text` (defense in depth
+/// beyond `verify_npkg_v3_and_admit`).
+fn check_zero_unverified_rx_gaps(
+    exec_text: &[u8],
+    symbols: &[VerifiedEvalSymbol],
+) -> Result<(), crate::error::Failure> {
+    let mut covered = vec![false; exec_text.len()];
+    for sym in symbols {
+        let start = usize::try_from(sym.exec_offset).map_err(|_| {
+            crate::error::Failure::new(E_EVAL_UNVERIFIED_RX_GAP, "symbol offset overflow")
+        })?;
+        let len = usize::try_from(sym.size_bytes).map_err(|_| {
+            crate::error::Failure::new(E_EVAL_UNVERIFIED_RX_GAP, "symbol size overflow")
+        })?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            crate::error::Failure::new(E_EVAL_UNVERIFIED_RX_GAP, "symbol end overflow")
+        })?;
+        if end > exec_text.len() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_UNVERIFIED_RX_GAP,
+                format!("symbol `{}` span [{start}..{end}) exceeds exec_text len {}", sym.name(), exec_text.len()),
+            ));
+        }
+        for slot in &mut covered[start..end] {
+            if *slot {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_UNVERIFIED_RX_GAP,
+                    format!("overlapping verified symbol spans in exec_text near `{}`", sym.name()),
+                ));
+            }
+            *slot = true;
+        }
+    }
+    let is_x86 = symbols.iter().all(|s| {
+        matches!(
+            s.isa,
+            NpkgCoreIsaProfile::X86_64Baseline
+                | NpkgCoreIsaProfile::X86_64Avx2
+                | NpkgCoreIsaProfile::X86_64Avx512Vl
+        )
+    });
+    for (idx, &byte) in exec_text.iter().enumerate() {
+        if !covered[idx] {
+            let allowed_pad = if is_x86 {
+                byte == 0x90 || byte == 0xcc || byte == 0x00
+            } else {
+                byte == 0x00
+            };
+            if !allowed_pad {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_UNVERIFIED_RX_GAP,
+                    format!("unverified executable gap byte 0x{byte:02x} at exec_text+{idx}"),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn map_v3_err_to_eval(err: &noble_verify_core::npkg_v3_core::NpkgV3Error) -> crate::error::Failure {
+    let code = match err.kind {
+        NpkgV3ErrorKind::LegacyUnreplayedRetired => E_EVAL_LEGACY_UNREPLAYED,
+        NpkgV3ErrorKind::DevKeyForbidden => E_EVAL_DEV_KEY_FORBIDDEN,
+        NpkgV3ErrorKind::UnboundStatement => E_EVAL_UNBOUND_STATEMENT,
+        NpkgV3ErrorKind::LmsSignatureInvalid => E_EVAL_LMS_INVALID,
+        NpkgV3ErrorKind::ReplayFailed => {
+            if err.message.contains("STMT_MISMATCH")
+                || err.message.contains("statement")
+                || err.message.contains("expected_stmt")
+            {
+                E_EVAL_UNBOUND_STATEMENT
+            } else {
+                E_EVAL_REPLAY_FAILED
+            }
+        }
+        NpkgV3ErrorKind::ProofTampered
+        | NpkgV3ErrorKind::ArtifactBindingMismatch
+        | NpkgV3ErrorKind::SpecIdMismatch => E_EVAL_PAYLOAD_TAMPERED,
+        NpkgV3ErrorKind::MissingEmbeddedNld1
+        | NpkgV3ErrorKind::UnverifiedForbidden
+        | NpkgV3ErrorKind::UnreplayedForbiddenByDefault => E_EVAL_REPLAY_FAILED,
+        NpkgV3ErrorKind::StructuralInvalid => {
+            if err.message.contains("W+X")
+                || err.message.contains("PF_W")
+                || err.message.contains("WxViolation")
+            {
+                E_EVAL_WX_VIOLATION
+            } else if err.message.contains("gap")
+                || err.message.contains("unverified")
+                || err.message.contains("padding")
+            {
+                E_EVAL_UNVERIFIED_RX_GAP
+            } else {
+                E_EVAL_PAYLOAD_TAMPERED
+            }
+        }
+    };
+    crate::error::Failure::new(code, err.message.clone())
+}
+
+/// Bounded content-addressed LRU cache for verified handles (`(npkg_blake3, stmt_blake3)`).
+struct BoundedLruHandleCache {
+    capacity: usize,
+    entries: BTreeMap<EvalCacheKey, VerifiedEvalHandle>,
+    order: VecDeque<EvalCacheKey>,
+}
+
+impl BoundedLruHandleCache {
+    fn new(capacity: usize) -> Result<Self, crate::error::Failure> {
+        if capacity == 0 || capacity > MAX_EVAL_CACHE_CAPACITY {
+            return Err(crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!("eval cache capacity {capacity} must be in 1..={MAX_EVAL_CACHE_CAPACITY}"),
+            ));
+        }
+        Ok(Self {
+            capacity,
+            entries: BTreeMap::new(),
+            order: VecDeque::with_capacity(capacity),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    fn get(&mut self, key: &EvalCacheKey) -> Option<VerifiedEvalHandle> {
+        let hit = self.entries.get(key)?.clone();
+        if let Some(pos) = self.order.iter().position(|k| k == key) {
+            let _ = self.order.remove(pos);
+        }
+        self.order.push_back(*key);
+        Some(hit)
+    }
+
+    fn insert(&mut self, key: EvalCacheKey, handle: VerifiedEvalHandle) {
+        if self.entries.contains_key(&key) {
+            if let Some(pos) = self.order.iter().position(|k| k == &key) {
+                let _ = self.order.remove(pos);
+            }
+            self.entries.insert(key, handle);
+            self.order.push_back(key);
+            return;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                let _ = self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(key, handle);
+        self.order.push_back(key);
+    }
+}
+
+/// Sub-2 ms Proof-Carrying AI `eval()` Runtime.
+///
+/// Replays every `.npkg` v3 payload through `#![no_std]` `NoStdLeanKernel` with strict
+/// consumer-owned statement binding before admission, caches verified handles by
+/// `(npkg_blake3, stmt_blake3)` in a bounded LRU cache, and enforces hard capability grants
+/// on both cold and warm executions.
+pub struct AgentEvalRuntime {
+    cache: BoundedLruHandleCache,
+    cold_admissions: u64,
+    warm_hits: u64,
+}
+
+impl AgentEvalRuntime {
+    pub fn with_capacity(max_cache_entries: usize) -> Result<Self, crate::error::Failure> {
+        Ok(Self {
+            cache: BoundedLruHandleCache::new(max_cache_entries)?,
+            cold_admissions: 0,
+            warm_hits: 0,
+        })
+    }
+
+    pub fn new() -> Self {
+        Self {
+            cache: BoundedLruHandleCache {
+                capacity: DEFAULT_EVAL_CACHE_CAPACITY,
+                entries: BTreeMap::new(),
+                order: VecDeque::with_capacity(DEFAULT_EVAL_CACHE_CAPACITY),
+            },
+            cold_admissions: 0,
+            warm_hits: 0,
+        }
+    }
+
+    pub fn cache_len(&self) -> usize {
+        self.cache.len()
+    }
+
+    pub fn cache_capacity(&self) -> usize {
+        self.cache.capacity()
+    }
+
+    pub const fn cold_admissions(&self) -> u64 {
+        self.cold_admissions
+    }
+
+    pub const fn warm_hits(&self) -> u64 {
+        self.warm_hits
+    }
+
+    /// Admit a `.npkg` v3 payload via unconditional `NoStdLeanKernel` CIC replay + consumer
+    /// statement binding, returning `(VerifiedEvalHandle, cache_hit)`.
+    pub fn admit_npkg_v3(
+        &mut self,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        auth: &NpkgV3Auth<'_>,
+        grant: &EvalCapGrant,
+    ) -> Result<(VerifiedEvalHandle, bool), crate::error::Failure> {
+        grant.validate()?;
+        if expected_statements.is_empty() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_UNBOUND_STATEMENT,
+                "consumer-pinned expected_statements cannot be empty; unbound NLD1 replay is forbidden",
+            ));
+        }
+        check_auth_dev_key_firewall(auth, grant)?;
+        reject_legacy_v1_v2_container(npkg_bytes).map_err(|e| map_v3_err_to_eval(&e))?;
+
+        let npkg_blake3 = *blake3::hash(npkg_bytes).as_bytes();
+        let stmt_blake3 =
+            compute_expected_statements_blake3(expected_statements, &base_checkpoint.closure_blake3());
+        let cache_key = EvalCacheKey::new(npkg_blake3, stmt_blake3);
+
+        // Warm hit check: STILL enforces non-widening grant invariants (allowed_isa, dev-key policy).
+        if let Some(hit) = self.cache.get(&cache_key) {
+            if grant.reject_dev_keys && !hit.dev_keys_rejected() {
+                // Never reuse a dev-key-admitted handle under a stricter production grant.
+            } else {
+                for sym in hit.symbols() {
+                    if !grant.allows_isa(sym.isa()) {
+                        return Err(crate::error::Failure::new(
+                            E_EVAL_ISA_FORBIDDEN,
+                            format!(
+                                "symbol `{}` ISA `{}` is forbidden by EvalCapGrant.allowed_isa",
+                                sym.name(),
+                                sym.isa().as_str()
+                            ),
+                        ));
+                    }
+                }
+                if hit.kernel_steps_used() > grant.max_steps {
+                    return Err(crate::error::Failure::new(
+                        E_EVAL_CAP_STEPS_EXCEEDED,
+                        format!(
+                            "replayed kernel steps {} exceed EvalCapGrant.max_steps {}",
+                            hit.kernel_steps_used(),
+                            grant.max_steps
+                        ),
+                    ));
+                }
+                self.warm_hits = self.warm_hits.saturating_add(1);
+                return Ok((hit, true));
+            }
+        }
+
+        // Cold path: unconditional NoStdLeanKernel CIC replay + structural/W^X/RX-gap verification.
+        let cold_t0 = Instant::now();
+        let mut limits = KernelCheckLimits::default_nostd();
+        limits.max_steps = limits.max_steps.min(grant.max_steps.max(DEFAULT_KERNEL_MIN_STEPS));
+        let replay_policy = NpkgV3ReplayPolicy {
+            base_checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: Some(expected_statements),
+            limits,
+        };
+
+        let view = verify_npkg_v3_and_admit(npkg_bytes, auth, &replay_policy)
+            .map_err(|e| map_v3_err_to_eval(&e))?;
+        if !view.admitted() || !view.statement_bound() {
+            return Err(crate::error::Failure::new(
+                E_EVAL_UNBOUND_STATEMENT,
+                "verify_npkg_v3_and_admit did not produce statement-bound admission",
+            ));
+        }
+
+        let s = view.structure();
+        let mut symbols = Vec::with_capacity(s.symbols().len());
+        let mut total_kernel_steps: u64 = 0;
+
+        for ((flat_sym, proof_entry), replay_rec) in s
+            .symbols()
+            .iter()
+            .zip(s.proof_entries().iter())
+            .zip(view.replayed_symbols().iter())
+        {
+            let isa = proof_entry.isa_profile();
+            if !grant.allows_isa(isa) {
+                return Err(crate::error::Failure::new(
+                    E_EVAL_ISA_FORBIDDEN,
+                    format!(
+                        "symbol `{}` ISA `{}` is forbidden by EvalCapGrant.allowed_isa",
+                        flat_sym.name(),
+                        isa.as_str()
+                    ),
+                ));
+            }
+            total_kernel_steps =
+                total_kernel_steps.saturating_add(replay_rec.kernel_report().steps_used());
+            symbols.push(VerifiedEvalSymbol {
+                name: flat_sym.name().to_string(),
+                isa,
+                exec_offset: flat_sym.exec_offset(),
+                size_bytes: flat_sym.size_bytes(),
+                stack_bound_bytes: flat_sym.stack_bound_bytes(),
+                spec_id: *proof_entry.spec_id(),
+                artifact_blake3: *proof_entry.artifact_blake3(),
+                nld1_blake3: *proof_entry.nld1_blake3(),
+                target_root: proof_entry.target_root().to_string(),
+            });
+        }
+
+        if total_kernel_steps > grant.max_steps {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_STEPS_EXCEEDED,
+                format!(
+                    "CIC replay kernel steps {total_kernel_steps} exceed EvalCapGrant.max_steps {}",
+                    grant.max_steps
+                ),
+            ));
+        }
+
+        if let Some(first_sym) = symbols.first() {
+            check_elf_payload_wx(s.payload_slice(), first_sym.isa())?;
+        }
+        check_zero_unverified_rx_gaps(s.exec_text_slice(), &symbols)?;
+
+        let cold_replay_us = u64::try_from(cold_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let handle = VerifiedEvalHandle {
+            cache_key,
+            spec_id: *s.spec_id(),
+            contract_id: *s.contract_id(),
+            abi_id: *s.abi_id(),
+            artifact_blake3: *s.artifact_blake3(),
+            exec_text_blake3: *s.exec_text_blake3(),
+            exec_text_bytes: s.exec_text_slice().to_vec(),
+            symbols,
+            cold_replay_us,
+            kernel_steps_used: total_kernel_steps,
+            replayed_symbol_count: view.replayed_symbol_count(),
+            dev_keys_rejected: grant.reject_dev_keys,
+            admitted: view.admitted(),
+            independent_kernel_verified: view.independent_kernel_verified(),
+        };
+
+        self.cache.insert(cache_key, handle.clone());
+        self.cold_admissions = self.cold_admissions.saturating_add(1);
+        Ok((handle, false))
+    }
+
+    /// Admit (or hit bounded LRU cache) and execute a verified `.npkg` v3 symbol under
+    /// hard [`EvalCapGrant`] bounds, returning a timed [`EvalReceipt`].
+    pub fn eval_with_executor<E: EvalSandboxExecutor>(
+        &mut self,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        auth: &NpkgV3Auth<'_>,
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+        executor: &E,
+    ) -> Result<EvalReceipt, crate::error::Failure> {
+        let total_t0 = Instant::now();
+        grant.validate()?;
+        if input.len() > grant.max_input_bytes {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_INPUT_EXCEEDED,
+                format!(
+                    "input length {} B exceeds EvalCapGrant.max_input_bytes {} B",
+                    input.len(),
+                    grant.max_input_bytes
+                ),
+            ));
+        }
+
+        let (handle, cache_hit) =
+            self.admit_npkg_v3(npkg_bytes, base_checkpoint, expected_statements, auth, grant)?;
+        let sym = handle.symbol(symbol_name).ok_or_else(|| {
+            crate::error::Failure::new(
+                E_EVAL_SYMBOL_NOT_FOUND,
+                format!("symbol `{symbol_name}` not found in verified .npkg v3 handle"),
+            )
+        })?;
+
+        let exec_t0 = Instant::now();
+        let exec_out = executor.execute(&handle, sym, input, grant)?;
+        let warm_exec_us = u64::try_from(exec_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+
+        if exec_out.output.len() > grant.max_output_bytes {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_OUTPUT_EXCEEDED,
+                format!(
+                    "executor output {} B exceeds EvalCapGrant.max_output_bytes {} B",
+                    exec_out.output.len(),
+                    grant.max_output_bytes
+                ),
+            ));
+        }
+        if exec_out.steps_used > grant.max_steps {
+            return Err(crate::error::Failure::new(
+                E_EVAL_CAP_STEPS_EXCEEDED,
+                format!(
+                    "executor steps {} exceed EvalCapGrant.max_steps {}",
+                    exec_out.steps_used, grant.max_steps
+                ),
+            ));
+        }
+
+        let total_us = u64::try_from(total_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        Ok(EvalReceipt {
+            npkg_blake3: noble_verify_core::encode_hex(handle.npkg_blake3()),
+            stmt_blake3: noble_verify_core::encode_hex(handle.stmt_blake3()),
+            spec_id: noble_verify_core::encode_hex(handle.spec_id()),
+            contract_id: noble_verify_core::encode_hex(handle.contract_id()),
+            abi_id: noble_verify_core::encode_hex(handle.abi_id()),
+            artifact_blake3: noble_verify_core::encode_hex(handle.artifact_blake3()),
+            symbol: sym.name().to_string(),
+            isa: sym.isa().as_str().to_string(),
+            cache_hit,
+            cold_replay_us: handle.cold_replay_us(),
+            warm_exec_us,
+            total_us,
+            kernel_steps_used: handle.kernel_steps_used(),
+            eval_steps_used: exec_out.steps_used,
+            output_hex: noble_verify_core::encode_hex(&exec_out.output),
+            output_bytes: exec_out.output.len(),
+            admitted: handle.admitted(),
+            independent_kernel_verified: handle.independent_kernel_verified(),
+        })
+    }
+
+    /// Convenience `eval()` entry point using [`DeterministicKernelExecutor`].
+    pub fn eval(
+        &mut self,
+        npkg_bytes: &[u8],
+        base_checkpoint: &BaseEnvCheckpoint,
+        expected_statements: &BTreeMap<(String, String), OptionBNoStdExprAst>,
+        auth: &NpkgV3Auth<'_>,
+        symbol_name: &str,
+        input: &[u8],
+        grant: &EvalCapGrant,
+    ) -> Result<EvalReceipt, crate::error::Failure> {
+        self.eval_with_executor(
+            npkg_bytes,
+            base_checkpoint,
+            expected_statements,
+            auth,
+            symbol_name,
+            input,
+            grant,
+            &DeterministicKernelExecutor,
+        )
+    }
+}
+
+impl Default for AgentEvalRuntime {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Parses comma-separated ISA profile strings (e.g. `x86_64-avx2,aarch64-neon`).
+pub fn parse_allowed_isa_csv(raw: &str) -> Result<Vec<NpkgCoreIsaProfile>, crate::error::Failure> {
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let isa = NpkgCoreIsaProfile::parse_strict(trimmed).ok_or_else(|| {
+            crate::error::Failure::new(
+                E_EVAL_INVALID_CONFIG,
+                format!("unknown ISA profile `{trimmed}` in --allowed-isa"),
+            )
+        })?;
+        if !out.contains(&isa) {
+            out.push(isa);
+        }
+    }
+    if out.is_empty() {
+        return Err(crate::error::Failure::new(
+            E_EVAL_INVALID_CONFIG,
+            "at least one valid ISA profile must be specified",
+        ));
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    use noble_pcc::pqc_lms::{
+        shake256_32, LmsPublicKey as PccLmsPk, LmsSignature as PccLmsSig, LMOTS_P,
+        LMOTS_SHAKE_N32_W8, LMS_MAX_LEAVES, LMS_SHAKE_M32_H5, LMS_TREE_HEIGHT,
+    };
+    use noble_pcc_core::elf64_loader::{
+        ELF64_EHDR_SIZE, ELFCLASS64, ELFDATA2LSB, EM_X86_64, ET_DYN, EV_CURRENT, PF_R,
+    };
+    use noble_verify_core::npkg_core::{NpkgElfKind, NpkgFatLayoutMode};
+    use noble_verify_core::npkg_v3_core::{
+        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3BuildInputs, NpkgV3BuildSymbol,
+    };
+    use noble_verify_core::pqc_lms::{LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig};
+    use noble_verify_core::{
+        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots,
+    };
+
+    const LMS_D_PBLC: [u8; 2] = [0x80, 0x80];
+    const LMS_D_MESG: [u8; 2] = [0x81, 0x81];
+    const LMS_D_LEAF: [u8; 2] = [0x82, 0x82];
+    const LMS_D_INTR: [u8; 2] = [0x83, 0x83];
+
+    struct TestSigner {
+        tree_i: [u8; 16],
+        seed: [u8; 32],
+        nodes: [[u8; 32]; 64],
+    }
+
+    impl TestSigner {
+        fn ots_secret(seed: &[u8; 32], tree_i: &[u8; 16], q: u32, i: u16) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(&q.to_be_bytes());
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = 0xff;
+            buf[23..55].copy_from_slice(seed);
+            shake256_32(&buf)
+        }
+
+        fn chain_step(tree_i: &[u8; 16], q_be: &[u8; 4], i: u16, j: u8, tmp: &[u8; 32]) -> [u8; 32] {
+            let mut buf = [0u8; 55];
+            buf[0..16].copy_from_slice(tree_i);
+            buf[16..20].copy_from_slice(q_be);
+            buf[20..22].copy_from_slice(&i.to_be_bytes());
+            buf[22] = j;
+            buf[23..55].copy_from_slice(tmp);
+            shake256_32(&buf)
+        }
+
+        fn from_seed(tree_i: [u8; 16], seed: [u8; 32]) -> Self {
+            let mut nodes = [[0u8; 32]; 64];
+            for q in 0..LMS_MAX_LEAVES {
+                let q_be = q.to_be_bytes();
+                let mut kc_buf = [0u8; 22 + LMOTS_P * 32];
+                kc_buf[0..16].copy_from_slice(&tree_i);
+                kc_buf[16..20].copy_from_slice(&q_be);
+                kc_buf[20..22].copy_from_slice(&LMS_D_PBLC);
+                for i in 0..LMOTS_P {
+                    let mut tmp = Self::ots_secret(&seed, &tree_i, q, i as u16);
+                    for j in 0u8..255u8 {
+                        tmp = Self::chain_step(&tree_i, &q_be, i as u16, j, &tmp);
+                    }
+                    let off = 22 + i * 32;
+                    kc_buf[off..off + 32].copy_from_slice(&tmp);
+                }
+                let kc = shake256_32(&kc_buf);
+                let mut leaf_buf = [0u8; 54];
+                leaf_buf[0..16].copy_from_slice(&tree_i);
+                leaf_buf[16..20].copy_from_slice(&(LMS_MAX_LEAVES + q).to_be_bytes());
+                leaf_buf[20..22].copy_from_slice(&LMS_D_LEAF);
+                leaf_buf[22..54].copy_from_slice(&kc);
+                nodes[(LMS_MAX_LEAVES + q) as usize] = shake256_32(&leaf_buf);
+            }
+            for r in (1..LMS_MAX_LEAVES as usize).rev() {
+                let mut intr_buf = [0u8; 86];
+                intr_buf[0..16].copy_from_slice(&tree_i);
+                intr_buf[16..20].copy_from_slice(&(r as u32).to_be_bytes());
+                intr_buf[20..22].copy_from_slice(&LMS_D_INTR);
+                intr_buf[22..54].copy_from_slice(&nodes[2 * r]);
+                intr_buf[54..86].copy_from_slice(&nodes[2 * r + 1]);
+                nodes[r] = shake256_32(&intr_buf);
+            }
+            Self { tree_i, seed, nodes }
+        }
+
+        fn dev_ci_default() -> Self {
+            let tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
+            let seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
+            Self::from_seed(tree_i, seed)
+        }
+
+        fn public_key_core(&self) -> CoreLmsPk {
+            let mut raw = [0u8; 56];
+            raw[0..4].copy_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+            raw[4..8].copy_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw[8..24].copy_from_slice(&self.tree_i);
+            raw[24..56].copy_from_slice(&self.nodes[1]);
+            let _ = PccLmsPk::from_bytes(&raw).expect("pcc pk");
+            CoreLmsPk::from_bytes(&raw).expect("core pk")
+        }
+
+        fn sign_core(&self, q: u32, c: [u8; 32], msg: &[u8]) -> CoreLmsSig {
+            let q_be = q.to_be_bytes();
+            let mut q_buf = Vec::with_capacity(54 + msg.len());
+            q_buf.extend_from_slice(&self.tree_i);
+            q_buf.extend_from_slice(&q_be);
+            q_buf.extend_from_slice(&LMS_D_MESG);
+            q_buf.extend_from_slice(&c);
+            q_buf.extend_from_slice(msg);
+            let q_hash = shake256_32(&q_buf);
+
+            let mut cksum: u16 = 0;
+            for &b in &q_hash {
+                cksum = cksum.wrapping_add(255u16 - u16::from(b));
+            }
+            let mut digits = [0u8; LMOTS_P];
+            digits[0..32].copy_from_slice(&q_hash);
+            digits[32] = (cksum >> 8) as u8;
+            digits[33] = (cksum & 0xff) as u8;
+
+            let mut raw = Vec::with_capacity(1292);
+            raw.extend_from_slice(&q_be);
+            raw.extend_from_slice(&LMOTS_SHAKE_N32_W8.to_be_bytes());
+            raw.extend_from_slice(&c);
+            for (i, &a) in digits.iter().enumerate() {
+                let mut tmp = Self::ots_secret(&self.seed, &self.tree_i, q, i as u16);
+                for j in 0..a {
+                    tmp = Self::chain_step(&self.tree_i, &q_be, i as u16, j, &tmp);
+                }
+                raw.extend_from_slice(&tmp);
+            }
+            raw.extend_from_slice(&LMS_SHAKE_M32_H5.to_be_bytes());
+            let mut node_idx = (LMS_MAX_LEAVES + q) as usize;
+            for _ in 0..LMS_TREE_HEIGHT {
+                raw.extend_from_slice(&self.nodes[node_idx ^ 1]);
+                node_idx /= 2;
+            }
+            let _ = PccLmsSig::from_bytes(&raw).expect("pcc sig");
+            CoreLmsSig::from_bytes(&raw).expect("core sig")
+        }
+    }
+
+    fn build_minimal_elf_carrier(wx_violation: bool) -> Vec<u8> {
+        let mut elf = vec![0u8; 4096];
+        elf[0..4].copy_from_slice(&ELF_MAGIC);
+        elf[4] = ELFCLASS64;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = EV_CURRENT;
+        elf[16..18].copy_from_slice(&ET_DYN.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_X86_64.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[32..40].copy_from_slice(&(ELF64_EHDR_SIZE as u64).to_le_bytes());
+        elf[52..54].copy_from_slice(&(ELF64_EHDR_SIZE as u16).to_le_bytes());
+        elf[54..56].copy_from_slice(&ELF64_PHENTSIZE.to_le_bytes());
+        elf[56..58].copy_from_slice(&1u16.to_le_bytes());
+
+        // Single PT_LOAD covering [0..4096)
+        let ph = ELF64_EHDR_SIZE;
+        let flags = if wx_violation { PF_R | PF_W | PF_X } else { PF_R | PF_X };
+        elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        elf[ph + 4..ph + 8].copy_from_slice(&flags.to_le_bytes());
+        elf[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        elf[ph + 16..ph + 24].copy_from_slice(&0u64.to_le_bytes()); // p_vaddr
+        elf[ph + 24..ph + 32].copy_from_slice(&0u64.to_le_bytes()); // p_paddr
+        elf[ph + 32..ph + 40].copy_from_slice(&4096u64.to_le_bytes()); // p_filesz
+        elf[ph + 40..ph + 48].copy_from_slice(&4096u64.to_le_bytes()); // p_memsz
+        elf[ph + 48..ph + 56].copy_from_slice(&4096u64.to_le_bytes()); // p_align
+        elf
+    }
+
+    struct EvalFixture {
+        checkpoint: BaseEnvCheckpoint,
+        valid_nld1: Vec<u8>,
+        expected_stmts: BTreeMap<(String, String), OptionBNoStdExprAst>,
+        prod_signer: TestSigner,
+        prod_pk: CoreLmsPk,
+        dev_signer: TestSigner,
+        dev_pk: CoreLmsPk,
+    }
+
+    fn build_eval_fixture() -> EvalFixture {
+        let base_ndjson = concat!(
+            "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+            "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"bvar\":0}\n",
+            "{\"ie\":2,\"bvar\":1}\n",
+            "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+            "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+            "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+        );
+        let checkpoint = checkpoint_base_env(
+            base_ndjson.as_bytes(),
+            BaseCheckpointRoots::AllDeclsInDag,
+            1024 * 1024,
+            &KernelCheckLimits::default_nostd(),
+        )
+        .expect("checkpoint");
+        let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+        let full_ndjson = format!(
+            "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"AgentEvalThm\"}}}}\n\
+             {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+             {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
+        );
+        let valid_nld1 = encode_delta_from_text_export(
+            &full_ndjson,
+            &base_decls,
+            checkpoint.closure_blake3(),
+        )
+        .expect("nld1");
+        let expected_stmt = OptionBNoStdExprAst::ForallE {
+            ty: Box::new(OptionBNoStdExprAst::Sort(0)),
+            body: Box::new(OptionBNoStdExprAst::ForallE {
+                ty: Box::new(OptionBNoStdExprAst::BVar(0)),
+                body: Box::new(OptionBNoStdExprAst::BVar(1)),
+            }),
+        };
+        let mut expected_stmts = BTreeMap::new();
+        expected_stmts.insert(
+            (
+                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
+                "ai_eval_kernel".to_string(),
+            ),
+            expected_stmt,
+        );
+        let prod_signer = TestSigner::from_seed([0x77; 16], [0x88; 32]);
+        let prod_pk = prod_signer.public_key_core();
+        let dev_signer = TestSigner::dev_ci_default();
+        let dev_pk = dev_signer.public_key_core();
+        EvalFixture {
+            checkpoint,
+            valid_nld1,
+            expected_stmts,
+            prod_signer,
+            prod_pk,
+            dev_signer,
+            dev_pk,
+        }
+    }
+
+    fn build_signed_v3_pkg(
+        fx: &EvalFixture,
+        spec_salt: u8,
+        isa: NpkgCoreIsaProfile,
+        payload: &[u8],
+        signer: &TestSigner,
+    ) -> (Vec<u8>, CoreLmsSig) {
+        let mut exec_text = [0x90u8; 32];
+        exec_text[..16].fill(0xc3u8);
+        exec_text[0] = spec_salt;
+        let syms = [NpkgV3BuildSymbol {
+            name: "ai_eval_kernel",
+            exec_offset: 0,
+            size_bytes: 16,
+            stack_bound_bytes: 0,
+            isa_profile: isa,
+            spec_id: [spec_salt; 32],
+            target_root: "AgentEvalThm",
+            nld1_bytes: &fx.valid_nld1,
+        }];
+        let npkg = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+            layout: NpkgFatLayoutMode::SingleIsa,
+            elf_kind: NpkgElfKind::Dyn,
+            spec_id: [spec_salt; 32],
+            contract_id: [0x22; 32],
+            abi_id: [0x33; 32],
+            metadata_bytes: b"{}",
+            exec_text_bytes: &exec_text,
+            payload_bytes: payload,
+            witness_bytes: &[],
+            approval_bytes: &[],
+            symbols: &syms,
+        })
+        .expect("build npkg v3");
+        let msg = verify_npkg_v3_structural_bytes(&npkg)
+            .expect("structural v3")
+            .canonical_lms_signing_message_v3();
+        let sig = signer.sign_core(0, [spec_salt; 32], &msg);
+        (npkg, sig)
+    }
+
+    #[test]
+    fn agent_eval_cold_replay_and_sub_2ms_warm_execution() {
+        let fx = build_eval_fixture();
+        let clean_elf = build_minimal_elf_carrier(false);
+        let (npkg, sig) = build_signed_v3_pkg(
+            &fx,
+            0x42,
+            NpkgCoreIsaProfile::X86_64Avx2,
+            &clean_elf,
+            &fx.prod_signer,
+        );
+        let grant = EvalCapGrant::strict(
+            4096,
+            256,
+            100_000,
+            vec![NpkgCoreIsaProfile::X86_64Avx2],
+        );
+        let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.prod_pk,
+            signature: &sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+
+        let mut rt = AgentEvalRuntime::new();
+        let cold = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"hello-verified-ai-agent",
+                &grant,
+            )
+            .expect("cold statement-bound eval must succeed");
+        assert!(!cold.cache_hit);
+        assert!(cold.admitted);
+        assert!(!cold.independent_kernel_verified);
+        assert_eq!(cold.output_bytes, 32);
+        assert_eq!(rt.cold_admissions(), 1);
+        assert_eq!(rt.warm_hits(), 0);
+
+        let warm = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"hello-verified-ai-agent",
+                &grant,
+            )
+            .expect("warm cached eval must succeed");
+        assert!(warm.cache_hit);
+        assert_eq!(warm.output_hex, cold.output_hex);
+        assert_eq!(rt.warm_hits(), 1);
+        assert!(
+            warm.total_us < 2_000,
+            "warm proof-carrying eval latency {} us exceeded < 2,000 us target",
+            warm.total_us
+        );
+        eprintln!(
+            "[AGENT_EVAL_LATENCY] cold_replay_us={} warm_exec_us={} warm_total_us={} kernel_steps={}",
+            cold.cold_replay_us, warm.warm_exec_us, warm.total_us, cold.kernel_steps_used
+        );
+    }
+
+    #[test]
+    fn adversarial_rejects_tampered_elf_unbound_nld1_dev_key_caps_isa_wx_and_rx_gaps() {
+        let fx = build_eval_fixture();
+        let clean_elf = build_minimal_elf_carrier(false);
+        let (npkg, sig) = build_signed_v3_pkg(
+            &fx,
+            0x55,
+            NpkgCoreIsaProfile::X86_64Avx2,
+            &clean_elf,
+            &fx.prod_signer,
+        );
+        let grant = EvalCapGrant::strict(
+            64,
+            64,
+            100_000,
+            vec![NpkgCoreIsaProfile::X86_64Avx2],
+        );
+        let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.prod_pk,
+            signature: &sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        let mut rt = AgentEvalRuntime::new();
+
+        // 1. Tampered ELF byte inside .npkg v3 payload -> fail closed
+        let mut tampered = npkg.clone();
+        let last_payload_idx = tampered.len() / 2;
+        tampered[last_payload_idx] ^= 0xff;
+        let err_tamper = rt
+            .eval(
+                &tampered,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"ok",
+                &grant,
+            )
+            .expect_err("tampered .npkg byte MUST fail closed");
+        assert_eq!(err_tamper.code(), E_EVAL_PAYLOAD_TAMPERED);
+
+        // 2. Unbound NLD1 (empty expected_statements OR wrong theorem AST) -> fail closed
+        let empty_stmts: BTreeMap<(String, String), OptionBNoStdExprAst> = BTreeMap::new();
+        let err_unbound = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &empty_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"ok",
+                &grant,
+            )
+            .expect_err("empty expected_statements MUST fail closed");
+        assert_eq!(err_unbound.code(), E_EVAL_UNBOUND_STATEMENT);
+
+        let mut wrong_stmts = BTreeMap::new();
+        wrong_stmts.insert(
+            (
+                NpkgCoreIsaProfile::X86_64Avx2.as_str().to_string(),
+                "ai_eval_kernel".to_string(),
+            ),
+            OptionBNoStdExprAst::Sort(0),
+        );
+        let err_wrong_stmt = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &wrong_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"ok",
+                &grant,
+            )
+            .expect_err("mismatched expected statement AST MUST fail closed");
+        assert_eq!(err_wrong_stmt.code(), E_EVAL_UNBOUND_STATEMENT);
+
+        // 3. Dev-key signature (DEV_CI_LMS_PUBKEY_BLAKE3) -> fail closed
+        let (dev_npkg, dev_sig) = build_signed_v3_pkg(
+            &fx,
+            0x56,
+            NpkgCoreIsaProfile::X86_64Avx2,
+            &clean_elf,
+            &fx.dev_signer,
+        );
+        let dev_auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.dev_pk,
+            signature: &dev_sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        let err_dev = rt
+            .eval(
+                &dev_npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &dev_auth,
+                "ai_eval_kernel",
+                b"ok",
+                &grant,
+            )
+            .expect_err("DEV_CI_LMS_PUBKEY_BLAKE3 MUST be rejected fail-closed");
+        assert_eq!(err_dev.code(), E_EVAL_DEV_KEY_FORBIDDEN);
+
+        // 4. Input exceeding EvalCapGrant.max_input_bytes -> fail closed
+        let oversized = vec![0xabu8; 65];
+        let err_in = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                &oversized,
+                &grant,
+            )
+            .expect_err("input exceeding grant.max_input_bytes MUST fail closed");
+        assert_eq!(err_in.code(), E_EVAL_CAP_INPUT_EXCEEDED);
+
+        // 5. Output exceeding EvalCapGrant.max_output_bytes -> fail closed
+        let tiny_out_grant = EvalCapGrant::strict(
+            64,
+            16,
+            100_000,
+            vec![NpkgCoreIsaProfile::X86_64Avx2],
+        );
+        let err_out = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"ok",
+                &tiny_out_grant,
+            )
+            .expect_err("output exceeding grant.max_output_bytes MUST fail closed");
+        assert_eq!(err_out.code(), E_EVAL_CAP_OUTPUT_EXCEEDED);
+
+        // 6. Wrong ISA -> fail closed
+        let arm_only_grant = EvalCapGrant::strict(
+            64,
+            64,
+            100_000,
+            vec![NpkgCoreIsaProfile::Aarch64Neon],
+        );
+        let err_isa = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"ok",
+                &arm_only_grant,
+            )
+            .expect_err("disallowed ISA MUST fail closed");
+        assert_eq!(err_isa.code(), E_EVAL_ISA_FORBIDDEN);
+
+        // 7. ELF64 W+X segment (PF_W | PF_X) -> fail closed
+        let wx_elf = build_minimal_elf_carrier(true);
+        let wx_err = check_elf_payload_wx(&wx_elf, NpkgCoreIsaProfile::X86_64Avx2)
+            .expect_err("W+X ELF64 PT_LOAD MUST fail closed");
+        assert_eq!(wx_err.code(), E_EVAL_WX_VIOLATION);
+
+        // 8. Unverified RX gap byte outside verified symbol span -> fail closed
+        let sym = VerifiedEvalSymbol {
+            name: "ai_eval_kernel".to_string(),
+            isa: NpkgCoreIsaProfile::X86_64Avx2,
+            exec_offset: 0,
+            size_bytes: 16,
+            stack_bound_bytes: 0,
+            spec_id: [0x55; 32],
+            artifact_blake3: [0x11; 32],
+            nld1_blake3: [0x22; 32],
+            target_root: "AgentEvalThm".to_string(),
+        };
+        let mut dirty_rx = [0x90u8; 32];
+        dirty_rx[24] = 0xc3; // unverified `ret` gadget in gap
+        let gap_err = check_zero_unverified_rx_gaps(&dirty_rx, &[sym])
+            .expect_err("unverified RX gap byte MUST fail closed");
+        assert_eq!(gap_err.code(), E_EVAL_UNVERIFIED_RX_GAP);
+
+        // 9. Steps budget overshoot -> fail closed
+        let tiny_steps_grant = EvalCapGrant::strict(
+            64,
+            64,
+            1,
+            vec![NpkgCoreIsaProfile::X86_64Avx2],
+        );
+        let err_steps = rt
+            .eval(
+                &npkg,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth,
+                "ai_eval_kernel",
+                b"ok",
+                &tiny_steps_grant,
+            )
+            .expect_err("steps exceeding max_steps MUST fail closed");
+        assert_eq!(err_steps.code(), E_EVAL_CAP_STEPS_EXCEEDED);
+    }
+
+    #[test]
+    fn bounded_lru_cache_evicts_oldest_without_unbounded_growth() {
+        let fx = build_eval_fixture();
+        let clean_elf = build_minimal_elf_carrier(false);
+        let grant = EvalCapGrant::strict(
+            128,
+            64,
+            100_000,
+            vec![NpkgCoreIsaProfile::X86_64Avx2],
+        );
+        let mut rt = AgentEvalRuntime::with_capacity(3).expect("cap=3");
+        assert_eq!(rt.cache_capacity(), 3);
+
+        let mut pkgs = Vec::new();
+        for salt in 1u8..=6u8 {
+            pkgs.push(build_signed_v3_pkg(
+                &fx,
+                salt,
+                NpkgCoreIsaProfile::X86_64Avx2,
+                &clean_elf,
+                &fx.prod_signer,
+            ));
+        }
+
+        for (npkg, sig) in &pkgs {
+            let auth = NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: &fx.prod_pk,
+                signature: sig,
+                custody: ReleaseKeyCustodyProfile::ProductionRelease,
+            };
+            let rec = rt
+                .eval(
+                    npkg,
+                    &fx.checkpoint,
+                    &fx.expected_stmts,
+                    &auth,
+                    "ai_eval_kernel",
+                    b"lru",
+                    &grant,
+                )
+                .expect("admit pkg");
+            assert!(!rec.cache_hit);
+            assert!(rt.cache_len() <= 3, "LRU cache exceeded hard cap");
+        }
+        assert_eq!(rt.cache_len(), 3);
+
+        // Most recent package (index 5) MUST be a warm hit; oldest (index 0) was evicted.
+        let auth_newest = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.prod_pk,
+            signature: &pkgs[5].1,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        let hit = rt
+            .eval(
+                &pkgs[5].0,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth_newest,
+                "ai_eval_kernel",
+                b"lru",
+                &grant,
+            )
+            .expect("newest warm hit");
+        assert!(hit.cache_hit);
+
+        let auth_oldest = NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &fx.prod_pk,
+            signature: &pkgs[0].1,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        };
+        let miss = rt
+            .eval(
+                &pkgs[0].0,
+                &fx.checkpoint,
+                &fx.expected_stmts,
+                &auth_oldest,
+                "ai_eval_kernel",
+                b"lru",
+                &grant,
+            )
+            .expect("oldest re-admit after eviction");
+        assert!(!miss.cache_hit);
+        assert_eq!(rt.cache_len(), 3);
+    }
+}

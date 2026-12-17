@@ -76,6 +76,14 @@ impl Parser {
     fn parse_type(&mut self) -> Result<RustType, TranspileError> {
         let tok = self.bump();
         match tok.kind {
+            TokenKind::Star => {
+                return Err(TranspileError::with_span(
+                    "E_R2N_RAW_POINTER_FORBIDDEN",
+                    tok.span,
+                    "raw pointer types (`*const T` / `*mut T`) are forbidden in Noble SSA",
+                )
+                .with_hint("use safe bounded slices (`&[u8]` / `&mut [u8]`) with `@pre readable_const`"));
+            }
             TokenKind::Amp => {
                 let is_mut = if self.peek().kind == TokenKind::Mut {
                     self.bump();
@@ -216,6 +224,30 @@ impl Parser {
             TokenKind::Let => self.parse_let(),
             TokenKind::If => self.parse_if(),
             TokenKind::For => self.parse_for(),
+            TokenKind::While | TokenKind::Loop => {
+                let tok = self.bump();
+                Err(TranspileError::with_span(
+                    "E_R2N_UNBOUNDED_LOOP_FORBIDDEN",
+                    tok.span,
+                    "unbounded `while` / `loop` constructs are forbidden in Noble SSA; use bounded `for i in 0..N`",
+                ))
+            }
+            TokenKind::Unsafe => {
+                let tok = self.bump();
+                Err(TranspileError::with_span(
+                    "E_R2N_UNSAFE_FORBIDDEN",
+                    tok.span,
+                    "`unsafe` blocks are forbidden in the safe Rust-to-NSSA lifter",
+                ))
+            }
+            TokenKind::Goto => {
+                let tok = self.bump();
+                Err(TranspileError::with_span(
+                    "E_R2N_UNSUPPORTED",
+                    tok.span,
+                    "`goto` is forbidden in structured Noble SSA",
+                ))
+            }
             TokenKind::Break => {
                 let tok = self.bump();
                 self.expect(&TokenKind::Semi, "`;` after `break`")?;
@@ -614,6 +646,23 @@ impl Parser {
                     span,
                 })
             }
+            TokenKind::Tilde => {
+                let span = self.bump().span;
+                let expr = self.parse_unary()?;
+                Ok(RustExpr::Unary {
+                    op: UnaryOp::BitNot,
+                    expr: Box::new(expr),
+                    span,
+                })
+            }
+            TokenKind::Star | TokenKind::Amp => {
+                let tok = self.bump();
+                Err(TranspileError::with_span(
+                    "E_R2N_RAW_POINTER_FORBIDDEN",
+                    tok.span,
+                    "raw pointer dereference (`*`) and address-of (`&`) expressions are forbidden in Noble SSA",
+                ))
+            }
             _ => self.parse_postfix(),
         }
     }
@@ -629,12 +678,16 @@ impl Parser {
                 "wrapping_add" => BinOp::WrappingAdd,
                 "wrapping_sub" => BinOp::WrappingSub,
                 "wrapping_mul" => BinOp::WrappingMul,
+                "rotate_left" => BinOp::Rotl64,
+                "rotate_right" => BinOp::Rotr64,
+                "rotate_left_u32" => BinOp::Rotl32,
+                "rotate_right_u32" => BinOp::Rotr32,
                 other => {
                     return Err(TranspileError::with_span(
                         "E_R2N_UNSUPPORTED",
                         mspan,
                         format!(
-                            "unsupported method `.{other}(...)` (supported: wrapping_add, wrapping_sub, wrapping_mul)"
+                            "unsupported method `.{other}(...)` (supported: wrapping_add, wrapping_sub, wrapping_mul, rotate_left, rotate_right, rotate_left_u32, rotate_right_u32)"
                         ),
                     ));
                 }
@@ -690,12 +743,51 @@ impl Parser {
                     })
                 } else if self.peek().kind == TokenKind::LParen {
                     self.bump();
-                    let args = self.parse_arg_list()?;
-                    Ok(RustExpr::HelperCall {
-                        name,
-                        args,
-                        span: tok.span,
-                    })
+                    let mut args = self.parse_arg_list()?;
+                    match name.as_str() {
+                        "rotl32" | "rotr32" | "rotl64" | "rotr64" => {
+                            if args.len() != 2 {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_PARSE",
+                                    tok.span,
+                                    format!("`{name}` expects 2 arguments (val, shift), got {}", args.len()),
+                                ));
+                            }
+                            let rhs = args.remove(1);
+                            let lhs = args.remove(0);
+                            let op = match name.as_str() {
+                                "rotl32" => BinOp::Rotl32,
+                                "rotr32" => BinOp::Rotr32,
+                                "rotl64" => BinOp::Rotl64,
+                                _ => BinOp::Rotr64,
+                            };
+                            Ok(RustExpr::Binary {
+                                op,
+                                lhs: Box::new(lhs),
+                                rhs: Box::new(rhs),
+                                span: tok.span,
+                            })
+                        }
+                        "bitnot" => {
+                            if args.len() != 1 {
+                                return Err(TranspileError::with_span(
+                                    "E_R2N_PARSE",
+                                    tok.span,
+                                    format!("`bitnot` expects 1 argument, got {}", args.len()),
+                                ));
+                            }
+                            Ok(RustExpr::Unary {
+                                op: UnaryOp::BitNot,
+                                expr: Box::new(args.remove(0)),
+                                span: tok.span,
+                            })
+                        }
+                        _ => Ok(RustExpr::HelperCall {
+                            name,
+                            args,
+                            span: tok.span,
+                        }),
+                    }
                 } else {
                     Ok(RustExpr::Var {
                         name,
@@ -790,7 +882,80 @@ pub fn parse_contract_expr(expr: &str, span: SourceSpan) -> Result<RustExpr, Tra
     Ok(parsed)
 }
 
-fn validate_contracts(func: &RustFn) -> Result<(), TranspileError> {
+fn check_no_recursion_expr(fn_name: &str, expr: &RustExpr) -> Result<(), TranspileError> {
+    match expr {
+        RustExpr::HelperCall { name, args, span } => {
+            if name == fn_name {
+                return Err(TranspileError::with_span(
+                    "E_R2N_RECURSION_FORBIDDEN",
+                    *span,
+                    format!("recursive call to `{fn_name}` is forbidden in Noble SSA (use bounded loops)"),
+                ));
+            }
+            for a in args {
+                check_no_recursion_expr(fn_name, a)?;
+            }
+            Ok(())
+        }
+        RustExpr::Unary { op: _, expr, span: _ } | RustExpr::Cast { expr, ty: _, span: _ } => {
+            check_no_recursion_expr(fn_name, expr)
+        }
+        RustExpr::Binary { op: _, lhs, rhs, span: _ } => {
+            check_no_recursion_expr(fn_name, lhs)?;
+            check_no_recursion_expr(fn_name, rhs)
+        }
+        RustExpr::Index { buf: _, idx, span: _ } => check_no_recursion_expr(fn_name, idx),
+        RustExpr::IntLit { .. } | RustExpr::BoolLit { .. } | RustExpr::Var { .. } => Ok(()),
+    }
+}
+
+fn check_no_recursion_stmts(fn_name: &str, stmts: &[RustStmt]) -> Result<(), TranspileError> {
+    for stmt in stmts {
+        match stmt {
+            RustStmt::Let { name: _, mutable: _, ty: _, init, span: _ } => {
+                check_no_recursion_expr(fn_name, init)?;
+            }
+            RustStmt::Assign { name: _, op: _, value, span: _ } => {
+                check_no_recursion_expr(fn_name, value)?;
+            }
+            RustStmt::IndexAssign { buf: _, idx, value, span: _ } => {
+                check_no_recursion_expr(fn_name, idx)?;
+                check_no_recursion_expr(fn_name, value)?;
+            }
+            RustStmt::HelperStmt { name, args, span } => {
+                if name == fn_name {
+                    return Err(TranspileError::with_span(
+                        "E_R2N_RECURSION_FORBIDDEN",
+                        *span,
+                        format!("recursive call to `{fn_name}` is forbidden in Noble SSA"),
+                    ));
+                }
+                for a in args {
+                    check_no_recursion_expr(fn_name, a)?;
+                }
+            }
+            RustStmt::If { cond, then_body, else_body, span: _ } => {
+                check_no_recursion_expr(fn_name, cond)?;
+                check_no_recursion_stmts(fn_name, then_body)?;
+                check_no_recursion_stmts(fn_name, else_body)?;
+            }
+            RustStmt::ForRange { iter: _, end, body, span: _ } => {
+                check_no_recursion_expr(fn_name, end)?;
+                check_no_recursion_stmts(fn_name, body)?;
+            }
+            RustStmt::BreakIf { cond, span: _ } => check_no_recursion_expr(fn_name, cond)?,
+            RustStmt::Return { value, span: _ } => check_no_recursion_expr(fn_name, value)?,
+            RustStmt::Break { span: _ } => {}
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_contracts(func: &RustFn) -> Result<(), TranspileError> {
+    check_no_recursion_stmts(&func.name, &func.body)?;
+    for req in &func.contracts.requires {
+        validate_clause_expr(&req.expr, req.span, "@requires")?;
+    }
     let param_names: BTreeSet<&str> = func.params.iter().map(|p| p.name.as_str()).collect();
     let param_count = func.params.len();
 

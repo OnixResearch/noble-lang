@@ -27,6 +27,8 @@ extern crate std;
 #[cfg(feature = "posix-host")]
 pub mod admit;
 #[cfg(feature = "posix-host")]
+pub mod agent_eval;
+#[cfg(feature = "posix-host")]
 pub mod cache;
 #[cfg(feature = "posix-host")]
 pub mod daemon;

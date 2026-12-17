@@ -17,6 +17,11 @@ pub enum TokenKind {
     Else,
     For,
     In,
+    While,
+    Loop,
+    Unsafe,
+    Const,
+    Goto,
     Return,
     Break,
     As,
@@ -44,6 +49,7 @@ pub enum TokenKind {
     Pipe,
     Caret,
     Bang,
+    Tilde,
     Shl,
     Shr,
     Eq,
@@ -55,6 +61,8 @@ pub enum TokenKind {
     Ge,
     AmpAmp,
     PipePipe,
+    PlusPlus,
+    MinusMinus,
     PlusEq,
     MinusEq,
     PipeEq,
@@ -195,7 +203,23 @@ fn parse_doc_contract_comment(
     comment_start_col: usize,
     contracts: &mut ContractAnnotations,
 ) -> Result<(), TranspileError> {
-    let Some(after_doc) = comment.strip_prefix("///") else {
+    let (prefix_len, after_doc) = if let Some(rest) = comment.strip_prefix("///") {
+        (3usize, rest)
+    } else if let Some(rest) = comment.strip_prefix("//") {
+        let trimmed_rest = rest.trim_start();
+        if trimmed_rest.starts_with("@requires")
+            || trimmed_rest.starts_with("@ensures")
+            || trimmed_rest.starts_with("@invariant")
+            || trimmed_rest.starts_with("@pre")
+            || trimmed_rest.starts_with("@post")
+            || trimmed_rest.starts_with("@inv")
+            || trimmed_rest.starts_with("@ct")
+        {
+            (2usize, rest)
+        } else {
+            return Ok(());
+        }
+    } else {
         return Ok(());
     };
     let leading_ws = after_doc
@@ -204,9 +228,81 @@ fn parse_doc_contract_comment(
         .count();
     let trimmed = after_doc.trim();
     let col = comment_start_col
-        .saturating_add(3)
+        .saturating_add(prefix_len)
         .saturating_add(leading_ws);
     let span = SourceSpan::new(line, col);
+
+    if trimmed == "@requires" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@requires` annotation",
+        )
+        .with_hint("e.g. `/// @requires len <= 64`"));
+    }
+    if let Some(req_body) = trimmed.strip_prefix("@requires ") {
+        let expr = req_body.trim();
+        if expr.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "empty `@requires` annotation",
+            ));
+        }
+        contracts.requires.push(ContractClause {
+            span,
+            expr: expr.to_string(),
+        });
+        return Ok(());
+    }
+
+    if trimmed == "@ensures" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@ensures` annotation",
+        )
+        .with_hint("e.g. `/// @ensures ret >= 0`"));
+    }
+    if let Some(ens_body) = trimmed.strip_prefix("@ensures ") {
+        let expr = ens_body.trim();
+        if expr.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "empty `@ensures` annotation",
+            ));
+        }
+        contracts.post.push(ContractClause {
+            span,
+            expr: expr.to_string(),
+        });
+        return Ok(());
+    }
+
+    if trimmed == "@invariant" {
+        return Err(TranspileError::with_span(
+            "E_R2N_CONTRACT_SYNTAX",
+            span,
+            "empty `@invariant` annotation",
+        )
+        .with_hint("e.g. `/// @invariant i <= len`"));
+    }
+    if let Some(inv_body) = trimmed.strip_prefix("@invariant ") {
+        let expr = inv_body.trim();
+        if expr.is_empty() {
+            return Err(TranspileError::with_span(
+                "E_R2N_CONTRACT_SYNTAX",
+                span,
+                "empty `@invariant` annotation",
+            ));
+        }
+        contracts.inv.push(ContractClause {
+            span,
+            expr: expr.to_string(),
+        });
+        return Ok(());
+    }
 
     if trimmed == "@pre" {
         return Err(TranspileError::with_span(
@@ -316,6 +412,14 @@ fn parse_int_literal(raw: &str, span: SourceSpan) -> Result<(u64, bool), Transpi
     } else if let Some(s) = raw.strip_suffix("u8") {
         (s, false)
     } else if let Some(s) = raw.strip_suffix("usize") {
+        (s, false)
+    } else if let Some(s) = raw.strip_suffix("ULL").or_else(|| raw.strip_suffix("ull")) {
+        (s, false)
+    } else if let Some(s) = raw.strip_suffix("UL").or_else(|| raw.strip_suffix("ul")) {
+        (s, false)
+    } else if let Some(s) = raw.strip_suffix("LL").or_else(|| raw.strip_suffix("ll")) {
+        (s, true)
+    } else if let Some(s) = raw.strip_suffix('U').or_else(|| raw.strip_suffix('u')) {
         (s, false)
     } else {
         (raw, false)
@@ -441,6 +545,11 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
                 "else" => TokenKind::Else,
                 "for" => TokenKind::For,
                 "in" => TokenKind::In,
+                "while" => TokenKind::While,
+                "loop" => TokenKind::Loop,
+                "unsafe" => TokenKind::Unsafe,
+                "const" => TokenKind::Const,
+                "goto" => TokenKind::Goto,
                 "return" => TokenKind::Return,
                 "break" => TokenKind::Break,
                 "as" => TokenKind::As,
@@ -485,6 +594,8 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
             (b'>', Some(b'=')) => Some(TokenKind::Ge),
             (b'&', Some(b'&')) => Some(TokenKind::AmpAmp),
             (b'|', Some(b'|')) => Some(TokenKind::PipePipe),
+            (b'+', Some(b'+')) => Some(TokenKind::PlusPlus),
+            (b'-', Some(b'-')) => Some(TokenKind::MinusMinus),
             (b'+', Some(b'=')) => Some(TokenKind::PlusEq),
             (b'-', Some(b'=')) => Some(TokenKind::MinusEq),
             (b'|', Some(b'=')) => Some(TokenKind::PipeEq),
@@ -520,6 +631,7 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
             b'|' => TokenKind::Pipe,
             b'^' => TokenKind::Caret,
             b'!' => TokenKind::Bang,
+            b'~' => TokenKind::Tilde,
             b'=' => TokenKind::Eq,
             b'<' => TokenKind::Lt,
             b'>' => TokenKind::Gt,

@@ -15,6 +15,7 @@
 pub mod baremetal_npkg;
 #[cfg(feature = "std")]
 mod manifest_elf;
+pub mod stdlib_cabi;
 
 use core::ffi::c_char;
 use core::mem::size_of;
@@ -212,6 +213,20 @@ pub enum AbiStatus {
     Nld1KernelRejected = -317,
     Nld1DeltaPinMismatch = -318,
     Nld1BasePinMismatch = -319,
+
+    // Verified C-ABI Stdlib (`stdlib_cabi`) errors
+    StdlibJsonSyntax = -401,
+    StdlibJsonDuplicateKey = -402,
+    StdlibJsonDepthExceeded = -403,
+    StdlibJsonInvalidEscape = -404,
+    StdlibJsonTrailingGarbage = -405,
+    StdlibInvalidUtf8 = -406,
+    StdlibDnsInvalid = -407,
+    StdlibAsn1DerInvalid = -408,
+    StdlibMcpLen = -409,
+    StdlibMcpForbiddenChar = -410,
+    StdlibMcpTraversal = -411,
+    StdlibMcpMethodDenied = -412,
 }
 
 impl AbiStatus {
@@ -518,6 +533,18 @@ impl AbiStatus {
             -317 => b"E_NLD1_KERNEL_REJECTED\0",
             -318 => b"E_NLD1_DELTA_PIN_MISMATCH\0",
             -319 => b"E_NLD1_BASE_PIN_MISMATCH\0",
+            -401 => b"E_STDLIB_JSON_SYNTAX\0",
+            -402 => b"E_STDLIB_JSON_DUPLICATE_KEY\0",
+            -403 => b"E_STDLIB_JSON_DEPTH_EXCEEDED\0",
+            -404 => b"E_STDLIB_JSON_INVALID_ESCAPE\0",
+            -405 => b"E_STDLIB_JSON_TRAILING_GARBAGE\0",
+            -406 => b"E_STDLIB_INVALID_UTF8\0",
+            -407 => b"E_STDLIB_DNS_INVALID\0",
+            -408 => b"E_STDLIB_ASN1_DER_INVALID\0",
+            -409 => b"E_STDLIB_MCP_LEN\0",
+            -410 => b"E_STDLIB_MCP_FORBIDDEN_CHAR\0",
+            -411 => b"E_STDLIB_MCP_TRAVERSAL\0",
+            -412 => b"E_STDLIB_MCP_METHOD_DENIED\0",
             _ => b"E_ABI_UNKNOWN_STATUS\0",
         }
     }

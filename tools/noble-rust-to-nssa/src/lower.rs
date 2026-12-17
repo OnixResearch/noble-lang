@@ -104,6 +104,12 @@ impl Lowerer {
                         self.emit(format!("{dst} = i64.eq {v}, {z}"));
                         Ok((dst, RustType::Bool))
                     }
+                    UnaryOp::BitNot => {
+                        let all_ones = self.emit_const(u64::MAX);
+                        let dst = self.fresh_tmp();
+                        self.emit(format!("{dst} = i64.xor {v}, {all_ones}"));
+                        Ok((dst, RustType::U64))
+                    }
                 }
             }
             RustExpr::Cast { expr, ty, span } => {
@@ -249,6 +255,53 @@ impl Lowerer {
                         "i64.shr",
                         if signed { RustType::I64 } else { RustType::U64 },
                     ),
+                    BinOp::Rotl32 | BinOp::Rotr32 => {
+                        let mask32 = self.emit_const(0xffff_ffff);
+                        let val32 = self.fresh_tmp();
+                        self.emit(format!("{val32} = i64.and {l_ssa}, {mask32}"));
+                        let mask31 = self.emit_const(31);
+                        let sh = self.fresh_tmp();
+                        self.emit(format!("{sh} = i64.and {r_ssa}, {mask31}"));
+                        let c32 = self.emit_const(32);
+                        let inv_raw = self.fresh_tmp();
+                        self.emit(format!("{inv_raw} = i64.sub {c32}, {sh}"));
+                        let inv = self.fresh_tmp();
+                        self.emit(format!("{inv} = i64.and {inv_raw}, {mask31}"));
+                        let p1 = self.fresh_tmp();
+                        let p2 = self.fresh_tmp();
+                        if matches!(op, BinOp::Rotl32) {
+                            self.emit(format!("{p1} = i64.shl {val32}, {sh}"));
+                            self.emit(format!("{p2} = i64.shr {val32}, {inv}"));
+                        } else {
+                            self.emit(format!("{p1} = i64.shr {val32}, {sh}"));
+                            self.emit(format!("{p2} = i64.shl {val32}, {inv}"));
+                        }
+                        let joined = self.fresh_tmp();
+                        self.emit(format!("{joined} = i64.or {p1}, {p2}"));
+                        self.emit(format!("{dst} = i64.and {joined}, {mask32}"));
+                        return Ok((dst, RustType::U32));
+                    }
+                    BinOp::Rotl64 | BinOp::Rotr64 => {
+                        let mask63 = self.emit_const(63);
+                        let sh = self.fresh_tmp();
+                        self.emit(format!("{sh} = i64.and {r_ssa}, {mask63}"));
+                        let c64 = self.emit_const(64);
+                        let inv_raw = self.fresh_tmp();
+                        self.emit(format!("{inv_raw} = i64.sub {c64}, {sh}"));
+                        let inv = self.fresh_tmp();
+                        self.emit(format!("{inv} = i64.and {inv_raw}, {mask63}"));
+                        let p1 = self.fresh_tmp();
+                        let p2 = self.fresh_tmp();
+                        if matches!(op, BinOp::Rotl64) {
+                            self.emit(format!("{p1} = i64.shl {l_ssa}, {sh}"));
+                            self.emit(format!("{p2} = i64.shr {l_ssa}, {inv}"));
+                        } else {
+                            self.emit(format!("{p1} = i64.shr {l_ssa}, {sh}"));
+                            self.emit(format!("{p2} = i64.shl {l_ssa}, {inv}"));
+                        }
+                        self.emit(format!("{dst} = i64.or {p1}, {p2}"));
+                        return Ok((dst, RustType::U64));
+                    }
                     BinOp::Eq => ("i64.eq", RustType::Bool),
                     BinOp::Ne => ("i64.ne", RustType::Bool),
                     BinOp::Lt => (if signed { "i64.slt" } else { "i64.ult" }, RustType::Bool),
@@ -548,11 +601,16 @@ impl Lowerer {
             "// Generated deterministically by tools/noble-rust-to-nssa from `{}` (UNTRUSTED transpiler; TCB verifies ONLY this .nssa + frozen spec_id).",
             func.name
         ));
+        for req in &func.contracts.requires {
+            self.lines.push(format!("// @requires {}", req.expr));
+        }
         for post in &func.contracts.post {
             self.lines.push(format!("// @contract.post {}", post.expr));
+            self.lines.push(format!("// @ensures {}", post.expr));
         }
         for inv in &func.contracts.inv {
             self.lines.push(format!("// @contract.inv {}", inv.expr));
+            self.lines.push(format!("// @invariant {}", inv.expr));
         }
         if let Some(ct) = &func.contracts.ct {
             let mut parts = Vec::new();
@@ -608,11 +666,9 @@ impl Lowerer {
     }
 }
 
-/// Transpile a clean pure Rust-subset function into canonical `.nssa`, run the fast
-/// contract & concrete boundary/counterexample pre-checker, and verify the emitted `.nssa`
-/// immediately through the TCB `noble-ssa-ast` parser to obtain its exact `ssa_blake3`.
-pub fn transpile_rust_to_nssa(rust_src: &str) -> Result<TranspileOutput, TranspileError> {
-    let func = parse_rust_subset(rust_src)?;
+/// Transpile a pre-parsed [`RustFn`] (from Rust-subset or C-subset frontend) into canonical
+/// `.nssa`, run the fast contract & boundary pre-checker, and verify immediately via `noble-ssa-ast`.
+pub fn lower_parsed_fn_to_nssa(func: RustFn) -> Result<TranspileOutput, TranspileError> {
     let report = precheck_rust_fn(&func)?;
     let nssa_source = Lowerer::new().lower_fn(&func)?;
     let parsed = parse_store_world_ssa(&nssa_source).map_err(|e| {
@@ -642,4 +698,12 @@ pub fn transpile_rust_to_nssa(rust_src: &str) -> Result<TranspileOutput, Transpi
         contracts: func.contracts,
         precheck_vectors_run: report.vectors_checked,
     })
+}
+
+/// Transpile a clean pure Rust-subset function into canonical `.nssa`, run the fast
+/// contract & concrete boundary/counterexample pre-checker, and verify the emitted `.nssa`
+/// immediately through the TCB `noble-ssa-ast` parser to obtain its exact `ssa_blake3`.
+pub fn transpile_rust_to_nssa(rust_src: &str) -> Result<TranspileOutput, TranspileError> {
+    let func = parse_rust_subset(rust_src)?;
+    lower_parsed_fn_to_nssa(func)
 }

@@ -4,6 +4,8 @@
 //! and Automatic 4-Layer Dual-Spec Dossier / 100% Mutation-Kill Gate Synthesizer.
 
 pub mod ast;
+pub mod c_subset;
+pub mod diff_fuzz;
 pub mod dossier;
 pub mod lexer;
 pub mod lower;
@@ -16,11 +18,17 @@ pub use ast::{
     ContractAnnotations, ContractClause, CtPolicyAnnotation, RustFn, SourceSpan, TranspileError,
     TranspileOutput,
 };
+pub use c_subset::{lift_source_to_nssa, parse_c_subset, transpile_c_to_nssa};
+pub use diff_fuzz::{
+    eval_nssa_program, render_lifted_dossier_json, run_differential_fuzz,
+    synthesize_lifted_dossier_manifest, DeterministicRng, DiffFuzzReceipt, LiftedDossierManifest,
+    NssaArg,
+};
 pub use dossier::{
     blake3_domain_hex, canonical_json_string, render_dossier_markdown, synthesize_frozen_dossier,
     DossierError, FrozenSpecDossier,
 };
-pub use lower::transpile_rust_to_nssa;
+pub use lower::{lower_parsed_fn_to_nssa, transpile_rust_to_nssa};
 pub use parser::parse_rust_subset;
 pub use precheck::{precheck_rust_fn, PrecheckReport};
 
