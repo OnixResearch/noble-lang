@@ -7,9 +7,12 @@
 #                             on `vein 9841e63+`; falls back to `--find-algo-equiv` on legacy pin
 #                             unless `VEIN_REQUIRE_HEAD=1`)
 #   2. `schema-drift`       : `--check-schema-drift --fail-on-schema-drift` across TCB crates + tools
+#                             (+ 5-SDK Rust/C/Python/TypeScript/Go cross-language schema-drift audit
+#                             when `vein` supports `nssa,c,go`)
 #   3. `rust-nickel-drift`  : `--check-rust-nickel-drift --fail-on-weaker-rust-nickel-drift
-#                             --emit-lean-certs` on `vein 9841e63+` (falls back to Nickel seam scan
-#                             on legacy pin unless `VEIN_REQUIRE_HEAD=1`)
+#                             --emit-lean-certs` (+ `--verify-triple-kernel` strict 8 MiB `nanoda_bin`
+#                             + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh` when
+#                             supported by `vein`, plus optional standalone `VEIN_TRIPLE_KERNEL_TARGETS`)
 #   4. `arch-audit`         : `--audit-arch` FCIS pure-core carving & dependency coupling audit
 #
 # Validate:
@@ -28,6 +31,8 @@ let audit_env = [
   { key = "VEIN_REQUIRE_HEAD", value = "0" },
   { key = "VEIN_DIFF_BASE", value = "" },
   { key = "VEIN_MNEME_OUT", value = "" },
+  { key = "VEIN_FAIL_ON_SDK_DRIFT", value = "0" },
+  { key = "VEIN_TRIPLE_KERNEL_TARGETS", value = "" },
   {
     key = "TCB_CRATES",
     value = "crates/noble-pcc-elf-core crates/noble-pcc-core crates/noble-verify-core crates/noble-witness-check crates/noble-ssa-ast crates/noble-pcc",
@@ -35,6 +40,10 @@ let audit_env = [
   {
     key = "TOOL_CRATES",
     value = "tools/noble-execd tools/noble-agent-firewall tools/noble-human-signer tools/noble-iroh-store tools/noble-pack",
+  },
+  {
+    key = "SDK_PATHS",
+    value = "crates/noble-verify-core tools/noble-pack/include examples/sdk-python examples/sdk-bun examples/sdk-go",
   },
 ] in
 
@@ -113,17 +122,31 @@ in
         printf 'semantic-drift-ok\n'
       "%,
 
-      # Stage 1: Cross-language schema drift gate (fail-closed on any drifted schema group).
+      # Stage 1: Cross-language schema drift gate (fail-closed on any drifted TCB/tool schema group,
+      # plus 5-SDK Rust/C/Python/TypeScript/Go schema-drift report when `vein` supports `nssa,c,go`).
       run_stage 1 600 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
         mkdir -p "$VEIN_AUDIT_OUT"
+        HELP="$("$VEIN_BIN" --help 2>&1 || true)"
         # shellcheck disable=SC2086
-        "$VEIN_BIN" --config "$VEIN_CONFIG" --json --check-schema-drift --fail-on-schema-drift $TCB_CRATES $TOOL_CRATES > "$VEIN_AUDIT_OUT/schema-drift.json"
+        "$VEIN_BIN" --config "$VEIN_CONFIG" --exclude "**/*_bench.c" --json --check-schema-drift --fail-on-schema-drift $TCB_CRATES $TOOL_CRATES > "$VEIN_AUDIT_OUT/schema-drift.json"
+        if printf '%s\n' "$HELP" | grep -Fq -- "nssa, c, go"; then
+          SDK_FAIL_FLAG=""
+          if [ "${VEIN_FAIL_ON_SDK_DRIFT:-0}" = "1" ]; then
+            SDK_FAIL_FLAG="--fail-on-schema-drift"
+          fi
+          # shellcheck disable=SC2086
+          "$VEIN_BIN" --config "$VEIN_CONFIG" --json --check-schema-drift $SDK_FAIL_FLAG $SDK_PATHS > "$VEIN_AUDIT_OUT/schema-drift-5sdk.json"
+        elif [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+          echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks nssa, c, go frontends" >&2
+          exit 2
+        fi
         printf 'schema-drift-ok\n'
       "%,
 
-      # Stage 2: Rust <-> Nickel contract drift (`vein 9841e63+`) or Nickel workflow seam audit.
+      # Stage 2: Rust <-> Nickel contract drift + `--verify-triple-kernel` (strict 8 MiB `nanoda_bin`
+      # + `con-ron --verified --jobs=1` + `leanchecker-paranoid --fresh`), or Nickel seam scan on legacy pin.
       run_stage 2 900 false m%"
         set -eu
         cd "${NOBLE_REPO_ROOT:-.}"
@@ -137,8 +160,18 @@ in
           if [ -n "${VEIN_DIFF_BASE:-}" ] && printf '%s\n' "$HELP" | grep -Fq -- "--diff-base"; then
             EXTRA_ARGS="$EXTRA_ARGS --diff-base $VEIN_DIFF_BASE"
           fi
+          if printf '%s\n' "$HELP" | grep -Fq -- "--verify-triple-kernel"; then
+            EXTRA_ARGS="$EXTRA_ARGS --verify-triple-kernel"
+          elif [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+            echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks --verify-triple-kernel" >&2
+            exit 2
+          fi
           # shellcheck disable=SC2086
           "$VEIN_BIN" --config "$VEIN_CONFIG" --check-rust-nickel-drift --fail-on-weaker-rust-nickel-drift --emit-lean-certs "$VEIN_AUDIT_OUT/RustNickelEquivCerts.lean" --json $EXTRA_ARGS $TCB_CRATES workflows > "$VEIN_AUDIT_OUT/rust-nickel-drift.json"
+          if [ -n "${VEIN_TRIPLE_KERNEL_TARGETS:-}" ] && printf '%s\n' "$HELP" | grep -Fq -- "--verify-triple-kernel"; then
+            # shellcheck disable=SC2086
+            "$VEIN_BIN" --verify-triple-kernel --json $VEIN_TRIPLE_KERNEL_TARGETS > "$VEIN_AUDIT_OUT/triple-kernel-audit.json"
+          fi
         else
           if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
             echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks --check-rust-nickel-drift" >&2

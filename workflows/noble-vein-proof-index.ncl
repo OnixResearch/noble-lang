@@ -7,8 +7,9 @@
 # DAG topology (native `merge` + `condition` fail-closed gate):
 #   0: `rust-verus-index`   -> builds Verus leaf-crate index across `noble-pcc-{elf-,}core`
 #   1: `lean-elab-index`    -> emits & runs isolated Lean dumper (`--emit-lean-dumper` /
-#                              `--lean-elab-json` / `--lang rust,lean --build-fleet-index` on
-#                              `vein 9841e63+`, or read-only Lean corpus manifest on legacy pin)
+#                              `--lang all --build-fleet-index` including `rust,lean,nssa,c,go`
+#                              across Verus cores, Lean proofs, `.nssa` kernels + `@inv` templates,
+#                              C headers, and Go SDK, or `--lang rust,lean` on `vein 9841e63`)
 #   2: `verify-zero-oleans` -> enforces Gate 5 (`0` `.olean` files in `verification/gpu-lower/proofs/`)
 #   3: `collect-index`      -> native Lattice `merge`
 #   4: `evaluate-index-gate`-> fail-closed completeness + zero-`.olean` evaluator
@@ -33,6 +34,9 @@ let index_env = [
   { key = "VEIN_REQUIRE_HEAD", value = "0" },
   { key = "VERUS_CORES", value = "crates/noble-pcc-elf-core crates/noble-pcc-core" },
   { key = "LEAN_PROOFS_DIR", value = "verification/gpu-lower/proofs" },
+  { key = "NSSA_KERNELS_DIR", value = "kernels" },
+  { key = "C_HEADERS_DIR", value = "tools/noble-pack/include" },
+  { key = "GO_SDK_DIR", value = "examples/sdk-go" },
 ] in
 
 let run_stage = fun node_id timeout pipe_stdin script =>
@@ -101,9 +105,19 @@ in
         if printf '%s\n' "$HELP" | grep -Fq -- "--emit-lean-dumper"; then
           "$VEIN_BIN" --emit-lean-dumper "$SCRATCH_DIR/DumpElab.lean"
           test -s "$SCRATCH_DIR/DumpElab.lean"
-          # Build unified Rust/Verus + Lean fleet index strictly reading `$LEAN_PROOFS_DIR` read-only.
-          # shellcheck disable=SC2086
-          "$VEIN_BIN" --config "$VEIN_CONFIG" --lang rust,lean --build-fleet-index "$VEIN_INDEX_OUT/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR"
+          # Build unified Verus + Lean + NSSA (`@inv` templates) + C + Go fleet index strictly
+          # reading `$LEAN_PROOFS_DIR` read-only (`0` stray `.olean`s).
+          if printf '%s\n' "$HELP" | grep -Fq -- "nssa, c, go"; then
+            # shellcheck disable=SC2086
+            "$VEIN_BIN" --config "$VEIN_CONFIG" --lang all --blocks --build-fleet-index "$VEIN_INDEX_OUT/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR" "$NSSA_KERNELS_DIR" "$C_HEADERS_DIR" "$GO_SDK_DIR"
+          else
+            if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
+              echo "ERROR: VEIN_REQUIRE_HEAD=1 but $VEIN_BIN lacks nssa, c, go frontends" >&2
+              exit 2
+            fi
+            # shellcheck disable=SC2086
+            "$VEIN_BIN" --config "$VEIN_CONFIG" --lang rust,lean --build-fleet-index "$VEIN_INDEX_OUT/verified-fleet-index.json" $VERUS_CORES "$LEAN_PROOFS_DIR"
+          fi
           test -s "$VEIN_INDEX_OUT/verified-fleet-index.json"
         else
           if [ "${VEIN_REQUIRE_HEAD:-0}" = "1" ]; then
