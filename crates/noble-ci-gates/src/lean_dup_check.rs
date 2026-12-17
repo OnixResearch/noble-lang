@@ -128,6 +128,8 @@ pub const ACTIVE_CORE_PROOF_FILES: &[&str] = &[
     "NobleLifecycleMonotonicity.lean",
     "NobleStandardsSpecLib.lean",
     "Aarch64NativeRefine.lean",
+    "Riscv64EncodingDiff.lean",
+    "Riscv64LowerRefinement.lean",
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]

@@ -3207,6 +3207,55 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-riscv64-encoding-diff = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-riscv64-encoding-diff";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Riscv64EncodingDiff";
+        receiptName = "lean-tk-riscv64-encoding-diff.log";
+        passBanner = "TRIPLE_KERNEL_RISCV64_ENCODING_DIFF_PASS";
+        modules = [
+          {
+            name = "Riscv64EncodingDiff";
+            minDecls = 2500;
+            theorems = [
+              "Riscv64EncodingDiff.coveredRv64Tags_length"
+              "Riscv64EncodingDiff.decodeRv64Full_encodeRv64Full"
+              "Riscv64EncodingDiff.decodeRv64im_encode_base"
+              "Riscv64EncodingDiff.fetchDecodeRv64Full_encode_roundtrip"
+              "Riscv64EncodingDiff.rv64_llvm_mc_oracle_r_type"
+              "Riscv64EncodingDiff.rv64_llvm_mc_oracle_i_u_type"
+              "Riscv64EncodingDiff.rv64_llvm_mc_oracle_load_store"
+              "Riscv64EncodingDiff.rv64_llvm_mc_oracle_ctrl_trap"
+              "Riscv64EncodingDiff.decodeRv64Full_negative_controls"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-riscv64-lower-refinement = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-riscv64-lower-refinement";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Riscv64LowerRefinement";
+        receiptName = "lean-tk-riscv64-lower-refinement.log";
+        passBanner = "TRIPLE_KERNEL_RISCV64_LOWER_REFINEMENT_PASS";
+        modules = [
+          {
+            name = "Riscv64LowerRefinement";
+            minDecls = 3000;
+            theorems = [
+              "Riscv64LowerRefinement.rv64_ro_mem_immutable"
+              "Riscv64LowerRefinement.rv64_caller_stack_preserved"
+              "Riscv64LowerRefinement.rv64_lp64_spill_callee_save_refines"
+              "Riscv64LowerRefinement.rv64_lp64_linked_call_sw_refines"
+              "Riscv64LowerRefinement.rv64_lp64_bounded_loop_sum_refines"
+              "Riscv64LowerRefinement.rv64_neg_s0_clobber_refuted"
+              "Riscv64LowerRefinement.rv64_neg_sp_leak_refuted"
+              "Riscv64LowerRefinement.rv64_neg_misaligned_frame_refuted"
+              "Riscv64LowerRefinement.rv64_neg_oob_stack_write_faults"
+              "Riscv64LowerRefinement.rv64_neg_tampered_opcode_faults"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3301,6 +3350,8 @@ ${verifyModuleCalls}
           lean-tk-lifecycle-monotonicity
           lean-tk-standards-spec-lib
           lean-tk-aarch64-native-refine
+          lean-tk-riscv64-encoding-diff
+          lean-tk-riscv64-lower-refinement
           ;
       };
 
