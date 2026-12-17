@@ -48,6 +48,13 @@ pub use baremetal_hotswap::{
 };
 pub mod npkg;
 pub use npkg::*;
+pub mod pvh_nsto_hotswap;
+pub use pvh_nsto_hotswap::{
+    BareMetalNstoDagDispatcher, DefaultPvhWxTransitionPort, PvhNstoHotSwapReceipt,
+    PvhNstoHotSwapRequest, PvhNstoHotswapError, PvhNstoHotswapErrorKind, PvhNstoInstallReceipt,
+    PvhNstoInstallRequest, PvhNstoSubtypeHotSwapRequest, PvhWxTransitionPort,
+    PVH_CALLER_ADMITTED_UNDER_TIGHTER_CALLEE, PVH_MAX_NSTO_SLOTS,
+};
 
 #[cfg(feature = "std")]
 use loader_view::{has_dynsym_section, sole_export_text};
