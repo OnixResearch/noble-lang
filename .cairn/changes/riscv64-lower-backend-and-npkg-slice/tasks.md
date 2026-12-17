@@ -4,7 +4,7 @@
 
 ## Phase 2: Verus `EM_RISCV` & `.npkg` v2 Fat-Slice Support
 
-- [ ] [serial] Extend `crates/noble-pcc-elf-core/src/{elf64_loader,npkg_header_core}.rs` and `crates/noble-verify-core/src/npkg_core.rs` with Verus-verified `TargetIsa::Riscv64` (`EM_RISCV = 243`, 4-byte code alignment), pin obligations in `cargo xtask verify-verus`, and verify `check-zero-posix` (`7/7`). r[RV64-NPKG-01]
+- [x] [serial] Extend `crates/noble-pcc-elf-core/src/{elf64_loader,npkg_header_core}.rs` and `crates/noble-verify-core/src/npkg_core.rs` with Verus-verified `TargetIsa::Riscv64` (`EM_RISCV = 243`, 4-byte code alignment), pin obligations in `cargo xtask verify-verus`, and verify `check-zero-posix` (`7/7`). r[RV64-NPKG-01]
 
 ## Phase 3: Triple-Kernel Lean Refinement & Parity Gate
 

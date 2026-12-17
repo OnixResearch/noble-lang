@@ -604,3 +604,39 @@ func TestBijectionPinnedLookupAndSymbolReceiptsWitnessControls(t *testing.T) {
 	_, err = VerifyWithPinnedManifest(npkgBytes, manifestBytes, "wasm32")
 	assertErrCode("nonexistent targetIsa rejected", err, "E_NPKG_ISA_SLICE_NOT_FOUND")
 }
+
+func TestRiscv64WireIDAndNpkgV3AbiRejectsLegacy(t *testing.T) {
+	if got := isaWireIDToName[6]; got != "riscv64" {
+		t.Fatalf("expected wire_id 6 = riscv64, got %q", got)
+	}
+	if got := isaNameToWireID["riscv64"]; got != 6 {
+		t.Fatalf("expected riscv64 wire_id = 6, got %d", got)
+	}
+	libPath := DiscoverVerifiedAbiLib("")
+	if libPath == "" {
+		t.Skip("libnoble_verify_abi not built")
+	}
+	v2Bytes, _ := buildDemoNpkgV2(t)
+	baseNdjson := []byte(
+		`{"meta":{"format":{"version":"3.1.0"}}}` + "\n" +
+			`{"in":1,"str":{"pre":0,"str":"NobleBaseId"}}` + "\n" +
+			`{"in":2,"str":{"pre":0,"str":"P"}}` + "\n" +
+			`{"in":3,"str":{"pre":0,"str":"h"}}` + "\n" +
+			`{"ie":0,"sort":0}` + "\n" +
+			`{"ie":1,"bvar":0}` + "\n" +
+			`{"ie":2,"bvar":1}` + "\n" +
+			`{"ie":3,"forallE":{"binderInfo":"default","body":2,"name":3,"type":1}}` + "\n" +
+			`{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":2,"type":0}}` + "\n" +
+			`{"ie":5,"lam":{"binderInfo":"default","body":1,"name":3,"type":1}}` + "\n" +
+			`{"ie":6,"lam":{"binderInfo":"default","body":5,"name":2,"type":0}}` + "\n" +
+			`{"thm":{"levelParams":[],"name":1,"type":4,"value":6}}` + "\n",
+	)
+	_, err := VerifyNpkgV3ViaVerifiedAbi(v2Bytes, baseNdjson, VerifyNpkgV3Options{LibPath: libPath})
+	if err == nil {
+		t.Fatalf("expected legacy v2 container to be rejected by VerifyNpkgV3ViaVerifiedAbi")
+	}
+	var nerr *Error
+	if !errors.As(err, &nerr) || nerr.Code != "E_NPKG_LEGACY_UNREPLAYED_RETIRED" {
+		t.Fatalf("expected E_NPKG_LEGACY_UNREPLAYED_RETIRED, got %v", err)
+	}
+}

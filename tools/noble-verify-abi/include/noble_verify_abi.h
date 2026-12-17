@@ -296,6 +296,25 @@ int32_t noble_abi_verify_npkg_nld1(
     const uint8_t *expected_delta_payload_blake3_32,
     noble_npkg_nld1_verify_out_t *out);
 
+/* Production `.npkg` v3 verifier with UNCONDITIONAL `#![no_std]` NoStdLeanKernel replay of
+ * 100% of embedded per-symbol NLD1 proofs before mprotect(PROT_READ | PROT_EXEC).
+ * Rejects legacy unreplayed v1/v2 containers (-127 E_NPKG_LEGACY_UNREPLAYED_RETIRED),
+ * CI dev keys when require_prod_key_custody != 0 (-130 E_RELEASE_DEV_KEY_FORBIDDEN),
+ * and validly signed compromised-key forgeries fail-closed. */
+int32_t noble_abi_verify_npkg_v3(
+    const uint8_t *npkg_ptr,
+    size_t npkg_len,
+    const uint8_t *base_ndjson_ptr,
+    size_t base_ndjson_len,
+    const uint8_t *expected_spec_id_32,
+    const uint8_t *expected_exec_text_blake3_32,
+    const uint8_t *lms_pubkey_ptr,
+    size_t lms_pubkey_len,
+    const uint8_t *lms_sig_ptr,
+    size_t lms_sig_len,
+    uint32_t require_prod_key_custody,
+    noble_npkg_nld1_verify_out_t *out);
+
 int32_t noble_verify_nsto_v1_abi(
     const uint8_t *nsto_ptr,
     size_t nsto_len,

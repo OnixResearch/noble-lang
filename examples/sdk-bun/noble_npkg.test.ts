@@ -4,7 +4,10 @@ import {
   blake3_256,
   blake3_256Hex,
   computeSymbolReceiptBundleBlake3Hex,
+  discoverVerifiedAbiLib,
   HONEST_TRUST_LEVEL,
+  ISA_NAME_TO_WIRE_ID,
+  ISA_WIRE_ID_TO_NAME,
   loadVerifiedNpkg,
   NFAT_PAYLOAD_HEADER_SIZE,
   NFAT_PAYLOAD_MAGIC,
@@ -26,6 +29,7 @@ import {
   SYMBOL_RECEIPT_BUNDLE_SCHEMA,
   toHex,
   verifyNpkgStructural,
+  verifyNpkgV3ViaVerifiedAbi,
   verifyNpkgWithPinnedManifest,
 } from "./noble_npkg";
 
@@ -623,5 +627,35 @@ describe("Noble .npkg Bun TypeScript SDK", () => {
       () => verifyNpkgWithPinnedManifest(ok.npkgBytes, ok.manifestJson, "wasm32"),
       "E_NPKG_ISA_SLICE_NOT_FOUND"
     );
+  });
+
+  test("riscv64 wire_id=6 and .npkg v3 ABI rejects legacy v2 fail-closed", () => {
+    expect(ISA_WIRE_ID_TO_NAME[6]).toBe("riscv64");
+    expect(ISA_NAME_TO_WIRE_ID["riscv64"]).toBe(6);
+    const libPath = discoverVerifiedAbiLib();
+    if (!libPath) return;
+    const v2 = buildDemoNpkgV2();
+    const baseNdjson = new TextEncoder().encode(
+      '{"meta":{"format":{"version":"3.1.0"}}}\n' +
+        '{"in":1,"str":{"pre":0,"str":"NobleBaseId"}}\n' +
+        '{"in":2,"str":{"pre":0,"str":"P"}}\n' +
+        '{"in":3,"str":{"pre":0,"str":"h"}}\n' +
+        '{"ie":0,"sort":0}\n' +
+        '{"ie":1,"bvar":0}\n' +
+        '{"ie":2,"bvar":1}\n' +
+        '{"ie":3,"forallE":{"binderInfo":"default","body":2,"name":3,"type":1}}\n' +
+        '{"ie":4,"forallE":{"binderInfo":"default","body":3,"name":2,"type":0}}\n' +
+        '{"ie":5,"lam":{"binderInfo":"default","body":1,"name":3,"type":1}}\n' +
+        '{"ie":6,"lam":{"binderInfo":"default","body":5,"name":2,"type":0}}\n' +
+        '{"thm":{"levelParams":[],"name":1,"type":4,"value":6}}\n'
+    );
+    let caughtCode = "";
+    try {
+      verifyNpkgV3ViaVerifiedAbi(v2.npkgBytes, baseNdjson, { libPath });
+    } catch (e) {
+      expect(e).toBeInstanceOf(NpkgError);
+      caughtCode = (e as NpkgError).code;
+    }
+    expect(caughtCode).toBe("E_NPKG_LEGACY_UNREPLAYED_RETIRED");
   });
 });

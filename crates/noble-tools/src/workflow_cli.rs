@@ -1895,6 +1895,9 @@ pub fn cmd_workflow_pack(
     let started = Instant::now();
     let mut input_path: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut nld1_dir: Option<PathBuf> = None;
+    let mut base_ndjson: Option<PathBuf> = None;
+    let mut strict_v3 = false;
     let mut format = WorkflowOutputFormat::Text;
 
     let mut i = 0usize;
@@ -1902,7 +1905,7 @@ pub fn cmd_workflow_pack(
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "usage: noble pack --in <ARTIFACT.npkg|.nsto> [--out <PATH>] [--json]"
+                    "usage: noble pack --in <ARTIFACT.npkg|.nsto> [--out <PATH>] [--nld1-dir <DIR>] [--base-ndjson <FILE>] [--strict-v3] [--json]"
                 );
                 return Ok(());
             }
@@ -1910,11 +1913,21 @@ pub fn cmd_workflow_pack(
                 format = WorkflowOutputFormat::Json;
                 i += 1;
             }
+            "--strict-v3" => {
+                strict_v3 = true;
+                i += 1;
+            }
             "--in" | "--npkg" | "--nsto" => {
                 input_path = Some(PathBuf::from(next_arg(args, &mut i, "--in")?));
             }
             "--out" => {
                 out_path = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+            }
+            "--nld1-dir" => {
+                nld1_dir = Some(PathBuf::from(next_arg(args, &mut i, "--nld1-dir")?));
+            }
+            "--base-ndjson" => {
+                base_ndjson = Some(PathBuf::from(next_arg(args, &mut i, "--base-ndjson")?));
             }
             other => {
                 if let Some(v) = other
@@ -1926,6 +1939,12 @@ pub fn cmd_workflow_pack(
                     i += 1;
                 } else if let Some(v) = other.strip_prefix("--out=") {
                     out_path = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--nld1-dir=") {
+                    nld1_dir = Some(PathBuf::from(v));
+                    i += 1;
+                } else if let Some(v) = other.strip_prefix("--base-ndjson=") {
+                    base_ndjson = Some(PathBuf::from(v));
                     i += 1;
                 } else if other.starts_with('-') {
                     return Err(WorkflowError::usage(format!(
@@ -1945,10 +1964,11 @@ pub fn cmd_workflow_pack(
     }
 
     let src_path = input_path.ok_or_else(|| {
-        WorkflowError::usage("usage: noble pack --in <ARTIFACT.npkg|.nsto> [--out <PATH>] [--json]")
+        WorkflowError::usage(
+            "usage: noble pack --in <ARTIFACT.npkg|.nsto> [--out <PATH>] [--nld1-dir <DIR>] [--base-ndjson <FILE>] [--strict-v3] [--json]",
+        )
     })?;
-    let bytes = read_regular_file_nofollow(&src_path, NPKG_MAX_FILE_BYTES as u64)?;
-    let artifact_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
+    let mut bytes = read_regular_file_nofollow(&src_path, NPKG_MAX_FILE_BYTES as u64)?;
 
     let (container_kind, entry_count) = if bytes.starts_with(b"NSTO") {
         let nsto = parse_and_verify_nsto(&bytes).map_err(|e| {
@@ -1958,7 +1978,124 @@ pub fn cmd_workflow_pack(
             )
         })?;
         ("nsto/v1", usize::try_from(nsto.entry_count()).unwrap_or(0))
+    } else if bytes.starts_with(b"NPKG\x03\x00\x00\x00") {
+        let v3 = noble_verify_core::npkg_v3_core::verify_npkg_v3_structural_bytes(&bytes)
+            .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+        if let Some(ref base_path) = base_ndjson {
+            let base_raw = read_regular_file_nofollow(base_path, MAX_NDJSON_FILE_BYTES)?;
+            let ckpt = noble_verify_core::lean_kernel_nostd::checkpoint_base_env(
+                &base_raw,
+                BaseCheckpointRoots::AllDeclsInDag,
+                MAX_NDJSON_FILE_BYTES as usize,
+                &WORKFLOW_KERNEL_LIMITS,
+            )
+            .map_err(|e| WorkflowError::fail(E_NCLI_INVALID_ARTIFACT, format!("invalid base-ndjson: {e}")))?;
+            let _ = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+                &bytes,
+                &noble_verify_core::npkg_v3_core::NpkgV3Auth::ProofReplayWithOptionalPins {
+                    expected_spec_id: None,
+                    expected_exec_text_blake3: None,
+                    expected_artifact_blake3: None,
+                },
+                &noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
+                    base_checkpoint: &ckpt,
+                    expected_symbol_spec_ids: None,
+                    expected_statements: None,
+                    limits: WORKFLOW_KERNEL_LIMITS,
+                },
+            )
+            .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+        }
+        ("npkg/v3-spec-verified", v3.symbols().len())
+    } else if let Some(ref proof_dir) = nld1_dir {
+        // Upgrade a structural .npkg into canonical .npkg v3 by embedding 1-to-1 per-symbol NLD1 proofs!
+        let legacy = verify_npkg_structural_bytes(&bytes).map_err(|e| {
+            WorkflowError::fail(
+                E_NCLI_INVALID_ARTIFACT,
+                format!("invalid .npkg container: {e}"),
+            )
+        })?;
+        let mut loaded_nld1s: Vec<(String, Vec<u8>)> = Vec::with_capacity(legacy.symbols().len());
+        for sym in legacy.symbols() {
+            let isa_p = proof_dir.join(sym.isa()).join(format!("{}.nld1", sym.name()));
+            let flat_p = proof_dir.join(format!("{}.nld1", sym.name()));
+            let delta_path = if isa_p.is_file() {
+                isa_p
+            } else if flat_p.is_file() {
+                flat_p
+            } else {
+                return Err(WorkflowError::fail(
+                    noble_verify_core::npkg_v3_core::E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+                    format!(
+                        "missing per-symbol .nld1 proof for `{}@{}` in `{}`",
+                        sym.name(),
+                        sym.isa(),
+                        proof_dir.display()
+                    ),
+                ));
+            };
+            let nld1_bytes = read_regular_file_nofollow(&delta_path, MAX_DELTA_WIRE_BYTES as u64)?;
+            let decoded = decode_binary_delta_export(&nld1_bytes).map_err(|e| {
+                WorkflowError::fail(
+                    noble_verify_core::npkg_v3_core::E_NPKG_V3_PROOF_TAMPERED,
+                    format!("invalid NLD1 delta for `{}`: {e}", sym.name()),
+                )
+            })?;
+            let root = decoded
+                .decls()
+                .last()
+                .map(|d| decoded.display_name(d.name))
+                .ok_or_else(|| {
+                    WorkflowError::fail(
+                        noble_verify_core::npkg_v3_core::E_NPKG_V3_MISSING_EMBEDDED_NLD1,
+                        format!("NLD1 delta for `{}` contains zero declarations", sym.name()),
+                    )
+                })?;
+            loaded_nld1s.push((root, nld1_bytes));
+        }
+        let build_syms: Vec<noble_verify_core::npkg_v3_core::NpkgV3BuildSymbol<'_>> = legacy
+            .symbols()
+            .iter()
+            .enumerate()
+            .map(|(idx, sym)| {
+                let profile = noble_verify_core::npkg_core::NpkgCoreIsaProfile::parse_strict(sym.isa())
+                    .unwrap_or(noble_verify_core::npkg_core::NpkgCoreIsaProfile::X86_64Baseline);
+                noble_verify_core::npkg_v3_core::NpkgV3BuildSymbol {
+                    name: sym.name(),
+                    exec_offset: sym.exec_offset(),
+                    size_bytes: sym.size_bytes(),
+                    stack_bound_bytes: sym.stack_bound_bytes(),
+                    isa_profile: profile,
+                    spec_id: *legacy.spec_id(),
+                    target_root: loaded_nld1s[idx].0.as_str(),
+                    nld1_bytes: loaded_nld1s[idx].1.as_slice(),
+                }
+            })
+            .collect();
+        let v3_bytes = noble_verify_core::npkg_v3_core::build_npkg_v3_bytes(
+            &noble_verify_core::npkg_v3_core::NpkgV3BuildInputs {
+                layout: legacy.format().layout_mode(),
+                elf_kind: legacy.elf_kind(),
+                spec_id: *legacy.spec_id(),
+                contract_id: *legacy.contract_id(),
+                abi_id: *legacy.abi_id(),
+                metadata_bytes: legacy.metadata_slice(),
+                exec_text_bytes: legacy.exec_text_slice(),
+                payload_bytes: legacy.payload_slice(),
+                witness_bytes: legacy.witness_slice(),
+                approval_bytes: legacy.approval_slice(),
+                symbols: &build_syms,
+            },
+        )
+        .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+        let sym_n = legacy.symbols().len();
+        bytes = v3_bytes;
+        ("npkg/v3-spec-verified", sym_n)
     } else {
+        if strict_v3 {
+            noble_verify_core::npkg_v3_core::reject_legacy_v1_v2_container(&bytes)
+                .map_err(|e| WorkflowError::fail(e.code, e.message))?;
+        }
         let npkg = verify_npkg_structural_bytes(&bytes).map_err(|e| {
             WorkflowError::fail(
                 E_NCLI_INVALID_ARTIFACT,
@@ -1967,6 +2104,7 @@ pub fn cmd_workflow_pack(
         })?;
         (npkg_format_label(npkg.format()), npkg.symbols().len())
     };
+    let artifact_blake3 = encode_hex(blake3::hash(&bytes).as_bytes());
 
     if let Some(ref dest) = out_path {
         if let Some(parent) = dest.parent() {

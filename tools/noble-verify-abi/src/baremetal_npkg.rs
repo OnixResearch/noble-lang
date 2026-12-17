@@ -252,7 +252,7 @@ fn validate_nfat_payload_baremetal(payload: &[u8]) -> Result<u32, AbiStatus> {
     while i < sc {
         let entry =
             parse_nfat_slice_record(payload, i, nfat_hdr.slice_count).map_err(map_nfat_core_err)?;
-        if entry.isa_wire_id == 0 || entry.isa_wire_id > 5 {
+        if entry.isa_wire_id == 0 || entry.isa_wire_id > 6 {
             return Err(AbiStatus::NpkgUnknownIsa);
         }
         let rec_off = NFAT_HEADER_BYTES + i * NFAT_RECORD_BYTES;

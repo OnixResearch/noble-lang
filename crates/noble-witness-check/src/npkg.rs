@@ -1831,6 +1831,11 @@ pub fn verify_npkg_bytes_with_policy_for_isa(
     }
 }
 
+pub(crate) fn mint_v3_symbol_entry(name: String, offset: u32, size: u32, stack_bound: u32, isa: String, vaddr: u64, slice_blake3: String) -> VerifiedNpkgSymbol { VerifiedNpkgSymbol { name, offset, size, stack_bound, isa, vaddr, slice_blake3 } }
+pub(crate) fn mint_v3_spec_verified_witness(auth_mode: &'static str, npkg_blake3: String, header_blake3: String, spec_id: String, contract_id: String, abi_id: String, artifact_blake3: String, exec_text_blake3: String, exec_text_off: u64, exec_text_len: u64, symbols: Vec<VerifiedNpkgSymbol>, pinned_spec_ids: Option<BTreeMap<String, String>>, target_isa: Option<String>) -> VerifiedNpkgWitness {
+    let n = symbols.len();
+    VerifiedNpkgWitness { schema: NPKG_WITNESS_SCHEMA, status: crate::npkg_v3::NPKG_SPEC_VERIFIED_STATUS, auth_mode, authenticated: true, admitted: true, verified: true, live_replayed: true, independent_kernel_verified: true, unverified_text_bytes: 0, wx_clean: true, npkg_blake3, header_blake3, spec_id, contract_id, abi_id, artifact_blake3: artifact_blake3.clone(), so_blake3: artifact_blake3, exec_text_blake3, exec_text_off, exec_text_len, exported_symbol_count: n, authenticated_symbol_count: n, replayed_symbol_count: n, verified_symbol_count: n, symbols, execution_model: None, exec_fn: None, peak_stack_fn: None, proven_execution_bound: None, symbol_receipts: None, pinned_spec_ids, replayed_kernel_pins: None, target_isa }
+}
 #[cfg(test)]
 mod npkg_bound_commitment_tests {
     #[test]

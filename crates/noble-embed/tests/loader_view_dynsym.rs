@@ -462,11 +462,17 @@ fn unmodelled_dynamic_tags_and_program_headers_are_refused() {
     put(&mut gnu_hash.elf, at + 8, &(gnu_hash.hash_off as u64).to_le_bytes());
     assert_eq!(load_x86(&gnu_hash), Err("E_EMBED_DYNAMIC_FORBIDDEN_TAG"));
 
-    // An executable stack.
+    // An executable stack is refused fail-closed by LoaderImage<DynamicCarrier> / ELF audit.
     let mut exec_stack = x86(&[]);
     let at = exec_stack.phdr(3) + 4;
     put(&mut exec_stack.elf, at, &7u32.to_le_bytes());
-    assert_eq!(load_x86(&exec_stack), Err("E_EMBED_ELF_EXEC_STACK"));
+    assert!(
+        matches!(
+            load_x86(&exec_stack),
+            Err("E_EMBED_ELF_EXEC_STACK" | "E_EMBED_LOADER_IMAGE")
+        ),
+        "executable PT_GNU_STACK must be refused fail-closed"
+    );
 
     // PT_TLS in place of PT_GNU_STACK.
     let mut tls = x86(&[]);

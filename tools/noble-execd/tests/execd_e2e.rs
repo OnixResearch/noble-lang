@@ -1153,3 +1153,177 @@ fn e2e_daemon_rejects_relative_traversal_outside_root_and_over_budget_npkg() {
         .expect_err("npkg exceeding max_in_flight_bytes MUST fail closed");
     assert_eq!(budget_err.code(), error::E_CONCURRENCY_LIMIT);
 }
+
+#[test]
+fn e2e_daemon_v3_admit_replays_nld1_and_rejects_compromised_key_dev_key_and_legacy() {
+    use noble_verify_core::npkg_v3_core::{
+        build_npkg_v3_bytes, verify_npkg_v3_structural_bytes, NpkgV3Auth, NpkgV3BuildInputs,
+        NpkgV3BuildSymbol, NpkgV3ReplayPolicy, ReleaseKeyCustodyProfile,
+        E_NPKG_LEGACY_UNREPLAYED_RETIRED, E_NPKG_V3_REPLAY_FAILED, E_RELEASE_DEV_KEY_FORBIDDEN,
+    };
+    use noble_verify_core::{
+        checkpoint_base_env, encode_delta_from_text_export, BaseCheckpointRoots, KernelCheckLimits,
+        LmsPublicKey as CoreLmsPk, LmsSignature as CoreLmsSig, NpkgCoreIsaProfile, NpkgElfKind,
+        NpkgFatLayoutMode,
+    };
+    use std::collections::BTreeSet;
+
+    let base_ndjson = concat!(
+        "{\"meta\":{\"format\":{\"version\":\"3.1.0\"}}}\n",
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"NobleBaseId\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"P\"}}\n",
+        "{\"in\":3,\"str\":{\"pre\":0,\"str\":\"h\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+        "{\"ie\":1,\"bvar\":0}\n",
+        "{\"ie\":2,\"bvar\":1}\n",
+        "{\"ie\":3,\"forallE\":{\"binderInfo\":\"default\",\"body\":2,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":4,\"forallE\":{\"binderInfo\":\"default\",\"body\":3,\"name\":2,\"type\":0}}\n",
+        "{\"ie\":5,\"lam\":{\"binderInfo\":\"default\",\"body\":1,\"name\":3,\"type\":1}}\n",
+        "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+        "{\"thm\":{\"levelParams\":[],\"name\":1,\"type\":4,\"value\":6}}\n"
+    );
+    let checkpoint = checkpoint_base_env(
+        base_ndjson.as_bytes(),
+        BaseCheckpointRoots::AllDeclsInDag,
+        1024 * 1024,
+        &KernelCheckLimits::default_nostd(),
+    )
+    .expect("checkpoint");
+    let base_decls: BTreeSet<String> = ["NobleBaseId".to_string()].into_iter().collect();
+    let full_ndjson = format!(
+        "{base_ndjson}{{\"in\":10,\"str\":{{\"pre\":0,\"str\":\"ExecdV3Thm\"}}}}\n\
+         {{\"ie\":7,\"const\":{{\"name\":1,\"us\":[]}}}}\n\
+         {{\"thm\":{{\"levelParams\":[],\"name\":10,\"type\":4,\"value\":7}}}}\n"
+    );
+    let valid_nld1 = encode_delta_from_text_export(
+        &full_ndjson,
+        &base_decls,
+        checkpoint.closure_blake3(),
+    )
+    .expect("nld1");
+
+    let exec_text = [0xc3u8; 32];
+    let payload = [0u8; 64];
+    let syms = [NpkgV3BuildSymbol {
+        name: "execd_v3_sym",
+        exec_offset: 0,
+        size_bytes: 16,
+        stack_bound_bytes: 0,
+        isa_profile: NpkgCoreIsaProfile::X86_64Avx2,
+        spec_id: [0x11; 32],
+        target_root: "ExecdV3Thm",
+        nld1_bytes: &valid_nld1,
+    }];
+    let prod_signer = TestLmsSigner::from_seed([0x77; 16], [0x88; 32]);
+    let prod_pk = CoreLmsPk::from_bytes(&prod_signer.public_key().to_bytes()).expect("prod pk");
+    let signed = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x11; 32],
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &syms,
+    })
+    .expect("signed");
+    let msg = verify_npkg_v3_structural_bytes(&signed)
+        .unwrap()
+        .canonical_lms_signing_message_v3();
+    let sig = CoreLmsSig::from_bytes(&prod_signer.sign(0, [0x11; 32], &msg).to_bytes())
+        .expect("core sig");
+
+    let policy = NpkgV3ReplayPolicy {
+        base_checkpoint: &checkpoint,
+        expected_symbol_spec_ids: None,
+        expected_statements: None,
+        limits: KernelCheckLimits::default_nostd(),
+    };
+    let (admitted, _) = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &signed,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &prod_pk,
+            signature: &sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &policy,
+    )
+    .expect("valid v3 daemon admission");
+    assert!(admitted.is_live_replayed());
+    assert!(admitted.is_independent_kernel_verified());
+    assert_eq!(admitted.symbols().len(), 1);
+
+    // Compromised-key forgery must fail replay even with valid production LMS signature.
+    let bad_syms = [NpkgV3BuildSymbol {
+        target_root: "ExecdV3ForgedMissingThm",
+        ..syms[0]
+    }];
+    let bad_signed = build_npkg_v3_bytes(&NpkgV3BuildInputs {
+        layout: NpkgFatLayoutMode::SingleIsa,
+        elf_kind: NpkgElfKind::Dyn,
+        spec_id: [0x11; 32],
+        contract_id: [0x22; 32],
+        abi_id: [0x33; 32],
+        metadata_bytes: b"{}",
+        exec_text_bytes: &exec_text,
+        payload_bytes: &payload,
+        witness_bytes: &[],
+        approval_bytes: &[],
+        symbols: &bad_syms,
+    })
+    .expect("bad signed");
+    let bad_msg = verify_npkg_v3_structural_bytes(&bad_signed)
+        .unwrap()
+        .canonical_lms_signing_message_v3();
+    let bad_sig = CoreLmsSig::from_bytes(&prod_signer.sign(1, [0x22; 32], &bad_msg).to_bytes())
+        .expect("core forged sig");
+    let forged_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &bad_signed,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &prod_pk,
+            signature: &bad_sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &policy,
+    )
+    .expect_err("compromised-key forgery must fail");
+    assert_eq!(forged_err.code(), E_NPKG_V3_REPLAY_FAILED);
+
+    // Dev CI key must be rejected in release custody (`E_RELEASE_DEV_KEY_FORBIDDEN`).
+    let dev_tree_i: [u8; 16] = core::array::from_fn(|i| ((i * 11 + 3) & 0xff) as u8);
+    let dev_seed: [u8; 32] = core::array::from_fn(|i| ((i * 17 + 5) & 0xff) as u8);
+    let dev_signer = TestLmsSigner::from_seed(dev_tree_i, dev_seed);
+    let dev_pk = CoreLmsPk::from_bytes(&dev_signer.public_key().to_bytes()).expect("dev pk");
+    let dev_sig = CoreLmsSig::from_bytes(&dev_signer.sign(0, [0x33; 32], &msg).to_bytes())
+        .expect("core dev sig");
+    let dev_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &signed,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &dev_pk,
+            signature: &dev_sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &policy,
+    )
+    .expect_err("dev key must fail");
+    assert_eq!(dev_err.code(), E_RELEASE_DEV_KEY_FORBIDDEN);
+
+    // Legacy v1/v2 containers must be rejected (`E_NPKG_LEGACY_UNREPLAYED_RETIRED`).
+    let mut fake_v1 = [0u8; 64];
+    fake_v1[0..8].copy_from_slice(b"NPKG\x01\x00\x00\x00");
+    fake_v1[8..12].copy_from_slice(&1u32.to_le_bytes());
+    let leg_err = noble_execd::admit::verify_npkg_v3_bytes_for_daemon(
+        &fake_v1,
+        &NpkgV3Auth::PinnedLmsSignatureV3 {
+            pubkey: &prod_pk,
+            signature: &sig,
+            custody: ReleaseKeyCustodyProfile::ProductionRelease,
+        },
+        &policy,
+    )
+    .expect_err("legacy v1 must fail");
+    assert_eq!(leg_err.code(), E_NPKG_LEGACY_UNREPLAYED_RETIRED);
+}

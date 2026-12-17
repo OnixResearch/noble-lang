@@ -7,6 +7,7 @@ pub mod elf;
 pub mod format;
 pub mod isa;
 pub mod ports;
+pub mod v3;
 #[cfg(feature = "std")]
 pub mod sql;
 #[cfg(feature = "std")]

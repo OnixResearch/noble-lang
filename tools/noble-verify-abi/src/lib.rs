@@ -113,6 +113,13 @@ pub enum AbiStatus {
     NpkgSpecIdMismatch = -124,
     NpkgExecTextHashMismatch = -125,
     NpkgLmsSignatureInvalid = -126,
+    NpkgLegacyUnreplayedRetired = -127,
+    NpkgV3MissingEmbeddedNld1 = -128,
+    NpkgV3UnverifiedForbidden = -129,
+    ReleaseDevKeyForbidden = -130,
+    ReleaseUnreplayedForbiddenByDefault = -131,
+    NpkgV3ProofTampered = -132,
+    NpkgV3ArtifactBindingMismatch = -133,
 
     // `.npkg` hosted manifest, metadata, witness & ELF64 binding errors
     NpkgPinnedSpecV1Rejected = -150,
@@ -417,6 +424,13 @@ impl AbiStatus {
             -124 => b"E_NPKG_PIN_MISMATCH\0",
             -125 => b"E_NPKG_EXEC_TEXT_HASH_MISMATCH\0",
             -126 => b"E_NPKG_LMS_SIGNATURE_INVALID\0",
+            -127 => b"E_NPKG_LEGACY_UNREPLAYED_RETIRED\0",
+            -128 => b"E_NPKG_V3_MISSING_EMBEDDED_NLD1\0",
+            -129 => b"E_NPKG_V3_UNVERIFIED_FORBIDDEN\0",
+            -130 => b"E_RELEASE_DEV_KEY_FORBIDDEN\0",
+            -131 => b"E_RELEASE_UNREPLAYED_FORBIDDEN_BY_DEFAULT\0",
+            -132 => b"E_NPKG_V3_PROOF_TAMPERED\0",
+            -133 => b"E_NPKG_V3_ARTIFACT_BINDING_MISMATCH\0",
             -150 => b"E_NPKG_PINNED_SPEC_V1_REJECTED\0",
             -151 => b"E_NPKG_PINNED_SPEC_INVALID\0",
             -152 => b"E_NPKG_PINNED_SPEC_MISSING\0",
@@ -1237,6 +1251,178 @@ pub unsafe extern "C" fn noble_abi_verify_npkg_nld1(
             exp_base,
             exp_delta,
         )?;
+        unsafe { write_optional_out(out, summary) }?;
+        Ok::<(), AbiStatus>(())
+    }));
+
+    match res {
+        Ok(Ok(())) => AbiStatus::Ok.as_i32(),
+        Ok(Err(code)) => code.as_i32(),
+        Err(_) => AbiStatus::InternalPanic.as_i32(),
+    }
+}
+
+#[cfg(feature = "std")]
+fn map_npkg_v3_err_to_abi(kind: noble_verify_core::npkg_v3_core::NpkgV3ErrorKind) -> AbiStatus {
+    use noble_verify_core::npkg_v3_core::NpkgV3ErrorKind;
+    match kind {
+        NpkgV3ErrorKind::LegacyUnreplayedRetired => AbiStatus::NpkgLegacyUnreplayedRetired,
+        NpkgV3ErrorKind::MissingEmbeddedNld1 => AbiStatus::NpkgV3MissingEmbeddedNld1,
+        NpkgV3ErrorKind::UnverifiedForbidden => AbiStatus::NpkgV3UnverifiedForbidden,
+        NpkgV3ErrorKind::ProofTampered => AbiStatus::NpkgV3ProofTampered,
+        NpkgV3ErrorKind::ArtifactBindingMismatch => AbiStatus::NpkgV3ArtifactBindingMismatch,
+        NpkgV3ErrorKind::SpecIdMismatch => AbiStatus::NpkgSpecIdMismatch,
+        NpkgV3ErrorKind::ReplayFailed => AbiStatus::Nld1KernelRejected,
+        NpkgV3ErrorKind::LmsSignatureInvalid => AbiStatus::NpkgLmsSignatureInvalid,
+        NpkgV3ErrorKind::DevKeyForbidden => AbiStatus::ReleaseDevKeyForbidden,
+        NpkgV3ErrorKind::UnreplayedForbiddenByDefault => {
+            AbiStatus::ReleaseUnreplayedForbiddenByDefault
+        }
+        NpkgV3ErrorKind::StructuralInvalid => AbiStatus::NpkgBadVersion,
+    }
+}
+
+/// Production `.npkg` v3 C-ABI verifier with UNCONDITIONAL `#![no_std]` `NoStdLeanKernel`
+/// CIC replay of 100% of embedded `NLD1` proof deltas before `mprotect(RX)` (`r[NPKGV3-LOADER-01]`).
+#[cfg(feature = "std")]
+#[no_mangle]
+pub unsafe extern "C" fn noble_abi_verify_npkg_v3(
+    npkg_ptr: *const u8,
+    npkg_len: usize,
+    base_ndjson_ptr: *const u8,
+    base_ndjson_len: usize,
+    expected_spec_id_32: *const u8,
+    expected_exec_text_blake3_32: *const u8,
+    lms_pubkey_ptr: *const u8,
+    lms_pubkey_len: usize,
+    lms_sig_ptr: *const u8,
+    lms_sig_len: usize,
+    require_prod_key_custody: u32,
+    out: *mut NobleNpkgNld1VerifyOut,
+) -> i32 {
+    let res = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        if !out.is_null() {
+            unsafe {
+                let _ = write_optional_out(out, NobleNpkgNld1VerifyOut::zeroed());
+            }
+        }
+        let npkg_bytes = unsafe {
+            borrow_required_bytes(
+                npkg_ptr,
+                npkg_len,
+                NPKG_MAX_FILE_BYTES as usize,
+                AbiStatus::NpkgTooLarge,
+            )
+        }?;
+        let base_ndjson = unsafe {
+            borrow_required_bytes(
+                base_ndjson_ptr,
+                base_ndjson_len,
+                MAX_NLD1_BASE_NDJSON_BYTES,
+                AbiStatus::Nld1TooLarge,
+            )
+        }?;
+        let exp_spec = unsafe { borrow_optional_pin32(expected_spec_id_32) }?;
+        let exp_exec = unsafe { borrow_optional_pin32(expected_exec_text_blake3_32) }?;
+
+        let checkpoint = cached_base_checkpoint(base_ndjson)?;
+        let custody = if require_prod_key_custody != 0 {
+            noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::ProductionRelease
+        } else {
+            noble_verify_core::npkg_v3_core::ReleaseKeyCustodyProfile::DevTestOnly
+        };
+
+        let parsed_lms = if !lms_pubkey_ptr.is_null() || !lms_sig_ptr.is_null() {
+            let pk_bytes = unsafe {
+                borrow_required_bytes(lms_pubkey_ptr, lms_pubkey_len, 256, AbiStatus::InvalidArg)
+            }?;
+            let sig_bytes = unsafe {
+                borrow_required_bytes(lms_sig_ptr, lms_sig_len, 8192, AbiStatus::InvalidArg)
+            }?;
+            let pk = noble_verify_core::LmsPublicKey::from_bytes(pk_bytes)
+                .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+            let sig = noble_verify_core::LmsSignature::from_bytes(sig_bytes)
+                .map_err(|_| AbiStatus::NpkgLmsSignatureInvalid)?;
+            Some((pk, sig))
+        } else {
+            None
+        };
+
+        let auth = match parsed_lms.as_ref() {
+            Some((pk, sig)) => noble_verify_core::npkg_v3_core::NpkgV3Auth::PinnedLmsSignatureV3 {
+                pubkey: pk,
+                signature: sig,
+                custody,
+            },
+            None => noble_verify_core::npkg_v3_core::NpkgV3Auth::ProofReplayWithOptionalPins {
+                expected_spec_id: exp_spec,
+                expected_exec_text_blake3: exp_exec,
+                expected_artifact_blake3: None,
+            },
+        };
+        let replay_policy = noble_verify_core::npkg_v3_core::NpkgV3ReplayPolicy {
+            base_checkpoint: &checkpoint,
+            expected_symbol_spec_ids: None,
+            expected_statements: None,
+            limits: KernelCheckLimits::default_nostd(),
+        };
+
+        let view = noble_verify_core::npkg_v3_core::verify_npkg_v3_and_replay_nld1(
+            npkg_bytes,
+            &auth,
+            &replay_policy,
+        )
+        .map_err(|e| map_npkg_v3_err_to_abi(e.kind))?;
+
+        let s = view.structure();
+        if let Some(es) = exp_spec {
+            if !ct_root_eq(s.spec_id(), &es) {
+                return Err(AbiStatus::NpkgSpecIdMismatch);
+            }
+        }
+        if let Some(ee) = exp_exec {
+            if !ct_root_eq(s.exec_text_blake3(), &ee) {
+                return Err(AbiStatus::NpkgExecTextHashMismatch);
+            }
+        }
+
+        let mut total_decls: u32 = 0;
+        let mut total_thms: u32 = 0;
+        let mut total_defs: u32 = 0;
+        let mut total_steps: u64 = 0;
+        for rec in view.replayed_symbols() {
+            let rep = rec.kernel_report();
+            total_decls = total_decls
+                .saturating_add(u32::try_from(rep.delta_checked_decls()).unwrap_or(u32::MAX));
+            total_thms = total_thms
+                .saturating_add(u32::try_from(rep.delta_checked_theorems()).unwrap_or(u32::MAX));
+            total_defs = total_defs
+                .saturating_add(u32::try_from(rep.delta_checked_defs()).unwrap_or(u32::MAX));
+            total_steps = total_steps.saturating_add(rep.steps_used());
+        }
+        let summary = NobleNpkgNld1VerifyOut {
+            admitted: 1u32,
+            npkg_version: s.version(),
+            npkg_flags: s.flags(),
+            sym_count: u32::try_from(view.replayed_symbol_count())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            base_decl_count: u32::try_from(checkpoint.base_decl_count())
+                .map_err(|_| AbiStatus::LenOverflow)?,
+            delta_checked_decls: total_decls,
+            delta_checked_theorems: total_thms,
+            delta_checked_defs: total_defs,
+            exec_text_off: s.exec_text_off(),
+            exec_text_len: s.exec_text_len(),
+            steps_used: total_steps,
+            delta_wire_bytes: s.proof_table_len(),
+            spec_id: *s.spec_id(),
+            contract_id: *s.contract_id(),
+            abi_id: *s.abi_id(),
+            exec_text_blake3: *s.exec_text_blake3(),
+            npkg_blake3: *blake3::hash(npkg_bytes).as_bytes(),
+            base_closure_blake3: checkpoint.closure_blake3(),
+            delta_payload_blake3: *s.proof_table_blake3(),
+        };
         unsafe { write_optional_out(out, summary) }?;
         Ok::<(), AbiStatus>(())
     }));

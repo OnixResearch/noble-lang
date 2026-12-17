@@ -48,6 +48,8 @@ pub use baremetal_hotswap::{
 };
 pub mod npkg;
 pub use npkg::*;
+pub mod npkg_v3;
+pub use npkg_v3::*;
 pub mod pvh_nsto_hotswap;
 pub use pvh_nsto_hotswap::{
     BareMetalNstoDagDispatcher, DefaultPvhWxTransitionPort, PvhNstoHotSwapReceipt,
