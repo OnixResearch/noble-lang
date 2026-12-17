@@ -19,6 +19,7 @@
 pub mod baseline_manifest;
 pub mod elf_hash;
 pub mod full_parser_refinement;
+pub mod lap_constructor_audit;
 pub mod lean_dup_check;
 pub mod live_dossier_gates;
 pub mod mjs_ratchet;

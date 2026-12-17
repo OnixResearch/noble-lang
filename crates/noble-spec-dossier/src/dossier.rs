@@ -1,7 +1,7 @@
 //! Human-Signable Spec Dossier Builder, Fail-Closed Verifier (`verify_dossier`),
 //! Detached Human Approval Evaluator (`evaluate_human_approval`), and Markdown Renderer.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
 
@@ -24,6 +24,12 @@ use crate::identity::{
     DOMAIN_CONTRACT, DOMAIN_SPEC_V1, DOMAIN_SPEC_V2,
 };
 use crate::lean_spec::extract_canonical_lean_behavioral_spec;
+use crate::residual::{
+    parse_mechanized_spec_binding_value, parse_residual_assumptions_value,
+    validate_mechanized_spec_binding, MechanizedSpecBinding, ResidualAssumption,
+    ValidatedMechanizedSpecBinding, ValidatedResidualAssumptions, E_MECHANIZED_SPEC_BINDING_INVALID,
+    E_RESIDUAL_ASSUMPTIONS_EMPTY,
+};
 use crate::subsumption::validate_structured_preconditions;
 
 pub const DOMAIN_DOSSIER_V1: &str = "noble-spec-dossier/v1";
@@ -636,6 +642,8 @@ pub struct VerifiedDossier {
     spec_binding_kind: SpecBindingKind,
     behavioral_spec_verified: bool,
     behavioral_spec_binding: Option<BehavioralSpecBinding>,
+    mechanized_spec_binding: Option<ValidatedMechanizedSpecBinding>,
+    residual_assumptions: BTreeSet<ResidualAssumption>,
     human_approved: bool,
     human_approval: HumanApprovalStatus,
     corpus_mutation_kill_rate_100: bool,
@@ -676,6 +684,14 @@ impl VerifiedDossier {
 
     pub fn behavioral_spec_binding(&self) -> Option<&BehavioralSpecBinding> {
         self.behavioral_spec_binding.as_ref()
+    }
+
+    pub fn mechanized_spec_binding(&self) -> Option<&ValidatedMechanizedSpecBinding> {
+        self.mechanized_spec_binding.as_ref()
+    }
+
+    pub fn residual_assumptions(&self) -> &BTreeSet<ResidualAssumption> {
+        &self.residual_assumptions
     }
 
     pub const fn human_approved(&self) -> bool {
@@ -1177,6 +1193,14 @@ fn verify_standalone_parser_dossier(
         )
     })?;
 
+    let (residual_assumptions, mechanized_spec_binding) =
+        extract_and_validate_residual_and_mechanized(
+            obj,
+            Some(SpecBindingKind::LegacyV1ConfigOnly),
+            false,
+            Some(&human_approval),
+        )?;
+
     Ok(VerifiedDossier {
         dossier_blake3: declared_b3,
         spec_id: declared_spec_id,
@@ -1186,6 +1210,8 @@ fn verify_standalone_parser_dossier(
         spec_binding_kind: SpecBindingKind::LegacyV1ConfigOnly,
         behavioral_spec_verified: false,
         behavioral_spec_binding: None,
+        mechanized_spec_binding,
+        residual_assumptions,
         human_approved: human_approval.human_approved,
         human_approval,
         corpus_mutation_kill_rate_100: kill_100,
@@ -1193,6 +1219,110 @@ fn verify_standalone_parser_dossier(
         independent_human_review_required: true,
         _sealed: (),
     })
+}
+
+fn extract_and_validate_residual_and_mechanized(
+    obj: &Map<String, Value>,
+    binding_kind: Option<SpecBindingKind>,
+    behavioral_spec_verified: bool,
+    human_approval: Option<&HumanApprovalStatus>,
+) -> Result<
+    (
+        BTreeSet<ResidualAssumption>,
+        Option<ValidatedMechanizedSpecBinding>,
+    ),
+    Box<VerifyDossierFailure>,
+> {
+    let is_release_profile = obj
+        .get("release_profile")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let residual_assumptions = match obj.get("residual_assumptions") {
+        Some(raw) => parse_residual_assumptions_value(raw, is_release_profile).map_err(|err| {
+            verify_failure(
+                DiagnosticCode::ECertInvalidStep,
+                binding_kind,
+                behavioral_spec_verified,
+                human_approval.cloned(),
+                err.message,
+                json!({
+                    "reason": err.code,
+                    "release_profile": is_release_profile,
+                }),
+            )
+        })?,
+        None => {
+            if is_release_profile {
+                return Err(verify_failure(
+                    DiagnosticCode::ECertInvalidStep,
+                    binding_kind,
+                    behavioral_spec_verified,
+                    human_approval.cloned(),
+                    "release dossiers MUST declare a non-empty residual_assumptions set",
+                    json!({
+                        "reason": E_RESIDUAL_ASSUMPTIONS_EMPTY,
+                        "release_profile": true,
+                    }),
+                ));
+            }
+            BTreeSet::new()
+        }
+    };
+
+    let mechanized_spec_binding = match obj.get("mechanized_spec_binding") {
+        None | Some(Value::Null) => None,
+        Some(raw) => {
+            let validated = parse_mechanized_spec_binding_value(raw).map_err(|err| {
+                verify_failure(
+                    DiagnosticCode::ECertInvalidStep,
+                    binding_kind,
+                    behavioral_spec_verified,
+                    human_approval.cloned(),
+                    err.message,
+                    json!({
+                        "reason": E_MECHANIZED_SPEC_BINDING_INVALID,
+                        "error_code": err.code,
+                    }),
+                )
+            })?;
+            Some(validated)
+        }
+    };
+
+    Ok((residual_assumptions, mechanized_spec_binding))
+}
+
+/// Verifies a release dossier fail-closed, requiring a non-empty closed
+/// `BTreeSet<ResidualAssumption>` and validating any optional `MechanizedSpecBinding`.
+pub fn verify_release_dossier_value(
+    dossier_or_artifact: &Value,
+    options: &VerifyDossierOptions<'_>,
+) -> Result<VerifiedDossier, Box<VerifyDossierFailure>> {
+    verify_release_dossier_value_with_pubkey(dossier_or_artifact, options, None)
+}
+
+/// Verifies a release dossier fail-closed with optional SP 800-208 approval pubkey.
+pub fn verify_release_dossier_value_with_pubkey(
+    dossier_or_artifact: &Value,
+    options: &VerifyDossierOptions<'_>,
+    pubkey: Option<&ApprovalPublicKey>,
+) -> Result<VerifiedDossier, Box<VerifyDossierFailure>> {
+    let verified = verify_dossier_value_with_pubkey(dossier_or_artifact, options, pubkey)?;
+    if ValidatedResidualAssumptions::new(verified.residual_assumptions().clone()).is_err() {
+        return Err(verify_failure(
+            DiagnosticCode::ECertInvalidStep,
+            Some(verified.spec_binding_kind()),
+            verified.behavioral_spec_verified(),
+            Some(verified.human_approval().clone()),
+            "release dossiers MUST declare a non-empty closed BTreeSet<ResidualAssumption>",
+            json!({
+                "reason": E_RESIDUAL_ASSUMPTIONS_EMPTY,
+                "dossier_blake3": verified.dossier_blake3().as_str(),
+            }),
+        ));
+    }
+    Ok(verified)
 }
 
 /// Verifies a dossier or frozen dossier artifact directly from raw UTF-8 JSON text.
@@ -1596,6 +1726,13 @@ pub fn verify_dossier_value_with_pubkey(
                     )
                 })?;
             }
+            let (residual_assumptions, mechanized_spec_binding) =
+                extract_and_validate_residual_and_mechanized(
+                    dossier,
+                    Some(SpecBindingKind::LegacyV1ConfigOnly),
+                    false,
+                    Some(&human_approval),
+                )?;
             return Ok(VerifiedDossier {
                 dossier_blake3: declared_dossier_hash,
                 spec_id: declared_spec_id,
@@ -1605,6 +1742,8 @@ pub fn verify_dossier_value_with_pubkey(
                 spec_binding_kind: SpecBindingKind::LegacyV1ConfigOnly,
                 behavioral_spec_verified: false,
                 behavioral_spec_binding: None,
+                mechanized_spec_binding,
+                residual_assumptions,
                 human_approved: human_approval.human_approved,
                 human_approval,
                 corpus_mutation_kill_rate_100: kill_rate_is_one,
@@ -1872,6 +2011,14 @@ pub fn verify_dossier_value_with_pubkey(
         ));
     }
 
+    let (residual_assumptions, mechanized_spec_binding) =
+        extract_and_validate_residual_and_mechanized(
+            dossier,
+            Some(SpecBindingKind::BehavioralLeanV2),
+            true,
+            Some(&human_approval),
+        )?;
+
     Ok(VerifiedDossier {
         dossier_blake3: declared_dossier_hash,
         spec_id: declared_spec_id,
@@ -1887,6 +2034,8 @@ pub fn verify_dossier_value_with_pubkey(
             lean_defs: extracted.lean_defs,
             lean_module: Some(extracted.lean_module),
         }),
+        mechanized_spec_binding,
+        residual_assumptions,
         human_approved: human_approval.human_approved,
         human_approval,
         corpus_mutation_kill_rate_100: true,
@@ -2080,6 +2229,61 @@ pub fn build_spec_dossier(input: BuildDossierInput) -> Result<Value, String> {
     let canon_json = canon_val.to_canonical_json();
     let dossier_b3 =
         blake3_domain(schema, canon_json.as_bytes()).map_err(|e| e.to_string())?;
+
+    let mut out = canon_val
+        .to_serde_value()
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
+    out.insert(
+        "dossier_blake3".to_string(),
+        Value::String(dossier_b3.into_inner()),
+    );
+    Ok(Value::Object(out))
+}
+
+/// Builds a canonical content-addressed release Spec Dossier JSON object embedding
+/// mandatory non-empty `residual_assumptions` and optional `mechanized_spec_binding`
+/// under `dossier_blake3`. Fails closed on empty residual assumptions or invalid pins.
+pub fn build_release_spec_dossier(
+    input: BuildDossierInput,
+    residual_assumptions: BTreeSet<ResidualAssumption>,
+    mechanized_spec_binding: Option<MechanizedSpecBinding>,
+) -> Result<Value, String> {
+    let validated_residuals =
+        ValidatedResidualAssumptions::new(residual_assumptions).map_err(|e| e.to_string())?;
+    let validated_binding = match mechanized_spec_binding {
+        Some(binding) => {
+            Some(validate_mechanized_spec_binding(&binding).map_err(|e| e.to_string())?)
+        }
+        None => None,
+    };
+
+    let base = build_spec_dossier(input)?;
+    let mut core = base
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "internal error: dossier root is not a JSON object".to_string())?;
+    let _ = core.remove("dossier_blake3");
+    let schema = core
+        .get("schema")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "internal error: dossier missing schema".to_string())?
+        .to_string();
+
+    core.insert("release_profile".to_string(), Value::Bool(true));
+    core.insert(
+        "residual_assumptions".to_string(),
+        Value::Array(validated_residuals.to_canonical_json_array()),
+    );
+    if let Some(binding) = validated_binding {
+        core.insert("mechanized_spec_binding".to_string(), binding.to_json_value());
+    }
+
+    let canon_val = CanonValue::from_serde_value(&Value::Object(core)).map_err(|e| e.to_string())?;
+    let canon_json = canon_val.to_canonical_json();
+    let dossier_b3 =
+        blake3_domain(&schema, canon_json.as_bytes()).map_err(|e| e.to_string())?;
 
     let mut out = canon_val
         .to_serde_value()

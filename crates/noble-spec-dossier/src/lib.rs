@@ -10,5 +10,6 @@ pub mod dossier;
 pub mod harness;
 pub mod identity;
 pub mod lean_spec;
+pub mod residual;
 pub mod spec_breaker;
 pub mod subsumption;
