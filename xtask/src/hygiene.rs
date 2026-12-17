@@ -1,3 +1,2134 @@
 #![forbid(unsafe_code)]
-pub fn run_check_tcb_hygiene(_args: &[String]) -> Result<(), String> { Err("not yet implemented".into()) }
-pub fn run_test_gate_coverage_controls(_args: &[String]) -> Result<(), String> { Err("not yet implemented".into()) }
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+use crate::mneme_vault;
+use crate::util::{find_in_path, git_ls_files, repo_root, run_capture, run_status, walk_files};
+use crate::zero_posix::{
+    find_forbidden_posix_tree_lines, is_executable_file, resolve_freestanding_clang,
+};
+
+const AGENTS_MD_MAX_BYTES: u64 = 22_000;
+const PCC_PROD_LOC_CEILING: usize = 16_463;
+const MJS_CEILING: usize = 29;
+
+const GATE1_ALLOW_PATHS: &[&str] = &[
+    "crates/noble-pcc/src",
+    "crates/noble-pcc/tests/mlkem1024_option_b_proof.rs",
+    "crates/noble-pcc/tests/mlkem1024_poly_option_b_proof.rs",
+    "crates/noble-pcc/tests/mldsa87_option_b_proof.rs",
+    "crates/noble-pcc/tests/mldsa87_poly_option_b_proof.rs",
+    "crates/noble-pcc/tests/keccak_f1600_option_b_proof.rs",
+    "crates/noble-pcc/tests/poly1305_option_b_proof.rs",
+    "crates/noble-pcc/tests/poly1305_fast_byte_proof.rs",
+    "crates/noble-pcc/tests/option_b_facade.rs",
+    "crates/noble-pcc/tests/option_b_linked_callee_proof.rs",
+    "crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs",
+    "crates/noble-pcc/tests/anneal_preflight_boundary.rs",
+    "crates/noble-pcc/tests/kernel_arena_exploits.rs",
+    "crates/noble-pcc/tests/mean_bean_polyglot_probe.rs",
+    "crates/noble-pcc/tests/option_b_streaming_ndjson.rs",
+    "crates/noble-pcc/tests/option_b_delta_cache.rs",
+    "crates/noble-pcc/tests/chacha20_poly1305_e2e_proof.rs",
+    "crates/noble-pcc/tests/cnsa2_e2e_composed_proofs.rs",
+    "crates/noble-pcc/tests/sha3_shake_e2e_proof.rs",
+    "crates/noble-pcc/tests/cnsa2_channel_e2e_proof.rs",
+    "crates/noble-pcc/tests/smp_tso_spsc_e2e_proof.rs",
+    "crates/noble-pcc/tests/smp_crypto_pipeline_e2e_proof.rs",
+    "tools/noble-iroh-store/src",
+    "tools/noble-iroh-store/tests",
+    "tools/noble-chaoscontrol-dst/src",
+    "tools/noble-compiler-lab-bench/src",
+    "tools/noble-human-signer/src",
+    "tools/noble-pack/src",
+    "tools/noble-agent-firewall/src",
+    "crates/noble-pcc-elf-core/src",
+    "crates/noble-pcc-core/src",
+    "crates/noble-verify-core/src",
+    "crates/noble-ssa-ast/src",
+    "crates/noble-witness-check/src",
+    "crates/noble-ssa/src/block_params.rs",
+    "crates/noble-ssa/src/sw_merkle_bridge.rs",
+    "crates/noble-embed/src",
+    "crates/noble-research/src",
+    "crates/noble-ci-gates/src",
+    "crates/noble-spec-dossier/src",
+    "crates/noble-spec-dossier/tests",
+    "crates/noble-tools/src",
+    "crates/noble-tools/tests",
+    "crates/noble-store-core/src",
+    "crates/noble-store-core/tests",
+    "crates/noble-workflow-tools/src",
+    "crates/noble-workflow-tools/tests",
+    "crates/noble-lower/src/bp_o1_dispatch.rs",
+    "crates/noble-lower/src/store_world_regalloc.rs",
+    "crates/noble-lower/src/store_world_superopt.rs",
+    "crates/noble-lower/src/store_world_emit.rs",
+    "crates/noble-lower/src/nssa_call_emit.rs",
+    "crates/noble-lower/src/avx2_emit.rs",
+    "crates/noble-lower/src/literal_find_avx2.rs",
+    "crates/noble-lower/src/x86_typed.rs",
+    "crates/noble-lower/tests/x86_typed_differential.rs",
+    "crates/noble-lower/src/bin/noble-multi-isa.rs",
+    "xtask/src",
+];
+
+const GATE2_CRATE_ROOTS: &[&str] = &[
+    "crates/noble-pcc/src/lib.rs",
+    "crates/noble-witness-check/src/lib.rs",
+    "crates/noble-witness-check/src/main.rs",
+    "crates/noble-ssa-ast/src/lib.rs",
+    "crates/noble-ssa/src/lib.rs",
+    "crates/noble-lower/src/lib.rs",
+    "crates/noble-pcc-elf-core/src/lib.rs",
+    "crates/noble-pcc-core/src/lib.rs",
+    "crates/noble-embed/src/lib.rs",
+    "crates/noble-research/src/lib.rs",
+    "crates/noble-ci-gates/src/lib.rs",
+    "crates/noble-ci-gates/src/main.rs",
+    "crates/noble-spec-dossier/src/lib.rs",
+    "crates/noble-spec-dossier/src/main.rs",
+    "crates/noble-tools/src/lib.rs",
+    "crates/noble-tools/src/main.rs",
+    "crates/noble-workflow-tools/src/lib.rs",
+    "crates/noble-workflow-tools/src/main.rs",
+    "crates/noble-store-core/src/lib.rs",
+    "xtask/src/lib.rs",
+    "xtask/src/main.rs",
+];
+
+const REQUIRED_LEAN_FILES: &[&str] = &[
+    "verification/gpu-lower/proofs/X86_64MemSem.lean",
+    "verification/gpu-lower/proofs/X86_64LoopInv.lean",
+    "verification/gpu-lower/proofs/X86_64VirtioDmaSem.lean",
+    "verification/gpu-lower/proofs/X86_64CallLinkSem.lean",
+    "verification/gpu-lower/proofs/X86_64ContractSwapSem.lean",
+    "verification/gpu-lower/proofs/X86_64StoreWorldSem.lean",
+    "verification/gpu-lower/proofs/X86_64RegAllocSem.lean",
+    "verification/gpu-lower/proofs/NobleOsNonInterferenceSem.lean",
+    "verification/gpu-lower/proofs/X86_64PageTableTsoSem.lean",
+    "verification/gpu-lower/proofs/X86_64HardeningSem.lean",
+    "verification/gpu-lower/proofs/FpgaRtlPipelineSem.lean",
+    "verification/gpu-lower/proofs/NobleNvmeTransitionSpec.lean",
+    "verification/gpu-lower/proofs/NobleGpuIpcNapiSpec.lean",
+    "verification/gpu-lower/proofs/NobleBlockParamBvSem.lean",
+    "verification/gpu-lower/proofs/NobleSpecializerRelSem.lean",
+    "verification/gpu-lower/proofs/NobleRtlRecurrenceEquivSem.lean",
+    "verification/gpu-lower/proofs/NoblePddbAeadSpec.lean",
+    "verification/gpu-lower/proofs/NoblePtBootInitBridge.lean",
+    "verification/gpu-lower/proofs/NobleBaoStreamSpec.lean",
+    "verification/gpu-lower/proofs/NobleNvmeSsaRefinement.lean",
+    "verification/gpu-lower/proofs/NobleNvmeConnectedE2E.lean",
+    "verification/gpu-lower/proofs/NobleAuthorityInterfaceSem.lean",
+    "verification/gpu-lower/proofs/X86_64RegAllocLinkedSem.lean",
+    "verification/gpu-lower/proofs/NobleRegAllocTraceSem.lean",
+    "verification/gpu-lower/proofs/NobleComposedNvmeAuthE2E.lean",
+    "verification/gpu-lower/proofs/NobleNvmeQueueReflectiveSem.lean",
+    "verification/gpu-lower/proofs/NobleGpuConnectedE2E.lean",
+    "verification/gpu-lower/proofs/NobleRfc8439Sem.lean",
+    "verification/gpu-lower/proofs/NoblePqcLmsSem.lean",
+    "verification/gpu-lower/proofs/NobleMlKem1024Sem.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87Sem.lean",
+    "verification/gpu-lower/proofs/NobleOptionBTactics.lean",
+    "verification/gpu-lower/proofs/NobleRfc8439LoopByteProof.lean",
+    "verification/gpu-lower/proofs/NobleRfc8439FullAlgByteProof.lean",
+    "verification/gpu-lower/proofs/NobleMlKem1024FullByteProof.lean",
+    "verification/gpu-lower/proofs/NobleMlKem1024PolyFullByteProof.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87FullByteProof.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87PolyFullByteProof.lean",
+    "verification/gpu-lower/proofs/NobleKeccakF1600FullByteProof.lean",
+    "verification/gpu-lower/proofs/NoblePoly1305FullByteProof.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveRingSem.lean",
+    "verification/gpu-lower/proofs/NobleChaCha20Poly1305E2E.lean",
+    "verification/gpu-lower/proofs/NobleMlKem1024E2E.lean",
+    "verification/gpu-lower/proofs/NobleMlDsa87E2E.lean",
+    "verification/gpu-lower/proofs/NobleSha3ShakeE2E.lean",
+    "verification/gpu-lower/proofs/NobleCnsa2ChannelE2E.lean",
+    "verification/gpu-lower/proofs/NobleSmpTsoSpscE2E.lean",
+    "verification/gpu-lower/proofs/NobleSmpCryptoPipelineE2E.lean",
+    "verification/gpu-lower/proofs/X86_64RegAllocSuperoptSem.lean",
+    "verification/gpu-lower/proofs/NobleBaseDefs.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveExecCertSem.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveCertDemo.lean",
+    "verification/gpu-lower/proofs/NobleFipsAcvpCodecSem.lean",
+    "verification/gpu-lower/proofs/NobleParseFastByteProof.lean",
+    "verification/gpu-lower/proofs/NobleReflectiveParseByteProof.lean",
+    "verification/gpu-lower/proofs/NobleFullParserRefinement.lean",
+    "verification/gpu-lower/proofs/NobleProtocolSuccess.lean",
+    "verification/gpu-lower/proofs/NobleFullParserExecution.lean",
+    "verification/gpu-lower/proofs/NobleProtocolExecution.lean",
+    "verification/gpu-lower/proofs/NobleProtocolVectors.lean",
+    "verification/gpu-lower/proofs/NobleCtCfgEdge.lean",
+    "verification/gpu-lower/proofs/NobleCtNonCall.lean",
+    "verification/gpu-lower/proofs/NobleCtCallReturn.lean",
+    "verification/gpu-lower/proofs/NobleCtComposition.lean",
+    "verification/gpu-lower/proofs/NobleWholeProtocolCryptoByteProof.lean",
+    "verification/gpu-lower/proofs/Aarch64Blake3ByteProof.lean",
+    "verification/gpu-lower/proofs/X86_64FlagSafety.lean",
+    "verification/gpu-lower/proofs/NobleRegionBridge.lean",
+    "verification/gpu-lower/proofs/X86_64InclusiveAccounting.lean",
+    "verification/gpu-lower/proofs/NobleLeakageContract.lean",
+    "verification/gpu-lower/proofs/NobleRewriteTrace.lean",
+    "verification/gpu-lower/proofs/NobleNssaVcGen.lean",
+    "verification/gpu-lower/proofs/NobleModelMigrations.lean",
+    "verification/gpu-lower/proofs/NobleE2ESpecToBytes.lean",
+    "verification/gpu-lower/proofs/NobleProofChainAlgebra.lean",
+    "verification/gpu-lower/proofs/NobleZeroTrustAutoOpt.lean",
+    "verification/gpu-lower/proofs/NobleSystemMasterE2E.lean",
+    "verification/gpu-lower/proofs/NobleFullParserUniversal.lean",
+    "verification/gpu-lower/proofs/NobleLitFindFirstMatch.lean",
+    "verification/gpu-lower/proofs/NobleAeadUniversalE2E.lean",
+    "verification/gpu-lower/proofs/NobleCnsa2UniversalChannelE2E.lean",
+    "verification/gpu-lower/proofs/Aarch64EncodingDiff.lean",
+    "verification/gpu-lower/proofs/Aarch64LowerRefinement.lean",
+    "verification/gpu-lower/proofs/NobleNativeRefineExt.lean",
+    "verification/gpu-lower/proofs/NobleRewriteTraceSem.lean",
+    "verification/gpu-lower/proofs/NobleRewriteTraceExt.lean",
+    "verification/gpu-lower/proofs/StoreLinkedBaseSem.lean",
+    "verification/gpu-lower/proofs/NobleCompanionLinkSoundSem.lean",
+    "verification/gpu-lower/proofs/NobleOsRolesLoopSoundSem.lean",
+    "verification/gpu-lower/proofs/NobleAffineConservationSem.lean",
+    "verification/gpu-lower/proofs/NobleAeadStreamingUniversal.lean",
+    "verification/gpu-lower/proofs/NobleFullParserRelocatable.lean",
+    "verification/gpu-lower/proofs/NobleRoPtImmutabilitySem.lean",
+];
+
+const ZERO_POSIX_RUST_DIRS: &[&str] = &[
+    "crates/noble-pcc-elf-core/src",
+    "crates/noble-pcc-core/src",
+    "crates/noble-ssa-ast/src",
+    "crates/noble-verify-core/src",
+];
+
+const ZERO_POSIX_RUST_FILES: &[&str] = &[
+    "crates/noble-store-core/src/core.rs",
+    "crates/noble-store-core/src/storage_port.rs",
+    "crates/noble-embed/src/baremetal_hotswap.rs",
+    "tools/noble-pack/src/elf.rs",
+    "tools/noble-pack/src/format.rs",
+    "tools/noble-pack/src/isa.rs",
+    "tools/noble-pack/src/ports.rs",
+    "tools/noble-execd/src/error.rs",
+    "tools/noble-execd/src/ports.rs",
+    "tools/noble-execd/src/rpc/protocol.rs",
+    "tools/noble-human-signer/src/ports.rs",
+    "tools/noble-agent-firewall/src/error.rs",
+    "tools/noble-agent-firewall/src/strict_json.rs",
+    "tools/noble-agent-firewall/src/egress.rs",
+    "tools/noble-agent-firewall/src/engine.rs",
+    "tools/noble-agent-firewall/src/ports.rs",
+];
+
+const ZERO_POSIX_C_HEADERS: &[&str] = &[
+    "tools/noble-pack/include/noble_npkg_core.h",
+    "tools/noble-pack/include/noble_npkg_port_baremetal.h",
+];
+
+const NIX_STORE_ALLOWLIST: &[(&str, usize)] = &[
+    ("crates/noble-ci-gates/src/full_parser_refinement.rs", 1),
+    ("crates/noble-lower/src/build_ffi.rs", 3),
+    ("crates/noble-lower/src/certify_pipeline.rs", 12),
+    ("crates/noble-lower/src/lower_noble_native.rs", 3),
+    ("crates/noble-lower/src/package_so.rs", 2),
+    ("crates/noble-lower/src/store_world_regalloc.rs", 2),
+    ("crates/noble-lower/src/store_world_superopt.rs", 3),
+    ("crates/noble-lower/src/unikernel.rs", 2),
+    ("crates/noble-lower/src/unikernel_blk.rs", 2),
+    ("crates/noble-lower/src/unikernel_mesh.rs", 2),
+    ("crates/noble-lower/src/unikernel_net.rs", 1),
+    ("crates/noble-lower/src/unikernel_os.rs", 1),
+    ("crates/noble-lower/src/unikernel_resp.rs", 2),
+    ("crates/noble-lower/tests/aarch64_typed_differential.rs", 1),
+    ("crates/noble-lower/tests/superopt_crypto_bench.rs", 2),
+    ("crates/noble-lower/tests/x86_typed_differential.rs", 1),
+    ("crates/noble-pcc/tests/blake3_fast_byte_proof.rs", 1),
+    ("crates/noble-pcc/tests/bounded_break_e2e_proof.rs", 1),
+    ("crates/noble-pcc/tests/chacha20_simd_byte_proof.rs", 1),
+    ("crates/noble-pcc/tests/checkfree_csr_bfs_e2e_proof.rs", 2),
+    ("crates/noble-pcc/tests/ct_leakage_and_isa_conformance.rs", 1),
+    ("crates/noble-pcc/tests/e2e_connected_chain.rs", 1),
+    ("crates/noble-pcc/tests/mldsa87_option_b_proof.rs", 1),
+    ("crates/noble-pcc/tests/mlkem1024_option_b_proof.rs", 1),
+    ("crates/noble-pcc/tests/ntt_avx2_simd_byte_proof.rs", 2),
+    ("crates/noble-pcc/tests/ntt_fast_regalloc_byte_proof.rs", 2),
+    ("crates/noble-pcc/tests/option_b_delta_cache.rs", 1),
+    ("crates/noble-pcc/tests/option_b_streaming_ndjson.rs", 1),
+    ("crates/noble-pcc/tests/packed_relptr_e2e_proof.rs", 1),
+    ("crates/noble-pcc/tests/poly1305_fast_byte_proof.rs", 1),
+    ("crates/noble-pcc/tests/reflective_parse_byte_proof.rs", 1),
+    ("crates/noble-pcc/tests/sha3_keccak_fast_byte_proof.rs", 1),
+    ("crates/noble-pcc/tests/whole_protocol_crypto_byte_proof.rs", 1),
+    ("crates/noble-research/src/certify.rs", 1),
+    ("crates/noble-research/src/lsp_server.rs", 2),
+    ("crates/noble-research/tests/rewrite_trace_gate.rs", 1),
+    ("crates/noble-tools/src/crypto_so.rs", 2),
+    ("crates/noble-tools/src/release_bundle.rs", 4),
+    ("crates/noble-verify-core/src/lean_kernel_nostd.rs", 1),
+    ("crates/noble-verify-core/src/option_b_dag.rs", 1),
+    ("crates/noble-verify-core/tests/binary_delta_bench.rs", 1),
+];
+
+pub const APPROVED_SCRIPT_ALLOWLIST: &[&str] = &[
+    "examples/sdk-python/noble_npkg.py",
+    "examples/sdk-python/noble_nsto.py",
+    "examples/sdk-python/test_conformance.py",
+    "examples/sdk-python/test_noble_npkg.py",
+    "examples/sdk-python/test_noble_nsto.py",
+    "verification/gpu-lower/train-hw46-lora.py",
+    "tools/noble-rtl/ecp5_jtagg_driver.py",
+    "tools/noble-release/verify-and-run.sh",
+];
+
+fn rel_str(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+fn is_ascii_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_unicode_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+fn collect_rs_under(dir: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut all = Vec::new();
+    walk_files(dir, &mut all)?;
+    all.retain(|p| p.extension().and_then(|s| s.to_str()) == Some("rs"));
+    all.sort();
+    Ok(all)
+}
+
+fn collect_crate_src_rs(root: &Path) -> Result<Vec<PathBuf>, String> {
+    let crates_dir = root.join("crates");
+    let mut out = Vec::new();
+    if !crates_dir.is_dir() {
+        return Ok(out);
+    }
+    let mut crate_dirs: Vec<PathBuf> = fs::read_dir(&crates_dir)
+        .map_err(|e| format!("read_dir {} failed: {e}", crates_dir.display()))?
+        .filter_map(|r| r.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    crate_dirs.sort();
+    for cdir in crate_dirs {
+        let src_dir = cdir.join("src");
+        if src_dir.is_dir() {
+            let mut files = collect_rs_under(&src_dir)?;
+            out.append(&mut files);
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+// ============================================================================
+// Gate 1: Zero #[allow(...)] in hardened TCB/compiler/tool/test + xtask modules
+// ============================================================================
+
+fn gate1_zero_allow(root: &Path) -> Result<String, String> {
+    let forbidden_prefix = concat!("#[", "allow(");
+    let mut hits = Vec::new();
+    for rel in GATE1_ALLOW_PATHS {
+        let p = root.join(rel);
+        let mut files = Vec::new();
+        if p.is_dir() {
+            walk_files(&p, &mut files)?;
+        } else if p.is_file() {
+            files.push(p);
+        } else {
+            continue;
+        }
+        for f in files {
+            let Ok(text) = fs::read_to_string(&f) else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                if line.trim_start().starts_with(forbidden_prefix) {
+                    hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+    if !hits.is_empty() {
+        for h in &hits {
+            eprintln!("{h}");
+        }
+        return Err(
+            "Found forbidden #[allow(...)] attribute in hardened TCB/compiler Rust modules"
+                .to_string(),
+        );
+    }
+    Ok("1/14 Zero #[allow(...)] attributes in hardened TCB/compiler/xtask Rust modules".to_string())
+}
+
+// ============================================================================
+// Gate 2: Every Rust workspace crate root enforces #![forbid(unsafe_code)]
+// ============================================================================
+
+fn gate2_forbid_unsafe(root: &Path) -> Result<String, String> {
+    let mut missing = Vec::new();
+    for rel in GATE2_CRATE_ROOTS {
+        let p = root.join(rel);
+        if p.is_file() {
+            let text = fs::read_to_string(&p)
+                .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+            if !text.contains("#![forbid(unsafe_code)]") {
+                eprintln!("  missing #![forbid(unsafe_code)] in {rel}");
+                missing.push((*rel).to_string());
+            }
+        }
+    }
+    if !missing.is_empty() {
+        return Err("Missing #![forbid(unsafe_code)] in workspace crate root".to_string());
+    }
+    Ok("2/14 All workspace crate roots enforce #![forbid(unsafe_code)]".to_string())
+}
+
+// ============================================================================
+// Gate 3: Zero Deserialize derives on in-memory proof witness types
+// ============================================================================
+
+const VERIFIED_WITNESS_PREFIXES: &[&str] = &[
+    "ImageRange",
+    "ExecutableImage",
+    "OleanBytes",
+    "StaticPvhElf",
+    "R5BootAudit",
+    "SpecProfileManifest",
+    "LmsDossierApproval",
+    "LmsReceiptSignature",
+    "LmsSignature",
+    "ContractBinding",
+    "PccAdmission",
+    "BoundaryLedger",
+    "WitnessCheck",
+    "ManifestWitness",
+    "ReceiptWitness",
+    "PackageSoWitness",
+    "OptionBExportWitness",
+];
+
+const EXACT_WITNESS_PREFIXES: &[&str] = &[
+    "ReleaseReceipt",
+    "ReleaseEvidence",
+    "FormatValidatedUnreplayed",
+    "LoaderImage",
+    "RxRange",
+    "AdmittedEntry",
+    "AdmittedDispatchEntry",
+    "AdmittedOsImage",
+    "AdmittedCalleeOlean",
+    "ReplayedKernelClaim",
+    "BridgeAuditWitness",
+    "ComposedNvmeBridgeReceipt",
+    "RatchetVerdict",
+    "CertifiedRootGraph",
+    "CheckedOsNode",
+    "SwImportId",
+    "BoundaryAuditLedger",
+    "OfflineBoundaryAuditReport",
+    "PreflightReport",
+];
+
+fn is_forbidden_witness_type(ident: &str) -> bool {
+    if let Some(rest) = ident.strip_prefix("Validated") {
+        if !rest.is_empty() {
+            return true;
+        }
+    }
+    if let Some(rest) = ident.strip_prefix("Checked") {
+        if !rest.is_empty() {
+            return true;
+        }
+    }
+    if let Some(rest) = ident.strip_prefix("Verified") {
+        if VERIFIED_WITNESS_PREFIXES
+            .iter()
+            .any(|p| rest.starts_with(p))
+        {
+            return true;
+        }
+    }
+    EXACT_WITNESS_PREFIXES
+        .iter()
+        .any(|p| ident.starts_with(p))
+}
+
+pub fn scan_witness_deserialize(src: &str) -> Vec<String> {
+    let mut hits = Vec::new();
+    let bytes = src.as_bytes();
+    let mut search_from = 0usize;
+
+    while let Some(rel) = src[search_from..].find("#[derive(") {
+        let start = search_from + rel;
+        let inner_start = start + "#[derive(".len();
+        search_from = inner_start;
+
+        let Some(close_paren_rel) = src[inner_start..].find(')') else {
+            break;
+        };
+        let close_paren = inner_start + close_paren_rel;
+        if close_paren + 1 >= bytes.len() || bytes[close_paren + 1] != b']' {
+            continue;
+        }
+        let derive_body = &src[inner_start..close_paren];
+        if !derive_body.contains("Deserialize") {
+            continue;
+        }
+
+        let mut pos = close_paren + 2;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+
+        // Skip zero or more intervening `#[...]` attributes.
+        while pos + 1 < bytes.len() && bytes[pos] == b'#' && bytes[pos + 1] == b'[' {
+            let Some(end_bracket_rel) = src[pos + 2..].find(']') else {
+                pos = bytes.len();
+                break;
+            };
+            pos = pos + 2 + end_bracket_rel + 1;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+        }
+
+        // Expect `pub` + whitespace + (`struct` | `enum`) + whitespace + `<Ident>`.
+        if !src[pos..].starts_with("pub") {
+            continue;
+        }
+        pos += 3;
+        let ws1_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == ws1_start {
+            continue;
+        }
+        if src[pos..].starts_with("struct") {
+            pos += 6;
+        } else if src[pos..].starts_with("enum") {
+            pos += 4;
+        } else {
+            continue;
+        }
+        let ws2_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos == ws2_start {
+            continue;
+        }
+        let ident_start = pos;
+        while pos < bytes.len() && is_ascii_ident_byte(bytes[pos]) {
+            pos += 1;
+        }
+        let ident = &src[ident_start..pos];
+        if !ident.is_empty() && is_forbidden_witness_type(ident) {
+            hits.push(ident.to_string());
+        }
+    }
+
+    hits
+}
+
+fn gate3_zero_witness_deserialize(root: &Path) -> Result<String, String> {
+    let paths = collect_crate_src_rs(root)?;
+    if paths.is_empty() {
+        return Err("ERROR: no Rust source files matched under crates/*/src/".to_string());
+    }
+    let mut hits = Vec::new();
+    for p in paths {
+        let src = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let rel = rel_str(root, &p);
+        for ty in scan_witness_deserialize(&src) {
+            hits.push(format!("{rel}: {ty} derives Deserialize"));
+        }
+    }
+    if !hits.is_empty() {
+        for h in &hits {
+            eprintln!("{h}");
+        }
+        return Err("Proof-witness Deserialize scan failed".to_string());
+    }
+    Ok("3/14 Zero Deserialize derives on proof-witness types".to_string())
+}
+
+// ============================================================================
+// Gate 4: Zero innerHTML / outerHTML / insertAdjacentHTML in /join/ peer UI
+// ============================================================================
+
+fn line_has_forbidden_dom_html(line: &str) -> bool {
+    for prop in [".innerHTML", ".outerHTML"] {
+        let mut from = 0usize;
+        while let Some(rel) = line[from..].find(prop) {
+            let after = &line[from + rel + prop.len()..];
+            if after.trim_start().starts_with('=') {
+                return true;
+            }
+            from += rel + prop.len();
+        }
+    }
+    let mut from = 0usize;
+    let fn_name = "insertAdjacentHTML";
+    while let Some(rel) = line[from..].find(fn_name) {
+        let after = &line[from + rel + fn_name.len()..];
+        if after.trim_start().starts_with('(') {
+            return true;
+        }
+        from += rel + fn_name.len();
+    }
+    false
+}
+
+fn gate4_zero_join_dom_html(root: &Path) -> Result<String, String> {
+    let join_dir = root.join("tools/noble-wasm-unikernel/join");
+    let mut files = Vec::new();
+    walk_files(&join_dir, &mut files)?;
+    let mut hits = Vec::new();
+    for f in files {
+        let Ok(text) = fs::read_to_string(&f) else {
+            continue;
+        };
+        for (idx, line) in text.lines().enumerate() {
+            if line_has_forbidden_dom_html(line) {
+                hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
+            }
+        }
+    }
+    if !hits.is_empty() {
+        for h in &hits {
+            eprintln!("{h}");
+        }
+        return Err(
+            "Found forbidden DOM HTML interpolation in tools/noble-wasm-unikernel/join/".to_string(),
+        );
+    }
+    Ok("4/14 Zero innerHTML/outerHTML/insertAdjacentHTML in /join/ peer UI".to_string())
+}
+
+// ============================================================================
+// Gate 5: Loopback-only WAN guard active + zero committed .olean files
+// ============================================================================
+
+fn gate5_loopback_and_zero_oleans(root: &Path) -> Result<String, String> {
+    let proofs_dir = root.join("verification/gpu-lower/proofs");
+    let mut files = Vec::new();
+    walk_files(&proofs_dir, &mut files)?;
+    let olean_count = files
+        .iter()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("olean"))
+        .count();
+    if olean_count != 0 {
+        return Err(format!(
+            "Found {olean_count} .olean files in verification/gpu-lower/proofs/"
+        ));
+    }
+    let sandbox_rs = root.join("crates/noble-workflow-tools/src/sandbox.rs");
+    let sandbox_src = fs::read_to_string(&sandbox_rs).unwrap_or_default();
+    if !sandbox_src.contains("E_WAN_LOOPBACK_ONLY") {
+        return Err(
+            "Missing E_WAN_LOOPBACK_ONLY guard in crates/noble-workflow-tools/src/sandbox.rs"
+                .to_string(),
+        );
+    }
+    Ok("5/14 Loopback-only WAN guard active & 0 .olean files in proofs/".to_string())
+}
+
+// ============================================================================
+// Gate 6: Zero non-comment sorry/admit/native_decide/bv_decide + flake.nix sync
+// ============================================================================
+
+pub fn strip_lean_comments(src: &str) -> String {
+    // Pass 1: strip `/- ... -/` block comments (non-greedy, matching `re.sub(r'/-.*?-/', '', src, flags=re.S)`).
+    let mut no_block = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(open) = rest.find("/-") {
+        no_block.push_str(&rest[..open]);
+        let after_open = &rest[open + 2..];
+        if let Some(close) = after_open.find("-/") {
+            rest = &after_open[close + 2..];
+        } else {
+            no_block.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    no_block.push_str(rest);
+
+    // Pass 2: strip `--[^\n]*` line comments.
+    let mut out = String::with_capacity(no_block.len());
+    for chunk in no_block.split_inclusive('\n') {
+        if let Some(pos) = chunk.find("--") {
+            out.push_str(&chunk[..pos]);
+            if chunk.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
+            out.push_str(chunk);
+        }
+    }
+    out
+}
+
+pub fn scan_lean_forbidden_tokens(src: &str) -> Vec<String> {
+    const FORBIDDEN: [&str; 4] = ["sorry", "admit", "native_decide", "bv_decide"];
+    let cleaned = strip_lean_comments(src);
+    let mut hits = Vec::new();
+    let mut idx = 0usize;
+    let chars: Vec<(usize, char)> = cleaned.char_indices().collect();
+
+    while idx < chars.len() {
+        let (byte_start, ch) = chars[idx];
+        if is_unicode_word_char(ch) {
+            let mut end_idx = idx + 1;
+            while end_idx < chars.len() && is_unicode_word_char(chars[end_idx].1) {
+                end_idx += 1;
+            }
+            let byte_end = if end_idx < chars.len() {
+                chars[end_idx].0
+            } else {
+                cleaned.len()
+            };
+            let word = &cleaned[byte_start..byte_end];
+            if FORBIDDEN.contains(&word) {
+                hits.push(word.to_string());
+            }
+            idx = end_idx;
+        } else {
+            idx += 1;
+        }
+    }
+
+    hits
+}
+
+fn extract_flake_tk_modules(flake_src: &str) -> Vec<String> {
+    let mut mods = BTreeSet::new();
+    let bytes = flake_src.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = flake_src[from..].find("name") {
+        let idx = from + rel;
+        from = idx + 4;
+        if idx > 0 && (is_ascii_ident_byte(bytes[idx - 1]) || bytes[idx - 1] == b'-') {
+            continue;
+        }
+        let mut pos = idx + 4;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'=' {
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos >= bytes.len() || bytes[pos] != b'"' {
+            continue;
+        }
+        pos += 1;
+        let mod_start = pos;
+        if pos >= bytes.len() || !bytes[pos].is_ascii_uppercase() {
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && is_ascii_ident_byte(bytes[pos]) {
+            pos += 1;
+        }
+        let mod_end = pos;
+        if mod_end - mod_start < 2 || pos >= bytes.len() || bytes[pos] != b'"' {
+            continue;
+        }
+        pos += 1;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if pos < bytes.len() && bytes[pos] == b';' {
+            mods.insert(flake_src[mod_start..mod_end].to_string());
+        }
+    }
+    mods.into_iter().collect()
+}
+
+fn extract_flake_tk_defs(flake_src: &str) -> Vec<String> {
+    let mut defs = BTreeSet::new();
+    for line in flake_src.lines() {
+        let trimmed = line.trim_start();
+        let Some((lhs, rhs)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let attr = lhs.trim_end();
+        if attr.is_empty()
+            || !attr
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            continue;
+        }
+        let rhs_trim = rhs.trim_start();
+        if let Some(after) = rhs_trim.strip_prefix("mkLeanTripleKernelCheck") {
+            let boundary_ok = after
+                .as_bytes()
+                .first()
+                .map_or(true, |b| !is_ascii_ident_byte(*b));
+            if boundary_ok {
+                defs.insert(attr.to_string());
+            }
+        }
+    }
+    defs.into_iter().collect()
+}
+
+fn extract_flake_checks_body(flake_src: &str) -> Option<&str> {
+    let marker = "checks.${system}";
+    let start = flake_src.find(marker)?;
+    let after_marker = &flake_src[start + marker.len()..];
+    let eq_pos = after_marker.find('=')?;
+    let after_eq = &after_marker[eq_pos + 1..];
+    let open_brace = after_eq.find('{')?;
+    let body_start = start + marker.len() + eq_pos + 1 + open_brace + 1;
+    let rest = &flake_src[body_start..];
+
+    // Match `\n\s*\};` (first closing brace line of checks.${system}).
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        if line.trim() == "};" {
+            return Some(&rest[..offset]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn contains_nix_attr_word(haystack: &str, attr: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = haystack[from..].find(attr) {
+        let idx = from + rel;
+        let end = idx + attr.len();
+        let prev_ok = idx == 0 || !(is_ascii_ident_byte(bytes[idx - 1]) || bytes[idx - 1] == b'-');
+        let next_ok =
+            end == bytes.len() || !(is_ascii_ident_byte(bytes[end]) || bytes[end] == b'-');
+        if prev_ok && next_ok {
+            return true;
+        }
+        from = idx + 1;
+    }
+    false
+}
+
+pub fn check_flake_lean_sync(flake_src: &str, required_set: &BTreeSet<String>) -> Vec<String> {
+    let mut hits = Vec::new();
+    let flake_tk_mods = extract_flake_tk_modules(flake_src);
+    if flake_tk_mods.is_empty() {
+        hits.push("E_FLAKE_SYNC: zero mkLeanTripleKernelCheck modules found in flake.nix".to_string());
+    }
+    for mod_name in &flake_tk_mods {
+        let rel_path = format!("verification/gpu-lower/proofs/{mod_name}.lean");
+        if !required_set.contains(&rel_path) {
+            hits.push(format!(
+                "E_FLAKE_HYGIENE_DRIFT: flake.nix mkLeanTripleKernelCheck module `{mod_name}` missing from required_files"
+            ));
+        }
+    }
+    let tk_defs = extract_flake_tk_defs(flake_src);
+    match extract_flake_checks_body(flake_src) {
+        None => {
+            hits.push(
+                "E_FLAKE_SYNC: could not locate checks.${system} block in flake.nix".to_string(),
+            );
+        }
+        Some(checks_body) => {
+            for tk_attr in &tk_defs {
+                if !contains_nix_attr_word(checks_body, tk_attr) {
+                    hits.push(format!(
+                        "E_FLAKE_CHECK_UNEXPORTED: `{tk_attr}` defined via mkLeanTripleKernelCheck is missing from checks.${{system}}"
+                    ));
+                }
+            }
+        }
+    }
+    hits
+}
+
+fn gate6_lean_proofs_and_flake_sync(root: &Path) -> Result<String, String> {
+    let mut hits = Vec::new();
+    let required_set: BTreeSet<String> = REQUIRED_LEAN_FILES
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+
+    for lf in REQUIRED_LEAN_FILES {
+        if !root.join(lf).exists() {
+            hits.push(format!("MISSING required canonical Lean module: {lf}"));
+        }
+    }
+
+    let flake_path = root.join("flake.nix");
+    if !flake_path.exists() {
+        hits.push("MISSING flake.nix for Lean triple-kernel sync check".to_string());
+    } else {
+        let flake_src = fs::read_to_string(&flake_path)
+            .map_err(|e| format!("failed to read flake.nix: {e}"))?;
+        hits.extend(check_flake_lean_sync(&flake_src, &required_set));
+    }
+
+    let mut all_proof_files: BTreeSet<String> = required_set.clone();
+    let proofs_dir = root.join("verification/gpu-lower/proofs");
+    if proofs_dir.is_dir() {
+        let entries = fs::read_dir(&proofs_dir)
+            .map_err(|e| format!("read_dir {} failed: {e}", proofs_dir.display()))?;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("lean") {
+                all_proof_files.insert(rel_str(root, &p));
+            }
+        }
+    }
+
+    if all_proof_files.len() < REQUIRED_LEAN_FILES.len() {
+        hits.push(format!(
+            "UNEXPECTEDLY FEW Lean proof files: {}",
+            all_proof_files.len()
+        ));
+    }
+
+    for lf in &all_proof_files {
+        let full = root.join(lf);
+        if !full.exists() {
+            continue;
+        }
+        let src = fs::read_to_string(&full)
+            .map_err(|e| format!("failed to read {}: {e}", full.display()))?;
+        for tok in scan_lean_forbidden_tokens(&src) {
+            hits.push(format!("{lf}: forbidden token `{tok}`"));
+        }
+    }
+
+    if !hits.is_empty() {
+        for h in &hits {
+            eprintln!("{h}");
+        }
+        return Err("Canonical Lean sorry/admit/native_decide/bv_decide scan failed".to_string());
+    }
+    Ok(
+        "6/14 Zero non-comment sorry/admit/native_decide/bv_decide across ALL Lean proofs in verification/gpu-lower/proofs/"
+            .to_string(),
+    )
+}
+
+// ============================================================================
+// Gate 7: Mneme vault hygiene gate (in-process)
+// ============================================================================
+
+fn gate7_mneme_vault(root: &Path) -> Result<String, String> {
+    if let Err(err) = mneme_vault::check_hygiene_only(root) {
+        eprintln!("{err}");
+        return Err("Mneme vault hygiene gate failed".to_string());
+    }
+    Ok("7/14 Mneme vault hygiene gate clean".to_string())
+}
+
+// ============================================================================
+// Gate 8: Zero synthetic independent_kernel_verified: true in untrusted crates
+// ============================================================================
+
+fn line_has_synthetic_verified(line: &str) -> bool {
+    let needle = "independent_kernel_verified";
+    let mut from = 0usize;
+    while let Some(rel) = line[from..].find(needle) {
+        let after = line[from + rel + needle.len()..].trim_start();
+        if let Some(after_colon) = after.strip_prefix(':') {
+            let val = after_colon.trim_start();
+            if let Some(tail) = val.strip_prefix("true") {
+                let boundary_ok = tail
+                    .as_bytes()
+                    .first()
+                    .map_or(true, |b| !is_ascii_ident_byte(*b));
+                if boundary_ok {
+                    return true;
+                }
+            }
+        }
+        from += rel + needle.len();
+    }
+    false
+}
+
+fn gate8_zero_synthetic_verified(root: &Path) -> Result<String, String> {
+    let mut hits = Vec::new();
+    for dir_rel in ["crates/noble-lower/src", "crates/noble-research/src"] {
+        let mut files = Vec::new();
+        walk_files(&root.join(dir_rel), &mut files)?;
+        for f in files {
+            let Ok(text) = fs::read_to_string(&f) else {
+                continue;
+            };
+            for (idx, line) in text.lines().enumerate() {
+                if line_has_synthetic_verified(line) {
+                    hits.push(format!("{}:{}: {}", rel_str(root, &f), idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+    if !hits.is_empty() {
+        for h in &hits {
+            eprintln!("{h}");
+        }
+        return Err(
+            "Untrusted noble-lower/noble-research must NEVER fabricate independent_kernel_verified: true"
+                .to_string(),
+        );
+    }
+    Ok(
+        "8/14 Zero synthetic independent_kernel_verified: true in untrusted crates/noble-lower/src/ and crates/noble-research/src/"
+            .to_string(),
+    )
+}
+
+// ============================================================================
+// Gate 9: AGENTS.md rule-size ratchet <= 22,000 bytes
+// ============================================================================
+
+fn gate9_agents_md_size(root: &Path) -> Result<String, String> {
+    let meta = fs::metadata(root.join("AGENTS.md"))
+        .map_err(|e| format!("failed to stat AGENTS.md: {e}"))?;
+    let bytes = meta.len();
+    if bytes > AGENTS_MD_MAX_BYTES {
+        return Err(format!(
+            "AGENTS.md is {bytes} bytes (> 22,000-byte ratchet limit; trim or split long reference docs into docs/)"
+        ));
+    }
+    Ok(format!(
+        "9/14 AGENTS.md rule-size ratchet clean ({bytes} <= 22,000 bytes)"
+    ))
+}
+
+// ============================================================================
+// Gate 10: Downward production-LOC ceiling ratchet on crates/noble-pcc/src/
+// ============================================================================
+
+fn find_char_subslice(haystack: &[char], needle: &[char], from: usize) -> Option<usize> {
+    if needle.is_empty() || from + needle.len() > haystack.len() {
+        return None;
+    }
+    haystack[from..]
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .map(|rel| from + rel)
+}
+
+/// Rust-aware production-LOC counter (excludes `#[cfg(test)]` items via comment/string/raw-string
+/// lexing, matching `scripts/check-tcb-hygiene.sh` bit-for-bit).
+pub fn count_prod_loc(src: &str) -> (usize, usize) {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut code_chars = chars.clone();
+    let mut i = 0usize;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+            while i < n && chars[i] != '\n' {
+                code_chars[i] = ' ';
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let mut depth = 1usize;
+            code_chars[i] = ' ';
+            code_chars[i + 1] = ' ';
+            i += 2;
+            while i < n && depth > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    depth += 1;
+                    code_chars[i] = ' ';
+                    code_chars[i + 1] = ' ';
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    depth -= 1;
+                    code_chars[i] = ' ';
+                    code_chars[i + 1] = ' ';
+                    i += 2;
+                } else {
+                    if chars[i] != '\n' {
+                        code_chars[i] = ' ';
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r') {
+            let mut j = i + if ch == 'b' { 2 } else { 1 };
+            let mut hashes = 0usize;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n
+                && chars[j] == '"'
+                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+            {
+                for slot in &mut code_chars[i..=j] {
+                    *slot = ' ';
+                }
+                i = j + 1;
+                let mut end_seq = Vec::with_capacity(1 + hashes);
+                end_seq.push('"');
+                for _ in 0..hashes {
+                    end_seq.push('#');
+                }
+                let stop = match find_char_subslice(&chars, &end_seq, i) {
+                    Some(end_pos) => end_pos + end_seq.len(),
+                    None => n,
+                };
+                for k in i..stop {
+                    if chars[k] != '\n' {
+                        code_chars[k] = ' ';
+                    }
+                }
+                i = stop;
+                continue;
+            }
+        }
+        if ch == '"' {
+            code_chars[i] = ' ';
+            i += 1;
+            while i < n {
+                let c = chars[i];
+                if c == '\\' && i + 1 < n {
+                    if chars[i] != '\n' {
+                        code_chars[i] = ' ';
+                    }
+                    if chars[i + 1] != '\n' {
+                        code_chars[i + 1] = ' ';
+                    }
+                    i += 2;
+                } else if c == '"' {
+                    code_chars[i] = ' ';
+                    i += 1;
+                    break;
+                } else {
+                    if c != '\n' {
+                        code_chars[i] = ' ';
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if ch == '\'' && i + 2 < n {
+            if chars[i + 1] == '\\' {
+                let mut k = i + 2;
+                while k < n && chars[k] != '\n' && chars[k] != '\'' {
+                    k += 1;
+                }
+                if k < n && chars[k] == '\'' {
+                    for slot in &mut code_chars[i..=k] {
+                        *slot = ' ';
+                    }
+                    i = k + 1;
+                    continue;
+                }
+            } else if chars[i + 2] == '\'' {
+                code_chars[i] = ' ';
+                code_chars[i + 1] = ' ';
+                code_chars[i + 2] = ' ';
+                i += 3;
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    let cleaned: String = code_chars.into_iter().collect();
+    let total = src.lines().count();
+    let mut prod = 0usize;
+    let mut in_cfg_test = false;
+    let mut awaiting_item = false;
+    let mut brace_depth: isize = 0;
+
+    for clean in cleaned.lines() {
+        let cs = clean.trim();
+        if !in_cfg_test && !awaiting_item {
+            if cs.starts_with("#[cfg(test)]") {
+                awaiting_item = true;
+                continue;
+            }
+            prod += 1;
+            continue;
+        }
+        let opens = clean.bytes().filter(|&b| b == b'{').count() as isize;
+        let closes = clean.bytes().filter(|&b| b == b'}').count() as isize;
+        if awaiting_item {
+            if opens > 0 {
+                in_cfg_test = true;
+                awaiting_item = false;
+                brace_depth = opens - closes;
+                if brace_depth <= 0 {
+                    in_cfg_test = false;
+                    brace_depth = 0;
+                }
+            } else if cs.ends_with(';') {
+                awaiting_item = false;
+            }
+        } else if in_cfg_test {
+            brace_depth += opens - closes;
+            if brace_depth <= 0 {
+                in_cfg_test = false;
+                brace_depth = 0;
+            }
+        }
+    }
+
+    (total, prod)
+}
+
+fn gate10_pcc_prod_loc(root: &Path) -> Result<String, String> {
+    let paths = collect_rs_under(&root.join("crates/noble-pcc/src"))?;
+    if paths.is_empty() {
+        return Err("ERROR: no Rust source files matched under crates/noble-pcc/src/".to_string());
+    }
+    let mut total_loc = 0usize;
+    let mut prod_loc = 0usize;
+    for p in &paths {
+        let src = fs::read_to_string(p)
+            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let (t, pr) = count_prod_loc(&src);
+        total_loc += t;
+        prod_loc += pr;
+    }
+    let summary = format!(
+        "prod_loc={prod_loc} <= ceiling={PCC_PROD_LOC_CEILING} (total_loc={total_loc}, files={})",
+        paths.len()
+    );
+    if prod_loc > PCC_PROD_LOC_CEILING {
+        eprintln!("  {summary}");
+        return Err(format!(
+            "noble-pcc production-LOC ceiling ratchet exceeded (ceiling={PCC_PROD_LOC_CEILING})"
+        ));
+    }
+    Ok(format!(
+        "10/14 noble-pcc production-LOC ceiling ratchet clean ({summary})"
+    ))
+}
+
+// ============================================================================
+// Gate 11: Zero-POSIX core source/header/tree ban & 3-target freestanding C99
+// ============================================================================
+
+fn strip_cfg_test_and_line_comments(src: &str) -> String {
+    let mut lines = Vec::new();
+    let mut in_test = false;
+    let mut depth: isize = 0;
+    for line in src.lines() {
+        let s = line.trim();
+        if !in_test && (s.starts_with("#[cfg(test)]") || s.starts_with("#[cfg(all(test,")) {
+            in_test = true;
+            depth = 0;
+            continue;
+        }
+        if in_test {
+            let opens = line.bytes().filter(|&b| b == b'{').count() as isize;
+            let closes = line.bytes().filter(|&b| b == b'}').count() as isize;
+            depth += opens - closes;
+            if depth <= 0 && (line.contains('}') || s.ends_with(';')) {
+                in_test = false;
+            }
+            continue;
+        }
+        let code = match line.find("//") {
+            Some(pos) => &line[..pos],
+            None => line,
+        };
+        lines.push(code);
+    }
+    lines.join("\n")
+}
+
+fn scan_rust_zero_posix_tokens(prod: &str) -> Vec<String> {
+    const TOKENS: [(&str, bool); 6] = [
+        ("std::os::unix", true),
+        ("libc::", false),
+        ("std::fs::", false),
+        ("std::net::", false),
+        ("std::process::", false),
+        ("Command::new", true),
+    ];
+    let bytes = prod.as_bytes();
+    let mut hits = Vec::new();
+
+    for (tok, check_right_word_end) in TOKENS {
+        let mut from = 0usize;
+        while let Some(rel) = prod[from..].find(tok) {
+            let idx = from + rel;
+            let end = idx + tok.len();
+            let prev_ok = idx == 0 || !is_ascii_ident_byte(bytes[idx - 1]);
+            let next_ok = if check_right_word_end {
+                end == bytes.len() || !is_ascii_ident_byte(bytes[end])
+            } else {
+                // `::` followed by an identifier character (matching Python `\b` after `:`).
+                end < bytes.len() && is_ascii_ident_byte(bytes[end])
+            };
+            if prev_ok && next_ok {
+                hits.push(tok.to_string());
+            }
+            from = idx + 1;
+        }
+    }
+
+    // Match `#[\s*cfg\s*(\s*unix\s*)\s*]`
+    let mut from = 0usize;
+    while let Some(rel) = prod[from..].find("#[") {
+        let start = from + rel;
+        let mut pos = start + 2;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if prod[pos..].starts_with("cfg") {
+            pos += 3;
+            while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                pos += 1;
+            }
+            if pos < bytes.len() && bytes[pos] == b'(' {
+                pos += 1;
+                while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                    pos += 1;
+                }
+                if prod[pos..].starts_with("unix") {
+                    pos += 4;
+                    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                        pos += 1;
+                    }
+                    if pos < bytes.len() && bytes[pos] == b')' {
+                        pos += 1;
+                        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+                            pos += 1;
+                        }
+                        if pos < bytes.len() && bytes[pos] == b']' {
+                            hits.push(prod[start..=pos].to_string());
+                        }
+                    }
+                }
+            }
+        }
+        from = start + 2;
+    }
+
+    hits
+}
+
+fn scan_c_forbidden_headers(src: &str) -> Vec<String> {
+    const FORBIDDEN_HDRS: [&str; 10] = [
+        "unistd.h",
+        "fcntl.h",
+        "sys/mman.h",
+        "sys/stat.h",
+        "sys/auxv.h",
+        "stdlib.h",
+        "string.h",
+        "errno.h",
+        "cpuid.h",
+        "immintrin.h",
+    ];
+    let mut hits = Vec::new();
+    for line in src.lines() {
+        let trimmed = line.trim_start();
+        let Some(after_hash) = trimmed.strip_prefix('#') else {
+            continue;
+        };
+        let after_hash = after_hash.trim_start();
+        let Some(after_inc) = after_hash.strip_prefix("include") else {
+            continue;
+        };
+        let after_inc = after_inc.trim_start();
+        let Some(after_lt) = after_inc.strip_prefix('<') else {
+            continue;
+        };
+        let Some(gt_pos) = after_lt.find('>') else {
+            continue;
+        };
+        let hdr = &after_lt[..gt_pos];
+        if FORBIDDEN_HDRS.contains(&hdr) {
+            hits.push(trimmed.to_string());
+        }
+    }
+    hits
+}
+
+fn gate11_zero_posix(root: &Path) -> Result<String, String> {
+    let mut errors = Vec::new();
+    let mut rust_files = Vec::new();
+    for d in ZERO_POSIX_RUST_DIRS {
+        rust_files.extend(collect_rs_under(&root.join(d))?);
+    }
+    for f in ZERO_POSIX_RUST_FILES {
+        let p = root.join(f);
+        if p.is_file() {
+            rust_files.push(p);
+        }
+    }
+    for rf in rust_files {
+        let src = fs::read_to_string(&rf)
+            .map_err(|e| format!("failed to read {}: {e}", rf.display()))?;
+        let prod = strip_cfg_test_and_line_comments(&src);
+        let rel = rel_str(root, &rf);
+        for tok in scan_rust_zero_posix_tokens(&prod) {
+            errors.push(format!(
+                "{rel}: forbidden POSIX/OS token `{tok}` in zero-POSIX core"
+            ));
+        }
+    }
+
+    for hf in ZERO_POSIX_C_HEADERS {
+        let p = root.join(hf);
+        let src = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        for hit in scan_c_forbidden_headers(&src) {
+            errors.push(format!("{hf}: forbidden hosted/POSIX header `{hit}`"));
+        }
+    }
+
+    if !errors.is_empty() {
+        for e in &errors {
+            eprintln!("{e}");
+        }
+        return Err("Zero-POSIX core source/header scan failed".to_string());
+    }
+
+    if find_in_path("cargo").is_some() {
+        let out = run_capture(
+            "cargo",
+            &[
+                "tree",
+                "--offline",
+                "--frozen",
+                "--no-default-features",
+                "-p",
+                "noble-pcc-elf-core",
+                "-p",
+                "noble-pcc-core",
+                "-p",
+                "noble-ssa-ast",
+                "-p",
+                "noble-verify-core",
+                "-p",
+                "noble-store-core",
+            ],
+            Some(root),
+            &BTreeMap::new(),
+        )?;
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let forbidden = find_forbidden_posix_tree_lines(&combined);
+        if !forbidden.is_empty() {
+            for line in forbidden {
+                eprintln!("{line}");
+            }
+            return Err("Zero-POSIX cargo tree dependency ban violated".to_string());
+        }
+    }
+
+    let fs_clang = resolve_freestanding_clang();
+    let test_c = root.join("examples/ff-consumer-demo/test_freestanding_npkg.c");
+    if is_executable_file(&fs_clang) && test_c.is_file() {
+        let clang_prog = fs_clang.to_string_lossy().to_string();
+        for tgt in [
+            "x86_64-unknown-none",
+            "aarch64-unknown-none",
+            "wasm32-unknown-unknown",
+        ] {
+            let out = run_capture(
+                &clang_prog,
+                &[
+                    "-ffreestanding",
+                    "-nostdlib",
+                    "-std=c99",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-DNOBLE_FREESTANDING_TEST",
+                    "-Itools/noble-pack/include",
+                    "-target",
+                    tgt,
+                    "-c",
+                    "examples/ff-consumer-demo/test_freestanding_npkg.c",
+                    "-o",
+                    "/dev/null",
+                ],
+                Some(root),
+                &BTreeMap::new(),
+            )?;
+            if !out.status.success() {
+                eprintln!("{}", String::from_utf8_lossy(&out.stderr));
+                return Err(
+                    "Freestanding C99 zero-POSIX compile failed on x86_64/aarch64/wasm32"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(
+            "11/14 Zero-POSIX core source/header/tree ban & 3-target freestanding C99 compile clean"
+                .to_string(),
+        )
+    } else {
+        Ok("11/14 Zero-POSIX core source/header/tree ban clean".to_string())
+    }
+}
+
+// ============================================================================
+// Gate 12: JavaScript stop-adding & website-closure ratchet
+// ============================================================================
+
+fn gate12_js_website_closure(root: &Path) -> Result<String, String> {
+    let closure_path = root.join("docs/website-js-closure.json");
+    let closure_text = fs::read_to_string(&closure_path)
+        .map_err(|e| format!("failed to read {}: {e}", closure_path.display()))?;
+    let closure: Value = serde_json::from_str(&closure_text)
+        .map_err(|e| format!("invalid JSON in docs/website-js-closure.json: {e}"))?;
+    if closure.get("schema").and_then(Value::as_str) != Some("noble-website-js-closure/v1") {
+        return Err("ERROR: unexpected docs/website-js-closure.json schema".to_string());
+    }
+    let allowed: BTreeSet<String> = closure
+        .get("files")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("path").and_then(Value::as_str).map(String::from))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut tracked = git_ls_files(root, &["*.mjs"])?;
+    tracked.sort();
+    let outside: Vec<String> = tracked
+        .iter()
+        .filter(|p| !allowed.contains(*p))
+        .cloned()
+        .collect();
+    if tracked.len() > MJS_CEILING {
+        return Err(format!(
+            "E_MJS_RATCHET_EXCEEDED: tracked .mjs file count is {} (> {MJS_CEILING})",
+            tracked.len()
+        ));
+    }
+    if !outside.is_empty() {
+        return Err(format!(
+            "E_MJS_OUTSIDE_WEBSITE_CLOSURE: {} tracked .mjs file(s) outside docs/website-js-closure.json: {}",
+            outside.len(),
+            outside.join(", ")
+        ));
+    }
+    Ok(format!(
+        "12/14 JavaScript stop-adding & website-closure ratchet clean ({} <= {MJS_CEILING} tracked .mjs files; 100% inside docs/website-js-closure.json ({} entries))",
+        tracked.len(),
+        allowed.len()
+    ))
+}
+
+// ============================================================================
+// Gate 13: Hardcoded /nix/store/<hash>-... pure-sandbox ratchet
+// ============================================================================
+
+fn strip_rust_comments_keep_strings(src: &str) -> String {
+    let chars: Vec<char> = src.chars().collect();
+    let n = chars.len();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+
+    while i < n {
+        let ch = chars[i];
+        if ch == '/' && i + 1 < n && chars[i + 1] == '/' {
+            while i < n && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && i + 1 < n && chars[i + 1] == '*' {
+            let mut depth = 1usize;
+            i += 2;
+            while i < n && depth > 0 {
+                if chars[i] == '/' && i + 1 < n && chars[i + 1] == '*' {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && i + 1 < n && chars[i + 1] == '/' {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    if chars[i] == '\n' {
+                        out.push('\n');
+                    }
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if ch == 'r' || (ch == 'b' && i + 1 < n && chars[i + 1] == 'r') {
+            let mut j = i + if ch == 'b' { 2 } else { 1 };
+            let mut hashes = 0usize;
+            while j < n && chars[j] == '#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n
+                && chars[j] == '"'
+                && (i == 0 || !(chars[i - 1].is_alphanumeric() || chars[i - 1] == '_'))
+            {
+                let mut end_seq = Vec::with_capacity(1 + hashes);
+                end_seq.push('"');
+                for _ in 0..hashes {
+                    end_seq.push('#');
+                }
+                let stop = match find_char_subslice(&chars, &end_seq, j + 1) {
+                    Some(end_pos) => end_pos + end_seq.len(),
+                    None => n,
+                };
+                for &c in &chars[i..stop] {
+                    out.push(c);
+                }
+                i = stop;
+                continue;
+            }
+        }
+        if ch == '"' {
+            let mut j = i + 1;
+            while j < n {
+                if chars[j] == '\\' && j + 1 < n {
+                    j += 2;
+                } else if chars[j] == '"' {
+                    j += 1;
+                    break;
+                } else {
+                    j += 1;
+                }
+            }
+            for &c in &chars[i..j] {
+                out.push(c);
+            }
+            i = j;
+            continue;
+        }
+        out.push(ch);
+        i += 1;
+    }
+    out
+}
+
+fn is_nix_drv_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+}
+
+fn is_nix_subpath_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'/' | b'=' | b'-')
+}
+
+fn find_nix_store_paths(code: &str) -> Vec<String> {
+    let prefix = "/nix/store/";
+    let bytes = code.as_bytes();
+    let mut matches = Vec::new();
+    let mut from = 0usize;
+
+    while let Some(rel) = code[from..].find(prefix) {
+        let start = from + rel;
+        let hash_start = start + prefix.len();
+        if hash_start + 33 >= bytes.len() {
+            break;
+        }
+        let hash_ok = bytes[hash_start..hash_start + 32]
+            .iter()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase());
+        if !hash_ok || bytes[hash_start + 32] != b'-' {
+            from = hash_start;
+            continue;
+        }
+        let drv_start = hash_start + 33;
+        let mut pos = drv_start;
+        while pos < bytes.len() && is_nix_drv_char(bytes[pos]) {
+            pos += 1;
+        }
+        if pos == drv_start {
+            from = hash_start;
+            continue;
+        }
+        if pos < bytes.len() && bytes[pos] == b'/' {
+            pos += 1;
+            while pos < bytes.len() && is_nix_subpath_char(bytes[pos]) {
+                pos += 1;
+            }
+        }
+        matches.push(code[start..pos].to_string());
+        from = pos;
+    }
+    matches
+}
+
+fn is_forbidden_posix_nix_path(hit: &str) -> bool {
+    if hit.contains("coreutils") {
+        return true;
+    }
+    const FORBIDDEN_BINS: [&str; 13] = [
+        "sleep", "sh", "bash", "env", "cat", "true", "false", "ls", "rm", "cp", "mv", "mkdir",
+        "chmod",
+    ];
+    let bytes = hit.as_bytes();
+    let mut from = 0usize;
+    while let Some(rel) = hit[from..].find("/bin/") {
+        let cmd_start = from + rel + "/bin/".len();
+        let rest = &hit[cmd_start..];
+        for bin in FORBIDDEN_BINS {
+            if rest.starts_with(bin) {
+                let end = cmd_start + bin.len();
+                if end == bytes.len() || !is_ascii_ident_byte(bytes[end]) {
+                    return true;
+                }
+            }
+        }
+        from = cmd_start;
+    }
+    false
+}
+
+fn gate13_hardcoded_nix_store(root: &Path) -> Result<String, String> {
+    let allowlist: BTreeMap<&str, usize> = NIX_STORE_ALLOWLIST.iter().copied().collect();
+    let allowlist_total: usize = allowlist.values().sum();
+    let paths = collect_rs_under(&root.join("crates"))?;
+    if paths.is_empty() {
+        return Err("ERROR: no Rust source files matched under crates/".to_string());
+    }
+
+    let mut errors = Vec::new();
+    let mut total_hits = 0usize;
+    let mut matched_files = 0usize;
+
+    for p in paths {
+        let rel = rel_str(root, &p);
+        let src = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
+        let code = strip_rust_comments_keep_strings(&src);
+        let matches = find_nix_store_paths(&code);
+        if matches.is_empty() {
+            continue;
+        }
+        matched_files += 1;
+        total_hits += matches.len();
+        for hit in &matches {
+            if is_forbidden_posix_nix_path(hit) {
+                errors.push(format!(
+                    "{rel}: forbidden hardcoded POSIX/coreutils Nix store path `{hit}` (use PATH instead)"
+                ));
+            }
+        }
+        if rel.starts_with("crates/noble-pcc/src/") {
+            errors.push(format!(
+                "{rel}: forbidden hardcoded /nix/store/<hash>-... in TCB crates/noble-pcc/src/ (read pins/verifier-toolchain.json via build.rs)"
+            ));
+        } else if let Some(&max_count) = allowlist.get(rel.as_str()) {
+            if matches.len() > max_count {
+                errors.push(format!(
+                    "{rel}: hardcoded /nix/store/<hash>-... count increased ({} > ceiling {max_count}); use env vars or PATH",
+                    matches.len()
+                ));
+            }
+        } else {
+            errors.push(format!(
+                "{rel}: {} new hardcoded /nix/store/<hash>-... literal(s) outside allowlist (first: `{}`); use env vars or PATH",
+                matches.len(),
+                matches[0]
+            ));
+        }
+    }
+
+    if !errors.is_empty() {
+        for e in &errors {
+            eprintln!("E_HARDCODED_NIX_STORE: {e}");
+        }
+        return Err("Hardcoded /nix/store/ pure-sandbox ratchet failed".to_string());
+    }
+
+    Ok(format!(
+        "13/14 Hardcoded /nix/store/ pure-sandbox ratchet clean (0 unallowlisted /nix/store/<hash> paths, 0 in crates/noble-pcc/src/, 0 POSIX/coreutils store paths ({total_hits} <= {allowlist_total} legacy/pinned hits across {matched_files}/{} allowlisted files))",
+        allowlist.len()
+    ))
+}
+
+// ============================================================================
+// Gate 14: Zero Bash/Python Scripts Ratchet (8-file approved allowlist)
+// ============================================================================
+
+pub fn has_bash_or_python_shebang(first_line: &str) -> bool {
+    let trimmed = first_line.trim_end_matches(['\r', '\n']);
+    if !trimmed.starts_with("#!") || trimmed.starts_with("#![") {
+        return false;
+    }
+    let body = trimmed[2..].trim();
+    for token in body.split_whitespace() {
+        let base = token.rsplit('/').next().unwrap_or(token);
+        if base == "bash" || base == "sh" || base.starts_with("python") {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_first_line(path: &Path) -> Option<String> {
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 256];
+    let n = file.read(&mut buf).ok()?;
+    let slice = &buf[..n];
+    let line_end = slice
+        .iter()
+        .position(|&b| b == b'\n' || b == b'\r')
+        .unwrap_or(n);
+    std::str::from_utf8(&slice[..line_end])
+        .ok()
+        .map(String::from)
+}
+
+/// Evaluate Gate 14 against `(repo_relative_path, optional_first_line)` entries.
+pub fn check_script_ratchet_entries(
+    entries: &[(String, Option<String>)],
+) -> Result<usize, Vec<String>> {
+    let allowlist: BTreeSet<&str> = APPROVED_SCRIPT_ALLOWLIST.iter().copied().collect();
+    let mut violations = Vec::new();
+    let mut allowed_found = 0usize;
+
+    for (path, first_line) in entries {
+        let by_ext = path.ends_with(".sh") || path.ends_with(".py");
+        let by_shebang = first_line
+            .as_deref()
+            .is_some_and(has_bash_or_python_shebang);
+        if !by_ext && !by_shebang {
+            continue;
+        }
+        if allowlist.contains(path.as_str()) {
+            allowed_found += 1;
+        } else {
+            let reason = match (by_ext, by_shebang) {
+                (true, true) => "extension+shebang",
+                (true, false) => "extension",
+                (false, true) => "shebang",
+                (false, false) => unreachable!(),
+            };
+            violations.push(format!(
+                "E_UNALLOWLISTED_SCRIPT: {path} ({reason}; port to pure-Rust `cargo xtask`)"
+            ));
+        }
+    }
+
+    if violations.is_empty() {
+        Ok(allowed_found)
+    } else {
+        Err(violations)
+    }
+}
+
+fn gate14_zero_bash_python_scripts(root: &Path) -> Result<String, String> {
+    let tracked = git_ls_files(root, &[])?;
+    let mut entries = Vec::with_capacity(tracked.len());
+    for rel in tracked {
+        let full = root.join(&rel);
+        let first_line = if full.is_file() {
+            read_first_line(&full)
+        } else {
+            None
+        };
+        entries.push((rel, first_line));
+    }
+    match check_script_ratchet_entries(&entries) {
+        Ok(allowed_found) => Ok(format!(
+            "14/14 Zero Bash/Python scripts ratchet clean ({allowed_found} <= {} approved allowlist scripts, 0 unallowlisted)",
+            APPROVED_SCRIPT_ALLOWLIST.len()
+        )),
+        Err(violations) => {
+            for v in &violations {
+                eprintln!("{v}");
+            }
+            Err(format!(
+                "Zero Bash/Python scripts ratchet violated ({} unallowlisted script(s))",
+                violations.len()
+            ))
+        }
+    }
+}
+
+// ============================================================================
+// Public Entrypoints
+// ============================================================================
+
+pub fn run_check_tcb_hygiene(args: &[String]) -> Result<(), String> {
+    if let Some(first) = args.first() {
+        if first == "-h" || first == "--help" {
+            println!(
+                "Usage: cargo xtask check-tcb-hygiene\n\nRuns all 14 permanent static TCB hygiene & anti-regression gates."
+            );
+            return Ok(());
+        }
+        return Err(format!("unknown argument `{first}` for check-tcb-hygiene"));
+    }
+
+    let root = repo_root()?;
+    let gates: [fn(&Path) -> Result<String, String>; 14] = [
+        gate1_zero_allow,
+        gate2_forbid_unsafe,
+        gate3_zero_witness_deserialize,
+        gate4_zero_join_dom_html,
+        gate5_loopback_and_zero_oleans,
+        gate6_lean_proofs_and_flake_sync,
+        gate7_mneme_vault,
+        gate8_zero_synthetic_verified,
+        gate9_agents_md_size,
+        gate10_pcc_prod_loc,
+        gate11_zero_posix,
+        gate12_js_website_closure,
+        gate13_hardcoded_nix_store,
+        gate14_zero_bash_python_scripts,
+    ];
+
+    let mut failed = 0usize;
+    for gate in gates {
+        match gate(&root) {
+            Ok(msg) => println!("[TCB-HYGIENE PASS] {msg}"),
+            Err(msg) => {
+                eprintln!("[TCB-HYGIENE FAIL] {msg}");
+                failed += 1;
+            }
+        }
+    }
+
+    if failed != 0 {
+        return Err(format!("{failed} TCB hygiene gate(s) failed"));
+    }
+
+    println!("ALL_TCB_HYGIENE_GATES_PASSED");
+    Ok(())
+}
+
+pub fn run_test_gate_coverage_controls(args: &[String]) -> Result<(), String> {
+    if let Some(first) = args.first() {
+        if first == "-h" || first == "--help" {
+            println!(
+                "\
+Usage: cargo xtask test-gate-coverage-controls [extra-libtest-args...]
+
+Runs the pure-Rust data-control regression suites for the two coverage gates:
+  - xtask::vermilion::*   (roster completeness, per-module coverage, solver provenance)
+  - xtask::verus_pins::*  (reviewed-property drift, roster gaps, unextractable sources)"
+            );
+            return Ok(());
+        }
+    }
+
+    let root = repo_root()?;
+    let mut cargo_args = vec![
+        "test",
+        "--offline",
+        "--package",
+        "xtask",
+        "--lib",
+        "--",
+        "vermilion::",
+        "verus_pins::",
+    ];
+    for a in args {
+        cargo_args.push(a.as_str());
+    }
+    run_status("cargo", &cargo_args, Some(&root), &BTreeMap::new())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gate3_witness_deserialize_detects_violations_and_allows_safe_types() {
+        let bad = r#"
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VerifiedOleanBytes {
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Serialize, serde::Deserialize)]
+pub enum CheckedDefInit {
+    Ok,
+}
+
+#[derive(Deserialize)]
+pub struct ReleaseReceipt {
+    pub id: u64,
+}
+"#;
+        let hits = scan_witness_deserialize(bad);
+        assert_eq!(
+            hits,
+            vec!["VerifiedOleanBytes", "CheckedDefInit", "ReleaseReceipt"]
+        );
+
+        let good = r#"
+#[derive(Debug, Clone, Serialize)]
+pub struct VerifiedOleanBytes {
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PlainConfig {
+    pub flag: bool,
+}
+"#;
+        assert!(scan_witness_deserialize(good).is_empty());
+    }
+
+    #[test]
+    fn gate6_lean_scanner_ignores_comments_and_catches_code_tokens() {
+        let clean = "\
+/- Block comment with sorry, admit, native_decide, bv_decide -/
+-- Line comment with sorry and bv_decide
+theorem my_sorry_helper : True := by
+  exact True.intro
+";
+        assert!(scan_lean_forbidden_tokens(clean).is_empty());
+
+        let dirty = "\
+theorem bad1 : True := by
+  sorry
+theorem bad2 : True := by
+  admit
+theorem bad3 : True := by
+  native_decide
+theorem bad4 : True := by
+  bv_decide
+";
+        assert_eq!(
+            scan_lean_forbidden_tokens(dirty),
+            vec!["sorry", "admit", "native_decide", "bv_decide"]
+        );
+    }
+
+    #[test]
+    fn gate6_flake_sync_detects_missing_module_and_unexported_check() {
+        let flake = r#"
+      lean-tk-foo = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-foo";
+        modules = [
+          {
+            name = "NobleFooSem";
+          }
+        ];
+      };
+      checks.${system} = {
+        inherit
+          lean-tk-foo
+          ;
+      };
+"#;
+        let mut req = BTreeSet::new();
+        req.insert("verification/gpu-lower/proofs/NobleFooSem.lean".to_string());
+        assert!(check_flake_lean_sync(flake, &req).is_empty());
+
+        let empty_req = BTreeSet::new();
+        let drift = check_flake_lean_sync(flake, &empty_req);
+        assert!(drift.iter().any(|e| e.contains("E_FLAKE_HYGIENE_DRIFT")));
+
+        let unexported = flake.replace("lean-tk-foo\n", "");
+        let unexp_errs = check_flake_lean_sync(&unexported, &req);
+        assert!(
+            unexp_errs
+                .iter()
+                .any(|e| e.contains("E_FLAKE_CHECK_UNEXPORTED"))
+        );
+    }
+
+    #[test]
+    fn gate7_mneme_vault_passes_in_process() {
+        let root = repo_root().expect("repo root");
+        gate7_mneme_vault(&root).expect("Gate 7 must pass");
+    }
+
+    #[test]
+    fn gate10_count_prod_loc_excludes_cfg_test_and_handles_strings_and_comments() {
+        let src = r##"
+// comment with #[cfg(test)]
+pub fn prod_one() -> &'static str {
+    let _s = "string with { and #[cfg(test)]";
+    let _r = r#"raw string with } and /* not comment */"#;
+    let _c = '{';
+    /* nested /* block */ comment with } */
+    "ok"
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn ignored_test_line() {
+        let _x = "}";
+    }
+}
+
+pub fn prod_two() -> u32 {
+    42
+}
+"##;
+        let (total, prod) = count_prod_loc(src);
+        assert_eq!(total, 21);
+        // Lines inside `#[cfg(test)] mod tests { ... }` (7 lines) are excluded.
+        assert_eq!(prod, 14);
+    }
+
+    #[test]
+    fn gate14_script_ratchet_passes_8_allowlist_and_rejects_9th_script() {
+        let mut entries: Vec<(String, Option<String>)> = APPROVED_SCRIPT_ALLOWLIST
+            .iter()
+            .map(|p| ((*p).to_string(), Some("#!/usr/bin/env python3".to_string())))
+            .collect();
+        // Rust attribute `#![...]` and Bun `.mjs` shebang must NOT trip Gate 14.
+        entries.push((
+            "xtask/src/hygiene.rs".to_string(),
+            Some("#![forbid(unsafe_code)]".to_string()),
+        ));
+        entries.push((
+            "tools/site.mjs".to_string(),
+            Some("#!/usr/bin/env bun".to_string()),
+        ));
+
+        let ok_count = check_script_ratchet_entries(&entries).expect("8-file allowlist must pass");
+        assert_eq!(ok_count, 8);
+
+        // 9th `.sh` file must fail.
+        let mut with_sh = entries.clone();
+        with_sh.push(("scripts/rogue.sh".to_string(), Some("#!/usr/bin/env bash".to_string())));
+        let errs_sh = check_script_ratchet_entries(&with_sh).expect_err("9th .sh must fail");
+        assert_eq!(errs_sh.len(), 1);
+        assert!(errs_sh[0].contains("scripts/rogue.sh"));
+
+        // 9th `.py` file must fail.
+        let mut with_py = entries.clone();
+        with_py.push(("scripts/rogue.py".to_string(), None));
+        let errs_py = check_script_ratchet_entries(&with_py).expect_err("9th .py must fail");
+        assert_eq!(errs_py.len(), 1);
+        assert!(errs_py[0].contains("scripts/rogue.py"));
+
+        // Extensionless bash shebang script must fail.
+        let mut with_shebang = entries;
+        with_shebang.push(("scripts/sneaky".to_string(), Some("#!/bin/sh".to_string())));
+        let errs_sb =
+            check_script_ratchet_entries(&with_shebang).expect_err("extensionless sh must fail");
+        assert_eq!(errs_sb.len(), 1);
+        assert!(errs_sb[0].contains("scripts/sneaky"));
+    }
+}
