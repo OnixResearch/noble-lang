@@ -57,6 +57,12 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
+use noble_pcc_elf_core::optb_stmt_core::{
+    check_optb_dag_visit_step, validate_artifact_byte_binding, validate_permitted_axiom_and_pin,
+    validate_pinned_base_decl_digest, validate_protected_namespace_membership, OptBDagVisitAction,
+    OptBDagVisitState, OptBStmtCoreError,
+};
+pub use noble_pcc_elf_core::optb_stmt_core::OPTB_BASE_DECL_DIGEST_DOMAIN;
 use serde::Serialize;
 
 use crate::pcc_elf::apply_scrubbed_lean_env_with_paths;
@@ -87,9 +93,6 @@ pub const PINNED_PERMITTED_AXIOM_MERKLE_PINS: [(&str, &str); 3] = [
     ("Classical.choice", "f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e"),
     ("Quot.sound", "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c"),
 ];
-
-/// Domain separation tag for Option B pinned base declaration structural digests.
-pub const OPTB_BASE_DECL_DIGEST_DOMAIN: &str = "noble-pcc-optb-base-decl/v1";
 
 /// Domain separation tag for deterministic delta-closure Merkle hashing.
 pub const OPTB_DELTA_CLOSURE_DIGEST_DOMAIN: &str = "noble-pcc-optb-delta-closure/v1";
@@ -2630,115 +2633,51 @@ impl DeclKind {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompactHints { Opaque, Abbrev, Regular(u32) }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompactQuotKind { Type, Ctor, Lift, Ind }
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct CompactRecRule { ctor: u32, nfields: u64, rhs: u64 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum CompactDeclDetail {
-    Axiom,
-    Thm,
-    Opaque,
+    Axiom, Thm, Opaque,
     Def { hints: CompactHints },
     Quot { kind: CompactQuotKind },
-    Ind {
-        num_params: u64,
-        num_indices: u64,
-        all: Vec<u32>,
-        ctors: Vec<u32>,
-        is_rec: bool,
-        is_reflexive: bool,
-        num_nested: u64,
-    },
-    Ctor {
-        induct: u32,
-        cidx: u64,
-        num_params: u64,
-        num_fields: u64,
-    },
-    Rec {
-        all: Vec<u32>,
-        num_params: u64,
-        num_indices: u64,
-        num_motives: u64,
-        num_minors: u64,
-        rules: Vec<CompactRecRule>,
-        k: bool,
-    },
+    Ind { num_params: u64, num_indices: u64, all: Vec<u32>, ctors: Vec<u32>, is_rec: bool, is_reflexive: bool, num_nested: u64 },
+    Ctor { induct: u32, cidx: u64, num_params: u64, num_fields: u64 },
+    Rec { all: Vec<u32>, num_params: u64, num_indices: u64, num_motives: u64, num_minors: u64, rules: Vec<CompactRecRule>, k: bool },
 }
 
 #[derive(Clone, Debug)]
-struct CompactDecl {
-    kind: DeclKind,
-    lp_off: u32,
-    lp_len: u16,
-    type_expr: u64,
-    value_expr: Option<u64>,
-    detail: CompactDeclDetail,
-}
+struct CompactDecl { kind: DeclKind, lp_off: u32, lp_len: u16, type_expr: u64, value_expr: Option<u64>, detail: CompactDeclDetail }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DeclValuePolicy { Absent, Required, RequiredSafeDef }
 
 pub(super) struct FrozenBaseExportDag {
-    names: CompactNameArena,
-    levels: LevelTable,
-    exprs: Arc<ExprSlabBase>,
-    level_params_pool: Vec<u32>,
-    all_decls: BTreeMap<u32, CompactDecl>,
-    top_level_decl_count: usize,
-    inductive_siblings: BTreeMap<u32, Vec<u32>>,
-    axioms: BTreeSet<u32>,
-    format_version: Option<String>,
-    pub(super) line_count: usize,
+    names: CompactNameArena, levels: LevelTable, exprs: Arc<ExprSlabBase>, level_params_pool: Vec<u32>,
+    all_decls: BTreeMap<u32, CompactDecl>, top_level_decl_count: usize, inductive_siblings: BTreeMap<u32, Vec<u32>>,
+    axioms: BTreeSet<u32>, format_version: Option<String>, pub(super) line_count: usize,
 }
 
 pub(super) struct OptionBExportDag {
-    names: CompactNameArena,
-    levels: LevelTable,
-    exprs: ExprSlab,
-    level_params_pool: Vec<u32>,
-    all_decls: BTreeMap<u32, CompactDecl>,
-    pub(super) top_level_decl_count: usize,
-    inductive_siblings: BTreeMap<u32, Vec<u32>>,
-    axioms: BTreeSet<u32>,
-    format_version: Option<String>,
+    names: CompactNameArena, levels: LevelTable, exprs: ExprSlab, level_params_pool: Vec<u32>,
+    all_decls: BTreeMap<u32, CompactDecl>, pub(super) top_level_decl_count: usize,
+    inductive_siblings: BTreeMap<u32, Vec<u32>>, axioms: BTreeSet<u32>, format_version: Option<String>,
 }
 
 struct ParsedDeclFields {
-    name_id: Option<u64>,
-    type_expr: Option<u64>,
-    value_expr: Option<u64>,
-    lp_ids: Option<Vec<u64>>,
-    hints: Option<CompactHints>,
-    quot_kind: Option<CompactQuotKind>,
-    num_params: u64,
-    num_indices: u64,
-    num_fields: u64,
-    num_motives: u64,
-    num_minors: u64,
-    num_nested: u64,
-    cidx: u64,
-    induct_id: Option<u64>,
-    all_ids: Option<Vec<u64>>,
-    ctor_ids: Option<Vec<u64>>,
-    is_rec: bool,
-    is_reflexive: bool,
-    k: bool,
-    rules_raw: Vec<(u64, u64, u64)>,
+    name_id: Option<u64>, type_expr: Option<u64>, value_expr: Option<u64>, lp_ids: Option<Vec<u64>>,
+    hints: Option<CompactHints>, quot_kind: Option<CompactQuotKind>,
+    num_params: u64, num_indices: u64, num_fields: u64, num_motives: u64, num_minors: u64, num_nested: u64, cidx: u64,
+    induct_id: Option<u64>, all_ids: Option<Vec<u64>>, ctor_ids: Option<Vec<u64>>,
+    is_rec: bool, is_reflexive: bool, k: bool, rules_raw: Vec<(u64, u64, u64)>,
 }
 struct IndMemberMeta { all: Option<Vec<u64>>, ctors: Option<Vec<u64>>, induct: Option<u64> }
 
 fn finish_compact_decl(
-    kind: DeclKind,
-    names: &CompactNameArena,
-    pool: &mut Vec<u32>,
-    fields: ParsedDeclFields,
-    val_policy: DeclValuePolicy,
-    line_no: usize,
+    kind: DeclKind, names: &CompactNameArena, pool: &mut Vec<u32>,
+    fields: ParsedDeclFields, val_policy: DeclValuePolicy, line_no: usize,
 ) -> Result<(u32, CompactDecl), ReleaseDenial> {
     let ParsedDeclFields {
         name_id, type_expr, value_expr, lp_ids, hints, quot_kind,
@@ -2763,61 +2702,30 @@ fn finish_compact_decl(
     }
     let nm = names.get_by_export_id(nid).ok_or_else(|| inv(format!("{kstr} references unknown name id {nid} at line {line_no}")))?;
     let resolve_ids = |ids: &[u64], label: &str| -> Result<Vec<u32>, ReleaseDenial> {
-        ids.iter().map(|&id| {
-            names.get_by_export_id(id).ok_or_else(|| inv(format!(
-                "{kstr} references unknown {label} name id {id} at line {line_no}"
-            )))
-        }).collect()
+        ids.iter().map(|&id| names.get_by_export_id(id).ok_or_else(|| inv(format!("{kstr} references unknown {label} name id {id} at line {line_no}")))).collect()
     };
     let detail = match kind {
         DeclKind::Axiom => CompactDeclDetail::Axiom,
         DeclKind::Thm => CompactDeclDetail::Thm,
         DeclKind::Opaque => CompactDeclDetail::Opaque,
         DeclKind::Def => CompactDeclDetail::Def { hints: hints.unwrap_or(CompactHints::Regular(0)) },
-        DeclKind::Quot => CompactDeclDetail::Quot {
-            kind: quot_kind.ok_or_else(|| inv(format!(
-                "quot declaration at line {line_no} missing `kind`"
-            )))?,
-        },
+        DeclKind::Quot => CompactDeclDetail::Quot { kind: quot_kind.ok_or_else(|| inv(format!("quot declaration at line {line_no} missing `kind`")))? },
         DeclKind::Ind => CompactDeclDetail::Ind {
-            num_params,
-            num_indices,
-            all: resolve_ids(&all_ids.unwrap_or_default(), "all")?,
-            ctors: resolve_ids(&ctor_ids.unwrap_or_default(), "ctors")?,
-            is_rec,
-            is_reflexive,
-            num_nested,
+            num_params, num_indices, all: resolve_ids(&all_ids.unwrap_or_default(), "all")?,
+            ctors: resolve_ids(&ctor_ids.unwrap_or_default(), "ctors")?, is_rec, is_reflexive, num_nested,
         },
         DeclKind::Ctor => CompactDeclDetail::Ctor {
-            induct: names.get_by_export_id(induct_id.ok_or_else(|| inv(format!(
-                "ctor declaration at line {line_no} missing `induct`"
-            )))?).ok_or_else(|| inv(format!(
-                "ctor declaration references unknown induct name id at line {line_no}"
-            )))?,
-            cidx,
-            num_params,
-            num_fields,
+            induct: names.get_by_export_id(induct_id.ok_or_else(|| inv(format!("ctor declaration at line {line_no} missing `induct`")))?)
+                .ok_or_else(|| inv(format!("ctor declaration references unknown induct name id at line {line_no}")))?,
+            cidx, num_params, num_fields,
         },
         DeclKind::Rec => {
             let mut rules = Vec::with_capacity(rules_raw.len());
             for (ctor_id, nfields, rhs) in rules_raw {
-                rules.push(CompactRecRule {
-                    ctor: names.get_by_export_id(ctor_id).ok_or_else(|| inv(format!(
-                        "rec rule references unknown ctor name id {ctor_id} at line {line_no}"
-                    )))?,
-                    nfields,
-                    rhs,
-                });
+                let ctor = names.get_by_export_id(ctor_id).ok_or_else(|| inv(format!("rec rule references unknown ctor name id {ctor_id} at line {line_no}")))?;
+                rules.push(CompactRecRule { ctor, nfields, rhs });
             }
-            CompactDeclDetail::Rec {
-                all: resolve_ids(&all_ids.unwrap_or_default(), "all")?,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
-                rules,
-                k,
-            }
+            CompactDeclDetail::Rec { all: resolve_ids(&all_ids.unwrap_or_default(), "all")?, num_params, num_indices, num_motives, num_minors, rules, k }
         }
     };
     Ok((nm, CompactDecl { kind, lp_off, lp_len, type_expr: ty, value_expr: val, detail }))
@@ -2826,22 +2734,15 @@ fn finish_compact_decl(
 fn parse_compact_hints(c: &mut JsonCursor<'_>, depth: usize) -> Result<CompactHints, ReleaseDenial> {
     c.skip_ws();
     match c.peek() {
-        Some(b'"') => {
-            let s = c.parse_string_cow()?;
-            match s.as_ref() {
-                "abbrev" => Ok(CompactHints::Abbrev),
-                "opaque" => Ok(CompactHints::Opaque),
-                other => Err(c.err(&format!("unrecognized def hints `{other}`"))),
-            }
-        }
+        Some(b'"') => match c.parse_string_cow()?.as_ref() {
+            "abbrev" => Ok(CompactHints::Abbrev),
+            "opaque" => Ok(CompactHints::Opaque),
+            other => Err(c.err(&format!("unrecognized def hints `{other}`"))),
+        },
         Some(b'{') => {
             let mut regular: Option<u32> = None;
             c.parse_object(depth, |hc, key| match key {
-                "regular" => {
-                    let v = hc.parse_u64()?;
-                    regular = Some(u32::try_from(v).map_err(|_| hc.err("def hints.regular exceeds u32"))?);
-                    Ok(())
-                }
+                "regular" => { regular = Some(u32::try_from(hc.parse_u64()?).map_err(|_| hc.err("def hints.regular exceeds u32"))?); Ok(()) }
                 other => Err(hc.err(&format!("unknown def hints field `{other}`"))),
             })?;
             Ok(CompactHints::Regular(regular.ok_or_else(|| c.err("def hints object missing `regular`"))?))
@@ -2857,12 +2758,9 @@ fn parse_decl_record_streaming_with_ind(
     let line_no = cur.line_no;
     let (mut is_unsafe, mut safety_ok, mut safety_seen) = (false, false, None::<String>);
     let mut fields = ParsedDeclFields {
-        name_id: None, type_expr: None, value_expr: None, lp_ids: None,
-        hints: None, quot_kind: None,
-        num_params: 0, num_indices: 0, num_fields: 0, num_motives: 0,
-        num_minors: 0, num_nested: 0, cidx: 0,
-        induct_id: None, all_ids: None, ctor_ids: None,
-        is_rec: false, is_reflexive: false, k: false, rules_raw: Vec::new(),
+        name_id: None, type_expr: None, value_expr: None, lp_ids: None, hints: None, quot_kind: None,
+        num_params: 0, num_indices: 0, num_fields: 0, num_motives: 0, num_minors: 0, num_nested: 0, cidx: 0,
+        induct_id: None, all_ids: None, ctor_ids: None, is_rec: false, is_reflexive: false, k: false, rules_raw: Vec::new(),
     };
     let mut ind = IndMemberMeta { all: None, ctors: None, induct: None };
     cur.parse_object(depth, |c, key| match key {
@@ -2874,12 +2772,9 @@ fn parse_decl_record_streaming_with_ind(
         "levelParams" => { fields.lp_ids = Some(c.parse_u64_vec(depth.saturating_add(1))?); Ok(()) }
         "hints" => { fields.hints = Some(parse_compact_hints(c, depth.saturating_add(1))?); Ok(()) }
         "kind" => {
-            let s = c.parse_string_cow()?;
-            fields.quot_kind = Some(match s.as_ref() {
-                "type" => CompactQuotKind::Type,
-                "ctor" => CompactQuotKind::Ctor,
-                "lift" => CompactQuotKind::Lift,
-                "ind" => CompactQuotKind::Ind,
+            fields.quot_kind = Some(match c.parse_string_cow()?.as_ref() {
+                "type" => CompactQuotKind::Type, "ctor" => CompactQuotKind::Ctor,
+                "lift" => CompactQuotKind::Lift, "ind" => CompactQuotKind::Ind,
                 other => return Err(c.err(&format!("unrecognized quot kind `{other}`"))),
             });
             Ok(())
@@ -2900,20 +2795,14 @@ fn parse_decl_record_streaming_with_ind(
         "rules" => {
             let mut rules = Vec::new();
             c.parse_array(depth.saturating_add(1), |rc, _| {
-                let mut ctor = None;
-                let mut nfields = None;
-                let mut rhs = None;
+                let (mut ctor, mut nfields, mut rhs) = (None, None, None);
                 rc.parse_object(depth.saturating_add(2), |fc, fk| match fk {
                     "ctor" => { ctor = Some(fc.parse_u64()?); Ok(()) }
                     "nfields" => { nfields = Some(fc.parse_u64()?); Ok(()) }
                     "rhs" => { rhs = Some(fc.parse_u64()?); Ok(()) }
                     other => Err(fc.err(&format!("unknown rec rule field `{other}`"))),
                 })?;
-                rules.push((
-                    ctor.ok_or_else(|| rc.err("rec rule missing `ctor`"))?,
-                    nfields.ok_or_else(|| rc.err("rec rule missing `nfields`"))?,
-                    rhs.ok_or_else(|| rc.err("rec rule missing `rhs`"))?,
-                ));
+                rules.push((ctor.ok_or_else(|| rc.err("rec rule missing `ctor`"))?, nfields.ok_or_else(|| rc.err("rec rule missing `nfields`"))?, rhs.ok_or_else(|| rc.err("rec rule missing `rhs`"))?));
                 Ok(())
             })?;
             fields.rules_raw = rules;
@@ -3378,94 +3267,46 @@ impl OptionBExportDag {
     }
 
     fn hash_compact_detail_into(
-        &self,
-        detail: &CompactDeclDetail,
-        hasher: &mut blake3::Hasher,
-        deps: &mut BTreeSet<u32>,
+        &self, detail: &CompactDeclDetail, hasher: &mut blake3::Hasher, deps: &mut BTreeSet<u32>,
     ) -> Result<(), ReleaseDenial> {
-        let hash_names = |ids: &[u32], hasher: &mut blake3::Hasher| {
-            hasher.update(&(ids.len() as u64).to_le_bytes());
-            for &id in ids {
-                self.names.hash_into(id, hasher);
-            }
+        let hash_names = |ids: &[u32], h: &mut blake3::Hasher| {
+            h.update(&(ids.len() as u64).to_le_bytes());
+            for &id in ids { self.names.hash_into(id, h); }
         };
         match detail {
-            CompactDeclDetail::Axiom
-            | CompactDeclDetail::Thm
-            | CompactDeclDetail::Opaque => {
-                hasher.update(b"detail:none\0");
-            }
+            CompactDeclDetail::Axiom | CompactDeclDetail::Thm | CompactDeclDetail::Opaque => { hasher.update(b"detail:none\0"); }
             CompactDeclDetail::Def { hints } => {
                 hasher.update(b"detail:def\0");
                 match hints {
                     CompactHints::Opaque => { hasher.update(b"opaque\0"); }
                     CompactHints::Abbrev => { hasher.update(b"abbrev\0"); }
-                    CompactHints::Regular(h) => {
-                        hasher.update(b"regular\0");
-                        hasher.update(&h.to_le_bytes());
-                    }
+                    CompactHints::Regular(h) => { hasher.update(b"regular\0"); hasher.update(&h.to_le_bytes()); }
                 }
             }
             CompactDeclDetail::Quot { kind } => {
                 hasher.update(b"detail:quot\0");
-                hasher.update(match kind {
-                    CompactQuotKind::Type => b"type\0",
-                    CompactQuotKind::Ctor => b"ctor\0",
-                    CompactQuotKind::Lift => b"lift\0",
-                    CompactQuotKind::Ind => b"ind\0",
-                });
+                hasher.update(match kind { CompactQuotKind::Type => b"type\0", CompactQuotKind::Ctor => b"ctor\0", CompactQuotKind::Lift => b"lift\0", CompactQuotKind::Ind => b"ind\0" });
             }
-            CompactDeclDetail::Ind {
-                num_params,
-                num_indices,
-                all,
-                ctors,
-                is_rec,
-                is_reflexive,
-                num_nested,
-            } => {
+            CompactDeclDetail::Ind { num_params, num_indices, all, ctors, is_rec, is_reflexive, num_nested } => {
                 hasher.update(b"detail:ind\0");
-                hasher.update(&num_params.to_le_bytes());
-                hasher.update(&num_indices.to_le_bytes());
-                hasher.update(&[u8::from(*is_rec), u8::from(*is_reflexive)]);
-                hasher.update(&num_nested.to_le_bytes());
-                hash_names(all, hasher);
-                hash_names(ctors, hasher);
+                hasher.update(&num_params.to_le_bytes()); hasher.update(&num_indices.to_le_bytes());
+                hasher.update(&[u8::from(*is_rec), u8::from(*is_reflexive)]); hasher.update(&num_nested.to_le_bytes());
+                hash_names(all, hasher); hash_names(ctors, hasher);
             }
-            CompactDeclDetail::Ctor {
-                induct,
-                cidx,
-                num_params,
-                num_fields,
-            } => {
+            CompactDeclDetail::Ctor { induct, cidx, num_params, num_fields } => {
                 hasher.update(b"detail:ctor\0");
                 self.names.hash_into(*induct, hasher);
-                hasher.update(&cidx.to_le_bytes());
-                hasher.update(&num_params.to_le_bytes());
-                hasher.update(&num_fields.to_le_bytes());
+                hasher.update(&cidx.to_le_bytes()); hasher.update(&num_params.to_le_bytes()); hasher.update(&num_fields.to_le_bytes());
             }
-            CompactDeclDetail::Rec {
-                all,
-                num_params,
-                num_indices,
-                num_motives,
-                num_minors,
-                rules,
-                k,
-            } => {
+            CompactDeclDetail::Rec { all, num_params, num_indices, num_motives, num_minors, rules, k } => {
                 hasher.update(b"detail:rec\0");
-                hasher.update(&num_params.to_le_bytes());
-                hasher.update(&num_indices.to_le_bytes());
-                hasher.update(&num_motives.to_le_bytes());
-                hasher.update(&num_minors.to_le_bytes());
-                hasher.update(&[u8::from(*k)]);
-                hash_names(all, hasher);
+                hasher.update(&num_params.to_le_bytes()); hasher.update(&num_indices.to_le_bytes());
+                hasher.update(&num_motives.to_le_bytes()); hasher.update(&num_minors.to_le_bytes());
+                hasher.update(&[u8::from(*k)]); hash_names(all, hasher);
                 hasher.update(&(rules.len() as u64).to_le_bytes());
                 for rule in rules {
-                    self.names.hash_into(rule.ctor, hasher);
-                    hasher.update(&rule.nfields.to_le_bytes());
-                    hasher.update(&self.expr_merkle_digest(rule.rhs)?);
-                    self.collect_expr_deps(rule.rhs, deps)?;
+                    self.names.hash_into(rule.ctor, hasher); hasher.update(&rule.nfields.to_le_bytes());
+                    hasher.update(&self.expr_merkle_digest(rule.rhs)?); self.collect_expr_deps(rule.rhs, deps)?;
                 }
             }
         }
@@ -3473,93 +3314,72 @@ impl OptionBExportDag {
     }
 
     fn compute_transitive_decl_digest(
-        &self,
-        name: u32,
-        ctx: &mut DeclDigestCtx,
-        decl_depth: usize,
+        &self, name: u32, ctx: &mut DeclDigestCtx, decl_depth: usize,
     ) -> Result<([u8; 32], bool), ReleaseDenial> {
-        if decl_depth > MAX_OPTB_EXPR_DEPTH {
-            return Err(ReleaseDenial::new(
-                "E_OPTB_EXPORT_INVALID",
-                "declaration dependency depth limit exceeded while hashing base closure",
-            ));
-        }
-        if ctx.visiting.contains(&name) {
-            let mut cyc = blake3::Hasher::new();
-            cyc.update(b"noble-pcc-optb-cycle/v1\0");
-            self.names.hash_into(name, &mut cyc);
-            return Ok((*cyc.finalize().as_bytes(), true));
-        }
-        if let Some(&cached) = ctx.decl_memo.get(&name) {
-            ctx.authorized.insert(name);
-            return Ok((cached, false));
+        let visit_state = if ctx.visiting.contains(&name) {
+            OptBDagVisitState::Visiting
+        } else if ctx.decl_memo.contains_key(&name) {
+            OptBDagVisitState::Done
+        } else {
+            OptBDagVisitState::Unvisited
+        };
+        match check_optb_dag_visit_step(visit_state, decl_depth, MAX_OPTB_EXPR_DEPTH + 1) {
+            Err(OptBStmtCoreError::DagDepthExceeded) => {
+                return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "declaration dependency depth limit exceeded while hashing base closure"));
+            }
+            Err(OptBStmtCoreError::DagCycleDetected) => {
+                let mut cyc = blake3::Hasher::new();
+                cyc.update(b"noble-pcc-optb-cycle/v1\0");
+                self.names.hash_into(name, &mut cyc);
+                return Ok((*cyc.finalize().as_bytes(), true));
+            }
+            Ok(OptBDagVisitAction::UseMemoized) => {
+                ctx.authorized.insert(name);
+                return Ok((ctx.decl_memo[&name], false));
+            }
+            Ok(OptBDagVisitAction::EnterAndRecurse) => {}
+            Err(other) => {
+                return Err(ReleaseDenial::new("E_OPTB_EXPORT_INVALID", format!("unexpected DAG visit guard error: {other:?}")));
+            }
         }
         let decl = self.all_decls.get(&name).ok_or_else(|| {
-            ReleaseDenial::new(
-                "E_OPTB_UNPINNED_BASE_DECL",
-                format!("declaration `{}` absent from Option B export DAG", self.names.display_lossy(name)),
-            )
+            ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", format!("declaration `{}` absent from Option B export DAG", self.names.display_lossy(name)))
         })?;
-        let kind = decl.kind;
-        let type_expr = decl.type_expr;
-        let value_expr = decl.value_expr;
         ctx.visiting.insert(name);
         ctx.authorized.insert(name);
-
         let mut hasher = blake3::Hasher::new();
-        hasher.update(OPTB_BASE_DECL_DIGEST_DOMAIN.as_bytes());
-        hasher.update(&[0u8]);
-        hasher.update(kind.as_str().as_bytes());
-        hasher.update(&[0u8]);
+        hasher.update(OPTB_BASE_DECL_DIGEST_DOMAIN.as_bytes()); hasher.update(&[0u8]);
+        hasher.update(decl.kind.as_str().as_bytes()); hasher.update(&[0u8]);
         self.names.hash_into(name, &mut hasher);
         let lps = self.decl_level_params(decl);
         hasher.update(&(lps.len() as u64).to_le_bytes());
-        for &lp in lps {
-            self.names.hash_into(lp, &mut hasher);
-        }
-
+        for &lp in lps { self.names.hash_into(lp, &mut hasher); }
         let mut deps = BTreeSet::new();
-        let ty_hash = self.expr_merkle_digest(type_expr)?;
-        hasher.update(&ty_hash);
-        self.collect_expr_deps(type_expr, &mut deps)?;
-        match value_expr {
-            Some(v) => {
-                hasher.update(&[1u8]);
-                hasher.update(&self.expr_merkle_digest(v)?);
-                self.collect_expr_deps(v, &mut deps)?;
-            }
+        hasher.update(&self.expr_merkle_digest(decl.type_expr)?);
+        self.collect_expr_deps(decl.type_expr, &mut deps)?;
+        match decl.value_expr {
+            Some(v) => { hasher.update(&[1u8]); hasher.update(&self.expr_merkle_digest(v)?); self.collect_expr_deps(v, &mut deps)?; }
             None => { hasher.update(&[0u8]); }
         }
         self.hash_compact_detail_into(&decl.detail, &mut hasher, &mut deps)?;
         if let Some(siblings) = self.inductive_siblings.get(&name) {
             for &sib in siblings {
                 ctx.authorized.insert(sib);
-                if sib == name {
-                    continue;
-                }
+                if sib == name { continue; }
                 if let Some(sdecl) = self.all_decls.get(&sib) {
-                    let skind = sdecl.kind;
-                    let s_ty = sdecl.type_expr;
-                    hasher.update(b"ind-sib:");
-                    hasher.update(skind.as_str().as_bytes());
-                    hasher.update(&[0u8]);
+                    hasher.update(b"ind-sib:"); hasher.update(sdecl.kind.as_str().as_bytes()); hasher.update(&[0u8]);
                     self.names.hash_into(sib, &mut hasher);
                     let slps = self.decl_level_params(sdecl);
                     hasher.update(&(slps.len() as u64).to_le_bytes());
-                    for &lp in slps {
-                        self.names.hash_into(lp, &mut hasher);
-                    }
-                    hasher.update(&self.expr_merkle_digest(s_ty)?);
-                    self.collect_expr_deps(s_ty, &mut deps)?;
+                    for &lp in slps { self.names.hash_into(lp, &mut hasher); }
+                    hasher.update(&self.expr_merkle_digest(sdecl.type_expr)?);
+                    self.collect_expr_deps(sdecl.type_expr, &mut deps)?;
                     self.hash_compact_detail_into(&sdecl.detail, &mut hasher, &mut deps)?;
                 }
             }
-            for &sib in siblings {
-                deps.remove(&sib);
-            }
+            for &sib in siblings { deps.remove(&sib); }
         }
         deps.remove(&name);
-
         let mut ordered_deps: Vec<u32> = deps.into_iter().collect();
         ordered_deps.sort_by(|&a, &b| self.names.cmp_names(a, b));
         let mut hit_cycle = false;
@@ -3568,20 +3388,14 @@ impl OptionBExportDag {
             if self.all_decls.contains_key(&dep) {
                 let (dep_digest, dep_cyc) = self.compute_transitive_decl_digest(dep, ctx, decl_depth.saturating_add(1))?;
                 hit_cycle |= dep_cyc;
-                hasher.update(b"dep:");
-                self.names.hash_into(dep, &mut hasher);
-                hasher.update(&dep_digest);
+                hasher.update(b"dep:"); self.names.hash_into(dep, &mut hasher); hasher.update(&dep_digest);
             } else {
-                hasher.update(b"ext:");
-                self.names.hash_into(dep, &mut hasher);
+                hasher.update(b"ext:"); self.names.hash_into(dep, &mut hasher);
             }
         }
-
         ctx.visiting.remove(&name);
         let digest = *hasher.finalize().as_bytes();
-        if !hit_cycle {
-            ctx.decl_memo.insert(name, digest);
-        }
+        if !hit_cycle { ctx.decl_memo.insert(name, digest); }
         Ok((digest, hit_cycle))
     }
 
@@ -4177,54 +3991,89 @@ pub(super) struct PreverifiedBaseAudit {
     pub(super) authorized_base: BTreeSet<u32>,
 }
 
-pub(super) fn preverify_base_dag(
+fn verify_dag_axioms_pins_and_namespaces(
     dag: &OptionBExportDag,
     pinned_base: &OptionBPinnedBaseClosure,
-) -> Result<PreverifiedBaseAudit, ReleaseDenial> {
+    preverified: Option<&PreverifiedBaseAudit>,
+    require_all_required_present: bool,
+) -> Result<(DeclDigestCtx, BTreeSet<String>, BTreeSet<String>), ReleaseDenial> {
     let OptionBPinnedBaseClosure {
-        closure_id: _, ref required_decl_digests, ref allowed_base_decl_digests,
-        ref protected_namespace_prefixes,
+        closure_id: _, ref required_decl_digests, ref allowed_base_decl_digests, ref protected_namespace_prefixes,
     } = *pinned_base;
     let unpinned_err = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
-    let mut ctx = DeclDigestCtx::new();
+    let mut ctx = match preverified {
+        Some(pv) => DeclDigestCtx { visiting: BTreeSet::new(), decl_memo: pv.decl_memo.clone(), authorized: pv.authorized_base.clone() },
+        None => DeclDigestCtx::new(),
+    };
     for &ax in &dag.axioms {
-        if !RELEASE_PERMITTED_AXIOMS.iter().any(|allowed| dag.names.matches_dotted_str(ax, allowed)) {
-            return Err(ReleaseDenial::new("E_OPTB_FORBIDDEN_AXIOM", format!("Option B base export declares forbidden axiom `{}`", dag.names.display_lossy(ax))));
-        }
+        if preverified.is_some_and(|pv| pv.base_axioms.contains(&ax)) { continue; }
         let ax_name = dag.names.display_lossy(ax);
-        let expected_digest = required_decl_digests.get(&ax_name).or_else(|| allowed_base_decl_digests.get(&ax_name))
-            .ok_or_else(|| unpinned_err(format!("Option B base export declares permitted axiom `{ax_name}` without a compiled-in Merkle pin")))?;
-        let (actual_digest, _) = dag.compute_transitive_decl_digest(ax, &mut ctx, 0)?;
-        if actual_digest != *expected_digest {
-            return Err(unpinned_err(format!("permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{}`", encode_hex32(&actual_digest), encode_hex32(expected_digest))));
+        let expected_opt = required_decl_digests.get(&ax_name).or_else(|| allowed_base_decl_digests.get(&ax_name));
+        let actual_digest = if expected_opt.is_some() { dag.compute_transitive_decl_digest(ax, &mut ctx, 0)?.0 } else { [0u8; 32] };
+        let expected_digest = expected_opt.copied().unwrap_or([0u8; 32]);
+        if let Err(err) = validate_permitted_axiom_and_pin(ax_name.as_bytes(), expected_opt.is_some(), &actual_digest, &expected_digest) {
+            return Err(match err {
+                OptBStmtCoreError::ForbiddenAxiom => ReleaseDenial::new("E_OPTB_FORBIDDEN_AXIOM", format!("Option B export declares forbidden axiom `{ax_name}`")),
+                OptBStmtCoreError::MissingAxiomPin => unpinned_err(format!("Option B export declares permitted axiom `{ax_name}` without a compiled-in Merkle pin")),
+                OptBStmtCoreError::PinnedDigestMismatch
+                | OptBStmtCoreError::InvalidIdentifier | OptBStmtCoreError::LinkedCompanionForbidden
+                | OptBStmtCoreError::LinkedContractMismatch | OptBStmtCoreError::LinkedCalleeSubstitution
+                | OptBStmtCoreError::LinkedStackBudgetExceeded | OptBStmtCoreError::RegAllocLinkedQuarantined
+                | OptBStmtCoreError::MissingArtifactByteDef | OptBStmtCoreError::MissingRequiredBaseDecl
+                | OptBStmtCoreError::UnpinnedProtectedNamespaceDecl | OptBStmtCoreError::DagEdgeSliceMismatch
+                | OptBStmtCoreError::DagRankBufTooShort | OptBStmtCoreError::DagNodeOutOfBounds
+                | OptBStmtCoreError::DagCycleDetected | OptBStmtCoreError::DagDepthExceeded
+                | OptBStmtCoreError::AxiomSliceMismatch | OptBStmtCoreError::ResidualAssumptionsEmpty
+                | OptBStmtCoreError::ResidualAssumptionUnknown => unpinned_err(format!("permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{}`", encode_hex32(&actual_digest), encode_hex32(&expected_digest))),
+            });
         }
     }
-    let mut verified_required = BTreeSet::new();
-    let mut verified_allowed = BTreeSet::new();
+    let (mut verified_required, mut verified_allowed) = (BTreeSet::new(), BTreeSet::new());
     for (label, required, map) in [("pinned", true, required_decl_digests), ("allowed", false, allowed_base_decl_digests)] {
         for (name, expected_digest) in map {
-            let Some(key) = dag.names.lookup_dotted(name).filter(|k| dag.all_decls.contains_key(k)) else { continue; };
-            let (actual_digest, _) = dag.compute_transitive_decl_digest(key, &mut ctx, 0)?;
-            if actual_digest != *expected_digest {
-                return Err(unpinned_err(format!("{label} base declaration `{name}` Merkle digest `{}` disagrees with compiled-in pin `{}`", encode_hex32(&actual_digest), encode_hex32(expected_digest))));
+            if let Some(pv) = preverified {
+                if (required && pv.verified_required.contains(name)) || (!required && pv.verified_allowed.contains(name)) { continue; }
             }
-            if required { verified_required.insert(name.clone()); } else { verified_allowed.insert(name.clone()); }
+            let key_opt = dag.names.lookup_dotted(name).filter(|k| dag.all_decls.contains_key(k));
+            let actual_digest = match key_opt {
+                Some(key) => dag.compute_transitive_decl_digest(key, &mut ctx, 0)?.0,
+                None => [0u8; 32],
+            };
+            match validate_pinned_base_decl_digest(required && require_all_required_present, key_opt.is_some(), &actual_digest, expected_digest) {
+                Ok(true) => { if required { verified_required.insert(name.clone()); } else { verified_allowed.insert(name.clone()); } }
+                Ok(false) => {}
+                Err(OptBStmtCoreError::MissingRequiredBaseDecl) => return Err(unpinned_err(format!("required pinned base declaration `{name}` missing from export DAG"))),
+                Err(OptBStmtCoreError::PinnedDigestMismatch
+                    | OptBStmtCoreError::InvalidIdentifier | OptBStmtCoreError::LinkedCompanionForbidden
+                    | OptBStmtCoreError::LinkedContractMismatch | OptBStmtCoreError::LinkedCalleeSubstitution
+                    | OptBStmtCoreError::LinkedStackBudgetExceeded | OptBStmtCoreError::RegAllocLinkedQuarantined
+                    | OptBStmtCoreError::MissingArtifactByteDef | OptBStmtCoreError::ForbiddenAxiom
+                    | OptBStmtCoreError::MissingAxiomPin | OptBStmtCoreError::UnpinnedProtectedNamespaceDecl
+                    | OptBStmtCoreError::DagEdgeSliceMismatch | OptBStmtCoreError::DagRankBufTooShort
+                    | OptBStmtCoreError::DagNodeOutOfBounds | OptBStmtCoreError::DagCycleDetected
+                    | OptBStmtCoreError::DagDepthExceeded | OptBStmtCoreError::AxiomSliceMismatch
+                    | OptBStmtCoreError::ResidualAssumptionsEmpty | OptBStmtCoreError::ResidualAssumptionUnknown) => return Err(unpinned_err(format!("{label} base declaration `{name}` Merkle digest `{}` disagrees with compiled-in pin `{}`", encode_hex32(&actual_digest), encode_hex32(expected_digest)))),
+            }
         }
     }
-    let DeclDigestCtx { visiting: _, decl_memo, authorized: authorized_base } = ctx;
     for &decl_name in dag.all_decls.keys() {
-        if protected_namespace_prefixes.iter().any(|p| dag.names.in_protected_namespace(decl_name, p)) && !authorized_base.contains(&decl_name) {
+        if preverified.is_some_and(|pv| pv.base_decls.contains(&decl_name)) { continue; }
+        let in_prot = protected_namespace_prefixes.iter().any(|p| dag.names.in_protected_namespace(decl_name, p));
+        if validate_protected_namespace_membership(in_prot, ctx.authorized.contains(&decl_name)).is_err() {
             return Err(unpinned_err(format!("unpinned declaration `{}` injected inside protected base namespace", dag.names.display_lossy(decl_name))));
         }
     }
+    Ok((ctx, verified_required, verified_allowed))
+}
+
+pub(super) fn preverify_base_dag(
+    dag: &OptionBExportDag, pinned_base: &OptionBPinnedBaseClosure,
+) -> Result<PreverifiedBaseAudit, ReleaseDenial> {
+    let (ctx, verified_required, verified_allowed) = verify_dag_axioms_pins_and_namespaces(dag, pinned_base, None, false)?;
+    let DeclDigestCtx { visiting: _, decl_memo, authorized: authorized_base } = ctx;
     Ok(PreverifiedBaseAudit {
-        closure_blake3: pinned_base.closure_blake3(),
-        base_axioms: dag.axioms.clone(),
-        base_decls: dag.all_decls.keys().copied().collect(),
-        verified_required,
-        verified_allowed,
-        decl_memo,
-        authorized_base,
+        closure_blake3: pinned_base.closure_blake3(), base_axioms: dag.axioms.clone(),
+        base_decls: dag.all_decls.keys().copied().collect(), verified_required, verified_allowed, decl_memo, authorized_base,
     })
 }
 
@@ -4235,108 +4084,31 @@ pub(super) enum Statement<'a> {
 }
 
 pub(super) fn audit_parsed_dag(
-    dag: &OptionBExportDag,
-    sealed: &SealedExportFile,
-    statement: Statement<'_>,
-    pinned_base: &OptionBPinnedBaseClosure,
-    preverified: Option<&PreverifiedBaseAudit>,
+    dag: &OptionBExportDag, sealed: &SealedExportFile, statement: Statement<'_>,
+    pinned_base: &OptionBPinnedBaseClosure, preverified: Option<&PreverifiedBaseAudit>,
 ) -> Result<VerifiedOptionBExport, ReleaseDenial> {
     let (binding, expected_prop, authority, verification_depth) = match statement {
         Statement::External(b, p) => (b, p, OptionBStatementAuthority::LegacyCallerSupplied, VerificationDepth::StatementChecked),
         Statement::Consumer(b) => (b.binding(), b.expected_theorem_ast(), b.authority(), b.depth()),
     };
     let OptionBTargetBinding {
-        spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3,
-        ref theorem_name, ref expected_defs,
+        spec_id, contract_id, abi_id, candidate_ssa_blake3, artifact_blake3, ref theorem_name, ref expected_defs,
     } = *binding;
-    let OptionBPinnedBaseClosure {
-        closure_id: _, ref required_decl_digests, ref allowed_base_decl_digests,
-        ref protected_namespace_prefixes,
-    } = *pinned_base;
-
     let has_artifact_byte_binding = expected_defs.iter().any(|d| {
-        matches!(
-            d.expected,
-            OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ }
-                if expected_blake3 == artifact_blake3
-        )
+        matches!(d.expected, OptionBExpectedDefValue::ByteListMatchingBlake3 { is_chunked_list: _, expected_blake3, expected_len: _ } if expected_blake3 == artifact_blake3)
     });
-    if !has_artifact_byte_binding {
-        return Err(ReleaseDenial::new(
-            "E_OPTB_MISSING_ARTIFACT_BYTE_DEF",
-            "OptionBTargetBinding must include at least one ByteListMatchingBlake3 expected_def matching artifact_blake3",
-        ));
+    if validate_artifact_byte_binding(has_artifact_byte_binding).is_err() {
+        return Err(ReleaseDenial::new("E_OPTB_MISSING_ARTIFACT_BYTE_DEF", "OptionBTargetBinding must include at least one ByteListMatchingBlake3 expected_def matching artifact_blake3"));
     }
-
     let format_version = dag.format_version.clone().ok_or_else(|| {
         ReleaseDenial::new("E_OPTB_EXPORT_INVALID", "Option B export NDJSON missing meta.format.version")
     })?;
-
     let unpinned_err = |msg: String| ReleaseDenial::new("E_OPTB_UNPINNED_BASE_DECL", msg);
-    let mut ctx = match preverified {
-        Some(pv) => DeclDigestCtx {
-            visiting: BTreeSet::new(),
-            decl_memo: pv.decl_memo.clone(),
-            authorized: pv.authorized_base.clone(),
-        },
-        None => DeclDigestCtx::new(),
-    };
-    for &ax in &dag.axioms {
-        if preverified.is_some_and(|pv| pv.base_axioms.contains(&ax)) { continue; }
-        if !RELEASE_PERMITTED_AXIOMS.iter().any(|allowed| dag.names.matches_dotted_str(ax, allowed)) {
-            return Err(ReleaseDenial::new("E_OPTB_FORBIDDEN_AXIOM", format!("Option B export declares forbidden axiom `{}`", dag.names.display_lossy(ax))));
-        }
-        let ax_name = dag.names.display_lossy(ax);
-        let expected_digest = required_decl_digests.get(&ax_name).or_else(|| allowed_base_decl_digests.get(&ax_name))
-            .ok_or_else(|| unpinned_err(format!("Option B export declares permitted axiom `{ax_name}` without a compiled-in Merkle pin")))?;
-        let (actual_digest, _) = dag.compute_transitive_decl_digest(ax, &mut ctx, 0)?;
-        if actual_digest != *expected_digest {
-            return Err(unpinned_err(format!(
-                "permitted axiom `{ax_name}` Merkle digest `{}` disagrees with compiled-in Lean 4.35 pin `{}`",
-                encode_hex32(&actual_digest), encode_hex32(expected_digest)
-            )));
-        }
-    }
+    let (ctx, _, _) = verify_dag_axioms_pins_and_namespaces(dag, pinned_base, preverified, true)?;
     let ordered_axioms: Vec<String> = RELEASE_PERMITTED_AXIOMS.iter()
         .filter(|a| dag.names.lookup_dotted(a).is_some_and(|id| dag.axioms.contains(&id)))
         .map(|a| (*a).to_string()).collect();
-
-    for (label, required, map) in [("pinned", true, required_decl_digests), ("allowed", false, allowed_base_decl_digests)] {
-        for (name, expected_digest) in map {
-            if let Some(pv) = preverified {
-                if (required && pv.verified_required.contains(name)) || (!required && pv.verified_allowed.contains(name)) {
-                    continue;
-                }
-            }
-            let Some(key) = dag.names.lookup_dotted(name) else {
-                if required {
-                    return Err(unpinned_err(format!("required pinned base declaration `{name}` missing from export DAG")));
-                }
-                continue;
-            };
-            if !dag.all_decls.contains_key(&key) {
-                if required {
-                    return Err(unpinned_err(format!("required pinned base declaration `{name}` missing from export DAG")));
-                }
-                continue;
-            }
-            let (actual_digest, _) = dag.compute_transitive_decl_digest(key, &mut ctx, 0)?;
-            if actual_digest != *expected_digest {
-                return Err(unpinned_err(format!(
-                    "{label} base declaration `{name}` Merkle digest `{}` disagrees with compiled-in pin `{}`",
-                    encode_hex32(&actual_digest), encode_hex32(expected_digest)
-                )));
-            }
-        }
-    }
-
     let DeclDigestCtx { visiting: _, decl_memo: _, authorized: authorized_base } = ctx;
-    for &decl_name in dag.all_decls.keys() {
-        if preverified.is_some_and(|pv| pv.base_decls.contains(&decl_name)) { continue; }
-        if protected_namespace_prefixes.iter().any(|p| dag.names.in_protected_namespace(decl_name, p)) && !authorized_base.contains(&decl_name) {
-            return Err(unpinned_err(format!("unpinned declaration `{}` injected inside protected base namespace", dag.names.display_lossy(decl_name))));
-        }
-    }
 
     let thm_key = dag.names.lookup_dotted(theorem_name).ok_or_else(|| {
         ReleaseDenial::new("E_OPTB_THEOREM_MISSING", format!("target theorem `{theorem_name}` missing from Option B export DAG"))

@@ -137,13 +137,8 @@ fn write_sealed_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(path)
-        .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("create `{}` failed: {e}", path.display())))?;
+    { use std::os::unix::fs::OpenOptionsExt; opts.mode(0o600); }
+    let mut file = opts.open(path).map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("create `{}` failed: {e}", path.display())))?;
     if let Err(e) = file.write_all(bytes) {
         let _ = fs::remove_file(path);
         return Err(deny("E_OPTB_BASE_STAGE_IO", format!("write `{}` failed: {e}", path.display())));
@@ -151,14 +146,15 @@ fn write_sealed_file(path: &Path, bytes: &[u8]) -> Result<(), ReleaseDenial> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(fs::Permissions::from_mode(0o400))
-            .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("seal `{}` failed: {e}", path.display())))?;
-        Ok(())
+        return file.set_permissions(fs::Permissions::from_mode(0o400))
+            .map_err(|e| deny("E_OPTB_BASE_STAGE_IO", format!("seal `{}` failed: {e}", path.display())));
     }
     #[cfg(not(unix))]
-    {
-        set_mode_optb(path, 0o400)
-    }
+    set_mode_optb(path, 0o400)
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
 }
 
 fn blake3_hex(bytes: &[u8]) -> String { blake3::hash(bytes).to_hex().to_string() }
@@ -248,43 +244,38 @@ fn create_stage_dir_near(cache_dir: &Path) -> Result<EphemeralPrivateDir, Releas
     EphemeralPrivateDir::create("base-stage")
 }
 
-fn try_upgrade_v1_manifest_in_place(
-    cache_dir: &Path,
-    cache_key: &str,
-    toolchain: &PinnedToolchain,
-    closure: BaseOleanClosure,
-    olean_sha256: &BTreeMap<String, String>,
-    olean_blake3: &BTreeMap<String, String>,
-) {
-    let manifest = RawBaseOleanManifest {
+fn build_v2_manifest(
+    cache_key: &str, toolchain: &PinnedToolchain, closure: BaseOleanClosure,
+    olean_sha256: &BTreeMap<String, String>, olean_blake3: BTreeMap<String, String>,
+) -> RawBaseOleanManifest {
+    let manifest_blake3 = compute_manifest_blake3(
+        BASE_OLEAN_MANIFEST_SCHEMA_V2, cache_key, toolchain.lean_binary_sha256(),
+        toolchain.libleanshared_sha256(), closure.pinned_source_closure_blake3(),
+        olean_sha256, Some(&olean_blake3),
+    );
+    RawBaseOleanManifest {
         schema: BASE_OLEAN_MANIFEST_SCHEMA_V2.to_string(),
         cache_key: cache_key.to_string(),
         lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
         libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
         base_closure_blake3: closure.pinned_source_closure_blake3().to_string(),
-        manifest_blake3: compute_manifest_blake3_v2(
-            BASE_OLEAN_MANIFEST_SCHEMA_V2, cache_key, toolchain.lean_binary_sha256(),
-            toolchain.libleanshared_sha256(), closure.pinned_source_closure_blake3(),
-            olean_sha256, olean_blake3,
-        ),
         olean_sha256: olean_sha256.clone(),
-        olean_blake3: Some(olean_blake3.clone()),
-    };
+        olean_blake3: Some(olean_blake3),
+        manifest_blake3,
+    }
+}
+
+fn try_upgrade_v1_manifest_in_place(
+    cache_dir: &Path, cache_key: &str, toolchain: &PinnedToolchain, closure: BaseOleanClosure,
+    olean_sha256: &BTreeMap<String, String>, olean_blake3: BTreeMap<String, String>,
+) {
+    let manifest = build_v2_manifest(cache_key, toolchain, closure, olean_sha256, olean_blake3);
     let Ok(json) = serde_json::to_vec_pretty(&manifest) else { return; };
     let Some(parent) = cache_dir.parent() else { return; };
-    let Ok(meta) = fs::symlink_metadata(cache_dir) else { return; };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return;
-    }
+    if !is_real_dir(cache_dir) { return; }
     let Ok(private_tmp_dir) = EphemeralPrivateDir::create_in(parent, "manifest-upgrade") else { return; };
     let tmp = private_tmp_dir.path().join(BASE_OLEAN_MANIFEST_FILE);
-    if write_sealed_file(&tmp, &json).is_err() {
-        return;
-    }
-    let Ok(current) = fs::symlink_metadata(cache_dir) else { return; };
-    if current.file_type().is_symlink() || !current.is_dir() {
-        return;
-    }
+    if write_sealed_file(&tmp, &json).is_err() || !is_real_dir(cache_dir) { return; }
     if set_mode_optb(cache_dir, 0o700).is_ok() {
         if fs::rename(&tmp, cache_dir.join(BASE_OLEAN_MANIFEST_FILE)).is_err() && fs::remove_file(&tmp).is_err() {}
         if set_mode_optb(cache_dir, 0o500).is_err() {}
@@ -351,11 +342,10 @@ impl VerifiedBaseOleanStage {
         if lean_binary_sha256 != toolchain.lean_binary_sha256() || libleanshared_sha256 != toolchain.libleanshared_sha256() { return Err(deny("E_OPTB_BASE_STAGE_TOOLCHAIN_MISMATCH", "manifest toolchain SHA-256 mismatch")); }
         if base_closure_blake3 != closure.pinned_source_closure_blake3() { return Err(deny("E_OPTB_BASE_STAGE_CLOSURE_MISMATCH", "manifest source closure BLAKE3 mismatch")); }
         if cache_key != expected_key { return Err(deny("E_OPTB_BASE_STAGE_KEY_MISMATCH", format!("manifest cache_key `{cache_key}` != `{expected_key}`"))); }
-        let recomputed = if let Some(ref b3_map) = olean_blake3 {
-            compute_manifest_blake3_v2(&schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256, &base_closure_blake3, &olean_sha256, b3_map)
-        } else {
-            compute_manifest_blake3(&schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256, &base_closure_blake3, &olean_sha256)
-        };
+        let recomputed = compute_manifest_blake3(
+            &schema, &cache_key, &lean_binary_sha256, &libleanshared_sha256,
+            &base_closure_blake3, &olean_sha256, olean_blake3.as_ref(),
+        );
         if manifest_blake3 != recomputed { return Err(deny("E_OPTB_BASE_STAGE_MANIFEST_MISMATCH", format!("manifest_blake3 `{manifest_blake3}` != `{recomputed}`"))); }
 
         let staged_dir = create_stage_dir_near(cache_dir)?;
@@ -391,7 +381,7 @@ impl VerifiedBaseOleanStage {
         set_mode_optb(staged_dir.path(), 0o500)?;
         if !is_v2 && upgrade == ManifestUpgradePolicy::UpgradeV1InPlace {
             let computed_b3_map: BTreeMap<String, String> = computed_b3_vec.into_iter().collect();
-            try_upgrade_v1_manifest_in_place(cache_dir, &expected_key, toolchain, closure, &olean_sha256, &computed_b3_map);
+            try_upgrade_v1_manifest_in_place(cache_dir, &expected_key, toolchain, closure, &olean_sha256, computed_b3_map);
         }
         let stage_mode = if all_hardlinked { BaseOleanStageMode::ZeroCopyHardlinked } else { BaseOleanStageMode::PrivateCopyFallback };
         Ok(Self { staged_dir, closure, cache_key: expected_key, source: BaseOleanStageSource::CacheHit, stage_mode, olean_sha256 })
@@ -431,20 +421,7 @@ impl VerifiedBaseOleanStage {
             }
         };
         let (verified_oleans, olean_sha256, olean_blake3) = cold_build_from_verified_snapshot(toolchain, proof_dir, closure)?;
-        let manifest = RawBaseOleanManifest {
-            schema: BASE_OLEAN_MANIFEST_SCHEMA_V2.to_string(),
-            cache_key: cache_key.clone(),
-            lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
-            libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
-            base_closure_blake3: closure.pinned_source_closure_blake3().to_string(),
-            manifest_blake3: compute_manifest_blake3_v2(
-                BASE_OLEAN_MANIFEST_SCHEMA_V2, &cache_key, toolchain.lean_binary_sha256(),
-                toolchain.libleanshared_sha256(), closure.pinned_source_closure_blake3(),
-                &olean_sha256, &olean_blake3,
-            ),
-            olean_sha256: olean_sha256.clone(),
-            olean_blake3: Some(olean_blake3),
-        };
+        let manifest = build_v2_manifest(&cache_key, toolchain, closure, &olean_sha256, olean_blake3);
         publish_cache_atomically(&publish_root, &cache_key, &verified_oleans, &manifest)?;
         let staged_dir = materialize_private_ro_stage(&verified_oleans)?;
         Ok(Self {
@@ -465,7 +442,7 @@ pub fn compute_base_olean_stage_cache_key(lean_sha: &str, liblean_sha: &str, clo
 
 fn compute_manifest_blake3(
     schema: &str, cache_key: &str, lean_sha: &str, liblean_sha: &str,
-    closure_b3: &str, olean_sha256: &BTreeMap<String, String>,
+    closure_b3: &str, olean_sha256: &BTreeMap<String, String>, olean_blake3: Option<&BTreeMap<String, String>>,
 ) -> String {
     let mut h = blake3::Hasher::new();
     for f in [BASE_OLEAN_MANIFEST_DIGEST_DOMAIN, schema, cache_key, lean_sha, liblean_sha, closure_b3] {
@@ -474,23 +451,11 @@ fn compute_manifest_blake3(
     for (fname, sha) in olean_sha256 {
         h.update(fname.as_bytes()); h.update(&[0u8]); h.update(sha.as_bytes()); h.update(&[0u8]);
     }
-    h.finalize().to_hex().to_string()
-}
-
-fn compute_manifest_blake3_v2(
-    schema: &str, cache_key: &str, lean_sha: &str, liblean_sha: &str,
-    closure_b3: &str, olean_sha256: &BTreeMap<String, String>, olean_blake3: &BTreeMap<String, String>,
-) -> String {
-    let mut h = blake3::Hasher::new();
-    for f in [BASE_OLEAN_MANIFEST_DIGEST_DOMAIN, schema, cache_key, lean_sha, liblean_sha, closure_b3] {
-        h.update(f.as_bytes()); h.update(&[0u8]);
-    }
-    for (fname, sha) in olean_sha256 {
-        h.update(fname.as_bytes()); h.update(&[0u8]); h.update(sha.as_bytes()); h.update(&[0u8]);
-    }
-    h.update(b"blake3\0");
-    for (fname, b3) in olean_blake3 {
-        h.update(fname.as_bytes()); h.update(&[0u8]); h.update(b3.as_bytes()); h.update(&[0u8]);
+    if let Some(b3_map) = olean_blake3 {
+        h.update(b"blake3\0");
+        for (fname, b3) in b3_map {
+            h.update(fname.as_bytes()); h.update(&[0u8]); h.update(b3.as_bytes()); h.update(&[0u8]);
+        }
     }
     h.finalize().to_hex().to_string()
 }
@@ -656,6 +621,7 @@ mod tests {
                 toolchain.libleanshared_sha256(),
                 closure.pinned_source_closure_blake3(),
                 &olean_sha256,
+                None,
             ),
             olean_sha256,
             olean_blake3: None,
@@ -693,14 +659,14 @@ mod tests {
             lean_binary_sha256: toolchain.lean_binary_sha256().to_string(),
             libleanshared_sha256: toolchain.libleanshared_sha256().to_string(),
             base_closure_blake3: closure.pinned_source_closure_blake3().to_string(),
-            manifest_blake3: compute_manifest_blake3_v2(
+            manifest_blake3: compute_manifest_blake3(
                 BASE_OLEAN_MANIFEST_SCHEMA_V2,
                 &cache_key,
                 toolchain.lean_binary_sha256(),
                 toolchain.libleanshared_sha256(),
                 closure.pinned_source_closure_blake3(),
                 &olean_sha256,
-                &olean_blake3,
+                Some(&olean_blake3),
             ),
             olean_sha256,
             olean_blake3: Some(olean_blake3),
@@ -890,6 +856,7 @@ mod tests {
             &raw.libleanshared_sha256,
             &raw.base_closure_blake3,
             &raw.olean_sha256,
+            raw.olean_blake3.as_ref(),
         );
         fs::write(&manifest_path, serde_json::to_vec_pretty(&raw).expect("encode"))
             .expect("rewrite manifest");

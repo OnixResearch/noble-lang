@@ -4,6 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+use noble_pcc_elf_core::optb_stmt_core::{
+    core_residual_assumption_bit, parse_core_residual_assumption, validate_residual_assumption_mask,
+    CoreResidualAssumption, OptBStmtCoreError,
+};
 use noble_pcc_elf_core::receipt_admit_core::{
     validate_claim_registry_join_pair, ClaimJoinPairError, ClaimJoinPairInput, CoreClaimKind,
     CoreClaimProvenance,
@@ -21,6 +25,57 @@ pub const E_CLAIM_METADATA_MISMATCH: &str = "E_CLAIM_METADATA_MISMATCH";
 pub const E_CLAIM_MISSING_COMPOSITION_THEOREM: &str = "E_CLAIM_MISSING_COMPOSITION_THEOREM";
 pub const E_CLAIM_ASSUMPTION_MISMATCH: &str = "E_CLAIM_ASSUMPTION_MISMATCH";
 pub const E_CLAIM_PROVENANCE_BINDING_MISMATCH: &str = "E_CLAIM_PROVENANCE_BINDING_MISMATCH";
+pub const E_CLAIM_RESIDUAL_ASSUMPTIONS_EMPTY: &str = "E_CLAIM_RESIDUAL_ASSUMPTIONS_EMPTY";
+pub const E_CLAIM_RESIDUAL_ASSUMPTION_UNKNOWN: &str = "E_CLAIM_RESIDUAL_ASSUMPTION_UNKNOWN";
+
+/// Closed non-dischargeable residual TCB assumption taxonomy backed by Verus `optb_stmt_core`.
+pub type ResidualAssumption = CoreResidualAssumption;
+
+/// Private-constructor validated non-empty set of closed [`ResidualAssumption`]s (zero `Deserialize`/`Default`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedClaimResidualAssumptions {
+    mask: u8,
+    assumptions: Vec<ResidualAssumption>,
+}
+
+impl ValidatedClaimResidualAssumptions {
+    pub fn parse_strict(raw: &[String]) -> Result<Self, ClaimRegistryError> {
+        let mut mask = 0u8;
+        let mut assumptions = Vec::with_capacity(raw.len());
+        for token in raw {
+            let parsed = parse_core_residual_assumption(token.as_bytes()).ok_or_else(|| {
+                ClaimRegistryError::new(E_CLAIM_RESIDUAL_ASSUMPTION_UNKNOWN, format!("unrecognized ResidualAssumption `{token}`"))
+            })?;
+            let bit = core_residual_assumption_bit(parsed);
+            if (mask & bit) == 0 {
+                mask |= bit;
+                assumptions.push(parsed);
+            }
+        }
+        let validated_mask = validate_residual_assumption_mask(mask).map_err(|err| match err {
+            OptBStmtCoreError::ResidualAssumptionsEmpty => ClaimRegistryError::new(
+                E_CLAIM_RESIDUAL_ASSUMPTIONS_EMPTY,
+                "release claim requires a non-empty closed ResidualAssumption set",
+            ),
+            OptBStmtCoreError::ResidualAssumptionUnknown
+            | OptBStmtCoreError::InvalidIdentifier | OptBStmtCoreError::LinkedCompanionForbidden
+            | OptBStmtCoreError::LinkedContractMismatch | OptBStmtCoreError::LinkedCalleeSubstitution
+            | OptBStmtCoreError::LinkedStackBudgetExceeded | OptBStmtCoreError::RegAllocLinkedQuarantined
+            | OptBStmtCoreError::MissingArtifactByteDef | OptBStmtCoreError::ForbiddenAxiom
+            | OptBStmtCoreError::MissingAxiomPin | OptBStmtCoreError::MissingRequiredBaseDecl
+            | OptBStmtCoreError::PinnedDigestMismatch | OptBStmtCoreError::UnpinnedProtectedNamespaceDecl
+            | OptBStmtCoreError::DagEdgeSliceMismatch | OptBStmtCoreError::DagRankBufTooShort
+            | OptBStmtCoreError::DagNodeOutOfBounds | OptBStmtCoreError::DagCycleDetected
+            | OptBStmtCoreError::DagDepthExceeded | OptBStmtCoreError::AxiomSliceMismatch => ClaimRegistryError::new(
+                E_CLAIM_RESIDUAL_ASSUMPTION_UNKNOWN,
+                "invalid residual assumption bitmask",
+            ),
+        })?;
+        Ok(Self { mask: validated_mask, assumptions })
+    }
+    pub const fn mask(&self) -> u8 { self.mask }
+    pub fn as_slice(&self) -> &[ResidualAssumption] { &self.assumptions }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClaimRegistryError { pub code: String, pub message: String }
@@ -312,6 +367,19 @@ impl ClaimRegistry {
             return Err(ClaimRegistryError::new(E_CLAIM_MISSING_COMPOSITION_THEOREM, "ByteRefinement lacks an explicit non-empty composition_theorem connecting source_observation_model to target_observation_model"));
         }
         Err(ClaimRegistryError::new(E_CLAIM_ASSUMPTION_MISMATCH, "SourceProperty and ByteRefinement assumptions do not match"))
+    }
+
+    /// Require a joined release kernel whose declared assumptions strictly belong to the
+    /// non-empty closed [`ResidualAssumption`] taxonomy verified by Verus `optb_stmt_core`.
+    pub fn require_release_kernel_with_residuals(
+        &self, spec_id: [u8; 32], contract_id: [u8; 32], canonical_ssa_blake3: [u8; 32], artifact_blake3: [u8; 32],
+    ) -> Result<(JoinedKernelClaim, ValidatedClaimResidualAssumptions), ClaimRegistryError> {
+        let joined = self.require_release_kernel(spec_id, contract_id, canonical_ssa_blake3, artifact_blake3)?;
+        let br = self.get(&joined.byte_refinement_claim_id).ok_or_else(|| {
+            ClaimRegistryError::new(E_CLAIM_MISSING_BYTE_REFINEMENT, "joined ByteRefinement record absent")
+        })?;
+        let residuals = ValidatedClaimResidualAssumptions::parse_strict(&br.assumptions)?;
+        Ok((joined, residuals))
     }
 
     pub fn render_vault_claim_table(&self) -> String {
@@ -1104,5 +1172,70 @@ mod tests {
         assert_eq!(joined.provenance, ClaimProvenance::CheckerReplayed);
         assert_eq!(joined.source_property_claim_id, sp_rep.claim_id);
         assert_eq!(joined.byte_refinement_claim_id, br_rep.claim_id);
+    }
+
+    #[test]
+    fn closed_residual_assumption_validation_and_release_join_fail_closed() {
+        let valid = ValidatedClaimResidualAssumptions::parse_strict(&[
+            "physical_cpu_silicon".to_string(),
+            "pinned_external_verifier_binaries".to_string(),
+            "physical_cpu_silicon".to_string(),
+        ])
+        .expect("closed canonical tokens accepted and deduplicated");
+        assert_eq!(valid.as_slice().len(), 2);
+        assert_ne!(valid.mask(), 0);
+
+        let err_empty = ValidatedClaimResidualAssumptions::parse_strict(&[])
+            .expect_err("empty residual assumption set must fail closed");
+        assert_eq!(err_empty.code, E_CLAIM_RESIDUAL_ASSUMPTIONS_EMPTY);
+
+        let err_unknown = ValidatedClaimResidualAssumptions::parse_strict(&[
+            "trust_me_bro".to_string(),
+        ])
+        .expect_err("unknown residual assumption token must fail closed");
+        assert_eq!(err_unknown.code, E_CLAIM_RESIDUAL_ASSUMPTION_UNKNOWN);
+
+        let ids = TestIds {
+            spec_id: [0x11; 32],
+            contract_id: [0x22; 32],
+            canonical_ssa_blake3: [0x33; 32],
+            artifact_blake3: [0x44; 32],
+        };
+        let mut reg = ClaimRegistry::new();
+        let good_assumptions = vec![
+            "physical_cpu_silicon".to_string(),
+            "microarchitectural_side_channels".to_string(),
+            "pinned_external_verifier_binaries".to_string(),
+        ];
+        reg.register(make_record(
+            ClaimKind::SourceProperty,
+            "source ok",
+            &ids,
+            "noble-storeworld-ssa",
+            None,
+            good_assumptions.clone(),
+            vec![],
+        ))
+        .unwrap();
+        reg.register(make_record(
+            ClaimKind::ByteRefinement,
+            "bytes ok",
+            &ids,
+            "x86_64-sysv",
+            Some("comp_thm"),
+            good_assumptions,
+            vec![],
+        ))
+        .unwrap();
+        let (joined, residuals) = reg
+            .require_release_kernel_with_residuals(
+                ids.spec_id,
+                ids.contract_id,
+                ids.canonical_ssa_blake3,
+                ids.artifact_blake3,
+            )
+            .expect("closed residual join succeeds");
+        assert_eq!(joined.composition_theorem, "comp_thm");
+        assert_eq!(residuals.as_slice().len(), 3);
     }
 }

@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(verus_keep_ghost, feature(proc_macro_hygiene))]
 pub mod admission_core;
+pub mod blake3_core;
 pub mod bound_dominance_core;
 pub mod dag_scc_core;
 pub mod elf64_loader;
@@ -12,6 +13,7 @@ pub mod linked_window_core;
 pub mod nld1_nfat_core;
 pub mod npkg_header_core;
 pub mod nssa_merkle_core;
+pub mod optb_stmt_core;
 pub mod pqc_lms_core;
 pub mod receipt_admit_core;
 pub mod store_link_core;
@@ -1344,6 +1346,323 @@ mod tests {
         assert_eq!(
             validate_delta_dag_acyclic_with_ranks(2, &[0], &[0], &[0, 1]),
             Err(LeanKernelLevelError::DeltaDagCycle)
+        );
+    }
+
+    #[test]
+    fn blake3_core_matches_lean_kats_official_vectors_and_domain_framing() {
+        use crate::blake3_core::{
+            blake3_compress_bytes, blake3_digest_eq, blake3_hash_256, blake3_hash_domain_framed,
+            blake3_hash_domain_nul_payload, blake3_hash_domain_pair, blake3_parent_cv,
+            blake3_words_from_le_bytes, Blake3CoreHasher, BLAKE3_CHUNK_END, BLAKE3_CHUNK_START,
+            BLAKE3_IV, BLAKE3_ROOT,
+        };
+
+        // 1. Exact parity with NobleBlake3FastByteProof.lean `blake3_kat_empty_vector`
+        let kat_empty_expected: [u8; 64] = [
+            0xaf, 0x13, 0x49, 0xb9, 0xf5, 0xf9, 0xa1, 0xa6, 0xa0, 0x40, 0x4d, 0xea, 0x36, 0xdc,
+            0xc9, 0x49, 0x9b, 0xcb, 0x25, 0xc9, 0xad, 0xc1, 0x12, 0xb7, 0xcc, 0x9a, 0x93, 0xca,
+            0xe4, 0x1f, 0x32, 0x62, 0xe0, 0x0f, 0x03, 0xe7, 0xb6, 0x9a, 0xf2, 0x6b, 0x7f, 0xaa,
+            0xf0, 0x9f, 0xcd, 0x33, 0x30, 0x50, 0x33, 0x8d, 0xdf, 0xe0, 0x85, 0xb8, 0xcc, 0x86,
+            0x9c, 0xa9, 0x8b, 0x20, 0x6c, 0x08, 0x24, 0x3a,
+        ];
+        assert_eq!(
+            blake3_compress_bytes(
+                &BLAKE3_IV,
+                &[0u32; 16],
+                0,
+                0,
+                BLAKE3_CHUNK_START | BLAKE3_CHUNK_END | BLAKE3_ROOT
+            ),
+            kat_empty_expected
+        );
+        assert_eq!(blake3_hash_256(b""), kat_empty_expected[..32]);
+
+        // 2. Exact parity with NobleBlake3FastByteProof.lean `blake3_kat_64b_vector`
+        let mut seq64 = [0u8; 64];
+        for i in 0..64usize {
+            seq64[i] = i as u8;
+        }
+        let kat_64b_expected: [u8; 64] = [
+            0x4e, 0xed, 0x71, 0x41, 0xea, 0x4a, 0x5c, 0xd4, 0xb7, 0x88, 0x60, 0x6b, 0xd2, 0x3f,
+            0x46, 0xe2, 0x12, 0xaf, 0x9c, 0xac, 0xeb, 0xac, 0xdc, 0x7d, 0x1f, 0x4c, 0x6d, 0xc7,
+            0xf2, 0x51, 0x1b, 0x98, 0xfc, 0x9c, 0xc5, 0x6c, 0xb8, 0x31, 0xff, 0xe3, 0x3e, 0xa8,
+            0xe7, 0xe1, 0xd1, 0xdf, 0x09, 0xb2, 0x6e, 0xfd, 0x27, 0x67, 0x67, 0x00, 0x66, 0xaa,
+            0x82, 0xd0, 0x23, 0xb1, 0xdf, 0xe8, 0xab, 0x1b,
+        ];
+        let words64 = blake3_words_from_le_bytes(&seq64);
+        assert_eq!(blake3_compress_bytes(&BLAKE3_IV, &words64, 0, 64, 11), kat_64b_expected);
+        assert_eq!(blake3_hash_256(&seq64), kat_64b_expected[..32]);
+
+        // 3. Exact parity with NobleBlake3FastByteProof.lean `blake3_kat_multichunk_vector`
+        let kat_mc_cv: [u32; 8] = [
+            0x1122_3344, 0x5566_7788, 0x99aa_bbcc, 0xddee_ff00, 0x0f1e_2d3c, 0x4b5a_6978,
+            0x8796_a5b4, 0xc3d2_e1f0,
+        ];
+        let kat_mc_block: [u32; 16] = [
+            0x0101_0101, 0x0202_0202, 0x0303_0303, 0x0404_0404, 0x0505_0505, 0x0606_0606,
+            0x0707_0707, 0x0808_0808, 0x0909_0909, 0x0a0a_0a0a, 0x0b0b_0b0b, 0x0c0c_0c0c,
+            0x0d0d_0d0d, 0x0e0e_0e0e, 0x0f0f_0f0f, 0x1010_1010,
+        ];
+        let kat_mc_expected: [u8; 64] = [
+            0xb1, 0xb4, 0xd8, 0x31, 0xcd, 0xd6, 0x89, 0x05, 0xf1, 0x9d, 0x31, 0x23, 0xf6, 0xf6,
+            0x08, 0x5f, 0x59, 0xc2, 0x89, 0xa5, 0x99, 0xc9, 0xee, 0xa8, 0x07, 0x2c, 0x60, 0x25,
+            0x50, 0x4a, 0x23, 0x4b, 0x29, 0x56, 0xab, 0x8b, 0xb0, 0x2b, 0xfc, 0xc4, 0x08, 0x46,
+            0x58, 0x1e, 0x5e, 0xbb, 0xd2, 0xd2, 0x49, 0x80, 0xa6, 0x54, 0x57, 0xfb, 0x45, 0xb9,
+            0x63, 0x56, 0x6b, 0xca, 0x05, 0xb6, 0x20, 0xd2,
+        ];
+        assert_eq!(
+            blake3_compress_bytes(&kat_mc_cv, &kat_mc_block, 0x0102_0304_0506_0708, 64, 5),
+            kat_mc_expected
+        );
+
+        // 4. Official BLAKE3 1-byte [0x00] vector + multi-chunk parity (2048B and 3073B)
+        let expected_one: [u8; 32] = [
+            0x2d, 0x3a, 0xde, 0xdf, 0xf1, 0x1b, 0x61, 0xf1, 0x4c, 0x88, 0x6e, 0x35, 0xaf, 0xa0,
+            0x36, 0x73, 0x6d, 0xcd, 0x87, 0xa7, 0x4d, 0x27, 0xb5, 0xc1, 0x51, 0x02, 0x25, 0xd0,
+            0xf5, 0x92, 0xe2, 0x13,
+        ];
+        assert_eq!(blake3_hash_256(&[0u8]), expected_one);
+        let v2048: std::vec::Vec<u8> = (0..2048usize).map(|i| (i % 251) as u8).collect();
+        let expected_2048: [u8; 32] = [
+            0xe7, 0x76, 0xb6, 0x02, 0x8c, 0x7c, 0xd2, 0x2a, 0x4d, 0x0b, 0xa1, 0x82, 0xa8, 0xbf,
+            0x62, 0x20, 0x5d, 0x2e, 0xf5, 0x76, 0x46, 0x7e, 0x83, 0x8e, 0xd6, 0xf2, 0x52, 0x9b,
+            0x85, 0xfb, 0xa2, 0x4a,
+        ];
+        assert_eq!(blake3_hash_256(&v2048), expected_2048);
+        assert_eq!(blake3_hash_256(&v2048), crate::blake3_hash_nostd(&v2048));
+
+        // Streaming chunked update matches one-shot exactly across arbitrary splits
+        let v3073: std::vec::Vec<u8> = (0..3073usize).map(|i| (i % 251) as u8).collect();
+        let oneshot = blake3_hash_256(&v3073);
+        let mut h = Blake3CoreHasher::new();
+        h.update(&v3073[..17]);
+        h.update(&v3073[17..1024]);
+        h.update(&v3073[1024..2049]);
+        h.update(&v3073[2049..]);
+        assert_eq!(h.finalize(), oneshot);
+        assert_eq!(oneshot, crate::blake3_hash_nostd(&v3073));
+
+        // 5. Domain framing & CV parent chaining & digest_eq
+        let df1 = blake3_hash_domain_framed(b"dom/v1", b"abc");
+        let df2 = blake3_hash_domain_framed(b"dom/v2", b"abc");
+        assert!(blake3_digest_eq(&df1, &df1));
+        assert!(!blake3_digest_eq(&df1, &df2));
+        assert_ne!(
+            blake3_hash_domain_pair(b"pair/v1", b"ab", b"c"),
+            blake3_hash_domain_pair(b"pair/v1", b"a", b"bc")
+        );
+        assert_ne!(
+            blake3_hash_domain_nul_payload(b"dom/v1", b"abc"),
+            df1
+        );
+        let pcv = blake3_parent_cv(BLAKE3_IV, BLAKE3_IV, BLAKE3_IV, 0);
+        assert_ne!(pcv, BLAKE3_IV);
+    }
+
+    #[test]
+    fn optb_stmt_core_binding_linked_companion_refusal_dag_acyclicity_and_axioms() {
+        use crate::optb_stmt_core::{
+            check_optb_dag_visit_step, classify_permitted_axiom,
+            compute_optb_base_decl_frame_digest, core_residual_assumption_bit,
+            parse_core_residual_assumption, validate_artifact_byte_binding,
+            validate_consumer_statement_binding, validate_dag_axiom_subset,
+            validate_optb_dag_acyclic, validate_option_b_theorem_shape,
+            validate_permitted_axiom_and_pin, validate_pinned_base_decl_digest,
+            validate_protected_namespace_membership, validate_residual_assumption_mask,
+            verify_optb_base_decl_frame_digest, CoreOptionBTheoremShape, CorePermittedAxiom,
+            CoreProgBindingMode, CoreResidualAssumption, CoreStatementBindingInput,
+            OptBDagVisitAction, OptBDagVisitState, OptBStmtCoreError, OPTB_MAX_DAG_DECL_DEPTH,
+        };
+
+        let base_in = CoreStatementBindingInput {
+            theorem_name_nonempty: true,
+            artifact_def_name_nonempty: true,
+            prog_def_name_nonempty: true,
+            entry_pre_def_name_nonempty: true,
+            nonvacuous_theorem_name_nonempty: true,
+            prog_binding_mode: CoreProgBindingMode::DirectExactDef,
+            companion_theorem_name_nonempty: false,
+            is_linked: false,
+            caller_def_name_nonempty: false,
+            caller_equals_artifact_def: false,
+            direct_callees_empty: true,
+            caller_ssa_matches: true,
+            linked_image_matches: true,
+            caller_code_matches_artifact: true,
+            composed_stack_bytes: 128,
+            max_stack_bytes: 256,
+            has_behavioral_spec: false,
+        };
+        let v = validate_consumer_statement_binding(&base_in).expect("valid direct unlinked");
+        assert!(!v.requires_caller_def);
+        assert!(!v.is_spec_verified);
+        assert!(!v.uses_companion_prog_eq);
+
+        // Linked graph MUST refuse CompanionProgEq fail-closed
+        let linked_companion = CoreStatementBindingInput {
+            prog_binding_mode: CoreProgBindingMode::CompanionProgEq,
+            companion_theorem_name_nonempty: true,
+            is_linked: true,
+            caller_def_name_nonempty: true,
+            ..base_in
+        };
+        assert_eq!(
+            validate_consumer_statement_binding(&linked_companion),
+            Err(OptBStmtCoreError::LinkedCompanionForbidden)
+        );
+        // Linked stack overflow / SSA mismatch / image substitution rejected
+        let linked_ok = CoreStatementBindingInput {
+            is_linked: true,
+            caller_def_name_nonempty: true,
+            has_behavioral_spec: true,
+            ..base_in
+        };
+        let vl = validate_consumer_statement_binding(&linked_ok).expect("valid linked spec");
+        assert!(vl.requires_caller_def && vl.is_spec_verified);
+        assert_eq!(
+            validate_consumer_statement_binding(&CoreStatementBindingInput {
+                composed_stack_bytes: 257,
+                ..linked_ok
+            }),
+            Err(OptBStmtCoreError::LinkedStackBudgetExceeded)
+        );
+        assert_eq!(
+            validate_consumer_statement_binding(&CoreStatementBindingInput {
+                caller_ssa_matches: false,
+                ..linked_ok
+            }),
+            Err(OptBStmtCoreError::LinkedContractMismatch)
+        );
+        assert_eq!(
+            validate_consumer_statement_binding(&CoreStatementBindingInput {
+                linked_image_matches: false,
+                ..linked_ok
+            }),
+            Err(OptBStmtCoreError::LinkedCalleeSubstitution)
+        );
+
+        // Quarantined RegAllocLinked & missing artifact byte binding
+        assert_eq!(
+            validate_option_b_theorem_shape(CoreOptionBTheoremShape::StoreWorldLinked),
+            Ok(())
+        );
+        assert_eq!(
+            validate_option_b_theorem_shape(CoreOptionBTheoremShape::RegAllocLinked),
+            Err(OptBStmtCoreError::RegAllocLinkedQuarantined)
+        );
+        assert_eq!(validate_artifact_byte_binding(true), Ok(()));
+        assert_eq!(
+            validate_artifact_byte_binding(false),
+            Err(OptBStmtCoreError::MissingArtifactByteDef)
+        );
+
+        // Permitted axiom subset & pin verification
+        assert_eq!(classify_permitted_axiom(b"propext"), Some(CorePermittedAxiom::Propext));
+        assert_eq!(
+            classify_permitted_axiom(b"Classical.choice"),
+            Some(CorePermittedAxiom::ClassicalChoice)
+        );
+        assert_eq!(classify_permitted_axiom(b"Quot.sound"), Some(CorePermittedAxiom::QuotSound));
+        assert_eq!(classify_permitted_axiom(b"sorryAx"), None);
+        assert_eq!(classify_permitted_axiom(b"Lean.ofReduceBool"), None);
+
+        let pin = [0x5au8; 32];
+        let mut bad_pin = pin;
+        bad_pin[31] ^= 1;
+        assert_eq!(
+            validate_permitted_axiom_and_pin(b"propext", true, &pin, &pin),
+            Ok(CorePermittedAxiom::Propext)
+        );
+        assert_eq!(
+            validate_permitted_axiom_and_pin(b"sorryAx", true, &pin, &pin),
+            Err(OptBStmtCoreError::ForbiddenAxiom)
+        );
+        assert_eq!(
+            validate_permitted_axiom_and_pin(b"propext", false, &pin, &pin),
+            Err(OptBStmtCoreError::MissingAxiomPin)
+        );
+        assert_eq!(
+            validate_permitted_axiom_and_pin(b"propext", true, &bad_pin, &pin),
+            Err(OptBStmtCoreError::PinnedDigestMismatch)
+        );
+        assert_eq!(validate_dag_axiom_subset(&[true, true], &[true, true]), Ok(2));
+        assert_eq!(
+            validate_dag_axiom_subset(&[true, false], &[true, true]),
+            Err(OptBStmtCoreError::ForbiddenAxiom)
+        );
+
+        // Pinned prelude digest & protected namespace checks
+        assert_eq!(validate_pinned_base_decl_digest(true, true, &pin, &pin), Ok(true));
+        assert_eq!(validate_pinned_base_decl_digest(false, false, &pin, &pin), Ok(false));
+        assert_eq!(
+            validate_pinned_base_decl_digest(true, false, &pin, &pin),
+            Err(OptBStmtCoreError::MissingRequiredBaseDecl)
+        );
+        assert_eq!(
+            validate_pinned_base_decl_digest(true, true, &bad_pin, &pin),
+            Err(OptBStmtCoreError::PinnedDigestMismatch)
+        );
+        assert_eq!(validate_protected_namespace_membership(true, true), Ok(()));
+        assert_eq!(
+            validate_protected_namespace_membership(true, false),
+            Err(OptBStmtCoreError::UnpinnedProtectedNamespaceDecl)
+        );
+        let fd = compute_optb_base_decl_frame_digest(b"axiom", b"propext", &pin);
+        assert_eq!(verify_optb_base_decl_frame_digest(b"axiom", b"propext", &pin, &fd), Ok(()));
+        assert_eq!(
+            verify_optb_base_decl_frame_digest(b"axiom", b"propext", &bad_pin, &fd),
+            Err(OptBStmtCoreError::PinnedDigestMismatch)
+        );
+
+        // Transitive DAG closure acyclicity & DFS visit guards
+        assert_eq!(
+            check_optb_dag_visit_step(OptBDagVisitState::Unvisited, 0, OPTB_MAX_DAG_DECL_DEPTH),
+            Ok(OptBDagVisitAction::EnterAndRecurse)
+        );
+        assert_eq!(
+            check_optb_dag_visit_step(OptBDagVisitState::Done, 0, OPTB_MAX_DAG_DECL_DEPTH),
+            Ok(OptBDagVisitAction::UseMemoized)
+        );
+        assert_eq!(
+            check_optb_dag_visit_step(OptBDagVisitState::Visiting, 0, OPTB_MAX_DAG_DECL_DEPTH),
+            Err(OptBStmtCoreError::DagCycleDetected)
+        );
+        assert_eq!(
+            check_optb_dag_visit_step(
+                OptBDagVisitState::Unvisited,
+                OPTB_MAX_DAG_DECL_DEPTH,
+                OPTB_MAX_DAG_DECL_DEPTH
+            ),
+            Err(OptBStmtCoreError::DagDepthExceeded)
+        );
+        let mut ranks = [0usize; 4];
+        assert_eq!(validate_optb_dag_acyclic(4, &[0, 0, 1, 2], &[1, 2, 3, 3], &mut ranks), Ok(()));
+        assert_eq!(
+            validate_optb_dag_acyclic(3, &[0, 1, 2], &[1, 2, 0], &mut ranks),
+            Err(OptBStmtCoreError::DagCycleDetected)
+        );
+        assert_eq!(
+            validate_optb_dag_acyclic(2, &[1], &[1], &mut ranks),
+            Err(OptBStmtCoreError::DagCycleDetected)
+        );
+
+        // Closed residual assumption parser & bitmask
+        assert_eq!(
+            parse_core_residual_assumption(b"physical_cpu_silicon"),
+            Some(CoreResidualAssumption::PhysicalCpuSilicon)
+        );
+        assert_eq!(parse_core_residual_assumption(b"trust_me_bro"), None);
+        let mask = core_residual_assumption_bit(CoreResidualAssumption::PhysicalCpuSilicon)
+            | core_residual_assumption_bit(CoreResidualAssumption::PinnedExternalVerifierBinaries);
+        assert_eq!(validate_residual_assumption_mask(mask), Ok(mask));
+        assert_eq!(
+            validate_residual_assumption_mask(0),
+            Err(OptBStmtCoreError::ResidualAssumptionsEmpty)
+        );
+        assert_eq!(
+            validate_residual_assumption_mask(0x81),
+            Err(OptBStmtCoreError::ResidualAssumptionUnknown)
         );
     }
 }

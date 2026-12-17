@@ -295,15 +295,15 @@
     "permitted_axioms": [
       {
         "axiom": "propext",
-        "merkle_pin_blake3": "058ed42bc1c2439945697caed0a1d80585771f64ffaf84e93b7e971ff334f97a"
+        "merkle_pin_blake3": "77115c3787d8c188655c50822fc428375203c68a7994b0518b4647d1bda5c3b9"
       },
       {
         "axiom": "Classical.choice",
-        "merkle_pin_blake3": "33f85606a192824cba6fbde975f0d53a9f4641e51331fe90d80fb2fd37b65b52"
+        "merkle_pin_blake3": "f80d0ef30cc631cfc657a812c49d073954afbe264276404b6cba35279cecc59e"
       },
       {
         "axiom": "Quot.sound",
-        "merkle_pin_blake3": "a61d69833baf16308cb4655d5ee1ab263ffe73bd63f850f5f329e7b940ddd651"
+        "merkle_pin_blake3": "336782249e69f94a59b8ce5b0764cf5586d2bad7d9e178c273aa0836f04c003c"
       }
     ]
   }

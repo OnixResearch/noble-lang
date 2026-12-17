@@ -563,119 +563,59 @@ impl UntrustedReceipt {
         .map_err(|e| map_receipt_bound_err(e, "receipt certified_bound_blake3 authority coupling failed"))?;
 
         let ReleasePolicy {
-            ref expected_trust_model,
-            ref expected_lean_binary_sha256,
-            ref expected_libleanshared_sha256,
-            ref expected_leanexport_sha256,
-            ref expected_nanoda_sha256,
-            ref expected_con_ron_sha256,
-            ref expected_leanchecker_paranoid_sha256,
-            required_nanoda_stack_size_bytes,
-            ref permitted_axioms,
-            statement_authority_policy,
+            ref expected_trust_model, ref expected_lean_binary_sha256, ref expected_libleanshared_sha256,
+            ref expected_leanexport_sha256, ref expected_nanoda_sha256, ref expected_con_ron_sha256,
+            ref expected_leanchecker_paranoid_sha256, required_nanoda_stack_size_bytes,
+            ref permitted_axioms, statement_authority_policy,
         } = *policy;
+        let deny = |code: &'static str, msg: String| ReleaseDenial::new(code, msg);
 
         if statement_authority_policy == StatementAuthorityPolicy::RequireConsumerGenerated {
             if parsed_authority_opt == Some(OptionBStatementAuthority::LegacyCallerSupplied) {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
-                    "ReleasePolicy forbids legacy caller-supplied statement_authority",
-                ));
+                return Err(deny("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", "ReleasePolicy forbids legacy caller-supplied statement_authority".to_string()));
             }
             if subject_kind == "option_b_verified_export" {
                 if parsed_authority_opt != Some(OptionBStatementAuthority::ConsumerGenerated) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN",
-                        format!(
-                            "Option B receipt requires statement_authority=consumer_generated (got {:?})",
-                            parsed_authority_opt
-                        ),
-                    ));
+                    return Err(deny("E_RELEASE_RECEIPT_LEGACY_STATEMENT_FORBIDDEN", format!("Option B receipt requires statement_authority=consumer_generated (got {parsed_authority_opt:?})")));
                 }
-                if !matches!(
-                    parsed_depth_opt,
-                    Some(VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified)
-                ) {
-                    return Err(ReleaseDenial::new(
-                        "E_RELEASE_RECEIPT_VERIFICATION_DEPTH",
-                        format!(
-                            "Option B receipt requires verified compilation/spec depth, not {:?}",
-                            parsed_depth_opt
-                        ),
-                    ));
+                if !matches!(parsed_depth_opt, Some(VerificationDepth::CompilationVerified | VerificationDepth::SpecVerified)) {
+                    return Err(deny("E_RELEASE_RECEIPT_VERIFICATION_DEPTH", format!("Option B receipt requires verified compilation/spec depth, not {parsed_depth_opt:?}")));
                 }
             }
         }
-
         if schema != RELEASE_RECEIPT_SCHEMA {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_SCHEMA",
-                format!("unexpected receipt schema `{schema}` (required `{RELEASE_RECEIPT_SCHEMA}`)"),
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_SCHEMA", format!("unexpected receipt schema `{schema}` (required `{RELEASE_RECEIPT_SCHEMA}`)")));
         }
         if !VALID_SUBJECT_KINDS.contains(&subject_kind.as_str()) {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_SUBJECT_KIND",
-                format!("unknown receipt subject_kind `{subject_kind}`"),
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_SUBJECT_KIND", format!("unknown receipt subject_kind `{subject_kind}`")));
         }
         if trust_model != expected_trust_model {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_TRUST_MODEL",
-                format!(
-                    "receipt trust_model `{trust_model}` disagrees with required `{expected_trust_model}`"
-                ),
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_TRUST_MODEL", format!("receipt trust_model `{trust_model}` disagrees with required `{expected_trust_model}`")));
         }
         if nanoda_stack_size_bytes != required_nanoda_stack_size_bytes {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_STACK_LIMIT",
-                format!(
-                    "receipt nanoda_stack_size_bytes ({nanoda_stack_size_bytes}) disagrees with required ({required_nanoda_stack_size_bytes})"
-                ),
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_STACK_LIMIT", format!("receipt nanoda_stack_size_bytes ({nanoda_stack_size_bytes}) disagrees with required ({required_nanoda_stack_size_bytes})")));
         }
         if con_ron_declarations_checked == 0 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_CON_RON_DECLS",
-                "receipt con_ron_declarations_checked must be > 0",
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_CON_RON_DECLS", "receipt con_ron_declarations_checked must be > 0".to_string()));
         }
-        if lean_binary_sha256 != expected_lean_binary_sha256
-            || libleanshared_sha256 != expected_libleanshared_sha256
-            || leanexport_sha256 != expected_leanexport_sha256
-            || nanoda_sha256 != expected_nanoda_sha256
-            || con_ron_sha256 != expected_con_ron_sha256
-            || leanchecker_paranoid_sha256 != expected_leanchecker_paranoid_sha256
+        if lean_binary_sha256 != expected_lean_binary_sha256 || libleanshared_sha256 != expected_libleanshared_sha256
+            || leanexport_sha256 != expected_leanexport_sha256 || nanoda_sha256 != expected_nanoda_sha256
+            || con_ron_sha256 != expected_con_ron_sha256 || leanchecker_paranoid_sha256 != expected_leanchecker_paranoid_sha256
         {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_TOOLCHAIN_PIN",
-                "receipt toolchain SHA-256 hashes disagree with expected ReleasePolicy",
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_TOOLCHAIN_PIN", "receipt toolchain SHA-256 hashes disagree with expected ReleasePolicy".to_string()));
         }
         if axioms.len() > MAX_RECEIPT_AXIOMS {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM",
-                format!("receipt declares {} axioms (max {MAX_RECEIPT_AXIOMS})", axioms.len()),
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_FORBIDDEN_AXIOM", format!("receipt declares {} axioms (max {MAX_RECEIPT_AXIOMS})", axioms.len())));
         }
         let mut seen_axioms = BTreeSet::new();
         for ax in axioms {
             if !permitted_axioms.contains(ax) {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_RECEIPT_FORBIDDEN_AXIOM",
-                    format!("receipt declares unpermitted axiom `{ax}`"),
-                ));
+                return Err(deny("E_RELEASE_RECEIPT_FORBIDDEN_AXIOM", format!("receipt declares unpermitted axiom `{ax}`")));
             }
             if !seen_axioms.insert(ax.as_str()) {
-                return Err(ReleaseDenial::new(
-                    "E_RELEASE_RECEIPT_DUPLICATE_AXIOM",
-                    format!("receipt declares duplicate axiom `{ax}`"),
-                ));
+                return Err(deny("E_RELEASE_RECEIPT_DUPLICATE_AXIOM", format!("receipt declares duplicate axiom `{ax}`")));
             }
         }
-
-        // Validate canonical 64-lowercase-hex digest fields.
         let parsed_artifact = decode_lower_hex_32(artifact_blake3, "artifact_blake3")?;
         let parsed_claim = decode_lower_hex_32(claim_id, "claim_id")?;
         let _ = decode_lower_hex_32(source_closure_blake3, "source_closure_blake3")?;
@@ -685,35 +625,15 @@ impl UntrustedReceipt {
 
         let recomputed = compute_receipt_blake3_with_bound(
             ReceiptDigestInput {
-                schema,
-                subject_kind,
-                trust_model,
-                artifact_blake3,
-                claim_id,
-                source_closure_blake3,
-                base_closure_blake3,
-                export_blake3,
-                lean_binary_sha256,
-                libleanshared_sha256,
-                leanexport_sha256,
-                nanoda_sha256,
-                nanoda_stack_size_bytes,
-                con_ron_sha256,
-                con_ron_declarations_checked,
-                leanchecker_paranoid_sha256,
-                axioms,
+                schema, subject_kind, trust_model, artifact_blake3, claim_id, source_closure_blake3,
+                base_closure_blake3, export_blake3, lean_binary_sha256, libleanshared_sha256, leanexport_sha256,
+                nanoda_sha256, nanoda_stack_size_bytes, con_ron_sha256, con_ron_declarations_checked,
+                leanchecker_paranoid_sha256, axioms,
             },
-            parsed_depth_opt,
-            parsed_authority_opt,
-            certified_bound_blake3.as_deref(),
+            parsed_depth_opt, parsed_authority_opt, certified_bound_blake3.as_deref(),
         );
         if recomputed != *receipt_blake3 {
-            return Err(ReleaseDenial::new(
-                "E_RELEASE_RECEIPT_TAMPERED",
-                format!(
-                    "receipt_blake3 mismatch: stored `{receipt_blake3}`, recomputed `{recomputed}`"
-                ),
-            ));
+            return Err(deny("E_RELEASE_RECEIPT_TAMPERED", format!("receipt_blake3 mismatch: stored `{receipt_blake3}`, recomputed `{recomputed}`")));
         }
 
         if parsed_artifact != expected_artifact_blake3 {

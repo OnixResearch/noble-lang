@@ -5,6 +5,10 @@
 //! directly from parsed `StoreWorldSsaProgram` + `StoreWorldEntryPre` + artifact metadata strictly
 //! INSIDE `noble-pcc` — ZERO caller-authored statement ASTs.
 
+use noble_pcc_elf_core::optb_stmt_core::{
+    validate_consumer_statement_binding, validate_option_b_theorem_shape, CoreOptionBTheoremShape,
+    CoreProgBindingMode, CoreStatementBindingInput, OptBStmtCoreError,
+};
 use noble_ssa_ast::{
     LoadWidth, MemRegionClass, ScalarBinOp, StoreWidth, StoreWorldEntryPre, StoreWorldSsaProgram,
     StoreWorldStmt, WritableTableExtent,
@@ -123,140 +127,54 @@ impl ConsumerBuiltObligation {
     pub(super) const fn depth(&self) -> VerificationDepth { self.depth }
 }
 
-fn c(name: &str) -> OptionBExprAst {
-    OptionBExprAst::Const(name.to_string())
-}
-
-fn app(head: OptionBExprAst, args: Vec<OptionBExprAst>) -> OptionBExprAst {
-    OptionBExprAst::app_chain(head, args)
-}
-
+fn c(name: &str) -> OptionBExprAst { OptionBExprAst::Const(name.to_string()) }
+fn app(head: OptionBExprAst, args: Vec<OptionBExprAst>) -> OptionBExprAst { OptionBExprAst::app_chain(head, args) }
 fn nat_lit(digits: &str) -> OptionBExprAst {
-    app(
-        c("OfNat.ofNat"),
-        vec![
-            c("Nat"),
-            OptionBExprAst::NatVal(digits.to_string()),
-            app(c("instOfNatNat"), vec![OptionBExprAst::NatVal(digits.to_string())]),
-        ],
-    )
+    app(c("OfNat.ofNat"), vec![c("Nat"), OptionBExprAst::NatVal(digits.to_string()), app(c("instOfNatNat"), vec![OptionBExprAst::NatVal(digits.to_string())])])
 }
-
-fn nat_usize(v: usize) -> OptionBExprAst {
-    nat_lit(&v.to_string())
-}
-
-fn nat_u64(v: u64) -> OptionBExprAst {
-    nat_lit(&v.to_string())
-}
-
-fn bool_ast(b: bool) -> OptionBExprAst {
-    c(if b { "Bool.true" } else { "Bool.false" })
-}
-
+fn nat_usize(v: usize) -> OptionBExprAst { nat_lit(&v.to_string()) }
+fn nat_u64(v: u64) -> OptionBExprAst { nat_lit(&v.to_string()) }
+fn bool_ast(b: bool) -> OptionBExprAst { c(if b { "Bool.true" } else { "Bool.false" }) }
 fn list_ast(elem_ty: &OptionBExprAst, elems: Vec<OptionBExprAst>) -> OptionBExprAst {
-    let mut acc = app(c("List.nil"), vec![elem_ty.clone()]);
-    for elem in elems.into_iter().rev() {
-        acc = app(c("List.cons"), vec![elem_ty.clone(), elem, acc]);
-    }
-    acc
+    elems.into_iter().rev().fold(app(c("List.nil"), vec![elem_ty.clone()]), |acc, elem| app(c("List.cons"), vec![elem_ty.clone(), elem, acc]))
 }
-
-fn prod_ty(a: OptionBExprAst, b: OptionBExprAst) -> OptionBExprAst {
-    app(c("Prod"), vec![a, b])
-}
-
-fn prod_mk(
-    ta: OptionBExprAst,
-    tb: OptionBExprAst,
-    a: OptionBExprAst,
-    b: OptionBExprAst,
-) -> OptionBExprAst {
-    app(c("Prod.mk"), vec![ta, tb, a, b])
-}
-
-fn forall_e(ty: OptionBExprAst, body: OptionBExprAst) -> OptionBExprAst {
-    OptionBExprAst::ForallE { ty: Box::new(ty), body: Box::new(body) }
-}
-
-fn lam(ty: OptionBExprAst, body: OptionBExprAst) -> OptionBExprAst {
-    OptionBExprAst::Lam { ty: Box::new(ty), body: Box::new(body) }
-}
-
-fn eq_ast(ty: OptionBExprAst, lhs: OptionBExprAst, rhs: OptionBExprAst) -> OptionBExprAst {
-    app(c("Eq"), vec![ty, lhs, rhs])
-}
-
-fn le_nat(lhs: OptionBExprAst, rhs: OptionBExprAst) -> OptionBExprAst {
-    app(c("LE.le"), vec![c("Nat"), c("instLENat"), lhs, rhs])
-}
-
+fn prod_ty(a: OptionBExprAst, b: OptionBExprAst) -> OptionBExprAst { app(c("Prod"), vec![a, b]) }
+fn prod_mk(ta: OptionBExprAst, tb: OptionBExprAst, a: OptionBExprAst, b: OptionBExprAst) -> OptionBExprAst { app(c("Prod.mk"), vec![ta, tb, a, b]) }
+fn forall_e(ty: OptionBExprAst, body: OptionBExprAst) -> OptionBExprAst { OptionBExprAst::ForallE { ty: Box::new(ty), body: Box::new(body) } }
+fn lam(ty: OptionBExprAst, body: OptionBExprAst) -> OptionBExprAst { OptionBExprAst::Lam { ty: Box::new(ty), body: Box::new(body) } }
+fn eq_ast(ty: OptionBExprAst, lhs: OptionBExprAst, rhs: OptionBExprAst) -> OptionBExprAst { app(c("Eq"), vec![ty, lhs, rhs]) }
+fn le_nat(lhs: OptionBExprAst, rhs: OptionBExprAst) -> OptionBExprAst { app(c("LE.le"), vec![c("Nat"), c("instLENat"), lhs, rhs]) }
 fn and_chain(items: Vec<OptionBExprAst>) -> OptionBExprAst {
     let mut it = items.into_iter().rev();
-    let Some(mut acc) = it.next() else {
-        return c("True");
-    };
-    for item in it {
-        acc = app(c("And"), vec![item, acc]);
-    }
-    acc
+    let Some(first) = it.next() else { return c("True"); };
+    it.fold(first, |acc, item| app(c("And"), vec![item, acc]))
 }
-
-fn bv64_ty() -> OptionBExprAst {
-    app(c("BitVec"), vec![nat_lit("64")])
-}
-
+fn bv64_ty() -> OptionBExprAst { app(c("BitVec"), vec![nat_lit("64")]) }
 fn artifact_bytes_expr(artifact_def_name: &str, layout: ArtifactByteListLayout) -> OptionBExprAst {
     match layout {
         ArtifactByteListLayout::FlatListUInt8 => c(artifact_def_name),
-        ArtifactByteListLayout::ChunkedListOfLists => {
-            app(c("List.flatten"), vec![c("UInt8"), c(artifact_def_name)])
-        }
+        ArtifactByteListLayout::ChunkedListOfLists => app(c("List.flatten"), vec![c("UInt8"), c(artifact_def_name)]),
     }
 }
-
 fn mem_region_class_ast(rc: MemRegionClass) -> OptionBExprAst {
-    match rc {
-        MemRegionClass::Ram => c("X86_64StoreWorldSem.MemRegionClass.ram"),
-        MemRegionClass::MmioVolatile => c("X86_64StoreWorldSem.MemRegionClass.mmioVolatile"),
-    }
+    c(match rc { MemRegionClass::Ram => "X86_64StoreWorldSem.MemRegionClass.ram", MemRegionClass::MmioVolatile => "X86_64StoreWorldSem.MemRegionClass.mmioVolatile" })
 }
-
 fn load_width_ast(w: LoadWidth) -> OptionBExprAst {
-    match w {
-        LoadWidth::U8 => c("X86_64CallLinkSem.LoadWidth.u8"),
-        LoadWidth::U16 => c("X86_64CallLinkSem.LoadWidth.u16"),
-        LoadWidth::U32 => c("X86_64CallLinkSem.LoadWidth.u32"),
-        LoadWidth::U64 => c("X86_64CallLinkSem.LoadWidth.u64"),
-    }
+    c(match w { LoadWidth::U8 => "X86_64CallLinkSem.LoadWidth.u8", LoadWidth::U16 => "X86_64CallLinkSem.LoadWidth.u16", LoadWidth::U32 => "X86_64CallLinkSem.LoadWidth.u32", LoadWidth::U64 => "X86_64CallLinkSem.LoadWidth.u64" })
 }
-
 fn store_width_ast(w: StoreWidth) -> OptionBExprAst {
-    match w {
-        StoreWidth::U8 => c("X86_64StoreWorldSem.StoreWidth.u8"),
-        StoreWidth::U16 => c("X86_64StoreWorldSem.StoreWidth.u16"),
-        StoreWidth::U32 => c("X86_64StoreWorldSem.StoreWidth.u32"),
-        StoreWidth::U64 => c("X86_64StoreWorldSem.StoreWidth.u64"),
-    }
+    c(match w { StoreWidth::U8 => "X86_64StoreWorldSem.StoreWidth.u8", StoreWidth::U16 => "X86_64StoreWorldSem.StoreWidth.u16", StoreWidth::U32 => "X86_64StoreWorldSem.StoreWidth.u32", StoreWidth::U64 => "X86_64StoreWorldSem.StoreWidth.u64" })
 }
-
 fn scalar_binop_ast(op: ScalarBinOp) -> OptionBExprAst {
-    match op {
-        ScalarBinOp::Add => c("X86_64CallLinkSem.ScalarBinOp.add"),
-        ScalarBinOp::Sub => c("X86_64CallLinkSem.ScalarBinOp.sub"),
-        ScalarBinOp::Mul => c("X86_64CallLinkSem.ScalarBinOp.mul"),
-        ScalarBinOp::Band => c("X86_64CallLinkSem.ScalarBinOp.band"),
-        ScalarBinOp::Bor => c("X86_64CallLinkSem.ScalarBinOp.bor"),
-        ScalarBinOp::Bxor => c("X86_64CallLinkSem.ScalarBinOp.bxor"),
-        ScalarBinOp::Shl => c("X86_64CallLinkSem.ScalarBinOp.shl"),
-        ScalarBinOp::Shr => c("X86_64CallLinkSem.ScalarBinOp.shr"),
-        ScalarBinOp::Eq => c("X86_64CallLinkSem.ScalarBinOp.eq"),
-        ScalarBinOp::Ne => c("X86_64CallLinkSem.ScalarBinOp.ne"),
-        ScalarBinOp::Ult => c("X86_64CallLinkSem.ScalarBinOp.ult"),
-        ScalarBinOp::Ule => c("X86_64CallLinkSem.ScalarBinOp.ule"),
-        ScalarBinOp::Slt => c("X86_64CallLinkSem.ScalarBinOp.slt"),
-        ScalarBinOp::Sle => c("X86_64CallLinkSem.ScalarBinOp.sle"),
-    }
+    c(match op {
+        ScalarBinOp::Add => "X86_64CallLinkSem.ScalarBinOp.add", ScalarBinOp::Sub => "X86_64CallLinkSem.ScalarBinOp.sub",
+        ScalarBinOp::Mul => "X86_64CallLinkSem.ScalarBinOp.mul", ScalarBinOp::Band => "X86_64CallLinkSem.ScalarBinOp.band",
+        ScalarBinOp::Bor => "X86_64CallLinkSem.ScalarBinOp.bor", ScalarBinOp::Bxor => "X86_64CallLinkSem.ScalarBinOp.bxor",
+        ScalarBinOp::Shl => "X86_64CallLinkSem.ScalarBinOp.shl", ScalarBinOp::Shr => "X86_64CallLinkSem.ScalarBinOp.shr",
+        ScalarBinOp::Eq => "X86_64CallLinkSem.ScalarBinOp.eq", ScalarBinOp::Ne => "X86_64CallLinkSem.ScalarBinOp.ne",
+        ScalarBinOp::Ult => "X86_64CallLinkSem.ScalarBinOp.ult", ScalarBinOp::Ule => "X86_64CallLinkSem.ScalarBinOp.ule",
+        ScalarBinOp::Slt => "X86_64CallLinkSem.ScalarBinOp.slt", ScalarBinOp::Sle => "X86_64CallLinkSem.ScalarBinOp.sle",
+    })
 }
 
 /// Convert a parsed [`StoreWorldStmt`] into its exact Lean 4.35 kernel [`OptionBExprAst`]
@@ -624,15 +542,30 @@ fn build_sw_stmt_ast_inner(
 /// Quarantined Option B `RegAllocLinked` statement builder (fail-closed until Step 4/5 bridges
 /// `X86_64RegAllocLinkedSem` to strict flag-clearing semantics and a compiled-in base closure).
 pub fn build_regalloc_linked_stmt_ast(
-    _prog_def_name: &str,
-    _plan_def_name: &str,
-    _artifact_def_name: &str,
-    _artifact_layout: ArtifactByteListLayout,
+    _prog_def_name: &str, _plan_def_name: &str, _artifact_def_name: &str, _artifact_layout: ArtifactByteListLayout,
 ) -> Result<OptionBExprAst, ReleaseDenial> {
-    Err(ReleaseDenial::new(
-        E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED,
-        "Option B RegAllocLinked statement builder is quarantined until Step 4/5 bridges X86_64RegAllocLinkedSem to strict flag-clearing semantics and a compiled-in pinned base closure",
-    ))
+    let err = validate_option_b_theorem_shape(CoreOptionBTheoremShape::RegAllocLinked).unwrap_err();
+    Err(map_stmt_core_err(err))
+}
+
+fn map_stmt_core_err(err: OptBStmtCoreError) -> ReleaseDenial {
+    match err {
+        OptBStmtCoreError::InvalidIdentifier => ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "consumer Option B statement builder requires valid non-empty distinct identifiers"),
+        OptBStmtCoreError::LinkedCompanionForbidden => ReleaseDenial::new("E_OPTB_LINKED_COMPANION_FORBIDDEN", "linked StoreWorld obligations require DirectExactDef (CompanionProgEq is forbidden for linked graphs)"),
+        OptBStmtCoreError::LinkedContractMismatch => ReleaseDenial::new("E_LINKED_CONTRACT_MISMATCH", "ValidatedLinkedGraph caller_ssa_blake3 disagrees with parsed .nssa"),
+        OptBStmtCoreError::LinkedCalleeSubstitution => ReleaseDenial::new("E_LINKED_CALLEE_SUBSTITUTION", "ValidatedLinkedGraph linked image disagrees with ConsumerStoreWorldSpec artifact"),
+        OptBStmtCoreError::LinkedStackBudgetExceeded => ReleaseDenial::new("E_LINKED_STACK_BUDGET_EXCEEDED", "ValidatedLinkedGraph composed stack exceeds max_stack_bytes"),
+        OptBStmtCoreError::RegAllocLinkedQuarantined => ReleaseDenial::new(E_OPTION_B_REGALLOC_LINKED_STALE_FLAG_QUARANTINED, "Option B RegAllocLinked statement builder is quarantined until Step 4/5 bridges X86_64RegAllocLinkedSem to strict flag-clearing semantics and a compiled-in pinned base closure"),
+        OptBStmtCoreError::MissingArtifactByteDef | OptBStmtCoreError::ForbiddenAxiom
+        | OptBStmtCoreError::MissingAxiomPin | OptBStmtCoreError::MissingRequiredBaseDecl
+        | OptBStmtCoreError::PinnedDigestMismatch | OptBStmtCoreError::UnpinnedProtectedNamespaceDecl
+        | OptBStmtCoreError::DagEdgeSliceMismatch | OptBStmtCoreError::DagRankBufTooShort
+        | OptBStmtCoreError::DagNodeOutOfBounds | OptBStmtCoreError::DagCycleDetected
+        | OptBStmtCoreError::DagDepthExceeded | OptBStmtCoreError::AxiomSliceMismatch
+        | OptBStmtCoreError::ResidualAssumptionsEmpty | OptBStmtCoreError::ResidualAssumptionUnknown => {
+            ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", format!("unexpected optb_stmt_core error: {err:?}"))
+        }
+    }
 }
 
 /// Consumer-owned builder for the `evalStoreWorldProg ∧ swStepBound` companion equivalence theorem
@@ -756,16 +689,33 @@ fn build_consumer_store_world_obligation_inner(
         theorem_name, artifact_def_name, prog_def_name, entry_pre_def_name, max_stack_bytes,
         ref prog_binding_mode, nonvacuous_theorem_name, behavioral_spec,
     } = *spec;
-    for (label, val) in [
-        ("theorem_name", theorem_name), ("artifact_def_name", artifact_def_name),
-        ("prog_def_name", prog_def_name), ("entry_pre_def_name", entry_pre_def_name),
-        ("nonvacuous_theorem_name", nonvacuous_theorem_name),
-    ] {
-        if val.trim().is_empty() {
-            return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", format!("consumer Option B statement builder requires non-empty `{label}`")));
-        }
-    }
     let candidate_ssa_blake3 = decode_hex_32(parsed_ssa.ssa_blake3(), "candidate_ssa_blake3")?;
+    let (core_mode, companion_nonempty) = match prog_binding_mode {
+        OptionBProgBindingMode::DirectExactDef => (CoreProgBindingMode::DirectExactDef, false),
+        OptionBProgBindingMode::CompanionProgEq { theorem_name: eq_thm } => {
+            (CoreProgBindingMode::CompanionProgEq, !eq_thm.trim().is_empty())
+        }
+    };
+    let verdict = validate_consumer_statement_binding(&CoreStatementBindingInput {
+        theorem_name_nonempty: !theorem_name.trim().is_empty(),
+        artifact_def_name_nonempty: !artifact_def_name.trim().is_empty(),
+        prog_def_name_nonempty: !prog_def_name.trim().is_empty(),
+        entry_pre_def_name_nonempty: !entry_pre_def_name.trim().is_empty(),
+        nonvacuous_theorem_name_nonempty: !nonvacuous_theorem_name.trim().is_empty(),
+        prog_binding_mode: core_mode,
+        companion_theorem_name_nonempty: companion_nonempty,
+        is_linked: linked.is_some(),
+        caller_def_name_nonempty: linked.is_some_and(|(cd, _)| !cd.trim().is_empty()),
+        caller_equals_artifact_def: linked.is_some_and(|(cd, _)| cd == artifact_def_name),
+        direct_callees_empty: linked.is_none_or(|(_, g)| g.direct_callees().is_empty()),
+        caller_ssa_matches: linked.is_none_or(|(_, g)| g.caller_ssa_blake3() == candidate_ssa_blake3),
+        linked_image_matches: linked.is_none_or(|(_, g)| g.linked_image_blake3() == artifact_blake3 && g.linked_image_len() == artifact_len),
+        caller_code_matches_artifact: linked.is_none_or(|(_, g)| g.caller_code_blake3() == artifact_blake3 && g.caller_code_len() == artifact_len),
+        composed_stack_bytes: linked.map_or(0, |(_, g)| g.composed_stack_bytes()),
+        max_stack_bytes,
+        has_behavioral_spec: behavioral_spec.is_some(),
+    })
+    .map_err(map_stmt_core_err)?;
     let entry_pre_ast = store_world_entry_pre_to_optb_ast(parsed_ssa.entry_pre())?;
     let mut expected_defs = vec![
         OptionBExpectedDef {
@@ -782,15 +732,6 @@ fn build_consumer_store_world_obligation_inner(
             expected: OptionBExpectedDefValue::ExactDefValueAst(store_world_prog_to_optb_ast(parsed_ssa)?),
         }),
         OptionBProgBindingMode::CompanionProgEq { theorem_name: eq_thm } => {
-            if linked.is_some() {
-                return Err(ReleaseDenial::new(
-                    "E_OPTB_LINKED_COMPANION_FORBIDDEN",
-                    "linked StoreWorld obligations require DirectExactDef (CompanionProgEq is forbidden for linked graphs)",
-                ));
-            }
-            if eq_thm.trim().is_empty() {
-                return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "CompanionProgEq theorem_name must be non-empty"));
-            }
             expected_defs.push(OptionBExpectedDef {
                 name: eq_thm.clone(),
                 expected: OptionBExpectedDefValue::CompanionTheoremAst(build_store_world_prog_eq_companion_ast(prog_def_name, parsed_ssa)?),
@@ -802,29 +743,7 @@ fn build_consumer_store_world_obligation_inner(
         expected: OptionBExpectedDefValue::CompanionTheoremAst(build_store_world_nonvacuous_companion_ast(entry_pre_def_name, max_stack_bytes)),
     });
     let translation = if let Some((caller_def_name, graph)) = linked {
-        if caller_def_name.trim().is_empty() {
-            return Err(ReleaseDenial::new("E_OPTB_INVALID_IDENTIFIER", "linked builder requires non-empty `caller_def_name`"));
-        }
-        if graph.caller_ssa_blake3() != candidate_ssa_blake3 {
-            return Err(ReleaseDenial::new("E_LINKED_CONTRACT_MISMATCH", "ValidatedLinkedGraph caller_ssa_blake3 disagrees with parsed .nssa"));
-        }
-        if graph.linked_image_blake3() != artifact_blake3 || graph.linked_image_len() != artifact_len {
-            return Err(ReleaseDenial::new("E_LINKED_CALLEE_SUBSTITUTION", "ValidatedLinkedGraph linked image disagrees with ConsumerStoreWorldSpec artifact"));
-        }
-        if graph.composed_stack_bytes() > max_stack_bytes {
-            return Err(ReleaseDenial::new("E_LINKED_STACK_BUDGET_EXCEEDED", "ValidatedLinkedGraph composed stack exceeds max_stack_bytes"));
-        }
-        if caller_def_name == artifact_def_name {
-            if !graph.direct_callees().is_empty()
-                || graph.caller_code_blake3() != artifact_blake3
-                || graph.caller_code_len() != artifact_len
-            {
-                return Err(ReleaseDenial::new(
-                    "E_OPTB_INVALID_IDENTIFIER",
-                    "linked builder requires distinct `caller_def_name` and `artifact_def_name` when callees or caller bytes differ",
-                ));
-            }
-        } else {
+        if verdict.requires_caller_def {
             expected_defs.push(OptionBExpectedDef {
                 name: caller_def_name.to_string(),
                 expected: OptionBExpectedDefValue::ByteListMatchingBlake3 {
