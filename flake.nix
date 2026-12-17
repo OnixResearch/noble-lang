@@ -2687,6 +2687,294 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-lean-export-cic = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-lean-export-cic";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of LeanExportCicSpec (CIC universe/defeq/inductive positivity & fuel-bounded checker soundness)";
+        receiptName = "lean-tk-lean-export-cic.log";
+        passBanner = "TRIPLE_KERNEL_LEAN_EXPORT_CIC_PASS";
+        modules = [
+          {
+            name = "LeanExportCicSpec";
+            minDecls = 40;
+            theorems = [
+              "Noble.LeanExportCicSpec.normLevel_sound"
+              "Noble.LeanExportCicSpec.levelLeq_sound"
+              "Noble.LeanExportCicSpec.levelEq_sound"
+              "Noble.LeanExportCicSpec.isStrictPropLevel_sound"
+              "Noble.LeanExportCicSpec.refutation_param_sort_not_prop"
+              "Noble.LeanExportCicSpec.refutation_non_mutual_negative_occurrence"
+              "Noble.LeanExportCicSpec.refutation_mutual_scc_negative_occurrence"
+              "Noble.LeanExportCicSpec.refutation_unpinned_nested_inductive_rejected"
+              "Noble.LeanExportCicSpec.refutation_empty_eq_ctors_rejected"
+              "Noble.LeanExportCicSpec.env_wf_implies_permitted_axioms"
+              "Noble.LeanExportCicSpec.delta_overlay_preserves_wf"
+              "Noble.LeanExportCicSpec.refutation_delta_shadowing_rejected"
+              "Noble.LeanExportCicSpec.checkDefEqFuel_sound"
+              "Noble.LeanExportCicSpec.inferTypeFuel_sound"
+              "Noble.LeanExportCicSpec.checkDeclFuel_sound"
+              "Noble.LeanExportCicSpec.checkEnvFuel_sound"
+              "Noble.LeanExportCicSpec.fuel_zero_fails_closed"
+              "Noble.LeanExportCicSpec.fuel_bounded_checker_sound"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-aead-streaming-native = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-aead-streaming-native";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleAeadStreamingNative";
+        receiptName = "lean-tk-aead-streaming-native.log";
+        passBanner = "TRIPLE_KERNEL_AEAD_STREAMING_NATIVE_PASS";
+        modules = [
+          {
+            name = "NobleAeadStreamingNative";
+            minDecls = 20;
+            theorems = [
+              "NobleAeadStreamingNative.nativeX86ChaChaBlock_contract"
+              "NobleAeadStreamingNative.nativeX86Poly1305Step_contract"
+              "NobleAeadStreamingNative.native_aead_stream_drivers_decode"
+              "NobleAeadStreamingNative.native_streaming_aead_seal_refines_rfc8439"
+              "NobleAeadStreamingNative.native_streaming_aead_open_refines_rfc8439"
+              "NobleAeadStreamingNative.native_streaming_aead_roundtrip_arbitrary_len"
+              "NobleAeadStreamingNative.native_streaming_aead_tamper_1bit_zero_wipe"
+              "NobleAeadStreamingNative.native_streaming_aead_nonvacuous_gt_2048"
+              "NobleAeadStreamingNative.neg_native_counter_wrap_refuted"
+              "NobleAeadStreamingNative.neg_native_aead_driver_tamper_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-ct-composition-closed = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-ct-composition-closed";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCtCompositionClosed";
+        receiptName = "lean-tk-ct-composition-closed.log";
+        passBanner = "TRIPLE_KERNEL_CT_COMPOSITION_CLOSED_PASS";
+        modules = [
+          {
+            name = "NobleCtCompositionClosed";
+            minDecls = 25;
+            theorems = [
+              "NobleCtCompositionClosed.closed_spill_private_of_bounds"
+              "NobleCtCompositionClosed.closed_call_spill_private_of_bounds"
+              "NobleCtCompositionClosed.closed_progress_terminates"
+              "NobleCtCompositionClosed.checkCtCfg_closed_terminating_sound"
+              "NobleCtCompositionClosed.closedCryptoChildTrace_ct_of_checked"
+              "NobleCtCompositionClosed.closed_all_4_shipped_protocols_checked_and_contracts"
+              "NobleCtCompositionClosed.closed_secret_caller_end_to_end_ct"
+              "NobleCtCompositionClosed.closed_open_verdict_without_disclosure_rejected"
+              "NobleCtCompositionClosed.closed_open_verdict_caller_end_to_end_ct"
+              "NobleCtCompositionClosed.closed_ct_composition_nonvacuous"
+              "NobleCtCompositionClosed.neg_differing_child_trace_refuted"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-full-parser-shipped-reloc = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-full-parser-shipped-reloc";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleFullParserShippedReloc";
+        receiptName = "lean-tk-full-parser-shipped-reloc.log";
+        passBanner = "TRIPLE_KERNEL_FULL_PARSER_SHIPPED_RELOC_PASS";
+        modules = [
+          {
+            name = "NobleFullParserShippedReloc";
+            minDecls = 25;
+            theorems = [
+              "NobleFullParserShippedReloc.shipped_parsers_artifact_metadata"
+              "NobleFullParserShippedReloc.shipped_parser_reloc_universal_sound"
+              "NobleFullParserShippedReloc.shipped_parser_lift_from_canonical_harness"
+              "NobleFullParserShippedReloc.shipped_parsers_reject_len_gt_4097"
+              "NobleFullParserShippedReloc.shipped_pic_gates_decode_cleanly"
+              "NobleFullParserShippedReloc.http1_pic_gate_bytes_relocated_sound"
+              "NobleFullParserShippedReloc.asn1_cbor_pic_gates_decode_cleanly"
+              "NobleFullParserShippedReloc.asn1_der_relocatable_native_sound"
+              "NobleFullParserShippedReloc.cbor_canon_relocatable_native_sound"
+              "NobleFullParserShippedReloc.shipped_http1_dns_two_layouts_nonvacuous"
+              "NobleFullParserShippedReloc.asn1_cbor_positive_kats_relocatable"
+              "NobleFullParserShippedReloc.neg_asn1_der_malformed_refutations"
+              "NobleFullParserShippedReloc.neg_cbor_canon_malformed_refutations"
+              "NobleFullParserShippedReloc.asn1_cbor_high_layout_nonvacuous"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-aarch64-wave50 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-aarch64-wave50";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of Aarch64Wave50Refinement";
+        receiptName = "lean-tk-aarch64-wave50.log";
+        passBanner = "TRIPLE_KERNEL_AARCH64_WAVE50_PASS";
+        modules = [
+          {
+            name = "Aarch64Wave50Refinement";
+            minDecls = 50;
+            theorems = [
+              "Aarch64Wave50Refinement.a64_blake3_g_sound_auth_ct"
+              "Aarch64Wave50Refinement.a64_blake3_g_ct_independent"
+              "Aarch64Wave50Refinement.poly1305StepLimbsSpec_mod_prime"
+              "Aarch64Wave50Refinement.a64_poly1305_step_sound_auth_ct"
+              "Aarch64Wave50Refinement.a64_poly1305_step_ct_independent"
+              "Aarch64Wave50Refinement.a64_utf8_ascii_fast_sound_auth_ct"
+              "Aarch64Wave50Refinement.a64_utf8_ascii_fast_ct_independent"
+              "Aarch64Wave50Refinement.a64_http_method_gate_sound_auth_ct"
+              "Aarch64Wave50Refinement.a64_dns_hdr_gate_sound_auth_ct"
+              "Aarch64Wave50Refinement.a64_wave50_all_5_kernels_verified"
+              "Aarch64Wave50Refinement.neg_a64_blake3_g_tamper_rejected"
+              "Aarch64Wave50Refinement.neg_a64_poly1305_step_tamper_rejected"
+              "Aarch64Wave50Refinement.neg_a64_wave50_x19_clobber_rejected"
+              "Aarch64Wave50Refinement.neg_http_method_gate_distinct_methods_distinct_trace"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-native-refine-ext2 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-native-refine-ext2";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt2";
+        receiptName = "lean-tk-native-refine-ext2.log";
+        passBanner = "TRIPLE_KERNEL_NATIVE_REFINE_EXT2_PASS";
+        modules = [
+          {
+            name = "NobleNativeRefineExt2";
+            minDecls = 40;
+            theorems = [
+              "NobleNativeExt2.decodeExt2Inst_encodeExt2Only"
+              "NobleNativeExt2.stepExt2_clears_flags"
+              "NobleNativeExt2.validateBound_run"
+              "NobleNativeExt2.witness1_e2e"
+              "NobleNativeExt2.witness2_e2e"
+              "NobleNativeExt2.witness3_e2e"
+              "NobleNativeExt2.witness4_closed_form_bounds"
+              "NobleNativeExt2.witness4_e2e"
+              "NobleNativeExt2.neg1_callee_stack_overflow_faults"
+              "NobleNativeExt2.neg2_missing_bswap64_rejected"
+              "NobleNativeExt2.neg3_stale_flags_cleared"
+              "NobleNativeExt2.neg4_storeBE32_ro_faults"
+              "NobleNativeExt2.neg5_wrong_call_target_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-scalar-lev-complete = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-scalar-lev-complete";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleScalarLevComplete";
+        receiptName = "lean-tk-scalar-lev-complete.log";
+        passBanner = "TRIPLE_KERNEL_SCALAR_LEV_COMPLETE_PASS";
+        modules = [
+          {
+            name = "NobleScalarLevComplete";
+            minDecls = 40;
+            theorems = [
+              "NobleByteLev.Scalar.decoded_image"
+              "NobleByteLev.Scalar.frame_extent"
+              "NobleByteLev.Scalar.image_bound_ok"
+              "NobleByteLev.Scalar.image_bytes_len"
+              "NobleByteLev.Scalar.valid_run"
+              "NobleByteLev.Scalar.reject_run"
+              "NobleByteLev.Scalar.witness_empty_m"
+              "NobleByteLev.Scalar.witness_cat_cut"
+              "NobleByteLev.Scalar.witness_kitten_sitting"
+              "NobleByteLev.Scalar.witness_reject_m_gt_n"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-rtl-netlist-extract = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-rtl-netlist-extract";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleRtlNetlistExtract";
+        receiptName = "lean-tk-rtl-netlist-extract.log";
+        passBanner = "TRIPLE_KERNEL_RTL_NETLIST_EXTRACT_PASS";
+        modules = [
+          {
+            name = "NobleRtlNetlistExtract";
+            minDecls = 30;
+            theorems = [
+              "NobleRtlNetlistExtract.evalRtlNetlist_fnv1a_eq_clocked_spec"
+              "NobleRtlNetlistExtract.runRtlNetlist_fnv1a_eq_trace"
+              "NobleRtlNetlistExtract.fnv1aNetlist_refines_fnv1aSpec"
+              "NobleRtlNetlistExtract.evalRtlNetlist_rfc1071_eq_clocked_spec"
+              "NobleRtlNetlistExtract.evalRtlNetlist_k1_eq_clocked_spec"
+              "NobleRtlNetlistExtract.evalRtlNetlist_chacha20_qr_eq_clocked_spec"
+              "NobleRtlNetlistExtract.chacha20Qr_4cycle_refines_rfc8439"
+              "NobleRtlNetlistExtract.evalRtlNetlist_eq_clocked_spec"
+              "NobleRtlNetlistExtract.rvSoftcore_retire_equiv_stepOne"
+              "NobleRtlNetlistExtract.rvSoftcore_retireN_equiv_stepN"
+              "NobleRtlNetlistExtract.neg_fnv1a_1bit_mutant_refuted"
+              "NobleRtlNetlistExtract.noble_rtl_netlist_extract_master_certificate"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-core-wasm-module = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-core-wasm-module";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCoreWasmModuleSem";
+        receiptName = "lean-tk-core-wasm-module.log";
+        passBanner = "TRIPLE_KERNEL_CORE_WASM_MODULE_PASS";
+        modules = [
+          {
+            name = "NobleCoreWasmModuleSem";
+            minDecls = 50;
+            theorems = [
+              "NobleCoreWasmModuleSem.decodeUleb128_fifth_byte_overflow_rejected"
+              "NobleCoreWasmModuleSem.decodeUleb128_encodeUleb128"
+              "NobleCoreWasmModuleSem.wasmMemLimits_valid_4gib_ceiling"
+              "NobleCoreWasmModuleSem.wasmMemLoad32_store32_same"
+              "NobleCoreWasmModuleSem.wasmMemStore32_disjoint_preserves"
+              "NobleCoreWasmModuleSem.guarded_wrap_no_truncation"
+              "NobleCoreWasmModuleSem.guarded_wrap_no_aliasing"
+              "NobleCoreWasmModuleSem.guarded_wrap_rejects_ge_u32"
+              "NobleCoreWasmModuleSem.guardedMemLoad32FromI64_sound"
+              "NobleCoreWasmModuleSem.pos_guarded_i32_wrap_i64_accepted"
+              "NobleCoreWasmModuleSem.decodeWasmModule_encodeWasmModule"
+              "NobleCoreWasmModuleSem.validateWasmModule_sound"
+              "NobleCoreWasmModuleSem.cert_full_wasm_vec_push_status_u32"
+              "NobleCoreWasmModuleSem.cert_full_wasm_frame_step_status"
+              "NobleCoreWasmModuleSem.neg_bad_magic_rejected"
+              "NobleCoreWasmModuleSem.neg_bad_version_rejected"
+              "NobleCoreWasmModuleSem.neg_out_of_order_sections_rejected"
+              "NobleCoreWasmModuleSem.neg_duplicate_section_rejected"
+              "NobleCoreWasmModuleSem.neg_unauthorized_import_module_rejected"
+              "NobleCoreWasmModuleSem.neg_uleb128_5th_byte_overflow_rejected"
+              "NobleCoreWasmModuleSem.neg_oob_linear_mem_rejected"
+              "NobleCoreWasmModuleSem.neg_unguarded_i32_wrap_i64_rejected"
+              "NobleCoreWasmModuleSem.noble_core_wasm_module_master_certificate"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-lap-symbolic-roundtrip = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-lap-symbolic-roundtrip";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleLapSymbolicRoundtrip";
+        receiptName = "lean-tk-lap-symbolic-roundtrip.log";
+        passBanner = "TRIPLE_KERNEL_LAP_SYMBOLIC_ROUNDTRIP_PASS";
+        modules = [
+          {
+            name = "NobleLapSymbolicRoundtrip";
+            minDecls = 40;
+            theorems = [
+              "NobleLapSymbolicRoundtrip.x86Base_symbolic_roundtrip_append"
+              "NobleLapSymbolicRoundtrip.x86Base_symbolic_roundtrip"
+              "NobleLapSymbolicRoundtrip.x86Base_jccRel32_roundtrip"
+              "NobleLapSymbolicRoundtrip.x86Base_jmpRel32_roundtrip"
+              "NobleLapSymbolicRoundtrip.x86Base_movImm32S_sext32_roundtrip"
+              "NobleLapSymbolicRoundtrip.lapX86Ext_symbolic_roundtrip"
+              "NobleLapSymbolicRoundtrip.a64Pure_symbolic_roundtrip"
+              "NobleLapSymbolicRoundtrip.lapA64Ext_symbolic_roundtrip"
+              "NobleLapSymbolicRoundtrip.lapA64Ext_bytes_roundtrip"
+              "NobleLapSymbolicRoundtrip.lap_x86_negative_controls"
+              "NobleLapSymbolicRoundtrip.lap_a64_negative_controls"
+              "NobleLapSymbolicRoundtrip.lap_inventory_counts"
+              "NobleLapSymbolicRoundtrip.noble_lap_symbolic_roundtrip_master_certificate"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -2762,6 +3050,16 @@ ${verifyModuleCalls}
           lean-tk-aead-streaming
           lean-tk-full-parser-relocatable
           lean-tk-ro-pt-immutability
+          lean-tk-lean-export-cic
+          lean-tk-aead-streaming-native
+          lean-tk-ct-composition-closed
+          lean-tk-full-parser-shipped-reloc
+          lean-tk-aarch64-wave50
+          lean-tk-native-refine-ext2
+          lean-tk-scalar-lev-complete
+          lean-tk-rtl-netlist-extract
+          lean-tk-core-wasm-module
+          lean-tk-lap-symbolic-roundtrip
           ;
       };
 
