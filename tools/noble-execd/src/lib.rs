@@ -33,6 +33,7 @@ pub mod cache;
 #[cfg(feature = "posix-host")]
 pub mod daemon;
 pub mod error;
+pub mod fabric_runner;
 #[cfg(feature = "posix-host")]
 pub mod io;
 #[cfg(feature = "posix-host")]
