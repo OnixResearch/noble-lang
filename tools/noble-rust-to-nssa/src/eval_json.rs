@@ -336,12 +336,7 @@ pub fn evaluate_json_request(req: &EvalJsonRequest) -> EvalJsonResponse {
                             bufs_ok = false;
                             if resp.first_failure.is_none() {
                                 resp.error_code = Some("E_EVAL_WRONG_BUFFER".to_string());
-                                let msg = format!(
-                                    "case {idx}: buf arg {} mismatch (expected {:?}, got {:?})",
-                                    eb.arg_idx,
-                                    &eb.bytes[..eb.bytes.len().min(16)],
-                                    &actual[..actual.len().min(16)]
-                                );
+                                let msg = format_buffer_mismatch(idx, eb.arg_idx, &eb.bytes, actual);
                                 resp.error_message = Some(msg.clone());
                                 resp.first_failure = Some(msg);
                             }
@@ -373,6 +368,48 @@ pub fn evaluate_json_request(req: &EvalJsonRequest) -> EvalJsonResponse {
         resp.ok = true;
     }
     resp
+}
+
+fn format_buffer_mismatch(idx: usize, arg_idx: usize, expected: &[u8], actual: &[u8]) -> String {
+    let min_len = expected.len().min(actual.len());
+    let diff_idx = expected
+        .iter()
+        .zip(actual.iter())
+        .position(|(a, b)| a != b)
+        .unwrap_or(min_len);
+    let win_start = (diff_idx / 8) * 8;
+    let exp_end = (win_start + 16).min(expected.len());
+    let act_end = (win_start + 16).min(actual.len());
+    let exp_slice = if win_start <= expected.len() {
+        &expected[win_start..exp_end]
+    } else {
+        &[]
+    };
+    let act_slice = if win_start <= actual.len() {
+        &actual[win_start..act_end]
+    } else {
+        &[]
+    };
+    if win_start + 8 <= expected.len() && win_start + 8 <= actual.len() {
+        let mut exp_word = [0u8; 8];
+        let mut act_word = [0u8; 8];
+        exp_word.copy_from_slice(&expected[win_start..win_start + 8]);
+        act_word.copy_from_slice(&actual[win_start..win_start + 8]);
+        format!(
+            "case {idx}: buf arg {arg_idx} mismatch at byte offset {diff_idx} \
+             (bytes {win_start}..{exp_end}: expected {exp_slice:?}, got {act_slice:?}; \
+             u64_le@{win_start} expected={}, got={})",
+            u64::from_le_bytes(exp_word),
+            u64::from_le_bytes(act_word),
+        )
+    } else {
+        format!(
+            "case {idx}: buf arg {arg_idx} mismatch at byte offset {diff_idx} \
+             (len expected={}, got={}; bytes {win_start}..{exp_end}: expected {exp_slice:?}, got {act_slice:?})",
+            expected.len(),
+            actual.len(),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -849,5 +886,42 @@ pub fn ct_select_wneg(a: u64, b: u64, flag: u64) -> i64 {
         assert!(resp.ok, "wrapping_neg @ct select failed: {resp:?}");
         assert_eq!(resp.cases_passed, 2);
         assert_eq!(resp.nssa_branch_count, 0);
+    }
+
+    #[test]
+    fn eval_json_reports_exact_offset_for_buffer_mismatch_past_16_bytes() {
+        let src = r#"
+/// @pre writable_const 0 48
+pub fn write_tail(state: &mut [u8]) -> i64 {
+    write_u64_le(state, 40u64, 12345u64);
+    return 0i64;
+}
+"#;
+        let mut expected_buf = vec![0u8; 48];
+        expected_buf[40..48].copy_from_slice(&99999u64.to_le_bytes());
+        let req = EvalJsonRequest {
+            source: src.to_string(),
+            expected_fn: Some("write_tail".to_string()),
+            require_ct: false,
+            require_pre_count: 1,
+            require_post_count: 0,
+            max_nssa_stmts: None,
+            max_nssa_branches: None,
+            max_eval_steps: None,
+            cases: vec![EvalJsonCase {
+                args: vec![EvalJsonArg::Buf { buf: vec![0u8; 48] }],
+                expected_ret: 0,
+                expected_bufs: vec![ExpectedBuf {
+                    arg_idx: 0,
+                    bytes: expected_buf,
+                }],
+            }],
+        };
+        let resp = evaluate_json_request(&req);
+        assert!(!resp.ok);
+        assert_eq!(resp.error_code.as_deref(), Some("E_EVAL_WRONG_BUFFER"));
+        let msg = resp.first_failure.as_deref().unwrap_or("");
+        assert!(msg.contains("byte offset 40"), "expected offset 40 in msg: {msg}");
+        assert!(msg.contains("u64_le@40 expected=99999, got=12345"), "expected u64_le diff in msg: {msg}");
     }
 }
