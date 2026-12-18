@@ -48,7 +48,7 @@
       #   revision above, any `x86_64-linux` host building `.#lean` reproduces the exact store path and
       #   byte-for-byte patched binary hashes (unpatched upstream hashes are also recorded in
       #   `verifierProvenance` for transparent ELF/Nix auditability).
-      # - `brittonr/vermilion` is pinned to exact git commit `e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`
+      # - `vermilion` is pinned to exact git commit `e73578c7cc307cfd333f506ac2b0ab063e3bdd3a`
       #   and enforced fail-closed by `cargo xtask verify-vermilion-core` (unless `--allow-unpinned-vermilion`).
       verifierPins = builtins.fromJSON (builtins.readFile ./pins/verifier-toolchain.json);
       verifiers = import ./nix/verifiers.nix {
@@ -3329,6 +3329,140 @@ ${verifyModuleCalls}
         ];
       };
 
+      lean-tk-fast-vc-sound = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-fast-vc-sound";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleFastVcSound";
+        receiptName = "lean-tk-fast-vc-sound.log";
+        passBanner = "TRIPLE_KERNEL_FAST_VC_SOUND_PASS";
+        modules = [
+          {
+            name = "NobleFastVcSound";
+            minDecls = 1400;
+            theorems = [
+              "NobleFastVcSound.checkIntervalBitmask_sound"
+              "NobleFastVcSound.checkLiaFarkas_sound"
+              "NobleFastVcSound.checkBvCongruence_sound"
+              "NobleFastVcSound.checkSliceDisjointFrame_sound"
+              "NobleFastVcSound.checkLoopInvInduct_sound"
+              "NobleFastVcSound.checkFastVcCert_sound"
+              "NobleFastVcSound.checkFastVcBundle_sound"
+              "NobleFastVcSound.neg_liaFarkas_negative_weight"
+              "NobleFastVcSound.neg_intervalBitmask_overflow_add"
+              "NobleFastVcSound.neg_bvCongruence_invalid_mask"
+              "NobleFastVcSound.neg_sliceDisjointFrame_overlap"
+              "NobleFastVcSound.neg_sliceDisjointFrame_u64_overflow"
+              "NobleFastVcSound.neg_loopInvInduct_broken_step"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-native-refine-ext3 = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-native-refine-ext3";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleNativeRefineExt3";
+        receiptName = "lean-tk-native-refine-ext3.log";
+        passBanner = "TRIPLE_KERNEL_NATIVE_REFINE_EXT3_PASS";
+        modules = [
+          {
+            name = "NobleNativeRefineExt3";
+            minDecls = 120;
+            theorems = [
+              "NobleNativeExt3.avx2_vpaddq_refines_scalar4"
+              "NobleNativeExt3.avx2_vpxor_refines_scalar4"
+              "NobleNativeExt3.avx2_vpshufb_bswap64_refines_scalar4"
+              "NobleNativeExt3.decodeExt3Inst_roundtrip"
+              "NobleNativeExt3.decodeExt3Inst_avx2_roundtrip"
+              "NobleNativeExt3.ext3_llvm_mc_21_1_8_encoding_parity"
+              "NobleNativeExt3.callChainInclusiveSteps_le_concreteFuelBound"
+              "NobleNativeExt3.stepExt3_vpaddq_refines_scalar4"
+              "NobleNativeExt3.stepExt3_vpxor_refines_scalar4"
+              "NobleNativeExt3.stepExt3_vpshufb_bswap64_refines_scalar4"
+              "NobleNativeExt3.call_sw_compose_sound"
+              "NobleNativeExt3.checkMirRewriteRule_sound"
+              "NobleNativeExt3.checkMirRewriteWitness_sound"
+              "NobleNativeExt3.ext3_opt_witness_validates"
+              "NobleNativeExt3.ext3_opt_witness_e2e_sound"
+              "NobleNativeExt3.ext3_two_callee_chain_bounds"
+              "NobleNativeExt3.neg1_wrong_bswap_endianness_rejected"
+              "NobleNativeExt3.neg2_clobbered_callee_saved_rejected"
+              "NobleNativeExt3.neg2b_unaligned_stack_call_sw_rejected"
+              "NobleNativeExt3.neg3_invalid_strength_reduce_overflow_rejected"
+              "NobleNativeExt3.neg4_corrupted_avx2_lane_diverges"
+              "NobleNativeExt3.neg5_unjustified_dead_branch_rejected"
+              "NobleNativeExt3.neg6_div_rem_by_zero_traps_and_cannot_be_dropped"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-zk-air-sem = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-zk-air-sem";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleZkAirSem";
+        receiptName = "lean-tk-zk-air-sem.log";
+        passBanner = "TRIPLE_KERNEL_ZK_AIR_SEM_PASS";
+        modules = [
+          {
+            name = "NobleZkAirSem";
+            minDecls = 800;
+            theorems = [
+              "NobleZkAirSem.goldilocksP_prime"
+              "NobleZkAirSem.gfMul_inv"
+              "NobleZkAirSem.airSelector_unique_oneHot"
+              "NobleZkAirSem.airStep_sound"
+              "NobleZkAirSem.air_valid_implies_exec_matches"
+              "NobleZkAirSem.exec_implies_air_valid"
+              "NobleZkAirSem.nssa_no_wrap_refines_zk_air"
+              "NobleZkAirSem.sampleProg_honest_valid"
+              "NobleZkAirSem.seven_is_qnr"
+              "NobleZkAirSem.fp2Mul_inv"
+              "NobleZkAirSem.twoLimbAdd_eq_u64_add"
+              "NobleZkAirSem.twoLimbSub_eq_u64_sub"
+              "NobleZkAirSem.twoLimbMul_eq_u64_mul"
+              "NobleZkAirSem.logup_sum_eq_implies_membership"
+              "NobleZkAirSem.sorted_ram_trace_sound"
+              "NobleZkAirSem.ram_grand_product_sound"
+              "NobleZkAirSem.neg_forged_output_rejected"
+              "NobleZkAirSem.neg_skipped_step_rejected"
+              "NobleZkAirSem.neg_corrupted_state_transition_rejected"
+              "NobleZkAirSem.neg_forged_final_mem_rejected"
+              "NobleZkAirSem.neg_non_halt_pc_rejected"
+              "NobleZkAirSem.neg_wrap_sub_and_mul_diverge"
+              "NobleZkAirSem.neg_forged_carry_bit_rejected"
+              "NobleZkAirSem.neg_forged_ram_stale_read_rejected"
+              "NobleZkAirSem.neg_forged_lookup_entry_rejected"
+            ];
+          }
+        ];
+      };
+
+      lean-tk-cfg-regalloc-valid = mkLeanTripleKernelCheck {
+        pname = "noble-lean-tk-cfg-regalloc-valid";
+        description = "Cold Lean 4.35 build + exhaustive axiom audit + triple independent kernel verification of NobleCfgRegAllocValid";
+        receiptName = "lean-tk-cfg-regalloc-valid.log";
+        passBanner = "TRIPLE_KERNEL_CFG_REGALLOC_VALID_PASS";
+        modules = [
+          {
+            name = "NobleCfgRegAllocValid";
+            minDecls = 900;
+            theorems = [
+              "NobleCfgRegAllocValid.validate_cfg_regalloc_sound"
+              "NobleCfgRegAllocValid.execTargetCfg_mono"
+              "NobleCfgRegAllocValid.validate_cfg_regalloc_sound_any_fuel"
+              "NobleCfgRegAllocValid.pos_split_loop_hoisted_spill_valid"
+              "NobleCfgRegAllocValid.pos_split_loop_hoisted_spill_sound"
+              "NobleCfgRegAllocValid.pos_unrolled_loop_valid"
+              "NobleCfgRegAllocValid.pos_unrolled_loop_sound"
+              "NobleCfgRegAllocValid.neg_forged_entry_equation_rejected"
+              "NobleCfgRegAllocValid.neg_clobbered_live_reg_across_split_edge_rejected"
+              "NobleCfgRegAllocValid.neg_uninit_stack_reload_from_arbitrary_stackMem0_rejected"
+              "NobleCfgRegAllocValid.neg_exceeded_peak_stack_bound_rejected"
+              "NobleCfgRegAllocValid.neg_callee_saved_clobber_rejected"
+              "NobleCfgRegAllocValid.neg_inserted_cycle_rejected"
+            ];
+          }
+        ];
+      };
+
       lean-triple-kernel-native-ext-aarch64 = pkgs.symlinkJoin {
         name = "noble-lean-triple-kernel-native-ext-aarch64-${verifierPins.lean_version}";
         paths = [
@@ -3427,6 +3561,10 @@ ${verifyModuleCalls}
           lean-tk-riscv64-lower-refinement
           lean-tk-isa-sail-asl-correspondence
           lean-tk-nssa-vcgen
+          lean-tk-fast-vc-sound
+          lean-tk-native-refine-ext3
+          lean-tk-zk-air-sem
+          lean-tk-cfg-regalloc-valid
           ;
       };
 

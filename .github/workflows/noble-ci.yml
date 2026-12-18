@@ -2,7 +2,7 @@
 #
 # Jobs:
 #   1. `rust-workspace` (ubuntu-24.04):
-#      Builds & tests the entire locked 8-crate Cargo workspace (`--locked`), enforces
+#      Builds & tests the entire locked 17-crate Cargo workspace (`--locked`), enforces
 #      `clippy --workspace --all-targets -D warnings`, enforces `noble-pcc` and standalone
 #      `noble-witness-check` zero-dependency boundaries (`noble-lower`/`noble-research`/
 #      `noble-pcc-legacy`/`noble-embed`), runs Wave 3-6 Anneal pre-flight/Option B/CNSA 2.0
@@ -14,7 +14,7 @@
 #      Runs all fast Bun verification suites (Spec Dossier, MCP server & 4-skill confinement
 #      101/101 gate, `cargo xtask noble skill list` + zero host-local path check, D2 Linkset live
 #      JS<->Rust interop, Pure-Noble Browser WASM MVP, Dashboard, ULEB128/JSON AST regressions,
-#      Mneme vault hygiene, static TCB hygiene `prod_loc <= 45,156`, zero `.olean` check, and
+#      Mneme vault hygiene, static TCB hygiene `prod_loc <= 16,396`, zero `.olean` check, and
 #      Verus custody-module static audit). Never masks missing Verus with a silent `SKIP`.
 #   3. `verus-pinned-proof-gate` (self-hosted Nix proof runner):
 #      Mandatory fail-closed Verus verification job executing `cargo xtask verify-verus` over
@@ -45,6 +45,18 @@
 #      manifest (`verification/baseline-manifest.json`) with independent ELF64 loader-view hashing
 #      via `noble-pcc-elf-core` and must-reject negative controls (`baseline-manifest --check`),
 #      and enforces the downward JavaScript stop-adding ceiling (`mjs-ratchet`).
+#   8. `stage0-c89-cic-gate` (ubuntu-latest):
+#      Compiles freestanding zero-libc ISO C89 `stage0_cic.c` and `nld1_stage0_check.c` with
+#      zero undefined symbols (`nm -u == 0`) and runs the Clang ASAN+UBSAN `test_stage0_parity`
+#      differential & adversarial suite (`150/150` PASS).
+#   9. `verified-c11-stdlib-gate` (ubuntu-latest):
+#      Builds static archive `libnoble_verify_abi.a` (`tools/noble-verify-abi`) and compiles +
+#      executes the strict C11 `examples/verified-stdlib/test_stdlib.c` KAT & negative suite.
+#  10. `moonshot-crates-and-uniqueness-gate` (ubuntu-latest):
+#      Runs `cargo xtask check-tcb-hygiene`, `noble-ci-gates lean-core-uniqueness`, and the
+#      unit/integration test suites for `noble-store-core`, `noble-verify-core`,
+#      `noble-witness-check` (`show_export_and_parallel_kernel`), `noble-execd`, and
+#      `noble-rust-to-nssa`.
 
 name: Noble CI (Rust Workspace, Release Profile, Bun Verification & Verus Gate)
 
@@ -129,7 +141,7 @@ jobs:
             fi
           done
 
-      - name: Enforce clippy -D warnings across all 8 workspace crates and targets
+      - name: Enforce clippy -D warnings across all 17 workspace crates and targets
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
 
       - name: Enforce trusted noble-pcc zero dependency on untrusted/legacy crates
@@ -319,7 +331,7 @@ jobs:
       - name: Enforce Verus AST spec-to-exec soundness audit (noble-ci-gates verus-ast-audit)
         run: target/release/noble-ci-gates verus-ast-audit
 
-      - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 45,156)
+      - name: Enforce static TCB hygiene & anti-regression gate (prod_loc <= 16,396)
         run: target/release/xtask check-tcb-hygiene
 
       - name: Enforce zero stray .olean files in proof directories
@@ -635,6 +647,165 @@ jobs:
             echo "$stray" >&2
             exit 1
           fi
+
+  stage0-c89-cic-gate:
+    name: Freestanding zero-libc ISO C89 CIC verifier (nm -u == 0 & 150/150 ASAN/UBSAN parity)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Ensure Clang and binutils are available
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang binutils
+          clang --version | head -n 1
+          nm --version | head -n 1
+
+      - name: Compile freestanding zero-libc C89 stage0_cic.c & nld1_stage0_check.c and assert nm -u == 0
+        run: |
+          set -euo pipefail
+          TMP_OUT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT"' EXIT
+          clang -ffreestanding -nostdlib -fno-stack-protector -fno-builtin \
+            -c -std=c89 -Wall -Wextra -Werror -pedantic -DSTAGE0_FREESTANDING -O2 \
+            tools/noble-stage0-check/stage0_cic.c -o "$TMP_OUT/stage0_cic.o"
+          clang -ffreestanding -nostdlib -fno-stack-protector -fno-builtin \
+            -c -std=c89 -Wall -Wextra -Werror -pedantic -DSTAGE0_FREESTANDING -O2 \
+            tools/noble-stage0-check/nld1_stage0_check.c -o "$TMP_OUT/nld1_stage0_check.o"
+          undef_cic="$(nm -u "$TMP_OUT/stage0_cic.o")"
+          undef_chk="$(nm -u "$TMP_OUT/nld1_stage0_check.o")"
+          if [ -n "$undef_cic" ] || [ -n "$undef_chk" ]; then
+            echo "ERROR: freestanding stage0 object has undefined symbols!" >&2
+            printf 'stage0_cic.o:\n%s\nnld1_stage0_check.o:\n%s\n' "$undef_cic" "$undef_chk" >&2
+            exit 1
+          fi
+          size "$TMP_OUT/stage0_cic.o" "$TMP_OUT/nld1_stage0_check.o"
+          echo "PASS: freestanding stage0_cic.o and nld1_stage0_check.o have 0 undefined symbols"
+
+      - name: Build and run Clang C89 ASAN/UBSAN test_stage0_parity (150/150 PASS)
+        run: |
+          set -euo pipefail
+          TMP_OUT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT"' EXIT
+          clang -std=c89 -Wall -Wextra -Werror -pedantic -O2 -fsanitize=address,undefined \
+            -fno-omit-frame-pointer -DSTAGE0_NO_MAIN \
+            tools/noble-stage0-check/nld1_stage0_check.c \
+            tools/noble-stage0-check/test_stage0_parity.c -o "$TMP_OUT/test_stage0_parity"
+          out="$("$TMP_OUT/test_stage0_parity" tests/npkg-conformance-v1 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qE 'STAGE0_PARITY_PASSED: passed=150 failed=0'; then
+            echo "ERROR: test_stage0_parity did not report STAGE0_PARITY_PASSED: passed=150 failed=0" >&2
+            exit 1
+          fi
+          echo "PASS: stage0 C89 CIC parity suite 150/150 under ASAN+UBSAN"
+
+  verified-c11-stdlib-gate:
+    name: Verified C11 stdlib C-ABI static archive (libnoble_verify_abi.a + test_stdlib.c)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & verify-abi build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            tools/noble-verify-abi/target/
+          key: ${{ runner.os }}-noble-verify-abi-cargo-${{ hashFiles('tools/noble-verify-abi/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-noble-verify-abi-cargo-
+
+      - name: Ensure Clang is available
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q clang
+          clang --version | head -n 1
+
+      - name: Build libnoble_verify_abi.a static archive
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path tools/noble-verify-abi/Cargo.toml --lib
+          test -f tools/noble-verify-abi/target/debug/libnoble_verify_abi.a
+
+      - name: Compile and run strict C11 examples/verified-stdlib/test_stdlib.c against libnoble_verify_abi.a
+        run: |
+          set -euo pipefail
+          TMP_OUT="$(mktemp -d)"
+          trap 'rm -rf "$TMP_OUT"' EXIT
+          clang -std=c11 -Wall -Wextra -Werror examples/verified-stdlib/test_stdlib.c \
+            -I examples/verified-stdlib tools/noble-verify-abi/target/debug/libnoble_verify_abi.a \
+            -lpthread -ldl -lm -o "$TMP_OUT/test_stdlib"
+          out="$("$TMP_OUT/test_stdlib" 2>&1 | tee /dev/stderr)"
+          if ! printf '%s\n' "$out" | grep -qF '[C_STDLIB_TEST_PASS]'; then
+            echo "ERROR: test_stdlib did not emit [C_STDLIB_TEST_PASS]" >&2
+            exit 1
+          fi
+
+  moonshot-crates-and-uniqueness-gate:
+    name: TCB hygiene, Lean core uniqueness & moonshot crate test gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry & build artifacts
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+            tools/noble-execd/target/
+            tools/noble-rust-to-nssa/target/
+          key: ${{ runner.os }}-noble-moonshots-cargo-${{ hashFiles('Cargo.lock', 'tools/noble-execd/Cargo.lock', 'tools/noble-rust-to-nssa/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-noble-moonshots-cargo-
+
+      - name: Run cargo xtask check-tcb-hygiene
+        run: cargo xtask check-tcb-hygiene
+
+      - name: Run noble-ci-gates lean-core-uniqueness
+        run: cargo run --locked -p noble-ci-gates --bin noble-ci-gates -- lean-core-uniqueness
+
+      - name: Run noble-store-core, noble-verify-core & noble-witness-check parallel-kernel tests
+        run: |
+          set -euo pipefail
+          cargo test --locked -p noble-store-core
+          cargo test --locked -p noble-verify-core
+          cargo test --locked -p noble-witness-check --test show_export_and_parallel_kernel
+
+      - name: Run standalone noble-execd and noble-rust-to-nssa test suites
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path tools/noble-execd/Cargo.toml
+          cargo test --locked --manifest-path tools/noble-rust-to-nssa/Cargo.toml
 
   verus-pinned-proof-gate:
     name: Mandatory Pinned Verus Proof Gate (noble-pcc-core + audit_r5_boot_image)
