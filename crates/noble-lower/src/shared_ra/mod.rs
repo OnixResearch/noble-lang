@@ -21,6 +21,7 @@ pub mod kits;
 pub mod liveness;
 pub mod mir;
 pub mod parallel_copy;
+pub mod pgo_inline;
 pub mod regalloc;
 pub mod simd_kit;
 pub mod spill;

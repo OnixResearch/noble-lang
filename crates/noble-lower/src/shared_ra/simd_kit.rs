@@ -19,16 +19,18 @@ use noble_isa_lap::x86_typed::{
     MemWidth, RegAllocInst, ShiftOp, SubWidth, SuperoptTypedInst, TypedAsmProgram, TypedX86Inst,
     X86ExtEncodeError, Ymm,
 };
+use noble_ssa::nssa_call_ir::IsaRequirement;
 use noble_ssa::pcc_ssa::hash_pcc_text_bytes;
 use serde::Serialize;
 
 use super::facts::FactEnvironment;
-use super::kit::{PhysReg, RegFileSpec, TargetBackendKit, TargetIsa};
+use super::kit::{LoweredMachineCode, PhysReg, RegFileSpec, TargetBackendKit, TargetIsa};
 use super::kits::X86_64BackendKit;
 use super::liveness::analyze_liveness;
 use super::mir::{
-    BlockArgEdge, BlockId, MirBinOp, MirEndian, MirFunc, MirInst, MirMemRegion, MirTerminator,
-    MirUnaryOp, MirWidth, VReg,
+    BlockArgEdge, BlockId, MirBinOp, MirBlock, MirEndian, MirFunc, MirInst, MirLoopMeta,
+    MirMemRegion, MirTerminator, MirUnaryOp, MirWidth, RegClass, VReg, MAX_MIR_BLOCKS,
+    MAX_MIR_VREGS,
 };
 use super::parallel_copy::{resolve_parallel_copies, CopyLoc, ParallelMove, ResolvedMove};
 use super::regalloc::{allocate_registers, AssignedLoc, RegAllocPolicy, RegAllocResult};
@@ -36,7 +38,7 @@ use super::spill::MAX_SHARED_RA_FRAME_BYTES;
 use super::superopt::{
     compute_mir_blake3, superoptimize_mir, SuperoptRewriteWitness,
 };
-use super::SharedRaError;
+use super::{compile_mir_with_kit, SharedRaError};
 
 /// Closed typed x86-64 AVX2 + extended-scalar instruction enum (ZERO `Raw(Vec<u8>)`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -383,6 +385,49 @@ pub fn verify_simd_roundtrip(bytes: &[u8]) -> Result<usize, SharedRaError> {
     Ok(decoded.len())
 }
 
+/// Derive exact architectural [`IsaRequirement`] directly from a decoded [`SimdKitInst`] stream
+/// (instruction-derived, Inv #18 — never blindly hardcoded).
+pub fn derive_simd_kit_required_isa(insts: &[SimdKitInst]) -> IsaRequirement {
+    let mut requires_avx2 = false;
+    for inst in insts {
+        match *inst {
+            SimdKitInst::Vpaddq { .. }
+            | SimdKitInst::Avx2(Avx2TypedInst::VpshufbYmm { .. })
+            | SimdKitInst::Avx2(Avx2TypedInst::Superopt(
+                SuperoptTypedInst::VmovdquLoad { .. }
+                | SuperoptTypedInst::VmovdquLoadIdx { .. }
+                | SuperoptTypedInst::VmovdquStore { .. }
+                | SuperoptTypedInst::VmovdquStoreIdx { .. }
+                | SuperoptTypedInst::Vpxor { .. }
+                | SuperoptTypedInst::Vzeroupper,
+            )) => {
+                requires_avx2 = true;
+            }
+            SimdKitInst::ImulMemImm32 { .. } | SimdKitInst::Avx2(_) => {}
+        }
+    }
+    if requires_avx2 {
+        IsaRequirement::Avx2YmmXcr0
+    } else {
+        IsaRequirement::BaselineX86_64
+    }
+}
+
+/// Decode `bytes` through [`decode_simd_stream`] and derive its exact [`IsaRequirement`].
+pub fn derive_simd_bytes_required_isa(bytes: &[u8]) -> Result<IsaRequirement, SharedRaError> {
+    let decoded = decode_simd_stream(bytes)?;
+    Ok(derive_simd_kit_required_isa(&decoded))
+}
+
+/// Return canonical CPUID / XCR0 feature requirement tags for an [`IsaRequirement`].
+pub fn cpuid_features_for_isa(isa: IsaRequirement) -> Vec<&'static str> {
+    match isa {
+        IsaRequirement::BaselineX86_64 => vec!["x86_64_baseline"],
+        IsaRequirement::Avx2YmmXcr0 => vec!["avx2", "xcr0_ymm"],
+        IsaRequirement::Avx512BwZmmXcr0 => vec!["avx512f", "avx512bw", "xcr0_zmm"],
+    }
+}
+
 // ============================================================================
 // 4-Lane Independent `u64` AVX2 Loop Detection & Vectorized Lowering
 // ============================================================================
@@ -428,6 +473,10 @@ pub struct SimdVectorizedArtifact {
     pub inst_count: usize,
     pub vector_lanes: u8,
     pub op: VectorLaneOp,
+    /// Exact instruction-derived ISA / CPUID requirement (`IsaRequirement::Avx2YmmXcr0` when AVX2 emitted).
+    pub required_isa: IsaRequirement,
+    /// Explicit CPUID / XCR0 feature tags required before executing `text_bytes`.
+    pub cpuid_features: Vec<&'static str>,
     pub simd_roundtrip_verified: bool,
     pub superopt_witness: SuperoptRewriteWitness,
 }
@@ -961,10 +1010,25 @@ pub fn emit_vectorized_u64_loop_avx2(
         shamt: 3,
     }));
 
-    // Guard 3 (Runtime Non-Aliasing / Disjointness Guard):
-    // Verify `[dst, dst + bytes)` does not wrap around 2^64 and is strictly disjoint from
-    // `[src_a, src_a + bytes)` (and `[src_b, src_b + bytes)` for binary ops).
-    // `rdx = dst_end = r8 + rsi`; if `rdx < r8` (wraparound), fall back to scalar.
+    // Guard 3 (Pre-Wrap Mathematical Non-Aliasing / Disjointness Guard, `AGENTS.md §2`):
+    // Check `bytes <= u64::MAX - base` BEFORE performing ANY `base + bytes` addition so no
+    // wrapping arithmetic can ever hide an interval overflow!
+    // Check `dst` (`r8`): `rax = u64::MAX - r8`; if `rsi > rax`, branch to scalar fallback BEFORE adding!
+    asm.push(SimdKitInst::base(RegAllocInst::MovImm64 {
+        dst: Gpr::Rax,
+        imm: u64::MAX,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+        op: AluOp::Sub,
+        dst: Gpr::Rax,
+        src: Gpr::R8,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rsi,
+        rhs: Gpr::Rax,
+    }));
+    asm.jcc(CondCode::Ugt, scalar_fallback_lbl);
+    // Guaranteed wrap-free: `rdx = dst_end = r8 + rsi <= u64::MAX`.
     asm.push(SimdKitInst::base(RegAllocInst::MovRR {
         dst: Gpr::Rdx,
         src: Gpr::R8,
@@ -974,15 +1038,24 @@ pub fn emit_vectorized_u64_loop_avx2(
         dst: Gpr::Rdx,
         src: Gpr::Rsi,
     }));
-    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
-        lhs: Gpr::Rdx,
-        rhs: Gpr::R8,
-    }));
-    asm.jcc(CondCode::Ult, scalar_fallback_lbl);
 
-    // Check `src_a` (`r9`): `rax = r9 + rsi`; wraparound if `rax < r9`;
-    // disjoint iff `dst_end <= r9` (`rdx <= r9`) OR `src_a_end <= r8` (`rax <= r8`).
+    // Check `src_a` (`r9`) pre-wrap: `rax = u64::MAX - r9`; if `rsi > rax`, fallback BEFORE adding!
+    // Then `rax = r9 + rsi` (wrap-free) and disjoint iff `rdx <= r9 || rax <= r8`.
     let src_a_ok_lbl = asm.new_label();
+    asm.push(SimdKitInst::base(RegAllocInst::MovImm64 {
+        dst: Gpr::Rax,
+        imm: u64::MAX,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+        op: AluOp::Sub,
+        dst: Gpr::Rax,
+        src: Gpr::R9,
+    }));
+    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+        lhs: Gpr::Rsi,
+        rhs: Gpr::Rax,
+    }));
+    asm.jcc(CondCode::Ugt, scalar_fallback_lbl);
     asm.push(SimdKitInst::base(RegAllocInst::MovRR {
         dst: Gpr::Rax,
         src: Gpr::R9,
@@ -992,11 +1065,6 @@ pub fn emit_vectorized_u64_loop_avx2(
         dst: Gpr::Rax,
         src: Gpr::Rsi,
     }));
-    asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
-        lhs: Gpr::Rax,
-        rhs: Gpr::R9,
-    }));
-    asm.jcc(CondCode::Ult, scalar_fallback_lbl);
     asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
         lhs: Gpr::Rdx,
         rhs: Gpr::R9,
@@ -1010,9 +1078,23 @@ pub fn emit_vectorized_u64_loop_avx2(
     asm.jmp(scalar_fallback_lbl);
     asm.bind_label(src_a_ok_lbl);
 
-    // If binary op, check `src_b` (`r10`) symmetrically.
+    // If binary op, check `src_b` (`r10`) symmetrically with pre-wrap mathematical bound first.
     if detected.src_b_arg_idx.is_some() {
         let src_b_ok_lbl = asm.new_label();
+        asm.push(SimdKitInst::base(RegAllocInst::MovImm64 {
+            dst: Gpr::Rax,
+            imm: u64::MAX,
+        }));
+        asm.push(SimdKitInst::base(RegAllocInst::AluRR {
+            op: AluOp::Sub,
+            dst: Gpr::Rax,
+            src: Gpr::R10,
+        }));
+        asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
+            lhs: Gpr::Rsi,
+            rhs: Gpr::Rax,
+        }));
+        asm.jcc(CondCode::Ugt, scalar_fallback_lbl);
         asm.push(SimdKitInst::base(RegAllocInst::MovRR {
             dst: Gpr::Rax,
             src: Gpr::R10,
@@ -1022,11 +1104,6 @@ pub fn emit_vectorized_u64_loop_avx2(
             dst: Gpr::Rax,
             src: Gpr::Rsi,
         }));
-        asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
-            lhs: Gpr::Rax,
-            rhs: Gpr::R10,
-        }));
-        asm.jcc(CondCode::Ult, scalar_fallback_lbl);
         asm.push(SimdKitInst::base(RegAllocInst::CmpRR {
             lhs: Gpr::Rdx,
             rhs: Gpr::R10,
@@ -1296,6 +1373,24 @@ pub fn compile_mir_avx2_vectorized(
     func: &MirFunc,
     facts_env: Option<&FactEnvironment>,
 ) -> Result<SimdVectorizedArtifact, SharedRaError> {
+    compile_mir_avx2_vectorized_with_ct(
+        func,
+        facts_env,
+        KernelCtClass::NonConstantTime,
+        &BTreeSet::new(),
+    )
+}
+
+/// Superoptimize `func` and lower its 4-lane `u64` loop to AVX2 256-bit machine code under an
+/// explicit [`KernelCtClass`]. When `ct_class == KernelCtClass::ConstantTime` and any pointer
+/// or count operand feeding the runtime alias guard is in `secret_vregs`, runtime alias
+/// branching is disabled fail-closed (`SharedRaError::UnsupportedOp`).
+pub fn compile_mir_avx2_vectorized_with_ct(
+    func: &MirFunc,
+    facts_env: Option<&FactEnvironment>,
+    ct_class: KernelCtClass,
+    secret_vregs: &BTreeSet<VReg>,
+) -> Result<SimdVectorizedArtifact, SharedRaError> {
     let pre_mir_blake3 = compute_mir_blake3(func);
     let (opt_mir, witness) = superoptimize_mir(func, facts_env)?;
     let detected = detect_vectorizable_u64_loop(&opt_mir).ok_or_else(|| {
@@ -1305,7 +1400,27 @@ pub fn compile_mir_avx2_vectorized(
                 .to_string(),
         }
     })?;
+    if ct_class == KernelCtClass::ConstantTime {
+        let mut guard_vregs = vec![
+            opt_mir.entry_vregs[detected.dst_arg_idx],
+            opt_mir.entry_vregs[detected.src_a_arg_idx],
+            opt_mir.entry_vregs[detected.count_arg_idx],
+        ];
+        if let Some(b_idx) = detected.src_b_arg_idx {
+            guard_vregs.push(opt_mir.entry_vregs[b_idx]);
+        }
+        if let Some(sec_v) = guard_vregs.into_iter().find(|v| secret_vregs.contains(v)) {
+            return Err(SharedRaError::UnsupportedOp {
+                op: "avx2_ct_alias_branch_disabled",
+                detail: format!(
+                    "runtime alias guard branching disabled for ConstantTime kernel on secret operand {sec_v}"
+                ),
+            });
+        }
+    }
     let (text_bytes, inst_count) = emit_vectorized_u64_loop_avx2(&detected)?;
+    let required_isa = derive_simd_bytes_required_isa(&text_bytes)?;
+    let cpuid_features = cpuid_features_for_isa(required_isa);
     let text_blake3 = hash_pcc_text_bytes(&text_bytes);
     Ok(SimdVectorizedArtifact {
         isa: TargetIsa::X86_64,
@@ -1319,6 +1434,8 @@ pub fn compile_mir_avx2_vectorized(
         inst_count,
         vector_lanes: 4,
         op: detected.op,
+        required_isa,
+        cpuid_features,
         simd_roundtrip_verified: true,
         superopt_witness: witness,
     })
@@ -1340,6 +1457,9 @@ pub struct ExtendedScalarArtifact {
     pub text_bytes: Vec<u8>,
     pub text_blake3: String,
     pub inst_count: usize,
+    /// Exact instruction-derived ISA / CPUID requirement (`BaselineX86_64` for scalar-only code).
+    pub required_isa: IsaRequirement,
+    pub cpuid_features: Vec<&'static str>,
     pub simd_roundtrip_verified: bool,
     pub superopt_witness: SuperoptRewriteWitness,
 }
@@ -2118,6 +2238,8 @@ pub fn compile_mir_extended_scalar_superopt(
             detail: format!("extended scalar encode failed: {e}"),
         })?;
     let inst_count = verify_simd_roundtrip(&encoded.bytes)?;
+    let required_isa = derive_simd_bytes_required_isa(&encoded.bytes)?;
+    let cpuid_features = cpuid_features_for_isa(required_isa);
     let text_blake3 = hash_pcc_text_bytes(&encoded.bytes);
     Ok(ExtendedScalarArtifact {
         isa: TargetIsa::X86_64,
@@ -2128,7 +2250,1150 @@ pub fn compile_mir_extended_scalar_superopt(
         text_bytes: encoded.bytes,
         text_blake3,
         inst_count,
+        required_isa,
+        cpuid_features,
         simd_roundtrip_verified: true,
         superopt_witness: witness,
     })
+}
+
+// ============================================================================
+// D3 (Phase 1): Multi-Range Pre-Wrap Mathematical Alias Guards (`wide/apart`)
+// & Loop Scalar Cell-Holding (`hold`)
+// ============================================================================
+
+/// Maximum loop trip count admitted by pre-wrap mathematical alias guards (matches Rattle
+/// `wide/apart.rt` `MAX_TURNS = 1 << 40`).
+pub const MAX_PREWRAP_TRIP_COUNT: u64 = 1u64 << 40;
+
+/// Maximum per-iteration byte stride admitted by pre-wrap mathematical alias guards (`1 << 20`).
+/// Guarantees `(trip_count - 1) * stride + access_width < 2^61` with ZERO possibility of u64 wrap.
+pub const MAX_PREWRAP_STRIDE: u64 = 1u64 << 20;
+
+/// Maximum pairwise alias tests emitted for a single loop (matches Rattle `hold.rt` `MAX_TESTS`).
+pub const MAX_ALIAS_GUARD_PAIRS: usize = 8;
+
+/// Maximum scalar cells simultaneously register-promoted in a single loop.
+pub const MAX_HELD_SCALAR_CELLS: usize = 6;
+
+/// Closed enum classifying whether a kernel is subject to constant-time execution discipline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KernelCtClass {
+    /// Standard kernel: runtime pre-wrap alias guards allowed.
+    NonConstantTime,
+    /// Constant-time kernel: runtime alias branching on secret offsets MUST be disabled.
+    ConstantTime,
+}
+
+/// Concrete memory access range specification for multi-range pre-wrap mathematical non-overlap
+/// checking (`wide/apart`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct PreWrapMemoryRange {
+    pub range_id: u32,
+    pub base_addr: u64,
+    pub byte_offset: u64,
+    pub stride: u64,
+    pub access_width: u64,
+    pub is_written: bool,
+    pub is_secret_offset: bool,
+}
+
+/// Result of evaluating multi-range pre-wrap mathematical non-overlap guards (`wide/apart`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PreWrapApartOutcome {
+    /// Every required `(written, other)` range pair is mathematically wrap-free and disjoint.
+    ProvenApart { pairs_checked: usize },
+    /// Either a pre-wrap arithmetic overflow bound failed or two ranges overlap.
+    OverlapOrWrapDetected {
+        range_a: u32,
+        range_b: u32,
+        reason: &'static str,
+    },
+    /// Runtime alias branching refused because `ct_class == ConstantTime` and a range carries a
+    /// secret offset.
+    DisabledForConstantTime { range_id: u32 },
+}
+
+/// Check mathematically — strictly BEFORE any wrapping 64-bit addition or multiplication — that
+/// every required pair of accessed ranges in `ranges` over `trip_count` iterations stays within
+/// `[0, u64::MAX]` without wraparound AND is pairwise disjoint (`end_a <= start_b || end_b <= start_a`).
+///
+/// Mirrors Rattle `passes/vector/src/wide/apart.rt` under Noble's pre-wrap mathematical bounds
+/// mandate (`AGENTS.md §2`) and CT runtime-branch refusal rule.
+pub fn check_pre_wrap_ranges_apart(
+    ranges: &[PreWrapMemoryRange],
+    trip_count: u64,
+    ct_class: KernelCtClass,
+) -> PreWrapApartOutcome {
+    if ct_class == KernelCtClass::ConstantTime {
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                if (ranges[i].is_written || ranges[j].is_written)
+                    && (ranges[i].is_secret_offset || ranges[j].is_secret_offset)
+                {
+                    let sec_id = if ranges[i].is_secret_offset {
+                        ranges[i].range_id
+                    } else {
+                        ranges[j].range_id
+                    };
+                    return PreWrapApartOutcome::DisabledForConstantTime { range_id: sec_id };
+                }
+            }
+        }
+    }
+
+    if trip_count == 0 {
+        return PreWrapApartOutcome::ProvenApart { pairs_checked: 0 };
+    }
+    if trip_count > MAX_PREWRAP_TRIP_COUNT {
+        let id = ranges.first().map_or(0, |r| r.range_id);
+        return PreWrapApartOutcome::OverlapOrWrapDetected {
+            range_a: id,
+            range_b: id,
+            reason: "trip_count_exceeds_prewrap_cap",
+        };
+    }
+
+    // Compute exact wrap-free `[start, end)` mathematical intervals in `[0, u64::MAX]`.
+    let mut intervals: Vec<(u32, u64, u64, bool)> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if r.access_width == 0 || r.access_width > 64 {
+            return PreWrapApartOutcome::OverlapOrWrapDetected {
+                range_a: r.range_id,
+                range_b: r.range_id,
+                reason: "invalid_access_width",
+            };
+        }
+        if r.stride > MAX_PREWRAP_STRIDE {
+            return PreWrapApartOutcome::OverlapOrWrapDetected {
+                range_a: r.range_id,
+                range_b: r.range_id,
+                reason: "stride_exceeds_prewrap_cap",
+            };
+        }
+        // Pre-wrap check 1: `byte_offset <= u64::MAX - base_addr` BEFORE adding `base_addr + byte_offset`.
+        let rem_base = u64::MAX - r.base_addr;
+        if r.byte_offset > rem_base {
+            return PreWrapApartOutcome::OverlapOrWrapDetected {
+                range_a: r.range_id,
+                range_b: r.range_id,
+                reason: "base_plus_offset_would_wrap",
+            };
+        }
+        let start = r.base_addr + r.byte_offset;
+
+        // Pre-wrap check 2: `(trip_count - 1) * stride + access_width <= u64::MAX - start`.
+        let Some(reach) = (trip_count - 1).checked_mul(r.stride) else {
+            return PreWrapApartOutcome::OverlapOrWrapDetected {
+                range_a: r.range_id,
+                range_b: r.range_id,
+                reason: "stride_reach_would_overflow",
+            };
+        };
+        let Some(span) = reach.checked_add(r.access_width) else {
+            return PreWrapApartOutcome::OverlapOrWrapDetected {
+                range_a: r.range_id,
+                range_b: r.range_id,
+                reason: "span_would_overflow",
+            };
+        };
+        let rem_start = u64::MAX - start;
+        if span > rem_start {
+            return PreWrapApartOutcome::OverlapOrWrapDetected {
+                range_a: r.range_id,
+                range_b: r.range_id,
+                reason: "start_plus_span_would_wrap",
+            };
+        }
+        let end = start + span;
+        intervals.push((r.range_id, start, end, r.is_written));
+    }
+
+    let mut pairs_checked = 0usize;
+    for i in 0..intervals.len() {
+        for j in (i + 1)..intervals.len() {
+            let (id_a, start_a, end_a, w_a) = intervals[i];
+            let (id_b, start_b, end_b, w_b) = intervals[j];
+            if !w_a && !w_b {
+                continue;
+            }
+            pairs_checked = pairs_checked.saturating_add(1);
+            if !(end_a <= start_b || end_b <= start_a) {
+                return PreWrapApartOutcome::OverlapOrWrapDetected {
+                    range_a: id_a,
+                    range_b: id_b,
+                    reason: "intervals_overlap",
+                };
+            }
+        }
+    }
+
+    PreWrapApartOutcome::ProvenApart { pairs_checked }
+}
+
+/// One loop-invariant RAM scalar cell promoted into a register across inner loop iterations (`hold`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct HeldScalarCell {
+    pub cell_id: u32,
+    pub base_vreg: VReg,
+    pub idx_vreg: VReg,
+    pub width: MirWidth,
+    pub endian: MirEndian,
+    pub is_loaded: bool,
+    pub is_stored: bool,
+    pub is_secret_offset: bool,
+    pub promoted_vreg: Option<VReg>,
+}
+
+/// MIR-level memory range accessed inside a candidate `hold` loop.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LoopAccessRangeMir {
+    pub range_id: u32,
+    pub base_vreg: VReg,
+    pub offset_vreg: Option<VReg>,
+    pub stride: u64,
+    pub access_width: u64,
+    pub is_written: bool,
+    pub is_secret_offset: bool,
+}
+
+/// Complete detection plan for loop scalar cell-holding (`hold`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CellHoldPlan {
+    pub loop_ordinal: usize,
+    pub preheader_block: BlockId,
+    pub header_block: BlockId,
+    pub body_block: BlockId,
+    pub exit_block: BlockId,
+    pub iter_vreg: VReg,
+    pub count_vreg: VReg,
+    pub cells: Vec<HeldScalarCell>,
+    pub ranges: Vec<LoopAccessRangeMir>,
+    pub guard_pairs: Vec<(usize, usize)>,
+    pub alias_branch_disabled_for_ct: bool,
+}
+
+/// Untrusted summary report produced by [`apply_loop_cell_holding`] (`execution_admitted: false`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CellHoldReport {
+    pub trust_role: &'static str,
+    pub execution_admitted: bool,
+    pub loop_ordinal: usize,
+    pub held_cells: Vec<HeldScalarCell>,
+    pub guarded_ranges: Vec<LoopAccessRangeMir>,
+    pub alias_guard_pairs: usize,
+    pub pre_wrap_guard_emitted: bool,
+    pub alias_branch_disabled_for_ct: bool,
+    pub eliminated_loop_loads: usize,
+    pub eliminated_loop_stores: usize,
+    pub required_isa: IsaRequirement,
+    pub cpuid_features: Vec<&'static str>,
+}
+
+/// Detect whether `func` contains a counted inner loop with loop-invariant RAM scalar cells
+/// eligible for Rattle-style register promotion (`hold`) guarded by pre-wrap `wide/apart` checks.
+pub fn detect_holdable_loop_cells(
+    func: &MirFunc,
+    ct_class: KernelCtClass,
+    secret_vregs: &BTreeSet<VReg>,
+) -> Option<CellHoldPlan> {
+    let (_succs, preds) = func.cfg_edges();
+
+    for lp in &func.loops {
+        if lp.body_blocks.len() != 1
+            || lp.body_entry_block != lp.latch_block
+            || !lp.body_blocks.contains(&lp.body_entry_block)
+        {
+            continue;
+        }
+        let hdr_id = lp.header_block;
+        let body_id = lp.body_entry_block;
+        let exit_id = lp.exit_block;
+
+        // Require a single outside preheader unconditionally jumping to `hdr_id` with no block params.
+        let outside_preds: Vec<BlockId> = preds[hdr_id.index()]
+            .iter()
+            .copied()
+            .filter(|&p| p != body_id && !lp.body_blocks.contains(&p))
+            .collect();
+        if outside_preds.len() != 1 {
+            continue;
+        }
+        let preheader_id = outside_preds[0];
+        let pre_blk = func.blocks.get(preheader_id.index())?;
+        let hdr_blk = func.blocks.get(hdr_id.index())?;
+        let body_blk = func.blocks.get(body_id.index())?;
+        let exit_blk = func.blocks.get(exit_id.index())?;
+
+        if !hdr_blk.params.is_empty()
+            || !body_blk.params.is_empty()
+            || !exit_blk.params.is_empty()
+        {
+            continue;
+        }
+        match &pre_blk.terminator {
+            MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
+            _ => continue,
+        }
+        match &hdr_blk.terminator {
+            MirTerminator::CondBranch {
+                cond: _,
+                then_edge,
+                else_edge,
+            } if then_edge.target == body_id
+                && then_edge.args.is_empty()
+                && else_edge.target == exit_id
+                && else_edge.args.is_empty() => {}
+            _ => continue,
+        }
+        match &body_blk.terminator {
+            MirTerminator::Jump(edge) if edge.target == hdr_id && edge.args.is_empty() => {}
+            _ => continue,
+        }
+
+        // Collect all vregs mutated inside the loop header or body.
+        let mut loop_mutated: BTreeSet<VReg> = BTreeSet::new();
+        loop_mutated.insert(lp.iter_vreg);
+        let mut has_disqualifying_inst = false;
+        for inst in hdr_blk.insts.iter().chain(body_blk.insts.iter()) {
+            if let Some(d) = inst.def() {
+                loop_mutated.insert(d);
+            }
+            match inst {
+                MirInst::Call { .. } | MirInst::BoundsCheck { .. } => {
+                    has_disqualifying_inst = true;
+                }
+                MirInst::Load {
+                    region: MirMemRegion::MmioVolatile,
+                    ..
+                }
+                | MirInst::Store {
+                    region: MirMemRegion::MmioVolatile,
+                    ..
+                } => {
+                    has_disqualifying_inst = true;
+                }
+                _ => {}
+            }
+        }
+        if has_disqualifying_inst || loop_mutated.contains(&lp.count_vreg) {
+            continue;
+        }
+
+        // Track simple affine stride expressions `v = iter * C` or `v = iter << S` in `body_blk`,
+        // plus constants defined before or inside the body.
+        let mut known_consts: BTreeMap<VReg, u64> = BTreeMap::new();
+        for inst in &pre_blk.insts {
+            if let MirInst::Const { dst, imm } = *inst {
+                if !loop_mutated.contains(&dst) {
+                    known_consts.insert(dst, imm);
+                }
+            }
+        }
+        let mut affine_strides: BTreeMap<VReg, u64> = BTreeMap::new();
+        let mut iter_updated = false;
+        let mut valid_body = true;
+
+        // Track unique cells keyed by `(base_vreg, idx_vreg, width, endian)` and all access ranges.
+        let mut cell_map: BTreeMap<(VReg, VReg, MirWidth, MirEndian), usize> = BTreeMap::new();
+        let mut cells: Vec<HeldScalarCell> = Vec::new();
+        let mut range_map: BTreeMap<(VReg, Option<VReg>, u64, u64), usize> = BTreeMap::new();
+        let mut ranges: Vec<LoopAccessRangeMir> = Vec::new();
+
+        for inst in &body_blk.insts {
+            match *inst {
+                MirInst::Const { dst, imm } => {
+                    known_consts.insert(dst, imm);
+                    affine_strides.remove(&dst);
+                }
+                MirInst::Copy { dst, src } => {
+                    if let Some(&c) = known_consts.get(&src) {
+                        known_consts.insert(dst, c);
+                    } else {
+                        known_consts.remove(&dst);
+                    }
+                    if let Some(&st) = affine_strides.get(&src) {
+                        affine_strides.insert(dst, st);
+                    } else {
+                        affine_strides.remove(&dst);
+                    }
+                }
+                MirInst::BinOp { op, dst, lhs, rhs } => {
+                    known_consts.remove(&dst);
+                    affine_strides.remove(&dst);
+                    if dst == lp.iter_vreg {
+                        let is_inc1 = op == MirBinOp::Add
+                            && ((lhs == lp.iter_vreg && known_consts.get(&rhs) == Some(&1))
+                                || (rhs == lp.iter_vreg && known_consts.get(&lhs) == Some(&1)));
+                        if !is_inc1 || iter_updated {
+                            valid_body = false;
+                            break;
+                        }
+                        iter_updated = true;
+                        continue;
+                    }
+                    if !iter_updated {
+                        if op == MirBinOp::Shl && lhs == lp.iter_vreg {
+                            if let Some(&sh) = known_consts.get(&rhs) {
+                                if sh <= 20 {
+                                    affine_strides.insert(dst, 1u64 << sh);
+                                }
+                            }
+                        } else if op == MirBinOp::Mul {
+                            if lhs == lp.iter_vreg {
+                                if let Some(&c) = known_consts.get(&rhs) {
+                                    if c <= MAX_PREWRAP_STRIDE {
+                                        affine_strides.insert(dst, c);
+                                    }
+                                }
+                            } else if rhs == lp.iter_vreg {
+                                if let Some(&c) = known_consts.get(&lhs) {
+                                    if c <= MAX_PREWRAP_STRIDE {
+                                        affine_strides.insert(dst, c);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                MirInst::UnaryOp { dst, .. } => {
+                    known_consts.remove(&dst);
+                    affine_strides.remove(&dst);
+                }
+                MirInst::Load {
+                    region: MirMemRegion::Ram,
+                    width,
+                    endian,
+                    dst,
+                    base,
+                    idx,
+                } => {
+                    known_consts.remove(&dst);
+                    affine_strides.remove(&dst);
+                    if loop_mutated.contains(&base) {
+                        valid_body = false;
+                        break;
+                    }
+                    let is_sec = secret_vregs.contains(&base)
+                        || secret_vregs.contains(&idx)
+                        || secret_vregs.contains(&lp.count_vreg);
+                    if !loop_mutated.contains(&idx) {
+                        let key = (base, idx, width, endian);
+                        if let Some(&c_idx) = cell_map.get(&key) {
+                            cells[c_idx].is_loaded = true;
+                            cells[c_idx].is_secret_offset |= is_sec;
+                        } else {
+                            let cid = cells.len() as u32;
+                            cell_map.insert(key, cells.len());
+                            cells.push(HeldScalarCell {
+                                cell_id: cid,
+                                base_vreg: base,
+                                idx_vreg: idx,
+                                width,
+                                endian,
+                                is_loaded: true,
+                                is_stored: false,
+                                is_secret_offset: is_sec,
+                                promoted_vreg: None,
+                            });
+                        }
+                        let rkey = (base, Some(idx), 0u64, width.byte_len() as u64);
+                        if let Some(&r_idx) = range_map.get(&rkey) {
+                            ranges[r_idx].is_secret_offset |= is_sec;
+                        } else {
+                            let rid = ranges.len() as u32;
+                            range_map.insert(rkey, ranges.len());
+                            ranges.push(LoopAccessRangeMir {
+                                range_id: rid,
+                                base_vreg: base,
+                                offset_vreg: Some(idx),
+                                stride: 0,
+                                access_width: width.byte_len() as u64,
+                                is_written: false,
+                                is_secret_offset: is_sec,
+                            });
+                        }
+                    } else if let Some(&stride) = affine_strides.get(&idx) {
+                        let rkey = (base, None, stride, width.byte_len() as u64);
+                        if let Some(&r_idx) = range_map.get(&rkey) {
+                            ranges[r_idx].is_secret_offset |= is_sec;
+                        } else {
+                            let rid = ranges.len() as u32;
+                            range_map.insert(rkey, ranges.len());
+                            ranges.push(LoopAccessRangeMir {
+                                range_id: rid,
+                                base_vreg: base,
+                                offset_vreg: None,
+                                stride,
+                                access_width: width.byte_len() as u64,
+                                is_written: false,
+                                is_secret_offset: is_sec,
+                            });
+                        }
+                    } else {
+                        valid_body = false;
+                        break;
+                    }
+                }
+                MirInst::Store {
+                    region: MirMemRegion::Ram,
+                    width,
+                    endian,
+                    base,
+                    idx,
+                    val: _,
+                } => {
+                    if loop_mutated.contains(&base) {
+                        valid_body = false;
+                        break;
+                    }
+                    let is_sec = secret_vregs.contains(&base)
+                        || secret_vregs.contains(&idx)
+                        || secret_vregs.contains(&lp.count_vreg);
+                    if !loop_mutated.contains(&idx) {
+                        let key = (base, idx, width, endian);
+                        if let Some(&c_idx) = cell_map.get(&key) {
+                            cells[c_idx].is_stored = true;
+                            cells[c_idx].is_secret_offset |= is_sec;
+                        } else {
+                            let cid = cells.len() as u32;
+                            cell_map.insert(key, cells.len());
+                            cells.push(HeldScalarCell {
+                                cell_id: cid,
+                                base_vreg: base,
+                                idx_vreg: idx,
+                                width,
+                                endian,
+                                is_loaded: false,
+                                is_stored: true,
+                                is_secret_offset: is_sec,
+                                promoted_vreg: None,
+                            });
+                        }
+                        let rkey = (base, Some(idx), 0u64, width.byte_len() as u64);
+                        if let Some(&r_idx) = range_map.get(&rkey) {
+                            ranges[r_idx].is_written = true;
+                            ranges[r_idx].is_secret_offset |= is_sec;
+                        } else {
+                            let rid = ranges.len() as u32;
+                            range_map.insert(rkey, ranges.len());
+                            ranges.push(LoopAccessRangeMir {
+                                range_id: rid,
+                                base_vreg: base,
+                                offset_vreg: Some(idx),
+                                stride: 0,
+                                access_width: width.byte_len() as u64,
+                                is_written: true,
+                                is_secret_offset: is_sec,
+                            });
+                        }
+                    } else if let Some(&stride) = affine_strides.get(&idx) {
+                        let rkey = (base, None, stride, width.byte_len() as u64);
+                        if let Some(&r_idx) = range_map.get(&rkey) {
+                            ranges[r_idx].is_written = true;
+                            ranges[r_idx].is_secret_offset |= is_sec;
+                        } else {
+                            let rid = ranges.len() as u32;
+                            range_map.insert(rkey, ranges.len());
+                            ranges.push(LoopAccessRangeMir {
+                                range_id: rid,
+                                base_vreg: base,
+                                offset_vreg: None,
+                                stride,
+                                access_width: width.byte_len() as u64,
+                                is_written: true,
+                                is_secret_offset: is_sec,
+                            });
+                        }
+                    } else {
+                        valid_body = false;
+                        break;
+                    }
+                }
+                MirInst::Nop => {}
+                MirInst::Load { .. }
+                | MirInst::Store { .. }
+                | MirInst::BoundsCheck { .. }
+                | MirInst::Call { .. } => {
+                    valid_body = false;
+                    break;
+                }
+            }
+        }
+
+        if !valid_body || !iter_updated || cells.is_empty() || cells.len() > MAX_HELD_SCALAR_CELLS {
+            continue;
+        }
+
+        // Reject mixed widths/endians at the exact same `(base, idx)` to prevent partial-cell aliasing.
+        let mut base_idx_seen: BTreeMap<(VReg, VReg), (MirWidth, MirEndian)> = BTreeMap::new();
+        let mut cell_conflict = false;
+        for c in &cells {
+            if let Some(&(w, e)) = base_idx_seen.get(&(c.base_vreg, c.idx_vreg)) {
+                if w != c.width || e != c.endian {
+                    cell_conflict = true;
+                    break;
+                }
+            } else {
+                base_idx_seen.insert((c.base_vreg, c.idx_vreg), (c.width, c.endian));
+            }
+        }
+        if cell_conflict {
+            continue;
+        }
+
+        // Collect every required `(a, b)` alias guard pair: one is a cell (`stride == 0`) and at
+        // least one is written (exact Rattle `hold.rt` `needs_test` rule).
+        let mut guard_pairs = Vec::new();
+        for i in 0..ranges.len() {
+            for j in (i + 1)..ranges.len() {
+                if (ranges[i].stride == 0 || ranges[j].stride == 0)
+                    && (ranges[i].is_written || ranges[j].is_written)
+                {
+                    guard_pairs.push((i, j));
+                }
+            }
+        }
+        if guard_pairs.len() > MAX_ALIAS_GUARD_PAIRS {
+            continue;
+        }
+
+        // Constant-time guard: disable runtime alias branching if `ConstantTime` and any guard
+        // pair depends on a secret offset/pointer/count.
+        let alias_branch_disabled_for_ct = ct_class == KernelCtClass::ConstantTime
+            && guard_pairs
+                .iter()
+                .any(|&(i, j)| ranges[i].is_secret_offset || ranges[j].is_secret_offset);
+
+        return Some(CellHoldPlan {
+            loop_ordinal: lp.ordinal,
+            preheader_block: preheader_id,
+            header_block: hdr_id,
+            body_block: body_id,
+            exit_block: exit_id,
+            iter_vreg: lp.iter_vreg,
+            count_vreg: lp.count_vreg,
+            cells,
+            ranges,
+            guard_pairs,
+            alias_branch_disabled_for_ct,
+        });
+    }
+
+    None
+}
+
+fn alloc_mir_vreg(func: &mut MirFunc) -> Result<VReg, SharedRaError> {
+    if func.num_vregs >= MAX_MIR_VREGS {
+        return Err(SharedRaError::InvalidMir {
+            detail: format!("vreg count exceeds MAX_MIR_VREGS ({MAX_MIR_VREGS})"),
+        });
+    }
+    let v = VReg(func.num_vregs);
+    func.vreg_classes.push(RegClass::Gpr);
+    func.num_vregs += 1;
+    Ok(v)
+}
+
+fn alloc_mir_block(func: &mut MirFunc, loop_depth: u32) -> Result<BlockId, SharedRaError> {
+    if func.blocks.len() >= MAX_MIR_BLOCKS as usize {
+        return Err(SharedRaError::InvalidMir {
+            detail: format!("block count exceeds MAX_MIR_BLOCKS ({MAX_MIR_BLOCKS})"),
+        });
+    }
+    let id = BlockId(func.blocks.len() as u32);
+    func.blocks.push(MirBlock {
+        id,
+        params: Vec::new(),
+        insts: Vec::new(),
+        terminator: MirTerminator::Trap { code: 0 },
+        loop_depth,
+    });
+    Ok(id)
+}
+
+fn width_truncation_mask(w: MirWidth) -> Option<u64> {
+    match w {
+        MirWidth::U8 => Some(0xFF),
+        MirWidth::U16 => Some(0xFFFF),
+        MirWidth::U32 => Some(0xFFFF_FFFF),
+        MirWidth::U64 => None,
+    }
+}
+
+/// Apply Rattle-inspired loop scalar cell-holding (`hold`) with multi-range **pre-wrap
+/// mathematical** non-overlap guards (`wide/apart`) directly to a [`MirFunc`].
+///
+/// - Guards `count > 0` (preventing spurious prologue loads / epilogue stores on 0-trip loops)
+///   and `count <= MAX_PREWRAP_TRIP_COUNT` BEFORE any address span multiplication.
+/// - Checks `offset <= u64::MAX - base` and `span <= u64::MAX - start` BEFORE adding, then checks
+///   pairwise `end_a <= start_b || end_b <= start_a`; falls back to the exact original scalar loop
+///   whenever overlapping or wrap-unsafe.
+/// - On `KernelCtClass::ConstantTime` with secret-dependent alias offsets, disables runtime alias
+///   branching fail-closed and returns `func` unchanged with `alias_branch_disabled_for_ct: true`.
+pub fn apply_loop_cell_holding(
+    func: &MirFunc,
+    ct_class: KernelCtClass,
+    secret_vregs: &BTreeSet<VReg>,
+) -> Result<(MirFunc, CellHoldReport), SharedRaError> {
+    func.validate()?;
+    let Some(plan) = detect_holdable_loop_cells(func, ct_class, secret_vregs) else {
+        return Ok((
+            func.clone(),
+            CellHoldReport {
+                trust_role: "untrusted_compiler_zero_lean_emission",
+                execution_admitted: false,
+                loop_ordinal: 0,
+                held_cells: Vec::new(),
+                guarded_ranges: Vec::new(),
+                alias_guard_pairs: 0,
+                pre_wrap_guard_emitted: false,
+                alias_branch_disabled_for_ct: false,
+                eliminated_loop_loads: 0,
+                eliminated_loop_stores: 0,
+                required_isa: IsaRequirement::BaselineX86_64,
+                cpuid_features: cpuid_features_for_isa(IsaRequirement::BaselineX86_64),
+            },
+        ));
+    };
+
+    if plan.alias_branch_disabled_for_ct {
+        return Ok((
+            func.clone(),
+            CellHoldReport {
+                trust_role: "untrusted_compiler_zero_lean_emission",
+                execution_admitted: false,
+                loop_ordinal: plan.loop_ordinal,
+                held_cells: Vec::new(),
+                guarded_ranges: plan.ranges,
+                alias_guard_pairs: plan.guard_pairs.len(),
+                pre_wrap_guard_emitted: false,
+                alias_branch_disabled_for_ct: true,
+                eliminated_loop_loads: 0,
+                eliminated_loop_stores: 0,
+                required_isa: IsaRequirement::BaselineX86_64,
+                cpuid_features: cpuid_features_for_isa(IsaRequirement::BaselineX86_64),
+            },
+        ));
+    }
+
+    let mut out = func.clone();
+    let outer_depth = out.blocks[plan.preheader_block.index()].loop_depth;
+    let inner_depth = out.blocks[plan.header_block.index()].loop_depth;
+
+    // Allocate fast-path blocks: prologue -> fast_hdr -> fast_body -> fast_epilogue -> exit.
+    // Original `plan.header_block` + `plan.body_block` stay untouched as the exact fallback loop!
+    let fast_prologue = alloc_mir_block(&mut out, outer_depth)?;
+    let fast_hdr = alloc_mir_block(&mut out, inner_depth)?;
+    let fast_body = alloc_mir_block(&mut out, inner_depth)?;
+    let fast_epilogue = alloc_mir_block(&mut out, outer_depth)?;
+    let fallback_hdr = plan.header_block;
+
+    // Start building pre-wrap guard chain right after `plan.preheader_block`.
+    let guard_entry = alloc_mir_block(&mut out, outer_depth)?;
+    out.blocks[plan.preheader_block.index()].terminator =
+        MirTerminator::Jump(BlockArgEdge::plain(guard_entry));
+
+    // Guard 1: `count == 0` -> jump directly to `plan.exit_block` (zero spurious memory access!).
+    let mut cur_blk = guard_entry;
+    let zero_v = alloc_mir_vreg(&mut out)?;
+    let count_pos_v = alloc_mir_vreg(&mut out)?;
+    let check_cap_blk = alloc_mir_block(&mut out, outer_depth)?;
+    out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+        dst: zero_v,
+        imm: 0,
+    });
+    out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+        op: MirBinOp::Ne,
+        dst: count_pos_v,
+        lhs: plan.count_vreg,
+        rhs: zero_v,
+    });
+    out.blocks[cur_blk.index()].terminator = MirTerminator::CondBranch {
+        cond: count_pos_v,
+        then_edge: BlockArgEdge::plain(check_cap_blk),
+        else_edge: BlockArgEdge::plain(plan.exit_block),
+    };
+    cur_blk = check_cap_blk;
+
+    // Guard 2: `count <= MAX_PREWRAP_TRIP_COUNT`, else branch to fallback scalar loop.
+    let max_trips_v = alloc_mir_vreg(&mut out)?;
+    let cap_ok_v = alloc_mir_vreg(&mut out)?;
+    let after_cap_blk = alloc_mir_block(&mut out, outer_depth)?;
+    out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+        dst: max_trips_v,
+        imm: MAX_PREWRAP_TRIP_COUNT,
+    });
+    out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+        op: MirBinOp::Ule,
+        dst: cap_ok_v,
+        lhs: plan.count_vreg,
+        rhs: max_trips_v,
+    });
+    out.blocks[cur_blk.index()].terminator = MirTerminator::CondBranch {
+        cond: cap_ok_v,
+        then_edge: BlockArgEdge::plain(after_cap_blk),
+        else_edge: BlockArgEdge::plain(fallback_hdr),
+    };
+    cur_blk = after_cap_blk;
+
+    // Guard 3: Pre-wrap mathematical `[start_i, end_i)` bounds & pairwise non-overlap checks.
+    let mut needed_ranges: BTreeSet<usize> = BTreeSet::new();
+    for &(i, j) in &plan.guard_pairs {
+        needed_ranges.insert(i);
+        needed_ranges.insert(j);
+    }
+
+    let mut range_bounds: BTreeMap<usize, (VReg, VReg)> = BTreeMap::new();
+    let max_u64_v = alloc_mir_vreg(&mut out)?;
+    let one_v = alloc_mir_vreg(&mut out)?;
+    let fewer_v = alloc_mir_vreg(&mut out)?;
+    if !needed_ranges.is_empty() {
+        out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+            dst: max_u64_v,
+            imm: u64::MAX,
+        });
+        out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+            dst: one_v,
+            imm: 1,
+        });
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Sub,
+            dst: fewer_v,
+            lhs: plan.count_vreg,
+            rhs: one_v,
+        });
+    }
+
+    for &r_idx in &needed_ranges {
+        let r = &plan.ranges[r_idx];
+        // Pre-wrap check on `base + offset`: `offset <= u64::MAX - base` BEFORE adding.
+        let start_v = if let Some(off_v) = r.offset_vreg {
+            let rem_base = alloc_mir_vreg(&mut out)?;
+            let off_ok = alloc_mir_vreg(&mut out)?;
+            let next_blk = alloc_mir_block(&mut out, outer_depth)?;
+            out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+                op: MirBinOp::Sub,
+                dst: rem_base,
+                lhs: max_u64_v,
+                rhs: r.base_vreg,
+            });
+            out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+                op: MirBinOp::Ule,
+                dst: off_ok,
+                lhs: off_v,
+                rhs: rem_base,
+            });
+            out.blocks[cur_blk.index()].terminator = MirTerminator::CondBranch {
+                cond: off_ok,
+                then_edge: BlockArgEdge::plain(next_blk),
+                else_edge: BlockArgEdge::plain(fallback_hdr),
+            };
+            cur_blk = next_blk;
+
+            let s_v = alloc_mir_vreg(&mut out)?;
+            out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+                op: MirBinOp::Add,
+                dst: s_v,
+                lhs: r.base_vreg,
+                rhs: off_v,
+            });
+            s_v
+        } else {
+            r.base_vreg
+        };
+
+        // Compute wrap-free `span = (count - 1) * stride + access_width`.
+        let span_v = alloc_mir_vreg(&mut out)?;
+        if r.stride == 0 {
+            out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+                dst: span_v,
+                imm: r.access_width,
+            });
+        } else {
+            let stride_v = alloc_mir_vreg(&mut out)?;
+            let reach_v = alloc_mir_vreg(&mut out)?;
+            let width_v = alloc_mir_vreg(&mut out)?;
+            out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+                dst: stride_v,
+                imm: r.stride,
+            });
+            out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+                op: MirBinOp::Mul,
+                dst: reach_v,
+                lhs: fewer_v,
+                rhs: stride_v,
+            });
+            out.blocks[cur_blk.index()].insts.push(MirInst::Const {
+                dst: width_v,
+                imm: r.access_width,
+            });
+            out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+                op: MirBinOp::Add,
+                dst: span_v,
+                lhs: reach_v,
+                rhs: width_v,
+            });
+        }
+
+        // Pre-wrap check on `start + span`: `span <= u64::MAX - start` BEFORE adding.
+        let rem_start = alloc_mir_vreg(&mut out)?;
+        let span_ok = alloc_mir_vreg(&mut out)?;
+        let next_blk = alloc_mir_block(&mut out, outer_depth)?;
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Sub,
+            dst: rem_start,
+            lhs: max_u64_v,
+            rhs: start_v,
+        });
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Ule,
+            dst: span_ok,
+            lhs: span_v,
+            rhs: rem_start,
+        });
+        out.blocks[cur_blk.index()].terminator = MirTerminator::CondBranch {
+            cond: span_ok,
+            then_edge: BlockArgEdge::plain(next_blk),
+            else_edge: BlockArgEdge::plain(fallback_hdr),
+        };
+        cur_blk = next_blk;
+
+        let end_v = alloc_mir_vreg(&mut out)?;
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Add,
+            dst: end_v,
+            lhs: start_v,
+            rhs: span_v,
+        });
+        range_bounds.insert(r_idx, (start_v, end_v));
+    }
+
+    // Pairwise disjointness checks: `end_a <= start_b || end_b <= start_a`.
+    for &(i, j) in &plan.guard_pairs {
+        let (start_a, end_a) = range_bounds[&i];
+        let (start_b, end_b) = range_bounds[&j];
+        let a_before_b = alloc_mir_vreg(&mut out)?;
+        let b_before_a = alloc_mir_vreg(&mut out)?;
+        let apart_ok = alloc_mir_vreg(&mut out)?;
+        let next_blk = alloc_mir_block(&mut out, outer_depth)?;
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Ule,
+            dst: a_before_b,
+            lhs: end_a,
+            rhs: start_b,
+        });
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Ule,
+            dst: b_before_a,
+            lhs: end_b,
+            rhs: start_a,
+        });
+        out.blocks[cur_blk.index()].insts.push(MirInst::BinOp {
+            op: MirBinOp::Bor,
+            dst: apart_ok,
+            lhs: a_before_b,
+            rhs: b_before_a,
+        });
+        out.blocks[cur_blk.index()].terminator = MirTerminator::CondBranch {
+            cond: apart_ok,
+            then_edge: BlockArgEdge::plain(next_blk),
+            else_edge: BlockArgEdge::plain(fallback_hdr),
+        };
+        cur_blk = next_blk;
+    }
+
+    // All pre-wrap guards passed! Enter `fast_prologue`.
+    out.blocks[cur_blk.index()].terminator = MirTerminator::Jump(BlockArgEdge::plain(fast_prologue));
+
+    // Allocate promoted register VReg per held cell and emit clean prologue loads & epilogue stores.
+    let mut held_cells = plan.cells;
+    let mut cell_lookup: BTreeMap<(VReg, VReg, MirWidth, MirEndian), (VReg, MirWidth)> =
+        BTreeMap::new();
+    for cell in &mut held_cells {
+        let promoted = alloc_mir_vreg(&mut out)?;
+        cell.promoted_vreg = Some(promoted);
+        cell_lookup.insert(
+            (cell.base_vreg, cell.idx_vreg, cell.width, cell.endian),
+            (promoted, cell.width),
+        );
+        if cell.is_loaded {
+            out.blocks[fast_prologue.index()].insts.push(MirInst::Load {
+                region: MirMemRegion::Ram,
+                width: cell.width,
+                endian: cell.endian,
+                dst: promoted,
+                base: cell.base_vreg,
+                idx: cell.idx_vreg,
+            });
+        }
+        if cell.is_stored {
+            out.blocks[fast_epilogue.index()].insts.push(MirInst::Store {
+                region: MirMemRegion::Ram,
+                width: cell.width,
+                endian: cell.endian,
+                base: cell.base_vreg,
+                idx: cell.idx_vreg,
+                val: promoted,
+            });
+        }
+    }
+    out.blocks[fast_prologue.index()].insts.push(MirInst::Const {
+        dst: plan.iter_vreg,
+        imm: 0,
+    });
+    out.blocks[fast_prologue.index()].terminator = MirTerminator::Jump(BlockArgEdge::plain(fast_hdr));
+    out.blocks[fast_epilogue.index()].terminator =
+        MirTerminator::Jump(BlockArgEdge::plain(plan.exit_block));
+
+    // Populate `fast_hdr` as a copy of the original loop header targeting `fast_body` / `fast_epilogue`.
+    let orig_hdr_insts = out.blocks[plan.header_block.index()].insts.clone();
+    let orig_hdr_cond = match out.blocks[plan.header_block.index()].terminator {
+        MirTerminator::CondBranch { cond, .. } => cond,
+        _ => {
+            return Err(SharedRaError::InvalidMir {
+                detail: "cell-hold header missing CondBranch".to_string(),
+            })
+        }
+    };
+    out.blocks[fast_hdr.index()].insts = orig_hdr_insts;
+    out.blocks[fast_hdr.index()].terminator = MirTerminator::CondBranch {
+        cond: orig_hdr_cond,
+        then_edge: BlockArgEdge::plain(fast_body),
+        else_edge: BlockArgEdge::plain(fast_epilogue),
+    };
+
+    // Populate `fast_body`, replacing held-cell Loads/Stores with pure register Copies (with
+    // exact width masking for sub-64-bit stores).
+    let orig_body_insts = out.blocks[plan.body_block.index()].insts.clone();
+    let mut eliminated_loop_loads = 0usize;
+    let mut eliminated_loop_stores = 0usize;
+    for inst in orig_body_insts {
+        match inst {
+            MirInst::Load {
+                region: MirMemRegion::Ram,
+                width,
+                endian,
+                dst,
+                base,
+                idx,
+            } => {
+                if let Some(&(promoted, _)) = cell_lookup.get(&(base, idx, width, endian)) {
+                    out.blocks[fast_body.index()].insts.push(MirInst::Copy {
+                        dst,
+                        src: promoted,
+                    });
+                    eliminated_loop_loads = eliminated_loop_loads.saturating_add(1);
+                } else {
+                    out.blocks[fast_body.index()].insts.push(MirInst::Load {
+                        region: MirMemRegion::Ram,
+                        width,
+                        endian,
+                        dst,
+                        base,
+                        idx,
+                    });
+                }
+            }
+            MirInst::Store {
+                region: MirMemRegion::Ram,
+                width,
+                endian,
+                base,
+                idx,
+                val,
+            } => {
+                if let Some(&(promoted, w)) = cell_lookup.get(&(base, idx, width, endian)) {
+                    if let Some(mask) = width_truncation_mask(w) {
+                        let mask_v = alloc_mir_vreg(&mut out)?;
+                        out.blocks[fast_body.index()].insts.push(MirInst::Const {
+                            dst: mask_v,
+                            imm: mask,
+                        });
+                        out.blocks[fast_body.index()].insts.push(MirInst::BinOp {
+                            op: MirBinOp::Band,
+                            dst: promoted,
+                            lhs: val,
+                            rhs: mask_v,
+                        });
+                    } else {
+                        out.blocks[fast_body.index()].insts.push(MirInst::Copy {
+                            dst: promoted,
+                            src: val,
+                        });
+                    }
+                    eliminated_loop_stores = eliminated_loop_stores.saturating_add(1);
+                } else {
+                    out.blocks[fast_body.index()].insts.push(MirInst::Store {
+                        region: MirMemRegion::Ram,
+                        width,
+                        endian,
+                        base,
+                        idx,
+                        val,
+                    });
+                }
+            }
+            other => out.blocks[fast_body.index()].insts.push(other),
+        }
+    }
+    out.blocks[fast_body.index()].terminator = MirTerminator::Jump(BlockArgEdge::plain(fast_hdr));
+
+    // Register the new fast loop in `out.loops` so liveness & region-tree DP recognize its back-edge.
+    let mut fast_body_blocks = BTreeSet::new();
+    fast_body_blocks.insert(fast_body);
+    let fast_ordinal = out.loops.len();
+    let orig_meta = &func.loops[plan.loop_ordinal];
+    out.loops.push(MirLoopMeta {
+        ordinal: fast_ordinal,
+        header_block: fast_hdr,
+        body_entry_block: fast_body,
+        latch_block: fast_body,
+        exit_block: fast_epilogue,
+        iter_vreg: orig_meta.iter_vreg,
+        count_vreg: orig_meta.count_vreg,
+        iter_slot: orig_meta.iter_slot,
+        count_slot: orig_meta.count_slot,
+        body_blocks: fast_body_blocks,
+    });
+
+    out.validate()?;
+
+    Ok((
+        out,
+        CellHoldReport {
+            trust_role: "untrusted_compiler_zero_lean_emission",
+            execution_admitted: false,
+            loop_ordinal: plan.loop_ordinal,
+            held_cells,
+            guarded_ranges: plan.ranges,
+            alias_guard_pairs: plan.guard_pairs.len(),
+            pre_wrap_guard_emitted: true,
+            alias_branch_disabled_for_ct: false,
+            eliminated_loop_loads,
+            eliminated_loop_stores,
+            required_isa: IsaRequirement::BaselineX86_64,
+            cpuid_features: cpuid_features_for_isa(IsaRequirement::BaselineX86_64),
+        },
+    ))
+}
+
+/// Apply loop scalar cell-holding (`hold`) + pre-wrap mathematical alias guards and lower the
+/// resulting MIR to x86-64 machine code via [`X86_64BackendKit`], updating `report.required_isa`
+/// and `report.cpuid_features` directly from the decoded emitted instructions.
+pub fn compile_mir_cell_held_x86_64(
+    func: &MirFunc,
+    policy: RegAllocPolicy,
+    ct_class: KernelCtClass,
+    secret_vregs: &BTreeSet<VReg>,
+) -> Result<(LoweredMachineCode, CellHoldReport), SharedRaError> {
+    let (held_mir, mut report) = apply_loop_cell_holding(func, ct_class, secret_vregs)?;
+    let kit = X86_64BackendKit;
+    let lowered = compile_mir_with_kit(&held_mir, &kit, policy, None)?;
+    let required_isa = derive_simd_bytes_required_isa(&lowered.text_bytes)?;
+    report.required_isa = required_isa;
+    report.cpuid_features = cpuid_features_for_isa(required_isa);
+    Ok((lowered, report))
 }

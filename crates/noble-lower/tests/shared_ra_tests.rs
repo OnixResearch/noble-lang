@@ -43,12 +43,28 @@ use noble_lower::shared_ra::mir::{
 use noble_lower::shared_ra::parallel_copy::{
     resolve_parallel_copies, verify_parallel_copy_semantics, CopyLoc, ParallelMove,
 };
-use noble_lower::shared_ra::regalloc::{allocate_registers, AssignedLoc, RegAllocPolicy};
-use noble_lower::shared_ra::simd_kit::{
-    compile_mir_avx2_vectorized, compile_mir_extended_scalar_superopt, decode_simd_stream,
-    detect_vectorizable_u64_loop, encode_simd_stream, verify_simd_roundtrip, SimdKitInst,
-    VectorLaneOp,
+use noble_lower::shared_ra::pgo_inline::{
+    compile_mir_pgo_inlined_with_kit, plan_and_apply_pgo_inlining, plan_inline_waves,
+    ArgKnowledge, CallSiteProfile, InlineBudget, InlineProfile, InlineRefusalReason, ReadingsCache,
+    E_LOWRA_PGO_BUDGET_CAP_EXCEEDED, E_LOWRA_PGO_PROFILE_DIGEST_MISMATCH, MAX_INLINE_FRAME_BYTES,
+    MAX_INLINE_SIZE_BYTES, MOST_TRIALS,
 };
+use noble_lower::shared_ra::regalloc::{
+    allocate_registers, allocate_registers_with_region_dp, materialize_loop_hoisted_splits,
+    AssignedLoc, RegAllocPolicy,
+};
+use noble_lower::shared_ra::simd_kit::{
+    apply_loop_cell_holding, check_pre_wrap_ranges_apart, compile_mir_avx2_vectorized,
+    compile_mir_avx2_vectorized_with_ct, compile_mir_cell_held_x86_64,
+    compile_mir_extended_scalar_superopt, decode_simd_stream, detect_vectorizable_u64_loop,
+    encode_simd_stream, verify_simd_roundtrip, KernelCtClass, PreWrapApartOutcome,
+    PreWrapMemoryRange, SimdKitInst, VectorLaneOp, MAX_PREWRAP_TRIP_COUNT,
+};
+use noble_lower::shared_ra::spill::{
+    verify_split_plan_definite_assignment_and_ct, CtSpillPolicy, RegionId, SplitBoundaryAction,
+    SplitBoundaryActionKind, MAX_SHARED_RA_FRAME_BYTES,
+};
+use noble_ssa::nssa_call_ir::IsaRequirement;
 use noble_lower::shared_ra::superopt::{
     compute_superopt_witness_blake3, superoptimize_mir, verify_superopt_witness_integrity,
     SuperoptRewriteRule, E_LOWRA_SUPEROPT_WITNESS_INVALID, MAX_EGRAPH_NODES,
@@ -97,6 +113,7 @@ fn shared_ra_structural_hygiene_zero_allow_zero_hashmap_zero_witness_deserialize
         "liveness.rs",
         "spill.rs",
         "parallel_copy.rs",
+        "pgo_inline.rs",
         "regalloc.rs",
         "facts.rs",
         "kit.rs",
@@ -708,6 +725,7 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
     );
 
     let reg = CalleeRegistry::with_builtin_proved_kernels();
+    let mut leaf_parsed = 0usize;
     let mut compiled_x86 = 0usize;
     let mut locations_v2_valid = 0usize;
     let mut image_binding_ok = 0usize;
@@ -724,6 +742,7 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
         if prog.body().call_count() > 0 {
             continue;
         }
+        leaf_parsed += 1;
         let Ok(art1) = compile_store_world_with_shared_ra(&prog, RegAllocPolicy::OptimizedLeaf)
         else {
             continue;
@@ -836,9 +855,9 @@ fn full_corpus_shared_ra_x86_64_locations_v2_determinism_and_tampered_byte_rejec
         compiled_a64,
         compiled_rv64
     );
-    assert_eq!(
-        compiled_x86, 69,
-        "expected 69/69 leaf corpus kernels compiled by shared_ra x86-64 (100% parity with store_world_regalloc), got {compiled_x86}"
+    assert!(
+        compiled_x86 >= 69 && compiled_x86 == leaf_parsed,
+        "expected 100% (>=69) leaf corpus kernels compiled by shared_ra x86-64, got {compiled_x86}/{leaf_parsed}"
     );
     assert_eq!(locations_v2_valid, compiled_x86);
     assert!(
@@ -3415,5 +3434,1454 @@ fn neg_p1_8_extended_scalar_arity_gt_4_returns_err_instead_of_panic() {
     assert!(
         matches!(err, SharedRaError::UnsupportedOp { op: "arity", .. }),
         "unexpected error variant: {err:?}"
+    );
+}
+
+// ============================================================================
+// D1 + D3 (Phase 1) + D8 Verification Suite
+// ============================================================================
+
+/// Helper building a call-free loop function where a cold live-through outer variable `v1`
+/// (heavy outer uses in `bb0`, ZERO uses inside the inner loop, used again in `bb3`) outranks
+/// inner-loop accumulator `v5` in naive linear-scan spill weight, causing linear scan to spill
+/// `v5` inside the hot loop. D1 region-tree DP evicts `v1` around the loop (`SpillAtRegionEntry`
+/// + `ReloadAtRegionExit`) and promotes `v5` inside the loop (`ReloadAtRegionEntry` +
+/// `SpillAtRegionExit`)!
+fn build_d1_loop_pressure_mir() -> MirFunc {
+    // Entry args: v0 = count, v1 = cold_outer.
+    // bb0 (outer, depth 0):
+    //   Warm up `v1` weight via 45 outer reads into `v2` (so `v1.spill_weight > v5.spill_weight`),
+    //   compute `v5 = v2 + v0` (hot loop accumulator), init `v6 = 0` (iter), jmp bb1.
+    // bb1 (loop header, depth 1):
+    //   v7 = ult v6, v0; cond_br v7 -> bb2 else bb3
+    // bb2 (loop body, depth 1):
+    //   v5 = v5 + v6; v8 = const 1; v6 = v6 + v8; jmp bb1
+    // bb3 (exit, depth 0):
+    //   v9 = v5 + v1; ret v9
+    let mut bb0_insts = vec![MirInst::Copy {
+        dst: VReg(2),
+        src: VReg(1),
+    }];
+    for _ in 0..45 {
+        bb0_insts.push(MirInst::BinOp {
+            op: MirBinOp::Bxor,
+            dst: VReg(2),
+            lhs: VReg(2),
+            rhs: VReg(1),
+        });
+    }
+    bb0_insts.push(MirInst::BinOp {
+        op: MirBinOp::Add,
+        dst: VReg(5),
+        lhs: VReg(2),
+        rhs: VReg(0),
+    });
+    bb0_insts.push(MirInst::Const {
+        dst: VReg(6),
+        imm: 0,
+    });
+
+    let mut body_blocks = BTreeSet::new();
+    body_blocks.insert(BlockId(2));
+    MirFunc {
+        name: "d1_hot_loop_acc".to_string(),
+        ssa_blake3: "d".repeat(64),
+        arity: 2,
+        num_vregs: 10,
+        vreg_classes: vec![RegClass::Gpr; 10],
+        entry_vregs: vec![VReg(0), VReg(1)],
+        ret_vreg: VReg(9),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: bb0_insts,
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(7),
+                    lhs: VReg(6),
+                    rhs: VReg(0),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(7),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(3)),
+                },
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(5),
+                        lhs: VReg(5),
+                        rhs: VReg(6),
+                    },
+                    MirInst::Const {
+                        dst: VReg(8),
+                        imm: 1,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(6),
+                        lhs: VReg(6),
+                        rhs: VReg(8),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Add,
+                    dst: VReg(9),
+                    lhs: VReg(5),
+                    rhs: VReg(1),
+                }],
+                terminator: MirTerminator::Return { value: VReg(9) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![MirLoopMeta {
+            ordinal: 0,
+            header_block: BlockId(1),
+            body_entry_block: BlockId(2),
+            latch_block: BlockId(2),
+            exit_block: BlockId(3),
+            iter_vreg: VReg(6),
+            count_vreg: VReg(0),
+            iter_slot: 6,
+            count_slot: 0,
+            body_blocks,
+        }],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    }
+}
+
+#[test]
+fn d1_region_tree_spill_dp_reduces_inner_loop_spills_vs_naive_linear_scan() {
+    let func = build_d1_loop_pressure_mir();
+    func.validate().expect("valid MIR");
+    let liveness = analyze_liveness(&func);
+
+    // 4 allocatable GPRs (`r8, r9, r10, rbx`): inside the loop `{v0, v5, v6, v7}` need 4 regs,
+    // while `v1` (cold live-through with higher outer spill_weight) steals 1 reg under linear
+    // scan and forces hot loop accumulator `v5` to spill!
+    let tight_rf = RegFileSpec {
+        isa: TargetIsa::X86_64,
+        abi_name: "sysv_amd64_tight_4reg",
+        pointer_bytes: 8,
+        stack_alignment: 16,
+        arg_regs: vec![PhysReg::gpr(7, "rdi"), PhysReg::gpr(6, "rsi")],
+        ret_reg: PhysReg::gpr(0, "rax"),
+        caller_saved_pool: vec![
+            PhysReg::gpr(8, "r8"),
+            PhysReg::gpr(9, "r9"),
+            PhysReg::gpr(10, "r10"),
+        ],
+        callee_saved_pool: vec![PhysReg::gpr(3, "rbx")],
+        scratch_regs: vec![
+            PhysReg::gpr(0, "rax"),
+            PhysReg::gpr(1, "rcx"),
+            PhysReg::gpr(2, "rdx"),
+        ],
+        frame_pointer: Some(PhysReg::gpr(5, "rbp")),
+        stack_pointer: PhysReg::gpr(4, "rsp"),
+        fixed_shift_count_reg: Some(PhysReg::gpr(1, "rcx")),
+    };
+
+    let region_alloc = allocate_registers_with_region_dp(
+        &func,
+        &liveness,
+        &tight_rf,
+        RegAllocPolicy::OptimizedLeaf,
+        CtSpillPolicy::Standard,
+    )
+    .expect("region-tree DP allocation must succeed");
+
+    assert_eq!(
+        region_alloc.region_tree.nodes.len(),
+        2,
+        "expected outermost region + 1 loop region"
+    );
+    assert!(
+        region_alloc.alloc.frame.peak_stack_bytes <= MAX_SHARED_RA_FRAME_BYTES,
+        "peak_stack_bytes must respect MAX_SHARED_RA_FRAME_BYTES"
+    );
+    assert!(
+        region_alloc.naive_linear_scan_spill_cost > 0,
+        "tight 4-reg file must induce baseline linear-scan spilling"
+    );
+    assert!(
+        region_alloc.region_dp_spill_cost < region_alloc.naive_linear_scan_spill_cost,
+        "region-tree DP cost ({}) MUST strictly beat naive linear-scan spill cost ({})",
+        region_alloc.region_dp_spill_cost,
+        region_alloc.naive_linear_scan_spill_cost
+    );
+    assert!(
+        region_alloc.hoisted_reloads >= 1 && region_alloc.sunk_spills >= 1,
+        "expected hoisted reloads ({}) and sunk spills ({}) outside inner loop",
+        region_alloc.hoisted_reloads,
+        region_alloc.sunk_spills
+    );
+
+    // Scenario 2: Outer `Call` in `bb0` forces linear scan to spill a call-crossing loop
+    // accumulator when callee-saved regs are exhausted, while D1 region-tree DP promotes it
+    // into a free caller-saved register inside the call-free inner loop!
+    let mut call_func = func.clone();
+    call_func.blocks[0].insts.push(MirInst::Call {
+        dst: VReg(3),
+        callee_idx: 0,
+        callee_hash: "outer_cold_call".to_string(),
+        is_store_world: false,
+        args: vec![VReg(2)],
+    });
+    call_func.validate().expect("valid call MIR");
+    let call_liveness = analyze_liveness(&call_func);
+    let call_region_alloc = allocate_registers_with_region_dp(
+        &call_func,
+        &call_liveness,
+        &tight_rf,
+        RegAllocPolicy::OptimizedLeaf,
+        CtSpillPolicy::Standard,
+    )
+    .expect("outer-call region-tree DP allocation must succeed");
+    assert!(
+        call_region_alloc.region_dp_spill_cost < call_region_alloc.naive_linear_scan_spill_cost,
+        "outer-call DP cost ({}) MUST strictly beat naive linear-scan cost ({})",
+        call_region_alloc.region_dp_spill_cost,
+        call_region_alloc.naive_linear_scan_spill_cost
+    );
+    assert!(
+        call_region_alloc.hoisted_reloads >= 1,
+        "outer-call DP must hoist reload into caller-saved reg inside call-free inner loop"
+    );
+
+    // Materialize loop-hoisted splits into MIR and verify 100% semantic equivalence via eval_mir_func.
+    let split_mir =
+        materialize_loop_hoisted_splits(&func, &region_alloc).expect("materialize splits");
+    for count in [0u64, 1, 2, 7, 19] {
+        for init in [0u64, 13, 0xDEAD_BEEF] {
+            let mut m1 = BTreeMap::new();
+            let mut m2 = BTreeMap::new();
+            let r1 = eval_mir_func(&func, &[count, init], &mut m1, 10_000).expect("orig eval");
+            let r2 =
+                eval_mir_func(&split_mir, &[count, init], &mut m2, 10_000).expect("split eval");
+            assert_eq!(r1, r2, "split MIR diverged for count={count}, init={init}");
+        }
+    }
+
+    // Lower materialized split MIR cleanly through X86_64BackendKit with full LAP roundtrip.
+    let lowered = compile_mir_with_kit(
+        &split_mir,
+        &X86_64BackendKit,
+        RegAllocPolicy::CanonicalLinkedPcc,
+        None,
+    )
+    .expect("x86-64 lowering of split MIR");
+    assert!(lowered.lap_roundtrip_verified);
+    assert!(lowered.peak_stack_bytes <= MAX_SHARED_RA_FRAME_BYTES);
+}
+
+#[test]
+fn d1_definite_assignment_arbitrary_stack_mem0_and_ct_spill_discipline() {
+    let func = build_d1_loop_pressure_mir();
+    let liveness = analyze_liveness(&func);
+    let tight_rf = RegFileSpec {
+        isa: TargetIsa::X86_64,
+        abi_name: "sysv_amd64_tight_3reg",
+        pointer_bytes: 8,
+        stack_alignment: 16,
+        arg_regs: vec![PhysReg::gpr(7, "rdi"), PhysReg::gpr(6, "rsi")],
+        ret_reg: PhysReg::gpr(0, "rax"),
+        caller_saved_pool: vec![PhysReg::gpr(8, "r8"), PhysReg::gpr(9, "r9")],
+        callee_saved_pool: vec![PhysReg::gpr(3, "rbx")],
+        scratch_regs: vec![
+            PhysReg::gpr(0, "rax"),
+            PhysReg::gpr(1, "rcx"),
+            PhysReg::gpr(2, "rdx"),
+        ],
+        frame_pointer: Some(PhysReg::gpr(5, "rbp")),
+        stack_pointer: PhysReg::gpr(4, "rsp"),
+        fixed_shift_count_reg: Some(PhysReg::gpr(1, "rcx")),
+    };
+
+    // 1. CT spill discipline: mark all vregs as secret; region-tree DP MUST enforce uniform
+    //    placement (zero boundary split actions) and pass verification!
+    let secret_vregs: BTreeSet<VReg> = (0..func.num_vregs).map(VReg).collect();
+    let ct_policy = CtSpillPolicy::ConstantTime {
+        secret_vregs: secret_vregs.clone(),
+        secret_branch_blocks: BTreeSet::from([BlockId(1)]),
+    };
+    let ct_alloc = allocate_registers_with_region_dp(
+        &func,
+        &liveness,
+        &tight_rf,
+        RegAllocPolicy::CanonicalLinkedPcc,
+        ct_policy.clone(),
+    )
+    .expect("CT region-tree allocation must pass");
+    for plan in ct_alloc.split_plans.values() {
+        assert!(plan.ct_uniform_enforced, "CT mode must enforce uniform placement");
+        assert!(
+            plan.boundary_actions.is_empty(),
+            "CT mode must emit zero secret-branch boundary split actions"
+        );
+    }
+
+    // 2. Negative control (CT violation): inject a boundary split action on a secret vreg -> MUST reject!
+    let mut bad_ct_plans = ct_alloc.split_plans.clone();
+    let (&spilled_v, first_plan) = bad_ct_plans
+        .iter_mut()
+        .next()
+        .expect("at least one spilled vreg in tight 3-reg file");
+    let off = first_plan.spill_offset.unwrap_or(8);
+    first_plan.boundary_actions.push(SplitBoundaryAction {
+        region: RegionId(1),
+        kind: SplitBoundaryActionKind::ReloadAtRegionEntry,
+        reg: PhysReg::gpr(8, "r8"),
+        spill_offset: off,
+        edge_cost: 4096,
+    });
+    let ct_err = verify_split_plan_definite_assignment_and_ct(
+        &func,
+        &liveness,
+        &tight_rf,
+        &ct_alloc.region_tree,
+        &ct_alloc.alloc.frame,
+        &bad_ct_plans,
+        &ct_policy,
+    )
+    .expect_err("CT boundary split on secret vreg MUST fail closed");
+    assert!(
+        ct_err.to_string().contains("CT violation"),
+        "expected CT violation error, got: {ct_err}"
+    );
+
+    // 3. Negative control (Inv #17 arbitrary `stackMem0` definite-assignment violation):
+    //    Inject a `ReloadAtRegionEntry` for a vreg (`VReg(7)`, only defined inside loop header,
+    //    NEVER written to stack in `bb0`!) -> verifier MUST fail closed!
+    let mut bad_da_frame = ct_alloc.alloc.frame.clone();
+    bad_da_frame.vreg_spill_offset.insert(VReg(7), 8);
+    if bad_da_frame.frame_bytes < 8 {
+        bad_da_frame.frame_bytes = 16;
+        bad_da_frame.peak_stack_bytes = bad_da_frame.peak_stack_bytes.max(32);
+    }
+    let mut bad_da_plans = BTreeMap::new();
+    let mut placements = BTreeMap::new();
+    placements.insert(
+        RegionId::OUTERMOST,
+        noble_lower::shared_ra::spill::RegionPlacement::InSpillSlot,
+    );
+    placements.insert(
+        RegionId(1),
+        noble_lower::shared_ra::spill::RegionPlacement::HeldInReg(PhysReg::gpr(8, "r8")),
+    );
+    bad_da_plans.insert(
+        VReg(7),
+        noble_lower::shared_ra::spill::VRegSplitPlan {
+            vreg: VReg(7),
+            chosen_reg: Some(PhysReg::gpr(8, "r8")),
+            spill_offset: Some(8),
+            write_mode: noble_lower::shared_ra::spill::SpillWriteMode::LazyExitStore,
+            region_placements: placements,
+            boundary_actions: vec![SplitBoundaryAction {
+                region: RegionId(1),
+                kind: SplitBoundaryActionKind::ReloadAtRegionEntry,
+                reg: PhysReg::gpr(8, "r8"),
+                spill_offset: 8,
+                edge_cost: 4096,
+            }],
+            dp_cost: 4096,
+            all_spilled_cost: 40960,
+            hoisted_reloads: 1,
+            sunk_spills: 0,
+            ct_uniform_enforced: false,
+        },
+    );
+    let da_err = verify_split_plan_definite_assignment_and_ct(
+        &func,
+        &liveness,
+        &tight_rf,
+        &ct_alloc.region_tree,
+        &bad_da_frame,
+        &bad_da_plans,
+        &CtSpillPolicy::Standard,
+    )
+    .expect_err("ReloadAtRegionEntry from uninitialized stackMem0 MUST fail closed");
+    assert!(
+        da_err.to_string().contains("definite-assignment violation"),
+        "expected definite-assignment violation, got: {da_err}"
+    );
+
+    // 4. Negative control (Inv #17 concrete `peakStackFn` bound):
+    //    `peak_stack_bytes > MAX_SHARED_RA_FRAME_BYTES` MUST fail closed with `FrameTooLarge`.
+    let mut huge_frame = ct_alloc.alloc.frame.clone();
+    huge_frame.peak_stack_bytes = MAX_SHARED_RA_FRAME_BYTES + 16;
+    let frame_err = verify_split_plan_definite_assignment_and_ct(
+        &func,
+        &liveness,
+        &tight_rf,
+        &ct_alloc.region_tree,
+        &huge_frame,
+        &ct_alloc.split_plans,
+        &CtSpillPolicy::Standard,
+    )
+    .expect_err("peak_stack_bytes > MAX_SHARED_RA_FRAME_BYTES MUST fail closed");
+    assert!(
+        matches!(frame_err, SharedRaError::FrameTooLarge { .. }),
+        "expected FrameTooLarge, got: {frame_err:?}"
+    );
+    let _ = spilled_v;
+}
+
+/// Build a counted loop accumulating `dst[cell_off] += src[iter * 8]` for `iter in 0..count`.
+fn build_d3_cell_hold_mir(region: MirMemRegion) -> MirFunc {
+    // Entry args: v0 = dst, v1 = src, v2 = count, v3 = cell_off.
+    // bb0: v4 = const 0 (iter); jmp bb1
+    // bb1: v5 = ult v4, v2; cond_br v5 -> bb2 else bb3
+    // bb2:
+    //   v6 = load u64 [v0 + v3]       (loop-invariant scalar cell!)
+    //   v7 = const 3
+    //   v8 = shl v4, v7               (iter * 8)
+    //   v9 = load u64 [v1 + v8]       (streaming read!)
+    //   v10 = add v6, v9
+    //   store u64 [v0 + v3], v10      (loop-invariant scalar cell write!)
+    //   v11 = const 1
+    //   v4 = add v4, v11
+    //   jmp bb1
+    // bb3:
+    //   v12 = load u64 [v0 + v3]
+    //   ret v12
+    let mut body_blocks = BTreeSet::new();
+    body_blocks.insert(BlockId(2));
+    MirFunc {
+        name: "d3_acc_cell_loop".to_string(),
+        ssa_blake3: "e".repeat(64),
+        arity: 4,
+        num_vregs: 13,
+        vreg_classes: vec![RegClass::Gpr; 13],
+        entry_vregs: vec![VReg(0), VReg(1), VReg(2), VReg(3)],
+        ret_vreg: VReg(12),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![MirInst::Const {
+                    dst: VReg(4),
+                    imm: 0,
+                }],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(5),
+                    lhs: VReg(4),
+                    rhs: VReg(2),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(5),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(3)),
+                },
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    MirInst::Load {
+                        region,
+                        width: MirWidth::U64,
+                        endian: MirEndian::Little,
+                        dst: VReg(6),
+                        base: VReg(0),
+                        idx: VReg(3),
+                    },
+                    MirInst::Const {
+                        dst: VReg(7),
+                        imm: 3,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Shl,
+                        dst: VReg(8),
+                        lhs: VReg(4),
+                        rhs: VReg(7),
+                    },
+                    MirInst::Load {
+                        region: MirMemRegion::Ram,
+                        width: MirWidth::U64,
+                        endian: MirEndian::Little,
+                        dst: VReg(9),
+                        base: VReg(1),
+                        idx: VReg(8),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(10),
+                        lhs: VReg(6),
+                        rhs: VReg(9),
+                    },
+                    MirInst::Store {
+                        region,
+                        width: MirWidth::U64,
+                        endian: MirEndian::Little,
+                        base: VReg(0),
+                        idx: VReg(3),
+                        val: VReg(10),
+                    },
+                    MirInst::Const {
+                        dst: VReg(11),
+                        imm: 1,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(4),
+                        lhs: VReg(4),
+                        rhs: VReg(11),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![MirInst::Load {
+                    region,
+                    width: MirWidth::U64,
+                    endian: MirEndian::Little,
+                    dst: VReg(12),
+                    base: VReg(0),
+                    idx: VReg(3),
+                }],
+                terminator: MirTerminator::Return { value: VReg(12) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![MirLoopMeta {
+            ordinal: 0,
+            header_block: BlockId(1),
+            body_entry_block: BlockId(2),
+            latch_block: BlockId(2),
+            exit_block: BlockId(3),
+            iter_vreg: VReg(4),
+            count_vreg: VReg(2),
+            iter_slot: 4,
+            count_slot: 2,
+            body_blocks,
+        }],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    }
+}
+
+fn write_u64_le(mem: &mut BTreeMap<u64, u8>, addr: u64, val: u64) {
+    for (k, &b) in val.to_le_bytes().iter().enumerate() {
+        mem.insert(addr.wrapping_add(k as u64), b);
+    }
+}
+
+#[test]
+fn d3_loop_scalar_cell_holding_and_pre_wrap_alias_guards_eval_and_x86_parity() {
+    let orig = build_d3_cell_hold_mir(MirMemRegion::Ram);
+    let (held_mir, report) =
+        apply_loop_cell_holding(&orig, KernelCtClass::NonConstantTime, &BTreeSet::new())
+            .expect("apply_loop_cell_holding must succeed");
+
+    assert!(!report.execution_admitted);
+    assert_eq!(report.held_cells.len(), 1);
+    assert_eq!(report.eliminated_loop_loads, 1);
+    assert_eq!(report.eliminated_loop_stores, 1);
+    assert_eq!(report.alias_guard_pairs, 1);
+    assert!(report.pre_wrap_guard_emitted);
+    assert!(!report.alias_branch_disabled_for_ct);
+    assert_eq!(report.required_isa, IsaRequirement::BaselineX86_64);
+
+    // 1. Differential eval_mir_func parity on disjoint buffers across count = 0, 1, 5, 16.
+    for count in [0u64, 1, 5, 16] {
+        let mut m_orig = BTreeMap::new();
+        let mut m_held = BTreeMap::new();
+        let dst_base = 0x1000u64;
+        let src_base = 0x2000u64;
+        let cell_off = 16u64;
+        write_u64_le(&mut m_orig, dst_base + cell_off, 100);
+        write_u64_le(&mut m_held, dst_base + cell_off, 100);
+        for i in 0..count {
+            let v = (i + 1) * 7;
+            write_u64_le(&mut m_orig, src_base + i * 8, v);
+            write_u64_le(&mut m_held, src_base + i * 8, v);
+        }
+        let r_orig = eval_mir_func(&orig, &[dst_base, src_base, count, cell_off], &mut m_orig, 50_000)
+            .expect("orig eval");
+        let r_held = eval_mir_func(&held_mir, &[dst_base, src_base, count, cell_off], &mut m_held, 50_000)
+            .expect("held eval");
+        assert_eq!(r_orig, r_held, "disjoint return mismatch for count={count}");
+        assert_eq!(m_orig, m_held, "disjoint memory mismatch for count={count}");
+    }
+
+    // 2. Overlapping buffers (`dst + cell_off == src + 16`): pre-wrap alias guard MUST route
+    //    to the exact scalar fallback loop so aliasing side effects match bit-for-bit!
+    {
+        let mut m_orig = BTreeMap::new();
+        let mut m_held = BTreeMap::new();
+        let base = 0x3000u64;
+        let cell_off = 16u64; // aliases src[2] (`iter = 2`)!
+        for i in 0..6u64 {
+            let v = (i + 1) * 11;
+            write_u64_le(&mut m_orig, base + i * 8, v);
+            write_u64_le(&mut m_held, base + i * 8, v);
+        }
+        let r_orig = eval_mir_func(&orig, &[base, base, 6, cell_off], &mut m_orig, 50_000)
+            .expect("overlap orig");
+        let r_held = eval_mir_func(&held_mir, &[base, base, 6, cell_off], &mut m_held, 50_000)
+            .expect("overlap held");
+        assert_eq!(r_orig, r_held, "overlapping buffers MUST match via scalar fallback");
+        assert_eq!(m_orig, m_held, "overlapping memory state MUST match via scalar fallback");
+    }
+
+    // 3. Wraparound adversarial address (`dst_base = u64::MAX - 4`, `cell_off = 8` -> wraps 2^64!):
+    //    Pre-wrap mathematical guard catches `cell_off > u64::MAX - dst_base` BEFORE adding and
+    //    falls back cleanly to scalar loop!
+    {
+        let mut m_orig = BTreeMap::new();
+        let mut m_held = BTreeMap::new();
+        let dst_base = u64::MAX - 4;
+        let cell_off = 8u64;
+        let src_base = 0x4000u64;
+        write_u64_le(&mut m_orig, dst_base.wrapping_add(cell_off), 42);
+        write_u64_le(&mut m_held, dst_base.wrapping_add(cell_off), 42);
+        for i in 0..4u64 {
+            write_u64_le(&mut m_orig, src_base + i * 8, i + 5);
+            write_u64_le(&mut m_held, src_base + i * 8, i + 5);
+        }
+        let r_orig = eval_mir_func(&orig, &[dst_base, src_base, 4, cell_off], &mut m_orig, 50_000)
+            .expect("wrap orig");
+        let r_held = eval_mir_func(&held_mir, &[dst_base, src_base, 4, cell_off], &mut m_held, 50_000)
+            .expect("wrap held");
+        assert_eq!(r_orig, r_held, "wraparound address MUST match via scalar fallback");
+        assert_eq!(m_orig, m_held, "wraparound memory MUST match via scalar fallback");
+    }
+
+    // 4. Lower cell-held MIR to x86-64 machine code and verify LAP roundtrip + ISA metadata.
+    let (lowered, compile_report) = compile_mir_cell_held_x86_64(
+        &orig,
+        RegAllocPolicy::OptimizedLeaf,
+        KernelCtClass::NonConstantTime,
+        &BTreeSet::new(),
+    )
+    .expect("compile_mir_cell_held_x86_64 must succeed");
+    assert!(lowered.lap_roundtrip_verified);
+    assert_eq!(compile_report.required_isa, IsaRequirement::BaselineX86_64);
+    assert_eq!(compile_report.cpuid_features, vec!["x86_64_baseline"]);
+
+    // 5. MMIO/Volatile cells MUST NEVER be promoted out of loops!
+    let mmio_mir = build_d3_cell_hold_mir(MirMemRegion::MmioVolatile);
+    let (_mmio_out, mmio_report) =
+        apply_loop_cell_holding(&mmio_mir, KernelCtClass::NonConstantTime, &BTreeSet::new())
+            .expect("mmio check");
+    assert!(
+        mmio_report.held_cells.is_empty(),
+        "MmioVolatile cells MUST NEVER be register-promoted"
+    );
+}
+
+#[test]
+fn d3_pre_wrap_mathematical_overflow_guards_ct_refusal_and_avx2_required_isa() {
+    // 1. Pure mathematical pre-wrap checks (`wide/apart`).
+    let r_cell = PreWrapMemoryRange {
+        range_id: 0,
+        base_addr: 0x1000,
+        byte_offset: 0,
+        stride: 0,
+        access_width: 8,
+        is_written: true,
+        is_secret_offset: false,
+    };
+    let r_stream = PreWrapMemoryRange {
+        range_id: 1,
+        base_addr: 0x2000,
+        byte_offset: 0,
+        stride: 8,
+        access_width: 8,
+        is_written: false,
+        is_secret_offset: false,
+    };
+    assert_eq!(
+        check_pre_wrap_ranges_apart(&[r_cell, r_stream], 16, KernelCtClass::NonConstantTime),
+        PreWrapApartOutcome::ProvenApart { pairs_checked: 1 }
+    );
+
+    // Read-read pair needs zero alias guards.
+    let r_read_only = PreWrapMemoryRange {
+        is_written: false,
+        ..r_cell
+    };
+    assert_eq!(
+        check_pre_wrap_ranges_apart(
+            &[r_read_only, r_read_only],
+            16,
+            KernelCtClass::NonConstantTime
+        ),
+        PreWrapApartOutcome::ProvenApart { pairs_checked: 0 }
+    );
+
+    // Overlapping write-read pair.
+    let r_overlap = PreWrapMemoryRange {
+        base_addr: 0x1000,
+        byte_offset: 0,
+        stride: 8,
+        ..r_stream
+    };
+    assert_eq!(
+        check_pre_wrap_ranges_apart(&[r_cell, r_overlap], 4, KernelCtClass::NonConstantTime),
+        PreWrapApartOutcome::OverlapOrWrapDetected {
+            range_a: 0,
+            range_b: 1,
+            reason: "intervals_overlap",
+        }
+    );
+
+    // Pre-wrap base + offset overflow caught BEFORE wrapping addition.
+    let r_wrap_off = PreWrapMemoryRange {
+        base_addr: u64::MAX - 4,
+        byte_offset: 8,
+        ..r_cell
+    };
+    assert_eq!(
+        check_pre_wrap_ranges_apart(&[r_wrap_off, r_stream], 4, KernelCtClass::NonConstantTime),
+        PreWrapApartOutcome::OverlapOrWrapDetected {
+            range_a: 0,
+            range_b: 0,
+            reason: "base_plus_offset_would_wrap",
+        }
+    );
+
+    // Pre-wrap start + span overflow caught BEFORE wrapping addition.
+    let r_wrap_span = PreWrapMemoryRange {
+        base_addr: u64::MAX - 16,
+        byte_offset: 0,
+        stride: 8,
+        access_width: 8,
+        is_written: false,
+        is_secret_offset: false,
+        range_id: 2,
+    };
+    assert_eq!(
+        check_pre_wrap_ranges_apart(&[r_cell, r_wrap_span], 4, KernelCtClass::NonConstantTime),
+        PreWrapApartOutcome::OverlapOrWrapDetected {
+            range_a: 2,
+            range_b: 2,
+            reason: "start_plus_span_would_wrap",
+        }
+    );
+
+    // Trip count > MAX_PREWRAP_TRIP_COUNT rejected before multiplying.
+    assert_eq!(
+        check_pre_wrap_ranges_apart(
+            &[r_cell, r_stream],
+            MAX_PREWRAP_TRIP_COUNT + 1,
+            KernelCtClass::NonConstantTime
+        ),
+        PreWrapApartOutcome::OverlapOrWrapDetected {
+            range_a: 0,
+            range_b: 0,
+            reason: "trip_count_exceeds_prewrap_cap",
+        }
+    );
+
+    // ConstantTime kernel with secret offset MUST disable runtime alias branching!
+    let r_secret = PreWrapMemoryRange {
+        is_secret_offset: true,
+        ..r_cell
+    };
+    assert_eq!(
+        check_pre_wrap_ranges_apart(&[r_secret, r_stream], 16, KernelCtClass::ConstantTime),
+        PreWrapApartOutcome::DisabledForConstantTime { range_id: 0 }
+    );
+
+    // MIR-level `apply_loop_cell_holding` under ConstantTime with secret `cell_off` (`VReg(3)`):
+    let orig = build_d3_cell_hold_mir(MirMemRegion::Ram);
+    let (ct_mir, ct_report) = apply_loop_cell_holding(
+        &orig,
+        KernelCtClass::ConstantTime,
+        &BTreeSet::from([VReg(3)]),
+    )
+    .expect("CT cell-hold refusal must be clean");
+    assert!(ct_report.alias_branch_disabled_for_ct);
+    assert!(ct_report.held_cells.is_empty());
+    assert!(!ct_report.pre_wrap_guard_emitted);
+    assert_eq!(ct_mir, orig, "CT kernel with secret offset must emit ZERO runtime alias branches");
+
+    // AVX2 vectorized loop reports accurate `IsaRequirement::Avx2YmmXcr0` + CPUID features,
+    // AND refuses runtime alias branching under ConstantTime when a pointer is secret!
+    let mut body_blocks = BTreeSet::new();
+    body_blocks.insert(BlockId(2));
+    let avx_loop = MirFunc {
+        name: "d3_avx2_add".to_string(),
+        ssa_blake3: "a".repeat(64),
+        arity: 4,
+        num_vregs: 11,
+        vreg_classes: vec![RegClass::Gpr; 11],
+        entry_vregs: vec![VReg(0), VReg(1), VReg(2), VReg(3)],
+        ret_vreg: VReg(3),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![MirInst::Const {
+                    dst: VReg(4),
+                    imm: 0,
+                }],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![MirInst::BinOp {
+                    op: MirBinOp::Ult,
+                    dst: VReg(5),
+                    lhs: VReg(4),
+                    rhs: VReg(3),
+                }],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(5),
+                    then_edge: BlockArgEdge::plain(BlockId(2)),
+                    else_edge: BlockArgEdge::plain(BlockId(3)),
+                },
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const {
+                        dst: VReg(6),
+                        imm: 3,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Shl,
+                        dst: VReg(7),
+                        lhs: VReg(4),
+                        rhs: VReg(6),
+                    },
+                    MirInst::Load {
+                        region: MirMemRegion::Ram,
+                        width: MirWidth::U64,
+                        endian: MirEndian::Little,
+                        dst: VReg(8),
+                        base: VReg(1),
+                        idx: VReg(7),
+                    },
+                    MirInst::Load {
+                        region: MirMemRegion::Ram,
+                        width: MirWidth::U64,
+                        endian: MirEndian::Little,
+                        dst: VReg(9),
+                        base: VReg(2),
+                        idx: VReg(7),
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(10),
+                        lhs: VReg(8),
+                        rhs: VReg(9),
+                    },
+                    MirInst::Store {
+                        region: MirMemRegion::Ram,
+                        width: MirWidth::U64,
+                        endian: MirEndian::Little,
+                        base: VReg(0),
+                        idx: VReg(7),
+                        val: VReg(10),
+                    },
+                    MirInst::Const {
+                        dst: VReg(6),
+                        imm: 1,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(4),
+                        lhs: VReg(4),
+                        rhs: VReg(6),
+                    },
+                ],
+                terminator: MirTerminator::Jump(BlockArgEdge::plain(BlockId(1))),
+                loop_depth: 1,
+            },
+            MirBlock {
+                id: BlockId(3),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::Return { value: VReg(3) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![MirLoopMeta {
+            ordinal: 0,
+            header_block: BlockId(1),
+            body_entry_block: BlockId(2),
+            latch_block: BlockId(2),
+            exit_block: BlockId(3),
+            iter_vreg: VReg(4),
+            count_vreg: VReg(3),
+            iter_slot: 4,
+            count_slot: 3,
+            body_blocks,
+        }],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let avx_art = compile_mir_avx2_vectorized(&avx_loop, None).expect("AVX2 vectorize");
+    assert_eq!(avx_art.required_isa, IsaRequirement::Avx2YmmXcr0);
+    assert_eq!(avx_art.cpuid_features, vec!["avx2", "xcr0_ymm"]);
+
+    let ct_avx_err = compile_mir_avx2_vectorized_with_ct(
+        &avx_loop,
+        None,
+        KernelCtClass::ConstantTime,
+        &BTreeSet::from([VReg(0)]),
+    )
+    .expect_err("CT AVX2 kernel with secret dst pointer MUST disable runtime alias branching");
+    assert!(matches!(
+        ct_avx_err,
+        SharedRaError::UnsupportedOp {
+            op: "avx2_ct_alias_branch_disabled",
+            ..
+        }
+    ));
+}
+
+/// Build a 3-tier non-recursive call graph (`leaf_branchy` -> `mid_helper` -> `root_kernel`)
+/// plus a mutually recursive cycle (`rec_a <-> rec_b`) for D8 wave-ordered PGO inlining tests.
+fn build_d8_pgo_module() -> (BTreeMap<String, MirFunc>, BTreeMap<String, String>) {
+    // leaf_branchy(v0=x, v1=mode): if mode != 0 { x + 7 } else { x * 3 + 11 + 13 + 17 }
+    let leaf_branchy = MirFunc {
+        name: "leaf_branchy".to_string(),
+        ssa_blake3: "1".repeat(64),
+        arity: 2,
+        num_vregs: 11,
+        vreg_classes: vec![RegClass::Gpr; 11],
+        entry_vregs: vec![VReg(0), VReg(1)],
+        ret_vreg: VReg(10),
+        blocks: vec![
+            MirBlock {
+                id: BlockId(0),
+                params: vec![],
+                insts: vec![],
+                terminator: MirTerminator::CondBranch {
+                    cond: VReg(1),
+                    then_edge: BlockArgEdge::plain(BlockId(1)),
+                    else_edge: BlockArgEdge::plain(BlockId(2)),
+                },
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(1),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const {
+                        dst: VReg(2),
+                        imm: 7,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(10),
+                        lhs: VReg(0),
+                        rhs: VReg(2),
+                    },
+                ],
+                terminator: MirTerminator::Return { value: VReg(10) },
+                loop_depth: 0,
+            },
+            MirBlock {
+                id: BlockId(2),
+                params: vec![],
+                insts: vec![
+                    MirInst::Const {
+                        dst: VReg(3),
+                        imm: 3,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Mul,
+                        dst: VReg(4),
+                        lhs: VReg(0),
+                        rhs: VReg(3),
+                    },
+                    MirInst::Const {
+                        dst: VReg(5),
+                        imm: 11,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(6),
+                        lhs: VReg(4),
+                        rhs: VReg(5),
+                    },
+                    MirInst::Const {
+                        dst: VReg(7),
+                        imm: 13,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(8),
+                        lhs: VReg(6),
+                        rhs: VReg(7),
+                    },
+                    MirInst::Const {
+                        dst: VReg(9),
+                        imm: 17,
+                    },
+                    MirInst::BinOp {
+                        op: MirBinOp::Add,
+                        dst: VReg(10),
+                        lhs: VReg(8),
+                        rhs: VReg(9),
+                    },
+                ],
+                terminator: MirTerminator::Return { value: VReg(10) },
+                loop_depth: 0,
+            },
+        ],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    // mid_helper(v0=x): mode = 1; y = call leaf_branchy(x, mode); ret y + x
+    let mid_helper = MirFunc {
+        name: "mid_helper".to_string(),
+        ssa_blake3: "2".repeat(64),
+        arity: 1,
+        num_vregs: 4,
+        vreg_classes: vec![RegClass::Gpr; 4],
+        entry_vregs: vec![VReg(0)],
+        ret_vreg: VReg(3),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                MirInst::Const {
+                    dst: VReg(1),
+                    imm: 1,
+                },
+                MirInst::Call {
+                    dst: VReg(2),
+                    callee_idx: 0,
+                    callee_hash: "hash_leaf_branchy".to_string(),
+                    is_store_world: false,
+                    args: vec![VReg(0), VReg(1)],
+                },
+                MirInst::BinOp {
+                    op: MirBinOp::Add,
+                    dst: VReg(3),
+                    lhs: VReg(2),
+                    rhs: VReg(0),
+                },
+            ],
+            terminator: MirTerminator::Return { value: VReg(3) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    // root_kernel(v0=x): a = call mid_helper(x); b = call leaf_branchy(a, 0); ret a + b
+    let root_kernel = MirFunc {
+        name: "root_kernel".to_string(),
+        ssa_blake3: "3".repeat(64),
+        arity: 1,
+        num_vregs: 5,
+        vreg_classes: vec![RegClass::Gpr; 5],
+        entry_vregs: vec![VReg(0)],
+        ret_vreg: VReg(4),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![
+                MirInst::Call {
+                    dst: VReg(1),
+                    callee_idx: 1,
+                    callee_hash: "hash_mid_helper".to_string(),
+                    is_store_world: false,
+                    args: vec![VReg(0)],
+                },
+                MirInst::Const {
+                    dst: VReg(2),
+                    imm: 0,
+                },
+                MirInst::Call {
+                    dst: VReg(3),
+                    callee_idx: 0,
+                    callee_hash: "hash_leaf_branchy".to_string(),
+                    is_store_world: false,
+                    args: vec![VReg(1), VReg(2)],
+                },
+                MirInst::BinOp {
+                    op: MirBinOp::Add,
+                    dst: VReg(4),
+                    lhs: VReg(1),
+                    rhs: VReg(3),
+                },
+            ],
+            terminator: MirTerminator::Return { value: VReg(4) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    // Mutually recursive pair `rec_a <-> rec_b` to verify Tarjan SCC cycle refusal.
+    let rec_a = MirFunc {
+        name: "rec_a".to_string(),
+        ssa_blake3: "4".repeat(64),
+        arity: 1,
+        num_vregs: 2,
+        vreg_classes: vec![RegClass::Gpr; 2],
+        entry_vregs: vec![VReg(0)],
+        ret_vreg: VReg(1),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![MirInst::Call {
+                dst: VReg(1),
+                callee_idx: 2,
+                callee_hash: "hash_rec_b".to_string(),
+                is_store_world: false,
+                args: vec![VReg(0)],
+            }],
+            terminator: MirTerminator::Return { value: VReg(1) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+    let rec_b = MirFunc {
+        name: "rec_b".to_string(),
+        ssa_blake3: "5".repeat(64),
+        arity: 1,
+        num_vregs: 2,
+        vreg_classes: vec![RegClass::Gpr; 2],
+        entry_vregs: vec![VReg(0)],
+        ret_vreg: VReg(1),
+        blocks: vec![MirBlock {
+            id: BlockId(0),
+            params: vec![],
+            insts: vec![MirInst::Call {
+                dst: VReg(1),
+                callee_idx: 3,
+                callee_hash: "hash_rec_a".to_string(),
+                is_store_world: false,
+                args: vec![VReg(0)],
+            }],
+            terminator: MirTerminator::Return { value: VReg(1) },
+            loop_depth: 0,
+        }],
+        loops: vec![],
+        source_slot_map: BTreeMap::new(),
+        source_num_slots: 0,
+        source_ret_slot: 0,
+    };
+
+    let mut funcs = BTreeMap::new();
+    funcs.insert("leaf_branchy".to_string(), leaf_branchy);
+    funcs.insert("mid_helper".to_string(), mid_helper);
+    funcs.insert("root_kernel".to_string(), root_kernel);
+    funcs.insert("rec_a".to_string(), rec_a);
+    funcs.insert("rec_b".to_string(), rec_b);
+
+    let mut hash_map = BTreeMap::new();
+    hash_map.insert("hash_leaf_branchy".to_string(), "leaf_branchy".to_string());
+    hash_map.insert("hash_mid_helper".to_string(), "mid_helper".to_string());
+    hash_map.insert("hash_rec_a".to_string(), "rec_a".to_string());
+    hash_map.insert("hash_rec_b".to_string(), "rec_b".to_string());
+
+    (funcs, hash_map)
+}
+
+#[test]
+fn d8_wave_ordered_pgo_inlining_determinism_trials_digest_and_32kib_caps() {
+    let (module_funcs, hash_map) = build_d8_pgo_module();
+    let kit = X86_64BackendKit;
+
+    // 1. Wave ordering & Tarjan SCC cycle detection.
+    let waves = plan_inline_waves(&module_funcs, &hash_map);
+    let wave_of = |name: &str| waves.iter().find(|w| w.fn_name == name).unwrap();
+    assert_eq!(wave_of("leaf_branchy").wave, 0);
+    assert_eq!(wave_of("mid_helper").wave, 1);
+    assert_eq!(wave_of("root_kernel").wave, 2);
+    assert!(!wave_of("root_kernel").is_on_cycle);
+    assert!(wave_of("rec_a").is_on_cycle);
+    assert!(wave_of("rec_b").is_on_cycle);
+
+    // 2. Bounded argument-specialized cost trials (`MOST_TRIALS = 8`).
+    let mut cache = ReadingsCache::new();
+    let leaf = &module_funcs["leaf_branchy"];
+    let t_const1 = cache.trial_for(
+        "leaf_branchy",
+        leaf,
+        &[ArgKnowledge::Unknown, ArgKnowledge::KnownConst { value: 1 }],
+    );
+    let t_unknown = cache.trial_for(
+        "leaf_branchy",
+        leaf,
+        &[ArgKnowledge::Unknown, ArgKnowledge::Unknown],
+    );
+    assert!(
+        t_const1.eliminated_branches >= 1
+            && t_const1.specialized_inst_count < t_unknown.specialized_inst_count,
+        "known constant mode=1 must fold dead branch and lower specialized cost"
+    );
+    // Insert 10 more distinct signatures -> cache MUST stay strictly bounded at `MOST_TRIALS = 8`.
+    for v in 2u64..12u64 {
+        cache.trial_for(
+            "leaf_branchy",
+            leaf,
+            &[
+                ArgKnowledge::KnownConst { value: v },
+                ArgKnowledge::KnownConst { value: 1 },
+            ],
+        );
+    }
+    assert_eq!(MOST_TRIALS, 8);
+    assert_eq!(cache.cached_count("leaf_branchy"), MOST_TRIALS);
+    assert_eq!(cache.evictions, 4);
+
+    // 3. Default (unprofiled) build MUST be 100% byte-for-byte deterministic!
+    let budget = InlineBudget::default_capped();
+    let run1 = compile_mir_pgo_inlined_with_kit(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        budget,
+        None,
+    )
+    .expect("unprofiled run 1");
+    let run2 = compile_mir_pgo_inlined_with_kit(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        budget,
+        None,
+    )
+    .expect("unprofiled run 2");
+
+    assert_eq!(
+        run1.lowered.text_bytes, run2.lowered.text_bytes,
+        "unprofiled PGO inlining MUST be 100% byte-for-byte deterministic"
+    );
+    assert_eq!(run1.metadata, run2.metadata);
+    assert!(run1.metadata.profile_blake3.is_none());
+    assert!(!run1.metadata.execution_admitted);
+    assert_eq!(run1.metadata.original_uninlined_ssa_blake3, "3".repeat(64));
+    assert!(run1.lowered.lap_roundtrip_verified);
+    assert!(run1.lowered.peak_stack_bytes <= MAX_INLINE_FRAME_BYTES);
+    assert!(run1.metadata.decisions.iter().any(|d| {
+        d.caller == "rec_a" && d.refusal == Some(InlineRefusalReason::RecursiveCycle)
+    }));
+
+    // Verify semantic equivalence of fully inlined `root_kernel` via `eval_mir_func`:
+    // mid_helper(x) = (x + 7) + x = 2x + 7
+    // leaf_branchy(a, 0) = a * 3 + 11 + 13 + 17 = 3a + 41
+    // root_kernel(x) = a + (3a + 41) = 4*(2x + 7) + 41 = 8x + 69.
+    let (inlined_root, _) = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        budget,
+        None,
+    )
+    .expect("plan_and_apply_pgo_inlining");
+    for x in [0u64, 1, 5, 42, 1000] {
+        let mut mem = BTreeMap::new();
+        let out = eval_mir_func(&inlined_root, &[x], &mut mem, 10_000).expect("eval inlined root");
+        assert_eq!(
+            out,
+            MirEvalOutcome::Returned(8 * x + 69),
+            "inlined root_kernel semantic mismatch for x={x}"
+        );
+    }
+
+    // 4. Explicit `InlineProfile` BLAKE3-256 pinning, hot vs cold decisions, and tamper refusal!
+    let profile = InlineProfile::new(
+        1_000,
+        10,
+        &[
+            CallSiteProfile {
+                caller: "mid_helper".to_string(),
+                callee: "leaf_branchy".to_string(),
+                site_ordinal: 0,
+                call_count: 5_000,
+                is_in_loop: true,
+            },
+            CallSiteProfile {
+                caller: "root_kernel".to_string(),
+                callee: "mid_helper".to_string(),
+                site_ordinal: 0,
+                call_count: 2_000,
+                is_in_loop: false,
+            },
+            CallSiteProfile {
+                caller: "root_kernel".to_string(),
+                callee: "leaf_branchy".to_string(),
+                site_ordinal: 0,
+                call_count: 2, // cold!
+                is_in_loop: false,
+            },
+        ],
+    )
+    .expect("valid InlineProfile");
+    assert_eq!(profile.profile_blake3.len(), 64);
+
+    let (_pgo_mir, pgo_meta) = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        budget,
+        Some(&profile),
+    )
+    .expect("profiled inlining");
+    assert_eq!(
+        pgo_meta.profile_blake3.as_deref(),
+        Some(profile.profile_blake3.as_str()),
+        "profile BLAKE3-256 digest MUST be pinned into build metadata"
+    );
+    assert!(pgo_meta.decisions.iter().any(|d| {
+        d.caller == "root_kernel"
+            && d.callee == "leaf_branchy"
+            && !d.inlined
+            && d.refusal == Some(InlineRefusalReason::ColdCallSite)
+    }));
+
+    // Tampered profile digest MUST fail closed!
+    let mut tampered_profile = profile.clone();
+    tampered_profile.profile_blake3 = "0".repeat(64);
+    let tamper_err = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        budget,
+        Some(&tampered_profile),
+    )
+    .expect_err("tampered InlineProfile digest MUST fail closed");
+    assert!(
+        tamper_err
+            .to_string()
+            .contains(E_LOWRA_PGO_PROFILE_DIGEST_MISMATCH),
+        "expected profile digest mismatch error, got: {tamper_err}"
+    );
+
+    // 5. Strict `<= 32 KiB` frame & size cap refusal!
+    let bad_frame_budget = InlineBudget {
+        max_frame_bytes: MAX_INLINE_FRAME_BYTES + 1,
+        ..budget
+    };
+    let err_frame = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        bad_frame_budget,
+        None,
+    )
+    .expect_err("budget.max_frame_bytes > 32 KiB MUST fail closed");
+    assert!(matches!(err_frame, SharedRaError::FrameTooLarge { .. }));
+
+    let bad_size_budget = InlineBudget {
+        max_size_bytes: MAX_INLINE_SIZE_BYTES + 1,
+        ..budget
+    };
+    let err_size = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        bad_size_budget,
+        None,
+    )
+    .expect_err("budget.max_size_bytes > 32 KiB MUST fail closed");
+    assert!(err_size.to_string().contains(E_LOWRA_PGO_BUDGET_CAP_EXCEEDED));
+
+    // Tight frame/size caps refuse oversized call sites gracefully with explicit refusal reasons.
+    let tiny_size_budget = InlineBudget {
+        max_size_bytes: 32,
+        ..budget
+    };
+    let (_un_inlined, tiny_meta) = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::OptimizedLeaf,
+        tiny_size_budget,
+        None,
+    )
+    .expect("tiny size cap must refuse cleanly");
+    assert_eq!(tiny_meta.total_sites_inlined, 0);
+    assert!(tiny_meta
+        .decisions
+        .iter()
+        .any(|d| d.refusal == Some(InlineRefusalReason::SizeCapExceeded)));
+
+    let tiny_frame_budget = InlineBudget {
+        max_frame_bytes: 8, // smaller than 16B stack frame needed by spilled inlined callee!
+        ..budget
+    };
+    let (_frame_refused_mir, frame_meta) = plan_and_apply_pgo_inlining(
+        &module_funcs,
+        &hash_map,
+        "root_kernel",
+        &kit,
+        RegAllocPolicy::CanonicalLinkedPcc,
+        tiny_frame_budget,
+        None,
+    )
+    .expect("tight frame cap must refuse cleanly");
+    assert!(
+        frame_meta
+            .decisions
+            .iter()
+            .any(|d| d.refusal == Some(InlineRefusalReason::FrameCapExceeded)),
+        "expected FrameCapExceeded refusal under tight frame cap, got: {:?}",
+        frame_meta.decisions
     );
 }
