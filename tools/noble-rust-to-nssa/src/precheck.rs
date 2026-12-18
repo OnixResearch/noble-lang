@@ -11,8 +11,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ast::{
-    AssignOp, BinOp, RustExpr, RustFn, RustStmt, RustType, SourceLang, SourceSpan, TranspileError,
-    UnaryOp,
+    AssignOp, BinOp, LoweringDialect, RustExpr, RustFn, RustStmt, RustType, SourceLang,
+    SourceSpan, TranspileError, UnaryOp, CHECKED_ERR_ARITH_OVERFLOW, CHECKED_ERR_INDEX_OOB,
 };
 use crate::parser::parse_contract_expr;
 
@@ -610,6 +610,8 @@ fn build_boundary_vectors(func: &RustFn, constraints: &[PreConstraint]) -> Vec<B
 
 struct Interp<'a> {
     source_lang: SourceLang,
+    dialect: LoweringDialect,
+    trapped: Option<i64>,
     vec_desc: String,
     vars: BTreeMap<String, Val>,
     bufs: BTreeMap<String, SimBuf>,
@@ -649,15 +651,15 @@ impl<'a> Interp<'a> {
     }
 
     fn check_buf_access(
-        &self,
+        &mut self,
         buf_name: &str,
         idx: u64,
         width: usize,
         span: SourceSpan,
         access_kind: &str,
-    ) -> Result<(), TranspileError> {
+    ) -> Result<bool, TranspileError> {
         let Some(buf) = self.bufs.get(buf_name) else {
-            return Ok(());
+            return Ok(true);
         };
         let end = idx.checked_add(width as u64);
         let oob = match end {
@@ -665,6 +667,10 @@ impl<'a> Interp<'a> {
             Some(e) => e > buf.logical_extent,
         };
         if oob {
+            if matches!(self.dialect, LoweringDialect::CheckedScaffolding) {
+                self.trapped.get_or_insert(CHECKED_ERR_INDEX_OOB);
+                return Ok(false);
+            }
             return Err(TranspileError::with_span(
                 "E_R2N_OOB_BOUNDARY",
                 span,
@@ -681,7 +687,7 @@ impl<'a> Interp<'a> {
                 "add an explicit bounds guard (`if idx + width <= len`) or mask index into the declared `@pre` extent",
             ));
         }
-        Ok(())
+        Ok(true)
     }
 
     fn read_buf(&self, buf_name: &str, idx: u64, width: usize, be: bool) -> u64 {
@@ -771,7 +777,7 @@ impl<'a> Interp<'a> {
     }
 
     fn eval_binop(
-        &self,
+        &mut self,
         op: BinOp,
         l: Val,
         r: Val,
@@ -841,6 +847,10 @@ impl<'a> Interp<'a> {
                 let lty = if l.untyped { RustType::U64 } else { l.ty };
                 let width = lty.bit_width().unwrap_or(64);
                 if strict_overflow && r.bits >= u64::from(width) {
+                    if matches!(self.dialect, LoweringDialect::CheckedScaffolding) {
+                        self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                        return Ok(Val::concrete(0, lty));
+                    }
                     return Err(TranspileError::with_span(
                         "E_R2N_OVERFLOW_BOUNDARY",
                         span,
@@ -874,6 +884,10 @@ impl<'a> Interp<'a> {
                     .with_hint("cast explicitly to `u64` (`(x as u64) >> k`) if logical shift is intended"));
                 }
                 if strict_overflow && r.bits >= u64::from(width) {
+                    if matches!(self.dialect, LoweringDialect::CheckedScaffolding) {
+                        self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                        return Ok(Val::concrete(0, lty));
+                    }
                     return Err(TranspileError::with_span(
                         "E_R2N_OVERFLOW_BOUNDARY",
                         span,
@@ -902,9 +916,11 @@ impl<'a> Interp<'a> {
 
         let res_ty = self.resolve_val_type(l, r, span, strict_overflow)?;
         let signed = res_ty.is_signed();
-        // In C, unsigned `+`/`-`/`*` wraps modulo 2^N, whereas signed overflow is UB (checked fail-closed!).
-        // In Rust, non-wrapping `+`/`-`/`*` checks overflow for both signed and unsigned.
-        let check_unsigned_overflow = strict_overflow && self.source_lang == SourceLang::Rust;
+        // In Strict mode: C unsigned `+`/`-`/`*` wraps modulo 2^N, whereas signed overflow is UB.
+        // In CheckedScaffolding mode: BOTH Rust and C plain `+`/`-`/`*` desugar to checked traps.
+        let is_checked_scaffolding = matches!(self.dialect, LoweringDialect::CheckedScaffolding);
+        let check_unsigned_overflow =
+            strict_overflow && (self.source_lang == SourceLang::Rust || is_checked_scaffolding);
         let check_signed_overflow = strict_overflow;
 
         match op {
@@ -912,6 +928,10 @@ impl<'a> Interp<'a> {
                 if signed {
                     if check_signed_overflow && (l.bits as i64).checked_add(r.bits as i64).is_none()
                     {
+                        if is_checked_scaffolding {
+                            self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                            return Ok(Val::concrete(0, res_ty));
+                        }
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -930,6 +950,10 @@ impl<'a> Interp<'a> {
                         _ => l.bits.checked_add(r.bits).is_none(),
                     };
                     if ovf {
+                        if is_checked_scaffolding {
+                            self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                            return Ok(Val::concrete(0, res_ty));
+                        }
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -945,6 +969,10 @@ impl<'a> Interp<'a> {
                 if signed {
                     if check_signed_overflow && (l.bits as i64).checked_sub(r.bits as i64).is_none()
                     {
+                        if is_checked_scaffolding {
+                            self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                            return Ok(Val::concrete(0, res_ty));
+                        }
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -966,6 +994,10 @@ impl<'a> Interp<'a> {
                         None => r.bits,
                     };
                     if lb < rb {
+                        if is_checked_scaffolding {
+                            self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                            return Ok(Val::concrete(0, res_ty));
+                        }
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -981,6 +1013,10 @@ impl<'a> Interp<'a> {
                 if signed {
                     if check_signed_overflow && (l.bits as i64).checked_mul(r.bits as i64).is_none()
                     {
+                        if is_checked_scaffolding {
+                            self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                            return Ok(Val::concrete(0, res_ty));
+                        }
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -999,6 +1035,10 @@ impl<'a> Interp<'a> {
                         _ => l.bits.checked_mul(r.bits).is_none(),
                     };
                     if ovf {
+                        if is_checked_scaffolding {
+                            self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                            return Ok(Val::concrete(0, res_ty));
+                        }
                         return Err(TranspileError::with_span(
                             "E_R2N_OVERFLOW_BOUNDARY",
                             span,
@@ -1091,6 +1131,10 @@ impl<'a> Interp<'a> {
                 match op {
                     UnaryOp::Neg => {
                         if strict && !v.untyped && v.ty.is_signed() && (v.bits as i64).checked_neg().is_none() {
+                            if matches!(self.dialect, LoweringDialect::CheckedScaffolding) {
+                                self.trapped.get_or_insert(CHECKED_ERR_ARITH_OVERFLOW);
+                                return Ok(Val::concrete(0, RustType::I64));
+                            }
                             return Err(TranspileError::with_span(
                                 "E_R2N_OVERFLOW_BOUNDARY",
                                 *span,
@@ -1132,8 +1176,8 @@ impl<'a> Interp<'a> {
             }
             RustExpr::Index { buf, idx, span } => {
                 let iv = self.eval_expr(idx, strict)?;
-                if strict {
-                    self.check_buf_access(buf, iv.bits, 1, *span, "read")?;
+                if strict && !self.check_buf_access(buf, iv.bits, 1, *span, "read")? {
+                    return Ok(Val::concrete(0, RustType::U8));
                 }
                 Ok(Val::concrete(
                     self.read_buf(buf, iv.bits, 1, false),
@@ -1146,14 +1190,14 @@ impl<'a> Interp<'a> {
                         (helper_width(name), &args[0])
                     {
                         let off = self.eval_expr(&args[1], strict)?;
-                        if strict {
-                            self.check_buf_access(bname, off.bits, w, *span, "read")?;
-                        }
                         let ty = match w {
                             1 => RustType::U8,
                             4 => RustType::U32,
                             _ => RustType::U64,
                         };
+                        if strict && !self.check_buf_access(bname, off.bits, w, *span, "read")? {
+                            return Ok(Val::concrete(0, ty));
+                        }
                         return Ok(Val::concrete(
                             self.read_buf(bname, off.bits, w, be),
                             ty,
@@ -1311,8 +1355,9 @@ impl<'a> Interp<'a> {
                 } => {
                     let iv = self.eval_expr(idx, true)?;
                     let vv = self.eval_expr(value, true)?;
-                    self.check_buf_access(buf, iv.bits, 1, *span, "write")?;
-                    self.write_buf(buf, iv.bits, 1, false, vv.bits);
+                    if self.check_buf_access(buf, iv.bits, 1, *span, "write")? {
+                        self.write_buf(buf, iv.bits, 1, false, vv.bits);
+                    }
                 }
                 RustStmt::HelperStmt { name, args, span } => {
                     if args.len() == 3 {
@@ -1321,8 +1366,9 @@ impl<'a> Interp<'a> {
                         {
                             let off = self.eval_expr(&args[1], true)?;
                             let vv = self.eval_expr(&args[2], true)?;
-                            self.check_buf_access(bname, off.bits, w, *span, "write")?;
-                            self.write_buf(bname, off.bits, w, be, vv.bits);
+                            if self.check_buf_access(bname, off.bits, w, *span, "write")? {
+                                self.write_buf(bname, off.bits, w, be, vv.bits);
+                            }
                         }
                     }
                 }
@@ -1405,8 +1451,20 @@ impl<'a> Interp<'a> {
                 }
                 RustStmt::Return { value, span: _ } => {
                     let rv = self.eval_expr(value, true)?;
+                    if let Some(err_code) = self.trapped {
+                        return Ok(StmtFlow::Return(Val::concrete(
+                            err_code as u64,
+                            RustType::I64,
+                        )));
+                    }
                     return Ok(StmtFlow::Return(rv));
                 }
+            }
+            if let Some(err_code) = self.trapped {
+                return Ok(StmtFlow::Return(Val::concrete(
+                    err_code as u64,
+                    RustType::I64,
+                )));
             }
         }
         Ok(StmtFlow::Continue)
@@ -1463,8 +1521,17 @@ fn all_vars_bound(expr: &RustExpr, vars: &BTreeMap<String, Val>) -> bool {
 }
 
 /// Run the fast (`< 10 ms`) CT taint + concrete boundary/counterexample pre-checker
-/// over a parsed [`RustFn`].
+/// over a parsed [`RustFn`] using [`LoweringDialect::Strict`].
 pub fn precheck_rust_fn(func: &RustFn) -> Result<PrecheckReport, TranspileError> {
+    precheck_rust_fn_with_dialect(func, LoweringDialect::Strict)
+}
+
+/// Run the fast (`< 10 ms`) CT taint + concrete boundary/counterexample pre-checker
+/// over a parsed [`RustFn`] under an explicit [`LoweringDialect`].
+pub fn precheck_rust_fn_with_dialect(
+    func: &RustFn,
+    dialect: LoweringDialect,
+) -> Result<PrecheckReport, TranspileError> {
     let ct_policy_checked = run_ct_check(func)?;
     let constraints = extract_pre_constraints(func);
     let vectors = build_boundary_vectors(func, &constraints);
@@ -1483,6 +1550,8 @@ pub fn precheck_rust_fn(func: &RustFn) -> Result<PrecheckReport, TranspileError>
     for vec in &vectors {
         let mut interp = Interp {
             source_lang: func.source_lang,
+            dialect,
+            trapped: None,
             vec_desc: vec.format_inputs(),
             vars: vec.scalar_args.clone(),
             bufs: vec.buf_args.clone(),

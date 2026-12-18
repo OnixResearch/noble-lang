@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use noble_ssa_ast::{parse_store_world_ssa, Blake3Hex};
 
 use crate::ast::{
-    AssignOp, BinOp, RustExpr, RustFn, RustStmt, RustType, SourceSpan, TranspileError,
-    TranspileOutput, UnaryOp,
+    AssignOp, AuthoringMetadata, BinOp, LoweringDialect, RustExpr, RustFn, RustStmt, RustType,
+    SourceSpan, TranspileError, TranspileOutput, UnaryOp, CHECKED_ERR_ARITH_OVERFLOW,
+    CHECKED_ERR_INDEX_OOB,
 };
 use crate::parser::parse_rust_subset;
-use crate::precheck::precheck_rust_fn;
+use crate::precheck::precheck_rust_fn_with_dialect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExprType {
@@ -126,9 +127,45 @@ fn body_needs_early_return_lowering(stmts: &[RustStmt]) -> bool {
     false
 }
 
+#[derive(Clone, Copy)]
+struct CheckedBufAccess<'a> {
+    buf_name: &'a str,
+    buf_ssa: &'a str,
+    idx_ssa: &'a str,
+    op_name: &'a str,
+    width: u64,
+    span: SourceSpan,
+}
+
+#[derive(Clone, Debug)]
+enum CheckedBufBound {
+    ConstBytes(u64),
+    SliceParam {
+        len_ssa: String,
+        max_len: u64,
+    },
+    WritableTable {
+        cap_ssa: String,
+        stride: u64,
+        max_cap: u64,
+    },
+}
+
+fn parse_bound_u64(raw: &str) -> Option<u64> {
+    let clean = raw.trim().replace('_', "");
+    if let Some(hex) = clean.strip_prefix("0x").or_else(|| clean.strip_prefix("0X")) {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        clean.parse::<u64>().ok()
+    }
+}
+
 struct Lowerer {
+    dialect: LoweringDialect,
     lines: Vec<String>,
     vars: BTreeMap<String, VarInfo>,
+    read_bounds: BTreeMap<String, CheckedBufBound>,
+    write_bounds: BTreeMap<String, CheckedBufBound>,
     used_ssa_names: BTreeSet<String>,
     next_tmp: usize,
     indent: usize,
@@ -140,10 +177,13 @@ struct Lowerer {
 }
 
 impl Lowerer {
-    fn new() -> Self {
+    fn new(dialect: LoweringDialect) -> Self {
         Self {
+            dialect,
             lines: Vec::new(),
             vars: BTreeMap::new(),
+            read_bounds: BTreeMap::new(),
+            write_bounds: BTreeMap::new(),
             used_ssa_names: BTreeSet::new(),
             next_tmp: 0,
             indent: 0,
@@ -153,6 +193,531 @@ impl Lowerer {
             ret_val_ssa: String::new(),
             ret_zero_ssa: String::new(),
         }
+    }
+
+    const fn is_checked(&self) -> bool {
+        matches!(self.dialect, LoweringDialect::CheckedScaffolding)
+    }
+
+    fn populate_checked_buf_bounds(&mut self, func: &RustFn) -> Result<(), TranspileError> {
+        for pre in &func.contracts.pre {
+            let toks: Vec<&str> = pre.raw_directive.split_whitespace().collect();
+            match toks.first().copied() {
+                Some("readable_const") if toks.len() == 3 => {
+                    if let (Some(arg_idx), Some(bytes)) =
+                        (parse_bound_u64(toks[1]), parse_bound_u64(toks[2]))
+                    {
+                        if let Some(p) = func.params.get(arg_idx as usize) {
+                            let bound = match self.read_bounds.get(&p.name) {
+                                Some(CheckedBufBound::ConstBytes(prev)) => {
+                                    CheckedBufBound::ConstBytes((*prev).min(bytes))
+                                }
+                                _ => CheckedBufBound::ConstBytes(bytes),
+                            };
+                            self.read_bounds.insert(p.name.clone(), bound);
+                        }
+                    }
+                }
+                Some("writable_const") if toks.len() == 3 => {
+                    if let (Some(arg_idx), Some(bytes)) =
+                        (parse_bound_u64(toks[1]), parse_bound_u64(toks[2]))
+                    {
+                        if let Some(p) = func.params.get(arg_idx as usize) {
+                            let wbound = match self.write_bounds.get(&p.name) {
+                                Some(CheckedBufBound::ConstBytes(prev)) => {
+                                    CheckedBufBound::ConstBytes((*prev).min(bytes))
+                                }
+                                _ => CheckedBufBound::ConstBytes(bytes),
+                            };
+                            self.write_bounds.insert(p.name.clone(), wbound.clone());
+                            self.read_bounds.entry(p.name.clone()).or_insert(wbound);
+                        }
+                    }
+                }
+                Some("readable_slice") if toks.len() == 4 => {
+                    if let (Some(ptr_arg), Some(len_arg), Some(max_len)) = (
+                        parse_bound_u64(toks[1]),
+                        parse_bound_u64(toks[2]),
+                        parse_bound_u64(toks[3]),
+                    ) {
+                        if let (Some(ptr_p), Some(len_p)) = (
+                            func.params.get(ptr_arg as usize),
+                            func.params.get(len_arg as usize),
+                        ) {
+                            if let Some(len_info) = self.vars.get(&len_p.name) {
+                                self.read_bounds.insert(
+                                    ptr_p.name.clone(),
+                                    CheckedBufBound::SliceParam {
+                                        len_ssa: len_info.ssa_name.clone(),
+                                        max_len,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+                Some("writable_table") if toks.len() == 5 => {
+                    if let (Some(ptr_arg), Some(cap_arg), Some(stride), Some(max_cap)) = (
+                        parse_bound_u64(toks[1]),
+                        parse_bound_u64(toks[2]),
+                        parse_bound_u64(toks[3]),
+                        parse_bound_u64(toks[4]),
+                    ) {
+                        if max_cap.checked_mul(stride).is_none() {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_CHECKED_BOUND_OVERFLOW",
+                                pre.span(),
+                                format!(
+                                    "`@pre writable_table` max_cap ({max_cap}) * stride ({stride}) overflows u64"
+                                ),
+                            ));
+                        }
+                        if let (Some(ptr_p), Some(cap_p)) = (
+                            func.params.get(ptr_arg as usize),
+                            func.params.get(cap_arg as usize),
+                        ) {
+                            if let Some(cap_info) = self.vars.get(&cap_p.name) {
+                                let bound = CheckedBufBound::WritableTable {
+                                    cap_ssa: cap_info.ssa_name.clone(),
+                                    stride,
+                                    max_cap,
+                                };
+                                self.write_bounds.insert(ptr_p.name.clone(), bound.clone());
+                                self.read_bounds.entry(ptr_p.name.clone()).or_insert(bound);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_not_trapped(&mut self) -> String {
+        let rf = self.ret_flag_ssa.clone();
+        let rz = self.ret_zero_ssa.clone();
+        let not_ret = self.fresh_tmp();
+        self.emit(format!("{not_ret} = i64.eq {rf}, {rz}"));
+        not_ret
+    }
+
+    fn emit_trap_if(&mut self, cond_ssa: &str, err_code: i64) {
+        let not_trapped = self.emit_not_trapped();
+        let fire = self.fresh_tmp();
+        self.emit(format!("{fire} = i64.and {not_trapped}, {cond_ssa}"));
+        self.emit(format!("if {fire} {{"));
+        self.indent = self.indent.saturating_add(1);
+        let err_ssa = self.emit_const(err_code as u64);
+        let one = self.emit_const(1);
+        let rv = self.ret_val_ssa.clone();
+        let rf = self.ret_flag_ssa.clone();
+        self.emit(format!("{rv} = copy {err_ssa}"));
+        self.emit(format!("{rf} = copy {one}"));
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("}");
+    }
+
+    /// Exact pre-wrap 64x64 -> 128-bit unsigned multiplication overflow test using 32-bit limbs
+    /// (zero loops, zero division, zero overflow in intermediate operations).
+    fn emit_u64_mul_overflow(&mut self, l_ssa: &str, r_ssa: &str) -> String {
+        let c32 = self.emit_const(32);
+        let m32 = self.emit_const(0xffff_ffff);
+        let z = self.emit_const(0);
+
+        let a_hi = self.fresh_tmp();
+        self.emit(format!("{a_hi} = i64.shr {l_ssa}, {c32}"));
+        let a_lo = self.fresh_tmp();
+        self.emit(format!("{a_lo} = i64.and {l_ssa}, {m32}"));
+        let b_hi = self.fresh_tmp();
+        self.emit(format!("{b_hi} = i64.shr {r_ssa}, {c32}"));
+        let b_lo = self.fresh_tmp();
+        self.emit(format!("{b_lo} = i64.and {r_ssa}, {m32}"));
+
+        let a_hi_nz = self.fresh_tmp();
+        self.emit(format!("{a_hi_nz} = i64.ne {a_hi}, {z}"));
+        let b_hi_nz = self.fresh_tmp();
+        self.emit(format!("{b_hi_nz} = i64.ne {b_hi}, {z}"));
+        let both_hi = self.fresh_tmp();
+        self.emit(format!("{both_hi} = i64.and {a_hi_nz}, {b_hi_nz}"));
+
+        let t_ab = self.fresh_tmp();
+        self.emit(format!("{t_ab} = i64.mul {a_hi}, {b_lo}"));
+        let t_ba = self.fresh_tmp();
+        self.emit(format!("{t_ba} = i64.mul {a_lo}, {b_hi}"));
+        let mid = self.fresh_tmp();
+        self.emit(format!("{mid} = i64.add {t_ab}, {t_ba}"));
+
+        let p_lo = self.fresh_tmp();
+        self.emit(format!("{p_lo} = i64.mul {a_lo}, {b_lo}"));
+        let p_lo_hi = self.fresh_tmp();
+        self.emit(format!("{p_lo_hi} = i64.shr {p_lo}, {c32}"));
+        let hi_sum = self.fresh_tmp();
+        self.emit(format!("{hi_sum} = i64.add {mid}, {p_lo_hi}"));
+        let hi_ovf = self.fresh_tmp();
+        self.emit(format!("{hi_ovf} = i64.ugt {hi_sum}, {m32}"));
+
+        let ovf = self.fresh_tmp();
+        self.emit(format!("{ovf} = i64.or {both_hi}, {hi_ovf}"));
+        ovf
+    }
+
+    fn emit_checked_add(&mut self, l_ssa: &str, r_ssa: &str, ty: RustType) -> String {
+        match ty {
+            RustType::U8 | RustType::U32 => {
+                let max_val = ty.width_mask().unwrap_or(u64::MAX);
+                let max_c = self.emit_const(max_val);
+                let sum = self.fresh_tmp();
+                self.emit(format!("{sum} = i64.add {l_ssa}, {r_ssa}"));
+                let ovf = self.fresh_tmp();
+                self.emit(format!("{ovf} = i64.ugt {sum}, {max_c}"));
+                self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                self.emit_mask_for_type(sum, ty)
+            }
+            RustType::I64 => {
+                let z = self.emit_const(0);
+                let r_nonneg = self.fresh_tmp();
+                self.emit(format!("{r_nonneg} = i64.sge {r_ssa}, {z}"));
+                let ovf = self.fresh_tmp();
+                self.emit(format!("let mut {ovf} = copy {z}"));
+                self.emit(format!("if {r_nonneg} {{"));
+                self.indent = self.indent.saturating_add(1);
+                let imax = self.emit_const(i64::MAX as u64);
+                let lim_hi = self.fresh_tmp();
+                self.emit(format!("{lim_hi} = i64.sub {imax}, {r_ssa}"));
+                let o1 = self.fresh_tmp();
+                self.emit(format!("{o1} = i64.sgt {l_ssa}, {lim_hi}"));
+                self.emit(format!("{ovf} = copy {o1}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("} else {");
+                self.indent = self.indent.saturating_add(1);
+                let imin = self.emit_const(i64::MIN as u64);
+                let lim_lo = self.fresh_tmp();
+                self.emit(format!("{lim_lo} = i64.sub {imin}, {r_ssa}"));
+                let o2 = self.fresh_tmp();
+                self.emit(format!("{o2} = i64.slt {l_ssa}, {lim_lo}"));
+                self.emit(format!("{ovf} = copy {o2}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("}");
+                self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                let sum = self.fresh_tmp();
+                self.emit(format!("{sum} = i64.add {l_ssa}, {r_ssa}"));
+                sum
+            }
+            RustType::U64 | RustType::Bool | RustType::SliceU8 | RustType::MutSliceU8 => {
+                let umax = self.emit_const(u64::MAX);
+                let rem = self.fresh_tmp();
+                self.emit(format!("{rem} = i64.sub {umax}, {l_ssa}"));
+                let ovf = self.fresh_tmp();
+                self.emit(format!("{ovf} = i64.ugt {r_ssa}, {rem}"));
+                self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                let sum = self.fresh_tmp();
+                self.emit(format!("{sum} = i64.add {l_ssa}, {r_ssa}"));
+                sum
+            }
+        }
+    }
+
+    fn emit_checked_sub(&mut self, l_ssa: &str, r_ssa: &str, ty: RustType) -> String {
+        if ty.is_signed() {
+            let z = self.emit_const(0);
+            let r_nonneg = self.fresh_tmp();
+            self.emit(format!("{r_nonneg} = i64.sge {r_ssa}, {z}"));
+            let ovf = self.fresh_tmp();
+            self.emit(format!("let mut {ovf} = copy {z}"));
+            self.emit(format!("if {r_nonneg} {{"));
+            self.indent = self.indent.saturating_add(1);
+            let imin = self.emit_const(i64::MIN as u64);
+            let lim_lo = self.fresh_tmp();
+            self.emit(format!("{lim_lo} = i64.add {imin}, {r_ssa}"));
+            let o1 = self.fresh_tmp();
+            self.emit(format!("{o1} = i64.slt {l_ssa}, {lim_lo}"));
+            self.emit(format!("{ovf} = copy {o1}"));
+            self.indent = self.indent.saturating_sub(1);
+            self.emit("} else {");
+            self.indent = self.indent.saturating_add(1);
+            let imax = self.emit_const(i64::MAX as u64);
+            let lim_hi = self.fresh_tmp();
+            self.emit(format!("{lim_hi} = i64.add {imax}, {r_ssa}"));
+            let o2 = self.fresh_tmp();
+            self.emit(format!("{o2} = i64.sgt {l_ssa}, {lim_hi}"));
+            self.emit(format!("{ovf} = copy {o2}"));
+            self.indent = self.indent.saturating_sub(1);
+            self.emit("}");
+            self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+            let diff = self.fresh_tmp();
+            self.emit(format!("{diff} = i64.sub {l_ssa}, {r_ssa}"));
+            diff
+        } else {
+            let ovf = self.fresh_tmp();
+            self.emit(format!("{ovf} = i64.ult {l_ssa}, {r_ssa}"));
+            self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+            let diff = self.fresh_tmp();
+            self.emit(format!("{diff} = i64.sub {l_ssa}, {r_ssa}"));
+            self.emit_mask_for_type(diff, ty)
+        }
+    }
+
+    fn emit_checked_mul(&mut self, l_ssa: &str, r_ssa: &str, ty: RustType) -> String {
+        match ty {
+            RustType::U8 | RustType::U32 => {
+                let max_val = ty.width_mask().unwrap_or(u64::MAX);
+                let max_c = self.emit_const(max_val);
+                let prod = self.fresh_tmp();
+                self.emit(format!("{prod} = i64.mul {l_ssa}, {r_ssa}"));
+                let ovf = self.fresh_tmp();
+                self.emit(format!("{ovf} = i64.ugt {prod}, {max_c}"));
+                self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                self.emit_mask_for_type(prod, ty)
+            }
+            RustType::I64 => {
+                let z = self.emit_const(0);
+                let a_neg = self.fresh_tmp();
+                self.emit(format!("{a_neg} = i64.slt {l_ssa}, {z}"));
+                let b_neg = self.fresh_tmp();
+                self.emit(format!("{b_neg} = i64.slt {r_ssa}, {z}"));
+                let res_neg = self.fresh_tmp();
+                self.emit(format!("{res_neg} = i64.xor {a_neg}, {b_neg}"));
+
+                let mag_a = self.fresh_tmp();
+                self.emit(format!("let mut {mag_a} = copy {l_ssa}"));
+                self.emit(format!("if {a_neg} {{"));
+                self.indent = self.indent.saturating_add(1);
+                let na = self.fresh_tmp();
+                self.emit(format!("{na} = i64.sub {z}, {l_ssa}"));
+                self.emit(format!("{mag_a} = copy {na}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("}");
+
+                let mag_b = self.fresh_tmp();
+                self.emit(format!("let mut {mag_b} = copy {r_ssa}"));
+                self.emit(format!("if {b_neg} {{"));
+                self.indent = self.indent.saturating_add(1);
+                let nb = self.fresh_tmp();
+                self.emit(format!("{nb} = i64.sub {z}, {r_ssa}"));
+                self.emit(format!("{mag_b} = copy {nb}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("}");
+
+                let u64_ovf = self.emit_u64_mul_overflow(&mag_a, &mag_b);
+                let mag_prod = self.fresh_tmp();
+                self.emit(format!("{mag_prod} = i64.mul {mag_a}, {mag_b}"));
+
+                let imax_c = self.emit_const(i64::MAX as u64);
+                let limit = self.fresh_tmp();
+                self.emit(format!("let mut {limit} = copy {imax_c}"));
+                self.emit(format!("if {res_neg} {{"));
+                self.indent = self.indent.saturating_add(1);
+                let imin_mag = self.emit_const(i64::MIN as u64);
+                self.emit(format!("{limit} = copy {imin_mag}"));
+                self.indent = self.indent.saturating_sub(1);
+                self.emit("}");
+
+                let sign_ovf = self.fresh_tmp();
+                self.emit(format!("{sign_ovf} = i64.ugt {mag_prod}, {limit}"));
+                let ovf = self.fresh_tmp();
+                self.emit(format!("{ovf} = i64.or {u64_ovf}, {sign_ovf}"));
+                self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+
+                let prod = self.fresh_tmp();
+                self.emit(format!("{prod} = i64.mul {l_ssa}, {r_ssa}"));
+                prod
+            }
+            RustType::U64 | RustType::Bool | RustType::SliceU8 | RustType::MutSliceU8 => {
+                let ovf = self.emit_u64_mul_overflow(l_ssa, r_ssa);
+                self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                let prod = self.fresh_tmp();
+                self.emit(format!("{prod} = i64.mul {l_ssa}, {r_ssa}"));
+                prod
+            }
+        }
+    }
+
+    /// Emits a pre-wrap mathematical bounds check `idx + width <= extent` returning `1` iff in bounds.
+    fn emit_checked_in_bounds(
+        &mut self,
+        bound: &CheckedBufBound,
+        idx_ssa: &str,
+        width: u64,
+    ) -> String {
+        match bound {
+            CheckedBufBound::ConstBytes(ext) => {
+                if *ext < width {
+                    self.emit_const(0)
+                } else if width == 1 {
+                    let ext_c = self.emit_const(*ext);
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.ult {idx_ssa}, {ext_c}"));
+                    ok
+                } else {
+                    let max_off = self.emit_const(ext.saturating_sub(width));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.ule {idx_ssa}, {max_off}"));
+                    ok
+                }
+            }
+            CheckedBufBound::SliceParam { len_ssa, max_len } => {
+                let max_c = self.emit_const(*max_len);
+                let len_ok = self.fresh_tmp();
+                self.emit(format!("{len_ok} = i64.ule {len_ssa}, {max_c}"));
+                if width == 1 {
+                    let off_ok = self.fresh_tmp();
+                    self.emit(format!("{off_ok} = i64.ult {idx_ssa}, {len_ssa}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {len_ok}, {off_ok}"));
+                    ok
+                } else {
+                    let w_c = self.emit_const(width);
+                    let has_room = self.fresh_tmp();
+                    self.emit(format!("{has_room} = i64.uge {len_ssa}, {w_c}"));
+                    let rem = self.fresh_tmp();
+                    self.emit(format!("{rem} = i64.sub {len_ssa}, {w_c}"));
+                    let off_ok = self.fresh_tmp();
+                    self.emit(format!("{off_ok} = i64.ule {idx_ssa}, {rem}"));
+                    let t1 = self.fresh_tmp();
+                    self.emit(format!("{t1} = i64.and {len_ok}, {has_room}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {t1}, {off_ok}"));
+                    ok
+                }
+            }
+            CheckedBufBound::WritableTable {
+                cap_ssa,
+                stride,
+                max_cap,
+            } => {
+                let max_c = self.emit_const(*max_cap);
+                let cap_ok = self.fresh_tmp();
+                self.emit(format!("{cap_ok} = i64.ule {cap_ssa}, {max_c}"));
+                let stride_c = self.emit_const(*stride);
+                let ext = self.fresh_tmp();
+                self.emit(format!("{ext} = i64.mul {cap_ssa}, {stride_c}"));
+                if width == 1 {
+                    let off_ok = self.fresh_tmp();
+                    self.emit(format!("{off_ok} = i64.ult {idx_ssa}, {ext}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {cap_ok}, {off_ok}"));
+                    ok
+                } else {
+                    let w_c = self.emit_const(width);
+                    let has_room = self.fresh_tmp();
+                    self.emit(format!("{has_room} = i64.uge {ext}, {w_c}"));
+                    let rem = self.fresh_tmp();
+                    self.emit(format!("{rem} = i64.sub {ext}, {w_c}"));
+                    let off_ok = self.fresh_tmp();
+                    self.emit(format!("{off_ok} = i64.ule {idx_ssa}, {rem}"));
+                    let t1 = self.fresh_tmp();
+                    self.emit(format!("{t1} = i64.and {cap_ok}, {has_room}"));
+                    let ok = self.fresh_tmp();
+                    self.emit(format!("{ok} = i64.and {t1}, {off_ok}"));
+                    ok
+                }
+            }
+        }
+    }
+
+    fn emit_checked_buf_load(
+        &mut self,
+        access: CheckedBufAccess<'_>,
+    ) -> Result<String, TranspileError> {
+        let CheckedBufAccess {
+            buf_name,
+            buf_ssa,
+            idx_ssa,
+            op_name: load_op,
+            width,
+            span,
+        } = access;
+        let bound = self.read_bounds.get(buf_name).cloned().ok_or_else(|| {
+            TranspileError::with_span(
+                "E_R2N_CHECKED_MISSING_BUF_BOUND",
+                span,
+                format!(
+                    "`--dialect=checked` requires an explicit `@pre` extent for buffer `{buf_name}`"
+                ),
+            )
+            .with_hint(
+                "add `@pre readable_const <arg_idx> <bytes>`, `@pre writable_const <arg_idx> <bytes>`, or `@pre readable_slice <ptr_arg> <len_arg> <max_len>`",
+            )
+        })?;
+        let in_bounds = self.emit_checked_in_bounds(&bound, idx_ssa, width);
+        let not_trapped = self.emit_not_trapped();
+        let do_load = self.fresh_tmp();
+        self.emit(format!("{do_load} = i64.and {not_trapped}, {in_bounds}"));
+        let rz = self.ret_zero_ssa.clone();
+        let dst = self.fresh_tmp();
+        self.emit(format!("let mut {dst} = copy {rz}"));
+        self.emit(format!("if {do_load} {{"));
+        self.indent = self.indent.saturating_add(1);
+        let loaded = self.fresh_tmp();
+        self.emit(format!("{loaded} = {load_op} {buf_ssa}, {idx_ssa}"));
+        self.emit(format!("{dst} = copy {loaded}"));
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("} else {");
+        self.indent = self.indent.saturating_add(1);
+        self.emit(format!("if {not_trapped} {{"));
+        self.indent = self.indent.saturating_add(1);
+        let err_ssa = self.emit_const(CHECKED_ERR_INDEX_OOB as u64);
+        let one = self.emit_const(1);
+        let rv = self.ret_val_ssa.clone();
+        let rf = self.ret_flag_ssa.clone();
+        self.emit(format!("{rv} = copy {err_ssa}"));
+        self.emit(format!("{rf} = copy {one}"));
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("}");
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("}");
+        Ok(dst)
+    }
+
+    fn emit_checked_buf_store(
+        &mut self,
+        access: CheckedBufAccess<'_>,
+        val_ssa: &str,
+    ) -> Result<(), TranspileError> {
+        let CheckedBufAccess {
+            buf_name,
+            buf_ssa,
+            idx_ssa,
+            op_name: store_op,
+            width,
+            span,
+        } = access;
+        let bound = self.write_bounds.get(buf_name).cloned().ok_or_else(|| {
+            TranspileError::with_span(
+                "E_R2N_CHECKED_MISSING_BUF_BOUND",
+                span,
+                format!(
+                    "`--dialect=checked` requires an explicit writable `@pre` extent for buffer `{buf_name}`"
+                ),
+            )
+            .with_hint(
+                "add `@pre writable_const <arg_idx> <bytes>` or `@pre writable_table <ptr_arg> <cap_arg> <stride> <max_cap>`",
+            )
+        })?;
+        let in_bounds = self.emit_checked_in_bounds(&bound, idx_ssa, width);
+        let not_trapped = self.emit_not_trapped();
+        let do_store = self.fresh_tmp();
+        self.emit(format!("{do_store} = i64.and {not_trapped}, {in_bounds}"));
+        self.emit(format!("if {do_store} {{"));
+        self.indent = self.indent.saturating_add(1);
+        self.emit(format!("{store_op} {buf_ssa}, {idx_ssa}, {val_ssa}"));
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("} else {");
+        self.indent = self.indent.saturating_add(1);
+        self.emit(format!("if {not_trapped} {{"));
+        self.indent = self.indent.saturating_add(1);
+        let err_ssa = self.emit_const(CHECKED_ERR_INDEX_OOB as u64);
+        let one = self.emit_const(1);
+        let rv = self.ret_val_ssa.clone();
+        let rf = self.ret_flag_ssa.clone();
+        self.emit(format!("{rv} = copy {err_ssa}"));
+        self.emit(format!("{rf} = copy {one}"));
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("}");
+        self.indent = self.indent.saturating_sub(1);
+        self.emit("}");
+        Ok(())
     }
 
     fn alloc_var_ssa(&mut self, name: &str) -> String {
@@ -295,6 +860,12 @@ impl Lowerer {
                                 ));
                             }
                         }
+                        if self.is_checked() {
+                            let imin = self.emit_const(i64::MIN as u64);
+                            let ovf = self.fresh_tmp();
+                            self.emit(format!("{ovf} = i64.eq {v}, {imin}"));
+                            self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                        }
                         let z = self.emit_const(0);
                         let dst = self.fresh_tmp();
                         self.emit(format!("{dst} = i64.sub {z}, {v}"));
@@ -397,19 +968,30 @@ impl Lowerer {
                 }
                 let buf_ssa = buf_info.ssa_name.clone();
                 let (idx_ssa, _) = self.lower_expr(idx)?;
+                if self.is_checked() {
+                    let dst = self.emit_checked_buf_load(CheckedBufAccess {
+                        buf_name: buf,
+                        buf_ssa: &buf_ssa,
+                        idx_ssa: &idx_ssa,
+                        op_name: "buf.load.u8",
+                        width: 1,
+                        span: *span,
+                    })?;
+                    return Ok((dst, ExprType::Concrete(RustType::U8)));
+                }
                 let dst = self.fresh_tmp();
                 self.emit(format!("{dst} = buf.load.u8 {buf_ssa}, {idx_ssa}"));
                 Ok((dst, ExprType::Concrete(RustType::U8)))
             }
             RustExpr::HelperCall { name, args, span } => {
-                let (load_op, out_ty) = match name.as_str() {
-                    "read_u8" => ("buf.load.u8", RustType::U8),
-                    "read_u16_le" => ("buf.load.u16", RustType::U64),
-                    "read_u16_be" => ("buf.load_be.u16", RustType::U64),
-                    "read_u32_le" => ("buf.load.u32", RustType::U32),
-                    "read_u32_be" => ("buf.load_be.u32", RustType::U32),
-                    "read_u64_le" => ("buf.load.u64", RustType::U64),
-                    "read_u64_be" => ("buf.load_be.u64", RustType::U64),
+                let (load_op, out_ty, width) = match name.as_str() {
+                    "read_u8" => ("buf.load.u8", RustType::U8, 1u64),
+                    "read_u16_le" => ("buf.load.u16", RustType::U64, 2u64),
+                    "read_u16_be" => ("buf.load_be.u16", RustType::U64, 2u64),
+                    "read_u32_le" => ("buf.load.u32", RustType::U32, 4u64),
+                    "read_u32_be" => ("buf.load_be.u32", RustType::U32, 4u64),
+                    "read_u64_le" => ("buf.load.u64", RustType::U64, 8u64),
+                    "read_u64_be" => ("buf.load_be.u64", RustType::U64, 8u64),
                     other => {
                         return Err(TranspileError::with_span(
                             "E_R2N_UNSUPPORTED",
@@ -428,7 +1010,7 @@ impl Lowerer {
                         ),
                     ));
                 }
-                let buf_ssa = match &args[0] {
+                let (buf_name, buf_ssa) = match &args[0] {
                     RustExpr::Var {
                         name: bname,
                         span: bspan,
@@ -441,7 +1023,7 @@ impl Lowerer {
                                 format!("helper `{name}` arg 0 `{bname}` must be a slice"),
                             ));
                         }
-                        binfo.ssa_name.clone()
+                        (bname.clone(), binfo.ssa_name.clone())
                     }
                     _ => {
                         return Err(TranspileError::with_span(
@@ -452,6 +1034,17 @@ impl Lowerer {
                     }
                 };
                 let (off_ssa, _) = self.lower_expr(&args[1])?;
+                if self.is_checked() {
+                    let dst = self.emit_checked_buf_load(CheckedBufAccess {
+                        buf_name: &buf_name,
+                        buf_ssa: &buf_ssa,
+                        idx_ssa: &off_ssa,
+                        op_name: load_op,
+                        width,
+                        span: *span,
+                    })?;
+                    return Ok((dst, ExprType::Concrete(out_ty)));
+                }
                 let dst = self.fresh_tmp();
                 self.emit(format!("{dst} = {load_op} {buf_ssa}, {off_ssa}"));
                 Ok((dst, ExprType::Concrete(out_ty)))
@@ -466,7 +1059,15 @@ impl Lowerer {
                     self.emit(format!("{lb} = i64.ne {l_ssa}, {z}"));
                     let dst = self.fresh_tmp();
                     self.emit(format!("let mut {dst} = copy {z}"));
-                    self.emit(format!("if {lb} {{"));
+                    let eval_rhs = if self.is_checked() {
+                        let nt = self.emit_not_trapped();
+                        let g = self.fresh_tmp();
+                        self.emit(format!("{g} = i64.and {lb}, {nt}"));
+                        g
+                    } else {
+                        lb
+                    };
+                    self.emit(format!("if {eval_rhs} {{"));
                     self.indent = self.indent.saturating_add(1);
                     let (r_ssa, _) = self.lower_expr(rhs)?;
                     let rz = self.emit_const(0);
@@ -485,7 +1086,15 @@ impl Lowerer {
                     self.emit(format!("{l_false} = i64.eq {l_ssa}, {z}"));
                     let dst = self.fresh_tmp();
                     self.emit(format!("let mut {dst} = copy {one}"));
-                    self.emit(format!("if {l_false} {{"));
+                    let eval_rhs = if self.is_checked() {
+                        let nt = self.emit_not_trapped();
+                        let g = self.fresh_tmp();
+                        self.emit(format!("{g} = i64.and {l_false}, {nt}"));
+                        g
+                    } else {
+                        l_false
+                    };
+                    self.emit(format!("if {eval_rhs} {{"));
                     self.indent = self.indent.saturating_add(1);
                     let (r_ssa, _) = self.lower_expr(rhs)?;
                     let rz = self.emit_const(0);
@@ -560,6 +1169,12 @@ impl Lowerer {
                                 format!("`<<` is unsupported on `{l_ty:?}`"),
                             )
                         })?;
+                        if self.is_checked() {
+                            let w_c = self.emit_const(u64::from(bits));
+                            let ovf = self.fresh_tmp();
+                            self.emit(format!("{ovf} = i64.uge {r_ssa}, {w_c}"));
+                            self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                        }
                         let eff_r = if bits < 64 {
                             let sm = self.emit_const(u64::from(bits - 1));
                             let t = self.fresh_tmp();
@@ -599,6 +1214,12 @@ impl Lowerer {
                                 format!("`>>` is unsupported on `{l_ty:?}`"),
                             )
                         })?;
+                        if self.is_checked() {
+                            let w_c = self.emit_const(u64::from(bits));
+                            let ovf = self.fresh_tmp();
+                            self.emit(format!("{ovf} = i64.uge {r_ssa}, {w_c}"));
+                            self.emit_trap_if(&ovf, CHECKED_ERR_ARITH_OVERFLOW);
+                        }
                         let eff_l = self.emit_mask_for_type(l_ssa, l_ty);
                         let eff_r = if bits < 64 {
                             let sm = self.emit_const(u64::from(bits - 1));
@@ -616,6 +1237,23 @@ impl Lowerer {
                 }
 
                 let common_ty = resolve_binary_scalar_type(l_ety, r_ety, *span, "binary operation")?;
+                if self.is_checked() {
+                    match op {
+                        BinOp::Add => {
+                            let res = self.emit_checked_add(&l_ssa, &r_ssa, common_ty);
+                            return Ok((res, ExprType::Concrete(common_ty)));
+                        }
+                        BinOp::Sub => {
+                            let res = self.emit_checked_sub(&l_ssa, &r_ssa, common_ty);
+                            return Ok((res, ExprType::Concrete(common_ty)));
+                        }
+                        BinOp::Mul => {
+                            let res = self.emit_checked_mul(&l_ssa, &r_ssa, common_ty);
+                            return Ok((res, ExprType::Concrete(common_ty)));
+                        }
+                        _ => {}
+                    }
+                }
                 let signed = common_ty.is_signed();
                 let dst = self.fresh_tmp();
                 let (op_str, out_ty, needs_narrow_mask) = match op {
@@ -660,6 +1298,12 @@ impl Lowerer {
                 let zero = self.emit_const(0);
                 let dst = self.fresh_tmp();
                 self.emit(format!("let mut {dst} = copy {zero}"));
+                let checked = self.is_checked();
+                if checked {
+                    let nt = self.emit_not_trapped();
+                    self.emit(format!("if {nt} {{"));
+                    self.indent = self.indent.saturating_add(1);
+                }
                 self.emit(format!("if {cond_ssa} {{"));
                 self.indent = self.indent.saturating_add(1);
                 let (t_ssa, t_ty) = self.lower_expr(then_expr)?;
@@ -671,6 +1315,10 @@ impl Lowerer {
                 self.emit(format!("{dst} = copy {e_ssa}"));
                 self.indent = self.indent.saturating_sub(1);
                 self.emit("}");
+                if checked {
+                    self.indent = self.indent.saturating_sub(1);
+                    self.emit("}");
+                }
                 let unified = resolve_binary_scalar_type(t_ty, e_ty, *span, "if-expression branches")?;
                 Ok((dst, ExprType::Concrete(unified)))
             }
@@ -683,6 +1331,7 @@ impl Lowerer {
         is_top_level: bool,
     ) -> Result<Option<String>, TranspileError> {
         let mut ret_ssa: Option<String> = None;
+        let checked = self.is_checked();
         for (stmt_idx, stmt) in stmts.iter().enumerate() {
             if ret_ssa.is_some() {
                 return Err(TranspileError::with_span(
@@ -691,7 +1340,7 @@ impl Lowerer {
                     "unreachable statement after top-level `return`",
                 ));
             }
-            let stmt_has_ret = self.early_ret_mode && stmt_contains_return(stmt);
+            let stmt_has_ret = !checked && self.early_ret_mode && stmt_contains_return(stmt);
             match stmt {
                 RustStmt::Let {
                     name,
@@ -700,30 +1349,70 @@ impl Lowerer {
                     init,
                     span,
                 } => {
-                    let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
-                    let final_ty = match (*ty, inferred_ety) {
-                        (Some(declared), ExprType::Concrete(inferred)) => {
-                            check_compatible_signedness(declared, inferred, *span, "variable initialization")?;
-                            declared
-                        }
-                        (Some(declared), ExprType::UntypedInt) => declared,
-                        (None, inferred) => inferred.default_concrete(),
-                    };
-                    let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
-                    let ssa_name = self.alloc_var_ssa(name);
-                    if *mutable {
-                        self.emit(format!("let mut {ssa_name} = copy {val_ssa}"));
-                    } else {
+                    if checked {
+                        let ssa_name = self.alloc_var_ssa(name);
+                        let rz = self.ret_zero_ssa.clone();
+                        self.emit(format!("let mut {ssa_name} = copy {rz}"));
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
+                        let final_ty = match (*ty, inferred_ety) {
+                            (Some(declared), ExprType::Concrete(inferred)) => {
+                                check_compatible_signedness(
+                                    declared,
+                                    inferred,
+                                    *span,
+                                    "variable initialization",
+                                )?;
+                                declared
+                            }
+                            (Some(declared), ExprType::UntypedInt) => declared,
+                            (None, inferred) => inferred.default_concrete(),
+                        };
+                        let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
                         self.emit(format!("{ssa_name} = copy {val_ssa}"));
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                        self.vars.insert(
+                            name.clone(),
+                            VarInfo {
+                                ssa_name,
+                                ty: final_ty,
+                                mutable: *mutable,
+                            },
+                        );
+                    } else {
+                        let (raw_ssa, inferred_ety) = self.lower_expr(init)?;
+                        let final_ty = match (*ty, inferred_ety) {
+                            (Some(declared), ExprType::Concrete(inferred)) => {
+                                check_compatible_signedness(
+                                    declared,
+                                    inferred,
+                                    *span,
+                                    "variable initialization",
+                                )?;
+                                declared
+                            }
+                            (Some(declared), ExprType::UntypedInt) => declared,
+                            (None, inferred) => inferred.default_concrete(),
+                        };
+                        let val_ssa = self.emit_mask_for_type(raw_ssa, final_ty);
+                        let ssa_name = self.alloc_var_ssa(name);
+                        if *mutable {
+                            self.emit(format!("let mut {ssa_name} = copy {val_ssa}"));
+                        } else {
+                            self.emit(format!("{ssa_name} = copy {val_ssa}"));
+                        }
+                        self.vars.insert(
+                            name.clone(),
+                            VarInfo {
+                                ssa_name,
+                                ty: final_ty,
+                                mutable: *mutable,
+                            },
+                        );
                     }
-                    self.vars.insert(
-                        name.clone(),
-                        VarInfo {
-                            ssa_name,
-                            ty: final_ty,
-                            mutable: *mutable,
-                        },
-                    );
                 }
                 RustStmt::Assign {
                     name,
@@ -741,6 +1430,11 @@ impl Lowerer {
                     }
                     let target_ssa = info.ssa_name.clone();
                     let target_ty = info.ty;
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
                     let (val_ssa, val_ety) = self.lower_expr(value)?;
                     if let ExprType::Concrete(vt) = val_ety {
                         check_compatible_signedness(target_ty, vt, *span, "assignment")?;
@@ -751,16 +1445,26 @@ impl Lowerer {
                             self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                         AssignOp::AddAssign => {
-                            let tmp = self.fresh_tmp();
-                            self.emit(format!("{tmp} = i64.add {target_ssa}, {val_ssa}"));
-                            let masked = self.emit_mask_for_type(tmp, target_ty);
-                            self.emit(format!("{target_ssa} = copy {masked}"));
+                            if checked {
+                                let res = self.emit_checked_add(&target_ssa, &val_ssa, target_ty);
+                                self.emit(format!("{target_ssa} = copy {res}"));
+                            } else {
+                                let tmp = self.fresh_tmp();
+                                self.emit(format!("{tmp} = i64.add {target_ssa}, {val_ssa}"));
+                                let masked = self.emit_mask_for_type(tmp, target_ty);
+                                self.emit(format!("{target_ssa} = copy {masked}"));
+                            }
                         }
                         AssignOp::SubAssign => {
-                            let tmp = self.fresh_tmp();
-                            self.emit(format!("{tmp} = i64.sub {target_ssa}, {val_ssa}"));
-                            let masked = self.emit_mask_for_type(tmp, target_ty);
-                            self.emit(format!("{target_ssa} = copy {masked}"));
+                            if checked {
+                                let res = self.emit_checked_sub(&target_ssa, &val_ssa, target_ty);
+                                self.emit(format!("{target_ssa} = copy {res}"));
+                            } else {
+                                let tmp = self.fresh_tmp();
+                                self.emit(format!("{tmp} = i64.sub {target_ssa}, {val_ssa}"));
+                                let masked = self.emit_mask_for_type(tmp, target_ty);
+                                self.emit(format!("{target_ssa} = copy {masked}"));
+                            }
                         }
                         AssignOp::BitOrAssign => {
                             let tmp = self.fresh_tmp();
@@ -781,6 +1485,10 @@ impl Lowerer {
                             self.emit(format!("{target_ssa} = copy {masked}"));
                         }
                     }
+                    if checked {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    }
                 }
                 RustStmt::IndexAssign {
                     buf,
@@ -797,19 +1505,40 @@ impl Lowerer {
                         ));
                     }
                     let buf_ssa = binfo.ssa_name.clone();
-                    let (idx_ssa, _) = self.lower_expr(idx)?;
-                    let (val_ssa, _) = self.lower_expr(value)?;
-                    self.emit(format!("buf.store.u8 {buf_ssa}, {idx_ssa}, {val_ssa}"));
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let (idx_ssa, _) = self.lower_expr(idx)?;
+                        let (val_ssa, _) = self.lower_expr(value)?;
+                        self.emit_checked_buf_store(
+                            CheckedBufAccess {
+                                buf_name: buf,
+                                buf_ssa: &buf_ssa,
+                                idx_ssa: &idx_ssa,
+                                op_name: "buf.store.u8",
+                                width: 1,
+                                span: *span,
+                            },
+                            &val_ssa,
+                        )?;
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    } else {
+                        let (idx_ssa, _) = self.lower_expr(idx)?;
+                        let (val_ssa, _) = self.lower_expr(value)?;
+                        self.emit(format!("buf.store.u8 {buf_ssa}, {idx_ssa}, {val_ssa}"));
+                    }
                 }
                 RustStmt::HelperStmt { name, args, span } => {
-                    let store_op = match name.as_str() {
-                        "write_u8" => "buf.store.u8",
-                        "write_u16_le" => "buf.store.u16",
-                        "write_u16_be" => "buf.store_be.u16",
-                        "write_u32_le" => "buf.store.u32",
-                        "write_u32_be" => "buf.store_be.u32",
-                        "write_u64_le" => "buf.store.u64",
-                        "write_u64_be" => "buf.store_be.u64",
+                    let (store_op, width) = match name.as_str() {
+                        "write_u8" => ("buf.store.u8", 1u64),
+                        "write_u16_le" => ("buf.store.u16", 2u64),
+                        "write_u16_be" => ("buf.store_be.u16", 2u64),
+                        "write_u32_le" => ("buf.store.u32", 4u64),
+                        "write_u32_be" => ("buf.store_be.u32", 4u64),
+                        "write_u64_le" => ("buf.store.u64", 8u64),
+                        "write_u64_be" => ("buf.store_be.u64", 8u64),
                         other => {
                             return Err(TranspileError::with_span(
                                 "E_R2N_UNSUPPORTED",
@@ -828,7 +1557,7 @@ impl Lowerer {
                             ),
                         ));
                     }
-                    let buf_ssa = match &args[0] {
+                    let (buf_name, buf_ssa) = match &args[0] {
                         RustExpr::Var {
                             name: bname,
                             span: bspan,
@@ -841,7 +1570,7 @@ impl Lowerer {
                                     format!("helper `{name}` target `{bname}` must be `&mut [u8]`"),
                                 ));
                             }
-                            binfo.ssa_name.clone()
+                            (bname.clone(), binfo.ssa_name.clone())
                         }
                         _ => {
                             return Err(TranspileError::with_span(
@@ -851,9 +1580,30 @@ impl Lowerer {
                             ));
                         }
                     };
-                    let (off_ssa, _) = self.lower_expr(&args[1])?;
-                    let (val_ssa, _) = self.lower_expr(&args[2])?;
-                    self.emit(format!("{store_op} {buf_ssa}, {off_ssa}, {val_ssa}"));
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let (off_ssa, _) = self.lower_expr(&args[1])?;
+                        let (val_ssa, _) = self.lower_expr(&args[2])?;
+                        self.emit_checked_buf_store(
+                            CheckedBufAccess {
+                                buf_name: &buf_name,
+                                buf_ssa: &buf_ssa,
+                                idx_ssa: &off_ssa,
+                                op_name: store_op,
+                                width,
+                                span: *span,
+                            },
+                            &val_ssa,
+                        )?;
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    } else {
+                        let (off_ssa, _) = self.lower_expr(&args[1])?;
+                        let (val_ssa, _) = self.lower_expr(&args[2])?;
+                        self.emit(format!("{store_op} {buf_ssa}, {off_ssa}, {val_ssa}"));
+                    }
                 }
                 RustStmt::If {
                     cond,
@@ -861,7 +1611,17 @@ impl Lowerer {
                     else_body,
                     span: _,
                 } => {
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
                     let (cond_ssa, _) = self.lower_expr(cond)?;
+                    if checked {
+                        let nt_if = self.emit_not_trapped();
+                        self.emit(format!("if {nt_if} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
                     self.emit(format!("if {cond_ssa} {{"));
                     self.indent = self.indent.saturating_add(1);
                     let saved_vars = self.vars.clone();
@@ -878,6 +1638,12 @@ impl Lowerer {
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
                     }
+                    if checked {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    }
                 }
                 RustStmt::ForRange {
                     iter,
@@ -886,6 +1652,11 @@ impl Lowerer {
                     body,
                     span,
                 } => {
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
                     let (end_ssa, end_ety) = self.lower_expr(end)?;
                     let resolved_iter_ty = match (*iter_ty, end_ety) {
                         (Some(it), ExprType::Concrete(et)) => {
@@ -898,6 +1669,11 @@ impl Lowerer {
                     };
                     let iter_ssa = self.alloc_var_ssa(iter);
                     let is_signed_bound = resolved_iter_ty.is_signed();
+                    if checked {
+                        let nt_loop = self.emit_not_trapped();
+                        self.emit(format!("if {nt_loop} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                    }
                     if is_signed_bound {
                         // Guard signed loops (`for (int64_t i = 0; i < n; i++)`) with `n > 0`
                         // so negative `n` executes 0 iterations instead of wrapping to unsigned u64!
@@ -928,6 +1704,12 @@ impl Lowerer {
                         self.indent = self.indent.saturating_sub(1);
                         self.emit("}");
                     }
+                    if checked {
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    }
                 }
                 RustStmt::Break { span } => {
                     if self.loop_depth == 0 {
@@ -937,8 +1719,18 @@ impl Lowerer {
                             "`break` is only permitted inside a `for` loop",
                         ));
                     }
-                    let one = self.emit_const(1);
-                    self.emit(format!("break_if {one}"));
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let one = self.emit_const(1);
+                        self.emit(format!("break_if {one}"));
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    } else {
+                        let one = self.emit_const(1);
+                        self.emit(format!("break_if {one}"));
+                    }
                 }
                 RustStmt::BreakIf { cond, span } => {
                     if self.loop_depth == 0 {
@@ -948,10 +1740,50 @@ impl Lowerer {
                             "`break` is only permitted inside a `for` loop",
                         ));
                     }
-                    let (cond_ssa, _) = self.lower_expr(cond)?;
-                    self.emit(format!("break_if {cond_ssa}"));
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let (cond_ssa, _) = self.lower_expr(cond)?;
+                        self.emit(format!("break_if {cond_ssa}"));
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                    } else {
+                        let (cond_ssa, _) = self.lower_expr(cond)?;
+                        self.emit(format!("break_if {cond_ssa}"));
+                    }
                 }
                 RustStmt::Return { value, span } => {
+                    if checked {
+                        let nt = self.emit_not_trapped();
+                        self.emit(format!("if {nt} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let (val_ssa, _) = self.lower_expr(value)?;
+                        let nt_after = self.emit_not_trapped();
+                        self.emit(format!("if {nt_after} {{"));
+                        self.indent = self.indent.saturating_add(1);
+                        let rv = self.ret_val_ssa.clone();
+                        let rf = self.ret_flag_ssa.clone();
+                        self.emit(format!("{rv} = copy {val_ssa}"));
+                        let one = self.emit_const(1);
+                        self.emit(format!("{rf} = copy {one}"));
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                        self.indent = self.indent.saturating_sub(1);
+                        self.emit("}");
+                        if self.loop_depth > 0 {
+                            let rf = self.ret_flag_ssa.clone();
+                            self.emit(format!("break_if {rf}"));
+                        }
+                        if is_top_level && stmt_idx + 1 < stmts.len() {
+                            return Err(TranspileError::with_span(
+                                "E_R2N_UNREACHABLE_AFTER_RET",
+                                stmts[stmt_idx + 1].span(),
+                                "unreachable statement after top-level `return`",
+                            ));
+                        }
+                        break;
+                    }
                     if self.early_ret_mode {
                         let (val_ssa, _) = self.lower_expr(value)?;
                         let rv = self.ret_val_ssa.clone();
@@ -982,6 +1814,10 @@ impl Lowerer {
                     ret_ssa = Some(val_ssa);
                 }
             }
+            if checked && self.loop_depth > 0 {
+                let rf = self.ret_flag_ssa.clone();
+                self.emit(format!("break_if {rf}"));
+            }
             if stmt_has_ret && !matches!(stmt, RustStmt::Return { .. }) {
                 if self.loop_depth > 0 {
                     let rf = self.ret_flag_ssa.clone();
@@ -1008,10 +1844,22 @@ impl Lowerer {
     }
 
     fn lower_fn(mut self, func: &RustFn) -> Result<String, TranspileError> {
-        self.lines.push(format!(
-            "// Generated deterministically by tools/noble-rust-to-nssa from `{}` (UNTRUSTED transpiler; TCB verifies ONLY this .nssa + frozen spec_id).",
-            func.name
-        ));
+        // NOTE: `func.proof_hints` (`// @cut`, `// @model`) are 100% ERASED here and emit
+        // ZERO comments, tokens, or instructions into the generated `.nssa`.
+        match self.dialect {
+            LoweringDialect::Strict => {
+                self.lines.push(format!(
+                    "// Generated deterministically by tools/noble-rust-to-nssa from `{}` (UNTRUSTED transpiler; TCB verifies ONLY this .nssa + frozen spec_id).",
+                    func.name
+                ));
+            }
+            LoweringDialect::CheckedScaffolding => {
+                self.lines.push(format!(
+                    "// Generated deterministically by tools/noble-rust-to-nssa from `{}` (UNTRUSTED one-way scaffolding; dialect=checked_scaffolding, scaffolding_only=true, authority_target=emitted_nssa_only).",
+                    func.name
+                ));
+            }
+        }
         for req in &func.contracts.requires {
             self.lines.push(format!("// @requires {}", req.expr));
         }
@@ -1075,7 +1923,10 @@ impl Lowerer {
                 }
             }
         }
-        let needs_early = body_needs_early_return_lowering(&func.body);
+        if self.is_checked() {
+            self.populate_checked_buf_bounds(func)?;
+        }
+        let needs_early = self.is_checked() || body_needs_early_return_lowering(&func.body);
         if needs_early {
             let rz = "%__r2n_ret_zero".to_string();
             let rf = "%__r2n_ret_flag".to_string();
@@ -1106,10 +1957,20 @@ impl Lowerer {
 }
 
 /// Transpile a pre-parsed [`RustFn`] (from Rust-subset or C-subset frontend) into canonical
-/// `.nssa`, run the fast contract & boundary pre-checker, and verify immediately via `noble-ssa-ast`.
+/// `.nssa` using [`LoweringDialect::Strict`].
 pub fn lower_parsed_fn_to_nssa(func: RustFn) -> Result<TranspileOutput, TranspileError> {
-    let report = precheck_rust_fn(&func)?;
-    let nssa_source = Lowerer::new().lower_fn(&func)?;
+    lower_parsed_fn_to_nssa_with_dialect(func, LoweringDialect::Strict)
+}
+
+/// Transpile a pre-parsed [`RustFn`] (from Rust-subset or C-subset frontend) into canonical
+/// `.nssa` under an explicit [`LoweringDialect`], run the fast contract & boundary pre-checker,
+/// and verify immediately via `noble-ssa-ast`.
+pub fn lower_parsed_fn_to_nssa_with_dialect(
+    func: RustFn,
+    dialect: LoweringDialect,
+) -> Result<TranspileOutput, TranspileError> {
+    let report = precheck_rust_fn_with_dialect(&func, dialect)?;
+    let nssa_source = Lowerer::new(dialect).lower_fn(&func)?;
     let parsed = parse_store_world_ssa(&nssa_source).map_err(|e| {
         TranspileError::with_span(
             "E_R2N_NSSA_VERIFY_FAILED",
@@ -1135,14 +1996,23 @@ pub fn lower_parsed_fn_to_nssa(func: RustFn) -> Result<TranspileOutput, Transpil
         num_slots: parsed.num_slots(),
         frame_bytes: parsed.frame_bytes(),
         contracts: func.contracts,
+        proof_hints: func.proof_hints,
+        dialect,
+        metadata: AuthoringMetadata::for_dialect(dialect),
         precheck_vectors_run: report.vectors_checked,
     })
 }
 
-/// Transpile a clean pure Rust-subset function into canonical `.nssa`, run the fast
-/// contract & concrete boundary/counterexample pre-checker, and verify the emitted `.nssa`
-/// immediately through the TCB `noble-ssa-ast` parser to obtain its exact `ssa_blake3`.
+/// Transpile a clean pure Rust-subset function into canonical `.nssa` using [`LoweringDialect::Strict`].
 pub fn transpile_rust_to_nssa(rust_src: &str) -> Result<TranspileOutput, TranspileError> {
+    transpile_rust_to_nssa_with_dialect(rust_src, LoweringDialect::Strict)
+}
+
+/// Transpile a clean pure Rust-subset function into canonical `.nssa` under an explicit [`LoweringDialect`].
+pub fn transpile_rust_to_nssa_with_dialect(
+    rust_src: &str,
+    dialect: LoweringDialect,
+) -> Result<TranspileOutput, TranspileError> {
     let func = parse_rust_subset(rust_src)?;
-    lower_parsed_fn_to_nssa(func)
+    lower_parsed_fn_to_nssa_with_dialect(func, dialect)
 }

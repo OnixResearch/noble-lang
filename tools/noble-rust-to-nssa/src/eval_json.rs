@@ -10,6 +10,7 @@
 use noble_ssa_ast::{parse_store_world_ssa, StoreWorldStmt};
 use serde::{Deserialize, Serialize};
 
+use crate::ast::AUTHORITY_TARGET_EMITTED_NSSA_ONLY;
 use crate::c_subset::lift_source_to_nssa;
 use crate::diff_fuzz::{eval_nssa_program, NssaArg, DEFAULT_NSSA_MAX_STEPS};
 
@@ -100,10 +101,13 @@ pub struct EvalJsonResponse {
     pub pre_count: usize,
     pub post_count: usize,
     pub inv_count: usize,
+    pub proof_hint_count: usize,
     pub cases_passed: usize,
     pub cases_total: usize,
     pub first_failure: Option<String>,
     pub trust_role: &'static str,
+    pub scaffolding_only: bool,
+    pub authority_target: &'static str,
     pub execution_admitted: bool,
 }
 
@@ -128,10 +132,13 @@ impl EvalJsonResponse {
             pre_count: 0,
             post_count: 0,
             inv_count: 0,
+            proof_hint_count: 0,
             cases_passed: 0,
             cases_total: 0,
             first_failure: None,
             trust_role: EVAL_JSON_TRUST_ROLE,
+            scaffolding_only: true,
+            authority_target: AUTHORITY_TARGET_EMITTED_NSSA_ONLY,
             execution_admitted: false,
         }
     }
@@ -245,11 +252,14 @@ pub fn evaluate_json_request(req: &EvalJsonRequest) -> EvalJsonResponse {
         pre_count: out.contracts.pre.len(),
         post_count: out.contracts.post.len(),
         inv_count: out.contracts.inv.len(),
+        proof_hint_count: out.proof_hints.len(),
         cases_passed: 0,
         cases_total: req.cases.len(),
         first_failure: None,
         trust_role: EVAL_JSON_TRUST_ROLE,
-        execution_admitted: false,
+        scaffolding_only: out.metadata.scaffolding_only(),
+        authority_target: out.metadata.authority_target(),
+        execution_admitted: out.metadata.execution_admitted(),
     };
 
     if let Some(expected_fn) = &req.expected_fn {

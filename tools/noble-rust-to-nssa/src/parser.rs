@@ -6,9 +6,10 @@ use std::collections::BTreeSet;
 
 use crate::ast::{
     AssignOp, BinOp, ContractAnnotations, RustExpr, RustFn, RustParam, RustPreDirective, RustStmt,
-    RustType, SourceLang, SourceSpan, TranspileError, UnaryOp, MAX_NESTING_DEPTH,
+    RustType, SourceLang, SourceSpan, TranspileError, UnaryOp, UntrustedProofHint,
+    MAX_NESTING_DEPTH,
 };
-use crate::lexer::{lex_rust_subset, Token, TokenKind};
+use crate::lexer::{lex_rust_subset, lex_rust_subset_with_line_offset, Token, TokenKind};
 
 struct Parser {
     tokens: Vec<Token>,
@@ -133,6 +134,7 @@ impl Parser {
         &mut self,
         pre_directives: Vec<RustPreDirective>,
         contracts: ContractAnnotations,
+        proof_hints: Vec<UntrustedProofHint>,
     ) -> Result<RustFn, TranspileError> {
         if self.peek().kind == TokenKind::Pub {
             self.bump();
@@ -189,6 +191,7 @@ impl Parser {
             source_lang: SourceLang::Rust,
             pre_directives,
             contracts,
+            proof_hints,
             name,
             params,
             ret_ty,
@@ -1246,7 +1249,14 @@ pub(crate) fn validate_contracts(func: &RustFn) -> Result<(), TranspileError> {
 }
 
 pub fn parse_rust_subset(src: &str) -> Result<RustFn, TranspileError> {
-    let lexed = lex_rust_subset(src)?;
+    parse_rust_subset_with_line_offset(src, 1)
+}
+
+pub fn parse_rust_subset_with_line_offset(
+    src: &str,
+    start_line: usize,
+) -> Result<RustFn, TranspileError> {
+    let lexed = lex_rust_subset_with_line_offset(src, start_line)?;
     let mut parser = Parser::new(lexed.tokens);
-    parser.parse_fn(lexed.pre_directives, lexed.contracts)
+    parser.parse_fn(lexed.pre_directives, lexed.contracts, lexed.proof_hints)
 }

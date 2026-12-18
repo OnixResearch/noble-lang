@@ -14,11 +14,14 @@
 //! - `goto` / dynamic allocation (`malloc`/`free`/`alloca`) -> `E_R2N_UNSUPPORTED`
 
 use crate::ast::{
-    AssignOp, BinOp, ContractAnnotations, RustExpr, RustFn, RustParam, RustPreDirective, RustStmt,
-    RustType, SourceLang, SourceSpan, TranspileError, TranspileOutput, UnaryOp, MAX_NESTING_DEPTH,
+    AssignOp, BinOp, ContractAnnotations, LoweringDialect, RustExpr, RustFn, RustParam,
+    RustPreDirective, RustStmt, RustType, SourceLang, SourceSpan, TranspileError, TranspileOutput,
+    UnaryOp, UntrustedProofHint, MAX_NESTING_DEPTH,
 };
-use crate::lexer::{lex_rust_subset, Token, TokenKind};
-use crate::lower::{lower_parsed_fn_to_nssa, transpile_rust_to_nssa};
+use crate::lexer::{lex_rust_subset, lex_rust_subset_with_line_offset, Token, TokenKind};
+use crate::lower::{
+    lower_parsed_fn_to_nssa_with_dialect, transpile_rust_to_nssa_with_dialect,
+};
 use crate::parser::validate_contracts;
 
 struct CParser {
@@ -163,6 +166,7 @@ impl CParser {
         &mut self,
         pre_directives: Vec<RustPreDirective>,
         contracts: ContractAnnotations,
+        proof_hints: Vec<UntrustedProofHint>,
     ) -> Result<RustFn, TranspileError> {
         // Skip optional `static` / `inline` storage qualifiers
         while let TokenKind::Ident(ref q) = self.peek().kind {
@@ -225,6 +229,7 @@ impl CParser {
             source_lang: SourceLang::C,
             pre_directives,
             contracts,
+            proof_hints,
             name,
             params,
             ret_ty,
@@ -907,28 +912,51 @@ impl CParser {
 
 /// Parses a safe bounded C-subset function into [`RustFn`].
 pub fn parse_c_subset(c_src: &str) -> Result<RustFn, TranspileError> {
-    let lexed = lex_rust_subset(c_src)?;
+    parse_c_subset_with_line_offset(c_src, 1)
+}
+
+/// Parses a safe bounded C-subset function into [`RustFn`] preserving a custom 1-based start line.
+pub fn parse_c_subset_with_line_offset(
+    c_src: &str,
+    start_line: usize,
+) -> Result<RustFn, TranspileError> {
+    let lexed = lex_rust_subset_with_line_offset(c_src, start_line)?;
     let mut parser = CParser::new(lexed.tokens);
-    parser.parse_fn(lexed.pre_directives, lexed.contracts)
+    parser.parse_fn(lexed.pre_directives, lexed.contracts, lexed.proof_hints)
 }
 
-/// Lifts a safe bounded C-subset function directly into canonical `.nssa`, pre-checked and
-/// verified through `noble-ssa-ast`.
+/// Lifts a safe bounded C-subset function directly into canonical `.nssa` using [`LoweringDialect::Strict`].
 pub fn transpile_c_to_nssa(c_src: &str) -> Result<TranspileOutput, TranspileError> {
-    let func = parse_c_subset(c_src)?;
-    lower_parsed_fn_to_nssa(func)
+    transpile_c_to_nssa_with_dialect(c_src, LoweringDialect::Strict)
 }
 
-/// Auto-detects Rust-subset vs C-subset source and lifts it into canonical `.nssa`.
+/// Lifts a safe bounded C-subset function into canonical `.nssa` under an explicit [`LoweringDialect`].
+pub fn transpile_c_to_nssa_with_dialect(
+    c_src: &str,
+    dialect: LoweringDialect,
+) -> Result<TranspileOutput, TranspileError> {
+    let func = parse_c_subset(c_src)?;
+    lower_parsed_fn_to_nssa_with_dialect(func, dialect)
+}
+
+/// Auto-detects Rust-subset vs C-subset source and lifts it into canonical `.nssa` using [`LoweringDialect::Strict`].
 pub fn lift_source_to_nssa(src: &str) -> Result<(TranspileOutput, &'static str), TranspileError> {
+    lift_source_to_nssa_with_dialect(src, LoweringDialect::Strict)
+}
+
+/// Auto-detects Rust-subset vs C-subset source and lifts it into canonical `.nssa` under an explicit [`LoweringDialect`].
+pub fn lift_source_to_nssa_with_dialect(
+    src: &str,
+    dialect: LoweringDialect,
+) -> Result<(TranspileOutput, &'static str), TranspileError> {
     let lexed = lex_rust_subset(src)?;
     let is_rust = lexed
         .tokens
         .first()
         .is_some_and(|t| matches!(t.kind, TokenKind::Pub | TokenKind::Fn));
     if is_rust {
-        Ok((transpile_rust_to_nssa(src)?, "rust-subset"))
+        Ok((transpile_rust_to_nssa_with_dialect(src, dialect)?, "rust-subset"))
     } else {
-        Ok((transpile_c_to_nssa(src)?, "c-subset"))
+        Ok((transpile_c_to_nssa_with_dialect(src, dialect)?, "c-subset"))
     }
 }

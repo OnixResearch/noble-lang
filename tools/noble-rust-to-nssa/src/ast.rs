@@ -5,12 +5,41 @@
 use std::fmt;
 
 use noble_ssa_ast::Blake3Hex;
+use serde::Serialize;
 
 pub const MAX_SOURCE_BYTES: usize = 512 * 1024;
 pub const MAX_NESTING_DEPTH: usize = 48;
+pub const MAX_HINT_EXPR_BYTES: usize = 4 * 1024;
+
+/// Authority target locked to emitted canonical `.nssa` ONLY (Inv #1, #13, #15).
+/// `noble-rust-to-nssa` NEVER claims the `.rs`/`.c` source is verified.
+pub const AUTHORITY_TARGET_EMITTED_NSSA_ONLY: &str = "emitted_nssa_only";
+
+/// Schema identifier for untrusted erased proof hints (`// @cut`, `// @model`).
+pub const UNTRUSTED_HINT_SCHEMA: &str = "noble-r2n-untrusted-proof-hint/v1";
+
+/// Schema identifier for untrusted proof-hint bundles consumed by `vcgen_synth` / `vc_cert_solver`.
+pub const UNTRUSTED_HINT_BUNDLE_SCHEMA: &str = "noble-r2n-untrusted-proof-hint-bundle/v1";
+
+/// Trust role recorded on every emitted `@cut` / `@model` solver hint (NEVER an axiom).
+pub const UNTRUSTED_HINT_TRUST_ROLE: &str = "untrusted_solver_hint_never_axiom";
+
+/// Domain separator for BLAKE3 digests over individual proof hints.
+pub const UNTRUSTED_HINT_DOMAIN: &str = "noble-r2n-untrusted-proof-hint/v1";
+
+/// Domain separator for BLAKE3 digests over proof-hint bundles.
+pub const UNTRUSTED_HINT_BUNDLE_DOMAIN: &str = "noble-r2n-untrusted-proof-hint-bundle/v1";
+
+/// Explicit fail-closed `.nssa` return code for checked arithmetic overflow/underflow
+/// emitted in [`LoweringDialect::CheckedScaffolding`] mode (`-1001i64`).
+pub const CHECKED_ERR_ARITH_OVERFLOW: i64 = -1001;
+
+/// Explicit fail-closed `.nssa` return code for checked out-of-bounds buffer indexing
+/// emitted in [`LoweringDialect::CheckedScaffolding`] mode (`-1002i64`).
+pub const CHECKED_ERR_INDEX_OOB: i64 = -1002;
 
 /// 1-based line and column source position for precise diagnostics.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct SourceSpan {
     pub line: usize,
     pub column: usize,
@@ -119,6 +148,274 @@ impl fmt::Display for TranspileError {
 }
 
 impl std::error::Error for TranspileError {}
+
+/// Closed lowering dialect governing strict lowering vs opt-in one-way checked `.nssa` scaffolding.
+///
+/// Neither dialect is a trusted `.ncore` frontend: `spec_id`, Dual-Spec Dossiers, and
+/// `ReleaseReceipt`s bind ONLY to the emitted canonical `.nssa`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoweringDialect {
+    /// Default strict dialect (`--dialect=strict`): existing exact lowering & boundary pre-checks.
+    #[default]
+    Strict,
+    /// Opt-in one-way `.nssa` scaffolding (`--dialect=checked`): desugars plain unchecked
+    /// Rust/C arithmetic (`+`, `-`, `*`, `+=`, `-=`, unary `-`, shifts) and slice indexing
+    /// (`a[i]`, `a[i] = v`, `read_u*`, `write_u*`) into explicit pre-wrap fail-closed checks
+    /// returning explicit error codes ([`CHECKED_ERR_ARITH_OVERFLOW`], [`CHECKED_ERR_INDEX_OOB`]).
+    CheckedScaffolding,
+}
+
+impl LoweringDialect {
+    pub fn parse_cli_flag(raw: &str) -> Result<Self, TranspileError> {
+        match raw.trim() {
+            "strict" => Ok(Self::Strict),
+            "checked" => Ok(Self::CheckedScaffolding),
+            other => Err(TranspileError::new(
+                "E_R2N_INVALID_DIALECT",
+                0,
+                format!("unsupported lowering dialect `{other}`; expected `strict` or `checked`"),
+            )
+            .with_hint("pass `--dialect=strict` (default) or `--dialect=checked`")),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Strict => "strict",
+            Self::CheckedScaffolding => "checked_scaffolding",
+        }
+    }
+}
+
+/// Honest authoring metadata stamped on transpilation and CLI outputs.
+///
+/// Private fields enforce Inv #1/#13/#15/#16 by construction:
+/// - `scaffolding_only` is ALWAYS `true`
+/// - `authority_target` is ALWAYS `"emitted_nssa_only"`
+/// - `source_verified` is ALWAYS `false`
+/// - `execution_admitted` is ALWAYS `false`
+/// - Zero `Deserialize` implementation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AuthoringMetadata {
+    dialect: LoweringDialect,
+    scaffolding_only: bool,
+    authority_target: &'static str,
+    source_verified: bool,
+    execution_admitted: bool,
+}
+
+impl AuthoringMetadata {
+    pub const fn for_dialect(dialect: LoweringDialect) -> Self {
+        Self {
+            dialect,
+            scaffolding_only: true,
+            authority_target: AUTHORITY_TARGET_EMITTED_NSSA_ONLY,
+            source_verified: false,
+            execution_admitted: false,
+        }
+    }
+
+    pub const fn dialect(&self) -> LoweringDialect {
+        self.dialect
+    }
+
+    pub const fn scaffolding_only(&self) -> bool {
+        self.scaffolding_only
+    }
+
+    pub const fn authority_target(&self) -> &'static str {
+        self.authority_target
+    }
+
+    pub const fn source_verified(&self) -> bool {
+        self.source_verified
+    }
+
+    pub const fn execution_admitted(&self) -> bool {
+        self.execution_admitted
+    }
+}
+
+/// Closed kind of erased untrusted proof hint extracted from source comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProofHintKind {
+    /// Mid-body proof cut lemma (`// @cut <pred>`), analogous to Rattle's `prove!`.
+    Cut,
+    /// Mathematical model hint (`// @model <expr>`).
+    Model,
+}
+
+impl ProofHintKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Cut => "cut",
+            Self::Model => "model",
+        }
+    }
+}
+
+/// Strictly untrusted, 100%-erased solver hint record extracted from `// @cut` or `// @model`.
+///
+/// **Hard Guarantees (Inv #1, #13, #15, #16):**
+/// - Private constructor & zero `Deserialize` impl so callers cannot forge `is_axiom: true`
+///   or `erased_from_nssa: false`.
+/// - Emits ZERO tokens, comments, or instructions into generated `.nssa` (100% stripped before
+///   `nssa_merkle` BLAKE3 hashing).
+/// - Intended solely as an untrusted hint input for downstream `vcgen_synth` / `vc_cert_solver`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UntrustedProofHint {
+    schema: &'static str,
+    trust_role: &'static str,
+    is_axiom: bool,
+    erased_from_nssa: bool,
+    kind: ProofHintKind,
+    span: SourceSpan,
+    expr: String,
+    hint_blake3: String,
+}
+
+impl UntrustedProofHint {
+    pub(crate) fn new(kind: ProofHintKind, span: SourceSpan, expr: String) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(UNTRUSTED_HINT_DOMAIN.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(kind.as_str().as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(&(span.line as u64).to_le_bytes());
+        hasher.update(&(span.column as u64).to_le_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(expr.as_bytes());
+        let hint_blake3 = hasher.finalize().to_hex().to_string();
+        Self {
+            schema: UNTRUSTED_HINT_SCHEMA,
+            trust_role: UNTRUSTED_HINT_TRUST_ROLE,
+            is_axiom: false,
+            erased_from_nssa: true,
+            kind,
+            span,
+            expr,
+            hint_blake3,
+        }
+    }
+
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+
+    pub const fn trust_role(&self) -> &'static str {
+        self.trust_role
+    }
+
+    pub const fn is_axiom(&self) -> bool {
+        self.is_axiom
+    }
+
+    pub const fn erased_from_nssa(&self) -> bool {
+        self.erased_from_nssa
+    }
+
+    pub const fn kind(&self) -> ProofHintKind {
+        self.kind
+    }
+
+    pub const fn span(&self) -> SourceSpan {
+        self.span
+    }
+
+    pub fn expr(&self) -> &str {
+        &self.expr
+    }
+
+    pub fn hint_blake3(&self) -> &str {
+        &self.hint_blake3
+    }
+}
+
+/// Separate JSON-exportable bundle of erased untrusted proof hints for `vcgen_synth` / `vc_cert_solver`.
+///
+/// Private fields & zero `Deserialize` enforce `admitted: false` and `authority_target: "emitted_nssa_only"`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UntrustedProofHintBundle {
+    schema: &'static str,
+    trust_role: &'static str,
+    admitted: bool,
+    scaffolding_only: bool,
+    authority_target: &'static str,
+    fn_name: String,
+    ssa_blake3: String,
+    hints: Vec<UntrustedProofHint>,
+    bundle_blake3: String,
+}
+
+impl UntrustedProofHintBundle {
+    pub(crate) fn from_output(
+        fn_name: &str,
+        ssa_blake3: &Blake3Hex,
+        hints: &[UntrustedProofHint],
+    ) -> Self {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(UNTRUSTED_HINT_BUNDLE_DOMAIN.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(fn_name.as_bytes());
+        hasher.update(&[0u8]);
+        hasher.update(ssa_blake3.as_str().as_bytes());
+        hasher.update(&(hints.len() as u64).to_le_bytes());
+        for hint in hints {
+            hasher.update(&[0u8]);
+            hasher.update(hint.hint_blake3().as_bytes());
+        }
+        let bundle_blake3 = hasher.finalize().to_hex().to_string();
+        Self {
+            schema: UNTRUSTED_HINT_BUNDLE_SCHEMA,
+            trust_role: UNTRUSTED_HINT_TRUST_ROLE,
+            admitted: false,
+            scaffolding_only: true,
+            authority_target: AUTHORITY_TARGET_EMITTED_NSSA_ONLY,
+            fn_name: fn_name.to_string(),
+            ssa_blake3: ssa_blake3.as_str().to_string(),
+            hints: hints.to_vec(),
+            bundle_blake3,
+        }
+    }
+
+    pub const fn schema(&self) -> &'static str {
+        self.schema
+    }
+
+    pub const fn trust_role(&self) -> &'static str {
+        self.trust_role
+    }
+
+    pub const fn admitted(&self) -> bool {
+        self.admitted
+    }
+
+    pub const fn scaffolding_only(&self) -> bool {
+        self.scaffolding_only
+    }
+
+    pub const fn authority_target(&self) -> &'static str {
+        self.authority_target
+    }
+
+    pub fn fn_name(&self) -> &str {
+        &self.fn_name
+    }
+
+    pub fn ssa_blake3(&self) -> &str {
+        &self.ssa_blake3
+    }
+
+    pub fn hints(&self) -> &[UntrustedProofHint] {
+        &self.hints
+    }
+
+    pub fn bundle_blake3(&self) -> &str {
+        &self.bundle_blake3
+    }
+}
 
 /// Source frontend language governing language-specific semantics (e.g., C unsigned wrapping
 /// vs C signed-overflow UB, Rust checked overflow).
@@ -252,6 +549,8 @@ pub struct RustFn {
     pub source_lang: SourceLang,
     pub pre_directives: Vec<RustPreDirective>,
     pub contracts: ContractAnnotations,
+    /// Strictly erased untrusted solver hints (`// @cut`, `// @model`); NEVER emitted to `.nssa`.
+    pub proof_hints: Vec<UntrustedProofHint>,
     pub name: String,
     pub params: Vec<RustParam>,
     pub ret_ty: RustType,
@@ -529,5 +828,16 @@ pub struct TranspileOutput {
     pub num_slots: usize,
     pub frame_bytes: usize,
     pub contracts: ContractAnnotations,
+    /// Erased untrusted solver hints (`// @cut`, `// @model`) stripped 100% from `nssa_source`.
+    pub proof_hints: Vec<UntrustedProofHint>,
+    pub dialect: LoweringDialect,
+    pub metadata: AuthoringMetadata,
     pub precheck_vectors_run: usize,
+}
+
+impl TranspileOutput {
+    /// Builds a separate untrusted proof-hint bundle for downstream `vcgen_synth` / `vc_cert_solver`.
+    pub fn proof_hint_bundle(&self) -> UntrustedProofHintBundle {
+        UntrustedProofHintBundle::from_output(&self.fn_name, &self.ssa_blake3, &self.proof_hints)
+    }
 }

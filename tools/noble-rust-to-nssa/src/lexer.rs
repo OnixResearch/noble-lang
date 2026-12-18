@@ -4,8 +4,9 @@
 //! (`/// @pre ...`, `/// @post ...`, `/// @inv ...`, `/// @ct public(...) secret(...)`).
 
 use crate::ast::{
-    ContractAnnotations, ContractClause, CtPolicyAnnotation, RustPreDirective, RustType,
-    SourceSpan, TranspileError, MAX_SOURCE_BYTES,
+    ContractAnnotations, ContractClause, CtPolicyAnnotation, ProofHintKind, RustPreDirective,
+    RustType, SourceSpan, TranspileError, UntrustedProofHint, MAX_HINT_EXPR_BYTES,
+    MAX_SOURCE_BYTES,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +86,71 @@ pub struct Token {
 pub struct LexOutput {
     pub pre_directives: Vec<RustPreDirective>,
     pub contracts: ContractAnnotations,
+    /// Strictly erased untrusted proof hints (`// @cut`, `// @model`); never emitted to `.nssa`.
+    pub proof_hints: Vec<UntrustedProofHint>,
     pub tokens: Vec<Token>,
+}
+
+fn contains_forbidden_hint_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{200B}'..='\u{200F}'
+                    | '\u{202A}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+                    | '\u{1D173}'..='\u{1D17A}'
+            )
+    })
+}
+
+fn parse_erased_proof_hint(
+    kind: ProofHintKind,
+    tag: &str,
+    trimmed: &str,
+    span: SourceSpan,
+    proof_hints: &mut Vec<UntrustedProofHint>,
+) -> Result<bool, TranspileError> {
+    let Some(after_tag) = trimmed.strip_prefix(tag) else {
+        return Ok(false);
+    };
+    if !after_tag.is_empty() && !after_tag.bytes().next().is_some_and(|b| b.is_ascii_whitespace()) {
+        return Ok(false);
+    }
+    let expr = after_tag.trim();
+    if expr.is_empty() {
+        let example = match kind {
+            ProofHintKind::Cut => "`// @cut i <= len`",
+            ProofHintKind::Model => "`// @model acc == sum_prefix(buf, i)`",
+        };
+        return Err(TranspileError::with_span(
+            "E_R2N_HINT_SYNTAX",
+            span,
+            format!("empty `{tag}` untrusted solver hint"),
+        )
+        .with_hint(format!("provide a non-empty predicate/expression, e.g. {example}")));
+    }
+    if expr.len() > MAX_HINT_EXPR_BYTES {
+        return Err(TranspileError::with_span(
+            "E_R2N_HINT_SYNTAX",
+            span,
+            format!(
+                "`{tag}` hint length {} exceeds maximum {MAX_HINT_EXPR_BYTES} bytes",
+                expr.len()
+            ),
+        ));
+    }
+    if contains_forbidden_hint_char(expr) {
+        return Err(TranspileError::with_span(
+            "E_R2N_HINT_SYNTAX",
+            span,
+            format!("`{tag}` hint contains forbidden control or invisible Unicode character"),
+        )
+        .with_hint("use printable ASCII/Unicode expressions without control or bidi characters"));
+    }
+    proof_hints.push(UntrustedProofHint::new(kind, span, expr.to_string()));
+    Ok(true)
 }
 
 fn is_ident_str(raw: &str) -> bool {
@@ -206,6 +271,7 @@ fn parse_doc_contract_comment(
     line: usize,
     comment_start_col: usize,
     contracts: &mut ContractAnnotations,
+    proof_hints: &mut Vec<UntrustedProofHint>,
 ) -> Result<(), TranspileError> {
     let (prefix_len, after_doc) = if let Some(rest) = comment.strip_prefix("///") {
         (3usize, rest)
@@ -218,6 +284,8 @@ fn parse_doc_contract_comment(
             || trimmed_rest.starts_with("@post")
             || trimmed_rest.starts_with("@inv")
             || trimmed_rest.starts_with("@ct")
+            || trimmed_rest.starts_with("@cut")
+            || trimmed_rest.starts_with("@model")
         {
             (2usize, rest)
         } else {
@@ -235,6 +303,13 @@ fn parse_doc_contract_comment(
         .saturating_add(prefix_len)
         .saturating_add(leading_ws);
     let span = SourceSpan::new(line, col);
+
+    if parse_erased_proof_hint(ProofHintKind::Cut, "@cut", trimmed, span, proof_hints)? {
+        return Ok(());
+    }
+    if parse_erased_proof_hint(ProofHintKind::Model, "@model", trimmed, span, proof_hints)? {
+        return Ok(());
+    }
 
     if trimmed == "@requires" {
         return Err(TranspileError::with_span(
@@ -471,6 +546,13 @@ fn parse_int_literal(
 }
 
 pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
+    lex_rust_subset_with_line_offset(src, 1)
+}
+
+pub fn lex_rust_subset_with_line_offset(
+    src: &str,
+    start_line: usize,
+) -> Result<LexOutput, TranspileError> {
     if src.len() > MAX_SOURCE_BYTES {
         return Err(TranspileError::new(
             "E_R2N_LEX",
@@ -484,9 +566,10 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
 
     let bytes = src.as_bytes();
     let mut i = 0usize;
-    let mut line = 1usize;
+    let mut line = start_line.max(1);
     let mut col = 1usize;
     let mut contracts = ContractAnnotations::default();
+    let mut proof_hints = Vec::new();
     let mut tokens = Vec::new();
 
     while i < bytes.len() {
@@ -512,7 +595,7 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
                 col = col.saturating_add(1);
             }
             let comment = &src[start..i];
-            parse_doc_contract_comment(comment, line, start_col, &mut contracts)?;
+            parse_doc_contract_comment(comment, line, start_col, &mut contracts, &mut proof_hints)?;
             continue;
         }
 
@@ -680,6 +763,7 @@ pub fn lex_rust_subset(src: &str) -> Result<LexOutput, TranspileError> {
     Ok(LexOutput {
         pre_directives,
         contracts,
+        proof_hints,
         tokens,
     })
 }

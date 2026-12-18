@@ -14,9 +14,12 @@ use noble_rust_to_nssa::eval_json::{evaluate_json_request, EvalJsonRequest};
 use noble_rust_to_nssa::parsers::{
     build_asn1_der_dossier, build_cbor_canon_dossier, ASN1_DER_RUST_SOURCE, CBOR_CANON_RUST_SOURCE,
 };
-use noble_rust_to_nssa::transpile_rust_to_nssa;
 use noble_rust_to_nssa::x86_gate::{
     asn1_der_gate_instrs, cbor_canon_gate_instrs, encode_gate_bytes, GateInstr,
+};
+use noble_rust_to_nssa::{
+    lift_source_to_nssa_with_dialect, run_dev_only_filter, transpile_rust_to_nssa,
+    transpile_rust_to_nssa_with_dialect, LoweringDialect, TranspileOutput,
 };
 
 fn format_bytes_hex(bytes: &[u8]) -> String {
@@ -149,58 +152,210 @@ fn cmd_dump_gates() {
     println!("CBOR_CANON_CT_TRACE=[ {} ]", format_lean_events(&cbor_ins, true));
 }
 
-fn cmd_transpile(src_path: &Path, out_path: Option<&Path>) -> Result<(), String> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CommonFlags {
+    dialect: LoweringDialect,
+    only: Option<String>,
+    emit_hints: Option<PathBuf>,
+    positional: Vec<String>,
+}
+
+fn parse_common_flags(raw_args: &[String]) -> Result<CommonFlags, String> {
+    let mut dialect = LoweringDialect::Strict;
+    let mut only: Option<String> = None;
+    let mut emit_hints: Option<PathBuf> = None;
+    let mut positional: Vec<String> = Vec::new();
+
+    let mut i = 0usize;
+    while i < raw_args.len() {
+        let arg = raw_args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--dialect=") {
+            dialect = LoweringDialect::parse_cli_flag(val).map_err(|e| format!("{e}"))?;
+        } else if arg == "--dialect" {
+            let Some(val) = raw_args.get(i.saturating_add(1)) else {
+                return Err("missing value after `--dialect` (expected `strict` or `checked`)".to_string());
+            };
+            dialect = LoweringDialect::parse_cli_flag(val).map_err(|e| format!("{e}"))?;
+            i = i.saturating_add(1);
+        } else if let Some(val) = arg.strip_prefix("--only=") {
+            only = Some(val.to_string());
+        } else if arg == "--only" {
+            let Some(val) = raw_args.get(i.saturating_add(1)) else {
+                return Err("missing value after `--only` (expected `<prefix_or_fn>`)".to_string());
+            };
+            only = Some(val.clone());
+            i = i.saturating_add(1);
+        } else if let Some(val) = arg.strip_prefix("--emit-hints=") {
+            emit_hints = Some(PathBuf::from(val));
+        } else if arg == "--emit-hints" {
+            let Some(val) = raw_args.get(i.saturating_add(1)) else {
+                return Err("missing path after `--emit-hints`".to_string());
+            };
+            emit_hints = Some(PathBuf::from(val));
+            i = i.saturating_add(1);
+        } else if arg.starts_with("--") {
+            return Err(format!("unrecognized flag `{arg}`"));
+        } else {
+            positional.push(raw_args[i].clone());
+        }
+        i = i.saturating_add(1);
+    }
+
+    Ok(CommonFlags {
+        dialect,
+        only,
+        emit_hints,
+        positional,
+    })
+}
+
+fn write_hints_bundle_if_requested(
+    out: &TranspileOutput,
+    hints_path: Option<&Path>,
+) -> Result<(), String> {
+    let Some(path) = hints_path else {
+        return Ok(());
+    };
+    let bundle = out.proof_hint_bundle();
+    let json = serde_json::to_string_pretty(&bundle)
+        .map_err(|e| format!("serialize untrusted proof hints: {e}"))?;
+    write_file_checked(path, &format!("{json}\n"))
+}
+
+fn cmd_dev_only(src_path: &Path, filter: &str, dialect: LoweringDialect) -> Result<(), String> {
     let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
-    let out = transpile_rust_to_nssa(&src).map_err(|e| format!("transpile failed: {e}"))?;
+    let diag = run_dev_only_filter(&src, filter, dialect)
+        .map_err(|e| format!("--only filter failed: {e}"))?;
+    let json = diag.to_json_pretty().map_err(|e| format!("{e}"))?;
+    println!("{json}");
+    eprintln!(
+        "[noble-rust-to-nssa DEV-ONLY] filter={} dialect={} matched={} skipped={} all_matched_ok={} admitted={} scaffolding_only={} authority_target={}",
+        diag.filter(),
+        diag.dialect().as_str(),
+        diag.matched_functions().len(),
+        diag.skipped_functions().len(),
+        diag.all_matched_ok(),
+        diag.admitted(),
+        diag.scaffolding_only(),
+        diag.authority_target(),
+    );
+    if !diag.all_matched_ok() {
+        return Err(format!(
+            "--only `{}` had failing function(s); see DevDiagnostic JSON (admitted=false)",
+            diag.filter()
+        ));
+    }
+    Ok(())
+}
+
+fn cmd_transpile(flags: &CommonFlags) -> Result<(), String> {
+    let Some(src_arg) = flags.positional.first() else {
+        return Err("usage: noble-rust-to-nssa transpile [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs> [out.nssa]".to_string());
+    };
+    let src_path = Path::new(src_arg);
+    if let Some(filter) = &flags.only {
+        if flags.positional.len() > 1 {
+            return Err("`--only` returns non-admittable DevDiagnostic only and cannot write an output `.nssa` file".to_string());
+        }
+        return cmd_dev_only(src_path, filter, flags.dialect);
+    }
+    let out_path = flags.positional.get(1).map(Path::new);
+    let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
+    let out = transpile_rust_to_nssa_with_dialect(&src, flags.dialect)
+        .map_err(|e| format!("transpile failed: {e}"))?;
+    write_hints_bundle_if_requested(&out, flags.emit_hints.as_deref())?;
     if let Some(p) = out_path {
         write_file_checked(p, &out.nssa_source)?;
     } else {
         print!("{}", out.nssa_source);
     }
     eprintln!(
-        "[noble-rust-to-nssa OK] fn={} arity={} slots={} frame={}B precheck_vectors={} ssa_blake3={}",
-        out.fn_name, out.arity, out.num_slots, out.frame_bytes, out.precheck_vectors_run, out.ssa_blake3
+        "[noble-rust-to-nssa OK] fn={} dialect={} arity={} slots={} frame={}B precheck_vectors={} hints={} ssa_blake3={} (scaffolding_only={}, authority_target={}, source_verified={}, execution_admitted={})",
+        out.fn_name,
+        out.dialect.as_str(),
+        out.arity,
+        out.num_slots,
+        out.frame_bytes,
+        out.precheck_vectors_run,
+        out.proof_hints.len(),
+        out.ssa_blake3,
+        out.metadata.scaffolding_only(),
+        out.metadata.authority_target(),
+        out.metadata.source_verified(),
+        out.metadata.execution_admitted(),
     );
     Ok(())
 }
 
-fn cmd_lift(src_path: &Path, out_path: Option<&Path>) -> Result<(), String> {
+fn cmd_lift(flags: &CommonFlags) -> Result<(), String> {
+    let Some(src_arg) = flags.positional.first() else {
+        return Err("usage: noble-rust-to-nssa lift [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> [out.nssa]".to_string());
+    };
+    let src_path = Path::new(src_arg);
+    if let Some(filter) = &flags.only {
+        if flags.positional.len() > 1 {
+            return Err("`--only` returns non-admittable DevDiagnostic only and cannot write an output `.nssa` file".to_string());
+        }
+        return cmd_dev_only(src_path, filter, flags.dialect);
+    }
+    let out_path = flags.positional.get(1).map(Path::new);
     let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
-    let (out, lang) = noble_rust_to_nssa::lift_source_to_nssa(&src)
+    let (out, lang) = lift_source_to_nssa_with_dialect(&src, flags.dialect)
         .map_err(|e| format!("lift failed: {e}"))?;
+    write_hints_bundle_if_requested(&out, flags.emit_hints.as_deref())?;
     if let Some(p) = out_path {
         write_file_checked(p, &out.nssa_source)?;
     } else {
         print!("{}", out.nssa_source);
     }
     eprintln!(
-        "[noble-rust-to-nssa LIFT OK] lang={lang} fn={} arity={} slots={} frame={}B requires={} ensures={} inv={} ssa_blake3={}",
+        "[noble-rust-to-nssa LIFT OK] lang={lang} fn={} dialect={} arity={} slots={} frame={}B requires={} ensures={} inv={} hints={} ssa_blake3={} (scaffolding_only={}, authority_target={}, source_verified={}, execution_admitted={})",
         out.fn_name,
+        out.dialect.as_str(),
         out.arity,
         out.num_slots,
         out.frame_bytes,
         out.contracts.requires.len(),
         out.contracts.post.len(),
         out.contracts.inv.len(),
-        out.ssa_blake3
+        out.proof_hints.len(),
+        out.ssa_blake3,
+        out.metadata.scaffolding_only(),
+        out.metadata.authority_target(),
+        out.metadata.source_verified(),
+        out.metadata.execution_admitted(),
     );
     Ok(())
 }
 
-fn cmd_check(src_path: &Path) -> Result<(), String> {
+fn cmd_check(flags: &CommonFlags) -> Result<(), String> {
+    let Some(src_arg) = flags.positional.first() else {
+        return Err("usage: noble-rust-to-nssa check [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c>".to_string());
+    };
+    let src_path = Path::new(src_arg);
+    if let Some(filter) = &flags.only {
+        return cmd_dev_only(src_path, filter, flags.dialect);
+    }
     let src = fs::read_to_string(src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
-    let (out, lang) = noble_rust_to_nssa::lift_source_to_nssa(&src)
+    let (out, lang) = lift_source_to_nssa_with_dialect(&src, flags.dialect)
         .map_err(|e| format!("check failed: {e}"))?;
+    write_hints_bundle_if_requested(&out, flags.emit_hints.as_deref())?;
     println!(
-        "[noble-rust-to-nssa CHECK OK] lang={lang} fn={} pre={} requires={} post={} inv={} ct={} vectors={} ssa_blake3={} (trust_role=untrusted_authoring_preflight, execution_admitted=false)",
+        "[noble-rust-to-nssa CHECK OK] lang={lang} fn={} dialect={} pre={} requires={} post={} inv={} ct={} hints={} vectors={} ssa_blake3={} (trust_role=untrusted_authoring_preflight, scaffolding_only={}, authority_target={}, source_verified={}, execution_admitted={})",
         out.fn_name,
+        out.dialect.as_str(),
         out.contracts.pre.len(),
         out.contracts.requires.len(),
         out.contracts.post.len(),
         out.contracts.inv.len(),
         out.contracts.ct.is_some(),
+        out.proof_hints.len(),
         out.precheck_vectors_run,
         out.ssa_blake3,
+        out.metadata.scaffolding_only(),
+        out.metadata.authority_target(),
+        out.metadata.source_verified(),
+        out.metadata.execution_admitted(),
     );
     Ok(())
 }
@@ -238,35 +393,52 @@ fn main() {
             cmd_dump_gates();
             Ok(())
         }
-        Some("transpile") => {
-            let Some(src) = args.get(2) else {
-                eprintln!("usage: noble-rust-to-nssa transpile <in.rs> [out.nssa]");
-                process::exit(2);
-            };
-            cmd_transpile(Path::new(src), args.get(3).map(Path::new))
-        }
-        Some("lift") => {
-            let Some(src) = args.get(2) else {
-                eprintln!("usage: noble-rust-to-nssa lift <in.rs|in.c> [out.nssa]");
-                process::exit(2);
-            };
-            cmd_lift(Path::new(src), args.get(3).map(Path::new))
-        }
-        Some("check") => {
-            let Some(src) = args.get(2) else {
-                eprintln!("usage: noble-rust-to-nssa check <in.rs|in.c>");
-                process::exit(2);
-            };
-            cmd_check(Path::new(src))
-        }
+        Some("transpile") => parse_common_flags(&args[2..]).and_then(|f| cmd_transpile(&f)),
+        Some("lift") => parse_common_flags(&args[2..]).and_then(|f| cmd_lift(&f)),
+        Some("check") => parse_common_flags(&args[2..]).and_then(|f| cmd_check(&f)),
         Some("eval-json") => cmd_eval_json(args.get(2).map(Path::new)),
         _ => {
-            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile <in.rs> [out.nssa] | lift <in.rs|in.c> [out.nssa] | check <in.rs|in.c> | eval-json [req.json]>");
+            eprintln!("usage: noble-rust-to-nssa <gen-all [repo_root] | dump-gates | transpile [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs> [out.nssa] | lift [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> [out.nssa] | check [--dialect=strict|checked] [--only <prefix_or_fn>] [--emit-hints <hints.json>] <in.rs|in.c> | eval-json [req.json]>");
             process::exit(2);
         }
     };
     if let Err(e) = res {
         eprintln!("ERROR: {e}");
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_parses_dialect_only_and_emit_hints_flags() {
+        let args: Vec<String> = vec![
+            "--dialect=checked",
+            "--only",
+            "foo_prefix",
+            "--emit-hints=/tmp/hints.json",
+            "kernel.rs",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let flags = parse_common_flags(&args).expect("valid flags");
+        assert_eq!(flags.dialect, LoweringDialect::CheckedScaffolding);
+        assert_eq!(flags.only.as_deref(), Some("foo_prefix"));
+        assert_eq!(flags.emit_hints, Some(PathBuf::from("/tmp/hints.json")));
+        assert_eq!(flags.positional, vec!["kernel.rs".to_string()]);
+    }
+
+    #[test]
+    fn cli_rejects_unknown_dialect_and_flag_fail_closed() {
+        let bad_dialect: Vec<String> = vec!["--dialect=unchecked".to_string(), "k.rs".to_string()];
+        let err = parse_common_flags(&bad_dialect).expect_err("unknown dialect must fail");
+        assert!(err.contains("E_R2N_INVALID_DIALECT"));
+
+        let bad_flag: Vec<String> = vec!["--admit-source".to_string(), "k.rs".to_string()];
+        let err2 = parse_common_flags(&bad_flag).expect_err("unknown flag must fail");
+        assert!(err2.contains("unrecognized flag"));
     }
 }
